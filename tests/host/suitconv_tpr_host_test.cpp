@@ -4,7 +4,7 @@
 // Groups: reader_bounds, table_chunk_layout, xpr_round_trip_synthetic, fetch_constants, world_mats_pins,
 // hend3n_all_edges, decode_elem, mesh_records, geo_info_round_trip, cat_helpers; and two groups gated by environment
 // variables (each prints "<group>: SKIPPED (<VAR> unset)" when its variable is unset):
-//   real_round_trip_doax2  DOA4_SUITCONV_DISC      the DOAX2 ISO or an extracted folder: the 43 .tpr (9 bodies + 34 suits)
+//   real_round_trip_doax2  DOA4_SUITCONV_DISC      the DOAX2 ISO or an extracted folder: the 67 .tpr (9 bodies + 58 suits)
 //                                                  parse, then Build(4), to the original bytes
 //   real_round_trip_doa4   DOA4_SUITCONV_GAME_DIR  the DOA4 game folder: the 10 .tpr parse, then Build(1), to the original
 // Every synthetic byte string is made here, laid out by hand (the offsets in the checks are typed from the layout rules,
@@ -949,14 +949,15 @@ static void TestRealDoax2() {
   auto set = InputSet::Open(fs::path(disc), fs::path(), DiscEntries(), {}, &error);
   CKF(set != nullptr, "Open: %s", error.c_str());
   if (!set) return;
-  // The table holds 18 body entries (tpr, cat, ...) and then the 34 suits' (tpr, cat) pairs: every even position is a .tpr.
+  // The table holds 18 body entries (tpr, cat, ...) and then the 58 suits' (tpr, cat) pairs (134 entries): every even
+  // position is a .tpr.
   std::vector<EntryRef> tprs;
   for (size_t i = 0; i < DiscEntries().size(); i += 2) tprs.push_back(DiscEntries()[i]);
   const auto t0 = std::chrono::steady_clock::now();
   const int ok = RoundTripAll(*set, tprs, 4, "doax2");
   std::printf("real_round_trip_doax2: %d/%zu .tpr parse and rebuild (align 4) to the original bytes, %.1f s\n", ok, tprs.size(),
               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-  CK(tprs.size() == 43);
+  CK(tprs.size() == 67);
 }
 
 static void TestRealDoa4() {

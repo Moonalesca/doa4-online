@@ -27,8 +27,9 @@ inline constexpr uint32_t kVariants = 0x82C34928;  // be32[25]
 
 // At most 255 costumes per character (a costume count is a u8). Up to 0.3.8 it was 17: sub_8249A710 and sub_824C5BD0 index
 // a 15-word threshold table by the unlock count; their hooks clamp that index now (doa4_threshold_readers.cpp,
-// unlocks::ThresholdRead). Raising it changes nothing for a match process: its largest input keeps every maximum at 13
-// (costumes_host_test.cpp TestMatchInputSameAt17And255, ruling C60).
+// unlocks::ThresholdRead). Raising it changes nothing for a match process: its largest input keeps every maximum at 17
+// (Kokoro since X040 Task 10c: 7 own, 2 kimonos, 8 suits; costumes_host_test.cpp TestMatchInputSameAt17And255, ruling
+// C60), which is past the 15-word table, so the clamp hooks are live in a match process too.
 inline constexpr uint32_t kCostumeLimit = 255;
 // A costume number at or above max makes the lookup read variant bytes past the array, and a costume number is a u8: a
 // block this size with zeros after the data cannot be read past. The boxes' own blocks stay at their v1.0.9 size (32

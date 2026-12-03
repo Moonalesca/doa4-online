@@ -8,7 +8,7 @@
 // (in ConvertSuit), build_objects (R1, N2, R13), bounds, encode_objects (dummy objects, mesh passes, the verbatim order,
 // the FLOAT16_4 branch), tex_spans, doa4_tex_desc, build_tpr, build_cat (sections 2, 4 with ref4, 6; 5 and 9 too),
 // strip_tris. cat_dir, parse_t2 and t4_records are Task 4's (doa4_suitconv_tpr.h).
-// NOT ported (unreached by the 34 suits): debug_colours, find_neck_copy, multi_cloth_spare_only (build_cat's 'cloth'
+// NOT ported (unreached by the 58 suits): debug_colours, find_neck_copy, multi_cloth_spare_only (build_cat's 'cloth'
 // option throws), shadow_chain (build_cat's extra_groups), the report text, and the options --head --shadow --carry-ref
 // --carry-hidden --dummy-objects --debug-colours --owner-role --no-rigid-ankle --waist-from-ref --keep-all-nodes (their
 // globals keep the value main gives them without the option).
@@ -25,6 +25,7 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -258,6 +259,16 @@ struct Part {
   bool welded = false;
   bool has_srcv = false;      // decode_part sets p.srcv; carry_ref_decl does not
   std::vector<SrcV> srcv;
+  // X040 Task 6: neck_cover.keep_head_footprint's `part.src += ' head-piece footprint'`, the mark _trim_copy finds the
+  // carried neck copy by (p.src.endswith('head-piece footprint')). The port keeps no src string.
+  bool head_piece_copy = false;
+  // X040 Task 7a: chain_port.prep's p.chain_rigid (placed rigidly once, so a second chain on the part skips it) and
+  // p.chain_anchor (the A1 map's image of the chain pivot; build reads it as the pivot in model space).
+  bool chain_rigid = false;
+  Vec3 chain_anchor{};
+  // X040 Task 7b: rule H2's p.head_T (the DOAX2 -> DOA4 head translation, set on each head piece it moves); chain_port.prep
+  // anchors a chain on such a part at piv0 + head_T instead of the A1 map's image of the pivot.
+  std::optional<Vec3> head_T;
 
   std::span<const uint8_t> Raw(size_t k) const {
     return std::span<const uint8_t>(raws.data() + k * raw_stride, raw_stride);
@@ -307,7 +318,11 @@ struct BuiltObjects {
   std::vector<std::optional<Object>> objects;
   PyDict<int64_t, Vec3> bind4;
 };
-BuiltObjects BuildObjects(Context& ctx, const std::vector<Part*>& parts, const std::vector<tpr::Node>& nodes);
+// holder_palette_ref: rule E1 (--holder-palette-ref, X040 Task 5): in a skinned object that does not hold its owner, after
+// the parent-first order, the reference's palette[0] for the same object (ref.info[oid]) moves to the front when it is in
+// the palette and not already first. Only the converter at Level::kX040 on a fix-table E1 suit passes true.
+BuiltObjects BuildObjects(Context& ctx, const std::vector<Part*>& parts, const std::vector<tpr::Node>& nodes,
+                          const Model& ref, bool holder_palette_ref);
 
 // bounds(pts): the 48 bytes of a bounds record.
 Bytes Bounds(const std::vector<Vec3>& pts);
@@ -341,6 +356,11 @@ std::vector<std::array<uint16_t, 3>> StripTris(std::span<const uint16_t> idx);
 
 // The ROLE table's channel codes, sorted (the assert after build_skeleton).
 std::vector<int64_t> RoleCodesSorted();
+// X040 Task 8 (ruling X040-R49): read-only views of two convert.py tables for rule H3 (doa4_suitconv_hair.h). RoleTable is
+// ROLE (body id -> channel code) as a sorted std::map, not in Python's insertion order; ChannelAliasTable is CHANNEL_ALIAS
+// in sorted(items()) order (code -> alternates). The tables themselves are unchanged.
+const std::map<int64_t, int64_t>& RoleTable();
+const std::vector<std::pair<int64_t, std::vector<int64_t>>>& ChannelAliasTable();
 // The DOAX2 alternate-foot objects (DROP_OBJECTS_BODY).
 const std::set<int64_t>& DropObjectsBody();
 // u32(d, o) of a mesh record.

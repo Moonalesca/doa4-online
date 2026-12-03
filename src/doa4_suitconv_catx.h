@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <span>
@@ -32,7 +33,12 @@ std::vector<uint8_t> Attach(std::span<const uint8_t> cat, const std::vector<uint
 // with_spares(cloth, ref_cat, report): `cloth` null is Python's None. Returns the cloth with the reference's SPARE_CHUNK
 // appended (a new empty MULTI_CLOTH, the reference's first 0x50 bytes with +0x18 = 0, when there is none), the cloth
 // unchanged when the reference has no spares (nullopt when that is None too). Every assert is a ConvertError.
-std::optional<std::vector<uint8_t>> WithSpares(const std::vector<uint8_t>* cloth, std::span<const uint8_t> ref_cat);
+// X040 Task 8 (with_spares' `transform`, physics_port.py:466-496; rule H3): a non-null, non-empty transform is called
+// once, after +0x20 is written and before the append, with exactly the reference's SPARE_CHUNK bytes (to the end of
+// ref_cat), and its result is appended instead; it is never called when the reference has no spares.
+using SpareTransform = std::function<std::vector<uint8_t>(std::span<const uint8_t>)>;
+std::optional<std::vector<uint8_t>> WithSpares(const std::vector<uint8_t>* cloth, std::span<const uint8_t> ref_cat,
+                                               const SpareTransform* transform = nullptr);
 
 // prep_head_physics(ref, head_ids, objects, report): the physics section and the face morph channels 2 and 3 (dict
 // order: 2 then 3). Marks every part of each head object writable.

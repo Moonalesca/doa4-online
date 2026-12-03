@@ -32,6 +32,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include "../../src/doa4_suits_extra.h"
+
 static int g_failures = 0;
 static int g_checks = 0;  // every CHECK that ran: a mutant that skips or ends a section shows here
 #define CHECK(cond)                                               \
@@ -1520,8 +1522,474 @@ static void TestClassifySlotExposed() {
   CHECK(ClassifySlot(*source, *toc, 0) == Slot::kWrongSize);
 }
 
-// The 34 picks' body pairs: file numbers, and where the image's file table puts them (archive
-// and the .tpr's entry; the .cat is the next entry). From the slot strings in
+// ---- Task 10b (the DOAX2 converter's extra swimsuits): the block of file numbers 1640-1687 (doa4_suits_extra.h) ----
+
+// Puts back "no second table" (ruling C21) when a test that installed one ends, also when a check failed.
+struct PutBackNoSecond {
+  ~PutBackNoSecond() { doa4::file_rows::Install({}); }
+};
+
+// A loaded suit made by hand, label "<design> c0".
+static LoadedSuit HandSuit(const char* design, uint16_t tpr, uint16_t cat, std::vector<uint8_t> tpr_bytes,
+                           std::vector<uint8_t> cat_bytes) {
+  LoadedSuit l;
+  l.suit.design = design;
+  l.suit.body_tpr = tpr;
+  l.suit.body_cat = cat;
+  l.tpr = Bytes(std::move(tpr_bytes));
+  l.cat = Bytes(std::move(cat_bytes));
+  return l;
+}
+
+// The entries of the combined chrone.afs, 0 when there is none.
+static uint32_t BlockEntryCount(const Overlays& overlays) {
+  const auto it = overlays.find("chrone.afs");
+  return it == overlays.end() || !it->second ? 0 : it->second->entry_count();
+}
+// EntryHolds on chrone.afs, false for an entry past its end (EntryHolds reads past it).
+static bool BlockHolds(const Overlays& overlays, uint32_t entry, const std::vector<uint8_t>& want) {
+  return entry < BlockEntryCount(overlays) && EntryHolds(overlays, "chrone.afs", entry, want);
+}
+// How many of chrone.afs's entries [from, to) are served as 16 bytes of 0x77.
+static uint32_t PlaceholdersIn(const Overlays& overlays, uint32_t from, uint32_t to) {
+  uint32_t n = 0;
+  for (uint32_t i = from; i < to; ++i) n += BlockHolds(overlays, i, std::vector<uint8_t>(16, kFiller)) ? 1 : 0;
+  return n;
+}
+// How many of entries [0, 73) hold the bytes `archive` has there, `except` left out.
+static uint32_t RetailKept(const Overlays& overlays, const std::vector<uint8_t>& archive, const std::set<uint32_t>& except) {
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < 73; ++i) {
+    if (!except.count(i) && BlockHolds(overlays, i, EntryOf(archive, i))) ++n;
+  }
+  return n;
+}
+// A chrone.afs whose 73 entries all differ (so an entry served from another place reads as other bytes), of three sizes.
+static std::vector<uint8_t> DistinctChrone(uint32_t count = 73) {
+  return DistinctArchive(count, {{0, 32}, {10, 5000}, {20, 300}, {count - 1, 2049}});
+}
+
+// second_table_rows: the block's numbers and its rows in the second file table.
+static void TestSecondTableRows() {
+  CHECK(extra::kFirst == 1640 && extra::kFiles == 48 && extra::kRetailEntries == 73 && extra::kArchiveId == 3);
+  CHECK(std::string(extra::kArchive) == "chrone.afs");
+  CHECK(!extra::IsExtraFile(0) && !extra::IsExtraFile(1639) && extra::IsExtraFile(1640) && extra::IsExtraFile(1687));
+  CHECK(!extra::IsExtraFile(1688) && !extra::IsExtraFile(0xFFFF) && !extra::IsExtraFile(65536 + 1640));
+  CHECK(extra::EntryOf(1640) == 73 && extra::EntryOf(1641) == 74 && extra::EntryOf(1687) == 120);
+  const std::vector<uint8_t> table = extra::SecondTable();
+  CHECK(table.size() == 48 * 4);
+  const auto row = [&table](size_t i) {
+    return table.size() >= 4 * i + 4 ? std::vector<uint8_t>(table.begin() + 4 * i, table.begin() + 4 * i + 4)
+                                     : std::vector<uint8_t>();
+  };
+  CHECK((row(0) == std::vector<uint8_t>{3, 0, 0x00, 0x49}));
+  CHECK((row(47) == std::vector<uint8_t>{3, 0, 0x00, 0x78}));
+  size_t right = 0;
+  for (size_t i = 0; i < 48; ++i) right += row(i) == std::vector<uint8_t>{3, 0, 0, uint8_t(0x49 + i)} ? 1 : 0;
+  CHECK(right == 48);
+}
+
+// is_extra_pair: both numbers in the block, the first even, the second the next one.
+static void TestIsExtraPair() {
+  CHECK(extra::IsExtraPair(1640, 1641) && extra::IsExtraPair(1642, 1643) && extra::IsExtraPair(1686, 1687));
+  CHECK(!extra::IsExtraPair(1641, 1642));  // the first one odd
+  CHECK(!extra::IsExtraPair(1640, 1640));
+  CHECK(!extra::IsExtraPair(1641, 1641));
+  CHECK(!extra::IsExtraPair(1641, 1640));
+  CHECK(!extra::IsExtraPair(1640, 1643));
+  CHECK(!extra::IsExtraPair(1687, 1688));
+  CHECK(!extra::IsExtraPair(1688, 1689));
+  CHECK(!extra::IsExtraPair(1639, 1640));
+  CHECK(!extra::IsExtraPair(1638, 1639));
+  CHECK(!extra::IsExtraPair(270, 1640));
+  CHECK(!extra::IsExtraPair(1640, 270));
+  CHECK(!extra::IsExtraPair(269, 270));
+}
+
+// block_on_truth_table: the expected column is written out, not computed.
+static void TestBlockOnTruthTable() {
+  struct Row {
+    int match, session, session_suits, loaded, want;
+  };
+  const Row rows[16] = {
+      {0, 0, 0, 0, 0}, {0, 0, 0, 1, 0}, {0, 0, 1, 0, 0}, {0, 0, 1, 1, 0},
+      {0, 1, 0, 0, 0}, {0, 1, 0, 1, 0}, {0, 1, 1, 0, 0}, {0, 1, 1, 1, 0},
+      {1, 0, 0, 0, 0}, {1, 0, 0, 1, 1}, {1, 0, 1, 0, 0}, {1, 0, 1, 1, 1},
+      {1, 1, 0, 0, 0}, {1, 1, 0, 1, 0}, {1, 1, 1, 0, 1}, {1, 1, 1, 1, 1},
+  };
+  std::set<int> seen;
+  for (const Row& r : rows) {
+    seen.insert(8 * r.match + 4 * r.session + 2 * r.session_suits + r.loaded);
+    CHECK(extra::BlockOn(r.match != 0, r.session != 0, r.session_suits != 0, r.loaded != 0) == (r.want != 0));
+  }
+  CHECK(seen.size() == 16);  // every combination once
+}
+
+// extra_suits_held (X040 Task 10d): AnyExtraSuit is BlockOn's `extra_suit_loaded` in a record run or a replay, ExtraSuitsHeld
+// the block line's "<n> of 24 held". Statuses with 0, 1 and 24 extra suits. The one extra suit sits last in one status and
+// first in another (a loop that reads only one end fails one of them); a status with numbers past the table that are not an
+// extra pair (an odd .tpr, a .cat outside the block, a pair past the block) holds none (a ">= 1640" test fails it).
+static void TestExtraSuitsHeld() {
+  const auto status_of = [](std::vector<std::pair<uint16_t, uint16_t>> pairs) {
+    ImportStatus s;
+    for (const auto& [tpr, cat] : pairs) s.suits.push_back(HandSuit("vxx_xx_a", tpr, cat, {}, {}));
+    return s;
+  };
+  const ImportStatus none = status_of({{269, 270}, {271, 272}});
+  CHECK(doa4::suits::ExtraSuitsHeld(none) == 0 && !doa4::suits::AnyExtraSuit(none));
+  const ImportStatus empty;
+  CHECK(doa4::suits::ExtraSuitsHeld(empty) == 0 && !doa4::suits::AnyExtraSuit(empty));
+  const ImportStatus last = status_of({{269, 270}, {271, 272}, {1640, 1641}});
+  CHECK(doa4::suits::ExtraSuitsHeld(last) == 1 && doa4::suits::AnyExtraSuit(last));
+  const ImportStatus first = status_of({{1686, 1687}, {269, 270}, {271, 272}});
+  CHECK(doa4::suits::ExtraSuitsHeld(first) == 1 && doa4::suits::AnyExtraSuit(first));
+  std::vector<std::pair<uint16_t, uint16_t>> block;
+  for (uint16_t i = 0; i < 24; ++i) block.push_back({uint16_t(1640 + 2 * i), uint16_t(1641 + 2 * i)});
+  block.push_back({269, 270});
+  const ImportStatus all = status_of(block);
+  CHECK(doa4::suits::ExtraSuitsHeld(all) == 24 && doa4::suits::AnyExtraSuit(all));
+  const ImportStatus not_pairs = status_of({{1641, 1642}, {1640, 270}, {1688, 1689}, {269, 1641}});
+  CHECK(doa4::suits::ExtraSuitsHeld(not_pairs) == 0 && !doa4::suits::AnyExtraSuit(not_pairs));
+}
+
+// block_overlay: one extra suit held and one retail entry replaced (an `extra` start-up replacement) in one overlay of 121
+// entries. Reads no costume table (no retail suit).
+static void TestBlockOverlay() {
+  World w;
+  FakeGuest g;
+  const std::vector<uint8_t> chrone = DistinctChrone();
+  Write(w.game / "chrone.afs", chrone);
+  const auto game_before = Snapshot(w.game);
+  const std::vector<uint8_t> tpr = Content(71, 5000), cat = Content(73, 700), other = Content(75, 4001);
+  ImportStatus s;
+  s.suits.push_back(HandSuit("vxx_cs_a", 1640, 1641, tpr, cat));
+  std::string error;
+  const Overlays overlays = BuildOverlays(s, w.game, g.guest, &error, {{"chrone.afs", {{10, Bytes(other)}}}}, true);
+  CHECK(error.empty() && overlays.size() == 1 && overlays.count("chrone.afs") == 1);
+  CHECK(BlockEntryCount(overlays) == 121);
+  CHECK(BlockHolds(overlays, 73, tpr) && BlockHolds(overlays, 74, cat));
+  CHECK(PlaceholdersIn(overlays, 75, 121) == 46);
+  CHECK(BlockHolds(overlays, 10, other));
+  CHECK(RetailKept(overlays, chrone, {10}) == 72);
+  if (overlays.count("chrone.afs")) {  // the combined archive's own header (what the game reads)
+    const doa4::afs::Overlay& o = *overlays.at("chrone.afs");
+    std::vector<uint8_t> head(8);
+    CHECK(o.Read(0, head.data(), head.size()) && Get32(head, 4) == 121);
+  }
+  CHECK(!game_before.empty() && Snapshot(w.game) == game_before);  // the game folder is only read
+}
+
+// block_overlay, two suits listed against their file numbers' order: the slot is the file number, not the suit's place.
+static void TestBlockOverlayTwoSuits() {
+  World w;
+  FakeGuest g;
+  const std::vector<uint8_t> chrone = DistinctChrone();
+  Write(w.game / "chrone.afs", chrone);
+  const std::vector<uint8_t> t0 = Content(81, 6000), c0 = Content(83, 900), t1 = Content(85, 5100), c1 = Content(87, 800);
+  ImportStatus s;
+  s.suits.push_back(HandSuit("vxx_cs_a", 1686, 1687, t0, c0));
+  s.suits.push_back(HandSuit("vxx_cs_b", 1642, 1643, t1, c1));
+  std::string error;
+  const Overlays overlays = BuildOverlays(s, w.game, g.guest, &error, {}, true);
+  CHECK(error.empty() && overlays.size() == 1);
+  CHECK(BlockEntryCount(overlays) == 121);
+  CHECK(BlockHolds(overlays, 119, t0) && BlockHolds(overlays, 120, c0));
+  CHECK(BlockHolds(overlays, 75, t1) && BlockHolds(overlays, 76, c1));
+  CHECK(PlaceholdersIn(overlays, 73, 121) == 44);
+  CHECK(PlaceholdersIn(overlays, 73, 75) == 2 && PlaceholdersIn(overlays, 77, 119) == 42);
+  CHECK(RetailKept(overlays, chrone, {}) == 73);
+}
+
+// block_no_suits_held: the block's overlay is there with nothing held and nothing else to replace, and beside another
+// archive's overlay; an archive that cannot be opened is today's error.
+static void TestBlockNoSuitsHeld() {
+  World w;
+  FakeGuest g;
+  const std::vector<uint8_t> chrone = DistinctChrone();
+  Write(w.game / "chrone.afs", chrone);
+  const std::vector<uint8_t> other = Content(91, 26624);
+  {
+    std::string error;
+    const Overlays overlays = BuildOverlays(ImportStatus{}, w.game, g.guest, &error, {}, true);
+    CHECK(error.empty() && overlays.size() == 1);
+    CHECK(BlockEntryCount(overlays) == 121 && PlaceholdersIn(overlays, 73, 121) == 48);
+    CHECK(RetailKept(overlays, chrone, {}) == 73);
+  }
+  {
+    std::string error;
+    const Overlays overlays = BuildOverlays(ImportStatus{}, w.game, g.guest, &error, {{"chrtwo.afs", {{5, Bytes(other)}}}}, true);
+    CHECK(error.empty() && overlays.size() == 2 && overlays.count("chrtwo.afs") == 1);
+    CHECK(EntryHolds(overlays, "chrtwo.afs", 5, other));
+    CHECK(overlays.count("chrtwo.afs") && overlays.at("chrtwo.afs")->entry_count() == 128);  // only chrone.afs grows
+    CHECK(BlockEntryCount(overlays) == 121 && PlaceholdersIn(overlays, 73, 121) == 48);
+  }
+  std::error_code ec;
+  fs::remove(w.game / "chrone.afs", ec);
+  CHECK(!ec);
+  std::string error;
+  CHECK(BuildOverlays(ImportStatus{}, w.game, g.guest, &error, {}, true).empty());
+  CHECK(error == "cannot open chrone.afs in the game folder");
+}
+
+// block_wrong_entry_count: an archive with another entry count builds nothing (an overlay of an earlier archive included:
+// avt.afs comes first) and says both numbers; 73 is the control. (The fixtures hold no retail suit on chrone.afs, so the
+// empty-slot recheck never runs here: whether the 73 check comes before it is not tested, 10b review M1.)
+static void TestBlockWrongEntryCount() {
+  World w;
+  FakeGuest g;
+  Write(w.game / "avt.afs", DistinctArchive(40, {}));
+  const std::vector<uint8_t> other = Content(95, 999);
+  for (const uint32_t count : {72u, 74u}) {
+    Write(w.game / "chrone.afs", DistinctChrone(count));
+    ImportStatus s;
+    s.suits.push_back(HandSuit("vxx_cs_a", 1640, 1641, Content(71, 5000), Content(73, 700)));
+    for (const ImportStatus& status : {ImportStatus{}, s}) {
+      std::string error;
+      CHECK(BuildOverlays(status, w.game, g.guest, &error, {{"avt.afs", {{3, Bytes(other)}}}}, true).empty());
+      CHECK(error == "chrone.afs has " + std::to_string(count) + " entries, the extra swimsuits need 73");
+    }
+    // Without the block the count is not this function's business.
+    std::string error;
+    const Overlays off = BuildOverlays(ImportStatus{}, w.game, g.guest, &error, {{"chrone.afs", {{3, Bytes(other)}}}});
+    CHECK(error.empty() && BlockEntryCount(off) == count);
+  }
+  Write(w.game / "chrone.afs", DistinctChrone(73));  // the control
+  std::string error;
+  const Overlays on = BuildOverlays(ImportStatus{}, w.game, g.guest, &error, {{"avt.afs", {{3, Bytes(other)}}}}, true);
+  CHECK(error.empty() && on.size() == 2 && BlockEntryCount(on) == 121);
+}
+
+// block_off, an extra suit: an error, with a second table that names its files' rows installed (the library's shape: a
+// fall-through to FileLocation would put the suit over another archive's entries, all empty slots here) and without one; a
+// body pair that touches 1640 or more and is no extra pair is today's error, block or not.
+static void TestBlockOffRefused() {
+  PutBackNoSecond put_back;
+  World w;
+  FakeGuest g;
+  const uint32_t table = 0x50000000;
+  for (uint32_t i = 0; i < 60; ++i) {
+    const std::vector<uint8_t> row = doa4::file_rows::RowBytes(4, uint16_t(i));  // file 1640 + i = chrtwo.afs entry i
+    for (uint32_t b = 0; b < 4; ++b) g.guest.write(table + 4 * i + b, row[b]);
+  }
+  for (const uint32_t count : {0u, 12u, 60u}) {
+    doa4::file_rows::Install(count ? doa4::file_rows::Second{table, count} : doa4::file_rows::Second{});
+    CHECK(doa4::costumes::FileLocation(g.guest, 1640).has_value() == (count != 0));  // precondition
+    ImportStatus s;
+    s.suits.push_back(HandSuit("vxx_cs_a", 1640, 1641, Content(71, 5000), Content(73, 700)));
+    for (const bool explicit_false : {false, true}) {
+      std::string error;
+      const Overlays overlays = explicit_false ? BuildOverlays(s, w.game, g.guest, &error, {}, false)
+                                               : BuildOverlays(s, w.game, g.guest, &error);
+      CHECK(overlays.empty() && error == "vxx_cs_a c0: an extra swimsuit needs the extra block");
+    }
+    struct Pair {
+      uint16_t tpr, cat;
+    };
+    for (const Pair& p : {Pair{1688, 1689}, Pair{1641, 1642}, Pair{1640, 1640}, Pair{1640, 1643}, Pair{1687, 1688},
+                          Pair{1640, 270}, Pair{269, 1641}}) {
+      ImportStatus bad;
+      bad.suits.push_back(HandSuit("vxx_cs_b", p.tpr, p.cat, Content(71, 5000), Content(73, 700)));
+      for (const bool block : {false, true}) {
+        std::string error;
+        CHECK(BuildOverlays(bad, w.game, g.guest, &error, {}, block).empty());
+        CHECK(error == "vxx_cs_b c0: its files are not character archive files");
+      }
+    }
+  }
+}
+
+// block_off, the bytes: an import with no extra suit builds what it built before the block existed.
+struct BlockOffFixture {  // two retail suits on two archives and one other replacement, over archives whose entries all differ
+  World w;
+  FakeGuest g;
+  ImportStatus s;
+  std::map<std::string, std::vector<doa4::afs::Replacement>> others;
+  BlockOffFixture() {
+    const auto empty_slots = [](std::vector<uint8_t> a, const std::vector<uint32_t>& entries) {
+      for (uint32_t e : entries) {
+        const uint32_t at = Get32(a, 8 + 8 * size_t(e));
+        if (size_t(at) + 16 <= a.size()) std::memset(a.data() + at, 0x77, 16);
+      }
+      return a;
+    };
+    Write(w.game / "chrone.afs", empty_slots(DistinctArchive(73, {{0, 32}, {10, 5000}, {20, 300}, {72, 2049}}), {65, 66}));
+    Write(w.game / "chrtwo.afs", empty_slots(DistinctArchive(128, {{3, 4097}}), {78, 79}));
+    WriteText(w.import / "manifest.txt", "doax2-suits 1\nconverter test\n" +
+                                             w.Line("suit 5 own:7 269 270 509 510 vks_ch_d 0", "ka", 1) +
+                                             w.Line("suit 15 append 355 356 545 546 vls_cs_h 0", "li", 3));
+    s = LoadImport(w.import, w.game, g.guest);
+    others["chrone.afs"].push_back({10, Bytes(Content(97, 3333))});
+  }
+};
+// "<archive> <size> <SHA-1 of its bytes>", one after the other in name order.
+static std::string OverlayText(const Overlays& overlays) {
+  std::string out;
+  for (const auto& [name, overlay] : overlays) {
+    std::vector<uint8_t> all(overlay ? size_t(overlay->size()) : 0);
+    const bool read = overlay && overlay->Read(0, all.data(), all.size());
+    out += name + " " + std::to_string(all.size()) + " " + (read ? Sha(all) : std::string("unread")) + "\n";
+  }
+  return out;
+}
+
+// The expected text was printed by BuildOverlays at 19958cf, the commit before the block (its five-argument form, this same
+// fixture): it is not computed here.
+static void TestBlockOffBytes() {
+  BlockOffFixture f;
+  CHECK(f.s.suits.size() == 2 && f.s.skipped.empty());
+  const std::string want =
+      "chrone.afs 163840 47b626b83e2d7f533c10181c9d51ab162441a911\n"
+      "chrtwo.afs 278528 42c5819026d7d9b8e907bc563f5d60219559e546\n";
+  std::string error, error2;
+  const Overlays by_default = BuildOverlays(f.s, f.w.game, f.g.guest, &error, f.others);
+  const Overlays off = BuildOverlays(f.s, f.w.game, f.g.guest, &error2, f.others, false);
+  CHECK(error.empty() && error2.empty());
+  const std::string got = OverlayText(by_default), got_off = OverlayText(off);
+  if (got != want) std::printf("  got:\n%s", got.c_str());
+  CHECK(got == want);
+  CHECK(got_off == want);
+}
+
+// load_extra: a retail-slot suit and two extras, no second table: all three load (the extras need no entry in an archive),
+// and BuildOverlays with the block serves all of them in one overlay.
+static void TestLoadExtra() {
+  PutBackNoSecond put_back;
+  World w;
+  FakeGuest g;
+  const std::string text = "doax2-suits 1\nconverter test\n" +
+                           w.Line("suit 5 own:7 269 270 509 510 vks_ch_d 0", "ka", 1) +
+                           w.Line("suit 13 append 1640 1641 543 544 vay_cs_x 0", "xa", 3) +
+                           w.Line("suit 0 append 1686 1687 - - vti_cs_y 0", "xt", 5);
+  WriteText(w.import / "manifest.txt", text);
+  CHECK(doa4::file_rows::Installed().count == 0);  // precondition
+  {
+    const ImportStatus s = LoadImport(w.import, w.game, g.guest);
+    CHECK(s.problem.empty() && s.suits.size() == 3 && s.skipped.empty());
+    if (s.suits.size() == 3) {
+      CHECK(s.suits[0].suit.body_tpr == 269 && s.suits[1].suit.body_tpr == 1640 && s.suits[2].suit.body_tpr == 1686);
+      CHECK(SourceHolds(s.suits[1].tpr, w.files["xa.tpr"]) && SourceHolds(s.suits[1].cat, w.files["xa.cat"]));
+      CHECK(SourceHolds(s.suits[2].tpr, w.files["xt.tpr"]) && SourceHolds(s.suits[2].cat, w.files["xt.cat"]));
+    }
+    std::string error;
+    const Overlays overlays = BuildOverlays(s, w.game, g.guest, &error, {}, true);
+    CHECK(error.empty() && overlays.size() == 1 && BlockEntryCount(overlays) == 121);
+    CHECK(BlockHolds(overlays, 65, w.files["ka.tpr"]) && BlockHolds(overlays, 66, w.files["ka.cat"]));
+    CHECK(BlockHolds(overlays, 73, w.files["xa.tpr"]) && BlockHolds(overlays, 74, w.files["xa.cat"]));
+    CHECK(BlockHolds(overlays, 119, w.files["xt.tpr"]) && BlockHolds(overlays, 120, w.files["xt.cat"]));
+    CHECK(PlaceholdersIn(overlays, 73, 121) == 44);
+  }
+  {  // the retail suit's entry stopped being an empty slot: the block changes nothing about that recheck
+    const ImportStatus s = LoadImport(w.import, w.game, g.guest);
+    PokeEntry(w.game / "chrone.afs", 66, 4, 0x00);
+    std::string error;
+    CHECK(BuildOverlays(s, w.game, g.guest, &error, {}, true).empty());
+    CHECK(error == "chrone.afs changed since the import was checked (entry 66)");
+  }
+  {  // a retail suit on a filled slot is still skipped, the extras load
+    const ImportStatus s = LoadImport(w.import, w.game, g.guest);
+    CHECK(s.suits.size() == 2 && s.skipped.size() == 1);
+    CHECK(SkippedAt(s, 0) == "vks_ch_d c0: file 270 (entry 66 of chrone.afs) is not an empty costume slot (it holds data)");
+    if (s.suits.size() == 2) CHECK(s.suits[0].suit.body_tpr == 1640 && s.suits[1].suit.body_tpr == 1686);
+  }
+  // A second table that puts the extras' files on filled entries, and archives that are not there: an extra suit asks neither.
+  const uint32_t table = 0x50000000;
+  for (uint32_t i = 0; i < 48; ++i) {
+    const std::vector<uint8_t> row = doa4::file_rows::RowBytes(4, uint16_t(i));
+    for (uint32_t b = 0; b < 4; ++b) g.guest.write(table + 4 * i + b, row[b]);
+  }
+  doa4::file_rows::Install({table, 48});
+  Write(w.game / "chrtwo.afs", DistinctArchive(128, {}));
+  {
+    const ImportStatus s = LoadImport(w.import, w.game, g.guest);
+    CHECK(s.suits.size() == 2 && s.skipped.size() == 1);
+  }
+  std::error_code ec;
+  for (const char* name : {"chrone.afs", "chrtwo.afs", "chrthree.afs"}) fs::remove(w.game / name, ec);
+  {
+    const ImportStatus s = LoadImport(w.import, w.game, g.guest);
+    CHECK(s.suits.size() == 2 && s.skipped.size() == 1);
+    CHECK(SkippedAt(s, 0) == "vks_ch_d c0: chrone.afs is missing or not an AFS archive");
+  }
+}
+
+// load_extra_bad_sha: an extra suit's files keep their size and SHA-1 checks: one changed byte, same size, in either file.
+static void TestLoadExtraBadSha() {
+  World w;
+  FakeGuest g;
+  const std::string text = "doax2-suits 1\nconverter test\n" +
+                           w.Line("suit 5 own:7 269 270 509 510 vks_ch_d 0", "ka", 1) +
+                           w.Line("suit 13 append 1640 1641 543 544 vay_cs_x 0", "xa", 3) +
+                           w.Line("suit 0 append 1642 1643 - - vti_cs_y 0", "xt", 5);
+  WriteText(w.import / "manifest.txt", text);
+  for (const char* name : {"xa.tpr", "xa.cat"}) {
+    std::vector<uint8_t> changed = w.files[name];
+    changed[100] ^= 1;
+    Write(w.import / name, changed);
+    {
+      const ImportStatus s = LoadImport(w.import, w.game, g.guest);
+      CHECK(s.problem.empty() && s.suits.size() == 2 && s.skipped.size() == 1);
+      CHECK(SkippedAt(s, 0) == "vay_cs_x c0: " + std::string(name) + " does not match its checksum");
+      if (s.suits.size() == 2) CHECK(s.suits[0].suit.body_tpr == 269 && s.suits[1].suit.body_tpr == 1642);
+    }
+    Write(w.import / name, w.files[name]);  // put back for the next one
+  }
+  std::vector<uint8_t> longer = w.files["xa.cat"];
+  longer.push_back(0);
+  Write(w.import / "xa.cat", longer);
+  const ImportStatus s = LoadImport(w.import, w.game, g.guest);
+  CHECK(s.suits.size() == 2 && s.skipped.size() == 1);
+  CHECK(SkippedAt(s, 0) == "vay_cs_x c0: xa.cat is 701 bytes, the manifest says 700");
+}
+
+// mark_empty_extra: after Apply, over the block's overlay and with the block's second table, a model whose extra files the
+// block holds is not marked and one whose files it does not hold is. Every retail entry is data, so only the block's can mark.
+static void TestMarkEmptyExtra() {
+  PutBackNoSecond put_back;
+  World w;
+  FakeGuest g;
+  WriteSlotArchives(w, {});
+  const LoadedSuit a = HandSuit("vks_xx_a", 1640, 1641, Content(71, 5000), Content(73, 700));
+  const LoadedSuit b = HandSuit("vks_xx_b", 1642, 1643, Content(75, 5000), Content(77, 700));
+  std::vector<Suit> suits = {a.suit, b.suit};
+  for (Suit& s : suits) {
+    s.character = 5;
+    s.part_tpr = 509;
+    s.part_cat = 510;
+  }
+  uint32_t next_block = 0x40000000;
+  const doa4::costumes::ApplyResult applied = doa4::costumes::Apply(
+      g.guest,
+      [&](uint32_t size) {
+        const uint32_t block = next_block;
+        next_block += (size + 31) / 32 * 32;
+        return block;
+      },
+      suits);
+  CHECK(applied.applied.size() == 2 && applied.errors.empty() && applied.guard.records[5] == 33);  // models 31 and 32
+  const uint32_t table = 0x50000000;
+  const std::vector<uint8_t> rows = extra::SecondTable();
+  for (size_t i = 0; i < rows.size(); ++i) g.guest.write(table + uint32_t(i), rows[i]);
+  const auto marks = [&](const std::vector<LoadedSuit>& held) {
+    ImportStatus status;
+    status.suits = held;
+    std::string error;
+    const Overlays overlays = BuildOverlays(status, w.game, g.guest, &error, {}, true);
+    CHECK(error.empty() && BlockEntryCount(overlays) == 121);
+    doa4::costumes::GuardState state = applied.guard;
+    CHECK(MarkEmptySlots(&state, g.guest, w.game, overlays).empty());
+    return MarksOf(state);
+  };
+  doa4::file_rows::Install({table, 48});
+  CHECK((marks({}) == Marks{{5, 31}, {5, 32}}));  // precondition: neither held, both marked
+  CHECK((marks({a}) == Marks{{5, 32}}));
+  CHECK((marks({b}) == Marks{{5, 31}}));
+  CHECK(marks({a, b}).empty());
+  doa4::file_rows::Install({});  // the control: no second table, no location for 1640 and up
+  CHECK(marks({}).empty());
+}
+
+// The first 34 picks' body pairs (the ones on the game's own slots): file numbers, and where the image's file table puts
+// them (archive and the .tpr's entry; the .cat is the next entry). From the slot strings in
 // the author's picks catalogue (a JSON file, not in this repository); numbers only, no game bytes.
 struct Pick {
   uint16_t tpr, cat;
@@ -1543,7 +2011,7 @@ static const Pick kPicks[] = {
     {451, 452, "chrthree.afs", 46},
 };
 
-// Against the real archives: every one of the 34 picks' body files is an empty slot (16 bytes of
+// Against the real archives: every one of the first 34 picks' body files is an empty slot (16 bytes of
 // 0x77) where the file table says, no two picks share an entry, and the 16-byte entries of the
 // three archives are exactly the 68 + 1 the filler rule was derived from.
 static void CheckRealPicks(const fs::path& game, const doa4::GuestBytes& guest) {
@@ -1623,17 +2091,19 @@ static uint32_t GameLookup(const FakeGuest& g, uint32_t c, uint32_t costume, uin
   return g.guest.Read(list + uint32_t(index));
 }
 
-// The 15 own suits of the all34 import (the `suit <char> own:<model>` lines of its manifest):
-// (character, model).
+// The 14 own suits of an import (the `suit <char> own:<model>` lines of its manifest = the rows of kRows in
+// doa4_suits_picks.h that are not kAppend; every other row, extras included, is appended): (character, model).
+// Kasumi's (5, 9) is not one: vks_on_o is appended because her model 9 draws nothing (picks.h).
 static const std::pair<uint32_t, uint32_t> kOwnSuits[] = {
-    {5, 7}, {5, 8}, {5, 9}, {21, 4}, {10, 2}, {10, 9}, {10, 13}, {7, 4},
+    {5, 7}, {5, 8}, {21, 4}, {10, 2}, {10, 9}, {10, 13}, {7, 4},
     {20, 2}, {20, 3}, {12, 7}, {12, 0}, {12, 3}, {12, 4}, {1, 5}};
 
 // The census: every (character, model) of the UNPATCHED image whose body .tpr or .cat is an empty
 // slot in the game's own archives (68 slots of 0x77: 16 in chrone, 38 in chrtwo, 14 in chrthree).
 // Taken from the run below and agreed by an independent script that reads the archives' TOCs and
-// the image's tables with its own parser. 15 are the own suits' models; the other 21 are dummy
-// models that share a slot with a suit (Kasumi's (23, 7..9) share (5, 7..9)'s files, and so on).
+// the image's tables with its own parser. 14 are the own suits' models; the other 22 share a slot with a
+// suit: (5, 9), whose files (273/274) vks_on_o's appended record reads, and 21 dummy models (Kasumi's
+// (23, 7..9) share (5, 7..9)'s files, and so on).
 static const std::pair<uint32_t, uint32_t> kCensus[] = {
     {0, 3},   {1, 5},   {2, 4},   {3, 4},   {5, 7},   {5, 8},   {5, 9},   {6, 4},   {7, 4},
     {10, 1},  {10, 2},  {10, 9},  {10, 13}, {10, 14}, {10, 15}, {10, 16}, {10, 17}, {10, 18},
@@ -1659,7 +2129,7 @@ static void CheckRealMarks(const fs::path& game) {
   CHECK(pinned.size() == 36 && census == pinned);
   CHECK(census.count({5, 7}));  // Kasumi model 7: her own suit's slot
   for (const auto& own : kOwnSuits) CHECK(census.count(own));
-  CHECK(Marks(std::begin(kOwnSuits), std::end(kOwnSuits)).size() == 15);
+  CHECK(Marks(std::begin(kOwnSuits), std::end(kOwnSuits)).size() == 14);
   // NO model a player can reach through the game's own lookup (any costume below max, any variant)
   // is marked: marking one would change the unmodified game. Characters 22 and 23 keep their list
   // outside the image (0x831A649F, not a costume list in the image: costumes::CheckSuit refuses
@@ -1684,15 +2154,24 @@ static void CheckRealMarks(const fs::path& game) {
   CHECK(reachable_and_marked.empty());
 }
 
-// With the all34 import (DOA4_SUITS_IMPORT_DIR=<that folder>): the overlays serve the 34 suits'
-// files, so the models that read those slots are no longer empty. None of the 15 own suits' models
-// stays marked; every census model whose body file is one of the 68 replaced entries goes (the 15
-// own models and the 21 dummies that share their slots); the guard on Apply's tables marks none,
-// and marks the 19 appended models when the overlays are left out.
+// With a real import (DOA4_SUITS_IMPORT_DIR=<that folder>): the all34 one, or one of all 58 (X040 Task 10c: the 24 extra
+// suits' files are in the block, which the overlays then hold and the second table, installed here, gives a place; no retail
+// slot is theirs, so every number below is the same for both). The overlays serve the 34 suits'
+// files, so the models that read those slots are no longer empty. None of the 14 own suits' models
+// stays marked; every census model whose body file is one of the 68 replaced entries goes (the 14
+// own models and the 22 that share their slots); the guard on Apply's tables marks none,
+// and marks the 20 appended records of rows 0-33 when the overlays are left out.
 static void CheckRealMarksWithImport(const fs::path& game, const fs::path& import) {
+  PutBackNoSecond put_back;
   FakeGuest g;
   const ImportStatus s = LoadImport(import, game, g.guest);
-  CHECK(s.problem.empty() && s.skipped.empty() && s.suits.size() == 34);
+  const bool block = s.suits.size() == 58;
+  CHECK(s.problem.empty() && s.skipped.empty() && (s.suits.size() == 34 || block));
+  const size_t extras = size_t(std::count_if(s.suits.begin(), s.suits.end(), [](const LoadedSuit& l) {
+    return extra::IsExtraPair(l.suit.body_tpr, l.suit.body_cat);
+  }));
+  CHECK(extras == (block ? 24u : 0u));
+  std::printf("  real import: %zu suits, %zu of them extra\n", s.suits.size(), extras);
   Marks own;
   Slots replaced;
   for (const LoadedSuit& l : s.suits) {
@@ -1701,11 +2180,13 @@ static void CheckRealMarksWithImport(const fs::path& game, const fs::path& impor
       if (const auto loc = doa4::costumes::FileLocation(g.guest, file)) replaced.insert({loc->archive, loc->entry});
     }
   }
+  PrintMarks("  own models of the import", own);
   CHECK(own == Marks(std::begin(kOwnSuits), std::end(kOwnSuits)));  // the literal above is the manifest's
   CHECK(replaced.size() == 68);
   std::string error;
-  const Overlays overlays = BuildOverlays(s, game, g.guest, &error);
+  const Overlays overlays = BuildOverlays(s, game, g.guest, &error, {}, block);
   CHECK(error.empty() && overlays.size() == 3);
+  CHECK(BlockEntryCount(overlays) == (block ? 121u : 73u));
   doa4::costumes::GuardState state = doa4::costumes::ReadGuardState(g.guest);
   CHECK(MarkEmptySlots(&state, g.guest, game, overlays).empty());
   const Marks after = MarksOf(state);
@@ -1715,7 +2196,7 @@ static void CheckRealMarksWithImport(const fs::path& game, const fs::path& impor
   for (const auto& m : census) {
     if (!served.count(m)) want.insert(m);
   }
-  PrintMarks("real census, all34 overlays", after);
+  PrintMarks("real census, all58 overlays", after);
   CHECK(after == want);
   for (const auto& m : own) CHECK(!after.count(m));
   CHECK(census.size() - after.size() == 36 && after.empty());  // every census model reads a slot a suit fills
@@ -1723,7 +2204,13 @@ static void CheckRealMarksWithImport(const fs::path& game, const fs::path& impor
   FakeGuest h;
   const ImportStatus s2 = LoadImport(import, game, h.guest);
   std::string error2;
-  const Overlays overlays2 = BuildOverlays(s2, game, h.guest, &error2);
+  const Overlays overlays2 = BuildOverlays(s2, game, h.guest, &error2, {}, block);
+  if (block) {
+    const uint32_t table = 0x50000000;
+    const std::vector<uint8_t> rows = extra::SecondTable();
+    for (size_t i = 0; i < rows.size(); ++i) h.guest.write(table + uint32_t(i), rows[i]);
+    doa4::file_rows::Install({table, extra::kFiles});
+  }
   uint32_t next_block = 0x40000000;
   const doa4::costumes::ApplyResult applied = doa4::costumes::Apply(
       h.guest,
@@ -1733,13 +2220,16 @@ static void CheckRealMarksWithImport(const fs::path& game, const fs::path& impor
         return block;
       },
       SuitsOf(s2));
-  CHECK(error2.empty() && applied.applied.size() == 34 && applied.errors.empty());
+  CHECK(error2.empty() && applied.applied.size() == s.suits.size() && applied.errors.empty());
   doa4::costumes::GuardState with = applied.guard, without = applied.guard;
   CHECK(MarkEmptySlots(&with, h.guest, game, overlays2).empty());
   CHECK(MarkEmptySlots(&without, h.guest, game, {}).empty());
-  PrintMarks("patched tables, all34 overlays", MarksOf(with));
+  PrintMarks("patched tables, all58 overlays", MarksOf(with));
   CHECK(MarksOf(with).empty());
-  CHECK(MarksOf(without).size() == 36 + 19);  // the census plus the 19 appended models (no overlay: still empty slots)
+  // the census plus the 20 appended records of rows 0-33 (no overlay: still empty slots; vks_on_o's is one, see kOwnSuits);
+  // the extras' entries are past the archive's end, so MarkEmptySlots skips them
+  std::printf("  marked without overlays: %zu (census %zu)\n", MarksOf(without).size(), census.size());
+  CHECK(MarksOf(without).size() == 36 + 20);
 }
 
 // Task 5, on the game's own avt.afs (read-only): one colour-sized extra (3,758,080 bytes, Alpha's body tpr's size) in entry
@@ -1803,6 +2293,17 @@ static void TestRealGameFolder() {
           EntryHolds(overlays, "chrone.afs", 72, w.files["ay.cat"]) &&
           EntryHolds(overlays, "chrtwo.afs", 79, w.files["li.cat"]));
   }
+  // The real chrone.afs has the entry count the extra swimsuits' block is built on, and the block goes over it.
+  {
+    const auto chrone = doa4::afs::FileSource::Open(game / "chrone.afs");
+    const std::optional<doa4::afs::Toc> toc = chrone ? doa4::afs::ReadToc(*chrone, nullptr) : std::nullopt;
+    CHECK(toc && toc->count == extra::kRetailEntries && toc->count == 73);
+    std::string error;
+    const Overlays block = BuildOverlays(ImportStatus{}, game, g.guest, &error, {}, true);
+    CHECK(error.empty() && block.size() == 1);
+    CHECK(BlockEntryCount(block) == 121 && PlaceholdersIn(block, 73, 121) == 48);
+    std::printf("real chrone.afs: %u entries, %u with the extra block\n", toc ? toc->count : 0u, BlockEntryCount(block));
+  }
   // A pair that is real data in the game (Ayane's head-part files, chrthree 138/139) is refused
   // as a body. Its head part is her own (543/544, one of her records' pairs), so the head-part
   // check passes and it is the slot check that speaks.
@@ -1858,7 +2359,7 @@ static std::string DifferenceFromPicks(const std::vector<Suit>& suits) {
 
 static void TestPicksTable() {
   const std::vector<Suit> picks = PickSuits();
-  CHECK(picks.size() == 34);
+  CHECK(picks.size() == 58);
   // A real manifest's rules hold for the table: ParseManifest refuses a repeated file, placeholder or label.
   Manifest m;
   m.converter = "picks";
@@ -1879,17 +2380,24 @@ static void TestPicksTable() {
   for (const Pick& p : kPicks) ++slots[{p.tpr, p.cat}];
   size_t found = 0;
   for (const Suit& s : picks) found += slots.count({s.body_tpr, s.body_cat});
-  CHECK(found == 34);
+  CHECK(found == 34);  // the first 34; the other 24 are in the extra block
+  size_t in_block = 0;
+  for (const Suit& s : picks) in_block += extra::IsExtraPair(s.body_tpr, s.body_cat);
+  CHECK(in_block == 24);
   // Per girl, as the catalogue has them.
   std::map<int, int> per;
   for (const Suit& s : picks) ++per[s.character];
-  CHECK(per[5] == 4 && per[13] == 3 && per[21] == 4 && per[10] == 4 && per[7] == 4 && per[15] == 3 && per[20] == 4 && per[12] == 4 &&
-        per[1] == 4);
+  CHECK(per[5] == 7 && per[13] == 3 && per[21] == 6 && per[10] == 8 && per[7] == 7 && per[15] == 6 && per[20] == 7 && per[12] == 7 &&
+        per[1] == 7);
   // Pinned for a run with no real manifest: the SHA-1 of the table's own lines, derived by a script from the real manifest
   // (a real 34-suit import's manifest: each line's first nine words, its file names, size 0, no hash), not from this table.
+  // X040 Task 5: Helena's bow heads (vhe_cm_a 585/586, vhe_dl_l 589/590); derived from doax2_work/oracle_040/manifest.txt
+  // by np_runs/x040/task5/picks_lines_sha1.py, whose control (the two rows put back to 591/592) gives the old a2eff192....
+  // X040 Task 10c: all 58 lines of doax2_work/oracle_058/manifest.txt by np_runs/x040/task10c/gen_rows.py, whose control (the
+  // first 34 lines) gives the old e596abaf....
   std::string lines;
   for (const Suit& s : picks) lines += FormatSuitLine(s);
-  CHECK(doa4::gamefiles::Sha1Hex(lines.data(), lines.size()) == "a2eff1921139fa78fb21f38a0e40b40efb2e1289");
+  CHECK(doa4::gamefiles::Sha1Hex(lines.data(), lines.size()) == "9d58585c6bf8889050aa776d3f0d8175f86c973b");
   // The instrument can see each field: one change each, every one named.
   const std::vector<Suit> base = picks;
   CHECK(DifferenceFromPicks(base).empty());
@@ -1908,6 +2416,103 @@ static void TestPicksTable() {
   CHECK(seen([](Suit& s) { s.colour = 1; }));
   CHECK(seen([](Suit& s) { s.tpr.name = "x"; }));
   CHECK(seen([](Suit& s) { s.cat.name = "x"; }));
+}
+
+// picks_extra_rows (X040 Task 10c): rows 0-33 are the base commit's (8d24422, copied by script from git show, not from the
+// table under test), so no existing costume moves; rows 34-57 are appended records on files 1640 + 2i and 1641 + 2i, with
+// the head part pairs, girls, designs and colours of the recon table the files were numbered by.
+static const picks::Row kOldRows[] = {
+    {5, 7, 269, 270, 509, 510, "vks_ch_d", 0},
+    {5, 8, 271, 272, 509, 510, "vks_cs_a", 0},
+    {5, -1, 273, 274, 509, 510, "vks_on_o", 0},
+    {5, -1, 349, 350, 509, 510, "vks_hn_i", 0},
+    {13, -1, 275, 276, 543, 544, "vay_cs_b", 0},
+    {13, -1, 211, 212, 543, 544, "vay_on_k", 0},
+    {13, -1, 235, 236, 543, 544, "vay_sk_d", 0},
+    {21, 4, 481, 482, 559, 560, "vht_cs_f", 0},
+    {21, -1, 347, 348, 559, 560, "vht_sp_h", 0},
+    {21, -1, 345, 346, 559, 560, "vht_on_e", 0},
+    {21, -1, 245, 246, 559, 560, "vks_wi_b", 0},
+    {10, 2, 321, 322, 569, 570, "vco_cs_i", 0},
+    {10, -1, 319, 320, 569, 570, "vco_sk_c", 0},
+    {10, 9, 335, 336, 569, 570, "vhe_on_c", 0},
+    {10, 13, 343, 344, 569, 570, "vco_ch_f", 0},
+    {7, 4, 295, 296, 585, 586, "vhe_cm_a", 0},
+    {7, -1, 285, 286, 591, 592, "vhe_on_d", 0},
+    {7, -1, 365, 366, 591, 592, "vhe_sk_a", 0},
+    {7, -1, 383, 384, 589, 590, "vhe_dl_l", 0},
+    {15, -1, 355, 356, 545, 546, "vls_cs_h", 0},
+    {15, -1, 353, 354, 545, 546, "vls_on_j", 1},
+    {15, -1, 351, 352, 545, 546, "vls_sp_a", 0},
+    {20, 2, 463, 464, 557, 558, "vcr_cs_g", 0},
+    {20, 3, 465, 466, 557, 558, "vcr_on_n", 0},
+    {20, -1, 385, 386, 557, 558, "vcr_ch_e", 0},
+    {20, -1, 407, 408, 557, 558, "vcr_cm_c", 0},
+    {12, 7, 381, 382, 517, 518, "vle_cs_c", 0},
+    {12, 0, 367, 368, 517, 518, "vle_on_i", 2},
+    {12, 3, 373, 374, 517, 518, "vle_sk_h", 0},
+    {12, 4, 375, 376, 517, 518, "vle_dl_a", 0},
+    {1, 5, 225, 226, kNoPart, kNoPart, "vtn_cs_e", 0},
+    {1, -1, 431, 432, kNoPart, kNoPart, "vtn_ch_i", 0},
+    {1, -1, 449, 450, kNoPart, kNoPart, "vtn_sh_c", 0},
+    {1, -1, 451, 452, kNoPart, kNoPart, "vls_on_b", 1},
+};
+static const struct {
+  uint8_t character;
+  uint16_t part_tpr, part_cat;
+  const char* design;
+  int colour;
+} kExtraRows[] = {
+    {5, 509, 510, "vks_sp_d", 0},
+    {5, 509, 510, "vks_ch_d", 1},
+    {5, 509, 510, "vle_hn_a", 0},
+    {21, 559, 560, "vht_sh_g", 2},
+    {21, 559, 560, "vht_on_e", 3},
+    {10, 569, 570, "vco_sh_f", 0},
+    {10, 569, 570, "vhe_on_l", 0},
+    {10, 569, 570, "vco_ch_f", 1},
+    {10, 569, 570, "vco_ch_f", 2},
+    {7, 591, 592, "vhe_on_l", 2},
+    {7, 585, 586, "vhe_cm_a", 1},
+    {7, 591, 592, "vhe_cs_d", 0},
+    {15, 545, 546, "vay_wi_c", 1},
+    {15, 545, 546, "vls_tk_a", 2},
+    {15, 545, 546, "vls_tk_a", 1},
+    {20, 557, 558, "vcr_sp_c", 0},
+    {20, 557, 558, "vcr_hn_c", 0},
+    {20, 557, 558, "vtn_on_m", 1},
+    {12, 517, 518, "vle_tk_c", 1},
+    {12, 517, 518, "vle_sh_b", 1},
+    {12, 517, 518, "vle_sh_b", 2},
+    {1, kNoPart, kNoPart, "vtn_on_y", 0},
+    {1, kNoPart, kNoPart, "vtn_sp_e", 2},
+    {1, kNoPart, kNoPart, "vtn_tk_b", 1},
+};
+static void TestPicksExtraRows() {
+  static_assert(std::size(kOldRows) == 34 && std::size(kExtraRows) == 24);
+  const size_t rows = std::size(picks::kRows);
+  CHECK(rows == 58);  // picks_extra_rows
+  size_t old_same = 0, extra_same = 0;
+  for (size_t i = 0; i < 34 && i < rows; ++i) {
+    const picks::Row &r = picks::kRows[i], &o = kOldRows[i];
+    const bool same = r.character == o.character && r.own_model == o.own_model && r.body_tpr == o.body_tpr &&
+                      r.body_cat == o.body_cat && r.part_tpr == o.part_tpr && r.part_cat == o.part_cat &&
+                      std::string(r.design) == o.design && r.colour == o.colour;
+    if (!same) std::printf("  (picks_extra_rows: row %zu, %s, is not the base commit's)\n", i, r.design);
+    old_same += same;
+  }
+  for (size_t i = 0; i < 24 && 34 + i < rows; ++i) {
+    const picks::Row& r = picks::kRows[34 + i];
+    const auto& e = kExtraRows[i];
+    const bool same = r.character == e.character && r.own_model == -1 && r.body_tpr == 1640 + 2 * i &&
+                      r.body_cat == 1641 + 2 * i && r.part_tpr == e.part_tpr && r.part_cat == e.part_cat &&
+                      std::string(r.design) == e.design && r.colour == e.colour;
+    if (!same) std::printf("  (picks_extra_rows: row %zu, %s c%d, differs)\n", 34 + i, r.design, r.colour);
+    extra_same += same;
+  }
+  std::printf("picks_extra_rows: %zu/34 old rows, %zu/24 extra rows\n", old_same, extra_same);
+  CHECK(old_same == 34);    // picks_extra_rows
+  CHECK(extra_same == 24);  // picks_extra_rows
 }
 
 // Env-gated, as the disc's checks are: DOA4_SUITS_MANIFEST_REAL=<a real import's manifest.txt>.
@@ -1980,6 +2585,33 @@ static void TestImportChecksum() {
   CHECK(IsPick(s2));
 }
 
+// picks_checksum (X040 Task 10c): an extra suit is part of what makes two imports the same: (a) the first 34, (b) those and
+// extra 34, (c) those and extras 34 and 35 are three checksums, and (c) with extra 35 left out is (b). Every value comes from
+// the code under test; only equality and inequality are asserted.
+static void TestPicksChecksum() {
+  const bool have = PickSuits().size() >= 36;
+  CHECK(have);  // picks_checksum: the table holds extra suits
+  if (!have) return;
+  const auto held = [](size_t i) { return PickWithFiles(i, Content(int(300 + 2 * i), 64), Content(int(301 + 2 * i), 64)); };
+  std::vector<Suit> a;
+  for (size_t i = 0; i < 34; ++i) a.push_back(held(i));
+  std::vector<Suit> b = a, c = a;
+  b.push_back(held(34));
+  c.push_back(held(34));
+  c.push_back(held(35));
+  std::set<std::string> hashes;  // precondition: no two files of the fixture hold the same bytes
+  for (const Suit& s : c) hashes.insert({s.tpr.sha1, s.cat.sha1});
+  CHECK(hashes.size() == 72);
+  const std::string sa = ImportChecksum(StatusOf(a)), sb = ImportChecksum(StatusOf(b)), sc = ImportChecksum(StatusOf(c));
+  CHECK(sa.size() == 40 && sb.size() == 40 && sc.size() == 40);
+  CHECK(sa != sb);  // picks_checksum: an extra suit more
+  CHECK(sb != sc);  // picks_checksum: one more, or left out
+  CHECK(sa != sc);
+  std::vector<Suit> without = c;
+  without.pop_back();
+  CHECK(ImportChecksum(StatusOf(without)) == sb);  // picks_checksum: the same lines, the same checksum
+}
+
 // A session: SessionFiles leaves the loaded suits that are picks; the tables come from the picks whatever this PC holds; a model
 // whose file this PC lacks is an empty slot to the guard, so the load request goes to her first costume.
 static void TestSessionFilesAndGuard() {
@@ -2026,7 +2658,7 @@ static void TestSessionFilesAndGuard() {
   };
   const doa4::costumes::ApplyResult ra = build(with_files), rb = build(no_files);
   CHECK(with_files.bytes == no_files.bytes);  // the tables, byte for byte, whatever each PC holds
-  CHECK(ra.applied.size() == 34 && rb.applied.size() == 34);
+  CHECK(ra.applied.size() == 58 && rb.applied.size() == 58);
 
   doa4::costumes::GuardState ga = ra.guard, gb = rb.guard;
   CHECK(MarkEmptySlots(&ga, with_files.guest, w.game, overlays).empty());
@@ -2057,9 +2689,20 @@ int main() {
   TestBadManifest();
   TestManifestSizeLimit();
   TestPicksTable();
+  TestPicksExtraRows();
   TestPicksAgainstRealManifest();
   TestImportChecksum();
+  TestPicksChecksum();
   TestBuildOverlaysExtraOnly();  // no suits: needs no tables
+  TestSecondTableRows();  // the extra block (Task 10b): the rows that read no costume table
+  TestIsExtraPair();
+  TestBlockOnTruthTable();
+  TestExtraSuitsHeld();
+  TestBlockOverlay();
+  TestBlockOverlayTwoSuits();
+  TestBlockNoSuitsHeld();
+  TestBlockWrongEntryCount();
+  TestBlockOffRefused();
   std::string why;
   if (const std::optional<doa4_test::CostumeImage> image = doa4_test::LoadCostumeImage(&why)) {
     g_image = &*image;
@@ -2099,6 +2742,10 @@ int main() {
     TestMarkAppliedTables();
     TestMarkAppendedEntries();
     TestClassifySlotExposed();
+    TestLoadExtra();
+    TestLoadExtraBadSha();
+    TestBlockOffBytes();
+    TestMarkEmptyExtra();
     TestRealGameFolder();
     TestSessionFilesAndGuard();
   } else if (doa4_test::ReportNoImage("suits: the sections on the image's costume tables", why)) {

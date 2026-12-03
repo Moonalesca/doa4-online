@@ -163,6 +163,7 @@ vanilla | tests/host/vanilla_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 !setup_win | windows header: tests/host/setup_win_host_test.cpp:7 windows.h
 !speakers | needs the SDK: ../rexglue-sdk/thirdparty/tomlplusplus/include
 !suitconv_convert | windows header: tests/host/suitconv_synth.h:7 windows.h
+!suitconv_fixes_posix | other: an include that is in no repo folder (src/doa4_gamefiles.cpp:9 crypto/TinySHA1.hpp)
 !suitconv_golden | windows header: tests/host/suitconv_synth.h:7 windows.h
 !suitconv_inputs | windows header: tests/host/suitconv_synth.h:7 windows.h
 !suitconv_job | windows header: tests/host/suitconv_synth.h:7 windows.h

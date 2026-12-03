@@ -5,6 +5,7 @@
 
 #include "../../src/doa4_costumes.h"
 #include "../../src/doa4_file_rows.h"
+#include "../../src/doa4_suits_extra.h"
 #include "../../src/doa4_suits_picks.h"
 #include "../../src/doa4_tweaks.h"
 
@@ -210,6 +211,13 @@ static void ExpectCheck(const Suit& s, const std::string& want) {
   const bool ok = want.empty() ? why.empty() : why.find(want) != std::string::npos;
   if (!ok) std::printf("  %s: want '%s', got '%s'\n", s.design.c_str(), want.c_str(), why.c_str());
   CHECK(ok);
+}
+
+// As ExpectCheck, but the whole reason is compared (ExpectCheck and ExpectCheckOn look for a part of it).
+static void ExpectCheckExactOn(const FakeGuest& g, const Suit& s, const std::string& want) {
+  const std::string why = CheckSuit(g.guest, s);
+  if (why != want) std::printf("  %s: want exactly '%s', got '%s'\n", s.design.c_str(), want.c_str(), why.c_str());
+  CHECK(why == want);
 }
 
 static void TestCheckSuit() {
@@ -637,17 +645,17 @@ static std::map<uint32_t, uint8_t> SessionTables(bool boxes, ApplyResult* out) {
   }
   std::vector<std::string> refused;
   const std::vector<Suit> fit = doa4::costumes::Fitting(g.guest, doa4::suits::PickSuits(), &refused);
-  CHECK(refused.empty());  // all 34 pass CheckSuit on the image's real tables, boxes or not
-  CHECK(fit.size() == 34);
+  CHECK(refused.empty());  // all 58 pass CheckSuit on the image's real tables, boxes or not
+  CHECK(fit.size() == 58);
   *out = Apply(g.guest, g.alloc, fit);
   CarrySuits(g, patcher, *out);
   return g.bytes;
 }
 
-static constexpr uint32_t g_table_bytes_list_at = 30;  // inside Kasumi's list of 28 + 4 models
+static constexpr uint32_t g_table_bytes_list_at = 30;  // inside Kasumi's list of 28 + 7 models
 
 // Ruling C60 (Task 9): the limit is shared by Apply and TweakPatcher::CarrySuits in a match process too, so raising it must
-// change nothing for 0.3.8's largest match input: every Extras box on (as SetUpExtras), every pick (the 34 PickSuits through
+// change nothing for 0.3.8's largest match input: every Extras box on (as SetUpExtras), every pick (the 58 PickSuits through
 // Fitting, as SetUpSuits in a session) and every colour slot (the 7 rows of src/doa4_colour_costumes.cpp:21-27, as
 // TableExtras builds them: character, tpr_file, cat_file, replaces, "colour <name>"), then CarrySuits with AppendedModels.
 static Extra MakeExtra(uint8_t c, uint16_t tpr, uint16_t cat, int replaces, const char* label);
@@ -666,14 +674,32 @@ struct MatchRun {
   std::vector<std::string> box_on;       // each costume box switched on again afterwards: its refusal, or empty
 };
 
-static MatchRun RunMatchInput(uint32_t costume_limit) {
+// `second_table` (X040 Task 10d): the match process with the extra block on, which installs the second file table (files
+// 1640-1687 = chrone.afs entries 73-120, suits::extra::SecondTable) after the Extras boxes and before Fitting and Apply, its
+// rows in a block from the same allocator. The run uninstalls it before returning; `table_took` says FileLocation read file
+// 1640 through it while it was installed (the install's positive control).
+static MatchRun RunMatchInput(uint32_t costume_limit, bool second_table = false, bool* table_took = nullptr) {
   namespace tw = doa4::tweaks;
+  namespace fr = doa4::file_rows;
   FakeGuest g;
   tw::TweakPatcher patcher;
   AllBoxesOn(g, patcher);
+  CHECK(fr::Installed().count == 0);  // precondition: no table left over from another test
+  if (second_table) {
+    const std::vector<uint8_t> rows = doa4::suits::extra::SecondTable();
+    const uint32_t at = g.alloc(uint32_t(rows.size()));
+    for (size_t i = 0; i < rows.size(); ++i) g.bytes[at + uint32_t(i)] = rows[i];
+    fr::Install(fr::Second{at, doa4::suits::extra::kFiles});
+    const std::optional<FileLoc> loc = FileLocation(g.guest, 1640);
+    const std::optional<FileLoc> last = FileLocation(g.guest, 1687);
+    const bool took = at != 0 && loc && std::string(loc->archive) == "chrone.afs" && loc->entry == 73 && last &&
+                      std::string(last->archive) == "chrone.afs" && last->entry == 120;
+    CHECK(took);
+    if (table_took) *table_took = took;
+  }
   std::vector<std::string> refused;
   const std::vector<Suit> fit = doa4::costumes::Fitting(g.guest, doa4::suits::PickSuits(), &refused);
-  CHECK(refused.empty() && fit.size() == 34);  // precondition: every pick goes to Apply
+  CHECK(refused.empty() && fit.size() == 58);  // precondition: every pick goes to Apply
   MatchRun m;
   m.result = Apply(g.guest, g.alloc, ColourSlotExtras(), fit, costume_limit);
   m.tables = TableBytes(g.guest, m.result.guard);
@@ -684,6 +710,7 @@ static MatchRun RunMatchInput(uint32_t costume_limit) {
     m.box_on.push_back(patcher.Apply(g.guest, box, true, AnyAddress));
   }
   m.bytes = g.bytes;
+  fr::Install(fr::Second{});  // uninstalled after, on the one return
   return m;
 }
 
@@ -706,9 +733,15 @@ static uint64_t Fnv1a(const std::vector<uint8_t>& bytes) {
 
 static void TestMatchInputSameAt17And255() {
   CHECK(kMaxCostumesLimit == 255);
-  const MatchRun at17 = RunMatchInput(17);
-  const MatchRun at255 = RunMatchInput(kMaxCostumesLimit);
-  // Under 17 nothing reaches the old limit: no refusal, no box refused, every character's maximum below 17.
+  // X040 Task 10d: both runs as the match process with the extra block on (the second table installed, uninstalled after).
+  bool took17 = false, took255 = false;
+  const MatchRun at17 = RunMatchInput(17, true, &took17);
+  const MatchRun at255 = RunMatchInput(kMaxCostumesLimit, true, &took255);
+  CHECK(took17 && took255);
+  CHECK(doa4::file_rows::Installed().count == 0);  // uninstalled after
+  // Up to 17 nothing is refused: no refusal, no box refused, every character's maximum at most 17 (Kokoro's exactly 17 since
+  // X040 Task 10c: 7 of her own, 2 kimonos, 8 suits).
+  CHECK((at255.bytes.count(kMaxTable + 10) ? at255.bytes.at(kMaxTable + 10) : 0) == 17);
   CHECK(at17.result.refused.empty() && at17.result.errors.empty() && at17.carried.empty());
   for (const std::string& why : at17.box_on) CHECK(why.empty());
   for (const std::string& why : at255.box_on) CHECK(why.empty());
@@ -721,8 +754,8 @@ static void TestMatchInputSameAt17And255() {
   }
   std::printf("  C60: maxima by charId after the largest match input: %s (highest %u, charId %u)\n", maxima.c_str(), top, top_char);
   CHECK(top <= 17);
-  // The non-vacuity of the comparison: something went in (34 picks + 7 colour rows) and the tables moved.
-  CHECK(at255.result.applied.size() == 41);
+  // The non-vacuity of the comparison: something went in (58 picks + 7 colour rows) and the tables moved.
+  CHECK(at255.result.applied.size() == 65);
   CHECK(at255.tables.size() > 25 * 14);
   // EQUAL at 17 and at 255: Apply's result, the table bytes, and every guest byte after CarrySuits and the boxes.
   CHECK(SameApplied(at17.result.applied, at255.result.applied));
@@ -735,6 +768,18 @@ static void TestMatchInputSameAt17And255() {
   // "equal at 17 and 255" is not two calls that ignore the argument.
   const MatchRun below = RunMatchInput(top - 1);
   CHECK(!below.result.refused.empty() && !SameApplied(below.result.applied, at255.result.applied));
+  // The same input without the second table (a match process with the block off, as before 10d): the picks and the tables'
+  // contents are the same, because an extra pair is never looked up in a file table (CheckSuit, doa4_costumes.cpp). The guest
+  // bytes are not compared: the table's block moves every later allocation. A CheckSuit that looked an extra pair up would
+  // refuse the 24 here (no row) while the run with the table fits them.
+  const MatchRun no_table = RunMatchInput(kMaxCostumesLimit);
+  CHECK(SameApplied(no_table.result.applied, at255.result.applied));
+  CHECK(no_table.result.refused == at255.result.refused && no_table.result.errors == at255.result.errors);
+  CHECK(no_table.result.guard.records == at255.result.guard.records);
+  for (uint32_t c = 0; c < kCharCount; ++c) {
+    const auto max_of = [&](const MatchRun& m) { return m.bytes.count(kMaxTable + c) ? m.bytes.at(kMaxTable + c) : 0; };
+    CHECK(max_of(no_table) == max_of(at255));
+  }
   std::printf("  C60: table bytes %zu, digest %016llx at 17, %016llx at 255\n", at255.tables.size(),
               static_cast<unsigned long long>(Fnv1a(at17.tables)), static_cast<unsigned long long>(Fnv1a(at255.tables)));
 }
@@ -764,7 +809,7 @@ static void TestPicksMakeTheSameTables() {
     CHECK(a.applied.size() == b.applied.size());
     CHECK(a.errors == b.errors);
     // non-vacuous: every suit went in (no girl is over the limit with the boxes on), and the tables moved
-    CHECK(a.applied.size() == 34);
+    CHECK(a.applied.size() == 58);
     CHECK(a.errors.empty());
     FakeGuest vanilla;
     CHECK(host != vanilla.bytes);
@@ -798,7 +843,7 @@ static void TestPicksMakeTheSameTables() {
   const auto without = SessionTables(false, &b);
   CHECK(with != without);
 
-  // Kasumi's list holds her own 7 and the four suits, in the picks' order, and an append is past her records; Kokoro with her box
+  // Kasumi's list holds her own 7 and her 7 suits, in the picks' order, and an append is past her records; Kokoro with her box
   // on has her two kimonos first. Numbers from the manifest.
   namespace tw = doa4::tweaks;
   FakeGuest g;
@@ -806,12 +851,14 @@ static void TestPicksMakeTheSameTables() {
   AllBoxesOn(g, patcher);
   const std::vector<Suit> fit = doa4::costumes::Fitting(g.guest, doa4::suits::PickSuits(), nullptr);
   const ApplyResult r = Apply(g.guest, g.alloc, fit);
-  CHECK(g.Get(kMaxTable + 5) == 11);
+  CHECK(g.Get(kMaxTable + 5) == 14);
   CHECK(GameLookup(g, 5, 7, 0) == 7);    // vks_ch_d own:7
   CHECK(GameLookup(g, 5, 8, 0) == 8);    // vks_cs_a own:8
   CHECK(GameLookup(g, 5, 9, 0) == 31);   // vks_on_o append: past her 31 records (RecordCount, pinned in TestRecordCounts)
   CHECK(GameLookup(g, 5, 10, 0) == 32);  // vks_hn_i append
-  CHECK(g.Get(kMaxTable + 10) == 13);    // Kokoro: 7 + 2 kimonos + 4 suits
+  CHECK(GameLookup(g, 5, 11, 0) == 33);  // vks_sp_d append: the first extra suit, after her old ones
+  CHECK(GameLookup(g, 5, 13, 0) == 35);  // vle_hn_a append: her last
+  CHECK(g.Get(kMaxTable + 10) == 17);    // Kokoro: 7 + 2 kimonos + 8 suits
   CHECK(GameLookup(g, 10, 9, 0) == 2);   // vco_cs_i own:2, after the kimonos
 }
 
@@ -951,7 +998,8 @@ static void TestCheckSuitEdges() {
   // Each of the two body files must be a character archive file.
   ExpectCheck(MakeSuit(0, -1, 211, 23, kNoPart, kNoPart, "bcat"), "not character archive files");
   ExpectCheck(MakeSuit(0, -1, 23, 212, kNoPart, kNoPart, "btpr"), "not character archive files");
-  // 1640 with no second table installed: no row, so not a character archive file (meaning kept from before Task 2).
+  // 211/1640: refused because the pair touches 1640 and is not one of the extra block's pairs, whatever second table is
+  // installed (10b review M3); the missing-row case itself is FileLocation's rows (ExpectNoFile and the Second{} rows).
   ExpectCheck(MakeSuit(0, -1, 211, 1640, kNoPart, kNoPart, "bend"), "not character archive files");
   // Budgets, Kasumi (0xA00000 / 0x200000): the exact budget fits, one byte more does not.
   ExpectCheck(WithSizes(MakeSuit(5, 7, 269, 270, 509, 510, "kt0"), 0xA00000, 0x200000), "");
@@ -986,6 +1034,62 @@ static void TestCheckSuitEdges() {
     PokeBe16(g, m7 + 6, 509);
     ExpectCheckOn(g, MakeSuit(5, 7, 269, 270, 509, 510, "khalf"), "already has head part 65535/509");
   }
+}
+
+// check_suit_extra: a body pair of the extra swimsuits' block (doa4_suits_extra.h) needs no file table row, so the answer is
+// the same with no second table and with any second table; a pair that touches 1640 or more and is not one of the block's 24
+// pairs is refused whatever second table is installed; an extra pair needs an appended record; every other check is as it was.
+static void TestCheckSuitExtra() {
+  namespace fr = doa4::file_rows;
+  struct PutBackNone {  // ruling C21, also when a check fails
+    ~PutBackNone() { fr::Install(fr::Second{}); }
+  } put_back;
+  CHECK(fr::Installed().count == 0);  // precondition
+  constexpr uint32_t kT = 0x50000000;
+  FakeGuest g;
+  // 60 rows, so 1640-1699 all have one. Rows 0 and 1 (files 1640, 1641) name archives a suit may not use (0 = avt.afs, and 7,
+  // which FileLocation does not name); every other row names chrone.afs, so a look-up would accept the pairs refused below.
+  for (uint32_t i = 0; i < 60; ++i) {
+    PokeBe32(g, kT + 4 * i, (i == 0 ? 0x00000000u : i == 1 ? 0x07000000u : 0x03000000u) | (73 + i));
+  }
+  for (const bool table : {false, true}) {
+    fr::Install(table ? fr::Second{kT, 60} : fr::Second{});
+    CHECK(FileLocation(g.guest, 1642).has_value() == table && FileLocation(g.guest, 1689).has_value() == table);  // precondition
+    ExpectCheckExactOn(g, MakeSuit(5, -1, 1640, 1641, 509, 510, "xfirst"), "");
+    ExpectCheckExactOn(g, MakeSuit(13, -1, 1642, 1643, 543, 544, "xsecond"), "");
+    ExpectCheckExactOn(g, MakeSuit(0, -1, 1686, 1687, kNoPart, kNoPart, "xlast"), "");
+    struct Pair {
+      uint16_t tpr, cat;
+    };
+    for (const Pair& p : {Pair{1640, 270}, Pair{269, 1641}, Pair{1642, 270}, Pair{269, 1643}, Pair{1639, 1640},
+                          Pair{1641, 1640}, Pair{1640, 1643},
+                          Pair{1640, 1640}, Pair{1641, 1641}, Pair{1641, 1642}, Pair{1643, 1644}, Pair{1687, 1688},
+                          Pair{1688, 1689}, Pair{1690, 1691}, Pair{1640, 1689}, Pair{1686, 1689}}) {
+      ExpectCheckExactOn(g, MakeSuit(5, -1, p.tpr, p.cat, 509, 510, "xbad"),
+                         "files " + std::to_string(p.tpr) + "/" + std::to_string(p.cat) + " are not character archive files");
+    }
+    // An extra pair with a record of her own: refused before any record is read (m7 exists and is empty; she has no m40).
+    ExpectCheckExactOn(g, MakeSuit(5, 7, 1640, 1641, 509, 510, "xown7"), "an extra file needs an appended record");
+    ExpectCheckExactOn(g, MakeSuit(5, 40, 1640, 1641, 509, 510, "xown40"), "an extra file needs an appended record");
+    ExpectCheckExactOn(g, MakeSuit(5, 0, 1640, 1641, 509, 510, "xown0"), "an extra file needs an appended record");
+    // The checks around it keep their order and texts: the character and her list before the files, the budgets before the
+    // record, the head part after it. The last one's 1640/1641 is a head part, refused here because row 0 of this guest's
+    // table is avt.afs, not by a rule that block files are never a part (the head-part check still looks such a file up;
+    // ParseManifest keeps parts below 1640: 10b review M5).
+    ExpectCheckExactOn(g, MakeSuit(25, -1, 1640, 1641, kNoPart, kNoPart, "xc25"), "no such character");
+    ExpectCheckExactOn(g, MakeSuit(22, -1, 1640, 1641, kNoPart, kNoPart, "xc22"),
+                       "this character has no costume list in the game data");
+    ExpectCheckExactOn(g, MakeSuit(5, 7, 1640, 1641, 509, 510, "xbig", 0xA00001),
+                       "the model file is 0xA00001 bytes, over her budget of 0xA00000");
+    ExpectCheckExactOn(g, MakeSuit(5, -1, 1640, 1641, kNoPart, kNoPart, "xnopart"),
+                       "a head part is needed (her budget is split with one)");
+    ExpectCheckExactOn(g, MakeSuit(5, -1, 1640, 1641, 543, 544, "xpart"), "head part 543/544 is not one of her head parts");
+    ExpectCheckExactOn(g, MakeSuit(5, -1, 1642, 1643, 1640, 1641, "xpartx"),
+                       "head part files 1640/1641 are not character archive files");
+  }
+  // A retail suit is judged as before with the table installed, and a retail pair still reads the retail rows.
+  ExpectCheckExactOn(g, MakeSuit(5, 7, 269, 270, 509, 510, "xka7"), "");
+  ExpectCheckExactOn(g, MakeSuit(5, -1, 23, 24, 509, 510, "xmot"), "files 23/24 are not character archive files");
 }
 
 // Fix round 1 (I1): the head-part pair a suit names must be a pair one of HER records already uses, and
@@ -2743,6 +2847,7 @@ int main() {
     TestRecordCountOutsideImage();
     TestFileEdges();
     TestCheckSuitEdges();
+    TestCheckSuitExtra();
     TestHeadPartPair();
     TestAllocFailures();
     TestAllocBlocks();

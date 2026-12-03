@@ -109,8 +109,9 @@ std::optional<FileLoc> FileLocation(const GuestBytes& guest, uint32_t file);
 
 // Whether a suit fits this game's tables as they stand: after the Extras boxes, before Apply (a box has already moved her list
 // to the heap; after Apply her records have moved too and a second check of her suits would see other records). Empty when it
-// fits, else why not. A named head part must be a pair one of her own records already uses, and both part files must be
-// character archive files.
+// fits, else why not. Its body files must be character archive files or an extra swimsuit's pair (doa4_suits_extra.h), which
+// needs no row in any file table and an appended record. A named head part must be a pair one of her own records already
+// uses, and both part files must be character archive files.
 std::string CheckSuit(const GuestBytes& guest, const suits::Suit& suit);
 
 // The suits of `suits` that pass CheckSuit, in order: what a session puts in the tables from the picks. It reads only the

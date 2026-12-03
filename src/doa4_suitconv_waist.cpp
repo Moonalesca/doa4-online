@@ -219,8 +219,8 @@ std::optional<int64_t> PrepWaistFit(const core::Model& ref, int64_t t_chest, int
   // ang = lambda P: np.arctan2(np.abs(P[:, 0]), P[:, 2] - zc)   0 = front, pi = back
   // Known gap: numpy's arctan2 and exp on this PC are the C runtime's. The kit's musl Atan2 and Exp are within 1 ulp of
   // them, not bit-equal, so the weights' doubles differ in the last bits for some vertices; after the round to half
-  // the .tpr and .cat bytes are equal for all 34 suits, the trace's `B p<i>.h4` hashes are not. The test checks the
-  // doubles themselves against a sidecar of the Python's h4 values (see tests/host/suitconv_convert_host_test.cpp).
+  // the .tpr and .cat bytes are equal for all 58 suits; the trace's `B p<i>.h4` hashes are not (measured on the first 34).
+  // The test checks the doubles against a sidecar of the Python's h4 values (see tests/host/suitconv_convert_host_test.cpp).
   auto ang = [&](const Vec3& p) { return num::Atan2(std::fabs(p[0]), p[2] - zc); };
 
   // 1. the template, from the reference

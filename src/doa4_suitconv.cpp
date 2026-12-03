@@ -15,13 +15,17 @@
 
 #include "doa4_suitconv_bust.h"
 #include "doa4_suitconv_catx.h"
+#include "doa4_suitconv_chains.h"
 #include "doa4_suitconv_cloth.h"
 #include "doa4_suitconv_core.h"
 #include "doa4_suitconv_gencloth.h"
+#include "doa4_suitconv_hair.h"
 #include "doa4_suitconv_hands.h"
 #include "doa4_suitconv_inputs.h"
+#include "doa4_suitconv_neck.h"
 #include "doa4_suitconv_num.h"
 #include "doa4_suitconv_waist.h"
+#include "doa4_suitconv_wrist.h"
 
 namespace doa4::suitconv {
 
@@ -234,6 +238,30 @@ void RunConvert(Job& job) {
     textures.insert(textures.end(), st.begin(), st.end());
   }
 
+  // X040 Task 6, rule N3 part 1 (convert.py:1616-1626, right after the suit parts and before carry_head, the N2 ring and
+  // the accessories): the reference's copy of the DOA4 head part's neck piece, cut to the piece's footprint, carried as a
+  // verbatim part. Only at kX040 on a fix-table neck suit; part 2 (neck::Cover) runs after BuildObjects.
+  const bool neck_on = job.level == Level::kX040 && FixFor(sr).neck != NeckHead::kNone;
+  std::optional<c::Model> neck_head;
+  if (neck_on) {
+    stage("neck_copy");
+    if (!in.neck_head_tpr) throw ConvertError("input missing: the neck cover's DOA4 head part (kasAA / ayaAA .tpr)");
+    neck_head.emplace(c::LoadModel("neck_head", Need(in.neck_head_tpr, "neck head .tpr"), nullptr));
+    const auto [no, nk] = neck::FindNeckCopy(ref, *neck_head, mc.main_max);
+    auto [np_, used] = c::CarryRefDecl(arena, ref, no, nk, static_cast<int64_t>(textures.size()));
+    neck::KeepHeadFootprint(*np_, *neck_head, ref.joint.At(no));
+    parts.push_back(np_);
+    const auto rtex = c::TexSpans(ref);
+    for (uint32_t t : used) {
+      if (t >= rtex.size()) throw ConvertError("IndexError: list index out of range");
+      textures.push_back(rtex[t]);
+    }
+    if (tr.on()) {
+      tr.K("neck_copy", std::to_string(no) + "." + std::to_string(nk) + " icount " + std::to_string(np_->icount));
+      tr.PartFull(*np_);
+    }
+  }
+
   if (gr.carry_head) {  // rule H1 (lines 1431-1451)
     step("carry_head");
     std::vector<int64_t> head_ids;
@@ -288,9 +316,24 @@ void RunConvert(Job& job) {
     }
     parts.insert(parts.end(), ap.begin(), ap.end());
   }
+  // X040 Task 7b, rule H2 (convert.py:1672-1704, `if a.head_fit:`): after rule A1, so head accessories (Kasumi COS. 9's
+  // ears) move too, and before build_objects. Only at kX040 on the fix table's two head_fit suits (vks_cs_a, vcr_cs_g). An
+  // untraced step: the moved positions show in the state lines after "S objects".
+  if (job.level == Level::kX040 && FixFor(sr).head_fit != HeadFit::kNone) {
+    step("head_fit");
+    if (!in.head_fit_doax2_tpr) throw ConvertError("input missing: the head fit's DOAX2 head .tpr");
+    if (!in.head_fit_doa4_tpr) throw ConvertError("input missing: the head fit's DOA4 head .tpr");
+    const c::Model h2m = c::LoadModel("head_fit_doax2", Need(in.head_fit_doax2_tpr, "head fit DOAX2 head .tpr"), nullptr);
+    const c::Model h4m = c::LoadModel("head_fit_doa4", Need(in.head_fit_doa4_tpr, "head fit DOA4 head .tpr"), nullptr);
+    const auto box2 = chains::HeadBox(h2m, body.joint.At(1));
+    const auto box4 = chains::HeadBox(h4m, ref.joint.At(chan2id.At(0x9101)));
+    chains::ApplyHeadFit(parts, suit, chains::HeadTranslation(box2, box4));
+  }
 
   stage("objects");
-  c::BuiltObjects bo = c::BuildObjects(ctx, parts, nodes);
+  // rule E1 (--holder-palette-ref) on the fix table's E1 suits at kX040 only; kM1 and every other suit pass false
+  const bool holder_palette_ref = job.level == Level::kX040 && FixFor(sr).holder_palette_ref;
+  c::BuiltObjects bo = c::BuildObjects(ctx, parts, nodes, ref, holder_palette_ref);
   if (tr.on()) {
     tr.K("nparts_total", std::to_string(parts.size()));
     tr.K("owner_slot", Join(std::vector<int64_t>(ctx.owner_slot.begin(), ctx.owner_slot.end())));
@@ -305,10 +348,15 @@ void RunConvert(Job& job) {
     }
     tr.B("bind4", s.bytes());
   }
+  if (neck_on) {  // X040 Task 6, rules N4 + N3 part 2 (convert.py:1712-1715): before weld / bust / cloth / waist / hands
+    stage("neck_cover");
+    neck::Cover(bo.objects, bo.bind4, chan2id.At(0x9101), *neck_head, &suit, true);  // --neck-top-snap
+    if (tr.on()) tr.State(bo.objects);
+  }
 
   // line 1483: cloth_objs = {obj for _mc, _cl, obj in find_cloth(suit, keep)} if a.port_cloth else set() (a set used for
   // membership only: weld_chest_cloth and prep_bust's is_cloth test `obj_id in cloth_objs`)
-  const bool m1 = job.level == Level::kM1;
+  const bool m1 = job.level >= Level::kM1;  // kX040 runs every m1 stage
   const bool port_cloth = m1 && sr.port_cloth;
   std::set<int64_t> cloth_objs;
   if (port_cloth) {
@@ -410,7 +458,7 @@ void RunConvert(Job& job) {
 
   // line 1527: face_channels, head_physics = prep_head_physics(...) when `a.carry_head and a.head_physics` (Tina, at m1)
   std::optional<catx::HeadPhysics> head_physics;
-  if (job.level == Level::kM1 && gr.carry_head && gr.head_physics) {
+  if (job.level >= Level::kM1 && gr.carry_head && gr.head_physics) {
     std::vector<int64_t> head_ids;
     for (int64_t code : {0x9001, 0x9011, 0x9015})
       if (const int64_t* id = chan2id.Find(code)) head_ids.push_back(*id);
@@ -427,16 +475,42 @@ void RunConvert(Job& job) {
   // line 1511: hand_donor = Model(*a.hands) (the girl's donor costume: her reference, Hitomi's kor02, Tina's tin01)
   std::optional<c::Model> hand_donor;
   std::vector<std::pair<int64_t, int64_t>> hand_objects;
+  // X040 W3 / W4 (--hand-tuck 0 0 0 0 --hand-pose-fade 20 45) and W2 (--wrist-sleeve 3 4 1 1) on the wrist_w suits only;
+  // the options are chosen once and passed to both PrepHands (the tuck) and BuildHands (the fade).
+  const bool wrist_w = job.level == Level::kX040 && FixFor(sr).wrist_w;
+  const hands::HandOptions& hand_opt = wrist_w ? hands::kWristW : hands::kM1;
   if (job.level >= Level::kL3) {
     step("hands_model");
     hand_donor.emplace(c::LoadModel("hand_donor", Need(in.hand_tpr, "hand donor .tpr"),
                                     cat_of(in.hand_cat, "hand donor .cat")));
     stage("hands_prep");  // line 1512
-    hand_objects = hands::PrepHands(chan2id, bo.objects, bo.bind4);
+    hand_objects = hands::PrepHands(chan2id, bo.objects, bo.bind4, hand_opt);
     if (tr.on()) {
       std::string s;
       for (const auto& [index, oid] : hand_objects) s += (s.empty() ? "" : ",") + std::to_string(index) + ":" + std::to_string(oid);
       tr.K("hands", s.empty() ? "-" : s);
+      tr.State(bo.objects);
+    }
+  }
+  if (wrist_w) {
+    // X040 W2 (rule W2, convert.py:1770-1777): the wrist sleeve, after prep_hands and before encode_objects. An untraced
+    // step (a stage would add an S line); with a trace on, the sleeve's bone sets go out as one B line (the text
+    // oracle_040_wref/tools/w2_run.py dumps for the Python, so a trace can be judged against oracle_040_wref/dump).
+    step("w2");
+    std::string dump;
+    wrist::SleeveWrists(bo.objects, chan2id, bo.bind4, wrist::kWristSleeve, tr.on() ? &dump : nullptr);
+    if (tr.on()) tr.B("w2_bones", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(dump.data()), dump.size()));
+  }
+  // X040 Task 7a, rule T1 (convert.py:1779-1784, `if a.port_chains:`): the suit's kind-1 chains, prep before encode_objects
+  // (after prep_head_physics and W2, as in convert.main). An untraced step: a refusal fails the suit at stage "chains";
+  // with a trace on, one K chain_prep line and the state follow (no S line, so the m1 lines stay a prefix up to here).
+  std::optional<chains::Plan> chain_plan;
+  const SuitFix* xfix = job.level == Level::kX040 ? &FixFor(sr) : nullptr;
+  if (xfix && xfix->port_chains != nullptr) {  // X040 Task 7b: the head_fit gate (X040-R39) is gone
+    step("chains");
+    chain_plan = chains::Prep(suit, bo.objects, xfix->port_chains, maps, chan2id, body, xfix->chain_head_on_neck);
+    if (tr.on()) {
+      tr.K("chain_prep", chain_plan ? std::to_string(chain_plan->size()) : std::string("none"));
       tr.State(bo.objects);
     }
   }
@@ -453,7 +527,7 @@ void RunConvert(Job& job) {
   std::map<int64_t, std::vector<uint8_t>> hand_channels;  // hand_channels = build_hands(...) if hand_donor else None
   if (hand_donor) {
     stage("hands_build");  // line 1514
-    auto built = hands::BuildHands(*hand_donor, hand_objects, bo.objects, enc.geos, bo.bind4);
+    auto built = hands::BuildHands(*hand_donor, hand_objects, bo.objects, enc.geos, bo.bind4, hand_opt);
     if (tr.on()) {
       for (const auto& [index, blob] : built) tr.B("hand" + std::to_string(index), blob);
       tr.Geos(enc.geos, nullptr);
@@ -549,15 +623,42 @@ void RunConvert(Job& job) {
                          c::PyDiv(1.0, sr.bust_up), &hand_channels, &pin_table);
     tr.B("mpv", *mpv);
   }
-  if (job.level == Level::kM1 && gr.hair_spares) {
+  if (job.level >= Level::kM1 && gr.hair_spares) {
     stage("spares");  // line 1535: cloth_blob = with_spares(cloth_blob, ref.cat, report)
-    cloth = catx::WithSpares(cloth ? &*cloth : nullptr, Need(in.ref_cat, "reference .cat"));
+    // X040 Task 8, rule H3 (convert.py:1905-1925, `if a.port_hair_shapes:` inside `if a.hair_spares:`): only at kX040 on
+    // the fix table's hair_shapes suits (the 4 Lei suits). node_of and its chest-node assert come first, as in Python
+    // (before with_spares, so they hold even when the reference has no spares); then hair::RebuildSpares runs as
+    // with_spares' transform on the reference's SPARE_CHUNK, before the cloth is attached. A refusal fails the suit here,
+    // at stage "spares". With a trace on, "B spares" stays the untransformed result (so m1's lines are a prefix through
+    // it) and one "B hair_spares" line carries the cloth after H3, when the transform ran.
+    catx::SpareTransform h3;
+    int h3_calls = 0;
+    if (xfix && xfix->hair_shapes) {
+      hair::Context hctx;
+      hctx.node_of = hair::NodeOf(c::RoleTable());
+      hctx.map_of = [&maps](int64_t did) {
+        const c::RetargetMap& m = maps.At(did);
+        return hair::RetargetFn([&m](const c::Vec3& p) { return m(p); });
+      };
+      hctx.joint = [&body](int64_t did) { return body.joint.At(did); };
+      hctx.o4_of = [&](int64_t bone) { return bo.bind4.At(hair::O4Channel(chan2id, bone)); };
+      const std::span<const uint8_t> x2 = Need(in.hair_x2_cat, "hair shapes DOAX2 head .cat");
+      h3 = [x2, hctx = std::move(hctx), &h3_calls](std::span<const uint8_t> spare) {
+        ++h3_calls;
+        return hair::RebuildSpares(spare, x2, hair::kVleAAPrefix, hctx);
+      };
+    }
+    std::optional<std::vector<uint8_t>> raw;  // the trace's "B spares" bytes when H3 is on
+    if (h3 && tr.on()) raw = catx::WithSpares(cloth ? &*cloth : nullptr, Need(in.ref_cat, "reference .cat"));
+    cloth = catx::WithSpares(cloth ? &*cloth : nullptr, Need(in.ref_cat, "reference .cat"), h3 ? &h3 : nullptr);
     if (tr.on()) {
-      if (!cloth) {
+      const std::optional<std::vector<uint8_t>>& shown = h3 ? raw : cloth;
+      if (!shown) {
         tr.K("spares", "none");
       } else {
-        tr.B("spares", *cloth);
+        tr.B("spares", *shown);
       }
+      if (h3_calls && cloth) tr.B("hair_spares", *cloth);
     }
   }
 
@@ -581,9 +682,35 @@ void RunConvert(Job& job) {
   stage("cat");
   const c::Bytes base = c::BuildCat(ref, body, {2, 4, 6}, kept_ids, {"ref4"});
   tr.B("cat_base", base);
+  // X040 Task 7a (convert.py:2017-2030): the chain section after build_cat; Tina's chains join rule H1's head physics
+  // (merge, when that section is non-empty: Python's truthiness), every other suit passes the chain section alone.
+  std::optional<std::vector<uint8_t>> chain_head;
+  if (chain_plan) {
+    step("chains");
+    std::vector<uint8_t> sec = chains::Build(*chain_plan, bo.objects, enc.geos, bo.bind4, chan2id, body, maps,
+                                             xfix->chain_rest_pull);
+    tr.B("chain_sec", sec);
+    if (head_physics && !head_physics->section.empty())
+      sec = chains::MergeHead(head_physics->section, sec, Need(in.ref_cat, "reference .cat"));
+    chain_head = std::move(sec);
+  }
+  step("cat");  // back from "chains": an Attach failure on a chain suit is a "cat" failure (final review B m1 / C M2)
+  const std::vector<uint8_t>* head_sec = chain_head ? &*chain_head : (head_physics ? &head_physics->section : nullptr);
   out.cat = catx::Attach(base, mpv ? &*mpv : nullptr, cloth ? &*cloth : nullptr, hand_donor ? &hand_donor->Cat() : nullptr,
-                          head_physics ? &head_physics->section : nullptr);
+                          head_sec);
   tr.B("cat", out.cat);
+  if (job.level == Level::kX040) {  // the 0.4.0 fixes, per the suit's row: every other pass runs mid-pipeline above (the
+    const SuitFix& fix = FixFor(sr);  // W sleeve, tuck and fade at w2 / hands_prep / hands_build, Task 4; the neck cover at
+    // neck_copy / neck_cover, Task 6; the chains at chains, Tasks 7a / 7b; rule H2 at head_fit, Task 7b; rule H3 (hair
+    // shapes) inside stage "spares", Task 8)
+    // T1 wrist twist, every suit, LAST: the oracle applies fixes_w/wrist_twist_w.patch after every other flag
+    // (oracle_040/REPORT.md:9, "<flags> + T1"). An untraced step: a refusal fails the suit at stage "t1" (the job skips
+    // it). The two B lines after the passes let a trace see them (m1's lines are a prefix of kX040's).
+    step("t1");
+    wrist::TwistPass(fix, out.tpr, out.cat);
+    tr.B("t1_tpr", out.tpr);
+    tr.B("t1_cat", out.cat);
+  }
   job.out = std::move(out);
 }
 
@@ -648,6 +775,38 @@ SuitInputs ReadSuitInputs(InputSet& set, const SuitRecipe& suit, const GirlRecip
   if (suit.gen_cloth) {
     in.gen_donor_cat = set.Read(GenDonor());
     in.gen_bend_cat = set.Read(GenBend());
+  }
+  // X040 Task 6: the neck cover's DOA4 head (kasAA = FixGameEntries()[0], ayaAA = [1]), only for a fix-table neck suit
+  const NeckHead nh = FixFor(suit).neck;
+  if (nh != NeckHead::kNone) {
+    const auto fe = FixGameEntries();
+    const EntryRef& e = fe[nh == NeckHead::kKasAA ? 0 : 1];
+    if (e.arc != ArcId::kChrthree || e.index != (nh == NeckHead::kKasAA ? 104u : 138u))
+      throw ConvertError("FixGameEntries(): the neck head entry is not chrthree 104 / 138");
+    in.neck_head_tpr = set.Read(e);
+  }
+  // X040 Task 7b: rule H2's heads (kVks: chr 22 vksAA + chrthree 104 kasAA; kVcr: chr 72 vcrAA + chrthree 152 criAA)
+  const HeadFit hf = FixFor(suit).head_fit;
+  if (hf != HeadFit::kNone) {
+    const bool vks = hf == HeadFit::kVks;
+    const auto de = FixDiscEntries();
+    const auto ge = FixGameEntries();
+    const EntryRef& d = de[vks ? 0 : 1];
+    const EntryRef& g = ge[vks ? 0 : 2];
+    if (d.arc != ArcId::kChr || d.index != (vks ? 22u : 72u))
+      throw ConvertError("FixDiscEntries(): the head fit's DOAX2 head entry is not chr 22 / 72");
+    if (g.arc != ArcId::kChrthree || g.index != (vks ? 104u : 152u))
+      throw ConvertError("FixGameEntries(): the head fit's DOA4 head entry is not chrthree 104 / 152");
+    in.head_fit_doax2_tpr = set.Read(d);
+    in.head_fit_doa4_tpr = set.Read(g);
+  }
+  // X040 Task 8: rule H3's DOAX2 head .cat (--port-hair-shapes unpacked/chr/00053_vleAA.cat), only for a hair_shapes suit
+  if (FixFor(suit).hair_shapes) {
+    const auto de = FixDiscEntries();
+    const EntryRef& d = de[2];
+    if (d.arc != ArcId::kChr || d.index != 53u)
+      throw ConvertError("FixDiscEntries(): the hair shapes' DOAX2 cat entry is not chr 53");
+    in.hair_x2_cat = set.Read(d);
   }
   return in;
 }

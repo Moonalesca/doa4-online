@@ -1,9 +1,9 @@
 // The DOAX2 swimsuit import, read at start (spec sections 3 and 6). <user data>/doax2_suits holds
 // manifest.txt and the converted files; LoadImport checks everything before the game sees any of
 // it: the manifest, each suit against the game's tables (costumes::CheckSuit), each placeholder
-// entry in the game's archives (16 bytes, every one 0x77), each file's size and SHA-1. A suit that
-// fails a check is left out with a reason; the others load. Checked files stay open without write
-// sharing, so they cannot change under the game.
+// entry in the game's archives (16 bytes, every one 0x77; an extra suit, doa4_suits_extra.h, has
+// none), each file's size and SHA-1. A suit that fails a check is left out with a reason; the
+// others load. Checked files stay open without write sharing, so they cannot change under the game.
 //
 // Order: LoadImport reads the game's tables (through CheckSuit) as they stand, after the Extras boxes, so call it before
 // costumes::Apply: Apply moves her record block, and her suits would then be checked against other records.
@@ -79,6 +79,8 @@ struct ImportStatus {
   void Fail(const std::string& why);  // nothing loads: the problem is set, the suits dropped
 };
 
+// An extra suit (its body pair passes extra::IsExtraPair) has no slot in the game's archives: for it no archive is opened and
+// no file table row is read, only its files' sizes and SHA-1s are checked.
 ImportStatus LoadImport(const std::filesystem::path& folder, const std::filesystem::path& game_root,
                         const GuestBytes& guest);
 
@@ -88,15 +90,20 @@ ImportStatus LoadImport(const std::filesystem::path& folder, const std::filesyst
 // entry about to be replaced is checked again on that open (still an empty slot: 16 bytes of
 // kPlaceholderByte); if the archive changed since LoadImport, the error is
 // "<archive> changed since the import was checked (entry E)".
-// `extra` (the other start-up replacements, by archive name: the colour costumes' entries, doa4_colour_costumes
-// Replacements, and the extras copies' chrtwo.afs entries, doa4_extras_copies Built::chrtwo) joins its archive's
-// replacements without that check (they are real files, not empty slots); an archive with only extra entries gets an
-// overlay too (avt.afs, chrtwo.afs: the overlay is archive-generic and keeps entry 0's offset). An entry named by both a
-// suit and an extra builds nothing: "<archive> entry E is both the swimsuit <label> (tpr|cat) and another start-up
-// replacement".
+// `extra_block` (this process installs the extra swimsuits' block, extra::BlockOn): chrone.afs always gets an overlay, with
+// the block's extra::kFiles entries appended (a loaded extra suit's files at their number - extra::kFirst, the 16 x 0x77
+// placeholder for every other) beside its replacements; an opened chrone.afs of another length is the error "chrone.afs has N
+// entries, the extra swimsuits need 73". Without the block a loaded extra suit is the error "<label>: an extra swimsuit
+// needs the extra block": its number is never looked up (a second file table may be the costume library's).
+// `extra`, the parameter (not the extra swimsuits of doa4::suits::extra: the other start-up replacements, by archive name,
+// which are the colour costumes' entries, doa4_colour_costumes Replacements, and the extras copies' chrtwo.afs entries,
+// doa4_extras_copies Built::chrtwo) joins its archive's replacements without that check (they are real files, not empty
+// slots); an archive with only `extra` entries gets an overlay too (avt.afs, chrtwo.afs: the overlay is archive-generic and
+// keeps entry 0's offset). An entry named by both a suit and an `extra` builds nothing: "<archive> entry E is both the
+// swimsuit <label> (tpr|cat) and another start-up replacement".
 std::map<std::string, std::shared_ptr<const afs::Overlay>> BuildOverlays(
     const ImportStatus& status, const std::filesystem::path& game_root, const GuestBytes& guest,
-    std::string* error, const std::map<std::string, std::vector<afs::Replacement>>& extra = {});
+    std::string* error, const std::map<std::string, std::vector<afs::Replacement>>& extra = {}, bool extra_block = false);
 
 // Per archive, per replaced entry: "<label> (tpr)" / "<label> (cat)", for the first-read logs.
 std::map<std::string, std::map<uint32_t, std::string>> EntryLabels(const ImportStatus& status,
@@ -114,6 +121,12 @@ std::string ImportChecksum(const ImportStatus& status);
 
 // The loaded suits that are picks, in the import's order: the files a session may overlay on this PC.
 std::vector<LoadedSuit> SessionFiles(const ImportStatus& status);
+
+// The extra swimsuits this status holds: its suits whose body pair passes extra::IsExtraPair (a number past the game's table
+// that is not such a pair is not one). AnyExtraSuit is BlockOn's `extra_suit_loaded` outside a session (a record run, a
+// replay: X040 Task 10d); ExtraSuitsHeld is the "<n> of 24 held" of the match process's block line.
+size_t ExtraSuitsHeld(const ImportStatus& status);
+bool AnyExtraSuit(const ImportStatus& status);
 
 // The load-request guard's empty-slot marks: sets state->empty_slot to every model (below
 // state->records[c], at most 256) of every character whose body .tpr or body .cat is an empty

@@ -998,7 +998,7 @@ struct ImportJob::Impl {
     std::optional<SuitOutput> out;
     try {
       out = hooks.convert ? hooks.convert(suit, *girl, in, cancel, &failure)
-                          : ConvertSuit(suit, *girl, in, Level::kM1, &cancel, nullptr, &failure);
+                          : ConvertSuit(suit, *girl, in, kImportLevel, &cancel, nullptr, &failure);
     } catch (const InputChanged& e) {
       return Fail(1, e.what());
     } catch (const std::bad_alloc&) {
@@ -1377,7 +1377,7 @@ std::unique_ptr<ImportJob> ImportJob::StartForTest(ImportRequest request, Hooks 
   auto impl = std::make_shared<Impl>();
   impl->req = std::move(request);
   impl->hooks = std::move(hooks);
-  impl->io.reserve(64);  // the job's thread and at most 34 workers register without allocating
+  impl->io.reserve(64);  // the job's thread and at most 58 workers (one per suit) register without allocating
   std::shared_ptr<Impl> self = impl;
   std::unique_ptr<ImportJob> job(new ImportJob(std::move(impl)));
   Impl* raw = self.get();

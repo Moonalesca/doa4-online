@@ -9,7 +9,7 @@
 // build_table_chunk, Node, parse_hie, mat_floats, build_hie, world_mats, Decl (parse_decl, build, vb, stride), ObjGeo
 // (parse_objgeo, build, node), parse_mdlgeo, build_mdlgeo, mesh_words, mesh_stage_base, mesh_textures, mesh_patch,
 // ObjInfo (parse_objinfo, build), parse_mdlinfo, build_mdlinfo, DT, DT_BY_NAME, USAGE, half, dec_hend3n, decode_elem;
-// cat_dir, parse_t2, t4_records. NOT ported (never reached by the 34 suits): buf_set, encode_elem, Node.raw_mat,
+// cat_dir, parse_t2, t4_records. NOT ported (never reached by the 58 suits): buf_set, encode_elem, Node.raw_mat,
 // ObjGeo.set_node, tex_info, Xpr.users.
 //
 // Differences a Python caller could see (all on inputs the real files never have):

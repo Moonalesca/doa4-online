@@ -4,7 +4,8 @@
 //
 // Groups: num_pins_match_python (bit equality per pin; where the pins name a plausible wrong implementation, NOT that
 // value either), exp_atan2_within_one_ulp, fp_env_guard_restores, run_under_convert_env, contraction_probe_unfused,
-// fused_dot (SoftFma and NpDotFused: Fraction-computed fma pins, the round-to-odd pins, np.linalg.norm pins).
+// fused_dot (SoftFma and NpDotFused: Fraction-computed fma pins, the round-to-odd pins, np.linalg.norm pins),
+// X040 Task 8's x040_argmax (np.argmax pins), X040 Task 6's x040_sin_cos (within 1 ulp), x040_interp, x040_arange.
 // The runner also scans the converter objects (suitconv_fp_scan.py) and fails before this test runs on any hit.
 // Last line: "PASSED: N checks, 0 failures" or "FAILED: N checks, M failures".
 
@@ -405,6 +406,136 @@ static void EnvProbeBody(void* ctx) {
   if (p.throw_after) throw ConvertError("thrown inside RunUnderConvertEnv");
 }
 
+// X040 Task 2 (ledger X040-R21a) landed the 0.4.0 primitives as stubs; each porting task replaced its stub row with pins:
+// Task 6 Sin, Cos, NpInterp and NpArange (x040_sin_cos, x040_interp, x040_arange), Task 7a NpRoundDecimals
+// (x040_round_decimals), Task 8 NpArgmax (x040_argmax, here). No stub is left.
+// x040_argmax (X040 Task 8, audit task-8-s5-audit.md item 4): np.argmax of float64 arrays under numpy 1.26.3: the first
+// index of the maximum (ties of 2 and 3, -0.0 / +0.0 equal), the first NaN's index when there is one (NaN before a larger
+// value, two NaNs, NaN last), max first / last / all equal / one value. Pins from interpreter E (numpy 1.26.3, -I -B),
+// generator np_runs/x040/task8/gen_argmax_pins.py; a failure line prints the last-index answer beside the pin. An empty
+// array is numpy's ValueError: refused.
+// numpy 1.26.3 under E (Python 3.12.1), gen_argmax_pins.py
+struct ArgmaxPin { const char* name; std::vector<uint64_t> v; size_t want; };
+static const ArgmaxPin kArgmaxPins[] = {
+    {"tie2", {0x3ff0000000000000ull, 0x4008000000000000ull, 0x4008000000000000ull, 0x4000000000000000ull}, 1},
+    {"tie3", {0x3fc0000000000000ull, 0x3fc0000000000000ull, 0x3fc0000000000000ull}, 0},
+    {"last_max", {0x3ff0000000000000ull, 0x4000000000000000ull, 0x4014000000000000ull}, 2},
+    {"first_max", {0x4022000000000000ull, 0x4000000000000000ull, 0x4014000000000000ull}, 0},
+    {"all_equal", {0x3fe0000000000000ull, 0x3fe0000000000000ull, 0x3fe0000000000000ull, 0x3fe0000000000000ull}, 0},
+    {"neg_zero_first", {0x8000000000000000ull, 0x0000000000000000ull, 0xbff0000000000000ull}, 0},
+    {"pos_zero_first", {0x0000000000000000ull, 0x8000000000000000ull, 0xbff0000000000000ull}, 0},
+    {"nan_before_larger", {0x3ff0000000000000ull, 0x7ff8000000000000ull, 0x401c000000000000ull}, 1},
+    {"two_nans", {0x7ff8000000000000ull, 0x4000000000000000ull, 0x7ff8000000000000ull}, 0},
+    {"nan_last", {0x3ff0000000000000ull, 0x4000000000000000ull, 0x7ff8000000000000ull}, 2},
+    {"single", {0xc008000000000000ull}, 0},
+};
+static void X040Argmax() {
+  for (size_t i = 0; i < std::size(kArgmaxPins); ++i) {
+    const ArgmaxPin& p = kArgmaxPins[i];
+    std::vector<double> v;
+    for (uint64_t b : p.v) v.push_back(D(b));
+    Pin("NpArgmax", i, [&] {
+      const size_t got = NpArgmax(std::span<const double>(v));
+      size_t last = 0;  // the likeliest wrong port: the LAST index of the maximum (a >= scan), NaN ignored
+      for (size_t k = 1; k < v.size(); ++k)
+        if (v[k] >= v[last]) last = k;
+      Check(got == p.want, "NpArgmax %s: got %zu, want %zu (np.argmax; the last-index scan gives %zu)", p.name, got, p.want,
+            last);
+    });
+  }
+  CheckThrows([] { (void)NpArgmax(std::span<const double>()); }, "ValueError: attempt to get argmax of an empty sequence",
+              "NpArgmax of an empty array");
+}
+
+// X040 Task 7a: NpRoundDecimals bit-exact against np.round(x, decimals) on float64 arrays, signed zeros, inf, NaN and the
+// overflow of x * 10**d included (kRoundDecimals from tests/host/make_suitconv_pins.py under interpreter E, numpy 1.26.3).
+// The pins hold half-way products where numpy's half-even differs from Python's round() and from half-away (the
+// generator asserts both counts are > 0; the counts are in the header's comment).
+static void X040RoundDecimals() {
+  size_t i = 0, cases = 0;
+  while (i + 3 <= P::kRoundDecimalsCount) {
+    const double x = D(P::kRoundDecimals[i]);
+    const int d = static_cast<int>(static_cast<int64_t>(P::kRoundDecimals[i + 1]));
+    const uint64_t want = P::kRoundDecimals[i + 2];
+    const double got = NpRoundDecimals(x, d);
+    Check(B(got) == want || (std::isnan(got) && std::isnan(D(want))),
+          "NpRoundDecimals(%.17g, %d) = 0x%016llx, numpy 0x%016llx", x, d, U(B(got)), U(want));
+    i += 3;
+    ++cases;
+  }
+  Check(i == P::kRoundDecimalsCount && cases == 331, "kRoundDecimals parsed to its end: %zu cases", cases);
+  std::printf("   NpRoundDecimals: %zu cases\n", cases);
+}
+
+// X040 Task 6: Sin / Cos (musl v1.2.4) within 1 ulp of np.sin / np.cos (UCRT on the oracle PC; census row 4: "any no-CRT
+// sin/cos within 1 ulp"), pins kSinCos from tests/host/make_suitconv_pins.py under interpreter E. A NaN pin wants a NaN.
+static void X040SinCos() {
+  uint64_t worst = 0, ones = 0;
+  for (size_t i = 0; i < P::kSinCosCount; i += 3) {
+    const double x = D(P::kSinCos[i]);
+    const double ws = D(P::kSinCos[i + 1]), wc = D(P::kSinCos[i + 2]);
+    const double s = Sin(x), c = Cos(x);
+    const uint64_t ds = std::isnan(ws) ? (std::isnan(s) ? 0 : 99) : UlpDistance(s, ws);
+    const uint64_t dc = std::isnan(wc) ? (std::isnan(c) ? 0 : 99) : UlpDistance(c, wc);
+    worst = std::max(worst, std::max(ds, dc));
+    ones += (ds == 1) + (dc == 1);
+    Check(ds <= 1, "Sin(0x%016llx) = 0x%016llx, numpy 0x%016llx: %llu ulp", U(B(x)), U(B(s)), U(B(ws)), U(ds));
+    Check(dc <= 1, "Cos(0x%016llx) = 0x%016llx, numpy 0x%016llx: %llu ulp", U(B(x)), U(B(c)), U(B(wc)), U(dc));
+  }
+  std::printf("   Sin/Cos: %zu pins, %llu values at 1 ulp, max %llu ulp\n", P::kSinCosCount / 3, U(ones), U(worst));
+  // The 1-ulp count, pinned (final review A M4): a change that moves values from 0 to 1 ulp stays inside the per-value
+  // bound above. 928 is the count of the ledger (progress.md Task 6 line 116; first printed by this group in Task 6's run,
+  // np_runs/x040/task6/g1_num.log, at 71869f7): a regression pin on the same pins and the same musl port, not a value
+  // from an independent oracle (no Python side computes musl's result).
+  Check(ones == 928, "Sin/Cos: %llu values at 1 ulp, pinned 928", U(ones));
+}
+
+// X040 Task 6: NpInterp bit-exact against np.interp (kInterp: per case n, m, xp, fp, x, out).
+static void X040Interp() {
+  size_t i = 0, cases = 0, values = 0;
+  while (i < P::kInterpCount) {
+    const size_t n = static_cast<size_t>(P::kInterp[i]), m = static_cast<size_t>(P::kInterp[i + 1]);
+    i += 2;
+    std::vector<double> xp, fp, x;
+    for (size_t k = 0; k < n; ++k) xp.push_back(D(P::kInterp[i + k]));
+    for (size_t k = 0; k < n; ++k) fp.push_back(D(P::kInterp[i + n + k]));
+    for (size_t k = 0; k < m; ++k) x.push_back(D(P::kInterp[i + 2 * n + k]));
+    const std::vector<double> got = NpInterp(x, xp, fp);
+    Check(got.size() == m, "NpInterp case %zu: %zu results, want %zu", cases, got.size(), m);
+    for (size_t k = 0; k < m && got.size() == m; ++k) {
+      const uint64_t want = P::kInterp[i + 2 * n + m + k];
+      Check(B(got[k]) == want, "NpInterp case %zu (n %zu) x = 0x%016llx: 0x%016llx, numpy 0x%016llx", cases, n,
+            U(B(x[k])), U(B(got[k])), U(want));
+      ++values;
+    }
+    i += 2 * n + 2 * m;
+    ++cases;
+  }
+  Check(i == P::kInterpCount && cases == 300, "kInterp parsed to its end: %zu cases", cases);
+  std::printf("   NpInterp: %zu cases, %zu values\n", cases, values);
+}
+
+// X040 Task 6: NpArange bit-exact against np.arange, length included (kArange: per case start, stop, step, len, values).
+static void X040Arange() {
+  size_t i = 0, cases = 0, values = 0;
+  while (i < P::kArangeCount) {
+    const double lo = D(P::kArange[i]), hi = D(P::kArange[i + 1]), st = D(P::kArange[i + 2]);
+    const size_t n = static_cast<size_t>(P::kArange[i + 3]);
+    i += 4;
+    const std::vector<double> got = NpArange(lo, hi, st);
+    Check(got.size() == n, "NpArange(%.17g, %.17g, %.17g): length %zu, numpy %zu", lo, hi, st, got.size(), n);
+    for (size_t k = 0; k < n && got.size() == n; ++k) {
+      Check(B(got[k]) == P::kArange[i + k], "NpArange(%.17g, %.17g, %.17g)[%zu] = 0x%016llx, numpy 0x%016llx", lo, hi, st,
+            k, U(B(got[k])), U(P::kArange[i + k]));
+      ++values;
+    }
+    i += n;
+    ++cases;
+  }
+  Check(i == P::kArangeCount && cases == 309, "kArange parsed to its end: %zu cases", cases);
+  std::printf("   NpArange: %zu cases, %zu values\n", cases, values);
+}
+
 static void RunUnderConvertEnvCheck() {
   const uint32_t original = _mm_getcsr();
   const uint32_t odd = kConvertMxcsr | 0x8000u /* FTZ */ | 0x0040u /* DAZ */ | 0x4000u /* round up */;
@@ -637,6 +768,11 @@ int main() {
   }
   Group("fp_env_guard_restores", FpEnvGuardRestores);
   Group("run_under_convert_env", RunUnderConvertEnvCheck);
+  Group("x040_argmax", X040Argmax);
+  Group("x040_sin_cos", X040SinCos);
+  Group("x040_interp", X040Interp);
+  Group("x040_arange", X040Arange);
+  Group("x040_round_decimals", X040RoundDecimals);
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

@@ -1,0 +1,2820 @@
+// Host test for the 0.4.0 converter fixes (Level::kX040): the per-suit fix table (doa4_suitconv_recipe.h SuitFixes,
+// FixFor) and, from Task 3 on, the oracle groups of the passes (src/doa4_suitconv_wrist/_neck/_chains/_hair.cpp).
+// Linked into suitconv_convert_host_test.exe by run_suitconv_convert_test.bat; its groups run from that test's main
+// through RunFixesGroups, which adds its check and failure counts to the convert test's summary line.
+//
+// Groups: fix_table_shape (58 rows in Suits() order, each row equal to the one written out below by design and colour, and
+// the per-flag counts), fix_for_lookup (lookup by design and colour, a copied SuitRecipe finds its row, an unknown design
+// gets the all-off row, and the rows where grouping by girl and by design prefix disagree), fix_for_design_colour (a design
+// on two girls gets each girl's own fixes, and a colour that is not in the table none); X040 Task 3, the T1 wrist twist
+// on synthetic suits (wrist::DetectT1Layout / TwistWrists): t1_layout_detect (A, B, neither, both, mixed, no type-2
+// map), t1_weight_formula (byte pins from the frozen Python patch() on the same input, both layouts), t1_refusals (one
+// row per refusal, each with its own reason text, files unchanged); X040 Task 4, the W sleeve / tuck / fade on synthetic
+// inputs: w4_fade_width, w3_zero_tuck_signed_zero, w2_synth, w2_refusals, w2_plain_sum (final fix wave),
+// w2_dot_fused; X040 Task 5: e1_palette_order
+// (rule E1 in core::BuildObjects on synthetic objects) and picks_helena_bows (the head part pairs of the 58 picks rows);
+// X040 Task 6, the neck seams with pins from interpreter E: neck_ring_ties, neck_round_keys, neck_interp, neck_open_loops.
+// X040 Task 8, rule H3 (hair::) with pins from interpreter E: hair_argmax_tie, hair_jac_step, hair_link_groups,
+// hair_link_bound_chest, hair_cloth_find, hair_rebuild_synth, hair_rebuild_variants, hair_sphere_order, hair_chain_bound, hair_refusals,
+// hair_node_of, hair_o4_channel, hair_with_spares_seam.
+// Its real-data groups (oracle040_e1, w2_bone_sets, trace_x040_prefix_m1, t1_refusal_convert, hair_refusal_convert) are in
+// suitconv_convert_host_test.cpp, beside the oracle environment.
+
+#include "../../src/doa4_gamefiles.h"
+#include "../../src/doa4_suits_picks.h"
+#include "../../src/doa4_suitconv_catx.h"
+#include "../../src/doa4_suitconv_chains.h"
+#include "../../src/doa4_suitconv_core.h"
+#include "../../src/doa4_suitconv_hair.h"
+#include "../../src/doa4_suitconv_hands.h"
+#include "../../src/doa4_suitconv_neck.h"
+#include "../../src/doa4_suitconv_recipe.h"
+#include "../../src/doa4_suitconv_sort.h"
+#include "../../src/doa4_suitconv_tpr.h"
+#include "../../src/doa4_suitconv_wrist.h"
+#include "suitconv_synth.h"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <deque>
+#include <memory>
+#include <optional>
+#include <set>
+#include <stdexcept>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
+
+using namespace doa4::suitconv;
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+void Check(bool ok, const char* file, int line, const char* expr, const char* fmt = nullptr, ...) {
+  ++g_checks;
+  if (ok) return;
+  ++g_failures;
+  std::printf("FAIL %s:%d: %s", file, line, expr);
+  if (fmt) {
+    std::printf("  [");
+    va_list ap;
+    va_start(ap, fmt);
+    std::vprintf(fmt, ap);
+    va_end(ap);
+    std::printf("]");
+  }
+  std::printf("\n");
+}
+#define CK(cond) Check((cond), __FILE__, __LINE__, #cond)
+#define CKF(cond, ...) Check((cond), __FILE__, __LINE__, #cond, __VA_ARGS__)
+
+void Group(const char* name) { std::printf("-- %s\n", name); }
+
+bool SameStr(const char* a, const char* b) {
+  if (!a || !b) return a == b;
+  return std::strcmp(a, b) == 0;
+}
+
+bool SameFix(const SuitFix& a, const SuitFix& b) {
+  return SameStr(a.design, b.design) && a.colour == b.colour && a.t1 == b.t1 && a.wrist_w == b.wrist_w &&
+         a.holder_palette_ref == b.holder_palette_ref && a.neck == b.neck && SameStr(a.port_chains, b.port_chains) &&
+         a.chain_head_on_neck == b.chain_head_on_neck && a.head_fit == b.head_fit && a.chain_rest_pull == b.chain_rest_pull &&
+         a.hair_shapes == b.hair_shapes;
+}
+
+constexpr T1Layout A = T1Layout::kA, B = T1Layout::kB;
+constexpr NeckHead nN = NeckHead::kNone, nK = NeckHead::kKasAA, nA = NeckHead::kAyaAA;
+constexpr HeadFit hN = HeadFit::kNone, hV = HeadFit::kVks, hC = HeadFit::kVcr;
+
+// Written out from doax2_work/oracle_058/flags.tsv (the flags that made the oracle; rows 0-33 are oracle_040's) and, for
+// the layout, ledger X040-E4 (the 10 old suits where the layout-A-only T1 script raised KeyError 0x9004; of the 24 extra
+// suits Lisa's 3 and Lei's 3). vls_cs_h's "36" is the live build (X040-R28). Columns: design, colour, t1, wrist_w,
+// holder_palette_ref, neck, port_chains, chain_head_on_neck, head_fit, chain_rest_pull, hair_shapes.
+const SuitFix kWant[] = {
+    {"vks_ch_d", 0, A, false, false, nK, nullptr, false, hN, false, false},
+    {"vks_cs_a", 0, A, false, false, nK, "", true, hV, false, false},
+    {"vks_on_o", 0, A, false, false, nK, nullptr, false, hN, false, false},
+    {"vks_hn_i", 0, A, false, false, nK, "", false, hN, false, false},
+    {"vay_cs_b", 0, B, false, false, nA, "36", false, hN, false, false},
+    {"vay_on_k", 0, B, false, false, nA, nullptr, false, hN, false, false},
+    {"vay_sk_d", 0, B, false, false, nA, nullptr, false, hN, false, false},
+    {"vht_cs_f", 0, A, true, false, nN, nullptr, false, hN, false, false},
+    {"vht_sp_h", 0, A, true, false, nN, nullptr, false, hN, false, false},
+    {"vht_on_e", 0, A, true, false, nN, nullptr, false, hN, false, false},
+    {"vks_wi_b", 0, A, true, false, nN, nullptr, false, hN, false, false},
+    {"vco_cs_i", 0, A, true, true, nN, "36", false, hN, true, false},
+    {"vco_sk_c", 0, A, true, true, nN, nullptr, false, hN, false, false},
+    {"vhe_on_c", 0, A, true, true, nN, nullptr, false, hN, false, false},
+    {"vco_ch_f", 0, A, true, true, nN, nullptr, false, hN, false, false},
+    {"vhe_cm_a", 0, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vhe_on_d", 0, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vhe_sk_a", 0, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vhe_dl_l", 0, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vls_cs_h", 0, B, false, false, nN, "36", false, hN, false, false},
+    {"vls_on_j", 1, B, false, false, nN, nullptr, false, hN, false, false},
+    {"vls_sp_a", 0, B, false, false, nN, nullptr, false, hN, false, false},
+    {"vcr_cs_g", 0, A, false, false, nN, "36", false, hC, false, false},
+    {"vcr_on_n", 0, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vcr_ch_e", 0, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vcr_cm_c", 0, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vle_cs_c", 0, B, false, false, nN, nullptr, false, hN, false, true},
+    {"vle_on_i", 2, B, false, false, nN, nullptr, false, hN, false, true},
+    {"vle_sk_h", 0, B, false, false, nN, nullptr, false, hN, false, true},
+    {"vle_dl_a", 0, B, false, false, nN, nullptr, false, hN, false, true},
+    {"vtn_cs_e", 0, A, false, false, nN, "0,1,38", false, hN, false, false},
+    {"vtn_ch_i", 0, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vtn_sh_c", 0, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vls_on_b", 1, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vks_sp_d", 0, A, false, false, nK, nullptr, false, hN, false, false},
+    {"vks_ch_d", 1, A, false, false, nK, nullptr, false, hN, false, false},
+    {"vle_hn_a", 0, A, false, false, nK, nullptr, false, hN, false, false},
+    {"vht_sh_g", 2, A, true, false, nN, nullptr, false, hN, false, false},
+    {"vht_on_e", 3, A, true, false, nN, nullptr, false, hN, false, false},
+    {"vco_sh_f", 0, A, true, true, nN, nullptr, false, hN, false, false},
+    {"vhe_on_l", 0, A, true, true, nN, nullptr, false, hN, false, false},
+    {"vco_ch_f", 1, A, true, true, nN, nullptr, false, hN, false, false},
+    {"vco_ch_f", 2, A, true, true, nN, nullptr, false, hN, false, false},
+    {"vhe_on_l", 2, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vhe_cm_a", 1, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vhe_cs_d", 0, A, false, false, nN, "36", false, hN, false, false},
+    {"vay_wi_c", 1, B, false, false, nN, nullptr, false, hN, false, false},
+    {"vls_tk_a", 2, B, false, false, nN, nullptr, false, hN, false, false},
+    {"vls_tk_a", 1, B, false, false, nN, nullptr, false, hN, false, false},
+    {"vcr_sp_c", 0, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vcr_hn_c", 0, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vtn_on_m", 1, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vle_tk_c", 1, B, false, false, nN, nullptr, false, hN, false, true},
+    {"vle_sh_b", 1, B, false, false, nN, nullptr, false, hN, false, true},
+    {"vle_sh_b", 2, B, false, false, nN, nullptr, false, hN, false, true},
+    {"vtn_on_y", 0, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vtn_sp_e", 2, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vtn_tk_b", 1, A, false, false, nN, nullptr, false, hN, false, false},
+};
+static_assert(std::size(kWant) == 58);
+
+void TestFixTableShape() {
+  Group("fix_table_shape");
+  const auto fixes = SuitFixes();
+  const auto suits = Suits();
+  CKF(fixes.size() == 58, "%zu rows", fixes.size());
+  int b = 0, wrist = 0, holder = 0, neck = 0, chains = 0, head = 0, hair = 0, on_neck = 0, rest = 0;
+  for (size_t i = 0; i < fixes.size() && i < suits.size() && i < std::size(kWant); ++i) {
+    CKF(SameStr(fixes[i].design, suits[i].design) && fixes[i].colour == suits[i].colour, "row %zu is %s %d, Suits() has %s %d",
+        i, fixes[i].design, fixes[i].colour, suits[i].design, suits[i].colour);
+    CKF(SameFix(fixes[i], kWant[i]), "row %zu (%s) differs from the written-out row", i, kWant[i].design);
+    b += fixes[i].t1 == T1Layout::kB;
+    wrist += fixes[i].wrist_w;
+    holder += fixes[i].holder_palette_ref;
+    neck += fixes[i].neck != NeckHead::kNone;
+    chains += fixes[i].port_chains != nullptr;
+    head += fixes[i].head_fit != HeadFit::kNone;
+    hair += fixes[i].hair_shapes;
+    on_neck += fixes[i].chain_head_on_neck;
+    rest += fixes[i].chain_rest_pull;
+  }
+  std::printf("fix_table_shape: %zu rows; layout B %d, wrist %d, holder %d, neck %d, chains %d, head_fit %d, hair %d, "
+              "chain_head_on_neck %d, chain_rest_pull %d\n",
+              fixes.size(), b, wrist, holder, neck, chains, head, hair, on_neck, rest);
+  CK(b == 16 && wrist == 14 && holder == 8 && neck == 10 && chains == 8 && head == 2 && hair == 7 && on_neck == 1 && rest == 1);
+}
+
+void TestFixForLookup() {
+  Group("fix_for_lookup");
+  const auto suits = Suits();
+  for (size_t i = 0; i < suits.size() && i < std::size(kWant); ++i) {
+    const SuitRecipe copy = suits[i];  // a copy: the lookup is by design string and colour, not by address
+    CKF(SameFix(FixFor(copy), kWant[i]), "FixFor(%s %d)", suits[i].design, suits[i].colour);
+  }
+  // A design not in the table (the synthetic suit's) gets the all-off row.
+  SuitRecipe syn = suits[0];
+  syn.design = "syn_su_a";
+  const SuitFix& off = FixFor(syn);
+  CK(off.t1 == T1Layout::kA && !off.wrist_w && !off.holder_palette_ref && off.neck == NeckHead::kNone &&
+     off.port_chains == nullptr && !off.chain_head_on_neck && off.head_fit == HeadFit::kNone && !off.chain_rest_pull &&
+     !off.hair_shapes);
+  // Rows where grouping by girl and by design prefix disagree: vls_on_b is Tina's (layout A, no chains, unlike the vls
+  // girl's three); vks_wi_b is Hitomi's (wrist, no neck, unlike the vks girl's four); vhe_on_c is Kokoro's (holder and
+  // wrist, unlike Helena's four).
+  auto by = [&](const char* d) -> const SuitFix& {
+    for (const SuitRecipe& s : suits)
+      if (SameStr(s.design, d)) return FixFor(s);
+    return off;
+  };
+  const SuitFix& lsb = by("vls_on_b");
+  CK(SameStr(lsb.design, "vls_on_b") && lsb.t1 == T1Layout::kA && lsb.port_chains == nullptr);
+  const SuitFix& kwb = by("vks_wi_b");
+  CK(SameStr(kwb.design, "vks_wi_b") && kwb.wrist_w && kwb.neck == NeckHead::kNone);
+  const SuitFix& hoc = by("vhe_on_c");
+  CK(SameStr(hoc.design, "vhe_on_c") && hoc.wrist_w && hoc.holder_palette_ref);
+  const SuitFix& hod = by("vhe_on_d");
+  CK(SameStr(hod.design, "vhe_on_d") && !hod.wrist_w && !hod.holder_palette_ref);
+}
+
+// fix_for_design_colour (X040 Task 10c, Review Focus 8): the same design on two girls gets each girl's own fixes. The
+// expected rows are flags.tsv's: vhe_on_l c0 is Kokoro's (W and E1), c2 Helena's (T1 at layout A alone), c1 is no suit;
+// vco_ch_f c0, c1 and c2 are all Kokoro's, equal but for the colour.
+void TestFixForDesignColour() {
+  Group("fix_for_design_colour");
+  const auto find = [](const char* design, int colour) -> const SuitFix& {
+    SuitRecipe s = Suits()[0];
+    s.design = design;
+    s.colour = colour;
+    return FixFor(s);
+  };
+  const auto t1_a_only = [](const SuitFix& f) {
+    return f.t1 == T1Layout::kA && !f.wrist_w && !f.holder_palette_ref && f.neck == NeckHead::kNone && f.port_chains == nullptr &&
+           !f.chain_head_on_neck && f.head_fit == HeadFit::kNone && !f.chain_rest_pull && !f.hair_shapes;
+  };
+  const SuitFix& c0 = find("vhe_on_l", 0);
+  CKF(SameStr(c0.design, "vhe_on_l") && c0.colour == 0 && c0.wrist_w && c0.holder_palette_ref && c0.t1 == T1Layout::kA,
+      "vhe_on_l c0 is Kokoro's (W + E1): row '%s' %d wrist_w %d holder %d", c0.design, c0.colour, c0.wrist_w,
+      c0.holder_palette_ref);
+  const SuitFix& c2 = find("vhe_on_l", 2);
+  CKF(SameStr(c2.design, "vhe_on_l") && c2.colour == 2 && t1_a_only(c2), "vhe_on_l c2 is Helena's (T1 A only): row '%s' %d wrist_w %d",
+      c2.design, c2.colour, c2.wrist_w);
+  const SuitFix& c1 = find("vhe_on_l", 1);
+  CKF(SameStr(c1.design, "") && c1.colour == 0 && t1_a_only(c1), "vhe_on_l c1 is in no table: row '%s' %d wrist_w %d", c1.design,
+      c1.colour, c1.wrist_w);
+  for (int colour = 0; colour < 3; ++colour) {
+    const SuitFix& f = find("vco_ch_f", colour);
+    CKF(SameStr(f.design, "vco_ch_f") && f.colour == colour, "vco_ch_f c%d: row '%s' %d", colour, f.design, f.colour);
+    SuitFix same = f;
+    same.colour = 0;
+    CKF(SameFix(same, find("vco_ch_f", 0)), "vco_ch_f c%d equals c0 but for the colour", colour);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// T1 wrist twist (X040 Task 3): synthetic suits built here from typed numbers (no game byte). Per side five objects
+// whose index equals their node id: the forearm (two decls of different vertex counts, so the running vertex offset
+// across decls matters), the hand, the upper arm (both without geometry: only their codes and node positions are read),
+// the elbow skin on a node at the forearm bone's position (its vertices are copies of the forearm's 24-vertex elbow ring
+// plus 6 of its own) and the band on a node at the hand bone's position (copies of the 24-vertex wrist ring plus 6). The
+// forearm axis is skewed (not along x/y/z), L != 1, every node translation is non-zero; the vertices span ww = 0 and 1
+// (rings, and two clipped vertices beyond them) and many interior values, none of them 0.5. Near-ring pairs: one vertex
+// 5e-5 and one 2e-4 from an elbow ring vertex along +axis (the first is in the ring, the second is not), likewise toward
+// -axis from a band ring vertex. The right side is not a mirror of the left (other interior values).
+// The .cat's type-2 stream holds entries patch() must step over by its own length rule ((b >> 6) + 1 bytes: a 1-byte, a
+// 2-byte and a 4-byte entry, and a B0 entry that the converter's ParseT2 refuses), a later duplicate 91 05 (the first
+// occurrence wins) and a decoy type-2 section BEFORE the real one (the last type-2 record wins).
+
+namespace tp = doa4::suitconv::tpr;
+namespace sc = synth::conv;
+
+struct V3 {
+  double x, y, z;
+};
+V3 Add(V3 a, V3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+V3 Sub(V3 a, V3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+V3 Mul(V3 a, double k) { return {a.x * k, a.y * k, a.z * k}; }
+double Len(V3 a) { return std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z); }
+V3 Cross(V3 a, V3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+
+enum class T1Cat { kA, kB, kNeither, kBoth, kMixed };
+struct T1Opts {
+  T1Cat cat = T1Cat::kA;
+  bool drop_hand_code = false;   // no 90 05 entry (KeyError 0x9005)
+  bool no_type2 = false;         // the stream sits in a type-4 section: no type-2 record
+  bool align4 = false;           // the .tpr as BuildModel writes it (blob alignment 4): not patch()'s Build(1) round trip
+  bool forearm_palette = false;  // the left forearm already has a palette
+  bool small_elbow_ring = false; // the left elbow skin copies only 18 ring vertices: the ring holds 19 (< 20)
+  bool band_is_elbow = false;    // the left band copies the ELBOW ring: s1 <= s0
+  bool forearm_weights = false;  // the left forearm's decls already carry an F2 weight element
+  // Fix 1 (np.clip on -0.0): the left forearm axis is (-1, -1, -1) * 0.125 (equal components, so (x, -x, 0) is exactly
+  // perpendicular), its elbow ring sits behind the elbow joint (u -0.01 .. -0.03) plus 4 vertices o4 + (x, -x, 0) whose s is
+  // exactly +0.0 (so s0 = +0.0), and the forearm gains a vertex AT the bone (d = +0 vector): its s is 0 * negative = -0.0,
+  // so t = (-0.0 - 0.0) / span = -0.0 reaches the clip, which numpy turns into +0.0.
+  bool zero_vertex = false;
+  // Final fix wave (final review A M3, ledger 78): object 0 (no decls of its own) gets a copy of the left forearm's first
+  // decl, so two objects draw from one vertex buffer; and the .tpr cut to its first 64 bytes (the parser throws: the
+  // "malformed: " arm).
+  bool shared_vb = false;
+  bool truncate_tpr = false;
+};
+struct T1Fixture {
+  std::vector<uint8_t> tpr, cat;
+};
+
+struct T1Side {
+  int fa, hd, ua, el, bd;           // object index = node id
+  uint8_t c_fa, c_hd, c_ua, c_nb;   // the side's codes: forearm, hand, upper arm, new bone
+  V3 o4, o5, ua_pos;
+  std::vector<double> interior;     // positions along the forearm (0 = elbow joint, 1 = wrist joint)
+};
+
+// The 8 radial directions (exact: 0.6 / 0.8 pairs), no trig in a fixture.
+constexpr double kDirs[8][2] = {{1, 0}, {0.6, 0.8}, {0, 1}, {-0.6, 0.8}, {-1, 0}, {-0.6, -0.8}, {0, -1}, {0.6, -0.8}};
+
+V3 F(V3 v) { return {double(float(v.x)), double(float(v.y)), double(float(v.z))}; }  // a node position as BuildModel keeps it
+sc::SVert Local(V3 world, V3 node) {  // float32 local coordinates of a model-space point, relative to a node position
+  return {float(world.x - node.x), float(world.y - node.y), float(world.z - node.z), 0, 0};
+}
+
+void BuildT1Side(const T1Side& sd, bool left, const T1Opts& o, std::vector<sc::SNode>& nodes, std::vector<sc::SObj>& objs) {
+  const V3 o4 = F(sd.o4), o5 = F(sd.o5);
+  const V3 d = Sub(o5, o4);
+  const V3 a = Mul(d, 1.0 / Len(d));
+  V3 e1 = Cross(a, {0, 0, 1});
+  e1 = Mul(e1, 1.0 / Len(e1));
+  const V3 e2 = Cross(a, e1);
+  auto at = [&](double u, int k, double r) {
+    return Add(Add(o4, Mul(d, u)), Add(Mul(e1, r * kDirs[k][0]), Mul(e2, r * kDirs[k][1])));
+  };
+  std::vector<V3> elbow, band;
+  const bool zero = left && o.zero_vertex;
+  for (int k = 0; k < 8; ++k)
+    for (double u : zero ? std::initializer_list<double>{-0.01, -0.02, -0.03} : std::initializer_list<double>{0.06, 0.05, 0.04})
+      elbow.push_back(at(u, k, 0.03));  // elbow[0]: u 0.06 (zero: -0.01), the ring's far edge
+  if (zero)
+    for (double x : {0.02, -0.02, 0.015, -0.015}) elbow.push_back(Add(o4, {x, -x, 0.0}));  // s exactly +0.0
+  for (int k = 0; k < 8; ++k)
+    for (double u : {0.94, 0.95, 0.96}) band.push_back(at(u, k, 0.027));  // band[0]: u 0.94, the ring's near edge
+  std::vector<V3> d0 = elbow, d1 = band;
+  d0.push_back(Add(elbow[0], Mul(a, 5e-5)));  // in the elbow ring (5e-5 < 1e-4)
+  d0.push_back(Add(elbow[0], Mul(a, 2e-4)));  // not in it
+  d1.push_back(Sub(band[0], Mul(a, 5e-5)));   // in the band ring
+  d1.push_back(Sub(band[0], Mul(a, 2e-4)));   // not in it
+  const size_t half = sd.interior.size() / 2;
+  for (size_t i = 0; i < sd.interior.size(); ++i)
+    (i < half ? d0 : d1).push_back(at(sd.interior[i], int(i % 8), 0.024 + 0.0015 * double(i % 5)));
+  d1.push_back(at(0.02, 1, 0.03));   // before the elbow ring: clipped to 0
+  d1.push_back(at(0.985, 5, 0.027)); // beyond the band ring: clipped to 1
+  if (zero) d0.push_back(o4);        // at the bone: t = -0.0 (the last vertex of decl 0)
+
+  sc::SObj fa{sd.fa, {}, {}};
+  if (left && o.forearm_palette) fa.palette = {uint16_t(sd.hd), uint16_t(sd.ua)};
+  for (const auto* pts : {&d0, &d1}) {
+    sc::SDecl dc;
+    for (const V3& p : *pts) {
+      sc::SVert v = Local(p, o4);
+      v.w0 = 1.0f;
+      v.w1 = 0.0f;
+      dc.verts.push_back(v);
+    }
+    dc.weights = left && o.forearm_weights;
+    fa.decls.push_back(dc);
+  }
+  // A ring vertex's model-space position as patch() reads the forearm (float32 local + the node's float32 position),
+  // so a copy on the band's node lands within float rounding (~1e-8) of it.
+  auto as_read = [&](V3 p) {
+    const sc::SVert v = Local(p, o4);
+    return V3{double(v.x) + o4.x, double(v.y) + o4.y, double(v.z) + o4.z};
+  };
+  sc::SObj el{sd.el, {}, {}}, bd{sd.bd, {}, {}};
+  {
+    sc::SDecl dc;
+    const size_t n = left && o.small_elbow_ring ? 18 : elbow.size();
+    for (size_t i = 0; i < n; ++i) dc.verts.push_back(Local(elbow[i], o4));
+    for (int k = 0; k < 6; ++k) dc.verts.push_back(Local(at(-0.04, k, 0.031), o4));
+    el.decls.push_back(dc);
+  }
+  {
+    sc::SDecl dc;
+    const std::vector<V3>& ring = left && o.band_is_elbow ? elbow : band;
+    for (const V3& p : ring) dc.verts.push_back(Local(as_read(p), o5));
+    for (int k = 0; k < 6; ++k) dc.verts.push_back(Local(at(1.04, k, 0.026), o5));
+    bd.decls.push_back(dc);
+  }
+  objs.push_back(fa);
+  objs.push_back(el);
+  objs.push_back(bd);
+  nodes.push_back({sd.fa, float(sd.o4.x), float(sd.o4.y), float(sd.o4.z), 0});
+  nodes.push_back({sd.hd, float(sd.o5.x), float(sd.o5.y), float(sd.o5.z), 0});
+  nodes.push_back({sd.ua, float(sd.ua_pos.x), float(sd.ua_pos.y), float(sd.ua_pos.z), 0});
+  nodes.push_back({sd.el, float(sd.o4.x), float(sd.o4.y), float(sd.o4.z), 0});
+  nodes.push_back({sd.bd, float(sd.o5.x), float(sd.o5.y), float(sd.o5.z), 0});
+}
+
+T1Fixture MakeT1(const T1Opts& o) {
+  const T1Side L{1, 2, 3, 4, 5, 0x04, 0x05, 0x08, 0x20, {0.21, 1.37, 0.05}, {0.43, 1.18, 0.11}, {0.05, 1.50, 0.02},
+                 {0.0731, 0.1187, 0.1642, 0.2093, 0.2555, 0.3018, 0.3466, 0.3921, 0.4389, 0.4847, 0.5312, 0.5768,
+                  0.6227, 0.6684, 0.7141, 0.7598, 0.8059, 0.8513, 0.8972, 0.9277, 0.1409, 0.2871, 0.4123, 0.6913}};
+  const T1Side R{6, 7, 8, 9, 10, 0x0A, 0x0B, 0x0E, 0x21, {-0.23, 1.36, 0.06}, {-0.44, 1.16, 0.13}, {-0.06, 1.49, 0.03},
+                 {0.0812, 0.1333, 0.1957, 0.2479, 0.3102, 0.3625, 0.4247, 0.4871, 0.5393, 0.6016, 0.6539, 0.7162,
+                  0.7685, 0.8308, 0.8831, 0.9154, 0.2219, 0.5677}};
+  std::vector<sc::SNode> nodes{{0, 0, 0, 0, 0}};
+  std::vector<sc::SObj> objs;
+  T1Side Lz = L;
+  if (o.zero_vertex) Lz.o4 = {0.25, 1.5, 0.0625}, Lz.o5 = {0.125, 1.375, -0.0625};  // o5 - o4 = (-0.125, -0.125, -0.125)
+  BuildT1Side(Lz, true, o, nodes, objs);
+  BuildT1Side(R, false, o, nodes, objs);
+  std::sort(nodes.begin() + 1, nodes.end(), [](const sc::SNode& a, const sc::SNode& b) { return a.id < b.id; });
+  T1Fixture f;
+  const std::vector<uint8_t> m = sc::BuildModel(nodes, objs, 11);
+  f.tpr = o.align4 ? m : tp::Xpr::Parse(m).Build(1);
+  if (o.shared_vb) {
+    tp::Xpr x = tp::Xpr::Parse(f.tpr);
+    const auto u = x.OfType(tp::MakeFourcc("USER"));
+    std::vector<tp::ObjGeo> geo = tp::ParseMdlGeo(x.res[u[1]].blob);
+    geo[0].decls.push_back(geo[1].decls[0]);
+    x.res[u[1]].blob = tp::BuildMdlGeo(geo);
+    f.tpr = x.Build(1);
+  }
+  if (o.truncate_tpr) f.tpr.resize(64);
+
+  std::vector<uint8_t> s{0x10, 0x40, 0x07, 0xB0, 0x01, 0x02};  // 1-, 2- and 3-byte entries patch() steps over
+  auto e3 = [&](uint8_t a, uint8_t b, int c) { s.insert(s.end(), {a, b, uint8_t(c)}); };
+  for (const T1Side* sd : {&L, &R}) {
+    const bool left = sd == &L;
+    const bool a_op = o.cat == T1Cat::kA || o.cat == T1Cat::kBoth || (o.cat == T1Cat::kMixed && left);
+    const bool b_op = o.cat == T1Cat::kB || o.cat == T1Cat::kBoth || (o.cat == T1Cat::kMixed && !left);
+    if (a_op) e3(0x90, sd->c_fa, sd->fa);
+    if (b_op) e3(0x91, sd->c_nb, sd->fa);
+    if (!(left && o.drop_hand_code)) e3(0x90, sd->c_hd, sd->hd);
+    e3(0x90, sd->c_ua, sd->ua);
+    e3(0x91, sd->c_fa, sd->el);
+    e3(0x91, sd->c_hd, sd->bd);
+  }
+  s.insert(s.end(), {0xD0, 0x00, 0x12, 0x03});  // a 4-byte entry
+  e3(0x91, 0x05, 3);                            // a later 91 05: the first occurrence (the band, object 5) wins
+  s.push_back(0);
+  if (o.no_type2)
+    f.cat = sc::BuildCat({{4, s}});
+  else
+    f.cat = sc::BuildCat({{2, {0x90, 0x05, 0x01, 0x00}}, {2, s}});  // the decoy type-2 section comes first
+  return f;
+}
+
+std::string Sha1(const std::vector<uint8_t>& b) { return doa4::gamefiles::Sha1Hex(b.data(), b.size()); }
+
+// The forearm object's weight words in the patched .tpr: for each decl, each vertex's F2 element (two u32: slot 0,
+// slot 1). Empty when the file cannot be read that way (nothing here throws).
+std::vector<uint32_t> ForearmWeights(const std::vector<uint8_t>& tpr, size_t obj) {
+  std::vector<uint32_t> w;
+  try {
+    const tp::Xpr x = tp::Xpr::Parse(tpr);
+    const auto u = x.OfType(tp::MakeFourcc("USER"));
+    const auto vbr = x.OfType(tp::MakeFourcc("VBUF"));
+    if (u.size() < 4) return {};
+    const auto geo = tp::ParseMdlGeo(x.res[u[1]].blob);
+    if (obj >= geo.size()) return {};
+    const doa4::suitconv::be::Reader r(x.data);
+    for (const tp::Decl& dc : geo[obj].decls) {
+      int64_t off = -1;
+      for (const tp::DeclElem& e : dc.elems)
+        if (e.a == 0 && e.e == 1) off = e.b;
+      if (off < 0 || dc.Vb() >= vbr.size()) return {};
+      const auto [base, size] = tp::BufSpan(x.res[vbr[dc.Vb()]].blob);
+      (void)size;
+      for (uint32_t j = 0; j < dc.head[5]; ++j) {
+        const int64_t p = int64_t(base) + int64_t(j) * dc.Stride() + off;
+        w.push_back(r.U32(p));
+        w.push_back(r.U32(p + 4));
+      }
+    }
+  } catch (const std::exception&) {
+    return {};
+  }
+  return w;
+}
+
+// The pins: t1_pins.py (doax2_work/oracle_040_t1ref/tools, interpreter E, the frozen snapshot's patch()) run on the
+// bytes this file's MakeT1 writes when DOA4_SUITCONV_DUMP_DIR is set. The input SHA-1s are a precondition: the pins
+// describe exactly these inputs.
+// Run 2026-12-01 (log np_runs/x040/task3/t1_pins.log): rings 25/25 per side, s0 0.06 < s1 0.94; over the 150 vertices (46
+// interior) a float32 subtraction float32(1) - float32(ww) differs from the right bytes on 18, truncation instead of
+// rounding on 22, swapped slots on 150.
+constexpr const char* kT1InTprA = "cc7f6f6d83396899749fe9e51cf2d4b7ad8ef06d";
+constexpr const char* kT1InCatA = "607c5bff5d9002e9cee1313624280619fb6b5299";
+constexpr const char* kT1InCatB = "7b605cbf712b9fccdd764d9fec70b6e4a1ad220f";
+constexpr const char* kT1OutTpr = "a0cdd08ec131ff7aaa562adca7d9d6ed54107319";  // layout A and layout B give the same .tpr
+constexpr const char* kT1OutCatA = "7b605cbf712b9fccdd764d9fec70b6e4a1ad220f";  // = the layout-B input .cat
+// forearm object 1: (slot 0, slot 1) per vertex, decl order (78 vertices)
+const uint32_t kT1LeftW[] = {
+    0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u,
+    0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u,
+    0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u,
+    0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u,
+    0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u,
+    0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u,
+    0x3f800000u, 0x00000000u, 0x3f7fda5au, 0x3a1699d8u, 0x3f7c3c95u, 0x3c70daa8u, 0x3f6ef754u, 0x3d884563u,
+    0x3f61b985u, 0x3df233d8u, 0x3f549983u, 0x3e2d99f2u, 0x3f47278eu, 0x3e6361c8u, 0x3f39ae26u, 0x3e8ca3b4u,
+    0x3f2ca47eu, 0x3ea6b704u, 0x3f1f66afu, 0x3ec132a2u, 0x3f11c807u, 0x3edc6ff3u, 0x3f0473deu, 0x3ef71843u,
+    0x3eedd71fu, 0x3f091471u, 0x3ed34c9cu, 0x3f1659b2u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u,
+    0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u,
+    0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u,
+    0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u,
+    0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u,
+    0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u,
+    0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x3a1699edu, 0x3f7fda5au,
+    0x3eb89565u, 0x3f23b54eu, 0x3e9dfbfau, 0x3f310203u, 0x3e836290u, 0x3f3e4eb8u, 0x3e51924cu, 0x3f4b9b6du,
+    0x3e1be845u, 0x3f5905efu, 0x3dce1dabu, 0x3f663c4bu, 0x3d4681a7u, 0x3f7397e6u, 0x3c61f426u, 0x3f7c782fu,
+    0x3f688166u, 0x3dbbf4cfu, 0x3f3df551u, 0x3e84155eu, 0x3f1985c2u, 0x3eccf47bu, 0x3e90a7d2u, 0x3f37ac17u,
+    0x3f800000u, 0x00000000u, 0x00000000u, 0x3f800000u,
+};
+// forearm object 6 (72 vertices)
+const uint32_t kT1RightW[] = {
+    0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u,
+    0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u,
+    0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u,
+    0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u,
+    0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u,
+    0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u,
+    0x3f800000u, 0x00000000u, 0x3f7fda8au, 0x3a15d68eu, 0x3f79e110u, 0x3cc3ddfcu, 0x3f6ab78eu, 0x3daa438eu,
+    0x3f588eb0u, 0x3e1dc541u, 0x3f495dbbu, 0x3e5a8916u, 0x3f373c4fu, 0x3e918761u, 0x3f2803e7u, 0x3eaff832u,
+    0x3f15e9efu, 0x3ed42c22u, 0x3f03c110u, 0x3ef87de0u, 0x3ee92037u, 0x3f0b6fe5u, 0x00000000u, 0x3f800000u,
+    0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u,
+    0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u,
+    0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u,
+    0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u,
+    0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u,
+    0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u,
+    0x3a15d54eu, 0x3f7fda8bu, 0x3ec4dd60u, 0x3f1d9150u, 0x3ea66c90u, 0x3f2cc9b8u, 0x3e8229b9u, 0x3f3eeb24u,
+    0x3e4771cfu, 0x3f4e238cu, 0x3dfdd843u, 0x3f6044f8u, 0x3d841502u, 0x3f6f7d60u, 0x3ce387b3u, 0x3f78e3c2u,
+    0x3f50eec2u, 0x3e3c44f9u, 0x3ed8988cu, 0x3f13b3bau, 0x3f800000u, 0x00000000u, 0x00000000u, 0x3f800000u,
+};
+
+void DumpT1(const char* name, const T1Fixture& f) {
+  const char* dir = std::getenv("DOA4_SUITCONV_DUMP_DIR");
+  if (!dir || !*dir) return;
+  for (const auto& [ext, b] : {std::pair{".tpr", &f.tpr}, std::pair{".cat", &f.cat}}) {
+    std::ofstream out(std::filesystem::path(dir) / (std::string("t1_") + name + ext), std::ios::binary);
+    out.write(reinterpret_cast<const char*>(b->data()), std::streamsize(b->size()));
+  }
+  std::printf("t1: dumped t1_%s.tpr/.cat to %s\n", name, dir);
+}
+
+bool Has(const std::string& s, const char* part) { return s.find(part) != std::string::npos; }
+
+void TestT1LayoutDetect() {
+  Group("t1_layout_detect");
+  const struct {
+    T1Cat cat;
+    const char* name;
+    std::optional<T1Layout> want;
+    const char* why;
+  } rows[] = {
+      {T1Cat::kA, "A (90 04 / 90 0a)", T1Layout::kA, nullptr},
+      {T1Cat::kB, "B (91 20 / 91 21, no 90 04 / 90 0a)", T1Layout::kB, nullptr},
+      {T1Cat::kNeither, "neither", std::nullopt, "side 0x04: neither layout"},
+      {T1Cat::kBoth, "both on a side", std::nullopt, "side 0x04: both layouts"},
+      {T1Cat::kMixed, "A left, B right", std::nullopt, "sides differ"},
+  };
+  for (const auto& r : rows) {
+    T1Opts o;
+    o.cat = r.cat;
+    const T1Fixture f = MakeT1(o);
+    std::string why;
+    const auto got = wrist::DetectT1Layout(f.cat, &why);
+    CKF(got == r.want, "%s: detected %d, want %d (%s)", r.name, got ? int(*got) : -1, r.want ? int(*r.want) : -1, why.c_str());
+    if (r.why) CKF(Has(why, r.why), "%s: reason '%s', want '%s'", r.name, why.c_str(), r.why);
+  }
+  {  // no type-2 map
+    T1Opts o;
+    o.no_type2 = true;
+    std::string why;
+    CKF(!wrist::DetectT1Layout(MakeT1(o).cat, &why) && Has(why, "no type-2 map"), "no type-2: '%s'", why.c_str());
+  }
+}
+
+void TestT1WeightFormula() {
+  Group("t1_weight_formula");
+  const T1Fixture a = MakeT1({});
+  T1Opts ob;
+  ob.cat = T1Cat::kB;
+  const T1Fixture b = MakeT1(ob);
+  DumpT1("A", a);
+  DumpT1("B", b);
+  CKF(Sha1(a.tpr) == kT1InTprA && Sha1(b.tpr) == kT1InTprA, "fixture .tpr %s (pinned %s)", Sha1(a.tpr).c_str(), kT1InTprA);
+  CKF(Sha1(a.cat) == kT1InCatA, "fixture A .cat %s (pinned %s)", Sha1(a.cat).c_str(), kT1InCatA);
+  CKF(Sha1(b.cat) == kT1InCatB, "fixture B .cat %s (pinned %s)", Sha1(b.cat).c_str(), kT1InCatB);
+  {
+    std::vector<uint8_t> t = a.tpr, c = a.cat;
+    std::string why;
+    const bool ok = wrist::TwistWrists(t, c, T1Layout::kA, &why);
+    CKF(ok, "layout A refused: %s", why.c_str());
+    CKF(Sha1(t) == kT1OutTpr, "A .tpr %s (pinned %s)", Sha1(t).c_str(), kT1OutTpr);
+    CKF(Sha1(c) == kT1OutCatA, "A .cat %s (pinned %s)", Sha1(c).c_str(), kT1OutCatA);
+    std::vector<size_t> diff;
+    for (size_t i = 0; i < c.size() && i < a.cat.size(); ++i)
+      if (c[i] != a.cat[i]) diff.push_back(i);
+    CKF(c.size() == a.cat.size() && diff.size() == 4 && c[diff[0]] == 0x91 && c[diff[1]] == 0x20 && c[diff[2]] == 0x91 &&
+            c[diff[3]] == 0x21,
+        "A .cat: %zu bytes changed (want 90 04 -> 91 20, 90 0a -> 91 21)", diff.size());
+    const auto wl = ForearmWeights(t, 1), wr = ForearmWeights(t, 6);
+    CKF(wl.size() == std::size(kT1LeftW), "left forearm: %zu weight words, pinned %zu", wl.size(), std::size(kT1LeftW));
+    CKF(wr.size() == std::size(kT1RightW), "right forearm: %zu weight words, pinned %zu", wr.size(), std::size(kT1RightW));
+    int bad_l = 0, bad_r = 0;
+    for (size_t i = 0; i < wl.size() && i < std::size(kT1LeftW); ++i)
+      if (wl[i] != kT1LeftW[i] && bad_l++ < 3) std::printf("  left word %zu: %08x, pinned %08x\n", i, wl[i], kT1LeftW[i]);
+    for (size_t i = 0; i < wr.size() && i < std::size(kT1RightW); ++i)
+      if (wr[i] != kT1RightW[i] && bad_r++ < 3) std::printf("  right word %zu: %08x, pinned %08x\n", i, wr[i], kT1RightW[i]);
+    CKF(bad_l == 0 && bad_r == 0, "weight words differ from the pins: left %d, right %d", bad_l, bad_r);
+    std::printf("t1_weight_formula: layout A: %s; %zu + %zu weight words\n", why.c_str(), wl.size(), wr.size());
+  }
+  {
+    std::vector<uint8_t> t = b.tpr, c = b.cat;
+    std::string why;
+    const bool ok = wrist::TwistWrists(t, c, T1Layout::kB, &why);
+    CKF(ok, "layout B refused: %s", why.c_str());
+    CKF(Sha1(t) == kT1OutTpr, "B .tpr %s (pinned %s, the same as A's)", Sha1(t).c_str(), kT1OutTpr);
+    CKF(c == b.cat, "B .cat changed (layout B keeps the draw op)");
+  }
+}
+
+// Fix 1 (ledger X040-R25): the vertex at the bone. The port's plain dot gives s = -0.0 there (three -0.0 products), so
+// t = (-0.0 - 0.0) / span = -0.0 reaches the clip, which must give +0.0 as numpy 1.26.3's np.clip does for every t <= 0
+// (interpreter E: np_runs/x040/task3/fix1/clip_zero.log). (numpy's own matmul already gives s = +0.0 there; the weight words
+// are (1.0f, +0.0f) either way.) Pins from t1_pins_zero.py (the snapshot's patch() on the bytes MakeT1 writes here, log
+// np_runs/x040/task3/fix1/t1_pins_zero.log).
+constexpr const char* kT1ZeroInTpr = "3b5d520b2b8e712812248878c68660bb7b190c40";
+constexpr const char* kT1ZeroOutTpr = "d558074ce8ee19759b9b01cfda39cc89f9283459";
+constexpr size_t kT1ZeroVertex = 42;  // decl 0's last vertex: 28 ring + 2 near + 12 interior before it
+
+void TestT1ClipNegativeZero() {
+  Group("t1_clip_negative_zero");
+  T1Opts oz;
+  oz.zero_vertex = true;
+  const T1Fixture z = MakeT1(oz);
+  DumpT1("Z", z);
+  CKF(Sha1(z.tpr) == kT1ZeroInTpr, "fixture Z .tpr %s (pinned %s)", Sha1(z.tpr).c_str(), kT1ZeroInTpr);
+  std::vector<uint8_t> t = z.tpr, c = z.cat;
+  std::string why;
+  CKF(wrist::TwistWrists(t, c, T1Layout::kA, &why), "refused: %s", why.c_str());
+  CKF(Sha1(t) == kT1ZeroOutTpr, "Z .tpr %s (pinned %s)", Sha1(t).c_str(), kT1ZeroOutTpr);
+  const auto w = ForearmWeights(t, 1);
+  const bool have = w.size() > 2 * kT1ZeroVertex + 1;
+  CKF(have && w[2 * kT1ZeroVertex] == 0x3f800000u && w[2 * kT1ZeroVertex + 1] == 0x00000000u,
+      "vertex at the bone: weights %08x %08x (want 3f800000 00000000: np.clip gives +0.0)", have ? w[2 * kT1ZeroVertex] : 0u,
+      have ? w[2 * kT1ZeroVertex + 1] : 0u);
+  std::printf("t1_clip_negative_zero: %s; vertex %zu weights %08x %08x\n", why.c_str(), kT1ZeroVertex,
+              have ? w[2 * kT1ZeroVertex] : 0u, have ? w[2 * kT1ZeroVertex + 1] : 0u);
+}
+
+// Review Minor 3: the hook's route without real data: TwistPass throws ConvertError carrying "wrist twist: " + the reason,
+// and leaves the files as they were.
+void TestT1PassThrows() {
+  Group("t1_pass_throws");
+  const T1Fixture a = MakeT1({});
+  std::vector<uint8_t> t = a.tpr, c = a.cat;
+  SuitFix fix{"syn", 0, T1Layout::kB, false, false, NeckHead::kNone, nullptr, false, HeadFit::kNone, false, false};
+  std::string what = "(no throw)";
+  try {
+    wrist::TwistPass(fix, t, c);
+  } catch (const ConvertError& e) {
+    what = e.what();
+  }
+  CKF(what == "wrist twist: side 0x04: layout A, the fix table says B", "what '%s'", what.c_str());
+  CKF(t == a.tpr && c == a.cat, "files changed");
+  fix.t1 = T1Layout::kA;
+  bool threw = false;
+  try {
+    wrist::TwistPass(fix, t, c);
+  } catch (const ConvertError&) {
+    threw = true;
+  }
+  CKF(!threw && Sha1(t) == kT1OutTpr, "kA: threw %d, .tpr %s", int(threw), Sha1(t).c_str());
+}
+
+void TestT1Refusals() {
+  Group("t1_refusals");
+  const struct {
+    const char* name;
+    T1Opts o;
+    T1Layout expect;
+    const char* why;
+  } rows[] = {
+      {"neither layout", {T1Cat::kNeither}, T1Layout::kA, "side 0x04: neither layout"},
+      {"both layouts", {T1Cat::kBoth}, T1Layout::kA, "side 0x04: both layouts"},
+      {"A left, B right", {T1Cat::kMixed}, T1Layout::kA, "side 0x0a: layout B, the fix table says A"},
+      {"A given kB", {T1Cat::kA}, T1Layout::kB, "side 0x04: layout A, the fix table says B"},
+      {"B given kA", {T1Cat::kB}, T1Layout::kA, "side 0x04: layout B, the fix table says A"},
+      {"no 90 05", {T1Cat::kA, true}, T1Layout::kA, "missing code 0x9005"},
+      {"no type-2 map", {T1Cat::kA, false, true}, T1Layout::kA, "no type-2 map"},
+      {"tpr not Build(1)", {T1Cat::kA, false, false, true}, T1Layout::kA, "tpr round trip"},
+      {"forearm skinned", {T1Cat::kA, false, false, false, true}, T1Layout::kA, "side 0x04: forearm already skinned"},
+      {"elbow ring 19", {T1Cat::kA, false, false, false, false, true}, T1Layout::kA, "side 0x04: ring counts 19/25"},
+      {"band on the elbow ring", {T1Cat::kA, false, false, false, false, false, true}, T1Layout::kA,
+       "side 0x04: elbow ring is not before the band ring"},
+      {"weights present", {T1Cat::kA, false, false, false, false, false, false, true}, T1Layout::kA,
+       "side 0x04: weights already present"},
+      // final fix wave (final review A M3, ledger 78)
+      {"shared vertex buffer", [] { T1Opts o; o.shared_vb = true; return o; }(), T1Layout::kA,
+       "side 0x04: shared vertex buffer"},
+      {"malformed .tpr", [] { T1Opts o; o.truncate_tpr = true; return o; }(), T1Layout::kA, "malformed: "},
+  };
+  for (const auto& r : rows) {
+    const T1Fixture f = MakeT1(r.o);
+    std::vector<uint8_t> t = f.tpr, c = f.cat;
+    std::string why;
+    const bool ok = wrist::TwistWrists(t, c, r.expect, &why);
+    CKF(!ok && Has(why, r.why), "%s: %s, reason '%s', want '%s'", r.name, ok ? "accepted" : "refused", why.c_str(), r.why);
+    CKF(t == f.tpr && c == f.cat, "%s: the files changed on a refusal", r.name);
+  }
+  std::printf("t1_refusals: %zu rows\n", std::size(rows));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// X040 Task 4: W2 wrist sleeve, W3 zero tuck, W4 pose fade on synthetic inputs typed here. Every pinned value comes from
+// the frozen snapshot's own code run on the same literals: doax2_work/oracle_040_wref/tools/w_pins.py under interpreter E
+// (log np_runs/x040/task4/pins/w_pins.log, ledger X040-E45).
+
+uint64_t Bits(double x) { return std::bit_cast<uint64_t>(x); }
+std::string Hex16(double x) {
+  char b[17];
+  std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(Bits(x)));
+  return b;
+}
+
+// w4_fade_width: the wrist_w fade divides by (45/1000 - 20/1000) computed at run time = 0.024999999999999998, not 0.025.
+// (a) three x where the two divisors give different t (w_pins.py's grid search; wrist_x = 0.001), (b) the clamps, (c) the
+// m1 option keeps 0.012 / 0.018 (expected t from the Python m1 formula on the same x).
+void TestW4FadeWidth() {
+  Group("w4_fade_width");
+  const double width = hands::kWristW.fade_f1 - hands::kWristW.fade_f0;
+  CKF(Bits(width) == 0x3f99999999999999ull && Bits(width) != Bits(0.025), "f1 - f0 = %s", Hex16(width).c_str());
+  CK(hands::kWristW.fade_custom && !hands::kM1.fade_custom);
+  const double wx = std::bit_cast<double>(0x3f50624dd2f1a9fcull);  // 0.001
+  const struct {
+    uint64_t x, t, t025, m1;
+  } rows[] = {
+      {0x3f9585f06f694468ull, 0x3f489374bc6a8101ull, 0x3f489374bc6a8100ull, 0x3fdc82d82d82d830ull},
+      {0x3fa1df3b645a1cacull, 0x3fe1cccccccccccdull, 0x3fe1ccccccccccccull, 0x3ff0000000000000ull},
+      {0x3fa78c7e28240b78ull, 0x3feffdf3b645a1cbull, 0x3feffdf3b645a1caull, 0x3ff0000000000000ull},
+  };
+  for (const auto& r : rows) {
+    const double x = std::bit_cast<double>(r.x);
+    const double t = hands::FadeT(x, wx, hands::kWristW), m = hands::FadeT(x, wx, hands::kM1);
+    CKF(Bits(t) == r.t && r.t != r.t025, "x %016llx: t %s (want %016llx; /0.025 gives %016llx)", (unsigned long long)r.x,
+        Hex16(t).c_str(), (unsigned long long)r.t, (unsigned long long)r.t025);
+    CKF(Bits(m) == r.m1, "x %016llx: m1 t %s (want %016llx)", (unsigned long long)r.x, Hex16(m).c_str(),
+        (unsigned long long)r.m1);
+  }
+  CK(Bits(hands::FadeT(0.015, wx, hands::kWristW)) == 0 && hands::FadeT(0.5, wx, hands::kWristW) == 1.0);  // clamps
+  CK(Bits(hands::FadeT(0.010, wx, hands::kM1)) == 0 && hands::FadeT(0.5, wx, hands::kM1) == 1.0);
+}
+
+// Owns the parts of a synthetic object list.
+struct SynthObjects {
+  std::deque<core::Part> parts;
+  std::vector<std::optional<core::Object>> objects;
+  core::PyDict<int64_t, int64_t> chan2id;
+  core::PyDict<int64_t, core::Vec3> bind4;
+  core::Part& NewPart() {
+    parts.emplace_back();
+    core::Part& p = parts.back();
+    p.raw_lens = {4};
+    p.raw_stride = 4;
+    return p;
+  }
+};
+core::Bytes MeshRec(uint32_t st, uint32_t cnt) {
+  core::Bytes m(0x20, 0);
+  for (int i = 0; i < 4; ++i) {
+    m[0x10 + i] = static_cast<uint8_t>(st >> (8 * (3 - i)));
+    m[0x14 + i] = static_cast<uint8_t>(cnt >> (8 * (3 - i)));
+  }
+  return m;
+}
+void AddVert(core::Part& p, core::Vec3 pos, std::vector<std::pair<int64_t, double>> w) {
+  core::Vert v;
+  v.pos = pos;
+  for (const auto& [b, x] : w) v.w4.Put(b, x);
+  const uint32_t raw = 0xA0000000u + static_cast<uint32_t>(p.verts.size());
+  for (int i = 0; i < 4; ++i) p.raws.push_back(static_cast<uint8_t>(raw >> (8 * (3 - i))));
+  p.verts.push_back(v);
+}
+// One 0xFFFF a b c run per triangle, one mesh over the whole buffer unless the caller sets meshes.
+void SetTris(core::Part& p, const std::vector<std::array<uint16_t, 3>>& tris) {
+  p.ib.clear();
+  for (const auto& t : tris)
+    for (uint16_t i : {uint16_t(0xFFFF), t[0], t[1], t[2]}) {
+      p.ib.push_back(static_cast<uint8_t>(i >> 8));
+      p.ib.push_back(static_cast<uint8_t>(i & 0xFF));
+    }
+  p.icount = static_cast<uint32_t>(p.ib.size() / 2);
+  p.meshes = {MeshRec(0, p.icount)};
+}
+
+// w3_zero_tuck_signed_zero (audit item 5): two pyramid hands, open at their base ring. Left (channel 0x900B, object 3):
+// apex at x -0.05, so toward = +1; A = v1 has x -0.0 (n > 1e-6): x becomes +0.0; C = v2 has y -0.0 with centre.y - y < 0:
+// y stays -0.0. Right (0x9005, object 4): apex at x +0.05, toward = -1; B = v1 has x -0.0 (n > 1e-6): -0.0 + (-1 * 0.0)
+// is -0.0, the inward statement adds r[0] / n * 0.0 = +0.0: +0.0; B' = v2 has x -0.0 and y, z equal to the centre (n = 0,
+// the inward statement is skipped): stays -0.0; D = v3 has y -0.0 with centre.y - y > 0: +0.0. Arm object 5 (palette
+// [3, 4]) has a vertex 0.0001 from A's old position and one 0.0001 from B's: the wrist_w option must leave them alone (no
+// arm tuck); the m1 option tucks them (each hand finds an arm vertex on its rim, so the arm tuck's own assert passes and
+// the fixture would see an arm tuck as changed bytes, not as that assert). Every coordinate bit is pinned from _tuck_open_edge (w_pins.py).
+struct W3Fixture {
+  SynthObjects s;
+  core::Part* arm = nullptr;
+};
+std::unique_ptr<W3Fixture> MakeW3() {
+  auto f = std::make_unique<W3Fixture>();
+  f->s.objects.resize(6);
+  const struct {
+    int64_t oid, code;
+    double apex;
+    core::Vec3 ring[4];
+  } hands_[] = {{3, 0x900B, -0.05, {{-0.0, 0.125, 0.0}, {0.0, -0.0, 0.125}, {0.0, -0.25, 0.0}, {0.0, -0.125, -0.125}}},
+                {4, 0x9005, 0.05, {{-0.0, 0.25, 0.0}, {-0.0, 0.125, 0.0}, {0.0, -0.0, 0.125}, {0.0, 0.125, -0.125}}}};
+  for (const auto& h : hands_) {
+    core::Part& p = f->s.NewPart();
+    AddVert(p, {h.apex, 0.0, 0.0}, {});
+    for (const auto& r : h.ring) AddVert(p, r, {});
+    SetTris(p, {{0, 1, 2}, {0, 2, 3}, {0, 3, 4}, {0, 4, 1}});
+    f->s.objects[static_cast<size_t>(h.oid)] = core::Object{{&p}, {}};
+    f->s.chan2id.Set(h.code, h.oid);
+    f->s.bind4.Set(h.oid, {0.0, 0.0, 0.0});
+  }
+  core::Part& a = f->s.NewPart();
+  AddVert(a, {0.0001, 0.125, 0.0}, {{3, 1.0}});
+  AddVert(a, {0.0001, 0.25, 0.0}, {{4, 1.0}});
+  AddVert(a, {0.5, 0.5, 0.5}, {{3, 1.0}});
+  SetTris(a, {});
+  f->s.objects[5] = core::Object{{&a}, {3, 4}};
+  f->arm = &a;
+  return f;
+}
+void TestW3ZeroTuckSignedZero() {
+  Group("w3_zero_tuck_signed_zero");
+  // w_pins.py "== W3": per hand, per option, the five vertices' x y z bits
+  const uint64_t want_w[2][5][3] = {
+      {{0xbfa999999999999aull, 0, 0}, {0, 0x3fc0000000000000ull, 0}, {0, 0x8000000000000000ull, 0x3fc0000000000000ull},
+       {0, 0xbfd0000000000000ull, 0}, {0, 0xbfc0000000000000ull, 0xbfc0000000000000ull}},
+      {{0x3fa999999999999aull, 0, 0}, {0, 0x3fd0000000000000ull, 0}, {0x8000000000000000ull, 0x3fc0000000000000ull, 0},
+       {0, 0, 0x3fc0000000000000ull}, {0, 0x3fc0000000000000ull, 0xbfc0000000000000ull}}};
+  const uint64_t want_m1[2][5][3] = {
+      {{0xbfa999999999999aull, 0, 0}, {0x3f90624dd2f1a9fcull, 0x3fbd70a3d70a3d71ull, 0},
+       {0x3f90624dd2f1a9fcull, 0xbf72515fdab8464eull, 0x3fbdb5d404a8f736ull},
+       {0x3f90624dd2f1a9fcull, 0xbfceb851eb851eb8ull, 0},
+       {0x3f90624dd2f1a9fcull, 0xbfbedaea02547b9bull, 0xbfbdb5d404a8f736ull}},
+      {{0x3fa999999999999aull, 0, 0}, {0xbf90624dd2f1a9fcull, 0x3fceb851eb851eb8ull, 0},
+       {0xbf90624dd2f1a9fcull, 0x3fc0000000000000ull, 0},
+       {0xbf90624dd2f1a9fcull, 0x3f7cf68d4fff04dcull, 0x3fbe30972b000fb2ull},
+       {0xbf90624dd2f1a9fcull, 0x3fc0000000000000ull, 0xbfbd70a3d70a3d71ull}}};
+  for (int opt = 0; opt < 2; ++opt) {
+    auto f = MakeW3();
+    const std::vector<core::Vert> arm_before = f->arm->verts;
+    const auto& o = opt == 0 ? hands::kWristW : hands::kM1;
+    bool threw = false;
+    std::string what;
+    try {
+      const auto ho = hands::PrepHands(f->s.chan2id, f->s.objects, f->s.bind4, o);
+      CK(ho.size() == 2 && ho[0].second == 3 && ho[1].second == 4);
+    } catch (const std::exception& e) {
+      threw = true;
+      what = e.what();
+    }
+    CKF(!threw, "%s: PrepHands threw %s", opt == 0 ? "wrist_w" : "m1", what.c_str());
+    const auto& want = opt == 0 ? want_w : want_m1;
+    int bad = 0;
+    for (int h = 0; h < 2; ++h) {
+      const core::Part& p = *f->s.objects[h == 0 ? 3 : 4]->ps[0];
+      for (int j = 0; j < 5 && j < static_cast<int>(p.verts.size()); ++j)
+        for (int c = 0; c < 3; ++c)
+          if (Bits(p.verts[j].pos[c]) != want[h][j][c]) {
+            ++bad;
+            std::printf("  %s hand %d v%d[%d]: %s, want %016llx\n", opt == 0 ? "wrist_w" : "m1", h, j, c,
+                        Hex16(p.verts[j].pos[c]).c_str(), (unsigned long long)want[h][j][c]);
+          }
+    }
+    CKF(bad == 0, "%s: %d coordinates differ from _tuck_open_edge", opt == 0 ? "wrist_w" : "m1", bad);
+    bool arm_same = f->arm->verts.size() == arm_before.size();
+    for (size_t j = 0; arm_same && j < arm_before.size(); ++j)
+      for (int c = 0; c < 3; ++c) arm_same = arm_same && Bits(f->arm->verts[j].pos[c]) == Bits(arm_before[j].pos[c]);
+    if (opt == 0) {
+      CKF(arm_same, "wrist_w: the arm edge is not tucked (its bytes are equal before and after)");
+    } else {
+      CKF(!arm_same, "m1: the arm edge is tucked (the fixture's arm vertex is on the rim)");
+    }
+  }
+}
+
+// The synthetic wrist band (w_pins.py band_objects): two sides, each a band object (20 with forearm 12 / hand 14; 21 with
+// 13 / 15, shifted +1.0 in y) holding one converted part of three 8-vertex rings at x 0, 0.01, 0.02 (forearm-only, a
+// blended ring with two tiny extra bones 7 (1.5e-6) and 9 (1e-5), hand-only) and 32 triangles; raws = 0xA0000000 + index,
+// srcv = the vertex index.
+struct BandOpts {
+  bool exact_axis = false;    // bind4 forearm (-0.25, 0, 0): the axis is exactly +x
+  int n_dummy = 0;            // extra unused vertices at x 5.0
+  bool degenerate = false;    // side 20 starts with triangle (0, 8, 24), vertex 24 a copy of vertex 0's position
+  // Final fix wave (final review A M1, M3). ring1_x: the blended ring's x. At 0.004 (= FRONT 4 / 1000.0, the second
+  // front ring's distance) with exact_axis, each forearm ring vertex's second front target IS a blended-ring vertex, so
+  // the closest point is that vertex exactly (l1, l2 in {0, 1}) and the new vertex takes its weights unblended. far_tri: side
+  // 20 starts with triangle (10, f, f + 1), f and f + 1 at about 1e80 (weights 0.5 / 0.5: on no open forearm or hand
+  // edge); vertex 10's own target lands on its corner A exactly (d = 0, first triangle wins), and there d00 * d11 and
+  // d01 * d01 overflow to inf, so den = inf - inf is NaN: not 0, and l1 = 0 / NaN is not finite.
+  double ring1_x = 0.01;
+  bool far_tri = false;  // (not `far`: windows.h defines it as a macro)
+};
+constexpr double kRing[8][2] = {{0.02, 0.0},   {0.014, 0.014},   {0.0, 0.02},  {-0.014, 0.014},
+                                {-0.02, 0.0},  {-0.014, -0.014}, {0.0, -0.02}, {0.014, -0.014}};
+std::unique_ptr<SynthObjects> MakeBand(const BandOpts& o = {}) {
+  auto s = std::make_unique<SynthObjects>();
+  s->objects.resize(22);
+  const struct {
+    int64_t bid, fa, hd;
+    double dy;
+  } sides[] = {{20, 12, 14, 0.0}, {21, 13, 15, 1.0}};
+  for (const auto& sd : sides) {
+    core::Part& p = s->NewPart();
+    for (int r = 0; r < 3; ++r)
+      for (int k = 0; k < 8; ++k) {
+        const double x = r == 0 ? 0.0 : (r == 1 ? o.ring1_x : 0.02);
+        std::vector<std::pair<int64_t, double>> w;
+        if (r == 0) w = {{sd.fa, 1.0}};
+        if (r == 1) w = {{sd.fa, 0.5}, {sd.hd, 0.49998}, {7, 1.5e-6}, {9, 1e-5}};
+        if (r == 2) w = {{sd.hd, 1.0}};
+        AddVert(p, {x, kRing[k][0] + sd.dy, kRing[k][1]}, w);
+      }
+    std::vector<std::array<uint16_t, 3>> tris;
+    if (o.degenerate && sd.bid == 20) {
+      AddVert(p, p.verts[0].pos, {{sd.fa, 1.0}});
+      tris.push_back({0, 8, 24});
+    }
+    if (o.far_tri && sd.bid == 20) {
+      const uint16_t f = static_cast<uint16_t>(p.verts.size());
+      AddVert(p, {1e80, 1e80, 0.0}, {{sd.fa, 0.5}, {sd.hd, 0.5}});
+      AddVert(p, {1e80, 0.0, 1e80}, {{sd.fa, 0.5}, {sd.hd, 0.5}});
+      tris.push_back({10, f, static_cast<uint16_t>(f + 1)});
+    }
+    for (int d = 0; d < o.n_dummy; ++d) AddVert(p, {5.0, d * 0.001, 0.0}, {{sd.fa, 1.0}});
+    for (uint16_t r = 0; r < 2; ++r)
+      for (uint16_t k = 0; k < 8; ++k) {
+        const uint16_t a = r * 8 + k, b = r * 8 + (k + 1) % 8, c = (r + 1) * 8 + k, d = (r + 1) * 8 + (k + 1) % 8;
+        tris.push_back({a, b, c});
+        tris.push_back({b, d, c});
+      }
+    SetTris(p, tris);
+    p.has_srcv = true;
+    p.srcv.resize(p.verts.size());
+    for (size_t i = 0; i < p.srcv.size(); ++i) p.srcv[i].pos[0] = static_cast<double>(i);
+    s->objects[static_cast<size_t>(sd.bid)] = core::Object{{&p}, {sd.fa, sd.hd}};
+  }
+  s->chan2id.Set(0x9105, 20);
+  s->chan2id.Set(0x9005, 14);
+  s->chan2id.Set(0x910B, 21);
+  s->chan2id.Set(0x900B, 15);
+  s->bind4.Set(12, o.exact_axis ? core::Vec3{-0.25, 0.0, 0.0} : core::Vec3{-0.25, 0.001, 0.0005});
+  s->bind4.Set(14, {0.021, 0.0, 0.0});
+  s->bind4.Set(13, o.exact_axis ? core::Vec3{-0.25, 1.0, 0.0} : core::Vec3{-0.25, 1.0 + 0.001, 0.0005});
+  s->bind4.Set(15, {0.021, 1.0, 0.0});
+  return s;
+}
+// w_pins.py canon(): the band parts after the sleeve, as text.
+std::string BandCanon(const SynthObjects& s) {
+  std::string out;
+  for (int bid : {20, 21}) {
+    const core::Part& p = *s.objects[static_cast<size_t>(bid)]->ps[0];
+    out += "band " + std::to_string(bid) + " n " + std::to_string(p.verts.size()) + " icount " + std::to_string(p.icount) + "\n";
+    for (size_t i = 0; i < p.verts.size(); ++i) {
+      out += "v " + std::to_string(i) + " " + Hex16(p.verts[i].pos[0]) + " " + Hex16(p.verts[i].pos[1]) + " " +
+             Hex16(p.verts[i].pos[2]) + " |";
+      for (const auto& [b, w] : p.verts[i].w4.items()) {  // weights as float32 bits (the closed form = lstsq after it)
+        char h[12];
+        std::snprintf(h, sizeof h, "%08x", static_cast<unsigned>(std::bit_cast<uint32_t>(static_cast<float>(w))));
+        out += " " + std::to_string(b) + ":" + h;
+      }
+      out += " | ";
+      char h[3];
+      for (int k = 0; k < p.raw_stride; ++k) {
+        std::snprintf(h, sizeof h, "%02x", p.raws[i * p.raw_stride + k]);
+        out += h;
+      }
+      out += "\n";
+    }
+    auto hexb = [](const core::Bytes& b) {
+      std::string r;
+      char h[3];
+      for (uint8_t x : b) {
+        std::snprintf(h, sizeof h, "%02x", x);
+        r += h;
+      }
+      return r;
+    };
+    out += "ib " + hexb(p.ib) + "\n";
+    out += "meshes";
+    for (const auto& m : p.meshes) out += " " + hexb(m);
+    out += "\nsrcv";
+    for (const auto& sv : p.srcv) out += " " + std::to_string(static_cast<long long>(sv.pos[0]));
+    out += "\n";
+  }
+  return out;
+}
+void DumpText(const char* name, const std::string& text) {
+  const char* dir = std::getenv("DOA4_SUITCONV_DUMP_DIR");
+  if (!dir) return;
+  std::ofstream f(std::filesystem::path(dir) / name, std::ios::binary);
+  f.write(text.data(), static_cast<std::streamsize>(text.size()));
+}
+
+// w2_synth (audit item 3 (i)): SleeveWrists on the synthetic band, both ends (HAND_END 1) and the forearm end only
+// (HAND_END 0). Counts: per end 8 seam edges -> 8 ring vertices x (back, seam, nf = 2 front rings) = 32 new vertices
+// and 4 * (nf + 1) * 8 = 96 new triangles (both windings). The 1e-6 filter: bone 7 (1.5e-6 on the blended ring) reaches
+// every front vertex at <= 0.4 * 1.5e-6 and is dropped; bone 9 (1e-5) reaches them at >= 2e-6 and is kept, on exactly the
+// front rings (16 per end). Positions (float64 bits), weights (renormalised by ww / tot; as float32 bits, since the
+// closed form of lstsq equals numpy's lstsq after the float32 pack, not in every float64 bit: the first pin run compared
+// float64 bits and 23 of 128 lines differed by 1-2 ulps), raws, ib, meshes and the srcv extension: the whole canonical
+// text equals the Python's (its SHA-1 pinned; the C++ text goes to DOA4_SUITCONV_DUMP_DIR on a miss).
+void TestW2Synth() {
+  Group("w2_synth");
+  const struct {
+    const char* label;
+    int sleeve[4];
+    size_t new_per_side;
+    uint32_t icount;
+    const char* sha;
+  } rows[] = {{"both", {3, 4, 1, 1}, 64, 128 + 2 * 96 * 4, "799cff7c1e763398dd4c5010be8eec570b2bd9d2"},
+              {"forearm", {3, 4, 1, 0}, 32, 128 + 96 * 4, "d2eaf4ddd71a1dd032106e18bb87b9709386becc"}};
+  for (const auto& r : rows) {
+    auto s = MakeBand();
+    std::string what;
+    try {
+      wrist::SleeveWrists(s->objects, s->chan2id, s->bind4, r.sleeve);
+    } catch (const std::exception& e) {
+      what = e.what();
+    }
+    CKF(what.empty(), "%s: SleeveWrists threw %s", r.label, what.c_str());
+    int b7 = 0, b9 = 0;
+    for (int bid : {20, 21}) {
+      const core::Part& p = *s->objects[static_cast<size_t>(bid)]->ps[0];
+      CKF(p.verts.size() == 24 + r.new_per_side && p.icount == r.icount && p.raws.size() == p.verts.size() * 4 &&
+              p.srcv.size() == p.verts.size(),
+          "%s band %d: %zu vertices (want %zu), icount %u (want %u)", r.label, bid, p.verts.size(), 24 + r.new_per_side,
+          p.icount, r.icount);
+      for (size_t i = 24; i < p.verts.size(); ++i) {
+        b7 += p.verts[i].w4.Contains(7);
+        b9 += p.verts[i].w4.Contains(9);
+      }
+    }
+    CKF(b7 == 0 && b9 == static_cast<int>(r.new_per_side), "%s: bone 7 on %d new vertices (want 0), bone 9 on %d (want %zu)",
+        r.label, b7, b9, r.new_per_side);
+    const std::string text = BandCanon(*s);
+    const std::string sha = doa4::gamefiles::Sha1Hex(reinterpret_cast<const uint8_t*>(text.data()), text.size());
+    CKF(sha == r.sha, "%s: canonical text %s, Python %s", r.label, sha.c_str(), r.sha);
+    if (sha != r.sha) DumpText((std::string("w2_synth_") + r.label + "_cpp.txt").c_str(), text);
+  }
+}
+
+// w2_refusals: one row per refusal, each with its fixed text (wrist.h).
+void TestW2Refusals() {
+  Group("w2_refusals");
+  using Mod = void (*)(SynthObjects&);
+  struct Row {
+    const char* name;
+    BandOpts o;
+    int hand_end;
+    Mod mod;
+    const char* what;
+  };
+  const Row rows[] = {
+      {"rigid band", {}, 1, [](SynthObjects& s) { s.objects[20]->pal.clear(); }, "wrist sleeve: band 0x9105 missing or rigid"},
+      {"two converted decls", {}, 1,
+       [](SynthObjects& s) {
+         core::Part& q = s.NewPart();
+         s.objects[20]->ps.push_back(&q);
+       },
+       "wrist sleeve: band 0x9105: expected one converted decl, got 2"},
+      {"h4", {}, 1, [](SynthObjects& s) { s.objects[20]->ps[0]->h4.emplace(); },
+       "wrist sleeve: band 0x9105: part with per-vertex extras"},
+      {"few cold edges", {}, 1, [](SynthObjects& s) { s.objects[20]->ps[0]->verts[0].w4.Put(14, 1e-6); },
+       "wrist sleeve: band 0x9105: too few forearm-only open edges (6)"},
+      {"two forearm bones", {}, 1,
+       [](SynthObjects& s) {
+         core::Weights w;
+         w.Put(16, 1.0);
+         s.objects[20]->ps[0]->verts[0].w4 = w;
+       },
+       "wrist sleeve: band 0x9105: expected one forearm bone, got 2"},
+      {"ring on the hand side", {}, 1, [](SynthObjects& s) { s.bind4.Set(12, {0.5, 0.001, 0.0005}); },
+       "wrist sleeve: band 0x9105: ring not on the forearm side"},
+      {"few hot edges", {}, 1, [](SynthObjects& s) { s.objects[20]->ps[0]->verts[16].w4.Put(14, 0.99); },
+       "wrist sleeve: band 0x9105: too few hand-only open edges (6)"},
+      {"hand ring not at the hand", {}, 1, [](SynthObjects& s) { s.bind4.Set(14, {0.03, 0.0, 0.0}); },
+       "wrist sleeve: band 0x9105: hand ring not at the hand"},
+      {"no mesh at the end", {}, 0,
+       [](SynthObjects& s) { s.objects[20]->ps[0]->meshes = {MeshRec(0, s.objects[20]->ps[0]->icount - 4)}; },
+       "wrist sleeve: band 0x9105: no mesh ends at the index buffer end"},
+      {"seam outside the last mesh", {}, 0,
+       [](SynthObjects& s) {
+         core::Part& p = *s.objects[20]->ps[0];
+         p.meshes = {MeshRec(0, 64), MeshRec(64, p.icount - 64)};
+       },
+       "wrist sleeve: band 0x9105: seam triangles outside the last mesh"},
+      {"65535 vertices", {false, 65535 - 24 - 32, false}, 0, nullptr, "wrist sleeve: band 0x9105: 65535 or more vertices"},
+      {"no channel", {}, 1, [](SynthObjects& s) {
+         core::PyDict<int64_t, int64_t> c;
+         c.Set(0x9005, 14);
+         c.Set(0x910B, 21);
+         c.Set(0x900B, 15);
+         s.chan2id = c;
+       },
+       "wrist sleeve: no channel 0x9105"},
+      {"no bind position", {}, 1, [](SynthObjects& s) {
+         core::PyDict<int64_t, core::Vec3> b;
+         b.Set(12, *s.bind4.Find(12));
+         b.Set(13, *s.bind4.Find(13));
+         b.Set(15, *s.bind4.Find(15));
+         s.bind4 = b;
+       },
+       "wrist sleeve: no bind position for object 14"},
+      {"degenerate triangle", {true, 0, true}, 1, nullptr, "wrist sleeve: band 0x9105: degenerate triangle at the front ring"},
+      // final fix wave (final review A M3, ledger 95): the three branches with no row (wrist.cpp: the hand channel's
+      // KeyError, the forearm's bind4 KeyError, the non-finite l1 / l2 with den != 0). The last shares its text with the
+      // den == 0 row above; the fixture's den is NaN (BandOpts::far_tri), so only the isfinite test can refuse it (shown by
+      // deleting that test in a source copy: the row goes red).
+      {"no hand channel", {}, 1, [](SynthObjects& s) {
+         core::PyDict<int64_t, int64_t> c;
+         c.Set(0x9105, 20);
+         c.Set(0x910B, 21);
+         c.Set(0x900B, 15);
+         s.chan2id = c;
+       },
+       "wrist sleeve: no channel 0x9005"},
+      {"no forearm bind position", {}, 1, [](SynthObjects& s) {
+         core::PyDict<int64_t, core::Vec3> b;
+         b.Set(13, *s.bind4.Find(13));
+         b.Set(14, *s.bind4.Find(14));
+         b.Set(15, *s.bind4.Find(15));
+         s.bind4 = b;
+       },
+       "wrist sleeve: no bind position for object 12"},
+      {"non-finite l (den NaN)", {true, 0, false, 0.004, true}, 0, nullptr,
+       "wrist sleeve: band 0x9105: degenerate triangle at the front ring"},
+  };
+  int ok = 0;
+  for (const Row& r : rows) {
+    auto s = MakeBand(r.o);
+    if (r.mod) r.mod(*s);
+    const int sleeve[4] = {3, 4, 1, r.hand_end};
+    const core::Part& p = *s->objects[20]->ps[0];
+    const size_t n_before = p.verts.size();
+    const core::Bytes ib_before = p.ib;
+    std::string what = "(no throw)";
+    try {
+      wrist::SleeveWrists(s->objects, s->chan2id, s->bind4, sleeve);
+    } catch (const std::exception& e) {
+      what = e.what();
+    }
+    const bool unchanged = p.verts.size() == n_before && p.ib == ib_before;
+    CKF(what == r.what && unchanged, "%s: '%s' (want '%s'), band 20 %s", r.name, what.c_str(), r.what,
+        unchanged ? "unchanged" : "CHANGED");
+    ok += what == r.what && unchanged;
+  }
+  // the unmodified band at 65535 - 24 - 33 extra vertices is accepted (the limit's other side)
+  {
+    auto s = MakeBand({false, 65535 - 24 - 33, false});
+    const int sleeve[4] = {3, 4, 1, 0};
+    std::string what;
+    try {
+      wrist::SleeveWrists(s->objects, s->chan2id, s->bind4, sleeve);
+    } catch (const std::exception& e) {
+      what = e.what();
+    }
+    CKF(what.empty() && s->objects[20]->ps[0]->verts.size() == 65534u, "65534 vertices accepted: '%s', %zu", what.c_str(),
+        s->objects[20]->ps[0]->verts.size());
+  }
+  std::printf("w2_refusals: %d/%zu rows refused with their text, band unchanged\n", ok, std::size(rows));
+}
+
+// w2_plain_sum (final fix wave, final review A M1, ledger 94): the front-ring weights are renormalised by a PLAIN
+// left-to-right sum from 0.0 (CPython's sum over numpy float64 values, which are not exact floats), not by num::PySum's
+// compensated sum. Vertex 10 (side 20's blended ring at x = 0.004, exact axis) holds bones 12, 14, 9 with the third
+// separating set of np_runs/x040/task4/review/sum_sep.log; the second front target of forearm vertex 2 is vertex 10
+// itself, so the new vertex's weights are w / tot of exactly those three values, summed in that order. Expected float32
+// bits from that log's PLAIN loop (f32(w / plain_tot)): 3ec12bd3 3e96482e 3ea88bff; its compensated sum gives 3ec12bd4
+// for the first. Neither is the C++'s output.
+void TestW2PlainSum() {
+  Group("w2_plain_sum");
+  BandOpts o;
+  o.exact_axis = true;
+  o.ring1_x = 0.004;
+  auto s = MakeBand(o);
+  core::Weights w;
+  w.Put(12, 0x1.37a90342db58bp-1);
+  w.Put(14, 0x1.e4ed265426eb5p-2);
+  w.Put(9, 0x1.0fee7bbd8fee1p-1);
+  s->objects[20]->ps[0]->verts[10].w4 = w;
+  const int sleeve[4] = {3, 4, 1, 0};
+  std::string what;
+  try {
+    wrist::SleeveWrists(s->objects, s->chan2id, s->bind4, sleeve);
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  CKF(what.empty(), "SleeveWrists threw %s", what.c_str());
+  auto f32 = [](double x) { return std::bit_cast<uint32_t>(static_cast<float>(x)); };
+  const core::Part& p = *s->objects[20]->ps[0];
+  int plain = 0, comp = 0;
+  for (size_t i = 24; i < p.verts.size(); ++i) {
+    const core::Weights& v = p.verts[i].w4;
+    if (!v.Contains(12) || !v.Contains(14) || !v.Contains(9) || v.items().size() != 3) continue;
+    const double* a = v.Find(12);
+    const double* b = v.Find(14);
+    const double* c = v.Find(9);
+    if (!a || !b || !c) continue;
+    if (f32(*b) == 0x3e96482eu && f32(*c) == 0x3ea88bffu) {
+      plain += f32(*a) == 0x3ec12bd3u;
+      comp += f32(*a) == 0x3ec12bd4u;
+      std::printf("   w2_plain_sum: vertex %zu weights %08x %08x %08x\n", i, f32(*a), f32(*b), f32(*c));
+    }
+  }
+  CKF(plain == 1 && comp == 0, "new vertices with the plain sum's bits: %d (want 1), with the compensated sum's: %d (want 0)",
+      plain, comp);
+}
+
+// w2_dot_fused (audit item 7): numpy's `ab @ ap` is fused (OpenBLAS ddot); a plain left-to-right dot differs on this
+// (q, triangle). A = 0, B = b, C = (0, 0, -1), q.z = 0: numpy gives d1 = b @ q = +1.955e-20 (exact sign +), plain gives
+// 0.0, so plain takes the `d1 <= 0 and d2 <= 0` corner (r = A) while numpy goes on to the edge projection. Pinned from
+// wrist_backing._closest (w_pins.py "== DOT").
+void TestW2DotFused() {
+  Group("w2_dot_fused");
+  const auto D = [](uint64_t u) { return std::bit_cast<double>(u); };
+  const core::Vec3 b{D(0x3fa4a14e118995ddull), D(0x3fa6612c884428afull), 0.0};
+  const core::Vec3 q{D(0x3f838fed594cba0eull), D(0xbf820870c1ed5c92ull), 0.0};
+  const core::Vec3 r = wrist::ClosestPoint(q, {0.0, 0.0, 0.0}, b, {0.0, 0.0, -1.0});
+  CKF(Bits(r[0]) == 0x3c1072be4e05ee08ull && Bits(r[1]) == 0x3c11d7d36ad468c3ull && Bits(r[2]) == 0,
+      "closest %s %s %s (want 3c1072be4e05ee08 3c11d7d36ad468c3 0; plain dot gives A = 0 0 0)", Hex16(r[0]).c_str(),
+      Hex16(r[1]).c_str(), Hex16(r[2]).c_str());
+}
+
+// ---- X040 Task 5: rule E1 (--holder-palette-ref) and Helena's bow picks rows ----
+// e1_palette_order: core::BuildObjects on one synthetic object (owner node 3, whose parent is node 2, so parent-first puts
+// 2 first) with the flag on or off, against the FROZEN snapshot's own build_objects on the same nodes / parts / reference:
+// doax2_work/oracle_040_eref/tools/e1_pins.py under interpreter E (-I -B), log np_runs/x040/task5/e1_pins.log. Each row's
+// expected palette and OWNER_SLOT are that log's line for the row. Rows (audit task-5-s5-audit.md item 5):
+//   P1 first-seen [5, 4, 2], reference [4, 7, 2]: parent-first [2, 5, 4], E1 [4, 2, 5], "E1 before parent-first" [2, 4, 5],
+//      "pal = rpal" [4, 7, 2]: four different lists, so E1 off, E1 in the wrong place and a whole-palette copy all differ.
+//   P2 first-seen [2, 4], reference [4, 6] (6 not in the palette): E1 [4, 2], "pal = rpal" [4, 6].
+//   N0 = P1 with the flag off. N1 reference[0] not in the palette. N2 reference[0] already first. N3 ref.info has only 3
+//   entries (oid 3 past its end). N4 empty reference palette. N5 the object holds its owner (owner-slot branch, E1 never
+//   applies; neck id 3 so R13 allows it). N6 one bone: [2, 2] (E1 cannot act on one bone: its reference[0] would have to be
+//   in the palette and not first). N7 a native-only object: E1 acts in the branch, then the natives override restores the
+//   source palette [2, 5, 4] (E1 moved after the natives override would give [4, 2, 5]).
+struct E1Row {
+  const char* name;
+  bool flag;
+  std::vector<int64_t> first_seen;              // one vertex, weights in this (dict) order
+  std::optional<std::vector<uint16_t>> rpal;    // ref.info[3].palette; nullopt: ref.info has 3 entries
+  std::optional<int64_t> neck;                  // NECK_ID[0]
+  std::optional<std::vector<int64_t>> native;   // the native source palette (nullopt: not native)
+  const char* want_pal;                         // e1_pins.log
+  const char* want_owner_slot;
+};
+
+std::string JoinI(const std::vector<int64_t>& v) {
+  std::string s;
+  for (size_t i = 0; i < v.size(); ++i) s += (i ? "," : "") + std::to_string(v[i]);
+  return s.empty() ? "-" : s;
+}
+
+void TestE1PaletteOrder() {
+  Group("e1_palette_order");
+  const int64_t parents[] = {-1, 0, 1, 2, 1, 0, 5, 6};  // node index = node id
+  const double ident[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+  std::vector<tpr::Node> nodes;
+  for (int64_t i = 0; i < 8; ++i) {
+    std::vector<int64_t> ch;
+    for (int64_t k = 0; k < 8; ++k)
+      if (parents[k] == i) ch.push_back(k);
+    nodes.push_back(tpr::Node::FromFloats(ident, i, parents[i], ch));
+  }
+  using V = std::vector<int64_t>;
+  using U = std::vector<uint16_t>;
+  const E1Row rows[] = {
+      {"P1", true, V{5, 4, 2}, U{4, 7, 2}, std::nullopt, std::nullopt, "4,2,5", "-"},
+      {"P2", true, V{2, 4}, U{4, 6}, std::nullopt, std::nullopt, "4,2", "-"},
+      {"N0", false, V{5, 4, 2}, U{4, 7, 2}, std::nullopt, std::nullopt, "2,5,4", "-"},
+      {"N1", true, V{5, 4, 2}, U{6, 4, 2}, std::nullopt, std::nullopt, "2,5,4", "-"},
+      {"N2", true, V{5, 4, 2}, U{2, 4, 5}, std::nullopt, std::nullopt, "2,5,4", "-"},
+      {"N3", true, V{5, 4, 2}, std::nullopt, std::nullopt, std::nullopt, "2,5,4", "-"},
+      {"N4", true, V{5, 4, 2}, U{}, std::nullopt, std::nullopt, "2,5,4", "-"},
+      {"N5", true, V{5, 3, 4}, U{4, 2, 5}, int64_t{3}, std::nullopt, "2,5,4", "3"},
+      {"N6", true, V{2}, U{4, 2}, std::nullopt, std::nullopt, "2,2", "-"},
+      {"N7", true, V{5, 4, 2}, U{4, 7, 2}, std::nullopt, V{2, 5, 4}, "2,5,4", "-"},
+  };
+  int ok_rows = 0;
+  for (const E1Row& r : rows) {
+    core::Context ctx;
+    ctx.neck_id = r.neck;
+    core::Model ref;
+    ref.info.resize(r.rpal ? 8 : 3);
+    if (r.rpal) ref.info[3].palette = *r.rpal;
+    core::Part p;
+    p.owner = 3;
+    core::Vert v;
+    for (int64_t b : r.first_seen) v.w4.Put(b, 0.25);
+    p.verts.push_back(v);
+    if (r.native) {
+      core::NativeDecl nd;
+      nd.src_pal = *r.native;
+      p.native = nd;
+    }
+    std::string pal = "(threw)", slot;
+    try {
+      const core::BuiltObjects bo = core::BuildObjects(ctx, {&p}, nodes, ref, r.flag);
+      pal = bo.objects.size() == 8 && bo.objects[3] ? JoinI(bo.objects[3]->pal) : "(no object 3)";
+      slot = JoinI(V(ctx.owner_slot.begin(), ctx.owner_slot.end()));
+    } catch (const std::exception& e) {
+      pal = std::string("(threw: ") + e.what() + ")";
+    }
+    const bool ok = pal == r.want_pal && slot == r.want_owner_slot;
+    CKF(ok, "%s: palette %s owner_slot %s, the snapshot's build_objects gives %s / %s", r.name, pal.c_str(), slot.c_str(),
+        r.want_pal, r.want_owner_slot);
+    ok_rows += ok;
+  }
+  std::printf("e1_palette_order: %d/10 rows equal the snapshot's build_objects\n", ok_rows);
+}
+
+// picks_helena_bows (audit items 1, 9): Helena's two bow costumes use the bow head pairs, vhe_cm_a 585/586 and vhe_dl_l
+// 589/590; vhe_on_d and vhe_sk_a keep 591/592. Every row's head part pair against this table, written from
+// doax2_work/oracle_040/manifest.txt (SHA-1 83fc53c1..., columns 6-7 of its 34 suit lines, extracted by awk into
+// np_runs/x040/task5/manifest_parts.txt; "-" = kNoPart) and, for the 24 extra suits, from oracle_058's manifest.txt
+// (a07ebf27..., X040 Task 10c), in kRows order. Exactly four rows carry 591/592.
+void TestPicksHelenaBows() {
+  Group("picks_helena_bows");
+  constexpr uint16_t X = doa4::suits::kNoPart;
+  const struct {
+    const char* design;
+    uint16_t tpr, cat;
+  } want[] = {
+      {"vks_ch_d", 509, 510}, {"vks_cs_a", 509, 510}, {"vks_on_o", 509, 510}, {"vks_hn_i", 509, 510},
+      {"vay_cs_b", 543, 544}, {"vay_on_k", 543, 544}, {"vay_sk_d", 543, 544}, {"vht_cs_f", 559, 560},
+      {"vht_sp_h", 559, 560}, {"vht_on_e", 559, 560}, {"vks_wi_b", 559, 560}, {"vco_cs_i", 569, 570},
+      {"vco_sk_c", 569, 570}, {"vhe_on_c", 569, 570}, {"vco_ch_f", 569, 570}, {"vhe_cm_a", 585, 586},
+      {"vhe_on_d", 591, 592}, {"vhe_sk_a", 591, 592}, {"vhe_dl_l", 589, 590}, {"vls_cs_h", 545, 546},
+      {"vls_on_j", 545, 546}, {"vls_sp_a", 545, 546}, {"vcr_cs_g", 557, 558}, {"vcr_on_n", 557, 558},
+      {"vcr_ch_e", 557, 558}, {"vcr_cm_c", 557, 558}, {"vle_cs_c", 517, 518}, {"vle_on_i", 517, 518},
+      {"vle_sk_h", 517, 518}, {"vle_dl_a", 517, 518}, {"vtn_cs_e", X, X},     {"vtn_ch_i", X, X},
+      {"vtn_sh_c", X, X},     {"vls_on_b", X, X},
+      {"vks_sp_d", 509, 510}, {"vks_ch_d", 509, 510}, {"vle_hn_a", 509, 510}, {"vht_sh_g", 559, 560},
+      {"vht_on_e", 559, 560}, {"vco_sh_f", 569, 570}, {"vhe_on_l", 569, 570}, {"vco_ch_f", 569, 570},
+      {"vco_ch_f", 569, 570}, {"vhe_on_l", 591, 592}, {"vhe_cm_a", 585, 586}, {"vhe_cs_d", 591, 592},
+      {"vay_wi_c", 545, 546}, {"vls_tk_a", 545, 546}, {"vls_tk_a", 545, 546}, {"vcr_sp_c", 557, 558},
+      {"vcr_hn_c", 557, 558}, {"vtn_on_m", 557, 558}, {"vle_tk_c", 517, 518}, {"vle_sh_b", 517, 518},
+      {"vle_sh_b", 517, 518}, {"vtn_on_y", X, X}, {"vtn_sp_e", X, X}, {"vtn_tk_b", X, X},
+  };
+  const auto& rows = doa4::suits::picks::kRows;
+  CKF(std::size(rows) == 58 && std::size(want) == 58, "%zu picks rows, %zu table rows (58)", std::size(rows), std::size(want));
+  int n591 = 0, equal = 0;
+  for (size_t i = 0; i < std::size(rows) && i < std::size(want); ++i) {
+    const auto& r = rows[i];
+    n591 += r.part_tpr == 591 || r.part_cat == 592;
+    const bool ok = SameStr(r.design, want[i].design) && r.part_tpr == want[i].tpr && r.part_cat == want[i].cat;
+    CKF(ok, "row %zu %s: head part %u/%u, the oracle manifest says %s %u/%u", i, r.design, unsigned(r.part_tpr),
+        unsigned(r.part_cat), want[i].design, unsigned(want[i].tpr), unsigned(want[i].cat));
+    equal += ok;
+  }
+  CKF(n591 == 4, "%d picks rows carry 591/592 (4: vhe_on_d, vhe_sk_a, vhe_on_l c2, vhe_cs_d)", n591);
+  std::printf("picks_helena_bows: %d/58 rows' head parts equal the oracle manifest; %d rows carry 591/592\n", equal, n591);
+}
+
+// ---------------------------------------------------------------- X040 Task 6: the neck seams (task-6-s5-audit.md items 4,
+// 11, 14, 17). Every expected value below is interpreter E's output (Python 3.12.1, numpy 1.26.3), printed by
+//   E -I -B C:/Users/fsop1/doax2_work/oracle_040_nref/tools/neck_pins.py   (log np_runs/x040/task6/neck_pins.log)
+// never the C++'s. (Bits is the w4_fade_width helper above.)
+
+double FromBits(uint64_t u) { return std::bit_cast<double>(u); }
+
+std::vector<int64_t> StableArgsort(std::span<const double> v) {
+  std::vector<int64_t> o(v.size());
+  for (size_t i = 0; i < o.size(); ++i) o[i] = static_cast<int64_t>(i);
+  std::stable_sort(o.begin(), o.end(), [&](int64_t a, int64_t b) { return v[size_t(a)] < v[size_t(b)]; });
+  return o;
+}
+
+// (a) np.argsort of a top ring with ties: n = 24, 3 distinct values (n >= 17, where numpy's introsort and a stable sort
+// differ; census logs/argsort_ties.txt). The second check is the input on which the "stable argsort" mutant differs.
+void TestNeckRingTies() {
+  Group("neck_ring_ties");
+  static const double kTieRing[24] = {-1.25, -1.25, -1.25, -1.25, -1.25, -1.25, -1.25, -1.25, -1.25, -1.25, 0.5, -1.25,
+                                      0.5, -1.25, 2.75, 2.75, -1.25, 0.5, -1.25, 2.75, 2.75, 2.75, 2.75, 0.5};
+  static const int64_t kTieOrderE[24] = {0, 18, 16, 13, 9, 8, 7, 11, 5, 4, 3, 2, 1, 6, 10, 12, 17, 23, 22, 14, 15, 19, 20, 21};
+  const std::vector<int64_t> want(kTieOrderE, kTieOrderE + 24);
+  const std::vector<int64_t> got = neck::RingOrder(kTieRing);
+  CKF(got == want, "RingOrder differs from E's np.argsort on the 24-angle tie ring (an escalation, not a re-pin)");
+  const std::vector<int64_t> stable = StableArgsort(kTieRing);
+  CKF(stable != want, "the fixture separates numpy's order from a stable sort");
+  {
+    num::ScopedArgsortForTest swap(&StableArgsort);  // the "stable vs default argsort" mutant, in process
+    CKF(neck::RingOrder(kTieRing) != want, "RingOrder goes through num::NpArgsort (a stable sort swapped in changes it)");
+  }
+  CKF(neck::RingOrder(kTieRing) == want, "the scoped swap is undone");
+}
+
+// (b) the three key sites (audit item 14): Key4 = int(round(c * 10000)) (neck_cover.py:40 ff.), RimKey = round(ang, 3)
+// (:323), PosKey = round(v, 4) (convert.py:493). Key4 rows hold c with c * 10000 == x.5 exactly (asserted); RimKey and
+// PosKey rows hold values where Python's correctly rounded result differs from floor(x * 10^n + 0.5) / 10^n (there is
+// no exact decimal tie in binary), plus rows where the two agree.
+void TestNeckRoundKeys() {
+  Group("neck_round_keys");
+  struct K4 {
+    uint64_t c;
+    int64_t even, away;
+  };
+  static const K4 kKey4[] = {{0x3f0a36e2eb1c432d, 0, 1},   {0x3f30624dd2f1a9fc, 2, 3},   {0x3f36f0068db8bac7, 4, 4},
+                             {0x3f3d7dbf487fcb92, 4, 5},   {0x3f454c985f06f694, 6, 7},   {0x3f4bda5119ce075f, 8, 9},
+                             {0xbf0a36e2eb1c432d, 0, -1},  {0xbf30624dd2f1a9fc, -2, -3}, {0xbf3d7dbf487fcb92, -4, -5}};
+  int differ = 0;
+  for (const K4& k : kKey4) {
+    const double c = FromBits(k.c);
+    const double p = c * 10000.0;
+    CKF(p == std::floor(p) + 0.5 || p == std::ceil(p) - 0.5, "c = %.17g: c*10000 = %.17g is an exact .5", c, p);
+    CKF(neck::Key4(c) == k.even, "Key4(%.17g) = %lld, E %lld", c, (long long)neck::Key4(c), (long long)k.even);
+    differ += k.even != k.away;
+  }
+  CKF(differ == 8, "%d Key4 rows where half-even and half-away-from-zero differ (8)", differ);
+  struct RD {
+    uint64_t x, py, naive;
+  };
+  static const RD kRim[] = {{0x3ff0020c49ba5e35, 0x3ff0000000000000, 0x3ff004189374bc6a},   // 1.0005 -> 1.0 (naive 1.001)
+                            {0x3f589374bc6a7efa, 0x3f60624dd2f1a9fc, 0x3f60624dd2f1a9fc},   // 0.0015
+                            {0x400565604189374c, 0x4005666666666666, 0x4005666666666666},   // 2.6745
+                            {0xbff0020c49ba5e35, 0xbff0000000000000, 0xbff0000000000000},   // -1.0005
+                            {0x3fbf9db22d0e5604, 0x3fbf7ced916872b0, 0x3fbfbe76c8b43958},   // 0.1235 -> 0.123
+                            {0x400852f1a9fbe76d, 0x400853f7ced91687, 0x400853f7ced91687},   // 3.0405
+                            {0x3ff3c083126e978d, 0x3ff3be76c8b43958, 0x3ff3c28f5c28f5c3},   // 1.2345 -> 1.234
+                            {0xbf647ae147ae147b, 0xbf689374bc6a7efa, 0xbf60624dd2f1a9fc}};  // -0.0025 -> -0.003
+  static const RD kPos[] = {{0x3f23a92a30553261, 0x3f1a36e2eb1c432d, 0x3f1a36e2eb1c432d},   // 0.00015
+                            {0x3ff000346dc5d639, 0x3ff00068db8bac71, 0x3ff00068db8bac71},   // 1.00005
+                            {0xbf30624dd2f1a9fc, 0xbf33a92a30553261, 0xbf2a36e2eb1c432d},   // -0.00025 -> -0.0003
+                            {0x3fbf9a6b50b0f27c, 0x3fbf9db22d0e5604, 0x3fbf9db22d0e5604},   // 0.12345
+                            {0x3f36f0068db8bac7, 0x3f33a92a30553261, 0x3f3a36e2eb1c432d},   // 0.00035 -> 0.0003
+                            {0x4005657a786c2268, 0x400565604189374c, 0x40056594af4f0d84}};  // 2.67455 -> 2.6745
+  int rim_differ = 0, pos_differ = 0;
+  for (const RD& r : kRim) {
+    const double x = FromBits(r.x);
+    CKF(Bits(neck::RimKey(x)) == r.py, "RimKey(%.17g) = %.17g, E round(x, 3) %.17g", x, neck::RimKey(x), FromBits(r.py));
+    rim_differ += r.py != r.naive;
+  }
+  for (const RD& r : kPos) {
+    const double x = FromBits(r.x);
+    CKF(Bits(neck::PosKey(x)) == r.py, "PosKey(%.17g) = %.17g, E round(x, 4) %.17g", x, neck::PosKey(x), FromBits(r.py));
+    pos_differ += r.py != r.naive;
+  }
+  CKF(rim_differ == 4 && pos_differ == 3, "rows where round() and the naive formula differ: rim %d (4), pos %d (3)",
+      rim_differ, pos_differ);
+}
+
+// (c) ring_at's np.interp on the tiled ring, at both ends (outside ra_p and on its first / last knot), on a knot,
+// between knots, on and next to a tied knot pair (-1.0 twice), and across the wrap.
+void TestNeckInterp() {
+  Group("neck_interp");
+  static const double kRa[6] = {-2.5, -1.0, -1.0, 0.3, 1.2, 2.9};
+  static const double kRy[6] = {0.031, 0.027, 0.044, 0.05, 0.036, 0.029};
+  static const uint64_t kAt[][2] = {
+      {0xc034000000000000, 0x3f9fbe76c8b43958}, {0x4034000000000000, 0x3f9db22d0e560419},
+      {0xc02190fdaa22168c, 0x3f9fbe76c8b43958}, {0x40225dca76eee359, 0x3f9db22d0e560419},
+      {0x3fd3333333333333, 0x3fa999999999999a}, {0x3fe6666666666666, 0x3fa66a0a77b1b88c},
+      {0xbff0000000000000, 0x3fa6872b020c49ba}, {0xbfefae147ae147ae, 0x3fa68d37ac915040},
+      {0xbff028f5c28f5c29, 0x3f9bace0e5d01aa7}, {0x4008cccccccccccd, 0x3f9e28e711a1fba1},
+      {0xc008cccccccccccd, 0x3f9e5a48bed052c1}, {0x400921fb54442d18, 0x3f9e4197e8392731},
+      {0xc00921fb54442d18, 0x3f9e4197e8392731}, {0x400e43f6a8885a30, 0x3f9fbe76c8b43958}};
+  for (const auto& r : kAt) {
+    const double a = FromBits(r[0]);
+    const double got = neck::RingAt(kRa, kRy, a);
+    CKF(Bits(got) == r[1], "RingAt(%.17g) = %.17g (0x%016llx), E %.17g", a, got, (unsigned long long)Bits(got),
+        FromBits(r[1]));
+  }
+}
+
+// (d) _open_loops (audit item 11): loop start order follows the first-seen adjacency key, the walk takes the first unseen
+// neighbour, a welded duplicate keeps the LAST position assigned (pos[W] = P), an interior edge (count 2) and a closed
+// tetrahedron give no loop.
+void TestNeckOpenLoops() {
+  Group("neck_open_loops");
+  static const double kLoopP[][3] = {{0.0, 0.02, 0.0},  {0.01, 0.02, 0.0},     {0.01, 0.02, 0.01}, {0.0, 0.02, 0.01},
+                                     {0.05, 0.02, 0.0}, {0.06, 0.02, 0.0},     {0.055, 0.02, 0.01}, {0.06, 0.02, 1e-05},
+                                     {0.1, 0.0, 0.0},   {0.11, 0.0, 0.0},      {0.1, 0.01, 0.0},   {0.1, 0.0, 0.01}};
+  static const std::array<int64_t, 3> kLoopT[] = {{6, 7, 4}, {2, 3, 0}, {0, 1, 2}, {8, 9, 10}, {8, 10, 11}, {8, 11, 9},
+                                                  {9, 11, 10}};
+  static const uint64_t kPos[][3] = {
+      {0x0000000000000000, 0x3f947ae147ae147b, 0x0000000000000000}, {0x3f847ae147ae147b, 0x3f947ae147ae147b, 0x0000000000000000},
+      {0x3f847ae147ae147b, 0x3f947ae147ae147b, 0x3f847ae147ae147b}, {0x0000000000000000, 0x3f947ae147ae147b, 0x3f847ae147ae147b},
+      {0x3fa999999999999a, 0x3f947ae147ae147b, 0x0000000000000000}, {0x3faeb851eb851eb8, 0x3f947ae147ae147b, 0x3ee4f8b588e368f1},
+      {0x3fac28f5c28f5c29, 0x3f947ae147ae147b, 0x3f847ae147ae147b}, {0x3fb999999999999a, 0x0000000000000000, 0x0000000000000000},
+      {0x3fbc28f5c28f5c29, 0x0000000000000000, 0x0000000000000000}, {0x3fb999999999999a, 0x3f847ae147ae147b, 0x0000000000000000},
+      {0x3fb999999999999a, 0x0000000000000000, 0x3f847ae147ae147b}};
+  std::vector<core::Vec3> P;
+  for (const auto& p : kLoopP) P.push_back(core::Vec3{p[0], p[1], p[2]});
+  const neck::Loops L = neck::OpenLoops(P, kLoopT);
+  const std::vector<std::vector<int64_t>> want{{5, 6, 4}, {2, 3, 0, 1}};
+  CKF(L.loops == want, "loops differ from E's _open_loops [[5, 6, 4], [2, 3, 0, 1]] (%zu loops)", L.loops.size());
+  bool pos_ok = L.pos.size() == 11;
+  for (size_t i = 0; pos_ok && i < 11; ++i)
+    for (int c = 0; c < 3; ++c) pos_ok = pos_ok && Bits(L.pos[i][c]) == kPos[i][c];
+  CKF(pos_ok, "welded positions equal E's pos (11 rows; row 5 is vertex 7's, the last assigned)");
+}
+
+// ---- X040 Task 7a: the chain port (chains::Prep / Build / MergeHead and their seams) on synthetic inputs ----
+// Every expected value below is printed by np_runs/x040/task7/chain_pins.py: the frozen snapshot's chain_port.py (copied,
+// then imported from the copy) run under interpreter E (numpy 1.26.3) on the SAME synthetic fixture that MakeChainFixture
+// builds here (a synthetic DOAX2 .cat with two kind-1 chains over one rule-A1 part, no game bytes). The pins block is
+// pasted from its output (np_runs/x040/task7/chain_pins.txt).
+namespace chain_pins {
+// chain_pins.py (np_runs/x040/task7) under E, numpy 1.26.3 ; q3 x = 0.0005 3f40624dd2f1a9fc
+static constexpr double kQ3x = 0x1.0624dd2f1a9fcp-11;
+// 768 bytes
+static const char* const kChainCatHex =
+    "000000000000000000000020000000000000000000000000000000000000000074647061636b00000000000000000000000000000000000000000000"
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000200000000000060"
+    "01000000000000200100000000000090ff0000000000000002005a003d4ccccd3dcccccd3e4ccccd3e99999a00000000bd800000bd80000000000000"
+    "00000000bc75c28fbccccccd000000003f800000400000004040000040800000112233440000010000000190000001a0000002000000021801020304"
+    "05060708aabbccdd000000000000000001005a003d4ccccd3dcccccd3e4ccccd3e99999a00000000bd800000bd8000000000000000000000bc75c28f"
+    "bccccccd000000003f8000004000000040400000408000001122334400000100000002300000024000000270000002780102030405060708aabbccdd"
+    "0000000000000000000300000000000000000000bd4ccccd3d23d70a0000000000000000000200003f8000003c23d70abd75c28f3cf5c28fbdcccccd"
+    "3d4ccccd0004000000000000bca3d70abd8f5c293cf5c28f3d23d70a3d4ccccd02030000000000003d4ccccd000000003ca3d70a0000000000000000"
+    "00ff000000000000000000000000000000000000000000000000000000000000ffff000500000000000000000000000080000000bd4ccccd00000000"
+    "3f8000003c23d70abd4ccccd800000003f8000004479c00040e00000410000004110000080000000bdcccccd80000000800000004479c00800000000"
+    "00000000000000000000000000000000000000000000000000000001000000208000004000000060ffffffff00000000000000000000000000000000"
+    "000000000000000000000000fffe00050000000000000000000000003ca3d70a80000000000000000000000000000000bcf5c28f0000000000000000"
+    "4479c0000000000000000000000000000000002000000060ffffffff0000000000000000000000000000000000000000";
+// 608 bytes
+static const char* const kChainSecHex =
+    "01000000000000200100000000000090ff00000000000000000000000000000002005a003d4ccccd3dcccccd3e4ccccd3e99999a3a449ba6bd3ca3d7"
+    "bd851eb800000000000000003dcccccdbca3d70a000000003f800000400000004040000040800000112233440000010000000190000001a0000001f0"
+    "000002000000000000000000aabbccdd000000000000000001005a003d4ccccd3dcccccd3e4ccccd3e99999a3a449ba6bd3ca3d7bd851eb800000000"
+    "000000003dcccccdbca3d70a000000003f80000040000000404000004080000011223344000001000000021000000220000002500000025800000000"
+    "00000000aabbccdd0000000000000000000300003a83126f3c23d70abd50e5603d2740da0000000000000000000200003f8000003c343958bd79db22"
+    "3cf5c28fbdc51eb93d8147ae000400003a83126fbc3851ebbd9168733cf5c28f3d2e147b3d4ccccd02030000000000003d23d70abb03126f3ca22222"
+    "000000000000000000ff000000000000000000000000000000000000000000000000000000000000fffe000000000000000000000000000080000000"
+    "bd4ccccd000000003f8000003c23d70abd4ccccd800000003f8000004479c00000000000000000000000000080000000bdcccccd8000000080000000"
+    "4479c00000000000000000000000000001000001010000180100003001000048ffffffff000000000000000000000000fffe00000000000000000000"
+    "000000003ca3d70a80000000000000000000000000000000bcf5c28f00000000000000004479c0000000000000000000000000000100001801000048"
+    "ffffffff00000000";
+// 608 bytes
+static const char* const kChainSecNoPullHex =
+    "01000000000000200100000000000090ff00000000000000000000000000000002005a003d4ccccd3dcccccd3e4ccccd3e99999a3a449ba6bd3ca3d7"
+    "bd851eb80000000000000000bc75c28fbccccccd000000003f800000400000004040000040800000112233440000010000000190000001a0000001f0"
+    "000002000000000000000000aabbccdd000000000000000001005a003d4ccccd3dcccccd3e4ccccd3e99999a3a449ba6bd3ca3d7bd851eb800000000"
+    "00000000bc75c28fbccccccd000000003f80000040000000404000004080000011223344000001000000021000000220000002500000025800000000"
+    "00000000aabbccdd0000000000000000000300003a83126f3c23d70abd50e5603d2740da0000000000000000000200003f8000003c343958bd79db22"
+    "3cf5c28fbdc51eb93d8147ae000400003a83126fbc3851ebbd9168733cf5c28f3d2e147b3d4ccccd02030000000000003d23d70abb03126f3ca22222"
+    "000000000000000000ff000000000000000000000000000000000000000000000000000000000000fffe000000000000000000000000000080000000"
+    "bd4ccccd000000003f8000003c23d70abd4ccccd800000003f8000004479c00000000000000000000000000080000000bdcccccd8000000080000000"
+    "4479c00000000000000000000000000001000001010000180100003001000048ffffffff000000000000000000000000fffe00000000000000000000"
+    "000000003ca3d70a80000000000000000000000000000000bcf5c28f00000000000000004479c0000000000000000000000000000100001801000048"
+    "ffffffff00000000";
+// 72 bytes
+static const char* const kChainHeadHex =
+    "0100000000000020ff0000000000000000000000000000000000000000000000e3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0"
+    "a7aeb5bcc3cad1d8dfe6edf4";
+// 64 bytes
+static const char* const kChainRefCatHex =
+    "00000000000000000000001000000000010000000000010001000000000001100100000000000120ff00000000000000000000000000000000000000"
+    "00000000";
+// 688 bytes
+static const char* const kChainMergedHex =
+    "0100000000000020010000000000007001000000000000e0ff00000000000000e3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0"
+    "a7aeb5bcc3cad1d8dfe6edf4000000000000000001000000000000200100000000000090ff00000000000000000000000000000002005a003d4ccccd"
+    "3dcccccd3e4ccccd3e99999a3a449ba6bd3ca3d7bd851eb800000000000000003dcccccdbca3d70a000000003f800000400000004040000040800000"
+    "1122334400000150000001e0000001f000000240000002500000000000000000aabbccdd000000000000000001005a003d4ccccd3dcccccd3e4ccccd"
+    "3e99999a3a449ba6bd3ca3d7bd851eb800000000000000003dcccccdbca3d70a000000003f8000004000000040400000408000001122334400000150"
+    "0000026000000270000002a0000002a80000000000000000aabbccdd0000000000000000000300003a83126f3c23d70abd50e5603d2740da00000000"
+    "00000000000200003f8000003c343958bd79db223cf5c28fbdc51eb93d8147ae000400003a83126fbc3851ebbd9168733cf5c28f3d2e147b3d4ccccd"
+    "02030000000000003d23d70abb03126f3ca22222000000000000000000ff000000000000000000000000000000000000000000000000000000000000"
+    "fffe000000000000000000000000000080000000bd4ccccd000000003f8000003c23d70abd4ccccd800000003f8000004479c0000000000000000000"
+    "0000000080000000bdcccccd80000000800000004479c00000000000000000000000000001000001010000180100003001000048ffffffff00000000"
+    "0000000000000000fffe00000000000000000000000000003ca3d70a80000000000000000000000000000000bcf5c28f00000000000000004479c000"
+    "0000000000000000000000000100001801000048ffffffff00000000";
+static const char* const kChainState =
+    "o0 pal=\n"
+    "p0 owner=0 w=0 h4=- rigid=0 anchor=-\n"
+    " v 3f489374bc6a7efa,3feb1b3333333332,bfc0ef9db22d0e56 0:3ff0000000000000\n"
+    " v 3fb28f5c28f5c28f,3fea05bc01a36e2f,bfc8000000000000 0:3ff0000000000000\n"
+    " v 3f489374bc6a7efa,3fe91b3333333332,bfc8ef9db22d0e56 0:3ff0000000000000\n"
+    " v 3f85810624dd2f1b,3fe6000000000000,bfc8000000000000 0:3ff0000000000000\n"
+    " v 3fe051eb851eb852,3fe0000000000000,3fe0000000000000 0:3ff0000000000000\n"
+    "p2 owner=0 w=1 h4=- rigid=1 anchor=3f489374bc6a7efa,3fec9b3333333332,bfafbe76c8b43958\n"
+    " v 3f489374bc6a7efa,3feb1b3333333332,bfc0ef9db22d0e56 0:3ff0000000000000\n"
+    " v 3f489374bc6a7efa,3fe91b3333333332,bfc8ef9db22d0e56 0:3ff0000000000000\n"
+    " v 3f489374bc6a7efa,3fe91b3333333332,bfc8e79db22d0e56 0:3ff0000000000000\n"
+    " v bfaf9db22d0e5604,3fe71b3333333332,bfc0ef9db22d0e56 0:3ff0000000000000\n"
+    "o1 pal=0,2\n"
+    "p1 owner=1 w=0 h4=2 rigid=0 anchor=-\n"
+    " v bfaf9db22d0e5604,3fe71b3333333332,bfc0ef9db22d0e56 0:3fe0000000000000,2:3fe0000000000000\n"
+    " v 3fd3333333333333,3fd3d70a3d70a3d7,3fd3333333333333 0:3fe0000000000000,2:3fe0000000000000\n"
+    "o2 pal=\n"
+    "p3 owner=2 w=0 h4=- rigid=0 anchor=-\n"
+    " v 3fb0000000000000,3fea000000000000,bfc8000000000000 2:3ff0000000000000\n"
+    ;
+// AnchorSum order fixture: maps kMove p0 = 0, q0 = the terms, weights 1.0, piv0 = 0
+// sequential (Python sum from 0): ['3ff0000000000000', '3ff0000000000000', '0000000000000000']  pairwise: ['0000000000000000', '3ff0000000000000', '0000000000000000']
+// AnchorSum sign fixture: one term, weight -1.0, map output +0.0: Python sum ['0000000000000000', '0000000000000000', '0000000000000000']  first-term start ['8000000000000000', '8000000000000000', '8000000000000000']
+// GroupKeyOf (0.0005, 0.0025, 0.1235) -> ['0000000000000000', '3f60624dd2f1a9fc', '3fbfbe76c8b43958'] ; Python round ['3f50624dd2f1a9fc', '3f689374bc6a7efa', '3fbf7ced916872b0']
+// GroupKeyOf (-0.0025, 1.0005, -0.0005) -> ['bf60624dd2f1a9fc', '3ff0000000000000', '8000000000000000'] ; Python round ['bf689374bc6a7efa', '3ff0000000000000', 'bf50624dd2f1a9fc']
+// GroupKeyOf (0.7071067811865476, 0.0, -0.7071067811865476) -> ['3fe69fbe76c8b439', '0000000000000000', 'bfe69fbe76c8b439'] ; Python round ['3fe69fbe76c8b439', '0000000000000000', 'bfe69fbe76c8b439']
+// rest pull words 000000003dcccccdbca3d70a
+}  // namespace chain_pins
+
+static std::vector<uint8_t> FromHex(const char* h) {
+  std::vector<uint8_t> out;
+  for (size_t i = 0; h[i] && h[i + 1]; i += 2) {
+    auto nib = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+    out.push_back(static_cast<uint8_t>(nib(h[i]) * 16 + nib(h[i + 1])));
+  }
+  return out;
+}
+static std::string HexD(double v) {
+  char b[24];
+  std::snprintf(b, sizeof b, "%016llx", (unsigned long long)Bits(v));
+  return b;
+}
+static uint32_t BeU32(const std::vector<uint8_t>& b, size_t o) {
+  return o + 4 <= b.size() ? (uint32_t(b[o]) << 24 | uint32_t(b[o + 1]) << 16 | uint32_t(b[o + 2]) << 8 | b[o + 3]) : 0;
+}
+static size_t FirstDiff(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+  size_t i = 0;
+  while (i < a.size() && i < b.size() && a[i] == b[i]) ++i;
+  return i;
+}
+
+// The fixture of chain_pins.py, built the same way (same literals, same part order: tag = Part::index).
+struct ChainFixture {
+  std::vector<std::unique_ptr<core::Part>> parts;
+  core::Model suit, body;
+  core::Maps maps;
+  core::PyDict<int64_t, int64_t> chan2id;
+  core::PyDict<int64_t, core::Vec3> bind4;
+  std::vector<std::optional<core::Object>> objects;
+  std::vector<tpr::ObjGeo> geos;
+};
+static tpr::Decl StrideDecl(uint32_t stride) {
+  tpr::Decl d;
+  core::Bytes t(16, 0);
+  t[4] = uint8_t(stride >> 24), t[5] = uint8_t(stride >> 16), t[6] = uint8_t(stride >> 8), t[7] = uint8_t(stride);
+  d.tails.push_back(t);
+  return d;
+}
+static core::RetargetMap Seg(core::Vec3 p0, core::Vec3 q0, int ax, double s) {
+  core::RetargetMap m;
+  m.kind = core::RetargetMap::kSeg;
+  m.p0 = p0, m.q0 = q0, m.ax = ax, m.s = s;
+  return m;
+}
+static std::unique_ptr<ChainFixture> MakeChainFixture() {
+  auto f = std::make_unique<ChainFixture>();
+  f->suit.name = "synth_suit";
+  f->suit.cat = std::make_shared<const core::Bytes>(FromHex(chain_pins::kChainCatHex));
+  f->suit.joint.Set(5, {0.0625, 0.875, -0.125});
+  f->suit.geo.resize(6);
+  f->suit.geo[5].decls.push_back(StrideDecl(0x20));
+  f->body.name = "synth_body";
+  f->body.joint.Set(0, {0.0, 0.9375, 0.0});
+  f->body.joint.Set(2, {0.0, 1.25, 0.0});
+  f->maps.maps.Set(0, Seg({0.0, 0.9375, 0.0}, {0.001, 0.95, 0.002}, 1, 1.0625));
+  f->maps.maps.Set(2, Seg({0.0, 1.25, 0.0}, {0.0, 1.3, -0.004}, 0, 0.96875));
+  f->chan2id.Set(0x9000, 0);
+  f->chan2id.Set(0x9002, 2);
+  f->chan2id.Set(0x9101, 2);
+  f->bind4.Set(0, {0.0, 0.94, 0.003});
+  f->bind4.Set(1, {0.0, 1.0, 0.0});
+  f->bind4.Set(2, {0.0, 1.31, -0.002});
+  const std::vector<core::Vec3> s{{0.0625, 0.8125, -0.1875}, {0.0625, 0.75, -0.25}, {0.0625, 0.75, -0.249755859375},
+                                  {0.0, 0.6875, -0.1875}};
+  const std::vector<core::Vec3> q2{{0.0628, 0.8125, -0.1875}, {0.0625, 0.8132, -0.1875}, {0.0625, 0.75, -0.2498779296875},
+                                   {chain_pins::kQ3x, 0.6875, -0.1875}, {0.5, 0.5, 0.5}};
+  const std::vector<core::Vec3> q1{{0.0, 0.6875, -0.187255859375}, {0.3, 0.3, 0.3}};
+  auto part = [&](int tag) {
+    f->parts.push_back(std::make_unique<core::Part>());
+    f->parts.back()->index = tag;
+    return f->parts.back().get();
+  };
+  auto w = [](std::initializer_list<std::pair<int64_t, double>> l) {
+    core::Weights x;
+    for (const auto& [b, v] : l) x.Put(b, v);
+    return x;
+  };
+  core::Part* Q2 = part(0);
+  for (const auto& v : q2) {
+    Q2->srcv.push_back({v, {}});
+    Q2->verts.push_back({{v[0] + 0.01, v[1], v[2]}, w({{0, 1.0}})});
+  }
+  Q2->has_srcv = true;
+  core::Part* Q1 = part(1);
+  for (const auto& v : q1) {
+    Q1->srcv.push_back({v, {}});
+    Q1->verts.push_back({{v[0], v[1] + 0.01, v[2]}, w({{0, 0.5}, {2, 0.5}})});
+  }
+  Q1->has_srcv = true;
+  Q1->h4 = std::vector<std::array<double, 4>>(2, {0.5, 0.5, 0.0, 0.0});
+  Q1->owner = 1;
+  core::Part* P = part(2);
+  P->has_model = true;
+  P->model = &f->suit;
+  P->obj_id = 5;
+  P->decl_index = 0;
+  P->owner = 1;
+  P->attach = core::AttachInfo{{{0, 0.75}, {2, 0.25}}, w({{0, 0.75}, {2, 0.25}}), 1, {0.0, -0.015625, 0.0078125}};
+  for (const auto& v : s) {
+    P->srcv.push_back({v, {{0, 0.75}, {2, 0.25}}});
+    P->verts.push_back({{v[0] + 0.002, v[1] + 0.001, v[2]}, w({{0, 0.75}, {2, 0.25}})});
+  }
+  P->has_srcv = true;
+  P->h4 = std::vector<std::array<double, 4>>(4, {0.75, 0.25, 0.0, 0.0});
+  core::Part* N = part(3);
+  N->native = core::NativeDecl{};
+  N->srcv.push_back({s[0], {}});
+  N->verts.push_back({s[0], w({{2, 1.0}})});
+  N->has_srcv = true;
+  N->owner = 2;
+  f->objects.push_back(core::Object{{Q2}, {}});
+  f->objects.push_back(core::Object{{Q1, P}, {0, 2}});
+  f->objects.push_back(core::Object{{N}, {}});
+  f->geos.resize(3);
+  f->geos[0].decls = {StrideDecl(0x14), StrideDecl(0x18)};
+  f->geos[1].decls = {StrideDecl(0x30)};
+  f->geos[2].decls = {StrideDecl(0x10)};
+  return f;
+}
+// chain_pins.state(objects): per object its palette, per part owner / writable / h4 / chain_rigid / chain_anchor, per
+// vertex the position bits and the weights in dict order.
+static std::string ChainState(const ChainFixture& f) {
+  std::string out;
+  for (size_t oi = 0; oi < f.objects.size(); ++oi) {
+    const auto& ob = f.objects[oi];
+    if (!ob) {
+      out += "o" + std::to_string(oi) + " none\n";
+      continue;
+    }
+    std::string pal;
+    for (int64_t b : ob->pal) pal += (pal.empty() ? "" : ",") + std::to_string(b);
+    out += "o" + std::to_string(oi) + " pal=" + pal + "\n";
+    for (const core::Part* p : ob->ps) {
+      out += "p" + std::to_string(p->index) + " owner=" + std::to_string(p->owner) + " w=" + std::to_string(int(p->writable)) +
+             " h4=" + (p->h4 ? std::to_string(p->h4->size()) : std::string("-")) + " rigid=" +
+             std::to_string(int(p->chain_rigid)) + " anchor=" +
+             (p->chain_rigid ? HexD(p->chain_anchor[0]) + "," + HexD(p->chain_anchor[1]) + "," + HexD(p->chain_anchor[2])
+                             : std::string("-")) +
+             "\n";
+      for (const core::Vert& v : p->verts) {
+        std::string ws;
+        for (const auto& [b, x] : v.w4.items()) ws += (ws.empty() ? "" : ",") + std::to_string(b) + ":" + HexD(x);
+        out += " v " + HexD(v.pos[0]) + "," + HexD(v.pos[1]) + "," + HexD(v.pos[2]) + " " + ws + "\n";
+      }
+    }
+  }
+  return out;
+}
+
+// chain_group_key: np.round(u / norm, 3) per component at .0005 boundaries (x * 1000 == k + 0.5 exactly): numpy's
+// half-even, NOT Python's round() and NOT half-away (both give the other neighbour on 0.0005, 0.0025, -0.0025, -0.0005).
+void TestChainGroupKey() {
+  Group("chain_group_key");
+  struct Row {
+    core::Vec3 in;
+    uint64_t want[3], py[3];
+  };
+  static const Row kRows[] = {
+      {{0.0005, 0.0025, 0.1235}, {0x0000000000000000, 0x3f60624dd2f1a9fc, 0x3fbfbe76c8b43958},
+       {0x3f50624dd2f1a9fc, 0x3f689374bc6a7efa, 0x3fbf7ced916872b0}},
+      {{-0.0025, 1.0005, -0.0005}, {0xbf60624dd2f1a9fc, 0x3ff0000000000000, 0x8000000000000000},
+       {0xbf689374bc6a7efa, 0x3ff0000000000000, 0xbf50624dd2f1a9fc}},
+      {{0.70710678118654757, 0.0, -0.70710678118654757}, {0x3fe69fbe76c8b439, 0x0000000000000000, 0xbfe69fbe76c8b439},
+       {0x3fe69fbe76c8b439, 0x0000000000000000, 0xbfe69fbe76c8b439}}};
+  int differ_py = 0;
+  for (const Row& r : kRows) {
+    const core::Vec3 k = chains::GroupKeyOf(r.in);
+    for (int c = 0; c < 3; ++c) {
+      CKF(Bits(k[c]) == r.want[c], "GroupKeyOf(%.17g)[%d] = %s, np.round %016llx", r.in[c], c, HexD(k[c]).c_str(),
+          (unsigned long long)r.want[c]);
+      differ_py += r.want[c] != r.py[c];
+    }
+  }
+  CKF(differ_py == 5, "the fixture holds 5 components where Python's round() differs from numpy's (%d)", differ_py);
+}
+
+// chain_sum_order: the anchor `sum(wt * maps[bb](piv0) ...)` is Python's sequential sum from the int 0 (census row 16).
+// Order fixture (kMove maps, weights 1.0): x terms 1, 1e16, -1e16, 1 -> sequential 1.0, NOT the pairwise
+// (1 + 1e16) + (-1e16 + 1) = 0.0. Sign fixture: one term -1.0 * (+0.0) = -0.0 -> +0.0 (0 + -0.0), NOT -0.0 (a sum started
+// from the first term).
+void TestChainSumOrder() {
+  Group("chain_sum_order");
+  core::Maps maps;
+  auto mv = [](core::Vec3 q0) {
+    core::RetargetMap m;
+    m.kind = core::RetargetMap::kMove;
+    m.q0 = q0;
+    return m;
+  };
+  maps.maps.Set(10, mv({1.0, 0.1, 0.0}));
+  maps.maps.Set(11, mv({1e16, 0.2, 0.0}));
+  maps.maps.Set(12, mv({-1e16, 0.3, 0.0}));
+  maps.maps.Set(13, mv({1.0, 0.4, 0.0}));
+  maps.maps.Set(20, mv({0.0, 0.0, 0.0}));
+  const core::Vec3 a = chains::AnchorSum({{10, 1.0}, {11, 1.0}, {12, 1.0}, {13, 1.0}}, maps, {0.0, 0.0, 0.0});
+  CKF(Bits(a[0]) == 0x3ff0000000000000 && Bits(a[1]) == 0x3ff0000000000000 && Bits(a[2]) == 0,
+      "AnchorSum = %s %s %s, Python sum 3ff0000000000000 3ff0000000000000 0 (pairwise gives x = 0)", HexD(a[0]).c_str(),
+      HexD(a[1]).c_str(), HexD(a[2]).c_str());
+  const core::Vec3 z = chains::AnchorSum({{20, -1.0}}, maps, {0.0, 0.0, 0.0});
+  CKF(Bits(z[0]) == 0 && Bits(z[1]) == 0 && Bits(z[2]) == 0, "AnchorSum of -1.0 * (+0.0) = %s %s %s, Python sum +0.0",
+      HexD(z[0]).c_str(), HexD(z[1]).c_str(), HexD(z[2]).c_str());
+}
+
+// chain_rest_pull_bytes: WriteRecordHeader writes the pivot at +0x14 and, with rest_pull, the words of
+// struct.pack('>3f', 0, 0.10, -0.02) = 00000000 3dcccccd bca3d70a at +0x24 (E); without it +0x24 keeps its bytes.
+void TestChainRestPullBytes() {
+  Group("chain_rest_pull_bytes");
+  for (bool pull : {true, false}) {
+    std::vector<uint8_t> rec(0x68, 0xEE);
+    chains::WriteRecordHeader(rec, {0.25, -0.5, 1.0}, pull);
+    CKF(BeU32(rec, 0x14) == 0x3e800000 && BeU32(rec, 0x18) == 0xbf000000 && BeU32(rec, 0x1C) == 0x3f800000,
+        "pull %d: pivot words %08x %08x %08x", int(pull), BeU32(rec, 0x14), BeU32(rec, 0x18), BeU32(rec, 0x1C));
+    const bool words = pull ? (BeU32(rec, 0x24) == 0 && BeU32(rec, 0x28) == 0x3dcccccd && BeU32(rec, 0x2C) == 0xbca3d70a)
+                            : (BeU32(rec, 0x24) == 0xEEEEEEEE && BeU32(rec, 0x28) == 0xEEEEEEEE && BeU32(rec, 0x2C) == 0xEEEEEEEE);
+    CKF(words, "pull %d: +0x24 words %08x %08x %08x", int(pull), BeU32(rec, 0x24), BeU32(rec, 0x28), BeU32(rec, 0x2C));
+    size_t other = 0;
+    for (size_t i = 0; i < rec.size(); ++i) other += (i < 0x14 || i >= 0x30 || (!pull && i >= 0x20)) && rec[i] != 0xEE;
+    CKF(other == 0, "pull %d: %zu bytes outside +0x14..+0x2F changed", int(pull), other);
+  }
+}
+
+// chain_synth: Prep then Build (with and without the rest pull) and MergeHead on the fixture, each equal to E's
+// chain_port output; the C blocks' -0.0 words survive (census row 21); the rest pull is on BOTH records (+0x24).
+// The fixture puts the chain part in a skinned object (it moves to object 0, the rigid object of bone 0, its h4 dropped),
+// two chains on that one part (the second skips the placement), a D word with bit 0x80 in its decl byte and one seam
+// duplicate, a sphere, a capsule, an ellipsoid and a bone-2 sphere, and seam partners: one at 0.3 mm (hit), one at
+// 0.7 mm (miss: NOT < 0.001), one at exactly 0.0005 (miss: strict <), one equidistant (2^-13) from vertices 1 and 2
+// (argmin takes vertex 1, NOT the last tie), one FLOAT16_4 partner (position only, weights kept), and a native part on
+// vertex 0 (skipped).
+void TestChainSynth() {
+  Group("chain_synth");
+  auto f = MakeChainFixture();
+  std::optional<chains::Plan> plan;
+  std::string what;
+  try {
+    plan = chains::Prep(f->suit, f->objects, "", f->maps, f->chan2id, f->body, false);
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  CKF(what.empty() && plan && plan->size() == 2, "Prep: %zu chains (want 2) %s", plan ? plan->size() : 0, what.c_str());
+  const std::string st = ChainState(*f);
+  CKF(st == chain_pins::kChainState, "the parts after Prep equal E's state (%zu / %zu chars, first difference at %zu)",
+      st.size(), std::strlen(chain_pins::kChainState),
+      FirstDiff(std::vector<uint8_t>(st.begin(), st.end()),
+                std::vector<uint8_t>(chain_pins::kChainState, chain_pins::kChainState + std::strlen(chain_pins::kChainState))));
+  if (st != chain_pins::kChainState) std::printf("   C++ state:\n%s", st.c_str());
+  if (!plan || plan->size() != 2) return;
+  std::vector<uint8_t> sec, sec0;
+  what.clear();
+  try {
+    sec = chains::Build(*plan, f->objects, f->geos, f->bind4, f->chan2id, f->body, f->maps, true);
+    sec0 = chains::Build(*plan, f->objects, f->geos, f->bind4, f->chan2id, f->body, f->maps, false);
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  CKF(what.empty(), "Build threw %s", what.c_str());
+  const std::vector<uint8_t> want = FromHex(chain_pins::kChainSecHex), want0 = FromHex(chain_pins::kChainSecNoPullHex);
+  CKF(sec == want, "section (rest pull) equals E's build: %zu / %zu bytes, first difference at 0x%zx", sec.size(), want.size(),
+      FirstDiff(sec, want));
+  CKF(sec0 == want0, "section (no rest pull) equals E's build: %zu / %zu bytes, first difference at 0x%zx", sec0.size(),
+      want0.size(), FirstDiff(sec0, want0));
+  CKF(want != want0, "the two pinned sections differ (the rest pull is visible)");
+  CKF(ChainState(*f) == st, "Build changed no part");
+  // the rest pull on both records; the C blocks verbatim (-0.0 words included), each joint ended by 999, 0, 0, 0
+  const std::vector<uint8_t> cat = FromHex(chain_pins::kChainCatHex);
+  int recs = 0, negzero = 0, cwords = 0;
+  bool pull_ok = true, c_ok = true;
+  for (size_t e = 0; e + 8 <= sec.size() && sec[e] != 0xFF; e += 8, ++recs) {
+    const size_t r = BeU32(sec, e + 4);
+    pull_ok = pull_ok && BeU32(sec, r + 0x24) == 0 && BeU32(sec, r + 0x28) == 0x3dcccccd && BeU32(sec, r + 0x2C) == 0xbca3d70a;
+    // the source record of the same index (directory entry 1 + recs of the DOAX2 table; entry 0 is kind 2)
+    const size_t base = BeU32(cat, 8) + 0x50, src = base + BeU32(cat, base + 8 * (recs + 1) + 4);
+    size_t c_out = BeU32(sec, r + 0x50), c_in = base + BeU32(cat, src + 0x50);
+    for (int j = 0; j < cat[src]; ++j) {
+      while (true) {
+        const bool term = std::fabs(double(std::bit_cast<float>(BeU32(cat, c_in))) - 999.0) < 1e-3;  // read_doax2's test
+        if (term) {
+          c_ok = c_ok && BeU32(sec, c_out) == 0x4479c000 && BeU32(sec, c_out + 4) == 0 && BeU32(sec, c_out + 8) == 0 &&
+                 BeU32(sec, c_out + 12) == 0;
+        } else {
+          for (int q = 0; q < 4; ++q) {
+            c_ok = c_ok && BeU32(sec, c_out + 4 * q) == BeU32(cat, c_in + 4 * q);
+            negzero += BeU32(cat, c_in + 4 * q) == 0x80000000u && BeU32(sec, c_out + 4 * q) == 0x80000000u;
+            ++cwords;
+          }
+        }
+        c_in += 16, c_out += 16;
+        if (term) break;
+      }
+    }
+  }
+  CKF(recs == 2 && pull_ok, "%d records, the rest pull words on each: %d", recs, int(pull_ok));
+  CKF(c_ok && negzero == 6 && cwords == 20, "C blocks verbatim (%d), %d of the 6 source -0.0 words kept as 0x80000000 (%d words)",
+      int(c_ok), negzero, cwords);
+  // MergeHead (Tina): E's merge(head, section, ref_cat)
+  std::vector<uint8_t> merged;
+  what.clear();
+  try {
+    merged = chains::MergeHead(FromHex(chain_pins::kChainHeadHex), sec, FromHex(chain_pins::kChainRefCatHex));
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  const std::vector<uint8_t> wm = FromHex(chain_pins::kChainMergedHex);
+  CKF(what.empty() && merged == wm, "MergeHead equals E's merge: %zu / %zu bytes, first difference at 0x%zx %s", merged.size(),
+      wm.size(), FirstDiff(merged, wm), what.c_str());
+  std::vector<uint8_t> bad = FromHex(chain_pins::kChainHeadHex);
+  bad[0x18] = 1;  // inside the directory area (8 * (3 + 1) = 0x20 bytes) after the kept entry and its 0xFF
+  what.clear();
+  try {
+    chains::MergeHead(bad, sec, FromHex(chain_pins::kChainRefCatHex));
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  CKF(Has(what, "the head directory padding is not empty"), "a non-zero directory pad is refused: '%s'", what.c_str());
+}
+
+// chain_refusals: prep's asserts through the same fixture: no chain on the chosen objects (only = "7"), no rule-A1 part
+// for the chain (the part's attach is None), and the 7a-only-list parse ("5" picks the chains of object 5).
+void TestChainRefusals() {
+  Group("chain_refusals");
+  struct Row {
+    const char* name;
+    const char* only;
+    bool drop_attach;
+    const char* want;
+  };
+  static const Row kRows[] = {{"only 7", "7", false, "rule T1: no chain on the chosen objects"},
+                              {"no A1 part", "", true, "chain target: expected one rule-A1 part"},
+                              {"only 5", "5,", false, nullptr}};
+  for (const Row& r : kRows) {
+    auto f = MakeChainFixture();
+    if (r.drop_attach) f->objects[1]->ps[1]->attach.reset();
+    std::string what;
+    std::optional<chains::Plan> plan;
+    try {
+      plan = chains::Prep(f->suit, f->objects, r.only, f->maps, f->chan2id, f->body, false);
+    } catch (const std::exception& e) {
+      what = e.what();
+    }
+    if (r.want) {
+      CKF(Has(what, r.want), "%s: '%s', want '%s'", r.name, what.c_str(), r.want);
+    } else {
+      CKF(what.empty() && plan && plan->size() == 2, "%s: %zu chains %s", r.name, plan ? plan->size() : 0, what.c_str());
+    }
+  }
+}
+
+// ---- X040 Task 7b: rule H2 (chains::BoxOf / HeadTranslation / ApplyHeadFit) and the head-on-neck chain ----
+// Every expected value below is printed by np_runs/x040/task7/b/chain_pins_7b.py under interpreter E (Python 3.12.1,
+// numpy 1.26.3): rule H2's lines of the frozen snapshot's convert.py (read from the file and executed as written) and a
+// copy of its chain_port.py, on synthetic values (no game bytes). The block is pasted from its output (chain_pins_7b.txt).
+// HeadBox itself (the tpr read of object 0's decls) needs head .tpr bytes and is judged by the env rows (oracle040_e1).
+namespace chain_pins_7b {
+// rule H2 text: snapshot convert.py lines 1691-1702 (882 chars)
+// h2_box: BoxOf(P, origin) = (P + origin).min(0), .max(0); mean differs from the box midpoint on x
+static constexpr core::Vec3 kBoxLo = {0x1.0000000000000p-1, 0x1.c000000000000p-1, -0x1.0000000000000p-2}, kBoxHi = {0x1.8000000000000p+0, 0x1.0000000000000p+0, 0x1.0000000000000p-2};
+struct H2Row { const char* name; core::Vec3 lo2, hi2, lo4, hi4; bool ok; core::Vec3 t; };
+static const H2Row kH2Rows[] = {
+    {"shifted", {-0x1.47ae147ae147bp-4, 0x1.8000000000000p+0, -0x1.999999999999ap-4}, {0x1.47ae147ae147bp-4, 0x1.c000000000000p+0, 0x1.eb851eb851eb8p-4}, {-0x1.4395810624dd3p-4, 0x1.870a3d70a3d71p+0, -0x1.a5e353f7ced91p-4}, {0x1.4bc6a7ef9db23p-4, 0x1.c70a3d70a3d71p+0, 0x1.df3b645a1cac1p-4}, true, {0x1.0624dd2f1aa00p-10, 0x1.c28f5c28f5c40p-6, -0x1.89374bc6a7ee0p-9}},
+    {"asymmetric", {-0x1.999999999999ap-4, 0x1.6666666666666p+0, -0x1.999999999999ap-3}, {0x1.3333333333333p-2, 0x1.e666666666666p+0, 0x0.0p+0}, {0x0.0p+0, 0x1.7333333333333p+0, -0x1.0000000000000p-2}, {0x1.999999999999ap-2, 0x1.f333333333333p+0, -0x1.999999999999ap-5}, true, {0x1.999999999999bp-4, 0x1.99999999999a0p-5, -0x1.9999999999998p-5}},
+    {"diff 0.0009", {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}, {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}, {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}, {0x1.d7dbf487fcb92p-11, 0x0.0p+0, 0x0.0p+0}, true, {0x1.d7dbf487fcb92p-12, 0x0.0p+0, 0x0.0p+0}},
+    {"diff 0.001", {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}, {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}, {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}, {0x1.0624dd2f1a9fcp-10, 0x0.0p+0, 0x0.0p+0}, false, {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}},
+    {"diff 0.002", {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}, {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}, {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}, {0x0.0p+0, 0x0.0p+0, 0x1.0624dd2f1a9fcp-9}, false, {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}},
+    {"diff nan", {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}, {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}, {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}, {0x0.0p+0, NAN, 0x0.0p+0}, false, {0x0.0p+0, 0x0.0p+0, 0x0.0p+0}},
+};
+static constexpr core::Vec3 kApplyLo2 = {-0x1.47ae147ae147bp-4, 0x1.8000000000000p+0, -0x1.999999999999ap-4}, kApplyHi2 = {0x1.47ae147ae147bp-4, 0x1.c000000000000p+0, 0x1.eb851eb851eb8p-4}, kApplyLo4 = {-0x1.4395810624dd3p-4, 0x1.870a3d70a3d71p+0, -0x1.a5e353f7ced91p-4}, kApplyHi4 = {0x1.4bc6a7ef9db23p-4, 0x1.c70a3d70a3d71p+0, 0x1.df3b645a1cac1p-4};
+static constexpr core::Vec3 kApplyT = {0x1.0624dd2f1aa00p-10, 0x1.c28f5c28f5c40p-6, -0x1.89374bc6a7ee0p-9};
+// per part: moved (head_T set), then every vertex position after H2 (hex doubles)
+static const char* const kApplyState =
+    "p0 head_T=3f50624dd2f1aa00,3f9c28f5c28f5c40,bf689374bc6a7ee0 3f50624dd2f1aa00,3ffa0a3d70a3d70b,bf689374bc6a7ee0 3f50624dd2f1aa00,3ffa0e5604189375,bf978d4fdf3b6457 3f50624dd2f1aa00,3ffa126e978d4fe0,bfa604189374bc69\n"
+    "p1 head_T=3f50624dd2f1aa00,3f9c28f5c28f5c40,bf689374bc6a7ee0 3f86872b020c49bb,3ffa0a3d70a3d70b,bf689374bc6a7ee0 3f86872b020c49bb,3ffa0e5604189375,bf978d4fdf3b6457\n"
+    "p2 head_T=- 3fd47ae147ae147b,3ff6666666666667,3fb999999999999a 3fd47ae147ae147b,3ff66a7ef9db22d1,3fb47ae147ae147b\n"
+    "p3 head_T=- 3fd51eb851eb851e,3ff6666666666667,3fb999999999999a 3fd51eb851eb851e,3ff66a7ef9db22d1,3fb47ae147ae147b 3fd51eb851eb851e,3ff66e978d4fdf3c,3faeb851eb851eb9\n"
+    "p4 head_T=- 3fd5c28f5c28f5c2,3ff6666666666667,3fb999999999999a 3fd5c28f5c28f5c2,3ff66a7ef9db22d1,3fb47ae147ae147b 3fd5c28f5c28f5c2,3ff66e978d4fdf3c,3faeb851eb851eb9\n"
+    "p5 head_T=-\n"
+    "p6 head_T=- 3fd70a3d70a3d70a,3ff6666666666667,3fb999999999999a 3fd70a3d70a3d70a,3ff66a7ef9db22d1,3fb47ae147ae147b 3fd70a3d70a3d70a,3ff66e978d4fdf3c,3faeb851eb851eb9\n"
+    "p7 head_T=3f50624dd2f1aa00,3f9c28f5c28f5c40,bf689374bc6a7ee0 3fb22d0e56041894,3ffa0a3d70a3d70b,bf689374bc6a7ee0 3fb22d0e56041894,3ffa0e5604189375,bf978d4fdf3b6457\n"
+    "p8 head_T=3f50624dd2f1aa00,3f9c28f5c28f5c40,bf689374bc6a7ee0 3fb4bc6a7ef9db23,3ffa0a3d70a3d70b,bf689374bc6a7ee0\n"
+    "p9 head_T=3f50624dd2f1aa00,3f9c28f5c28f5c40,bf689374bc6a7ee0 3fb74bc6a7ef9db2,3ffa0a3d70a3d70b,bf689374bc6a7ee0 3fb74bc6a7ef9db2,3ffa0e5604189375,bf978d4fdf3b6457\n"
+    "p10 head_T=- 3fd999999999999a,3ff6666666666667,3fb999999999999a\n"
+    ;
+// 768 bytes
+static const char* const kEarCatHex =
+    "000000000000000000000020000000000000000000000000000000000000000074647061636b00000000000000000000000000000000000000000000"
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000200000000000060"
+    "01000000000000200100000000000090ff0000000000000002015a003d4ccccd3dcccccd3e4ccccd3e99999a00000000bd800000bd80000000000000"
+    "00000000bc75c28fbccccccd000000003f800000400000004040000040800000112233440000010000000190000001a0000002000000021801020304"
+    "05060708aabbccdd000000000000000001015a003d4ccccd3dcccccd3e4ccccd3e99999a00000000bd800000bd8000000000000000000000bc75c28f"
+    "bccccccd000000003f8000004000000040400000408000001122334400000100000002300000024000000270000002780102030405060708aabbccdd"
+    "000000000000000000030000000000003cf5c28fbc54fdf43a83126f000000000000000000ff00000000000000000000000000000000000000000000"
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000000ffff000500000000000000000000000080000000bd4ccccd00000000"
+    "3f8000003c23d70abd4ccccd800000003f8000004479c00040e00000410000004110000080000000bdcccccd80000000800000004479c00800000000"
+    "00000000000000000000000000000000000000000000000000000001000000208000004000000060ffffffff00000000000000000000000000000000"
+    "000000000000000000000000fffe00050000000000000000000000003ca3d70a80000000000000000000000000000000bcf5c28f0000000000000000"
+    "4479c0000000000000000000000000000000002000000060ffffffff0000000000000000000000000000000000000000";
+static constexpr core::Vec3 kEarHeadT = {0x1.0624dd2f1a9fcp-10, 0x1.c28f5c28f5c29p-6, -0x1.47ae147ae147bp-9};
+// 528 bytes
+static const char* const kEarSecHex =
+    "01000000000000200100000000000090ff00000000000000000000000000000002015a003d4ccccd3dcccccd3e4ccccd3e99999a3a83126f3eee147b"
+    "bd851eb80000000000000000bc75c28fbccccccd000000003f80000040000000404000004080000011223344000001000000014000000150000001a0"
+    "000001b00000000000000000aabbccdd000000000000000001015a003d4ccccd3dcccccd3e4ccccd3e99999a3a83126f3eee147bbd851eb800000000"
+    "00000000bc75c28fbccccccd000000003f8000004000000040400000408000001122334400000100000001c0000001d0000002000000020800000000"
+    "00000000aabbccdd0000000000000000000300003a83126f3d2b851fbc6560423a85cd7c000000000000000000ff0000000000000000000000000000"
+    "0000000000000000000000000000000000000000fffe000100000000000000000000000080000000bd4ccccd000000003f8000003c23d70abd4ccccd"
+    "800000003f8000004479c00000000000000000000000000080000000bdcccccd80000000800000004479c00000000000000000000000000001000001"
+    "01000024010000480100006cffffffff000000000000000000000000fffe00010000000000000000000000003ca3d70a800000000000000000000000"
+    "00000000bcf5c28f00000000000000004479c000000000000000000000000000010000240100006cffffffff00000000";
+static const char* const kEarState =
+    "o0 pal=\n"
+    "p0 owner=0 w=0 h4=- rigid=0 anchor=-\n"
+    " v 3f50624dd2f1a9fc,3ff6b0a3d70a3d71,bfc151eb851eb852 1:3ff0000000000000\n"
+    " v 3fb28f5c28f5c28f,3fea05bc01a36e2f,bfc8000000000000 0:3ff0000000000000\n"
+    " v 3fe051eb851eb852,3fe0000000000000,3fe0000000000000 0:3ff0000000000000\n"
+    "o1 pal=0,2\n"
+    "p1 owner=1 w=0 h4=2 rigid=0 anchor=-\n"
+    " v bfaf7ced916872b0,3ff4b0a3d70a3d71,bfc151eb851eb852 1:3ff0000000000000\n"
+    " v 3fd3333333333333,3fd3d70a3d70a3d7,3fd3333333333333 1:3ff0000000000000\n"
+    "p2 owner=1 w=1 h4=4 rigid=1 anchor=3f50624dd2f1a9fc,3ff770a3d70a3d71,bfb0a3d70a3d70a4\n"
+    " v 3f50624dd2f1a9fc,3ff6b0a3d70a3d71,bfc151eb851eb852 1:3ff0000000000000\n"
+    " v 3f50624dd2f1a9fc,3ff5b0a3d70a3d71,bfc951eb851eb852 1:3ff0000000000000\n"
+    " v 3f50624dd2f1a9fc,3ff5b0a3d70a3d71,bfc949eb851eb852 1:3ff0000000000000\n"
+    " v bfaf7ced916872b0,3ff4b0a3d70a3d71,bfc151eb851eb852 1:3ff0000000000000\n"
+    "o2 none\n"
+    ;
+// record 0: bone 1 target 0xfffe0001 shape 000300003a83126f3d2b851fbc6560423a85cd7c0000000000000000 radius f32 0.001020833384245634 D ['0x1000001', '0x1000024', '0x1000048', '0x100006c']
+// record 1: bone 1 target 0xfffe0001 shape 000300003a83126f3d2b851fbc6560423a85cd7c0000000000000000 radius f32 0.001020833384245634 D ['0x1000024', '0x100006c']
+static constexpr uint32_t kEarRadiusBits = 0x3a85cd7cu;
+// head_on_neck off: KeyError: 36865
+}  // namespace chain_pins_7b
+
+static std::string HexV(const core::Vec3& v) { return HexD(v[0]) + "," + HexD(v[1]) + "," + HexD(v[2]); }
+
+// h2_box: BoxOf = the snapshot's `P = np.array(P) + np.array(origin); return P.min(0), P.max(0)` on 4 points whose mean
+// is not the box midpoint on x (so a mean in place of the box shows).
+void TestH2Box() {
+  Group("h2_box");
+  const std::vector<core::Vec3> P{{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.25, -0.125, 0.5}};
+  const auto [lo, hi] = chains::BoxOf(P, {0.5, 1.0, -0.25});
+  CKF(HexV(lo) == HexV(chain_pins_7b::kBoxLo) && HexV(hi) == HexV(chain_pins_7b::kBoxHi), "box (%s) .. (%s), E (%s) .. (%s)",
+      HexV(lo).c_str(), HexV(hi).c_str(), HexV(chain_pins_7b::kBoxLo).c_str(), HexV(chain_pins_7b::kBoxHi).c_str());
+}
+
+// h2_translation: T_head = (lo4 + hi4) / 2 - (lo2 + hi2) / 2 (bits from E) and the shape assert `max |d| < 0.001`: a box
+// difference of 0.0009 passes; exactly 0.001 (strict <), 0.002 and a NaN are refused with the rule's text.
+void TestH2Translation() {
+  Group("h2_translation");
+  for (const auto& r : chain_pins_7b::kH2Rows) {
+    std::string what;
+    core::Vec3 t{};
+    try {
+      t = chains::HeadTranslation({r.lo2, r.hi2}, {r.lo4, r.hi4});
+    } catch (const std::exception& e) {
+      what = e.what();
+    }
+    if (r.ok)
+      CKF(what.empty() && HexV(t) == HexV(r.t), "%s: T (%s), E (%s) %s", r.name, HexV(t).c_str(), HexV(r.t).c_str(), what.c_str());
+    else
+      CKF(Has(what, "rule H2: the two heads differ in shape"), "%s: refused '%s'", r.name, what.c_str());
+  }
+}
+
+// h2_apply: which parts H2 moves and where (E's state: per part head_T and every vertex position after H2). The parts:
+// head bones 1 / 8 / 27 (moved); a 1e-4 weight on a torso bone (not > 1e-4: moved); 2e-4 on it (stays); a native part
+// and a part of another model with head weights (stay); an empty srcv and no srcv (skipped, no head_T); bone 27 only and
+// bone 8 only (moved); a vertex with no weight above 1e-4 (passes: moved); a torso bone (stays).
+struct ApplyFixture {
+  core::Model suit, other;
+  std::vector<std::unique_ptr<core::Part>> owned;
+  std::vector<core::Part*> parts;
+};
+static std::unique_ptr<ApplyFixture> MakeApplyFixture() {
+  auto f = std::make_unique<ApplyFixture>();
+  const core::Blend b18{{1, 0.7}, {8, 0.3}}, b27{{27, 1.0}}, b1{{1, 1.0}};
+  const std::vector<core::Blend> head{b18, b27, b1};
+  auto add = [&](int tag, const core::Model* model, const std::vector<core::Blend>& blends, bool native, bool has_srcv) {
+    f->owned.push_back(std::make_unique<core::Part>());
+    core::Part* p = f->owned.back().get();
+    p->index = tag;
+    p->model = model;
+    p->has_model = true;
+    if (native) p->native = core::NativeDecl{};
+    p->has_srcv = has_srcv;
+    for (size_t k = 0; k < blends.size(); ++k) {
+      const core::Vec3 b{0.01 * tag, 1.6 + 0.001 * double(k), -0.02 * double(k)};
+      if (has_srcv) p->srcv.push_back({b, blends[k]});
+      core::Weights w;
+      w.Put(9, 1.0);
+      p->verts.push_back({{b[0] + 0.3, b[1] - 0.2, b[2] + 0.1}, w});
+    }
+    f->parts.push_back(p);
+  };
+  add(0, &f->suit, head, false, true);
+  add(1, &f->suit, {{{1, 0.9999}, {5, 1e-4}}, b1}, false, true);
+  add(2, &f->suit, {{{1, 0.9998}, {5, 2e-4}}, b1}, false, true);
+  add(3, &f->suit, head, true, true);
+  add(4, &f->other, head, false, true);
+  add(5, &f->suit, {}, false, true);
+  add(6, &f->suit, head, false, false);
+  add(7, &f->suit, {b27, {{27, 0.5}, {27, 0.5}}}, false, true);
+  add(8, &f->suit, {{{8, 1.0}}}, false, true);
+  add(9, &f->suit, {{{5, 1e-5}}, b1}, false, true);
+  add(10, &f->suit, {{{1, 0.5}, {14, 0.5}}}, false, true);
+  return f;
+}
+void TestH2Apply() {
+  Group("h2_apply");
+  const core::Vec3 T = chains::HeadTranslation({chain_pins_7b::kApplyLo2, chain_pins_7b::kApplyHi2},
+                                               {chain_pins_7b::kApplyLo4, chain_pins_7b::kApplyHi4});
+  CKF(HexV(T) == HexV(chain_pins_7b::kApplyT), "T (%s), E (%s)", HexV(T).c_str(), HexV(chain_pins_7b::kApplyT).c_str());
+  auto f = MakeApplyFixture();
+  chains::ApplyHeadFit(f->parts, f->suit, chain_pins_7b::kApplyT);
+  std::string st;
+  for (const core::Part* p : f->parts) {
+    st += "p" + std::to_string(p->index) + " head_T=" + (p->head_T ? HexV(*p->head_T) : std::string("-"));
+    for (const core::Vert& v : p->verts) st += " " + HexV(v.pos);
+    st += "\n";
+  }
+  CKF(st == chain_pins_7b::kApplyState, "parts after H2 equal E's (%zu / %zu chars)", st.size(),
+      std::strlen(chain_pins_7b::kApplyState));
+  if (st != chain_pins_7b::kApplyState) std::printf("   C++ state:\n%s", st.c_str());
+  bool w_kept = true;
+  for (const core::Part* p : f->parts)
+    for (const core::Vert& v : p->verts) w_kept = w_kept && v.w4.items().size() == 1 && v.w4.items()[0].first == 9;
+  CKF(w_kept, "the weights stay (only positions move)");
+}
+
+// ear_wobble_sphere (--chain-head-on-neck, the Kasumi COS. 9 ears): chain_pins_7b.py's head_ok world, the 7a fixture with
+// both records on bone 1, the chain part in the skinned neck object 1 (chan2id[0x9101] = 1, no 0x9001) weighted {1: 1.0},
+// H2's head_T on it, and a one-entry shape list (a bone-0 sphere of radius 0.001). Prep keeps the part in the neck object
+// and anchors at piv0 + head_T; Build writes per-decl D words ((k << 24) | vi * the neck decl's stride, k = the part's
+// slot 1, stride 0x24) and the carried sphere with its radius scaled by the map (float32 0x3a85cd7c, NOT 0.001). The
+// section is read back with chains::ReadDoa4Chains. With head_on_neck off, Prep refuses: chan2id has no 0x9001.
+struct EarFixture {
+  std::vector<std::unique_ptr<core::Part>> parts;
+  core::Model suit, body;
+  core::Maps maps;
+  core::PyDict<int64_t, int64_t> chan2id;
+  core::PyDict<int64_t, core::Vec3> bind4;
+  std::vector<std::optional<core::Object>> objects;
+  std::vector<tpr::ObjGeo> geos;
+};
+static std::unique_ptr<EarFixture> MakeEarFixture(bool head_t) {
+  auto f = std::make_unique<EarFixture>();
+  f->suit.name = "synth_suit";
+  f->suit.cat = std::make_shared<const core::Bytes>(FromHex(chain_pins_7b::kEarCatHex));
+  f->suit.joint.Set(5, {0.0625, 0.875, -0.125});
+  f->suit.geo.resize(6);
+  f->suit.geo[5].decls.push_back(StrideDecl(0x20));
+  f->body.name = "synth_body";
+  f->body.joint.Set(0, {0.0, 0.9375, 0.0});
+  f->body.joint.Set(1, {0.0, 1.5, 0.0});
+  f->body.joint.Set(2, {0.0, 1.25, 0.0});
+  f->maps.maps.Set(0, Seg({0.0, 0.9375, 0.0}, {0.001, 0.95, 0.002}, 1, 1.0625));
+  f->maps.maps.Set(2, Seg({0.0, 1.25, 0.0}, {0.0, 1.3, -0.004}, 0, 0.96875));
+  f->chan2id.Set(0x9000, 0);
+  f->chan2id.Set(0x9002, 2);
+  f->chan2id.Set(0x9101, 1);
+  f->bind4.Set(0, {0.0, 0.94, 0.003});
+  f->bind4.Set(1, {0.0, 1.0, 0.0});
+  f->bind4.Set(2, {0.0, 1.31, -0.002});
+  const std::vector<core::Vec3> s{{0.0625, 0.8125, -0.1875}, {0.0625, 0.75, -0.25}, {0.0625, 0.75, -0.249755859375},
+                                  {0.0, 0.6875, -0.1875}};
+  const std::vector<core::Vec3> q2{{0.0628, 0.8125, -0.1875}, {0.0625, 0.8132, -0.1875}, {0.5, 0.5, 0.5}};
+  const std::vector<core::Vec3> q1{{0.0, 0.6875, -0.187255859375}, {0.3, 0.3, 0.3}};
+  auto part = [&](int tag) {
+    f->parts.push_back(std::make_unique<core::Part>());
+    f->parts.back()->index = tag;
+    return f->parts.back().get();
+  };
+  auto w = [](int64_t b) {
+    core::Weights x;
+    x.Put(b, 1.0);
+    return x;
+  };
+  core::Part* Q2 = part(0);
+  for (const auto& v : q2) {
+    Q2->srcv.push_back({v, {}});
+    Q2->verts.push_back({{v[0] + 0.01, v[1], v[2]}, w(0)});
+  }
+  Q2->has_srcv = true;
+  core::Part* Q1 = part(1);
+  for (const auto& v : q1) {
+    Q1->srcv.push_back({v, {}});
+    Q1->verts.push_back({{v[0], v[1] + 0.01, v[2]}, w(1)});
+  }
+  Q1->has_srcv = true;
+  Q1->h4 = std::vector<std::array<double, 4>>(2, {1.0, 0.0, 0.0, 0.0});
+  Q1->owner = 1;
+  core::Part* P = part(2);
+  P->has_model = true;
+  P->model = &f->suit;
+  P->obj_id = 5;
+  P->decl_index = 0;
+  P->owner = 1;
+  core::Weights aw;
+  aw.Put(0, 0.75);
+  aw.Put(2, 0.25);
+  P->attach = core::AttachInfo{{{0, 0.75}, {2, 0.25}}, aw, 1, {0.0, -0.015625, 0.0078125}};
+  for (const auto& v : s) {
+    P->srcv.push_back({v, {{1, 1.0}}});
+    P->verts.push_back({{v[0] + 0.002, v[1] + 0.001, v[2]}, w(1)});
+  }
+  P->has_srcv = true;
+  P->h4 = std::vector<std::array<double, 4>>(4, {1.0, 0.0, 0.0, 0.0});
+  if (head_t) P->head_T = chain_pins_7b::kEarHeadT;
+  f->objects.push_back(core::Object{{Q2}, {}});
+  f->objects.push_back(core::Object{{Q1, P}, {0, 2}});
+  f->objects.push_back(std::nullopt);
+  f->geos.resize(3);
+  f->geos[0].decls = {StrideDecl(0x14)};
+  f->geos[1].decls = {StrideDecl(0x30), StrideDecl(0x24)};
+  return f;
+}
+static std::string EarState(const EarFixture& e) {
+  ChainFixture tmp;  // ChainState reads only objects
+  tmp.objects = e.objects;
+  return ChainState(tmp);
+}
+void TestEarWobbleSphere() {
+  Group("ear_wobble_sphere");
+  auto f = MakeEarFixture(true);
+  std::optional<chains::Plan> plan;
+  std::string what;
+  try {
+    plan = chains::Prep(f->suit, f->objects, "", f->maps, f->chan2id, f->body, true);
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  CKF(what.empty() && plan && plan->size() == 2, "Prep: %zu chains (want 2) %s", plan ? plan->size() : 0, what.c_str());
+  bool on_neck = plan && plan->size() == 2;
+  for (size_t i = 0; on_neck && i < plan->size(); ++i) on_neck = (*plan)[i].oid == 1 && (*plan)[i].c.head_ok;
+  CKF(on_neck, "both chains stay on the skinned neck object 1 (head_ok)");
+  const std::string st = EarState(*f);
+  CKF(st == chain_pins_7b::kEarState, "the parts after Prep equal E's state (anchor = piv0 + head_T; %zu / %zu chars)",
+      st.size(), std::strlen(chain_pins_7b::kEarState));
+  if (st != chain_pins_7b::kEarState) std::printf("   C++ state:\n%s", st.c_str());
+  if (!plan || plan->size() != 2) return;
+  std::vector<uint8_t> sec;
+  what.clear();
+  try {
+    sec = chains::Build(*plan, f->objects, f->geos, f->bind4, f->chan2id, f->body, f->maps, false);
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  const std::vector<uint8_t> want = FromHex(chain_pins_7b::kEarSecHex);
+  CKF(what.empty() && sec == want, "section equals E's build: %zu / %zu bytes, first difference at 0x%zx %s", sec.size(),
+      want.size(), FirstDiff(sec, want), what.c_str());
+  std::vector<chains::ChainRecord> recs;
+  what.clear();
+  try {
+    recs = chains::ReadDoa4Chains(sec);
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  CKF(what.empty() && recs.size() == 2, "ReadDoa4Chains: %zu records %s", recs.size(), what.c_str());
+  // the read-back values, as chain_pins_7b.py printed them from E's section
+  static const std::vector<uint32_t> kD[2] = {{0x1000001, 0x1000024, 0x1000048, 0x100006c}, {0x1000024, 0x100006c}};
+  for (size_t i = 0; i < recs.size() && i < 2; ++i) {
+    const chains::ChainRecord& r = recs[i];
+    const bool sphere = r.shapes.size() == 1 && r.shapes[0].size() == 0x1C && r.shapes[0][0] == 0 && r.shapes[0][1] == 3;
+    const uint32_t rad = sphere ? BeU32(r.shapes[0], 16) : 0;
+    CKF(r.bone == 1 && r.target == 0xFFFE0001u, "record %zu: bone %d, target 0x%08x (want 1, 0xfffe0001)", i, r.bone, r.target);
+    CKF(sphere && rad == chain_pins_7b::kEarRadiusBits && rad != std::bit_cast<uint32_t>(0.001f),
+        "record %zu: one bone-0 sphere, radius bits 0x%08x (E 0x%08x; the source's 0.001 is 0x%08x)", i, rad,
+        chain_pins_7b::kEarRadiusBits, std::bit_cast<uint32_t>(0.001f));
+    CKF(r.words == kD[i], "record %zu: D words (%zu) equal E's: decl index 1, offsets vi * 0x24, bit 0 on the seam duplicate",
+        i, r.words.size());
+  }
+  // --chain-head-on-neck off: the part would move to chan2id[0x9001], which the neck world lacks (Python: KeyError 36865)
+  auto g = MakeEarFixture(true);
+  what.clear();
+  try {
+    chains::Prep(g->suit, g->objects, "", g->maps, g->chan2id, g->body, false);
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  CKF(Has(what, "KeyError: 36865"), "head_on_neck off: '%s' (want KeyError: 36865, E's refusal)", what.c_str());
+}
+
+// ---- X040 Task 8: rule H3 (hair::, a port of hair_port.py) on synthetic inputs (audit task-8-s5-audit.md items 6, 10, 13).
+// Every pin below comes from interpreter E (numpy 1.26.3 under E, -I -B): generator np_runs/x040/task8/gen_hair_pins.py,
+// which runs a COPY of the frozen snapshot's hair_port.py on the same synthetic bytes and maps (no byte of a game file),
+// and asserts there that each pin's likeliest wrong variant gives other bytes (argmax last index on the tie cases, _jac
+// with e = 0.02 and e = 0.001, prefix vleAB, node_of 4 <-> 8). The synthetic maps are written out in both languages with
+// the same operation order (left to right), so this file computes them without contraction:
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+namespace hair_pins {
+// numpy 1.26.3 under E (Python 3.12.1), gen_hair_pins.py; hair_port.py copied from the frozen snapshot
+// node_of from convert.py ROLE (Python dict order): {0: 0, 8: 18, 4: 11, 14: 37, 10: 30}
+static const std::vector<std::pair<int64_t, int64_t>> kNodeOf = {{0, 0}, {4, 11}, {8, 18}, {10, 30}, {14, 37}};
+struct MapPin { const char* name; int map; double o2[3], o4[3]; const char* rec; const char* want; };
+// map 0 = linear (1, 2, 3) * p + (0.1, -0.2, 0.3); map 1 = cubic p * p * p + (0.1, 0.2, 0.3)
+// tie2: |B - A| = [0.125, 0.125, 0.0625], argmax first 0; last-index variant differs: True
+// tie3: |B - A| = [0.125, 0.125, 0.125], argmax first 0; last-index variant differs: True
+// notie: |B - A| = [0.0625, 0.25, 0.125], argmax first 1; last-index variant differs: False
+// jac_sphere: e = 0.02 and e = 0.001 variants differ: True
+// jac_capsule: e = 0.02 and e = 0.001 variants differ: True
+// jac_ellipsoid: e = 0.02 and e = 0.001 variants differ: True
+// jac_sphere radius order: rad*mean 3d0e703b, mean(rad*n) 3d0e703b
+static const MapPin kMapPins[] = {
+    {"tie2", 0, {0.0, 0.0, 0.0}, {0.5, 0.25, -0.125}, "00000001000000005a5a5a5a00000050a0000000000000003333333344444444000102030405060708090a0b0c0d0e0f3e8000003f0000003f800000000000003e0000003e0000003d8000003c23d70a", "00000001000000005a5a5a5a00000050a0000000000000003333333344444444000102030405060708090a0b0c0d0e0fbe19999a3f0ccccd405b3333000000003e0000003e8000003e4000003ccccccd"},
+    {"tie3", 0, {0.0, 0.0, 0.0}, {0.5, 0.25, -0.125}, "00000001000000005a5a5a5a00000050a00000010000000033333333444444440708090a0b0c0d0e0f101112131415163e8000003f0000003f800000000000003e0000003e0000003e0000003c23d70a", "00000001000000005a5a5a5a00000050a00000010000000033333333444444440708090a0b0c0d0e0f10111213141516be19999a3f0ccccd405b3333000000003e0000003e8000003ec000003ccccccd"},
+    {"notie", 0, {0.0, 0.0, 0.0}, {0.5, 0.25, -0.125}, "00000001000000005a5a5a5a00000050a00000020000000033333333444444440e0f101112131415161718191a1b1c1d3e8000003f0000003f800000000000003d8000003e8000003e0000003c23d70a", "00000001000000005a5a5a5a00000050a00000020000000033333333444444440e0f101112131415161718191a1b1c1dbe19999a3f0ccccd405b3333000000003d8000003f0000003ec000003ca3d70a"},
+    {"jac_sphere", 1, {0.01, -0.02, 0.03}, {0.002, 0.004, -0.006}, "00000002000000005a5a5a5a00000050a000000a000000003333333344444444464748494a4b4c4d4e4f5051525354553e99999a3f333333becccccd3d4ccccd00000000000000000000000000000000", "00000002000000005a5a5a5a00000050a000000a000000003333333344444444464748494a4b4c4d4e4f5051525354553e02dba53f02abac3e82bcd73d0e703b00000000000000000000000000000000"},
+    {"jac_capsule", 1, {0.01, -0.02, 0.03}, {0.002, 0.004, -0.006}, "00000001000000005a5a5a5a00000050a000000b0000000033333333444444444d4e4f505152535455565758595a5b5c3e4ccccd3f666666be99999a000000003d4ccccd3e99999abca3d70a3d23d70a", "00000001000000005a5a5a5a00000050a000000b0000000033333333444444444d4e4f505152535455565758595a5b5c3ddbaba83f60a2003e929824000000003c083ba43f7628ccbb9a34cb3c036c9c"},
+    {"jac_ellipsoid", 1, {0.01, -0.02, 0.03}, {0.002, 0.004, -0.006}, "00000004000000005a5a5a5a00000050a000000c0000000033333333444444445455565758595a5b5c5d5e5f60616263be8000003f19999a3eb33333000000003cf5c28f3d4ccccd3d8f5c2900000000", "00000004000000005a5a5a5a00000050a000000c0000000033333333444444445455565758595a5b5c5d5e5f606162633dac64773ec83fd63eb8c437000000003ba9f7b53d4eb4653cf878b700000000"},
+};
+static const char* const kMapNonSolid = "00000008000000005a5a5a5a00000050a000000d0000000033333333444444445b5c5d5e5f606162636465666768696a0000000000000000000000000000000000000000000000000000000000000000";  // type 8: _map_record returns None
+struct LinkPin { const char* name; std::vector<std::pair<const char*, int>> recs; bool fgl; const char* want; };
+static const LinkPin kLinkPins[] = {
+    {"a_no_doax2_arm", {{"00000008000000005a5a5a5a00000050a00000140000000133333333444444448c8d8e8f909192939495969798999a9b0000000000000000000000000000000000000000000000000000000000000000", 0}, {"00000002000000005a5a5a5a00000050a0000015000000003333333344444444939495969798999a9b9c9d9e9fa0a1a20000000000000000000000000000000000000000000000000000000000000000", 1}, {"00000002000000045a5a5a5a00000050a0000018000000003333333344444444a8a9aaabacadaeafb0b1b2b3b4b5b6b70000000000000000000000000000000000000000000000000000000000000000", 3}}, false, "00000008000000000000005000000050a00000140000000100000000000000008c8d8e8f909192939495969798999a9b00000000000000000000000000000000000000000000000000000000000000000000000200000000000000a000000050a0000015000000003333333300000001939495969798999a9b9c9d9e9fa0a1a2000000000000000000000000000000000000000000000000000000000000000000000002000000040000000000000050a0000018000000003333333300000002a8a9aaabacadaeafb0b1b2b3b4b5b6b70000000000000000000000000000000000000000000000000000000000000000"},
+    {"b_bound_arms", {{"00000008000000005a5a5a5a00000050a00000140000000133333333444444448c8d8e8f909192939495969798999a9b0000000000000000000000000000000000000000000000000000000000000000", 0}, {"00000002000000005a5a5a5a00000050a0000015000000003333333344444444939495969798999a9b9c9d9e9fa0a1a20000000000000000000000000000000000000000000000000000000000000000", 1}, {"00000002000000005a5a5a5a00000050a00000160000000133333333444444449a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a90000000000000000000000000000000000000000000000000000000000000000", 1}, {"00000002000000045a5a5a5a00000050a0000018000000003333333344444444a8a9aaabacadaeafb0b1b2b3b4b5b6b70000000000000000000000000000000000000000000000000000000000000000", 3}, {"00000001000000085a5a5a5a00000050a0000019000000003333333344444444afb0b1b2b3b4b5b6b7b8b9babbbcbdbe0000000000000000000000000000000000000000000000000000000000000000", 3}, {"00000002000000085a5a5a5a00000050a000001a000000013333333344444444b6b7b8b9babbbcbdbebfc0c1c2c3c4c50000000000000000000000000000000000000000000000000000000000000000", 3}, {"000000010000000a5a5a5a5a00000050a000001c000000003333333344444444c4c5c6c7c8c9cacbcccdcecfd0d1d2d30000000000000000000000000000000000000000000000000000000000000000", 3}, {"000000040000000e5a5a5a5a00000050a000001b000000013333333344444444bdbebfc0c1c2c3c4c5c6c7c8c9cacbcc0000000000000000000000000000000000000000000000000000000000000000", 3}}, true, "00000008000000000000005000000050a000001400000001000000f0000000008c8d8e8f909192939495969798999a9b00000000000000000000000000000000000000000000000000000000000000000000000200000000000000a000000050a0000015000000003333333300000001939495969798999a9b9c9d9e9fa0a1a200000000000000000000000000000000000000000000000000000000000000000000000200000000000000f000000050a00000160000000100000190000000029a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9000000000000000000000000000000000000000000000000000000000000000000000002000000040000014000000050a0000018000000003333333300000003a8a9aaabacadaeafb0b1b2b3b4b5b6b7000000000000000000000000000000000000000000000000000000000000000000000001000000080000019000000050a0000019000000003333333300000004afb0b1b2b3b4b5b6b7b8b9babbbcbdbe00000000000000000000000000000000000000000000000000000000000000000000000200000008000001e000000050a000001a000000010000023000000005b6b7b8b9babbbcbdbebfc0c1c2c3c4c50000000000000000000000000000000000000000000000000000000000000000000000010000000a0000023000000050a000001c000000003333333300000006c4c5c6c7c8c9cacbcccdcecfd0d1d2d30000000000000000000000000000000000000000000000000000000000000000000000040000000e0000000000000050a000001b000000010000000000000007bdbebfc0c1c2c3c4c5c6c7c8c9cacbcc0000000000000000000000000000000000000000000000000000000000000000"},
+    {"c_no_arm", {{"00000008000000005a5a5a5a00000050a00000140000000133333333444444448c8d8e8f909192939495969798999a9b0000000000000000000000000000000000000000000000000000000000000000", 0}, {"00000002000000005a5a5a5a00000050a0000015000000003333333344444444939495969798999a9b9c9d9e9fa0a1a20000000000000000000000000000000000000000000000000000000000000000", 1}, {"00000008000000005a5a5a5a00000050a0000017000000003333333344444444a1a2a3a4a5a6a7a8a9aaabacadaeafb00000000000000000000000000000000000000000000000000000000000000000", 2}}, true, "00000008000000000000005000000050a00000140000000100000000000000008c8d8e8f909192939495969798999a9b00000000000000000000000000000000000000000000000000000000000000000000000200000000000000a000000050a0000015000000003333333300000001939495969798999a9b9c9d9e9fa0a1a2000000000000000000000000000000000000000000000000000000000000000000000008000000000000000000000050a0000017000000003333333300000002a1a2a3a4a5a6a7a8a9aaabacadaeafb00000000000000000000000000000000000000000000000000000000000000000"},
+};
+static const char* const kLinkBadSize = "00000002000000005a5a5a5a00000060a0000015000000003333333344444444939495969798999a9b9c9d9e9fa0a1a20000000000000000000000000000000000000000000000000000000000000000";  // AssertionError: ('hair port: record size field', 96, 80)
+static const char* const kLinkBadSizeText = "AssertionError: ('hair port: record size field', 96, 80)";
+static const char* const kClothCat = "0000000000000000000000000000000000000000000002f0000000000000000000000000000000000000000000000000000000000000000000000000000000004d554c54495f434c4f54480000000000000000000000000000000003000000200000003000000120000001c00000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416c6f6e675f6c000000000000000001000000000000005000000050a000001e000000003333333344444444d2d3d4d5d6d7d8d9dadbdcdddedfe0e13dcccccd3e4ccccd3e99999a000000000000000000000000000000000000000000000002000000040000000000000050a000001f000000003333333344444444d9dadbdcdddedfe0e1e2e3e4e5e6e7e8000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c654141647570000000000000000000000002000000000000000000000050a0000020000000003333333344444444e0e1e2e3e4e5e6e7e8e9eaebecedeeef000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c654141647570000000000000000000000004000000000000005000000050a0000021000000003333333344444444e7e8e9eaebecedeeeff0f1f2f3f4f5f6000000000000000000000000000000000000000000000000000000000000000000000002000000080000000000000050a0000022000000013333333344444444eeeff0f1f2f3f4f5f6f7f8f9fafbfcfd00000000000000000000000000000000000000000000000000000000000000004d554c54495f434c4f54480000000000000000000000000000000001000000200000003000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416f7468657200000000000000000002000000000000000000000050a0000023000000003333333344444444f5f6f7f8f9fafbfcfdfeff00010203040000000000000000000000000000000000000000000000000000000000000000";
+static const std::vector<std::pair<const char*, std::vector<const char*>>> kClothWant = {
+    {"vleAAdup", {"00000004000000000000005000000050a0000021000000003333333344444444e7e8e9eaebecedeeeff0f1f2f3f4f5f60000000000000000000000000000000000000000000000000000000000000000", "00000002000000080000000000000050a0000022000000013333333344444444eeeff0f1f2f3f4f5f6f7f8f9fafbfcfd0000000000000000000000000000000000000000000000000000000000000000"}},
+    {"vleAAlong_l", {"00000001000000000000005000000050a000001e000000003333333344444444d2d3d4d5d6d7d8d9dadbdcdddedfe0e13dcccccd3e4ccccd3e99999a0000000000000000000000000000000000000000", "00000002000000040000000000000050a000001f000000003333333344444444d9dadbdcdddedfe0e1e2e3e4e5e6e7e80000000000000000000000000000000000000000000000000000000000000000"}},
+};
+static const char* const kNoMcText = "AssertionError: hair port: the DOAX2 head has no MULTI_CLOTH";
+// hair_rebuild_synth: the rebuilt spare differs from the input, prefix vleAB returns the input, node_of 4<->8 differs
+// maps[did](p) = p * p * p + (0.1, 0.2, 0.3) + 0.001 * did; body.joint[did] = (0.01, 0.02, -0.005) * did; o4_of(bone) = (0.003, -0.002, 0.001) * bone
+static const char* const kSynSpare = "53504152455f4348554e4b00000000000000000000000000000000000000000200000040000000000000000000000000000000000000000000000000000000000000005000000310000000000000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb20000023000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6c6f6e675f6c000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a000002800000001333333334444444418191a1b1c1d1e1f2021222324252627000000003dcccccd3e4ccccd00000000000000000000000000000000000000000000000200000000000000a000000050a00000290000000033333333444444441f202122232425262728292a2b2c2d2e3c23d70a3df5c28f3cf5c28f3d75c28f000000000000000000000000000000000000000800000000000000f000000050a000002a000000003333333344444444262728292a2b2c2d2e2f303132333435000000003f800000000000003f0000000000000000000000000000000000000000000002000000000000014000000050a000002b0000000133333333444444442d2e2f303132333435363738393a3b3c0000000000000000000000003dcccccd0000000000000000000000000000000000000001000000040000019000000050a000002c0000000033333333444444443435363738393a3b3c3d3e3f404142433ca3d70a0000000000000000000000003dcccccd00000000000000003cf5c28f0000000200000001000001e000000050a000002d0000000033333333444444443b3c3d3e3f404142434445464748494a000000003d4ccccd000000003da3d70a0000000000000000000000000000000000000004000000000000000000000050a000002e00000000333333334444444442434445464748494a4b4c4d4e4f5051000000003dcccccdbca3d70a000000003d23d70a3d4ccccd3d75c28f0000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb2000000f000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6d69645f6c00000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a00000320000000133333333444444445e5f606162636465666768696a6b6c6d00000000000000000000000000000000000000000000000000000000000000000000000200000000000000a000000050a000003300000000333333334444444465666768696a6b6c6d6e6f7071727374000000003e4ccccd000000003d4ccccd0000000000000000000000000000000000000001000000080000000000000050a00000340000000033333333444444446c6d6e6f707172737475767778797a7b0000000000000000000000000000000000000000000000000000000000000000";
+static const char* const kSynX2 = "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004d554c54495f434c4f544800000000000000000000000000000000020000002000000030000000d0000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416f7468657200000000000000000002000000000000000000000050a0000046000000003333333344444444eaebecedeeeff0f1f2f3f4f5f6f7f8f9000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416c6f6e675f6c000000000000000001000000000000005000000050a000003c000000003333333344444444a4a5a6a7a8a9aaabacadaeafb0b1b2b33cf5c28f3e19999abd4ccccd00000000000000003df5c28f3c23d70a3d3851ec0000000200000000000000a000000050a000003d000000013333333344444444abacadaeafb0b1b2b3b4b5b6b7b8b9ba000000003dcccccd000000003e4ccccd000000000000000000000000000000000000000400000000000000f000000050a000003e000000003333333344444444b2b3b4b5b6b7b8b9babbbcbdbebfc0c1bd23d70a3e4ccccd3d75c28f000000003d4ccccd3cf5c28f3d8f5c290000000000000008000000000000014000000050a000003f000000003333333344444444b9babbbcbdbebfc0c1c2c3c4c5c6c7c8000000000000000000000000000000000000000000000000000000000000000000000002000000080000019000000050a0000040000000013333333344444444c0c1c2c3c4c5c6c7c8c9cacbcccdcecf3df5c28f000000003c23d70a3d8f5c2900000000000000000000000000000000000000010000000e000001e000000050a0000041000000003333333344444444c7c8c9cacbcccdcecfd0d1d2d3d4d5d6bdcccccd3ca3d70a0000000000000000be19999a3c23d70a000000003d0f5c2900000004000000040000023000000050a0000042000000013333333344444444cecfd0d1d2d3d4d5d6d7d8d9dadbdcdd3db851ecbc23d70a3ca3d70a000000003d75c28f3d23d70a3d4ccccd0000000000000002000000010000028000000050a0000043000000003333333344444444d5d6d7d8d9dadbdcdddedfe0e1e2e3e4000000003e99999a000000003dcccccd00000000000000000000000000000000000000020000000a0000000000000050a0000044000000003333333344444444dcdddedfe0e1e2e3e4e5e6e7e8e9eaebbde147ae3c23d70a000000003ccccccd00000000000000000000000000000000";
+static const char* const kSynWant = "53504152455f4348554e4b00000000000000000000000000000000000000000200000040000000000000000000000000000000000000000000000000000000000000005000000450000000000000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb20000037000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6c6f6e675f6c000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a000002800000001000001e00000000018191a1b1c1d1e1f2021222324252627000000003dcccccd3e4ccccd00000000000000000000000000000000000000000000000100000000000000a000000050a000003c000000003333333300000001a4a5a6a7a8a9aaabacadaeafb0b1b2b33dccdaf53e5041893e99893700000000000000003c85985b387fda413953bf300000000400000000000000f000000050a000003e000000003333333300000002b2b3b4b5b6b7b8b9babbbcbdbebfc0c13dccab3f3e54fdf43e99b5e900000000398073583b6c204f3a4804100000000000000002000000000000014000000050a00000290000000033333333000000031f202122232425262728292a2b2c2d2e3c23d70a3df5c28f3cf5c28f3d75c28f0000000000000000000000000000000000000004000000000000019000000050a000002e00000000333333330000000442434445464748494a4b4c4d4e4f5051000000003dcccccdbca3d70a000000003d23d70a3d4ccccd3d75c28f000000000000000800000000000001e000000050a000002a000000003333333300000005262728292a2b2c2d2e2f303132333435000000003f800000000000003f0000000000000000000000000000000000000000000001000000040000023000000050a000002c0000000033333333000000063435363738393a3b3c3d3e3f404142433ca3d70a0000000000000000000000003dcccccd00000000000000003cf5c28f00000002000000080000028000000050a000004000000001000002d000000007c0c1c2c3c4c5c6c7c8c9cacbcccdcecf3df7ced93e8fb2253e9e75363c81a7a000000000000000000000000000000000000000010000000e000002d000000050a0000041000000003333333300000008c7c8c9cacbcccdcecfd0d1d2d3d4d5d63deadeec3f3437c53ea2225b00000000bc93165d3c8fd3b2000000003d05388b00000004000000040000032000000050a0000042000000010000000000000009cecfd0d1d2d3d4d5d6d7d8d9dadbdcdd3ddb22d13e69bd403e9d297c000000003bec204f3bad8a113945eb3200000000000000020000000a0000000000000050a000004400000000333333330000000adcdddedfe0e1e2e3e4e5e6e7e8e9eaeb3ddad8e43ef436db3ea21cac3c3074a80000000000000000000000000000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb2000000f000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6d69645f6c00000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a00000320000000133333333444444445e5f606162636465666768696a6b6c6d00000000000000000000000000000000000000000000000000000000000000000000000200000000000000a000000050a000003300000000333333334444444465666768696a6b6c6d6e6f7071727374000000003e4ccccd000000003d4ccccd0000000000000000000000000000000000000001000000080000000000000050a00000340000000033333333444444446c6d6e6f707172737475767778797a7b0000000000000000000000000000000000000000000000000000000000000000";
+struct RefusalPin { const char* name; const char* spare; const char* x2; const char* text; };
+static const RefusalPin kRefusalPins[] = {
+    {"magic", "53504152455f4348554e5800000000000000000000000000000000000000000200000040000000000000000000000000000000000000000000000000000000000000005000000310000000000000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb20000023000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6c6f6e675f6c000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a000002800000001333333334444444418191a1b1c1d1e1f2021222324252627000000003dcccccd3e4ccccd00000000000000000000000000000000000000000000000200000000000000a000000050a00000290000000033333333444444441f202122232425262728292a2b2c2d2e3c23d70a3df5c28f3cf5c28f3d75c28f000000000000000000000000000000000000000800000000000000f000000050a000002a000000003333333344444444262728292a2b2c2d2e2f303132333435000000003f800000000000003f0000000000000000000000000000000000000000000002000000000000014000000050a000002b0000000133333333444444442d2e2f303132333435363738393a3b3c0000000000000000000000003dcccccd0000000000000000000000000000000000000001000000040000019000000050a000002c0000000033333333444444443435363738393a3b3c3d3e3f404142433ca3d70a0000000000000000000000003dcccccd00000000000000003cf5c28f0000000200000001000001e000000050a000002d0000000033333333444444443b3c3d3e3f404142434445464748494a000000003d4ccccd000000003da3d70a0000000000000000000000000000000000000004000000000000000000000050a000002e00000000333333334444444442434445464748494a4b4c4d4e4f5051000000003dcccccdbca3d70a000000003d23d70a3d4ccccd3d75c28f0000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb2000000f000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6d69645f6c00000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a00000320000000133333333444444445e5f606162636465666768696a6b6c6d00000000000000000000000000000000000000000000000000000000000000000000000200000000000000a000000050a000003300000000333333334444444465666768696a6b6c6d6e6f7071727374000000003e4ccccd000000003d4ccccd0000000000000000000000000000000000000001000000080000000000000050a00000340000000033333333444444446c6d6e6f707172737475767778797a7b0000000000000000000000000000000000000000000000000000000000000000", "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004d554c54495f434c4f544800000000000000000000000000000000020000002000000030000000d0000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416f7468657200000000000000000002000000000000000000000050a0000046000000003333333344444444eaebecedeeeff0f1f2f3f4f5f6f7f8f9000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416c6f6e675f6c000000000000000001000000000000005000000050a000003c000000003333333344444444a4a5a6a7a8a9aaabacadaeafb0b1b2b33cf5c28f3e19999abd4ccccd00000000000000003df5c28f3c23d70a3d3851ec0000000200000000000000a000000050a000003d000000013333333344444444abacadaeafb0b1b2b3b4b5b6b7b8b9ba000000003dcccccd000000003e4ccccd000000000000000000000000000000000000000400000000000000f000000050a000003e000000003333333344444444b2b3b4b5b6b7b8b9babbbcbdbebfc0c1bd23d70a3e4ccccd3d75c28f000000003d4ccccd3cf5c28f3d8f5c290000000000000008000000000000014000000050a000003f000000003333333344444444b9babbbcbdbebfc0c1c2c3c4c5c6c7c8000000000000000000000000000000000000000000000000000000000000000000000002000000080000019000000050a0000040000000013333333344444444c0c1c2c3c4c5c6c7c8c9cacbcccdcecf3df5c28f000000003c23d70a3d8f5c2900000000000000000000000000000000000000010000000e000001e000000050a0000041000000003333333344444444c7c8c9cacbcccdcecfd0d1d2d3d4d5d6bdcccccd3ca3d70a0000000000000000be19999a3c23d70a000000003d0f5c2900000004000000040000023000000050a0000042000000013333333344444444cecfd0d1d2d3d4d5d6d7d8d9dadbdcdd3db851ecbc23d70a3ca3d70a000000003d75c28f3d23d70a3d4ccccd0000000000000002000000010000028000000050a0000043000000003333333344444444d5d6d7d8d9dadbdcdddedfe0e1e2e3e4000000003e99999a000000003dcccccd00000000000000000000000000000000000000020000000a0000000000000050a0000044000000003333333344444444dcdddedfe0e1e2e3e4e5e6e7e8e9eaebbde147ae3c23d70a000000003ccccccd00000000000000000000000000000000", "AssertionError"},
+    {"no_multi_cloth", "53504152455f4348554e4b00000000000000000000000000000000000000000200000040000000000000000000000000000000000000000000000000000000000000005000000310000000000000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb20000023000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6c6f6e675f6c000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a000002800000001333333334444444418191a1b1c1d1e1f2021222324252627000000003dcccccd3e4ccccd00000000000000000000000000000000000000000000000200000000000000a000000050a00000290000000033333333444444441f202122232425262728292a2b2c2d2e3c23d70a3df5c28f3cf5c28f3d75c28f000000000000000000000000000000000000000800000000000000f000000050a000002a000000003333333344444444262728292a2b2c2d2e2f303132333435000000003f800000000000003f0000000000000000000000000000000000000000000002000000000000014000000050a000002b0000000133333333444444442d2e2f303132333435363738393a3b3c0000000000000000000000003dcccccd0000000000000000000000000000000000000001000000040000019000000050a000002c0000000033333333444444443435363738393a3b3c3d3e3f404142433ca3d70a0000000000000000000000003dcccccd00000000000000003cf5c28f0000000200000001000001e000000050a000002d0000000033333333444444443b3c3d3e3f404142434445464748494a000000003d4ccccd000000003da3d70a0000000000000000000000000000000000000004000000000000000000000050a000002e00000000333333334444444442434445464748494a4b4c4d4e4f5051000000003dcccccdbca3d70a000000003d23d70a3d4ccccd3d75c28f0000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb2000000f000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6d69645f6c00000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a00000320000000133333333444444445e5f606162636465666768696a6b6c6d00000000000000000000000000000000000000000000000000000000000000000000000200000000000000a000000050a000003300000000333333334444444465666768696a6b6c6d6e6f7071727374000000003e4ccccd000000003d4ccccd0000000000000000000000000000000000000001000000080000000000000050a00000340000000033333333444444446c6d6e6f707172737475767778797a7b0000000000000000000000000000000000000000000000000000000000000000", "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004d554c54495f434c4f545800000000000000000000000000000000020000002000000030000000d0000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416f7468657200000000000000000002000000000000000000000050a0000046000000003333333344444444eaebecedeeeff0f1f2f3f4f5f6f7f8f9000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416c6f6e675f6c000000000000000001000000000000005000000050a000003c000000003333333344444444a4a5a6a7a8a9aaabacadaeafb0b1b2b33cf5c28f3e19999abd4ccccd00000000000000003df5c28f3c23d70a3d3851ec0000000200000000000000a000000050a000003d000000013333333344444444abacadaeafb0b1b2b3b4b5b6b7b8b9ba000000003dcccccd000000003e4ccccd000000000000000000000000000000000000000400000000000000f000000050a000003e000000003333333344444444b2b3b4b5b6b7b8b9babbbcbdbebfc0c1bd23d70a3e4ccccd3d75c28f000000003d4ccccd3cf5c28f3d8f5c290000000000000008000000000000014000000050a000003f000000003333333344444444b9babbbcbdbebfc0c1c2c3c4c5c6c7c8000000000000000000000000000000000000000000000000000000000000000000000002000000080000019000000050a0000040000000013333333344444444c0c1c2c3c4c5c6c7c8c9cacbcccdcecf3df5c28f000000003c23d70a3d8f5c2900000000000000000000000000000000000000010000000e000001e000000050a0000041000000003333333344444444c7c8c9cacbcccdcecfd0d1d2d3d4d5d6bdcccccd3ca3d70a0000000000000000be19999a3c23d70a000000003d0f5c2900000004000000040000023000000050a0000042000000013333333344444444cecfd0d1d2d3d4d5d6d7d8d9dadbdcdd3db851ecbc23d70a3ca3d70a000000003d75c28f3d23d70a3d4ccccd0000000000000002000000010000028000000050a0000043000000003333333344444444d5d6d7d8d9dadbdcdddedfe0e1e2e3e4000000003e99999a000000003dcccccd00000000000000000000000000000000000000020000000a0000000000000050a0000044000000003333333344444444dcdddedfe0e1e2e3e4e5e6e7e8e9eaebbde147ae3c23d70a000000003ccccccd00000000000000000000000000000000", "AssertionError: hair port: the DOAX2 head has no MULTI_CLOTH"},
+    {"chain_does_not_end", "53504152455f4348554e4b00000000000000000000000000000000000000000200000040000000000000000000000000000000000000000000000000000000000000005000000310000000000000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb20000023000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6c6f6e675f6c000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a000002800000001333333334444444418191a1b1c1d1e1f2021222324252627000000003dcccccd3e4ccccd000000000000000000000000000000000000000000000002000000000000005000000050a00000290000000033333333444444441f202122232425262728292a2b2c2d2e3c23d70a3df5c28f3cf5c28f3d75c28f000000000000000000000000000000000000000800000000000000f000000050a000002a000000003333333344444444262728292a2b2c2d2e2f303132333435000000003f800000000000003f0000000000000000000000000000000000000000000002000000000000014000000050a000002b0000000133333333444444442d2e2f303132333435363738393a3b3c0000000000000000000000003dcccccd0000000000000000000000000000000000000001000000040000019000000050a000002c0000000033333333444444443435363738393a3b3c3d3e3f404142433ca3d70a0000000000000000000000003dcccccd00000000000000003cf5c28f0000000200000001000001e000000050a000002d0000000033333333444444443b3c3d3e3f404142434445464748494a000000003d4ccccd000000003da3d70a0000000000000000000000000000000000000004000000000000000000000050a000002e00000000333333334444444442434445464748494a4b4c4d4e4f5051000000003dcccccdbca3d70a000000003d23d70a3d4ccccd3d75c28f0000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb2000000f000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6d69645f6c00000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a00000320000000133333333444444445e5f606162636465666768696a6b6c6d00000000000000000000000000000000000000000000000000000000000000000000000200000000000000a000000050a000003300000000333333334444444465666768696a6b6c6d6e6f7071727374000000003e4ccccd000000003d4ccccd0000000000000000000000000000000000000001000000080000000000000050a00000340000000033333333444444446c6d6e6f707172737475767778797a7b0000000000000000000000000000000000000000000000000000000000000000", "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004d554c54495f434c4f544800000000000000000000000000000000020000002000000030000000d0000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416f7468657200000000000000000002000000000000000000000050a0000046000000003333333344444444eaebecedeeeff0f1f2f3f4f5f6f7f8f9000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416c6f6e675f6c000000000000000001000000000000005000000050a000003c000000003333333344444444a4a5a6a7a8a9aaabacadaeafb0b1b2b33cf5c28f3e19999abd4ccccd00000000000000003df5c28f3c23d70a3d3851ec0000000200000000000000a000000050a000003d000000013333333344444444abacadaeafb0b1b2b3b4b5b6b7b8b9ba000000003dcccccd000000003e4ccccd000000000000000000000000000000000000000400000000000000f000000050a000003e000000003333333344444444b2b3b4b5b6b7b8b9babbbcbdbebfc0c1bd23d70a3e4ccccd3d75c28f000000003d4ccccd3cf5c28f3d8f5c290000000000000008000000000000014000000050a000003f000000003333333344444444b9babbbcbdbebfc0c1c2c3c4c5c6c7c8000000000000000000000000000000000000000000000000000000000000000000000002000000080000019000000050a0000040000000013333333344444444c0c1c2c3c4c5c6c7c8c9cacbcccdcecf3df5c28f000000003c23d70a3d8f5c2900000000000000000000000000000000000000010000000e000001e000000050a0000041000000003333333344444444c7c8c9cacbcccdcecfd0d1d2d3d4d5d6bdcccccd3ca3d70a0000000000000000be19999a3c23d70a000000003d0f5c2900000004000000040000023000000050a0000042000000013333333344444444cecfd0d1d2d3d4d5d6d7d8d9dadbdcdd3db851ecbc23d70a3ca3d70a000000003d75c28f3d23d70a3d4ccccd0000000000000002000000010000028000000050a0000043000000003333333344444444d5d6d7d8d9dadbdcdddedfe0e1e2e3e4000000003e99999a000000003dcccccd00000000000000000000000000000000000000020000000a0000000000000050a0000044000000003333333344444444dcdddedfe0e1e2e3e4e5e6e7e8e9eaebbde147ae3c23d70a000000003ccccccd00000000000000000000000000000000", "AssertionError: hair port: chain does not end"},
+    {"block_header_layout", "53504152455f4348554e4b00000000000000000000000000000000000000000200000040000000000000000000000000000000000000000000000000000000000000005000000310000000000000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb20000023000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6c6f6e675f6c000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a000002800000001333333334444444418191a1b1c1d1e1f2021222324252627000000003dcccccd3e4ccccd00000000000000000000000000000000000000000000000200000000000000a000000050a00000290000000033333333444444441f202122232425262728292a2b2c2d2e3c23d70a3df5c28f3cf5c28f3d75c28f000000000000000000000000000000000000000800000000000000f000000050a000002a000000003333333344444444262728292a2b2c2d2e2f303132333435000000003f800000000000003f0000000000000000000000000000000000000000000002000000000000014000000050a000002b0000000133333333444444442d2e2f303132333435363738393a3b3c0000000000000000000000003dcccccd0000000000000000000000000000000000000001000000040000019000000050a000002c0000000033333333444444443435363738393a3b3c3d3e3f404142433ca3d70a0000000000000000000000003dcccccd00000000000000003cf5c28f0000000200000001000001e000000050a000002d0000000033333333444444443b3c3d3e3f404142434445464748494a000000003d4ccccd000000003da3d70a0000000000000000000000000000000000000004000000000000000000000050a000002e00000000333333334444444442434445464748494a4b4c4d4e4f5051000000003dcccccdbca3d70a000000003d23d70a3d4ccccd3d75c28f0000000003080d12171c21262b30353a3f44494e00000080676c71767b80858a8f94999ea3a8adb2000000f000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6d69645f6c00000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a00000320000000133333333444444445e5f606162636465666768696a6b6c6d00000000000000000000000000000000000000000000000000000000000000000000000200000000000000a000000050a000003300000000333333334444444465666768696a6b6c6d6e6f7071727374000000003e4ccccd000000003d4ccccd0000000000000000000000000000000000000001000000080000000000000050a00000340000000033333333444444446c6d6e6f707172737475767778797a7b0000000000000000000000000000000000000000000000000000000000000000", "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004d554c54495f434c4f544800000000000000000000000000000000020000002000000030000000d0000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416f7468657200000000000000000002000000000000000000000050a0000046000000003333333344444444eaebecedeeeff0f1f2f3f4f5f6f7f8f9000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416c6f6e675f6c000000000000000001000000000000005000000050a000003c000000003333333344444444a4a5a6a7a8a9aaabacadaeafb0b1b2b33cf5c28f3e19999abd4ccccd00000000000000003df5c28f3c23d70a3d3851ec0000000200000000000000a000000050a000003d000000013333333344444444abacadaeafb0b1b2b3b4b5b6b7b8b9ba000000003dcccccd000000003e4ccccd000000000000000000000000000000000000000400000000000000f000000050a000003e000000003333333344444444b2b3b4b5b6b7b8b9babbbcbdbebfc0c1bd23d70a3e4ccccd3d75c28f000000003d4ccccd3cf5c28f3d8f5c290000000000000008000000000000014000000050a000003f000000003333333344444444b9babbbcbdbebfc0c1c2c3c4c5c6c7c8000000000000000000000000000000000000000000000000000000000000000000000002000000080000019000000050a0000040000000013333333344444444c0c1c2c3c4c5c6c7c8c9cacbcccdcecf3df5c28f000000003c23d70a3d8f5c2900000000000000000000000000000000000000010000000e000001e000000050a0000041000000003333333344444444c7c8c9cacbcccdcecfd0d1d2d3d4d5d6bdcccccd3ca3d70a0000000000000000be19999a3c23d70a000000003d0f5c2900000004000000040000023000000050a0000042000000013333333344444444cecfd0d1d2d3d4d5d6d7d8d9dadbdcdd3db851ecbc23d70a3ca3d70a000000003d75c28f3d23d70a3d4ccccd0000000000000002000000010000028000000050a0000043000000003333333344444444d5d6d7d8d9dadbdcdddedfe0e1e2e3e4000000003e99999a000000003dcccccd00000000000000000000000000000000000000020000000a0000000000000050a0000044000000003333333344444444dcdddedfe0e1e2e3e4e5e6e7e8e9eaebbde147ae3c23d70a000000003ccccccd00000000000000000000000000000000", "AssertionError: hair port: block header layout"},
+    {"not_back_to_back", "53504152455f4348554e4b00000000000000000000000000000000000000000200000040000000000000000000000000000000000000000000000000000000000000005000000310000000000000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb20000024000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6c6f6e675f6c000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a000002800000001333333334444444418191a1b1c1d1e1f2021222324252627000000003dcccccd3e4ccccd00000000000000000000000000000000000000000000000200000000000000a000000050a00000290000000033333333444444441f202122232425262728292a2b2c2d2e3c23d70a3df5c28f3cf5c28f3d75c28f000000000000000000000000000000000000000800000000000000f000000050a000002a000000003333333344444444262728292a2b2c2d2e2f303132333435000000003f800000000000003f0000000000000000000000000000000000000000000002000000000000014000000050a000002b0000000133333333444444442d2e2f303132333435363738393a3b3c0000000000000000000000003dcccccd0000000000000000000000000000000000000001000000040000019000000050a000002c0000000033333333444444443435363738393a3b3c3d3e3f404142433ca3d70a0000000000000000000000003dcccccd00000000000000003cf5c28f0000000200000001000001e000000050a000002d0000000033333333444444443b3c3d3e3f404142434445464748494a000000003d4ccccd000000003da3d70a0000000000000000000000000000000000000004000000000000000000000050a000002e00000000333333334444444442434445464748494a4b4c4d4e4f5051000000003dcccccdbca3d70a000000003d23d70a3d4ccccd3d75c28f0000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb2000000f000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6d69645f6c00000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a00000320000000133333333444444445e5f606162636465666768696a6b6c6d00000000000000000000000000000000000000000000000000000000000000000000000200000000000000a000000050a000003300000000333333334444444465666768696a6b6c6d6e6f7071727374000000003e4ccccd000000003d4ccccd0000000000000000000000000000000000000001000000080000000000000050a00000340000000033333333444444446c6d6e6f707172737475767778797a7b0000000000000000000000000000000000000000000000000000000000000000", "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004d554c54495f434c4f544800000000000000000000000000000000020000002000000030000000d0000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416f7468657200000000000000000002000000000000000000000050a0000046000000003333333344444444eaebecedeeeff0f1f2f3f4f5f6f7f8f9000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416c6f6e675f6c000000000000000001000000000000005000000050a000003c000000003333333344444444a4a5a6a7a8a9aaabacadaeafb0b1b2b33cf5c28f3e19999abd4ccccd00000000000000003df5c28f3c23d70a3d3851ec0000000200000000000000a000000050a000003d000000013333333344444444abacadaeafb0b1b2b3b4b5b6b7b8b9ba000000003dcccccd000000003e4ccccd000000000000000000000000000000000000000400000000000000f000000050a000003e000000003333333344444444b2b3b4b5b6b7b8b9babbbcbdbebfc0c1bd23d70a3e4ccccd3d75c28f000000003d4ccccd3cf5c28f3d8f5c290000000000000008000000000000014000000050a000003f000000003333333344444444b9babbbcbdbebfc0c1c2c3c4c5c6c7c8000000000000000000000000000000000000000000000000000000000000000000000002000000080000019000000050a0000040000000013333333344444444c0c1c2c3c4c5c6c7c8c9cacbcccdcecf3df5c28f000000003c23d70a3d8f5c2900000000000000000000000000000000000000010000000e000001e000000050a0000041000000003333333344444444c7c8c9cacbcccdcecfd0d1d2d3d4d5d6bdcccccd3ca3d70a0000000000000000be19999a3c23d70a000000003d0f5c2900000004000000040000023000000050a0000042000000013333333344444444cecfd0d1d2d3d4d5d6d7d8d9dadbdcdd3db851ecbc23d70a3ca3d70a000000003d75c28f3d23d70a3d4ccccd0000000000000002000000010000028000000050a0000043000000003333333344444444d5d6d7d8d9dadbdcdddedfe0e1e2e3e4000000003e99999a000000003dcccccd00000000000000000000000000000000000000020000000a0000000000000050a0000044000000003333333344444444dcdddedfe0e1e2e3e4e5e6e7e8e9eaebbde147ae3c23d70a000000003ccccccd00000000000000000000000000000000", "AssertionError: hair port: blocks are not back to back"},
+    {"head_not_culling", "53504152455f4348554e4b00000000000000000000000000000000000000000200000040000000000000000000000000000000000000000000000000000000000000005000000310000000000000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb20000023000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6c6f6e675f6c000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000001000000000000005000000050a000002800000001333333334444444418191a1b1c1d1e1f2021222324252627000000003dcccccd3e4ccccd00000000000000000000000000000000000000000000000200000000000000a000000050a00000290000000033333333444444441f202122232425262728292a2b2c2d2e3c23d70a3df5c28f3cf5c28f3d75c28f000000000000000000000000000000000000000800000000000000f000000050a000002a000000003333333344444444262728292a2b2c2d2e2f303132333435000000003f800000000000003f0000000000000000000000000000000000000000000002000000000000014000000050a000002b0000000133333333444444442d2e2f303132333435363738393a3b3c0000000000000000000000003dcccccd0000000000000000000000000000000000000001000000040000019000000050a000002c0000000033333333444444443435363738393a3b3c3d3e3f404142433ca3d70a0000000000000000000000003dcccccd00000000000000003cf5c28f0000000200000001000001e000000050a000002d0000000033333333444444443b3c3d3e3f404142434445464748494a000000003d4ccccd000000003da3d70a0000000000000000000000000000000000000004000000000000000000000050a000002e00000000333333334444444442434445464748494a4b4c4d4e4f5051000000003dcccccdbca3d70a000000003d23d70a3d4ccccd3d75c28f0000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb2000000f000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6d69645f6c00000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a00000320000000133333333444444445e5f606162636465666768696a6b6c6d00000000000000000000000000000000000000000000000000000000000000000000000200000000000000a000000050a000003300000000333333334444444465666768696a6b6c6d6e6f7071727374000000003e4ccccd000000003d4ccccd0000000000000000000000000000000000000001000000080000000000000050a00000340000000033333333444444446c6d6e6f707172737475767778797a7b0000000000000000000000000000000000000000000000000000000000000000", "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004d554c54495f434c4f544800000000000000000000000000000000020000002000000030000000d0000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416f7468657200000000000000000002000000000000000000000050a0000046000000003333333344444444eaebecedeeeff0f1f2f3f4f5f6f7f8f9000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416c6f6e675f6c000000000000000001000000000000005000000050a000003c000000003333333344444444a4a5a6a7a8a9aaabacadaeafb0b1b2b33cf5c28f3e19999abd4ccccd00000000000000003df5c28f3c23d70a3d3851ec0000000200000000000000a000000050a000003d000000013333333344444444abacadaeafb0b1b2b3b4b5b6b7b8b9ba000000003dcccccd000000003e4ccccd000000000000000000000000000000000000000400000000000000f000000050a000003e000000003333333344444444b2b3b4b5b6b7b8b9babbbcbdbebfc0c1bd23d70a3e4ccccd3d75c28f000000003d4ccccd3cf5c28f3d8f5c290000000000000008000000000000014000000050a000003f000000003333333344444444b9babbbcbdbebfc0c1c2c3c4c5c6c7c8000000000000000000000000000000000000000000000000000000000000000000000002000000080000019000000050a0000040000000013333333344444444c0c1c2c3c4c5c6c7c8c9cacbcccdcecf3df5c28f000000003c23d70a3d8f5c2900000000000000000000000000000000000000010000000e000001e000000050a0000041000000003333333344444444c7c8c9cacbcccdcecfd0d1d2d3d4d5d6bdcccccd3ca3d70a0000000000000000be19999a3c23d70a000000003d0f5c2900000004000000040000023000000050a0000042000000013333333344444444cecfd0d1d2d3d4d5d6d7d8d9dadbdcdd3db851ecbc23d70a3ca3d70a000000003d75c28f3d23d70a3d4ccccd0000000000000002000000010000028000000050a0000043000000003333333344444444d5d6d7d8d9dadbdcdddedfe0e1e2e3e4000000003e99999a000000003dcccccd00000000000000000000000000000000000000020000000a0000000000000050a0000044000000003333333344444444dcdddedfe0e1e2e3e4e5e6e7e8e9eaebbde147ae3c23d70a000000003ccccccd00000000000000000000000000000000", "AssertionError: hair port: DOA4 block does not open with a type-8 culling record"},
+    {"doa4_arm_kinds", "53504152455f4348554e4b00000000000000000000000000000000000000000200000040000000000000000000000000000000000000000000000000000000000000005000000310000000000000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb20000023000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6c6f6e675f6c000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a000002800000001333333334444444418191a1b1c1d1e1f2021222324252627000000003dcccccd3e4ccccd00000000000000000000000000000000000000000000000200000000000000a000000050a00000290000000033333333444444441f202122232425262728292a2b2c2d2e3c23d70a3df5c28f3cf5c28f3d75c28f000000000000000000000000000000000000000800000000000000f000000050a000002a000000003333333344444444262728292a2b2c2d2e2f303132333435000000003f800000000000003f0000000000000000000000000000000000000000000002000000000000014000000050a000002b0000000133333333444444442d2e2f303132333435363738393a3b3c0000000000000000000000003dcccccd0000000000000000000000000000000000000001000000040000019000000050a000002c0000000133333333444444443435363738393a3b3c3d3e3f404142433ca3d70a0000000000000000000000003dcccccd00000000000000003cf5c28f0000000200000001000001e000000050a000002d0000000033333333444444443b3c3d3e3f404142434445464748494a000000003d4ccccd000000003da3d70a0000000000000000000000000000000000000004000000000000000000000050a000002e00000000333333334444444442434445464748494a4b4c4d4e4f5051000000003dcccccdbca3d70a000000003d23d70a3d4ccccd3d75c28f0000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb2000000f000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6d69645f6c00000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a00000320000000133333333444444445e5f606162636465666768696a6b6c6d00000000000000000000000000000000000000000000000000000000000000000000000200000000000000a000000050a000003300000000333333334444444465666768696a6b6c6d6e6f7071727374000000003e4ccccd000000003d4ccccd0000000000000000000000000000000000000001000000080000000000000050a00000340000000033333333444444446c6d6e6f707172737475767778797a7b0000000000000000000000000000000000000000000000000000000000000000", "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004d554c54495f434c4f544800000000000000000000000000000000020000002000000030000000d0000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416f7468657200000000000000000002000000000000000000000050a0000046000000003333333344444444eaebecedeeeff0f1f2f3f4f5f6f7f8f9000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416c6f6e675f6c000000000000000001000000000000005000000050a000003c000000003333333344444444a4a5a6a7a8a9aaabacadaeafb0b1b2b33cf5c28f3e19999abd4ccccd00000000000000003df5c28f3c23d70a3d3851ec0000000200000000000000a000000050a000003d000000013333333344444444abacadaeafb0b1b2b3b4b5b6b7b8b9ba000000003dcccccd000000003e4ccccd000000000000000000000000000000000000000400000000000000f000000050a000003e000000003333333344444444b2b3b4b5b6b7b8b9babbbcbdbebfc0c1bd23d70a3e4ccccd3d75c28f000000003d4ccccd3cf5c28f3d8f5c290000000000000008000000000000014000000050a000003f000000003333333344444444b9babbbcbdbebfc0c1c2c3c4c5c6c7c8000000000000000000000000000000000000000000000000000000000000000000000002000000080000019000000050a0000040000000013333333344444444c0c1c2c3c4c5c6c7c8c9cacbcccdcecf3df5c28f000000003c23d70a3d8f5c2900000000000000000000000000000000000000010000000e000001e000000050a0000041000000003333333344444444c7c8c9cacbcccdcecfd0d1d2d3d4d5d6bdcccccd3ca3d70a0000000000000000be19999a3c23d70a000000003d0f5c2900000004000000040000023000000050a0000042000000013333333344444444cecfd0d1d2d3d4d5d6d7d8d9dadbdcdd3db851ecbc23d70a3ca3d70a000000003d75c28f3d23d70a3d4ccccd0000000000000002000000010000028000000050a0000043000000003333333344444444d5d6d7d8d9dadbdcdddedfe0e1e2e3e4000000003e99999a000000003dcccccd00000000000000000000000000000000000000020000000a0000000000000050a0000044000000003333333344444444dcdddedfe0e1e2e3e4e5e6e7e8e9eaebbde147ae3c23d70a000000003ccccccd00000000000000000000000000000000", "AssertionError: hair port: DOA4 arm record kinds"},
+    {"doax2_arm_type", "53504152455f4348554e4b00000000000000000000000000000000000000000200000040000000000000000000000000000000000000000000000000000000000000005000000310000000000000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb20000023000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6c6f6e675f6c000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a000002800000001333333334444444418191a1b1c1d1e1f2021222324252627000000003dcccccd3e4ccccd00000000000000000000000000000000000000000000000200000000000000a000000050a00000290000000033333333444444441f202122232425262728292a2b2c2d2e3c23d70a3df5c28f3cf5c28f3d75c28f000000000000000000000000000000000000000800000000000000f000000050a000002a000000003333333344444444262728292a2b2c2d2e2f303132333435000000003f800000000000003f0000000000000000000000000000000000000000000002000000000000014000000050a000002b0000000133333333444444442d2e2f303132333435363738393a3b3c0000000000000000000000003dcccccd0000000000000000000000000000000000000001000000040000019000000050a000002c0000000033333333444444443435363738393a3b3c3d3e3f404142433ca3d70a0000000000000000000000003dcccccd00000000000000003cf5c28f0000000200000001000001e000000050a000002d0000000033333333444444443b3c3d3e3f404142434445464748494a000000003d4ccccd000000003da3d70a0000000000000000000000000000000000000004000000000000000000000050a000002e00000000333333334444444442434445464748494a4b4c4d4e4f5051000000003dcccccdbca3d70a000000003d23d70a3d4ccccd3d75c28f0000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb2000000f000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6d69645f6c00000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a00000320000000133333333444444445e5f606162636465666768696a6b6c6d00000000000000000000000000000000000000000000000000000000000000000000000200000000000000a000000050a000003300000000333333334444444465666768696a6b6c6d6e6f7071727374000000003e4ccccd000000003d4ccccd0000000000000000000000000000000000000001000000080000000000000050a00000340000000033333333444444446c6d6e6f707172737475767778797a7b0000000000000000000000000000000000000000000000000000000000000000", "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004d554c54495f434c4f544800000000000000000000000000000000020000002000000030000000d0000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416f7468657200000000000000000002000000000000000000000050a0000046000000003333333344444444eaebecedeeeff0f1f2f3f4f5f6f7f8f9000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416c6f6e675f6c000000000000000001000000000000005000000050a000003c000000003333333344444444a4a5a6a7a8a9aaabacadaeafb0b1b2b33cf5c28f3e19999abd4ccccd00000000000000003df5c28f3c23d70a3d3851ec0000000200000000000000a000000050a000003d000000013333333344444444abacadaeafb0b1b2b3b4b5b6b7b8b9ba000000003dcccccd000000003e4ccccd000000000000000000000000000000000000000400000000000000f000000050a000003e000000003333333344444444b2b3b4b5b6b7b8b9babbbcbdbebfc0c1bd23d70a3e4ccccd3d75c28f000000003d4ccccd3cf5c28f3d8f5c290000000000000008000000000000014000000050a000003f000000003333333344444444b9babbbcbdbebfc0c1c2c3c4c5c6c7c8000000000000000000000000000000000000000000000000000000000000000000000002000000080000019000000050a0000040000000013333333344444444c0c1c2c3c4c5c6c7c8c9cacbcccdcecf3df5c28f000000003c23d70a3d8f5c2900000000000000000000000000000000000000010000000e000001e000000050a0000041000000003333333344444444c7c8c9cacbcccdcecfd0d1d2d3d4d5d6bdcccccd3ca3d70a0000000000000000be19999a3c23d70a000000003d0f5c2900000004000000040000023000000050a0000042000000013333333344444444cecfd0d1d2d3d4d5d6d7d8d9dadbdcdd3db851ecbc23d70a3ca3d70a000000003d75c28f3d23d70a3d4ccccd0000000000000002000000010000028000000050a0000043000000003333333344444444d5d6d7d8d9dadbdcdddedfe0e1e2e3e4000000003e99999a000000003dcccccd00000000000000000000000000000000000000080000000a0000000000000050a0000044000000003333333344444444dcdddedfe0e1e2e3e4e5e6e7e8e9eaebbde147ae3c23d70a000000003ccccccd00000000000000000000000000000000", "AssertionError: ('hair port: arm record of type', 8)"},
+    {"record_size_field", "53504152455f4348554e4b00000000000000000000000000000000000000000100000040000000000000000000000000000000000000000000000000000000000000005000000000000000000000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb20000023000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6c6f6e675f6c000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a000002800000001333333334444444418191a1b1c1d1e1f2021222324252627000000003dcccccd3e4ccccd00000000000000000000000000000000000000000000000200000000000000a000000050a00000290000000033333333444444441f202122232425262728292a2b2c2d2e3c23d70a3df5c28f3cf5c28f3d75c28f000000000000000000000000000000000000000800000000000000f000000050a000002a000000003333333344444444262728292a2b2c2d2e2f303132333435000000003f800000000000003f0000000000000000000000000000000000000000000002000000000000014000000050a000002b0000000133333333444444442d2e2f303132333435363738393a3b3c0000000000000000000000003dcccccd0000000000000000000000000000000000000001000000040000019000000050a000002c0000000033333333444444443435363738393a3b3c3d3e3f404142433ca3d70a0000000000000000000000003dcccccd00000000000000003cf5c28f0000000200000001000001e000000050a000002d0000000033333333444444443b3c3d3e3f404142434445464748494a000000003d4ccccd000000003da3d70a0000000000000000000000000000000000000004000000000000000000000060a000002e00000000333333334444444442434445464748494a4b4c4d4e4f5051000000003dcccccdbca3d70a000000003d23d70a3d4ccccd3d75c28f00000000", "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004d554c54495f434c4f544800000000000000000000000000000000020000002000000030000000d0000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416f7468657200000000000000000002000000000000000000000050a0000046000000003333333344444444eaebecedeeeff0f1f2f3f4f5f6f7f8f9000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416c6f6e675f6c000000000000000001000000000000005000000050a000003c000000003333333344444444a4a5a6a7a8a9aaabacadaeafb0b1b2b33cf5c28f3e19999abd4ccccd00000000000000003df5c28f3c23d70a3d3851ec0000000200000000000000a000000050a000003d000000013333333344444444abacadaeafb0b1b2b3b4b5b6b7b8b9ba000000003dcccccd000000003e4ccccd000000000000000000000000000000000000000400000000000000f000000050a000003e000000003333333344444444b2b3b4b5b6b7b8b9babbbcbdbebfc0c1bd23d70a3e4ccccd3d75c28f000000003d4ccccd3cf5c28f3d8f5c290000000000000008000000000000014000000050a000003f000000003333333344444444b9babbbcbdbebfc0c1c2c3c4c5c6c7c8000000000000000000000000000000000000000000000000000000000000000000000002000000080000019000000050a0000040000000013333333344444444c0c1c2c3c4c5c6c7c8c9cacbcccdcecf3df5c28f000000003c23d70a3d8f5c2900000000000000000000000000000000000000010000000e000001e000000050a0000041000000003333333344444444c7c8c9cacbcccdcecfd0d1d2d3d4d5d6bdcccccd3ca3d70a0000000000000000be19999a3c23d70a000000003d0f5c2900000004000000040000023000000050a0000042000000013333333344444444cecfd0d1d2d3d4d5d6d7d8d9dadbdcdd3db851ecbc23d70a3ca3d70a000000003d75c28f3d23d70a3d4ccccd0000000000000002000000010000028000000050a0000043000000003333333344444444d5d6d7d8d9dadbdcdddedfe0e1e2e3e4000000003e99999a000000003dcccccd00000000000000000000000000000000000000020000000a0000000000000050a0000044000000003333333344444444dcdddedfe0e1e2e3e4e5e6e7e8e9eaebbde147ae3c23d70a000000003ccccccd00000000000000000000000000000000", "AssertionError: ('hair port: record size field', 96, 80)"},
+};
+}  // namespace hair_pins
+
+static core::Vec3 HairLin(const core::Vec3& p) {  // (1, 2, 3) * p + (0.1, -0.2, 0.3)
+  return {1.0 * p[0] + 0.1, 2.0 * p[1] + -0.2, 3.0 * p[2] + 0.3};
+}
+static core::Vec3 HairCub(const core::Vec3& p) {  // p * p * p + (0.1, 0.2, 0.3)
+  return {p[0] * p[0] * p[0] + 0.1, p[1] * p[1] * p[1] + 0.2, p[2] * p[2] * p[2] + 0.3};
+}
+static std::string HexBytes(const std::vector<uint8_t>& b) {
+  std::string s;
+  char buf[4];
+  for (uint8_t x : b) {
+    std::snprintf(buf, sizeof buf, "%02x", x);
+    s += buf;
+  }
+  return s;
+}
+static void CheckMapPin(const hair_pins::MapPin& p) {
+  const std::vector<uint8_t> rec = FromHex(p.rec), want = FromHex(p.want);
+  const core::Vec3 o2{p.o2[0], p.o2[1], p.o2[2]}, o4{p.o4[0], p.o4[1], p.o4[2]};
+  std::optional<std::vector<uint8_t>> got;
+  std::string what;
+  try {
+    got = hair::MapRecord(rec, p.map == 0 ? hair::RetargetFn(HairLin) : hair::RetargetFn(HairCub), o2, o4);
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  CKF(what.empty() && got && *got == want, "%s: MapRecord equals E's _map_record (%zu bytes, first difference at 0x%zx) %s",
+      p.name, got ? got->size() : 0, got ? FirstDiff(*got, want) : 0, what.c_str());
+  if (got && *got != want) std::printf("   C++ %s\n   E   %s\n", HexBytes(*got).c_str(), p.want);
+}
+
+// hair_argmax_tie: `ax = np.argmax(np.abs(B - A))` decides the capsule's two radius columns. Dyadic capsules with o2 = 0, so
+// |B - A| is exactly the float32 direction: tie2 (0.125, 0.125, 0.0625) and tie3 (0.125 x 3) give radius 2.5 * rad with
+// the first index (columns 1, 2 of the linear map's (1, 2, 3)) and 2.0 / 1.5 * rad with the last; notie pins the plain
+// maximum (index 1). Each fixture asserts its own tie (or its absence) in float64 first.
+void TestHairArgmaxTie() {
+  Group("hair_argmax_tie");
+  for (const auto& p : hair_pins::kMapPins) {
+    if (p.map != 0) continue;
+    const std::vector<uint8_t> rec = FromHex(p.rec);
+    double ad[3];
+    for (int k = 0; k < 3; ++k) {
+      const double a = double(std::bit_cast<float>(BeU32(rec, 0x30 + 4 * k))) + p.o2[k];
+      const double b = a + double(std::bit_cast<float>(BeU32(rec, 0x40 + 4 * k)));
+      ad[k] = std::fabs(b - a);
+    }
+    const std::string nm = p.name;
+    const bool shape = nm == "tie2"   ? (ad[0] == ad[1] && ad[2] < ad[0])
+                       : nm == "tie3" ? (ad[0] == ad[1] && ad[1] == ad[2])
+                                      : (ad[0] != ad[1] && ad[1] != ad[2] && ad[0] != ad[2]);
+    CKF(shape, "%s: |B - A| = (%.17g, %.17g, %.17g) has the fixture's tie shape", p.name, ad[0], ad[1], ad[2]);
+    CheckMapPin(p);
+  }
+}
+
+// hair_jac_step: a cubic map, whose central difference depends on the step (3p^2 + e^2): sphere, capsule and ellipsoid
+// records through MapRecord equal E's bytes; E showed that e = 0.02 and e = 0.001 give other bytes on each. A type-8
+// record is not mapped (nullopt, Python's None).
+void TestHairJacStep() {
+  Group("hair_jac_step");
+  for (const auto& p : hair_pins::kMapPins)
+    if (p.map == 1) CheckMapPin(p);
+  const auto none = hair::MapRecord(FromHex(hair_pins::kMapNonSolid), HairLin, {0, 0, 0}, {0, 0, 0});
+  CK(!none.has_value());
+}
+
+// hair_link_groups: _link's next / ordinal / group links. (a) no DOAX2 arm record (first_group_link false): the head's
+// link is 0 although an own arm record exists; (b) bound DOAX2 arm records link to the next BOUND ARM record (a bound
+// chest record links forward too), the last to 0, the head to the first arm record; (c) no arm
+// record: the head's link is 0. A record whose size field is not its length is refused with Python's text.
+void TestHairLinkGroups() {
+  Group("hair_link_groups");
+  for (const auto& p : hair_pins::kLinkPins) {
+    std::vector<hair::KindRec> recs;
+    for (const auto& [hex, k] : p.recs) recs.push_back({FromHex(hex), static_cast<hair::Kind>(k)});
+    std::vector<uint8_t> got;
+    std::string what;
+    try {
+      got = hair::Link(recs, p.fgl);
+    } catch (const std::exception& e) {
+      what = e.what();
+    }
+    const std::vector<uint8_t> want = FromHex(p.want);
+    CKF(what.empty() && got == want, "%s: Link equals E's _link (%zu / %zu bytes, first difference at 0x%zx) %s", p.name,
+        got.size(), want.size(), FirstDiff(got, want), what.c_str());
+  }
+  std::string what;
+  try {
+    hair::Link({{FromHex(hair_pins::kLinkPins[0].recs[0].first), hair::Kind::kHead},
+                {FromHex(hair_pins::kLinkBadSize), hair::Kind::kChest}},
+               true);
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  CKF(what == hair_pins::kLinkBadSizeText, "size field refusal: '%s' (E: '%s')", what.c_str(), hair_pins::kLinkBadSizeText);
+}
+
+// hair_cloth_find: doax2_cloths reads the FIRST "MULTI_CLOTH" in the file (bytes.find), not the chunk the header's +0x14
+// names (the fixture's header points at a second chunk holding only vleAAother); a repeated cloth name keeps its last
+// cloth. No MULTI_CLOTH at all is refused with Python's text.
+void TestHairClothFind() {
+  Group("hair_cloth_find");
+  const std::vector<uint8_t> cat = FromHex(hair_pins::kClothCat);
+  CK(BeU32(cat, 0x14) > 0x40);  // the decoy: the header names the second chunk
+  std::map<std::string, std::vector<std::vector<uint8_t>>> got;
+  std::string what;
+  try {
+    got = hair::Doax2Cloths(cat);
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  bool same = what.empty() && got.size() == hair_pins::kClothWant.size();
+  for (const auto& [name, recs] : hair_pins::kClothWant) {
+    const auto it = got.find(name);
+    std::vector<std::vector<uint8_t>> want;
+    for (const char* h : recs) want.push_back(FromHex(h));
+    same = same && it != got.end() && it->second == want;
+  }
+  CKF(same, "Doax2Cloths: %zu cloths (E: %zu: vleAAdup with 2 records, vleAAlong_l with 2) %s", got.size(),
+      hair_pins::kClothWant.size(), what.c_str());
+  std::vector<uint8_t> nomc = cat;
+  for (size_t i = 0; i + 11 <= nomc.size(); ++i)
+    if (std::memcmp(&nomc[i], "MULTI_CLOTH", 11) == 0) nomc[i + 10] = 'X';
+  what.clear();
+  try {
+    hair::Doax2Cloths(nomc);
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  CKF(what == hair_pins::kNoMcText, "no MULTI_CLOTH: '%s' (E: '%s')", what.c_str(), hair_pins::kNoMcText);
+}
+
+// The synthetic rebuild context (gen_hair_pins.py): maps[did](p) = p * p * p + (0.1, 0.2, 0.3) + 0.001 * did, body.joint[did]
+// = (0.01, 0.02, -0.005) * did, o4_of(bone) = (0.003, -0.002, 0.001) * bone, node_of = convert.py's (kNodeOf).
+static hair::Context HairSynthContext() {
+  hair::Context ctx;
+  ctx.map_of = [](int64_t did) {
+    const double k = 0.001 * double(did);
+    return hair::RetargetFn([k](const core::Vec3& p) {
+      return core::Vec3{p[0] * p[0] * p[0] + 0.1 + k, p[1] * p[1] * p[1] + 0.2 + k, p[2] * p[2] * p[2] + 0.3 + k};
+    });
+  };
+  ctx.joint = [](int64_t did) { return core::Vec3{0.01 * double(did), 0.02 * double(did), -0.005 * double(did)}; };
+  for (const auto& [b, d] : hair_pins::kNodeOf) ctx.node_of[b] = d;
+  ctx.o4_of = [](int64_t bone) { return core::Vec3{0.003 * double(bone), -0.002 * double(bone), 0.001 * double(bone)}; };
+  return ctx;
+}
+
+// hair_rebuild_synth: a two-block SPARE_CHUNK (hair_long_l, then hair_mid_l) and a DOAX2 cat whose MULTI_CLOTH holds
+// vleAAother and vleAAlong_l: block 1 is rebuilt (the union of DOA4 head / own chest / planes / own arm records and the
+// mapped DOAX2 chest and arm records, bound DOAX2 chest and bone-1 records left out), block 2 has no cloth and is kept,
+// the table offsets follow the new block 1 length. Equal to E's rebuild; prefix "vleAB" keeps both blocks (the input back).
+void TestHairRebuildSynth() {
+  Group("hair_rebuild_synth");
+  const std::vector<uint8_t> sp = FromHex(hair_pins::kSynSpare), x2 = FromHex(hair_pins::kSynX2),
+                             want = FromHex(hair_pins::kSynWant);
+  const hair::Context ctx = HairSynthContext();
+  std::vector<uint8_t> got, ab;
+  std::string what;
+  try {
+    got = hair::RebuildSpares(sp, x2, hair::kVleAAPrefix, ctx);
+    ab = hair::RebuildSpares(sp, x2, "vleAB", ctx);
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  CKF(what.empty() && got == want, "RebuildSpares equals E's rebuild (%zu / %zu bytes, first difference at 0x%zx) %s",
+      got.size(), want.size(), FirstDiff(got, want), what.c_str());
+  CKF(ab == sp && sp != want, "prefix vleAB: every block kept, the input back (%zu / %zu bytes)", ab.size(), sp.size());
+}
+
+// More pins, for the rows the mutation round found alive (generators gen_hair_pins2.py and gen_sphere_order.py, E, numpy
+// 1.26.3): rebuild with 0 and with exactly 1 DOAX2 arm record (first_group_link = n_arm > 0), a bound type-8 record of the
+// DOA4 block (dropped); one refusal per remaining conjunct; and a sphere on which rad * mean(norm) and mean(rad * norm)
+// round to different float32 radii.
+namespace hair_pins {
+// numpy 1.26.3 under E (Python 3.12.1), gen_hair_pins2.py
+struct RebuildPin { const char* name; const char* spare; const char* x2; const char* want; };
+static const RebuildPin kRebuildPins[] = {
+    {"n_arm_0", "53504152455f4348554e4b00000000000000000000000000000000000000000200000040000000000000000000000000000000000000000000000000000000000000005000000310000000000000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb20000023000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6c6f6e675f6c000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a000002800000001333333334444444418191a1b1c1d1e1f2021222324252627000000003dcccccd3e4ccccd00000000000000000000000000000000000000000000000200000000000000a000000050a00000290000000033333333444444441f202122232425262728292a2b2c2d2e3c23d70a3df5c28f3cf5c28f3d75c28f000000000000000000000000000000000000000800000000000000f000000050a000002a000000003333333344444444262728292a2b2c2d2e2f303132333435000000003f800000000000003f0000000000000000000000000000000000000000000002000000000000014000000050a000002b0000000133333333444444442d2e2f303132333435363738393a3b3c0000000000000000000000003dcccccd0000000000000000000000000000000000000001000000040000019000000050a000002c0000000033333333444444443435363738393a3b3c3d3e3f404142433ca3d70a0000000000000000000000003dcccccd00000000000000003cf5c28f0000000200000001000001e000000050a000002d0000000033333333444444443b3c3d3e3f404142434445464748494a000000003d4ccccd000000003da3d70a0000000000000000000000000000000000000004000000000000000000000050a000002e00000000333333334444444442434445464748494a4b4c4d4e4f5051000000003dcccccdbca3d70a000000003d23d70a3d4ccccd3d75c28f0000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb2000000f000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6d69645f6c00000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a00000320000000133333333444444445e5f606162636465666768696a6b6c6d00000000000000000000000000000000000000000000000000000000000000000000000200000000000000a000000050a000003300000000333333334444444465666768696a6b6c6d6e6f7071727374000000003e4ccccd000000003d4ccccd0000000000000000000000000000000000000001000000080000000000000050a00000340000000033333333444444446c6d6e6f707172737475767778797a7b0000000000000000000000000000000000000000000000000000000000000000", "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004d554c54495f434c4f544800000000000000000000000000000000020000002000000030000000d0000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416f7468657200000000000000000002000000000000000000000050a0000046000000003333333344444444eaebecedeeeff0f1f2f3f4f5f6f7f8f9000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416c6f6e675f6c000000000000000001000000000000005000000050a000003c000000003333333344444444a4a5a6a7a8a9aaabacadaeafb0b1b2b33cf5c28f3e19999abd4ccccd00000000000000003df5c28f3c23d70a3d3851ec0000000200000000000000a000000050a000003d000000013333333344444444abacadaeafb0b1b2b3b4b5b6b7b8b9ba000000003dcccccd000000003e4ccccd000000000000000000000000000000000000000400000000000000f000000050a000003e000000003333333344444444b2b3b4b5b6b7b8b9babbbcbdbebfc0c1bd23d70a3e4ccccd3d75c28f000000003d4ccccd3cf5c28f3d8f5c290000000000000008000000000000014000000050a000003f000000003333333344444444b9babbbcbdbebfc0c1c2c3c4c5c6c7c8000000000000000000000000000000000000000000000000000000000000000000000002000000010000000000000050a0000043000000003333333344444444d5d6d7d8d9dadbdcdddedfe0e1e2e3e4000000003e99999a000000003dcccccd00000000000000000000000000000000", "53504152455f4348554e4b00000000000000000000000000000000000000000200000040000000000000000000000000000000000000000000000000000000000000005000000310000000000000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb20000023000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6c6f6e675f6c000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a000002800000001000000000000000018191a1b1c1d1e1f2021222324252627000000003dcccccd3e4ccccd00000000000000000000000000000000000000000000000100000000000000a000000050a000003c000000003333333300000001a4a5a6a7a8a9aaabacadaeafb0b1b2b33dccdaf53e5041893e99893700000000000000003c85985b387fda413953bf300000000400000000000000f000000050a000003e000000003333333300000002b2b3b4b5b6b7b8b9babbbcbdbebfc0c13dccab3f3e54fdf43e99b5e900000000398073583b6c204f3a4804100000000000000002000000000000014000000050a00000290000000033333333000000031f202122232425262728292a2b2c2d2e3c23d70a3df5c28f3cf5c28f3d75c28f0000000000000000000000000000000000000004000000000000019000000050a000002e00000000333333330000000442434445464748494a4b4c4d4e4f5051000000003dcccccdbca3d70a000000003d23d70a3d4ccccd3d75c28f000000000000000800000000000001e000000050a000002a000000003333333300000005262728292a2b2c2d2e2f303132333435000000003f800000000000003f0000000000000000000000000000000000000000000001000000040000000000000050a000002c0000000033333333000000063435363738393a3b3c3d3e3f404142433ca3d70a0000000000000000000000003dcccccd00000000000000003cf5c28f03080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb2000000f000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6d69645f6c00000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a00000320000000133333333444444445e5f606162636465666768696a6b6c6d00000000000000000000000000000000000000000000000000000000000000000000000200000000000000a000000050a000003300000000333333334444444465666768696a6b6c6d6e6f7071727374000000003e4ccccd000000003d4ccccd0000000000000000000000000000000000000001000000080000000000000050a00000340000000033333333444444446c6d6e6f707172737475767778797a7b0000000000000000000000000000000000000000000000000000000000000000"},
+    {"n_arm_1", "53504152455f4348554e4b00000000000000000000000000000000000000000200000040000000000000000000000000000000000000000000000000000000000000005000000310000000000000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb20000023000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6c6f6e675f6c000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a000002800000001333333334444444418191a1b1c1d1e1f2021222324252627000000003dcccccd3e4ccccd00000000000000000000000000000000000000000000000200000000000000a000000050a00000290000000033333333444444441f202122232425262728292a2b2c2d2e3c23d70a3df5c28f3cf5c28f3d75c28f000000000000000000000000000000000000000800000000000000f000000050a000002a000000003333333344444444262728292a2b2c2d2e2f303132333435000000003f800000000000003f0000000000000000000000000000000000000000000002000000000000014000000050a000002b0000000133333333444444442d2e2f303132333435363738393a3b3c0000000000000000000000003dcccccd0000000000000000000000000000000000000001000000040000019000000050a000002c0000000033333333444444443435363738393a3b3c3d3e3f404142433ca3d70a0000000000000000000000003dcccccd00000000000000003cf5c28f0000000200000001000001e000000050a000002d0000000033333333444444443b3c3d3e3f404142434445464748494a000000003d4ccccd000000003da3d70a0000000000000000000000000000000000000004000000000000000000000050a000002e00000000333333334444444442434445464748494a4b4c4d4e4f5051000000003dcccccdbca3d70a000000003d23d70a3d4ccccd3d75c28f0000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb2000000f000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6d69645f6c00000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a00000320000000133333333444444445e5f606162636465666768696a6b6c6d00000000000000000000000000000000000000000000000000000000000000000000000200000000000000a000000050a000003300000000333333334444444465666768696a6b6c6d6e6f7071727374000000003e4ccccd000000003d4ccccd0000000000000000000000000000000000000001000000080000000000000050a00000340000000033333333444444446c6d6e6f707172737475767778797a7b0000000000000000000000000000000000000000000000000000000000000000", "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004d554c54495f434c4f544800000000000000000000000000000000020000002000000030000000d0000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416f7468657200000000000000000002000000000000000000000050a0000046000000003333333344444444eaebecedeeeff0f1f2f3f4f5f6f7f8f9000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416c6f6e675f6c000000000000000001000000000000005000000050a000003c000000003333333344444444a4a5a6a7a8a9aaabacadaeafb0b1b2b33cf5c28f3e19999abd4ccccd00000000000000003df5c28f3c23d70a3d3851ec0000000200000000000000a000000050a000003d000000013333333344444444abacadaeafb0b1b2b3b4b5b6b7b8b9ba000000003dcccccd000000003e4ccccd000000000000000000000000000000000000000400000000000000f000000050a000003e000000003333333344444444b2b3b4b5b6b7b8b9babbbcbdbebfc0c1bd23d70a3e4ccccd3d75c28f000000003d4ccccd3cf5c28f3d8f5c290000000000000008000000000000014000000050a000003f000000003333333344444444b9babbbcbdbebfc0c1c2c3c4c5c6c7c8000000000000000000000000000000000000000000000000000000000000000000000002000000010000019000000050a0000043000000003333333344444444d5d6d7d8d9dadbdcdddedfe0e1e2e3e4000000003e99999a000000003dcccccd0000000000000000000000000000000000000002000000080000000000000050a0000040000000013333333344444444c0c1c2c3c4c5c6c7c8c9cacbcccdcecf3df5c28f000000003c23d70a3d8f5c2900000000000000000000000000000000", "53504152455f4348554e4b00000000000000000000000000000000000000000200000040000000000000000000000000000000000000000000000000000000000000005000000360000000000000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb20000028000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6c6f6e675f6c000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a000002800000001000001e00000000018191a1b1c1d1e1f2021222324252627000000003dcccccd3e4ccccd00000000000000000000000000000000000000000000000100000000000000a000000050a000003c000000003333333300000001a4a5a6a7a8a9aaabacadaeafb0b1b2b33dccdaf53e5041893e99893700000000000000003c85985b387fda413953bf300000000400000000000000f000000050a000003e000000003333333300000002b2b3b4b5b6b7b8b9babbbcbdbebfc0c13dccab3f3e54fdf43e99b5e900000000398073583b6c204f3a4804100000000000000002000000000000014000000050a00000290000000033333333000000031f202122232425262728292a2b2c2d2e3c23d70a3df5c28f3cf5c28f3d75c28f0000000000000000000000000000000000000004000000000000019000000050a000002e00000000333333330000000442434445464748494a4b4c4d4e4f5051000000003dcccccdbca3d70a000000003d23d70a3d4ccccd3d75c28f000000000000000800000000000001e000000050a000002a000000003333333300000005262728292a2b2c2d2e2f303132333435000000003f800000000000003f0000000000000000000000000000000000000000000001000000040000023000000050a000002c0000000033333333000000063435363738393a3b3c3d3e3f404142433ca3d70a0000000000000000000000003dcccccd00000000000000003cf5c28f00000002000000080000000000000050a0000040000000010000000000000007c0c1c2c3c4c5c6c7c8c9cacbcccdcecf3df7ced93e8fb2253e9e75363c81a7a00000000000000000000000000000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb2000000f000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6d69645f6c00000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a00000320000000133333333444444445e5f606162636465666768696a6b6c6d00000000000000000000000000000000000000000000000000000000000000000000000200000000000000a000000050a000003300000000333333334444444465666768696a6b6c6d6e6f7071727374000000003e4ccccd000000003d4ccccd0000000000000000000000000000000000000001000000080000000000000050a00000340000000033333333444444446c6d6e6f707172737475767778797a7b0000000000000000000000000000000000000000000000000000000000000000"},
+    {"bound_plane_dropped", "53504152455f4348554e4b00000000000000000000000000000000000000000200000040000000000000000000000000000000000000000000000000000000000000005000000360000000000000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb20000028000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6c6f6e675f6c000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a000002800000001333333334444444418191a1b1c1d1e1f2021222324252627000000003dcccccd3e4ccccd00000000000000000000000000000000000000000000000200000000000000a000000050a00000290000000033333333444444441f202122232425262728292a2b2c2d2e3c23d70a3df5c28f3cf5c28f3d75c28f000000000000000000000000000000000000000800000000000000f000000050a000002a000000003333333344444444262728292a2b2c2d2e2f303132333435000000003f800000000000003f0000000000000000000000000000000000000000000002000000000000014000000050a000002b0000000133333333444444442d2e2f303132333435363738393a3b3c0000000000000000000000003dcccccd0000000000000000000000000000000000000001000000040000019000000050a000002c0000000033333333444444443435363738393a3b3c3d3e3f404142433ca3d70a0000000000000000000000003dcccccd00000000000000003cf5c28f0000000200000001000001e000000050a000002d0000000033333333444444443b3c3d3e3f404142434445464748494a000000003d4ccccd000000003da3d70a0000000000000000000000000000000000000004000000000000023000000050a000002e00000000333333334444444442434445464748494a4b4c4d4e4f5051000000003dcccccdbca3d70a000000003d23d70a3d4ccccd3d75c28f0000000000000008000000000000000000000050a000002f000000013333333344444444494a4b4c4d4e4f505152535455565758000000003f000000000000003e4ccccd0000000000000000000000000000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb2000000f000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6d69645f6c00000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a00000320000000133333333444444445e5f606162636465666768696a6b6c6d00000000000000000000000000000000000000000000000000000000000000000000000200000000000000a000000050a000003300000000333333334444444465666768696a6b6c6d6e6f7071727374000000003e4ccccd000000003d4ccccd0000000000000000000000000000000000000001000000080000000000000050a00000340000000033333333444444446c6d6e6f707172737475767778797a7b0000000000000000000000000000000000000000000000000000000000000000", "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004d554c54495f434c4f544800000000000000000000000000000000020000002000000030000000d0000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416f7468657200000000000000000002000000000000000000000050a0000046000000003333333344444444eaebecedeeeff0f1f2f3f4f5f6f7f8f9000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416c6f6e675f6c000000000000000001000000000000005000000050a000003c000000003333333344444444a4a5a6a7a8a9aaabacadaeafb0b1b2b33cf5c28f3e19999abd4ccccd00000000000000003df5c28f3c23d70a3d3851ec0000000200000000000000a000000050a000003d000000013333333344444444abacadaeafb0b1b2b3b4b5b6b7b8b9ba000000003dcccccd000000003e4ccccd000000000000000000000000000000000000000400000000000000f000000050a000003e000000003333333344444444b2b3b4b5b6b7b8b9babbbcbdbebfc0c1bd23d70a3e4ccccd3d75c28f000000003d4ccccd3cf5c28f3d8f5c290000000000000008000000000000014000000050a000003f000000003333333344444444b9babbbcbdbebfc0c1c2c3c4c5c6c7c8000000000000000000000000000000000000000000000000000000000000000000000002000000080000019000000050a0000040000000013333333344444444c0c1c2c3c4c5c6c7c8c9cacbcccdcecf3df5c28f000000003c23d70a3d8f5c2900000000000000000000000000000000000000010000000e000001e000000050a0000041000000003333333344444444c7c8c9cacbcccdcecfd0d1d2d3d4d5d6bdcccccd3ca3d70a0000000000000000be19999a3c23d70a000000003d0f5c2900000004000000040000023000000050a0000042000000013333333344444444cecfd0d1d2d3d4d5d6d7d8d9dadbdcdd3db851ecbc23d70a3ca3d70a000000003d75c28f3d23d70a3d4ccccd0000000000000002000000010000028000000050a0000043000000003333333344444444d5d6d7d8d9dadbdcdddedfe0e1e2e3e4000000003e99999a000000003dcccccd00000000000000000000000000000000000000020000000a0000000000000050a0000044000000003333333344444444dcdddedfe0e1e2e3e4e5e6e7e8e9eaebbde147ae3c23d70a000000003ccccccd00000000000000000000000000000000", "53504152455f4348554e4b00000000000000000000000000000000000000000200000040000000000000000000000000000000000000000000000000000000000000005000000450000000000000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb20000037000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6c6f6e675f6c000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a000002800000001000001e00000000018191a1b1c1d1e1f2021222324252627000000003dcccccd3e4ccccd00000000000000000000000000000000000000000000000100000000000000a000000050a000003c000000003333333300000001a4a5a6a7a8a9aaabacadaeafb0b1b2b33dccdaf53e5041893e99893700000000000000003c85985b387fda413953bf300000000400000000000000f000000050a000003e000000003333333300000002b2b3b4b5b6b7b8b9babbbcbdbebfc0c13dccab3f3e54fdf43e99b5e900000000398073583b6c204f3a4804100000000000000002000000000000014000000050a00000290000000033333333000000031f202122232425262728292a2b2c2d2e3c23d70a3df5c28f3cf5c28f3d75c28f0000000000000000000000000000000000000004000000000000019000000050a000002e00000000333333330000000442434445464748494a4b4c4d4e4f5051000000003dcccccdbca3d70a000000003d23d70a3d4ccccd3d75c28f000000000000000800000000000001e000000050a000002a000000003333333300000005262728292a2b2c2d2e2f303132333435000000003f800000000000003f0000000000000000000000000000000000000000000001000000040000023000000050a000002c0000000033333333000000063435363738393a3b3c3d3e3f404142433ca3d70a0000000000000000000000003dcccccd00000000000000003cf5c28f00000002000000080000028000000050a000004000000001000002d000000007c0c1c2c3c4c5c6c7c8c9cacbcccdcecf3df7ced93e8fb2253e9e75363c81a7a000000000000000000000000000000000000000010000000e000002d000000050a0000041000000003333333300000008c7c8c9cacbcccdcecfd0d1d2d3d4d5d63deadeec3f3437c53ea2225b00000000bc93165d3c8fd3b2000000003d05388b00000004000000040000032000000050a0000042000000010000000000000009cecfd0d1d2d3d4d5d6d7d8d9dadbdcdd3ddb22d13e69bd403e9d297c000000003bec204f3bad8a113945eb3200000000000000020000000a0000000000000050a000004400000000333333330000000adcdddedfe0e1e2e3e4e5e6e7e8e9eaeb3ddad8e43ef436db3ea21cac3c3074a80000000000000000000000000000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb2000000f000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6d69645f6c00000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a00000320000000133333333444444445e5f606162636465666768696a6b6c6d00000000000000000000000000000000000000000000000000000000000000000000000200000000000000a000000050a000003300000000333333334444444465666768696a6b6c6d6e6f7071727374000000003e4ccccd000000003d4ccccd0000000000000000000000000000000000000001000000080000000000000050a00000340000000033333333444444446c6d6e6f707172737475767778797a7b0000000000000000000000000000000000000000000000000000000000000000"},
+};
+static const RefusalPin kRefusalPins2[] = {
+    {"head_not_bound", "53504152455f4348554e4b00000000000000000000000000000000000000000200000040000000000000000000000000000000000000000000000000000000000000005000000310000000000000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb20000023000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6c6f6e675f6c000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a000002800000000333333334444444418191a1b1c1d1e1f2021222324252627000000003dcccccd3e4ccccd00000000000000000000000000000000000000000000000200000000000000a000000050a00000290000000033333333444444441f202122232425262728292a2b2c2d2e3c23d70a3df5c28f3cf5c28f3d75c28f000000000000000000000000000000000000000800000000000000f000000050a000002a000000003333333344444444262728292a2b2c2d2e2f303132333435000000003f800000000000003f0000000000000000000000000000000000000000000002000000000000014000000050a000002b0000000133333333444444442d2e2f303132333435363738393a3b3c0000000000000000000000003dcccccd0000000000000000000000000000000000000001000000040000019000000050a000002c0000000033333333444444443435363738393a3b3c3d3e3f404142433ca3d70a0000000000000000000000003dcccccd00000000000000003cf5c28f0000000200000001000001e000000050a000002d0000000033333333444444443b3c3d3e3f404142434445464748494a000000003d4ccccd000000003da3d70a0000000000000000000000000000000000000004000000000000000000000050a000002e00000000333333334444444442434445464748494a4b4c4d4e4f5051000000003dcccccdbca3d70a000000003d23d70a3d4ccccd3d75c28f0000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb2000000f000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6d69645f6c00000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a00000320000000133333333444444445e5f606162636465666768696a6b6c6d00000000000000000000000000000000000000000000000000000000000000000000000200000000000000a000000050a000003300000000333333334444444465666768696a6b6c6d6e6f7071727374000000003e4ccccd000000003d4ccccd0000000000000000000000000000000000000001000000080000000000000050a00000340000000033333333444444446c6d6e6f707172737475767778797a7b0000000000000000000000000000000000000000000000000000000000000000", "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004d554c54495f434c4f544800000000000000000000000000000000020000002000000030000000d0000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416f7468657200000000000000000002000000000000000000000050a0000046000000003333333344444444eaebecedeeeff0f1f2f3f4f5f6f7f8f9000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416c6f6e675f6c000000000000000001000000000000005000000050a000003c000000003333333344444444a4a5a6a7a8a9aaabacadaeafb0b1b2b33cf5c28f3e19999abd4ccccd00000000000000003df5c28f3c23d70a3d3851ec0000000200000000000000a000000050a000003d000000013333333344444444abacadaeafb0b1b2b3b4b5b6b7b8b9ba000000003dcccccd000000003e4ccccd000000000000000000000000000000000000000400000000000000f000000050a000003e000000003333333344444444b2b3b4b5b6b7b8b9babbbcbdbebfc0c1bd23d70a3e4ccccd3d75c28f000000003d4ccccd3cf5c28f3d8f5c290000000000000008000000000000014000000050a000003f000000003333333344444444b9babbbcbdbebfc0c1c2c3c4c5c6c7c8000000000000000000000000000000000000000000000000000000000000000000000002000000080000019000000050a0000040000000013333333344444444c0c1c2c3c4c5c6c7c8c9cacbcccdcecf3df5c28f000000003c23d70a3d8f5c2900000000000000000000000000000000000000010000000e000001e000000050a0000041000000003333333344444444c7c8c9cacbcccdcecfd0d1d2d3d4d5d6bdcccccd3ca3d70a0000000000000000be19999a3c23d70a000000003d0f5c2900000004000000040000023000000050a0000042000000013333333344444444cecfd0d1d2d3d4d5d6d7d8d9dadbdcdd3db851ecbc23d70a3ca3d70a000000003d75c28f3d23d70a3d4ccccd0000000000000002000000010000028000000050a0000043000000003333333344444444d5d6d7d8d9dadbdcdddedfe0e1e2e3e4000000003e99999a000000003dcccccd00000000000000000000000000000000000000020000000a0000000000000050a0000044000000003333333344444444dcdddedfe0e1e2e3e4e5e6e7e8e9eaebbde147ae3c23d70a000000003ccccccd00000000000000000000000000000000", "AssertionError: hair port: DOA4 block does not open with a type-8 culling record"},
+    {"block_header_layout_28", "53504152455f4348554e4b00000000000000000000000000000000000000000200000040000000000000000000000000000000000000000000000000000000000000005000000310000000000000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb20000023000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6c6f6e675f6c000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a000002800000001333333334444444418191a1b1c1d1e1f2021222324252627000000003dcccccd3e4ccccd00000000000000000000000000000000000000000000000200000000000000a000000050a00000290000000033333333444444441f202122232425262728292a2b2c2d2e3c23d70a3df5c28f3cf5c28f3d75c28f000000000000000000000000000000000000000800000000000000f000000050a000002a000000003333333344444444262728292a2b2c2d2e2f303132333435000000003f800000000000003f0000000000000000000000000000000000000000000002000000000000014000000050a000002b0000000133333333444444442d2e2f303132333435363738393a3b3c0000000000000000000000003dcccccd0000000000000000000000000000000000000001000000040000019000000050a000002c0000000033333333444444443435363738393a3b3c3d3e3f404142433ca3d70a0000000000000000000000003dcccccd00000000000000003cf5c28f0000000200000001000001e000000050a000002d0000000033333333444444443b3c3d3e3f404142434445464748494a000000003d4ccccd000000003da3d70a0000000000000000000000000000000000000004000000000000000000000050a000002e00000000333333334444444442434445464748494a4b4c4d4e4f5051000000003dcccccdbca3d70a000000003d23d70a3d4ccccd3d75c28f0000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb2000000f000000080dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6d69645f6c00000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a00000320000000133333333444444445e5f606162636465666768696a6b6c6d00000000000000000000000000000000000000000000000000000000000000000000000200000000000000a000000050a000003300000000333333334444444465666768696a6b6c6d6e6f7071727374000000003e4ccccd000000003d4ccccd0000000000000000000000000000000000000001000000080000000000000050a00000340000000033333333444444446c6d6e6f707172737475767778797a7b0000000000000000000000000000000000000000000000000000000000000000", "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004d554c54495f434c4f544800000000000000000000000000000000020000002000000030000000d0000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416f7468657200000000000000000002000000000000000000000050a0000046000000003333333344444444eaebecedeeeff0f1f2f3f4f5f6f7f8f9000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416c6f6e675f6c000000000000000001000000000000005000000050a000003c000000003333333344444444a4a5a6a7a8a9aaabacadaeafb0b1b2b33cf5c28f3e19999abd4ccccd00000000000000003df5c28f3c23d70a3d3851ec0000000200000000000000a000000050a000003d000000013333333344444444abacadaeafb0b1b2b3b4b5b6b7b8b9ba000000003dcccccd000000003e4ccccd000000000000000000000000000000000000000400000000000000f000000050a000003e000000003333333344444444b2b3b4b5b6b7b8b9babbbcbdbebfc0c1bd23d70a3e4ccccd3d75c28f000000003d4ccccd3cf5c28f3d8f5c290000000000000008000000000000014000000050a000003f000000003333333344444444b9babbbcbdbebfc0c1c2c3c4c5c6c7c8000000000000000000000000000000000000000000000000000000000000000000000002000000080000019000000050a0000040000000013333333344444444c0c1c2c3c4c5c6c7c8c9cacbcccdcecf3df5c28f000000003c23d70a3d8f5c2900000000000000000000000000000000000000010000000e000001e000000050a0000041000000003333333344444444c7c8c9cacbcccdcecfd0d1d2d3d4d5d6bdcccccd3ca3d70a0000000000000000be19999a3c23d70a000000003d0f5c2900000004000000040000023000000050a0000042000000013333333344444444cecfd0d1d2d3d4d5d6d7d8d9dadbdcdd3db851ecbc23d70a3ca3d70a000000003d75c28f3d23d70a3d4ccccd0000000000000002000000010000028000000050a0000043000000003333333344444444d5d6d7d8d9dadbdcdddedfe0e1e2e3e4000000003e99999a000000003dcccccd00000000000000000000000000000000000000020000000a0000000000000050a0000044000000003333333344444444dcdddedfe0e1e2e3e4e5e6e7e8e9eaebbde147ae3c23d70a000000003ccccccd00000000000000000000000000000000", "AssertionError: hair port: block header layout"},
+    {"doa4_arm_not_solid", "53504152455f4348554e4b00000000000000000000000000000000000000000200000040000000000000000000000000000000000000000000000000000000000000005000000310000000000000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb20000023000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6c6f6e675f6c000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a000002800000001333333334444444418191a1b1c1d1e1f2021222324252627000000003dcccccd3e4ccccd00000000000000000000000000000000000000000000000200000000000000a000000050a00000290000000033333333444444441f202122232425262728292a2b2c2d2e3c23d70a3df5c28f3cf5c28f3d75c28f000000000000000000000000000000000000000800000000000000f000000050a000002a000000003333333344444444262728292a2b2c2d2e2f303132333435000000003f800000000000003f0000000000000000000000000000000000000000000002000000000000014000000050a000002b0000000133333333444444442d2e2f303132333435363738393a3b3c0000000000000000000000003dcccccd0000000000000000000000000000000000000008000000040000019000000050a000002c0000000033333333444444443435363738393a3b3c3d3e3f404142433ca3d70a0000000000000000000000003dcccccd00000000000000003cf5c28f0000000200000001000001e000000050a000002d0000000033333333444444443b3c3d3e3f404142434445464748494a000000003d4ccccd000000003da3d70a0000000000000000000000000000000000000004000000000000000000000050a000002e00000000333333334444444442434445464748494a4b4c4d4e4f5051000000003dcccccdbca3d70a000000003d23d70a3d4ccccd3d75c28f0000000003080d12171c21262b30353a3f44494e00000090676c71767b80858a8f94999ea3a8adb2000000f000000090dfe4e9eef3f8fd02070c11161b20252a2f34393e686169725f6d69645f6c00000000000000000000000000000000000000000000e3e8edf2f7fc01060b10151a1f24292e33383d42474c51565b60656a6f74797e83888d92979ca1a6abb0b5babfc4c9ce00000008000000000000005000000050a00000320000000133333333444444445e5f606162636465666768696a6b6c6d00000000000000000000000000000000000000000000000000000000000000000000000200000000000000a000000050a000003300000000333333334444444465666768696a6b6c6d6e6f7071727374000000003e4ccccd000000003d4ccccd0000000000000000000000000000000000000001000000080000000000000050a00000340000000033333333444444446c6d6e6f707172737475767778797a7b0000000000000000000000000000000000000000000000000000000000000000", "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004d554c54495f434c4f544800000000000000000000000000000000020000002000000030000000d0000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416f7468657200000000000000000002000000000000000000000050a0000046000000003333333344444444eaebecedeeeff0f1f2f3f4f5f6f7f8f9000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000005000000000766c6541416c6f6e675f6c000000000000000001000000000000005000000050a000003c000000003333333344444444a4a5a6a7a8a9aaabacadaeafb0b1b2b33cf5c28f3e19999abd4ccccd00000000000000003df5c28f3c23d70a3d3851ec0000000200000000000000a000000050a000003d000000013333333344444444abacadaeafb0b1b2b3b4b5b6b7b8b9ba000000003dcccccd000000003e4ccccd000000000000000000000000000000000000000400000000000000f000000050a000003e000000003333333344444444b2b3b4b5b6b7b8b9babbbcbdbebfc0c1bd23d70a3e4ccccd3d75c28f000000003d4ccccd3cf5c28f3d8f5c290000000000000008000000000000014000000050a000003f000000003333333344444444b9babbbcbdbebfc0c1c2c3c4c5c6c7c8000000000000000000000000000000000000000000000000000000000000000000000002000000080000019000000050a0000040000000013333333344444444c0c1c2c3c4c5c6c7c8c9cacbcccdcecf3df5c28f000000003c23d70a3d8f5c2900000000000000000000000000000000000000010000000e000001e000000050a0000041000000003333333344444444c7c8c9cacbcccdcecfd0d1d2d3d4d5d6bdcccccd3ca3d70a0000000000000000be19999a3c23d70a000000003d0f5c2900000004000000040000023000000050a0000042000000013333333344444444cecfd0d1d2d3d4d5d6d7d8d9dadbdcdd3db851ecbc23d70a3ca3d70a000000003d75c28f3d23d70a3d4ccccd0000000000000002000000010000028000000050a0000043000000003333333344444444d5d6d7d8d9dadbdcdddedfe0e1e2e3e4000000003e99999a000000003dcccccd00000000000000000000000000000000000000020000000a0000000000000050a0000044000000003333333344444444dcdddedfe0e1e2e3e4e5e6e7e8e9eaebbde147ae3c23d70a000000003ccccccd00000000000000000000000000000000", "AssertionError: hair port: DOA4 arm record kinds"},
+};
+// numpy 1.26.3 under E (Python 3.12.1), gen_sphere_order.py: 1 of 4 radii separate, 27999 values of k scanned
+struct SphereOrderPin { double k; const char* rec; const char* want; const char* not_radius; };
+static const SphereOrderPin kSphereOrderPins[] = {
+    {0x1.0000009fffffdp+0, "00000002000000005a5a5a5a00000050a0000050000000003333333344444444303132333435363738393a3b3c3d3e3f0000000000000000000000003d4ccccd00000000000000000000000000000000", "00000002000000005a5a5a5a00000050a0000050000000003333333344444444303132333435363738393a3b3c3d3e3f0000000000000000000000003dcccccd00000000000000000000000000000000", "3dccccce"},  // rad 0.05: radius bits 3dcccccd (mean of products: 3dccccce)
+};
+}  // namespace hair_pins
+
+// hair_link_bound_chest (gen_link_pin.py; mutant n08): a bound chest record between two bound arm records is no link
+// target, so the first arm links past it. (In hair_link_groups (b) it comes before every arm and cannot be one.)
+namespace hair_pins {
+// numpy 1.26.3 under E (Python 3.12.1), gen_link_pin.py
+static const LinkPin kLinkPins2[] = {
+    {"d_bound_chest_between_arms", {{"00000008000000005a5a5a5a00000050a00000140000000133333333444444448c8d8e8f909192939495969798999a9b0000000000000000000000000000000000000000000000000000000000000000", 0}, {"00000002000000085a5a5a5a00000050a000001a000000013333333344444444b6b7b8b9babbbcbdbebfc0c1c2c3c4c50000000000000000000000000000000000000000000000000000000000000000", 3}, {"00000002000000005a5a5a5a00000050a00000160000000133333333444444449a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a90000000000000000000000000000000000000000000000000000000000000000", 1}, {"000000040000000e5a5a5a5a00000050a000001b000000013333333344444444bdbebfc0c1c2c3c4c5c6c7c8c9cacbcc0000000000000000000000000000000000000000000000000000000000000000", 3}}, true, "00000008000000000000005000000050a00000140000000100000050000000008c8d8e8f909192939495969798999a9b00000000000000000000000000000000000000000000000000000000000000000000000200000008000000a000000050a000001a00000001000000f000000001b6b7b8b9babbbcbdbebfc0c1c2c3c4c500000000000000000000000000000000000000000000000000000000000000000000000200000000000000f000000050a000001600000001000000f0000000029a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a90000000000000000000000000000000000000000000000000000000000000000000000040000000e0000000000000050a000001b000000010000000000000003bdbebfc0c1c2c3c4c5c6c7c8c9cacbcc0000000000000000000000000000000000000000000000000000000000000000"},
+};
+}  // namespace hair_pins
+void TestHairLinkBoundChest() {
+  Group("hair_link_bound_chest");
+  for (const auto& p : hair_pins::kLinkPins2) {
+    std::vector<hair::KindRec> recs;
+    for (const auto& [hex, k] : p.recs) recs.push_back({FromHex(hex), static_cast<hair::Kind>(k)});
+    std::vector<uint8_t> got;
+    std::string what;
+    try {
+      got = hair::Link(recs, p.fgl);
+    } catch (const std::exception& e) {
+      what = e.what();
+    }
+    const std::vector<uint8_t> want = FromHex(p.want);
+    CKF(what.empty() && got == want, "%s: Link equals E's _link (first difference at 0x%zx) %s", p.name, FirstDiff(got, want),
+        what.c_str());
+  }
+}
+
+// hair_rebuild_variants: see above; E asserts the head's group link is 0 with no DOAX2 arm record and non-zero with one.
+void TestHairRebuildVariants() {
+  Group("hair_rebuild_variants");
+  const hair::Context ctx = HairSynthContext();
+  for (const auto& p : hair_pins::kRebuildPins) {
+    std::vector<uint8_t> got;
+    std::string what;
+    try {
+      got = hair::RebuildSpares(FromHex(p.spare), FromHex(p.x2), hair::kVleAAPrefix, ctx);
+    } catch (const std::exception& e) {
+      what = e.what();
+    }
+    const std::vector<uint8_t> want = FromHex(p.want);
+    CKF(what.empty() && got == want, "%s: RebuildSpares equals E's (%zu / %zu bytes, first difference at 0x%zx) %s", p.name,
+        got.size(), want.size(), FirstDiff(got, want), what.c_str());
+  }
+}
+
+// hair_sphere_order: the sphere radius is rad * mean(norm(J, axis=0)) (hair_port.py:93). Map (k, 2k, 3k) * p, centre 0.
+void TestHairSphereOrder() {
+  Group("hair_sphere_order");
+  CK(std::size(hair_pins::kSphereOrderPins) == 1);
+  for (const auto& p : hair_pins::kSphereOrderPins) {
+    const double k1 = p.k, k2 = 2 * p.k, k3 = 3 * p.k;
+    std::optional<std::vector<uint8_t>> got;
+    std::string what;
+    try {
+      got = hair::MapRecord(
+          FromHex(p.rec), [=](const core::Vec3& v) { return core::Vec3{k1 * v[0], k2 * v[1], k3 * v[2]}; }, {0, 0, 0},
+          {0, 0, 0});
+    } catch (const std::exception& e) {
+      what = e.what();
+    }
+    const std::vector<uint8_t> want = FromHex(p.want);
+    CKF(what.empty() && got && *got == want, "radius bits %08x, E %08x (NOT the mean of products, %s) %s",
+        got ? BeU32(*got, 0x3C) : 0u, BeU32(want, 0x3C), p.not_radius, what.c_str());
+  }
+}
+
+// hair_chain_bound: _chain's `assert k < 200` counts the record just read, so 199 records pass and 200 are refused
+// (E's outcomes, gen_chain_bound.py; the cat below is that script's).
+void TestHairChainBound() {
+  Group("hair_chain_bound");
+  for (const int n : {199, 200}) {
+    std::vector<uint8_t> b(0x80, 0);
+    auto put = [&](size_t o, uint32_t v) {
+      for (int k = 0; k < 4; ++k) b[o + k] = uint8_t(v >> (24 - 8 * k));
+    };
+    std::memcpy(&b[0], "MULTI_CLOTH", 11);
+    put(0x18, 1);
+    put(0x1C, 0x20);
+    put(0x20, 0x30);
+    put(0x30 + 0x14, 0x40);
+    put(0x30 + 0x38, 0x50);
+    std::memcpy(&b[0x30 + 0x40], "abc", 3);
+    for (int k = 0; k < n; ++k) {
+      const size_t at = b.size();
+      b.resize(at + 0x20, 0);
+      put(at + 8, k + 1 < n ? uint32_t(0x20 * (k + 1)) : 0u);
+      put(at + 0xC, 0x20);
+    }
+    std::string what;
+    size_t records = 0;
+    try {
+      auto m = hair::Doax2Cloths(b);
+      records = m["abc"].size();
+    } catch (const std::exception& e) {
+      what = e.what();
+    }
+    if (n == 199)
+      CKF(what.empty() && records == 199, "199 records: %zu read %s", records, what.c_str());
+    else
+      CKF(what == "AssertionError: hair port: chain does not end", "200 records: '%s' (E refuses)", what.c_str());
+  }
+}
+
+// hair_refusals (audit item 13): one input change per hair_port assert (and per conjunct: kRefusalPins2), each refused
+// with Python's exception text (E's).
+void TestHairRefusals() {
+  Group("hair_refusals");
+  const hair::Context ctx = HairSynthContext();
+  auto run = [&](const hair_pins::RefusalPin& p) {
+    std::string what = "(no refusal)";
+    try {
+      hair::RebuildSpares(FromHex(p.spare), FromHex(p.x2), hair::kVleAAPrefix, ctx);
+    } catch (const std::exception& e) {
+      what = e.what();
+    }
+    CKF(what == p.text, "%s: '%s' (E: '%s')", p.name, what.c_str(), p.text);
+  };
+  for (const auto& p : hair_pins::kRefusalPins) run(p);
+  for (const auto& p : hair_pins::kRefusalPins2) run(p);
+}
+
+// hair_node_of: convert.py's node_of from ROLE (core::RoleTable) equals E's ({0: 0, 4: 11, 8: 18, 10: 30, 14: 37}); the
+// first did per bone wins; a ROLE whose chest bone is not did 0 is refused with the rule's text.
+void TestHairNodeOf() {
+  Group("hair_node_of");
+  std::map<int64_t, int64_t> got;
+  std::string what;
+  try {
+    got = hair::NodeOf(core::RoleTable());
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  const std::map<int64_t, int64_t> want(hair_pins::kNodeOf.begin(), hair_pins::kNodeOf.end());
+  CKF(what.empty() && got == want && want.size() == 5, "NodeOf(RoleTable()): %zu entries (E: %zu) %s", got.size(), want.size(),
+      what.c_str());
+  got.clear();
+  what.clear();
+  try {
+    got = hair::NodeOf({{0, 0x9000}, {3, 0x9004}, {6, 0x9000}, {11, 0x9004}, {12, 0x9101}});
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  CKF(what.empty() && got.size() == 2 && got[0] == 0 && got[4] == 3, "first did per bone: %zu entries, 4 -> %lld %s",
+      got.size(), (long long)(got.count(4) ? got[4] : -1), what.c_str());
+  what.clear();
+  try {
+    hair::NodeOf({{6, 0x9000}, {11, 0x9004}});
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  CKF(Has(what, "AssertionError: ('rule H3: DOAX2 chest node', {"), "chest node not did 0: '%s'", what.c_str());
+}
+
+// hair_o4_channel: o4_of's channel is chan2id[0x9000 + bone], else the first CHANNEL_ALIAS alternate present (0x9004 ->
+// 0x9120, 0x900A -> 0x9121), else StopIteration. (ChannelMap fills an aliased code into chan2id itself, so production
+// never reaches the alternate: these chan2id tables are ones ChannelMap could not produce.)
+void TestHairO4Channel() {
+  Group("hair_o4_channel");
+  auto run = [](std::vector<std::pair<int64_t, int64_t>> kv, int64_t bone, std::string* what) {
+    core::PyDict<int64_t, int64_t> c2;
+    for (const auto& [k, v] : kv) c2.Set(k, v);
+    try {
+      return hair::O4Channel(c2, bone);
+    } catch (const std::exception& e) {
+      *what = e.what();
+    }
+    return int64_t(-2);
+  };
+  std::string w1, w2, w3, w4, w5;
+  CKF(run({{0x9004, 3}, {0x9120, 7}}, 4, &w1) == 3 && w1.empty(), "bone 4 with 0x9004: its own channel");
+  CKF(run({{0x9120, 7}}, 4, &w2) == 7 && w2.empty(), "bone 4 without 0x9004: the alias 0x9120");
+  CKF(run({{0x9121, 9}}, 10, &w3) == 9 && w3.empty(), "bone 10 without 0x900A: the alias 0x9121");
+  CKF(run({{0x9000, 1}}, 0, &w4) == 1 && w4.empty(), "bone 0: 0x9000");
+  run({{0x9120, 7}}, 8, &w5);
+  CKF(w5 == "StopIteration", "bone 8 with no channel: '%s' (want StopIteration)", w5.c_str());
+}
+
+// hair_with_spares_seam: catx::WithSpares calls the transform once, with exactly the reference's SPARE_CHUNK (to the end
+// of the file), and appends its result where the spare would go; with no spares in the reference it is never called.
+void TestHairWithSparesSeam() {
+  Group("hair_with_spares_seam");
+  const std::vector<uint8_t> sp = FromHex(hair_pins::kSynSpare);
+  std::vector<uint8_t> ref(0x80, 0);
+  ref[0x17] = 0x20;  // +0x14: MULTI_CLOTH at 0x20
+  std::memcpy(&ref[0x20], "MULTI_CLOTH", 11);
+  ref[0x20 + 0x23] = 0x60;  // MULTI_CLOTH +0x20: the spare at 0x20 + 0x60
+  ref.insert(ref.end(), sp.begin(), sp.end());
+  const std::vector<uint8_t> cloth(0x54, 0xC5);
+  int calls = 0;
+  std::vector<uint8_t> seen;
+  const catx::SpareTransform t = [&](std::span<const uint8_t> s) {
+    ++calls;
+    seen.assign(s.begin(), s.end());
+    std::vector<uint8_t> r(s.begin(), s.end());
+    r.insert(r.end(), {1, 2, 3});
+    return r;
+  };
+  std::optional<std::vector<uint8_t>> with, without;
+  std::string what;
+  try {
+    without = catx::WithSpares(&cloth, ref);
+    with = catx::WithSpares(&cloth, ref, &t);
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  std::vector<uint8_t> plus3 = without ? *without : std::vector<uint8_t>{};
+  plus3.insert(plus3.end(), {1, 2, 3});
+  CKF(what.empty() && calls == 1 && seen == sp, "transform called %d times (want 1) on %zu bytes (the spare: %zu) %s", calls,
+      seen.size(), sp.size(), what.c_str());
+  CKF(with && without && *with == plus3, "the transform's bytes replace the spare after the aligned cloth");
+  std::vector<uint8_t> none = ref;
+  none[0x20 + 0x23] = 0;  // MULTI_CLOTH +0x20 = 0: no spares
+  calls = 0;
+  std::optional<std::vector<uint8_t>> kept;
+  try {
+    kept = catx::WithSpares(&cloth, none, &t);
+  } catch (const std::exception& e) {
+    what = e.what();
+  }
+  CKF(calls == 0 && kept && *kept == cloth, "no spares in the reference: transform called %d times (want 0), cloth unchanged",
+      calls);
+}
+
+}  // namespace
+
+// Runs this file's groups; adds their counts to *checks and *failures.
+void RunFixesGroups(int* checks, int* failures) {
+  g_checks = 0;
+  g_failures = 0;
+  TestFixTableShape();
+  TestFixForLookup();
+  TestFixForDesignColour();
+  TestT1LayoutDetect();
+  TestT1WeightFormula();
+  TestT1Refusals();
+  TestT1ClipNegativeZero();
+  TestT1PassThrows();
+  TestW4FadeWidth();
+  TestW3ZeroTuckSignedZero();
+  TestW2Synth();
+  TestW2Refusals();
+  TestW2PlainSum();
+  TestW2DotFused();
+  TestE1PaletteOrder();
+  TestPicksHelenaBows();
+  TestNeckRingTies();
+  TestNeckRoundKeys();
+  TestNeckInterp();
+  TestNeckOpenLoops();
+  TestChainGroupKey();
+  TestChainSumOrder();
+  TestChainRestPullBytes();
+  TestChainSynth();
+  TestChainRefusals();
+  TestH2Box();
+  TestH2Translation();
+  TestH2Apply();
+  TestEarWobbleSphere();
+  TestHairArgmaxTie();
+  TestHairJacStep();
+  TestHairLinkGroups();
+  TestHairClothFind();
+  TestHairRebuildSynth();
+  TestHairLinkBoundChest();
+  TestHairRebuildVariants();
+  TestHairSphereOrder();
+  TestHairChainBound();
+  TestHairRefusals();
+  TestHairNodeOf();
+  TestHairO4Channel();
+  TestHairWithSparesSeam();
+  std::printf("suitconv_fixes: %d checks, %d failures\n", g_checks, g_failures);
+  *checks += g_checks;
+  *failures += g_failures;
+}

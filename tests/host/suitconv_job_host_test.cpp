@@ -12,12 +12,12 @@
 // no_write_access, wrong_disc, game_files_differ, read_fails_mid_import, swap_blocked_then_completed,
 // swap_second_rename_fails_undone, each_swap_state, new_without_marker_refused, python_import_kept,
 // second_import_over_kept_python_old, writes_only_under_user_data, manifest_order_independent_of_finish, workers,
-// verify_import_folder; and the real sections, gated by DOA4_SUITCONV_DISC, DOA4_SUITCONV_GAME_DIR and DOA4_SUITCONV_ORACLE_DIR
-// ("<group>: SKIPPED (...)" when unset), which use the player's disc and game files and the reference converter's folder
-// (68 suit files and manifest.txt; Helena's four own suits and the manifest from DOA4_SUITCONV_T2FIX_DIR/m1, Task 6b, which
-// the real sections need too): real_import_equals_oracle (one production import, 69 files plus the marker equal the
-// reference by size and SHA-1), real_import_worker_counts (1, 4 and 8 workers, equal folders), real_reverse_order_one_process
-// (ConvertSuit over the 34 in reverse order), real_fma3_toggle (the C runtime's FMA3 switch off and on, on the converting
+// verify_import_folder; and the real sections, gated by DOA4_SUITCONV_DISC, DOA4_SUITCONV_GAME_DIR and
+// DOA4_SUITCONV_ORACLE040_DIR ("<group>: SKIPPED (...)" when unset), which use the player's disc and game files and the 0.4.0
+// oracle (see LoadOracle): real_import_equals_oracle (one production import, the 116 suit files equal the oracle's by size and
+// SHA-1, manifest.txt equals the oracle's with the importer's word on line 2, no suit listed or logged as differing from the
+// recipe's hashes), real_import_worker_counts (1, 4 and 8 workers, equal folders), real_reverse_order_one_process
+// (ConvertSuit over the 58 in reverse order), real_fma3_toggle (the C runtime's FMA3 switch off and on, on the converting
 // threads), real_dirty_mxcsr (FTZ, DAZ and round-up on the calling thread and on direct ConvertSuit threads),
 // real_time_and_memory (wall time, phases, each suit's conversion time against the Python converter's, the working set).
 // The final review's groups (each runs alone as DOA4_SUITCONV_ONLY=final_guard, final_destroy, final_throwing_log, final_ownerless,
@@ -176,7 +176,7 @@ static void WriteText(const fs::path& p, const std::string& text) {
 // The fake world
 // ---------------------------------------------------------------------------------------------------------------
 
-constexpr int kSuits = 34;
+constexpr int kSuits = 58;
 static const char* kMarker = ".doa4-suitconv";
 
 // What the fake sources share: read counters, and the two ways a read can go wrong after a test arms it. A stalled read
@@ -366,7 +366,7 @@ struct World {
     return h;
   }
 
-  // The 34 picks as a manifest: the converted suits only (not in `skip`), with the fake outputs' sizes and hashes.
+  // The 58 picks as a manifest: the converted suits only (not in `skip`), with the fake outputs' sizes and hashes.
   std::string ExpectedManifest(const std::set<int>& skip = {}) const {
     dsuits::Manifest m;
     m.converter = std::string(kConverterWord);
@@ -564,12 +564,13 @@ static void TestBytesNeeded() {
   uint64_t refs = 0;
   for (const SuitRecipe& s : Suits()) refs += s.out_tpr_size + s.out_cat_size;
   const std::string manifest = ReferenceManifestText(Suits());
-  // The two pins: the reference manifest is 5,752 bytes, and the space an import needs is 381,096,088 (the 68 reference
-  // sizes, that manifest once, and 64 MiB).
-  CKF(manifest.size() == 5752, "manifest %zu", manifest.size());
-  CKF(BytesNeeded() == 381096088ull, "BytesNeeded %llu", (unsigned long long)BytesNeeded());
+  // The two pins: the reference manifest is 9,851 bytes (oracle_058's 9,854, its converter word 3 characters longer), and the
+  // space an import needs is 628,101,067 (the 116 reference sizes, 560,982,352, that manifest once, and 64 MiB). Counting the
+  // manifest twice gives 628,110,918. (From the oracle's files by np_runs/x040/task10c/gen_rows.py.)
+  CKF(manifest.size() == 9851, "manifest %zu", manifest.size());
+  CKF(BytesNeeded() == 628101067ull, "BytesNeeded %llu", (unsigned long long)BytesNeeded());
   CK(BytesNeeded() == refs + manifest.size() + (uint64_t(64) << 20));
-  CK(BytesNeeded() != 381101840ull);
+  CK(BytesNeeded() != 628110918ull);
   // The table overload follows the table it is given (a fake table has other sizes, hence another manifest length).
   World w("bytes_needed");
   uint64_t fake_refs = 0;
@@ -583,6 +584,24 @@ static void TestBytesNeeded() {
 
 static void TestDefaultsAreProduction() {
   Group("defaults_are_production");
+  {
+    // X040 Task 2: the import checks the recipe entries plus the 0.4.0 fixes' six, and converts at kX040.
+    const Hooks d;
+    CKF(d.disc.size() == 137 && d.game.size() == 24, "default tables %zu / %zu", d.disc.size(), d.game.size());
+    CK(d.disc.data() == CheckedDiscEntries().data() && d.game.data() == CheckedGameEntries().data());
+    auto same = [](const EntryRef& a, const EntryRef& b) {
+      return a.arc == b.arc && a.index == b.index && a.size == b.size && std::string(a.sha1) == b.sha1;
+    };
+    bool fix_tail = d.disc.size() == 137 && d.game.size() == 24 && FixDiscEntries().size() == 3 && FixGameEntries().size() == 3;
+    for (size_t i = 0; fix_tail && i < 3; ++i)
+      fix_tail = same(d.disc[134 + i], FixDiscEntries()[i]) && same(d.game[21 + i], FixGameEntries()[i]);
+    CK(fix_tail);
+    bool head = d.disc.size() >= 134 && d.game.size() >= 21;
+    for (size_t i = 0; head && i < 134; ++i) head = same(d.disc[i], DiscEntries()[i]);
+    for (size_t i = 0; head && i < 21; ++i) head = same(d.game[i], GameEntries()[i]);
+    CK(head);
+    CK(kImportLevel == Level::kX040);
+  }
   World w("defaults_are_production");
   // 1. Everything defaulted, through Start: the real tables, the real disk, InputSet::Open over paths that do not exist.
   const Snap before = SnapTree(w.root);
@@ -591,7 +610,7 @@ static void TestDefaultsAreProduction() {
   const ImportResult r = job->result();
   CKF(Is(r, Outcome::kWrongDisc), "outcome %d (%s)", int(r.outcome), r.detail.c_str());
   CK(!r.detail.empty());
-  CKF(r.bytes_needed == 381096088ull, "bytes_needed %llu", (unsigned long long)r.bytes_needed);
+  CKF(r.bytes_needed == 628101067ull, "bytes_needed %llu", (unsigned long long)r.bytes_needed);
   CK(r.bytes_free > 0);  // the production free_bytes ran
   CK_SAME(before, SnapTree(w.root), "the root after a refused default import");
   // 2. The fake tables with the production read and convert hooks: the real ReadSuitInputs cannot read the real entries out of
@@ -626,7 +645,7 @@ static void TestFullImport() {
   CheckImportFolder(w, w.Cur(), {}, "the import");
   CK(!Exists(w.New()) && !Exists(w.Old()));
   CK(!HasTmp(w.ud));
-  CK(SuitLines(ReadText(w.Cur() / "manifest.txt")) == 34);
+  CK(SuitLines(ReadText(w.Cur() / "manifest.txt")) == 58);
   // A healthy run logs no recovery line and no reference difference (the needles of the later tests).
   CK(w.LogCount("swap recovery") == 0);
   CK(w.LogCount("differs from the reference") == 0);
@@ -666,10 +685,10 @@ static void TestProgressMonotonic() {
         counts_ordered = false;
     }
     if (samples[i].phase == Phase::kConverting) {
-      // Conversion is 80% of the bar after the checks' 15%: with d suits done the fraction is at least 0.15 + 0.80 (d-1)/34
+      // Conversion is 80% of the bar after the checks' 15%: with d suits done the fraction is at least 0.15 + 0.80 (d-1)/58
       // (a sample may fall between a suit's count and its fraction). A fraction that restarts per phase and is only kept
-      // from falling by a running maximum would sit at 0.15 until its own 0.80 x d/34 overtook it.
-      const double floor_f = kCheckW + kConvW * double((std::max)(samples[i].suits_done - 1, 0)) / 34.0;
+      // from falling by a running maximum would sit at 0.15 until its own 0.80 x d/58 overtook it.
+      const double floor_f = kCheckW + kConvW * double((std::max)(samples[i].suits_done - 1, 0)) / 58.0;
       if (samples[i].fraction < floor_f - 1e-9) proportional = false;
       if (samples[i].suits_done >= 10) ++late_samples;
       if (first_converting < 0) first_converting = samples[i].fraction;
@@ -691,7 +710,7 @@ static void TestProgressMonotonic() {
   const Progress last = samples.back();
   CK(last.phase == Phase::kDone);
   CK(last.fraction == 1.0);
-  CK(last.suits_done == 34 && last.suits_total == 34);
+  CK(last.suits_done == 58 && last.suits_total == 58);
   CK(last.bytes_total > 0 && last.bytes_done == last.bytes_total);
   CK(samples.front().fraction < 0.15);
 }
@@ -844,8 +863,8 @@ static void TestOneSuitFails() {
     CK(r.skipped[0].stage == "cloth");
     CK(r.skipped[0].why == "synthetic failure of suit 7");
   }
-  CK(SuitLines(ReadText(w.Cur() / "manifest.txt")) == 33);
-  CheckImportFolder(w, w.Cur(), {7}, "33 suits");
+  CK(SuitLines(ReadText(w.Cur() / "manifest.txt")) == 57);
+  CheckImportFolder(w, w.Cur(), {7}, "57 suits");
   CK(!Exists(w.Cur() / dsuits::PickSuits()[7].tpr.name));
   CK(!Exists(w.New()) && !HasTmp(w.ud));
 }
@@ -864,7 +883,7 @@ static void TestConverterThrows() {
     CK(r.skipped[1].why == "synthetic converter failure");
     CK(r.skipped[0].stage == "convert" && r.skipped[1].stage == "convert");
   }
-  CheckImportFolder(w, w.Cur(), {3, 5}, "32 suits");
+  CheckImportFolder(w, w.Cur(), {3, 5}, "56 suits");
 }
 
 static void TestAllFail() {
@@ -875,8 +894,8 @@ static void TestAllFail() {
   const Snap before = SnapTree(w.ud);
   const ImportResult r = RunJob(w, w.MakeHooks(), 3);
   CKF(Is(r, Outcome::kNothingImported), "outcome %d (%s)", int(r.outcome), r.detail.c_str());
-  CKF(r.skipped.size() == 34, "%zu skipped", r.skipped.size());
-  if (r.skipped.size() == 34) CK(r.skipped.front().label == LabelOf(0) && r.skipped.back().label == LabelOf(33));
+  CKF(r.skipped.size() == 58, "%zu skipped", r.skipped.size());
+  if (r.skipped.size() == 58) CK(r.skipped.front().label == LabelOf(0) && r.skipped.back().label == LabelOf(57));
   CK(!Exists(w.New()) && !Exists(w.Old()));
   CK_SAME(before, SnapTree(w.ud), "user data after an import that converted nothing (nothing renamed)");
 }
@@ -884,25 +903,29 @@ static void TestAllFail() {
 static void TestOverBudgetSkipped() {
   Group("over_budget_skipped");
   World w("over_budget_skipped");
-  // vks is suits 0-3 (.tpr sizes 2000, 2037, 2074, 2111); vay is suits 4-6 (.cat sizes 544, 555, 566). A file is over budget
-  // when it is LARGER than the budget: suit 2 (== budget) is kept, suit 3 skipped; suit 5 kept, suit 6 skipped.
+  // vks is suits 0-3 (.tpr sizes 2000, 2037, 2074, 2111) and the extra suits 34-36 (3258, 3295, 3332); vay is suits 4-6 (.cat
+  // sizes 544, 555, 566). A file is over budget when it is LARGER than the budget: suit 2 (== budget) is kept, suit 3 skipped;
+  // suit 5 kept, suit 6 skipped; her three extra suits are larger still, so skipped too (X040 Task 10c).
   CK(w.outs[2].tpr.size() == 2074 && w.outs[3].tpr.size() == 2111 && w.outs[5].cat.size() == 555 &&
      w.outs[6].cat.size() == 566);
   CK(std::string(w.suits[3].girl) == "vks" && std::string(w.suits[6].girl) == "vay");
+  CK(w.outs[34].tpr.size() == 3258 && w.outs[35].tpr.size() == 3295 && w.outs[36].tpr.size() == 3332 &&
+     std::string(w.suits[34].girl) == "vks" && std::string(w.suits[36].girl) == "vks" && std::string(w.suits[37].girl) == "vht");
   for (GirlRecipe& g : w.girls) {
     if (std::string(g.girl) == "vks") g.budget_tpr = 2074;
     if (std::string(g.girl) == "vay") g.budget_cat = 555;
   }
   const ImportResult r = RunJob(w, w.MakeHooks(), 2);
   CKF(Is(r, Outcome::kImportedWithSkips), "outcome %d (%s)", int(r.outcome), r.detail.c_str());
-  CKF(r.skipped.size() == 2, "%zu skipped", r.skipped.size());
-  if (r.skipped.size() == 2) {
+  CKF(r.skipped.size() == 5, "%zu skipped", r.skipped.size());
+  if (r.skipped.size() == 5) {
     CK(r.skipped[0].label == LabelOf(3) && r.skipped[1].label == LabelOf(6));
     CK(r.skipped[0].stage == "budget" && r.skipped[1].stage == "budget");
+    for (int i = 2; i < 5; ++i) CK(r.skipped[size_t(i)].label == LabelOf(32 + i) && r.skipped[size_t(i)].stage == "budget");
     CK(r.skipped[0].why.find("2111") != std::string::npos);
     CK(r.skipped[1].why.find("566") != std::string::npos);
   }
-  CheckImportFolder(w, w.Cur(), {3, 6}, "32 suits");
+  CheckImportFolder(w, w.Cur(), {3, 6, 34, 35, 36}, "53 suits");
 }
 
 static void TestReferenceMismatchKept() {
@@ -925,7 +948,7 @@ static void TestReferenceMismatchKept() {
   CK(w.LogCount("suit " + LabelOf(11) + ": output differs from the reference build (" + cat_sha + ")") == 1);
   CK(w.LogCount("suit " + LabelOf(12) + ": output differs from the reference build (" + tpr_sha + ")") == 1);
   CKF(w.LogCount("differs from the reference") == 2, "%d log lines", w.LogCount("differs from the reference"));
-  CheckImportFolder(w, w.Cur(), {}, "all 34 kept");  // the suits are in the folder and the manifest, with their own hashes
+  CheckImportFolder(w, w.Cur(), {}, "all 58 kept");  // the suits are in the folder and the manifest, with their own hashes
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -934,7 +957,7 @@ static void TestReferenceMismatchKept() {
 
 static void TestWriteFaultMidWay() {
   Group("write_fault_mid_way");
-  // The writes of a full import, counted: the marker (1), two per suit (68), the manifest (70). "The 20th file" is the 20th of
+  // The writes of a full import, counted: the marker (1), two per suit (116), the manifest (118). "The 20th file" is the 20th of
   // these; the marker counts.
   {
     World w("write_fault_20");
@@ -949,17 +972,17 @@ static void TestWriteFaultMidWay() {
     CK_SAME(before, SnapTree(w.ud), "user data after a failed write (old import intact, .new gone)");
   }
   {
-    World w("write_fault_70");  // the 70th write is the manifest: the last one
+    World w("write_fault_118");  // the 118th write is the manifest: the last one
     Hooks h = w.MakeHooks();
-    h.write_fault_at = 70;
+    h.write_fault_at = 118;
     const ImportResult r = RunJob(w, std::move(h), 3);
     CKF(Is(r, Outcome::kFailed), "outcome %d (%s)", int(r.outcome), r.detail.c_str());
     CK(!Exists(w.New()) && !Exists(w.Cur()));
   }
   {
-    World w("write_fault_71");  // an import has 70 writes: a fault on the 71st never fires
+    World w("write_fault_119");  // an import has 118 writes: a fault on the 119th never fires
     Hooks h = w.MakeHooks();
-    h.write_fault_at = 71;
+    h.write_fault_at = 119;
     const ImportResult r = RunJob(w, std::move(h), 3);
     CKF(Is(r, Outcome::kImported), "outcome %d (%s)", int(r.outcome), r.detail.c_str());
   }
@@ -967,7 +990,7 @@ static void TestWriteFaultMidWay() {
 
 static void TestCrashLeavesNoPartialFile() {
   Group("crash_leaves_no_partial_file");
-  for (int n : {20, 70}) {
+  for (int n : {20, 118}) {
     World w("crash_at_" + std::to_string(n));
     w.WriteCurrent(w.Cur(), "cur", true);
     const Snap cur_before = SnapTree(w.Cur());
@@ -992,12 +1015,12 @@ static void TestCrashLeavesNoPartialFile() {
         CKF(it->second == std::string(want.begin(), want.end()), "n=%d: %s is truncated under its final name", n, name.c_str());
       }
     }
-    CKF(complete >= (n == 70 ? 68 : 8), "n=%d: %d complete files", n, complete);
+    CKF(complete >= (n == 118 ? 116 : 8), "n=%d: %d complete files", n, complete);
     int halves = 0;
     for (const auto& [k, v] : s)
       if (k.size() > 4 && k.compare(k.size() - 4, 4, ".tmp") == 0) ++halves;
     CKF(halves >= 1, "n=%d: %d .tmp files (the crash truncated none)", n, halves);
-    if (n == 70) CK(s.count("manifest.txt.tmp") == 1 && s.at("manifest.txt.tmp").size() > 0);
+    if (n == 118) CK(s.count("manifest.txt.tmp") == 1 && s.at("manifest.txt.tmp").size() > 0);
     CK_SAME(cur_before, SnapTree(w.Cur()), "the current import");
     // Recovery from this state: .new has no manifest, so it is deleted; the current import stays.
     const std::string why = CompletePendingSwap(w.ud);
@@ -1113,7 +1136,7 @@ static void TestReadFailsMidImport() {
     const Snap before = SnapTree(w.ud);
     const ImportResult r = RunJob(w, w.MakeHooks(), 3);
     CKF(Is(r, Outcome::kReadError), "outcome %d (%s)", int(r.outcome), r.detail.c_str());  // not a per-suit skip
-    CK(r.skipped.size() < 34);
+    CK(r.skipped.size() < 58);
     CK(!Exists(w.New()));
     CK_SAME(before, SnapTree(w.ud), "user data after a failed read");
   }
@@ -1150,7 +1173,7 @@ static void TestSwapBlockedThenCompleted() {
   CK(!Exists(w.Old()));
   CK(Exists(w.New()));
   CK(VerifyImportFolder(w.New()).empty());  // .new is complete and verified
-  CK(SuitLines(ReadText(w.New() / "manifest.txt")) == 34);
+  CK(SuitLines(ReadText(w.New() / "manifest.txt")) == 58);
   // While the file is still open the swap is still blocked, and nothing changes.
   const Snap all_before = SnapTree(w.ud);
   const std::string still = CompletePendingSwap(w.ud);
@@ -1269,8 +1292,8 @@ static void TestEachSwapState() {
     CK(held != nullptr);
     const ImportResult r = RunJob(w, w.MakeHooks(), 2);
     CKF(Is(r, Outcome::kSwapPending), "outcome %d (%s)", int(r.outcome), r.detail.c_str());
-    // .new now holds the FRESH import (34 suits), not the leftover (5).
-    CK(SuitLines(ReadText(w.New() / "manifest.txt")) == 34);
+    // .new now holds the FRESH import (58 suits), not the leftover (5).
+    CK(SuitLines(ReadText(w.New() / "manifest.txt")) == 58);
     CK(w.LogCount("blocked") >= 1);
     held.reset();
     CK(CompletePendingSwap(w.ud).empty());
@@ -1393,7 +1416,7 @@ static void TestWritesOnlyUnderUserData() {
     ++under_ud;
     CKF(k == "ud/doax2_suits" || k.rfind("ud/doax2_suits/", 0) == 0, "unexpected entry %s", k.c_str());
   }
-  CKF(under_ud == 71, "%d entries under ud", under_ud);  // the folder and its 70 files
+  CKF(under_ud == 119, "%d entries under ud", under_ud);  // the folder and its 118 files
   CheckImportFolder(w, w.Cur(), {}, "the import");
 }
 
@@ -1402,19 +1425,19 @@ static void TestManifestOrderIndependentOfFinish() {
   World w("manifest_order");
   std::mt19937 rng(20261107);
   for (int i = 2; i < kSuits; ++i) w.delay_ms[size_t(i)] = int(rng() % 12);
-  w.hold_last = {0, 1};  // 4 workers: two hold suits 0 and 1, two convert the other 32
+  w.hold_last = {0, 1};  // 4 workers: two hold suits 0 and 1, two convert the other 56
   const ImportResult r = RunJob(w, w.MakeHooks(), 4);
   CKF(Is(r, Outcome::kImported), "outcome %d (%s)", int(r.outcome), r.detail.c_str());
-  // The fixture's precondition: suits finished out of picks order. Suits 0 and 1 are held until the other 32 have
-  // finished, so each is behind all 32 of them: 64 inversions, 65 if suit 1 finished before suit 0. A count, not a
+  // The fixture's precondition: suits finished out of picks order. Suits 0 and 1 are held until the other 56 have
+  // finished, so each is behind all 56 of them: 112 inversions, 113 if suit 1 finished before suit 0. A count, not a
   // timing: the CI runner's coarse sleeps once left a 100 ms delay with only 17.
   int inversions = 0;
-  CK(w.finish_order.size() == 34);
+  CK(w.finish_order.size() == 58);
   CK(!w.hold_timed_out);
   for (size_t i = 0; i < w.finish_order.size(); ++i)
     for (size_t j = i + 1; j < w.finish_order.size(); ++j)
       if (w.finish_order[i] > w.finish_order[j]) ++inversions;
-  CKF(inversions >= 64, "%d inversions", inversions);
+  CKF(inversions >= 112, "%d inversions", inversions);
   CK(!std::is_sorted(w.finish_order.begin(), w.finish_order.end()));
   CK(ReadText(w.Cur() / "manifest.txt") == w.ExpectedManifest());
   CheckImportFolder(w, w.Cur(), {}, "the import");
@@ -1660,7 +1683,7 @@ static void TestCancelFromInsideTheWork() {
     CK(WaitDone(*job, 30000));
     const ImportResult r = job->result();
     CKF(Is(r, Outcome::kCancelled), "outcome %d (%s)", int(r.outcome), r.detail.c_str());
-    CK(job->progress().suits_done >= 5 && job->progress().suits_done < 34);  // it stopped part-way (the tenth conversion finished, its write never started)
+    CK(job->progress().suits_done >= 5 && job->progress().suits_done < 58);  // it stopped part-way (the tenth conversion finished, its write never started)
     CK(!Exists(w.New()));
     CK_SAME(before, SnapTree(w.ud), "user data after a cancel from the converter");
   }
@@ -1674,7 +1697,7 @@ static void TestCancelFromInsideTheWork() {
     };
     std::atomic<ImportJob*> job_ptr{nullptr};
     w.on_write_hook = [&](int n) {
-      if (n == 70) {  // the manifest is in place: the verification of .new is next
+      if (n == 118) {  // the manifest is in place: the verification of .new is next
         if (ImportJob* j = job_ptr.load()) j->Cancel();
       }
     };
@@ -2369,10 +2392,10 @@ static void TestVerifyImportFolder() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The real sections (gated by DOA4_SUITCONV_DISC, DOA4_SUITCONV_GAME_DIR and DOA4_SUITCONV_ORACLE_DIR)
+// The real sections (gated by DOA4_SUITCONV_DISC, DOA4_SUITCONV_GAME_DIR and DOA4_SUITCONV_ORACLE040_DIR)
 // ---------------------------------------------------------------------------------------------------------------
 // They run the production job and the converter on the player's own disc and DOA4 game files and compare the files with the
-// folder the Python converter wrote (ORACLE_DIR: the 68 suit files and manifest.txt), by size and SHA-1. Every import goes to
+// 0.4.0 oracle (ORACLE040_DIR: the 116 suit files and manifest.txt), by size and SHA-1. Every import goes to
 // %TEMP%\doa4_suitconv_real\<case>\ud, deleted when its case starts. Nothing under the disc, the game folder or the oracle
 // folder is written. A section whose variables are unset prints "<group>: SKIPPED (...)" and counts as skipped.
 // DOA4_SUITCONV_ONLY=real runs only these sections (a measurement that must not share the process with the fake-world groups),
@@ -2386,7 +2409,7 @@ struct FileInfo {
 using Files = std::map<std::string, FileInfo>;
 
 struct RealEnv {
-  std::string disc, game, oracle;
+  std::string disc, game, oracle040;
 };
 
 // DOA4_SUITCONV_ONLY: unset runs everything; otherwise a comma separated list of "real" (every real section), "fake" (every
@@ -2402,15 +2425,17 @@ static bool GetRealEnv(const char* group, RealEnv* e) {
   if (!OnlyHas("real") && !OnlyHas(group)) return false;
   const char* d = std::getenv("DOA4_SUITCONV_DISC");
   const char* g = std::getenv("DOA4_SUITCONV_GAME_DIR");
-  const char* o = std::getenv("DOA4_SUITCONV_ORACLE_DIR");
+  const char* o = std::getenv("DOA4_SUITCONV_ORACLE040_DIR");
+  // X040 Tasks 7a / 7b / 8 (audit item 6 of 7a and 7b, item 8 of Task 8): R34E, R34N and R34 have no member left (every
+  // suit is on oracle_040), so DOA4_SUITCONV_EREF_DIR, DOA4_SUITCONV_NREF_DIR and DOA4_SUITCONV_T1REF_DIR are read nowhere.
   if (!d || !*d || !g || !*g || !o || !*o) {
-    std::printf("%s: SKIPPED (DOA4_SUITCONV_DISC, DOA4_SUITCONV_GAME_DIR or DOA4_SUITCONV_ORACLE_DIR unset)\n", group);
+    std::printf("%s: SKIPPED (DOA4_SUITCONV_DISC, DOA4_SUITCONV_GAME_DIR or DOA4_SUITCONV_ORACLE040_DIR unset)\n", group);
     ++g_skipped;
     return false;
   }
   e->disc = d;
   e->game = g;
-  e->oracle = o;
+  e->oracle040 = o;
   Group(group);
   std::printf("%s: disc %s\n", group, e->disc.c_str());
   return true;
@@ -2470,43 +2495,75 @@ static void TestOracleWordException() {
     CKF(WithImporterWord(bad).empty(), "accepted '%s'", bad);
 }
 
-static Files LoadOracle(const RealEnv& env) {
-  std::string problem;
-  Files f = ListFiles(fs::path(env.oracle), &problem);
-  CKF(problem.empty(), "oracle folder:%s", problem.c_str());
-  CKF(f.size() == 69 && f.count("manifest.txt") == 1, "oracle folder holds %zu files (69 expected: 68 suit files and manifest.txt)",
-      f.size());
-  // Task 6b: Helena's four own suits (vhe_cm_a, vhe_on_d, vhe_sk_a, vhe_dl_l) and the manifest that names them are today's
-  // convert.py's (its type-2 map grammar reads hel05's state switches): DOA4_SUITCONV_T2FIX_DIR/m1. Without it the
-  // reference keeps the shipped Helena files, which the importer no longer writes, and the comparison fails.
-  const char* t2 = std::getenv("DOA4_SUITCONV_T2FIX_DIR");
-  CKF(t2 && *t2, "DOA4_SUITCONV_T2FIX_DIR unset: the reference holds the shipped Helena files");
-  if (t2 && *t2) {
-    std::string p2;
-    const Files nf = ListFiles(fs::path(t2) / "m1", &p2);
-    CKF(p2.empty(), "T2FIX folder:%s", p2.c_str());
-    int replaced = 0;
-    for (const char* d : {"vhe_cm_a_0", "vhe_on_d_0", "vhe_sk_a_0", "vhe_dl_l_0"})
-      for (const char* ext : {".tpr", ".cat"}) {
-        const std::string name = std::string(d) + ext;
-        const auto it = nf.find(name);
-        CKF(it != nf.end() && f.count(name), "%s: not in both folders", name.c_str());
-        if (it != nf.end() && f.count(name)) f[name] = it->second, ++replaced;
-      }
-    const auto m = nf.find("manifest.txt");
-    CKF(m != nf.end(), "no manifest.txt in DOA4_SUITCONV_T2FIX_DIR/m1");
-    if (m != nf.end()) {
-      // Task 6c: the reference manifest is today's, with its converter line given the importer's word. The word is a build
-      // marker, not converter output (kConverterWord proto-1e marks the Helena map fix; the Python tool still writes
-      // proto-1d), so that line is the one exception; every other byte is compared through the SHA-1 below.
-      const std::string want = WithImporterWord(ReadText(fs::path(t2) / "m1" / "manifest.txt"));
-      CKF(!want.empty(), "DOA4_SUITCONV_T2FIX_DIR/m1/manifest.txt: line 2 is not one \"converter <word>\" line");
-      f["manifest.txt"] = FileInfo{uint64_t(want.size()), doa4::gamefiles::Sha1Hex(want.data(), want.size())};
-      ++replaced;
+// The reference of the real sections is the 0.4.0 oracle (DOA4_SUITCONV_ORACLE040_DIR, doax2_work/oracle_058): the job
+// converts at kImportLevel (kX040), and all 58 suits equal it (X040 Tasks 3-8 and 10c moved them there; the references that stood in
+// for it on the way are read nowhere). Its SHA1SUMS.txt is pinned by its own SHA-1 and checked before any other file of the
+// folder is read; every file is then checked against its line.
+static constexpr const char* kOracle040Sums =
+    "07b838c2ddfdc694be405b228185a3bc776c6874";  // oracle_058: the 34 of oracle_040 and the 24 extra suits (X040 Task 10c)
+
+// name -> SHA-1 of <dir>/SHA1SUMS.txt, after its own SHA-1 is checked against `pinned`.
+static std::map<std::string, std::string> ReadSums(const std::string& dir, const char* pinned) {
+  std::map<std::string, std::string> m;
+  std::vector<uint8_t> b;
+  CKF(ReadAll(fs::path(dir) / "SHA1SUMS.txt", &b), "%s: no SHA1SUMS.txt", dir.c_str());
+  const std::string got = doa4::gamefiles::Sha1Hex(b.data(), b.size());
+  CKF(got == pinned, "%s/SHA1SUMS.txt is %s, pinned %s", dir.c_str(), got.c_str(), pinned);
+  if (got != pinned) return m;
+  std::string line;
+  for (uint8_t ch : b) {
+    if (ch != '\n') {
+      line += char(ch);
+      continue;
     }
-    CKF(replaced == 9, "%d reference files taken from DOA4_SUITCONV_T2FIX_DIR", replaced);
+    CKF(line.size() > 42 && line.compare(40, 2, " *") == 0, "%s: SHA1SUMS line '%s'", dir.c_str(), line.c_str());
+    if (line.size() > 42) m[line.substr(42)] = line.substr(0, 40);
+    line.clear();
   }
-  return f;
+  return m;
+}
+
+// The reference: the 116 suit files (named by the picks) and the manifest an import must write.
+struct Oracle {
+  Files suits;
+  FileInfo manifest;  // the oracle's manifest.txt with the importer's word on line 2
+};
+
+// Every file of SHA1SUMS.txt is read and its SHA-1 checked against the pinned sums; the names must be exactly the picks' 116
+// and manifest.txt. The converter word is a build marker, not converter output, so the manifest's line 2 is the one
+// exception (WithImporterWord); every other byte of it is compared. Loaded once.
+static const Oracle& LoadOracle(const RealEnv& env) {
+  static std::map<std::string, Oracle> cache;
+  if (const auto it = cache.find(env.oracle040); it != cache.end()) return it->second;
+  Oracle o;
+  const auto s40 = ReadSums(env.oracle040, kOracle040Sums);
+  CKF(s40.size() == 117 && s40.count("manifest.txt") == 1, "SHA1SUMS lines: oracle_058 %zu (117: 116 suit files + manifest.txt)",
+      s40.size());
+  std::set<std::string> names;
+  for (const dsuits::Suit& s : dsuits::PickSuits()) {
+    names.insert(s.tpr.name);
+    names.insert(s.cat.name);
+  }
+  int n[2] = {0, 0};
+  for (const auto& [name, sha] : s40) {
+    std::vector<uint8_t> b;
+    const bool read = ReadAll(fs::path(env.oracle040) / name, &b);
+    const std::string got = doa4::gamefiles::Sha1Hex(b.data(), b.size());
+    CKF(read && got == sha, "reference %s/%s: %s, SHA1SUMS says %s", env.oracle040.c_str(), name.c_str(), got.c_str(),
+        sha.c_str());
+    if (name == "manifest.txt") {
+      const std::string want = WithImporterWord(std::string(b.begin(), b.end()));
+      CKF(!want.empty(), "%s/manifest.txt: line 2 is not one \"converter <word>\" line", env.oracle040.c_str());
+      o.manifest = FileInfo{uint64_t(want.size()), doa4::gamefiles::Sha1Hex(want.data(), want.size())};
+      continue;
+    }
+    o.suits[name] = FileInfo{uint64_t(b.size()), got};
+    ++n[names.count(name) ? 0 : 1];
+  }
+  // n[1] (files of no pick) is printed, not tested: with the 117-line check above and n[0] == 116 it can only be 0
+  // (ledger 146: the old `&& n[1] == 0` conjunct could never fail on its own).
+  CKF(n[0] == 116, "reference files: %d of the 58 picks (116), %d of no pick (0)", n[0], n[1]);
+  return cache[env.oracle040] = o;
 }
 
 // `got` equals `want` file by file (size and SHA-1), plus `extra` names in got only, and nothing else: the first differences
@@ -2543,6 +2600,7 @@ struct RealRun {
   double wall_s = 0;
   fs::path ud;
   std::string verify;                                  // VerifyImportFolder of the new import
+  std::vector<std::string> log;                         // the job's log lines
   std::vector<double> suit_ms;                          // per suit, picks order, when timed
   std::map<int, Clock::time_point> phase_at;            // when each phase began (Phase as int)
   Clock::time_point start, end;
@@ -2575,6 +2633,10 @@ static RealRun RunRealImport(const RealEnv& env, const std::string& case_name, c
   req.workers = opt.workers;
   run.suit_ms.assign(Suits().size(), 0.0);
   std::mutex mu;
+  req.log = [&](std::string_view line) {
+    std::lock_guard<std::mutex> lk(mu);
+    run.log.emplace_back(line);
+  };
   Hooks h;
   const bool wrap = opt.timed || opt.fma3 >= 0;
   if (wrap) {
@@ -2582,7 +2644,7 @@ static RealRun RunRealImport(const RealEnv& env, const std::string& case_name, c
                     ConvertFailure* f) -> std::optional<SuitOutput> {
       if (opt.fma3 >= 0) _set_FMA3_enable(opt.fma3);
       const auto t0 = Clock::now();
-      auto r = ConvertSuit(s, g, in, Level::kM1, &tok, nullptr, f);
+      auto r = ConvertSuit(s, g, in, kImportLevel, &tok, nullptr, f);  // the production level (X040-R23)
       const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
       run.suit_ms[size_t(&s - Suits().data())] = ms;
       return r;
@@ -2630,19 +2692,30 @@ static RealRun RunRealImport(const RealEnv& env, const std::string& case_name, c
   return run;
 }
 
-// An import ended well and its folder holds the 69 files of the reference and the marker, every one equal.
-static void CheckRealImport(const char* what, const RealRun& run, const Files& oracle) {
+// An import ended well, no suit differs from the recipe's hashes (neither listed nor logged), and its folder holds the 116
+// suit files of the reference, the reference's manifest.txt (line 2 with the importer's word) and the marker.
+static void CheckRealImport(const char* what, const RealRun& run, const Oracle& oracle) {
   const ImportResult& r = run.result;
   CKF(run.finished, "%s: the import did not finish in 20 minutes", what);
   CKF(Is(r, Outcome::kImported), "%s: outcome %d (%s)", what, int(r.outcome), r.detail.c_str());
-  CKF(r.differs_from_reference.empty() && r.skipped.empty(), "%s: %zu differ from the reference build, %zu skipped", what,
-      r.differs_from_reference.size(), r.skipped.size());
+  size_t logged = 0;
+  for (const std::string& line : run.log)
+    if (Has(line, "output differs from the reference build")) {
+      ++logged;
+      std::printf("  %s: log: %s\n", what, line.c_str());
+    }
+  for (const std::string& label : r.differs_from_reference) std::printf("  %s: listed as differing: %s\n", what, label.c_str());
+  CKF(r.differs_from_reference.empty() && logged == 0 && r.skipped.empty(),
+      "%s: %zu differ from the reference build (%zu log lines), %zu skipped", what, r.differs_from_reference.size(), logged,
+      r.skipped.size());
   CKF(run.verify.empty(), "%s: VerifyImportFolder: %s", what, run.verify.c_str());
-  CompareFiles(what, run.files, oracle, {kMarker});
-  CKF(run.files.count(kMarker) == 1, "%s: no marker file", what);
+  CompareFiles(what, run.files, oracle.suits, {kMarker, "manifest.txt"});
+  CKF(run.files.count(kMarker) == 1 && run.files.count("manifest.txt") == 1, "%s: no marker file or manifest", what);
+  const auto man = run.files.find("manifest.txt");
+  CKF(man != run.files.end() && man->second == oracle.manifest, "%s: manifest.txt differs from the reference's (line 2 replaced)",
+      what);
 }
 
-// real_import_equals_oracle: one production import, the folder equals the reference byte for byte.
 // The game's costume tables as the game holds them in memory (read from your own image, DOA4_TEST_IMAGE, as the loader's own
 // host test does), for doa4::suits::LoadImport.
 struct FixtureGuest {
@@ -2662,14 +2735,16 @@ struct FixtureGuest {
   }
 };
 
+// real_import_equals_oracle: one production import with the job's default hooks (its own convert call, at kImportLevel); the
+// folder equals the reference byte for byte. (Mutation: job.cpp's call site back to Level::kM1.)
 static void TestRealImportEqualsOracle() {
   RealEnv env;
   if (!GetRealEnv("real_import_equals_oracle", &env)) return;
-  const Files oracle = LoadOracle(env);
+  const Oracle& oracle = LoadOracle(env);
   const RealRun run = RunRealImport(env, "equals_oracle", {});
   CheckRealImport("real import", run, oracle);
-  CK(run.files.size() == 70);  // the 68 suit files, manifest.txt and the marker
-  // The folder the job wrote is accepted by the game's own loader: all 34 suits pass every check, none skipped. (The loader
+  CK(run.files.size() == 118);  // the 116 suit files, manifest.txt and the marker
+  // The folder the job wrote is accepted by the game's own loader: all 58 suits pass every check, none skipped. (The loader
   // keeps the files open for the rest of the process.)
   {
     std::string why;
@@ -2677,9 +2752,9 @@ static void TestRealImportEqualsOracle() {
       FixtureGuest guest(*image);
       const dsuits::ImportStatus st = dsuits::LoadImport(run.ud / "doax2_suits", fs::path(env.game), guest.guest);
       CKF(st.problem.empty(), "LoadImport: %s", st.problem.c_str());
-      CKF(st.suits.size() == 34 && st.skipped.empty(), "LoadImport accepted %zu suits, skipped %zu (%s)", st.suits.size(),
+      CKF(st.suits.size() == 58 && st.skipped.empty(), "LoadImport accepted %zu suits, skipped %zu (%s)", st.suits.size(),
           st.skipped.size(), st.skipped.empty() ? "" : st.skipped[0].c_str());
-      std::printf("real_import_equals_oracle: LoadImport accepted %zu of 34\n", st.suits.size());
+      std::printf("real_import_equals_oracle: LoadImport accepted %zu of 58\n", st.suits.size());
     } else if (doa4_test::ImageIsUnset(why)) {
       std::printf("real_import_equals_oracle: LoadImport check: SKIPPED (%s)\n", why.c_str());
       ++g_skipped;
@@ -2687,15 +2762,15 @@ static void TestRealImportEqualsOracle() {
       CKF(false, "LoadImport check: DOA4_TEST_IMAGE is set but the image tier cannot run: %s", why.c_str());
     }
   }
-  std::printf("real_import_equals_oracle: outcome %d, %zu files compared with %zu of the reference, %.1f s\n",
-              int(run.result.outcome), run.files.size(), oracle.size(), run.wall_s);
+  std::printf("real_import_equals_oracle: outcome %d, %zu files compared with %zu and manifest.txt of the reference, %.1f s\n",
+              int(run.result.outcome), run.files.size(), oracle.suits.size(), run.wall_s);
 }
 
 // real_import_worker_counts: 1, 4 and 8 workers give the same folder, file by file, and each equals the reference.
 static void TestRealImportWorkerCounts() {
   RealEnv env;
   if (!GetRealEnv("real_import_worker_counts", &env)) return;
-  const Files oracle = LoadOracle(env);
+  const Oracle& oracle = LoadOracle(env);
   std::vector<RealRun> runs;
   for (int w : {1, 4, 8}) {
     runs.push_back(RunRealImport(env, "workers_" + std::to_string(w), {w}));
@@ -2708,13 +2783,13 @@ static void TestRealImportWorkerCounts() {
 
 // Every suit read and converted straight through ConvertSuit (no job), in the given picks order, on the calling thread unless
 // `threads` > 1 (then suit i goes to thread i % threads); each thread first runs `setup`. Compared with the reference by size and
-// SHA-1; returns how many of the 68 files differ.
+// SHA-1; returns how many of the 116 files differ.
 static int ConvertAllDirect(const RealEnv& env, const Files& oracle, const std::vector<int>& order, int threads,
                             const std::function<void()>& setup, const std::function<void()>& after_each, const char* what) {
   std::string err;
   auto set = InputSet::Open(fs::path(env.disc), fs::path(env.game), DiscEntries(), GameEntries(), &err);
   CKF(set != nullptr, "%s: cannot open the inputs: %s", what, err.c_str());
-  if (!set) return 68;
+  if (!set) return 116;
   const std::vector<dsuits::Suit> picks = dsuits::PickSuits();
   std::atomic<int> bad{0};
   std::mutex mu;
@@ -2728,7 +2803,7 @@ static int ConvertAllDirect(const RealEnv& env, const Files& oracle, const std::
       std::optional<SuitOutput> out;
       ConvertFailure f;
       try {
-        out = ConvertSuit(s, *girl, ReadSuitInputs(*set, s, *girl), Level::kM1, nullptr, nullptr, &f);
+        out = ConvertSuit(s, *girl, ReadSuitInputs(*set, s, *girl), kImportLevel, nullptr, nullptr, &f);  // X040-R23
       } catch (const std::exception& e) {
         f.what = e.what();
       }
@@ -2762,17 +2837,17 @@ static int ConvertAllDirect(const RealEnv& env, const Files& oracle, const std::
   return bad;
 }
 
-// real_reverse_order_one_process: ConvertSuit over the 34 in reverse picks order, in one process, one thread: equal files.
+// real_reverse_order_one_process: ConvertSuit over the 58 in reverse picks order, in one process, one thread: equal files.
 static void TestRealReverseOrder() {
   RealEnv env;
   if (!GetRealEnv("real_reverse_order_one_process", &env)) return;
-  const Files oracle = LoadOracle(env);
+  const Oracle& oracle = LoadOracle(env);
   std::vector<int> order;
   for (int i = int(Suits().size()) - 1; i >= 0; --i) order.push_back(i);
-  CK(order.size() == 34 && order.front() == 33 && order.back() == 0);
+  CK(order.size() == 58 && order.front() == 57 && order.back() == 0);
   const auto t0 = Clock::now();
-  const int bad = ConvertAllDirect(env, oracle, order, 1, [] {}, [] {}, "reverse order");
-  std::printf("real_reverse_order_one_process: 34 suits, %d of 68 files differ, %.1f s\n", bad,
+  const int bad = ConvertAllDirect(env, oracle.suits, order, 1, [] {}, [] {}, "reverse order");
+  std::printf("real_reverse_order_one_process: 58 suits, %d of 116 files differ, %.1f s\n", bad,
               std::chrono::duration<double>(Clock::now() - t0).count());
 }
 
@@ -2781,15 +2856,18 @@ static void TestRealReverseOrder() {
 static void TestRealFma3Toggle() {
   RealEnv env;
   if (!GetRealEnv("real_fma3_toggle", &env)) return;
-  const Files oracle = LoadOracle(env);
+  const Oracle& oracle = LoadOracle(env);
+  std::vector<Files> folders;
   for (int mode : {0, 1}) {
     const int back = _set_FMA3_enable(mode);
     std::printf("real_fma3_toggle: _set_FMA3_enable(%d) returned %d\n", mode, back);
     const RealRun run = RunRealImport(env, "fma3_" + std::to_string(mode), {0, false, mode});
     CheckRealImport(mode ? "FMA3 on" : "FMA3 off", run, oracle);
+    folders.push_back(run.files);
     std::printf("real_fma3_toggle: FMA3 %s: outcome %d, %.1f s\n", mode ? "on" : "off", int(run.result.outcome), run.wall_s);
   }
   _set_FMA3_enable(1);
+  CompareFiles("FMA3 on against off (all files, manifest.txt included)", folders[1], folders[0], {});
 }
 
 // real_dirty_mxcsr: FTZ, DAZ and round-up set on the calling thread before the job starts, and on four threads that call
@@ -2798,7 +2876,7 @@ static constexpr unsigned kDirtyBits = 0x8000u | 0x0040u | 0x4000u;  // FTZ, DAZ
 static void TestRealDirtyMxcsr() {
   RealEnv env;
   if (!GetRealEnv("real_dirty_mxcsr", &env)) return;
-  const Files oracle = LoadOracle(env);
+  const Oracle& oracle = LoadOracle(env);
   const unsigned saved = _mm_getcsr();
   _mm_setcsr(saved | kDirtyBits);
   CKF((_mm_getcsr() & kDirtyBits) == kDirtyBits, "the dirty control word did not stick: %08x", _mm_getcsr());
@@ -2810,7 +2888,7 @@ static void TestRealDirtyMxcsr() {
   std::vector<int> order;
   for (int i = 0; i < int(Suits().size()); ++i) order.push_back(i);
   ConvertAllDirect(
-      env, oracle, order, 4, [] { _mm_setcsr(_mm_getcsr() | kDirtyBits); },
+      env, oracle.suits, order, 4, [] { _mm_setcsr(_mm_getcsr() | kDirtyBits); },
       [&] {
         if ((_mm_getcsr() & kDirtyBits) != kDirtyBits) ++clobbered;
       },
@@ -2821,7 +2899,8 @@ static void TestRealDirtyMxcsr() {
 
 // ---- timing and memory ----
 // The Python converter's time per suit at m1 (convert.main only, seconds, one suit at a time, below-normal priority, no trace)
-// on the author's PC, in picks order: the C++ must not be slower on any suit.
+// on the author's PC: the C++ must not be slower on any suit. The first 34 rows of Suits() only: the 24 extra suits have no
+// m1 Python time (and some repeat one of these designs), so they are timed but not compared.
 struct PyTime {
   const char* design;
   double seconds;
@@ -2891,7 +2970,7 @@ static void PrintMemory(const char* label, const RealRun& run) {
 static void TestRealTimeAndMemory() {
   RealEnv env;
   if (!GetRealEnv("real_time_and_memory", &env)) return;
-  const Files oracle = LoadOracle(env);
+  const Oracle& oracle = LoadOracle(env);
   // one worker: each suit's conversion time
   const RealRun one = RunRealImport(env, "time_1_worker", {1, true});
   CheckRealImport("timed import, 1 worker", one, oracle);
@@ -2909,19 +2988,20 @@ static void TestRealTimeAndMemory() {
   int slower = 0, found = 0;
   for (size_t i = 0; i < Suits().size(); ++i) {
     const double cpp = one.suit_ms[i] / 1000.0;
+    const bool timed = i < std::size(kPythonSeconds);
     double py = -1;
     for (const PyTime& t : kPythonSeconds)
-      if (std::string(t.design) == Suits()[i].design) py = t.seconds;
+      if (timed && std::string(t.design) == Suits()[i].design) py = t.seconds;
     found += py > 0;
-    cpp_total += cpp;
+    cpp_total += timed ? cpp : 0;
     py_total += py > 0 ? py : 0;
     const bool bad = py > 0 && cpp > py;
     slower += bad;
     std::printf("  %-10s %9.3f %9.3f %7.2f%s\n", Suits()[i].design, cpp, py, py > 0 ? cpp / py : 0.0, bad ? "  SLOWER" : "");
-    CKF(py > 0 && cpp > 0 && !bad, "%s: C++ %.3f s against Python %.3f s", Suits()[i].design, cpp, py);
+    CKF((py > 0 || !timed) && cpp > 0 && !bad, "%s: C++ %.3f s against Python %.3f s", Suits()[i].design, cpp, py);
   }
-  CKF(found == 34, "%d of 34 suits have a Python time", found);
-  std::printf("  total conversion: C++ %.2f s, Python %.2f s; %d suit(s) slower than Python\n", cpp_total, py_total, slower);
+  CKF(found == 34, "%d of the first 34 suits have a Python time", found);
+  std::printf("  total conversion of the first 34: C++ %.2f s, Python %.2f s; %d suit(s) slower than Python\n", cpp_total, py_total, slower);
   if (def.wall_s > kPhaseReportSeconds)
     std::printf("  the import takes %.1f s (over %.0f s): the longest phase is '%s' with %.1f s\n", def.wall_s, kPhaseReportSeconds,
                 longest_def.first.c_str(), longest_def.second);

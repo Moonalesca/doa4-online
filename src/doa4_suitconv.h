@@ -1,6 +1,7 @@
 // Suit converter (Plan 2): one suit through the converter. ConvertSuit runs convert.main's order of calls for one suit
 // and one recipe level (the oracle harness's LEVELS: L0 is geometry only; L1 adds the bust, L2 the waist, L3 the hands,
-// M1 the rest of the physics: the cloth, the spares and the head physics).
+// M1 the rest of the physics: the cloth, the spares and the head physics; X040 every M1 stage plus the 0.4.0 fixes'
+// passes, per the suit's SuitFix row: the wrist, neck, chains and hair modules).
 //
 // The work runs under num::RunUnderConvertEnv (the converter's floating-point environment); the cancel token is
 // looked at between stages; everything thrown inside (ConvertError, InputChanged, std::bad_alloc, any exception) is
@@ -24,14 +25,27 @@ namespace doa4::suitconv {
 
 class InputSet;
 
-enum class Level { kL0, kL1, kL2, kL3, kM1 };
+enum class Level { kL0, kL1, kL2, kL3, kM1, kX040 };
+// The converter's `>= kL1/kL2/kL3/kM1` gates give kX040 every lower level's stages because it comes after kM1.
+static_assert(Level::kX040 > Level::kM1);
 
 using Bytes = std::shared_ptr<const std::vector<uint8_t>>;
 
-// The entries one suit reads. The gen pair is null unless the suit has gen_cloth.
+// The entries one suit reads. The gen pair is null unless the suit has gen_cloth. neck_head_tpr (X040 Task 6) is the DOA4
+// head part the neck cover reads (FixGameEntries() kasAA or ayaAA), null unless the suit's SuitFix row has a neck head; a
+// kX040 conversion of such a suit without it fails at stage "neck_copy". head_fit_doax2_tpr / head_fit_doa4_tpr (X040
+// Task 7b) are rule H2's two heads (FixDiscEntries() vksAA / vcrAA, FixGameEntries() kasAA / criAA),
+// null unless the suit's SuitFix row has a head_fit; a kX040 conversion of such a suit without them fails at stage
+// "head_fit". kVks's DOA4 head is read again for H2 (the same entry as its neck_head_tpr): no member is shared.
+// hair_x2_cat (X040 Task 8, the LAST member) is rule H3's DOAX2 head .cat (FixDiscEntries()[2], chr 53 vleAA.cat), null
+// unless the suit's SuitFix row has hair_shapes; a kX040 conversion of such a suit without it fails at stage "spares".
+// Below kX040 it is never read.
 struct SuitInputs {
   Bytes body_tpr, body_cat, suit_tpr, suit_cat, ref_tpr, ref_cat, hand_tpr, hand_cat, waist_tpr, waist_cat,
       gen_donor_cat, gen_bend_cat;
+  Bytes neck_head_tpr;
+  Bytes head_fit_doax2_tpr, head_fit_doa4_tpr;
+  Bytes hair_x2_cat;
 };
 
 struct SuitOutput {

@@ -3253,6 +3253,10 @@ class DeadOrAlive4App : public rex::ReXApp {
     // extras_installed stays false when X never ran (no copies built, or the install's early return).
     bool extras_installed = false;
     std::string extras_error;
+    // The extra swimsuits' block (X040 Task 10d, a match process with extra::BlockOn true): why chrone.afs's entry count, the
+    // second file table or the ptinfo move could not be set up, before any overlay was built. Empty otherwise; a lobby
+    // process never sets it.
+    std::string extra_block_error;
   };
   void SetUpSuits() {
     // The costume library's test switch acts in a lobby process only (InstallLobbyCostumes, ruling C76): a match process
@@ -3274,9 +3278,13 @@ class DeadOrAlive4App : public rex::ReXApp {
     // compare no meta. A lobby process is never refused (it keeps the stand-in). One else-if chain, so RefuseRun is
     // called at most once: the colour message wins, then (1), then (2); all after the test_unequal return, so that
     // test switch skips the extras refusals too, as it skips the colour one.
+    // X040 Task 10d: the extra swimsuits' block that could not be set up (extra_block_error) is the chain's FIRST branch: its
+    // failure returns before any overlay is built, so the colour message would otherwise name the wrong cause. Match only.
     if (colour.test_unequal) return;
     const bool match_process = kind_ == doa4::colour_costumes::ProcessKind::kMatch;
-    if (doa4::colour_costumes::MustRefuse(kind_, colour.outcome)) {
+    if (match_process && !colour.extra_block_error.empty()) {
+      doa4::np::RefuseRun("the extra swimsuits' files could not be set up: " + colour.extra_block_error);
+    } else if (doa4::colour_costumes::MustRefuse(kind_, colour.outcome)) {
       doa4::np::RefuseRun(doa4::colour_costumes::RefusalMessage(colour.outcome, colour.usable, colour.load_notes,
                                                                 colour.error, colour.retry_error, colour.test_unusable));
     } else if (doa4::extras_copies::MustRefuseExtras(match_process, !extras_built_.chrtwo.empty(),
@@ -3444,6 +3452,59 @@ class DeadOrAlive4App : public rex::ReXApp {
       InstallLobbyCostumes(colour, colours, game_root, guard);
       return;
     }
+    // The extra swimsuits' block (X040 Task 10d): files 1640-1687 = chrone.afs entries 73-120, in a match process when BlockOn
+    // says so (in a session exactly when the hand-off says swimsuits, equal on both PCs; in a record run or a replay when the
+    // import holds an extra suit). Off, nothing below allocates or installs anything for it (a session without suits stays as
+    // it was). On, steps 0 and 1 run here, before attempt X, and depend on nothing this PC holds, so both PCs allocate the
+    // same blocks in the same order. Step 0: chrone.afs's entry table read from the game folder, 73 entries or a failure,
+    // before anything is allocated. Step 1: the second file table (48 rows, extra::SecondTable) written to a heap block,
+    // chrone.afs's ptinfo moved for 121 entries (archive_grow::Grow), the table installed (file_rows::Install). Installing
+    // before X is deliberate: BuildOverlays does not need the table (Fitting and Apply never look an extra pair up either);
+    // MarkEmptySlots, and the game's own file reads, go through it. The cost: a later failure of X or of the block below
+    // leaves the table and the moved ptinfo installed with no chrone.afs overlay; that is safe only because such a failure
+    // is refused on SetUpSuits' exit (MustRefuse, MustRefuseExtras). A
+    // failure of step 0 or 1 goes to extra_block_error and returns: the run is refused (the chain's first branch), never run
+    // with tables the other PC does not have. Step 2 is the `extra_block` argument of the three BuildOverlays calls below.
+    // File 952 (file_rows::kSafeFile, the lobby's placeholder check) is not in the block: no check of it here.
+    const bool extra_block = doa4::suits::extra::BlockOn(kind_ == doa4::colour_costumes::ProcessKind::kMatch, session,
+                                                         suit_state != SuitSession::kNone,
+                                                         doa4::suits::AnyExtraSuit(suits_status_));
+    doa4::archive_grow::Grown block_moved;
+    if (extra_block) {
+      std::string why;
+      const std::shared_ptr<doa4::afs::FileSource> chrone =
+          doa4::afs::FileSource::Open(game_root / doa4::suits::extra::kArchive);
+      const std::optional<doa4::afs::Toc> toc = chrone ? doa4::afs::ReadToc(*chrone, &why) : std::nullopt;
+      if (!toc) {
+        colour->extra_block_error =
+            "chrone.afs: " + (chrone ? why : std::string("cannot be opened in the game folder"));
+      } else if (toc->count != doa4::suits::extra::kRetailEntries) {
+        colour->extra_block_error = fmt::format("chrone.afs has {} entries, the extra swimsuits need {}", toc->count,
+                                                doa4::suits::extra::kRetailEntries);
+      } else {
+        const auto block_alloc = [memory](uint32_t size) { return memory->SystemHeapAlloc(size); };
+        const std::vector<uint8_t> rows = doa4::suits::extra::SecondTable();
+        const uint32_t table = block_alloc(uint32_t(rows.size()));
+        if (!table) {
+          colour->extra_block_error = fmt::format("the second file table: no guest memory for {} bytes", rows.size());
+        } else {
+          // The lobby's write (InstallLobbyCostumes' second table) in one line: the one accepted copy.
+          for (size_t i = 0; i < rows.size(); ++i) guest_.Write(table + uint32_t(i), rows[i]);
+          const std::string grow_error = doa4::archive_grow::Grow(
+              guest_, block_alloc, "chrone.afs", doa4::suits::extra::kRetailEntries + doa4::suits::extra::kFiles,
+              &block_moved);
+          if (!grow_error.empty()) {
+            colour->extra_block_error = "the ptinfo move: " + grow_error;
+          } else {
+            doa4::file_rows::Install(doa4::file_rows::Second{table, doa4::suits::extra::kFiles});
+          }
+        }
+      }
+      if (!colour->extra_block_error.empty()) {
+        REXLOG_ERROR("[doa4][SUITS] extra block: not set up: {}", colour->extra_block_error);
+        return;  // refused on SetUpSuits' exit (extra_block_error, the chain's first branch)
+      }
+    }
     // The combined archives that were really put in place (empty when there are none, or when
     // installing them failed): the empty-slot marks are read through exactly these.
     std::map<std::string, std::shared_ptr<const doa4::afs::Overlay>> installed;
@@ -3475,7 +3536,7 @@ class DeadOrAlive4App : public rex::ReXApp {
         }
       }
       std::string x_error;
-      auto x_overlays = doa4::suits::BuildOverlays(suits_status_, game_root, guest_, &x_error, x_entries);
+      auto x_overlays = doa4::suits::BuildOverlays(suits_status_, game_root, guest_, &x_error, x_entries, extra_block);
       if (!x_overlays.empty()) x_error = doa4::afs::InstallOverlays(*rt->file_system(), x_overlays, x_labels);
       if (!x_overlays.empty() && x_error.empty()) {
         extras_installed = true;
@@ -3499,8 +3560,8 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
     if (extras_installed) {
       // attempt X installed everything: the block below (the attempts without the copies) is not run
-    } else  // the block as it was before Task 9, unchanged: no extras in it
-    if (!suits_status_.suits.empty() || colours.usable) {
+    } else  // the block as it was before Task 9: no extras in it; since X040 Task 10d it also runs for the extra block alone
+    if (!suits_status_.suits.empty() || colours.usable || extra_block) {
       // First-read labels: the suits' and, when their entries are in the build, the colours' (avt.afs).
       const auto labels_with = [&](bool with_colours) {
         auto labels = doa4::suits::EntryLabels(suits_status_, guest_);
@@ -3516,7 +3577,7 @@ class DeadOrAlive4App : public rex::ReXApp {
       size_t colour_entry_count = 0;
       for (const auto& [archive, list] : colour_entries) colour_entry_count += list.size();
       std::string error;
-      auto overlays = doa4::suits::BuildOverlays(suits_status_, game_root, guest_, &error, colour_entries);
+      auto overlays = doa4::suits::BuildOverlays(suits_status_, game_root, guest_, &error, colour_entries, extra_block);
       const bool build_ok = !overlays.empty();
       if (build_ok) error = doa4::afs::InstallOverlays(*rt->file_system(), overlays, labels_with(colours.usable));
       const bool install_ok = build_ok && error.empty();
@@ -3525,11 +3586,12 @@ class DeadOrAlive4App : public rex::ReXApp {
       bool retry_ok = false;
       std::string retry_error;
       std::map<std::string, std::shared_ptr<const doa4::afs::Overlay>> without_colours;
+      // X040 Task 10d: a retry without the colours keeps the extra block (its chrone.afs overlay is still owed).
       if (colours.usable && !install_ok) {
-        if (suits_status_.suits.empty()) {
+        if (suits_status_.suits.empty() && !extra_block) {
           retry_ok = true;  // nothing else to install
         } else {
-          without_colours = doa4::suits::BuildOverlays(suits_status_, game_root, guest_, &retry_error);
+          without_colours = doa4::suits::BuildOverlays(suits_status_, game_root, guest_, &retry_error, {}, extra_block);
           if (!without_colours.empty()) {
             retry_error = doa4::afs::InstallOverlays(*rt->file_system(), without_colours, labels_with(false));
           }
@@ -3562,6 +3624,29 @@ class DeadOrAlive4App : public rex::ReXApp {
           REXLOG_WARN("[doa4][COLOURS] none installed: the overlays failed ({}){}", error,
                       colours.usable ? ", and again without the colour entries (" + retry_error + ")" : std::string());
           break;
+      }
+    }
+    // X040 Task 10d: the extra block's overlay, read back from what was installed: chrone.afs with 121 entries. When nothing
+    // was installed (a failure of X and of the block, kFailed) the colour refusal names the overlay error; an install
+    // without that overlay is the block's failure. The one log line reads the table back from guest memory; its sha1 and
+    // entries are equal on both PCs by construction, its ptinfo addresses and held count are what tell PCs apart.
+    if (extra_block && !installed.empty()) {
+      const auto chrone = installed.find(doa4::suits::extra::kArchive);
+      const uint32_t entries = chrone == installed.end() || !chrone->second ? 0 : chrone->second->entry_count();
+      if (entries != doa4::suits::extra::kRetailEntries + doa4::suits::extra::kFiles) {
+        colour->extra_block_error = fmt::format("the installed chrone.afs has {} entries, the extra block needs {}", entries,
+                                                doa4::suits::extra::kRetailEntries + doa4::suits::extra::kFiles);
+        REXLOG_ERROR("[doa4][SUITS] extra block: {}", colour->extra_block_error);
+      } else {
+        const doa4::file_rows::Second second = doa4::file_rows::Installed();
+        std::vector<uint8_t> table_bytes(size_t(second.count) * 4);
+        for (size_t i = 0; i < table_bytes.size(); ++i) table_bytes[i] = guest_.Read(second.table + uint32_t(i));
+        REXLOG_INFO("[doa4][SUITS] extra block: files {}-{} = chrone.afs entries {}-{}, table sha1 {}, ptinfo A/B "
+                    "{:#010x}/{:#010x}, entries {}, {} of {} held",
+                    doa4::suits::extra::kFirst, doa4::suits::extra::kFirst + doa4::suits::extra::kFiles - 1,
+                    doa4::suits::extra::kRetailEntries, entries - 1,
+                    doa4::gamefiles::Sha1Hex(table_bytes.data(), table_bytes.size()), block_moved.new_a, block_moved.new_b,
+                    entries, doa4::suits::ExtraSuitsHeld(suits_status_), doa4::suits::extra::kFiles / 2);
       }
     }
     // What the lobby tells the other player: what this PC can really serve, boxes aside (they are the host's in a session).

@@ -4,14 +4,12 @@
 // Groups: recipe_matches_picks, entry_tables_complete, image_and_folder_agree, wrong_entry_named, size_and_toc_problems,
 // missing_archive, not_xbox, read_error, cancel, read_after_change_throws, eight_threads_read_equal; and three groups
 // gated by environment variables (each prints "<group>: SKIPPED (<VAR> unset)" when its variable is unset):
-//   real_disc    DOA4_SUITCONV_DISC      one path: the DOAX2 USA ISO, or the folder it was extracted to; 86/86 entries
+//   real_disc    DOA4_SUITCONV_DISC      one path: the DOAX2 USA ISO, or the folder it was extracted to; 134/134 entries
 //   real_game    DOA4_SUITCONV_GAME_DIR  the DOA4 game folder (chrone.afs, chrtwo.afs, chrthree.afs); 21/21 entries
-//   real_oracle  DOA4_SUITCONV_ORACLE_DIR  the reference converter's output folder (its manifest.txt): the reference sizes and
-//                                          SHA-1s equal it; with DOA4_SUITCONV_BUST_FILE (the reference converter's bust
-//                                          strengths, a JSON file of design -> [down, up]) also the bust strengths equal it;
-//                                          Helena's four own suits (vhe_cm_a, vhe_on_d, vhe_sk_a, vhe_dl_l) are compared
-//                                          with DOA4_SUITCONV_T2FIX_DIR/m1/manifest.txt instead (today's convert.py, whose
-//                                          type-2 map grammar reads hel05's state switches; Task 6b), and fail without it
+//   real_oracle  DOA4_SUITCONV_ORACLE040_DIR  the 0.4.0 oracle's folder (its SHA1SUMS.txt, pinned, and its manifest.txt,
+//                                          checked against it): the reference sizes and SHA-1s of the 58 suits equal it;
+//                                          with DOA4_SUITCONV_BUST_FILE (the reference converter's bust strengths, a JSON
+//                                          file of <design>_<colour> -> [down, up]) also the bust strengths equal it
 // The synthetic images and folders are made from seeded bytes under %TEMP%\doa4_suitconv_inputs\a b (c), <u umlaut>\ and
 // deleted at the end. The real inputs are only read. Last lines: "skipped sections: K", then
 // "PASSED: N checks, 0 failures" or "FAILED: N checks, M failures".
@@ -128,8 +126,8 @@ struct ExpectGirl {
 static void TestRecipeMatchesPicks() {
   Group("recipe_matches_picks");
   const auto suits = Suits();
-  CK(suits.size() == 34);
-  CK(std::size(pk::kRows) == 34);
+  CK(suits.size() == 58);
+  CK(std::size(pk::kRows) == 58);
   CK(suits.size() == std::size(pk::kRows));
   for (size_t i = 0; i < suits.size() && i < std::size(pk::kRows); ++i) {
     const SuitRecipe& s = suits[i];
@@ -139,7 +137,15 @@ static void TestRecipeMatchesPicks() {
     // The girl is the picks table's character, not the design's prefix.
     CKF(std::string(s.girl) == GirlOfChar(r.character), "row %zu girl %s vs char %d", i, s.girl, r.character);
   }
-  // Prefix is not the girl: three suits are worn by another girl than their design's prefix says.
+  // Prefix is not the girl: three of the first 34 suits are worn by another girl than their design's prefix says, and four
+  // of the 24 extra ones (found by design and colour: a missing row fails its check).
+  const auto girl_of = [&](const char* design, int colour) -> std::string {
+    for (const SuitRecipe& s : suits)
+      if (std::string(s.design) == design && s.colour == colour) return s.girl;
+    return "(no row)";
+  };
+  CK(girl_of("vle_hn_a", 0) == "vks" && girl_of("vay_wi_c", 1) == "vls" && girl_of("vtn_on_m", 1) == "vcr");
+  CK(girl_of("vhe_on_l", 0) == "vco" && girl_of("vhe_on_l", 2) == "vhe" && girl_of("vhe_on_l", 1) == "(no row)");
   CK(std::string(suits[10].design) == "vks_wi_b" && std::string(suits[10].girl) == "vht");
   CK(std::string(suits[13].design) == "vhe_on_c" && std::string(suits[13].girl) == "vco");
   CK(std::string(suits[33].design) == "vls_on_b" && std::string(suits[33].girl) == "vtn");
@@ -215,15 +221,16 @@ static void TestRecipeMatchesPicks() {
     CKF(s.out_tpr_size > 0 && s.out_cat_size > 0 && IsSha1(s.out_tpr_sha1) && IsSha1(s.out_cat_sha1), "%s outputs",
         s.design);
   }
-  CK(n_port == 5 && n_gen == 2 && n_unstick == 3 && n_fit == 3);  // the sets above are all present among the 34
-  CK(kConverterWord == "proto-1e");  // Task 6c: bumped after the Helena map fix, so earlier imports are told to re-import
+  CK(n_port == 5 && n_gen == 2 && n_unstick == 3 && n_fit == 3);  // the sets above are all present among the 58
+  CK(kConverterWord == "proto-2b");  // X040 Task 10c: the 24 extra suits, so proto-2a (34-suit) imports are told to re-import
 }
 
 static void TestEntryTablesComplete() {
   Group("entry_tables_complete");
   const auto disc = DiscEntries();
   const auto game = GameEntries();
-  CK(disc.size() == 86);
+  CK(disc.size() == 134);
+  CK(CheckedDiscEntries().size() == 137);
   CK(game.size() == 21);
   std::set<std::pair<int, uint32_t>> seen;
   uint64_t bytes = 0;
@@ -233,8 +240,8 @@ static void TestEntryTablesComplete() {
     CKF(IsSha1(e.sha1), "%s sha1", EntryLabel(e).c_str());
     bytes += e.size;
   }
-  CK(seen.size() == 86);
-  CKF(bytes == 241407828u, "disc bytes %llu", (unsigned long long)bytes);
+  CK(seen.size() == 134);
+  CKF(bytes == 425675768u, "disc bytes %llu", (unsigned long long)bytes);
   seen.clear();
   bytes = 0;
   for (const EntryRef& e : game) {
@@ -282,6 +289,28 @@ static void TestEntryTablesComplete() {
   CK(GenBend().arc == ArcId::kChrthree && GenBend().index == 91 &&
      std::string(GenBend().sha1) == "00b02a74e4c93171b681e23daad29d9c5b2ad1c8" && GenBend().size == 650768);
   CK(EntryLabel(GenDonor()) == "werone 283");
+
+  // X040: the fix entries live in tables of their own (so the layout above stays true), written out here by hand;
+  // the SHA-1s are the ones ledger X040-E40 hashed from the archives.
+  const auto fg = FixGameEntries();
+  const auto fd = FixDiscEntries();
+  CK(fg.size() == 3 && fd.size() == 3);
+  const EntryRef want_g[] = {{ArcId::kChrthree, 104, 4048896, "a500f93524659c552873126e17c4e7eee66070e4"},
+                             {ArcId::kChrthree, 138, 2394112, "e5159b5e1a12a2a8a7d961150006cb38b1719b99"},
+                             {ArcId::kChrthree, 152, 3287040, "64a5378821ee649da9e0926a7bc67cbc644c84b1"}};
+  const EntryRef want_d[] = {{ArcId::kChr, 22, 5457920, "05e9c201ea125a18f86b1f9df127c03b14466e39"},
+                             {ArcId::kChr, 72, 3971072, "5bb8bdf0e6cad300c1ce7eb0621631fa46a14b09"},
+                             {ArcId::kChr, 53, 582176, "462c810dcc15ccab5bb0cf94408f812db8a90b54"}};
+  for (size_t i = 0; i < 3; ++i) {
+    CKF(i < fg.size() && SameEntry(fg[i], want_g[i]), "fix game entry %zu", i);
+    CKF(i < fd.size() && SameEntry(fd[i], want_d[i]), "fix disc entry %zu", i);
+  }
+  for (const EntryRef& e : fg) {
+    CKF(!ArcIsDisc(e.arc) && !FindIn(game, e.arc, e.index), "%s: a game archive, not in GameEntries()", EntryLabel(e).c_str());
+  }
+  for (const EntryRef& e : fd) {
+    CKF(ArcIsDisc(e.arc) && !FindIn(disc, e.arc, e.index), "%s: a disc archive, not in DiscEntries()", EntryLabel(e).c_str());
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -503,6 +532,52 @@ static void TestSizeAndTocProblems(const Synth& s, const Files& f) {
     std::string error;
     auto set = InputSet::Open(f.disc_dir, f.game_dir, s.game.refs, s.game.refs, &error);
     CK(set == nullptr && !error.empty());
+  }
+}
+
+// X040 Task 2. Exercises InputSet only (the same check loop the fix entries go through): a table entry past the archive's
+// count is named and refuses the side; the same table over an archive that has it is kOk. The real six entries and their
+// wiring into the import are pinned by real_disc / real_game and by suitconv_job's defaults_are_production.
+static void TestFixEntryMissingSynthetic(const Files& f) {
+  Group("fix_entry_missing_synthetic");
+  const fs::path dir = f.root / "fixmiss";
+  const synth::Archive chr4 = synth::MakeArchive(ArcId::kChr, {300, 5000, 2049, 7000}, 41);
+  synth::Archive chr3{ArcId::kChr, {chr4.entries[0], chr4.entries[1], chr4.entries[2]}, {}};
+  chr3.file = synth::BuildAfs(chr3.entries);
+  const synth::Archive th3 = synth::MakeArchive(ArcId::kChrthree, {4000, 100, 9000}, 42);
+  synth::Archive th2{ArcId::kChrthree, {th3.entries[0], th3.entries[1]}, {}};
+  th2.file = synth::BuildAfs(th2.entries);
+  synth::Table disc, game;
+  for (uint32_t i = 0; i < 3; ++i) disc.Add(chr4, i);
+  const std::string sha3 = doa4::gamefiles::Sha1Hex(chr4.entries[3].data(), chr4.entries[3].size());
+  disc.AddRaw(ArcId::kChr, 3, chr4.entries[3].size(), sha3);
+  for (uint32_t i = 0; i < 2; ++i) game.Add(th3, i);
+  const std::string gsha2 = doa4::gamefiles::Sha1Hex(th3.entries[2].data(), th3.entries[2].size());
+  game.AddRaw(ArcId::kChrthree, 2, th3.entries[2].size(), gsha2);
+  const uint64_t present_d = 300 + 5000 + 2049, present_g = 4000 + 100;
+  WriteFolder(dir / "short_disc", {{"CHR.AFS", &chr3}});
+  WriteFolder(dir / "short_game", {{"CHRTHREE.AFS", &th2}});
+  WriteFolder(dir / "full_disc", {{"CHR.AFS", &chr4}});
+  WriteFolder(dir / "full_game", {{"CHRTHREE.AFS", &th3}});
+  CancelToken never;
+  if (auto set = OpenSet(dir / "short_disc", dir / "short_game", disc, game)) {
+    const InputCheck c = RunDisc(*set);
+    CKF(c.status == InputStatus::kMismatch, "disc status %d", int(c.status));
+    CKF((c.mismatched == std::vector<std::string>{"chr 3"}), "disc mismatched %zu", c.mismatched.size());
+    CKF(c.bytes_checked == present_d, "disc bytes_checked %llu", (unsigned long long)c.bytes_checked);
+    const InputCheck g = set->CheckGame(never, {});
+    CKF(g.status == InputStatus::kMismatch, "game status %d", int(g.status));
+    CKF((g.mismatched == std::vector<std::string>{"chrthree 2"}), "game mismatched %zu", g.mismatched.size());
+    CKF(g.bytes_checked == present_g, "game bytes_checked %llu", (unsigned long long)g.bytes_checked);
+  }
+  // Positive companion: the same tables, the archives with the entry present.
+  if (auto set = OpenSet(dir / "full_disc", dir / "full_game", disc, game)) {
+    const InputCheck c = RunDisc(*set);
+    CKF(c.status == InputStatus::kOk && c.mismatched.empty(), "disc status %d", int(c.status));
+    CKF(c.bytes_checked == present_d + 7000, "disc bytes_checked %llu", (unsigned long long)c.bytes_checked);
+    const InputCheck g = set->CheckGame(never, {});
+    CKF(g.status == InputStatus::kOk && g.mismatched.empty(), "game status %d", int(g.status));
+    CKF(g.bytes_checked == present_g + 9000, "game bytes_checked %llu", (unsigned long long)g.bytes_checked);
   }
 }
 
@@ -836,12 +911,24 @@ static void TestRealDisc() {
   for (const std::string& m : c.mismatched) std::printf("  mismatched: %s\n", m.c_str());
   CKF(c.status == InputStatus::kOk, "status %d (%s)", int(c.status), c.detail.c_str());
   CK(c.mismatched.empty());
-  CK(n == 86);
-  CKF(c.bytes_checked == 241407828u, "bytes %llu", (unsigned long long)c.bytes_checked);
+  CK(n == 134);
+  CKF(c.bytes_checked == 425675768u, "bytes %llu", (unsigned long long)c.bytes_checked);
   CK(monotonic && last == c.bytes_checked);
   // Read of one entry (re-hashed) and of the donor of the generated cloth.
   const auto d = TryRead(*set, GenDonor());
   CK(d && d->size() == GenDonor().size);
+  // X040: the 0.4.0 fixes' disc entries, through the same check.
+  auto fset = InputSet::Open(fs::path(disc), fs::path(), FixDiscEntries(), {}, &error);
+  CKF(fset != nullptr, "Open (fix entries): %s", error.c_str());
+  if (!fset) return;
+  const InputCheck fc = fset->CheckDisc(never, {});
+  const int fn = int(FixDiscEntries().size()) - int(fc.mismatched.size());
+  std::printf("real_disc: fix entries %d/%zu ok, %llu bytes checked\n", fn, FixDiscEntries().size(),
+              (unsigned long long)fc.bytes_checked);
+  for (const std::string& m : fc.mismatched) std::printf("  mismatched: %s\n", m.c_str());
+  CKF(fc.status == InputStatus::kOk && fc.mismatched.empty(), "fix status %d (%s)", int(fc.status), fc.detail.c_str());
+  CK(fn == 3 && FixDiscEntries().size() == 3);
+  CKF(fc.bytes_checked == 5457920u + 3971072u + 582176u, "fix bytes %llu", (unsigned long long)fc.bytes_checked);
 }
 
 static void TestRealGame() {
@@ -867,6 +954,18 @@ static void TestRealGame() {
   CKF(c.bytes_checked == 111611696u, "bytes %llu", (unsigned long long)c.bytes_checked);
   const auto b = TryRead(*set, GenBend());
   CK(b && b->size() == GenBend().size);
+  // X040: the 0.4.0 fixes' game entries, through the same check.
+  auto fset = InputSet::Open(fs::path(), fs::path(dir), {}, FixGameEntries(), &error);
+  CKF(fset != nullptr, "Open (fix entries): %s", error.c_str());
+  if (!fset) return;
+  const InputCheck fc = fset->CheckGame(never, {});
+  const int fn = int(FixGameEntries().size()) - int(fc.mismatched.size());
+  std::printf("real_game: fix entries %d/%zu ok, %llu bytes checked\n", fn, FixGameEntries().size(),
+              (unsigned long long)fc.bytes_checked);
+  for (const std::string& m : fc.mismatched) std::printf("  mismatched: %s\n", m.c_str());
+  CKF(fc.status == InputStatus::kOk && fc.mismatched.empty(), "fix status %d (%s)", int(fc.status), fc.detail.c_str());
+  CK(fn == 3 && FixGameEntries().size() == 3);
+  CKF(fc.bytes_checked == 4048896u + 2394112u + 3287040u, "fix bytes %llu", (unsigned long long)fc.bytes_checked);
 }
 
 static bool ReadText(const fs::path& p, std::string* out) {
@@ -916,59 +1015,75 @@ static bool ParseBust(const std::string& text, std::map<std::string, std::pair<d
   }
 }
 
+static constexpr const char* kOracle040Sums =
+    "07b838c2ddfdc694be405b228185a3bc776c6874";  // oracle_058: the 34 of oracle_040 and the 24 extra suits (X040 Task 10c)
+
+// name -> SHA-1 of <dir>/SHA1SUMS.txt ("<sha1> *<name>" lines), after its own SHA-1 is checked against `pinned`. Empty on a
+// miss.
+static std::map<std::string, std::string> ReadSums(const fs::path& dir, const char* pinned) {
+  std::map<std::string, std::string> m;
+  std::string text;
+  CKF(ReadText(dir / "SHA1SUMS.txt", &text), "%s: no SHA1SUMS.txt", Narrow(dir).c_str());
+  const std::string got = doa4::gamefiles::Sha1Hex(text.data(), text.size());
+  CKF(got == pinned, "%s/SHA1SUMS.txt is %s, pinned %s", Narrow(dir).c_str(), got.c_str(), pinned);
+  if (got != pinned) return m;
+  std::istringstream in(text);
+  for (std::string line; std::getline(in, line);) {
+    CKF(line.size() > 42 && line.compare(40, 2, " *") == 0, "SHA1SUMS line '%s'", line.c_str());
+    if (line.size() > 42) m[line.substr(42)] = line.substr(0, 40);
+  }
+  CKF(m.size() == 117, "%zu SHA1SUMS lines (117: 116 suit files and manifest.txt)", m.size());
+  return m;
+}
+
 static void TestRealOracle() {
-  const char* dir = Env("DOA4_SUITCONV_ORACLE_DIR");
-  if (!dir) return SkipGroup("real_oracle", "DOA4_SUITCONV_ORACLE_DIR");
+  const char* dir = Env("DOA4_SUITCONV_ORACLE040_DIR");
+  if (!dir) return SkipGroup("real_oracle", "DOA4_SUITCONV_ORACLE040_DIR");
   Group("real_oracle");
   std::printf("oracle: %s\n", dir);
   const fs::path oracle(dir);
+  const std::map<std::string, std::string> sums = ReadSums(oracle, kOracle040Sums);
+  const auto sum_of = [&](const std::string& name) {
+    const auto it = sums.find(name);
+    return it == sums.end() ? std::string() : it->second;
+  };
   std::string manifest;
   CKF(ReadText(oracle / "manifest.txt", &manifest), "cannot read manifest.txt");
+  const std::string manifest_sha = doa4::gamefiles::Sha1Hex(manifest.data(), manifest.size());
+  const bool manifest_ok = manifest_sha == sum_of("manifest.txt");
+  if (!sums.empty())
+    CKF(manifest_ok, "manifest.txt is %s, SHA1SUMS.txt says %s", manifest_sha.c_str(), sum_of("manifest.txt").c_str());
   if (const char* bust_file = Env("DOA4_SUITCONV_BUST_FILE")) {
     std::string bust_text;
     CKF(ReadText(fs::path(bust_file), &bust_text), "cannot read %s", bust_file);
     std::map<std::string, std::pair<double, double>> bust;
     CK(ParseBust(bust_text, &bust));
-    CKF(bust.size() == 34, "the bust file holds %zu designs", bust.size());
+    CKF(bust.size() == 58, "the bust file holds %zu suits", bust.size());
     int matched = 0;
     for (const SuitRecipe& s : Suits()) {
-      const auto it = bust.find(s.design);
-      CKF(it != bust.end(), "%s missing from the bust file", s.design);
+      const std::string key = std::string(s.design) + "_" + std::to_string(s.colour);
+      const auto it = bust.find(key);
+      CKF(it != bust.end(), "%s missing from the bust file", key.c_str());
       if (it == bust.end()) continue;
       const bool same = SameBits(it->second.first, s.bust_down) && SameBits(it->second.second, s.bust_up);
-      CKF(same, "%s strengths: json [%.17g, %.17g] vs table [%.17g, %.17g]", s.design, it->second.first, it->second.second,
+      CKF(same, "%s strengths: json [%.17g, %.17g] vs table [%.17g, %.17g]", key.c_str(), it->second.first, it->second.second,
           s.bust_down, s.bust_up);
       matched += same;
     }
-    CK(matched == 34);
+    CK(matched == 58);
+    std::printf("real_oracle: bust strengths: %d of %zu keys equal the table\n", matched, bust.size());
   } else {
     std::printf("real_oracle: bust strengths SKIPPED (DOA4_SUITCONV_BUST_FILE unset)\n");
   }
-  // Helena's four own suits: the lines of today's convert.py's manifest (Task 6b), by design
-  std::map<std::string, std::vector<std::string>> t2fix;
-  if (const char* t2 = Env("DOA4_SUITCONV_T2FIX_DIR")) {
-    std::string text;
-    CKF(ReadText(fs::path(t2) / "m1" / "manifest.txt", &text), "cannot read %s/m1/manifest.txt", t2);
-    std::istringstream tin(text);
-    for (std::string line; std::getline(tin, line);) {
-      std::istringstream ls(line);
-      std::vector<std::string> w;
-      for (std::string x; ls >> x;) w.push_back(x);
-      if (w.size() == 15 && w[0] == "suit") t2fix[w[7]] = w;
-    }
-  }
-  auto is_t2fix = [](const std::string& d) {
-    return d == "vhe_cm_a" || d == "vhe_on_d" || d == "vhe_sk_a" || d == "vhe_dl_l";
-  };
-  size_t t2fix_used = 0;
-  // The manifest: header, then 34 suit lines; the reference sizes and SHA-1s of the Python converter's outputs.
+  if (!manifest_ok) return;  // a folder that fails its sums is not read any further
+  // The manifest: header, then 58 suit lines; the reference sizes and SHA-1s of the Python converter's outputs.
   std::istringstream in(manifest);
   std::string line;
   std::getline(in, line);
   CK(line == "doax2-suits 1");
   std::getline(in, line);
   // The converter line is the one line not compared with the importer (Task 6c): the word is a build marker, not converter
-  // output, and the Python tool still writes proto-1d while kConverterWord is proto-1e. It must still be one well-formed
+  // output, and the oracle's word (x040-oracle) is not kConverterWord. It must still be one well-formed
   // "converter <word>" line; every suit line below is compared field by field.
   CKF(line.rfind("converter ", 0) == 0 && line.size() > 10 && line.find_first_of(" \t\r", 10) == std::string::npos,
       "oracle converter line '%s'", line.c_str());
@@ -981,27 +1096,17 @@ static void TestRealOracle() {
     CKF(w.size() == 15 && i < Suits().size(), "manifest line %zu has %zu words", i, w.size());
     if (w.size() != 15 || i >= Suits().size()) break;
     const SuitRecipe& s = Suits()[i];
-    if (is_t2fix(s.design)) {
-      const auto it = t2fix.find(s.design);
-      CKF(it != t2fix.end(), "%s: no line in DOA4_SUITCONV_T2FIX_DIR/m1/manifest.txt", s.design);
-      if (it != t2fix.end()) {
-        // the shipped line and today's differ only in the .cat's size and SHA-1
-        for (size_t k = 0; k < 13; ++k) CKF(it->second[k] == w[k], "%s: today's manifest word %zu differs", s.design, k);
-        w = it->second;
-        ++t2fix_used;
-      }
-    }
     CKF(w[7] == s.design && std::stoi(w[8]) == s.colour, "manifest line %zu is %s %s", i, w[7].c_str(), w[8].c_str());
     CKF(w[9] == std::string(s.design) + "_" + std::to_string(s.colour) + ".tpr" &&
             w[12] == std::string(s.design) + "_" + std::to_string(s.colour) + ".cat",
         "%s file names", s.design);
+    CKF(sum_of(w[9]) == w[11] && sum_of(w[12]) == w[14], "%s: manifest SHA-1s differ from SHA1SUMS.txt", s.design);
     CKF(std::stoull(w[10]) == s.out_tpr_size && w[11] == s.out_tpr_sha1, "%s .tpr size/sha1", s.design);
     CKF(std::stoull(w[13]) == s.out_cat_size && w[14] == s.out_cat_sha1, "%s .cat size/sha1", s.design);
     ++i;
   }
-  CKF(i == 34, "manifest has %zu suit lines", i);
-  CKF(t2fix_used == 4, "%zu Helena lines taken from today's manifest", t2fix_used);
-  std::printf("real_oracle: %zu Helena lines from DOA4_SUITCONV_T2FIX_DIR\n", t2fix_used);
+  CKF(i == 58, "manifest has %zu suit lines", i);
+  std::printf("real_oracle: %zu suit lines of the oracle's manifest compared\n", i);
 }
 
 int main() {
@@ -1038,6 +1143,7 @@ int main() {
     TestImageAndFolderAgree(s, f);
     TestWrongEntryNamed(s, f);
     TestSizeAndTocProblems(s, f);
+    TestFixEntryMissingSynthetic(f);
     TestMissingArchive(s, f);
     TestNotXbox(s, f);
     TestReadError(s);

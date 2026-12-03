@@ -5473,6 +5473,27 @@ def test_linux_workflow(root):
           f"posix runner: its default manifest is tests/host/posix_manifest.txt: {rp.MANIFEST!r}")
 
 
+def test_extra_block_wiring(root):
+    """X040 Task 10d: the match process's extra-block wiring in the app header, pinned as source text (no host runner
+    compiles the header): tests/tools/test_extra_block_wiring.py's checks on the tree's header, and each of its mutants
+    landed once and caught."""
+    path = os.path.join(REPO, "tests", "tools", "test_extra_block_wiring.py")
+    spec = importlib.util.spec_from_file_location("test_extra_block_wiring", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    check(os.path.normcase(module.APP) == os.path.normcase(os.path.join(REPO, "src", "dead_or_alive_4_app.h")),
+          f"extra block wiring: it reads {module.APP!r}")
+    with open(module.APP, encoding="utf-8") as f:
+        text = f.read()
+    found = module.problems(text)
+    check(not found, f"extra block wiring: {found!r}")
+    results = module.mutant_results(text)
+    check(len(results) == len(module.MUTANTS) >= 18, f"extra block wiring: {len(results)} mutants")
+    for name, landed, mutant_problems in results:
+        check(landed and bool(mutant_problems), f"extra block wiring mutant {name!r}: landed {landed}, "
+                                                f"caught {bool(mutant_problems)}")
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     # RELEASE_TOOLS_ONLY=<prefix>[,<prefix>...] runs only the tests whose names start with one of them (mutation

@@ -1,0 +1,698 @@
+// Suit converter (X040 Task 7a): the chain port. See doa4_suitconv_chains.h. Line cites are the frozen snapshot's
+// physics_spike/scripts/chain_port.py.
+
+#include "doa4_suitconv_fp.h"
+
+#include "doa4_suitconv_chains.h"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <set>
+#include <string>
+#include <tuple>
+
+#include "doa4_suitconv_be.h"
+#include "doa4_suitconv_num.h"
+#include "doa4_suitconv_sort.h"
+
+namespace doa4::suitconv::chains {
+
+namespace c = core;
+using c::Vec3;
+
+namespace {
+
+constexpr int kKind = 1;
+constexpr int64_t kRec = 0x68;
+
+std::string Hex(uint64_t v) {
+  char b[24];
+  std::snprintf(b, sizeof b, "0x%llx", static_cast<unsigned long long>(v));
+  return b;
+}
+
+uint8_t At(std::span<const uint8_t> d, int64_t o) {
+  if (o < 0 || static_cast<uint64_t>(o) >= d.size()) c::Fail("IndexError: index out of range");
+  return d[static_cast<size_t>(o)];
+}
+// _u32(d, o) = struct.unpack_from('>I', d, o)[0]
+uint32_t U32(std::span<const uint8_t> d, int64_t o) {
+  if (o < 0 || static_cast<uint64_t>(o) + 4 > d.size()) c::Fail("struct.error: unpack_from requires a buffer of 4 bytes");
+  const uint8_t* p = d.data() + o;
+  return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
+}
+// one '>f' word as the Python float it unpacks to
+double F32(std::span<const uint8_t> d, int64_t o) { return static_cast<double>(std::bit_cast<float>(U32(d, o))); }
+std::vector<uint8_t> Slice(std::span<const uint8_t> d, int64_t o, int64_t n) {
+  if (o < 0 || static_cast<uint64_t>(o + n) > d.size()) c::Fail("IndexError: chain block past the end of the .cat");
+  return std::vector<uint8_t>(d.begin() + o, d.begin() + o + n);
+}
+void PutU32(std::vector<uint8_t>& b, size_t o, uint64_t v) {
+  if (v > 0xFFFFFFFFull) c::Fail("struct.error: argument out of range");
+  if (o + 4 > b.size()) c::Fail("struct.error: pack_into requires a buffer of 4 bytes");
+  b[o] = uint8_t(v >> 24), b[o + 1] = uint8_t(v >> 16), b[o + 2] = uint8_t(v >> 8), b[o + 3] = uint8_t(v);
+}
+void PutF32(std::vector<uint8_t>& b, size_t o, double v) { PutU32(b, o, std::bit_cast<uint32_t>(num::PackF32(v))); }
+void AddU32(std::vector<uint8_t>& b, uint64_t v) {
+  b.resize(b.size() + 4);
+  PutU32(b, b.size() - 4, v);
+}
+void AddF32(std::vector<uint8_t>& b, double v) { AddU32(b, std::bit_cast<uint32_t>(num::PackF32(v))); }
+void Pad16(std::vector<uint8_t>& b) { b.resize(b.size() + (16 - b.size() % 16) % 16, 0); }
+
+// DOAX2_BONE: bone type -> DOAX2 body id (chain_port.py:232)
+const int64_t* DoaxBone(int64_t bone) {
+  static constexpr int64_t kIds[13] = {0, 1, 2, -1, -1, -1, 14, -1, -1, -1, -1, -1, 33};
+  return bone >= 0 && bone < 13 && kIds[bone] >= 0 ? &kIds[bone] : nullptr;
+}
+int64_t DoaxBoneAt(int64_t bone) {
+  const int64_t* id = DoaxBone(bone);
+  if (!id) c::Fail("KeyError: " + std::to_string(bone));
+  return *id;
+}
+
+// Python's int() of an ASCII token (no sign or space handling beyond int's: the fix table holds digits only).
+int64_t PyInt(const std::string& s) {
+  if (s.empty() || s.find_first_not_of("0123456789") != std::string::npos)
+    c::Fail("ValueError: invalid literal for int() with base 10: '" + s + "'");
+  return std::stoll(s);
+}
+
+// a.port_chains: "" (the bare flag) = 'all' = None; else {int(v) for v in s.split(',') if v}
+std::optional<std::set<int64_t>> ParseOnly(const char* only) {
+  if (!only || !*only) return std::nullopt;
+  std::set<int64_t> out;
+  std::string s(only), cur;
+  for (size_t i = 0; i <= s.size(); ++i) {
+    if (i == s.size() || s[i] == ',') {
+      if (!cur.empty()) out.insert(PyInt(cur));
+      cur.clear();
+    } else {
+      cur += s[i];
+    }
+  }
+  return out;
+}
+
+const tpr::Decl& DeclAt(const std::vector<tpr::ObjGeo>& geo, int64_t o, int64_t k) {
+  if (o < 0 || static_cast<size_t>(o) >= geo.size() || k < 0 || static_cast<size_t>(k) >= geo[o].decls.size())
+    c::Fail("IndexError: list index out of range");
+  return geo[o].decls[k];
+}
+// p.decl_src.stride: the part's source decl in its own model
+uint32_t SrcStride(const c::Part& p) {
+  if (!p.model) c::Fail("AttributeError: 'NoneType' object has no attribute 'decl_src'");
+  return DeclAt(p.model->geo, p.obj_id, p.decl_index).Stride();
+}
+
+// _translation(p) (:218-229): raises when the part moved by more than a translation (spread of verts - srcv >= 0.5 mm).
+// The mean it returns feeds the report only, so it is not computed. A NaN anywhere makes numpy's spread NaN: no raise.
+void Translation(const c::Part& p) {
+  const size_t n = std::min(p.verts.size(), p.srcv.size());
+  if (n == 0) c::Fail("ValueError: zero-size array to reduction operation maximum which has no identity");
+  double spread = 0.0;
+  bool nan = false;
+  for (int k = 0; k < 3; ++k) {
+    double lo = 0.0, hi = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+      const double d = p.verts[i].pos[k] - p.srcv[i].pos[k];
+      if (std::isnan(d)) nan = true;
+      if (i == 0 || d < lo) lo = d;
+      if (i == 0 || d > hi) hi = d;
+    }
+    spread = std::max(spread, hi - lo);
+  }
+  if (!nan && spread >= 0.0005)
+    c::Fail("AssertionError: ('rule T1: the accessory moved by more than a translation', " + c::ReprD(spread) + ")");
+}
+
+// _jac (:235-237) is chains::Jac in doa4_suitconv_chains.h (X040 Task 8: shared with rule H3, one definition).
+
+// _cap_point(k, axial, a1, a2) (:252-255)
+Vec3 CapPoint(int64_t k, double axial, double a1, double a2) {
+  return k == 0 ? Vec3{axial, a2, a1} : (k == 1 ? Vec3{a1, axial, a2} : Vec3{a1, a2, axial});
+}
+
+void AddShape(std::vector<uint8_t>& out, int bone, int typ, const std::array<double, 6>& vals) {
+  out.push_back(static_cast<uint8_t>(bone));
+  out.push_back(static_cast<uint8_t>(typ));
+  out.push_back(0);
+  out.push_back(0);
+  for (double v : vals) AddF32(out, v);
+}
+
+// port_shapes(...) (:294-333) without its report: each shape through the retarget map of its bone, radii by the map's
+// local stretch, in the DOA4 bone's frame; the list ends with a 0x1C-byte entry whose type byte is 0xFF.
+std::vector<uint8_t> PortShapes(const std::vector<std::vector<uint8_t>>& entries, const c::Model& body, const c::Maps& maps,
+                                const c::PyDict<int64_t, Vec3>& bind4, const c::PyDict<int64_t, int64_t>& chan2id) {
+  std::vector<uint8_t> out;
+  for (const std::vector<uint8_t>& ent : entries) {
+    const int bone = ent.at(0);
+    const int64_t did = DoaxBoneAt(bone);
+    const c::RetargetMap& f = maps.At(did);
+    const Vec3 o2 = body.joint.At(did);
+    const Vec3 o4 = bind4.At(chan2id.At(0x9000 + bone));
+    const int typ = ent.at(1);
+    std::array<double, 6> a;
+    for (int i = 0; i < 6; ++i) a[i] = F32(ent, 4 + 4 * i);
+    if (typ == 3 || typ == 4) {  // _shape_model: centre + origin, radii
+      const Vec3 rad = typ == 3 ? Vec3{a[3], a[3], a[3]} : Vec3{a[3], a[4], a[5]};
+      const Vec3 g{a[0] + o2[0], a[1] + o2[1], a[2] + o2[2]};
+      const std::array<Vec3, 3> J = Jac(f, g);
+      const Vec3 c4 = f(g);
+      double sq[9], cn[3];
+      for (int r = 0; r < 3; ++r)
+        for (int k = 0; k < 3; ++k) sq[3 * r + k] = J[r][k] * J[r][k];
+      num::NpSumAxis0(sq, 3, cn);  // np.linalg.norm(J, axis=0) = sqrt(add.reduce(J*J, axis=0))
+      Vec3 r4;
+      for (int k = 0; k < 3; ++k) r4[k] = rad[k] * std::sqrt(cn[k]);
+      if (typ == 3) {
+        const double m = num::NpMean1D(r4);
+        r4 = {m, m, m};
+      }
+      const Vec3 loc{c4[0] - o4[0], c4[1] - o4[1], c4[2] - o4[2]};
+      AddShape(out, bone, typ,
+               typ == 3 ? std::array<double, 6>{loc[0], loc[1], loc[2], r4[0], 0.0, 0.0}
+                        : std::array<double, 6>{loc[0], loc[1], loc[2], r4[0], r4[1], r4[2]});
+      continue;
+    }
+    // assert typ == 2 and int(a[0]) in (0, 1, 2) (:247); int() truncates toward zero
+    bool ok = typ == 2;
+    int64_t k = 0;
+    if (ok) {
+      if (!std::isfinite(a[0])) c::Fail("ValueError: cannot convert float NaN or infinity to integer");
+      k = static_cast<int64_t>(a[0]);
+      ok = k == 0 || k == 1 || k == 2;
+    }
+    c::Assert(ok, "('rule T1: shape type not ported', " + std::to_string(typ) + ", " + c::ReprD(a[0]) + ")");
+    const Vec3 c0 = CapPoint(k, a[4], a[1], a[2]), c1 = CapPoint(k, a[5], a[1], a[2]);
+    const Vec3 g0{c0[0] + o2[0], c0[1] + o2[1], c0[2] + o2[2]}, g1{c1[0] + o2[0], c1[1] + o2[1], c1[2] + o2[2]};
+    const int kx = static_cast<int>(k);
+    int oth[2], m = 0;
+    for (int i = 0; i < 3; ++i)
+      if (i != kx) oth[m++] = i;
+    const Vec3 e0 = f(g0), e1 = f(g1);
+    const std::array<Vec3, 3> J = Jac(f, Vec3{(g0[0] + g1[0]) / 2, (g0[1] + g1[1]) / 2, (g0[2] + g1[2]) / 2});
+    double n[2];
+    for (int t = 0; t < 2; ++t) {
+      const double col[3] = {J[0][oth[t]], J[1][oth[t]], J[2][oth[t]]};
+      n[t] = std::sqrt(num::NpDotFused(col, col, 3));  // np.linalg.norm of a 1-D vector: sqrt(x.dot(x))
+    }
+    const double r4 = a[3] * ((n[0] + n[1]) / 2);
+    const double dx = e1[oth[0]] - e0[oth[0]], dy = e1[oth[1]] - e0[oth[1]];
+    const double tilt = std::sqrt(dx * dx + dy * dy);  // np.hypot, an assert input only
+    c::Assert(tilt < 0.01, "('rule T1: a ported capsule tilts', " + c::ReprD(tilt) + ")");
+    Vec3 m0{(e0[0] + e1[0]) / 2, (e0[1] + e1[1]) / 2, (e0[2] + e1[2]) / 2}, m1 = m0;
+    m0[kx] = e0[kx];  // (np.array(f(g[0])))[kx]: the same call as e0
+    m1[kx] = e1[kx];
+    const Vec3 l0{m0[0] - o4[0], m0[1] - o4[1], m0[2] - o4[2]}, l1{m1[0] - o4[0], m1[1] - o4[1], m1[2] - o4[2]};
+    const double a1 = kx == 0 ? l0[2] : l0[0], a2 = kx == 0 ? l0[1] : (kx == 1 ? l0[2] : l0[1]);
+    AddShape(out, bone, 2, {static_cast<double>(kx), a1, a2, r4, l0[kx], l1[kx]});
+  }
+  out.push_back(0);
+  out.push_back(0xFF);
+  out.resize(out.size() + 0x1A, 0);
+  return out;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------- read_doax2 (:37-80)
+std::vector<Chain> ReadDoax2(std::span<const uint8_t> cat) {
+  const int64_t t = U32(cat, 8);
+  c::Assert(t != 0 && static_cast<uint64_t>(t) + 6 <= cat.size() && std::memcmp(cat.data() + t, "tdpack", 6) == 0,
+            "no tdpack at .cat +8");
+  const int64_t base = t + 0x50;
+  std::vector<Chain> out;
+  int64_t o = base;
+  while (At(cat, o) != 0xFF) {
+    const int kind = At(cat, o);
+    const int64_t off = U32(cat, o + 4);
+    o += 8;
+    if (kind != kKind) continue;
+    const int64_t r = base + off;
+    Chain ch;
+    ch.joints = At(cat, r);
+    ch.bone = At(cat, r + 1);
+    int64_t blk[5];
+    for (int i = 0; i < 5; ++i) blk[i] = base + U32(cat, r + 0x48 + 4 * i);
+    const int64_t A = blk[0], B = blk[1], C = blk[2], D = blk[3];
+    const uint32_t target = U32(cat, B);
+    c::Assert((target >> 16) == 0xFFFF || (target >> 16) == 0xFFFE, "('chain target word', '" + Hex(target) + "')");
+    std::vector<std::array<uint8_t, 16>> cur;
+    int64_t p = C;
+    while (static_cast<int>(ch.blocks.size()) < ch.joints) {
+      const std::vector<uint8_t> v = Slice(cat, p, 16);
+      p += 16;
+      if (std::fabs(F32(v, 0) - 999.0) < 1e-3) {
+        ch.blocks.push_back(cur);
+        cur.clear();
+      } else {
+        std::array<uint8_t, 16> w;
+        std::copy(v.begin(), v.end(), w.begin());
+        cur.push_back(w);
+      }
+    }
+    size_t n = 0;
+    for (const auto& b : ch.blocks) n += b.size();
+    p = D;
+    while (ch.words.size() < n) {
+      uint32_t w = U32(cat, p);
+      p += 4;
+      c::Assert(w != 0xFFFFFFFFu, "D list ends early");
+      std::vector<uint32_t> grp{w & ~1u};
+      while (w & 1) {
+        w = U32(cat, p);
+        p += 4;
+        grp.push_back(w & ~1u);
+      }
+      ch.words.push_back(std::move(grp));
+    }
+    int64_t q = A;
+    while (At(cat, q + 1) != 0xFF) {
+      ch.shapes.push_back(Slice(cat, q, 0x1C));
+      q += 0x1C;
+    }
+    ch.rec = Slice(cat, r, kRec);
+    ch.record = r - base;
+    ch.obj = target & 0x0FFF;
+    ch.shape_list = A - base;
+    out.push_back(std::move(ch));
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- seams
+Vec3 GroupKeyOf(const Vec3& unit) {
+  return {num::NpRoundDecimals(unit[0], 3), num::NpRoundDecimals(unit[1], 3), num::NpRoundDecimals(unit[2], 3)};
+}
+
+Vec3 AnchorSum(const c::Blend& blend, const c::Maps& maps, const Vec3& piv0) {
+  Vec3 acc{0.0, 0.0, 0.0};  // Python's sum starts at the int 0: 0 + x is +0.0 + x
+  for (const auto& [bb, wt] : blend) {
+    const Vec3 m = maps.At(bb)(piv0);
+    for (int k = 0; k < 3; ++k) acc[k] = acc[k] + wt * m[k];
+  }
+  return acc;
+}
+
+void WriteRecordHeader(std::vector<uint8_t>& rec, const Vec3& piv, bool rest_pull) {
+  for (int k = 0; k < 3; ++k) PutF32(rec, 0x14 + 4 * k, piv[k]);
+  if (rest_pull)  // C4: --chain-rest-pull (:436-437)
+    for (int k = 0; k < 3; ++k) PutF32(rec, 0x24 + 4 * k, kRestPull[k]);
+}
+
+// ---------------------------------------------------------------- rule H2 (convert.py:1672-1704)
+std::pair<Vec3, Vec3> BoxOf(std::span<const Vec3> P, const Vec3& origin) {
+  // P = np.array(P) + np.array(origin); P.min(0), P.max(0): min / max of each shifted coordinate (no reduction order
+  // matters; a NaN coordinate would propagate in numpy and fails the shape assert either way)
+  if (P.empty()) c::Fail("ValueError: zero-size array to reduction operation minimum which has no identity");
+  Vec3 lo{}, hi{};
+  for (size_t i = 0; i < P.size(); ++i)
+    for (int q = 0; q < 3; ++q) {
+      const double x = P[i][q] + origin[q];
+      if (i == 0 || std::isnan(x) || (!std::isnan(lo[q]) && x < lo[q])) lo[q] = x;
+      if (i == 0 || std::isnan(x) || (!std::isnan(hi[q]) && x > hi[q])) hi[q] = x;
+    }
+  return {lo, hi};
+}
+
+std::pair<Vec3, Vec3> HeadBox(const c::Model& m, const Vec3& origin) {
+  if (m.geo.empty()) c::Fail("IndexError: list index out of range");
+  std::vector<Vec3> P;
+  const be::Reader r(m.x.data);
+  for (const tpr::Decl& dc : m.geo[0].decls) {  // every decl of object 0
+    const tpr::DeclElem* pe = nullptr;
+    for (const auto& e : dc.elems)
+      if (e.a == 0 && e.e == 0 && e.f == 0) {
+        pe = &e;
+        break;
+      }
+    if (!pe) c::Fail("IndexError: list index out of range");
+    if (dc.Vb() >= m.vbs.size()) c::Fail("IndexError: list index out of range");  // m.vbs[dc.vb] (a u32: never negative)
+    const auto [base, sz] = tpr::BufSpan(m.vbs[dc.Vb()]);
+    (void)sz;
+    for (uint32_t j = 0; j < dc.head[5]; ++j) {
+      const int64_t o = int64_t(base) + int64_t(j) * dc.Stride() + pe->b;
+      P.push_back(Vec3{r.F32(o), r.F32(o + 4), r.F32(o + 8)});
+    }
+  }
+  if (P.empty()) c::Fail("ValueError: zero-size array to reduction operation minimum which has no identity");
+  return BoxOf(P, origin);
+}
+
+Vec3 HeadTranslation(const std::pair<Vec3, Vec3>& h2, const std::pair<Vec3, Vec3>& h4) {
+  const auto& [lo2, hi2] = h2;
+  const auto& [lo4, hi4] = h4;
+  // assert np.abs((hi4 - lo4) - (hi2 - lo2)).max() < 0.001 (a NaN fails: NaN < x is false, and max propagates it)
+  bool ok = true;
+  for (int q = 0; q < 3; ++q) ok = ok && std::fabs((hi4[q] - lo4[q]) - (hi2[q] - lo2[q])) < 0.001;
+  if (!ok) {
+    char b[200];
+    std::snprintf(b, sizeof b, "('rule H2: the two heads differ in shape', [%.17g, %.17g, %.17g], [%.17g, %.17g, %.17g])",
+                  hi2[0] - lo2[0], hi2[1] - lo2[1], hi2[2] - lo2[2], hi4[0] - lo4[0], hi4[1] - lo4[1], hi4[2] - lo4[2]);
+    c::Assert(false, b);
+  }
+  // T_head = (lo4 + hi4) / 2 - (lo2 + hi2) / 2, elementwise float64
+  Vec3 T;
+  for (int q = 0; q < 3; ++q) T[q] = (lo4[q] + hi4[q]) / 2 - (lo2[q] + hi2[q]) / 2;
+  return T;
+}
+
+void ApplyHeadFit(std::vector<c::Part*>& parts, const c::Model& suit, const Vec3& T) {
+  for (c::Part* p : parts) {
+    // if p.model is not suit or p.native is not None or not getattr(p, 'srcv', None): continue
+    if (p->model != &suit || p->native || !p->has_srcv || p->srcv.empty()) continue;
+    // all(all(b in HEAD_IDS for b, wt in bl if wt > 1e-4) for _mp, bl in p.srcv), HEAD_IDS = {1, 8, 27}
+    bool head = true;
+    for (size_t i = 0; head && i < p->srcv.size(); ++i)
+      for (const auto& [b, wt] : p->srcv[i].blend)
+        if (wt > 1e-4 && b != 1 && b != 8 && b != 27) {
+          head = false;
+          break;
+        }
+    if (!head) continue;
+    // p.verts = [(srcv pos + T_head, w, r) for ...]: zip would stop at the shorter list; the two have one entry per vertex
+    c::Assert(p->srcv.size() == p->verts.size(), "head_fit: srcv and verts differ in length");
+    for (size_t i = 0; i < p->verts.size(); ++i)
+      for (int q = 0; q < 3; ++q) p->verts[i].pos[q] = p->srcv[i].pos[q] + T[q];
+    p->head_T = T;
+  }
+}
+
+// ---------------------------------------------------------------- TEST ONLY: ReadDoa4Chains
+std::vector<ChainRecord> ReadDoa4Chains(std::span<const uint8_t> sec) {
+  std::vector<ChainRecord> out;
+  for (int64_t o = 0; At(sec, o) != 0xFF; o += 8) {
+    if (At(sec, o) != kKind) continue;
+    const int64_t r = U32(sec, o + 4);
+    ChainRecord cr;
+    cr.joints = At(sec, r);
+    cr.bone = At(sec, r + 1);
+    cr.pivot = {F32(sec, r + 0x14), F32(sec, r + 0x18), F32(sec, r + 0x1C)};
+    const int64_t A = U32(sec, r + 0x48), B = U32(sec, r + 0x4C), C = U32(sec, r + 0x50), D = U32(sec, r + 0x54);
+    cr.target = U32(sec, B);
+    for (int64_t q = A; At(sec, q + 1) != 0xFF; q += 0x1C) cr.shapes.push_back(Slice(sec, q, 0x1C));
+    std::vector<std::array<uint8_t, 16>> cur;
+    for (int64_t p = C; static_cast<int>(cr.blocks.size()) < cr.joints; p += 16) {
+      const std::vector<uint8_t> v = Slice(sec, p, 16);
+      if (std::fabs(F32(v, 0) - 999.0) < 1e-3) {
+        cr.blocks.push_back(cur);
+        cur.clear();
+      } else {
+        std::array<uint8_t, 16> w;
+        std::copy(v.begin(), v.end(), w.begin());
+        cur.push_back(w);
+      }
+    }
+    for (int64_t p = D; U32(sec, p) != 0xFFFFFFFFu; p += 4) cr.words.push_back(U32(sec, p));
+    out.push_back(std::move(cr));
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- prep (:83-206)
+std::optional<Plan> Prep(const c::Model& suit, std::vector<std::optional<c::Object>>& objects, const char* only,
+                         const c::Maps& maps, const c::PyDict<int64_t, int64_t>& chan2id, const c::Model& body,
+                         bool head_on_neck) {
+  if (!suit.cat || U32(*suit.cat, 8) == 0) return std::nullopt;
+  std::vector<Chain> chains = ReadDoax2(*suit.cat);
+  if (chains.empty()) return std::nullopt;
+  const std::optional<std::set<int64_t>> sel = ParseOnly(only);
+  if (sel) std::erase_if(chains, [&](const Chain& ch) { return !sel->count(ch.obj); });
+  c::Assert(!chains.empty(), "('rule T1: no chain on the chosen objects', " + std::string(only ? only : "") + ")");
+  auto obj = [&](int64_t oid) -> c::Object& {
+    if (oid < 0 || static_cast<size_t>(oid) >= objects.size() || !objects[oid])
+      c::Fail("TypeError: 'NoneType' object is not subscriptable");
+    return *objects[oid];
+  };
+  Plan plan;
+  for (Chain& ch : chains) {
+    std::set<int64_t> ks;
+    for (const auto& grp : ch.words) ks.insert((grp[0] >> 24) & 0x7F);
+    std::vector<std::tuple<int64_t, int64_t, int64_t, c::Part*>> kmap;  // (k_src, oid, k, part), ascending k_src
+    for (int64_t k_src : ks) {
+      std::vector<std::tuple<int64_t, int64_t, c::Part*>> hit;
+      for (size_t oid = 0; oid < objects.size(); ++oid) {
+        if (!objects[oid]) continue;
+        for (size_t k = 0; k < objects[oid]->ps.size(); ++k) {
+          c::Part* p_ = objects[oid]->ps[k];
+          if (p_->model == &suit && p_->obj_id == ch.obj && p_->decl_index == k_src && p_->attach)
+            hit.emplace_back(static_cast<int64_t>(oid), static_cast<int64_t>(k), p_);
+        }
+      }
+      c::Assert(hit.size() == 1, "('chain target: expected one rule-A1 part', " + std::to_string(ch.obj) + ", " +
+                                     std::to_string(k_src) + ", " + std::to_string(hit.size()) + ")");
+      auto [oid, k, p] = hit[0];
+      const int64_t* neck_ = chan2id.Find(0x9101);
+      bool head_ok = head_on_neck && ch.bone == 1 && !chan2id.Contains(0x9001) && neck_ && oid == *neck_;
+      for (size_t i = 0; head_ok && i < p->verts.size(); ++i) {
+        const auto& w = p->verts[i].w4.items();
+        head_ok = w.size() == 1 && w[0].first == oid && w[0].second == 1.0;
+      }
+      if (!obj(oid).pal.empty() && !head_ok) {
+        // a chain part in a skinned object moves to the rigid object of the chain's bone, weighted to it alone (:106-121)
+        const int64_t hips = chan2id.At(0x9000 + ch.bone);
+        c::Assert(hips >= 0 && static_cast<size_t>(hips) < objects.size() && objects[hips] && objects[hips]->pal.empty(),
+                  "('rule T1: the chain bone object is not rigid', " + std::to_string(hips) + ")");
+        auto& from = obj(oid).ps;
+        from.erase(std::find(from.begin(), from.end(), p));
+        objects[hips]->ps.push_back(p);
+        for (c::Vert& v : p->verts) {
+          c::Weights w;
+          w.Put(hips, 1.0);
+          v.w4 = w;
+        }
+        p->owner = hips;
+        p->h4.reset();
+        oid = hips;
+        k = static_cast<int64_t>(objects[hips]->ps.size()) - 1;
+      }
+      p->writable = true;
+      if (!p->chain_rigid) {
+        // the part keeps its DOAX2 shape, its local origin at the A1 map's image of the pivot (:123-151); the
+        // _rigid_fit assert (:139-148) is dropped (X040-R18: SVD, report-free check of DOAX2's data, no byte)
+        const Vec3 j = suit.joint.At(ch.obj), sh = p->attach->shift;
+        const Vec3 js{j[0] + sh[0], j[1] + sh[1], j[2] + sh[2]};
+        const Vec3 bj = body.joint.At(DoaxBoneAt(ch.bone));
+        const Vec3 piv0{F32(ch.rec, 0x14) + bj[0], F32(ch.rec, 0x18) + bj[1], F32(ch.rec, 0x1C) + bj[2]};
+        // rule H2 (:135-138): a head piece follows the head part, not the torso map
+        const Vec3 anchor = p->head_T ? Vec3{piv0[0] + (*p->head_T)[0], piv0[1] + (*p->head_T)[1], piv0[2] + (*p->head_T)[2]}
+                                      : AnchorSum(p->attach->blend, maps, piv0);
+        c::Assert(p->srcv.size() == p->verts.size(), "chains: srcv and verts differ in length");
+        for (size_t i = 0; i < p->verts.size(); ++i) {
+          const Vec3& s = p->srcv[i].pos;
+          for (int q = 0; q < 3; ++q) p->verts[i].pos[q] = anchor[q] + (s[q] - js[q]);
+        }
+        p->chain_rigid = true;
+        p->chain_anchor = anchor;
+      }
+      kmap.emplace_back(k_src, oid, k, p);
+    }
+    for (const auto& e : kmap)
+      c::Assert(std::get<1>(e) == std::get<1>(kmap[0]),
+                "('rule T1: a chain over parts in different objects', " + std::to_string(ch.obj) + ")");
+    const auto [k_src0, oid, k, p] = kmap.at(0);
+    for (const auto& [ks_, o_, kk, pp] : kmap) ch.kmap.push_back({ks_, {kk, pp}});
+    ch.frame = chan2id.Contains(0x9000 + ch.bone) ? chan2id.At(0x9000 + ch.bone) : chan2id.At(0x9101);
+    ch.head_ok = !obj(oid).pal.empty();
+    plan.push_back(PlanEntry{std::move(ch), oid, k, p});
+  }
+  // seams (:162-202): other parts' vertices that coincided with a chain part in DOAX2 (< 0.5 mm, by their DOAX2
+  // positions) take its new position; a part without FLOAT16_4 weights also takes its object's full weight
+  std::set<const c::Part*> chain_ids, done;
+  for (const PlanEntry& e : plan)
+    for (const auto& kv : e.c.kmap) chain_ids.insert(kv.second.second);
+  for (const PlanEntry& e : plan) {
+    if (!done.insert(e.p).second) continue;
+    const size_t ns = e.p->srcv.size();
+    std::vector<double> d2(ns);
+    for (std::optional<c::Object>& ob : objects) {
+      if (!ob) continue;
+      for (c::Part* q : ob->ps) {
+        if (q->native || chain_ids.count(q) || !q->has_srcv || q->srcv.empty()) continue;
+        for (size_t j = 0; j < q->srcv.size(); ++j) {
+          const Vec3& Q = q->srcv[j].pos;
+          for (size_t i = 0; i < ns; ++i) {
+            const Vec3& S = e.p->srcv[i].pos;
+            const double sq[3] = {(Q[0] - S[0]) * (Q[0] - S[0]), (Q[1] - S[1]) * (Q[1] - S[1]), (Q[2] - S[2]) * (Q[2] - S[2])};
+            d2[i] = num::NpSumLastAxis(sq);
+          }
+          const int64_t jn = num::NpArgmin(d2);
+          if (!(std::sqrt(d2[jn]) < 0.0005)) continue;
+          c::Vert& v = q->verts.at(j);
+          v.pos = e.p->verts.at(jn).pos;
+          if (!q->h4) {
+            c::Weights w;
+            w.Put(e.oid, 1.0);
+            v.w4 = w;
+          }
+        }
+      }
+    }
+  }
+  return plan;
+}
+
+// ---------------------------------------------------------------- build (:358-448)
+std::vector<uint8_t> Build(const Plan& plan, const std::vector<std::optional<c::Object>>& objects,
+                           const std::vector<tpr::ObjGeo>& geos, const c::PyDict<int64_t, Vec3>& bind4,
+                           const c::PyDict<int64_t, int64_t>& chan2id, const c::Model& body, const c::Maps& maps,
+                           bool rest_pull) {
+  struct Key {
+    Vec3 side;
+    int64_t shape_list;
+    int bone;
+    int64_t frame;
+    bool operator==(const Key& o) const {  // a tuple of floats as a dict key: by value (-0.0 == 0.0, NaN never equal)
+      return side[0] == o.side[0] && side[1] == o.side[1] && side[2] == o.side[2] && shape_list == o.shape_list &&
+             bone == o.bone && frame == o.frame;
+    }
+  };
+  struct Rec {
+    const PlanEntry* e;
+    Vec3 piv;
+    std::vector<std::vector<uint64_t>> words;
+    size_t key;
+  };
+  std::vector<Key> keys;
+  std::vector<size_t> key_first;  // the first record of each key (its shape list is ported)
+  std::vector<Rec> recs;
+  for (const PlanEntry& e : plan) {
+    const Chain& ch = e.c;
+    c::Assert(DoaxBone(ch.bone) != nullptr,
+              "('rule T1: chain bone without a DOAX2 body id', " + std::to_string(ch.bone) + ")");
+    const int64_t hips_oid = ch.frame;
+    if (e.oid < 0 || static_cast<size_t>(e.oid) >= objects.size() || !objects[e.oid])
+      c::Fail("TypeError: 'NoneType' object is not subscriptable");
+    const c::Object& ob = *objects[e.oid];
+    for (const auto& [ks, kp] : ch.kmap) {
+      const auto it = std::find(ob.ps.begin(), ob.ps.end(), kp.second);
+      c::Assert((ob.pal.empty() || ch.head_ok) && it != ob.ps.end() && it - ob.ps.begin() == kp.first,
+                "('rule T1: chain target not a rigid object part', " + std::to_string(e.oid) + ", " +
+                    std::to_string(kp.first) + ")");
+    }
+    Translation(*e.p);
+    for (const auto& kv : ch.kmap) Translation(*kv.second.second);
+    const Vec3 piv_m = e.p->chain_anchor, b4 = bind4.At(hips_oid);
+    const Vec3 piv{piv_m[0] - b4[0], piv_m[1] - b4[1], piv_m[2] - b4[2]};
+    Rec rec{&e, piv, {}, 0};
+    for (const auto& grp : ch.words) {
+      std::vector<uint64_t> nw;
+      for (uint32_t w : grp) {
+        const int64_t ks = (w >> 24) & 0x7F;
+        const auto it = std::find_if(ch.kmap.begin(), ch.kmap.end(), [&](const auto& kv) { return kv.first == ks; });
+        if (it == ch.kmap.end()) c::Fail("KeyError: " + std::to_string(ks));
+        const int64_t kk = it->second.first;
+        const c::Part& pp = *it->second.second;
+        const uint64_t stride = DeclAt(geos, e.oid, kk).Stride();
+        const uint64_t src_stride = SrcStride(pp);
+        const uint64_t off = w & 0xFFFFFF;
+        if (src_stride == 0) c::Fail("ZeroDivisionError: integer modulo by zero");
+        c::Assert(off % src_stride == 0, "('D word not at a vertex start', '" + Hex(w) + "')");
+        const uint64_t vi = off / src_stride;
+        c::Assert(vi < pp.verts.size(), "assert vi < len(pp.verts)");
+        nw.push_back((static_cast<uint64_t>(kk) << 24) | (vi * stride));
+      }
+      rec.words.push_back(std::move(nw));
+    }
+    // the shape-list key (:386-389): side = np.round(u / norm(u), 3), u = (piv_m - bind4[frame]) * [1, 0, 1]
+    const Vec3 u{(piv_m[0] - b4[0]) * 1.0, (piv_m[1] - b4[1]) * 0.0, (piv_m[2] - b4[2]) * 1.0};
+    const double norm = std::sqrt(num::NpDotFused(u.data(), u.data(), 3));
+    const Key key{GroupKeyOf(Vec3{u[0] / norm, u[1] / norm, u[2] / norm}), ch.shape_list, ch.bone, ch.frame};
+    size_t ki = 0;
+    while (ki < keys.size() && !(keys[ki] == key)) ++ki;
+    if (ki == keys.size()) {
+      keys.push_back(key);
+      key_first.push_back(recs.size());
+    }
+    rec.key = ki;
+    recs.push_back(std::move(rec));
+  }
+  std::vector<std::vector<uint8_t>> shapes;
+  for (size_t ki = 0; ki < keys.size(); ++ki)
+    shapes.push_back(PortShapes(recs[key_first[ki]].e->c.shapes, body, maps, bind4, chan2id));
+
+  std::vector<uint8_t> sec(8 * recs.size() + 8, 0);
+  Pad16(sec);
+  std::vector<size_t> rec_at, list_at;
+  for (size_t i = 0; i < recs.size(); ++i) {
+    rec_at.push_back(sec.size());
+    sec.resize(sec.size() + kRec, 0);
+    Pad16(sec);
+  }
+  for (const std::vector<uint8_t>& ent : shapes) {
+    list_at.push_back(sec.size());
+    sec.insert(sec.end(), ent.begin(), ent.end());
+    Pad16(sec);
+  }
+  for (size_t i = 0; i < recs.size(); ++i) {
+    const Rec& r = recs[i];
+    const Chain& ch = r.e->c;
+    const size_t b_at = sec.size();
+    AddU32(sec, 0xFFFE0000u | (static_cast<uint64_t>(r.e->oid) & 0x0FFF));
+    Pad16(sec);
+    const size_t c_at = sec.size();
+    for (const auto& blk : ch.blocks) {
+      for (const auto& v : blk) sec.insert(sec.end(), v.begin(), v.end());  // struct.pack('>4f', *v): the same bits
+      for (double x : {999.0, 0.0, 0.0, 0.0}) AddF32(sec, x);
+    }
+    const size_t d_at = sec.size();
+    for (const auto& grp : r.words)
+      for (size_t j = 0; j < grp.size(); ++j) AddU32(sec, grp[j] | (j + 1 < grp.size() ? 1u : 0u));
+    const size_t e_at = sec.size();
+    AddU32(sec, 0xFFFFFFFFu);
+    AddU32(sec, 0);
+    Pad16(sec);
+    std::vector<uint8_t> rec = ch.rec;
+    WriteRecordHeader(rec, r.piv, rest_pull);
+    const size_t ptr[7] = {list_at[r.key], b_at, c_at, d_at, e_at, 0, 0};
+    for (int q = 0; q < 7; ++q) PutU32(rec, 0x48 + 4 * q, ptr[q]);
+    std::copy(rec.begin(), rec.end(), sec.begin() + rec_at[i]);
+    sec[8 * i] = kKind;
+    sec[8 * i + 1] = sec[8 * i + 2] = sec[8 * i + 3] = 0;
+    PutU32(sec, 8 * i + 4, rec_at[i]);
+  }
+  sec[8 * recs.size()] = 0xFF;
+  return sec;
+}
+
+// ---------------------------------------------------------------- merge (:451-481)
+std::vector<uint8_t> MergeHead(std::span<const uint8_t> head, std::span<const uint8_t> chain,
+                               std::span<const uint8_t> ref_cat) {
+  std::vector<uint8_t> h(head.begin(), head.end());
+  const size_t L = h.size() + (16 - h.size() % 16) % 16;
+  h.resize(L, 0);
+  std::vector<uint8_t> cs(chain.begin(), chain.end());
+  std::vector<std::pair<uint8_t, uint64_t>> ents;
+  for (int64_t o = 0; At(cs, o) != 0xFF; o += 8) ents.emplace_back(cs[o], U32(cs, o + 4));
+  for (const auto& [k, off] : ents)
+    for (uint64_t f = 0x48; f < 0x5C; f += 4) PutU32(cs, off + f, uint64_t(U32(cs, off + f)) + L);
+  int64_t q = 0;
+  while (At(h, q) != 0xFF) q += 8;
+  // the directory area = the reference's whole directory (prep_head_physics keeps that size, zero-padded)
+  const int64_t b = U32(ref_cat, 8);
+  int64_t n = 0;
+  while (At(ref_cat, b + 8 * n) != 0xFF) ++n;
+  const int64_t area = 8 * (n + 1), free = area - (q + 8);
+  bool pad_zero = free >= 0 && static_cast<uint64_t>(area) <= h.size();
+  for (int64_t i = q + 8; pad_zero && i < area; ++i) pad_zero = h[i] == 0;
+  c::Assert(pad_zero, "('rule T1: the head directory padding is not empty', " + std::to_string(q) + ", " +
+                          std::to_string(area) + ")");
+  c::Assert(free / 8 >= static_cast<int64_t>(ents.size()), "('rule T1: no room in the head section directory', " +
+                                                               std::to_string(free / 8) + ", " + std::to_string(ents.size()) + ")");
+  for (size_t i = 0; i < ents.size(); ++i) {
+    const size_t at = static_cast<size_t>(q) + 8 * i;
+    h.at(at) = ents[i].first;
+    h.at(at + 1) = h.at(at + 2) = h.at(at + 3) = 0;
+    PutU32(h, at + 4, ents[i].second + L);
+  }
+  h.at(static_cast<size_t>(q) + 8 * ents.size()) = 0xFF;
+  h.insert(h.end(), cs.begin(), cs.end());
+  return h;
+}
+
+}  // namespace doa4::suitconv::chains

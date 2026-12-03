@@ -137,7 +137,7 @@ ParseResult ParseManifest(std::string_view text) {
     }
     uint64_t body[2] = {};
     for (int k = 0; k < 2; ++k) {
-      if (!Number(w[3 + k], kFileCount - 1, &body[k])) {
+      if (!Number(w[3 + k], extra::kFirst + extra::kFiles - 1, &body[k])) {
         return fail(At(line_no, "bad body file number " + Quoted(w[3 + k])));
       }
     }
