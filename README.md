@@ -521,9 +521,9 @@ Report bugs on the [Issues page](https://github.com/Dwreckgg/doa4-online/issues)
   [doa4-recomp](https://github.com/parkerallan/doa4-recomp) this is a fork of, and the DOA2U
   recompilation whose netplay layer this port's lobby, join codes and connection code are ported from.
 - The ReXGlue SDK ([rexglue/rexglue-sdk](https://github.com/rexglue/rexglue-sdk)).
-- cambion0685 (Discord): the DOA2U model editor and import tool (the DOA4 Character Editor and the DOA2U import
-  patch) that let us bring the DOA2U costumes into DOA4. The costume import runs the editor's conversion engine, and
-  the code that draws the costumes in game is built on the patch. Used with their permission.
+- cambion0685 (Discord): the DOA2U model editor and import tool that let us bring the DOA2U costumes into DOA4.
+  The costume import runs the editor's conversion engine, and the code that draws the costumes in game is built on
+  their work. Used with their permission.
 - Tekken 6 Native Online by Ekspym and mahmoud-mess
   ([Ekspym/tekken6-native-online-source](https://github.com/Ekspym/tekken6-native-online-source),
   [mahmoud-mess/tekken6-recomp](https://github.com/mahmoud-mess/tekken6-recomp)): the SDK fork's audio
