@@ -427,6 +427,14 @@ class DeadOrAlive4App : public rex::ReXApp {
     fx.save_source = [this](const std::filesystem::path& source) { return SaveDoa2uSource(source); };
     fx.swap_done = [this] { return doa2u_swap_done_.load(); };
     fx.log = [](const std::string& line) { REXLOG_INFO("[doa4][DOA2U-IMPORT] {}", line); };
+    // The importer download (P2, P11). pin and get_importer are set together (T3-m2: a pin without get_importer would end
+    // every Start in kFailed with the pending flag kept set). get_importer captures nothing (the worker may outlive the
+    // app, flow.h Effects); exe_folder is what DownloadNote() reads (left empty, a release exe would always show it).
+    fx.pin = doa4::doa2u_importer::GameReleasePin();
+    fx.get_importer = [](const auto& exe, const auto& pin, const auto& c, const auto& p) {
+      return doa4::doa2u_importer::GetImporter(exe, pin, doa4::doa2u_importer::GameDeps(), c, p);
+    };
+    fx.exe_folder = ExeFolder();
     doa2u_flow_ = std::make_unique<doa4::doa2u_import::Flow>(std::move(fx));
     return doa2u_flow_.get();
   }
@@ -505,7 +513,10 @@ class DeadOrAlive4App : public rex::ReXApp {
     if (!doa2u_notes_ready_ && doa2u_swap_done_.load()) {
       doa2u_notes_ready_ = true;
       doa2u_info_.swap_problem = doa2u_swap_problem_;
-      doa2u_info_.reimport_note = doa4::doa2u_import::ReimportNote(user_data_, ExeFolder());
+      // P10: a release exe compares with its pin's library_version, a self-built one with the bundled version.json.
+      const std::optional<doa4::doa2u_importer::Pin> pin = doa4::doa2u_importer::GameReleasePin();
+      doa2u_info_.reimport_note = doa4::doa2u_import::ReimportNote(
+          user_data_, ExeFolder(), pin ? std::optional<int>(pin->library_version) : std::nullopt);
     }
     doa4::MenuHost::Doa2uImportInfo info = doa2u_info_;
     info.game_root = SuitsGameRoot();
@@ -924,10 +935,21 @@ class DeadOrAlive4App : public rex::ReXApp {
     // that ran from them has exited; one still in use (another instance) stays for the next start. An interrupted
     // check's update_new goes too (fix round M-2); a self-built game's .dev files stay.
     doa4::updater::CleanUpAtStart(doa4::updater::ExeDir());
+#if defined(_WIN32)
+    // Importer download spec 4.3 "Start-up clean-up" (release exe only): an interrupted download's doa2u_download and
+    // doa2u_new go, a D5 doa2u.old is put back or removed. Under the folder lock (D4), so a copy downloading from this
+    // folder is left alone. The notes are logged at OnPostSetup (P13: the logger may not be ready here).
+    if (doa4::doa2u_importer::GameReleasePin()) {
+      doa2u_cleanup_notes_ = doa4::doa2u_importer::CleanUpAtStart(doa4::updater::ExeDir());
+    }
+#endif
   }
   // void OnLoadXexImage(std::string& xex_image) override {}
   void OnPostSetup() override {
     REXLOG_INFO("[doa4][LIFE] OnPostSetup: runtime ready");
+    for (const std::string& note : doa2u_cleanup_notes_) {  // OnPreSetup's importer clean-up (P13); none on a clean folder
+      REXLOG_INFO("[doa4][DOA2U-IMPORT] start-up clean-up: {}", note);
+    }
     // Test switch: open the Game tab's change screen once the game runs (with
     // DOA4_SETUP_TEST choosing the folder), as "Change..." would.
     if (const char* change = std::getenv("DOA4_SETUP_CHANGE_TEST"); change && change[0] == '1') {
@@ -3033,6 +3055,9 @@ class DeadOrAlive4App : public rex::ReXApp {
   std::thread doa2u_worker_;
   bool doa2u_notes_ready_ = false;
   doa4::MenuHost::Doa2uImportInfo doa2u_info_;
+  // The importer download's start-up clean-up notes (doa2u_importer::CleanUpAtStart): set in OnPreSetup (release exe,
+  // Windows), logged at OnPostSetup (P13).
+  std::vector<std::string> doa2u_cleanup_notes_;
   std::function<void()> setup_resume_;
   std::thread setup_test_tick_;  // DOA4_SETUP_TEST only (StartSetupTestTick)
   std::atomic<bool> setup_test_tick_stop_{false};

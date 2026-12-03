@@ -47,9 +47,10 @@ display | tests/host/display_host_test.cpp src/doa4_display.cpp |
 doa2u_chain | tests/host/doa2u_chain_host_test.cpp src/doa2u_chain.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_eyes | tests/host/doa2u_eyes_host_test.cpp src/doa4_doa2u_eyes.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_import_disc | tests/host/doa2u_import_disc_host_test.cpp src/doa4_doa2u_import_disc.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
-doa2u_import_flow | tests/host/doa2u_import_flow_host_test.cpp src/doa4_doa2u_import_flow.cpp src/doa4_doa2u_import_runner.cpp | -D_GLIBCXX_ASSERTIONS
+doa2u_import_flow | tests/host/doa2u_import_flow_host_test.cpp src/doa4_doa2u_import_flow.cpp src/doa4_doa2u_import_runner.cpp src/doa4_doa2u_importer_get.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_import_runner | tests/host/doa2u_import_runner_host_test.cpp src/doa4_doa2u_import_runner.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_neck | tests/host/doa2u_neck_host_test.cpp src/doa4_doa2u_neck.cpp | -D_GLIBCXX_ASSERTIONS
+doa2u_importer_get | tests/host/doa2u_importer_get_host_test.cpp src/doa4_doa2u_importer_get.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_select | tests/host/doa2u_select_host_test.cpp src/doa4_doa2u_select.cpp | -D_GLIBCXX_ASSERTIONS
 extras | tests/host/extras_host_test.cpp src/doa4_extras.cpp src/doa4_unlocks.cpp src/doa4_backup.cpp |
 file_rows | tests/host/file_rows_host_test.cpp src/doa4_file_rows.cpp |
@@ -112,6 +113,7 @@ vanilla | tests/host/vanilla_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 !colourgen | other: multi-step build (6 compile lines)
 !d3d12_intel_policy | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
 !doa2u_import_swap | other: an include that is in no repo folder (src/doa4_gamefiles.cpp:9 crypto/TinySHA1.hpp)
+!doa2u_importer_unpack | other: multi-step build (2 compile lines)
 !doa2u_runtime | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\simde, %REXSDK_DIR%\thirdparty\fmt\include, %REXSDK_DIR%\thirdparty\spdlog\include
 !dot_product | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\simde, %REXSDK_DIR%\thirdparty\fmt\include, %REXSDK_DIR%\thirdparty\spdlog\include
 !dpps | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\simde

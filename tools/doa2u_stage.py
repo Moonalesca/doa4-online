@@ -17,8 +17,8 @@ Nothing else of the editor folder is taken. Refused (exit 1, nothing written): t
 _internal/python/python.exe missing; one of the nine template names anywhere but _internal/data/ (it would ship game
 data); a symbolic link or junction anywhere in either source (never followed); an output folder that is not empty;
 an importer folder git cannot list or tracks nothing in.
-The game-bytes check (tools/game_bytes_check.py) then runs over <out>, and release_stage.py --doa2u stages <out> only
-with that check's passing report.
+The game-bytes check (tools/game_bytes_check.py) then runs over <out>, and tools/doa2u_asset.py zips <out> into the
+importer release file only with that check's passing report.
 """
 import argparse
 import json

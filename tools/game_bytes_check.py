@@ -62,8 +62,8 @@ path that is neither a tree file nor a member present is named too ("pin unused:
 any other file refuses. A refused file lists every run; allow-listed and third-party files list the first RUN_CAP
 runs (all are counted). run_count and matched_bytes are lower bounds: each confirmed window keeps its first
 MATCHES_KEPT game places, so a run can split where its continuation was not kept. The report (--out, JSON, never
-overwritten, its folder must exist) lists every tree file as (path, size, sha256), which release_stage.py --doa2u
-compares with the tree it stages.
+overwritten, its folder must exist) lists every tree file as (path, size, sha256), which tools/doa2u_asset.py
+compares with the tree it zips.
 
 Exit 0 = pass, 1 = refused (a hit outside the allow-list and the pins, or a container that cannot be read), 2 = a usage or read error (a report that
 cannot be written included), or any other error with its traceback (no report written).
@@ -716,7 +716,7 @@ class Check:
         # pass 2: read each packaged file once; that one read gives its listed size and SHA-256 and is what is slid,
         # with every member of a container it is (OP-SDD39): each slid unit is an item (name, tree file index)
         cand = {}  # h -> [(item index, pos, sha256 digest)]
-        self.files = []    # the tree's files: the listing release_stage.py compares
+        self.files = []    # the tree's files: the listing doa2u_asset.py compares
         self.members = []  # container members, as <container>!<member>
         self.items = []    # (name, tree file index, size, sha256) of every unit slid: a tree file, then its members
         self.container_errors = []  # (tree file index, container name, reason)

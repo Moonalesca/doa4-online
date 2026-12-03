@@ -188,6 +188,10 @@ void SetupDialog::DrawDoa2uSection() {
 void SetupDialog::DrawDoa2uOffer() {
   Wrapped(nullptr, std::string(doa2u_import::kSectionTitle));
   doa2u_import::DrawDoa2uChosenLine(*host_.doa2u);
+  // P11: the download note under the chosen line, when a download is due. A copy per frame: DownloadNote() returns a
+  // reference into a cache that the next Finish resets (T3-m4).
+  const std::string note = host_.doa2u->DownloadNote();
+  if (!note.empty()) Wrapped(nullptr, note);
   ImGui::Spacing();
   ImGui::BeginDisabled(host_.doa2u->source().empty());  // no saved source: only the second button
   if (ImGui::Button(std::string(doa2u_import::kOfferAgainButton).c_str())) FinishDoa2uOffer(false);

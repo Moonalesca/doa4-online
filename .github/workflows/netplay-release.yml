@@ -1,7 +1,9 @@
 name: Netplay release
 # Builds the main branch and publishes a pre-release alpha-v<x.y.z> (the version is DOA4_NETPLAY_VERSION in
 # CMakeLists.txt, set by hand; a version whose release exists fails the Version step) that both online players
-# download: the online handshake compares the compiled code, so players need the same exe.
+# download: the online handshake compares the compiled code, so players need the same exe. The release is created as a
+# DRAFT (invisible to the in-game updater and the launcher): the DOA2U importer file its pin names is uploaded to it,
+# then it is published by hand (gh release upload, gh release edit --draft=false).
 # PUBLISH RULE (the user's decision): a push to main publishes a release only when the GAME changes, so the paths
 # below are the game's inputs only (src, generated, third_party, the CMake files, hints, the manifest, the SDK pin,
 # and pgo/: a new profile publishes a release).
@@ -48,6 +50,12 @@ jobs:
           $global:LASTEXITCODE = 0
           "tag=$tag" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "tag $tag"
+      - name: Importer pin
+        shell: pwsh
+        run: |
+          python -I doa4-recomp/tools/doa2u_asset.py --check-pin doa4-recomp/doa2u_importer_pin.txt
+          if ($LASTEXITCODE -ne 0) { throw 'the DOA2U importer pin is missing or malformed' }
+          # the exe is built with this pin and downloads the importer file it names (tools/doa2u_asset.py makes both)
       - name: SDK at the pinned commit
         shell: pwsh
         run: |
@@ -142,13 +150,15 @@ jobs:
           python -I doa4-recomp/tools/changelog_section.py $version --changelog doa4-recomp/CHANGELOG.md --out changes.md
           if ($LASTEXITCODE -ne 0) { throw "CHANGELOG.md has no section for ${version}: add '## $version (<date>)' with the release's notes" }
           $changes = Get-Content -Raw -Encoding utf8 changes.md
+          $importer = (Get-Content doa4-recomp/doa2u_importer_pin.txt | ConvertFrom-StringData).name
           $notes = @"
           Dead or Alive 4 Online, built from commit $env:GITHUB_SHA (SDK $($pin.repo) $($pin.commit), LLVM 23.1.4).
 
           Download the zip (or use Check for Updates in the game's Online tab).
+          The DOA2U importer ($importer) is downloaded by the game on the first DOA2U import.
           "@
           $notes = "What's new in ${version}:`n`n$changes`n$notes"
           Set-Content notes.md $notes -Encoding utf8
           gh release create ${{ steps.version.outputs.tag }} (Get-ChildItem staging).FullName --repo $env:GITHUB_REPOSITORY `
-            --prerelease --target $env:GITHUB_SHA --title "Dead or Alive 4 Online ${{ steps.version.outputs.tag }}" --notes-file notes.md
+            --prerelease --draft --target $env:GITHUB_SHA --title "Dead or Alive 4 Online ${{ steps.version.outputs.tag }}" --notes-file notes.md
           if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }

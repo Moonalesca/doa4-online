@@ -448,16 +448,8 @@ def test_stage_requires_the_release_marker(root):
     write(os.path.join(build, EXE), exe_with(rel, (1 << 20) - 10, size))
     code, text, out = stage(sub, build)
     check(code == 0 and EXE in staged_names(out), f"stage, the release marker across 1 MiB: staged: exit {code}\n{text}")
-    # --doa2u stages its tree beside the three game files: the same refusal, nothing staged (audit BLOCK 1)
-    sub = os.path.join(root, "rm_doa2u")
-    build = make_build(sub, decoys=False)
-    write(os.path.join(build, EXE), filler(size))
-    tree, _files = doa2u_tree(sub)
-    ccode, ctext, rp = check_tree(sub, tree)
-    check(ccode == 0, f"stage --doa2u, an exe without the release marker: precondition: the tree's check passes: exit {ccode}\n{ctext}")
-    code, text, out = stage_doa2u(sub, build, tree, rp)
-    check(release_refused(code, text, out),
-          f"stage --doa2u, an exe without the release marker: refused, nothing staged: exit {code} {staged_names(out)}\n{text}")
+    # (the --doa2u row of the release-0.3.9 line went with the option: since the importer download plan release_stage
+    # stages no doa2u/ tree, so the exe check above covers every release)
 
 
 # ---- tools/rpo_bundle.py (real online Task 22 Step 4): the test build's program files for the friend's PC -----------
@@ -914,7 +906,8 @@ def test_stage_default_changelog(root):
         check(needle in raw, f"stage alpha-v0.3.1: README-netplay.txt carries {needle!r}\n{raw!r}")
 
 
-# ---- the doa2u/ tree (DOA2U one-pick Task 6): tools/doa2u_stage.py, tools/game_bytes_check.py, release_stage --doa2u
+# ---- the doa2u/ tree (DOA2U one-pick Task 6): tools/doa2u_stage.py, tools/game_bytes_check.py (its gate, once
+# release_stage --doa2u, is tools/doa2u_asset.py's since the importer download plan: tests further below)
 
 DSTAGE = os.path.join(TOOLS, "doa2u_stage.py")
 GBC = os.path.join(TOOLS, "game_bytes_check.py")
@@ -2352,7 +2345,21 @@ def test_doa2u_third_party_member_pins(root):
           f"third-party helper, member pins: the summary counts the member pins:\n{text}")
 
 
-# ---- release_stage.py --doa2u -------------------------------------------------------------------------------------
+# ---- tools/doa2u_asset.py: the DOA2U importer asset and the game-bytes gate it runs (importer download plan, Task 5) --
+
+ASSET = os.path.join(TOOLS, "doa2u_asset.py")
+FIXTURES = os.path.join(HOST, "fixtures")
+PIN_FILE = "doa2u_importer_pin.txt"
+PIN_KEYS = ("name", "sha256", "zip_bytes", "unpacked_bytes", "files", "content_id", "library_version")
+ZIP_TIME = (1980, 1, 1, 0, 0, 0)
+# The entries' external attributes: MS-DOS "archive". zipfile turns 0 into 0o600 << 16, so 0 cannot be written.
+ZIP_ATTR = 0x20
+# The Python and zlib the committed fixture zip was made with (tests/host/fixtures/doa2u_asset_small.zip). Another zlib
+# build (Python 3.14's Windows builds ship zlib-ng; older ones zlib) may deflate the same bytes differently, and another
+# Python's zipfile may write its headers differently, so elsewhere the fixture is compared entry by entry and the zip's
+# own bytes are not (test_asset_fixture_current prints which ran).
+FIXTURE_MAKER = ("3.14", "1.3.1.zlib-ng")
+
 
 def doa2u_tree(root, extra=None, drop=()):
     t = os.path.join(root, "tree")
@@ -2384,131 +2391,130 @@ def check_tree(root, tree, name="check.json", pins=None, games=None):
     return code, text, os.path.join(root, name)
 
 
-def stage_doa2u(root, build, tree, report, *extra, out_name="staging", min_game="1"):
-    """min_game: --min-game-bytes (the synthetic game sides are a few KB), or None to leave it at its 1 GiB default."""
+def asset_doa2u(root, tree, report, *extra, out_name="out", previous=None, min_game="1"):
+    """tools/doa2u_asset.py over tree and report into root/out_name. min_game: --min-game-bytes (the synthetic game
+    sides are a few KB), or None to leave it at its 1 GiB default. previous: --previous, or None."""
+    out = os.path.join(root, out_name)
     args = (["--doa2u", tree] if tree is not None else []) + (["--doa2u-check", report] if report is not None else [])
+    args += ["--out", out]
     args += ["--min-game-bytes", min_game] if min_game is not None else []
-    return stage(root, build, *args, *extra, launcher=False, out_name=out_name)
+    args += ["--previous", previous] if previous is not None else []
+    code, text = run(ASSET, *args, *extra)
+    return code, text, out
 
 
-def test_stage_doa2u_game_side_bound(root):
+def test_asset_gate_game_side_bound(root):
     # a passing report is bound to a real-sized game side (fix round 1, Minor 3): 1 GiB by default
-    build = make_build(root, decoys=False)
     tree, _files = doa2u_tree(root)
     ccode, _t, rp = check_tree(root, tree)
-    code, text, out = stage_doa2u(root, build, tree, rp, min_game=None)
+    code, text, out = asset_doa2u(root, tree, rp, min_game=None)
     check(ccode == 0 and code == 1 and "1073741824" in text and "5000" in text,
-          f"stage --doa2u, a report over a 5000-byte game side, default bound: refused naming both sizes: exit {code}\n{text}")
-    check(staged_names(out) == [], "stage --doa2u, a small game side: nothing staged")
-    code, text, out = stage_doa2u(root, build, tree, rp, min_game="5001", out_name="out_5001")
-    check(code == 1 and "5001" in text, f"stage --doa2u --min-game-bytes 5001 over 5000 bytes: refused: exit {code}\n{text}")
-    code, text, out = stage_doa2u(root, build, tree, rp, min_game="5000", out_name="out_5000")
-    check(code == 0, f"stage --doa2u --min-game-bytes 5000 over 5000 bytes: staged (the bound is inclusive): exit {code}\n{text}")
+          f"asset, a report over a 5000-byte game side, default bound: refused naming both sizes: exit {code}\n{text}")
+    check(staged_names(out) == [], "asset, a small game side: nothing written")
+    code, text, out = asset_doa2u(root, tree, rp, min_game="5001", out_name="out_5001")
+    check(code == 1 and "5001" in text, f"asset --min-game-bytes 5001 over 5000 bytes: refused: exit {code}\n{text}")
+    code, text, out = asset_doa2u(root, tree, rp, min_game="5000", out_name="out_5000")
+    check(code == 0, f"asset --min-game-bytes 5000 over 5000 bytes: written (the bound is inclusive): exit {code}\n{text}")
     check("game side: 3 files, 5000 bytes" in text and "low-information" in text,
-          f"stage --doa2u: the report's game side and skip counts are printed:\n{text}")
+          f"asset: the report's game side and skip counts are printed:\n{text}")
     check("packaged candidates dropped: period 0, majority 0, progression 0, runs 0" in text
           and "game period 0, majority 0, progression 0, runs 0" in text,
-          f"stage --doa2u: the skip counts name every reason, the packaged ones as candidates dropped:\n{text}")
+          f"asset: the skip counts name every reason, the packaged ones as candidates dropped:\n{text}")
     rep = json.loads(read(rp).decode("utf-8"))
     rep["game"] = []
     empty = os.path.join(root, "empty_game.json")
     write(empty, json.dumps(rep).encode("utf-8"))
-    code, text, out = stage_doa2u(root, build, tree, empty, min_game="0", out_name="out_empty")
-    check(code == 1 and "no game file" in text, f"stage --doa2u, a report with no game file: refused: exit {code}\n{text}")
-    check(staged_names(out) == [], "stage --doa2u, a report with no game file: nothing staged")
+    code, text, out = asset_doa2u(root, tree, empty, min_game="0", out_name="out_empty")
+    check(code == 1 and "no game file" in text, f"asset, a report with no game file: refused: exit {code}\n{text}")
+    check(staged_names(out) == [], "asset, a report with no game file: nothing written")
 
 
 def repo_copy(root, pins):
-    """A copy of tools/ (and the three repository files release_stage reads) under root/repo whose
-    doa2u_third_party.json holds pins [(path, bytes, source)]; returns (its release_stage.py, its list)."""
+    """A copy of tools/ (doa2u_asset.py and doa2u_stage.py, which it imports, with the importer's templates.json) under
+    root/repo whose doa2u_third_party.json holds pins [(path, bytes, source)]; returns (its doa2u_asset.py, its list)."""
     repo = os.path.join(root, "repo")
     shutil.copytree(TOOLS, os.path.join(repo, "tools"), ignore=shutil.ignore_patterns("__pycache__"))
-    for name in (NOTICES, "CHANGELOG.md", RL_JSON):
-        shutil.copyfile(os.path.join(REPO, name), os.path.join(repo, name))
     lp = os.path.join(repo, "tools", "doa2u_third_party.json")
     with open(lp, "w", encoding="utf-8") as f:
         json.dump({"files": [{"path": p, "size": len(b), "sha256": hashlib.sha256(b).hexdigest(), "source": s}
                              for p, b, s in pins]}, f)
-    return os.path.join(repo, "tools", "release_stage.py"), lp
+    return os.path.join(repo, "tools", "doa2u_asset.py"), lp
 
 
-def test_stage_doa2u_third_party_bound(root):
+def test_asset_gate_third_party_bound(root):
     # R2-2: a report made with another third-party list, or one whose third_party file is not pinned in the
-    # repository's list as checked, refuses at staging
-    build = make_build(root, decoys=False)
+    # repository's list as checked, refuses
     tree, _files = doa2u_tree(root)
     ccode, _t, rp = check_tree(root, tree)
-    code, text, _out = stage_doa2u(root, build, tree, rp, out_name="out_ok")
-    check(ccode == 0 and code == 0, f"stage --doa2u: a report made with the repository's list stages: exit {code}\n{text}")
+    code, text, _out = asset_doa2u(root, tree, rp, out_name="out_ok")
+    check(ccode == 0 and code == 0, f"asset: a report made with the repository's list is accepted: exit {code}\n{text}")
     ccode, _t, rp2 = check_tree(root, tree, name="check_test_list.json", pins=[("engine/_internal/zeta.bin", b"z", "x")])
-    code, text, out = stage_doa2u(root, build, tree, rp2, out_name="out_list")
+    code, text, out = asset_doa2u(root, tree, rp2, out_name="out_list")
     check(ccode == 0 and code == 1 and "third-party list" in text and staged_names(out) == [],
-          f"stage --doa2u: a report made with a test --third-party list refuses: exit {code}\n{text}")
+          f"asset: a report made with a test --third-party list refuses: exit {code}\n{text}")
     rep = json.loads(read(rp).decode("utf-8"))
     rep["third_party"] = [{"path": "engine/_internal/zeta.bin", "source": "x", "whole_file": [], "run_count": 0,
                            "matched_bytes": 0, "runs": []}]
     rp3 = os.path.join(root, "check_unpinned.json")
     write(rp3, json.dumps(rep).encode("utf-8"))
-    code, text, out = stage_doa2u(root, build, tree, rp3, out_name="out_unpinned")
+    code, text, out = asset_doa2u(root, tree, rp3, out_name="out_unpinned")
     check(code == 1 and "not pinned" in text and "engine/_internal/zeta.bin" in text and staged_names(out) == [],
-          f"stage --doa2u: a report whose third_party file is not in the committed list refuses: exit {code}\n{text}")
+          f"asset: a report whose third_party file is not in the committed list refuses: exit {code}\n{text}")
 
 
-def test_stage_doa2u_third_party_print(root):
-    # fix round 2, OP-SDD18 (b): staging prints the allow-listed and third-party counts and matched byte totals
-    build = make_build(root, decoys=False)
+def test_asset_gate_third_party_print(root):
+    # fix round 2, OP-SDD18 (b): the gate prints the allow-listed and third-party counts and matched byte totals
     gs = rnd("gameside", 5000)  # check_tree's game side (game_side(): its default.xex)
     games = game_side(root)
     pinned = "engine/_internal/python/DLLs/libz.dll"
     lib = rnd("lz0", 9) + gs[1000:1200] + rnd("lz1", 20)          # covers the aligned chunks at 1024 and 1088
     rig = rnd("rg0", 3) + gs[2000:2300] + rnd("rg1", 20)          # the chunks at 2048, 2112, 2176: 192 bytes
     tree, _files = doa2u_tree(root, extra={pinned: lib, "engine/_internal/data/rig.json": rig})
-    # R2-2: staging accepts only reports made with the repository's list, so this row runs a copy of the tools whose
+    # R2-2: the gate accepts only reports made with the repository's list, so this row runs a copy of the tools whose
     # list pins libz.dll, and checks with that list
-    stage_copy, lp = repo_copy(root, [(pinned, lib, "zlib 1.x")])
+    asset_copy, lp = repo_copy(root, [(pinned, lib, "zlib 1.x")])
     ccode, ctext, _rep = gbc(root, tree, games, "--third-party", lp)
     rp = os.path.join(root, "check.json")
-    global STAGE
-    saved, STAGE = STAGE, stage_copy
+    global ASSET
+    saved, ASSET = ASSET, asset_copy
     try:
-        code, text, out = stage_doa2u(root, build, tree, rp)
+        code, text, out = asset_doa2u(root, tree, rp)
     finally:
-        STAGE = saved
+        ASSET = saved
     # OP-SDD42 (minor 6): files and container members are counted apart
     check(ccode == 0 and code == 0
           and "doa2u check: third-party (pinned): 1 files, 0 members, 128 bytes matched, 1 runs" in text
           and "doa2u check: allow-listed: 1 files, 0 members, 192 bytes matched, 1 runs" in text,
-          f"stage --doa2u: the allow-listed and third-party totals are printed: check {ccode}, stage {code}\n{ctext}\n{text}")
+          f"asset: the allow-listed and third-party totals are printed: check {ccode}, asset {code}\n{ctext}\n{text}")
     # OP-SDD39: a pinned container's member that holds game bytes is listed under third_party as <zip>!<member>; the
-    # stage accepts it through the zip's pin, and refuses it when the report names a member of an unpinned file
+    # gate accepts it through the zip's pin, and refuses it when the report names a member of an unpinned file
     sub = os.path.join(root, "member")
     zp = "engine/_internal/python/python312.zip"
     z = zip_bytes([("lib/m.pyc", b"pyc padding " * 100 + gs[1000:1200] + b"tail")])
     tree, _files = doa2u_tree(sub, extra={zp: z})
-    stage_copy, lp = repo_copy(sub, [(zp, z, "CPython 3.12.x")])
+    asset_copy, lp = repo_copy(sub, [(zp, z, "CPython 3.12.x")])
     ccode, ctext, rep = gbc(sub, tree, game_side(sub), "--third-party", lp)
     rp = os.path.join(sub, "check.json")
     rp2 = os.path.join(sub, "check_bad.json")
     bad = dict(rep, third_party=[dict(e, path="engine/_internal/zeta.bin!x") for e in rep.get("third_party", [])])
     write(rp2, json.dumps(bad).encode("utf-8"))
-    saved, STAGE = STAGE, stage_copy
+    saved, ASSET = ASSET, asset_copy
     try:
-        code, text, _out = stage_doa2u(sub, make_build(sub, decoys=False), tree, rp)
-        code2, text2, out2 = stage_doa2u(sub, os.path.join(sub, "build"), tree, rp2, out_name="out_bad")
+        code, text, _out = asset_doa2u(sub, tree, rp)
+        code2, text2, out2 = asset_doa2u(sub, tree, rp2, out_name="out_bad")
     finally:
-        STAGE = saved
+        ASSET = saved
     check(ccode == 0 and sorted(by_path(rep, "third_party")) == [zp, zp + "!lib/m.pyc"] and code == 0,
-          f"stage --doa2u: a pinned zip's member with game bytes stages through the zip's pin: check {ccode} "
-          f"{sorted(by_path(rep, 'third_party'))}, stage {code}\n{ctext}\n{text}")
+          f"asset: a pinned zip's member with game bytes passes through the zip's pin: check {ccode} "
+          f"{sorted(by_path(rep, 'third_party'))}, asset {code}\n{ctext}\n{text}")
     check(code2 == 1 and "not pinned" in text2 and "zeta.bin!x" in text2 and staged_names(out2) == [],
-          f"stage --doa2u: a member of an unpinned file listed as third-party refuses: exit {code2}\n{text2}")
+          f"asset: a member of an unpinned file listed as third-party refuses: exit {code2}\n{text2}")
 
 
-def test_stage_doa2u_member_pin(root):
-    # OP-SDD41: a third_party member <file>!<member> stages through its own member pin, matched on the report's
+def test_asset_gate_member_pin(root):
+    # OP-SDD41: a third_party member <file>!<member> passes through its own member pin, matched on the report's
     # members list (path, size, sha256), when its tree file is not pinned; without that pin, or with a pin of other
     # bytes, it refuses naming the member
-    build = make_build(root, decoys=False)
     gs = rnd("gameside", 5000)  # check_tree's game side (game_side(): its default.xex)
     xp = "engine/DOA4CharacterEditor.exe"
     mp = xp + "!System.Rt.dll"
@@ -2516,39 +2522,39 @@ def test_stage_doa2u_member_pin(root):
     exe = net_bundle([("System.Rt.dll", rt, True), ("Own.dll", b"editor code " * 40, True)])
     tree, _files = doa2u_tree(root, extra={xp: exe})
     ms = "Microsoft .NET runtime pack runtimepack.Microsoft.NETCore.App.Runtime.win-x64/8.0.27 (MIT)"
-    stage_copy, lp = repo_copy(root, [(mp, rt, ms)])
+    asset_copy, lp = repo_copy(root, [(mp, rt, ms)])
     ccode, ctext, rep = gbc(root, tree, game_side(root), "--third-party", lp)
     rp = os.path.join(root, "check.json")
-    global STAGE
-    saved, STAGE = STAGE, stage_copy
+    global ASSET
+    saved, ASSET = ASSET, asset_copy
     try:
-        code, text, out = stage_doa2u(root, build, tree, rp)
+        code, text, out = asset_doa2u(root, tree, rp)
         # the same report, the repository's list without the member pin (path unchanged, so the report's list binds)
         write(lp, json.dumps({"files": []}).encode("utf-8"))
-        code2, text2, out2 = stage_doa2u(root, build, tree, rp, out_name="out_nopin")
+        code2, text2, out2 = asset_doa2u(root, tree, rp, out_name="out_nopin")
         # the member pin's path listed with other bytes: not the member as checked
         write(lp, json.dumps({"files": [{"path": mp, "size": len(rt), "sha256": hashlib.sha256(rt + b"x").hexdigest(),
                                          "source": ms}]}).encode("utf-8"))
-        code3, text3, out3 = stage_doa2u(root, build, tree, rp, out_name="out_otherpin")
+        code3, text3, out3 = asset_doa2u(root, tree, rp, out_name="out_otherpin")
     finally:
-        STAGE = saved
+        ASSET = saved
     check(ccode == 0 and sorted(by_path(rep, "third_party")) == [mp] and code == 0 and staged_names(out) != [],
-          f"stage --doa2u: a member third-party through its own member pin stages: check {ccode} "
-          f"{sorted(by_path(rep, 'third_party'))}, stage {code}\n{ctext}\n{text}")
+          f"asset: a member third-party through its own member pin is accepted: check {ccode} "
+          f"{sorted(by_path(rep, 'third_party'))}, asset {code}\n{ctext}\n{text}")
     # OP-SDD42 (minor 6): the member is counted as a member, not as a file (game bytes 1000-1199 cover the aligned
     # chunks at 1024 and 1088: 128 bytes, one run)
     check("doa2u check: third-party (pinned): 0 files, 1 members, 128 bytes matched, 1 runs" in text,
-          f"stage --doa2u: the third-party print counts the pinned member as a member:\n{text}")
+          f"asset: the third-party print counts the pinned member as a member:\n{text}")
     for c, t, o, what in ((code2, text2, out2, "removed"), (code3, text3, out3, "of other bytes")):
         check(c == 1 and "not pinned" in t and mp in t and staged_names(o) == [],
-              f"stage --doa2u: the member pin {what}: refused naming the member: exit {c}\n{t}")
+              f"asset: the member pin {what}: refused naming the member: exit {c}\n{t}")
 
 
-def test_stage_report_inside_tree_helper(root):
+def test_asset_report_inside_tree_helper(root):
     # a report on another drive is not inside the tree, and never a traceback (fix round 1, Minor 5)
-    rs = load("release_stage")
+    rs = load("doa2u_asset")
     f = getattr(rs, "report_inside_tree", None)
-    check(callable(f), "release_stage.report_inside_tree exists")
+    check(callable(f), "doa2u_asset.report_inside_tree exists")
     if not callable(f):
         return
     cases = [(os.path.join(root, "tree"), os.path.join(root, "tree", "x", "r.json"), True),
@@ -2564,49 +2570,516 @@ def test_stage_report_inside_tree_helper(root):
         check(got is want, f"report_inside_tree({tree!r}, {report!r}) is {want}: {got}")
 
 
-def test_stage_doa2u_accepted(root):
-    build = make_build(root)
-    tree, files = doa2u_tree(root)
-    ccode, ctext, rp = check_tree(root, tree)
-    check(ccode == 0, f"stage --doa2u: the tree's check passes: exit {ccode}\n{ctext}")
-    os.makedirs(os.path.join(tree, "engine", "emptydir"))  # an empty folder holds no file: the file list is unchanged
-    code, text, out = stage_doa2u(root, build, tree, rp)
-    check(code == 0, f"stage --doa2u: exit {code}\n{text}")
-    check(staged_names(out) == sorted(GAME_FILES + ["SHA256SUMS.txt", NOTICES, ZIP, "doa2u"]),
-          f"stage --doa2u: the staging set is the usual one plus doa2u/: {staged_names(out)}")
-    got = tree_files(os.path.join(out, "doa2u"))
-    check(got == files, f"stage --doa2u: doa2u/ is the tree, byte for byte: {sorted(set(got) ^ set(files))}")
-    check(not os.path.exists(os.path.join(out, "doa2u", "engine", "emptydir")), "stage --doa2u: an empty folder is not staged")
+def content_id_of(files):
+    """Spec 4.1's content_id, from {path: bytes}: SHA-256 over '<path>\\t<size>\\t<sha256>\\n' in bytewise path order."""
     order = sorted(files, key=lambda r: r.encode("utf-8"))
-    want = "".join(f"{hashlib.sha256(d).hexdigest()}  {n}\n" for n, d in contents().items())
-    want += "".join(f"{hashlib.sha256(files[r]).hexdigest()}  doa2u/{r}\n" for r in order)
-    sums = read(os.path.join(out, "SHA256SUMS.txt")) if os.path.isfile(os.path.join(out, "SHA256SUMS.txt")) else b""
-    check(sums == want.encode("utf-8"), f"stage --doa2u: SHA256SUMS lists the three, then every tree file in bytewise order\n{sums!r}\nwant\n{want!r}")
-    members = {}
-    if os.path.isfile(os.path.join(out, ZIP)):
-        with zipfile.ZipFile(os.path.join(out, ZIP)) as z:
-            members = {i.filename: z.read(i) for i in z.infolist()}
-    want_members = sorted(GAME_FILES + ["SHA256SUMS.txt", NOTICES, "README-netplay.txt", RL_JSON]
-                          + ["doa2u/" + r for r in files])
-    check(sorted(members) == want_members, f"stage --doa2u: zip members: {sorted(set(members) ^ set(want_members))}")
-    check(all(members.get("doa2u/" + r) == d for r, d in files.items()), "stage --doa2u: each doa2u/ member equals the tree file")
-    check(members.get("SHA256SUMS.txt") == sums, "stage --doa2u: the zip's SHA256SUMS.txt is the staged one")
+    text = "".join(f"{r}\t{len(files[r])}\t{hashlib.sha256(files[r]).hexdigest()}\n" for r in order)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def marker_of(cid, lv):
+    return ('{"content_id": "' + cid + '", "library_version": ' + str(lv) + '}\n').encode("utf-8")
+
+
+def asset_name(files):
+    return f"DOA2U-importer-{content_id_of(files)[:12]}.zip"
+
+
+def want_pin(zip_path, files, lv):
+    """The seven pin lines (LF) recomputed from the tree's files and the zip file's own bytes."""
+    cid = content_id_of(files)
+    z = read(zip_path) if os.path.isfile(zip_path) else b""
+    values = (asset_name(files), hashlib.sha256(z).hexdigest(), len(z),
+              sum(len(d) for d in files.values()) + len(marker_of(cid, lv)), len(files) + 1, cid, lv)
+    return "".join(f"{k}={v}\n" for k, v in zip(PIN_KEYS, values))
+
+
+def zip_entries(zp):
+    """([ZipInfo] in the file's order, {name: bytes}); ([], {}) when the zip is missing."""
+    if not os.path.isfile(zp):
+        return [], {}
+    with zipfile.ZipFile(zp) as z:
+        infos = z.infolist()
+        return infos, {i.filename: z.read(i) for i in infos}
+
+
+def test_asset_accepted(root):
+    # spec 4.2: entries doa2u/<path> in bytewise order then the marker; fixed dates, no extra fields, attributes 0;
+    # the pin's seven values recomputed here from the tree and the zip file
+    tree, files = doa2u_tree(root, extra={"engine/_internal/data/notes.txt": b"compressible text, line after line\n" * 300})
+    ccode, ctext, rp = check_tree(root, tree)
+    check(ccode == 0, f"asset: the tree's check passes: exit {ccode}\n{ctext}")
+    os.makedirs(os.path.join(tree, "engine", "emptydir"))  # an empty folder holds no file: the file list is unchanged
+    code, text, out = asset_doa2u(root, tree, rp)
+    check(code == 0, f"asset: exit {code}\n{text}")
+    name = asset_name(files)
+    check(staged_names(out) == sorted([name, PIN_FILE]), f"asset: <out> holds exactly the zip and the pin: {staged_names(out)}")
+    zp = os.path.join(out, name)
+    infos, data = zip_entries(zp)
+    order = sorted(files, key=lambda r: r.encode("utf-8"))
+    check(order != sorted(files, key=str.casefold), "asset: the tree's bytewise order is not its case-folded order")
+    want_names = ["doa2u/" + r for r in order] + ["doa2u/importer.json"]
+    check([i.filename for i in infos] == want_names, f"asset: zip entries in order: {[i.filename for i in infos]}")
+    check(all(data.get("doa2u/" + r) == d for r, d in files.items()), "asset: each doa2u/ entry equals the tree file")
+    cid = content_id_of(files)
+    check(data.get("doa2u/importer.json") == marker_of(cid, 1),
+          f"asset: the marker's bytes: {data.get('doa2u/importer.json')!r}")
+    # one check over every entry (a fixed check count whatever the zip holds)
+    bad = [f"{i.filename}: date {i.date_time}, extra {i.extra!r}, attributes {i.external_attr:#x}, system "
+           f"{i.create_system}, method {i.compress_type}" for i in infos
+           if not (i.date_time == ZIP_TIME and i.extra == b"" and i.external_attr == ZIP_ATTR and i.create_system == 0
+                   and i.compress_type == zipfile.ZIP_DEFLATED and not i.is_dir())]
+    check(infos != [] and bad == [], f"asset: every entry dated {ZIP_TIME}, no extra field, attributes {ZIP_ATTR:#x}, "
+                                     f"system 0, DEFLATE: {len(infos)} entries, wrong: {bad}")
+    pin = read(os.path.join(out, PIN_FILE)) if os.path.isfile(os.path.join(out, PIN_FILE)) else b""
+    want = want_pin(zp, files, 1)
+    check(pin == want.encode("ascii"), f"asset: the pin file's seven lines\n{pin!r}\nwant\n{want!r}")
+    check(want in text.replace("\r\n", "\n"), f"asset: the pin lines are printed:\n{text}")
+    longest = max(want_names, key=len)
+    check(f"longest entry path: {len(longest)} chars ({longest})" in text, f"asset: the longest entry is printed:\n{text}")
     rname = os.path.basename(rp)
-    check(not any(r.endswith(rname) for r in tree_files(out)) and not any(m.endswith(rname) for m in members),
-          "stage --doa2u: the check report is not staged")
+    check(not any(n.endswith(rname) for n in data), "asset: the check report is not zipped")
 
 
-def test_stage_doa2u_both_or_neither(root):
+def test_asset_same_bytes_twice(root):
+    # two runs over one tree, two seconds apart (a zip date taken from the clock would differ): the same zip and pin
+    tree, _files = doa2u_tree(root, extra={"engine/_internal/data/notes.txt": b"compressible text\n" * 300})
+    _c, _t, rp = check_tree(root, tree)
+    code1, text1, out1 = asset_doa2u(root, tree, rp, out_name="out1")
+    time.sleep(2.1)
+    code2, text2, out2 = asset_doa2u(root, tree, rp, out_name="out2")
+    a, b = tree_files(out1), tree_files(out2)
+    check(code1 == 0 and code2 == 0 and len(a) == 2 and a == b,
+          f"asset twice: the same two files, byte for byte: exit {code1}/{code2}, {sorted(a)} {sorted(b)}\n{text1}\n{text2}")
+
+
+def test_asset_previous(root):
+    tree, files = doa2u_tree(root, extra={"engine/_internal/data/notes.txt": b"compressible text, again and again\n" * 300})
+    _c, _t, rp = check_tree(root, tree)
+    code, text, first = asset_doa2u(root, tree, rp, out_name="first")
+    zp = os.path.join(first, asset_name(files))
+    check(code == 0 and os.path.isfile(zp), f"asset (previous): the first run: exit {code}\n{text}")
+    # the same entries deflated at level 1: the same content_id, other bytes
+    prev = os.path.join(root, "previous_level1.zip")
+    infos, data = zip_entries(zp)
+    with zipfile.ZipFile(prev, "w") as z:
+        for i in infos:
+            z.writestr(i, data[i.filename], compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
+    check(infos != [] and read(prev) != read(zp), "asset (previous): the level-1 copy's bytes differ from the asset's")
+    code, text, out = asset_doa2u(root, tree, rp, out_name="second", previous=prev)
+    check(code == 1 and f"same importer content as {prev}: upload that file again and keep its pin" in text,
+          f"asset --previous, same content_id, other bytes: refused: exit {code}\n{text}")
+    check(staged_names(out) == [], f"asset --previous refused: nothing written: {staged_names(out)}")
+    code, text, out = asset_doa2u(root, tree, rp, out_name="third", previous=zp)
+    check(code == 0 and tree_files(out) == tree_files(first),
+          f"asset --previous, the same bytes: accepted, the same zip and pin: exit {code}\n{text}")
+    # T5-m3: a previous zip whose marker names this tree's content_id but whose files are not that content (one byte
+    # changed; one file left out) is refused: the marker alone is not trusted
+    tampered = [("a byte changed", lambda n, d: d[:-1] + bytes([d[-1] ^ 1]) if n == "doa2u/engine/README.txt" else d),
+                ("a file left out", lambda n, d: None if n == "doa2u/engine/_internal/Alpha.txt" else d)]
+    for i, (what, change) in enumerate(tampered):
+        bad = os.path.join(root, f"previous_tampered{i}.zip")
+        with zipfile.ZipFile(bad, "w") as z:
+            for info in infos:
+                d = change(info.filename, data[info.filename])
+                if d is not None:
+                    z.writestr(info, d, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+        _bi, bdata = zip_entries(bad)
+        check(bdata.get("doa2u/importer.json") == marker_of(content_id_of(files), 1) and bdata != data,
+              f"asset --previous, {what}: the copy keeps this tree's marker and differs from the asset")
+        code, text, out = asset_doa2u(root, tree, rp, out_name=f"tampered{i}", previous=bad)
+        check(code == 1 and "doa2u_asset: previous zip refused: its marker does not match its files" in text
+              and staged_names(out) == [], f"asset --previous, {what}: refused, nothing written: exit {code}\n{text}")
+    # a previous asset of other content: accepted
+    sub = os.path.join(root, "other")
+    tree2, files2 = doa2u_tree(sub, extra={"engine/_internal/data/other.txt": b"another importer"})
+    _c, _t, rp2 = check_tree(sub, tree2)
+    code, text, other = asset_doa2u(sub, tree2, rp2)
+    zp2 = os.path.join(other, asset_name(files2))
+    check(code == 0 and content_id_of(files2) != content_id_of(files), f"asset (previous): another tree's asset: exit {code}")
+    code, text, out = asset_doa2u(root, tree, rp, out_name="fourth", previous=zp2)
+    check(code == 0 and tree_files(out) == tree_files(first),
+          f"asset --previous of another content_id: accepted, this tree's zip and pin: exit {code}\n{text}")
+    # a previous file that is no importer zip: refused naming it
+    bogus = os.path.join(root, "bogus.zip")
+    write(bogus, b"not a zip")
+    code, text, out = asset_doa2u(root, tree, rp, out_name="fifth", previous=bogus)
+    check(code == 1 and f"--previous {bogus}: not a DOA2U importer zip" in text and staged_names(out) == [],
+          f"asset --previous <not a zip>: refused naming it: exit {code}\n{text}")
+    # Task 6a review n1: a previous zip whose marker reads but another entry cannot be read (encrypted: flag bit 0, so
+    # zipfile raises RuntimeError; an unknown compression method 99: NotImplementedError) is refused, not a traceback
+    entry = b"doa2u/engine/README.txt"
+    for i, (what, error, field) in enumerate([("encrypted", "RuntimeError", "flags"),
+                                              ("compression 99", "NotImplementedError", "method")]):
+        b = bytearray(read(zp))
+        local = [m.start() for m in re.finditer(re.escape(b"PK" + bytes([3, 4])), b)
+                 if b[m.start() + 30:m.start() + 30 + len(entry)] == entry]
+        central = [m.start() for m in re.finditer(re.escape(b"PK" + bytes([1, 2])), b)
+                   if b[m.start() + 46:m.start() + 46 + len(entry)] == entry]
+        offsets = [local[0] + 6, central[0] + 8] if field == "flags" else [local[0] + 8, central[0] + 10]
+        for off in offsets if len(local) == 1 and len(central) == 1 else []:
+            (v,) = struct.unpack_from("<H", b, off)
+            struct.pack_into("<H", b, off, v | 1 if field == "flags" else 99)
+        bad = os.path.join(root, f"previous_unreadable{i}.zip")
+        write(bad, bytes(b))
+        with zipfile.ZipFile(bad) as z:
+            got = z.getinfo(entry.decode("ascii"))
+            marker_ok = z.read("doa2u/importer.json") == marker_of(content_id_of(files), 1)
+        check(len(local) == 1 and len(central) == 1 and marker_ok
+              and (got.flag_bits & 1 if field == "flags" else got.compress_type == 99),
+              f"asset --previous, {what} entry: the copy has it ({got.flag_bits:#x}, method {got.compress_type})")
+        code, text, out = asset_doa2u(root, tree, rp, out_name=f"unreadable{i}", previous=bad)
+        check(code == 1 and f"doa2u_asset: refused: --previous {bad}: not a DOA2U importer zip" in text
+              and f"({error}: " in text and "Traceback" not in text and staged_names(out) == [],
+              f"asset --previous, {what} entry: refused naming it, no traceback: exit {code}\n{text}")
+
+
+def test_asset_no_version(root):
+    vj = "importer/doa2u_importer/data/version.json"
+    rows = [("missing", None, "no readable library_version"),
+            ("string", b'{"library_version": "1"}', "library_version '1' is not an integer of at least 1"),
+            ("bool", b'{"library_version": true}', "library_version True is not an integer of at least 1"),
+            ("zero", b'{"library_version": 0}', "library_version 0 is not an integer of at least 1"),
+            ("no key", b'{"conversion_version": 1}', "no readable library_version")]
+    for label, body, needle in rows:
+        sub = os.path.join(root, label.replace(" ", "_"))
+        tree, _files = doa2u_tree(sub, drop=(vj,))
+        if body is not None:
+            write(os.path.join(tree, *vj.split("/")), body)
+        _c, _t, rp = check_tree(sub, tree)
+        code, text, out = asset_doa2u(sub, tree, rp)
+        check(code == 1 and "doa2u/" + vj in text and needle in text,
+              f"asset, version.json {label}: refused ({needle}): exit {code}\n{text}")
+        check(staged_names(out) == [], f"asset, version.json {label}: nothing written")
+
+
+def test_asset_content_id(root):
+    # files created out of order, nested folders, names whose bytewise order is not their case-folded order (B.txt,
+    # a.txt) nor their folder-walk order (d-e.txt sorts before d/f.txt bytewise, after it folder by folder)
+    files = {"z/last.txt": b"last", "d/f.txt": b"in d", "B.txt": b"upper", "d-e.txt": b"beside d", "a.txt": b"lower",
+             "engine/_internal/python/python.exe": b"python stand-in",
+             "importer/doa2u_importer/data/version.json": b'{"library_version": 3}'}
+    tree = os.path.join(root, "tree")
+    put_tree(tree, files)
+    _c, _t, rp = check_tree(root, tree)
+    code, text, out = asset_doa2u(root, tree, rp)
+    want = content_id_of(files)
+    pin = read(os.path.join(out, PIN_FILE)).decode("ascii") if os.path.isfile(os.path.join(out, PIN_FILE)) else ""
+    _i, data = zip_entries(os.path.join(out, f"DOA2U-importer-{want[:12]}.zip"))
+    check(code == 0 and f"content_id={want}\n" in pin and data.get("doa2u/importer.json") == marker_of(want, 3),
+          f"asset: content_id is the formula's value {want}: exit {code}\n{pin}\n{text}")
+
+    def digest(lines):
+        return hashlib.sha256("".join(lines).encode("utf-8")).hexdigest()
+
+    sha = {r: hashlib.sha256(d).hexdigest() for r, d in files.items()}
+    byte_order = sorted(files, key=lambda r: r.encode("utf-8"))
+    wrong = {"size and sha swapped": digest(f"{r}\t{sha[r]}\t{len(files[r])}\n" for r in byte_order),
+             "case-folded order": digest(f"{r}\t{len(files[r])}\t{sha[r]}\n" for r in sorted(files, key=str.casefold)),
+             "folder-walk order": digest(f"{r}\t{len(files[r])}\t{sha[r]}\n" for r in sorted(files, key=lambda r: r.split("/"))),
+             "names only": digest(f"{r}\n" for r in byte_order),
+             "marker included": content_id_of(dict(files, **{"importer.json": marker_of(want, 3)}))}
+    for what, value in wrong.items():
+        check(value != want, f"asset content_id fixture: {what} gives another value")
+
+
+ENTRY_NAMES = os.path.join(FIXTURES, "doa2u_entry_names.txt")
+# every verdict EntryProblem's name rules give ("" = accepted), in its order
+ENTRY_VERDICTS = ("", "a control character", "a backslash", "a colon", "an absolute path", "outside doa2u/",
+                  "an empty name", "a folder entry", "an empty part", "a . part", "a .. part",
+                  "a part ending in a dot or space", "a reserved name", "a duplicate name")
+HEX_ESCAPE = re.compile(re.escape(chr(92)) + "x([0-9a-f]{2})")
+
+
+def entry_names_table():
+    """[(line number, verdict, [names])] of tests/host/fixtures/doa2u_entry_names.txt, which the unpack host test reads
+    too (row entry_names_table); verdict "" = accepted. \\xNN in a name is the byte NN of the name's UTF-8."""
+    rows = []
+    text = read(ENTRY_NAMES).decode("ascii") if os.path.isfile(ENTRY_NAMES) else ""
+    for n, line in enumerate(text.split("\n"), 1):
+        if not line or line.startswith("#"):
+            continue
+        verdict, *names = line.split("\t")
+        names = [HEX_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), x).encode("latin-1").decode("utf-8") for x in names]
+        rows.append((n, "" if verdict == "ok" else verdict, names))
+    return rows
+
+
+def test_asset_entry_names_table(root):
+    # T5-m2: the tool's copy of the game's entry-name rules (EntryProblem, P5) gives the game's verdict on every line
+    # of the table the unpack host test holds EntryProblem to; the names of a line share one seen set (duplicates)
+    rs = load("doa2u_asset")
+    problem = getattr(rs, "entry_name_problem", None)
+    check(callable(problem), "doa2u_asset.entry_name_problem exists")
+    rows = entry_names_table()
+    for n, verdict, names in rows:
+        seen = set()
+        got = "(no name)"
+        for i, name in enumerate(names):
+            try:  # one check per line whatever the rules do
+                got = problem(name, seen) if callable(problem) else "(no entry_name_problem)"
+            except Exception as e:
+                got = f"raised {type(e).__name__}: {e}"
+            if i + 1 < len(names) and got:
+                got = "an earlier name refused: " + got
+                break
+        check(got == verdict, f"entry names table line {n}: {names!a}: {got!a}, want {verdict!a}")  # !a: cp1252 pipes
+    check(len(rows) >= 60 and {v for _n, v, _x in rows} == set(ENTRY_VERDICTS),
+          f"entry names table: at least 60 lines and a line for every verdict: {len(rows)} lines, "
+          f"{sorted({v for _n, v, _x in rows})}")
+
+
+def long_path(top, rel=""):
+    """top (absolute) joined with the '/' path rel, in Windows' \\\\?\\ form (names ending in a dot or space, device
+    names); plain elsewhere. Only top goes through abspath: GetFullPathName strips a trailing dot or space from rel."""
+    path = os.path.join(os.path.abspath(top), *[p for p in rel.split("/") if p])
+    return chr(92) * 2 + "?" + chr(92) + path if os.name == "nt" else path
+
+
+def test_asset_entry_names_refused(root):
+    # T5-m2 through the tool: a tree whose file or folder name the game's reader refuses is refused naming the entry
+    # and the rule, before anything is read or zipped; nothing is written. The marker's own name counts (a tree file
+    # importer.json, in any case, would be a second doa2u/importer.json). Rows a file system cannot hold are skipped.
+    rows = [("marker name", "importer.json", True, "doa2u/importer.json: a duplicate name"),
+            ("marker name, other case", "IMPORTER.JSON", True, "doa2u/importer.json: a duplicate name"),
+            ("trailing dot", "engine/notes.", False, "doa2u/engine/notes.: a part ending in a dot or space"),
+            ("trailing space", "engine/notes ", False, "doa2u/engine/notes : a part ending in a dot or space"),
+            ("folder with a trailing dot", "engine/dir./x.txt", False, "doa2u/engine/dir.: a part ending in a dot or space"),
+            ("device name", "engine/CON.txt", False, "doa2u/engine/CON.txt: a reserved name"),
+            ("device folder", "engine/aux/x.txt", False, "doa2u/engine/aux: a reserved name")]
+    if os.name != "nt":  # names Windows cannot hold at all
+        rows += [("control byte", "engine/a" + chr(1) + "b", False, "a control character"),
+                 ("backslash", "engine/a" + chr(92) + "b", False, "a backslash"),
+                 ("colon", "engine/a:b", False, "a colon"),
+                 ("case twins", "engine/Twin.txt", False, "doa2u/engine/twin.txt: a duplicate name")]
+    else:
+        print("asset entry names: control byte, backslash, colon and case-twin rows skipped (Windows cannot hold them; "
+              "the table test covers their rules)")
+    subs = []
+    try:
+        for i, (label, rel, before_check, needle) in enumerate(rows):
+            sub = os.path.join(root, f"n{i}")
+            subs.append(sub)
+            tree, _files = doa2u_tree(sub, extra={"engine/twin.txt": b"twin"} if label == "case twins" else None)
+            if before_check:  # a name every file system holds: the check report covers it, so only the name rule refuses
+                write(os.path.join(tree, *rel.split("/")), b"a tree file")
+            ccode, ctext, rp = check_tree(sub, tree)
+            if not before_check:
+                p = long_path(tree, rel)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "wb") as f:
+                    f.write(b"a tree file")
+            out = os.path.join(sub, "out")
+            try:
+                p = subprocess.run([sys.executable, "-I", ASSET, "--doa2u", tree, "--doa2u-check", rp, "--out", out,
+                                    "--min-game-bytes", "1"], capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", timeout=120, stdin=subprocess.DEVNULL)
+                code, text = p.returncode, p.stdout + p.stderr
+            except subprocess.TimeoutExpired:
+                code, text = None, "(timed out)"
+            # precondition: the odd name is in the tree as written (no path layer stripped or rewrote it)
+            folder, name = rel.split("/")[:2] if "/" in rel else ("", rel)
+            try:
+                have = os.listdir(long_path(tree, folder))
+            except OSError as e:
+                have = [f"(cannot list: {e})"]
+            check(name in have and ccode == 0 and code == 1 and "doa2u_asset: entry refused: " in text
+                  and needle in text and "Traceback" not in text,
+                  f"asset, a tree with {label} ({rel!r}): refused ({needle}): check {ccode}, exit {code}, "
+                  f"tree/{folder} holds {have!a}\n{text}")
+            check(staged_names(out) == [], f"asset, a tree with {label}: nothing written")
+    finally:
+        for sub in subs:  # the main loop's rmtree cannot remove names ending in a dot or space on Windows
+            shutil.rmtree(long_path(sub), ignore_errors=True)
+    check(not any(os.path.exists(sub) for sub in subs), f"asset entry names: every row's folder removed: {subs}")
+
+
+def fixture_tree(root):
+    """The synthetic tree of tests/host/fixtures/doa2u_asset_small.{zip,pin}: fixed texts (no game bytes), a fake
+    python.exe, library_version 7, a non-ASCII name, an empty file and a nested compressible file."""
+    files = {"engine/_internal/python/python.exe": b"fake python.exe: the unpack host test's round trip\n",
+             "engine/README.txt": b"synthetic DOA2U importer tree for the unpack round trip\r\n",
+             "engine/_internal/data/empty.bin": b"",
+             "engine/_internal/data/deep/er/still/text.txt": b"a line the deflate stream can shorten\n" * 200,
+             # "caf<e acute> notes.txt", built from a code point so this file stays ASCII. Not a CJK name:
+             # game_bytes_check.py prints each name and stops on one its console code page cannot encode (cp1252 here)
+             "engine/_internal/data/caf" + chr(0xE9) + " notes.txt": b"non-ASCII name: the UTF-8 flag\n",
+             "importer/doa2u_importer/__init__.py": b"# synthetic\n",
+             "importer/doa2u_importer/data/version.json": b'{"conversion_version": 1, "library_version": 7}\n'}
+    tree = os.path.join(root, "fixture_tree")
+    put_tree(tree, files)
+    return tree, files
+
+
+def test_asset_fixture_current(root):
+    # the unpack host test reads these two files back with the game's reader (unpack_asset_tool_zip): they must be what
+    # the tool makes today from fixture_tree(). RELEASE_TOOLS_WRITE_FIXTURE=1 writes them instead (the generation run).
+    tree, files = fixture_tree(root)
+    _c, _t, rp = check_tree(root, tree)
+    code, text, out = asset_doa2u(root, tree, rp)
+    name = asset_name(files)
+    made_zip, made_pin = os.path.join(out, name), os.path.join(out, PIN_FILE)
+    check(code == 0 and os.path.isfile(made_zip) and os.path.isfile(made_pin), f"asset (fixture): exit {code}\n{text}")
+    fz, fp = os.path.join(FIXTURES, "doa2u_asset_small.zip"), os.path.join(FIXTURES, "doa2u_asset_small.pin")
+    if os.environ.get("RELEASE_TOOLS_WRITE_FIXTURE") == "1" and code == 0:
+        os.makedirs(FIXTURES, exist_ok=True)
+        shutil.copyfile(made_zip, fz)
+        shutil.copyfile(made_pin, fp)
+        print(f"wrote {fz} and {fp} (zlib {zlib.ZLIB_RUNTIME_VERSION})")
+    have_zip = read(fz) if os.path.isfile(fz) else b""
+    have_pin = read(fp) if os.path.isfile(fp) else b""
+    got_pin = read(made_pin) if os.path.isfile(made_pin) else b""
+    check(have_zip != b"" and have_pin != b"", f"asset (fixture): the committed fixture files exist in {FIXTURES}")
+    maker = (f"{sys.version_info[0]}.{sys.version_info[1]}", zlib.ZLIB_RUNTIME_VERSION)
+    if maker == FIXTURE_MAKER:
+        print(f"asset (fixture): Python {maker[0]}, zlib {maker[1]}: the fixture's maker, compared byte for byte")
+        check(have_zip == (read(made_zip) if os.path.isfile(made_zip) else None),
+              "asset (fixture): the committed zip is the tool's zip, byte for byte")
+        check(have_pin == got_pin, f"asset (fixture): the committed pin is the tool's pin\n{have_pin!r}\n{got_pin!r}")
+    else:
+        print(f"asset (fixture): Python {maker[0]}, zlib {maker[1]} is not the fixture's maker {FIXTURE_MAKER}: the "
+              f"fixture is compared entry by entry and the pin without sha256 and zip_bytes")
+        fi, fd = zip_entries(fz)
+        mi, md = zip_entries(made_zip)
+        key = lambda i: (i.filename, i.date_time, i.extra, i.external_attr, i.create_system, i.compress_type, i.file_size,
+                         i.flag_bits)
+        check(fi != [] and [key(i) for i in fi] == [key(i) for i in mi] and fd == md,
+              "asset (fixture): the committed zip's entries are the tool's entries")
+        strip = lambda p: [l for l in p.decode("ascii", "replace").split("\n") if not l.startswith(("sha256=", "zip_bytes="))]
+        check(have_pin != b"" and strip(have_pin) == strip(got_pin),
+              f"asset (fixture): the committed pin's content lines are the tool's\n{have_pin!r}\n{got_pin!r}")
+    # the committed pin is the one the C++ row reads: the tool's own pin of the committed zip
+    check(want_pin(fz, files, 7).encode("ascii") == have_pin, "asset (fixture): the committed pin names the committed zip")
+    code, text = run(ASSET, "--check-pin", fp)
+    check(code == 0, f"asset (fixture): --check-pin accepts the committed pin: exit {code}\n{text}")
+
+
+def pin_lines(cid="0123456789abcdef" * 4, sha="fedcba9876543210" * 4, zip_bytes_="1234", unpacked="56789", files="12",
+              lv="7", name=None):
+    name = f"DOA2U-importer-{cid[:12]}.zip" if name is None else name
+    return [f"name={name}", f"sha256={sha}", f"zip_bytes={zip_bytes_}", f"unpacked_bytes={unpacked}", f"files={files}",
+            f"content_id={cid}", f"library_version={lv}"]
+
+
+def test_check_pin(root):
+    def verdict(data, label):
+        p = os.path.join(root, f"pin_{label}.txt")
+        write(p, data)
+        return run(ASSET, "--check-pin", p) + (p,)
+
+    good = pin_lines()
+    for label, data in (("lf", "\n".join(good) + "\n"), ("crlf", "\r\n".join(good) + "\r\n"),
+                        ("no last line end", "\n".join(good))):
+        code, text, _p = verdict(data.encode("ascii"), label.replace(" ", "_"))
+        check(code == 0 and "pin ok" in text, f"--check-pin, a good pin ({label}): accepted: exit {code}\n{text}")
+    swapped = list(good)
+    swapped[4], swapped[5] = swapped[5], swapped[4]
+    cid = "0123456789abcdef" * 4
+    rows = [("six lines", good[:6], "6 lines, expected 7 (name, sha256, zip_bytes, unpacked_bytes, files, content_id, "
+                                    "library_version)"),
+            ("eight lines", good + ["extra=1"], "8 lines, expected 7"),
+            ("a blank line at the end", good + [""], "8 lines, expected 7"),
+            ("keys out of order", swapped, f"line 5 'content_id={cid}' is not files=<value>"),
+            ("a space before =", [good[0]] + ["sha256 =" + good[1][7:]] + good[2:], "line 2 'sha256 ="),
+            ("sha256 upper case", pin_lines(sha="FEDCBA9876543210" * 4), "sha256 'FEDCBA98"),
+            ("sha256 63 digits", pin_lines(sha="f" * 63), f"sha256 '{'f' * 63}' is not 64 lower-case hex digits"),
+            ("content_id not hex", pin_lines(cid="g" * 64), f"content_id '{'g' * 64}' is not 64 lower-case hex digits"),
+            ("zip_bytes 0", pin_lines(zip_bytes_="0"), "zip_bytes '0' is not a decimal number above 0"),
+            ("zip_bytes leading zero", pin_lines(zip_bytes_="01234"), "zip_bytes '01234' is not a decimal number above 0"),
+            ("zip_bytes trailing space", pin_lines(zip_bytes_="1234 "), "zip_bytes '1234 ' is not a decimal number"),
+            ("unpacked_bytes negative", pin_lines(unpacked="-5"), "unpacked_bytes '-5' is not a decimal number"),
+            ("unpacked_bytes 2^64", pin_lines(unpacked=str(1 << 64)), f"unpacked_bytes '{1 << 64}' is not a decimal"),
+            ("files 2^32", pin_lines(files=str(1 << 32)), f"files '{1 << 32}' is not a decimal number"),
+            ("files empty", pin_lines(files=""), "files '' is not a decimal number"),
+            ("library_version 0", pin_lines(lv="0"), "library_version '0' is not a decimal number from 1 to 999999999"),
+            ("library_version ten digits", pin_lines(lv="1234567890"), "library_version '1234567890' is not a decimal"),
+            ("library_version 07", pin_lines(lv="07"), "library_version '07' is not a decimal"),
+            ("name of other id", pin_lines(name="DOA2U-importer-0123456789ac.zip"),
+             f"name 'DOA2U-importer-0123456789ac.zip' is not DOA2U-importer-{cid[:12]}.zip"),
+            ("name with a tag", pin_lines(name=f"DOA2U-importer-{cid[:12]}-Windows-x64.zip"),
+             f"is not DOA2U-importer-{cid[:12]}.zip")]
+    for label, lines, needle in rows:
+        code, text, _p = verdict(("\n".join(lines) + "\n").encode("ascii"), re.sub(r"\W+", "_", label))
+        check(code == 1 and f"doa2u_asset: pin refused: " in text and needle in text,
+              f"--check-pin, {label}: refused ({needle}): exit {code}\n{text}")
+    code, text, _p = verdict(b"\xef\xbb\xbf" + ("\n".join(good) + "\n").encode("ascii"), "bom")
+    check(code == 1 and "line 1 '\\ufeffname=" in text, f"--check-pin, a BOM: refused on line 1: exit {code}\n{text}")
+    code, text, _p = verdict(("\n".join(good) + "\n").encode("ascii").replace(b"name=", b"name=\xff", 1), "latin")
+    check(code == 1 and "pin refused: not UTF-8 text" in text, f"--check-pin, not UTF-8: refused: exit {code}\n{text}")
+    missing = os.path.join(root, "no such pin.txt")
+    code, text = run(ASSET, "--check-pin", missing)
+    check(code == 1 and f"pin refused: cannot read {missing}" in text and "Traceback" not in text,
+          f"--check-pin, no file: refused naming it: exit {code}\n{text}")
+    code, text = run(ASSET, "--check-pin", missing, "--out", root)
+    check(code == 2, f"--check-pin with another option: a usage error: exit {code}\n{text}")
+    # T5-m6: a tree option given with --check-pin is refused too, --min-game-bytes included (it has a default)
+    code, text = run(ASSET, "--check-pin", missing, "--min-game-bytes", "5")
+    check(code == 2 and "--check-pin takes no other option" in text,
+          f"--check-pin with --min-game-bytes: a usage error: exit {code}\n{text}")
+
+
+def test_repo_pin_if_present(root):
+    # Task 8 commits doa2u_importer_pin.txt; from then on the repository's own pin must pass the workflow's check
+    p = os.path.join(REPO, PIN_FILE)
+    present = os.path.isfile(p)
+    code, text = run(ASSET, "--check-pin", p) if present else (None, f"no {PIN_FILE} in the repository yet")
+    print(f"repository pin: {'present' if present else 'absent'}")
+    check(not present or code == 0, f"the repository's {PIN_FILE} passes --check-pin: exit {code}\n{text}")
+
+
+def test_workflow_importer_pin_and_draft(root):
+    # importer download plan Task 5: the pin is checked right after Version (before anything is built), the release is
+    # created as a draft pre-release (spec Q2), and its notes name the importer file, read from the pin
+    text = workflow_text()
+    names = re.findall(r"^\s+- name: (.+?)\s*$", text, re.M)
+    at = names.index("Version") + 1 if "Version" in names else -1
+    check(0 < at < len(names) and names[at] == "Importer pin", f"workflow: the step after Version is Importer pin: {names}")
+    body = step_run_lines(text, "Importer pin")
+    check(body[:1] == ["python -I doa4-recomp/tools/doa2u_asset.py --check-pin doa4-recomp/doa2u_importer_pin.txt"]
+          and body[1:2] == ["if ($LASTEXITCODE -ne 0) { throw 'the DOA2U importer pin is missing or malformed' }"],
+          f"workflow: Importer pin runs --check-pin and throws on a refusal: {body}")
+    pub = step_run_lines(text, "Publish")
+    create = [i for i, l in enumerate(pub) if l.startswith("gh release create ")]
+    joined = " ".join(pub[create[0]:create[0] + 2]) if create else ""
+    check(len(create) == 1 and " --prerelease --draft " in joined, f"workflow: gh release create ... --prerelease --draft: {joined}")
+    dl = "Download the zip (or use Check for Updates in the game's Online tab)."
+    i = pub.index(dl) if dl in pub else -1
+    check(i >= 0 and pub[i + 1:i + 2] == ["The DOA2U importer ($importer) is downloaded by the game on the first DOA2U import."],
+          f"workflow: the notes' line after {dl!r} names the importer: {pub[i:i + 3]}")
+    check("$importer = (Get-Content doa4-recomp/doa2u_importer_pin.txt | ConvertFrom-StringData).name" in pub,
+          f"workflow: Publish reads the importer's name from the pin: {pub}")
+
+
+def test_stage_no_doa2u_option(root):
+    # spec 4.2: release_stage stages the 0.3.8 set again; the doa2u options are gone (argparse: exit 2)
     build = make_build(root, decoys=False)
+    tree, _files = doa2u_tree(root)
+    for i, args in enumerate((["--doa2u", tree], ["--doa2u-check", os.path.join(root, "check.json")],
+                              ["--min-game-bytes", "1"])):
+        code, text, out = stage(root, build, *args, launcher=False, out_name=f"out{i}")
+        check(code == 2 and args[0] in text and staged_names(out) == [],
+              f"stage {args[0]}: an unknown option (exit 2), nothing staged: exit {code}\n{text}")
+    code, text, out = stage(root, build, launcher=False, out_name="plain")
+    sums = read(os.path.join(out, "SHA256SUMS.txt")) if os.path.isfile(os.path.join(out, "SHA256SUMS.txt")) else b""
+    check(code == 0 and sums.count(b"\n") == 3 and len(sums.split(b"\n")) == 4,
+          f"stage: SHA256SUMS.txt has exactly three lines: exit {code}\n{sums!r}")
+
+
+def test_asset_gate_all_options(root):
     tree, _files = doa2u_tree(root)
     _c, _t, rp = check_tree(root, tree)
     for i, (t, r) in enumerate(((tree, None), (None, rp))):
-        code, text, out = stage_doa2u(root, build, t, r, out_name=f"out{i}")
-        check(code == 1 and "both or neither" in text, f"stage, one of --doa2u / --doa2u-check: refused: exit {code}\n{text}")
-        check(staged_names(out) == [], "stage, one of the two flags: nothing staged")
+        code, text, out = asset_doa2u(root, t, r, out_name=f"out{i}")
+        check(code == 1 and "give all three" in text, f"asset, one of --doa2u / --doa2u-check: refused: exit {code}\n{text}")
+        check(staged_names(out) == [], "asset, one of the two options: nothing written")
+    used = os.path.join(root, "used")
+    write(os.path.join(used, "old.txt"), b"left from an earlier run")
+    code, text, out = asset_doa2u(root, tree, rp, out_name="used")
+    check(code == 1 and f"--out {used}: not a new or empty folder" in text and staged_names(out) == ["old.txt"],
+          f"asset into a used folder: refused, nothing added: exit {code}\n{text}")
 
 
-def test_stage_doa2u_stale_report(root):
+def test_asset_gate_stale_report(root):
     def changed_byte(t):
         p = os.path.join(t, "engine", "_internal", "zeta.bin")
         d = bytearray(read(p))
@@ -2624,71 +3097,65 @@ def test_stage_doa2u_stale_report(root):
 
     for fn in (changed_byte, added, removed, renamed):
         sub = os.path.join(root, fn.__name__)
-        build = make_build(sub, decoys=False)
         tree, _files = doa2u_tree(sub)
         ccode, ctext, rp = check_tree(sub, tree)
         fn(tree)
-        code, text, out = stage_doa2u(sub, build, tree, rp)
+        code, text, out = asset_doa2u(sub, tree, rp)
         check(ccode == 0 and code == 1 and "changed after its check" in text,
-              f"stage --doa2u, tree {fn.__name__} after the check: refused: check {ccode}, exit {code}\n{text}")
-        check(staged_names(out) == [], f"stage --doa2u, tree {fn.__name__}: nothing staged")
+              f"asset, tree {fn.__name__} after the check: refused: check {ccode}, exit {code}\n{text}")
+        check(staged_names(out) == [], f"asset, tree {fn.__name__}: nothing written")
     # a report whose verdict is refused, and a report that is not there
     sub = os.path.join(root, "refused")
-    build = make_build(sub, decoys=False)
     tree, _files = doa2u_tree(sub, extra={"engine/_internal/copy.bin": rnd("gameside", 5000)[64:400]})
     ccode, ctext, rp = check_tree(sub, tree)
-    code, text, out = stage_doa2u(sub, build, tree, rp)
-    check(ccode == 1 and code == 1 and "verdict" in text, f"stage --doa2u, a refused check: refused: check {ccode}, exit {code}\n{text}")
-    check(staged_names(out) == [], "stage --doa2u, a refused check: nothing staged")
-    code, text, out = stage_doa2u(sub, build, tree, os.path.join(sub, "no such report.json"), out_name="out2")
-    check(code == 1 and "report" in text and "Traceback" not in text, f"stage --doa2u, no report file: refused: exit {code}\n{text}")
+    code, text, out = asset_doa2u(sub, tree, rp)
+    check(ccode == 1 and code == 1 and "verdict" in text, f"asset, a refused check: refused: check {ccode}, exit {code}\n{text}")
+    check(staged_names(out) == [], "asset, a refused check: nothing written")
+    code, text, out = asset_doa2u(sub, tree, os.path.join(sub, "no such report.json"), out_name="out2")
+    check(code == 1 and "report" in text and "Traceback" not in text, f"asset, no report file: refused: exit {code}\n{text}")
 
 
-def test_stage_doa2u_patterns(root):
+def test_asset_gate_patterns(root):
     for i, rel in enumerate(("engine/_internal/x.afs", "engine/STG.AFS", "importer/a.xex", "engine/_internal/m/intro.sfd",
                              "engine/y.dat", "importer/doa2u_importer/__pycache__/a.pyc")):
         sub = os.path.join(root, f"p{i}")
-        build = make_build(sub, decoys=False)
         tree, _files = doa2u_tree(sub, extra={rel: b"stand-in"})
         ccode, ctext, rp = check_tree(sub, tree)  # the report matches the tree, so only the name rule can refuse
-        code, text, out = stage_doa2u(sub, build, tree, rp)
+        code, text, out = asset_doa2u(sub, tree, rp)
         needle = "__pycache__" if "__pycache__" in rel else "game data"
         check(ccode == 0 and code == 1 and "doa2u/" + rel in text and needle in text,
-              f"stage --doa2u with {rel}: refused ({needle}): check {ccode}, exit {code}\n{text}")
-        check(staged_names(out) == [], f"stage --doa2u with {rel}: nothing staged")
+              f"asset with {rel}: refused ({needle}): check {ccode}, exit {code}\n{text}")
+        check(staged_names(out) == [], f"asset with {rel}: nothing written")
 
 
-def test_stage_doa2u_folder_rule_outside(root):
+def test_stage_folder_rule_doa2u_names(root):
+    # a doa2u/ name given through --build is refused by the folder rule like any other (release_stage stages no doa2u/)
     build = make_build(root)
-    tree, _files = doa2u_tree(root)
-    _c, _t, rp = check_tree(root, tree)
     write(os.path.join(build, "doa2u", "engine", "README.txt"), b"a doa2u/ name given through --build")
     for i, (extra, needle) in enumerate((("doa2u/engine/README.txt", "under a folder"), ("movie/intro.sfd", "under a folder"),
                                          ("doa2u\\engine\\README.txt", "under a folder"), ("default.xex", "game data"))):
-        code, text, out = stage_doa2u(root, build, tree, rp, "--extra", extra, out_name=f"out{i}")
-        check(code == 1 and extra in text and needle in text, f"stage --doa2u --extra {extra}: refused ({needle}): exit {code}\n{text}")
-        check(staged_names(out) == [], f"stage --doa2u --extra {extra}: nothing staged")
+        code, text, out = stage(root, build, "--extra", extra, launcher=False, out_name=f"out{i}")
+        check(code == 1 and extra in text and needle in text, f"stage --extra {extra}: refused ({needle}): exit {code}\n{text}")
+        check(staged_names(out) == [], f"stage --extra {extra}: nothing staged")
 
 
-def test_stage_doa2u_python_missing(root):
-    build = make_build(root, decoys=False)
+def test_asset_gate_python_missing(root):
     tree, _files = doa2u_tree(root, drop=("engine/_internal/python/python.exe",))
     ccode, _t, rp = check_tree(root, tree)
-    code, text, out = stage_doa2u(root, build, tree, rp)
+    code, text, out = asset_doa2u(root, tree, rp)
     check(ccode == 0 and code == 1 and "python.exe" in text and "missing" in text,
-          f"stage --doa2u without engine/_internal/python/python.exe: refused: check {ccode}, exit {code}\n{text}")
-    check(staged_names(out) == [], "stage --doa2u without python.exe: nothing staged")
+          f"asset without engine/_internal/python/python.exe: refused: check {ccode}, exit {code}\n{text}")
+    check(staged_names(out) == [], "asset without python.exe: nothing written")
 
 
-def test_stage_doa2u_report_inside_tree(root):
-    build = make_build(root, decoys=False)
+def test_asset_gate_report_inside_tree(root):
     tree, _files = doa2u_tree(root)
     _c, _t, rp = check_tree(root, tree)
     inside = os.path.join(tree, "engine", "check.json")
     shutil.copyfile(rp, inside)
-    code, text, out = stage_doa2u(root, build, tree, inside)
-    check(code == 1 and "inside" in text, f"stage --doa2u, the report inside the tree: refused: exit {code}\n{text}")
-    check(staged_names(out) == [], "stage --doa2u, the report inside the tree: nothing staged")
+    code, text, out = asset_doa2u(root, tree, inside)
+    check(code == 1 and "inside" in text, f"asset, the report inside the tree: refused: exit {code}\n{text}")
+    check(staged_names(out) == [], "asset, the report inside the tree: nothing written")
 
 
 def zip_members(out, zip_name=ZIP):
@@ -2768,7 +3235,7 @@ def test_stage_missing_recomplauncher_refused(root):
     check(staged_names(out) == [], f"stage --recomplauncher <missing>: nothing staged: {staged_names(out)}")
 
 
-def test_stage_doa2u_game_names(root):
+def test_asset_gate_game_names(root):
     # OP-SDD39 (final review B m2): the report's game files must include DOA4's default.xex and chrtwo.afs and DOA2U's
     # datadvd.afs, matched by base name (any case); a report over the DOA2U side only, or missing one of the three, or
     # holding a name only as part of a longer one, is refused naming what is missing
@@ -2779,37 +3246,34 @@ def test_stage_doa2u_game_names(root):
             (("DEFAULT.XEX", "ChrTwo.AFS", "DATADVD.AFS", "datahdd.afs"), None)]
     for i, (names, missing) in enumerate(rows):
         sub = os.path.join(root, f"n{i}")
-        build = make_build(sub, decoys=False)
         tree, _files = doa2u_tree(sub)
         ccode, ctext, rp = check_tree(sub, tree, games=game_side(sub, names, folder="g"))
-        code, text, out = stage_doa2u(sub, build, tree, rp)
+        code, text, out = asset_doa2u(sub, tree, rp)
         if missing is None:
-            check(ccode == 0 and code == 0, f"stage --doa2u, game names {names}: staged: check {ccode}, exit {code}\n{text}")
+            check(ccode == 0 and code == 0, f"asset, game names {names}: accepted: check {ccode}, exit {code}\n{text}")
         else:
             check(ccode == 0 and code == 1 and f"game files lack {missing} (" in text,
-                  f"stage --doa2u, game names {names}: refused naming {missing}: check {ccode}, exit {code}\n{text}")
-            check(staged_names(out) == [], f"stage --doa2u, game names {names}: nothing staged")
+                  f"asset, game names {names}: refused naming {missing}: check {ccode}, exit {code}\n{text}")
+            check(staged_names(out) == [], f"asset, game names {names}: nothing written")
 
 
-def test_stage_doa2u_template_names(root):
+def test_asset_gate_template_names(root):
     # OP-SDD39 (final review B m1): one of the nine game-derived template names anywhere in the tree refuses by name
     # (an installed doa2u/ holds them after one import); a longer name that only starts with one is staged
     for i, rel in enumerate(("engine/_internal/data/native-8216f2a4.bin", "engine/_internal/data/model-template.tpr",
                              "importer/doa2u_importer/data/NATIVE-82C4D000.BIN", "engine/x/native-822aab6c.bin")):
         sub = os.path.join(root, f"t{i}")
-        build = make_build(sub, decoys=False)
         tree, _files = doa2u_tree(sub, extra={rel: b"template stand-in"})
         ccode, ctext, rp = check_tree(sub, tree)  # the report matches the tree, so only the name rule can refuse
-        code, text, out = stage_doa2u(sub, build, tree, rp)
+        code, text, out = asset_doa2u(sub, tree, rp)
         check(ccode == 0 and code == 1 and "doa2u/" + rel in text and "derived template" in text,
-              f"stage --doa2u with {rel}: refused (a derived template name): check {ccode}, exit {code}\n{text}")
-        check(staged_names(out) == [], f"stage --doa2u with {rel}: nothing staged")
+              f"asset with {rel}: refused (a derived template name): check {ccode}, exit {code}\n{text}")
+        check(staged_names(out) == [], f"asset with {rel}: nothing written")
     sub = os.path.join(root, "near")
-    build = make_build(sub, decoys=False)
     tree, _files = doa2u_tree(sub, extra={"engine/_internal/data/model-template.tpr.txt": b"notes"})
     ccode, ctext, rp = check_tree(sub, tree)
-    code, text, out = stage_doa2u(sub, build, tree, rp)
-    check(ccode == 0 and code == 0, f"stage --doa2u with model-template.tpr.txt: staged: check {ccode}, exit {code}\n{text}")
+    code, text, out = asset_doa2u(sub, tree, rp)
+    check(ccode == 0 and code == 0, f"asset with model-template.tpr.txt: accepted: check {ccode}, exit {code}\n{text}")
 
 
 def refusal(fn, *args):

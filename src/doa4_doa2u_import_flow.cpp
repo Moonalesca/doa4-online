@@ -33,6 +33,9 @@ struct Run {
   std::function<void(std::function<void()>)> post;
   StartJobFn start_job;
   ExtractFn extract_disc;
+  GetImporterFn get_importer;
+  bool download = false;    // Start's Decide said kDownload (P15: the worker never reads the folder again)
+  doa2u_importer::Pin pin;  // download only: the release pin
   int poll_ms = 250;
   fs::path exe_folder, user_data, game_root, source, log;
   bool image = false;
@@ -92,7 +95,8 @@ bool RemovesDisc(Outcome o) {
 
 bool SameProgress(const Progress& a, const Progress& b) {
   return a.step == b.step && a.phase == b.phase && a.done == b.done && a.total == b.total &&
-         a.disc_done == b.disc_done && a.disc_total == b.disc_total;
+         a.disc_done == b.disc_done && a.disc_total == b.disc_total && a.get_done == b.get_done &&
+         a.get_total == b.get_total;
 }
 
 Result Make(Outcome o, std::string detail = {}) {
@@ -201,6 +205,10 @@ struct FlowBridge {
 
   static Result Body(const std::shared_ptr<Run>& run) {
     Run& R = *run;
+    if (R.download) {
+      std::optional<Result> stop = Download(run);
+      if (stop) return std::move(*stop);
+    }
     fs::path doa2u = R.source;
     if (R.image) {
       Progress p;
@@ -293,6 +301,58 @@ struct FlowBridge {
       R.job.reset();
     }
     return r;
+  }
+
+  // The importer download (spec 4.3 steps 1-5), first of all on the worker: before the disc extract, so a failed
+  // download costs no extract. nullopt after kOk (the import goes on); else the result to post. GetResult.log goes to
+  // the log. The progress callback runs on the worker; it posts a snapshot only when it differs from the last one.
+  static std::optional<Result> Download(const std::shared_ptr<Run>& run) {
+    Run& R = *run;
+    auto last = std::make_shared<Progress>();
+    last->step = Progress::Step::kDownload;
+    last->get_total = R.pin.zip_bytes;
+    PostProgress(run, *last);
+    if (!R.get_importer) return Make(Outcome::kFailed, "the importer cannot be downloaded in this build");
+    doa2u_importer::GetResult g;
+    try {
+      g = R.get_importer(
+          R.exe_folder, R.pin, [run] { return run->cancel.load(); },
+          [run, last](const doa2u_importer::GetProgress& gp) {
+            Progress q;
+            q.step = gp.step == doa2u_importer::GetProgress::Step::kUnpack ? Progress::Step::kUnpack
+                                                                           : Progress::Step::kDownload;
+            q.get_done = gp.done;
+            q.get_total = gp.total;
+            if (SameProgress(q, *last)) return;
+            *last = q;
+            PostProgress(run, q);
+          });
+    } catch (const std::exception& e) {
+      return Make(Outcome::kFailed, std::string("the importer download stopped: ") + e.what());
+    } catch (...) {
+      return Make(Outcome::kFailed, "the importer download stopped");
+    }
+    if (!g.log.empty()) PostLog(run, "importer download: " + g.log);
+    switch (g.outcome) {
+      case doa2u_importer::GetResult::Outcome::kOk:  // N1a: GetImporter's early kOk downloaded nothing
+        PostLog(run, (g.downloaded ? "importer downloaded and put in place: " : "importer already in place: ") +
+                         R.pin.name);
+        return std::nullopt;
+      case doa2u_importer::GetResult::Outcome::kCancelled:
+        return Make(Outcome::kCancelled);
+      case doa2u_importer::GetResult::Outcome::kDownloadFailed: {
+        Result r = Make(Outcome::kDownloadFailed, g.detail);
+        r.asset = R.pin.name;
+        r.cause = g.cause;  // T1: the advice sentence
+        return r;
+      }
+      case doa2u_importer::GetResult::Outcome::kUnpackFailed: {
+        Result r = Make(Outcome::kUnpackFailed, g.detail);
+        r.cause = g.cause;  // T2: kPathTooLong's own sentence
+        return r;
+      }
+    }
+    return Make(Outcome::kFailed, "the importer download ended with an unknown result");
   }
 
   // OP-SDD39 (final review A, I-1). importer.py writes M (version file, then M) before its sweep and its "@result
@@ -417,14 +477,16 @@ std::vector<std::string> ResultLinesFor(const Result& r, const fs::path& user_da
     case Outcome::kGameFilesDiffer:
       lines.emplace_back(kGameFilesDifferLine);
       break;
-    case Outcome::kNoSpace:
+    case Outcome::kNoSpace: {
+      const fs::path& folder = r.space_folder.empty() ? user_data : r.space_folder;  // P7
       if (r.bytes_needed > 0) {
-        lines.push_back("Needs " + FormatMB(r.bytes_needed) + " free in " + Utf8(user_data) + "; " +
+        lines.push_back("Needs " + FormatMB(r.bytes_needed) + " free in " + Utf8(folder) + "; " +
                         FormatMB(r.bytes_free) + " free. Nothing was changed.");
       } else {
-        lines.push_back(with_detail("Not enough free space in " + Utf8(user_data)));
+        lines.push_back(with_detail("Not enough free space in " + Utf8(folder)));
       }
       break;
+    }
     case Outcome::kNoWriteAccess:
       lines.push_back(with_detail("A file the import needs cannot be written"));
       break;
@@ -444,6 +506,49 @@ std::vector<std::string> ResultLinesFor(const Result& r, const fs::path& user_da
       lines.push_back(with_detail("The DOA2U import failed"));
       if (!r.log.empty()) lines.push_back("Log: " + Utf8(r.log));
       break;
+    case Outcome::kDownloadFailed: {  // spec 4.4; the parenthesis only when there is a reason
+      // Text fix T1 (the user's texts, 2026-12-01): the advice follows the failure's class (Result::cause, set by
+      // GetImporter); no class (kNone) or one that is not a download class gets the unexpected class's advice. The
+      // retry is named neutrally (fix round 1, the user's ruling): the screens name their buttons differently and the
+      // first-run dialog has no Import button.
+      const std::string manual = "download " + r.asset +
+                                 " from the release page, delete the old doa2u folder beside dead_or_alive_4.exe if "
+                                 "there is one, and unzip the file so that the doa2u folder sits beside "
+                                 "dead_or_alive_4.exe.";
+      std::string advice;
+      switch (r.cause) {
+        case doa2u_importer::FailCause::kNetwork:
+          advice = "Check your connection, then start the DOA2U import again. Or " + manual;
+          break;
+        case doa2u_importer::FailCause::kNoFileYet:
+          advice = "Try again later.";
+          break;
+        case doa2u_importer::FailCause::kNotWritten:
+          advice = "Check that the game folder's drive has free space and that the folder is not read-only, then "
+                   "start the DOA2U import again.";
+          break;
+        case doa2u_importer::FailCause::kOtherCopy:
+          advice = "Wait until the other copy of the game has finished, then start the DOA2U import again.";
+          break;
+        case doa2u_importer::FailCause::kNone:
+        case doa2u_importer::FailCause::kUnexpected:
+        case doa2u_importer::FailCause::kPathTooLong:
+          advice = "Start the DOA2U import again. If it fails again, " + manual;
+          break;
+      }
+      lines.push_back("The DOA2U importer could not be downloaded" + (r.detail.empty() ? "" : " (" + r.detail + ")") +
+                      ". " + advice);
+      break;
+    }
+    case Outcome::kUnpackFailed:  // spec 4.4 (unpack and swap grains)
+      if (r.cause == doa2u_importer::FailCause::kPathTooLong) {  // text fix T2: where to move the game folder
+        lines.push_back("The DOA2U importer download could not be unpacked (" + r.detail +
+                        "). Move the game folder to a shorter path, for example C:\\Games\\DOA4, and start the game "
+                        "from there.");
+      } else {
+        lines.push_back(with_detail("The DOA2U importer download could not be unpacked"));
+      }
+      break;
   }
   return lines;
 }
@@ -456,6 +561,16 @@ std::string ProgressText(const Progress& p) {
       return "Copying the DOA2U files from the disc image";
     case Progress::Step::kStarting:
       return "Starting the importer";
+    case Progress::Step::kDownload: {
+      // R-PF8: the bytes done floor, the total ceils (FormatMB); at the end the two figures are the same
+      const std::string total = FormatMB(p.get_total);
+      const std::string done = p.get_done == p.get_total ? total.substr(0, total.size() - 3)
+                                                         : std::to_string(p.get_done >> 20);
+      return "Downloading the DOA2U importer: " + done + " of " + total;
+    }
+    case Progress::Step::kUnpack:
+      return "Unpacking the DOA2U importer: " + std::to_string(p.get_done) + " of " + std::to_string(p.get_total) +
+             " files";
     case Progress::Step::kImporter:
       break;
   }
@@ -505,6 +620,9 @@ double ProgressFraction(const Progress& p) {
   switch (p.step) {
     case Progress::Step::kDisc:
       return p.disc_total ? std::min(1.0, double(p.disc_done) / double(p.disc_total)) : 0.0;
+    case Progress::Step::kDownload:
+    case Progress::Step::kUnpack:
+      return p.get_total ? std::min(1.0, double(p.get_done) / double(p.get_total)) : 0.0;
     case Progress::Step::kImporter:
       if (p.phase == "converting") return p.total > 0 ? std::min(1.0, double(p.done) / double(p.total)) : 0.0;
       if (p.phase == "planning" || p.phase == "writing" || p.phase == "ready") return 1.0;
@@ -545,6 +663,10 @@ std::string_view OutcomeName(Outcome outcome) {
       return "kAsciiLimit";
     case Outcome::kFailed:
       return "kFailed";
+    case Outcome::kDownloadFailed:
+      return "kDownloadFailed";
+    case Outcome::kUnpackFailed:
+      return "kUnpackFailed";
   }
   return "kUnknown";
 }
@@ -567,8 +689,10 @@ JobRequest BuildRequest(const fs::path& exe_folder, const fs::path& user_data, c
   return r;
 }
 
+// Decide's file (R-PF3). make_preferred: the native string goes to CreateProcessW and the log, so on Windows it holds no
+// '/' (kPythonRel's), which a "\\?\" exe folder would read as part of a name (T3-m1).
 fs::path PythonExe(const fs::path& exe_folder) {
-  return exe_folder / "doa2u" / "engine" / "_internal" / "python" / "python.exe";
+  return (exe_folder / doa2u_importer::kFolder / PathFromUtf8(doa2u_importer::kPythonRel)).make_preferred();
 }
 
 fs::path DiscFolder(const fs::path& user_data) { return user_data / "costumes_work" / "doa2u-disc"; }
@@ -605,9 +729,10 @@ fs::path BundledVersionFile(const fs::path& exe_folder) {
   return exe_folder / "doa2u" / "importer" / "doa2u_importer" / "data" / "version.json";
 }
 
-std::string ReimportNote(const fs::path& user_data, const fs::path& exe_folder) {
+std::string ReimportNote(const fs::path& user_data, const fs::path& exe_folder, std::optional<int> pin_library_version) {
   const std::optional<int> installed = ReadLibraryVersion(InstalledVersionFile(user_data));
-  const std::optional<int> bundled = ReadLibraryVersion(BundledVersionFile(exe_folder));
+  const std::optional<int> bundled =
+      pin_library_version ? pin_library_version : ReadLibraryVersion(BundledVersionFile(exe_folder));  // P10
   if (installed && bundled && *installed < *bundled) return std::string(kReimportLine);
   return {};
 }
@@ -674,6 +799,7 @@ void Flow::Finish(Result r) {
   Log("result " + std::string(OutcomeName(r.outcome)) + (r.detail.empty() ? std::string() : ": " + r.detail));
   result_ = std::move(r);
   stage_ = Stage::kResult;
+  download_note_.reset();  // P11: the note is read again (a download that ended kReady makes it "")
 }
 
 bool Flow::Start(const fs::path& game_root, const fs::path& user_data, const fs::path& exe_folder) {
@@ -702,10 +828,25 @@ bool Flow::Start(const fs::path& game_root, const fs::path& user_data, const fs:
     Finish(Make(Outcome::kUnsupported));
     return true;
   }
-  const fs::path python = PythonExe(exe_folder);
-  if (!fs::is_regular_file(python, ec)) {
-    Finish(Make(Outcome::kMissingImporter, Utf8(python)));
+  // The importer (spec 4.3's table): Start decides here (P15) whether a download is due; the worker's GetImporter
+  // reads it again under the folder lock (FR-2) and downloads nothing when the importer is in place by then.
+  need_ = doa2u_importer::Decide(exe_folder, fx_.pin);
+  if (need_ == doa2u_importer::Need::kMissing) {  // self-built only
+    Finish(Make(Outcome::kMissingImporter, Utf8(PythonExe(exe_folder))));
     return true;
+  }
+  if (need_ == doa2u_importer::Need::kDownload) {
+    Log("the importer is downloaded first: " + fx_.pin->name);
+    const fs::path download = exe_folder / doa2u_importer::kDownloadFolder;
+    std::error_code ec_dl, ec_is;
+    fs::create_directories(download, ec_dl);
+    if (ec_dl || !fs::is_directory(download, ec_is)) {
+      Finish(Make(Outcome::kNoWriteAccess,
+                  Utf8(exe_folder) + ": " + (ec_dl ? ec_dl.message() : std::string("the download folder was not made"))));
+      return true;
+    }
+  } else {
+    Log(fx_.pin ? "the importer in place matches this release" : "self-built: the importer in place is used as is");
   }
   const fs::path work = user_data / "costumes_work";
   std::error_code ec_make, ec_dir;
@@ -741,25 +882,36 @@ void Flow::Tick() {
 }
 
 bool Flow::SpaceOk() {
-  const uint64_t need = kImportPeakBytes + (image_ ? kDiscExtractBytes : 0);
-  std::optional<uint64_t> free;
-  if (fx_.free_bytes) {
-    free = fx_.free_bytes(user_data_);
-  } else {
-    std::error_code ec_space;
-    const fs::space_info info = fs::space(user_data_, ec_space);
-    if (!ec_space) free = info.available;
-  }
-  if (!free) {
-    Log("free space unknown: the check is skipped");
-    return true;
-  }
-  if (*free >= need) return true;
-  Result r = Make(Outcome::kNoSpace);
-  r.bytes_needed = need;
-  r.bytes_free = *free;
-  Finish(std::move(r));
-  return false;
+  uint64_t need = kImportPeakBytes + (image_ ? kDiscExtractBytes : 0);
+  uint64_t game_need = 0;  // the importer download on the game folder's drive (spec 4.4)
+  if (need_ == doa2u_importer::Need::kDownload && fx_.pin) game_need = fx_.pin->zip_bytes + fx_.pin->unpacked_bytes;
+  const bool same_drive = game_need > 0 && doa2u_importer::SameDrive(user_data_, exe_folder_);
+  if (same_drive) need += game_need;  // one drive: the two needs add up, one check
+  // false after Finish(kNoSpace); true when there is room or the free size is unknown
+  const auto check = [&](const fs::path& folder, uint64_t bytes, bool name_folder) {
+    std::optional<uint64_t> free;
+    if (fx_.free_bytes) {
+      free = fx_.free_bytes(folder);
+    } else {
+      std::error_code ec_space;
+      const fs::space_info info = fs::space(folder, ec_space);
+      if (!ec_space) free = info.available;
+    }
+    if (!free) {
+      Log("free space unknown" + (name_folder ? " in " + Utf8(folder) : std::string()) + ": the check is skipped");
+      return true;
+    }
+    if (*free >= bytes) return true;
+    Result r = Make(Outcome::kNoSpace);
+    r.bytes_needed = bytes;
+    r.bytes_free = *free;
+    if (name_folder) r.space_folder = folder;  // P7
+    Finish(std::move(r));
+    return false;
+  };
+  if (!check(user_data_, need, false)) return false;
+  if (game_need > 0 && !same_drive) return check(exe_folder_, game_need, true);
+  return true;
 }
 
 void Flow::Launch() {
@@ -771,6 +923,9 @@ void Flow::Launch() {
   run->post = fx_.post;
   run->start_job = fx_.start_job;
   run->extract_disc = fx_.extract_disc;
+  run->get_importer = fx_.get_importer;
+  run->download = need_ == doa2u_importer::Need::kDownload && fx_.pin.has_value();
+  if (run->download) run->pin = *fx_.pin;
   run->poll_ms = std::max(1, fx_.poll_ms);
   run->exe_folder = exe_folder_;
   run->user_data = user_data_;
@@ -840,6 +995,12 @@ void Flow::OnResult(const Run* run, Result r) {
 std::vector<std::string> Flow::ResultLines() const {
   if (stage_ != Stage::kResult || !result_) return {};
   return ResultLinesFor(*result_, user_data_);
+}
+
+const std::string& Flow::DownloadNote() {
+  // T4-m2: never on a non-Windows exe, whose Start ends in kUnsupported and whose section is drawn disabled
+  if (!download_note_) download_note_ = fx_.windows ? doa2u_importer::DownloadNote(fx_.exe_folder, fx_.pin) : "";
+  return *download_note_;
 }
 
 bool Flow::back_offered() const {

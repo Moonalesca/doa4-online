@@ -1,0 +1,72 @@
+# Zip entry names and the game's verdict on each: EntryProblem's name rules (src/doa4_doa2u_importer_get.cpp, ruling
+# P5) and tools/doa2u_asset.py's copy of them (entry_name_problem), held to one table. Read by
+# tests/host/doa2u_importer_unpack_host_test.cpp (row entry_names_table) and tests/tools/test_release_tools.py
+# (test_asset_entry_names_table); each side must give every line's verdict.
+# A line: <verdict><TAB><name>[<TAB><name>...]. The names are checked in order against one set of seen names (the
+# duplicate rule); every name but the last must be accepted and the last gets <verdict> ("ok" = accepted). In a name,
+# \xNN is the byte NN (the names are UTF-8; a backslash is \x5c, a tab \x09, a trailing space \x20); this file is ASCII.
+ok	doa2u/a
+ok	doa2u/sub/x.txt
+ok	doa2u/COM10
+ok	doa2u/COMA
+ok	doa2u/console.txt
+ok	doa2u/nullx
+ok	doa2u/.hidden
+ok	doa2u/a..b
+ok	doa2u/x y
+ok	doa2u/CON x.txt
+ok	doa2u/\xc3\x96.txt
+ok	doa2u/COM\xe2\x81\xb4
+ok	doa2u/COM\xc2\xb4
+ok	doa2u/LPT\xc2\xb2\xc2\xb3
+ok	doa2u/engine/_internal/python/python.exe
+a control character	doa2u/x\x1f
+a control character	doa2u/x\x09y
+a control character	doa2u/a:\x01
+a backslash	doa2u/a\x5cb
+a backslash	doa2u/a\x5c:b
+a colon	doa2u/a:b
+a colon	/doa2u/a:b
+an absolute path	/doa2u/a
+outside doa2u/	doa2u
+outside doa2u/	doa2ux/a
+outside doa2u/	DOA2U/a
+outside doa2u/	engine/a
+an empty name	doa2u/
+a folder entry	doa2u/d/
+a folder entry	doa2u/./
+an empty part	doa2u//a
+an empty part	doa2u/a//b
+a . part	doa2u/./a
+a . part	doa2u/a/.
+a .. part	doa2u/../a
+a .. part	doa2u/a/../b
+a part ending in a dot or space	doa2u/a.
+a part ending in a dot or space	doa2u/a\x20
+a part ending in a dot or space	doa2u/dir./x
+a part ending in a dot or space	doa2u/CON.
+a part ending in a dot or space	doa2u/...
+a reserved name	doa2u/CON
+a reserved name	doa2u/con.txt
+a reserved name	doa2u/Aux.json
+a reserved name	doa2u/prn
+a reserved name	doa2u/NUL.tar.gz
+a reserved name	doa2u/COM1
+a reserved name	doa2u/com9.dll
+a reserved name	doa2u/COM0
+a reserved name	doa2u/lpt0.txt
+a reserved name	doa2u/LPT1
+a reserved name	doa2u/COM\xc2\xb9
+a reserved name	doa2u/com\xc2\xb2.dll
+a reserved name	doa2u/LPT\xc2\xb3
+a reserved name	doa2u/lpt\xc2\xb9.x
+a reserved name	doa2u/CON\x20.txt
+a reserved name	doa2u/aux\x20\x20.json
+a reserved name	doa2u/COM1\x20.dll
+a reserved name	doa2u/CON/x
+a reserved name	doa2u/sub/lpt5
+a duplicate name	doa2u/a	doa2u/a
+a duplicate name	doa2u/Sub/X.txt	doa2u/sub/x.TXT
+a duplicate name	doa2u/IMPORTER.JSON	doa2u/importer.json
+ok	doa2u/Sub/X.txt	doa2u/sub/x.txt2
+ok	doa2u/\xc3\x96.txt	doa2u/\xc3\xb6.txt
