@@ -712,6 +712,7 @@ static void RoomNow(const fs::path& root) {
     CHECK(fake.Start());
     live::SetReconnectForTest(fast);
     const StartReport r = live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud1, log.Sink());
+    const std::string start_name = live::Name();  // the start's (generated) name: Name() keeps it for the process
     CHECK(r == (StartReport{Start::kOffline, off_text}));
     CHECK(WaitUntil([&] { return fake.connections() >= 3; }, 2000));  // the retry runs
     CHECK(live::TabLine() == r.text);
@@ -731,6 +732,7 @@ static void RoomNow(const fs::path& root) {
     CHECK(!live::Online());
     CHECK(live::Number() == 0);
     CHECK(live::Xuid() == live::kNeverSignedInXuid);
+    CHECK(live::Name() == start_name && start_name != "Dw Test 1");  // the file's new name is not the hooks' name
     CHECK(live::TabLine() == live::kRoomNowText);
     CHECK(live::RestartOffer());
     CHECK(live::PendingName() == "Dw Test 1");
@@ -839,12 +841,20 @@ static void RoomNow(const fs::path& root) {
     const Clock::time_point end = Clock::now() + std::chrono::milliseconds(2000);
     bool all_saved = true;
     int saves = 0;
-    while (!RoomNowDone() && Clock::now() < end) {
+    bool done = false;  // the loop ended because the room-now ended (false: it hit its 2000 ms cap)
+    while (!(done = RoomNowDone()) && Clock::now() < end) {
       all_saved = all_saved && live::SetPendingName(saves % 2 ? "Dw Race 1" : "Dw Race 2") == live::NameSet::kSaved;
       ++saves;
+      // outside name_mu: lets the callback, waiting on it, take the lock inside the loop (a yield was not enough: 1
+      // run in 12 still hit the cap, fix round 1)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    std::printf("  room-now race: %d name saves before the room-now ended\n", saves);
-    CHECK(WaitUntil(RoomNowDone, 5000));  // a sign-in may take up to signin_wait_ms (4000) on a loaded PC
+    const bool in_by_end = live::ProcessClient() && live::ProcessClient()->room_now().has_value();
+    std::printf("  room-now race: %d name saves; room_now %s at the loop's end; loop cap %s\n", saves,
+                in_by_end ? "in" : "not in", done ? "not hit" : "HIT");
+    // the test loop can starve the callback of name_mu (std::mutex is not fair); it gets the lock once the loop yields
+    // or stops
+    CHECK(WaitUntil(RoomNowDone, 5000));
     CHECK(all_saved);
     const std::string file = ReadAll(idf);
     CHECK(file.find("\nnumber=66052\n") != std::string::npos);
