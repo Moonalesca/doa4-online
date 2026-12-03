@@ -104,8 +104,12 @@ std::optional<Unpacked> UnpackBundle(std::span<const uint8_t> d);
 // Note(from, in):
 //   1. no row for `from`: make one with this match id and sender (a full table gives up its stalest row, see above).
 //   2. in.match_id is the row's REPLACED id: ignored (false, nothing changes). Only one replaced id is remembered: after
-//      A, B, C a late A is taken as a new match (it clears C's window). Accepted: a datagram two matches old is not
-//      expected.
+//      A, B, C a late A is taken as a new match by rule 3: A becomes current and C the replaced id, so every later C
+//      input from that member is ignored here until a fourth id arrives. For the rest of match C that member's repeats
+//      are unused and Has(C, ...) is false: the wait runs to its cap and gives up (not re-armed, LastNoteSeq does not
+//      move), and the copy plays that match as without match-wait. No wrong input reaches the game. Accepted: no honest
+//      route sends a datagram two matches old (a match id lasts a whole scene; the game's old-match reply carries the
+//      id one back), so only a hostile member can, and only against its own row.
 //   3. in.match_id differs from the row's current id: the current id becomes the replaced id, the window is cleared,
 //      the new id becomes current.
 //   4. in.sender differs from the row's sender (same match id): the sender becomes the new one and the window is
