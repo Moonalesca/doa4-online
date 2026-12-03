@@ -14,8 +14,28 @@ constexpr int kMaxCharacter = 24;  // game charIds 0..24
 constexpr int kMaxKey = 99;        // DOA2U source costume numbers 0..99
 constexpr float kMaxRaise = 0.20f; // |r| <= 0.20 m, compared in float
 
-// The compiled table: empty in Task 1 (Task 5 fills it).
-constexpr std::array<Row, 0> kTable{};
+// The compiled table (Task 5): rendered by np_runs/d2u2lk/fix5/T4/table.py --cpp from the Task 4 measure tables
+// (TABLE.md, ledger P32); do not edit by hand. One row per neck character, r = the median over its DOA2U costumes at +28
+// (ledger P37, P46); the neck-less characters get no row (ledger P41).
+// BEGIN kTable (table.py --cpp)
+constexpr std::array<Row, 8> kTable{{
+    {0, -1, 0.00741f},  // zac: median of 8 DOA2U costumes at +28 (m_zac, eyes_m_zac.tsv); confirmed v_zac; sheets/look_zac.png
+    // tin (1): no row (no neck role; P41)
+    {2, -1, 0.00149f},  // jan: median of 8 DOA2U costumes at +28 (m_jan, eyes_m_jan.tsv); confirmed v_jan; sheets/look_jan.png
+    {3, -1, 0.04809f},  // ein: median of 6 DOA2U costumes at +28 (m_ein, eyes_m_ein.tsv); confirmed v_ein; sheets/look_ein.png
+    {4, -1, 0.00830f},  // ryu: median of 9 DOA2U costumes at +28 (m_ryu, eyes_m_ryu.tsv); confirmed v_ryu; sheets/look_ryu.png
+    // kas (5): no row (no neck role; P41)
+    {6, -1, 0.03600f},  // gen: median of 8 DOA2U costumes at +28 (m_gen, eyes_m_gen.tsv); confirmed v_gen; sheets/look_gen.png
+    // hel (7): no row (no neck role; P41)
+    {8, -1, 0.02272f},  // leo: median of 7 DOA2U costumes at +28 (m_leo, eyes_m_leo.tsv); confirmed v_leo; sheets/look_leo.png
+    {9, -1, 0.03711f},  // bas: median of 8 DOA2U costumes at +28 (m_bas, eyes_m_bas.tsv); confirmed v_bas; sheets/look_bas.png
+    // lei (12): no row (no neck role; P41)
+    // aya (13): no row (no neck role; P41)
+    // tng (17): no row (no neck role; P41)
+    // kor (21): no row (no neck role; P41)
+    {24, -1, 0.04276f},  // bay: median of 6 DOA2U costumes at +28 (m_bay, eyes_m_bay.tsv); confirmed v_bay; sheets/look_bay.png
+}};
+// END kTable (table.py --cpp)
 
 bool ValidRaise(float r) { return std::isfinite(r) && !(std::fabs(r) > kMaxRaise); }
 

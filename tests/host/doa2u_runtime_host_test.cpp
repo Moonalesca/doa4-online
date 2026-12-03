@@ -4905,8 +4905,11 @@ void CaseSwapLockResetCounts() {
 // eye y (+172) and aim y (+188) minus r, row 3 [j] + r * row 1 [j] for view (+400) and view_proj (+528), nothing else.
 // A case drives its frames as the game does (APPLY, the box draw, RESTORE), then plain frames until neck_calls reaches
 // 600, where the portrait progress line rides on the neck progress line.
-// The raise needs a row: the compiled table is empty, so the cases that move run only in the test build (the runner's
-// second argument "" /DDOA4_DOA2U_PORTRAIT_TEST) through the env override.
+// The raise needs a row. Task 5 compiled the measured table, which has a row for the fixtures' character 8 (and for 3),
+// so a case with no accepted override moves by the compiled r = RaiseFor(kRows, 8, -1) in every build; the test build's
+// cases with an accepted env override (the runner's second argument "" /DDOA4_DOA2U_PORTRAIT_TEST) move by the
+// override's rows, which replace the compiled table entirely. portrait_zero_row keeps the no-row answer (character 10).
+namespace portrait = doa4::doa2u_portrait;
 void SetPortraitEnv(const char* value) {
 #if defined(_WIN32)
   CHECK(_putenv_s("DOA4_DOA2U_PORTRAIT_TEST", value) == 0);
@@ -4973,6 +4976,10 @@ bool AllInside(const Bytes& want) {
   for (const auto& b : g_box.inside) ok = ok && b == want;
   return ok;
 }
+// Every record set in `seen` is `want` (true for an empty list: the callers check the size first).
+bool AllAre(const std::vector<Bytes>& seen, const Bytes& want) {
+  return std::all_of(seen.begin(), seen.end(), [&](const Bytes& b) { return b == want; });
+}
 struct PortraitCountsT {
   uint64_t raised = 0, skipped_unkeyed = 0, skipped_fight = 0, zero_row = 0, stale = 0, shared_c = 0, bad_c = 0,
            key_conflict = 0, late_restore = 0;
@@ -5008,10 +5015,14 @@ double FieldOf(const std::string& line, const std::string& name) {
 
 // (portrait_d) Retail and neck-less (both builds): slot 0 = player 0 with the neck package (fix 4 moves it), slot 1 =
 // player 1 with a registered DOA2U package without a neck role, slot 2 = player 2 retail (never bound); all three in the
-// box. No override, so the compiled (empty) table answers r = 0: no camera moves in 600 box draws. Fix 4's counters on
-// this fixture are its own (calls 600, corrections 600: slots 1 and 2 are not neck calls); the portrait line: player 0
-// zero_row 600, player 1 skipped_unkeyed 600, player 2 nothing.
+// box. No override, so the compiled table answers player 0 (character 8, key -1: "neckA") its row r (non-zero, checked
+// first): panel 0's camera 0 is lowered by r inside each of the 600 box draws; the body reaches the loop end
+// (loop_end), where every word goes back bit-exact and the re-copy runs twice (sub_8231D750, sub_8231DCD8) seeing every
+// word back. Fix 4's counters on this fixture are its own (calls 600, corrections 600: slots 1 and 2 are not neck
+// calls); the portrait line: player 0 raised 600, player 1 skipped_unkeyed 600, player 2 nothing, late_restore 0.
 void CasePortraitRetailAndNeckless() {
+  const float r = portrait::RaiseFor(portrait::kRows, kRowA.character, -1);
+  CHECK(r != 0.0f);
   Scratch s("portrait_d");
   InstallNeck({NeckEntry(s, "neckA", BuildResource(), &kRowA), NeckEntry(s, "plain", BuildResource2(), nullptr)});
   BindTo(kModel, kResource);
@@ -5028,22 +5039,26 @@ void CasePortraitRetailAndNeckless() {
   BoxPanel(3, 3, false);
   BoxGate(1);
   SetFrame(100);
-  const Bytes before = Cameras();
+  const Bytes before = Cameras(), want = Lowered(before, 0, r);
+  CHECK(want != before);
   g_box = {};
+  g_box.loop_end = true;
   PortraitFrames(600, true);
   CHECK(g_box.calls == 600);
-  CHECK(AllInside(before));
-  CHECK(g_box.recopy.empty());
+  CHECK(AllInside(want));
+  CHECK(g_box.recopy.size() == 1200 && AllAre(g_box.recopy, before));
+  CHECK(g_box.at_end.size() == 600 && AllAre(g_box.at_end, before));
   CHECK(Cameras() == before);
   CheckNeckProgress({.corrections = 600});
-  CheckPortraitProgress({.skipped_unkeyed = 600, .zero_row = 600});
+  CheckPortraitProgress({.raised = 600, .skipped_unkeyed = 600});
   CHECK(CountLines("DOA2U portrait override") == 0);  // env unset: no line
   if (g_failures) DumpLog();
 }
 
 // (portrait_c) Not in the box (both builds): 300 frames with the box gate's first term 0 ([0x82E762B0] == 0, panel 0
 // enabled), then 300 with its second term 0 (the word set, panel 0's enable byte 0). Every one counts skipped_fight;
-// nothing moves. In the test build the override gives character 8 a row, so a dropped term would raise instead.
+// nothing moves. Character 8 has a row in every build (the compiled table; in the test build the override "8=0.05"), so
+// a dropped term would raise instead.
 void CasePortraitNotInBox() {
 #ifdef DOA4_DOA2U_PORTRAIT_TEST
   SetPortraitEnv("8=0.05");
@@ -5094,10 +5109,45 @@ void CasePortraitMixAndConflict() {
   if (g_failures) DumpLog();
 }
 
+// (portrait_zero_row, Task 5; all builds, no env) The compiled table has no row for the neck package's character: (a)'s
+// fixture with the neck row's and the slot's character 10 (no DOA2U costumes, so no compiled row; checked first), key -1
+// (KeyFromNames of "neckA"), panel 0 (camera 1) enabled, box gate on. Fix 4 still moves the head (corrections 600);
+// r = 0, so zero_row 600: nothing moves inside the body, and with the loop end reached no re-copy runs.
+void CasePortraitZeroRow() {
+  const NeckRowSpec row10 = {10, kRowA.v};
+  CHECK(portrait::RaiseFor(portrait::kRows, uint8_t(row10.character), -1) == 0.0f);
+  Scratch s("portrait_zero_row");
+  InstallNeck({NeckEntry(s, "neckA", BuildResource(), &row10)});
+  Bind(kModel);
+  const NeckFx fx = NeckGuest(0, 0, 0, row10.character);
+  NeckOwner(0, 0, kHolder, kModel);
+  CheckNeckFixture(fx, row10.v);
+  FillCameras();
+  BoxPanel(0, 1, true);
+  BoxGate(1);
+  SetFrame(100);
+  const Bytes before = Cameras();
+  g_box = {};
+  g_box.loop_end = true;
+  PortraitFrames(600, true);
+  CHECK(g_box.calls == 600);
+  CHECK(AllInside(before));
+  CHECK(g_box.recopy.empty());
+  CHECK(Cameras() == before);
+  CheckNeckProgress({.corrections = 600});
+  CheckPortraitProgress({.zero_row = 600});
+  if (g_failures) DumpLog();
+}
+
 #ifndef DOA4_DOA2U_PORTRAIT_TEST
-// (portrait_env) The default build ignores the override env: no override line, no instrument line, r = 0 from the
-// compiled table (zero_row), nothing moves.
+// (portrait_env) The default build ignores the override env: no override line, no instrument line. The env's "8=0.05" is
+// not what moves: the compiled table's r for character 8 (non-zero and not 0.05, checked first) lowers panel 0's camera 1
+// inside each of the 600 box draws; the body reaches the loop end, where every word goes back and the re-copy (twice per
+// draw) sees every word back. raised 600, late_restore 0.
 void CasePortraitDefaultIgnoresEnv() {
+  const float r = portrait::RaiseFor(portrait::kRows, kRowA.character, -1);
+  CHECK(r != 0.0f);
+  CHECK(r != 0.05f);
   SetPortraitEnv("8=0.05");
   Scratch s("portrait_env");
   NeckSetupA(s);
@@ -5105,12 +5155,16 @@ void CasePortraitDefaultIgnoresEnv() {
   BoxPanel(0, 1, true);
   BoxGate(1);
   SetFrame(100);
-  const Bytes before = Cameras();
+  const Bytes before = Cameras(), want = Lowered(before, 1, r);
+  CHECK(want != before && want != Lowered(before, 1, 0.05f));
   g_box = {};
+  g_box.loop_end = true;
   PortraitFrames(600, true);
-  CHECK(AllInside(before));
-  CHECK(g_box.recopy.empty());
-  CheckPortraitProgress({.zero_row = 600});
+  CHECK(AllInside(want));
+  CHECK(g_box.recopy.size() == 1200 && AllAre(g_box.recopy, before));
+  CHECK(g_box.at_end.size() == 600 && AllAre(g_box.at_end, before));
+  CHECK(Cameras() == before);
+  CheckPortraitProgress({.raised = 600});
   CHECK(CountLines("DOA2U portrait override") == 0);
   CHECK(CountLines("DOA2U box eyes:") == 0);
   if (g_failures) DumpLog();
@@ -5364,9 +5418,12 @@ void CasePortraitNoLockInsideBody() {
   if (g_failures) DumpLog();
 }
 
-// (portrait_override_refused) A refused override: one refusal line naming the item, no accepted line, the compiled
-// (empty) table answers: zero_row 600, nothing moves.
+// (portrait_override_refused) A refused override: one refusal line naming the item, no accepted line; the compiled
+// table answers character 8 its r (non-zero, checked first): panel 0's camera 1 is lowered by r inside each of the 600
+// box draws, put back at the loop end and re-copied (twice per draw) with every word back. raised 600, late_restore 0.
 void CasePortraitOverrideRefused() {
+  const float r = portrait::RaiseFor(portrait::kRows, kRowA.character, -1);
+  CHECK(r != 0.0f);
   SetPortraitEnv("8=0.5");
   Scratch s("portrait_refused");
   NeckSetupA(s);
@@ -5374,13 +5431,18 @@ void CasePortraitOverrideRefused() {
   BoxPanel(0, 1, true);
   BoxGate(1);
   SetFrame(100);
-  const Bytes before = Cameras();
+  const Bytes before = Cameras(), want = Lowered(before, 1, r);
+  CHECK(want != before);
   g_box = {};
+  g_box.loop_end = true;
   PortraitFrames(600, true);
-  CHECK(AllInside(before));
+  CHECK(AllInside(want));
+  CHECK(g_box.recopy.size() == 1200 && AllAre(g_box.recopy, before));
+  CHECK(g_box.at_end.size() == 600 && AllAre(g_box.at_end, before));
+  CHECK(Cameras() == before);
   CHECK(CountExact("WARN DOA2U portrait override refused: 8=0.5") == 1);
   CHECK(CountLines("DOA2U portrait override") == 1);
-  CheckPortraitProgress({.zero_row = 600});
+  CheckPortraitProgress({.raised = 600});
   if (g_failures) DumpLog();
 }
 
@@ -5586,6 +5648,7 @@ const Case kCases[] = {
     {"portrait_c_not_in_box", CasePortraitNotInBox},
     {"portrait_d_retail_and_neckless", CasePortraitRetailAndNeckless},
     {"portrait_mix_and_conflict", CasePortraitMixAndConflict},
+    {"portrait_zero_row", CasePortraitZeroRow},
 #ifndef DOA4_DOA2U_PORTRAIT_TEST
     {"portrait_env_default_ignored", CasePortraitDefaultIgnoresEnv},
 #else

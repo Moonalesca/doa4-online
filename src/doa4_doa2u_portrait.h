@@ -4,7 +4,7 @@
 // world y (shape V, controller ruling R1), so the face rises on screen. The pure parts live here (no SDK header, no
 // guest memory): the compiled table and its lookup, the test-only override parser, the gate predicate and the camera
 // arithmetic, so their host test (tests/host/doa2u_portrait_host_test.cpp) compiles alone. Task 2 wires them into the
-// game; Task 5 fills the table.
+// game; Task 5 compiled the measured table.
 // The eyes header's types (Vec3, Matrix: row-major 4x4, row-vector form, row 3 = translation) are reused, never
 // re-declared.
 #pragma once
@@ -30,7 +30,7 @@ struct Row {
   float raise_m;
 };
 
-// The compiled table: EMPTY in Task 1 (Task 5 fills it).
+// The compiled table: the Task 4 measured raises (Task 5), rendered into doa4_doa2u_portrait.cpp by table.py --cpp.
 extern const std::span<const Row> kRows;
 
 // r for (character, key): a valid key row wins over the character's -1 row; an invalid key row (non-finite, or

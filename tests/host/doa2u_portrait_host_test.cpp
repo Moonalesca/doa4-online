@@ -1,5 +1,6 @@
 // Host test of src/doa4_doa2u_portrait.cpp (DOA2U fix 5, Task 1): the raise table lookup (RaiseFor), the test-only
-// override parser (ParseOverride), the gate (RaiseApplies) and the shape V camera arithmetic (LowerCamera).
+// override parser (ParseOverride), the gate (RaiseApplies) and the shape V camera arithmetic (LowerCamera); Task 5: the
+// compiled table (kRows) against the Task 4 override string and table.
 // Every expected value is written here from the Task 1 brief's contracts, never computed by the code under test.
 // LowerCamera is checked against an independent oracle built here in double: a right-handed look-at view for
 // row-vector row-major matrices and a fixed perspective P, so "the camera moved down by r" is judged by rebuilding the
@@ -142,9 +143,75 @@ void CaseOtherCharacterNeverAnswers() {
   CHECK(Is(P::RaiseFor(Rows{{3, 5, 0.05f}, {3, -1, 0.04f}, {4, -1, 0.02f}}, 4, 6), 0.02f));
 }
 
-void CaseCompiledTableEmpty() {
-  g_case = "compiled_table_empty";
-  CHECK(P::kRows.empty());
+// ---- The compiled table (Task 5: the Task 4 measured raises) ----
+
+// The override string the Task 4 confirm runs used, verbatim from np_runs/d2u2lk/fix5/T4/override.txt (its one line
+// without the LF; np_runs/d2u2lk/fix5/T5/koverride_check.py compares these bytes with the file's). The compiled rows must
+// be exactly these rows, in this order, bit for bit.
+constexpr std::string_view kOverride = "0=0.00741,2=0.00149,3=0.04809,4=0.00830,6=0.03600,8=0.02272,9=0.03711,24=0.04276";
+
+// The Task 4 table (T5 brief "The table"): charId and r of each of the eight character rows, written here as literals,
+// never read from the code under test; the seven neck-less characters with DOA2U costumes (no row, ruling P41) and
+// charId 10 (no DOA2U costumes) have none.
+struct ExpectedRow {
+  uint8_t character;
+  float raise_m;
+};
+constexpr ExpectedRow kExpectedRows[] = {{0, 0.00741f}, {2, 0.00149f}, {3, 0.04809f}, {4, 0.00830f},
+                                         {6, 0.03600f}, {8, 0.02272f}, {9, 0.03711f}, {24, 0.04276f}};
+constexpr uint8_t kNoRowCharacters[] = {1, 5, 7, 12, 13, 17, 21, 10};
+
+void CaseCompiledTableSize() {
+  g_case = "compiled_table_size";
+  CHECK(P::kRows.size() == 8);
+}
+
+// Every row is one RaiseFor would use: character 0..24, key -1 or 0..99, r finite, |r| <= 0.20 (float compare), r != 0.
+void CaseCompiledTableRowsValid() {
+  g_case = "compiled_table_rows_valid";
+  for (const P::Row& r : P::kRows) {
+    CHECK(r.character <= 24);
+    CHECK(r.key == -1 || (0 <= r.key && r.key <= 99));
+    CHECK(std::isfinite(r.raise_m));
+    CHECK(!(std::fabs(r.raise_m) > 0.20f));
+    CHECK(r.raise_m != 0.0f);
+  }
+}
+
+// No two rows share (character, key): for each row, exactly one row (itself) has its pair.
+void CaseCompiledTableUnique() {
+  g_case = "compiled_table_unique";
+  for (const P::Row& r : P::kRows) {
+    int same = 0;
+    for (const P::Row& q : P::kRows) same += (q.character == r.character && q.key == r.key) ? 1 : 0;
+    CHECK(same == 1);
+  }
+}
+
+// The compiled rows equal the override the confirm runs used: same count, and per row the same character, key and r bits.
+void CaseCompiledTableEqualsOverride() {
+  g_case = "compiled_table_equals_override";
+  std::string why = "unset";
+  const auto parsed = P::ParseOverride(kOverride, &why);
+  CHECK(parsed.has_value());
+  const Rows rows = parsed.value_or(Rows{});
+  CHECK(rows.size() == P::kRows.size());
+  for (size_t i = 0; i < rows.size() && i < P::kRows.size(); ++i)
+    CHECK(RowIs(P::kRows[i], rows[i].character, rows[i].key, rows[i].raise_m));
+}
+
+// RaiseFor over the compiled table: each character row answers its r for key -1 and for key 3 (no key row exists, so
+// key 3 checks the fallback to the -1 row only); the characters without a row answer 0.
+void CaseCompiledTableRaiseFor() {
+  g_case = "compiled_table_raise_for";
+  for (const ExpectedRow& e : kExpectedRows) {
+    CHECK(Is(P::RaiseFor(P::kRows, e.character, -1), e.raise_m));
+    CHECK(Is(P::RaiseFor(P::kRows, e.character, 3), e.raise_m));
+  }
+  for (const uint8_t c : kNoRowCharacters) {
+    CHECK(Is(P::RaiseFor(P::kRows, c, -1), 0.0f));
+    CHECK(Is(P::RaiseFor(P::kRows, c, 3), 0.0f));
+  }
 }
 
 // ---- ParseOverride ----
@@ -446,7 +513,11 @@ const Case kCases[] = {
     {"raise_bound_accepted", CaseBoundAccepted},
     {"raise_duplicates_first_counts", CaseDuplicatesFirstCounts},
     {"raise_other_character_never_answers", CaseOtherCharacterNeverAnswers},
-    {"compiled_table_empty", CaseCompiledTableEmpty},
+    {"compiled_table_size", CaseCompiledTableSize},
+    {"compiled_table_rows_valid", CaseCompiledTableRowsValid},
+    {"compiled_table_unique", CaseCompiledTableUnique},
+    {"compiled_table_equals_override", CaseCompiledTableEqualsOverride},
+    {"compiled_table_raise_for", CaseCompiledTableRaiseFor},
     {"parse_accepts", CaseParseAccepts},
     {"parse_refuses", CaseParseRefuses},
     {"raise_applies", CaseRaiseApplies},
