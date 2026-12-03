@@ -27,7 +27,7 @@ type Signups struct {
 	lastSweep time.Time
 }
 
-// signupAddr is one address's bucket and the last Take that found or made it
+// signupAddr is one address's bucket and the time of its last admitted Take
 // (Bucket keeps no last-use time of its own).
 type signupAddr struct {
 	b    *Bucket
@@ -44,7 +44,8 @@ func refillTime(rate, burst float64) time.Duration {
 	return time.Duration(math.Ceil(burst / rate * float64(time.Second)))
 }
 
-// NewSignups returns full buckets for the limits l, on the clock now.
+// NewSignups returns full buckets for the limits l, on the clock now. Every
+// field of l must be >= 1; zero or fractional values are the caller's error.
 func NewSignups(l SignupLimits, now func() time.Time) *Signups {
 	return &Signups{
 		lim:   l,
@@ -68,20 +69,20 @@ func (s *Signups) Take(addr string) (cause string) {
 		s.sweep(t)
 	}
 	e, known := s.addrs[addr]
-	if known {
-		e.used = t
-		if !e.b.Peek() {
-			return "addr"
-		}
+	if known && !e.b.Peek() {
+		return "addr"
 	}
 	// A fresh address's bucket would be full (burst >= 1), so it needs no peek.
 	if !s.total.Peek() {
 		return "total"
 	}
 	if !known {
-		e = &signupAddr{b: NewBucket(s.lim.PerAddrPerH/3600, s.lim.PerAddrBurst, s.now), used: t}
+		e = &signupAddr{b: NewBucket(s.lim.PerAddrPerH/3600, s.lim.PerAddrBurst, s.now)}
 		s.addrs[addr] = e
 	}
+	// used is set only here, by an admitted Take (SL-T2c'): refusals spend
+	// nothing, so a bucket unspent for the refill time is full and may go.
+	e.used = t
 	// Both peeked true under s.mu, and nothing else takes from these buckets.
 	e.b.Take()
 	s.total.Take()

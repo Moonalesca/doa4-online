@@ -194,24 +194,37 @@ func TestSignupsExplicitSweepNotGated(t *testing.T) {
 	}
 }
 
-// Added by the implementer, SL-T2c: an "addr" refusal sets used too. a's last
-// admitted Take is at 0, its refusal at +10 s; at +3005 s a is 2995 s unused, kept.
-func TestSignupsRefusalRefreshesUsed(t *testing.T) {
+// SL-T2c' (fix round 1): only an admitted Take sets used; a refusal does not
+// keep an entry alive. Refill 1/(6/3600) = 600 s. a admitted at 0, refused
+// "addr" at +10 s (0.017 tokens); at +590 s a is still held (590 s since the
+// admission), at +601 s it is gone (601 s since the admission, though only
+// 591 s since the refusal).
+func TestSignupsRefusalDoesNotRefreshUsed(t *testing.T) {
 	c := newClock()
-	s := limits.NewSignups(lim(5, 6, 1000, 1000), c.now)
-	for i := 0; i < 5; i++ {
-		want(t, s, "a", "", "burst")
-	}
+	s := limits.NewSignups(lim(1, 6, 1000, 1000), c.now)
+	want(t, s, "a", "", "a at 0")
 	c.add(10 * time.Second)
 	want(t, s, "a", "addr", "a at +10 s")
-	c.add(2995 * time.Second)
+	c.add(580 * time.Second)
 	s.Sweep()
 	if got := s.Addrs(); got != 1 {
-		t.Fatalf("Addrs after Sweep at +3005 s, a refused at +10 s: %d, want 1", got)
+		t.Fatalf("Addrs after Sweep at +590 s, a admitted at 0: %d, want 1", got)
 	}
-	c.add(10 * time.Second)
+	c.add(11 * time.Second)
 	s.Sweep()
 	if got := s.Addrs(); got != 0 {
-		t.Fatalf("Addrs after Sweep at +3015 s: %d, want 0", got)
+		t.Fatalf("Addrs after Sweep at +601 s, a admitted at 0 and refused at +10 s: %d, want 0", got)
 	}
+}
+
+// Fix round 1 (review Important 1): the server bucket refills at PerH/3600 a
+// second, pinned from above. 1000/h: 3.5 s give 0.972 tokens, 3.7 s 1.028.
+func TestSignupsServerRefillRate(t *testing.T) {
+	c := newClock()
+	s := limits.NewSignups(lim(5, 6, 1, 1000), c.now)
+	want(t, s, "a", "", "a at 0")
+	c.add(3500 * time.Millisecond)
+	want(t, s, "b", "total", "b at +3.5 s (0.972 server tokens)")
+	c.add(200 * time.Millisecond)
+	want(t, s, "b", "", "b at +3.7 s (1.028 server tokens)")
 }
