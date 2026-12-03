@@ -8,13 +8,20 @@
 //   carry a low half of 2, inside the range, so the tag is their one reason);
 // - ManualFramesClamps (Review Focus 2): a hand-edited netplay_delay of 1, 0, -5, 9 or 99 is clamped to 2-8 (a saved 1
 //   plays as 2); 2 and 8 stand;
-// - ReadyWishOnlyHostManualOnline: all 8 combinations; only online + room host + manual writes;
+// - ReadyWishOnlyHostManualOnline: all 8 combinations; online + room host + manual writes Mark, online + non-host +
+//   manual the fighter's marker (the delay rule), the rest nothing;
 // - WordCountClamps (Review Focus 3): min(count-1, 3), 0 for 0 or 1, 0xFFFFFFFF does not wrap;
 // - PlanLeadRules: rows (a)-(h) of the plan, plus (i) a non-host's own setting is ignored and (j) the own marker comes
 //   before a marked word (the branch order, which rows (a)-(h) leave open); (h) puts the mark in the LAST word of each
 //   length, so a loop that stops one word early is seen; (l) a word kMarkTag | 1 plays as 2 (R5c-5);
 // - NeverZero, Constants, Alert, RestoreAfterKeepsNewerValue (Review Focus 4), Texts, Lines (controller ruling R-P1's
 //   ten strings, byte-equal), LastMatchStore (read before any note: the production initial value).
+// The delay rule (release design item 7, delay-rule plan Task 1):
+// - FighterMarkRoundTrip / FighterMarkRefuses / DecodeWordRows: the fighter's marker kFighterTag | wish << 8 | frames
+//   (frames 2-8, the wish clamped to 1-10), pinned by literals as well as by the round trip, both edges of each range;
+// - ReadyWishFighter: a non-host on Manual sends FighterMark of the wish it replaces, nothing for a wish of 0;
+// - PlanLeadDelayRule: the decision order (F1 first, then the fighters' Manual numbers below A, then A, then the
+//   game's own max when A is unknown and a fighter marker would reach it), each row asserting the source.
 
 #include "../../src/retail/rpo_delay.h"
 
@@ -46,17 +53,33 @@ using dl::Source;
 static std::vector<uint32_t> g_wishes;
 static std::vector<std::optional<int>> g_plan_frames;
 
-static std::optional<uint32_t> Wish(bool online, bool room_host, std::optional<int> manual) {
-  std::optional<uint32_t> v = dl::ReadyWish(online, room_host, manual);
+static std::optional<uint32_t> Wish(bool online, bool room_host, std::optional<int> manual, uint32_t wish = 4) {
+  std::optional<uint32_t> v = dl::ReadyWish(online, room_host, manual, wish);
   if (v) g_wishes.push_back(*v);
   return v;
 }
 
-static dl::LeadPlan Plan(bool online, bool room_host, std::optional<int> manual, uint32_t own,
-                         std::span<const uint32_t> words) {
-  dl::LeadPlan p = dl::PlanLead(online, room_host, manual, own, words);
+// The lead's inputs; auto_pick (A) no value unless given.
+static dl::LeadIn In(bool online, bool room_host_me, std::optional<int> manual, uint32_t own,
+                     std::span<const uint32_t> words, std::optional<int> auto_pick = std::nullopt) {
+  dl::LeadIn in;
+  in.online = online;
+  in.room_host_me = room_host_me;
+  in.manual = manual;
+  in.own = own;
+  in.words = words;
+  in.auto_pick = auto_pick;
+  return in;
+}
+
+static dl::LeadPlan Plan(const dl::LeadIn& in) {
+  dl::LeadPlan p = dl::PlanLead(in);
   g_plan_frames.push_back(p.frames);
   return p;
+}
+static dl::LeadPlan Plan(bool online, bool room_host, std::optional<int> manual, uint32_t own,
+                         std::span<const uint32_t> words, std::optional<int> auto_pick = std::nullopt) {
+  return Plan(In(online, room_host, manual, own, words, auto_pick));
 }
 
 // ---- LastMatchStore: first, so the production initial value is read (no note has run) ----
@@ -104,15 +127,93 @@ static void ReadyWishOnlyHostManualOnline() {
     for (int host = 0; host <= 1; ++host) {
       for (int manual = 0; manual <= 1; ++manual) {
         std::optional<int> m = manual ? std::optional<int>(3) : std::nullopt;
-        std::optional<uint32_t> v = Wish(online != 0, host != 0, m);
+        std::optional<uint32_t> v = Wish(online != 0, host != 0, m, 4);
         if (online && host && manual) {
           CHECK(v == std::optional<uint32_t>(dl::Mark(3)));
+        } else if (online && manual) {  // a non-host on Manual (delay rule): the fighter's marker of its wish 4
+          CHECK(v == std::optional<uint32_t>(0x46320403u));
         } else {
           CHECK(!v.has_value());
         }
       }
     }
   }
+}
+
+// The delay rule's ReadyWish rows: the wish it replaces rides in the fighter's marker; a wish of 0 ("not ready") is left
+// alone; the room host's Mark ignores the wish (0 included).
+static void ReadyWishFighter() {
+  CHECK(Wish(true, false, 3, 4) == std::optional<uint32_t>(dl::FighterMark(3, 4)));
+  CHECK(Wish(true, false, 3, 4) == std::optional<uint32_t>(0x46320403u));
+  CHECK(Wish(true, false, 8, 10) == std::optional<uint32_t>(0x46320A08u));
+  CHECK(Wish(true, false, 2, 1) == std::optional<uint32_t>(0x46320102u));
+  CHECK(!Wish(true, false, 3, 0).has_value());
+  CHECK(Wish(true, true, 3, 4) == std::optional<uint32_t>(dl::Mark(3)));
+  CHECK(Wish(true, true, 3, 0) == std::optional<uint32_t>(dl::Mark(3)));
+  CHECK(!Wish(true, false, std::nullopt, 4).has_value());
+  CHECK(!Wish(true, true, std::nullopt, 4).has_value());
+  CHECK(!Wish(false, false, 3, 4).has_value());
+  CHECK(!Wish(false, true, 3, 4).has_value());
+}
+
+static void FighterMarkRoundTrip() {
+  for (int frames = 2; frames <= 8; ++frames) {
+    for (uint32_t wish = 1; wish <= 10; ++wish) {
+      const uint32_t m = dl::FighterMark(frames, wish);
+      CHECK(m == (0x46320000u | (wish << 8) | static_cast<uint32_t>(frames)));
+      CHECK(dl::UnmarkFighter(m) == std::optional<dl::FighterMarked>(dl::FighterMarked{frames, wish}));
+      CHECK(m != 0);
+      CHECK(!dl::Unmark(m).has_value());  // never an F1 marker
+      CHECK(dl::IsFighterTagged(m));
+    }
+  }
+  CHECK(dl::kFighterTag == 0x46320000u);  // "F2" in the high half
+  CHECK(dl::FighterMark(3, 4) == 0x46320403u);
+  // the wish clamped to 1-10, both edges
+  CHECK(dl::UnmarkFighter(dl::FighterMark(4, 0)) == std::optional<dl::FighterMarked>(dl::FighterMarked{4, 1}));
+  CHECK(dl::UnmarkFighter(dl::FighterMark(4, 1)) == std::optional<dl::FighterMarked>(dl::FighterMarked{4, 1}));
+  CHECK(dl::UnmarkFighter(dl::FighterMark(4, 10)) == std::optional<dl::FighterMarked>(dl::FighterMarked{4, 10}));
+  CHECK(dl::UnmarkFighter(dl::FighterMark(4, 11)) == std::optional<dl::FighterMarked>(dl::FighterMarked{4, 10}));
+  CHECK(dl::UnmarkFighter(dl::FighterMark(4, 99)) == std::optional<dl::FighterMarked>(dl::FighterMarked{4, 10}));
+  CHECK(dl::FighterMark(4, 0) == 0x46320104u);
+  CHECK(dl::FighterMark(4, 99) == 0x46320A04u);
+  CHECK(dl::FighterMark(4, 0xFFFFFFFFu) == 0x46320A04u);
+}
+
+static void FighterMarkRefuses() {
+  CHECK(!dl::UnmarkFighter(0x46320000u).has_value());  // wish 0, frames 0
+  CHECK(!dl::UnmarkFighter(0x46320002u).has_value());  // wish 0
+  CHECK(!dl::UnmarkFighter(0x46320100u).has_value());  // frames 0
+  CHECK(!dl::UnmarkFighter(0x46320101u).has_value());  // frames 1
+  CHECK(!dl::UnmarkFighter(0x46320109u).has_value());  // frames 9
+  CHECK(!dl::UnmarkFighter(0x46320B02u).has_value());  // wish 11
+  CHECK(!dl::UnmarkFighter(0x46330102u).has_value());  // another tag, both fields legal
+  CHECK(!dl::UnmarkFighter(0x46310102u).has_value());  // the F1 tag, both fields legal
+  CHECK(!dl::UnmarkFighter(0x4632FFFFu).has_value());
+  CHECK(!dl::UnmarkFighter(dl::Mark(3)).has_value());
+  for (uint32_t v = 0; v <= 10; ++v) CHECK(!dl::UnmarkFighter(v).has_value());  // every game wish
+  CHECK(dl::UnmarkFighter(0x46320102u) == std::optional<dl::FighterMarked>(dl::FighterMarked{2, 1}));
+  CHECK(dl::UnmarkFighter(0x46320A08u) == std::optional<dl::FighterMarked>(dl::FighterMarked{8, 10}));
+  // IsFighterTagged: the high half alone, legal or not
+  CHECK(dl::IsFighterTagged(0x46320000u));
+  CHECK(dl::IsFighterTagged(0x46320109u));
+  CHECK(dl::IsFighterTagged(0x4632FFFFu));
+  CHECK(!dl::IsFighterTagged(0x46310102u));
+  CHECK(!dl::IsFighterTagged(0x46330102u));
+  CHECK(!dl::IsFighterTagged(4));
+  CHECK(!dl::IsFighterTagged(0x00000102u));
+}
+
+static void DecodeWordRows() {
+  CHECK(dl::DecodeWord(dl::FighterMark(3, 6)) == 6);
+  CHECK(dl::DecodeWord(0x46320603u) == 6);
+  CHECK(dl::DecodeWord(0x46320A08u) == 10);
+  CHECK(dl::DecodeWord(0x46320109u) == 10);  // tagged, not legal: the game's highest wish
+  CHECK(dl::DecodeWord(0x4632FFFFu) == 10);
+  CHECK(dl::DecodeWord(4) == 4);
+  CHECK(dl::DecodeWord(0) == 0);
+  CHECK(dl::DecodeWord(dl::Mark(3)) == dl::Mark(3));  // an F1 marker passes unchanged (DR-T1d)
+  CHECK(dl::DecodeWord(0x46330102u) == 0x46330102u);
 }
 
 static void WordCountClamps() {
@@ -195,12 +296,126 @@ static void PlanLeadRules() {
   }
 }
 
+// The delay rule (release design item 7). Values from the brief's table, never from the code; FighterMark values are
+// written as literals (kFighterTag | wish << 8 | frames) so a layout slip in FighterMark cannot move the fixture with it.
+// Every row asserts the source as well as the frames.
+static void PlanLeadDelayRule() {
+  constexpr uint32_t fm3w4 = 0x46320403u, fm4w7 = 0x46320704u, fm3w7 = 0x46320703u, fm3w6 = 0x46320603u;
+  {  // the room host (not me) on Auto sends a plain wish 4; me on Auto; A 5 -> A
+    std::array<uint32_t, 1> w = {4};
+    dl::LeadPlan p = Plan(true, false, std::nullopt, 4, w, 5);
+    CHECK(p.frames == std::optional<int>(5) && p.source == Source::kAuto && p.word == 0 && p.marked == 0);
+  }
+  {  // a fighter on Manual 3, me on Auto: not every fighter Manual -> A
+    std::array<uint32_t, 1> w = {fm3w4};
+    dl::LeadPlan p = Plan(true, false, std::nullopt, 4, w, 5);
+    CHECK(p.frames == std::optional<int>(5) && p.source == Source::kAuto && p.word == 0 && p.marked == 1);
+  }
+  {  // me on Manual 3, the other a plain word (Auto) -> A
+    std::array<uint32_t, 1> w = {4};
+    dl::LeadPlan p = Plan(true, false, 3, 4, w, 5);
+    CHECK(p.frames == std::optional<int>(5) && p.source == Source::kAuto && p.marked == 0);
+  }
+  {  // me 3, the other Manual 4: both below A 5 -> the highest, 4 (in the word)
+    std::array<uint32_t, 1> w = {fm4w7};
+    dl::LeadPlan p = Plan(true, false, 3, 4, w, 5);
+    CHECK(p.frames == std::optional<int>(4) && p.source == Source::kFighters && p.word == 0 && p.marked == 1);
+  }
+  {  // me 4, the other Manual 3: the highest is my own (NOT 3: own ignored)
+    std::array<uint32_t, 1> w = {fm3w7};
+    dl::LeadPlan p = Plan(true, false, 4, 4, w, 5);
+    CHECK(p.frames == std::optional<int>(4) && p.source == Source::kFighters && p.marked == 1);
+  }
+  {  // me 5, the other 3, A 5: mine is not below A -> A (NOT kFighters: `<` is not `<=`)
+    std::array<uint32_t, 1> w = {fm3w4};
+    dl::LeadPlan p = Plan(true, false, 5, 4, w, 5);
+    CHECK(p.frames == std::optional<int>(5) && p.source == Source::kAuto && p.marked == 1);
+  }
+  {  // me 3, the other Manual 5 = A 5: the word's number is not below A -> A (the same edge on the words' side)
+    std::array<uint32_t, 1> w = {0x46320405u};
+    dl::LeadPlan p = Plan(true, false, 3, 4, w, 5);
+    CHECK(p.frames == std::optional<int>(5) && p.source == Source::kAuto && p.marked == 1);
+  }
+  {  // four fighters, 2 / (2,9) (4,8) (3,9), A 6: the highest is in the middle (NOT 2: the first; NOT 3: the last);
+     // the wishes 9, 8, 9 are not below 6, so a rule that reads the wish as the frames gives kAuto
+    std::array<uint32_t, 3> w = {0x46320902u, 0x46320804u, 0x46320903u};
+    dl::LeadPlan p = Plan(true, false, 2, 4, w, 6);
+    CHECK(p.frames == std::optional<int>(4) && p.source == Source::kFighters && p.word == 0 && p.marked == 3);
+  }
+  {  // the same with the highest last
+    std::array<uint32_t, 3> w = {0x46320902u, 0x46320803u, 0x46320904u};
+    dl::LeadPlan p = Plan(true, false, 2, 4, w, 6);
+    CHECK(p.frames == std::optional<int>(4) && p.source == Source::kFighters && p.marked == 3);
+  }
+  {  // one plain word among three -> A
+    std::array<uint32_t, 3> w = {0x46320902u, 4, 0x46320903u};
+    dl::LeadPlan p = Plan(true, false, 2, 4, w, 6);
+    CHECK(p.frames == std::optional<int>(6) && p.source == Source::kAuto && p.marked == 2);
+  }
+  {  // A unknown, every value plain, me on Auto -> nothing (the game's own max)
+    std::array<uint32_t, 2> w = {4, 6};
+    dl::LeadPlan p = Plan(true, false, std::nullopt, 4, w, std::nullopt);
+    CHECK(!p.frames.has_value() && p.source == Source::kNone && p.marked == 0);
+  }
+  {  // A unknown, a fighter marker in a word -> kGame (the hook decodes it), no frames
+    std::array<uint32_t, 1> w = {fm3w6};
+    dl::LeadPlan p = Plan(true, false, std::nullopt, 4, w, std::nullopt);
+    CHECK(!p.frames.has_value() && p.source == Source::kGame && p.word == 0 && p.marked == 1);
+  }
+  {  // A unknown, a fighter marker in my own wish -> kGame
+    std::array<uint32_t, 1> w = {4};
+    dl::LeadPlan p = Plan(true, false, 3, fm3w6, w, std::nullopt);
+    CHECK(!p.frames.has_value() && p.source == Source::kGame && p.marked == 1);
+  }
+  {  // A unknown, me on Manual 3 (no marker anywhere) -> nothing
+    std::array<uint32_t, 1> w = {4};
+    dl::LeadPlan p = Plan(true, false, 3, 4, w, std::nullopt);
+    CHECK(!p.frames.has_value() && p.source == Source::kNone && p.marked == 0);
+  }
+  {  // a malformed fighter marker (frames 9) is Auto: me 3, A 5 -> A (NOT kFighters), counted marked
+    std::array<uint32_t, 1> w = {0x46320109u};
+    dl::LeadPlan p = Plan(true, false, 3, 4, w, 5);
+    CHECK(p.frames == std::optional<int>(5) && p.source == Source::kAuto && p.marked == 1);
+  }
+  {  // the same with A unknown -> kGame (the hook writes DecodeWord's 10)
+    std::array<uint32_t, 1> w = {0x46320109u};
+    dl::LeadPlan p = Plan(true, false, 3, 4, w, std::nullopt);
+    CHECK(!p.frames.has_value() && p.source == Source::kGame && p.marked == 1);
+  }
+  {  // an F1 marker word beside a fighter marker word: F1 first (kWord 2), both counted
+    std::array<uint32_t, 2> w = {fm3w4, dl::Mark(6)};
+    dl::LeadPlan p = Plan(true, false, 3, 4, w, 5);
+    CHECK(p.frames == std::optional<int>(6) && p.source == Source::kWord && p.word == 2 && p.marked == 2);
+  }
+  {  // Review Focus 4: me the room host on Auto, fighting; the other on Manual 3; A 5 -> A, the Manual does not win
+    std::array<uint32_t, 1> w = {fm3w4};
+    dl::LeadPlan p = Plan(true, true, std::nullopt, 4, w, 5);
+    CHECK(p.frames == std::optional<int>(5) && p.source == Source::kAuto && p.marked == 1);
+  }
+  {  // the room host on Manual 6 with A 5 and a fighter's 3 below it: F1's host-self, unchanged
+    std::array<uint32_t, 1> w = {fm3w4};
+    dl::LeadPlan p = Plan(true, true, 6, 4, w, 5);
+    CHECK(p.frames == std::optional<int>(6) && p.source == Source::kHostSelf && p.marked == 1);
+  }
+  {  // an F1 marker that is not legal (low half 9) is counted marked (DR-T1c: legal or not), and is not Manual
+    std::array<uint32_t, 1> w = {0x46310009u};
+    dl::LeadPlan p = Plan(true, false, std::nullopt, 4, w, std::nullopt);
+    CHECK(!p.frames.has_value() && p.source == Source::kNone && p.marked == 1);
+  }
+  {  // offline: nothing, whatever A says
+    std::array<uint32_t, 1> w = {fm4w7};
+    dl::LeadPlan p = Plan(false, false, 3, 4, w, 5);
+    CHECK(!p.frames.has_value() && p.source == Source::kNone && p.marked == 0);
+  }
+}
+
 static void NeverZero() {
   CHECK(!g_wishes.empty());
   for (uint32_t v : g_wishes) {
     CHECK(v != 0);
     std::optional<int> n = dl::Unmark(v);
-    CHECK(n.has_value() && *n >= 2 && *n <= 8);
+    std::optional<dl::FighterMarked> f = dl::UnmarkFighter(v);
+    CHECK((n.has_value() && *n >= 2 && *n <= 8) || (f.has_value() && f->frames >= 2 && f->frames <= 8));
   }
   for (const std::optional<int>& f : g_plan_frames) {
     if (f) CHECK(*f >= 2 && *f <= 8);
@@ -251,29 +466,68 @@ static void Lines() {
   CHECK(dl::ReadyLine(false, std::nullopt, 4, std::nullopt) == "[doa4][F1] ready: host=no setting=auto wish=4 sent=left");
   CHECK(dl::ReadyLine(false, std::nullopt, dl::Mark(3), std::nullopt) ==
         "[doa4][F1] ready: host=no setting=auto wish=mark 3 sent=left");
-  // R-P1 strings 4-7: LeadLine, each with the PlanLead of the same inputs
+  // the delay rule: a fighter's marker in sent=; a tagged value that is not legal prints in decimal
+  CHECK(dl::ReadyLine(false, 3, 4, dl::FighterMark(3, 4)) ==
+        "[doa4][F1] ready: host=no setting=manual 3 wish=4 sent=fighter 3 (wish 4)");
+  CHECK(dl::ReadyLine(false, 3, 0x46320109u, std::nullopt) ==
+        "[doa4][F1] ready: host=no setting=manual 3 wish=1177682185 sent=left");
+  // R-P1 strings 4-7: LeadLine, each with the PlanLead of the same inputs (auto= added by the delay rule)
   {
     std::array<uint32_t, 2> w = {dl::Mark(2), 4};
-    dl::LeadPlan p = Plan(true, false, std::nullopt, 4, w);
-    CHECK(dl::LeadLine(false, std::nullopt, 4, w, p) ==
-          "[doa4][F1] lead: host=no setting=auto own=4 words=mark 2,4 marked=1 source=word 1 -> 2");
+    const dl::LeadIn in = In(true, false, std::nullopt, 4, w);
+    dl::LeadPlan p = Plan(in);
+    CHECK(dl::LeadLine(in, p) ==
+          "[doa4][F1] lead: host=no setting=auto own=4 words=mark 2,4 marked=1 auto=none source=word 1 -> 2");
   }
   {
     std::array<uint32_t, 3> w = {4, 6, 2};
-    dl::LeadPlan p = Plan(true, false, std::nullopt, 4, w);
-    CHECK(dl::LeadLine(false, std::nullopt, 4, w, p) ==
-          "[doa4][F1] lead: host=no setting=auto own=4 words=4,6,2 marked=0 source=none -> left");
+    const dl::LeadIn in = In(true, false, std::nullopt, 4, w);
+    dl::LeadPlan p = Plan(in);
+    CHECK(dl::LeadLine(in, p) ==
+          "[doa4][F1] lead: host=no setting=auto own=4 words=4,6,2 marked=0 auto=none source=none -> left");
   }
   {
     std::array<uint32_t, 1> w = {dl::Mark(5)};
-    dl::LeadPlan p = Plan(true, true, 2, 4, w);
-    CHECK(dl::LeadLine(true, 2, 4, w, p) ==
-          "[doa4][F1] lead: host=yes setting=manual 2 own=4 words=mark 5 marked=1 source=host -> 2");
+    const dl::LeadIn in = In(true, true, 2, 4, w);
+    dl::LeadPlan p = Plan(in);
+    CHECK(dl::LeadLine(in, p) ==
+          "[doa4][F1] lead: host=yes setting=manual 2 own=4 words=mark 5 marked=1 auto=none source=host -> 2");
   }
   {
-    dl::LeadPlan p = Plan(true, false, std::nullopt, dl::Mark(4), {});
-    CHECK(dl::LeadLine(false, std::nullopt, dl::Mark(4), {}, p) ==
-          "[doa4][F1] lead: host=no setting=auto own=mark 4 words=- marked=1 source=own -> 4");
+    const dl::LeadIn in = In(true, false, std::nullopt, dl::Mark(4), {});
+    dl::LeadPlan p = Plan(in);
+    CHECK(dl::LeadLine(in, p) ==
+          "[doa4][F1] lead: host=no setting=auto own=mark 4 words=- marked=1 auto=none source=own -> 4");
+  }
+  // the delay rule's sources: auto, fighters, game
+  {
+    std::array<uint32_t, 1> w = {dl::FighterMark(3, 4)};
+    const dl::LeadIn in = In(true, true, std::nullopt, 4, w, 5);
+    dl::LeadPlan p = Plan(in);
+    CHECK(dl::LeadLine(in, p) ==
+          "[doa4][F1] lead: host=yes setting=auto own=4 words=fighter 3 (wish 4) marked=1 auto=5 source=auto -> 5");
+  }
+  {
+    std::array<uint32_t, 2> w = {dl::FighterMark(4, 7), 0x46320109u};
+    const dl::LeadIn in = In(true, false, 3, 4, w, 6);
+    dl::LeadPlan p = Plan(in);
+    CHECK(dl::LeadLine(in, p) == "[doa4][F1] lead: host=no setting=manual 3 own=4 words=fighter 4 (wish 7),1177682185 "
+                                 "marked=2 auto=6 source=auto -> 6");
+  }
+  {
+    std::array<uint32_t, 2> w = {dl::FighterMark(4, 7), dl::FighterMark(2, 9)};
+    const dl::LeadIn in = In(true, false, 3, 4, w, 6);
+    dl::LeadPlan p = Plan(in);
+    CHECK(dl::LeadLine(in, p) == "[doa4][F1] lead: host=no setting=manual 3 own=4 words=fighter 4 (wish 7),fighter 2 "
+                                 "(wish 9) marked=2 auto=6 source=fighters -> 4");
+  }
+  {
+    std::array<uint32_t, 1> w = {dl::FighterMark(3, 6)};
+    const dl::LeadIn in = In(true, false, 3, 4, w);
+    dl::LeadPlan p = Plan(in);
+    CHECK(dl::LeadLine(in, p) ==
+          "[doa4][F1] lead: host=no setting=manual 3 own=4 words=fighter 3 (wish 6) marked=1 auto=none source=game "
+          "-> game");
   }
   // R-P1 strings 8-10
   CHECK(dl::ModeBitLine() == "[doa4][F1] lead: mode bit set, left");
@@ -290,8 +544,13 @@ int main() {
   UnmarkRefuses();
   ManualFramesClamps();
   ReadyWishOnlyHostManualOnline();
+  ReadyWishFighter();
+  FighterMarkRoundTrip();
+  FighterMarkRefuses();
+  DecodeWordRows();
   WordCountClamps();
   PlanLeadRules();
+  PlanLeadDelayRule();
   Lines();      // adds its PlanLead results before NeverZero reads them
   NeverZero();
   Constants();

@@ -436,6 +436,8 @@ int TakeInputs(int max, const std::function<int()>& recv_one, const std::functio
 // A wider Manual range would send delays this guard refuses: every match made with one would stall at its start.
 static_assert(delay::kMinFrames >= kStartDelayMin && delay::kMaxFrames <= kStartDelayMax);
 static_assert(kReadyWishMax == static_cast<uint32_t>(kStartDelayMax));
+// The fighter marker's wish range is the game's wish range (a decoded wish is one the game itself could have made).
+static_assert(delay::kGameWishMax == kReadyWishMax);
 
 bool LegalStart(std::span<const uint8_t> d) {
   if (d.size() < 45) return false;
@@ -451,6 +453,7 @@ bool LegalReady(std::span<const uint8_t> d) {
   if (d.size() < 26 || d[21] != 1) return true;
   const uint32_t word = static_cast<uint32_t>(ReadBE(d, 22, 4));
   if (word <= kReadyWishMax) return true;
+  if (delay::UnmarkFighter(word)) return true;  // the delay rule's fighter marker (rpo_delay.h, constexpr)
   const uint32_t low = word & ~delay::kMarkTagMask;
   return (word & delay::kMarkTagMask) == delay::kMarkTag && low >= static_cast<uint32_t>(delay::kMarkLowest) &&
          low <= static_cast<uint32_t>(delay::kMaxFrames);
