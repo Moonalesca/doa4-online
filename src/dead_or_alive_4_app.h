@@ -3239,9 +3239,10 @@ class DeadOrAlive4App : public rex::ReXApp {
     // same blocks in the same order. Step 0: chrone.afs's entry table read from the game folder, 73 entries or a failure,
     // before anything is allocated. Step 1: the second file table (48 rows, extra::SecondTable) written to a heap block,
     // chrone.afs's ptinfo moved for 121 entries (archive_grow::Grow), the table installed (file_rows::Install). Installing
-    // before X is deliberate: BuildOverlays does not need the table, Fitting, Apply and MarkEmptySlots read through it. The
-    // cost: a later failure of X or of the block below leaves the table and the moved ptinfo installed with no chrone.afs
-    // overlay; that is safe only because such a failure is refused on SetUpSuits' exit (MustRefuse, MustRefuseExtras). A
+    // before X is deliberate: BuildOverlays does not need the table (Fitting and Apply never look an extra pair up either);
+    // MarkEmptySlots, and the game's own file reads, go through it. The cost: a later failure of X or of the block below
+    // leaves the table and the moved ptinfo installed with no chrone.afs overlay; that is safe only because such a failure
+    // is refused on SetUpSuits' exit (MustRefuse, MustRefuseExtras). A
     // failure of step 0 or 1 goes to extra_block_error and returns: the run is refused (the chain's first branch), never run
     // with tables the other PC does not have. Step 2 is the `extra_block` argument of the three BuildOverlays calls below.
     // File 952 (file_rows::kSafeFile, the lobby's placeholder check) is not in the block: no check of it here.

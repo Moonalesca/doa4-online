@@ -134,6 +134,18 @@ def problems(text):
     block_on = w.one(r"^\s*const bool extra_block = doa4::suits::extra::BlockOn\(", "extra_block's definition", lo, hi)
     if block_on is not None and w.depth_in(isc, block_on) != 1:
         w.fail("extra_block is not set at InstallSuitsAndColours' top level (it sits in a nested block)")
+    # Fix round 1 (review M2): BlockOn's whole argument list.
+    if block_on is not None:
+        got = re.sub(r"\s+", " ", w.statement(block_on)).replace("( ", "(")
+        want = ("const bool extra_block = doa4::suits::extra::BlockOn(kind_ == doa4::colour_costumes::ProcessKind::kMatch, "
+                "session, suit_state != SuitSession::kNone, doa4::suits::AnyExtraSuit(suits_status_));")
+        if got != want:
+            w.fail(f"BlockOn's arguments: {got!r}, expected {want!r}")
+    # Fix round 1 (review M1): the installed overlay's 121-entry compare records its failure for the refusal.
+    c121 = w.one(r"^\s*if \(entries != doa4::suits::extra::kRetailEntries \+ doa4::suits::extra::kFiles\) \{$",
+                 "the 121-entry compare", lo, hi)
+    if c121 is not None and not w.code[c121 + 1].strip().startswith("colour->extra_block_error ="):
+        w.fail(f"the 121-entry compare does not assign colour->extra_block_error: {w.code[c121 + 1].strip()!r}")
 
     # Order: SessionFiles, the lobby's return, BlockOn, then attempt X (the first BuildOverlays of the function).
     session_files = w.one(r"doa4::suits::SessionFiles\(", "SessionFiles call", lo, hi)
@@ -174,6 +186,20 @@ def problems(text):
             prev = w.code[at - 1].strip() if at is not None else ""
             if re.search(r"^(\}\s*)?(if|else|for|while)\b", prev) and not prev.endswith((";", "{")):
                 w.fail(f"line {at + 1} sits under a brace-less control line: {w.code[at - 1].strip()!r}")
+        # Fix round 1 (review M1): every failure arm in the guard records its reason in colour->extra_block_error (the field
+        # the refusal reads), and the 73-entry compare comes before the table's allocation.
+        arms = [(r"^\s*if \(!toc\) \{$", "the ReadToc failure"),
+                (r"^\s*\} else if \(toc->count != doa4::suits::extra::kRetailEntries\) \{$", "the 73-entry compare"),
+                (r"^\s*if \(!table\) \{$", "the allocation failure"),
+                (r"^\s*if \(!grow_error\.empty\(\)\) \{$", "the Grow failure")]
+        for pattern, what in arms:
+            at = w.one(pattern, what + " in the block's guard", g_first, g_last)
+            if at is not None and not w.code[at + 1].strip().startswith("colour->extra_block_error ="):
+                w.fail(f"{what} (line {at + 1}) does not assign colour->extra_block_error: {w.code[at + 1].strip()!r}")
+        count_at = w.lines_matching(arms[1][0], g_first, g_last)
+        alloc_at = w.lines_matching(r"block_alloc = \[memory\]", g_first, g_last)
+        if count_at and alloc_at and not count_at[0] < alloc_at[0]:
+            w.fail("the 73-entry compare does not come before the table's allocation")
         err = w.one(r"^\s*if \(!colour->extra_block_error\.empty\(\)\) \{$", "the block's failure test", g_first, g_last)
         if err is not None:
             e_first, e_last = w.block(err) or (err, err)
@@ -211,6 +237,9 @@ def problems(text):
                        f"expected {pattern!r}")
         if ifs and "extra swimsuits' files could not be set up: " not in w.statement(ifs[0] + 1, raw=True):
             w.fail("the block refusal's text is not \"the extra swimsuits' files could not be set up: <why>\"")
+        # Fix round 1 (review I1): the branch refuses the run; a statement that only logs the text is not a refusal.
+        if ifs and not w.code[ifs[0] + 1].strip().startswith("doa4::np::RefuseRun("):
+            w.fail(f"the block refusal's statement is not doa4::np::RefuseRun(: {w.code[ifs[0] + 1].strip()!r}")
 
     # The one log line, inside `if (extra_block && !installed.empty()) {`.
     log = w.lines_matching(r'"\[doa4\]\[SUITS\] extra block: files ', raw=True)
@@ -251,6 +280,18 @@ MUTANTS = [
      "if (!colour.extra_block_error.empty()) {"),
     ("refusal after the colour one", "    if (match_process && !colour.extra_block_error.empty()) {\n",
      "    if (false) {\n    } else if (match_process && !colour.extra_block_error.empty()) {\n"),
+    # Fix round 1 (review I1, M1, M2).
+    ("refusal logged, not refused", "doa4::np::RefuseRun(\"the extra swimsuits' files could not be set up: \"",
+     "REXLOG_ERROR(\"the extra swimsuits' files could not be set up: \""),
+    ("step 0 count check deleted", "} else if (toc->count != doa4::suits::extra::kRetailEntries) {", "} else if (false) {"),
+    ("121 check deleted", "if (entries != doa4::suits::extra::kRetailEntries + doa4::suits::extra::kFiles) {",
+     "if (false) {"),
+    ("Grow failure ignored", "colour->extra_block_error = \"the ptinfo move: \" + grow_error;", "(void)grow_error;"),
+    ("ReadToc failure ignored", "colour->extra_block_error =\n            \"chrone.afs: \"", "(void)\n            \"chrone.afs: \""),
+    ("allocation failure ignored", "colour->extra_block_error = fmt::format(\"the second file table:",
+     "(void)fmt::format(\"the second file table:"),
+    ("BlockOn offline input forced true", "doa4::suits::AnyExtraSuit(suits_status_));", "true);"),
+    ("BlockOn session input forced true", "suit_state != SuitSession::kNone,\n", "true,\n"),
     ("log line deleted", '"[doa4][SUITS] extra block: files ', '"[doa4][SUITS] block: files '),
     ("log line outside its guard", "    if (extra_block && !installed.empty()) {\n", "    if (extra_block) {} {\n"),
 ]
