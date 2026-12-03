@@ -101,4 +101,51 @@ void LowerCamera(float r, Vec3& eye, Vec3& aim, Matrix& view, Matrix& view_proj)
   }
 }
 
+int32_t KeyFromName(std::string_view name) {
+  constexpr std::string_view kSuffix = "-pv.tpr";
+  if (name.size() < kSuffix.size() + 2 || name.substr(name.size() - kSuffix.size()) != kSuffix) return -1;
+  const size_t at = name.size() - kSuffix.size() - 2;  // the two digits NN
+  const auto digit = [](char ch) { return ch >= '0' && ch <= '9'; };
+  if (!digit(name[at]) || !digit(name[at + 1])) return -1;
+  if (at > 0 && digit(name[at - 1])) return -1;  // a third digit: not NN
+  return (name[at] - '0') * 10 + (name[at + 1] - '0');
+}
+
+int32_t KeyFromNames(std::span<const std::string> names, bool* conflict) {
+  if (conflict) *conflict = false;
+  if (names.empty()) return -1;
+  const int32_t first = KeyFromName(names[0]);
+  for (size_t i = 1; i < names.size(); ++i)
+    if (KeyFromName(names[i]) != first) {
+      if (conflict) *conflict = true;
+      return -1;
+    }
+  return first;
+}
+
+EyeRow BoxEyeRow(const Vec3& mid, const Matrix& view, const Matrix& view_proj, float box_y, float box_h) {
+  EyeRow out;
+  const auto column = [](const Matrix& m, double x, double y, double z, int j) {
+    return x * m[j] + y * m[4 + j] + z * m[8 + j] + m[12 + j];
+  };
+  const double x = mid[0], y = mid[1], z = mid[2];
+  const double depth = column(view, x, y, z, 2);
+  if (std::isfinite(depth)) out.depth = static_cast<float>(depth);
+  // eye_px of (x, y', z), or NaN when not computable
+  const auto row = [&](double y_at, double* ndc) {
+    const double w = column(view_proj, x, y_at, z, 3);
+    const double n = w == 0.0 ? NAN : column(view_proj, x, y_at, z, 1) / w;
+    if (ndc) *ndc = n;
+    return double(box_y) + (1.0 - n) / 2.0 * double(box_h);
+  };
+  double ndc = NAN;
+  const double px = row(y, &ndc), raised = row(y + 0.01, nullptr);
+  if (!std::isfinite(ndc) || !std::isfinite(px)) return out;
+  out.ndc_y = static_cast<float>(ndc);
+  out.eye_px = static_cast<float>(px);
+  const double k = (px - raised) / 0.01;
+  if (std::isfinite(k)) out.px_per_m = static_cast<float>(k);
+  return out;
+}
+
 }  // namespace doa4::doa2u_portrait

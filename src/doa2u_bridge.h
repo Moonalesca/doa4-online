@@ -37,6 +37,11 @@ inline SourceEyesHook source_eyes_hook = nullptr;
 using SourceNeckHook = void (*)(PPCContext&, uint8_t*);
 inline SourceNeckHook source_neck_apply_hook = nullptr;
 inline SourceNeckHook source_neck_restore_hook = nullptr;
+// DOA4 Online's own (DOA2U fix 5, select-box portraits; ruling P9), not the patch's: the box draw sub_8252B020. BEFORE
+// runs before its generated body (moves the cameras of the raised panels), AFTER after it (puts every saved word back and
+// re-copies the last drawn panel's camera). Set by doa2u::InstallPackages with the others.
+inline SourceNeckHook source_portrait_before_hook = nullptr;
+inline SourceNeckHook source_portrait_after_hook = nullptr;
 struct SourceMaterialScope {
   PPCContext& context;uint8_t* base;uint32_t submesh;
   int exception_depth=std::uncaught_exceptions();

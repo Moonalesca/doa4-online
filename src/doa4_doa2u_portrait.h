@@ -53,4 +53,21 @@ bool RaiseApplies(bool head_moved, bool in_box, float r);
 // are never written.
 void LowerCamera(float r, Vec3& eye, Vec3& aim, Matrix& view, Matrix& view_proj);
 
+// Task 2 (ruling P7): the key of one package name: NN when the name ends "<NN>-pv.tpr" with exactly two decimal digits
+// (no third digit before them), e.g. "doa2u/zac00 zac00-pv.tpr" -> 0; anything else -1.
+int32_t KeyFromName(std::string_view name);
+// The key of a package from all its names (Package::names): the first name's KeyFromName; when any other name's key
+// differs from it (-1 included) the answer is -1 and *conflict = true; else *conflict = false (conflict may be null).
+// No names: -1.
+int32_t KeyFromNames(std::span<const std::string> names, bool* conflict);
+
+// Task 2: the test build's instrument line. The eye midpoint `mid` (world) through the box camera: clip = (mid, 1) *
+// view_proj (row-vector), ndc_y = clip.y / clip.w, eye_px = box_y + (1 - ndc_y) / 2 * box_h, depth = the view-space z
+// ((mid, 1) * view, column 2), px_per_m = (eye_px(mid) - eye_px(mid + 0.01 on world y)) / 0.01. A field that is not
+// finite (clip.w == 0, a NaN input) is empty; depth does not depend on clip.w.
+struct EyeRow {
+  std::optional<float> eye_px, ndc_y, depth, px_per_m;
+};
+EyeRow BoxEyeRow(const Vec3& mid, const Matrix& view, const Matrix& view_proj, float box_y, float box_h);
+
 }  // namespace doa4::doa2u_portrait

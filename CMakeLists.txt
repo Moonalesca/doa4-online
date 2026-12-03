@@ -290,6 +290,23 @@ if(DOA4_DOA2U_EYE_COUNTERS)
     message(STATUS "DOA4_DOA2U_EYE_COUNTERS: test build (eye counters and owner log)")
     target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_DOA2U_EYE_COUNTERS)
 endif()
+# DOA4_DOA2U_PORTRAIT_TEST (DOA2U fix 5, Task 2; test builds only): the select-box portrait raise's env override
+# (DOA4_DOA2U_PORTRAIT_TEST, rows "c=r" / "c.k=r" that replace the compiled table) and the instrument lines ("DOA2U box
+# eyes") in src/doa2u_runtime.cpp. Default OFF; game target only. Like DOA4_DOA2U_EYE_COUNTERS: every configure of a
+# fix-5 build passes -DDOA4_DOA2U_PORTRAIT_TEST=ON or =OFF explicitly; refused with a release tag.
+option(DOA4_DOA2U_PORTRAIT_TEST "DOA2U fix 5: portrait override and box eye lines (test builds only)" OFF)
+if(DOA4_DOA2U_PORTRAIT_TEST)
+    if(DOA4_RPO_RELEASE)
+        message(FATAL_ERROR "DOA4_DOA2U_PORTRAIT_TEST=ON with DOA4_RPO_RELEASE=ON: a release build never carries "
+            "the DOA2U portrait test build")
+    endif()
+    if(NOT DOA4_RELEASE_TAG STREQUAL "dev")
+        message(FATAL_ERROR "DOA4_DOA2U_PORTRAIT_TEST=ON with DOA4_RELEASE_TAG=${DOA4_RELEASE_TAG}: a release never "
+            "carries the DOA2U portrait test build")
+    endif()
+    message(STATUS "DOA4_DOA2U_PORTRAIT_TEST: test build (portrait override and box eye lines)")
+    target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_DOA2U_PORTRAIT_TEST)
+endif()
 # ---- doa2u fix 4 test-build options (end) ----
 
 # The DOA2U importer's pin (importer download plan, P1): when doa2u_importer_pin.txt exists, its seven key=value lines

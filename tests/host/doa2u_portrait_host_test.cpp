@@ -344,6 +344,91 @@ void CaseParseRefusesMore() {
   REFUSES("25.3=0.01", "25.3=0.01");
   REFUSES("0", "0");
   REFUSES("3=0.01,0", "0");
+  // Ruling P11 (the Task 1 review's Minor M1): c and k past their ranges by many digits; an int overflow must not wrap
+  // into range (4294967303 = 2^32 + 7, 4294967301 = 2^32 + 5).
+  REFUSES("4294967303=0.01", "4294967303=0.01");
+  REFUSES("7.4294967301=0.01", "7.4294967301=0.01");
+}
+
+// ---- Task 2: the package key (ruling P7) ----
+
+void CaseKeyFromName() {
+  g_case = "key_from_name";
+  CHECK(P::KeyFromName("doa2u/zac00 zac00-pv.tpr") == 0);  // the play_5 log's name; "doa2u" holds a digit first
+  CHECK(P::KeyFromName("doa2u/kor15 kor15-pv.tpr") == 15);
+  CHECK(P::KeyFromName("gen99-pv.tpr") == 99);
+  CHECK(P::KeyFromName("07-pv.tpr") == 7);                 // an empty prefix
+  CHECK(P::KeyFromName("neckA") == -1);
+  CHECK(P::KeyFromName("") == -1);
+  CHECK(P::KeyFromName("-pv.tpr") == -1);
+  CHECK(P::KeyFromName("zac00-ed.tpr") == -1);
+  CHECK(P::KeyFromName("zac1-pv.tpr") == -1);              // one digit is not NN
+  CHECK(P::KeyFromName("zac100-pv.tpr") == -1);            // three digits: not read as 00
+  CHECK(P::KeyFromName("zac0x-pv.tpr") == -1);
+  CHECK(P::KeyFromName("zac03-pv.tpr.bak") == -1);
+}
+
+void CaseKeyFromNames() {
+  g_case = "key_from_names";
+  bool conflict = true;
+  const std::vector<std::string> one = {"doa2u/zac03 zac03-pv.tpr"};
+  CHECK(P::KeyFromNames(one, &conflict) == 3 && !conflict);
+  const std::vector<std::string> same = {"doa2u/zac03 zac03-pv.tpr", "doa2u/zak03 zak03-pv.tpr"};
+  conflict = true;
+  CHECK(P::KeyFromNames(same, &conflict) == 3 && !conflict);
+  const std::vector<std::string> differ = {"doa2u/zac03 zac03-pv.tpr", "doa2u/zac04 zac04-pv.tpr"};
+  conflict = false;
+  CHECK(P::KeyFromNames(differ, &conflict) == -1 && conflict);
+  const std::vector<std::string> later = {"neckA", "doa2u/zac04 zac04-pv.tpr"};  // -1 then 4: they disagree
+  conflict = false;
+  CHECK(P::KeyFromNames(later, &conflict) == -1 && conflict);
+  const std::vector<std::string> none = {"neckA"};
+  conflict = true;
+  CHECK(P::KeyFromNames(none, &conflict) == -1 && !conflict);
+  const std::vector<std::string> empty;
+  conflict = true;
+  CHECK(P::KeyFromNames(empty, &conflict) == -1 && !conflict);
+}
+
+// ---- Task 2: the instrument line's eye row (BoxEyeRow) ----
+
+void CaseBoxEyeRow() {
+  g_case = "box_eye_row";
+  // view = identity; view_proj: x * 1, y * 2, z * 1, w = z (row-vector: clip = (x, y, z, 1) * VP).
+  P::Matrix identity{};
+  identity[0] = identity[5] = identity[10] = identity[15] = 1.0f;
+  P::Matrix vp{};
+  vp[0] = 1.0f;
+  vp[5] = 2.0f;
+  vp[10] = 1.0f;
+  vp[11] = 1.0f;
+  // mid (0, 0.5, 2): clip.y = 1, clip.w = 2, ndc_y = 0.5; box y 100, h 200: eye_px = 100 + (1 - 0.5) / 2 * 200 = 150.
+  // raised 0.01: clip.y = 1.02, ndc_y = 0.51, eye_px = 100 + 0.49 / 2 * 200 = 149; px_per_m = (150 - 149) / 0.01 = 100.
+  // depth = view-space z = 2 (identity view).
+  const auto a = P::BoxEyeRow({0.0f, 0.5f, 2.0f}, identity, vp, 100.0f, 200.0f);
+  CHECK(a.ndc_y && std::fabs(*a.ndc_y - 0.5f) <= 1e-5f);
+  CHECK(a.eye_px && std::fabs(*a.eye_px - 150.0f) <= 1e-3f);
+  CHECK(a.px_per_m && std::fabs(*a.px_per_m - 100.0f) <= 1e-2f);
+  CHECK(a.depth && std::fabs(*a.depth - 2.0f) <= 1e-6f);
+  // view row 3 = (0, 0, 5): depth = 2 + 5 = 7, the rest unchanged (the clip comes from view_proj alone).
+  P::Matrix moved = identity;
+  moved[14] = 5.0f;
+  const auto b = P::BoxEyeRow({0.0f, 0.5f, 2.0f}, moved, vp, 100.0f, 200.0f);
+  CHECK(b.depth && std::fabs(*b.depth - 7.0f) <= 1e-6f);
+  CHECK(b.eye_px && std::fabs(*b.eye_px - 150.0f) <= 1e-3f);
+  // box y 40, h 80, mid (0, -0.25, 1): clip.y = -0.5, w = 1, ndc_y = -0.5, eye_px = 40 + 1.5 / 2 * 80 = 100;
+  // raised: clip.y = -0.48, eye_px = 40 + 1.48 / 2 * 80 = 99.2; px_per_m = 0.8 / 0.01 = 80.
+  const auto c = P::BoxEyeRow({0.0f, -0.25f, 1.0f}, identity, vp, 40.0f, 80.0f);
+  CHECK(c.ndc_y && std::fabs(*c.ndc_y + 0.5f) <= 1e-5f);
+  CHECK(c.eye_px && std::fabs(*c.eye_px - 100.0f) <= 1e-3f);
+  CHECK(c.px_per_m && std::fabs(*c.px_per_m - 80.0f) <= 1e-2f);
+  // w = 0 (mid z = 0): eye_px, ndc_y, px_per_m not computable; depth still is (0).
+  const auto d = P::BoxEyeRow({0.0f, 0.5f, 0.0f}, identity, vp, 100.0f, 200.0f);
+  CHECK(!d.ndc_y && !d.eye_px && !d.px_per_m);
+  CHECK(d.depth && *d.depth == 0.0f);
+  // a NaN in the midpoint: nothing computable
+  const auto e = P::BoxEyeRow({kNaN, 0.5f, 2.0f}, identity, vp, 100.0f, 200.0f);
+  CHECK(!e.ndc_y && !e.eye_px && !e.px_per_m && !e.depth);
 }
 
 struct Case {
@@ -369,6 +454,9 @@ const Case kCases[] = {
     {"lower_tilted", CaseLowerTilted},
     {"lower_zero_is_bit_exact", CaseLowerZeroIsBitExact},
     {"parse_refuses_more", CaseParseRefusesMore},
+    {"key_from_name", CaseKeyFromName},
+    {"key_from_names", CaseKeyFromNames},
+    {"box_eye_row", CaseBoxEyeRow},
 };
 
 }  // namespace
