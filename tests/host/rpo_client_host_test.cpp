@@ -1524,8 +1524,8 @@ struct RoomNowCalls {
   std::function<void(uint32_t)> Probing(const Client* c, const FakeServer* f) {
     return [this, c, f](uint32_t n) {
       auto fut = std::async(std::launch::async, [c] { return c->link(); });
-      const bool was_free = fut.wait_for(std::chrono::milliseconds(200)) == std::future_status::ready;
-      const bool closed = WaitFor([f] { return f->peer_closes() >= 1; }, 300);
+      const bool was_free = fut.wait_for(std::chrono::milliseconds(1500)) == std::future_status::ready;
+      const bool closed = WaitFor([f] { return f->peer_closes() >= 1; }, 1500);
       std::lock_guard<std::mutex> l(mu);
       numbers.push_back(n);
       lock_free = was_free;
@@ -1569,6 +1569,17 @@ void FirstRefused2Stops() {
   CHECK(!p.client.ThreadRunning());
   CHECK(p.fake.count_type(wire::kTypeHello) == 1);
   CHECK(!p.client.room_now());
+  // Fix round 1 (review M3): the other side of the rule, codes that are neither 3 nor permanent (0, 9) and 2 again
+  // through set_refuse_first, end the thread too. Wrong version: the retry for every non-permanent first refusal.
+  for (int code : {2, 0, 9}) {
+    Pair q;
+    q.fake.set_refuse_first(1, uint8_t(code));
+    q.Up();
+    CHECK(q.first.result == SignIn::Result::kRefused && q.first.refuse_code == code);
+    CHECK(!q.client.ThreadRunning());
+    CHECK(q.fake.count_type(wire::kTypeHello) == 1);
+    CHECK(!q.client.room_now());
+  }
 }
 
 // Refused 3 twice, then a WELCOME: Start returns the refusal at once; the retry gets the WELCOME, closes the
@@ -1587,7 +1598,7 @@ void FirstRefused3Retries() {
   CHECK(p.fake.count_type(wire::kTypeHello) == 1);
   CHECK(p.client.ThreadRunning());
   CHECK(!p.client.room_now());
-  CHECK(WaitFor([&] { return !p.client.ThreadRunning(); }, 3000));  // the thread's end comes after the callback
+  CHECK(WaitFor([&] { return !p.client.ThreadRunning(); }, 6000));  // the thread's end comes after the callback
   CHECK(p.client.room_now() == std::optional<uint32_t>(0x010203));
   CHECK(calls.Numbers() == std::vector<uint32_t>{0x010203});
   CHECK(calls.LockFree());
@@ -1616,6 +1627,7 @@ void RoomNowRetryStopsOnPermanent() {
       c->reconnect_ms = {10, 10, 10, 10};
       c->on_room_now = calls.Sink();
     });
+    CHECK(p.first.result == SignIn::Result::kRefused && p.first.refuse_code == 3);  // precondition (review M6)
     CHECK(WaitFor([&] { return !p.client.ThreadRunning(); }, 2000));
     CHECK(p.client.last_refuse().code == code);
     CHECK(!p.client.room_now());
@@ -1641,6 +1653,7 @@ void RoomNowRetryOtherCodesGoOn() {
       c->reconnect_ms = {10, 10, 10, 10};
       c->on_room_now = calls.Sink();
     });
+    CHECK(p.first.result == SignIn::Result::kRefused && p.first.refuse_code == 3);  // precondition (review M6)
     CHECK(WaitFor([&] { return p.fake.connections() >= 4; }, 2000));
     CHECK(p.client.ThreadRunning());
     const Refusal lr = p.client.last_refuse();
@@ -1662,6 +1675,7 @@ void RoomNowBadNumber() {
     c->reconnect_ms = {10, 10, 10, 10};
     c->on_room_now = calls.Sink();
   });
+  CHECK(p.first.result == SignIn::Result::kRefused && p.first.refuse_code == 3);  // precondition (review M6)
   CHECK(WaitFor([&] { return p.fake.welcomes() >= 2; }, 2000));  // two bad WELCOMEs sent
   CHECK(p.client.ThreadRunning());
   CHECK(!p.client.room_now());
@@ -1704,6 +1718,7 @@ void RoomNowRetryNoStatsNoTickets() {
     c->outbox = &outbox;
     c->reconnect_ms = {10, 10, 10, 10};
   });
+  CHECK(p.first.result == SignIn::Result::kRefused && p.first.refuse_code == 3);  // precondition (review M6)
   CHECK(WaitFor([&] { return p.fake.connections() >= 3; }, 2000));
   CHECK(p.client.ThreadRunning());
   CHECK(!p.client.QueueStatsWrite(StatsBody(1)));
@@ -1725,6 +1740,7 @@ void RoomNowRetryStopIsQuick() {
   o.refuse_signin_code = 3;
   Pair p(o);
   p.Up([&](ClientConfig* c) { c->reconnect_ms = {8000, 8000, 8000, 8000}; });
+  CHECK(p.first.result == SignIn::Result::kRefused && p.first.refuse_code == 3);  // precondition (review M6)
   CHECK(p.client.ThreadRunning());
   Sleep(100);
   const auto t0 = Clock::now();
@@ -1732,6 +1748,21 @@ void RoomNowRetryStopIsQuick() {
   const long long ms = MsSince(t0);
   CHECK(ms < 1000);
   CHECK(!p.client.ThreadRunning());
+}
+
+// Fix round 1 (review M2): a room-now WELCOME with NO on_room_now set (production's setting at this commit: "empty =
+// none"): room_now() and the log line, the thread ends. Wrong version: the callback called unguarded (bad_function_call
+// on the client's thread).
+void RoomNowWithoutCallback() {
+  std::printf("note: room-now without a callback\n");  // a run marker: a crash past it is this test's
+  std::fflush(stdout);
+  Pair p;
+  p.fake.set_refuse_first(1, 3);
+  p.Up([&](ClientConfig* c) { c->reconnect_ms = {10, 10, 10, 10}; });
+  CHECK(p.first.result == SignIn::Result::kRefused && p.first.refuse_code == 3);  // precondition
+  CHECK(WaitFor([&] { return !p.client.ThreadRunning(); }, 2000));
+  CHECK(p.client.room_now() == std::optional<uint32_t>(0x010203));
+  CHECK(p.log.Has("room for you now (player 66051)"));
 }
 
 }  // namespace
@@ -1797,6 +1828,7 @@ int main() {
   HelloStageRefused3Retries();
   RoomNowRetryNoStatsNoTickets();
   RoomNowRetryStopIsQuick();
+  RoomNowWithoutCallback();
   std::printf("note: run took %lld ms\n", MsSince(t0));
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

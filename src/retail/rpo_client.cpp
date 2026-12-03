@@ -1093,7 +1093,8 @@ void Client::RoomNowRetry() {
     if (!ReconnectWait(attempt)) return;  // Stop
     Conn n;
     SignIn s = Handshake(&n, Clock::now() + std::chrono::milliseconds(cfg_.signin_wait_ms));
-    if (stop_.load()) {  // a WELCOME arriving at Stop is dropped: the caller never writes its file during shutdown
+    if (stop_.load()) {  // a WELCOME seen after Stop is dropped; a callback already past this check still runs, and
+                         // Stop waits for it
       n.Close();
       return;
     }
