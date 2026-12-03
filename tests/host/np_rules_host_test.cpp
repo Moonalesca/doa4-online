@@ -1306,6 +1306,28 @@ static void TestDelayPacer() {
     CHECK(ok);
   }
 
+  Group("RoomAutoDelay: min(8, DelayFromRtt + offset), the Auto pick of a DOA ONLINE room match (delay rule A)");
+  // offset 0 through the default argument (kRoomAutoOffset: match-wait TIMING.md "Decisions (Step 4)", ruling DR-T1a)
+  CHECK(rules::kRoomAutoOffset == 0);
+  CHECK(rules::RoomAutoDelay(0) == 2);
+  CHECK(rules::RoomAutoDelay(33) == 2);
+  CHECK(rules::RoomAutoDelay(34) == 3);
+  CHECK(rules::RoomAutoDelay(92) == 4);
+  CHECK(rules::RoomAutoDelay(100) == 4);
+  CHECK(rules::RoomAutoDelay(101) == 5);
+  CHECK(rules::RoomAutoDelay(116) == 5);
+  CHECK(rules::RoomAutoDelay(200) == 7);
+  CHECK(rules::RoomAutoDelay(201) == 8);
+  CHECK(rules::RoomAutoDelay(400) == 8);
+  CHECK(rules::RoomAutoDelay(-1) == 8);  // no measurement: DelayFromRtt's 10, clamped to 8 there
+  CHECK(rules::RoomAutoDelay(100, 0) == 4);
+  // offset 1: one more, never above 8 (GekkoNet's cap, DV4)
+  CHECK(rules::RoomAutoDelay(33, 1) == 3);
+  CHECK(rules::RoomAutoDelay(100, 1) == 5);
+  CHECK(rules::RoomAutoDelay(200, 1) == 8);
+  CHECK(rules::RoomAutoDelay(201, 1) == 8);  // DelayFromRtt 8 + 1 = 9: the cap
+  CHECK(rules::RoomAutoDelay(400, 1) == 8);
+
   Group("PacerExtraUs: GekkoNet's frames_ahead as given (already halved), spread over 60 frames, at most 1000 us");
   CHECK(rules::PacerExtraUs(0.99f) == 0);   CHECK(rules::PacerExtraUs(1.0f) == 278);   // 277.78
   CHECK(rules::PacerExtraUs(2.0f) == 556);  CHECK(rules::PacerExtraUs(3.0f) == 833);   // 555.57, 833.35

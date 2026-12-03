@@ -642,6 +642,11 @@ int DelayFromRtt(int rtt_ms) {
   return int(std::clamp(frames, 1LL, 8LL));
 }
 
+int RoomAutoDelay(int rtt_ms, int offset) {
+  constexpr int kGekkoCap = 8;  // GekkoNet's highest input delay (DV4)
+  return std::min(kGekkoCap, DelayFromRtt(rtt_ms) + offset);
+}
+
 int PacerExtraUs(float frames_ahead) {
   if (!(frames_ahead >= 1.0f)) return 0;  // below 1.0 frame, negative, or NaN
   const double us = double(frames_ahead) * 16667.0 / 60.0;

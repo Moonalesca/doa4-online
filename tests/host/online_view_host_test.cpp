@@ -1367,7 +1367,10 @@ static void TestClosesLobbyForRoom() {
 }
 
 // Release plan 3, item 6 (RoomPingLines): one line per other member of the DOA ONLINE room. The delays come from calling
-// np::rules::DelayFromRtt, plus the literals the rule gives for 92, 33 and 34 ms.
+// np::rules::RoomAutoDelay (the room delay rule's Auto number), plus the literals the rule gives for 92, 33 and 34 ms.
+// While kRoomAutoOffset is 0, RoomAutoDelay equals DelayFromRtt for every input, so the RoomAutoDelay checks pin the
+// numbers, not which function the view calls (that is read in the code). 233 and 234 ms sit at the old display limit:
+// both give 8 (the game's own table would give 9 at 234).
 static void TestRoomPingLines() {
   In in;
   in.retail_room = true;
@@ -1378,9 +1381,13 @@ static void TestRoomPingLines() {
   CHECK(Describe(in).room_ping_lines == want);  // (a)
   CHECK(doa4::np::rules::DelayFromRtt(92) == 4 && doa4::np::rules::DelayFromRtt(33) == 2 &&
         doa4::np::rules::DelayFromRtt(34) == 3);
-  const std::vector<std::pair<uint32_t, int>> rows = {{0, 2}, {1, 2}, {33, 2}, {116, 5}, {1000, 8}, {65535, 8}};
+  CHECK(doa4::np::rules::RoomAutoDelay(92) == 4 && doa4::np::rules::RoomAutoDelay(33) == 2 &&
+        doa4::np::rules::RoomAutoDelay(34) == 3);
+  const std::vector<std::pair<uint32_t, int>> rows = {{0, 2},   {1, 2},   {33, 2},   {116, 5},
+                                                      {233, 8}, {234, 8}, {1000, 8}, {65535, 8}};
   for (const auto& [ms, frames] : rows) {
     CHECK(doa4::np::rules::DelayFromRtt(int(ms)) == frames);
+    CHECK(doa4::np::rules::RoomAutoDelay(int(ms)) == frames);
     In one;
     one.retail_room = true;
     one.room_pings = {{"NINA", ms}};

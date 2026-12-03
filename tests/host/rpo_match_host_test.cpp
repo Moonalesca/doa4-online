@@ -2255,6 +2255,29 @@ static void ReadyWordsLegal() {
         }) == 0);
 }
 
+// The delay rule's fighter marker (rpo_delay.h FighterMark: 0x4632 in the high half, the wish 1..10 in bits 8-15, the
+// frames 2..8 in bits 0-7), built here from that layout, not through rpo_delay.h. Excludes: the marker dropped (the guard
+// unchanged), either field's range off by one at either end, the two fields swapped, the tag compared through a wrong
+// mask or not at all (0x4633), and a size rule that judges only the 30-byte message.
+static void ReadyFighterMarkers() {
+  for (uint32_t frames = 2; frames <= 8; ++frames) {
+    for (uint32_t wish = 1; wish <= 10; ++wish) {
+      const uint32_t marker = 0x46320000u | (wish << 8) | frames;
+      CHECK(ReadyTaken(marker) == kCases);
+      CHECK(ReadyTaken(marker, 26) == kCases);
+      CHECK(ReadyTaken(marker, 40) == kCases);
+    }
+  }
+  CHECK(ReadyTaken(0x46320000u) == 0);  // wish 0, frames 0
+  CHECK(ReadyTaken(0x46320002u) == 0);  // wish 0
+  CHECK(ReadyTaken(0x46320100u) == 0);  // frames 0
+  CHECK(ReadyTaken(0x46320101u) == 0);  // frames 1
+  CHECK(ReadyTaken(0x46320109u) == 0);  // frames 9
+  CHECK(ReadyTaken(0x46320B02u) == 0);  // wish 11
+  CHECK(ReadyTaken(0x46330102u) == 0);  // another tag, both fields legal
+  CHECK(ReadyTaken(0x46320109u, 40) == 0);
+}
+
 // Excludes: the subtype unchecked, a subtype other than 1 judged, the word read where there is none (the runner traps),
 // and the two off-by-ones at 26 bytes.
 static void ReadyOtherSubtypesPass() {
@@ -3110,6 +3133,7 @@ int main() {
   StartSizes();
   OtherControlsUnchanged();
   ReadyWordsLegal();
+  ReadyFighterMarkers();  // delay rule Task 1
   ReadyOtherSubtypesPass();
   RecvGuardedRefusesIllegalStart();
   // Task 8a

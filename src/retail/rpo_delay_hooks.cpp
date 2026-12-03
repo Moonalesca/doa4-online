@@ -6,7 +6,8 @@
 // plan, numbered as in rpo_delay.h; <file>:<line> are lines of generated/default/dead_or_alive_4_recomp.<file>.cpp):
 //
 // - sub_82430730, the ready message's send (facts 1, 2, 4, 5). Fact 1: it reads this copy's wish netmatch+14616 (lwz)
-//   and the message carries the whole 32-bit word, so a marker MARK(N) = kMarkTag | N reaches the lead intact. Fact 2:
+//   and the message carries the whole 32-bit word, so a marker (the room host's MARK(N) = kMarkTag | N, or a fighter's
+//   FighterMark of N and the wish it replaced, the delay rule) reaches the lead intact. Fact 2:
 //   the ready loop calls it before the loop and once per frame in it, and each re-send re-reads +14616, so the marker
 //   must be in place at the entry of EVERY call (V2), not once. Fact 4: +14616 carries over into the next match (the
 //   match-end clearers do not zero it), so after each call the hook puts the game's value back with RestoreAfter (which
@@ -14,27 +15,33 @@
 // - sub_824302F8, the match start (facts 3, 4, 5). Fact 3: with r4 == 0 it is the lead's max over its own wish and
 //   (netmatch+4) - 1 words from +14584 (unsigned, no clamp) into +14612, skipped when the mode bit 0x830C1B70 &
 //   0x80000001 is set; with r4 != 0 it is the joiner's start-message handler, which sets +14612 from the message. The
-//   max runs once per match, after the ready loop. V3: the hook acts only when r4 == 0 and the mode bit is clear
-//   (ModeBitLine otherwise); PlanLead picks N; the hook writes N into its own wish and those words, so the game's own
-//   max stores N, and restores its own wish after the call (fact 4). The words keep N until the game's match-end
-//   clearers zero them; their only later reader is the lead's zero test (fact 5). V4: right after the call returns, on
+//   max runs after the ready loop, once per start: three times per match (character select, stage select, fight), the
+//   last run's number being the match's; a setting or ping change takes effect at the next run. V3: the hook acts only
+//   when r4 == 0 and the mode bit is clear (ModeBitLine otherwise); it works out A (AutoPick below: RoomAutoDelay of
+//   its largest ping to the other participants, none when one is missing), PlanLead picks N, and the hook writes N
+//   into its own wish and those words, so the game's own max stores N; for kGame (A unknown, a fighter marker in
+//   reach of the max) it writes each marker's decoded wish instead. It restores its own wish after the call
+//   (fact 4). The words keep what was written until the game clears them (between the starts, and at the match end);
+//   their only later reader is the lead's zero test (fact 5). V4: right after the call returns, on
 //   both paths, the hook reads +14612 for the log and the menu's "Last match" row (NoteMatchDelay), and logs an ALERT
 //   when it is outside the game's 1-10 (V10: a ready message landing between our writes and the max's read).
 // - sub_824308A0, the ready message's receive (fact 1; V10): log only, one line per ready phase with its host thread,
 //   so pair (a) can show it runs on the ready loop's thread (fact 3a). It never writes.
 //
 // Never 0: a wish of 0 is never written, except when RestoreAfter puts back the value the game itself held; N is 2-8
-// (ManualFrames clamps). Never +14612 / +14604: the game's max and its start message write the match delay; these hooks
-// only read +14612.
+// (ManualFrames clamps, RoomAutoDelay is 2-8), a decoded wish 1-10, and a fighter on a wish of 0 sends nothing. Never
+// +14612 / +14604: the game's max and its start message write the match delay; these hooks only read +14612.
 //
-// The build gate (design item 6b): a copy of another build that does not know the marker would see MARK(N) as a huge
-// wish (its max is unsigned, no clamp: fact 3) and play at that delay. The room search hides rooms of other builds, so
-// two copies in one DOA ONLINE room run the same build.
+// The build gate (design item 6b): a copy of another build that does not know the markers would see MARK(N) or a
+// FighterMark as a huge wish (its max is unsigned, no clamp: fact 3) and play at that delay, and a match-wait build
+// without the delay rule drops a FighterMark at its guard (rpo_match.h LegalReady), so the match never starts. The room
+// search hides rooms of other builds, so two copies in one DOA ONLINE room run the same build.
 //
 // Logs: "[doa4][F1] ..." lines through REXLOG_INFO into game.log (V8), each ending " thread=<id>" (the C++ runtime's
 // thread id, the OS id on Windows), at most 64 per process (a 3-match pair writes about 12); ALERT lines are outside
 // that cap. Threads: guest threads; the flags and counters are atomics.
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <optional>
@@ -42,6 +49,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <rex/cvar.h>
 #include <rex/hook.h>
@@ -49,10 +57,13 @@
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
 
+#include "../net/np_rules.h"  // RoomAutoDelay (the delay rule's A)
 #include "rp_hash.h"
 #include "rp_net.h"
+#include "rpo_addr.h"   // NumberOfXuid
 #include "rpo_delay.h"
 #include "rpo_live.h"
+#include "rpo_match.h"  // kNmIds, kNmMaxIds: the netmatch ids
 
 extern "C" {
 REX_EXTERN(__imp__sub_82430730);  // the ready message's send (recomp.11.cpp:20899), r3 = its object
@@ -107,6 +118,31 @@ bool RoomHostIsMe(uint8_t* base) {
   return id == doa4::rpo::live::Xuid();
 }
 
+// A, the Auto pick of the delay rule (rulings DR-T1e, DR-T1l): RoomAutoDelay of delay::LargestPing over the four
+// netmatch id slots (ids[i] at +24 + 8*i; ids[0] is the lead, this copy: recon R1), which bounds them by the participant
+// count and gives no value for an id of 0 (the reset zeroes the ids but not the count), an id that is no player's xuid,
+// or a player with no ping in RoomPings (none until 3 answers, and again for about 3 s after a path change). RoomPings
+// is fetched lazily on ping_of's first call, so at most once per call and not at all when the ids give no A; it takes
+// the rooms mutex, then the seam's, then the carrier's, each released before the next, and nothing on the lead path
+// holds one of them (recon R5).
+std::optional<int> AutoPick(uint8_t* base, uint32_t participants) {
+  uint64_t ids[doa4::rpo::match::kNmMaxIds] = {};
+  for (uint32_t i = 0; i < doa4::rpo::match::kNmMaxIds; ++i)
+    ids[i] = rex::memory::load_and_swap<uint64_t>(base + kNetmatch + doa4::rpo::match::kNmIds + 8 * i);
+  std::optional<std::vector<doa4::rpo::live::RoomPing>> pings;
+  const auto ping_of = [&pings](uint32_t number) -> std::optional<uint32_t> {
+    if (!pings) pings = doa4::rpo::live::RoomPings();
+    const auto it = std::find_if(pings->begin(), pings->end(),
+                                 [number](const doa4::rpo::live::RoomPing& p) { return p.number == number; });
+    if (it == pings->end()) return std::nullopt;
+    return it->ms;
+  };
+  const std::optional<uint32_t> largest =
+      delay::LargestPing(participants, std::span<const uint64_t>(ids), doa4::rpo::NumberOfXuid, ping_of);
+  if (!largest) return std::nullopt;
+  return doa4::np::rules::RoomAutoDelay(static_cast<int>(*largest));  // ms is at most live::kMaxPingMs (65535)
+}
+
 // A new ready phase starts after each sub_824302F8 return.
 void EndReadyPhase() {
   g_ready_logged.store(false, std::memory_order_relaxed);
@@ -114,7 +150,8 @@ void EndReadyPhase() {
 }
 }  // namespace
 
-// The ready message's send (V2): the room host on Manual puts MARK(N) in its wish for the call, then restores it.
+// The ready message's send (V2): a copy on Manual puts its marker in its wish for the call (the room host MARK(N), a
+// fighter FighterMark(N, the game's wish); a wish of 0 is left alone), then restores it.
 REX_HOOK_RAW(sub_82430730) {
   if (!doa4::rpo::live::Online()) {
     __imp__sub_82430730(ctx, base);
@@ -123,7 +160,7 @@ REX_HOOK_RAW(sub_82430730) {
   const std::optional<int> manual = Manual();
   const bool host = RoomHostIsMe(base);
   const uint32_t saved = Load(base, kNetmatch + delay::kWishAt);
-  const std::optional<uint32_t> sent = delay::ReadyWish(true, host, manual);
+  const std::optional<uint32_t> sent = delay::ReadyWish(true, host, manual, saved);
   if (sent) Store(base, kNetmatch + delay::kWishAt, *sent);
   const int key = (host ? 16 : 0) + manual.value_or(0);
   const bool first = !g_ready_logged.exchange(true, std::memory_order_relaxed);
@@ -151,25 +188,44 @@ REX_HOOK_RAW(sub_824302F8) {
     return;
   }
   if (lead) {
-    const std::optional<int> manual = Manual();
-    const bool host = RoomHostIsMe(base);
-    const uint32_t own = Load(base, kNetmatch + delay::kWishAt);
-    const uint32_t n = delay::WordCount(Load(base, kNetmatch + delay::kCountAt));
+    const uint32_t participants = Load(base, kNetmatch + delay::kCountAt);
+    // A first (ruling DR-T1m), then F1's order: manual, host, own, then the words. RoomPings' locks and Manual()'s
+    // cvar registry lock are taken before own is read, so from that read to the writes below only loads and PlanLead
+    // run: F1's window (a ready message landing in it is V10's case).
+    const std::optional<int> auto_pick = AutoPick(base, participants);
+    const uint32_t n = delay::WordCount(participants);
+    delay::LeadIn in;
+    in.online = true;
+    in.manual = Manual();
+    in.room_host_me = RoomHostIsMe(base);
+    in.own = Load(base, kNetmatch + delay::kWishAt);
     uint32_t words[delay::kMaxWords] = {};
     for (uint32_t i = 0; i < n; ++i) words[i] = Load(base, kNetmatch + delay::kWordsAt + 4 * i);
-    const std::span<const uint32_t> seen(words, n);
-    const delay::LeadPlan plan = delay::PlanLead(true, host, manual, own, seen);
-    uint32_t written = 0;
+    in.words = std::span<const uint32_t>(words, n);
+    in.auto_pick = auto_pick;
+    const delay::LeadPlan plan = delay::PlanLead(in);
+    // What this hook puts in its own wish: N, or for kGame the decoded wish (equal to `own` when own holds no fighter
+    // marker: then nothing is written and nothing restored).
+    uint32_t written = in.own;
     if (plan.frames) {
       written = uint32_t(*plan.frames);
       Store(base, kNetmatch + delay::kWishAt, written);
       for (uint32_t i = 0; i < n; ++i) Store(base, kNetmatch + delay::kWordsAt + 4 * i, written);
+    } else if (plan.source == delay::Source::kGame) {
+      // A unknown and a fighter marker within the max's reach: the game's own max over the wishes the markers
+      // replaced (DV3); a fighter marker never reaches the unsigned max.
+      written = delay::DecodeWord(in.own);
+      if (written != in.own) Store(base, kNetmatch + delay::kWishAt, written);
+      for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t decoded = delay::DecodeWord(words[i]);
+        if (decoded != words[i]) Store(base, kNetmatch + delay::kWordsAt + 4 * i, decoded);
+      }
     }
-    Log(delay::LeadLine(host, manual, own, seen, plan));
+    Log(delay::LeadLine(in, plan));
     __imp__sub_824302F8(ctx, base);
-    if (plan.frames) {
+    if (written != in.own) {
       const uint32_t now = Load(base, kNetmatch + delay::kWishAt);
-      Store(base, kNetmatch + delay::kWishAt, delay::RestoreAfter(own, written, now));
+      Store(base, kNetmatch + delay::kWishAt, delay::RestoreAfter(in.own, written, now));
     }
   } else {
     __imp__sub_824302F8(ctx, base);

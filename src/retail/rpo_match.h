@@ -35,8 +35,8 @@
 // :18746-18863) stores the start's copy count c and delay d unchecked: c >= 5 writes past the 112-byte slot, d >= 33
 // past the 32 bytes at +14548. The ready word (dispatch
 // :48404-48419, sub_824308A0 :21102-21217) reaches the lead's max without a bound on Auto with no marked word; our lead
-// hook bounds it only on Manual or a marker. The other controls (0xFFFFFFFE, 0xFFFFFFFD, 0xFFFFFFFC, the resend
-// request) pass unchanged.
+// hook bounds it only when it writes a number (a Manual, a marker, or, under the delay rule, a known A). The other
+// controls (0xFFFFFFFE, 0xFFFFFFFD, 0xFFFFFFFC, the resend request) pass unchanged.
 //
 // Task 8b: the rules of the lead's repeated end notice (control -3), and of the test switch that loses end
 // acknowledgements (control -4); both at the end of this file.
@@ -417,8 +417,10 @@ inline constexpr uint32_t kReadyWishMax = 10;
 bool LegalStart(std::span<const uint8_t> d);
 
 // Precondition: a type-8 datagram (byte +2 == 8). With 26 bytes or more and byte +21 == 1 (the ready message): true iff
-// the BE u32 word at +22 is 0..kReadyWishMax, or a marker (the high half is delay::kMarkTag's, the low half
-// delay::kMarkLowest..delay::kMaxFrames, 1..8; delay::Unmark reads the same range). Any other type-8: true.
+// the BE u32 word at +22 is 0..kReadyWishMax, an F1 marker (the high half is delay::kMarkTag's, the low half
+// delay::kMarkLowest..delay::kMaxFrames, 1..8; delay::Unmark reads the same range), or a legal fighter marker of the
+// delay rule (delay::UnmarkFighter, constexpr: the high half delay::kFighterTag's, the wish 1..10 in bits 8-15, the
+// frames 2..8 in bits 0-7). Any other type-8: true.
 bool LegalReady(std::span<const uint8_t> d);
 
 // Takes datagrams from `next` until one may be handed to the game. `next` false: false (then *d and *from mean
