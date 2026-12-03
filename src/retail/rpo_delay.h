@@ -179,9 +179,10 @@ LeadPlan PlanLead(const LeadIn& in);
 // The value to put back after a hooked call: saved when the word still holds what the hook wrote; else the newer value.
 uint32_t RestoreAfter(uint32_t saved, uint32_t written, uint32_t now);
 
-// Menu texts (the Esc menu's Online tab). kNoteWatch is no longer true under the delay rule (DV7); its new text is the
-// delay-rule plan's Task 2.
-inline constexpr const char* kNoteWatch = "In DOA ONLINE rooms of 3 or more, a match the host only watches uses Auto.";
+// Menu texts (the Esc menu's Online tab). kNoteWatch: the delay rule for a match the room host watches (DV7).
+inline constexpr const char* kNoteWatch =
+    "In Retail DOA Online rooms of 3 or more players, a match the host watches is set to Auto unless both fighters "
+    "have set a lower Manual delay.";
 // "Last match: delay N frames" ("frame" for 1).
 std::string LastMatchText(uint32_t frames);
 

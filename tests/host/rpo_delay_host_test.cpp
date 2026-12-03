@@ -553,7 +553,8 @@ static void RestoreAfterKeepsNewerValue() {
 
 static void Texts() {
   CHECK(std::string_view(dl::kNoteWatch) ==
-        "In DOA ONLINE rooms of 3 or more, a match the host only watches uses Auto.");
+        "In Retail DOA Online rooms of 3 or more players, a match the host watches is set to Auto unless both fighters "
+        "have set a lower Manual delay.");
   CHECK(dl::LastMatchText(4) == "Last match: delay 4 frames");
   CHECK(dl::LastMatchText(1) == "Last match: delay 1 frame");
   CHECK(dl::LastMatchText(10) == "Last match: delay 10 frames");
