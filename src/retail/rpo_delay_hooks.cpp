@@ -189,17 +189,18 @@ REX_HOOK_RAW(sub_824302F8) {
   }
   if (lead) {
     const uint32_t participants = Load(base, kNetmatch + delay::kCountAt);
-    // A first (ruling DR-T1m): RoomPings' locks and copies sit before own and the words are read, so the window from
-    // those reads to the writes below is F1's again (a ready message landing in it is V10's case).
+    // A first (ruling DR-T1m), then F1's order: manual, host, own, then the words. RoomPings' locks and Manual()'s
+    // cvar registry lock are taken before own is read, so from that read to the writes below only loads and PlanLead
+    // run: F1's window (a ready message landing in it is V10's case).
     const std::optional<int> auto_pick = AutoPick(base, participants);
     const uint32_t n = delay::WordCount(participants);
-    uint32_t words[delay::kMaxWords] = {};
-    for (uint32_t i = 0; i < n; ++i) words[i] = Load(base, kNetmatch + delay::kWordsAt + 4 * i);
     delay::LeadIn in;
     in.online = true;
-    in.room_host_me = RoomHostIsMe(base);
     in.manual = Manual();
+    in.room_host_me = RoomHostIsMe(base);
     in.own = Load(base, kNetmatch + delay::kWishAt);
+    uint32_t words[delay::kMaxWords] = {};
+    for (uint32_t i = 0; i < n; ++i) words[i] = Load(base, kNetmatch + delay::kWordsAt + 4 * i);
     in.words = std::span<const uint32_t>(words, n);
     in.auto_pick = auto_pick;
     const delay::LeadPlan plan = delay::PlanLead(in);
@@ -212,7 +213,7 @@ REX_HOOK_RAW(sub_824302F8) {
       for (uint32_t i = 0; i < n; ++i) Store(base, kNetmatch + delay::kWordsAt + 4 * i, written);
     } else if (plan.source == delay::Source::kGame) {
       // A unknown and a fighter marker within the max's reach: the game's own max over the wishes the markers
-      // replaced (DV3); a marker never reaches the unsigned max.
+      // replaced (DV3); a fighter marker never reaches the unsigned max.
       written = delay::DecodeWord(in.own);
       if (written != in.own) Store(base, kNetmatch + delay::kWishAt, written);
       for (uint32_t i = 0; i < n; ++i) {
