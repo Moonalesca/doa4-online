@@ -358,7 +358,8 @@ The top of the Game tab:
   host; for a VPN, turn the VPN off for the game.
 - **Strict router?:** if the other player cannot connect, type the code their game shows and press
   **Reach out**.
-- **Show ping and input delay over the game (F9).**
+- **Show ping and input delay during matches (F9)** (on unless you turn it off): a small box at the top
+  of the screen while you fight online.
 - **Check for Updates** downloads the newest release, and **Open session logs** opens the folder of
   online session logs. **About** shows which version you run.
 - **Tell me about new versions at start-up** (on unless you turn it off): when a newer release is out,

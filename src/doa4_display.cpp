@@ -105,6 +105,21 @@ NoticeLayout NoticeLayoutFor(float display_h, float font_px, float pad_x, float 
   return l;
 }
 
+MatchBoxLayout MatchBoxLayoutFor(float display_w, float display_h, float font_px, bool letterbox) {
+  // the game's picture: 16:9 fitted and centred (letterbox or pillarbox), or the whole display
+  float pic_w = display_w, pic_h = display_h;
+  if (letterbox) {
+    pic_w = std::min(display_w, display_h * 16.0f / 9.0f);
+    pic_h = pic_w * 9.0f / 16.0f;
+  }
+  const float x0 = (display_w - pic_w) / 2, y0 = (display_h - pic_h) / 2;
+  MatchBoxLayout l;
+  l.center_x = x0 + pic_w / 2;
+  l.center_y = y0 + pic_h * kMatchBoxCenter;
+  l.font_scale = font_px > 0 ? std::max(1.0f, pic_h * kMatchBoxText / font_px) : 1.0f;
+  return l;
+}
+
 float RowWidth(const std::vector<float>& items, float spacing) {
   float w = 0;
   for (size_t i = 0; i < items.size(); ++i) w += items[i] + (i ? spacing : 0);

@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <deque>
 #include <functional>
+#include <initializer_list>
 #include <optional>
 #include <span>
 #include <string>
@@ -2981,7 +2982,129 @@ static void EndLineTexts() {
   CHECK(mt::EndGaveUpLine() == "match-end resend gave up after 75");
 }
 
+// ---- Match-box plan Task 1: the match box's delay and fighters ----
+//
+// BoxView builds a view by hand (ids in table order, the rest 0, as ReadNetmatch leaves them) so each row sets only
+// what it tests. Every BoxMatchOf value row compares the whole BoxMatch with ==, so a slot past others_count that is
+// not 0 shows. The ids are distinct 64-bit values with distinct high and low halves (a truncation to 32 bits shows).
+// BoxPing's ping_of is a table lookup; an id outside the table has no ping, and every call is recorded.
+
+static mt::NetmatchView BoxView(uint32_t state, uint32_t members, std::initializer_list<uint64_t> ids,
+                                uint32_t delay) {
+  mt::NetmatchView v;
+  v.state = state;
+  v.members = members;
+  uint32_t i = 0;
+  for (uint64_t id : ids) v.ids[i++] = id;
+  v.delay = delay;
+  return v;
+}
+
+static mt::BoxMatch Box(uint32_t delay, std::initializer_list<uint64_t> others) {
+  mt::BoxMatch b;
+  b.delay = delay;
+  for (uint64_t id : others) b.others[b.others_count++] = id;
+  return b;
+}
+
+struct PingTable {
+  std::vector<std::pair<uint64_t, std::optional<uint32_t>>> rows;
+  std::vector<uint64_t> asked;
+  std::optional<uint32_t> operator()(uint64_t id) {
+    asked.push_back(id);
+    for (const auto& r : rows) {
+      if (r.first == id) return r.second;
+    }
+    return std::nullopt;
+  }
+};
+
+static std::optional<uint32_t> PingOf(const mt::BoxMatch& m, PingTable& t) {
+  return mt::BoxPing(m, [&t](uint64_t id) { return t(id); });
+}
+
+static void TestMatchBox() {
+  constexpr uint64_t kMe = 0x1E1E1E1E00000001ull;
+  constexpr uint64_t kA = 0xA1A2A3A4A5A6A7A8ull;
+  constexpr uint64_t kB = 0xB1B2B3B4B5B6B7B8ull;
+  constexpr uint64_t kC = 0xC1C2C3C4C5C6C7C8ull;
+  constexpr uint64_t kD = 0xD1D2D3D4D5D6D7D8ull;
+
+  // PublishedBox (called first in main: nothing published before this)
+  CHECK(!mt::PublishedBox().has_value());  // none before any publish
+  mt::PublishBox(Box(4, {kA}));
+  CHECK(mt::PublishedBox() == Box(4, {kA}));  // the value after PublishBox
+  mt::PublishBox(Box(7, {kA, kB, kC}));
+  CHECK(mt::PublishedBox() == Box(7, {kA, kB, kC}));  // the newest value replaces the one before
+  mt::PublishBox(std::nullopt);
+  CHECK(!mt::PublishedBox().has_value());  // none after PublishBox(nullopt)
+
+  // BoxMatchOf: values
+  CHECK(mt::BoxMatchOf(BoxView(3, 2, {kA, kMe}, 4), kMe) == Box(4, {kA}));            // the base row
+  CHECK(mt::BoxMatchOf(BoxView(3, 2, {kMe, kB}, 4), kMe) == Box(4, {kB}));            // local id first
+  CHECK(mt::BoxMatchOf(BoxView(3, 4, {kA, kMe, kB, kC}, 4), kMe) == Box(4, {kA, kB, kC}));  // members 4
+  CHECK(mt::BoxMatchOf(BoxView(3, 4, {kA, kB, kC, kMe}, 4), kMe) == Box(4, {kA, kB, kC}));  // local id in the last slot
+  CHECK(mt::BoxMatchOf(BoxView(3, 3, {kA, kB, kMe}, 4), kMe) == Box(4, {kA, kB}));          // members 3
+  CHECK(mt::BoxMatchOf(BoxView(3, 5, {kA, kMe, kB, kC}, 4), kMe) == Box(4, {kA, kB, kC}));  // members 5: clamped to 4
+  CHECK(mt::BoxMatchOf(BoxView(3, 9, {kA, kMe, kB, kC}, 4), kMe) == Box(4, {kA, kB, kC}));  // members 9: clamped to 4
+  CHECK(mt::BoxMatchOf(BoxView(3, 2, {kA, kMe, kC, kD}, 4), kMe) == Box(4, {kA}));  // ids past members are not read
+  CHECK(mt::BoxMatchOf(BoxView(3, 2, {0, kMe}, 4), kMe) == Box(4, {0}));            // an other id of 0 is kept
+  CHECK(mt::BoxMatchOf(BoxView(3, 2, {kA, kMe}, 1), kMe) == Box(1, {kA}));          // delay 1: the lowest that passes
+  CHECK(mt::BoxMatchOf(BoxView(3, 2, {kA, kMe}, 10), kMe) == Box(10, {kA}));        // delay 10: the highest that passes
+
+  // BoxMatchOf: none
+  CHECK(!mt::BoxMatchOf(BoxView(2, 2, {kA, kMe}, 4), kMe).has_value());  // state 2
+  CHECK(!mt::BoxMatchOf(BoxView(0, 2, {kA, kMe}, 4), kMe).has_value());  // state 0
+  CHECK(!mt::BoxMatchOf(BoxView(4, 2, {kA, kMe}, 4), kMe).has_value());  // state 4
+  CHECK(!mt::BoxMatchOf(BoxView(3, 2, {kA, kB}, 4), kMe).has_value());   // the local id is not a member (a watcher)
+  CHECK(!mt::BoxMatchOf(BoxView(3, 2, {kA, kMe}, 4), 0).has_value());    // local id 0
+  CHECK(!mt::BoxMatchOf(BoxView(3, 2, {0, kB}, 4), 0).has_value());      // local id 0 beside a slot holding 0
+  CHECK(!mt::BoxMatchOf(BoxView(3, 1, {kMe}, 4), kMe).has_value());      // members 1
+  CHECK(!mt::BoxMatchOf(BoxView(3, 2, {kA, kMe}, 0), kMe).has_value());  // delay 0
+  CHECK(!mt::BoxMatchOf(BoxView(3, 2, {kA, kMe}, 11), kMe).has_value()); // delay 11
+
+  // BoxPing
+  {
+    PingTable t{{{kA, 42u}}, {}};
+    CHECK(PingOf(Box(4, {kA}), t) == std::optional<uint32_t>(42));  // one other
+  }
+  {
+    PingTable t{{{kA, 10u}, {kB, 90u}, {kC, 50u}}, {}};
+    CHECK(PingOf(Box(4, {kA, kB, kC}), t) == std::optional<uint32_t>(90));  // the largest in the middle
+    CHECK((t.asked == std::vector<uint64_t>{kA, kB, kC}));                  // ping_of is called with the ids, in order
+  }
+  {
+    PingTable t{{{kA, 90u}, {kB, 10u}, {kC, 50u}}, {}};
+    CHECK(PingOf(Box(4, {kA, kB, kC}), t) == std::optional<uint32_t>(90));  // the largest first
+  }
+  {
+    PingTable t{{{kA, 10u}, {kB, 50u}, {kC, 90u}}, {}};
+    CHECK(PingOf(Box(4, {kA, kB, kC}), t) == std::optional<uint32_t>(90));  // the largest last
+  }
+  {
+    PingTable t{{{kA, 10u}, {kB, std::nullopt}}, {}};
+    CHECK(!PingOf(Box(4, {kA, kB}), t).has_value());  // the missing one last
+  }
+  {
+    PingTable t{{{kA, std::nullopt}, {kB, 10u}}, {}};
+    CHECK(!PingOf(Box(4, {kA, kB}), t).has_value());  // the missing one first
+  }
+  {
+    PingTable t{{{kA, 0u}}, {}};
+    CHECK(PingOf(Box(4, {kA}), t) == std::optional<uint32_t>(0));  // a ping of 0 is a ping
+  }
+  {
+    PingTable t{{{0, std::nullopt}}, {}};
+    CHECK(!PingOf(Box(4, {0}), t).has_value());  // other id 0 with no ping
+  }
+  {
+    PingTable t{{{kA, 42u}}, {}};
+    CHECK(!PingOf(Box(4, {}), t).has_value());  // others_count 0: none (ruling MB-T1b)
+  }
+}
+
 int main() {
+  TestMatchBox();  // first: PublishedBox's "none before any publish" needs no publish before it (match-box Task 1)
   AcceptsCounts1To4();
   RefusesCount5();
   ParseInputRefusesLengthNotOfCountForm();

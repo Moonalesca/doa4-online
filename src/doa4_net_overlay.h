@@ -1,5 +1,6 @@
-// The online banner ("Waiting for the other player...", the end reasons) and the F9 ping / input-delay box
-// (netplay phase 1, Task 14), the F7 FPS line, and the start-up update notice on the title (update G7, Task 15). An
+// The online banner ("Waiting for the other player...", the end reasons; netplay phase 1, Task 14), the match box (the
+// ping and input delay during an online match, at the top of the picture; match-box plan Task 2, in the place of the
+// old F9 box), the F7 FPS line (top right), and the start-up update notice on the title (update G7, Task 15). An
 // ImGuiDialog that exists only while one of them is shown: while any ImGui dialog exists the presenter paints from the
 // UI thread (doa4_photo_notice.h), so offline play never pays for it.
 // The overlay is display-only (WantsContinuousPaint false, issue #4): the guest output's frames repaint it, so the host

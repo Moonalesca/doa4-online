@@ -100,8 +100,7 @@ REXCVAR_DEFINE_STRING(netplay_last_join, "", "DOA4",
 // text other than lanes or serial counts as lanes and is logged. No menu entry.
 REXCVAR_DEFINE_STRING(netplay_worker_order, "lanes", "DOA4",
                       "Online play (host): job worker order of a session, lanes or serial");
-REXCVAR_DEFINE_BOOL(netplay_show_stats, false, "DOA4",
-                    "Online play: show the connection stats line");
+REXCVAR_DEFINE_BOOL(netplay_match_box, true, "DOA4", "Online play: show ping and input delay during matches");
 REXCVAR_DEFINE_BOOL(netplay_upnp, true, "DOA4",
                     "Online play: open the port on the router (UPnP, then PCP / NAT-PMP) when hosting");
 // DOA ONLINE room matches (match-wait plan Task 5; rpo_match_hooks.cpp reads them every frame and clamps them again).

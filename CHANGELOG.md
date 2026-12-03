@@ -61,6 +61,11 @@
   At full speed nothing changes. Each player chooses for their own PC: Esc menu > Game, under Volume, **Slow the
   sound with the game (online)** (on by default).
 - Message boxes (save device, sign in, yes/no) answer to the player's pad, Enter and Esc; the mouse still works.
+- **Ping and input delay during online matches.** While you fight online (a DOA ONLINE room match or a session with
+  a code), a small box at the top of the screen, above "VERSUS", shows your ping to the other fighter and the match's
+  input delay, for example "Ping 42 ms   Delay 3 frames". It is on by default; F9 or the Online tab's **Show ping and
+  input delay during matches** checkbox turns it off. A game that only watches a match shows nothing. It replaces
+  the old F9 box in the top right corner.
 
 ### Fixed
 - **The Esc menu stays inside the game window.** A long message on the Online tab made the menu wider than the game

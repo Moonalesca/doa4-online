@@ -1,6 +1,6 @@
 // The Online tab of the Esc menu (netplay phase 1, Task 14): draws what doa4_online_view decides and calls the app's
 // lobby callbacks. Ported in layout from DOA2U doa2u_ui.cpp 893-1014: status, event, your code + Copy, join field +
-// Join + Host + Last code, reach out, Start / Leave / Disconnect, input delay, the F9 box, version and build id, "Open
+// Join + Host + Last code, reach out, Start / Leave / Disconnect, input delay, the match box (F9), version and build id, "Open
 // session logs". No decision lives here that the view could make (the view is host-tested).
 
 #pragma once
@@ -26,7 +26,7 @@ struct OnlineHost {
   std::function<void()> start_session;
   std::function<void()> leave_session;
   std::function<void(bool automatic, int frames)> set_delay;
-  std::function<void()> shown_changed;                       // the F9 setting changed (the overlay follows it)
+  std::function<void()> shown_changed;                       // the match box or FPS setting changed (the overlay follows it)
   std::function<void()> check_updates;                       // Check for Updates (plan 1b Task 4): the app starts it
 };
 

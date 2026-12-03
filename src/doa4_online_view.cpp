@@ -48,15 +48,41 @@ std::string DelayText(int frames) {
   return buf;
 }
 
-bool Connected(State s) {
-  return s == State::kConnected || s == State::kStarting || s == State::kRestarting || s == State::kInSession;
-}
-
 }  // namespace
 
-std::vector<std::string> StatsLines(bool connected, float ping_ms, int delay_frames) {
-  if (!connected) return {};
-  return {"Ping " + PingText(ping_ms), "Delay " + DelayText(delay_frames)};
+std::optional<uint32_t> SessionPing(float ping_ms) {
+  if (!std::isfinite(ping_ms) || ping_ms <= 0) return std::nullopt;  // no measurement yet
+  return uint32_t(std::lround(ping_ms));
+}
+
+MatchBox DescribeMatchBox(const MatchBoxIn& in) {
+  MatchBox box;
+  box.overlay = in.on && (in.in_session || in.room_match) && in.fight_state >= 1 && in.fight_state <= 5;
+  if (!box.overlay || (in.fight_state != 2 && in.fight_state != 3) || in.delay < 1) return box;
+  const std::string delay = "Delay " + std::to_string(in.delay) + (in.delay == 1 ? " frame" : " frames");
+  box.text = in.ping_ms ? "Ping " + std::to_string(*in.ping_ms) + " ms   " + delay : delay;
+  return box;
+}
+
+std::string MatchBoxDrawn(const std::string& text, bool banner_up, bool timed_up) {
+  return banner_up || timed_up ? std::string() : text;
+}
+
+std::string MatchBoxLogLine(const MatchBoxIn& in, const MatchBox& box, MatchBoxLog* last) {
+  // Amendment A1: delay and ping are compared only while the text is shown; a hidden box keeps delay 0, no ping.
+  MatchBoxLog now;
+  now.shown = !box.text.empty();
+  if (now.shown) {
+    now.has_ping = in.ping_ms.has_value();
+    now.delay = in.delay;
+  }
+  const bool changed = now.shown ? (!last->shown || last->delay != now.delay || last->has_ping != now.has_ping)
+                                 : last->shown;
+  *last = now;
+  if (!changed) return {};
+  if (!now.shown) return "[doa4][NET] match box: hidden";
+  return "[doa4][NET] match box: shown delay=" + std::to_string(now.delay) +
+         " ping=" + (in.ping_ms ? std::to_string(*in.ping_ms) : std::string("none"));
 }
 
 View Describe(const In& in) {
@@ -182,11 +208,6 @@ View Describe(const In& in) {
 
   v.event_line = !st.event.empty() ? st.event : (st.session_refused ? kSessionRefusedText : "");
   if (open) v.diagnostics_line = "Dropped packets: " + std::to_string(st.dropped);
-
-  if (in.show_stats) {
-    const bool connected = session || Connected(state);
-    v.stats_lines = StatsLines(connected, session ? in.ping_ms : st.ping_ms, session ? in.delay : st.delay);
-  }
 
   if (np::rules::IsDevBuild(in.release)) {
     v.version_line = in.release + ", self-built - only the same build can join";

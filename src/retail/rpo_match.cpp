@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <mutex>
 
 #include "rpo_delay.h"  // constexprs only: nothing here links rpo_delay.cpp
 
@@ -573,5 +574,50 @@ std::string EndLeftLine(uint32_t sent) {
 }
 
 std::string EndGaveUpLine() { return "match-end resend gave up after " + std::to_string(kEndResendMax); }
+
+// ---- Match-box plan Task 1 ----
+
+std::optional<BoxMatch> BoxMatchOf(const NetmatchView& v, uint64_t local_id) {
+  if (v.state != 3) return std::nullopt;
+  const LocalMember me = FindLocal(v, local_id);
+  if (!me.is_member) return std::nullopt;
+  const uint32_t n = IdsRead(v.members);
+  if (n < 2) return std::nullopt;
+  if (v.delay < 1 || v.delay > 10) return std::nullopt;
+  BoxMatch m;
+  m.delay = v.delay;
+  for (uint32_t i = 0; i < n; ++i) {
+    if (i != me.index) m.others[m.others_count++] = v.ids[i];
+  }
+  return m;
+}
+
+namespace {
+std::mutex g_box_mu;
+std::optional<BoxMatch> g_box;  // guarded by g_box_mu
+}  // namespace
+
+void PublishBox(const std::optional<BoxMatch>& m) {
+  std::lock_guard<std::mutex> l(g_box_mu);
+  g_box = m;
+}
+
+std::optional<BoxMatch> PublishedBox() {
+  std::lock_guard<std::mutex> l(g_box_mu);
+  return g_box;
+}
+
+std::optional<uint32_t> BoxPing(const BoxMatch& m,
+                                const std::function<std::optional<uint32_t>(uint64_t id)>& ping_of) {
+  if (m.others_count == 0) return std::nullopt;  // ruling MB-T1b
+  const uint32_t n = std::min<uint32_t>(m.others_count, kNmMaxIds);
+  uint32_t worst = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    const std::optional<uint32_t> p = ping_of(m.others[i]);
+    if (!p) return std::nullopt;
+    worst = std::max(worst, *p);
+  }
+  return worst;
+}
 
 }  // namespace doa4::rpo::match

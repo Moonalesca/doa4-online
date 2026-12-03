@@ -28,9 +28,10 @@ constexpr ImVec4 kDoneColor(0.45f, 0.9f, 0.5f, 1.0f);
 // Texts drawn without wrapping, named so WidestRow measures what Draw draws.
 constexpr const char* kNotAvailable = "Online play is not available in this build.";
 constexpr float kCodeFieldWidth = 220.0f;  // the join and reach-out code fields and the delay slider
-// The stats box, with the net stats hotkey's current key (Hotkeys K4: no bracket when it is (none)).
+// The match box's checkbox (match-box plan Task 2), with the net stats hotkey's current key, F9 by default (Hotkeys K4:
+// no bracket when it is (none)).
 std::string StatsLabel() {
-  return hotkeys::WithKey("Show ping and input delay over the game",
+  return hotkeys::WithKey("Show ping and input delay during matches",
                           rex::cvar::Query<std::string>(hotkeys::kHotkeys[hotkeys::kNetStats].cvar));
 }
 constexpr const char* kNoticeLabel = "Tell me about new versions at start-up";
@@ -256,13 +257,13 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
     }
   }
 
-  bool show = rex::cvar::Query<bool>("netplay_show_stats");
+  bool show = rex::cvar::Query<bool>("netplay_match_box");
   if (ImGui::Checkbox((StatsLabel() + "###net_stats").c_str(), &show)) {
     // In a session nothing is written to the config (it is restored at the session's end): the setting only changes in
-    // memory, as F9 does.
+    // memory, as F9 does. shown_changed refreshes the match box, so it goes or comes at once.
     const char* value = show ? "true" : "false";
-    const bool ok = in.in_session ? rex::cvar::SetFlagByName("netplay_show_stats", value)
-                                  : save_then_set("netplay_show_stats", value, false);
+    const bool ok = in.in_session ? rex::cvar::SetFlagByName("netplay_match_box", value)
+                                  : save_then_set("netplay_match_box", value, false);
     if (ok && host.shown_changed) host.shown_changed();
   }
 
@@ -299,7 +300,7 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
   }
   if (view.show_restart && restart_warning) ImGui::TextColored(kErrorColor, "%s", restart_warning);
   // The start-up update notice (Task 15, doa4_update_notice.h): read at the next start. Its own ID scope. In a session
-  // only in memory, as the F9 box above.
+  // only in memory, as the match box above.
   // Not drawn under RecompLauncher (issue #27): no notice is ever shown there, so the toggle would do nothing.
   if (view.show_notice_toggle) {
     ImGui::PushID("update_notice");

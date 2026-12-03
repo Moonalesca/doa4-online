@@ -274,6 +274,34 @@ static void TestNoticeLayout() {
   CHECK(NoticeLayoutFor(edge - 0.5f, 10.0f, 8.0f, 8.0f).font_scale < 1.755f);
 }
 
+// The match box (match-box plan Task 2): centred at 5 % of the 16:9 picture's height, text 16/720 of it, never below
+// scale 1. Within 0.01.
+static bool Near2(float a, float b) { return a > b - 0.01f && a < b + 0.01f; }
+static bool IsLayout(const MatchBoxLayout& l, float cx, float cy, float scale, const char* name) {
+  const bool ok = Near2(l.center_x, cx) && Near2(l.center_y, cy) && Near2(l.font_scale, scale);
+  if (!ok) {
+    std::printf("   %s: got (%.4f, %.4f, %.4f), want (%.4f, %.4f, %.4f)\n", name, l.center_x, l.center_y, l.font_scale, cx, cy,
+                scale);
+  }
+  return ok;
+}
+static void TestMatchBoxLayout() {
+  std::printf("-- TestMatchBoxLayout\n");
+  CHECK(Near2(kMatchBoxCenter * 720.0f, 36.0f) && Near2(kMatchBoxText * 720.0f, 16.0f));  // ml_constants
+  CHECK(IsLayout(MatchBoxLayoutFor(1280, 720, 13, true), 640, 36, 16.0f / 13, "ml_1280x720"));
+  CHECK(IsLayout(MatchBoxLayoutFor(1920, 1080, 13, true), 960, 54, 24.0f / 13, "ml_1920x1080"));
+  CHECK(IsLayout(MatchBoxLayoutFor(2560, 1080, 13, true), 1280, 54, 24.0f / 13, "ml_2560x1080"));  // pillarbox
+  // 4:3 letterboxed: the picture is 1024x576 from y 96
+  CHECK(IsLayout(MatchBoxLayoutFor(1024, 768, 13, true), 512, 124.8f, 1.0f, "ml_1024x768_letterbox"));
+  // 5:4 letterboxed: the picture is 1280x720 from y 152
+  CHECK(IsLayout(MatchBoxLayoutFor(1280, 1024, 13, true), 640, 188, 16.0f / 13, "ml_1280x1024_letterbox"));
+  CHECK(Near2(MatchBoxLayoutFor(853, 480, 13, true).font_scale, 1.0f));  // ml_853x480_floor
+  CHECK(IsLayout(MatchBoxLayoutFor(1024, 768, 13, false), 512, 38.4f, 17.0667f / 13, "ml_1024x768_no_letterbox"));
+  CHECK(Near2(MatchBoxLayoutFor(1280, 720, 10, true).font_scale, 1.6f));  // ml_font10
+  // a picture whose scale is below 1: the floor, and the centre still from the picture
+  CHECK(IsLayout(MatchBoxLayoutFor(640, 360, 13, true), 320, 18, 1.0f, "ml_640x360_floor"));
+}
+
 // The Esc menu's width (Task 12 fix round 2).
 static void TestMenuWidth() {
   // ImGui's radio button / checkbox: square + inner spacing + label; no label, the square alone (NOT square + spacing)
@@ -428,6 +456,7 @@ int main() {
   TestMenuWindowXAfterWiden();
   TestMenuWidth();
   TestNoticeLayout();
+  TestMatchBoxLayout();
   TestRefreshText();
   TestWindowedSizeList();
   TestExclusiveSizeList();

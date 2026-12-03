@@ -190,6 +190,7 @@ struct NetTiming {
   uint32_t holds = 0;
 };
 NetTiming LastTiming();  // written by the game thread at the end of each frame hook (copy under its own mutex)
+uint8_t LastFightState();  // base[kFightState] of the last frame step, every process kind; 0 before the first (relaxed)
 // The boot self-test of the dot-product NaN redirect (np_selftest.h): "on" when this build's simde_mm_dp_ps returns
 // the canonical NaN, else "OFF (<lane bit patterns>)". It touches no session state: callable at any time, and the
 // app logs it once at start-up.
