@@ -11,7 +11,12 @@
 //
 // Rules (plan Task 10, controller rulings in the task brief):
 // - A failed FIRST sign-in (kNoAnswer, kRefused, kBadServer) ends the thread: this start is offline (design 7.4,
-//   "going online needs a restart"). An empty ClientConfig::host means "no built-in server": kNoAnswer at once, no
+//   "going online needs a restart"), EXCEPT a REFUSE with code 3 (server full, too many new players; server limits
+//   Task 11, design 5.4b): Start still returns the refusal at once, and the thread then retries on the reconnect
+//   schedule until a WELCOME (room_now() holds its number, ClientConfig::on_room_now is called, the thread ends;
+//   nothing of that sign-in is adopted: link() stays kDown, signins() 0, no udp ticket), a permanent code (1, 2, 4, 5:
+//   last_refuse(), counted in errors), or Stop. QueueStatsWrite refuses and tickets fail meanwhile. The start stays
+//   offline either way. An empty ClientConfig::host means "no built-in server": kNoAnswer at once, no
 //   connection attempt, no thread. So does an all-zero ClientConfig::server_key (review C1: the zero key is "no key
 //   given", and Ed25519 accepts a forged signature against it), with the line "no server key: this start is offline".
 // - A WELCOME whose number is not rpo_addr.h ValidNumber, or whose xuid is not XuidOf(number) (WIRE.md W3), is
@@ -52,7 +57,8 @@
 // Stats writes (plan Task 16a, ruling R125, PR-16a). ClientConfig::outbox (null = no stats sending) is the unsent file
 // (rpo_unsent.h), filed and read by the client's thread only once Start runs. QueueStatsWrite(body) hands a
 // STATS_WRITE body over (any thread; the body must decode as one): false with no outbox, once the client thread has
-// ended (after REPLACED, a permanent REFUSE, a re-sign-in with another number, a failed first sign-in, Stop) or before
+// ended (after REPLACED, a permanent REFUSE, a re-sign-in with another number, a failed first sign-in (and while the
+// room-now retry after a code-3 refusal runs), Stop) or before
 // it started, or for a body that does not decode (counted in encode_failures). The thread files every handed-over body
 // (outbox->Append, outside mu_) at its next wake whatever the link state: a hand-over wakes the reconnect wait (the
 // wait still lasts its full time), every 10 ms wait slice of a sign-in handshake files them (fix round 1, F2; the one
@@ -121,6 +127,10 @@ struct ClientConfig {
   // sent again.
   StatsOutbox* outbox = nullptr;
   uint32_t stats_retry_ms = 1000;
+  // Server limits Task 11 (design 5.4b): called with the number of the WELCOME the room-now retry got (see the header
+  // comment: after a first sign-in refused with code 3). Called at most once, on the client's thread, after the
+  // room-now connection is closed, with no lock of the client held. Empty = none.
+  std::function<void(uint32_t number)> on_room_now;
 };
 
 struct Refusal {  // the latest REFUSE (code 0 and an empty text = none)
@@ -142,7 +152,7 @@ struct SignIn {
 struct ClientCounters {
   uint32_t losses = 0;           // signed-in connections lost (closed, bad frame, bad mac/seq/len, malformed body)
   uint32_t errors = 0;           // counted errors (a re-sign-in WELCOME with another number; a permanent REFUSE
-                                 // code 1, 2, 4 or 5 on a re-sign-in)
+                                 // code 1, 2, 4 or 5 on a re-sign-in, or on the room-now retry)
   uint32_t encode_failures = 0;  // requests refused before sending (see the header comment)
   uint32_t post_replies = 0;     // replies to Posts (dropped)
   uint32_t post_nonzero = 0;     // of those, an ACK whose status is not 0
@@ -151,7 +161,7 @@ struct ClientCounters {
   uint32_t pongs_sent = 0;       // answers to the server's PING
   uint32_t late_replies = 0;     // replies whose ticket had failed or is unknown (dropped)
   uint32_t push_drops = 0;       // pushes dropped because 16 were unread
-  uint32_t signin_attempts = 0;  // re-sign-in attempts after a loss
+  uint32_t signin_attempts = 0;  // sign-in attempts after a loss, or after a first sign-in refused with code 3
   uint32_t tickets_expired = 0;  // tickets replied or failed and not taken in time (R70)
   uint32_t idle_losses = 0;      // of the losses, those from recv_idle_ms with no frame
   // Task 16a: stats writes (see the header comment)
@@ -201,6 +211,9 @@ class Client {
   // The latest REFUSE (first sign-in or re-sign-in) since the latest accepted WELCOME, which clears it (code 0 and an
   // empty text = none; a REFUSE carrying code 0 keeps its text).
   Refusal last_refuse() const;
+  // Server limits Task 11: the number of a WELCOME the room-now retry (after a first sign-in refused with code 3) got;
+  // nullopt otherwise. Nothing of that sign-in is adopted: the start stays offline.
+  std::optional<uint32_t> room_now() const;
   bool ThreadRunning() const;  // for tests: the client thread has started and not yet ended
 
  private:
@@ -223,6 +236,8 @@ class Client {
   };
 
   void Run();
+  bool ReconnectWait(size_t attempt);  // the reconnect schedule's wait before an attempt; false: Stop (no attempt)
+  void RoomNowRetry();                 // Task 11: after a first sign-in refused with code 3 (the caller ends it)
   SignIn Handshake(Conn* c, Clock::time_point deadline);
   End Serve(Conn* c);
   bool HandleFrame(Conn* c, std::span<const uint8_t> frame, End* end);
@@ -260,6 +275,8 @@ class Client {
   bool gave_up_ = false;  // Start returned kNoAnswer at its deadline
   bool thread_running_ = false;
   std::optional<SignIn> first_;
+  bool retry_first_ = false;          // Task 11: set with first_ when it is a REFUSE with code 3; never cleared
+  std::optional<uint32_t> room_now_;  // Task 11: the room-now retry's WELCOME number
   Link link_ = Link::kDown;
   uint32_t signins_ = 0;
   uint32_t first_number_ = 0;

@@ -1500,6 +1500,240 @@ void StatsFullCounted() {
   CHECK(box.Size() == 256);
 }
 
+// ---- Server limits Task 11 (design 5.4b): a first sign-in refused with code 3 keeps retrying ----
+// Oracle: the Task 11 brief's Interfaces and rulings SL-T11a..k. The start stays offline: Start returns the refusal at
+// once, the thread retries on the reconnect schedule until a WELCOME (room_now(), on_room_now once, the thread ends,
+// nothing adopted), a permanent code (1, 2, 4, 5) or Stop. Every wait has a bound; a check of a deferred effect waits
+// for it (the WELCOME's effects come in steps: room_now_, the log line, the callback, the thread's end).
+
+// What on_room_now saw. Declared BEFORE the Pair: the client's thread may call it until Pair's destructor joins.
+struct RoomNowCalls {
+  std::mutex mu;
+  std::vector<uint32_t> numbers;
+  bool lock_free = false;     // (a) a getter of the client answered from another thread within 200 ms, during the call
+  bool closed_first = false;  // (b) the fake saw the client close the room-now connection before the call
+  std::future<Client::Link> probe;  // kept here: a held mutex frees after the call; the future then completes
+
+  std::function<void(uint32_t)> Sink() {
+    return [this](uint32_t n) {
+      std::lock_guard<std::mutex> l(mu);
+      numbers.push_back(n);
+    };
+  }
+  // On the client's thread: records the number and probes (a) and (b).
+  std::function<void(uint32_t)> Probing(const Client* c, const FakeServer* f) {
+    return [this, c, f](uint32_t n) {
+      auto fut = std::async(std::launch::async, [c] { return c->link(); });
+      const bool was_free = fut.wait_for(std::chrono::milliseconds(200)) == std::future_status::ready;
+      const bool closed = WaitFor([f] { return f->peer_closes() >= 1; }, 300);
+      std::lock_guard<std::mutex> l(mu);
+      numbers.push_back(n);
+      lock_free = was_free;
+      closed_first = closed;
+      probe = std::move(fut);
+    };
+  }
+  std::vector<uint32_t> Numbers() {
+    std::lock_guard<std::mutex> l(mu);
+    return numbers;
+  }
+  bool LockFree() {
+    std::lock_guard<std::mutex> l(mu);
+    return lock_free;
+  }
+  bool ClosedFirst() {
+    std::lock_guard<std::mutex> l(mu);
+    return closed_first;
+  }
+  void WaitProbe() {  // bounded: the probe's getter returns once the client's mutex is free
+    std::lock_guard<std::mutex> l(mu);
+    if (probe.valid()) probe.wait_for(std::chrono::milliseconds(2000));
+  }
+};
+
+// Every frame the fake recorded (on connection `conn`, or on any with 0) is a HELLO or a SIGNIN.
+bool OnlyHelloSignin(const FakeServer& f, int conn = 0) {
+  for (const auto& r : f.received())
+    if ((conn == 0 || r.conn == conn) && r.type != wire::kTypeHello && r.type != wire::kTypeSignin) return false;
+  return true;
+}
+
+// Unchanged path: a first sign-in refused with code 2 ends the thread, Start joins it. Wrong version: the retry for
+// every refusal.
+void FirstRefused2Stops() {
+  FakeServer::Options o = FakeOpts();
+  o.refuse_signin_code = 2;
+  Pair p(o);
+  p.Up();
+  CHECK(p.first.result == SignIn::Result::kRefused && p.first.refuse_code == 2);
+  CHECK(!p.client.ThreadRunning());
+  CHECK(p.fake.count_type(wire::kTypeHello) == 1);
+  CHECK(!p.client.room_now());
+}
+
+// Refused 3 twice, then a WELCOME: Start returns the refusal at once; the retry gets the WELCOME, closes the
+// connection, reports the number once (after the close, with the client's mutex free) and adopts nothing. Wrong
+// versions: Start waits for the retry, the WELCOME adopted (link up, signins, udp ticket), the connection kept open,
+// the callback under the lock or before the close, the refusal kept, requests sent on the room-now connection.
+void FirstRefused3Retries() {
+  RoomNowCalls calls;
+  Pair p;
+  p.fake.set_refuse_first(2, 3);
+  p.Up([&](ClientConfig* c) {
+    c->reconnect_ms = {1000, 10, 10, 10};  // first wait 1 s: "1 HELLO at Start's return" (SL-T11g (2))
+    c->on_room_now = calls.Probing(&p.client, &p.fake);
+  });
+  CHECK(p.first.result == SignIn::Result::kRefused && p.first.refuse_code == 3);
+  CHECK(p.fake.count_type(wire::kTypeHello) == 1);
+  CHECK(p.client.ThreadRunning());
+  CHECK(!p.client.room_now());
+  CHECK(WaitFor([&] { return !p.client.ThreadRunning(); }, 3000));  // the thread's end comes after the callback
+  CHECK(p.client.room_now() == std::optional<uint32_t>(0x010203));
+  CHECK(calls.Numbers() == std::vector<uint32_t>{0x010203});
+  CHECK(calls.LockFree());
+  CHECK(calls.ClosedFirst());
+  CHECK(p.client.link() == Client::Link::kDown);
+  CHECK(p.client.signins() == 0);
+  CHECK(p.client.udp_ticket() == (std::array<uint8_t, 16>{}));
+  CHECK(p.client.last_refuse().code == 0 && p.client.last_refuse().text.empty());
+  CHECK(p.client.counters().signin_attempts == 2);
+  CHECK(p.fake.connections() == 3);
+  CHECK(WaitFor([&] { return p.fake.welcomes() == 1; }, 1000));
+  CHECK(OnlyHelloSignin(p.fake, 3));
+  CHECK(p.log.Has("room for you now (player 66051)"));
+  calls.WaitProbe();
+}
+
+// Refused 3, then a permanent code: the retry ends with that refusal counted, no WELCOME, no further connection.
+// Wrong versions: a permanent code retried, the error not counted, the re-sign-in loop's text.
+void RoomNowRetryStopsOnPermanent() {
+  for (uint8_t code : {uint8_t(1), uint8_t(2), uint8_t(4), uint8_t(5)}) {
+    RoomNowCalls calls;
+    Pair p;
+    p.fake.set_refuse_first(1, 3);
+    p.fake.set_refuse_later_code(code);
+    p.Up([&](ClientConfig* c) {
+      c->reconnect_ms = {10, 10, 10, 10};
+      c->on_room_now = calls.Sink();
+    });
+    CHECK(WaitFor([&] { return !p.client.ThreadRunning(); }, 2000));
+    CHECK(p.client.last_refuse().code == code);
+    CHECK(!p.client.room_now());
+    CHECK(calls.Numbers().empty());
+    CHECK(p.client.counters().errors == 1);
+    Sleep(100);
+    CHECK(p.fake.connections() == 2);
+    CHECK(p.log.Has("error: sign-in refused with code " + std::to_string(code)));
+    CHECK(!p.log.Has("re-sign-in"));
+  }
+}
+
+// Refused 3, then codes that are neither 3 nor permanent (0, 9): the schedule goes on. Wrong version: every code but 3
+// permanent.
+void RoomNowRetryOtherCodesGoOn() {
+  for (int code : {0, 9}) {
+    FakeServer::Options o = FakeOpts();
+    o.refuse_later_exact = code;
+    RoomNowCalls calls;
+    Pair p(o);
+    p.fake.set_refuse_first(1, 3);
+    p.Up([&](ClientConfig* c) {
+      c->reconnect_ms = {10, 10, 10, 10};
+      c->on_room_now = calls.Sink();
+    });
+    CHECK(WaitFor([&] { return p.fake.connections() >= 4; }, 2000));
+    CHECK(p.client.ThreadRunning());
+    const Refusal lr = p.client.last_refuse();
+    CHECK(lr.code == code && lr.text == "refused");
+    CHECK(p.client.counters().errors == 0);
+    CHECK(!p.client.room_now());
+    p.client.Stop();
+  }
+}
+
+// Refused 3, then WELCOMEs whose number is not ValidNumber (kBadServer): the schedule goes on to a good WELCOME.
+// Wrong versions: a bad number reported or adopted, kBadServer ending the retry.
+void RoomNowBadNumber() {
+  RoomNowCalls calls;
+  Pair p;
+  p.fake.set_refuse_first(1, 3);
+  p.fake.set_number_later(0x1000001);  // not ValidNumber (WelcomeNumberChecked)
+  p.Up([&](ClientConfig* c) {
+    c->reconnect_ms = {10, 10, 10, 10};
+    c->on_room_now = calls.Sink();
+  });
+  CHECK(WaitFor([&] { return p.fake.welcomes() >= 2; }, 2000));  // two bad WELCOMEs sent
+  CHECK(p.client.ThreadRunning());
+  CHECK(!p.client.room_now());
+  CHECK(calls.Numbers().empty());
+  CHECK(p.client.link() == Client::Link::kDown);
+  p.fake.set_number_later(0x010204);
+  CHECK(WaitFor([&] { return !p.client.ThreadRunning(); }, 2000));
+  CHECK(p.client.room_now() == std::optional<uint32_t>(0x010204));
+  CHECK(calls.Numbers() == std::vector<uint32_t>{0x010204});
+}
+
+// The real server's full / address / signing-in refusals are code 3 in place of CHALLENGE: the retry keys on the
+// result, not on the stage.
+void HelloStageRefused3Retries() {
+  FakeServer::Options o = FakeOpts();
+  o.refuse_hello_code = 3;
+  RoomNowCalls calls;
+  Pair p(o);
+  p.Up([&](ClientConfig* c) {
+    c->reconnect_ms = {10, 10, 10, 10};
+    c->on_room_now = calls.Sink();
+  });
+  CHECK(p.first.result == SignIn::Result::kRefused && p.first.refuse_code == 3);
+  CHECK(WaitFor([&] { return p.fake.connections() >= 3; }, 2000));
+  CHECK(p.client.ThreadRunning());
+  CHECK(p.fake.count_type(wire::kTypeSignin) == 0);
+  CHECK(p.client.last_refuse().code == 3);
+  CHECK(!p.client.room_now());
+  p.client.Stop();
+}
+
+// While the room-now retry runs the start is offline: no stats sent or filed, tickets fail, Posts dropped, nothing but
+// HELLO and SIGNIN on the wire. Wrong versions: QueueStatsWrite accepting during the retry, the link up.
+void RoomNowRetryNoStatsNoTickets() {
+  MemOutbox outbox;
+  FakeServer::Options o = FakeOpts();
+  o.refuse_signin_code = 3;
+  Pair p(o);
+  p.Up([&](ClientConfig* c) {
+    c->outbox = &outbox;
+    c->reconnect_ms = {10, 10, 10, 10};
+  });
+  CHECK(WaitFor([&] { return p.fake.connections() >= 3; }, 2000));
+  CHECK(p.client.ThreadRunning());
+  CHECK(!p.client.QueueStatsWrite(StatsBody(1)));
+  const uint32_t t = p.client.Submit(wire::kTypeRoomSearch, SearchBody());
+  CHECK(WaitFor([&] { return p.client.Ready(t); }, 1000));
+  CHECK(p.client.Take(t, nullptr, nullptr) == Client::Poll::kFailed);
+  p.client.Post(wire::kTypeRoomSearch, SearchBody());
+  CHECK(WaitFor([&] { return p.fake.connections() >= 5; }, 2000));
+  CHECK(outbox.All().empty());
+  CHECK(p.client.counters().stats_sent == 0);
+  CHECK(p.client.signins() == 0);
+  CHECK(p.client.link() == Client::Link::kDown);
+  CHECK(OnlyHelloSignin(p.fake));
+}
+
+// Stop ends the retry within 1 s even inside an 8 s wait. Wrong version: the wait not woken by Stop.
+void RoomNowRetryStopIsQuick() {
+  FakeServer::Options o = FakeOpts();
+  o.refuse_signin_code = 3;
+  Pair p(o);
+  p.Up([&](ClientConfig* c) { c->reconnect_ms = {8000, 8000, 8000, 8000}; });
+  CHECK(p.client.ThreadRunning());
+  Sleep(100);
+  const auto t0 = Clock::now();
+  p.client.Stop();
+  const long long ms = MsSince(t0);
+  CHECK(ms < 1000);
+  CHECK(!p.client.ThreadRunning());
+}
+
 }  // namespace
 
 int main() {
@@ -1555,6 +1789,14 @@ int main() {
   StatsBadFront();
   StatsHandOverDuringSignin();
   StatsFullCounted();
+  FirstRefused2Stops();
+  FirstRefused3Retries();
+  RoomNowRetryStopsOnPermanent();
+  RoomNowRetryOtherCodesGoOn();
+  RoomNowBadNumber();
+  HelloStageRefused3Retries();
+  RoomNowRetryNoStatsNoTickets();
+  RoomNowRetryStopIsQuick();
   std::printf("note: run took %lld ms\n", MsSince(t0));
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

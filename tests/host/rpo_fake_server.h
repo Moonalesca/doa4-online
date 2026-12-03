@@ -79,6 +79,10 @@ class FakeServer {
     std::string refuse_text = "refused";  // the REFUSE text (any byte; rpo::wire's Encode keeps it)
     uint32_t number = 0x010203;           // WELCOME number on the first connection
     uint32_t number_later = 0;            // non-zero: WELCOME number on every later connection
+    // Server limits Task 11 (additive, 0 = every earlier test's bytes): connections 1..refuse_first get REFUSE
+    // refuse_first_code (seq 2, refuse_text) at SIGNIN; later connections follow the rules above
+    int refuse_first = 0;
+    uint8_t refuse_first_code = 0;
     // Review fix wave (C1, C2; additive, the defaults keep every earlier test's bytes):
     uint64_t welcome_xuid = 0;            // non-zero: WELCOME xuid in place of 0x0009000000000000 + number
     bool challenge_zero_sig = false;      // CHALLENGE sig = {01, 0 x 63} (R = the identity point, S = 0): the
@@ -195,6 +199,11 @@ class FakeServer {
   void set_refuse_later_code(uint8_t code) {  // read at each new connection's sign-in
     std::lock_guard<std::mutex> l(mu_);
     o_.refuse_later_code = code;
+  }
+  void set_refuse_first(int n, uint8_t code) {  // Task 11 (additive): read at each new connection's sign-in
+    std::lock_guard<std::mutex> l(mu_);
+    o_.refuse_first = n;
+    o_.refuse_first_code = code;
   }
 
   // ---- Task 14 (additive, PR-G3): room scripting, any thread. Only the default answer path (no handler set) reads
@@ -524,6 +533,10 @@ class FakeServer {
     smsg.insert(smsg.end(), t.begin(), t.end());
     if (!crypto::Ed25519Verify(si->pubkey, smsg, si->sig)) {
       Out(s, wire::kTypeRefuse, wire::Encode(wire::Refuse{4, "The sign-in proof did not check out."}), true);
+      return;
+    }
+    if (conn <= o.refuse_first) {  // Server limits Task 11: connections 1..refuse_first, before the rules below
+      Out(s, wire::kTypeRefuse, wire::Encode(wire::Refuse{o.refuse_first_code, o.refuse_text}), true);
       return;
     }
     uint8_t refuse = o.refuse_signin_code != 0 ? o.refuse_signin_code : (conn > 1 ? o.refuse_later_code : 0);

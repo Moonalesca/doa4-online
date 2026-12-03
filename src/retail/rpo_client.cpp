@@ -282,6 +282,11 @@ const char* ResultName(SignIn::Result r) {
   return "?";
 }
 
+// R71/R74: a permanent REFUSE code (1 build, 2 name, 4 proof, 5 proto) stops the retrying (a re-sign-in, and the
+// room-now retry of server limits Task 11); any other code (3 full, 0, 6-255: not known to be permanent) is a failed
+// attempt and the schedule goes on.
+bool PermanentRefuseCode(uint8_t rc) { return rc == 1 || rc == 2 || rc == 4 || rc == 5; }
+
 }  // namespace
 
 std::string SanitiseRefuseText(std::string_view text) {
@@ -418,8 +423,10 @@ SignIn Client::Start(const ClientConfig& config, const Identity& identity, Log l
     return SignIn{};
   }
   SignIn r = *first_;
+  const bool retrying = retry_first_;  // Task 11: set with first_; the room-now retry runs on (Stop joins it)
   l.unlock();
-  if (r.result != SignIn::Result::kOk && thread_.joinable()) thread_.join();  // the thread ends after a failed first
+  // the thread ends after a failed first sign-in, except a REFUSE with code 3 (the room-now retry)
+  if (r.result != SignIn::Result::kOk && !retrying && thread_.joinable()) thread_.join();
   return r;
 }
 
@@ -496,7 +503,7 @@ bool Client::QueueStatsWrite(std::vector<uint8_t> body) {
       ++counters_.encode_failures;
       return false;
     }
-    if (!cfg_.outbox || !thread_running_ || stop_) return false;
+    if (!cfg_.outbox || !thread_running_ || stop_ || retry_first_) return false;  // Task 11: the retry is offline
     stats_in_.push_back(std::move(body));
   }
   cv_.notify_all();  // wakes the reconnect wait (the thread files the body at once)
@@ -688,6 +695,11 @@ ClientCounters Client::counters() const {
 Refusal Client::last_refuse() const {
   std::lock_guard<std::mutex> l(mu_);
   return last_refuse_;
+}
+
+std::optional<uint32_t> Client::room_now() const {
+  std::lock_guard<std::mutex> l(mu_);
+  return room_now_;
 }
 
 // R70: a ticket replied or failed (or past its limit, which is when it failed) and not taken within
@@ -1052,15 +1064,80 @@ Client::End Client::Serve(Conn* c) {
   }
 }
 
+// The reconnect schedule's wait before attempt `attempt` (reconnect_ms[0], [1], [2], then [3] for every later one): the
+// whole wait; a stats hand-over wakes it to be filed (Task 16a) and the wait goes on to its end. Counts the attempt.
+// False: Stop was asked (no attempt). Shared by the re-sign-in loop and the room-now retry (Task 11).
+bool Client::ReconnectWait(size_t attempt) {
+  uint32_t wait_ms = cfg_.reconnect_ms[std::min(attempt, cfg_.reconnect_ms.size() - 1)];
+  const auto until = Clock::now() + std::chrono::milliseconds(wait_ms);
+  while (true) {
+    std::unique_lock<std::mutex> l(mu_);
+    cv_.wait_until(l, until, [&] { return stop_.load() || !stats_in_.empty(); });
+    if (stop_.load()) return false;
+    if (!stats_in_.empty()) {
+      l.unlock();
+      FileHandOvers();
+      continue;
+    }
+    ++counters_.signin_attempts;
+    return true;
+  }
+}
+
+// Server limits Task 11 (design 5.4b): the first sign-in was refused with code 3 (server full, too many new players).
+// Signs in again on the reconnect schedule until a WELCOME (room_now_, the log line, on_room_now; nothing of it is
+// adopted: link_, signins_, first_number_, udp_ticket_ untouched, the connection closed, the start stays offline), a
+// permanent REFUSE or Stop. The caller ends the thread.
+void Client::RoomNowRetry() {
+  for (size_t attempt = 0;; ++attempt) {
+    if (!ReconnectWait(attempt)) return;  // Stop
+    Conn n;
+    SignIn s = Handshake(&n, Clock::now() + std::chrono::milliseconds(cfg_.signin_wait_ms));
+    if (stop_.load()) {  // a WELCOME arriving at Stop is dropped: the caller never writes its file during shutdown
+      n.Close();
+      return;
+    }
+    if (s.result == SignIn::Result::kOk) {  // Handshake made a bad number or xuid kBadServer: a ValidNumber here
+      n.Close();
+      {
+        std::lock_guard<std::mutex> l(mu_);
+        room_now_ = s.number;
+        last_refuse_ = {};  // R74: a refusal shows only while it is current
+      }
+      Say("room for you now (player " + std::to_string(s.number) + "): restart to play online");
+      if (cfg_.on_room_now) cfg_.on_room_now(s.number);  // no lock held
+      return;
+    }
+    n.Close();
+    if (s.result == SignIn::Result::kRefused) {
+      const bool permanent = PermanentRefuseCode(s.refuse_code);
+      {
+        std::lock_guard<std::mutex> l(mu_);
+        last_refuse_ = {s.refuse_code, s.refuse_text};
+        if (permanent) ++counters_.errors;
+      }
+      if (permanent) {
+        Say("error: sign-in refused with code " + std::to_string(s.refuse_code) + ": the client stops");
+        return;
+      }
+    }
+    Say(std::string("room-now retry: ") + ResultName(s.result));  // code 3 or another code, no answer, bad server
+  }
+}
+
 void Client::Run() {
   Conn c;
   SignIn r = Handshake(&c, start_deadline_);
   bool keep = false;
+  bool retry = false;
   {
     std::lock_guard<std::mutex> l(mu_);
     if (!gave_up_ && !stop_) {
       first_ = r;
       if (r.result == SignIn::Result::kRefused) last_refuse_ = {r.refuse_code, r.refuse_text};
+      // Task 11 (design 5.4b): server full or too many new players: the room-now retry (published with first_)
+      if (r.result == SignIn::Result::kRefused && r.refuse_code == 3) retry_first_ = true;
+      retry = retry_first_;
       if (r.result == SignIn::Result::kOk) {
         keep = true;
         link_ = Link::kUp;
@@ -1075,6 +1152,10 @@ void Client::Run() {
   if (!keep) {
     c.Close();
     Say(std::string("sign-in: ") + ResultName(r.result) + ": this start is offline");
+    if (retry) {
+      Say("sign-in refused with code 3: retrying until the server has room");
+      RoomNowRetry();
+    }
     EndThread();
     return;
   }
@@ -1101,34 +1182,13 @@ void Client::Run() {
     bool back = false;
     bool give_up = false;
     for (size_t attempt = 0; !stop_.load(); ++attempt) {
-      uint32_t wait_ms = cfg_.reconnect_ms[std::min(attempt, cfg_.reconnect_ms.size() - 1)];
-      // the whole wait; a stats hand-over wakes it to be filed (Task 16a) and the wait goes on to its end
-      const auto until = Clock::now() + std::chrono::milliseconds(wait_ms);
-      bool stopping = false;
-      while (true) {
-        std::unique_lock<std::mutex> l(mu_);
-        cv_.wait_until(l, until, [&] { return stop_.load() || !stats_in_.empty(); });
-        if (stop_.load()) {
-          stopping = true;
-          break;
-        }
-        if (!stats_in_.empty()) {
-          l.unlock();
-          FileHandOvers();
-          continue;
-        }
-        ++counters_.signin_attempts;
-        break;
-      }
-      if (stopping) break;
+      if (!ReconnectWait(attempt)) break;  // Stop
       Conn n;
       SignIn s = Handshake(&n, Clock::now() + std::chrono::milliseconds(cfg_.signin_wait_ms));
       if (s.result != SignIn::Result::kOk) {
         n.Close();
-        // R71/R74: a permanent REFUSE (1 build, 2 name, 4 proof, 5 proto) stops the retrying; any other code (3
-        // full, 0, 6-255: not known to be permanent) is a failed attempt and the schedule goes on
-        const uint8_t rc = s.refuse_code;
-        bool permanent = s.result == SignIn::Result::kRefused && (rc == 1 || rc == 2 || rc == 4 || rc == 5);
+        // R71/R74: a permanent REFUSE stops the retrying; any other code is a failed attempt (PermanentRefuseCode)
+        bool permanent = s.result == SignIn::Result::kRefused && PermanentRefuseCode(s.refuse_code);
         if (s.result == SignIn::Result::kRefused) {
           std::lock_guard<std::mutex> l(mu_);
           last_refuse_ = {s.refuse_code, s.refuse_text};
