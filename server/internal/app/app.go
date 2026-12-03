@@ -446,6 +446,9 @@ func (r *Running) tick() {
 // Server returns the request side (tests).
 func (r *Running) Server() *reqside.Server { return r.srv }
 
+// UdpLimitsInUse returns the UDP side's limits in use, defaults applied (tests).
+func (r *Running) UdpLimitsInUse() udpside.Limits { return r.side.Limits() }
+
 // Close stops serving, closes every connection and the store, and writes a
 // last counter line.
 func (r *Running) Close() {

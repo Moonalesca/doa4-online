@@ -460,3 +460,61 @@ func scenario(t *testing.T, withFp bool) {
 
 func TestE2ENoFingerprints(t *testing.T)    { scenario(t, false) }
 func TestE2EEqualFingerprints(t *testing.T) { scenario(t, true) }
+
+// Design 5.7 through the program (ruling SL-T8k): with
+// relay_bytes_per_player_day one byte below a datagram's length, A's first
+// RELAY is dropped for the allowance: B receives nothing, and the counter
+// line shows udp_relay_allowance=1, udp_relayed=0 and relay_bytes_today=0.
+func TestE2ERelayAllowanceDrop(t *testing.T) {
+	payload := []byte("one game datagram")
+	dgLen := len(wire.Relay{Payload: payload}.Marshal())
+	w := newWorld(t)
+	body := fmt.Sprintf(`{"listen_tcp": "127.0.0.1:0", "listen_udp": "127.0.0.1:0", "data_dir": "data", "key_file": "server.key",
+ "builds": [{"id": %q, "refuse_text": ""}], "relay_bytes_per_player_day": %d}`, e2eBuild, dgLen-1)
+	if err := os.WriteFile(w.settings, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	log := &syncBuf{}
+	r, udpSrv := w.start(log)
+	defer r.Close()
+	if got := r.UdpLimitsInUse().RelayBytesPerPlayerDay; got != int64(dgLen-1) {
+		t.Fatalf("relay_bytes_per_player_day in use %d, want %d", got, dgLen-1)
+	}
+
+	keyA := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0xA1}, 32))
+	keyB := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0xB2}, 32))
+	a := signIn(t, r.TcpAddr, w.srvPub, keyA, "RYUHAYABUSA", nil)
+	b := signIn(t, r.TcpAddr, w.srvPub, keyB, "KOKORO", nil)
+	ua, ub := newUcli(t), newUcli(t)
+	sid := [8]byte{'E', '2', 'E', 2}
+	seq := a.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: sid, PublicSlots: 1, PrivateSlots: 1, Record: []byte("r"), Qos: []byte("q")}.Marshal())
+	rc, _ := wire.UnmarshalRoomCreated(a.until(wire.TypeRoomCreated, nil).Body)
+	if rc.Req != seq || rc.Status != 0 {
+		t.Fatalf("ROOM_CREATED %+v", rc)
+	}
+	ua.hello(udpSrv, a.w.Number, a.w.UdpTicket)
+	ub.hello(udpSrv, b.w.Number, b.w.UdpTicket)
+	seq = b.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sid}.Marshal())
+	if rj, _ := wire.UnmarshalRoomJoined(b.until(wire.TypeRoomJoined, nil).Body); rj.Req != seq || rj.Status != 0 {
+		t.Fatalf("ROOM_JOINED %+v", rj)
+	}
+
+	dg := wire.Relay{Token: rc.Token, From: a.w.Number, To: b.w.Number, Chan: 0, Payload: payload}.Marshal()
+	if len(dg) != dgLen {
+		t.Fatalf("RELAY is %d bytes, the allowance was set from %d", len(dg), dgLen)
+	}
+	if _, err := ua.conn.WriteToUDP(dg, udpSrv); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 2048)
+	ub.conn.SetReadDeadline(time.Now().Add(time.Second))
+	if n, _, err := ub.conn.ReadFromUDP(buf); err == nil {
+		t.Fatalf("B received % x, want nothing (over the allowance)", buf[:n])
+	} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Fatalf("B's read: %v, want a timeout", err)
+	}
+
+	r.Close()
+	checkLog(t, log.String(), r, []string{"RYUHAYABUSA", "KOKORO"},
+		[]string{"signins=2", "udp_relay_allowance=1 ", "udp_relayed=0 ", "relay_bytes_today=0 "})
+}

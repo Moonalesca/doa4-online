@@ -201,6 +201,10 @@ func (s *Side) Endpoint(number uint32) (netip.AddrPort, bool) {
 	return s.live(number)
 }
 
+// Limits returns the limits in use, defaults applied. They are set once in
+// New and never written again, so no lock is taken.
+func (s *Side) Limits() Limits { return s.lim }
+
 // Counts returns a copy of the counters. RelayBytesToday is 0 when the stored
 // day is not today (no relay yet since 00:00 UTC); nothing is reset here.
 func (s *Side) Counts() Counts {

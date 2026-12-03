@@ -100,6 +100,10 @@ func TestDefaultsAreW4(t *testing.T) {
 	if got := r.Server().Signups(); got != (limits.SignupLimits{PerAddrBurst: 5, PerAddrPerH: 6, Burst: 1000, PerH: 1000}) {
 		t.Errorf("new-player limits in use %+v", got)
 	}
+	if got := r.UdpLimitsInUse(); got != (udpside.Limits{HelloRate: 10, HelloBurst: 10, RelayRate: 240, RelayBurst: 480,
+		ForgetAfter: 45 * time.Second, MaxHelloSources: 65536, RelayBytesPerPlayerDay: 4000000000}) {
+		t.Errorf("UDP limits in use %+v", got)
+	}
 }
 
 // Every setting reaches its component: each is set to a value no default has,
@@ -141,6 +145,10 @@ func TestSettingsReachComponents(t *testing.T) {
 	}
 	if got := r.Server().Signups(); got != (limits.SignupLimits{PerAddrBurst: 13, PerAddrPerH: 14, Burst: 1003, PerH: 1004}) {
 		t.Errorf("new-player limits in use %+v", got)
+	}
+	if got := r.UdpLimitsInUse(); got != (udpside.Limits{HelloRate: 11, HelloBurst: 12, RelayRate: 241, RelayBurst: 481,
+		ForgetAfter: 46 * time.Second, MaxHelloSources: 65537, RelayBytesPerPlayerDay: 4000000001}) {
+		t.Errorf("UDP limits in use %+v", got)
 	}
 	hc := r.Server().SignInConfig()
 	_, port, _ := net.SplitHostPort(r.UdpAddr)
