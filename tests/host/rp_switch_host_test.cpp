@@ -93,7 +93,8 @@ static std::string Hex(const Key& k) {
 static bool RpoDefaults(const Switch& s) {
   return s.rpo_host.empty() && s.rpo_port == 0 && !s.rpo_server_given && s.rpo_key == Key{} &&
          !s.rpo_key_given && s.rpo_udp_port == 7240 && !s.rpo_allow_private && !s.rpo_block_direct &&
-         s.ignored.empty();
+         s.ignored.empty() && s.rpo_sim.empty() && s.rpo_sim_seed == 1 &&  // Task 5 (F4): the sim switches too
+         !s.rpo_sim_drop_end_acks;                                         // Task 8b
 }
 
 // A refusal: kOff, a problem naming `variable`, and nothing of the parsed values kept.
@@ -150,13 +151,13 @@ static void OnlineChecks(const std::string& missing) {
   std::fflush(stdout);  // a crash below still shows which exe ran
   {  // release plan Task 1: rpo_config.h's build id and built-in server per build. The release build's id is
      // DOA4_RPO_BUILD_ID (CMake passes DOA4_NETPLAY_VERSION; the runner any string) and its host the droplet's DNS name
-     // (the key is pinned below with the test build's); every other build keeps "m1-dev", the default an empty host.
+     // (the key is pinned below with the test build's); every other build has "m1-dev2", the default an empty host.
 #ifdef DOA4_RPO_RELEASE
     CHECK(doa4::rpo::kBuildId == DOA4_RPO_BUILD_ID);
     CHECK(doa4::rpo::kServerHost == "doa4online.duckdns.org");
     CHECK(std::string_view(doa4::rpo::kReleaseMarker).size() > 32);
 #else
-    CHECK(doa4::rpo::kBuildId == "m1-dev");
+    CHECK(doa4::rpo::kBuildId == "m1-dev2");
 #endif
 #if !defined(DOA4_RPO_TEST_BUILD) && !defined(DOA4_RPO_RELEASE)
     CHECK(doa4::rpo::kServerHost.empty());
@@ -360,9 +361,164 @@ static void OnlineChecks(const std::string& missing) {
   }
 }
 
+// ---- Task 5 (rulings MW-13, P5-1): DOA4_RPO_SIM and DOA4_RPO_SIM_SEED, read by ParseOnline only when allow_sim ----
+// These checks are the same in all three builds except ParsePassesAllowSimByBuild's expectation (#ifdef below).
+
+// ParseOnline called directly, with a record of every variable name it asked for.
+static Switch RunOnline(const Env& env, bool allow_sim, std::vector<std::string>* problems,
+                        std::vector<std::string>* asked) {
+  Switch s;
+  doa4::rp::ParseOnline(
+      [&env, asked](const char* name) -> std::string {
+        asked->push_back(name);
+        const auto it = env.find(name);
+        return it == env.end() ? std::string() : it->second;
+      },
+      s, *problems, allow_sim);
+  return s;
+}
+
+static void SimIgnoredWhenNotAllowed() {
+  const Env env = {{"DOA4_RPO_SIM", "40,5,2"}, {"DOA4_RPO_SIM_SEED", "7"}};
+  std::vector<std::string> problems, asked;
+  const Switch s = RunOnline(env, false, &problems, &asked);
+  CHECK(s.rpo_sim.empty() && s.rpo_sim_seed == 1 && problems.empty());
+  CHECK(!Asked(asked, "DOA4_RPO_SIM") && !Asked(asked, "DOA4_RPO_SIM_SEED"));
+  CHECK(!asked.empty() && Asked(asked, "DOA4_RPO_SERVER"));  // the recorder works: the other variables were asked
+  const Env bad = {{"DOA4_RPO_SIM", "x"}, {"DOA4_RPO_SIM_SEED", "y"}};  // bad values: not read, so no problem
+  std::vector<std::string> p2, a2;
+  const Switch b = RunOnline(bad, false, &p2, &a2);
+  CHECK(b.rpo_sim.empty() && b.rpo_sim_seed == 1 && p2.empty());
+}
+
+static std::string SimProblem(const std::string& v) {
+  return "DOA4_RPO_SIM=" + v + " is not delay_ms,jitter_ms,loss_pct (delay and jitter 0-10000, loss 0-100)";
+}
+static std::string SeedProblem(const std::string& v) {
+  return "DOA4_RPO_SIM_SEED=" + v + " is not a number (0-999999999)";
+}
+
+static void SimParsedWhenAllowed() {
+  {
+    std::vector<std::string> problems, asked;
+    const Switch s = RunOnline({{"DOA4_RPO_SIM", "40,5,2"}, {"DOA4_RPO_SIM_SEED", "7"}}, true, &problems, &asked);
+    CHECK(s.rpo_sim == "40,5,2" && s.rpo_sim_seed == 7 && problems.empty());
+    CHECK(Asked(asked, "DOA4_RPO_SIM") && Asked(asked, "DOA4_RPO_SIM_SEED"));
+  }
+  {  // unset: the defaults, no problem
+    std::vector<std::string> problems, asked;
+    const Switch s = RunOnline({}, true, &problems, &asked);
+    CHECK(s.rpo_sim.empty() && s.rpo_sim_seed == 1 && problems.empty());
+  }
+  // np_transport.cpp sim::Parse's shape: three unsigned decimal fields of 1-5 digits, delay and jitter <= 10000, loss <=
+  // 100. Accepted values are copied verbatim.
+  for (const char* v : {"10000,10000,100", "0,0,0", "00001,0,0", "40,5,2"}) {
+    std::vector<std::string> problems, asked;
+    const Switch s = RunOnline({{"DOA4_RPO_SIM", v}}, true, &problems, &asked);
+    CHECK(s.rpo_sim == v && problems.empty());
+  }
+  // "000001,0,0": six digits of a value in range, refused by the digit rule alone (the round-1 survivor s_digits_6)
+  for (const char* v : {"10001,0,0", "0,10001,0", "0,0,101", "100000,0,0", "1,2", "1,2,3,4", "1,,3", "1,2,3,", "a,1,1",
+                        "-1,0,0", "000001,0,0"}) {
+    std::vector<std::string> problems, asked;
+    const Switch s = RunOnline({{"DOA4_RPO_SIM", v}}, true, &problems, &asked);
+    CHECK(s.rpo_sim.empty() && problems.size() == 1 && problems[0] == SimProblem(v));
+  }
+  {  // a byte that is not printable is shown as \xHH
+    std::vector<std::string> problems, asked;
+    RunOnline({{"DOA4_RPO_SIM", std::string("1,2,\x01")}}, true, &problems, &asked);
+    CHECK(problems.size() == 1 && problems[0] == SimProblem(doa4::rp::Printable(std::string("1,2,\x01"))));
+  }
+  // the seed: rp_switch.cpp's Number(), canonical decimal of at most 9 digits (F3: 0..999999999)
+  static const std::pair<const char*, uint32_t> kSeeds[] = {{"0", 0}, {"999999999", 999999999u}, {"7", 7}};
+  for (const auto& [v, n] : kSeeds) {
+    std::vector<std::string> problems, asked;
+    const Switch s = RunOnline({{"DOA4_RPO_SIM_SEED", v}}, true, &problems, &asked);
+    CHECK(s.rpo_sim_seed == n && problems.empty());
+  }
+  for (const char* v : {"4294967295", "1000000000", "007", "x"}) {
+    std::vector<std::string> problems, asked;
+    const Switch s = RunOnline({{"DOA4_RPO_SIM_SEED", v}}, true, &problems, &asked);
+    CHECK(s.rpo_sim_seed == 1 && problems.size() == 1 && problems[0] == SeedProblem(v));
+  }
+}
+
+// ---- Task 8b, Part 1 (D3): DOA4_RPO_SIM_DROP_END_ACKS, read as the two above ----
+static void DropEndAcksIgnoredWhenNotAllowed() {
+  for (const char* v : {"1", "x"}) {  // a bad value is not read either: no problem
+    std::vector<std::string> problems, asked;
+    const Switch s = RunOnline({{"DOA4_RPO_SIM_DROP_END_ACKS", v}}, false, &problems, &asked);
+    CHECK(!s.rpo_sim_drop_end_acks && problems.empty());
+    CHECK(!Asked(asked, "DOA4_RPO_SIM_DROP_END_ACKS") && Asked(asked, "DOA4_RPO_SERVER"));
+  }
+}
+
+static void DropEndAcksParsedWhenAllowed() {
+  {
+    std::vector<std::string> problems, asked;
+    const Switch s = RunOnline({{"DOA4_RPO_SIM_DROP_END_ACKS", "1"}}, true, &problems, &asked);
+    CHECK(s.rpo_sim_drop_end_acks);
+    CHECK(problems.empty() && s.rpo_sim.empty() && s.rpo_sim_seed == 1);  // and it is on alone
+    CHECK(Asked(asked, "DOA4_RPO_SIM_DROP_END_ACKS"));
+  }
+  for (const Env& env : {Env{}, Env{{"DOA4_RPO_SIM_DROP_END_ACKS", ""}}}) {  // empty is unset
+    std::vector<std::string> problems, asked;
+    const Switch s = RunOnline(env, true, &problems, &asked);
+    CHECK(!s.rpo_sim_drop_end_acks && problems.empty());
+  }
+  for (const char* v : {"0", "2", "01", "11", "1 ", " 1", "-1", "true", "1,0,0"}) {
+    std::vector<std::string> problems, asked;
+    const Switch s = RunOnline({{"DOA4_RPO_SIM_DROP_END_ACKS", v}}, true, &problems, &asked);
+    CHECK(!s.rpo_sim_drop_end_acks);
+    CHECK(problems.size() == 1 && problems[0] == "DOA4_RPO_SIM_DROP_END_ACKS=" + std::string(v) + " is not 1");
+  }
+  {  // a byte that is not printable is shown as a hex escape
+    const std::string v = std::string("1") + char(2);
+    std::vector<std::string> problems, asked;
+    RunOnline({{"DOA4_RPO_SIM_DROP_END_ACKS", v}}, true, &problems, &asked);
+    CHECK(problems.size() == 1 &&
+          problems[0] == "DOA4_RPO_SIM_DROP_END_ACKS=" + doa4::rp::Printable(v) + " is not 1");
+  }
+}
+
+// Through Parse, by build; and a switch refused for another reason keeps nothing of it.
+static void ParseDropEndAcksByBuild() {
+  std::vector<std::string> asked;
+  const Switch s = RunAsked(Online({{"DOA4_RPO_SIM_DROP_END_ACKS", "1"}}), &asked);
+  const Switch bad = Run(Online({{"DOA4_RPO_SIM_DROP_END_ACKS", "0"}}));
+  CHECK(s.mode == Mode::kOnline && s.problem.empty());
+#ifdef DOA4_RPO_RELEASE
+  CHECK(!s.rpo_sim_drop_end_acks && !Asked(asked, "DOA4_RPO_SIM_DROP_END_ACKS"));
+  CHECK(bad.mode == Mode::kOnline && bad.problem.empty());
+#else
+  CHECK(s.rpo_sim_drop_end_acks && Asked(asked, "DOA4_RPO_SIM_DROP_END_ACKS"));
+  CHECK(Refused(bad, "DOA4_RPO_SIM_DROP_END_ACKS"));
+#endif
+  CHECK(Refused(Run(Online({{"DOA4_RPO_SIM_DROP_END_ACKS", "1"}, {"DOA4_RPO_UDP_PORT", "x"}})), "DOA4_RPO_UDP_PORT"));
+}
+
+// Through Parse: the production call passes allow_sim false in the release build only.
+static void ParsePassesAllowSimByBuild() {
+  std::vector<std::string> asked;
+  const Switch s = RunAsked(Online({{"DOA4_RPO_SIM", "40,5,2"}, {"DOA4_RPO_SIM_SEED", "7"}}), &asked);
+  CHECK(s.mode == Mode::kOnline && s.problem.empty());
+#ifdef DOA4_RPO_RELEASE
+  CHECK(s.rpo_sim.empty() && s.rpo_sim_seed == 1 && !Asked(asked, "DOA4_RPO_SIM") &&
+        !Asked(asked, "DOA4_RPO_SIM_SEED"));
+#else
+  CHECK(s.rpo_sim == "40,5,2" && s.rpo_sim_seed == 7 && Asked(asked, "DOA4_RPO_SIM"));
+#endif
+}
+
 int main(int argc, char** argv) {
   // the runner passes the define this exe was meant to get: a compile line that lost it builds another variant
   CHECK(argc == 2 && std::string_view(argv[1]) == kVariantDefine);
+  SimIgnoredWhenNotAllowed();
+  SimParsedWhenAllowed();
+  ParsePassesAllowSimByBuild();
+  DropEndAcksIgnoredWhenNotAllowed();
+  DropEndAcksParsedWhenAllowed();
+  ParseDropEndAcksByBuild();
   namespace fs = std::filesystem;
   std::error_code ec;
   const fs::path root = fs::temp_directory_path(ec) / ("doa4_rp_switch_test_" + std::to_string(RP_GETPID()));

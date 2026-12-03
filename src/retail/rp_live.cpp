@@ -73,6 +73,7 @@ const char* TestSwitch(const char* name);
 #include "rp_storage.h"
 #include "rp_verify.h"
 #include "rpo_live.h"
+#include "rpo_match_hooks.h"  // match-wait Task 5: OnFrameTop
 #include "rpo_sessions.h"
 
 namespace doa4::rp::live {
@@ -2996,7 +2997,7 @@ void Install(const Switch& sw) {
   }
 }
 
-void OnFrame(uint8_t*) {
+void OnFrame(uint8_t* base) {
   State& s = St();
   std::vector<Notification> due;
   std::optional<Notification> live_now;
@@ -3017,6 +3018,8 @@ void OnFrame(uint8_t*) {
   // M1 B3 (R314): the board holds' step, right after the rooms' frame step so this frame's Puts are seen, with no lock
   // of the stand-in held (BoardStep takes overlapped_mu itself, never mu)
   if (online && BoardHoldsOn()) BoardStep();
+  // Match-wait Task 5: the frame-top wait (rpo_match_hooks.h), after the rooms' step, with no lock of the stand-in held
+  if (online) rpo::match::OnFrameTop(base, async::NowMs());
   {
     std::lock_guard<std::mutex> lock(s.mu);
     if (g_online_order_pending) {

@@ -73,6 +73,10 @@
 #include "rpo_stats.h"  // Task 16b: the boards cache's types
 #include "rpo_wire.h"
 
+namespace doa4::rpo {
+class Carrier;  // rpo_carrier.h (Task 5: MatchCarrier)
+}  // namespace doa4::rpo
+
 namespace doa4::rpo::live {
 
 enum class Start { kOnline, kOffline, kRefusedToStart };
@@ -351,6 +355,29 @@ uint32_t FinishGameCreate(uint32_t ticket);
 // 0x000B0015 end (sdk-ro xgi_app.cpp; leave per the proof's read, task-7-calls-read.md:278); no value for any other.
 std::optional<uint8_t> ReportTypeFor(uint32_t message);
 uint64_t CurrentSid();  // 0 = none (a session id always has its top byte 0x80)
+
+// Match-wait plan Task 5 (ruling P5-6), for rpo_match_hooks.cpp's frame-top wait (the frame step's thread); its
+// scheduler hook (Task 8a) calls MatchCarrier too:
+// MatchCarrier = the process carrier while it runs, else nullptr. InRoom = Online() && CurrentSid() != 0 &&
+// MatchCarrier() != nullptr. SetMatchRepeats stores clamp(k, 0, 4) (initially 4), which the carrier of an online start
+// reads as CarrierConfig::repeats; this file names no cvar (host runners link it), the hook file passes the cvar's value
+// every frame.
+Carrier* MatchCarrier();
+bool InRoom();
+void SetMatchRepeats(int k);
+// Match-wait plan Task 7: the guard of GamePort's Recv (rpo_match.h GameMayTake). SetMatchBlock gives the host address
+// of the game's netmatch block (at least match::kNetmatchReadSize bytes, readable for the process's life);
+// rpo_match_hooks.cpp calls it every frame. The guard is OFF until it was called: Recv then hands every datagram on (a
+// host runner that never calls it sees Recv as before). NonmemberInputs: the datagrams Recv refused, process-wide,
+// never reset but by ResetForTest; it includes malformed ones from members, illegal start controls and ready words from
+// anyone (Task 7b), and a real fighter's late inputs after the game clears its table's ids (sub_8242F060), so a small
+// number at a match's end is not an attack. MatchGuardOn: false until Recv first judged a datagram against the block,
+// then true for good (ResetForTest, host tests only, puts all of this back to its start, and SetMatchRepeats' value to
+// 4; Task 8a m6). The block also turns on Send's keeping of the end notice (KeepEndNotice; ResendEnd below).
+// All three on any thread.
+void SetMatchBlock(const uint8_t* netmatch);
+uint32_t NonmemberInputs();
+bool MatchGuardOn();
 bool Hosting();
 // Release plan Task 3 (DV4; rulings T3-R1, S2): the hook runs once each time the current sid moves from 0 to non-zero,
 // at BeginCreate and BeginJoin (a pending room counts as a room, the definition the Online tab's retail_room uses:
@@ -372,7 +399,39 @@ bool IsOwnUser(uint32_t user_index, uint64_t xuid, bool online, int copy_index);
 
 // The room carrier as the game's socket sees it (rpo_net.h CarrierPort): Send/Recv through the process carrier
 // (false with none), IsMember from the cached MEMBERS of the current sid (our own number left out), Self() = Number().
+// With the test switch DOA4_RPO_SIM_DROP_END_ACKS=1 (rp_switch.h; off by default, never read in the release build) Send
+// loses some end acknowledgements (match-wait Task 8b; rpo_match.h EndAckDropper, over SetClockForTest's clock): it
+// returns true for such a one without handing it to the carrier, and logs "test: end ack dropped".
+// Send also keeps a copy of the lead's end notice of the match that is ending now (ResendEnd below); it hands every
+// datagram on unchanged, kept or not.
+// Recv skips the datagrams the match guard refuses (SetMatchBlock above) and returns the next one: of the whole ring, or, while
+// an InputsOnly (below) lives on the calling thread, of that match's plain inputs only.
 net::CarrierPort& GamePort();
+
+// Match-wait plan Task 8a: while an InputsOnly lives on this thread, GamePort().Recv takes from
+// Carrier::RecvInputForGame(match_id), through the same guard (an input it refuses is gone, as on the normal route, and
+// counts in NonmemberInputs; the next one is asked for); without one, from RecvForGame. Not shared between threads
+// (thread_local in rpo_live.cpp: the take does not yield). Nothing nests today; an inner one on the same thread changes
+// nothing and does not end the outer one.
+class InputsOnly {
+ public:
+  explicit InputsOnly(uint64_t match_id);
+  ~InputsOnly();
+  InputsOnly(const InputsOnly&) = delete;
+  InputsOnly& operator=(const InputsOnly&) = delete;
+
+ private:
+  bool owner_ = false;
+};
+
+// Match-wait plan Task 8b Part 2, for rpo_match_hooks.cpp's OnFrameTop (any thread): the lead's kept end notice
+// (rpo_match.h EndKeep). GamePort's Send keeps it when a match block is set (SetMatchBlock), the datagram is an end
+// notice and the block reads state 2 with the datagram's id (rpo_match.h IsEndNotice, IsCurrentEndNotice), whether or not
+// the carrier takes it. ResendEnd: the notice kept for match_id to each kept destination, through Carrier::SendFromGame
+// (not through Send: it is not kept again and the drop switch does not see it); returns how many of them SendFromGame
+// took (members), 0 with no carrier or nothing kept for that id. ClearEnd forgets it.
+int ResendEnd(uint64_t match_id);
+void ClearEnd();
 
 // The latest MEMBERS of the current sid (names sanitised), for Task 15; no value with none.
 std::optional<wire::Members> CurrentMembers();

@@ -1,0 +1,574 @@
+// Repeated inputs in DOA ONLINE room matches: the bundle codec (see rpo_match.h for the layouts and the rules).
+
+#include "rpo_match.h"
+
+#include <algorithm>
+#include <bit>
+
+#include "rpo_delay.h"  // constexprs only: nothing here links rpo_delay.cpp
+
+namespace doa4::rpo::match {
+
+namespace {
+
+uint64_t ReadBE(std::span<const uint8_t> d, size_t at, int width) {
+  uint64_t v = 0;
+  for (int i = 0; i < width; ++i) v = (v << 8) | d[at + i];
+  return v;
+}
+
+void PutBE16(Bytes& b, size_t v) {
+  b.push_back(static_cast<uint8_t>(v >> 8));
+  b.push_back(static_cast<uint8_t>(v));
+}
+
+}  // namespace
+
+std::optional<InputInfo> ParseInput(std::span<const uint8_t> d) {
+  if (d.size() < 53) return std::nullopt;
+  if (d[2] != 9) return std::nullopt;
+  if (ReadBE(d, 11, 2) != 0) return std::nullopt;
+  const uint64_t len = ReadBE(d, 0, 2);
+  if (len < 23 || (len - 23) % 28 != 0) return std::nullopt;
+  const uint64_t count = (len - 23) / 28;
+  // `count < 1` (and `len < 23` above) are redundant: count 0 means +0 = 23 and exactly 25 bytes, which the 53-byte
+  // floor at the top already refuses. Kept as the stated rule; ParseInputRefusesCount0 documents it.
+  if (count < 1 || count > 4) return std::nullopt;
+  if (d.size() != len + 2) return std::nullopt;
+  InputInfo info;
+  info.match_id = ReadBE(d, 3, 8);
+  info.sender = ReadBE(d, 13, 8);
+  info.frame = static_cast<uint32_t>(ReadBE(d, 21, 4));
+  if (info.frame & 0x80000000u) return std::nullopt;
+  return info;
+}
+
+bool IsBundle(std::span<const uint8_t> d) { return d.size() >= 2 && ReadBE(d, 0, 2) == kBundleMagic; }
+
+Bytes PackBundle(std::span<const uint8_t> primary, std::span<const Bytes> repeats_oldest_first) {
+  if (repeats_oldest_first.empty()) return Bytes(primary.begin(), primary.end());
+  Bytes b;
+  PutBE16(b, kBundleMagic);
+  b.push_back(kBundleVersion);
+  b.push_back(static_cast<uint8_t>(1 + repeats_oldest_first.size()));
+  PutBE16(b, primary.size());
+  b.insert(b.end(), primary.begin(), primary.end());
+  for (const Bytes& r : repeats_oldest_first) {
+    PutBE16(b, r.size());
+    b.insert(b.end(), r.begin(), r.end());
+  }
+  return b;
+}
+
+std::optional<Unpacked> UnpackBundle(std::span<const uint8_t> d) {
+  if (d.size() < 4) return std::nullopt;
+  if (ReadBE(d, 0, 2) != kBundleMagic) return std::nullopt;
+  if (d[2] != kBundleVersion) return std::nullopt;
+  const size_t n = d[3];
+  if (n == 0) return std::nullopt;
+  if (n > kMaxRepeats + 1) return std::nullopt;
+  std::vector<std::span<const uint8_t>> pieces;
+  size_t pos = 4;
+  // The two overrun guards below (like the size checks above and in ParseInput and IsBundle) are memory-safety guards:
+  // the host test pins them only through the hardened build (/D_MSVC_STL_HARDENING=1 in run_rpo_match_test.bat), which
+  // traps on the out-of-range read a removed guard allows. Without that flag, removing one changes no test result (the
+  // leftover-bytes check refuses the same fixtures), so dropping the flag silently unpins them.
+  for (size_t i = 0; i < n; ++i) {
+    if (d.size() - pos < 2) return std::nullopt;
+    const size_t len = static_cast<size_t>(ReadBE(d, pos, 2));
+    pos += 2;
+    if (d.size() - pos < len) return std::nullopt;
+    pieces.push_back(d.subspan(pos, len));
+    pos += len;
+  }
+  if (pos != d.size()) return std::nullopt;
+  const std::optional<InputInfo> primary = ParseInput(pieces[0]);
+  if (!primary) return std::nullopt;
+  Unpacked out;
+  out.primary.assign(pieces[0].begin(), pieces[0].end());
+  for (size_t i = 1; i < n; ++i) {
+    const std::optional<InputInfo> rep = ParseInput(pieces[i]);
+    if (!rep) return std::nullopt;
+    if (rep->sender != primary->sender) return std::nullopt;
+    if (rep->match_id != primary->match_id) return std::nullopt;
+    out.repeats.emplace_back(pieces[i].begin(), pieces[i].end());
+  }
+  return out;
+}
+
+// ---- Task 3 (see rpo_match.h for the rules) ----
+
+bool ArrivalTable::Note(uint32_t from_member, const InputInfo& in) {
+  Row* row = nullptr;
+  for (size_t i = 0; i < n_rows_; ++i) {
+    if (rows_[i].from_member == from_member) row = &rows_[i];
+  }
+  if (row == nullptr) {
+    if (n_rows_ < kArrivalRows) {
+      row = &rows_[n_rows_++];
+    } else {
+      // Full: take over the row whose last accepted note is oldest. Every row has one (a row is made only by a Note
+      // that is accepted), so last_seq orders them.
+      row = &rows_[0];
+      for (size_t i = 1; i < n_rows_; ++i) {
+        if (rows_[i].last_seq < row->last_seq) row = &rows_[i];
+      }
+    }
+    *row = Row{};
+    row->from_member = from_member;
+    row->sender = in.sender;
+    row->match_id = in.match_id;
+  }
+  if (row->has_replaced && in.match_id == row->replaced_id) return false;
+  if (in.match_id != row->match_id) {
+    row->replaced_id = row->match_id;
+    row->has_replaced = true;
+    row->has_frames = false;
+    row->match_id = in.match_id;
+  }
+  if (in.sender != row->sender) {
+    row->sender = in.sender;
+    row->has_frames = false;
+  }
+  if (!row->has_frames) {
+    row->has_frames = true;
+    row->highest = in.frame;
+    row->seen = 1;
+  } else if (in.frame > row->highest) {
+    const uint32_t ahead = in.frame - row->highest;
+    row->seen = ahead >= kArrivalWindow ? 0 : row->seen << ahead;
+    row->seen |= 1;
+    row->highest = in.frame;
+  } else {
+    const uint32_t behind = row->highest - in.frame;
+    if (behind >= kArrivalWindow) return false;  // so the shift below is by 0..63 (kArrivalWindow <= 64)
+    const uint64_t bit = uint64_t{1} << behind;
+    if (row->seen & bit) return false;
+    row->seen |= bit;
+  }
+  row->last_seq = ++seq_;
+  return true;
+}
+
+bool ArrivalTable::Has(uint64_t match_id, uint64_t sender, uint32_t frame) const {
+  for (size_t i = 0; i < n_rows_; ++i) {
+    const Row& r = rows_[i];
+    if (r.match_id != match_id) continue;
+    if (r.sender != sender) continue;
+    if (!r.has_frames || frame > r.highest) continue;
+    const uint32_t behind = r.highest - frame;
+    if (behind >= kArrivalWindow) continue;
+    if (r.seen & (uint64_t{1} << behind)) return true;
+  }
+  return false;
+}
+
+uint32_t ArrivalTable::LastNoteSeq(uint64_t sender) const {
+  uint32_t best = 0;
+  for (size_t i = 0; i < n_rows_; ++i) {
+    if (rows_[i].sender == sender && rows_[i].last_seq > best) best = rows_[i].last_seq;
+  }
+  return best;
+}
+
+void ArrivalTable::Clear() { n_rows_ = 0; }
+
+bool ShouldWait(const WaitInputs& w) {
+  return w.online_room && w.in_scope && w.state == 3 && w.members == 2 && w.end_armed == 0 && w.local_is_member &&
+         !w.others_ready && w.cap_ms > 0;
+}
+
+bool GiveUp::Armed(uint32_t last_note_seq) {
+  if (!given_up_) return true;
+  if (last_note_seq > seq_at_give_up_) {
+    given_up_ = false;
+    return true;
+  }
+  return false;
+}
+
+void GiveUp::OnWaitEnd(bool hit_cap, uint32_t last_note_seq) {
+  if (!hit_cap) {
+    count_ = 0;
+    return;
+  }
+  if (++count_ >= kGiveUpAfter) {
+    given_up_ = true;
+    seq_at_give_up_ = last_note_seq;
+    count_ = 0;
+    pending_ = true;
+  }
+}
+
+void GiveUp::OnFrameWithoutWait(bool others_ready) {
+  if (others_ready) count_ = 0;
+}
+
+void GiveUp::Reset() {
+  count_ = 0;
+  given_up_ = false;
+  pending_ = false;
+}
+
+bool GiveUp::JustGaveUp() {
+  const bool was = pending_;
+  pending_ = false;
+  return was;
+}
+
+std::string MeterLine(const MeterSecond& m, int delay, Scope scope) {
+  std::string s = "match-meter scope=";
+  s += scope == Scope::kFight ? "fight" : "select";
+  s += " delay=" + std::to_string(delay);
+  s += " ticks=" + std::to_string(m.ticks);
+  s += " frames=" + std::to_string(m.frames);
+  s += " stalls=" + std::to_string(m.stalls);
+  s += " waits=" + std::to_string(m.waits);
+  s += " wait_us=" + std::to_string(m.wait_us_total);
+  s += " wait_max_us=" + std::to_string(m.wait_us_max);
+  s += " capped=" + std::to_string(m.capped);
+  s += " late=" + std::to_string(m.late);
+  s += " rep_used=" + std::to_string(m.rep_used);
+  s += " bundles_bad=" + std::to_string(m.bundles_bad);
+  s += " gave_up=" + std::to_string(m.gave_up);
+  s += " taken=" + std::to_string(m.taken);
+  for (int i = 0; i < 3; ++i) s += " t" + std::to_string(i) + "=" + std::to_string(m.t[i]);
+  for (int i = 0; i < 3; ++i) s += " s" + std::to_string(i) + "=" + std::to_string(m.s[i]);
+  return s;
+}
+
+// ---- Task 5 (see rpo_match.h for the rules) ----
+
+namespace {
+
+uint32_t At32(const uint8_t* p, uint32_t at) {
+  return (uint32_t(p[at]) << 24) | (uint32_t(p[at + 1]) << 16) | (uint32_t(p[at + 2]) << 8) | uint32_t(p[at + 3]);
+}
+
+uint64_t At64(const uint8_t* p, uint32_t at) { return (uint64_t(At32(p, at)) << 32) | At32(p, at + 4); }
+
+uint32_t IdsRead(uint32_t members) { return members < kNmMaxIds ? members : kNmMaxIds; }
+
+}  // namespace
+
+NetmatchView ReadNetmatch(const uint8_t* netmatch) {
+  NetmatchView v;
+  v.state = At32(netmatch, kNmState);
+  v.members = At32(netmatch, kNmMembers);
+  v.match_id = At64(netmatch, kNmMatchId);
+  const uint32_t n = IdsRead(v.members);
+  for (uint32_t i = 0; i < n; ++i) v.ids[i] = At64(netmatch, kNmIds + 8 * i);
+  v.tick = At32(netmatch, kNmTick);
+  for (uint32_t k = 0; k < 32; ++k) v.bits[k] = netmatch[kNmBits + k];
+  v.stall = At32(netmatch, kNmStall);
+  v.end_armed = At32(netmatch, kNmEndArmed);
+  v.delay = At32(netmatch, kNmDelay);
+  return v;
+}
+
+LocalMember FindLocal(const NetmatchView& v, uint64_t local_id) {
+  if (local_id == 0) return {};
+  const uint32_t n = IdsRead(v.members);
+  for (uint32_t i = 0; i < n; ++i) {
+    if (v.ids[i] == local_id) return {true, i};
+  }
+  return {};
+}
+
+std::optional<uint32_t> LocalIdAt(uint32_t p) {
+  if (p == 0 || p > 0xFFFFFFFFu - 4343) return std::nullopt;  // the 8 bytes at p + 4336 end at or below 2^32
+  return p + kLocalIdOffset;
+}
+
+WaitInputs ReadWaitInputs(const NetmatchView& v, uint64_t local_id, bool online_room, bool in_scope, int cap_ms,
+                          const std::function<bool(uint64_t sender, uint32_t frame)>& has_input) {
+  WaitInputs w;
+  w.online_room = online_room;
+  w.in_scope = in_scope;
+  w.state = v.state;
+  w.members = v.members;
+  w.end_armed = v.end_armed;
+  w.cap_ms = cap_ms;
+  const LocalMember me = FindLocal(v, local_id);
+  w.local_is_member = me.is_member;
+  if (!me.is_member) return w;  // others_ready stays false
+  const uint32_t t = v.tick + 1;  // the next lockstep tick (wraps)
+  const uint8_t bits = v.bits[t & 31];
+  const uint32_t n = IdsRead(v.members);
+  bool ready = true;
+  for (uint32_t i = 0; i < n && ready; ++i) {
+    if (i == me.index) continue;
+    if (bits & (1u << i)) continue;  // the game already holds member i's input for T
+    ready = has_input(v.ids[i], t);
+  }
+  w.others_ready = ready;
+  return w;
+}
+
+WaitResult WaitForOthers(int cap_ms, const std::function<int64_t()>& now_us, const std::function<bool()>& others_ready,
+                         const std::function<bool(int64_t remaining_us)>& wait) {
+  WaitResult r;
+  if (cap_ms <= 0) return r;
+  const int64_t entry = now_us();
+  const int64_t deadline = entry + int64_t(cap_ms) * 1000;  // once: a wait that returns early never moves it
+  while (true) {
+    if (others_ready()) break;  // checked first: ready at the deadline is not a capped wait
+    const int64_t remaining = deadline - now_us();
+    if (remaining <= 0) {
+      r.hit_cap = true;
+      break;
+    }
+    wait(remaining);  // its result is only a hint (ruling P4-3): the loop re-checks either way
+  }
+  const int64_t waited = now_us() - entry;
+  r.waited_us = waited <= 0 ? 0 : waited >= int64_t(UINT32_MAX) ? UINT32_MAX : uint32_t(waited);
+  return r;
+}
+
+void ScopeLatch::OnStep(bool fight) {
+  ran_ = true;
+  if (fight) fight_ = true;
+}
+
+bool ScopeLatch::TakeForFrame(int scope_cvar) {
+  const bool in = ran_ && (scope_cvar >= 1 || fight_);
+  last_fight_ = fight_;
+  ran_ = false;
+  fight_ = false;
+  return in;
+}
+
+bool ScopeLatch::LastTakeWasFight() const { return last_fight_; }
+
+std::string RoleLine(LocalMember me, uint32_t members, bool xuid_match) {
+  std::string s = "match-wait role ";
+  s += me.is_member ? "member=" + std::to_string(me.index) + " of " : std::string("watcher of ");
+  s += std::to_string(members);
+  s += xuid_match ? " xuid_match=1" : " xuid_match=0";
+  return s;
+}
+
+std::string GaveUpLine(uint32_t tick) {
+  return "match-wait gave up after " + std::to_string(kGiveUpAfter) + " capped, tick " + std::to_string(tick);
+}
+
+uint32_t StepTickDelta(uint64_t id_before, uint64_t id_after, uint32_t tick_before, uint32_t tick_after) {
+  if (id_before != id_after || tick_after < tick_before) return 0;
+  return tick_after - tick_before;
+}
+
+int ClampMatchWaitMs(int v) { return v < 0 ? 0 : v > 16 ? 16 : v; }
+int ClampMatchRepeats(int v) { return v < 0 ? 0 : v > 4 ? 4 : v; }
+int ClampMatchScope(int v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+
+bool MatchIdWatch::Changed(uint64_t id) {
+  if (has_ && id == last_) return false;
+  has_ = true;
+  last_ = id;
+  return true;
+}
+
+bool RoleOnce::Due(uint64_t match_id, uint32_t state) {
+  if (has_ && match_id == done_) return false;
+  if (state != 3) return false;
+  has_ = true;
+  done_ = match_id;
+  return true;
+}
+
+void MeterWindow::Start(int64_t now_us) { start_ = now_us; }
+
+bool MeterWindow::Due(int64_t now_us) {
+  if (now_us - start_ < kMeterPeriodUs) return false;
+  start_ = now_us;
+  return true;
+}
+
+FrameWaitOut FrameWait(const WaitInputs& w, const NetmatchView& v, const LocalMember& me, GiveUp& giveup,
+                       const std::function<uint32_t(uint64_t sender)>& last_input_seq,
+                       const std::function<WaitResult()>& run_wait) {
+  // The OTHER member's sequence number, read once (used only with 2 members: F14).
+  const uint32_t seq = (v.members == 2 && me.is_member && me.index < 2) ? last_input_seq(v.ids[1 - me.index]) : 0;
+  FrameWaitOut out;
+  if (ShouldWait(w) && giveup.Armed(seq)) {  // ShouldWait first: Armed only on a frame that waits
+    const WaitResult r = run_wait();
+    giveup.OnWaitEnd(r.hit_cap, seq);  // hit_cap false = the input arrived (D14)
+    out.waited = true;
+    out.hit_cap = r.hit_cap;
+    out.waited_us = r.waited_us;
+    out.gave_up = giveup.JustGaveUp();  // read right after OnWaitEnd, on the frame of the give-up
+  } else {
+    giveup.OnFrameWithoutWait(w.others_ready);
+  }
+  return out;
+}
+
+// ---- Task 8a (see rpo_match.h for the rules) ----
+
+StepClass ClassifyStep(const NetmatchView& v, uint64_t local_id, bool online_room,
+                       const std::function<bool(uint64_t sender, uint32_t frame)>& has_input) {
+  const LocalMember me = FindLocal(v, local_id);
+  if (!online_room || v.state != 3 || v.members != 2 || !me.is_member) return StepClass::kNone;
+  const uint32_t other = 1 - me.index;  // members == 2, so FindLocal's index is 0 or 1
+  const uint32_t t = v.tick + 1;        // the next lockstep tick (wraps)
+  if (v.bits[t & 31] & (1u << other)) return StepClass::kBit;
+  return has_input(v.ids[other], t) ? StepClass::kTable : StepClass::kNeither;
+}
+
+bool ShouldTake(StepClass cls, const NetmatchView& v, bool in_scope, int cap_ms) {
+  return cls == StepClass::kTable && in_scope && v.end_armed == 0 && cap_ms > 0;
+}
+
+int TakeInputs(int max, const std::function<int()>& recv_one, const std::function<void(int)>& dispatch) {
+  int dispatched = 0;
+  for (int i = 0; i < max; ++i) {
+    const int n = recv_one();
+    if (n <= 0) break;
+    if (n < 21) continue;  // the game's own rule
+    dispatch(n);
+    ++dispatched;
+  }
+  return dispatched;
+}
+
+// ---- Task 7 (see rpo_match.h for the rules) ----
+
+// A wider Manual range would send delays this guard refuses: every match made with one would stall at its start.
+static_assert(delay::kMinFrames >= kStartDelayMin && delay::kMaxFrames <= kStartDelayMax);
+static_assert(kReadyWishMax == static_cast<uint32_t>(kStartDelayMax));
+
+bool LegalStart(std::span<const uint8_t> d) {
+  if (d.size() < 45) return false;
+  if (ReadBE(d, 37, 4) != 0x3F800000u) return false;  // the copy count, 1.0f
+  const float frames = std::bit_cast<float>(static_cast<uint32_t>(ReadBE(d, 41, 4)));
+  for (int n = kStartDelayMin; n <= kStartDelayMax; ++n) {
+    if (frames == static_cast<float>(n)) return true;
+  }
+  return false;
+}
+
+bool LegalReady(std::span<const uint8_t> d) {
+  if (d.size() < 26 || d[21] != 1) return true;
+  const uint32_t word = static_cast<uint32_t>(ReadBE(d, 22, 4));
+  if (word <= kReadyWishMax) return true;
+  const uint32_t low = word & ~delay::kMarkTagMask;
+  return (word & delay::kMarkTagMask) == delay::kMarkTag && low >= static_cast<uint32_t>(delay::kMarkLowest) &&
+         low <= static_cast<uint32_t>(delay::kMaxFrames);
+}
+
+bool GameMayTake(std::span<const uint8_t> d, const NetmatchView& v) {
+  if (d.size() < 3) return true;
+  if (d[2] == 8) return LegalReady(d);
+  if (d[2] != 9) return true;
+  if (d.size() < 25) return false;
+  const uint32_t frame = static_cast<uint32_t>(ReadBE(d, 21, 4));
+  if (frame == 0xFFFFFFFFu) return LegalStart(d);  // the start control
+  if (frame & 0x80000000u) return true;            // any other control
+  const std::optional<InputInfo> in = ParseInput(d);
+  if (!in) return false;
+  const uint32_t n = IdsRead(v.members);
+  for (uint32_t i = 0; i < n; ++i) {
+    if (v.ids[i] == in->sender) return true;
+  }
+  return false;
+}
+
+bool RecvGuarded(const std::function<bool(Bytes*, uint32_t*)>& next,
+                 const std::function<std::optional<NetmatchView>()>& view, Bytes* d, uint32_t* from,
+                 uint32_t* refused) {
+  std::optional<NetmatchView> v;
+  bool asked = false;
+  while (next(d, from)) {
+    if (!asked) v = view();
+    asked = true;
+    if (!v || GameMayTake(*d, *v)) return true;
+    ++*refused;
+  }
+  return false;
+}
+
+std::optional<std::string> GuardLine::Due(uint32_t total, int64_t now_us) {
+  if (total == last_total_) return std::nullopt;
+  if (has_line_ && now_us - last_line_us_ < kMeterPeriodUs) return std::nullopt;
+  has_line_ = true;
+  last_total_ = total;
+  last_line_us_ = now_us;
+  return "match-guard nonmember_inputs=" + std::to_string(total);
+}
+
+// ---- Task 8b, Part 1 (see rpo_match.h for the rules) ----
+
+bool IsEndAck(std::span<const uint8_t> d) { return d.size() >= 25 && d[2] == 9 && ReadBE(d, 21, 4) == 0xFFFFFFFCu; }
+
+bool EndAckDropper::Drop(std::span<const uint8_t> d, uint32_t now_ms) {
+  if (!IsEndAck(d)) return false;
+  const bool drop = !last_ms_ || uint32_t(now_ms - *last_ms_) >= 1000;
+  last_ms_ = now_ms;  // dropped or not
+  return drop;
+}
+
+// ---- Task 8b, Part 2 (see rpo_match.h for the rules) ----
+
+bool IsEndNotice(std::span<const uint8_t> d) {
+  return d.size() >= 25 && d[2] == 9 && ReadBE(d, 21, 4) == 0xFFFFFFFDu;
+}
+
+bool IsCurrentEndNotice(std::span<const uint8_t> d, const NetmatchView& v) {
+  return v.state == 2 && ReadBE(d, 3, 8) == v.match_id;
+}
+
+void EndKeep::Note(uint64_t id, std::span<const uint8_t> d, uint32_t to) {
+  if (!has_ || id_ != id) to_.clear();
+  has_ = true;
+  id_ = id;
+  d_.assign(d.begin(), d.end());
+  if (to_.size() < kEndKeepMax && std::find(to_.begin(), to_.end(), to) == to_.end()) to_.push_back(to);
+}
+
+bool EndKeep::For(uint64_t id, Bytes* d, std::vector<uint32_t>* to) const {
+  if (!has_ || id_ != id) return false;
+  *d = d_;
+  *to = to_;
+  return true;
+}
+
+void EndKeep::Clear() { *this = {}; }
+
+EndResend::Act EndResend::OnFrame(uint32_t state, uint64_t match_id) {
+  const bool same_id = has_id_ && id_ == match_id;
+  has_id_ = true;
+  id_ = match_id;
+  if (state != 2 || !same_id) {
+    const bool left = count_ > 0 && sent_ > 0;  // sent_ alone may be the last count's
+    count_ = 0;
+    return left ? Act::kLeft : Act::kNone;
+  }
+  if (count_ == 0) {  // a new count
+    sent_ = 0;
+    gave_up_ = false;
+  }
+  if (gave_up_) return Act::kNone;
+  if (++count_ % kEndResendEvery != 0) return Act::kNone;
+  if (sent_ < kEndResendMax) {
+    ++sent_;
+    return Act::kSend;
+  }
+  gave_up_ = true;
+  return Act::kGaveUp;
+}
+
+void EndResend::Reset() { *this = {}; }
+
+std::string EndResendLine(int to, uint64_t match_id) {
+  std::string s = "match-end resend to=" + std::to_string(to) + " id=";
+  for (int shift = 60; shift >= 0; shift -= 4) s += "0123456789abcdef"[(match_id >> shift) & 15];
+  return s;
+}
+
+std::string EndLeftLine(uint32_t sent) {
+  return "match-end left state 2 after " + std::to_string(sent) + " resends";
+}
+
+std::string EndGaveUpLine() { return "match-end resend gave up after " + std::to_string(kEndResendMax); }
+
+}  // namespace doa4::rpo::match

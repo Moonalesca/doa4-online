@@ -151,6 +151,19 @@ class FakeServer {
     return n;
   }
 
+  // Match-wait Task 8a (additive): `d` as one datagram from the fake's UDP socket to the last UDP peer (the sender of
+  // the last datagram the fake received). False before any peer is known or when the send failed. Any thread.
+  bool SendUdp(const std::vector<uint8_t>& d) {
+    sockaddr_in to{};
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      if (!udp_has_peer_) return false;
+      to = udp_peer_;
+    }
+    return sendto(us_, reinterpret_cast<const char*>(d.data()), int(d.size()), 0,
+                  reinterpret_cast<const sockaddr*>(&to), sizeof to) == int(d.size());
+  }
+
   // ---- what the fake saw ----
   std::vector<Received> received() const {
     std::lock_guard<std::mutex> l(mu_);
@@ -694,6 +707,8 @@ class FakeServer {
       {
         std::lock_guard<std::mutex> l(mu_);
         udp_got_.push_back(d);
+        udp_peer_ = from;  // Task 8a: SendUdp's address
+        udp_has_peer_ = true;
         ticket = udp_ticket_;
         number = udp_number_;
       }
@@ -746,6 +761,8 @@ class FakeServer {
   std::vector<std::vector<uint8_t>> udp_got_;  // under mu_
   std::array<uint8_t, 16> udp_ticket_{};       // under mu_
   uint32_t udp_number_ = 0;                    // under mu_
+  sockaddr_in udp_peer_{};                     // under mu_ (Task 8a: SendUdp)
+  bool udp_has_peer_ = false;                  // under mu_
   // Task 14: the room script (under mu_)
   struct ScriptStep {
     uint8_t request_type = 0;

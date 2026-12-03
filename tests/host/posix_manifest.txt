@@ -12,7 +12,8 @@
 # outside a block compiled only on Windows (#ifdef _WIN32, #if defined(_WIN32), the #else of #ifndef _WIN32), and its
 # .bat is one clang-cl line that names only files of this repository. Its sources are that line's .cpp files. Its flags
 # are that line's /D options as -D, with /D_MSVC_STL_HARDENING=1 as -D_GLIBCXX_ASSERTIONS and the Windows-only
-# /D_WIN32_WINNT, /DWIN32_LEAN_AND_MEAN and /DNOMINMAX dropped, and a repository include folder as -I <folder>.
+# /D_WIN32_WINNT, /DWIN32_LEAN_AND_MEAN and /DNOMINMAX dropped, a repository include folder as -I <folder>, and
+# -fsanitize=<x> and -fsanitize-trap=<x> as they are (the same spelling for clang on Linux; no other -f option).
 # A run line's sources also make no call spelled the Microsoft way (_name( or name_s() outside such a block: a net
 # over spellings, which catches a _getpid() left unguarded, not a proof that the code compiles on Linux.
 #
@@ -96,6 +97,7 @@ rp_verify | tests/host/rp_verify_host_test.cpp src/retail/rp_verify.cpp | -D_GLI
 rpo_board_hold | tests/host/rpo_board_hold_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 rpo_costume_gate | tests/host/rpo_costume_gate_host_test.cpp src/retail/rpo_costume_gate.cpp | -D_GLIBCXX_ASSERTIONS
 rpo_delay | tests/host/rpo_delay_host_test.cpp src/retail/rpo_delay.cpp | -D_GLIBCXX_ASSERTIONS
+rpo_match | tests/host/rpo_match_host_test.cpp src/retail/rpo_match.cpp | -D_GLIBCXX_ASSERTIONS -fsanitize=undefined -fsanitize-trap=undefined
 rpo_paths | tests/host/rpo_paths_host_test.cpp src/retail/rpo_paths.cpp | -D_GLIBCXX_ASSERTIONS
 select_window | tests/host/select_window_host_test.cpp src/doa4_select_window.cpp src/doa4_suits_labels.cpp src/doa4_afs_overlay.cpp | -D_GLIBCXX_ASSERTIONS
 suits_bust | tests/host/suits_bust_test.cpp | -I src

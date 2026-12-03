@@ -21,6 +21,7 @@
 #include "rpo_carrier.h"
 #include "rpo_config.h"
 #include "rpo_costume_gate.h"  // Task 21: the capture's check at the start, the rooms feed the gate
+#include "rpo_match.h"   // match-wait Task 7: LivePort::Recv's guard and LivePort::Send's end notice
 #include "rpo_ping.h"    // Task 14: RttReportDue
 #include "rpo_stats.h"   // Task 16a: the player's own rows
 #include "rpo_unsent.h"  // Task 16a: the unsent stats writes
@@ -154,6 +155,28 @@ Process& P() {
   static Process* p = new Process;  // never destroyed: a hook may read it while the process exits
   return *p;
 }
+
+// Match-wait Task 5 (D6): K, the repeats packed with each input, as SetMatchRepeats last stored it (the cvar
+// rpo_match_repeats, passed by rpo_match_hooks.cpp every frame); 4 until then (the carrier's own default)
+std::atomic<int> g_match_repeats{4};
+
+// Match-wait Task 7 (rpo_live.h): the netmatch block SetMatchBlock gave, the refused total, and whether Recv has judged
+// a datagram against the block yet
+std::atomic<const uint8_t*> g_match_block{nullptr};
+std::atomic<uint32_t> g_nonmember_inputs{0};
+std::atomic<bool> g_match_guard_on{false};
+
+// Match-wait Task 8b: the test switch DOA4_RPO_SIM_DROP_END_ACKS (rp_switch.h) as an online start stored it, its
+// dropper, and the kept end notice (Part 2), the last two under their own mutex: a leaf, taken by LivePort::Send (any
+// guest thread), ResendEnd and ClearEnd with no other lock held, and nothing but the dropper and the keep is called
+// under it
+std::atomic<bool> g_sim_drop_end_acks{false};
+std::mutex g_end_ack_mu;
+match::EndAckDropper g_end_ack_dropper;
+match::EndKeep g_end_keep;
+
+// Match-wait Task 8a (rpo_live.h InputsOnly): the match id of this thread's outermost InputsOnly, or none
+thread_local std::optional<uint64_t> t_inputs_only;
 
 }  // namespace
 
@@ -423,6 +446,12 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
       c.udp_ticket = p.client->udp_ticket();
       c.allow_private = sw.rpo_allow_private;
       c.block_direct = sw.rpo_block_direct;  // Phase 6, Task 24b (F10): DOA4_RPO_BLOCK_DIRECT drops every DIRECT
+      // Match-wait Task 5 (P5-1, D6): the network simulator's test switch (empty in the release build: rp_switch never
+      // reads it there), and K read through SetMatchRepeats' atomic at every send
+      c.sim = sw.rpo_sim;
+      c.sim_seed = sw.rpo_sim_seed;
+      g_sim_drop_end_acks.store(sw.rpo_sim_drop_end_acks, std::memory_order_relaxed);  // Task 8b, as the two above
+      c.repeats = [] { return g_match_repeats.load(std::memory_order_relaxed); };
       if (!p.carrier) p.carrier = new Carrier;
       p.carrier->Start(c, log);
     }
@@ -555,6 +584,16 @@ void ResetForTest() {
   p.log = nullptr;
   p.notices_asked.store(0);
   p.notices_taken.store(0);
+  g_match_repeats.store(4);  // match-wait Task 8a m6: the four values' start
+  g_match_block.store(nullptr);
+  g_nonmember_inputs.store(0);
+  g_match_guard_on.store(false);
+  g_sim_drop_end_acks.store(false);  // Task 8b
+  {
+    std::lock_guard<std::mutex> l(g_end_ack_mu);
+    g_end_ack_dropper = {};
+    g_end_keep.Clear();
+  }
   ResetRoomsForTest();
   ResetBoardsForTest();
 }
@@ -1418,6 +1457,20 @@ uint64_t CurrentSid() {
   return r.sid;
 }
 
+// Match-wait Task 5 (rpo_live.h)
+Carrier* MatchCarrier() { return TheCarrier(); }
+
+bool InRoom() { return Online() && CurrentSid() != 0 && MatchCarrier() != nullptr; }
+
+void SetMatchRepeats(int k) {
+  g_match_repeats.store(k < 0 ? 0 : k > 4 ? 4 : k, std::memory_order_relaxed);
+}
+
+// Match-wait Task 7 (rpo_live.h)
+void SetMatchBlock(const uint8_t* netmatch) { g_match_block.store(netmatch, std::memory_order_relaxed); }
+uint32_t NonmemberInputs() { return g_nonmember_inputs.load(std::memory_order_relaxed); }
+bool MatchGuardOn() { return g_match_guard_on.load(std::memory_order_relaxed); }
+
 bool Hosting() {
   Rooms& r = RM();
   std::lock_guard<std::mutex> l(r.mu);
@@ -1565,15 +1618,61 @@ RoomCounters Counters() {
 }
 
 namespace {
+// Match-wait Task 8b, the test switch's drop: true = this datagram is lost (as if sent).
+bool SimDropsEndAck(std::span<const uint8_t> d) {
+  if (!g_sim_drop_end_acks.load(std::memory_order_relaxed)) return false;
+  const uint32_t now = Now();  // before the lock: Now takes the clock's own
+  {
+    std::lock_guard<std::mutex> l(g_end_ack_mu);
+    if (!g_end_ack_dropper.Drop(d, now)) return false;
+  }
+  Say({"test: end ack dropped"});
+  return true;
+}
+
+// Match-wait Task 8b Part 2: the end notice d (IsEndNotice) the game sends to `to` is kept for ResendEnd when it is the
+// one of the match that is ending now (the block is guest memory, read without a lock, on the thread of the game's own
+// send). Whatever the carrier says to it: a destination it refuses may be a member when the notice is sent again.
+void KeepEndNotice(uint32_t to, std::span<const uint8_t> d) {
+  const uint8_t* block = g_match_block.load(std::memory_order_relaxed);
+  if (block == nullptr) return;
+  const match::NetmatchView v = match::ReadNetmatch(block);
+  if (!match::IsCurrentEndNotice(d, v)) return;
+  std::lock_guard<std::mutex> l(g_end_ack_mu);
+  g_end_keep.Note(v.match_id, d, to);
+}
+
 class LivePort final : public net::CarrierPort {
  public:
   bool Send(uint32_t to, std::span<const uint8_t> d) override {
+    if (SimDropsEndAck(d)) return true;
+    if (match::IsEndNotice(d)) KeepEndNotice(to, d);
     Carrier* k = TheCarrier();
     return k != nullptr && k->SendFromGame(to, d);
   }
   bool Recv(std::vector<uint8_t>* d, uint32_t* from) override {
     Carrier* k = TheCarrier();
-    return k != nullptr && k->RecvForGame(d, from);
+    uint32_t refused = 0;
+    const bool got = match::RecvGuarded(
+        [k](match::Bytes* out, uint32_t* out_from) {
+          if (k == nullptr) return false;
+          if (t_inputs_only) return k->RecvInputForGame(*t_inputs_only, out, out_from);  // Task 8a
+          return k->RecvForGame(out, out_from);
+        },
+        // The block is guest memory, read without a lock. A torn read (an id half written) may refuse one input; the
+        // game's own stall-and-resend path then asks for it again: the step sub_8242F6E0 counts its stalled frames
+        // down from 4 (+68) and on the fifth sends the request (generated/default/dead_or_alive_4_recomp.11.cpp
+        // :18722-18738, :18868-18929: a type-9 control with tick + 1 and the top bit). In state 1 (:18760-18770) that
+        // frame repeats the start control instead.
+        []() -> std::optional<match::NetmatchView> {
+          const uint8_t* block = g_match_block.load(std::memory_order_relaxed);
+          if (block == nullptr) return std::nullopt;
+          g_match_guard_on.store(true, std::memory_order_relaxed);
+          return match::ReadNetmatch(block);
+        },
+        d, from, &refused);
+    if (refused != 0) g_nonmember_inputs.fetch_add(refused, std::memory_order_relaxed);
+    return got;
   }
   bool IsMember(uint32_t n) const override {
     const uint32_t self = Number();
@@ -1589,9 +1688,38 @@ class LivePort final : public net::CarrierPort {
 };
 }  // namespace
 
+InputsOnly::InputsOnly(uint64_t match_id) {
+  if (t_inputs_only) return;  // an inner one changes nothing (nothing nests today)
+  t_inputs_only = match_id;
+  owner_ = true;
+}
+InputsOnly::~InputsOnly() {
+  if (owner_) t_inputs_only.reset();
+}
+
 net::CarrierPort& GamePort() {
   static LivePort* port = new LivePort;
   return *port;
+}
+
+// Match-wait Task 8b Part 2 (rpo_live.h)
+int ResendEnd(uint64_t match_id) {
+  match::Bytes d;
+  std::vector<uint32_t> to;
+  {
+    std::lock_guard<std::mutex> l(g_end_ack_mu);
+    if (!g_end_keep.For(match_id, &d, &to)) return 0;
+  }
+  Carrier* k = TheCarrier();
+  if (k == nullptr) return 0;
+  int taken = 0;
+  for (uint32_t n : to) taken += k->SendFromGame(n, d) ? 1 : 0;
+  return taken;
+}
+
+void ClearEnd() {
+  std::lock_guard<std::mutex> l(g_end_ack_mu);
+  g_end_keep.Clear();
 }
 
 // ======== Stats through the server (Task 16a; rpo_live.h) ========

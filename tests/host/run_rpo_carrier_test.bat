@@ -23,7 +23,7 @@ if errorlevel 1 (
 )
 set "R=%~dp0..\..\src\retail"
 set "N=%~dp0..\..\src\net"
-clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 /D_WIN32_WINNT=0x0A00 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /I"%REXSDK_DIR%\include" /I"%MONO%" "%~dp0rpo_carrier_host_test.cpp" "%R%\rpo_carrier.cpp" "%R%\rpo_paths.cpp" "%R%\rpo_ping.cpp" "%R%\rpo_wire.cpp" "%R%\rpo_crypto.cpp" "%N%\np_transport.cpp" "%N%\np_wire.cpp" "%N%\np_rules.cpp" "%OUT%\monocypher.obj" "%OUT%\monocypher-ed25519.obj" ws2_32.lib iphlpapi.lib bcrypt.lib /Fo"%OUT%\\" /Fe"%OUT%\rpo_carrier_host_test.exe"
+clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 /D_WIN32_WINNT=0x0A00 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /I"%REXSDK_DIR%\include" /I"%MONO%" "%~dp0rpo_carrier_host_test.cpp" "%R%\rpo_carrier.cpp" "%R%\rpo_match.cpp" "%R%\rpo_paths.cpp" "%R%\rpo_ping.cpp" "%R%\rpo_wire.cpp" "%R%\rpo_crypto.cpp" "%N%\np_transport.cpp" "%N%\np_wire.cpp" "%N%\np_rules.cpp" "%OUT%\monocypher.obj" "%OUT%\monocypher-ed25519.obj" ws2_32.lib iphlpapi.lib bcrypt.lib /Fo"%OUT%\\" /Fe"%OUT%\rpo_carrier_host_test.exe"
 if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1

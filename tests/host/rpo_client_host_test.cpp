@@ -157,7 +157,7 @@ void DefaultsAreThePlans() {
   CHECK(d.reconnect_ms[0] == 1000 && d.reconnect_ms[1] == 2000 && d.reconnect_ms[2] == 4000 &&
         d.reconnect_ms[3] == 8000);
   CHECK(d.recv_idle_ms == 60000);  // WIRE.md W4: TCP idle 60 s
-  CHECK(kBuildId == "m1-dev");
+  CHECK(kBuildId == "m1-dev2");
   CHECK(kBuildId.size() <= 32);  // WIRE.md W1: str32
   CHECK(kServerHost.empty());
   CHECK(kServerKey == crypto::Key32{});

@@ -62,7 +62,7 @@ inline constexpr uint16_t kAfInet = 2;
 struct CarrierPort {
   virtual ~CarrierPort() = default;
   virtual bool Send(uint32_t to, std::span<const uint8_t> datagram) = 0;
-  virtual bool Recv(std::vector<uint8_t>* datagram, uint32_t* from) = 0;
+  virtual bool Recv(std::vector<uint8_t>* datagram, uint32_t* from) = 0;  // may skip a refused datagram
   virtual bool IsMember(uint32_t number) const = 0;
   virtual uint32_t Self() const = 0;
 };

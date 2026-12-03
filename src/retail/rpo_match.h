@@ -1,0 +1,535 @@
+// Repeated inputs in DOA ONLINE room matches (match-wait plan Task 2): each input datagram the game sends also carries
+// copies of the last few, packed into one datagram, so one lost datagram costs no wait. Task 3 adds the pure parts of
+// the match wait (a short wait at the top of the game frame when the other fighter's input for the next lockstep tick
+// has not arrived): the arrival table, the wait policy, the give-up counter and the meter line. This file is only pure
+// code: no socket, no game memory, no SDK, no thread, no clock. The room carrier and the frame hook call it (later
+// tasks); the host test tests/host/rpo_match_host_test.cpp pins every rule below.
+//
+// A plain type-9 input, as the game builds it (all big-endian):
+//   +0  u16 = 28*count + 23        +2  u8 = 9 (type)             +3  u64 match id
+//   +11 u16 voice length = 0       +13 u64 sender                +21 u32 frame (top bit set: a control code)
+//   +25 count*28 input bytes       total size = BE16(+0) + 2, so 53, 81, 109 or 137 bytes for count 1..4.
+// Source: the game's builder sub_8242F368, generated/default/dead_or_alive_4_recomp.11.cpp:18279-18385, read by a desk
+// agent (MW-10). The plan's Task 8 pair run M1 ran on this layout (2026-12-02): it was the first check against the real
+// game. A game datagram's first u16 is at most 1208 (MW-10), so kBundleMagic can never begin one.
+//
+// The bundle (all big-endian): u16 kBundleMagic, u8 kBundleVersion, u8 n (1..5), then n pieces, each u16 length and
+// that many bytes. Piece 0 is the primary (the input being sent now); pieces 1..n-1 are repeats, oldest first.
+//
+// Task 7 adds the guard against type-9 inputs the game must not see (GameMayTake, RecvGuarded; the caller is
+// LivePort::Recv, rpo_live.cpp). The game's dispatch sends a datagram whose byte +2 is 9 to sub_8242FA90 with no length
+// check (loc_8242BEC0, same generated file :10589-10598); that looks the sender up in the match table (loc_8243002C,
+// :19924-19964), keeps index -1 when it finds none, and still copies sender-chosen bytes to guest memory before the
+// table (loc_82430290, :20249-20273). So the guard refuses a plain input from outside the table, a malformed one, and a
+// type-9 too short to hold its frame; a control passes unless it is an illegal start, and any other datagram passes
+// unless it is an illegal ready message (Task 7b, below). A refused non-member input has no other effect the game would
+// have made: on the ended-match path (id equal to +16, :19147-19176) a non-control returns
+// (loc_8242FB5C, :19259-19264, `beq -> 0x824302f0`); on the current-match path a plain input only copies bytes and, in
+// state 1, calls sub_8242F680 (:18587-18636), which does nothing for a sender outside the table (the step to state 3
+// after it needs the +14600 mask already empty). A refused malformed input from a member would have set its bit, filled
+// its slot and, in state 1, cleared its mask bit; no build of the game sends one.
+//
+// Task 7b: once the guard is on (SetMatchBlock), GameMayTake also refuses a start control (type 9, frame word
+// 0xFFFFFFFF) and a ready message (type 8, byte +21 == 1) whose values are outside the legal range. The joiner's
+// handler (sub_824302F8, called from :19594-19613; makers: the lead path :20437-20604 and the state-1 repeat
+// :18746-18863) stores the start's copy count c and delay d unchecked: c >= 5 writes past the 112-byte slot, d >= 33
+// past the 32 bytes at +14548. The ready word (dispatch
+// :48404-48419, sub_824308A0 :21102-21217) reaches the lead's max without a bound on Auto with no marked word; our lead
+// hook bounds it only on Manual or a marker. The other controls (0xFFFFFFFE, 0xFFFFFFFD, 0xFFFFFFFC, the resend
+// request) pass unchanged.
+//
+// Task 8b: the rules of the lead's repeated end notice (control -3), and of the test switch that loses end
+// acknowledgements (control -4); both at the end of this file.
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace doa4::rpo::match {
+
+using Bytes = std::vector<uint8_t>;
+
+inline constexpr uint16_t kBundleMagic = 0xFFB1;  // MW-10: a game datagram's first u16 is at most 1208
+inline constexpr uint8_t kBundleVersion = 1;
+inline constexpr size_t kMaxRepeats = 4, kMaxBundle = 1210, kMaxInput = 137;
+static_assert(4 + (kMaxRepeats + 1) * (2 + kMaxInput) <= kMaxBundle);  // 699: a full bundle always fits
+
+struct InputInfo {  // from a type-9 input
+  uint64_t match_id, sender;
+  uint32_t frame;
+};
+
+// nullopt: not a plain type-9 input. Accepts only: size >= 53; byte +2 == 9; BE16(+11) == 0; BE16(+0) == 28*count + 23
+// with count in 1..4; size == BE16(+0) + 2; the frame's top bit clear. Safe on any size, 0 bytes included.
+std::optional<InputInfo> ParseInput(std::span<const uint8_t> d);
+
+// The first u16 (big-endian) is kBundleMagic. False for fewer than 2 bytes.
+bool IsBundle(std::span<const uint8_t> d);
+
+// The caller's precondition: at most kMaxRepeats repeats, and the primary and every repeat pass ParseInput. With no
+// repeat it returns the primary unchanged (no header).
+Bytes PackBundle(std::span<const uint8_t> primary, std::span<const Bytes> repeats_oldest_first);
+
+struct Unpacked {
+  Bytes primary;
+  std::vector<Bytes> repeats;  // oldest first
+};
+
+// nullopt = refuse the whole datagram. Refuses: fewer than 4 bytes; a first u16 other than kBundleMagic (so a plain
+// input is refused); a version other than 1; n == 0 or n > 5; a piece's length field or its bytes running past the end;
+// bytes left over after piece n; a primary or a repeat that fails ParseInput (so no piece is itself a bundle); a repeat
+// whose sender or match id differs from the primary's. A bundle of one piece (n = 1) is accepted.
+std::optional<Unpacked> UnpackBundle(std::span<const uint8_t> d);
+
+// ---- Task 3: arrival table, wait policy, give-up counter, meter line ----
+
+// Which input frames have arrived, per carrier member. NOT thread-safe by design: the carrier holds its own lock around
+// every call.
+//
+// At most kArrivalRows rows, one per from_member (any uint32 value). A Note from a member with no row while every row
+// is in use takes over the row whose last accepted note is OLDEST (the smallest remembered counter value) and goes on;
+// a member owns only its own row, so one member cannot flush the table, only take over the single stalest row. A row
+// holds the sender and the current match id of its last accepted input, the ONE match
+// id it replaced (with its own has-flag: no field uses 0 as "none", so id 0 and sender 0 are ordinary values), and a
+// window of the last kArrivalWindow frames ending at the highest frame noted. A cleared window also forgets the highest
+// frame: the next frame is accepted whatever its number. Window arithmetic is done on differences (highest - frame,
+// frame - highest), so frames near 0 and near 0xFFFFFFFF behave.
+//
+// Note(from, in):
+//   1. no row for `from`: make one with this match id and sender (a full table gives up its stalest row, see above).
+//   2. in.match_id is the row's REPLACED id: ignored (false, nothing changes). Only one replaced id is remembered: after
+//      A, B, C a late A is taken as a new match by rule 3: A becomes current and C the replaced id, so every later C
+//      input from that member is ignored here until a fourth id arrives. For the rest of match C that member's repeats
+//      are unused and Has(C, ...) is false, so every frame that waits for that member's input runs to its cap (up to
+//      rpo_match_wait_ms) without a take. The give-up needs kGiveUpAfter capped waits in a row, and a frame whose input
+//      the game already holds resets that count, so with an input delay the copy can keep paying the cap on late
+//      frames; a further stale A datagram re-arms a give-up (it is accepted into A's window and raises LastNoteSeq).
+//      Pacing only: no wrong input reaches the game. Accepted: no honest route sends a datagram two matches old (a match
+//      id lasts a whole scene; the game's old-match reply carries the id one back), so only a hostile member can, and
+//      only against its own row on the copy that receives it.
+//   3. in.match_id differs from the row's current id: the current id becomes the replaced id, the window is cleared,
+//      the new id becomes current.
+//   4. in.sender differs from the row's sender (same match id): the sender becomes the new one and the window is
+//      cleared (one member is one sender per match; a change is a fresh start, never merged).
+//   Then: a frame above the highest shifts the window (a jump of kArrivalWindow or more clears it) and returns true; a
+//   frame inside the window returns true if it was not seen yet (and marks it), false if seen; a frame below the window
+//   returns false and changes nothing.
+// Has(match_id, sender, frame): some row has that CURRENT match id and that sender and the frame marked in its window.
+// LastNoteSeq(sender): a table-wide counter rises by 1 on every Note that returned true; each row remembers the value of
+//   its last such Note; this returns the largest remembered value among rows whose sender is `sender`, 0 if none. It
+//   rises only when that sender delivers something new.
+// "Arrived", "noted" and "delivered" mean INTO the carrier's ring, not taken by the game: the game has an input only
+//   after its own receive took it from the ring (the pass's socket read, or the take before the match step, Task 8a).
+// Clear(): empties every row and does NOT reset the counter (a value handed out before never repeats).
+inline constexpr size_t kArrivalRows = 8;
+inline constexpr uint32_t kArrivalWindow = 64;  // frames; the window is one uint64_t, so at most 64
+// Every shift of the window is by a difference already checked to be below kArrivalWindow, so 0..63: no shift by 64
+// or more can happen (a shift by the word's width is undefined behaviour).
+static_assert(kArrivalWindow >= 1 && kArrivalWindow <= 64);
+
+class ArrivalTable {
+ public:
+  bool Note(uint32_t from_member, const InputInfo& in);
+  bool Has(uint64_t match_id, uint64_t sender, uint32_t frame) const;
+  uint32_t LastNoteSeq(uint64_t sender) const;
+  void Clear();
+
+ private:
+  struct Row {
+    uint32_t from_member = 0;
+    uint64_t sender = 0, match_id = 0;
+    bool has_replaced = false;
+    uint64_t replaced_id = 0;
+    bool has_frames = false;  // false: the window is empty and `highest` means nothing
+    uint32_t highest = 0;
+    uint64_t seen = 0;  // bit k: frame highest - k was noted
+    uint32_t last_seq = 0;
+  };
+  Row rows_[kArrivalRows];
+  size_t n_rows_ = 0;
+  // uint32: wraps after 2^32 accepted notes. After a wrap the values start again below the one a GiveUp remembered, so a
+  // given-up state stays given up (the safe direction: no waiting) until a Reset; the eviction order is also briefly
+  // wrong then.
+  uint32_t seq_ = 0;
+};
+
+// Read by the frame hook on the main thread, every frame.
+// Every field defaults to false or 0, so a default-constructed WaitInputs does not wait.
+struct WaitInputs {
+  bool online_room = false, in_scope = false;  // in_scope: see Task 5 (the step ran LAST frame from an allowed caller)
+  uint32_t state = 0, members = 0, end_armed = 0;  // netmatch +0, +4, +14528
+  bool local_is_member = false, others_ready = false;  // others_ready: every other member's bit or table entry for T
+  int cap_ms = 0;                                      // cvar rpo_match_wait_ms
+};
+
+// All of: online_room, in_scope, state == 3, members == 2, end_armed == 0, local_is_member, !others_ready, cap_ms > 0.
+bool ShouldWait(const WaitInputs& w);
+
+// kGiveUpAfter capped waits with no in-time arrival between them -> no waiting until the other fighter delivers
+// something new. The count is reset ONLY by evidence that inputs arrive in time: a wait that ended early because the
+// input came (OnWaitEnd(false)) or a frame where the input was already there (OnFrameWithoutWait(true)). A frame that
+// did not wait for any other reason (out of scope, wrong state, not armed, cap 0) leaves the count alone, so a silent
+// peer that makes ShouldWait flicker still costs at most kGiveUpAfter capped waits. Nothing but Armed and Reset clears a
+// give-up.
+//
+// For the caller (Task 5): the sequence number given to Armed and OnWaitEnd is ArrivalTable::LastNoteSeq of the OTHER
+// member's sender id, read once per frame, the same value to both. Armed is called only on a frame where ShouldWait is
+// true; a frame where ShouldWait is false or Armed is false calls OnFrameWithoutWait with the others_ready the caller
+// computed for this frame.
+//
+// INTENDED: ANY new frame from the other fighter re-arms the wait (a late frame, a repeat that was news), not only the
+// tick the wait needs; that is the design's "until an input from that fighter arrives again". After a re-arm a silent
+// peer costs up to kGiveUpAfter more capped frames.
+inline constexpr int kGiveUpAfter = 8;
+
+class GiveUp {
+ public:
+  // Not given up: true. Given up and last_note_seq greater than the one seen at the give-up: clears the give-up, true.
+  // Otherwise false. Does not touch a pending JustGaveUp.
+  bool Armed(uint32_t last_note_seq);
+  // hit_cap: count += 1; at kGiveUpAfter: given up, last_note_seq remembered, count = 0, JustGaveUp pending.
+  // !hit_cap: count = 0.
+  void OnWaitEnd(bool hit_cap, uint32_t last_note_seq);
+  // A frame that did not wait: others_ready (the input was there in time) sets count = 0; otherwise the count is left
+  // alone. Neither clears a give-up nor a pending JustGaveUp.
+  void OnFrameWithoutWait(bool others_ready);
+  void Reset();               // new match id: count = 0, not given up, no pending JustGaveUp
+  bool JustGaveUp();          // true once after each give-up (for the log line), then false until the next
+
+ private:
+  int count_ = 0;
+  bool given_up_ = false;
+  uint32_t seq_at_give_up_ = 0;
+  bool pending_ = false;
+};
+
+struct MeterSecond {  // every field defaults to 0
+  uint32_t ticks = 0, frames = 0, stalls = 0, waits = 0, wait_us_total = 0, wait_us_max = 0, capped = 0, late = 0,
+           rep_used = 0, bundles_bad = 0, gave_up = 0;
+  // Task 8a: datagrams the take handed to the game; steps that advanced (t) and that stalled (s), by the pass's
+  // StepClass (0 bit, 1 table only, 2 neither; a step of class kNone counts in neither array)
+  uint32_t taken = 0, t[3] = {}, s[3] = {};
+};
+enum class Scope { kFight, kSelect };  // printed as "fight" / "select"
+
+// One line, single spaces, no trailing space or newline, fixed field order (wait_us prints wait_us_total, wait_max_us
+// prints wait_us_max):
+// "match-meter scope=fight delay=4 ticks=60 frames=60 stalls=0 waits=2 wait_us=3100 wait_max_us=2000 capped=0 late=0
+//  rep_used=1 bundles_bad=0 gave_up=0 taken=0 t0=0 t1=0 t2=0 s0=0 s1=0 s2=0"
+std::string MeterLine(const MeterSecond& m, int delay, Scope scope);
+
+// ---- Task 5: the pure parts of the frame-top wait (rpo_match_hooks.cpp wires them to the game) ----
+//
+// The netmatch block (guest 0x830C1CB0, rp_hash.h kNetmatch) as the game's match step sub_8242F6E0 uses it (checked
+// against its generated code, generated/default/dead_or_alive_4_recomp.11.cpp:18640-19145: `stw r11,14524(r31)`,
+// `lwz r11,14528(r31)`, `lwz r10,14612(r31)`, `addi r8,r31,14548`). Offsets from the block's start; every field is
+// big-endian, u32 unless noted.
+inline constexpr uint32_t kNmState = 0;         // 3 = the match runs
+inline constexpr uint32_t kNmMembers = 4;       // raw: the game's own count, not clamped
+inline constexpr uint32_t kNmMatchId = 8;       // u64
+inline constexpr uint32_t kNmIds = 24;          // u64 per member: ids[i] at +24 + 8*i
+inline constexpr uint32_t kNmTick = 64;         // the lockstep tick counter
+inline constexpr uint32_t kNmStall = 14524;     // 1 = the step stalled this call (the other input was missing)
+inline constexpr uint32_t kNmEndArmed = 14528;  // non-zero: the match end is armed
+inline constexpr uint32_t kNmBits = 14548;      // 32 bytes: bits[T & 31] bit (1 << i) = member i's input for T is in
+inline constexpr uint32_t kNmDelay = 14612;     // the match's input delay
+inline constexpr size_t kNetmatchReadSize = 14616;  // the highest byte read is +14615
+inline constexpr uint32_t kNmMaxIds = 4;            // ids read: at most 4 (ruling P5-2), whatever `members` says
+
+struct NetmatchView {  // a plain copy of the fields above, big-endian decoded
+  uint32_t state = 0, members = 0;
+  uint64_t match_id = 0, ids[kNmMaxIds] = {};  // ids beyond min(members, 4) stay 0
+  uint32_t tick = 0;
+  uint8_t bits[32] = {};
+  uint32_t stall = 0, end_armed = 0, delay = 0;
+};
+// `netmatch` points at the block's first byte and holds at least kNetmatchReadSize bytes.
+NetmatchView ReadNetmatch(const uint8_t* netmatch);
+
+// The local fighter's place in the view: the first i < min(members, 4) with ids[i] == local_id. A local_id of 0 is never
+// a member (0 = "no local id").
+struct LocalMember {
+  bool is_member = false;
+  uint32_t index = 0;
+};
+LocalMember FindLocal(const NetmatchView& v, uint64_t local_id);
+
+// The local id, ruling MW-21: as the game's getter sub_8244B318 reads it: p = the BE u32 at guest kLocalIdPointer;
+// p == 0: no local id; else the BE u64 at guest p + kLocalIdOffset. LocalIdAt(p) is that u64's guest address, or nullopt
+// when p == 0 or the 8 bytes would end past 2^32 (p > 0xFFFFFFFF - 4343).
+inline constexpr uint32_t kLocalIdPointer = 0x82E6EC10;
+inline constexpr uint32_t kLocalIdOffset = 4336;
+std::optional<uint32_t> LocalIdAt(uint32_t p);
+
+// T = v.tick + 1 (u32, wraps). Copies state, members (raw), end_armed; online_room, in_scope and cap_ms come from the
+// arguments. local_is_member = FindLocal. others_ready: false when not a member; else true when for EVERY i <
+// min(members, 4) other than the local index, bit (1 << i) of v.bits[T & 31] is set OR has_input(v.ids[i], T); true
+// with no other member. has_input is asked only for members whose bit is clear (never for the local id).
+WaitInputs ReadWaitInputs(const NetmatchView& v, uint64_t local_id, bool online_room, bool in_scope, int cap_ms,
+                          const std::function<bool(uint64_t sender, uint32_t frame)>& has_input);
+
+// The wait loop (ruling P5-7). The deadline = now_us() at entry + cap_ms * 1000, computed ONCE. Loop: others_ready() ->
+// end, hit_cap false; else remaining = deadline - now_us(); remaining <= 0 -> end, hit_cap true; else wait(remaining)
+// and loop (its return value is only a hint: it never ends the loop). waited_us = now_us() at the end - entry, at least
+// 0. cap_ms <= 0: no wait, no call, hit_cap false, waited 0.
+struct WaitResult {
+  bool hit_cap = false;
+  uint32_t waited_us = 0;
+};
+WaitResult WaitForOthers(int cap_ms, const std::function<int64_t()>& now_us, const std::function<bool()>& others_ready,
+                         const std::function<bool(int64_t remaining_us)>& wait);
+
+// Whether this frame is in scope: the step ran since the last take and its caller is allowed. OnStep marks "ran" and,
+// when fight, "fight seen"; several steps in one frame OR together. TakeForFrame returns ran && (scope_cvar >= 1 ||
+// fight seen), remembers fight seen for LastTakeWasFight, then clears both. NOT thread-safe: the caller locks.
+class ScopeLatch {
+ public:
+  void OnStep(bool fight);
+  bool TakeForFrame(int scope_cvar);
+  bool LastTakeWasFight() const;
+
+ private:
+  bool ran_ = false, fight_ = false, last_fight_ = false;
+};
+
+// The log texts (rpo_match_hooks.cpp prefixes "[doa4][RPO] "):
+// "match-wait role member=<i> of <n> xuid_match=<0|1>" or "match-wait role watcher of <n> xuid_match=<0|1>".
+std::string RoleLine(LocalMember me, uint32_t members, bool xuid_match);
+// "match-wait gave up after 8 capped, tick <tick>" (the caller passes T = tick + 1).
+std::string GaveUpLine(uint32_t tick);
+
+// One step call's tick advance: 0 when the match id changed across the call or the tick went down, else the difference.
+uint32_t StepTickDelta(uint64_t id_before, uint64_t id_after, uint32_t tick_before, uint32_t tick_after);
+
+// The three cvars, clamped again where they are read (a range is not a promise about a value set before it existed).
+int ClampMatchWaitMs(int v);   // 0..16
+int ClampMatchRepeats(int v);  // 0..4
+int ClampMatchScope(int v);    // 0..1
+
+// True on the first call and whenever the id differs from the previous call's (0 is an ordinary id).
+class MatchIdWatch {
+ public:
+  bool Changed(uint64_t id);
+
+ private:
+  bool has_ = false;
+  uint64_t last_ = 0;
+};
+
+// True once per match id: on the first call with state == 3 for an id other than the one it was last true for (id 0 is
+// an ordinary id; the first such call ever is true).
+class RoleOnce {
+ public:
+  bool Due(uint64_t match_id, uint32_t state);
+
+ private:
+  bool has_ = false;
+  uint64_t done_ = 0;
+};
+
+// The meter's second: Due is true once each time kMeterPeriodUs have passed since Start or the last true, and then
+// restarts from now_us (a long gap gives one true, not one per second missed).
+inline constexpr int64_t kMeterPeriodUs = 1000000;
+class MeterWindow {
+ public:
+  void Start(int64_t now_us);
+  bool Due(int64_t now_us);
+
+ private:
+  int64_t start_ = 0;
+};
+
+// One frame's give-up wiring (ruling P5-11; rpo_match_hooks.cpp OnFrameTop is the caller, the GiveUp contract above is
+// the rule). seq = last_input_seq(v.ids[1 - me.index]) (the OTHER member's sender) when v.members == 2 and
+// me.is_member (and me.index < 2, which FindLocal guarantees there: no read past ids), else 0; last_input_seq is called
+// at most once per call, before anything else. ShouldWait(w) is evaluated BEFORE giveup.Armed(seq), so Armed is never
+// called on a frame that does not wait. Both true: r = run_wait(), giveup.OnWaitEnd(r.hit_cap, seq), gave_up =
+// giveup.JustGaveUp(), waited = true, hit_cap and waited_us from r. Otherwise giveup.OnFrameWithoutWait(w.others_ready)
+// and the result is all false / 0 (run_wait is not called).
+struct FrameWaitOut {
+  bool waited = false, hit_cap = false, gave_up = false;
+  uint32_t waited_us = 0;
+};
+FrameWaitOut FrameWait(const WaitInputs& w, const NetmatchView& v, const LocalMember& me, GiveUp& giveup,
+                       const std::function<uint32_t(uint64_t sender)>& last_input_seq,
+                       const std::function<WaitResult()>& run_wait);
+
+// ---- Task 8a: the take before the match step (rpo_match_hooks.cpp's scheduler hook; rulings MW-24, MW-25) ----
+//
+// In one pass of the game's main loop the match step runs before the game's socket read, so an input that arrives after
+// the last read (during the frame-top wait too) is not in the game's bits when this pass's step looks. Just before the
+// scheduler that runs the step, the hook hands the game the inputs of the current match that are in the carrier's ring,
+// through the game's own receive calls. Everything else stays in the ring, in order, for the pass's normal read.
+//
+// The scheduler hook's decision for one pass, from a view read in the hook (just before the slots). T = v.tick + 1 (u32,
+// wraps). kNone unless online_room, state == 3, members == 2 and the local id is a member (FindLocal). Else, for the ONE
+// other member: its bit for T set -> kBit; else has_input(ids[other], T) -> kTable (it arrived, and the game has not
+// read it: the take's case); else kNeither. has_input is asked only when the bit is clear, with the other's id and T.
+enum class StepClass : uint8_t { kNone = 0xFF, kBit = 0, kTable = 1, kNeither = 2 };
+StepClass ClassifyStep(const NetmatchView& v, uint64_t local_id, bool online_room,
+                       const std::function<bool(uint64_t sender, uint32_t frame)>& has_input);
+
+// True when cls == kTable and in_scope, v.end_armed == 0, cap_ms > 0 (the same terms as ShouldWait, without
+// !others_ready; state, members and local_is_member are in cls). The give-up state is not read: GiveUp bounds waiting,
+// not taking.
+bool ShouldTake(StepClass cls, const NetmatchView& v, bool in_scope, int cap_ms);
+
+// Runs the game's receive loop: recv_one() hands the next datagram to the guest buffer and returns its length (negative
+// = none); dispatch(n) gives it to the game. Stops at the first negative or zero length, or after max calls of recv_one;
+// a length below 21 is not dispatched and the loop goes on (the game's own rule, generated/default/
+// dead_or_alive_4_recomp.12.cpp:4262). The game's own loop goes on at a zero length, this one stops: harmless, the rest
+// stays in the ring for the pass's normal read. Returns the number dispatched.
+inline constexpr int kTakeMax = 64;  // recv_one calls in one take; the ring holds 256
+int TakeInputs(int max, const std::function<int()>& recv_one, const std::function<void(int)>& dispatch);
+
+// ---- Task 7: the guard against inputs from outside the match table (the file comment says why) ----
+//
+// Whether the game may be handed datagram d while its match table reads v. In this order:
+//   1. fewer than 3 bytes: true.
+//   2. byte +2 == 8: LegalReady(d), whoever sent it (Task 7b).
+//   3. byte +2 != 9: true.
+//   4. fewer than 25 bytes: false, whoever sent it (ruling P7-2: the game would read the sender and the frame past the
+//      datagram's end, where stale receive-buffer bytes are; it sends no type-9 under 25 bytes itself).
+//   5. the frame word (BE u32 at +21) is 0xFFFFFFFF (the start control): LegalStart(d), whoever sent it (Task 7b).
+//   6. the frame word has its top bit set (any other control): true, whoever sent it.
+//   7. ParseInput refuses it: false, whoever sent it.
+//   8. the sender is one of ids[0 .. min(members, 4) - 1]: true; else false.
+// The view is read only by rule 8, and of it only members and ids: state, match id and tick are not read (ruling P7-1),
+// so rules 2 and 5 hold in every state. An id at or past `members` never counts, so members == 0 refuses every input;
+// sender 0 is an ordinary value.
+bool GameMayTake(std::span<const uint8_t> d, const NetmatchView& v);
+
+// Task 7b (rulings MW-22, MW-23). The start's legal values. kStartDelayMin..kStartDelayMax is the game's own range, the
+// one delay::DelayInRange (rpo_delay.h) reports in; kReadyWishMax is the game's highest wish.
+inline constexpr int kStartDelayMin = 1;
+inline constexpr int kStartDelayMax = 10;
+inline constexpr uint32_t kReadyWishMax = 10;
+
+// Precondition: a type-9 datagram with frame word 0xFFFFFFFF. True iff it holds 45 bytes or more, the BE u32 at +37 is
+// exactly 0x3F800000 (the float 1.0: the copy count) and the BE float at +41 (the delay) equals one of 1.0f .. 10.0f.
+// Reads nothing else. Longer ones pass by the same rule (the game makes 53 bytes).
+bool LegalStart(std::span<const uint8_t> d);
+
+// Precondition: a type-8 datagram (byte +2 == 8). With 26 bytes or more and byte +21 == 1 (the ready message): true iff
+// the BE u32 word at +22 is 0..kReadyWishMax, or a marker (the high half is delay::kMarkTag's, the low half
+// delay::kMarkLowest..delay::kMaxFrames, 1..8; delay::Unmark reads the same range). Any other type-8: true.
+bool LegalReady(std::span<const uint8_t> d);
+
+// Takes datagrams from `next` until one may be handed to the game. `next` false: false (then *d and *from mean
+// nothing). `view` is asked once per call, after the first datagram was taken, and not at all when there is none; no
+// view: the first datagram is handed on, true. A datagram GameMayTake refuses adds 1 to *refused and the next one is
+// taken.
+bool RecvGuarded(const std::function<bool(Bytes*, uint32_t*)>& next,
+                 const std::function<std::optional<NetmatchView>()>& view, Bytes* d, uint32_t* from, uint32_t* refused);
+
+// The guard's log line, at most one a second: "match-guard nonmember_inputs=<total>" when total differs from the total
+// of the last line (0 before the first line) and either no line was given yet or kMeterPeriodUs have passed since it.
+// A rise inside the second is reported by the first call at or past it. `total` includes malformed ones from members
+// (GameMayTake's rules 4 and 7) and, from anyone, illegal starts and ready words (rules 5 and 2).
+class GuardLine {
+ public:
+  std::optional<std::string> Due(uint32_t total, int64_t now_us);
+
+ private:
+  bool has_line_ = false;
+  uint32_t last_total_ = 0;
+  int64_t last_line_us_ = 0;
+};
+
+// ---- Task 8b, Part 1: the test switch that loses the first end acknowledgement of each match end ----
+//
+// At the end of each match scene the game's joiner answers the lead's end notice (control -3) with one end
+// acknowledgement (control -4) and never repeats it unasked (it answers each repeated notice, Part 2). True iff d is one: 25 bytes or more, byte +2 == 9 and the frame
+// word (BE u32 at +21) 0xFFFFFFFC. Reads nothing else; safe on any size.
+bool IsEndAck(std::span<const uint8_t> d);
+
+// DOA4_RPO_SIM_DROP_END_ACKS (rp_switch.h): whether LivePort::Send (rpo_live.cpp) drops d at now_ms. Anything but an end
+// ack: false, and nothing changes. An end ack: true when it is the first one, or the last one this object saw, dropped
+// or not, was 1000 ms or more before (the unsigned 32-bit difference, so the clock may wrap). So of the end acks of one
+// match end (the first, then its repeats within a second of each other) only the first is dropped. No clock of its own.
+class EndAckDropper {
+ public:
+  bool Drop(std::span<const uint8_t> d, uint32_t now_ms);
+
+ private:
+  std::optional<uint32_t> last_ms_;  // when the last end ack was seen
+};
+
+// ---- Task 8b, Part 2: the lead repeats its end notice (ruling MW-26) ----
+//
+// At a match end the game's lead (match index 0) sets netmatch state 2, sends one end notice (control -3) to each
+// member and waits for each one's end ack (-4), which is sent once: a lost one leaves both copies waiting. The game's
+// joiner answers a repeated notice of the match it ended with another end ack (its old-match path, generated/default/
+// dead_or_alive_4_recomp.11.cpp:19215-19223, 19462-19483) and does nothing else with it. So our copy keeps the notice
+// the game sent (LivePort::Send, rpo_live.cpp) and sends it again while the state stays 2 (rpo_match_hooks.cpp
+// OnFrameTop, live::ResendEnd). Not guarded: a late end ack of this end in the NEXT match's state 2 (the game reads no
+// id there); the next state 2 is a whole scene later.
+
+// True iff d is an end notice: 25 bytes or more, byte +2 == 9 and the frame word (BE u32 at +21) 0xFFFFFFFD. Reads
+// nothing else; safe on any size.
+bool IsEndNotice(std::span<const uint8_t> d);
+
+// Precondition: IsEndNotice(d). Whether d is the notice of the match that is ending now: v.state == 2 and the BE u64 at
+// d+3 equals v.match_id. (Two other game paths answer an old match's datagram with a -3 of the OLD id, :19225-19253 and
+// :19391-19454: those must not replace the kept one.)
+bool IsCurrentEndNotice(std::span<const uint8_t> d, const NetmatchView& v);
+
+// The kept end notice: its bytes and where it went. NOT thread-safe: the caller locks.
+// Note: the kept id again: the bytes become the newest ones and `to` is added unless it is there or kEndKeepMax are
+// (a fifth destination is ignored). Another id, or nothing kept: everything is replaced. Id 0 is an ordinary value.
+// For: false, outputs untouched, when nothing is kept or the kept id is another one; else true, with copies.
+inline constexpr size_t kEndKeepMax = 4;
+
+class EndKeep {
+ public:
+  void Note(uint64_t id, std::span<const uint8_t> d, uint32_t to);
+  bool For(uint64_t id, Bytes* d, std::vector<uint32_t>* to) const;
+  void Clear();
+
+ private:
+  bool has_ = false;
+  uint64_t id_ = 0;
+  Bytes d_;
+  std::vector<uint32_t> to_;
+};
+
+// When to send the kept notice again. OnFrame is called once a frame in a room with the match table's state and id (id 0
+// included); Reset out of a room (silent: nothing remembered, sent() 0).
+//   A frame counts when state == 2 and the frame before had the same id (its state may have been 3). A first frame ever
+//   has no id before it and does not count. On every kEndResendEvery-th counted frame: kSend, at most kEndResendMax
+//   times; on the next such frame after the last send: kGaveUp, once; then nothing while state stays 2 with this id.
+//   A frame with state != 2 or with another id ends the count, with kLeft when a kSend was given in it (after kGaveUp
+//   too), else kNone. Another id with state 2 at once: that frame does not count, the next one does.
+// kLeft says only that state 2 was left, not that the end was acknowledged.
+// sent(): the kSends of the running count, or of the last one until the next count starts.
+inline constexpr uint32_t kEndResendEvery = 8;
+inline constexpr uint32_t kEndResendMax = 75;  // 600 frames, about 10 s at 60 a second
+
+class EndResend {
+ public:
+  enum class Act { kNone, kSend, kGaveUp, kLeft };
+  Act OnFrame(uint32_t state, uint64_t match_id);
+  uint32_t sent() const { return sent_; }
+  void Reset();
+
+ private:
+  bool has_id_ = false;
+  uint64_t id_ = 0;     // the frame before's
+  uint32_t count_ = 0;  // counted frames; 0 = no count runs. Stops at the give-up.
+  uint32_t sent_ = 0;
+  bool gave_up_ = false;
+};
+
+// The log texts: "match-end resend to=<to> id=<16 hex digits, lower case>" (to: how many destinations took it),
+// "match-end left state 2 after <sent> resends", "match-end resend gave up after 75".
+std::string EndResendLine(int to, uint64_t match_id);
+std::string EndLeftLine(uint32_t sent);
+std::string EndGaveUpLine();
+
+}  // namespace doa4::rpo::match

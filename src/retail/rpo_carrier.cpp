@@ -12,7 +12,28 @@
 
 #include "../net/np_transport.h"
 #include "rpo_crypto.h"
+#include "rpo_match.h"
 #include "rpo_ping.h"
+
+// The arrival signal (match-wait plan Task 4, D7): an auto-reset event and a high-resolution waitable timer on Windows
+// (the pattern of np_session.cpp CreateLive and its wait_packet), an eventfd and ppoll on POSIX.
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+#else
+#include <poll.h>
+#include <time.h>
+
+#include "../net/np_posix.h"
+#endif
 
 namespace doa4::rpo {
 namespace {
@@ -126,15 +147,161 @@ struct Carrier::Impl {
   uint32_t full_logged_at = 0;
   bool full_ever_logged = false;
   uint32_t in_full_logged = 0, out_full_logged = 0;
+  // Match-wait Task 4 (D4, D6): per destination member, the last kMaxRepeats inputs sent to it (oldest first, frames
+  // rising: an input not above the newest is sent but not kept, Task 8a m1) with their one match id and one sender id
+  // (review F1). Emptied by ClearRoom, Stop and a SetRoom that is not `same`; K == 0 empties that member's.
+  struct SendHistory {
+    uint64_t match_id = 0;
+    uint64_t sender = 0;
+    std::vector<Bytes> inputs;
+  };
+  std::map<uint32_t, SendHistory> histories;
+  uint32_t bad_logged_at = 0;  // D14: when the last "bundle refused from <n>" line was queued
+  bool bad_ever_logged = false;
 
   // ---- the rings ----
   std::mutex in_mu;
   std::deque<std::pair<uint32_t, Bytes>> in;  // (from, payload)
+  // Match-wait Task 4, under in_mu (D1, D5): which input frames entered the ring, and the carrier's own arrival
+  // sequence number (+1 per Note that returned true; never reset; WaitInput compares it).
+  match::ArrivalTable table;
+  uint32_t arrival_seq = 0;
+  // ---- the arrival signal (D7) ----
+  uint32_t last_seen = 0;  // WaitInput's last returned sequence number: the main thread only
+#if defined(_WIN32)
+  HANDLE arrived = nullptr;     // auto-reset: set every time arrival_seq rises, after in_mu is released
+  HANDLE wait_timer = nullptr;  // high-resolution when the system has it
+#else
+  int arrived = -1;  // eventfd, auto-reset by posix::Consume after a wait
+#endif
+
+  ~Impl() {
+#if defined(_WIN32)
+    if (arrived) CloseHandle(arrived);
+    if (wait_timer) CloseHandle(wait_timer);
+#else
+    if (arrived >= 0) close(arrived);
+#endif
+  }
+
+  void SignalArrival() {  // any thread, in_mu released (mu may be held: setting an event does not block)
+#if defined(_WIN32)
+    if (arrived) SetEvent(arrived);
+#else
+    if (arrived >= 0) np::posix::Signal(arrived);
+#endif
+  }
+
+  // The main thread, no carrier lock held: until the event is set or `left` has passed (a stale event ends it early;
+  // WaitInput then waits again for the remainder).
+  void WaitArrival(std::chrono::microseconds left) {
+    const int64_t us = left.count();
+#if defined(_WIN32)
+    const DWORD guard_ms = DWORD(us / 1000 + 100);  // the timer ends the wait; this bound only guards it
+    if (wait_timer) {
+      LARGE_INTEGER due;
+      due.QuadPart = -us * 10;  // relative, 100 ns units
+      if (SetWaitableTimer(wait_timer, &due, 0, nullptr, nullptr, FALSE)) {
+        HANDLE hs[2] = {arrived, wait_timer};
+        if (arrived) {
+          WaitForMultipleObjects(2, hs, FALSE, guard_ms);
+        } else {
+          WaitForSingleObject(wait_timer, guard_ms);
+        }
+        CancelWaitableTimer(wait_timer);
+        return;
+      }
+      // The timer was not set (Task 8a m5): the wait below, as without a timer.
+    }
+    if (arrived) {
+      WaitForSingleObject(arrived, DWORD((us + 999) / 1000));
+    } else {
+      Sleep(DWORD((us + 999) / 1000));
+    }
+#else
+    // Linux poll timeouts and sleeps run on high-resolution timers, so no timer object is needed (np_session.cpp)
+    const timespec t{time_t(us / 1000000), long(us % 1000000) * 1000};
+    if (arrived >= 0) {
+      pollfd w{arrived, POLLIN, 0};
+      if (ppoll(&w, 1, &t, nullptr) > 0) np::posix::Consume(arrived);  // auto-reset, as the Windows wait
+    } else {
+      clock_nanosleep(CLOCK_MONOTONIC, 0, &t, nullptr);
+    }
+#endif
+  }
+
+  // D5: a chan 0 payload from member `from` (RELAY or DIRECT) into the inbound ring. Under mu. The invariant (review
+  // F5): `in` has one producer path set, this function, and every caller of it holds mu, so no other writer can add to
+  // the ring between the pieces of one datagram: there the ring can only shrink (RecvForGame, RecvInputForGame), never
+  // grow, and a slot the two-free test saw for the primary stays free. in_mu is taken once per datagram (E8) for cost,
+  // not for safety. A plain payload enters as today and, when it is an input, is noted. A refused
+  // bundle: nothing enters, bundles_bad += 1. A good bundle: each repeat, oldest first, only while the ring has two
+  // free slots (a repeat never takes the primary's slot) and only when Note says it is news; then the primary, always
+  // (ring full: in_full, nothing noted). A frame is noted only once its bytes are in the ring, and the ring gets plain
+  // input bytes only (never a bundle header). True when the primary entered the ring: the caller then counts its
+  // per-datagram counters; delivered counts here, once per datagram.
+  bool DeliverGameLocked(uint32_t from, std::span<const uint8_t> payload, uint32_t now) {
+    bool primary_in = false, raised = false;
+    if (!match::IsBundle(payload)) {
+      std::lock_guard<std::mutex> l(in_mu);
+      if (in.size() >= kRing) {
+        ++c.in_full;
+        return false;
+      }
+      in.emplace_back(from, Bytes(payload.begin(), payload.end()));
+      ++c.delivered;
+      primary_in = true;
+      const auto info = match::ParseInput(payload);
+      if (info && table.Note(from, *info)) {
+        ++arrival_seq;
+        raised = true;
+      }
+    } else {
+      auto u = match::UnpackBundle(payload);
+      if (!u) {
+        ++c.bundles_bad;
+        if (!bad_ever_logged || uint32_t(now - bad_logged_at) >= 1000) {  // D14: at most one line a second
+          pending_lines.push_back("bundle refused from " + std::to_string(from));
+          bad_logged_at = now;
+          bad_ever_logged = true;
+        }
+        return false;
+      }
+      std::lock_guard<std::mutex> l(in_mu);
+      for (Bytes& rep : u->repeats) {
+        if (in.size() + 2 > kRing) break;  // fewer than two free slots: this and every later repeat are skipped
+        const auto info = match::ParseInput(rep);  // UnpackBundle checked every piece
+        if (info && table.Note(from, *info)) {
+          in.emplace_back(from, std::move(rep));
+          ++c.repeats_used;
+          ++arrival_seq;
+          raised = true;
+        } else {
+          ++c.repeats_dup;
+        }
+      }
+      if (in.size() >= kRing) {
+        ++c.in_full;
+      } else {
+        const auto info = match::ParseInput(u->primary);
+        in.emplace_back(from, std::move(u->primary));
+        ++c.delivered;
+        primary_in = true;
+        if (info && table.Note(from, *info)) {
+          ++arrival_seq;
+          raised = true;
+        }
+      }
+    }
+    if (raised) SignalArrival();
+    return primary_in;
+  }
   // out_mu (ruling R95(a), F5): held across Transport::PushCarrier in DrainOut, so the game's datagrams keep their
   // order when the game thread and the I/O thread drain at once. PushCarrier makes no socket call (it queues under the
   // transport's carrier_mu and sets an event). Lock order: out_mu -> mu -> in_mu (SendFromGame's out_full count takes
-  // mu under out_mu; AcceptLocked takes in_mu under mu); no path takes them in reverse. Rule: no code may call into the
-  // carrier while holding the transport's carrier_mu (the transport never does: it drains its queue into a local copy
+  // mu under out_mu; DeliverGameLocked, ClearRoom and SetRoom take in_mu under mu; Stop, RecvForGame, RecvInputForGame,
+  // InputArrived, LastInputSeq and WaitInput take in_mu alone); no path takes them in reverse. Rule: no code may call
+  // into the carrier while holding the transport's carrier_mu (the transport never does: it drains its queue into a local copy
   // and sends after releasing it). Cost if wrong: the game thread waits while up to kRing pushes go out.
   struct Out {
     Endpoint to;  // the server (RELAY and the server's kinds) or a member's MEMBERS endpoint (DIRECT), F12
@@ -240,16 +407,9 @@ struct Carrier::Impl {
   // A RELAY from a member, to us, with the room's token and a fitting payload. Under mu.
   void AcceptLocked(const wire::Relay& r, uint32_t now, Sends* s) {
     switch (r.chan) {
-      case kChanGame: {
-        std::lock_guard<std::mutex> l(in_mu);
-        if (in.size() >= kRing) {
-          ++c.in_full;
-          return;
-        }
-        in.emplace_back(r.from, r.payload);
-        ++c.delivered;
+      case kChanGame:  // D5 (a held RELAY released by SetRoom comes here too)
+        DeliverGameLocked(r.from, r.payload, now);
         return;
-      }
       case kChanProbe:  // answered on the path it arrived on (F5): RELAY
         ToServer(s, RelayBytes(r.from, kChanAnswer, r.payload));
         ++c.probe_answers_sent;
@@ -354,18 +514,12 @@ void Carrier::Impl::DirectLocked(const Endpoint& from, std::span<const uint8_t> 
     return;
   }
   switch (x->chan) {
-    case kChanGame: {  // F8: whatever our own path to that member is
-      std::lock_guard<std::mutex> l(in_mu);
-      if (in.size() >= kRing) {
-        ++c.in_full;
-        return;
+    case kChanGame:  // F8: whatever our own path to that member is; D5: the DIRECT counters once, for the primary
+      if (DeliverGameLocked(x->from, x->payload, now)) {
+        ++c.direct_received;
+        ++m.received;
       }
-      in.emplace_back(x->from, x->payload);
-      ++c.delivered;
-      ++c.direct_received;
-      ++m.received;
       return;
-    }
     case kChanProbe:  // answered on the path it arrived on (F5): DIRECT to its MEMBERS endpoint, not capped (F14)
       s->push_back({m.ep, DirectBytes(x->from, kChanAnswer, x->payload)});
       ++c.probe_answers_sent;
@@ -686,6 +840,20 @@ bool Carrier::Start(const CarrierConfig& config, Log log) {
   tc.lan_broadcast = false;
   tc.upnp = false;
   tc.log_mapped = false;  // R93 (F1): the STUN line names the NAT class, never this player's public address
+  tc.sim = config.sim;    // match-wait Task 4 (D3): the transport's test simulator; "" = off
+  tc.sim_seed = config.sim_seed;
+  // D7: the arrival signal, made once, before the I/O thread can note anything; closed by ~Impl
+#if defined(_WIN32)
+  m.arrived = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  m.wait_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+  if (!m.wait_timer) {
+    m.Say("high-resolution waitable timer unavailable (Windows error " + std::to_string(GetLastError()) +
+          "); a plain waitable timer is used");
+    m.wait_timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+  }
+#else
+  m.arrived = np::posix::CreateEvent();
+#endif
   m.transport.on_carrier = [&m](const Endpoint& from, std::span<const uint8_t> d) { m.OnDatagram(from, d); };
   m.transport.on_tick = [&m](uint32_t) { m.OnTick(); };
   std::string error;
@@ -703,6 +871,15 @@ void Carrier::Stop() {
   Impl& m = *impl_;
   if (!m.running.exchange(false)) return;
   m.transport.Stop();
+  // D6, E8: the I/O thread is joined, nothing notes again; mu for the histories, then in_mu for the table, not nested
+  {
+    std::lock_guard<std::mutex> l(m.mu);
+    m.histories.clear();
+  }
+  {
+    std::lock_guard<std::mutex> l(m.in_mu);
+    m.table.Clear();
+  }
 }
 
 bool Carrier::Running() const { return impl_->running.load(); }
@@ -738,6 +915,11 @@ void Carrier::SetRoom(const wire::Members& members) {
     for (const auto& mb : members.members)
       if (mb.number != m.cfg.number) next[mb.number] = Endpoint{mb.ip, mb.port};
     if (!same) {
+      m.histories.clear();  // D6: another token, or no room: the send histories and the arrival table start empty
+      {
+        std::lock_guard<std::mutex> l2(m.in_mu);  // mu -> in_mu
+        m.table.Clear();
+      }
       m.c.held_cleared += uint32_t(m.held.size());
       m.held.clear();
       for (const auto& [n, mm] : m.members) Impl::EndLine(n, mm, &m.pending_lines);
@@ -798,6 +980,11 @@ void Carrier::ClearRoom() {
   if (!m.room) return;
   m.room = false;
   m.token = {};
+  m.histories.clear();  // D6
+  {
+    std::lock_guard<std::mutex> l2(m.in_mu);  // mu -> in_mu
+    m.table.Clear();
+  }
   for (const auto& [n, mm] : m.members) Impl::EndLine(n, mm, &m.pending_lines);
   m.members.clear();
   m.c.held_cleared += uint32_t(m.held.size());
@@ -808,6 +995,11 @@ void Carrier::ClearRoom() {
 
 bool Carrier::SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram) {
   Impl& m = *impl_;
+  // Match-wait Task 4 (D3, D13): K is read once, before any carrier lock is taken (a caller's function is never called
+  // under one), clamped to 0..kMaxRepeats; an empty function means kMaxRepeats
+  constexpr int kMaxK = int(match::kMaxRepeats);
+  const int k = m.cfg.repeats ? std::clamp(m.cfg.repeats(), 0, kMaxK) : kMaxK;
+  const auto info = match::ParseInput(datagram);
   Impl::Out o;
   bool direct = false;
   {
@@ -817,7 +1009,39 @@ bool Carrier::SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram
     if (it == m.members.end()) return false;
     // F12: the path is chosen here, under mu: one DIRECT to the member's endpoint on kDirect, else one RELAY; never both
     direct = it->second.path.Current() == Path::kDirect;
-    const Bytes payload(datagram.begin(), datagram.end());
+    Bytes payload(datagram.begin(), datagram.end());
+    // D4: a plain input is packed with the last K inputs sent to this member in this match (none: sent plain), then
+    // joins that member's history, when its frame is above the newest there (m1), whether or not the outbound ring
+    // takes it (a primary lost to out_full is covered by the next sends, like one lost on the wire). Anything else is
+    // sent untouched and leaves the history alone.
+    if (info) {
+      if (k == 0) {
+        auto h = m.histories.find(to_number);  // E10: K 0 empties it, so a later K > 0 starts fresh
+        if (h != m.histories.end()) h->second.inputs.clear();
+      } else {
+        Impl::SendHistory& h = m.histories[to_number];
+        // review F1 (P4-13): ONE match id and ONE sender per history: the receiver refuses a bundle whose repeat names
+        // another sender or match (UnpackBundle), so either change empties it first
+        if (h.match_id != info->match_id || h.sender != info->sender) {
+          h.inputs.clear();
+          h.match_id = info->match_id;
+          h.sender = info->sender;
+        }
+        const size_t n = std::min(size_t(k), h.inputs.size());
+        if (n > 0) {
+          payload = match::PackBundle(datagram, std::span<const Bytes>(h.inputs).last(n));
+          ++m.c.bundles_sent;  // counted when built (a bundle lost to out_full counts here and in out_full)
+          m.c.repeats_sent += uint32_t(n);
+        }
+        // m1 (Task 8a): an input not above the newest one kept (the game's answer to a resend request) is not kept: the
+        // last kMaxRepeats stay the newest ones. Every entry passed ParseInput.
+        const auto newest = h.inputs.empty() ? std::nullopt : match::ParseInput(h.inputs.back());
+        if (!newest || info->frame > newest->frame) {
+          h.inputs.emplace_back(datagram.begin(), datagram.end());
+          if (h.inputs.size() > match::kMaxRepeats) h.inputs.erase(h.inputs.begin());
+        }
+      }
+    }
     o = direct ? Impl::Out{it->second.ep, m.DirectBytes(to_number, kChanGame, payload)}
                : Impl::Out{m.cfg.server, m.RelayBytes(to_number, kChanGame, payload)};
     if (o.bytes.empty()) return true;  // 0 or over 1210 bytes: not a game datagram of WIRE.md W2; nothing sent
@@ -855,6 +1079,20 @@ bool Carrier::RecvForGame(std::vector<uint8_t>* datagram, uint32_t* from_number)
   return true;
 }
 
+bool Carrier::RecvInputForGame(uint64_t match_id, std::vector<uint8_t>* datagram, uint32_t* from_number) {
+  Impl& m = *impl_;
+  std::lock_guard<std::mutex> l(m.in_mu);
+  for (auto it = m.in.begin(); it != m.in.end(); ++it) {
+    const auto info = match::ParseInput(it->second);
+    if (!info || info->match_id != match_id) continue;
+    if (from_number) *from_number = it->first;
+    if (datagram) *datagram = std::move(it->second);
+    m.in.erase(it);
+    return true;
+  }
+  return false;
+}
+
 std::optional<uint32_t> Carrier::PingMs(uint32_t number) const {
   std::lock_guard<std::mutex> l(impl_->mu);
   auto it = impl_->members.find(number);
@@ -880,5 +1118,46 @@ CarrierCounters Carrier::counters() const {
   std::lock_guard<std::mutex> l(impl_->mu);
   return impl_->c;
 }
+
+bool Carrier::InputArrived(uint64_t match_id, uint64_t sender, uint32_t frame) {
+  std::lock_guard<std::mutex> l(impl_->in_mu);  // D13: in_mu only, never behind the I/O thread's mu
+  return impl_->table.Has(match_id, sender, frame);
+}
+
+uint32_t Carrier::LastInputSeq(uint64_t sender) {
+  std::lock_guard<std::mutex> l(impl_->in_mu);
+  return impl_->table.LastNoteSeq(sender);
+}
+
+// D7: the sequence is read under in_mu and compared after it is released; the wait holds no carrier lock. The
+// deadline is fixed on entry; a wake with the sequence unchanged (a stale event) waits again for the remainder.
+bool Carrier::WaitInput(std::chrono::microseconds timeout) {
+  Impl& m = *impl_;
+  if (!m.running.load()) return false;  // E9: before Start or after Stop, at once, last_seen unchanged
+  using std::chrono::microseconds;
+  const auto deadline = std::chrono::steady_clock::now() + std::max(timeout, microseconds(0));
+  const auto seq = [&m] {
+    std::lock_guard<std::mutex> l(m.in_mu);
+    return m.arrival_seq;
+  };
+  uint32_t s = seq();
+  if (s != m.last_seen) {
+    m.last_seen = s;
+    return true;
+  }
+  if (timeout <= microseconds(0)) return false;
+  while (true) {
+    const auto left = std::chrono::duration_cast<microseconds>(deadline - std::chrono::steady_clock::now());
+    if (left <= microseconds(0)) return false;
+    m.WaitArrival(left);
+    s = seq();
+    if (s != m.last_seen) {
+      m.last_seen = s;
+      return true;
+    }
+  }
+}
+
+uint32_t Carrier::SimDelayedForTest() const { return impl_->transport.stats().sim_delayed; }
 
 }  // namespace doa4::rpo

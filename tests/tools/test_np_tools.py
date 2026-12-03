@@ -7434,6 +7434,482 @@ def test_rp_pair_ulp_probe(root):
               f"{env.get('DOA4_ULP_PROBE') if isinstance(env, dict) else env!r}")
 
 
+def rp_mw_ns(root, **over):
+    """rp_ns for a two-copy --rp online run with the match-wait options (MW plan Task 6), each None unless given."""
+    ns = dict(solo=False, rp="online", sim_1=None, sim_2=None, sim_seed=None, match_wait_ms=None, match_repeats=None,
+              match_scope=None, freeze_2=None, drop_end_acks=False)
+    ns.update(over)
+    return rp_ns(root, **ns)
+
+
+def rp_rpo_env(runs, name, copy):
+    """The stand-in's DOA4_RP* variables of that copy ({} when it wrote no report)."""
+    return {k[4:]: v for k, v in rp_report(runs, name, copy).items() if k.startswith("env DOA4_RP")}
+
+
+def test_rp_pair_sim_args_reach_env(root):
+    # MW plan Task 6 (D2): --sim-N gives copy N, and no other copy, DOA4_RPO_SIM; --sim-seed gives every copy
+    # DOA4_RPO_SIM_SEED; both with and without --server-run-dir, over the caller's values; the caller's two variables are in
+    # RPO_PASS (handed on only without --server-run-dir). Excluded wrong versions: copy 1's value for both copies, or the two
+    # swapped (the two values differ); the seed to one copy only; the option read only in one of the two branches of
+    # env_for; the caller's value winning over the option; a copy without --sim-N given the other's value or an empty one;
+    # the caller's simulator handed on under --server-run-dir; copy 3 given a simulator.
+    # Task 8b: --drop-end-acks gives every copy that runs DOA4_RPO_SIM_DROP_END_ACKS=1, by the same rules (the caller's 0
+    # tells the caller's value from the option's).
+    caller = dict(DOA4_RPO_SIM="1,1,1", DOA4_RPO_SIM_SEED="5")
+    drop, kept = {"DOA4_RPO_SIM_DROP_END_ACKS": "1"}, {"DOA4_RPO_SIM_DROP_END_ACKS": "0"}
+    base = {"DOA4_RP": "online"}
+    for name, args, env, want_1, want_2 in (
+            ("small", ("--sim-1", "30,0,10", "--sim-2", "40,5,0", "--sim-seed", "77"), caller,
+             {"DOA4_RPO_SIM": "30,0,10", "DOA4_RPO_SIM_SEED": "77"}, {"DOA4_RPO_SIM": "40,5,0", "DOA4_RPO_SIM_SEED": "77"}),
+            ("smpass", (), caller, caller, caller),
+            ("sm2", ("--sim-2", "40,5,0"), {}, {}, {"DOA4_RPO_SIM": "40,5,0"}),
+            ("smmix", ("--sim-1", "30,0,10"), caller, {"DOA4_RPO_SIM": "30,0,10", "DOA4_RPO_SIM_SEED": "5"}, caller),
+            ("smdrop", ("--drop-end-acks",), kept, drop, drop), ("smdcall", (), kept, kept, kept)):
+        code, out, runs = rp_run(root, name, "both quit\n", "--rp", "online", *args, **env)
+        v = rp_verdict(runs, name)
+        check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair sim {name}: the run is ok: exit {code}\n{v}\n{out}")
+        for n, want in ((1, want_1), (2, want_2)):
+            got = rp_rpo_env(runs, name, n)
+            check(got == {**base, **want}, f"rp_pair sim {name}: copy {n}'s DOA4_RP* values: {got}, want {({**base, **want})}")
+            cmdtxt = rp_text(os.path.join(runs, f"{name}_{n}", "command.txt")).splitlines()
+            check([l for l in cmdtxt if l.startswith("DOA4_RPO_")] == [f"{k}={x}" for k, x in sorted(want.items())],
+                  f"rp_pair sim {name}: copy {n}'s command.txt records exactly {want}: {cmdtxt}")
+    for name, args, sims in (
+            ("smsrv", ("--sim-1", "30,0,10", "--sim-2", "40,5,0", "--sim-seed", "0", "--copies", "3"), ("30,0,10", "40,5,0", None)),
+            ("smseed", ("--sim-seed", "999999999"), (None, None)),
+            ("smdsrv", ("--drop-end-acks", "--copies", "3"), (None, None, None)),
+            ("smnone", (), (None, None))):
+        (code, out, runs), d = rp_srv_run(root, name, "all quit\n", "--rp", "online", "--server-counts-wait", "10", *args,
+                                          server_dir=os.path.join(root, "np_runs", name), **caller, **kept)
+        v = rp_verdict(runs, name)
+        pub = rp_text(os.path.join(d, "server.pub")).strip()
+        check(code == 0 and rp_first(v) == "verdict ok" and pub != "", f"rp_pair sim {name}: the run is ok: exit {code}\n{v}\n{out}")
+        for n, sim in enumerate(sims, 1):
+            want = {**base, "DOA4_RPO_SERVER": "127.0.0.1:7400", "DOA4_RPO_KEY": pub, "DOA4_RPO_ALLOW_PRIVATE": "1"}
+            if sim is not None:
+                want["DOA4_RPO_SIM"] = sim
+            if "--sim-seed" in args:
+                want["DOA4_RPO_SIM_SEED"] = args[args.index("--sim-seed") + 1]
+            if "--drop-end-acks" in args:
+                want.update(drop)
+            got = rp_rpo_env(runs, name, n)
+            check(got == want, f"rp_pair sim {name}, local server: copy {n}'s DOA4_RP* values: {got}, want {want}")
+
+
+def test_rp_pair_match_cvars_on_command_line(root):
+    # MW plan Task 6 (D3): the three match options give every copy that runs --rpo_match_wait_ms=N, --rpo_match_repeats=N and
+    # --rpo_match_scope=N, in this order whatever the order they are given in, only those given, right after the delay
+    # arguments and before --xma_trace=true, the text as given. Excluded wrong versions: one copy only; the order of the
+    # command line; a missing option passed with a default; the arguments before the delay ones or after --xma_trace=true;
+    # two options' values swapped (three different values); a 0 value taken as "not given"; copies 1 and 2 only.
+    wait, rep, scope = "--rpo_match_wait_ms=", "--rpo_match_repeats=", "--rpo_match_scope="
+    delay = "--netplay_delay_auto=false"
+
+    def after_cache(words):
+        at = [i for i, w in enumerate(words) if w.startswith("--cache_path=")]
+        return words[at[0] + 1:] if len(at) == 1 else None
+
+    for name, args, want_1, want_2 in (
+            ("mwall", ("--match-wait-ms", "16", "--match-repeats", "4", "--match-scope", "1", "--delay-1", "3", "--delay-2", "5",
+                       "--xma-trace"),
+             [delay, "--netplay_delay=3", wait + "16", rep + "4", scope + "1", "--xma_trace=true"],
+             [delay, "--netplay_delay=5", wait + "16", rep + "4", scope + "1", "--xma_trace=true"]),
+            ("mwrev", ("--match-scope", "0", "--match-repeats", "0", "--match-wait-ms", "0"),
+             [wait + "0", rep + "0", scope + "0"], [wait + "0", rep + "0", scope + "0"]),
+            ("mwone", ("--match-repeats", "2"), [rep + "2"], [rep + "2"]),
+            ("mwtwo", ("--match-scope", "1", "--match-wait-ms", "7"), [wait + "7", scope + "1"], [wait + "7", scope + "1"]),
+            ("mwno", (), [], [])):
+        code, out, runs = rp_run(root, name, "both quit\n", "--rp", "online", *args)
+        v = rp_verdict(runs, name)
+        check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair match cvars {name}: the run is ok: exit {code}\n{v}\n{out}")
+        for n, want in ((1, want_1), (2, want_2)):
+            first = (rp_text(os.path.join(runs, f"{name}_{n}", "command.txt")).splitlines() or [""])[0].split(" ")
+            got = rp_report(runs, name, n).get("args", "").split("|")
+            cvars = [w for w in want if w.startswith("--rpo_match_")]
+            check(after_cache(got) == want and [w for w in got if w.startswith("--rpo_match_")] == cvars,
+                  f"rp_pair match cvars {name}: copy {n}'s game arguments after --cache_path= are exactly {want}: {got}")
+            check(after_cache(first) == want and [w for w in first if w.startswith("--rpo_match_")] == cvars,
+                  f"rp_pair match cvars {name}: copy {n}'s command.txt first line after --cache_path= is exactly {want}: {first}")
+    # three copies: each copy that runs (D3), copy 3 too
+    (code, out, runs), d = rp_srv_run(root, "mw3", "all quit\n", "--rp", "online", "--copies", "3", "--match-wait-ms", "5",
+                                      "--match-repeats", "3", "--match-scope", "1", "--server-counts-wait", "10",
+                                      server_dir=os.path.join(root, "np_runs", "mw3"))
+    v = rp_verdict(runs, "mw3")
+    check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair match cvars mw3: the run is ok: exit {code}\n{v}\n{out}")
+    want = [wait + "5", rep + "3", scope + "1"]
+    for n in (1, 2, 3):
+        first = (rp_text(os.path.join(runs, f"mw3_{n}", "command.txt")).splitlines() or [""])[0].split(" ")
+        got = rp_report(runs, "mw3", n).get("args", "").split("|")
+        check(after_cache(got) == want and after_cache(first) == want,
+              f"rp_pair match cvars mw3: copy {n}'s arguments after --cache_path= are exactly {want}: {got} {first}")
+
+
+def test_rp_pair_server_build_is_m1_dev2(root):
+    # MW plan Task 6 (D5): the local server's start gets --build m1-dev2 without --server-build, and --server-build's id with
+    # it; the driver's SERVER_BUILD is the default build's kBuildId (src/retail/rpo_config.h, read here: the non-release
+    # branch's literal), and so is tools/rpo_probe.py's --build default. Excluded wrong versions: the id changed in one of
+    # the places only; a SERVER_BUILD that wins over --server-build.
+    for name, args, want in (("sbd", (), "m1-dev2"), ("sbg", ("--server-build", "m1-dev"), "m1-dev")):
+        (code, out, runs), d = rp_srv_run(root, name, "both quit\n", "--rp", "online", "--server-counts-wait", "10", *args,
+                                          server_dir=os.path.join(root, "np_runs", name))
+        v = rp_verdict(runs, name)
+        calls, children = rp_srv_calls(d)
+        check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair server build {name}: the run is ok: exit {code}\n{v}\n{out}")
+        check([c[0] for c in calls] == ["start", "stop"] and calls[0][1][2:] == ["--build", want],
+              f"rp_pair server build {name}: start --run-dir D --build {want}, then stop: {calls}")
+    config = rp_text(os.path.join(os.path.dirname(TOOLS), "src", "retail", "rpo_config.h"))
+    ids = re.findall('kBuildId = "([^"]*)";', config)
+    check(ids == ["m1-dev2"] and getattr(rp_mod(), "SERVER_BUILD", None) == ids[0],
+          f"rp_pair server build: SERVER_BUILD is rpo_config.h's one literal kBuildId: {ids} {getattr(rp_mod(), 'SERVER_BUILD', None)!r}")
+    probe = rp_text(os.path.join(TOOLS, "rpo_probe.py"))
+    check('ap.add_argument("--build", default="m1-dev2",' in probe, "rpo_probe.py: --build's default is m1-dev2")
+
+
+def test_rp_pair_sim_and_match_refusals(root):
+    # MW plan Task 6 (D2, D3, D4, E6-E8): every refusal of the match-wait options is the one problem with its exact text.
+    # First in process on text_problems (every row has --rp online but the rows of that rule), with the accepted edges beside
+    # the refused ones; then one row per rule through the driver: exit 2, the line, nothing created. Excluded wrong versions:
+    # a range that loses an edge; loss under the delay's limit (loss 101 refused, delay 101 accepted) or the delay under the
+    # loss's; a field of 6 digits taken, a leading zero refused in --sim-N (SimText takes 030) or taken elsewhere; re.match
+    # for fullmatch (a tail, a trailing newline); a Unicode digit taken as one; a value rule that hides the --rp rule or adds
+    # a second problem to it; the sim rule of copy 2 skipped, or named as copy 1's; FOR_S equal to a timeout taken.
+    mod = rp_mod()
+    tp = getattr(mod, "text_problems", None)
+    sim = "is not delay_ms,jitter_ms,loss_pct (delay and jitter 0-10000, loss 0-100)"
+    seed = "is not a number (0-999999999)"
+    frz = "is not AT_S,FOR_S (seconds; AT_S at most 600, FOR_S above 0 and at most 30)"
+    arabic = chr(0x0663)  # a digit to Python's str and re, not to the game
+
+    def problems(**over):
+        return rp_try(tp, rp_mw_ns(root, **over)) if tp else "missing"
+
+    def flag(opt):
+        return "--" + opt.replace("_", "-")
+    good = {"sim_1": ("30,0,10", "0,0,0", "10000,10000,100", "030,00000,010", "101,101,0"),
+            "sim_2": ("0,0,100", "00000,10000,1"), "sim_seed": ("0", "7", "999999999"),
+            "match_wait_ms": ("0", "1", "9", "10", "16"), "match_repeats": ("0", "4"), "match_scope": ("0", "1"),
+            "freeze_2": ("0,1", "0.5,1.5", "30,0.1", "400,4.9", "600,1", "007,01")}
+    for opt, values in good.items():
+        for v in values:
+            check(problems(**{opt: v}) == [], f"rp_pair match options: {flag(opt)} {v} is accepted: {problems(**{opt: v})}")
+    sims = ("10001,0,0", "0,10001,0", "0,0,101", "100000,0,0", "000000,0,0", "0,0,000000", "30,0", "30,0,10,0", "30,0,", ",0,0", "",
+            "30, 0,10", " 30,0,10", "30,0,10 ", "30,0,10\n", "-1,0,0", "+1,0,0", "1.5,0,0", "x,0,0", "30;0;10", arabic + ",0,0")
+    bad = {"sim_1": (sims, sim), "sim_2": (sims, sim),
+           "sim_seed": (("1000000000", "00", "07", "-1", "+1", "", "x", "7\n", "0x7", arabic), seed),
+           "match_wait_ms": (("17", "00", "01", "016", "-1", "+1", "1.0", "", "x", "16\n", "100", arabic), "is not 0 to 16"),
+           "match_repeats": (("5", "04", "-1", "", "4\n", "40", arabic), "is not 0 to 4"),
+           "match_scope": (("2", "01", "-1", "", "1\n", "true", arabic), "is not 0 or 1"),
+           "freeze_2": (("1", "1,2,3", "600.5,1", "1,0", "1,0.0", "1,30.5", "1,31", "-1,2", "1,-2", "+1,2", ".5,2", "1.,2", "1,2.", "1, 2",
+                         "1,2\n", "", ",", "x,2", "1e1,2", "nan,2", arabic + ",2", "1," + arabic), frz)}
+    for opt, (values, text) in bad.items():
+        for v in values:
+            want = [f"{flag(opt)} {v!r} {text}"]
+            check(problems(**{opt: v}) == want, f"rp_pair match options: {flag(opt)} {v!a} is refused as the one problem "
+                                               f"{ascii(want)}: {ascii(problems(**{opt: v}))}")
+    ok = {opt: values[0] for opt, values in good.items()}
+    for opt, value in ok.items():  # the --rp rule, also over a bad value; with no --rp and with each other --rp
+        for rp in (None, "log", "on"):
+            check(problems(rp=rp, **{opt: value}) == [f"{flag(opt)} works only with --rp online"]
+                  and problems(rp=rp, **{opt: "zz"}) == [f"{flag(opt)} works only with --rp online"],
+                  f"rp_pair match options: {flag(opt)} under --rp {rp}: {problems(rp=rp, **{opt: value})}")
+        want = ([f"{flag(opt)}: copy 2 does not run under --solo"] if opt in ("sim_2", "freeze_2") else [])
+        check(problems(solo=True, **{opt: value}) == want, f"rp_pair match options: {flag(opt)} under --solo: {problems(solo=True, **{opt: value})}")
+    for rp in (None, "log", "on"):  # Task 8b: the flag --drop-end-acks has the --rp rule only
+        check(problems(rp=rp, drop_end_acks=True) == ["--drop-end-acks works only with --rp online"],
+              f"rp_pair match options: --drop-end-acks under --rp {rp}: {problems(rp=rp, drop_end_acks=True)}")
+    check(problems(drop_end_acks=True) == [] and problems(drop_end_acks=True, solo=True) == [],
+          f"rp_pair match options: --drop-end-acks under --rp online, also with --solo: {problems(drop_end_acks=True, solo=True)}")
+    check(problems(drop_end_acks=True, **ok) == [],
+          f"rp_pair match options: all eight together pass: {problems(drop_end_acks=True, **ok)}")
+    both = problems(sim_1="30,0,101", match_scope="2", freeze_2="1,31")
+    check(both == [f"--sim-1 '30,0,101' {sim}", "--match-scope '2' is not 0 or 1", f"--freeze-2 '1,31' {frz}"],
+          f"rp_pair match options: three bad options are three problems: {both}")
+    for over, want in ((dict(freeze_2="1,5", take_timeout=5.0), ["--freeze-2: FOR_S 5 is not below --take-timeout 5"]),
+                       (dict(freeze_2="1,4.9", take_timeout=5.0), []),
+                       (dict(freeze_2="1,4", take_timeout=5.0, stall_timeout=3.5), ["--freeze-2: FOR_S 4 is not below --stall-timeout 3.5"]),
+                       (dict(freeze_2="9,30", take_timeout=30.0), ["--freeze-2: FOR_S 30 is not below --take-timeout 30"]),
+                       (dict(freeze_2="9,30", take_timeout=31.0), [])):
+        check(problems(**over) == want, f"rp_pair --freeze-2 against the timeouts {over}: {problems(**over)}, want {want}")
+    online = ("--rp", "online")
+    for name, args, want in (
+            ("mr1", ("--sim-1", "1,1,1"), "--sim-1 works only with --rp online"),
+            ("mr2", ("--sim-2", "1,1,1", "--rp", "on"), "--sim-2 works only with --rp online"),
+            ("mr3", ("--sim-seed", "1"), "--sim-seed works only with --rp online"),
+            ("mr4", ("--match-wait-ms", "1"), "--match-wait-ms works only with --rp online"),
+            ("mr5", ("--match-repeats", "1", "--rp", "log"), "--match-repeats works only with --rp online"),
+            ("mr6", ("--match-scope", "1"), "--match-scope works only with --rp online"),
+            ("mr7", ("--freeze-2", "1,1"), "--freeze-2 works only with --rp online"),
+            ("mr8", (*online, "--sim-1", "30,0,101"), f"--sim-1 '30,0,101' {sim}"),
+            ("mr9", (*online, "--sim-2", "30,0,10\n"), "--sim-2 " + repr("30,0,10\n") + " " + sim),
+            ("mr10", (*online, "--sim-seed", "07"), f"--sim-seed '07' {seed}"),
+            ("mr11", (*online, "--match-wait-ms", "17"), "--match-wait-ms '17' is not 0 to 16"),
+            ("mr12", (*online, "--match-repeats", "5"), "--match-repeats '5' is not 0 to 4"),
+            ("mr13", (*online, "--match-scope", "2"), "--match-scope '2' is not 0 or 1"),
+            ("mr14", (*online, "--freeze-2", "1,31"), f"--freeze-2 '1,31' {frz}"),
+            ("mr15", (*online, "--freeze-2", "1,5"), "--freeze-2: FOR_S 5 is not below --take-timeout 5"),
+            ("mr16", (*online, "--solo", "--sim-2", "1,1,1"), "--sim-2: copy 2 does not run under --solo"),
+            ("mr17", (*online, "--solo", "--freeze-2", "1,1"), "--freeze-2: copy 2 does not run under --solo"),
+            ("mr18", ("--drop-end-acks",), "--drop-end-acks works only with --rp online")):
+        code, out, made = rp_refused(root, name, "1 quit\n", *args)
+        lines = out.splitlines()
+        check(code == 2 and f"verdict refused: {want}" in lines and "nothing was created or started" in lines
+              and rp_nothing_made(made, name),
+              f"rp_pair match options {args}: refused as the one problem {want!r}, no copy folder: exit {code} {made}\n{out}")
+
+
+def rp_beats(runs, name, copy):
+    """(stamps, the stamp of the marker line or None) of a copy's heartbeat.txt (FAKE_RP_HEARTBEAT)."""
+    stamps, marker = [], None
+    for line in rp_text(os.path.join(runs, f"{name}_{copy}", "heartbeat.txt")).splitlines():
+        if line.startswith("h "):
+            marker = float(line[2:])
+        elif line:
+            stamps.append(float(line))
+    return stamps, marker
+
+
+def rp_widest(stamps, start, end=float("inf")):
+    """(gap, its start) of the widest gap between neighbouring stamps that lie in [start, end]; (0.0, None) for none."""
+    s = [x for x in stamps if start <= x <= end]
+    return max(((b - a, a) for a, b in zip(s, s[1:])), default=(0.0, None))
+
+
+def test_rp_pair_freeze(root):
+    # MW plan Task 6 (D4, E1-E6): --freeze-2 AT_S,FOR_S suspends copy 2 (the process whose handle the driver holds) AT_S
+    # seconds after the first "h " line of copy 2's own fight-hash file and resumes it FOR_S seconds later; the verdict file
+    # says what happened after copy 2's lines, and a freeze that did not complete makes an otherwise good run not judged.
+    # The copies start without the .cmd wrapper (seam "direct"), so the held handle is the stand-in's own process; the seam
+    # writes down each suspend, resume and end_copy call with its pid, in order. Excluded wrong versions: copy 1 (or a wrong
+    # handle) frozen; the trigger read from another copy's file, or any line of the file taken (the header line, a match-end
+    # line, a line still being written); AT_S ignored; the resume counted from the trigger (a gap shorter than FOR_S); the
+    # state set after the suspend call (an interrupt then leaves it suspended); an ending that does not resume first; a
+    # freeze that did not happen read as ok, or hiding a failure.
+    seam = os.path.join(root, "seam_driver.py")
+    with open(seam, "w") as f:
+        f.write(RP_SEAM)
+    at_s, for_s = 0.7, 1.5
+
+    def freeze(name, scenario, value, *args, **env):
+        calls = os.path.join(root, f"{name}_calls.txt")
+        code, out, runs = rp_run(root, name, scenario, "--rp", "online", "--freeze-2", value, *args, driver=seam, RP_SEAM="direct",
+                                 RP_SEAM_FAKE=os.path.join(HERE, "fake_rp_game.py"), RP_SEAM_PIDS=calls, **env)
+        pids = {rp_text(os.path.join(runs, f"{name}_{n}", "pid.txt")).strip(): n for n in (1, 2, 3)}
+        told = [(w, pids.get(p, p)) for w, p in (l.split() for l in rp_text(calls).splitlines())]
+        v = rp_verdict(runs, name)
+        # copy 2's own last line, and the line after it (the freeze line's place, E3)
+        lines = v.splitlines()
+        last = max((i for i, l in enumerate(lines) if l.startswith("copy 2 ")), default=-1)
+        line = lines[last + 1] if 0 <= last < len(lines) - 1 else ""
+        check(sum(l.startswith("freeze copy 2: ") for l in lines) == (1 if v else 0) and line.startswith("freeze copy 2: "),
+              f"rp_pair freeze {name}: one freeze line, right after copy 2's lines: {line!r}\n{v}\n{out}")
+        check(rp_alive(rp_pids(runs, name, (1, 2, 3))) == [], f"rp_pair freeze {name}: every copy is gone")
+        return code, out, runs, v, line[len("freeze copy 2: "):], told
+
+    # the whole freeze: only copy 2 writes a hash file, its first h line 1 s after its start
+    code, out, runs, v, text, told = freeze("fzok", "both frames 720\nboth quit\n", f"{at_s},{for_s}", FAKE_RP_HASH="_2",
+                                            FAKE_RP_HASH_AFTER="1", FAKE_RP_HEARTBEAT="_1,_2")
+    check(code == 0 and rp_first(v) == "verdict ok", f"rp_pair freeze: a completed freeze is an ok run: exit {code}\n{v}\n{out}")
+    m = re.fullmatch(r"suspended ([0-9]+\.[0-9]) s after the first fight-hash line, resumed ([0-9]+\.[0-9]) s later", text)
+    check(bool(m) and at_s <= float(m.group(1)) < at_s + 2 and for_s <= float(m.group(2)) < for_s + 2,
+          f"rp_pair freeze: the freeze line has the measured times: {text!r}")
+    check(told == [("suspend_copy", 2), ("resume_copy", 2)], f"rp_pair freeze: one suspend and one resume, of copy 2: {told}")
+    two, mark = rp_beats(runs, "fzok", 2)
+    one, none = rp_beats(runs, "fzok", 1)
+    check(len(two) > 100 and len(one) > 100 and mark is not None and none is None,
+          f"rp_pair freeze: precondition: both heartbeats, the marker in copy 2's only: {len(one)} {len(two)} {mark} {none}")
+    # (these four count whether or not there is a marker: without one each is a FAIL line that says not measured)
+    seen = mark is not None and len(two) > 100 and len(one) > 100
+    why = "" if seen else " (not measured: no heartbeat or no marker)"
+    gap, start = rp_widest(two, mark) if seen else (0.0, None)
+    check(seen and for_s <= gap < for_s + 2.0, f"rp_pair freeze: copy 2's widest gap after its first h line is FOR_S: {gap:.3f} s{why}")
+    check(seen and start is not None and start - mark >= at_s - 0.2,
+          f"rp_pair freeze: that gap starts AT_S after the first h line: {None if start is None else start - mark}{why}")
+    other = rp_widest(one, mark, (start or mark) + gap)[0] if seen else 0.0
+    check(seen and 0 < other < for_s, f"rp_pair freeze: copy 1 ran on meanwhile (its widest gap {other:.3f} s){why}")
+    check(seen and rp_widest(two, 0, mark)[0] < for_s / 2, f"rp_pair freeze: copy 2 was not frozen before its first h line{why}")
+    # the run ends before AT_S
+    code, out, runs, v, text, told = freeze("fzend", "2 wait out/rp_fight_hash.txt:^h 1 30 10\nboth quit\n", "30,1.5",
+                                            FAKE_RP_HASH="_2")
+    want = "the run ended before 30 s after the first fight-hash line"
+    check(code == 1 and rp_first(v) == f"verdict not judged: --freeze-2 not completed: {want}" and text == want and told == [],
+          f"rp_pair freeze, the run ends first: exit {code} {text!r} {told}\n{v}\n{out}")
+    # no fight-hash line of copy 2 ever, although copies 1 and 3 write theirs (three copies: the line stands before copy 3's)
+    d = os.path.join(root, "np_runs", "fznev")
+    code, out, runs, v, text, told = freeze("fznev", "1 wait out/rp_fight_hash.txt:^h 1 60 10\nall frames 60\nall quit\n", "0,1.5",
+                                            "--copies", "3", "--server-run-dir", d, "--server-counts-wait", "10",
+                                            FAKE_RP_HASH="_1,_3", RP_SEAM_SERVER_TOOL=RP_SERVER_FAKE)
+    want = "not reached (no fight-hash line)"
+    check(code == 1 and rp_first(v) == f"verdict not judged: --freeze-2 not completed: {want}" and text == want and told == [],
+          f"rp_pair freeze, no line of copy 2: exit {code} {text!r} {told}\n{v}\n{out}")
+    lines = v.splitlines()
+    at = next((i for i, l in enumerate(lines) if l.startswith("freeze copy 2: ")), -1)
+    check(0 <= at < len(lines) - 1 and lines[at + 1].startswith("copy 3: index 3"), f"rp_pair freeze: the line stands before copy 3's\n{v}")
+    # copy 2 ended by its own quit step before the moment, and the run goes on past it
+    code, out, runs, v, text, told = freeze("fzgone", "2 wait out/rp_fight_hash.txt:^h 1 30 10\n2 quit\n1 frames 900\n1 quit\n", "6,1.5",
+                                            FAKE_RP_HASH="_2")
+    want = "copy 2 had already ended"
+    check(code == 1 and rp_first(v) == f"verdict not judged: --freeze-2 not completed: {want}" and text == want and told == [],
+          f"rp_pair freeze, copy 2 ended before: exit {code} {text!r} {told}\n{v}\n{out}")
+    # a step fails while copy 2 is suspended: it is resumed before any copy is ended, and the failure stays the first line
+    # (the wait is for the line that starts the freeze, never a later one, which a slow copy 2 could not write before 0.3 s)
+    code, out, runs, v, text, told = freeze("fzsus", "2 wait out/rp_fight_hash.txt:^h 1 0 10\n1 wait game.log:never there 2\n", "0.3,4",
+                                            FAKE_RP_HASH="_2")
+    check(code == 1 and rp_first(v).startswith("verdict failed: step 2 ") and "--freeze-2 not completed" not in v
+          and re.fullmatch(r"ended while suspended, resumed early after [0-3]\.[0-9] s", text) is not None,
+          f"rp_pair freeze, a step fails during it: exit {code} {text!r}\n{v}\n{out}")
+    check(told == [("suspend_copy", 2), ("resume_copy", 2), ("end_copy", 1), ("end_copy", 2)],
+          f"rp_pair freeze, a step fails during it: suspended, resumed, then ended: {told}")
+    # an interrupt between the suspend call and whatever the driver does after it
+    code, out, runs, v, text, told = freeze("fzint", "both wait game.log:never there 20\n", "0.3,4", FAKE_RP_HASH="_2",
+                                            RP_SEAM_INTERRUPT="suspend_copy")
+    check(code == 1 and rp_first(v).endswith("interrupted (Ctrl-C)") and text.startswith("ended while suspended, resumed early after ")
+          and told == [("suspend_copy", 2), ("resume_copy", 2), ("end_copy", 1), ("end_copy", 2)],
+          f"rp_pair freeze, an interrupt at the suspend: exit {code} {text!r} {told}\n{v}\n{out}")
+    # a copy that fails while the freeze is unreached: the failure is the verdict, the freeze is only its line
+    code, out, runs, v, text, told = freeze("fzcrash", "both frames 600\nboth quit\n", "0,1.5", FAKE_RP_CRASH="_1")
+    check(code == 1 and rp_first(v).startswith("verdict failed: ") and "--freeze-2 not completed" not in v
+          and text == "not reached (no fight-hash line)" and "suspend_copy" not in [w for w, _ in told],
+          f"rp_pair freeze, copy 1 crashes first: exit {code} {text!r} {told}\n{v}\n{out}")
+    # another not judged problem while the freeze is unreached: it stays the only one, the freeze is only its line (E4)
+    code, out, runs, v, text, told = freeze("fzmute", "both quit\n", "0,1.5", FAKE_RP_NO_MUTE="_2")
+    check(code == 1 and rp_first(v).startswith("verdict not judged: ") and "mute" in rp_first(v)
+          and "--freeze-2 not completed" not in v and text == "not reached (no fight-hash line)" and told == [],
+          f"rp_pair freeze, another not judged problem: exit {code} {text!r} {told}\n{v}\n{out}")
+    # in process: what starts it, and a suspend or resume call that fails (NTSTATUS 0xC0000022, as ctypes returns it: negative)
+    mod = rp_mod()
+    cls = getattr(mod, "Freeze", None)
+    folder = os.path.join(root, "fzunit")
+    os.makedirs(folder)
+    path = os.path.join(folder, "rp_fight_hash.txt")
+
+    def put(text):
+        with open(path, "w", newline="\n") as f:
+            f.write(text)
+
+    def unit(suspend, resume):
+        """(Freeze at 0 s for 0.01 s on a running stand-in copy, its problems)."""
+        mod.suspend_copy, mod.resume_copy = (lambda p: suspend), (lambda p: resume)
+        problems = []
+        copy = types.SimpleNamespace(n=2, out=folder, exit=None, popen=types.SimpleNamespace(poll=lambda: None))
+        return cls(copy, 0.0, 0.01, lambda kind, text: problems.append((kind, text))), problems
+
+    def states():
+        fz, problems = unit(0, 0)
+        out = []
+        for text in (None, "", "regions side0 side1 gen\n", "regions side0 side1 gen\nmatch-end 1 winner=0\nraw 1 10 00\nh 1 1"):
+            if text is not None:
+                put(text)
+            fz.step()
+            out.append(fz.state)
+        put("h 1 10 x\n")  # (shorter than what was read: it starts again)
+        fz.step()
+        out.append(fz.state)
+        time.sleep(0.05)
+        fz.step()
+        return out + [fz.state, problems]
+    got = rp_try(states) if cls else "missing"
+    check(got == ["waiting", "waiting", "waiting", "waiting", "suspended", "done", []],
+          f"rp_pair Freeze: no file, an empty one, other lines and an unfinished h line start nothing; a shorter rewritten file "
+          f"does: {got}")
+
+    def refused():
+        put("h 1 10 x\n")
+        fz, problems = unit(-1073741790, 0)
+        try:
+            fz.step()
+            raised = None
+        except mod.StepFailure as e:
+            raised = str(e)
+        fz.resume_for_end()
+        return raised, fz.text(), fz.state, problems
+    got = rp_try(refused) if cls else "missing"
+    check(got == ("--freeze-2: copy 2 could not be suspended (NtSuspendProcess 0xc0000022)", "not suspended (NtSuspendProcess 0xc0000022)",
+                  "refused", []), f"rp_pair Freeze: a suspend that fails ends the step: {got}")
+
+    # copy 2 ends between the poll and the suspend call: not a failed step (its own NTSTATUS, 0xC000010A, or its handle's
+    # exit code; as measured through a held handle, the suspend of an ended process returns 0xC000010A)
+    def ended_at_suspend(code, exit_code):
+        put("h 1 10 x\n")
+        fz, problems = unit(code, -1)  # (a resume call would be a problem)
+        fz.copy.popen.poll = lambda: exit_code
+        fz.step()
+        fz.step()
+        fz.resume_for_end()
+        return fz.state, fz.text(), problems
+    for code_, exit_code in ((0xC000010A - (1 << 32), None), (-1073741790, 0)):
+        got = rp_try(ended_at_suspend, code_, exit_code) if cls else "missing"
+        check(got == ("ended", "copy 2 had already ended", []),
+              f"rp_pair Freeze: copy 2 gone at the suspend call (NTSTATUS {code_ & 0xFFFFFFFF:#x}, exit code {exit_code}): {got}")
+
+    def unresumed():
+        put("h 1 10 x\n")
+        fz, problems = unit(0, -1073741790)
+        fz.step()
+        time.sleep(0.05)
+        raised = []
+        for _ in range(2):
+            try:
+                fz.step()
+            except mod.StepFailure as e:
+                raised.append(str(e))
+        before = (fz.state, raised, list(problems))
+        mod.resume_copy = lambda p: 0
+        fz.resume_for_end()
+        return before, fz.state, problems
+    got = rp_try(unresumed) if cls else "missing"
+    why = "--freeze-2: copy 2 could not be resumed (NtResumeProcess 0xc0000022)"
+    want = [("failed", why)]
+    check(got == (("unresumed", [why], []), "early", []),
+          f"rp_pair Freeze: a resume that fails ends the step, with no problem of its own, and the ending tries again: {got}")
+
+    def unresumed_for_good():
+        put("h 1 10 x\n")
+        fz, problems = unit(0, -1073741790)
+        fz.step()
+        fz.resume_for_end()
+        return fz.state, fz.text(), problems
+    got = rp_try(unresumed_for_good) if cls else "missing"
+    check(got == ("unresumed", "ended while suspended, not resumed", want),
+          f"rp_pair Freeze: the ending's own resume that fails is a problem and has its own text: {got}")
+
+    # copy 2 gone while it is suspended: seen by a step (its exit code), or first by the ending (its handle): not resumed
+    def gone(by_handle):
+        put("h 1 10 x\n")
+        fz, problems = unit(0, -1)  # (a resume call would be a problem)
+        fz.step()
+        if by_handle:
+            fz.copy.popen.poll = lambda: 1
+            fz.resume_for_end()
+        else:
+            fz.copy.exit = 1
+            time.sleep(0.05)
+            fz.step()
+        return fz.state, fz.text(), problems
+    for by_handle in (False, True):
+        got = rp_try(gone, by_handle) if cls else "missing"
+        check(got == ("ended", "copy 2 had already ended", []),
+              f"rp_pair Freeze: copy 2 gone while suspended ({'the ending' if by_handle else 'a step'}): {got}")
+
+    # end_all: a resume that raises is one problem line, and the copies are still ended through their handles
+    def ending():
+        run = mod.Run(rp_mw_ns(root, freeze_2="0,1"), [])
+        kills = []
+
+        def broken(popen):
+            raise OSError("stand-in: the resume raised")
+        mod.resume_copy = broken
+        for c in run.copies:
+            c.popen = types.SimpleNamespace(pid=4242420 + c.n, poll=lambda: None, wait=lambda timeout=None: 1,
+                                            kill=lambda n=c.n: kills.append(n))
+        run.freeze.state = "suspended"
+        run.end_all()
+        return kills[:2], [t for _, t in run.problems if "resume" in t]
+    got = rp_try(ending) if cls else "missing"
+    check(got == ([1, 2], ["ending the copies: the frozen copy 2 could not be resumed (OSError: stand-in: the resume raised)"]),
+          f"rp_pair Freeze: a resume that raises at the ending is one problem, and both copies are still ended: {got}")
+
+
 def test_rp_pair_t21_extras_request(root):
     # Real online Task 21 (ruling R264): --extras-request (no value) gives each copy DOA4_EXTRAS_REQUEST=<its run
     # folder>\extras_request_none.txt, a file the driver never creates: the game then counts the record copy as standing in
@@ -7679,7 +8155,7 @@ def rp_srv_gone(pids, wait=5.0):
 def test_rp_pair_server_env(root):
     # R177, R185 (item 2): --rp online with D: each copy gets DOA4_RP=online, DOA4_RPO_SERVER=127.0.0.1:7400, DOA4_RPO_KEY =
     # D/server.pub's text after the start, DOA4_RPO_ALLOW_PRIVATE=1, and none of the caller's RPO_PASS values; the
-    # server is started once (--build m1-dev, no delay) and stopped once, its output in NAME_server.txt, its log copied
+    # server is started once (--build m1-dev2, no delay) and stopped once, its output in NAME_server.txt, its log copied
     caller_key = "ab" * 32
     (code, out, runs), d = rp_srv_run(root, "se", "both quit\n", "--rp", "online", "--server-counts-wait", "10",
                                       DOA4_RPO_SERVER="10.1.2.3:9", DOA4_RPO_KEY=caller_key, DOA4_RPO_UDP_PORT="7241",
@@ -7705,8 +8181,8 @@ def test_rp_pair_server_env(root):
     check(calls != [], "rp_pair server env: the fake server was called (fix round 1, F4: the argument checks below need it)")
     if calls:
         a = calls[0][1]
-        check(len(a) == 4 and a[0] == "--run-dir" and rp_same(a[1], d) and a[2:] == ["--build", "m1-dev"],
-              f"rp_pair server env: start --run-dir D --build m1-dev, no delay: {a}")
+        check(len(a) == 4 and a[0] == "--run-dir" and rp_same(a[1], d) and a[2:] == ["--build", "m1-dev2"],
+              f"rp_pair server env: start --run-dir D --build m1-dev2, no delay: {a}")
     if len(calls) == 2:
         check(calls[1][1][:1] == ["--run-dir"] and rp_same(calls[1][1][1], d) and len(calls[1][1]) == 2,
               f"rp_pair server env: stop --run-dir D: {calls[1][1]}")
@@ -7769,14 +8245,14 @@ def test_rp_pair_server_norp(root):
         got = sorted(k for k in rep if k.startswith("env DOA4_RP"))
         check(rep != {} and got == [], f"rp_pair server, no --rp: copy {n} gets no DOA4_RP* value: {got}")
     calls, children = rp_srv_calls(d)
-    check([c[0] for c in calls] == ["start", "stop"] and calls[0][1][2:] == ["--build", "m1-dev", "--debug-delay-ms", "3000"],
+    check([c[0] for c in calls] == ["start", "stop"] and calls[0][1][2:] == ["--build", "m1-dev2", "--debug-delay-ms", "3000"],
           f"rp_pair server, no --rp: start with --debug-delay-ms 3000, then stop: {calls}")
     check(rp_srv_gone(rp_pids(runs, "sn") + children) == [], "rp_pair server, no --rp: every process is gone")
 
 
 def test_rp_pair_server_build(root):
     # release plan Task 2 (i): --server-build ID is passed to the server's start as --build ID (a local-server pair of a
-    # release-option exe, whose build id is the version); without it the start keeps --build m1-dev (test_rp_pair_server_env).
+    # release-option exe, whose build id is the version); without it the start keeps --build m1-dev2 (test_rp_pair_server_env).
     # With --rp online (review Important 1), so the copies are pointed at the local server
     (code, out, runs), d = rp_srv_run(root, "sb", "both quit\n", "--rp", "online", "--server-build", "0.3.9",
                                       "--server-delay-ms", "3000", "--server-counts-wait", "10")
@@ -8333,8 +8809,8 @@ def test_rp_pair_copies3_run(root):
     check([c[0] for c in calls] == ["start", "stop"] and len(children) == 1, f"rp_pair copies3 run: one start, one stop: {calls}")
     if calls:
         a = calls[0][1]
-        check(len(a) == 6 and a[0] == "--run-dir" and rp_same(a[1], d) and a[2:] == ["--build", "m1-dev", "--room-cap", "4"],
-              f"rp_pair copies3 run: start --run-dir D --build m1-dev --room-cap 4: {a}")
+        check(len(a) == 6 and a[0] == "--run-dir" and rp_same(a[1], d) and a[2:] == ["--build", "m1-dev2", "--room-cap", "4"],
+              f"rp_pair copies3 run: start --run-dir D --build m1-dev2 --room-cap 4: {a}")
     check(rp_srv_line(v, "server room cap") == "4", f"rp_pair copies3 run: the verdict's server room cap line: {rp_srv_line(v, 'server room cap')!r}")
     lines = v.splitlines()
     keys = [next((i for i, l in enumerate(lines) if l.startswith(k + ": ")), None)
@@ -8363,7 +8839,7 @@ def test_rp_pair_copies3_cap_refused_start(root):
     calls, children = rp_srv_calls(d)
     check(code == 2 and rp_first(v).startswith("verdict refused: the local server did not start"),
           f"rp_pair copies3 cap refused start: the run is refused by the start: exit {code}\n{v}\n{out}")
-    check(len(calls) >= 1 and calls[0][1][2:] == ["--build", "m1-dev", "--debug-delay-ms", "3000", "--room-cap", "3"],
+    check(len(calls) >= 1 and calls[0][1][2:] == ["--build", "m1-dev2", "--debug-delay-ms", "3000", "--room-cap", "3"],
           f"rp_pair copies3 cap refused start: --room-cap 3 comes after --debug-delay-ms: {calls}")
     check(rp_srv_line(v, "server room cap") == "3 (server not started)",
           f"rp_pair copies3 cap refused start: {rp_srv_line(v, 'server room cap')!r}\n{v}")
@@ -8844,6 +9320,54 @@ def test_rp_pair_online_two_leave(root):
     check(readme != "" and users == [], f"rp_pair README: no path under a real user's folder: {users}")
 
 
+def test_rp_pair_room_match_wait_scenario_parses(root):
+    # MW plan Task 6 (D8, E13): room_match_wait.scn parses for a two-copy run; its header lists its transitions T1, T2, ... in
+    # order (copies, file, what), and the file has one wait step per listed transition, in that order, on those copies and
+    # that file; the presses that depend on the other copy or the server come after their wait (the create before the search,
+    # the search's answer before the join, the room before its menu, both entries before Start Game); the waits sum to less
+    # than the --timeout of the header; the result screen's two steps and the quit are last, and nothing else follows the
+    # match end. Its RED is the file absent (a parse only).
+    mod = rp_mod()
+    text = rp_text(os.path.join(TOOLS, "np_scripts", "rp", "room_match_wait.scn"))
+    parse = getattr(mod, "parse_scenario", None)
+    steps, errors = parse(text, False, 2) if parse and text else ([], ["missing"])
+    check(errors == [] and steps != [], f"rp_pair room_match_wait.scn: parses with two copies: {errors}")
+    header = [l for l in text.splitlines() if l.startswith("#")]
+    listed = [m.groups() for m in (re.match(r"#   T([0-9]+) (both|copy 1|copy 2): ([a-z0-9_./]+),", l) for l in header) if m]
+    check([n for n, _, _ in listed] == [str(i) for i in range(1, 12)], f"rp_pair room_match_wait.scn: 11 transitions listed: {listed}")
+    who = {"both": (1, 2), "copy 1": (1,), "copy 2": (2,)}
+    waits = [s for s in steps if s.verb == "wait"]
+    check(listed != [] and [(s.copies, s.file) for s in waits] == [(who[w], f) for _, w, f in listed],
+          f"rp_pair room_match_wait.scn: one wait per listed transition: {[(s.copies, s.file) for s in waits]} {listed}")
+    # (the frame-like text in the patterns: only the hash file's own fight frame 240)
+    needles = ["signed in", "members 1", "search kept", "members 2", "0xee", "00040201", "0xee", "start:", "start:", "^h 1 240 ",
+               "^match-end 1 "]
+    check(len(waits) == len(needles) and all(x in s.regex.pattern for x, s in zip(needles, waits)),
+          f"rp_pair room_match_wait.scn: the waits' events in order: {[s.regex.pattern for s in waits]}")
+    total = sum(s.seconds for s in waits)
+    limits = [int(x) for x in re.findall("--timeout ([0-9]+)", " ".join(header))]
+    check(limits != [] and 0 < total < min(limits) and waits[-1].seconds >= 300,
+          f"rp_pair room_match_wait.scn: the waits sum to {total} s, below the header's --timeout {limits}; the match end has 300 s or more")
+    tail = [(s.verb, s.copies, s.text.split(None, 2)[2:]) for s in steps[-4:]]
+    check(tail == [("wait", (1, 2), ["out/rp_fight_hash.txt:^match-end 1 winner= 480"]), ("pad", (1, 2), ["600 -; shot"]),
+                   ("frames", (1, 2), ["720"]), ("quit", (1, 2), [])],
+          f"rp_pair room_match_wait.scn: the match end, the result screen's pad and frames, the quit: {tail}")
+    check([s.verb for s in steps].count("frames") == 1 and [s.verb for s in steps].count("quit") == 1,
+          "rp_pair room_match_wait.scn: no other step counts frames, and one quit")
+    order = [(s.verb, s.copies) for s in steps]
+    check(order == [("pad", (1,)), ("pad", (2,)), ("wait", (1, 2)), ("wait", (1,)), ("pad", (2,)), ("wait", (2,)), ("pad", (2,)),
+                    ("wait", (1, 2)), ("pad", (2,)), ("wait", (2,)), ("wait", (1,)), ("pad", (1,)), ("wait", (2,)), ("pad", (2,)),
+                    ("wait", (1, 2)), ("pad", (1,)), ("pad", (2,)), ("wait", (1, 2)), ("pad", (1,)), ("wait", (1, 2)), ("pad", (1,)),
+                    ("pad", (2,)), ("wait", (1, 2)), ("pad", (1, 2)), ("frames", (1, 2)), ("quit", (1, 2))],
+          f"rp_pair room_match_wait.scn: the steps in order: {order}")
+    pads = {i: s.pad_text.count("A" + chr(10)) for i, s in enumerate(steps) if s.verb == "pad"}
+    check(pads == {0: 3, 1: 2, 4: 1, 6: 1, 8: 2, 11: 2, 13: 2, 15: 1, 16: 1, 18: 0, 20: 0, 21: 0, 23: 0},
+          f"rp_pair room_match_wait.scn: the A presses per pad step (step index: count): {pads}")
+    for needle in ("NOT RUN", "--rp online --server-run-dir", "--copies 2", "--mask-1 0x0005 --mask-2 0xffff",
+                   "--userdata-1 np_runs/rp/saves/with_lobby --userdata-2 np_phase0/ud_pristine"):
+        check(any(needle in l for l in header), f"rp_pair room_match_wait.scn: the header says {needle!r}")
+
+
 # An answers file with every line class of the README's grammar (fix round 2, F): 3 skip lines, 4 result lines, derived by
 # hand line by line: "# answers" nothing / "skip 1 2" skip / "" nothing / "result 3" result / "  skip" skip (outer spaces) /
 # "   " nothing / "  # indented note" nothing / "skipper 4" result (first word is not skip) / "SKIP 5" result (skip is
@@ -9153,6 +9677,27 @@ elif seam == "quiet":  # Task 8: a quiet PC. Every listing drops the rows of the
         return real_left(self)
     mod.list_processes = listing
     mod.Run.leftovers = leftovers
+elif seam == "direct":  # MW plan Task 6 (E1): the copies without the .cmd wrapper, so that the handle the driver holds is the
+    # stand-in's own process (a suspended cmd.exe would leave its child running); each suspend_copy, resume_copy and end_copy
+    # call is written down with its pid, in order; RP_SEAM_INTERRUPT: that call is made, then a Ctrl-C lands
+    import subprocess
+    def direct(args, **k):
+        return subprocess.Popen([sys.executable, "-I", os.environ["RP_SEAM_FAKE"], *args[1:]], **k)
+    mod.LAUNCH = direct
+    def told(what, fn):
+        def call(popen):
+            with open(os.environ["RP_SEAM_PIDS"], "a") as f:
+                f.write(f"{what} {popen.pid}" + chr(10))
+            result = fn(popen)
+            if what == os.environ.get("RP_SEAM_INTERRUPT"):
+                raise KeyboardInterrupt
+            return result
+        return call
+    for what in ("suspend_copy", "resume_copy", "end_copy"):
+        if hasattr(mod, what):
+            setattr(mod, what, told(what, getattr(mod, what)))
+    if os.environ.get("RP_SEAM_SERVER_TOOL"):
+        mod.SERVER_TOOL = os.environ["RP_SEAM_SERVER_TOOL"]
 elif seam.startswith("foreign"):  # from listing N on, a dead_or_alive_4.exe the driver did not start runs (pid 999999)
     real_list = mod.list_processes
     first = int(seam[len("foreign"):])

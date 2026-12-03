@@ -520,7 +520,8 @@ REX_HOOK_RAW(sub_827925F8) {
 // NOTE: the AV2 instrumentation hooks (sub_824F31E8, sub_82792588, sub_824F3448
 // NV/r31 watchdogs + stack-window dump) were used to root-cause the Start-screen
 // r31 clobber. That bug is fixed (FIX 7 in app_hooks: stale host-fiber reuse),
-// so the probes were removed — those functions now run unhooked.
+// so the probes were removed. sub_82792588 and sub_824F3448 now run unhooked;
+// sub_824F31E8 has a hook again (retail/rpo_match_hooks.cpp, match-wait Task 8a).
 
 // ---------------------------------------------------------------------------
 // SSM44 trace: sub_82897FB8 is the CompiledShader::SetBytecode setter paired
