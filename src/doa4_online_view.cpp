@@ -202,6 +202,17 @@ View Describe(const In& in) {
   }
   // real online Task 12, release plan Task 3 (DV3): the mode's line is its own line; the lobby's controls stay
   v.rpo_line = in.rpo_line;
+  // Release plan 3, item 6: the room's other members, one line each; only retail_room gates it
+  if (in.retail_room) {
+    for (const RoomPing& p : in.room_pings) {
+      if (!p.ms) {
+        v.room_ping_lines.push_back(p.name + ": measuring");
+        continue;
+      }
+      v.room_ping_lines.push_back(p.name + ": ping " + PingText(float(*p.ms)) + ", auto input delay = " +
+                                  std::to_string(np::rules::DelayFromRtt(int(*p.ms))) + " frames");
+    }
+  }
   return v;
 }
 

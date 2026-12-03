@@ -207,6 +207,14 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
   }
   if (!view.hint.empty()) ImGui::TextWrapped("%s", view.hint.c_str());
 
+  // Release plan 3, item 6 (the user, 2026-12-02: its own section): this copy's ping to each other member of its DOA ONLINE
+  // room (the view decides); wrapped, so the menu is as wide as without them (UnwrappedNotes and WidestRow do not measure
+  // them). No section with no lines (no room, or nobody else in it).
+  if (!view.room_ping_lines.empty()) {
+    ImGui::SeparatorText("Current Connections");
+    for (const std::string& line : view.room_ping_lines) ImGui::TextWrapped("%s", line.c_str());
+  }
+
   ImGui::SeparatorText("Input delay");
   ImGui::BeginDisabled(!view.delay_enabled);
   const bool automatic = rex::cvar::Query<bool>("netplay_delay_auto");

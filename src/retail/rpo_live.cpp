@@ -1514,6 +1514,30 @@ void SetPingsForTest(std::function<std::optional<uint32_t>(uint32_t)> member_pin
   ThePingSeam() = PingSeam{std::move(member_ping), std::move(server_rtt)};
 }
 
+std::vector<RoomPing> RoomPings() {
+  std::vector<RoomPing> out;
+  const std::optional<wire::Members> members = CurrentMembers();
+  if (!members) return out;
+  PingSeam seam;
+  {
+    std::lock_guard<std::mutex> l(PingSeamMu());
+    seam = ThePingSeam();
+  }
+  const bool seamed = seam.member_ping || seam.server_rtt;
+  Carrier* const k = seamed ? nullptr : TheCarrier();  // the carrier's own short-locked getter, no lock of ours held
+  for (const wire::Member& m : members->members) {
+    if (m.number == Number()) continue;
+    RoomPing p;
+    p.number = m.number;
+    p.name = m.name;
+    if (seam.member_ping) p.ms = seam.member_ping(m.number);
+    else if (k) p.ms = k->PingMs(m.number);
+    if (p.ms) p.ms = std::min(*p.ms, kMaxPingMs);
+    out.push_back(std::move(p));
+  }
+  return out;
+}
+
 const char* SourceText(PingAnswer::Source source) {
   switch (source) {
     case PingAnswer::Source::kMeasured: return "measured";

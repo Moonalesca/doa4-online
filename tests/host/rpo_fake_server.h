@@ -87,6 +87,9 @@ class FakeServer {
     uint16_t udp_port = 7400;
     uint8_t heartbeat_s = 5;
     std::vector<wire::View> views;
+    // Release plan 3, item 6 (additive, off = every earlier test's bytes): a RELAY chan 1 (a round-trip probe) is answered
+    // like the member it names would (RELAY chan 2 from it, the payload echoed)
+    bool echo_relay_probes = false;
   };
   using Handler = std::function<std::vector<Reply>(const Received&)>;
 
@@ -731,6 +734,14 @@ class FakeServer {
         }
       } else if (auto pg = wire::DecodeUdpPing(d)) {
         if (ok) reply = wire::Encode(wire::UdpPong{pg->t_ms});
+      } else if (auto relay = wire::DecodeRelay(d); relay && o_.echo_relay_probes && relay->chan == 1) {
+        wire::Relay echo;
+        echo.token = relay->token;
+        echo.from = relay->to;
+        echo.to = relay->from;
+        echo.chan = 2;
+        echo.payload = relay->payload;
+        reply = wire::Encode(echo);
       }
       if (!reply.empty())
         sendto(us_, reinterpret_cast<const char*>(reply.data()), int(reply.size()), 0,
