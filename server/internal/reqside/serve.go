@@ -203,7 +203,8 @@ type Server struct {
 	log     Logger
 	st      *store.Store
 	rooms   *rooms.Table
-	signups *limits.Signups // the new-player throttle (in memory: a restart refills it)
+	signups *limits.Signups     // the new-player throttle (in memory: a restart refills it)
+	sl      limits.SignupLimits // the throttle's limits, defaults applied (set once in NewServer)
 	ep      atomic.Pointer[func(uint32) (netip.AddrPort, bool)]
 
 	tmu     sync.RWMutex
@@ -284,6 +285,7 @@ func NewServer(cfg ServeConfig) (*Server, error) {
 		after:   cfg.Handshake.AfterFunc,
 		log:     cfg.Log,
 		st:      cfg.Store,
+		sl:      sl,
 		tickets: map[uint32][16]byte{},
 		perAddr: map[string]int{},
 		conns:   map[*conn]struct{}{},
@@ -368,6 +370,9 @@ func signupLimits(l limits.SignupLimits) (limits.SignupLimits, error) {
 // Sweep drops the new-player throttle's address entries that have refilled
 // (the app's counter tick calls it).
 func (s *Server) Sweep() { s.signups.Sweep() }
+
+// Signups returns the new-player limits in use, defaults applied.
+func (s *Server) Signups() limits.SignupLimits { return s.sl }
 
 // Rooms returns the room table (the UDP side's SameRoom).
 func (s *Server) Rooms() *rooms.Table { return s.rooms }

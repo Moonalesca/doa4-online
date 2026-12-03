@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -24,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"d4ro/internal/limits"
 	"d4ro/internal/logx"
 	"d4ro/internal/reqside"
 	"d4ro/internal/rooms"
@@ -33,7 +35,7 @@ import (
 )
 
 // Version is the program's version ("d4ro-server m1-<n> proto 1").
-const Version = "m1-1"
+const Version = "m1-2"
 
 // CounterEvery is how often the counter line is written.
 const CounterEvery = time.Minute
@@ -53,62 +55,78 @@ type Build struct {
 // (ledger R49; a test holds them equal). Durations are whole seconds (_s) or
 // milliseconds (_ms).
 type Settings struct {
-	ListenTcp          string  `json:"listen_tcp"`
-	ListenUdp          string  `json:"listen_udp"`
-	DataDir            string  `json:"data_dir"`
-	KeyFile            string  `json:"key_file"`
-	Builds             []Build `json:"builds"`
-	RoomCap            int     `json:"room_cap"`
-	MaxRooms           int     `json:"max_rooms"`
-	MaxRoomsPerAddr    int     `json:"max_rooms_per_addr"`
-	RoomExpiryS        int     `json:"room_expiry_s"`
-	TcpConnsPerAddr    int     `json:"tcp_conns_per_addr"`
-	TcpConns           int     `json:"tcp_conns"`
-	TcpReqRate         float64 `json:"tcp_req_rate"`
-	TcpReqBurst        float64 `json:"tcp_req_burst"`
-	TcpIdleS           int     `json:"tcp_idle_s"`
-	TcpPingS           int     `json:"tcp_ping_s"`
-	UdpHelloRate       float64 `json:"udp_hello_rate"`
-	UdpHelloBurst      float64 `json:"udp_hello_burst"`
-	UdpRelayRate       float64 `json:"udp_relay_rate"`
-	UdpRelayBurst      float64 `json:"udp_relay_burst"`
-	UdpForgetS         int     `json:"udp_forget_s"`
-	UdpMaxHelloSources int     `json:"udp_max_hello_sources"`
-	HandshakeS         int     `json:"handshake_s"`
-	MaxPlayers         int     `json:"max_players"`
-	HeartbeatS         int     `json:"heartbeat_s"`
-	DebugDelayMs       int     `json:"debug_delay_ms"`
+	ListenTcp              string  `json:"listen_tcp"`
+	ListenUdp              string  `json:"listen_udp"`
+	DataDir                string  `json:"data_dir"`
+	KeyFile                string  `json:"key_file"`
+	Builds                 []Build `json:"builds"`
+	RoomCap                int     `json:"room_cap"`
+	MaxRooms               int     `json:"max_rooms"`
+	MaxRoomsPerAddr        int     `json:"max_rooms_per_addr"`
+	RoomExpiryS            int     `json:"room_expiry_s"`
+	TcpConnsPerAddr        int     `json:"tcp_conns_per_addr"`
+	TcpConns               int     `json:"tcp_conns"`
+	TcpReqRate             float64 `json:"tcp_req_rate"`
+	TcpReqBurst            float64 `json:"tcp_req_burst"`
+	TcpIdleS               int     `json:"tcp_idle_s"`
+	TcpPingS               int     `json:"tcp_ping_s"`
+	HandshakesPerAddr      int     `json:"handshakes_per_addr"`
+	Handshakes             int     `json:"handshakes"`
+	RefuseSlots            int     `json:"refuse_slots"`
+	UdpHelloRate           float64 `json:"udp_hello_rate"`
+	UdpHelloBurst          float64 `json:"udp_hello_burst"`
+	UdpRelayRate           float64 `json:"udp_relay_rate"`
+	UdpRelayBurst          float64 `json:"udp_relay_burst"`
+	UdpForgetS             int     `json:"udp_forget_s"`
+	UdpMaxHelloSources     int     `json:"udp_max_hello_sources"`
+	RelayBytesPerPlayerDay int64   `json:"relay_bytes_per_player_day"`
+	HandshakeS             int     `json:"handshake_s"`
+	MaxPlayers             int     `json:"max_players"`
+	NewPlayersPerAddrBurst float64 `json:"new_players_per_addr_burst"`
+	NewPlayersPerAddrPerH  float64 `json:"new_players_per_addr_per_h"`
+	NewPlayersBurst        float64 `json:"new_players_burst"`
+	NewPlayersPerH         float64 `json:"new_players_per_h"`
+	HeartbeatS             int     `json:"heartbeat_s"`
+	DebugDelayMs           int     `json:"debug_delay_ms"`
 }
 
 // Defaults returns the settings every absent key takes (WIRE.md W2, W4).
 // data_dir and key_file are relative to the settings file's folder.
 func Defaults() Settings {
 	return Settings{
-		ListenTcp:          "127.0.0.1:7400",
-		ListenUdp:          "127.0.0.1:7400",
-		DataDir:            "data",
-		KeyFile:            "server.key",
-		Builds:             nil,
-		RoomCap:            2,
-		MaxRooms:           64,
-		MaxRoomsPerAddr:    2,
-		RoomExpiryS:        15,
-		TcpConnsPerAddr:    4,
-		TcpConns:           256,
-		TcpReqRate:         50,
-		TcpReqBurst:        100,
-		TcpIdleS:           60,
-		TcpPingS:           20,
-		UdpHelloRate:       10,
-		UdpHelloBurst:      10,
-		UdpRelayRate:       240,
-		UdpRelayBurst:      480,
-		UdpForgetS:         45,
-		UdpMaxHelloSources: 65536,
-		HandshakeS:         5,
-		MaxPlayers:         100000,
-		HeartbeatS:         5,
-		DebugDelayMs:       0,
+		ListenTcp:              "127.0.0.1:7400",
+		ListenUdp:              "127.0.0.1:7400",
+		DataDir:                "data",
+		KeyFile:                "server.key",
+		Builds:                 nil,
+		RoomCap:                2,
+		MaxRooms:               64,
+		MaxRoomsPerAddr:        4,
+		RoomExpiryS:            15,
+		TcpConnsPerAddr:        32,
+		TcpConns:               256,
+		TcpReqRate:             50,
+		TcpReqBurst:            100,
+		TcpIdleS:               60,
+		TcpPingS:               20,
+		HandshakesPerAddr:      4,
+		Handshakes:             64,
+		RefuseSlots:            16,
+		UdpHelloRate:           10,
+		UdpHelloBurst:          10,
+		UdpRelayRate:           240,
+		UdpRelayBurst:          480,
+		UdpForgetS:             45,
+		UdpMaxHelloSources:     65536,
+		RelayBytesPerPlayerDay: 4000000000,
+		HandshakeS:             5,
+		MaxPlayers:             100000,
+		NewPlayersPerAddrBurst: 5,
+		NewPlayersPerAddrPerH:  6,
+		NewPlayersBurst:        1000,
+		NewPlayersPerH:         1000,
+		HeartbeatS:             5,
+		DebugDelayMs:           0,
 	}
 }
 
@@ -198,11 +216,30 @@ func (st Settings) Check() error {
 		{"udp_relay_rate", st.UdpRelayRate}, {"udp_relay_burst", st.UdpRelayBurst},
 		{"udp_forget_s", float64(st.UdpForgetS)}, {"udp_max_hello_sources", float64(st.UdpMaxHelloSources)},
 		{"handshake_s", float64(st.HandshakeS)}, {"max_players", float64(st.MaxPlayers)},
+		{"handshakes_per_addr", float64(st.HandshakesPerAddr)}, {"handshakes", float64(st.Handshakes)},
+		{"refuse_slots", float64(st.RefuseSlots)}, {"relay_bytes_per_player_day", float64(st.RelayBytesPerPlayerDay)},
 	}
 	for _, p := range pos {
 		if !(p.v > 0) {
 			return fmt.Errorf("%s is %v, must be above 0", p.key, p.v)
 		}
+	}
+	// The new-player throttle's buckets need at least one token, and a finite
+	// rate (ruling SL-T8b): reqside would refuse 0 < v < 1 with a message
+	// naming no key, and accept +Inf.
+	for _, p := range []struct {
+		key string
+		v   float64
+	}{
+		{"new_players_per_addr_burst", st.NewPlayersPerAddrBurst}, {"new_players_per_addr_per_h", st.NewPlayersPerAddrPerH},
+		{"new_players_burst", st.NewPlayersBurst}, {"new_players_per_h", st.NewPlayersPerH},
+	} {
+		if !(p.v >= 1) || math.IsInf(p.v, 1) {
+			return fmt.Errorf("%s is %v, must be at least 1 and finite", p.key, p.v)
+		}
+	}
+	if st.MaxPlayers > store.Numbers {
+		return fmt.Errorf("max_players is %d, must be at most %d (the numbers the server can issue)", st.MaxPlayers, store.Numbers)
 	}
 	// The game sends ROOM_HEARTBEAT every 5 s whatever WELCOME's heartbeat_s
 	// says (kHeartbeatMs in src/retail/rpo_live.h; review L3), so an expiry
@@ -266,6 +303,7 @@ type Running struct {
 	uc               net.PacketConn
 	st               *store.Store
 	lg               *logx.Log
+	sweep            func() // the tick's new-player throttle sweep (srv.Sweep; a test wraps it)
 	wg               sync.WaitGroup
 
 	mu        sync.Mutex
@@ -337,7 +375,10 @@ func Start(st Settings, logw io.Writer) (*Running, error) {
 		Store: sto,
 		Rooms: rooms.Config{Cap: st.RoomCap, MaxRooms: st.MaxRooms, MaxPerAddr: st.MaxRoomsPerAddr, Expiry: sec(st.RoomExpiryS)},
 		Tcp: reqside.TcpLimits{ConnsPerAddr: st.TcpConnsPerAddr, Conns: st.TcpConns, ReqRate: st.TcpReqRate,
-			ReqBurst: st.TcpReqBurst, Idle: sec(st.TcpIdleS), PingAfter: sec(st.TcpPingS)},
+			ReqBurst: st.TcpReqBurst, Idle: sec(st.TcpIdleS), PingAfter: sec(st.TcpPingS),
+			HandshakesPerAddr: st.HandshakesPerAddr, Handshakes: st.Handshakes, RefuseSlots: st.RefuseSlots},
+		Signups: limits.SignupLimits{PerAddrBurst: st.NewPlayersPerAddrBurst, PerAddrPerH: st.NewPlayersPerAddrPerH,
+			Burst: st.NewPlayersBurst, PerH: st.NewPlayersPerH},
 		DebugDelay: time.Duration(st.DebugDelayMs) * time.Millisecond,
 		DataDir:    st.DataDir,
 		Log:        lg,
@@ -348,6 +389,7 @@ func Start(st Settings, logw io.Writer) (*Running, error) {
 	side := udpside.New(uc, srv.UdpDeps(UdpLimits(st)), time.Now)
 	srv.SetEndpoint(side.Endpoint)
 	lg.Gauge("store_sync_errors", func() int64 { n, _ := sto.SyncErrors(); return int64(n) })
+	lg.Gauge("players", func() int64 { return int64(sto.Players()) })
 	for _, g := range []struct {
 		name string
 		f    func(udpside.Counts) uint64
@@ -361,12 +403,15 @@ func Start(st Settings, logw io.Writer) (*Running, error) {
 		{"udp_read_errors", func(c udpside.Counts) uint64 { return c.ReadErrors }},
 		{"udp_write_errors", func(c udpside.Counts) uint64 { return c.WriteErrors }},
 		{"udp_relayed", func(c udpside.Counts) uint64 { return c.Relayed }},
+		{"udp_relay_allowance", func(c udpside.Counts) uint64 { return c.Allowance }},
+		{"relay_bytes_today", func(c udpside.Counts) uint64 { return c.RelayBytesToday }},
 	} {
 		g := g
 		lg.Gauge(g.name, func() int64 { return int64(g.f(side.Counts())) })
 	}
 
-	r := &Running{TcpAddr: tl.Addr().String(), UdpAddr: uc.LocalAddr().String(), srv: srv, side: side, tl: tl, uc: uc, st: sto, lg: lg}
+	r := &Running{TcpAddr: tl.Addr().String(), UdpAddr: uc.LocalAddr().String(), srv: srv, side: side, tl: tl, uc: uc, st: sto, lg: lg,
+		sweep: srv.Sweep}
 	// The first line names the server's own bind addresses (ledger R5); it is
 	// the only line that ever holds an address.
 	log.New(logw, "", log.LstdFlags).Printf("listening tcp %s udp %s", shownAddr(st.ListenTcp, tl.Addr()), shownAddr(st.ListenUdp, uc.LocalAddr()))
@@ -383,10 +428,13 @@ func Start(st Settings, logw io.Writer) (*Running, error) {
 func UdpLimits(st Settings) udpside.Limits {
 	return udpside.Limits{HelloRate: st.UdpHelloRate, HelloBurst: st.UdpHelloBurst, RelayRate: st.UdpRelayRate,
 		RelayBurst: st.UdpRelayBurst, ForgetAfter: time.Duration(st.UdpForgetS) * time.Second,
-		MaxHelloSources: st.UdpMaxHelloSources}
+		MaxHelloSources: st.UdpMaxHelloSources, RelayBytesPerPlayerDay: st.RelayBytesPerPlayerDay}
 }
 
+// tick sweeps the new-player throttle's refilled address entries, then
+// writes the counter line.
 func (r *Running) tick() {
+	r.sweep()
 	r.lg.Tick()
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -432,7 +480,7 @@ an empty refuse_text means served):
 	t := d.Type()
 	for i := 0; i < t.NumField(); i++ {
 		v, _ := json.Marshal(d.Field(i).Interface())
-		fmt.Fprintf(w, "  %-22s %s\n", t.Field(i).Tag.Get("json"), v)
+		fmt.Fprintf(w, "  %-27s %s\n", t.Field(i).Tag.Get("json"), v)
 	}
 	fmt.Fprintf(w, "debug_delay_ms above 0 needs a data_dir with a path element named np_runs.\n")
 }

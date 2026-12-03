@@ -37,6 +37,10 @@ const (
 	XuidBase uint64 = 0x0009000000000000
 	// MaxNumber is the highest number ever issued (WIRE.md W3: 1 to 16,777,214).
 	MaxNumber uint32 = 16777214
+	// Numbers is how many numbers the server can ever issue: validNumber over
+	// 1..MaxNumber (65,536 blocks of 256, each without its x00 and xFF).
+	// Untyped, so it compares with an int setting (ruling SL-T8c).
+	Numbers = 16646144
 	// DefaultMaxPlayers is WIRE.md W4's "Players stored".
 	DefaultMaxPlayers = 100000
 	// maxNameLen is WIRE.md's str15.

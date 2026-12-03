@@ -216,6 +216,20 @@ func TestNumbersSkipLowByte0And255(t *testing.T) {
 	}
 }
 
+// Numbers is how many numbers validNumber admits, counted over 0 to
+// MaxNumber+1 (ruling SL-T8c).
+func TestNumbersCountsValidNumbers(t *testing.T) {
+	n := 0
+	for v := uint32(0); v <= MaxNumber+1; v++ {
+		if validNumber(v) {
+			n++
+		}
+	}
+	if n != Numbers {
+		t.Errorf("validNumber admits %d numbers, Numbers is %d", n, Numbers)
+	}
+}
+
 // The second skip window, and "never reissued": the file's last number counts,
 // not the highest record (a removed record never frees its number).
 func TestNumbersNeverReissuedAndSecondSkip(t *testing.T) {

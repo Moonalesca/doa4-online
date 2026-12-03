@@ -390,9 +390,11 @@ func scenario(t *testing.T, withFp bool) {
 	}
 	join(token, true)
 
+	relayLen := 0 // the relayed datagram's length: relay_bytes_today after one relay
 	relay := func() {
 		t.Helper()
 		dg := wire.Relay{Token: token, From: a.w.Number, To: b.w.Number, Chan: 0, Payload: []byte("one game datagram")}.Marshal()
+		relayLen = len(dg)
 		if _, err := ua.conn.WriteToUDP(dg, udpSrv); err != nil {
 			t.Fatal(err)
 		}
@@ -404,7 +406,13 @@ func scenario(t *testing.T, withFp bool) {
 
 	// The server stops and starts again on the same data folder.
 	r.Close()
-	checkLog(t, log1.String(), r, []string{"RYUHAYABUSA", "KOKORO"}, []string{"signins=2", "udp_relayed=1"})
+	// The gauges (design 5.1, 5.7), each with its trailing space so the value
+	// is whole: two players stored, one datagram's bytes relayed today, none
+	// dropped for the allowance.
+	gauges := func() []string {
+		return []string{"players=2 ", fmt.Sprintf("relay_bytes_today=%d ", relayLen), "udp_relay_allowance=0 "}
+	}
+	checkLog(t, log1.String(), r, []string{"RYUHAYABUSA", "KOKORO"}, append([]string{"signins=2", "udp_relayed=1"}, gauges()...))
 	log2 := &syncBuf{}
 	r2, udpSrv2 := w.start(log2)
 	defer r2.Close()
@@ -447,7 +455,7 @@ func scenario(t *testing.T, withFp bool) {
 	relay()
 
 	r2.Close()
-	checkLog(t, log2.String(), r2, []string{"RYUHAYABUSA", "KOKORO"}, []string{"signins=2", "udp_relayed=1"})
+	checkLog(t, log2.String(), r2, []string{"RYUHAYABUSA", "KOKORO"}, append([]string{"signins=2", "udp_relayed=1"}, gauges()...))
 }
 
 func TestE2ENoFingerprints(t *testing.T)    { scenario(t, false) }
