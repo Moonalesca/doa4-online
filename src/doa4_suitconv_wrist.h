@@ -10,7 +10,7 @@
 // palette becomes [hand, upper arm]. Layout A (forearm drawn 90 04 / 90 0a) rewrites that draw op to 91 20 / 91 21;
 // layout B (already drawn 91 20 / 91 21, rigid) leaves the .cat as it is.
 //
-// Differences from the Python, all on inputs the 34 suits never have: the layout is checked per side against the fix
+// Differences from the Python, all on inputs the 58 suits never have: the layout is checked per side against the fix
 // table's expectation (Python takes whatever each side holds); every Python assert, KeyError and IndexError is a false
 // return with a fixed reason instead of an exception; a read past a buffer is refused where a Python slice would come back
 // short; a NaN position along the axis is refused (Python would write NaN weights).

@@ -6,7 +6,7 @@
 // Environment variables, both optional and read-only: DOA4_SUITCONV_DISC (the DOAX2 image or an extracted folder) and
 // DOA4_SUITCONV_GAME_DIR (the DOA4 game folder). With both set: the inputs are opened with the import's own tables
 // (CheckedDiscEntries / CheckedGameEntries, the 0.4.0 fix entries included), CheckDisc and CheckGame must say kOk with
-// nothing mismatched, and all 34 suits are converted at Level::kX040 in table order. Each converted suit prints
+// nothing mismatched, and all 58 suits are converted at Level::kX040 in table order. Each converted suit prints
 //   <design> <colour> <tpr sha1> <cat sha1>
 // (the SHA-1s are those of the converted bytes, never the pins), then a line "time <design>_<colour> <seconds>"; the
 // first form is the same text on every PC, so two logs can be compared. With neither set the section is skipped; with
@@ -59,9 +59,9 @@ static bool IsSha1Hex(const char* s) {
   return s && std::strlen(s) == 40 && std::strspn(s, "0123456789abcdef") == 40;
 }
 
-// The table itself: 34 rows, 34 different names, every row with a girl and with usable pins.
+// The table itself: 58 rows, 58 different names, every row with a girl and with usable pins.
 static void TestTable() {
-  Check(Suits().size() == 34, "table: %zu suits, want 34", Suits().size());
+  Check(Suits().size() == 58, "table: %zu suits, want 58", Suits().size());
   std::set<std::string> stems;
   for (const SuitRecipe& s : Suits()) {
     const std::string stem = Stem(s);
@@ -72,7 +72,7 @@ static void TestTable() {
     Check(s.out_cat_size > 0 && IsSha1Hex(s.out_cat_sha1), "table %s: the .cat pin is not a size and 40 hex digits",
           stem.c_str());
   }
-  Check(stems.size() == 34, "table: %zu different <design>_<colour> names, want 34", stems.size());
+  Check(stems.size() == 58, "table: %zu different <design>_<colour> names, want 58", stems.size());
 }
 
 static bool CheckSide(const char* side, const InputCheck& c) {
@@ -143,7 +143,7 @@ static void TestAllSuits() {
     if (ConvertOne(*set, Suits()[i])) ++converted;
   }
   // the literal, not the table's size or the loop's bound: a loop that stops early must not end green
-  Check(converted == 34, "count: %d suits converted, want 34", converted);
+  Check(converted == 58, "count: %d suits converted, want 58", converted);
 }
 
 int main() {

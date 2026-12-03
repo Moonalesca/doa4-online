@@ -1,4 +1,4 @@
-// Suit converter (Plan 2): the recipe tables. What to convert (the 34 swimsuits, in picks order), from which archive
+// Suit converter (Plan 2): the recipe tables. What to convert (the 58 swimsuits, in picks order), from which archive
 // entries (DOAX2 disc, DOA4 game files), with which checksums, budgets and options. Data only: every number here is
 // copied from the per-suit and per-girl tables and the options, and from the Python converter's
 // outputs (the 0.4.0 oracle's manifest for the output sizes and SHA-1s, its bust strengths file for
@@ -17,13 +17,13 @@
 
 namespace doa4::suitconv {
 
-// The importer's version word, written into the manifest ("converter proto-2a"). A build marker, not converter output: an
+// The importer's version word, written into the manifest ("converter proto-2b"). A build marker, not converter output: an
 // installed manifest with another word gets the re-import line (suits_import::ReimportNote). proto-1e (Task 6c) marked the
-// Helena type-2 map fix of Task 6b; proto-2a (X040 Task 2) marks the 0.4.0 fixes level (Level::kX040). The Python tool
-// (pack_import.py CONVERTER) still writes proto-1d, so the gated oracle comparisons treat the converter line as their one
-// exception. The online checksum (suits::ImportChecksum) never reads it. Until Tasks 3-8 fill the passes, a build of this
-// word writes m1 bytes: it is a development build, never used for a real import.
-inline constexpr std::string_view kConverterWord = "proto-2a";
+// Helena type-2 map fix of Task 6b; proto-2a (X040 Task 2) marks the 0.4.0 fixes level (Level::kX040); proto-2b (X040 Task
+// 10c) the 24 extra suits, so a 34-suit import of an older build gets the line too. The Python tool (pack_import.py
+// CONVERTER) still writes proto-1d, so the gated oracle comparisons treat the converter line as their one exception. The
+// online checksum (suits::ImportChecksum) never reads it.
+inline constexpr std::string_view kConverterWord = "proto-2b";
 
 // A cooperative cancel flag, shared by the caller and the converter's worker threads.
 class CancelToken {
@@ -105,24 +105,25 @@ struct SuitRecipe {
 };
 
 std::span<const GirlRecipe> Girls();         // 9, in the per-girl table's order
-std::span<const SuitRecipe> Suits();         // 34, picks order
-std::span<const EntryRef> DiscEntries();     // 86: 18 bodies, then the 34 suits' .tpr and .cat
+std::span<const SuitRecipe> Suits();         // 58, picks order
+std::span<const EntryRef> DiscEntries();     // 134: 18 bodies, then the 58 suits' .tpr and .cat
 std::span<const EntryRef> GameEntries();     // 21
 
 // The 0.4.0 fixes' extra entries (Level::kX040), in tables of their own so DiscEntries()/GameEntries() keep their layout:
 std::span<const EntryRef> FixGameEntries();  // 3: chrthree 104 kasAA.tpr, 138 ayaAA.tpr, 152 criAA.tpr (DOA4 heads)
 std::span<const EntryRef> FixDiscEntries();  // 3: chr 22 vksAA.tpr, 72 vcrAA.tpr, 53 vleAA.cat (DOAX2 heads, Lei's hair)
-// What the import checks: DiscEntries() then FixDiscEntries() (89), GameEntries() then FixGameEntries() (24).
+// What the import checks: DiscEntries() then FixDiscEntries() (137), GameEntries() then FixGameEntries() (24).
 std::span<const EntryRef> CheckedDiscEntries();
 std::span<const EntryRef> CheckedGameEntries();
 
 // The 0.4.0 per-suit fixes (Level::kX040), one row per suit in Suits() order, from the Python builds' flags
-// (doax2_work/oracle_040/flags.tsv). The W, rest-pull and chain values are constants in the pass that uses them.
+// (doax2_work/oracle_058/flags.tsv). The W, rest-pull and chain values are constants in the pass that uses them.
 enum class T1Layout : uint8_t { kA, kB };                 // the forearm layout the T1 wrist twist expects
 enum class NeckHead : uint8_t { kNone, kKasAA, kAyaAA };  // --neck-cover head (with --neck-top-snap)
 enum class HeadFit : uint8_t { kNone, kVks, kVcr };       // --head-fit: DOAX2 head + DOA4 head (kasAA / criAA)
 struct SuitFix {
   const char* design;       // same order as Suits()
+  int colour;               // with design: the row's suit
   T1Layout t1;              // expected layout; every suit gets T1
   bool wrist_w;             // --wrist-sleeve 3 4 1 1 --hand-tuck 0 0 0 0 --hand-pose-fade 20 45
   bool holder_palette_ref;  // --holder-palette-ref
@@ -131,10 +132,11 @@ struct SuitFix {
   bool chain_head_on_neck;  // --chain-head-on-neck (vks_cs_a)
   HeadFit head_fit;         // --head-fit (vks_cs_a kVks, vcr_cs_g kVcr)
   bool chain_rest_pull;     // --chain-rest-pull 0 0.10 -0.02 (vco_cs_i)
-  bool hair_shapes;         // --port-hair-shapes vleAA.cat (Lei's 4)
+  bool hair_shapes;         // --port-hair-shapes vleAA.cat (Lei's 7)
 };
-std::span<const SuitFix> SuitFixes();  // 34, Suits() order
-// The row whose design is suit.design; a design not in the table (a synthetic suit) gets an all-off row (t1 = kA).
+std::span<const SuitFix> SuitFixes();  // 58, Suits() order
+// The row whose design and colour are the suit's (a design can be on two girls: vhe_on_l c0 is Kokoro's, c2 Helena's); a pair
+// not in the table (a synthetic suit) gets an all-off row (t1 = kA).
 const SuitFix& FixFor(const SuitRecipe& suit);
 
 EntryRef WaistTemplate(bool tpr);  // DOA4 chrtwo 20 / 21 (hel05)

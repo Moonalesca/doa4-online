@@ -646,17 +646,17 @@ static std::map<uint32_t, uint8_t> SessionTables(bool boxes, ApplyResult* out) {
   }
   std::vector<std::string> refused;
   const std::vector<Suit> fit = doa4::costumes::Fitting(g.guest, doa4::suits::PickSuits(), &refused);
-  CHECK(refused.empty());  // all 34 pass CheckSuit on the image's real tables, boxes or not
-  CHECK(fit.size() == 34);
+  CHECK(refused.empty());  // all 58 pass CheckSuit on the image's real tables, boxes or not
+  CHECK(fit.size() == 58);
   *out = Apply(g.guest, g.alloc, fit);
   CarrySuits(g, patcher, *out);
   return g.bytes;
 }
 
-static constexpr uint32_t g_table_bytes_list_at = 30;  // inside Kasumi's list of 28 + 4 models
+static constexpr uint32_t g_table_bytes_list_at = 30;  // inside Kasumi's list of 28 + 7 models
 
 // Ruling C60 (Task 9): the limit is shared by Apply and TweakPatcher::CarrySuits in a match process too, so raising it must
-// change nothing for 0.3.8's largest match input: every Extras box on (as SetUpExtras), every pick (the 34 PickSuits through
+// change nothing for 0.3.8's largest match input: every Extras box on (as SetUpExtras), every pick (the 58 PickSuits through
 // Fitting, as SetUpSuits in a session) and every colour slot (the 7 rows of src/doa4_colour_costumes.cpp:21-27, as
 // TableExtras builds them: character, tpr_file, cat_file, replaces, "colour <name>"), then CarrySuits with AppendedModels.
 static Extra MakeExtra(uint8_t c, uint16_t tpr, uint16_t cat, int replaces, const char* label);
@@ -682,7 +682,7 @@ static MatchRun RunMatchInput(uint32_t costume_limit) {
   AllBoxesOn(g, patcher);
   std::vector<std::string> refused;
   const std::vector<Suit> fit = doa4::costumes::Fitting(g.guest, doa4::suits::PickSuits(), &refused);
-  CHECK(refused.empty() && fit.size() == 34);  // precondition: every pick goes to Apply
+  CHECK(refused.empty() && fit.size() == 58);  // precondition: every pick goes to Apply
   MatchRun m;
   m.result = Apply(g.guest, g.alloc, ColourSlotExtras(), fit, costume_limit);
   m.tables = TableBytes(g.guest, m.result.guard);
@@ -717,7 +717,8 @@ static void TestMatchInputSameAt17And255() {
   CHECK(kMaxCostumesLimit == 255);
   const MatchRun at17 = RunMatchInput(17);
   const MatchRun at255 = RunMatchInput(kMaxCostumesLimit);
-  // Under 17 nothing reaches the old limit: no refusal, no box refused, every character's maximum below 17.
+  // Up to 17 nothing is refused: no refusal, no box refused, every character's maximum at most 17 (Kokoro's exactly 17 since
+  // X040 Task 10c: 7 of her own, 2 kimonos, 8 suits).
   CHECK(at17.result.refused.empty() && at17.result.errors.empty() && at17.carried.empty());
   for (const std::string& why : at17.box_on) CHECK(why.empty());
   for (const std::string& why : at255.box_on) CHECK(why.empty());
@@ -730,8 +731,8 @@ static void TestMatchInputSameAt17And255() {
   }
   std::printf("  C60: maxima by charId after the largest match input: %s (highest %u, charId %u)\n", maxima.c_str(), top, top_char);
   CHECK(top <= 17);
-  // The non-vacuity of the comparison: something went in (34 picks + 7 colour rows) and the tables moved.
-  CHECK(at255.result.applied.size() == 41);
+  // The non-vacuity of the comparison: something went in (58 picks + 7 colour rows) and the tables moved.
+  CHECK(at255.result.applied.size() == 65);
   CHECK(at255.tables.size() > 25 * 14);
   // EQUAL at 17 and at 255: Apply's result, the table bytes, and every guest byte after CarrySuits and the boxes.
   CHECK(SameApplied(at17.result.applied, at255.result.applied));
@@ -773,7 +774,7 @@ static void TestPicksMakeTheSameTables() {
     CHECK(a.applied.size() == b.applied.size());
     CHECK(a.errors == b.errors);
     // non-vacuous: every suit went in (no girl is over the limit with the boxes on), and the tables moved
-    CHECK(a.applied.size() == 34);
+    CHECK(a.applied.size() == 58);
     CHECK(a.errors.empty());
     FakeGuest vanilla;
     CHECK(host != vanilla.bytes);
@@ -807,7 +808,7 @@ static void TestPicksMakeTheSameTables() {
   const auto without = SessionTables(false, &b);
   CHECK(with != without);
 
-  // Kasumi's list holds her own 7 and the four suits, in the picks' order, and an append is past her records; Kokoro with her box
+  // Kasumi's list holds her own 7 and her 7 suits, in the picks' order, and an append is past her records; Kokoro with her box
   // on has her two kimonos first. Numbers from the manifest.
   namespace tw = doa4::tweaks;
   FakeGuest g;
@@ -815,12 +816,14 @@ static void TestPicksMakeTheSameTables() {
   AllBoxesOn(g, patcher);
   const std::vector<Suit> fit = doa4::costumes::Fitting(g.guest, doa4::suits::PickSuits(), nullptr);
   const ApplyResult r = Apply(g.guest, g.alloc, fit);
-  CHECK(g.Get(kMaxTable + 5) == 11);
+  CHECK(g.Get(kMaxTable + 5) == 14);
   CHECK(GameLookup(g, 5, 7, 0) == 7);    // vks_ch_d own:7
   CHECK(GameLookup(g, 5, 8, 0) == 8);    // vks_cs_a own:8
   CHECK(GameLookup(g, 5, 9, 0) == 31);   // vks_on_o append: past her 31 records (RecordCount, pinned in TestRecordCounts)
   CHECK(GameLookup(g, 5, 10, 0) == 32);  // vks_hn_i append
-  CHECK(g.Get(kMaxTable + 10) == 13);    // Kokoro: 7 + 2 kimonos + 4 suits
+  CHECK(GameLookup(g, 5, 11, 0) == 33);  // vks_sp_d append: the first extra suit, after her old ones
+  CHECK(GameLookup(g, 5, 13, 0) == 35);  // vle_hn_a append: her last
+  CHECK(g.Get(kMaxTable + 10) == 17);    // Kokoro: 7 + 2 kimonos + 8 suits
   CHECK(GameLookup(g, 10, 9, 0) == 2);   // vco_cs_i own:2, after the kimonos
 }
 

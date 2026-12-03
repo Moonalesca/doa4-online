@@ -4,12 +4,12 @@
 // Groups: recipe_matches_picks, entry_tables_complete, image_and_folder_agree, wrong_entry_named, size_and_toc_problems,
 // missing_archive, not_xbox, read_error, cancel, read_after_change_throws, eight_threads_read_equal; and three groups
 // gated by environment variables (each prints "<group>: SKIPPED (<VAR> unset)" when its variable is unset):
-//   real_disc    DOA4_SUITCONV_DISC      one path: the DOAX2 USA ISO, or the folder it was extracted to; 86/86 entries
+//   real_disc    DOA4_SUITCONV_DISC      one path: the DOAX2 USA ISO, or the folder it was extracted to; 134/134 entries
 //   real_game    DOA4_SUITCONV_GAME_DIR  the DOA4 game folder (chrone.afs, chrtwo.afs, chrthree.afs); 21/21 entries
 //   real_oracle  DOA4_SUITCONV_ORACLE040_DIR  the 0.4.0 oracle's folder (its SHA1SUMS.txt, pinned, and its manifest.txt,
-//                                          checked against it): the reference sizes and SHA-1s of the 34 suits equal it;
+//                                          checked against it): the reference sizes and SHA-1s of the 58 suits equal it;
 //                                          with DOA4_SUITCONV_BUST_FILE (the reference converter's bust strengths, a JSON
-//                                          file of design -> [down, up]) also the bust strengths equal it
+//                                          file of <design>_<colour> -> [down, up]) also the bust strengths equal it
 // The synthetic images and folders are made from seeded bytes under %TEMP%\doa4_suitconv_inputs\a b (c), <u umlaut>\ and
 // deleted at the end. The real inputs are only read. Last lines: "skipped sections: K", then
 // "PASSED: N checks, 0 failures" or "FAILED: N checks, M failures".
@@ -126,8 +126,8 @@ struct ExpectGirl {
 static void TestRecipeMatchesPicks() {
   Group("recipe_matches_picks");
   const auto suits = Suits();
-  CK(suits.size() == 34);
-  CK(std::size(pk::kRows) == 34);
+  CK(suits.size() == 58);
+  CK(std::size(pk::kRows) == 58);
   CK(suits.size() == std::size(pk::kRows));
   for (size_t i = 0; i < suits.size() && i < std::size(pk::kRows); ++i) {
     const SuitRecipe& s = suits[i];
@@ -137,7 +137,15 @@ static void TestRecipeMatchesPicks() {
     // The girl is the picks table's character, not the design's prefix.
     CKF(std::string(s.girl) == GirlOfChar(r.character), "row %zu girl %s vs char %d", i, s.girl, r.character);
   }
-  // Prefix is not the girl: three suits are worn by another girl than their design's prefix says.
+  // Prefix is not the girl: three of the first 34 suits are worn by another girl than their design's prefix says, and four
+  // of the 24 extra ones (found by design and colour: a missing row fails its check).
+  const auto girl_of = [&](const char* design, int colour) -> std::string {
+    for (const SuitRecipe& s : suits)
+      if (std::string(s.design) == design && s.colour == colour) return s.girl;
+    return "(no row)";
+  };
+  CK(girl_of("vle_hn_a", 0) == "vks" && girl_of("vay_wi_c", 1) == "vls" && girl_of("vtn_on_m", 1) == "vcr");
+  CK(girl_of("vhe_on_l", 0) == "vco" && girl_of("vhe_on_l", 2) == "vhe" && girl_of("vhe_on_l", 1) == "(no row)");
   CK(std::string(suits[10].design) == "vks_wi_b" && std::string(suits[10].girl) == "vht");
   CK(std::string(suits[13].design) == "vhe_on_c" && std::string(suits[13].girl) == "vco");
   CK(std::string(suits[33].design) == "vls_on_b" && std::string(suits[33].girl) == "vtn");
@@ -213,15 +221,16 @@ static void TestRecipeMatchesPicks() {
     CKF(s.out_tpr_size > 0 && s.out_cat_size > 0 && IsSha1(s.out_tpr_sha1) && IsSha1(s.out_cat_sha1), "%s outputs",
         s.design);
   }
-  CK(n_port == 5 && n_gen == 2 && n_unstick == 3 && n_fit == 3);  // the sets above are all present among the 34
-  CK(kConverterWord == "proto-2a");  // X040 Task 2: the 0.4.0 fixes level, so proto-1e imports are told to re-import
+  CK(n_port == 5 && n_gen == 2 && n_unstick == 3 && n_fit == 3);  // the sets above are all present among the 58
+  CK(kConverterWord == "proto-2b");  // X040 Task 10c: the 24 extra suits, so proto-2a (34-suit) imports are told to re-import
 }
 
 static void TestEntryTablesComplete() {
   Group("entry_tables_complete");
   const auto disc = DiscEntries();
   const auto game = GameEntries();
-  CK(disc.size() == 86);
+  CK(disc.size() == 134);
+  CK(CheckedDiscEntries().size() == 137);
   CK(game.size() == 21);
   std::set<std::pair<int, uint32_t>> seen;
   uint64_t bytes = 0;
@@ -231,8 +240,8 @@ static void TestEntryTablesComplete() {
     CKF(IsSha1(e.sha1), "%s sha1", EntryLabel(e).c_str());
     bytes += e.size;
   }
-  CK(seen.size() == 86);
-  CKF(bytes == 241407828u, "disc bytes %llu", (unsigned long long)bytes);
+  CK(seen.size() == 134);
+  CKF(bytes == 425675768u, "disc bytes %llu", (unsigned long long)bytes);
   seen.clear();
   bytes = 0;
   for (const EntryRef& e : game) {
@@ -902,8 +911,8 @@ static void TestRealDisc() {
   for (const std::string& m : c.mismatched) std::printf("  mismatched: %s\n", m.c_str());
   CKF(c.status == InputStatus::kOk, "status %d (%s)", int(c.status), c.detail.c_str());
   CK(c.mismatched.empty());
-  CK(n == 86);
-  CKF(c.bytes_checked == 241407828u, "bytes %llu", (unsigned long long)c.bytes_checked);
+  CK(n == 134);
+  CKF(c.bytes_checked == 425675768u, "bytes %llu", (unsigned long long)c.bytes_checked);
   CK(monotonic && last == c.bytes_checked);
   // Read of one entry (re-hashed) and of the donor of the generated cloth.
   const auto d = TryRead(*set, GenDonor());
@@ -1007,7 +1016,7 @@ static bool ParseBust(const std::string& text, std::map<std::string, std::pair<d
 }
 
 static constexpr const char* kOracle040Sums =
-    "067a4555afa496dd0c97ca453d86f16415b4290e";  // X040-R28: vls_cs_h = the live build; X040-R51: the manifest.txt line
+    "07b838c2ddfdc694be405b228185a3bc776c6874";  // oracle_058: the 34 of oracle_040 and the 24 extra suits (X040 Task 10c)
 
 // name -> SHA-1 of <dir>/SHA1SUMS.txt ("<sha1> *<name>" lines), after its own SHA-1 is checked against `pinned`. Empty on a
 // miss.
@@ -1023,7 +1032,7 @@ static std::map<std::string, std::string> ReadSums(const fs::path& dir, const ch
     CKF(line.size() > 42 && line.compare(40, 2, " *") == 0, "SHA1SUMS line '%s'", line.c_str());
     if (line.size() > 42) m[line.substr(42)] = line.substr(0, 40);
   }
-  CKF(m.size() == 69, "%zu SHA1SUMS lines (69: 68 suit files and manifest.txt)", m.size());
+  CKF(m.size() == 117, "%zu SHA1SUMS lines (117: 116 suit files and manifest.txt)", m.size());
   return m;
 }
 
@@ -1049,23 +1058,25 @@ static void TestRealOracle() {
     CKF(ReadText(fs::path(bust_file), &bust_text), "cannot read %s", bust_file);
     std::map<std::string, std::pair<double, double>> bust;
     CK(ParseBust(bust_text, &bust));
-    CKF(bust.size() == 34, "the bust file holds %zu designs", bust.size());
+    CKF(bust.size() == 58, "the bust file holds %zu suits", bust.size());
     int matched = 0;
     for (const SuitRecipe& s : Suits()) {
-      const auto it = bust.find(s.design);
-      CKF(it != bust.end(), "%s missing from the bust file", s.design);
+      const std::string key = std::string(s.design) + "_" + std::to_string(s.colour);
+      const auto it = bust.find(key);
+      CKF(it != bust.end(), "%s missing from the bust file", key.c_str());
       if (it == bust.end()) continue;
       const bool same = SameBits(it->second.first, s.bust_down) && SameBits(it->second.second, s.bust_up);
-      CKF(same, "%s strengths: json [%.17g, %.17g] vs table [%.17g, %.17g]", s.design, it->second.first, it->second.second,
+      CKF(same, "%s strengths: json [%.17g, %.17g] vs table [%.17g, %.17g]", key.c_str(), it->second.first, it->second.second,
           s.bust_down, s.bust_up);
       matched += same;
     }
-    CK(matched == 34);
+    CK(matched == 58);
+    std::printf("real_oracle: bust strengths: %d of %zu keys equal the table\n", matched, bust.size());
   } else {
     std::printf("real_oracle: bust strengths SKIPPED (DOA4_SUITCONV_BUST_FILE unset)\n");
   }
   if (!manifest_ok) return;  // a folder that fails its sums is not read any further
-  // The manifest: header, then 34 suit lines; the reference sizes and SHA-1s of the Python converter's outputs.
+  // The manifest: header, then 58 suit lines; the reference sizes and SHA-1s of the Python converter's outputs.
   std::istringstream in(manifest);
   std::string line;
   std::getline(in, line);
@@ -1094,7 +1105,7 @@ static void TestRealOracle() {
     CKF(std::stoull(w[13]) == s.out_cat_size && w[14] == s.out_cat_sha1, "%s .cat size/sha1", s.design);
     ++i;
   }
-  CKF(i == 34, "manifest has %zu suit lines", i);
+  CKF(i == 58, "manifest has %zu suit lines", i);
   std::printf("real_oracle: %zu suit lines of the oracle's manifest compared\n", i);
 }
 

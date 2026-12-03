@@ -3,14 +3,15 @@
 // Linked into suitconv_convert_host_test.exe by run_suitconv_convert_test.bat; its groups run from that test's main
 // through RunFixesGroups, which adds its check and failure counts to the convert test's summary line.
 //
-// Groups: fix_table_shape (34 rows in Suits() order, each row equal to the one written out below by design, and the
-// per-flag counts), fix_for_lookup (lookup by design string, a copied SuitRecipe finds its row, an unknown design gets
-// the all-off row, and the rows where grouping by girl and by design prefix disagree); X040 Task 3, the T1 wrist twist
+// Groups: fix_table_shape (58 rows in Suits() order, each row equal to the one written out below by design and colour, and
+// the per-flag counts), fix_for_lookup (lookup by design and colour, a copied SuitRecipe finds its row, an unknown design
+// gets the all-off row, and the rows where grouping by girl and by design prefix disagree), fix_for_design_colour (a design
+// on two girls gets each girl's own fixes, and a colour that is not in the table none); X040 Task 3, the T1 wrist twist
 // on synthetic suits (wrist::DetectT1Layout / TwistWrists): t1_layout_detect (A, B, neither, both, mixed, no type-2
 // map), t1_weight_formula (byte pins from the frozen Python patch() on the same input, both layouts), t1_refusals (one
 // row per refusal, each with its own reason text, files unchanged); X040 Task 4, the W sleeve / tuck / fade on synthetic
 // inputs: w4_fade_width, w3_zero_tuck_signed_zero, w2_synth, w2_refusals, w2_dot_fused; X040 Task 5: e1_palette_order
-// (rule E1 in core::BuildObjects on synthetic objects) and picks_helena_bows (the head part pairs of the 34 picks rows);
+// (rule E1 in core::BuildObjects on synthetic objects) and picks_helena_bows (the head part pairs of the 58 picks rows);
 // X040 Task 6, the neck seams with pins from interpreter E: neck_ring_ties, neck_round_keys, neck_interp, neck_open_loops.
 // X040 Task 8, rule H3 (hair::) with pins from interpreter E: hair_argmax_tie, hair_jac_step, hair_link_groups,
 // hair_link_bound_chest, hair_cloth_find, hair_rebuild_synth, hair_rebuild_variants, hair_sphere_order, hair_chain_bound, hair_refusals,
@@ -83,7 +84,7 @@ bool SameStr(const char* a, const char* b) {
 }
 
 bool SameFix(const SuitFix& a, const SuitFix& b) {
-  return SameStr(a.design, b.design) && a.t1 == b.t1 && a.wrist_w == b.wrist_w &&
+  return SameStr(a.design, b.design) && a.colour == b.colour && a.t1 == b.t1 && a.wrist_w == b.wrist_w &&
          a.holder_palette_ref == b.holder_palette_ref && a.neck == b.neck && SameStr(a.port_chains, b.port_chains) &&
          a.chain_head_on_neck == b.chain_head_on_neck && a.head_fit == b.head_fit && a.chain_rest_pull == b.chain_rest_pull &&
          a.hair_shapes == b.hair_shapes;
@@ -93,56 +94,81 @@ constexpr T1Layout A = T1Layout::kA, B = T1Layout::kB;
 constexpr NeckHead nN = NeckHead::kNone, nK = NeckHead::kKasAA, nA = NeckHead::kAyaAA;
 constexpr HeadFit hN = HeadFit::kNone, hV = HeadFit::kVks, hC = HeadFit::kVcr;
 
-// Written out by hand from doax2_work/oracle_040/flags.tsv (the flags that made the oracle) and, for the layout,
-// ledger X040-E4 (the 10 suits where the layout-A-only T1 script raised KeyError 0x9004). vls_cs_h's "36" is
-// the live build (X040-R28). Columns: design, t1, wrist_w, holder_palette_ref, neck, port_chains, chain_head_on_neck,
-// head_fit, chain_rest_pull, hair_shapes.
+// Written out from doax2_work/oracle_058/flags.tsv (the flags that made the oracle; rows 0-33 are oracle_040's) and, for
+// the layout, ledger X040-E4 (the 10 old suits where the layout-A-only T1 script raised KeyError 0x9004; of the 24 extra
+// suits Lisa's 3 and Lei's 3). vls_cs_h's "36" is the live build (X040-R28). Columns: design, colour, t1, wrist_w,
+// holder_palette_ref, neck, port_chains, chain_head_on_neck, head_fit, chain_rest_pull, hair_shapes.
 const SuitFix kWant[] = {
-    {"vks_ch_d", A, false, false, nK, nullptr, false, hN, false, false},
-    {"vks_cs_a", A, false, false, nK, "", true, hV, false, false},
-    {"vks_on_o", A, false, false, nK, nullptr, false, hN, false, false},
-    {"vks_hn_i", A, false, false, nK, "", false, hN, false, false},
-    {"vay_cs_b", B, false, false, nA, "36", false, hN, false, false},
-    {"vay_on_k", B, false, false, nA, nullptr, false, hN, false, false},
-    {"vay_sk_d", B, false, false, nA, nullptr, false, hN, false, false},
-    {"vht_cs_f", A, true, false, nN, nullptr, false, hN, false, false},
-    {"vht_sp_h", A, true, false, nN, nullptr, false, hN, false, false},
-    {"vht_on_e", A, true, false, nN, nullptr, false, hN, false, false},
-    {"vks_wi_b", A, true, false, nN, nullptr, false, hN, false, false},
-    {"vco_cs_i", A, true, true, nN, "36", false, hN, true, false},
-    {"vco_sk_c", A, true, true, nN, nullptr, false, hN, false, false},
-    {"vhe_on_c", A, true, true, nN, nullptr, false, hN, false, false},
-    {"vco_ch_f", A, true, true, nN, nullptr, false, hN, false, false},
-    {"vhe_cm_a", A, false, false, nN, nullptr, false, hN, false, false},
-    {"vhe_on_d", A, false, false, nN, nullptr, false, hN, false, false},
-    {"vhe_sk_a", A, false, false, nN, nullptr, false, hN, false, false},
-    {"vhe_dl_l", A, false, false, nN, nullptr, false, hN, false, false},
-    {"vls_cs_h", B, false, false, nN, "36", false, hN, false, false},
-    {"vls_on_j", B, false, false, nN, nullptr, false, hN, false, false},
-    {"vls_sp_a", B, false, false, nN, nullptr, false, hN, false, false},
-    {"vcr_cs_g", A, false, false, nN, "36", false, hC, false, false},
-    {"vcr_on_n", A, false, false, nN, nullptr, false, hN, false, false},
-    {"vcr_ch_e", A, false, false, nN, nullptr, false, hN, false, false},
-    {"vcr_cm_c", A, false, false, nN, nullptr, false, hN, false, false},
-    {"vle_cs_c", B, false, false, nN, nullptr, false, hN, false, true},
-    {"vle_on_i", B, false, false, nN, nullptr, false, hN, false, true},
-    {"vle_sk_h", B, false, false, nN, nullptr, false, hN, false, true},
-    {"vle_dl_a", B, false, false, nN, nullptr, false, hN, false, true},
-    {"vtn_cs_e", A, false, false, nN, "0,1,38", false, hN, false, false},
-    {"vtn_ch_i", A, false, false, nN, nullptr, false, hN, false, false},
-    {"vtn_sh_c", A, false, false, nN, nullptr, false, hN, false, false},
-    {"vls_on_b", A, false, false, nN, nullptr, false, hN, false, false},
+    {"vks_ch_d", 0, A, false, false, nK, nullptr, false, hN, false, false},
+    {"vks_cs_a", 0, A, false, false, nK, "", true, hV, false, false},
+    {"vks_on_o", 0, A, false, false, nK, nullptr, false, hN, false, false},
+    {"vks_hn_i", 0, A, false, false, nK, "", false, hN, false, false},
+    {"vay_cs_b", 0, B, false, false, nA, "36", false, hN, false, false},
+    {"vay_on_k", 0, B, false, false, nA, nullptr, false, hN, false, false},
+    {"vay_sk_d", 0, B, false, false, nA, nullptr, false, hN, false, false},
+    {"vht_cs_f", 0, A, true, false, nN, nullptr, false, hN, false, false},
+    {"vht_sp_h", 0, A, true, false, nN, nullptr, false, hN, false, false},
+    {"vht_on_e", 0, A, true, false, nN, nullptr, false, hN, false, false},
+    {"vks_wi_b", 0, A, true, false, nN, nullptr, false, hN, false, false},
+    {"vco_cs_i", 0, A, true, true, nN, "36", false, hN, true, false},
+    {"vco_sk_c", 0, A, true, true, nN, nullptr, false, hN, false, false},
+    {"vhe_on_c", 0, A, true, true, nN, nullptr, false, hN, false, false},
+    {"vco_ch_f", 0, A, true, true, nN, nullptr, false, hN, false, false},
+    {"vhe_cm_a", 0, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vhe_on_d", 0, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vhe_sk_a", 0, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vhe_dl_l", 0, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vls_cs_h", 0, B, false, false, nN, "36", false, hN, false, false},
+    {"vls_on_j", 1, B, false, false, nN, nullptr, false, hN, false, false},
+    {"vls_sp_a", 0, B, false, false, nN, nullptr, false, hN, false, false},
+    {"vcr_cs_g", 0, A, false, false, nN, "36", false, hC, false, false},
+    {"vcr_on_n", 0, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vcr_ch_e", 0, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vcr_cm_c", 0, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vle_cs_c", 0, B, false, false, nN, nullptr, false, hN, false, true},
+    {"vle_on_i", 2, B, false, false, nN, nullptr, false, hN, false, true},
+    {"vle_sk_h", 0, B, false, false, nN, nullptr, false, hN, false, true},
+    {"vle_dl_a", 0, B, false, false, nN, nullptr, false, hN, false, true},
+    {"vtn_cs_e", 0, A, false, false, nN, "0,1,38", false, hN, false, false},
+    {"vtn_ch_i", 0, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vtn_sh_c", 0, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vls_on_b", 1, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vks_sp_d", 0, A, false, false, nK, nullptr, false, hN, false, false},
+    {"vks_ch_d", 1, A, false, false, nK, nullptr, false, hN, false, false},
+    {"vle_hn_a", 0, A, false, false, nK, nullptr, false, hN, false, false},
+    {"vht_sh_g", 2, A, true, false, nN, nullptr, false, hN, false, false},
+    {"vht_on_e", 3, A, true, false, nN, nullptr, false, hN, false, false},
+    {"vco_sh_f", 0, A, true, true, nN, nullptr, false, hN, false, false},
+    {"vhe_on_l", 0, A, true, true, nN, nullptr, false, hN, false, false},
+    {"vco_ch_f", 1, A, true, true, nN, nullptr, false, hN, false, false},
+    {"vco_ch_f", 2, A, true, true, nN, nullptr, false, hN, false, false},
+    {"vhe_on_l", 2, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vhe_cm_a", 1, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vhe_cs_d", 0, A, false, false, nN, "36", false, hN, false, false},
+    {"vay_wi_c", 1, B, false, false, nN, nullptr, false, hN, false, false},
+    {"vls_tk_a", 2, B, false, false, nN, nullptr, false, hN, false, false},
+    {"vls_tk_a", 1, B, false, false, nN, nullptr, false, hN, false, false},
+    {"vcr_sp_c", 0, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vcr_hn_c", 0, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vtn_on_m", 1, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vle_tk_c", 1, B, false, false, nN, nullptr, false, hN, false, true},
+    {"vle_sh_b", 1, B, false, false, nN, nullptr, false, hN, false, true},
+    {"vle_sh_b", 2, B, false, false, nN, nullptr, false, hN, false, true},
+    {"vtn_on_y", 0, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vtn_sp_e", 2, A, false, false, nN, nullptr, false, hN, false, false},
+    {"vtn_tk_b", 1, A, false, false, nN, nullptr, false, hN, false, false},
 };
-static_assert(std::size(kWant) == 34);
+static_assert(std::size(kWant) == 58);
 
 void TestFixTableShape() {
   Group("fix_table_shape");
   const auto fixes = SuitFixes();
   const auto suits = Suits();
-  CKF(fixes.size() == 34, "%zu rows", fixes.size());
+  CKF(fixes.size() == 58, "%zu rows", fixes.size());
   int b = 0, wrist = 0, holder = 0, neck = 0, chains = 0, head = 0, hair = 0, on_neck = 0, rest = 0;
-  for (size_t i = 0; i < fixes.size() && i < suits.size(); ++i) {
-    CKF(SameStr(fixes[i].design, suits[i].design), "row %zu is %s, Suits() has %s", i, fixes[i].design, suits[i].design);
+  for (size_t i = 0; i < fixes.size() && i < suits.size() && i < std::size(kWant); ++i) {
+    CKF(SameStr(fixes[i].design, suits[i].design) && fixes[i].colour == suits[i].colour, "row %zu is %s %d, Suits() has %s %d",
+        i, fixes[i].design, fixes[i].colour, suits[i].design, suits[i].colour);
     CKF(SameFix(fixes[i], kWant[i]), "row %zu (%s) differs from the written-out row", i, kWant[i].design);
     b += fixes[i].t1 == T1Layout::kB;
     wrist += fixes[i].wrist_w;
@@ -157,15 +183,15 @@ void TestFixTableShape() {
   std::printf("fix_table_shape: %zu rows; layout B %d, wrist %d, holder %d, neck %d, chains %d, head_fit %d, hair %d, "
               "chain_head_on_neck %d, chain_rest_pull %d\n",
               fixes.size(), b, wrist, holder, neck, chains, head, hair, on_neck, rest);
-  CK(b == 10 && wrist == 8 && holder == 4 && neck == 7 && chains == 7 && head == 2 && hair == 4 && on_neck == 1 && rest == 1);
+  CK(b == 16 && wrist == 14 && holder == 8 && neck == 10 && chains == 8 && head == 2 && hair == 7 && on_neck == 1 && rest == 1);
 }
 
 void TestFixForLookup() {
   Group("fix_for_lookup");
   const auto suits = Suits();
-  for (size_t i = 0; i < suits.size(); ++i) {
-    const SuitRecipe copy = suits[i];  // a copy: the lookup is by design string, not by address
-    CKF(SameFix(FixFor(copy), kWant[i]), "FixFor(%s)", suits[i].design);
+  for (size_t i = 0; i < suits.size() && i < std::size(kWant); ++i) {
+    const SuitRecipe copy = suits[i];  // a copy: the lookup is by design string and colour, not by address
+    CKF(SameFix(FixFor(copy), kWant[i]), "FixFor(%s %d)", suits[i].design, suits[i].colour);
   }
   // A design not in the table (the synthetic suit's) gets the all-off row.
   SuitRecipe syn = suits[0];
@@ -190,6 +216,40 @@ void TestFixForLookup() {
   CK(SameStr(hoc.design, "vhe_on_c") && hoc.wrist_w && hoc.holder_palette_ref);
   const SuitFix& hod = by("vhe_on_d");
   CK(SameStr(hod.design, "vhe_on_d") && !hod.wrist_w && !hod.holder_palette_ref);
+}
+
+// fix_for_design_colour (X040 Task 10c, Review Focus 8): the same design on two girls gets each girl's own fixes. The
+// expected rows are flags.tsv's: vhe_on_l c0 is Kokoro's (W and E1), c2 Helena's (T1 at layout A alone), c1 is no suit;
+// vco_ch_f c0, c1 and c2 are all Kokoro's, equal but for the colour.
+void TestFixForDesignColour() {
+  Group("fix_for_design_colour");
+  const auto find = [](const char* design, int colour) -> const SuitFix& {
+    SuitRecipe s = Suits()[0];
+    s.design = design;
+    s.colour = colour;
+    return FixFor(s);
+  };
+  const auto t1_a_only = [](const SuitFix& f) {
+    return f.t1 == T1Layout::kA && !f.wrist_w && !f.holder_palette_ref && f.neck == NeckHead::kNone && f.port_chains == nullptr &&
+           !f.chain_head_on_neck && f.head_fit == HeadFit::kNone && !f.chain_rest_pull && !f.hair_shapes;
+  };
+  const SuitFix& c0 = find("vhe_on_l", 0);
+  CKF(SameStr(c0.design, "vhe_on_l") && c0.colour == 0 && c0.wrist_w && c0.holder_palette_ref && c0.t1 == T1Layout::kA,
+      "vhe_on_l c0 is Kokoro's (W + E1): row '%s' %d wrist_w %d holder %d", c0.design, c0.colour, c0.wrist_w,
+      c0.holder_palette_ref);
+  const SuitFix& c2 = find("vhe_on_l", 2);
+  CKF(SameStr(c2.design, "vhe_on_l") && c2.colour == 2 && t1_a_only(c2), "vhe_on_l c2 is Helena's (T1 A only): row '%s' %d wrist_w %d",
+      c2.design, c2.colour, c2.wrist_w);
+  const SuitFix& c1 = find("vhe_on_l", 1);
+  CKF(SameStr(c1.design, "") && c1.colour == 0 && t1_a_only(c1), "vhe_on_l c1 is in no table: row '%s' %d wrist_w %d", c1.design,
+      c1.colour, c1.wrist_w);
+  for (int colour = 0; colour < 3; ++colour) {
+    const SuitFix& f = find("vco_ch_f", colour);
+    CKF(SameStr(f.design, "vco_ch_f") && f.colour == colour, "vco_ch_f c%d: row '%s' %d", colour, f.design, f.colour);
+    SuitFix same = f;
+    same.colour = 0;
+    CKF(SameFix(same, find("vco_ch_f", 0)), "vco_ch_f c%d equals c0 but for the colour", colour);
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -581,7 +641,7 @@ void TestT1PassThrows() {
   Group("t1_pass_throws");
   const T1Fixture a = MakeT1({});
   std::vector<uint8_t> t = a.tpr, c = a.cat;
-  SuitFix fix{"syn", T1Layout::kB, false, false, NeckHead::kNone, nullptr, false, HeadFit::kNone, false, false};
+  SuitFix fix{"syn", 0, T1Layout::kB, false, false, NeckHead::kNone, nullptr, false, HeadFit::kNone, false, false};
   std::string what = "(no throw)";
   try {
     wrist::TwistPass(fix, t, c);
@@ -1167,7 +1227,8 @@ void TestE1PaletteOrder() {
 // picks_helena_bows (audit items 1, 9): Helena's two bow costumes use the bow head pairs, vhe_cm_a 585/586 and vhe_dl_l
 // 589/590; vhe_on_d and vhe_sk_a keep 591/592. Every row's head part pair against this table, written from
 // doax2_work/oracle_040/manifest.txt (SHA-1 83fc53c1..., columns 6-7 of its 34 suit lines, extracted by awk into
-// np_runs/x040/task5/manifest_parts.txt; "-" = kNoPart), in kRows order. Exactly two rows carry 591/592.
+// np_runs/x040/task5/manifest_parts.txt; "-" = kNoPart) and, for the 24 extra suits, from oracle_058's manifest.txt
+// (a07ebf27..., X040 Task 10c), in kRows order. Exactly four rows carry 591/592.
 void TestPicksHelenaBows() {
   Group("picks_helena_bows");
   constexpr uint16_t X = doa4::suits::kNoPart;
@@ -1184,9 +1245,15 @@ void TestPicksHelenaBows() {
       {"vcr_ch_e", 557, 558}, {"vcr_cm_c", 557, 558}, {"vle_cs_c", 517, 518}, {"vle_on_i", 517, 518},
       {"vle_sk_h", 517, 518}, {"vle_dl_a", 517, 518}, {"vtn_cs_e", X, X},     {"vtn_ch_i", X, X},
       {"vtn_sh_c", X, X},     {"vls_on_b", X, X},
+      {"vks_sp_d", 509, 510}, {"vks_ch_d", 509, 510}, {"vle_hn_a", 509, 510}, {"vht_sh_g", 559, 560},
+      {"vht_on_e", 559, 560}, {"vco_sh_f", 569, 570}, {"vhe_on_l", 569, 570}, {"vco_ch_f", 569, 570},
+      {"vco_ch_f", 569, 570}, {"vhe_on_l", 591, 592}, {"vhe_cm_a", 585, 586}, {"vhe_cs_d", 591, 592},
+      {"vay_wi_c", 545, 546}, {"vls_tk_a", 545, 546}, {"vls_tk_a", 545, 546}, {"vcr_sp_c", 557, 558},
+      {"vcr_hn_c", 557, 558}, {"vtn_on_m", 557, 558}, {"vle_tk_c", 517, 518}, {"vle_sh_b", 517, 518},
+      {"vle_sh_b", 517, 518}, {"vtn_on_y", X, X}, {"vtn_sp_e", X, X}, {"vtn_tk_b", X, X},
   };
   const auto& rows = doa4::suits::picks::kRows;
-  CKF(std::size(rows) == 34 && std::size(want) == 34, "%zu picks rows, %zu table rows (34)", std::size(rows), std::size(want));
+  CKF(std::size(rows) == 58 && std::size(want) == 58, "%zu picks rows, %zu table rows (58)", std::size(rows), std::size(want));
   int n591 = 0, equal = 0;
   for (size_t i = 0; i < std::size(rows) && i < std::size(want); ++i) {
     const auto& r = rows[i];
@@ -1196,8 +1263,8 @@ void TestPicksHelenaBows() {
         unsigned(r.part_cat), want[i].design, unsigned(want[i].tpr), unsigned(want[i].cat));
     equal += ok;
   }
-  CKF(n591 == 2, "%d picks rows carry 591/592 (2: vhe_on_d, vhe_sk_a)", n591);
-  std::printf("picks_helena_bows: %d/34 rows' head parts equal the oracle manifest; %d rows carry 591/592\n", equal, n591);
+  CKF(n591 == 4, "%d picks rows carry 591/592 (4: vhe_on_d, vhe_sk_a, vhe_on_l c2, vhe_cs_d)", n591);
+  std::printf("picks_helena_bows: %d/58 rows' head parts equal the oracle manifest; %d rows carry 591/592\n", equal, n591);
 }
 
 // ---------------------------------------------------------------- X040 Task 6: the neck seams (task-6-s5-audit.md items 4,
@@ -2606,6 +2673,7 @@ void RunFixesGroups(int* checks, int* failures) {
   g_failures = 0;
   TestFixTableShape();
   TestFixForLookup();
+  TestFixForDesignColour();
   TestT1LayoutDetect();
   TestT1WeightFormula();
   TestT1Refusals();

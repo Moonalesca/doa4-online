@@ -1,4 +1,4 @@
-// Suit converter (Plan 2): the import job. Checks the player's DOAX2 disc and DOA4's game files, converts the 34 swimsuits
+// Suit converter (Plan 2): the import job. Checks the player's DOAX2 disc and DOA4's game files, converts the 58 swimsuits
 // on worker threads, writes them into <user data>/doax2_suits.new, and swaps that folder in as <user data>/doax2_suits only
 // when it is complete and verified. Progress, cancel and the swap states are described below. Nothing in the game calls this
 // yet; plain C++ plus Win32 (threads, files, CancelSynchronousIo), no SDK.
@@ -128,8 +128,8 @@ struct Hooks {
   std::function<std::optional<SuitOutput>(const SuitRecipe&, const GirlRecipe&, const SuitInputs&, const CancelToken&,
                                           ConvertFailure*)>
       convert;
-  // The tables: the 34 suits in picks order (reference sizes and SHA-1s), the girls (budgets), the entries the two
-  // checks verify (the recipe entries plus the 0.4.0 fixes' entries: 89 disc, 24 game).
+  // The tables: the 58 suits in picks order (reference sizes and SHA-1s), the girls (budgets), the entries the two
+  // checks verify (the recipe entries plus the 0.4.0 fixes' entries: 137 disc, 24 game).
   std::span<const SuitRecipe> suits = Suits();
   std::span<const GirlRecipe> girls = Girls();
   std::span<const EntryRef> disc = CheckedDiscEntries();
@@ -178,7 +178,7 @@ class ImportJob {
   std::shared_ptr<Impl> impl_;  // shared with the job's threads, which outlive the object when it is destroyed from a callback
 };
 
-// The free space an import needs: the 68 reference sizes, the reference manifest's length, and 64 MiB.
+// The free space an import needs: the 116 reference sizes, the reference manifest's length, and 64 MiB.
 uint64_t BytesNeeded();
 uint64_t BytesNeeded(std::span<const SuitRecipe> suits);
 

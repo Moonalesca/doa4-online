@@ -8,7 +8,7 @@
 // (in ConvertSuit), build_objects (R1, N2, R13), bounds, encode_objects (dummy objects, mesh passes, the verbatim order,
 // the FLOAT16_4 branch), tex_spans, doa4_tex_desc, build_tpr, build_cat (sections 2, 4 with ref4, 6; 5 and 9 too),
 // strip_tris. cat_dir, parse_t2 and t4_records are Task 4's (doa4_suitconv_tpr.h).
-// NOT ported (unreached by the 34 suits): debug_colours, find_neck_copy, multi_cloth_spare_only (build_cat's 'cloth'
+// NOT ported (unreached by the 58 suits): debug_colours, find_neck_copy, multi_cloth_spare_only (build_cat's 'cloth'
 // option throws), shadow_chain (build_cat's extra_groups), the report text, and the options --head --shadow --carry-ref
 // --carry-hidden --dummy-objects --debug-colours --owner-role --no-rigid-ankle --waist-from-ref --keep-all-nodes (their
 // globals keep the value main gives them without the option).

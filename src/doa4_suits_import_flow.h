@@ -136,7 +136,7 @@ class Flow {
 };
 
 // ---- Free functions ----------------------------------------------------------------------------------------------------
-std::string PhaseText(const suitconv::Progress& progress);  // "Building swimsuit 3 of 34" (never total + 1)
+std::string PhaseText(const suitconv::Progress& progress);  // "Building swimsuit 3 of 58" (never total + 1)
 std::string FormatMB(uint64_t bytes);                       // ceil(bytes / 2^20), "<n> MB"
 std::string ReimportNote(std::string_view converter);       // kReimportLine unless the word is empty or kConverterWord
 std::string_view OutcomeName(suitconv::Outcome outcome);    // the enumerator's spelling, "kImported"

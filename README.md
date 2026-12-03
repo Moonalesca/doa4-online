@@ -4,7 +4,7 @@
 
 **Dead or Alive 4 Online** is a native Windows build of **Dead or Alive 4** (Xbox 360) with two-player
 online play, statically recompiled with the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk). It
-also builds **34 swimsuits from Dead or Alive Xtreme 2** (DOAX2) on your PC from your own disc, as extra
+also builds **58 swimsuits from Dead or Alive Xtreme 2** (DOAX2) on your PC from your own disc, as extra
 costumes. This is **alpha 0.3.8**: it works and is used, but it is still an alpha, and the
 [known issues](#known-issues) are listed below. **No game data is included.** You need your own copy of
 the game, and the swimsuits need your own DOAX2 disc.
@@ -40,8 +40,8 @@ folder; and, only for the swimsuits, your own **USA** copy of *Dead or Alive Xtr
      (it shows the space needed and free, and a progress bar). No game data comes with the download.
    - **Optional: the DOAX2 swimsuits.** The setup then offers the swimsuits: pick your **USA** DOAX2 disc
      image (`.iso`) or its extracted folder. Nothing from DOAX2 is installed or downloaded: the game
-     builds the swimsuits on your PC, which takes a few seconds on a recent PC, and writes about 300 MB
-     into your saves folder (it needs about 370 MB free there). Press **Start without swimsuits** to
+     builds the swimsuits on your PC, which takes a few seconds on a recent PC, and writes about 535 MB
+     into your saves folder (it needs about 600 MB free there). Press **Start without swimsuits** to
      skip it; you can import later from the Esc menu ([DOAX2 swimsuits](#doax2-swimsuits)).
 4. **Connect.** In the game press **Esc** and open the **Online** tab.
    - The **host** presses **Host**, then **Copy** to copy the code, and sends it to the friend.
@@ -127,7 +127,7 @@ holds the trace files.
 
 ## DOAX2 swimsuits
 
-The game can build 34 swimsuits from *Dead or Alive Xtreme 2* as extra costumes for the girls. They
+The game can build 58 swimsuits from *Dead or Alive Xtreme 2* as extra costumes for the girls. They
 come after each character's own and extra costumes on the costume select screen, and you can pick them
 straight away on any save.
 
@@ -140,8 +140,8 @@ straight away on any save.
   tab, **Import DOAX2 swimsuits...** (it reads **Import again...** once you have them). It shows its
   progress and has **Cancel**.
 - **How long, how much:** under a minute on a recent PC (3 to 9 seconds on the test PC, depending on how
-  many threads it may use). It writes about 300 MB into a
-  `doax2_suits` folder in your saves folder and needs about 370 MB free there while it works. Nothing
+  many threads it may use). It writes about 535 MB into a
+  `doax2_suits` folder in your saves folder and needs about 600 MB free there while it works. Nothing
   else is written, and DOAX2 itself is only read.
 - **Restart to use them.** When an import changes the suits, the result screen offers **Restart now**.
   Host and Join stay off until you restart.
@@ -432,13 +432,13 @@ join the same self-built game, never the release, so for playing online with eve
 | "This folder holds an unfinished extraction" | An earlier extraction was interrupted (the game was killed or the PC lost power). Delete that folder and extract again. |
 | "Needs your own USA copy of DOAX2: this disc's files are not the ones the swimsuits are built from. Nothing was changed." | The disc is not the USA pressing of Dead or Alive Xtreme 2 (another region or another game). Pick your USA disc image or its extracted folder. |
 | "Your DOA4 game files are not the Rev 1 files the swimsuits are built from. Nothing was changed." | The *Dead or Alive 4* files the game runs from are not the USA, Europe Rev 1 ones. Point the Game tab at Rev 1 files. |
-| "Needs 370 MB free in (your saves folder); (some number) MB free. Nothing was changed." | The saves folder's drive is too full. Free the space (about 370 MB), or move the saves folder (`doa4_user_data`). |
+| "Needs 600 MB free in (your saves folder); (some number) MB free. Nothing was changed." | The saves folder's drive is too full. Free the space (about 600 MB), or move the saves folder (`doa4_user_data`). |
 | "Cannot write to (your saves folder). Nothing was changed." | The saves folder is read-only or protected. Choose another saves folder (`doa4_user_data`) or fix its permissions. |
 | "The disc could not be read (...). Nothing was changed." | The disc image or the folder is damaged, or was moved or unplugged during the import. Check it and try again. |
 | "The import failed (...). Nothing was changed." | Something unexpected stopped the import. Send the newest log from `logs\`. |
 | "Import cancelled. Nothing was changed." / "The import is offered again at the next start." | You cancelled, or the game was closed during the import. The game offers the import again at the next start; **Start without swimsuits** skips it. |
 | "The swimsuits are ready. They are put in place when the game next starts." | The game still held the files, so the swap waits. Restart the game. |
-| "No swimsuit could be built:" or "33 swimsuits imported, 1 skipped:" (the numbers vary) | The lines under it say which suit was skipped and why. Send the log from `logs\` if you want it looked at. |
+| "No swimsuit could be built:" or "57 swimsuits imported, 1 skipped:" (the numbers vary) | The lines under it say which suit was skipped and why. Send the log from `logs\` if you want it looked at. |
 | "N of them differ from the reference build on this PC: they work, and online they count as a different import." | The swimsuits work, but their files are not byte for byte the ones the reference importer makes. In an online session they count as a different import (see Online with swimsuits above). |
 | "These swimsuits were built by an older importer. Import them again to match players who have the new ones." | Your swimsuits come from an older version of the importer. **Import again...** in the Extras tab rebuilds them, so they match players who have the new ones. |
 | "Restart the game to use them." | The import changed the suits. Press **Restart now**. |

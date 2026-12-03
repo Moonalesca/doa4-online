@@ -1,11 +1,12 @@
-// The 34 picks, compiled in: what a session's costume tables hold, so a PC with no suit files builds the same bytes as a PC
+// The 58 picks, compiled in: what a session's costume tables hold, so a PC with no suit files builds the same bytes as a PC
 // with all of them (doa4_suits.h, "A session"). Design names and numbers only; no game data.
 //
 // One row per suit, in costume order per character: charId; her empty model record to fill (own) or kAppend for a record
 // appended past her block; the placeholder file pair the suit replaces; her head part's file pair (kNoPart: Tina's head is in
 // the body); the DOAX2 design and colour. The same fields as a manifest line without its file sizes and hashes. Kasumi's
-// vks_on_o is an append because her model 9 draws nothing. suits_host_test compares this table with a real manifest when
-// DOA4_SUITS_MANIFEST_REAL names one.
+// vks_on_o is an append because her model 9 draws nothing. Rows 34-57 are the extra suits (files 1640-1687,
+// doa4_suits_extra.h): always appended records, after every older row. suits_host_test
+// compares this table with a real manifest when DOA4_SUITS_MANIFEST_REAL names one.
 
 #pragma once
 
@@ -74,6 +75,39 @@ inline constexpr Row kRows[] = {
     {1, kAppend, 431, 432, kNoPart, kNoPart, "vtn_ch_i", 0},
     {1, kAppend, 449, 450, kNoPart, kNoPart, "vtn_sh_c", 0},
     {1, kAppend, 451, 452, kNoPart, kNoPart, "vls_on_b", 1},
+    // The extra suits (0.4.0), files 1640-1687. Later suits may only be added after these rows and files.
+    // Kasumi
+    {5, kAppend, 1640, 1641, 509, 510, "vks_sp_d", 0},
+    {5, kAppend, 1642, 1643, 509, 510, "vks_ch_d", 1},
+    {5, kAppend, 1644, 1645, 509, 510, "vle_hn_a", 0},
+    // Hitomi
+    {21, kAppend, 1646, 1647, 559, 560, "vht_sh_g", 2},
+    {21, kAppend, 1648, 1649, 559, 560, "vht_on_e", 3},
+    // Kokoro
+    {10, kAppend, 1650, 1651, 569, 570, "vco_sh_f", 0},
+    {10, kAppend, 1652, 1653, 569, 570, "vhe_on_l", 0},
+    {10, kAppend, 1654, 1655, 569, 570, "vco_ch_f", 1},
+    {10, kAppend, 1656, 1657, 569, 570, "vco_ch_f", 2},
+    // Helena
+    {7, kAppend, 1658, 1659, 591, 592, "vhe_on_l", 2},
+    {7, kAppend, 1660, 1661, 585, 586, "vhe_cm_a", 1},
+    {7, kAppend, 1662, 1663, 591, 592, "vhe_cs_d", 0},
+    // Lisa
+    {15, kAppend, 1664, 1665, 545, 546, "vay_wi_c", 1},
+    {15, kAppend, 1666, 1667, 545, 546, "vls_tk_a", 2},
+    {15, kAppend, 1668, 1669, 545, 546, "vls_tk_a", 1},
+    // Christie
+    {20, kAppend, 1670, 1671, 557, 558, "vcr_sp_c", 0},
+    {20, kAppend, 1672, 1673, 557, 558, "vcr_hn_c", 0},
+    {20, kAppend, 1674, 1675, 557, 558, "vtn_on_m", 1},
+    // Leifang
+    {12, kAppend, 1676, 1677, 517, 518, "vle_tk_c", 1},
+    {12, kAppend, 1678, 1679, 517, 518, "vle_sh_b", 1},
+    {12, kAppend, 1680, 1681, 517, 518, "vle_sh_b", 2},
+    // Tina: the head is in the body
+    {1, kAppend, 1682, 1683, kNoPart, kNoPart, "vtn_on_y", 0},
+    {1, kAppend, 1684, 1685, kNoPart, kNoPart, "vtn_sp_e", 2},
+    {1, kAppend, 1686, 1687, kNoPart, kNoPart, "vtn_tk_b", 1},
 };
 
 }  // namespace picks

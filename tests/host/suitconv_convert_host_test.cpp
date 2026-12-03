@@ -13,8 +13,9 @@
 // (each prints "<group>: SKIPPED (<VAR> unset)" when a variable is unset):
 //   oracle_L0_vay_on_k  DOA4_SUITCONV_DISC, DOA4_SUITCONV_GAME_DIR, DOA4_SUITCONV_LEVELS_DIR: C++ L0 equals the Python's
 //                       L0 for vay_on_k, both files (with DOA4_SUITCONV_TRACE_DIR also the trace)
-//   oracle_L0_all       the same three: both files, all 34 suits; prints each suit's conversion time (one thread)
-//   trace_L0_all        the three and DOA4_SUITCONV_TRACE_DIR: the C++ trace equals the Python's line for line, all 34
+//   oracle_L0_all       the same three: both files, the first 34 suits (InFirst34; the level and m1 folders hold those);
+//                       prints each suit's conversion time (one thread)
+//   trace_L0_all        the three and DOA4_SUITCONV_TRACE_DIR: the C++ trace equals the Python's line for line, the same 34
 //   oracle_L1_all, trace_L1_all   the same two at level L1 (the bust channel: prep_bust, bust_peak, build_mpv)
 //   oracle_L2_all, trace_L2_all   the same two at level L2 (L1 plus --waist-fit: prep_waist_fit, H4 weights in encode_objects)
 //                       the trace comparison exempts the hash of `B p<i>.h4` lines (counted; skipped without H4_DIR)
@@ -1867,6 +1868,15 @@ static fs::path ShippedFile(const char* odir, const std::string& stem, const cha
   return (IsT2FixStem(stem) ? T2FixDir("m1") : fs::path(odir)) / (stem + ext);
 }
 
+// The suits the L0-L3 and m1 oracle folders hold: the first 34 rows of Suits(), by design and colour (a design occurs again
+// among the 24 extra suits, X040 Task 10c, which have no file in those folders). Written once; every group whose oracle
+// holds 34 files gates on it.
+static bool InFirst34(const SuitRecipe& s) {
+  const auto first = Suits().first((std::min)(Suits().size(), size_t(34)));
+  return std::any_of(first.begin(), first.end(),
+                     [&](const SuitRecipe& r) { return r.colour == s.colour && std::string(r.design) == s.design; });
+}
+
 // The suits that convert at level m1, written once. The first 16 need no feature after the hands; the next 11 add the hair
 // collision spares (Kasumi, Kokoro and Lei Fang as the wearer) or Tina's carried head physics; the next 5 carry the suit's own
 // authored cloth (--port-cloth, with the collider fit, unstick, back margin and hamstring sink where the recipe gives them);
@@ -1880,14 +1890,16 @@ static const char* const kM1Ready[] = {"vay_cs_b", "vay_on_k", "vay_sk_d", "vht_
                                        "vhe_sk_a", "vtn_sh_c", "vcr_cm_c", "vco_sk_c", "vle_on_i",  // + 5 authored cloth
                                        "vks_on_o", "vle_sk_h"};  // + 2 generated cloth
 static bool InM1Ready(const SuitRecipe& s) {
+  if (!InFirst34(s)) return false;
   for (const char* n : kM1Ready)
     if (std::string(n) == s.design) return true;
   return false;
 }
-// The suits a level covers: all 34 up to L3, the kM1Ready list at m1.
-static bool InLevel(Level level, const SuitRecipe& s) { return level != Level::kM1 || InM1Ready(s); }
+// The suits a level covers: the first 34 up to L3, the kM1Ready list at m1.
+static bool InLevel(Level level, const SuitRecipe& s) { return level == Level::kM1 ? InM1Ready(s) : InFirst34(s); }
 static size_t LevelCount(Level level) { return level == Level::kM1 ? std::size(kM1Ready) : size_t(34); }
 
+// DOA4_SUITCONV_ONLY: a comma separated list of designs. It stays a design list: a design selects every colour of it.
 static bool OnlyAllows(const SuitRecipe& s) {
   const char* only = Env("DOA4_SUITCONV_ONLY");
   if (!only) return true;
@@ -1983,7 +1995,7 @@ static void OracleAll(Level level, const char* group) {
   int eq = 0, n = 0;
   double total = 0;
   for (const SuitRecipe& s : Suits()) {
-    if (!OnlyAllows(s)) continue;
+    if (!OnlyAllows(s) || !InLevel(level, s)) continue;
     double secs = 0;
     const int e = OracleOne(*set, env, s, level, true, false, &secs);
     eq += e;
@@ -1998,7 +2010,7 @@ static void OracleAll(Level level, const char* group) {
   int req = 0, rn = 0;
   const auto suits = Suits();
   for (size_t i = suits.size(); i-- > 0;) {
-    if (!OnlyAllows(suits[i])) continue;
+    if (!OnlyAllows(suits[i]) || !InLevel(level, suits[i])) continue;
     const int e = OracleOne(*set, env, suits[i], level, true, false, nullptr);
     if (!e) std::printf("  %s reverse %-10s DIFFERS\n", lv, Stem(suits[i]).c_str());
     req += e;
@@ -2172,7 +2184,8 @@ static void H4Abs(Level level, const char* group) {
   std::printf("%s: ulp histogram (information) 0:%llu 1:%llu 2:%llu 3-4:%llu 5-8:%llu 9-16:%llu 17-32:%llu 33-64:%llu 65-128:%llu 129-256:%llu 257-512:%llu more:%llu\n", group,
               (unsigned long long)hist[0], (unsigned long long)hist[1], (unsigned long long)hist[2], (unsigned long long)hist[3], (unsigned long long)hist[4], (unsigned long long)hist[5], (unsigned long long)hist[6], (unsigned long long)hist[7], (unsigned long long)hist[8], (unsigned long long)hist[9], (unsigned long long)hist[10], (unsigned long long)hist[11]);
   CK(size_t(suits) == LevelCount(level) || Env("DOA4_SUITCONV_ONLY"));
-  CK(values > 0);
+  // An ONLY that names only extra suits (rows 34-57, InFirst34 false) leaves this level with none.
+  CK(values > 0 || (suits == 0 && Env("DOA4_SUITCONV_ONLY")));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2209,7 +2222,7 @@ static void TestOracleM1WithoutExtras() {
   std::set<std::string> want_ready(std::begin(kM1Ready), std::end(kM1Ready)), derived;
   int equal = 0, same_as_l3 = 0, elsewhere = 0, n = 0;
   for (const SuitRecipe& s : Suits()) {
-    if (!OnlyAllows(s)) continue;
+    if (!OnlyAllows(s) || !InFirst34(s)) continue;
     ++n;
     const std::string stem = Stem(s);
     const GirlRecipe* girl = FindGirl(s.girl);
@@ -2273,7 +2286,7 @@ static void TestOracleM1SparesHead() {
   int equal = 0, changed = 0, n = 0, spares_suits = 0, head_suits = 0;
   uint64_t pin_rows = 0;
   for (const SuitRecipe& s : Suits()) {
-    if (!OnlyAllows(s)) continue;
+    if (!OnlyAllows(s) || !InFirst34(s)) continue;
     const std::string stem = Stem(s);
     const GirlRecipe* girl = FindGirl(s.girl);
     CKF(girl != nullptr, "%s: no girl", stem.c_str());
@@ -3276,23 +3289,27 @@ static void TestTraceX040PrefixM1() {
               group, equal, n - n_w - n_neck - n_chain - n_head - n_hair, lines, equal_w, n_w, kE1Object, equal_e1, n_e1,
               kE1Object, equal_neck, n_neck, equal_chain, n_chain, equal_head, n_head, equal_hair, n_hair);
   if (!Env("DOA4_SUITCONV_ONLY"))
-    CK(n - n_w - n_neck - n_chain - n_head - n_hair == 12 && equal == 12 && n_w == 8 && equal_w == 8 && n_e1 == 4 &&
-       equal_e1 == 4 && n_neck == 7 && equal_neck == 7 && n_chain == 2 && equal_chain == 2 && n_head == 1 &&
-       equal_head == 1 && n_hair == 4 && equal_hair == 4);
+    CK(n - n_w - n_neck - n_chain - n_head - n_hair == 23 && equal == 23 && n_w == 14 && equal_w == 14 && n_e1 == 8 &&
+       equal_e1 == 8 && n_neck == 10 && equal_neck == 10 && n_chain == 3 && equal_chain == 3 && n_head == 1 &&
+       equal_head == 1 && n_hair == 7 && equal_hair == 7);
 }
 
 // ---- X040 Task 3: the T1 wrist twist on the real suits ----
-// DOA4_SUITCONV_ORACLE040_DIR: the 0.4.0 oracle (doax2_work/oracle_040; SHA1SUMS.txt pinned below). The 12 suits whose
-// oracle is m1 + T1 alone (coverage map row 3: every fix flag off) must equal it byte for byte.
+// DOA4_SUITCONV_ORACLE040_DIR: the 0.4.0 oracle (since X040 Task 10c doax2_work/oracle_058, 58 suits, whose files of the
+// first 34 are oracle_040's; SHA1SUMS.txt pinned below; "oracle_040" in the notes below is the folder as it was then). The
+// 23 suits whose oracle is m1 + T1 alone (every fix flag off) must equal it byte for byte.
+// The lists hold <design>_<colour>: vhe_on_l c0 and c2 are in two classes.
 // History: R34 (DOA4_SUITCONV_T1REF_DIR, doax2_work/oracle_040_t1ref, tools/make_r34.py: the frozen snapshot's patch() on
 // the m1 files, ledger X040-E41; its control R34 == oracle_040 on the 12 held 24/24) was the reference of the suits no
 // ported flag had changed yet; Tasks 4-8 moved them to oracle_040, and since Task 8 R34 is read nowhere (the folder is
-// kept). Comparisons go through oracle_040's SHA1SUMS.txt, whose own SHA-1 is pinned; a file is read only for a mismatch's
+// kept). Comparisons go through the oracle's SHA1SUMS.txt, whose own SHA-1 is pinned; a file is read only for a mismatch's
 // diagnosis, after its hash is checked against those sums.
 static constexpr const char* kOracle040Sums =
-    "067a4555afa496dd0c97ca453d86f16415b4290e";  // X040-R28: vls_cs_h = the live build; X040-R51: the manifest.txt line
-static const char* const kT1Only[] = {"vhe_on_d", "vhe_sk_a", "vhe_cm_a", "vhe_dl_l", "vls_on_j", "vls_sp_a",
-                                      "vcr_on_n", "vcr_ch_e", "vcr_cm_c", "vtn_ch_i", "vtn_sh_c", "vls_on_b"};
+    "07b838c2ddfdc694be405b228185a3bc776c6874";  // oracle_058: the 34 of oracle_040 and the 24 extra suits (X040 Task 10c)
+static const char* const kT1Only[] = {"vhe_on_d_0", "vhe_sk_a_0", "vhe_cm_a_0", "vhe_dl_l_0", "vls_on_j_1", "vls_sp_a_0",
+                                      "vcr_on_n_0", "vcr_ch_e_0", "vcr_cm_c_0", "vtn_ch_i_0", "vtn_sh_c_0", "vls_on_b_1",
+                                      "vhe_on_l_2", "vhe_cm_a_1", "vay_wi_c_1", "vls_tk_a_2", "vls_tk_a_1", "vcr_sp_c_0",
+                                      "vcr_hn_c_0", "vtn_on_m_1", "vtn_on_y_0", "vtn_sp_e_2", "vtn_tk_b_1"};
 
 static std::string Sha1Of(const std::vector<uint8_t>& b) { return doa4::gamefiles::Sha1Hex(b.data(), b.size()); }
 
@@ -3341,21 +3358,34 @@ static std::string MismatchNote(const char* dir, const std::map<std::string, std
 // byte comparison any more (its 4 rows retired); its W2 dumps are still read by w2_bone_sets.
 // X040 Task 7a (audit task-7a-s5-audit.md item 6): vco_cs_i joins oracle_040 with its chains, so R34E has no member left and
 // is read nowhere (kERefSums, kERef and the DOA4_SUITCONV_EREF_DIR read are gone; oracle_040_eref itself is kept).
-static const char* const kHitomiW[] = {"vht_cs_f", "vht_sp_h", "vht_on_e", "vks_wi_b"};
-static const char* const kKokoroE1[] = {"vhe_on_c", "vco_ch_f", "vco_sk_c"};  // oracle_040 since Task 5
-static int g_e1_counts[4] = {-1, -1, -1, -1};  // oracle040_e1: eq, n (all oracle_040 since Task 8); V_H3 eq, n
+static const char* const kHitomiW[] = {"vht_cs_f_0", "vht_sp_h_0", "vht_on_e_0", "vks_wi_b_0", "vht_sh_g_2", "vht_on_e_3"};
+static const char* const kKokoroE1[] = {"vhe_on_c_0", "vco_ch_f_0", "vco_sk_c_0", "vco_sh_f_0", "vhe_on_l_0",
+                                        "vco_ch_f_1", "vco_ch_f_2"};  // oracle_040 since Task 5
+static int g_e1_counts[4] = {-1, -1, -1, -1};  // oracle040_e1 (oracle058_all): eq, n; V_H3 eq, n
 static int g_w2_counts[2] = {-1, -1};                 // w2_bone_sets: eq, n
 template <size_t N>
-static bool InList(const char* const (&list)[N], const char* design) {
+static bool InList(const char* const (&list)[N], const std::string& stem) {
   for (const char* d : list)
-    if (std::string(d) == design) return true;
+    if (stem == d) return true;
   return false;
 }
 
-// w2_bone_sets (audit item 3, ruling X040-R26 item 3): the sleeve's bone sets on the 8 W suits, the C++ "B w2_bones" trace
-// line against the Python dump of the same suit (oracle_040_wref/dump/<stem>.txt, written by tools/w2_run.py around the
-// snapshot's sleeve_wrists in the R34W driver: per new vertex its (bone, float64 weight bits) in dict order). The dump is
-// per girl (the band is the body's); each dump file's SHA-1 is pinned and checked before it is used.
+// w2_bone_sets (audit item 3, ruling X040-R26 item 3): the sleeve's bone sets on the 14 W suits, the C++ "B w2_bones" trace
+// line against the Python dump of the same suit (oracle_040_wref/dump/<stem>.txt for the 8 of the first 34, written by
+// tools/w2_run.py around the snapshot's sleeve_wrists in the R34W driver; the oracle's own dump/<stem>.txt for the 6 extra
+// suits, by the same tool, X040 Task 10c: per new vertex its (bone, float64 weight bits) in dict order). The dump is per
+// girl (the band is the body's); each dump file's SHA-1 is pinned and checked before it is used.
+static const struct {
+  const char* stem;
+  const char* sha1;
+} kW2DumpsOfExtras[] = {
+    {"vht_sh_g_2", "4b9594a976b3d40ec0446a138ad6224fafcaac25"},
+    {"vht_on_e_3", "4b9594a976b3d40ec0446a138ad6224fafcaac25"},
+    {"vco_sh_f_0", "73d78949ace984ea37059ccec275e6c8985db9b5"},
+    {"vhe_on_l_0", "73d78949ace984ea37059ccec275e6c8985db9b5"},
+    {"vco_ch_f_1", "73d78949ace984ea37059ccec275e6c8985db9b5"},
+    {"vco_ch_f_2", "73d78949ace984ea37059ccec275e6c8985db9b5"},
+};
 static void TestW2BoneSets() {
   const char* group = "w2_bone_sets";
   OracleEnv env;
@@ -3363,6 +3393,8 @@ static void TestW2BoneSets() {
   const char* wref = Env("DOA4_SUITCONV_WREF_DIR");
   // still required after Task 5: no byte group reads R34W, but its dump/ is this group's reference
   if (!wref) return SkipGroup(group, "DOA4_SUITCONV_WREF_DIR (R34W's W2 bone-set dumps, read by this group only)");
+  const char* o40 = Env("DOA4_SUITCONV_ORACLE040_DIR");  // the 6 extra suits' dumps
+  if (!o40) return SkipGroup(group, "DOA4_SUITCONV_ORACLE040_DIR");
   Group(group);
   InputSet* set = OpenSet(env);
   if (!set) return;
@@ -3371,9 +3403,12 @@ static void TestW2BoneSets() {
     if (!OnlyAllows(s) || !FixFor(s).wrist_w) continue;
     ++n;
     const std::string stem = Stem(s);
-    const char* pinned = InList(kHitomiW, s.design) ? "4b9594a976b3d40ec0446a138ad6224fafcaac25"
-                                                    : "73d78949ace984ea37059ccec275e6c8985db9b5";
-    const auto dump = ReadFile(fs::path(wref) / "dump" / (stem + ".txt"));
+    const char* pinned = InList(kHitomiW, stem) ? "4b9594a976b3d40ec0446a138ad6224fafcaac25"
+                                                : "73d78949ace984ea37059ccec275e6c8985db9b5";
+    const char* dir = wref;
+    for (const auto& e : kW2DumpsOfExtras)
+      if (stem == e.stem) pinned = e.sha1, dir = o40;
+    const auto dump = ReadFile(fs::path(dir) / "dump" / (stem + ".txt"));
     const bool dump_ok = dump && Sha1Of(*dump) == pinned;
     CKF(dump_ok, "%s: dump/%s.txt missing or not its pinned SHA-1 %s", stem.c_str(), stem.c_str(), pinned);
     const GirlRecipe* girl = FindGirl(s.girl);
@@ -3420,7 +3455,7 @@ static void TestW2BoneSets() {
   std::printf("%s: %d/%d wrist_w suits: the sleeve's bone sets equal the Python dump\n", group, eq, n);
   g_w2_counts[0] = eq;
   g_w2_counts[1] = n;
-  if (!Env("DOA4_SUITCONV_ONLY")) CK(n == 8 && eq == 8);
+  if (!Env("DOA4_SUITCONV_ONLY")) CK(n == 14 && eq == 14);
 }
 
 // X040 Task 6 (ruling X040-R35, audit task-6-s5-audit.md item 5): the group grows in place (no second group over the
@@ -3443,10 +3478,15 @@ static void TestW2BoneSets() {
 // (kLei4) to oracle_040: all 34 suits, both files each, against oracle_040. R34 has no member left and is read nowhere
 // (kT1RefSums and the DOA4_SUITCONV_T1REF_DIR read are gone; oracle_040_t1ref itself is kept). Control V_H3 (the R34
 // control's replacement): on each Lei suit the kM1 .cat differs from oracle_040's, so the comparison can fail on them.
-static const char* const kNeck4[] = {"vks_ch_d", "vks_on_o", "vay_on_k", "vay_sk_d"};  // oracle_040 since Task 6
-static const char* const kChain5[] = {"vls_cs_h", "vtn_cs_e", "vco_cs_i", "vay_cs_b", "vks_hn_i"};  // oracle_040, Task 7a
-static const char* const kHead2[] = {"vks_cs_a", "vcr_cs_g"};  // oracle_040 since Task 7b
-static const char* const kLei4[] = {"vle_cs_c", "vle_on_i", "vle_sk_h", "vle_dl_a"};  // oracle_040 since Task 8
+// X040 Task 10c: oracle058_all. The group grows in place again: the 24 extra suits join their classes, all 58 suits, both
+// files each, against oracle_058 (whose files of the first 34 are oracle_040's). kNeck4, kChain5 and kLei4 of the notes
+// above are kNeck, kChain and kLei now. 23 + 6 + 7 + 7 + 6 + 2 + 7 == 58, each suit in exactly one list.
+static const char* const kNeck[] = {"vks_ch_d_0", "vks_on_o_0", "vay_on_k_0", "vay_sk_d_0", "vks_sp_d_0", "vks_ch_d_1",
+                                    "vle_hn_a_0"};  // the first 4: oracle_040 since Task 6
+static const char* const kChain[] = {"vls_cs_h_0", "vtn_cs_e_0", "vco_cs_i_0", "vay_cs_b_0", "vks_hn_i_0", "vhe_cs_d_0"};  // the first 5: Task 7a
+static const char* const kHead2[] = {"vks_cs_a_0", "vcr_cs_g_0"};  // oracle_040 since Task 7b
+static const char* const kLei[] = {"vle_cs_c_0", "vle_on_i_2", "vle_sk_h_0", "vle_dl_a_0", "vle_tk_c_1", "vle_sh_b_1",
+                                   "vle_sh_b_2"};  // the first 4: Task 8
 
 static void TestOracle040E1() {
   const char* group = "oracle040_e1";
@@ -3455,7 +3495,7 @@ static void TestOracle040E1() {
   const char* o40 = Env("DOA4_SUITCONV_ORACLE040_DIR");
   if (!o40) return SkipGroup(group, "DOA4_SUITCONV_ORACLE040_DIR");
   Group(group);
-  const auto s40 = LoadSums(o40, kOracle040Sums, 69);
+  const auto s40 = LoadSums(o40, kOracle040Sums, 117);
   if (s40.empty()) return;
   InputSet* set = OpenSet(env);
   if (!set) return;
@@ -3463,12 +3503,12 @@ static void TestOracle040E1() {
   for (const SuitRecipe& s : Suits()) {
     if (!OnlyAllows(s)) continue;
     const std::string stem = Stem(s);
-    CKF(InList(kT1Only, s.design) || InList(kHitomiW, s.design) || InList(kKokoroE1, s.design) || InList(kNeck4, s.design) ||
-            InList(kChain5, s.design) || InList(kHead2, s.design) || InList(kLei4, s.design),
-        "%s is in one of the group's lists", stem.c_str());
+    const int lists = InList(kT1Only, stem) + InList(kHitomiW, stem) + InList(kKokoroE1, stem) + InList(kNeck, stem) +
+                      InList(kChain, stem) + InList(kHead2, stem) + InList(kLei, stem);
+    CKF(lists == 1, "oracle058_all: %s is in exactly one of the group's lists (%d)", stem.c_str(), lists);
     const char* dir = o40;
     const auto& sums = s40;
-    const char* rname = "oracle_040";
+    const char* rname = "oracle_058";
     const GirlRecipe* girl = FindGirl(s.girl);
     CKF(girl != nullptr, "%s: no girl", stem.c_str());
     if (!girl) continue;
@@ -3492,34 +3532,34 @@ static void TestOracle040E1() {
       const auto r = sums.find(name);
       const bool ok = r != sums.end() && r->second == sha;
       const std::string note = ok ? "" : MismatchNote(dir, sums, name, *b);
-      CKF(ok, "%s equals %s (%s)", name.c_str(), rname, note.c_str());
+      CKF(ok, "oracle058_all: %s equals %s (%s)", name.c_str(), rname, note.c_str());
       std::printf("  %s %s: %s\n", rname, name.c_str(), ok ? "equal" : note.c_str());  // past the FAIL cap
       all = all && ok;
     }
     eq += all;
-    if (FixFor(s).hair_shapes) {  // control V_H3: without H3 (kM1) the .cat is not oracle_040's
+    if (FixFor(s).hair_shapes) {  // control V_H3: without H3 (kM1) the .cat is not the oracle's
       ConvertFailure fm;
       const auto m1 = ConvertSuit(s, *girl, in, Level::kM1, nullptr, nullptr, &fm);
       const auto r = sums.find(stem + ".cat");
       const bool differs = m1 && r != sums.end() && Sha1Of(m1->cat) != r->second;
-      CKF(differs, "V_H3: %s.cat at kM1 differs from oracle_040's (%s: %s)", stem.c_str(), fm.stage.c_str(), fm.what.c_str());
+      CKF(differs, "V_H3: %s.cat at kM1 differs from oracle_058's (%s: %s)", stem.c_str(), fm.stage.c_str(), fm.what.c_str());
       n_v += 1;
       eq_v += differs;
     }
   }
-  std::printf("%s: %d/%d suits equal oracle_040 (12 T1-only + 4 Hitomi W + 3 Kokoro E1 + 4 neck + 5 chain + 2 head-fit + "
-              "4 Lei hair shapes; both files each); V_H3: %d/%d Lei suits' kM1 .cat differs from oracle_040's\n",
+  std::printf("%s (oracle058_all): %d/%d suits equal oracle_058 (23 T1-only + 6 Hitomi W + 7 Kokoro E1 + 7 neck + 6 chain + "
+              "2 head-fit + 7 Lei hair shapes; both files each); V_H3: %d/%d Lei suits' kM1 .cat differs from oracle_058's\n",
               group, eq, n, eq_v, n_v);
   const int c[4] = {eq, n, eq_v, n_v};
   for (int i = 0; i < 4; ++i) g_e1_counts[i] = c[i];
-  if (!Env("DOA4_SUITCONV_ONLY")) CK(n == 34 && eq == 34 && n_v == 4 && eq_v == 4);
+  if (!Env("DOA4_SUITCONV_ONLY")) CK(n == 58 && eq == 58 && n_v == 7 && eq_v == 7);
 }
 
 // The references after X040 Task 8 in one line (audit items 4, 5 of Task 6, item 6 of Tasks 7a and 7b, item 8 of Task 8):
-// oracle040_e1 (all 34 against oracle_040, and control V_H3) and w2_bone_sets. A group that did not run prints -1/-1 (it
+// oracle040_e1 (all 58 against oracle_058, and control V_H3) and w2_bone_sets. A group that did not run prints -1/-1 (it
 // was skipped: see its SKIPPED line).
 static void PrintX040References() {
-  std::printf("x040 references: %d/%d oracle_040, V_H3 %d/%d, w2_bone_sets %d/%d\n", g_e1_counts[0], g_e1_counts[1],
+  std::printf("x040 references: %d/%d oracle_058, V_H3 %d/%d, w2_bone_sets %d/%d\n", g_e1_counts[0], g_e1_counts[1],
               g_e1_counts[2], g_e1_counts[3], g_w2_counts[0], g_w2_counts[1]);
 }
 
@@ -3539,7 +3579,7 @@ static void TestEarWobbleSphereReal() {
     if (std::string(s.design) == "vks_cs_a") sr = &s;
   if (!sr || !OnlyAllows(*sr)) return;
   Group(group);
-  const auto s40 = LoadSums(o40, kOracle040Sums, 69);
+  const auto s40 = LoadSums(o40, kOracle040Sums, 117);
   InputSet* set = OpenSet(env);
   const GirlRecipe* girl = FindGirl(sr->girl);
   CKF(set && girl && !s40.empty(), "inputs");
@@ -3593,7 +3633,7 @@ static void TestEarWobbleSphereReal() {
 
 // X040 Task 3 (audit item 1): a T1 refusal fails the suit at stage "t1" with the refusal's reason, through the real
 // converter (the hook), not a fake. The synthetic suit cannot reach the end of m1 (it has no hand donor), so the suit is
-// real: a layout-A suit's recipe (vcr_on_n) given a layout-B suit's design string (vls_on_j), so FixFor hands T1 the
+// real: a layout-A suit's recipe (vcr_on_n) given a layout-B suit's design and colour (vls_on_j c1), so FixFor hands T1 the
 // wrong expectation, and the reverse. Each refusal's text is pinned; the unchanged recipe converts (the refusal is T1's).
 static void TestT1RefusalConvert() {
   const char* group = "t1_refusal_convert";
@@ -3605,10 +3645,11 @@ static void TestT1RefusalConvert() {
   const struct {
     const char* recipe;
     const char* design;
+    int colour;  // the design's own row: FixFor looks up both
     const char* what;
   } rows[] = {
-      {"vcr_on_n", "vls_on_j", "wrist twist: side 0x04: layout A, the fix table says B"},
-      {"vls_on_j", "vcr_on_n", "wrist twist: side 0x04: layout B, the fix table says A"},
+      {"vcr_on_n", "vls_on_j", 1, "wrist twist: side 0x04: layout A, the fix table says B"},
+      {"vls_on_j", "vcr_on_n", 0, "wrist twist: side 0x04: layout B, the fix table says A"},
   };
   int n = 0;
   for (const auto& r : rows) {
@@ -3622,6 +3663,7 @@ static void TestT1RefusalConvert() {
     const SuitInputs in = ReadSuitInputs(*set, *src, *girl);
     SuitRecipe wrong = *src;
     wrong.design = r.design;
+    wrong.colour = r.colour;
     ConvertFailure fo, fx;
     const auto ok = ConvertSuit(*src, *girl, in, Level::kX040, nullptr, nullptr, &fo);
     const auto x = ConvertSuit(wrong, *girl, in, Level::kX040, nullptr, nullptr, &fx);
@@ -3713,6 +3755,7 @@ static void TestE1GateByTable() {
   const SuitInputs in = ReadSuitInputs(*set, *src, *girl);
   SuitRecipe as = *src;
   as.design = "vht_cs_f";
+  as.colour = 0;  // FixFor looks up design and colour
   CKF(FixFor(as).wrist_w && !FixFor(as).holder_palette_ref && FixFor(*src).holder_palette_ref,
       "fixture: vht_cs_f's row has wrist_w and no E1, vco_sk_c's has E1");
   MemTrace to, ta;
