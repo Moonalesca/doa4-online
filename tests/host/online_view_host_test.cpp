@@ -200,6 +200,21 @@ static void TestInSession() {
   in.lobby.delay = 7;
   v = Describe(in);
   CHECK(Has(v.status_line, "3 frames") && Has(v.status_line, "42 ms") && !Has(v.status_line, "99"));
+  // Fix round 1: the status line's exact delay and ping texts (PingText / DelayText; the texts the removed F9 rows
+  // pinned): the frame count with its ms at 60 fps, "1 frame" singular, and the ping rounded to the nearest
+  const std::string head = "In an online session as the host - delay ";
+  in.ping_ms = 42.4f;
+  in.delay = 1;
+  CHECK_EQ(Describe(in).status_line, head + "1 frame (17 ms), ping 42 ms");  // status_delay_1
+  in.delay = 3;
+  CHECK_EQ(Describe(in).status_line, head + "3 frames (50 ms), ping 42 ms");  // status_delay_3
+  in.delay = 8;
+  CHECK_EQ(Describe(in).status_line, head + "8 frames (133 ms), ping 42 ms");  // status_delay_8
+  in.delay = 3;
+  in.ping_ms = 41.6f;
+  CHECK_EQ(Describe(in).status_line, head + "3 frames (50 ms), ping 42 ms");  // status_ping_41_6
+  in.ping_ms = 41.4f;
+  CHECK_EQ(Describe(in).status_line, head + "3 frames (50 ms), ping 41 ms");  // status_ping_41_4
 }
 
 // ---- the match box (match-box plan Task 2) ----
