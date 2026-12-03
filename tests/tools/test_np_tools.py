@@ -7267,7 +7267,7 @@ def test_rp_pair_f1_delay(root):
           f"{[auto_f, '--netplay_delay=3']}: exit {code} {args}\n{v}\n{out}")
 
 
-RP_CVAR_BAD ="is not NAME=VALUE (NAME doa4_ then lower-case letters, digits, _; VALUE letters, digits, _ . - only, no spaces)"
+RP_CVAR_BAD = "is not NAME=VALUE (NAME doa4_ then lower-case letters, digits, _; VALUE letters, digits, _ . - only, no spaces)"
 
 
 def test_rp_pair_ulp_cvar_args(root):
