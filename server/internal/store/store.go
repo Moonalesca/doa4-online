@@ -219,6 +219,27 @@ func (s *Store) MaxPlayers() int {
 	return s.maxPlayers
 }
 
+// Known reports whether pub already has a player: it reads the keys table
+// SignIn's lookup reads (ruling SL-T3a), so a key whose SignIn made no player
+// (store full, failed save) is not Known. A closed store answers false.
+func (s *Store) Known(pub [32]byte) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	_, ok := s.data.Keys[hex.EncodeToString(pub[:])]
+	return ok
+}
+
+// Players returns how many players the store holds. A closed store returns
+// the count it held (ruling SL-T3b: a gauge reads it while the server stops).
+func (s *Store) Players() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.data.Players)
+}
+
 // SetMaxPlayers sets the player limit (WIRE.md W4 "Players stored").
 func (s *Store) SetMaxPlayers(n int) {
 	s.mu.Lock()
