@@ -266,7 +266,7 @@ std::string NameSetText(NameSet result) {
     case NameSet::kSaved:
       return "Name saved.";
     case NameSet::kInvalid:
-      return "Use 1 to 15 letters A-Z and digits 0-9, no spaces.";
+      return "Use 1 to 15 letters, numbers and single spaces, starting with a letter.";
     case NameSet::kCannotSave:
       break;
   }
@@ -481,19 +481,15 @@ std::string PendingName() {
 }
 
 NameSet SetPendingName(std::string_view typed) {
-  std::string upper(typed);
-  for (char& c : upper) {
-    if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');  // (1) a-z only; nothing dropped
-  }
-  if (!ValidName(upper)) return NameSet::kInvalid;  // (2)
-  if (!Answers(Started())) return NameSet::kCannotSave;  // (3) no start, or a refused one: the file is never touched
+  if (!TypedName(typed)) return NameSet::kInvalid;  // (1) case kept, no SanitiseName: saved byte for byte or refused
+  if (!Answers(Started())) return NameSet::kCannotSave;  // (2) no start, or a refused one: the file is never touched
   Process& p = P();
   std::lock_guard<std::mutex> l(p.name_mu);
-  std::optional<Identity> id = ReadIdentity(p.identity_file, nullptr);  // (4) never creates a missing file
+  std::optional<Identity> id = ReadIdentity(p.identity_file, nullptr);  // (3) never creates a missing file
   if (!id) return NameSet::kCannotSave;
-  id->name = upper;  // (5) seed and number as the file holds them
+  id->name = std::string(typed);  // (4) seed and number as the file holds them
   if (!SaveIdentity(p.identity_file, *id)) return NameSet::kCannotSave;
-  p.pending_name = upper;
+  p.pending_name = std::string(typed);
   return NameSet::kSaved;
 }
 

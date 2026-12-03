@@ -167,12 +167,13 @@ class TimedText {
 // whose Save calls SetPendingName, and shows NameSetText of the result for kNoticeMs. A new gamertag is used from the
 // next start: Name(), the client's copy of the identity and every line that names the player keep the start's name.
 //
-// SetPendingName(typed), in this order: (1) a-z become A-Z and nothing else changes (no SanitiseName: a space stays and
-// is refused); (2) !ValidName -> kInvalid, nothing touched; (3) Started() empty or kRefusedToStart -> kCannotSave,
-// nothing touched (design :425: an unreadable identity file is never overwritten); (4) under a leaf mutex, the identity
-// file of this start is READ (rpo_identity.h ReadIdentity: a missing file is never created) -> kCannotSave when it does
-// not load; (5) the read identity with only its name changed is saved (SaveIdentity) -> false: kCannotSave, PendingName
-// unchanged; true: PendingName() becomes the saved name, kSaved. It reads and writes the disk on the calling thread.
+// SetPendingName(typed), in this order (server limits plan Task 10): (1) !TypedName(typed) -> kInvalid, nothing touched
+// (case kept, no upper-casing and no SanitiseName: a typed name is saved byte for byte or refused); (2) Started() empty
+// or kRefusedToStart -> kCannotSave, nothing touched (design :425: an unreadable identity file is never overwritten);
+// (3) under a leaf mutex, the identity file of this start is READ (rpo_identity.h ReadIdentity: a missing file is never
+// created) -> kCannotSave when it does not load; (4) the read identity with only its name changed to `typed` is saved
+// (SaveIdentity) -> false: kCannotSave, PendingName unchanged; true: PendingName() becomes the saved name, kSaved. It
+// reads and writes the disk on the calling thread.
 // PendingName(): "" before a start and after a refused one; the start's name until a kSaved; then the last saved name.
 // It never reads the file.
 enum class NameSet { kSaved, kInvalid, kCannotSave };
@@ -181,8 +182,8 @@ NameSet SetPendingName(std::string_view typed);
 // The field is drawn: an online or an offline start (a name the server refused makes an offline start whose fix is a
 // new name); not before a start, not after a refused one.
 bool NameFieldShown(std::optional<Start> started);
-// kSaved "Name saved.", kInvalid "Use 1 to 15 letters A-Z and digits 0-9, no spaces.", kCannotSave "The name could not be
-// saved: the identity file cannot be written."
+// kSaved "Name saved.", kInvalid "Use 1 to 15 letters, numbers and single spaces, starting with a letter.", kCannotSave
+// "The name could not be saved: the identity file cannot be written."
 std::string NameSetText(NameSet result);
 
 // Cuts `file` to its last `keep` bytes, from the first line start inside them (a file of `keep` bytes or fewer, or a

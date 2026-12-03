@@ -38,7 +38,7 @@ constexpr const char* kReleaseNotesLabel = "Read release notes";
 // Real online Task 17 (R171): the player name field's texts.
 constexpr const char* kNameLabel = "Gamertag";
 // Two lines, so neither becomes the tab's widest row (ruling T4-R9); both are measured in WidestRow.
-constexpr const char* kNameRule = "1-15 letters and numbers, no spaces.";
+constexpr const char* kNameRule = "1-15 letters, numbers and spaces, starting with a letter.";
 constexpr const char* kNameNextStart = "A new gamertag is used from the next start.";
 // One slider sets the Manual delay of both online modes (Task 5c), so their two ranges are one.
 static_assert(rpo::delay::kMinFrames == np::rules::kManualDelayMin && rpo::delay::kMaxFrames == np::rules::kManualDelayMax,
@@ -104,7 +104,7 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
     ImGui::TextUnformatted(kNameLabel);
     ImGui::SameLine();
     ImGui::SetNextItemWidth(display::MenuPx(kCodeFieldWidth, ImGui::GetFontSize()));
-    ImGui::InputText("##player_name", name_, sizeof name_, ImGuiInputTextFlags_CharsUppercase);
+    ImGui::InputText("##player_name", name_, sizeof name_, 0);
     ImGui::SameLine();
     if (ImGui::Button("Save##player_name")) {
       name_result_kind_ = rpo::live::SetPendingName(name_);
