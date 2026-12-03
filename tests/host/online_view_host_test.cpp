@@ -1,7 +1,9 @@
-// Host test for src/doa4_online_view (Task 14): what the Online tab shows and enables, the banner words, the F9 lines
+// Host test for src/doa4_online_view (Task 14): what the Online tab shows and enables, the banner words, the match box
 // and the four session locks. Built and run by run_online_view_test.bat. No files, no sockets.
 
+#include <cmath>
 #include <cstdio>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -59,17 +61,14 @@ static void TestOffline() {
   CHECK(!v.start_enabled);
   CHECK(v.delay_enabled);
   CHECK_EQ(v.status_line, "Not connected");
-  CHECK(v.stats_lines.empty());
   CHECK_EQ(v.diagnostics_line, "");
   CHECK_EQ(v.display_note, "");
   // an open lobby that is Offline looks the same
   View o = Describe(Open(State::kOffline, false));
-  CHECK(o.show_join && o.show_host && !o.show_disconnect && o.stats_lines.empty() && o.diagnostics_line.empty());
-  // Offline with show_stats on: still no stats lines, and no dropped counter even when the lobby counted some
+  CHECK(o.show_join && o.show_host && !o.show_disconnect && o.diagnostics_line.empty());
+  // Offline: no dropped counter even when the lobby counted some
   In s = Open(State::kOffline, false);
-  s.show_stats = true;
   s.lobby.dropped = 9;
-  CHECK(Describe(s).stats_lines.empty());
   CHECK_EQ(Describe(s).diagnostics_line, "");
 }
 
@@ -77,13 +76,11 @@ static void TestHosting() {
   In in = Open(State::kHosting, true);
   in.lobby.my_code = "AbCdEfG";
   in.lobby.code_note = "Public address found";
-  in.show_stats = true;
   const View v = Describe(in);
   CHECK(v.show_code && v.show_reach_out && v.show_disconnect);
   CHECK(!v.show_join && !v.show_host && !v.show_start && !v.show_leave);
   CHECK_EQ(v.code_note, "Public address found");
   CHECK_EQ(v.status_line, "Waiting for the other player to join");
-  CHECK(v.stats_lines.empty());  // not connected yet
   CHECK_EQ(v.diagnostics_line, "Dropped packets: 0");
   CHECK(v.delay_enabled);
   // a hosting lobby with no code yet (the STUN answer is pending) shows no code
@@ -183,7 +180,6 @@ static void TestInSession() {
   in.frame = 1200;
   in.delay = 3;
   in.ping_ms = 42.4f;
-  in.show_stats = true;
   in.lobby.dropped = 3;
   View v = Describe(in);
   CHECK(v.show_leave && !v.show_disconnect && !v.show_join && !v.show_host && !v.show_start);
@@ -204,47 +200,106 @@ static void TestInSession() {
   in.lobby.delay = 7;
   v = Describe(in);
   CHECK(Has(v.status_line, "3 frames") && Has(v.status_line, "42 ms") && !Has(v.status_line, "99"));
-  CHECK(v.stats_lines.size() == 2);
-  if (v.stats_lines.size() == 2) {
-    CHECK_EQ(v.stats_lines[0], "Ping 42 ms");
-    CHECK_EQ(v.stats_lines[1], "Delay 3 frames (50 ms)");
-  }
 }
 
-static void TestStats() {
-  In in = Open(State::kConnected, true);
-  in.show_stats = true;
-  in.lobby.ping_ms = 42;
-  in.lobby.delay = 2;
-  View v = Describe(in);
-  CHECK(v.stats_lines.size() == 2);
-  if (v.stats_lines.size() == 2) {
-    CHECK_EQ(v.stats_lines[0], "Ping 42 ms");
-    CHECK_EQ(v.stats_lines[1], "Delay 2 frames (33 ms)");
+// ---- the match box (match-box plan Task 2) ----
+
+static void TestSessionPing() {
+  std::printf("-- TestSessionPing\n");
+  CHECK(!SessionPing(0.0f).has_value());   // sp_zero_none: no measurement yet
+  CHECK(!SessionPing(-1.0f).has_value());  // sp_negative_none
+  CHECK(!SessionPing(std::nanf("")).has_value());  // sp_nan_none
+  CHECK(!SessionPing(std::numeric_limits<float>::infinity()).has_value());  // sp_inf_none
+  CHECK(SessionPing(0.3f) == std::optional<uint32_t>(0));    // sp_0_3_is_0: measured, rounds to 0
+  CHECK(SessionPing(0.5f) == std::optional<uint32_t>(1));    // sp_0_5_is_1: lround, halves away from zero
+  CHECK(SessionPing(42.4f) == std::optional<uint32_t>(42));  // sp_42_4_is_42
+  CHECK(SessionPing(41.6f) == std::optional<uint32_t>(42));  // sp_41_6_is_42
+}
+
+static MatchBoxIn Mb(bool session, bool room, uint8_t state, int delay, std::optional<uint32_t> ping) {
+  MatchBoxIn in;
+  in.on = true;
+  in.in_session = session;
+  in.room_match = room;
+  in.fight_state = state;
+  in.delay = delay;
+  in.ping_ms = ping;
+  return in;
+}
+
+static void TestDescribeMatchBox() {
+  std::printf("-- TestDescribeMatchBox\n");
+  const std::string full = "Ping 42 ms   Delay 4 frames";
+  MatchBox b = DescribeMatchBox(Mb(true, false, 2, 4, 42));
+  CHECK(b.overlay);                 // mb_session_overlay
+  CHECK_EQ(b.text, full);           // mb_session_text
+  b = DescribeMatchBox(Mb(false, true, 2, 4, 42));
+  CHECK(b.overlay);                 // mb_room_overlay
+  CHECK_EQ(b.text, full);           // mb_room_text
+  b = DescribeMatchBox(Mb(true, true, 2, 4, 42));  // both (cannot co-occur): the session wins, same numbers
+  CHECK(b.overlay);                 // mb_both_overlay
+  CHECK_EQ(b.text, full);           // mb_both_text
+  CHECK_EQ(DescribeMatchBox(Mb(true, false, 2, 4, std::nullopt)).text, "Delay 4 frames");  // mb_no_ping
+  CHECK_EQ(DescribeMatchBox(Mb(false, true, 2, 4, std::nullopt)).text, "Delay 4 frames");  // mb_room_no_ping
+  CHECK_EQ(DescribeMatchBox(Mb(true, false, 2, 4, 0)).text, "Ping 0 ms   Delay 4 frames");  // mb_ping_0
+  CHECK_EQ(DescribeMatchBox(Mb(true, false, 2, 1, 42)).text, "Ping 42 ms   Delay 1 frame");  // mb_delay_1
+  CHECK_EQ(DescribeMatchBox(Mb(true, false, 2, 11, 42)).text, "Ping 42 ms   Delay 11 frames");  // mb_delay_11
+  b = DescribeMatchBox(Mb(true, false, 3, 4, 42));
+  CHECK(b.overlay);                 // mb_state3_overlay
+  CHECK_EQ(b.text, full);           // mb_state3_text
+  for (const uint8_t s : {uint8_t(1), uint8_t(4), uint8_t(5)}) {
+    b = DescribeMatchBox(Mb(true, false, s, 4, 42));
+    if (!b.overlay || !b.text.empty()) std::printf("   state %d: overlay %d text [%s]\n", s, b.overlay, b.text.c_str());
+    CHECK(b.overlay);               // mb_state145_overlay
+    CHECK(b.text.empty());          // mb_state145_no_text
   }
-  in.lobby.delay = 1;
-  v = Describe(in);
-  CHECK(v.stats_lines.size() == 2);
-  if (v.stats_lines.size() == 2) CHECK_EQ(v.stats_lines[1], "Delay 1 frame (17 ms)");
-  in.lobby.delay = 8;
-  v = Describe(in);
-  CHECK(v.stats_lines.size() == 2);
-  if (v.stats_lines.size() == 2) CHECK_EQ(v.stats_lines[1], "Delay 8 frames (133 ms)");
-  // the box follows the F9 setting
-  in.show_stats = false;
-  CHECK(Describe(in).stats_lines.empty());
-  // rounding of the ping: 41.6 -> 42, 41.4 -> 41
-  in.show_stats = true;
-  in.lobby.ping_ms = 41.6f;
-  v = Describe(in);
-  CHECK(v.stats_lines.size() == 2);
-  if (!v.stats_lines.empty()) CHECK_EQ(v.stats_lines[0], "Ping 42 ms");
-  in.lobby.ping_ms = 41.4f;
-  v = Describe(in);
-  if (!v.stats_lines.empty()) CHECK_EQ(v.stats_lines[0], "Ping 41 ms");
-  // the free function: not connected -> nothing
-  CHECK(StatsLines(false, 42, 2).empty());
-  CHECK(StatsLines(true, 42, 2).size() == 2);
+  for (const uint8_t s : {uint8_t(0), uint8_t(6)}) {
+    b = DescribeMatchBox(Mb(true, false, s, 4, 42));
+    if (b.overlay || !b.text.empty()) std::printf("   state %d: overlay %d text [%s]\n", s, b.overlay, b.text.c_str());
+    CHECK(!b.overlay);              // mb_state06_no_overlay
+    CHECK(b.text.empty());          // mb_state06_no_text
+  }
+  MatchBoxIn off = Mb(true, false, 2, 4, 42);
+  off.on = false;
+  CHECK(DescribeMatchBox(off) == MatchBox{});  // mb_off_neither
+  CHECK(DescribeMatchBox(Mb(false, false, 2, 4, 42)) == MatchBox{});  // mb_no_match_neither
+  b = DescribeMatchBox(Mb(true, false, 2, 0, 42));
+  CHECK(b.overlay && b.text.empty());  // mb_delay0_overlay_no_text
+  b = DescribeMatchBox(Mb(true, false, 2, -1, 42));
+  CHECK(b.overlay && b.text.empty());  // mb_delay_neg1_overlay_no_text
+}
+
+static void TestMatchBoxDrawn() {
+  std::printf("-- TestMatchBoxDrawn\n");
+  const std::string t = "Ping 42 ms   Delay 4 frames";
+  CHECK_EQ(MatchBoxDrawn(t, false, false), t);   // drawn_plain
+  CHECK_EQ(MatchBoxDrawn(t, true, false), "");   // drawn_banner
+  CHECK_EQ(MatchBoxDrawn(t, false, true), "");   // drawn_timed
+  CHECK_EQ(MatchBoxDrawn(t, true, true), "");    // drawn_both
+}
+
+static void TestMatchBoxLogLine() {
+  std::printf("-- TestMatchBoxLogLine\n");
+  MatchBoxLog last;
+  const auto step = [&](const MatchBoxIn& in) { return MatchBoxLogLine(in, DescribeMatchBox(in), &last); };
+  CHECK_EQ(step(Mb(true, false, 1, 4, 42)), "");  // log_start_hidden: no line at start
+  CHECK_EQ(step(Mb(true, false, 2, 4, 42)), "[doa4][NET] match box: shown delay=4 ping=42");  // log_first_shown
+  CHECK_EQ(step(Mb(true, false, 2, 4, 43)), "");  // log_ping_value_not_a_change
+  CHECK_EQ(step(Mb(true, false, 2, 4, std::nullopt)), "[doa4][NET] match box: shown delay=4 ping=none");  // log_ping_lost
+  CHECK_EQ(step(Mb(true, false, 2, 4, 42)), "[doa4][NET] match box: shown delay=4 ping=42");  // log_ping_known_again
+  CHECK_EQ(step(Mb(true, false, 2, 5, 42)), "[doa4][NET] match box: shown delay=5 ping=42");  // log_delay_change
+  // a banner comes up: the box (not the drawn text) is what the log takes, so nothing changed
+  const MatchBoxIn up = Mb(true, false, 2, 5, 42);
+  const MatchBox box = DescribeMatchBox(up);
+  CHECK_EQ(MatchBoxDrawn(box.text, true, false), "");  // log_banner_precondition: the drawn text is gone
+  CHECK_EQ(MatchBoxLogLine(up, box, &last), "");       // log_banner_not_a_change
+  CHECK_EQ(step(Mb(true, false, 4, 5, 42)), "[doa4][NET] match box: hidden");  // log_hidden
+  CHECK_EQ(step(Mb(true, false, 1, 5, 42)), "");  // log_hidden_again
+  // A1: while hidden only the shown flag counts (a hidden box with another delay and a ping: no line), and the hidden
+  // state holds delay 0 and no ping
+  CHECK_EQ(step(Mb(true, false, 1, 4, 42)), "");  // log_hidden_delay_ignored
+  CHECK(!last.shown && last.delay == 0 && !last.has_ping);  // log_hidden_state_reset
+  CHECK_EQ(step(Mb(true, false, 2, 4, 42)), "[doa4][NET] match box: shown delay=4 ping=42");  // log_shown_again
 }
 
 static void TestDiagnostics() {
@@ -1438,7 +1493,10 @@ int main() {
   TestConnectedJoiner();
   TestStartingAndRestarting();
   TestInSession();
-  TestStats();
+  TestSessionPing();
+  TestDescribeMatchBox();
+  TestMatchBoxDrawn();
+  TestMatchBoxLogLine();
   TestDiagnostics();
   TestVersionLine();
   TestEventLine();

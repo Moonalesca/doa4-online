@@ -128,8 +128,10 @@
 #include "net/np_upnp.h"
 #include "retail/rp_hash.h"
 #include "retail/rp_switch.h"
+#include "retail/rpo_addr.h"
 #include "retail/rpo_costume_gate.h"
 #include "retail/rpo_live.h"
+#include "retail/rpo_match.h"
 
 REXCVAR_DECLARE(bool, log_noisy);
 
@@ -1688,7 +1690,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     REXLOG_INFO("[doa4][NET] lobby closed: a DOA ONLINE room started");
   }
 
-  // ---- the Online tab, the banner and the F9 box (Task 14) ----
+  // ---- the Online tab, the banner (Task 14) and the match box (match-box plan Task 2) ----
   // This process runs an online session: the one predicate behind the menu locks, their refusals and the tab.
   bool InOnlineSession() const { return session_.has_value() && !launch_refused_; }
   // The menu's locks and their refusals: in a session, or the lobby is starting one (online_view::SessionLocks).
@@ -1716,7 +1718,6 @@ class DeadOrAlive4App : public rex::ReXApp {
       REXLOG_INFO("[doa4][NET] build id hashed for the Online tab/lobby (computation {})", ++net_build_hashes_);
     }
     in.build = net_build_id_;
-    in.show_stats = rex::cvar::Query<bool>("netplay_show_stats");
     in.update_busy = doa4::updater::Busy();  // fix round I-1: Join, Host and the button follow the updater
     in.restart_pending = doa4::updater::RestartPending();
     in.suits_import_busy = menu_suits_flow_ && menu_suits_flow_->busy();  // the Esc import runs (UI thread)
@@ -1763,18 +1764,20 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
     doa4::NetOverlay::Content c;
     c.banner = ov::BannerText(in.in_session && doa4::np::BannerWaiting(), ending, reason);
-    c.stats = ov::Describe(in).stats_lines;
+    // the match box as RefreshMatchBox last decided it, not drawn while a banner or a timed text is up (DV7)
+    c.match_box = ov::MatchBoxDrawn(match_box_.text, !c.banner.empty(), net_overlay_ && net_overlay_->TimedUp());
     if (rex::cvar::Query<bool>("doa4_show_fps")) c.fps = fps_meter_.Text();
     if (update_notice_shown_) c.notice = doa4::update_notice::DisplayText(update_notice_tag_);
     return c;
   }
 
-  // The overlay exists only while the banner is up or the F9 box can show (it is on and there is a lobby or a session)
-  // or the FPS line is on: while any ImGui dialog exists the presenter paints from the UI thread. UI thread only.
+  // The overlay exists only while the banner is up, the match box wants it (match_box_.overlay: the setting is on and this
+  // copy fights an online match, RefreshMatchBox), the FPS line is on, the update notice or a timed text is up: while
+  // any ImGui dialog exists the presenter paints from the UI thread. UI thread only.
   void UpdateNetOverlay() {
     if (net_closing_.load(std::memory_order_acquire) || !drawer_) return;
     const doa4::online_view::In in = OnlineViewIn(false);
-    bool want = (in.show_stats && (in.in_session || in.lobby_open)) || rex::cvar::Query<bool>("doa4_show_fps") ||
+    bool want = match_box_.overlay || rex::cvar::Query<bool>("doa4_show_fps") ||
                 update_notice_shown_ ||  // Task 15: the start-up update notice on the title
                 (net_overlay_ && net_overlay_->TimedUp());  // real online Task 12: a timed text is up
     if (!want && in.in_session) {
@@ -1795,22 +1798,58 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
   }
 
-  // The F9 box's lines, logged once per change as "[doa4][NET] stats: Ping 17 ms | Delay 2 frames (33 ms)" (the test
-  // hook behind the harness's check that the in-session ping is real; UI thread).
-  void LogNetStatsLine() {
-    const doa4::online_view::View v = doa4::online_view::Describe(OnlineViewIn(false));
-    std::string line;
-    for (const std::string& s : v.stats_lines) line += (line.empty() ? "" : " | ") + s;
-    if (line == net_logged_stats_) return;
-    net_logged_stats_ = line;
-    if (!line.empty()) REXLOG_INFO("[doa4][NET] stats: {}", line);
+  // The match box (match-box plan Task 2), its one owner: builds online_view::MatchBoxIn, stores match_box_ and the log
+  // state, logs a change ("[doa4][NET] match box: ..."; a minimized window never paints, so the line is the evidence)
+  // and returns whether match_box_ changed. The caller then calls UpdateNetOverlay when it did. UI thread only; the
+  // callers are UiTick (10 a second), F9 (ToggleNetStats) and the Online tab's checkbox (host.online.shown_changed).
+  // The box (rpo::match::PublishedBox) and np::LastFightState() are as of the last frame step: while the game steps no
+  // frame (a load, a hold, the Esc menu if the game pauses there) they keep the last values; CurrentSid() != 0 covers
+  // leaving the room meanwhile; the look (Task 3) checks Esc menu open and loads.
+  bool RefreshMatchBox() {
+    namespace ov = doa4::online_view;
+    namespace rm = doa4::rpo::match;
+    ov::MatchBoxIn in;
+    in.on = rex::cvar::Query<bool>("netplay_match_box");
+    in.in_session = InOnlineSession();
+    in.fight_state = doa4::np::LastFightState();
+    if (in.in_session) {  // a lobby-code session (it wins: it cannot co-occur with a room match)
+      const doa4::np::NetTiming t = doa4::np::LastTiming();
+      in.delay = t.delay;
+      in.ping_ms = ov::SessionPing(t.ping_ms);
+    } else if (const std::optional<rm::BoxMatch> box = rm::PublishedBox();
+               box && doa4::rpo::live::CurrentSid() != 0) {  // a DOA ONLINE room match this copy fights in
+      in.room_match = true;
+      in.delay = int(box->delay);
+      // The ping: the largest over the other fighters (BoxPing), each found by its number in the room's ping list.
+      // RoomPings() takes the rooms', the seam's and the carrier's mutexes in turn: called once per refresh (a local copy
+      // the lookup reads), and only when the box can show its text.
+      if (in.on && (in.fight_state == 2 || in.fight_state == 3)) {
+        const std::vector<doa4::rpo::live::RoomPing> pings = doa4::rpo::live::RoomPings();
+        in.ping_ms = rm::BoxPing(*box, [&pings](uint64_t id) -> std::optional<uint32_t> {
+          const std::optional<uint32_t> number = doa4::rpo::NumberOfXuid(id);
+          if (!number) return std::nullopt;
+          for (const doa4::rpo::live::RoomPing& p : pings) {
+            if (p.number == *number) return p.ms;
+          }
+          return std::nullopt;
+        });
+      }
+    }
+    const ov::MatchBox box = ov::DescribeMatchBox(in);
+    const std::string line = ov::MatchBoxLogLine(in, box, &match_box_log_);
+    if (!line.empty()) REXLOG_INFO("{}", line);
+    if (box == match_box_) return false;
+    match_box_ = box;
+    return true;
   }
 
-  // F9: the ping and input-delay box (in memory only; the Online tab checkbox saves the setting).
+  // F9: the match box on or off (in memory only; the Online tab checkbox saves the setting). The box goes or comes at
+  // once (the refresh, then the overlay).
   void ToggleNetStats() {
-    const bool now = !rex::cvar::Query<bool>("netplay_show_stats");
-    rex::cvar::SetFlagByName("netplay_show_stats", now ? "true" : "false");
-    REXLOG_INFO("[doa4][NET] F9: ping and delay box {}", now ? "on" : "off");
+    const bool now = !rex::cvar::Query<bool>("netplay_match_box");
+    rex::cvar::SetFlagByName("netplay_match_box", now ? "true" : "false");
+    REXLOG_INFO("[doa4][NET] F9: match box {}", now ? "on" : "off");
+    RefreshMatchBox();
     UpdateNetOverlay();
   }
 
@@ -1840,6 +1879,8 @@ class DeadOrAlive4App : public rex::ReXApp {
     SaveLanguageChoice();
     PollUpdateNotice();  // Task 15: arrived answers, the title watch (a timer: a minimized window never paints)
     PollOnlineNotice();  // real online Task 12: an offline start's text after the game's sign-in screen
+    // match-box Task 2 (MB-T2d): before PaintOverlayDuringHold, so the hold watch sees the new content on this tick
+    if (RefreshMatchBox()) UpdateNetOverlay();
     if (rex::cvar::Query<bool>("doa4_show_fps")) {
       const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
       fps_meter_.Sample(GpuSwaps(), now);
@@ -1884,7 +1925,7 @@ class DeadOrAlive4App : public rex::ReXApp {
   }
 
   // Issue #4: the overlay is display-only (doa4_net_overlay.h), so the guest output's frames repaint it. During a hold
-  // (no guest frame: "Waiting for the other player...") nothing would paint a new banner or F9 line, so a paint is
+  // (no guest frame: "Waiting for the other player...") nothing would paint a new banner or match box text, so a paint is
   // requested while the overlay still has content it has not shown AND no guest frame came since the previous tick
   // (overlay_paint::HoldWatch): while the game runs, even slowly, its frames draw the change, and a request there would
   // only add a present that repeats the last frame. A minimized window never paints; the request is a no-op there.
@@ -2190,7 +2231,6 @@ class DeadOrAlive4App : public rex::ReXApp {
         while (!menu_tick_stop_.load(std::memory_order_acquire)) {
           app_context().CallInUIThreadDeferred([this] {
             if (menu_) menu_->PollNetState();
-            LogNetStatsLine();
           });
           // 250 ms in 25 ms slices: OnShutdown joins this thread first and must not wait a whole period (M5)
           for (int i = 0; i < 10 && !menu_tick_stop_.load(std::memory_order_acquire); ++i) {
@@ -2199,7 +2239,7 @@ class DeadOrAlive4App : public rex::ReXApp {
         }
       });
     }
-    UpdateNetOverlay();  // a session process whose netplay_show_stats is on shows the box from the start
+    UpdateNetOverlay();  // the FPS line (doa4_show_fps on) from the start; the match box follows from the first UiTick
     doa4::discord::Start();  // the Discord status (doa4_discord.h), when doa4_discord_status is on
     ui_tick_ = std::thread([this] {
       using namespace std::chrono_literals;
@@ -2817,7 +2857,10 @@ class DeadOrAlive4App : public rex::ReXApp {
     host.online.set_delay = [this](bool automatic, int frames) {
       if (lobby_) lobby_->SetDelay(automatic, frames);
     };
-    host.online.shown_changed = [this] { UpdateNetOverlay(); };
+    host.online.shown_changed = [this] {
+      RefreshMatchBox();
+      UpdateNetOverlay();
+    };
     // Check for Updates: a press while a self-built game has been offered a release is the confirming second press
     host.online.check_updates = [this] { doa4::updater::Start(UpdateRequest(doa4::updater::OfferPending())); };
     host.game_files = game_files_;
@@ -3072,11 +3115,13 @@ class DeadOrAlive4App : public rex::ReXApp {
   std::filesystem::path user_data_;  // the resolved save folder (WithUserData)
   bool game_files_from_command_line_ = false;
   std::unique_ptr<doa4::DiagOverlayDialog> diag_overlay_;
-  std::unique_ptr<doa4::NetOverlay> net_overlay_;  // the banner / F9 box; exists only while one is shown
+  std::unique_ptr<doa4::NetOverlay> net_overlay_;  // the banner / match box / FPS line; exists only while one is shown
   doa4::overlay_paint::HoldWatch overlay_hold_;      // PaintOverlayDuringHold's hold detector (UI thread)
   std::atomic<bool> net_closing_{false};           // set at shutdown: no new overlay
   std::string net_logged_banner_;                  // the last banner text logged (UI thread)
-  std::string net_logged_stats_;                   // the last "stats:" line logged (UI thread)
+  // The match box (match-box plan Task 2): what RefreshMatchBox decided last and its log state. UI thread only.
+  doa4::online_view::MatchBox match_box_;
+  doa4::online_view::MatchBoxLog match_box_log_;
   uint32_t net_build_hashes_ = 0;                  // how many times the build id was hashed (UI thread)
   std::thread menu_tick_;                          // DOA4_MENU_OPEN=1 only: polls the menu's net state
   std::atomic<bool> menu_tick_stop_{false};

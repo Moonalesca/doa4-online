@@ -114,6 +114,18 @@ struct NoticeLayout {
 // physical pixels * 96 / DPI, so a 720-pixel window at 150 % is 480 high).
 NoticeLayout NoticeLayoutFor(float display_h, float font_px, float pad_x, float pad_y);
 
+// The match box (match-box plan Task 2; NetOverlay): the ping and input delay of an online match, centred above the
+// game's "VERSUS", at the top of the game's picture. Sizes are fractions of the picture's height, so the box keeps its
+// place and size on the picture at every window size.
+struct MatchBoxLayout { float center_x = 0, center_y = 0, font_scale = 0; };
+inline constexpr float kMatchBoxCenter = 0.05f;    // of the picture's height (36 of 720)
+inline constexpr float kMatchBoxText = 16.f / 720;  // the text's height, of the picture's height
+// The picture is 16:9 fitted and centred in the display (letterbox) or the whole display (not). Never below scale 1.
+// display_w/display_h: ImGui's display size; font_px: the font's size before any window font scale; letterbox: the
+// SDK's present_letterbox cvar. center_x/center_y: the box's centre (ImGui display units); font_scale = the picture's
+// height * kMatchBoxText / font_px, at least 1.
+MatchBoxLayout MatchBoxLayoutFor(float display_w, float display_h, float font_px, bool letterbox);
+
 // The Esc menu's width (Task 12 fix round 2: it opened at 560 and cut off its longest lines). The menu measures every row
 // it draws without wrapping, in every tab (a text with ImGui::CalcTextSize, a radio button or checkbox with ToggleWidth, a
 // row of widgets on one line with RowWidth); the window opens that wide and cannot be made narrower (a size constraint).

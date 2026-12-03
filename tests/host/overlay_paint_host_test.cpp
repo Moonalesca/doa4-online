@@ -75,7 +75,7 @@ static void TestEveryField() {
   Content base;
   base.banner = "b";
   base.fps = "FPS 60";
-  base.stats = {"Ping 17 ms", "Delay 2 frames (33 ms)"};
+  base.match_box = "Ping 17 ms   Delay 2 frames";
   base.notice = "Update available: 0.3.2";
   Gate g;
   for (int i = 0; i < kSettleDraws; ++i) g.Drew(base);
@@ -87,10 +87,10 @@ static void TestEveryField() {
   c.fps = "FPS 59";
   CHECK(g.NeedsPaint(c));
   c = base;
-  c.stats[1] = "Delay 3 frames (50 ms)";
+  c.match_box = "Ping 17 ms   Delay 3 frames";  // paint_match_box_changed
   CHECK(g.NeedsPaint(c));
   c = base;
-  c.stats.push_back("x");
+  c.match_box = "";  // paint_match_box_gone (a banner came up: MatchBoxDrawn gives "")
   CHECK(g.NeedsPaint(c));
   c = base;
   c.notice = "";

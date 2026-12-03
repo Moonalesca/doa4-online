@@ -1,4 +1,5 @@
-// What the Online tab, the waiting/ended banner and the F9 box show and enable (netplay phase 1, Task 14). Pure: no
+// What the Online tab, the waiting/ended banner and the match box show and enable (netplay phase 1, Task 14; the match
+// box: match-box plan Task 2, in the place of the F9 box). Pure: no
 // ImGui, no SDK, no Windows; the ImGui code (doa4_online_tab, doa4_net_overlay, doa4_menu) only draws what Describe
 // and the helpers below decide, so the decisions are host-tested (tests/host/online_view_host_test.cpp).
 #pragma once
@@ -30,7 +31,6 @@ struct In {
   float ping_ms = 0, frames_ahead = 0;
   std::string release;      // DOA4_RELEASE_TAG
   uint64_t build = 0;       // np::BuildIdValue() (0 = unreadable)
-  bool show_stats = false;  // netplay_show_stats (the F9 box)
   bool update_busy = false;      // updater::Busy(): a check runs
   bool restart_pending = false;  // updater::RestartPending(): this process swapped a release in
   bool suits_import_busy = false;       // the Esc menu's swimsuit import runs
@@ -72,7 +72,6 @@ struct View {
   // only for the host, lobby Connected, outside a session, once ping_samples > 0; else empty.
   std::string delay_pick_line;
   std::string code_note, hint, version_line;           // version_line: "<tag> (build <16 hex>)" or "<tag>, self-built ..."
-  std::vector<std::string> stats_lines;                // F9 box; empty when not connected or show_stats is off
   std::string diagnostics_line;                        // "Dropped packets: N" (spec 7); empty when Offline
   std::string display_note;                            // "The host's display settings are used during the session" or empty
   std::string session_note;                            // "Settings changed during a session are restored when it ends." in a session
@@ -214,8 +213,35 @@ Ending PeerLeftEnding(int reason, int32_t frame, bool refused);
 // kPeer... texts.
 std::string BannerText(bool waiting, Ending ending, std::string_view reason = {});
 
-// The F9 box lines for a connection (empty when `connected` is false): "Ping 42 ms", "Delay 2 frames (33 ms)".
-std::vector<std::string> StatsLines(bool connected, float ping_ms, int delay_frames);
+// ---- the match box (match-box plan Task 2): the ping and input delay of an online match, at the top of the picture ----
+// A lobby-code session's ping for the box: none when ping_ms <= 0 or not finite (no measurement yet); else rounded to the
+// nearest with std::lround, halves away from zero (0.3 -> 0, 0.5 -> 1, 42.4 -> 42, 41.6 -> 42; PingText rounds alike).
+std::optional<uint32_t> SessionPing(float ping_ms);
+struct MatchBoxIn {
+  bool on = false;                  // netplay_match_box
+  bool in_session = false;          // a lobby-code session (InOnlineSession); wins over room_match (they cannot co-occur)
+  bool room_match = false;          // PublishedBox() has a value and CurrentSid() != 0
+  uint8_t fight_state = 0;          // np::LastFightState
+  int delay = 0;                    // session: LastTiming().delay; room: BoxMatch::delay
+  std::optional<uint32_t> ping_ms;  // session: SessionPing(LastTiming().ping_ms); room: BoxPing
+};
+struct MatchBox {
+  bool overlay = false;  // the overlay must exist
+  std::string text;      // "" = nothing to draw
+  bool operator==(const MatchBox&) const = default;
+};
+// overlay = on && (in_session || room_match) && fight_state 1..5. text only when overlay, fight_state 2 or 3 and
+// delay >= 1: "Ping N ms   Delay M frames" (three spaces; "1 frame") or "Delay M frames" without a ping.
+MatchBox DescribeMatchBox(const MatchBoxIn& in);
+// What is drawn now: `text`, or "" while a banner or a timed text is up (DV7).
+std::string MatchBoxDrawn(const std::string& text, bool banner_up, bool timed_up);
+// The log line for a change of (text shown, delay, ping known), "" when none of the three changed. `last` is updated.
+// "[doa4][NET] match box: shown delay=4 ping=42" ("ping=none"), "[doa4][NET] match box: hidden". A banner is not a change.
+// delay and has_ping are compared only while the box's text is shown; while hidden only the shown flag is compared, and
+// a hidden call stores delay 0 and has_ping false in `last` (amendment A1). A change of the ping's value alone
+// (42 -> 43) is not a change. The first call with the box hidden gives "" (no line at start).
+struct MatchBoxLog { bool shown = false, has_ping = false; int delay = 0; };
+std::string MatchBoxLogLine(const MatchBoxIn& in, const MatchBox& box, MatchBoxLog* last);
 // "Last line the tab logs once per change": "[doa4][NET] tab: <state> start=<0|1> leave=<0|1> join_host=<0|1>", then,
 // when the view has a Router line, " router=<rules::RouterName of the lobby's router>" (a word, never an address), and,
 // when the Host/Join note is not empty, " note=<join_host_note>".

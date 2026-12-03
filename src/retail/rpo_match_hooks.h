@@ -11,7 +11,8 @@ namespace doa4::rpo::match {
 // board holds' step, with no lock of the stand-in held. Passes the cvar rpo_match_repeats to the carrier; in a room,
 // waits up to rpo_match_wait_ms for the other fighter's input of the next lockstep tick, repeats the lead's end notice
 // while a match end waits for its end acks (Task 8b), and writes the role, give-up, match-end and meter lines to
-// game.log. OnFrameTop itself only reads guest memory.
+// game.log. OnFrameTop itself only reads guest memory. It also publishes the match box (rpo_match.h PublishBox: the
+// match this copy fights in, or none) every frame, which the app's UI thread copies (match-box plan Task 2).
 void OnFrameTop(uint8_t* base, uint32_t now_ms);
 
 }  // namespace doa4::rpo::match

@@ -2693,14 +2693,14 @@ def test_pair_ok(root):
 def test_pair_options(root):
     # --delay and --seed reach the host only, --sim both, --env-*/--arg-* their own copy, --cache both
     code, out, runs = np_pair(root, "opt", "--delay", "3", "--seed", "77", "--sim", "40,5,2", "--env-host", "FAKE_X=h",
-                              "--env-joiner", "FAKE_X=j", "--arg-host=--netplay_show_stats=true", "--cache", os.path.join(root, "cache"))
+                              "--env-joiner", "FAKE_X=j", "--arg-host=--netplay_match_box=true", "--cache", os.path.join(root, "cache"))
     check(code == 0, f"np_pair options: exit {code}\n{out}")
     host = open(os.path.join(runs, "opt_host", "command.txt")).read()
     joiner = open(os.path.join(runs, "opt_joiner", "command.txt")).read()
     check("DOA4_NP_DELAY=3" in host and "DOA4_NP_SEED=77" in host, f"np_pair options: the host has delay and seed\n{host}")
     check("DOA4_NP_DELAY" not in joiner and "DOA4_NP_SEED" not in joiner, f"np_pair options: the joiner has neither\n{joiner}")
     check("DOA4_NP_SIM=40,5,2" in host and "DOA4_NP_SIM=40,5,2" in joiner, "np_pair options: --sim on both sides")
-    check("--netplay_show_stats=true" in host and "--netplay_show_stats=true" not in joiner, "np_pair options: --arg-host only on the host")
+    check("--netplay_match_box=true" in host and "--netplay_match_box=true" not in joiner, "np_pair options: --arg-host only on the host")
     check("--cache_path=" in host and "--cache_path=" in joiner, "np_pair options: --cache on both")
 
 

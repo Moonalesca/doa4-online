@@ -1,4 +1,4 @@
-// The overlay's paint gate (F7 FPS line / F9 box / online banner / update notice; doa4_net_overlay.h). The overlay is a
+// The overlay's paint gate (F7 FPS line / match box / online banner / update notice; doa4_net_overlay.h). The overlay is a
 // display-only ImGui dialog (WantsContinuousPaint false): the guest output's frames repaint it, so the host presents once
 // per guest frame. While no guest frame arrives (a session hold: "Waiting for the other player...", a stalled game) the
 // app's UI tick asks the gate whether the overlay still needs a paint and requests one. A paint is needed while the
@@ -15,8 +15,8 @@ namespace doa4::overlay_paint {
 
 struct Content {
   std::string banner;              // "" = none
-  std::string fps;                 // the F7 line, drawn larger at the top of the box; "" = none
-  std::vector<std::string> stats;  // the F9 box lines; no line and no fps = no box
+  std::string fps;                 // the F7 line, alone in the top right corner box; "" = none
+  std::string match_box;           // the match box's text (match-box plan Task 2); "" = not drawn
   std::string notice;              // the start-up "Update available: <a.b.c>" (Task 15), under PRESS START; "" = none
   bool operator==(const Content&) const = default;
 };

@@ -1,8 +1,9 @@
-// The online banner and the F9 box. See doa4_net_overlay.h.
+// The online banner, the match box, the F7 FPS line and the update notice. See doa4_net_overlay.h.
 
 #include "doa4_net_overlay.h"
 
 #include <imgui.h>
+#include <rex/cvar.h>
 #include <rex/logging.h>
 
 #include <chrono>
@@ -16,7 +17,8 @@ namespace doa4 {
 NetOverlay::NetOverlay(rex::ui::ImGuiDrawer* drawer, std::function<Content()> poll)
     : rex::ui::ImGuiDialog(drawer), poll_(std::move(poll)) {}
 
-// "A touch larger" than the F9 lines (user request): the FPS count alone, not the whole box.
+// "A touch larger" than the overlay's plain text (user request, when it shared a box with the old F9 lines): the FPS
+// count, alone in its top right corner box.
 static constexpr float kFpsFontScale = 1.35f;
 
 static uint64_t NowMs() {
@@ -88,16 +90,28 @@ void NetOverlay::OnDraw(ImGuiIO& io) {
     ImGui::End();
     ImGui::PopStyleVar();
   }
-  if (!content.fps.empty() || !content.stats.empty()) {
+  if (!content.match_box.empty()) {
+    // The match box (match-box plan Task 2): centred above the game's "VERSUS", at 5 % of the game's picture height,
+    // its text 16/720 of that height (the arithmetic, host-tested: display::MatchBoxLayoutFor). The picture follows the
+    // SDK's present_letterbox (16:9 fitted in the display, or the whole display).
+    const display::MatchBoxLayout layout = display::MatchBoxLayoutFor(
+        io.DisplaySize.x, io.DisplaySize.y, ImGui::GetFontSize(), rex::cvar::Query<bool>("present_letterbox"));
+    ImGui::SetNextWindowPos(ImVec2(layout.center_x, layout.center_y), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowBgAlpha(0.6f);
+    if (ImGui::Begin("##doa4_match_box", nullptr, flags)) {
+      ImGui::SetWindowFontScale(layout.font_scale);
+      ImGui::TextUnformatted(content.match_box.c_str());
+      ImGui::SetWindowFontScale(1.0f);
+    }
+    ImGui::End();
+  }
+  if (!content.fps.empty()) {
     ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 16.0f, 16.0f), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
     ImGui::SetNextWindowBgAlpha(0.6f);
     if (ImGui::Begin("##doa4_net_stats", nullptr, flags)) {
-      if (!content.fps.empty()) {
-        ImGui::SetWindowFontScale(kFpsFontScale);
-        ImGui::TextUnformatted(content.fps.c_str());
-        ImGui::SetWindowFontScale(1.0f);
-      }
-      for (const std::string& line : content.stats) ImGui::TextUnformatted(line.c_str());
+      ImGui::SetWindowFontScale(kFpsFontScale);
+      ImGui::TextUnformatted(content.fps.c_str());
+      ImGui::SetWindowFontScale(1.0f);
     }
     ImGui::End();
   }

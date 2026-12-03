@@ -29,7 +29,9 @@
 // frame step, in the same loop body, so the game's normal read is on that thread too. Both hooks read g_in_room, which
 // OnFrameTop stores every frame before the scheduler of the same pass runs (the frame loop calls sub_824F4498, whose
 // hook runs rp_live.cpp OnFrame, then sub_824F4878, which calls sub_824F31E8), so the first step after a join is
-// counted; only a step in the pass in which the join itself happens is not: accepted.
+// counted; only a step in the pass in which the join itself happens is not: accepted. OnFrameTop also stores the
+// published match box (match-box plan Task 1) through PublishBox: a value under its own mutex (rpo_match.cpp, held for
+// the copy only) that any thread copies (the app's UI thread, PublishedBox, match-box plan Task 2).
 //
 // Logs (MW-14): "[doa4][RPO] " lines through REXLOG_INFO into game.log only (never rpo.log): the role line once per
 // match id when state first reads 3, the give-up line, and the meter line once a second while state 3 was read. The
