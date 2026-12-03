@@ -182,7 +182,7 @@ uint32_t RestoreAfter(uint32_t saved, uint32_t written, uint32_t now);
 // Menu texts (the Esc menu's Online tab). kNoteWatch: the delay rule for a match the room host watches (DV7).
 inline constexpr const char* kNoteWatch =
     "In Retail DOA Online rooms of 3 or more players, a match the host watches is set to Auto unless both fighters "
-    "have set a lower Manual delay.";
+    "in a 1v1 singles match, or all fighters in a tag match of 2+ players, have set a lower Manual delay.";
 // "Last match: delay N frames" ("frame" for 1).
 std::string LastMatchText(uint32_t frames);
 
