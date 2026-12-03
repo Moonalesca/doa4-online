@@ -81,6 +81,13 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
   ImGui::SeparatorText("Online play");
   // release plan Task 3 (DV3): DOA ONLINE's line on its own line, above the lobby-code mode's status line
   if (!view.rpo_line.empty()) ImGui::TextWrapped("%s", view.rpo_line.c_str());
+  // server limits Task 12 (design 5.4b): an offline start whose client got a room-now WELCOME: the Esc menu's restart
+  // (MenuDialog::Restart, with its refusals during a session or a DOA2U import), and its unsaved-unlocks warning unless
+  // the update row below already draws it
+  if (rpo::live::RestartOffer() && restart) {
+    if (ImGui::Button(rpo::live::kRestartNowLabel)) restart();
+    if (restart_warning && !view.show_restart) ImGui::TextColored(kErrorColor, "%s", restart_warning);
+  }
   ImGui::TextWrapped("%s", view.status_line.c_str());
   // router advice: the host's Router line, wrapped (TextColored does not wrap), in the note colour when it asks for a change
   if (!view.router_line.empty()) {
@@ -352,6 +359,8 @@ float OnlineTab::WidestRow(const online_view::In& in, const online_view::View& v
     // F1 (plan Task 3): the LastMatchText line at its widest form (Auto can produce 10); the wrapped notes are not added
     w.push_back(text(rpo::delay::LastMatchText(10)));
   }
+  // server limits Task 12: the "Restart now" button while Draw draws it (kRoomNowText is the wrapped rpo_line)
+  if (rpo::live::RestartOffer()) w.push_back(button(rpo::live::kRestartNowLabel));
   return *std::max_element(w.begin(), w.end());
 }
 
