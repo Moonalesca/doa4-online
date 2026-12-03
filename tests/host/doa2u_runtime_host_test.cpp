@@ -5139,6 +5139,104 @@ void CasePortraitZeroRow() {
   if (g_failures) DumpLog();
 }
 
+// Review N-3 cases (Task 5; all builds, no env): (b)'s panels (0: camera 1, player 0 with "neckA"; 1: camera 2, no owner)
+// with the compiled r for character 8 (non-zero, checked first). G and G2 are game values no fixture word holds.
+constexpr float kGameEyeY = 7.25f, kGameEyeX = -3.5f;
+Bytes PortraitN3Setup(const Scratch& s) {
+  NeckSetupA(s);
+  FillCameras();
+  BoxPanel(0, 1, true);
+  BoxPanel(1, 2, true);
+  BoxGate(1);
+  SetFrame(100);
+  return Cameras();
+}
+// (portrait_late_rewritten) A throw out of the body leaves camera 1 lowered (under this runner's /EHsc the wrapper's
+// scope guard is skipped; checked as a precondition: if it ran, the case says so and stops, as it would be vacuous).
+// Before the next box draw the "game" writes two words of camera 1: eye y (+172), which the lowering moved, to G
+// (neither its original nor its lowered value), and eye x (+168), which the lowering left as it was, to G2 (not its
+// original). The next BEFORE's late put-back restores only the words that still hold the value lowering wrote: both
+// rewritten words keep the game's values, every other word goes back. That BEFORE then saves the records as its
+// baseline (base2 = before with the two words rewritten) and lowers again: inside the body Lowered(base2, 1, r). The
+// body does not reach the loop end, so AFTER puts base2 back. late_restore 2 (the late path counts once though it left
+// two words, and AFTER once); raised 600 (2 box frames + 598 plain ones).
+void CasePortraitLateRewritten() {
+  const float r = portrait::RaiseFor(portrait::kRows, kRowA.character, -1);
+  CHECK(r != 0.0f);
+  Scratch s("portrait_late_rewritten");
+  const Bytes before = PortraitN3Setup(s), lowered = Lowered(before, 1, r);
+  const size_t at = kCameraStride;  // camera 1 within Cameras()
+  CHECK(kGameEyeY != BeF(before, at + 172) && kGameEyeY != BeF(lowered, at + 172));
+  CHECK(BeF(lowered, at + 168) == BeF(before, at + 168) && kGameEyeX != BeF(before, at + 168));
+  NeckApply();
+  g_box = {};
+  g_box.raise = true;
+  bool threw = false;
+  try {
+    BoxDraw();
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  CHECK(threw);
+  const bool left_moved = Cameras() != before;
+  CHECK(left_moved);
+  if (!left_moved) {
+    std::printf("  vacuous here: the scope guard ran after the throw, so the late put-back never runs\n");
+    return;
+  }
+  CHECK(Cameras() == lowered);
+  NeckRestore();
+  PutF(CamAt(1) + 172, kGameEyeY);  // the game, between the frames
+  PutF(CamAt(1) + 168, kGameEyeX);
+  Bytes base2 = before;
+  PutBeF(base2, at + 172, kGameEyeY);
+  PutBeF(base2, at + 168, kGameEyeX);
+  NeckApply();
+  g_box = {};
+  BoxDraw();
+  CHECK(AllInside(Lowered(base2, 1, r)));
+  CHECK(Cameras() == base2);
+  CHECK(g_box.recopy.empty());
+  NeckRestore();
+  PortraitFrames(598, false);
+  CheckPortraitProgress({.raised = 600, .late_restore = 2});
+  if (g_failures) DumpLog();
+}
+// (portrait_rewritten_in_body) Pins the put-backs N-3 leaves unconditional. The "game" rewrites camera 1's eye y (+172,
+// moved by the lowering) to G inside the body (`during`, after the body's own record of the cameras). Frame 1 reaches the
+// loop end: its put-back restores every word, G's word included, before the re-copy (at_end and both re-copies see
+// `before`). Frame 2 does not reach the loop end: AFTER restores every word, G's included (late_restore 1). raised 600.
+void CasePortraitRewrittenInBody() {
+  const float r = portrait::RaiseFor(portrait::kRows, kRowA.character, -1);
+  CHECK(r != 0.0f);
+  Scratch s("portrait_rewritten_in_body");
+  const Bytes before = PortraitN3Setup(s), lowered = Lowered(before, 1, r);
+  CHECK(kGameEyeY != BeF(before, kCameraStride + 172) && kGameEyeY != BeF(lowered, kCameraStride + 172));
+  const auto game = [] { PutF(CamAt(1) + 172, kGameEyeY); };
+  g_box = {};
+  g_box.loop_end = true;
+  g_box.during = game;
+  NeckApply();
+  BoxDraw();
+  NeckRestore();
+  CHECK(AllInside(lowered));
+  CHECK(g_box.at_end.size() == 1 && g_box.at_end[0] == before);
+  CHECK(g_box.recopy.size() == 2 && AllAre(g_box.recopy, before));
+  CHECK(Cameras() == before);  // frame 1: the loop end's put-back
+  g_box = {};
+  g_box.during = game;
+  NeckApply();
+  BoxDraw();
+  NeckRestore();
+  CHECK(AllInside(lowered));
+  CHECK(g_box.recopy.empty());
+  CHECK(Cameras() == before);  // frame 2: AFTER's put-back
+  g_box = {};
+  PortraitFrames(598, false);
+  CheckPortraitProgress({.raised = 600, .late_restore = 1});
+  if (g_failures) DumpLog();
+}
+
 #ifndef DOA4_DOA2U_PORTRAIT_TEST
 // (portrait_env) The default build ignores the override env: no override line, no instrument line. The env's "8=0.05" is
 // not what moves: the compiled table's r for character 8 (non-zero and not 0.05, checked first) lowers panel 0's camera 1
@@ -5649,6 +5747,8 @@ const Case kCases[] = {
     {"portrait_d_retail_and_neckless", CasePortraitRetailAndNeckless},
     {"portrait_mix_and_conflict", CasePortraitMixAndConflict},
     {"portrait_zero_row", CasePortraitZeroRow},
+    {"portrait_late_rewritten", CasePortraitLateRewritten},
+    {"portrait_rewritten_in_body", CasePortraitRewrittenInBody},
 #ifndef DOA4_DOA2U_PORTRAIT_TEST
     {"portrait_env_default_ignored", CasePortraitDefaultIgnoresEnv},
 #else

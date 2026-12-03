@@ -134,8 +134,10 @@ REX_HOOK_RAW(sub_824F4878) {
 // face APPLY decided to raise this frame. The put-back and the re-copy of the last drawn panel's camera (sub_8231D750,
 // sub_8231DCD8) run inside the body, at the end of its panel loop (ruling P15): the bridge source_portrait_loop_end_hook,
 // called first by the ONE hook on sub_82733A90, which lives in src/doa4_alpha_select_hooks.cpp (Alpha-152's; coupling
-// named there too). AFTER, run by a scope guard on every exit (a throw included), is the fallback: words still moved are
-// put back without the re-copy (`late_restore`). Every register is left as the body left it; no lock is held across it.
+// named there too). AFTER, run by a scope guard when the wrapper exits normally, is the fallback: words still moved are
+// put back without the re-copy (`late_restore`). A throw out of the extern "C" body may skip the guard under /EHsc
+// (review N-2); the next BEFORE then puts the words back (`late_restore`). Every register is left as the body left it;
+// no lock is held across it.
 REX_HOOK_RAW(sub_8252B020) {
   if (!doa4::doa2u::Active()) return __imp__sub_8252B020(ctx, base);
   if (doa4::source_portrait_before_hook) doa4::source_portrait_before_hook(ctx, base);

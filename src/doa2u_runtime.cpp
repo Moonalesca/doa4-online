@@ -778,11 +778,14 @@ void neck_restore(PPCContext& ctx,uint8_t* base) {
 // sub_8231DCD8 (no argument, 19:49640) run again, so the globals and the device words they derive are as the box left
 // them before its effect draw and its final 2D step; the context is put back. AFTER (portrait_after) is the fallback.
 // Never throws (one error line at most).
-struct BoxMove { uint32_t c=0; std::array<uint32_t,38> words{}; };
+// words = R_c's 38 words as saved before the move; lowered = the same words read back after LowerCamera's stores (review
+// N-3: the late put-back compares with them).
+struct BoxMove { uint32_t c=0; std::array<uint32_t,38> words{},lowered{}; };
 struct BoxState { std::array<BoxMove,4> moved{}; size_t count=0; uint32_t last_c=0; };
 thread_local BoxState box_state;  // written by BEFORE, read and cleared by AFTER, on the thread that draws the box
 std::atomic<bool> portrait_error_logged{false};
 void portrait_put_back(uint8_t* base,BoxState& state);  // below, beside the loop end
+void portrait_put_back_late(uint8_t* base,BoxState& state);
 void portrait_error() {
   try{if(!portrait_error_logged.exchange(true))REXLOG_ERROR("DOA2U portrait: error");}catch(...){}
 }
@@ -820,10 +823,11 @@ void portrait_before(PPCContext& ctx,uint8_t* base) {
   BoxState& state=box_state;
   // Review M-1: words a body left moved without AFTER (a throw out of the generated body: under /EHsc the compiler may
   // treat the extern "C" body as not throwing and skip the wrapper's scope guard) go back before they could be saved
-  // again as the baseline; counted `late_restore`, as the fallback does.
+  // again as the baseline; counted `late_restore` (once per BEFORE that found words left moved, whether or not every
+  // word went back), as the fallback does. Review N-3: only the words that still hold the lowered value go back.
   if(state.count) {
     try {
-      portrait_put_back(base,state);
+      portrait_put_back_late(base,state);
       std::lock_guard lock(registry_mutex);
       ++portrait_counts.late_restore;
     }catch(...){portrait_error();}
@@ -867,6 +871,11 @@ void portrait_before(PPCContext& ctx,uint8_t* base) {
           portrait::LowerCamera(d.r,eye,aim,view,view_proj);
           for(uint32_t j=0;j<3;++j){REX_STORE_U32(cam+168+j*4,std::bit_cast<uint32_t>(eye[j]));REX_STORE_U32(cam+184+j*4,std::bit_cast<uint32_t>(aim[j]));}
           for(uint32_t j=0;j<16;++j){REX_STORE_U32(cam+400+j*4,std::bit_cast<uint32_t>(view[j]));REX_STORE_U32(cam+528+j*4,std::bit_cast<uint32_t>(view_proj[j]));}
+          {  // review N-3: all 38 words as lowered, read back (a word LowerCamera left as it was is saved too)
+            BoxMove& saved=state.moved[state.count-1];
+            size_t k=0;
+            for(size_t g=0;g<4;++g)for(uint32_t w=0;w<kCameraGroupWords[g];++w)saved.lowered[k++]=REX_LOAD_U32(cam+kCameraGroups[g]+w*4);
+          }
           applied=d.r;
         }
       }
@@ -892,6 +901,22 @@ void portrait_put_back(uint8_t* base,BoxState& state) {
   }
   state.count=0;
 }
+// Review N-3: BEFORE's late put-back (words a body left moved, AFTER skipped) restores a saved word only where the record
+// still holds the value lowering wrote; a word the game rewrote since keeps the game's value (and the next BEFORE saves
+// it as the baseline). A game write equal to the lowered value cannot be told apart and is put back. Only the late path
+// compares: the loop end and AFTER keep portrait_put_back.
+void portrait_put_back_late(uint8_t* base,BoxState& state) {
+  for(size_t m=state.count;m-->0;) {
+    const BoxMove& move=state.moved[m];
+    const uint32_t cam=kCameraRecords+move.c*kCameraStride;
+    size_t i=0;
+    for(size_t g=0;g<4;++g)for(uint32_t w=0;w<kCameraGroupWords[g];++w,++i) {
+      const uint32_t at=cam+kCameraGroups[g]+w*4;
+      if(REX_LOAD_U32(at)==move.lowered[i])REX_STORE_U32(at,move.words[i]);
+    }
+  }
+  state.count=0;
+}
 // Ruling P15 (review C-1): the put-back and the re-copy run at the END OF THE BOX'S PANEL LOOP, at the entry of
 // sub_82733A90 when it is the box's call right after the loop (lr kPortraitLoopEndReturn = 0x8252B17C,
 // recomp.19:49707-49709), reached through source_portrait_loop_end_hook from the one hook on sub_82733A90
@@ -914,8 +939,9 @@ void portrait_loop_end(PPCContext& ctx,uint8_t* base) {
     sub_8231DCD8(ctx,base);
   }catch(...){portrait_error();}
 }
-// The fallback (the wrapper's scope guard: every exit of sub_8252B020, a throw included, review M-1): words still
-// unrestored (the loop end was not reached) are put back WITHOUT the re-copy and counted `late_restore`.
+// The fallback (the wrapper's scope guard, on a normal exit of sub_8252B020; a throw out of the body may skip it, review
+// M-1, N-2, and BEFORE's late path then takes over): words still unrestored (the loop end was not reached) are put back
+// WITHOUT the re-copy and counted `late_restore`.
 void portrait_after(PPCContext& ctx,uint8_t* base) {
   (void)ctx;
   BoxState& state=box_state;

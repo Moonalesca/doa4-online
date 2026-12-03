@@ -48,7 +48,9 @@ inline SourceNeckHook source_portrait_after_hook = nullptr;
 // the runtime itself ignores any other lr. AFTER is then the fallback (put back without re-copy, `late_restore`).
 inline constexpr uint32_t kPortraitLoopEndReturn = 0x8252B17C;
 inline SourceNeckHook source_portrait_loop_end_hook = nullptr;
-// AFTER on every exit of the box draw's wrapper, a throw out of the generated body included (review M-1).
+// AFTER when the box draw's wrapper exits normally. A throw out of the generated body may skip it (under /EHsc the
+// compiler may treat the extern "C" body as not throwing, review M-1, N-2); the next BEFORE then puts the words back
+// (`late_restore`).
 struct SourcePortraitScope {
   PPCContext& context;
   uint8_t* base;
