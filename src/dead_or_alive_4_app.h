@@ -3793,6 +3793,8 @@ class DeadOrAlive4App : public rex::ReXApp {
   // before Apply) and this start's Apply records, before any guest code; nothing in any other mode. Both set-up routes
   // call it once: InstallLobbyCostumes (every DOA4_RP=online process is a lobby process) and the match route of
   // InstallSuitsAndColours (merge review r1 I1: 0.3.9's lobby return had left the second the only caller).
+  // One exit skips it: the match route's return on an extra swimsuits' block error (X040) also skips the digest line,
+  // the final InstallGuards and SetUpLabels; SetUpSuits then refuses that run (RefuseRun), so nothing reads them.
   static void PublishRpoLoadFacts(const std::array<uint32_t, doa4::costumes::kCharCount>& image_records,
                                   std::vector<doa4::costumes::Applied> applied) {
     if (doa4::rp::Get().mode != doa4::rp::Mode::kOnline) return;
