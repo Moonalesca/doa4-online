@@ -3,6 +3,37 @@
 ## 0.3.9 (not released yet)
 
 ### New
+- **DOA ONLINE is back: the game's own online mode, with public rooms.** Pick **DOA ONLINE** on MODE SELECT. The game
+  signs in to a server that stands in for Xbox Live, so you can use the game's own lobbies, rooms and ranking boards. It
+  is on for everyone, with nothing to set up. Every match played through a public lobby is ranked. Private matches
+  through a lobby code still work as before (Esc menu > **Online** tab) and don't affect your rank. Both players need
+  the same release.
+- **Ranks may be reset later.** The project owner may reset all ranks in the future, for example when rollback netcode
+  is released. Avatars, lobbies, cosmetics and Zack cash are never reset.
+- **No voice chat.** There is no voice chat. You can type messages to other players only in the avatar lobby, after you
+  leave the match queue.
+- **Rooms of up to 6 players, with watching.**
+- **Everything is unlocked in DOA ONLINE rooms.** In a room, every character, every costume and the stages Nassau
+  Station, Biolab Core and Tatami are open for everyone, whatever each player has unlocked, and all stages are offered
+  in Tag battle. Your own save is not changed by this. Left out: Alpha-152, costumes imported from other games (DOA2U,
+  DOAX2), the colour costumes, the extra kimonos, the opera dress and Christie's extra costume. Extra costumes are
+  planned for DOA ONLINE later, once the public lobbies are more polished. A costume bought in Zack's Shop is still
+  saved to your game as before.
+- **Matches in rooms wait for the other player's input instead of skipping a moment.** If the other fighter's input is
+  late, your game waits a few milliseconds inside the frame (at most 16 ms) instead of dropping a step, and each input
+  is also sent again with the last few, so one lost packet costs nothing.
+- **The players in your room, with your ping to them.** In the Esc overlay menu's **Online** tab, under **Current
+  Connections**, each other player in the room shows as "NAME: ping N ms, auto input delay = N frames", or "NAME:
+  measuring" until the game has a ping for them.
+- **Gamertags.** The Online tab has a **Gamertag** field; it says "DOA ONLINE: signed in as <name>" once you are in. A
+  new gamertag is used from the next start.
+- **Gamertags can have spaces and lower case, like Xbox Live.** 1 to 15 characters: letters (either case, kept as
+  typed), digits and single spaces; the first character is a letter; no space at the start or the end and no two
+  spaces in a row. Gamertags in room lists and on the ranking boards show as typed. Every gamertag that worked before
+  still works. Two players can use the same gamertag.
+- **The ranking boards load before they show.** Survival, Time Attack, the world rankings and the other boards are
+  downloaded when you sign in. WORLD RANKING > Popularity and > Strength say "World rankings are not available yet."
+  (the server keeps no world vote totals yet).
 - **DOA2U costumes, from your own copy of Dead or Alive 2 Ultimate.** Like the DOAX2 swimsuits, the game builds them
   on your PC from your own disc image or folder: on the first start (the setup screen's DOA2U step, under the
   swimsuits) or any time in the Esc menu (**Extras** tab, **Import DOA2U costumes...**). The first import downloads

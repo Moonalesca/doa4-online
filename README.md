@@ -63,7 +63,7 @@ If the friend's game shows its own code while connecting, the host can type it u
 
 ## Online play in more detail
 
-**How it works:** online play links the two games so they play as if both players sat at one console. The host is player 1 and the friend is player 2 of an ordinary offline game (pick **Versus**, characters and a stage as you would at home), and each player's controller input is sent to the other PC. The game's own online mode (its Xbox Live menus) does not work: there are no Xbox Live lobbies, matchmaking or avatars. Connect through the Esc menu's **Online** tab instead.
+**How it works:** online play links the two games so they play as if both players sat at one console. The host is player 1 and the friend is player 2 of an ordinary offline game (pick **Versus**, characters and a stage as you would at home), and each player's controller input is sent to the other PC. This is the private mode with a lobby code, in the Esc menu's **Online** tab. The game's own online mode, with public lobbies, rooms and ranking boards, is [DOA ONLINE](#doa-online-the-games-own-online-mode).
 
 **Language in a session:** both games use the host's text language and subtitles. Your own choice is not
 changed, and it is back when the session ends.
@@ -127,6 +127,61 @@ uses **Reach out** with the joiner's code; for a VPN, the host can also turn the
 (the saves folder is the one the Game tab shows, [Saves, settings, photos and logs](#saves-settings-photos-and-logs)). After a
 desync, send the newest session's folder. If you pressed F8 during the session, send that session's folder too: it
 holds the trace files.
+
+## DOA ONLINE (the game's own online mode)
+
+**What it is.** DOA4's own online mode, the one the Xbox 360 game ran through Xbox Live, with its lobbies, rooms and
+ranking boards. This build runs it through a server that stands in for Xbox Live. You do not need an Xbox account.
+
+**How to get in.** Start the game and pick **DOA ONLINE** on MODE SELECT. It is on for everyone; there is no switch to
+turn it on. Your gamertag and the sign-in line are in the Esc menu's **Online** tab (**Gamertag**; "DOA ONLINE: signed in
+as <name>").
+
+**Ranks.** Every match played through a public lobby is ranked. Private matches through a lobby code don't affect your
+rank. The project owner may reset all ranks in the future, for example when rollback netcode is released. Avatars,
+lobbies, cosmetics and Zack cash are never reset.
+
+**Chat.** There is no voice chat. You can type messages to other players only in the avatar lobby, after you leave the
+match queue.
+
+**What you need.**
+- The same release as the other players: the server and the game compare the build, and rooms made by other builds are
+  not listed.
+- A connection that can reach the server. The game tries a direct link to the other player first and uses the server as
+  a relay when it cannot.
+- The costumes in a DOA ONLINE room are DOA4's own: DOA2U costumes, DOAX2 swimsuits and the colour costumes are not
+  offered for now. Extra costumes are planned for DOA ONLINE later, once the public lobbies are more polished.
+
+**Players and ping.** In the Esc overlay menu's **Online** tab, under **Current Connections**, each other player in your
+room shows as "NAME: ping N ms, auto input delay = N frames", or "NAME: measuring" until the game has a ping for them.
+
+**Gamertag rules.** 1 to 15 characters. Letters in either case (kept as you type them), digits and single spaces. The
+first character must be a letter. No space at the start or the end, no two spaces in a row. A new gamertag is used from
+the next start. Two players can have the same gamertag. If a name does not fit, the tab says: "Use 1 to 15 letters,
+numbers and single spaces, starting with a letter." The hint under the field says: "1-15 letters, numbers and spaces,
+starting with a letter."
+
+**What the server keeps.**
+- Your sign-in key (made by your game) and the gamertag with it, a player number, and your ranking-board results. A
+  gamertag and number are tied to the key, so your saved identity stays yours. Keep the file `online\identity` in your
+  saves folder if you want the same gamertag on a new PC.
+- The server's log holds counts and errors only: no names beside addresses, no history of who played whom.
+- Rooms last while a host keeps one open (a room with no heartbeat for 15 s is removed).
+- It does not keep your saves or game files.
+
+**Server limits.** If a server limit stops you, the Online tab says which, and a new player who was refused is offered
+**Restart now** when there is room.
+
+**Ranking boards.** Boards download when you sign in and again when you open one that is not fresh. World Popularity
+and Strength are not available yet.
+
+**DOA ONLINE and private matches.** DOA ONLINE has public lobbies and rooms. Private matches through a lobby code (Host /
+Join in the Esc menu's **Online** tab) are a separate mode that works as it did in 0.3.8: the two of you only, no server
+lobbies, and they don't affect your rank. While you are in a DOA ONLINE room, **Host** and **Join** are greyed and the
+tab says: "Please exit the Online Lobby match if you'd like to Host or Join a Private match via Lobby Code". The input
+delay is set in the same place for both (**Input delay**, Auto or Manual 2 to 8).
+
+**Known issues.** A DOA ONLINE room match can, rarely, go out of sync. The server can be busy or full in release week.
 
 ## DOAX2 swimsuits and DOA2U costumes
 
@@ -491,7 +546,6 @@ join the same self-built game, never the release, so for playing online with eve
 | First start with an extracted *Dead or Alive 4* folder: choosing it on the setup screen starts the game right away, before the optional DOAX2 swimsuit step. | Import the swimsuits any time from the Esc menu, **Extras** tab, **Import DOAX2 swimsuits...**. A fix is planned. |
 | Alpha-152 (Esc menu, **Extras** tab, **Alpha-152 playable**): her icon in the Team Battle team list and on the results screen shows "?". | A proper icon is planned. |
 | Alpha-152: her model does not show on character select in an online match where the two players' DOAX2 swimsuit imports differ, or in Tag's second-fighter panel. | She is still playable there; only the select-screen model is missing. A fix is planned. |
-| The game's own online menus (Xbox Live) do not work. | Play online through the Esc menu's Online tab ([how it works](#online-play-in-more-detail)). |
 | Online: on a CPU with fewer cores (for example 4 cores) the game can slow down a lot, because both games run at the speed of the slower PC. | Avoid the CPU-heavy stages, such as Savannah Safari and Experimental Playground, when playing online. Avoid the DOAX2 swimsuits online too: they take more CPU than the original DOA4 costumes. If the graphics card rather than the CPU is the slow part, the host can tick **Batch GPU uploads** (Esc menu, **Game** tab). |
 | Keeping the game folder inside OneDrive (for example on a Desktop or in Documents that OneDrive backs up) can make the game crash when it starts or fail to save. | Keep the whole game folder, with its saves, outside OneDrive, for example in `C:\Games\Dead or Alive 4 Online`. |
 | With **Vanilla DoA4 content only** on, the Extras tab still says "DOAX2 swimsuits: N loaded", although the swimsuits are left out of the costume select screen. | Only the text is misleading: the swimsuits stay loaded but are not offered, as the box says. |
@@ -502,7 +556,6 @@ join the same self-built game, never the release, so for playing online with eve
 Planned, no dates:
 
 - Rollback netcode for online play.
-- Online lobbies.
 - More costumes, including importing existing costumes from other DOA games, for example Dead or Alive 2 Ultimate
   (each from your own disc, as with DOAX2).
 - A free camera / noclip mode.
