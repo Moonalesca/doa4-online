@@ -196,7 +196,7 @@ jobs:
           set "REXSDK_DIR=%GITHUB_WORKSPACE%\rexglue-sdk"
           set "DOA4_CI=1"
           cd doa4-recomp
-          python -I tools/run_host_tests.py --jobs 4
+          python -I tools/run_host_tests.py --jobs 3
           if errorlevel 1 exit /b 1
 
   release-tool-tests:

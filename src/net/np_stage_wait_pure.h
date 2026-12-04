@@ -88,7 +88,9 @@ class Rounds {
     }
     std::unique_lock lk(mu_);
     waiting_.store(true, std::memory_order_seq_cst);
-    const bool ok = cv_.wait_until(lk, t0 + cap, [this] { return !MustWait(); });
+    const bool ok = cv_.wait_until(lk, t0 + cap, [this] {
+      return !Armed() || arrivals_.load(std::memory_order_seq_cst) >= kStageWorkers;
+    });
     waiting_.store(false, std::memory_order_relaxed);
     return ok;
   }
