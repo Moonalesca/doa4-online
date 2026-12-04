@@ -356,6 +356,13 @@ func Start(st Settings, logw io.Writer) (*Running, error) {
 	if err != nil {
 		return fail(err, tl)
 	}
+	// Best-effort 4 MiB socket buffers to absorb bursty game traffic without
+	// kernel drops; ignore errors on hosts with lower OS limits.
+	if u, ok := uc.(*net.UDPConn); ok {
+		const udpSocketBuf = 4 << 20
+		_ = u.SetReadBuffer(udpSocketBuf)
+		_ = u.SetWriteBuffer(udpSocketBuf)
+	}
 	lg := logx.New(logw)
 	builds := make([]reqside.Build, len(st.Builds))
 	for i, b := range st.Builds {

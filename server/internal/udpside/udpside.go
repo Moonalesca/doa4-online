@@ -125,24 +125,33 @@ type bucket struct {
 	used time.Time
 }
 
+// addrPortConn is the zero-allocation AddrPort I/O subset of *net.UDPConn.
+type addrPortConn interface {
+	ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error)
+	WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error)
+}
+
 // Side is the UDP server.
 type Side struct {
-	conn   net.PacketConn
-	deps   Deps
-	lim    Limits
-	now    func() time.Time
-	secret [32]byte
+	conn    net.PacketConn
+	udpConn addrPortConn // non-nil for *net.UDPConn (zero-alloc AddrPort I/O)
+	deps    Deps
+	lim     Limits
+	now     func() time.Time
+	secret  [32]byte
 	// Buckets unused this long are full again and are swept.
 	helloIdle, relayIdle time.Duration
 
-	mu        sync.Mutex
-	regs      map[uint32]reg
-	counters  map[uint32]counter
-	helloB    map[netip.Addr]*bucket
-	relayB    map[netip.AddrPort]*bucket
+	// Only Serve's goroutine reads and writes lastSweep/swept.
 	lastSweep time.Time
 	swept     bool
-	counts    Counts
+
+	mu       sync.Mutex
+	regs     map[uint32]reg
+	counters map[uint32]counter
+	helloB   map[netip.Addr]*bucket
+	relayB   map[netip.AddrPort]*bucket
+	counts   Counts
 	// The relay allowance: the UTC day (Unix seconds / 86400) the counts are
 	// for, each from's relayed bytes that day (nil until the day's first
 	// relay), and their sum.
@@ -153,8 +162,10 @@ type Side struct {
 
 // New returns a Side that serves conn; call Serve to run it.
 func New(conn net.PacketConn, deps Deps, now func() time.Time) *Side {
+	uc, _ := conn.(addrPortConn)
 	s := &Side{
 		conn:     conn,
+		udpConn:  uc,
 		deps:     deps,
 		lim:      deps.Limits.withDefaults(),
 		now:      now,
@@ -175,6 +186,19 @@ func New(conn net.PacketConn, deps Deps, now func() time.Time) *Side {
 // read error is counted and the loop goes on.
 func (s *Side) Serve() error {
 	buf := make([]byte, 2048) // longer than any legal datagram, so an over-long one is seen whole
+	if s.udpConn != nil {
+		for {
+			n, ap, err := s.udpConn.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				if errors.Is(err, net.ErrClosed) {
+					return nil
+				}
+				s.count(func(c *Counts) { c.ReadErrors++ })
+				continue
+			}
+			s.handle(buf[:n], ap)
+		}
+	}
 	for {
 		n, addr, err := s.conn.ReadFrom(buf)
 		if err != nil {
@@ -198,7 +222,7 @@ func (s *Side) Serve() error {
 // Deps.Ticket on the caller's goroutine (not Serve's), so it must not be called
 // while holding any lock that Deps.Ticket takes.
 func (s *Side) Endpoint(number uint32) (netip.AddrPort, bool) {
-	return s.live(number)
+	return s.liveAt(number, s.now())
 }
 
 // Limits returns the limits in use, defaults applied. They are set once in
@@ -225,12 +249,12 @@ func (s *Side) count(f func(*Counts)) {
 	s.mu.Unlock()
 }
 
-// live looks the registration up under the lock, then asks for the ticket with the lock released.
-func (s *Side) live(number uint32) (netip.AddrPort, bool) {
+// liveAt looks the registration up under the lock, then asks for the ticket with the lock released.
+func (s *Side) liveAt(number uint32, now time.Time) (netip.AddrPort, bool) {
 	s.mu.Lock()
 	r, ok := s.regs[number]
 	s.mu.Unlock()
-	if !ok || s.now().Sub(r.seen) >= s.lim.ForgetAfter {
+	if !ok || now.Sub(r.seen) >= s.lim.ForgetAfter {
 		return netip.AddrPort{}, false
 	}
 	t, ok := s.deps.Ticket(number)
@@ -266,11 +290,11 @@ func (s *Side) handle(b []byte, src netip.AddrPort) {
 		}
 		switch kind {
 		case wire.KindHello0:
-			s.hello0(b, src)
+			s.hello0(b, src, now)
 		case wire.KindHello1:
 			s.hello1(b, src, now)
 		default:
-			s.ping(b, src)
+			s.ping(b, src, now)
 		}
 	case wire.KindRelay:
 		s.relay(b, src, now)
@@ -309,7 +333,7 @@ func (s *Side) takeHello(now time.Time, src netip.AddrPort, b []byte) bool {
 			s.count(func(c *Counts) { c.Rate++ })
 			return false
 		}
-		if ep, ok := s.live(binary.LittleEndian.Uint32(b[wire.UdpHeader:])); !ok || ep != src {
+		if ep, ok := s.liveAt(binary.LittleEndian.Uint32(b[wire.UdpHeader:]), now); !ok || ep != src {
 			s.count(func(c *Counts) { c.Rate++ })
 			return false
 		}
@@ -341,7 +365,7 @@ func (s *Side) takeRelay(now time.Time, src netip.AddrPort) bool {
 // spend is under s.mu.
 func (s *Side) spend(now time.Time, e *bucket) bool {
 	e.used = now
-	if !e.b.Take() {
+	if !e.b.TakeAt(now) {
 		s.counts.Rate++
 		return false
 	}
@@ -351,13 +375,14 @@ func (s *Side) spend(now time.Time, e *bucket) bool {
 // sweep removes, at most once a second: hello and relay buckets idle long
 // enough to be full again (burst/rate: 1 s and 2 s at the W4 defaults),
 // counters unused for 90 s, and registrations older than ForgetAfter.
+// Only Serve's goroutine calls sweep, so the interval fast-path needs no lock.
 func (s *Side) sweep(now time.Time) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.swept && now.Sub(s.lastSweep) < sweepInterval {
 		return
 	}
 	s.swept, s.lastSweep = true, now
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for k, e := range s.helloB {
 		if now.Sub(e.used) >= s.helloIdle {
 			delete(s.helloB, k)
@@ -383,30 +408,37 @@ func (s *Side) sweep(now time.Time) {
 // cookieFor is mac16(secret, ip4 + port LE + slot as u64 LE).
 func (s *Side) cookieFor(src netip.AddrPort, slot int64) [16]byte {
 	ip := src.Addr().As4()
-	m := append([]byte(nil), ip[:]...)
-	m = binary.LittleEndian.AppendUint16(m, src.Port())
-	m = binary.LittleEndian.AppendUint64(m, uint64(slot))
-	return wire.Mac16(s.secret[:], m)
+	var m [14]byte
+	copy(m[0:4], ip[:])
+	binary.LittleEndian.PutUint16(m[4:6], src.Port())
+	binary.LittleEndian.PutUint64(m[6:14], uint64(slot))
+	return wire.Mac16(s.secret[:], m[:])
 }
 
-func (s *Side) slot() int64 { return s.now().Unix() / int64(cookieSlot/time.Second) }
+func slotAt(now time.Time) int64 { return now.Unix() / int64(cookieSlot/time.Second) }
 
 func (s *Side) send(b []byte, to netip.AddrPort) {
-	if _, err := s.conn.WriteTo(b, net.UDPAddrFromAddrPort(to)); err != nil {
+	var err error
+	if s.udpConn != nil {
+		_, err = s.udpConn.WriteToUDPAddrPort(b, to)
+	} else {
+		_, err = s.conn.WriteTo(b, net.UDPAddrFromAddrPort(to))
+	}
+	if err != nil {
 		s.count(func(c *Counts) { c.WriteErrors++ })
 	}
 }
 
-func (s *Side) sendCookie(src netip.AddrPort) {
-	s.send(wire.Cookie{Cookie: s.cookieFor(src, s.slot())}.Marshal(), src)
+func (s *Side) sendCookie(src netip.AddrPort, now time.Time) {
+	s.send(wire.Cookie{Cookie: s.cookieFor(src, slotAt(now))}.Marshal(), src)
 }
 
-func (s *Side) hello0(b []byte, src netip.AddrPort) {
+func (s *Side) hello0(b []byte, src netip.AddrPort, now time.Time) {
 	if _, err := wire.UnmarshalHello0(b); err != nil {
 		s.count(func(c *Counts) { c.Malformed++ })
 		return
 	}
-	s.sendCookie(src)
+	s.sendCookie(src, now)
 }
 
 func (s *Side) hello1(b []byte, src netip.AddrPort, now time.Time) {
@@ -415,10 +447,10 @@ func (s *Side) hello1(b []byte, src netip.AddrPort, now time.Time) {
 		s.count(func(c *Counts) { c.Malformed++ })
 		return
 	}
-	slot := s.slot()
+	slot := slotAt(now)
 	cur, prev := s.cookieFor(src, slot), s.cookieFor(src, slot-1)
 	if !hmac.Equal(m.Cookie[:], cur[:]) && !hmac.Equal(m.Cookie[:], prev[:]) {
-		s.sendCookie(src) // a stale cookie, or one taken for another endpoint
+		s.sendCookie(src, now) // a stale cookie, or one taken for another endpoint
 		return
 	}
 	ticket, ok := s.deps.Ticket(m.Number)
@@ -428,7 +460,7 @@ func (s *Side) hello1(b []byte, src netip.AddrPort, now time.Time) {
 		return
 	}
 	// Whether a live registration exists at this endpoint, before this one replaces it.
-	oldEp, wasLive := s.live(m.Number)
+	oldEp, wasLive := s.liveAt(m.Number, now)
 
 	s.mu.Lock()
 	c, seen := s.counters[m.Number]
@@ -454,13 +486,13 @@ func (s *Side) hello1(b []byte, src netip.AddrPort, now time.Time) {
 	s.send(wire.HelloOk{Counter: m.Counter, Ip: src.Addr().As4(), Port: src.Port()}.Marshal(), src)
 }
 
-func (s *Side) ping(b []byte, src netip.AddrPort) {
+func (s *Side) ping(b []byte, src netip.AddrPort, now time.Time) {
 	m, err := wire.UnmarshalUdpPing(b)
 	if err != nil {
 		s.count(func(c *Counts) { c.Malformed++ })
 		return
 	}
-	if ep, ok := s.live(m.Number); !ok || ep != src {
+	if ep, ok := s.liveAt(m.Number, now); !ok || ep != src {
 		s.count(func(c *Counts) { c.WrongSource++ })
 		return
 	}
@@ -474,24 +506,39 @@ func (s *Side) ping(b []byte, src netip.AddrPort) {
 }
 
 func (s *Side) relay(b []byte, src netip.AddrPort, now time.Time) {
-	m, err := wire.UnmarshalRelay(b)
-	if err != nil || !m.PayloadFits() {
+	h, ok := wire.ParseRelayHeader(b)
+	if !ok {
 		s.count(func(c *Counts) { c.Malformed++ })
 		return
 	}
-	if ep, ok := s.live(m.From); !ok || ep != src {
+	// Batch both registration lookups under one lock; Serve is the sole writer
+	// to s.regs, so rTo remains valid after Deps calls run unlocked.
+	s.mu.Lock()
+	rFrom, okFrom := s.regs[h.From]
+	if !okFrom || now.Sub(rFrom.seen) >= s.lim.ForgetAfter || rFrom.ep != src {
+		s.counts.WrongSource++
+		s.mu.Unlock()
+		return
+	}
+	rTo, okTo := s.regs[h.To]
+	s.mu.Unlock()
+
+	if tFrom, ok := s.deps.Ticket(h.From); !ok || tFrom != rFrom.ticket {
 		s.count(func(c *Counts) { c.WrongSource++ })
 		return
 	}
 	if !s.takeRelay(now, src) {
 		return
 	}
-	if !s.deps.SameRoom(m.Token, m.From, m.To) {
+	if !s.deps.SameRoom(h.Token, h.From, h.To) {
 		s.count(func(c *Counts) { c.NotMember++ })
 		return
 	}
-	to, ok := s.live(m.To)
-	if !ok {
+	if !okTo || now.Sub(rTo.seen) >= s.lim.ForgetAfter {
+		s.count(func(c *Counts) { c.NoEndpoint++ })
+		return
+	}
+	if tTo, ok := s.deps.Ticket(h.To); !ok || tTo != rTo.ticket {
 		s.count(func(c *Counts) { c.NoEndpoint++ })
 		return
 	}
@@ -504,16 +551,16 @@ func (s *Side) relay(b []byte, src netip.AddrPort, now time.Time) {
 	if s.relayBytes == nil || day != s.day {
 		s.day, s.relayBytes, s.relayTotal = day, map[uint32]int64{}, 0
 	}
-	if s.relayBytes[m.From]+n > s.lim.RelayBytesPerPlayerDay {
+	if s.relayBytes[h.From]+n > s.lim.RelayBytesPerPlayerDay {
 		s.counts.Allowance++
 		s.mu.Unlock()
 		return
 	}
-	s.relayBytes[m.From] += n
+	s.relayBytes[h.From] += n
 	s.relayTotal += n
 	s.counts.Relayed++
 	s.mu.Unlock()
-	s.send(b, to) // the received bytes, unchanged
+	s.send(b, rTo.ep) // the received bytes, unchanged
 }
 
 // utcDay is the UTC day t falls in, as days since 1970-01-01.

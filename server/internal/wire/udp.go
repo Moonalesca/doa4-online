@@ -1,5 +1,7 @@
 package wire
 
+import "encoding/binary"
+
 // UDP datagram kinds (WIRE.md W2). Every datagram starts with
 // u32 magic = 0x4D523444 ("D4RM"), u8 ver = 1, u8 kind.
 const (
@@ -250,6 +252,37 @@ func (m Relay) PayloadFits() bool  { return payloadFits(m.Chan, len(m.Payload)) 
 func (m Direct) encode(w *wr)      { writeRelayBody(w, KindDirect, Relay(m)) }
 func (m Direct) Marshal() []byte   { return encodeStrict(m) }
 func (m Direct) PayloadFits() bool { return payloadFits(m.Chan, len(m.Payload)) }
+
+// RelayHead is the fixed 31-byte header of a RELAY datagram (WIRE.md W2),
+// parsed without copying the payload.
+type RelayHead struct {
+	Token [16]byte
+	From  uint32
+	To    uint32
+	Chan  uint8
+}
+
+// ParseRelayHeader validates a RELAY datagram's header and channel payload
+// length (WIRE.md W2) without copying the payload. It returns ok == false for
+// any malformed datagram (wrong magic, version, or kind, truncated header,
+// unknown channel, or payload length outside that channel's bounds).
+func ParseRelayHeader(b []byte) (h RelayHead, ok bool) {
+	if len(b) < RelayHeader {
+		return h, false
+	}
+	if binary.LittleEndian.Uint32(b[0:4]) != MagicUDP || b[4] != UdpVersion || b[5] != KindRelay {
+		return h, false
+	}
+	ch := b[30]
+	if !payloadFits(ch, len(b)-RelayHeader) {
+		return h, false
+	}
+	copy(h.Token[:], b[6:22])
+	h.From = binary.LittleEndian.Uint32(b[22:26])
+	h.To = binary.LittleEndian.Uint32(b[26:30])
+	h.Chan = ch
+	return h, true
+}
 
 func UnmarshalRelay(b []byte) (Relay, error) {
 	return decodeWith(b, func(r *rd) Relay { return readRelayBody(r, KindRelay) })

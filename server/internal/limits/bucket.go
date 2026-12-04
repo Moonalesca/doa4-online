@@ -28,7 +28,19 @@ func NewBucket(rate, burst float64, now func() time.Time) *Bucket {
 func (b *Bucket) Take() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.refill()
+	return b.takeAtLocked(b.now())
+}
+
+// TakeAt spends one token at timestamp t and reports whether there was one.
+// Passing an already-sampled timestamp avoids an extra clock read on hot paths.
+func (b *Bucket) TakeAt(t time.Time) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.takeAtLocked(t)
+}
+
+func (b *Bucket) takeAtLocked(t time.Time) bool {
+	b.refillAt(t)
 	if b.tokens >= 1 {
 		b.tokens--
 		return true
@@ -40,14 +52,13 @@ func (b *Bucket) Take() bool {
 func (b *Bucket) Peek() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.refill()
+	b.refillAt(b.now())
 	return b.tokens >= 1
 }
 
-// refill adds the tokens earned since the last time the bucket saw, capped at
-// burst. The caller holds mu.
-func (b *Bucket) refill() {
-	t := b.now()
+// refillAt adds the tokens earned up to t since the last time the bucket saw,
+// capped at burst. The caller holds mu.
+func (b *Bucket) refillAt(t time.Time) {
 	if t.After(b.last) {
 		b.tokens += t.Sub(b.last).Seconds() * b.rate
 		if b.tokens > b.burst {

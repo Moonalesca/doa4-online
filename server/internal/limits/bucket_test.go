@@ -92,3 +92,21 @@ func TestBucketClockBackwards(t *testing.T) {
 		t.Fatalf("take one second after the last take refused")
 	}
 }
+
+func TestBucketTakeAt(t *testing.T) {
+	c := newClock()
+	b := limits.NewBucket(2, 2, c.now)
+	t0 := c.now()
+	if !b.TakeAt(t0) || !b.TakeAt(t0) {
+		t.Fatalf("initial burst 2 via TakeAt failed")
+	}
+	if b.TakeAt(t0.Add(499 * time.Millisecond)) {
+		t.Fatalf("TakeAt at 499 ms succeeded, want refused")
+	}
+	if !b.TakeAt(t0.Add(500 * time.Millisecond)) {
+		t.Fatalf("TakeAt at 500 ms refused, want 1 token")
+	}
+	if b.TakeAt(t0.Add(250 * time.Millisecond)) {
+		t.Fatalf("TakeAt backwards in time succeeded, want refused")
+	}
+}
