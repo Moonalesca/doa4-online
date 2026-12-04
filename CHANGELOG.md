@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.10 (2026-12-04)
+
+### Fixed
+- **High-ping DOA ONLINE match slowdown (6+ frame delay):** Widened the type-9 input accept window across all match delays (1-10) so early Send-Before-Wait inputs are no longer dropped when a peer is ahead, eliminating the ~27 fps resend-loop slowdown at 6+ frame delay.
+- **Public lobby search player counts:** Lobby search results now show live player counts (e.g. `1/8`, `2/8`) from the server instead of always displaying `0/8`.
+
+### Changed
+- **Default online lobby rules:** New online lobbies (and pressing **Default** on Create Match) now default to **Single Match**, **60 seconds**, **Largest** health bar, and **Best of 5 (first to 3 rounds)**.
+
 ## 0.3.9 (2026-12-04)
 
 **Join the Discord: [discord.gg/3VtKVreXww](https://discord.gg/3VtKVreXww)**
