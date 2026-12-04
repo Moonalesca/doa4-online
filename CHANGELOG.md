@@ -34,14 +34,14 @@
 - **The ranking boards load before they show.** Survival, Time Attack, the world rankings and the other boards are
   downloaded when you sign in. WORLD RANKING > Popularity and > Strength say "World rankings are not available yet."
   (the server keeps no world vote totals yet).
-- **DOA2U costumes, from your own copy of Dead or Alive 2 Ultimate.** Like the DOAX2 swimsuits, the game builds them
-  on your PC from your own disc image or folder: on the first start (the setup screen's DOA2U step, under the
-  swimsuits) or any time in the Esc menu (**Extras** tab, **Import DOA2U costumes...**). The first import downloads
-  the DOA2U importer from this release's GitHub page once (about 171 MB, about 412 MB on disk, in the `doa2u` folder
-  beside `dead_or_alive_4.exe`), so it needs an internet connection; later imports, and later game updates whose
-  importer did not change, download nothing. The first import took 9 to 11 minutes on the developer's PC (AMD Ryzen 7
-  9800X3D, 32 GB DDR5-5600, Samsung 990 PRO NVMe SSD, GeForce RTX 5070), not counting the download; it can take longer
-  on a slower PC. Importing again later reuses what was already built (about 20 seconds when
+- **DOA2U costumes, from your own copy of Dead or Alive 2 Ultimate (the NTSC version).** Like the DOAX2 swimsuits,
+  the game builds them on your PC from your own disc image or folder: on the first start (the setup screen's DOA2U
+  step, under the swimsuits) or any time in the Esc menu (**Extras** tab, **Import DOA2U costumes...**). The first
+  import downloads the DOA2U importer from this release's GitHub page once (about 171 MB, about 412 MB on disk, in the
+  `doa2u` folder beside `dead_or_alive_4.exe`), so it needs an internet connection; later imports, and later game
+  updates whose importer did not change, download nothing. The first import took 9 to 11 minutes on the developer's
+  PC (AMD Ryzen 7 9800X3D, 32 GB DDR5-5600, Samsung 990 PRO NVMe SSD, GeForce RTX 5070), not counting the download;
+  it can take longer on a slower PC. Importing again later reuses what was already built (about 20 seconds when
   nothing changed). The costumes are offline only for now: online sessions use DOA4's own costumes. They will be made
   available online in a future update. Windows only for now. Built on the DOA2U model editor and import tool by
   cambion0685 (Discord), used with their permission: thank you, this is what made the DOA2U costumes in DOA4 possible

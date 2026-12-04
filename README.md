@@ -43,9 +43,9 @@ folder; and, only for the swimsuits, your own **USA** copy of *Dead or Alive Xtr
      builds the swimsuits on your PC, which takes a few seconds on a recent PC, and writes about 535 MB
      into your saves folder (it needs about 600 MB free there). Press **Start without swimsuits** to
      skip it; you can import later from the Esc menu ([DOAX2 swimsuits](#doax2-swimsuits-and-doa2u-costumes)).
-   - **Optional: the DOA2U costumes.** Below the swimsuits, pick your *Dead or Alive 2 Ultimate* disc image or
-     folder. The import runs while you play and takes about 10 minutes on a fast PC (longer on a slower one); restart
-     the game when it is done. See [DOAX2 swimsuits and DOA2U costumes](#doax2-swimsuits-and-doa2u-costumes).
+   - **Optional: the DOA2U costumes.** Below the swimsuits, pick your *Dead or Alive 2 Ultimate* (NTSC) disc image
+     or folder. The import runs while you play and takes about 10 minutes on a fast PC (longer on a slower one);
+     restart the game when it is done. See [DOAX2 swimsuits and DOA2U costumes](#doax2-swimsuits-and-doa2u-costumes).
 4. **Connect.** In the game press **Esc** and open the **Online** tab.
    - The **host** presses **Host**, then **Copy** to copy the code, and sends it to the friend.
    - The **friend** pastes the code and presses **Join**.
@@ -225,8 +225,9 @@ straight away on any save.
 The game can also build the costumes of *Dead or Alive 2 Ultimate* as extra costumes. They come after each
 character's other costumes on the costume select screen.
 
-- **You need your own copy of DOA2U**, as a disc image (`.iso`) or its folder. A copy the costumes cannot be built
-  from is refused, and nothing is changed. The folder's name must use English letters for now. Windows only for now.
+- **You need your own copy of the NTSC version of DOA2U** (the European PAL version does not work), as a disc image
+  (`.iso`) or its folder. A copy the costumes cannot be built from is refused, and nothing is changed. The folder's
+  name must use English letters for now. Windows only for now.
 - **Where:** on the first start, the setup screen has a DOA2U step under the swimsuits: pick the disc image or the
   folder, and the import starts by itself once the game is set up (the game does not wait for it). Or any time in the
   Esc menu: **Extras** tab, **Import DOA2U costumes...**. It shows its progress ("Converting: N of 256 jobs done",
