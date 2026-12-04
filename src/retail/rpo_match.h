@@ -170,7 +170,7 @@ struct WaitInputs {
   int cap_ms = 0;                                      // cvar rpo_match_wait_ms
 };
 
-// All of: online_room, in_scope, state == 3, members == 2, end_armed == 0, local_is_member, !others_ready, cap_ms > 0.
+// All of: online_room, in_scope, state == 3, 2 <= members <= 4, end_armed == 0, local_is_member, !others_ready, cap_ms > 0.
 bool ShouldWait(const WaitInputs& w);
 
 // kGiveUpAfter capped waits with no in-time arrival between them -> no waiting until the other fighter delivers
@@ -369,10 +369,30 @@ FrameWaitOut FrameWait(const WaitInputs& w, const NetmatchView& v, const LocalMe
 // scheduler that runs the step, the hook hands the game the inputs of the current match that are in the carrier's ring,
 // through the game's own receive calls. Everything else stays in the ring, in order, for the pass's normal read.
 //
-// The scheduler hook's decision for one pass, from a view read in the hook (just before the slots). T = v.tick + 1 (u32,
-// wraps). kNone unless online_room, state == 3, members == 2 and the local id is a member (FindLocal). Else, for the ONE
-// other member: its bit for T set -> kBit; else has_input(ids[other], T) -> kTable (it arrived, and the game has not
-// read it: the take's case); else kNeither. has_input is asked only when the bit is clear, with the other's id and T.
+// Tracks whether local input for (match_id, next_tick) was already pre-sent before waiting/stalling inside
+// sub_8242F6E0 (send-before-wait), so a stalled frame neither re-sends nor overwrites its transmitted pad bytes.
+// NOT thread-safe: used on the match step's thread (or under the caller's mutex).
+class PreSendTracker {
+ public:
+  // True when (match_id, next_tick) has not been pre-sent yet; marks it sent and remembers (match_id, next_tick).
+  bool ShouldPreSend(uint64_t match_id, uint32_t next_tick);
+  // True when (match_id, next_tick) was already pre-sent (so __imp__sub_8242F6E0 must skip duplicate store/send).
+  bool WasPreSent(uint64_t match_id, uint32_t next_tick) const;
+  // Clear once the match changes match_id or advances to/past next_tick.
+  void OnAdvanced(uint64_t match_id, uint32_t tick_after);
+  void Reset();
+
+ private:
+  bool active_ = false;
+  uint64_t match_id_ = 0;
+  uint32_t next_tick_ = 0;
+};
+
+// The match step hook's decision for one pass. T = v.tick + 1 (u32, wraps). kNone unless online_room, state == 3,
+// 2 <= members <= 4 and the local id is a member (FindLocal). Else, across every other member i != local: if any has
+// neither its bit for T set nor has_input(ids[i], T) -> kNeither; else if every other member has its bit set -> kBit;
+// else (all ready, at least one only in the carrier's arrival table) -> kTable. has_input is asked only when the bit
+// is clear, with that member's id and T.
 enum class StepClass : uint8_t { kNone = 0xFF, kBit = 0, kTable = 1, kNeither = 2 };
 StepClass ClassifyStep(const NetmatchView& v, uint64_t local_id, bool online_room,
                        const std::function<bool(uint64_t sender, uint32_t frame)>& has_input);

@@ -710,13 +710,16 @@ static void StateNotThreeDoesNotWait() {  // 4 and 0xFFFFFFFF kill `state >= 3` 
 }
 
 static void ThreeMembersDoNotWait() {
-  mt::WaitInputs w = AllTrue();
-  w.members = 3;
-  CHECK(!mt::ShouldWait(w));
+  // 3- and 4-player tag matches now wait and take arrived inputs (2..4 members).
+  for (uint32_t m : {3u, 4u}) {
+    mt::WaitInputs w = AllTrue();
+    w.members = m;
+    CHECK(mt::ShouldWait(w));
+  }
 }
 
-static void MembersNotTwoDoNotWait() {  // 4 kills `members >= 2`
-  const uint32_t counts[] = {1, 4};
+static void MembersNotTwoDoNotWait() {  // <2 or >4 do not wait
+  const uint32_t counts[] = {0, 1, 5, 200};
   for (uint32_t m : counts) {
     mt::WaitInputs w = AllTrue();
     w.members = m;
@@ -1678,12 +1681,11 @@ static void FrameWaitInTimeArrivalResets() {
 }
 
 static void FrameWaitNoSeqReadWithoutTwoMembers() {
-  mt::NetmatchView three = TwoMembers(kLocal, kOther);
-  three.members = 3;
-  three.ids[2] = kThird;
+  mt::NetmatchView five = TwoMembers(kLocal, kOther);
+  five.members = 5;
   mt::NetmatchView watcher = TwoMembers(kOther, kThird);  // the local id is not in the view
-  CHECK(mt::FindLocal(three, kLocal).is_member && !mt::FindLocal(watcher, kLocal).is_member);  // precondition
-  for (const mt::NetmatchView* v : {&three, &watcher}) {
+  CHECK(mt::FindLocal(five, kLocal).is_member && !mt::FindLocal(watcher, kLocal).is_member);  // precondition
+  for (const mt::NetmatchView* v : {&five, &watcher}) {
     mt::GiveUp g;
     FakeSeq s;
     s.Set(kOther, 5);
@@ -1697,6 +1699,22 @@ static void FrameWaitNoSeqReadWithoutTwoMembers() {
     CHECK(s.asked.empty());
     CHECK(r.calls == 0);
     CHECK(!o.waited && !o.hit_cap && !o.gave_up && o.waited_us == 0);
+  }
+  // 3-player tag: waits and reads both remote members' seqs
+  {
+    mt::NetmatchView three = TwoMembers(kLocal, kOther);
+    three.members = 3;
+    three.ids[2] = kThird;
+    mt::GiveUp g;
+    FakeSeq s;
+    s.Set(kOther, 3);
+    s.Set(kThird, 4);
+    FakeRun r;
+    mt::WaitInputs w = WaitingFrame();
+    w.members = 3;
+    CHECK(mt::ShouldWait(w));
+    const mt::FrameWaitOut o = Fw(w, three, g, s, r);
+    CHECK(o.waited && s.asked.size() == 2 && r.calls == 1);
   }
 }
 
@@ -2261,7 +2279,7 @@ static void ReadyWordsLegal() {
 // unchanged), either field's range off by one at either end, the two fields swapped, the tag compared through a wrong
 // mask or not at all (0x4633), and a size rule that judges only the 30-byte message.
 static void ReadyFighterMarkers() {
-  for (uint32_t frames = 2; frames <= 8; ++frames) {
+  for (uint32_t frames = 1; frames <= 8; ++frames) {
     for (uint32_t wish = 1; wish <= 10; ++wish) {
       const uint32_t marker = 0x46320000u | (wish << 8) | frames;
       CHECK(ReadyTaken(marker) == kCases);
@@ -2272,7 +2290,6 @@ static void ReadyFighterMarkers() {
   CHECK(ReadyTaken(0x46320000u) == 0);  // wish 0, frames 0
   CHECK(ReadyTaken(0x46320002u) == 0);  // wish 0
   CHECK(ReadyTaken(0x46320100u) == 0);  // frames 0
-  CHECK(ReadyTaken(0x46320101u) == 0);  // frames 1
   CHECK(ReadyTaken(0x46320109u) == 0);  // frames 9
   CHECK(ReadyTaken(0x46320B02u) == 0);  // wish 11
   CHECK(ReadyTaken(0x46330102u) == 0);  // another tag, both fields legal
@@ -2361,11 +2378,45 @@ static void ClassifyStepConditions() {
     v.state = state;
     CHECK(NoneBothWays(v, kLocal, true));
   }
-  for (const uint32_t members : {0u, 1u, 3u, 4u, 0xFFFFFFFFu}) {
+  for (const uint32_t members : {0u, 1u, 5u, 0xFFFFFFFFu}) {
     mt::NetmatchView v = TwoMembers();  // ids[0], ids[1] stay filled, so only the count decides
     v.ids[2] = kThird;
     v.members = members;
     CHECK(NoneBothWays(v, kLocal, true));
+  }
+  // 3-player tag classification: kBit when both remote bits set, kTable when one in table, kNeither when one missing.
+  {
+    mt::NetmatchView v = TwoMembers();
+    v.members = 3;
+    v.ids[2] = kThird;
+    v.bits[5] = 0b110;  // remote 1 and 2 both in bits
+    FakeArrivals empty;
+    CHECK(Cls(v, empty) == mt::StepClass::kBit && empty.calls.empty());
+    v.bits[5] = 0b010;  // remote 1 in bit, remote 2 in table
+    FakeArrivals third_only;
+    third_only.have = {{kThird, 101}};
+    CHECK(Cls(v, third_only) == mt::StepClass::kTable);
+    CHECK(Cls(v, empty) == mt::StepClass::kNeither);
+  }
+  // PreSendTracker (send-before-wait state machine)
+  {
+    mt::PreSendTracker ps;
+    CHECK(!ps.WasPreSent(kMatch, 101));
+    CHECK(ps.ShouldPreSend(kMatch, 101));
+    CHECK(ps.WasPreSent(kMatch, 101));
+    CHECK(!ps.ShouldPreSend(kMatch, 101));  // stalled frame: must NOT re-send or overwrite
+    ps.OnAdvanced(kMatch, 100);             // still stalled at 100: stays armed
+    CHECK(ps.WasPreSent(kMatch, 101));
+    ps.OnAdvanced(kMatch, 101);             // advanced to 101: cleared
+    CHECK(!ps.WasPreSent(kMatch, 101));
+    CHECK(ps.ShouldPreSend(kMatch, 102));
+    ps.OnAdvanced(kMatch + 1, 101);         // match id changed: cleared
+    CHECK(!ps.WasPreSent(kMatch, 102));
+    CHECK(ps.ShouldPreSend(kMatch, 0));     // wraparound: tick 0xFFFFFFFF -> next_tick 0
+    ps.OnAdvanced(kMatch, 0xFFFFFFFFu);     // still stalled at 0xFFFFFFFF
+    CHECK(ps.WasPreSent(kMatch, 0));
+    ps.OnAdvanced(kMatch, 0);               // advanced to 0: cleared
+    CHECK(!ps.WasPreSent(kMatch, 0));
   }
   CHECK(NoneBothWays(TwoMembers(), kThird, true));  // a watcher
   CHECK(NoneBothWays(TwoMembers(), 0, true));       // no local id

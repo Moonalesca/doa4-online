@@ -110,6 +110,11 @@ class Session {
   Session& operator=(const Session&) = delete;
   ~Session();  // Close()
 
+  // Optional early-send hook called at the top of frame f (BEFORE HashRows / det::OnFrame): queues this side's local
+  // input for f + delay and flushes it onto the wire via gekko_->Poll() without advancing GekkoNet, overlapping local
+  // hashing / audio-boundary work with network transit. Frame(f, ...) then skips the duplicate AddLocalInput.
+  void SendLocalEarly(int32_t f, const Pad& local);
+
   // The frame hook, main thread, AFTER det::OnFrame(f) (R1). `checksum_entering` = FoldChecksum of the state
   // entering f, mixed with the worker mode this process decided (exec::WithWorkerMode, lockstep port B3); `local` = this
   // side's pad for frame f + delay. Blocks until frame f's inputs are confirmed or the session ends. Every call that
@@ -160,6 +165,7 @@ class Session {
   bool frame0_started_ = false;
   uint64_t frame0_begin_us_ = 0;
   uint32_t holds_ = 0;
+  int32_t early_sent_frame_ = -1;
 };
 
 }  // namespace doa4::np::live

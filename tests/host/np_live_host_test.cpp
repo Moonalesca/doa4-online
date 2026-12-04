@@ -1320,6 +1320,32 @@ static void TestMagicZero() {
   }
 }
 
+// Early-send overlap (np_live.h SendLocalEarly): calling SendLocalEarly(f, local) before Frame(f, ce, local)
+// transmits the local input immediately without advancing GekkoNet, does not double-add in Frame(), and advances
+// cleanly to the exact same final state on both sides.
+static void TestSendLocalEarly() {
+  Group("SendLocalEarly: transmits before Frame(), zero double-add, identical state");
+  World w;
+  w.label = "send_local_early";
+  w.a[0].frames = w.a[1].frames = 60;
+  for (int s = 0; s < 2; ++s) {
+    w.a[s].before_frame = [s](Actor& me, int32_t f) {
+      me.live->SendLocalEarly(f, LocalPad(s, f));
+    };
+  }
+  Setup(w);
+  Run(w);
+  for (int s = 0; s < 2; ++s) {
+    CHECKF(w.a[s].results.size() == 60, "side %d: only %zu frames", s, w.a[s].results.size());
+    const live::FrameResult* r = Last(w.a[s]);
+    CHECKF(r && r->ok, "side %d: ended %s (%s)", s, r ? EndName(r->end) : "-", r ? r->why.c_str() : "");
+    CHECKF(w.a[s].gk.local_inputs_added() == 60, "side %d: local_inputs_added %u (want 60)", s,
+           w.a[s].gk.local_inputs_added());
+  }
+  CHECKF(w.a[0].state == w.a[1].state, "states diverged: %016llX vs %016llX",
+         (unsigned long long)w.a[0].state, (unsigned long long)w.a[1].state);
+}
+
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   for (int i = 1; i < argc; ++i)
@@ -1336,6 +1362,7 @@ int main(int argc, char** argv) {
     }
   });
   TestLockstep();
+  TestSendLocalEarly();
   TestShortWait();
   TestHold();
   TestLost();

@@ -175,8 +175,8 @@ uint32_t ArrivalTable::LastNoteSeq(uint64_t sender) const {
 void ArrivalTable::Clear() { n_rows_ = 0; }
 
 bool ShouldWait(const WaitInputs& w) {
-  return w.online_room && w.in_scope && w.state == 3 && w.members == 2 && w.end_armed == 0 && w.local_is_member &&
-         !w.others_ready && w.cap_ms > 0;
+  return w.online_room && w.in_scope && w.state == 3 && w.members >= 2 && w.members <= kNmMaxIds &&
+         w.end_armed == 0 && w.local_is_member && !w.others_ready && w.cap_ms > 0;
 }
 
 bool GiveUp::Armed(uint32_t last_note_seq) {
@@ -388,8 +388,14 @@ bool MeterWindow::Due(int64_t now_us) {
 FrameWaitOut FrameWait(const WaitInputs& w, const NetmatchView& v, const LocalMember& me, GiveUp& giveup,
                        const std::function<uint32_t(uint64_t sender)>& last_input_seq,
                        const std::function<WaitResult()>& run_wait) {
-  // The OTHER member's sequence number, read once (used only with 2 members: F14).
-  const uint32_t seq = (v.members == 2 && me.is_member && me.index < 2) ? last_input_seq(v.ids[1 - me.index]) : 0;
+  // Sum of every remote member's LastInputSeq (for 2 members: identical to last_input_seq(other); for 3-4 members:
+  // rises whenever any remote fighter delivers a new input).
+  uint32_t seq = 0;
+  if (v.members >= 2 && v.members <= kNmMaxIds && me.is_member && me.index < v.members) {
+    for (uint32_t i = 0; i < v.members; ++i) {
+      if (i != me.index) seq += last_input_seq(v.ids[i]);
+    }
+  }
   FrameWaitOut out;
   if (ShouldWait(w) && giveup.Armed(seq)) {  // ShouldWait first: Armed only on a frame that waits
     const WaitResult r = run_wait();
@@ -404,16 +410,43 @@ FrameWaitOut FrameWait(const WaitInputs& w, const NetmatchView& v, const LocalMe
   return out;
 }
 
+bool PreSendTracker::ShouldPreSend(uint64_t match_id, uint32_t next_tick) {
+  if (active_ && match_id_ == match_id && next_tick_ == next_tick) return false;
+  active_ = true;
+  match_id_ = match_id;
+  next_tick_ = next_tick;
+  return true;
+}
+
+bool PreSendTracker::WasPreSent(uint64_t match_id, uint32_t next_tick) const {
+  return active_ && match_id_ == match_id && next_tick_ == next_tick;
+}
+
+void PreSendTracker::OnAdvanced(uint64_t match_id, uint32_t tick_after) {
+  if (!active_) return;
+  if (match_id != match_id_ || static_cast<int32_t>(tick_after - next_tick_) >= 0) {
+    active_ = false;
+  }
+}
+
+void PreSendTracker::Reset() { active_ = false; }
+
 // ---- Task 8a (see rpo_match.h for the rules) ----
 
 StepClass ClassifyStep(const NetmatchView& v, uint64_t local_id, bool online_room,
                        const std::function<bool(uint64_t sender, uint32_t frame)>& has_input) {
   const LocalMember me = FindLocal(v, local_id);
-  if (!online_room || v.state != 3 || v.members != 2 || !me.is_member) return StepClass::kNone;
-  const uint32_t other = 1 - me.index;  // members == 2, so FindLocal's index is 0 or 1
-  const uint32_t t = v.tick + 1;        // the next lockstep tick (wraps)
-  if (v.bits[t & 31] & (1u << other)) return StepClass::kBit;
-  return has_input(v.ids[other], t) ? StepClass::kTable : StepClass::kNeither;
+  if (!online_room || v.state != 3 || v.members < 2 || v.members > kNmMaxIds || !me.is_member) return StepClass::kNone;
+  const uint32_t t = v.tick + 1;  // the next lockstep tick (wraps)
+  const uint8_t bits = v.bits[t & 31];
+  bool any_table = false;
+  for (uint32_t i = 0; i < v.members; ++i) {
+    if (i == me.index) continue;
+    if (bits & (1u << i)) continue;
+    if (!has_input(v.ids[i], t)) return StepClass::kNeither;
+    any_table = true;
+  }
+  return any_table ? StepClass::kTable : StepClass::kBit;
 }
 
 bool ShouldTake(StepClass cls, const NetmatchView& v, bool in_scope, int cap_ms) {

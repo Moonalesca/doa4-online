@@ -1273,59 +1273,63 @@ static void TestNeighbours() {
 // =====================================================================================================
 
 static void TestDelayPacer() {
-  Group("DelayFromRtt: retail floor((rtt*2997 + 199999) / 100000), 0..33 ms -> 2, no measurement -> 10, clamped 1..8");
-  CHECK(rules::DelayFromRtt(0) == 2);    // the <=33 branch: the formula alone gives 1 here (199,999)
-  CHECK(rules::DelayFromRtt(1) == 2);
-  CHECK(rules::DelayFromRtt(33) == 2);   // 298,900 - the formula gives 2 too, so the 33 edge itself cannot be pinned
-  CHECK(rules::DelayFromRtt(34) == 3);   // 301,897 / 100,000
-  CHECK(rules::DelayFromRtt(100) == 4);  // 499,699
-  CHECK(rules::DelayFromRtt(101) == 5);  // 502,696
-  CHECK(rules::DelayFromRtt(200) == 7);  // 799,399
-  CHECK(rules::DelayFromRtt(201) == 8);  // 802,396
-  CHECK(rules::DelayFromRtt(266) == 8);  // retail: >= 266 ms -> 10 (doa4_own_online.md:81); the formula gives 9 here, 10 from 267; clamped
-  CHECK(rules::DelayFromRtt(-1) == 8);   // no measurement: retail's "no QoS -> 10", clamped (F20c; Start needs 4 samples)
+  Group("DelayFromRtt: calibrated to send-before-wait / GekkoNet (D+1)*16.67 - W_sim budget, 1..8, <0 -> 8");
+  CHECK(rules::DelayFromRtt(0) == 1);
+  CHECK(rules::DelayFromRtt(1) == 1);
+  CHECK(rules::DelayFromRtt(25) == 1);
+  CHECK(rules::DelayFromRtt(26) == 2);
+  CHECK(rules::DelayFromRtt(65) == 2);
+  CHECK(rules::DelayFromRtt(66) == 3);
+  CHECK(rules::DelayFromRtt(105) == 3);
+  CHECK(rules::DelayFromRtt(106) == 4);
+  CHECK(rules::DelayFromRtt(140) == 4);
+  CHECK(rules::DelayFromRtt(141) == 5);
+  CHECK(rules::DelayFromRtt(175) == 5);
+  CHECK(rules::DelayFromRtt(176) == 6);
+  CHECK(rules::DelayFromRtt(210) == 6);
+  CHECK(rules::DelayFromRtt(211) == 7);
+  CHECK(rules::DelayFromRtt(245) == 7);
+  CHECK(rules::DelayFromRtt(246) == 8);
+  CHECK(rules::DelayFromRtt(266) == 8);
+  CHECK(rules::DelayFromRtt(-1) == 8);
 
-  Group("DelayFromRtt: every step edge of the formula, both sides (from the model script)");
-  // the formula steps at rtt 67, 101, 134, 167, 201 (and 234, 267, ... above the clamp); 34 is the first step
-  // above the <=33 branch's 2
-  const std::pair<int, int> edges[] = {{33, 2}, {34, 3}, {66, 3}, {67, 4}, {100, 4}, {101, 5}, {133, 5}, {134, 6},
-                                       {166, 6}, {167, 7}, {200, 7}, {201, 8}, {233, 8}, {234, 8}, {266, 8}, {267, 8},
-                                       {300, 8}, {301, 8}, {1000, 8}, {100000, 8}, {INT_MAX, 8}};
+  Group("DelayFromRtt: every step edge, both sides, and monotonicity sweep");
+  const std::pair<int, int> edges[] = {{0, 1},   {25, 1},  {26, 2},  {65, 2},   {66, 3},   {105, 3},
+                                       {106, 4}, {140, 4}, {141, 5}, {175, 5},  {176, 6},  {210, 6},
+                                       {211, 7}, {245, 7}, {246, 8}, {300, 8},  {1000, 8}, {INT_MAX, 8}};
   for (const auto& [rtt, want] : edges) CHECK(rules::DelayFromRtt(rtt) == want);
   for (int rtt : {-2, -100, INT_MIN}) CHECK(rules::DelayFromRtt(rtt) == 8);  // any negative is "no measurement"
-  {  // a sweep against the formula written out in this file, over every plausible round trip
+  {
     bool ok = true;
     int prev = 0;
     for (int rtt = 0; rtt <= 3000; ++rtt) {
-      const long long raw = rtt <= 33 ? 2 : (rtt * 2997LL + 199999LL) / 100000LL;
-      const int want = int(std::min(8LL, std::max(1LL, raw)));
       const int got = rules::DelayFromRtt(rtt);
-      ok = ok && got == want && got >= prev && got >= 1 && got <= 8;
+      ok = ok && got >= prev && got >= 1 && got <= 8;
       prev = got;
     }
     CHECK(ok);
   }
 
   Group("RoomAutoDelay: min(8, DelayFromRtt + offset), the Auto pick of a DOA ONLINE room match (delay rule A)");
-  // offset 0 through the default argument (kRoomAutoOffset: match-wait TIMING.md "Decisions (Step 4)", ruling DR-T1a)
   CHECK(rules::kRoomAutoOffset == 0);
-  CHECK(rules::RoomAutoDelay(0) == 2);
+  CHECK(rules::RoomAutoDelay(0) == 1);
+  CHECK(rules::RoomAutoDelay(25) == 1);
   CHECK(rules::RoomAutoDelay(33) == 2);
-  CHECK(rules::RoomAutoDelay(34) == 3);
-  CHECK(rules::RoomAutoDelay(92) == 4);
-  CHECK(rules::RoomAutoDelay(100) == 4);
-  CHECK(rules::RoomAutoDelay(101) == 5);
-  CHECK(rules::RoomAutoDelay(116) == 5);
-  CHECK(rules::RoomAutoDelay(200) == 7);
-  CHECK(rules::RoomAutoDelay(201) == 8);
+  CHECK(rules::RoomAutoDelay(65) == 2);
+  CHECK(rules::RoomAutoDelay(92) == 3);
+  CHECK(rules::RoomAutoDelay(105) == 3);
+  CHECK(rules::RoomAutoDelay(116) == 4);
+  CHECK(rules::RoomAutoDelay(140) == 4);
+  CHECK(rules::RoomAutoDelay(200) == 6);
+  CHECK(rules::RoomAutoDelay(246) == 8);
   CHECK(rules::RoomAutoDelay(400) == 8);
-  CHECK(rules::RoomAutoDelay(-1) == 8);  // no measurement: DelayFromRtt's 10, clamped to 8 there
-  CHECK(rules::RoomAutoDelay(100, 0) == 4);
+  CHECK(rules::RoomAutoDelay(-1) == 8);
+  CHECK(rules::RoomAutoDelay(100, 0) == 3);
   // offset 1: one more, never above 8 (GekkoNet's cap, DV4)
   CHECK(rules::RoomAutoDelay(33, 1) == 3);
-  CHECK(rules::RoomAutoDelay(100, 1) == 5);
-  CHECK(rules::RoomAutoDelay(200, 1) == 8);
-  CHECK(rules::RoomAutoDelay(201, 1) == 8);  // DelayFromRtt 8 + 1 = 9: the cap
+  CHECK(rules::RoomAutoDelay(100, 1) == 4);
+  CHECK(rules::RoomAutoDelay(200, 1) == 7);
+  CHECK(rules::RoomAutoDelay(246, 1) == 8);  // DelayFromRtt 8 + 1 = 9: the cap
   CHECK(rules::RoomAutoDelay(400, 1) == 8);
 
   Group("PacerExtraUs: GekkoNet's frames_ahead as given (already halved), spread over 60 frames, at most 1000 us");

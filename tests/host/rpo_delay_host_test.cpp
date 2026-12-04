@@ -95,7 +95,7 @@ static void LastMatchStore() {
 }
 
 static void MarkRoundTrip() {
-  for (int n = 2; n <= 8; ++n) {
+  for (int n = 1; n <= 8; ++n) {
     CHECK(dl::Unmark(dl::Mark(n)) == std::optional<int>(n));
     CHECK(dl::Mark(n) != 0);
     CHECK(dl::Mark(n) > 10);
@@ -106,7 +106,7 @@ static void UnmarkRefuses() {
   for (uint32_t v = 0; v <= 10; ++v) CHECK(!dl::Unmark(v).has_value());  // every game wish, the reset's 3, the game's 0
   CHECK(!dl::Unmark(0xFFFFFFFFu).has_value());
   CHECK(!dl::Unmark(dl::kMarkTag).has_value());            // low half 0
-  CHECK(dl::Unmark(dl::kMarkTag | 1u) == std::optional<int>(2));  // an older F1 build's 1 plays as 2 (R5c-5)
+  CHECK(dl::Unmark(dl::kMarkTag | 1u) == std::optional<int>(1));  // delay 1 is legal (1-8)
   CHECK(!dl::Unmark(dl::kMarkTag | 9u).has_value());       // low half 9
   CHECK(!dl::Unmark(dl::kMarkTag | 0xFFFFu).has_value());  // low half 0xFFFF
   CHECK(!dl::Unmark(0x46320002u).has_value());             // another tag (low half 2: in range)
@@ -116,11 +116,11 @@ static void UnmarkRefuses() {
 static void ManualFramesClamps() {
   CHECK(!dl::ManualFrames(true, 4).has_value());
   CHECK(dl::ManualFrames(false, 4) == std::optional<int>(4));
-  CHECK(dl::ManualFrames(false, 1) == std::optional<int>(2));  // a saved 1 plays as 2 (Task 5c)
+  CHECK(dl::ManualFrames(false, 1) == std::optional<int>(1));  // delay 1 is now legal (1-8)
   CHECK(dl::ManualFrames(false, 2) == std::optional<int>(2));
   CHECK(dl::ManualFrames(false, 8) == std::optional<int>(8));
-  CHECK(dl::ManualFrames(false, 0) == std::optional<int>(2));
-  CHECK(dl::ManualFrames(false, -5) == std::optional<int>(2));
+  CHECK(dl::ManualFrames(false, 0) == std::optional<int>(1));
+  CHECK(dl::ManualFrames(false, -5) == std::optional<int>(1));
   CHECK(dl::ManualFrames(false, 9) == std::optional<int>(8));
   CHECK(dl::ManualFrames(false, 99) == std::optional<int>(8));
 }
@@ -187,7 +187,7 @@ static void FighterMarkRefuses() {
   CHECK(!dl::UnmarkFighter(0x46320000u).has_value());  // wish 0, frames 0
   CHECK(!dl::UnmarkFighter(0x46320002u).has_value());  // wish 0
   CHECK(!dl::UnmarkFighter(0x46320100u).has_value());  // frames 0
-  CHECK(!dl::UnmarkFighter(0x46320101u).has_value());  // frames 1
+  CHECK(dl::UnmarkFighter(0x46320101u) == std::optional<dl::FighterMarked>(dl::FighterMarked{1, 1}));  // frames 1 legal
   CHECK(!dl::UnmarkFighter(0x46320109u).has_value());  // frames 9
   CHECK(!dl::UnmarkFighter(0x46320B02u).has_value());  // wish 11
   CHECK(!dl::UnmarkFighter(0x46330102u).has_value());  // another tag, both fields legal
@@ -387,11 +387,10 @@ static void PlanLeadRules() {
     dl::LeadPlan p = Plan(true, true, 2, dl::Mark(5), {});
     CHECK(p.frames == std::optional<int>(2) && p.source == Source::kHostSelf && p.marked == 1);
   }
-  {  // (l) Task 5c, ruling R5c-5: a word holding kMarkTag | 1 (a room host on an older F1 build, same build id) is a
-     // marker that plays as 2, so the lead writes 2 and the game's max never sees the marker value
+  {  // (l) a word holding kMarkTag | 1 plays as 1 (manual range 1-8)
     std::array<uint32_t, 1> w = {dl::kMarkTag | 1u};
     dl::LeadPlan p = Plan(true, false, std::nullopt, 4, w);
-    CHECK(p.frames == std::optional<int>(2) && p.source == Source::kWord && p.word == 1 && p.marked == 1);
+    CHECK(p.frames == std::optional<int>(1) && p.source == Source::kWord && p.word == 1 && p.marked == 1);
   }
 }
 
@@ -514,10 +513,10 @@ static void NeverZero() {
     CHECK(v != 0);
     std::optional<int> n = dl::Unmark(v);
     std::optional<dl::FighterMarked> f = dl::UnmarkFighter(v);
-    CHECK((n.has_value() && *n >= 2 && *n <= 8) || (f.has_value() && f->frames >= 2 && f->frames <= 8));
+    CHECK((n.has_value() && *n >= 1 && *n <= 8) || (f.has_value() && f->frames >= 1 && f->frames <= 8));
   }
   for (const std::optional<int>& f : g_plan_frames) {
-    if (f) CHECK(*f >= 2 && *f <= 8);
+    if (f) CHECK(*f >= 1 && *f <= 8);
   }
 }
 
@@ -530,7 +529,7 @@ static void Constants() {
   CHECK(dl::kModeMask == 0x80000001u);   // 11:20329-20338
   CHECK(dl::kMarkTag == 0x46310000u);    // "F1" in the high half
   CHECK(dl::kMarkTagMask == 0xFFFF0000u);
-  CHECK(dl::kMinFrames == 2);
+  CHECK(dl::kMinFrames == 1);
   CHECK(dl::kMaxFrames == 8);
   CHECK(dl::kMaxWords == 3);
 }

@@ -1444,17 +1444,17 @@ static void TestClosesLobbyForRoom() {
 static void TestRoomPingLines() {
   In in;
   in.retail_room = true;
-  in.room_pings = {{"AKIRA", 92u}, {"KASUMI", 33u}, {"LEON", 34u}};
-  const std::vector<std::string> want = {"AKIRA: ping 92 ms, auto input delay = 4 frames",
+  in.room_pings = {{"AKIRA", 92u}, {"KASUMI", 33u}, {"LEON", 25u}};
+  const std::vector<std::string> want = {"AKIRA: ping 92 ms, auto input delay = 3 frames",
                                          "KASUMI: ping 33 ms, auto input delay = 2 frames",
-                                         "LEON: ping 34 ms, auto input delay = 3 frames"};
+                                         "LEON: ping 25 ms, auto input delay = 1 frames"};
   CHECK(Describe(in).room_ping_lines == want);  // (a)
-  CHECK(doa4::np::rules::DelayFromRtt(92) == 4 && doa4::np::rules::DelayFromRtt(33) == 2 &&
-        doa4::np::rules::DelayFromRtt(34) == 3);
-  CHECK(doa4::np::rules::RoomAutoDelay(92) == 4 && doa4::np::rules::RoomAutoDelay(33) == 2 &&
-        doa4::np::rules::RoomAutoDelay(34) == 3);
-  const std::vector<std::pair<uint32_t, int>> rows = {{0, 2},   {1, 2},   {33, 2},   {116, 5},
-                                                      {233, 8}, {234, 8}, {1000, 8}, {65535, 8}};
+  CHECK(doa4::np::rules::DelayFromRtt(92) == 3 && doa4::np::rules::DelayFromRtt(33) == 2 &&
+        doa4::np::rules::DelayFromRtt(25) == 1);
+  CHECK(doa4::np::rules::RoomAutoDelay(92) == 3 && doa4::np::rules::RoomAutoDelay(33) == 2 &&
+        doa4::np::rules::RoomAutoDelay(25) == 1);
+  const std::vector<std::pair<uint32_t, int>> rows = {{0, 1},   {1, 1},   {25, 1},   {33, 2},   {116, 4},
+                                                      {233, 7}, {246, 8}, {1000, 8}, {65535, 8}};
   for (const auto& [ms, frames] : rows) {
     CHECK(doa4::np::rules::DelayFromRtt(int(ms)) == frames);
     CHECK(doa4::np::rules::RoomAutoDelay(int(ms)) == frames);
@@ -1468,7 +1468,7 @@ static void TestRoomPingLines() {
   }
   // (b) no value: no number and no delay, beside a member with 0 ms, whose 0 is a value
   in.room_pings = {{"NINA", std::nullopt}, {"ZERO", 0u}};
-  const std::vector<std::string> want_b = {"NINA: measuring", "ZERO: ping 0 ms, auto input delay = 2 frames"};
+  const std::vector<std::string> want_b = {"NINA: measuring", "ZERO: ping 0 ms, auto input delay = 1 frames"};
   CHECK(Describe(in).room_ping_lines == want_b);
   // (d) outside a DOA ONLINE room: none, whatever the entries
   in.retail_room = false;

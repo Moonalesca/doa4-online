@@ -1507,6 +1507,33 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
   if (f == 0) ForceStash(ctx, base);
   TitleMaskFrame(f);
 
+  // Sample and transmit local input for f + delay BEFORE HashRows (256 KB) and det::OnFrame (AudioStep up to 12 ms),
+  // so our input packet flies over the wire while local hashing and middleware boundaries run in parallel.
+  Pad local;
+  std::vector<ScriptEvent::Kind> fired;
+  if (s.local_script) {
+    const FrameInput in = s.queue.Next(f, &fired);
+    local = in.pad[s.slot];
+    // Task 9b (HK54, test dir only): from frame F the pad comes from the device as in the scriptless branch below
+    // (neutral when there is no reader or it returns false); the script's events fired above still act below.
+    if (LocalPadFromDevice(s.local_script, s.local_pad_from, f)) {
+      local = Pad{};
+      if (s.host.read_local_pad) {
+        Pad p;
+        if (s.host.read_local_pad(&p)) local = p;
+      }
+      if (!s.local_pad_device_logged) {
+        s.local_pad_device_logged = true;
+        Log("test: local pad from the device at frame " + std::to_string(f));
+      }
+    }
+  } else if (s.host.read_local_pad) {
+    Pad p;
+    if (s.host.read_local_pad(&p)) local = p;
+  }
+  local = TitleMaskLocalPad(s, f, local);  // before the pad enters the lockstep (np_title_mask.h)
+  s.live->SendLocalEarly(int32_t(f), local);
+
   // (1) the state entering f, and its checksum
   const double h0 = Now(s);
   HashRows(s, base, f);
@@ -1573,30 +1600,7 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
   // quit of this frame is not acted on) and before step 6 hands this frame's checksum and input to the other PC.
   if (EndOnWorkerRequest(s, f)) return;
 
-  // (5) the local pad
-  Pad local;
-  std::vector<ScriptEvent::Kind> fired;
-  if (s.local_script) {
-    const FrameInput in = s.queue.Next(f, &fired);
-    local = in.pad[s.slot];
-    // Task 9b (HK54, test dir only): from frame F the pad comes from the device as in the scriptless branch below
-    // (neutral when there is no reader or it returns false); the script's events fired above still act below.
-    if (LocalPadFromDevice(s.local_script, s.local_pad_from, f)) {
-      local = Pad{};
-      if (s.host.read_local_pad) {
-        Pad p;
-        if (s.host.read_local_pad(&p)) local = p;
-      }
-      if (!s.local_pad_device_logged) {
-        s.local_pad_device_logged = true;
-        Log("test: local pad from the device at frame " + std::to_string(f));
-      }
-    }
-  } else if (s.host.read_local_pad) {
-    Pad p;
-    if (s.host.read_local_pad(&p)) local = p;
-  }
-  local = TitleMaskLocalPad(s, f, local);  // before the pad enters the lockstep (np_title_mask.h)
+  // (5) script events (local pad was sampled and sent early before HashRows / det::OnFrame above)
   bool shot = false;
   for (ScriptEvent::Kind k : fired) {
     if (k == ScriptEvent::kShot) shot = true;
