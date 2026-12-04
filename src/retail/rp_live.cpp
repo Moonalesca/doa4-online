@@ -1835,7 +1835,7 @@ uint32_t SessionSearch(uint32_t buffer) {
   return code;
 }
 
-std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer, uint32_t) {
+std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer, uint32_t length) {
   State& s = St();
   // Task 14, the kOnline branch (wiring, compiled by t14a, run first by Task 18): XSessionDelete, leave, start and end
   // are reported to the server (rpo_live.h Report, fire and forget); the SDK answers them as before (no value here), on
@@ -1896,11 +1896,23 @@ std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer
     return StringVerify(buffer);
   }
   if (const auto it = s.answers.xmsg.find({app, message}); it != s.answers.xmsg.end()) return it->second;
-  // XLIVEBASE 0x0005800E (mute-list query, sub_82965258) is polled every frame in DOA ONLINE rooms.
-  // XLiveBaseApp::DispatchMessageSync falls through to REXKRNL_ERROR and returns X_E_FAIL without
-  // touching the buffer (~75 error-log flushes/sec on the main thread). Return the identical X_E_FAIL
-  // directly here to silence the log storm with zero guest-state change.
-  if (app == kFileXmsgAppXlivebase && message == 0x0005800Eu) return 0x80004005u;
+  // XLIVEBASE 0x0005800E (XUserMuteListQuery, sub_82965258):
+  //   arg1 (buffer) = { be<u32> user_index, u32 pad, be<u64> remote_xuid, be<u32> out_result }
+  //   arg2 (length) = guest pointer to BOOL pfOnMuteList
+  // sub_82965258 initializes out_result=0 and returns out_result (ignoring XMsgInProcessCall's
+  // return value). Always write 0 (FALSE, not muted) to *pfOnMuteList and 0 (ERROR_SUCCESS) to
+  // out_result so lobby chat send/receive (sub_8242DCE0 / sub_8242DE80) never read uninitialized
+  // stack garbage and treat remote players as muted.
+  if (app == kFileXmsgAppXlivebase && message == 0x0005800Eu) {
+    if (length != 0 && Mapped(length, 4, rex::memory::PageAccess::kReadWrite)) {
+      rex::memory::store_and_swap<uint32_t>(Host(length), 0u);
+    }
+    if (buffer != 0 && buffer <= 0xFFFFFFECu &&
+        Mapped(buffer + 16, 4, rex::memory::PageAccess::kReadWrite)) {
+      rex::memory::store_and_swap<uint32_t>(Host(buffer + 16), 0u);
+    }
+    return 0u;
+  }
   return std::nullopt;
 }
 
