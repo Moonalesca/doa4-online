@@ -8752,8 +8752,8 @@ def test_rp_pair_server_set_run(root):
     if calls:
         a = calls[0][1]
         check(len(a) == 8 and a[0] == "--run-dir" and rp_same(a[1], d)
-              and a[2:] == ["--build", "m1-dev", "--set", "tcp_conns=1", "--set", "handshakes=2"],
-              f"rp_pair server set run: start --run-dir D --build m1-dev --set tcp_conns=1 --set handshakes=2: {a}")
+              and a[2:] == ["--build", "m1-dev2", "--set", "tcp_conns=1", "--set", "handshakes=2"],
+              f"rp_pair server set run: start --run-dir D --build m1-dev2 --set tcp_conns=1 --set handshakes=2: {a}")
     lines = v.splitlines()
     at = [i for i, l in enumerate(lines) if l.startswith("server sets: ")]
     check(rp_srv_line(v, "server sets") == "tcp_conns=1 handshakes=2" and len(at) == 1 and at[0] > 0
@@ -8767,7 +8767,7 @@ def test_rp_pair_server_set_run(root):
                                        server_dir=os.path.join(root, "np_runs", "srv2"), FAKE_RPO_START_FAIL="bound")
     v = rp_verdict(runs, "sc")
     calls, _ = rp_srv_calls(d2)
-    check(code == 2 and len(calls) >= 1 and calls[0][1][2:] == ["--build", "m1-dev", "--room-cap", "3", "--set",
+    check(code == 2 and len(calls) >= 1 and calls[0][1][2:] == ["--build", "m1-dev2", "--room-cap", "3", "--set",
                                                                 "max_rooms_per_addr=4", "--set", "tcp_conns_per_addr=1"],
           f"rp_pair server set run: the --set pairs come after --room-cap 3: exit {code} {calls}\n{out}")
     check(rp_srv_line(v, "server sets") == "max_rooms_per_addr=4 tcp_conns_per_addr=1 (server not started)",
@@ -8777,7 +8777,7 @@ def test_rp_pair_server_set_run(root):
                                        server_dir=os.path.join(root, "np_runs", "srv3"), FAKE_RPO_START_FAIL="bound")
     v = rp_verdict(runs, "sn")
     calls, _ = rp_srv_calls(d3)
-    check(code == 2 and len(calls) >= 1 and calls[0][1][2:] == ["--build", "m1-dev", "--room-cap", "3"]
+    check(code == 2 and len(calls) >= 1 and calls[0][1][2:] == ["--build", "m1-dev2", "--room-cap", "3"]
           and not any(l.startswith("server sets") for l in v.splitlines()),
           f"rp_pair server set run: without --server-set no --set and no line: exit {code} {calls}\n{v}\n{out}")
 
