@@ -3,22 +3,20 @@
 ## 0.3.9 (not released yet)
 
 ### New
-- **DOA ONLINE is back: the game's own online mode, with public rooms.** Pick **DOA ONLINE** on MODE SELECT. The game
-  signs in to a server that stands in for Xbox Live, so you can use the game's own lobbies, rooms and ranking boards. It
-  is on for everyone, with nothing to set up. Every match played through a public lobby is ranked. Private matches
-  through a lobby code still work as before (Esc menu > **Online** tab) and don't affect your rank. Both players need
-  the same release.
-- **Ranks may be reset later.** The project owner may reset all ranks in the future, for example when rollback netcode
-  is released. Avatars, lobbies, cosmetics and Zack cash are never reset.
+- **DOA ONLINE is back: the game's own online mode, with public rooms of up to 6 players.** Pick **DOA ONLINE** on
+  MODE SELECT. The game signs in to a server that stands in for Xbox Live, so you can use the game's own lobbies, rooms
+  and ranking boards. It is on for everyone, with nothing to set up. Every match played through a public lobby is
+  ranked; private matches through a lobby code still work as before (Esc menu > **Online** tab) and don't affect your
+  rank. The project owner may reset all ranks in the future, for example when rollback netcode is released; avatars,
+  lobbies, cosmetics and Zack cash are never reset. Both players need the same release.
 - **No voice chat.** There is no voice chat. You can type messages to other players only in the avatar lobby, after you
   leave the match queue.
-- **Rooms hold up to 6 players.**
-- **Everything is unlocked in DOA ONLINE rooms.** In a room, every character, every costume and the stages Nassau
-  Station, Biolab Core and Tatami are open for everyone, whatever each player has unlocked, and all stages are offered
-  in Tag battle. Your own save is not changed by this. Left out: Alpha-152, costumes imported from other games (DOA2U,
-  DOAX2), the colour costumes, the extra kimonos, the opera dress and Christie's extra costume. Extra costumes are
-  planned for DOA ONLINE later, once the public lobbies are more polished. A costume bought in Zack's Shop is still
-  saved to your game as before.
+- **Everything from retail Dead or Alive 4 is unlocked in DOA ONLINE rooms.** In a room, every character and costume
+  of retail Dead or Alive 4 and the stages Nassau Station, Biolab Core and Tatami are open for everyone, whatever each
+  player has unlocked, and all stages are offered in Tag battle. Your own save is not changed by this. Not included:
+  Alpha-152, the extra kimonos, the opera dress, Christie's extra costume, and costumes that are not from retail Dead or
+  Alive 4 (DOA2U costumes, DOAX2 swimsuits and the colour costumes). Extra costumes are planned for DOA ONLINE later,
+  once the public lobbies are more polished. A costume bought in Zack's Shop is still saved to your game as before.
 - **Matches in rooms wait for the other player's input instead of skipping a moment.** If the other fighter's input is
   late, your game waits a few milliseconds inside the frame (at most 16 ms) instead of dropping a step, and each input
   is also sent again with the last few, so one lost packet costs nothing.
@@ -31,9 +29,9 @@
   typed), digits and single spaces; the first character is a letter; no space at the start or the end and no two
   spaces in a row. Gamertags in room lists and on the ranking boards show as typed. Every gamertag that worked before
   still works. Two players can use the same gamertag.
-- **The ranking boards load before they show.** Survival, Time Attack, the world rankings and the other boards are
-  downloaded when you sign in. WORLD RANKING > Popularity and > Strength say "World rankings are not available yet."
-  (the server keeps no world vote totals yet).
+- **Online leaderboards are live.** Survival, Time Attack and the other ranking boards hold every player's results on
+  the DOA ONLINE server, so you can see where you rank against everyone. WORLD RANKING > Popularity and > Strength are
+  not available yet.
 - **DOA2U costumes, from your own copy of Dead or Alive 2 Ultimate (the NTSC version).** Like the DOAX2 swimsuits,
   the game builds them on your PC from your own disc image or folder: on the first start (the setup screen's DOA2U
   step, under the swimsuits) or any time in the Esc menu (**Extras** tab, **Import DOA2U costumes...**). The first
@@ -67,8 +65,6 @@
   will be lost." (in an online session also "You will leave the online session."; while a DOA2U or DOAX2 costume
   import is running, also that the import will stop and is offered again at the next start): **Quit** closes the
   game, and **Cancel** (highlighted first) or the controller's **B** goes back to the menu.
-- **The controller reaches Quit Game from the Online tab.** In the Esc menu, with the **Online** tab's name
-  highlighted, **Right** goes to **Quit Game**, and **Left** comes back to the tab.
 - **Alpha-152's teleport light takes her colour costume's colour.** In one of her colour costumes, the light of her
   teleport is drawn in that costume's colour instead of the retail teal, for each fighter on its own (also in Tag,
   online and in replays).
