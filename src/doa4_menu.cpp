@@ -1355,6 +1355,7 @@ void MenuDialog::DrawExtrasTab() {
   }
 
   ImGui::SeparatorText("Game tweaks");
+  const bool rpo_room_locked = host_.rpo_in_room && host_.rpo_in_room();
   for (const size_t i : tweaks::kMenuOrder) {
     const tweaks::Tweak& tweak = tweaks::AllTweaks()[i];
     if (i == tweaks::kHelenaOpera) {
@@ -1362,10 +1363,14 @@ void MenuDialog::DrawExtrasTab() {
       ImGui::TextWrapped(
           "Added after each character's own costumes. Turning one on also unlocks that character's other costumes. "
           "Re-enter character select to see the change.");
+      if (rpo_room_locked) {
+        ImGui::TextColored(kNoteColor, "Leave the DOA ONLINE room to change extra costumes.");
+      }
     }
     bool on = rex::cvar::Query<bool>(tweak.cvar);
     // A live tweak is applied to guest memory; an at-load-only one (Alpha-152) is only saved, for the next start.
-    ImGui::BeginDisabled((!tweak.at_load_only && !host_.guest) || extras_locked);
+    const bool rpo_costume_locked = !tweak.additions.empty() && rpo_room_locked;
+    ImGui::BeginDisabled((!tweak.at_load_only && !host_.guest) || extras_locked || rpo_costume_locked);
     if (ImGui::Checkbox(tweak.label, &on)) {
       SetTweak(i, on);
     }
@@ -2009,6 +2014,11 @@ void MenuDialog::DrawPhotoTab() {
 bool MenuDialog::SetTweak(size_t index, bool on) {
   const tweaks::Tweak& tweak = tweaks::AllTweaks()[index];
   if (host_.refuse && host_.refuse(std::string("tweak ") + tweak.cvar, &status_)) return false;
+  if (!tweak.additions.empty() && host_.rpo_in_room && host_.rpo_in_room()) {
+    status_ = "Leave the DOA ONLINE room to change extra costumes.";
+    REXLOG_INFO("[doa4][EXTRAS] {} refused: inside a DOA ONLINE room", tweak.cvar);
+    return false;
+  }
   const char* value = on ? "true" : "false";
   // A costume box changes the save: the first backup comes before anything else.
   if (on && !tweak.additions.empty()) {
@@ -2035,6 +2045,8 @@ bool MenuDialog::SetTweak(size_t index, bool on) {
   std::string apply_error = host_.patcher->Apply(*host_.guest, index, on, host_.protect);
   if (!apply_error.empty()) {
     status_ = fmt::format("{}: {}", tweak.label, apply_error);
+  } else if (!tweak.additions.empty() && host_.on_extra_costume_toggled) {
+    host_.on_extra_costume_toggled();
   }
   REXLOG_INFO("[doa4][EXTRAS] {} = {}: {}", tweak.cvar, value,
               apply_error.empty() ? "applied" : apply_error);

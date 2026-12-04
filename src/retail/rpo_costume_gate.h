@@ -50,14 +50,12 @@
 #include <vector>
 
 #include "../doa4_costumes.h"
+#include "rpo_catalog.h"
 
 namespace doa4::rpo::gate {
 
 // The text of an offline start when the capture did not happen (rpo_live.cpp AtPostSetup, R256).
 inline constexpr const char* kNoTablesText = "DOA ONLINE is offline: costume tables could not be read.";
-// The overlay text at the first room entered (once per program run), shown for kOverlayMs.
-inline constexpr const char* kOverlayText = "DOA ONLINE: retail costumes only in this version";
-inline constexpr uint32_t kOverlayMs = 8000;
 inline constexpr size_t kMaxCharacters = 64;
 
 struct RetailMax {
@@ -75,10 +73,15 @@ const RetailMax* CapturedRetailMax();
 
 void OnRoomEntered();
 void OnRoomLeft();
+// True while the game is inside a DOA ONLINE room (from FinishCreate/FinishJoin until leave/delete/UndeliveredCreate).
+bool InRoom();
+// Legacy alias for InRoom() kept for existing callers/tests.
 bool RetailOnly();
-// True exactly once per program run, from the first OnRoomEntered on, and only while RetailOnly() (fix round 2, review
-// F7: an entry undone before the UI tick took it leaves the overlay owed to the next room actually entered).
-bool TakeOverlay();
+
+// True when the active match has at least one fighter wearing a non-retail costume (set at match start in
+// sub_825237A8 for Mode 3 and sub_82523120 for shared select; cleared on OnRoomLeft() and ResetForTest()).
+void SetMatchCustomSync(bool on);
+bool MatchCustomSync();
 
 // min(count, by_character[character]); a locked 0 stays 0; a character at or past max.count gives 0 (the same on both
 // PCs).
@@ -156,6 +159,48 @@ void WriteFixedRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMa
 // [2 + i] = FixedCount(profile_char[i]) when open, else 0; [25] = [26] = 1; every other byte untouched. False
 // (untouched) unless kSnapshotBytes.
 bool WriteFixedSnapshot(std::span<uint8_t> snap, const RetailSelect& s, const RetailMax& max);
+
+// ---- Room select parity with per-player custom costume catalogs (Task 5) ----
+// Open characters get catalog::TotalCountFor(cat, c, max.by_character[c]); non-open characters (including Alpha-152)
+// stay at FixedCount(c, s, max). Empty/null catalog produces retail unlock parity identically to WriteFixedRow.
+void WriteRoomRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMax& max, const catalog::Catalog* cat);
+// Shared-select remote count row (sub_82523C18): for open characters, uses catalog::TotalCountFor(cat, c, max[c]) when
+// `cat` is available; otherwise preserves std::max(row[c], max[c]) so remote custom counts are never clamped down to
+// retail while low saves are still raised to retail parity. Non-open characters stay at FixedCount(c, s, max).
+void WriteSharedRoomRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMax& max,
+                        const catalog::Catalog* cat);
+// Outgoing room unlock snapshot (sub_82523A38): [2 + i] = catalog::TotalCountFor(own_cat, c, max[c]) when open, else 0;
+// [25] = [26] = 1; other bytes untouched. Returns false unless snap.size() == kSnapshotBytes.
+bool WriteRoomSnapshot(std::span<uint8_t> snap, const RetailSelect& s, const RetailMax& max,
+                       const catalog::Catalog* own_cat);
+// RANDOM costume pool inside a DOA ONLINE room: clamps `count` (capped at 255) to
+// catalog::TotalCountFor(cat, character, max.by_character[character]), at least 1.
+uint32_t RandomPoolForRoom(uint8_t character, uint32_t count, const RetailMax& max, const catalog::Catalog* cat);
+
+// Shared-select slot (0..3) <-> room member index (0..N-1) mapping verified in dead_or_alive_4_recomp.20.cpp
+// (sub_8253E7A8 / sub_8253E9B8) and .19.cpp (sub_82523B60). Returns -1 if out of range.
+int SelectSlotForMember(int member, int active_members, bool swap, bool team1_two_players);
+int MemberForSelectSlot(int slot, bool is_tag, bool swap, bool team0_two_players, bool team1_two_players);
+
+// Pure local catalog builder from startup retail maxima, currently active Extras costume boxes, and startup applied
+// custom costume items (colour slots, DOA2U outfits, DOAX2 swimsuits, format 1 library costumes). Excludes Alpha-152
+// (kAlpha152Char) and computes shifted costume_index values whenever Extras boxes toggle.
+struct LocalAppliedItem {
+  uint8_t character = 0;
+  uint32_t costume = 0;  // used directly for replaced entries; appended entries compute live index
+  uint32_t model = 0;    // first_model
+  bool replaced = false;
+  uint8_t underwear = 1;
+  uint8_t rows = 1;
+  std::array<uint8_t, 20> identity{};
+};
+struct LocalExtrasFlags {
+  bool helena_opera = false;
+  bool kokoro_kimonos = false;
+  bool christie_costume = false;
+};
+catalog::Catalog BuildLocalCatalog(const RetailMax& retail_max, const LocalExtrasFlags& extras,
+                                   std::span<const LocalAppliedItem> applied);
 
 struct FixedPick {
   uint8_t character;

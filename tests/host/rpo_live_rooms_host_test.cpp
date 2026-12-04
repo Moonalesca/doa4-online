@@ -400,7 +400,7 @@ static void CreateNeverAnswered(uint32_t base, uint32_t late_at, bool expect_del
   }
   Frame(late_at + 1);  // taken once: nothing more
   CHECK(live::Counters().late_deleted + live::Counters().expired == 1);
-  CHECK(!gate::RetailOnly() && !gate::TakeOverlay());  // Task 21: a late success (or an expired one) does not turn it on
+  CHECK(!gate::RetailOnly());  // Task 21: a late success (or an expired one) does not turn it on
   live::ResetForTest();
 }
 
@@ -764,7 +764,6 @@ static void Undelivered() {
   // Task 21 fix round 1 (R259): an undelivered create never put the game in a room: the gate is off again
   CHECK(!gate::RetailOnly());
   CHECK(g_log.Holds("gate: retail only off (undelivered create, room " + SidHex(sid) + ")"));  // fix round 2 (F4)
-  CHECK(!gate::TakeOverlay());  // fix round 2 (F7): no overlay for a room the game never entered; still owed
   CHECK(!live::Hosting() && live::CurrentSid() == 0 && !live::CurrentMembers().has_value());
   CHECK(live::Counters().undelivered == 1);
   CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomDelete).size() == 1; }, 500));
@@ -783,7 +782,6 @@ static void Undelivered() {
   CHECK(WaitUntil([&] { return live::Ready(j.ticket); }, 500));
   CHECK(live::FinishGameCreate(j.ticket) == 0 && live::CurrentSid() == kRoomSid);
   CHECK(gate::RetailOnly());  // R259: the join's success turned it on
-  CHECK(gate::TakeOverlay() && !gate::TakeOverlay());  // F7: the owed overlay, at the first room really entered, once
   live::UndeliveredCreate(j.ticket);
   CHECK(!gate::RetailOnly());  // R259: an undelivered join: off again
   CHECK(g_log.Holds("gate: retail only off (undelivered join, room 8011223344556677)"));  // F4
@@ -981,7 +979,6 @@ static void JoinAndMembers() {
   CHECK(!gate::RetailOnly());
   CHECK(live::FinishGameCreate(j.ticket) == 0 && live::CurrentSid() == kRoomSid && !live::Hosting());
   CHECK(gate::RetailOnly());  // Task 21: the game's join (through its create) completed with success
-  CHECK(gate::TakeOverlay() && !gate::TakeOverlay());  // the overlay once, at the first room entered
   {
     const auto got = fake.received_of(wire::kTypeRoomJoin);
     const auto m = got.empty() ? std::nullopt : wire::DecodeRoomJoin(got[0].body);
@@ -1194,7 +1191,7 @@ static void JoinNeverAnswered(uint32_t base, uint32_t late_at, bool expect_leave
   } else {
     CHECK(c.expired == 1 && c.late_left == 0);
   }
-  CHECK(!gate::RetailOnly() && !gate::TakeOverlay());  // a late (or expired) success does not turn it on
+  CHECK(!gate::RetailOnly());  // a late (or expired) success does not turn it on
   // a stale join: the game leaves the sid while its join is held; the success that follows is refused
   fake.HoldReplies(wire::kTypeRoomJoined);
   At(late_at + 100);
@@ -1206,7 +1203,7 @@ static void JoinNeverAnswered(uint32_t base, uint32_t late_at, bool expect_leave
   fake.ReleaseReplies(wire::kTypeRoomJoined);
   CHECK(WaitUntil([&] { return live::Ready(t); }, 500));
   CHECK(live::FinishJoin(t) == 0x80004005u);
-  CHECK(!gate::RetailOnly() && !gate::TakeOverlay());
+  CHECK(!gate::RetailOnly());
   CHECK(g_log.Holds("gate: retail only off (leave, room 8011223344556677; it was off)"));  // F4: no change
   CHECK(!g_log.Holds("gate: retail only on"));
   live::ResetForTest();
@@ -1281,7 +1278,6 @@ static void GateHost() {
   CHECK(!gate::RetailOnly());  // ready, not yet finished
   CHECK(live::FinishGameCreate(call.ticket) == 0 && live::Hosting());
   CHECK(gate::RetailOnly());
-  CHECK(gate::TakeOverlay() && !gate::TakeOverlay());
   wire::Members ms;
   ms.sid = live::SidBytes(call.sid);
   ms.token = Tok77();
@@ -1325,7 +1321,7 @@ static void GateHost() {
   CHECK(again.ticket != 0 && again.sid != call.sid);
   CHECK(WaitUntil([&] { return live::Ready(again.ticket); }, 500));
   CHECK(live::FinishGameCreate(again.ticket) == 0);
-  CHECK(gate::RetailOnly() && !gate::TakeOverlay());
+  CHECK(gate::RetailOnly());
   live::Report(*live::ReportTypeFor(0x000B0011), again.sid);
   CHECK(!gate::RetailOnly());
   live::ResetForTest();

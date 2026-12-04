@@ -21,9 +21,8 @@ std::atomic<const RetailSelect*> g_select{nullptr};
 LoadFacts g_facts_storage;
 std::atomic<const LoadFacts*> g_facts{nullptr};
 
-std::atomic<bool> g_retail_only{false};  // R257: written by OnRoomEntered / OnRoomLeft, read by hooks on any thread
-std::atomic<bool> g_entered_once{false};  // a room was entered in this program run
-std::atomic<bool> g_overlay{false};       // the overlay is owed (set at the first entry, taken once)
+std::atomic<bool> g_in_room{false};          // R257: written by OnRoomEntered / OnRoomLeft, read by hooks on any thread
+std::atomic<bool> g_match_custom_sync{false};  // Task 5: true while active match uses any non-retail costume
 
 // B2: the host generator (HostDraw31). Both fields only under g_host_mutex; ResetForTest never touches them.
 std::mutex g_host_mutex;
@@ -81,21 +80,20 @@ bool RetailMaxCaptured() { return g_max.load(std::memory_order_acquire) != nullp
 
 const RetailMax* CapturedRetailMax() { return g_max.load(std::memory_order_acquire); }
 
-void OnRoomEntered() {
-  g_retail_only.store(true, std::memory_order_release);
-  if (!g_entered_once.exchange(true, std::memory_order_acq_rel)) g_overlay.store(true, std::memory_order_release);
+void OnRoomEntered() { g_in_room.store(true, std::memory_order_release); }
+
+void OnRoomLeft() {
+  g_in_room.store(false, std::memory_order_release);
+  g_match_custom_sync.store(false, std::memory_order_release);
 }
 
-void OnRoomLeft() { g_retail_only.store(false, std::memory_order_release); }
+bool InRoom() { return g_in_room.load(std::memory_order_acquire); }
 
-bool RetailOnly() { return g_retail_only.load(std::memory_order_acquire); }
+bool RetailOnly() { return InRoom(); }
 
-// Fix round 2 (review F7): taken only while the game is in a room, so a first entry that was undone (an undelivered
-// create or join, R259) leaves it owed to the next room the game really enters.
-bool TakeOverlay() {
-  if (!g_retail_only.load(std::memory_order_acquire)) return false;
-  return g_overlay.exchange(false, std::memory_order_acq_rel);
-}
+void SetMatchCustomSync(bool on) { g_match_custom_sync.store(on, std::memory_order_release); }
+
+bool MatchCustomSync() { return g_match_custom_sync.load(std::memory_order_acquire); }
 
 uint8_t ClampCount(uint8_t character, uint8_t count, const RetailMax& max) {
   if (character >= max.count || character >= kMaxCharacters) return 0;
@@ -232,6 +230,176 @@ bool WriteFixedSnapshot(std::span<uint8_t> snap, const RetailSelect& s, const Re
   return true;
 }
 
+void WriteRoomRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMax& max, const catalog::Catalog* cat) {
+  for (size_t i = 0; i < row.size(); ++i) {
+    if (i >= 256) {
+      row[i] = 0;
+      continue;
+    }
+    const uint8_t c = uint8_t(i);
+    if (c >= max.count || c >= kMaxCharacters) {
+      row[i] = 0;
+      continue;
+    }
+    if (FixedOpen(c, s)) {
+      row[i] = catalog::TotalCountFor(cat, c, max.by_character[c]);
+    } else {
+      row[i] = std::min<uint8_t>(max.by_character[c], 1);
+    }
+  }
+}
+
+void WriteSharedRoomRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMax& max,
+                        const catalog::Catalog* cat) {
+  for (size_t i = 0; i < row.size(); ++i) {
+    if (i >= 256) {
+      row[i] = 0;
+      continue;
+    }
+    const uint8_t c = uint8_t(i);
+    if (c >= max.count || c >= kMaxCharacters) {
+      row[i] = 0;
+      continue;
+    }
+    if (FixedOpen(c, s)) {
+      row[i] = cat ? catalog::TotalCountFor(cat, c, max.by_character[c])
+                   : std::max<uint8_t>(row[i], max.by_character[c]);
+    } else {
+      row[i] = std::min<uint8_t>(max.by_character[c], 1);
+    }
+  }
+}
+
+bool WriteRoomSnapshot(std::span<uint8_t> snap, const RetailSelect& s, const RetailMax& max,
+                       const catalog::Catalog* own_cat) {
+  if (snap.size() != kSnapshotBytes) return false;
+  for (size_t i = 0; i < kProfileChars; ++i) {
+    const uint8_t c = s.profile_char[i];
+    if (FixedOpen(c, s) && c < max.count && c < kMaxCharacters) {
+      snap[2 + i] = catalog::TotalCountFor(own_cat, c, max.by_character[c]);
+    } else {
+      snap[2 + i] = 0;
+    }
+  }
+  snap[25] = 1;
+  snap[26] = 1;
+  return true;
+}
+
+uint32_t RandomPoolForRoom(uint8_t character, uint32_t count, const RetailMax& max, const catalog::Catalog* cat) {
+  if (character >= max.count || character >= kMaxCharacters) return 1;
+  const uint8_t limit = catalog::TotalCountFor(cat, character, max.by_character[character]);
+  const uint8_t c = uint8_t(std::min<uint32_t>(count, 255u));
+  return std::max<uint32_t>(std::min<uint8_t>(c, limit), 1u);
+}
+
+int SelectSlotForMember(int member, int active_members, bool swap, bool team1_two_players) {
+  if (member < 0 || member >= active_members) return -1;
+  if (active_members == 4) {
+    static constexpr int kMap4[2][4] = {{0, 2, 1, 3}, {1, 3, 0, 2}};
+    return kMap4[swap ? 1 : 0][member];
+  }
+  if (active_members == 3) {
+    static constexpr int kMap3[4][3] = {
+        {0, 2, 1},  // swap=0, team1_2p=0
+        {0, 1, 3},  // swap=0, team1_2p=1
+        {1, 0, 2},  // swap=1, team1_2p=0
+        {1, 3, 0},  // swap=1, team1_2p=1
+    };
+    const int row = (swap ? 2 : 0) | (team1_two_players ? 1 : 0);
+    return kMap3[row][member];
+  }
+  if (active_members == 2) {
+    static constexpr int kMap2[2][2] = {{0, 1}, {1, 0}};
+    return kMap2[swap ? 1 : 0][member];
+  }
+  return -1;
+}
+
+int MemberForSelectSlot(int slot, bool is_tag, bool swap, bool team0_two_players, bool team1_two_players) {
+  if (slot < 0 || slot >= 4) return -1;
+  if (!is_tag && slot >= 2) return -1;
+  const int active = is_tag ? std::min(4, 2 + (team0_two_players ? 1 : 0) + (team1_two_players ? 1 : 0)) : 2;
+  for (int m = 0; m < active; ++m) {
+    if (SelectSlotForMember(m, active, swap, team1_two_players) == slot) return m;
+  }
+  // Tag partner slot (2 or 3) on a 1-player team belongs to the same member as its lead slot (slot - 2).
+  if (is_tag && slot >= 2) {
+    const int lead = slot - 2;
+    for (int m = 0; m < active; ++m) {
+      if (SelectSlotForMember(m, active, swap, team1_two_players) == lead) return m;
+    }
+  }
+  return -1;
+}
+
+catalog::Catalog BuildLocalCatalog(const RetailMax& retail_max, const LocalExtrasFlags& extras,
+                                   std::span<const LocalAppliedItem> applied) {
+  catalog::Catalog out;
+  const uint8_t limit = std::min<uint8_t>(retail_max.count, catalog::kCharCount);
+  for (uint8_t c = 0; c < limit; ++c) {
+    if (c == kAlpha152Char) continue;
+
+    // 1. Replacing custom entries keep their original retail slot index.
+    for (const LocalAppliedItem& item : applied) {
+      if (item.character != c || !item.replaced) continue;
+      if (item.costume >= 255u || item.model >= 255u) continue;
+      catalog::CatalogEntry e;
+      e.character = c;
+      e.kind = catalog::EntryKind::kCustomReplaced;
+      e.costume_index = uint8_t(item.costume);
+      e.first_model = uint8_t(item.model);
+      e.underwear = 1;
+      e.rows = 1;
+      e.identity = item.identity;
+      out.entries.push_back(e);
+    }
+
+    uint32_t next_costume = retail_max.by_character[c];
+
+    // 2. Enabled Extras retail additions sit immediately after retail costumes.
+    const auto add_retail_extra = [&](uint8_t retail_model) {
+      if (next_costume >= 255u || retail_model >= 255u) return;
+      catalog::CatalogEntry e;
+      e.character = c;
+      e.kind = catalog::EntryKind::kRetailAddition;
+      e.costume_index = uint8_t(next_costume++);
+      e.first_model = retail_model;
+      e.underwear = 1;
+      e.rows = 1;
+      e.retail_model = retail_model;
+      out.entries.push_back(e);
+    };
+    if (c == catalog::kHelenaChar && extras.helena_opera) {
+      add_retail_extra(3);
+    } else if (c == catalog::kKokoroChar && extras.kokoro_kimonos) {
+      add_retail_extra(8);
+      add_retail_extra(3);
+    } else if (c == catalog::kChristieChar && extras.christie_costume) {
+      add_retail_extra(5);
+    }
+
+    // 3. Appended custom costumes sit after any enabled Extras additions (shifted by TweakPatcher::CarrySuits).
+    for (const LocalAppliedItem& item : applied) {
+      if (item.character != c || item.replaced) continue;
+      if (next_costume >= 255u || item.model >= 255u) continue;
+      const uint8_t u = std::clamp<uint8_t>(item.underwear, 1, 4);
+      const uint8_t r = std::clamp<uint8_t>(item.rows, 1, 16);
+      if (item.model + uint32_t(u) * uint32_t(r) > 255u) continue;
+      catalog::CatalogEntry e;
+      e.character = c;
+      e.kind = catalog::EntryKind::kCustomAppended;
+      e.costume_index = uint8_t(next_costume++);
+      e.first_model = uint8_t(item.model);
+      e.underwear = u;
+      e.rows = r;
+      e.identity = item.identity;
+      out.entries.push_back(e);
+    }
+  }
+  return out;
+}
+
 FixedPick FixedRandomPick(const RetailSelect& s, const RetailMax& max, const std::function<uint32_t()>& draw) {
   for (int k = 0; k < 10000; ++k) {
     const uint32_t cell = (draw() & 0x7FFFFFFFu) % kGridCells;
@@ -283,9 +451,8 @@ void ResetForTest() {
   g_select_storage = RetailSelect{};
   g_facts.store(nullptr, std::memory_order_release);
   g_facts_storage = LoadFacts{};
-  g_retail_only.store(false, std::memory_order_release);
-  g_entered_once.store(false, std::memory_order_release);
-  g_overlay.store(false, std::memory_order_release);
+  g_in_room.store(false, std::memory_order_release);
+  g_match_custom_sync.store(false, std::memory_order_release);
 }
 
 }  // namespace doa4::rpo::gate

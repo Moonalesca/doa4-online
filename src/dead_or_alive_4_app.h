@@ -128,6 +128,9 @@
 #include "net/np_upnp.h"
 #include "retail/rp_hash.h"
 #include "retail/rp_switch.h"
+#include "retail/rpo_catalog.h"
+#include "retail/rpo_costume_gate.h"
+#include "retail/rpo_live.h"
 #include "retail/rpo_addr.h"
 #include "retail/rpo_costume_gate.h"
 #include "retail/rpo_live.h"
@@ -1910,18 +1913,11 @@ class DeadOrAlive4App : public rex::ReXApp {
   // NoteSigninUi; the game goes back to MODE SELECT) shows the start's text for kNoticeMs in the overlay; the overlay
   // goes when the text has ended and nothing else wants it. The text is logged when shown (a minimized window never
   // paints: the harness's evidence).
-  // Task 21: the first DOA ONLINE room entered in this program run (rpo_costume_gate.h TakeOverlay, taken only when no
-  // start notice is due on this tick) shows gate::kOverlayText for gate::kOverlayMs the same way.
   void PollOnlineNotice() {
     if (!drawer_) return;
     std::string text;
-    uint32_t ms = doa4::rpo::live::kNoticeMs;
-    bool show = doa4::rpo::live::TakeNotice(&text) && !text.empty();
-    if (!show && doa4::rpo::gate::TakeOverlay()) {
-      text = doa4::rpo::gate::kOverlayText;
-      ms = doa4::rpo::gate::kOverlayMs;
-      show = true;
-    }
+    const uint32_t ms = doa4::rpo::live::kNoticeMs;
+    const bool show = doa4::rpo::live::TakeNotice(&text) && !text.empty();
     if (show) {
       if (!net_overlay_) {
         net_overlay_ = std::make_unique<doa4::NetOverlay>(drawer_, [this] { return NetOverlayContent(); });
@@ -2826,6 +2822,8 @@ class DeadOrAlive4App : public rex::ReXApp {
     host.extras_copies_at_start = [this]() -> int {  // read when drawn, as running_alpha152: -1 until the build has run
       return extras_copies_at_start_.load(std::memory_order_acquire);
     };
+    host.rpo_in_room = [] { return doa4::rpo::live::CurrentSid() != 0; };
+    host.on_extra_costume_toggled = [this] { PublishRpoLocalCatalog(); };
     host.patcher = &patcher_;
     host.protect = protect_;
     host.suits_summary = suits_status_.Summary();
@@ -3201,6 +3199,13 @@ class DeadOrAlive4App : public rex::ReXApp {
   // Built::boxes_at_start, or -1 until the build has run. Written once by the load, read by the menu's draw (another
   // thread), like running_alpha152_.
   std::atomic<int> extras_copies_at_start_{-1};
+  // DOA ONLINE custom costumes (Task 5): captured startup retail model-0 per character, pre-Apply record counts,
+  // whether extras_built_ chrtwo replacements were installed, and startup applied custom items so PublishRpoLocalCatalog
+  // can rebuild and republish the local catalog both at startup and whenever an Extras box toggles outside a room.
+  std::array<uint8_t, doa4::rpo::catalog::kCharCount> rpo_retail_first_model_{};
+  std::array<uint32_t, doa4::rpo::catalog::kCharCount> rpo_image_records_{};
+  std::vector<doa4::rpo::gate::LocalAppliedItem> rpo_applied_items_;
+  bool rpo_extras_installed_ = false;
   doa4::tweaks::TweakPatcher patcher_;
   doa4::suits::ImportStatus suits_status_;  // DOAX2 swimsuits (SetUpSuits)
   // What this process is for the colour costumes (colour_costumes::KindOf): set once in OnPostLoadXexImage, before
@@ -3830,6 +3835,47 @@ class DeadOrAlive4App : public rex::ReXApp {
     doa4::rpo::gate::SetLoadFacts(std::move(facts));
   }
 
+  // DOA ONLINE custom costumes (Task 5): builds this PC's binary v1 costume catalog + LocalIndex from startup retail
+  // facts, currently active Extras costume boxes, and startup applied custom items, and publishes it to rpo_live.
+  void PublishRpoLocalCatalog() {
+    if (doa4::rp::Get().mode != doa4::rp::Mode::kOnline) return;
+    const doa4::rpo::gate::RetailMax* retail_max = doa4::rpo::gate::CapturedRetailMax();
+    if (!retail_max) return;
+    namespace cat = doa4::rpo::catalog;
+    cat::LocalStartupFacts facts;
+    const auto has_chrtwo = [this](uint32_t entry) {
+      for (const doa4::afs::Replacement& r : extras_built_.chrtwo) {
+        if (r.entry == entry) return true;
+      }
+      return false;
+    };
+    facts.helena_opera_copies = rpo_extras_installed_ && has_chrtwo(16);
+    facts.kokoro_kimonos_copies = rpo_extras_installed_ && has_chrtwo(46) && has_chrtwo(56);
+    for (size_t c = 0; c < cat::kCharCount; ++c) {
+      facts.retail_max[c] = c < retail_max->count ? retail_max->by_character[c] : 0;
+      facts.retail_first_model[c] = rpo_retail_first_model_[c];
+      facts.image_records[c] = rpo_image_records_[c];
+    }
+    doa4::rpo::gate::LocalExtrasFlags flags;
+    if (guest_ready_ && patcher_.captured()) {
+      flags.helena_opera = patcher_.IsOn(guest_, doa4::tweaks::kHelenaOpera);
+      flags.kokoro_kimonos = patcher_.IsOn(guest_, doa4::tweaks::kKokoroKimonos);
+      flags.christie_costume = patcher_.IsOn(guest_, doa4::tweaks::kChristieCostume);
+    } else {
+      flags.helena_opera = rex::cvar::Query<bool>("doa4_helena_opera");
+      flags.kokoro_kimonos = rex::cvar::Query<bool>("doa4_kokoro_kimonos");
+      flags.christie_costume = rex::cvar::Query<bool>("doa4_christie_costume");
+    }
+    const cat::Catalog local_cat = doa4::rpo::gate::BuildLocalCatalog(*retail_max, flags, rpo_applied_items_);
+    std::vector<uint8_t> encoded = cat::Encode(local_cat);
+    cat::LocalIndex idx = cat::BuildLocalIndex(local_cat, facts);
+    const size_t entry_count = local_cat.entries.size();
+    const size_t encoded_bytes = encoded.size();
+    doa4::rpo::live::SetLocalCatalogIndex(std::move(idx), std::move(encoded));
+    REXLOG_INFO("[doa4][RPO] local catalog published: {} entries, {} bytes (opera_copies={}, kimonos_copies={})",
+                entry_count, encoded_bytes, facts.helena_opera_copies, facts.kokoro_kimonos_copies);
+  }
+
   void InstallLobbyCostumes(ColourSetup* colour, const doa4::colour_costumes::Status& colours,
                             const std::filesystem::path& game_root, doa4::costumes::GuardState guard) {
     namespace lib = doa4::library;
@@ -4221,6 +4267,29 @@ class DeadOrAlive4App : public rex::ReXApp {
       guard = applied.guard;
       any_applied = !applied.applied.empty();
       applied_records = applied.applied;  // Task 21
+      rpo_applied_items_.clear();
+      rpo_applied_items_.reserve(applied.applied.size());
+      for (size_t j = 0; j < applied.applied.size() && j < applied_rows.size(); ++j) {
+        const size_t k = applied_rows[j];
+        if (k >= layout.list.size()) continue;
+        const doa4::costumes::Applied& a = applied.applied[j];
+        const lib::Entry& e = layout.list[k];
+        doa4::rpo::gate::LocalAppliedItem item;
+        item.character = a.character;
+        item.costume = a.costume;
+        item.model = a.model;
+        item.replaced = a.replaced;
+        if (e.outfit) {
+          item.underwear = uint8_t(e.outfit->underwear);
+          item.rows = uint8_t(e.outfit->parts.size());
+          item.identity = e.outfit->identity;
+        } else {
+          item.underwear = 1;
+          item.rows = 1;
+          item.identity = e.costume.identity;
+        }
+        rpo_applied_items_.push_back(item);
+      }
       // Ruling C15: every library costume in the tables is counted in the suit counts (g_suit_costumes gets the same
       // array), read back from the installed counts. Ruling C77: per character the retail maximum, the colour slots and
       // library costumes listed, each one's count in the tables (a slot taking over a list entry adds none) and the new
@@ -4257,6 +4326,11 @@ class DeadOrAlive4App : public rex::ReXApp {
       REXLOG_WARN("[doa4][LIBRARY] test: nothing forced (no library in place)");
     }
     PublishRpoLoadFacts(image_records, std::move(applied_records));  // Task 21: rule (b)'s facts, before any guest code
+    // Task 5: capture startup facts and publish this PC's costume catalog + remote DOA2U dims provider before OnlineStart.
+    rpo_extras_installed_ = extras_installed;
+    for (size_t c = 0; c < doa4::rpo::catalog::kCharCount; ++c) rpo_image_records_[c] = image_records[c];
+    PublishRpoLocalCatalog();
+    if (doa4::rp::Get().mode == doa4::rp::Mode::kOnline) doa4::suits::InstallRpoRemoteDimsProvider(guest_);
     // The final guard state: Apply's counts (else the image's), and every model whose body files are empty slots in the
     // archives as the game reads them (the installed overlays, the second table's rows).
     const std::string guard_note = doa4::suits::MarkEmptySlots(&guard, guest_, game_root, installed);
@@ -4396,6 +4470,13 @@ class DeadOrAlive4App : public rex::ReXApp {
       namespace gate = doa4::rpo::gate;
       const uint8_t* kmax = memory->TranslateVirtual<uint8_t*>(doa4::costume_lists::kMax);
       if (kmax) max = gate::CaptureRetailMax(std::span<const uint8_t>(kmax, doa4::costumes::kCharCount));
+      for (size_t c = 0; c < doa4::rpo::catalog::kCharCount; ++c) {
+        const uint32_t* list_ptr_addr =
+            memory->TranslateVirtual<uint32_t*>(doa4::costumes::kListTable + 4u * uint32_t(c));
+        const uint32_t list_ptr = list_ptr_addr ? rex::memory::load_and_swap<uint32_t>(list_ptr_addr) : 0;
+        const uint8_t* list_bytes = list_ptr ? memory->TranslateVirtual<uint8_t*>(list_ptr) : nullptr;
+        rpo_retail_first_model_[c] = list_bytes ? list_bytes[0] : 0;
+      }
       constexpr uint32_t kSelectCells = 0x82F5EF30;  // the Versus select table (24 cells; the last is filled at boot)
       constexpr size_t kImageCells = gate::kGridCells - 1;
       const uint8_t* cells = memory->TranslateVirtual<uint8_t*>(kSelectCells);
