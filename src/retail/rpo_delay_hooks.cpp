@@ -229,6 +229,11 @@ REX_HOOK_RAW(sub_824302F8) {
     }
   } else {
     __imp__sub_824302F8(ctx, base);
+    // Original game bug in sub_824302F8 (recomp.11.cpp:20653): the joiner path resets consumed (+56 = 0) but leaves
+    // written (+60) dirty from the previous match. On Match 2+ (stage select, fight), written increments 1 -> 2 != 1,
+    // skipping the initial send for frame 0 + delay; at delay == 1 that deadlocks both peers at tick 0, and at
+    // delay >= 2 it forces an avoidable startup resend stall.
+    Store(base, kNetmatch + 60, 0);
   }
   const uint32_t match_delay = Load(base, kNetmatch + delay::kDelayAt);
   if (delay::DelayInRange(match_delay)) {

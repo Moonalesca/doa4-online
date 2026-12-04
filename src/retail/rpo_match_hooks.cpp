@@ -78,9 +78,10 @@ REX_EXTERN(__imp__sub_824F31E8);
 // The match step (recomp.11.cpp:18640-19145). The block is the global kNetmatch; the step computes it itself
 // (`lis r11,-31988; addi r31,r11,7344` = 0x830C1CB0): r3 is not the block.
 REX_EXTERN(__imp__sub_8242F6E0);
-// Local pad ring-writer and type-9 input sender called inside sub_8242F6E0 (recomp.11.cpp:18006, 18154).
+// Local pad ring-writer, type-9 input sender, and type-9 datagram receiver (recomp.11.cpp:18006, 18154, 19147).
 REX_EXTERN(__imp__sub_8242F270);
 REX_EXTERN(__imp__sub_8242F368);
+REX_EXTERN(__imp__sub_8242FA90);
 }
 
 namespace {
@@ -250,6 +251,25 @@ REX_HOOK_RAW(sub_8242F368) {
   __imp__sub_8242F368(ctx, base);
 }
 
+// Type-9 input datagram handler (recomp.11.cpp:19147): for normal input frames ((frame & 0x80000000) == 0), the
+// original code rejects frame > tick + 2*delay (loc_82430238:20213), even though the input ring holds 32 slots.
+// At delay == 1 (2*delay == 2), Send-Before-Wait from a peer 1 tick ahead sends tick + 3, which gets silently dropped
+// while ArrivalTable still marks it arrived — trapping the lagging peer in a resend loop. Widening the accept window
+// to at least 2*6 = 12 slots (< 32) on normal input packets lets early pre-sent frames land cleanly in the ring.
+REX_HOOK_RAW(sub_8242FA90) {
+  const uint32_t pkt = ctx.r4.u32;
+  if (g_in_room.load(std::memory_order_relaxed) && pkt != 0 && (MwLoad32(base, pkt + 21) & 0x80000000u) == 0) {
+    const uint32_t orig_delay = MwLoad32(base, kMwNetmatch + mt::kNmDelay);
+    if (orig_delay >= 1 && orig_delay < 6) {
+      MwStore32(base, kMwNetmatch + mt::kNmDelay, 6);
+      __imp__sub_8242FA90(ctx, base);
+      MwStore32(base, kMwNetmatch + mt::kNmDelay, orig_delay);
+      return;
+    }
+  }
+  __imp__sub_8242FA90(ctx, base);
+}
+
 // The scheduler: take and wait now happen directly inside sub_8242F6E0 (after pre-sending local T + delay), so the
 // scheduler no longer pays an extra 14.6 KB ReadNetmatch copy every frame.
 REX_HOOK_RAW(sub_824F31E8) {
@@ -271,7 +291,7 @@ REX_HOOK_RAW(sub_8242F6E0) {
   const uint64_t local_id = MwLocalId(base);
   const int cap_ms = g_cap_ms.load(std::memory_order_relaxed);
   const int scope = g_scope.load(std::memory_order_relaxed);
-  const bool step_in_scope = (scope >= 1) || fight;
+  const bool step_in_scope = (scope >= 1) || fight || (v.delay == 1);
 
   {
     std::lock_guard<std::mutex> lk(g_step_mu);
