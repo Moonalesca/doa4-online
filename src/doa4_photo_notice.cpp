@@ -16,11 +16,15 @@ PhotoNotice::PhotoNotice(rex::ui::ImGuiDrawer* drawer, std::string text, bool er
       close_(std::move(close)),
       shown_(std::chrono::steady_clock::now()) {}
 
-void PhotoNotice::OnDraw(ImGuiIO& io) {
+void PhotoNotice::CheckExpiry() {
   if (!closing_ && std::chrono::steady_clock::now() - shown_ >= kShowFor) {
     closing_ = true;
     if (close_) close_();
   }
+}
+
+void PhotoNotice::OnDraw(ImGuiIO& io) {
+  CheckExpiry();
   ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 16.0f, 16.0f), ImGuiCond_Always,
                           ImVec2(1.0f, 0.0f));
   ImGui::SetNextWindowBgAlpha(0.8f);

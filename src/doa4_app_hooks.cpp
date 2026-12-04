@@ -83,12 +83,12 @@ void doa4::title_word::EnableWordDraw() { g_title_word.store(true, std::memory_o
 REX_HOOK_RAW(sub_823BB470) {
   const uint32_t draw = ctx.r3.u32;
   const uint32_t sprite = rex::memory::load_and_swap<uint32_t>(base + draw + 4);
+  const bool visible = (rex::memory::load<uint8_t>(base + draw + 23) & 0x08) != 0;
   // MODE SELECT's DOA ONLINE caption on screen: the pad read drops A and START (doa4_online_item_block.h).
-  doa4::online_item_block::Get().NoteDraw(sprite, (rex::memory::load<uint8_t>(base + draw + 23) & 0x08) != 0,
-                                          doa4::intro_skip::Frames());
+  doa4::online_item_block::Get().NoteDraw(sprite, visible, doa4::intro_skip::Frames());
   // The netplay title mask's latch (net/np_title_mask.h): the title logo arms it, Mode Select's item captions disarm it.
   // Nothing outside an np session.
-  doa4::np::NoteTitleMaskSprite(sprite, (rex::memory::load<uint8_t>(base + draw + 23) & 0x08) != 0);
+  doa4::np::NoteTitleMaskSprite(sprite, visible);
   // The first title logo draw of the run (doa4_intro_skip.h): the intro skip's latch, set once, never reset.
   if (doa4::intro_skip::NoteSpriteDraw(sprite)) {
     auto* thread = rex::system::XThread::IsInThread() ? rex::system::XThread::GetCurrentThread() : nullptr;
@@ -100,8 +100,7 @@ REX_HOOK_RAW(sub_823BB470) {
   // returns at once without drawing when it is clear). PRESS START (0x30001) drawn = the title on screen; a sprite id the
   // title never drew, submitted while a press on the title is pending, confirms that press (R105). Logged, capped: PRESS
   // START's draw-bit changes, each sprite id's first visible submission (the census), the confirming sprite.
-  {
-    const bool visible = (rex::memory::load<uint8_t>(base + draw + 23) & 0x08) != 0;
+  if (sprite == doa4::update_notice::kPressStartSprite || (visible && !doa4::update_notice::Title().Ended())) {
     const uint32_t swap = doa4::intro_skip::Swaps();
     const auto event = doa4::update_notice::Title().NoteDraw(sprite, visible, swap);
     using E = doa4::update_notice::TitleWatch::Event;

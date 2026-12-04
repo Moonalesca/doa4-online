@@ -134,6 +134,9 @@
 #include "retail/rpo_costume_gate.h"
 #include "generated/default/dead_or_alive_4_init.h"
 
+REXCVAR_DECLARE(int32_t, doa4_bust_age);
+REXCVAR_DECLARE(bool, doa4_bust_age_on);
+
 extern "C" {
 REX_EXTERN(__imp__sub_82373E50);
 REX_EXTERN(__imp__sub_823701F0);
@@ -1216,8 +1219,8 @@ int AgeWanted() {
       // menu writes the box, then the age; Review Focus 1). Vanilla mode does not change this: in vanilla mode a lobby
       // leaves out the colour and swimsuit rows and refuses the import; tweaks and Age follow their own boxes
       // (doa4_vanilla.h).
-      const int32_t raw = rex::cvar::Query<int32_t>("doa4_bust_age");
-      const bool box = rex::cvar::Query<bool>("doa4_bust_age_on");
+      const int32_t raw = REXCVAR_GET(doa4_bust_age);
+      const bool box = REXCVAR_GET(doa4_bust_age_on);
       s = bust::LineSetting(raw, box);
     }
   }

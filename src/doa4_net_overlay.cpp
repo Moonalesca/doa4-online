@@ -6,8 +6,10 @@
 #include <rex/cvar.h>
 #include <rex/logging.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <mutex>
 #include <utility>
 
 #include "doa4_display.h"
@@ -20,6 +22,18 @@ NetOverlay::NetOverlay(rex::ui::ImGuiDrawer* drawer, std::function<Content()> po
 // "A touch larger" than the overlay's plain text (user request, when it shared a box with the old F9 lines): the FPS
 // count, alone in its top right corner box.
 static constexpr float kFpsFontScale = 1.35f;
+
+static bool CachedPresentLetterbox() {
+  static std::atomic<bool> value{true};
+  static std::once_flag init;
+  std::call_once(init, [] {
+    value.store(rex::cvar::Query<bool>("present_letterbox"), std::memory_order_relaxed);
+    rex::cvar::RegisterChangeCallback("present_letterbox", [](std::string_view, std::string_view v) {
+      value.store(v == "true" || v == "1" || v == "yes", std::memory_order_relaxed);
+    });
+  });
+  return value.load(std::memory_order_relaxed);
+}
 
 static uint64_t NowMs() {
   return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -95,7 +109,7 @@ void NetOverlay::OnDraw(ImGuiIO& io) {
     // its text 16/720 of that height (the arithmetic, host-tested: display::MatchBoxLayoutFor). The picture follows the
     // SDK's present_letterbox (16:9 fitted in the display, or the whole display).
     const display::MatchBoxLayout layout = display::MatchBoxLayoutFor(
-        io.DisplaySize.x, io.DisplaySize.y, ImGui::GetFontSize(), rex::cvar::Query<bool>("present_letterbox"));
+        io.DisplaySize.x, io.DisplaySize.y, ImGui::GetFontSize(), CachedPresentLetterbox());
     ImGui::SetNextWindowPos(ImVec2(layout.center_x, layout.center_y), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowBgAlpha(0.6f);
     if (ImGui::Begin("##doa4_match_box", nullptr, flags)) {

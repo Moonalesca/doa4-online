@@ -134,6 +134,20 @@
 #include "retail/rpo_match.h"
 
 REXCVAR_DECLARE(bool, log_noisy);
+REXCVAR_DECLARE(bool, doa4_show_fps);
+REXCVAR_DECLARE(bool, netplay_match_box);
+
+inline bool CachedMnkMode() {
+  static std::atomic<bool> value{false};
+  static std::once_flag init;
+  std::call_once(init, [] {
+    value.store(rex::cvar::Query<bool>("mnk_mode"), std::memory_order_relaxed);
+    rex::cvar::RegisterChangeCallback("mnk_mode", [](std::string_view, std::string_view v) {
+      value.store(v == "true" || v == "1" || v == "yes", std::memory_order_relaxed);
+    });
+  });
+  return value.load(std::memory_order_relaxed);
+}
 
 extern "C" void doa4_arm_shutdown_watchdog();       // doa4_app_hooks.cpp
 extern "C" void doa4_wait_for_previous_instance();  // doa4_app_hooks.cpp
@@ -186,7 +200,7 @@ class TypingGate : public rex::ui::WindowInputListener {
       return;
     }
     // the gate is open for this key-down (6c: the same GateSwallows answer, not a second derivation)
-    if (guide_key && rex::cvar::Query<bool>("mnk_mode") && is_event_key(rex::cvar::Query<std::string>("keybind_guide"))) {
+    if (guide_key && CachedMnkMode() && is_event_key(rex::cvar::Query<std::string>("keybind_guide"))) {
       e.set_handled(true);
       if (!e.prev_state()) guide_key();  // an auto-repeat of the held key toggles nothing
     }
@@ -1736,10 +1750,10 @@ class DeadOrAlive4App : public rex::ReXApp {
 
   doa4::NetOverlay::Content NetOverlayContent() {
     namespace ov = doa4::online_view;
-    const ov::In in = OnlineViewIn(false);
+    const bool in_session = InOnlineSession();
     ov::Ending ending = ov::Ending::kNone;
     std::string reason;  // of this PC's own internal end only (BannerText reads it for kInternal alone)
-    if (in.in_session) {
+    if (in_session) {
       switch (doa4::np::LastResult().end) {
         case doa4::np::live::End::kLeft: ending = ov::Ending::kLeft; break;
         case doa4::np::live::End::kPeerLeft: {  // review I2: the text follows the reason
@@ -1762,10 +1776,10 @@ class DeadOrAlive4App : public rex::ReXApp {
       }
     }
     doa4::NetOverlay::Content c;
-    c.banner = ov::BannerText(in.in_session && doa4::np::BannerWaiting(), ending, reason);
+    c.banner = ov::BannerText(in_session && doa4::np::BannerWaiting(), ending, reason);
     // the match box as RefreshMatchBox last decided it, not drawn while a banner or a timed text is up (DV7)
     c.match_box = ov::MatchBoxDrawn(match_box_.text, !c.banner.empty(), net_overlay_ && net_overlay_->TimedUp());
-    if (rex::cvar::Query<bool>("doa4_show_fps")) c.fps = fps_meter_.Text();
+    if (REXCVAR_GET(doa4_show_fps)) c.fps = fps_meter_.Text();
     if (update_notice_shown_) c.notice = doa4::update_notice::DisplayText(update_notice_tag_);
     return c;
   }
@@ -1775,15 +1789,13 @@ class DeadOrAlive4App : public rex::ReXApp {
   // any ImGui dialog exists the presenter paints from the UI thread. UI thread only.
   void UpdateNetOverlay() {
     if (net_closing_.load(std::memory_order_acquire) || !drawer_) return;
-    const doa4::online_view::In in = OnlineViewIn(false);
-    bool want = match_box_.overlay || rex::cvar::Query<bool>("doa4_show_fps") ||
-                update_notice_shown_ ||  // Task 15: the start-up update notice on the title
-                (net_overlay_ && net_overlay_->TimedUp());  // real online Task 12: a timed text is up
-    if (!want && in.in_session) {
-      want = !NetOverlayContent().banner.empty();
-    }
+    const bool in_session = InOnlineSession();
     // the banner text is logged here, not in the overlay's OnDraw: a minimized window never paints (the harness's games)
-    const std::string banner = in.in_session ? NetOverlayContent().banner : std::string();
+    const std::string banner = in_session ? NetOverlayContent().banner : std::string();
+    const bool want = match_box_.overlay || REXCVAR_GET(doa4_show_fps) ||
+                      update_notice_shown_ ||  // Task 15: the start-up update notice on the title
+                      (net_overlay_ && net_overlay_->TimedUp()) ||  // real online Task 12: a timed text is up
+                      !banner.empty();
     if (banner != net_logged_banner_) {
       net_logged_banner_ = banner;
       if (!banner.empty()) REXLOG_INFO("[doa4][NET] overlay: banner \"{}\"", banner);
@@ -1808,7 +1820,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     namespace ov = doa4::online_view;
     namespace rm = doa4::rpo::match;
     ov::MatchBoxIn in;
-    in.on = rex::cvar::Query<bool>("netplay_match_box");
+    in.on = REXCVAR_GET(netplay_match_box);
     in.in_session = InOnlineSession();
     in.fight_state = doa4::np::LastFightState();
     if (in.in_session) {  // a lobby-code session (it wins: it cannot co-occur with a room match)
@@ -1878,9 +1890,10 @@ class DeadOrAlive4App : public rex::ReXApp {
     SaveLanguageChoice();
     PollUpdateNotice();  // Task 15: arrived answers, the title watch (a timer: a minimized window never paints)
     PollOnlineNotice();  // real online Task 12: an offline start's text after the game's sign-in screen
+    if (photo_notice_) photo_notice_->CheckExpiry();
     // match-box Task 2 (MB-T2d): before PaintOverlayDuringHold, so the hold watch sees the new content on this tick
     if (RefreshMatchBox()) UpdateNetOverlay();
-    if (rex::cvar::Query<bool>("doa4_show_fps")) {
+    if (REXCVAR_GET(doa4_show_fps)) {
       const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
       fps_meter_.Sample(GpuSwaps(), now);
       if (now >= fps_next_log_) {  // the harness's evidence: a minimized window never paints the box
@@ -1990,7 +2003,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     in.menu_open = menu_open_.load(std::memory_order_acquire);
     in.setup_open = setup_open_.load(std::memory_order_acquire);
     in.sdk_overlay_open = HasSdkOverlayOpen();
-    in.mnk_mode = rex::cvar::Query<bool>("mnk_mode");
+    in.mnk_mode = CachedMnkMode();
     in.xam_dialog_open = rex::kernel::xam::xeXamIsUIActive();
     const doa4::display::CursorAction action = doa4::display::DecideCursor(in);
     if (action == cursor_action_) return;
@@ -2012,9 +2025,10 @@ class DeadOrAlive4App : public rex::ReXApp {
   // exception, a record run standing in for an offline game because only it can take scripted pad input. Its two writes,
   // the clamp and the raise, run alike in vanilla mode and with it off (vanilla mode leaves the tweaks to their boxes).
   void SyncCostumeCounts() {
-    if (!guest_ready_ || SessionLocked()) return;
+    if (!guest_ready_) return;
     static const bool offline_stand_in = doa4::np::TestSwitch("DOA4_EXTRAS_REQUEST") != nullptr;
     if (doa4::np::Active() && !offline_stand_in) return;
+    if (SessionLocked()) return;
     const std::optional<uint32_t> loaded = doa4::unlocks::FindLoadedRecord(guest_);
     if (!loaded) return;
     if (int n = doa4::unlocks::ClampCostumeCounts(guest_, *loaded)) {

@@ -84,6 +84,10 @@ REX_EXTERN(__imp__sub_8242F368);
 REX_EXTERN(__imp__sub_8242FA90);
 }
 
+REXCVAR_DECLARE(int32_t, rpo_match_repeats);
+REXCVAR_DECLARE(int32_t, rpo_match_scope);
+REXCVAR_DECLARE(int32_t, rpo_match_wait_ms);
+
 namespace {
 namespace mt = doa4::rpo::match;
 namespace live = doa4::rpo::live;
@@ -183,8 +187,6 @@ uint64_t MwLocalId(const uint8_t* base) {
 }
 
 void MwLog(const std::string& text) { REXLOG_INFO("[doa4][RPO] {}", text); }
-
-int MwCvar(const char* name) { return int(rex::cvar::Query<int32_t>(name)); }
 
 // Task 8a. The game's receive loop (sub_82449EA8, dead_or_alive_4_recomp.12.cpp:4162-4275) over the inputs of
 // `match_id` only: at most kTakeMax datagrams, each received by the game's recvfrom thunk into a stack frame laid out as
@@ -449,7 +451,7 @@ namespace doa4::rpo::match {
 
 void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figures; this file's own clock is used*/) {
   // (1) K for the carrier, in or out of a room (a change reaches the carrier on the next send)
-  live::SetMatchRepeats(ClampMatchRepeats(MwCvar("rpo_match_repeats")));
+  live::SetMatchRepeats(ClampMatchRepeats(int(REXCVAR_GET(rpo_match_repeats))));
   // and the match table for Recv's guard (Task 7)
   live::SetMatchBlock(base + kMwNetmatch);
   // (2) the room gate the step hook reads
@@ -542,8 +544,8 @@ void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figure
   }
   // (7) publish scope and cap for sub_8242F6E0 (send-before-wait runs inside sub_8242F6E0 rather than blocking before
   // local pad send at frame top).
-  const int scope = ClampMatchScope(MwCvar("rpo_match_scope"));
-  const int cap_ms = ClampMatchWaitMs(MwCvar("rpo_match_wait_ms"));
+  const int scope = ClampMatchScope(int(REXCVAR_GET(rpo_match_scope)));
+  const int cap_ms = ClampMatchWaitMs(int(REXCVAR_GET(rpo_match_wait_ms)));
   bool fight = false;
   {
     std::lock_guard<std::mutex> l(g_latch_mu);
