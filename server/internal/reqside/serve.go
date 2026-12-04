@@ -1321,9 +1321,11 @@ func (s *Server) EndpointChanged(number uint32) {
 
 // pushLiveCatalog pushes MEMBER_CATALOG to every other currently connected
 // member of sender's live room after a mid-room CATALOG_SET. It queries
-// s.rooms outside s.mu to preserve lock order.
+// s.rooms outside s.mu to preserve lock order, then under s.mu iterates
+// s.sent[sid].snap.Members (matching the live room's token) so a peer who
+// concurrently left never receives a stale push or poisoned sentCatalogs.
 func (s *Server) pushLiveCatalog(sender uint32, cat []byte, rev uint64) {
-	sid, token, members, ok := s.rooms.MemberRoom(sender)
+	sid, token, _, ok := s.rooms.MemberRoom(sender)
 	if !ok {
 		return
 	}
@@ -1338,15 +1340,26 @@ func (s *Server) pushLiveCatalog(sender uint32, cat []byte, rev uint64) {
 	if sp == nil || sp.catalogRev != rev {
 		return
 	}
-	if ss := s.sent[sid]; ss != nil && (ss.removed || (ss.snap != nil && ss.snap.Token != token)) {
+	ss := s.sent[sid]
+	if ss == nil || ss.removed || ss.snap == nil || ss.snap.Token != token {
+		return
+	}
+	senderPresent := false
+	for _, rm := range ss.snap.Members {
+		if rm.Number == sender {
+			senderPresent = true
+			break
+		}
+	}
+	if !senderPresent {
 		return
 	}
 	key := sentCatalogKey{sender: sender, token: token}
-	for _, otherNum := range members {
-		if otherNum == sender {
+	for _, rm := range ss.snap.Members {
+		if rm.Number == sender {
 			continue
 		}
-		op := s.players[otherNum]
+		op := s.players[rm.Number]
 		if op == nil || op.cur == nil {
 			continue
 		}
@@ -1493,18 +1506,15 @@ func (s *Server) onGone(gs []rooms.Gone) {
 		defer s.mu.Unlock()
 		now := s.now()
 		for _, g := range gs {
+			p := s.players[g.Number]
+			if p != nil && p.cur == nil && len(p.catalog) > 0 {
+				maybePrune = append(maybePrune, g.Number)
+			}
 			if !s.removedLocked(g.Sid, g.Version, now) {
 				s.log.Count("gone_stale_dropped", 1)
 				continue
 			}
-			p := s.players[g.Number]
-			if p == nil {
-				continue
-			}
-			if p.cur == nil {
-				if len(p.catalog) > 0 {
-					maybePrune = append(maybePrune, g.Number)
-				}
+			if p == nil || p.cur == nil {
 				continue
 			}
 			clear(p.cur.sentCatalogs)

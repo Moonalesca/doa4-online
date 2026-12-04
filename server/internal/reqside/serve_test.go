@@ -2138,17 +2138,22 @@ func TestCatalogEmptyAndMalformed(t *testing.T) {
 	}
 	a.sentinel("A did not get its own live MEMBER_CATALOG")
 
-	// Malformed bodies: truncated, trailing byte, and oversize (MaxCatalog+1).
+	// Malformed bodies: truncated (ErrShort), trailing byte (ErrTrailing), and
+	// oversize MaxCatalog+1 (ErrBound). Wire integers are little-endian.
 	oversize := make([]byte, 2+wire.MaxCatalog+1)
-	binary.BigEndian.PutUint16(oversize[:2], wire.MaxCatalog+1)
+	binary.LittleEndian.PutUint16(oversize[:2], wire.MaxCatalog+1)
 	for _, bad := range []struct {
-		name string
-		body []byte
+		name    string
+		body    []byte
+		wantErr error
 	}{
-		{"truncated", []byte{0x01}},
-		{"trailing", []byte{0x00, 0x01, 0xAA, 0xBB}},
-		{"oversize", oversize},
+		{"truncated", []byte{0x01}, wire.ErrShort},
+		{"trailing", []byte{0x01, 0x00, 0xAA, 0xBB}, wire.ErrTrailing},
+		{"oversize", oversize, wire.ErrBound},
 	} {
+		if _, err := wire.UnmarshalCatalogSet(bad.body); !errors.Is(err, bad.wantErr) {
+			t.Fatalf("malformed %s vector decoded err = %v, want %v", bad.name, err, bad.wantErr)
+		}
 		seq := a.send(wire.TypeCatalogSet, bad.body)
 		if st := ack(t, a.next(), seq); st != rooms.StatusRefused {
 			t.Fatalf("malformed %s CATALOG_SET status %d, want 2 (StatusRefused)", bad.name, st)
@@ -2464,4 +2469,93 @@ func TestCatalogMaxSizeReplacedAndHostDeletePrunesJoiner(t *testing.T) {
 	bad := se.signIn("HITOMI", 0x30, signOpt{})
 	bad.send(wire.TypeMemberCatalog, wire.MemberCatalog{Sid: sidA, Number: 1}.Marshal())
 	bad.wantClosedNoFrame("client-sent MEMBER_CATALOG")
+}
+
+// Regression tests for:
+// 1. Stale Gone in onGone (sid re-created by another host before onGone runs)
+//    still prunes the disconnected former host's cached catalog.
+// 2. pushLiveCatalog iterates s.sent[sid].snap.Members under s.mu, so a peer
+//    who left the room does not receive a spurious MEMBER_CATALOG or poisoned
+//    sentCatalogs and still gets the updated catalog upon rejoining.
+func TestCatalogStaleGoneAndLivePushLeaveRace(t *testing.T) {
+	// Use a very long ExpireEvery so the background tick does not race with
+	// our manual rooms.Expire() + re-create + onGone() sequence.
+	se := newServeEnv(t, func(c *ServeConfig) {
+		c.Rooms.Cap = 3
+		c.Rooms.Expiry = 15 * time.Second
+		c.Tcp.ExpireEvery = 24 * time.Hour
+		c.Tcp.JoinerGrace = 5 * time.Second
+	})
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+	c := se.signIn("AYANE", 0x30, signOpt{})
+
+	// 1. Disconnected host A's room expires; C re-creates sidA before onGone(gone)
+	// runs -> onGone drops stale Gone but MUST still clear A's cached catalog.
+	if st := a.setCatalog([]byte{1, 1, 0, 1, 1, 5, 10, 1, 1, 0x55}); st != rooms.StatusDone {
+		t.Fatalf("A CATALOG_SET status %d", st)
+	}
+	a.create(sidA)
+	a.conn.Close()
+	<-se.ended
+	se.advance(15 * time.Second) // past both JoinerGrace (5s) and Expiry (15s)
+	if !se.hasCatalog(a.w.Number) {
+		t.Fatalf("A catalog cleared before rooms.Expire ran")
+	}
+	gone := se.srv.rooms.Expire()
+	if len(gone) != 1 || gone[0].Number != a.w.Number {
+		t.Fatalf("Expire() = %+v, want single Gone for host A", gone)
+	}
+	// C immediately re-creates sidA at a higher table Version before onGone(gone).
+	c.create(sidA)
+	se.srv.onGone(gone)
+	if n := se.log.get("gone_stale_dropped"); n != 1 {
+		t.Fatalf("gone_stale_dropped = %d, want 1", n)
+	}
+	if se.hasCatalog(a.w.Number) {
+		t.Fatalf("disconnected host A catalog leaked when stale Gone was dropped")
+	}
+	c.sentinel("C's re-created room stays unaffected")
+
+	// 2. pushLiveCatalog uses s.sent[sid].snap.Members under s.mu: B joins C's
+	// room, leaves, then C updates catalog -> B gets no spurious MEMBER_CATALOG
+	// and B's rejoin still receives C's updated catalog ahead of MEMBERS.
+	catC1 := []byte{1, 1, 2, 1, 1, 6, 12, 1, 1, 0x11}
+	catC2 := []byte{1, 1, 2, 1, 1, 6, 13, 1, 1, 0x22}
+	if st := c.setCatalog(catC1); st != rooms.StatusDone {
+		t.Fatalf("C CATALOG_SET catC1 status %d", st)
+	}
+	seq := b.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sidA}.Marshal())
+	mc1 := memberCatalog(t, b.next())
+	if mc1.Number != c.w.Number || !bytes.Equal(mc1.Catalog, catC1) {
+		t.Fatalf("B initial MEMBER_CATALOG %+v, want catC1", mc1)
+	}
+	members(t, b.next())
+	if rj, err := wire.UnmarshalRoomJoined(b.expect(wire.TypeRoomJoined).Body); err != nil || rj.Req != seq || rj.Status != 0 {
+		t.Fatalf("B ROOM_JOINED %+v %v", rj, err)
+	}
+	members(t, c.next())
+
+	lvSeq := b.send(wire.TypeRoomLeave, wire.RoomLeave{Sid: sidA}.Marshal())
+	if st := ack(t, b.next(), lvSeq); st != rooms.StatusDone {
+		t.Fatalf("B LEAVE status %d", st)
+	}
+	members(t, c.next())
+
+	if st := c.setCatalog(catC2); st != rooms.StatusDone {
+		t.Fatalf("C CATALOG_SET catC2 status %d", st)
+	}
+	b.sentinel("B receives no spurious MEMBER_CATALOG after leaving")
+
+	// Rejoining the same (sidA, token) on the same connection must still receive catC2.
+	seq = b.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sidA}.Marshal())
+	mc2 := memberCatalog(t, b.next())
+	if mc2.Number != c.w.Number || !bytes.Equal(mc2.Catalog, catC2) {
+		t.Fatalf("B rejoin MEMBER_CATALOG %+v, want catC2", mc2)
+	}
+	members(t, b.next())
+	if rj, err := wire.UnmarshalRoomJoined(b.expect(wire.TypeRoomJoined).Body); err != nil || rj.Req != seq || rj.Status != 0 {
+		t.Fatalf("B rejoin ROOM_JOINED %+v %v", rj, err)
+	}
+	members(t, c.next())
 }
