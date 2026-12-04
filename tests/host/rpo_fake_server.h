@@ -574,13 +574,13 @@ class FakeServer {
     w.udp_port = o.udp_port;
     w.heartbeat_s = o.heartbeat_s;
     w.views = o.views;
-    if (!Out(s, wire::kTypeWelcome, wire::Encode(w))) return;
     {
       std::lock_guard<std::mutex> l(mu_);
       udp_ticket_ = w.udp_ticket;  // the UDP side checks HELLO1 macs under the latest WELCOME's ticket
       udp_number_ = w.number;
     }
     ++welcomes_;
+    if (!Out(s, wire::kTypeWelcome, wire::Encode(w))) return;
     signed_in_ = true;
     // requests
     uint32_t want = 3;
