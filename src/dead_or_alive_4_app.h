@@ -139,6 +139,7 @@ extern "C" void doa4_arm_shutdown_watchdog();       // doa4_app_hooks.cpp
 extern "C" void doa4_wait_for_previous_instance();  // doa4_app_hooks.cpp
 extern "C" void doa4_idle_waits_attach(rex::graphics::CommandProcessor* cp);  // doa4_idle_waits.cpp
 extern "C" void doa4_file_readers_log(const char* when);  // doa4_file_readers.cpp: the file-table readers' counts
+extern "C" void doa4_set_fiber_beat_enabled(bool on);     // doa4_debug_hooks.cpp: gate fiber beat/prof diagnostics
 
 // Hotkeys Task 5, the typing gate (spec K3, HK6, HK28): an input listener between the ImGui drawer (z-order 64) and the
 // SDK's binds (ReXApp, 0) and the keyboard-as-controller driver (0). The window calls the highest z-order first and stops
@@ -2147,7 +2148,11 @@ class DeadOrAlive4App : public rex::ReXApp {
     EndDoa2uImport();  // after the menu and the setup screen (they borrow it): Shutdown under its bound, join or detach, destroy
     rex::ui::UnregisterBind("bind_doa4_diag");
     diag_overlay_.reset();  // before the base app destroys the ImGui drawer
-    snap_stop_.store(true, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lk(snap_mu_);
+      snap_stop_.store(true, std::memory_order_release);
+    }
+    snap_cv_.notify_all();
     if (snap_thread_.joinable()) snap_thread_.join();
     extras_stop_.store(true, std::memory_order_release);
     gfx_stop_.store(true, std::memory_order_release);
@@ -2948,8 +2953,10 @@ class DeadOrAlive4App : public rex::ReXApp {
   void ToggleDiagOverlay(rex::ui::ImGuiDrawer* drawer) {
     if (diag_overlay_) {
       diag_overlay_.reset();
+      doa4_set_fiber_beat_enabled(false);
       REXLOG_INFO("[doa4][UI] DiagOverlayDialog closed");
     } else {
+      doa4_set_fiber_beat_enabled(true);
       diag_overlay_ = std::make_unique<doa4::DiagOverlayDialog>(drawer);
       REXLOG_INFO("[doa4][UI] DiagOverlayDialog attached");
     }
@@ -3221,6 +3228,8 @@ class DeadOrAlive4App : public rex::ReXApp {
   std::atomic<bool> photo_stop_{false};
   std::thread photo_test_thread_;  // DOA4_PHOTO_TEST only
   std::unique_ptr<doa4::photo::SnapshotWatcher> photo_watcher_;  // used by the swap hook
+  std::mutex snap_mu_;
+  std::condition_variable snap_cv_;
   std::atomic<bool> snap_stop_{false};
   std::thread snap_thread_;
 
@@ -4656,12 +4665,18 @@ class DeadOrAlive4App : public rex::ReXApp {
   }
 
   void StartThreadSnapshotter() {
+    const char* env = std::getenv("DOA4_SNAP_TRACE");
+    if (!env || env[0] != '1') return;  // opt-in diagnostic only: avoids 20-min ObjectTable polling in Release
     REXLOG_INFO("[doa4][SNAP] starting host snapshotter thread");
     snap_thread_ = std::thread([this]() {
       using namespace std::chrono_literals;
       REXLOG_INFO("[doa4][SNAP] host thread alive");
-      // Let guest threads spin up + game to reach the SSM shader-compile gate.
-      std::this_thread::sleep_for(8000ms);
+      // Interruptible wait so early window close never hits the 5 s shutdown watchdog.
+      auto wait_or_stop = [this](std::chrono::milliseconds dur) {
+        std::unique_lock<std::mutex> lk(snap_mu_);
+        return !snap_cv_.wait_for(lk, dur, [this] { return snap_stop_.load(std::memory_order_acquire); });
+      };
+      if (!wait_or_stop(8000ms)) return;
 
       auto symbolize = [](uint32_t addr) -> std::string {
         if (!addr) return "0";
@@ -4723,11 +4738,7 @@ class DeadOrAlive4App : public rex::ReXApp {
       // running-thread count collapses (likely-hang signal).
       // Sleeps end early once OnShutdown sets snap_stop_ (it joins this
       // thread, and a plain 5 s sleep held every window close for up to 5 s).
-      auto nap = [this] {
-        for (int i = 0; i < 50 && !snap_stop_.load(std::memory_order_acquire); ++i) {
-          std::this_thread::sleep_for(100ms);
-        }
-      };
+      auto nap = [&wait_or_stop] { wait_or_stop(5000ms); };
       size_t prev_running = 0;
       for (int round = 0; round < 240 && !snap_stop_.load(std::memory_order_acquire); ++round) {
         auto* ks = rex::system::kernel_state();

@@ -454,6 +454,25 @@ static void Cap() {
   }
 }
 
+static void DirectTrafficLiveness() {
+  // Valid direct game traffic keeps an already-direct path alive past kSilenceMs, but never switches kRelay -> kDirect.
+  PathState relay;
+  relay.OnIntroduced(kEp1, true, 0);
+  relay.OnDirectTraffic(100);
+  relay.OnDirectTraffic(200);
+  relay.OnDirectTraffic(300);
+  CHECK("direct traffic: never switches kRelay -> kDirect", relay.Current() == Path::kRelay && relay.Switches() == 0);
+
+  PathState p = Switched(0, 0, 250, 500);
+  p.OnDirectTraffic(1400);  // refreshes last_direct_ to 1400
+  p.OnTick(2000);           // 600 ms since traffic (< 1500), even though 1500 ms since last answer
+  CHECK("direct traffic: keeps kDirect alive past answer silence", p.Current() == Path::kDirect && p.FallBacks() == 0);
+  p.OnTick(2899);
+  CHECK("direct traffic: still kDirect at 1400 + 1499", p.Current() == Path::kDirect);
+  p.OnTick(2900);
+  CHECK("direct traffic: falls back at 1400 + 1500", p.Current() == Path::kRelay && p.FallBacks() == 1);
+}
+
 int main() {
   EndpointRule();
   Constants();
@@ -465,6 +484,7 @@ int main() {
   LateAndMissedSlots();
   Switch();
   FallBack();
+  DirectTrafficLiveness();
   Wrap();
   Cap();
   if (g_failures == 0) {

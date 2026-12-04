@@ -164,11 +164,15 @@ REX_HOOK_RAW(sub_823391D0) {
   const uint32_t first = ctx.r3.u32;
   const int32_t count = ctx.r4.s32;
   if (count <= 0 || count > 256) return __imp__sub_823391D0(ctx, base);
-  uint32_t owners[256];
-  for (int32_t i = 0; i < count; ++i) owners[i] = REX_LOAD_U32(first + 112 * uint32_t(i) + 104);
   const bool enabled = swap_lock::Enabled();
   std::optional<swap_lock::Guard> guard;
-  if (enabled) guard.emplace(swap_lock::StripesFor(owners, count), swap_lock::kTimeout);
+  if (enabled) {
+    uint16_t mask = 0;
+    for (int32_t i = 0; i < count; ++i) {
+      mask |= uint16_t(1u << swap_lock::StripeOf(REX_LOAD_U32(first + 112 * uint32_t(i) + 104)));
+    }
+    guard.emplace(swap_lock::StripeMask{mask}, swap_lock::kTimeout);
+  }
   __imp__sub_823391D0(ctx, base);
   uint64_t stuck = 0, checked = 0;
   for (int32_t i = 0; i < count; ++i) {

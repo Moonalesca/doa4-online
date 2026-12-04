@@ -1222,7 +1222,8 @@ int AgeWanted() {
     }
   }
   const int age = bust::WantedAge(s);
-  if (g_last_wanted.exchange(age, std::memory_order_relaxed) != age &&
+  if (g_last_wanted.load(std::memory_order_relaxed) != age &&
+      g_last_wanted.exchange(age, std::memory_order_relaxed) != age &&
       g_wanted_logs.fetch_add(1, std::memory_order_relaxed) < 40) {
     REXLOG_INFO("[doa4][SUITS] bust age: wanted {} (age {}, box {}, session {}, flip {})", age, s.age, s.on,
                 from_session, flip);
@@ -1248,6 +1249,8 @@ REX_HOOK_RAW(sub_82373E50) {
         if (g_seen_at_18.Add(mpp)) {
           REXLOG_INFO("[doa4][SUITS] bust age: candidate block {:#x} seen at 18, not tagged", mpp);
         }
+      } else if (tagged && (mem.ReadU32(mpp + 0x2C) & 0xFFu) == uint32_t(age)) {
+        // Already tagged and already at the wanted age: RescaleTagged is a no-op and tagged blocks never FollowPins.
       } else {
         const float retail_full = RetailFull();
         std::lock_guard<std::mutex> lock(g_bust_mutex);

@@ -398,14 +398,18 @@ REX_HOOK_RAW(sub_827921C0) {
   const uint32_t tid = thread ? thread->thread_id() : 0;
   const uint32_t done = ctx.r3.u32, wait = ctx.r4.u32;  // the worker's done event and the event it waits for, before the original call
   {
-    static std::mutex mu;
-    static std::vector<uint32_t> seen;
     const uint32_t lr = uint32_t(ctx.lr);
-    std::lock_guard lk(mu);
-    if (std::find(seen.begin(), seen.end(), lr) == seen.end() && seen.size() < 64) {
-      seen.push_back(lr);
-      doa4::np::LogLine(fmt::format("SignalObjectAndWait caller lr {:08X} thread {} start {:08X}{} (frame {})",
-                                    lr, tid, ThreadStart(), main ? " (main)" : "", Frame()));
+    thread_local uint32_t t_last_logged_lr = 0;
+    if (lr != t_last_logged_lr) {
+      t_last_logged_lr = lr;
+      static std::mutex mu;
+      static std::vector<uint32_t> seen;
+      std::lock_guard lk(mu);
+      if (std::find(seen.begin(), seen.end(), lr) == seen.end() && seen.size() < 64) {
+        seen.push_back(lr);
+        doa4::np::LogLine(fmt::format("SignalObjectAndWait caller lr {:08X} thread {} start {:08X}{} (frame {})",
+                                      lr, tid, ThreadStart(), main ? " (main)" : "", Frame()));
+      }
     }
   }
   const int mode = main ? 0 : Mode();

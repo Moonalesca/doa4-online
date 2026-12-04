@@ -518,6 +518,7 @@ void Carrier::Impl::DirectLocked(const Endpoint& from, std::span<const uint8_t> 
       if (DeliverGameLocked(x->from, x->payload, now)) {
         ++c.direct_received;
         ++m.received;
+        m.path.OnDirectTraffic(now);
       }
       return;
     case kChanProbe:  // answered on the path it arrived on (F5): DIRECT to its MEMBERS endpoint, not capped (F14)
@@ -839,6 +840,7 @@ bool Carrier::Start(const CarrierConfig& config, Log log) {
   tc.stun = !tc.loopback;
   tc.lan_broadcast = false;
   tc.upnp = false;
+  tc.wifi_streaming = true;  // avoid Windows background Wi-Fi BSSID scan freezes (200-2000 ms) mid-match
   tc.log_mapped = false;  // R93 (F1): the STUN line names the NAT class, never this player's public address
   tc.sim = config.sim;    // match-wait Task 4 (D3): the transport's test simulator; "" = off
   tc.sim_seed = config.sim_seed;

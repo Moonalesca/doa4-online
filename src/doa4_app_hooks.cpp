@@ -300,6 +300,7 @@ std::unordered_map<uint32_t, std::unique_ptr<GuestFiber>> g_fibers;
 
 // Diagnostic heartbeat lives in doa4_debug_hooks.cpp; we just notify it on
 // each successful fiber resume so it can update its per-fiber tables.
+extern "C" bool doa4_fiber_beat_enabled();
 extern "C" void doa4_record_fiber_tick(uint32_t dst_buf, uint32_t entry_pc);
 extern "C" void doa4_start_fiber_beat_thread();
 extern "C" void doa4_record_fiber_swap_out(uint32_t out_buf, uint32_t lr, uint32_t r1,
@@ -362,9 +363,23 @@ void* HostFiberConvertThread() {
 #endif
 
 GuestFiber* GetOrCreateFiber(uint32_t buf, uint8_t* base) {
+  // Fibers are never removed from g_fibers (RecreateHostFiber mutates host_fiber in place), so a small thread-local
+  // direct-mapped cache avoids g_fiber_mu + unordered_map on >99.9% of cooperative swaps.
+  struct FiberCacheEntry {
+    uint32_t buf = 0;
+    GuestFiber* ptr = nullptr;
+  };
+  constexpr uint32_t kCacheMask = 31;
+  thread_local FiberCacheEntry t_cache[kCacheMask + 1];
+  auto& slot = t_cache[(buf >> 4) & kCacheMask];
+  if (slot.buf == buf && slot.ptr != nullptr) return slot.ptr;
+
   std::lock_guard<std::mutex> lk(g_fiber_mu);
   auto it = g_fibers.find(buf);
-  if (it != g_fibers.end()) return it->second.get();
+  if (it != g_fibers.end()) {
+    slot = {buf, it->second.get()};
+    return slot.ptr;
+  }
   auto p = std::make_unique<GuestFiber>();
   p->buf = buf;
   p->base = base;
@@ -375,6 +390,7 @@ GuestFiber* GetOrCreateFiber(uint32_t buf, uint8_t* base) {
   GuestFiber* raw = p.get();
   g_fibers.emplace(buf, std::move(p));
   REXLOG_DEBUG("[doa4][Fiber] created fiber for buf={:#x} host={:p}", buf, raw->host_fiber);
+  slot = {buf, raw};
   return raw;
 }
 
@@ -433,7 +449,8 @@ void DoFiberSwap(PPCContext& ctx, uint8_t* base) {
     return;
   }
 
-  doa4_start_fiber_beat_thread();
+  const bool beat = doa4_fiber_beat_enabled();
+  if (beat) doa4_start_fiber_beat_thread();
 
   uint32_t kpcr = LoadU32(base, ctx.r13.u32 + 256);
   uint32_t out_buf = kpcr ? LoadU32(base, kpcr + 356) : 0;
@@ -443,9 +460,12 @@ void DoFiberSwap(PPCContext& ctx, uint8_t* base) {
 
   // Record the outgoing fiber's last guest state BEFORE the swap overwrites
   // ctx — this is what powers the freeze-dump / per-fiber gap diagnostics.
-  uint32_t host_tid = Tid();
-  if (out_buf) {
-    doa4_record_fiber_swap_out(out_buf, (uint32_t)ctx.lr, ctx.r1.u32, ctx.r3.u32, host_tid);
+  uint32_t host_tid = 0;
+  if (beat) {
+    host_tid = Tid();
+    if (out_buf) {
+      doa4_record_fiber_swap_out(out_buf, (uint32_t)ctx.lr, ctx.r1.u32, ctx.r3.u32, host_tid);
+    }
   }
 
   // Let the original swap do all the bookkeeping: save outgoing NV regs to
@@ -455,8 +475,10 @@ void DoFiberSwap(PPCContext& ctx, uint8_t* base) {
   // state.
   __imp__sub_82793F80(ctx, base);
 
-  doa4_record_fiber_tick(dst_buf, ctx.r31.u32);
-  doa4_record_fiber_swap_in(dst_buf, (uint32_t)ctx.lr, ctx.r1.u32, ctx.r3.u32, host_tid);
+  if (beat) {
+    doa4_record_fiber_tick(dst_buf, ctx.r31.u32);
+    doa4_record_fiber_swap_in(dst_buf, (uint32_t)ctx.lr, ctx.r1.u32, ctx.r3.u32, host_tid);
+  }
 
   // FIX 7: the guest is dispatching this buffer FRESH (bootstrap LR) but our
   // host fiber for it is still parked in a previous execution. Resuming it

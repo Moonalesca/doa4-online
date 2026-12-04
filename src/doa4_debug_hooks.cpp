@@ -89,6 +89,13 @@ std::unordered_map<uint32_t, HostTidBeat> g_host_tid_beats;
 std::mutex g_beat_mu;
 std::unordered_map<uint32_t, FiberBeat> g_beats;
 std::atomic<bool> g_beat_thread_started{false};
+// Fiber beat/prof tracking is opt-in (DOA4_FIBER_BEAT=1, DOA4_DIAG_OVERLAY=1, or F6 DiagOverlay open) so normal
+// gameplay does not pay 3 global mutex locks, 5 hash lookups, and 3 clock calls on every cooperative fiber swap.
+std::atomic<bool> g_fiber_beat_on{[] {
+  const char* b = std::getenv("DOA4_FIBER_BEAT");
+  const char* d = std::getenv("DOA4_DIAG_OVERLAY");
+  return (b && b[0] == '1') || (d && d[0] == '1');
+}()};
 // Set once the watchdog has emitted the freeze dump for a particular freeze
 // episode; cleared again when forward progress resumes.
 std::atomic<bool> g_freeze_dumped{false};
@@ -300,7 +307,21 @@ extern "C" void doa4_record_fiber_swap_in(uint32_t dst_buf, uint32_t lr, uint32_
   b.running = true;
 }
 
+extern "C" bool doa4_fiber_beat_enabled() {
+  return g_fiber_beat_on.load(std::memory_order_relaxed);
+}
+
+extern "C" void doa4_set_fiber_beat_enabled(bool on) {
+  static const bool env_pinned = [] {
+    const char* b = std::getenv("DOA4_FIBER_BEAT");
+    return b && b[0] == '1';
+  }();
+  if (!on && env_pinned) return;
+  g_fiber_beat_on.store(on, std::memory_order_relaxed);
+}
+
 extern "C" void doa4_start_fiber_beat_thread() {
+  if (g_beat_thread_started.load(std::memory_order_relaxed)) return;
   bool expected = false;
   if (!g_beat_thread_started.compare_exchange_strong(expected, true)) return;
 

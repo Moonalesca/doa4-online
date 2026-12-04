@@ -47,7 +47,6 @@ std::atomic<rex::graphics::CommandProcessor*> g_cp{nullptr};
 thread_local iw::FenceWait* t_fence = nullptr;
 thread_local uint32_t t_seen = 0;
 std::mutex g_fence_totals_mu;
-iw::FenceTotals g_fence_totals;
 uint32_t g_fence_lines = 0;
 std::atomic<uint64_t> g_limit_sleep_us_sum{0}, g_limit_sleep_us_max{0};  // limit sleeps since the last counters line
 
@@ -83,23 +82,26 @@ REX_HOOK_RAW(sub_8275A0B8) {
   }
   iw::FenceWait wait;
   iw::FenceWait* const outer = t_fence;
+  const uint32_t outer_seen = t_seen;
   t_fence = &wait;
-  t_seen = cp->guest_write_progress();  // before the guest's first check
   __imp__sub_8275A0B8(ctx, base);
   t_fence = outer;
-  std::lock_guard lk(g_fence_totals_mu);
-  if (g_fence_totals.Add(wait)) {
-    const iw::FenceTotals& t = g_fence_totals;
+  t_seen = outer_seen;
+  thread_local iw::FenceTotals t_totals;
+  if (t_totals.Add(wait)) {
+    std::lock_guard lk(g_fence_totals_mu);
+    const iw::FenceTotals& t = t_totals;
     // The first line and every 100th: the counters; a fence passed right after a time-limit wake means a GPU-side write
     // woke nobody (a missing NoteGuestWrite site). Lines are every 600 waits (~5 s at 120 waits/s).
-    const uint64_t limit_sum = g_limit_sleep_us_sum.exchange(0), limit_max = g_limit_sleep_us_max.exchange(0);
+    const uint64_t limit_sum = g_limit_sleep_us_sum.exchange(0, std::memory_order_relaxed);
+    const uint64_t limit_max = g_limit_sleep_us_max.exchange(0, std::memory_order_relaxed);
     if (g_fence_lines++ % 100 == 0 || t.ended_after_timeout) {
       REXLOG_INFO("[doa4][CPU] fence waits: {}, {} slept ({} sleeps, {} ended by the {} us limit: avg {} us, max {} us), "
                   "{} passed right after a limit wake",
                   t.waits, t.waits_slept, t.sleeps, t.timeouts, iw::kFenceSleepLimit.count(),
                   t.timeouts ? limit_sum / t.timeouts : 0, limit_max, t.ended_after_timeout);
     }
-    g_fence_totals.Reset();
+    t_totals.Reset();
   }
 }
 
@@ -121,7 +123,9 @@ REX_HOOK_RAW(sub_82761AB8) {
       }
     }
   }
-  t_seen = cp->guest_write_progress();  // before the guest's next check
+  if (wait->ShouldCaptureProgress()) {
+    t_seen = cp->guest_write_progress();  // before the guest's next check (only from pass kFenceSpinPasses onward)
+  }
 }
 
 // The enqueue: under the loader's critical section it puts a job in a free slot with state 1 (r3 = the slot, or -1).
@@ -132,7 +136,7 @@ REX_HOOK_RAW(sub_823FC650) {
     std::lock_guard lk(g_loader_mu);
     ++g_loader_kicks;
   }
-  g_loader_cv.notify_all();
+  g_loader_cv.notify_one();
 }
 
 extern "C" void doa4_loader_idle_wait(uint8_t* base) {
