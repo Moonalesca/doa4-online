@@ -44,14 +44,22 @@ static uint64_t Define(const std::string& text, const std::string& name) {
 
 int main(int argc, char** argv) {
   using doa4::rp::live::kGapAddresses;
-  if (argc != 4) {
-    std::printf("usage: rp_gap_host_test <init.cpp> <init.h> <census rows>\n");
+  // With no arguments (the Linux job's runner starts a test program in tests/host and passes none), the three files the
+  // .bat names, relative to tests/host.
+  const char* paths[3] = {"../../generated/default/dead_or_alive_4_init.cpp",
+                          "../../generated/default/dead_or_alive_4_init.h", "rp_gap_census.txt"};
+  if (argc == 4) {
+    paths[0] = argv[1];
+    paths[1] = argv[2];
+    paths[2] = argv[3];
+  } else if (argc != 1) {
+    std::printf("usage: rp_gap_host_test [<init.cpp> <init.h> <census rows>]\n");
     return 2;
   }
   std::string init, header, census;
-  CHECK(ReadAll(argv[1], init));
-  CHECK(ReadAll(argv[2], header));
-  CHECK(ReadAll(argv[3], census));
+  CHECK(ReadAll(paths[0], init));
+  CHECK(ReadAll(paths[1], header));
+  CHECK(ReadAll(paths[2], census));
 
   // The registered starts: every row "{ 0xADDR, name }," of init.cpp's PPCFuncMappings.
   std::set<uint32_t> starts;
