@@ -38,6 +38,7 @@
 #include <rex/filesystem/vfs.h>
 #include <rex/graphics/command_processor.h>
 #include <rex/graphics/graphics_system.h>
+#include <rex/graphics/unlocked/scene.h>
 #include <rex/ui/presenter.h>
 #if defined(_WIN32)
 #include <rex/ui/window_win.h>
@@ -113,6 +114,7 @@
 #include "doa4_suits_picks.h"
 #include "doa4_title_word.h"
 #include "doa4_tweaks.h"
+#include "doa4_unlocked_fps.h"
 #include "doa4_unlocks.h"
 #include "doa4_updater.h"
 #include "doa4_utf8.h"
@@ -1779,7 +1781,10 @@ class DeadOrAlive4App : public rex::ReXApp {
     c.banner = ov::BannerText(in_session && doa4::np::BannerWaiting(), ending, reason);
     // the match box as RefreshMatchBox last decided it, not drawn while a banner or a timed text is up (DV7)
     c.match_box = ov::MatchBoxDrawn(match_box_.text, !c.banner.empty(), net_overlay_ && net_overlay_->TimedUp());
-    if (REXCVAR_GET(doa4_show_fps)) c.fps = fps_meter_.Text();
+    if (REXCVAR_GET(doa4_show_fps)) {
+      c.fps = doa4::unlocked_fps::FpsText(fps_meter_.Text(), presented_rate_meter_.Rate(),
+                                          rex::graphics::unlocked::ActiveRate() != 60);
+    }
     if (update_notice_shown_) c.notice = doa4::update_notice::DisplayText(update_notice_tag_);
     return c;
   }
@@ -1896,12 +1901,16 @@ class DeadOrAlive4App : public rex::ReXApp {
     if (REXCVAR_GET(doa4_show_fps)) {
       const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
       fps_meter_.Sample(GpuSwaps(), now);
+      const bool unlocked_on = rex::graphics::unlocked::ActiveRate() != 60;
+      if (unlocked_on) presented_rate_meter_.Sample(rex::graphics::unlocked::PresentedCount(), now);
       if (now >= fps_next_log_) {  // the harness's evidence: a minimized window never paints the box
         fps_next_log_ = now + 10.0;
-        REXLOG_INFO("[doa4][UI] fps: {}", fps_meter_.Text());
+        REXLOG_INFO("[doa4][UI] fps: {}",
+                    doa4::unlocked_fps::FpsText(fps_meter_.Text(), presented_rate_meter_.Rate(), unlocked_on));
       }
     } else {
       fps_meter_ = {};  // on again later: a new window, not an average over the time it was off
+      presented_rate_meter_ = {};
     }
     PaintOverlayDuringHold();
   }
@@ -2209,6 +2218,8 @@ class DeadOrAlive4App : public rex::ReXApp {
     drawer_ = drawer;
     running_scale_ = rex::cvar::Query<int32_t>("resolution_scale");
     saved_scale_ = running_scale_;
+    running_frame_rate_ = rex::cvar::Query<int32_t>("unlocked_frame_rate");
+    saved_frame_rate_ = running_frame_rate_;
     running_speakers_ = rex::cvar::Query<std::string>("audio_speakers");
     saved_speakers_ = running_speakers_;
     REXLOG_INFO("[doa4][UI] resolution_scale {} fullscreen {} swap_post_effect {} "
@@ -2797,6 +2808,8 @@ class DeadOrAlive4App : public rex::ReXApp {
     host.config_path = rex::filesystem::GetExecutableFolder() / (GetName() + ".toml");
     host.running_scale = running_scale_;
     host.saved_scale = &saved_scale_;
+    host.running_frame_rate = running_frame_rate_;
+    host.saved_frame_rate = &saved_frame_rate_;
     host.running_speakers = running_speakers_;
     host.saved_speakers = &saved_speakers_;
     host.input = [this]() -> rex::input::InputSystem* {
@@ -3147,6 +3160,7 @@ class DeadOrAlive4App : public rex::ReXApp {
   std::atomic<bool> menu_tick_stop_{false};
   std::thread ui_tick_;                            // posts UiTick to the UI thread; stops with menu_tick_stop_
   doa4::display::FpsMeter fps_meter_;              // UI thread
+  doa4::unlocked_fps::PresentedRateMeter presented_rate_meter_;  // UI thread: predicted frames/s when unlocked active
   double fps_next_log_ = 0;                        // UI thread
   // The cursor's last decision; none of the three values at first, so the first tick applies its answer.
   doa4::display::CursorAction cursor_action_ = static_cast<doa4::display::CursorAction>(-1);
@@ -3182,9 +3196,11 @@ class DeadOrAlive4App : public rex::ReXApp {
   int test_inject_reads_logged_ = 0;  // "local pad read ... while inject on" lines (at most 10)
   int test_guide_bits_logged_ = 0;    // "guide bit in local pad" lines (at most 10)
   int running_scale_ = 1;
+  int saved_scale_ = 1;  // what the menu last saved for the next start
+  int running_frame_rate_ = 60;
+  int saved_frame_rate_ = 60;
   std::string running_speakers_ = "auto";  // audio_speakers at start (read once by the driver)
   std::string saved_speakers_ = "auto";     // what the menu last saved for the next start
-  int saved_scale_ = 1;  // what the menu last saved for the next start
   // Extras tab (doa4_unlocks.h, doa4_tweaks.h): set up at OnPostLoadXexImage.
   doa4::GuestBytes guest_;
   std::string title_word_line_ = doa4::title_word::FilesLine(nullptr);  // np_files' extra line: doa4_title_word.h

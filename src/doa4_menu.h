@@ -73,6 +73,9 @@ struct MenuHost {
   // resolution_scale saved for the next start; owned by the app so it survives
   // the menu being closed and reopened. Changed only after a successful save.
   int* saved_scale = nullptr;
+  // unlocked_frame_rate (60 / 120 / 240 / 0 = unlocked): read once at start, saved for next start.
+  int running_frame_rate = 60;
+  int* saved_frame_rate = nullptr;
   // Speakers (in the Game tab): audio_speakers as the game started with (the audio driver reads
   // it once, when it opens), and as last saved for the next start (owned by the
   // app like saved_scale; changed only after a successful save).

@@ -779,6 +779,8 @@ float MenuDialog::WidestRow() {
   w.push_back(row({text(kOutputSizeLabel), display::MenuPx(kOutputSizeComboWidth, ImGui::GetFontSize())}));
   w.push_back(toggle(ShowFpsLabel()));
   for (const char* s : graphics::kRenderScales) w.push_back(toggle(s));
+  for (const auto& r : graphics::kFrameRates) w.push_back(toggle(r.label));
+  w.push_back(text("Turn VSync off above for 120+ FPS (active in offline fights)."));
   w.push_back(text(fmt::format("Applies after a restart (running at x{}).", graphics::kRenderScales.size())));
   w.push_back(button("Restart now"));
   {
@@ -923,6 +925,45 @@ void MenuDialog::DrawVideoSettings() {
     }
     if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
       ImGui::TextColored(kErrorColor, "%s", warning);
+    }
+  }
+
+  ImGui::SeparatorText("Frame rate");
+  if (host_.saved_frame_rate) {
+    int& saved_fps = *host_.saved_frame_rate;
+    const int cur_idx = graphics::FrameRateIndex(saved_fps);
+    ImGui::PushID("fps_cap");
+    for (int i = 0; i < int(graphics::kFrameRates.size()); ++i) {
+      if (ImGui::RadioButton(graphics::kFrameRates[i].label, cur_idx == i) && cur_idx != i) {
+        std::string error = SaveTomlKey(host_.config_path, "unlocked_frame_rate", graphics::kFrameRates[i].value);
+        if (error.empty()) {
+          saved_fps = std::atoi(graphics::kFrameRates[i].value);
+          status_.clear();
+        } else {
+          status_ = "Could not save settings: " + error;
+        }
+      }
+    }
+    ImGui::PopID();
+    if (saved_fps != 60 && rex::cvar::Query<bool>("present_vsync")) {
+      ImGui::TextColored(kNoteColor, "Turn VSync off above for 120+ FPS (active in offline fights).");
+    } else if (saved_fps != 60) {
+      ImGui::TextColored(kNoteColor, "Active in offline fights; auto-adapts to GPU headroom.");
+    }
+    if (saved_fps != host_.running_frame_rate) {
+      ImGui::TextColored(kNoteColor, "Applies after a restart (running at %s).",
+                         graphics::FrameRateShortName(host_.running_frame_rate));
+      ImGui::BeginDisabled(Locked(online_view::Control::kVideoRestart));
+      if (ImGui::Button("Restart now##fps")) {
+        Restart(online_view::Control::kVideoRestart);
+      }
+      ImGui::EndDisabled();
+      if (Locked(online_view::Control::kVideoRestart)) {
+        ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
+      }
+      if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
+        ImGui::TextColored(kErrorColor, "%s", warning);
+      }
     }
   }
 
