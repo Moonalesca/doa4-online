@@ -1,6 +1,6 @@
 # Dead or Alive 4 Online
 
-**Join the Discord: [discord.gg/3VtKVreXww](https://discord.gg/3VtKVreXww)**
+[![Join the Discord](https://img.shields.io/badge/Join%20the%20Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/3VtKVreXww)
 
 ![Dead or Alive 4 Online title screen running on PC](docs/images/title-screen.jpg)
 
@@ -591,6 +591,8 @@ Report bugs on the [Issues page](https://github.com/Dwreckgg/doa4-online/issues)
 
 ## Credits
 
+- **Major thanks to NoRain211** for helping with development and driving rapid, major optimizations across the
+  project, spanning both netcode and CPU/GPU performance.
 - [parkerallan](https://github.com/parkerallan): the original
   [doa4-recomp](https://github.com/parkerallan/doa4-recomp) this is a fork of, and the DOA2U
   recompilation whose netplay layer this port's lobby, join codes and connection code are ported from.

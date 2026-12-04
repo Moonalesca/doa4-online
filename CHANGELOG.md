@@ -4,6 +4,10 @@
 
 **Join the Discord: [discord.gg/3VtKVreXww](https://discord.gg/3VtKVreXww)**
 
+### Special Thanks
+- **Major thanks to NoRain211** for helping with development and driving rapid, major optimizations across the
+  project, spanning both netcode and CPU/GPU performance.
+
 ### New
 - **DOA ONLINE is back (public lobbies, rooms, and leaderboards).** Pick **DOA ONLINE** on MODE SELECT to join public
   rooms of up to 6 players and compete on live online leaderboards (Survival, Time Attack, and more; Popularity and
