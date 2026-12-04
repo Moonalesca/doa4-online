@@ -234,11 +234,14 @@ type Server struct {
 	hookRelease        func()               // called at the start of release (a connection's end)
 }
 
-// player is a number's current connection; gen rises at every sign-in and
-// loss, so a grace timer sees whether the player came back.
+// player is a number's current connection and cached opaque costume catalog;
+// gen rises at every sign-in and loss, so a grace timer sees whether the player
+// came back, and catalogRev rises at every accepted CATALOG_SET.
 type player struct {
-	cur *conn
-	gen uint64
+	cur        *conn
+	gen        uint64
+	catalog    []byte
+	catalogRev uint64
 }
 
 // sidState is what was last sent for a sid: its Version (removals included),
@@ -342,6 +345,36 @@ func (s *Server) rearmExpire() {
 func (s *Server) dropPlayer(n uint32) {
 	s.log.Count("player_drops", 1)
 	s.rooms.DropPlayer(n)
+	s.pruneCatalogIfDisconnected(n)
+}
+
+// pruneCatalogIfDisconnected clears a player's cached catalog once they are
+// both disconnected (p.cur == nil) and not in any live room. It queries
+// s.rooms outside s.mu to preserve lock order, then re-checks p.gen and
+// p.catalogRev under s.mu so a concurrent reconnect cannot lose a new catalog.
+func (s *Server) pruneCatalogIfDisconnected(n uint32) {
+	s.mu.Lock()
+	p := s.players[n]
+	if p == nil || p.cur != nil || len(p.catalog) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	gen, rev := p.gen, p.catalogRev
+	s.mu.Unlock()
+	if s.rooms.InAnyRoom(n) {
+		return
+	}
+	s.mu.Lock()
+	if p := s.players[n]; p != nil && p.cur == nil && p.gen == gen && p.catalogRev == rev {
+		p.catalog = nil
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) clearSentCatalogs(c *conn) {
+	s.mu.Lock()
+	clear(c.sentCatalogs)
+	s.mu.Unlock()
 }
 
 // signupLimits gives each zero field of l its default and refuses a field
@@ -530,7 +563,7 @@ func (s *Server) accept(raw net.Conn) {
 		go s.refuseReply(raw, text)
 		return
 	}
-	c := &conn{srv: s, addr: key, out: make(chan outItem, outQueue), dead: make(chan struct{}), hsOpen: true}
+	c := &conn{srv: s, addr: key, out: make(chan outItem, outQueue), dead: make(chan struct{}), hsOpen: true, sentCatalogs: map[sentCatalogKey]uint64{}}
 	c.nc = &guardConn{Conn: raw, after: s.cfg.Handshake.AfterFunc, limit: s.lim.WriteStall, active: &s.writing,
 		onStall: func() { s.log.Count("tcp_write_stalls", 1) }}
 	s.nConns++
@@ -745,6 +778,7 @@ func (s *Server) ended(c *conn) {
 	if cur && replaced {
 		s.dropPlayer(n)
 	} else if cur && !closed {
+		s.pruneCatalogIfDisconnected(n)
 		s.afterSafe(s.lim.JoinerGrace, "grace", func() {
 			s.mu.Lock()
 			gone := p.cur == nil && p.gen == gen && !s.closed
@@ -753,6 +787,8 @@ func (s *Server) ended(c *conn) {
 				s.dropPlayer(n)
 			}
 		}, nil)
+	} else if cur {
+		s.pruneCatalogIfDisconnected(n)
 	}
 	if s.hookEnded != nil {
 		s.hookEnded(n)
@@ -767,18 +803,24 @@ type outItem struct {
 	done chan struct{} // closed once the write returned (nil: nobody waits)
 }
 
+type sentCatalogKey struct {
+	sender uint32
+	token  [16]byte
+}
+
 type conn struct {
-	srv      *Server
-	nc       net.Conn // the guarded connection
-	addr     string   // source address key (connection and room limits; never logged)
-	hsOpen   bool     // counted in the handshakes in progress (under srv.mu)
-	sess     *Session // set by the reader before the writer starts
-	bucket   *limits.Bucket
-	out      chan outItem
-	dead     chan struct{}
-	once     sync.Once
-	lastRecv atomic.Int64 // UnixNano on the server's clock of the last client frame
-	pingFor  atomic.Int64 // the lastRecv the server's PING was sent for
+	srv          *Server
+	nc           net.Conn // the guarded connection
+	addr         string   // source address key (connection and room limits; never logged)
+	hsOpen       bool     // counted in the handshakes in progress (under srv.mu)
+	sess         *Session // set by the reader before the writer starts
+	bucket       *limits.Bucket
+	out          chan outItem
+	dead         chan struct{}
+	once         sync.Once
+	lastRecv     atomic.Int64              // UnixNano on the server's clock of the last client frame
+	pingFor      atomic.Int64              // the lastRecv the server's PING was sent for
+	sentCatalogs map[sentCatalogKey]uint64 // guarded by srv.mu
 
 	idleMu   sync.Mutex
 	idleStop func() bool
@@ -964,6 +1006,10 @@ func parseRequest(f wire.Frame) error {
 		_, err = wire.UnmarshalRoomEnd(f.Body)
 	case wire.TypeRoomHeartbeat:
 		_, err = wire.UnmarshalRoomHeartbeat(f.Body)
+	case wire.TypeCatalogSet:
+		// Decoded in dispatch so malformed/oversize bodies answer ACK status 2
+		// instead of closing the connection (WIRE.md W1, design 5.1).
+		return nil
 	case wire.TypeStatsWrite:
 		_, err = wire.UnmarshalStatsWrite(f.Body)
 	case wire.TypeStatsRead:
@@ -1056,7 +1102,11 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		if !s.okBody(err) {
 			return false
 		}
-		return s.ack(c, f.Seq, s.rooms.Leave(n, m.Sid))
+		st := s.rooms.Leave(n, m.Sid)
+		if st == rooms.StatusDone && !s.rooms.InAnyRoom(n) {
+			s.clearSentCatalogs(c)
+		}
+		return s.ack(c, f.Seq, st)
 
 	case wire.TypeRoomDelete:
 		m, err := wire.UnmarshalRoomDelete(f.Body)
@@ -1064,6 +1114,9 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 			return false
 		}
 		st, gone, removed := s.rooms.Delete(n, m.Sid)
+		if st == rooms.StatusDone {
+			s.clearSentCatalogs(c)
+		}
 		if removed != 0 { // recorded even when nobody else is told (a solo room; R55)
 			s.onRemoved(m.Sid, removed)
 		}
@@ -1090,6 +1143,31 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 			return false
 		}
 		return s.ack(c, f.Seq, s.rooms.Heartbeat(n, m.Sid, m.Filled, m.Qos))
+
+	case wire.TypeCatalogSet:
+		m, err := wire.UnmarshalCatalogSet(f.Body)
+		if err != nil {
+			return s.ack(c, f.Seq, rooms.StatusRefused)
+		}
+		var cat []byte
+		if len(m.Catalog) > 0 {
+			cat = append([]byte(nil), m.Catalog...)
+		}
+		s.mu.Lock()
+		p := s.players[n]
+		if p == nil {
+			s.mu.Unlock()
+			return false
+		}
+		prevNonEmpty := len(p.catalog) > 0
+		p.catalog = cat
+		p.catalogRev++
+		rev := p.catalogRev
+		s.mu.Unlock()
+		if len(cat) > 0 || prevNonEmpty {
+			s.pushLiveCatalog(n, cat, rev)
+		}
+		return s.ack(c, f.Seq, rooms.StatusDone)
 
 	case wire.TypeStatsWrite:
 		m, err := wire.UnmarshalStatsWrite(f.Body)
@@ -1241,9 +1319,50 @@ func (s *Server) EndpointChanged(number uint32) {
 	}
 }
 
+// pushLiveCatalog pushes MEMBER_CATALOG to every other currently connected
+// member of sender's live room after a mid-room CATALOG_SET. It queries
+// s.rooms outside s.mu to preserve lock order.
+func (s *Server) pushLiveCatalog(sender uint32, cat []byte, rev uint64) {
+	sid, token, members, ok := s.rooms.MemberRoom(sender)
+	if !ok {
+		return
+	}
+	cb, err := marshal(wire.MemberCatalog{Sid: sid, Number: sender, Catalog: cat})
+	if err != nil {
+		s.log.Error("member catalog", err)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sp := s.players[sender]
+	if sp == nil || sp.catalogRev != rev {
+		return
+	}
+	if ss := s.sent[sid]; ss != nil && (ss.removed || (ss.snap != nil && ss.snap.Token != token)) {
+		return
+	}
+	key := sentCatalogKey{sender: sender, token: token}
+	for _, otherNum := range members {
+		if otherNum == sender {
+			continue
+		}
+		op := s.players[otherNum]
+		if op == nil || op.cur == nil {
+			continue
+		}
+		if op.cur.sentCatalogs[key] == rev {
+			continue
+		}
+		if op.cur.enqueue(outItem{typ: wire.TypeMemberCatalog, body: cb}) {
+			op.cur.sentCatalogs[key] = rev
+		}
+	}
+}
+
 // queueMembersLocked builds MEMBERS from snap and queues it for every member
-// with a connection. s.mu is held; the endpoint lookup takes the UDP side's
-// lock and s.tmu (Ticket), never s.mu.
+// with a connection, enqueuing any unsent non-empty MEMBER_CATALOG frames
+// strictly before MEMBERS on each recipient's FIFO outQueue. s.mu is held;
+// the endpoint lookup takes the UDP side's lock and s.tmu (Ticket), never s.mu.
 func (s *Server) queueMembersLocked(snap *rooms.Snapshot) []waiter {
 	if len(snap.Members) < 1 || len(snap.Members) > wire.MaxMembers {
 		s.log.Count("members_bad_count", 1)
@@ -1254,7 +1373,9 @@ func (s *Server) queueMembersLocked(snap *rooms.Snapshot) []waiter {
 	if p := s.ep.Load(); p != nil {
 		ep = *p
 	}
+	present := make(map[uint32]struct{}, len(snap.Members))
 	for _, rm := range snap.Members {
+		present[rm.Number] = struct{}{}
 		var flags uint8
 		if rm.Host {
 			flags = 1
@@ -1272,15 +1393,60 @@ func (s *Server) queueMembersLocked(snap *rooms.Snapshot) []waiter {
 		s.log.Error("members", err)
 		return nil
 	}
+	var catBodies map[uint32][]byte
 	var ws []waiter
 	for _, rm := range snap.Members {
 		p := s.players[rm.Number]
 		if p == nil || p.cur == nil {
 			continue
 		}
+		cur := p.cur
+		for k := range cur.sentCatalogs {
+			if k.token != snap.Token {
+				delete(cur.sentCatalogs, k)
+				continue
+			}
+			if _, ok := present[k.sender]; !ok {
+				delete(cur.sentCatalogs, k)
+			}
+		}
+		ok := true
+		for _, other := range snap.Members {
+			if other.Number == rm.Number {
+				continue
+			}
+			op := s.players[other.Number]
+			if op == nil || len(op.catalog) == 0 {
+				continue
+			}
+			key := sentCatalogKey{sender: other.Number, token: snap.Token}
+			if cur.sentCatalogs[key] == op.catalogRev {
+				continue
+			}
+			cb, cached := catBodies[other.Number]
+			if !cached {
+				cb, err = marshal(wire.MemberCatalog{Sid: snap.Sid, Number: other.Number, Catalog: op.catalog})
+				if err != nil {
+					s.log.Error("member catalog", err)
+					continue
+				}
+				if catBodies == nil {
+					catBodies = make(map[uint32][]byte, len(snap.Members))
+				}
+				catBodies[other.Number] = cb
+			}
+			if !cur.enqueue(outItem{typ: wire.TypeMemberCatalog, body: cb}) {
+				ok = false
+				break
+			}
+			cur.sentCatalogs[key] = op.catalogRev
+		}
+		if !ok {
+			continue
+		}
 		done := make(chan struct{})
-		if p.cur.enqueue(outItem{typ: wire.TypeMembers, body: b, done: done}) {
-			ws = append(ws, waiter{done, p.cur.dead})
+		if cur.enqueue(outItem{typ: wire.TypeMembers, body: b, done: done}) {
+			ws = append(ws, waiter{done, cur.dead})
 		}
 	}
 	return ws
@@ -1314,29 +1480,44 @@ func (s *Server) onRemoved(sid [8]byte, v uint64) {
 }
 
 // onGone sends ROOM_GONE for each removal not older than the last thing sent
-// for its sid; the removal's Version becomes the sid's last (R26).
+// for its sid; the removal's Version becomes the sid's last (R26). For any
+// affected player who is disconnected and no longer in a room, their cached
+// catalog is pruned after releasing s.mu.
 func (s *Server) onGone(gs []rooms.Gone) {
 	if len(gs) == 0 {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.now()
-	for _, g := range gs {
-		if !s.removedLocked(g.Sid, g.Version, now) {
-			s.log.Count("gone_stale_dropped", 1)
-			continue
+	var maybePrune []uint32
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		now := s.now()
+		for _, g := range gs {
+			if !s.removedLocked(g.Sid, g.Version, now) {
+				s.log.Count("gone_stale_dropped", 1)
+				continue
+			}
+			p := s.players[g.Number]
+			if p == nil {
+				continue
+			}
+			if p.cur == nil {
+				if len(p.catalog) > 0 {
+					maybePrune = append(maybePrune, g.Number)
+				}
+				continue
+			}
+			clear(p.cur.sentCatalogs)
+			b, err := marshal(wire.RoomGone{Sid: g.Sid, Reason: g.Reason})
+			if err != nil {
+				s.log.Error("room gone", err)
+				continue
+			}
+			p.cur.enqueue(outItem{typ: wire.TypeRoomGone, body: b})
 		}
-		p := s.players[g.Number]
-		if p == nil || p.cur == nil {
-			continue
-		}
-		b, err := marshal(wire.RoomGone{Sid: g.Sid, Reason: g.Reason})
-		if err != nil {
-			s.log.Error("room gone", err)
-			continue
-		}
-		p.cur.enqueue(outItem{typ: wire.TypeRoomGone, body: b})
+	}()
+	for _, num := range maybePrune {
+		s.pruneCatalogIfDisconnected(num)
 	}
 }
 
