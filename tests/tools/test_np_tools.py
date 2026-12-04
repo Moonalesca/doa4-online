@@ -11465,6 +11465,18 @@ def main():
     if only:
         tests = [(n, f) for n, f in tests if only in n]
         print(f"NP_TOOLS_ONLY={only}: {len(tests)} tests")
+    shard = os.environ.get("NP_TOOLS_SHARD")  # CI parallel shards: "K/N" (1 <= K <= N), round-robin over sorted tests
+    if shard:
+        parts = shard.split("/")
+        if len(parts) != 2 or not all(p.isdigit() for p in parts):
+            print(f"FAIL invalid NP_TOOLS_SHARD={shard!r} (expected K/N)")
+            sys.exit(1)
+        idx, total = int(parts[0]), int(parts[1])
+        if total < 1 or idx < 1 or idx > total:
+            print(f"FAIL invalid NP_TOOLS_SHARD={shard!r} (need 1 <= K <= N)")
+            sys.exit(1)
+        tests = [t for i, t in enumerate(tests) if i % total == idx - 1]
+        print(f"NP_TOOLS_SHARD={idx}/{total}: {len(tests)} tests", flush=True)
     for name, fn in tests:
         root = tempfile.mkdtemp(prefix="np_tools_")
         try:
@@ -11477,6 +11489,9 @@ def main():
         finally:
             shutil.rmtree(root, ignore_errors=True)
     print(f"{checks} checks, {failures} failures")
+    if checks == 0:
+        print("FAIL no checks ran")
+        sys.exit(1)
     sys.exit(1 if failures else 0)
 
 

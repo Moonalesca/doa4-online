@@ -3494,6 +3494,24 @@ def test_runner_timeout(root):
     check(code == 0 and line_for(text, "zok") == "zok: passed 3", f"run_host_tests, within the limit: exit {code}\n{text}")
 
 
+def test_runner_parallel_jobs(root):
+    # --jobs N runs runners concurrently with isolated TEMP/TMP per runner and rejects --jobs < 1
+    d = os.path.join(root, "host_par")
+    for n in ("p1", "p2", "p3", "p4"):
+        write_bat(d, n, [
+            'echo %TEMP%> "%TEMP%\\probe.txt"',
+            'if not exist "%TEMP%\\probe.txt" exit /b 9',
+            "echo PASSED: 2 checks, 0 failures",
+            "exit /b 0",
+        ])
+    code, text = host_run("--dir", d, "--jobs", "2")
+    check(code == 0 and "4 passed, 0 failed, 0 did not run" in text, f"run_host_tests --jobs 2: exit {code}\n{text}")
+    for n in ("p1", "p2", "p3", "p4"):
+        check(line_for(text, n) == f"{n}: passed 2", f"run_host_tests --jobs 2: {n} passed: {line_for(text, n)!r}\n{text}")
+    code, text = host_run("--dir", d, "--jobs", "0")
+    check(code != 0 and "--jobs" in text, f"run_host_tests --jobs 0: refused: exit {code}\n{text}")
+
+
 def shape_found(source, alternatives):
     """The first alternative (a list of literals) of which every literal is in `source`, or None."""
     for alt in alternatives:
@@ -3817,7 +3835,7 @@ def workflow_paths(text):
 
 
 def configure_step(text):
-    m = re.search(r"- name: Configure, build, host tests\n(.*?)(?=\n      - name: |\Z)", text, re.S)
+    m = re.search(r"- name: Configure and build\n(.*?)(?=\n      - name: |\Z)", text, re.S)
     return [l.strip() for l in m.group(1).split("\n")] if m else []
 
 
@@ -3953,7 +3971,7 @@ def test_no_v3_build_route(root):
 
 # ---- the wiring under real cmd: the workflow step's own lines and np_build.bat configure, cmake replaced by a recorder
 
-WF_STEP = "Configure, build, host tests"
+WF_STEP = "Configure and build"
 WF_VSDEVCMD = r'set "DOA4_VSDEVCMD=%VS%\Common7\Tools\VsDevCmd.bat"'
 BAT_VSDEVCMD = r'"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\Tools\VsDevCmd.bat"'
 PLAIN = "-march=x86-64-v2"
