@@ -216,6 +216,20 @@ func TestNumbersSkipLowByte0And255(t *testing.T) {
 	}
 }
 
+// Numbers is how many numbers validNumber admits, counted over 0 to
+// MaxNumber+1 (ruling SL-T8c).
+func TestNumbersCountsValidNumbers(t *testing.T) {
+	n := 0
+	for v := uint32(0); v <= MaxNumber+1; v++ {
+		if validNumber(v) {
+			n++
+		}
+	}
+	if n != Numbers {
+		t.Errorf("validNumber admits %d numbers, Numbers is %d", n, Numbers)
+	}
+}
+
 // The second skip window, and "never reissued": the file's last number counts,
 // not the highest record (a removed record never frees its number).
 func TestNumbersNeverReissuedAndSecondSkip(t *testing.T) {
@@ -668,5 +682,95 @@ func TestCreatedFromInjectedClock(t *testing.T) {
 	rec := readFile(t, dir)["players"].(map[string]any)["1"].(map[string]any)
 	if rec["created"] != "2026-11-24T12:00:00Z" {
 		t.Errorf("created = %v, want 2026-11-24T12:00:00Z", rec["created"])
+	}
+}
+
+// Known says whether a key already has a player (the keys table SignIn reads,
+// ruling SL-T3a); Players counts the records. A key whose SignIn made no
+// player (store full, failed save) is not Known. A closed store: Known false,
+// Players the count it held (SL-T3b).
+func TestKnownAndPlayers(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	if s.Known(kA) {
+		t.Errorf("new store: Known(kA) = true, want false")
+	}
+	if got := s.Players(); got != 0 {
+		t.Errorf("new store: Players = %d, want 0", got)
+	}
+
+	signIn(t, s, kA, "A")
+	if !s.Known(kA) {
+		t.Errorf("after SignIn(kA): Known(kA) = false, want true")
+	}
+	if s.Known(kB) {
+		t.Errorf("after SignIn(kA): Known(kB) = true, want false")
+	}
+	if got := s.Players(); got != 1 {
+		t.Errorf("after SignIn(kA): Players = %d, want 1", got)
+	}
+
+	// A renaming sign-in of a known key makes no new player.
+	wantPlayer(t, signIn(t, s, kA, "AA"), 1, "AA")
+	if !s.Known(kA) {
+		t.Errorf("after renaming kA: Known(kA) = false, want true")
+	}
+	if got := s.Players(); got != 1 {
+		t.Errorf("after renaming kA: Players = %d, want 1", got)
+	}
+
+	// Store full: kB's SignIn makes no player, so kB is not Known.
+	s.SetMaxPlayers(1)
+	if _, err := s.SignIn(kB, "B"); !errors.Is(err, ErrFull) {
+		t.Fatalf("SignIn(kB) with MaxPlayers 1 holding kA: %v, want ErrFull", err)
+	}
+	if s.Known(kB) {
+		t.Errorf("after ErrFull: Known(kB) = true, want false")
+	}
+	if got := s.Players(); got != 1 {
+		t.Errorf("after ErrFull: Players = %d, want 1", got)
+	}
+	s.SetMaxPlayers(DefaultMaxPlayers)
+
+	// A failed save: kC's SignIn makes no player, so kC is not Known.
+	tmp := filepath.Join(dir, "players.json.tmp")
+	if err := os.Mkdir(tmp, 0o700); err != nil { // the temp file cannot be created
+		t.Fatal(err)
+	}
+	if _, err := s.SignIn(kC, "C"); err == nil {
+		t.Fatalf("SignIn(kC) saved through a directory")
+	}
+	if s.Known(kC) {
+		t.Errorf("after a failed save: Known(kC) = true, want false")
+	}
+	if got := s.Players(); got != 1 {
+		t.Errorf("after a failed save: Players = %d, want 1", got)
+	}
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+
+	// Closed: Known false, Players the count it held.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if s.Known(kA) {
+		t.Errorf("closed store: Known(kA) = true, want false")
+	}
+	if got := s.Players(); got != 1 {
+		t.Errorf("closed store: Players = %d, want 1", got)
+	}
+
+	// Reopened from its folder: the file holds kA's player.
+	s = mustOpen(t, dir)
+	defer s.Close()
+	if !s.Known(kA) {
+		t.Errorf("reopened: Known(kA) = false, want true")
+	}
+	if s.Known(kB) {
+		t.Errorf("reopened: Known(kB) = true, want false")
+	}
+	if got := s.Players(); got != 1 {
+		t.Errorf("reopened: Players = %d, want 1", got)
 	}
 }

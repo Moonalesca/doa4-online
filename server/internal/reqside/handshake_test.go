@@ -695,7 +695,9 @@ func TestRefuseBadProof(t *testing.T) {
 }
 
 func TestRefuseName(t *testing.T) {
-	for _, name := range []string{"kasumi", "AB C", ""} {
+	// Names the gamertag rule refuses (a space first, two spaces in a row,
+	// punctuation, empty); "kasumi" and "AB C" are legal names now.
+	for _, name := range []string{" Dw", "Dw  X", "Dw-1", ""} {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t)
 			conn, _, res := e.start()
@@ -725,10 +727,215 @@ func TestRefuseFull(t *testing.T) {
 	c.readChallenge(e.srvPub)
 	c.sendSignin(signinOpt{name: "KASUMI"})
 	r := c.readRefuse(2)
-	if r.Code != 3 {
-		t.Errorf("REFUSE code %d, want 3 (server full)", r.Code)
+	if r.Code != 3 || r.Text != TextFull {
+		t.Errorf("REFUSE (%d, %q), want (3, %q) (server full)", r.Code, r.Text, TextFull)
 	}
 	wantFailed(t, res)
+}
+
+// ---- admission of new players (Task 4) --------------------------------------------
+
+// countAdmit is an AdmitNew that counts its calls and answers ok.
+type countAdmit struct {
+	n  atomic.Int32
+	ok bool
+}
+
+func (a *countAdmit) admit() bool { a.n.Add(1); return a.ok }
+
+// The approved texts, verbatim (plan Global Constraints; design 5.4, 5.4b, 5.5).
+func TestTextsFitTheWire(t *testing.T) {
+	for _, tc := range []struct{ name, got, want string }{
+		{"TextFull", TextFull, "The server is full right now. Try again later."},
+		{"TextAddr", TextAddr, "Too many players from your internet address are online. Try again later."},
+		{"TextSigningIn", TextSigningIn, "Too many players are signing in right now. Try again later."},
+		{"TextNewPlayers", TextNewPlayers, "Too many new players right now. Try again later."},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s = %q, want %q", tc.name, tc.got, tc.want)
+		}
+		if err := checkText(tc.got); err != nil {
+			t.Errorf("%s does not fit the wire: %v", tc.name, err)
+		}
+	}
+}
+
+// AdmitNew false: a new key gets REFUSE 3 with the new-players text and
+// nothing is stored.
+func TestAdmitNewRefusesNewKey(t *testing.T) {
+	e := newEnv(t)
+	a := &countAdmit{ok: false}
+	e.cfg.AdmitNew = a.admit
+	conn, _, res := e.start()
+	c := newClient(t, conn, 0x30)
+	c.sendHello(1, buildServed)
+	c.readChallenge(e.srvPub)
+	c.sendSignin(signinOpt{name: "KASUMI"})
+	r := c.readRefuse(2)
+	if r.Code != 3 || r.Text != TextNewPlayers {
+		t.Errorf("REFUSE (%d, %q), want (3, %q)", r.Code, r.Text, TextNewPlayers)
+	}
+	wantFailed(t, res)
+	if n := e.st.Players(); n != 0 {
+		t.Errorf("store holds %d players after the refusal, want 0", n)
+	}
+	if e.st.Known(c.pub()) {
+		t.Errorf("the refused key is known to the store")
+	}
+	if n := a.n.Load(); n != 1 {
+		t.Errorf("AdmitNew called %d times, want 1", n)
+	}
+}
+
+// A returning key is never asked about: it signs in whatever AdmitNew says.
+func TestAdmitNewNotAskedForKnownKey(t *testing.T) {
+	e := newEnv(t)
+	a := &countAdmit{ok: false}
+	e.cfg.AdmitNew = a.admit
+	conn, _, res := e.start()
+	c := newClient(t, conn, 0x30)
+	if _, err := e.st.SignIn(c.pub(), "KASUMI"); err != nil {
+		t.Fatal(err)
+	}
+	c.signInFully(e, "KASUMI")
+	if r := <-res; r.err != nil {
+		t.Fatalf("Handshake: %v", r.err)
+	}
+	if n := a.n.Load(); n != 0 {
+		t.Errorf("AdmitNew called %d times for a known key, want 0", n)
+	}
+}
+
+// The proof and the name are judged before admission: their refusals keep
+// their own codes and AdmitNew is never asked.
+func TestAdmitNewNotAskedBeforeProofAndName(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		o    signinOpt
+		code uint8
+		text string
+	}{
+		{"bad proof", signinOpt{name: "KASUMI", badSig: true}, 4, textProof},
+		{"refused name", signinOpt{name: "Dw-1"}, 2, textName},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			a := &countAdmit{ok: false}
+			e.cfg.AdmitNew = a.admit
+			conn, _, res := e.start()
+			c := newClient(t, conn, 0x30)
+			c.sendHello(1, buildServed)
+			c.readChallenge(e.srvPub)
+			c.sendSignin(tc.o)
+			r := c.readRefuse(2)
+			if r.Code != tc.code || r.Text != tc.text {
+				t.Errorf("REFUSE (%d, %q), want (%d, %q)", r.Code, r.Text, tc.code, tc.text)
+			}
+			wantFailed(t, res)
+			if n := a.n.Load(); n != 0 {
+				t.Errorf("AdmitNew called %d times, want 0", n)
+			}
+			wantNoPlayer(t, e)
+		})
+	}
+}
+
+// Store max 1: the first new key signs in, the second gets REFUSE 3 with
+// TextFull (AdmitNew nil: every new player admitted).
+func TestStoreFullText(t *testing.T) {
+	e := newEnv(t)
+	e.st.SetMaxPlayers(1)
+	conn, _, res := e.start()
+	c := newClient(t, conn, 0x30)
+	c.signInFully(e, "KASUMI")
+	if r := <-res; r.err != nil {
+		t.Fatalf("first sign-in: %v", r.err)
+	}
+	conn2, _, res2 := e.start()
+	c2 := newClient(t, conn2, 0x40)
+	c2.sendHello(1, buildServed)
+	c2.readChallenge(e.srvPub)
+	c2.sendSignin(signinOpt{name: "HAYATE"})
+	r := c2.readRefuse(2)
+	if r.Code != 3 || r.Text != TextFull {
+		t.Errorf("REFUSE (%d, %q), want (3, %q)", r.Code, r.Text, TextFull)
+	}
+	wantFailed(t, res2)
+	if n := e.st.Players(); n != 1 {
+		t.Errorf("store holds %d players, want 1", n)
+	}
+}
+
+// SL-T4a: a full store refuses a new key with TextFull before AdmitNew is
+// asked (a full store's retries spend no signup token); the stored key still
+// signs in, also without AdmitNew.
+func TestStoreFullBeforeAdmitNew(t *testing.T) {
+	e := newEnv(t)
+	e.st.SetMaxPlayers(1)
+	stored := newClient(t, nil, 0x50)
+	if _, err := e.st.SignIn(stored.pub(), "FIRST"); err != nil {
+		t.Fatal(err)
+	}
+	a := &countAdmit{ok: true}
+	e.cfg.AdmitNew = a.admit
+
+	conn, _, res := e.start()
+	c := newClient(t, conn, 0x30)
+	c.sendHello(1, buildServed)
+	c.readChallenge(e.srvPub)
+	c.sendSignin(signinOpt{name: "KASUMI"})
+	r := c.readRefuse(2)
+	if r.Code != 3 || r.Text != TextFull {
+		t.Errorf("new key: REFUSE (%d, %q), want (3, %q)", r.Code, r.Text, TextFull)
+	}
+	wantFailed(t, res)
+	if n := a.n.Load(); n != 0 {
+		t.Errorf("new key on a full store: AdmitNew called %d times, want 0", n)
+	}
+	if n := e.st.Players(); n != 1 || e.st.Known(c.pub()) {
+		t.Errorf("store holds %d players (refused key known: %v), want 1 and false", n, e.st.Known(c.pub()))
+	}
+
+	conn2, _, res2 := e.start()
+	stored.conn = conn2
+	stored.signInFully(e, "FIRST")
+	if r := <-res2; r.err != nil {
+		t.Fatalf("stored key on a full store: %v", r.err)
+	}
+	if n := a.n.Load(); n != 0 {
+		t.Errorf("stored key: AdmitNew called %d times, want 0", n)
+	}
+}
+
+// A store that fills between the room check and SignIn (here: inside AdmitNew)
+// still answers with TextFull (SignIn's ErrFull branch).
+func TestStoreFilledDuringAdmitNew(t *testing.T) {
+	e := newEnv(t)
+	e.st.SetMaxPlayers(1)
+	var calls atomic.Int32
+	e.cfg.AdmitNew = func() bool {
+		calls.Add(1)
+		if _, err := e.st.SignIn([32]byte{0xEE}, "OTHER"); err != nil {
+			t.Errorf("filling the store: %v", err)
+		}
+		return true
+	}
+	conn, _, res := e.start()
+	c := newClient(t, conn, 0x30)
+	c.sendHello(1, buildServed)
+	c.readChallenge(e.srvPub)
+	c.sendSignin(signinOpt{name: "KASUMI"})
+	r := c.readRefuse(2)
+	if r.Code != 3 || r.Text != TextFull {
+		t.Errorf("REFUSE (%d, %q), want (3, %q)", r.Code, r.Text, TextFull)
+	}
+	wantFailed(t, res)
+	if n := calls.Load(); n != 1 {
+		t.Errorf("AdmitNew called %d times, want 1", n)
+	}
+	if e.st.Known(c.pub()) {
+		t.Errorf("the refused key is known to the store")
+	}
 }
 
 // A closed store fails the sign-in (ledger R31): no WELCOME (which would

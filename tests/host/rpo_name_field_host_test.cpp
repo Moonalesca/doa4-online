@@ -3,11 +3,13 @@
 // sources as run_rpo_live_start_test.bat). The tab's drawing (src/doa4_online_tab.cpp) is built by no runner: it is
 // verified by plan Task 22 Step 5's list (the Online tab item).
 //
-// Oracle: the plan's Task 17 Step 1 and the brief's items 1-5 (R169-R173): SetPendingName upper-cases a-z and changes
-// nothing else (no SanitiseName: "ab cd" is kInvalid), then ValidName (kInvalid, nothing touched), then a start that is
-// neither kOnline nor kOffline gives kCannotSave (nothing touched), then the file is READ (never created: a missing file
-// is kCannotSave) and saved with only the name changed (seed and number kept); a failed save is kCannotSave with
-// PendingName unchanged. Name() (the running session's name) never changes. PendingName is memory only.
+// Oracle: the plan's Task 17 Step 1 and the brief's items 1-5 (R169-R173), with the gamertag rule of the server limits
+// plan Task 10 (rulings SL-T10a..h): SetPendingName first refuses with TypedName on the bytes as typed (kInvalid,
+// nothing touched; case kept, no upper-casing, no SanitiseName: "ab  cd" and " Dw" are kInvalid, "Dw Test 1" is saved
+// as typed), then a start that is neither kOnline nor kOffline gives kCannotSave (nothing touched), then the file is
+// READ (never created: a missing file is kCannotSave) and saved with only the name changed (seed and number kept); a
+// failed save is kCannotSave with PendingName unchanged. Name() (the running session's name) never changes.
+// PendingName is memory only.
 //
 // The "file unchanged" fixtures start from bytes the writer never writes (CR LF and a trailing empty line, #0817), so a
 // save of the same identity would still change them. Starts: an online start against the fake server (127.0.0.1:0; the
@@ -138,6 +140,9 @@ static void InitialValues() {
   CHECK(!live::NameFieldShown(live::Started()));
   CHECK(live::SetPendingName("KASUMI") == NameSet::kCannotSave);  // d: no start yet
   CHECK(live::PendingName().empty());
+  // the name is judged before the start (step 1 before step 2): a refused name is kInvalid even with no start
+  CHECK(live::SetPendingName(" Dw") == NameSet::kInvalid);
+  CHECK(live::PendingName().empty());
 }
 
 // ---- rows i and j: the pure decisions ----
@@ -149,7 +154,8 @@ static void Pure() {
   CHECK(live::NameFieldShown(Start::kOffline));
   // j: byte for byte
   CHECK(live::NameSetText(NameSet::kSaved) == "Name saved.");
-  CHECK(live::NameSetText(NameSet::kInvalid) == "Use 1 to 15 letters A-Z and digits 0-9, no spaces.");
+  CHECK(live::NameSetText(NameSet::kInvalid) ==
+        "Use 1 to 15 letters, numbers and single spaces, starting with a letter.");
   CHECK(live::NameSetText(NameSet::kCannotSave) ==
         "The name could not be saved: the identity file cannot be written.");
 }
@@ -176,10 +182,14 @@ static void OnlineStart(const fs::path& root) {
   CHECK(live::PendingName() == x);  // the start's name until a save
   CHECK(live::SetPendingName("kasumi") == NameSet::kSaved);
   const std::optional<Identity> after = Read(idf);
-  CHECK(after && after->name == "KASUMI");
+  CHECK(after && after->name == "kasumi");  // case kept
+  {
+    const std::optional<std::string> raw = ReadAll(idf);  // byte for byte, not through the (sanitising) reader
+    CHECK(raw && raw->find("\nname=kasumi\n") != std::string::npos);
+  }
   CHECK(before && after && after->seed == before->seed && after->number == before->number);
   CHECK(live::Name() == x);  // the running session keeps its name
-  CHECK(live::PendingName() == "KASUMI");
+  CHECK(live::PendingName() == "kasumi");
   CHECK(live::TabLine() == "DOA ONLINE: signed in as " + x);  // the tab line too (O12)
   CHECK(Temps(idf) == 0);
   live::ResetForTest();
@@ -199,11 +209,13 @@ static void OfflineStart(const fs::path& root) {
   CHECK(live::Name() == "RYU" && live::PendingName() == "RYU");
   CHECK(ReadAll(idf) == std::optional<std::string>(start_bytes));  // the offline start did not write it
 
-  // b: refused before anything is touched (a SanitiseName in place of the upper-casing would save "ABCD", "PLAYER",
-  // a cut 15 or "KASUMI")
-  for (const std::string typed : {std::string("ab cd"), std::string(""), std::string("ABCDEFGHIJKLMNOP"),
+  // b: refused by TypedName on the bytes as typed, before anything is touched (a SanitiseName before the check would
+  // save "ab cd", "PLAYER", a cut 15, "kasumi", "KASMI", "Dw X" or "Dw"; ValidName in place of TypedName would save the
+  // last two, "1dw" and "9LIVES", whose first byte is a digit)
+  for (const std::string typed : {std::string("ab  cd"), std::string(""), std::string("ABCDEFGHIJKLMNOP"),
                                   std::string("abcdefghijklmnop"), std::string("kas-umi"), std::string("kasumi "),
-                                  std::string("KAS\xC9MI")}) {
+                                  std::string("KAS\xC9MI"), std::string("Dw  X"), std::string(" Dw"),
+                                  std::string("Dw "), std::string("1dw"), std::string("9LIVES")}) {
     CHECK(live::SetPendingName(typed) == NameSet::kInvalid);
     CHECK(ReadAll(idf) == std::optional<std::string>(start_bytes));
     CHECK(live::PendingName() == "RYU");
@@ -225,22 +237,23 @@ static void OfflineStart(const fs::path& root) {
     CHECK(!ec);
   }
 
-  // g: mixed case and digits; 15 characters
+  // g: mixed case and digits, saved as typed; 15 characters
   CHECK(live::SetPendingName("Kasumi9") == NameSet::kSaved);
   {
     const std::optional<Identity> id = Read(idf);
-    CHECK(id && id->name == "KASUMI9" && id->seed == SeedA() && id->number == 66051u);
-    CHECK(live::PendingName() == "KASUMI9");
+    CHECK(id && id->name == "Kasumi9" && id->seed == SeedA() && id->number == 66051u);
+    CHECK(live::PendingName() == "Kasumi9");
   }
   CHECK(live::SetPendingName("abcdefghijklmn5") == NameSet::kSaved);
   {
     const std::optional<Identity> id = Read(idf);
-    CHECK(id && id->name == "ABCDEFGHIJKLMN5" && id->seed == SeedA() && id->number == 66051u);
-    CHECK(live::PendingName() == "ABCDEFGHIJKLMN5");
+    CHECK(id && id->name == "abcdefghijklmn5" && id->seed == SeedA() && id->number == 66051u);
+    CHECK(live::PendingName() == "abcdefghijklmn5");
   }
 
   // h: two saves in a row: PendingName follows the second, Name() is still the start's
   CHECK(live::SetPendingName("ayane") == NameSet::kSaved);
+  CHECK(live::PendingName() == "ayane");  // lower case kept
   CHECK(live::SetPendingName("HAYATE") == NameSet::kSaved);
   CHECK(live::PendingName() == "HAYATE");
   CHECK(live::Name() == "RYU");
@@ -250,6 +263,24 @@ static void OfflineStart(const fs::path& root) {
   }
   CHECK(Temps(idf) == 0);
 
+  // the gamertag rule (server limits plan Task 10): single spaces inside, case kept; the file holds the typed bytes
+  CHECK(live::SetPendingName("Dw Test 1") == NameSet::kSaved);
+  {
+    const std::optional<Identity> id = Read(idf);
+    CHECK(id && id->name == "Dw Test 1" && id->seed == SeedA() && id->number == 66051u);
+    const std::optional<std::string> raw = ReadAll(idf);  // byte for byte, not through the (sanitising) reader
+    CHECK(raw && raw->find("\nname=Dw Test 1\n") != std::string::npos);
+    CHECK(live::PendingName() == "Dw Test 1");
+  }
+  CHECK(live::SetPendingName("dwreck") == NameSet::kSaved);
+  {
+    const std::optional<Identity> id = Read(idf);
+    CHECK(id && id->name == "dwreck" && id->seed == SeedA() && id->number == 66051u);
+    const std::optional<std::string> raw = ReadAll(idf);
+    CHECK(raw && raw->find("\nname=dwreck\n") != std::string::npos);
+    CHECK(live::PendingName() == "dwreck");
+  }
+
   // f: the file deleted after a good start: kCannotSave and NO file created (no new key); PendingName is memory
   {
     std::error_code ec;
@@ -258,7 +289,7 @@ static void OfflineStart(const fs::path& root) {
     CHECK(live::SetPendingName("KASUMI") == NameSet::kCannotSave);
     CHECK(!Exists(idf));
     CHECK(Temps(idf) == 0);
-    CHECK(live::PendingName() == "HAYATE");
+    CHECK(live::PendingName() == "dwreck");  // the last saved name
     CHECK(live::Name() == "RYU");
   }
   live::ResetForTest();

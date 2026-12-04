@@ -49,7 +49,7 @@ const StatusRate uint8 = 7
 
 // Defaults: WIRE.md W4, and the rulings named.
 const (
-	DefaultConnsPerAddr = 4
+	DefaultConnsPerAddr = 32 // design 5.2 (b): raised from W4's 4
 	DefaultConns        = 256
 	DefaultReqRate      = 50.0
 	DefaultReqBurst     = 100.0
@@ -58,6 +58,20 @@ const (
 	DefaultWriteStall   = 10 * time.Second // ledger R16: one frame write may take this long
 	DefaultJoinerGrace  = 30 * time.Second // ledger R25
 	DefaultExpireEvery  = time.Second      // how often the room table's Expire runs
+
+	// Handshakes in progress and the answer to a refused connection (design
+	// 5.2-5.3).
+	DefaultHandshakesPerAddr = 4
+	DefaultHandshakes        = 64
+	DefaultRefuseSlots       = 16
+	DefaultRefuseWait        = 2 * time.Second
+
+	// The new-player throttle (design 5.1): a bucket per address and one for
+	// the server, each with a burst and a refill an hour.
+	DefaultNewPlayersPerAddrBurst = 5.0
+	DefaultNewPlayersPerAddrPerH  = 6.0
+	DefaultNewPlayersBurst        = 1000.0
+	DefaultNewPlayersPerH         = 1000.0
 
 	// outQueue bounds the frames waiting for one connection's writer; a
 	// connection whose queue is full is not reading and is closed.
@@ -80,7 +94,7 @@ func (nopLog) Error(string, error) {}
 
 // TcpLimits are the request side's limits; a zero field takes its default.
 type TcpLimits struct {
-	ConnsPerAddr int           // TCP connections per source address (4)
+	ConnsPerAddr int           // TCP connections per source address (32)
 	Conns        int           // TCP connections in total (256)
 	ReqRate      float64       // requests per connection a second (50)
 	ReqBurst     float64       // (100); over it: ACK status 7
@@ -89,11 +103,18 @@ type TcpLimits struct {
 	WriteStall   time.Duration // one frame write longer than this: closed (10 s)
 	JoinerGrace  time.Duration // a lost joiner leaves its room after this without a re-sign-in (30 s)
 	ExpireEvery  time.Duration // room expiry check interval (1 s)
+
+	// Design 5.2-5.3.
+	HandshakesPerAddr int           // connections from one address still in the sign-in handshake (4)
+	Handshakes        int           // connections in total still in the sign-in handshake (64)
+	RefuseSlots       int           // refused connections answered at once (16); past it: closed silently
+	RefuseWait        time.Duration // one refused connection's answer must be done within this (2 s)
 }
 
 func (l TcpLimits) withDefaults() (TcpLimits, error) {
 	if l.ConnsPerAddr < 0 || l.Conns < 0 || l.ReqRate < 0 || l.ReqBurst < 0 || l.Idle < 0 || l.PingAfter < 0 ||
-		l.WriteStall < 0 || l.JoinerGrace < 0 || l.ExpireEvery < 0 {
+		l.WriteStall < 0 || l.JoinerGrace < 0 || l.ExpireEvery < 0 ||
+		l.HandshakesPerAddr < 0 || l.Handshakes < 0 || l.RefuseSlots < 0 || l.RefuseWait < 0 {
 		return l, fmt.Errorf("%w: a negative TCP limit", ErrConfig)
 	}
 	def := func(v *time.Duration, d time.Duration) {
@@ -118,6 +139,16 @@ func (l TcpLimits) withDefaults() (TcpLimits, error) {
 	def(&l.WriteStall, DefaultWriteStall)
 	def(&l.JoinerGrace, DefaultJoinerGrace)
 	def(&l.ExpireEvery, DefaultExpireEvery)
+	if l.HandshakesPerAddr == 0 {
+		l.HandshakesPerAddr = DefaultHandshakesPerAddr
+	}
+	if l.Handshakes == 0 {
+		l.Handshakes = DefaultHandshakes
+	}
+	if l.RefuseSlots == 0 {
+		l.RefuseSlots = DefaultRefuseSlots
+	}
+	def(&l.RefuseWait, DefaultRefuseWait)
 	return l, nil
 }
 
@@ -130,6 +161,9 @@ type ServeConfig struct {
 	Store     *store.Store
 	Rooms     rooms.Config // Notify must be nil: the server sets it
 	Tcp       TcpLimits
+	// Signups is the new-player throttle; a zero field takes its default
+	// (5 per address, 6 an hour; 1000 server-wide, 1000 an hour).
+	Signups limits.SignupLimits
 	// DebugDelay holds every ROOM_LIST and ROOM_CREATED reply this long
 	// (setting debug_delay_ms; plan Task 18). Above 0 it needs a DataDir with
 	// a path element named np_runs (CheckDebugDelay).
@@ -162,14 +196,16 @@ func CheckDebugDelay(delay time.Duration, dataDir string) error {
 
 // Server is the request side.
 type Server struct {
-	cfg   ServeConfig
-	lim   TcpLimits
-	now   func() time.Time
-	after func(d time.Duration, f func()) (stop func() bool)
-	log   Logger
-	st    *store.Store
-	rooms *rooms.Table
-	ep    atomic.Pointer[func(uint32) (netip.AddrPort, bool)]
+	cfg     ServeConfig
+	lim     TcpLimits
+	now     func() time.Time
+	after   func(d time.Duration, f func()) (stop func() bool)
+	log     Logger
+	st      *store.Store
+	rooms   *rooms.Table
+	signups *limits.Signups     // the new-player throttle (in memory: a restart refills it)
+	sl      limits.SignupLimits // the throttle's limits, defaults applied (set once in NewServer)
+	ep      atomic.Pointer[func(uint32) (netip.AddrPort, bool)]
 
 	tmu     sync.RWMutex
 	tickets map[uint32][16]byte // number -> the current session's udp_ticket
@@ -178,7 +214,10 @@ type Server struct {
 	closed     bool
 	nConns     int
 	perAddr    map[string]int
+	perAddrHs  map[string]int // connections per address still in the handshake (conn.hsOpen)
+	nHs        int            // connections in total still in the handshake
 	conns      map[*conn]struct{}
+	refusing   map[net.Conn]struct{} // refused connections being answered (refuseReply)
 	players    map[uint32]*player
 	rtt        map[uint32]uint16 // number -> its latest RTT_REPORT
 	sent       map[[8]byte]*sidState
@@ -192,6 +231,7 @@ type Server struct {
 	hookBeforeRegister func(number uint32)  // called before a new session's register
 	hookBeforeEnded    func(number uint32)  // called before a session's end is handled
 	hookTimer          func(where string)   // called at the start of each timer callback
+	hookRelease        func()               // called at the start of release (a connection's end)
 }
 
 // player is a number's current connection; gen rises at every sign-in and
@@ -234,6 +274,10 @@ func NewServer(cfg ServeConfig) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	sl, err := signupLimits(cfg.Signups)
+	if err != nil {
+		return nil, err
+	}
 	s := &Server{
 		cfg:     cfg,
 		lim:     lim,
@@ -241,6 +285,7 @@ func NewServer(cfg ServeConfig) (*Server, error) {
 		after:   cfg.Handshake.AfterFunc,
 		log:     cfg.Log,
 		st:      cfg.Store,
+		sl:      sl,
 		tickets: map[uint32][16]byte{},
 		perAddr: map[string]int{},
 		conns:   map[*conn]struct{}{},
@@ -248,11 +293,13 @@ func NewServer(cfg ServeConfig) (*Server, error) {
 		rtt:     map[uint32]uint16{},
 		sent:    map[[8]byte]*sidState{},
 	}
+	s.perAddrHs, s.refusing = map[string]int{}, map[net.Conn]struct{}{}
 	if s.log == nil {
 		s.log = nopLog{}
 	}
 	// The sign-in's timers (and the write stall watch) also run guarded.
 	s.cfg.Handshake.AfterFunc = func(d time.Duration, f func()) func() bool { return s.afterSafe(d, "timer", f, nil) }
+	s.signups = limits.NewSignups(sl, s.now)
 	rc := cfg.Rooms
 	rc.Notify = s.onSnapshot
 	s.rooms = rooms.New(rc, s.now)
@@ -296,6 +343,36 @@ func (s *Server) dropPlayer(n uint32) {
 	s.log.Count("player_drops", 1)
 	s.rooms.DropPlayer(n)
 }
+
+// signupLimits gives each zero field of l its default and refuses a field
+// below 1 otherwise (limits.NewSignups needs every field >= 1; ruling SL-T4f).
+func signupLimits(l limits.SignupLimits) (limits.SignupLimits, error) {
+	for _, f := range []struct {
+		v    *float64
+		def  float64
+		name string
+	}{
+		{&l.PerAddrBurst, DefaultNewPlayersPerAddrBurst, "new players per address burst"},
+		{&l.PerAddrPerH, DefaultNewPlayersPerAddrPerH, "new players per address an hour"},
+		{&l.Burst, DefaultNewPlayersBurst, "new players burst"},
+		{&l.PerH, DefaultNewPlayersPerH, "new players an hour"},
+	} {
+		if *f.v == 0 {
+			*f.v = f.def
+		}
+		if !(*f.v >= 1) {
+			return l, fmt.Errorf("%w: %s is %v, must be 0 (the default) or at least 1", ErrConfig, f.name, *f.v)
+		}
+	}
+	return l, nil
+}
+
+// Sweep drops the new-player throttle's address entries that have refilled
+// (the app's counter tick calls it).
+func (s *Server) Sweep() { s.signups.Sweep() }
+
+// Signups returns the new-player limits in use, defaults applied.
+func (s *Server) Signups() limits.SignupLimits { return s.sl }
 
 // Rooms returns the room table (the UDP side's SameRoom).
 func (s *Server) Rooms() *rooms.Table { return s.rooms }
@@ -347,9 +424,11 @@ func (s *Server) Serve(ln net.Listener) error {
 	}
 }
 
-// Close closes every connection and stops the expiry timer; it returns once
-// every connection's reader and writer goroutines have ended (both are in
-// s.wg). Not waited for: the REPLACED goroutine Handshake starts for an older
+// Close closes every connection, the refused ones being answered included
+// (their timer is on the server's clock, which may never move), and stops the
+// expiry timer; it returns once every connection's reader and writer
+// goroutines and every refusal answer have ended (all are in s.wg). Not
+// waited for: the REPLACED goroutine Handshake starts for an older
 // session (it ends as soon as its write fails on the closed connection; the
 // write is under the stall watch) and timer callbacks already running (each
 // checks s.closed or a dead connection and returns). The listener is the
@@ -365,11 +444,18 @@ func (s *Server) Close() {
 	for c := range s.conns {
 		cs = append(cs, c)
 	}
+	rs := make([]net.Conn, 0, len(s.refusing))
+	for r := range s.refusing {
+		rs = append(rs, r)
+	}
 	stop := s.stopExpire
 	s.mu.Unlock()
 	stop()
 	for _, c := range cs {
 		c.kill()
+	}
+	for _, r := range rs { // SL-T5a: a reply mid-read or mid-write ends on the close
+		r.Close()
 	}
 	s.wg.Wait()
 }
@@ -400,27 +486,111 @@ func addrKey(a net.Addr) string {
 	return a.String()
 }
 
+// accept admits raw or refuses it (design 5.2-5.3). The cause, in this order:
+// the server's connections ("total"), the address's connections ("addr"), the
+// handshakes in progress from the address or in total ("handshakes"). A
+// refused connection is answered (refuseReply) while fewer than RefuseSlots
+// answers run; past that it is closed at once (counted "silent"). Counters
+// carry the cause, never the address.
 func (s *Server) accept(raw net.Conn) {
 	key := addrKey(raw.RemoteAddr())
 	s.mu.Lock()
-	if s.closed || s.nConns >= s.lim.Conns || s.perAddr[key] >= s.lim.ConnsPerAddr {
+	if s.closed {
 		s.mu.Unlock()
-		raw.Close()
 		s.log.Count("tcp_refused", 1)
+		raw.Close()
 		return
 	}
-	c := &conn{srv: s, addr: key, out: make(chan outItem, outQueue), dead: make(chan struct{})}
+	cause, text := "", ""
+	switch {
+	case s.nConns >= s.lim.Conns:
+		cause, text = "total", TextFull
+	case s.perAddr[key] >= s.lim.ConnsPerAddr:
+		cause, text = "addr", TextAddr
+	case s.perAddrHs[key] >= s.lim.HandshakesPerAddr || s.nHs >= s.lim.Handshakes:
+		cause, text = "handshakes", TextSigningIn
+	}
+	if cause != "" {
+		answer := len(s.refusing) < s.lim.RefuseSlots
+		if answer {
+			s.refusing[raw] = struct{}{}
+			s.wg.Add(1)
+		}
+		s.mu.Unlock()
+		s.log.Count("tcp_refused", 1)
+		if !answer {
+			s.log.Count("tcp_refused_silent", 1)
+			raw.Close()
+			return
+		}
+		s.log.Count("tcp_refused_"+cause, 1)
+		go s.refuseReply(raw, text)
+		return
+	}
+	c := &conn{srv: s, addr: key, out: make(chan outItem, outQueue), dead: make(chan struct{}), hsOpen: true}
 	c.nc = &guardConn{Conn: raw, after: s.cfg.Handshake.AfterFunc, limit: s.lim.WriteStall, active: &s.writing,
 		onStall: func() { s.log.Count("tcp_write_stalls", 1) }}
 	s.nConns++
 	s.perAddr[key]++
+	s.perAddrHs[key]++
+	s.nHs++
 	s.conns[c] = struct{}{}
 	s.wg.Add(1)
 	s.mu.Unlock()
 	go s.run(c)
 }
 
+// handshakeDone takes c out of the handshakes in progress, once (c.hsOpen):
+// run calls it when Handshake returns, release again for a connection that
+// ended without that call (a panic).
+func (s *Server) handshakeDone(c *conn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !c.hsOpen {
+		return
+	}
+	c.hsOpen = false
+	if s.perAddrHs[c.addr]--; s.perAddrHs[c.addr] <= 0 {
+		delete(s.perAddrHs, c.addr)
+	}
+	s.nHs--
+}
+
+// refuseReply answers a connection accept refused (design 5.3): it reads the
+// HELLO (unencrypted) and, for a HELLO of this proto and a served build, writes
+// REFUSE code 3 seq 1 with text; anything else gets no frame. Then it closes
+// the connection. The whole answer has RefuseWait on the server's clock; Close
+// also ends it (SL-T5a). A panic is counted and ends only this answer (R7).
+func (s *Server) refuseReply(raw net.Conn, text string) {
+	defer s.wg.Done()
+	stop := s.after(s.lim.RefuseWait, func() { raw.Close() })
+	defer func() {
+		if r := recover(); r != nil {
+			s.log.Count("panics", 1)
+			s.log.Error("refusal", fmt.Errorf("panic: %v", r))
+		}
+		raw.Close()
+		stop()
+		s.mu.Lock()
+		delete(s.refusing, raw)
+		s.mu.Unlock()
+	}()
+	f, err := wire.ReadFrame(raw, nil, wire.DirClient, 1)
+	if err != nil || f.Type != wire.TypeHello {
+		return
+	}
+	h, err := wire.UnmarshalHello(f.Body)
+	if err != nil || h.Proto != wire.Proto || !served(s.cfg.Handshake, h.BuildId) {
+		return
+	}
+	refuse(raw, 1, RefuseFull, text)
+}
+
 func (s *Server) release(c *conn) {
+	if s.hookRelease != nil {
+		s.hookRelease()
+	}
+	s.handshakeDone(c)
 	s.mu.Lock()
 	s.nConns--
 	if s.perAddr[c.addr]--; s.perAddr[c.addr] <= 0 {
@@ -441,7 +611,20 @@ func (s *Server) run(c *conn) {
 			s.log.Error("connection", fmt.Errorf("panic: %v", r))
 		}
 	}()
-	sess, err := Handshake(c.nc, s.cfg.Handshake, s.st)
+	// A new player takes a signup token of its address (c.addr: the IP, the
+	// key the connection cap uses; never IP:port, ruling SL-T4d) and of the
+	// server. The counter names the cause, never the address.
+	hc := s.cfg.Handshake
+	hc.AdmitNew = func() bool {
+		cause := s.signups.Take(c.addr)
+		if cause != "" {
+			s.log.Count("signup_refused_"+cause, 1)
+		}
+		return cause == ""
+	}
+	sess, err := Handshake(c.nc, hc, s.st)
+	// Before the outcome's counter: a test that waits for it finds the slot free.
+	s.handshakeDone(c)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrRefused):
@@ -585,6 +768,7 @@ type conn struct {
 	srv      *Server
 	nc       net.Conn // the guarded connection
 	addr     string   // source address key (connection and room limits; never logged)
+	hsOpen   bool     // counted in the handshakes in progress (under srv.mu)
 	sess     *Session // set by the reader before the writer starts
 	bucket   *limits.Bucket
 	out      chan outItem

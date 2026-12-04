@@ -140,6 +140,17 @@ zero; needs --server-run-dir) passes "--room-cap N" to rpo_server.py start, afte
 "room_cap": N into D/d4ro.json (without it the file has no room_cap, and the server keeps its default of 2 members a
 room); the verdict file then has the line "server room cap: N" (or "server room cap: N (server not started)") after the
 "server:" line. Whether three real copies can run on one PC (their UDP ports) is not something the driver decides.
+--server-set KEY=N (server limits Task 13; repeatable; needs --server-run-dir, as --server-room-cap; it does not need
+--copies 3) passes "--set KEY=N" to rpo_server.py start, one per value in the order given, after its other arguments
+(--room-cap included), which writes each "KEY": N into D/d4ro.json as an int, last (without it no such key, and the
+server keeps its own defaults). KEY and N follow rpo_server.py SET_KEYS and SET_RE: KEY one of tcp_conns,
+tcp_conns_per_addr, handshakes_per_addr, handshakes, refuse_slots, new_players_per_addr_burst,
+new_players_per_addr_per_h, new_players_burst, new_players_per_h, relay_bytes_per_player_day, max_rooms_per_addr; N a
+whole number from 1, at most 10 digits, no sign or leading zero; each key once. A bad value refuses the run before
+anything ("--server-set 'X' is not KEY=N with ...", "--server-set KEY is given twice", "--server-set works only with
+--server-run-dir"). The verdict file then has the line "server sets: KEY=N KEY=N ..." (the values in the given order; or
+"server sets: ... (server not started)") after the "server room cap:" line, or after the "server:" line without
+--server-room-cap.
 
 The local server (real online Task 18, rulings R177-R192)
 --------------------------------------------------------
@@ -183,7 +194,8 @@ after the copies:
   - a `server stop` step (see Scenario files) runs that stop at its place in the scenario instead (once: nothing is
     stopped at the end), and the counts are then not read.
   - the verdict file has the lines "server: <the rpo_server line the start printed>" (or "server: not started: <why>"),
-    with --server-room-cap N "server room cap: N" (see Three copies),
+    with --server-room-cap N "server room cap: N" (see Three copies), with --server-set "server sets: KEY=N ..." (see
+    Three copies),
     "server counts: <the newest counts line from the word counts on>" ("server counts: none within <S> s" and "not judged:
     no server counts line within <S> s"; "server counts: not read (stopped by step <i>)" after a server stop step) and
     "server log: copied to <DIR>/NAME_server.log", after the "made beside:" line. Under --rp online the copy's mode line

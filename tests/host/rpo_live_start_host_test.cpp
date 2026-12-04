@@ -9,6 +9,9 @@
 // file), then a silent fake (kOffline with the no-answer text within 4.2 s, Xuid() the cached number's), a REFUSE code 2,
 // a CHALLENGE signed by another key, the empty built-in host (no connection); a new folder that never signed in; the
 // three identity errors (kRefusedToStart with the exact texts, the bytes unchanged, no connection); the notice.
+// Part 3b (server limits Task 12): a first sign-in refused with code 3, the retry's room-now WELCOME: the number saved
+// into the identity file (with a name typed meanwhile kept), the tab's room-now line and restart offer, the hooks
+// offline; the same number (nothing written), a new number, a missing file (never created), a quick stop, a name race.
 // Temp folders live under %TEMP%\doa4_rpo_live_start_test_<pid>\ and are removed at the end (only what this test made).
 
 #include "rpo_fake_server.h"
@@ -302,6 +305,78 @@ static void Pure(const fs::path& root) {
     in.last_refuse = {};
     CHECK(live::TabLineFor(in) == live::kReplacedText);
     CHECK(live::TabLineFor(in) != live::kNoAnswerText);
+  }
+  {  // server limits Task 12 (design 5.4b; texts approved by the user, U4): the room-now line and the button's label,
+     // pinned; TabLineFor shows the line only for an offline start whose client got a room-now WELCOME
+    CHECK(std::string(live::kRoomNowText) == "DOA ONLINE has room for you now. Restart the game to play online.");
+    CHECK(std::string(live::kRestartNowLabel) == "Restart now");
+    live::TabIn in;
+    in.start = Start::kOffline;
+    in.report_text = "DOA ONLINE is offline: Too many new players right now. Try again later.";
+    in.room_now = true;
+    CHECK(live::TabLineFor(in) == live::kRoomNowText);
+    in.room_now = false;
+    CHECK(live::TabLineFor(in) == "DOA ONLINE is offline: Too many new players right now. Try again later.");
+    in = {};
+    in.start = Start::kOnline;  // an online start keeps its lines whatever room_now holds
+    in.link = Client::Link::kUp;
+    in.name = "KASUMI";
+    in.room_now = true;
+    CHECK(live::TabLineFor(in) == "DOA ONLINE: signed in as KASUMI");
+    in.link = Client::Link::kDown;
+    in.last_refuse = {2, "NAME TAKEN"};
+    CHECK(live::TabLineFor(in) == "DOA ONLINE is offline: NAME TAKEN");
+    in = {};
+    in.start = Start::kRefusedToStart;
+    in.report_text = "DOA ONLINE cannot start: x";
+    in.room_now = true;
+    CHECK(live::TabLineFor(in) == "DOA ONLINE cannot start: x");
+    in = {};
+    in.room_now = true;  // no start: no line
+    CHECK(live::TabLineFor(in).empty());
+  }
+  {  // server limits Task 14 (ruling SL-T14f): an offline start whose client then got a permanent REFUSE (codes 1, 2, 4,
+     // 5: rpo_client.h PermanentRefuseCode) shows that refusal's text; any other code keeps the start's report text
+    live::TabIn in;
+    in.start = Start::kOffline;
+    in.report_text = "R";
+    for (uint8_t code : {uint8_t(1), uint8_t(2), uint8_t(4), uint8_t(5)}) {
+      in.last_refuse = {code, "N"};
+      CHECK(live::TabLineFor(in) == std::string(live::kRefusedPrefix) + "N");
+    }
+    for (uint8_t code : {uint8_t(3), uint8_t(0), uint8_t(6), uint8_t(255)}) {
+      in.last_refuse = {code, "N"};
+      CHECK(live::TabLineFor(in) == "R");
+    }
+    in = {};
+    in.start = Start::kOnline;  // an online start: unchanged, up wins
+    in.link = Client::Link::kUp;
+    in.name = "KASUMI";
+    in.last_refuse = {2, "N"};
+    CHECK(live::TabLineFor(in) == "DOA ONLINE: signed in as KASUMI");
+    in = {};
+    in.start = Start::kOffline;
+    in.report_text = "R";
+    in.room_now = true;
+    in.last_refuse = {0, ""};  // unchanged: the room-now line
+    CHECK(live::TabLineFor(in) == live::kRoomNowText);
+    in.last_refuse = {2, "N"};  // the room-now line wins over a permanent refusal
+    CHECK(live::TabLineFor(in) == live::kRoomNowText);
+  }
+  {  // server limits Task 12: RestartOfferShown, only an offline start with room_now
+    live::TabIn in;
+    in.start = Start::kOffline;
+    in.room_now = true;
+    CHECK(live::RestartOfferShown(in));
+    in.room_now = false;
+    CHECK(!live::RestartOfferShown(in));
+    in.room_now = true;
+    in.start = Start::kOnline;
+    CHECK(!live::RestartOfferShown(in));
+    in.start = Start::kRefusedToStart;
+    CHECK(!live::RestartOfferShown(in));
+    in.start.reset();
+    CHECK(!live::RestartOfferShown(in));
   }
   {  // review L4: the two texts, pinned; distinct from each other and from the no-answer text; plain printable ASCII
      // and no longer than kNoAnswerText (80 bytes), the text they stand beside on the tab and in the notice
@@ -625,6 +700,241 @@ static void NoTables(const fs::path& root) {
   fake.Stop();
 }
 
+// ---- part 3b: server limits Task 12 (design 5.4b; rulings SL-T12c, f): a first sign-in refused with code 3, the
+// client's retry, and the room-now WELCOME. The fake refuses with code 3 until the test opens the gate
+// (set_refuse_first(0, 0)); the client retries every 10 ms (SetReconnectForTest). room_now() has a value before the
+// callback runs and the client's thread ends after it returns (rpo_client.h), so a check of the callback's effect waits
+// for both (RoomNowDone).
+static bool RoomNowDone() {
+  const Client* c = live::ProcessClient();
+  return c && c->room_now().has_value() && !c->ThreadRunning();
+}
+
+// The identity file's name line ("\nname=...\n"), or "" when it has none.
+static std::string NameLine(const std::string& file) {
+  const size_t at = file.find("\nname=");
+  if (at == std::string::npos) return {};
+  const size_t end = file.find('\n', at + 1);
+  return end == std::string::npos ? std::string() : file.substr(at, end + 1 - at);
+}
+
+static void RoomNow(const fs::path& root) {
+  using doa4::rpo::fake::FakeServer;
+  const std::string too_many = "Too many new players right now. Try again later.";
+  const std::string off_text = "DOA ONLINE is offline: " + too_many;
+  const auto options = [&](uint32_t number) {
+    FakeServer::Options o;
+    o.number = number;
+    o.refuse_text = too_many;
+    return o;
+  };
+  const std::array<uint32_t, 4> fast = {10, 10, 10, 10};
+  const fs::path ud1 = root / "ud_rn1";
+  const fs::path idf1 = Idf(ud1);
+
+  {  // RoomNowSavesNumber + RoomNowKeepsTypedName: a folder that never signed in (number 0); a name typed between the
+     // start and the WELCOME is kept beside the saved number (one mutex); the hooks stay offline
+    Lines log;
+    FakeServer fake(options(0x010204));
+    fake.set_refuse_first(1000000, 3);
+    CHECK(fake.Start());
+    live::SetReconnectForTest(fast);
+    const StartReport r = live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud1, log.Sink());
+    const std::string start_name = live::Name();  // the start's (generated) name: Name() keeps it for the process
+    CHECK(r == (StartReport{Start::kOffline, off_text}));
+    CHECK(WaitUntil([&] { return fake.connections() >= 3; }, 2000));  // the retry runs
+    CHECK(live::TabLine() == r.text);
+    CHECK(!live::RestartOffer());
+    CHECK(live::ProcessClient() && !live::ProcessClient()->room_now());
+    CHECK(ReadAll(idf1).find("\nnumber=0\n") != std::string::npos);
+    CHECK(live::SetPendingName("Dw Test 1") == live::NameSet::kSaved);
+    fake.set_refuse_first(0, 0);  // the gate: the next retry gets a WELCOME with 66052
+    CHECK(WaitUntil(RoomNowDone, 2000));
+    const std::vector<std::string> lines = log.Take();
+    const std::string file = ReadAll(idf1);
+    CHECK(file.find("\nname=Dw Test 1\n") != std::string::npos);
+    CHECK(file.find("\nnumber=66052\n") != std::string::npos);
+    CHECK(Has(lines, "identity: the number 66052 was saved"));
+    CHECK(Has(lines, "rpo client: room for you now (player 66052): restart to play online"));  // Client::Say's prefix
+    CHECK(live::Started() == std::optional<Start>(Start::kOffline) && live::Report() == r);
+    CHECK(!live::Online());
+    CHECK(live::Number() == 0);
+    CHECK(live::Xuid() == live::kNeverSignedInXuid);
+    CHECK(live::Name() == start_name && start_name != "Dw Test 1");  // the file's new name is not the hooks' name
+    CHECK(live::TabLine() == live::kRoomNowText);
+    CHECK(live::RestartOffer());
+    CHECK(live::PendingName() == "Dw Test 1");
+    CHECK(!live::CarrierRunning());
+    CHECK(fake.udp_received().empty());
+    live::ResetForTest();
+    CHECK(!live::RestartOffer());
+    CHECK(live::TabLine().empty());
+  }
+  {  // RoomNowSameNumber: the file already holds 66052: nothing written, no identity line; the start's own number
+    Lines log;
+    FakeServer fake(options(0x010204));
+    fake.set_refuse_first(1000000, 3);
+    CHECK(fake.Start());
+    const std::string before = ReadAll(idf1);
+    live::SetReconnectForTest(fast);
+    const StartReport r = live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud1, log.Sink());
+    CHECK(r == (StartReport{Start::kOffline, off_text}));
+    CHECK(WaitUntil([&] { return fake.connections() >= 3; }, 2000));
+    fake.set_refuse_first(0, 0);
+    CHECK(WaitUntil(RoomNowDone, 2000));
+    const std::vector<std::string> lines = log.Take();
+    CHECK(!before.empty() && ReadAll(idf1) == before);
+    CHECK(!AnyHolds(lines, "identity: the number"));
+    CHECK(live::TabLine() == live::kRoomNowText);
+    CHECK(live::Number() == 66052u);
+    live::ResetForTest();
+  }
+  {  // RoomNowNewNumber: the file holds 66052, the WELCOME brings 66053: saved (a number that differs, not only 0)
+    Lines log;
+    FakeServer fake(options(0x010205));
+    fake.set_refuse_first(1000000, 3);
+    CHECK(fake.Start());
+    const std::string before = ReadAll(idf1);
+    live::SetReconnectForTest(fast);
+    const StartReport r = live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud1, log.Sink());
+    CHECK(r == (StartReport{Start::kOffline, off_text}));
+    CHECK(WaitUntil([&] { return fake.connections() >= 3; }, 2000));
+    fake.set_refuse_first(0, 0);
+    CHECK(WaitUntil(RoomNowDone, 2000));
+    const std::vector<std::string> lines = log.Take();
+    const std::string file = ReadAll(idf1);
+    CHECK(file.find("\nnumber=66053\n") != std::string::npos);
+    CHECK(!NameLine(before).empty() && NameLine(file) == NameLine(before));
+    CHECK(Has(lines, "identity: the number 66053 was saved"));
+    CHECK(live::Number() == 66052u);  // the hooks keep the start's number
+    live::ResetForTest();
+  }
+  {  // RoomNowMissingFile: the identity file removed before the WELCOME: never created, "was not saved", the offer
+     // stands (ruling SL-T12h)
+    Lines log;
+    const fs::path ud = root / "ud_rn2";
+    const fs::path idf = Idf(ud);
+    FakeServer fake(options(0x010204));
+    fake.set_refuse_first(1000000, 3);
+    CHECK(fake.Start());
+    live::SetReconnectForTest(fast);
+    const StartReport r = live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink());
+    CHECK(r == (StartReport{Start::kOffline, off_text}));
+    CHECK(WaitUntil([&] { return fake.connections() >= 3; }, 2000));
+    std::error_code ec;
+    CHECK(fs::remove(idf, ec));
+    fake.set_refuse_first(0, 0);
+    CHECK(WaitUntil(RoomNowDone, 2000));
+    const std::vector<std::string> lines = log.Take();
+    CHECK(!fs::exists(idf));
+    CHECK(Has(lines, "identity: the number 66052 was not saved"));
+    CHECK(live::TabLine() == live::kRoomNowText);
+    live::ResetForTest();
+  }
+  {  // RoomNowStopQuick: the gate never opens; the reset (the client's Stop) ends the retry at once, nothing saved
+    Lines log;
+    const fs::path ud = root / "ud_rn3";
+    const fs::path idf = Idf(ud);
+    FakeServer fake(options(0x010204));
+    fake.set_refuse_first(1000000, 3);
+    CHECK(fake.Start());
+    live::SetReconnectForTest(fast);
+    const StartReport r = live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink());
+    const std::string after_start = ReadAll(idf);
+    CHECK(r == (StartReport{Start::kOffline, off_text}));
+    CHECK(WaitUntil([&] { return fake.connections() >= 3; }, 2000));
+    CHECK(!live::RestartOffer());
+    CHECK(live::TabLine() == r.text);
+    const Clock::time_point t0 = Clock::now();
+    live::ResetForTest();
+    const long long took = Ms(t0, Clock::now());
+    std::printf("  room-now stop: the reset took %lld ms\n", took);
+    CHECK(took < 1500);
+    CHECK(!after_start.empty() && ReadAll(idf) == after_start);
+    CHECK(!AnyHolds(log.Take(), "identity: the number"));
+  }
+  {  // RoomNowNameRace: names saved while the WELCOME arrives: the file ends with the number and the last saved name
+     // (a guard only: a lock-free callback may or may not lose a name here; ruling SL-T12f (7))
+    Lines log;
+    const fs::path ud = root / "ud_rn4";
+    const fs::path idf = Idf(ud);
+    FakeServer fake(options(0x010204));
+    fake.set_refuse_first(1000000, 3);
+    CHECK(fake.Start());
+    live::SetReconnectForTest(fast);
+    const StartReport r = live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink());
+    CHECK(r == (StartReport{Start::kOffline, off_text}));
+    CHECK(WaitUntil([&] { return fake.connections() >= 3; }, 2000));
+    fake.set_refuse_first(0, 0);
+    const Clock::time_point end = Clock::now() + std::chrono::milliseconds(2000);
+    bool all_saved = true;
+    int saves = 0;
+    bool done = false;  // the loop ended because the room-now ended (false: it hit its 2000 ms cap)
+    while (!(done = RoomNowDone()) && Clock::now() < end) {
+      all_saved = all_saved && live::SetPendingName(saves % 2 ? "Dw Race 1" : "Dw Race 2") == live::NameSet::kSaved;
+      ++saves;
+      // outside name_mu: lets the callback, waiting on it, take the lock inside the loop (a yield was not enough: 1
+      // run in 12 still hit the cap, fix round 1)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const bool in_by_end = live::ProcessClient() && live::ProcessClient()->room_now().has_value();
+    std::printf("  room-now race: %d name saves; room_now %s at the loop's end; loop cap %s\n", saves,
+                in_by_end ? "in" : "not in", done ? "not hit" : "HIT");
+    // the test loop can starve the callback of name_mu (std::mutex is not fair); it gets the lock once the loop yields
+    // or stops
+    CHECK(WaitUntil(RoomNowDone, 5000));
+    CHECK(all_saved);
+    const std::string file = ReadAll(idf);
+    CHECK(file.find("\nnumber=66052\n") != std::string::npos);
+    CHECK(file.find("\nname=" + live::PendingName() + "\n") != std::string::npos);
+    live::ResetForTest();
+  }
+  {  // RoomNowPermanentRefuse (server limits Task 14, ruling SL-T14f): the retry of a code-3 start gets a permanent
+     // REFUSE (code 2) with another text: the retry stops for good and the tab shows that refusal, not "try again later"
+    Lines log;
+    const fs::path ud = root / "ud_rn5";
+    FakeServer::Options o;
+    o.number = 0x010204;
+    o.refuse_text = "R-text";
+    FakeServer fake(o);
+    fake.set_refuse_first(1000000, 3);
+    CHECK(fake.Start());
+    live::SetReconnectForTest(fast);
+    const StartReport r = live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink());
+    CHECK(r == (StartReport{Start::kOffline, std::string(live::kRefusedPrefix) + "R-text"}));
+    CHECK(live::TabLine() == std::string(live::kRefusedPrefix) + "R-text");
+    CHECK(WaitUntil([&] { return fake.connections() >= 3; }, 2000));  // the retry runs
+    // in this order: a retry in between sees code 3 with the new text, which is not permanent
+    fake.set_refuse_text("N-text");
+    fake.set_refuse_later_code(2);
+    fake.set_refuse_first(0, 0);
+    CHECK(WaitUntil([&] { return live::ProcessClient() && live::ProcessClient()->last_refuse().code == 2; }, 2000));
+    CHECK(WaitUntil([&] { return !live::ProcessClient()->ThreadRunning(); }, 2000));  // the retry stopped for good
+    CHECK(live::TabLine() == std::string(live::kRefusedPrefix) + "N-text");
+    CHECK(!live::RestartOffer());
+    CHECK(!live::ProcessClient()->room_now());
+    live::ResetForTest();
+  }
+  {  // RoomNowFirstPermanent (ruling SL-T14f): a first sign-in refused with code 2 starts no retry, and the tab shows
+     // the same text as before the ruling (the start's report text and the client's refusal are the same)
+    Lines log;
+    const fs::path ud = root / "ud_rn6";
+    FakeServer::Options o;
+    o.refuse_signin_code = 2;
+    o.refuse_text = "NAME TAKEN";
+    FakeServer fake(o);
+    CHECK(fake.Start());
+    live::SetReconnectForTest(fast);
+    const StartReport r = live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink());
+    CHECK(r == (StartReport{Start::kOffline, "DOA ONLINE is offline: NAME TAKEN"}));
+    CHECK(live::ProcessClient() && live::ProcessClient()->last_refuse().code == 2);  // the new line's case holds too
+    CHECK(live::TabLine() == "DOA ONLINE is offline: NAME TAKEN");
+    CHECK(!live::RestartOffer());
+    live::ResetForTest();
+  }
+  live::SetReconnectForTest(std::nullopt);  // ResetForTest does not reset it
+}
+
 int main() {
   InitialValues();  // first, before any reset (#0850)
   SetMadeUpRetailMax();  // Task 21 (R256): before any start
@@ -635,6 +945,7 @@ int main() {
   fs::create_directories(root, ec);
   Pure(root);
   Starts(root);
+  RoomNow(root);  // server limits Task 12
   NoTables(root);
   live::ResetForTest();
   fs::remove_all(root, ec);

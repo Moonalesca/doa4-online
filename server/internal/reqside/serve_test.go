@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"d4ro/internal/limits"
 	"d4ro/internal/rooms"
 	"d4ro/internal/store"
 	"d4ro/internal/wire"
@@ -242,6 +244,29 @@ func (se *senv) signIn(name string, seed byte, o signOpt) *sclient {
 	se.waitFor("the session's registration", func() bool {
 		tk, ok := se.srv.Ticket(sc.w.Number)
 		return ok && tk == sc.w.UdpTicket
+	})
+	// run arms the idle timer after register, the signins counter and the
+	// writer start: wait for it too, or a clock move in that gap arms the
+	// timer from the moved clock (SL-T5g). No player, no connection or a dead
+	// connection (armIdle does not arm one) is armed enough.
+	se.waitFor("the session's idle timer", func() bool {
+		se.srv.mu.Lock()
+		p := se.srv.players[sc.w.Number]
+		if p == nil || p.cur == nil {
+			se.srv.mu.Unlock()
+			return true
+		}
+		cur := p.cur
+		se.srv.mu.Unlock()
+		select {
+		case <-cur.dead:
+			return true
+		default:
+		}
+		cur.idleMu.Lock()
+		armed := cur.idleStop != nil
+		cur.idleMu.Unlock()
+		return armed
 	})
 	if !o.noReads {
 		sc.startReading()
@@ -988,29 +1013,6 @@ func TestIdlePingThenClose(t *testing.T) {
 	}
 }
 
-// W4: 4 TCP connections per address; the 5th is closed before any byte.
-func TestConnectionsPerAddress(t *testing.T) {
-	se := newServeEnv(t, nil)
-	var ends []*recConn
-	for i := 0; i < 5; i++ {
-		_, rc := se.dialFrom("c", &net.TCPAddr{IP: net.IPv4(10, 0, 0, 9), Port: 1000 + i})
-		ends = append(ends, rc)
-	}
-	select {
-	case <-ends[4].closed:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("the 5th connection from one address was not closed")
-	}
-	for i := 0; i < 4; i++ {
-		if ends[i].isClosed() {
-			t.Fatalf("connection %d of 4 closed", i+1)
-		}
-	}
-	if se.log.get("tcp_refused") != 1 {
-		t.Errorf("tcp_refused = %d", se.log.get("tcp_refused"))
-	}
-}
-
 // A room without a heartbeat for 15 s is removed by the server's expiry tick
 // and every member gets ROOM_GONE reason 1; at 14 s nothing happens.
 func TestExpirySendsRoomGone(t *testing.T) {
@@ -1166,6 +1168,60 @@ func TestRoomRefusalCounters(t *testing.T) {
 	refuseJoin(e, sidD, rooms.StatusFull, "full")
 }
 
+// Design 5.3 (Task 6): the rooms table's default is 4 rooms per address, and
+// newServeEnv leaves Rooms.MaxPerAddr unset, so the default binds here. Five
+// players signed in from one address each send ROOM_CREATE with their own sid:
+// four get status 0, the fifth status 2, counted once as
+// room_create_refused_per_addr; every other room refusal counter stays 0 (the
+// set compared as TestRoomRefusalCounters does). Signups PerAddrBurst 10: five
+// new keys from one address would sit exactly on the default burst of 5.
+func TestFifthRoomFromOneAddress(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) { c.Signups.PerAddrBurst = 10 })
+	names := []string{
+		"room_create_refused_in_room", "room_create_refused_total", "room_create_refused_per_addr",
+		"room_create_refused_sid", "room_create_refused_token", "room_create_refused_draw",
+		"room_join_refused_in_room", "room_join_refused_build", "room_join_refused_no_room", "room_join_refused_full",
+	}
+	want := map[string]int{}
+	for _, n := range names {
+		want[n] = 0
+	}
+	check := func(step string) {
+		t.Helper()
+		for _, n := range names {
+			if got := se.log.get(n); got != want[n] {
+				t.Fatalf("%s: %s = %d, want %d", step, n, got, want[n])
+			}
+		}
+		se.log.mu.Lock()
+		defer se.log.mu.Unlock()
+		for k := range se.log.counts {
+			if strings.HasPrefix(k, "room_") && strings.Contains(k, "_refused_") {
+				if _, known := want[k]; !known {
+					t.Fatalf("%s: unexpected counter %s = %d", step, k, se.log.counts[k])
+				}
+			}
+		}
+	}
+	var cs []*sclient
+	for i, n := range []string{"KASUMI", "HAYATE", "AYANE", "RYU", "LEI"} {
+		cs = append(cs, se.signIn(n, byte(0x10+0x10*i), signOpt{remote: ipFrom(9)}))
+	}
+	check("signed in")
+	for i, c := range cs[:4] {
+		c.create([8]byte{'S', 'I', 'D', byte('1' + i)}) // requires status 0
+	}
+	check("four rooms made")
+	fifth := cs[4]
+	seq := fifth.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: [8]byte{'S', 'I', 'D', '5'}, PublicSlots: 2, Record: []byte("rec"), Qos: []byte("qos")}.Marshal())
+	rc, err := wire.UnmarshalRoomCreated(fifth.expect(wire.TypeRoomCreated).Body)
+	if err != nil || rc.Req != seq || rc.Status != 2 {
+		t.Fatalf("fifth create from one address: ROOM_CREATED %+v %v, want req %d status 2", rc, err, seq)
+	}
+	want["room_create_refused_per_addr"] = 1
+	check("fifth refused")
+}
+
 // R25 with both orders forced (R56 M2): a REPLACED joiner leaves its room
 // exactly once, whether the older session's end is handled before the newer
 // session's register (ended drops it) or after (register drops it).
@@ -1303,5 +1359,592 @@ func TestTimerPanicIsContained(t *testing.T) {
 	se.advance(14 * time.Second) // the room is 15 s without a heartbeat
 	if g, err := wire.UnmarshalRoomGone(c.expect(wire.TypeRoomGone).Body); err != nil || g.Sid != sidA {
 		t.Fatalf("expiry after the panicked tick: %+v %v", g, err)
+	}
+}
+
+// ---- the new-player throttle (Task 4) ---------------------------------------------
+
+// signupEnv is a serve env with the given signup limits and room for 64
+// connections per address (the default is 32, DefaultConnsPerAddr, and the
+// 33rd is refused at accept; a released connection races the next dial).
+func signupEnv(t *testing.T, l limits.SignupLimits) *senv {
+	return newServeEnv(t, func(c *ServeConfig) {
+		c.Tcp.ConnsPerAddr = 64
+		c.Signups = l
+	})
+}
+
+// signInRefused runs a sign-in that must be refused and returns the REFUSE
+// (read with seq 2, then the close). remote nil: 127.0.0.1 with a new port.
+func (se *senv) signInRefused(name string, seed byte, remote net.Addr) wire.Refuse {
+	se.t.Helper()
+	var conn net.Conn
+	if remote != nil {
+		conn, _ = se.dialFrom(name, remote)
+	} else {
+		conn, _ = se.dial(name)
+	}
+	c := newClient(se.t, conn, seed)
+	c.sendHello(1, buildServed)
+	c.readChallenge(se.srvPub)
+	c.sendSignin(signinOpt{name: name})
+	return c.readRefuse(2)
+}
+
+// wantNewPlayersRefusal asserts a REFUSE is code 3 with TextNewPlayers.
+func wantNewPlayersRefusal(t *testing.T, what string, r wire.Refuse) {
+	t.Helper()
+	if r.Code != 3 || r.Text != TextNewPlayers {
+		t.Errorf("%s: REFUSE (%d, %q), want (3, %q)", what, r.Code, r.Text, TextNewPlayers)
+	}
+}
+
+// wantSignupCounts asserts the two refusal counters.
+func wantSignupCounts(t *testing.T, se *senv, addr, total int) {
+	t.Helper()
+	if a, tt := se.log.get("signup_refused_addr"), se.log.get("signup_refused_total"); a != addr || tt != total {
+		t.Errorf("signup_refused_addr %d, signup_refused_total %d; want %d, %d", a, tt, addr, total)
+	}
+}
+
+func ipFrom(b byte) net.Addr { return &net.TCPAddr{IP: net.IPv4(10, 0, 0, b), Port: 40001} }
+
+// Three new keys from one address (each from a new port: the bucket is the
+// IP's, SL-T4d), the fourth refused; a returning key from that address is welcome.
+func TestSignupThrottlePerAddr(t *testing.T) {
+	se := signupEnv(t, limits.SignupLimits{PerAddrBurst: 3, PerAddrPerH: 6, Burst: 1000, PerH: 1000})
+	first := se.signIn("KASUMI", 0x10, signOpt{})
+	se.signIn("HAYATE", 0x20, signOpt{})
+	se.signIn("AYANE", 0x30, signOpt{})
+	wantNewPlayersRefusal(t, "fourth new key", se.signInRefused("RYU", 0x40, nil))
+	wantSignupCounts(t, se, 1, 0)
+	se.signIn("KASUMI", 0x11, signOpt{player: first.player})
+	wantSignupCounts(t, se, 1, 0)
+}
+
+// A known key takes no token: with both buckets empty it signs in again and
+// again; a new key is then refused by its address's bucket.
+func TestSignupKnownKeyNeverThrottled(t *testing.T) {
+	se := signupEnv(t, limits.SignupLimits{PerAddrBurst: 1, PerAddrPerH: 6, Burst: 1, PerH: 1000})
+	k := se.signIn("KASUMI", 0x10, signOpt{})
+	for i := 0; i < 3; i++ {
+		se.signIn("KASUMI", byte(0x11+i), signOpt{player: k.player})
+	}
+	wantSignupCounts(t, se, 0, 0)
+	wantNewPlayersRefusal(t, "new key", se.signInRefused("HAYATE", 0x20, nil))
+	wantSignupCounts(t, se, 1, 0)
+}
+
+// The server-wide bucket: two new keys from two addresses, the third
+// address's new key refused by the total.
+func TestSignupThrottleTotal(t *testing.T) {
+	se := signupEnv(t, limits.SignupLimits{PerAddrBurst: 5, PerAddrPerH: 6, Burst: 2, PerH: 1000})
+	se.signIn("KASUMI", 0x10, signOpt{remote: ipFrom(1)})
+	se.signIn("HAYATE", 0x20, signOpt{remote: ipFrom(2)})
+	wantNewPlayersRefusal(t, "new key from c", se.signInRefused("AYANE", 0x30, ipFrom(3)))
+	wantSignupCounts(t, se, 0, 1)
+}
+
+// A refusal by the total spends nothing of the address's bucket: after it, b
+// still has 5 sign-ups (each step 3.7 s: 1.03 total tokens, 0.006 of b's).
+func TestSignupRefusalSpendsNothing(t *testing.T) {
+	se := signupEnv(t, limits.SignupLimits{PerAddrBurst: 5, PerAddrPerH: 6, Burst: 1, PerH: 1000})
+	se.signIn("KASUMI", 0x10, signOpt{remote: ipFrom(1)})
+	wantNewPlayersRefusal(t, "b while the total is empty", se.signInRefused("HAYATE", 0x20, ipFrom(2)))
+	wantSignupCounts(t, se, 0, 1)
+	names := []string{"AYANE", "RYU", "LEI", "TINA", "ZACK"}
+	for i, n := range names {
+		se.advance(3700 * time.Millisecond)
+		se.signIn(n, byte(0x30+0x10*i), signOpt{remote: ipFrom(2)})
+	}
+	se.advance(3700 * time.Millisecond)
+	wantNewPlayersRefusal(t, "b's 6th new key", se.signInRefused("BASS", 0xA0, ipFrom(2)))
+	wantSignupCounts(t, se, 1, 1)
+}
+
+// Zero Signups take the defaults (5 per address, 6 an hour): five new keys,
+// the 6th refused; 590 s later (0.983 token) refused again; at 601 s
+// (1.0017) welcome.
+func TestSignupDefaults(t *testing.T) {
+	se := signupEnv(t, limits.SignupLimits{})
+	for i, n := range []string{"KASUMI", "HAYATE", "AYANE", "RYU", "LEI"} {
+		se.signIn(n, byte(0x10+0x10*i), signOpt{})
+	}
+	wantNewPlayersRefusal(t, "6th new key", se.signInRefused("TINA", 0x60, nil))
+	wantSignupCounts(t, se, 1, 0)
+	se.advance(590 * time.Second)
+	wantNewPlayersRefusal(t, "7th new key at 590 s", se.signInRefused("ZACK", 0x70, nil))
+	wantSignupCounts(t, se, 2, 0)
+	se.advance(11 * time.Second)
+	se.signIn("BASS", 0x80, signOpt{})
+	wantSignupCounts(t, se, 2, 0)
+}
+
+// Server.Sweep drops an address entry unused for the refill time
+// (1 / (6/3600) = 600 s): kept at 599 s, gone at 601 s.
+func TestServerSweep(t *testing.T) {
+	se := signupEnv(t, limits.SignupLimits{PerAddrBurst: 1, PerAddrPerH: 6, Burst: 1000, PerH: 1000})
+	se.signIn("KASUMI", 0x10, signOpt{remote: &net.TCPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 40001}})
+	if n := se.srv.signups.Addrs(); n != 1 {
+		t.Fatalf("Addrs after the sign-in = %d, want 1", n)
+	}
+	se.advance(599 * time.Second)
+	se.srv.Sweep()
+	if n := se.srv.signups.Addrs(); n != 1 {
+		t.Fatalf("Addrs at 599 s = %d, want 1", n)
+	}
+	se.advance(2 * time.Second)
+	se.srv.Sweep()
+	if n := se.srv.signups.Addrs(); n != 0 {
+		t.Fatalf("Addrs at 601 s = %d, want 0", n)
+	}
+}
+
+// NewServer refuses signup limits that signupLimits refuses (SL-T4f).
+func TestNewServerRefusesBadSignups(t *testing.T) {
+	e := newEnv(t)
+	srv, err := NewServer(ServeConfig{Handshake: e.cfg, Store: e.st, Signups: limits.SignupLimits{PerH: 0.5}})
+	if srv != nil {
+		srv.Close()
+	}
+	if srv != nil || !errors.Is(err, ErrConfig) {
+		t.Fatalf("NewServer with PerH 0.5 = (%v, %v), want (nil, ErrConfig)", srv, err)
+	}
+}
+
+// signupLimits: a zero field takes its default; a negative or fractional
+// (0 < v < 1) field is a config error; 1 is the smallest value kept.
+func TestSignupLimitsDefaults(t *testing.T) {
+	type L = limits.SignupLimits
+	for _, tc := range []struct {
+		name string
+		in   L
+		want L
+		bad  bool
+	}{
+		{"zero", L{}, L{PerAddrBurst: 5, PerAddrPerH: 6, Burst: 1000, PerH: 1000}, false},
+		{"kept", L{PerAddrBurst: 2, PerAddrPerH: 3, Burst: 4, PerH: 7}, L{PerAddrBurst: 2, PerAddrPerH: 3, Burst: 4, PerH: 7}, false},
+		{"PerAddrBurst -1", L{PerAddrBurst: -1}, L{}, true},
+		{"PerAddrPerH -1", L{PerAddrPerH: -1}, L{}, true},
+		{"Burst -1", L{Burst: -1}, L{}, true},
+		{"PerH -1", L{PerH: -1}, L{}, true},
+		{"PerAddrBurst 0.5", L{PerAddrBurst: 0.5}, L{}, true},
+		{"PerAddrPerH 0.5", L{PerAddrPerH: 0.5}, L{}, true},
+		{"Burst 0.5", L{Burst: 0.5}, L{}, true},
+		{"PerH 0.5", L{PerH: 0.5}, L{}, true},
+		{"PerAddrBurst 1", L{PerAddrBurst: 1}, L{PerAddrBurst: 1, PerAddrPerH: 6, Burst: 1000, PerH: 1000}, false},
+		{"PerAddrPerH 1", L{PerAddrPerH: 1}, L{PerAddrBurst: 5, PerAddrPerH: 1, Burst: 1000, PerH: 1000}, false},
+		{"Burst 1", L{Burst: 1}, L{PerAddrBurst: 5, PerAddrPerH: 6, Burst: 1, PerH: 1000}, false},
+		{"PerH 1", L{PerH: 1}, L{PerAddrBurst: 5, PerAddrPerH: 6, Burst: 1000, PerH: 1}, false},
+	} {
+		got, err := signupLimits(tc.in)
+		if tc.bad {
+			if !errors.Is(err, ErrConfig) {
+				t.Errorf("%s: err %v, want ErrConfig", tc.name, err)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("%s: (%+v, %v), want (%+v, nil)", tc.name, got, err, tc.want)
+		}
+	}
+}
+
+// ---- accept: handshakes in progress, the address cap, the answers (Task 5) -------
+
+// The approved refusal texts, verbatim from the plan's Global Constraints
+// (design 5.3, 5.4): every REFUSE below is compared with these literals, so a
+// constant that drifted from them fails too.
+const (
+	litFull      = "The server is full right now. Try again later."
+	litAddr      = "Too many players from your internet address are online. Try again later."
+	litSigningIn = "Too many players are signing in right now. Try again later."
+)
+
+// idle opens a connection from remote that sends nothing. The client end gets
+// a 5 s real-time deadline, which only stops a hung test.
+func (se *senv) idle(name string, remote net.Addr) (net.Conn, *recConn) {
+	conn, rc := se.dialFrom(name, remote)
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	return conn, rc
+}
+
+// acceptRefused: a connection from remote sends a good HELLO and reads the
+// serve loop's answer, REFUSE (zero mac) with seq 1, then the close.
+func (se *senv) acceptRefused(name string, seed byte, remote net.Addr) wire.Refuse {
+	se.t.Helper()
+	conn, _ := se.idle(name, remote)
+	c := newClient(se.t, conn, seed)
+	c.sendHello(1, buildServed)
+	return c.readRefuse(1)
+}
+
+// acceptOpen: a connection from remote sends a good HELLO and reads CHALLENGE
+// (accepted: its sign-in started). It is left in the handshake.
+func (se *senv) acceptOpen(name string, seed byte, remote net.Addr) *client {
+	se.t.Helper()
+	conn, _ := se.idle(name, remote)
+	c := newClient(se.t, conn, seed)
+	c.sendHello(1, buildServed)
+	c.readChallenge(se.srvPub)
+	return c
+}
+
+// want3 asserts a REFUSE is code 3 with the given text.
+func want3(t *testing.T, what string, r wire.Refuse, text string) {
+	t.Helper()
+	if r.Code != 3 || r.Text != text {
+		t.Errorf("%s: REFUSE (%d, %q), want (3, %q)", what, r.Code, r.Text, text)
+	}
+}
+
+// wantAcceptCounts compares every accept refusal counter with want (absent: 0).
+func wantAcceptCounts(t *testing.T, se *senv, want map[string]int) {
+	t.Helper()
+	for _, n := range []string{"tcp_refused", "tcp_refused_total", "tcp_refused_addr", "tcp_refused_handshakes", "tcp_refused_silent"} {
+		if got := se.log.get(n); got != want[n] {
+			t.Errorf("%s = %d, want %d", n, got, want[n])
+		}
+	}
+}
+
+// wantEOF: the client end reads no byte, only the close.
+func wantEOF(t *testing.T, what string, conn net.Conn) {
+	t.Helper()
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	var b [1]byte
+	if n, err := conn.Read(b[:]); n != 0 || err != io.EOF {
+		t.Fatalf("%s: read %d bytes, err %v; want 0 and EOF (closed with no frame)", what, n, err)
+	}
+}
+
+// waitTimers waits until the fake clock holds at least n live timers due at at.
+func (c *fakeClock) waitTimers(t *testing.T, at time.Time, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		c.mu.Lock()
+		k := 0
+		for _, ft := range c.timers {
+			if !ft.stopped && !ft.fired && ft.at.Equal(at) {
+				k++
+			}
+		}
+		c.mu.Unlock()
+		if k >= n {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("fewer than %d timers due at %v within 5 s", n, at)
+}
+
+func (se *senv) nConns() int {
+	se.srv.mu.Lock()
+	defer se.srv.mu.Unlock()
+	return se.srv.nConns
+}
+
+// Design 5.2 (a): 4 handshakes in progress per address by default. Four idle
+// connections from 10.0.0.9; the 5th is answered REFUSE 3 with the
+// signing-in text; another address is accepted.
+func TestHandshakesPerAddr(t *testing.T) {
+	se := newServeEnv(t, nil)
+	var held []*recConn
+	for i := 0; i < 4; i++ {
+		_, rc := se.idle("idle", ipFrom(9))
+		held = append(held, rc)
+	}
+	want3(t, "5th from 10.0.0.9", se.acceptRefused("fifth", 0x50, ipFrom(9)), litSigningIn)
+	wantAcceptCounts(t, se, map[string]int{"tcp_refused": 1, "tcp_refused_handshakes": 1})
+	se.acceptOpen("other", 0x60, ipFrom(8))
+	for i, rc := range held {
+		if rc.isClosed() {
+			t.Errorf("idle connection %d of 4 closed", i+1)
+		}
+	}
+	wantAcceptCounts(t, se, map[string]int{"tcp_refused": 1, "tcp_refused_handshakes": 1})
+}
+
+// Design 5.2 (c): the server-wide count. Handshakes 3: three idle connections
+// from three addresses; a 4th address is answered with the signing-in text.
+func TestHandshakesTotal(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) { c.Tcp.Handshakes = 3; c.Tcp.HandshakesPerAddr = 4 })
+	for i := 1; i <= 3; i++ {
+		se.idle("idle", ipFrom(byte(i)))
+	}
+	want3(t, "4th address", se.acceptRefused("fourth", 0x40, ipFrom(4)), litSigningIn)
+	wantAcceptCounts(t, se, map[string]int{"tcp_refused": 1, "tcp_refused_handshakes": 1})
+}
+
+// The handshake count drops at WELCOME: six keys from one address sign in one
+// after another (6 > 4 handshakes, under the address cap of 32) and all six
+// stay open. Signups PerAddrBurst 10, so the new-player throttle does not bind.
+func TestSequentialSigninsFromOneAddress(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) { c.Signups.PerAddrBurst = 10 })
+	var cs []*sclient
+	for i, n := range []string{"KASUMI", "HAYATE", "AYANE", "RYU", "LEI", "TINA"} {
+		cs = append(cs, se.signIn(n, byte(0x10+0x10*i), signOpt{remote: ipFrom(7)}))
+	}
+	for _, c := range cs {
+		c.sentinel("held open")
+	}
+	wantAcceptCounts(t, se, nil)
+}
+
+// Design 5.2 (b) and 5.3: the address cap answers REFUSE 3 with the address
+// text (replaces the silent close of TestConnectionsPerAddress).
+func TestAddrCapAnswers(t *testing.T) {
+	t.Run("signed in", func(t *testing.T) {
+		se := newServeEnv(t, func(c *ServeConfig) { c.Tcp.ConnsPerAddr = 3 })
+		for i, n := range []string{"KASUMI", "HAYATE", "AYANE"} {
+			se.signIn(n, byte(0x10+0x10*i), signOpt{remote: ipFrom(3)})
+		}
+		want3(t, "4th from 10.0.0.3", se.acceptRefused("fourth", 0x40, ipFrom(3)), litAddr)
+		wantAcceptCounts(t, se, map[string]int{"tcp_refused": 1, "tcp_refused_addr": 1})
+	})
+	// Both the address cap and the handshakes hold: the address cap goes first.
+	t.Run("before handshakes", func(t *testing.T) {
+		se := newServeEnv(t, func(c *ServeConfig) { c.Tcp.ConnsPerAddr = 3; c.Tcp.HandshakesPerAddr = 3 })
+		for i := 0; i < 3; i++ {
+			se.idle("idle", ipFrom(4))
+		}
+		want3(t, "4th from 10.0.0.4", se.acceptRefused("fourth", 0x40, ipFrom(4)), litAddr)
+		wantAcceptCounts(t, se, map[string]int{"tcp_refused": 1, "tcp_refused_addr": 1})
+	})
+}
+
+// Design 5.3, goal G3: a full server answers REFUSE 3 with the full text. Conns
+// 2 (and ConnsPerAddr 2): two signed in from 10.0.0.1; a new address is told
+// the server is full; from 10.0.0.1 both the total and the address cap hold,
+// and the total goes first.
+func TestFullServerAnswers(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) { c.Tcp.Conns = 2; c.Tcp.ConnsPerAddr = 2 })
+	se.signIn("KASUMI", 0x10, signOpt{remote: ipFrom(1)})
+	se.signIn("HAYATE", 0x20, signOpt{remote: ipFrom(1)})
+	want3(t, "3rd from a new address", se.acceptRefused("third", 0x30, ipFrom(2)), litFull)
+	wantAcceptCounts(t, se, map[string]int{"tcp_refused": 1, "tcp_refused_total": 1})
+	want3(t, "4th from the full address", se.acceptRefused("fourth", 0x40, ipFrom(1)), litFull)
+	wantAcceptCounts(t, se, map[string]int{"tcp_refused": 2, "tcp_refused_total": 2})
+}
+
+// Design 5.3: at most RefuseSlots answers at once, each within 2 s (the
+// default RefuseWait); past the slots, the old silent close. Conns 1,
+// RefuseSlots 2: two held answers, the 4th closed before any byte; at 2 s
+// (not 1 ns before) both held ones are closed with no frame, and their slots
+// are free again.
+func TestRefuseSlotsThenSilent(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) { c.Tcp.Conns = 1; c.Tcp.RefuseSlots = 2 })
+	se.signIn("KASUMI", 0x10, signOpt{remote: ipFrom(1)})
+	t0 := se.clk.Now()
+	h1, r1 := se.idle("held1", ipFrom(2))
+	h2, r2 := se.idle("held2", ipFrom(3))
+	s4, r4 := se.idle("silent", ipFrom(4))
+	select {
+	case <-r4.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the 4th connection (no slot left) was not closed")
+	}
+	wantEOF(t, "the 4th connection", s4)
+	wantAcceptCounts(t, se, map[string]int{"tcp_refused": 3, "tcp_refused_total": 2, "tcp_refused_silent": 1})
+
+	se.clk.waitTimers(t, t0.Add(2*time.Second), 2)
+	se.advance(2*time.Second - time.Nanosecond)
+	if r1.isClosed() || r2.isClosed() {
+		t.Fatalf("a held answer closed before 2 s (%v, %v)", r1.isClosed(), r2.isClosed())
+	}
+	se.advance(time.Nanosecond)
+	wantEOF(t, "held 1 at 2 s", h1)
+	wantEOF(t, "held 2 at 2 s", h2)
+
+	se.waitFor("both answers ended", func() bool {
+		se.srv.mu.Lock()
+		defer se.srv.mu.Unlock()
+		return len(se.srv.refusing) == 0
+	})
+	want3(t, "after the slots were freed", se.acceptRefused("again", 0x50, ipFrom(5)), litFull)
+	wantAcceptCounts(t, se, map[string]int{"tcp_refused": 4, "tcp_refused_total": 3, "tcp_refused_silent": 1})
+}
+
+// Design 5.3: a HELLO that fails to parse, a wrong proto or a build not served
+// (unknown, or listed with a refuse text), or a first frame that is not a
+// HELLO, during a refusal answer: just close, no REFUSE of any code. The
+// HELLO write returning shows the answer read it (a pipe write waits for the
+// reader), and tcp_refused_silent 0 shows it was not the silent close.
+func TestRefuseReplyBadHello(t *testing.T) {
+	hello := func(c *client, proto uint16, build string) []byte {
+		h := wire.Hello{Proto: proto, BuildId: build}
+		copy(h.ClientEph[:], c.eph.PublicKey().Bytes())
+		return h.Marshal()
+	}
+	for _, tc := range []struct {
+		name  string
+		frame func(c *client) wire.Frame
+	}{
+		{"unknown build", func(c *client) wire.Frame {
+			return wire.Frame{Type: wire.TypeHello, Seq: 1, Body: hello(c, 1, "m1-nobody")}
+		}},
+		{"build with a refuse text", func(c *client) wire.Frame {
+			return wire.Frame{Type: wire.TypeHello, Seq: 1, Body: hello(c, 1, buildOld)}
+		}},
+		{"wrong proto", func(c *client) wire.Frame {
+			return wire.Frame{Type: wire.TypeHello, Seq: 1, Body: hello(c, 2, buildServed)}
+		}},
+		{"body does not parse", func(c *client) wire.Frame {
+			return wire.Frame{Type: wire.TypeHello, Seq: 1, Body: []byte{1, 2, 3}}
+		}},
+		{"not a hello", func(c *client) wire.Frame {
+			return wire.Frame{Type: wire.TypePing, Seq: 1, Body: hello(c, 1, buildServed)}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			se := newServeEnv(t, func(c *ServeConfig) { c.Tcp.Conns = 1 })
+			se.signIn("KASUMI", 0x10, signOpt{remote: ipFrom(1)})
+			conn, _ := se.idle("bad", ipFrom(2))
+			c := newClient(t, conn, 0x20)
+			if err := wire.WriteFrame(conn, nil, wire.DirClient, tc.frame(c)); err != nil {
+				t.Fatalf("write the first frame: %v (the answer did not read it)", err)
+			}
+			wantEOF(t, "after the first frame", conn)
+			wantAcceptCounts(t, se, map[string]int{"tcp_refused": 1, "tcp_refused_total": 1})
+		})
+	}
+}
+
+// Design 5.2 (a): the count drops when the handshake ends: WELCOME, REFUSE,
+// timeout, closed by the client. Each end is followed by the wait for its
+// counter, then the next connection is accepted. release is held until the
+// last row, so each slot must have been freed by run's own call before the
+// counter. Last row (exactness): one slot, so of two new handshakes the first
+// is accepted and the second answered. Run once with the address count at 1
+// and once with the server-wide count at 1.
+func TestHandshakeCountDropsOnEveryEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mod  func(l *TcpLimits)
+	}{
+		{"per address 1", func(l *TcpLimits) { l.HandshakesPerAddr = 1 }},
+		{"total 1", func(l *TcpLimits) { l.Handshakes = 1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			se := newServeEnv(t, func(c *ServeConfig) { tc.mod(&c.Tcp) })
+			gate := make(chan struct{})
+			var once sync.Once
+			let := func() { once.Do(func() { close(gate) }) }
+			t.Cleanup(let) // before the server's Close (cleanups run last first)
+			se.srv.hookRelease = func() { <-gate }
+			from := ipFrom(6)
+
+			a := se.signIn("KASUMI", 0x10, signOpt{remote: from})
+			se.waitFor("signins 1", func() bool { return se.log.get("signins") == 1 })
+
+			b := se.acceptOpen("proof", 0x20, from)
+			b.sendSignin(signinOpt{name: "HAYATE", badSig: true})
+			if r := b.readRefuse(2); r.Code != RefuseProof {
+				t.Fatalf("bad proof: REFUSE code %d, want %d", r.Code, RefuseProof)
+			}
+			se.waitFor("signin_refused 1", func() bool { return se.log.get("signin_refused") == 1 })
+
+			c := se.acceptOpen("slow", 0x30, from)
+			se.advance(HandshakeLimit)
+			c.wantClosed()
+			se.waitFor("signin_timeouts 1", func() bool { return se.log.get("signin_timeouts") == 1 })
+
+			d := se.acceptOpen("quit", 0x40, from)
+			d.conn.Close()
+			se.waitFor("signin_failed 1", func() bool { return se.log.get("signin_failed") == 1 })
+
+			let()
+			se.waitFor("only A's connection left", func() bool { return se.nConns() == 1 })
+			se.acceptOpen("first", 0x50, from)
+			want3(t, "second of one slot", se.acceptRefused("second", 0x60, from), litSigningIn)
+			wantAcceptCounts(t, se, map[string]int{"tcp_refused": 1, "tcp_refused_handshakes": 1})
+			a.sentinel("A still signed in")
+		})
+	}
+}
+
+// panicRand panics once when armed, then reads crypto/rand.
+type panicRand struct{ armed atomic.Bool }
+
+func (p *panicRand) Read(b []byte) (int, error) {
+	if p.armed.CompareAndSwap(true, false) {
+		panic("injected sign-in bug")
+	}
+	return rand.Read(b)
+}
+
+// A panic inside the sign-in (ledger R7) ends only that connection, and its
+// end (release) frees its handshake slot: one slot per address and in total,
+// the next connection from that address is accepted.
+func TestHandshakePanicFreesSlot(t *testing.T) {
+	pr := &panicRand{}
+	se := newServeEnv(t, func(c *ServeConfig) {
+		c.Tcp.HandshakesPerAddr, c.Tcp.Handshakes = 1, 1
+		c.Handshake.Rand = pr
+	})
+	pr.armed.Store(true)
+	conn, _ := se.idle("bug", ipFrom(6))
+	c := newClient(t, conn, 0x10)
+	c.sendHello(1, buildServed)
+	c.wantClosed()
+	se.waitFor("the panicked connection's end", func() bool { return se.nConns() == 0 })
+	if n := se.log.get("panics"); n != 1 {
+		t.Fatalf("panics = %d, want 1", n)
+	}
+	se.acceptOpen("next", 0x20, ipFrom(6))
+	wantAcceptCounts(t, se, nil)
+}
+
+// SL-T5a: Close ends a refusal answer still waiting for its HELLO (its 2 s
+// timer is on the server's clock, which nobody moves here).
+func TestCloseEndsRefusalReplies(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) { c.Tcp.Conns = 1 })
+	se.signIn("KASUMI", 0x10, signOpt{})
+	t0 := se.clk.Now()
+	h, rc := se.idle("held", ipFrom(2))
+	se.clk.waitTimers(t, t0.Add(2*time.Second), 1)
+	if rc.isClosed() {
+		t.Fatalf("the held answer closed before Close")
+	}
+	done := make(chan struct{})
+	go func() { se.srv.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Close did not return within 5 s (a refusal answer kept it waiting)")
+	}
+	if !rc.isClosed() {
+		t.Fatalf("the held connection is open after Close")
+	}
+	wantEOF(t, "the held connection after Close", h)
+}
+
+// TcpLimits defaults (design 5.2-5.3, WIRE.md W4): zero takes the default;
+// each new field negative is a config error; 1 is kept.
+func TestTcpLimitsDefaults(t *testing.T) {
+	got, err := TcpLimits{}.withDefaults()
+	want := TcpLimits{ConnsPerAddr: 32, Conns: 256, ReqRate: 50, ReqBurst: 100, Idle: 60 * time.Second,
+		PingAfter: 20 * time.Second, WriteStall: 10 * time.Second, JoinerGrace: 30 * time.Second, ExpireEvery: time.Second,
+		HandshakesPerAddr: 4, Handshakes: 64, RefuseSlots: 16, RefuseWait: 2 * time.Second}
+	if err != nil || got != want {
+		t.Fatalf("defaults (%+v, %v), want (%+v, nil)", got, err, want)
+	}
+	for _, tc := range []struct {
+		name string
+		l    TcpLimits
+	}{
+		{"HandshakesPerAddr -1", TcpLimits{HandshakesPerAddr: -1}},
+		{"Handshakes -1", TcpLimits{Handshakes: -1}},
+		{"RefuseSlots -1", TcpLimits{RefuseSlots: -1}},
+		{"RefuseWait -1", TcpLimits{RefuseWait: -1}},
+	} {
+		if _, err := tc.l.withDefaults(); !errors.Is(err, ErrConfig) {
+			t.Errorf("%s: err %v, want ErrConfig", tc.name, err)
+		}
+	}
+	kept, err := TcpLimits{HandshakesPerAddr: 1, Handshakes: 1, RefuseSlots: 1, RefuseWait: 1}.withDefaults()
+	if err != nil || kept.HandshakesPerAddr != 1 || kept.Handshakes != 1 || kept.RefuseSlots != 1 || kept.RefuseWait != 1 {
+		t.Errorf("ones: (%+v, %v), want each kept at 1", kept, err)
 	}
 }

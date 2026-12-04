@@ -356,6 +356,7 @@ func (e *env) relayed(from, to *client, b []byte) {
 		e.t.Fatalf("relayed datagram %x, want %x", got, b)
 	}
 	e.want.Relayed++
+	e.want.RelayBytesToday += uint64(len(b))
 }
 
 func (e *env) wantEndpoint(n uint32, c *client) {
@@ -786,6 +787,7 @@ func TestRelayBucket(t *testing.T) {
 		t.Fatalf("b got %d distinct relays (last one in: %v), want indices 0-479", len(seen), seen[n-1])
 	}
 	e.want.Relayed += n - 1
+	e.want.RelayBytesToday += uint64(n-1) * uint64(len(relay(roomR, n1, n2, 0, []byte{0, 0}))) // every one is the same length
 	e.want.Rate++
 	e.settle("481 relays") // the 481st is read before the clock moves
 
@@ -795,6 +797,218 @@ func TestRelayBucket(t *testing.T) {
 	e.clk.add(5 * time.Millisecond)
 	e.relayed(a, b, relay(roomR, n1, n2, 0, []byte("refilled")))
 	e.check("481 relays")
+}
+
+// ---- relay data allowance ----------------------------------------------------------
+//
+// Design 5.7: per player (keyed by the RELAY's from), the relayed bytes
+// (len(b)) of the current UTC day; a datagram that would take the count past
+// relay_bytes_per_player_day is dropped and counted (Allowance), one that fits
+// exactly is sent and added. The counts reset at 00:00 UTC. Every datagram in
+// these tests has a 4-byte payload, so each is allowL bytes long whatever its
+// token, from and to, and the allowance is set in multiples of allowL.
+
+var allowL = len(relay(roomR, n1, n2, 0, []byte("0000")))
+
+// aRel is a RELAY on channel 0 with a 4-byte payload: allowL bytes.
+func (e *env) aRel(tok [16]byte, from, to uint32, tag string) []byte {
+	e.t.Helper()
+	b := relay(tok, from, to, 0, []byte(tag))
+	if len(b) != allowL {
+		e.t.Fatalf("relay %q is %d bytes, want allowL %d", tag, len(b), allowL)
+	}
+	return b
+}
+
+// drained pings from c and waits for the PONG before settle: Serve has then
+// handled every datagram c sent before, Deps calls included, so settle polls
+// Counts while Serve is idle. fakeDeps.checkLock counts a Deps call made while
+// ANY goroutine holds the Side's lock, and a settle polling Counts during the
+// dropped datagrams' Deps calls was counted once in 20 runs (green20.log).
+func (e *env) drained(c *client, n, tms uint32, step string) {
+	e.t.Helper()
+	c.ping(n, tms)
+	e.settle(step)
+}
+
+// allowLim is open with the given daily allowance.
+func allowLim(n int) Limits {
+	l := open
+	l.RelayBytesPerPlayerDay = int64(n)
+	return l
+}
+
+func TestRelayAllowanceStopsAtLimit(t *testing.T) {
+	e := newEnv(t, allowLim(3*allowL))
+	a, b, c := e.client(), e.client(), e.client()
+	a.register(n1, 1)
+	b.register(n2, 1)
+	c.register(n5, 1)
+
+	e.relayed(a, b, e.aRel(roomR, n1, n2, "a001"))
+	e.relayed(a, b, e.aRel(roomR, n1, n2, "a002"))
+	e.relayed(a, b, e.aRel(roomR, n1, n2, "a003"))
+	a.send(e.aRel(roomR, n1, n2, "a004")) // 4L > 3L: dropped
+	e.want.Allowance++
+	e.drained(a, n1, 1, "4th relay")
+	if e.want.Relayed != 3 || e.want.Allowance != 1 || e.want.RelayBytesToday != uint64(3*allowL) {
+		t.Fatalf("fixture: want %+v, the spec's Relayed 3, Allowance 1, RelayBytesToday 3L", e.want)
+	}
+	e.check("4th relay over the allowance")
+	// The next datagram at b is n5's, not a's 4th.
+	e.relayed(c, b, e.aRel(roomR, n5, n2, "c001"))
+	e.check("sentinel after the 4th")
+}
+
+func TestRelayAllowanceExactFit(t *testing.T) {
+	// Allowance 3L: the third datagram takes the count to exactly 3L and is sent.
+	e := newEnv(t, allowLim(3*allowL))
+	a, b := e.client(), e.client()
+	a.register(n1, 1)
+	b.register(n2, 1)
+	e.relayed(a, b, e.aRel(roomR, n1, n2, "a001"))
+	e.relayed(a, b, e.aRel(roomR, n1, n2, "a002"))
+	e.relayed(a, b, e.aRel(roomR, n1, n2, "a003")) // 3L == 3L: sent
+	e.check("exact fit at 3L")
+
+	// Allowance 3L - 1: the third would take the count to 3L > 3L - 1: dropped.
+	f := newEnv(t, allowLim(3*allowL-1))
+	a, b, c := f.client(), f.client(), f.client()
+	a.register(n1, 1)
+	b.register(n2, 1)
+	c.register(n5, 1)
+	f.relayed(a, b, f.aRel(roomR, n1, n2, "a001"))
+	f.relayed(a, b, f.aRel(roomR, n1, n2, "a002"))
+	a.send(f.aRel(roomR, n1, n2, "a003"))
+	f.want.Allowance++
+	f.drained(a, n1, 1, "3rd relay at 3L - 1")
+	f.relayed(c, b, f.aRel(roomR, n5, n2, "c001")) // the next datagram at b, not a's 3rd
+	f.check("one byte short")
+}
+
+// SL-T7d: the count is keyed by from, not to. n2 has received 3L when n5
+// relays to it, so a count keyed by to would drop n5's datagram.
+func TestRelayAllowancePerPlayer(t *testing.T) {
+	e := newEnv(t, allowLim(3*allowL))
+	a, b, c := e.client(), e.client(), e.client()
+	a.register(n1, 1)
+	b.register(n2, 1)
+	c.register(n5, 1)
+
+	e.relayed(a, b, e.aRel(roomR, n1, n2, "a001"))
+	e.relayed(a, b, e.aRel(roomR, n1, n2, "a002"))
+	e.relayed(a, b, e.aRel(roomR, n1, n2, "a003"))
+	a.send(e.aRel(roomR, n1, n2, "a004"))
+	e.want.Allowance++
+	e.drained(a, n1, 1, "n1's 4th")
+	e.relayed(b, a, e.aRel(roomR, n2, n1, "b001"))
+	e.relayed(c, b, e.aRel(roomR, n5, n2, "c001")) // also the next datagram at b after a's dropped 4th
+	if e.want.Relayed != 5 || e.want.Allowance != 1 || e.want.RelayBytesToday != uint64(5*allowL) {
+		t.Fatalf("fixture: want %+v, the spec's Relayed 5, Allowance 1, RelayBytesToday 5L", e.want)
+	}
+	e.check("per player")
+}
+
+func TestRelayAllowanceResetsAtUtcMidnight(t *testing.T) {
+	e := newEnv(t, allowLim(3*allowL))
+	y, m, d := t0.UTC().Date()
+	midnight := time.Date(y, m, d+1, 0, 0, 0, 0, time.UTC)
+	// SL-T7h: the clock moves first (about 16 h past t0, beyond ForgetAfter), then the players register.
+	e.clk.set(midnight.Add(-time.Second))
+	if h, mi, s := e.clk.now().UTC().Clock(); h != 23 || mi != 59 || s != 59 {
+		t.Fatalf("fixture: clock at %v UTC, want 23:59:59", e.clk.now().UTC())
+	}
+	a, b := e.client(), e.client()
+	a.register(n1, 1)
+	b.register(n2, 1)
+
+	e.relayed(a, b, e.aRel(roomR, n1, n2, "a001"))
+	e.relayed(a, b, e.aRel(roomR, n1, n2, "a002"))
+	e.relayed(a, b, e.aRel(roomR, n1, n2, "a003"))
+	a.send(e.aRel(roomR, n1, n2, "a004"))
+	e.want.Allowance++
+	e.drained(a, n1, 1, "4th at 23:59:59") // read before the clock moves
+	e.check("23:59:59")
+
+	e.clk.set(midnight) // 1 s later: the registrations are still live
+	e.want.RelayBytesToday = 0
+	e.relayed(a, b, e.aRel(roomR, n1, n2, "a005")) // the next datagram at b: not the dropped 4th
+	if e.want.RelayBytesToday != uint64(allowL) {
+		t.Fatalf("fixture: want %+v, RelayBytesToday L", e.want)
+	}
+	e.check("00:00:00 next day")
+}
+
+// Drops by earlier checks add nothing: two RELAYs to a non-member spend both
+// relay tokens (takeRelay runs before SameRoom) and count NotMember; a third
+// (a valid one) meets the empty bucket (Rate). Three relays then fit in 3L.
+func TestRelayAllowanceIgnoresEarlierDrops(t *testing.T) {
+	lim := allowLim(3 * allowL)
+	lim.RelayBurst = 2
+	e := newEnv(t, lim)
+	a, b := e.client(), e.client()
+	a.register(n1, 1)
+	b.register(n2, 1)
+
+	a.send(e.aRel(roomR, n1, n3, "x001")) // n3 is not in R
+	a.send(e.aRel(roomR, n1, n3, "x002"))
+	a.send(e.aRel(roomR, n1, n2, "x003")) // no token left
+	e.want.NotMember += 2
+	e.want.Rate++
+	e.drained(a, n1, 1, "three earlier drops") // read before the clock moves
+	e.check("three earlier drops")
+
+	e.clk.add(time.Second) // 240 tokens, capped at the burst of 2
+	e.relayed(a, b, e.aRel(roomR, n1, n2, "a001"))
+	e.relayed(a, b, e.aRel(roomR, n1, n2, "a002"))
+	e.clk.add(time.Second)
+	e.relayed(a, b, e.aRel(roomR, n1, n2, "a003"))
+	e.check("three relays after three drops")
+}
+
+// SL-T7e: a RELAY to a member with no live endpoint adds nothing.
+func TestRelayAllowanceIgnoresNoEndpointDrops(t *testing.T) {
+	e := newEnv(t, allowLim(3*allowL))
+	a, b := e.client(), e.client()
+	a.register(n1, 1)
+	b.register(n2, 1)
+
+	for _, tag := range []string{"n001", "n002", "n003"} {
+		a.send(e.aRel(roomR, n1, n5, tag)) // n5 is in R, never registered
+	}
+	e.want.NoEndpoint += 3
+	e.drained(a, n1, 1, "three no-endpoint drops")
+	e.relayed(a, b, e.aRel(roomR, n1, n2, "a001"))
+	e.relayed(a, b, e.aRel(roomR, n1, n2, "a002"))
+	e.relayed(a, b, e.aRel(roomR, n1, n2, "a003"))
+	if e.want.Allowance != 0 || e.want.RelayBytesToday != uint64(3*allowL) {
+		t.Fatalf("fixture: want %+v, Allowance 0, RelayBytesToday 3L", e.want)
+	}
+	e.check("three relays after three no-endpoint drops")
+}
+
+// SL-T7c: RelayBytesToday is shown 2L first, so the 0 after midnight is the day check, not a missing gauge.
+func TestRelayBytesTodayZeroAfterMidnight(t *testing.T) {
+	e := newEnv(t, open)
+	a, b := e.client(), e.client()
+	a.register(n1, 1)
+	b.register(n2, 1)
+	e.relayed(a, b, e.aRel(roomR, n1, n2, "a001"))
+	e.relayed(a, b, e.aRel(roomR, n1, n2, "a002"))
+	if e.want.RelayBytesToday != uint64(2*allowL) {
+		t.Fatalf("fixture: want %+v, RelayBytesToday 2L", e.want)
+	}
+	e.check("two relays")
+
+	e.clk.add(24 * time.Hour) // no relay after this
+	e.want.RelayBytesToday = 0
+	e.check("a day later")
+}
+
+func TestRelayAllowanceDefault(t *testing.T) {
+	if got := (Limits{}).withDefaults().RelayBytesPerPlayerDay; got != 4000000000 {
+		t.Fatalf("default RelayBytesPerPlayerDay %d, want 4000000000", got)
+	}
 }
 
 // ---- Serve, sources, memory bound ---------------------------------------------------
@@ -1138,6 +1352,7 @@ func TestConfiguredLimits(t *testing.T) {
 			t.Fatalf("at b: %x, want relay %d", got, i)
 		}
 		e.want.Relayed++
+		e.want.RelayBytesToday += uint64(len(rel(i)))
 	}
 	for i := byte(0); i < 4; i++ {
 		a.send(rel(i))

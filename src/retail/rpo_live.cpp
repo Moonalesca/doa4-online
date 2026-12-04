@@ -263,6 +263,8 @@ std::optional<std::string> NameFor(uint32_t user, std::optional<Start> start, co
 
 std::string TabLineFor(const TabIn& in) {
   if (!in.start) return {};
+  if (RestartOfferShown(in)) return kRoomNowText;  // server limits Task 12 (design 5.4b)
+  if (*in.start == Start::kOffline && PermanentRefuseCode(in.last_refuse.code)) return kRefusedPrefix + in.last_refuse.text;
   if (*in.start != Start::kOnline) return in.report_text;
   if (in.link == Client::Link::kUp) {
     return "DOA ONLINE: signed in as " + in.name;  // REL-U5: the user's words (in.number is not drawn)
@@ -270,6 +272,10 @@ std::string TabLineFor(const TabIn& in) {
   if (in.link == Client::Link::kDown && in.last_refuse.code != 0) return kRefusedPrefix + in.last_refuse.text;
   if (in.link == Client::Link::kReplaced) return kReplacedText;  // review L4
   return kNoAnswerText;
+}
+
+bool RestartOfferShown(const TabIn& in) {
+  return in.start == Start::kOffline && in.room_now;
 }
 
 void TimedText::Show(std::string text, uint64_t now_ms, uint32_t for_ms) {
@@ -289,7 +295,7 @@ std::string NameSetText(NameSet result) {
     case NameSet::kSaved:
       return "Name saved.";
     case NameSet::kInvalid:
-      return "Use 1 to 15 letters A-Z and digits 0-9, no spaces.";
+      return "Use 1 to 15 letters, numbers and single spaces, starting with a letter.";
     case NameSet::kCannotSave:
       break;
   }
@@ -410,6 +416,28 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
   }
   if (!p.watched) p.watched = new WatchedOutbox(p.unsent, &p.boards);
   config.outbox = p.watched;
+  // Server limits Task 12 (design 5.4b, ruling SL-T12c): a first sign-in refused with code 3 leaves the client
+  // retrying; its room-now WELCOME's number goes into the identity file, on the client's thread. The file is READ again
+  // under name_mu (SetPendingName's leaf mutex, so a name saved meanwhile is kept) and a missing one is never created;
+  // the line is built under the lock and logged after it. Nothing else of the process changes: the start, the hooks
+  // and Report() stay offline for this run.
+  config.on_room_now = [file, log](uint32_t number) {
+    std::string line;
+    {
+      std::lock_guard<std::mutex> l(P().name_mu);
+      std::optional<Identity> id = ReadIdentity(file, nullptr);  // never creates a missing file
+      if (!id) {
+        line = "identity: the number " + std::to_string(number) + " was not saved";
+      } else if (id->number == number) {
+        // the file already holds it: nothing written, no line
+      } else {
+        id->number = number;
+        const bool saved = SaveIdentity(file, *id);
+        line = "identity: the number " + std::to_string(number) + (saved ? " was saved" : " was not saved");
+      }
+    }
+    if (!line.empty() && log) log(line);
+  };
   const SignIn s = p.client->Start(config, id, log);
   p.report = ReportFor(s);
   p.name = id.name;
@@ -486,10 +514,14 @@ const std::string& Name() {
 
 const Client* ProcessClient() { return Started() ? P().client : nullptr; }
 
-std::string TabLine() {
+namespace {
+
+// The process's TabIn (TabLine, RestartOffer; the UI thread, every frame). `start` is read first and nothing else
+// before a start: the other members are written by AtPostSetup before `start` is stored (release / acquire).
+TabIn ProcessTabIn() {
   TabIn in;
   in.start = Started();
-  if (!in.start) return {};
+  if (!in.start) return in;
   const Process& p = P();
   in.report_text = p.report.text;
   in.name = p.name;
@@ -498,7 +530,16 @@ std::string TabLine() {
     in.link = p.client->link();
     in.last_refuse = p.client->last_refuse();
   }
-  return TabLineFor(in);
+  in.room_now = p.client && p.client->room_now().has_value();  // server limits Task 12
+  return in;
+}
+
+}  // namespace
+
+std::string TabLine() { return TabLineFor(ProcessTabIn()); }
+
+bool RestartOffer() {
+  return RestartOfferShown(ProcessTabIn());
 }
 
 // Task 17 (R169, R170): the player name field. identity_file is read only after Started() has a value (it was written
@@ -510,19 +551,15 @@ std::string PendingName() {
 }
 
 NameSet SetPendingName(std::string_view typed) {
-  std::string upper(typed);
-  for (char& c : upper) {
-    if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');  // (1) a-z only; nothing dropped
-  }
-  if (!ValidName(upper)) return NameSet::kInvalid;  // (2)
-  if (!Answers(Started())) return NameSet::kCannotSave;  // (3) no start, or a refused one: the file is never touched
+  if (!TypedName(typed)) return NameSet::kInvalid;  // (1) case kept, no SanitiseName: saved byte for byte or refused
+  if (!Answers(Started())) return NameSet::kCannotSave;  // (2) no start, or a refused one: the file is never touched
   Process& p = P();
   std::lock_guard<std::mutex> l(p.name_mu);
-  std::optional<Identity> id = ReadIdentity(p.identity_file, nullptr);  // (4) never creates a missing file
+  std::optional<Identity> id = ReadIdentity(p.identity_file, nullptr);  // (3) never creates a missing file
   if (!id) return NameSet::kCannotSave;
-  id->name = upper;  // (5) seed and number as the file holds them
+  id->name = std::string(typed);  // (4) seed and number as the file holds them
   if (!SaveIdentity(p.identity_file, *id)) return NameSet::kCannotSave;
-  p.pending_name = upper;
+  p.pending_name = std::string(typed);
   return NameSet::kSaved;
 }
 

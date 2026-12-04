@@ -980,15 +980,15 @@ static void JoinAndMembers() {
   ms.sid = live::SidBytes(kRoomSid);
   ms.token = Tok77();
   ms.verdict = 2;
-  ms.members = {M(kHostNumber, "kas umi", 1), M(0x010203, "me", 0)};
+  ms.members = {M(kHostNumber, "Kas  umi!", 1), M(0x010203, "me", 0)};
   fake.PushMembers(ms);
   CHECK(WaitUntil([&] { Frame(2100); return live::CurrentMembers().has_value(); }, 500));
   CHECK(gate::RetailOnly());  // Task 21: a MEMBERS with verdict 2 changes nothing
   CHECK(InToXn(0x0A0A0B0C, mem) == std::optional<uint32_t>(0));
   CHECK(Bytes(mem.begin() + 0x100, mem.begin() + 0x100 + 36) == Bytes(kHostXn, kHostXn + 36));
   const auto cached = live::CurrentMembers();
-  CHECK(cached && cached->members.size() == 2 && cached->members[0].name == "KASUMI" && cached->members[1].name == "ME");
-  CHECK(g_log.Holds("rooms: members 2 (players 658188,66051)") && !g_log.Holds("kas umi"));
+  CHECK(cached && cached->members.size() == 2 && cached->members[0].name == "Kas umi" && cached->members[1].name == "me");
+  CHECK(g_log.Holds("rooms: members 2 (players 658188,66051)") && !g_log.Holds("Kas"));
   CHECK(live::GamePort().IsMember(kHostNumber) && !live::GamePort().IsMember(0x010203) && live::GamePort().Self() == 0x010203);
   // a MEMBERS of another sid: dropped and counted, the cache unchanged
   wire::Members other = ms;

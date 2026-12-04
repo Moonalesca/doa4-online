@@ -37,6 +37,10 @@ const (
 	XuidBase uint64 = 0x0009000000000000
 	// MaxNumber is the highest number ever issued (WIRE.md W3: 1 to 16,777,214).
 	MaxNumber uint32 = 16777214
+	// Numbers is how many numbers the server can ever issue: validNumber over
+	// 1..MaxNumber (65,536 blocks of 256, each without its x00 and xFF).
+	// Untyped, so it compares with an int setting (ruling SL-T8c).
+	Numbers = 16646144
 	// DefaultMaxPlayers is WIRE.md W4's "Players stored".
 	DefaultMaxPlayers = 100000
 	// maxNameLen is WIRE.md's str15.
@@ -217,6 +221,27 @@ func (s *Store) MaxPlayers() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.maxPlayers
+}
+
+// Known reports whether pub already has a player: it reads the keys table
+// SignIn's lookup reads (ruling SL-T3a), so a key whose SignIn made no player
+// (store full, failed save) is not Known. A closed store answers false.
+func (s *Store) Known(pub [32]byte) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	_, ok := s.data.Keys[hex.EncodeToString(pub[:])]
+	return ok
+}
+
+// Players returns how many players the store holds. A closed store returns
+// the count it held (ruling SL-T3b: a gauge reads it while the server stops).
+func (s *Store) Players() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.data.Players)
 }
 
 // SetMaxPlayers sets the player limit (WIRE.md W4 "Players stored").

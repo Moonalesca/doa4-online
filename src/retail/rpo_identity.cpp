@@ -336,26 +336,57 @@ void SetSaveHookForTest(SaveHook hook) { Hook() = std::move(hook); }
 void SetLinkHookForTest(LinkHook hook) { LinkHookRef() = std::move(hook); }
 }  // namespace detail
 
+// TypedName and ValidName differ only in the first byte; each is written out whole so that every range edge of each
+// rule is its own code (and its own test rows). The first byte is checked by the first-byte rule alone, the later
+// bytes by the loop alone.
+bool TypedName(std::string_view name) {
+  if (name.empty() || name.size() > kMaxName) return false;
+  const char first = name[0];
+  const bool letter_first = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z');
+  if (!letter_first) return false;
+  for (size_t i = 1; i < name.size(); ++i) {
+    const char c = name[i];
+    const bool letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    const bool digit = c >= '0' && c <= '9';
+    if (!letter && !digit && c != ' ') return false;
+    if (c == ' ' && name[i - 1] == ' ') return false;  // no two spaces in a row
+  }
+  return name.back() != ' ';
+}
+
 bool ValidName(std::string_view name) {
   if (name.empty() || name.size() > kMaxName) return false;
-  for (char c : name) {
-    const bool upper = c >= 'A' && c <= 'Z';
+  const char first = name[0];
+  const bool alnum_first =
+      (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || (first >= '0' && first <= '9');
+  if (!alnum_first) return false;
+  for (size_t i = 1; i < name.size(); ++i) {
+    const char c = name[i];
+    const bool letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
     const bool digit = c >= '0' && c <= '9';
-    if (!upper && !digit) return false;
+    if (!letter && !digit && c != ' ') return false;
+    if (c == ' ' && name[i - 1] == ' ') return false;  // no two spaces in a row
   }
-  return true;
+  return name.back() != ' ';
 }
 
 std::string SanitiseName(std::string_view name) {
-  std::string out;
+  std::string kept;  // (1) keep A-Z, a-z, 0-9 and space (case kept), drop every other byte
   for (char c : name) {
-    if (out.size() == kMaxName) break;
-    if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');  // upper-case first (ruling PR-9a)
-    const bool upper = c >= 'A' && c <= 'Z';
+    const bool letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
     const bool digit = c >= '0' && c <= '9';
-    if (upper || digit) out += c;
+    if (letter || digit || c == ' ') kept += c;
   }
-  if (out.empty()) return "PLAYER";
+  std::string out;  // (2) fold each run of spaces to one
+  for (char c : kept) {
+    if (c == ' ' && !out.empty() && out.back() == ' ') continue;
+    out += c;
+  }
+  if (!out.empty() && out.front() == ' ') out.erase(0, 1);  // (3) drop a leading space
+  if (!out.empty() && out.back() == ' ') out.pop_back();    // (3) and a trailing one
+  if (out.size() > kMaxName) out.resize(kMaxName);          // (4) cut to 15 bytes
+  if (!out.empty() && out.back() == ' ') out.pop_back();    // (5) drop a trailing space again
+  if (out.empty()) return "PLAYER";                         // (6)
   return out;
 }
 

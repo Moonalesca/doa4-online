@@ -22,7 +22,11 @@
 //   written into the identity file when it differs from the file's (SaveIdentity; a failed save is logged, the start
 //   stays online). kNoAnswer: kOffline with kNoAnswerText; kBadServer: kOffline with kBadServerText (review L4).
 //   kRefused: kOffline with kRefusedPrefix + the
-//   client's sanitised REFUSE text (whatever its code: the start follows SignIn::Result, never the code). An empty host
+//   client's sanitised REFUSE text (whatever its code: the start follows SignIn::Result, never the code). A REFUSE
+//   with code 3 (server full, too many new players) leaves the client retrying (rpo_client.h); on its WELCOME
+//   (Client::room_now()) the number is saved into the identity file when it differs from the file's, and the tab
+//   offers a restart (kRoomNowText, kRestartNowLabel; server limits Task 12, design 5.4b); the start, the hooks and
+//   Report() stay offline. An empty host
 //   (the built-in kServerHost: empty in the default build; the two-PC test build (DOA4_RPO_TEST_BUILD) and the
 //   release build (DOA4_RPO_RELEASE) have the droplet's DNS name and key, rpo_config.h) is kNoAnswer with no
 //   connection attempt (rpo_client.h).
@@ -97,6 +101,10 @@ inline constexpr const char* kBadServerText =
     "DOA ONLINE is offline: wrong server key or version. Check the game's version.";
 inline constexpr const char* kReplacedText =
     "DOA ONLINE is offline: you signed in on another copy of the game.";
+// Server limits Task 12 (design 5.4b, texts approved by the user, U4): the Online tab's line after an offline start
+// whose client got a room-now WELCOME, and its button's label.
+inline constexpr const char* kRoomNowText = "DOA ONLINE has room for you now. Restart the game to play online.";
+inline constexpr const char* kRestartNowLabel = "Restart now";
 // The proof's copy-1 xuid (rp_rules.h Xuid(1) = 0x0009000000000000 + 1): Xuid() of an identity that never signed in.
 inline constexpr uint64_t kNeverSignedInXuid = 0x0009000000000001ull;
 // The time the start text is shown on screen after an offline start's sign-in UI call (NetOverlay).
@@ -138,7 +146,11 @@ std::optional<std::string> NameFor(uint32_t user, std::optional<Start> start, co
 
 // The Online tab's DOA ONLINE line (rule 6 of the brief), drawn as its own line beside the lobby-code Host and Join,
 // which stay (release plan Task 3, DV3; inside a DOA ONLINE room the lobby refuses Host, Join and Start). Empty: no
-// line (no start: the tab as before). A refused or offline start: its report text, for the whole process. An online
+// line (no start: the tab as before). A refused or offline start: its report text, for the whole process, except an
+// offline start whose client got a room-now WELCOME (rpo_client.h room_now()): kRoomNowText, for the rest of the
+// process (server limits Task 12); and except an offline start whose client holds a permanent REFUSE
+// (PermanentRefuseCode(last_refuse().code), e.g. the room-now retry refused for good): kRefusedPrefix + its text
+// (server limits Task 14, ruling SL-T14f; the room-now line wins). An online
 // start: while link() is kUp "DOA ONLINE: signed in as <name>" (REL-U5, the user's words; TabIn::number is not drawn);
 // while it is kDown with last_refuse().code != 0 (a
 // permanent REFUSE on a re-sign-in stopped the client) kRefusedPrefix + its text; while it is kReplaced kReplacedText
@@ -150,8 +162,14 @@ struct TabIn {
   Refusal last_refuse;
   std::string name;
   uint32_t number = 0;  // filled by TabLine(); not drawn since REL-U5, kept so the test shows it stays out of the line
+  // Server limits Task 12: the process's client got a room-now WELCOME (Client::room_now() has a value); read only
+  // for an offline start
+  bool room_now = false;
 };
 std::string TabLineFor(const TabIn& in);
+// Server limits Task 12 (design 5.4b): the tab shows kRoomNowText and the "Restart now" button: an offline start whose
+// client got a room-now WELCOME (start kOffline && room_now; no start, kOnline and kRefusedToStart: false).
+bool RestartOfferShown(const TabIn& in);
 
 // The text shown for a given time (NetOverlay): Text(now) is the text while now < shown_at + for_ms, else empty.
 class TimedText {
@@ -171,12 +189,13 @@ class TimedText {
 // whose Save calls SetPendingName, and shows NameSetText of the result for kNoticeMs. A new gamertag is used from the
 // next start: Name(), the client's copy of the identity and every line that names the player keep the start's name.
 //
-// SetPendingName(typed), in this order: (1) a-z become A-Z and nothing else changes (no SanitiseName: a space stays and
-// is refused); (2) !ValidName -> kInvalid, nothing touched; (3) Started() empty or kRefusedToStart -> kCannotSave,
-// nothing touched (design :425: an unreadable identity file is never overwritten); (4) under a leaf mutex, the identity
-// file of this start is READ (rpo_identity.h ReadIdentity: a missing file is never created) -> kCannotSave when it does
-// not load; (5) the read identity with only its name changed is saved (SaveIdentity) -> false: kCannotSave, PendingName
-// unchanged; true: PendingName() becomes the saved name, kSaved. It reads and writes the disk on the calling thread.
+// SetPendingName(typed), in this order (server limits plan Task 10): (1) !TypedName(typed) -> kInvalid, nothing touched
+// (case kept, no upper-casing and no SanitiseName: a typed name is saved byte for byte or refused); (2) Started() empty
+// or kRefusedToStart -> kCannotSave, nothing touched (design :425: an unreadable identity file is never overwritten);
+// (3) under a leaf mutex, the identity file of this start is READ (rpo_identity.h ReadIdentity: a missing file is never
+// created) -> kCannotSave when it does not load; (4) the read identity with only its name changed to `typed` is saved
+// (SaveIdentity) -> false: kCannotSave, PendingName unchanged; true: PendingName() becomes the saved name, kSaved. It
+// reads and writes the disk on the calling thread.
 // PendingName(): "" before a start and after a refused one; the start's name until a kSaved; then the last saved name.
 // It never reads the file.
 enum class NameSet { kSaved, kInvalid, kCannotSave };
@@ -185,8 +204,8 @@ NameSet SetPendingName(std::string_view typed);
 // The field is drawn: an online or an offline start (a name the server refused makes an offline start whose fix is a
 // new name); not before a start, not after a refused one.
 bool NameFieldShown(std::optional<Start> started);
-// kSaved "Name saved.", kInvalid "Use 1 to 15 letters A-Z and digits 0-9, no spaces.", kCannotSave "The name could not be
-// saved: the identity file cannot be written."
+// kSaved "Name saved.", kInvalid "Use 1 to 15 letters, numbers and single spaces, starting with a letter.", kCannotSave
+// "The name could not be saved: the identity file cannot be written."
 std::string NameSetText(NameSet result);
 
 // Cuts `file` to its last `keep` bytes, from the first line start inside them (a file of `keep` bytes or fewer, or a
@@ -205,6 +224,9 @@ const std::string& Name();
 // The process's client after the start (TabLine reads link() and last_refuse()); nullptr before AtPostSetup.
 const Client* ProcessClient();
 std::string TabLine();  // TabLineFor over the process's state
+// Server limits Task 12: RestartOfferShown over the process's state (as TabLine builds it); false before a start. The
+// Online tab draws the "Restart now" button while it is true.
+bool RestartOffer();
 
 // The notice: the stand-in's sign-in UI answer of an offline start calls NoteSigninUi (a guest thread); the app's UI
 // tick calls TakeNotice, which gives the report text once per such call (true) and nothing otherwise.
