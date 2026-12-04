@@ -970,10 +970,51 @@ REX_HOOK_RAW(sub_82523638) {
 namespace {
 doa4::quick_picker::State g_qp_state{};
 
+struct QuickPickerEnterContext {
+  uint32_t picker = 0;
+  Fixed fixed{};
+  uint32_t prev_saved_char = 0;
+  uint32_t prev_saved_cos = 0;
+  bool applied = false;
+};
+thread_local QuickPickerEnterContext* tls_qp_enter = nullptr;
+
 float LoadGuestFloat(const uint8_t* base, uint32_t addr) { return std::bit_cast<float>(Be32Bytes(base, addr)); }
 
 void StoreGuestFloat(uint8_t* base, uint32_t addr, float v) {
   rex::memory::store_and_swap<uint32_t>(base + addr, std::bit_cast<uint32_t>(v));
+}
+
+bool IsQuickPickerDuplicateCostume(PPCContext& ctx, uint8_t* base, uint32_t picker, uint32_t costume) {
+  namespace qp = doa4::quick_picker;
+  rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, costume);
+  const PPCContext saved = ctx;
+  const unsigned csr = _mm_getcsr();
+  ctx.r3.u64 = picker;
+  ctx.r4.u64 = picker;
+  ctx.r5.u64 = picker + qp::kCostumeOffset;
+  ctx.r6.u64 = 0;
+  sub_8253A6C0(ctx, base);
+  const bool dup = (ctx.r3.u32 & 0xFFu) != 0;
+  ctx = saved;
+  _mm_setcsr(csr);
+  return dup;
+}
+
+void FinalizeEnterCostumeStep(PPCContext& ctx, uint8_t* base, QuickPickerEnterContext& enter) {
+  namespace qp = doa4::quick_picker;
+  enter.applied = true;
+  qp::Reset(g_qp_state);
+  const uint32_t new_char = Be32Bytes(base, enter.picker + qp::kCharOffset);
+  if (new_char >= doa4::rpo::catalog::kCharCount) return;
+  const auto local_cat = LocalCatalogCopy();
+  const uint32_t count =
+      qp::CostumeCountFor(uint8_t(new_char), *enter.fixed.select, *enter.fixed.max, local_cat ? &*local_cat : nullptr);
+  rex::memory::store_and_swap<uint32_t>(base + enter.picker + qp::kCountOffset, count);
+  const uint32_t cos = qp::InitialCostume(
+      new_char, enter.prev_saved_char, enter.prev_saved_cos, count,
+      [&](uint32_t candidate) { return IsQuickPickerDuplicateCostume(ctx, base, enter.picker, candidate); });
+  rex::memory::store_and_swap<uint32_t>(base + enter.picker + qp::kCostumeOffset, cos);
 }
 
 void PlayQuickPickerSound(PPCContext& ctx, uint8_t* base, uint32_t sound_id) {
@@ -1071,28 +1112,23 @@ REX_HOOK_RAW(sub_82539538) {
   }
   const uint32_t picker = ctx.r3.u32;
   const uint32_t prev_char = Be32Bytes(base, picker + qp::kCharOffset);
-  const uint32_t prev_saved_char = Be32Bytes(base, picker + qp::kPrevCharOffset);
-  const uint32_t prev_saved_cos = Be32Bytes(base, picker + qp::kPrevCostumeOffset);
+  QuickPickerEnterContext enter{
+      picker,
+      fixed,
+      Be32Bytes(base, picker + qp::kPrevCharOffset),
+      Be32Bytes(base, picker + qp::kPrevCostumeOffset),
+      false,
+  };
+  auto* prev_enter = tls_qp_enter;
+  tls_qp_enter = &enter;
   __imp__sub_82539538(ctx, base);
+  tls_qp_enter = prev_enter;
   const uint32_t new_char = Be32Bytes(base, picker + qp::kCharOffset);
   const uint32_t new_state = Be32Bytes(base, picker + qp::kStateOffset);
-  if (new_char != prev_char || new_state != 2u) {
+  if (!enter.applied && new_state == 3u) {
+    FinalizeEnterCostumeStep(ctx, base, enter);
+  } else if (new_char != prev_char || new_state != 2u) {
     qp::Reset(g_qp_state);
-  }
-  if (new_state == 3u && new_char < doa4::rpo::catalog::kCharCount) {
-    const auto local_cat = LocalCatalogCopy();
-    const uint32_t count =
-        qp::CostumeCountFor(uint8_t(new_char), *fixed.select, *fixed.max, local_cat ? &*local_cat : nullptr);
-    rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCountOffset, count);
-    uint32_t cos = Be32Bytes(base, picker + qp::kCostumeOffset);
-    // If re-picking the same character on a custom costume collided with the opponent and wrapped prematurely because
-    // raw save count was smaller than `count`, restore the proper bumped index.
-    if (prev_saved_char == new_char && prev_saved_cos > 0u && prev_saved_cos < count && cos == 0u) {
-      cos = (prev_saved_cos + 1u) % count;
-      rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, cos);
-    } else if (cos >= count) {
-      rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, 0u);
-    }
   }
 }
 
@@ -1214,23 +1250,10 @@ REX_HOOK_RAW(sub_8253A590) {
   rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCharOffset, uint32_t(pick.character));
   rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCountOffset, count);
   uint32_t costume = pick.costume;
-  rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, costume);
-  {
-    const PPCContext saved = ctx;
-    const unsigned csr = _mm_getcsr();
-    ctx.r3.u64 = picker;
-    ctx.r4.u64 = picker;
-    ctx.r5.u64 = picker + qp::kCostumeOffset;
-    ctx.r6.u64 = 0;
-    sub_8253A6C0(ctx, base);
-    const bool dup = (ctx.r3.u32 & 0xFFu) != 0;
-    ctx = saved;
-    _mm_setcsr(csr);
-    if (dup && count > 1u) {
-      costume = (costume + 1u) % count;
-      rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, costume);
-    }
+  if (count > 1u && IsQuickPickerDuplicateCostume(ctx, base, picker, costume)) {
+    costume = (costume + 1u) % count;
   }
+  rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, costume);
   rex::memory::store_and_swap<uint32_t>(base + picker + qp::kVariantOffset, 0u);
   base[picker + qp::kRandomFlagOffset] = 1u;
 }
@@ -1250,6 +1273,11 @@ REX_HOOK_RAW(sub_8253A160) {
   if (Be32Bytes(base, picker + qp::kStateOffset) != 3u) {
     __imp__sub_8253A160(ctx, base);
     return;
+  }
+  // sub_82539538 calls sub_8253A160 inline on the state 2 -> 3 transition frame (recomp.20.cpp:7418): finalize the
+  // room costume count and duplicate-checked initial costume before drawing so even that first frame is exact.
+  if (tls_qp_enter && !tls_qp_enter->applied && tls_qp_enter->picker == picker) {
+    FinalizeEnterCostumeStep(ctx, base, *tls_qp_enter);
   }
   const uint32_t character = Be32Bytes(base, picker + qp::kCharOffset);
   const uint32_t costume = Be32Bytes(base, picker + qp::kCostumeOffset);

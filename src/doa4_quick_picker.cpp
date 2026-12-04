@@ -139,4 +139,14 @@ std::string LabelText(uint32_t costume, const State& s, const doa2u_select::Dims
   return "COS. " + std::to_string(costume + 1u);
 }
 
+uint32_t InitialCostume(uint32_t character, uint32_t prev_saved_char, uint32_t prev_saved_cos, uint32_t count,
+                        const std::function<bool(uint32_t)>& is_duplicate) {
+  const uint32_t safe_count = std::max<uint32_t>(1u, count);
+  uint32_t cos = (prev_saved_char == character && prev_saved_cos < safe_count) ? prev_saved_cos : 0u;
+  if (safe_count > 1u && is_duplicate && is_duplicate(cos)) {
+    cos = (cos + 1u) % safe_count;
+  }
+  return cos;
+}
+
 }  // namespace doa4::quick_picker

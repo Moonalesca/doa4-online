@@ -112,4 +112,10 @@ int ListDirectionStep(uint32_t held, uint32_t dir_repeat);
 bool NeedsCustomLabel(uint32_t costume, const State& s, const doa2u_select::Dims* open_dims);
 std::string LabelText(uint32_t costume, const State& s, const doa2u_select::Dims* open_dims);
 
+// Computes the initial costume index when entering costume select (state 2 -> 3) for `character` with `count`
+// selectable costumes: starts at `prev_saved_cos` when re-picking the same character and in range, else 0; if
+// `count > 1` and `is_duplicate(candidate)` is true, bumps to `(candidate + 1) % count`.
+uint32_t InitialCostume(uint32_t character, uint32_t prev_saved_char, uint32_t prev_saved_cos, uint32_t count,
+                        const std::function<bool(uint32_t)>& is_duplicate);
+
 }  // namespace doa4::quick_picker

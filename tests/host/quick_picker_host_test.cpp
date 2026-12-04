@@ -471,6 +471,41 @@ void TestDirectionsAndLabels() {
   CHECK(qp::LabelText(8, st, &dims) == "STYLE 3/4");
 }
 
+void TestInitialCostume() {
+  Group("initial_costume");
+
+  // New character (prev_saved_char != char): starts at 0; bumps to 1 on duplicate when count > 1.
+  CHECK(qp::InitialCostume(5, 1, 7, 10, [](uint32_t) { return false; }) == 0u);
+  CHECK(qp::InitialCostume(5, 1, 7, 10, [](uint32_t c) { return c == 0u; }) == 1u);
+
+  // Same character on cos 0 (raw_count <= 1 edge case): collides at 0 -> bumps to 1!
+  CHECK(qp::InitialCostume(5, 5, 0, 10, [](uint32_t c) { return c == 0u; }) == 1u);
+  CHECK(qp::InitialCostume(5, 5, 0, 10, [](uint32_t) { return false; }) == 0u);
+
+  // Same character on custom costume 15 (< count 24): keeps 15 when non-colliding, bumps to 16 on collision.
+  CHECK(qp::InitialCostume(5, 5, 15, 24, [](uint32_t) { return false; }) == 15u);
+  CHECK(qp::InitialCostume(5, 5, 15, 24, [](uint32_t c) { return c == 15u; }) == 16u);
+
+  // Collision on last costume wraps back to 0.
+  CHECK(qp::InitialCostume(5, 5, 23, 24, [](uint32_t c) { return c == 23u; }) == 0u);
+
+  // Out-of-range prev_saved_cos resets to 0, then bumps to 1 if 0 collides.
+  CHECK(qp::InitialCostume(5, 5, 30, 24, [](uint32_t) { return false; }) == 0u);
+  CHECK(qp::InitialCostume(5, 5, 30, 24, [](uint32_t c) { return c == 0u; }) == 1u);
+
+  // count <= 1 never calls duplicate check and returns 0.
+  int dup_calls = 0;
+  CHECK(qp::InitialCostume(5, 5, 0, 1, [&](uint32_t) {
+          ++dup_calls;
+          return true;
+        }) == 0u);
+  CHECK(qp::InitialCostume(5, 5, 3, 0, [&](uint32_t) {
+          ++dup_calls;
+          return true;
+        }) == 0u);
+  CHECK(dup_calls == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -481,6 +516,7 @@ int main() {
   TestRetailPassthrough();
   TestResetAndDrawerWindow();
   TestDirectionsAndLabels();
+  TestInitialCostume();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;
