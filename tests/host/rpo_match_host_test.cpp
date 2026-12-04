@@ -2733,7 +2733,10 @@ static void IsCurrentEndNoticeRows() {
     CHECK(!mt::IsCurrentEndNotice(d, v));
   }
   v.state = 2;
-  for (uint64_t id : {uint64_t(0), kMatch + 1, kMatch ^ 0x100000000ull, kMatch ^ 0x8000000000000000ull, kOther}) {
+  // One element type: on Linux uint64_t is unsigned long and kMatch ^ 0x...ull is unsigned long long, so a braced list of
+  // both does not deduce (the Linux job's compile error); the array converts each value to uint64_t.
+  const uint64_t ids[] = {uint64_t(0), kMatch + 1, kMatch ^ 0x100000000ull, kMatch ^ 0x8000000000000000ull, kOther};
+  for (uint64_t id : ids) {
     v.match_id = id;
     CHECK(!mt::IsCurrentEndNotice(d, v));
   }
