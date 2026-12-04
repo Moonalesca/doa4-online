@@ -1,6 +1,7 @@
 # Dead or Alive 4 Online
 
-**Join the Discord: [discord.gg/3VtKVreXww](https://discord.gg/3VtKVreXww)**
+[![Join the Discord](https://img.shields.io/badge/Join%20the%20Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/3VtKVreXww)
+[![r/doa4online](https://img.shields.io/badge/r%2Fdoa4online-FF4500?style=for-the-badge&logo=reddit&logoColor=white)](https://www.reddit.com/r/doa4online)
 
 ![Dead or Alive 4 Online title screen running on PC](docs/images/title-screen.jpg)
 
@@ -119,10 +120,10 @@ uses **Reach out** with the joiner's code; for a VPN, the host can also turn the
 
 | Message | Meaning |
 |---|---|
-| "You have an older release (...): press Check for Updates, then restart the game." / "The other player has an older release (...): they need to press Check for Updates." | Two different releases: refused at the handshake. The older side updates. A copy from the old `netplay-v1.0.x` releases is always the older one, whatever its numbers; the message then shows both full tags. |
-| "You run a self-built exe ..." / "The other player runs a self-built exe ..." | One game was built from source: both should use the latest release. On an old `netplay-v1.0.x` copy, "The other player runs a self-built exe" also appears when the other player has the alpha: press **Check for Updates**. |
+| "You have an older release (...): press Check for Updates, then restart the game." / "The other player has an older release (...): they need to press Check for Updates." | Two different releases: refused at the handshake. The older side updates. |
+| "You run a self-built exe ..." / "The other player runs a self-built exe ..." | One game was built from source: both players should use the latest release. |
 | "The game files differ (...): both players need the same game files." | The named file groups of the two games' data differ. |
-| "A direct connection is not possible between your networks; relay arrives with lobbies." | The routers change the port per destination (symmetric NAT), or every attempt to connect failed: the two PCs cannot reach each other directly yet. Before that sentence the message asks the joiner to swap ("If it still fails, swap: you host, and the other player joins with your code."): the joiner hosts and the host joins with the joiner's code, which often works when only one router is the problem. |
+| "A direct connection is not possible between your networks; relay arrives with lobbies." | Direct connections failed in a private lobby-code match (for example symmetric NAT). Try swapping who hosts, or play in a **DOA ONLINE** room (which falls back to the server relay automatically). |
 | "Waiting for the other player..." | The other player's input is late and the game holds. After 10 s: "The other player stopped responding. The session ended; both games restart." |
 | "The games went out of sync. The session ended; both games restart." | A desync. Both games wrote diagnostics: send the session logs (below). |
 | "This PC could not keep the session's timing. The session ended; both games restart." / "The other player's PC could not keep the session's timing. ..." | One PC fell more than 8 seconds behind in a frame (a long hitch: a virus scan, another heavy program) and ended the session cleanly before the games could go out of sync. Close other heavy programs and start a new session. If it happens again, send the session logs (below) of the PC that shows "This PC". A hitch longer than 10 s can show "The other player stopped responding" on the other PC instead. |
@@ -212,8 +213,6 @@ straight away on any save.
   Host and Join stay off until you restart.
 - **Costumes:** importing also unlocks all the DOA4 costumes for the nine girls who have them. Your save
   isn't changed.
-- **Age:** (Extras tab, Physics) sets the breast movement for every costume. Off is retail DOA4; on, the
-  slider goes from 1 to 99, and 18 is retail. It takes effect at once. Online, the host's setting is used.
 
 **Online with swimsuits:**
 
@@ -274,8 +273,9 @@ Since 0.3.8 Alpha-152 and Spartan-458 have new colour costumes
   folder in your saves folder (about 86 MB), and later starts use them as they are.
 - **If one cannot be made** (for example the drive is full), that costume shows a stand-in on your PC, and
   the game tries again at the next start. The log's `[doa4][COLOURS]` lines say why.
-- **Online:** every 0.3.8 session has the seven colour costumes, for both players, whether or not they have
-  the swimsuits. A PC that shows a stand-in plays the same match; only the look differs on that PC.
+- **Online:** in private lobby-code sessions, both players have the seven colour costumes whether or not they
+  have the swimsuits (in **DOA ONLINE** public rooms, extra and colour costumes are not offered yet). A PC that
+  shows a stand-in plays the same match; only the look differs on that PC.
 - **Vanilla DoA4 content only** (Esc menu, **Extras** tab) leaves them out of offline play
   ([the Esc menu](#the-esc-menu-and-hotkeys)).
 
@@ -290,12 +290,8 @@ When a newer release is out, the title screen also says so ("Update available:" 
 until you press Start. It only tells you and downloads nothing; turn it off in the Online tab with **Tell me
 about new versions at start-up**.
 
-- **The launcher is retired for now.** The DOA4 launcher is not shipped with the releases any more, and its
-  Update button should no longer be used: start `dead_or_alive_4.exe` and use **Check for Updates**. It may come
-  back later.
-- **Copies from the old `netplay-v1.0.x` releases** (v1.0.7, v1.0.9 and so on): press **Check for
-  Updates** once. A last bridge release on the old channel carries the alpha build, and from then on the
-  game follows the `alpha-v...` releases.
+- **Upgrading from older `netplay-v1.0.x` releases or the retired launcher:** start `dead_or_alive_4.exe` directly
+  and press **Check for Updates** (the old DOA4 launcher is no longer shipped and its Update button should not be used).
 
 ### RecompLauncher
 
@@ -366,23 +362,13 @@ The top of the Game tab:
   restores the defaults. Esc opens the menu, so the keyboard's Start is Enter. The **Guide** row (no key
   by default) opens and closes the menu from the keyboard, while **Use keyboard as controller** is on;
   the game never sees that key as a button.
-- **Hotkeys:** a table under the keyboard keys with one row for each key that does something outside the
-  fight: **Open / close this menu** (Esc), **Fullscreen / windowed** (F11), **Take a photo** (F12),
-  **Show frames per second** (F7), **Show online ping and delay** (F9), **Mark an audio glitch in the
-  online log** (F8), **Diagnostics overlay** (F6), **Debug overlay** (F3), **Settings overlay** (F4) and
-  **Console** (Backtick). Click a key, press the key you want (Esc cancels; a mouse button is not
-  accepted here), and the row shows it at once. **Clear** sets a row to "(none)": it then has no key.
-  **Reset hotkeys** puts every row back to the key named above. Your keys are saved and come back on the
-  next start, also when you change them during an online session (they are your own, like the keyboard
-  keys).
-  - If the key you press is already used by another row (in this table or in the keyboard table), the
-    two swap: the other row gets the key this row had.
-  - The menu always keeps a key: it has no **Clear**, and a change that would leave it without one
-    is refused with "The menu needs a key: pick another key for ...".
-  - **Reset hotkeys** and **Reset keyboard** can take a key from a row of the other table. That row is
-    then set to "(none)", and the red line under the table says so ("Set to (none), its key is used by
-    the reset: ..."). Set it again if you want it.
-  - Text and buttons that name a key (the **Show FPS** box, **Close**, the Photo tab) show the key you set.
+- **Hotkeys:** rebind any of the keys listed in [Hotkeys](#hotkeys) below (Esc cancels; mouse buttons are not
+  accepted). **Clear** sets a row to `(none)`; **Reset hotkeys** restores defaults. Changes save immediately,
+  even during an online session.
+  - Pressing a key already bound to another row (in Hotkeys or Keyboard) swaps the two bindings.
+  - **Open / close this menu** always keeps a key (no **Clear**), and resets that reclaim a key from the other
+    table set that row to `(none)` with a red notice under the table.
+  - Labels across the UI (**Show FPS**, **Close**, Photo tab) update to show your chosen key.
 
 **Photo**
 - **F12** (or the key you set for **Take a photo**) saves a photo of the game's own frame at the render scale, without any overlay.
@@ -442,8 +428,8 @@ The top of the Game tab:
 - **Check for Updates** downloads the newest release, **Read release notes** opens the GitHub releases page, and
   **Open session logs** opens the folder of online session logs. **About** shows which version you run.
 - **Tell me about new versions at start-up** (on unless you turn it off): when a newer release is out,
-  the title screen shows "Update available:" with its version number (for example "Update available:
-  0.3.2") until you press Start. It only tells you; **Check for Updates** does the download.
+  the title screen shows "Update available:" with its version number until you press Start. It only tells you;
+  **Check for Updates** does the download.
 
 During an online session some options are locked so both games stay identical: the Extras tab, options
 that need a restart, the language, and changing the game folder. Controls tab settings changed during a
@@ -504,8 +490,9 @@ These are the default keys; change them under **Controls > Hotkeys**.
 - **Saves and the shader cache** go to the folder in `doa4_user_data` in `dead_or_alive_4.toml` (for
   example `doa4_user_data = "C:/Games/DOA4saves"`, with forward slashes), else to
   `Documents\dead_or_alive_4`. Keep it outside OneDrive if you can (OneDrive can lock files the game is
-  writing). The Esc menu's Game tab shows the folder in use. The imported swimsuits are in its
-  `doax2_suits` folder, the colour costumes in its `colour_costumes` folder.
+  writing). The Esc menu's Game tab shows the folder in use. It also holds `doax2_suits` (DOAX2 swimsuits),
+  `costumes\doa2u` (DOA2U costumes), `colour_costumes` (Alpha-152 / Spartan-458 colours), and `online\identity`
+  (your DOA ONLINE sign-in key).
 - **Settings** live in `dead_or_alive_4.toml` next to the exe; the **Esc** menu edits them.
 - **Photos** go to `Pictures\DOA4` unless the Photo tab says otherwise (**Open folder** opens it).
 - **Logs:** `logs\dead_or_alive_4_NNN.log` next to the exe. Send the newest one with a bug report.
@@ -516,16 +503,13 @@ These are the default keys; change them under **Controls > Hotkeys**.
 Linux is not officially supported yet, and there is no Linux download. **Use the Windows build under Proton**: players
 report that it works offline and online, including online sessions with players on Windows.
 
-Since 0.3.8 the source also builds as a native Linux program (thanks to rynoster): the steps are in
-[docs/BUILDING.md, section 12](docs/BUILDING.md#12-native-linux-build). That is for people who build it themselves: online, a self-built game can only
-join the same self-built game, never the release, so for playing online with everyone else, Proton is the way.
+The source also builds as a native Linux program (thanks to rynoster): see
+[docs/BUILDING.md, section 12](docs/BUILDING.md#12-native-linux-build). Note that a self-built exe can only
+join the same self-built exe online, so use Proton to play online with release builds.
 
-- **0.3.8 fixes the black screen at start-up under Proton**
-  ([issue #12](https://github.com/dwreckgg/doa4-online/issues/12)). The `net.ipv4.ip_unprivileged_port_start`
-  workaround is no longer needed.
-- **Savannah Safari and Experimental Playground** spend less time in a slow memory call under Proton since 0.3.8. If
-  anything misbehaves there, `cheap_physical_protect = false` in `dead_or_alive_4.toml` goes back to 0.3.7's
-  behaviour.
+- **Proton notes:** the start-up black screen is fixed (no `net.ipv4.ip_unprivileged_port_start` workaround
+  needed), and Savannah Safari / Experimental Playground skip redundant memory-protection calls for much
+  better performance (set `cheap_physical_protect = false` in `dead_or_alive_4.toml` to disable if needed).
 
 ## Troubleshooting
 
@@ -534,19 +518,10 @@ join the same self-built game, never the release, so for playing online with eve
 | The game does not start | Check the newest log in `logs\` (lines tagged `[doa4][SETUP]` say which game folder was used and why). |
 | The game does not start after Check for Updates | Rename `dead_or_alive_4.exe.old` back to `dead_or_alive_4.exe` (and the same for a `.dll.old`), or unzip the newest release over the folder. |
 | The setup screen keeps coming back | The saved location could not be written to `dead_or_alive_4.toml` (the log says why), or the folder has moved. |
-| "This folder holds an unfinished extraction" | An earlier extraction was interrupted (the game was killed or the PC lost power). Delete that folder and extract again. |
-| "Needs your own USA copy of DOAX2: this disc's files are not the ones the swimsuits are built from. Nothing was changed." | The disc is not the USA pressing of Dead or Alive Xtreme 2 (another region or another game). Pick your USA disc image or its extracted folder. |
-| "Your DOA4 game files are not the Rev 1 files the swimsuits are built from. Nothing was changed." | The *Dead or Alive 4* files the game runs from are not the USA, Europe Rev 1 ones. Point the Game tab at Rev 1 files. |
-| "Needs 600 MB free in (your saves folder); (some number) MB free. Nothing was changed." | The saves folder's drive is too full. Free the space (about 600 MB), or move the saves folder (`doa4_user_data`). |
-| "Cannot write to (your saves folder). Nothing was changed." | The saves folder is read-only or protected. Choose another saves folder (`doa4_user_data`) or fix its permissions. |
-| "The disc could not be read (...). Nothing was changed." | The disc image or the folder is damaged, or was moved or unplugged during the import. Check it and try again. |
-| "The import failed (...). Nothing was changed." | Something unexpected stopped the import. Send the newest log from `logs\`. |
-| "Import cancelled. Nothing was changed." / "The import is offered again at the next start." | You cancelled, or the game was closed during the import. The game offers the import again at the next start; **Start without swimsuits** skips it. |
-| "The swimsuits are ready. They are put in place when the game next starts." | The game still held the files, so the swap waits. Restart the game. |
-| "No swimsuit could be built:" or "57 swimsuits imported, 1 skipped:" (the numbers vary) | The lines under it say which suit was skipped and why. Send the log from `logs\` if you want it looked at. |
-| "N of them differ from the reference build on this PC: they work, and online they count as a different import." | The swimsuits work, but their files are not byte for byte the ones the reference importer makes. In an online session they count as a different import (see Online with swimsuits above). |
-| "These swimsuits were built by an older importer. Import them again to match players who have the new ones." | Your swimsuits come from an older version of the importer. **Import again...** in the Extras tab rebuilds them, so they match players who have the new ones. |
-| "Restart the game to use them." | The import changed the suits. Press **Restart now**. |
+| "This folder holds an unfinished extraction" | An earlier extraction was interrupted. Delete that folder and extract again. |
+| DOAX2 import refused (wrong disc, non-Rev 1 DOA4, space, or permissions) | Use the **USA** pressing of DOAX2 with **USA/Europe Rev 1** DOA4 files, and ensure at least ~600 MB free and write access in your saves folder (or move it via `doa4_user_data`). |
+| DOAX2 import failed, skipped suits, or differs from reference | Check `logs\` for the exact reason. If suits were built by an older importer, run **Extras > Import again...** so they match other players online. |
+| DOAX2 import says to restart ("The swimsuits are ready..." / "Restart the game to use them.") | Press **Restart now** (or restart the game) so the new files take effect. |
 
 ## Known issues
 
@@ -557,7 +532,7 @@ join the same self-built game, never the release, so for playing online with eve
 | First start with an extracted *Dead or Alive 4* folder: choosing it on the setup screen starts the game right away, before the optional DOAX2 swimsuit step. | Import the swimsuits any time from the Esc menu, **Extras** tab, **Import DOAX2 swimsuits...**. A fix is planned. |
 | Alpha-152 (Esc menu, **Extras** tab, **Alpha-152 playable**): her icon in the Team Battle team list and on the results screen shows "?". | A proper icon is planned. |
 | Alpha-152: her model does not show on character select in an online match where the two players' DOAX2 swimsuit imports differ, or in Tag's second-fighter panel. | She is still playable there; only the select-screen model is missing. A fix is planned. |
-| Online: on a CPU with fewer cores (for example 4 cores) the game can slow down a lot, because both games run at the speed of the slower PC. | Avoid the CPU-heavy stages, such as Savannah Safari and Experimental Playground, when playing online. Avoid the DOAX2 swimsuits online too: they take more CPU than the original DOA4 costumes. If the graphics card rather than the CPU is the slow part, the host can tick **Batch GPU uploads** (Esc menu, **Game** tab). |
+| Online: on a CPU with fewer cores (for example 4 cores) the game can slow down a lot, because both games run at the speed of the slower PC. | Avoid CPU-heavy stages (Savannah Safari, Experimental Playground) and DOAX2 swimsuits online; for a slow GPU, try **Batch GPU uploads** (see [Online play in more detail](#online-play-in-more-detail)). |
 | Keeping the game folder inside OneDrive (for example on a Desktop or in Documents that OneDrive backs up) can make the game crash when it starts or fail to save. | Keep the whole game folder, with its saves, outside OneDrive, for example in `C:\Games\Dead or Alive 4 Online`. |
 | With **Vanilla DoA4 content only** on, the Extras tab still says "DOAX2 swimsuits: N loaded", although the swimsuits are left out of the costume select screen. | Only the text is misleading: the swimsuits stay loaded but are not offered, as the box says. |
 | If the first start is cut off while it prepares the colour costumes (the game is killed or the PC loses power), a temporary file whose name ends in `.tmp` can stay in the `colour_costumes` folder in your saves folder. | It is never used, and the next start makes any missing colour costume again. You can delete the `.tmp` file. |
@@ -591,6 +566,8 @@ Report bugs on the [Issues page](https://github.com/Dwreckgg/doa4-online/issues)
 
 ## Credits
 
+- **Major thanks to NoRain211** for helping with development and driving rapid, major optimizations across the
+  project, spanning both netcode and CPU/GPU performance.
 - [parkerallan](https://github.com/parkerallan): the original
   [doa4-recomp](https://github.com/parkerallan/doa4-recomp) this is a fork of, and the DOA2U
   recompilation whose netplay layer this port's lobby, join codes and connection code are ported from.

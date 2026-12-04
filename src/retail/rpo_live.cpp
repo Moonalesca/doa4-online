@@ -1128,10 +1128,11 @@ std::vector<rp::meet::Entry> FinishSearch(uint32_t ticket, uint32_t* result) {
           for (size_t i = 0; i < n; ++i) {
             const wire::RoomEntry& e = list->rooms[i];
             const uint64_t sid = SidValue(e.sid);
-            const std::optional<rp::meet::Record> rec = wire::DecodeRecord(e.record);
+            std::optional<rp::meet::Record> rec = wire::DecodeRecord(e.record);
             std::string why;
+            std::optional<rp::session::Session> parsed;
             bool ok = rec && RecordFollowsMeetRules(*rec) &&
-                      rp::session::FromRecord(sid, *rec, why, rp::session::HostForm::kPlayer).has_value();
+                      (parsed = rp::session::FromRecord(sid, *rec, why, rp::session::HostForm::kPlayer)).has_value();
             if (ok) {
               const auto host = rec->find("host");
               ok = host != rec->end() && host->second == std::to_string(e.host_number);
@@ -1140,6 +1141,16 @@ std::vector<rp::meet::Entry> FinishSearch(uint32_t ticket, uint32_t* result) {
               ++dropped;
               continue;
             }
+            // Apply live member count from the server's ROOM_LIST entry (the stored session record is written once at
+            // room creation with filled_public=0, open_public=public_slots).
+            const uint32_t pub_cap = parsed->open_public + parsed->filled_public;
+            const uint32_t priv_cap = parsed->open_private + parsed->filled_private;
+            const uint32_t filled_pub = std::min<uint32_t>(e.filled, pub_cap);
+            const uint32_t filled_priv = std::min<uint32_t>(uint32_t(e.filled) - filled_pub, priv_cap);
+            (*rec)["filled_public"] = std::to_string(filled_pub);
+            (*rec)["open_public"] = std::to_string(pub_cap - filled_pub);
+            (*rec)["filled_private"] = std::to_string(filled_priv);
+            (*rec)["open_private"] = std::to_string(priv_cap - filled_priv);
             out.push_back(rp::meet::Entry{sid, *rec});
             r.listed[sid] = ListedRoom{e.host_number, e.host_rtt_ms, e.qos};
           }

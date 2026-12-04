@@ -44,6 +44,9 @@ SLOW_FIRST = (
     "colourgen", "rpo_live_qos", "rpo_client", "rpo_name_field", "rpo_carrier",
     "colour_costumes", "suitconv_slim", "np_exec", "np_link", "np_live",
 )
+# Timing-sensitive runners that assert tight real-time budgets (e.g. rp_meet's 20 ms rename retry window) and must run
+# alone after the parallel pool so concurrent compiles do not preempt them on 4-vCPU CI runners.
+SERIAL_ONLY = ("rp_meet",)
 
 DEFAULT = (re.compile(r"PASSED: (\d+) checks, 0 failures"), re.compile(r"FAILED: \d+ checks, \d+ failures"))
 # Runners whose tests print "<name>: all checks passed" / "N check(s) failed" (no check count).
@@ -207,7 +210,11 @@ def main(argv=None):
                     print(f"{name}: passed" + (f" {count}" if count is not None else ""), flush=True)
                 else:
                     print(f"{name}: {verdict} ({why})", flush=True)
-                    for line in output.splitlines()[-TAIL:]:
+                    lines = output.splitlines()
+                    earlier_fails = [l for l in lines[:-TAIL] if "FAIL" in l]
+                    for line in earlier_fails[:20]:
+                        print(f"    | {line.rstrip()}")
+                    for line in lines[-TAIL:]:
                         print(f"    | {line.rstrip()}")
                     sys.stdout.flush()
 
@@ -215,11 +222,15 @@ def main(argv=None):
             for name in names:
                 exec_one(name)
         else:
-            ordered = _schedule_order(names)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(a.jobs, len(ordered))) as pool:
-                futs = [pool.submit(exec_one, name) for name in ordered]
-                for fut in futs:
-                    fut.result()
+            serial = [n for n in names if n in SERIAL_ONLY]
+            parallel = _schedule_order([n for n in names if n not in SERIAL_ONLY])
+            if parallel:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(a.jobs, len(parallel))) as pool:
+                    futs = [pool.submit(exec_one, name) for name in parallel]
+                    for fut in futs:
+                        fut.result()
+            for name in serial:
+                exec_one(name)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     print(f"run_host_tests: {len(names)} runners: {tally['passed']} passed, {tally['FAILED']} failed, "

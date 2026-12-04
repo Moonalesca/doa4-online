@@ -2,7 +2,6 @@ package wire
 
 import (
 	"crypto/ecdh"
-	"crypto/hmac"
 	"crypto/sha512"
 	"encoding/binary"
 	"fmt"
@@ -10,10 +9,46 @@ import (
 
 // Mac16 is mac16(key, msg): the first 16 bytes of HMAC-SHA-512(key, msg).
 func Mac16(key, msg []byte) [16]byte {
-	h := hmac.New(sha512.New, key)
-	h.Write(msg)
+	return mac16Parts(key, msg, nil)
+}
+
+// mac16Parts computes the first 16 bytes of HMAC-SHA-512(key, a||b) per RFC 2104.
+// Calling sha512.New() directly lets the Go compiler devirtualize and
+// stack-allocate the digests (0 allocs/op).
+func mac16Parts(key, a, b []byte) [16]byte {
+	var block [sha512.BlockSize]byte
+	if len(key) > sha512.BlockSize {
+		kh := sha512.Sum512(key)
+		copy(block[:], kh[:])
+	} else {
+		copy(block[:], key)
+	}
+	var pad [sha512.BlockSize]byte
+	for i := range block {
+		pad[i] = block[i] ^ 0x36
+	}
+	inner := sha512.New()
+	inner.Write(pad[:])
+	if len(a) > 0 {
+		inner.Write(a)
+	}
+	if len(b) > 0 {
+		inner.Write(b)
+	}
+	var innerSum [sha512.Size]byte
+	inner.Sum(innerSum[:0])
+
+	for i := range block {
+		pad[i] = block[i] ^ 0x5c
+	}
+	outer := sha512.New()
+	outer.Write(pad[:])
+	outer.Write(innerSum[:])
+	var outerSum [sha512.Size]byte
+	outer.Sum(outerSum[:0])
+
 	var out [16]byte
-	copy(out[:], h.Sum(nil))
+	copy(out[:], outerSum[:16])
 	return out
 }
 
@@ -75,17 +110,19 @@ func SigninSignMsg(transcript [64]byte) []byte {
 
 // Hello1Mac is HELLO1's mac: mac16(udp_ticket, "udp-hello" + number + cookie + counter).
 func Hello1Mac(ticket [16]byte, number uint32, cookie [16]byte, counter uint32) [16]byte {
-	m := []byte("udp-hello")
-	m = binary.LittleEndian.AppendUint32(m, number)
-	m = append(m, cookie[:]...)
-	m = binary.LittleEndian.AppendUint32(m, counter)
-	return Mac16(ticket[:], m)
+	var m [9 + 4 + 16 + 4]byte
+	copy(m[0:9], "udp-hello")
+	binary.LittleEndian.PutUint32(m[9:13], number)
+	copy(m[13:29], cookie[:])
+	binary.LittleEndian.PutUint32(m[29:33], counter)
+	return Mac16(ticket[:], m[:])
 }
 
 // UdpPingMac is the room side PING's mac: mac16(udp_ticket, "udp-ping" + number + t_ms).
 func UdpPingMac(ticket [16]byte, number, tMs uint32) [16]byte {
-	m := []byte("udp-ping")
-	m = binary.LittleEndian.AppendUint32(m, number)
-	m = binary.LittleEndian.AppendUint32(m, tMs)
-	return Mac16(ticket[:], m)
+	var m [8 + 4 + 4]byte
+	copy(m[0:8], "udp-ping")
+	binary.LittleEndian.PutUint32(m[8:12], number)
+	binary.LittleEndian.PutUint32(m[12:16], tMs)
+	return Mac16(ticket[:], m[:])
 }

@@ -638,22 +638,22 @@ static void TestConnect() {
          host.status().delay, int(host.status().delay_auto));
   {
     // Manual 5 does not leak into the pick: one snapshot, whose delay is the Manual 5, carries Auto's pick for its ping
-    // (DelayFromRtt of a loopback ping is 2, not 5)
+    // (DelayFromRtt of a loopback ping is 1, not 5)
     const online::Status s = host.status();
     CHECKF(s.delay == 5 && !s.delay_auto && s.delay_auto_pick == rules::DelayFromRtt(int(std::lround(s.ping_ms))),
            "Manual 5: delay %d auto %d delay_auto_pick %d at ping %.2f", s.delay, int(s.delay_auto), s.delay_auto_pick,
            s.ping_ms);
   }
-  host.SetDelay(false, 1);  // from 5: a saved 1 plays as 2
-  CHECKF(WaitFor([&] { return host.status().delay == 2; }, 200), "delay %d after SetDelay(false, 1) from 5", host.status().delay);
+  host.SetDelay(false, 1);  // from 5: the low edge stands (1-8)
+  CHECKF(WaitFor([&] { return host.status().delay == 1; }, 200), "delay %d after SetDelay(false, 1) from 5", host.status().delay);
   host.SetDelay(false, 5);
-  CHECKF(WaitFor([&] { return host.status().delay == 5; }, 200), "delay %d after SetDelay(false, 5) from 2", host.status().delay);
-  host.SetDelay(false, 2);  // from 5: the low edge stands
+  CHECKF(WaitFor([&] { return host.status().delay == 5; }, 200), "delay %d after SetDelay(false, 5) from 1", host.status().delay);
+  host.SetDelay(false, 2);  // from 5
   CHECKF(WaitFor([&] { return host.status().delay == 2; }, 200), "delay %d after SetDelay(false, 2) from 5", host.status().delay);
   host.SetDelay(false, 99);  // from 2
   CHECKF(WaitFor([&] { return host.status().delay == 8; }, 200), "delay %d after SetDelay(false, 99) from 2", host.status().delay);
-  host.SetDelay(false, 0);  // from 8
-  CHECKF(WaitFor([&] { return host.status().delay == 2; }, 200), "delay %d after SetDelay(false, 0) from 8", host.status().delay);
+  host.SetDelay(false, 0);  // from 8: below the 1-8 range, clamps to 1
+  CHECKF(WaitFor([&] { return host.status().delay == 1; }, 200), "delay %d after SetDelay(false, 0) from 8", host.status().delay);
   host.SetDelay(false, 3);
   CHECKF(WaitFor([&] { return host.status().delay == 3; }, 200), "delay %d after SetDelay(false, 3) from 2", host.status().delay);
   host.SetDelay(false, 8);  // from 3: the high edge stands
@@ -971,11 +971,11 @@ static void TestMsgIdsAndSanitise() {
   host.Host(0);
   CHECK(WaitState(host, State::kHosting, 1000));
   FakePeer fake;
-  // Task 5c: this joiner prefers Manual 1 (only logged by the host): 1 is below the 2-8 range, so the line says 2 (carry 2a)
-  const uint32_t T = FakeJoin(fake, host, hs.build, "dev", /*delay_auto=*/0, /*delay_frames=*/1);
+  // Task 5c: this joiner prefers Manual 0 (only logged by the host): 0 is below the 1-8 range, so the line says 1 (carry 2a)
+  const uint32_t T = FakeJoin(fake, host, hs.build, "dev", /*delay_auto=*/0, /*delay_frames=*/0);
   CHECK(T != 0 && WaitCanStart(host));
-  CHECKF(hs.log.Count("delay preference 2") == 1, "delay preference lines: 2 x%d, 1 x%d", hs.log.Count("delay preference 2"),
-         hs.log.Count("delay preference 1"));
+  CHECKF(hs.log.Count("delay preference 1") == 1, "delay preference lines: 1 x%d, 0 x%d", hs.log.Count("delay preference 1"),
+         hs.log.Count("delay preference 0"));
   const uint16_t hp = host.status().port;
   host.StartSession();
   Rx r;

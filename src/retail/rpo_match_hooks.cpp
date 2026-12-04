@@ -255,15 +255,16 @@ REX_HOOK_RAW(sub_8242F368) {
 
 // Type-9 input datagram handler (recomp.11.cpp:19147): for normal input frames ((frame & 0x80000000) == 0), the
 // original code rejects frame > tick + 2*delay (loc_82430238:20213), even though the input ring holds 32 slots.
-// At delay == 1 (2*delay == 2), Send-Before-Wait from a peer 1 tick ahead sends tick + 3, which gets silently dropped
-// while ArrivalTable still marks it arrived — trapping the lagging peer in a resend loop. Widening the accept window
-// to at least 2*6 = 12 slots (< 32) on normal input packets lets early pre-sent frames land cleanly in the ring.
+// Send-Before-Wait from a peer up to `delay` ticks ahead sends `tick + 2*delay + 1`, which gets silently dropped
+// while ArrivalTable still marks it arrived — trapping the lagging peer in a resend loop (s1 stalls, waits=0).
+// Widening the accept window to at least 2*12 = 24 slots (< 32, covering all delays 1..10) lets early pre-sent
+// frames land cleanly in the ring.
 REX_HOOK_RAW(sub_8242FA90) {
   const uint32_t pkt = ctx.r4.u32;
   if (g_in_room.load(std::memory_order_relaxed) && pkt != 0 && (MwLoad32(base, pkt + 21) & 0x80000000u) == 0) {
     const uint32_t orig_delay = MwLoad32(base, kMwNetmatch + mt::kNmDelay);
-    if (orig_delay >= 1 && orig_delay < 6) {
-      MwStore32(base, kMwNetmatch + mt::kNmDelay, 6);
+    if (orig_delay >= 1 && orig_delay < 12) {
+      MwStore32(base, kMwNetmatch + mt::kNmDelay, 12);
       __imp__sub_8242FA90(ctx, base);
       MwStore32(base, kMwNetmatch + mt::kNmDelay, orig_delay);
       return;

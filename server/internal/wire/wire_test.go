@@ -814,3 +814,114 @@ func TestEnumFieldsDecodeAnyValue(t *testing.T) {
 		t.Errorf("PROP op %d type %d, want 200 and 201", p.Op, p.Type)
 	}
 }
+
+func TestParseRelayHeader(t *testing.T) {
+	valid := []Relay{
+		{Token: a16(0x11), From: 101, To: 202, Chan: 0, Payload: []byte{0xAA}},
+		{Token: a16(0x22), From: 101, To: 202, Chan: 0, Payload: seqBytes(MaxGamePayload, 1)},
+		{Token: a16(0x33), From: 101, To: 202, Chan: 1, Payload: seqBytes(ProbePayload, 2)},
+		{Token: a16(0x44), From: 101, To: 202, Chan: 2, Payload: seqBytes(ProbePayload, 3)},
+	}
+	for _, r := range valid {
+		b := r.Marshal()
+		h, ok := ParseRelayHeader(b)
+		if !ok {
+			t.Fatalf("ParseRelayHeader rejected valid chan=%d len=%d", r.Chan, len(r.Payload))
+		}
+		if h.Token != r.Token || h.From != r.From || h.To != r.To || h.Chan != r.Chan {
+			t.Fatalf("ParseRelayHeader got %+v, want token=%x from=%d to=%d chan=%d", h, r.Token, r.From, r.To, r.Chan)
+		}
+	}
+
+	// Ensure ParseRelayHeader matches UnmarshalRelay+PayloadFits on malformed inputs.
+	base := valid[0].Marshal()
+	badMagic := append([]byte(nil), base...)
+	badMagic[0] ^= 0xFF
+	badVer := append([]byte(nil), base...)
+	badVer[4] = UdpVersion + 1
+	badKind := append([]byte(nil), base...)
+	badKind[5] = KindDirect
+	badChan := append([]byte(nil), base...)
+	badChan[30] = 3
+	badProbeShort := append([]byte(nil), valid[2].Marshal()...)
+	badProbeShort = badProbeShort[:len(badProbeShort)-1]
+	badProbeLong := append(append([]byte(nil), valid[2].Marshal()...), 0)
+	overMax := append(append([]byte(nil), valid[1].Marshal()...), 0)
+
+	invalid := [][]byte{
+		nil,
+		base[:RelayHeader-1],
+		base[:RelayHeader], // chan 0 with empty payload
+		badMagic,
+		badVer,
+		badKind,
+		badChan,
+		badProbeShort,
+		badProbeLong,
+		overMax,
+	}
+	for i, b := range invalid {
+		if _, ok := ParseRelayHeader(b); ok {
+			t.Errorf("invalid case %d (len %d): ParseRelayHeader accepted", i, len(b))
+		}
+		if r, err := UnmarshalRelay(b); err == nil && r.PayloadFits() {
+			t.Errorf("invalid case %d (len %d): test fixture unexpectedly valid", i, len(b))
+		}
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		if _, ok := ParseRelayHeader(base); !ok {
+			t.Fatal("ParseRelayHeader failed")
+		}
+	}); allocs != 0 {
+		t.Errorf("ParseRelayHeader allocs = %v, want 0", allocs)
+	}
+}
+
+func TestMac16MatchesStdlibHmac(t *testing.T) {
+	keys := [][]byte{
+		nil,
+		seqBytes(16, 1),
+		seqBytes(32, 2),
+		seqBytes(sha512.BlockSize, 3),
+		seqBytes(sha512.BlockSize+1, 4),
+		seqBytes(200, 5),
+	}
+	bodies := [][]byte{nil, {}, seqBytes(1, 9), seqBytes(64, 10), seqBytes(512, 11)}
+	for _, key := range keys {
+		for _, body := range bodies {
+			f := Frame{Type: 12, Seq: 0x12345678, Body: body}
+			got := frameMac(key, DirServer, f)
+			if key == nil {
+				if got != ([16]byte{}) {
+					t.Fatalf("nil key frameMac = %x, want zero", got)
+				}
+				continue
+			}
+			h := hmac.New(sha512.New, key)
+			var hdr [6]byte
+			hdr[0] = DirServer
+			binary.LittleEndian.PutUint32(hdr[1:5], f.Seq)
+			hdr[5] = f.Type
+			h.Write(hdr[:])
+			h.Write(body)
+			var want [16]byte
+			copy(want[:], h.Sum(nil))
+			if got != want {
+				t.Fatalf("key len %d body len %d: frameMac %x, want %x", len(key), len(body), got, want)
+			}
+			// Also verify Mac16 single-slice entry point.
+			msg := append(append([]byte(nil), hdr[:]...), body...)
+			if got2 := Mac16(key, msg); got2 != want {
+				t.Fatalf("key len %d body len %d: Mac16 %x, want %x", len(key), len(body), got2, want)
+			}
+		}
+	}
+	k32 := seqBytes(32, 7)
+	f64 := Frame{Type: 12, Seq: 42, Body: seqBytes(64, 1)}
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = frameMac(k32, DirServer, f64)
+	}); allocs != 0 {
+		t.Errorf("frameMac allocs = %v, want 0", allocs)
+	}
+}

@@ -849,6 +849,8 @@ static void Search() {
     CHECK(code == 0 && got.size() == 1 && got[0].id == 0x8000000000000001ull);
     CHECK(live::Counters().rooms_dropped == 1 && live::Counters().rooms_cut == 0);
     CHECK(!got.empty() && got[0].record.at("host") == std::to_string(kHostNumber));
+    CHECK(got[0].record.at("filled_public") == "1" && got[0].record.at("open_public") == "1" &&
+          got[0].record.at("filled_private") == "0" && got[0].record.at("open_private") == "1");
     const auto listed = live::LastRoomList();
     CHECK(listed.size() == 1 && listed.count(0x8000000000000001ull) == 1 &&
           listed.at(0x8000000000000001ull).host_number == kHostNumber &&
@@ -858,6 +860,18 @@ static void Search() {
     const auto sent = fake.received_of(wire::kTypeRoomSearch);
     const auto s = sent.empty() ? std::nullopt : wire::DecodeRoomSearch(sent[0].body);
     CHECK(s && s->max == 25);
+  }
+  {  // live slot counts from ROOM_LIST: fills public first, spills into private, clamps above capacity
+    wire::RoomEntry full = Entry(0x8000000000000007ull, kHostNumber, RecordFor(kHostNumber));
+    full.filled = 3;
+    wire::RoomEntry over = Entry(0x8000000000000008ull, kHostNumber, RecordFor(kHostNumber));
+    over.filled = 5;
+    const auto got = search({full, over}, &code);
+    CHECK(code == 0 && got.size() == 2);
+    CHECK(got[0].record.at("filled_public") == "2" && got[0].record.at("open_public") == "0" &&
+          got[0].record.at("filled_private") == "1" && got[0].record.at("open_private") == "0");
+    CHECK(got[1].record.at("filled_public") == "2" && got[1].record.at("open_public") == "0" &&
+          got[1].record.at("filled_private") == "1" && got[1].record.at("open_private") == "0");
   }
   {  // each other malformed shape alone: a store key (meet rules), a host that is not a player number, a host that is
      // not the entry's host_number; each dropped whole and counted
