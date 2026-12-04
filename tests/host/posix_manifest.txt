@@ -83,6 +83,7 @@ pad_menu | tests/host/pad_menu_host_test.cpp src/doa4_pad_menu.cpp | -D_GLIBCXX_
 pause_reset | tests/host/pause_reset_host_test.cpp |
 photo | tests/host/photo_host_test.cpp src/doa4_photo.cpp |
 photo_watch | tests/host/photo_watch_host_test.cpp src/doa4_photo_watch.cpp src/doa4_photo.cpp |
+quick_picker | tests/host/quick_picker_host_test.cpp src/doa4_quick_picker.cpp src/doa4_doa2u_select.cpp src/doa4_select_window.cpp src/doa4_suits_labels.cpp src/doa4_afs_overlay.cpp src/retail/rpo_costume_gate.cpp src/retail/rpo_catalog.cpp | -D_GLIBCXX_ASSERTIONS
 random_costume | tests/host/random_costume_host_test.cpp |
 rp_answers | tests/host/rp_answers_host_test.cpp src/retail/rp_answers.cpp | -D_GLIBCXX_ASSERTIONS
 rp_async | tests/host/rp_async_host_test.cpp src/retail/rp_async.cpp | -D_GLIBCXX_ASSERTIONS

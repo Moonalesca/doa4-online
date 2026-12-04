@@ -127,6 +127,7 @@
 #include <rex/thread.h>
 
 #include "doa4_doa2u_select.h"
+#include "doa4_quick_picker.h"
 #include "doa4_random_costume.h"
 #include "doa4_suits_bust.h"
 #include "doa4_suits_labels.h"
@@ -167,7 +168,12 @@ REX_EXTERN(__imp__sub_82524490);
 REX_EXTERN(__imp__sub_82524540);
 REX_EXTERN(__imp__sub_823E8AF8);
 REX_EXTERN(__imp__sub_82537458);
+REX_EXTERN(__imp__sub_82527210);
 REX_EXTERN(__imp__sub_82539538);
+REX_EXTERN(__imp__sub_825399A8);
+REX_EXTERN(__imp__sub_82539DF0);
+REX_EXTERN(__imp__sub_8253A160);
+REX_EXTERN(__imp__sub_8253A590);
 REX_EXTERN(__imp__sub_8253A8D8);
 REX_EXTERN(__imp__sub_8253E440);
 // doa4_doa2u_hooks.cpp: the DOA2U half of the costume lookup's one hook (sub_82526B78 below); it may set ctx.r5.
@@ -959,21 +965,311 @@ REX_HOOK_RAW(sub_82523638) {
   rex::memory::store_and_swap<uint32_t>(base + model_at, ctx.r3.u32);
 }
 
-// The room's other picker (DV7: not opened by this plan; its line says whether it runs in a room). sub_8253A8D8 returns
-// only when that picker ends, so the line comes first. sub_82539538 is its cursor step, the other reader of the switch.
+// In-room quick "Change Character" picker (Task 6; doa4_quick_picker.h/.cpp).
+// Runs strictly on the guest main thread inside sub_8253A8D8's modal loop, and acts only when FixedIf(gate::InRoom()).
+namespace {
+doa4::quick_picker::State g_qp_state{};
+
+float LoadGuestFloat(const uint8_t* base, uint32_t addr) { return std::bit_cast<float>(Be32Bytes(base, addr)); }
+
+void StoreGuestFloat(uint8_t* base, uint32_t addr, float v) {
+  rex::memory::store_and_swap<uint32_t>(base + addr, std::bit_cast<uint32_t>(v));
+}
+
+void PlayQuickPickerSound(PPCContext& ctx, uint8_t* base, uint32_t sound_id) {
+  const PPCContext saved = ctx;
+  const unsigned csr = _mm_getcsr();
+  ctx.r3.u64 = sound_id;
+  ctx.f1.f64 = double(LoadGuestFloat(base, doa4::doa2u_select::kSoundGain));
+  sub_82544640(ctx, base);
+  ctx = saved;
+  _mm_setcsr(csr);
+}
+
+// Draws a centered UTF-16BE label between the quick picker's left/right arrows using sub_823BB568 (exact draw struct
+// layout verified from sub_8253A028 at recomp.20.cpp:8655-8754).
+void DrawQuickPickerText(PPCContext& ctx, uint8_t* base, std::string_view text) {
+  namespace qp = doa4::quick_picker;
+  const PPCContext saved = ctx;
+  const unsigned csr = _mm_getcsr();
+  const uint32_t sp = (ctx.r1.u32 - 128u) & ~15u;
+  ctx.r1.u32 = sp;
+  const uint32_t draw = sp + 16u;
+  const uint32_t str = sp + 64u;
+  const size_t len = std::min<size_t>(text.size(), 31u);
+  for (size_t i = 0; i < len; ++i) {
+    rex::memory::store_and_swap<uint16_t>(base + str + uint32_t(i) * 2u, uint16_t(uint8_t(text[i])));
+  }
+  rex::memory::store_and_swap<uint16_t>(base + str + uint32_t(len) * 2u, 0u);
+
+  const float x_left = LoadGuestFloat(base, qp::kLeftArrowXAddr);
+  const float x_right = LoadGuestFloat(base, qp::kRightArrowXAddr);
+  const float x_center = (x_left + x_right) * 0.5f;
+  const float y_label = LoadGuestFloat(base, qp::kLabelYAddr);
+  const float scale = LoadGuestFloat(base, qp::kTextScaleAddr);
+
+  rex::memory::store_and_swap<uint16_t>(base + draw + 0u, 36u);
+  rex::memory::store_and_swap<uint16_t>(base + draw + 2u, 264u);
+  rex::memory::store_and_swap<uint32_t>(base + draw + 4u, str);
+  StoreGuestFloat(base, draw + 8u, x_center);
+  StoreGuestFloat(base, draw + 12u, y_label);
+  rex::memory::store_and_swap<uint32_t>(base + draw + 16u, 0xFFFFFFFFu);
+  base[draw + 20u] = 64u;    // 0x40: horizontally centered
+  base[draw + 21u] = 3u;     // layer 3 (matching sub_8253A028 and sub_8253A160)
+  base[draw + 22u] = 0x21u;  // font 0 / flags (matching sub_8253A028)
+  base[draw + 23u] = 0x30u;  // visible flags (matching sub_8253A028)
+  StoreGuestFloat(base, draw + 24u, 0.0f);
+  StoreGuestFloat(base, draw + 28u, scale);
+  StoreGuestFloat(base, draw + 32u, scale);
+
+  ctx.r3.u64 = draw;
+  ctx.r4.u64 = 0u;
+  sub_823BB568(ctx, base);
+  ctx = saved;
+  _mm_setcsr(csr);
+}
+}  // namespace
+
+// Quick picker grid init (sub_82527210, recomp.19.cpp:40384): copies 0x82F5EF30 into 0x83102100 (kSelectGrids) and
+// marks unlocked characters from the save. Inside a DOA ONLINE room, overwrite with WriteFixedGrid for full 23-char
+// unlock parity (Alpha-152 stays locked).
+REX_HOOK_RAW(sub_82527210) {
+  const Fixed fixed = FixedIf(gate::InRoom());
+  if (!fixed) {
+    __imp__sub_82527210(ctx, base);
+    return;
+  }
+  SyncSelectSwitch(base, true);
+  __imp__sub_82527210(ctx, base);
+  gate::WriteFixedGrid(std::span<uint8_t>(base + kSelectGrids, gate::kGridBytes), *fixed.select);
+}
+
+// In-room quick picker modal loop entry (sub_8253A8D8, recomp.20.cpp:9856): resets DOA2U/window state on entry & exit.
 REX_HOOK_RAW(sub_8253A8D8) {
-  if (FixedIf(gate::RetailOnly())) {
+  const Fixed fixed = FixedIf(gate::InRoom());
+  if (fixed) {
+    doa4::quick_picker::Reset(g_qp_state);
     static std::atomic<int> logs{0};
     if (logs.fetch_add(1, std::memory_order_relaxed) < 8) {
       REXLOG_INFO("[doa4][RPO] in-room picker ran thread={}", rex::thread::current_thread_system_id());
     }
   }
   __imp__sub_8253A8D8(ctx, base);
+  if (fixed) doa4::quick_picker::Reset(g_qp_state);
 }
 
+// In-room quick picker character grid step (sub_82539538, recomp.20.cpp:7019): syncs 24th-cell switch, resets DOA2U
+// state on character change or state transition, and replaces raw P+0x3FC2 costume count with CostumeCountFor on entry
+// to costume select (state 3).
 REX_HOOK_RAW(sub_82539538) {
-  SyncSelectSwitch(base, bool(FixedIf(gate::RetailOnly())));
+  namespace qp = doa4::quick_picker;
+  const Fixed fixed = FixedIf(gate::InRoom());
+  SyncSelectSwitch(base, bool(fixed));
+  if (!fixed) {
+    __imp__sub_82539538(ctx, base);
+    return;
+  }
+  const uint32_t picker = ctx.r3.u32;
+  const uint32_t prev_char = Be32Bytes(base, picker + qp::kCharOffset);
+  const uint32_t prev_saved_char = Be32Bytes(base, picker + qp::kPrevCharOffset);
+  const uint32_t prev_saved_cos = Be32Bytes(base, picker + qp::kPrevCostumeOffset);
   __imp__sub_82539538(ctx, base);
+  const uint32_t new_char = Be32Bytes(base, picker + qp::kCharOffset);
+  const uint32_t new_state = Be32Bytes(base, picker + qp::kStateOffset);
+  if (new_char != prev_char || new_state != 2u) {
+    qp::Reset(g_qp_state);
+  }
+  if (new_state == 3u && new_char < doa4::rpo::catalog::kCharCount) {
+    const auto local_cat = LocalCatalogCopy();
+    const uint32_t count =
+        qp::CostumeCountFor(uint8_t(new_char), *fixed.select, *fixed.max, local_cat ? &*local_cat : nullptr);
+    rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCountOffset, count);
+    uint32_t cos = Be32Bytes(base, picker + qp::kCostumeOffset);
+    // If re-picking the same character on a custom costume collided with the opponent and wrapped prematurely because
+    // raw save count was smaller than `count`, restore the proper bumped index.
+    if (prev_saved_char == new_char && prev_saved_cos > 0u && prev_saved_cos < count && cos == 0u) {
+      cos = (prev_saved_cos + 1u) % count;
+      rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, cos);
+    } else if (cos >= count) {
+      rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, 0u);
+    }
+  }
+}
+
+// In-room quick picker costume step (sub_825399A8, recomp.20.cpp:7655): drives DOA2U second list (R > 1) via
+// doa4::quick_picker::HandleCostumeInput / HandleOpenListInput while preserving sub_825399A8's inline UI draw calls.
+REX_HOOK_RAW(sub_825399A8) {
+  namespace qp = doa4::quick_picker;
+  namespace sel = doa4::doa2u_select;
+  const Fixed fixed = FixedIf(gate::InRoom());
+  if (!fixed) {
+    __imp__sub_825399A8(ctx, base);
+    return;
+  }
+  const uint32_t picker = ctx.r3.u32;
+  const uint32_t pad = Be32Bytes(base, picker + qp::kPadIndexOffset);
+  if (pad >= 4u) {
+    __imp__sub_825399A8(ctx, base);
+    return;
+  }
+  const uint32_t pad_rec = qp::kPadRecords + qp::kPadStride * pad;
+  const uint32_t held = Be32Bytes(base, pad_rec + qp::kPadHeldOffset);
+  const uint32_t pressed = Be32Bytes(base, pad_rec + qp::kPadPressedOffset);
+  const uint32_t dir_repeat = Be32Bytes(base, pad_rec + qp::kPadDirRepeatOffset);
+  const uint32_t character = Be32Bytes(base, picker + qp::kCharOffset);
+  const uint32_t costume = Be32Bytes(base, picker + qp::kCostumeOffset);
+  const doa4::GuestBytes guest{[base](uint32_t a) { return base[a]; }, {}};
+  const sel::Dims* cursor_dims =
+      character < doa4::rpo::catalog::kCharCount ? sel::DimsAt(guest, int(character), int(costume)) : nullptr;
+
+  auto run_draw_only = [&] {
+    rex::memory::store_and_swap<uint32_t>(base + pad_rec + qp::kPadPressedOffset, 0u);
+    rex::memory::store_and_swap<uint32_t>(base + pad_rec + qp::kPadDirRepeatOffset, 0u);
+    __imp__sub_825399A8(ctx, base);
+    rex::memory::store_and_swap<uint32_t>(base + pad_rec + qp::kPadPressedOffset, pressed);
+    rex::memory::store_and_swap<uint32_t>(base + pad_rec + qp::kPadDirRepeatOffset, dir_repeat);
+  };
+
+  const sel::SelectStep step = qp::HandleCostumeInput(
+      g_qp_state, int(character), int(costume), cursor_dims, pressed,
+      [&] { return qp::CostumeDirectionStep(held, dir_repeat) != 0; },
+      [&] { __imp__sub_825399A8(ctx, base); },
+      [&] { PlayQuickPickerSound(ctx, base, sel::kConfirmSound); });
+
+  if (step == sel::SelectStep::kOpened) {
+    run_draw_only();
+    return;
+  }
+  if (step == sel::SelectStep::kConsumed) {
+    const sel::Dims* open_dims =
+        character < doa4::rpo::catalog::kCharCount ? sel::DimsAt(guest, int(character), g_qp_state.doa2u.costume)
+                                                   : nullptr;
+    const int list_step = qp::ListDirectionStep(held, dir_repeat);
+    qp::HandleOpenListInput(
+        g_qp_state, list_step, pressed, open_dims,
+        [&](uint32_t sound_id) { PlayQuickPickerSound(ctx, base, sound_id); },
+        [] {},
+        [&](int folded_variant) {
+          rex::memory::store_and_swap<uint32_t>(base + picker + qp::kVariantOffset, uint32_t(folded_variant));
+          rex::memory::store_and_swap<uint32_t>(base + picker + qp::kPrevCostumeOffset, costume);
+          rex::memory::store_and_swap<uint32_t>(base + picker + qp::kStateOffset, 4u);
+        });
+    run_draw_only();
+    return;
+  }
+}
+
+// In-room quick picker commit (sub_82539DF0, recomp.20.cpp:8263): resolves DOA2U underwear/folded variant into r31+20
+// before sub_82539DF0 calls sub_82526B78 -> sub_82437F48 (Mode 3 room-roster pipeline).
+REX_HOOK_RAW(sub_82539DF0) {
+  namespace qp = doa4::quick_picker;
+  namespace sel = doa4::doa2u_select;
+  const Fixed fixed = FixedIf(gate::InRoom());
+  if (!fixed) {
+    __imp__sub_82539DF0(ctx, base);
+    return;
+  }
+  const uint32_t picker = ctx.r3.u32;
+  const uint32_t character = Be32Bytes(base, picker + qp::kCharOffset);
+  const uint32_t costume = Be32Bytes(base, picker + qp::kCostumeOffset);
+  const int game_variant = int(Be32Bytes(base, picker + qp::kVariantOffset));
+  const bool is_random = base[picker + qp::kRandomFlagOffset] != 0;
+  const doa4::GuestBytes guest{[base](uint32_t a) { return base[a]; }, {}};
+  const sel::Dims* dims = (!is_random && character < doa4::rpo::catalog::kCharCount)
+                              ? sel::DimsAt(guest, int(character), int(costume))
+                              : nullptr;
+  const int resolved = qp::ResolveCommitVariant(g_qp_state, game_variant, dims, g_qp_state.from_open_list);
+  if (resolved != game_variant) {
+    rex::memory::store_and_swap<uint32_t>(base + picker + qp::kVariantOffset, uint32_t(resolved));
+  }
+  __imp__sub_82539DF0(ctx, base);
+}
+
+// In-room quick picker RANDOM roll (sub_8253A590, recomp.20.cpp:9387): picks uniformly from all 23 open retail
+// characters and rolls uniformly across 0..CostumeCountFor(c)-1 (including local custom costumes) using HostDraw31.
+REX_HOOK_RAW(sub_8253A590) {
+  namespace qp = doa4::quick_picker;
+  const Fixed fixed = FixedIf(gate::InRoom());
+  if (!fixed) {
+    __imp__sub_8253A590(ctx, base);
+    return;
+  }
+  const uint32_t picker = ctx.r3.u32;
+  const auto local_cat = LocalCatalogCopy();
+  const gate::FixedPick pick =
+      qp::RollRandomPick(*fixed.select, *fixed.max, local_cat ? &*local_cat : nullptr, gate::HostDraw31);
+  const uint32_t count =
+      qp::CostumeCountFor(pick.character, *fixed.select, *fixed.max, local_cat ? &*local_cat : nullptr);
+  uint32_t cell = 0;
+  {
+    const PPCContext saved = ctx;
+    const unsigned csr = _mm_getcsr();
+    ctx.r3.u64 = pick.character;
+    sub_825273C8(ctx, base);
+    cell = ctx.r3.u32;
+    ctx = saved;
+    _mm_setcsr(csr);
+  }
+  rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCellOffset, cell);
+  rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCharOffset, uint32_t(pick.character));
+  rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCountOffset, count);
+  uint32_t costume = pick.costume;
+  rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, costume);
+  {
+    const PPCContext saved = ctx;
+    const unsigned csr = _mm_getcsr();
+    ctx.r3.u64 = picker;
+    ctx.r4.u64 = picker;
+    ctx.r5.u64 = picker + qp::kCostumeOffset;
+    ctx.r6.u64 = 0;
+    sub_8253A6C0(ctx, base);
+    const bool dup = (ctx.r3.u32 & 0xFFu) != 0;
+    ctx = saved;
+    _mm_setcsr(csr);
+    if (dup && count > 1u) {
+      costume = (costume + 1u) % count;
+      rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, costume);
+    }
+  }
+  rex::memory::store_and_swap<uint32_t>(base + picker + qp::kVariantOffset, 0u);
+  base[picker + qp::kRandomFlagOffset] = 1u;
+}
+
+// In-room quick picker costume label drawer (sub_8253A160, recomp.20.cpp:8765): renders centered UTF-16 text via
+// sub_823BB568 between the left/right arrows for costumes >= 10 (COS. 11..255) and while a DOA2U second list is open
+// (STYLE k/R). Costumes 0..9 when closed use the game's native sheet-13 sprites untouched.
+REX_HOOK_RAW(sub_8253A160) {
+  namespace qp = doa4::quick_picker;
+  namespace sel = doa4::doa2u_select;
+  const Fixed fixed = FixedIf(gate::InRoom());
+  if (!fixed) {
+    __imp__sub_8253A160(ctx, base);
+    return;
+  }
+  const uint32_t picker = ctx.r3.u32;
+  if (Be32Bytes(base, picker + qp::kStateOffset) != 3u) {
+    __imp__sub_8253A160(ctx, base);
+    return;
+  }
+  const uint32_t character = Be32Bytes(base, picker + qp::kCharOffset);
+  const uint32_t costume = Be32Bytes(base, picker + qp::kCostumeOffset);
+  const doa4::GuestBytes guest{[base](uint32_t a) { return base[a]; }, {}};
+  const sel::Dims* open_dims = (g_qp_state.doa2u.open && character < doa4::rpo::catalog::kCharCount)
+                                   ? sel::DimsAt(guest, int(character), g_qp_state.doa2u.costume)
+                                   : nullptr;
+  if (!qp::NeedsCustomLabel(costume, g_qp_state, open_dims)) {
+    __imp__sub_8253A160(ctx, base);
+    return;
+  }
+  if (costume < qp::kNativeSpriteLimit) {
+    // Suppress the native COS. 1..10 sprite while keeping the left/right arrows.
+    rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, qp::kNativeSpriteLimit);
+  }
+  __imp__sub_8253A160(ctx, base);
+  if (costume < qp::kNativeSpriteLimit) {
+    rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, costume);
+  }
+  DrawQuickPickerText(ctx, base, qp::LabelText(costume, g_qp_state, open_dims));
 }
 
 // The commit's line (doa4_doa2u_hooks.cpp, the hook on sub_82525848, first thing on every path): what every slot holds
