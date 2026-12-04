@@ -61,16 +61,18 @@ Measured against the previous local 0.3.9 build on the test PC (Ryzen 7 9800X3D,
   *(In DOA ONLINE rooms, the room host's Auto/Manual setting decides when they fight; when spectating, fighters who all
   choose a lower Manual delay use the highest of their picks. If a match ever feels like slow motion, raise Manual delay
   by 1 frame.)*
-- **GPU:** **18.7% less total GPU time per frame** overall (3.69 ms -> 3.00 ms; **-14.9%** during fights: 4.08 ms ->
-  3.47 ms) and **64.5% faster frame resolve** (1.11 ms -> 0.40 ms) by only reading back frames from the GPU when taking
-  a photo instead of on every frame.
-- **CPU:** **9.8% lower main-thread CPU usage**, **4.7% lower background worker CPU usage**, and **9.9% less
-  graphics-thread CPU time** per frame (4.28 ms -> 3.85 ms) from faster math, lighter thread waiting, and reduced
-  per-frame overlay/menu overhead.
+- **GPU:** **20.8% less total GPU time per frame** overall (3.68 ms -> 2.92 ms), **66.1% faster EDRAM frame resolve**
+  (1.11 ms -> 0.38 ms) by only reading back frames from the GPU when taking a photo instead of every frame, and
+  **14.7% fewer D3D12 command submissions** per 600 frames (2,098 -> 1,790).
+- **CPU & Graphics Thread:** **18.4% less graphics-thread CPU time** per frame (4.28 ms -> 3.49 ms), **12.7% lower
+  main-thread CPU cycles**, **9.3% lower background worker CPU cycles**, and **27.3% lower p99 stage-wait latency**
+  (2.75 ms -> 2.00 ms) from caching SDK readback settings, scoping strict floating-point flags to guest/audio code,
+  trimming the GPU worker idle spin-wait, faster host math, and reduced per-frame overlay/menu overhead (6,995 / 6,995
+  frames bit-identical across all 13 determinism regions).
 - **Online Server & Logs:** Online relay packet forwarding is **2.3x faster** (**-56.9%** CPU time, zero memory
   allocations per packet), connection auth is **1.6x-1.8x faster**, and room lookups under load are **1.9x faster**
-  (verified live across 27,409 relayed packets with 0 errors). Client online log files are also **94.3% smaller**
-  (13,649 harmless background warnings eliminated).
+  (verified live across 37,994 relayed UDP packets with 0 errors and 12/12 Go race-detector packages passing). Client
+  online log files are also **94.3% smaller** (13,649 harmless background warnings eliminated).
 
 ### Fixed
 - **Crash message when closing the game window (issue #22).** Closing the window no longer triggers a spurious crash /
