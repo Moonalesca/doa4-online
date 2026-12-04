@@ -15,11 +15,12 @@
 #include <thread>
 #include <vector>
 
+#include <rex/kernel/object/object_pin.h>
+#include <rex/kernel/object/object_table.h>
+#include <rex/kernel/title_runtime.h>
 #include <rex/ppc/context.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/xobject.h>
 
-#include "generated/default/dead_or_alive_4_init.h"
+#include "generated/default/dead_or_alive_4_funcs.h"
 
 #include "np_det_internal.h"
 #include "np_digest.h"
@@ -27,7 +28,9 @@
 #include "np_vsm_pure.h"
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -422,22 +425,22 @@ void PreFrame(uint32_t frame, uint8_t* base) {
   }
   // (3) the section objects (design 2.4): every worker is parked (2.4) and the engine lock is not held across the SDK call, which takes
   // its own global lock. The first call tries all four in kSections' order, later calls the refused ones; a line each time a state changes.
-  auto* ks = rex::system::kernel_state();
+  auto* title = rex::kernel::GetProcessRuntime();
   for (int i = 0; i < lanes::kSectionCount; ++i) {
     if (g_cs_tried[i] && (g_cs[i] == lanes::SectionState::kMade || g_cs[i] == lanes::SectionState::kAlready)) continue;
     const uint32_t a = lanes::kSections[i];
     uint8_t* p = base + a;
     int32_t lock = 0;
-    std::memcpy(&lock, p + 0x10, sizeof lock);  // host order, as the SDK's X_RTL_CRITICAL_SECTION keeps it
+    std::memcpy(&lock, p + 0x10, sizeof lock);  // big-endian at v0.13.0 (v0.8 kept host order); DecideCs reads -1 and the sign
     const lanes::CsDecision d = lanes::DecideCs(p[0], lock, Be32(p, 8), Be32(p, 12));
     std::string why = d.why;
     const char* after = nullptr;
     std::string after_text;
     if (d.action == lanes::CsAction::kMake) {
-      // the contended enter's own call (xeKeWaitForSingleObject): the host address of the guest header, the type taken from it (-1);
-      // the reference is dropped at once, the object table keeps the object (wd:np_rb0_cseager.cpp:61-63)
-      const bool got = ks != nullptr && static_cast<bool>(rex::system::XObject::GetNativeObject(ks, p));
-      after = ks == nullptr ? "no kernel state" : lanes::CsAfterMake(got, Be32(p, 8), Be32(p, 12));
+      // the contended enter's own call (xeKeWaitForSingleObject): the guest address of the header, the type taken from it (-1);
+      // the pin is dropped at once, the object table keeps the object (wd:np_rb0_cseager.cpp:61-63).
+      const bool got = title != nullptr && static_cast<bool>(title->GetObjectTable().ResolveObject(a, -1));
+      after = title == nullptr ? "no kernel state" : lanes::CsAfterMake(got, Be32(p, 8), Be32(p, 12));
       if (after != nullptr) {
         after_text = std::string(after) + " (+8 and +12 now " + Hex8(Be32(p, 8)) + " " + Hex8(Be32(p, 12)) + ")";
         why = after_text;

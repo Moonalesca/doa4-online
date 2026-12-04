@@ -51,11 +51,11 @@
 #include <thread>
 #include <vector>
 
-#include <rex/cvar.h>
-#include <rex/hook.h>
-#include <rex/logging.h>
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
+#include <rex/ppc/hook.h>
+
+#include "../doa4_sdk.h"
 
 #include "../net/np_rules.h"  // RoomAutoDelay (the delay rule's A)
 #include "rp_hash.h"
@@ -65,11 +65,9 @@
 #include "rpo_live.h"
 #include "rpo_match.h"  // kNmIds, kNmMaxIds: the netmatch ids
 
-extern "C" {
 REX_EXTERN(__imp__sub_82430730);  // the ready message's send (recomp.11.cpp:20899), r3 = its object
 REX_EXTERN(__imp__sub_824302F8);  // the lead's max (r4 == 0) / the joiner's start handler (r4 != 0) (recomp.11.cpp:20307)
 REX_EXTERN(__imp__sub_824308A0);  // the ready message's receive (recomp.11.cpp:21102)
-}
 
 namespace {
 namespace delay = doa4::rpo::delay;

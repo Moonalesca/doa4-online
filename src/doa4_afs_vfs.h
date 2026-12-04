@@ -10,16 +10,17 @@
 #include <memory>
 #include <string>
 
-#include <rex/filesystem/vfs.h>
+#include <rex/filesystem/file_system.h>
 
 #include "doa4_afs_overlay.h"
 
 namespace doa4::afs {
 
-// Installs every overlay on both devices, or nothing: all entries are found and checked (the
-// original's size equals the overlay's original size) before any is replaced. Returns "" or why
-// nothing was installed. `labels`: per archive, the replaced entries' names for the log.
-std::string InstallOverlays(rex::filesystem::VirtualFileSystem& vfs,
+// Installs every overlay on every mounted game device (\Device\Harddisk0\Partition1, and
+// \Device\Cdrom0 if mounted), or nothing: all entries are found and checked (the original's size
+// equals the overlay's original size) before any is replaced. Returns "" or why nothing was
+// installed. `labels`: per archive, the replaced entries' names for the log.
+std::string InstallOverlays(rex::filesystem::IFileSystem& vfs,
                             const std::map<std::string, std::shared_ptr<const Overlay>>& overlays,
                             const std::map<std::string, std::map<uint32_t, std::string>>& labels);
 

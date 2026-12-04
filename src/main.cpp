@@ -4,4 +4,15 @@
 
 #include "dead_or_alive_4_app.h"
 
-REX_DEFINE_APP(dead_or_alive_4, DeadOrAlive4App::Create)
+static int DeadOrAlive4Main(DeadOrAlive4App& app, const rex::CLIArgList& args) {
+  if (app.Init(args)) {
+    while (app.NeedsSetup() && app.RunFrame()) {
+    }
+    if (!rex::app::IsShutdownRequested() && app.LaunchTitle()) {
+      app.Run();
+    }
+  }
+  return app.Shutdown();
+}
+
+REX_TITLE_APP_MAIN(DeadOrAlive4App, DeadOrAlive4Main)

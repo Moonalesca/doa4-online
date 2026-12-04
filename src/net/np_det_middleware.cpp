@@ -36,12 +36,13 @@
 #include <utility>
 #include <vector>
 
-#include <rex/hook.h>
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 #include <rex/memory.h>
+#include <rex/netplay/lockstep.h>
 #include <rex/ppc/context.h>
+#include <rex/ppc/hook.h>
 
-#include "generated/default/dead_or_alive_4_init.h"
+#include "generated/default/dead_or_alive_4_funcs.h"
 
 #include "../doa4_intro_skip.h"
 #include "np_det_internal.h"
@@ -70,12 +71,6 @@ REX_EXTERN(__imp__sub_8296DFE8);
 REX_EXTERN(__imp__sub_824F1360);
 REX_EXTERN(__imp__sub_824F0C60);
 REX_EXTERN(__imp__sub_8275AAA8);
-// SDK netplay exports (sdk-np0 src/audio/audio_system.cpp, src/system/xnotifylistener.cpp).
-REX_DLL_IMPORT void rex_audio_lockstep(int on);
-REX_DLL_IMPORT int rex_audio_advance(uint32_t n, int timeout_ms);
-REX_DLL_IMPORT uint32_t rex_audio_registrations();
-REX_DLL_IMPORT void rex_notify_frame();
-REX_DLL_IMPORT uint32_t rex_notify_delivered();
 }
 
 namespace doa4::np::det {

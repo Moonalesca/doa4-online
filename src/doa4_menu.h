@@ -22,9 +22,11 @@
 #include <string>
 #include <string_view>
 
-#include <rex/input/input.h>
-#include <rex/ui/imgui_dialog.h>
-#include <rex/ui/window_listener.h>
+#include <rex/hid/pad.h>
+#include <rex/netplay/hid_control.h>
+#include <rex/ui/ui_event.h>
+#include <rex/ui/ui_system.h>
+#include <rex/utility.h>
 
 #include "doa4_display.h"
 #include "doa4_doa2u_import_flow.h"
@@ -35,17 +37,11 @@
 #include "doa4_online_view.h"
 #include "doa4_pad_menu.h"
 #include "doa4_photo_service.h"
+#include "doa4_sdk.h"
 #include "doa4_suits_import_flow.h"
 #include "doa4_suits_bust.h"
 #include "doa4_tweaks.h"
 
-namespace rex::input {
-class InputSystem;
-}
-namespace rex::ui {
-class ImGuiDrawer;
-class Window;
-}  // namespace rex::ui
 struct ImFontAtlas;
 typedef unsigned int ImGuiID;  // imgui.h's own typedef, repeated (identical): this header only declares ImGui's types
 
@@ -66,7 +62,6 @@ inline constexpr bool kExclusiveFullscreenSupported = false;
 #endif
 
 struct MenuHost {
-  rex::ui::Window* window = nullptr;
   void* dialog_owner = nullptr;  // the owner of the dialogs the menu opens: the HWND, or the SDL_Window outside Windows
   std::filesystem::path config_path;  // <exe dir>/dead_or_alive_4.toml
   int running_scale = 1;              // resolution_scale the game started with
@@ -78,8 +73,10 @@ struct MenuHost {
   // app like saved_scale; changed only after a successful save).
   std::string running_speakers = "auto";
   std::string* saved_speakers = nullptr;
-  // The runtime's input system, or null (before the runtime exists).
-  std::function<rex::input::InputSystem*()> input;
+  // Optional HID title control override; when unset, MenuDialog queries REX_INTERFACE(rex::netplay::IHidTitleControl).
+  std::function<rex::netplay::IHidTitleControl*()> hid;
+  // Optional close/quit request callback; when unset, MenuDialog calls rex::app::RequestShutdown(0).
+  std::function<void()> request_close;
   // Called by SetAndSave after it wrote `key = value_literal` to config_path (Task 2b): the app keeps the player's own
   // controller saves so a netplay session's config restore (CheckConfigUnchanged) puts them back. May be empty.
   std::function<void(std::string_view key, std::string_view value_literal)> note_saved;
@@ -173,14 +170,12 @@ struct MenuHost {
   std::optional<int> opened_by_pad;
 };
 
-class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListener {
+class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListener {
  public:
-  // Input listener z-order: above the ImGui drawer (64), so a key or click
-  // that answers "press a key" never reaches ImGui, the binds or the game.
-  static constexpr size_t kInputZOrder = 65;
-
-  MenuDialog(rex::ui::ImGuiDrawer* drawer, MenuHost host);
+  MenuDialog(rex::ui::IUISystem* ui, MenuHost host);
   ~MenuDialog() override;
+
+  bool WantsExclusiveInput() const override { return true; }
 
   // Logs the Online tab's state and the session locks if they changed (the same call OnDraw makes every frame). The
   // app calls it from a timer when DOA4_MENU_OPEN=1: a minimized window never paints, so OnDraw alone would not log.
@@ -202,8 +197,8 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
 
  protected:
   void OnDraw(ImGuiIO& io) override;
-  void OnKeyDown(rex::ui::KeyEvent& e) override;
-  void OnMouseDown(rex::ui::MouseEvent& e) override;
+  void OnUIEvent(const rex::ui::UIEvent& event) override;
+  void OnInputEvent(rex::InputEvent& event) override;
 
  private:
   // kKey: a Keyboard row listens; kHotkey: a Hotkeys row (listen_row_ is its hotkeys::kHotkeys index).
@@ -273,9 +268,10 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   // Saves both keys in one write (SaveTomlKeys); only on success calls SetBustSetting. A failed save goes to status_
   // and sets nothing.
   void SaveBustSetting(suits::bust::AgeSetting s);
-  void StartPadListen(size_t row, const rex::input::X_INPUT_GAMEPAD* pad);
-  void PollPadListen(const rex::input::X_INPUT_GAMEPAD& pad);
+  void StartPadListen(size_t row, const rex::hid::PadState* pad);
+  void PollPadListen(const rex::hid::PadState& pad);
   void AssignPad(size_t target, size_t source);
+  rex::netplay::IHidTitleControl* HidControl() const;
   // Applies an outcome of hotkeys::Assign / ResetHotkeys / ResetKeyboard (the Keyboard and Hotkeys rows' one route): a
   // refusal goes to status_; else each change through SetAndSave in the order given, then a non-empty
   // hotkeys::ResetNote goes to status_ (a failed save's text instead, when one failed).
@@ -309,6 +305,7 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   void ApplyPendingFocus(pad_menu::Spot spot);
 
   MenuHost host_;
+  rex::ScopeGuard event_listener_guard_;
   // Hotkeys Task 8 (pad driving; UI thread). The menu's tabs: Game, Controls, Photo, Extras, Online.
   static constexpr int kTabCount = 5;
   std::optional<int> drive_slot_;                  // the pad that drives this opening (A2), once known

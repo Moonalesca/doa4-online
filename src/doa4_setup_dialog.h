@@ -24,9 +24,8 @@
 #include <string>
 #include <thread>
 
-#include <rex/ui/imgui_dialog.h>
-
 #include "doa4_doa2u_import_flow.h"
+#include "doa4_sdk.h"
 #include "doa4_setup_flow.h"
 #include "doa4_suits_import_flow.h"
 
@@ -68,13 +67,15 @@ struct SetupHost {
   std::function<void(const std::string& line)> log;
 };
 
-class SetupDialog : public rex::ui::ImGuiDialog {
+class SetupDialog : public doa4::ui::ImGuiDialog {
  public:
-  SetupDialog(rex::ui::ImGuiDrawer* drawer, SetupHost host);
+  SetupDialog(rex::ui::IUISystem* ui, SetupHost host);
   // The scripted steps and logs that do not need a painted frame (OnDraw calls it every frame; the app's test timer calls it
   // while DOA4_SETUP_TEST is set, since a minimized window never paints). UI thread; safe to call twice in a frame.
   void TestTick();
-  ~SetupDialog();  // cancels a running copy and joins the worker (held as SetupDialog)
+  ~SetupDialog() override;  // cancels a running copy and joins the worker (held as SetupDialog)
+
+  bool WantsExclusiveInput() const override { return true; }
 
  protected:
   void OnDraw(ImGuiIO& io) override;

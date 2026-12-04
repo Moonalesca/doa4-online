@@ -118,21 +118,20 @@
 #include <utility>
 #include <vector>
 
-#include <rex/system/xthread.h>
-#include <rex/cvar.h>
-#include <rex/hook.h>
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 #include <rex/memory.h>
+#include <rex/platform/thread.h>
 #include <rex/ppc/context.h>
-#include <rex/thread.h>
+#include <rex/ppc/hook.h>
 
 #include "doa4_random_costume.h"
+#include "doa4_sdk.h"
 #include "doa4_suits_bust.h"
 #include "doa4_suits_labels.h"
 #include "doa4_unlocks.h"
+#include "generated/default/dead_or_alive_4_funcs.h"
 #include "net/np_session.h"
 #include "retail/rpo_costume_gate.h"
-#include "generated/default/dead_or_alive_4_init.h"
 
 REXCVAR_DECLARE(int32_t, doa4_bust_age);
 REXCVAR_DECLARE(bool, doa4_bust_age_on);
@@ -276,7 +275,7 @@ void RaiseRow(uint8_t* base, uint32_t row, const char* writer, uint32_t player) 
   const std::vector<doa4::costumes::Raised> raised = doa4::costumes::RaiseCountRow(guest, row, g_suit_counts);
   if (g_count_trace && g_count_logs.fetch_add(1, std::memory_order_relaxed) < 60) {
     REXLOG_INFO("[doa4][SUITS] count copy: {} wrote player {} row {:#x} on thread {}; {} girl(s) raised", writer, player,
-                row, rex::thread::current_thread_system_id(), raised.size());
+                row, rex::platform::GetCallerSystemThreadID(), raised.size());
   }
   static std::mutex seen_mutex;
   static std::set<uint32_t> seen;  // (character, save, shows): one line per distinct raise, not one per frame
@@ -288,10 +287,10 @@ void RaiseRow(uint8_t* base, uint32_t row, const char* writer, uint32_t player) 
     const char* name = GirlName(r.character);
     if (name) {
       REXLOG_INFO("[doa4][SUITS] suits: {} shows {} of {} (save {}) [{}, player {}, thread {}]", name, r.shows, r.of,
-                  r.save, writer, player, rex::thread::current_thread_system_id());
+                  r.save, writer, player, rex::platform::GetCallerSystemThreadID());
     } else {
       REXLOG_INFO("[doa4][SUITS] suits: charId {:#x} shows {} of {} (save {}) [{}, player {}, thread {}]", r.character,
-                  r.shows, r.of, r.save, writer, player, rex::thread::current_thread_system_id());
+                  r.shows, r.of, r.save, writer, player, rex::platform::GetCallerSystemThreadID());
     }
   }
 }
@@ -319,7 +318,7 @@ void WriteCountRow(uint8_t* base, uint32_t row, const char* writer, uint32_t pla
   uint32_t lowered = 0;
   for (uint32_t c = 0; c < doa4::costumes::kCountCopyRow; ++c) lowered += base[row + c] != before[c] ? 1 : 0;
   REXLOG_INFO("[doa4][RPO] count copy: retail only: {} wrote player {} row {:#x}; {} entries lowered to the retail maximum (thread {})",
-              writer, player, row, lowered, rex::thread::current_thread_system_id());
+              writer, player, row, lowered, rex::platform::GetCallerSystemThreadID());
 }
 
 // ---- the fixed set of a DOA ONLINE room (unlock parity plan Task 2; the header comment above)
@@ -413,7 +412,7 @@ void LogParity(uint8_t* base, const char* function, const char* route, const Roo
               "sw={} thread={}",
               function, route, room.word, room.slot, room.mode, before, AllSlotsDigest(base), Cell16State(base),
               uint32_t(base[GridOf(0) + 22 * uint32_t(gate::kCellBytes)]),
-              uint32_t(base[doa4::suits::kSelectSwitch]), rex::thread::current_thread_system_id());
+              uint32_t(base[doa4::suits::kSelectSwitch]), rex::platform::GetCallerSystemThreadID());
 }
 
 // A room whose online word is 0: the game's own tests then read this save inline (F11's Biolab branch). Once a function.
@@ -421,7 +420,7 @@ void WarnWordZero(std::atomic<bool>& warned, const char* function) {
   if (warned.exchange(true)) return;
   REXLOG_WARN("[doa4][RPO] select parity: {} in a DOA ONLINE room with the online word 0: it reads this save's stage "
               "unlocks thread={}",
-              function, rex::thread::current_thread_system_id());
+              function, rex::platform::GetCallerSystemThreadID());
 }
 
 std::function<bool(uint8_t)> g_switch_writer_storage;  // written before guest code, called after
@@ -500,14 +499,14 @@ void TraceRewrite() {
 void TraceFlush(int which, uint32_t id) {
   const uint32_t first = (doa4::labels::kSheet << 16) | doa4::labels::kFirstNewLabel;
   if (id < first || id >= first + doa4::labels::kNewLabels) return;
-  const uint32_t me = rex::thread::current_thread_system_id();
+  const uint32_t me = rex::platform::GetCallerSystemThreadID();
   std::lock_guard<std::mutex> lock(g_trace.mutex);
   ++g_trace.flush[which];
   if (g_trace.flush_threads.size() < 8) g_trace.flush_threads.insert(me);
 }
 
 void TraceListEnd() {
-  const uint32_t me = rex::thread::current_thread_system_id();
+  const uint32_t me = rex::platform::GetCallerSystemThreadID();
   std::lock_guard<std::mutex> lock(g_trace.mutex);
   if (g_trace.list_threads.size() < 8) g_trace.list_threads.insert(me);
   if (++g_trace.lists != kTraceReportAfter) return;
@@ -608,7 +607,7 @@ REX_HOOK_RAW(sub_82525E80) {
     if (!warned.exchange(true)) {
       REXLOG_WARN("[doa4][RPO] select parity: sub_82525E80 filled a grid of {} cells, not 24, in a DOA ONLINE room; left "
                   "alone thread={}",
-                  cells, rex::thread::current_thread_system_id());
+                  cells, rex::platform::GetCallerSystemThreadID());
     }
   }
   if (line) LogParity(base, "sub_82525E80", "local", ReadRoom(ctx, base), before);
@@ -661,7 +660,7 @@ REX_HOOK_RAW(sub_82521478) {
     uint32_t tag = 0;
     for (uint32_t k = 0; k < kTagStages; ++k) tag += base[kTagAllowed + kTagStride * k] == 1 ? 1 : 0;
     REXLOG_INFO("[doa4][RPO] ulp probe: sw={} tag={} c16={} thread={}", uint32_t(base[doa4::suits::kSelectSwitch]), tag,
-                Cell16State(base), rex::thread::current_thread_system_id());
+                Cell16State(base), rex::platform::GetCallerSystemThreadID());
   }
 }
 
@@ -681,7 +680,7 @@ REX_HOOK_RAW(sub_82523A38) {
   gate::WriteFixedSnapshot(snapshot, *fixed.select, *fixed.max);
   if (line) {
     REXLOG_INFO("[doa4][RPO] select parity: snapshot own={:016x} fixed={:016x} thread={}", own,
-                gate::ParityDigest(unlocks), rex::thread::current_thread_system_id());
+                gate::ParityDigest(unlocks), rex::platform::GetCallerSystemThreadID());
   }
 }
 
@@ -721,7 +720,7 @@ REX_HOOK_RAW(sub_82537458) {
   static std::atomic<int> logs{0};
   if (logs.fetch_add(1, std::memory_order_relaxed) < 8) {
     REXLOG_INFO("[doa4][RPO] stage list: all stages in Tag ({} were closed) thread={}", std::popcount(opened),
-                rex::thread::current_thread_system_id());
+                rex::platform::GetCallerSystemThreadID());
   }
 }
 
@@ -777,7 +776,7 @@ REX_HOOK_RAW(sub_8253A8D8) {
   if (FixedIf(gate::RetailOnly())) {
     static std::atomic<int> logs{0};
     if (logs.fetch_add(1, std::memory_order_relaxed) < 8) {
-      REXLOG_INFO("[doa4][RPO] in-room picker ran thread={}", rex::thread::current_thread_system_id());
+      REXLOG_INFO("[doa4][RPO] in-room picker ran thread={}", rex::platform::GetCallerSystemThreadID());
     }
   }
   __imp__sub_8253A8D8(ctx, base);
@@ -795,7 +794,7 @@ extern "C" void doa4_rpo_commit_line(uint8_t* base, int player) {
   static std::atomic<int> lines{0};
   if (!TakeParityLine(lines)) return;
   REXLOG_INFO("[doa4][RPO] select parity: commit slot={} digest={:016x} thread={}", player, AllSlotsDigest(base),
-              rex::thread::current_thread_system_id());
+              rex::platform::GetCallerSystemThreadID());
 }
 
 // The Tatami stage's rule (r3 returned, no argument): see the header comment. The original is a pure function of the
@@ -821,7 +820,7 @@ REX_HOOK_RAW(sub_82537350) {
     static std::atomic<int> logs{0};
     if (logs.fetch_add(1, std::memory_order_relaxed) < 40) {
       REXLOG_INFO("[doa4][SUITS] tatami rule: the game says {}, ours says {} (profile {:#x}, thread {})", ctx.r3.u32, mine,
-                  profile, rex::thread::current_thread_system_id());
+                  profile, rex::platform::GetCallerSystemThreadID());
     }
     ctx.r4.u64 = r4; ctx.r5.u64 = r5; ctx.r6.u64 = r6; ctx.r7.u64 = r7; ctx.r8.u64 = r8; ctx.r9.u64 = r9;
     ctx.r10.u64 = r10; ctx.r11.u64 = r11; (void)r3;
@@ -844,7 +843,7 @@ REX_HOOK_RAW(sub_82408398) {
     static std::atomic<int> logs{0};
     if (logs.fetch_add(1, std::memory_order_relaxed) < 40) {
       REXLOG_INFO("[doa4][SUITS] complete rule: charId {:#x} the game says {}, ours says {} (thread {}, lr {:#x})",
-                  character, ctx.r3.u32, mine, rex::thread::current_thread_system_id(), uint32_t(ctx.lr));
+                  character, ctx.r3.u32, mine, rex::platform::GetCallerSystemThreadID(), uint32_t(ctx.lr));
     }
   }
   ctx.r3.u64 = mine;
@@ -889,7 +888,7 @@ REX_HOOK_RAW(sub_825211D0) {
       REXLOG_INFO("[doa4][RANDOM] fair fighter: player row {} (loop player {}) deck card {} -> pickable index {} of {}, "
                   "card % pickable would be {} (DOA ONLINE: host roll, thread {})",
                   uint32_t(base[ctx.r29.u32 + 8]), ctx.r28.u32, card, index, pickable,
-                  pickable != 0 ? card % pickable : 0u, rex::thread::current_thread_system_id());
+                  pickable != 0 ? card % pickable : 0u, rex::platform::GetCallerSystemThreadID());
     return;
   }
   const bool host_draws = action == DealAction::kCostumeHostDraws;
@@ -1027,7 +1026,7 @@ REX_HOOK_RAW(sub_82526B78) {
   if (logs.fetch_add(1, std::memory_order_relaxed) < 32) {
     REXLOG_INFO("[doa4][RPO] costume lookup: retail only: charId {:#x} costume #{} variant {} gives model {}, a replaced "
                 "list entry; model {} instead (thread {})",
-                character, costume + 1, variant, model, use, rex::thread::current_thread_system_id());
+                character, costume + 1, variant, model, use, rex::platform::GetCallerSystemThreadID());
   }
 }
 
@@ -1092,8 +1091,7 @@ REX_HOOK_RAW(sub_823FE150) {
   if (tick.swapped) {
     // The measured invariant the swap rests on: nothing else runs beside this thread here.
     static std::atomic<bool> off_main{false};
-    const auto* thread = rex::system::XThread::IsInThread() ? rex::system::XThread::GetCurrentThread() : nullptr;
-    if ((!thread || !thread->main_thread()) && !off_main.exchange(true)) {
+    if (!doa4::sdk::IsMainGuestThread() && !off_main.exchange(true)) {
       REXLOG_WARN("[doa4][SUITS] load slot {}: the loader's tick ran off the main thread, so another thread can see its model swapped", slot);
     }
   }

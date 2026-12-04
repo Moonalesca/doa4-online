@@ -54,11 +54,11 @@
 #include <optional>
 #include <string>
 
-#include <rex/cvar.h>
-#include <rex/hook.h>
-#include <rex/logging.h>
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
+#include <rex/ppc/hook.h>
+
+#include "../doa4_sdk.h"
 
 #include "rp_hash.h"
 #include "rpo_carrier.h"
@@ -72,7 +72,6 @@
 REX_EXTERN(sub_829635B8);
 REX_EXTERN(sub_8242BD10);
 
-extern "C" {
 // The scheduler that runs the slots, the match step among them; one caller (dead_or_alive_4_recomp.17.cpp:71829).
 REX_EXTERN(__imp__sub_824F31E8);
 // The match step (recomp.11.cpp:18640-19145). The block is the global kNetmatch; the step computes it itself
@@ -82,7 +81,6 @@ REX_EXTERN(__imp__sub_8242F6E0);
 REX_EXTERN(__imp__sub_8242F270);
 REX_EXTERN(__imp__sub_8242F368);
 REX_EXTERN(__imp__sub_8242FA90);
-}
 
 REXCVAR_DECLARE(int32_t, rpo_match_repeats);
 REXCVAR_DECLARE(int32_t, rpo_match_scope);
@@ -207,9 +205,9 @@ int MwTake(PPCContext& ctx, uint8_t* base, uint64_t match_id) {
     uint32_t host;
     ~Restore() {
       ctx = saved;
-      ctx.fpscr.setcsr(host);
+      ctx.fpscr.SetCSR(host);
     }
-  } restore{ctx, ctx, ctx.fpscr.getcsr()};
+  } restore{ctx, ctx, ctx.fpscr.GetCSR()};
   const uint32_t sp = ctx.r1.u32 - 1376;
   MwStore32(base, sp, ctx.r1.u32);  // the back chain
   ctx.r1.u64 = sp;
@@ -336,9 +334,9 @@ REX_HOOK_RAW(sub_8242F6E0) {
           uint32_t host;
           ~Restore() {
             ctx = saved;
-            ctx.fpscr.setcsr(host);
+            ctx.fpscr.SetCSR(host);
           }
-        } restore{ctx, ctx, ctx.fpscr.getcsr()};
+        } restore{ctx, ctx, ctx.fpscr.GetCSR()};
         const uint32_t saved_tick = MwLoad32(base, kMwNetmatch + 64);
         const uint32_t saved_written = MwLoad32(base, kMwNetmatch + 60);
         const uint64_t pad_buttons = ctx.r4.u64;

@@ -32,15 +32,15 @@
 #include <cstring>
 #include <optional>
 
-#include <rex/hook.h>
 #include <rex/ppc/context.h>
+#include <rex/ppc/hook.h>
 
 #include "doa2u_bridge.h"
 #include "doa2u_runtime.h"
 #include "doa4_doa2u_copies.h"
 #include "doa4_doa2u_select.h"
 #include "doa4_doa2u_swap_lock.h"
-#include "generated/default/dead_or_alive_4_init.h"
+#include "generated/default/dead_or_alive_4_funcs.h"
 
 // doa4_suits_hooks.cpp (real online, unlock parity plan Task 2): the commit's parity line; outside a DOA ONLINE room it
 // does nothing.

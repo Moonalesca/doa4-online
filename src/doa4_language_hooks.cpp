@@ -23,12 +23,12 @@
 #include <optional>
 #include <string>
 
-#include <rex/cvar.h>
-#include <rex/hook.h>
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 #include <rex/ppc/context.h>
+#include <rex/ppc/hook.h>
 
-#include "generated/default/dead_or_alive_4_init.h"
+#include "doa4_sdk.h"
+#include "generated/default/dead_or_alive_4_funcs.h"
 
 #include "doa4_guest.h"
 #include "net/np_session.h"

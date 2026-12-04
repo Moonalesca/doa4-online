@@ -14,9 +14,9 @@
 #include <cstdint>
 #include <string_view>
 
-#include <rex/hook.h>
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 #include <rex/ppc/context.h>
+#include <rex/ppc/hook.h>
 
 #include "doa4_move_guard.h"
 #include "net/np_session.h"

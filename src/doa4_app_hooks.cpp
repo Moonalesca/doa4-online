@@ -13,28 +13,25 @@
 #include <cstdlib>
 #include <cstring>
 
-#include <rex/hook.h>
-#include <rex/logging.h>
+#include <rex/kernel/thread_state.h>
+#include <rex/logging/log_category.h>
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/thread_state.h>
-#include <rex/system/xmemory.h>
-#include <rex/system/xthread.h>
+#include <rex/ppc/hook.h>
 
 #include "doa4_intro_skip.h"
 #include "doa4_online_item_block.h"
+#include "doa4_sdk.h"
 #include "doa4_title_word.h"
 #include "doa4_update_notice.h"
-#include "generated/default/dead_or_alive_4_init.h"
+#include "generated/default/dead_or_alive_4_funcs.h"
 #include "net/np_session.h"
 
 
 namespace {
 
 uint32_t Tid() {
-  auto* ts = rex::runtime::ThreadState::Get();
-  return ts ? ts->thread_id() : 0;
+  return doa4::sdk::CurrentThreadId();
 }
 
 uint32_t LoadU32(uint8_t* base, uint32_t guest_addr) {
@@ -91,10 +88,9 @@ REX_HOOK_RAW(sub_823BB470) {
   doa4::np::NoteTitleMaskSprite(sprite, visible);
   // The first title logo draw of the run (doa4_intro_skip.h): the intro skip's latch, set once, never reset.
   if (doa4::intro_skip::NoteSpriteDraw(sprite)) {
-    auto* thread = rex::system::XThread::IsInThread() ? rex::system::XThread::GetCurrentThread() : nullptr;
     REXLOG_INFO("[doa4][INTRO] first title logo draw at swap {} frame {} (lr {:08X}, {} thread {:#x})",
                 doa4::intro_skip::Swaps(), doa4::intro_skip::Frames(), uint32_t(ctx.lr),
-                thread && thread->main_thread() ? "main" : "guest", Tid());
+                doa4::sdk::IsMainGuestThread() ? "main" : "guest", Tid());
   }
   // The start-up update notice (doa4_update_notice.h): every submission with its draw bit (byte 23 & 0x08; the original
   // returns at once without drawing when it is clear). PRESS START (0x30001) drawn = the title on screen; a sprite id the
@@ -265,7 +261,7 @@ REX_HOOK_RAW(sub_828980E0) {
 #include <sys/syscall.h>
 #include <unistd.h>
 
-#include <rex/thread/fiber.h>
+#include <rex/platform/thread.h>
 #endif
 
 #include <mutex>
@@ -282,6 +278,7 @@ struct GuestFiber {
   void* host_fiber = nullptr;  // host fiber handle (HostFiberCurrent etc.)
   uint32_t buf = 0;            // guest save-buffer address (= map key)
   uint8_t* base = nullptr;     // captured for GuestFiberProc
+  PPCContext* ctx = nullptr;   // host thread's guest context (shared by its fibers)
   bool is_initial = false;     // true if this represents the host thread's
                                // original stack (no GuestFiberProc — we just
                                // SwitchToFiber back to its handle on resume).
@@ -348,20 +345,20 @@ void* HostFiberConvertThread() {
 // A ucontext stack does not grow like a Win32 fiber's reserve, so it gets the
 // 1 MiB a Windows fiber can grow to (the exe's default stack reserve).
 constexpr size_t kHostFiberStack = 1024 * 1024;
-void* HostFiberCreate(GuestFiber* fs) { return rex::thread::Fiber::Create(kHostFiberStack, &GuestFiberProc, fs); }
-void HostFiberDelete(void* fiber) { static_cast<rex::thread::Fiber*>(fiber)->Destroy(); }
-void* HostFiberCurrent() { return rex::thread::Fiber::Current(); }
-void HostFiberSwitch(void* fiber) { rex::thread::Fiber::SwitchTo(static_cast<rex::thread::Fiber*>(fiber)); }
+void* HostFiberCreate(GuestFiber* fs) { return rex::platform::Fiber::Create(kHostFiberStack, &GuestFiberProc, fs); }
+void HostFiberDelete(void* fiber) { static_cast<rex::platform::Fiber*>(fiber)->Destroy(); }
+void* HostFiberCurrent() { return rex::platform::Fiber::GetCurrent(); }
+void HostFiberSwitch(void* fiber) { rex::platform::Fiber::SwitchTo(static_cast<rex::platform::Fiber*>(fiber)); }
 void* HostFiberConvertThread() {
-  // Normally set by XThread::Execute(); a thread it did not start is converted here.
-  if (void* fiber = rex::thread::Fiber::Current()) return fiber;
-  void* fiber = rex::thread::Fiber::ConvertCurrentThread();
+  // Normally set by KernelThread::Execute(); a thread it did not start is converted here.
+  if (void* fiber = rex::platform::Fiber::GetCurrent()) return fiber;
+  void* fiber = rex::platform::Fiber::ConvertCurrentThread();
   if (!fiber) REXLOG_ERROR("[doa4][Fiber] ConvertCurrentThread FAILED on tid={}", Tid());
   return fiber;
 }
 #endif
 
-GuestFiber* GetOrCreateFiber(uint32_t buf, uint8_t* base) {
+GuestFiber* GetOrCreateFiber(uint32_t buf, uint8_t* base, PPCContext* ctx) {
   // Fibers are never removed from g_fibers (RecreateHostFiber mutates host_fiber in place), so a small thread-local
   // direct-mapped cache avoids g_fiber_mu + unordered_map on >99.9% of cooperative swaps.
   struct FiberCacheEntry {
@@ -382,6 +379,7 @@ GuestFiber* GetOrCreateFiber(uint32_t buf, uint8_t* base) {
   auto p = std::make_unique<GuestFiber>();
   p->buf = buf;
   p->base = base;
+  p->ctx = ctx;
   p->host_fiber = HostFiberCreate(p.get());
   if (!p->host_fiber) {
     REXLOG_ERROR("[doa4][Fiber] CreateFiber FAILED for buf={:#x}", buf);
@@ -422,7 +420,7 @@ void RecreateHostFiber(GuestFiber* fs) {
   }
 }
 
-void EnsureInitialFiber(uint32_t out_buf, uint8_t* base) {
+void EnsureInitialFiber(uint32_t out_buf, uint8_t* base, PPCContext* ctx) {
   if (tls_initial_fiber) return;
   tls_initial_fiber = HostFiberConvertThread();
   if (!tls_initial_fiber) return;
@@ -434,6 +432,7 @@ void EnsureInitialFiber(uint32_t out_buf, uint8_t* base) {
       auto p = std::make_unique<GuestFiber>();
       p->buf = out_buf;
       p->base = base;
+      p->ctx = ctx;
       p->is_initial = true;
       p->host_fiber = tls_initial_fiber;
       g_fibers.emplace(out_buf, std::move(p));
@@ -453,9 +452,10 @@ void DoFiberSwap(PPCContext& ctx, uint8_t* base) {
 
   uint32_t kpcr = LoadU32(base, ctx.r13.u32 + 256);
   uint32_t out_buf = kpcr ? LoadU32(base, kpcr + 356) : 0;
-  EnsureInitialFiber(out_buf, base);
+  EnsureInitialFiber(out_buf, base, &ctx);
 
-  GuestFiber* dst = GetOrCreateFiber(dst_buf, base);
+  GuestFiber* dst = GetOrCreateFiber(dst_buf, base, &ctx);
+  dst->ctx = &ctx;
 
   // Record the outgoing fiber's last guest state BEFORE the swap overwrites
   // ctx — this is what powers the freeze-dump / per-fiber gap diagnostics.
@@ -501,7 +501,8 @@ void DoFiberSwap(PPCContext& ctx, uint8_t* base) {
 
 static void DOA4_FIBER_PROC GuestFiberProc(void* param) {
   GuestFiber* fs = (GuestFiber*)param;
-  PPCContext& ctx = *rex::runtime::current_ppc_context();
+  auto* ts = rex::kernel::ThreadState::Get();
+  PPCContext& ctx = *(fs->ctx ? fs->ctx : ts->GetContext());
   uint8_t* base = fs->base;
 
   REXLOG_DEBUG("[doa4][Fiber] proc start buf={:#x} lr={:#x} r1={:#x} r3={:#x} r31={:#x}",
@@ -744,11 +745,7 @@ REX_EXTERN(__imp__KeGetCurrentProcessType);
 }
 
 REX_HOOK_RAW(KeGetCurrentProcessType) {
-  uint32_t pt = 1;  // X_PROCTYPE_USER (fallback if kernel state not ready)
-  if (auto* ks = rex::system::kernel_state()) {
-    pt = ks->process_type();
-  }
-  ctx.r3.u64 = pt;
+  ctx.r3.u64 = 1;  // X_PROCTYPE_USER (single-title recompilation)
 }
 
 // ===========================================================================
@@ -878,7 +875,7 @@ loc_823FC5C4:
   ctx.r11.u64 = __builtin_rotateleft64(ctx.r11.u32 | (ctx.r11.u64 << 32), 2) & 0xFFFFFFFC;
   ctx.r31.u64 = ctx.r11.u64 + ctx.r10.u64;
   ctx.r10.u64 = REX_LOAD_U8(ctx.r31.u32 + 0);
-  ctx.cr6.compare<uint32_t>(ctx.r10.u32, 1, ctx.xer);
+  ctx.cr6.Compare<uint32_t>(ctx.r10.u32, 1, ctx.xer);
   if (!ctx.cr6.eq) goto loc_823FC640_idle;
   REX_STORE_U8(ctx.r31.u32 + 0, ctx.r25.u8);
   ctx.r3.u64 = ctx.r29.u64;
@@ -899,7 +896,7 @@ loc_823FC5C4:
   REX_STORE_U8(ctx.r31.u32 + 0, ctx.r26.u8);
   ctx.r11.u64 = REX_LOAD_U32(ctx.r30.u32 + 0);
   ctx.r11.s64 = ctx.r11.s64 + 1;
-  ctx.cr6.compare<int32_t>(ctx.r11.s32, 16, ctx.xer);
+  ctx.cr6.Compare<int32_t>(ctx.r11.s32, 16, ctx.xer);
   REX_STORE_U32(ctx.r30.u32 + 0, ctx.r11.u32);
   if (ctx.cr6.lt) goto loc_823FC640;
   ctx.r11.s64 = 0;

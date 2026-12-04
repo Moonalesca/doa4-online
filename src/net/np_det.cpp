@@ -66,21 +66,22 @@
 #include <string_view>
 #include <thread>
 
-#include <rex/chrono/clock.h>
-#include <rex/cvar.h>
-#include <rex/filesystem/entry.h>
-#include <rex/hook.h>
-#include <rex/logging.h>
+#include <rex/kernel/object/kernel_thread.h>
+#include <rex/kernel/thread_registry.h>
+#include <rex/kernel/thread_state.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/logging/log_category.h>
 #include <rex/memory.h>
+#include <rex/module.h>
+#include <rex/netplay/lockstep.h>
+#include <rex/platform/sync.h>
+#include <rex/platform/thread.h>
 #include <rex/ppc/context.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/thread_state.h>
-#include <rex/system/util/object_table.h>
-#include <rex/system/xthread.h>
-#include <rex/thread.h>
+#include <rex/ppc/hook.h>
 
-#include "generated/default/dead_or_alive_4_init.h"
+#include "generated/default/dead_or_alive_4_funcs.h"
 
+#include "../doa4_sdk.h"
 #include "../retail/rp_hash.h"
 #include "np_core.h"
 #include "np_det_internal.h"
@@ -88,7 +89,9 @@
 #include "np_session.h"
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -103,12 +106,6 @@ REX_EXTERN(__imp__sub_82790130);
 REX_EXTERN(__imp__sub_82793B68);
 REX_EXTERN(__imp__sub_8275AD70);
 REX_EXTERN(__imp__sub_82731790);
-// SDK netplay exports (sdk-np0 src/system/kernel_state.cpp, src/audio/audio_system.cpp,
-// src/system/xnotifylistener.cpp).
-REX_DLL_IMPORT void rex_overlapped_inline(int on);
-REX_DLL_IMPORT void rex_notify_lockstep(int on);
-REX_DLL_IMPORT void rex_audio_lockstep(int on);
-REX_DLL_IMPORT int rex_audio_worker_callback(uint64_t* index);
 }
 
 namespace doa4::np::det {
@@ -165,14 +162,14 @@ bool GuestTime(int kind, uint64_t* value) {
     *value = kind == 0 ? AudioTimebase(cb) : AudioFileTime(cb);
     return true;
   }
-  // GetCurrentThread asserts on a thread that is not bound to an XThread (a debug SDK), so ask first.
-  if (!rex::system::XThread::IsInThread()) return false;  // a plain host thread (no XThread)
-  rex::system::XThread* thread = rex::system::XThread::GetCurrentThread();
-  if (!thread->is_guest_thread()) return false;
+  // GetCallingThread asserts on a thread that is not bound to a KernelThread, so ask first.
+  if (!rex::kernel::KernelThread::IsInThread()) return false;  // a plain host thread (no KernelThread)
+  rex::kernel::KernelThread* thread = rex::kernel::KernelThread::GetCallingThread();
+  if (!thread->IsGuestThread()) return false;
   *value = kind == 0 ? VirtualTimebase(&t_clock, Frame()) : VirtualFileTime(&t_clock, Frame());
   if (Tracing()) {
-    auto* ts = rex::runtime::ThreadState::Get();
-    TraceRead(kind == 0 ? kRdSdkTb : kRdSdkFt, ts && ts->context() ? uint32_t(ts->context()->lr) : 0);
+    auto* ts = rex::kernel::ThreadState::Get();
+    TraceRead(kind == 0 ? kRdSdkTb : kRdSdkFt, ts && ts->GetContext() ? uint32_t(ts->GetContext()->lr) : 0);
   }
   return true;
 }
@@ -206,13 +203,13 @@ void ReaderStarted(int32_t ret, uint8_t* base) {
   uint32_t handle = 0;
   if (ret == 1) {
     handle = rex::memory::load_and_swap<uint32_t>(base + kReaderThreadHandle);
-    auto* ks = rex::system::kernel_state();
-    if (ks && handle) {
-      auto thread = ks->object_table()->LookupObject<rex::system::XThread>(handle);
-      if (thread && thread->thread()) {
+    auto* title = rex::kernel::GetProcessRuntime();
+    if (title && handle) {
+      const rex::kernel::ThreadPin thread = title->GetThreadRegistry().FindByHandle(handle);  // pinned over the wait
+      if (thread && thread->GetThread()) {
         found = true;
-        ended = rex::thread::Wait(thread->thread(), false, std::chrono::milliseconds(kReaderWaitMs)) ==
-                rex::thread::WaitResult::kSuccess;
+        ended = rex::platform::Wait(thread->GetThread(), false, std::chrono::milliseconds(kReaderWaitMs)) ==
+                rex::platform::WaitResult::kSuccess;
       }
     }
   }
@@ -260,17 +257,17 @@ uint32_t Frame() { return g_frame.load(std::memory_order_acquire); }
 uint32_t ThreadStart() {
   thread_local uint32_t start = ~0u;
   if (start == ~0u) {
-    if (!rex::system::XThread::IsInThread()) return 0;  // a plain host thread: no entry point (not cached)
-    rex::system::XThread* t = rex::system::XThread::GetCurrentThread();
-    start = t && t->creation_params() ? uint32_t(t->creation_params()->start_address) : 0;
+    if (!rex::kernel::KernelThread::IsInThread()) return 0;  // a plain host thread: no entry point (not cached)
+    rex::kernel::KernelThread* t = rex::kernel::KernelThread::GetCallingThread();
+    start = t && t->GetCreationParams() ? uint32_t(t->GetCreationParams()->start_address) : 0;
   }
   return start;
 }
 
 bool IsMainThread() {
-  if (!rex::system::XThread::IsInThread()) return false;
-  rex::system::XThread* t = rex::system::XThread::GetCurrentThread();
-  return t && t->main_thread();
+  if (!rex::kernel::KernelThread::IsInThread()) return false;
+  rex::kernel::KernelThread* t = rex::kernel::KernelThread::GetCallingThread();
+  return t && t->IsMainThread();
 }
 
 void ThreadCreated(uint32_t start, uint32_t tid) {
@@ -302,12 +299,17 @@ void Start(uint64_t seed, const std::filesystem::path& dir) {
   const uint32_t fixes = SessionFixes(ParseFixSet(TestSwitch("DOA4_NP_FIX")), g_allow_file_times);
   g_fixes.store(fixes, std::memory_order_release);
   LogLine("determinism fixes: " + FixSetName());
-  if (fixes & kSdkClock) rex::chrono::Clock::set_guest_time_override(&GuestTime);
-  if (fixes & kFileTimes) rex::filesystem::Entry::set_fixed_timestamp(kSessionFileTime);
-  LogLine(fmt::format("file times: {}", (fixes & kFileTimes)
-                                            ? fmt::format("every file reports {:016X} (filetimes)",
-                                                          rex::filesystem::Entry::fixed_timestamp())
-                                            : std::string("the real ones (filetimes off)")));
+  if (fixes & kSdkClock) rex_set_guest_time_override(&GuestTime);
+  auto* file_times = (fixes & kFileTimes) ? REX_INTERFACE(rex::netplay::IFileTimes) : nullptr;
+  if (file_times) file_times->SetFixedTimestamp(kSessionFileTime);
+  if ((fixes & kFileTimes) && !file_times) {
+    // The session does not run without it. The end request quits the run at its first frame hook.
+    LogLine("WARN file times: no file-times interface (rex::netplay::IFileTimes); the session ends");
+    eng::RaiseEnd(lanes::EndCause::kFrame, "no file-times interface for the filetimes fix");
+  }
+  LogLine(fmt::format("file times: {}", file_times ? fmt::format("every file reports {:016X} (filetimes)",
+                                                                 file_times->GetFixedTimestamp())
+                                                   : std::string("the real ones (filetimes off)")));
   g_headless_before = rex::cvar::GetFlagByName("headless");
   if (fixes & kXam) {
     rex_overlapped_inline(1);
@@ -338,8 +340,10 @@ void Stop() {
     rex_overlapped_inline(0);
     rex::cvar::SetFlagByName("headless", g_headless_before);
   }
-  if (fixes & kSdkClock) rex::chrono::Clock::set_guest_time_override(nullptr);
-  if (fixes & kFileTimes) rex::filesystem::Entry::set_fixed_timestamp(0);
+  if (fixes & kSdkClock) rex_set_guest_time_override(nullptr);
+  if (fixes & kFileTimes) {
+    if (auto* file_times = REX_INTERFACE(rex::netplay::IFileTimes)) file_times->SetFixedTimestamp(0);
+  }
   const auto state = [&](uint32_t bit) { return (fixes & bit) ? "released" : "never held"; };
   LogLine(fmt::format(
       "determinism layer off: lockstep audio {}, inline completions and headless {} (headless is now '{}', was '{}'), "
@@ -455,8 +459,8 @@ REX_HOOK_RAW(sub_82793B68) {
   if (!doa4::np::Active()) return;
   const uint32_t handle = ctx.r3.u32;
   uint32_t tid = 0;
-  if (auto* ks = rex::system::kernel_state(); ks && handle) {
-    if (auto thread = ks->object_table()->LookupObject<rex::system::XThread>(handle)) tid = thread->thread_id();
+  if (auto* title = rex::kernel::GetProcessRuntime(); title && handle) {
+    if (const auto thread = title->GetThreadRegistry().FindByHandle(handle)) tid = thread->GetThreadID();
   }
   doa4::np::LogLine(fmt::format("thread created: start {:08X} id {} (frame {})", start, tid, Frame()));
   ThreadCreated(start, tid);

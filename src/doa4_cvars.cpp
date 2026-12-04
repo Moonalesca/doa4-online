@@ -1,6 +1,6 @@
 // Cvars the port defines. The Escape menu saves them to dead_or_alive_4.toml.
 
-#include <rex/cvar.h>
+#include "doa4_sdk.h"
 
 // Extras tab, first row: vanilla mode (doa4_vanilla.h). Latched once at start-up in a lobby process; a match process ignores
 // it. In a lobby it leaves out the colour and swimsuit rows and refuses the import; tweaks and Age follow their own boxes.

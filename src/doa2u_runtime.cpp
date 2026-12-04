@@ -1,5 +1,5 @@
 // Third-party code: DOA2U import patch (2026-11-04), used in DOA4 Online with its authors' permission; see THIRD_PARTY_NOTICES.md.
-#include "generated/default/dead_or_alive_4_init.h"
+#include "generated/default/dead_or_alive_4_funcs.h"
 #include "doa2u_runtime.h"
 #include "doa2u_bridge.h"
 #include "doa2u_surface.h"
@@ -13,7 +13,7 @@
 #include "doa4_doa2u_eyes.h"
 #include "doa4_doa2u_neck.h"
 #include "doa4_doa2u_portrait.h"
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 #if defined(_WIN32)
 #include <process.h>
 #else
@@ -136,8 +136,8 @@ struct ContextGuard {
   PPCContext& context;
   PPCContext saved;
   uint32_t host;
-  explicit ContextGuard(PPCContext& c):context(c),saved(c),host(c.fpscr.getcsr()) {}
-  ~ContextGuard() { context=saved; context.fpscr.setcsr(host); }
+  explicit ContextGuard(PPCContext& c):context(c),saved(c),host(c.fpscr.GetCSR()) {}
+  ~ContextGuard() { context=saved; context.fpscr.SetCSR(host); }
 };
 void binding(PPCContext& ctx,uint8_t* base,uint32_t object,uint32_t resource,bool begin) {
   try {
@@ -976,7 +976,7 @@ void grid_complete(PPCContext& ctx,uint8_t* base,uint32_t descriptor,uint32_t se
     uint64_t calls;
     {std::lock_guard lock(registry_mutex);calls=++instance->grid_calls[descriptor];++grid_writes;
       if(calls==1 || grid_writes%600==0)REXLOG_INFO("DOA2U grid terminal progress: generation={} source={:X} columns={} rows={} writes={} failures={}",
-        instance->generation,rule->source,REX_LOAD_U8(descriptor+6),REX_LOAD_U8(descriptor+7),grid_writes,grid_failures);}
+        instance->generation,rule->source,uint32_t(REX_LOAD_U8(descriptor+6)),uint32_t(REX_LOAD_U8(descriptor+7)),grid_writes,grid_failures);}
     if(!capture_enabled || (calls!=1 && calls!=120 && calls!=360 && calls!=1200))return;
     const auto owner=REX_LOAD_U32(descriptor+124),part=REX_LOAD_U32(descriptor+128);
     const auto model=REX_LOAD_U32(REX_LOAD_U32(owner+0x38708+part*4));

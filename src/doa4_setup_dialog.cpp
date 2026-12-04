@@ -50,8 +50,8 @@ void Wrapped(const ImVec4* color, const std::string& text) {
 
 }  // namespace
 
-SetupDialog::SetupDialog(rex::ui::ImGuiDrawer* drawer, SetupHost host)
-    : rex::ui::ImGuiDialog(drawer),
+SetupDialog::SetupDialog(rex::ui::IUISystem* ui, SetupHost host)
+    : doa4::ui::ImGuiDialog(ui),
       host_(std::move(host)),
       flow_(MakeEffects()),
       test_(setup::ParseTestScript(std::getenv("DOA4_SETUP_TEST"))) {

@@ -22,26 +22,24 @@
 #include <cstdint>
 #include <mutex>
 
-#include <rex/cvar.h>
-#include <rex/graphics/command_processor.h>
-#include <rex/hook.h>
-#include <rex/logging.h>
+#include <rex/gpu/xenos_title_control.h>
+#include <rex/logging/log_category.h>
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
+#include <rex/ppc/hook.h>
 
 #include "doa4_idle_wait.h"
+#include "doa4_sdk.h"
 
-extern "C" {
 REX_EXTERN(__imp__sub_8275A0B8);
 REX_EXTERN(__imp__sub_82761AB8);
 REX_EXTERN(__imp__sub_823FC650);
-}
 
 namespace {
 namespace iw = doa4::idle_wait;
 
 std::atomic<bool> g_on{false};
-std::atomic<rex::graphics::CommandProcessor*> g_cp{nullptr};
+std::atomic<rex::gpu::IXenosTitleControl*> g_cp{nullptr};
 
 // ---- fence wait ----
 thread_local iw::FenceWait* t_fence = nullptr;
@@ -64,8 +62,8 @@ bool QueuedAtIndex(const uint8_t* base) {
 }
 }  // namespace
 
-// The app attaches the command processor once, after the runtime is ready and before the guest runs.
-extern "C" void doa4_idle_waits_attach(rex::graphics::CommandProcessor* cp) {
+// The app attaches the Xenos title control once, after the runtime is ready and before the guest runs.
+extern "C" void doa4_idle_waits_attach(rex::gpu::IXenosTitleControl* cp) {
   const bool on = cp && rex::cvar::Query<bool>("doa4_idle_waits");
   g_cp.store(cp);
   g_on.store(on);
@@ -75,7 +73,7 @@ extern "C" void doa4_idle_waits_attach(rex::graphics::CommandProcessor* cp) {
 extern "C" bool doa4_idle_waits_on() { return g_on.load(std::memory_order_relaxed); }
 
 REX_HOOK_RAW(sub_8275A0B8) {
-  rex::graphics::CommandProcessor* cp = g_on.load(std::memory_order_relaxed) ? g_cp.load(std::memory_order_relaxed) : nullptr;
+  rex::gpu::IXenosTitleControl* cp = g_on.load(std::memory_order_relaxed) ? g_cp.load(std::memory_order_relaxed) : nullptr;
   if (!cp) {
     __imp__sub_8275A0B8(ctx, base);
     return;
@@ -109,10 +107,11 @@ REX_HOOK_RAW(sub_82761AB8) {
   __imp__sub_82761AB8(ctx, base);
   iw::FenceWait* const wait = t_fence;
   if (!wait) return;  // not inside a fence wait (another caller), or idle waits off
-  rex::graphics::CommandProcessor* const cp = g_cp.load(std::memory_order_relaxed);
+  rex::gpu::IXenosTitleControl* const cp = g_cp.load(std::memory_order_relaxed);
+  if (!cp) return;
   if (ctx.r3.u32 != 0 && wait->PassShouldSleep()) {  // r3 == 0 ends the guest's loop: no sleep then
     const auto t0 = std::chrono::steady_clock::now();
-    const bool moved = cp->WaitForGuestWriteProgress(t_seen, iw::kFenceSleepLimit);
+    const bool moved = cp->WaitForGuestWriteProgress(t_seen, static_cast<uint32_t>(iw::kFenceSleepLimit.count()));
     wait->Slept(moved);
     if (!moved) {  // the real length of a limit sleep: the limit is a timeout at the process's timer resolution (review M3)
       const uint64_t us = uint64_t(
@@ -124,7 +123,7 @@ REX_HOOK_RAW(sub_82761AB8) {
     }
   }
   if (wait->ShouldCaptureProgress()) {
-    t_seen = cp->guest_write_progress();  // before the guest's next check (only from pass kFenceSpinPasses onward)
+    t_seen = cp->GuestWriteProgress();  // before the guest's next check (only from pass kFenceSpinPasses onward)
   }
 }
 

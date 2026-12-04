@@ -8,7 +8,7 @@
 #include "doa4_lagtrace.h"
 
 #if !defined(_WIN32)
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 
 // The trace joins frames to the SDK's present marks, which only the D3D12 presenter records (Windows); the Vulkan
 // presenter has none, so the trace stays off and On() stays false (no call-out below is reached).
@@ -41,25 +41,22 @@ void OnSwapReturn() {}
 #include <thread>
 #include <vector>
 
-#include <rex/filesystem.h>
-#include <rex/logging.h>
+#include <rex/gpu/xenos_title_control.h>
+#include <rex/logging/log_category.h>
 #include <rex/pace_stats.h>
 
+#include "doa4_sdk.h"
 #include "net/np_spsc.h"
-
-// The SDK's lag marks (sdk-ou1 src/ui/d3d12/d3d12_presenter.cpp).
-extern "C" {
-REX_DLL_IMPORT void rex_lag_marks_enable(int on);
-REX_DLL_IMPORT uint32_t rex_lag_marks_drain(rex::pace_stats::LagPresentMark* out, uint32_t max);
-REX_DLL_IMPORT uint64_t rex_lag_marks_dropped();
-REX_DLL_IMPORT uint32_t rex_lag_last_guest_swap(int64_t* qpc_out);
-}
 
 namespace doa4::lagtrace {
 
 bool g_on = false;
 
 namespace {
+
+rex::gpu::IXenosTitleControl* XenosControl() {
+  return REX_INTERFACE(rex::gpu::IXenosTitleControl);
+}
 
 int64_t g_frequency = 1;  // QPC ticks per second, set by Start
 // The main loop's flow of control: the frame hook's host thread AND its Win32 fiber. The game runs a cooperative fiber
@@ -100,13 +97,15 @@ void WriterLoop() {
   auto pass = [&](bool flush) {
     Frame f;
     while (g_ring.Pop(&f)) joiner.AddFrame(f);
-    for (;;) {
-      const uint32_t n = rex_lag_marks_drain(marks.data(), uint32_t(marks.size()));
-      for (uint32_t i = 0; i < n; ++i) {
-        joiner.AddPresent(PresentFromMark(marks[i], g_frequency));  // doa4_lagtrace.h, host-tested
+    if (auto* xenos = XenosControl()) {
+      for (;;) {
+        const uint32_t n = xenos->DrainLagMarks(marks.data(), uint32_t(marks.size()));
+        for (uint32_t i = 0; i < n; ++i) {
+          joiner.AddPresent(PresentFromMark(marks[i], g_frequency));  // doa4_lagtrace.h, host-tested
+        }
+        presents += n;
+        if (n < marks.size()) break;
       }
-      presents += n;
-      if (n < marks.size()) break;
     }
     std::string text;
     for (const Row& r : joiner.Take(flush)) {
@@ -125,9 +124,11 @@ void WriterLoop() {
     Sleep(50);
   }
   pass(true);
+  auto* xenos = XenosControl();
+  const uint64_t dropped = xenos ? xenos->LagMarksDropped() : 0;
   REXLOG_INFO("[doa4][LAG] lagtrace off: {} rows ({} joined to a present), {} presents, {} present marks dropped, "
               "{} frames dropped",
-              rows, joined, presents, rex_lag_marks_dropped(), g_ring_dropped.load());
+              rows, joined, presents, dropped, g_ring_dropped.load());
 }
 
 }  // namespace
@@ -141,7 +142,7 @@ void Start(const std::filesystem::path& default_dir) {
   std::filesystem::path dir = default_dir;
   if (const wchar_t* d = _wgetenv(L"DOA4_LAG_DIR"); d && *d) dir = d;
   const std::filesystem::path path = dir / ("lagtrace_" + std::to_string(GetCurrentProcessId()) + ".csv");
-  g_csv = rex::filesystem::OpenFile(path, "wb");
+  g_csv = doa4::sdk::OpenFile(path, "wb");
   if (!g_csv) {
     REXLOG_WARN("[doa4][LAG] lagtrace: cannot open {}; the trace stays off", path.string());
     return;
@@ -149,7 +150,7 @@ void Start(const std::filesystem::path& default_dir) {
   const std::string header = CsvHeader() + "\n";
   std::fwrite(header.data(), 1, header.size(), g_csv);
   std::fflush(g_csv);
-  rex_lag_marks_enable(1);
+  if (auto* xenos = XenosControl()) xenos->SetLagMarksEnabled(true);
   g_on = true;
   g_writer = std::thread(WriterLoop);
   REXLOG_INFO("[doa4][LAG] lagtrace on: {} (QPC frequency {} Hz)", path.string(), g_frequency);
@@ -159,6 +160,7 @@ void Stop() {
   if (!g_on || !g_writer.joinable()) return;
   g_stop.store(true, std::memory_order_release);
   g_writer.join();
+  if (auto* xenos = XenosControl()) xenos->SetLagMarksEnabled(false);
   std::fclose(g_csv);
   g_csv = nullptr;
 }
@@ -239,7 +241,8 @@ void OnSwapReturn() {
   // ordinal. It does not happen in DOA4: the only callers of sub_8275AEE0 are the main loop's present (sub_82765AE0) and the
   // D3D kick thread, which is its own host thread (np_core.h, the keep-alive notes). In the Task 7 matrix every main-loop
   // frame got a new, increasing ordinal and 99.97-100% of them joined a present of that ordinal.
-  const uint32_t index = rex_lag_last_guest_swap(&qpc);
+  auto* xenos = XenosControl();
+  const uint32_t index = xenos ? xenos->LastGuestSwap(&qpc) : 0;
   if (index != 0 && index != g_last_swap_index) {  // this call reached VdSwap
     g_last_swap_index = index;
     g_frame.guest_swap_index = index;
