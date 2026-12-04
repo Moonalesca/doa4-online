@@ -6,7 +6,9 @@ name: Linux build
 # it uploads as a workflow artifact. It never starts the release workflow (netplay-release.yml) and shares nothing
 # with it: its token can only read the repository, and its concurrency group is its own, so a red or a slow Linux job
 # does not hold a Windows release.
-# Which host tests run is written in tests/host/posix_manifest.txt; tools/run_host_tests_posix.py runs them.
+# Which host tests run is written in tests/host/posix_manifest.txt; tools/run_host_tests_posix.py runs them. The SDK's
+# own host tests it runs are written in tests/host/posix_sdk_manifest.txt, and the SDK's thread test is built and run
+# from the SDK checkout.
 on:
   push:
     branches: [main, linux-native]
@@ -128,6 +130,35 @@ jobs:
         run: |
           set -o pipefail
           DOA4_CI=1 REXSDK_DIR=$GITHUB_WORKSPACE/rexglue-sdk python3 -I tools/run_host_tests_posix.py --cxx clang++-23 2>&1 | tee host_tests.log
+      - name: SDK host tests
+        working-directory: doa4-recomp
+        # the SDK's own host tests that run on Linux, listed in tests/host/posix_sdk_manifest.txt: first the names on that
+        # list against the SDK checkout's run_<name>_test.bat files, then the run, each test compiled in the SDK root and
+        # started in its tests/host (under libstdc++ here; on Windows they build with the MSVC STL)
+        run: |
+          set -o pipefail
+          python3 -I tools/run_host_tests_posix.py --check-names --repo "$GITHUB_WORKSPACE/rexglue-sdk" --manifest tests/host/posix_sdk_manifest.txt
+          python3 -I tools/run_host_tests_posix.py --repo "$GITHUB_WORKSPACE/rexglue-sdk" --manifest tests/host/posix_sdk_manifest.txt --cxx clang++-23 2>&1 | tee host_tests_sdk.log
+      - name: SDK thread test
+        working-directory: doa4-recomp
+        # the SDK's thread Suspend/Resume test (tests/unit, target thread_unit_tests), configured on its own with the SDK's
+        # tests switched on and built into sdk-tests, beside the game's build; the -march pair is the game's configure's
+        # above (the SDK does not compile without SSSE3). The binary is found by name, and the step fails unless exactly
+        # one is found. It needs an SDK pin that has thread_unit_tests: the commit the step "SDK at the pinned commit"
+        # checks out does not have it until the SDK branch that adds it is pushed and the pin moved to it, which is owed
+        # later; until then this step is red.
+        run: |
+          set -o pipefail
+          {
+            cmake -S "$GITHUB_WORKSPACE/rexglue-sdk" -B "$GITHUB_WORKSPACE/sdk-tests" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-23 -DCMAKE_CXX_COMPILER=clang++-23 -DREXGLUE_BUILD_TESTS=ON "-DCMAKE_C_FLAGS=-march=x86-64-v2" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2"
+            cmake --build "$GITHUB_WORKSPACE/sdk-tests" --target thread_unit_tests -- -j 2
+            mapfile -t bins < <(find "$GITHUB_WORKSPACE/sdk-tests" -type f -name thread_unit_tests -perm -u+x)
+            n=${#bins[@]}
+            echo "thread test binaries found: $n"
+            printf '%s\n' "${bins[@]}"
+            if [ "$n" -ne 1 ]; then echo "want exactly one thread_unit_tests binary"; exit 1; fi
+            "${bins[0]}"
+          } 2>&1 | tee thread_tests.log
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -137,3 +168,5 @@ jobs:
             doa4-recomp/configure.log
             doa4-recomp/build.log
             doa4-recomp/host_tests.log
+            doa4-recomp/host_tests_sdk.log
+            doa4-recomp/thread_tests.log

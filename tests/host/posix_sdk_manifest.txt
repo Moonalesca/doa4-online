@@ -1,0 +1,30 @@
+# The SDK's host tests the Linux job runs (.github/workflows/linux-build.yml, step "SDK host tests"). This file lives
+# in the game's repository; the tests are the SDK's: each run line is compiled in the SDK root and its program started
+# in the SDK's tests/host, by
+#   python3 -I tools/run_host_tests_posix.py --repo <SDK> --manifest tests/host/posix_sdk_manifest.txt
+# Every run_<name>_test.bat of the SDK's tests/host is on exactly one line here; the job checks that first with
+# --check-names --repo <SDK> --manifest tests/host/posix_sdk_manifest.txt. The lines are those of
+# tests/host/posix_manifest.txt:
+#
+#   <name> | <sources, space separated, relative to the SDK root> | <extra flags>     the test runs
+#   !<name> | <reason>                                                              the test is left out
+#
+# A test is judged by judge() of tools/run_host_tests.py, so a run line's test needs its summary shape there.
+# SDK and game runner names share that one judge() table, so an SDK test whose name matches a game test is judged by
+# the game's pattern: check the shapes before adding a run line.
+# The rules of tests/host/posix_manifest.txt for which test gets a run line and for the words of a left-out reason
+# are not applied to this file: a left-out reason here is free text.
+
+submit_snapshot | tests/host/submit_snapshot_host_test.cpp src/graphics/submit_snapshot.cpp | -I include -pthread
+
+!blend_factor_select | not on the Linux list yet
+!box_input | not on the Linux list yet
+!keybinds | not on the Linux list yet
+!output_gain | not on the Linux list yet
+!output_speed | not on the Linux list yet
+!pad_refresher | not on the Linux list yet
+!pad_remap | not on the Linux list yet
+!pad_vibration | not on the Linux list yet
+!speakers | not on the Linux list yet
+!xma_loop_data | not on the Linux list yet
+!xma_loop_seam | not on the Linux list yet

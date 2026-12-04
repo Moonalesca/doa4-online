@@ -3,3 +3,4 @@ pgo/*.profdata binary
 tools/run_host_tests_posix.py text eol=lf
 tests/host/posix_manifest.txt text eol=lf
 tests/host/fixtures/** -text
+tests/host/posix_sdk_manifest.txt text eol=lf
