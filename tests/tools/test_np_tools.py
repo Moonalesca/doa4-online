@@ -11447,6 +11447,13 @@ def test_rpo_wire_vectors_inc(root):
 
 
 def main():
+    # The temp folder spelled in full: a GitHub Windows runner's TEMP is C:\Users\RUNNER~1\..., an 8.3 short name, and the
+    # drivers refuse any path component with ~ (rp_pair.py TILDE). realpath gives the long name; the tests' own folders
+    # and every program they start (TEMP, TMP) use it.
+    long_temp = os.path.realpath(tempfile.gettempdir())
+    tempfile.tempdir = long_temp
+    if os.name == "nt":
+        os.environ["TEMP"] = os.environ["TMP"] = long_temp
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     only = os.environ.get("NP_TOOLS_ONLY")  # a probe's fast route: run the tests whose name contains this text (the full run is the default)
     if only:
