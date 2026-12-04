@@ -394,22 +394,33 @@ REX_HOOK_RAW(sub_82524D78) {
 // body's own sub_82526CF0(struct, 1) call, the fight pose, comes after `open` is cleared). First of all, on every path,
 // the DOA ONLINE rooms' log line (doa4_rpo_commit_line), which changes nothing.
 REX_HOOK_RAW(sub_82525848) {
-  doa4_rpo_commit_line(base, sel::PlayerIndex(ctx.r4.u32));
-  if (!sel::AnyOutfitsOrRemote()) return __imp__sub_82525848(ctx, base);
   const uint32_t s = ctx.r4.u32;
   const int player = sel::PlayerIndex(s);
-  if (player < 0) return __imp__sub_82525848(ctx, base);
-  const Cursor cursor = CursorOf(base, s, player);
-  const std::optional<int> variant =
-      sel::CommitDecision(sel::LivePlayers(), player, uint32_t(ctx.lr), int(ctx.r5.s32),
-                          cursor.dims ? &*cursor.dims : nullptr, cursor.character, cursor.costume);
-  if (variant) ctx.r5.u64 = uint64_t(*variant);
+  doa4_rpo_commit_line(base, player);
+  int character = -1, costume = -1;
+  if (player >= 0) {
+    if (sel::AnyOutfitsOrRemote()) {
+      const Cursor cursor = CursorOf(base, s, player);
+      character = cursor.character;
+      costume = cursor.costume;
+      const std::optional<int> variant =
+          sel::CommitDecision(sel::LivePlayers(), player, uint32_t(ctx.lr), int(ctx.r5.s32),
+                              cursor.dims ? &*cursor.dims : nullptr, cursor.character, cursor.costume);
+      if (variant) ctx.r5.u64 = uint64_t(*variant);
+    } else {
+      const uint32_t c = base[s + sel::kCharacterOffset];
+      if (c < doa4::costumes::kCharCount) {
+        character = int(c);
+        costume = int(base[s + sel::kCursorCostumeOffset + c]);
+      }
+    }
+  }
   uint8_t team = 0, idx = 0;
   const int final_variant = int(ctx.r5.s32);
-  const bool preserve = doa4_rpo_remote_commit_slot(ctx, base, s, player, &team, &idx);
+  const bool preserve = player >= 0 && doa4_rpo_remote_commit_slot(ctx, base, s, player, &team, &idx);
   __imp__sub_82525848(ctx, base);
   if (preserve) {
-    doa4_rpo_preserve_remote_variant(base, player, cursor.character, cursor.costume, team, idx, final_variant);
+    doa4_rpo_preserve_remote_variant(base, player, character, costume, team, idx, final_variant);
   }
 }
 

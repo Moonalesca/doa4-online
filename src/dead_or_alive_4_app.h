@@ -3866,8 +3866,13 @@ class DeadOrAlive4App : public rex::ReXApp {
       flags.kokoro_kimonos = rex::cvar::Query<bool>("doa4_kokoro_kimonos");
       flags.christie_costume = rex::cvar::Query<bool>("doa4_christie_costume");
     }
-    const cat::Catalog local_cat = doa4::rpo::gate::BuildLocalCatalog(*retail_max, flags, rpo_applied_items_);
+    cat::Catalog local_cat = doa4::rpo::gate::BuildLocalCatalog(*retail_max, flags, rpo_applied_items_);
     std::vector<uint8_t> encoded = cat::Encode(local_cat);
+    if (!local_cat.entries.empty() && encoded.empty()) {
+      REXLOG_WARN("[doa4][RPO] local catalog encode failed ({} entries exceeded wire limit); publishing empty catalog",
+                  local_cat.entries.size());
+      local_cat.entries.clear();
+    }
     cat::LocalIndex idx = cat::BuildLocalIndex(local_cat, facts);
     const size_t entry_count = local_cat.entries.size();
     const size_t encoded_bytes = encoded.size();
@@ -4338,7 +4343,9 @@ class DeadOrAlive4App : public rex::ReXApp {
     doa4::suits::InstallGuards(guard);
     REXLOG_INFO("[doa4][SUITS] load-request guard: {} costume records point at empty slots",
                 doa4::suits::InstalledEmptySlots());
-    if (any_applied) SetUpLabels(memory, game_root, true);  // a lobby: + the digit cells (ruling C100)
+    if (any_applied || doa4::rp::Get().mode == doa4::rp::Mode::kOnline) {
+      SetUpLabels(memory, game_root, true);  // a lobby (or DOA ONLINE room peer): + the digit cells & 15-row window (ruling C100)
+    }
     LogSafeFileAsServed();  // after the last overlay install of a lobby start (SetUpLabels' spr.afs)
     REXLOG_INFO("[doa4][SUITS] {}{}", suits_status_.Summary(),
                 suits_status_.fingerprint.empty() ? std::string() : " (manifest " + suits_status_.fingerprint + ")");

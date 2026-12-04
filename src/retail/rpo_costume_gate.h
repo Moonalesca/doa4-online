@@ -210,6 +210,42 @@ struct FixedPick {
 // is open AND its FixedCount is not 0 (never a division by 0); then ONE more draw & 0x7FFFFFFF, % FixedCount. Nothing
 // taken: {5, 0} with no extra draw.
 FixedPick FixedRandomPick(const RetailSelect& s, const RetailMax& max, const std::function<uint32_t()>& draw);
+// Same loop as FixedRandomPick, but draws costumes from catalog::TotalCountFor(cat, c, max.by_character[c]) for open
+// characters (Mode 3 main select RANDOM at lr == 0x82525914). Null/empty catalog matches FixedRandomPick identically.
+FixedPick RoomRandomPick(const RetailSelect& s, const RetailMax& max, const catalog::Catalog* cat,
+                         const std::function<uint32_t()>& draw);
+
+// Shared-select remote commit variant preservation (sub_82525848): decides the byte to write to
+// kCommittedVariants[team*15+idx], or std::nullopt to keep what the game wrote.
+// - If peer_cat has an entry for (character, costume), clamps `variant` to [0, max(1, U*R) - 1].
+// - Otherwise, if costume >= retail_max[character] or costume >= local_max or written_byte == 0xFF, returns 0 to
+//   clear any OOB var[char][costume] == 0 -> (0 - 1 = 0xFF) corruption.
+// - Pure retail costumes within both maxima with a valid written_byte return std::nullopt.
+std::optional<uint8_t> RemoteCommitVariant(const catalog::Catalog* peer_cat, const RetailMax& retail_max,
+                                           uint8_t local_max, uint8_t character, uint8_t costume, int variant,
+                                           uint8_t written_byte);
+
+// Owner-canonical wire model for a remote peer's shared-select pick (character, costume, variant), as owned by that
+// peer's XUID, so Host preserves the owner's model in room+254..261 for Packet 23 instead of broadcasting Host's own
+// local/fill-in model. Pure retail or unknown entries return `fallback_model`.
+uint8_t OwnerCanonicalModelForCostume(const catalog::Catalog* peer_cat, const RetailMax& retail_max, uint8_t character,
+                                      uint8_t costume, uint8_t variant, uint8_t fallback_model);
+
+// Common online match-fighter translation (sub_823E8AF8, runs identically on Host, Joiner, and Spectator):
+// translates each active fighter's (owner_xuid, character, owner_model) from room+254..261 onto this PC's local model
+// and computes MatchNeedsCustomSync consistently across all peers in the room.
+struct MatchFighterSlot {
+  uint64_t owner_xuid = 0;
+  uint8_t character = 255;
+  uint8_t owner_model = 255;
+};
+struct MatchResolution {
+  std::array<uint8_t, 4> local_models{255, 255, 255, 255};
+  bool needs_custom_sync = false;
+};
+MatchResolution ResolveMatchFighters(
+    std::span<const MatchFighterSlot> slots, uint64_t own_xuid, const catalog::LocalIndex* local_idx,
+    const std::function<std::optional<catalog::Catalog>(uint64_t owner_xuid)>& peer_catalog_for);
 
 uint64_t ParityDigest(std::span<const uint8_t> bytes);  // FNV-1a 64
 bool FixedGridFits(uint32_t cell_count);                // == 24

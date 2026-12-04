@@ -412,6 +412,78 @@ FixedPick FixedRandomPick(const RetailSelect& s, const RetailMax& max, const std
   return {5, 0};
 }
 
+FixedPick RoomRandomPick(const RetailSelect& s, const RetailMax& max, const catalog::Catalog* cat,
+                         const std::function<uint32_t()>& draw) {
+  for (int k = 0; k < 10000; ++k) {
+    const uint32_t cell = (draw() & 0x7FFFFFFFu) % kGridCells;
+    const uint8_t c = s.cells[cell * kCellBytes];
+    if (!FixedOpen(c, s)) continue;
+    if (c >= max.count || c >= kMaxCharacters) continue;
+    const uint8_t count = catalog::TotalCountFor(cat, c, max.by_character[c]);
+    if (count == 0) continue;
+    return {c, (draw() & 0x7FFFFFFFu) % count};
+  }
+  return {5, 0};
+}
+
+std::optional<uint8_t> RemoteCommitVariant(const catalog::Catalog* peer_cat, const RetailMax& retail_max,
+                                           uint8_t local_max, uint8_t character, uint8_t costume, int variant,
+                                           uint8_t written_byte) {
+  if (character >= catalog::kCharCount || costume >= 255u) return std::nullopt;
+  if (peer_cat) {
+    if (const catalog::CatalogEntry* entry = catalog::FindByCostume(*peer_cat, character, costume)) {
+      const int max_var = std::max(1, int(entry->underwear) * int(entry->rows));
+      return uint8_t(std::clamp(variant, 0, max_var - 1));
+    }
+  }
+  const uint8_t rmax = character < retail_max.count ? retail_max.by_character[character] : uint8_t(0);
+  if (written_byte == 0xFFu || costume >= rmax || costume >= local_max) return uint8_t(0);
+  return std::nullopt;
+}
+
+uint8_t OwnerCanonicalModelForCostume(const catalog::Catalog* peer_cat, const RetailMax& retail_max, uint8_t character,
+                                      uint8_t costume, uint8_t variant, uint8_t fallback_model) {
+  (void)retail_max;
+  if (character >= catalog::kCharCount || costume >= 255u) return fallback_model;
+  if (peer_cat) {
+    if (const catalog::CatalogEntry* entry = catalog::FindByCostume(*peer_cat, character, costume)) {
+      if (entry->kind == catalog::EntryKind::kRetailAddition) return entry->retail_model;
+      const int max_var = std::max(1, int(entry->underwear) * int(entry->rows));
+      const int clamped = std::min<int>(variant, max_var - 1);
+      return uint8_t(entry->first_model + clamped);
+    }
+  }
+  return fallback_model;
+}
+
+MatchResolution ResolveMatchFighters(
+    std::span<const MatchFighterSlot> slots, uint64_t own_xuid, const catalog::LocalIndex* local_idx,
+    const std::function<std::optional<catalog::Catalog>(uint64_t owner_xuid)>& peer_catalog_for) {
+  MatchResolution out;
+  const size_t n = std::min<size_t>(slots.size(), out.local_models.size());
+  std::vector<catalog::ResolvedPick> active;
+  active.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    const MatchFighterSlot& s = slots[i];
+    out.local_models[i] = s.owner_model;
+    if (s.character >= catalog::kCharCount || s.owner_model == 255u) continue;
+    if (own_xuid != 0 && s.owner_xuid == own_xuid) {
+      const bool is_custom =
+          local_idx != nullptr && catalog::FindByModel(local_idx->catalog, s.character, s.owner_model).entry != nullptr;
+      active.push_back({s.owner_model, is_custom, false});
+    } else if (s.owner_xuid != 0 && local_idx != nullptr) {
+      const std::optional<catalog::Catalog> peer_cat =
+          peer_catalog_for ? peer_catalog_for(s.owner_xuid) : std::nullopt;
+      const catalog::ResolvedPick resolved =
+          catalog::ResolveRemoteModel(*local_idx, peer_cat ? &*peer_cat : nullptr, s.character, s.owner_model);
+      out.local_models[i] = resolved.model;
+      active.push_back(resolved);
+    }
+  }
+  out.needs_custom_sync = catalog::MatchNeedsCustomSync(active);
+  return out;
+}
+
 uint64_t ParityDigest(std::span<const uint8_t> bytes) {
   uint64_t h = 0xcbf29ce484222325ull;
   for (const uint8_t b : bytes) h = (h ^ b) * 0x100000001b3ull;
