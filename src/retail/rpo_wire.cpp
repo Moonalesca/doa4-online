@@ -527,6 +527,15 @@ std::optional<RoomHeartbeat> DecodeRoomHeartbeat(std::span<const uint8_t> b) {
   });
 }
 
+Bytes Encode(const CatalogSet& m) {
+  Writer w;
+  w.blob16(m.catalog, kMaxCatalog);
+  return w.done();
+}
+std::optional<CatalogSet> DecodeCatalogSet(std::span<const uint8_t> b) {
+  return DecodeWith<CatalogSet>(b, [](Reader& r, CatalogSet& m) { m.catalog = r.blob16(kMaxCatalog); });
+}
+
 Bytes Encode(const StatsWrite& m) {
   Writer w;
   w.raw(m.write_id);
@@ -678,6 +687,21 @@ std::optional<RoomGone> DecodeRoomGone(std::span<const uint8_t> b) {
 Bytes Encode(const Replaced&) { return {}; }
 std::optional<Replaced> DecodeReplaced(std::span<const uint8_t> b) {
   return DecodeWith<Replaced>(b, [](Reader&, Replaced&) {});
+}
+
+Bytes Encode(const MemberCatalog& m) {
+  Writer w;
+  w.raw(m.sid);
+  w.u32(m.number);
+  w.blob16(m.catalog, kMaxCatalog);
+  return w.done();
+}
+std::optional<MemberCatalog> DecodeMemberCatalog(std::span<const uint8_t> b) {
+  return DecodeWith<MemberCatalog>(b, [](Reader& r, MemberCatalog& m) {
+    r.fixed(&m.sid);
+    m.number = r.u32();
+    m.catalog = r.blob16(kMaxCatalog);
+  });
 }
 
 // ---- W2 ----

@@ -162,7 +162,7 @@ void DefaultsAreThePlans() {
   CHECK(kServerHost.empty());
   CHECK(kServerKey == crypto::Key32{});
   CHECK(kServerPort == 7400);
-  CHECK(wire::kProto == 1);  // WIRE.md W1 HELLO: proto = 1
+  CHECK(wire::kProto == 2);  // WIRE.md W1 HELLO: proto = 2
   CHECK(Client::kMaxTickets == 64);
   CHECK(Client::kMaxPushes == 16);
 }
@@ -229,7 +229,7 @@ void GoodSignIn() {
   if (got.size() >= 2) {
     CHECK(got[0].type == wire::kTypeHello && got[0].seq == 1);
     auto h = wire::DecodeHello(got[0].body);
-    CHECK(h.has_value() && h->proto == 1 && h->build_id == "m1-test");
+    CHECK(h.has_value() && h->proto == 2 && h->build_id == "m1-test");
     CHECK(got[1].type == wire::kTypeSignin && got[1].seq == 2);
     auto s = wire::DecodeSignin(got[1].body);
     CHECK(s.has_value() && s->has_fp == 0);

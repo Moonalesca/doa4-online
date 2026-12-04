@@ -6,7 +6,7 @@
 // Contract (a hypothesis about server/internal/reqside/handshake.go and serve.go; differences are named):
 // - Handshake as handshake.go: HELLO (zero mac, client seq 1) -> CHALLENGE (zero mac, server seq 1, signed with
 //   the server seed over "D4RO-srv-v1" + HELLO body + eph + nonce) -> SIGNIN (key K, client seq 2) -> WELCOME (K,
-//   server seq 2). A HELLO whose proto is not 1 gets REFUSE 5 (as Go). A bad SIGNIN signature gets REFUSE 4 (as Go).
+//   server seq 2). A HELLO whose proto is not wire::kProto (2) gets REFUSE 5 (as Go). A bad SIGNIN signature gets REFUSE 4 (as Go).
 //   REFUSE always carries the zero mac and the next seq of its direction (ledger R11).
 //   DIFFERENT from Go: any build id is served (Go: REFUSE 1 for one not in its settings); the name is not checked
 //   (Go: REFUSE 2 for a refused name) unless refuse_signin_code is set; no 5 s handshake limit; one connection at a

@@ -234,7 +234,7 @@ func (se *senv) signIn(name string, seed byte, o signOpt) *sclient {
 	if o.build != "" {
 		build = o.build
 	}
-	c.sendHello(1, build)
+	c.sendHello(wire.Proto, build)
 	c.readChallenge(se.srvPub)
 	c.sendSignin(signinOpt{name: name, hasFp: o.hasFp, fp: o.fp})
 	sc := &sclient{client: c, w: c.readWelcome(), srvEnd: rc, frames: make(chan wire.Frame, 512), rerr: make(chan error, 1)}
@@ -1385,7 +1385,7 @@ func (se *senv) signInRefused(name string, seed byte, remote net.Addr) wire.Refu
 		conn, _ = se.dial(name)
 	}
 	c := newClient(se.t, conn, seed)
-	c.sendHello(1, buildServed)
+	c.sendHello(wire.Proto, buildServed)
 	c.readChallenge(se.srvPub)
 	c.sendSignin(signinOpt{name: name})
 	return c.readRefuse(2)
@@ -1575,7 +1575,7 @@ func (se *senv) acceptRefused(name string, seed byte, remote net.Addr) wire.Refu
 	se.t.Helper()
 	conn, _ := se.idle(name, remote)
 	c := newClient(se.t, conn, seed)
-	c.sendHello(1, buildServed)
+	c.sendHello(wire.Proto, buildServed)
 	return c.readRefuse(1)
 }
 
@@ -1585,7 +1585,7 @@ func (se *senv) acceptOpen(name string, seed byte, remote net.Addr) *client {
 	se.t.Helper()
 	conn, _ := se.idle(name, remote)
 	c := newClient(se.t, conn, seed)
-	c.sendHello(1, buildServed)
+	c.sendHello(wire.Proto, buildServed)
 	c.readChallenge(se.srvPub)
 	return c
 }
@@ -1782,19 +1782,19 @@ func TestRefuseReplyBadHello(t *testing.T) {
 		frame func(c *client) wire.Frame
 	}{
 		{"unknown build", func(c *client) wire.Frame {
-			return wire.Frame{Type: wire.TypeHello, Seq: 1, Body: hello(c, 1, "m1-nobody")}
+			return wire.Frame{Type: wire.TypeHello, Seq: 1, Body: hello(c, wire.Proto, "m1-nobody")}
 		}},
 		{"build with a refuse text", func(c *client) wire.Frame {
-			return wire.Frame{Type: wire.TypeHello, Seq: 1, Body: hello(c, 1, buildOld)}
+			return wire.Frame{Type: wire.TypeHello, Seq: 1, Body: hello(c, wire.Proto, buildOld)}
 		}},
 		{"wrong proto", func(c *client) wire.Frame {
-			return wire.Frame{Type: wire.TypeHello, Seq: 1, Body: hello(c, 2, buildServed)}
+			return wire.Frame{Type: wire.TypeHello, Seq: 1, Body: hello(c, 1, buildServed)}
 		}},
 		{"body does not parse", func(c *client) wire.Frame {
 			return wire.Frame{Type: wire.TypeHello, Seq: 1, Body: []byte{1, 2, 3}}
 		}},
 		{"not a hello", func(c *client) wire.Frame {
-			return wire.Frame{Type: wire.TypePing, Seq: 1, Body: hello(c, 1, buildServed)}
+			return wire.Frame{Type: wire.TypePing, Seq: 1, Body: hello(c, wire.Proto, buildServed)}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1886,7 +1886,7 @@ func TestHandshakePanicFreesSlot(t *testing.T) {
 	pr.armed.Store(true)
 	conn, _ := se.idle("bug", ipFrom(6))
 	c := newClient(t, conn, 0x10)
-	c.sendHello(1, buildServed)
+	c.sendHello(wire.Proto, buildServed)
 	c.wantClosed()
 	se.waitFor("the panicked connection's end", func() bool { return se.nConns() == 0 })
 	if n := se.log.get("panics"); n != 1 {
