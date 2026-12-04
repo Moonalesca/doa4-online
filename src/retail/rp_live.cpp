@@ -3140,3 +3140,17 @@ REX_HOOK_RAW(sub_824A61A8) {
   if (doa4::rp::live::DiagOn()) doa4::rp::live::Entry("sub_824A61A8", ctx.r3.u32, ctx.r4.u32, uint32_t(ctx.lr));
   __imp__sub_824A61A8(ctx, base);
 }
+
+// Default online lobby settings (recomp.0.cpp:51761): Single Match (mode 0, type 0), 60s time limit (3),
+// Best of 5 / first to 3 rounds (2), Largest life gauge (4). Vanilla defaults are 99s (4), Bo3 (1), Normal (2).
+REX_HOOK_RAW(sub_82306DF0) {
+  __imp__sub_82306DF0(ctx, base);
+  const uint32_t dst = ctx.r3.u32;
+  if (dst != 0) {
+    base[dst + 33] = 0;  // Match mode: Winner Stays
+    base[dst + 34] = 0;  // Match type: Single Match
+    base[dst + 35] = 3;  // Time limit: 60s
+    base[dst + 36] = 2;  // Match point: 3 rounds (Best of 5)
+    base[dst + 37] = 4;  // Life gauge: Largest
+  }
+}
