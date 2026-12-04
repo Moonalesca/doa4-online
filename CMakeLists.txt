@@ -166,6 +166,7 @@ set(DEADORALIVE4_SOURCES
     src/retail/rpo_identity.cpp
     src/retail/rpo_client.cpp
     src/retail/rpo_live.cpp
+    src/retail/rpo_catalog.cpp
     src/retail/rpo_costume_gate.cpp
     src/retail/rpo_delay.cpp
     src/retail/rpo_delay_hooks.cpp

@@ -1,0 +1,278 @@
+// DOA ONLINE custom costumes: binary v1 Costume Catalog codec and remote-pick resolution engine (rpo_catalog.h).
+// Standard library only.
+#include "rpo_catalog.h"
+
+#include <algorithm>
+#include <cstddef>
+
+namespace doa4::rpo::catalog {
+
+namespace {
+
+bool ValidateEntry(const CatalogEntry& e) {
+  if (e.character >= kCharCount) return false;
+  if (e.costume_index >= 255 || e.first_model >= 255) return false;
+  switch (e.kind) {
+    case EntryKind::kRetailAddition:
+      return e.underwear == 1 && e.rows == 1 && e.retail_model < 255;
+    case EntryKind::kCustomAppended:
+      if (e.underwear < 1 || e.underwear > 4) return false;
+      if (e.rows < 1 || e.rows > 16) return false;
+      return uint32_t(e.first_model) + uint32_t(e.underwear) * uint32_t(e.rows) <= 255u;
+    case EntryKind::kCustomReplaced:
+      return e.underwear == 1 && e.rows == 1;
+  }
+  return false;
+}
+
+ResolvedPick ResolveEntry(const LocalIndex& local, uint8_t character, const CatalogEntry& entry, uint8_t variant) {
+  const ResolvedPick fill_in{local.facts.retail_first_model[character], true, true};
+  if (entry.kind == EntryKind::kRetailAddition) {
+    if (character == kHelenaChar && !local.facts.helena_opera_copies) return fill_in;
+    if (character == kKokoroChar && !local.facts.kokoro_kimonos_copies) return fill_in;
+    if (entry.retail_model >= 255) return fill_in;
+    const uint32_t records = local.facts.image_records[character];
+    if (records == 0 || uint32_t(entry.retail_model) < records) {
+      return {entry.retail_model, true, false};
+    }
+    return fill_in;
+  }
+  if (entry.kind == EntryKind::kCustomAppended || entry.kind == EntryKind::kCustomReplaced) {
+    const auto& table = local.by_identity[character];
+    const auto it = table.find(entry.identity);
+    if (it != table.end()) {
+      const uint32_t max_variants = uint32_t(it->second.underwear) * uint32_t(it->second.rows);
+      if (uint32_t(variant) < max_variants && uint32_t(it->second.first_model) + uint32_t(variant) < 255u) {
+        return {uint8_t(it->second.first_model + variant), true, false};
+      }
+    }
+    return fill_in;
+  }
+  return fill_in;
+}
+
+}  // namespace
+
+std::vector<uint8_t> Encode(const Catalog& cat) {
+  std::array<std::vector<const CatalogEntry*>, kCharCount> groups;
+  for (const CatalogEntry& e : cat.entries) {
+    if (!ValidateEntry(e)) return {};
+    groups[e.character].push_back(&e);
+  }
+
+  size_t total_bytes = 2;
+  uint8_t char_count = 0;
+  for (uint8_t c = 0; c < kCharCount; ++c) {
+    const auto& group = groups[c];
+    if (group.empty()) continue;
+    if (group.size() > 255) return {};
+    ++char_count;
+    total_bytes += 2;
+
+    std::array<bool, 255> used_costumes{};
+    std::array<bool, 255> used_models{};
+    for (const CatalogEntry* e : group) {
+      if (used_costumes[e->costume_index]) return {};
+      used_costumes[e->costume_index] = true;
+
+      const uint32_t span = uint32_t(e->underwear) * uint32_t(e->rows);
+      for (uint32_t m = e->first_model; m < uint32_t(e->first_model) + span; ++m) {
+        if (used_models[m]) return {};
+        used_models[m] = true;
+      }
+
+      total_bytes += (e->kind == EntryKind::kRetailAddition) ? size_t(6) : size_t(25);
+      if (total_bytes > kMaxCatalogBytes) return {};
+    }
+  }
+
+  if (total_bytes > kMaxCatalogBytes) return {};
+
+  std::vector<uint8_t> out;
+  out.reserve(total_bytes);
+  out.push_back(kCatalogVersion);
+  out.push_back(char_count);
+
+  for (uint8_t c = 0; c < kCharCount; ++c) {
+    const auto& group = groups[c];
+    if (group.empty()) continue;
+    out.push_back(c);
+    out.push_back(uint8_t(group.size()));
+    for (const CatalogEntry* e : group) {
+      out.push_back(static_cast<uint8_t>(e->kind));
+      out.push_back(e->costume_index);
+      out.push_back(e->first_model);
+      out.push_back(e->underwear);
+      out.push_back(e->rows);
+      if (e->kind == EntryKind::kRetailAddition) {
+        out.push_back(e->retail_model);
+      } else {
+        out.insert(out.end(), e->identity.begin(), e->identity.end());
+      }
+    }
+  }
+
+  return out;
+}
+
+std::optional<Catalog> Decode(std::span<const uint8_t> bytes) {
+  if (bytes.size() < 2 || bytes.size() > kMaxCatalogBytes) return std::nullopt;
+
+  size_t pos = 0;
+  const uint8_t version = bytes[pos++];
+  if (version != kCatalogVersion) return std::nullopt;
+
+  const uint8_t char_count = bytes[pos++];
+  if (char_count > kCharCount) return std::nullopt;
+
+  Catalog out;
+  int prev_char = -1;
+  for (uint8_t g = 0; g < char_count; ++g) {
+    if (bytes.size() - pos < 2) return std::nullopt;
+    const uint8_t char_id = bytes[pos++];
+    const uint8_t entry_count = bytes[pos++];
+    if (char_id >= kCharCount || int(char_id) <= prev_char || entry_count == 0) return std::nullopt;
+    prev_char = int(char_id);
+
+    std::array<bool, 255> used_costumes{};
+    std::array<bool, 255> used_models{};
+    for (uint8_t i = 0; i < entry_count; ++i) {
+      if (bytes.size() - pos < 5) return std::nullopt;
+      const uint8_t raw_kind = bytes[pos++];
+      if (raw_kind > 2) return std::nullopt;
+
+      CatalogEntry e;
+      e.character = char_id;
+      e.kind = static_cast<EntryKind>(raw_kind);
+      e.costume_index = bytes[pos++];
+      e.first_model = bytes[pos++];
+      e.underwear = bytes[pos++];
+      e.rows = bytes[pos++];
+
+      if (e.kind == EntryKind::kRetailAddition) {
+        if (bytes.size() - pos < 1) return std::nullopt;
+        e.retail_model = bytes[pos++];
+      } else {
+        if (bytes.size() - pos < 20) return std::nullopt;
+        std::copy_n(bytes.begin() + std::ptrdiff_t(pos), 20, e.identity.begin());
+        pos += 20;
+      }
+
+      if (!ValidateEntry(e)) return std::nullopt;
+      if (used_costumes[e.costume_index]) return std::nullopt;
+      used_costumes[e.costume_index] = true;
+
+      const uint32_t span = uint32_t(e.underwear) * uint32_t(e.rows);
+      for (uint32_t m = e.first_model; m < uint32_t(e.first_model) + span; ++m) {
+        if (used_models[m]) return std::nullopt;
+        used_models[m] = true;
+      }
+
+      out.entries.push_back(e);
+    }
+  }
+
+  if (pos != bytes.size()) return std::nullopt;
+  return out;
+}
+
+LocalIndex BuildLocalIndex(const Catalog& local_cat, const LocalStartupFacts& facts) {
+  LocalIndex idx;
+  idx.catalog = local_cat;
+  idx.facts = facts;
+  for (const CatalogEntry& e : local_cat.entries) {
+    if (e.character >= kCharCount) continue;
+    if (e.kind == EntryKind::kCustomAppended || e.kind == EntryKind::kCustomReplaced) {
+      if (e.underwear < 1 || e.rows < 1) continue;
+      if (uint32_t(e.first_model) + uint32_t(e.underwear) * uint32_t(e.rows) > 255u) continue;
+      idx.by_identity[e.character].try_emplace(e.identity, LocalCustomTarget{e.first_model, e.underwear, e.rows});
+    }
+  }
+  return idx;
+}
+
+PeerLookup FindByModel(const Catalog& peer_cat, uint8_t character, uint8_t sender_model) {
+  if (character >= kCharCount || sender_model == 255) return {};
+  for (const CatalogEntry& e : peer_cat.entries) {
+    if (e.character != character) continue;
+    const uint32_t span = uint32_t(e.underwear) * uint32_t(e.rows);
+    if (span == 0) continue;
+    if (uint32_t(sender_model) >= uint32_t(e.first_model) &&
+        uint32_t(sender_model) < uint32_t(e.first_model) + span) {
+      return {&e, uint8_t(sender_model - e.first_model)};
+    }
+  }
+  return {};
+}
+
+const CatalogEntry* FindByCostume(const Catalog& peer_cat, uint8_t character, uint8_t sender_costume) {
+  if (character >= kCharCount || sender_costume == 255) return nullptr;
+  for (const CatalogEntry& e : peer_cat.entries) {
+    if (e.character == character && e.costume_index == sender_costume) return &e;
+  }
+  return nullptr;
+}
+
+ResolvedPick ResolveRemoteModel(const LocalIndex& local, const Catalog* peer_cat, uint8_t character,
+                                uint8_t sender_model) {
+  if (character >= kCharCount || sender_model == 255) return {sender_model, false, false};
+  if (peer_cat != nullptr) {
+    const PeerLookup hit = FindByModel(*peer_cat, character, sender_model);
+    if (hit.entry != nullptr) {
+      return ResolveEntry(local, character, *hit.entry, hit.variant);
+    }
+  }
+  const uint32_t records = local.facts.image_records[character];
+  if (records != 0 && uint32_t(sender_model) < records) {
+    return {sender_model, false, false};
+  }
+  return {local.facts.retail_first_model[character], true, true};
+}
+
+std::optional<ResolvedPick> ResolveRemoteCostume(const LocalIndex& local, const Catalog* peer_cat, uint8_t character,
+                                                 uint8_t sender_costume, uint8_t variant) {
+  if (character >= kCharCount || sender_costume == 255) return std::nullopt;
+  if (peer_cat != nullptr) {
+    const CatalogEntry* entry = FindByCostume(*peer_cat, character, sender_costume);
+    if (entry != nullptr) {
+      return ResolveEntry(local, character, *entry, variant);
+    }
+  }
+  if (sender_costume >= local.facts.retail_max[character]) {
+    return ResolvedPick{local.facts.retail_first_model[character], true, true};
+  }
+  return std::nullopt;
+}
+
+uint8_t TotalCountFor(const Catalog* cat, uint8_t character, uint8_t retail_max) {
+  if (cat == nullptr || character >= kCharCount) return retail_max;
+  uint32_t added = 0;
+  uint32_t highest = retail_max;
+  for (const CatalogEntry& e : cat->entries) {
+    if (e.character != character) continue;
+    if (e.kind == EntryKind::kRetailAddition || e.kind == EntryKind::kCustomAppended) {
+      ++added;
+      if (e.costume_index < 255) {
+        highest = std::max<uint32_t>(highest, uint32_t(e.costume_index) + 1u);
+      }
+    }
+  }
+  const uint32_t total = std::max<uint32_t>(uint32_t(retail_max) + added, highest);
+  return uint8_t(std::min<uint32_t>(total, 255u));
+}
+
+bool HasAnyOutfits(const Catalog& cat) {
+  for (const CatalogEntry& e : cat.entries) {
+    if (e.rows > 1 || e.underwear > 1) return true;
+  }
+  return false;
+}
+
+bool MatchNeedsCustomSync(std::span<const ResolvedPick> active_fighters) {
+  for (const ResolvedPick& pick : active_fighters) {
+    if (pick.is_non_retail) return true;
+  }
+  return false;
+}
+
+}  // namespace doa4::rpo::catalog
