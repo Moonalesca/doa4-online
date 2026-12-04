@@ -267,6 +267,7 @@ class FakeServer {
     return n;
   }
   void PushMembers(const wire::Members& m) { SendFrame(wire::kTypeMembers, wire::Encode(m)); }
+  void PushMemberCatalog(const wire::MemberCatalog& mc) { SendFrame(wire::kTypeMemberCatalog, wire::Encode(mc)); }
   void PushRoomGone(const wire::Sid& sid, uint8_t reason) {
     SendFrame(wire::kTypeRoomGone, wire::Encode(wire::RoomGone{sid, reason}));
   }
@@ -319,6 +320,7 @@ class FakeServer {
       case wire::kTypeRoomStart:
       case wire::kTypeRoomEnd:
       case wire::kTypeRoomHeartbeat:
+      case wire::kTypeCatalogSet:
       case wire::kTypeStatsWrite: return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 0})}};
       case wire::kTypeStatsRead: return {{wire::kTypeStats, wire::Encode(wire::Stats{r.seq, {}})}};
       case wire::kTypeBoardRead: {

@@ -165,6 +165,7 @@ void DefaultsAreThePlans() {
   CHECK(wire::kProto == 2);  // WIRE.md W1 HELLO: proto = 2
   CHECK(Client::kMaxTickets == 64);
   CHECK(Client::kMaxPushes == 16);
+  CHECK(Client::kMaxCatalogPushes == 64);
 }
 
 // Wrong versions: no cut, a cut at 119/121, a range check that drops 0x20 or 0x7E, or keeps 0x7F / high bytes.
@@ -1765,6 +1766,166 @@ void RoomNowWithoutCallback() {
   CHECK(p.log.Has("room for you now (player 66051)"));
 }
 
+// Custom costumes Task 4: initial_catalog is uploaded via CATALOG_SET right after WELCOME on initial sign-in AND
+// again on every reconnect, strictly ahead of any subsequent room request.
+void CatalogInitialAndReconnect() {
+  const std::vector<uint8_t> cat = {0x01, 0x01, 0x00, 0x01, 0x00, 0x08, 0x08, 0x01, 0x01, 0x08};
+  Pair p;
+  CHECK(p.Up([&](ClientConfig* c) { c->initial_catalog = cat; }));
+  // Submit a room search immediately after Start returns: CATALOG_SET must still precede it on the wire.
+  uint32_t t = p.client.Submit(wire::kTypeRoomSearch, SearchBody());
+  CHECK(WaitFor([&] { return p.client.Ready(t); }, 1500));
+  uint8_t ty = 0;
+  std::vector<uint8_t> body;
+  CHECK(p.client.Take(t, &ty, &body) == Client::Poll::kReply && ty == wire::kTypeRoomList);
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeCatalogSet) == 1; }, 1500));
+  {
+    const auto got = p.fake.received();
+    CHECK(got.size() >= 4);
+    if (got.size() >= 4) {
+      CHECK(got[0].type == wire::kTypeHello && got[1].type == wire::kTypeSignin);
+      CHECK(got[2].type == wire::kTypeCatalogSet && got[2].seq == 3 && got[2].conn == 1);
+      auto decoded = wire::DecodeCatalogSet(got[2].body);
+      CHECK(decoded.has_value() && decoded->catalog == cat);
+      CHECK(got[3].type == wire::kTypeRoomSearch && got[3].seq == 4);
+    }
+  }
+  CHECK(WaitFor([&] { return p.client.counters().post_replies >= 1; }, 1500));
+  CHECK(p.client.counters().late_replies == 0 && p.client.counters().post_nonzero == 0);
+  // Lose connection and reconnect: CATALOG_SET is uploaded again right after the new WELCOME.
+  p.fake.CloseConn();
+  CHECK(WaitFor([&] { return p.client.signins() == 2; }, 2000));
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeCatalogSet) == 2; }, 1500));
+  {
+    const auto sets = p.fake.received_of(wire::kTypeCatalogSet);
+    CHECK(sets.size() == 2);
+    if (sets.size() == 2) {
+      CHECK(sets[1].conn == 2 && sets[1].seq == 3);
+      auto decoded = wire::DecodeCatalogSet(sets[1].body);
+      CHECK(decoded.has_value() && decoded->catalog == cat);
+    }
+  }
+  p.client.Stop();
+}
+
+// Custom costumes Task 4: SetLocalCatalog sends a live CATALOG_SET while up, rejects > wire::kMaxCatalog without
+// overwriting the stored catalog (counting encode_failures), supports clearing to empty, and sends the latest valid
+// catalog on reconnect. Post(kTypeCatalogSet, ...) is also accepted by RequestDecodes.
+void CatalogSetLocalLiveAndBounds() {
+  const std::vector<uint8_t> cat1 = {0x01, 0x00};
+  const std::vector<uint8_t> cat2 = {0x01, 0x01, 0x07, 0x01, 0x00, 0x09, 0x09, 0x01, 0x01, 0x09};
+  Pair p;
+  CHECK(p.Up());
+  CHECK(p.fake.count_type(wire::kTypeCatalogSet) == 0);
+  // Live update while connected
+  p.client.SetLocalCatalog(cat1);
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeCatalogSet) == 1; }, 1500));
+  {
+    const auto sets = p.fake.received_of(wire::kTypeCatalogSet);
+    auto d = sets.empty() ? std::nullopt : wire::DecodeCatalogSet(sets[0].body);
+    CHECK(d.has_value() && d->catalog == cat1);
+  }
+  // Oversized catalog rejected: encode_failures increments, nothing sent, stored catalog stays cat1.
+  const uint32_t ef_before = p.client.counters().encode_failures;
+  std::vector<uint8_t> too_big(wire::kMaxCatalog + 1, 0xAB);
+  p.client.SetLocalCatalog(too_big);
+  CHECK(p.client.counters().encode_failures == ef_before + 1);
+  Sleep(100);
+  CHECK(p.fake.count_type(wire::kTypeCatalogSet) == 1);
+  // Reconnect sends cat1 (proving too_big did not overwrite it).
+  p.fake.CloseConn();
+  CHECK(WaitFor([&] { return p.client.signins() == 2; }, 2000));
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeCatalogSet) == 2; }, 1500));
+  {
+    const auto sets = p.fake.received_of(wire::kTypeCatalogSet);
+    auto d = sets.size() >= 2 ? wire::DecodeCatalogSet(sets[1].body) : std::nullopt;
+    CHECK(d.has_value() && d->catalog == cat1 && sets[1].conn == 2);
+  }
+  // Second live update to cat2, then clear to empty: both send live and reconnect sends empty.
+  p.client.SetLocalCatalog(cat2);
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeCatalogSet) == 3; }, 1500));
+  p.client.SetLocalCatalog({});
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeCatalogSet) == 4; }, 1500));
+  {
+    const auto sets = p.fake.received_of(wire::kTypeCatalogSet);
+    auto d2 = sets.size() >= 3 ? wire::DecodeCatalogSet(sets[2].body) : std::nullopt;
+    auto d3 = sets.size() >= 4 ? wire::DecodeCatalogSet(sets[3].body) : std::nullopt;
+    CHECK(d2.has_value() && d2->catalog == cat2);
+    CHECK(d3.has_value() && d3->catalog.empty());
+  }
+  p.fake.CloseConn();
+  CHECK(WaitFor([&] { return p.client.signins() == 3; }, 2000));
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeCatalogSet) == 5; }, 1500));
+  {
+    const auto sets = p.fake.received_of(wire::kTypeCatalogSet);
+    auto d4 = sets.size() >= 5 ? wire::DecodeCatalogSet(sets[4].body) : std::nullopt;
+    CHECK(d4.has_value() && d4->catalog.empty() && sets[4].conn == 3);
+  }
+  // Direct Post(kTypeCatalogSet, ...) is valid too.
+  p.client.Post(wire::kTypeCatalogSet, wire::Encode(wire::CatalogSet{cat2}));
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeCatalogSet) == 6; }, 1500));
+  CHECK(p.client.counters().encode_failures == ef_before + 1);
+  p.client.Stop();
+}
+
+// Custom costumes Task 4: TakeMemberCatalog queues up to kMaxCatalogPushes (64) pushes (separate from kMaxPushes = 16),
+// handles a 15-push full-room burst ahead of MEMBERS with 0 drops, drops oldest on the 65th (counting push_drops),
+// and treats a malformed wire MEMBER_CATALOG frame as a protocol loss.
+void CatalogPushesBounded64() {
+  Pair p;
+  CHECK(p.Up());
+  // Burst of 15 MEMBER_CATALOG pushes + 1 MEMBERS push (full 16-player room join): zero drops.
+  wire::Members ms;
+  ms.sid = SidOf(0x80);
+  ms.verdict = 1;
+  wire::Member self;
+  self.number = 0x010203;
+  self.name = "KASUMI";
+  ms.members.push_back(self);
+  for (uint32_t i = 1; i <= 15; ++i) {
+    wire::MemberCatalog mc;
+    mc.sid = SidOf(0x80);
+    mc.number = 100 + i;
+    mc.catalog = {0x01, 0x00};
+    p.fake.PushMemberCatalog(mc);
+    wire::Member m;
+    m.number = 100 + i;
+    m.name = "P" + std::to_string(i);
+    ms.members.push_back(m);
+  }
+  p.fake.PushMembers(ms);
+  wire::Members got_m;
+  CHECK(WaitFor([&] { return p.client.TakeMembers(&got_m); }, 1500));
+  CHECK(got_m.members.size() == 16);
+  std::vector<uint32_t> numbers;
+  wire::MemberCatalog got_mc;
+  while (p.client.TakeMemberCatalog(&got_mc)) numbers.push_back(got_mc.number);
+  CHECK(numbers.size() == 15);
+  CHECK(numbers.front() == 101 && numbers.back() == 115);
+  CHECK(p.client.counters().push_drops == 0);
+  // 65 MEMBER_CATALOG pushes: oldest (1) dropped, 2..65 kept (64 total), push_drops == 1.
+  for (uint32_t i = 1; i <= 65; ++i) {
+    wire::MemberCatalog mc;
+    mc.sid = SidOf(0x81);
+    mc.number = i;
+    mc.catalog = {uint8_t(i)};
+    p.fake.PushMemberCatalog(mc);
+  }
+  CHECK(WaitFor([&] { return p.client.counters().push_drops == 1; }, 1500));
+  uint32_t n = 0, first = 0, last = 0;
+  while (p.client.TakeMemberCatalog(&got_mc)) {
+    if (n == 0) first = got_mc.number;
+    last = got_mc.number;
+    ++n;
+  }
+  CHECK(n == 64 && first == 2 && last == 65);
+  // Malformed MEMBER_CATALOG wire frame (too short: 3 bytes) closes connection as a loss and reconnects.
+  p.fake.SendFrame(wire::kTypeMemberCatalog, {0x01, 0x02, 0x03});
+  CHECK(WaitFor([&] { return p.client.counters().losses == 1; }, 1500));
+  CHECK(WaitFor([&] { return p.client.signins() == 2; }, 2000));
+  p.client.Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1829,6 +1990,9 @@ int main() {
   RoomNowRetryNoStatsNoTickets();
   RoomNowRetryStopIsQuick();
   RoomNowWithoutCallback();
+  CatalogInitialAndReconnect();
+  CatalogSetLocalLiveAndBounds();
+  CatalogPushesBounded64();
   std::printf("note: run took %lld ms\n", MsSince(t0));
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

@@ -7,6 +7,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <system_error>
 #include <utility>
 
@@ -78,6 +79,10 @@ struct Process {
   std::filesystem::path identity_file;
   std::mutex name_mu;
   std::string pending_name;
+  // Custom costumes: local catalog index + encoded bytes for AtPostSetup and live updates (leaf mutex).
+  std::mutex catalog_mu;
+  std::shared_ptr<const catalog::LocalIndex> local_catalog_index;
+  std::vector<uint8_t> local_catalog_bytes;
 };
 
 // Fix round 1 (R158, F1), fix round 2 (R163, N1/N2): the unsent file as the client's outbox, keeping Boards' pending
@@ -404,6 +409,10 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
   if (!p.client) p.client = new Client;
   ClientConfig config = ConfigFor(sw);
   if (p.reconnect_for_test) config.reconnect_ms = *p.reconnect_for_test;  // Task 14 test seam; never in the game
+  {
+    std::lock_guard<std::mutex> l(p.catalog_mu);
+    config.initial_catalog = p.local_catalog_bytes;
+  }
   // Task 16a (R126): the unsent stats writes, loaded BEFORE the client's thread exists; the client sends them first
   if (!p.unsent) p.unsent = new Unsent(UnsentFile(user_data), log);
   const size_t kept = p.unsent->Load();
@@ -618,6 +627,11 @@ void ResetForTest() {
     std::lock_guard<std::mutex> l(p.name_mu);
     p.pending_name.clear();
   }
+  {
+    std::lock_guard<std::mutex> l(p.catalog_mu);
+    p.local_catalog_index.reset();
+    p.local_catalog_bytes.clear();
+  }
   p.log = nullptr;
   p.notices_asked.store(0);
   p.notices_taken.store(0);
@@ -782,6 +796,9 @@ struct Rooms {
   // this sid even after a create or join of another sid moved `sid` away, except a leave while gate_host (R105)
   uint64_t gate_sid = 0;
   bool gate_host = false;
+  // Custom costumes: decoded remote peer catalogs scoped to current `sid`, plus once-per-peer bad-catalog log guard.
+  std::map<uint32_t, catalog::Catalog> member_catalogs;
+  std::set<uint32_t> bad_catalog_logged;
 };
 
 Rooms& RM() {
@@ -828,6 +845,8 @@ void EndRoomLocked(Rooms& r, uint64_t sid) {
   r.hosting = r.member = false;
   r.rejoin = r.rejoin_now = false;
   r.members.reset();
+  r.member_catalogs.clear();
+  r.bad_catalog_logged.clear();
   r.joined.reset();  // Task 15
 }
 
@@ -854,7 +873,37 @@ void GateOffLocked(Rooms& r, const char* cause, uint64_t sid, std::vector<std::s
 }
 
 // The pushes (OnFrame steps 3 and 4, and FinishJoin, PR-14b). Under mu.
+// Step 3a drains MEMBER_CATALOG strictly before Step 3b drains MEMBERS so newly arrived peer catalogs are cached
+// before MEMBERS exposes those peers to the game/carrier.
 void DrainPushesLocked(Rooms& r, Client& c, std::vector<std::string>& lines) {
+  const uint32_t own = Number();
+  wire::MemberCatalog mc;
+  while (c.TakeMemberCatalog(&mc)) {
+    if (r.sid == 0 || SidValue(mc.sid) != r.sid) {
+      ++r.counters.catalogs_dropped;
+      continue;
+    }
+    if (mc.number == 0 || mc.number == own) continue;
+    if (mc.catalog.empty()) {
+      r.member_catalogs.erase(mc.number);
+      continue;
+    }
+    std::optional<catalog::Catalog> decoded = catalog::Decode(mc.catalog);
+    if (!decoded) {
+      r.member_catalogs.erase(mc.number);
+      ++r.counters.catalogs_bad;
+      if (r.bad_catalog_logged.size() < 64 && r.bad_catalog_logged.insert(mc.number).second) {
+        lines.push_back("rooms: bad catalog from player " + std::to_string(mc.number));
+      }
+      continue;
+    }
+    if (decoded->entries.empty()) {
+      r.member_catalogs.erase(mc.number);
+    } else if (r.member_catalogs.contains(mc.number) || r.member_catalogs.size() < 64) {
+      r.member_catalogs[mc.number] = std::move(*decoded);
+    }
+  }
+  bool accepted_members = false;
   wire::Members m;
   while (c.TakeMembers(&m)) {
     for (wire::Member& x : m.members) x.name = SanitiseName(x.name);
@@ -864,10 +913,22 @@ void DrainPushesLocked(Rooms& r, Client& c, std::vector<std::string>& lines) {
     }
     r.token = m.token;
     r.members = m;
+    accepted_members = true;
     if (Carrier* k = TheCarrier()) k->SetRoom(m);
     std::string numbers;
     for (const wire::Member& x : m.members) numbers += (numbers.empty() ? "" : ",") + std::to_string(x.number);
     lines.push_back("rooms: members " + std::to_string(m.members.size()) + " (players " + numbers + ")");
+  }
+  if (accepted_members && r.members) {
+    for (auto it = r.member_catalogs.begin(); it != r.member_catalogs.end();) {
+      const bool present = std::any_of(r.members->members.begin(), r.members->members.end(),
+                                       [num = it->first](const wire::Member& x) { return x.number == num; });
+      if (!present) {
+        it = r.member_catalogs.erase(it);
+      } else {
+        ++it;
+      }
+    }
   }
   wire::RoomGone g;
   while (c.TakeRoomGone(&g)) {
@@ -951,6 +1012,8 @@ void ResetRoomsForTest() {
   r.joined.reset();
   r.gate_sid = 0;  // Task 26 I1
   r.gate_host = false;
+  r.member_catalogs.clear();
+  r.bad_catalog_logged.clear();
 }
 
 void SetClockForTest(std::function<uint32_t()> now_ms) {
@@ -991,7 +1054,11 @@ uint32_t BeginCreate(uint64_t sid, const rp::meet::Record& record, std::span<con
     h.pub = pub;
     h.priv = priv;
     r.held[t] = std::move(h);
-    if (r.sid != sid) r.members.reset();
+    if (r.sid != sid) {
+      r.members.reset();
+      r.member_catalogs.clear();
+      r.bad_catalog_logged.clear();
+    }
     fire = r.sid == 0 && sid != 0;
     r.sid = sid;
     r.hosting = r.member = false;
@@ -1033,7 +1100,11 @@ uint32_t BeginJoin(uint64_t sid) {
     h.call_ms = now;
     h.sid = sid;
     r.held[t] = std::move(h);
-    if (r.sid != sid) r.members.reset();
+    if (r.sid != sid) {
+      r.members.reset();
+      r.member_catalogs.clear();
+      r.bad_catalog_logged.clear();
+    }
     fire = r.sid == 0;  // sid != 0 (checked above)
     r.sid = sid;
     r.hosting = r.member = false;
@@ -1687,6 +1758,42 @@ RoomCounters Counters() {
   Rooms& r = RM();
   std::lock_guard<std::mutex> l(r.mu);
   return r.counters;
+}
+
+void SetLocalCatalogIndex(catalog::LocalIndex index, std::vector<uint8_t> encoded) {
+  auto sp = std::make_shared<const catalog::LocalIndex>(std::move(index));
+  {
+    Process& p = P();
+    std::lock_guard<std::mutex> l(p.catalog_mu);
+    p.local_catalog_index = std::move(sp);
+    p.local_catalog_bytes = encoded;
+  }
+  if (Client* c = TheClient()) c->SetLocalCatalog(std::move(encoded));
+}
+
+std::shared_ptr<const catalog::LocalIndex> LocalCatalogIndex() {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.catalog_mu);
+  return p.local_catalog_index;
+}
+
+std::optional<catalog::Catalog> MemberCatalogCopy(uint32_t number) {
+  Rooms& r = RM();
+  std::lock_guard<std::mutex> l(r.mu);
+  if (r.sid == 0) return std::nullopt;
+  const auto it = r.member_catalogs.find(number);
+  if (it == r.member_catalogs.end() || it->second.entries.empty()) return std::nullopt;
+  return it->second;
+}
+
+bool AnyRemoteOutfits() {
+  Rooms& r = RM();
+  std::lock_guard<std::mutex> l(r.mu);
+  if (r.sid == 0) return false;
+  for (const auto& [num, cat] : r.member_catalogs) {
+    if (catalog::HasAnyOutfits(cat)) return true;
+  }
+  return false;
 }
 
 namespace {

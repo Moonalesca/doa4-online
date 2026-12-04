@@ -2159,6 +2159,272 @@ static void RoomPingsCarrier() {
   live::ResetForTest();
 }
 
+// Custom costumes Task 4 helpers
+static doa4::rpo::catalog::Catalog MakeSimpleCatalog(uint8_t ch, uint8_t cos_idx, uint8_t first_model,
+                                                     uint8_t underwear, uint8_t rows, uint8_t id_seed) {
+  doa4::rpo::catalog::Catalog cat;
+  doa4::rpo::catalog::CatalogEntry e;
+  e.character = ch;
+  e.kind = doa4::rpo::catalog::EntryKind::kCustomAppended;
+  e.costume_index = cos_idx;
+  e.first_model = first_model;
+  e.underwear = underwear;
+  e.rows = rows;
+  e.identity.fill(id_seed);
+  cat.entries.push_back(e);
+  return cat;
+}
+
+// Task 4: OnFrame and FinishJoin drain MEMBER_CATALOG strictly before MEMBERS, cache valid catalogs for the current
+// sid, ignore wrong sid (catalogs_dropped) and own number, and reflect them immediately in MemberCatalogCopy and
+// AnyRemoteOutfits.
+static void CatalogOnFrameAndMemberOrder() {
+  namespace cat = doa4::rpo::catalog;
+  FakeServer fake({});
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake));
+  CHECK(!live::AnyRemoteOutfits());
+  CHECK(!live::MemberCatalogCopy(kHostNumber).has_value());
+  // Join room: push MEMBER_CATALOG + MEMBERS before releasing ROOM_JOINED so FinishJoin drains both in order.
+  fake.HoldReplies(wire::kTypeRoomJoined);
+  At(1000);
+  const uint32_t jt = live::BeginJoin(kRoomSid);
+  CHECK(jt != 0);
+  CHECK(WaitUntil([&] { return fake.held_count(wire::kTypeRoomJoined) == 1; }, 500));
+  const cat::Catalog host_cat = MakeSimpleCatalog(0, 8, 8, 2, 3, 0xAA);  // DOA2U multi-variant outfit
+  const cat::Catalog other_cat = MakeSimpleCatalog(1, 6, 6, 1, 1, 0xBB);  // single-variant custom costume
+  // Wrong sid catalog -> dropped & counted.
+  fake.PushMemberCatalog(wire::MemberCatalog{live::SidBytes(0x8099999999999999ull), kHostNumber, cat::Encode(host_cat)});
+  // Own number catalog -> ignored.
+  fake.PushMemberCatalog(wire::MemberCatalog{live::SidBytes(kRoomSid), 0x010203, cat::Encode(host_cat)});
+  // Valid peer catalogs ahead of MEMBERS.
+  fake.PushMemberCatalog(wire::MemberCatalog{live::SidBytes(kRoomSid), kHostNumber, cat::Encode(host_cat)});
+  fake.PushMemberCatalog(wire::MemberCatalog{live::SidBytes(kRoomSid), 0x0A0B0D, cat::Encode(other_cat)});
+  wire::Members ms;
+  ms.sid = live::SidBytes(kRoomSid);
+  ms.token = Tok77();
+  ms.members = {M(kHostNumber, "HOST", 1), M(0x010203, "ME", 0), M(0x0A0B0D, "PEER", 0)};
+  fake.PushMembers(ms);
+  fake.ReleaseReplies(wire::kTypeRoomJoined);
+  CHECK(WaitUntil([&] { return live::Ready(jt); }, 500));
+  CHECK(live::FinishJoin(jt) == 0);
+  // Immediately after FinishJoin (before even calling OnFrame), both peer catalogs are cached and ready!
+  CHECK(live::Counters().catalogs_dropped == 1);
+  CHECK(!live::MemberCatalogCopy(0x010203).has_value());
+  const auto got_host = live::MemberCatalogCopy(kHostNumber);
+  const auto got_other = live::MemberCatalogCopy(0x0A0B0D);
+  CHECK(got_host.has_value() && *got_host == host_cat);
+  CHECK(got_other.has_value() && *got_other == other_cat);
+  CHECK(live::AnyRemoteOutfits());
+  live::ResetForTest();
+}
+
+// Task 4 (Review Focus 3): Mid-room MEMBER_CATALOG overwrites an existing peer's catalog in place, and an empty
+// catalog (empty bytes OR empty v1 catalog {1, 0}) clears it.
+static void CatalogLiveOverwriteAndClear() {
+  namespace cat = doa4::rpo::catalog;
+  FakeServer fake({});
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake));
+  const uint64_t sid = HostWithJoiner(fake, 1000);
+  const cat::Catalog single_cat = MakeSimpleCatalog(2, 7, 7, 1, 1, 0x11);
+  const cat::Catalog outfit_cat = MakeSimpleCatalog(2, 7, 7, 1, 4, 0x22);
+  // First push: single-variant custom costume (AnyRemoteOutfits stays false).
+  fake.PushMemberCatalog(wire::MemberCatalog{live::SidBytes(sid), kHostNumber, cat::Encode(single_cat)});
+  CHECK(WaitUntil([&] {
+    Frame(1002);
+    return live::MemberCatalogCopy(kHostNumber).has_value();
+  }, 500));
+  CHECK(*live::MemberCatalogCopy(kHostNumber) == single_cat);
+  CHECK(!live::AnyRemoteOutfits());
+  // Overwrite in place with DOA2U outfit catalog: AnyRemoteOutfits becomes true.
+  fake.PushMemberCatalog(wire::MemberCatalog{live::SidBytes(sid), kHostNumber, cat::Encode(outfit_cat)});
+  CHECK(WaitUntil([&] {
+    Frame(1003);
+    const auto c = live::MemberCatalogCopy(kHostNumber);
+    return c.has_value() && *c == outfit_cat;
+  }, 500));
+  CHECK(live::AnyRemoteOutfits());
+  // Empty byte payload clears the peer's catalog.
+  fake.PushMemberCatalog(wire::MemberCatalog{live::SidBytes(sid), kHostNumber, {}});
+  CHECK(WaitUntil([&] {
+    Frame(1004);
+    return !live::MemberCatalogCopy(kHostNumber).has_value();
+  }, 500));
+  CHECK(!live::AnyRemoteOutfits());
+  // Restore, then clear with valid empty v1 catalog ({1, 0}).
+  fake.PushMemberCatalog(wire::MemberCatalog{live::SidBytes(sid), kHostNumber, cat::Encode(outfit_cat)});
+  CHECK(WaitUntil([&] {
+    Frame(1005);
+    return live::AnyRemoteOutfits();
+  }, 500));
+  fake.PushMemberCatalog(wire::MemberCatalog{live::SidBytes(sid), kHostNumber, cat::Encode(cat::Catalog{})});
+  CHECK(WaitUntil([&] {
+    Frame(1006);
+    return !live::MemberCatalogCopy(kHostNumber).has_value();
+  }, 500));
+  CHECK(!live::AnyRemoteOutfits());
+  live::ResetForTest();
+}
+
+// Task 4 (Review Focus 1): Malformed MEMBER_CATALOG bytes are logged once per peer, increment catalogs_bad, never
+// crash, and erase any prior catalog for that peer so retail fill-in applies.
+static void CatalogCorruptRejectedAndLogged() {
+  namespace cat = doa4::rpo::catalog;
+  FakeServer fake({});
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake));
+  const uint64_t sid = HostWithJoiner(fake, 1000);
+  const cat::Catalog good_cat = MakeSimpleCatalog(0, 8, 8, 2, 2, 0x33);
+  fake.PushMemberCatalog(wire::MemberCatalog{live::SidBytes(sid), kHostNumber, cat::Encode(good_cat)});
+  CHECK(WaitUntil([&] {
+    Frame(1002);
+    return live::AnyRemoteOutfits();
+  }, 500));
+  g_log.Take();
+  // Send corrupt bytes (wrong version 99 + truncated garbage) for kHostNumber.
+  fake.PushMemberCatalog(wire::MemberCatalog{live::SidBytes(sid), kHostNumber, {99, 1, 0xFF}});
+  CHECK(WaitUntil([&] {
+    Frame(1003);
+    return live::Counters().catalogs_bad == 1;
+  }, 500));
+  CHECK(!live::MemberCatalogCopy(kHostNumber).has_value());
+  CHECK(!live::AnyRemoteOutfits());
+  const auto lines1 = g_log.Take();
+  CHECK(Has(lines1, "rooms: bad catalog from player " + std::to_string(kHostNumber)));
+  // A second corrupt catalog from the same peer increments catalogs_bad without logging a duplicate line.
+  fake.PushMemberCatalog(wire::MemberCatalog{live::SidBytes(sid), kHostNumber, {0x01, 0x05}});
+  CHECK(WaitUntil([&] {
+    Frame(1004);
+    return live::Counters().catalogs_bad == 2;
+  }, 500));
+  const auto lines2 = g_log.Take();
+  CHECK(!AnyHolds(lines2, "bad catalog from player"));
+  live::ResetForTest();
+}
+
+// Task 4: Departed members in updated MEMBERS are pruned from member_catalogs_; leaving/deleting/undelivered/switching
+// room sid clears all remote catalogs and resets AnyRemoteOutfits().
+static void CatalogPrunedAndRoomScoped() {
+  namespace cat = doa4::rpo::catalog;
+  FakeServer fake({});
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake));
+  const uint64_t sid = HostWithJoiner(fake, 1000);
+  const cat::Catalog outfit_cat = MakeSimpleCatalog(0, 8, 8, 2, 2, 0x44);
+  const cat::Catalog plain_cat = MakeSimpleCatalog(1, 6, 6, 1, 1, 0x55);
+  // Two remote members in room: kHostNumber (DOA2U outfit) and 0x0A0B0D (plain custom).
+  fake.PushMemberCatalog(wire::MemberCatalog{live::SidBytes(sid), kHostNumber, cat::Encode(outfit_cat)});
+  fake.PushMemberCatalog(wire::MemberCatalog{live::SidBytes(sid), 0x0A0B0D, cat::Encode(plain_cat)});
+  wire::Members both;
+  both.sid = live::SidBytes(sid);
+  both.token = Tok77();
+  both.members = {M(0x010203, "ME", 1), M(kHostNumber, "P1", 0), M(0x0A0B0D, "P2", 0)};
+  fake.PushMembers(both);
+  CHECK(WaitUntil([&] {
+    Frame(1002);
+    const auto m = live::CurrentMembers();
+    return m && m->members.size() == 3;
+  }, 500));
+  CHECK(live::MemberCatalogCopy(kHostNumber).has_value() && live::MemberCatalogCopy(0x0A0B0D).has_value());
+  CHECK(live::AnyRemoteOutfits());
+  // kHostNumber departs -> pruned by updated MEMBERS; 0x0A0B0D remains, AnyRemoteOutfits drops to false.
+  wire::Members one_left;
+  one_left.sid = live::SidBytes(sid);
+  one_left.token = Tok77();
+  one_left.members = {M(0x010203, "ME", 1), M(0x0A0B0D, "P2", 0)};
+  fake.PushMembers(one_left);
+  CHECK(WaitUntil([&] {
+    Frame(1003);
+    const auto m = live::CurrentMembers();
+    return m && m->members.size() == 2;
+  }, 500));
+  CHECK(!live::MemberCatalogCopy(kHostNumber).has_value());
+  CHECK(live::MemberCatalogCopy(0x0A0B0D).has_value());
+  CHECK(!live::AnyRemoteOutfits());
+  // Host deletes room -> all remote catalogs cleared.
+  live::Report(wire::kTypeRoomDelete, sid);
+  CHECK(live::CurrentSid() == 0);
+  CHECK(!live::MemberCatalogCopy(0x0A0B0D).has_value());
+  CHECK(!live::AnyRemoteOutfits());
+  // Join room, receive catalog, then switch to a new sid via BeginJoin -> old sid's catalog cleared.
+  At(2000);
+  const uint32_t jt1 = live::BeginJoin(kRoomSid);
+  CHECK(WaitUntil([&] { return live::Ready(jt1); }, 500));
+  CHECK(live::FinishJoin(jt1) == 0);
+  fake.PushMemberCatalog(wire::MemberCatalog{live::SidBytes(kRoomSid), kHostNumber, cat::Encode(outfit_cat)});
+  CHECK(WaitUntil([&] {
+    Frame(2001);
+    return live::AnyRemoteOutfits();
+  }, 500));
+  const uint64_t sid2 = 0x8022334455667788ull;
+  const uint32_t jt2 = live::BeginJoin(sid2);
+  CHECK(jt2 != 0 && live::CurrentSid() == sid2);
+  CHECK(!live::MemberCatalogCopy(kHostNumber).has_value());
+  CHECK(!live::AnyRemoteOutfits());
+  CHECK(WaitUntil([&] { return live::Ready(jt2); }, 500));
+  CHECK(live::FinishJoin(jt2) == 0);
+  // Receive catalog in sid2, then UndeliveredCreate -> cleared.
+  fake.PushMemberCatalog(wire::MemberCatalog{live::SidBytes(sid2), kHostNumber, cat::Encode(outfit_cat)});
+  CHECK(WaitUntil([&] {
+    Frame(2002);
+    return live::AnyRemoteOutfits();
+  }, 500));
+  live::UndeliveredCreate(jt2);
+  CHECK(live::CurrentSid() == 0);
+  CHECK(!live::MemberCatalogCopy(kHostNumber).has_value());
+  CHECK(!live::AnyRemoteOutfits());
+  live::ResetForTest();
+}
+
+// Task 4: SetLocalCatalogIndex stores LocalIndex safely (shared_ptr stays valid across updates), passes initial
+// encoded bytes through AtPostSetup -> ClientConfig::initial_catalog, and pushes live updates when online.
+static void CatalogLocalIndexStartupAndLive() {
+  namespace cat = doa4::rpo::catalog;
+  FakeServer fake({});
+  CHECK(fake.Start());
+  GateFresh();
+  live::ResetForTest();
+  CHECK(live::LocalCatalogIndex() == nullptr);
+  cat::LocalStartupFacts facts{};
+  facts.retail_max.fill(6);
+  const cat::Catalog cat1 = MakeSimpleCatalog(0, 6, 6, 1, 2, 0x77);
+  const Bytes enc1 = cat::Encode(cat1);
+  live::SetLocalCatalogIndex(cat::BuildLocalIndex(cat1, facts), enc1);
+  const auto snap1 = live::LocalCatalogIndex();
+  CHECK(snap1 != nullptr && snap1->catalog == cat1);
+  // AtPostSetup (without ResetForTest, which clears local_catalog_index_) uploads enc1 right after WELCOME.
+  g_log.Take();
+  const live::StartReport r =
+      live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), g_ud, g_log.Sink());
+  CHECK(r.start == live::Start::kOnline);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeCatalogSet).size() == 1; }, 500));
+  {
+    const auto sets = fake.received_of(wire::kTypeCatalogSet);
+    const auto d = sets.empty() ? std::nullopt : wire::DecodeCatalogSet(sets[0].body);
+    CHECK(d && d->catalog == enc1);
+  }
+  // Live update while online: old shared_ptr snap1 stays intact, new LocalCatalogIndex reflects cat2, server gets cat2.
+  const cat::Catalog cat2 = MakeSimpleCatalog(3, 6, 6, 2, 2, 0x88);
+  const Bytes enc2 = cat::Encode(cat2);
+  live::SetLocalCatalogIndex(cat::BuildLocalIndex(cat2, facts), enc2);
+  const auto snap2 = live::LocalCatalogIndex();
+  CHECK(snap1->catalog == cat1);
+  CHECK(snap2 != nullptr && snap2->catalog == cat2);
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeCatalogSet).size() == 2; }, 500));
+  {
+    const auto sets = fake.received_of(wire::kTypeCatalogSet);
+    const auto d = sets.size() >= 2 ? wire::DecodeCatalogSet(sets[1].body) : std::nullopt;
+    CHECK(d && d->catalog == enc2);
+  }
+  live::ResetForTest();
+  CHECK(live::LocalCatalogIndex() == nullptr);
+}
+
 int main() {
   InitialValues();
   Pure();
@@ -2212,6 +2478,11 @@ int main() {
   EndNoticeWithDropSwitch();
   RoomPingsRows();  // release plan 3, item 6
   RoomPingsCarrier();
+  CatalogOnFrameAndMemberOrder();     // custom costumes Task 4
+  CatalogLiveOverwriteAndClear();
+  CatalogCorruptRejectedAndLogged();
+  CatalogPrunedAndRoomScoped();
+  CatalogLocalIndexStartupAndLive();
 
   live::SetRoomStartedHook({});
   live::SetClockForTest({});
