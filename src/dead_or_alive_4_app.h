@@ -709,6 +709,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     // DOA4 title-layer defaults (overridden by TOML, env, or CLI).
     (void)settings.SetText(rex::SettingLayer::kTitle, "ui.title", doa4::display::kWindowTitle);
     (void)settings.SetText(rex::SettingLayer::kTitle, "ui.fullscreen", "false");
+    (void)settings.SetText(rex::SettingLayer::kTitle, "ui.video_mode_width", "1280");
+    (void)settings.SetText(rex::SettingLayer::kTitle, "ui.video_mode_height", "720");
     (void)settings.SetText(rex::SettingLayer::kTitle, "apu.limiter", "true");
     const std::filesystem::path default_ud = rex::platform::GetUserFolder() / std::string(GetName());
     (void)REX_PATHS().user_root.Set(rex::SettingLayer::kTitle, default_ud);
