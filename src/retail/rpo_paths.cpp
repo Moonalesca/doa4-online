@@ -81,6 +81,12 @@ void PathState::OnDirectAnswer(uint32_t now_ms) {
   }
 }
 
+void PathState::OnDirectTraffic(uint32_t now_ms) {
+  // Valid authenticated direct game traffic proves the path is still alive even when the shared probe cap throttles
+  // probes in a busy room. Never switches kRelay -> kDirect (that still requires 3 fresh direct probe answers).
+  if (path_ == Path::kDirect) last_direct_ = now_ms;
+}
+
 void PathState::OnTick(uint32_t now_ms) {
   if (path_ != Path::kDirect) return;
   if (uint32_t(now_ms - last_direct_) >= kSilenceMs) {

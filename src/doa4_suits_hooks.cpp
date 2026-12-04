@@ -134,6 +134,9 @@
 #include "retail/rpo_costume_gate.h"
 #include "generated/default/dead_or_alive_4_init.h"
 
+REXCVAR_DECLARE(int32_t, doa4_bust_age);
+REXCVAR_DECLARE(bool, doa4_bust_age_on);
+
 extern "C" {
 REX_EXTERN(__imp__sub_82373E50);
 REX_EXTERN(__imp__sub_823701F0);
@@ -1216,13 +1219,14 @@ int AgeWanted() {
       // menu writes the box, then the age; Review Focus 1). Vanilla mode does not change this: in vanilla mode a lobby
       // leaves out the colour and swimsuit rows and refuses the import; tweaks and Age follow their own boxes
       // (doa4_vanilla.h).
-      const int32_t raw = rex::cvar::Query<int32_t>("doa4_bust_age");
-      const bool box = rex::cvar::Query<bool>("doa4_bust_age_on");
+      const int32_t raw = REXCVAR_GET(doa4_bust_age);
+      const bool box = REXCVAR_GET(doa4_bust_age_on);
       s = bust::LineSetting(raw, box);
     }
   }
   const int age = bust::WantedAge(s);
-  if (g_last_wanted.exchange(age, std::memory_order_relaxed) != age &&
+  if (g_last_wanted.load(std::memory_order_relaxed) != age &&
+      g_last_wanted.exchange(age, std::memory_order_relaxed) != age &&
       g_wanted_logs.fetch_add(1, std::memory_order_relaxed) < 40) {
     REXLOG_INFO("[doa4][SUITS] bust age: wanted {} (age {}, box {}, session {}, flip {})", age, s.age, s.on,
                 from_session, flip);
@@ -1248,6 +1252,8 @@ REX_HOOK_RAW(sub_82373E50) {
         if (g_seen_at_18.Add(mpp)) {
           REXLOG_INFO("[doa4][SUITS] bust age: candidate block {:#x} seen at 18, not tagged", mpp);
         }
+      } else if (tagged && (mem.ReadU32(mpp + 0x2C) & 0xFFu) == uint32_t(age)) {
+        // Already tagged and already at the wanted age: RescaleTagged is a no-op and tagged blocks never FollowPins.
       } else {
         const float retail_full = RetailFull();
         std::lock_guard<std::mutex> lock(g_bust_mutex);

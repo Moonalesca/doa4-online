@@ -634,12 +634,17 @@ std::string HostWaitingHint(uint16_t port, RouterOutcome o) {
 // =====================================================================================================
 
 int DelayFromRtt(int rtt_ms) {
-  long long frames;
-  if (rtt_ms < 0) frames = 10;  // retail: no QoS measurement -> 10
-  else if (rtt_ms <= 33) frames = 2;
-  // retail also says >= 266 ms -> 10; that, like the formula's 9 at 266 and 10 from 267, lies above the clamp
-  else frames = (static_cast<long long>(rtt_ms) * 2997 + 199999) / 100000;
-  return int(std::clamp(frames, 1LL, 8LL));
+  // Calibrated to the send-before-wait / GekkoNet one-way transit budget ((D + 1) * 16.67 - W_sim) with ~8-15 ms
+  // jitter margin: saves 1-2 frames vs Xbox 360 retail's conservative wait-before-send table while keeping 60 fps.
+  if (rtt_ms < 0) return 8;  // no measurement: cap at 8
+  if (rtt_ms <= 25) return 1;
+  if (rtt_ms <= 65) return 2;
+  if (rtt_ms <= 105) return 3;
+  if (rtt_ms <= 140) return 4;
+  if (rtt_ms <= 175) return 5;
+  if (rtt_ms <= 210) return 6;
+  if (rtt_ms <= 245) return 7;
+  return 8;
 }
 
 int RoomAutoDelay(int rtt_ms, int offset) {

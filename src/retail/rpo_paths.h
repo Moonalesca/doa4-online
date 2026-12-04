@@ -70,8 +70,9 @@ class PathState {  // one per room member; the carrier calls it under its own mu
   static constexpr uint32_t kSilenceMs = 1500;       // fall back when now - last >= 1500
 
   void OnIntroduced(const np::rules::Endpoint& ep, bool usable, uint32_t now_ms);
-  void OnDirectAnswer(uint32_t now_ms);  // a chan 2 answer received as DIRECT to a probe we sent as DIRECT (F4)
-  void OnTick(uint32_t now_ms);          // applies the silence fall-back
+  void OnDirectAnswer(uint32_t now_ms);   // a chan 2 answer received as DIRECT to a probe we sent as DIRECT (F4)
+  void OnDirectTraffic(uint32_t now_ms);  // a valid kChanGame packet received DIRECT: refreshes liveness on kDirect only
+  void OnTick(uint32_t now_ms);           // applies the silence fall-back
   Path Current() const;
   bool EndpointUsable() const;  // the verdict passed at the last OnIntroduced; false before any
   const np::rules::Endpoint& endpoint() const;

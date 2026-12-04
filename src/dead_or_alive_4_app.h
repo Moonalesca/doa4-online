@@ -134,11 +134,26 @@
 #include "retail/rpo_match.h"
 
 REXCVAR_DECLARE(bool, log_noisy);
+REXCVAR_DECLARE(bool, doa4_show_fps);
+REXCVAR_DECLARE(bool, netplay_match_box);
+
+inline bool CachedMnkMode() {
+  static std::atomic<bool> value{false};
+  static std::once_flag init;
+  std::call_once(init, [] {
+    value.store(rex::cvar::Query<bool>("mnk_mode"), std::memory_order_relaxed);
+    rex::cvar::RegisterChangeCallback("mnk_mode", [](std::string_view, std::string_view v) {
+      value.store(v == "true" || v == "1" || v == "yes", std::memory_order_relaxed);
+    });
+  });
+  return value.load(std::memory_order_relaxed);
+}
 
 extern "C" void doa4_arm_shutdown_watchdog();       // doa4_app_hooks.cpp
 extern "C" void doa4_wait_for_previous_instance();  // doa4_app_hooks.cpp
 extern "C" void doa4_idle_waits_attach(rex::graphics::CommandProcessor* cp);  // doa4_idle_waits.cpp
 extern "C" void doa4_file_readers_log(const char* when);  // doa4_file_readers.cpp: the file-table readers' counts
+extern "C" void doa4_set_fiber_beat_enabled(bool on);     // doa4_debug_hooks.cpp: gate fiber beat/prof diagnostics
 
 // Hotkeys Task 5, the typing gate (spec K3, HK6, HK28): an input listener between the ImGui drawer (z-order 64) and the
 // SDK's binds (ReXApp, 0) and the keyboard-as-controller driver (0). The window calls the highest z-order first and stops
@@ -185,7 +200,7 @@ class TypingGate : public rex::ui::WindowInputListener {
       return;
     }
     // the gate is open for this key-down (6c: the same GateSwallows answer, not a second derivation)
-    if (guide_key && rex::cvar::Query<bool>("mnk_mode") && is_event_key(rex::cvar::Query<std::string>("keybind_guide"))) {
+    if (guide_key && CachedMnkMode() && is_event_key(rex::cvar::Query<std::string>("keybind_guide"))) {
       e.set_handled(true);
       if (!e.prev_state()) guide_key();  // an auto-repeat of the held key toggles nothing
     }
@@ -976,27 +991,25 @@ class DeadOrAlive4App : public rex::ReXApp {
       // guest code runs; reads doa4_idle_waits once.
       rex::Runtime* rt = runtime();
       auto* graphics = rt ? dynamic_cast<rex::graphics::GraphicsSystem*>(rt->graphics_system()) : nullptr;
-      doa4_idle_waits_attach(graphics ? graphics->command_processor() : nullptr);
-    }
+      auto* cp = graphics ? graphics->command_processor() : nullptr;
+      doa4_idle_waits_attach(cp);
 
-    // Photo/snapshot capture reads the rendered frame back from GUEST memory.
-    // rexglue's GPU defaults readback_resolve="none", so render-to-texture
-    // resolve results never get copied from the host GPU into guest RAM — the
-    // in-match photo buffer stays zeroed and saved photos come out solid black.
-    // Enable readback so the captured frame reaches CPU memory.
-    //
-    // Mode = "some": copy a resolve result to guest RAM only ON DEMAND (when the
-    // CPU/texture cache actually reads that region). "fast" (copy EVERY frame)
-    // also fixes the black photo but continuously overwrites the save-slot
-    // preview surfaces with the live capture, so every saved slot's thumbnail
-    // showed the most recent photo. "some" copies only when the save path reads
-    // the captured frame, which keeps photos working without that overwrite —
-    // and stays cheaper than "full" (per-resolve sync stall that hurts gameplay).
-    if (rex::cvar::SetFlagByName("readback_resolve", "some")) {
-      REXLOG_INFO("[doa4][GPU] readback_resolve=some (enables photo/snapshot "
-                  "framebuffer capture)");
-    } else {
-      REXLOG_WARN("[doa4][GPU] failed to set readback_resolve cvar");
+      // Photo/snapshot capture reads the rendered frame back from guest memory,
+      // while normal gameplay does not read resolved render targets from the CPU.
+      // In the D3D12 backend, readback_resolve="some" still runs the resolve
+      // downscale compute pass (when scaled >1x), 4 barriers, and a PCIe readback
+      // copy on every resolve every frame (plus pipeline stalls on new targets).
+      // Keep readback_resolve="none" during normal play and toggle "some" on demand
+      // on the GPU command thread only while kSnapshotStateAddress (0x831013D8) != 0,
+      // unless the user explicitly configured readback_resolve.
+      if (rex::cvar::HasNonDefaultValue("readback_resolve")) {
+        doa4::photo::InstallReadbackCommandProcessor(nullptr, false);
+        REXLOG_INFO("[doa4][GPU] readback_resolve={} (user override; on-demand toggle off)",
+                    rex::cvar::Query<std::string>("readback_resolve"));
+      } else {
+        doa4::photo::InstallReadbackCommandProcessor(cp, cp != nullptr);
+        REXLOG_INFO("[doa4][GPU] readback_resolve=none (on-demand 'some' during photo/snapshot capture)");
+      }
     }
     StartUpdateNotice();  // after StartNetplaySession (np::Active is known); the check runs on its own thread
   }
@@ -1737,10 +1750,10 @@ class DeadOrAlive4App : public rex::ReXApp {
 
   doa4::NetOverlay::Content NetOverlayContent() {
     namespace ov = doa4::online_view;
-    const ov::In in = OnlineViewIn(false);
+    const bool in_session = InOnlineSession();
     ov::Ending ending = ov::Ending::kNone;
     std::string reason;  // of this PC's own internal end only (BannerText reads it for kInternal alone)
-    if (in.in_session) {
+    if (in_session) {
       switch (doa4::np::LastResult().end) {
         case doa4::np::live::End::kLeft: ending = ov::Ending::kLeft; break;
         case doa4::np::live::End::kPeerLeft: {  // review I2: the text follows the reason
@@ -1763,10 +1776,10 @@ class DeadOrAlive4App : public rex::ReXApp {
       }
     }
     doa4::NetOverlay::Content c;
-    c.banner = ov::BannerText(in.in_session && doa4::np::BannerWaiting(), ending, reason);
+    c.banner = ov::BannerText(in_session && doa4::np::BannerWaiting(), ending, reason);
     // the match box as RefreshMatchBox last decided it, not drawn while a banner or a timed text is up (DV7)
     c.match_box = ov::MatchBoxDrawn(match_box_.text, !c.banner.empty(), net_overlay_ && net_overlay_->TimedUp());
-    if (rex::cvar::Query<bool>("doa4_show_fps")) c.fps = fps_meter_.Text();
+    if (REXCVAR_GET(doa4_show_fps)) c.fps = fps_meter_.Text();
     if (update_notice_shown_) c.notice = doa4::update_notice::DisplayText(update_notice_tag_);
     return c;
   }
@@ -1776,15 +1789,13 @@ class DeadOrAlive4App : public rex::ReXApp {
   // any ImGui dialog exists the presenter paints from the UI thread. UI thread only.
   void UpdateNetOverlay() {
     if (net_closing_.load(std::memory_order_acquire) || !drawer_) return;
-    const doa4::online_view::In in = OnlineViewIn(false);
-    bool want = match_box_.overlay || rex::cvar::Query<bool>("doa4_show_fps") ||
-                update_notice_shown_ ||  // Task 15: the start-up update notice on the title
-                (net_overlay_ && net_overlay_->TimedUp());  // real online Task 12: a timed text is up
-    if (!want && in.in_session) {
-      want = !NetOverlayContent().banner.empty();
-    }
+    const bool in_session = InOnlineSession();
     // the banner text is logged here, not in the overlay's OnDraw: a minimized window never paints (the harness's games)
-    const std::string banner = in.in_session ? NetOverlayContent().banner : std::string();
+    const std::string banner = in_session ? NetOverlayContent().banner : std::string();
+    const bool want = match_box_.overlay || REXCVAR_GET(doa4_show_fps) ||
+                      update_notice_shown_ ||  // Task 15: the start-up update notice on the title
+                      (net_overlay_ && net_overlay_->TimedUp()) ||  // real online Task 12: a timed text is up
+                      !banner.empty();
     if (banner != net_logged_banner_) {
       net_logged_banner_ = banner;
       if (!banner.empty()) REXLOG_INFO("[doa4][NET] overlay: banner \"{}\"", banner);
@@ -1809,7 +1820,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     namespace ov = doa4::online_view;
     namespace rm = doa4::rpo::match;
     ov::MatchBoxIn in;
-    in.on = rex::cvar::Query<bool>("netplay_match_box");
+    in.on = REXCVAR_GET(netplay_match_box);
     in.in_session = InOnlineSession();
     in.fight_state = doa4::np::LastFightState();
     if (in.in_session) {  // a lobby-code session (it wins: it cannot co-occur with a room match)
@@ -1879,9 +1890,10 @@ class DeadOrAlive4App : public rex::ReXApp {
     SaveLanguageChoice();
     PollUpdateNotice();  // Task 15: arrived answers, the title watch (a timer: a minimized window never paints)
     PollOnlineNotice();  // real online Task 12: an offline start's text after the game's sign-in screen
+    if (photo_notice_) photo_notice_->CheckExpiry();
     // match-box Task 2 (MB-T2d): before PaintOverlayDuringHold, so the hold watch sees the new content on this tick
     if (RefreshMatchBox()) UpdateNetOverlay();
-    if (rex::cvar::Query<bool>("doa4_show_fps")) {
+    if (REXCVAR_GET(doa4_show_fps)) {
       const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
       fps_meter_.Sample(GpuSwaps(), now);
       if (now >= fps_next_log_) {  // the harness's evidence: a minimized window never paints the box
@@ -1991,7 +2003,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     in.menu_open = menu_open_.load(std::memory_order_acquire);
     in.setup_open = setup_open_.load(std::memory_order_acquire);
     in.sdk_overlay_open = HasSdkOverlayOpen();
-    in.mnk_mode = rex::cvar::Query<bool>("mnk_mode");
+    in.mnk_mode = CachedMnkMode();
     in.xam_dialog_open = rex::kernel::xam::xeXamIsUIActive();
     const doa4::display::CursorAction action = doa4::display::DecideCursor(in);
     if (action == cursor_action_) return;
@@ -2013,9 +2025,10 @@ class DeadOrAlive4App : public rex::ReXApp {
   // exception, a record run standing in for an offline game because only it can take scripted pad input. Its two writes,
   // the clamp and the raise, run alike in vanilla mode and with it off (vanilla mode leaves the tweaks to their boxes).
   void SyncCostumeCounts() {
-    if (!guest_ready_ || SessionLocked()) return;
+    if (!guest_ready_) return;
     static const bool offline_stand_in = doa4::np::TestSwitch("DOA4_EXTRAS_REQUEST") != nullptr;
     if (doa4::np::Active() && !offline_stand_in) return;
+    if (SessionLocked()) return;
     const std::optional<uint32_t> loaded = doa4::unlocks::FindLoadedRecord(guest_);
     if (!loaded) return;
     if (int n = doa4::unlocks::ClampCostumeCounts(guest_, *loaded)) {
@@ -2125,6 +2138,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
     net_closing_.store(true, std::memory_order_release);
     photo_closing_.store(true, std::memory_order_release);
+    doa4::photo::InstallReadbackCommandProcessor(nullptr, false);
     doa4::photo::InstallSnapshotWatcher(nullptr);  // the watcher itself lives until exit
     photo_stop_.store(true, std::memory_order_release);
     if (photo_test_thread_.joinable()) photo_test_thread_.join();
@@ -2147,7 +2161,11 @@ class DeadOrAlive4App : public rex::ReXApp {
     EndDoa2uImport();  // after the menu and the setup screen (they borrow it): Shutdown under its bound, join or detach, destroy
     rex::ui::UnregisterBind("bind_doa4_diag");
     diag_overlay_.reset();  // before the base app destroys the ImGui drawer
-    snap_stop_.store(true, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lk(snap_mu_);
+      snap_stop_.store(true, std::memory_order_release);
+    }
+    snap_cv_.notify_all();
     if (snap_thread_.joinable()) snap_thread_.join();
     extras_stop_.store(true, std::memory_order_release);
     gfx_stop_.store(true, std::memory_order_release);
@@ -2948,8 +2966,10 @@ class DeadOrAlive4App : public rex::ReXApp {
   void ToggleDiagOverlay(rex::ui::ImGuiDrawer* drawer) {
     if (diag_overlay_) {
       diag_overlay_.reset();
+      doa4_set_fiber_beat_enabled(false);
       REXLOG_INFO("[doa4][UI] DiagOverlayDialog closed");
     } else {
+      doa4_set_fiber_beat_enabled(true);
       diag_overlay_ = std::make_unique<doa4::DiagOverlayDialog>(drawer);
       REXLOG_INFO("[doa4][UI] DiagOverlayDialog attached");
     }
@@ -3221,6 +3241,8 @@ class DeadOrAlive4App : public rex::ReXApp {
   std::atomic<bool> photo_stop_{false};
   std::thread photo_test_thread_;  // DOA4_PHOTO_TEST only
   std::unique_ptr<doa4::photo::SnapshotWatcher> photo_watcher_;  // used by the swap hook
+  std::mutex snap_mu_;
+  std::condition_variable snap_cv_;
   std::atomic<bool> snap_stop_{false};
   std::thread snap_thread_;
 
@@ -4656,12 +4678,18 @@ class DeadOrAlive4App : public rex::ReXApp {
   }
 
   void StartThreadSnapshotter() {
+    const char* env = std::getenv("DOA4_SNAP_TRACE");
+    if (!env || env[0] != '1') return;  // opt-in diagnostic only: avoids 20-min ObjectTable polling in Release
     REXLOG_INFO("[doa4][SNAP] starting host snapshotter thread");
     snap_thread_ = std::thread([this]() {
       using namespace std::chrono_literals;
       REXLOG_INFO("[doa4][SNAP] host thread alive");
-      // Let guest threads spin up + game to reach the SSM shader-compile gate.
-      std::this_thread::sleep_for(8000ms);
+      // Interruptible wait so early window close never hits the 5 s shutdown watchdog.
+      auto wait_or_stop = [this](std::chrono::milliseconds dur) {
+        std::unique_lock<std::mutex> lk(snap_mu_);
+        return !snap_cv_.wait_for(lk, dur, [this] { return snap_stop_.load(std::memory_order_acquire); });
+      };
+      if (!wait_or_stop(8000ms)) return;
 
       auto symbolize = [](uint32_t addr) -> std::string {
         if (!addr) return "0";
@@ -4723,11 +4751,7 @@ class DeadOrAlive4App : public rex::ReXApp {
       // running-thread count collapses (likely-hang signal).
       // Sleeps end early once OnShutdown sets snap_stop_ (it joins this
       // thread, and a plain 5 s sleep held every window close for up to 5 s).
-      auto nap = [this] {
-        for (int i = 0; i < 50 && !snap_stop_.load(std::memory_order_acquire); ++i) {
-          std::this_thread::sleep_for(100ms);
-        }
-      };
+      auto nap = [&wait_or_stop] { wait_or_stop(5000ms); };
       size_t prev_running = 0;
       for (int round = 0; round < 240 && !snap_stop_.load(std::memory_order_acquire); ++round) {
         auto* ks = rex::system::kernel_state();

@@ -22,8 +22,23 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <thread>
+
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
 
 namespace doa4::np::stage_wait {
+
+inline void SpinPause() noexcept {
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+  _mm_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  __asm__ __volatile__("yield" ::: "memory");
+#else
+  std::this_thread::yield();
+#endif
+}
 
 constexpr uint32_t kStageEntryA = 0x82573A40u;  // stage slot +356's worker, five threads
 constexpr uint32_t kStageEntryB = 0x825689E8u;  // stage slot +348's worker, five threads
@@ -45,26 +60,37 @@ class Rounds {
     return true;
   }
 
-  // A stage worker at the top of its loop (its job, if any, is done). The tenth wakes a blocked waiter: the mutex is taken before
-  // the notify, so a waiter that tested the count under the mutex and found nine is already waiting when the notify comes.
+  // A stage worker at the top of its loop (its job, if any, is done). The tenth wakes a blocked waiter: seq_cst
+  // ordering between arrivals_ and waiting_ prevents a missed wake while skipping the mutex lock when the main thread
+  // did not block.
   void Arrive() {
-    if (arrivals_.fetch_add(1, std::memory_order_acq_rel) + 1 == kStageWorkers) {
-      std::lock_guard lk(mu_);
-      cv_.notify_all();
+    if (arrivals_.fetch_add(1, std::memory_order_seq_cst) + 1 == kStageWorkers) {
+      if (waiting_.load(std::memory_order_seq_cst)) {
+        std::lock_guard lk(mu_);
+        cv_.notify_one();
+      }
     }
   }
 
-  // The main thread's wait: polls up to `spin` (a short round ends without a sleep), then blocks until MustWait() is false or
-  // `cap` has passed since the call. Returns false on the cap (the caller counts it and goes on: the wait stands down).
+  // The main thread's wait: polls up to `spin` with PAUSE backoff (batching clock checks so SMT siblings running the
+  // stage workers are not starved), then blocks until MustWait() is false or `cap` has passed since the call. Returns
+  // false on the cap (the caller counts it and goes on: the wait stands down).
   bool WaitDone(std::chrono::microseconds spin, std::chrono::milliseconds cap) {
+    if (!MustWait()) return true;
     const auto t0 = std::chrono::steady_clock::now();
-    while (MustWait()) {
-      if (std::chrono::steady_clock::now() - t0 >= spin) {
-        std::unique_lock lk(mu_);
-        return cv_.wait_until(lk, t0 + cap, [this] { return !MustWait(); });
+    if (spin.count() > 0) {
+      uint32_t spins = 0;
+      while (MustWait()) {
+        SpinPause();
+        if ((++spins & 31u) == 0 && std::chrono::steady_clock::now() - t0 >= spin) break;
       }
+      if (!MustWait()) return true;
     }
-    return true;
+    std::unique_lock lk(mu_);
+    waiting_.store(true, std::memory_order_seq_cst);
+    const bool ok = cv_.wait_until(lk, t0 + cap, [this] { return !MustWait(); });
+    waiting_.store(false, std::memory_order_relaxed);
+    return ok;
   }
 
   // The main thread opens a round. Returns the arrivals the round before counted (-1 for the first round seen), so the caller can
@@ -93,6 +119,7 @@ class Rounds {
   std::atomic<int> seen_{0};
   std::atomic<int> arrivals_{0};
   std::atomic<bool> broken_{false};
+  std::atomic<bool> waiting_{false};
   bool started_ = false;  // main thread only (RoundStart, MustWait, Armed, WaitDone)
   std::mutex mu_;
   std::condition_variable cv_;

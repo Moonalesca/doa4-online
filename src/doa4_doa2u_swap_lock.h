@@ -30,6 +30,14 @@ constexpr std::chrono::milliseconds kTimeout{100};
 
 // The stripe of an owner address: the top 4 bits of owner * 0x9E3779B1 (32-bit multiply, wraps).
 int StripeOf(uint32_t owner);
+// Zero-allocation 16-bit stripe mask of owners[0..n); bit s is set when stripe s is needed.
+// Strong wrapper type so brace-init like Guard({5}, timeout) still selects the std::vector<int> overload.
+struct StripeMask {
+  uint16_t bits = 0;
+  constexpr StripeMask() = default;
+  explicit constexpr StripeMask(uint16_t b) : bits(b) {}
+};
+StripeMask StripeMaskFor(const uint32_t* owners, int n);
 // The distinct stripes of owners[0..n), ascending; n <= 0 gives an empty list.
 std::vector<int> StripesFor(const uint32_t* owners, int n);
 
@@ -48,6 +56,7 @@ bool Enabled();
 // left on its alternate would still show in `stuck`.
 class Guard {
  public:
+  Guard(StripeMask stripe_mask, std::chrono::milliseconds timeout);
   Guard(const std::vector<int>& stripes, std::chrono::milliseconds timeout);
   ~Guard();
   Guard(const Guard&) = delete;
@@ -56,7 +65,8 @@ class Guard {
   bool contended() const { return contended_; }
 
  private:
-  std::vector<int> held_;
+  void LockMask(uint16_t mask, std::chrono::milliseconds timeout);
+  uint16_t held_mask_ = 0;
   bool locked_ = true;
   bool contended_ = false;
   std::thread::id thread_;

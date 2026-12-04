@@ -30,6 +30,7 @@ namespace {
 namespace mg = doa4::move_guard;
 
 std::atomic<uint32_t> g_empty{0};
+std::atomic<uint64_t> g_total{0};
 std::atomic<uint64_t> g_seen[6];    // lookups by mg::Id
 std::atomic<uint32_t> g_lines[6];   // detail lines written by mg::Id
 std::atomic<uint32_t> g_max_id[mg::kSlotCount];     // the highest in-table id looked up, per load slot
@@ -66,9 +67,8 @@ const char* Name(mg::Id kind) {
 // Counts the lookup and logs it when its id is not a move of the table.
 void Note(const mg::Lookup& l, uint32_t player, uint32_t lr, const char* what, const char* action) {
   const size_t k = size_t(l.kind);
-  uint64_t total = 0;
   g_seen[k].fetch_add(1, std::memory_order_relaxed);
-  for (const auto& n : g_seen) total += n.load(std::memory_order_relaxed);
+  const uint64_t total = g_total.fetch_add(1, std::memory_order_relaxed) + 1;
   if (l.kind == mg::Id::kInTable && l.slot < mg::kSlotCount && l.id > g_max_id[l.slot].load(std::memory_order_relaxed)) {
     g_max_id[l.slot].store(l.id, std::memory_order_relaxed);
     g_max_count[l.slot].store(l.count, std::memory_order_relaxed);

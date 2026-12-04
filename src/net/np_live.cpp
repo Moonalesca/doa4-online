@@ -107,6 +107,23 @@ FrameResult Session::Finish(FrameResult r, End end, int32_t end_frame, std::stri
   return r;
 }
 
+void Session::SendLocalEarly(int32_t f, const Pad& local) {
+  const std::thread::id me = std::this_thread::get_id();
+  std::thread::id owner{};
+  if (!thread_.compare_exchange_strong(owner, me) && owner != me) return;
+  if (ended_ || closed_) return;
+  if (f >= leave_at_.load()) return;
+  const uint64_t packed = peer_left_.load();
+  if (packed != kNoPeerLeft) {
+    if (wire::LeaveReason(uint8_t(packed >> 32)) == wire::LeaveReason::kDesync) return;
+    if (f >= int32_t(uint32_t(packed))) return;
+  }
+  if (early_sent_frame_ == f) return;
+  early_sent_frame_ = f;
+  gekko_->AddLocalInput(local);
+  gekko_->Poll();
+}
+
 FrameResult Session::Frame(int32_t f, uint32_t checksum_entering, const Pad& local) {
   // The single-producer check first: a call from another thread reads nothing else and writes nothing (no end is
   // latched, no event raised), so it cannot race the game thread; it only reports itself.
@@ -164,7 +181,10 @@ FrameResult Session::Frame(int32_t f, uint32_t checksum_entering, const Pad& loc
   // Fill the pending Save of f-1 before GekkoNet's update for f reads it (ruling F10b), then the one add (ruling F4).
   exec::Step step = executor_->Run({}, checksum_entering);
   if (step.end != exec::End::kNone) return Finish(r, End::kInternal, f, step.why, clock_.now_us());
-  gekko_->AddLocalInput(local);
+  if (early_sent_frame_ != f) {
+    gekko_->AddLocalInput(local);
+  }
+  early_sent_frame_ = -1;
 
   bool in_hold = false, reported = false, bannered = false;
   uint64_t begin = 0, t1 = 0;

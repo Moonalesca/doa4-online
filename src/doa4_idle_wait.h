@@ -24,6 +24,9 @@ class FenceWait {
  public:
   // Called once per poll pass (the guest's check failed). True when this pass should sleep.
   bool PassShouldSleep() { return ++passes_ > kFenceSpinPasses; }
+  // True once pass kFenceSpinPasses completes (right before the guest's check preceding the first sleep) and on every
+  // sleeping pass after: skips redundant cross-core guest_write_progress() reads on spin passes 1..kFenceSpinPasses-1.
+  bool ShouldCaptureProgress() const { return passes_ >= kFenceSpinPasses; }
   // A sleep ended: `moved` = the GPU side wrote guest memory (false: the time limit passed).
   void Slept(bool moved) {
     ++sleeps_;

@@ -187,8 +187,8 @@ int DelayFromRtt(int rtt_ms);
 // (Step 4)": with match wait on, Auto itself is full speed, so 0, not +1).
 inline constexpr int kRoomAutoOffset = 0;
 int RoomAutoDelay(int rtt_ms, int offset = kRoomAutoOffset);
-// The Manual input delay range of both online modes (DOA4 Online and DOA ONLINE rooms; the user's word 2026-11-30).
-inline constexpr int kManualDelayMin = 2;
+// The Manual input delay range of both online modes (DOA4 Online and DOA ONLINE rooms): 1-8.
+inline constexpr int kManualDelayMin = 1;
 inline constexpr int kManualDelayMax = 8;
 // frames_ahead = gekko_frames_ahead() as GekkoNet gives it (averaged over 26 frames and already halved, backend.cpp:
 // 1545-1562; controller ruling F5): 0 below 1.0, else min(1000, lround(frames_ahead * 16667 / 60)) - that frame

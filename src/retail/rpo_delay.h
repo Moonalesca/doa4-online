@@ -71,9 +71,9 @@ inline constexpr uint32_t kModeMask = 0x80000001;
 // The marker: "F1" in the high half, N in the low half.
 inline constexpr uint32_t kMarkTag = 0x46310000;
 inline constexpr uint32_t kMarkTagMask = 0xFFFF0000;
-// The Manual range, 2-8 (the user's word 2026-11-30: delay 1 runs the game below real time in DOA ONLINE rooms; the
-// same range as DOA4 Online's, np::rules::kManualDelayMin/Max, which doa4_online_tab.cpp asserts equal).
-inline constexpr int kMinFrames = 2;
+// The Manual range, 1-8: with send-before-wait in sub_8242F6E0 (DOA ONLINE) and early-send in GekkoNet (DOA4 Online),
+// delay 1 gives ~(2 * 16.67 - W_sim) ~= 28 ms one-way budget (full 60 fps on low-ping fiber/LAN links).
+inline constexpr int kMinFrames = 1;
 inline constexpr int kMaxFrames = 8;
 inline constexpr uint32_t kMaxWords = 3;
 

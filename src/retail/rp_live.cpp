@@ -1896,6 +1896,11 @@ std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer
     return StringVerify(buffer);
   }
   if (const auto it = s.answers.xmsg.find({app, message}); it != s.answers.xmsg.end()) return it->second;
+  // XLIVEBASE 0x0005800E (mute-list query, sub_82965258) is polled every frame in DOA ONLINE rooms.
+  // XLiveBaseApp::DispatchMessageSync falls through to REXKRNL_ERROR and returns X_E_FAIL without
+  // touching the buffer (~75 error-log flushes/sec on the main thread). Return the identical X_E_FAIL
+  // directly here to silence the log storm with zero guest-state change.
+  if (app == kFileXmsgAppXlivebase && message == 0x0005800Eu) return 0x80004005u;
   return std::nullopt;
 }
 

@@ -78,7 +78,15 @@ REX_EXTERN(__imp__sub_824F31E8);
 // The match step (recomp.11.cpp:18640-19145). The block is the global kNetmatch; the step computes it itself
 // (`lis r11,-31988; addi r31,r11,7344` = 0x830C1CB0): r3 is not the block.
 REX_EXTERN(__imp__sub_8242F6E0);
+// Local pad ring-writer, type-9 input sender, and type-9 datagram receiver (recomp.11.cpp:18006, 18154, 19147).
+REX_EXTERN(__imp__sub_8242F270);
+REX_EXTERN(__imp__sub_8242F368);
+REX_EXTERN(__imp__sub_8242FA90);
 }
+
+REXCVAR_DECLARE(int32_t, rpo_match_repeats);
+REXCVAR_DECLARE(int32_t, rpo_match_scope);
+REXCVAR_DECLARE(int32_t, rpo_match_wait_ms);
 
 namespace {
 namespace mt = doa4::rpo::match;
@@ -95,25 +103,44 @@ std::atomic<uint32_t> g_ticks{0};
 std::atomic<uint32_t> g_stalls{0};
 std::atomic<uint32_t> g_step_ticks[3] = {};   // Task 8a: the step hook's ticks and stalls by StepClass (0..2)
 std::atomic<uint32_t> g_step_stalls[3] = {};
-// Task 8a: datagrams the takes dispatched. Written by the scheduler hook; OnFrameTop folds it as the ones above.
+// Task 8a: datagrams the takes dispatched. Written by the match step hook; OnFrameTop folds it as the ones above.
 std::atomic<uint32_t> g_taken{0};
+// Send-before-wait metrics recorded inside sub_8242F6E0 and folded by OnFrameTop for MeterLine.
+std::atomic<uint32_t> g_waits{0};
+std::atomic<uint32_t> g_wait_us_total{0};
+std::atomic<uint32_t> g_wait_us_max{0};
+std::atomic<uint32_t> g_capped{0};
+std::atomic<uint32_t> g_gave_up{0};
 std::mutex g_latch_mu;  // guards g_latch only
 mt::ScopeLatch g_latch;
 
-// Task 8a. This frame's scope and cap, stored by OnFrameTop for the scheduler hook (out of a room: in_scope false).
-std::atomic<bool> g_in_scope{false};
-std::atomic<int> g_cap_ms{0};
-// The class of THIS pass, stored by the scheduler hook before every call of the original in a room, read by the step
-// hook. Several steps in one pass use the same class (accepted: one step per pass in matches).
-std::atomic<mt::StepClass> g_step_class{mt::StepClass::kNone};
+// Send-before-wait state used inside sub_8242F6E0 (guarded by g_step_mu for pure state reads/writes only, never held
+// across WaitForOthers or guest calls).
+std::mutex g_step_mu;
+mt::MatchIdWatch g_step_match_watch;
+mt::GiveUp g_step_giveup;
+mt::PreSendTracker g_pre_send;
 
-// The step hook's pending counts and the take's, dropped (a room exit, a match-id change).
+// RAII-armed around __imp__sub_8242F6E0 when local input for T + delay was already pre-sent before waiting.
+thread_local bool t_skip_pre_sent_store = false;
+thread_local bool t_skip_pre_sent_send = false;
+
+// This frame's scope cvar and cap, stored by OnFrameTop for the match step hook.
+std::atomic<int> g_scope{0};
+std::atomic<int> g_cap_ms{0};
+
+// The step hook's pending counts and the take/wait counters, dropped (a room exit, a match-id change).
 void MwDropStepCounts() {
   g_ticks.store(0, std::memory_order_relaxed);
   g_stalls.store(0, std::memory_order_relaxed);
   for (std::atomic<uint32_t>& t : g_step_ticks) t.store(0, std::memory_order_relaxed);
   for (std::atomic<uint32_t>& s : g_step_stalls) s.store(0, std::memory_order_relaxed);
   g_taken.store(0, std::memory_order_relaxed);
+  g_waits.store(0, std::memory_order_relaxed);
+  g_wait_us_total.store(0, std::memory_order_relaxed);
+  g_wait_us_max.store(0, std::memory_order_relaxed);
+  g_capped.store(0, std::memory_order_relaxed);
+  g_gave_up.store(0, std::memory_order_relaxed);
 }
 
 // OnFrameTop's own state: the frame step's thread only.
@@ -128,7 +155,6 @@ struct MwFrame {
   doa4::rpo::CarrierCounters snapshot;  // the carrier's counters at the last boundary (or the window's start)
   mt::MatchIdWatch match_watch;
   mt::RoleOnce role;
-  mt::GiveUp giveup;
   bool guard_on_logged = false;  // Task 7, for the process
   mt::GuardLine guard_line;
   mt::EndResend end_resend;         // Task 8b
@@ -161,8 +187,6 @@ uint64_t MwLocalId(const uint8_t* base) {
 }
 
 void MwLog(const std::string& text) { REXLOG_INFO("[doa4][RPO] {}", text); }
-
-int MwCvar(const char* name) { return int(rex::cvar::Query<int32_t>(name)); }
 
 // Task 8a. The game's receive loop (sub_82449EA8, dead_or_alive_4_recomp.12.cpp:4162-4275) over the inputs of
 // `match_id` only: at most kTakeMax datagrams, each received by the game's recvfrom thunk into a stack frame laid out as
@@ -212,44 +236,209 @@ int MwTake(PPCContext& ctx, uint8_t* base, uint64_t match_id) {
 }
 }  // namespace
 
-// The scheduler (Task 8a): the pass's class, and the take, just before the slots run.
-REX_HOOK_RAW(sub_824F31E8) {
-  if (!g_in_room.load(std::memory_order_relaxed)) {
-    __imp__sub_824F31E8(ctx, base);
+// Skip duplicate store/send inside __imp__sub_8242F6E0 when send-before-wait already transmitted T + delay.
+REX_HOOK_RAW(sub_8242F270) {
+  if (t_skip_pre_sent_store) {
+    t_skip_pre_sent_store = false;
     return;
   }
-  mt::StepClass cls = mt::StepClass::kNone;
-  // nullptr only if the carrier stopped since OnFrameTop: class kNone, no take
-  if (doa4::rpo::Carrier* const carrier = live::MatchCarrier()) {
-    const mt::NetmatchView v = mt::ReadNetmatch(base + kMwNetmatch);
-    cls = mt::ClassifyStep(v, MwLocalId(base), true, [carrier, &v](uint64_t sender, uint32_t frame) {
-      return carrier->InputArrived(v.match_id, sender, frame);
-    });
-    if (mt::ShouldTake(cls, v, g_in_scope.load(std::memory_order_relaxed), g_cap_ms.load(std::memory_order_relaxed))) {
-      g_taken.fetch_add(uint32_t(MwTake(ctx, base, v.match_id)), std::memory_order_relaxed);
+  __imp__sub_8242F270(ctx, base);
+}
+
+REX_HOOK_RAW(sub_8242F368) {
+  if (t_skip_pre_sent_send) {
+    t_skip_pre_sent_send = false;
+    return;
+  }
+  __imp__sub_8242F368(ctx, base);
+}
+
+// Type-9 input datagram handler (recomp.11.cpp:19147): for normal input frames ((frame & 0x80000000) == 0), the
+// original code rejects frame > tick + 2*delay (loc_82430238:20213), even though the input ring holds 32 slots.
+// At delay == 1 (2*delay == 2), Send-Before-Wait from a peer 1 tick ahead sends tick + 3, which gets silently dropped
+// while ArrivalTable still marks it arrived — trapping the lagging peer in a resend loop. Widening the accept window
+// to at least 2*6 = 12 slots (< 32) on normal input packets lets early pre-sent frames land cleanly in the ring.
+REX_HOOK_RAW(sub_8242FA90) {
+  const uint32_t pkt = ctx.r4.u32;
+  if (g_in_room.load(std::memory_order_relaxed) && pkt != 0 && (MwLoad32(base, pkt + 21) & 0x80000000u) == 0) {
+    const uint32_t orig_delay = MwLoad32(base, kMwNetmatch + mt::kNmDelay);
+    if (orig_delay >= 1 && orig_delay < 6) {
+      MwStore32(base, kMwNetmatch + mt::kNmDelay, 6);
+      __imp__sub_8242FA90(ctx, base);
+      MwStore32(base, kMwNetmatch + mt::kNmDelay, orig_delay);
+      return;
     }
   }
-  g_step_class.store(cls, std::memory_order_relaxed);
+  __imp__sub_8242FA90(ctx, base);
+}
+
+// The scheduler: take and wait now happen directly inside sub_8242F6E0 (after pre-sending local T + delay), so the
+// scheduler no longer pays an extra 14.6 KB ReadNetmatch copy every frame.
+REX_HOOK_RAW(sub_824F31E8) {
   __imp__sub_824F31E8(ctx, base);
 }
 
-// The match step: ticks and stalls for the meter, and the scope mark for the next OnFrameTop.
+// The match step: send-before-wait (pre-sends local T + delay BEFORE blocking for remote T), early MwTake (2..4
+// players), fast burst-loss resend countdown, and meter/scope tracking.
 REX_HOOK_RAW(sub_8242F6E0) {
   if (!g_in_room.load(std::memory_order_relaxed)) {
     __imp__sub_8242F6E0(ctx, base);
     return;
   }
   const bool fight = uint32_t(ctx.lr) == kMwFightCaller;  // read before the call (F13: read, never written)
-  const uint64_t id_before = MwLoad64(base, kMwNetmatch + mt::kNmMatchId);
-  const uint32_t tick_before = MwLoad32(base, kMwNetmatch + mt::kNmTick);
+  const mt::NetmatchView v = mt::ReadNetmatch(base + kMwNetmatch);
+  const uint64_t id_before = v.match_id;
+  const uint32_t tick_before = v.tick;
+  const uint32_t next_tick = tick_before + 1;
+  const uint64_t local_id = MwLocalId(base);
+  const int cap_ms = g_cap_ms.load(std::memory_order_relaxed);
+  const int scope = g_scope.load(std::memory_order_relaxed);
+  const bool step_in_scope = (scope >= 1) || fight || (v.delay == 1);
+
+  {
+    std::lock_guard<std::mutex> lk(g_step_mu);
+    if (g_step_match_watch.Changed(id_before)) {
+      g_step_giveup.Reset();
+      g_pre_send.Reset();
+    }
+  }
+
+  mt::StepClass cls = mt::StepClass::kNone;
+  const uint32_t consumed = MwLoad32(base, kMwNetmatch + 56);
+  const uint32_t copy_count = MwLoad32(base, kMwNetmatch + 14604);
+  const uint32_t mode_word = MwLoad32(base, 0x830C1B70u);
+  const bool can_step_advance = (mode_word & 0x80000001u) == 0 && copy_count == 1 && consumed >= 1;
+
+  if (doa4::rpo::Carrier* const carrier = live::MatchCarrier()) {
+    const auto has_input = [carrier, &v](uint64_t sender, uint32_t frame) {
+      return carrier->InputArrived(v.match_id, sender, frame);
+    };
+    cls = mt::ClassifyStep(v, local_id, true, has_input);
+
+    if (cls == mt::StepClass::kTable) {
+      if (mt::ShouldTake(cls, v, step_in_scope, cap_ms)) {
+        g_taken.fetch_add(uint32_t(MwTake(ctx, base, v.match_id)), std::memory_order_relaxed);
+      }
+    } else if (cls == mt::StepClass::kNeither && can_step_advance && v.end_armed == 0 && v.delay >= 1 &&
+               step_in_scope && cap_ms > 0) {
+      // Send-Before-Wait: transmit local input for next_tick + delay BEFORE waiting for remote next_tick, so our wait
+      // never delays our peer's arrival (matching GekkoNet's (D+1)*16.67 - W_sim one-way budget, saving 1 full frame).
+      bool do_pre_send = false;
+      {
+        std::lock_guard<std::mutex> lk(g_step_mu);
+        do_pre_send = g_pre_send.ShouldPreSend(id_before, next_tick);
+      }
+      if (do_pre_send) {
+        struct Restore {
+          PPCContext& ctx;
+          PPCContext saved;
+          uint32_t host;
+          ~Restore() {
+            ctx = saved;
+            ctx.fpscr.setcsr(host);
+          }
+        } restore{ctx, ctx, ctx.fpscr.getcsr()};
+        const uint32_t saved_tick = MwLoad32(base, kMwNetmatch + 64);
+        const uint32_t saved_written = MwLoad32(base, kMwNetmatch + 60);
+        const uint64_t pad_buttons = ctx.r4.u64;
+        const uint64_t pad_floats = ctx.r5.u64;
+        MwStore32(base, kMwNetmatch + 64, next_tick);
+        MwStore32(base, kMwNetmatch + 60, 0);
+        ctx.r3.u64 = kMwNetmatch;
+        ctx.r4.u64 = pad_buttons;
+        ctx.r5.u64 = pad_floats;
+        __imp__sub_8242F270(ctx, base);
+        ctx.r3.u64 = kMwNetmatch;
+        ctx.r4.u64 = (next_tick + v.delay) & 0x1Fu;
+        __imp__sub_8242F368(ctx, base);
+        MwStore32(base, kMwNetmatch + 64, saved_tick);
+        MwStore32(base, kMwNetmatch + 60, saved_written);
+      }
+
+      // Now wait event-driven for remote next_tick while our local next_tick + delay is already in flight.
+      const mt::LocalMember me = mt::FindLocal(v, local_id);
+      const mt::WaitInputs w = mt::ReadWaitInputs(v, local_id, true, step_in_scope, cap_ms, has_input);
+      mt::GiveUp giveup_copy;
+      {
+        std::lock_guard<std::mutex> lk(g_step_mu);
+        giveup_copy = g_step_giveup;
+      }
+      const mt::FrameWaitOut fw = mt::FrameWait(
+          w, v, me, giveup_copy,
+          [carrier](uint64_t sender) { return carrier->LastInputSeq(sender); },
+          [&] {
+            return mt::WaitForOthers(
+                cap_ms, MwNowUs,
+                [&] { return mt::ReadWaitInputs(v, local_id, true, step_in_scope, cap_ms, has_input).others_ready; },
+                [carrier](int64_t remaining_us) {
+                  return carrier->WaitInput(std::chrono::microseconds(remaining_us));
+                });
+          });
+      {
+        std::lock_guard<std::mutex> lk(g_step_mu);
+        g_step_giveup = giveup_copy;
+      }
+      if (fw.waited) {
+        g_waits.fetch_add(1, std::memory_order_relaxed);
+        g_wait_us_total.fetch_add(fw.waited_us, std::memory_order_relaxed);
+        uint32_t prev = g_wait_us_max.load(std::memory_order_relaxed);
+        while (fw.waited_us > prev && !g_wait_us_max.compare_exchange_weak(prev, fw.waited_us, std::memory_order_relaxed)) {
+        }
+        if (fw.hit_cap) g_capped.fetch_add(1, std::memory_order_relaxed);
+        if (fw.gave_up) {
+          g_gave_up.fetch_add(1, std::memory_order_relaxed);
+          MwLog(mt::GaveUpLine(next_tick));
+        }
+      }
+      // If remote next_tick arrived during the wait (or right as we pre-sent), drain it into the game's ring now.
+      if (mt::ClassifyStep(v, local_id, true, has_input) == mt::StepClass::kTable) {
+        g_taken.fetch_add(uint32_t(MwTake(ctx, base, v.match_id)), std::memory_order_relaxed);
+      }
+    } else if (cls == mt::StepClass::kBit) {
+      // Already in time: reset give-up streak just as FrameWait would on an in-time frame.
+      std::lock_guard<std::mutex> lk(g_step_mu);
+      g_step_giveup.OnFrameWithoutWait(true);
+    }
+  }
+
+  bool skip_dup = false;
+  if (can_step_advance) {
+    std::lock_guard<std::mutex> lk(g_step_mu);
+    skip_dup = g_pre_send.WasPreSent(id_before, next_tick);
+  }
+  struct SkipGuard {
+    bool armed;
+    SkipGuard(bool on) : armed(on) {
+      if (armed) {
+        t_skip_pre_sent_store = true;
+        t_skip_pre_sent_send = true;
+      }
+    }
+    ~SkipGuard() {
+      if (armed) {
+        t_skip_pre_sent_store = false;
+        t_skip_pre_sent_send = false;
+      }
+    }
+  } skip_guard(skip_dup);
+
   __imp__sub_8242F6E0(ctx, base);
+
   const uint64_t id_after = MwLoad64(base, kMwNetmatch + mt::kNmMatchId);
   const uint32_t tick_after = MwLoad32(base, kMwNetmatch + mt::kNmTick);
   const uint32_t stall = MwLoad32(base, kMwNetmatch + mt::kNmStall);
+  {
+    std::lock_guard<std::mutex> lk(g_step_mu);
+    g_pre_send.OnAdvanced(id_after, tick_after);
+  }
+  // Faster recovery on >4-packet burst loss: ask peer to resend after 2 stalled frames (33 ms) instead of 5 (83 ms).
+  if (stall == 1 && cap_ms > 0 && v.state == 3 && id_after == id_before) {
+    if (MwLoad32(base, kMwNetmatch + 68) > 1) MwStore32(base, kMwNetmatch + 68, 1);
+  }
+
   const uint32_t delta = mt::StepTickDelta(id_before, id_after, tick_before, tick_after);
   g_ticks.fetch_add(delta, std::memory_order_relaxed);
   if (stall == 1) g_stalls.fetch_add(1, std::memory_order_relaxed);
-  const mt::StepClass cls = g_step_class.load(std::memory_order_relaxed);
   if (cls != mt::StepClass::kNone) {  // kNone counts in neither array
     g_step_ticks[size_t(cls)].fetch_add(delta, std::memory_order_relaxed);
     if (stall == 1) g_step_stalls[size_t(cls)].fetch_add(1, std::memory_order_relaxed);
@@ -262,7 +451,7 @@ namespace doa4::rpo::match {
 
 void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figures; this file's own clock is used*/) {
   // (1) K for the carrier, in or out of a room (a change reaches the carrier on the next send)
-  live::SetMatchRepeats(ClampMatchRepeats(MwCvar("rpo_match_repeats")));
+  live::SetMatchRepeats(ClampMatchRepeats(int(REXCVAR_GET(rpo_match_repeats))));
   // and the match table for Recv's guard (Task 7)
   live::SetMatchBlock(base + kMwNetmatch);
   // (2) the room gate the step hook reads
@@ -280,7 +469,13 @@ void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figure
       std::lock_guard<std::mutex> l(g_latch_mu);
       g_latch.TakeForFrame(0);  // clears it
     }
-    g_in_scope.store(false, std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lk(g_step_mu);
+      g_step_giveup.Reset();
+      g_pre_send.Reset();
+    }
+    g_scope.store(0, std::memory_order_relaxed);
+    g_cap_ms.store(0, std::memory_order_relaxed);
     MwDropStepCounts();
     f.have_last = false;
     f.window_started = false;
@@ -307,7 +502,6 @@ void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figure
   // top). Before (5), so this frame's `frames` / `late` count in the new second. The old match's unfinished second is
   // dropped with no line.
   if (f.match_watch.Changed(v.match_id)) {
-    f.giveup.Reset();
     // Frame N-1's steps (steps fold one frame late): the old match's last steps AND the step that started this match
     // (its stall, and with two steps a frame the second step's tick, are lost). So the first meter line after a
     // change has one frame fewer of steps than its `frames` (re-review M1; Task 8 reads that line with this in mind).
@@ -348,51 +542,24 @@ void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figure
   if (f.role.Due(v.match_id, v.state)) {
     MwLog(RoleLine(me, v.members, local_id != 0 && local_id == live::Xuid()));
   }
-  // (7) scope and the wait's inputs. In scope while a peer is silent: the game keeps calling the step while it stalls,
-  // so in_scope stays true and the give-up rule (GiveUp) bounds the cost (D14).
-  const int scope = ClampMatchScope(MwCvar("rpo_match_scope"));
-  const int cap_ms = ClampMatchWaitMs(MwCvar("rpo_match_wait_ms"));
-  bool in_scope = false, fight = false;
+  // (7) publish scope and cap for sub_8242F6E0 (send-before-wait runs inside sub_8242F6E0 rather than blocking before
+  // local pad send at frame top).
+  const int scope = ClampMatchScope(int(REXCVAR_GET(rpo_match_scope)));
+  const int cap_ms = ClampMatchWaitMs(int(REXCVAR_GET(rpo_match_wait_ms)));
+  bool fight = false;
   {
     std::lock_guard<std::mutex> l(g_latch_mu);
-    in_scope = g_latch.TakeForFrame(scope);
+    (void)g_latch.TakeForFrame(scope);
     fight = g_latch.LastTakeWasFight();
   }
-  // for this pass's scheduler hook (Task 8a)
-  g_in_scope.store(in_scope, std::memory_order_relaxed);
+  g_scope.store(scope, std::memory_order_relaxed);
   g_cap_ms.store(cap_ms, std::memory_order_relaxed);
-  // D13 (P4-18): InputArrived matches by sender id only, so any room member can vouch for another member's input. Here
-  // that can only SHORTEN or skip a wait (the game still checks its own bits); the worst case is a frame that does not
-  // wait, as without match-wait. Task 7's guard (GameMayTake, called in rpo_live.cpp's LivePort::Recv) protects the
-  // game's own memory, not the carrier's arrival table, so this stands.
-  const auto has_input = [carrier, &v](uint64_t sender, uint32_t frame) {
-    return carrier != nullptr && carrier->InputArrived(v.match_id, sender, frame);
-  };
-  const WaitInputs w = ReadWaitInputs(v, local_id, carrier != nullptr, in_scope, cap_ms, has_input);
-  // (8) the wait and the give-up rule: rpo_match.h FrameWait (host-tested). The other member's LastInputSeq is read once
-  // per frame inside it (0 with no carrier). The guest bytes do not change while this thread waits (the game's socket
-  // read runs later in the same main-loop pass, and the match step runs before that read: hence the take in the
-  // scheduler hook), so others_ready re-runs ReadWaitInputs on the view read above; only the carrier's table moves.
-  // run_wait runs only when ShouldWait(w), which needs online_room, so carrier is non-null.
-  const FrameWaitOut fw = FrameWait(
-      w, v, me, f.giveup,
-      [carrier](uint64_t sender) { return carrier != nullptr ? carrier->LastInputSeq(sender) : uint32_t(0); },
-      [&] {
-        return WaitForOthers(
-            cap_ms, MwNowUs,
-            [&] { return ReadWaitInputs(v, local_id, true, in_scope, cap_ms, has_input).others_ready; },
-            [carrier](int64_t remaining_us) { return carrier->WaitInput(std::chrono::microseconds(remaining_us)); });
-      });
-  if (fw.waited) {
-    ++f.second.waits;
-    f.second.wait_us_total += fw.waited_us;
-    f.second.wait_us_max = std::max(f.second.wait_us_max, fw.waited_us);
-    if (fw.hit_cap) ++f.second.capped;
-    if (fw.gave_up) {
-      ++f.second.gave_up;
-      MwLog(GaveUpLine(v.tick + 1));
-    }
-  }
+  // (8) fold wait metrics recorded inside sub_8242F6E0 since the last frame
+  f.second.waits += g_waits.exchange(0, std::memory_order_relaxed);
+  f.second.wait_us_total += g_wait_us_total.exchange(0, std::memory_order_relaxed);
+  f.second.wait_us_max = std::max(f.second.wait_us_max, g_wait_us_max.exchange(0, std::memory_order_relaxed));
+  f.second.capped += g_capped.exchange(0, std::memory_order_relaxed);
+  f.second.gave_up += g_gave_up.exchange(0, std::memory_order_relaxed);
   // (9) the step hook's counts since the last frame
   f.second.ticks += g_ticks.exchange(0, std::memory_order_relaxed);
   f.second.stalls += g_stalls.exchange(0, std::memory_order_relaxed);

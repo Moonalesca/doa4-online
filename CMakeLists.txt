@@ -413,8 +413,9 @@ if(TARGET xxhash)
 endif()
 # Netplay (spec section 4, FMA row): no floating-point contraction anywhere in the game target, so no
 # compiler or flag change can fuse a*b+c differently on one player's build. Phase 0 measured no
-# contraction without it (phase0_facts.md 3); this keeps it that way.
-target_compile_options(dead_or_alive_4 PRIVATE -ffp-contract=off)
+# contraction without it (phase0_facts.md 3); this keeps it that way. Also disable math-errno so
+# recompiled scalar fsqrt/fsqrts emit inline hardware sqrtsd instead of branching into MSVCRT sqrt().
+target_compile_options(dead_or_alive_4 PRIVATE -ffp-contract=off -fno-math-errno)
 # Suit converter (Plan 2, "Same bytes on every PC"): the converter's sources must give the same bytes on every PC,
 # so they are built with FMA switched off (these options come after -march=x86-64-v2 from CMAKE_CXX_FLAGS), no
 # contraction, no fast-math and no errno. Each includes src/doa4_suitconv_fp.h first, which refuses to compile
