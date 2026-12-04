@@ -2,7 +2,7 @@
 
 **Join the Discord: [discord.gg/3VtKVreXww](https://discord.gg/3VtKVreXww)**
 
-## 0.3.9 (not released yet)
+## 0.3.9 (2026-12-03)
 
 ### New
 - **DOA ONLINE is back: the game's own online mode, with public rooms of up to 6 players.** Pick **DOA ONLINE** on
