@@ -3,6 +3,7 @@
 #include "np_det_lanes.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -59,7 +60,11 @@ lanes::LanesTest g_test;
 
 // ---- under the engine lock ----
 std::mutex g_mu;
-std::condition_variable g_cv;  // every wait of mode 4; notified at a section's end, a mid wait, an end request and the stop
+std::condition_variable g_lane_cv[lanes::kLanes];  // per-lane worker waits (avoids cross-lane/main thundering herd)
+std::condition_variable g_main_cv;                 // main thread waits (notified only when its wait predicate is ready)
+int g_lane_waiters[lanes::kLanes] = {};
+bool g_main_waiting_cv = false;
+bool g_main_waiting_second = false;
 lanes::Placement g_place;
 bool g_resolved = false;
 lanes::Turns g_turns;
@@ -125,12 +130,18 @@ uint64_t ThreadCycles() {
 #endif
 
 int LaneOf(int w) {
-  for (int l = 0; l < lanes::kLanes; ++l) {
-    for (int k = 0; k < lanes::kLaneLen[l]; ++k) {
-      if (lanes::kLane[l][k] == w) return l;
+  static const auto kTable = [] {
+    std::array<int, lanes::kWorkers> t;
+    t.fill(-1);
+    for (int l = 0; l < lanes::kLanes; ++l) {
+      for (int k = 0; k < lanes::kLaneLen[l]; ++k) {
+        const int idx = lanes::kLane[l][k];
+        if (idx >= 0 && idx < lanes::kWorkers) t[size_t(idx)] = l;
+      }
     }
-  }
-  return -1;
+    return t;
+  }();
+  return (w >= 0 && w < lanes::kWorkers) ? kTable[size_t(w)] : -1;
 }
 
 std::string Who(int waiter) {
@@ -145,13 +156,14 @@ std::string Who(int waiter) {
 // keeps waiting; 8 s: an end request. Lines and the request are written with lk released. Returns whether it logged a stall; *ms is the
 // wait's wall time.
 template <class Ready, class Blocker>
-bool WaitInOrder(std::unique_lock<std::mutex>& lk, int waiter, Ready ready, Blocker blocker, int64_t* ms) {
+bool WaitInOrder(std::unique_lock<std::mutex>& lk, std::condition_variable& cv, int waiter, Ready ready, Blocker blocker,
+                 int64_t* ms) {
   lanes::StallClock clock;
   const Clock::time_point t0 = Clock::now();
   Clock::time_point ref = t0;
   bool stalled = false;
   while (!ready() && !Stopped() && !g_end.Requested()) {
-    g_cv.wait_for(lk, std::chrono::milliseconds(lanes::StallClock::kSliceMs));
+    cv.wait_for(lk, std::chrono::milliseconds(lanes::StallClock::kSliceMs));
     if (ready() || Stopped() || g_end.Requested()) break;
     const int64_t elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - ref).count();
     ref += std::chrono::milliseconds(elapsed);
@@ -219,7 +231,8 @@ void WakeAll() {
   auto pass = GuestWakePass();  // issue #22: after a window close the sleepers are dead; no wake
   if (!pass.owns_lock()) return;
   { std::lock_guard lk(g_mu); }  // a waiter between its test and its wait holds the lock: it sees the change, or it is woken
-  g_cv.notify_all();
+  for (int l = 0; l < lanes::kLanes; ++l) g_lane_cv[l].notify_all();
+  g_main_cv.notify_all();
 }
 
 }  // namespace
@@ -265,6 +278,9 @@ void Place(int rank, const char* why_not, uint32_t tid, uint32_t entry, uint32_t
 // ---- mode 4, a worker ----
 void WorkerEnd(int w, uint32_t done, uint32_t wait) {
   std::string end_text;
+  const int l = LaneOf(w);
+  bool wake_lane = false;
+  bool wake_main = false;
   {
     std::lock_guard lk(g_mu);
     const bool same = g_place.Same(w, done, wait);
@@ -274,12 +290,16 @@ void WorkerEnd(int w, uint32_t done, uint32_t wait) {
     } else if (unseen) {
       end_text = "worker " + std::to_string(w) + ": a section ended unseen (no wait for the mid event in a frame that had it)";
     }
+    wake_lane = l >= 0 && g_lane_waiters[l] > 0;
+    wake_main = g_main_waiting_cv && (g_main_waiting_second ? g_turns.SecondWaitReady() : g_turns.FirstWaitReady());
   }
-  g_cv.notify_all();
+  if (wake_lane) g_lane_cv[l].notify_all();
+  if (wake_main) g_main_cv.notify_one();
   if (!end_text.empty()) RaiseEnd(lanes::EndCause::kFrame, end_text);
 }
 
 void WorkerWake(int w) {
+  const int l = LaneOf(w);
   std::unique_lock lk(g_mu);
   if (!g_place.Complete()) {
     lk.unlock();
@@ -287,21 +307,29 @@ void WorkerWake(int w) {
     lk.lock();
   }
   int64_t ms = 0;
-  const bool stalled = WaitInOrder(
-      lk, w, [w] { return g_turns.MayRun(w); }, [w] { return g_turns.BlockerOf(w); }, &ms);
+  bool stalled = false;
+  if (!g_turns.MayRun(w) && !Stopped() && !g_end.Requested()) {
+    if (l >= 0) ++g_lane_waiters[l];
+    stalled = WaitInOrder(
+        lk, l >= 0 ? g_lane_cv[l] : g_main_cv, w, [w] { return g_turns.MayRun(w); },
+        [w] { return g_turns.BlockerOf(w); }, &ms);
+    if (l >= 0) --g_lane_waiters[l];
+  }
   g_turns.Begin(w);  // also after a wait that returned for the stop or an end request: the frame finishes without order
-  if (const int l = LaneOf(w); l >= 0) g_began[l].push_back(w);
+  if (l >= 0) g_began[l].push_back(w);
   const std::string over = StallOverLocked(stalled, ms);
   lk.unlock();
   if (!over.empty()) LogLine(over);
 }
 
 void MidWaitBegin(int w) {
+  bool wake_main = false;
   {
     std::lock_guard lk(g_mu);
     g_turns.MidWaitBegin(w);
+    wake_main = g_main_waiting_cv && !g_main_waiting_second && g_turns.FirstWaitReady();
   }
-  g_cv.notify_all();  // the main thread's first wait
+  if (wake_main) g_main_cv.notify_one();  // the main thread's first wait
 }
 
 void MidWaitEnd(int w) {
@@ -333,15 +361,20 @@ uint64_t MainWait(bool second) {
     lk.lock();
   }
   g_turns.MainWaiting(true);
+  g_main_waiting_cv = true;
+  g_main_waiting_second = second;
   int64_t ms = 0;
   bool stalled;
   if (second) {
     stalled = WaitInOrder(
-        lk, lanes::kMainSecondWait, [] { return g_turns.SecondWaitReady(); }, [] { return g_turns.SecondWaitBlocker(); }, &ms);
+        lk, g_main_cv, lanes::kMainSecondWait, [] { return g_turns.SecondWaitReady(); },
+        [] { return g_turns.SecondWaitBlocker(); }, &ms);
   } else {
     stalled = WaitInOrder(
-        lk, lanes::kMainFirstWait, [] { return g_turns.FirstWaitReady(); }, [] { return g_turns.FirstWaitBlocker(); }, &ms);
+        lk, g_main_cv, lanes::kMainFirstWait, [] { return g_turns.FirstWaitReady(); },
+        [] { return g_turns.FirstWaitBlocker(); }, &ms);
   }
+  g_main_waiting_cv = false;
   g_turns.MainWaiting(false);
   const std::string over = StallOverLocked(stalled, ms);
   lk.unlock();
