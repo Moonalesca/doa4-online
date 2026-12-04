@@ -12,7 +12,7 @@
   is released. Avatars, lobbies, cosmetics and Zack cash are never reset.
 - **No voice chat.** There is no voice chat. You can type messages to other players only in the avatar lobby, after you
   leave the match queue.
-- **Rooms of up to 6 players, with watching.**
+- **Rooms hold up to 6 players.**
 - **Everything is unlocked in DOA ONLINE rooms.** In a room, every character, every costume and the stages Nassau
   Station, Biolab Core and Tatami are open for everyone, whatever each player has unlocked, and all stages are offered
   in Tag battle. Your own save is not changed by this. Left out: Alpha-152, costumes imported from other games (DOA2U,
@@ -122,6 +122,63 @@
   are now saved correctly. A file an earlier build already broke is not loaded at start (the game starts with default
   settings, and the settings in that file do not come back): set what you need and press **Save to config** again to
   write a good file, or delete `dead_or_alive_4.toml`.
+
+### Input delay in DOA ONLINE (public lobbies)
+
+- **Public lobbies need about one frame more input delay than private matches.** A match in DOA ONLINE's public
+  lobbies runs on the retail game's own Xbox Live netcode, which waits for the other player's input in a way that
+  costs about one frame more than a private match through a lobby code. In the developer's tests at a 116 ms ping, a
+  private match ran at full speed (the game's normal 60 steps a second) with an input delay of 3 frames, and a
+  public-lobby match needed 4.
+- **One frame less input delay in public DOA ONLINE, still at a steady 60fps.** We updated the retail Xbox Live
+  netcode so matches in public DOA ONLINE rooms can be played with one frame less input delay than before and still
+  hold a steady 60fps. In our tests, a player with a 116 ms ping can now play at 4 frames of delay instead of 5, and
+  at 150 ms at 5 instead of 6. It is on for everyone, with nothing to set. It works in one-on-one matches; tag
+  matches with four players don't get the lower delay yet.
+- **Want even less delay? Play a private match.** You can always play a private match through a lobby code instead
+  (Esc menu > **Online** tab). It doesn't use the retail netcode, so it can run just as smoothly with one frame less
+  input delay than a public DOA ONLINE room.
+- **How Auto picks the delay.** On **Auto** (Esc menu > **Online** tab > **Input delay**), the match's delay comes from
+  the ping to the other fighter (in Tag, the largest ping to the other fighters), measured by one of the fighters'
+  games, so both players always play at the same delay: 2 frames plus about 1 frame for every 33 ms of ping (about
+  ping x 0.03 + 2, with the fraction dropped), and never more than 8. So Auto picks 3 frames at a 50 ms ping, 4 at
+  80 ms, 5 at 116 ms, 6 at 150 ms, 7 at 200 ms and 8 from about 234 ms. Auto leaves some room for a ping that jumps
+  around, so it is often a frame above the lowest delay that still holds full speed.
+- **Setting the delay yourself works in DOA ONLINE too.** Esc menu > **Online** tab > **Input delay** > **Manual**
+  (2 to 8 frames) applies to retail DOA ONLINE matches, not only to lobby-code matches. Who decides:
+  - **When the room host fights,** the room host's setting decides for everyone in the match. A host on **Manual**
+    plays every match at that delay; a host on **Auto** plays at the delay Auto picks, whatever the others have set.
+  - **When the room host isn't fighting** (they're watching a match between other players in a room of 3 or more),
+    the fighters can each set **Manual** if they want a lower delay than the one Auto picks for them. If both fighters
+    in a 1v1 singles match, or all fighters in a tag match, have set a Manual delay below Auto's pick, the match uses
+    the highest of their numbers; otherwise it uses Auto.
+  - **The room host is whoever created the room,** not the player who currently has the lobby's crown.
+
+  After a match, the Online tab shows "Last match: delay N frames".
+- **Working out the lowest delay to try.** A frame is about 16.7 ms, and your input has to reach the other player
+  within the delay, which needs about half the ping. You can see your ping to each player in the room in the Esc
+  overlay menu's **Online** tab, under **Current Connections**. To leave a little room for a ping that moves, add 10 ms
+  to your ping to the player you'll fight, divide by 33.3, drop the fraction and add 1 (never below 2):
+
+  | Ping | Auto picks | Lowest to try, public lobby | Private match (lobby code), about |
+  |---|---|---|---|
+  | 50 ms | 3 | (60 / 33.3 = 1.8) -> 1 + 1 = **2** | 2 |
+  | 80 ms | 4 | (90 / 33.3 = 2.7) -> 2 + 1 = **3** | 2 |
+  | 116 ms | 5 | (126 / 33.3 = 3.8) -> 3 + 1 = **4** (tested) | 3 (tested) |
+  | 150 ms | 6 | (160 / 33.3 = 4.8) -> 4 + 1 = **5** (tested) | 4 |
+  | 200 ms | 7 | (210 / 33.3 = 6.3) -> 6 + 1 = **7** | 6 |
+
+  If the match runs slow (the fight's timer counts down slower than real seconds and moves look like slow motion),
+  go up one frame. The frame counter (F7) does not show this: the picture keeps 60 frames a second while the match
+  itself slows down. A ping that jumps around a lot needs more room than 10 ms. The tested rows come from two copies
+  of the game on one PC with a simulated ping; a real connection can need a frame more.
+
+### Known issues
+
+- **A DOA ONLINE room match can, rarely, go out of sync.** In the developer's tests, 2 test matches at a simulated
+  150 ms ping with an input delay of 4 frames went out of sync partway through a fight: one fighter's move started one
+  frame later on one side, so from then on the two players saw different fights. The cause is not found yet. A fix,
+  if found, comes in 0.4.0. If it happens to you, please open an issue with the time of the match and your ping.
 
 ## 0.3.8 (2026-11-24)
 
