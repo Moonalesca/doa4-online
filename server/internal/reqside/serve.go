@@ -493,6 +493,9 @@ func addrKey(a net.Addr) string {
 // answers run; past that it is closed at once (counted "silent"). Counters
 // carry the cause, never the address.
 func (s *Server) accept(raw net.Conn) {
+	if tc, ok := raw.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
 	key := addrKey(raw.RemoteAddr())
 	s.mu.Lock()
 	if s.closed {

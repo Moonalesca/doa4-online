@@ -60,12 +60,11 @@ func frameMac(key []byte, dir byte, f Frame) [16]byte {
 	if key == nil {
 		return [16]byte{}
 	}
-	msg := make([]byte, 0, 6+len(f.Body))
-	msg = append(msg, dir)
-	msg = binary.LittleEndian.AppendUint32(msg, f.Seq)
-	msg = append(msg, f.Type)
-	msg = append(msg, f.Body...)
-	return Mac16(key, msg)
+	var hdr [6]byte
+	hdr[0] = dir
+	binary.LittleEndian.PutUint32(hdr[1:5], f.Seq)
+	hdr[5] = f.Type
+	return mac16Parts(key, hdr[:], f.Body)
 }
 
 // WriteFrame writes f in one Write. key == nil writes the zero mac of the

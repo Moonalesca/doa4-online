@@ -145,7 +145,7 @@ type room struct {
 
 // Table is the room table.
 type Table struct {
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	cfg      Config
 	now      func() time.Time
 	bySid    map[[8]byte]*room
@@ -188,8 +188,8 @@ func New(cfg Config, now func() time.Time) *Table {
 
 // Settings returns the settings in use, defaults applied.
 func (t *Table) Settings() Config {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	t.mu.RLock()
+	defer t.mu.RUnlock()
 	return t.cfg
 }
 
@@ -284,8 +284,8 @@ func (t *Table) CreateWhy(host Member, addrKey string, sid [8]byte, pub, priv ui
 // Search lists up to max rooms of the asker's build that the asker is not in
 // and that are not full (filled < Cap), oldest first.
 func (t *Table) Search(asker uint32, build string, max int) []Listing {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	t.mu.RLock()
+	defer t.mu.RUnlock()
 	if max <= 0 {
 		return nil
 	}
@@ -397,8 +397,8 @@ func (t *Table) Delete(number uint32, sid [8]byte) (status uint8, gone []Gone, r
 
 // RoomOf returns the sid of the live room number is a member of.
 func (t *Table) RoomOf(number uint32) ([8]byte, bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	t.mu.RLock()
+	defer t.mu.RUnlock()
 	if r := t.byPlayer[number]; r != nil {
 		return r.sid, true
 	}
@@ -487,8 +487,8 @@ func (t *Table) DropPlayer(number uint32) {
 // SameRoom reports whether from and to are two different members of the live
 // room holding token (the UDP side's RELAY rule).
 func (t *Table) SameRoom(token [16]byte, from, to uint32) bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	t.mu.RLock()
+	defer t.mu.RUnlock()
 	r := t.byToken[token]
 	return r != nil && from != to && r.has(from) && r.has(to)
 }
