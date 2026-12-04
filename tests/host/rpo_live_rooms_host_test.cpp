@@ -2425,6 +2425,66 @@ static void CatalogLocalIndexStartupAndLive() {
   CHECK(live::LocalCatalogIndex() == nullptr);
 }
 
+// Task 4 Fix Round 1 regression: when TCP splits between MEMBER_CATALOG(peer) and its following MEMBERS({ME, peer})
+// while an older MEMBERS({ME}) is still queued, DrainPushesLocked processes MEMBER_CATALOG(peer) in Step 3a and
+// MEMBERS({ME}) in Step 3b of the same OnFrame. Because `peer` has not yet been seen in MEMBERS (it is arriving, not
+// departing), the older MEMBERS({ME}) must NOT prune `peer`'s catalog; once MEMBERS({ME, peer}) arrives on a later
+// frame, MemberCatalogCopy(peer) is intact (and a later departure MEMBERS({ME}) still prunes it).
+static void CatalogSurvivesTcpSplitBehindOlderMembers() {
+  namespace cat = doa4::rpo::catalog;
+  FakeServer fake({});
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake));
+  At(1000);
+  const live::CreateCall call = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x6262, 0x88);
+  CHECK(call.ticket != 0);
+  CHECK(WaitUntil([&] { return live::Ready(call.ticket); }, 500));
+  CHECK(live::FinishGameCreate(call.ticket) == 0 && live::Hosting());
+  const uint64_t sid = call.sid;
+  const uint32_t peer = kHostNumber;
+  const cat::Catalog peer_cat = MakeSimpleCatalog(0, 8, 8, 2, 3, 0xCC);
+  // Wire order before TCP split: [MEMBERS({ME})] [MEMBER_CATALOG(peer)]
+  wire::Members solo;
+  solo.sid = live::SidBytes(sid);
+  solo.token = Tok77();
+  solo.members = {M(0x010203, "ME", 1)};
+  fake.PushMembers(solo);
+  fake.PushMemberCatalog(wire::MemberCatalog{live::SidBytes(sid), peer, cat::Encode(peer_cat)});
+  // Fence on TCP FIFO so both pushes are guaranteed queued in Client before calling OnFrame.
+  const uint32_t fence = live::BeginSearch();
+  CHECK(fence != 0 && WaitUntil([&] { return live::Ready(fence); }, 500));
+  live::FinishSearch(fence);
+  // Frame N: drains MEMBER_CATALOG(peer) then older MEMBERS({ME}); peer's catalog must survive!
+  Frame(1001);
+  CHECK(live::CurrentMembers().has_value() && live::CurrentMembers()->members.size() == 1);
+  CHECK(live::MemberCatalogCopy(peer).has_value() && *live::MemberCatalogCopy(peer) == peer_cat);
+  CHECK(live::AnyRemoteOutfits());
+  // Frame N+1: MEMBERS({ME, peer}) arrives after the TCP split -> peer's catalog is still intact.
+  wire::Members joined;
+  joined.sid = live::SidBytes(sid);
+  joined.token = Tok77();
+  joined.members = {M(0x010203, "ME", 1), M(peer, "JOINER", 0)};
+  fake.PushMembers(joined);
+  CHECK(WaitUntil([&] {
+    Frame(1002);
+    const auto m = live::CurrentMembers();
+    return m && m->members.size() == 2;
+  }, 500));
+  CHECK(live::MemberCatalogCopy(peer).has_value() && *live::MemberCatalogCopy(peer) == peer_cat);
+  CHECK(live::AnyRemoteOutfits());
+  // Frame N+2: peer later actually leaves -> now seen in MEMBERS, so MEMBERS({ME}) prunes peer's catalog.
+  fake.PushMembers(solo);
+  CHECK(WaitUntil([&] {
+    Frame(1003);
+    const auto m = live::CurrentMembers();
+    return m && m->members.size() == 1;
+  }, 500));
+  CHECK(!live::MemberCatalogCopy(peer).has_value());
+  CHECK(!live::AnyRemoteOutfits());
+  live::ResetForTest();
+}
+
 int main() {
   InitialValues();
   Pure();
@@ -2483,6 +2543,7 @@ int main() {
   CatalogCorruptRejectedAndLogged();
   CatalogPrunedAndRoomScoped();
   CatalogLocalIndexStartupAndLive();
+  CatalogSurvivesTcpSplitBehindOlderMembers();
 
   live::SetRoomStartedHook({});
   live::SetClockForTest({});

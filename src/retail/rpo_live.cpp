@@ -903,6 +903,10 @@ void DrainPushesLocked(Rooms& r, Client& c, std::vector<std::string>& lines) {
       r.member_catalogs[mc.number] = std::move(*decoded);
     }
   }
+  std::set<uint32_t> seen_members;
+  if (r.members) {
+    for (const wire::Member& x : r.members->members) seen_members.insert(x.number);
+  }
   bool accepted_members = false;
   wire::Members m;
   while (c.TakeMembers(&m)) {
@@ -914,6 +918,7 @@ void DrainPushesLocked(Rooms& r, Client& c, std::vector<std::string>& lines) {
     r.token = m.token;
     r.members = m;
     accepted_members = true;
+    for (const wire::Member& x : m.members) seen_members.insert(x.number);
     if (Carrier* k = TheCarrier()) k->SetRoom(m);
     std::string numbers;
     for (const wire::Member& x : m.members) numbers += (numbers.empty() ? "" : ",") + std::to_string(x.number);
@@ -921,6 +926,13 @@ void DrainPushesLocked(Rooms& r, Client& c, std::vector<std::string>& lines) {
   }
   if (accepted_members && r.members) {
     for (auto it = r.member_catalogs.begin(); it != r.member_catalogs.end();) {
+      // Only prune a member that was previously seen in MEMBERS (either before this drain or in an earlier snapshot
+      // in this drain) and is now absent from the latest MEMBERS — never prune a newly arriving peer whose
+      // MEMBER_CATALOG landed ahead of its first MEMBERS across a TCP split.
+      if (!seen_members.contains(it->first)) {
+        ++it;
+        continue;
+      }
       const bool present = std::any_of(r.members->members.begin(), r.members->members.end(),
                                        [num = it->first](const wire::Member& x) { return x.number == num; });
       if (!present) {
