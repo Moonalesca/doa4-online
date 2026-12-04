@@ -1,5 +1,7 @@
 # Changelog
 
+**Join the Discord: [discord.gg/3VtKVreXww](https://discord.gg/3VtKVreXww)**
+
 ## 0.3.9 (not released yet)
 
 ### New

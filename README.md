@@ -1,11 +1,13 @@
 # Dead or Alive 4 Online
 
+**Join the Discord: [discord.gg/3VtKVreXww](https://discord.gg/3VtKVreXww)**
+
 ![Dead or Alive 4 Online title screen running on PC](docs/images/title-screen.jpg)
 
 **Dead or Alive 4 Online** is a native Windows build of **Dead or Alive 4** (Xbox 360) with two-player
 online play, statically recompiled with the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk). It
 also builds **58 swimsuits from Dead or Alive Xtreme 2** (DOAX2) on your PC from your own disc, as extra
-costumes. This is **alpha 0.3.8**: it works and is used, but it is still an alpha, and the
+costumes. This is **alpha 0.3.9**: it works and is used, but it is still an alpha, and the
 [known issues](#known-issues) are listed below. **No game data is included.** You need your own copy of
 the game, and the swimsuits need your own DOAX2 disc.
 
@@ -564,8 +566,8 @@ Planned, no dates:
 
 ## Community
 
-The subreddit [r/doa4online](https://www.reddit.com/r/doa4online) is the place to share feedback and to find
-other players to play with online. Bugs should still be reported on the Issues page (next section).
+The [Discord](https://discord.gg/3VtKVreXww) and the subreddit [r/doa4online](https://www.reddit.com/r/doa4online)
+are the places to share feedback and to find other players to play with online. Bugs should still be reported on the Issues page (next section).
 
 ## Reporting bugs
 
