@@ -93,7 +93,7 @@ static void TestFrameRatesAndUnlockedGate() {
   CHECK(SceneAllowsUnlocked(s));
   s.fight_phase = kFightPhaseActiveB;
   CHECK(SceneAllowsUnlocked(s));
-  // Any non-fight, paused, replay, online, or KO slow-mo state stands down cleanly.
+  // Any non-fight, paused, replay, retail online, or KO slow-mo state stands down cleanly; PC netplay is allowed.
   { auto x = s; x.scene_state = 3; CHECK(!SceneAllowsUnlocked(x)); }
   { auto x = s; x.fight_state = 1; CHECK(!SceneAllowsUnlocked(x)); }
   { auto x = s; x.fight_phase = 1; CHECK(!SceneAllowsUnlocked(x)); }
@@ -101,7 +101,7 @@ static void TestFrameRatesAndUnlockedGate() {
   { auto x = s; x.pause_flag = 1; CHECK(!SceneAllowsUnlocked(x)); }
   { auto x = s; x.replay_flag = 1; CHECK(!SceneAllowsUnlocked(x)); }
   { auto x = s; x.retail_online = 1; CHECK(!SceneAllowsUnlocked(x)); }
-  { auto x = s; x.np_online = true; CHECK(!SceneAllowsUnlocked(x)); }
+  { auto x = s; x.np_online = true; CHECK(SceneAllowsUnlocked(x)); }
   { auto x = s; x.time_scale = 0.5f; CHECK(!SceneAllowsUnlocked(x)); }
   { auto x = s; x.time_scale = std::nanf(""); CHECK(!SceneAllowsUnlocked(x)); }
 

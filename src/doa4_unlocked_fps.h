@@ -44,9 +44,10 @@ struct SceneSample {
   bool np_online = false;
 };
 
-// True only during an unpaused, full-speed, offline live fight (including offline harness record/replay).
+// True during an unpaused, full-speed live fight (offline or DOA4 Online PC netplay; stands down in menus, loading,
+// round intros/outros, KO slow-motion, pause, saved replays, and retail Xbox Live DOA ONLINE).
 constexpr bool SceneAllowsUnlocked(const SceneSample& s) {
-  if (s.np_online || s.retail_online != 0u) return false;
+  if (s.retail_online != 0u) return false;
   if (s.scene_state != kSceneFight) return false;
   if (s.fight_state != kFightStateRound) return false;
   if (s.fight_phase != kFightPhaseActiveA && s.fight_phase != kFightPhaseActiveB) return false;
