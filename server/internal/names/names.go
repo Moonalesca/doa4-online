@@ -1,8 +1,9 @@
 // Package names holds the player-name rule of the real-online server, the
 // Xbox 360 gamertag rule (server limits design 5.5): 1 to 15 bytes, each A-Z,
 // a-z, 0-9 or a space, the first byte a letter or a digit, the last byte not a
-// space, no two spaces in a row; case is kept. A name is refused when, with its
-// spaces removed and its letters upper-cased, it is on a short built-in list.
+// space, no two spaces in a row; case is kept. A name is refused when its
+// folded form is on a short built-in list, or when its normalized skeleton
+// contains a blocked substring.
 package names
 
 import (
@@ -126,33 +127,71 @@ var lookalike = map[byte]byte{
 	'6': 'G', '7': 'T', '8': 'B', '9': 'G',
 }
 
-// skeleton returns the folded name with digit lookalikes turned into letters,
-// every PH turned into F, then each run of one letter cut to one, so
-// "PH4GG 0T" and "Faaggot" both become "FAGOT".
-func skeleton(s string) string {
-	f := []byte(fold(s))
-	for i, c := range f {
-		if l, ok := lookalike[c]; ok {
-			f[i] = l
-		}
-	}
-	t := strings.ReplaceAll(string(f), "PH", "F")
-	out := make([]byte, 0, len(t))
-	for i := 0; i < len(t); i++ {
-		if len(out) > 0 && out[len(out)-1] == t[i] {
+var lookalikeA = map[byte]byte{
+	'4': 'A',
+}
+
+func dedup(s string) string {
+	out := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if len(out) > 0 && out[len(out)-1] == s[i] {
 			continue
 		}
-		out = append(out, t[i])
+		out = append(out, s[i])
 	}
 	return string(out)
 }
 
-// anywhere lists the pieces refused ANYWHERE in a name's skeleton (the user's
-// rule, 2026-12-04: no spelling or work-around of the F-word slur, short form
-// included): the word and its short form, the vowel-less spellings, the H form,
-// and the long form backwards. The cost is accepted: names such as "Fagan",
-// or two words that meet in the letters ("Leaf Agent"), are refused too.
-var anywhere = []string{"FAG", "FGT", "FGOT", "FHAG", "TOGAF"}
+// skeleton returns the folded name with optional digit lookalikes turned into
+// letters, consecutive duplicates collapsed before and after turning PH into F
+// (so "PHHGT" becomes "FGT" and "PH4GG 0T" becomes "FAGOT").
+func skeleton(s string, digits map[byte]byte) string {
+	f := []byte(fold(s))
+	if digits != nil {
+		for i, c := range f {
+			if l, ok := digits[c]; ok {
+				f[i] = l
+			}
+		}
+	}
+	t := strings.ReplaceAll(dedup(string(f)), "PH", "F")
+	return dedup(t)
+}
+
+// Anywhere substring rules (user's rule, 2026-12-04: no spelling or work-around
+// of the F-word slur, short form included). Shorter patterns use narrower digit
+// mapping so fighting-game tags like "KOF 97", "SF6 Top", and "FIFA 6" are not
+// turned into "FGT" or "FAG" by 6/9->G and 7->T.
+var (
+	anywherePlain = []string{"FGT"}
+	anywhereShort = []string{"FAG"}
+	anywhereFull  = []string{
+		"FAGOT", "FGOT", "FHAG", "TOGAF",
+		"FOGOT", "FUGOT", "FEGOT", "FIGOT", "FAQOT",
+	}
+)
+
+func matchesAnywhere(s string) bool {
+	plain := skeleton(s, nil)
+	for _, w := range anywherePlain {
+		if strings.Contains(plain, w) {
+			return true
+		}
+	}
+	short := skeleton(s, lookalikeA)
+	for _, w := range anywhereShort {
+		if strings.Contains(short, w) {
+			return true
+		}
+	}
+	full := skeleton(s, lookalike)
+	for _, w := range anywhereFull {
+		if strings.Contains(full, w) {
+			return true
+		}
+	}
+	return false
+}
 
 // Check returns nil for an allowed name, otherwise one of ErrEmpty, ErrLength,
 // ErrChar, ErrBlocked. The list is matched against the whole name folded
@@ -166,11 +205,8 @@ func Check(s string) error {
 	if blocked[fold(s)] {
 		return ErrBlocked
 	}
-	k := skeleton(s)
-	for _, w := range anywhere {
-		if strings.Contains(k, w) {
-			return ErrBlocked
-		}
+	if matchesAnywhere(s) {
+		return ErrBlocked
 	}
 	return nil
 }
