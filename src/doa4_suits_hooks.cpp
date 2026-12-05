@@ -168,6 +168,7 @@ REX_EXTERN(__imp__sub_825237A8);
 REX_EXTERN(__imp__sub_82523A38);
 REX_EXTERN(__imp__sub_82524490);
 REX_EXTERN(__imp__sub_82524540);
+REX_EXTERN(__imp__sub_825267D0);
 REX_EXTERN(__imp__sub_82526AF8);
 REX_EXTERN(__imp__sub_823E8AF8);
 REX_EXTERN(__imp__sub_823ED878);
@@ -1660,6 +1661,50 @@ REX_HOOK_RAW(sub_82522F88) {
   }
 }
 
+// Costume duplicate check during character select (sub_825267D0, recomp.19.cpp:38864, called by sub_825265E0):
+// 1) A candidate on the RANDOM row is never a duplicate (allows mirror-match RANDOM vs RANDOM, and prevents infinite
+//    skipping on a 1-costume character when the opponent already picked COS. 1).
+// 2) An opposing player hovering or confirmed on RANDOM holds (other_list_count - 1) in other_s[112 + other_ch], which
+//    in mixed-catalog DOA ONLINE shared select can numerically equal a peer's real costume index: mask opposing RANDOM
+//    cursors to 0xFF across __imp__sub_825267D0 and restore unconditionally afterward.
+REX_HOOK_RAW(sub_825267D0) {
+  namespace rcs = doa4::random_costume_slot;
+  namespace sel = doa4::doa2u_select;
+  if (!RandomCostumeSlotEnabled()) {
+    __imp__sub_825267D0(ctx, base);
+    return;
+  }
+  const uint32_t s = ctx.r3.u32;
+  const uint32_t cand = ctx.r4.u32 & 0xFFu;
+  const uint8_t ch = base[s + sel::kCharacterOffset];
+  if (ch < doa4::costumes::kCharCount && rcs::IsRandomCursor(cand, SelectStructListCount(base, s, ch))) {
+    ctx.r3.u64 = 0;
+    return;
+  }
+  struct SavedCursor {
+    uint32_t addr = 0;
+    uint8_t value = 0;
+  };
+  std::array<SavedCursor, sel::kPlayers> saved{};
+  size_t saved_count = 0;
+  for (int p = 0; p < sel::kPlayers; ++p) {
+    const uint32_t other_s = sel::kStructBase + uint32_t(p) * sel::kStructStride;
+    if (other_s == s) continue;
+    const uint8_t other_ch = base[other_s + sel::kCharacterOffset];
+    if (other_ch >= doa4::costumes::kCharCount) continue;
+    const uint32_t addr = other_s + sel::kCursorCostumeOffset + other_ch;
+    const uint8_t cur = base[addr];
+    if (rcs::IsRandomCursor(cur, SelectStructListCount(base, other_s, other_ch))) {
+      saved[saved_count++] = {addr, cur};
+      base[addr] = 0xFFu;
+    }
+  }
+  __imp__sub_825267D0(ctx, base);
+  for (size_t i = 0; i < saved_count; ++i) {
+    base[saved[i].addr] = saved[i].value;
+  }
+}
+
 // Same-team committed costume lookup (sub_82526AF8, recomp.19.cpp:39332): called by sub_82526960 during select
 // (e.g. mode 8 Team Battle) to copy a same-team teammate's committed costume into *r5 -> select_struct[112 + char].
 // Clamp 0xFE sentinel to 0 so select_struct[112 + char] never receives out-of-bounds 254.
@@ -1726,7 +1771,7 @@ REX_HOOK_RAW(sub_82523120) {
           std::optional<cat::Catalog> owner_cat;
           if (owner.known && !owner.is_local) {
             if (owner.peer_number != 0) owner_cat = doa4::rpo::live::MemberCatalogCopy(owner.peer_number);
-          } else {
+          } else if (owner.known && owner.is_local) {
             owner_cat = LocalCatalogCopy();
           }
           const uint32_t actual = std::min<uint32_t>(
