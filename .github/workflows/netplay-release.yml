@@ -126,11 +126,11 @@ jobs:
           findstr /b /l /c:"pgo: use " "%RUNNER_TEMP%\pgo_check.txt" >nul && set "PGO_USE_LINE=1"
           if defined PGO_USE_LINE if not defined PGO_USE echo pgo: use line read but no flag set
           if defined PGO_USE_LINE if not defined PGO_USE exit /b 1
-          cmake --preset win-amd64-release -DREXSDK_DIR=%GITHUB_WORKSPACE:\=/%/rexglue-sdk "-DCMAKE_C_FLAGS=-march=x86-64-v2%PGO_USE%" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2%PGO_USE%" -DDOA4_RELEASE_TAG=${{ needs.preflight.outputs.tag }} -DDOA4_RELEASE_REPO=${{ github.repository }} -DDOA4_RELEASE_CHANNEL=alpha -DDOA4_RPO_RELEASE=ON
+          cmake --preset win-amd64-release -DREXSDK_DIR=%GITHUB_WORKSPACE:\=/%/rexglue-sdk -DREXGLUE_SKIP_CODEGEN=ON "-DCMAKE_C_FLAGS=-march=x86-64-v2%PGO_USE%" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2%PGO_USE%" -DDOA4_RELEASE_TAG=${{ needs.preflight.outputs.tag }} -DDOA4_RELEASE_REPO=${{ github.repository }} -DDOA4_RELEASE_CHANNEL=alpha -DDOA4_RPO_RELEASE=ON
           if errorlevel 1 exit /b 1
-          rem Build the SDK runtime (small translation units) across all 4 cores first, then the game executable at -j 2
+          rem Build the modular SDK runtime DLLs (small translation units) across all 4 cores first, then the game executable at -j 2
           rem so the largest generated/*.cpp files stay within memory, skipping unused rexglue.exe / SDL3_test targets.
-          cmake --build --preset win-amd64-release --target rexruntime -- -j 4
+          cmake --build --preset win-amd64-release --target rexbase rexppc rexkernel rexapp rexfilesystem rexapu rexhid rexui rexgpu rexxam rexxbdm rexgpu-xenos-null rexgpu-xenos-vulkan rexgpu-xenos-d3d12 rexapu-sdl3 rexhid-sdl3 rexui-sdl3 rexhid-xinput -- -j 4
           if errorlevel 1 exit /b 1
           cmake --build --preset win-amd64-release --target dead_or_alive_4 -- -j 2
           if errorlevel 1 exit /b 1

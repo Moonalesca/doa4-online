@@ -25,6 +25,7 @@
 #include <fstream>
 #include <iterator>
 #include <mutex>
+#include <set>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -303,8 +304,7 @@ bool Download(const Env& env, const std::string& url, const fs::path& path, uint
 Choice Choose(std::string_view json, std::string_view channel, std::string_view current) {
   Choice c;
   std::vector<std::string_view> required;
-  for (const char* f : kFiles) required.push_back(f);
-  required.push_back(kSumsName);
+  for (const char* f : kRequiredAssets) required.push_back(f);
   np::rules::ReleasePick pick;
   if (!np::rules::PickRelease(json, channel, required, &pick)) {
     c.message = "No " + std::string(channel) + " release found yet";
@@ -317,7 +317,7 @@ Choice Choose(std::string_view json, std::string_view channel, std::string_view 
     return c;
   }
   c.update = true;
-  c.urls = std::move(pick.asset_urls);
+  c.urls = std::move(pick.all_asset_urls);
   c.message = "Downloading " + c.tag + "...";
   return c;
 }
@@ -356,10 +356,61 @@ Sums ParseSums(std::string_view text) {
     }
     if (!ok) continue;
     const std::string name(line.substr(66));
+    if (s.count.find(name) == s.count.end()) s.order.push_back(name);
     s.hex[name] = hex;
     ++s.count[name];
   }
   return s;
+}
+
+namespace {
+
+std::string LowerAscii(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char ch : s) out += (ch >= 'A' && ch <= 'Z') ? char(ch - 'A' + 'a') : ch;
+  return out;
+}
+
+std::string ValidateManifest(const Sums& sums, std::vector<std::string>* out_files) {
+  out_files->clear();
+  for (const char* req : {"dead_or_alive_4.exe", "rexapp.dll"}) {
+    const auto n = sums.count.find(req);
+    if (n == sums.count.end()) return std::string(req) + " has no line in SHA256SUMS.txt: nothing was changed";
+    if (n->second != 1)
+      return std::string(req) + " has " + std::to_string(n->second) + " lines in SHA256SUMS.txt: nothing was changed";
+  }
+  if (sums.order.size() > kMaxManifestFiles)
+    return "SHA256SUMS.txt lists too many files (" + std::to_string(sums.order.size()) + "): nothing was changed";
+  std::set<std::string> seen_lower;
+  for (const std::string& f : sums.order) {
+    if (!ValidUpdateFileName(f)) return f + " is not an allowed release file in SHA256SUMS.txt: nothing was changed";
+    const auto n = sums.count.find(f);
+    if (n == sums.count.end() || n->second != 1)
+      return f + " has " + std::to_string(n == sums.count.end() ? 0 : n->second) +
+             " lines in SHA256SUMS.txt: nothing was changed";
+    const std::string low = LowerAscii(f);
+    if (!seen_lower.insert(low).second)
+      return f + " appears twice (ignoring case) in SHA256SUMS.txt: nothing was changed";
+    out_files->push_back(f);
+  }
+  return "";
+}
+
+}  // namespace
+
+bool ValidUpdateFileName(std::string_view name) {
+  if (name.size() < 5 || name.size() > 128) return false;
+  if (name.front() == '.') return false;
+  for (unsigned char ch : name) {
+    if (ch < 0x20 || ch >= 0x7F) return false;
+    if (ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?' || ch == '"' || ch == '<' || ch == '>' ||
+        ch == '|')
+      return false;
+  }
+  if (name.find("..") != std::string_view::npos) return false;
+  const std::string low = LowerAscii(name.substr(name.size() - 4));
+  return low == ".exe" || low == ".dll";
 }
 
 std::string Sha256File(const fs::path& file, std::string* error) {
@@ -433,13 +484,11 @@ bool HostAllowed(std::string_view host) {
 
 std::string VerifyAndSwap(const fs::path& dir, const fs::path& staging, std::string_view sha256sums, int fail_at,
                           std::string_view backup_suffix) {
-  // 1. every file checked before anything is renamed
+  // 1. validate the manifest and check every file's SHA-256 before anything is renamed
   const Sums sums = ParseSums(sha256sums);
-  for (const char* name : kFiles) {
-    const std::string f = name;
-    const auto n = sums.count.find(f);
-    if (n == sums.count.end()) return f + " has no line in SHA256SUMS.txt: nothing was changed";
-    if (n->second != 1) return f + " has " + std::to_string(n->second) + " lines in SHA256SUMS.txt: nothing was changed";
+  std::vector<std::string> files;
+  if (const std::string err = ValidateManifest(sums, &files); !err.empty()) return err;
+  for (const std::string& f : files) {
     std::string err;
     const std::string got = Sha256File(staging / f, &err);
     if (got.empty()) return "the downloaded " + f + " cannot be read (" + err + "): nothing was changed";
@@ -447,15 +496,16 @@ std::string VerifyAndSwap(const fs::path& dir, const fs::path& staging, std::str
     if (want == sums.hex.end() || got != want->second)
       return "the downloaded " + f + " does not match SHA256SUMS.txt (a broken download?): nothing was changed";
   }
-  // 2. the six renames; each one done is remembered so that a failure can put it back
+  // 2. the 2*N renames; each one done is remembered so that a failure can put it back
   struct Move {
     fs::path from, to;
   };
   const std::string suffix(backup_suffix);
   std::vector<Move> done;
   std::string why;
-  for (int step = 0; step < 2 * kFileCount; ++step) {
-    const std::string f = kFiles[step / 2];
+  const int total_steps = 2 * int(files.size());
+  for (int step = 0; step < total_steps; ++step) {
+    const std::string& f = files[size_t(step / 2)];
     const bool backup = step % 2 == 0;
     const fs::path from = backup ? dir / f : staging / f;
     const fs::path to = backup ? dir / (f + suffix) : dir / f;
@@ -490,14 +540,21 @@ std::string VerifyAndSwap(const fs::path& dir, const fs::path& staging, std::str
 }
 
 void DeleteOldFiles(const fs::path& dir) {
-  for (const char* name : kFiles) {
-    const fs::path file = dir / name, old = dir / (std::string(name) + ".old");
-    if (IsMissing(file)) continue;  // the .old may be the only copy left by an interrupted swap
+  std::error_code ec;
+  fs::directory_iterator it(dir, ec);
+  for (; !ec && it != fs::directory_iterator(); it.increment(ec)) {
+    std::error_code type_ec;
+    if (it->is_directory(type_ec)) continue;
+    const std::string fname = it->path().filename().string();
+    if (fname.size() <= 4 || fname.compare(fname.size() - 4, 4, ".old") != 0) continue;
+    const std::string base = fname.substr(0, fname.size() - 4);
+    if (!ValidUpdateFileName(base)) continue;
+    if (IsMissing(dir / base)) continue;  // the .old may be the only copy left by an interrupted swap
 #if defined(_WIN32)
-    DeleteFileW(old.c_str());       // in use (an instance still running from it) or absent: left as it is
+    DeleteFileW(it->path().c_str());      // in use (an instance still running from it) or absent: left as it is
 #else
-    std::error_code ec;
-    fs::remove(old, ec);            // in use (an instance still running from it) or absent: left as it is
+    std::error_code rm_ec;
+    fs::remove(it->path(), rm_ec);        // in use (an instance still running from it) or absent: left as it is
 #endif
   }
 }
@@ -652,16 +709,21 @@ Result CheckAndUpdate(const Request& request, const Env& env) {
     r.message = "Update to " + c.tag + " failed: " + text;
     return r;
   };
+  // Download SHA256SUMS.txt first: it is the manifest of every .exe/.dll this release ships.
   std::string sums;
-  std::vector<std::string> names(std::begin(kFiles), std::end(kFiles));
-  names.push_back(kSumsName);
+  {
+    const auto url = c.urls.find(kSumsName);
+    std::string why = url == c.urls.end() ? "no download address" : "";
+    if (why.empty()) Download(env, url->second, staging / kSumsName, kMaxSumsBytes, &sums, &why);
+    if (!why.empty()) return fail("could not download " + std::string(kSumsName) + " (" + why + "); nothing was changed");
+  }
+  const Sums parsed = ParseSums(sums);
+  std::vector<std::string> names;
+  if (const std::string err = ValidateManifest(parsed, &names); !err.empty()) return fail(err);
   for (const std::string& name : names) {
     const auto url = c.urls.find(name);
     std::string why = url == c.urls.end() ? "no download address" : "";
-    const bool is_sums = name == kSumsName;
-    if (why.empty())
-      Download(env, url->second, staging / name, is_sums ? kMaxSumsBytes : env.max_file_bytes, is_sums ? &sums : nullptr,
-               &why);
+    if (why.empty()) Download(env, url->second, staging / name, env.max_file_bytes, nullptr, &why);
     if (!why.empty()) return fail("could not download " + name + " (" + why + "); nothing was changed");
   }
   DeleteOldFiles(dir);  // leftovers of an earlier update that are no longer in use

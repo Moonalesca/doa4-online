@@ -15,7 +15,7 @@
 # The rules of tests/host/posix_manifest.txt for which test gets a run line and for the words of a left-out reason
 # are not applied to this file: a left-out reason here is free text.
 
-submit_snapshot | tests/host/submit_snapshot_host_test.cpp src/graphics/submit_snapshot.cpp | -I include -pthread
+submit_snapshot | tests/host/submit_snapshot_host_test.cpp src/gpu/submit_snapshot.cpp | -I include -DREX_SUBMIT_SNAPSHOT_HOST_TEST -pthread
 unlocked | tests/host/unlocked_host_test.cpp | -I include -ffp-contract=off
 
 !blend_factor_select | not on the Linux list yet

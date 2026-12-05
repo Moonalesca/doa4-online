@@ -20,7 +20,7 @@
 // left, or lets a joiner's leave not mark left; a DropTicket that drops an object's newer entry whatever its ticket,
 // or drops a LOCAL entry for ticket 0.
 
-#include <rex/system/xam/session_handle.h>
+#include <rex/xam/session_handle.h>
 
 #include "../../src/retail/rpo_sessions.h"
 
@@ -44,7 +44,7 @@ static int g_failures = 0;
     }                                                             \
   } while (0)
 
-namespace xam = rex::system::xam;
+namespace xam = rex::xam;
 using namespace doa4::rpo::sessions;
 
 namespace {

@@ -21,15 +21,31 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace doa4::updater {
 
-// The game files a release replaces, in swap order, and the checksum file published beside them.
-// FROZEN (review M-4): every updater already deployed reads exactly this list and installs exactly these files from the
-// releases it fetches. A release that needs a fourth file cannot be installed by them; adding one needs a new
-// mechanism (a manifest the updater reads, or a new channel), never a longer list here.
-inline constexpr const char* kFiles[] = {"dead_or_alive_4.exe", "rexruntime.dll", "TracyClient.dll"};
-inline constexpr int kFileCount = 3;
+// The game files this v0.13.0 release ships (exe + 20 modular DLLs), and the checksum manifest published beside them.
+// Manifest-driven updates (ReXGlue v0.13.0+): Choose() requires dead_or_alive_4.exe, rexapp.dll and SHA256SUMS.txt
+// (mutually exclusive with v0.8.0 releases which ship rexruntime.dll instead of rexapp.dll). CheckAndUpdate() downloads
+// SHA256SUMS.txt first and installs every validated .exe/.dll listed in it, so future SDK module additions or renames
+// update cleanly without changing the updater.
+inline constexpr const char* kFiles[] = {
+    "dead_or_alive_4.exe",     "SDL3.dll",
+    "TracyClient.dll",         "rexapp.dll",
+    "rexapu-sdl3.dll",         "rexapu.dll",
+    "rexbase.dll",             "rexfilesystem.dll",
+    "rexgpu-xenos-d3d12.dll",  "rexgpu-xenos-null.dll",
+    "rexgpu-xenos-vulkan.dll", "rexgpu.dll",
+    "rexhid-sdl3.dll",         "rexhid-xinput.dll",
+    "rexhid.dll",              "rexkernel.dll",
+    "rexppc.dll",              "rexui-sdl3.dll",
+    "rexui.dll",               "rexxam.dll",
+    "rexxbdm.dll",
+};
+inline constexpr int kFileCount = 21;
+inline constexpr const char* kRequiredAssets[] = {"dead_or_alive_4.exe", "rexapp.dll", "SHA256SUMS.txt"};
+inline constexpr size_t kMaxManifestFiles = 128;
 inline constexpr const char* kSumsName = "SHA256SUMS.txt";
 // The folder beside the exe the downloads go to (removed after every check, and at start).
 inline constexpr const char* kStagingName = "update_new";
@@ -163,8 +179,11 @@ void CleanUpAtStart(const std::filesystem::path& dir, bool may_install = rules::
 struct Sums {
   std::map<std::string, std::string> hex;
   std::map<std::string, int> count;
+  std::vector<std::string> order;  // unique names in order of first appearance
 };
 Sums ParseSums(std::string_view text);
+// Plain basename (no path separators, no "..", no leading ".", printable ASCII) ending in .exe or .dll.
+bool ValidUpdateFileName(std::string_view name);
 // SHA-256 of a file (BCrypt), lower-case hex; "" with *error set when it cannot be read.
 std::string Sha256File(const std::filesystem::path& file, std::string* error);
 // Review M-3: the hosts a request may go to or end at (ASCII case ignored): github.com, api.github.com, or a download

@@ -937,7 +937,7 @@ extern "C" REX_FUNC(sub_823538E0) {
     for (auto& w : d) w = 3 * w + 1;  // differs after one call and after two (~ twice is the value again)
     PutFillGlobals(d);
     for (auto* r : ContextRegisters(ctx)) r->u64 = ~r->u64;
-    for (auto* f : ContextFields(ctx)) f->set_raw(~f->raw());
+    for (auto* f : ContextFields(ctx)) f->SetRaw(~f->GetRaw());
     ctx.lr = ~ctx.lr;
     ctx.fpscr.csr = ~ctx.fpscr.csr;
     _mm_setcsr(kFillHostCsr);
@@ -3398,7 +3398,7 @@ void CaseNeckFillRestoresGlobalsAndContext() {
   ctx.lr = 0x82345678;
   ctx.fpscr.csr = 0x1FA0;
   uint32_t field = 0;
-  for (auto* f : ContextFields(ctx)) f->set_raw(++field);
+  for (auto* f : ContextFields(ctx)) f->SetRaw(++field);
   PPCContext before = ctx;
   g_fill.record = g_fill.clobber = true;
   g_events.clear();
@@ -3416,7 +3416,7 @@ void CaseNeckFillRestoresGlobalsAndContext() {
   const auto now = ContextRegisters(ctx), then = ContextRegisters(before);
   for (size_t i = 0; i < now.size(); ++i) CHECK(now[i]->u64 == then[i]->u64);
   const auto now_fields = ContextFields(ctx), then_fields = ContextFields(before);
-  for (size_t i = 0; i < now_fields.size(); ++i) CHECK(now_fields[i]->raw() == then_fields[i]->raw());
+  for (size_t i = 0; i < now_fields.size(); ++i) CHECK(now_fields[i]->GetRaw() == then_fields[i]->GetRaw());
   CHECK(ctx.lr == before.lr);
   CHECK(ctx.fpscr.csr == before.fpscr.csr);
   if (g_failures) DumpLog();

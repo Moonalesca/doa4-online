@@ -1322,33 +1322,50 @@ def test_xxh3(root):
 
 
 def write_bin_folder(path, exe=None, dll=None, tracy=b"tracy"):
-    """A build folder as np_build.bat snapshots it (np_bin/<tag>): the three files, small stand-ins of the real ones."""
+    """A build folder as np_build.bat snapshots it (np_bin/<tag>): the 21 files, small stand-ins of the real ones."""
+    bundle = load("np_bundle")
     os.makedirs(path)
-    for name, data in (("dead_or_alive_4.exe", exe), ("rexruntime.dll", dll), ("TracyClient.dll", tracy)):
+    overrides = {"dead_or_alive_4.exe": exe, "rexapp.dll": dll, "TracyClient.dll": tracy}
+    for idx, name in enumerate(bundle.BIN_FILES):
+        data = overrides[name] if name in overrides else f"{name}-{idx}".encode("ascii")
         if data is not None:
             with open(os.path.join(path, name), "wb") as f:
                 f.write(data)
 
 
 def test_exe_build_id(root):
-    # src/net/np_session.cpp BuildId() (line 186): h = XXH3_64bits_withSeed(exe, 0), then h = XXH3_64bits_withSeed(rexruntime.dll, h),
-    # 16 lowercase hex digits; TracyClient.dll is not part of it. The expected id is the library's (xxh3_vectors.cpp "build").
+    # src/net/np_session.cpp ComputeBuildId(): exe first, then the 20 runtime DLLs sorted case-insensitively;
+    # XXH3_64 of each file, then XXH3_64 of "<name>=<16 hex>\n" list (0 -> 1); 16 lowercase hex digits.
     bundle = load("np_bundle")
-    _, (exe_len, dll_len, want) = xxh3_reference()
-    exe, dll = pattern(exe_len, 17, 1), pattern(dll_len, 29, 5)
-    got, err = attempt(bundle.exe_build_id, (lambda p: (write_bin_folder(p, exe, dll), p)[1])(os.path.join(root, "b1")))
-    check(err is None and got == want, f"exe_build_id of the fixture files: {err or got}, library {want}")
-    # the id depends on the exe, on the dll and on the order (the dll's hash is seeded with the exe's)
+    exe, dll = pattern(300, 17, 1), pattern(400, 29, 5)
+    b1 = os.path.join(root, "b1")
+    write_bin_folder(b1, exe, dll)
+    got, err = attempt(bundle.exe_build_id, b1)
+    # Oracle computed independently from xxh3_64 over the sorted list
+    dlls = sorted(bundle.BIN_FILES[1:], key=lambda n: (n.lower(), n))
+    manifest = ""
+    for name in (bundle.BIN_FILES[0], *dlls):
+        with open(os.path.join(b1, name), "rb") as f:
+            fh = bundle.xxh3_64(f.read(), 0)
+        manifest += f"{name}={fh:016x}\n"
+    h = bundle.xxh3_64(manifest.encode("utf-8"), 0)
+    want = f"{(1 if h == 0 else h):016x}"
+    check(err is None and got == want, f"exe_build_id of the fixture files: {err or got}, oracle {want}")
+    # the id depends on the exe, on rexapp.dll, on TracyClient.dll, and on order
     flipped = lambda d: bytes([d[0] ^ 1]) + d[1:]  # noqa: E731
-    cases = {"b2": (flipped(exe), dll), "b3": (exe, flipped(dll)), "b4": (dll, exe)}  # b4: the files swapped
-    for tag, (e, d) in cases.items():
-        write_bin_folder(os.path.join(root, tag), e, d)
+    cases = {"b2": (flipped(exe), dll, b"tracy"), "b3": (exe, flipped(dll), b"tracy"),
+             "b4": (dll, exe, b"tracy"), "b5": (exe, dll, b"another tracy")}
+    for tag, (e, d, t) in cases.items():
+        write_bin_folder(os.path.join(root, tag), e, d, t)
         got, err = attempt(bundle.exe_build_id, os.path.join(root, tag))
         check(err is None and got != want, f"exe_build_id changes when the files change ({tag}): {err or got}")
-    write_bin_folder(os.path.join(root, "b5"), exe, dll, tracy=b"another tracy")
-    got, err = attempt(bundle.exe_build_id, os.path.join(root, "b5"))
-    check(err is None and got == want, f"exe_build_id ignores TracyClient.dll: {err or got}")
-    # the exe and the dll must both be readable and non-empty (BuildId() reads "unreadable" otherwise, which agrees with nothing)
+    # an unrelated extra DLL (e.g. legacy rexruntime.dll) is ignored
+    write_bin_folder(os.path.join(root, "b_extra"), exe, dll)
+    with open(os.path.join(root, "b_extra", "rexruntime.dll"), "wb") as f:
+        f.write(b"stale v0.8 dll")
+    got, err = attempt(bundle.exe_build_id, os.path.join(root, "b_extra"))
+    check(err is None and got == want, f"exe_build_id ignores stray DLLs: {err or got}")
+    # every required file must be readable and non-empty
     for tag, (e, d) in {"b6": (exe, None), "b7": (None, dll), "b8": (b"", dll), "b9": (exe, b"")}.items():
         write_bin_folder(os.path.join(root, tag), e, d)
         got, err = attempt(bundle.exe_build_id, os.path.join(root, tag))
@@ -1408,9 +1425,10 @@ def make_bundle_inputs(root, names=("ra", "rb"), builds=None, frames=12):
     """Inputs of np_bundle.py: a build folder (np_bin/<tag>: the three files), record run folders runs/<name>/out/{rec.d4r,
     run_result.txt} whose recordings (the real format) carry the build id of that folder - or builds[name] - , a user data
     folder (a nested file, an empty folder) and a stand-in for the DPPS exe."""
-    _, (exe_len, dll_len, build) = xxh3_reference()  # the library's id of the fixture files, not the tool's own
+    _, (exe_len, dll_len, _) = xxh3_reference()
     bin_dir = os.path.join(root, "np_bin", "t12x")
     write_bin_folder(bin_dir, pattern(exe_len, 17, 1), pattern(dll_len, 29, 5))
+    build = load("np_bundle").exe_build_id(bin_dir)
     runs = os.path.join(root, "runs")
     for n in names:
         out = os.path.join(runs, n, "out")
@@ -1464,12 +1482,13 @@ def test_bundle_layout(root):
     code, text = run_bundle(inp, out)
     check(code == 0, f"np_bundle, good inputs: exit {code}\n{text}")
     files = tree_files(out)
-    expected = sorted(["bin/TracyClient.dll", "bin/dead_or_alive_4.exe", "bin/rexruntime.dll", "dpps_host_test_canon.exe", "README.txt",
+    bundle = load("np_bundle")
+    expected = sorted([f"bin/{n}" for n in bundle.BIN_FILES] + ["dpps_host_test_canon.exe", "README.txt",
                        "recordings.txt", "run_check.bat", "get_game_files.bat", "run_one.ps1", "recs/ra.d4r", "recs/rb.d4r",
                        "ud_pristine/save.bin", "ud_pristine/sub/deep/x.dat"])
     check(sorted(files) == expected, f"np_bundle: the folder holds exactly the expected files:\n{sorted(files)}\n{expected}")
     # byte-for-byte copies of the sources
-    copies = {f"bin/{n}": os.path.join(inp["bin"], n) for n in ("dead_or_alive_4.exe", "rexruntime.dll", "TracyClient.dll")}
+    copies = {f"bin/{n}": os.path.join(inp["bin"], n) for n in bundle.BIN_FILES}
     copies.update({"dpps_host_test_canon.exe": inp["dpps"], "recs/ra.d4r": os.path.join(inp["runs"], "ra", "out", "rec.d4r"),
                    "recs/rb.d4r": os.path.join(inp["runs"], "rb", "out", "rec.d4r"), "ud_pristine/save.bin": os.path.join(inp["ud"], "save.bin"),
                    "ud_pristine/sub/deep/x.dat": os.path.join(inp["ud"], "sub", "deep", "x.dat")})
@@ -1568,7 +1587,7 @@ def test_bundle_refusals(root):
     refused("two_other_builds", "recording ra was made by build " + other, "recording rb was made by build fedcba9876543210",
             builds={"ra": other, "rb": "fedcba9876543210"})
     refused("exe_changed", "made by build " + good["build"], mutate=lambda i: edit_file(i, "dead_or_alive_4.exe", flip))
-    refused("dll_changed", "made by build " + good["build"], mutate=lambda i: edit_file(i, "rexruntime.dll", flip))
+    refused("dll_changed", "made by build " + good["build"], mutate=lambda i: edit_file(i, "rexapp.dll", flip))
     refused("version_1", "recording ra", "has no meta", mutate=put_rec("ra", rec_bytes("", version=1)))
     refused("no_build_line", "recording ra", "no build id", mutate=put_rec("ra", rec_bytes("data=x\nfixes=seed\n")))
     refused("unreadable_build", "recording ra", "build=unreadable", builds={"ra": "unreadable"})
@@ -1589,7 +1608,7 @@ def test_bundle_refusals(root):
         refused(f"name_{tag}", bad, "name", names=(bad,))
     refused("duplicate_names", "recording ra", "twice", recs=lambda i: [i["recs"][0], i["recs"][0]])  # (the same folder named twice)
     # the other inputs
-    for rel in ("dead_or_alive_4.exe", "rexruntime.dll", "TracyClient.dll"):
+    for rel in ("dead_or_alive_4.exe", "rexapp.dll", "TracyClient.dll"):
         refused(f"no_{rel.split('.')[0]}", rel, mutate=lambda i, rel=rel: os.remove(os.path.join(i["bin"], rel)))
     refused("empty_exe", "dead_or_alive_4.exe", mutate=lambda i: edit_file(i, "dead_or_alive_4.exe", lambda d: b""))
     # real online Task 22 (review M5): the two-PC test build starts online by default, so it is never bundled here. The

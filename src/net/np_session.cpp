@@ -57,6 +57,7 @@
 #include "../doa4_intro_skip.h"
 #include "../doa4_lagtrace.h"
 #include "../doa4_language_hooks.h"
+#include "../doa4_updater.h"
 #include "../doa4_utf8.h"
 #include "../doa4_online_item_block.h"
 #include "../doa4_pause_reset.h"
@@ -414,22 +415,32 @@ std::string LowerAscii(std::string text) {
   return text;
 }
 
-// The exe, then every *.dll of its folder sorted by file name without case (v0.13.0 keeps its runtime in many
-// DLLs beside the exe; PDBs and the rest are out): XXH3 of each file, then XXH3 of the (name, hash) list, so a rename
-// changes the id too. 0 when the folder or a file cannot be read. Computed once.
+// The exe, then its runtime shared libraries sorted by file name without case: on Windows the exact 20 v0.13.0 DLLs
+// of doa4::updater::kFiles (so a stale rexruntime.dll or a third-party overlay DLL beside the exe never breaks the
+// online handshake); on POSIX every librex*.so*, libSDL3.so*, libTracyClient.so* beside the exe. XXH3 of each file,
+// then XXH3 of the "<name>=<hash>\n" list, so a rename changes the id too. 0 when any file cannot be read.
 uint64_t ComputeBuildId(std::string* unreadable) {
   const std::filesystem::path exe = rex::platform::GetExecutablePath();
+  const std::filesystem::path dir = exe.parent_path();
   std::vector<std::filesystem::path> files;
+#if defined(_WIN32)
+  for (int i = 1; i < doa4::updater::kFileCount; ++i) files.push_back(dir / doa4::updater::kFiles[i]);
+#else
   std::error_code ec;
-  std::filesystem::directory_iterator it(exe.parent_path(), ec);
+  std::filesystem::directory_iterator it(dir, ec);
   for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
-    std::error_code type_ec;  // an entry whose type cannot be read is kept: reading it below decides
-    if (LowerAscii(doa4::Utf8(it->path().extension())) == ".dll" && !it->is_directory(type_ec)) files.push_back(it->path());
+    std::error_code type_ec;
+    if (it->is_directory(type_ec)) continue;
+    const std::string fn = doa4::Utf8(it->path().filename());
+    if (fn.find(".so") == std::string::npos) continue;
+    if (fn.rfind("librex", 0) == 0 || fn.rfind("libSDL3", 0) == 0 || fn.rfind("libTracyClient", 0) == 0)
+      files.push_back(it->path());
   }
   if (ec) {
-    *unreadable = "the folder " + doa4::Utf8(exe.parent_path());
+    *unreadable = "the folder " + doa4::Utf8(dir);
     return 0;
   }
+#endif
   std::sort(files.begin(), files.end(), [](const std::filesystem::path& a, const std::filesystem::path& b) {
     const std::string x = doa4::Utf8(a.filename()), y = doa4::Utf8(b.filename());
     const std::string lx = LowerAscii(x), ly = LowerAscii(y);
@@ -881,18 +892,28 @@ void Quit(State& s, const std::string& why, bool ask_host = true) {
   doa4::rp::hash::FlushBetween();  // the retail proof's between record (rp_between.txt, --diag): its held lines
 #ifdef DOA4_PGO_DUMP
   // PGO (docs/PGO.md), instrumented build only: the shutdown watchdog ends the process with TerminateProcess, so the
-  // profile runtime's atexit writer never runs. Write the exe's profile here, and rexruntime.dll's through the dump
-  // function that build exports (-Wl,/export:__llvm_profile_dump on its DLL links). tools/pgo_recipe.py refuses a
-  // training run without the line 'pgo dump: exe 0, rexruntime.dll 0'. Without the define this block does not exist
-  // (its lines still count, so __LINE__ in the SDK's log macros is the physical line in every build).
+  // profile runtime's atexit writer never runs. Write the exe's profile here, and every loaded runtime DLL's through
+  // the dump function that build exports (-Wl,/export:__llvm_profile_dump on its DLL links). tools/pgo_recipe.py
+  // requires 'pgo dump: exe 0, dlls <ok>/<total>' with ok == total && total > 0.
   {
     const int exe_rc = __llvm_profile_dump();
-    int dll_rc = -100;
-    if (HMODULE dll = GetModuleHandleW(L"rexruntime.dll")) {
-      if (auto dump = reinterpret_cast<int (*)(void)>(GetProcAddress(dll, "__llvm_profile_dump"))) dll_rc = dump();
-      else dll_rc = -101;
+    int dll_ok = 0, dll_total = 0;
+    std::string dll_fails;
+#if defined(_WIN32)
+    for (int i = 1; i < doa4::updater::kFileCount; ++i) {
+      const char* name = doa4::updater::kFiles[i];
+      if (HMODULE dll = GetModuleHandleA(name)) {
+        if (auto dump = reinterpret_cast<int (*)(void)>(GetProcAddress(dll, "__llvm_profile_dump"))) {
+          ++dll_total;
+          const int rc = dump();
+          if (rc == 0) ++dll_ok;
+          else dll_fails += std::string(dll_fails.empty() ? "" : ", ") + name + "=" + std::to_string(rc);
+        }
+      }
     }
-    Log("pgo dump: exe " + std::to_string(exe_rc) + ", rexruntime.dll " + std::to_string(dll_rc));
+#endif
+    Log("pgo dump: exe " + std::to_string(exe_rc) + ", dlls " + std::to_string(dll_ok) + "/" +
+        std::to_string(dll_total) + (dll_fails.empty() ? "" : " (failed: " + dll_fails + ")"));
   }
 #endif
   if (ask_host && s.host.quit) s.host.quit();

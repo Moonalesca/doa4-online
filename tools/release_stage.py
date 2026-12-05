@@ -42,7 +42,29 @@ sys.dont_write_bytecode = True  # the import below must not leave tools/__pycach
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the script's folder off the path
 import changelog_section  # noqa: E402
 
-GAME_FILES = ("dead_or_alive_4.exe", "rexruntime.dll", "TracyClient.dll")
+GAME_FILES = (
+    "dead_or_alive_4.exe",
+    "SDL3.dll",
+    "TracyClient.dll",
+    "rexapp.dll",
+    "rexapu-sdl3.dll",
+    "rexapu.dll",
+    "rexbase.dll",
+    "rexfilesystem.dll",
+    "rexgpu-xenos-d3d12.dll",
+    "rexgpu-xenos-null.dll",
+    "rexgpu-xenos-vulkan.dll",
+    "rexgpu.dll",
+    "rexhid-sdl3.dll",
+    "rexhid-xinput.dll",
+    "rexhid.dll",
+    "rexkernel.dll",
+    "rexppc.dll",
+    "rexui-sdl3.dll",
+    "rexui.dll",
+    "rexxam.dll",
+    "rexxbdm.dll",
+)
 SUMS = "SHA256SUMS.txt"
 README = "README-netplay.txt"
 NOTICES = "THIRD_PARTY_NOTICES.md"
@@ -107,10 +129,10 @@ def readme_text(tag, port_commit, sdk_commit, changes):
         *changes.rstrip("\n").split("\n"),
         "",
         "Both players need this same release: the online handshake compares the compiled code.",
-        "Put dead_or_alive_4.exe, rexruntime.dll and TracyClient.dll together in one folder (replacing older",
+        "Put dead_or_alive_4.exe and all of its DLLs together in one folder (replacing older",
         "copies) and start dead_or_alive_4.exe. There is no game data in this release: on the first start the game asks",
         "for your own Dead or Alive 4 (USA, Europe) (Rev 1) disc image or extracted folder.",
-        "SHA256SUMS.txt holds the SHA-256 of the three files.",
+        "SHA256SUMS.txt holds the SHA-256 of the release files.",
         "Optional: the DOAX2 swimsuits, built on your PC from your own USA copy of Dead or Alive Xtreme 2 (on the first",
         "start, or Esc menu, Extras tab). No DOAX2 data is in this release.",
         "",

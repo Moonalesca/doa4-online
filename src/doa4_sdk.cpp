@@ -146,6 +146,8 @@ constexpr AliasEntry kSettingAliases[] = {
     {"store_shaders", "gpu.xenos.store_shaders"},
     {"half_pixel_offset", "gpu.xenos.half_pixel_offset"},
     {"gpu_upload_prefetch", "gpu.xenos.gpu_upload_prefetch"},
+    {"gpu_submit_snapshot", "gpu.xenos.gpu_submit_snapshot"},
+    {"gpu_submit_snapshot_check", "gpu.xenos.gpu_submit_snapshot_check"},
     {"present_before_vblank_wait", "gpu.xenos.present_before_vblank_wait"},
     {"clear_memory_page_state", "gpu.xenos.clear_memory_page_state"},
     {"native_2x_msaa", "gpu.xenos.native_2x_msaa"},
@@ -280,7 +282,6 @@ void RegisterSettingsAndAliases() {
   add_fallback("rexcrt_heap_enable", "false");
   add_fallback("clock_no_scaling", "false");
   add_fallback("clock_source_raw", "false");
-  add_fallback("gpu_submit_snapshot", "false");
   add_fallback("log_noisy", "false");
   add_fallback("window_client_size", "");
   add_fallback("fullscreen_exclusive_mode", "");
