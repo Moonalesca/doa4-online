@@ -506,7 +506,7 @@ Scan ScanKind(const Suit& suit, const core::Model& ref, const Layout& lay, int k
         std::array<double, 2> uv{};
         uint8_t nn = 0, un = 0;
         if (kind == 2) {
-          if ((!en && derived.empty()) || !eu)
+          if (!eu)
             Fail(name + ": object " + Dec(static_cast<int64_t>(oid)) + " decl " + Dec(static_cast<int64_t>(k)) +
                  " has no normal or uv0");
           const tpr::ElemValue eu_v = tpr::DecodeElem(S(data), o + eu->b, eu->c);

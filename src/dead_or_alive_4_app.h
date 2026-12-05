@@ -1173,7 +1173,8 @@ class DeadOrAlive4App : public rex::ReXApp {
   void StartNetplaySession() {
     doa4::np::Host host;
     // The extras copies' key (np::ExtrasCopiesMetaLine): their SHA-1 when copies were built, else none (the same as both
-    // boxes off). Built::sha1 is "" exactly when chrtwo is empty; the decision reads chrtwo all the same (ledger X80).
+    // boxes off). Built::sha1 is "" exactly when Built::Empty() (no chrtwo and no chrthree copy); the decision reads
+    // Empty() all the same (ledger X80).
     host.extras_copies_sha1 = extras_built_.Empty() ? std::string() : extras_built_.sha1;
     REXLOG_INFO("[doa4][EXTRAS] extras copies: sha1={} built={}",
                 host.extras_copies_sha1.empty() ? std::string("none") : host.extras_copies_sha1,
