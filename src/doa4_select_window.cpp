@@ -150,7 +150,7 @@ bool IsRandomRow(bool random_slot_enabled, bool list_open, uint32_t row, uint32_
 RandomTextAnchor PlaceRandomText(float x, float y, float sx, float sy, float row_scale, uint8_t alpha) {
   return RandomTextAnchor{
       x + kRandomPlateCenterX * sx * row_scale,
-      y,
+      y + kRandomTextOffsetY * sy * row_scale,
       kRandomTextBaseScale * row_scale * sy,
       alpha,
   };

@@ -685,22 +685,22 @@ static void TestRandomRow() {
     CHECK(sw::IsRandomRow(true, v.row_is_list, v.highlight, count));
   }
 
-  // PlaceRandomText centers horizontally inside the 103px plate and scales proportionally with row_scale.
+  // PlaceRandomText centers inside the visible button face (cols 3..93, above bottom drop shadow) and scales cleanly.
   {
     const sw::RandomTextAnchor on = sw::PlaceRandomText(75.0f, 131.0f, 1.0f, 1.0f, 1.0f, 255);
     const sw::RandomTextAnchor off = sw::PlaceRandomText(75.0f, 131.0f, 1.0f, 1.0f, 0.8f, 127);
-    CHECK(Near(on.cx, 75.0f + 51.5f));
-    CHECK(Near(on.cy, 131.0f));
+    CHECK(Near(on.cx, 75.0f + sw::kRandomPlateCenterX));
+    CHECK(Near(on.cy, 131.0f + sw::kRandomTextOffsetY));
     CHECK(on.scale > 0.0f);
     CHECK(on.alpha == 255);
-    CHECK(Near(off.cx, 75.0f + 51.5f * 0.8f));
-    CHECK(Near(off.cy, 131.0f));
+    CHECK(Near(off.cx, 75.0f + sw::kRandomPlateCenterX * 0.8f));
+    CHECK(Near(off.cy, 131.0f + sw::kRandomTextOffsetY * 0.8f));
     CHECK(Near(off.scale, on.scale * 0.8f));
     CHECK(off.alpha == 127);
     // Position-block scale sx / sy propagates cleanly.
     const sw::RandomTextAnchor scaled = sw::PlaceRandomText(100.0f, 200.0f, 0.5f, 2.0f, 1.0f, 255);
-    CHECK(Near(scaled.cx, 100.0f + 51.5f * 0.5f));
-    CHECK(Near(scaled.cy, 200.0f));
+    CHECK(Near(scaled.cx, 100.0f + sw::kRandomPlateCenterX * 0.5f));
+    CHECK(Near(scaled.cy, 200.0f + sw::kRandomTextOffsetY * 2.0f));
     CHECK(Near(scaled.scale, on.scale * 2.0f));
   }
 }

@@ -158,11 +158,14 @@ void DrawRandomPlate(PPCContext& __restrict ctx, uint8_t* base, uint32_t draw, f
       sub_823BB470(ctx, base);
     }
   } else {
-    constexpr float kBodyWidth = float(doa4::labels::kBandLast + 1);  // 93px (cols 0..92, excluding 10px right shadow)
+    constexpr float kLeftMargin = 3.0f;                               // cols 0..2 are transparent left margin on COS. 1..7
+    constexpr float kRightCol = float(doa4::labels::kBandLast + 1);   // col 93: start of 10px right bevel + shadow
+    constexpr float kBodyWidth = kRightCol - kLeftMargin;             // 90px (cols 3..92, aligned flush with COS. 1..7)
     constexpr float kTopBotWidth = float(doa4::labels::kBandWidth);   // 35px (cols 58..92)
     constexpr int kMidFillerWidth = doa4::labels::kBandWidth - 2;     // 33px (cols 59..91, buffered from '.' & shadow)
     constexpr uint32_t kMidFillerRecord = doa4::labels::kFirstFillerRecord + uint32_t(kMidFillerWidth - 1);
     constexpr float kHalfH = float(doa4::labels::kLabelHeight) * 0.5f;  // 16.0f
+    const float body_x = x + sx * kLeftMargin;
     struct PlatePart {
       uint32_t record;
       float px;
@@ -170,17 +173,17 @@ void DrawRandomPlate(PPCContext& __restrict ctx, uint8_t* base, uint32_t draw, f
       float scale_x;
     };
     const std::array<PlatePart, 4> parts = {{
-        {doa4::labels::kTopRecord, x, y + sy * (0.0f + float(doa4::labels::kDigitY) * 0.5f - kHalfH),
+        {doa4::labels::kTopRecord, body_x, y + sy * (0.0f + float(doa4::labels::kDigitY) * 0.5f - kHalfH),
          row_scale * (kBodyWidth / kTopBotWidth)},
-        {kMidFillerRecord, x,
+        {kMidFillerRecord, body_x,
          y + sy * (float(doa4::labels::kDigitY) + float(doa4::labels::kBottomRow - doa4::labels::kDigitY) * 0.5f -
                    kHalfH),
          row_scale * (kBodyWidth / float(kMidFillerWidth))},
-        {doa4::labels::kBottomRecord, x,
+        {doa4::labels::kBottomRecord, body_x,
          y + sy * (float(doa4::labels::kBottomRow) +
                    float(doa4::labels::kLabelHeight - doa4::labels::kBottomRow) * 0.5f - kHalfH),
          row_scale * (kBodyWidth / kTopBotWidth)},
-        {doa4::labels::kRightRecord, x + sx * kBodyWidth, y, row_scale},
+        {doa4::labels::kRightRecord, x + sx * kRightCol, y, row_scale},
     }};
     for (const PlatePart& p : parts) {
       StoreFloat(base, kPosition + 0, p.px);
@@ -208,9 +211,12 @@ void DrawRandomText(PPCContext& __restrict ctx, uint8_t* base, uint32_t draw, co
   const auto clamp01 = [](float v) { return v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f; };
   const float fade_a = clamp01(LoadFloat(base, kPosition + 20));
   const float tint = clamp01(LoadFloat(base, kPosition + 16));
-  const uint8_t eff_alpha = uint8_t(float(anchor.alpha) * fade_a);
+  // COS. 1..7 ink is dark charcoal (~RGB 36,36,36) on the bright white/translucent plate. When unfocused (alpha 127),
+  // boost text alpha slightly so compositing over the translucent plate matches the baked-in contrast of COS. 2..7.
+  const float text_a = anchor.alpha < 255u ? 196.0f : float(anchor.alpha);
+  const uint8_t eff_alpha = uint8_t(text_a * fade_a);
   if (eff_alpha == 0u) return;
-  const uint8_t rgb = uint8_t(255.0f * tint);
+  const uint8_t rgb = uint8_t(36.0f * tint);
   const uint32_t color = (uint32_t(eff_alpha) << 24) | (uint32_t(rgb) << 16) | (uint32_t(rgb) << 8) | uint32_t(rgb);
 
   const uint8_t pos_layer = base[kPosition + 34] != 0u ? uint8_t(0) : base[kPosition + 33];
@@ -266,7 +272,7 @@ void DrawRow(PPCContext& __restrict ctx, uint8_t* base, const Window& window) {
     const uint8_t alpha = rex::memory::load<uint8_t>(base + draw + 32);
     DrawRandomPlate(ctx, base, draw, x, y, pos_sx, pos_sy, row_scale, window.mode);
     const sw::RandomTextAnchor anchor = sw::PlaceRandomText(x, y, pos_sx, pos_sy, row_scale, alpha);
-    const float max_width = 84.0f * pos_sx * row_scale;
+    const float max_width = 82.0f * pos_sx * row_scale;
     DrawRandomText(ctx, base, draw, anchor, max_width);
     return;
   }

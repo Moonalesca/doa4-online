@@ -132,9 +132,11 @@ ListView ListWindow(bool open, uint32_t list_cursor, uint32_t R, uint32_t list_p
 // COS. R), `count >= 2`, and `row == count - 1`.
 bool IsRandomRow(bool random_slot_enabled, bool list_open, uint32_t row, uint32_t count);
 
-// Base font scale for sub_823BB568 at row_scale == 1.0 inside the 103x32 button plate.
-inline constexpr float kRandomTextBaseScale = 0.65f;
-inline constexpr float kRandomPlateCenterX = float(labels::kLabelWidth) * 0.5f;  // 51.5f
+// Base font scale, horizontal face center (cols 3..93 excluding 3px left margin and 10px right drop shadow),
+// and vertical face center offset (above the 6px bottom drop shadow) for sub_823BB568 at row_scale == 1.0.
+inline constexpr float kRandomTextBaseScale = 0.86f;
+inline constexpr float kRandomPlateCenterX = 48.0f;
+inline constexpr float kRandomTextOffsetY = -3.25f;
 
 struct RandomTextAnchor {
   float cx = 0.0f;
@@ -145,7 +147,7 @@ struct RandomTextAnchor {
 };
 
 // Centered text anchor and scale for the "RANDOM" row over the 103x32 button plate:
-// `cx = x + 51.5f * sx * row_scale`, `cy = y`, `scale = kRandomTextBaseScale * row_scale * sy`.
+// `cx = x + 48.0f * sx * row_scale`, `cy = y - 3.25f * sy * row_scale`, `scale = kRandomTextBaseScale * row_scale * sy`.
 RandomTextAnchor PlaceRandomText(float x, float y, float sx, float sy, float row_scale, uint8_t alpha);
 
 }  // namespace doa4::select_window

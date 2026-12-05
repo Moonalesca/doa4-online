@@ -324,9 +324,14 @@ const doa4::rpo::gate::RetailMax& RetailMaxOrNone() {
   return m ? *m : kNone;
 }
 
-// Per-character RANDOM costume slot: enabled everywhere except legacy 0.3.8 direct-netplay match processes
-// (`doa4::np::Online()` == session active). Offline play, DOA4_NP=record|replay, and DOA4_RP=online all enable it.
-bool RandomCostumeSlotEnabled() { return !doa4::np::Online(); }
+// The windowed list (Task 13): switched on once in a lobby / DOA ONLINE process before guest code runs.
+std::atomic<bool> g_select_window{false};
+
+// Per-character RANDOM costume slot: enabled whenever the 15-row select window drawer is installed (every normal
+// offline launch and DOA ONLINE process) and not in a legacy 0.3.8 direct-netplay match process.
+bool RandomCostumeSlotEnabled() {
+  return !doa4::np::Online() && g_select_window.load(std::memory_order_acquire);
+}
 
 void AppendRandomRowToCountRow(std::span<uint8_t> row) {
   if (!RandomCostumeSlotEnabled()) return;
@@ -662,8 +667,7 @@ void CheckRowsAtDrawer(uint8_t* base) {
 std::atomic<uint32_t> g_label_table{0};
 std::atomic<bool> g_label_table_lost{false};  // the pointer word stopped naming the table (WARN once)
 std::atomic<uint32_t> g_label_records{0};      // records in the installed table (Task 14 fix 1: 254 in a lobby)
-// The windowed list (Task 13): switched on once in a lobby before guest code runs; the ink copied before the switch.
-std::atomic<bool> g_select_window{false};
+// The windowed list (Task 13): ink copied before g_select_window is switched on.
 doa4::labels::DigitInk g_window_ink_storage{};
 std::atomic<const doa4::labels::DigitInk*> g_window_ink{nullptr};
 
@@ -1893,6 +1897,9 @@ REX_HOOK_RAW(sub_82523120) {
         const uint32_t off = uint32_t(r.team) * 15u + uint32_t(r.idx);
         base[kCommittedCostumes + off] = r.rolled_costume;
         base[kCommittedVariants + off] = r.rolled_variant;
+        REXLOG_INFO("[doa4][RANDOM] costume slot: team {} idx {} charId {:#x} -> costume #{} variant {} (button {})",
+                    r.team, r.idx, base[kCommittedCharacters + off], r.rolled_costume + 1u, r.rolled_variant,
+                    r.saved_button);
       }
     }
   }
