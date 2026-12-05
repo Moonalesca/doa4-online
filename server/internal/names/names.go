@@ -119,16 +119,58 @@ func fold(s string) string {
 	return string(b)
 }
 
+// lookalike maps each digit to the letter it is used for; digits with no
+// letter use (2) stay as they are.
+var lookalike = map[byte]byte{
+	'0': 'O', '1': 'I', '3': 'E', '4': 'A', '5': 'S',
+	'6': 'G', '7': 'T', '8': 'B', '9': 'G',
+}
+
+// skeleton returns the folded name with digit lookalikes turned into letters,
+// every PH turned into F, then each run of one letter cut to one, so
+// "PH4GG 0T" and "Faaggot" both become "FAGOT".
+func skeleton(s string) string {
+	f := []byte(fold(s))
+	for i, c := range f {
+		if l, ok := lookalike[c]; ok {
+			f[i] = l
+		}
+	}
+	t := strings.ReplaceAll(string(f), "PH", "F")
+	out := make([]byte, 0, len(t))
+	for i := 0; i < len(t); i++ {
+		if len(out) > 0 && out[len(out)-1] == t[i] {
+			continue
+		}
+		out = append(out, t[i])
+	}
+	return string(out)
+}
+
+// anywhere lists the pieces refused ANYWHERE in a name's skeleton (the user's
+// rule, 2026-12-04: no spelling or work-around of the F-word slur, short form
+// included): the word and its short form, the vowel-less spellings, the H form,
+// and the long form backwards. The cost is accepted: names such as "Fagan",
+// or two words that meet in the letters ("Leaf Agent"), are refused too.
+var anywhere = []string{"FAG", "FGT", "FGOT", "FHAG", "TOGAF"}
+
 // Check returns nil for an allowed name, otherwise one of ErrEmpty, ErrLength,
 // ErrChar, ErrBlocked. The list is matched against the whole name folded
 // (spaces removed, letters upper-cased), so "b a d", "Bad" and "B AD" all hit
-// an entry "BAD", while a longer name holding a listed word does not.
+// an entry "BAD", while a longer name holding a listed word does not. The
+// anywhere pieces are matched inside the name's skeleton.
 func Check(s string) error {
 	if err := shape(s); err != nil {
 		return err
 	}
 	if blocked[fold(s)] {
 		return ErrBlocked
+	}
+	k := skeleton(s)
+	for _, w := range anywhere {
+		if strings.Contains(k, w) {
+			return ErrBlocked
+		}
 	}
 	return nil
 }

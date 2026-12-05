@@ -60,8 +60,14 @@ func TestBlockedList(t *testing.T) {
 			t.Errorf("Check(%q) = %v, want ErrBlocked", w, err)
 		}
 		// The list is matched whole, not as a part of a longer name, so
-		// an innocent name holding a listed word is not refused.
-		if len(w) < 15 {
+		// an innocent name holding a listed word is not refused; entries
+		// that hold an anywhere piece are refused inside longer names on
+		// purpose (TestFamilyRefusedAnywhere), and are skipped here.
+		inFamily := false
+		for _, p := range anywhere {
+			inFamily = inFamily || strings.Contains(skeleton(w), p)
+		}
+		if len(w) < 15 && !inFamily {
 			if err := Check(w + "Q"); err != nil {
 				t.Errorf("Check(%q) = %v, want nil (whole-name match only)", w+"Q", err)
 			}
@@ -190,6 +196,39 @@ func TestBlockedThroughSpacesAndCase(t *testing.T) {
 	}
 	if !sawA || !sawZ {
 		t.Errorf("no listed entry holds A (%v) or Z (%v): fold's range edges go untried here", sawA, sawZ)
+	}
+}
+
+// The F-word family is refused anywhere inside a name, through spaces, case,
+// number lookalikes, PH for F, repeated letters, vowel-less spellings and the
+// long form backwards. Each row names the step of skeleton() it needs, so a
+// mutant that drops one step leaves a named row passing.
+func TestFamilyRefusedAnywhere(t *testing.T) {
+	for _, s := range []string{
+		"xFaggotx", "Fag123", "Big Fag", "IamAFag", "FaG LoRd", // inside a longer name
+		"f a g", "Fa g got",                // spaces
+		"F4G", "FAGG0T", "F4GG0T5", "FA6", // digit lookalikes
+		"Phag", "Phaggot", "PH4GG0T",      // PH for F
+		"FAAAGGGOT", "Ffaaag",             // repeated letters
+		"fgt", "FGGT", "xfgotx", "Fhag", // vowel-less and H forms
+		"toggaf", "T0GGAF", // backwards
+	} {
+		if err := Check(s); !errors.Is(err, ErrBlocked) {
+			t.Errorf("Check(%q) = %v, want ErrBlocked", s, err)
+		}
+	}
+}
+
+// Names that share letters with the family but do not spell it stay allowed,
+// so the rule is not "refuse every F and G".
+func TestFamilyDoesNotRefuseNearMisses(t *testing.T) {
+	for _, s := range []string{
+		"Fang", "Flag", "Fog", "Frag", "Fargo", "Fatal", "Feta", "Gaffer",
+		"Fighter", "Big Fan", "Kasumi", "Phantom", "GoFast", "Toga",
+	} {
+		if err := Check(s); err != nil {
+			t.Errorf("Check(%q) = %v, want nil", s, err)
+		}
 	}
 }
 
