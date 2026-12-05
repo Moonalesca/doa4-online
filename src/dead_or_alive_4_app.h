@@ -3471,9 +3471,9 @@ class DeadOrAlive4App : public rex::ReXApp {
     if (session) suits_status_.suits = doa4::suits::SessionFiles(suits_status_);
     // The costume library (costume limit plan Task 10): a LOBBY process takes it from here; a match process (an online
     // session, a record run, a replay) runs the code below, the 0.3.8 path, unchanged (ruling C1), except a
-    // DOA4_DOA2U_TEST_NP record/replay process (test builds only; DOA2U fix 4 plan P8: no session and DOA4_NP record or
-    // replay take this route too, kind_ staying kMatch; colour_costumes::LobbyCostumeRoute).
-    if (doa4::colour_costumes::LobbyCostumeRoute(kind_, session, np_mode_, kDoa2uTestNp)) {
+    // DOA4_DOA2U_TEST_NP or DOA4_RP=online record/replay process (no session and DOA4_NP record or replay take this
+    // route too, kind_ staying kMatch; colour_costumes::LobbyCostumeRoute).
+    if (doa4::colour_costumes::LobbyCostumeRoute(kind_, session, np_mode_, kDoa2uTestNp, doa4::rp::Get().mode == doa4::rp::Mode::kOnline)) {
       // also installs the DOA2U packages (never in a match process, except a DOA4_DOA2U_TEST_NP record/replay process
       // (test builds only))
       InstallLobbyCostumes(colour, colours, game_root, guard);

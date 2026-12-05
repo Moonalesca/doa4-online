@@ -167,6 +167,7 @@ REX_EXTERN(__imp__sub_82523A38);
 REX_EXTERN(__imp__sub_82524490);
 REX_EXTERN(__imp__sub_82524540);
 REX_EXTERN(__imp__sub_823E8AF8);
+REX_EXTERN(__imp__sub_823ED878);
 REX_EXTERN(__imp__sub_82537458);
 REX_EXTERN(__imp__sub_82527210);
 REX_EXTERN(__imp__sub_82539538);
@@ -1048,6 +1049,9 @@ void DrawQuickPickerText(PPCContext& ctx, uint8_t* base, std::string_view text) 
   const float x_center = (x_left + x_right) * 0.5f;
   const float y_label = LoadGuestFloat(base, qp::kLabelYAddr);
   const float scale = LoadGuestFloat(base, qp::kTextScaleAddr);
+  // Labels longer than "COS. 18" (7 chars), such as "STYLE 3/4" (9 chars) or "STYLE 10/10" (11 chars), are scaled
+  // horizontally to keep crisp breathing room inside the fixed left/right arrows while preserving vertical height.
+  const float scale_x = len > 7u ? scale * (7.0f / float(len)) : scale;
 
   rex::memory::store_and_swap<uint16_t>(base + draw + 0u, 36u);
   rex::memory::store_and_swap<uint16_t>(base + draw + 2u, 264u);
@@ -1060,7 +1064,7 @@ void DrawQuickPickerText(PPCContext& ctx, uint8_t* base, std::string_view text) 
   base[draw + 22u] = 0x21u;  // font 0 / flags (matching sub_8253A028)
   base[draw + 23u] = 0x30u;  // visible flags (matching sub_8253A028)
   StoreGuestFloat(base, draw + 24u, 0.0f);
-  StoreGuestFloat(base, draw + 28u, scale);
+  StoreGuestFloat(base, draw + 28u, scale_x);
   StoreGuestFloat(base, draw + 32u, scale);
 
   ctx.r3.u64 = draw;
@@ -1528,6 +1532,49 @@ REX_HOOK_RAW(sub_823E8AF8) {
   gate::SetMatchCustomSync(res.needs_custom_sync);
 }
 
+// Survival next-challenger preloader (sub_823ED878, recomp.9.cpp:14882): reads queue slot 2 at room+86
+// ({be64 xuid, u8 charId at +94, u8 sender_model at +95}) when queue count (be32 at room+58) > 2, and passes
+// (charId, model) to sub_823FEF10 -> sub_823FE870. Translates remote peer's sender_model onto THIS PC's local
+// model via ResolveRemoteModel across the call, restoring the pristine wire byte in room+95 afterwards.
+REX_HOOK_RAW(sub_823ED878) {
+  namespace cat = doa4::rpo::catalog;
+  if (!gate::InRoom()) {
+    __imp__sub_823ED878(ctx, base);
+    return;
+  }
+  const uint32_t queue_count = Be32Bytes(base, kRoomBase + kRoomMemberCountOffset);
+  bool modified = false;
+  uint8_t saved_model = 255u;
+  constexpr uint32_t kSlot2Offset = kRoomMembersOffset + 2u * kRoomMemberStride;  // room+86 (+8 charId=94, +9 model=95)
+  if (queue_count > 2u) {
+    const uint32_t slot2 = kRoomBase + kSlot2Offset;
+    const uint64_t slot_xuid = Be64Bytes(base, slot2);
+    const uint8_t char_id = base[slot2 + 8u];
+    const uint8_t sender_model = base[slot2 + 9u];
+    const uint64_t own_xuid = doa4::rpo::live::Xuid();
+    if (slot_xuid != 0 && (own_xuid == 0 || slot_xuid != own_xuid) && char_id < cat::kCharCount &&
+        sender_model != 255u) {
+      const auto local_idx = doa4::rpo::live::LocalCatalogIndex();
+      if (local_idx) {
+        const std::optional<uint32_t> num = doa4::rpo::NumberOfXuid(slot_xuid);
+        const std::optional<cat::Catalog> peer_cat =
+            num ? doa4::rpo::live::MemberCatalogCopy(*num) : std::nullopt;
+        const cat::ResolvedPick resolved =
+            cat::ResolveRemoteModel(*local_idx, peer_cat ? &*peer_cat : nullptr, char_id, sender_model);
+        if (resolved.model != sender_model) {
+          saved_model = sender_model;
+          base[slot2 + 9u] = resolved.model;
+          modified = true;
+        }
+      }
+    }
+  }
+  __imp__sub_823ED878(ctx, base);
+  if (modified) {
+    base[kRoomBase + kSlot2Offset + 9u] = saved_model;
+  }
+}
+
 // The Tatami stage's rule (r3 returned, no argument): see the header comment. The original is a pure function of the
 // profile (lwz 23752(0x8303xxxx) = unlocks::kProfilePointer), so ours answers from the same bytes. In a DOA ONLINE room
 // the answer is 1 (the fixed set's stage rules).
@@ -1835,7 +1882,9 @@ REX_HOOK_RAW(sub_823FE870) {
   const doa4::costumes::GuardState* state = g_state.load(std::memory_order_acquire);
   const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; }, {}};
   // Task 5: DOA ONLINE rooms allow local and translated custom models; costumes::DecideLoad remains the out-of-bounds
-  // and empty-slot backstop.
+  // and empty-slot backstop. For characters whose retail block is the last in the image (charId 24 Bayman, where
+  // ReadGuardState leaves records[24] == 0), also enforce RecordCountBounded inside a DOA ONLINE room so an
+  // untranslated remote custom model can never index past retail records.
   const doa4::costumes::LoadDecision d = doa4::costumes::DecideLoad(state, guest, ctx.r4.u32, ctx.r5.u32);
   if (d.use != d.asked) {
     ctx.r5.u64 = doa4::costumes::RequestModel(d, doa4::np::SessionSuitsMixed());
@@ -1848,6 +1897,18 @@ REX_HOOK_RAW(sub_823FE870) {
       } else {
         REXLOG_WARN("[doa4][SUITS] load request: charId {:#x} model {} is past her {} records; model {} instead",
                     d.character, d.asked, state->records[d.character], d.use);
+      }
+    }
+  } else if (gate::InRoom() && d.character < doa4::costumes::kCharCount && d.asked != 255u &&
+             (!state || state->records[d.character] == 0u)) {
+    const uint32_t bounded = doa4::costumes::RecordCountBounded(guest, d.character);
+    if (bounded != 0u && d.asked >= bounded) {
+      const uint32_t list = guest.ReadBe32(doa4::costumes::kListTable + 4u * d.character);
+      const uint32_t fallback = list != 0u ? guest.Read(list) : 0u;
+      ctx.r5.u64 = fallback;
+      if (g_model_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        REXLOG_WARN("[doa4][SUITS] load request: charId {:#x} model {} is past her {} bounded records; model {} instead",
+                    d.character, d.asked, bounded, fallback);
       }
     }
   }

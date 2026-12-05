@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.11 (2026-12-04)
+
+### New
+- **Custom costumes in DOA ONLINE rooms:** Colour costumes, DOAX2 swimsuits, DOA2U outfits (including hairstyles, underwear variants, and accessories), and unlocked Extras costumes now work across all DOA ONLINE room modes (Single, Survival, Team, Tournament, Tag, Spectators, and the in-room quick Change Character picker).
+- **Per-player costume catalog sync (`kProto = 2`):** Players exchange compact costume catalogs over the server before room membership updates, so anyone who owns the same custom costume renders it regardless of install order while players without it seamlessly see COS. 1 without dummy slots or desyncs.
+- **Mixed-match scene RNG synchronization:** When any active fighter wears a non-retail costume in a DOA ONLINE room, the scene generator is deterministically resynchronized on every fight step while retail-only matches remain byte-identical.
+
 ## 0.3.10 (2026-12-04)
 
 ### Fixed
