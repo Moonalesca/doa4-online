@@ -205,6 +205,14 @@ void DrawRandomPlate(PPCContext& __restrict ctx, uint8_t* base, uint32_t draw, f
 void DrawRandomText(PPCContext& __restrict ctx, uint8_t* base, uint32_t draw, const sw::RandomTextAnchor& anchor,
                     float max_width) {
   constexpr std::string_view kText = "RANDOM";
+  const auto clamp01 = [](float v) { return v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f; };
+  const float fade_a = clamp01(LoadFloat(base, kPosition + 20));
+  const float tint = clamp01(LoadFloat(base, kPosition + 16));
+  const uint8_t eff_alpha = uint8_t(float(anchor.alpha) * fade_a);
+  if (eff_alpha == 0u) return;
+  const uint8_t rgb = uint8_t(255.0f * tint);
+  const uint32_t color = (uint32_t(eff_alpha) << 24) | (uint32_t(rgb) << 16) | (uint32_t(rgb) << 8) | uint32_t(rgb);
+
   const uint8_t pos_layer = base[kPosition + 34] != 0u ? uint8_t(0) : base[kPosition + 33];
   const uint8_t layer = uint8_t(pos_layer + base[draw + 20]);
   const PPCContext saved = ctx;
@@ -223,7 +231,7 @@ void DrawRandomText(PPCContext& __restrict ctx, uint8_t* base, uint32_t draw, co
   rex::memory::store_and_swap<uint32_t>(base + text_draw + 4u, str);
   StoreFloat(base, text_draw + 8u, anchor.cx);
   StoreFloat(base, text_draw + 12u, anchor.cy);
-  rex::memory::store_and_swap<uint32_t>(base + text_draw + 16u, (uint32_t(anchor.alpha) << 24) | 0x00FFFFFFu);
+  rex::memory::store_and_swap<uint32_t>(base + text_draw + 16u, color);
   base[text_draw + 20u] = 0x50u;  // 0x40 horiz center | 0x10 vert center (verified in sub_823C1A48)
   base[text_draw + 21u] = layer;  // matches sub_82528190's layer (2) -> FIFO draws on top of the plate
   base[text_draw + 22u] = 0x21u;  // font 0 / standard flags (matching sub_8253A028)

@@ -323,11 +323,13 @@ void TestDoa2uSecondList() {
     CHECK(sounds.size() == 1u && sounds[0] == sel::kConfirmSound);
     CHECK(st.from_open_list);
 
-    // ResolveCommitVariant keeps folded variant and clears open + from_open_list.
+    // ResolveCommitVariant keeps folded variant and clears open + from_open_list + confirm_button.
+    st.confirm_button = 2;
     const int resolved = qp::ResolveCommitVariant(st, committed_variant, &dims, true);
     CHECK(resolved == 6);
     CHECK(!st.doa2u.open);
     CHECK(!st.from_open_list);
+    CHECK(st.confirm_button == 0u);
   }
 
   // Also test non-zero underwear fold (Y -> underwear 2, cursor 3, U = 3 -> 3*3 + 2 = 11).
