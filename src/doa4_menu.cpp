@@ -64,6 +64,7 @@
 #include "net/np_restart.h"
 #include "net/np_session.h"
 #include "doa4_unlocks.h"
+#include "doa4_ultrawide.h"
 
 namespace doa4 {
 
@@ -221,7 +222,13 @@ constexpr float kButtonPromptsComboWidth = 260.0f;
 constexpr const char* kButtonPromptsNote =
     "Shown in menus, tutorials and the Command List. Icons by Kenney (kenney.nl, CC0).";
 constexpr const char* kSkipIntroLabel = "Skip the intro at start-up";
+constexpr const char* kEarnedExtrasLabel = "Earn extra and imported costumes like the game's own";
 constexpr const char* kSkipIntroNote = "Starts at the title screen. Applies at the next start.";
+constexpr const char* kSkippableEndingsLabel = "Story endings can be skipped the first time";
+constexpr const char* kSkippableEndingsNote = "Every story ending can be skipped, even before you have seen it.";
+constexpr const char* kAspectNote =
+    "Pick your screen's shape. 21:9 and 32:9 widen the 3D view over the whole screen; the HUD and menus stay 16:9, centred.";
+constexpr const char* kAspectMatchNote = "Online matches always run at 16:9.";
 constexpr const char* kDiscordLabel = "Show \"Playing Dead or Alive 4 Online\" on Discord";
 constexpr const char* kDiscordNote = "Needs the Discord app running on this PC. Applies at once.";
 constexpr const char* kDiscordNoteUnavailable = "Not available in this build yet.";
@@ -778,7 +785,10 @@ float MenuDialog::WidestRow() {
   std::vector<float> w;
   // Game
   for (const char* m : kDisplayModes) w.push_back(toggle(m));
-  for (const char* t : {kDisplayModeNote, kVsyncNote, kOutputSizeNote, kSkipIntroNote, kGameFilesNote}) w.push_back(text(t));
+  for (const char* t : {kDisplayModeNote, kVsyncNote, kOutputSizeNote, kSkipIntroNote, kGameFilesNote, kSkippableEndingsNote,
+                        kAspectNote, kAspectMatchNote}) {
+    w.push_back(text(t));
+  }
   w.push_back(toggle("VSync"));
   w.push_back(row({text(kOutputSizeLabel), display::MenuPx(kOutputSizeComboWidth, ImGui::GetFontSize())}));
   w.push_back(toggle(ShowFpsLabel()));
@@ -817,6 +827,7 @@ float MenuDialog::WidestRow() {
   }
   w.push_back(row({display::MenuPx(kLanguageComboWidth, ImGui::GetFontSize()), text(online_view::kLockedText)}));
   w.push_back(toggle(kSkipIntroLabel));
+  w.push_back(toggle(kSkippableEndingsLabel));
   w.push_back(toggle(kDiscordLabel));
   w.push_back(text(DiscordNote()));
   w.push_back(row({button("Change..."), text(online_view::kLockedText), button("Open folder")}));
@@ -873,6 +884,7 @@ float MenuDialog::WidestRow() {
   w.push_back(toggle("Vanilla DoA4 content only"));  // kVanillaNote beside it is wrapped: not measured
   w.push_back(row({text("Applies after a restart"), button("Restart now")}));
   for (const tweaks::Tweak& t : tweaks::AllTweaks()) w.push_back(toggle(t.label));
+  w.push_back(toggle(kEarnedExtrasLabel));  // its note is wrapped: not measured
   for (const bool running : {false, true}) w.push_back(text(AlphaRestartNote(running)));  // the "Restart now" button: above
   for (const char* t : extras_copies::kRestartNote) w.push_back(text(t));  // under the extra-costume boxes
   w.push_back(button(extras_copies::kRestartButton));  // CalcTextSize hides the "##extrascopies" part
@@ -934,6 +946,8 @@ void MenuDialog::DrawVideoSettings() {
       ImGui::TextColored(kErrorColor, "%s", warning);
     }
   }
+
+  DrawAspectSettings();
 
   ImGui::SeparatorText("Anti-aliasing");
   ImGui::PushID("aa");
@@ -1404,9 +1418,12 @@ void MenuDialog::DrawExtrasTab() {
     const tweaks::Tweak& tweak = tweaks::AllTweaks()[i];
     if (i == tweaks::kHelenaOpera) {
       ImGui::SeparatorText("Extra costumes");
-      ImGui::TextWrapped(
-          "Added after each character's own costumes. Turning one on also unlocks that character's other costumes. "
-          "Re-enter character select to see the change.");
+      DrawEarnedExtras(extras_locked);
+      ImGui::TextWrapped("%s", unlocks::EarnedExtras()
+                                   ? "Added after each character's own costumes, to be earned like them. "
+                                     "Re-enter character select to see the change."
+                                   : "Added after each character's own costumes. Turning one on also unlocks that "
+                                     "character's other costumes. Re-enter character select to see the change.");
     }
     bool on = rex::cvar::Query<bool>(tweak.cvar);
     // A live tweak is applied to guest memory; an at-load-only one (Alpha-152) is only saved, for the next start.
@@ -1723,11 +1740,73 @@ void MenuDialog::PickLanguage(uint8_t id) {
   if (SaveThenSet("doa4_language", std::to_string(id), false)) language::RequestLiveText(id);
 }
 
+// "Earn extra costumes" (doa4_earned_extra_costumes, doa4_unlocks.h SetEarnedExtras): live, offline only. Locked near a
+// session like the other Extras rows; saved like a presentation setting (host-only, never carried).
+void MenuDialog::DrawEarnedExtras(bool locked) {
+  bool on = rex::cvar::Query<bool>("doa4_earned_extra_costumes");
+  ImGui::BeginDisabled(locked);
+  if (ImGui::Checkbox(kEarnedExtrasLabel, &on) &&
+      SetPresentationSetting("doa4_earned_extra_costumes", on ? "true" : "false", false)) {
+    unlocks::SetEarnedExtras(on);
+    REXLOG_INFO("[doa4][EXTRAS] earn extra costumes: {}", on ? "on" : "off");
+  }
+  ImGui::EndDisabled();
+  ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+  ImGui::TextWrapped(
+      "On: the extra costumes below, the DOAX2 swimsuits and the DOA2U outfits each unlock one at a time, in list "
+      "order, by clearing Story Mode and Time Attack with that character, as the game's own costumes do. Turning on "
+      "an extra costume no longer unlocks all of that character's costumes, or Helena herself. Costumes already "
+      "unlocked stay unlocked.");
+  ImGui::PopStyleColor();
+}
+
 // Not locked in a session: a session skips every movie on both PCs whatever the box says (doa4_intro_skip.h).
 void MenuDialog::DrawIntroSettings() {
   bool skip = rex::cvar::Query<bool>("doa4_skip_intro");
   if (ImGui::Checkbox(kSkipIntroLabel, &skip)) SetSkipIntro(skip);
   ImGui::TextDisabled("%s", kSkipIntroNote);
+  // Read live by the story-ending hook (doa4_ultrawide.h, story_skip): no restart.
+  bool endings = rex::cvar::Query<bool>("doa4_skippable_endings");
+  if (ImGui::Checkbox(kSkippableEndingsLabel, &endings)) {
+    SetPresentationSetting("doa4_skippable_endings", endings ? "true" : "false", false);
+  }
+  ImGui::TextDisabled("%s", kSkippableEndingsNote);
+}
+
+// The aspect ratio (doa4_ultrawide.h): saved for the next start, like the render scale; the running process keeps the ratio
+// it latched. A match process always runs 16:9, so there the choice is only shown, locked.
+void MenuDialog::DrawAspectSettings() {
+  namespace uw = ultrawide;
+  ImGui::SeparatorText("Aspect ratio");
+  ImGui::PushID("aspect");
+  const uw::Aspect saved = uw::AspectFromText(rex::cvar::Query<std::string>("doa4_aspect_ratio"));
+  const bool locked = SessionLocked() || !uw::Lobby();
+  ImGui::BeginDisabled(locked);
+  for (int i = 0; i < uw::kAspectCount; ++i) {
+    if (i) ImGui::SameLine();
+    const uw::Aspect a = uw::Aspect(i);
+    if (ImGui::RadioButton(uw::kAspectLabels[i], saved == a) && saved != a) {
+      std::string error = SaveTomlKey(host_.config_path, "doa4_aspect_ratio", TomlString(uw::kAspectLabels[i]));
+      if (error.empty() && rex::cvar::SetFlagByName("doa4_aspect_ratio", uw::kAspectLabels[i])) {
+        status_.clear();
+        REXLOG_INFO("[doa4][UI] doa4_aspect_ratio = {} saved for the next start", uw::kAspectLabels[i]);
+      } else {
+        status_ = error.empty() ? std::string("Could not set the aspect ratio.") : "Could not save settings: " + error;
+      }
+    }
+  }
+  ImGui::EndDisabled();
+  ImGui::TextDisabled("%s", kAspectNote);
+  ImGui::TextDisabled("%s", kAspectMatchNote);
+  if (uw::Lobby() && saved != uw::Running()) {
+    ImGui::TextColored(kNoteColor, "Applies after a restart (running at %s).", uw::AspectText(uw::Running()));
+    ImGui::BeginDisabled(Locked(online_view::Control::kVideoRestart));
+    if (ImGui::Button("Restart now")) Restart(online_view::Control::kVideoRestart);
+    ImGui::EndDisabled();
+    if (Locked(online_view::Control::kVideoRestart)) ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
+    if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) ImGui::TextColored(kErrorColor, "%s", warning);
+  }
+  ImGui::PopID();
 }
 
 // The Discord status (doa4_discord.h): host-only, so not locked in a session; near one it is set in memory only, as the

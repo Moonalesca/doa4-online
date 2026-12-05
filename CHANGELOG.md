@@ -2,7 +2,14 @@
 
 ## Unreleased
 
-### New
+### Added
+- **Earn extra and imported costumes:** A new box in the Esc menu's Extras tab (Extra costumes). When it's on, the DOAX2 swimsuits, the DOA2U outfits and the extra Helena, Kokoro and Christie costumes unlock one at a time, in list order, by clearing Story Mode and Time Attack with that character, as the game's own costumes do. Turning on an extra costume then no longer unlocks all of that character's costumes or Helena herself. Online matches are unchanged.
+- **Ultrawide (21:9 and 32:9):** Esc menu > Game > **Aspect ratio**. Widens the 3D view, switches sphere culling off and
+  stretches the picture over the whole screen, while the HUD and menus stay 16:9 in the centre (fades and cutscene
+  transitions stay full width; character-select portraits, reflections and Alpha-152's outline follow the new ratio).
+  Applies after a restart. Online matches always run at 16:9. Port of the Xenia "Ultrawide (All-in-One)" patches.
+- **Skippable story endings:** Esc menu > Game > Start-up > **Story endings can be skipped the first time**. Port of the
+  Xenia "Skippable Story Endings on First Playthrough" patch.
 - **PlayStation and Nintendo Switch button prompts.** Esc menu > **Controls** > **Button prompts** swaps the game's Xbox
   buttons (in menus, tutorials and the Command List) for PlayStation buttons in DualShock 4 colours, PlayStation buttons
   in DualSense white, or Nintendo Switch buttons (by position: the bottom button shows B, the right one A). Applies after

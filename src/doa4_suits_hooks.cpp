@@ -63,6 +63,9 @@
 // route=local line. Test switch DOA4_ULP_PROBE=1, read once: outside rooms sub_82521478's hook logs the switch, the Tag
 // bytes and cell 16.
 //
+// With "Earn extra costumes" on (unlocks::EarnedExtras) the copy is not raised and the complete rule below compares with
+// the table's whole maximum, so the suits are earned one per Story clear or award, like her own costumes.
+//
 // sub_82408398(r3 = charId) returns r3 = "her costume count >= her maximum" (a leaf; direct callers sub_824082F0 Story-clear
 // unlock, sub_824C3238 award, sub_8249A710, sub_82408F60, sub_824C1E48, sub_824C5BD0). The maximum is the table's, which
 // includes the suits, so with suits imported a girl at her own maximum is "not complete" and a Story clear or award would
@@ -133,6 +136,11 @@
 #include "net/np_session.h"
 #include "retail/rpo_costume_gate.h"
 #include "generated/default/dead_or_alive_4_init.h"
+
+namespace doa4::ultrawide {  // doa4_ultrawide_copies.cpp: the original, or its ultrawide copy when a wide ratio runs
+void Call_sub_823C1280(PPCContext& __restrict ctx, uint8_t* base);
+void Call_sub_823C15E8(PPCContext& __restrict ctx, uint8_t* base);
+}  // namespace doa4::ultrawide
 
 REXCVAR_DECLARE(int32_t, doa4_bust_age);
 REXCVAR_DECLARE(bool, doa4_bust_age_on);
@@ -271,6 +279,9 @@ const char* GirlName(uint32_t character) {
 
 void RaiseRow(uint8_t* base, uint32_t row, const char* writer, uint32_t player) {
   if (!g_suit_counts_on.load(std::memory_order_acquire) || !CountCopyOffline()) return;
+  // Earn extra costumes (unlocks::EarnedExtras): the copy keeps the save's count, so the imported costumes show only once
+  // earned (the save's count reaches them, one per Story clear or award, as the game's own costumes).
+  if (doa4::unlocks::EarnedExtras()) return;
   const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; },
                                [base](uint32_t address, uint8_t value) { base[address] = value; }};
   const std::vector<doa4::costumes::Raised> raised = doa4::costumes::RaiseCountRow(guest, row, g_suit_counts);
@@ -807,7 +818,9 @@ REX_HOOK_RAW(sub_82537350) {
     return;
   }
   static const bool trace = std::getenv("DOA4_SUITS_TATAMI_TRACE") != nullptr;
-  if (!g_suit_counts_on.load(std::memory_order_acquire) || !CountCopyOffline()) {  // a session keeps the game's rule
+  // Earn extra costumes: ours even without suits, so the tweak costumes (no longer raised) do not lock Tatami.
+  if ((!g_suit_counts_on.load(std::memory_order_acquire) && !doa4::unlocks::EarnedExtras()) ||
+      !CountCopyOffline()) {  // a session keeps the game's rule
     __imp__sub_82537350(ctx, base);
     return;
   }
@@ -955,7 +968,10 @@ static void DrawWindow(PPCContext& ctx, uint8_t* base) {
 }
 
 REX_HOOK_RAW(sub_82528190) {
-  if (g_count_trace && g_suit_counts_on.load(std::memory_order_acquire) && CountCopyOffline()) CheckRowsAtDrawer(base);
+  if (g_count_trace && g_suit_counts_on.load(std::memory_order_acquire) && CountCopyOffline() &&
+      !doa4::unlocks::EarnedExtras()) {
+    CheckRowsAtDrawer(base);
+  }
   if (g_select_window.load(std::memory_order_acquire)) {  // a lobby (Task 13); a match process never sets it
     DrawWindow(ctx, base);
     return;
@@ -994,12 +1010,12 @@ REX_HOOK_RAW(sub_823BF210) {
 // The frame flush's two sprite cases (command in r5, sprite id at +32): trace only.
 REX_HOOK_RAW(sub_823C1280) {
   if (g_label_trace) TraceFlush(0, Be32(base, ctx.r5.u32 + 32));
-  __imp__sub_823C1280(ctx, base);
+  doa4::ultrawide::Call_sub_823C1280(ctx, base);  // __imp__, or its ultrawide copy (doa4_ultrawide_copies.cpp)
 }
 
 REX_HOOK_RAW(sub_823C15E8) {
   if (g_label_trace) TraceFlush(1, Be32(base, ctx.r5.u32 + 32));
-  __imp__sub_823C15E8(ctx, base);
+  doa4::ultrawide::Call_sub_823C15E8(ctx, base);  // __imp__, or its ultrawide copy (doa4_ultrawide_copies.cpp)
 }
 
 // The costume lookup sub_82526B78(character r3, costume r4, variant r5) -> model r3 (a leaf: list[c][sum(var[c][0..
