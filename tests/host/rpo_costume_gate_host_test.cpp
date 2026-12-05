@@ -1125,6 +1125,165 @@ static void MatchFighterResolutionTests() {
   }
 }
 
+static void TeamBattleRosterResolutionTests() {
+  namespace cat = doa4::rpo::catalog;
+  cat::LocalStartupFacts facts{};
+  facts.retail_max.fill(8);
+  facts.retail_first_model.fill(0);
+  facts.image_records.fill(20);
+  facts.retail_first_model[5] = 0;
+  facts.retail_first_model[13] = 1;
+  facts.retail_max[24] = 2;
+  facts.image_records[24] = 2;
+
+  constexpr uint64_t kHostXuid = 0x1001;
+  constexpr uint64_t kJoinerXuid = 0x2002;
+  constexpr uint64_t kSpecXuid = 0x3003;
+
+  // Mismatched install orders:
+  // - Host owns hash 10 on char 5 at model 21 (single), and hash 30 on char 13 at model 25 (DOA2U 2x2 = 25..28).
+  // - Joiner owns hash 10 on char 5 at model 34 (different!), hash 20 on char 24 (Bayman) at model 2 (not owned by
+  //   Host or Spectator), and hash 30 on char 13 at model 40 (2x2 = 40..43).
+  // - Spectator owns NO custom costumes.
+  cat::Catalog host_cat;
+  host_cat.entries.push_back({5, cat::EntryKind::kCustomAppended, 8, 21, 1, 1, FakeHash(10), 0});
+  host_cat.entries.push_back({13, cat::EntryKind::kCustomAppended, 8, 25, 2, 2, FakeHash(30), 0});
+
+  cat::Catalog joiner_cat;
+  joiner_cat.entries.push_back({5, cat::EntryKind::kCustomAppended, 8, 34, 1, 1, FakeHash(10), 0});
+  joiner_cat.entries.push_back({24, cat::EntryKind::kCustomAppended, 2, 2, 1, 1, FakeHash(20), 0});
+  joiner_cat.entries.push_back({13, cat::EntryKind::kCustomAppended, 8, 40, 2, 2, FakeHash(30), 0});
+
+  const cat::LocalIndex host_idx = cat::BuildLocalIndex(host_cat, facts);
+  const cat::LocalIndex joiner_idx = cat::BuildLocalIndex(joiner_cat, facts);
+  const cat::LocalIndex spec_idx = cat::BuildLocalIndex(cat::Catalog{}, facts);
+
+  const auto lookup = [&](uint64_t xuid) -> std::optional<cat::Catalog> {
+    if (xuid == kHostXuid) return host_cat;
+    if (xuid == kJoinerXuid) return joiner_cat;
+    return cat::Catalog{};
+  };
+
+  // 3v3 Team Battle roster (pristine wire bytes in room+299):
+  // Team 0 (Host):   [0] char 5 retail model 2, [1] char 5 custom model 21 (hash 10), [2] char 13 retail model 4
+  // Team 1 (Joiner): [0] char 24 retail model 1, [1] char 24 custom model 2 (hash 20), [2] char 13 DOA2U model 42 (v=2)
+  gate::TeamBattleRoster roster{};
+  roster.team_counts = {3, 3};
+  roster.slots[0][0] = {kHostXuid, 5, 2};
+  roster.slots[0][1] = {kHostXuid, 5, 21};
+  roster.slots[0][2] = {kHostXuid, 13, 4};
+  roster.slots[1][0] = {kJoinerXuid, 24, 1};
+  roster.slots[1][1] = {kJoinerXuid, 24, 2};
+  roster.slots[1][2] = {kJoinerXuid, 13, 42};  // variant 2 of hash 30 -> model 27 on Host, 42 on Joiner, 1 on Spec
+
+  // Bout 1: rem = {3, 3} -> active = {0, 0} (retail vs retail) -> needs_custom_sync == false on ALL three peers!
+  // Meanwhile ALL 3x2 roster entries are translated cleanly for 0x83033A18 / 0x830AD108.
+  roster.team_remaining = {3, 3};
+  {
+    const auto on_host = gate::ResolveTeamBattleRoster(roster, kHostXuid, &host_idx, lookup);
+    const auto on_joiner = gate::ResolveTeamBattleRoster(roster, kJoinerXuid, &joiner_idx, lookup);
+    const auto on_spec = gate::ResolveTeamBattleRoster(roster, kSpecXuid, &spec_idx, lookup);
+
+    CHECK(on_host.active_index[0] == 0 && on_host.active_index[1] == 0);
+    CHECK(on_joiner.active_index[0] == 0 && on_joiner.active_index[1] == 0);
+    CHECK(on_spec.active_index[0] == 0 && on_spec.active_index[1] == 0);
+
+    // Every roster slot translated onto each PC's local model:
+    CHECK(on_host.local_models[0][0] == 2 && on_host.local_models[0][1] == 21 && on_host.local_models[0][2] == 4);
+    CHECK(on_host.local_models[1][0] == 1 && on_host.local_models[1][1] == 0 && on_host.local_models[1][2] == 27);
+
+    CHECK(on_joiner.local_models[0][0] == 2 && on_joiner.local_models[0][1] == 34 && on_joiner.local_models[0][2] == 4);
+    CHECK(on_joiner.local_models[1][0] == 1 && on_joiner.local_models[1][1] == 2 && on_joiner.local_models[1][2] == 42);
+
+    CHECK(on_spec.local_models[0][0] == 2 && on_spec.local_models[0][1] == 0 && on_spec.local_models[0][2] == 4);
+    CHECK(on_spec.local_models[1][0] == 1 && on_spec.local_models[1][1] == 0 && on_spec.local_models[1][2] == 1);
+
+    // Bout 1 is retail vs retail -> symmetric false on Host, Joiner, AND Spectator!
+    CHECK(!on_host.needs_custom_sync);
+    CHECK(!on_joiner.needs_custom_sync);
+    CHECK(!on_spec.needs_custom_sync);
+  }
+
+  // Mid-match advance -> Bout 2: Team 0 loses fighter 0 -> rem = {2, 3} -> active = {1, 0} (Host custom vs Joiner retail)
+  roster.team_remaining = {2, 3};
+  {
+    const auto on_host = gate::ResolveTeamBattleRoster(roster, kHostXuid, &host_idx, lookup);
+    const auto on_joiner = gate::ResolveTeamBattleRoster(roster, kJoinerXuid, &joiner_idx, lookup);
+    const auto on_spec = gate::ResolveTeamBattleRoster(roster, kSpecXuid, &spec_idx, lookup);
+
+    CHECK(on_host.active_index[0] == 1 && on_host.active_index[1] == 0);
+    CHECK(on_host.needs_custom_sync && on_joiner.needs_custom_sync && on_spec.needs_custom_sync);
+  }
+
+  // Mid-match advance -> Bout 3: Team 0 loses fighter 1 -> rem = {1, 3} -> active = {2, 0} (retail vs retail again!)
+  roster.team_remaining = {1, 3};
+  {
+    const auto on_host = gate::ResolveTeamBattleRoster(roster, kHostXuid, &host_idx, lookup);
+    const auto on_joiner = gate::ResolveTeamBattleRoster(roster, kJoinerXuid, &joiner_idx, lookup);
+    const auto on_spec = gate::ResolveTeamBattleRoster(roster, kSpecXuid, &spec_idx, lookup);
+
+    CHECK(on_host.active_index[0] == 2 && on_host.active_index[1] == 0);
+    CHECK(!on_host.needs_custom_sync && !on_joiner.needs_custom_sync && !on_spec.needs_custom_sync);
+  }
+
+  // Mid-match advance -> Bout 4: Team 1 loses fighter 0 -> rem = {1, 2} -> active = {2, 1} (retail vs unowned Bayman custom)
+  roster.team_remaining = {1, 2};
+  {
+    const auto on_host = gate::ResolveTeamBattleRoster(roster, kHostXuid, &host_idx, lookup);
+    const auto on_joiner = gate::ResolveTeamBattleRoster(roster, kJoinerXuid, &joiner_idx, lookup);
+    const auto on_spec = gate::ResolveTeamBattleRoster(roster, kSpecXuid, &spec_idx, lookup);
+
+    CHECK(on_host.active_index[0] == 2 && on_host.active_index[1] == 1);
+    CHECK(on_host.needs_custom_sync && on_joiner.needs_custom_sync && on_spec.needs_custom_sync);
+  }
+
+  // Mid-match advance -> Bout 5: Team 1 loses fighter 1 -> rem = {1, 1} -> active = {2, 2} (retail vs DOA2U custom)
+  roster.team_remaining = {1, 1};
+  {
+    const auto on_host = gate::ResolveTeamBattleRoster(roster, kHostXuid, &host_idx, lookup);
+    const auto on_joiner = gate::ResolveTeamBattleRoster(roster, kJoinerXuid, &joiner_idx, lookup);
+    const auto on_spec = gate::ResolveTeamBattleRoster(roster, kSpecXuid, &spec_idx, lookup);
+
+    CHECK(on_host.active_index[0] == 2 && on_host.active_index[1] == 2);
+    CHECK(on_host.needs_custom_sync && on_joiner.needs_custom_sync && on_spec.needs_custom_sync);
+  }
+
+  // Pre-match uninitialized remaining ({0, 0} while teams are non-empty): defaults active to {0, 0}.
+  {
+    gate::TeamBattleRoster pre = roster;
+    pre.slots[0][0] = {kHostXuid, 5, 21};  // custom in slot 0
+    pre.team_remaining = {0, 0};
+    const auto on_host = gate::ResolveTeamBattleRoster(pre, kHostXuid, &host_idx, lookup);
+    const auto on_spec = gate::ResolveTeamBattleRoster(pre, kSpecXuid, &spec_idx, lookup);
+    CHECK(on_host.active_index[0] == 0 && on_host.active_index[1] == 0);
+    CHECK(on_host.needs_custom_sync && on_spec.needs_custom_sync);
+  }
+
+  // Eliminated team (rem = {0, 2}, team 0 out): team 0 active_index == 255, team 1 active_index == 1 (custom).
+  {
+    gate::TeamBattleRoster elim = roster;
+    elim.team_remaining = {0, 2};
+    const auto on_spec = gate::ResolveTeamBattleRoster(elim, kSpecXuid, &spec_idx, lookup);
+    CHECK(on_spec.active_index[0] == 255 && on_spec.active_index[1] == 1);
+    CHECK(on_spec.needs_custom_sync);
+  }
+
+  // Empty roster & oversized team_counts (> 15) clamp cleanly.
+  {
+    gate::TeamBattleRoster empty{};
+    const auto res = gate::ResolveTeamBattleRoster(empty, kSpecXuid, &spec_idx, lookup);
+    CHECK(res.active_index[0] == 255 && res.active_index[1] == 255 && !res.needs_custom_sync);
+
+    gate::TeamBattleRoster big{};
+    big.team_counts = {99, 0};
+    big.team_remaining = {99, 0};
+    big.slots[0][0] = {kHostXuid, 5, 21};
+    const auto res_big = gate::ResolveTeamBattleRoster(big, kSpecXuid, &spec_idx, lookup);
+    CHECK(res_big.active_index[0] == 0 && res_big.active_index[1] == 255);
+    CHECK(res_big.local_models[0][0] == 0 && res_big.needs_custom_sync);
+  }
+}
+
 static void RoomRandomPickTests() {
   namespace cat = doa4::rpo::catalog;
   const gate::RetailSelect s = Select();
@@ -1209,6 +1368,7 @@ int main() {
   RemoteCommitVariantTests();
   OwnerCanonicalModelTests();
   MatchFighterResolutionTests();
+  TeamBattleRosterResolutionTests();
   RoomRandomPickTests();
   Reset();
   gate::ResetForTest();

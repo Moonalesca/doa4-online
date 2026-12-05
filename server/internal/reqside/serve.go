@@ -1155,7 +1155,7 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		}
 		s.mu.Lock()
 		p := s.players[n]
-		if p == nil {
+		if p == nil || p.cur != c {
 			s.mu.Unlock()
 			return false
 		}

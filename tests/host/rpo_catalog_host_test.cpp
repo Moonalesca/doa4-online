@@ -707,6 +707,57 @@ void test_resolve_remote_costume_retail_passthrough_vs_custom() {
         std::optional<cat::ResolvedPick>(cat::ResolvedPick{0, true, true}));
 }
 
+// ---- 8. ResolveRemoteCostume when viewer has kCustomReplaced on a retail slot ----
+void test_resolve_remote_costume_viewer_has_replaced_slot() {
+  cat::LocalStartupFacts facts = DefaultFacts();
+  facts.retail_max[2] = 8;
+  facts.retail_first_model[2] = 0;
+  // Unmodified retail models for char 2 (e.g., costume 0 -> model 0, costume 1 -> model 3 after hair variants,
+  // costume 2 -> model 4).
+  facts.retail_models[2][0] = 0;
+  facts.retail_models[2][1] = 3;
+  facts.retail_models[2][2] = 4;
+
+  // Viewer installed kCustomReplaced (SHA-1 = 61, local model 50) on retail slot (char 2, costume 1).
+  // In guest memory, list[2][sum(var[2][0..1))] was overwritten from 3 -> 50.
+  cat::Catalog local_cat;
+  local_cat.entries.push_back(MakeCustomReplaced(2, 1, 50, 61));
+  const cat::LocalIndex local = cat::BuildLocalIndex(local_cat, facts);
+
+  // 1. Vanilla remote peer (empty catalog or nullptr) picks retail costume (2, 1):
+  // MUST resolve to unmodified retail model 3 with is_non_retail == false, used_fill_in == false
+  // (bypassing __imp__sub_82526B78 so viewer never renders/broadcasts local replacement model 50!).
+  const cat::Catalog vanilla_peer{};
+  CHECK(cat::ResolveRemoteCostume(local, &vanilla_peer, 2, 1, 0) ==
+        std::optional<cat::ResolvedPick>(cat::ResolvedPick{3, false, false}));
+  CHECK(cat::ResolveRemoteCostume(local, nullptr, 2, 1, 0) ==
+        std::optional<cat::ResolvedPick>(cat::ResolvedPick{3, false, false}));
+
+  // Non-replaced retail slots on viewer still return std::nullopt (native __imp__sub_82526B78 path).
+  CHECK(!cat::ResolveRemoteCostume(local, &vanilla_peer, 2, 0, 0).has_value());
+  CHECK(!cat::ResolveRemoteCostume(local, &vanilla_peer, 2, 2, 0).has_value());
+
+  // 2. Remote peer holding the SAME kCustomReplaced (SHA-1 = 61) on (2, 1) at a different model index (20):
+  // resolves to viewer's local custom model 50 with is_non_retail == true, used_fill_in == false.
+  cat::Catalog same_peer;
+  same_peer.entries.push_back(MakeCustomReplaced(2, 1, 20, 61));
+  CHECK(cat::ResolveRemoteCostume(local, &same_peer, 2, 1, 0) ==
+        std::optional<cat::ResolvedPick>(cat::ResolvedPick{50, true, false}));
+
+  // 3. Remote peer holding a DIFFERENT kCustomReplaced (SHA-1 = 77) on (2, 1):
+  // resolves to COS 1 fill-in (retail_first_model[2] == 0) with is_non_retail == true, used_fill_in == true.
+  cat::Catalog diff_peer;
+  diff_peer.entries.push_back(MakeCustomReplaced(2, 1, 25, 77));
+  CHECK(cat::ResolveRemoteCostume(local, &diff_peer, 2, 1, 0) ==
+        std::optional<cat::ResolvedPick>(cat::ResolvedPick{0, true, true}));
+
+  // 4. Uncaptured retail_models[2][1] == 255 falls back safely to std::nullopt.
+  cat::LocalStartupFacts uncaptured_facts = facts;
+  uncaptured_facts.retail_models[2][1] = 255;
+  const cat::LocalIndex uncaptured_local = cat::BuildLocalIndex(local_cat, uncaptured_facts);
+  CHECK(!cat::ResolveRemoteCostume(uncaptured_local, &vanilla_peer, 2, 1, 0).has_value());
+}
+
 }  // namespace
 
 int main() {
@@ -717,6 +768,7 @@ int main() {
   test_resolve_retail_addition_extras_copies_rule();
   test_total_count_and_custom_sync();
   test_resolve_remote_costume_retail_passthrough_vs_custom();
+  test_resolve_remote_costume_viewer_has_replaced_slot();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

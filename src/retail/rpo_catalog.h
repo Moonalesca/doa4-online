@@ -22,6 +22,7 @@ namespace doa4::rpo::catalog {
 inline constexpr uint8_t kCatalogVersion = 1;
 inline constexpr size_t kMaxCatalogBytes = 32768;
 inline constexpr uint8_t kCharCount = 25;
+inline constexpr size_t kMaxRetailCostumes = 32;
 
 inline constexpr uint8_t kHelenaChar = 7;
 inline constexpr uint8_t kKokoroChar = 10;
@@ -67,6 +68,13 @@ struct LocalStartupFacts {
   std::array<uint8_t, 25> retail_max{};
   std::array<uint8_t, 25> retail_first_model{};
   std::array<uint32_t, 25> image_records{};
+  // Unmodified image retail model (variant 0) per (character, retail costume slot < retail_max[c]), captured before
+  // Apply/ApplyExcept overwrites any kCustomReplaced slot. 255 = uncaptured/invalid.
+  std::array<std::array<uint8_t, kMaxRetailCostumes>, 25> retail_models = [] {
+    std::array<std::array<uint8_t, kMaxRetailCostumes>, 25> a{};
+    for (auto& row : a) row.fill(255u);
+    return a;
+  }();
 };
 
 struct LocalCustomTarget {
@@ -106,9 +114,10 @@ ResolvedPick ResolveRemoteModel(const LocalIndex& local, const Catalog* peer_cat
                                 uint8_t sender_model);
 
 // Resolves a remote peer's (character, sender_costume, variant) onto this PC's local model index (shared-select path).
-// Returns std::nullopt for pure retail costumes (sender_costume < retail_max[character] and not replaced in peer_cat)
-// or out-of-range/none inputs so callers never confuse model 0 with retail pass-through. Returns a ResolvedPick for
-// any non-retail costume (found in peer_cat, or sender_costume >= retail_max[character]).
+// Returns std::nullopt for pure retail costumes (sender_costume < retail_max[character] and not replaced in peer_cat or
+// locally via kCustomReplaced) or out-of-range/none inputs so callers never confuse model 0 with retail pass-through.
+// Returns ResolvedPick{unmodified_retail_model, false, false} when a vanilla remote pick hits a retail slot overwritten
+// locally by kCustomReplaced, or ResolvedPick{..., true, ...} for any non-retail costume.
 std::optional<ResolvedPick> ResolveRemoteCostume(const LocalIndex& local, const Catalog* peer_cat, uint8_t character,
                                                  uint8_t sender_costume, uint8_t variant);
 

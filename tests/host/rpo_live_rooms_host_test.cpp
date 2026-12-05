@@ -2481,6 +2481,56 @@ static void CatalogSurvivesTcpSplitBehindOlderMembers() {
   live::ResetForTest();
 }
 
+// Final review polish: Host vs Non-Host Report(kTypeRoomLeave) catalog retention:
+// - Host calling Report(kTypeRoomLeave, sid) reports a member leaving (R105) -> keeps room, InRoom(), and remote
+//   catalogs intact.
+// - Non-host calling Report(kTypeRoomLeave, sid) leaves the room -> clears CurrentSid(), InRoom(), member_catalogs,
+//   and AnyRemoteOutfits().
+static void CatalogHostVsNonHostLeaveReport() {
+  namespace cat = doa4::rpo::catalog;
+  FakeServer fake({});
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake));
+  const cat::Catalog outfit_cat = MakeSimpleCatalog(0, 8, 8, 2, 3, 0xDD);
+
+  // 1. Host: create room, receive peer's catalog, then Report(kTypeRoomLeave, sid) -> room & catalog retained (R105).
+  At(1000);
+  const live::CreateCall call = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x6262, 0x88);
+  CHECK(call.ticket != 0 && WaitUntil([&] { return live::Ready(call.ticket); }, 500));
+  CHECK(live::FinishGameCreate(call.ticket) == 0 && live::Hosting());
+  const uint64_t host_sid = call.sid;
+  fake.PushMemberCatalog(wire::MemberCatalog{live::SidBytes(host_sid), kHostNumber, cat::Encode(outfit_cat)});
+  CHECK(WaitUntil([&] {
+    Frame(1001);
+    return live::AnyRemoteOutfits();
+  }, 500));
+  CHECK(live::MemberCatalogCopy(kHostNumber).has_value() && *live::MemberCatalogCopy(kHostNumber) == outfit_cat);
+  live::Report(wire::kTypeRoomLeave, host_sid);
+  CHECK(live::CurrentSid() == host_sid && live::Hosting() && gate::InRoom());
+  CHECK(live::MemberCatalogCopy(kHostNumber).has_value() && *live::MemberCatalogCopy(kHostNumber) == outfit_cat);
+  CHECK(live::AnyRemoteOutfits());
+  live::Report(wire::kTypeRoomDelete, host_sid);
+  CHECK(live::CurrentSid() == 0 && !gate::InRoom() && !live::MemberCatalogCopy(kHostNumber).has_value());
+
+  // 2. Non-host: join room, receive host's catalog, then Report(kTypeRoomLeave, sid) -> room & catalogs cleared.
+  At(2000);
+  const uint32_t jt = live::BeginJoin(kRoomSid);
+  CHECK(jt != 0 && WaitUntil([&] { return live::Ready(jt); }, 500));
+  CHECK(live::FinishJoin(jt) == 0 && !live::Hosting() && gate::InRoom());
+  fake.PushMemberCatalog(wire::MemberCatalog{live::SidBytes(kRoomSid), kHostNumber, cat::Encode(outfit_cat)});
+  CHECK(WaitUntil([&] {
+    Frame(2001);
+    return live::AnyRemoteOutfits();
+  }, 500));
+  CHECK(live::MemberCatalogCopy(kHostNumber).has_value() && *live::MemberCatalogCopy(kHostNumber) == outfit_cat);
+  live::Report(wire::kTypeRoomLeave, kRoomSid);
+  CHECK(live::CurrentSid() == 0 && !gate::InRoom());
+  CHECK(!live::MemberCatalogCopy(kHostNumber).has_value());
+  CHECK(!live::AnyRemoteOutfits());
+  live::ResetForTest();
+}
+
 int main() {
   InitialValues();
   Pure();
@@ -2540,6 +2590,7 @@ int main() {
   CatalogPrunedAndRoomScoped();
   CatalogLocalIndexStartupAndLive();
   CatalogSurvivesTcpSplitBehindOlderMembers();
+  CatalogHostVsNonHostLeaveReport();
 
   live::SetRoomStartedHook({});
   live::SetClockForTest({});

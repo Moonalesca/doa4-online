@@ -333,7 +333,7 @@ void WriteCountRow(uint8_t* base, uint32_t row, const char* writer, uint32_t pla
   if (logs.fetch_add(1, std::memory_order_relaxed) >= 32) return;
   uint32_t lowered = 0;
   for (uint32_t c = 0; c < doa4::costumes::kCountCopyRow; ++c) lowered += base[row + c] != before[c] ? 1 : 0;
-  REXLOG_INFO("[doa4][RPO] count copy: retail only: {} wrote player {} row {:#x}; {} entries lowered to the retail maximum (thread {})",
+  REXLOG_INFO("[doa4][RPO] count copy: room parity: {} wrote player {} row {:#x}; {} entries lowered to the retail maximum (thread {})",
               writer, player, row, lowered, rex::thread::current_thread_system_id());
 }
 
@@ -359,6 +359,7 @@ constexpr uint32_t kRoomMemberCountOffset = 58;      // be32 (read as hi u16 +58
 constexpr uint32_t kRoomMembersOffset = 62;          // 16 x 12 bytes: +0..7 be64 xuid, +8 charId, +9 model
 constexpr uint32_t kRoomMemberStride = 12;
 constexpr uint32_t kRoomRosterTeamCounts = 283;      // unaligned be32[2] at room+283, room+287 (Mode 3 roster)
+constexpr uint32_t kRoomRosterTeamRemaining = 291;   // unaligned be32[2] at room+291, room+295 (Team Battle remaining)
 constexpr uint32_t kRoomRosterEntries = 299;         // 2 teams x 15 slots x 13 bytes (+0..7 xuid, +11 char, +12 model)
 constexpr uint32_t kRoomRosterTeamStride = 195;
 constexpr uint32_t kRoomRosterSlotStride = 13;
@@ -366,6 +367,9 @@ constexpr uint32_t kRoomActiveFightersOffset = 254;  // 4 x {u8 charId, u8 model
 constexpr uint32_t kGameModeByte = 0x82FCC93B;       // u8: -14021(0x82FD0000); 8 = Team Battle (recomp.20.cpp:18643)
 constexpr uint32_t kIsTagByte = 0x8303683A;          // u8: non-zero in Tag
 constexpr uint32_t kTeam2pBytes = 0x830318F0;        // u8[2]: bit 0 = 2 human players on team 0 / team 1
+constexpr uint32_t kTeamBattleTable = 0x83033A18;    // 2 x 46 bytes: +0 count, +1..15 chars, +16..30 models
+constexpr uint32_t kTeamBattleActiveTable = 0x830AD108;  // 2 x 77 bytes: +0..74 = 15 x 5 {char, model, ...}, +75 idx
+constexpr uint32_t kTeamBattleState = 0x830ACF84;    // +2 = sub_823EE9B8 state (0..3)
 constexpr uint32_t kCommittedVariants = 0x8310321C;  // u8[2][15]: committed variant per (team, idx) in shared select
 
 uint32_t Be32Bytes(const uint8_t* base, uint32_t a) {
@@ -1357,59 +1361,140 @@ extern "C" void doa4_rpo_preserve_remote_variant(uint8_t* base, int player, int 
   if (fix) base[variant_addr] = *fix;
 }
 
-// Mode 3 private select roster resolution (sub_825237A8, recomp.19.cpp:31910): temporarily translates remote peers'
-// sender_model bytes in room+271 (room+299 + t*195 + i*13 + 12) into valid local models via ResolveRemoteModel so the
-// reverse costume walk succeeds, restores the pristine wire bytes immediately after, and updates MatchCustomSync.
-REX_HOOK_RAW(sub_825237A8) {
+// Reads Packet 19's pristine Mode 3 / Team Battle roster from room+283..688 and resolves every fighter onto this PC's
+// local model + active-bout MatchCustomSync identically on Host, Joiner, and Spectator.
+static gate::TeamBattleResolution ReadAndResolveTeamRoster(const uint8_t* base, gate::TeamBattleRoster* out_roster) {
   namespace cat = doa4::rpo::catalog;
+  gate::TeamBattleRoster roster{};
+  roster.team_counts[0] =
+      std::min<uint32_t>(Be32Bytes(base, kRoomBase + kRoomRosterTeamCounts), uint32_t(gate::kTeamBattleMaxSlots));
+  roster.team_counts[1] = std::min<uint32_t>(Be32Bytes(base, kRoomBase + kRoomRosterTeamCounts + 4u),
+                                             uint32_t(gate::kTeamBattleMaxSlots));
+  roster.team_remaining[0] = Be32Bytes(base, kRoomBase + kRoomRosterTeamRemaining);
+  roster.team_remaining[1] = Be32Bytes(base, kRoomBase + kRoomRosterTeamRemaining + 4u);
+  for (uint32_t t = 0; t < 2; ++t) {
+    for (uint32_t i = 0; i < roster.team_counts[t]; ++i) {
+      const uint32_t entry = kRoomBase + kRoomRosterEntries + t * kRoomRosterTeamStride + i * kRoomRosterSlotStride;
+      roster.slots[t][i].owner_xuid = Be64Bytes(base, entry);
+      roster.slots[t][i].character = base[entry + 11u];
+      roster.slots[t][i].owner_model = base[entry + 12u];
+    }
+  }
+  if (out_roster) *out_roster = roster;
+  const auto local_idx = doa4::rpo::live::LocalCatalogIndex();
+  const uint64_t own_xuid = doa4::rpo::live::Xuid();
+  return gate::ResolveTeamBattleRoster(
+      roster, own_xuid, local_idx ? &*local_idx : nullptr,
+      [](uint64_t xuid) -> std::optional<cat::Catalog> {
+        const std::optional<uint32_t> num = doa4::rpo::NumberOfXuid(xuid);
+        return num ? doa4::rpo::live::MemberCatalogCopy(*num) : std::nullopt;
+      });
+}
+
+// Mode 3 private select roster resolution (sub_825237A8, recomp.19.cpp:31910): temporarily translates remote peers'
+// sender_model bytes in room+271 (room+299 + t*195 + i*13 + 12) into valid local models via ResolveTeamBattleRoster so
+// the reverse costume walk succeeds, restores the pristine wire bytes immediately after, and updates MatchCustomSync.
+REX_HOOK_RAW(sub_825237A8) {
   if (!gate::InRoom()) {
     __imp__sub_825237A8(ctx, base);
     return;
   }
-  const auto local_idx = doa4::rpo::live::LocalCatalogIndex();
-  const uint64_t own_xuid = doa4::rpo::live::Xuid();
-  const uint32_t tc[2] = {
-      std::min<uint32_t>(Be32Bytes(base, kRoomBase + kRoomRosterTeamCounts), 15u),
-      std::min<uint32_t>(Be32Bytes(base, kRoomBase + kRoomRosterTeamCounts + 4), 15u),
-  };
-  uint8_t saved[2][15]{};
-  bool modified[2][15]{};
-  std::vector<cat::ResolvedPick> active_fighters;
-  active_fighters.reserve(tc[0] + tc[1]);
+  gate::TeamBattleRoster roster{};
+  const gate::TeamBattleResolution res = ReadAndResolveTeamRoster(base, &roster);
   for (uint32_t t = 0; t < 2; ++t) {
-    for (uint32_t i = 0; i < tc[t]; ++i) {
+    for (uint32_t i = 0; i < roster.team_counts[t]; ++i) {
       const uint32_t entry = kRoomBase + kRoomRosterEntries + t * kRoomRosterTeamStride + i * kRoomRosterSlotStride;
-      const uint64_t slot_xuid = Be64Bytes(base, entry);
-      const uint8_t char_id = base[entry + 11];
-      const uint8_t sender_model = base[entry + 12];
-      saved[t][i] = sender_model;
-      if (slot_xuid == 0 || char_id >= cat::kCharCount || sender_model == 255) continue;
-      if (own_xuid != 0 && slot_xuid == own_xuid) {
-        const bool is_custom = local_idx && cat::FindByModel(local_idx->catalog, char_id, sender_model).entry != nullptr;
-        active_fighters.push_back({sender_model, is_custom, false});
-      } else if (local_idx) {
-        const std::optional<uint32_t> num = doa4::rpo::NumberOfXuid(slot_xuid);
-        const std::optional<cat::Catalog> peer_cat =
-            num ? doa4::rpo::live::MemberCatalogCopy(*num) : std::nullopt;
-        const cat::ResolvedPick resolved =
-            cat::ResolveRemoteModel(*local_idx, peer_cat ? &*peer_cat : nullptr, char_id, sender_model);
-        if (resolved.model != sender_model) {
-          base[entry + 12] = resolved.model;
-          modified[t][i] = true;
-        }
-        active_fighters.push_back(resolved);
-      }
+      base[entry + 12u] = res.local_models[t][i];
     }
   }
   __imp__sub_825237A8(ctx, base);
   for (uint32_t t = 0; t < 2; ++t) {
-    for (uint32_t i = 0; i < tc[t]; ++i) {
-      if (!modified[t][i]) continue;
+    for (uint32_t i = 0; i < roster.team_counts[t]; ++i) {
       const uint32_t entry = kRoomBase + kRoomRosterEntries + t * kRoomRosterTeamStride + i * kRoomRosterSlotStride;
-      base[entry + 12] = saved[t][i];
+      base[entry + 12u] = roster.slots[t][i].owner_model;
     }
   }
-  gate::SetMatchCustomSync(cat::MatchNeedsCustomSync(active_fighters));
+  gate::SetMatchCustomSync(res.needs_custom_sync);
+}
+
+// Team Battle roster copier (sub_823EE790, recomp.9.cpp:17051, called by sub_823ED940 on Host, Joiner, AND Spectator):
+// copies room+299 into 0x83033A18 (which sub_823ED940 then copies into 0x830AD108). Temporarily translates every team
+// fighter's sender_model onto this PC's local model across the call, restores pristine wire bytes in room+299
+// afterwards, and sets MatchCustomSync symmetrically on Host, Joiner, and Spectator.
+REX_HOOK_RAW(sub_823EE790) {
+  if (!gate::InRoom()) {
+    __imp__sub_823EE790(ctx, base);
+    return;
+  }
+  gate::TeamBattleRoster roster{};
+  const gate::TeamBattleResolution res = ReadAndResolveTeamRoster(base, &roster);
+  for (uint32_t t = 0; t < 2; ++t) {
+    for (uint32_t i = 0; i < roster.team_counts[t]; ++i) {
+      const uint32_t entry = kRoomBase + kRoomRosterEntries + t * kRoomRosterTeamStride + i * kRoomRosterSlotStride;
+      base[entry + 12u] = res.local_models[t][i];
+    }
+  }
+  __imp__sub_823EE790(ctx, base);
+  for (uint32_t t = 0; t < 2; ++t) {
+    for (uint32_t i = 0; i < roster.team_counts[t]; ++i) {
+      const uint32_t entry = kRoomBase + kRoomRosterEntries + t * kRoomRosterTeamStride + i * kRoomRosterSlotStride;
+      base[entry + 12u] = roster.slots[t][i].owner_model;
+    }
+  }
+  gate::SetMatchCustomSync(res.needs_custom_sync);
+}
+
+// Team Battle bout initializer (sub_823EDAE8, recomp.9.cpp:15222, called on Host, Joiner, AND Spectator): refreshes
+// active indices from room+283..298 and loads the active pair from 0x830AD108 via sub_823E4480. Refreshes 0x830AD108
+// models from pristine room+299 (never double-translating) and updates MatchCustomSync symmetrically across all peers.
+REX_HOOK_RAW(sub_823EDAE8) {
+  if (!gate::InRoom()) {
+    __imp__sub_823EDAE8(ctx, base);
+    return;
+  }
+  gate::TeamBattleRoster roster{};
+  const gate::TeamBattleResolution res = ReadAndResolveTeamRoster(base, &roster);
+  for (uint32_t t = 0; t < 2; ++t) {
+    const uint32_t team_base = kTeamBattleActiveTable + t * 77u;
+    for (uint32_t i = 0; i < roster.team_counts[t]; ++i) {
+      if (roster.slots[t][i].character < doa4::rpo::catalog::kCharCount &&
+          base[team_base + i * 5u] == roster.slots[t][i].character) {
+        base[team_base + i * 5u + 1u] = res.local_models[t][i];
+      }
+    }
+  }
+  __imp__sub_823EDAE8(ctx, base);
+  gate::SetMatchCustomSync(res.needs_custom_sync);
+}
+
+// Team Battle between-bout fighter advance (sub_823EE9B8, recomp.9.cpp:17354, called on Host, Joiner, AND Spectator):
+// Case 0 preloads next fighter (cur_idx + 1) from 0x83033A18 via sub_823FE870; Case 2 calls sub_823EE870 to advance
+// active indices from updated room+283..298. Refreshes 0x83033A18 models on Case 0 and updates MatchCustomSync whenever
+// Case 2 executes (including 0->1->2 and 1->2 fallthroughs).
+REX_HOOK_RAW(sub_823EE9B8) {
+  if (!gate::InRoom()) {
+    __imp__sub_823EE9B8(ctx, base);
+    return;
+  }
+  const uint8_t prev_state = base[kTeamBattleState + 2u];
+  if (prev_state == 0u) {
+    gate::TeamBattleRoster roster{};
+    const gate::TeamBattleResolution res = ReadAndResolveTeamRoster(base, &roster);
+    for (uint32_t t = 0; t < 2; ++t) {
+      const uint32_t team_base = kTeamBattleTable + t * 46u;
+      for (uint32_t i = 0; i < roster.team_counts[t]; ++i) {
+        if (roster.slots[t][i].character < doa4::rpo::catalog::kCharCount &&
+            base[team_base + 1u + i] == roster.slots[t][i].character) {
+          base[team_base + 16u + i] = res.local_models[t][i];
+        }
+      }
+    }
+  }
+  __imp__sub_823EE9B8(ctx, base);
+  if (prev_state <= 2u && base[kTeamBattleState + 2u] != 1u) {
+    const gate::TeamBattleResolution res = ReadAndResolveTeamRoster(base, nullptr);
+    gate::SetMatchCustomSync(res.needs_custom_sync);
+  }
 }
 
 // Shared-select match resolution (sub_82523120, recomp.19.cpp:30988): collects active fighters' ResolvedPicks from
@@ -1711,7 +1796,7 @@ REX_HOOK_RAW(sub_825211D0) {
     REXLOG_INFO("[doa4][RANDOM] player row {} (loop player {}) charId {:#x}: costume #{} of a pool of {} (count {}, holders {}{}{})",
                 row, ctx.r28.u32, character, costume + 1, pool, count,
                 holders ? std::to_string(*holders) : std::string("-"), suits_off ? ", mixed session: no swimsuits" : "",
-                host_draws ? ", DOA ONLINE: retail only, host roll" : "");
+                host_draws ? ", DOA ONLINE: host roll" : "");
 }
 
 // A lobby's costume list (Task 13, ruling C112): our copy of the drawer draws a 15-row window, every frame, whatever the

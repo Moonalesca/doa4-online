@@ -247,6 +247,32 @@ MatchResolution ResolveMatchFighters(
     std::span<const MatchFighterSlot> slots, uint64_t own_xuid, const catalog::LocalIndex* local_idx,
     const std::function<std::optional<catalog::Catalog>(uint64_t owner_xuid)>& peer_catalog_for);
 
+// Team Battle roster translation & active-bout MatchCustomSync (sub_825237A8, sub_823EE790, sub_823EDAE8, sub_823EE9B8;
+// runs identically on Host, Joiner, and Spectator from Packet 19's pristine room+283..688 wire bytes):
+// - Translates every valid slot (t in {0, 1}, i < min(team_counts[t], kTeamBattleMaxSlots)) onto this PC's local model.
+// - Computes each team's active fighter index matching sub_823EE790 / sub_823EE870 (tc - rem, defaulting to 0 when both
+//   team_remaining entries are 0 pre-match, or 255 when eliminated / empty).
+// - Sets `needs_custom_sync` iff either currently active fighter wears a non-retail costume, ensuring symmetric
+//   MatchCustomSync across Host, Joiner, and Spectator at match start and on every mid-match fighter transition.
+inline constexpr size_t kTeamBattleMaxSlots = 15;
+struct TeamBattleRoster {
+  std::array<uint32_t, 2> team_counts{};
+  std::array<uint32_t, 2> team_remaining{};
+  std::array<std::array<MatchFighterSlot, kTeamBattleMaxSlots>, 2> slots{};
+};
+struct TeamBattleResolution {
+  std::array<std::array<uint8_t, kTeamBattleMaxSlots>, 2> local_models = [] {
+    std::array<std::array<uint8_t, kTeamBattleMaxSlots>, 2> a{};
+    for (auto& row : a) row.fill(255u);
+    return a;
+  }();
+  std::array<uint8_t, 2> active_index{255, 255};
+  bool needs_custom_sync = false;
+};
+TeamBattleResolution ResolveTeamBattleRoster(
+    const TeamBattleRoster& roster, uint64_t own_xuid, const catalog::LocalIndex* local_idx,
+    const std::function<std::optional<catalog::Catalog>(uint64_t owner_xuid)>& peer_catalog_for);
+
 uint64_t ParityDigest(std::span<const uint8_t> bytes);  // FNV-1a 64
 bool FixedGridFits(uint32_t cell_count);                // == 24
 uint8_t SwitchByte(bool retail_only);                   // 0 in a room, else 1 (called only with Alpha-152 applied)

@@ -37,24 +37,20 @@ void Group(const char* name) {
   std::fflush(stdout);
 }
 
-// Synthetic retail select fixture matching DOA4's 23 open retail characters (0..23 excluding Alpha-152 0x10), plus
-// RANDOM (0xFF) at cell 22 and Alpha-152 (0x10) at cell 23.
+// Synthetic retail select fixture matching DOA4's 23 open retail characters (0..23 excluding Alpha-152 0x10) in cells
+// 0..22, with cell 23 (`stand_in`) holding either Alpha-152 (0x10) or RANDOM (0xFF).
 struct Fixture {
   gate::RetailSelect select{};
   gate::RetailMax max{};
 };
 
-Fixture MakeRetailFixture() {
+Fixture MakeRetailFixture(uint8_t stand_in_id = gate::kAlpha152Char) {
   Fixture f{};
   std::array<uint8_t, 23 * gate::kCellBytes> cells23{};
   std::array<uint8_t, gate::kCellBytes> stand_in{};
   std::array<uint8_t, gate::kProfileChars> profile_char{};
 
-  // 23 open characters: 0..15, 17..23 (skipping 16 = Alpha-152). Cell 22 holds 0xFF (RANDOM), cell 23 holds 0x10.
-  // Wait: put 22 open chars in cells 0..21? No, DOA4 has 23 open chars + 1 RANDOM = 24 cells (when Alpha-152 is NOT
-  // in the 23; in DOA4 charId 0..24 has 25 IDs: 23 open retail chars + Alpha-152 + 1 unused). Put 23 open chars in
-  // cells 0..22 (actually cell 22 is RANDOM in some layouts; FixedOpen checks all 24 cells for byte 0 < 25 && != 0x10).
-  // Put open chars 0..15, 17..23 (23 distinct open chars) in cells 0..22, and Alpha-152 (0x10) in stand_in (cell 23).
+  // 23 distinct open characters (0..15, 17..23, skipping 16 = Alpha-152) in cells 0..22; stand_in in cell 23.
   uint8_t open_idx = 0;
   for (uint8_t c = 0; c < 24; ++c) {
     if (c == gate::kAlpha152Char) continue;
@@ -62,7 +58,7 @@ Fixture MakeRetailFixture() {
     profile_char[open_idx] = c;
     ++open_idx;
   }
-  stand_in[0] = gate::kAlpha152Char;
+  stand_in[0] = stand_in_id;
 
   auto captured_sel = gate::CaptureRetailSelect(cells23, stand_in, profile_char);
   CHECK(captured_sel.has_value());
@@ -187,6 +183,26 @@ void TestRollRandomPick() {
     });
     CHECK(pick.character == 5);
     CHECK(pick.costume == (19u % retail5));
+  }
+
+  // Fixture with stand_in[0] == gate::kRandomCellId (0xFF): RANDOM cell is not open, CostumeCountFor(0xFF) stays at
+  // the safe floor of 1, and all 23 open retail characters remain uniformly selectable.
+  {
+    const Fixture f_rand = MakeRetailFixture(gate::kRandomCellId);
+    CHECK(!gate::FixedOpen(gate::kRandomCellId, f_rand.select));
+    CHECK(qp::CostumeCountFor(gate::kRandomCellId, f_rand.select, f_rand.max, &custom) == 1u);
+    std::set<uint8_t> seen_rand_chars;
+    for (uint32_t char_draw = 0; char_draw < 23; ++char_draw) {
+      uint32_t step = 0;
+      const gate::FixedPick pick = qp::RollRandomPick(f_rand.select, f_rand.max, &custom, [&]() -> uint32_t {
+        return step++ == 0 ? char_draw : 0u;
+      });
+      CHECK(pick.character != gate::kRandomCellId);
+      CHECK(pick.character != gate::kAlpha152Char);
+      CHECK(gate::FixedOpen(pick.character, f_rand.select));
+      seen_rand_chars.insert(pick.character);
+    }
+    CHECK(seen_rand_chars.size() == 23u);
   }
 
   // Degenerate fixture with no open characters returns {5, 0} without drawing.

@@ -241,6 +241,16 @@ std::optional<ResolvedPick> ResolveRemoteCostume(const LocalIndex& local, const 
   if (sender_costume >= local.facts.retail_max[character]) {
     return ResolvedPick{local.facts.retail_first_model[character], true, true};
   }
+  // Remote peer picked a vanilla retail slot that THIS PC overwrote with kCustomReplaced: bypass the locally mutated
+  // guest list table and return the unmodified image retail model directly (is_non_retail = false).
+  if (const CatalogEntry* local_entry = FindByCostume(local.catalog, character, sender_costume);
+      local_entry != nullptr && local_entry->kind == EntryKind::kCustomReplaced &&
+      sender_costume < kMaxRetailCostumes) {
+    const uint8_t retail_model = local.facts.retail_models[character][sender_costume];
+    if (retail_model != 255u) {
+      return ResolvedPick{retail_model, false, false};
+    }
+  }
   return std::nullopt;
 }
 

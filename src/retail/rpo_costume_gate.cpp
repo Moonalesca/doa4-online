@@ -484,6 +484,55 @@ MatchResolution ResolveMatchFighters(
   return out;
 }
 
+TeamBattleResolution ResolveTeamBattleRoster(
+    const TeamBattleRoster& roster, uint64_t own_xuid, const catalog::LocalIndex* local_idx,
+    const std::function<std::optional<catalog::Catalog>(uint64_t owner_xuid)>& peer_catalog_for) {
+  TeamBattleResolution out;
+  const uint32_t tc[2] = {
+      std::min<uint32_t>(roster.team_counts[0], uint32_t(kTeamBattleMaxSlots)),
+      std::min<uint32_t>(roster.team_counts[1], uint32_t(kTeamBattleMaxSlots)),
+  };
+  const bool both_rem_zero = roster.team_remaining[0] == 0u && roster.team_remaining[1] == 0u;
+  for (size_t t = 0; t < 2; ++t) {
+    if (tc[t] == 0u) {
+      out.active_index[t] = 255u;
+    } else if (both_rem_zero) {
+      out.active_index[t] = 0u;
+    } else if (roster.team_remaining[t] == 0u) {
+      out.active_index[t] = 255u;
+    } else if (roster.team_remaining[t] >= tc[t]) {
+      out.active_index[t] = 0u;
+    } else {
+      out.active_index[t] = uint8_t(tc[t] - roster.team_remaining[t]);
+    }
+  }
+
+  std::vector<catalog::ResolvedPick> active_picks;
+  active_picks.reserve(2);
+  for (size_t t = 0; t < 2; ++t) {
+    for (uint32_t i = 0; i < tc[t]; ++i) {
+      const MatchFighterSlot& s = roster.slots[t][i];
+      out.local_models[t][i] = s.owner_model;
+      if (s.character >= catalog::kCharCount || s.owner_model == 255u) continue;
+      catalog::ResolvedPick pick{s.owner_model, false, false};
+      if (own_xuid != 0 && s.owner_xuid == own_xuid) {
+        pick.is_non_retail =
+            local_idx != nullptr && catalog::FindByModel(local_idx->catalog, s.character, s.owner_model).entry != nullptr;
+      } else if (s.owner_xuid != 0 && local_idx != nullptr) {
+        const std::optional<catalog::Catalog> peer_cat =
+            peer_catalog_for ? peer_catalog_for(s.owner_xuid) : std::nullopt;
+        pick = catalog::ResolveRemoteModel(*local_idx, peer_cat ? &*peer_cat : nullptr, s.character, s.owner_model);
+        out.local_models[t][i] = pick.model;
+      }
+      if (i == uint32_t(out.active_index[t])) {
+        active_picks.push_back(pick);
+      }
+    }
+  }
+  out.needs_custom_sync = catalog::MatchNeedsCustomSync(active_picks);
+  return out;
+}
+
 uint64_t ParityDigest(std::span<const uint8_t> bytes) {
   uint64_t h = 0xcbf29ce484222325ull;
   for (const uint8_t b : bytes) h = (h ^ b) * 0x100000001b3ull;

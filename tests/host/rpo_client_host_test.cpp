@@ -1926,6 +1926,44 @@ void CatalogPushesBounded64() {
   p.client.Stop();
 }
 
+// Final review polish: oversize ClientConfig::initial_catalog (> wire::kMaxCatalog) increments encode_failures,
+// logs the refusal, clears cleanly (sends no CATALOG_SET on initial sign-in or reconnect), and still allows a valid
+// SetLocalCatalog afterwards.
+void CatalogInitialOversizeCleared() {
+  Pair p;
+  const Bytes oversize(wire::kMaxCatalog + 1, 0x5A);
+  CHECK(p.Up([&](ClientConfig* cfg) { cfg->initial_catalog = oversize; }));
+  CHECK(p.client.counters().encode_failures == 1);
+  CHECK(p.log.Has("initial catalog over limit"));
+  // Wait for a round-trip request to prove no CATALOG_SET was sent on initial sign-in.
+  const uint32_t t1 = p.client.Submit(wire::kTypeRoomSearch, SearchBody());
+  CHECK(t1 != 0);
+  uint8_t ty = 0;
+  Bytes rbody;
+  CHECK(WaitFor([&] { return p.client.Ready(t1); }, 1500));
+  CHECK(p.client.Take(t1, &ty, &rbody) == Client::Poll::kReply && ty == wire::kTypeRoomList);
+  CHECK(p.fake.count_type(wire::kTypeCatalogSet) == 0);
+  // Reconnect also sends no CATALOG_SET because initial_catalog was cleared.
+  p.fake.CloseConn();
+  CHECK(WaitFor([&] { return p.client.signins() == 2; }, 2000));
+  const uint32_t t2 = p.client.Submit(wire::kTypeRoomSearch, SearchBody());
+  CHECK(t2 != 0);
+  CHECK(WaitFor([&] { return p.client.Ready(t2); }, 1500));
+  CHECK(p.client.Take(t2, &ty, &rbody) == Client::Poll::kReply && ty == wire::kTypeRoomList);
+  CHECK(p.fake.count_type(wire::kTypeCatalogSet) == 0);
+  // Subsequent valid SetLocalCatalog works normally.
+  const Bytes valid = {0x01, 0x01, 0x02, 0x01, 0x00, 0x05, 0x05, 0x01, 0x01, 0x05};
+  p.client.SetLocalCatalog(valid);
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeCatalogSet) == 1; }, 1500));
+  {
+    const auto sets = p.fake.received_of(wire::kTypeCatalogSet);
+    auto d = sets.empty() ? std::nullopt : wire::DecodeCatalogSet(sets[0].body);
+    CHECK(d.has_value() && d->catalog == valid);
+  }
+  CHECK(p.client.counters().encode_failures == 1);
+  p.client.Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1993,6 +2031,7 @@ int main() {
   CatalogInitialAndReconnect();
   CatalogSetLocalLiveAndBounds();
   CatalogPushesBounded64();
+  CatalogInitialOversizeCleared();
   std::printf("note: run took %lld ms\n", MsSince(t0));
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

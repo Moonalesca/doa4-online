@@ -2559,3 +2559,71 @@ func TestCatalogStaleGoneAndLivePushLeaveRace(t *testing.T) {
 	}
 	members(t, c.next())
 }
+
+// Regression test: a superseded (REPLACED) connection with a pipelined CATALOG_SET
+// must NOT overwrite the newer session's p.catalog, bump p.catalogRev, or push a
+// stale MEMBER_CATALOG to room peers.
+func TestCatalogSetIgnoredOnSupersededConnection(t *testing.T) {
+	se := newServeEnv(t, nil)
+	h := se.signIn("KASUMI", 0x10, signOpt{})
+	j1 := se.signIn("HAYATE", 0x20, signOpt{})
+	h.create(sidA)
+	j1.join(sidA)
+	members(t, h.next())
+
+	// Capture j1's *conn before j2 supersedes it.
+	se.srv.mu.Lock()
+	oldConn := se.srv.players[j1.w.Number].cur
+	se.srv.mu.Unlock()
+	if oldConn == nil {
+		t.Fatalf("expected non-nil initial conn for joiner")
+	}
+
+	// j2 connects as the same player, replacing j1, re-joins sidA, and publishes catNew.
+	j2 := se.signIn("HAYATE", 0x21, signOpt{player: j1.player})
+	if f := j1.next(); f.Type != wire.TypeReplaced {
+		t.Fatalf("j1 got type %d, want REPLACED", f.Type)
+	}
+	for n := <-se.ended; n != j1.w.Number; n = <-se.ended {
+	}
+	members(t, h.next()) // j1 left on replace
+
+	catNew := []byte{1, 1, 5, 1, 1, 6, 12, 1, 1, 0xAA}
+	if st := j2.setCatalog(catNew); st != rooms.StatusDone {
+		t.Fatalf("j2 CATALOG_SET status %d", st)
+	}
+	j2.join(sidA)
+	mc := memberCatalog(t, h.next())
+	if mc.Number != j2.w.Number || !bytes.Equal(mc.Catalog, catNew) {
+		t.Fatalf("host got %+v, want catNew", mc)
+	}
+	members(t, h.next())
+
+	se.srv.mu.Lock()
+	revBefore := se.srv.players[j2.w.Number].catalogRev
+	se.srv.mu.Unlock()
+
+	// Simulate a pipelined CATALOG_SET arriving on the superseded connection oldConn.
+	catStale := []byte{1, 1, 5, 1, 1, 6, 15, 1, 1, 0xBB}
+	staleFrame := wire.Frame{
+		Type: wire.TypeCatalogSet,
+		Seq:  99,
+		Body: wire.CatalogSet{Catalog: catStale}.Marshal(),
+	}
+	if ok := se.srv.dispatch(oldConn, staleFrame); ok {
+		t.Fatalf("dispatch(oldConn, CATALOG_SET) = true, want false")
+	}
+
+	se.srv.mu.Lock()
+	gotCat := append([]byte(nil), se.srv.players[j2.w.Number].catalog...)
+	revAfter := se.srv.players[j2.w.Number].catalogRev
+	se.srv.mu.Unlock()
+
+	if !bytes.Equal(gotCat, catNew) {
+		t.Fatalf("p.catalog overwritten by superseded conn: got %x, want %x", gotCat, catNew)
+	}
+	if revAfter != revBefore {
+		t.Fatalf("p.catalogRev bumped by superseded conn: got %d, want %d", revAfter, revBefore)
+	}
+	h.sentinel("host receives no stale MEMBER_CATALOG from superseded conn")
+}

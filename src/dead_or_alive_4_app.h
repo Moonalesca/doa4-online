@@ -128,10 +128,8 @@
 #include "net/np_upnp.h"
 #include "retail/rp_hash.h"
 #include "retail/rp_switch.h"
-#include "retail/rpo_catalog.h"
-#include "retail/rpo_costume_gate.h"
-#include "retail/rpo_live.h"
 #include "retail/rpo_addr.h"
+#include "retail/rpo_catalog.h"
 #include "retail/rpo_costume_gate.h"
 #include "retail/rpo_live.h"
 #include "retail/rpo_match.h"
@@ -3203,6 +3201,12 @@ class DeadOrAlive4App : public rex::ReXApp {
   // whether extras_built_ chrtwo replacements were installed, and startup applied custom items so PublishRpoLocalCatalog
   // can rebuild and republish the local catalog both at startup and whenever an Extras box toggles outside a room.
   std::array<uint8_t, doa4::rpo::catalog::kCharCount> rpo_retail_first_model_{};
+  std::array<std::array<uint8_t, doa4::rpo::catalog::kMaxRetailCostumes>, doa4::rpo::catalog::kCharCount>
+      rpo_retail_models_ = [] {
+        std::array<std::array<uint8_t, doa4::rpo::catalog::kMaxRetailCostumes>, doa4::rpo::catalog::kCharCount> a{};
+        for (auto& row : a) row.fill(255u);
+        return a;
+      }();
   std::array<uint32_t, doa4::rpo::catalog::kCharCount> rpo_image_records_{};
   std::vector<doa4::rpo::gate::LocalAppliedItem> rpo_applied_items_;
   bool rpo_extras_installed_ = false;
@@ -3478,8 +3482,8 @@ class DeadOrAlive4App : public rex::ReXApp {
     // DOA4_DOA2U_TEST_NP or DOA4_RP=online record/replay process (no session and DOA4_NP record or replay take this
     // route too, kind_ staying kMatch; colour_costumes::LobbyCostumeRoute).
     if (doa4::colour_costumes::LobbyCostumeRoute(kind_, session, np_mode_, kDoa2uTestNp, doa4::rp::Get().mode == doa4::rp::Mode::kOnline)) {
-      // also installs the DOA2U packages (never in a match process, except a DOA4_DOA2U_TEST_NP record/replay process
-      // (test builds only))
+      // also installs the DOA2U packages (never in a match process, except a DOA4_DOA2U_TEST_NP (test builds only) or
+      // DOA4_RP=online record/replay process)
       InstallLobbyCostumes(colour, colours, game_root, guard);
       return;
     }
@@ -3835,7 +3839,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     facts.applied = std::move(applied);
     size_t replacing = 0;
     for (const doa4::costumes::Applied& a : facts.applied) replacing += a.before >= 0 ? 1 : 0;
-    REXLOG_INFO("[doa4][RPO] retail-only load facts: {} Apply record(s), {} replacing a list entry",
+    REXLOG_INFO("[doa4][RPO] room load facts: {} Apply record(s), {} replacing a list entry",
                 facts.applied.size(), replacing);
     doa4::rpo::gate::SetLoadFacts(std::move(facts));
   }
@@ -3859,6 +3863,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     for (size_t c = 0; c < cat::kCharCount; ++c) {
       facts.retail_max[c] = c < retail_max->count ? retail_max->by_character[c] : 0;
       facts.retail_first_model[c] = rpo_retail_first_model_[c];
+      facts.retail_models[c] = rpo_retail_models_[c];
       facts.image_records[c] = rpo_image_records_[c];
     }
     doa4::rpo::gate::LocalExtrasFlags flags;
@@ -4193,8 +4198,8 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
     // The DOA2U runtime's packages (DOA2U Task 6, ruling Q6.4; third-party code, see THIRD_PARTY_NOTICES.md): installed
     // once, here, on every path of a LOBBY process (a match process never comes here: an online session, a record run and
-    // a replay install none, and every DOA2U hook there runs the generated body alone; except a DOA4_DOA2U_TEST_NP
-    // record/replay process (test builds only), which comes here and installs them), before any guest code runs. The
+    // a replay install none, and every DOA2U hook there runs the generated body alone; except a DOA4_DOA2U_TEST_NP (test
+    // builds only) or DOA4_RP=online record/replay process, which comes here and installs them), before any guest code runs. The
     // list holds the packages of the listed outfits the split check kept, under Apply's own gate (library in place, rows
     // on); otherwise it is empty and the log says "[doa4][DOA2U] no packages, native rendering active". A refused package
     // refuses every outfit that holds it, through the refused map (a split refusal keeps its own reason). Captures stay
@@ -4488,11 +4493,27 @@ class DeadOrAlive4App : public rex::ReXApp {
       const uint8_t* kmax = memory->TranslateVirtual<uint8_t*>(doa4::costume_lists::kMax);
       if (kmax) max = gate::CaptureRetailMax(std::span<const uint8_t>(kmax, doa4::costumes::kCharCount));
       for (size_t c = 0; c < doa4::rpo::catalog::kCharCount; ++c) {
+        rpo_retail_models_[c].fill(255u);
         const uint32_t* list_ptr_addr =
             memory->TranslateVirtual<uint32_t*>(doa4::costumes::kListTable + 4u * uint32_t(c));
         const uint32_t list_ptr = list_ptr_addr ? rex::memory::load_and_swap<uint32_t>(list_ptr_addr) : 0;
         const uint8_t* list_bytes = list_ptr ? memory->TranslateVirtual<uint8_t*>(list_ptr) : nullptr;
         rpo_retail_first_model_[c] = list_bytes ? list_bytes[0] : 0;
+        const uint32_t* var_ptr_addr =
+            memory->TranslateVirtual<uint32_t*>(doa4::costumes::kVarTable + 4u * uint32_t(c));
+        const uint32_t var_ptr = var_ptr_addr ? rex::memory::load_and_swap<uint32_t>(var_ptr_addr) : 0;
+        const uint8_t* var_bytes = var_ptr ? memory->TranslateVirtual<uint8_t*>(var_ptr) : nullptr;
+        const uint32_t rmax = (max && c < max->count) ? max->by_character[c] : 0u;
+        if (list_bytes && var_bytes && rmax > 0u) {
+          uint32_t list_idx = 0;
+          const uint32_t limit = std::min<uint32_t>(rmax, uint32_t(doa4::rpo::catalog::kMaxRetailCostumes));
+          for (uint32_t k = 0; k < limit; ++k) {
+            rpo_retail_models_[c][k] = list_bytes[list_idx];
+            const uint32_t v = var_bytes[k];
+            if (v == 0u || list_idx + v > 255u) break;
+            list_idx += v;
+          }
+        }
       }
       constexpr uint32_t kSelectCells = 0x82F5EF30;  // the Versus select table (24 cells; the last is filled at boot)
       constexpr size_t kImageCells = gate::kGridCells - 1;
