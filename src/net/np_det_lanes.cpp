@@ -430,19 +430,21 @@ void PreFrame(uint32_t frame, uint8_t* base) {
     if (g_cs_tried[i] && (g_cs[i] == lanes::SectionState::kMade || g_cs[i] == lanes::SectionState::kAlready)) continue;
     const uint32_t a = lanes::kSections[i];
     uint8_t* p = base + a;
-    int32_t lock = 0;
-    std::memcpy(&lock, p + 0x10, sizeof lock);  // big-endian at v0.13.0 (v0.8 kept host order); DecideCs reads -1 and the sign
-    const lanes::CsDecision d = lanes::DecideCs(p[0], lock, Be32(p, 8), Be32(p, 12));
+    const int32_t lock = static_cast<int32_t>(Be32(p, 0x10));
+    // ReXGlue v0.13.0 keeps the guest-address -> KernelObject mapping host-side in ObjectTable::block_objects_
+    // instead of stashing 'REX\0' + handle at guest +8/+12. Query ObjectTable directly while keeping DecideCs's
+    // type/lock-count checks intact.
+    const bool already = title != nullptr && static_cast<bool>(title->GetObjectTable().GetByAddress(a));
+    const lanes::CsDecision d = lanes::DecideCs(p[0], lock, already ? lanes::kStashSignature : 0u, already ? 1u : 0u);
     std::string why = d.why;
     const char* after = nullptr;
     std::string after_text;
     if (d.action == lanes::CsAction::kMake) {
-      // the contended enter's own call (xeKeWaitForSingleObject): the guest address of the header, the type taken from it (-1);
-      // the pin is dropped at once, the object table keeps the object (wd:np_rb0_cseager.cpp:61-63).
+      // the contended enter's own call (KeWaitForSingleObject): resolves and pins the host object in ObjectTable.
       const bool got = title != nullptr && static_cast<bool>(title->GetObjectTable().ResolveObject(a, -1));
-      after = title == nullptr ? "no kernel state" : lanes::CsAfterMake(got, Be32(p, 8), Be32(p, 12));
+      after = title == nullptr ? "no kernel state" : (got ? nullptr : "the SDK's call returned no object");
       if (after != nullptr) {
-        after_text = std::string(after) + " (+8 and +12 now " + Hex8(Be32(p, 8)) + " " + Hex8(Be32(p, 12)) + ")";
+        after_text = after;
         why = after_text;
       }
     }
