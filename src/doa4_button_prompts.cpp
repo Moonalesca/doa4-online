@@ -243,9 +243,9 @@ int ButtonOfHue(const Rgba& c) {
   return -1;
 }
 
-// The colours of Kenney's coloured PlayStation icons (cross, circle, square, triangle), by the Xbox button in the same
+// The colours of the coloured PlayStation icons (cross, circle, square, triangle; the cross recoloured blue by the tool), by the Xbox button in the same
 // place: the Command List's dots take them.
-constexpr Rgba kPsColour[4] = {{124, 102, 232, 255}, {255, 102, 102, 255}, {255, 105, 248, 255}, {64, 226, 160, 255}};
+constexpr Rgba kPsColour[4] = {{92, 152, 236, 255}, {255, 102, 102, 255}, {255, 105, 248, 255}, {64, 226, 160, 255}};
 // The Super Famicom colours of the Switch letter in each place (B yellow, A red, Y green, X blue): the Switch icons are
 // all white, so the dots keep telling the four buttons apart this way.
 constexpr Rgba kSfcColour[4] = {{240, 200, 40, 255}, {230, 50, 50, 255}, {60, 180, 70, 255}, {70, 110, 220, 255}};

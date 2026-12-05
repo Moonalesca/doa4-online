@@ -250,8 +250,8 @@ bool Near(const Rgba& a, const Rgba& b, int tol) {
   return std::abs(a.r - b.r) <= tol && std::abs(a.g - b.g) <= tol && std::abs(a.b - b.b) <= tol;
 }
 
-// Kenney's disc colours (cross, circle, square, triangle).
-constexpr Rgba kKenney[4] = {{124, 102, 232, 255}, {255, 102, 102, 255}, {255, 105, 248, 255}, {64, 226, 160, 255}};
+// The disc colours (cross, circle, square, triangle): Kenney's, the cross made blue when packed.
+constexpr Rgba kKenney[4] = {{92, 152, 236, 255}, {255, 102, 102, 255}, {255, 105, 248, 255}, {64, 226, 160, 255}};
 
 void TestSettings() {
   CHECK(FromSetting("xbox") == Style::kXbox);
