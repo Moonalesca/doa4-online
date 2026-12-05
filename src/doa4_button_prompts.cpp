@@ -246,9 +246,6 @@ int ButtonOfHue(const Rgba& c) {
 // The colours of the coloured PlayStation icons (cross, circle, square, triangle; the cross recoloured blue by the tool), by the Xbox button in the same
 // place: the Command List's dots take them.
 constexpr Rgba kPsColour[4] = {{92, 152, 236, 255}, {255, 102, 102, 255}, {255, 105, 248, 255}, {64, 226, 160, 255}};
-// The Super Famicom colours of the Switch letter in each place (B yellow, A red, Y green, X blue): the Switch icons are
-// all white, so the dots keep telling the four buttons apart this way.
-constexpr Rgba kSfcColour[4] = {{240, 200, 40, 255}, {230, 50, 50, 255}, {60, 180, 70, 255}, {70, 110, 220, 255}};
 
 // A dot's palette entry given the hue of `to`, keeping its own lightness (and at most `to`'s saturation).
 Rgba Rehue(const Rgba& c, const Rgba& to) {
@@ -669,9 +666,8 @@ std::string RestyleCmdlst(std::vector<uint8_t>* xpr, Style style) {
     for (Rgba& e : dots[k]->palette) {
       const int button = ButtonOfHue(e);
       if (button < 0) continue;
-      // DualSense: white like its buttons (each dot's own lightness, no colour; Craig, 2026-12-05).
-      if (style == Style::kPlayStationWhite) e = Rehue(e, Rgba{255, 255, 255, 255});
-      else e = Rehue(e, style == Style::kSwitch ? kSfcColour[button] : kPsColour[button]);
+      // DualSense and Switch: white like their buttons (each dot's own lightness, no colour; Craig, 2026-12-05).
+      e = Rehue(e, style == Style::kPlayStation ? kPsColour[button] : Rgba{255, 255, 255, 255});
     }
   }
 
