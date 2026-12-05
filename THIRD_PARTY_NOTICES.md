@@ -574,7 +574,8 @@ http://creativecommons.org/publicdomain/zero/1.0/). The PlayStation and Nintendo
 Button prompts option: 20 of the pack's 128x128 "Double" PNGs, unmodified, in `assets/button_prompts/` with the pack's
 `License.txt` (version 1.1a, taken from the copy vendored in https://github.com/NodotProject/nodot,
 `addons/nodot/textures/kenney_inputs/`). `tools/make_button_prompt_icons.py` packs them into
-`src/doa4_button_prompt_icons.inc`, which the game compiles in. CC0 asks for nothing; Kenney is credited here and in the
+`src/doa4_button_prompt_icons.inc`, which the game compiles in
+(the coloured cross's purple is made DualShock 4 blue while packing; the PNGs themselves stay as Kenney made them). CC0 asks for nothing; Kenney is credited here and in the
 README because the pack asks for it as a courtesy.
 
 ## Credits
