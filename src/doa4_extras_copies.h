@@ -51,15 +51,17 @@ struct Built {
   std::vector<std::string> log;          // one line per selected costume (built or kept, with the reason), one per
                                          // table row with an unknown box, then "extras copies: <k> built of <n>
                                          // selected in <ms> ms" ("... selected (the copies could not be hashed;
-                                         // none installed) in <ms> ms" when the hash failed: then chrtwo is empty)
+                                         // none installed) in <ms> ms" when the hash failed: then Empty())
   unsigned selected = 0;  // costumes whose box was on (a table row with an unknown box is never counted): the closing
                           // line's <n>
-  unsigned built = 0;     // costumes whose copies are in chrtwo: the closing line's <k>, after the unhashed reset
+  unsigned built = 0;     // costumes whose copies are in chrtwo or chrthree (== Copies()): the closing line's <k>,
+                          // after the unhashed reset
 };
 
-// Reads entry `entry` of one archive (chrtwo.afs, or chrthree.afs for its reader) into *out: exactly the entry's TOC-size bytes. False when the archive or the entry
-// cannot be read. Build also treats a throw as false, and puts a std::exception's text in the costume's line
-// ("could not read chrtwo.afs entry N: <text>").
+// Reads entry `entry` of one archive (chrtwo.afs, or chrthree.afs for its reader) into *out: exactly the entry's
+// TOC-size bytes. False when the archive or the entry cannot be read. Build also treats a throw as false, and puts a
+// std::exception's text in the costume's line ("could not read <archive> entry N: <text>", <archive> being the
+// costume's: chrtwo.afs or chrthree.afs).
 using ReadEntry = std::function<bool(uint32_t entry, std::vector<uint8_t>* out)>;
 
 // The SHA-1 of the installed replacements (a test seam): 40 lower-case hex chars, or anything else for "could not hash".
