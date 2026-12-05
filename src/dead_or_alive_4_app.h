@@ -2026,6 +2026,19 @@ class DeadOrAlive4App : public rex::ReXApp {
   // exception, a record run standing in for an offline game because only it can take scripted pad input. Its two writes,
   // the clamp and the raise, run alike in vanilla mode and with it off (vanilla mode leaves the tweaks to their boxes).
   void SyncCostumeCounts() {
+    doa4::unlocks::SetEarnedExtras(rex::cvar::Query<bool>("doa4_earned_extra_costumes"));
+    {  // the tweak costumes on now, per charId (TatamiOpen leaves them out while costumes are earned)
+      std::array<uint8_t, doa4::unlocks::kCharIdCount> tweak_costumes{};
+      for (const doa4::tweaks::Tweak& tweak : doa4::tweaks::AllTweaks()) {
+        if (tweak.additions.empty() || !rex::cvar::Query<bool>(tweak.cvar)) continue;
+        for (const doa4::tweaks::CostumeAddition& addition : tweak.additions) {
+          if (addition.character < tweak_costumes.size()) {
+            tweak_costumes[addition.character] = uint8_t(tweak_costumes[addition.character] + addition.models.size());
+          }
+        }
+      }
+      doa4::unlocks::SetTweakCostumes(tweak_costumes);
+    }
     if (!guest_ready_) return;
     static const bool offline_stand_in = doa4::np::TestSwitch("DOA4_EXTRAS_REQUEST") != nullptr;
     if (doa4::np::Active() && !offline_stand_in) return;
@@ -2036,6 +2049,9 @@ class DeadOrAlive4App : public rex::ReXApp {
       REXLOG_INFO("[doa4][EXTRAS] {} costume count(s) above the maximum lowered", n);
     }
     if (!doa4::unlocks::FindProfile(guest_)) return;
+    // Earn extra costumes: the tweak costumes are earned like the game's own (Story clears and awards), so no count is
+    // raised and a locked character (Helena) stays locked (doa4_unlocks.h SetEarnedExtras).
+    if (doa4::unlocks::EarnedExtras()) return;
     for (const doa4::tweaks::Tweak& tweak : doa4::tweaks::AllTweaks()) {
       if (tweak.additions.empty() || !rex::cvar::Query<bool>(tweak.cvar)) continue;
       for (const doa4::tweaks::CostumeAddition& addition : tweak.additions) {

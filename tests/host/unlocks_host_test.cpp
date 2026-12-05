@@ -1003,6 +1003,52 @@ static void TestSaveBesideLibraryCostumes() {
   SetSuitCostumes({});
 }
 
+// "Earn extra costumes" (SetEarnedExtras): the suits and the box's costumes are earned like her own. Offline the complete
+// rule is the table's (a Story clear or award adds the next one), Unlock all writes the table's maximum, IsUnlocked asks
+// for it, and Tatami keeps the game's own maximum. Off again: the earlier rules.
+static void TestEarnedExtras() {
+  FakeGuest g;
+  Setup(g, g_fresh);
+  Import(g, false);
+  const auto count = [&](int index, int v) { g.bytes[kP + kCostumeCount + uint32_t(index)] = uint8_t(v); };
+  const int own = BaseMax(KasumiIndex()), table = own + kSuitsPerGirl;
+  SetEarnedExtras(true);
+  count(KasumiIndex(), own);
+  CHECK(!CostumesComplete(g.guest, kP, kCharA, true));  // her own all earned: the suits are next
+  count(KasumiIndex(), table - 1);
+  CHECK(!CostumesComplete(g.guest, kP, kCharA, true));
+  count(KasumiIndex(), table);
+  CHECK(CostumesComplete(g.guest, kP, kCharA, true));
+  count(KasumiIndex(), kStartingCostumes);
+  const UnlockResult r = ApplyUnlock(g.guest, kP, Unlock::kCostumes);
+  CHECK(At(g, kCostumeCount, KasumiIndex()) == table);
+  CHECK(r.costumes > 0);
+  CHECK(IsUnlocked(g.guest, kP, Unlock::kCostumes));
+  count(KasumiIndex(), own);
+  CHECK(!IsUnlocked(g.guest, kP, Unlock::kCostumes));
+  SetEarnedExtras(false);
+  CHECK(IsUnlocked(g.guest, kP, Unlock::kCostumes));
+  CHECK(CostumesComplete(g.guest, kP, kCharA, true));
+  SetSuitCostumes({});
+
+  // Tatami: a full save with girl B's box on (her maximum + the box's costumes, not earned) and suits imported keeps the
+  // stage only when the box's costumes are known to TatamiOpen (SetTweakCostumes), and only while costumes are earned.
+  FakeGuest t;
+  Setup(t, g_full);
+  Import(t, true);
+  SetEarnedExtras(true);
+  CHECK(!TatamiOpen(t.guest, kP));  // the box's costumes not earned, not left out yet
+  std::array<uint8_t, kCharIdCount> box{};
+  box[kCharB] = kBoxCostumes;
+  SetTweakCostumes(box);
+  CHECK(TatamiOpen(t.guest, kP));
+  t.bytes[kP + kCostumeCount + KokoroIndex()] = uint8_t(BaseMax(KokoroIndex()) - 1);  // a retail costume missing
+  CHECK(!TatamiOpen(t.guest, kP));
+  SetEarnedExtras(false);
+  SetTweakCostumes({});
+  SetSuitCostumes({});
+}
+
 static void RunAll() {
   TestClampCostumeCounts();
   TestFindLoadedRecord();
@@ -1029,6 +1075,7 @@ static void RunAll() {
   TestCostumesComplete();
   TestThresholdIndex();
   TestSaveBesideLibraryCostumes();
+  TestEarnedExtras();
 }
 
 int main() {
