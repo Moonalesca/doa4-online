@@ -1003,6 +1003,35 @@ static void TestSaveBesideLibraryCostumes() {
   SetSuitCostumes({});
 }
 
+// "Earn extra costumes" (SetEarnedExtras): the suits and the box's costumes are earned like her own. Offline the complete
+// rule is the table's (a Story clear or award adds the next one), Unlock all writes the table's maximum, IsUnlocked asks
+// for it, and Tatami keeps the game's own maximum. Off again: the earlier rules.
+static void TestEarnedExtras() {
+  FakeGuest g;
+  Setup(g, g_fresh);
+  Import(g, false);
+  const auto count = [&](int index, int v) { g.bytes[kP + kCostumeCount + uint32_t(index)] = uint8_t(v); };
+  const int own = BaseMax(KasumiIndex()), table = own + kSuitsPerGirl;
+  SetEarnedExtras(true);
+  count(KasumiIndex(), own);
+  CHECK(!CostumesComplete(g.guest, kP, kCharA, true));  // her own all earned: the suits are next
+  count(KasumiIndex(), table - 1);
+  CHECK(!CostumesComplete(g.guest, kP, kCharA, true));
+  count(KasumiIndex(), table);
+  CHECK(CostumesComplete(g.guest, kP, kCharA, true));
+  count(KasumiIndex(), kStartingCostumes);
+  const UnlockResult r = ApplyUnlock(g.guest, kP, Unlock::kCostumes);
+  CHECK(At(g, kCostumeCount, KasumiIndex()) == table);
+  CHECK(r.costumes > 0);
+  CHECK(IsUnlocked(g.guest, kP, Unlock::kCostumes));
+  count(KasumiIndex(), own);
+  CHECK(!IsUnlocked(g.guest, kP, Unlock::kCostumes));
+  SetEarnedExtras(false);
+  CHECK(IsUnlocked(g.guest, kP, Unlock::kCostumes));
+  CHECK(CostumesComplete(g.guest, kP, kCharA, true));
+  SetSuitCostumes({});
+}
+
 static void RunAll() {
   TestClampCostumeCounts();
   TestFindLoadedRecord();
@@ -1029,6 +1058,7 @@ static void RunAll() {
   TestCostumesComplete();
   TestThresholdIndex();
   TestSaveBesideLibraryCostumes();
+  TestEarnedExtras();
 }
 
 int main() {

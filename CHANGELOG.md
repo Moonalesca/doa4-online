@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Earn extra and imported costumes:** A new box in the Esc menu's Extras tab (Extra costumes). When it's on, the DOAX2 swimsuits, the DOA2U outfits and the extra Helena, Kokoro and Christie costumes unlock one at a time, in list order, by clearing Story Mode and Time Attack with that character, as the game's own costumes do. Turning on an extra costume then no longer unlocks all of that character's costumes or Helena herself. Online matches are unchanged.
+
 ## 0.4.0 (2026-12-05)
 
 ### New
