@@ -905,6 +905,35 @@ static void LocalCatalogBuilder() {
     const std::optional<cat::Catalog> dec = cat::Decode(enc);
     CHECK(dec.has_value() && *dec == c);
   }
+
+  // Leon (charId 8) DOA2U outfits propagate default_row (leo00->0, leo03->1, leo04->2, leo06->3),
+  // out-of-range default_row >= rows clamps safely to 0, and non-outfit/replaced items keep 0.
+  {
+    const std::vector<gate::LocalAppliedItem> leon_applied = {
+        {8, 10, 20, false, 1, 4, FakeHash(20), 0},  // leo00 -> none (0)
+        {8, 11, 24, false, 1, 4, FakeHash(21), 1},  // leo03 -> g1 (1)
+        {8, 12, 28, false, 1, 4, FakeHash(22), 2},  // leo04 -> g2 (2)
+        {8, 13, 32, false, 1, 4, FakeHash(23), 3},  // leo06 -> g3 (3)
+        {8, 14, 36, false, 1, 4, FakeHash(24), 4},  // invalid default_row == rows -> clamped to 0
+    };
+    const cat::Catalog c = gate::BuildLocalCatalog(m, {false, false, false}, leon_applied);
+    CHECK(c.entries.size() == 5);
+    const uint8_t l0 = m.by_character[8];
+    const auto* e0 = cat::FindByCostume(c, 8, uint8_t(l0 + 0));
+    const auto* e1 = cat::FindByCostume(c, 8, uint8_t(l0 + 1));
+    const auto* e2 = cat::FindByCostume(c, 8, uint8_t(l0 + 2));
+    const auto* e3 = cat::FindByCostume(c, 8, uint8_t(l0 + 3));
+    const auto* e4 = cat::FindByCostume(c, 8, uint8_t(l0 + 4));
+    CHECK(e0 != nullptr && e0->default_row == 0);
+    CHECK(e1 != nullptr && e1->default_row == 1);
+    CHECK(e2 != nullptr && e2->default_row == 2);
+    CHECK(e3 != nullptr && e3->default_row == 3);
+    CHECK(e4 != nullptr && e4->default_row == 0);
+    const std::vector<uint8_t> enc = cat::Encode(c);
+    CHECK(!enc.empty());
+    const std::optional<cat::Catalog> dec = cat::Decode(enc);
+    CHECK(dec.has_value() && *dec == c);
+  }
 }
 
 // ---- Fix Round 1: RemoteCommitVariant, OwnerCanonicalModelForCostume, ResolveMatchFighters, RoomRandomPick ----
