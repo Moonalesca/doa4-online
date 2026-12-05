@@ -1015,6 +1015,7 @@ static void TestEarnedExtras() {
   SetEarnedExtras(true);
   count(KasumiIndex(), own);
   CHECK(!CostumesComplete(g.guest, kP, kCharA, true));  // her own all earned: the suits are next
+  CHECK(!CostumesComplete(g.guest, kP, kCharA, false));  // online: the table's maximum, as the game
   count(KasumiIndex(), table - 1);
   CHECK(!CostumesComplete(g.guest, kP, kCharA, true));
   count(KasumiIndex(), table);
@@ -1029,6 +1030,24 @@ static void TestEarnedExtras() {
   SetEarnedExtras(false);
   CHECK(IsUnlocked(g.guest, kP, Unlock::kCostumes));
   CHECK(CostumesComplete(g.guest, kP, kCharA, true));
+
+  // Colour costumes (SetColourCostumes, a subset of the appended ones) stay offered without the save's count while
+  // costumes are earned: left out of the complete rule and of Unlock all's maximum.
+  std::array<uint8_t, kCharIdCount> colours{};
+  colours[kCharA] = 1;
+  SetColourCostumes(colours);
+  SetEarnedExtras(true);
+  count(KasumiIndex(), table - 1);
+  CHECK(CostumesComplete(g.guest, kP, kCharA, true));
+  CHECK(!CostumesComplete(g.guest, kP, kCharA, false));  // online unchanged
+  count(KasumiIndex(), table - 2);
+  CHECK(!CostumesComplete(g.guest, kP, kCharA, true));
+  count(KasumiIndex(), kStartingCostumes);
+  ApplyUnlock(g.guest, kP, Unlock::kCostumes);
+  CHECK(At(g, kCostumeCount, KasumiIndex()) == table - 1);
+  CHECK(IsUnlocked(g.guest, kP, Unlock::kCostumes));
+  SetEarnedExtras(false);
+  SetColourCostumes({});
   SetSuitCostumes({});
 
   // Tatami: a full save with girl B's box on (her maximum + the box's costumes, not earned) and suits imported keeps the
