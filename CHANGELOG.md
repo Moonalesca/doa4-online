@@ -10,6 +10,10 @@
   Applies after a restart. Online matches always run at 16:9. Port of the Xenia "Ultrawide (All-in-One)" patches.
 - **Skippable story endings:** Esc menu > Game > Start-up > **Story endings can be skipped the first time**. Port of the
   Xenia "Skippable Story Endings on First Playthrough" patch.
+- **PlayStation and Nintendo Switch button prompts.** Esc menu > **Controls** > **Button prompts** swaps the game's Xbox
+  buttons (in menus, tutorials and the Command List) for PlayStation buttons in DualShock 4 colours, PlayStation buttons
+  in DualSense white, or Nintendo Switch buttons (by position: the bottom button shows B, the right one A). Applies after
+  a restart. The Button Config screen's controller picture stays the Xbox pad. Icons: Kenney's "Input Prompts" (CC0).
 
 ## 0.4.0 (2026-12-05)
 
