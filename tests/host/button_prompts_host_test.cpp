@@ -155,6 +155,9 @@ Expected ExpectedIcons(Style style) {
                "playstation_button_triangle"},
               {"playstation_trigger_l1_alternative", "playstation_trigger_r1_alternative",
                "playstation_trigger_l2_alternative", "playstation_trigger_r2_alternative"}};
+    case Style::kSteam:  // Steam Controller: the Xbox letters in the Xbox places
+      return {{"steamdeck_button_a", "steamdeck_button_b", "steamdeck_button_x", "steamdeck_button_y"},
+              {"steamdeck_button_l1", "steamdeck_button_r1", "steamdeck_button_l2", "steamdeck_button_r2"}};
     default:  // Switch: the button in the same place on a Switch pad
       return {{"switch_button_b", "switch_button_a", "switch_button_y", "switch_button_x"},
               {"switch_button_l", "switch_button_r", "switch_button_zl", "switch_button_zr"}};
@@ -311,6 +314,7 @@ void TestSettings() {
   CHECK(FromSetting("playstation") == Style::kPlayStation);
   CHECK(FromSetting("playstation_white") == Style::kPlayStationWhite);
   CHECK(FromSetting("switch") == Style::kSwitch);
+  CHECK(FromSetting("steam") == Style::kSteam);
   CHECK(FromSetting("") == Style::kXbox);
   CHECK(FromSetting("PlayStation") == Style::kXbox);
   for (const Choice& c : kChoices) CHECK(&ChoiceOf(c.style) == &c);
@@ -327,7 +331,7 @@ void TestBase() {
     CHECK(RestyleBase(&f, Style::kXbox).empty());
     CHECK(f == orig.file);
   }
-  for (const Style style : {Style::kPlayStation, Style::kPlayStationWhite, Style::kSwitch}) {
+  for (const Style style : {Style::kPlayStation, Style::kPlayStationWhite, Style::kSwitch, Style::kSteam}) {
     std::vector<uint8_t> f = orig.file;
     const std::string why = RestyleBase(&f, style);
     CHECK(why.empty());
@@ -393,10 +397,11 @@ void TestBase() {
       CHECK(NearestIcon(want.plates, read13(orig.file), read13(f), 80, 51) == k);
     }
   }
-  // The PlayStation styles differ only in colour; Switch differs from both.
-  std::vector<uint8_t> ps = orig.file, white = orig.file, sw = orig.file;
+  // The PlayStation styles differ only in colour; Switch and Steam differ from both and from each other.
+  std::vector<uint8_t> ps = orig.file, white = orig.file, sw = orig.file, steam = orig.file;
   RestyleBase(&ps, Style::kPlayStation), RestyleBase(&white, Style::kPlayStationWhite), RestyleBase(&sw, Style::kSwitch);
-  CHECK(ps != white && ps != sw && white != sw);
+  RestyleBase(&steam, Style::kSteam);
+  CHECK(ps != white && ps != sw && white != sw && steam != ps && steam != white && steam != sw);
 
   // A texture not as measured: the file stays as it was, and the reason names it.
   {
@@ -432,7 +437,7 @@ void TestCmdlst() {
     CHECK(RestyleCmdlst(&f, Style::kXbox).empty());
     CHECK(f == orig.file);
   }
-  for (const Style style : {Style::kPlayStation, Style::kPlayStationWhite, Style::kSwitch}) {
+  for (const Style style : {Style::kPlayStation, Style::kPlayStationWhite, Style::kSwitch, Style::kSteam}) {
     std::vector<uint8_t> f = orig.file;
     const std::string why = RestyleCmdlst(&f, style);
     CHECK(why.empty());
@@ -531,7 +536,7 @@ void TestOverlay() {
     CHECK(BuildOverlayFrom(spr, Style::kXbox, &notes, &error) == nullptr);
     CHECK(error.empty());
   }
-  for (const Style style : {Style::kPlayStation, Style::kPlayStationWhite, Style::kSwitch}) {
+  for (const Style style : {Style::kPlayStation, Style::kPlayStationWhite, Style::kSwitch, Style::kSteam}) {
     std::vector<std::string> notes;
     std::string error;
     const auto over = BuildOverlayFrom(spr, style, &notes, &error);
@@ -593,7 +598,7 @@ void TestReal() {
     std::printf("real files: SKIPPED (DOA4_BUTTON_PROMPTS_REAL unset)\n");
     return;
   }
-  for (const Style style : {Style::kPlayStation, Style::kPlayStationWhite, Style::kSwitch}) {
+  for (const Style style : {Style::kPlayStation, Style::kPlayStationWhite, Style::kSwitch, Style::kSteam}) {
     std::vector<std::string> notes;
     std::string error;
     const auto over = BuildOverlay(std::filesystem::path(dir), nullptr, style, &notes, &error);
