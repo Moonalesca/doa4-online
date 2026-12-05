@@ -668,7 +668,10 @@ std::string RestyleCmdlst(std::vector<uint8_t>* xpr, Style style) {
     if (!dots[k]) return why;
     for (Rgba& e : dots[k]->palette) {
       const int button = ButtonOfHue(e);
-      if (button >= 0) e = Rehue(e, style == Style::kSwitch ? kSfcColour[button] : kPsColour[button]);
+      if (button < 0) continue;
+      // DualSense: white like its buttons (each dot's own lightness, no colour; Craig, 2026-12-05).
+      if (style == Style::kPlayStationWhite) e = Rehue(e, Rgba{255, 255, 255, 255});
+      else e = Rehue(e, style == Style::kSwitch ? kSfcColour[button] : kPsColour[button]);
     }
   }
 
