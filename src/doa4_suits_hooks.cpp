@@ -813,7 +813,9 @@ REX_HOOK_RAW(sub_82537350) {
     return;
   }
   static const bool trace = std::getenv("DOA4_SUITS_TATAMI_TRACE") != nullptr;
-  if (!g_suit_counts_on.load(std::memory_order_acquire) || !CountCopyOffline()) {  // a session keeps the game's rule
+  // Earn extra costumes: ours even without suits, so the tweak costumes (no longer raised) do not lock Tatami.
+  if ((!g_suit_counts_on.load(std::memory_order_acquire) && !doa4::unlocks::EarnedExtras()) ||
+      !CountCopyOffline()) {  // a session keeps the game's rule
     __imp__sub_82537350(ctx, base);
     return;
   }

@@ -1030,6 +1030,23 @@ static void TestEarnedExtras() {
   CHECK(IsUnlocked(g.guest, kP, Unlock::kCostumes));
   CHECK(CostumesComplete(g.guest, kP, kCharA, true));
   SetSuitCostumes({});
+
+  // Tatami: a full save with girl B's box on (her maximum + the box's costumes, not earned) and suits imported keeps the
+  // stage only when the box's costumes are known to TatamiOpen (SetTweakCostumes), and only while costumes are earned.
+  FakeGuest t;
+  Setup(t, g_full);
+  Import(t, true);
+  SetEarnedExtras(true);
+  CHECK(!TatamiOpen(t.guest, kP));  // the box's costumes not earned, not left out yet
+  std::array<uint8_t, kCharIdCount> box{};
+  box[kCharB] = kBoxCostumes;
+  SetTweakCostumes(box);
+  CHECK(TatamiOpen(t.guest, kP));
+  t.bytes[kP + kCostumeCount + KokoroIndex()] = uint8_t(BaseMax(KokoroIndex()) - 1);  // a retail costume missing
+  CHECK(!TatamiOpen(t.guest, kP));
+  SetEarnedExtras(false);
+  SetTweakCostumes({});
+  SetSuitCostumes({});
 }
 
 static void RunAll() {

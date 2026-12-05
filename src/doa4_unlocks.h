@@ -86,10 +86,14 @@ void SetSuitCostumes(const std::array<uint8_t, kCharIdCount>& by_char);
 // per Story clear or Time Attack award, in list order. On: CostumesComplete compares with the table's whole maximum (the
 // game's own rule), the select screen's count copy is not raised (doa4_suits_hooks.cpp), the tweaks no longer raise counts
 // or unlock Helena (RaiseCostumes is not called: the app's SyncCostumeCounts), and ApplyUnlock / IsUnlocked count the
-// imported costumes in (CostumeMax::kOwn reads as kTable). TatamiOpen keeps the game's own maximum either way. Offline
-// only: a session's hooks run the game's rule on its own save copy. Set from the cvar on the UI tick and by the menu.
+// imported costumes in (CostumeMax::kOwn reads as kTable). TatamiOpen leaves out the imports and, with it on, the tweak
+// costumes too (SetTweakCostumes), so the stage needs only the retail costumes, as before; with it on the app's Tatami
+// hook answers by TatamiOpen even without imports. Offline only: a session's hooks run the game's rule on its own save
+// copy. Set from the cvar on the UI tick and by the menu.
 void SetEarnedExtras(bool on);
 bool EarnedExtras();
+// How many costumes the extra-costume tweaks switched on now add to each character (by charId). Set on the UI tick.
+void SetTweakCostumes(const std::array<uint8_t, kCharIdCount>& by_char);
 
 // The Tatami stage's rule (the game's sub_82537350): every costume but Alpha-152's at the game's own maximum, every
 // Story character cleared, every voice but Ein's. Needs a loaded profile.
