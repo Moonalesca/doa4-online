@@ -1,0 +1,48 @@
+name: Discord release announcement
+# Posts each published release to the Discord channel whose webhook URL is the repository secret DISCORD_WEBHOOK_URL
+# (Discord: channel settings > Integrations > Webhooks > New Webhook > Copy Webhook URL). No secret: nothing is posted.
+# netplay-release.yml creates the release as a DRAFT and it is published by hand (gh release edit --draft=false or the
+# web page); that publish is the 'published' event here, so players are told only once the release can be downloaded.
+# A release published with the workflow's own GITHUB_TOKEN would not start this workflow (GitHub's rule), so the
+# publish must stay a person's (gh or the web page).
+on:
+  release:
+    types: [published]   # also fires for pre-releases and for a draft being published; 'prereleased' would post twice
+permissions:
+  contents: read
+jobs:
+  announce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Post to Discord
+        shell: pwsh
+        env:
+          # the release text goes through env, never into the script, so nothing in it runs as code
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TAG: ${{ github.event.release.tag_name }}
+          TITLE: ${{ github.event.release.name }}
+          URL: ${{ github.event.release.html_url }}
+          BODY: ${{ github.event.release.body }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          if (-not $env:DISCORD_WEBHOOK_URL) { Write-Host 'DISCORD_WEBHOOK_URL is not set: nothing posted'; exit 0 }
+          $title = if ($env:TITLE) { $env:TITLE } else { $env:TAG }
+          $body = "$env:BODY".Trim()
+          # an embed description holds at most 4096 characters; the full notes are one click away
+          if ($body.Length -gt 3900) { $body = $body.Substring(0, 3900) + "`n`n... (full notes on the release page)" }
+          $kind = if ($env:PRERELEASE -eq 'true') { 'test build' } else { 'release' }
+          $payload = @{
+            username         = 'DOA4 Online'
+            content          = "New $kind **$env:TAG** is out! Download the zip from the release page, or use Check for Updates in the game's Online tab."
+            allowed_mentions = @{ parse = @() }   # an @everyone or @role in the notes pings no one
+            embeds           = @(@{
+              title       = $title
+              url         = $env:URL
+              description = $body
+              color       = if ($env:PRERELEASE -eq 'true') { 0xF1C40F } else { 0x2ECC71 }
+            })
+          } | ConvertTo-Json -Depth 5
+          Invoke-RestMethod -Method Post -Uri $env:DISCORD_WEBHOOK_URL -ContentType 'application/json; charset=utf-8' `
+            -Body ([Text.Encoding]::UTF8.GetBytes($payload)) | Out-Null
+          Write-Host "posted $env:TAG to Discord"
