@@ -171,6 +171,8 @@ set(DEADORALIVE4_SOURCES
     src/retail/rpo_delay_hooks.cpp
     src/retail/rpo_match.cpp
     src/retail/rpo_match_hooks.cpp
+    src/retail/rpo_ready.cpp
+    src/retail/rpo_ready_hooks.cpp
     src/retail/rpo_net.cpp
     src/retail/rpo_carrier.cpp
     src/retail/rpo_ping.cpp

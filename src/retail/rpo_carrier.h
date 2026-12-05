@@ -168,6 +168,9 @@ struct CarrierConfig {
   // K, the repeats packed with each input (see "Sending"): called once per SendFromGame before any carrier lock is
   // taken, clamped to 0..4; empty = 4.
   std::function<int()> repeats;
+  // Post-match ready-up peer signal (0xFFB2, rpo_ready.h): called on the carrier I/O thread when a chan 0
+  // datagram starts with 0xFFB2 (never enters DOA4's inbound ring). Must not call back into Carrier.
+  std::function<void(uint32_t from, std::span<const uint8_t> payload)> on_ready;
 };
 
 struct CarrierCounters {

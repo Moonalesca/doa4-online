@@ -677,4 +677,10 @@ uint32_t BoardNow();
 // the log exists (Install runs before AtPostSetup) is written by the next step 9. ResetForTest turns it off.
 void SetBoardTest(std::string_view value);
 
+// Post-match ready-up peer signaling (0xFFB2 on chan 0; rpo_ready.h): SendReadyPacket routes a
+// datagram to the room member identified by `to_xuid`; SetReadyPacketSink receives incoming 0xFFB2
+// payloads from the carrier I/O thread.
+bool SendReadyPacket(uint64_t to_xuid, std::span<const uint8_t> bytes);
+void SetReadyPacketSink(std::function<void(uint32_t from, std::span<const uint8_t> payload)> sink);
+
 }  // namespace doa4::rpo::live

@@ -159,6 +159,8 @@ Process& P() {
 // Match-wait Task 5 (D6): K, the repeats packed with each input, as SetMatchRepeats last stored it (the cvar
 // rpo_match_repeats, passed by rpo_match_hooks.cpp every frame); 4 until then (the carrier's own default)
 std::atomic<int> g_match_repeats{4};
+std::mutex g_ready_sink_mu;
+std::function<void(uint32_t, std::span<const uint8_t>)> g_ready_sink;
 
 // Match-wait Task 7 (rpo_live.h): the netmatch block SetMatchBlock gave, the refused total, and whether Recv has judged
 // a datagram against the block yet
@@ -480,6 +482,14 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
       c.sim_seed = sw.rpo_sim_seed;
       g_sim_drop_end_acks.store(sw.rpo_sim_drop_end_acks, std::memory_order_relaxed);  // Task 8b, as the two above
       c.repeats = [] { return g_match_repeats.load(std::memory_order_relaxed); };
+      c.on_ready = [](uint32_t from, std::span<const uint8_t> payload) {
+        std::function<void(uint32_t, std::span<const uint8_t>)> sink;
+        {
+          std::lock_guard<std::mutex> l(g_ready_sink_mu);
+          sink = g_ready_sink;
+        }
+        if (sink) sink(from, payload);
+      };
       if (!p.carrier) p.carrier = new Carrier;
       p.carrier->Start(c, log);
     }
@@ -626,6 +636,10 @@ void ResetForTest() {
   g_nonmember_inputs.store(0);
   g_match_guard_on.store(false);
   g_sim_drop_end_acks.store(false);  // Task 8b
+  {
+    std::lock_guard<std::mutex> l(g_ready_sink_mu);
+    g_ready_sink = {};
+  }
   {
     std::lock_guard<std::mutex> l(g_end_ack_mu);
     g_end_ack_dropper = {};
@@ -1792,6 +1806,18 @@ int ResendEnd(uint64_t match_id) {
 void ClearEnd() {
   std::lock_guard<std::mutex> l(g_end_ack_mu);
   g_end_keep.Clear();
+}
+
+bool SendReadyPacket(uint64_t to_xuid, std::span<const uint8_t> bytes) {
+  const std::optional<uint32_t> n = NumberOfXuid(to_xuid);
+  if (!n) return false;
+  Carrier* k = TheCarrier();
+  return k != nullptr && k->SendFromGame(*n, bytes);
+}
+
+void SetReadyPacketSink(std::function<void(uint32_t from, std::span<const uint8_t> payload)> sink) {
+  std::lock_guard<std::mutex> l(g_ready_sink_mu);
+  g_ready_sink = std::move(sink);
 }
 
 // ======== Stats through the server (Task 16a; rpo_live.h) ========

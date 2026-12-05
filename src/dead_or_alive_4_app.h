@@ -134,6 +134,7 @@
 #include "retail/rpo_costume_gate.h"
 #include "retail/rpo_live.h"
 #include "retail/rpo_match.h"
+#include "retail/rpo_ready.h"
 
 REXCVAR_DECLARE(bool, log_noisy);
 REXCVAR_DECLARE(bool, doa4_show_fps);
@@ -1786,6 +1787,10 @@ class DeadOrAlive4App : public rex::ReXApp {
                                           rex::graphics::unlocked::ActiveRate() != 60);
     }
     if (update_notice_shown_) c.notice = doa4::update_notice::DisplayText(update_notice_tag_);
+    const auto ready_hud = doa4::rpo::ready::PublishedHud(ReadyNowMs());
+    c.ready_mode = static_cast<uint8_t>(ready_hud.mode);
+    c.ready_peer = ready_hud.peer_name;
+    c.ready_secs = ready_hud.secs_left;
     return c;
   }
 
@@ -1800,6 +1805,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     const bool want = match_box_.overlay || REXCVAR_GET(doa4_show_fps) ||
                       update_notice_shown_ ||  // Task 15: the start-up update notice on the title
                       (net_overlay_ && net_overlay_->TimedUp()) ||  // real online Task 12: a timed text is up
+                      ready_hud_active_ ||
                       !banner.empty();
     if (banner != net_logged_banner_) {
       net_logged_banner_ = banner;
@@ -1897,7 +1903,10 @@ class DeadOrAlive4App : public rex::ReXApp {
     PollOnlineNotice();  // real online Task 12: an offline start's text after the game's sign-in screen
     if (photo_notice_) photo_notice_->CheckExpiry();
     // match-box Task 2 (MB-T2d): before PaintOverlayDuringHold, so the hold watch sees the new content on this tick
-    if (RefreshMatchBox()) UpdateNetOverlay();
+    const bool ready_now = doa4::rpo::ready::PublishedHud(ReadyNowMs()).mode != doa4::rpo::ready::HudMode::kNone;
+    const bool ready_changed = ready_now != ready_hud_active_;
+    ready_hud_active_ = ready_now;
+    if (RefreshMatchBox() || ready_changed) UpdateNetOverlay();
     if (REXCVAR_GET(doa4_show_fps)) {
       const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
       fps_meter_.Sample(GpuSwaps(), now);
@@ -3155,6 +3164,12 @@ class DeadOrAlive4App : public rex::ReXApp {
   // The match box (match-box plan Task 2): what RefreshMatchBox decided last and its log state. UI thread only.
   doa4::online_view::MatchBox match_box_;
   doa4::online_view::MatchBoxLog match_box_log_;
+  bool ready_hud_active_ = false;
+  static uint64_t ReadyNowMs() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  }
   uint32_t net_build_hashes_ = 0;                  // how many times the build id was hashed (UI thread)
   std::thread menu_tick_;                          // DOA4_MENU_OPEN=1 only: polls the menu's net state
   std::atomic<bool> menu_tick_stop_{false};
