@@ -22,7 +22,7 @@
 // - Nintendo Switch: the button in the same place on a Switch pad (A shows B, B shows A, X shows Y, Y shows X); L, R,
 //   ZL, ZR for the plates.
 // The Command List's letters over the balls are cleared (its chevrons stay) and its dots are recoloured to match (the
-// PlayStation icon colours, or the Super Famicom colours of the Switch letters). The controller pictures of the Button
+// DualShock 4 icon colours, white for DualSense, or the Super Famicom colours of the Switch letters). The controller pictures of the Button
 // Config screen (spOptkey.xpr) stay the Xbox pad.
 //
 // Only pictures change: no sprite record, no table in .data, nothing the netplay check hashes (the textures sit in the
