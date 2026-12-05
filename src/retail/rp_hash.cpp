@@ -128,13 +128,20 @@ bool Writer::WriteH(uint32_t frame, const Regions& r, const std::string& keys, s
 namespace {
 // The three regions' bytes and hashes, as memory holds them now.
 template <typename R>
-void ReadRegions(Memory& m, R* r) {
+void ReadRegions(Memory& m, R* r, bool mask_model = false) {
   m.Read(kSide0, r->side0, kSideLength);
   m.Read(kSide1, r->side1, kSideLength);
   std::vector<uint8_t> gen(kGeneratorLength);
   m.Read(kGenerator, gen.data(), kGeneratorLength);
-  r->hash[0] = RegionHash(r->side0, kSideLength);
-  r->hash[1] = RegionHash(r->side1, kSideLength);
+  uint8_t s0[kSideLength], s1[kSideLength];
+  std::memcpy(s0, r->side0, kSideLength);
+  std::memcpy(s1, r->side1, kSideLength);
+  if (mask_model) {
+    s0[kModelOffset] = 0;
+    s1[kModelOffset] = 0;
+  }
+  r->hash[0] = RegionHash(s0, kSideLength);
+  r->hash[1] = RegionHash(s1, kSideLength);
   r->hash[2] = RegionHash(gen.data(), gen.size());
   r->total = TotalHash(r->hash);
 }
@@ -145,7 +152,7 @@ std::string GateKeys(Memory& m) {
 }  // namespace
 
 void Writer::OnReseed(uint32_t state, uint32_t seed, uint32_t return_address, Memory& memory, uint32_t session_frame,
-                      uint32_t thread) {
+                      uint32_t thread, bool mask_model) {
   if (state != kGenerator || !config_.retail || config_.session) return;
   if (return_address != kFightSite) {
     // The between record's seed line: every other site's seeding of the gameplay generator, at the call (before the
@@ -166,7 +173,7 @@ void Writer::OnReseed(uint32_t state, uint32_t seed, uint32_t return_address, Me
     ++fight_steps_;  // the between record's steps= (every fight-site seeding, written or not)
     // Before the original function: the generator as frame N-1's draws left it (R110 (2)).
     Regions r;
-    ReadRegions(memory, &r);
+    ReadRegions(memory, &r, mask_model);
     const uint32_t frame = U32(memory, kNetmatchFrame);
     const bool first = h_in_match_ == 0;
     std::string keys = GateKeys(memory);
@@ -452,7 +459,7 @@ void Start(const Switch& s, std::string np_dir, std::function<void(std::string_v
   if (c.retail && !c.session && c.diag) g_reseed_any.store(true, std::memory_order_release);
 }
 
-void OnReseed(uint32_t state, uint32_t seed, uint32_t return_address, uint8_t* base) {
+void OnReseed(uint32_t state, uint32_t seed, uint32_t return_address, uint8_t* base, bool mask_model) {
   // One comparison and out for any other return address, unless the between record is on (diagnostics only).
   if (return_address != g_reseed_site.load(std::memory_order_relaxed) &&
       !g_reseed_any.load(std::memory_order_relaxed))
@@ -460,7 +467,8 @@ void OnReseed(uint32_t state, uint32_t seed, uint32_t return_address, uint8_t* b
   BaseMemory memory(base);
   const bool fight = return_address == kFightSite;
   g_writer.load(std::memory_order_acquire)
-      ->OnReseed(state, seed, return_address, memory, fight ? 0 : SessionFrame(), fight ? 0 : ThreadNumber());
+      ->OnReseed(state, seed, return_address, memory, fight ? 0 : SessionFrame(), fight ? 0 : ThreadNumber(),
+                 mask_model);
 }
 
 void OnFrame(uint8_t* base) {

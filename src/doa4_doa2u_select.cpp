@@ -13,6 +13,8 @@ namespace {
 std::array<std::vector<std::pair<int, Dims>>, costumes::kCharCount> g_outfits;
 bool g_any = false;
 Players g_players{};
+RemoteDimsFn g_remote_dims;
+RemoteAnyFn g_remote_any;
 
 bool IsConfirmSite(uint32_t lr) {
   return std::find(kConfirmSites.begin(), kConfirmSites.end(), lr) != kConfirmSites.end();
@@ -71,6 +73,27 @@ const Dims* DimsAt(const GuestBytes& guest, int character, int costume) {
   if (!g_any) return nullptr;
   const std::optional<int> model = Variant0Model(guest, character, costume);
   return model ? DimsOf(character, *model) : nullptr;
+}
+
+void SetRemoteDimsProvider(RemoteDimsFn dims_fn, RemoteAnyFn any_fn) {
+  g_remote_dims = std::move(dims_fn);
+  g_remote_any = std::move(any_fn);
+}
+
+void ClearRemoteDimsProvider() {
+  g_remote_dims = nullptr;
+  g_remote_any = nullptr;
+}
+
+bool AnyOutfitsOrRemote() { return g_any || (g_remote_any && g_remote_any()); }
+
+std::optional<Dims> DimsForPlayer(const GuestBytes& guest, int player, int character, int costume) {
+  if (g_remote_dims) {
+    const DimsQuery q = g_remote_dims(player, character, costume);
+    if (q.handled) return q.dims;
+  }
+  const Dims* local = DimsAt(guest, character, costume);
+  return local ? std::optional<Dims>(*local) : std::nullopt;
 }
 
 DimsByCharacter DimsFromApply(const std::vector<costumes::Applied>& applied, const std::vector<size_t>& applied_rows,

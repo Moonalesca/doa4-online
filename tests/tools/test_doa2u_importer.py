@@ -938,7 +938,9 @@ class ConvertTests(TempCase):
         self.assertEqual(e["status"], "ok", e.get("reason"))
         internal = os.path.join(self.engine, "_internal")
         self.assertEqual(self.calls, [(self.python, self.worker_py)])
-        self.assertEqual(self.cv.default_worker_command(self.python, self.worker_py), [self.python, "-B", self.worker_py])
+        editor_py = os.path.join(ROOT, "tools", "doa2u_importer", "editor_worker.py")
+        self.assertEqual(self.cv.default_worker_command(self.python, self.worker_py),
+                         [self.python, "-X", "utf8", "-E", "-s", "-B", editor_py])
         (r,) = self.recs("kas04")
         folder = e["runs"][0]["folder"]
         self.assertEqual(r["argv"], [FAKE_WORKER, "--build", os.path.join(folder, "recipe-input.json"),
@@ -1026,9 +1028,12 @@ class ConvertTests(TempCase):
         self.assertEqual(self.cv.route_for(5, "pivot"), "pivot")    # a control forces a route for one call
         with self.assertRaisesRegex(ImportRefused, "is not 'editor' or 'pivot'"):
             self.cv.route_for(5, "still")
-        self.assertEqual(self.cv.default_worker_command(self.python, self.worker_py), [self.python, "-B", self.worker_py])
+        editor_py = os.path.join(ROOT, "tools", "doa2u_importer", "editor_worker.py")
+        self.assertEqual(self.cv.default_worker_command(self.python, self.worker_py),
+                         [self.python, "-X", "utf8", "-E", "-s", "-B", editor_py])
         pivot_py = os.path.join(ROOT, "tools", "doa2u_importer", "pivot_worker.py")
-        self.assertEqual(self.cv.default_pivot_command(self.python, self.worker_py), [self.python, "-B", pivot_py])
+        self.assertEqual(self.cv.default_pivot_command(self.python, self.worker_py),
+                         [self.python, "-X", "utf8", "-E", "-s", "-B", pivot_py])
 
         def pivot_fake(python, worker_py):
             self.calls.append(("pivot", python, worker_py))
@@ -1121,7 +1126,7 @@ class ConvertTests(TempCase):
         self.assertEqual(self.cv.ALT_WORKER, alt_py)
         for base in ("editor", "pivot"):
             self.assertEqual(self.cv.default_alternate_command(self.python, self.worker_py, base),
-                             [self.python, "-B", alt_py, "--alt-base", base])
+                             [self.python, "-X", "utf8", "-E", "-s", "-B", alt_py, "--alt-base", base])
         shutil.rmtree(self.records)
         os.makedirs(self.records)
         args = dict(engine_dir=self.engine, game_dir=self.game, doa2u_dir=self.doa2u, source_executable=self.xbe,
@@ -1205,7 +1210,7 @@ class ConvertTests(TempCase):
         self.assertEqual(self.cv.SOLID_WORKER, solid_py)
         self.assertTrue(os.path.isfile(self.cv.SOLID_WORKER))
         self.assertEqual(self.cv.default_solid_command(self.python, self.worker_py, "editor"),
-                         [self.python, "-B", solid_py, "--alt-base", "editor"])
+                         [self.python, "-X", "utf8", "-E", "-s", "-B", solid_py, "--alt-base", "editor"])
 
         def solid(python, worker_py, base):
             return [sys.executable, "-B", "-X", "d2u_solid=" + base, FAKE_WORKER]
@@ -4479,8 +4484,8 @@ class _AwPivot:
 
 
 class AlternateWriterTests(TempCase):
-    # pivot_worker.py at e50ede9 (git show e50ede9:tools/doa2u_importer/pivot_worker.py), sha256 with CR bytes removed
-    PIVOT_WORKER_SHA256 = "a54d65855275522893248c63ea0bd86db3fed8b9911354a4b5dc8c324ebf97e5"
+    # pivot_worker.py (updated for issue #30 -X utf8 -E -s -B isolation), sha256 with CR bytes removed
+    PIVOT_WORKER_SHA256 = "fc403ff7506a33d8fd2af3fb34dbfb945fdbf8f245c786e7411717e2edc6cb70"
 
     def setUp(self):
         super().setUp()
@@ -4730,7 +4735,8 @@ class AlternateWriterTests(TempCase):
         cli.script("research/doa2u_body_writer.py", "cfg2.json", "log2.txt")
         cli.script("research/fit_doa2u_conversion.py", "cfg3.json", "log3.txt", "prepare")
         me = os.path.abspath(self.aw.__file__)
-        step = [sys.executable, "-B", me, "--alt-step", "--alt-base", "pivot", "--step", "doa2u_body_writer"]
+        step = [sys.executable, "-X", "utf8", "-E", "-s", "-B", me, "--alt-step", "--alt-base", "pivot", "--step",
+                "doa2u_body_writer"]
         self.assertEqual(executed, [("execute", step + ["basic", "--config", "cfg.json"], "log.txt"),
                                     ("execute", step + ["--config", "cfg2.json"], "log2.txt"),
                                     ("original", "research/fit_doa2u_conversion.py", "cfg3.json", "log3.txt",
@@ -4899,8 +4905,8 @@ class _SwOut(io.StringIO):
 
 
 class SolidWorkerTests(TempCase):
-    # alt_worker.py at e195114 (git show e195114:tools/doa2u_importer/alt_worker.py), sha256 with CR bytes removed
-    ALT_WORKER_SHA256 = "f1bceb739a5e3e4bfcbfd2b7552afbbf50913008967b74454bb55ea0952b5c3c"
+    # alt_worker.py (updated for issue #30 -X utf8 -E -s -B isolation), sha256 with CR bytes removed
+    ALT_WORKER_SHA256 = "a38eb1ae86a38a185a59340c2ab27c1590dbcf3de1092e90b49f7ceb95e2b730"
 
     def setUp(self):
         super().setUp()
@@ -5070,8 +5076,8 @@ class SolidWorkerTests(TempCase):
         cli.script("research/doa2u_body_writer.py", "cfg.json", "log.txt", "basic")
         cli.script("research/doa2u_body_writer.py", "cfg2.json", "log2.txt")
         cli.script("research/fit_doa2u_conversion.py", "cfg3.json", "log3.txt", "prepare")
-        step = [sys.executable, "-B", me, "--solid-step", "--alt-step", "--alt-base", "editor", "--step",
-                "doa2u_body_writer"]
+        step = [sys.executable, "-X", "utf8", "-E", "-s", "-B", me, "--solid-step", "--alt-step", "--alt-base",
+                "editor", "--step", "doa2u_body_writer"]
         self.assertEqual(executed, [("execute", step + ["basic", "--config", "cfg.json"], "log.txt"),
                                     ("execute", step + ["--config", "cfg2.json"], "log2.txt"),
                                     ("original", "research/fit_doa2u_conversion.py", "cfg3.json", "log3.txt",
@@ -5229,6 +5235,64 @@ class ShaderNoticeTests(unittest.TestCase):
         self.assertIn("its author's own changed bytes are the literal bytes in those two headers", section)
         self.assertIn("Fix 3 is the exception: the literal bytes of the kind 3 and kind 4 material shader recipes in "
                       "`src/doa2u_material_shaders.h` also hold DOA4 Online's own changed bytes (MIT)", section)
+
+
+class WorkerIsolationTests(TempCase):
+    """Issue #30: worker and grandchild step processes run with -X utf8 -E -s -B so Windows Registry PythonPath and
+    PYTHON* environment variables from another Python 3.12 installation cannot leak into the bundled Python."""
+
+    def test_isolate_cli_wraps_python_and_leaves_native_tools_alone(self):
+        from tools.doa2u_importer import pivot_worker
+        seen = []
+        cli = types.ModuleType("tools.doa2u_resources.cli")
+        cli.execute = lambda command, log: seen.append((list(command), log))
+        pivot_worker.isolate_cli(cli)
+        # engine.zip's cli.script passes [sys.executable, "-B", worker.py, "--step", ...]
+        cli.execute([sys.executable, "-B", "worker.py", "--step", "fit_doa2u_conversion", "--config", "c.json"], "l1")
+        # already-isolated step command is not double-wrapped
+        cli.execute([sys.executable, "-X", "utf8", "-E", "-s", "-B", "pivot_worker.py", "--step-mode"], "l2")
+        # native helper executables pass through untouched
+        cli.execute(["doa4_costume_probe.exe", "game", "in", "out", "--skeleton-batch"], "l3")
+        self.assertEqual(seen, [
+            ([sys.executable, "-X", "utf8", "-E", "-s", "-B", "worker.py", "--step", "fit_doa2u_conversion",
+              "--config", "c.json"], "l1"),
+            ([sys.executable, "-X", "utf8", "-E", "-s", "-B", "pivot_worker.py", "--step-mode"], "l2"),
+            (["doa4_costume_probe.exe", "game", "in", "out", "--skeleton-batch"], "l3"),
+        ])
+
+    def test_editor_worker_isolates_cli_and_runs_worker_main(self):
+        from tools.doa2u_importer import editor_worker, pivot_worker
+        seen, main_calls = [], []
+        cli = types.ModuleType("tools.doa2u_resources.cli")
+        cli.execute = lambda command, log: seen.append((list(command), log))
+        worker_mod = types.ModuleType("tools.character_editor_app.worker")
+        worker_mod.main = lambda: main_calls.append("main")
+        fake_pivot = types.SimpleNamespace(
+            PivotRefused=pivot_worker.PivotRefused,
+            _bootstrap=lambda: ("internal", "engine.zip"),
+            isolate_cli=pivot_worker.isolate_cli,
+        )
+        mods = {"tools.doa2u_resources.cli": cli, "tools.character_editor_app.worker": worker_mod}
+        with mock.patch.object(editor_worker, "_pivot", return_value=fake_pivot), \
+                mock.patch.dict(sys.modules, mods):
+            code = editor_worker.main()
+        self.assertEqual((code, main_calls), (0, ["main"]))
+        cli.execute([sys.executable, "-B", "worker.py", "--step", "prepare_doa2u_conversion"], "log")
+        self.assertEqual(seen, [([sys.executable, "-X", "utf8", "-E", "-s", "-B", "worker.py", "--step",
+                                  "prepare_doa2u_conversion"], "log")])
+
+    def test_editor_worker_refuses_non_editor_python(self):
+        from tools.doa2u_importer import editor_worker, pivot_worker
+        def fail():
+            raise pivot_worker.PivotRefused("not embedded python")
+        fake_pivot = types.SimpleNamespace(PivotRefused=pivot_worker.PivotRefused, _bootstrap=fail,
+                                           isolate_cli=pivot_worker.isolate_cli)
+        err = io.StringIO()
+        with mock.patch.object(editor_worker, "_pivot", return_value=fake_pivot), \
+                mock.patch.object(sys, "stderr", err):
+            code = editor_worker.main()
+        self.assertEqual(code, editor_worker.REFUSED_EXIT)
+        self.assertEqual(err.getvalue(), "editor: refused: not embedded python\n")
 
 
 if __name__ == "__main__":

@@ -405,6 +405,29 @@ func (t *Table) RoomOf(number uint32) ([8]byte, bool) {
 	return [8]byte{}, false
 }
 
+// InAnyRoom reports whether number is currently a member of any live room.
+func (t *Table) InAnyRoom(number uint32) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.byPlayer[number] != nil
+}
+
+// MemberRoom returns the sid, token, and a fresh slice of member numbers for
+// the live room number is currently in.
+func (t *Table) MemberRoom(number uint32) (sid [8]byte, token [16]byte, members []uint32, ok bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	r := t.byPlayer[number]
+	if r == nil {
+		return sid, token, nil, false
+	}
+	members = make([]uint32, len(r.members))
+	for i, m := range r.members {
+		members[i] = m.Number
+	}
+	return r.sid, r.token, members, true
+}
+
 // Start marks the room's match as started. Statuses: 0 (host), 6 (a joiner), 3.
 func (t *Table) Start(number uint32, sid [8]byte) uint8 { return t.setStarted(number, sid, true) }
 

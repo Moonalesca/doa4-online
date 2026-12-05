@@ -129,6 +129,65 @@ void NetOverlay::OnDraw(ImGuiIO& io) {
     }
     ImGui::End();
   }
+  if (content.ready_mode != 0) {
+    // DOA ONLINE post-match ready-up prompt: bottom-center bar with circular Xbox (A)/(B) button icons.
+    const float font_scale = std::max(1.0f, (io.DisplaySize.y / 720.0f) * 1.15f);
+    const float y_pos = io.DisplaySize.y * 0.88f;
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, y_pos), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowBgAlpha(0.78f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 8.0f));
+    if (ImGui::Begin("##doa4_ready_prompt", nullptr, flags)) {
+      ImGui::SetWindowFontScale(font_scale);
+      const float line_h = ImGui::GetTextLineHeight();
+      const float radius = line_h * 0.55f;
+      const auto draw_badge = [&](const char* letter, ImU32 fill) {
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const ImVec2 center(p.x + radius, p.y + line_h * 0.5f);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddCircleFilled(center, radius, fill, 24);
+        dl->AddCircle(center, radius, IM_COL32(255, 255, 255, 190), 24, 1.5f);
+        const ImVec2 ts = ImGui::CalcTextSize(letter);
+        dl->AddText(ImVec2(center.x - ts.x * 0.5f, center.y - ts.y * 0.5f), IM_COL32(255, 255, 255, 255), letter);
+        ImGui::Dummy(ImVec2(radius * 2.0f + 4.0f, line_h));
+        ImGui::SameLine(0.0f, 4.0f);
+      };
+      constexpr ImU32 kColorA = IM_COL32(46, 175, 68, 255);
+      constexpr ImU32 kColorB = IM_COL32(215, 52, 52, 255);
+
+      switch (content.ready_mode) {
+        case 1:  // kChallengerWait
+          draw_badge("A", kColorA);
+          ImGui::TextUnformatted("Ready Up");
+          ImGui::SameLine(0.0f, 18.0f);
+          draw_badge("B", kColorB);
+          ImGui::TextUnformatted("Back to Lobby");
+          ImGui::SameLine(0.0f, 18.0f);
+          ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f), "Auto-leave: %us",
+                             static_cast<unsigned>(content.ready_secs));
+          break;
+        case 2:  // kChallengerReady
+          ImGui::TextColored(ImVec4(0.45f, 1.0f, 0.55f, 1.0f), "Ready! Waiting for leader...");
+          ImGui::SameLine(0.0f, 18.0f);
+          draw_badge("B", kColorB);
+          ImGui::TextUnformatted("Back to Lobby");
+          break;
+        case 3:  // kBackingOut
+          ImGui::TextUnformatted("Returning to lobby...");
+          break;
+        case 4:  // kLeaderWait
+          ImGui::TextColored(ImVec4(1.0f, 0.9f, 0.5f, 1.0f), "Waiting for %s to ready up... (%us)",
+                             content.ready_peer.empty() ? "Opponent" : content.ready_peer.c_str(),
+                             static_cast<unsigned>(content.ready_secs));
+          break;
+        default:
+          break;
+      }
+      ImGui::SetWindowFontScale(1.0f);
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+  }
 }
 
 }  // namespace doa4

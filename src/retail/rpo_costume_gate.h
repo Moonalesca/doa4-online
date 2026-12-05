@@ -50,14 +50,12 @@
 #include <vector>
 
 #include "../doa4_costumes.h"
+#include "rpo_catalog.h"
 
 namespace doa4::rpo::gate {
 
 // The text of an offline start when the capture did not happen (rpo_live.cpp AtPostSetup, R256).
 inline constexpr const char* kNoTablesText = "DOA ONLINE is offline: costume tables could not be read.";
-// The overlay text at the first room entered (once per program run), shown for kOverlayMs.
-inline constexpr const char* kOverlayText = "DOA ONLINE: retail costumes only in this version";
-inline constexpr uint32_t kOverlayMs = 8000;
 inline constexpr size_t kMaxCharacters = 64;
 
 struct RetailMax {
@@ -75,10 +73,15 @@ const RetailMax* CapturedRetailMax();
 
 void OnRoomEntered();
 void OnRoomLeft();
+// True while the game is inside a DOA ONLINE room (from FinishCreate/FinishJoin until leave/delete/UndeliveredCreate).
+bool InRoom();
+// Legacy alias for InRoom() kept for existing callers/tests.
 bool RetailOnly();
-// True exactly once per program run, from the first OnRoomEntered on, and only while RetailOnly() (fix round 2, review
-// F7: an entry undone before the UI tick took it leaves the overlay owed to the next room actually entered).
-bool TakeOverlay();
+
+// True when the active match has at least one fighter wearing a non-retail costume (set at match start in
+// sub_825237A8 for Mode 3 and sub_82523120 for shared select; cleared on OnRoomLeft() and ResetForTest()).
+void SetMatchCustomSync(bool on);
+bool MatchCustomSync();
 
 // min(count, by_character[character]); a locked 0 stays 0; a character at or past max.count gives 0 (the same on both
 // PCs).
@@ -157,6 +160,48 @@ void WriteFixedRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMa
 // (untouched) unless kSnapshotBytes.
 bool WriteFixedSnapshot(std::span<uint8_t> snap, const RetailSelect& s, const RetailMax& max);
 
+// ---- Room select parity with per-player custom costume catalogs (Task 5) ----
+// Open characters get catalog::TotalCountFor(cat, c, max.by_character[c]); non-open characters (including Alpha-152)
+// stay at FixedCount(c, s, max). Empty/null catalog produces retail unlock parity identically to WriteFixedRow.
+void WriteRoomRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMax& max, const catalog::Catalog* cat);
+// Shared-select remote count row (sub_82523C18): for open characters, uses catalog::TotalCountFor(cat, c, max[c]) when
+// `cat` is available; otherwise preserves std::max(row[c], max[c]) so remote custom counts are never clamped down to
+// retail while low saves are still raised to retail parity. Non-open characters stay at FixedCount(c, s, max).
+void WriteSharedRoomRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMax& max,
+                        const catalog::Catalog* cat);
+// Outgoing room unlock snapshot (sub_82523A38): [2 + i] = catalog::TotalCountFor(own_cat, c, max[c]) when open, else 0;
+// [25] = [26] = 1; other bytes untouched. Returns false unless snap.size() == kSnapshotBytes.
+bool WriteRoomSnapshot(std::span<uint8_t> snap, const RetailSelect& s, const RetailMax& max,
+                       const catalog::Catalog* own_cat);
+// RANDOM costume pool inside a DOA ONLINE room: clamps `count` (capped at 255) to
+// catalog::TotalCountFor(cat, character, max.by_character[character]), at least 1.
+uint32_t RandomPoolForRoom(uint8_t character, uint32_t count, const RetailMax& max, const catalog::Catalog* cat);
+
+// Shared-select slot (0..3) <-> room member index (0..N-1) mapping verified in dead_or_alive_4_recomp.20.cpp
+// (sub_8253E7A8 / sub_8253E9B8) and .19.cpp (sub_82523B60). Returns -1 if out of range.
+int SelectSlotForMember(int member, int active_members, bool swap, bool team1_two_players);
+int MemberForSelectSlot(int slot, bool is_tag, bool swap, bool team0_two_players, bool team1_two_players);
+
+// Pure local catalog builder from startup retail maxima, currently active Extras costume boxes, and startup applied
+// custom costume items (colour slots, DOA2U outfits, DOAX2 swimsuits, format 1 library costumes). Excludes Alpha-152
+// (kAlpha152Char) and computes shifted costume_index values whenever Extras boxes toggle.
+struct LocalAppliedItem {
+  uint8_t character = 0;
+  uint32_t costume = 0;  // used directly for replaced entries; appended entries compute live index
+  uint32_t model = 0;    // first_model
+  bool replaced = false;
+  uint8_t underwear = 1;
+  uint8_t rows = 1;
+  std::array<uint8_t, 20> identity{};
+};
+struct LocalExtrasFlags {
+  bool helena_opera = false;
+  bool kokoro_kimonos = false;
+  bool christie_costume = false;
+};
+catalog::Catalog BuildLocalCatalog(const RetailMax& retail_max, const LocalExtrasFlags& extras,
+                                   std::span<const LocalAppliedItem> applied);
+
 struct FixedPick {
   uint8_t character;
   uint32_t costume;
@@ -165,6 +210,68 @@ struct FixedPick {
 // is open AND its FixedCount is not 0 (never a division by 0); then ONE more draw & 0x7FFFFFFF, % FixedCount. Nothing
 // taken: {5, 0} with no extra draw.
 FixedPick FixedRandomPick(const RetailSelect& s, const RetailMax& max, const std::function<uint32_t()>& draw);
+// Same loop as FixedRandomPick, but draws costumes from catalog::TotalCountFor(cat, c, max.by_character[c]) for open
+// characters (Mode 3 main select RANDOM at lr == 0x82525914). Null/empty catalog matches FixedRandomPick identically.
+FixedPick RoomRandomPick(const RetailSelect& s, const RetailMax& max, const catalog::Catalog* cat,
+                         const std::function<uint32_t()>& draw);
+
+// Shared-select remote commit variant preservation (sub_82525848): decides the byte to write to
+// kCommittedVariants[team*15+idx], or std::nullopt to keep what the game wrote.
+// - If peer_cat has an entry for (character, costume), clamps `variant` to [0, max(1, U*R) - 1].
+// - Otherwise, if costume >= retail_max[character] or costume >= local_max or written_byte == 0xFF, returns 0 to
+//   clear any OOB var[char][costume] == 0 -> (0 - 1 = 0xFF) corruption.
+// - Pure retail costumes within both maxima with a valid written_byte return std::nullopt.
+std::optional<uint8_t> RemoteCommitVariant(const catalog::Catalog* peer_cat, const RetailMax& retail_max,
+                                           uint8_t local_max, uint8_t character, uint8_t costume, int variant,
+                                           uint8_t written_byte);
+
+// Owner-canonical wire model for a remote peer's shared-select pick (character, costume, variant), as owned by that
+// peer's XUID, so Host preserves the owner's model in room+254..261 for Packet 23 instead of broadcasting Host's own
+// local/fill-in model. Pure retail or unknown entries return `fallback_model`.
+uint8_t OwnerCanonicalModelForCostume(const catalog::Catalog* peer_cat, const RetailMax& retail_max, uint8_t character,
+                                      uint8_t costume, uint8_t variant, uint8_t fallback_model);
+
+// Common online match-fighter translation (sub_823E8AF8, runs identically on Host, Joiner, and Spectator):
+// translates each active fighter's (owner_xuid, character, owner_model) from room+254..261 onto this PC's local model
+// and computes MatchNeedsCustomSync consistently across all peers in the room.
+struct MatchFighterSlot {
+  uint64_t owner_xuid = 0;
+  uint8_t character = 255;
+  uint8_t owner_model = 255;
+};
+struct MatchResolution {
+  std::array<uint8_t, 4> local_models{255, 255, 255, 255};
+  bool needs_custom_sync = false;
+};
+MatchResolution ResolveMatchFighters(
+    std::span<const MatchFighterSlot> slots, uint64_t own_xuid, const catalog::LocalIndex* local_idx,
+    const std::function<std::optional<catalog::Catalog>(uint64_t owner_xuid)>& peer_catalog_for);
+
+// Team Battle roster translation & active-bout MatchCustomSync (sub_825237A8, sub_823EE790, sub_823EDAE8, sub_823EE9B8;
+// runs identically on Host, Joiner, and Spectator from Packet 19's pristine room+283..688 wire bytes):
+// - Translates every valid slot (t in {0, 1}, i < min(team_counts[t], kTeamBattleMaxSlots)) onto this PC's local model.
+// - Computes each team's active fighter index matching sub_823EE790 / sub_823EE870 (tc - rem, defaulting to 0 when both
+//   team_remaining entries are 0 pre-match, or 255 when eliminated / empty).
+// - Sets `needs_custom_sync` iff either currently active fighter wears a non-retail costume, ensuring symmetric
+//   MatchCustomSync across Host, Joiner, and Spectator at match start and on every mid-match fighter transition.
+inline constexpr size_t kTeamBattleMaxSlots = 15;
+struct TeamBattleRoster {
+  std::array<uint32_t, 2> team_counts{};
+  std::array<uint32_t, 2> team_remaining{};
+  std::array<std::array<MatchFighterSlot, kTeamBattleMaxSlots>, 2> slots{};
+};
+struct TeamBattleResolution {
+  std::array<std::array<uint8_t, kTeamBattleMaxSlots>, 2> local_models = [] {
+    std::array<std::array<uint8_t, kTeamBattleMaxSlots>, 2> a{};
+    for (auto& row : a) row.fill(255u);
+    return a;
+  }();
+  std::array<uint8_t, 2> active_index{255, 255};
+  bool needs_custom_sync = false;
+};
+TeamBattleResolution ResolveTeamBattleRoster(
+    const TeamBattleRoster& roster, uint64_t own_xuid, const catalog::LocalIndex* local_idx,
+    const std::function<std::optional<catalog::Catalog>(uint64_t owner_xuid)>& peer_catalog_for);
 
 uint64_t ParityDigest(std::span<const uint8_t> bytes);  // FNV-1a 64
 bool FixedGridFits(uint32_t cell_count);                // == 24

@@ -159,6 +159,9 @@ static void InitialValues() {
   CHECK(live::Name().empty());
   CHECK(live::ProcessClient() == nullptr);
   CHECK(live::TabLine().empty());
+  CHECK(live::LocalCatalogIndex() == nullptr);
+  CHECK(!live::AnyRemoteOutfits());
+  CHECK(!live::MemberCatalogCopy(1).has_value());
   std::string text = "unchanged";
   live::NoteSigninUi();  // no start: nothing is asked for
   CHECK(!live::TakeNotice(&text) && text == "unchanged");

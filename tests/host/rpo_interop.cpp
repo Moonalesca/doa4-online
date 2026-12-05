@@ -1,6 +1,6 @@
 // Real online plan Task 13 Step 5: the one hand-run check of the game's C++ side against the Go server outside the wire
 // vectors. NOT in the host suite (its runner, run_rpo_interop.bat, is outside run_<name>_test.bat). Needs a running
-// d4ro-server (tools/rpo_server.py start --build m1-dev2) and its address, port and public key:
+// d4ro-server (tools/rpo_server.py start --build m1-dev3) and its address, port and public key:
 //
 //   rpo_interop.exe <server IPv4> <port> <server public key, 64 hex digits>
 //

@@ -7,6 +7,7 @@
 #include <functional>
 
 #include "doa4_costumes.h"
+#include "doa4_guest.h"
 #include "doa4_select_window.h"
 #include "doa4_suits_labels.h"
 
@@ -64,5 +65,10 @@ inline constexpr uint32_t kSelectSwitch = 0x821B52A7;
 // writer puts `value` there under its own lock and returns whether the byte holds it now. Called once, only with
 // Alpha-152 applied at load, before any guest code runs; never called, the byte is never written.
 void InstallSelectSwitchWriter(std::function<bool(uint8_t)> writer);
+
+// DOA ONLINE custom costumes (Task 5): registers doa4::doa2u_select's remote-peer Dims provider using the live guest
+// memory reader so shared select (Tag, Winner Stays, etc.) runs DOA2U second lists for remote peers even when the local
+// PC has zero local DOA2U outfits installed. Called once at startup after SetUpExtras().
+void InstallRpoRemoteDimsProvider(const GuestBytes& guest);
 
 }  // namespace doa4::suits

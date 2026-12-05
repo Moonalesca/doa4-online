@@ -81,7 +81,7 @@ func samples() []sample {
 
 	return []sample{
 		// W1 handshake
-		{name: "hello", side: "tcp", typ: 1, msg: Hello{Proto: 1, BuildId: "d4ro-build-0001", ClientEph: a32(0x40), ClientNonce: a16(0x80)}, decode: dec(UnmarshalHello)},
+		{name: "hello", side: "tcp", typ: 1, msg: Hello{Proto: Proto, BuildId: "d4ro-build-0001", ClientEph: a32(0x40), ClientNonce: a16(0x80)}, decode: dec(UnmarshalHello)},
 		{name: "challenge", side: "tcp", typ: 2, msg: Challenge{ServerEph: a32(0x21), ServerNonce: a16(0x61), Sig: a64(0x91)}, decode: dec(UnmarshalChallenge)},
 		{name: "refuse", side: "tcp", typ: 3, msg: Refuse{Code: 3, Text: "server full, try later"}, decode: dec(UnmarshalRefuse)},
 		{name: "signin", side: "tcp", typ: 4, msg: Signin{Pubkey: a32(0x31), Name: "Player One", HasFp: 1, Fp: a32(0x51), Sig: a64(0x71)}, decode: dec(UnmarshalSignin)},
@@ -106,6 +106,7 @@ func samples() []sample {
 		{name: "room_start", side: "tcp", typ: 18, msg: RoomStart{Sid: a8(0x61)}, decode: dec(UnmarshalRoomStart)},
 		{name: "room_end", side: "tcp", typ: 19, msg: RoomEnd{Sid: a8(0x71)}, decode: dec(UnmarshalRoomEnd)},
 		{name: "room_heartbeat", side: "tcp", typ: 20, msg: RoomHeartbeat{Sid: a8(0x81), Filled: 2, Qos: seqBytes(7, 0x91)}, decode: dec(UnmarshalRoomHeartbeat)},
+		{name: "catalog_set", side: "tcp", typ: 21, msg: CatalogSet{Catalog: seqBytes(12, 0xA1)}, decode: dec(UnmarshalCatalogSet)},
 		{name: "stats_write", side: "tcp", typ: 30, msg: StatsWrite{WriteId: a16(0x12), Xuid: 0x0009000000ABCD02,
 			Views: []View{sampleView(), {ViewId: 0x99AABBCC}}}, decode: dec(UnmarshalStatsWrite)},
 		{name: "stats_read", side: "tcp", typ: 31, msg: StatsRead{Xuid: 0x0009000000ABCD03, ViewIds: []uint32{0x01020304, 0x05060708}}, decode: dec(UnmarshalStatsRead)},
@@ -122,6 +123,7 @@ func samples() []sample {
 		}}, decode: dec(UnmarshalMembers)},
 		{name: "room_gone", side: "tcp", typ: 51, msg: RoomGone{Sid: a8(0xA1), Reason: 2}, decode: dec(UnmarshalRoomGone)},
 		{name: "replaced", side: "tcp", typ: 52, msg: Replaced{}, decode: dec(UnmarshalReplaced)},
+		{name: "member_catalog", side: "tcp", typ: 53, msg: MemberCatalog{Sid: a8(0xB1), Number: 0x000102AA, Catalog: seqBytes(14, 0xC1)}, decode: dec(UnmarshalMemberCatalog)},
 		// W2 room side
 		{name: "udp_hello0", side: "udp", typ: 1, msg: Hello0{Number: 0x00123456}, decode: dec(UnmarshalHello0)},
 		{name: "udp_cookie", side: "udp", typ: 2, msg: Cookie{Cookie: a16(0x13)}, decode: dec(UnmarshalCookie)},
@@ -177,10 +179,11 @@ func TestTypeNumbersFollowWire(t *testing.T) {
 		"welcome": {TypeWelcome, 5}, "ack": {TypeAck, 9}, "room_create": {TypeRoomCreate, 10}, "room_created": {TypeRoomCreated, 11},
 		"room_search": {TypeRoomSearch, 12}, "room_list": {TypeRoomList, 13}, "room_join": {TypeRoomJoin, 14}, "room_joined": {TypeRoomJoined, 15},
 		"room_leave": {TypeRoomLeave, 16}, "room_delete": {TypeRoomDelete, 17}, "room_start": {TypeRoomStart, 18}, "room_end": {TypeRoomEnd, 19},
-		"room_heartbeat": {TypeRoomHeartbeat, 20}, "stats_write": {TypeStatsWrite, 30}, "stats_read": {TypeStatsRead, 31}, "stats": {TypeStats, 32},
+		"room_heartbeat": {TypeRoomHeartbeat, 20}, "catalog_set": {TypeCatalogSet, 21}, "stats_write": {TypeStatsWrite, 30}, "stats_read": {TypeStatsRead, 31}, "stats": {TypeStats, 32},
 		"board_read": {TypeBoardRead, 33}, "board": {TypeBoard, 34}, "rtt_report": {TypeRttReport, 40}, "ping": {TypePing, 41},
 		"pong": {TypePong, 42}, "members": {TypeMembers, 50}, "room_gone": {TypeRoomGone, 51}, "replaced": {TypeReplaced, 52},
-		"udp_hello0": {KindHello0, 1}, "udp_cookie": {KindCookie, 2}, "udp_hello1": {KindHello1, 3}, "udp_hello_ok": {KindHelloOk, 4},
+		"member_catalog": {TypeMemberCatalog, 53},
+		"udp_hello0":     {KindHello0, 1}, "udp_cookie": {KindCookie, 2}, "udp_hello1": {KindHello1, 3}, "udp_hello_ok": {KindHelloOk, 4},
 		"udp_ping": {KindPing, 5}, "udp_pong": {KindPong, 6}, "udp_relay": {KindRelay, 7}, "udp_direct": {KindDirect, 8},
 	}
 	for name, p := range tcp {
@@ -188,8 +191,8 @@ func TestTypeNumbersFollowWire(t *testing.T) {
 			t.Errorf("%s: constant %d, WIRE.md says %d", name, p[0], p[1])
 		}
 	}
-	if Proto != 1 || MagicTCP != 0x4F523444 || MagicUDP != 0x4D523444 || MaxFrame != 65535 || MaxGamePayload != 1210 {
-		t.Errorf("constants: Proto %d MagicTCP %#x MagicUDP %#x MaxFrame %d MaxGamePayload %d", Proto, MagicTCP, MagicUDP, MaxFrame, MaxGamePayload)
+	if Proto != 2 || MagicTCP != 0x4F523444 || MagicUDP != 0x4D523444 || MaxFrame != 65535 || MaxGamePayload != 1210 || MaxCatalog != 32768 {
+		t.Errorf("constants: Proto %d MagicTCP %#x MagicUDP %#x MaxFrame %d MaxGamePayload %d MaxCatalog %d", Proto, MagicTCP, MagicUDP, MaxFrame, MaxGamePayload, MaxCatalog)
 	}
 	if DirClient != 0x43 || DirServer != 0x53 {
 		t.Errorf("dir bytes %#x %#x", DirClient, DirServer)
@@ -199,7 +202,7 @@ func TestTypeNumbersFollowWire(t *testing.T) {
 	for _, s := range samples() {
 		have[fmt.Sprintf("%s/%d", s.side, s.typ)] = true
 	}
-	for _, n := range []int{1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 30, 31, 32, 33, 34, 40, 41, 42, 50, 51, 52} {
+	for _, n := range []int{1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 30, 31, 32, 33, 34, 40, 41, 42, 50, 51, 52, 53} {
 		if !have[fmt.Sprintf("tcp/%d", n)] {
 			t.Errorf("no sample for tcp type %d", n)
 		}
@@ -267,11 +270,44 @@ func TestTrailingByteFails(t *testing.T) {
 // ---- layouts pinned from WIRE.md, independent of the code's own encoder -------
 
 func TestLayoutHello(t *testing.T) {
-	b := Hello{Proto: 1, BuildId: "ab", ClientEph: a32(0x40), ClientNonce: a16(0x80)}.Marshal()
-	want := append(mustHex(t, "4434524f"+"0100"+"02"+"6162"), seqBytes(32, 0x40)...)
+	b := Hello{Proto: Proto, BuildId: "ab", ClientEph: a32(0x40), ClientNonce: a16(0x80)}.Marshal()
+	want := append(mustHex(t, "4434524f"+"0200"+"02"+"6162"), seqBytes(32, 0x40)...)
 	want = append(want, seqBytes(16, 0x80)...)
 	if !bytes.Equal(b, want) {
 		t.Fatalf("HELLO layout\n got  %x\n want %x", b, want)
+	}
+}
+
+func TestLayoutCatalogSetAndMemberCatalog(t *testing.T) {
+	// Empty CatalogSet encodes as u16(0) and round-trips to nil catalog.
+	if b := (CatalogSet{}).Marshal(); !bytes.Equal(b, []byte{0x00, 0x00}) {
+		t.Fatalf("empty CATALOG_SET layout %x, want 0000", b)
+	} else if got, err := UnmarshalCatalogSet(b); err != nil || got.Catalog != nil {
+		t.Fatalf("empty CATALOG_SET decode: %#v %v", got, err)
+	}
+	// Non-empty CatalogSet: u16 le length + payload.
+	cs := CatalogSet{Catalog: []byte{0x01, 0x02, 0x03}}
+	if b := cs.Marshal(); !bytes.Equal(b, []byte{0x03, 0x00, 0x01, 0x02, 0x03}) {
+		t.Fatalf("CATALOG_SET layout %x", b)
+	}
+	// Empty MemberCatalog: sid[8] | u32 number | u16(0).
+	mcEmpty := MemberCatalog{Sid: a8(0x11), Number: 0x04030201}
+	wantEmpty := append(seqBytes(8, 0x11), 0x01, 0x02, 0x03, 0x04, 0x00, 0x00)
+	if b := mcEmpty.Marshal(); !bytes.Equal(b, wantEmpty) {
+		t.Fatalf("empty MEMBER_CATALOG layout\n got  %x\n want %x", b, wantEmpty)
+	} else if got, err := UnmarshalMemberCatalog(b); err != nil || !reflect.DeepEqual(got, mcEmpty) {
+		t.Fatalf("empty MEMBER_CATALOG decode: %#v %v", got, err)
+	}
+	// Non-empty MemberCatalog: sid[8] | u32 number | blob16(catalog).
+	mc := MemberCatalog{Sid: a8(0x21), Number: 0x08070605, Catalog: []byte{0xAA, 0xBB, 0xCC}}
+	wantMc := append(seqBytes(8, 0x21), 0x05, 0x06, 0x07, 0x08, 0x03, 0x00, 0xAA, 0xBB, 0xCC)
+	if b := mc.Marshal(); !bytes.Equal(b, wantMc) {
+		t.Fatalf("MEMBER_CATALOG layout\n got  %x\n want %x", b, wantMc)
+	}
+	// Max-size MemberCatalog fits comfortably inside MaxFrameBody (32782 <= 65514).
+	maxMc := MemberCatalog{Sid: a8(0x31), Number: 1, Catalog: make([]byte, MaxCatalog)}.Marshal()
+	if len(maxMc) != 8+4+2+MaxCatalog || len(maxMc) > MaxFrameBody {
+		t.Fatalf("max MEMBER_CATALOG len %d, MaxFrameBody %d", len(maxMc), MaxFrameBody)
 	}
 }
 
@@ -355,14 +391,14 @@ func TestUdpHeaderRefusals(t *testing.T) {
 	if _, err := UnmarshalHello0(good); !errors.Is(err, ErrKind) {
 		t.Errorf("COOKIE read as HELLO0: %v", err)
 	}
-	h := Hello{Proto: 1, BuildId: "x"}.Marshal()
+	h := Hello{Proto: Proto, BuildId: "x"}.Marshal()
 	h[0] ^= 1
 	if _, err := UnmarshalHello(h); !errors.Is(err, ErrMagic) {
 		t.Errorf("HELLO wrong magic: %v", err)
 	}
 	// Proto is the receiver's decision (REFUSE code 5), not a decode error.
-	if m, err := UnmarshalHello(Hello{Proto: 2, BuildId: "x"}.Marshal()); err != nil || m.Proto != 2 {
-		t.Errorf("HELLO proto 2 must decode: %v %v", m, err)
+	if m, err := UnmarshalHello(Hello{Proto: 1, BuildId: "x"}.Marshal()); err != nil || m.Proto != 1 {
+		t.Errorf("HELLO proto 1 must decode: %v %v", m, err)
 	}
 }
 
@@ -426,7 +462,7 @@ func boundCases() []boundCase {
 	relay := func(n int) Relay { return Relay{Token: a16(1), From: 1, To: 2, Chan: 0, Payload: make([]byte, n)} }
 	direct := func(n int) Direct { return Direct{Token: a16(1), From: 1, To: 2, Chan: 0, Payload: make([]byte, n)} }
 	return []boundCase{
-		{"hello build_id 32/33", "build_id", ErrBound, Hello{Proto: 1, BuildId: name(32)}, Hello{Proto: 1, BuildId: name(33)}, dec(UnmarshalHello)},
+		{"hello build_id 32/33", "build_id", ErrBound, Hello{Proto: Proto, BuildId: name(32)}, Hello{Proto: Proto, BuildId: name(33)}, dec(UnmarshalHello)},
 		{"refuse text 120/121", "text", ErrBound, Refuse{Code: 1, Text: name(120)}, Refuse{Code: 1, Text: name(121)}, dec(UnmarshalRefuse)},
 		{"signin name 15/16", "name", ErrBound, Signin{Name: name(15)}, Signin{Name: name(16)}, dec(UnmarshalSignin)},
 		{"room_create record 8192/8193", "record", ErrBound, rc(8192, 0), rc(8193, 0), dec(UnmarshalRoomCreate)},
@@ -438,6 +474,8 @@ func boundCases() []boundCase {
 		{"room_list record 8192/8193", "record", ErrBound, rl(8192, 0), rl(8193, 0), dec(UnmarshalRoomList)},
 		{"room_list qos 4096/4097", "qos", ErrBound, rl(0, 4096), rl(0, 4097), dec(UnmarshalRoomList)},
 		{"room_heartbeat qos 4096/4097", "qos", ErrBound, RoomHeartbeat{Qos: make([]byte, 4096)}, RoomHeartbeat{Qos: make([]byte, 4097)}, dec(UnmarshalRoomHeartbeat)},
+		{"catalog_set catalog 32768/32769", "catalog", ErrBound, CatalogSet{Catalog: make([]byte, MaxCatalog)}, CatalogSet{Catalog: make([]byte, MaxCatalog+1)}, dec(UnmarshalCatalogSet)},
+		{"member_catalog catalog 32768/32769", "catalog", ErrBound, MemberCatalog{Sid: a8(1), Number: 7, Catalog: make([]byte, MaxCatalog)}, MemberCatalog{Sid: a8(1), Number: 7, Catalog: make([]byte, MaxCatalog+1)}, dec(UnmarshalMemberCatalog)},
 		{"stats view n_props 64/65", "n_props", ErrBound, stats(64), stats(65), dec(UnmarshalStats)},
 		{"stats_write view n_props 64/65", "n_props", ErrBound, StatsWrite{Views: []View{{Props: propsN(64)}}}, StatsWrite{Views: []View{{Props: propsN(65)}}}, dec(UnmarshalStatsWrite)},
 		{"board_read rows 10/11", "rows", ErrBound, br(10), br(11), dec(UnmarshalBoardRead)},

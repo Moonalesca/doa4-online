@@ -241,6 +241,11 @@ struct Carrier::Impl {
   // input bytes only (never a bundle header). True when the primary entered the ring: the caller then counts its
   // per-datagram counters; delivered counts here, once per datagram.
   bool DeliverGameLocked(uint32_t from, std::span<const uint8_t> payload, uint32_t now) {
+    // Post-match ready-up peer signal (0xFFB2, rpo_ready.h): never enters DOA4's inbound ring.
+    if (payload.size() >= 2 && payload[0] == 0xFFu && payload[1] == 0xB2u) {
+      if (cfg.on_ready) cfg.on_ready(from, payload);
+      return false;
+    }
     bool primary_in = false, raised = false;
     if (!match::IsBundle(payload)) {
       std::lock_guard<std::mutex> l(in_mu);

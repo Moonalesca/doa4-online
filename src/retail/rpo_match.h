@@ -575,4 +575,33 @@ std::optional<BoxMatch> PublishedBox();
 std::optional<uint32_t> BoxPing(const BoxMatch& m,
                                 const std::function<std::optional<uint32_t>(uint64_t id)>& ping_of);
 
+// ---- Custom costumes Task 7: deterministic scene RNG resync (0x8357B5C0) in mixed DOA ONLINE matches ----
+// True iff in_room && custom_sync. Retail-only matches (custom_sync == false) and offline play return false so zero
+// writes touch kSceneMt.
+bool ShouldResyncSceneGenerator(bool in_room, bool custom_sync);
+
+struct SceneGenSummary {
+  bool custom_sync = false;
+  uint32_t gen_sync_frames = 0;
+  uint32_t gen_sync_locked = 0;
+  bool operator==(const SceneGenSummary&) const = default;
+};
+
+// Tracks per-match scene-generator resync counts across fight-site re-seeds (kFightSite = 0x82403F4C) and emits a
+// single summary when the match ends (netmatch state 0, match_id change, or room exit). NOT thread-safe: caller locks.
+class SceneGenTracker {
+ public:
+  std::optional<SceneGenSummary> OnFightStep(uint64_t match_id, bool custom_sync, bool resynced, bool locked);
+  std::optional<SceneGenSummary> FinishIfEnded(uint32_t netmatch_state, uint64_t current_match_id);
+  std::optional<SceneGenSummary> FinishAndReset();
+
+ private:
+  bool active_ = false;
+  uint64_t match_id_ = 0;
+  SceneGenSummary summary_{};
+};
+
+// "scene-gen sync: custom_sync=<0|1> gen_sync_frames=<n> gen_sync_locked=<n>"
+std::string SceneGenSyncLine(const SceneGenSummary& s);
+
 }  // namespace doa4::rpo::match

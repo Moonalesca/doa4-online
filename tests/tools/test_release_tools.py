@@ -4723,7 +4723,7 @@ POSIX_SDK_MANIFEST = os.path.join(HOST, "posix_sdk_manifest.txt")
 # `git ls-tree --name-only 2b29d604 tests/host/`: the SDK list names each once. The Linux job compares the list with the
 # SDK checkout itself (--check-names --repo); this copy is what the suite can see without an SDK.
 SDK_HOST_RUNNERS = ("blend_factor_select", "box_input", "keybinds", "output_gain", "output_speed", "pad_refresher",
-                    "pad_remap", "pad_vibration", "speakers", "submit_snapshot", "xma_loop_data", "xma_loop_seam")
+                    "pad_remap", "pad_vibration", "speakers", "submit_snapshot", "unlocked", "xma_loop_data", "xma_loop_seam")
 
 
 def test_linux_sdk_list(root):
@@ -4750,10 +4750,10 @@ def test_linux_sdk_list(root):
     runs, left, errors = rp.parse_manifest(raw.decode("utf-8"))
     check(bool(raw) and not errors and b"\r" not in raw, f"sdk list: posix_sdk_manifest.txt is there, LF only, parses with no error: {errors}")
     want_run = [("submit_snapshot", ["tests/host/submit_snapshot_host_test.cpp", "src/graphics/submit_snapshot.cpp"],
-                 ["-I", "include", "-pthread"])]
-    check(runs == want_run, f"sdk list: exactly one run line, submit_snapshot | tests/host/submit_snapshot_host_test.cpp "
-          f"src/graphics/submit_snapshot.cpp | -I include -pthread: {runs}")
-    want_left = [(n, "not on the Linux list yet") for n in SDK_HOST_RUNNERS if n != "submit_snapshot"]
+                 ["-I", "include", "-pthread"]),
+                ("unlocked", ["tests/host/unlocked_host_test.cpp"], ["-I", "include", "-ffp-contract=off"])]
+    check(runs == want_run, f"sdk list: run lines match submit_snapshot and unlocked: {runs}")
+    want_left = [(n, "not on the Linux list yet") for n in SDK_HOST_RUNNERS if n not in ("submit_snapshot", "unlocked")]
     check(len(left) == 11 and sorted(left) == want_left,
           f"sdk list: 11 left-out lines, one for each other SDK runner, reason 'not on the Linux list yet': {left}")
 

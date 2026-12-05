@@ -248,7 +248,7 @@ func TestShownAddr(t *testing.T) {
 
 func TestVersionLine(t *testing.T) {
 	var out, errb bytes.Buffer
-	if code := Main([]string{"-version"}, &out, &errb); code != 0 || out.String() != "d4ro-server m1-2 proto 1\n" {
+	if code := Main([]string{"-version"}, &out, &errb); code != 0 || out.String() != "d4ro-server m1-2 proto 2\n" {
 		t.Fatalf("-version: exit %d out %q", code, out.String())
 	}
 }

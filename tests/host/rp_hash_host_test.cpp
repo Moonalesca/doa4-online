@@ -1564,6 +1564,57 @@ void TestOnline() {
   h::StopForTest();
 }
 
+// DOA ONLINE custom costumes (Task 7): when mask_model is true (mixed custom-costume match where peers legitimately
+// hold different local model indices at side0[2]/side1[2]), byte +2 is masked to 0 before hashing while all other 119
+// gameplay bytes remain hashed and raw diag dumps keep the unmasked bytes. When mask_model is false (retail-only),
+// byte +2 IS hashed as before.
+void TestMaskModel() {
+  h::Config cfg;
+  cfg.retail = true;
+  cfg.diag = true;
+  FakeMemory m1, m2;
+  for (uint32_t i = 0; i < h::kSideLength; ++i) {
+    m1.bytes[kS0 + i] = uint8_t(i + 10);
+    m2.bytes[kS0 + i] = uint8_t(i + 10);
+    m1.bytes[kS1 + i] = uint8_t(i + 80);
+    m2.bytes[kS1 + i] = uint8_t(i + 80);
+  }
+  m1.U32(kNm + 64, 10);
+  m2.U32(kNm + 64, 10);
+  // Peers differ ONLY at byte +2 (local model index) on side1:
+  m1.bytes[kS1 + h::kModelOffset] = 19;
+  m2.bytes[kS1 + h::kModelOffset] = 0;
+
+  // Unmasked (retail-only): hashes MUST differ on side1 and total.
+  {
+    FakeSink s1, s2;
+    h::Writer w1(cfg, &s1), w2(cfg, &s2);
+    w1.OnReseed(kGen, 0x1111, kFight, m1, 0, 0, false);
+    w2.OnReseed(kGen, 0x1111, kFight, m2, 0, 0, false);
+    CHECK(s1.file.size() >= 3 && s2.file.size() >= 3);
+    CHECK(s1.file[1] != s2.file[1]);
+  }
+  // Masked (custom_sync): h-lines MUST match identically, while raw diag lines still preserve unmasked bytes.
+  {
+    FakeSink s1, s2;
+    h::Writer w1(cfg, &s1), w2(cfg, &s2);
+    w1.OnReseed(kGen, 0x1111, kFight, m1, 0, 0, true);
+    w2.OnReseed(kGen, 0x1111, kFight, m2, 0, 0, true);
+    CHECK(s1.file.size() >= 3 && s2.file.size() >= 3);
+    CHECK_EQ_STR(s1.file[1], s2.file[1]);
+    CHECK(s1.file[2] != s2.file[2]);  // raw line still records unmasked local bytes
+  }
+  // Masked, but a gameplay byte (+0x24 life) differs: h-lines MUST still detect the divergence!
+  {
+    m2.bytes[kS1 + h::kLifeOffset] ^= 1u;
+    FakeSink s1, s2;
+    h::Writer w1(cfg, &s1), w2(cfg, &s2);
+    w1.OnReseed(kGen, 0x1111, kFight, m1, 0, 0, true);
+    w2.OnReseed(kGen, 0x1111, kFight, m2, 0, 0, true);
+    CHECK(s1.file[1] != s2.file[1]);
+  }
+}
+
 int main(int argc, char** argv) {
   g_tmp = std::filesystem::temp_directory_path() / ("doa4_rp_hash_test_" + std::to_string(_getpid()));
   std::filesystem::remove_all(g_tmp);
@@ -1597,6 +1648,7 @@ int main(int argc, char** argv) {
   TestBetweenQuit();
   TestBetweenClock();
   TestOnline();
+  TestMaskModel();
   std::error_code ec;
   std::filesystem::remove_all(g_tmp, ec);
   if (g_failures == 0) {

@@ -105,24 +105,24 @@ int main() {
   const std::array<uint8_t, 16> server_nonce = Fixed<16>("d0d1d2d3d4d5d6d7d8d9dadbdcdddedf");                     // server_nonce
   const Key32 x25519_shared = Fixed<32>("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");      // x25519_shared
   const std::vector<uint8_t> hello_body = Hex(                                                                  // hello_body
-      "4434524f0100146434726f2d6d312d766563746f722d6275696c648520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98ea"
+      "4434524f0200146434726f2d6d312d766563746f722d6275696c648520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98ea"
       "a9b4e6ac0c1c2c3c4c5c6c7c8c9cacbcccdcecf");
   const Sig64 challenge_sig = Fixed<64>(                                                                        // challenge_sig
-      "5f7b9c572a9cdb07a643ec5eb531e5320cbfcee866ec2c8069c98a18a46a3099297814248ac2614b01e7127a016d754e88bd1a07cbace4c6"
-      "ed4aab7021fb1909");
+      "5249520f20167ccef1013854abfd1be61d2fda7d8749e2c69bba32f6002ce60d6ea41f40917babe2567010a6467a0a19ccdfac44f5a15425"
+      "c900d3501eb19200");
   const std::vector<uint8_t> challenge_body = Hex(                                                              // challenge_body
-      "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4fd0d1d2d3d4d5d6d7d8d9dadbdcdddedf5f7b9c572a9cdb0"
-      "7a643ec5eb531e5320cbfcee866ec2c8069c98a18a46a3099297814248ac2614b01e7127a016d754e88bd1a07cbace4c6ed4aab7021fb19"
-      "09");
+      "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4fd0d1d2d3d4d5d6d7d8d9dadbdcdddedf5249520f20167cc"
+      "ef1013854abfd1be61d2fda7d8749e2c69bba32f6002ce60d6ea41f40917babe2567010a6467a0a19ccdfac44f5a15425c900d3501eb192"
+      "00");
   const Hash64 transcript = Fixed<64>(                                                                          // T
-      "2b8115e95d18011cb2f15e4798809d08a9f13ab36cd57fa07d936d66a854c63a00d3df5f3d45ad2a61700aa9e453caa9f51e2c131cadf633"
-      "52371b760d43e63d");
-  const Key32 session_key = Fixed<32>("167cdfee84449e5931f05cb35cc959c312ae25a44a5b7c1d46ffb4f1b778da0e");        // K
+      "20f021a5d9d5cb5cd370bb028a75be5b1c7c4d6c58cfea527241f89da7a824cd3a2e7948f0501e09338240acd5ed92417eeb4b46cca834a"
+      "baefa7287a5e6de25");
+  const Key32 session_key = Fixed<32>("fb445633f1455a546a2d354581f94e5f67b9a5197995e09a301add71aecc1de1");        // K
   const Sig64 signin_sig = Fixed<64>(                                                                           // signin_sig
-      "0de25ea1581ffa8f7f45de0281cf24a612facf70155513ee8222a899d254b4be30bc42bdfe9044f55257551c725523ccbcc945c52107619c"
-      "c616442fed7ddb0c");
-  const std::vector<uint8_t> ping_frame = Hex("1500000029010000007d8152c8ae4a97f6dea4e8560a981fa5");  // hex (= ping_frame)
-  const std::array<uint8_t, 16> ping_mac = Fixed<16>("7d8152c8ae4a97f6dea4e8560a981fa5");              // ping_mac
+      "5143b83e44cb6964d24c8839d68b3438cb177e201f09d232a3f5561e11186ab841ad4e19a80663ec0479f20007abc02d332608bb069b2c9"
+      "7d8cea6399035c904");
+  const std::vector<uint8_t> ping_frame = Hex("150000002901000000585125b3b036fbedb55b931e39091ef1");  // hex (= ping_frame)
+  const std::array<uint8_t, 16> ping_mac = Fixed<16>("585125b3b036fbedb55b931e39091ef1");              // ping_mac
 
   // The messages the two signatures sign (WIRE.md W1; Go wire.ChallengeSignMsg, wire.SigninSignMsg).
   std::vector<uint8_t> challenge_msg;
