@@ -57,4 +57,21 @@ Route Table::Report(uint32_t object, Kind kind) {
 
 size_t Table::Size() const { return entries_.size(); }
 
+LeaveWho ClassifyLeave(const std::optional<std::vector<uint64_t>>& xuids, uint64_t self_xuid) {
+  if (!xuids || xuids->empty() || self_xuid == 0) return LeaveWho::kUnknown;
+  for (uint64_t x : *xuids) {
+    if (x == self_xuid) return LeaveWho::kSelf;
+  }
+  return LeaveWho::kRemote;
+}
+
+const char* LeaveWhoName(LeaveWho w) {
+  switch (w) {
+    case LeaveWho::kRemote: return "remote";
+    case LeaveWho::kSelf: return "self";
+    case LeaveWho::kUnknown: return "unknown";
+  }
+  return "unknown";
+}
+
 }  // namespace doa4::rpo::sessions

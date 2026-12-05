@@ -26,7 +26,10 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <set>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 static int g_checks = 0;
@@ -256,6 +259,85 @@ void RefusedCreate() {
   CHECK(Is(t.Report(kO3, Kind::kOther), What::kPost, kS3));
 }
 
+void ClassifyLeaveCases() {
+  Group("ClassifyLeaveCases");
+  CHECK(kMaxLeaveXuids == 16u);
+  const uint64_t self = 0x0009000000000053ull;       // player 83, as the user's log
+  const uint64_t other = 0x00090000000000A9ull;      // player 169
+  const uint64_t high_only = 0x0008000000000053ull;  // same low 32 bits as self: must be remote
+  CHECK(ClassifyLeave(std::vector<uint64_t>{other}, self) == LeaveWho::kRemote);
+  CHECK(ClassifyLeave(std::vector<uint64_t>{other, 0x000900000000009Eull}, self) == LeaveWho::kRemote);
+  CHECK(ClassifyLeave(std::vector<uint64_t>{other, self}, self) == LeaveWho::kSelf);   // self not first
+  CHECK(ClassifyLeave(std::vector<uint64_t>{self, other}, self) == LeaveWho::kSelf);   // self not last
+  CHECK(ClassifyLeave(std::vector<uint64_t>{self}, self) == LeaveWho::kSelf);
+  CHECK(ClassifyLeave(std::vector<uint64_t>{high_only}, self) == LeaveWho::kRemote);
+  CHECK(ClassifyLeave(std::vector<uint64_t>{}, self) == LeaveWho::kUnknown);
+  CHECK(ClassifyLeave(std::nullopt, self) == LeaveWho::kUnknown);
+  CHECK(ClassifyLeave(std::vector<uint64_t>{other}, 0) == LeaveWho::kUnknown);
+  CHECK(ClassifyLeave(std::vector<uint64_t>{0}, 0) == LeaveWho::kUnknown);  // self==0 must beat list match
+  CHECK(std::string(LeaveWhoName(LeaveWho::kRemote)) == "remote");
+  CHECK(std::string(LeaveWhoName(LeaveWho::kSelf)) == "self");
+  CHECK(std::string(LeaveWhoName(LeaveWho::kUnknown)) == "unknown");
+}
+
+void ReadLeaveXuidsCases() {
+  Group("ReadLeaveXuidsCases");
+  std::unordered_map<uint32_t, uint32_t> mem;
+  auto read32 = [&](uint32_t addr) -> std::optional<uint32_t> {
+    const auto it = mem.find(addr);
+    if (it == mem.end()) return std::nullopt;
+    return it->second;
+  };
+  // buffer == 0 -> nullopt
+  CHECK(!ReadLeaveXuids(0, read32).has_value());
+  // unreadable header (count or array missing) -> nullopt
+  constexpr uint32_t kBuf = 0x7018F5E0u;
+  constexpr uint32_t kArr = 0x401F62D8u;
+  CHECK(!ReadLeaveXuids(kBuf, read32).has_value());
+  mem[kBuf + 4] = 1;
+  CHECK(!ReadLeaveXuids(kBuf, read32).has_value());  // array ptr unreadable
+  mem[kBuf + 8] = kArr;
+  CHECK(!ReadLeaveXuids(kBuf, read32).has_value());  // entry 0 unreadable
+  // 1 valid entry: big-endian high word then low word
+  mem[kArr + 0] = 0x00090000u;
+  mem[kArr + 4] = 0x000000A9u;
+  {
+    const auto got = ReadLeaveXuids(kBuf, read32);
+    CHECK(got.has_value() && got->size() == 1 && (*got)[0] == 0x00090000000000A9ull);
+  }
+  // low word unreadable -> nullopt
+  mem.erase(kArr + 4);
+  CHECK(!ReadLeaveXuids(kBuf, read32).has_value());
+  // count == 0 -> nullopt
+  mem[kBuf + 4] = 0;
+  CHECK(!ReadLeaveXuids(kBuf, read32).has_value());
+  // array == 0 -> nullopt (even if address 0 were readable)
+  mem[kBuf + 4] = 1;
+  mem[kBuf + 8] = 0;
+  mem[0] = 0x00090000u;
+  mem[4] = 0x00000053u;
+  CHECK(!ReadLeaveXuids(kBuf, read32).has_value());
+  mem.erase(0);
+  mem.erase(4);
+  // exact upper edge: count == 16 accepted
+  mem[kBuf + 4] = 16;
+  mem[kBuf + 8] = kArr;
+  for (uint32_t i = 0; i < 16; ++i) {
+    mem[kArr + 8 * i] = 0x00090000u + i;
+    mem[kArr + 8 * i + 4] = 0x00000100u + i;
+  }
+  {
+    const auto got = ReadLeaveXuids(kBuf, read32);
+    CHECK(got.has_value() && got->size() == 16 && (*got)[0] == 0x0009000000000100ull &&
+          (*got)[15] == 0x0009000F0000010Full);
+  }
+  // count == 17 (> kMaxLeaveXuids) -> nullopt
+  mem[kBuf + 4] = 17;
+  mem[kArr + 8 * 16] = 0x00090010u;
+  mem[kArr + 8 * 16 + 4] = 0x00000110u;
+  CHECK(!ReadLeaveXuids(kBuf, read32).has_value());
+}
+
 }  // namespace
 
 int main() {
@@ -271,6 +353,8 @@ int main() {
   UnknownObject();
   Recreated();
   RefusedCreate();
+  ClassifyLeaveCases();
+  ReadLeaveXuidsCases();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;
