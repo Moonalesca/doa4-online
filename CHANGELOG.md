@@ -3,9 +3,18 @@
 ## 0.4.0 (2026-12-05)
 
 ### New
+- **Unlocked frame rate (120 / 240 FPS):** Added a **Frame rate** option in the Esc menu's **Graphics** tab (with live predicted presentation, 4-bone skinning and shadow prediction, adaptive `BudgetGuard`, and an `F7` presented FPS readout). Works in offline play and DOA4 Online PC netplay sessions (available up to 3x resolution scale; 4x cleanly stands down to 60 FPS).
 - **Custom costumes in DOA ONLINE rooms:** Colour costumes, DOAX2 swimsuits, DOA2U outfits (including hairstyles, underwear variants, and accessories), and unlocked Extras costumes now work across all DOA ONLINE room modes (Single, Survival, Team, Tournament, Tag, Spectators, and the in-room quick Change Character picker).
 - **Per-player costume catalog sync (`kProto = 2`):** Players exchange compact costume catalogs over the server before room membership updates, so anyone who owns the same custom costume renders it regardless of install order while players without it seamlessly see COS. 1 without dummy slots or desyncs.
 - **Mixed-match scene RNG synchronization:** When any active fighter wears a non-retail costume in a DOA ONLINE room, the scene generator is deterministically resynchronized on every fight step while retail-only matches remain byte-identical.
+- **Post-match fighter ready-up / back-out confirmation in DOA ONLINE rooms:** Both fighters now confirm ready-up (or back out) between matches with a 15-second countdown and HUD icons so AFK players no longer stall the room.
+- **Spectator camera icon toggle:** Press the controller **Back** button while spectating in a DOA ONLINE room to toggle the spectator camera icon.
+
+### Fixed
+- **DOA ONLINE avatar lobby chat:** Implemented `XUserMuteListQuery` (`XLIVEBASE 0x0005800E`), fixing typing/sending and receiving chat messages in DOA ONLINE avatar lobbies.
+- **DOA2U costume importer crash with system Python 3.12 installed (#30):** Isolated all conversion worker and step subprocesses (`-X utf8 -E -s -B`) so a system Python 3.12 installation's Windows Registry `PythonPath` can no longer break the bundled Python's `ctypes`/`numpy` import (`DOA2U-importer-49481d58de5b.zip`).
+- **Remote player leave / lobby disconnect bug in DOA ONLINE rooms:** Players no longer get kicked out of their own room or crash the lobby when another member leaves.
+- **Server display name filter:** Tightened server-side name filtering against slurs, lookalike characters, and bypasses.
 
 ## 0.3.10 (2026-12-04)
 
