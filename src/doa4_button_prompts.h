@@ -83,6 +83,11 @@ std::shared_ptr<const afs::Overlay> BuildOverlay(const std::filesystem::path& ga
 std::shared_ptr<const afs::Overlay> BuildOverlayFrom(std::shared_ptr<const afs::Source> spr, Style style,
                                                      std::vector<std::string>* notes, std::string* error);
 
+// For host tests: a w x h cell (RGBA bytes, row by row) redrawn with the built-in icon `icon` (its file stem, such as
+// "switch_button_b") as a restyle draws it there: the cell's art measured, cleared and the icon fitted into its box.
+// Empty when no icon has that name, the cell is not w x h, or it holds no art.
+std::vector<uint8_t> DrawIconInCell(std::string_view icon, const std::vector<uint8_t>& cell_rgba, int w, int h);
+
 // The style this process started with: set once by the app at start-up, read by the Esc menu, which offers a restart
 // while the saved setting differs. kXbox until set.
 void SetRunning(Style style);

@@ -71,6 +71,9 @@ inline void Latch(Aspect running, bool lobby) {
     detail::g_lobby.store(lobby, std::memory_order_release);
   }
 }
+// Back to 16:9 after the latch, when the camera constant could not be written (SetUpUltrawide). Only before any guest code
+// runs, so no copy has read the wide ratio yet.
+inline void FallBackTo16x9() { detail::g_running.store(uint8_t(Aspect::k16x9), std::memory_order_release); }
 inline Aspect Running() { return Aspect(detail::g_running.load(std::memory_order_acquire)); }
 inline bool Lobby() { return detail::g_lobby.load(std::memory_order_acquire); }
 // Whether the ultrawide copies run (any latched ratio but 16:9).

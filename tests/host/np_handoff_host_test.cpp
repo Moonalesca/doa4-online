@@ -350,6 +350,8 @@ static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_imp
                                               "doa4_aspect_ratio", "doa4_skippable_endings",
                                               // never sent: offline only; a session runs the game's rule on its own save copy
                                               "doa4_earned_extra_costumes",
+                                              // never sent: the button pictures of this PC (doa4_button_prompts.h)
+                                              "doa4_button_prompts",
                                               "netplay_port", "netplay_delay_auto", "netplay_delay", "netplay_last_join",
                                               "netplay_match_box", "netplay_upnp",
                                               // local tuning of DOA ONLINE rooms (match-wait Task 5), never carried

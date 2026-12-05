@@ -680,6 +680,7 @@ std::string RestyleCmdlst(std::vector<uint8_t>* xpr, Style style) {
 
 std::shared_ptr<const afs::Overlay> BuildOverlayFrom(std::shared_ptr<const afs::Source> spr, Style style,
                                                      std::vector<std::string>* notes, std::string* error) {
+  error->clear();  // the header's contract: empty unless the archive itself fails
   if (style == Style::kXbox) return nullptr;
   if (!spr) {
     *error = std::string("cannot open ") + kSprArchive + " in the game folder";
@@ -718,6 +719,7 @@ std::shared_ptr<const afs::Overlay> BuildOverlayFrom(std::shared_ptr<const afs::
 std::shared_ptr<const afs::Overlay> BuildOverlay(const std::filesystem::path& game_root,
                                                  std::shared_ptr<const afs::Overlay> over, Style style,
                                                  std::vector<std::string>* notes, std::string* error) {
+  error->clear();
   if (style == Style::kXbox) return nullptr;
   std::shared_ptr<const afs::Source> spr;
   if (over) {
@@ -726,6 +728,23 @@ std::shared_ptr<const afs::Overlay> BuildOverlay(const std::filesystem::path& ga
     spr = afs::FileSource::Open(game_root / kSprArchive);
   }
   return BuildOverlayFrom(std::move(spr), style, notes, error);
+}
+
+std::vector<uint8_t> DrawIconInCell(std::string_view icon, const std::vector<uint8_t>& cell_rgba, int w, int h) {
+  if (w <= 0 || h <= 0 || cell_rgba.size() != size_t(w) * size_t(h) * 4) return {};
+  int id = 0;
+  while (id < kIconCount && icon != kIconData[id].name) ++id;
+  if (id == kIconCount) return {};
+  std::vector<Rgba> px(size_t(w) * size_t(h));
+  for (size_t i = 0; i < px.size(); ++i) {
+    px[i] = Rgba{cell_rgba[4 * i], cell_rgba[4 * i + 1], cell_rgba[4 * i + 2], cell_rgba[4 * i + 3]};
+  }
+  Canvas c = FromRgba(px, uint32_t(w), uint32_t(h));
+  if (!Replace(&c, 0, 0, w, h, IconId(id), "the cell").empty()) return {};
+  std::vector<uint8_t> out;
+  out.reserve(cell_rgba.size());
+  for (const Rgba& p : ToRgbaAll(c)) out.insert(out.end(), {p.r, p.g, p.b, p.a});
+  return out;
 }
 
 void SetRunning(Style style) { g_running.store(uint8_t(style)); }
