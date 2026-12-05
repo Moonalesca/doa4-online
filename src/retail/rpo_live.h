@@ -59,6 +59,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -70,6 +71,7 @@
 #include "rp_meet.h"
 #include "rp_session.h"
 #include "rp_switch.h"
+#include "rpo_catalog.h"
 #include "rpo_client.h"
 #include "rpo_identity.h"
 #include "rpo_net.h"
@@ -539,10 +541,21 @@ struct RoomCounters {
   uint32_t late_deleted = 0, late_left = 0, late_dropped = 0, expired = 0;
   uint32_t rooms_cut = 0, rooms_dropped = 0;
   uint32_t members_dropped = 0, rooms_gone = 0;
+  uint32_t catalogs_dropped = 0, catalogs_bad = 0;
   uint32_t heartbeats = 0, recreates = 0, rejoins = 0, rtt_reports = 0, set_tickets = 0;
   uint32_t reposts = 0, undelivered = 0;  // R106, R107
 };
 RoomCounters Counters();
+
+// Custom costumes (spec §5.1-5.2): thread-safe local catalog index + room-scoped decoded remote peer catalogs.
+// SetLocalCatalogIndex stores the local index and encoded bytes (passed to ClientConfig::initial_catalog at
+// AtPostSetup, and pushed live via Client::SetLocalCatalog if a live online client exists). LocalCatalogIndex returns
+// nullptr until SetLocalCatalogIndex is called. MemberCatalogCopy and AnyRemoteOutfits read the current room's
+// decoded peer catalogs (cleared on room exit / sid switch, pruned when MEMBERS drops a departed member).
+void SetLocalCatalogIndex(catalog::LocalIndex index, std::vector<uint8_t> encoded);
+std::shared_ptr<const catalog::LocalIndex> LocalCatalogIndex();
+std::optional<catalog::Catalog> MemberCatalogCopy(uint32_t number);
+bool AnyRemoteOutfits();
 
 // The 8 bytes of a session id on the wire: the XNKID the game sees, big-endian; and back.
 wire::Sid SidBytes(uint64_t sid);

@@ -86,6 +86,21 @@ std::optional<int> Variant0Model(const GuestBytes& guest, int character, int cos
 // DimsOf(character, Variant0Model(...)), or null.
 const Dims* DimsAt(const GuestBytes& guest, int character, int costume);
 
+// Remote-peer DOA2U outfit dimensions for shared select inside DOA ONLINE rooms (Task 5):
+// When `handled == true` (a remote player slot in a DOA ONLINE room), `dims` is returned directly without falling
+// back to this PC's local `g_outfits`. When `handled == false` (local player or offline), `DimsForPlayer` falls back
+// to `DimsAt(guest, character, costume)`.
+struct DimsQuery {
+  bool handled = false;
+  std::optional<Dims> dims;
+};
+using RemoteDimsFn = std::function<DimsQuery(int player, int character, int costume)>;
+using RemoteAnyFn = std::function<bool()>;
+void SetRemoteDimsProvider(RemoteDimsFn dims_fn, RemoteAnyFn any_fn);
+void ClearRemoteDimsProvider();
+bool AnyOutfitsOrRemote();
+std::optional<Dims> DimsForPlayer(const GuestBytes& guest, int player, int character, int costume);
+
 // The registry's fill (finding 7): from Apply's ACCEPTED rows (`applied`), each mapped to its list entry by
 // `applied_rows` (cc::AppliedRows: applied[j] is the row of list[applied_rows[j]]), the (first model, Dims) pairs per
 // character of every format 2 outfit with U > 1 or R > 1. A colour slot, a format 1 costume and a 1 x 1 outfit give

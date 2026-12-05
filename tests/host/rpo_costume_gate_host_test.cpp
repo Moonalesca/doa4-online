@@ -53,13 +53,16 @@ using doa4::costumes::Applied;
 
 // ---- part 0: the production initial values (no reset has run) ----
 static void InitialValues() {
+  CHECK(!gate::InRoom());
   CHECK(!gate::RetailOnly());
-  CHECK(!gate::TakeOverlay());
+  CHECK(!gate::MatchCustomSync());
   CHECK(!gate::RetailMaxCaptured() && gate::CapturedRetailMax() == nullptr);
   CHECK(gate::CapturedLoadFacts() == nullptr);
   CHECK(gate::CapturedRetailSelect() == nullptr);
   gate::OnRoomLeft();  // a leave with no room: still off
+  CHECK(!gate::InRoom());
   CHECK(!gate::RetailOnly());
+  CHECK(!gate::MatchCustomSync());
 }
 
 // ---- B2: the host generator (HostDraw31; SeedHostDrawForTest is the seam) ----
@@ -109,56 +112,26 @@ static void HostDraws() {
   }
 }
 
-// ---- the room flag and the overlay ----
+// ---- the room flag and match custom_sync ----
 static void RoomFlag() {
   gate::ResetForTest();
-  CHECK(!gate::RetailOnly());
+  CHECK(!gate::InRoom() && !gate::RetailOnly() && !gate::MatchCustomSync());
   gate::OnRoomEntered();
-  CHECK(gate::RetailOnly());
+  CHECK(gate::InRoom() && gate::RetailOnly());
+  gate::SetMatchCustomSync(true);
+  CHECK(gate::MatchCustomSync());
   gate::OnRoomLeft();
-  CHECK(!gate::RetailOnly());
+  CHECK(!gate::InRoom() && !gate::RetailOnly());
+  CHECK(!gate::MatchCustomSync());  // cleared on OnRoomLeft
   gate::OnRoomEntered();
-  CHECK(gate::RetailOnly());
+  CHECK(gate::InRoom() && gate::RetailOnly());
+  gate::SetMatchCustomSync(true);
   gate::OnRoomEntered();  // entered again without a leave (a second create): still on
-  CHECK(gate::RetailOnly());
+  CHECK(gate::InRoom() && gate::RetailOnly());
   gate::OnRoomLeft();
-  CHECK(!gate::RetailOnly());
+  CHECK(!gate::InRoom() && !gate::RetailOnly() && !gate::MatchCustomSync());
   gate::OnRoomLeft();  // a second leave: still off
-  CHECK(!gate::RetailOnly());
-}
-
-static void Overlay() {
-  gate::ResetForTest();
-  CHECK(!gate::TakeOverlay());  // nothing entered yet
-  gate::OnRoomEntered();
-  CHECK(gate::TakeOverlay());   // once after the first entry
-  CHECK(!gate::TakeOverlay());  // not on the next call
-  gate::OnRoomLeft();
-  CHECK(!gate::TakeOverlay());
-  gate::OnRoomEntered();        // a second entry: not again
-  CHECK(!gate::TakeOverlay());
-  gate::OnRoomLeft();
-  gate::OnRoomEntered();
-  CHECK(!gate::TakeOverlay());
-  // two entries before the first take: still one overlay
-  gate::ResetForTest();
-  gate::OnRoomEntered();
-  gate::OnRoomLeft();
-  gate::OnRoomEntered();
-  CHECK(gate::TakeOverlay());
-  CHECK(!gate::TakeOverlay());
-  // fix round 2 (review F7): a first entry undone before the take (an undelivered create or join) shows nothing with
-  // no room behind it; the overlay stays owed and shows at the next room actually entered, once
-  gate::ResetForTest();
-  gate::OnRoomEntered();
-  gate::OnRoomLeft();
-  CHECK(!gate::TakeOverlay());
-  CHECK(!gate::TakeOverlay());
-  gate::OnRoomEntered();
-  CHECK(gate::TakeOverlay());
-  CHECK(!gate::TakeOverlay());
-  CHECK(gate::kOverlayMs == 8000);
-  CHECK(std::string_view(gate::kOverlayText) == "DOA ONLINE: retail costumes only in this version");
+  CHECK(!gate::InRoom() && !gate::RetailOnly());
   CHECK(std::string_view(gate::kNoTablesText) == "DOA ONLINE is offline: costume tables could not be read.");
 }
 
@@ -698,25 +671,683 @@ static void Digest() {  // the published FNV-1a 64 test values
   CHECK(digest("foobar") == 0x85944171f73967e8ull);
 }
 
+// ---- Task 5: room catalog rows, snapshots, RANDOM pool, shared-select slot mapping, local catalog builder ----
+static std::array<uint8_t, 20> FakeHash(uint8_t seed) {
+  std::array<uint8_t, 20> h{};
+  for (size_t i = 0; i < h.size(); ++i) h[i] = uint8_t(seed + i * 3 + 1);
+  return h;
+}
+
+static void RoomCatalogParity() {
+  namespace cat = doa4::rpo::catalog;
+  const gate::RetailSelect s = Select();
+  const gate::RetailMax m = SelectMax();
+
+  // Empty/null catalog matches retail unlock parity identically.
+  {
+    std::vector<uint8_t> r_fixed(25, 0), r_null(25, 0), r_empty(25, 0);
+    gate::WriteFixedRow(r_fixed, s, m);
+    gate::WriteRoomRow(r_null, s, m, nullptr);
+    cat::Catalog empty;
+    gate::WriteRoomRow(r_empty, s, m, &empty);
+    CHECK(r_null == r_fixed && r_empty == r_fixed);
+
+    std::vector<uint8_t> s_fixed(36, 0x5A), s_null(36, 0x5A), s_empty(36, 0x5A);
+    CHECK(gate::WriteFixedSnapshot(s_fixed, s, m));
+    CHECK(gate::WriteRoomSnapshot(s_null, s, m, nullptr));
+    CHECK(gate::WriteRoomSnapshot(s_empty, s, m, &empty));
+    CHECK(s_null == s_fixed && s_empty == s_fixed);
+  }
+
+  // Non-empty catalog: char 5 (retail max 4) gets 2 appended + 1 replaced (= 6); char 7 (retail max 10) gets 1 retail
+  // addition (= 11); Alpha-152 (0x10) stays locked even if a catalog entry were present; char 24 (not open) stays 1;
+  // cap at 255 checked on a high retail max.
+  cat::Catalog custom;
+  custom.entries.push_back({5, cat::EntryKind::kCustomReplaced, 1, 20, 1, 1, FakeHash(1), 0});
+  custom.entries.push_back({5, cat::EntryKind::kCustomAppended, 4, 21, 2, 3, FakeHash(2), 0});
+  custom.entries.push_back({5, cat::EntryKind::kCustomAppended, 5, 27, 1, 1, FakeHash(3), 0});
+  custom.entries.push_back({7, cat::EntryKind::kRetailAddition, 10, 3, 1, 1, {}, 3});
+  custom.entries.push_back({gate::kAlpha152Char, cat::EntryKind::kCustomAppended, 21, 40, 1, 1, FakeHash(4), 0});
+  custom.entries.push_back({kNotInGridMax3, cat::EntryKind::kCustomAppended, 3, 41, 1, 1, FakeHash(5), 0});
+
+  {
+    std::vector<uint8_t> row(25, 0);
+    gate::WriteRoomRow(row, s, m, &custom);
+    CHECK(row[5] == uint8_t(kMaxima[5] + 2));  // 4 + 2 appended; replaced does not increase count
+    CHECK(row[7] == uint8_t(kMaxima[7] + 1));  // 10 + 1 retail addition
+    CHECK(row[0] == kMaxima[0]);               // untouched retail max
+    CHECK(row[gate::kAlpha152Char] == 1);      // Alpha-152 stays locked
+    CHECK(row[kNotInGridMax3] == 1);           // non-open char stays min(1, max)
+  }
+
+  // Cap at 255
+  {
+    gate::RetailMax high = m;
+    high.by_character[5] = 254;
+    std::vector<uint8_t> row(25, 0);
+    gate::WriteRoomRow(row, s, high, &custom);
+    CHECK(row[5] == 255);
+  }
+
+  // WriteSharedRoomRow: with peer catalog uses TotalCountFor; without peer catalog keeps max(received, RetailMax).
+  {
+    std::vector<uint8_t> row(25, 2);
+    row[5] = 19;  // peer sent 19 in snapshot
+    row[gate::kAlpha152Char] = 9;
+    gate::WriteSharedRoomRow(row, s, m, nullptr);
+    CHECK(row[5] == 19);                       // kept received count > RetailMax
+    CHECK(row[7] == kMaxima[7]);               // raised low received count 2 -> RetailMax 10
+    CHECK(row[gate::kAlpha152Char] == 1);      // Alpha-152 locked
+    CHECK(row[kNotInGridMax3] == 1);
+
+    // When peer catalog IS present, TotalCountFor wins even if snapshot had fewer or more
+    row[5] = 2;
+    row[7] = 50;
+    gate::WriteSharedRoomRow(row, s, m, &custom);
+    CHECK(row[5] == uint8_t(kMaxima[5] + 2));
+    CHECK(row[7] == uint8_t(kMaxima[7] + 1));
+    CHECK(row[gate::kAlpha152Char] == 1);
+  }
+
+  // WriteRoomSnapshot
+  {
+    std::vector<uint8_t> snap(36, 0x5A);
+    CHECK(gate::WriteRoomSnapshot(snap, s, m, &custom));
+    CHECK(snap[0] == 0x5A && snap[1] == 0x5A && snap[25] == 1 && snap[26] == 1);
+    CHECK(snap[2 + kAlphaProfile] == 0);
+    bool ok = true;
+    for (size_t i = 0; i < gate::kProfileChars; ++i) {
+      const uint8_t c = s.profile_char[i];
+      const uint8_t want = ExpectOpen(c) ? cat::TotalCountFor(&custom, c, kMaxima[c]) : uint8_t(0);
+      ok = ok && snap[2 + i] == want;
+    }
+    CHECK(ok);
+    std::vector<uint8_t> bad(35, 0x5A);
+    CHECK(!gate::WriteRoomSnapshot(bad, s, m, &custom) && bad == std::vector<uint8_t>(35, 0x5A));
+  }
+
+  // RandomPoolForRoom
+  {
+    CHECK(gate::RandomPoolForRoom(5, 10, m, &custom) == uint32_t(kMaxima[5] + 2));  // importer includes custom
+    CHECK(gate::RandomPoolForRoom(5, 5, m, &custom) == 5);                          // count below total
+    CHECK(gate::RandomPoolForRoom(5, 10, m, nullptr) == kMaxima[5]);                // non-importer stays retail
+    CHECK(gate::RandomPoolForRoom(5, 0, m, &custom) == 1);                          // >= 1
+    CHECK(gate::RandomPoolForRoom(200, 10, m, &custom) == 1);                       // out of bounds >= 1
+    gate::RetailMax high = m;
+    high.by_character[5] = 254;
+    CHECK(gate::RandomPoolForRoom(5, 300, high, &custom) == 255);                   // capped at 255
+  }
+}
+
+static void SharedSelectSlotMapping() {
+  // Single (is_tag = false): 2 members
+  CHECK(gate::SelectSlotForMember(0, 2, false, false) == 0);
+  CHECK(gate::SelectSlotForMember(1, 2, false, false) == 1);
+  CHECK(gate::SelectSlotForMember(0, 2, true, false) == 1);
+  CHECK(gate::SelectSlotForMember(1, 2, true, false) == 0);
+  CHECK(gate::MemberForSelectSlot(0, false, false, false, false) == 0);
+  CHECK(gate::MemberForSelectSlot(1, false, false, false, false) == 1);
+  CHECK(gate::MemberForSelectSlot(0, false, true, false, false) == 1);
+  CHECK(gate::MemberForSelectSlot(1, false, true, false, false) == 0);
+  CHECK(gate::MemberForSelectSlot(2, false, false, false, false) == -1);
+
+  // 2P Tag: team0_2p=false, team1_2p=false -> partner slots share owner with lead slot
+  CHECK(gate::MemberForSelectSlot(0, true, false, false, false) == 0);
+  CHECK(gate::MemberForSelectSlot(1, true, false, false, false) == 1);
+  CHECK(gate::MemberForSelectSlot(2, true, false, false, false) == 0);
+  CHECK(gate::MemberForSelectSlot(3, true, false, false, false) == 1);
+  CHECK(gate::MemberForSelectSlot(0, true, true, false, false) == 1);
+  CHECK(gate::MemberForSelectSlot(1, true, true, false, false) == 0);
+  CHECK(gate::MemberForSelectSlot(2, true, true, false, false) == 1);
+  CHECK(gate::MemberForSelectSlot(3, true, true, false, false) == 0);
+
+  // 3P Tag: team0_2p=true, team1_2p=false (swap=0 -> {0,2,1}; swap=1 -> {1,0,2})
+  CHECK(gate::MemberForSelectSlot(0, true, false, true, false) == 0);
+  CHECK(gate::MemberForSelectSlot(1, true, false, true, false) == 2);
+  CHECK(gate::MemberForSelectSlot(2, true, false, true, false) == 1);
+  CHECK(gate::MemberForSelectSlot(3, true, false, true, false) == 2);
+  CHECK(gate::MemberForSelectSlot(0, true, true, true, false) == 1);
+  CHECK(gate::MemberForSelectSlot(1, true, true, true, false) == 0);
+  CHECK(gate::MemberForSelectSlot(2, true, true, true, false) == 2);
+  CHECK(gate::MemberForSelectSlot(3, true, true, true, false) == 0);
+
+  // 3P Tag: team0_2p=false, team1_2p=true (swap=0 -> {0,1,3}; swap=1 -> {1,3,0})
+  CHECK(gate::MemberForSelectSlot(0, true, false, false, true) == 0);
+  CHECK(gate::MemberForSelectSlot(1, true, false, false, true) == 1);
+  CHECK(gate::MemberForSelectSlot(2, true, false, false, true) == 0);
+  CHECK(gate::MemberForSelectSlot(3, true, false, false, true) == 2);
+  CHECK(gate::MemberForSelectSlot(0, true, true, false, true) == 2);
+  CHECK(gate::MemberForSelectSlot(1, true, true, false, true) == 0);
+  CHECK(gate::MemberForSelectSlot(2, true, true, false, true) == 2);
+  CHECK(gate::MemberForSelectSlot(3, true, true, false, true) == 1);
+
+  // 4P Tag: team0_2p=true, team1_2p=true (swap=0 -> {0,2,1,3}; swap=1 -> {1,3,0,2})
+  CHECK(gate::MemberForSelectSlot(0, true, false, true, true) == 0);
+  CHECK(gate::MemberForSelectSlot(1, true, false, true, true) == 2);
+  CHECK(gate::MemberForSelectSlot(2, true, false, true, true) == 1);
+  CHECK(gate::MemberForSelectSlot(3, true, false, true, true) == 3);
+  CHECK(gate::MemberForSelectSlot(0, true, true, true, true) == 2);
+  CHECK(gate::MemberForSelectSlot(1, true, true, true, true) == 0);
+  CHECK(gate::MemberForSelectSlot(2, true, true, true, true) == 3);
+  CHECK(gate::MemberForSelectSlot(3, true, true, true, true) == 1);
+
+  CHECK(gate::MemberForSelectSlot(-1, true, false, false, false) == -1);
+  CHECK(gate::MemberForSelectSlot(4, true, false, false, false) == -1);
+}
+
+static void LocalCatalogBuilder() {
+  namespace cat = doa4::rpo::catalog;
+  const gate::RetailMax m = SelectMax();  // Helena(7)=10, Kokoro(10)=15, Christie(20)=25, Alpha(16)=21
+  const std::vector<gate::LocalAppliedItem> applied = {
+      {cat::kHelenaChar, 10, 30, false, 2, 3, FakeHash(10)},      // DOA2U outfit on Helena (2x3)
+      {cat::kHelenaChar, 11, 36, false, 1, 1, FakeHash(11)},      // DOAX2 suit on Helena
+      {cat::kKokoroChar, 15, 40, false, 1, 1, FakeHash(12)},      // colour slot on Kokoro
+      {cat::kChristieChar, 25, 50, false, 4, 2, FakeHash(13)},    // DOA2U outfit on Christie
+      {cat::kAlpha152Char, 1, 60, true, 1, 1, FakeHash(14)},      // Alpha-152 red: MUST be excluded
+      {cat::kAlpha152Char, 21, 61, false, 1, 1, FakeHash(15)},    // Alpha-152 appended: MUST be excluded
+      {5, 1, 70, true, 1, 1, FakeHash(16)},                       // replacing extra on Kasumi
+  };
+
+  // Extras OFF: appended costumes start right at RetailMax[c].
+  {
+    const cat::Catalog c = gate::BuildLocalCatalog(m, {false, false, false}, applied);
+    CHECK(c.entries.size() == 5);
+    const auto* hel_o = cat::FindByCostume(c, cat::kHelenaChar, m.by_character[cat::kHelenaChar]);
+    const auto* hel_s = cat::FindByCostume(c, cat::kHelenaChar, uint8_t(m.by_character[cat::kHelenaChar] + 1));
+    CHECK(hel_o != nullptr && hel_o->kind == cat::EntryKind::kCustomAppended && hel_o->first_model == 30 &&
+          hel_o->underwear == 2 && hel_o->rows == 3 && hel_o->identity == FakeHash(10));
+    CHECK(hel_s != nullptr && hel_s->first_model == 36 && hel_s->identity == FakeHash(11));
+    const auto* kok = cat::FindByCostume(c, cat::kKokoroChar, m.by_character[cat::kKokoroChar]);
+    CHECK(kok != nullptr && kok->first_model == 40 && kok->identity == FakeHash(12));
+    const auto* chr = cat::FindByCostume(c, cat::kChristieChar, m.by_character[cat::kChristieChar]);
+    CHECK(chr != nullptr && chr->first_model == 50 && chr->underwear == 4 && chr->rows == 2);
+    const auto* kas = cat::FindByCostume(c, 5, 1);
+    CHECK(kas != nullptr && kas->kind == cat::EntryKind::kCustomReplaced && kas->first_model == 70);
+    // Alpha-152 excluded
+    CHECK(cat::FindByModel(c, cat::kAlpha152Char, 60).entry == nullptr);
+    CHECK(cat::FindByModel(c, cat::kAlpha152Char, 61).entry == nullptr);
+    // Encodes & decodes cleanly
+    const std::vector<uint8_t> enc = cat::Encode(c);
+    CHECK(!enc.empty());
+    const std::optional<cat::Catalog> dec = cat::Decode(enc);
+    CHECK(dec.has_value() && *dec == c);
+  }
+
+  // Extras ON: Helena (+1), Kokoro (+2), Christie (+1) shift appended costume_index accordingly!
+  {
+    const cat::Catalog c = gate::BuildLocalCatalog(m, {true, true, true}, applied);
+    CHECK(c.entries.size() == 9);  // 5 custom + 4 retail additions (1 Helena, 2 Kokoro, 1 Christie)
+    const uint8_t h0 = m.by_character[cat::kHelenaChar];
+    const auto* hel_ex = cat::FindByCostume(c, cat::kHelenaChar, h0);
+    const auto* hel_o = cat::FindByCostume(c, cat::kHelenaChar, uint8_t(h0 + 1));
+    const auto* hel_s = cat::FindByCostume(c, cat::kHelenaChar, uint8_t(h0 + 2));
+    CHECK(hel_ex != nullptr && hel_ex->kind == cat::EntryKind::kRetailAddition && hel_ex->retail_model == 3 &&
+          hel_ex->first_model == 3);
+    CHECK(hel_o != nullptr && hel_o->first_model == 30 && hel_o->costume_index == uint8_t(h0 + 1));
+    CHECK(hel_s != nullptr && hel_s->first_model == 36 && hel_s->costume_index == uint8_t(h0 + 2));
+
+    const uint8_t k0 = m.by_character[cat::kKokoroChar];
+    const auto* kok_ex0 = cat::FindByCostume(c, cat::kKokoroChar, k0);
+    const auto* kok_ex1 = cat::FindByCostume(c, cat::kKokoroChar, uint8_t(k0 + 1));
+    const auto* kok_c = cat::FindByCostume(c, cat::kKokoroChar, uint8_t(k0 + 2));
+    CHECK(kok_ex0 != nullptr && kok_ex0->kind == cat::EntryKind::kRetailAddition && kok_ex0->retail_model == 8);
+    CHECK(kok_ex1 != nullptr && kok_ex1->kind == cat::EntryKind::kRetailAddition && kok_ex1->retail_model == 3);
+    CHECK(kok_c != nullptr && kok_c->first_model == 40 && kok_c->costume_index == uint8_t(k0 + 2));
+
+    const uint8_t ch0 = m.by_character[cat::kChristieChar];
+    const auto* chr_ex = cat::FindByCostume(c, cat::kChristieChar, ch0);
+    const auto* chr_o = cat::FindByCostume(c, cat::kChristieChar, uint8_t(ch0 + 1));
+    CHECK(chr_ex != nullptr && chr_ex->kind == cat::EntryKind::kRetailAddition && chr_ex->retail_model == 5);
+    CHECK(chr_o != nullptr && chr_o->first_model == 50 && chr_o->costume_index == uint8_t(ch0 + 1));
+
+    const std::vector<uint8_t> enc = cat::Encode(c);
+    CHECK(!enc.empty());
+    const std::optional<cat::Catalog> dec = cat::Decode(enc);
+    CHECK(dec.has_value() && *dec == c);
+  }
+}
+
+// ---- Fix Round 1: RemoteCommitVariant, OwnerCanonicalModelForCostume, ResolveMatchFighters, RoomRandomPick ----
+static void RemoteCommitVariantTests() {
+  namespace cat = doa4::rpo::catalog;
+  const gate::RetailMax m = SelectMax();  // char 5 retail_max = 4
+
+  cat::Catalog peer_cat;
+  peer_cat.entries.push_back({5, cat::EntryKind::kCustomAppended, 4, 21, 2, 3, FakeHash(20), 0});  // 6 variants (0..5)
+  peer_cat.entries.push_back({5, cat::EntryKind::kCustomAppended, 130, 30, 1, 1, FakeHash(21), 0});  // >= 128 costume
+
+  // DOA2U outfit in peer catalog: preserves/clamps against peer's U * R (6 -> 0..5).
+  CHECK(gate::RemoteCommitVariant(&peer_cat, m, 4, 5, 4, 4, 0xFF) == std::optional<uint8_t>(4));
+  CHECK(gate::RemoteCommitVariant(&peer_cat, m, 4, 5, 4, 99, 0xFF) == std::optional<uint8_t>(5));
+  CHECK(gate::RemoteCommitVariant(&peer_cat, m, 4, 5, 4, -2, 0xFF) == std::optional<uint8_t>(0));
+
+  // Costume >= 128 (extsb sign-extension edge): masked u8 130 matches peer entry cleanly.
+  CHECK(gate::RemoteCommitVariant(&peer_cat, m, 4, 5, 130, 0, 0xFF) == std::optional<uint8_t>(0));
+
+  // Non-DOA2U custom costume (or missing peer catalog) where sub_82525848 read var[c][costume]==0 OOB and wrote 0xFF:
+  // MUST clear 0xFF -> 0 even when !peer_cat or !entry!
+  CHECK(gate::RemoteCommitVariant(nullptr, m, 4, 5, 6, 0, 0xFF) == std::optional<uint8_t>(0));
+  CHECK(gate::RemoteCommitVariant(&peer_cat, m, 4, 5, 6, 0, 0xFF) == std::optional<uint8_t>(0));
+  CHECK(gate::RemoteCommitVariant(&peer_cat, m, 4, 5, 6, 0, 2) == std::optional<uint8_t>(0));  // costume >= retail_max
+
+  // Pure retail costume within both retail_max and local_max with valid written_byte: untouched (nullopt).
+  CHECK(!gate::RemoteCommitVariant(&peer_cat, m, 4, 5, 2, 1, 1).has_value());
+  CHECK(!gate::RemoteCommitVariant(nullptr, m, 4, 5, 2, 0, 0).has_value());
+  // Even on a retail index, if written_byte is 0xFF (degenerate), clear to 0.
+  CHECK(gate::RemoteCommitVariant(nullptr, m, 4, 5, 2, 0, 0xFF) == std::optional<uint8_t>(0));
+}
+
+static void OwnerCanonicalModelTests() {
+  namespace cat = doa4::rpo::catalog;
+  const gate::RetailMax m = SelectMax();
+
+  cat::Catalog peer_cat;
+  peer_cat.entries.push_back({5, cat::EntryKind::kCustomReplaced, 1, 19, 1, 1, FakeHash(30), 0});
+  peer_cat.entries.push_back({5, cat::EntryKind::kCustomAppended, 4, 21, 2, 3, FakeHash(31), 0});
+  peer_cat.entries.push_back({7, cat::EntryKind::kRetailAddition, 10, 3, 1, 1, {}, 3});
+
+  // Custom appended with DOA2U variant: owner's first_model + clamped variant (never host-local!).
+  CHECK(gate::OwnerCanonicalModelForCostume(&peer_cat, m, 5, 4, 0, 2) == 21);
+  CHECK(gate::OwnerCanonicalModelForCostume(&peer_cat, m, 5, 4, 4, 2) == 25);
+  CHECK(gate::OwnerCanonicalModelForCostume(&peer_cat, m, 5, 4, 99, 2) == 26);  // clamped to 21 + 5
+  // Custom replaced: owner's first_model.
+  CHECK(gate::OwnerCanonicalModelForCostume(&peer_cat, m, 5, 1, 0, 2) == 19);
+  // Extras retail addition: retail_model (3).
+  CHECK(gate::OwnerCanonicalModelForCostume(&peer_cat, m, 7, 10, 0, 0) == 3);
+  // Pure retail costume (no catalog entry): fallback retail model.
+  CHECK(gate::OwnerCanonicalModelForCostume(&peer_cat, m, 5, 0, 0, 7) == 7);
+  // Missing peer catalog: fallback model.
+  CHECK(gate::OwnerCanonicalModelForCostume(nullptr, m, 5, 4, 0, 7) == 7);
+}
+
+static void MatchFighterResolutionTests() {
+  namespace cat = doa4::rpo::catalog;
+  constexpr uint64_t kHostXuid = 0x1001;
+  constexpr uint64_t kJoinerXuid = 0x1002;
+  constexpr uint64_t kSpecXuid = 0x1003;
+  const auto hash_a = FakeHash(40);
+  const auto hash_b = FakeHash(41);
+
+  cat::LocalStartupFacts facts;
+  for (size_t c = 0; c < cat::kCharCount; ++c) {
+    facts.retail_max[c] = kMaxima[c];
+    facts.retail_first_model[c] = uint8_t(c == 5 ? 2 : 0);  // Kasumi's COS 1 model = 2
+    facts.image_records[c] = 16;
+  }
+
+  // Host has custom costume A at model 20 (costume 4).
+  cat::Catalog host_cat;
+  host_cat.entries.push_back({5, cat::EntryKind::kCustomAppended, 4, 20, 2, 2, hash_a, 0});
+  const cat::LocalIndex host_idx = cat::BuildLocalIndex(host_cat, facts);
+
+  // Joiner ALSO has custom costume A, but installed at model 35 (different local slot!), plus B at model 40.
+  cat::Catalog joiner_cat;
+  joiner_cat.entries.push_back({5, cat::EntryKind::kCustomAppended, 4, 35, 2, 2, hash_a, 0});
+  joiner_cat.entries.push_back({13, cat::EntryKind::kCustomAppended, 16, 40, 1, 1, hash_b, 0});
+  const cat::LocalIndex joiner_idx = cat::BuildLocalIndex(joiner_cat, facts);
+
+  // Spectator has 0 custom costumes.
+  cat::Catalog spec_cat;
+  const cat::LocalIndex spec_idx = cat::BuildLocalIndex(spec_cat, facts);
+
+  const auto lookup = [&](uint64_t xuid) -> std::optional<cat::Catalog> {
+    if (xuid == kHostXuid) return host_cat;
+    if (xuid == kJoinerXuid) return joiner_cat;
+    if (xuid == kSpecXuid) return spec_cat;
+    return std::nullopt;
+  };
+
+  // Case 1: Host wears custom A variant 2 (owner_model = 22); Joiner wears retail Ayane model 1.
+  // Packet 23 carries owner-canonical models {22, 1} to ALL THREE peers.
+  {
+    const gate::MatchFighterSlot wire[2] = {
+        {kHostXuid, 5, 22},
+        {kJoinerXuid, 13, 1},
+    };
+    const gate::MatchResolution on_host = gate::ResolveMatchFighters(wire, kHostXuid, &host_idx, lookup);
+    const gate::MatchResolution on_joiner = gate::ResolveMatchFighters(wire, kJoinerXuid, &joiner_idx, lookup);
+    const gate::MatchResolution on_spec = gate::ResolveMatchFighters(wire, kSpecXuid, &spec_idx, lookup);
+
+    CHECK(on_host.local_models[0] == 22 && on_host.local_models[1] == 1 && on_host.needs_custom_sync);
+    CHECK(on_joiner.local_models[0] == 37 && on_joiner.local_models[1] == 1 && on_joiner.needs_custom_sync);
+    CHECK(on_spec.local_models[0] == 2 && on_spec.local_models[1] == 1 && on_spec.needs_custom_sync);
+  }
+
+  // Case 2: Joiner wears custom B (model 40) that Host does NOT own; Spectator has neither.
+  // Host must NOT erase Joiner's model 40 on the wire, and ALL THREE peers compute needs_custom_sync == true.
+  {
+    const gate::MatchFighterSlot wire[2] = {
+        {kHostXuid, 5, 2},     // Host retail COS 1
+        {kJoinerXuid, 13, 40}, // Joiner custom B
+    };
+    const gate::MatchResolution on_host = gate::ResolveMatchFighters(wire, kHostXuid, &host_idx, lookup);
+    const gate::MatchResolution on_joiner = gate::ResolveMatchFighters(wire, kJoinerXuid, &joiner_idx, lookup);
+    const gate::MatchResolution on_spec = gate::ResolveMatchFighters(wire, kSpecXuid, &spec_idx, lookup);
+
+    CHECK(on_host.local_models[0] == 2 && on_host.local_models[1] == 0 && on_host.needs_custom_sync);
+    CHECK(on_joiner.local_models[0] == 2 && on_joiner.local_models[1] == 40 && on_joiner.needs_custom_sync);
+    CHECK(on_spec.local_models[0] == 2 && on_spec.local_models[1] == 0 && on_spec.needs_custom_sync);
+  }
+
+  // Case 3: Pure retail match -> all three peers keep retail models and needs_custom_sync == false.
+  {
+    const gate::MatchFighterSlot wire[2] = {
+        {kHostXuid, 5, 2},
+        {kJoinerXuid, 13, 1},
+    };
+    const gate::MatchResolution on_host = gate::ResolveMatchFighters(wire, kHostXuid, &host_idx, lookup);
+    const gate::MatchResolution on_joiner = gate::ResolveMatchFighters(wire, kJoinerXuid, &joiner_idx, lookup);
+    const gate::MatchResolution on_spec = gate::ResolveMatchFighters(wire, kSpecXuid, &spec_idx, lookup);
+
+    CHECK(on_host.local_models[0] == 2 && on_host.local_models[1] == 1 && !on_host.needs_custom_sync);
+    CHECK(on_joiner.local_models[0] == 2 && on_joiner.local_models[1] == 1 && !on_joiner.needs_custom_sync);
+    CHECK(on_spec.local_models[0] == 2 && on_spec.local_models[1] == 1 && !on_spec.needs_custom_sync);
+  }
+
+  // Case 4: 4-fighter Tag match where slot 3 (Joiner's partner) wears custom B -> all peers agree needs_custom_sync == true.
+  {
+    const gate::MatchFighterSlot wire[4] = {
+        {kHostXuid, 5, 2},
+        {kJoinerXuid, 13, 1},
+        {kHostXuid, 7, 0},
+        {kJoinerXuid, 13, 40},
+    };
+    const gate::MatchResolution on_host = gate::ResolveMatchFighters(wire, kHostXuid, &host_idx, lookup);
+    const gate::MatchResolution on_joiner = gate::ResolveMatchFighters(wire, kJoinerXuid, &joiner_idx, lookup);
+    const gate::MatchResolution on_spec = gate::ResolveMatchFighters(wire, kSpecXuid, &spec_idx, lookup);
+
+    CHECK(on_host.local_models[3] == 0 && on_host.needs_custom_sync);
+    CHECK(on_joiner.local_models[3] == 40 && on_joiner.needs_custom_sync);
+    CHECK(on_spec.local_models[3] == 0 && on_spec.needs_custom_sync);
+  }
+
+  // Case 5 (Fix Round 1 — Bayman charId == 24, last block in image):
+  // With bounded image_records[24] populated (e.g. 2 retail models: COS 1 = model 0, COS 2 = model 1):
+  // - Retail Bayman COS 1 & COS 2 resolve cleanly with is_non_retail == false and symmetric needs_custom_sync == false
+  //   on owner, remote opponent, and spectator.
+  // - Out-of-range Bayman custom model (>= image_records[24]) not owned by viewer falls back to COS 1 (model 0)
+  //   with is_non_retail == true and symmetric needs_custom_sync == true on owner, opponent, and spectator.
+  {
+    cat::LocalStartupFacts bayman_facts = facts;
+    bayman_facts.retail_max[24] = 2;
+    bayman_facts.retail_first_model[24] = 0;
+    bayman_facts.image_records[24] = 2;  // RecordCountBounded(guest, 24)
+
+    cat::Catalog owner_cat;
+    owner_cat.entries.push_back({24, cat::EntryKind::kCustomAppended, 2, 2, 1, 1, FakeHash(42), 0});
+    const cat::LocalIndex owner_idx = cat::BuildLocalIndex(owner_cat, bayman_facts);
+    const cat::LocalIndex viewer_idx = cat::BuildLocalIndex(cat::Catalog{}, bayman_facts);
+    const auto bayman_lookup = [&](uint64_t xuid) -> std::optional<cat::Catalog> {
+      if (xuid == kHostXuid) return owner_cat;
+      return cat::Catalog{};
+    };
+
+    // Retail Bayman COS 1 (model 0) and COS 2 (model 1): both stay intact and needs_custom_sync == false on all peers!
+    for (uint8_t retail_model : {uint8_t(0), uint8_t(1)}) {
+      const gate::MatchFighterSlot wire[2] = {
+          {kHostXuid, 24, retail_model},
+          {kJoinerXuid, 5, 2},
+      };
+      const gate::MatchResolution on_owner = gate::ResolveMatchFighters(wire, kHostXuid, &owner_idx, bayman_lookup);
+      const gate::MatchResolution on_opp = gate::ResolveMatchFighters(wire, kJoinerXuid, &viewer_idx, bayman_lookup);
+      const gate::MatchResolution on_spec = gate::ResolveMatchFighters(wire, kSpecXuid, &viewer_idx, bayman_lookup);
+
+      CHECK(on_owner.local_models[0] == retail_model && !on_owner.needs_custom_sync);
+      CHECK(on_opp.local_models[0] == retail_model && !on_opp.needs_custom_sync);
+      CHECK(on_spec.local_models[0] == retail_model && !on_spec.needs_custom_sync);
+    }
+
+    // Custom Bayman model 2 (>= image_records[24] == 2): unowned viewer/spectator get COS 1 (0) + needs_custom_sync=true.
+    {
+      const gate::MatchFighterSlot wire[2] = {
+          {kHostXuid, 24, 2},
+          {kJoinerXuid, 5, 2},
+      };
+      const gate::MatchResolution on_owner = gate::ResolveMatchFighters(wire, kHostXuid, &owner_idx, bayman_lookup);
+      const gate::MatchResolution on_opp = gate::ResolveMatchFighters(wire, kJoinerXuid, &viewer_idx, bayman_lookup);
+      const gate::MatchResolution on_spec = gate::ResolveMatchFighters(wire, kSpecXuid, &viewer_idx, bayman_lookup);
+
+      CHECK(on_owner.local_models[0] == 2 && on_owner.needs_custom_sync);
+      CHECK(on_opp.local_models[0] == 0 && on_opp.needs_custom_sync);
+      CHECK(on_spec.local_models[0] == 0 && on_spec.needs_custom_sync);
+    }
+
+    // Even if peer catalog is missing/omitted, out-of-range Bayman model 5 (>= image_records[24] == 2) still clamps to
+    // COS 1 (model 0) with is_non_retail == true on remote viewer.
+    {
+      const gate::MatchFighterSlot wire[2] = {
+          {kHostXuid, 24, 5},
+          {kJoinerXuid, 5, 2},
+      };
+      const gate::MatchResolution on_opp = gate::ResolveMatchFighters(wire, kJoinerXuid, &viewer_idx, {});
+      CHECK(on_opp.local_models[0] == 0 && on_opp.needs_custom_sync);
+    }
+  }
+}
+
+static void TeamBattleRosterResolutionTests() {
+  namespace cat = doa4::rpo::catalog;
+  cat::LocalStartupFacts facts{};
+  facts.retail_max.fill(8);
+  facts.retail_first_model.fill(0);
+  facts.image_records.fill(20);
+  facts.retail_first_model[5] = 0;
+  facts.retail_first_model[13] = 1;
+  facts.retail_max[24] = 2;
+  facts.image_records[24] = 2;
+
+  constexpr uint64_t kHostXuid = 0x1001;
+  constexpr uint64_t kJoinerXuid = 0x2002;
+  constexpr uint64_t kSpecXuid = 0x3003;
+
+  // Mismatched install orders:
+  // - Host owns hash 10 on char 5 at model 21 (single), and hash 30 on char 13 at model 25 (DOA2U 2x2 = 25..28).
+  // - Joiner owns hash 10 on char 5 at model 34 (different!), hash 20 on char 24 (Bayman) at model 2 (not owned by
+  //   Host or Spectator), and hash 30 on char 13 at model 40 (2x2 = 40..43).
+  // - Spectator owns NO custom costumes.
+  cat::Catalog host_cat;
+  host_cat.entries.push_back({5, cat::EntryKind::kCustomAppended, 8, 21, 1, 1, FakeHash(10), 0});
+  host_cat.entries.push_back({13, cat::EntryKind::kCustomAppended, 8, 25, 2, 2, FakeHash(30), 0});
+
+  cat::Catalog joiner_cat;
+  joiner_cat.entries.push_back({5, cat::EntryKind::kCustomAppended, 8, 34, 1, 1, FakeHash(10), 0});
+  joiner_cat.entries.push_back({24, cat::EntryKind::kCustomAppended, 2, 2, 1, 1, FakeHash(20), 0});
+  joiner_cat.entries.push_back({13, cat::EntryKind::kCustomAppended, 8, 40, 2, 2, FakeHash(30), 0});
+
+  const cat::LocalIndex host_idx = cat::BuildLocalIndex(host_cat, facts);
+  const cat::LocalIndex joiner_idx = cat::BuildLocalIndex(joiner_cat, facts);
+  const cat::LocalIndex spec_idx = cat::BuildLocalIndex(cat::Catalog{}, facts);
+
+  const auto lookup = [&](uint64_t xuid) -> std::optional<cat::Catalog> {
+    if (xuid == kHostXuid) return host_cat;
+    if (xuid == kJoinerXuid) return joiner_cat;
+    return cat::Catalog{};
+  };
+
+  // 3v3 Team Battle roster (pristine wire bytes in room+299):
+  // Team 0 (Host):   [0] char 5 retail model 2, [1] char 5 custom model 21 (hash 10), [2] char 13 retail model 4
+  // Team 1 (Joiner): [0] char 24 retail model 1, [1] char 24 custom model 2 (hash 20), [2] char 13 DOA2U model 42 (v=2)
+  gate::TeamBattleRoster roster{};
+  roster.team_counts = {3, 3};
+  roster.slots[0][0] = {kHostXuid, 5, 2};
+  roster.slots[0][1] = {kHostXuid, 5, 21};
+  roster.slots[0][2] = {kHostXuid, 13, 4};
+  roster.slots[1][0] = {kJoinerXuid, 24, 1};
+  roster.slots[1][1] = {kJoinerXuid, 24, 2};
+  roster.slots[1][2] = {kJoinerXuid, 13, 42};  // variant 2 of hash 30 -> model 27 on Host, 42 on Joiner, 1 on Spec
+
+  // Bout 1: rem = {3, 3} -> active = {0, 0} (retail vs retail) -> needs_custom_sync == false on ALL three peers!
+  // Meanwhile ALL 3x2 roster entries are translated cleanly for 0x83033A18 / 0x830AD108.
+  roster.team_remaining = {3, 3};
+  {
+    const auto on_host = gate::ResolveTeamBattleRoster(roster, kHostXuid, &host_idx, lookup);
+    const auto on_joiner = gate::ResolveTeamBattleRoster(roster, kJoinerXuid, &joiner_idx, lookup);
+    const auto on_spec = gate::ResolveTeamBattleRoster(roster, kSpecXuid, &spec_idx, lookup);
+
+    CHECK(on_host.active_index[0] == 0 && on_host.active_index[1] == 0);
+    CHECK(on_joiner.active_index[0] == 0 && on_joiner.active_index[1] == 0);
+    CHECK(on_spec.active_index[0] == 0 && on_spec.active_index[1] == 0);
+
+    // Every roster slot translated onto each PC's local model:
+    CHECK(on_host.local_models[0][0] == 2 && on_host.local_models[0][1] == 21 && on_host.local_models[0][2] == 4);
+    CHECK(on_host.local_models[1][0] == 1 && on_host.local_models[1][1] == 0 && on_host.local_models[1][2] == 27);
+
+    CHECK(on_joiner.local_models[0][0] == 2 && on_joiner.local_models[0][1] == 34 && on_joiner.local_models[0][2] == 4);
+    CHECK(on_joiner.local_models[1][0] == 1 && on_joiner.local_models[1][1] == 2 && on_joiner.local_models[1][2] == 42);
+
+    CHECK(on_spec.local_models[0][0] == 2 && on_spec.local_models[0][1] == 0 && on_spec.local_models[0][2] == 4);
+    CHECK(on_spec.local_models[1][0] == 1 && on_spec.local_models[1][1] == 0 && on_spec.local_models[1][2] == 1);
+
+    // Bout 1 is retail vs retail -> symmetric false on Host, Joiner, AND Spectator!
+    CHECK(!on_host.needs_custom_sync);
+    CHECK(!on_joiner.needs_custom_sync);
+    CHECK(!on_spec.needs_custom_sync);
+  }
+
+  // Mid-match advance -> Bout 2: Team 0 loses fighter 0 -> rem = {2, 3} -> active = {1, 0} (Host custom vs Joiner retail)
+  roster.team_remaining = {2, 3};
+  {
+    const auto on_host = gate::ResolveTeamBattleRoster(roster, kHostXuid, &host_idx, lookup);
+    const auto on_joiner = gate::ResolveTeamBattleRoster(roster, kJoinerXuid, &joiner_idx, lookup);
+    const auto on_spec = gate::ResolveTeamBattleRoster(roster, kSpecXuid, &spec_idx, lookup);
+
+    CHECK(on_host.active_index[0] == 1 && on_host.active_index[1] == 0);
+    CHECK(on_host.needs_custom_sync && on_joiner.needs_custom_sync && on_spec.needs_custom_sync);
+  }
+
+  // Mid-match advance -> Bout 3: Team 0 loses fighter 1 -> rem = {1, 3} -> active = {2, 0} (retail vs retail again!)
+  roster.team_remaining = {1, 3};
+  {
+    const auto on_host = gate::ResolveTeamBattleRoster(roster, kHostXuid, &host_idx, lookup);
+    const auto on_joiner = gate::ResolveTeamBattleRoster(roster, kJoinerXuid, &joiner_idx, lookup);
+    const auto on_spec = gate::ResolveTeamBattleRoster(roster, kSpecXuid, &spec_idx, lookup);
+
+    CHECK(on_host.active_index[0] == 2 && on_host.active_index[1] == 0);
+    CHECK(!on_host.needs_custom_sync && !on_joiner.needs_custom_sync && !on_spec.needs_custom_sync);
+  }
+
+  // Mid-match advance -> Bout 4: Team 1 loses fighter 0 -> rem = {1, 2} -> active = {2, 1} (retail vs unowned Bayman custom)
+  roster.team_remaining = {1, 2};
+  {
+    const auto on_host = gate::ResolveTeamBattleRoster(roster, kHostXuid, &host_idx, lookup);
+    const auto on_joiner = gate::ResolveTeamBattleRoster(roster, kJoinerXuid, &joiner_idx, lookup);
+    const auto on_spec = gate::ResolveTeamBattleRoster(roster, kSpecXuid, &spec_idx, lookup);
+
+    CHECK(on_host.active_index[0] == 2 && on_host.active_index[1] == 1);
+    CHECK(on_host.needs_custom_sync && on_joiner.needs_custom_sync && on_spec.needs_custom_sync);
+  }
+
+  // Mid-match advance -> Bout 5: Team 1 loses fighter 1 -> rem = {1, 1} -> active = {2, 2} (retail vs DOA2U custom)
+  roster.team_remaining = {1, 1};
+  {
+    const auto on_host = gate::ResolveTeamBattleRoster(roster, kHostXuid, &host_idx, lookup);
+    const auto on_joiner = gate::ResolveTeamBattleRoster(roster, kJoinerXuid, &joiner_idx, lookup);
+    const auto on_spec = gate::ResolveTeamBattleRoster(roster, kSpecXuid, &spec_idx, lookup);
+
+    CHECK(on_host.active_index[0] == 2 && on_host.active_index[1] == 2);
+    CHECK(on_host.needs_custom_sync && on_joiner.needs_custom_sync && on_spec.needs_custom_sync);
+  }
+
+  // Pre-match uninitialized remaining ({0, 0} while teams are non-empty): defaults active to {0, 0}.
+  {
+    gate::TeamBattleRoster pre = roster;
+    pre.slots[0][0] = {kHostXuid, 5, 21};  // custom in slot 0
+    pre.team_remaining = {0, 0};
+    const auto on_host = gate::ResolveTeamBattleRoster(pre, kHostXuid, &host_idx, lookup);
+    const auto on_spec = gate::ResolveTeamBattleRoster(pre, kSpecXuid, &spec_idx, lookup);
+    CHECK(on_host.active_index[0] == 0 && on_host.active_index[1] == 0);
+    CHECK(on_host.needs_custom_sync && on_spec.needs_custom_sync);
+  }
+
+  // Eliminated team (rem = {0, 2}, team 0 out): team 0 active_index == 255, team 1 active_index == 1 (custom).
+  {
+    gate::TeamBattleRoster elim = roster;
+    elim.team_remaining = {0, 2};
+    const auto on_spec = gate::ResolveTeamBattleRoster(elim, kSpecXuid, &spec_idx, lookup);
+    CHECK(on_spec.active_index[0] == 255 && on_spec.active_index[1] == 1);
+    CHECK(on_spec.needs_custom_sync);
+  }
+
+  // Empty roster & oversized team_counts (> 15) clamp cleanly.
+  {
+    gate::TeamBattleRoster empty{};
+    const auto res = gate::ResolveTeamBattleRoster(empty, kSpecXuid, &spec_idx, lookup);
+    CHECK(res.active_index[0] == 255 && res.active_index[1] == 255 && !res.needs_custom_sync);
+
+    gate::TeamBattleRoster big{};
+    big.team_counts = {99, 0};
+    big.team_remaining = {99, 0};
+    big.slots[0][0] = {kHostXuid, 5, 21};
+    const auto res_big = gate::ResolveTeamBattleRoster(big, kSpecXuid, &spec_idx, lookup);
+    CHECK(res_big.active_index[0] == 0 && res_big.active_index[1] == 255);
+    CHECK(res_big.local_models[0][0] == 0 && res_big.needs_custom_sync);
+  }
+}
+
+static void RoomRandomPickTests() {
+  namespace cat = doa4::rpo::catalog;
+  const gate::RetailSelect s = Select();
+  const gate::RetailMax m = SelectMax();
+
+  // Without catalog (nullptr or empty), matches FixedRandomPick identically.
+  {
+    const auto run_fixed = [&](std::initializer_list<uint32_t> draws) {
+      std::vector<uint32_t> q(draws);
+      size_t i = 0;
+      return gate::FixedRandomPick(s, m, [&] { return q[i++]; });
+    };
+    const auto run_room = [&](const cat::Catalog* c, std::initializer_list<uint32_t> draws) {
+      std::vector<uint32_t> q(draws);
+      size_t i = 0;
+      return gate::RoomRandomPick(s, m, c, [&] { return q[i++]; });
+    };
+    const cat::Catalog empty;
+    const auto f = run_fixed({5, 11});
+    const auto rn = run_room(nullptr, {5, 11});
+    const auto re = run_room(&empty, {5, 11});
+    CHECK(rn.character == f.character && rn.costume == f.costume);
+    CHECK(re.character == f.character && re.costume == f.costume);
+  }
+
+  // With custom entries for char 5 (retail_max = 4, +2 appended -> total 6): draw 5 yields costume 5 (custom!).
+  cat::Catalog custom;
+  custom.entries.push_back({5, cat::EntryKind::kCustomAppended, 4, 21, 1, 1, FakeHash(50), 0});
+  custom.entries.push_back({5, cat::EntryKind::kCustomAppended, 5, 22, 1, 1, FakeHash(51), 0});
+  custom.entries.push_back({gate::kAlpha152Char, cat::EntryKind::kCustomAppended, 21, 40, 1, 1, FakeHash(52), 0});
+  {
+    const uint32_t draws[] = {5, 5};  // cell 5 = char 5; 5 % 6 = 5 (custom costume!)
+    size_t i = 0;
+    const gate::FixedPick p = gate::RoomRandomPick(s, m, &custom, [&] { return draws[i++]; });
+    CHECK(p.character == 5 && p.costume == 5 && i == 2);
+  }
+  // Alpha-152 cell (cell 22 in SelectWithAlphaCell) and stand-in cell 23 are skipped even with catalog entries.
+  {
+    const gate::RetailSelect s_alpha = SelectWithAlphaCell();
+    const uint32_t draws[] = {22, 23, 5, 4};  // cell 22 = Alpha-152, cell 23 = 0xFE, cell 5 = char 5 -> 4 % 6 = 4
+    size_t i = 0;
+    const gate::FixedPick p = gate::RoomRandomPick(s_alpha, m, &custom, [&] { return draws[i++]; });
+    CHECK(p.character == 5 && p.costume == 4 && i == 4);
+  }
+}
+
 // ---- the test seam: every value back to its initial state ----
 static void Reset() {
   gate::OnRoomEntered();
+  gate::SetMatchCustomSync(true);
   std::array<uint8_t, 3> b = {1, 2, 3};
   gate::SetRetailMax(gate::CaptureRetailMax(b));
   gate::SetLoadFacts(gate::LoadFacts{});
   gate::SetRetailSelect(Select());
   gate::ResetForTest();
-  CHECK(!gate::RetailOnly() && !gate::TakeOverlay() && !gate::RetailMaxCaptured() && gate::CapturedLoadFacts() == nullptr);
+  CHECK(!gate::InRoom() && !gate::RetailOnly() && !gate::MatchCustomSync() && !gate::RetailMaxCaptured() &&
+        gate::CapturedLoadFacts() == nullptr);
   CHECK(gate::CapturedRetailSelect() == nullptr);
-  gate::OnRoomEntered();
-  CHECK(gate::TakeOverlay());  // a new "program run" for the test: the overlay once again
 }
 
 int main() {
   InitialValues();  // first: before any reset
   HostDraws();      // B2: its range check is the process's first HostDraw31
   RoomFlag();
-  Overlay();
   Capture();
   Clamp();
   Row();
@@ -731,6 +1362,14 @@ int main() {
   FixedRandom();
   TagWindow();
   Digest();
+  RoomCatalogParity();
+  SharedSelectSlotMapping();
+  LocalCatalogBuilder();
+  RemoteCommitVariantTests();
+  OwnerCanonicalModelTests();
+  MatchFighterResolutionTests();
+  TeamBattleRosterResolutionTests();
+  RoomRandomPickTests();
   Reset();
   gate::ResetForTest();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);

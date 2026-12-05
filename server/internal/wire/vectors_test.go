@@ -332,7 +332,7 @@ func TestVectorMagicPrefixes(t *testing.T) {
 	for _, e := range buildVectors(t) {
 		switch {
 		case e.Name == "hello":
-			if !strings.HasPrefix(e.Hex, "4434524f0100") {
+			if !strings.HasPrefix(e.Hex, "4434524f0200") {
 				t.Errorf("hello starts %s", e.Hex[:12])
 			}
 		case e.Side == "udp":

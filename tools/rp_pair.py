@@ -65,8 +65,8 @@ the exe with an argument list, minimized without activation (np_run.hidden_start
 
 The local server (real online Task 18, rulings R177-R192): with --server-run-dir D (a folder with a path element named
 np_runs, outside this checkout; with --rp online or without --rp) the driver runs `<python> -I SERVER_TOOL start
---run-dir D --build m1-dev2 [--debug-delay-ms N]` (tools/rpo_server.py, hidden, waited for, its output in NAME_server.txt;
---server-build ID, release plan Task 2, with --rp online only, puts ID in place of m1-dev2: a pair of a release-option
+--run-dir D --build m1-dev3 [--debug-delay-ms N]` (tools/rpo_server.py, hidden, waited for, its output in NAME_server.txt;
+--server-build ID, release plan Task 2, with --rp online only, puts ID in place of m1-dev3: a pair of a release-option
 exe, whose build id is DOA4_NETPLAY_VERSION, gives that version; ID is letters, digits, '.', '_' and '-', not starting
 with '-')
 after every refusal and before the first launch; a start that fails, or after which D/server.pub is not 64 hex digits,
@@ -256,7 +256,7 @@ SERVER_TOOL = os.path.join(HERE, "rpo_server.py")
 # The build id the local server serves when --server-build is not given: the default and test builds' kBuildId
 # (src/retail/rpo_config.h, ledger R60). The release build's kBuildId is DOA4_NETPLAY_VERSION (release plan Task 1):
 # a pair of a release-option exe passes --server-build <that version> (release plan Task 2).
-SERVER_BUILD = "m1-dev2"
+SERVER_BUILD = "m1-dev3"
 SERVER_BUILD_RE = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._-]*")  # --server-build: one argv value for rpo_server.py --build
 # room-cap trial (RC-0, ruling R1): --server-room-cap, the whole text, then 1..16 (server/internal/rooms/rooms.go:64 MaxCap;
 # tools/rpo_server.py refuses the same values)
@@ -2131,7 +2131,7 @@ class Run:
         return code, lines
 
     def start_server(self):
-        """R178: `start --run-dir D --build m1-dev2 [--debug-delay-ms N]` (--build is --server-build's ID when given,
+        """R178: `start --run-dir D --build m1-dev3 [--debug-delay-ms N]` (--build is --server-build's ID when given,
         release plan Task 2), after every refusal and before the first launch. A
         start that exits non-zero, or after which D/server.pub is not 64 hex digits or D/server.pid holds no pid, refuses the
         run (Refusal: no copy starts) naming the cause and the tool's last line, after running the stop when D/server.pid

@@ -293,7 +293,7 @@ func (c *client) wantClosed() {
 
 func (c *client) signInFully(e *env, name string) wire.Welcome {
 	c.t.Helper()
-	c.sendHello(1, buildServed)
+	c.sendHello(wire.Proto, buildServed)
 	c.readChallenge(e.srvPub)
 	c.sendSignin(signinOpt{name: name})
 	return c.readWelcome()
@@ -424,7 +424,7 @@ func TestChallengeSignature(t *testing.T) {
 	e := newEnv(t)
 	conn, _, _ := e.start()
 	c := newClient(t, conn, 0x30)
-	c.sendHello(1, buildServed)
+	c.sendHello(wire.Proto, buildServed)
 	c.readChallenge(e.srvPub) // verifies with the test server key (fatal otherwise)
 
 	other := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x11}, 32)).Public().(ed25519.PublicKey)
@@ -453,7 +453,7 @@ func TestRefuseBuild(t *testing.T) {
 			e := newEnv(t)
 			conn, _, res := e.start()
 			c := newClient(t, conn, 0x30)
-			c.sendHello(1, tc.build)
+			c.sendHello(wire.Proto, tc.build)
 			r := c.readRefuse(1)
 			if r.Code != 1 || r.Text != tc.text {
 				t.Errorf("REFUSE = %d %q, want 1 %q", r.Code, r.Text, tc.text)
@@ -465,7 +465,7 @@ func TestRefuseBuild(t *testing.T) {
 }
 
 func TestRefuseProto(t *testing.T) {
-	for _, proto := range []uint16{0, 2} { // both sides of the one served value
+	for _, proto := range []uint16{0, 1, 3} { // old proto 1 and both sides of the one served value (2)
 		e := newEnv(t)
 		conn, _, res := e.start()
 		c := newClient(t, conn, 0x30)
@@ -485,7 +485,7 @@ func TestBuildIdOf32Bytes(t *testing.T) {
 	e.cfg.Builds = append(e.cfg.Builds, Build{Id: id})
 	conn, _, res := e.start()
 	c := newClient(t, conn, 0x30)
-	c.sendHello(1, id)
+	c.sendHello(wire.Proto, id)
 	c.readChallenge(e.srvPub)
 	c.sendSignin(signinOpt{name: "KASUMI"})
 	if w := c.readWelcome(); w.Number != 1 {
@@ -503,7 +503,7 @@ func TestServerEphFreshPerHandshake(t *testing.T) {
 	for i := range chs {
 		conn, _, _ := e.start()
 		c := newClient(t, conn, 0x30) // the same client values both times
-		c.sendHello(1, buildServed)
+		c.sendHello(wire.Proto, buildServed)
 		c.readChallenge(e.srvPub)
 		chs[i] = c.ch
 	}
@@ -681,7 +681,7 @@ func TestRefuseBadProof(t *testing.T) {
 			e := newEnv(t)
 			conn, _, res := e.start()
 			c := newClient(t, conn, 0x30)
-			c.sendHello(1, buildServed)
+			c.sendHello(wire.Proto, buildServed)
 			c.readChallenge(e.srvPub)
 			c.sendSignin(tc.o)
 			r := c.readRefuse(2)
@@ -702,7 +702,7 @@ func TestRefuseName(t *testing.T) {
 			e := newEnv(t)
 			conn, _, res := e.start()
 			c := newClient(t, conn, 0x30)
-			c.sendHello(1, buildServed)
+			c.sendHello(wire.Proto, buildServed)
 			c.readChallenge(e.srvPub)
 			c.sendSignin(signinOpt{name: name})
 			r := c.readRefuse(2)
@@ -723,7 +723,7 @@ func TestRefuseFull(t *testing.T) {
 	}
 	conn, _, res := e.start()
 	c := newClient(t, conn, 0x30)
-	c.sendHello(1, buildServed)
+	c.sendHello(wire.Proto, buildServed)
 	c.readChallenge(e.srvPub)
 	c.sendSignin(signinOpt{name: "KASUMI"})
 	r := c.readRefuse(2)
@@ -768,7 +768,7 @@ func TestAdmitNewRefusesNewKey(t *testing.T) {
 	e.cfg.AdmitNew = a.admit
 	conn, _, res := e.start()
 	c := newClient(t, conn, 0x30)
-	c.sendHello(1, buildServed)
+	c.sendHello(wire.Proto, buildServed)
 	c.readChallenge(e.srvPub)
 	c.sendSignin(signinOpt{name: "KASUMI"})
 	r := c.readRefuse(2)
@@ -824,7 +824,7 @@ func TestAdmitNewNotAskedBeforeProofAndName(t *testing.T) {
 			e.cfg.AdmitNew = a.admit
 			conn, _, res := e.start()
 			c := newClient(t, conn, 0x30)
-			c.sendHello(1, buildServed)
+			c.sendHello(wire.Proto, buildServed)
 			c.readChallenge(e.srvPub)
 			c.sendSignin(tc.o)
 			r := c.readRefuse(2)
@@ -853,7 +853,7 @@ func TestStoreFullText(t *testing.T) {
 	}
 	conn2, _, res2 := e.start()
 	c2 := newClient(t, conn2, 0x40)
-	c2.sendHello(1, buildServed)
+	c2.sendHello(wire.Proto, buildServed)
 	c2.readChallenge(e.srvPub)
 	c2.sendSignin(signinOpt{name: "HAYATE"})
 	r := c2.readRefuse(2)
@@ -881,7 +881,7 @@ func TestStoreFullBeforeAdmitNew(t *testing.T) {
 
 	conn, _, res := e.start()
 	c := newClient(t, conn, 0x30)
-	c.sendHello(1, buildServed)
+	c.sendHello(wire.Proto, buildServed)
 	c.readChallenge(e.srvPub)
 	c.sendSignin(signinOpt{name: "KASUMI"})
 	r := c.readRefuse(2)
@@ -922,7 +922,7 @@ func TestStoreFilledDuringAdmitNew(t *testing.T) {
 	}
 	conn, _, res := e.start()
 	c := newClient(t, conn, 0x30)
-	c.sendHello(1, buildServed)
+	c.sendHello(wire.Proto, buildServed)
 	c.readChallenge(e.srvPub)
 	c.sendSignin(signinOpt{name: "KASUMI"})
 	r := c.readRefuse(2)
@@ -956,7 +956,7 @@ func TestClosedStoreFailsSignIn(t *testing.T) {
 		t.Fatalf("ApplyWrite: (%d, %v)", st, err)
 	}
 	e.st.Close()
-	c.sendHello(1, buildServed)
+	c.sendHello(wire.Proto, buildServed)
 	c.readChallenge(e.srvPub)
 	c.sendSignin(signinOpt{name: "KASUMI"})
 	c.wantClosed()
@@ -982,7 +982,7 @@ func TestMalformedFingerprintCloses(t *testing.T) {
 			e := newEnv(t)
 			conn, _, res := e.start()
 			c := newClient(t, conn, 0x30)
-			c.sendHello(1, buildServed)
+			c.sendHello(wire.Proto, buildServed)
 			c.readChallenge(e.srvPub)
 			c.sendSignin(tc.o)
 			c.wantClosed()
@@ -994,7 +994,7 @@ func TestMalformedFingerprintCloses(t *testing.T) {
 	e := newEnv(t)
 	conn, _, res := e.start()
 	c := newClient(t, conn, 0x30)
-	c.sendHello(1, buildServed)
+	c.sendHello(wire.Proto, buildServed)
 	c.readChallenge(e.srvPub)
 	c.sendSignin(signinOpt{name: "KASUMI", hasFp: 1, fp: fp})
 	c.readWelcome()
@@ -1012,7 +1012,7 @@ func TestMalformedHelloCloses(t *testing.T) {
 		conn, _, res := e.start()
 		// A good HELLO body under another type: only the type check refuses it.
 		c := newClient(t, conn, 0x30)
-		h := wire.Hello{Proto: 1, BuildId: buildServed}
+		h := wire.Hello{Proto: wire.Proto, BuildId: buildServed}
 		copy(h.ClientEph[:], c.eph.PublicKey().Bytes())
 		go wire.WriteFrame(conn, nil, wire.DirClient, wire.Frame{Type: wire.TypePing, Seq: 1, Body: h.Marshal()})
 		c.wantClosed()
@@ -1023,7 +1023,7 @@ func TestMalformedHelloCloses(t *testing.T) {
 	t.Run("zero client eph", func(t *testing.T) {
 		e := newEnv(t)
 		conn, _, res := e.start()
-		h := wire.Hello{Proto: 1, BuildId: buildServed}
+		h := wire.Hello{Proto: wire.Proto, BuildId: buildServed}
 		if err := wire.WriteFrame(conn, nil, wire.DirClient, wire.Frame{Type: wire.TypeHello, Seq: 1, Body: h.Marshal()}); err != nil {
 			t.Fatal(err)
 		}
@@ -1034,7 +1034,7 @@ func TestMalformedHelloCloses(t *testing.T) {
 		e := newEnv(t)
 		conn, _, res := e.start()
 		c := newClient(t, conn, 0x30)
-		c.sendHello(1, buildServed)
+		c.sendHello(wire.Proto, buildServed)
 		c.readChallenge(e.srvPub)
 		// A good SIGNIN body under another type: only the type check refuses it.
 		s := wire.Signin{Pubkey: c.pub(), Name: "KASUMI"}
@@ -1050,7 +1050,7 @@ func TestMalformedHelloCloses(t *testing.T) {
 		e := newEnv(t)
 		conn, _, res := e.start()
 		c := newClient(t, conn, 0x30)
-		c.sendHello(1, buildServed)
+		c.sendHello(wire.Proto, buildServed)
 		c.readChallenge(e.srvPub)
 		s := wire.Signin{Pubkey: c.pub(), Name: "KASUMI"}
 		copy(s.Sig[:], ed25519.Sign(c.player, wire.SigninSignMsg(c.tr)))
@@ -1066,7 +1066,7 @@ func TestMalformedHelloCloses(t *testing.T) {
 		e := newEnv(t)
 		conn, _, res := e.start()
 		c := newClient(t, conn, 0x30)
-		h := wire.Hello{Proto: 1, BuildId: buildServed}
+		h := wire.Hello{Proto: wire.Proto, BuildId: buildServed}
 		b := h.Marshal()
 		b[0] ^= 0xFF
 		go wire.WriteFrame(conn, nil, wire.DirClient, wire.Frame{Type: wire.TypeHello, Seq: 1, Body: b})
@@ -1083,7 +1083,7 @@ func TestHandshakeTimeout(t *testing.T) {
 		conn, wc, res := e.start()
 		<-e.clk.registered
 		c := newClient(t, conn, 0x30)
-		c.sendHello(1, buildServed)
+		c.sendHello(wire.Proto, buildServed)
 		c.readChallenge(e.srvPub)
 		e.clk.Advance(4999 * time.Millisecond)
 		if n := wc.closes.Load(); n != 0 {
@@ -1109,7 +1109,7 @@ func TestHandshakeTimeout(t *testing.T) {
 		<-e.clk.registered
 		e.clk.Advance(3 * time.Second)
 		c := newClient(t, conn, 0x30)
-		c.sendHello(1, buildServed)
+		c.sendHello(wire.Proto, buildServed)
 		c.readChallenge(e.srvPub)
 		e.clk.Advance(1999 * time.Millisecond)
 		if n := wc.closes.Load(); n != 0 {

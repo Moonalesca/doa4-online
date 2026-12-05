@@ -42,9 +42,13 @@
 #include "doa4_doa2u_swap_lock.h"
 #include "generated/default/dead_or_alive_4_init.h"
 
-// doa4_suits_hooks.cpp (real online, unlock parity plan Task 2): the commit's parity line; outside a DOA ONLINE room it
-// does nothing.
+// doa4_suits_hooks.cpp (real online): the commit's parity line and shared-select remote variant preservation; outside
+// a DOA ONLINE room both do nothing.
 extern "C" void doa4_rpo_commit_line(uint8_t* base, int player);
+extern "C" bool doa4_rpo_remote_commit_slot(PPCContext& ctx, uint8_t* base, uint32_t select_struct, int player,
+                                            uint8_t* out_team, uint8_t* out_idx);
+extern "C" void doa4_rpo_preserve_remote_variant(uint8_t* base, int player, int character, int costume, uint8_t team,
+                                                 uint8_t idx, int variant);
 
 namespace swap_lock = doa4::doa2u_swap_lock;
 
@@ -257,17 +261,17 @@ doa4::GuestBytes SelectGuest(uint8_t* base) {
   return doa4::GuestBytes{[base](uint32_t address) { return base[address]; }, {}};
 }
 
-// The costume under select struct `s`'s cursor and its Dims (null for a character outside 0..24: 254/255 = random).
+// The costume under select struct `s`'s cursor and its Dims (nullopt for a character outside 0..24: 254/255 = random).
 struct Cursor {
   int costume = 0;
-  const sel::Dims* dims = nullptr;
+  std::optional<sel::Dims> dims;
   int character = -1;
 };
-Cursor CursorOf(uint8_t* base, uint32_t s) {
+Cursor CursorOf(uint8_t* base, uint32_t s, int player) {
   const uint32_t character = base[s + sel::kCharacterOffset];
   if (character >= doa4::costumes::kCharCount) return {};
   const int costume = base[s + sel::kCursorCostumeOffset + character];
-  return {costume, sel::DimsAt(SelectGuest(base), int(character), costume), int(character)};
+  return {costume, sel::DimsForPlayer(SelectGuest(base), player, int(character), costume), int(character)};
 }
 
 }  // namespace
@@ -277,14 +281,16 @@ Cursor CursorOf(uint8_t* base, uint32_t s) {
 // R > 1 (and no direction step in that frame, the original's order) opens the list, plays the confirm sound and redraws
 // the preview instead of committing (sub_82526CF0(struct, 0) as the cursor branch, .19:35794-35800).
 REX_HOOK_RAW(sub_82525200) {
-  if (!sel::AnyOutfits()) return __imp__sub_82525200(ctx, base);
+  if (!sel::AnyOutfitsOrRemote()) return __imp__sub_82525200(ctx, base);
   const uint32_t s = ctx.r5.u32;
   sel::SelectFrame frame;
   frame.player = sel::PlayerIndex(s);
+  std::optional<sel::Dims> cursor_dims;
   if (frame.player >= 0 && !sel::LivePlayers()[size_t(frame.player)].open) {
-    const Cursor cursor = CursorOf(base, s);
+    const Cursor cursor = CursorOf(base, s, frame.player);
     frame.costume = cursor.costume;
-    frame.dims = cursor.dims;
+    cursor_dims = cursor.dims;
+    frame.dims = cursor_dims ? &*cursor_dims : nullptr;
     if (frame.dims != nullptr && frame.dims->rows > 1) {
       const uint32_t pad = base[SelectBe32(base, s + sel::kPadPointerOffset)];
       frame.pressed = SelectBe32(base, sel::kPadRecords + sel::kPadStride * pad + sel::kPressedOffset);
@@ -324,9 +330,10 @@ REX_HOOK_RAW(sub_82525200) {
   // direction step, read first as the original reads it.
   const int opened_costume = sel::LivePlayers()[size_t(frame.player)].costume;
   const uint32_t character = base[s + sel::kCharacterOffset];
-  const sel::Dims* opened_dims = character < doa4::costumes::kCharCount
-                                     ? sel::DimsAt(SelectGuest(base), int(character), opened_costume)
-                                     : nullptr;
+  const std::optional<sel::Dims> opened_dims =
+      character < doa4::costumes::kCharCount
+          ? sel::DimsForPlayer(SelectGuest(base), frame.player, int(character), opened_costume)
+          : std::nullopt;
   const uint32_t pad = base[SelectBe32(base, s + sel::kPadPointerOffset)];
   const uint32_t pressed = SelectBe32(base, sel::kPadRecords + sel::kPadStride * pad + sel::kPressedOffset);
   const uint64_t saved_lr = ctx.lr;
@@ -338,7 +345,7 @@ REX_HOOK_RAW(sub_82525200) {
   ctx.r5.u64 = r5;
   ctx.lr = saved_lr;
   sel::OnOpenList(
-      sel::LivePlayers()[size_t(frame.player)], step, pressed, opened_dims,
+      sel::LivePlayers()[size_t(frame.player)], step, pressed, opened_dims ? &*opened_dims : nullptr,
       [&](uint32_t id) {  // sub_82543010(id, gain 1.0), as the original's sounds
         const uint32_t gain_bits = SelectBe32(base, sel::kSoundGain);
         float gain = 0;
@@ -367,7 +374,7 @@ REX_HOOK_RAW(sub_82525200) {
 // A second, partial reset only: sub_82521478 skips this loop on offline re-entries of other kinds (r15 = 0,
 // .19:~27040-27060). The guarantee is sub_82524D78's reset below (state 1 is the only way into state 2).
 REX_HOOK_RAW(sub_825249A0) {
-  if (!sel::AnyOutfits()) return __imp__sub_825249A0(ctx, base);
+  if (!sel::AnyOutfitsOrRemote()) return __imp__sub_825249A0(ctx, base);
   sel::ResetPlayer(sel::LivePlayers(), sel::PlayerIndex(ctx.r4.u32));
   __imp__sub_825249A0(ctx, base);
 }
@@ -376,7 +383,7 @@ REX_HOOK_RAW(sub_825249A0) {
 // tag partner's pick come back here, so that player's list state is reset. This is the guarantee: sub_82524D78 is the
 // only writer of state 2 (.19:35568), so no list opens without passing this reset; sub_825249A0's is a second, partial one.
 REX_HOOK_RAW(sub_82524D78) {
-  if (!sel::AnyOutfits()) return __imp__sub_82524D78(ctx, base);
+  if (!sel::AnyOutfitsOrRemote()) return __imp__sub_82524D78(ctx, base);
   sel::ResetPlayer(sel::LivePlayers(), sel::PlayerIndex(ctx.r5.u32));
   __imp__sub_82524D78(ctx, base);
 }
@@ -387,17 +394,34 @@ REX_HOOK_RAW(sub_82524D78) {
 // body's own sub_82526CF0(struct, 1) call, the fight pose, comes after `open` is cleared). First of all, on every path,
 // the DOA ONLINE rooms' log line (doa4_rpo_commit_line), which changes nothing.
 REX_HOOK_RAW(sub_82525848) {
-  doa4_rpo_commit_line(base, sel::PlayerIndex(ctx.r4.u32));
-  if (!sel::AnyOutfits()) return __imp__sub_82525848(ctx, base);
   const uint32_t s = ctx.r4.u32;
   const int player = sel::PlayerIndex(s);
-  if (player < 0) return __imp__sub_82525848(ctx, base);
-  const Cursor cursor = CursorOf(base, s);
-  const std::optional<int> variant =
-      sel::CommitDecision(sel::LivePlayers(), player, uint32_t(ctx.lr), int(ctx.r5.s32), cursor.dims, cursor.character,
-                          cursor.costume);
-  if (variant) ctx.r5.u64 = uint64_t(*variant);
+  doa4_rpo_commit_line(base, player);
+  int character = -1, costume = -1;
+  if (player >= 0) {
+    if (sel::AnyOutfitsOrRemote()) {
+      const Cursor cursor = CursorOf(base, s, player);
+      character = cursor.character;
+      costume = cursor.costume;
+      const std::optional<int> variant =
+          sel::CommitDecision(sel::LivePlayers(), player, uint32_t(ctx.lr), int(ctx.r5.s32),
+                              cursor.dims ? &*cursor.dims : nullptr, cursor.character, cursor.costume);
+      if (variant) ctx.r5.u64 = uint64_t(*variant);
+    } else {
+      const uint32_t c = base[s + sel::kCharacterOffset];
+      if (c < doa4::costumes::kCharCount) {
+        character = int(c);
+        costume = int(base[s + sel::kCursorCostumeOffset + c]);
+      }
+    }
+  }
+  uint8_t team = 0, idx = 0;
+  const int final_variant = int(ctx.r5.s32);
+  const bool preserve = player >= 0 && doa4_rpo_remote_commit_slot(ctx, base, s, player, &team, &idx);
   __imp__sub_82525848(ctx, base);
+  if (preserve) {
+    doa4_rpo_preserve_remote_variant(base, player, character, costume, team, idx, final_variant);
+  }
 }
 
 // sub_82526B78(r3 = charId, r4 = costume, r5 = variant): the costume lookup. Only at sub_82526CF0's call (lr
@@ -408,12 +432,12 @@ REX_HOOK_RAW(sub_82525848) {
 // call's r5 before that hook runs the original, and never calls the original itself.
 // C linkage: doa4_suits_hooks.cpp declares it inside its extern "C" block.
 extern "C" void doa4_doa2u_preview_lookup_args(PPCContext& ctx, uint8_t* base) {
-  if (!sel::AnyOutfits() || uint32_t(ctx.lr) != sel::kPreviewLookup) return;
+  if (!sel::AnyOutfitsOrRemote() || uint32_t(ctx.lr) != sel::kPreviewLookup) return;
   const int player = sel::PlayerIndex(ctx.r30.u32);
   if (player < 0) return;
   const int character = int(ctx.r3.u32 & 0xFF), costume = int(ctx.r4.u32 & 0xFF);
-  const sel::Dims* dims = sel::DimsAt(SelectGuest(base), character, costume);
-  const std::optional<int> variant =
-      sel::PreviewSubstitute(uint32_t(ctx.lr), &sel::LivePlayers()[size_t(player)], character, costume, dims);
+  const std::optional<sel::Dims> dims = sel::DimsForPlayer(SelectGuest(base), player, character, costume);
+  const std::optional<int> variant = sel::PreviewSubstitute(uint32_t(ctx.lr), &sel::LivePlayers()[size_t(player)],
+                                                            character, costume, dims ? &*dims : nullptr);
   if (variant) ctx.r5.u64 = uint64_t(*variant);
 }

@@ -119,6 +119,11 @@ struct MenuHost {
   // opera dress, bit 1 Kokoro's kimonos: Built::boxes_at_start), or -1 until the build has run. A getter for the same
   // reason as running_alpha152. Unset reads as -1. (Task 10 draws the restart note from it.)
   std::function<int()> extras_copies_at_start;
+  // DOA ONLINE custom costumes (Task 5): true while inside a DOA ONLINE room (rpo::live::CurrentSid() != 0), disabling
+  // live toggles of the extra-costume boxes; and callback invoked after an extra-costume box is toggled outside a room
+  // to rebuild and republish the local costume catalog.
+  std::function<bool()> rpo_in_room;
+  std::function<void()> on_extra_costume_toggled;
   tweaks::ProtectFn protect;
   // DOAX2 swimsuits: the import's one-line status, and each suit not loaded with why.
   std::string suits_summary;
