@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -381,9 +382,9 @@ int main() {
   TestLeaderDoesNotFireOnQueueGenChange();
   TestFourPlayerTagSlot3Participates();
   if (g_failures == 0) {
-    std::cout << "PASSED: " << g_checks << " checks, 0 failures\n";
+    std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;
   }
-  std::cout << "FAILED: " << g_checks << " checks, " << g_failures << " failures\n";
+  std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
   return 1;
 }
