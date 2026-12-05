@@ -222,7 +222,7 @@ constexpr const char* kSkipIntroNote = "Starts at the title screen. Applies at t
 constexpr const char* kSkippableEndingsLabel = "Story endings can be skipped the first time";
 constexpr const char* kSkippableEndingsNote = "Every story ending can be skipped, even before you have seen it.";
 constexpr const char* kAspectNote =
-    "21:9 and 32:9 widen the 3D view and stretch the picture over the whole screen; the HUD and menus stay 16:9, centred.";
+    "Pick your screen's shape. 21:9 and 32:9 widen the 3D view over the whole screen; the HUD and menus stay 16:9, centred.";
 constexpr const char* kAspectMatchNote = "Online matches always run at 16:9.";
 constexpr const char* kDiscordLabel = "Show \"Playing Dead or Alive 4 Online\" on Discord";
 constexpr const char* kDiscordNote = "Needs the Discord app running on this PC. Applies at once.";
@@ -1734,6 +1734,7 @@ void MenuDialog::DrawAspectSettings() {
     if (ImGui::Button("Restart now")) Restart(online_view::Control::kVideoRestart);
     ImGui::EndDisabled();
     if (Locked(online_view::Control::kVideoRestart)) ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
+    if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) ImGui::TextColored(kErrorColor, "%s", warning);
   }
   ImGui::PopID();
 }

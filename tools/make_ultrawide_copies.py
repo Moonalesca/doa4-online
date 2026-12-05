@@ -38,10 +38,10 @@ COPIES = [
         ("after", 0x8252ADB0, "lfs f0,-400(r7)", ["ctx.f0.f64 = double(F(V().portrait_depth));" + UW]),
     ]),
     ("823C1280", [
-        ("before", 0x823C1574, "bl 0x823b9010", ["SpriteCopyX(ctx, ctx.f1, ctx.f3, ctx.f5, ctx.f7);" + UW]),
+        ("before", 0x823C1574, "bl 0x823b9010", ["SpriteCopyX(ctx.f1, ctx.f3, ctx.f5, ctx.f7);" + UW]),
     ]),
     ("823C15E8", [
-        ("before", 0x823C18AC, "fdivs f6,f10,f7", ["SpriteCopyX(ctx, ctx.f10, ctx.f13, ctx.f1, ctx.f3);" + UW]),
+        ("before", 0x823C18AC, "fdivs f6,f10,f7", ["SpriteCopyX(ctx.f10, ctx.f13, ctx.f1, ctx.f3);" + UW]),
     ]),
     ("8231DCD8", [
         ("after", 0x8231DD90, "li r4,1", ["PortraitProjection(ctx, base);" + UW]),
@@ -108,7 +108,8 @@ thread_local bool t_narrow = false;
 // Patch: 2D matrix function (sub_8276F078) rewritten. Called from the dispatcher, the matrix's x scale m00 = scale / w and
 // its x offset m30 = c * scale (c = the float at 0x821B7284) instead of 1 / w and c, so the dispatcher's HUD and menus are
 // narrowed about the centre. The rows are in the stack at r1+112 (row 0, kept in v12) and r1+160 (row 3, kept in v7); both
-// are written and the two registers loaded again the way the body's lvx does.
+// are written and the two registers loaded again the way the body's lvx does. (Layout checked by stepping the body's
+// lvlx / vrlimi128 sequence: row 0 = [1/w, 0, 0, 0], row 3 = [c, 1, 0, 1]; the 1 is the float at 0x8204FE70.)
 void NarrowMatrix(PPCContext& __restrict ctx, uint8_t* base) {
   if (!t_narrow) return;
   const float scale = F(V().scale);
@@ -164,7 +165,7 @@ void PortraitProjection(PPCContext& __restrict ctx, uint8_t* base) {
 
 // Patch: "mode-3 (background-copy) sprites: screen-copy texture coordinates follow the centred position" (0x823C1574 and
 // 0x823C18AC). Both x values a, b = x * scale + offset; the patch's two scratch registers hold scale and offset after.
-void SpriteCopyX(PPCContext& __restrict ctx, PPCRegister& a, PPCRegister& b, PPCRegister& scale, PPCRegister& offset) {
+void SpriteCopyX(PPCRegister& a, PPCRegister& b, PPCRegister& scale, PPCRegister& offset) {
   scale.f64 = double(F(V().scale));
   offset.f64 = double(F(V().offset));
   a.f64 = double(float(std::fma(a.f64, scale.f64, offset.f64)));
