@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -58,9 +59,17 @@ PartsPolicy PolicyFromOutfit(const library::Outfit& outfit);
 PartsPolicy PolicyFromRemoteCatalogEntry(uint8_t character, uint8_t underwear, uint8_t rows, uint8_t default_row);
 
 // Startup registry of local format 2 outfit policies keyed by (character, first_model).
+// Threading contract: written once on the startup thread before any guest code runs (InstallLobbyCostumes) and
+// read-only afterwards from any guest thread.
 void SetLocalPolicies(int character, std::vector<std::pair<int, PartsPolicy>> by_first_model);
 void ClearLocalPolicies();
 std::optional<PartsPolicy> LocalPolicyOf(int character, int first_model);
+
+// Startup registry of unmodified retail XEX costume maxima (costume_lists::kMax, 25 bytes), captured unconditionally
+// in OnPostLoadXexImage before SetUpExtras / SetUpSuits so both offline play and DOA ONLINE rooms know exact
+// retail_max[c]. Threading contract: single-thread startup-write, read-only afterwards.
+void SetRetailMax(std::span<const uint8_t> kmax_bytes);
+uint8_t RetailMaxOf(uint8_t character);
 
 struct RetailHairstyles {
   std::array<uint8_t, 12> variants{};
@@ -94,5 +103,36 @@ struct RollResult {
 // parts policy or retail hairstyle table. Avoids `avoid_costume` deterministically (+1 mod pool) when pool > 1.
 RollResult RollRandomCostumeAndVariant(const RollInput& in, const std::function<CostumeMeta(uint8_t)>& lookup_meta,
                                        const std::function<uint32_t()>& draw31);
+
+struct CommittedSlot {
+  uint8_t team = 0;
+  uint8_t idx = 0;
+  uint8_t character = 0;
+  uint8_t costume = 0;
+  uint8_t variant = 0;
+};
+
+struct ResolvedRandomSlot {
+  uint8_t team = 0;
+  uint8_t idx = 0;
+  uint8_t saved_button = 0;
+  uint8_t rolled_costume = 0;
+  uint8_t rolled_variant = 0;
+};
+
+struct SlotOwnerInfo {
+  uint32_t actual_count = 0;
+  uint8_t retail_max = 0;
+  std::function<CostumeMeta(uint8_t)> lookup_meta;
+};
+
+// Pure committed-slot resolver for sub_82523120 (initial match start + offline Versus Fight Again rematches +
+// DOA ONLINE Host shared select). First pass records all fixed non-0xFE committed (character, costume) pairs;
+// second pass resolves every 0xFE slot (with character < 25) in order with mirror-match avoidance (preferring an
+// opposing team's slot, else any prior slot of the same character) and returns the replacements + saved confirm
+// buttons so the hook can transiently write rolled picks and restore 0xFE afterward.
+std::vector<ResolvedRandomSlot> ResolveCommittedRandomSlots(
+    std::span<const CommittedSlot> slots, const std::function<SlotOwnerInfo(const CommittedSlot&)>& owner_for,
+    const std::function<uint32_t()>& draw31);
 
 }  // namespace doa4::random_costume_slot

@@ -1020,6 +1020,16 @@ class DeadOrAlive4App : public rex::ReXApp {
   }
   void OnPostLoadXexImage() override {
     REXLOG_INFO("[doa4][LIFE] OnPostLoadXexImage: XEX mapped into guest memory");
+    // Unmodified retail XEX costume maxima (costume_lists::kMax, 25 bytes): capture unconditionally before
+    // SetUpExtras / SetUpSuits so both offline play and DOA ONLINE rooms know exact retail_max[c] for the
+    // per-character RANDOM costume slot (without emitting [RPO] log lines offline).
+    if (rex::Runtime* rt = runtime()) {
+      if (rex::memory::Memory* mem = rt->memory()) {
+        if (const uint8_t* kmax = mem->TranslateVirtual<uint8_t*>(doa4::costume_lists::kMax)) {
+          doa4::random_costume_slot::SetRetailMax(std::span<const uint8_t>(kmax, doa4::costumes::kCharCount));
+        }
+      }
+    }
     // Real online Task 21 (DOA4_RP=online only; R252): the image's own costume maxima, first, before anything in this
     // process can raise them (SetUpExtras' boxes below, Apply in SetUpSuits); rpo_costume_gate.h. Nothing above writes
     // guest memory.

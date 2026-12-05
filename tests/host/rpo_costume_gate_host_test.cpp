@@ -26,6 +26,7 @@
 //   window opened twice and closed; SwitchByte, FixedGridFits; ParityDigest against published FNV-1a 64 values.
 
 #include "../../src/retail/rpo_costume_gate.h"
+#include "../../src/doa4_random_costume_slot.h"
 
 #include <array>
 #include <cstdint>
@@ -910,6 +911,7 @@ static void LocalCatalogBuilder() {
   // out-of-range default_row >= rows clamps safely to 0, and non-outfit/replaced items keep 0.
   {
     const std::vector<gate::LocalAppliedItem> leon_applied = {
+        {8, 1, 19, true, 1, 1, FakeHash(19), 2},    // replaced retail slot: default_row forced to 0
         {8, 10, 20, false, 1, 4, FakeHash(20), 0},  // leo00 -> none (0)
         {8, 11, 24, false, 1, 4, FakeHash(21), 1},  // leo03 -> g1 (1)
         {8, 12, 28, false, 1, 4, FakeHash(22), 2},  // leo04 -> g2 (2)
@@ -917,13 +919,15 @@ static void LocalCatalogBuilder() {
         {8, 14, 36, false, 1, 4, FakeHash(24), 4},  // invalid default_row == rows -> clamped to 0
     };
     const cat::Catalog c = gate::BuildLocalCatalog(m, {false, false, false}, leon_applied);
-    CHECK(c.entries.size() == 5);
+    CHECK(c.entries.size() == 6);
     const uint8_t l0 = m.by_character[8];
+    const auto* er = cat::FindByCostume(c, 8, 1);
     const auto* e0 = cat::FindByCostume(c, 8, uint8_t(l0 + 0));
     const auto* e1 = cat::FindByCostume(c, 8, uint8_t(l0 + 1));
     const auto* e2 = cat::FindByCostume(c, 8, uint8_t(l0 + 2));
     const auto* e3 = cat::FindByCostume(c, 8, uint8_t(l0 + 3));
     const auto* e4 = cat::FindByCostume(c, 8, uint8_t(l0 + 4));
+    CHECK(er != nullptr && er->kind == cat::EntryKind::kCustomReplaced && er->default_row == 0);
     CHECK(e0 != nullptr && e0->default_row == 0);
     CHECK(e1 != nullptr && e1->default_row == 1);
     CHECK(e2 != nullptr && e2->default_row == 2);
@@ -1373,6 +1377,40 @@ static void Reset() {
   CHECK(gate::CapturedRetailSelect() == nullptr);
 }
 
+// ---- Random Costume Slot +1 / ActualCountFromList invariant with WriteRoomRow & RandomPoolForRoom ----
+static void RandomCostumeSlotRoomInvariant() {
+  namespace cat = doa4::rpo::catalog;
+  namespace rcs = doa4::random_costume_slot;
+  const gate::RetailSelect s = Select();
+  const gate::RetailMax m = SelectMax();  // char 5 retail_max = 4, char 16 Alpha = 2 (closed)
+
+  cat::Catalog custom;
+  custom.entries.push_back({5, cat::EntryKind::kCustomAppended, 4, 21, 1, 1, FakeHash(41), 0});
+  custom.entries.push_back({5, cat::EntryKind::kCustomAppended, 5, 22, 1, 1, FakeHash(42), 0});
+
+  std::array<uint8_t, 25> row{};
+  gate::WriteRoomRow(row, s, m, &custom);
+  // Simulate main select's +1 RANDOM row for open characters with actual > 0.
+  for (uint8_t c = 0; c < 25; ++c) {
+    if (gate::FixedOpen(c, s) && row[c] > 0) row[c] = uint8_t(rcs::ListCountWithRandom(row[c]));
+  }
+  CHECK(row[5] == uint8_t(kMaxima[5] + 2 + 1));  // 6 real + 1 RANDOM = 7
+  CHECK(row[16] == 1);                           // Alpha-152 stays closed (not +1)
+  // sub_825211D0 strips +1 via ActualCountFromList BEFORE calling RandomPoolForRoom: never includes RANDOM row.
+  const uint32_t stripped = rcs::ActualCountFromList(row[5]);
+  CHECK(stripped == uint32_t(kMaxima[5] + 2));
+  CHECK(gate::RandomPoolForRoom(5, stripped, m, &custom) == uint32_t(kMaxima[5] + 2));
+
+  // Saturation boundary: 254 / 255 real costumes cap list_count at 255, ActualCountFromList(255) == 254.
+  gate::RetailMax high = m;
+  high.by_character[5] = 254;
+  gate::WriteRoomRow(row, s, high, &custom);
+  const uint8_t list_255 = uint8_t(rcs::ListCountWithRandom(row[5]));
+  CHECK(list_255 == 255u);
+  const uint32_t pool_254 = gate::RandomPoolForRoom(5, rcs::ActualCountFromList(list_255), high, &custom);
+  CHECK(pool_254 == rcs::kMaxRealCostumes);  // strictly 0..253, never 0xFE (254)
+}
+
 int main() {
   InitialValues();  // first: before any reset
   HostDraws();      // B2: its range check is the process's first HostDraw31
@@ -1399,6 +1437,7 @@ int main() {
   MatchFighterResolutionTests();
   TeamBattleRosterResolutionTests();
   RoomRandomPickTests();
+  RandomCostumeSlotRoomInvariant();
   Reset();
   gate::ResetForTest();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);

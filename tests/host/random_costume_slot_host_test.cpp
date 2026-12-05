@@ -2,6 +2,7 @@
 // (src/doa4_random_costume_slot.h/.cpp). Built and run by run_random_costume_slot_test.bat.
 
 #include "../../src/doa4_random_costume_slot.h"
+#include "../../src/retail/rpo_catalog.h"
 
 #include <array>
 #include <cstdint>
@@ -169,6 +170,34 @@ int main() {
     CHECK(PolicyFromRemoteCatalogEntry(5, 4, 4, 3) == (PartsPolicy{PartsKind::kHairstyle, 4, 4, 0}));
     CHECK(PolicyFromRemoteCatalogEntry(5, 4, 1, 0) == (PartsPolicy{PartsKind::kNone, 1, 4, 0}));
     CHECK(PolicyFromRemoteCatalogEntry(5, 0, 0, 0) == (PartsPolicy{PartsKind::kNone, 1, 1, 0}));
+    // Clamp rows <= kMaxRows (16) and underwear <= kMaxUnderwear (4) in both PolicyFromOutfit and remote policy.
+    CHECK(PolicyFromRemoteCatalogEntry(5, 9, 25, 0) ==
+          (PartsPolicy{PartsKind::kHairstyle, uint8_t(lib::kMaxRows), uint8_t(lib::kMaxUnderwear), 0}));
+    CHECK(PolicyFromRemoteCatalogEntry(lib::kLeon, 9, 25, 16) ==
+          (PartsPolicy{PartsKind::kAccessory, uint8_t(lib::kMaxRows), uint8_t(lib::kMaxUnderwear), 0}));
+    {
+      lib::Outfit oversized;
+      oversized.character = 5;
+      oversized.label = "kas99";
+      oversized.underwear = 9;
+      for (int i = 0; i < 20; ++i) oversized.parts.push_back(MakePart("h", "kas-h.tpr"));
+      CHECK(PolicyFromOutfit(oversized) ==
+            (PartsPolicy{PartsKind::kHairstyle, uint8_t(lib::kMaxRows), uint8_t(lib::kMaxUnderwear), 0}));
+    }
+
+    // Startup retail_max registry (both offline and DOA ONLINE).
+    {
+      std::array<uint8_t, 25> rmax{};
+      rmax[5] = 7;
+      rmax[8] = 4;
+      rmax[12] = 7;
+      SetRetailMax(rmax);
+      CHECK(RetailMaxOf(5) == 7u);
+      CHECK(RetailMaxOf(8) == 4u);
+      CHECK(RetailMaxOf(12) == 7u);
+      CHECK(RetailMaxOf(25) == 0u);
+      CHECK(RetailMaxOf(255) == 0u);
+    }
 
     // Local policy registry.
     ClearLocalPolicies();
@@ -400,6 +429,164 @@ int main() {
       const RollResult r = RollRandomCostumeAndVariant(
           cap_in, [](uint8_t) { return CostumeMeta{}; }, []() { return 254u; });
       CHECK(r.costume < kMaxRealCostumes && r.costume != kRandomCostumeSentinel);
+    }
+
+    // 5g. Task 1 review nice-to-have cases:
+    // (1) Non-retail slot on Kasumi/Lei Fang (costume >= retail_max) skips retail hairstyles even if retail_var_count > 1.
+    for (uint8_t ch : {uint8_t(5), uint8_t(12)}) {
+      uint32_t draws = 0;
+      RollInput nr;
+      nr.character = ch;
+      nr.actual_count = 10;
+      nr.retail_max = 7;
+      const RollResult r = RollRandomCostumeAndVariant(
+          nr, [](uint8_t) { return CostumeMeta{std::nullopt, 10}; }, [&]() {
+            ++draws;
+            return 8u;  // costume 8 >= retail_max 7 (colour / DOAX2 / format 1)
+          });
+      CHECK(r.costume == 8u && r.variant == 0u && draws == 1u);
+    }
+    // (2) Remote Leon via PolicyFromRemoteCatalogEntry consumes exactly 1 RNG draw (costume only; 0 for glasses).
+    {
+      uint32_t draws = 0;
+      RollInput rleo;
+      rleo.character = lib::kLeon;
+      rleo.actual_count = 8;
+      rleo.retail_max = 4;
+      const PartsPolicy pol = PolicyFromRemoteCatalogEntry(lib::kLeon, 1, 4, 2);  // leo04 -> g2
+      const RollResult r = RollRandomCostumeAndVariant(
+          rleo, [pol](uint8_t cos) { return cos == 6u ? CostumeMeta{pol, 1} : CostumeMeta{}; }, [&]() {
+            ++draws;
+            return 6u;
+          });
+      CHECK(r.costume == 6u && r.variant == 2u && draws == 1u);
+    }
+  }
+
+  // 6. ResolveCommittedRandomSlots: Fight Again consecutive re-rolls, Tag 4-slot mixed + mirror avoidance,
+  //    non-DOA2U Host resolving DOA2U Joiner Leon via rpo::catalog::CatalogEntry::default_row, and edge cases.
+  {
+    // 6a. Fight Again: two (and more) consecutive calls on an intact 0xFE slot produce fresh costumes while
+    //     preserving saved_button for restoration.
+    {
+      SplitMix31 rng;
+      const std::array<CommittedSlot, 2> slots{{
+          {0, 0, 5, kRandomCostumeSentinel, 2},  // P1 Kasumi RANDOM pressed with Y (button 2)
+          {1, 0, 1, 3, 0},                       // P2 Tina fixed COS. 4
+      }};
+      auto owner_for = [](const CommittedSlot&) -> SlotOwnerInfo {
+        return {12u, 7u, [](uint8_t cos) -> CostumeMeta {
+                  if (cos >= 7u) return {PartsPolicy{PartsKind::kHairstyle, 4, 4, 0}, 1};
+                  return {std::nullopt, 4};
+                }};
+      };
+      std::set<uint8_t> seen_costumes;
+      for (int match = 0; match < 30; ++match) {
+        const std::vector<ResolvedRandomSlot> res = ResolveCommittedRandomSlots(slots, owner_for, std::ref(rng));
+        CHECK(res.size() == 1u);
+        CHECK(res[0].team == 0u && res[0].idx == 0u && res[0].saved_button == 2u);
+        CHECK(res[0].rolled_costume < 12u && res[0].rolled_costume != kRandomCostumeSentinel);
+        if (res[0].rolled_costume >= 7u) {
+          CHECK(res[0].rolled_variant % 4u == 2u);  // DOA2U underwear respects saved Y button
+        } else {
+          CHECK(res[0].rolled_variant < 4u);
+        }
+        seen_costumes.insert(res[0].rolled_costume);
+      }
+      CHECK(seen_costumes.size() >= 6u);  // Fight Again produces fresh rolls across consecutive rematches
+    }
+
+    // 6b. Tag Versus (4 slots across 2 teams): mixed fixed + 0xFE slots resolve independently, with mirror-match
+    //     avoidance against both fixed opposing slots AND earlier-rolled opposing 0xFE slots.
+    {
+      const std::array<CommittedSlot, 4> tag_slots{{
+          {0, 0, 5, 2, 0},                        // Team 0 lead: fixed Kasumi cos 2
+          {0, 1, 12, kRandomCostumeSentinel, 1},  // Team 0 partner: RANDOM Lei Fang (btn X=1)
+          {1, 0, 5, kRandomCostumeSentinel, 0},   // Team 1 lead: RANDOM Kasumi (mirror vs Team 0 fixed cos 2!)
+          {1, 1, 12, kRandomCostumeSentinel, 0},  // Team 1 partner: RANDOM Lei Fang (mirror vs Team 0 rolled!)
+      }};
+      auto owner_for = [](const CommittedSlot& s) -> SlotOwnerInfo {
+        return {7u, 7u, [ch = s.character](uint8_t) -> CostumeMeta {
+                  return {std::nullopt, ch == 5 ? uint8_t(4) : uint8_t(10)};
+                }};
+      };
+      // Deterministic draw31: always proposes costume 2 first (and variant 0) so mirror avoidance MUST bump!
+      // Order of 0xFE slots: (0,1) Lei Fang -> rolls 2 (var 0); (1,0) Kasumi -> proposes 2 == Team 0 fixed 2 -> bumps to 3!
+      // (1,1) Lei Fang -> proposes 2 == Team 0 rolled 2 -> bumps to 3!
+      std::vector<uint32_t> seq{2u, 0u, 2u, 0u, 2u, 0u};
+      size_t pos = 0;
+      auto draw = [&]() -> uint32_t { return pos < seq.size() ? seq[pos++] : 0u; };
+      const std::vector<ResolvedRandomSlot> res = ResolveCommittedRandomSlots(tag_slots, owner_for, draw);
+      CHECK(res.size() == 3u);
+      CHECK(res[0].team == 0u && res[0].idx == 1u && res[0].saved_button == 1u && res[0].rolled_costume == 2u);
+      CHECK(res[1].team == 1u && res[1].idx == 0u && res[1].saved_button == 0u && res[1].rolled_costume == 3u);
+      CHECK(res[2].team == 1u && res[2].idx == 1u && res[2].saved_button == 0u && res[2].rolled_costume == 3u);
+    }
+
+    // 6c. Non-DOA2U Host resolving DOA2U Joiner's 0xFE Leon slot via real rpo::catalog v2 Encode/Decode default_row
+    //     (leo00->0, leo03->g1=1, leo04->g2=2, leo06->g3=3) with zero local DOA2U policies installed!
+    {
+      namespace cat = doa4::rpo::catalog;
+      ClearLocalPolicies();  // Host has zero DOA2U outfits installed
+      cat::Catalog joiner_cat;
+      auto make_id = [](uint8_t tag) {
+        std::array<uint8_t, 20> h{};
+        h[0] = tag;
+        return h;
+      };
+      // Retail Leon has 4 costumes (0..3); Joiner appends leo00 (4), leo03 (5), leo04 (6), leo06 (7).
+      joiner_cat.entries.push_back({lib::kLeon, cat::EntryKind::kCustomAppended, 4, 20, 1, 4, make_id(1), 0, 0});
+      joiner_cat.entries.push_back({lib::kLeon, cat::EntryKind::kCustomAppended, 5, 24, 1, 4, make_id(2), 0, 1});
+      joiner_cat.entries.push_back({lib::kLeon, cat::EntryKind::kCustomAppended, 6, 28, 1, 4, make_id(3), 0, 2});
+      joiner_cat.entries.push_back({lib::kLeon, cat::EntryKind::kCustomAppended, 7, 32, 1, 4, make_id(4), 0, 3});
+      const std::vector<uint8_t> wire = cat::Encode(joiner_cat);
+      const std::optional<cat::Catalog> host_view = cat::Decode(wire);
+      CHECK(host_view.has_value());
+
+      const std::array<CommittedSlot, 1> slots{{{1, 0, lib::kLeon, kRandomCostumeSentinel, 0}}};
+      auto owner_for = [&](const CommittedSlot& s) -> SlotOwnerInfo {
+        return {cat::TotalCountFor(&*host_view, s.character, 4u), 4u, [&](uint8_t cos) -> CostumeMeta {
+                  if (const auto* e = cat::FindByCostume(*host_view, s.character, cos)) {
+                    if (e->rows > 1 || e->underwear > 1) {
+                      return {PolicyFromRemoteCatalogEntry(s.character, e->underwear, e->rows, e->default_row), 1};
+                    }
+                    return {std::nullopt, 1};
+                  }
+                  return {std::nullopt, 1};
+                }};
+      };
+      const std::array<std::pair<uint32_t, uint8_t>, 4> want{{{4u, 0u}, {5u, 1u}, {6u, 2u}, {7u, 3u}}};
+      for (const auto& [roll_cos, expected_var] : want) {
+        uint32_t draws = 0;
+        const auto res = ResolveCommittedRandomSlots(slots, owner_for, [&]() {
+          ++draws;
+          return roll_cos;
+        });
+        CHECK(res.size() == 1u);
+        CHECK(res[0].rolled_costume == roll_cos && res[0].rolled_variant == expected_var);
+        CHECK(draws == 1u);
+      }
+    }
+
+    // 6d. Boundary cases: actual_count == 0 still emits {0, 0} replacement; char >= 25 (Random Character) ignored;
+    //     empty 0xFF slots ignored for mirror avoidance.
+    {
+      const std::array<CommittedSlot, 4> edge_slots{{
+          {0, 0, 254, kRandomCostumeSentinel, 1},  // Random Character (char >= 25) -> ignored
+          {0, 1, 5, 0xFF, 0},                      // Empty costume -> ignored for mirror avoidance
+          {1, 0, 5, kRandomCostumeSentinel, 3},    // Zero-count slot -> resolves safely to {0, 0}
+          {1, 1, 1, kRandomCostumeSentinel, 2},    // Valid Tina slot -> resolves normally
+      }};
+      auto owner_for = [](const CommittedSlot& s) -> SlotOwnerInfo {
+        if (s.character == 5) return {0u, 7u, {}};
+        return {4u, 4u, {}};
+      };
+      const auto res = ResolveCommittedRandomSlots(edge_slots, owner_for, []() { return 2u; });
+      CHECK(res.size() == 2u);
+      CHECK(res[0].team == 1u && res[0].idx == 0u && res[0].saved_button == 3u && res[0].rolled_costume == 0u &&
+            res[0].rolled_variant == 0u);
+      CHECK(res[1].team == 1u && res[1].idx == 1u && res[1].saved_button == 2u && res[1].rolled_costume == 2u &&
+            res[1].rolled_variant == 0u);
     }
   }
 

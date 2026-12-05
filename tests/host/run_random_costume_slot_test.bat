@@ -10,7 +10,7 @@ set "PATH=%DOA4_LLVM_BIN%;%PATH%"
 set "OUT=%TEMP%\doa4_random_costume_slot_test"
 if not exist "%OUT%" mkdir "%OUT%"
 if exist "%OUT%\random_costume_slot_host_test.exe" del "%OUT%\random_costume_slot_host_test.exe"
-clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 "%~dp0random_costume_slot_host_test.cpp" "%~dp0..\..\src\doa4_random_costume_slot.cpp" /Fo"%OUT%\\" /Fe"%OUT%\random_costume_slot_host_test.exe"
+clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 "%~dp0random_costume_slot_host_test.cpp" "%~dp0..\..\src\doa4_random_costume_slot.cpp" "%~dp0..\..\src\retail\rpo_catalog.cpp" /Fo"%OUT%\\" /Fe"%OUT%\random_costume_slot_host_test.exe"
 if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1

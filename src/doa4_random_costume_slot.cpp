@@ -21,6 +21,7 @@ inline constexpr std::array<uint32_t, 9> kConfirmSites{
 };
 
 std::array<std::vector<std::pair<int, PartsPolicy>>, kCharCount> g_local_policies;
+std::array<uint8_t, kCharCount> g_retail_max{};
 
 bool IsConfirmSite(uint32_t lr) {
   return std::find(kConfirmSites.begin(), kConfirmSites.end(), lr) != kConfirmSites.end();
@@ -84,7 +85,7 @@ PartsPolicy PolicyFromOutfit(const library::Outfit& outfit) {
   if (outfit.parts.size() <= 1) {
     return PartsPolicy{PartsKind::kNone, 1, u, 0};
   }
-  const uint8_t rows = static_cast<uint8_t>(std::min<size_t>(outfit.parts.size(), 255));
+  const uint8_t rows = static_cast<uint8_t>(std::min<size_t>(outfit.parts.size(), size_t(library::kMaxRows)));
   if (outfit.character == library::kLeon) {
     for (size_t i = 0; i < rows; ++i) {
       const library::PartRef& p = outfit.parts[i];
@@ -106,14 +107,15 @@ PartsPolicy PolicyFromOutfit(const library::Outfit& outfit) {
 }
 
 PartsPolicy PolicyFromRemoteCatalogEntry(uint8_t character, uint8_t underwear, uint8_t rows, uint8_t default_row) {
-  const uint8_t u = underwear >= 1 ? underwear : uint8_t(1);
-  if (rows <= 1) {
+  const uint8_t u = static_cast<uint8_t>(std::clamp<int>(underwear, 1, library::kMaxUnderwear));
+  const uint8_t r = static_cast<uint8_t>(std::clamp<int>(rows, 1, library::kMaxRows));
+  if (r <= 1) {
     return PartsPolicy{PartsKind::kNone, 1, u, 0};
   }
   if (character == static_cast<uint8_t>(library::kLeon)) {
-    return PartsPolicy{PartsKind::kAccessory, rows, u, default_row < rows ? default_row : uint8_t(0)};
+    return PartsPolicy{PartsKind::kAccessory, r, u, default_row < r ? default_row : uint8_t(0)};
   }
-  return PartsPolicy{PartsKind::kHairstyle, rows, u, 0};
+  return PartsPolicy{PartsKind::kHairstyle, r, u, 0};
 }
 
 void SetLocalPolicies(int character, std::vector<std::pair<int, PartsPolicy>> by_first_model) {
@@ -131,6 +133,16 @@ std::optional<PartsPolicy> LocalPolicyOf(int character, int first_model) {
     if (model == first_model) return policy;
   }
   return std::nullopt;
+}
+
+void SetRetailMax(std::span<const uint8_t> kmax_bytes) {
+  g_retail_max.fill(0);
+  const size_t n = std::min<size_t>(kmax_bytes.size(), g_retail_max.size());
+  std::copy_n(kmax_bytes.begin(), n, g_retail_max.begin());
+}
+
+uint8_t RetailMaxOf(uint8_t character) {
+  return character < kCharCount ? g_retail_max[character] : uint8_t(0);
 }
 
 RetailHairstyles RetailHairstyleVariants(uint8_t character, uint8_t costume, uint8_t var_count) {
@@ -196,6 +208,57 @@ RollResult RollRandomCostumeAndVariant(const RollInput& in, const std::function<
   }
 
   return RollResult{costume, variant};
+}
+
+std::vector<ResolvedRandomSlot> ResolveCommittedRandomSlots(
+    std::span<const CommittedSlot> slots, const std::function<SlotOwnerInfo(const CommittedSlot&)>& owner_for,
+    const std::function<uint32_t()>& draw31) {
+  struct TakenPick {
+    uint8_t team = 0;
+    uint8_t character = 0;
+    uint8_t costume = 0;
+  };
+  std::vector<TakenPick> taken;
+  taken.reserve(slots.size());
+  for (const CommittedSlot& s : slots) {
+    if (s.character >= kCharCount || s.costume == kRandomCostumeSentinel || s.costume == 0xFFu) continue;
+    taken.push_back({s.team, s.character, s.costume});
+  }
+
+  std::vector<ResolvedRandomSlot> out;
+  for (const CommittedSlot& s : slots) {
+    if (s.character >= kCharCount || s.costume != kRandomCostumeSentinel) continue;
+    const SlotOwnerInfo info = owner_for ? owner_for(s) : SlotOwnerInfo{};
+    if (info.actual_count == 0) {
+      out.push_back({s.team, s.idx, s.variant, 0, 0});
+      continue;
+    }
+    std::optional<uint8_t> avoid;
+    for (const TakenPick& t : taken) {
+      if (t.character == s.character && t.team != s.team) {
+        avoid = t.costume;
+        break;
+      }
+    }
+    if (!avoid) {
+      for (const TakenPick& t : taken) {
+        if (t.character == s.character) {
+          avoid = t.costume;
+          break;
+        }
+      }
+    }
+    RollInput in;
+    in.character = s.character;
+    in.actual_count = info.actual_count;
+    in.retail_max = info.retail_max;
+    in.underwear_button = s.variant;
+    in.avoid_costume = avoid;
+    const RollResult rolled = RollRandomCostumeAndVariant(in, info.lookup_meta, draw31);
+    taken.push_back({s.team, s.character, rolled.costume});
+    out.push_back({s.team, s.idx, s.variant, rolled.costume, rolled.variant});
+  }
+  return out;
 }
 
 }  // namespace doa4::random_costume_slot
