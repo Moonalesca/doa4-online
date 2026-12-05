@@ -179,6 +179,7 @@ REX_EXTERN(__imp__sub_825399A8);
 REX_EXTERN(__imp__sub_82539DF0);
 REX_EXTERN(__imp__sub_8253A160);
 REX_EXTERN(__imp__sub_8253A590);
+REX_EXTERN(__imp__sub_8253A6C0);
 REX_EXTERN(__imp__sub_8253A8D8);
 REX_EXTERN(__imp__sub_8253E440);
 // doa4_doa2u_hooks.cpp: the DOA2U half of the costume lookup's one hook (sub_82526B78 below); it may set ctx.r5.
@@ -1071,16 +1072,19 @@ bool IsQuickPickerDuplicateCostume(PPCContext& ctx, uint8_t* base, uint32_t pick
 
 void FinalizeEnterCostumeStep(PPCContext& ctx, uint8_t* base, QuickPickerEnterContext& enter) {
   namespace qp = doa4::quick_picker;
+  namespace rcs = doa4::random_costume_slot;
   enter.applied = true;
   qp::Reset(g_qp_state);
   const uint32_t new_char = Be32Bytes(base, enter.picker + qp::kCharOffset);
   if (new_char >= doa4::rpo::catalog::kCharCount) return;
   const auto local_cat = LocalCatalogCopy();
-  const uint32_t count =
+  const uint32_t raw_actual =
       qp::CostumeCountFor(uint8_t(new_char), *enter.fixed.select, *enter.fixed.max, local_cat ? &*local_cat : nullptr);
-  rex::memory::store_and_swap<uint32_t>(base + enter.picker + qp::kCountOffset, count);
+  const uint32_t list_count = qp::PickerCountWithRandom(raw_actual);
+  const uint32_t actual_count = rcs::ActualCountFromList(list_count);
+  rex::memory::store_and_swap<uint32_t>(base + enter.picker + qp::kCountOffset, list_count);
   const uint32_t cos = qp::InitialCostume(
-      new_char, enter.prev_saved_char, enter.prev_saved_cos, count,
+      new_char, enter.prev_saved_char, enter.prev_saved_cos, actual_count,
       [&](uint32_t candidate) { return IsQuickPickerDuplicateCostume(ctx, base, enter.picker, candidate); });
   rex::memory::store_and_swap<uint32_t>(base + enter.picker + qp::kCostumeOffset, cos);
 }
@@ -1203,10 +1207,34 @@ REX_HOOK_RAW(sub_82539538) {
   }
 }
 
+// In-room quick picker duplicate check (sub_8253A6C0, recomp.20.cpp:9556): while browsing costumes in state 3,
+// never treat the appended RANDOM cursor as a duplicate of the opponent's active costume (even if the opponent's
+// resolved costume index numerically equals list_count - 1).
+REX_HOOK_RAW(sub_8253A6C0) {
+  namespace qp = doa4::quick_picker;
+  namespace rcs = doa4::random_costume_slot;
+  if (FixedIf(gate::InRoom())) {
+    const uint32_t picker = ctx.r3.u32;
+    const uint32_t cos_ptr = ctx.r5.u32;
+    if (picker != 0u && cos_ptr == picker + qp::kCostumeOffset && Be32Bytes(base, picker + qp::kStateOffset) == 3u) {
+      const uint32_t list_count = Be32Bytes(base, picker + qp::kCountOffset);
+      const uint32_t cand = Be32Bytes(base, cos_ptr);
+      if (rcs::IsRandomCursor(cand, list_count)) {
+        ctx.r3.u64 = 0;
+        return;
+      }
+    }
+  }
+  __imp__sub_8253A6C0(ctx, base);
+}
+
 // In-room quick picker costume step (sub_825399A8, recomp.20.cpp:7655): drives DOA2U second list (R > 1) via
 // doa4::quick_picker::HandleCostumeInput / HandleOpenListInput while preserving sub_825399A8's inline UI draw calls.
+// When cursor is on the appended RANDOM row, suppresses DOA2U second-list opening and captures the pressed confirm
+// button (A/X/Y/Start) so sub_82539DF0 carries the underwear preference into rolled DOA2U outfits.
 REX_HOOK_RAW(sub_825399A8) {
   namespace qp = doa4::quick_picker;
+  namespace rcs = doa4::random_costume_slot;
   namespace sel = doa4::doa2u_select;
   const Fixed fixed = FixedIf(gate::InRoom());
   if (!fixed) {
@@ -1225,9 +1253,15 @@ REX_HOOK_RAW(sub_825399A8) {
   const uint32_t dir_repeat = Be32Bytes(base, pad_rec + qp::kPadDirRepeatOffset);
   const uint32_t character = Be32Bytes(base, picker + qp::kCharOffset);
   const uint32_t costume = Be32Bytes(base, picker + qp::kCostumeOffset);
+  const uint32_t list_count = Be32Bytes(base, picker + qp::kCountOffset);
+  const bool on_random = rcs::IsRandomCursor(costume, list_count);
   const doa4::GuestBytes guest{[base](uint32_t a) { return base[a]; }, {}};
   const sel::Dims* cursor_dims =
-      character < doa4::rpo::catalog::kCharCount ? sel::DimsAt(guest, int(character), int(costume)) : nullptr;
+      (!on_random && character < doa4::rpo::catalog::kCharCount) ? sel::DimsAt(guest, int(character), int(costume))
+                                                                 : nullptr;
+  if (!g_qp_state.doa2u.open && sel::ConfirmButton(pressed).has_value()) {
+    g_qp_state.confirm_button = qp::ConfirmButtonFromPressed(pressed);
+  }
 
   auto run_draw_only = [&] {
     rex::memory::store_and_swap<uint32_t>(base + pad_rec + qp::kPadPressedOffset, 0u);
@@ -1266,10 +1300,12 @@ REX_HOOK_RAW(sub_825399A8) {
   }
 }
 
-// In-room quick picker commit (sub_82539DF0, recomp.20.cpp:8263): resolves DOA2U underwear/folded variant into r31+20
-// before sub_82539DF0 calls sub_82526B78 -> sub_82437F48 (Mode 3 room-roster pipeline).
+// In-room quick picker commit (sub_82539DF0, recomp.20.cpp:8263): resolves per-character RANDOM costume rolls or
+// DOA2U underwear/folded variant into r31+8 / r31+20 before sub_82539DF0 calls sub_82526B78 -> sub_82437F48
+// (Mode 3 room-roster pipeline).
 REX_HOOK_RAW(sub_82539DF0) {
   namespace qp = doa4::quick_picker;
+  namespace rcs = doa4::random_costume_slot;
   namespace sel = doa4::doa2u_select;
   const Fixed fixed = FixedIf(gate::InRoom());
   if (!fixed) {
@@ -1279,9 +1315,48 @@ REX_HOOK_RAW(sub_82539DF0) {
   const uint32_t picker = ctx.r3.u32;
   const uint32_t character = Be32Bytes(base, picker + qp::kCharOffset);
   const uint32_t costume = Be32Bytes(base, picker + qp::kCostumeOffset);
+  const uint32_t list_count = Be32Bytes(base, picker + qp::kCountOffset);
   const int game_variant = int(Be32Bytes(base, picker + qp::kVariantOffset));
   const bool is_random = base[picker + qp::kRandomFlagOffset] != 0;
   const doa4::GuestBytes guest{[base](uint32_t a) { return base[a]; }, {}};
+  if (!is_random && character < doa4::rpo::catalog::kCharCount && rcs::IsRandomCursor(costume, list_count)) {
+    const uint8_t ch = uint8_t(character);
+    const uint32_t actual_count = rcs::ActualCountFromList(list_count);
+    const uint8_t rmax = RetailMaxForCharacter(base, ch);
+    const auto lookup_meta = [&](uint8_t cos) -> rcs::CostumeMeta {
+      if (const std::optional<int> first_model = sel::Variant0Model(guest, int(ch), int(cos))) {
+        if (const std::optional<rcs::PartsPolicy> pol = rcs::LocalPolicyOf(int(ch), *first_model)) {
+          return {pol, 1};
+        }
+      }
+      return {std::nullopt, cos < rmax ? LiveRetailVarCount(base, ch, cos) : uint8_t(1)};
+    };
+    rcs::RollInput in;
+    in.character = ch;
+    in.actual_count = actual_count;
+    in.retail_max = rmax;
+    in.underwear_button = g_qp_state.confirm_button;
+    rcs::RollResult rolled = rcs::RollRandomCostumeAndVariant(in, lookup_meta, gate::HostDraw31);
+    if (actual_count > 1u && IsQuickPickerDuplicateCostume(ctx, base, picker, rolled.costume)) {
+      const uint8_t dup_cos = rolled.costume;
+      in.avoid_costume = dup_cos;
+      bool first_draw = true;
+      rolled = rcs::RollRandomCostumeAndVariant(in, lookup_meta, [&]() -> uint32_t {
+        if (first_draw) {
+          first_draw = false;
+          return dup_cos;
+        }
+        return gate::HostDraw31();
+      });
+    }
+    rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, uint32_t(rolled.costume));
+    rex::memory::store_and_swap<uint32_t>(base + picker + qp::kVariantOffset, uint32_t(rolled.variant));
+    g_qp_state.doa2u.open = false;
+    g_qp_state.from_open_list = false;
+    g_qp_state.confirm_button = 0;
+    __imp__sub_82539DF0(ctx, base);
+    return;
+  }
   const sel::Dims* dims = (!is_random && character < doa4::rpo::catalog::kCharCount)
                               ? sel::DimsAt(guest, int(character), int(costume))
                               : nullptr;
@@ -1352,11 +1427,12 @@ REX_HOOK_RAW(sub_8253A160) {
   }
   const uint32_t character = Be32Bytes(base, picker + qp::kCharOffset);
   const uint32_t costume = Be32Bytes(base, picker + qp::kCostumeOffset);
+  const uint32_t list_count = Be32Bytes(base, picker + qp::kCountOffset);
   const doa4::GuestBytes guest{[base](uint32_t a) { return base[a]; }, {}};
   const sel::Dims* open_dims = (g_qp_state.doa2u.open && character < doa4::rpo::catalog::kCharCount)
                                    ? sel::DimsAt(guest, int(character), g_qp_state.doa2u.costume)
                                    : nullptr;
-  if (!qp::NeedsCustomLabel(costume, g_qp_state, open_dims)) {
+  if (!qp::NeedsCustomLabel(costume, g_qp_state, open_dims, list_count)) {
     __imp__sub_8253A160(ctx, base);
     return;
   }
@@ -1368,7 +1444,7 @@ REX_HOOK_RAW(sub_8253A160) {
   if (costume < qp::kNativeSpriteLimit) {
     rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, costume);
   }
-  DrawQuickPickerText(ctx, base, qp::LabelText(costume, g_qp_state, open_dims));
+  DrawQuickPickerText(ctx, base, qp::LabelText(costume, g_qp_state, open_dims, list_count));
 }
 
 // The commit's line (doa4_doa2u_hooks.cpp, the hook on sub_82525848, first thing on every path): what every slot holds

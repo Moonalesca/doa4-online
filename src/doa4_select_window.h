@@ -126,4 +126,26 @@ struct ListView {
 ListView ListWindow(bool open, uint32_t list_cursor, uint32_t R, uint32_t list_previous, uint32_t costume_cursor,
                     uint32_t count, uint32_t costume_previous);
 
+// ---- Per-character RANDOM costume row (random-costume-slot Task 4).
+// True when `row` is the appended RANDOM row at the end of a costume list: requires the feature enabled (false in
+// legacy 0.3.8 direct-netplay sessions), the DOA2U second list closed (so a DOA2U hairstyle list's last row stays
+// COS. R), `count >= 2`, and `row == count - 1`.
+bool IsRandomRow(bool random_slot_enabled, bool list_open, uint32_t row, uint32_t count);
+
+// Base font scale for sub_823BB568 at row_scale == 1.0 inside the 103x32 button plate.
+inline constexpr float kRandomTextBaseScale = 0.65f;
+inline constexpr float kRandomPlateCenterX = float(labels::kLabelWidth) * 0.5f;  // 51.5f
+
+struct RandomTextAnchor {
+  float cx = 0.0f;
+  float cy = 0.0f;
+  float scale = 1.0f;
+  uint8_t alpha = 255;
+  bool operator==(const RandomTextAnchor&) const = default;
+};
+
+// Centered text anchor and scale for the "RANDOM" row over the 103x32 button plate:
+// `cx = x + 51.5f * sx * row_scale`, `cy = y`, `scale = kRandomTextBaseScale * row_scale * sy`.
+RandomTextAnchor PlaceRandomText(float x, float y, float sx, float sy, float row_scale, uint8_t alpha);
+
 }  // namespace doa4::select_window

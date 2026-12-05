@@ -10,7 +10,7 @@ set "PATH=%DOA4_LLVM_BIN%;%PATH%"
 set "OUT=%TEMP%\doa4_quick_picker_test"
 if not exist "%OUT%" mkdir "%OUT%"
 if exist "%OUT%\quick_picker_host_test.exe" del "%OUT%\quick_picker_host_test.exe"
-clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 "%~dp0quick_picker_host_test.cpp" "%~dp0..\..\src\doa4_quick_picker.cpp" "%~dp0..\..\src\doa4_doa2u_select.cpp" "%~dp0..\..\src\doa4_select_window.cpp" "%~dp0..\..\src\doa4_suits_labels.cpp" "%~dp0..\..\src\doa4_afs_overlay.cpp" "%~dp0..\..\src\retail\rpo_costume_gate.cpp" "%~dp0..\..\src\retail\rpo_catalog.cpp" /Fo"%OUT%\\" /Fe"%OUT%\quick_picker_host_test.exe"
+clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 "%~dp0quick_picker_host_test.cpp" "%~dp0..\..\src\doa4_quick_picker.cpp" "%~dp0..\..\src\doa4_doa2u_select.cpp" "%~dp0..\..\src\doa4_select_window.cpp" "%~dp0..\..\src\doa4_suits_labels.cpp" "%~dp0..\..\src\doa4_afs_overlay.cpp" "%~dp0..\..\src\retail\rpo_costume_gate.cpp" "%~dp0..\..\src\retail\rpo_catalog.cpp" "%~dp0..\..\src\doa4_random_costume_slot.cpp" /Fo"%OUT%\\" /Fe"%OUT%\quick_picker_host_test.exe"
 if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1
