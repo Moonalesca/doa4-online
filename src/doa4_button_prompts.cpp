@@ -271,6 +271,7 @@ enum IconId {
   kPsColourCross, kPsColourCircle, kPsColourSquare, kPsColourTriangle,
   kPsL1, kPsR1, kPsL2, kPsR2,
   kSwitchA, kSwitchB, kSwitchX, kSwitchY, kSwitchL, kSwitchR, kSwitchZl, kSwitchZr,
+  kSteamA, kSteamB, kSteamX, kSteamY, kSteamL1, kSteamR1, kSteamL2, kSteamR2,
   kIconCount
 };
 static_assert(std::size(kIconData) == kIconCount, "the .inc and IconId disagree: run tools/make_button_prompt_icons.py");
@@ -364,8 +365,9 @@ void Place(Canvas* c, const Icon& icon, const std::array<float, 4>& fit, const s
 }
 
 // The icon of the Xbox button `button` (A, B, X, Y) in `style`: PlayStation by place (A cross, B circle, X square,
-// Y triangle), Switch by place too (A's place has the Switch B, and so on).
+// Y triangle), Switch by place too (A's place has the Switch B, and so on); Steam's letters are the Xbox ones.
 IconId ButtonIcon(Style style, int button) {
+  if (style == Style::kSteam) return IconId(kSteamA + button);
   if (style == Style::kSwitch) {
     constexpr IconId kSwitch[4] = {kSwitchB, kSwitchA, kSwitchY, kSwitchX};
     return kSwitch[button];
@@ -377,6 +379,8 @@ IconId ButtonIcon(Style style, int button) {
 IconId PlateIcon(Style style, int plate) {
   constexpr IconId kPs[4] = {kPsL1, kPsR1, kPsL2, kPsR2};
   constexpr IconId kSwitch[4] = {kSwitchL, kSwitchR, kSwitchZl, kSwitchZr};
+  constexpr IconId kSteam[4] = {kSteamL1, kSteamR1, kSteamL2, kSteamR2};
+  if (style == Style::kSteam) return kSteam[plate];
   return style == Style::kSwitch ? kSwitch[plate] : kPs[plate];
 }
 
@@ -666,7 +670,7 @@ std::string RestyleCmdlst(std::vector<uint8_t>* xpr, Style style) {
     for (Rgba& e : dots[k]->palette) {
       const int button = ButtonOfHue(e);
       if (button < 0) continue;
-      // DualSense and Switch: white like their buttons (each dot's own lightness, no colour; Craig, 2026-12-05).
+      // DualSense, Switch and Steam: white like their buttons (each dot's own lightness, no colour).
       e = Rehue(e, style == Style::kPlayStation ? kPsColour[button] : Rgba{255, 255, 255, 255});
     }
   }
