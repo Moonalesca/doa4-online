@@ -4,7 +4,7 @@ src/doa4_button_prompt_icons.inc, which src/doa4_button_prompts.cpp compiles in.
 
 Each icon is stored as its palette (RGBA, fully transparent entries made 0,0,0,0) and its pixels as runs of one palette
 entry (length 1-255, entry), row by row: about 1 KB an icon, read with a few lines of C++ (no PNG decoder in the game).
-Standard library only. The PNG reader takes what the Kenney files are: 8-bit-or-less palette PNGs (colour type 3, with
+Colours listed in RECOLOUR are changed while packing. Standard library only. The PNG reader takes what the Kenney files are: 8-bit-or-less palette PNGs (colour type 3, with
 or without tRNS) and 8-bit RGBA (colour type 6, more than 256 colours refused), not interlaced.
 
   python tools/make_button_prompt_icons.py           writes the .inc
@@ -105,8 +105,20 @@ def read_png(path):
     return width, height, [(0, 0, 0, 0) if p[3] == 0 else p for p in pixels]
 
 
+# Colours changed while packing (the PNGs stay Kenney's own): Kenney's purple cross made DualShock 4 blue (Craig,
+# 2026-12-05). Every pixel within 12 of `from` on each channel takes `to`, keeping its alpha.
+RECOLOUR = {
+    "playstation_button_color_cross": ((124, 102, 232), (92, 152, 236)),
+}
+
+
 def pack(name):
     width, height, pixels = read_png(ASSETS / f"{name}.png")
+    if name in RECOLOUR:
+        src, dst = RECOLOUR[name]
+        pixels = [
+            (*dst, p[3]) if p[3] and all(abs(p[i] - src[i]) <= 12 for i in range(3)) else p for p in pixels
+        ]
     palette = sorted(set(pixels))
     if len(palette) > 256:
         raise ValueError(f"{name}.png: more than 256 colours")
