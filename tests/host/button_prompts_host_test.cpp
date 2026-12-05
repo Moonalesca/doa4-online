@@ -137,6 +137,59 @@ constexpr Rgba kGreen{40, 200, 40, 255}, kRed{220, 30, 30, 255}, kBlue{30, 80, 2
 constexpr Rgba kXboxColour[4] = {kGreen, kRed, kBlue, kYellow};
 constexpr Rgba kGrey{200, 200, 200, 255}, kBlack{10, 10, 10, 255}, kWhite{255, 255, 255, 255};
 
+// The icons each style should show, by place: the balls A, B, X, Y and the plates LB, RB, LT, RT (the file stems of
+// assets/button_prompts, written out here so a swapped mapping in the module fails).
+struct Expected {
+  const char* balls[4];
+  const char* plates[4];
+};
+Expected ExpectedIcons(Style style) {
+  switch (style) {
+    case Style::kPlayStation:
+      return {{"playstation_button_color_cross", "playstation_button_color_circle", "playstation_button_color_square",
+               "playstation_button_color_triangle"},
+              {"playstation_trigger_l1_alternative", "playstation_trigger_r1_alternative",
+               "playstation_trigger_l2_alternative", "playstation_trigger_r2_alternative"}};
+    case Style::kPlayStationWhite:
+      return {{"playstation_button_cross", "playstation_button_circle", "playstation_button_square",
+               "playstation_button_triangle"},
+              {"playstation_trigger_l1_alternative", "playstation_trigger_r1_alternative",
+               "playstation_trigger_l2_alternative", "playstation_trigger_r2_alternative"}};
+    default:  // Switch: the button in the same place on a Switch pad
+      return {{"switch_button_b", "switch_button_a", "switch_button_y", "switch_button_x"},
+              {"switch_button_l", "switch_button_r", "switch_button_zl", "switch_button_zr"}};
+  }
+}
+
+// A cell of a picture as RGBA bytes, through `read(x, y)`.
+template <typename Read>
+std::vector<uint8_t> CellOf(int x0, int y0, int w, int h, Read&& read) {
+  std::vector<uint8_t> out;
+  for (int y = y0; y < y0 + h; ++y) {
+    for (int x = x0; x < x0 + w; ++x) {
+      const Rgba c = read(x, y);
+      out.insert(out.end(), {c.r, c.g, c.b, c.a});
+    }
+  }
+  return out;
+}
+
+// Which of `names` the restyled cell `now` shows: the one whose own drawing into the original cell `was` is nearest
+// (squared distance), or -1 when one cannot be drawn.
+int NearestIcon(const char* const (&names)[4], const std::vector<uint8_t>& was, const std::vector<uint8_t>& now, int w,
+                int h) {
+  int best = -1;
+  uint64_t best_d = UINT64_MAX;
+  for (int k = 0; k < 4; ++k) {
+    const std::vector<uint8_t> drawn = DrawIconInCell(names[k], was, w, h);
+    if (drawn.size() != now.size()) return -1;
+    uint64_t d = 0;
+    for (size_t i = 0; i < drawn.size(); ++i) d += uint64_t((int(drawn[i]) - now[i]) * (int(drawn[i]) - now[i]));
+    if (d < best_d) best_d = d, best = k;
+  }
+  return best;
+}
+
 // spBase.xpr: 14 textures, 12 the balls (256x64), 13 the plates (256x128), the rest small fillers.
 struct Base {
   std::vector<uint8_t> file;
@@ -327,6 +380,18 @@ void TestBase() {
       CHECK(in > 300);
       CHECK(white > 200);  // the icon's white face
     }
+    // Each ball and plate shows its own icon (not another place's).
+    const Expected want = ExpectedIcons(style);
+    for (int k = 0; k < 4; ++k) {
+      const auto read12 = [&](const std::vector<uint8_t>& file) {
+        return CellOf(46 * k, 0, 46, 46, [&](int x, int y) { return ReadArgb(file, orig.at[12], 256, x, y); });
+      };
+      CHECK(NearestIcon(want.balls, read12(orig.file), read12(f), 46, 46) == k);
+      const auto read13 = [&](const std::vector<uint8_t>& file) {
+        return CellOf(kPlate[k][0], kPlate[k][1], 80, 51, [&](int x, int y) { return ReadArgb(file, orig.at[13], 256, x, y); });
+      };
+      CHECK(NearestIcon(want.plates, read13(orig.file), read13(f), 80, 51) == k);
+    }
   }
   // The PlayStation styles differ only in colour; Switch differs from both.
   std::vector<uint8_t> ps = orig.file, white = orig.file, sw = orig.file;
@@ -381,6 +446,25 @@ void TestCmdlst() {
       CHECK(Near(top, style == Style::kPlayStation ? kKenney[button] : kWhite, 12));
     }
     CHECK(ReadIndexed(f, orig.at[4], orig.at[5], 128, 105, 85) == kBlack);
+    // Each ball and shoulder plate of texture 4 shows its own icon (after the palette is rebuilt: the nearest drawing).
+    {
+      constexpr int kPlate[4][2] = {{84, 34}, {42, 34}, {42, 68}, {0, 68}};  // LB, RB, LT, RT
+      const Expected want = ExpectedIcons(style);
+      const auto cell = [&](const std::vector<uint8_t>& file, const int (&at)[2]) {
+        return CellOf(at[0], at[1], kCellW, kCellH, [&](int x, int y) { return ReadIndexed(file, orig.at[4], orig.at[5], 128, x, y); });
+      };
+      for (int k = 0; k < 4; ++k) {
+        CHECK(NearestIcon(want.balls, cell(orig.file, kBall[k]), cell(f, kBall[k]), kCellW, kCellH) == k);
+        CHECK(NearestIcon(want.plates, cell(orig.file, kPlate[k]), cell(f, kPlate[k]), kCellW, kCellH) == k);
+        // nothing drawn outside the old plate's box
+        for (int y = kPlate[k][1]; y < kPlate[k][1] + kCellH; ++y) {
+          for (int x = kPlate[k][0]; x < kPlate[k][0] + kCellW; ++x) {
+            const bool inside = x >= kPlate[k][0] + 4 && x < kPlate[k][0] + 38 && y >= kPlate[k][1] + 8 && y < kPlate[k][1] + 26;
+            if (!inside) CHECK(ReadIndexed(f, orig.at[4], orig.at[5], 128, x, y).a == 0);
+          }
+        }
+      }
+    }
     // Nothing drawn outside the old art's boxes in texture 4's ball cells.
     for (const auto& b : kBall) {
       for (int y = b[1]; y < b[1] + kCellH; ++y) {
