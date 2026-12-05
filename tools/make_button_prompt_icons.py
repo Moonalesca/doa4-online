@@ -105,8 +105,8 @@ def read_png(path):
     return width, height, [(0, 0, 0, 0) if p[3] == 0 else p for p in pixels]
 
 
-# Colours changed while packing (the PNGs stay Kenney's own): Kenney's purple cross made DualShock 4 blue (Craig,
-# 2026-12-05). Every pixel within 12 of `from` on each channel takes `to`, keeping its alpha.
+# Colours changed while packing (the PNGs stay Kenney's own): Kenney's purple cross made DualShock 4 blue.
+# Every pixel within 12 of `from` on each channel takes `to`, keeping its alpha.
 RECOLOUR = {
     "playstation_button_color_cross": ((124, 102, 232), (92, 152, 236)),
 }
