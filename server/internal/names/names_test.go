@@ -60,8 +60,10 @@ func TestBlockedList(t *testing.T) {
 			t.Errorf("Check(%q) = %v, want ErrBlocked", w, err)
 		}
 		// The list is matched whole, not as a part of a longer name, so
-		// an innocent name holding a listed word is not refused.
-		if len(w) < 15 {
+		// an innocent name holding a listed word is not refused; entries
+		// that hold an anywhere piece are refused inside longer names on
+		// purpose (TestFamilyRefusedAnywhere), and are skipped here.
+		if len(w) < 15 && !matchesAnywhere(w) {
 			if err := Check(w + "Q"); err != nil {
 				t.Errorf("Check(%q) = %v, want nil (whole-name match only)", w+"Q", err)
 			}
@@ -190,6 +192,40 @@ func TestBlockedThroughSpacesAndCase(t *testing.T) {
 	}
 	if !sawA || !sawZ {
 		t.Errorf("no listed entry holds A (%v) or Z (%v): fold's range edges go untried here", sawA, sawZ)
+	}
+}
+
+// The F-word family is refused anywhere inside a name, through spaces, case,
+// number lookalikes, PH for F, repeated letters, vowel-less spellings, vowel
+// swaps, Q-for-G and the long form backwards.
+func TestFamilyRefusedAnywhere(t *testing.T) {
+	for _, s := range []string{
+		"xFaggotx", "Fag123", "Big Fag", "IamAFag", "FaG LoRd", // inside a longer name
+		"f a g", "Fa g got", // spaces
+		"F4G", "FAGG0T", "F4GG0T5", "FA660T", "F60T", "F4GG07", // digit lookalikes
+		"Phag", "Phaggot", "PH4GG0T", "PHHGT", // PH for F (including repeated H)
+		"FAAAGGGOT", "Ffaaag", // repeated letters
+		"fgt", "FGGT", "xfgotx", "Fhag", // vowel-less and H forms
+		"Foggot", "F0GG0T", "Fuggot", "Feggot", "Figgot", "Faqqot", "F4QQ0T", // vowel swaps and Q
+		"toggaf", "T0GGAF", "T0664F", // backwards
+	} {
+		if err := Check(s); !errors.Is(err, ErrBlocked) {
+			t.Errorf("Check(%q) = %v, want ErrBlocked", s, err)
+		}
+	}
+}
+
+// Names that share letters with the family but do not spell it stay allowed,
+// so the rule is not "refuse every F and G" and does not block fighting-game tags.
+func TestFamilyDoesNotRefuseNearMisses(t *testing.T) {
+	for _, s := range []string{
+		"Fang", "Flag", "Fog", "Frag", "Fargo", "Fatal", "Feta", "Gaffer",
+		"Fighter", "Big Fan", "Kasumi", "Phantom", "GoFast", "Toga", "Forgot",
+		"KOF 97", "SF6 Top", "VF6 Pro", "FIFA 6", "FIFA 99",
+	} {
+		if err := Check(s); err != nil {
+			t.Errorf("Check(%q) = %v, want nil", s, err)
+		}
 	}
 }
 
