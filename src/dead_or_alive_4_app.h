@@ -4581,7 +4581,10 @@ class DeadOrAlive4App : public rex::ReXApp {
         REXLOG_WARN("[doa4][ULTRAWIDE] {:#010x} could not be made read-only again", uw::kCameraAspect);
       }
     } else {
-      REXLOG_ERROR("[doa4][ULTRAWIDE] {:#010x} could not be made writable: the 3D view stays 16:9", uw::kCameraAspect);
+      // The 3D view would stay 16:9: run all of it at 16:9 (letterboxed, the 2D copies off) rather than stretch it.
+      REXLOG_ERROR("[doa4][ULTRAWIDE] {:#010x} could not be made writable: running at 16:9", uw::kCameraAspect);
+      uw::FallBackTo16x9();
+      return;
     }
     if (!rex::cvar::SetFlagByName("present_letterbox", "false")) {
       REXLOG_WARN("[doa4][ULTRAWIDE] could not switch present_letterbox off: the picture may be pillarboxed");
