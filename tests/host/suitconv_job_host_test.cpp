@@ -2638,6 +2638,7 @@ static RealRun RunRealImport(const RealEnv& env, const std::string& case_name, c
     run.log.emplace_back(line);
   };
   Hooks h;
+  h.add_copies = false;  // the 0.4.0 oracle's files have no reflection or shadow copies (issue #24 adds them after)
   const bool wrap = opt.timed || opt.fma3 >= 0;
   if (wrap) {
     h.convert = [&](const SuitRecipe& s, const GirlRecipe& g, const SuitInputs& in, const CancelToken& tok,
