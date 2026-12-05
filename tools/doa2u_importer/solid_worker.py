@@ -121,7 +121,8 @@ def top_mode(alt, argv):
     me = os.path.abspath(__file__)
 
     def step_command(python, _alt_path, base, mode, config):
-        command = [python, "-B", me, STEP_FLAG, alt.STEP_FLAG, alt.BASE_FLAG, base, "--step", STEP]
+        command = [python, "-X", "utf8", "-E", "-s", "-B", me, STEP_FLAG, alt.STEP_FLAG, alt.BASE_FLAG, base,
+                   "--step", STEP]
         if mode:
             command.append(mode)
         return [*command, "--config", config]
