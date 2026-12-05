@@ -217,6 +217,7 @@ constexpr const char* kFollowSpeedNote =
 constexpr const char* kFollowSpeedSessionNote = "In an online match a change here lasts until it ends.";
 constexpr float kLanguageComboWidth = 220.0f;
 constexpr const char* kSkipIntroLabel = "Skip the intro at start-up";
+constexpr const char* kEarnedExtrasLabel = "Earn extra and imported costumes like the game's own";
 constexpr const char* kSkipIntroNote = "Starts at the title screen. Applies at the next start.";
 constexpr const char* kDiscordLabel = "Show \"Playing Dead or Alive 4 Online\" on Discord";
 constexpr const char* kDiscordNote = "Needs the Discord app running on this PC. Applies at once.";
@@ -866,6 +867,7 @@ float MenuDialog::WidestRow() {
   w.push_back(toggle("Vanilla DoA4 content only"));  // kVanillaNote beside it is wrapped: not measured
   w.push_back(row({text("Applies after a restart"), button("Restart now")}));
   for (const tweaks::Tweak& t : tweaks::AllTweaks()) w.push_back(toggle(t.label));
+  w.push_back(toggle(kEarnedExtrasLabel));  // its note is wrapped: not measured
   for (const bool running : {false, true}) w.push_back(text(AlphaRestartNote(running)));  // the "Restart now" button: above
   for (const char* t : extras_copies::kRestartNote) w.push_back(text(t));  // under the extra-costume boxes
   w.push_back(button(extras_copies::kRestartButton));  // CalcTextSize hides the "##extrascopies" part
@@ -1732,17 +1734,19 @@ void MenuDialog::PickLanguage(uint8_t id) {
 void MenuDialog::DrawEarnedExtras(bool locked) {
   bool on = rex::cvar::Query<bool>("doa4_earned_extra_costumes");
   ImGui::BeginDisabled(locked);
-  if (ImGui::Checkbox("Earn extra and imported costumes like the game's own", &on) &&
+  if (ImGui::Checkbox(kEarnedExtrasLabel, &on) &&
       SetPresentationSetting("doa4_earned_extra_costumes", on ? "true" : "false", false)) {
     unlocks::SetEarnedExtras(on);
     REXLOG_INFO("[doa4][EXTRAS] earn extra costumes: {}", on ? "on" : "off");
   }
   ImGui::EndDisabled();
-  ImGui::TextDisabled(
+  ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+  ImGui::TextWrapped(
       "On: the extra costumes below, the DOAX2 swimsuits and the DOA2U outfits each unlock one at a time, in list "
       "order, by clearing Story Mode and Time Attack with that character, as the game's own costumes do. Turning on "
       "an extra costume no longer unlocks all of that character's costumes, or Helena herself. Costumes already "
       "unlocked stay unlocked.");
+  ImGui::PopStyleColor();
 }
 
 // Not locked in a session: a session skips every movie on both PCs whatever the box says (doa4_intro_skip.h).
