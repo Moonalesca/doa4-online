@@ -91,6 +91,10 @@
 //                                                                     no server request
 //   stand-in session: left <16 hex> before a host create              R298: a joined room's ROOM_LEAVE, posted right
 //                                                                     before a host create is begun (OnlineBegin)
+//   stand-in session: leave obj=@<8 hex> who=<remote|self|unknown> self=<16 hex> xuids=[<16 hex>,...]
+//                                                                     remote-leave fix: logged once for every 0x000B0013
+//                                                                     in the online branch before any other line; a
+//                                                                     remote leave stops before SessionsReport / Report
 //   stand-in session: <delete|leave|start|end> obj=@<8 hex> not reported (<local|left before a create|unknown session>)
 //                                                                     R298: a session report that goes to no server
 //                                                                     room (XmsgHook); one that does goes to its own
