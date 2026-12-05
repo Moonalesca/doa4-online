@@ -4744,11 +4744,10 @@ def test_posix_manifest_covers_every_runner(root):
 
 
 POSIX_SDK_MANIFEST = os.path.join(HOST, "posix_sdk_manifest.txt")
-# The SDK's tests/host/run_<name>_test.bat files at 2b29d604 (the SDK the 0.3.9 line pins), written out from
-# `git ls-tree --name-only 2b29d604 tests/host/`: the SDK list names each once. The Linux job compares the list with the
-# SDK checkout itself (--check-names --repo); this copy is what the suite can see without an SDK.
-SDK_HOST_RUNNERS = ("blend_factor_select", "box_input", "keybinds", "output_gain", "output_speed", "pad_refresher",
-                    "pad_remap", "pad_vibration", "speakers", "submit_snapshot", "unlocked", "xma_loop_data", "xma_loop_seam")
+# The SDK's tests/host/run_<name>_test.bat files on ReXGlue v0.13.0 (`rx013-040-sdk`): the SDK list names each once.
+# The Linux job compares the list with the SDK checkout itself (--check-names --repo); this copy is what the suite can
+# see without an SDK.
+SDK_HOST_RUNNERS = ("submit_snapshot", "unlocked")
 
 
 def test_linux_sdk_list(root):
@@ -4774,13 +4773,13 @@ def test_linux_sdk_list(root):
     raw = read(POSIX_SDK_MANIFEST) if os.path.isfile(POSIX_SDK_MANIFEST) else b""
     runs, left, errors = rp.parse_manifest(raw.decode("utf-8"))
     check(bool(raw) and not errors and b"\r" not in raw, f"sdk list: posix_sdk_manifest.txt is there, LF only, parses with no error: {errors}")
-    want_run = [("submit_snapshot", ["tests/host/submit_snapshot_host_test.cpp", "src/graphics/submit_snapshot.cpp"],
-                 ["-I", "include", "-pthread"]),
+    want_run = [("submit_snapshot", ["tests/host/submit_snapshot_host_test.cpp", "src/gpu/submit_snapshot.cpp"],
+                 ["-I", "include", "-DREX_SUBMIT_SNAPSHOT_HOST_TEST", "-pthread"]),
                 ("unlocked", ["tests/host/unlocked_host_test.cpp"], ["-I", "include", "-ffp-contract=off"])]
     check(runs == want_run, f"sdk list: run lines match submit_snapshot and unlocked: {runs}")
     want_left = [(n, "not on the Linux list yet") for n in SDK_HOST_RUNNERS if n not in ("submit_snapshot", "unlocked")]
-    check(len(left) == 11 and sorted(left) == want_left,
-          f"sdk list: 11 left-out lines, one for each other SDK runner, reason 'not on the Linux list yet': {left}")
+    check(len(left) == len(want_left) and sorted(left) == want_left,
+          f"sdk list: left-out lines match other SDK runners: {left}")
 
 
 def test_posix_manifest_parser(root):
@@ -5494,17 +5493,17 @@ def test_linux_workflow(root):
           f"linux workflow: the 'SDK host tests' step runs in doa4-recomp and its run survives the tee (set -o pipefail before it)")
     check(len(sdk_named) == 1 and "continue-on-error" not in sdk_step and re.search(r"(?m)^\s*if:", sdk_step) is None,
           f"linux workflow: the 'SDK host tests' step can fail the job: no continue-on-error and no if: key: {sdk_named}")
-    # the "SDK thread test" step: the SDK's thread_unit_tests, configured with the tests on and the -march pair of the
-    # game's configure (the SDK does not compile without SSSE3), built, found once and run, all through the tee
+    # the "SDK thread test" step: the SDK's unit_tests ([kernel][threads]), configured with the tests on and the -march
+    # pair of the game's configure (the SDK does not compile without SSSE3), built, found once and run, all through tee
     thr = [s for s in steps if s.split("\n")[0].strip() == "name: SDK thread test"]
     thr_step = thr[0] if len(thr) == 1 else ""
     thr_code = "\n".join(l for l in thr_step.split("\n") if not l.strip().startswith("#"))
     thr_words = thr_code.split()
     check(len(thr) == 1 and "-DREXGLUE_BUILD_TESTS=ON" in thr_words and "--target" in thr_words
-          and "thread_unit_tests" in thr_words[thr_words.index("--target") + 1:][:1]
+          and "unit_tests" in thr_words[thr_words.index("--target") + 1:][:1]
           and '"-DCMAKE_C_FLAGS=-march=x86-64-v2"' in thr_words and '"-DCMAKE_CXX_FLAGS=-march=x86-64-v2"' in thr_words,
           f"linux workflow: one step 'SDK thread test' with -DREXGLUE_BUILD_TESTS=ON, the -march=x86-64-v2 pair for C and "
-          f"C++ and --target thread_unit_tests: {len(thr)} steps, {thr_step!r}")
+          f"C++ and --target unit_tests: {len(thr)} steps, {thr_step!r}")
     check("| tee thread_tests.log" in thr_code and "set -o pipefail" in thr_code.split("| tee thread_tests.log")[0]
           and re.search(r"(?m)^        working-directory: doa4-recomp$", thr_step) is not None,
           f"linux workflow: the 'SDK thread test' step runs in doa4-recomp and its output goes through | tee "
@@ -5517,13 +5516,13 @@ def test_linux_workflow(root):
         """The index of the one 'SDK thread test' line that matches pattern in full, else -1 (none, or more than one)."""
         hits = [i for i, l in enumerate(thr_script) if re.fullmatch(pattern, l)]
         return hits[0] if len(hits) == 1 else -1
-    thr_find = thr_at(r'mapfile -t bins < <\(find "\$GITHUB_WORKSPACE/sdk-tests" -type f -name thread_unit_tests -perm -u\+x\)')
+    thr_find = thr_at(r'mapfile -t bins < <\(find "\$GITHUB_WORKSPACE/sdk-tests" -type f -name unit_tests -perm -u\+x\)')
     thr_n = thr_at(r'n=\$\{#bins\[@\]\}')
     thr_one = thr_at(r'if \[ "\$n" -ne 1 \]; then (.*; )?exit 1; fi')
-    thr_run = thr_at(r'"\$\{bins\[0\]\}"')
+    thr_run = thr_at(r'"\$\{bins\[0\]\}" "\[kernel\]\[threads\]"')
     check(0 < thr_find < thr_n < thr_one < thr_run,
-          f"linux workflow: the 'SDK thread test' step finds thread_unit_tests under sdk-tests, fails unless exactly one is "
-          f"found, then runs it: lines {thr_find}, {thr_n}, {thr_one}, {thr_run}")
+          f"linux workflow: the 'SDK thread test' step finds unit_tests under sdk-tests, fails unless exactly one is "
+          f"found, then runs [kernel][threads]: lines {thr_find}, {thr_n}, {thr_one}, {thr_run}")
     ups = [s for s in steps if "actions/upload-artifact" in s]
     up = upload_paths(ups[0]) if len(ups) == 1 else None
     check(up is not None and "doa4-recomp/host_tests_sdk.log" in up and "doa4-recomp/thread_tests.log" in up,

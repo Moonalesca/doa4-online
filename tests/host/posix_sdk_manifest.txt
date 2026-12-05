@@ -17,15 +17,3 @@
 
 submit_snapshot | tests/host/submit_snapshot_host_test.cpp src/gpu/submit_snapshot.cpp | -I include -DREX_SUBMIT_SNAPSHOT_HOST_TEST -pthread
 unlocked | tests/host/unlocked_host_test.cpp | -I include -ffp-contract=off
-
-!blend_factor_select | not on the Linux list yet
-!box_input | not on the Linux list yet
-!keybinds | not on the Linux list yet
-!output_gain | not on the Linux list yet
-!output_speed | not on the Linux list yet
-!pad_refresher | not on the Linux list yet
-!pad_remap | not on the Linux list yet
-!pad_vibration | not on the Linux list yet
-!speakers | not on the Linux list yet
-!xma_loop_data | not on the Linux list yet
-!xma_loop_seam | not on the Linux list yet

@@ -5,7 +5,7 @@
 // (swap_count's readers: the photo snapshot watcher's "gpu swaps >= n" and the FPS meter); a swap is skipped at its
 // packet only when it was presented early AND the packet is the swap presented.
 
-#include <rex/graphics/early_swap.h>
+#include <rex/gpu/early_swap.h>
 
 #include <cstdio>
 #include <initializer_list>
@@ -21,8 +21,8 @@ static int g_failures = 0;
     }                                                             \
   } while (0)
 
-using rex::graphics::early_swap::AtSwapPacket;
-using rex::graphics::early_swap::PacketAction;
+using rex::gpu::early_swap::AtSwapPacket;
+using rex::gpu::early_swap::PacketAction;
 
 // The count one swap gets over both points: the early present counts it when presented_early, the packet when
 // count_swap. Wrong version excluded: the present-again path counting again (2 for one guest swap).

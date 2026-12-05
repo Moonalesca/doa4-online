@@ -141,23 +141,21 @@ jobs:
           python3 -I tools/run_host_tests_posix.py --repo "$GITHUB_WORKSPACE/rexglue-sdk" --manifest tests/host/posix_sdk_manifest.txt --cxx clang++-23 2>&1 | tee host_tests_sdk.log
       - name: SDK thread test
         working-directory: doa4-recomp
-        # the SDK's thread Suspend/Resume test (tests/unit, target thread_unit_tests), configured on its own with the SDK's
-        # tests switched on and built into sdk-tests, beside the game's build; the -march pair is the game's configure's
-        # above (the SDK does not compile without SSSE3). The binary is found by name, and the step fails unless exactly
-        # one is found. It needs an SDK pin that has thread_unit_tests: the commit the step "SDK at the pinned commit"
-        # checks out does not have it until the SDK branch that adds it is pushed and the pin moved to it, which is owed
-        # later; until then this step is red.
+        # the SDK's thread Suspend/Resume tests (tests/unit/kernel/threads_test.cpp, Catch2 tag [kernel][threads] in
+        # target unit_tests), configured on its own with the SDK's tests switched on and built into sdk-tests, beside
+        # the game's build; the -march pair is the game's configure's above (the SDK does not compile without SSSE3).
+        # The binary is found by name, and the step fails unless exactly one is found.
         run: |
           set -o pipefail
           {
             cmake -S "$GITHUB_WORKSPACE/rexglue-sdk" -B "$GITHUB_WORKSPACE/sdk-tests" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-23 -DCMAKE_CXX_COMPILER=clang++-23 -DREXGLUE_BUILD_TESTS=ON "-DCMAKE_C_FLAGS=-march=x86-64-v2" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2"
-            cmake --build "$GITHUB_WORKSPACE/sdk-tests" --target thread_unit_tests -- -j 2
-            mapfile -t bins < <(find "$GITHUB_WORKSPACE/sdk-tests" -type f -name thread_unit_tests -perm -u+x)
+            cmake --build "$GITHUB_WORKSPACE/sdk-tests" --target unit_tests -- -j 2
+            mapfile -t bins < <(find "$GITHUB_WORKSPACE/sdk-tests" -type f -name unit_tests -perm -u+x)
             n=${#bins[@]}
             echo "thread test binaries found: $n"
             printf '%s\n' "${bins[@]}"
-            if [ "$n" -ne 1 ]; then echo "want exactly one thread_unit_tests binary"; exit 1; fi
-            "${bins[0]}"
+            if [ "$n" -ne 1 ]; then echo "want exactly one unit_tests binary"; exit 1; fi
+            "${bins[0]}" "[kernel][threads]"
           } 2>&1 | tee thread_tests.log
       - name: Upload logs
         if: always()

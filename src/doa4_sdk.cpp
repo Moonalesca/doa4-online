@@ -104,6 +104,7 @@ constexpr AliasEntry kSettingAliases[] = {
     {"scribble_heap", "runtime.scribble_heap"},
     {"ignore_thread_priorities", "runtime.ignore_thread_priorities"},
     {"ignore_thread_affinities", "runtime.ignore_thread_affinities"},
+    {"clock_no_scaling", "clock.no_scaling"},
     {"game_data_root", "title.game_root"},
     {"allow_game_relative_writes", "title.game_writable"},
     {"update_data_root", "title.update_root"},
@@ -133,10 +134,12 @@ constexpr AliasEntry kSettingAliases[] = {
     {"resolution_scale_y", "gpu.resolution_scale_y"},
     {"anisotropic_override", "gpu.anisotropic_override"},
     {"readback_resolve", "gpu.xenos.readback_resolve"},
-    {"d3d12_readback_resolve", "gpu.xenos.readback_resolve"},
+    {"d3d12_readback_resolve", "gpu.d3d12.readback_resolve"},
+    {"vulkan_readback_resolve", "gpu.vulkan.readback_resolve"},
     {"readback_resolve_half_pixel_offset", "gpu.xenos.readback_resolve_half_pixel_offset"},
     {"readback_memexport", "gpu.xenos.readback_memexport"},
-    {"d3d12_readback_memexport", "gpu.xenos.readback_memexport"},
+    {"d3d12_readback_memexport", "gpu.d3d12.readback_memexport"},
+    {"vulkan_readback_memexport", "gpu.vulkan.readback_memexport"},
     {"readback_memexport_fast", "gpu.xenos.readback_memexport_fast"},
     {"query_occlusion_fake_sample_count", "gpu.xenos.query_occlusion_fake_sample_count"},
     {"occlusion_query_enable", "gpu.xenos.occlusion_query_enable"},
@@ -279,8 +282,8 @@ void RegisterSettingsAndAliases() {
   add_fallback("xex_apply_patches", "false");
   add_fallback("kernel_debug_monitor", "false");
   add_fallback("kernel_cert_monitor", "false");
+  add_fallback("kernel_pix", "false");
   add_fallback("rexcrt_heap_enable", "false");
-  add_fallback("clock_no_scaling", "false");
   add_fallback("clock_source_raw", "false");
   add_fallback("log_noisy", "false");
   add_fallback("window_client_size", "");
