@@ -1536,9 +1536,27 @@ static void TestChrthreeRow() {
   CHECKF(on.boxes_at_start == 5 && on.selected == 2 && on.built == 2 && on.Copies() == 2, "selected %u built %u",
          on.selected, on.built);
   CHECK(on.chrthree.size() == 2 && on.chrthree[0].entry == 64 && on.chrthree[1].entry == 65);
-  CHECK(std::count(two2.reads.begin(), two2.reads.end(), 64u) == 0);
-  CHECK(std::count(three2.reads.begin(), three2.reads.end(), 64u) == 1);
-  CHECK(on.sha1.size() == 40 && on.sha1 != off.sha1);
+  for (uint32_t e : {64u, 65u}) {
+    CHECKF(std::count(two2.reads.begin(), two2.reads.end(), e) == 0, "entry %u read from chrtwo", e);
+    CHECKF(std::count(three2.reads.begin(), three2.reads.end(), e) == 1, "entry %u not read once from chrthree", e);
+  }
+  // the key is the SHA-1 of the chrtwo copies' bytes followed by Christie's (not the other order)
+  const auto bytes_of = [](const std::vector<afs::Replacement>& list) {
+    Bytes out;
+    for (const afs::Replacement& r : list) {
+      Bytes b(r.data ? r.data->size() : 0);
+      if (!b.empty() && !r.data->Read(0, b.data(), b.size())) b.clear();
+      out.insert(out.end(), b.begin(), b.end());
+    }
+    return out;
+  };
+  Bytes two_then_three = bytes_of(on.chrtwo), three_bytes = bytes_of(on.chrthree);
+  Bytes three_then_two = three_bytes;
+  three_then_two.insert(three_then_two.end(), two_then_three.begin(), two_then_three.end());
+  two_then_three.insert(two_then_three.end(), three_bytes.begin(), three_bytes.end());
+  CHECKF(on.sha1 == Sha1(two_then_three), "sha1 %s, chrtwo then chrthree %s", on.sha1.c_str(),
+         Sha1(two_then_three).c_str());
+  CHECK(on.sha1 != Sha1(three_then_two) && on.sha1 != off.sha1);
   // a chrthree costume with no chrthree reader keeps its stand-in, counted as not built
   Archive two3 = ArchiveOf(in);
   const xc::Built none = xc::Build(xc::Boxes{false, false, true}, two3.Fn(), xc::ReadEntry{}, rows);

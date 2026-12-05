@@ -2671,7 +2671,9 @@ static RealRun RunRealImport(const RealEnv& env, const std::string& case_name, c
     });
   }
   run.start = Clock::now();
-  auto job = wrap ? ImportJob::StartForTest(req, std::move(h)) : ImportJob::Start(req);
+  // Always through StartForTest: h carries add_copies = false even when no convert wrapper is set (otherwise the
+  // production defaults would add the copies and the oracle comparisons would fail). Its other members are defaults.
+  auto job = ImportJob::StartForTest(req, std::move(h));
   run.finished = WaitDone(*job, 20 * 60 * 1000);
   run.end = Clock::now();
   if (!run.finished) job->Cancel();
