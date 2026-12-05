@@ -37,6 +37,7 @@
 #include <rex/filesystem/file.h>
 #include <rex/filesystem/file_open.h>
 #include <rex/filesystem/file_system.h>
+#include <rex/gpu/unlocked/scene.h>
 #include <rex/gpu/xenos_title_control.h>
 #include <rex/hid/input_system.h>
 #include <rex/hid/pad.h>
@@ -121,6 +122,7 @@
 #include "doa4_suits_picks.h"
 #include "doa4_title_word.h"
 #include "doa4_tweaks.h"
+#include "doa4_unlocked_fps.h"
 #include "doa4_unlocks.h"
 #include "doa4_updater.h"
 #include "doa4_utf8.h"
@@ -137,9 +139,11 @@
 #include "retail/rp_hash.h"
 #include "retail/rp_switch.h"
 #include "retail/rpo_addr.h"
+#include "retail/rpo_catalog.h"
 #include "retail/rpo_costume_gate.h"
 #include "retail/rpo_live.h"
 #include "retail/rpo_match.h"
+#include "retail/rpo_ready.h"
 
 REXCVAR_DECLARE(bool, log_noisy);
 REXCVAR_DECLARE(bool, doa4_show_fps);
@@ -1845,8 +1849,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     doa4::NetOverlay::Content c;
     c.banner = ov::BannerText(in_session && doa4::np::BannerWaiting(), ending, reason);
     c.match_box = ov::MatchBoxDrawn(match_box_.text, !c.banner.empty(), net_overlay_ && net_overlay_->TimedUp());
-    if (REXCVAR_GET(doa4_show_fps)) c.fps = fps_meter_.Text();
+    if (REXCVAR_GET(doa4_show_fps)) {
+      c.fps = doa4::unlocked_fps::FpsText(fps_meter_.Text(), presented_rate_meter_.Rate(),
+                                          rex::gpu::unlocked::ActiveRate() != 60);
+    }
     if (update_notice_shown_) c.notice = doa4::update_notice::DisplayText(update_notice_tag_);
+    const auto ready_hud = doa4::rpo::ready::PublishedHud(ReadyNowMs());
+    c.ready_mode = static_cast<uint8_t>(ready_hud.mode);
+    c.ready_peer = ready_hud.peer_name;
+    c.ready_secs = ready_hud.secs_left;
     return c;
   }
 
@@ -1858,8 +1869,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     const bool in_session = InOnlineSession();
     const std::string banner = in_session ? NetOverlayContent().banner : std::string();
     const bool want = match_box_.overlay || REXCVAR_GET(doa4_show_fps) ||
-                      update_notice_shown_ ||
-                      (net_overlay_ && net_overlay_->TimedUp()) ||
+                      update_notice_shown_ ||  // Task 15: the start-up update notice on the title
+                      (net_overlay_ && net_overlay_->TimedUp()) ||  // real online Task 12: a timed text is up
+                      ready_hud_active_ ||
                       !banner.empty();
     if (banner != net_logged_banner_) {
       net_logged_banner_ = banner;
@@ -1944,31 +1956,38 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     PollUpdateNotice();
     PollOnlineNotice();
     if (photo_notice_) photo_notice_->CheckExpiry();
-    if (RefreshMatchBox()) UpdateNetOverlay();
+    // match-box Task 2 (MB-T2d): before PaintOverlayDuringHold, so the hold watch sees the new content on this tick
+    const bool ready_now = doa4::rpo::ready::PublishedHud(ReadyNowMs()).mode != doa4::rpo::ready::HudMode::kNone;
+    const bool ready_changed = ready_now != ready_hud_active_;
+    ready_hud_active_ = ready_now;
+    if (RefreshMatchBox() || ready_changed) UpdateNetOverlay();
     if (REXCVAR_GET(doa4_show_fps)) {
       const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
       fps_meter_.Sample(GpuSwaps(), now);
-      if (now >= fps_next_log_) {
+      const bool unlocked_on = rex::gpu::unlocked::ActiveRate() != 60;
+      if (unlocked_on) presented_rate_meter_.Sample(rex::gpu::unlocked::PresentedCount(), now);
+      if (now >= fps_next_log_) {  // the harness's evidence: a minimized window never paints the box
         fps_next_log_ = now + 10.0;
-        REXLOG_INFO("[doa4][UI] fps: {}", fps_meter_.Text());
+        REXLOG_INFO("[doa4][UI] fps: {}",
+                    doa4::unlocked_fps::FpsText(fps_meter_.Text(), presented_rate_meter_.Rate(), unlocked_on));
       }
     } else {
-      fps_meter_ = {};
+      fps_meter_ = {};  // on again later: a new window, not an average over the time it was off
+      presented_rate_meter_ = {};
     }
     PaintOverlayDuringHold();
   }
 
+  // Real online Task 12 (UI thread, every UI tick): each sign-in screen of an offline DOA4_RP=online start (rpo_live.h
+  // NoteSigninUi; the game goes back to MODE SELECT) shows the start's text for kNoticeMs in the overlay; the overlay
+  // goes when the text has ended and nothing else wants it. The text is logged when shown (a minimized window never
+  // paints: the harness's evidence).
   void PollOnlineNotice() {
     if (!HasUIWindow()) return;
     rex::ui::IUISystem* ui = FindUI();
     std::string text;
-    uint32_t ms = doa4::rpo::live::kNoticeMs;
-    bool show = doa4::rpo::live::TakeNotice(&text) && !text.empty();
-    if (!show && doa4::rpo::gate::TakeOverlay()) {
-      text = doa4::rpo::gate::kOverlayText;
-      ms = doa4::rpo::gate::kOverlayMs;
-      show = true;
-    }
+    const uint32_t ms = doa4::rpo::live::kNoticeMs;
+    const bool show = doa4::rpo::live::TakeNotice(&text) && !text.empty();
     if (show) {
       if (!net_overlay_) {
         net_overlay_.Attach(ui, std::make_unique<doa4::NetOverlay>(ui, [this] { return NetOverlayContent(); }));
@@ -2137,6 +2156,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
     running_scale_ = rex::cvar::Query<int32_t>("resolution_scale");
     saved_scale_ = running_scale_;
+    running_frame_rate_ = rex::cvar::Query<int32_t>("unlocked_frame_rate");
+    saved_frame_rate_ = running_frame_rate_;
     running_speakers_ = rex::cvar::Query<std::string>("audio_speakers");
     saved_speakers_ = running_speakers_;
     REXLOG_INFO("[doa4][UI] resolution_scale {} fullscreen {} swap_post_effect {} "
@@ -2613,6 +2634,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     host.config_path = ConfigPath();
     host.running_scale = running_scale_;
     host.saved_scale = &saved_scale_;
+    host.running_frame_rate = running_frame_rate_;
+    host.saved_frame_rate = &saved_frame_rate_;
     host.running_speakers = running_speakers_;
     host.saved_speakers = &saved_speakers_;
     host.hid = [] { return HidControl(); };
@@ -2638,6 +2661,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     host.extras_copies_at_start = [this]() -> int {
       return extras_copies_at_start_.load(std::memory_order_acquire);
     };
+    host.rpo_in_room = [] { return doa4::rpo::live::CurrentSid() != 0; };
+    host.on_extra_costume_toggled = [this] { PublishRpoLocalCatalog(); };
     host.patcher = &patcher_;
     host.protect = protect_;
     host.suits_summary = suits_status_.Summary();
@@ -2897,12 +2922,20 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   std::string net_logged_banner_;
   doa4::online_view::MatchBox match_box_;
   doa4::online_view::MatchBoxLog match_box_log_;
-  uint32_t net_build_hashes_ = 0;
-  std::thread menu_tick_;
+  bool ready_hud_active_ = false;
+  static uint64_t ReadyNowMs() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  }
+  uint32_t net_build_hashes_ = 0;                  // how many times the build id was hashed (UI thread)
+  std::thread menu_tick_;                          // DOA4_MENU_OPEN=1 only: polls the menu's net state
   std::atomic<bool> menu_tick_stop_{false};
-  std::thread ui_tick_;
-  doa4::display::FpsMeter fps_meter_;
-  double fps_next_log_ = 0;
+  std::thread ui_tick_;                            // posts UiTick to the UI thread; stops with menu_tick_stop_
+  doa4::display::FpsMeter fps_meter_;              // UI thread
+  doa4::unlocked_fps::PresentedRateMeter presented_rate_meter_;  // UI thread: predicted frames/s when unlocked active
+  double fps_next_log_ = 0;                        // UI thread
+  // The cursor's last decision; none of the three values at first, so the first tick applies its answer.
   doa4::display::CursorAction cursor_action_ = static_cast<doa4::display::CursorAction>(-1);
   uint64_t net_build_id_ = 0;
   ManagedDialog<doa4::MenuDialog> menu_;
@@ -2923,15 +2956,31 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   int test_inject_reads_logged_ = 0;
   int test_guide_bits_logged_ = 0;
   int running_scale_ = 1;
-  std::string running_speakers_ = "auto";
-  std::string saved_speakers_ = "auto";
-  int saved_scale_ = 1;
+  int saved_scale_ = 1;  // what the menu last saved for the next start
+  int running_frame_rate_ = 60;
+  int saved_frame_rate_ = 60;
+  std::string running_speakers_ = "auto";  // audio_speakers at start (read once by the driver)
+  std::string saved_speakers_ = "auto";     // what the menu last saved for the next start
+  // Extras tab (doa4_unlocks.h, doa4_tweaks.h): set up at OnPostLoadXexImage.
   doa4::GuestBytes guest_;
   std::string title_word_line_ = doa4::title_word::FilesLine(nullptr);
   bool guest_ready_ = false;
   std::atomic<int> running_alpha152_{-1};
   doa4::extras_copies::Built extras_built_;
   std::atomic<int> extras_copies_at_start_{-1};
+  // DOA ONLINE custom costumes (Task 5): captured startup retail model-0 per character, pre-Apply record counts,
+  // whether extras_built_ chrtwo replacements were installed, and startup applied custom items so PublishRpoLocalCatalog
+  // can rebuild and republish the local catalog both at startup and whenever an Extras box toggles outside a room.
+  std::array<uint8_t, doa4::rpo::catalog::kCharCount> rpo_retail_first_model_{};
+  std::array<std::array<uint8_t, doa4::rpo::catalog::kMaxRetailCostumes>, doa4::rpo::catalog::kCharCount>
+      rpo_retail_models_ = [] {
+        std::array<std::array<uint8_t, doa4::rpo::catalog::kMaxRetailCostumes>, doa4::rpo::catalog::kCharCount> a{};
+        for (auto& row : a) row.fill(255u);
+        return a;
+      }();
+  std::array<uint32_t, doa4::rpo::catalog::kCharCount> rpo_image_records_{};
+  std::vector<doa4::rpo::gate::LocalAppliedItem> rpo_applied_items_;
+  bool rpo_extras_installed_ = false;
   doa4::tweaks::TweakPatcher patcher_;
   doa4::suits::ImportStatus suits_status_;
   doa4::colour_costumes::ProcessKind kind_ = doa4::colour_costumes::ProcessKind::kMatch;
@@ -3058,7 +3107,13 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
     doa4::costumes::GuardState guard = doa4::costumes::ReadGuardState(guest_);
     doa4::suits::InstallGuards(guard);
-    const auto image_records = guard.records;
+    // Real online Task 21 (rule (b)) + DOA ONLINE custom costumes: read bounded image record counts before Apply moves
+    // any record block out of the image (RecordCountBounded matches ReadGuardState for chars 0..23 and returns
+    // Bayman's charId 24 real retail record count instead of 0).
+    std::array<uint32_t, doa4::costumes::kCharCount> image_records{};
+    for (uint32_t c = 0; c < doa4::costumes::kCharCount; ++c) {
+      image_records[c] = doa4::costumes::RecordCountBounded(guest_, c);
+    }
     std::vector<doa4::costumes::Applied> applied_records;
     const std::filesystem::path game_root = std::filesystem::absolute(title.GetTitlePaths().game_root.Get());
     using doa4::np::rules::SuitSession;
@@ -3131,9 +3186,12 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (session) suits_status_.suits = doa4::suits::SessionFiles(suits_status_);
     // The costume library (costume limit plan Task 10): a LOBBY process takes it from here; a match process (an online
     // session, a record run, a replay) runs the code below, the 0.3.8 path, unchanged (ruling C1), except a
-    // DOA4_DOA2U_TEST_NP record/replay process (test builds only; DOA2U fix 4 plan P8: no session and DOA4_NP record or
-    // replay take this route too, kind_ staying kMatch; colour_costumes::LobbyCostumeRoute).
-    if (doa4::colour_costumes::LobbyCostumeRoute(kind_, session, np_mode_, kDoa2uTestNp)) {
+    // DOA4_DOA2U_TEST_NP or DOA4_RP=online record/replay process (no session and DOA4_NP record or replay take this
+    // route too, kind_ staying kMatch; colour_costumes::LobbyCostumeRoute).
+    if (doa4::colour_costumes::LobbyCostumeRoute(kind_, session, np_mode_, kDoa2uTestNp,
+                                                 doa4::rp::Get().mode == doa4::rp::Mode::kOnline)) {
+      // also installs the DOA2U packages (never in a match process, except a DOA4_DOA2U_TEST_NP (test builds only) or
+      // DOA4_RP=online record/replay process)
       InstallLobbyCostumes(title, colour, colours, game_root, guard);
       return;
     }
@@ -3426,6 +3484,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       applied_records = applied.applied;  // Task 21
     }
     PublishRpoLoadFacts(image_records, std::move(applied_records));  // Task 21: rule (b)'s facts, before any guest code
+    for (size_t c = 0; c < doa4::rpo::catalog::kCharCount; ++c) rpo_image_records_[c] = image_records[c];
     // The final guard state: Apply's counts (else the image's), and every model whose body files
     // are empty slots in the archives as the game reads them (through the installed overlays).
     const std::string guard_note = doa4::suits::MarkEmptySlots(&guard, guest_, game_root, installed);
@@ -3488,9 +3547,56 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     facts.applied = std::move(applied);
     size_t replacing = 0;
     for (const doa4::costumes::Applied& a : facts.applied) replacing += a.before >= 0 ? 1 : 0;
-    REXLOG_INFO("[doa4][RPO] retail-only load facts: {} Apply record(s), {} replacing a list entry",
+    REXLOG_INFO("[doa4][RPO] room load facts: {} Apply record(s), {} replacing a list entry",
                 facts.applied.size(), replacing);
     doa4::rpo::gate::SetLoadFacts(std::move(facts));
+  }
+
+  // DOA ONLINE custom costumes (Task 5): builds this PC's binary v1 costume catalog + LocalIndex from startup retail
+  // facts, currently active Extras costume boxes, and startup applied custom items, and publishes it to rpo_live.
+  void PublishRpoLocalCatalog() {
+    if (doa4::rp::Get().mode != doa4::rp::Mode::kOnline) return;
+    const doa4::rpo::gate::RetailMax* retail_max = doa4::rpo::gate::CapturedRetailMax();
+    if (!retail_max) return;
+    namespace cat = doa4::rpo::catalog;
+    cat::LocalStartupFacts facts;
+    const auto has_chrtwo = [this](uint32_t entry) {
+      for (const doa4::afs::Replacement& r : extras_built_.chrtwo) {
+        if (r.entry == entry) return true;
+      }
+      return false;
+    };
+    facts.helena_opera_copies = rpo_extras_installed_ && has_chrtwo(16);
+    facts.kokoro_kimonos_copies = rpo_extras_installed_ && has_chrtwo(46) && has_chrtwo(56);
+    for (size_t c = 0; c < cat::kCharCount; ++c) {
+      facts.retail_max[c] = c < retail_max->count ? retail_max->by_character[c] : 0;
+      facts.retail_first_model[c] = rpo_retail_first_model_[c];
+      facts.retail_models[c] = rpo_retail_models_[c];
+      facts.image_records[c] = rpo_image_records_[c];
+    }
+    doa4::rpo::gate::LocalExtrasFlags flags;
+    if (guest_ready_ && patcher_.captured()) {
+      flags.helena_opera = patcher_.IsOn(guest_, doa4::tweaks::kHelenaOpera);
+      flags.kokoro_kimonos = patcher_.IsOn(guest_, doa4::tweaks::kKokoroKimonos);
+      flags.christie_costume = patcher_.IsOn(guest_, doa4::tweaks::kChristieCostume);
+    } else {
+      flags.helena_opera = rex::cvar::Query<bool>("doa4_helena_opera");
+      flags.kokoro_kimonos = rex::cvar::Query<bool>("doa4_kokoro_kimonos");
+      flags.christie_costume = rex::cvar::Query<bool>("doa4_christie_costume");
+    }
+    cat::Catalog local_cat = doa4::rpo::gate::BuildLocalCatalog(*retail_max, flags, rpo_applied_items_);
+    std::vector<uint8_t> encoded = cat::Encode(local_cat);
+    if (!local_cat.entries.empty() && encoded.empty()) {
+      REXLOG_WARN("[doa4][RPO] local catalog encode failed ({} entries exceeded wire limit); publishing empty catalog",
+                  local_cat.entries.size());
+      local_cat.entries.clear();
+    }
+    cat::LocalIndex idx = cat::BuildLocalIndex(local_cat, facts);
+    const size_t entry_count = local_cat.entries.size();
+    const size_t encoded_bytes = encoded.size();
+    doa4::rpo::live::SetLocalCatalogIndex(std::move(idx), std::move(encoded));
+    REXLOG_INFO("[doa4][RPO] local catalog published: {} entries, {} bytes (opera_copies={}, kimonos_copies={})",
+                entry_count, encoded_bytes, facts.helena_opera_copies, facts.kokoro_kimonos_copies);
   }
 
   void InstallLobbyCostumes(rex::kernel::TitleRuntime& title, ColourSetup* colour,
@@ -3499,7 +3605,14 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     namespace lib = doa4::library;
     namespace cc = doa4::colour_costumes;
     using doa4::costumes::kCharCount;
-    const auto image_records = guard.records;
+    // Real online Task 21 (rule (b)) + DOA ONLINE custom costumes: on this route too, a DOA4_RP=online process is
+    // always a lobby process, so the facts are handed over here (merge review r1 I1). Read bounded record counts
+    // BEFORE Apply moves any record block out of the image: RecordCountBounded matches guard.records for chars 0..23
+    // and returns Bayman's (charId 24, last block in image) real retail count instead of 0.
+    std::array<uint32_t, kCharCount> bounded_image_records{};
+    for (uint32_t c = 0; c < kCharCount; ++c) {
+      bounded_image_records[c] = doa4::costumes::RecordCountBounded(guest_, c);
+    }
     std::vector<doa4::costumes::Applied> applied_records;
     auto* memory = &static_cast<rex::kernel::GuestAddressSpace&>(title.GetGuestHeap());
     const auto alloc = [memory](uint32_t size) { return memory->SystemHeapAlloc(size); };
@@ -3793,8 +3906,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
     // The DOA2U runtime's packages (DOA2U Task 6, ruling Q6.4; third-party code, see THIRD_PARTY_NOTICES.md): installed
     // once, here, on every path of a LOBBY process (a match process never comes here: an online session, a record run and
-    // a replay install none, and every DOA2U hook there runs the generated body alone; except a DOA4_DOA2U_TEST_NP
-    // record/replay process (test builds only), which comes here and installs them), before any guest code runs. The
+    // a replay install none, and every DOA2U hook there runs the generated body alone; except a DOA4_DOA2U_TEST_NP (test
+    // builds only) or DOA4_RP=online record/replay process, which comes here and installs them), before any guest code runs. The
     // list holds the packages of the listed outfits the split check kept, under Apply's own gate (library in place, rows
     // on); otherwise it is empty and the log says "[doa4][DOA2U] no packages, native rendering active". A refused package
     // refuses every outfit that holds it, through the refused map (a split refusal keeps its own reason). Captures stay
@@ -3882,6 +3995,29 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       guard = applied.guard;
       any_applied = !applied.applied.empty();
       applied_records = applied.applied;  // Task 21
+      rpo_applied_items_.clear();
+      rpo_applied_items_.reserve(applied.applied.size());
+      for (size_t j = 0; j < applied.applied.size() && j < applied_rows.size(); ++j) {
+        const size_t k = applied_rows[j];
+        if (k >= layout.list.size()) continue;
+        const doa4::costumes::Applied& a = applied.applied[j];
+        const lib::Entry& e = layout.list[k];
+        doa4::rpo::gate::LocalAppliedItem item;
+        item.character = a.character;
+        item.costume = a.costume;
+        item.model = a.model;
+        item.replaced = a.replaced;
+        if (e.outfit) {
+          item.underwear = uint8_t(e.outfit->underwear);
+          item.rows = uint8_t(e.outfit->parts.size());
+          item.identity = e.outfit->identity;
+        } else {
+          item.underwear = 1;
+          item.rows = 1;
+          item.identity = e.costume.identity;
+        }
+        rpo_applied_items_.push_back(item);
+      }
       // Ruling C15: every library costume in the tables is counted in the suit counts (g_suit_costumes gets the same
       // array), read back from the installed counts. Ruling C77: per character the retail maximum, the colour slots and
       // library costumes listed, each one's count in the tables (a slot taking over a list entry adds none) and the new
@@ -3917,7 +4053,12 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     } else if (force) {
       REXLOG_WARN("[doa4][LIBRARY] test: nothing forced (no library in place)");
     }
-    PublishRpoLoadFacts(image_records, std::move(applied_records));  // Task 21: rule (b)'s facts, before any guest code
+    PublishRpoLoadFacts(bounded_image_records, std::move(applied_records));  // Task 21: rule (b)'s facts, before any guest code
+    // Task 5: capture startup facts and publish this PC's costume catalog + remote DOA2U dims provider before OnlineStart.
+    rpo_extras_installed_ = extras_installed;
+    for (size_t c = 0; c < doa4::rpo::catalog::kCharCount; ++c) rpo_image_records_[c] = bounded_image_records[c];
+    PublishRpoLocalCatalog();
+    if (doa4::rp::Get().mode == doa4::rp::Mode::kOnline) doa4::suits::InstallRpoRemoteDimsProvider(guest_);
     // The final guard state: Apply's counts (else the image's), and every model whose body files are empty slots in the
     // archives as the game reads them (the installed overlays, the second table's rows).
     const std::string guard_note = doa4::suits::MarkEmptySlots(&guard, guest_, game_root, installed);
@@ -3925,7 +4066,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     doa4::suits::InstallGuards(guard);
     REXLOG_INFO("[doa4][SUITS] load-request guard: {} costume records point at empty slots",
                 doa4::suits::InstalledEmptySlots());
-    if (any_applied) SetUpLabels(title, memory, game_root, true);  // a lobby: + the digit cells (ruling C100)
+    if (any_applied || doa4::rp::Get().mode == doa4::rp::Mode::kOnline) {
+      SetUpLabels(title, memory, game_root, true);  // a lobby (or DOA ONLINE room peer): + the digit cells & 15-row window (ruling C100)
+    }
     LogSafeFileAsServed(title);  // after the last overlay install of a lobby start (SetUpLabels' spr.afs)
     REXLOG_INFO("[doa4][SUITS] {}{}", suits_status_.Summary(),
                 suits_status_.fingerprint.empty() ? std::string() : " (manifest " + suits_status_.fingerprint + ")");
@@ -4047,6 +4190,29 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       namespace gate = doa4::rpo::gate;
       const uint8_t* kmax = membase.TranslateVirtual<uint8_t*>(doa4::costume_lists::kMax);
       if (kmax) max = gate::CaptureRetailMax(std::span<const uint8_t>(kmax, doa4::costumes::kCharCount));
+      for (size_t c = 0; c < doa4::rpo::catalog::kCharCount; ++c) {
+        rpo_retail_models_[c].fill(255u);
+        const uint32_t* list_ptr_addr =
+            membase.TranslateVirtual<uint32_t*>(doa4::costumes::kListTable + 4u * uint32_t(c));
+        const uint32_t list_ptr = list_ptr_addr ? rex::memory::load_and_swap<uint32_t>(list_ptr_addr) : 0;
+        const uint8_t* list_bytes = list_ptr ? membase.TranslateVirtual<uint8_t*>(list_ptr) : nullptr;
+        rpo_retail_first_model_[c] = list_bytes ? list_bytes[0] : 0;
+        const uint32_t* var_ptr_addr =
+            membase.TranslateVirtual<uint32_t*>(doa4::costumes::kVarTable + 4u * uint32_t(c));
+        const uint32_t var_ptr = var_ptr_addr ? rex::memory::load_and_swap<uint32_t>(var_ptr_addr) : 0;
+        const uint8_t* var_bytes = var_ptr ? membase.TranslateVirtual<uint8_t*>(var_ptr) : nullptr;
+        const uint32_t rmax = (max && c < max->count) ? max->by_character[c] : 0u;
+        if (list_bytes && var_bytes && rmax > 0u) {
+          uint32_t list_idx = 0;
+          const uint32_t limit = std::min<uint32_t>(rmax, uint32_t(doa4::rpo::catalog::kMaxRetailCostumes));
+          for (uint32_t k = 0; k < limit; ++k) {
+            rpo_retail_models_[c][k] = list_bytes[list_idx];
+            const uint32_t v = var_bytes[k];
+            if (v == 0u || list_idx + v > 255u) break;
+            list_idx += v;
+          }
+        }
+      }
       constexpr uint32_t kSelectCells = 0x82F5EF30;  // the Versus select table (24 cells; the last is filled at boot)
       constexpr size_t kImageCells = gate::kGridCells - 1;
       const uint8_t* cells = membase.TranslateVirtual<uint8_t*>(kSelectCells);

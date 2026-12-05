@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	Proto          = 1
+	Proto          = 2
 	MagicTCP       = 0x4F523444 // "D4RO" on the wire
 	MagicUDP       = 0x4D523444 // "D4RM" on the wire
 	MaxFrame       = 65535      // largest value of a frame's len field

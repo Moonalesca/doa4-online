@@ -939,3 +939,57 @@ func TestSearchOrderOfManyRooms(t *testing.T) {
 		}
 	}
 }
+
+func TestInAnyRoomAndMemberRoom(t *testing.T) {
+	f := newFixture(t, Config{Cap: 3})
+	if f.tab.InAnyRoom(1) {
+		t.Fatalf("InAnyRoom(1) = true before creating a room")
+	}
+	if _, _, _, ok := f.tab.MemberRoom(1); ok {
+		t.Fatalf("MemberRoom(1) ok = true before creating a room")
+	}
+
+	s := sidOf(1)
+	tok := f.create(mem(1, "b"), s, 1, 1)
+	if !f.tab.InAnyRoom(1) {
+		t.Fatalf("InAnyRoom(1) = false after Create")
+	}
+	gotSid, gotTok, gotMembers, ok := f.tab.MemberRoom(1)
+	if !ok || gotSid != s || gotTok != tok || len(gotMembers) != 1 || gotMembers[0] != 1 {
+		t.Fatalf("MemberRoom(1) = (%x, %x, %v, %v), want (%x, %x, [1], true)", gotSid, gotTok, gotMembers, ok, s, tok)
+	}
+
+	f.join(mem(2, "b"), s, 0)
+	if !f.tab.InAnyRoom(2) {
+		t.Fatalf("InAnyRoom(2) = false after Join")
+	}
+	gotSid, gotTok, gotMembers, ok = f.tab.MemberRoom(2)
+	if !ok || gotSid != s || gotTok != tok || len(gotMembers) != 2 || gotMembers[0] != 1 || gotMembers[1] != 2 {
+		t.Fatalf("MemberRoom(2) = (%x, %x, %v, %v), want (%x, %x, [1 2], true)", gotSid, gotTok, gotMembers, ok, s, tok)
+	}
+	// Returned member slice must be a copy.
+	gotMembers[0] = 999
+	if _, _, again, _ := f.tab.MemberRoom(1); again[0] != 1 {
+		t.Fatalf("mutating MemberRoom slice mutated table state: %v", again)
+	}
+
+	f.tab.Leave(2, s)
+	if f.tab.InAnyRoom(2) {
+		t.Fatalf("InAnyRoom(2) = true after Leave")
+	}
+	if _, _, _, ok := f.tab.MemberRoom(2); ok {
+		t.Fatalf("MemberRoom(2) ok = true after Leave")
+	}
+	if _, _, ms, ok := f.tab.MemberRoom(1); !ok || len(ms) != 1 || ms[0] != 1 {
+		t.Fatalf("MemberRoom(1) after joiner leave = (%v, %v), want ([1], true)", ms, ok)
+	}
+
+	f.clk.advance(15 * time.Second)
+	f.tab.Expire()
+	if f.tab.InAnyRoom(1) {
+		t.Fatalf("InAnyRoom(1) = true after Expire")
+	}
+	if _, _, _, ok := f.tab.MemberRoom(1); ok {
+		t.Fatalf("MemberRoom(1) ok = true after Expire")
+	}
+}

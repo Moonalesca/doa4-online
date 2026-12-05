@@ -7,9 +7,9 @@
 // {name, side, type, hex, fields (compact JSON, the file's key order), extra (compact JSON or empty)}
 static const MessageVector kMessageVectors[] = {
     {"hello", "tcp", 1,
-        "4434524f01000f6434726f2d6275696c642d30303031404142434445464748494a4b4c4d4e4f50515253545556575859"
+        "4434524f02000f6434726f2d6275696c642d30303031404142434445464748494a4b4c4d4e4f50515253545556575859"
         "5a5b5c5d5e5f808182838485868788898a8b8c8d8e8f",
-        "{\"proto\":1,\"build_id\":\"d4ro-build-0001\",\"client_eph\":\"404142434445464748494a4b4c4d4e4f5051525354"
+        "{\"proto\":2,\"build_id\":\"d4ro-build-0001\",\"client_eph\":\"404142434445464748494a4b4c4d4e4f5051525354"
         "55565758595a5b5c5d5e5f\",\"client_nonce\":\"808182838485868788898a8b8c8d8e8f\"}",
         ""},
     {"challenge", "tcp", 2,
@@ -104,6 +104,10 @@ static const MessageVector kMessageVectors[] = {
         "818283848586878802070091929394959697",
         "{\"sid\":\"8182838485868788\",\"filled\":2,\"qos\":\"91929394959697\"}",
         ""},
+    {"catalog_set", "tcp", 21,
+        "0c00a1a2a3a4a5a6a7a8a9aaabac",
+        "{\"catalog\":\"a1a2a3a4a5a6a7a8a9aaabac\"}",
+        ""},
     {"stats_write", "tcp", 30,
         "12131415161718191a1b1c1d1e1f202102cdab0000000900024433221102020101031011121314151617040300022021"
         "222324252627ccbbaa9900",
@@ -159,6 +163,10 @@ static const MessageVector kMessageVectors[] = {
         "",
         "{}",
         ""},
+    {"member_catalog", "tcp", 53,
+        "b1b2b3b4b5b6b7b8aa0201000e00c1c2c3c4c5c6c7c8c9cacbcccdce",
+        "{\"sid\":\"b1b2b3b4b5b6b7b8\",\"number\":66218,\"catalog\":\"c1c2c3c4c5c6c7c8c9cacbcccdce\"}",
+        ""},
     {"udp_hello0", "udp", 1,
         "4434524d0101563412000000000000000000000000000000000000000000000000000000000000000000000000000000"
         "00000000000000000000000000000000",
@@ -207,14 +215,14 @@ static const MessageVector kMessageVectors[] = {
 // {name, dir, seq, type, key hex (empty: the zero mac), body hex, frame hex}
 static const FrameVector kFrameVectors[] = {
     {"handshake.ping_frame", 0x43, 1, 41,
-        "167cdfee84449e5931f05cb35cc959c312ae25a44a5b7c1d46ffb4f1b778da0e",
+        "fb445633f1455a546a2d354581f94e5f67b9a5197995e09a301add71aecc1de1",
         "",
-        "1500000029010000007d8152c8ae4a97f6dea4e8560a981fa5"},
+        "150000002901000000585125b3b036fbedb55b931e39091ef1"},
     {"handshake.hello_frame", 0x43, 1, 1,
         "",
-        "4434524f0100146434726f2d6d312d766563746f722d6275696c648520f0098930a754748b7ddcb43ef75a0dbf3a0d26"
+        "4434524f0200146434726f2d6d312d766563746f722d6275696c648520f0098930a754748b7ddcb43ef75a0dbf3a0d26"
         "381af4eba4a98eaa9b4e6ac0c1c2c3c4c5c6c7c8c9cacbcccdcecf",
-        "6000000001010000004434524f0100146434726f2d6d312d766563746f722d6275696c648520f0098930a754748b7ddc"
+        "6000000001010000004434524f0200146434726f2d6d312d766563746f722d6275696c648520f0098930a754748b7ddc"
         "b43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6ac0c1c2c3c4c5c6c7c8c9cacbcccdcecf000000000000000000000000"
         "00000000"},
 };

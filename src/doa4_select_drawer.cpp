@@ -83,8 +83,8 @@ uint32_t OpenListRows(uint8_t* base, uint32_t select, uint32_t& cursor) {
   if (!p.open) return 0;
   const uint32_t character = rex::memory::load<uint8_t>(base + select + sel::kCharacterOffset);
   const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; }, {}};
-  const sel::Dims* dims = sel::DimsAt(guest, int(character), p.costume);
-  if (dims == nullptr || dims->rows <= 1) return 0;
+  const std::optional<sel::Dims> dims = sel::DimsForPlayer(guest, index, int(character), p.costume);
+  if (!dims || dims->rows <= 1) return 0;
   cursor = uint32_t(p.cursor);
   return uint32_t(dims->rows);
 }

@@ -261,6 +261,7 @@ bool RequestDecodes(uint8_t t, std::span<const uint8_t> b, bool post) {
     case wire::kTypeRoomStart: return wire::DecodeRoomStart(b).has_value();
     case wire::kTypeRoomEnd: return wire::DecodeRoomEnd(b).has_value();
     case wire::kTypeRoomHeartbeat: return wire::DecodeRoomHeartbeat(b).has_value();
+    case wire::kTypeCatalogSet: return wire::DecodeCatalogSet(b).has_value();
     case wire::kTypeStatsWrite: return wire::DecodeStatsWrite(b).has_value();
     case wire::kTypeStatsRead: return wire::DecodeStatsRead(b).has_value();
     case wire::kTypeBoardRead: return wire::DecodeBoardRead(b).has_value();
@@ -393,6 +394,20 @@ SignIn Client::Start(const ClientConfig& config, const Identity& identity, Log l
   cfg_ = config;
   id_ = identity;
   log_ = std::move(log);
+  if (cfg_.initial_catalog.size() > wire::kMaxCatalog) {
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      ++counters_.encode_failures;
+    }
+    Say("error: initial catalog over limit (" + std::to_string(cfg_.initial_catalog.size()) + " bytes): ignored");
+    cfg_.initial_catalog.clear();
+  } else if (!cfg_.initial_catalog.empty()) {
+    std::lock_guard<std::mutex> l(mu_);
+    if (!has_local_catalog_) {
+      local_catalog_ = cfg_.initial_catalog;
+      has_local_catalog_ = true;
+    }
+  }
   if (cfg_.host.empty()) {
     Say("no built-in server: this start is offline");
     return SignIn{};
@@ -494,6 +509,24 @@ uint32_t Client::Submit(uint8_t type, std::vector<uint8_t> body) {
 }
 
 void Client::Post(uint8_t type, std::vector<uint8_t> body) { Enqueue(type, std::move(body), true); }
+
+void Client::SetLocalCatalog(std::vector<uint8_t> bytes) {
+  if (bytes.size() > wire::kMaxCatalog) {
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      ++counters_.encode_failures;
+    }
+    Say("error: local catalog over limit (" + std::to_string(bytes.size()) + " bytes): ignored");
+    return;
+  }
+  std::vector<uint8_t> wire_body = wire::Encode(wire::CatalogSet{bytes});
+  std::lock_guard<std::mutex> l(mu_);
+  local_catalog_ = std::move(bytes);
+  has_local_catalog_ = true;
+  if (link_ == Link::kUp && !stop_ && !wire_body.empty()) {
+    out_.push_back({0, wire::kTypeCatalogSet, std::move(wire_body)});
+  }
+}
 
 bool Client::QueueStatsWrite(std::vector<uint8_t> body) {
   const bool valid = wire::DecodeStatsWrite(body).has_value();
@@ -653,6 +686,14 @@ bool Client::TakeMembers(wire::Members* out) {
   if (members_.empty()) return false;
   *out = std::move(members_.front());
   members_.pop_front();
+  return true;
+}
+
+bool Client::TakeMemberCatalog(wire::MemberCatalog* out) {
+  std::lock_guard<std::mutex> l(mu_);
+  if (member_catalogs_.empty()) return false;
+  *out = std::move(member_catalogs_.front());
+  member_catalogs_.pop_front();
   return true;
 }
 
@@ -949,6 +990,14 @@ bool Client::HandleFrame(Conn* c, std::span<const uint8_t> bytes, End* end) {
       if (members_.size() > kMaxPushes) members_.pop_front(), ++counters_.push_drops;
       return true;
     }
+    case wire::kTypeMemberCatalog: {
+      auto mc = wire::DecodeMemberCatalog(body);
+      if (!mc) return false;
+      std::lock_guard<std::mutex> l(mu_);
+      member_catalogs_.push_back(std::move(*mc));
+      if (member_catalogs_.size() > kMaxCatalogPushes) member_catalogs_.pop_front(), ++counters_.push_drops;
+      return true;
+    }
     case wire::kTypeRoomGone: {
       auto g = wire::DecodeRoomGone(body);
       if (!g) return false;
@@ -1146,6 +1195,10 @@ void Client::Run() {
         first_number_ = r.number;
         udp_ticket_ = r.udp_ticket;
         last_refuse_ = {};  // R74: cleared at each accepted WELCOME
+        if (has_local_catalog_) {
+          std::vector<uint8_t> wire_body = wire::Encode(wire::CatalogSet{local_catalog_});
+          if (!wire_body.empty()) out_.push_back({0, wire::kTypeCatalogSet, std::move(wire_body)});
+        }
       }
     }
   }
@@ -1212,6 +1265,10 @@ void Client::Run() {
           ++signins_;
           udp_ticket_ = s.udp_ticket;
           last_refuse_ = {};  // R74: a refusal shows only while it is current
+          if (has_local_catalog_) {
+            std::vector<uint8_t> wire_body = wire::Encode(wire::CatalogSet{local_catalog_});
+            if (!wire_body.empty()) out_.push_back({0, wire::kTypeCatalogSet, std::move(wire_body)});
+          }
         } else {
           ++counters_.errors;
         }

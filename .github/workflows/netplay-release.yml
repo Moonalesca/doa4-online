@@ -3,7 +3,8 @@ name: Netplay release
 # CMakeLists.txt, set by hand; a version whose release exists fails the Version step) that both online players
 # download: the online handshake compares the compiled code, so players need the same exe. The release is created as a
 # DRAFT (invisible to the in-game updater and the launcher): the DOA2U importer file its pin names is uploaded to it,
-# then it is published by hand (gh release upload, gh release edit --draft=false).
+# then it is published by hand (gh release upload, gh release edit --draft=false); publishing it posts it to the
+# Discord announcements channel (discord-release.yml).
 # PUBLISH RULE (the user's decision): a push to main publishes a release only when the GAME changes, so the paths
 # below are the game's inputs only (src, generated, third_party, the CMake files, hints, the manifest, the SDK pin,
 # the DOA2U importer pin (compiled into the exe), and pgo/: a new profile publishes a release).

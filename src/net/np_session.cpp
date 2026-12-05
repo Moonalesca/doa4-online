@@ -38,6 +38,7 @@
 #include <rex/kernel/heap.h>
 #include <rex/logging/log_category.h>
 #include <rex/memory.h>
+#include <rex/gpu/unlocked/scene.h>
 #include <rex/module.h>
 #include <rex/netplay/audio_control.h>
 #include <rex/netplay/lockstep.h>
@@ -61,6 +62,7 @@
 #include "../doa4_pause_reset.h"
 #include "../doa4_photo_win.h"
 #include "../doa4_tweaks.h"
+#include "../doa4_unlocked_fps.h"
 #include "../doa4_unlocks.h"
 #include "../doa4_update_notice.h"
 #include "../retail/rp_hash.h"
@@ -2627,6 +2629,35 @@ REX_HOOK_RAW(sub_824F4498) {
                                  doa4::np::det::On(doa4::np::det::kAudio));
   }
   doa4::np::g_last_fight_state.store(base[doa4::np::kFightState], std::memory_order_relaxed);  // LastFightState()
+  // Task 8: feed the unlocked frame rate scene gate from Ghidra-verified guest state (outside lagtrace::On(),
+  // every frame; zero cost at rate 60 — single atomic CAS when active, or skipped when latched rate == 60).
+  if (rex::gpu::unlocked::ActiveRate() != 60) {
+    static uint32_t uf_scene_frame = 1;
+    doa4::unlocked_fps::SceneSample ss;
+    ss.scene_state = base[doa4::unlocked_fps::kSceneStateAddr];
+    ss.fight_state = base[doa4::unlocked_fps::kFightStateAddr];
+    ss.fight_phase = base[doa4::unlocked_fps::kFightPhaseAddr];
+    ss.pause_flag = base[doa4::unlocked_fps::kPauseFlagAddr];
+    ss.replay_flag = base[doa4::unlocked_fps::kReplayFlagAddr];
+    ss.retail_online = rex::memory::load_and_swap<uint32_t>(base + doa4::unlocked_fps::kRetailOnlineFlagAddr);
+    ss.time_scale = rex::memory::load_and_swap<float>(base + doa4::unlocked_fps::kTimeScaleAddr);
+    ss.np_online = doa4::np::Online();
+    const bool allows = doa4::unlocked_fps::SceneAllowsUnlocked(ss);
+    if (rex::gpu::unlocked::Instrumented()) {
+      static uint64_t prev_sig = UINT64_MAX;
+      const uint64_t sig = uint64_t(ss.scene_state) | (uint64_t(ss.fight_state) << 8) |
+                           (uint64_t(ss.fight_phase) << 16) | (uint64_t(ss.pause_flag) << 24) |
+                           (uint64_t(ss.replay_flag) << 32) | (uint64_t(ss.retail_online != 0) << 40) |
+                           (uint64_t(ss.time_scale >= 0.99f) << 41) | (uint64_t(ss.np_online) << 42);
+      if (sig != prev_sig) {
+        prev_sig = sig;
+        REXLOG_INFO("[doa4][UF] scene frame={} allows={} scene={} fstate={} fphase={} pause={} replay={} ronline={} tscale={:.3f} nponline={}",
+                    uf_scene_frame, allows, ss.scene_state, ss.fight_state, ss.fight_phase, ss.pause_flag,
+                    ss.replay_flag, ss.retail_online, ss.time_scale, ss.np_online);
+      }
+    }
+    rex::gpu::unlocked::SetSceneAllows(allows, uf_scene_frame++);
+  }
   doa4::intro_skip::CountFrame();  // the movie log's frame clock (doa4_intro_skip.h), host-only
   doa4::rp::OnFrame(base);  // the retail proof (rp_switch.h): the log's 600-frame flush and the stand-in's step
   // The language code's frame step (doa4_language_hooks.h): every frame, in a session or not, before the frame's hash.

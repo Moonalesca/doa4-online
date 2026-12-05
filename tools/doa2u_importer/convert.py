@@ -54,6 +54,8 @@ LOG_TAIL = 15  # cli.py:28 prints the last 15 lines of a failing step's log
 DROP_ENV = ("PYTHONPATH", "PYTHONHOME", "DOA4_EDITOR_AFS_OWNER")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _BIN = re.compile(r"runtime/doa2u-[^/]+\.bin\Z")
+PYTHON_FLAGS = ("-X", "utf8", "-E", "-s", "-B")  # issue #30: match parent isolation (-E ignores Windows PythonPath)
+EDITOR_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "editor_worker.py")
 PIVOT_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pivot_worker.py")
 ALT_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "alt_worker.py")   # fix 2b P4
 ALTERNATE_ASSETS = os.path.join(DATA_DIR, "alternate_assets.json")                       # fix 2b P5
@@ -145,28 +147,30 @@ def recipe_input(spec, *, source_directory, game_dir, source_executable):
 
 # ---------------------------------------------------------------------------------------------------------- process
 def default_worker_command(python, worker_py):
-    """build_import's command prefix (assets.py:115); the driver appends --build and --output."""
-    return [python, "-B", worker_py]
+    """Isolated editor-route command prefix (issue #30): runs editor_worker.py with -X utf8 -E -s -B so both the
+    worker and every grandchild step spawned by engine.zip's cli.script ignore Windows Registry PythonPath / PYTHON*;
+    worker_py is unused (editor_worker finds _internal from the interpreter, as pivot_worker does)."""
+    return [python, *PYTHON_FLAGS, EDITOR_WORKER]
 
 
 def default_pivot_command(python, worker_py):
     """The eye pivot route's prefix (Task 12b Q12b.8): our wrapper in place of the editor's bootstrap, same python and
     arguments; worker_py is unused (the wrapper finds _internal from the interpreter)."""
-    return [python, "-B", PIVOT_WORKER]
+    return [python, *PYTHON_FLAGS, PIVOT_WORKER]
 
 
 def default_alternate_command(python, worker_py, base):
     """Fix 2b P6: the prefix of a job whose asset is on the alternate-binding list: alt_worker.py in top mode over the
     job's route `base` ('editor' | 'pivot'; P4), same python; worker_py is unused (the wrapper finds _internal from the
     interpreter, as pivot_worker.py does)."""
-    return [python, "-B", ALT_WORKER, "--alt-base", base]
+    return [python, *PYTHON_FLAGS, ALT_WORKER, "--alt-base", base]
 
 
 def default_solid_command(python, worker_py, base):
     """Fix 3 P4: the prefix of a job whose asset is on the solid-material list: solid_worker.py in top mode over the
     job's route `base` (always 'editor': convert refuses a solid job on the pivot route, and solid_worker.py refuses
     base pivot itself), same python; worker_py is unused, as for default_alternate_command."""
-    return [python, "-B", SOLID_WORKER, "--alt-base", base]
+    return [python, *PYTHON_FLAGS, SOLID_WORKER, "--alt-base", base]
 
 
 ALT_LIST = "the alternate-binding list"

@@ -36,6 +36,20 @@ inline constexpr std::array<Choice, 5> kTextureFiltering = {{
 inline constexpr std::array<const char*, 4> kRenderScales = {
     "x1 (1280x720)", "x2 (2560x1440)", "x3 (3840x2160)", "x4 (5120x2880, supersampling)"};
 
+// unlocked_frame_rate (60 / 120 / 240 / 0 = unlocked), read once at start.
+inline constexpr std::array<Choice, 4> kFrameRates = {{
+    {"60 FPS (Default)", "60"},
+    {"120 FPS (Experimental)", "120"},
+    {"240 FPS (Experimental)", "240"},
+    {"Unlocked (Experimental)", "0"},
+}};
+
+// The kFrameRates row for an unlocked_frame_rate value; 0 (60 FPS) when unknown.
+int FrameRateIndex(int32_t value);
+
+// Short display name for a latched unlocked_frame_rate ("60", "120", "240", "Unlocked").
+const char* FrameRateShortName(int32_t value);
+
 // The kAntiAliasing row for a swap_post_effect value; 0 (Off) when unknown.
 int AntiAliasingIndex(std::string_view value);
 

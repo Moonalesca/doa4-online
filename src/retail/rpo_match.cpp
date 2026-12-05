@@ -653,4 +653,50 @@ std::optional<uint32_t> BoxPing(const BoxMatch& m,
   return worst;
 }
 
+// ---- Custom costumes Task 7: deterministic scene RNG resync ----
+
+bool ShouldResyncSceneGenerator(bool in_room, bool custom_sync) { return in_room && custom_sync; }
+
+std::optional<SceneGenSummary> SceneGenTracker::OnFightStep(uint64_t match_id, bool custom_sync, bool resynced,
+                                                            bool locked) {
+  std::optional<SceneGenSummary> finished;
+  if (active_ && match_id_ != match_id) {
+    finished = summary_;
+    active_ = false;
+    summary_ = {};
+  }
+  if (!active_) {
+    active_ = true;
+    match_id_ = match_id;
+    summary_ = {};
+    summary_.custom_sync = custom_sync;
+  } else if (custom_sync) {
+    summary_.custom_sync = true;
+  }
+  if (resynced) ++summary_.gen_sync_frames;
+  if (locked) ++summary_.gen_sync_locked;
+  return finished;
+}
+
+std::optional<SceneGenSummary> SceneGenTracker::FinishIfEnded(uint32_t netmatch_state, uint64_t current_match_id) {
+  if (!active_) return std::nullopt;
+  if (netmatch_state != 0 && current_match_id == match_id_) return std::nullopt;
+  return FinishAndReset();
+}
+
+std::optional<SceneGenSummary> SceneGenTracker::FinishAndReset() {
+  if (!active_) return std::nullopt;
+  const SceneGenSummary out = summary_;
+  active_ = false;
+  match_id_ = 0;
+  summary_ = {};
+  return out;
+}
+
+std::string SceneGenSyncLine(const SceneGenSummary& s) {
+  return "scene-gen sync: custom_sync=" + std::string(s.custom_sync ? "1" : "0") +
+         " gen_sync_frames=" + std::to_string(s.gen_sync_frames) +
+         " gen_sync_locked=" + std::to_string(s.gen_sync_locked);
+}
+
 }  // namespace doa4::rpo::match

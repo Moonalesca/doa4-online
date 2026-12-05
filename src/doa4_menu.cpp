@@ -847,6 +847,8 @@ float MenuDialog::WidestRow() {
   w.push_back(row({text(kOutputSizeLabel), display::MenuPx(kOutputSizeComboWidth, ImGui::GetFontSize())}));
   w.push_back(toggle(ShowFpsLabel()));
   for (const char* s : graphics::kRenderScales) w.push_back(toggle(s));
+  for (const auto& r : graphics::kFrameRates) w.push_back(toggle(r.label));
+  w.push_back(text("Turn VSync off above for 120+ FPS (active in offline fights)."));
   w.push_back(text(fmt::format("Applies after a restart (running at x{}).", graphics::kRenderScales.size())));
   w.push_back(button("Restart now"));
   {
@@ -991,6 +993,45 @@ void MenuDialog::DrawVideoSettings() {
     }
     if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
       ImGui::TextColored(kErrorColor, "%s", warning);
+    }
+  }
+
+  ImGui::SeparatorText("Frame rate");
+  if (host_.saved_frame_rate) {
+    int& saved_fps = *host_.saved_frame_rate;
+    const int cur_idx = graphics::FrameRateIndex(saved_fps);
+    ImGui::PushID("fps_cap");
+    for (int i = 0; i < int(graphics::kFrameRates.size()); ++i) {
+      if (ImGui::RadioButton(graphics::kFrameRates[i].label, cur_idx == i) && cur_idx != i) {
+        std::string error = SaveTomlKey(host_.config_path, "unlocked_frame_rate", graphics::kFrameRates[i].value);
+        if (error.empty()) {
+          saved_fps = std::atoi(graphics::kFrameRates[i].value);
+          status_.clear();
+        } else {
+          status_ = "Could not save settings: " + error;
+        }
+      }
+    }
+    ImGui::PopID();
+    if (saved_fps != 60 && rex::cvar::Query<bool>("present_vsync")) {
+      ImGui::TextColored(kNoteColor, "Turn VSync off above for 120+ FPS (active in offline fights).");
+    } else if (saved_fps != 60) {
+      ImGui::TextColored(kNoteColor, "Active in offline fights; auto-adapts to GPU headroom.");
+    }
+    if (saved_fps != host_.running_frame_rate) {
+      ImGui::TextColored(kNoteColor, "Applies after a restart (running at %s).",
+                         graphics::FrameRateShortName(host_.running_frame_rate));
+      ImGui::BeginDisabled(Locked(online_view::Control::kVideoRestart));
+      if (ImGui::Button("Restart now##fps")) {
+        Restart(online_view::Control::kVideoRestart);
+      }
+      ImGui::EndDisabled();
+      if (Locked(online_view::Control::kVideoRestart)) {
+        ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
+      }
+      if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
+        ImGui::TextColored(kErrorColor, "%s", warning);
+      }
     }
   }
 
@@ -1425,6 +1466,7 @@ void MenuDialog::DrawExtrasTab() {
   }
 
   ImGui::SeparatorText("Game tweaks");
+  const bool rpo_room_locked = host_.rpo_in_room && host_.rpo_in_room();
   for (const size_t i : tweaks::kMenuOrder) {
     const tweaks::Tweak& tweak = tweaks::AllTweaks()[i];
     if (i == tweaks::kHelenaOpera) {
@@ -1432,10 +1474,14 @@ void MenuDialog::DrawExtrasTab() {
       ImGui::TextWrapped(
           "Added after each character's own costumes. Turning one on also unlocks that character's other costumes. "
           "Re-enter character select to see the change.");
+      if (rpo_room_locked) {
+        ImGui::TextColored(kNoteColor, "Leave the DOA ONLINE room to change extra costumes.");
+      }
     }
     bool on = rex::cvar::Query<bool>(tweak.cvar);
     // A live tweak is applied to guest memory; an at-load-only one (Alpha-152) is only saved, for the next start.
-    ImGui::BeginDisabled((!tweak.at_load_only && !host_.guest) || extras_locked);
+    const bool rpo_costume_locked = !tweak.additions.empty() && rpo_room_locked;
+    ImGui::BeginDisabled((!tweak.at_load_only && !host_.guest) || extras_locked || rpo_costume_locked);
     if (ImGui::Checkbox(tweak.label, &on)) {
       SetTweak(i, on);
     }
@@ -2117,6 +2163,11 @@ void MenuDialog::DrawPhotoTab() {
 bool MenuDialog::SetTweak(size_t index, bool on) {
   const tweaks::Tweak& tweak = tweaks::AllTweaks()[index];
   if (host_.refuse && host_.refuse(std::string("tweak ") + tweak.cvar, &status_)) return false;
+  if (!tweak.additions.empty() && host_.rpo_in_room && host_.rpo_in_room()) {
+    status_ = "Leave the DOA ONLINE room to change extra costumes.";
+    REXLOG_INFO("[doa4][EXTRAS] {} refused: inside a DOA ONLINE room", tweak.cvar);
+    return false;
+  }
   const char* value = on ? "true" : "false";
   // A costume box changes the save: the first backup comes before anything else.
   if (on && !tweak.additions.empty()) {
@@ -2143,6 +2194,8 @@ bool MenuDialog::SetTweak(size_t index, bool on) {
   std::string apply_error = host_.patcher->Apply(*host_.guest, index, on, host_.protect);
   if (!apply_error.empty()) {
     status_ = fmt::format("{}: {}", tweak.label, apply_error);
+  } else if (!tweak.additions.empty() && host_.on_extra_costume_toggled) {
+    host_.on_extra_costume_toggled();
   }
   REXLOG_INFO("[doa4][EXTRAS] {} = {}: {}", tweak.cvar, value,
               apply_error.empty() ? "applied" : apply_error);

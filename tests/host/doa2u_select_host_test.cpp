@@ -456,6 +456,78 @@ int main() {
     CHECK(!players[3].open && players[3].cursor == 0 && players[3].underwear == 0);
     CHECK(players[2].open && players[2].cursor == 1 && players[2].underwear == 1 && players[2].costume == 6);
   }
+  {
+    Group("remote_dims_zero_local_outfits");  // Task 5 Review Focus 4: zero local outfits, remote peer has U=2 R=4
+    sel::ClearOutfits();
+    sel::ClearRemoteDimsProvider();
+    CHECK(!sel::AnyOutfits() && !sel::AnyOutfitsOrRemote());
+
+    FakeGuest g;
+    g.Tables(5, {1, 1, 1, 1, 1}, {0, 1, 2, 3, 4}, 0x40000000);
+    const doa4::GuestBytes bytes = g.Bytes();
+
+    sel::SetRemoteDimsProvider(
+        [](int player, int character, int costume) -> sel::DimsQuery {
+          if (player == 1 && character == 5 && costume == 10) return {true, Dims{2, 4}};
+          if (player == 1) return {true, std::nullopt};
+          return {false, std::nullopt};
+        },
+        [] { return true; });
+    CHECK(!sel::AnyOutfits());
+    CHECK(sel::AnyOutfitsOrRemote());
+
+    const std::optional<Dims> d1 = sel::DimsForPlayer(bytes, 1, 5, 10);
+    const std::optional<Dims> d0 = sel::DimsForPlayer(bytes, 0, 5, 10);
+    CHECK(d1.has_value() && d1->underwear == 2 && d1->rows == 4);
+    CHECK(!d0.has_value());
+
+    // Slot 1 opens 4-row list, scrolls to row 2, commits Fold(2, 1, 2) = 5; slot 0 commits immediately on A.
+    sel::Players players{};
+    Counts n0, n1;
+    const Dims d1_val = *d1;
+    CHECK(Frame(players, {1, 10, sel::kX, &d1_val}, n1) == sel::SelectStep::kOpened);
+    CHECK(players[1].open && players[1].underwear == 1 && players[1].cursor == 0 && players[1].costume == 10);
+    CHECK(Frame(players, {0, 2, sel::kA, nullptr}, n0) == sel::SelectStep::kOriginal);
+    CHECK(n0.original == 1 && !players[0].open);
+
+    Events ev;
+    CHECK(List(players[1], +1, 0, &d1_val, ev) == sel::ListStep::kMoved && players[1].cursor == 1);
+    CHECK(List(players[1], +1, 0, &d1_val, ev) == sel::ListStep::kMoved && players[1].cursor == 2);
+    CHECK(List(players[1], 0, sel::kA, &d1_val, ev) == sel::ListStep::kCommitted);
+    CHECK(!ev.empty() && ev[ev.size() - 2].kind == 'c' && ev[ev.size() - 2].value == sel::Fold(2, 1, 2));
+
+    sel::ClearRemoteDimsProvider();
+    CHECK(!sel::AnyOutfitsOrRemote());
+  }
+  {
+    Group("remote_handled_no_local_fallback");  // local player HAS outfit at costume 4, remote slot 1 does NOT
+    sel::ClearOutfits();
+    sel::SetOutfits(5, {{40, Dims{3, 2}}});
+    FakeGuest g;
+    g.Tables(5, {1, 1, 1, 1, 6}, {10, 11, 12, 13, 40, 41, 42, 43, 44, 45}, 0x40000000);
+    const doa4::GuestBytes bytes = g.Bytes();
+
+    sel::SetRemoteDimsProvider(
+        [](int player, int /*character*/, int /*costume*/) -> sel::DimsQuery {
+          if (player == 1) return {true, std::nullopt};  // remote peer has NO DOA2U outfit at costume 4
+          return {false, std::nullopt};                  // local player: fall back to local g_outfits
+        },
+        [] { return false; });
+
+    // Slot 0 (local) gets local Dims{3, 2}; slot 1 (remote) MUST NOT fall back to local g_outfits!
+    const std::optional<Dims> d0 = sel::DimsForPlayer(bytes, 0, 5, 4);
+    const std::optional<Dims> d1 = sel::DimsForPlayer(bytes, 1, 5, 4);
+    CHECK(d0.has_value() && d0->underwear == 3 && d0->rows == 2);
+    CHECK(!d1.has_value());
+
+    sel::Players players{};
+    Counts n1;
+    CHECK(Frame(players, {1, 4, sel::kA, d1 ? &*d1 : nullptr}, n1) == sel::SelectStep::kOriginal);
+    CHECK(!players[1].open && n1.original == 1);
+
+    sel::ClearRemoteDimsProvider();
+    sel::ClearOutfits();
+  }
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;

@@ -127,6 +127,8 @@ constexpr AliasEntry kSettingAliases[] = {
     {"present_vsync", "gpu.vsync"},
     {"frame_limit", "gpu.frame_limit"},
     {"vblank_rate", "gpu.vblank_rate"},
+    {"unlocked_frame_rate", "gpu.unlocked_frame_rate"},
+    {"unlocked_damp", "gpu.unlocked_damp"},
     {"resolution_scale_x", "gpu.resolution_scale_x"},
     {"resolution_scale_y", "gpu.resolution_scale_y"},
     {"anisotropic_override", "gpu.anisotropic_override"},

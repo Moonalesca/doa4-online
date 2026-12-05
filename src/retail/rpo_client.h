@@ -131,6 +131,9 @@ struct ClientConfig {
   // comment: after a first sign-in refused with code 3). Called at most once, on the client's thread, after the
   // room-now connection is closed, with no lock of the client held. Empty = none.
   std::function<void(uint32_t number)> on_room_now;
+  // Custom costumes (kProto = 2): opaque local catalog bytes (<= wire::kMaxCatalog) uploaded via CATALOG_SET right
+  // after WELCOME on initial sign-in and every reconnect. Empty = nothing uploaded until SetLocalCatalog is called.
+  std::vector<uint8_t> initial_catalog;
 };
 
 struct Refusal {  // the latest REFUSE (code 0 and an empty text = none)
@@ -186,6 +189,7 @@ class Client {
 
   static constexpr size_t kMaxTickets = 64;
   static constexpr size_t kMaxPushes = 16;
+  static constexpr size_t kMaxCatalogPushes = 64;
 
   Client() = default;
   ~Client();
@@ -200,7 +204,12 @@ class Client {
   Poll Take(uint32_t ticket, uint8_t* type, std::vector<uint8_t>* body);
   bool Ready(uint32_t ticket) const;
   bool TakeMembers(wire::Members* out);
+  bool TakeMemberCatalog(wire::MemberCatalog* out);
   bool TakeRoomGone(wire::RoomGone* out);
+  // Custom costumes: updates the stored opaque local catalog (<= wire::kMaxCatalog; larger inputs increment
+  // encode_failures and leave the stored catalog unchanged). Sends CATALOG_SET immediately when link() == kUp, and
+  // uploads it right after WELCOME on every reconnect.
+  void SetLocalCatalog(std::vector<uint8_t> bytes);
   // Task 16a: hands a STATS_WRITE body to the client's thread (see the header comment).
   bool QueueStatsWrite(std::vector<uint8_t> body);
 
@@ -295,8 +304,11 @@ class Client {
   std::deque<uint32_t> post_seqs_;  // seqs of Posts that get a reply (at most kMaxPostSeqs kept)
   std::deque<Out> out_;
   std::deque<wire::Members> members_;
+  std::deque<wire::MemberCatalog> member_catalogs_;
   std::deque<wire::RoomGone> gone_;
   std::deque<std::vector<uint8_t>> stats_in_;  // Task 16a: bodies handed over by QueueStatsWrite, not yet filed
+  std::vector<uint8_t> local_catalog_;
+  bool has_local_catalog_ = false;
 };
 
 }  // namespace doa4::rpo

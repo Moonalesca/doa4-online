@@ -373,8 +373,12 @@ std::optional<uint32_t> Read8(uint32_t address) {
   if (!Readable(address, 1)) return std::nullopt;
   return uint32_t(*Host(address));
 }
+std::optional<std::vector<uint64_t>> ReadLeaveXuids(uint32_t buffer) {
+  return rpo::sessions::ReadLeaveXuids(buffer, Read32);
+}
 
 std::string Hex8(uint32_t v) { return fmt::format("{:08X}", v); }
+std::string Hex16(uint64_t v) { return fmt::format("{:016X}", v); }
 
 // One sample of `w`: `value` is the sample, or std::nullopt with `why` when it could not be read.
 void Sample(Watch& w, std::optional<uint32_t> value, const std::string& why, std::vector<std::string>& out,
@@ -1897,7 +1901,7 @@ uint32_t SessionSearch(uint32_t buffer) {
   return code;
 }
 
-std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer, uint32_t) {
+std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer, uint32_t length) {
   State& s = St();
   // Task 14, the kOnline branch (wiring, compiled by t14a, run first by Task 18): XSessionDelete, leave, start and end
   // are reported to the server (rpo_live.h Report, fire and forget); the SDK answers them as before (no value here), on
@@ -1913,18 +1917,36 @@ std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer
       const rpo::sessions::Kind kind = *type == rpo::wire::kTypeRoomDelete  ? rpo::sessions::Kind::kDelete
                                        : *type == rpo::wire::kTypeRoomLeave ? rpo::sessions::Kind::kLeave
                                                                             : rpo::sessions::Kind::kOther;
-      const rpo::sessions::Route route = SessionsReport(object, kind);
-      if (route.what == rpo::sessions::What::kPost) {
-        rpo::live::Report(*type, route.sid);
-      } else {
-        const char* name = *type == rpo::wire::kTypeRoomDelete  ? "delete"
-                           : *type == rpo::wire::kTypeRoomLeave ? "leave"
-                           : *type == rpo::wire::kTypeRoomStart ? "start"
-                                                                : "end";
-        const char* why = route.what == rpo::sessions::What::kLocal  ? "local"
-                          : route.what == rpo::sessions::What::kLeft ? "left before a create"
-                                                                     : "unknown session";
-        rp::LogLine(fmt::format("stand-in session: {} obj=@{} not reported ({})", name, Hex8(object), why));
+      bool skip_report = false;
+      if (*type == rpo::wire::kTypeRoomLeave) {
+        const std::optional<std::vector<uint64_t>> xuids = ReadLeaveXuids(buffer);
+        const uint64_t self_xuid = rpo::live::Xuid();
+        const rpo::sessions::LeaveWho who = rpo::sessions::ClassifyLeave(xuids, self_xuid);
+        std::string xuid_list;
+        if (xuids) {
+          for (size_t i = 0; i < xuids->size(); ++i) {
+            if (i != 0) xuid_list += ',';
+            xuid_list += Hex16((*xuids)[i]);
+          }
+        }
+        rp::LogLine(fmt::format("stand-in session: leave obj=@{} who={} self={} xuids=[{}]", Hex8(object),
+                                rpo::sessions::LeaveWhoName(who), Hex16(self_xuid), xuid_list));
+        if (who == rpo::sessions::LeaveWho::kRemote) skip_report = true;
+      }
+      if (!skip_report) {
+        const rpo::sessions::Route route = SessionsReport(object, kind);
+        if (route.what == rpo::sessions::What::kPost) {
+          rpo::live::Report(*type, route.sid);
+        } else {
+          const char* name = *type == rpo::wire::kTypeRoomDelete  ? "delete"
+                             : *type == rpo::wire::kTypeRoomLeave ? "leave"
+                             : *type == rpo::wire::kTypeRoomStart ? "start"
+                                                                  : "end";
+          const char* why = route.what == rpo::sessions::What::kLocal  ? "local"
+                            : route.what == rpo::sessions::What::kLeft ? "left before a create"
+                                                                       : "unknown session";
+          rp::LogLine(fmt::format("stand-in session: {} obj=@{} not reported ({})", name, Hex8(object), why));
+        }
       }
     }
   }
@@ -1958,11 +1980,23 @@ std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer
     return StringVerify(buffer);
   }
   if (const auto it = s.answers.xmsg.find({app, message}); it != s.answers.xmsg.end()) return it->second;
-  // XLIVEBASE 0x0005800E (mute-list query, sub_82965258) is polled every frame in DOA ONLINE rooms.
-  // XLiveBaseApp::DispatchMessageSync falls through to REXKRNL_ERROR and returns X_E_FAIL without
-  // touching the buffer (~75 error-log flushes/sec on the main thread). Return the identical X_E_FAIL
-  // directly here to silence the log storm with zero guest-state change.
-  if (app == kFileXmsgAppXlivebase && message == 0x0005800Eu) return 0x80004005u;
+  // XLIVEBASE 0x0005800E (XUserMuteListQuery, sub_82965258):
+  //   arg1 (buffer) = { be<u32> user_index, u32 pad, be<u64> remote_xuid, be<u32> out_result }
+  //   arg2 (length) = guest pointer to BOOL pfOnMuteList
+  // sub_82965258 initializes out_result=0 and returns out_result (ignoring XMsgInProcessCall's
+  // return value). Always write 0 (FALSE, not muted) to *pfOnMuteList and 0 (ERROR_SUCCESS) to
+  // out_result so lobby chat send/receive (sub_8242DCE0 / sub_8242DE80) never read uninitialized
+  // stack garbage and treat remote players as muted.
+  if (app == kFileXmsgAppXlivebase && message == 0x0005800Eu) {
+    if (length != 0 && Mapped(length, 4, rex::memory::PageAccess::kReadWrite)) {
+      rex::memory::store_and_swap<uint32_t>(Host(length), 0u);
+    }
+    if (buffer != 0 && buffer <= 0xFFFFFFECu &&
+        Mapped(buffer + 16, 4, rex::memory::PageAccess::kReadWrite)) {
+      rex::memory::store_and_swap<uint32_t>(Host(buffer + 16), 0u);
+    }
+    return 0u;
+  }
   return std::nullopt;
 }
 

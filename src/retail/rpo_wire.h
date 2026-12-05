@@ -37,7 +37,7 @@
 
 namespace doa4::rpo::wire {
 
-inline constexpr uint16_t kProto = 1;
+inline constexpr uint16_t kProto = 2;
 inline constexpr uint32_t kMagicTcp = 0x4F523444;  // "D4RO" on the wire
 inline constexpr uint32_t kMagicUdp = 0x4D523444;  // "D4RM" on the wire
 inline constexpr uint8_t kUdpVersion = 1;
@@ -53,6 +53,7 @@ inline constexpr size_t kMaxRefuseText = 120;
 inline constexpr size_t kMaxName = 15;
 inline constexpr size_t kMaxRecord = 8192;
 inline constexpr size_t kMaxQos = 4096;
+inline constexpr size_t kMaxCatalog = 32768;
 inline constexpr size_t kMaxProps = 64;
 inline constexpr size_t kMaxBoardRows = 10;
 inline constexpr size_t kMaxMembers = 16;
@@ -70,9 +71,9 @@ inline constexpr uint8_t kTypeHello = 1, kTypeChallenge = 2, kTypeRefuse = 3, kT
                          kTypeAck = 9, kTypeRoomCreate = 10, kTypeRoomCreated = 11, kTypeRoomSearch = 12,
                          kTypeRoomList = 13, kTypeRoomJoin = 14, kTypeRoomJoined = 15, kTypeRoomLeave = 16,
                          kTypeRoomDelete = 17, kTypeRoomStart = 18, kTypeRoomEnd = 19, kTypeRoomHeartbeat = 20,
-                         kTypeStatsWrite = 30, kTypeStatsRead = 31, kTypeStats = 32, kTypeBoardRead = 33,
-                         kTypeBoard = 34, kTypeRttReport = 40, kTypePing = 41, kTypePong = 42, kTypeMembers = 50,
-                         kTypeRoomGone = 51, kTypeReplaced = 52;
+                         kTypeCatalogSet = 21, kTypeStatsWrite = 30, kTypeStatsRead = 31, kTypeStats = 32,
+                         kTypeBoardRead = 33, kTypeBoard = 34, kTypeRttReport = 40, kTypePing = 41, kTypePong = 42,
+                         kTypeMembers = 50, kTypeRoomGone = 51, kTypeReplaced = 52, kTypeMemberCatalog = 53;
 // UDP datagram kinds.
 inline constexpr uint8_t kKindHello0 = 1, kKindCookie = 2, kKindHello1 = 3, kKindHelloOk = 4, kKindPing = 5,
                          kKindPong = 6, kKindRelay = 7, kKindDirect = 8;
@@ -207,6 +208,10 @@ struct RoomHeartbeat {  // 20
   uint8_t filled = 0;
   Bytes qos;  // blob16(4096), length 0 = unchanged
 };
+struct CatalogSet {  // 21
+  Bytes catalog;  // blob16(32768)
+  bool operator==(const CatalogSet&) const = default;
+};
 struct StatsWrite {  // 30
   std::array<uint8_t, 16> write_id{};
   uint64_t xuid = 0;
@@ -252,6 +257,12 @@ struct RoomGone {  // 51
   uint8_t reason = 0;  // 1 expired, 2 deleted by host (any value decodes)
 };
 struct Replaced {};  // 52, empty
+struct MemberCatalog {  // 53
+  Sid sid{};
+  uint32_t number = 0;
+  Bytes catalog;  // blob16(32768)
+  bool operator==(const MemberCatalog&) const = default;
+};
 
 // ---- W2 room side (each encodes and decodes with its 6-byte header) ----
 struct Hello0 {  // 1, exactly 64 bytes, zero padding
@@ -315,6 +326,7 @@ Bytes Encode(const RoomDelete&);
 Bytes Encode(const RoomStart&);
 Bytes Encode(const RoomEnd&);
 Bytes Encode(const RoomHeartbeat&);
+Bytes Encode(const CatalogSet&);
 Bytes Encode(const StatsWrite&);
 Bytes Encode(const StatsRead&);
 Bytes Encode(const Stats&);
@@ -326,6 +338,7 @@ Bytes Encode(const Pong&);
 Bytes Encode(const Members&);
 Bytes Encode(const RoomGone&);
 Bytes Encode(const Replaced&);
+Bytes Encode(const MemberCatalog&);
 Bytes Encode(const Hello0&);
 Bytes Encode(const Cookie&);
 Bytes Encode(const Hello1&);
@@ -353,6 +366,7 @@ std::optional<RoomDelete> DecodeRoomDelete(std::span<const uint8_t>);
 std::optional<RoomStart> DecodeRoomStart(std::span<const uint8_t>);
 std::optional<RoomEnd> DecodeRoomEnd(std::span<const uint8_t>);
 std::optional<RoomHeartbeat> DecodeRoomHeartbeat(std::span<const uint8_t>);
+std::optional<CatalogSet> DecodeCatalogSet(std::span<const uint8_t>);
 std::optional<StatsWrite> DecodeStatsWrite(std::span<const uint8_t>);
 std::optional<StatsRead> DecodeStatsRead(std::span<const uint8_t>);
 std::optional<Stats> DecodeStats(std::span<const uint8_t>);
@@ -364,6 +378,7 @@ std::optional<Pong> DecodePong(std::span<const uint8_t>);
 std::optional<Members> DecodeMembers(std::span<const uint8_t>);
 std::optional<RoomGone> DecodeRoomGone(std::span<const uint8_t>);
 std::optional<Replaced> DecodeReplaced(std::span<const uint8_t>);
+std::optional<MemberCatalog> DecodeMemberCatalog(std::span<const uint8_t>);
 std::optional<Hello0> DecodeHello0(std::span<const uint8_t>);
 std::optional<Cookie> DecodeCookie(std::span<const uint8_t>);
 std::optional<Hello1> DecodeHello1(std::span<const uint8_t>);

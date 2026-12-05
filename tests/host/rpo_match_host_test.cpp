@@ -3157,6 +3157,74 @@ static void TestMatchBox() {
   }
 }
 
+// ---- Custom costumes Task 7: scene generator resync gate & per-match tracker ----
+static void TestSceneGenResync() {
+  // ShouldResyncSceneGenerator: true iff in_room && custom_sync
+  CHECK(!mt::ShouldResyncSceneGenerator(false, false));
+  CHECK(!mt::ShouldResyncSceneGenerator(false, true));
+  CHECK(!mt::ShouldResyncSceneGenerator(true, false));
+  CHECK(mt::ShouldResyncSceneGenerator(true, true));
+
+  // Retail-only match: zero resync frames, emits once on netmatch state 0
+  {
+    mt::SceneGenTracker tr;
+    CHECK(!tr.FinishIfEnded(0, 0).has_value());
+    CHECK(!tr.FinishAndReset().has_value());
+    CHECK(!tr.OnFightStep(101, false, false, false).has_value());
+    CHECK(!tr.OnFightStep(101, false, false, false).has_value());
+    CHECK(!tr.FinishIfEnded(3, 101).has_value());
+    const auto done = tr.FinishIfEnded(0, 101);
+    CHECK(done.has_value());
+    if (done) {
+      CHECK(!done->custom_sync);
+      CHECK(done->gen_sync_frames == 0);
+      CHECK(done->gen_sync_locked == 0);
+      CHECK(mt::SceneGenSyncLine(*done) == "scene-gen sync: custom_sync=0 gen_sync_frames=0 gen_sync_locked=0");
+    }
+    CHECK(!tr.FinishIfEnded(0, 0).has_value());
+  }
+
+  // Mixed match: counts resynced and locked frames, emits on match_id change
+  {
+    mt::SceneGenTracker tr;
+    CHECK(!tr.OnFightStep(202, true, true, false).has_value());
+    CHECK(!tr.OnFightStep(202, true, false, true).has_value());
+    CHECK(!tr.OnFightStep(202, true, true, false).has_value());
+    CHECK(!tr.FinishIfEnded(3, 202).has_value());
+    const auto done = tr.FinishIfEnded(3, 203);
+    CHECK(done.has_value());
+    if (done) {
+      CHECK(done->custom_sync);
+      CHECK(done->gen_sync_frames == 2);
+      CHECK(done->gen_sync_locked == 1);
+      CHECK(mt::SceneGenSyncLine(*done) == "scene-gen sync: custom_sync=1 gen_sync_frames=2 gen_sync_locked=1");
+    }
+    CHECK(!tr.FinishAndReset().has_value());
+  }
+
+  // Direct match_id switch inside OnFightStep flushes old match and starts fresh
+  {
+    mt::SceneGenTracker tr;
+    CHECK(!tr.OnFightStep(301, true, true, false).has_value());
+    CHECK(!tr.OnFightStep(301, true, true, false).has_value());
+    const auto prev = tr.OnFightStep(302, false, false, false);
+    CHECK(prev.has_value());
+    if (prev) {
+      CHECK(prev->custom_sync);
+      CHECK(prev->gen_sync_frames == 2);
+      CHECK(prev->gen_sync_locked == 0);
+    }
+    const auto next = tr.FinishAndReset();
+    CHECK(next.has_value());
+    if (next) {
+      CHECK(!next->custom_sync);
+      CHECK(next->gen_sync_frames == 0);
+      CHECK(next->gen_sync_locked == 0);
+    }
+    CHECK(!tr.FinishAndReset().has_value());
+  }
+}
+
 int main() {
   TestMatchBox();  // first: PublishedBox's "none before any publish" needs no publish before it (match-box Task 1)
   AcceptsCounts1To4();
@@ -3346,6 +3414,8 @@ int main() {
   EndResendFlickerAndOtherStates();
   EndResendReset();
   EndLineTexts();
+  // Custom costumes Task 7
+  TestSceneGenResync();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

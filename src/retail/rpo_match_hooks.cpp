@@ -60,8 +60,10 @@
 
 #include "../doa4_sdk.h"
 
+#include "../net/np_digest.h"
 #include "rp_hash.h"
 #include "rpo_carrier.h"
+#include "rpo_costume_gate.h"
 #include "rpo_live.h"
 #include "rpo_match.h"
 #include "rpo_match_hooks.h"
@@ -111,6 +113,10 @@ std::atomic<uint32_t> g_capped{0};
 std::atomic<uint32_t> g_gave_up{0};
 std::mutex g_latch_mu;  // guards g_latch only
 mt::ScopeLatch g_latch;
+
+// Custom costumes Task 7: per-match scene-generator resync tracker (guarded by g_scene_gen_mu; never held across logs).
+std::mutex g_scene_gen_mu;
+mt::SceneGenTracker g_scene_gen;
 
 // Send-before-wait state used inside sub_8242F6E0 (guarded by g_step_mu for pure state reads/writes only, never held
 // across WaitForOthers or guest calls).
@@ -448,6 +454,29 @@ REX_HOOK_RAW(sub_8242F6E0) {
 
 namespace doa4::rpo::match {
 
+void OnFightMainMtReseeded(uint8_t* base) {
+  const bool in_room = doa4::rpo::gate::InRoom();
+  if (!in_room) return;
+  const bool custom_sync = doa4::rpo::gate::MatchCustomSync();
+  const uint64_t match_id = MwLoad64(base, kMwNetmatch + kNmMatchId);
+  bool resynced = false;
+  bool locked = false;
+  if (ShouldResyncSceneGenerator(in_room, custom_sync)) {
+    const uint32_t netmatch_frame = MwLoad32(base, kMwNetmatch + kNmTick);
+    if (doa4::np::ResyncSceneGenerator(base + doa4::np::kMainMt, netmatch_frame, base + doa4::np::kSceneMt)) {
+      resynced = true;
+    } else {
+      locked = true;
+    }
+  }
+  std::optional<SceneGenSummary> finished;
+  {
+    std::lock_guard<std::mutex> lk(g_scene_gen_mu);
+    finished = g_scene_gen.OnFightStep(match_id, custom_sync, resynced, locked);
+  }
+  if (finished) MwLog(SceneGenSyncLine(*finished));
+}
+
 void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figures; this file's own clock is used*/) {
   // (1) K for the carrier, in or out of a room (a change reaches the carrier on the next send)
   live::SetMatchRepeats(ClampMatchRepeats(int(REXCVAR_GET(rpo_match_repeats))));
@@ -473,6 +502,12 @@ void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figure
       g_step_giveup.Reset();
       g_pre_send.Reset();
     }
+    std::optional<SceneGenSummary> finished_scene_gen;
+    {
+      std::lock_guard<std::mutex> lk(g_scene_gen_mu);
+      finished_scene_gen = g_scene_gen.FinishAndReset();
+    }
+    if (finished_scene_gen) MwLog(SceneGenSyncLine(*finished_scene_gen));
     g_scope.store(0, std::memory_order_relaxed);
     g_cap_ms.store(0, std::memory_order_relaxed);
     MwDropStepCounts();
@@ -490,6 +525,14 @@ void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figure
   // (3) the view, the local id
   const int64_t now = MwNowUs();
   const NetmatchView v = ReadNetmatch(base + kMwNetmatch);
+  {
+    std::optional<SceneGenSummary> finished_scene_gen;
+    {
+      std::lock_guard<std::mutex> lk(g_scene_gen_mu);
+      finished_scene_gen = g_scene_gen.FinishIfEnded(v.state, v.match_id);
+    }
+    if (finished_scene_gen) MwLog(SceneGenSyncLine(*finished_scene_gen));
+  }
   const uint64_t local_id = MwLocalId(base);
   PublishBox(BoxMatchOf(v, local_id));  // match-box Task 1: none unless this copy fights this match
   if (!f.window_started) {

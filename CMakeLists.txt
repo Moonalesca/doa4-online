@@ -59,6 +59,7 @@ set(DEADORALIVE4_HOST_SOURCES
     src/doa4_file_readers.cpp
     src/doa4_select_drawer.cpp
     src/doa4_select_window.cpp
+    src/doa4_quick_picker.cpp
     src/doa4_threshold_readers.cpp
     src/doa4_colour_costumes.cpp
     src/doa4_colour_make.cpp
@@ -173,11 +174,14 @@ set(DEADORALIVE4_HOST_SOURCES
     src/retail/rpo_identity.cpp
     src/retail/rpo_client.cpp
     src/retail/rpo_live.cpp
+    src/retail/rpo_catalog.cpp
     src/retail/rpo_costume_gate.cpp
     src/retail/rpo_delay.cpp
     src/retail/rpo_delay_hooks.cpp
     src/retail/rpo_match.cpp
     src/retail/rpo_match_hooks.cpp
+    src/retail/rpo_ready.cpp
+    src/retail/rpo_ready_hooks.cpp
     src/retail/rpo_net.cpp
     src/retail/rpo_carrier.cpp
     src/retail/rpo_ping.cpp
@@ -213,7 +217,7 @@ target_link_libraries(dead_or_alive_4 PRIVATE dead_or_alive_4_common)
 set(DOA4_RELEASE_TAG "dev" CACHE STRING "Release tag: alpha-v<major>.<minor>.<patch> in CI")
 set(DOA4_RELEASE_REPO "dwreckgg/doa4-online" CACHE STRING "GitHub repository of the releases")
 set(DOA4_RELEASE_CHANNEL "alpha" CACHE STRING "Release channel (the tag prefix)")
-set(DOA4_NETPLAY_VERSION "0.3.10" CACHE STRING "major.minor.patch of the next release, set by hand")
+set(DOA4_NETPLAY_VERSION "0.4.0" CACHE STRING "major.minor.patch of the next release, set by hand")
 foreach(_doa4_t dead_or_alive_4 dead_or_alive_4_common)
     target_compile_definitions(${_doa4_t} PRIVATE DOA4_RELEASE_TAG="${DOA4_RELEASE_TAG}"
         DOA4_RELEASE_REPO="${DOA4_RELEASE_REPO}" DOA4_RELEASE_CHANNEL="${DOA4_RELEASE_CHANNEL}")
