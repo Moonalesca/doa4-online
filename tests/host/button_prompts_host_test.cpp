@@ -423,11 +423,7 @@ void TestCmdlst() {
     const Rgba white_dot = ReadIndexed(f, orig.at[26], orig.at[27], 64, 50, 5);
     CHECK(black_dot == kBlack);
     CHECK(white_dot == kWhite);
-    if (style == Style::kSwitch) {
-      CHECK(std::abs(Hue(green_dot) - 48) < 6);   // A's place: the Switch B, yellow
-      CHECK(Hue(red_dot) < 6 || Hue(red_dot) > 354);  // B's place: A, red
-      CHECK(std::abs(Hue(blue_dot) - 128) < 6);   // X's place: Y, green
-    } else if (style == Style::kPlayStationWhite) {
+    if (style != Style::kPlayStation) {
       for (const Rgba& d : {green_dot, red_dot, blue_dot}) CHECK(d.r == d.g && d.g == d.b && d.r > 150);  // white-grey
     } else {
       CHECK(std::abs(Hue(green_dot) - Hue(kKenney[0])) < 6);
