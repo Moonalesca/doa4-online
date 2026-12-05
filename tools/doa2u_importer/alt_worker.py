@@ -235,7 +235,7 @@ def parse(argv):
 
 
 def step_command(python, me, base, mode, config):
-    command = [python, "-B", me, STEP_FLAG, BASE_FLAG, base, "--step", STEP]
+    command = [python, "-X", "utf8", "-E", "-s", "-B", me, STEP_FLAG, BASE_FLAG, base, "--step", STEP]
     if mode:
         command.append(mode)
     return [*command, "--config", config]
@@ -249,6 +249,8 @@ def _editor_main(rest):
 def top_mode(pivot, base, rest):
     pivot._bootstrap()
     cli = importlib.import_module("tools.doa2u_resources.cli")
+    if hasattr(pivot, "isolate_cli"):
+        pivot.isolate_cli(cli)
     original, me = cli.script, os.path.abspath(__file__)
 
     def script(name, config, log, mode=None):

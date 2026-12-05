@@ -82,9 +82,12 @@
 #include "generated/default/dead_or_alive_4_init.h"
 
 #include "../retail/rp_hash.h"
+#include "../retail/rpo_costume_gate.h"
+#include "../retail/rpo_match_hooks.h"
 #include "np_core.h"
 #include "np_det_internal.h"
 #include "np_det_lanes.h"
+#include "np_digest.h"
 #include "np_session.h"
 
 #if defined(_WIN32)
@@ -361,12 +364,13 @@ using namespace doa4::np::det;
 
 // sub_82334C60(state r3, seed r4): seeds one Mersenne Twister.
 REX_HOOK_RAW(sub_82334C60) {
+  const uint32_t state = ctx.r3.u32;
+  const uint32_t lr = uint32_t(ctx.lr);
   // The retail proof's fight hash (rp_hash.h), first, whether or not the seed fix is on: it hashes before the original
   // function runs and logs the game's own seed. Unarmed (every mode but DOA4_RP=on without DOA4_RP_HASH_SESSION) or any
   // return address but the fight scene's: one comparison and out.
-  doa4::rp::hash::OnReseed(ctx.r3.u32, ctx.r4.u32, uint32_t(ctx.lr), base);
+  doa4::rp::hash::OnReseed(state, ctx.r4.u32, lr, base, doa4::rpo::gate::MatchCustomSync());
   if (doa4::np::Active() && On(kSeed)) {
-    const uint32_t state = ctx.r3.u32;
     const uint32_t old_seed = ctx.r4.u32;
     // From the session seed, this MT's address and how many times it was seeded before (np_core.h
     // MtSeed): the first seeding of each MT is the proof's value, a later one draws anew.
@@ -376,10 +380,13 @@ REX_HOOK_RAW(sub_82334C60) {
     static std::atomic<int> n{0};
     if (n.fetch_add(1) < 64) {
       doa4::np::LogLine(fmt::format("seed: MT {:08X} seed {:08X} -> {:08X} (frame {}, lr {:08X})", state,
-                                    old_seed, seed, Frame(), uint32_t(ctx.lr)));
+                                    old_seed, seed, Frame(), lr));
     }
   }
   __imp__sub_82334C60(ctx, base);
+  if (state == doa4::np::kMainMt && lr == doa4::rp::hash::kFightSite) {
+    doa4::rpo::match::OnFightMainMtReseeded(base);
+  }
 }
 
 // GetTickCount: r3 = ms. On the main thread a second read from one call site in

@@ -34,7 +34,7 @@ import (
 	"d4ro/internal/wire"
 )
 
-// Version is the program's version ("d4ro-server m1-<n> proto 1").
+// Version is the program's version ("d4ro-server m1-<n> proto 2").
 const Version = "m1-2"
 
 // CounterEvery is how often the counter line is written.

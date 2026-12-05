@@ -117,6 +117,35 @@ REX_HOOK_RAW(sub_823BB470) {
                   doa4::intro_skip::Frames());
     }
   }
+  // DOA ONLINE spectator camera icon (sprite 0x000201D9, submitted solely by sub_823CC4A0 after verifying
+  // online mode, spectator role, and no overlay/menu hiding the match HUD). Pressing Back alone (DOA4 bit
+  // 0x200 without Start 0x100) toggles its visibility; purely a local 2D draw skip on spectators.
+  constexpr uint32_t kSpectatorCameraSprite = 0x000201D9u;
+  if (sprite == kSpectatorCameraSprite) {
+    static std::atomic<bool> s_hide_spectator_icon{false};
+    static std::atomic<uint64_t> s_last_spectator_frame{UINT64_MAX};
+    const uint64_t frame = doa4::intro_skip::Frames();
+    if (s_last_spectator_frame.exchange(frame, std::memory_order_relaxed) != frame) {
+      constexpr uint32_t kPadArrayBase = 0x831011E0u;
+      constexpr uint32_t kPadStride = 44u;
+      constexpr uint32_t kPadStartBit = 0x100u;
+      constexpr uint32_t kPadBackBit = 0x200u;
+      for (uint32_t slot = 0; slot < 6; ++slot) {
+        const uint32_t pad = kPadArrayBase + slot * kPadStride;
+        const uint32_t held = LoadU32(base, pad);
+        const uint32_t edge = LoadU32(base, pad + 8u);
+        if ((edge & kPadBackBit) != 0 && (held & kPadStartBit) == 0) {
+          const bool hidden = !s_hide_spectator_icon.load(std::memory_order_relaxed);
+          s_hide_spectator_icon.store(hidden, std::memory_order_relaxed);
+          break;
+        }
+      }
+    }
+    if (s_hide_spectator_icon.load(std::memory_order_relaxed)) {
+      ctx.r3.u64 = 0;
+      return;
+    }
+  }
   if (!g_title_word.load(std::memory_order_acquire) || sprite != doa4::title_word::kLogoSprite) {
     __imp__sub_823BB470(ctx, base);
     return;

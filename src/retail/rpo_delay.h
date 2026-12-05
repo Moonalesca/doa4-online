@@ -79,7 +79,7 @@ inline constexpr uint32_t kMaxWords = 3;
 
 // The lowest low half a marker can carry: F1 builds before Task 5c marked 1-8, and every F1 build of that time shared the
 // build id "m1-dev", so a room host on such a build could still send kMarkTag | 1 (ruling R5c-5). Historical since match
-// wait (MW plan Task 6): the default and test builds' id is now "m1-dev2" (rpo_config.h kBuildId), a release build
+// wait (MW plan Task 6): the default and test builds' id is now "m1-dev3" (rpo_config.h kBuildId), a release build
 // (DOA4_RPO_RELEASE) carries kBuildId = DOA4_NETPLAY_VERSION; the value 1 is still read as before.
 inline constexpr int kMarkLowest = 1;
 

@@ -226,7 +226,7 @@ def block(lines, open_index):
     raise LookupError("unclosed block")
 
 
-LOBBY_IF = "if (doa4::colour_costumes::LobbyCostumeRoute(kind_, session, np_mode_, kDoa2uTestNp)) {"
+LOBBY_IF = "if (doa4::colour_costumes::LobbyCostumeRoute(kind_, session, np_mode_, kDoa2uTestNp, doa4::rp::Get().mode == doa4::rp::Mode::kOnline)) {"
 RUNTIME = os.path.join(SRC, "doa2u_runtime.cpp")
 RUNTIME_H = os.path.join(SRC, "doa2u_runtime.h")
 INSTALL_ID = re.compile(r"\bInstallPackages\s*\(")  # by identifier: InstallPackages(, doa2u::.., d2::.. alike

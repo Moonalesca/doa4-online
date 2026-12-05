@@ -21,6 +21,7 @@ const (
 	TypeRoomStart     uint8 = 18
 	TypeRoomEnd       uint8 = 19
 	TypeRoomHeartbeat uint8 = 20
+	TypeCatalogSet    uint8 = 21
 	TypeStatsWrite    uint8 = 30
 	TypeStatsRead     uint8 = 31
 	TypeStats         uint8 = 32
@@ -32,20 +33,22 @@ const (
 	TypeMembers       uint8 = 50
 	TypeRoomGone      uint8 = 51
 	TypeReplaced      uint8 = 52
+	TypeMemberCatalog uint8 = 53
 )
 
 // Bounds from WIRE.md W1.
 const (
-	MaxBuildId     = 32   // str32 build_id
-	MaxRefuseText  = 120  // str120 text
-	MaxName        = 15   // str15 name
-	MaxRecord      = 8192 // blob16(8192) record
-	MaxQos         = 4096 // blob16(4096) qos
-	MaxProps       = 64   // n_props
-	MaxBoardRows   = 10   // rows
-	MaxMembers     = 16   // MEMBERS count
-	MaxSearchRooms = 25   // ROOM_SEARCH max
-	maxU8Count     = 255  // a u8 count WIRE.md bounds by its width only
+	MaxBuildId     = 32    // str32 build_id
+	MaxRefuseText  = 120   // str120 text
+	MaxName        = 15    // str15 name
+	MaxRecord      = 8192  // blob16(8192) record
+	MaxQos         = 4096  // blob16(4096) qos
+	MaxCatalog     = 32768 // blob16(32768) catalog
+	MaxProps       = 64    // n_props
+	MaxBoardRows   = 10    // rows
+	MaxMembers     = 16    // MEMBERS count
+	MaxSearchRooms = 25    // ROOM_SEARCH max
+	maxU8Count     = 255   // a u8 count WIRE.md bounds by its width only
 )
 
 // decodeWith runs f over b and refuses the whole message on any failure.
@@ -594,6 +597,24 @@ func UnmarshalRoomHeartbeat(b []byte) (RoomHeartbeat, error) {
 	})
 }
 
+// CatalogSet is CATALOG_SET (type 21): blob16(32768) catalog.
+type CatalogSet struct {
+	Catalog []byte `wire:"catalog"`
+}
+
+func (m CatalogSet) encode(w *wr) {
+	w.blob16("catalog", m.Catalog, MaxCatalog)
+}
+
+func (m CatalogSet) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalCatalogSet(b []byte) (CatalogSet, error) {
+	return decodeWith(b, func(r *rd) (m CatalogSet) {
+		m.Catalog = r.blob16("catalog", MaxCatalog)
+		return
+	})
+}
+
 // StatsWrite is STATS_WRITE (type 30).
 type StatsWrite struct {
 	WriteId [16]byte `wire:"write_id"`
@@ -803,4 +824,28 @@ func (m Replaced) encode(w *wr)    {}
 func (m Replaced) Marshal() []byte { return encodeStrict(m) }
 func UnmarshalReplaced(b []byte) (Replaced, error) {
 	return decodeWith(b, func(r *rd) (m Replaced) { return })
+}
+
+// MemberCatalog is MEMBER_CATALOG (type 53): sid[8] | u32 number | blob16(32768) catalog.
+type MemberCatalog struct {
+	Sid     [8]byte `wire:"sid"`
+	Number  uint32  `wire:"number"`
+	Catalog []byte  `wire:"catalog"`
+}
+
+func (m MemberCatalog) encode(w *wr) {
+	w.raw(m.Sid[:])
+	w.u32(m.Number)
+	w.blob16("catalog", m.Catalog, MaxCatalog)
+}
+
+func (m MemberCatalog) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalMemberCatalog(b []byte) (MemberCatalog, error) {
+	return decodeWith(b, func(r *rd) (m MemberCatalog) {
+		r.fixed(m.Sid[:])
+		m.Number = r.u32()
+		m.Catalog = r.blob16("catalog", MaxCatalog)
+		return
+	})
 }

@@ -275,6 +275,7 @@ std::string F(const RoomEnd& m) { return O().f("sid", J(m.sid)).done(); }
 std::string F(const RoomHeartbeat& m) {
   return O().f("sid", J(m.sid)).f("filled", J(m.filled)).f("qos", J(m.qos)).done();
 }
+std::string F(const CatalogSet& m) { return O().f("catalog", J(m.catalog)).done(); }
 std::string F(const StatsWrite& m) {
   return O().f("write_id", J(m.write_id)).f("xuid", J(m.xuid)).f("views", Views(m.views)).done();
 }
@@ -306,6 +307,9 @@ std::string F(const Members& m) {
 }
 std::string F(const RoomGone& m) { return O().f("sid", J(m.sid)).f("reason", J(m.reason)).done(); }
 std::string F(const Replaced&) { return "{}"; }
+std::string F(const MemberCatalog& m) {
+  return O().f("sid", J(m.sid)).f("number", J(m.number)).f("catalog", J(m.catalog)).done();
+}
 std::string F(const Hello0& m) { return O().f("number", J(m.number)).done(); }
 std::string F(const Cookie& m) { return O().f("cookie", J(m.cookie)).done(); }
 std::string F(const Hello1& m) {
@@ -370,6 +374,7 @@ std::vector<Codec> Codecs() {
       Make<RoomStart>(true, kTypeRoomStart, DecodeRoomStart),
       Make<RoomEnd>(true, kTypeRoomEnd, DecodeRoomEnd),
       Make<RoomHeartbeat>(true, kTypeRoomHeartbeat, DecodeRoomHeartbeat),
+      Make<CatalogSet>(true, kTypeCatalogSet, DecodeCatalogSet),
       Make<StatsWrite>(true, kTypeStatsWrite, DecodeStatsWrite),
       Make<StatsRead>(true, kTypeStatsRead, DecodeStatsRead),
       Make<Stats>(true, kTypeStats, DecodeStats),
@@ -381,6 +386,7 @@ std::vector<Codec> Codecs() {
       Make<Members>(true, kTypeMembers, DecodeMembers),
       Make<RoomGone>(true, kTypeRoomGone, DecodeRoomGone),
       Make<Replaced>(true, kTypeReplaced, DecodeReplaced),
+      Make<MemberCatalog>(true, kTypeMemberCatalog, DecodeMemberCatalog),
       Make<Hello0>(false, kKindHello0, DecodeHello0),
       Make<Cookie>(false, kKindCookie, DecodeCookie),
       Make<Hello1>(false, kKindHello1, DecodeHello1),
@@ -463,10 +469,14 @@ void VectorRows() {
       if (c->run(Span(bytes.data(), n), nullptr, nullptr)) all_short_refused = false;
     CHECK_MSG(all_short_refused, v.name);
   }
-  CHECK(rows == 38);  // 39 entries in the file, the handshake entry is a frame row
+  CHECK(rows == 40);  // 41 entries in the file, the handshake entry is a frame row
   // every WIRE.md row has at least one vector
   for (const Codec& c : codecs) CHECK((c.tcp ? seen_tcp : seen_udp)[c.type] >= 1);
-  CHECK(codecs.size() == 36);  // 28 W1 types + 8 W2 kinds
+  CHECK(codecs.size() == 38);  // 30 W1 types + 8 W2 kinds
+  CHECK(kProto == 2);
+  CHECK(kMaxCatalog == 32768);
+  CHECK(kTypeCatalogSet == 21);
+  CHECK(kTypeMemberCatalog == 53);
 }
 
 void FrameRows() {
@@ -683,6 +693,37 @@ void DecodeBounds() {
   CHECK(RoundTrips(DecodeRoomHeartbeat, W().fill(8, 1).u8(2).blob(4096, 3).b));
   CHECK(!DecodeRoomHeartbeat(W().fill(8, 1).u8(2).blob(4097, 3).b));
 
+  // CATALOG_SET: 0 bytes, non-empty, exact kMaxCatalog (32768), kMaxCatalog + 1 (32769) refused,
+  // truncated length/body, trailing byte.
+  CHECK(RoundTrips(DecodeCatalogSet, W().blob(0, 0).b));
+  CHECK(RoundTrips(DecodeCatalogSet, W().blob(5, 0x42).b));
+  CHECK(RoundTrips(DecodeCatalogSet, W().blob(kMaxCatalog, 0x5A).b));
+  CHECK(!DecodeCatalogSet(W().blob(kMaxCatalog + 1, 0x5A).b));
+  CHECK(!DecodeCatalogSet({}));
+  CHECK(!DecodeCatalogSet(W().u8(0).b));
+  CHECK(!DecodeCatalogSet(W().u16(4).fill(3, 0x11).b));
+  CHECK(!DecodeCatalogSet(W().blob(2, 0x22).u8(0).b));
+
+  // MEMBER_CATALOG: 0 bytes, non-empty, exact kMaxCatalog (32768), kMaxCatalog + 1 (32769) refused,
+  // truncated sid/number/length/body, trailing byte.
+  CHECK(RoundTrips(DecodeMemberCatalog, W().fill(8, 1).u32(77).blob(0, 0).b));
+  CHECK(RoundTrips(DecodeMemberCatalog, W().fill(8, 2).u32(88).blob(6, 0x33).b));
+  {
+    const Bytes max_mc = W().fill(8, 3).u32(99).blob(kMaxCatalog, 0x6B).b;
+    CHECK(max_mc.size() == 8 + 4 + 2 + kMaxCatalog && max_mc.size() <= kMaxFrameBody);
+    CHECK(RoundTrips(DecodeMemberCatalog, max_mc));
+  }
+  CHECK(!DecodeMemberCatalog(W().fill(8, 3).u32(99).blob(kMaxCatalog + 1, 0x6B).b));
+  {
+    const Bytes good = W().fill(8, 4).u32(0x11223344).blob(4, 0xAB).b;
+    for (size_t n = 0; n < good.size(); ++n) {
+      CHECK(!DecodeMemberCatalog(Span(good.data(), n)));
+    }
+    Bytes trailing = good;
+    trailing.push_back(0);
+    CHECK(!DecodeMemberCatalog(trailing));
+  }
+
   // MEMBERS count 1..16, names 15 / 16, verdict 7 decodes and is "sets differ"
   const auto members = [&](size_t count, uint8_t verdict, size_t name) {
     W w;
@@ -862,6 +903,34 @@ void EncodeBounds() {
     CHECK(EncodesAndBack(h, DecodeRoomHeartbeat));
     h.qos.assign(4097, 1);
     CHECK(Encode(h).empty());
+  }
+  {
+    CatalogSet cs;
+    CHECK(Encode(cs) == W().u16(0).b);
+    CHECK(EncodesAndBack(cs, DecodeCatalogSet));
+    cs.catalog = {0x01, 0x02, 0x03};
+    std::optional<CatalogSet> dec_cs = DecodeCatalogSet(Encode(cs));
+    CHECK(dec_cs.has_value() && *dec_cs == cs);
+    cs.catalog.assign(kMaxCatalog, 0x7E);
+    CHECK(EncodesAndBack(cs, DecodeCatalogSet));
+    cs.catalog.assign(kMaxCatalog + 1, 0x7E);
+    CHECK(Encode(cs).empty());
+  }
+  {
+    MemberCatalog mc;
+    mc.sid = {1, 2, 3, 4, 5, 6, 7, 8};
+    mc.number = 0x01020304;
+    CHECK(Encode(mc).size() == 8 + 4 + 2);
+    CHECK(EncodesAndBack(mc, DecodeMemberCatalog));
+    mc.catalog = {0xAA, 0xBB, 0xCC};
+    std::optional<MemberCatalog> dec_mc = DecodeMemberCatalog(Encode(mc));
+    CHECK(dec_mc.has_value() && *dec_mc == mc);
+    mc.catalog.assign(kMaxCatalog, 0x55);
+    Bytes enc_max = Encode(mc);
+    CHECK(enc_max.size() == 8 + 4 + 2 + kMaxCatalog && enc_max.size() <= kMaxFrameBody);
+    CHECK(EncodesAndBack(mc, DecodeMemberCatalog));
+    mc.catalog.assign(kMaxCatalog + 1, 0x55);
+    CHECK(Encode(mc).empty());
   }
   {
     StatsWrite s;

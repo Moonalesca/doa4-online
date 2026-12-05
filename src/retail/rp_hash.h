@@ -91,6 +91,7 @@ inline constexpr uint32_t kMatchWinnerCandidate = 0x830ACF84 + 52;  // u8, a can
 // u16: the round's frame counter (lis r10,-31989; lhz r11,-12252(r10), recomp.8.cpp:56824-56826: 0x830B0000 - 0x2FDC)
 inline constexpr uint32_t kRoundTimer = 0x830AD024;
 inline constexpr uint32_t kRoundsToWin = 0x82FCC8E3;  // u8
+inline constexpr uint32_t kModelOffset = 2;           // u8 local model index in a side record (differs across peers under custom_sync)
 inline constexpr uint32_t kLifeOffset = 0x24;         // u16 in a side record
 inline constexpr uint32_t kWonOffset = 3;             // u8 in a side record
 
@@ -143,7 +144,7 @@ class Writer {
   // between record, the generator and the retail mode match with diagnostics on. `session_frame` (the count
   // live_calls.log prints as f=) and `thread` (the calling thread's number) are printed on seed lines only.
   void OnReseed(uint32_t state, uint32_t seed, uint32_t return_address, Memory& memory, uint32_t session_frame = 0,
-                uint32_t thread = 0);
+                uint32_t thread = 0, bool mask_model = false);
   // The frame hook's step: the end and match-end lines, and with diagnostics the between record's fr line.
   void OnFrame(Memory& memory, uint32_t session_frame = 0);
   // Our session's frame hook, at the session's own digest point: the equality control's h line.
@@ -243,7 +244,7 @@ void Start(const Switch& s, std::string np_dir, std::function<void(std::string_v
 // The hook of sub_82334C60 calls this first. Unarmed (every mode but the retail one) or any other return address: one
 // comparison and out, no read; with the between record on (retail and DOA4_RP_DIAG=1) every return address reaches the
 // Writer, and a site other than the fight's also reads the session frame and the calling thread's number.
-void OnReseed(uint32_t state, uint32_t seed, uint32_t return_address, uint8_t* base);
+void OnReseed(uint32_t state, uint32_t seed, uint32_t return_address, uint8_t* base, bool mask_model = false);
 // rp::OnFrame calls this every frame hook; no Writer: out at once, no read. The frames callback is asked only with the
 // between record on.
 void OnFrame(uint8_t* base);

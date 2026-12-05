@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <vector>
 
 #include "rp_session.h"
@@ -45,6 +46,37 @@ struct Route {
   uint64_t sid = 0;
 };
 
+inline constexpr uint32_t kMaxLeaveXuids = 16;
+enum class LeaveWho { kRemote, kSelf, kUnknown };
+// Classifies a session leave (XGI 0x000B0013) by its XUID list against this copy's XUID:
+//   nullopt, empty list, or self_xuid == 0 -> kUnknown (fall back to the old path)
+//   any entry equal to self_xuid (all 64 bits) -> kSelf
+//   otherwise -> kRemote
+LeaveWho ClassifyLeave(const std::optional<std::vector<uint64_t>>& xuids, uint64_t self_xuid);
+const char* LeaveWhoName(LeaveWho w);
+
+// Reads the big-endian 64-bit XUID list from an XGI 0x000B0013 buffer (+4 count, +8 guest array pointer) using
+// `read32(uint32_t) -> std::optional<uint32_t>`. Returns std::nullopt when buffer/array is 0, count is 0 or above
+// kMaxLeaveXuids, address arithmetic would wrap 32 bits, or any read fails.
+template <typename Read32Fn>
+std::optional<std::vector<uint64_t>> ReadLeaveXuids(uint32_t buffer, Read32Fn&& read32) {
+  if (buffer == 0 || buffer > 0xFFFFFFFFu - 8u) return std::nullopt;
+  const std::optional<uint32_t> count = read32(buffer + 4u);
+  const std::optional<uint32_t> array = read32(buffer + 8u);
+  if (!count || !array || *count == 0 || *count > kMaxLeaveXuids || *array == 0) return std::nullopt;
+  if (uint64_t(*array) + uint64_t(*count) * 8ull > 0x100000000ull) return std::nullopt;
+  std::vector<uint64_t> out;
+  out.reserve(*count);
+  for (uint32_t i = 0; i < *count; ++i) {
+    const uint32_t addr = *array + i * 8u;
+    const std::optional<uint32_t> hi = read32(addr);
+    const std::optional<uint32_t> lo = read32(addr + 4u);
+    if (!hi || !lo) return std::nullopt;
+    out.push_back((uint64_t(*hi) << 32) | uint64_t(*lo));
+  }
+  return out;
+}
+
 class Table {  // not thread-safe: the caller holds its own lock
  public:
   // `ticket`: the rpo::live ticket of the create that made the entry (never 0 for a room). Object 0 (a create whose
@@ -59,7 +91,8 @@ class Table {  // not thread-safe: the caller holds its own lock
   std::vector<uint64_t> LeaveJoinedBefore(uint32_t object);
   // Where a report for `object` goes:
   //   ROOM, not left -> {kPost, sid}; and a kLeave on a JOINED room marks it left (a host's leave never does: R105, the
-  //                     game's leave on a host is its report of a member leaving, and the host goes on hosting)
+  //                     game's leave on a host is its report of a member leaving, and the host goes on hosting; a leave
+  //                     that names only other players never reaches Report (ClassifyLeave))
   //   ROOM, left     -> {kLeft, sid}
   //   LOCAL          -> {kLocal, 0}
   //   no entry, or object 0 -> kUnknown

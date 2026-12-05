@@ -32,6 +32,7 @@ TARGET, VALUE = "verts[:, :3]", "delta"
 STEP_MODE = "--step-mode"
 MARK = "pivot: shift removed in doa2u_body_writer (pid %d)"
 REFUSED_EXIT = 3
+PYTHON_FLAGS = ("-X", "utf8", "-E", "-s", "-B")
 
 
 class PivotRefused(Exception):
@@ -86,15 +87,32 @@ def _bootstrap():
     return internal, engine
 
 
+def isolate_cli(cli):
+    """Wrap cli.execute so every grandchild Python step spawned by engine.zip's cli.script runs with PYTHON_FLAGS
+    (-X utf8 -E -s -B), preventing Windows Registry PythonPath / PYTHON* leakage into step subprocesses (issue #30)."""
+    original = cli.execute
+    exe = os.path.normcase(os.path.abspath(sys.executable))
+
+    def execute(command, log):
+        cmd = list(command)
+        if cmd and os.path.normcase(os.path.abspath(str(cmd[0]))) == exe and "-E" not in cmd[1:6]:
+            rest = cmd[2:] if len(cmd) >= 2 and str(cmd[1]) == "-B" else cmd[1:]
+            cmd = [cmd[0], *PYTHON_FLAGS, *rest]
+        return original(cmd, log)
+
+    cli.execute = execute
+
+
 def top_mode():
     _bootstrap()
     cli = importlib.import_module("tools.doa2u_resources.cli")
+    isolate_cli(cli)
     original, me = cli.script, os.path.abspath(__file__)
 
     def script(name, config, log, mode=None):
         if Path(name).stem != STEP:
             return original(name, config, log, mode)
-        command = [sys.executable, "-B", me, STEP_MODE, "--step", STEP]
+        command = [sys.executable, *PYTHON_FLAGS, me, STEP_MODE, "--step", STEP]
         if mode:
             command.append(mode)
         return cli.execute([*command, "--config", config], log)

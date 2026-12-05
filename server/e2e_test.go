@@ -518,3 +518,94 @@ func TestE2ERelayAllowanceDrop(t *testing.T) {
 	checkLog(t, log.String(), r, []string{"RYUHAYABUSA", "KOKORO"},
 		[]string{"signins=2", "udp_relay_allowance=1 ", "udp_relayed=0 ", "relay_bytes_today=0 "})
 }
+
+// End-to-end over real TCP: CATALOG_SET uploads opaque catalogs, MEMBER_CATALOG
+// arrives strictly ahead of MEMBERS on room join, and live CATALOG_SET updates
+// push MEMBER_CATALOG to peers in the same room.
+func TestE2ECatalogSetAndMemberCatalogBeforeMembers(t *testing.T) {
+	w := newWorld(t)
+	log := &syncBuf{}
+	r, _ := w.start(log)
+	defer r.Close()
+
+	keyA := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0xC1}, 32))
+	keyB := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0xD2}, 32))
+	a := signIn(t, r.TcpAddr, w.srvPub, keyA, "KASUMI", nil)
+	b := signIn(t, r.TcpAddr, w.srvPub, keyB, "AYANE", nil)
+
+	catA := []byte{1, 1, 0, 1, 1, 5, 12, 1, 1, 0xAA, 0xBB, 0xCC}
+	catB := []byte{1, 1, 2, 1, 1, 6, 14, 2, 2, 0xDD, 0xEE, 0xFF}
+	catA2 := []byte{1, 1, 0, 1, 1, 5, 13, 1, 1, 0x99, 0x88, 0x77}
+
+	seq := a.send(wire.TypeCatalogSet, wire.CatalogSet{Catalog: catA}.Marshal())
+	if st := ackStatus(t, a.next(), seq); st != 0 {
+		t.Fatalf("A CATALOG_SET status %d, want 0", st)
+	}
+	seq = b.send(wire.TypeCatalogSet, wire.CatalogSet{Catalog: catB}.Marshal())
+	if st := ackStatus(t, b.next(), seq); st != 0 {
+		t.Fatalf("B CATALOG_SET status %d, want 0", st)
+	}
+
+	sid := [8]byte{'C', 'A', 'T', 1}
+	seq = a.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: sid, PublicSlots: 1, PrivateSlots: 1, Record: []byte("r"), Qos: []byte("q")}.Marshal())
+	f := a.next()
+	if f.Type != wire.TypeMembers {
+		t.Fatalf("A create first frame type %d, want MEMBERS (%d)", f.Type, wire.TypeMembers)
+	}
+	f = a.next()
+	rc, err := wire.UnmarshalRoomCreated(f.Body)
+	if f.Type != wire.TypeRoomCreated || err != nil || rc.Req != seq || rc.Status != 0 {
+		t.Fatalf("ROOM_CREATED type %d %+v %v", f.Type, rc, err)
+	}
+
+	// B joins: B MUST receive MEMBER_CATALOG(A) strictly before MEMBERS, then ROOM_JOINED.
+	seq = b.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sid}.Marshal())
+	f = b.next()
+	if f.Type != wire.TypeMemberCatalog {
+		t.Fatalf("B join first frame type %d, want MEMBER_CATALOG (%d) before MEMBERS", f.Type, wire.TypeMemberCatalog)
+	}
+	mcB, err := wire.UnmarshalMemberCatalog(f.Body)
+	if err != nil || mcB.Sid != sid || mcB.Number != a.w.Number || !bytes.Equal(mcB.Catalog, catA) {
+		t.Fatalf("B MEMBER_CATALOG %+v %v, want A's catA", mcB, err)
+	}
+	f = b.next()
+	if f.Type != wire.TypeMembers {
+		t.Fatalf("B join second frame type %d, want MEMBERS (%d)", f.Type, wire.TypeMembers)
+	}
+	if m := mustMembers(t, f); m.Sid != sid || m.Token != rc.Token || len(m.Members) != 2 {
+		t.Fatalf("B MEMBERS %+v", m)
+	}
+	f = b.next()
+	rj, err := wire.UnmarshalRoomJoined(f.Body)
+	if f.Type != wire.TypeRoomJoined || err != nil || rj.Req != seq || rj.Status != 0 || rj.Token != rc.Token {
+		t.Fatalf("B ROOM_JOINED type %d %+v %v", f.Type, rj, err)
+	}
+
+	// A MUST receive MEMBER_CATALOG(B) strictly before MEMBERS.
+	f = a.next()
+	if f.Type != wire.TypeMemberCatalog {
+		t.Fatalf("A join push first frame type %d, want MEMBER_CATALOG (%d)", f.Type, wire.TypeMemberCatalog)
+	}
+	mcA, err := wire.UnmarshalMemberCatalog(f.Body)
+	if err != nil || mcA.Sid != sid || mcA.Number != b.w.Number || !bytes.Equal(mcA.Catalog, catB) {
+		t.Fatalf("A MEMBER_CATALOG %+v %v, want B's catB", mcA, err)
+	}
+	f = a.next()
+	if f.Type != wire.TypeMembers {
+		t.Fatalf("A join push second frame type %d, want MEMBERS (%d)", f.Type, wire.TypeMembers)
+	}
+
+	// Live mid-room CATALOG_SET from A pushes MEMBER_CATALOG(A, catA2) to B.
+	seq = a.send(wire.TypeCatalogSet, wire.CatalogSet{Catalog: catA2}.Marshal())
+	if st := ackStatus(t, a.next(), seq); st != 0 {
+		t.Fatalf("A live CATALOG_SET status %d, want 0", st)
+	}
+	f = b.next()
+	if f.Type != wire.TypeMemberCatalog {
+		t.Fatalf("B live push frame type %d, want MEMBER_CATALOG (%d)", f.Type, wire.TypeMemberCatalog)
+	}
+	mcLive, err := wire.UnmarshalMemberCatalog(f.Body)
+	if err != nil || mcLive.Sid != sid || mcLive.Number != a.w.Number || !bytes.Equal(mcLive.Catalog, catA2) {
+		t.Fatalf("B live MEMBER_CATALOG %+v %v, want A's catA2", mcLive, err)
+	}
+}

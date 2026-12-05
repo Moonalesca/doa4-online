@@ -1676,6 +1676,14 @@ static void TestLobbyCostumeRoute() {
   CHECK(LobbyCostumeRoute(ProcessKind::kMatch, false, "Record", true) == false);
   CHECK(LobbyCostumeRoute(ProcessKind::kMatch, false, "recording", true) == false);
   CHECK(LobbyCostumeRoute(ProcessKind::kMatch, false, "", true) == false);
+  // DOA ONLINE custom costumes (Task 7): DOA4_RP=online with no session under record/replay takes the lobby route
+  // even when DOA4_DOA2U_TEST_NP is off (rp_pair.py --rp online), never when session is true or np_mode is invalid.
+  CHECK(LobbyCostumeRoute(ProcessKind::kMatch, false, "record", false, true) == true);
+  CHECK(LobbyCostumeRoute(ProcessKind::kMatch, false, "replay", false, true) == true);
+  CHECK(LobbyCostumeRoute(ProcessKind::kMatch, true, "record", false, true) == false);
+  CHECK(LobbyCostumeRoute(ProcessKind::kMatch, true, "", false, true) == false);
+  CHECK(LobbyCostumeRoute(ProcessKind::kMatch, false, "Record", false, true) == false);
+  CHECK(LobbyCostumeRoute(ProcessKind::kMatch, false, "", false, true) == false);
 }
 
 static void TestShouldMake() {

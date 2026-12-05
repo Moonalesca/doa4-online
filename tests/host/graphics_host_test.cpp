@@ -2,6 +2,7 @@
 // Built and run by run_graphics_test.bat.
 
 #include "../../src/doa4_graphics.h"
+#include "../../src/doa4_unlocked_fps.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -67,10 +68,64 @@ static void TestRenderScales() {
   CHECK(std::string(kRenderScales[3]).find("5120x2880") != std::string::npos);
 }
 
+static void TestFrameRatesAndUnlockedGate() {
+  CHECK(kFrameRates.size() == 4);
+  CHECK(FrameRateIndex(60) == 0);
+  CHECK(FrameRateIndex(120) == 1);
+  CHECK(FrameRateIndex(240) == 2);
+  CHECK(FrameRateIndex(0) == 3);
+  CHECK(FrameRateIndex(99) == 0);
+  CHECK(std::string(FrameRateShortName(60)) == "60 FPS");
+  CHECK(std::string(FrameRateShortName(120)) == "120 FPS");
+  CHECK(std::string(FrameRateShortName(240)) == "240 FPS");
+  CHECK(std::string(FrameRateShortName(0)) == "Unlocked");
+
+  using namespace doa4::unlocked_fps;
+  SceneSample s;
+  s.scene_state = kSceneFight;
+  s.fight_state = kFightStateRound;
+  s.fight_phase = kFightPhaseActiveA;
+  s.pause_flag = 0;
+  s.replay_flag = 0;
+  s.retail_online = 0;
+  s.time_scale = 1.0f;
+  s.np_online = false;
+  CHECK(SceneAllowsUnlocked(s));
+  s.fight_phase = kFightPhaseActiveB;
+  CHECK(SceneAllowsUnlocked(s));
+  // Any non-fight, paused, replay, retail online, or KO slow-mo state stands down cleanly; PC netplay is allowed.
+  { auto x = s; x.scene_state = 3; CHECK(!SceneAllowsUnlocked(x)); }
+  { auto x = s; x.fight_state = 1; CHECK(!SceneAllowsUnlocked(x)); }
+  { auto x = s; x.fight_phase = 1; CHECK(!SceneAllowsUnlocked(x)); }
+  { auto x = s; x.fight_phase = 4; CHECK(!SceneAllowsUnlocked(x)); }
+  { auto x = s; x.pause_flag = 1; CHECK(!SceneAllowsUnlocked(x)); }
+  { auto x = s; x.replay_flag = 1; CHECK(!SceneAllowsUnlocked(x)); }
+  { auto x = s; x.retail_online = 1; CHECK(!SceneAllowsUnlocked(x)); }
+  { auto x = s; x.np_online = true; CHECK(SceneAllowsUnlocked(x)); }
+  { auto x = s; x.time_scale = 0.5f; CHECK(!SceneAllowsUnlocked(x)); }
+  { auto x = s; x.time_scale = std::nanf(""); CHECK(!SceneAllowsUnlocked(x)); }
+
+  // F7 FPS readout: unchanged at 60 (G4), shows total effective rate in parens when >60 active.
+  CHECK(FpsText("FPS 60", 60.0, false) == "FPS 60");
+  CHECK(FpsText("FPS 60", 60.0, true) == "FPS 60 (120)");
+  CHECK(FpsText("FPS 60", 180.0, true) == "FPS 60 (240)");
+  CHECK(FpsText("FPS 60", 0.0, true) == "FPS 60 (60)");
+  CHECK(FpsText("FPS 60", 59.6, true) == "FPS 60 (120)");
+  CHECK(FpsText("FPS 60", 29.4, true) == "FPS 60 (89)");
+  CHECK(FpsText("FPS --", 60.0, true) == "FPS --");
+
+  PresentedRateMeter m;
+  m.Sample(0, 1.0);
+  CHECK(m.Rate() == 0.0);
+  m.Sample(60, 1.5);
+  CHECK(m.Rate() > 119.5 && m.Rate() < 120.5);
+}
+
 int main() {
   TestAntiAliasing();
   TestTextureFiltering();
   TestRenderScales();
+  TestFrameRatesAndUnlockedGate();
   if (g_failures) {
     std::printf("%d check(s) failed\n", g_failures);
     return 1;
