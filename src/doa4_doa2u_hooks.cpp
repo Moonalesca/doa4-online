@@ -49,6 +49,13 @@ extern "C" bool doa4_rpo_remote_commit_slot(PPCContext& ctx, uint8_t* base, uint
                                             uint8_t* out_team, uint8_t* out_idx);
 extern "C" void doa4_rpo_preserve_remote_variant(uint8_t* base, int player, int character, int costume, uint8_t team,
                                                  uint8_t idx, int variant);
+extern "C" bool doa4_random_costume_is_cursor(const uint8_t* base, uint32_t select_struct, int character, int costume);
+extern "C" bool doa4_random_costume_prepare_commit(PPCContext& ctx, uint8_t* base, uint32_t select_struct, int player,
+                                                   int character, int costume, uint32_t lr, int r5, uint8_t* out_team,
+                                                   uint8_t* out_idx, uint8_t* out_button, uint8_t* out_list_count,
+                                                   bool* out_is_mode3);
+extern "C" void doa4_random_costume_finish_commit(uint8_t* base, uint32_t select_struct, int character, uint8_t team,
+                                                  uint8_t idx, uint8_t button, uint8_t list_count, bool is_mode3);
 
 namespace swap_lock = doa4::doa2u_swap_lock;
 
@@ -271,6 +278,9 @@ Cursor CursorOf(uint8_t* base, uint32_t s, int player) {
   const uint32_t character = base[s + sel::kCharacterOffset];
   if (character >= doa4::costumes::kCharCount) return {};
   const int costume = base[s + sel::kCursorCostumeOffset + character];
+  if (doa4_random_costume_is_cursor(base, s, int(character), costume)) {
+    return {costume, std::nullopt, int(character)};
+  }
   return {costume, sel::DimsForPlayer(SelectGuest(base), player, int(character), costume), int(character)};
 }
 
@@ -396,6 +406,8 @@ REX_HOOK_RAW(sub_82524D78) {
 REX_HOOK_RAW(sub_82525848) {
   const uint32_t s = ctx.r4.u32;
   const int player = sel::PlayerIndex(s);
+  const uint32_t lr = uint32_t(ctx.lr);
+  const int orig_r5 = int(ctx.r5.s32);
   doa4_rpo_commit_line(base, player);
   int character = -1, costume = -1;
   if (player >= 0) {
@@ -404,7 +416,7 @@ REX_HOOK_RAW(sub_82525848) {
       character = cursor.character;
       costume = cursor.costume;
       const std::optional<int> variant =
-          sel::CommitDecision(sel::LivePlayers(), player, uint32_t(ctx.lr), int(ctx.r5.s32),
+          sel::CommitDecision(sel::LivePlayers(), player, lr, orig_r5,
                               cursor.dims ? &*cursor.dims : nullptr, cursor.character, cursor.costume);
       if (variant) ctx.r5.u64 = uint64_t(*variant);
     } else {
@@ -414,6 +426,16 @@ REX_HOOK_RAW(sub_82525848) {
         costume = int(base[s + sel::kCursorCostumeOffset + c]);
       }
     }
+  }
+  uint8_t rand_team = 0xFF, rand_idx = 0xFF, rand_button = 0, rand_list_count = 0;
+  bool rand_mode3 = false;
+  if (player >= 0 && doa4_random_costume_prepare_commit(ctx, base, s, player, character, costume, lr, orig_r5,
+                                                        &rand_team, &rand_idx, &rand_button, &rand_list_count,
+                                                        &rand_mode3)) {
+    __imp__sub_82525848(ctx, base);
+    doa4_random_costume_finish_commit(base, s, character, rand_team, rand_idx, rand_button, rand_list_count,
+                                      rand_mode3);
+    return;
   }
   uint8_t team = 0, idx = 0;
   const int final_variant = int(ctx.r5.s32);

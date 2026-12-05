@@ -143,4 +143,17 @@ ListView ListWindow(bool open, uint32_t list_cursor, uint32_t R, uint32_t list_p
   return v;
 }
 
+bool IsRandomRow(bool random_slot_enabled, bool list_open, uint32_t row, uint32_t count) {
+  return random_slot_enabled && !list_open && count >= 2u && row == count - 1u;
+}
+
+RandomTextAnchor PlaceRandomText(float x, float y, float sx, float sy, float row_scale, uint8_t alpha) {
+  return RandomTextAnchor{
+      x + kRandomPlateCenterX * sx * row_scale,
+      y + kRandomTextOffsetY * sy * row_scale,
+      kRandomTextBaseScale * row_scale * sy,
+      alpha,
+  };
+}
+
 }  // namespace doa4::select_window

@@ -53,6 +53,7 @@ set(DEADORALIVE4_SOURCES
     src/doa4_select_drawer.cpp
     src/doa4_select_window.cpp
     src/doa4_quick_picker.cpp
+    src/doa4_random_costume_slot.cpp
     src/doa4_threshold_readers.cpp
     src/doa4_colour_costumes.cpp
     src/doa4_colour_make.cpp
