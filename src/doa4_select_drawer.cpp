@@ -135,7 +135,7 @@ uint32_t Begin(PPCContext& __restrict ctx, uint8_t* base, Window& window) {
 
 // Draws a text-less 103x32 button plate for the RANDOM row without touching "COS." pixels or overlapping sprites at
 // alpha 127: under kButtonDigits, tiles kTopRecord (rows 0..4), buffered width-33 plate filler (rows 5..19, columns
-// 59..91), and kBottomRecord (rows 20..31) stretched horizontally across the 93px body + kRightRecord (10px shadow).
+// 59..91), and kBottomRecord (rows 20..31) stretched horizontally across the 90px body (cols 3..92) + kRightRecord (10px shadow).
 void DrawRandomPlate(PPCContext& __restrict ctx, uint8_t* base, uint32_t draw, float x, float y, float pos_sx,
                      float pos_sy, float row_scale, sw::Mode mode) {
   if (mode == sw::Mode::kGameIds) return;
@@ -213,7 +213,7 @@ void DrawRandomText(PPCContext& __restrict ctx, uint8_t* base, uint32_t draw, co
   const float tint = clamp01(LoadFloat(base, kPosition + 16));
   // COS. 1..7 ink is dark charcoal (~RGB 36,36,36) on the bright white/translucent plate. When unfocused (alpha 127),
   // boost text alpha slightly so compositing over the translucent plate matches the baked-in contrast of COS. 2..7.
-  const float text_a = anchor.alpha < 255u ? 196.0f : float(anchor.alpha);
+  const float text_a = anchor.alpha == 0u ? 0.0f : (anchor.alpha < 255u ? 196.0f : float(anchor.alpha));
   const uint8_t eff_alpha = uint8_t(text_a * fade_a);
   if (eff_alpha == 0u) return;
   const uint8_t rgb = uint8_t(36.0f * tint);

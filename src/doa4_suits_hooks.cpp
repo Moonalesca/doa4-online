@@ -2361,6 +2361,10 @@ REX_HOOK_RAW(sub_82526B78) {
       }
     }
   }
+  if (lr == 0x825231DCu) {
+    ctx.r4.u64 = costume;
+    ctx.r5.u64 = variant;
+  }
   __imp__sub_82526B78(ctx, base);
   const uint8_t model = uint8_t(ctx.r3.u32 & 0xFFu);
   if (tls_shared_owner_models && wire_slot >= 0 && wire_slot < 4) {
