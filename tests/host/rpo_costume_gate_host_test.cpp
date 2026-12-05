@@ -1060,6 +1060,69 @@ static void MatchFighterResolutionTests() {
     CHECK(on_joiner.local_models[3] == 40 && on_joiner.needs_custom_sync);
     CHECK(on_spec.local_models[3] == 0 && on_spec.needs_custom_sync);
   }
+
+  // Case 5 (Fix Round 1 — Bayman charId == 24, last block in image):
+  // With bounded image_records[24] populated (e.g. 2 retail models: COS 1 = model 0, COS 2 = model 1):
+  // - Retail Bayman COS 1 & COS 2 resolve cleanly with is_non_retail == false and symmetric needs_custom_sync == false
+  //   on owner, remote opponent, and spectator.
+  // - Out-of-range Bayman custom model (>= image_records[24]) not owned by viewer falls back to COS 1 (model 0)
+  //   with is_non_retail == true and symmetric needs_custom_sync == true on owner, opponent, and spectator.
+  {
+    cat::LocalStartupFacts bayman_facts = facts;
+    bayman_facts.retail_max[24] = 2;
+    bayman_facts.retail_first_model[24] = 0;
+    bayman_facts.image_records[24] = 2;  // RecordCountBounded(guest, 24)
+
+    cat::Catalog owner_cat;
+    owner_cat.entries.push_back({24, cat::EntryKind::kCustomAppended, 2, 2, 1, 1, FakeHash(42), 0});
+    const cat::LocalIndex owner_idx = cat::BuildLocalIndex(owner_cat, bayman_facts);
+    const cat::LocalIndex viewer_idx = cat::BuildLocalIndex(cat::Catalog{}, bayman_facts);
+    const auto bayman_lookup = [&](uint64_t xuid) -> std::optional<cat::Catalog> {
+      if (xuid == kHostXuid) return owner_cat;
+      return cat::Catalog{};
+    };
+
+    // Retail Bayman COS 1 (model 0) and COS 2 (model 1): both stay intact and needs_custom_sync == false on all peers!
+    for (uint8_t retail_model : {uint8_t(0), uint8_t(1)}) {
+      const gate::MatchFighterSlot wire[2] = {
+          {kHostXuid, 24, retail_model},
+          {kJoinerXuid, 5, 2},
+      };
+      const gate::MatchResolution on_owner = gate::ResolveMatchFighters(wire, kHostXuid, &owner_idx, bayman_lookup);
+      const gate::MatchResolution on_opp = gate::ResolveMatchFighters(wire, kJoinerXuid, &viewer_idx, bayman_lookup);
+      const gate::MatchResolution on_spec = gate::ResolveMatchFighters(wire, kSpecXuid, &viewer_idx, bayman_lookup);
+
+      CHECK(on_owner.local_models[0] == retail_model && !on_owner.needs_custom_sync);
+      CHECK(on_opp.local_models[0] == retail_model && !on_opp.needs_custom_sync);
+      CHECK(on_spec.local_models[0] == retail_model && !on_spec.needs_custom_sync);
+    }
+
+    // Custom Bayman model 2 (>= image_records[24] == 2): unowned viewer/spectator get COS 1 (0) + needs_custom_sync=true.
+    {
+      const gate::MatchFighterSlot wire[2] = {
+          {kHostXuid, 24, 2},
+          {kJoinerXuid, 5, 2},
+      };
+      const gate::MatchResolution on_owner = gate::ResolveMatchFighters(wire, kHostXuid, &owner_idx, bayman_lookup);
+      const gate::MatchResolution on_opp = gate::ResolveMatchFighters(wire, kJoinerXuid, &viewer_idx, bayman_lookup);
+      const gate::MatchResolution on_spec = gate::ResolveMatchFighters(wire, kSpecXuid, &viewer_idx, bayman_lookup);
+
+      CHECK(on_owner.local_models[0] == 2 && on_owner.needs_custom_sync);
+      CHECK(on_opp.local_models[0] == 0 && on_opp.needs_custom_sync);
+      CHECK(on_spec.local_models[0] == 0 && on_spec.needs_custom_sync);
+    }
+
+    // Even if peer catalog is missing/omitted, out-of-range Bayman model 5 (>= image_records[24] == 2) still clamps to
+    // COS 1 (model 0) with is_non_retail == true on remote viewer.
+    {
+      const gate::MatchFighterSlot wire[2] = {
+          {kHostXuid, 24, 5},
+          {kJoinerXuid, 5, 2},
+      };
+      const gate::MatchResolution on_opp = gate::ResolveMatchFighters(wire, kJoinerXuid, &viewer_idx, {});
+      CHECK(on_opp.local_models[0] == 0 && on_opp.needs_custom_sync);
+    }
+  }
 }
 
 static void RoomRandomPickTests() {

@@ -3396,9 +3396,13 @@ class DeadOrAlive4App : public rex::ReXApp {
     // counts, plus the empty-slot marks) replaces it below, still before any guest code runs.
     doa4::costumes::GuardState guard = doa4::costumes::ReadGuardState(guest_);
     doa4::suits::InstallGuards(guard);
-    // Real online Task 21 (rule (b)): the image's record counts as read here, before Apply (the boxes move lists only),
-    // and below Apply's records; handed to the gate under DOA4_RP=online at the end of this function.
-    const auto image_records = guard.records;
+    // Real online Task 21 (rule (b)) + DOA ONLINE custom costumes: read bounded image record counts before Apply moves
+    // any record block out of the image (RecordCountBounded matches ReadGuardState for chars 0..23 and returns
+    // Bayman's charId 24 real retail record count instead of 0).
+    std::array<uint32_t, doa4::costumes::kCharCount> image_records{};
+    for (uint32_t c = 0; c < doa4::costumes::kCharCount; ++c) {
+      image_records[c] = doa4::costumes::RecordCountBounded(guest_, c);
+    }
     std::vector<doa4::costumes::Applied> applied_records;
     const std::filesystem::path game_root = std::filesystem::absolute(rt->game_data_root());
     using doa4::np::rules::SuitSession;
@@ -3768,6 +3772,7 @@ class DeadOrAlive4App : public rex::ReXApp {
       applied_records = applied.applied;  // Task 21
     }
     PublishRpoLoadFacts(image_records, std::move(applied_records));  // Task 21: rule (b)'s facts, before any guest code
+    for (size_t c = 0; c < doa4::rpo::catalog::kCharCount; ++c) rpo_image_records_[c] = image_records[c];
     // The final guard state: Apply's counts (else the image's), and every model whose body files
     // are empty slots in the archives as the game reads them (through the installed overlays).
     const std::string guard_note = doa4::suits::MarkEmptySlots(&guard, guest_, game_root, installed);
@@ -3886,9 +3891,14 @@ class DeadOrAlive4App : public rex::ReXApp {
     namespace lib = doa4::library;
     namespace cc = doa4::colour_costumes;
     using doa4::costumes::kCharCount;
-    // Real online Task 21 (rule (b)), on this route too: a DOA4_RP=online process is always a lobby process, so the
-    // facts are handed over here (merge review r1 I1). `guard` holds the image's record counts until Apply below.
-    const auto image_records = guard.records;
+    // Real online Task 21 (rule (b)) + DOA ONLINE custom costumes: on this route too, a DOA4_RP=online process is
+    // always a lobby process, so the facts are handed over here (merge review r1 I1). Read bounded record counts
+    // BEFORE Apply moves any record block out of the image: RecordCountBounded matches guard.records for chars 0..23
+    // and returns Bayman's (charId 24, last block in image) real retail count instead of 0.
+    std::array<uint32_t, kCharCount> bounded_image_records{};
+    for (uint32_t c = 0; c < kCharCount; ++c) {
+      bounded_image_records[c] = doa4::costumes::RecordCountBounded(guest_, c);
+    }
     std::vector<doa4::costumes::Applied> applied_records;
     rex::Runtime* rt = runtime();
     rex::memory::Memory* memory = rt->memory();
@@ -4330,10 +4340,10 @@ class DeadOrAlive4App : public rex::ReXApp {
     } else if (force) {
       REXLOG_WARN("[doa4][LIBRARY] test: nothing forced (no library in place)");
     }
-    PublishRpoLoadFacts(image_records, std::move(applied_records));  // Task 21: rule (b)'s facts, before any guest code
+    PublishRpoLoadFacts(bounded_image_records, std::move(applied_records));  // Task 21: rule (b)'s facts, before any guest code
     // Task 5: capture startup facts and publish this PC's costume catalog + remote DOA2U dims provider before OnlineStart.
     rpo_extras_installed_ = extras_installed;
-    for (size_t c = 0; c < doa4::rpo::catalog::kCharCount; ++c) rpo_image_records_[c] = image_records[c];
+    for (size_t c = 0; c < doa4::rpo::catalog::kCharCount; ++c) rpo_image_records_[c] = bounded_image_records[c];
     PublishRpoLocalCatalog();
     if (doa4::rp::Get().mode == doa4::rp::Mode::kOnline) doa4::suits::InstallRpoRemoteDimsProvider(guest_);
     // The final guard state: Apply's counts (else the image's), and every model whose body files are empty slots in the

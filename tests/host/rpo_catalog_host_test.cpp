@@ -490,6 +490,21 @@ void test_resolve_missing_identity_uses_cos1() {
   // Unknown image_records[9] == 0 and not in peer_cat -> conservative COS 1 fill-in
   CHECK(cat::ResolveRemoteModel(local, nullptr, 9, 3) ==
         (cat::ResolvedPick{facts.retail_first_model[9], true, true}));
+
+  // Bayman (charId == 24, last block in image) with bounded image_records[24] = 2:
+  // retail models 0 (COS 1) & 1 (COS 2) pass through with is_non_retail=false; model >= 2 falls back to COS 1.
+  {
+    cat::LocalStartupFacts bayman = DefaultFacts();
+    bayman.retail_max[24] = 2;
+    bayman.retail_first_model[24] = 0;
+    bayman.image_records[24] = 2;
+    const cat::LocalIndex bayman_local = cat::BuildLocalIndex(cat::Catalog{}, bayman);
+    CHECK(cat::ResolveRemoteModel(bayman_local, &peer_cat, 24, 0) == (cat::ResolvedPick{0, false, false}));
+    CHECK(cat::ResolveRemoteModel(bayman_local, &peer_cat, 24, 1) == (cat::ResolvedPick{1, false, false}));
+    CHECK(cat::ResolveRemoteModel(bayman_local, nullptr, 24, 1) == (cat::ResolvedPick{1, false, false}));
+    CHECK(cat::ResolveRemoteModel(bayman_local, &peer_cat, 24, 2) == (cat::ResolvedPick{0, true, true}));
+    CHECK(cat::ResolveRemoteModel(bayman_local, nullptr, 24, 5) == (cat::ResolvedPick{0, true, true}));
+  }
 }
 
 // ---- 5. Retail addition (Extras boxes) & startup copies rule ----
