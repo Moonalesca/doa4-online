@@ -40,7 +40,8 @@ thread_local bool t_narrow = false;
 // Patch: 2D matrix function (sub_8276F078) rewritten. Called from the dispatcher, the matrix's x scale m00 = scale / w and
 // its x offset m30 = c * scale (c = the float at 0x821B7284) instead of 1 / w and c, so the dispatcher's HUD and menus are
 // narrowed about the centre. The rows are in the stack at r1+112 (row 0, kept in v12) and r1+160 (row 3, kept in v7); both
-// are written and the two registers loaded again the way the body's lvx does.
+// are written and the two registers loaded again the way the body's lvx does. (Layout checked by stepping the body's
+// lvlx / vrlimi128 sequence: row 0 = [1/w, 0, 0, 0], row 3 = [c, 1, 0, 1]; the 1 is the float at 0x8204FE70.)
 void NarrowMatrix(PPCContext& __restrict ctx, uint8_t* base) {
   if (!t_narrow) return;
   const float scale = F(V().scale);
@@ -96,7 +97,7 @@ void PortraitProjection(PPCContext& __restrict ctx, uint8_t* base) {
 
 // Patch: "mode-3 (background-copy) sprites: screen-copy texture coordinates follow the centred position" (0x823C1574 and
 // 0x823C18AC). Both x values a, b = x * scale + offset; the patch's two scratch registers hold scale and offset after.
-void SpriteCopyX(PPCContext& __restrict ctx, PPCRegister& a, PPCRegister& b, PPCRegister& scale, PPCRegister& offset) {
+void SpriteCopyX(PPCRegister& a, PPCRegister& b, PPCRegister& scale, PPCRegister& offset) {
   scale.f64 = double(F(V().scale));
   offset.f64 = double(F(V().offset));
   a.f64 = double(float(std::fma(a.f64, scale.f64, offset.f64)));
@@ -3713,7 +3714,7 @@ loc_823C1540:
 	ctx.r10.u64 = REX_LOAD_U32(ctx.r11.u32 + 4);
 	// lwz r9,0(r11)
 	ctx.r9.u64 = REX_LOAD_U32(ctx.r11.u32 + 0);
-	SpriteCopyX(ctx, ctx.f1, ctx.f3, ctx.f5, ctx.f7);  // ultrawide
+	SpriteCopyX(ctx.f1, ctx.f3, ctx.f5, ctx.f7);  // ultrawide
 	// bl 0x823b9010
 	ctx.lr = 0x823C1578;
 	sub_823B9010(ctx, base);
@@ -4189,7 +4190,7 @@ loc_823C1854:
 	ctx.f0.f64 = double(temp.f32);
 	// frsp f7,f8
 	ctx.f7.f64 = double(float(ctx.f8.f64));
-	SpriteCopyX(ctx, ctx.f10, ctx.f13, ctx.f1, ctx.f3);  // ultrawide
+	SpriteCopyX(ctx.f10, ctx.f13, ctx.f1, ctx.f3);  // ultrawide
 	// fdivs f6,f10,f7
 	ctx.f6.f64 = double(float(ctx.f10.f64 / ctx.f7.f64));
 	// stfs f6,24(r31)
