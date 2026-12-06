@@ -670,6 +670,37 @@ int PacerExtraUs(float frames_ahead) {
   return int(std::lround(us));
 }
 
+int RbPacerStepUs(float frames_ahead) {
+  if (!(frames_ahead >= 1.0f)) return 0;  // below 1.0 frame, negative, or NaN
+  const double us = double(frames_ahead) * double(kRbPacerFrameUs) / 20.0;
+  if (us >= 4200.0) return 4200;  // cap at ~1/4 frame per frame (~1 full-frame stall every 4 frames max)
+  return int(std::lround(us));
+}
+
+uint8_t RollbackMenuDelay(uint8_t base_delay, bool fight_or_unconfirmed, float ping_ms, uint8_t* cur_menu_delay) {
+  const uint8_t clamped_base = uint8_t(std::clamp(int(base_delay), 0, kManualDelayMax));
+  if (fight_or_unconfirmed) {
+    if (cur_menu_delay) *cur_menu_delay = 0;
+    return clamped_base;
+  }
+  if (!(ping_ms > 0.0f) || !std::isfinite(ping_ms)) {
+    return (cur_menu_delay && *cur_menu_delay > 0 && *cur_menu_delay >= clamped_base) ? *cur_menu_delay : clamped_base;
+  }
+  const int rtt = int(std::lround(double(ping_ms)));
+  const uint8_t wanted = uint8_t(std::clamp(DelayFromRtt(rtt), int(clamped_base), kManualDelayMax));
+  if (!cur_menu_delay) return wanted;
+  uint8_t cur = *cur_menu_delay;
+  if (cur == 0 || cur < clamped_base) {
+    cur = wanted;
+  } else if (wanted > cur) {
+    cur = wanted;
+  } else if (int(wanted) + 1 < int(cur)) {
+    cur = wanted;
+  }
+  *cur_menu_delay = cur;
+  return cur;
+}
+
 // =====================================================================================================
 // Release channel
 // =====================================================================================================

@@ -10,6 +10,7 @@ struct GekkoSession {
     virtual void SetRunahead(u8 runahead) {}
     virtual void SetRemotePredictionWindow(u8 window) {}
     virtual i32 RemoteReceivedFrame(i32 player) { return -1; }
+    virtual bool HasPendingRollback() { return false; }
     virtual void SetNetAdapter(GekkoNetAdapter* adapter) {}
     virtual i32 AddActor(GekkoPlayerType type, GekkoNetAddress* addr) { return -1; }
     virtual bool DisconnectActor(i32 actor) { return false; }

@@ -27,6 +27,8 @@ namespace Gekko {
 
         i32 RemoteReceivedFrame(i32 player) override;
 
+        bool HasPendingRollback() override { return RollbackPending(); }
+
         void SetNetAdapter(GekkoNetAdapter* adapter) override;
 
         i32 AddActor(GekkoPlayerType type, GekkoNetAddress* addr) override;

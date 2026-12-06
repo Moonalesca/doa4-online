@@ -223,6 +223,9 @@ GEKKONET_API void gekko_set_remote_prediction_window(GekkoSession* session, unsi
 // returns the last sequentially received input frame from the given remote player handle, or -1 if none.
 GEKKONET_API int gekko_remote_received_frame(GekkoSession* session, int player);
 
+// returns true if a received remote input marked a predicted frame incorrect and the next update will roll back.
+GEKKONET_API bool gekko_rollback_pending(GekkoSession* session);
+
 // hands the input of a local player to the session, once per player per frame.
 GEKKONET_API void gekko_add_local_input(GekkoSession* session, int player, void* input);
 

@@ -182,4 +182,29 @@ std::vector<std::pair<uint32_t, uint32_t>> AuditedRollbackRanges() {
   return TableRanges(AuditedRollbackEntries());
 }
 
+bool ZeroStaticD3dResourceFences(const uint8_t* raw, size_t len, std::vector<uint8_t>* scratch, bool in_scratch) {
+  if (!raw || !scratch || len < 16) return in_scratch;
+  const uint8_t* p = in_scratch ? scratch->data() : raw;
+  auto rd32 = [](const uint8_t* b, size_t off) -> uint32_t {
+    return (uint32_t(b[off]) << 24) | (uint32_t(b[off + 1]) << 16) | (uint32_t(b[off + 2]) << 8) | uint32_t(b[off + 3]);
+  };
+  for (size_t off = 4; off + 12 <= len; off += 4) {
+    if (rd32(p, off + 4) != 0xFFFF0000u || rd32(p, off + 8) != 0xFFFF0000u) continue;
+    const uint32_t common = rd32(p, off - 4);
+    const uint32_t rtype = common >> 16;
+    if (rtype < 1 || rtype > 4 || (common & 0xFFFFu) != 1u) continue;
+    if (rd32(p, off) == 0u) continue;
+    if (!in_scratch) {
+      scratch->assign(raw, raw + len);
+      in_scratch = true;
+      p = scratch->data();
+    }
+    (*scratch)[off] = 0;
+    (*scratch)[off + 1] = 0;
+    (*scratch)[off + 2] = 0;
+    (*scratch)[off + 3] = 0;
+  }
+  return in_scratch;
+}
+
 }  // namespace doa4::rb::owner

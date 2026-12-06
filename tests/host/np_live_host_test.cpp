@@ -1379,6 +1379,9 @@ struct RbSimWorld {
     std::function<uint8_t(int32_t)> window_fn;
     std::function<Pad(int, int32_t)> pad_fn;
     std::function<void(Peer&, int32_t)> before_frame;
+    std::function<float()> fa;
+    std::vector<uint32_t> sleeps;
+    std::vector<uint64_t> wait_us_by_frame;
   };
 
   uint64_t now_us = 0;
@@ -1434,12 +1437,13 @@ struct RbSimWorld {
         SwitchToFiber(g_main_fiber);
       };
       clk.sleep_precise = [this, s](uint32_t us) {
+        p[s].sleeps.push_back(us);
         p[s].next_wake_us = now_us + us;
         SwitchToFiber(g_main_fiber);
       };
       live::Limits lim;
       live::Hooks hooks;
-      hooks.frames_ahead = [] { return 0.f; };
+      hooks.frames_ahead = p[s].fa ? p[s].fa : std::function<float()>([] { return 0.f; });
       hooks.ping_ms = [this] { return float(one_way_us * 2) / 1000.f; };
       p[s].live = std::make_unique<live::Session>(&p[s].gk, p[s].ex.get(), clk, lim, hooks);
     }
@@ -1462,6 +1466,8 @@ struct RbSimWorld {
       const uint8_t win = me.window_fn ? me.window_fn(f) : pred_window;
       live::FrameResult r = me.live->FrameRollback(f, ce, local, win);
       me.last = r;
+      if (size_t(f) >= me.wait_us_by_frame.size()) me.wait_us_by_frame.resize(size_t(f) + 1, 0);
+      me.wait_us_by_frame[size_t(f)] += r.timing.wait_us;
       if (!r.ok) {
         me.done = true;
         break;
@@ -1743,6 +1749,95 @@ static void TestRollbackSendEarlyIdempotentAndEndFrame() {
   CHECKF(w.p[0].cur_state == w.p[1].cur_state, "retry+early final states match");
 }
 
+static void TestRollbackVsyncPacer() {
+  Group("rollback pacer: VSync-aware full-frame slip in active fights vs legacy sub-ms pacer in menus");
+  RbSimWorld w;
+  w.one_way_us = 10'000;  // 20 ms RTT, delay 1 -> no rollbacks, deterministic sleeps
+  w.delay = 1;
+  w.pred_window = 8;
+  float fa0 = 2.0f;
+  for (int s = 0; s < 2; ++s) {
+    w.p[s].target_frames = 50;
+    // Frames 0..9: menu (window 0, legacy PacerExtraUs = 556 us/frame).
+    // Frames 10..39: fight (window 8, VSync debt accrues 1667 us/frame -> 16667 us stall every 10 frames = 3 stalls).
+    // Frames 40..49: fight with fa = 0.5f -> debt resets, 0 stalls.
+    w.p[s].window_fn = [](int32_t f) -> uint8_t { return f >= 10 ? 8 : 0; };
+  }
+  w.p[0].fa = [&] { return w.p[0].cur_frame >= 40 ? 0.5f : fa0; };
+  w.p[1].fa = [] { return -2.0f; };
+  w.Setup();
+  w.Execute();
+  CHECKF(w.p[0].cur_frame == 50 && w.p[1].cur_frame == 50, "pacer frames %d / %d", w.p[0].cur_frame, w.p[1].cur_frame);
+  CHECKF(w.p[1].sleeps.empty(), "B slept %zu times on -2.0", w.p[1].sleeps.size());
+  int menu_sleeps = 0, fight_stalls = 0, other_sleeps = 0;
+  for (uint32_t us : w.p[0].sleeps) {
+    if (us == 556u) ++menu_sleeps;
+    else if (us == uint32_t(rules::kRbPacerFrameUs)) ++fight_stalls;
+    else ++other_sleeps;
+  }
+  CHECKF(menu_sleeps == 10 && fight_stalls == 3 && other_sleeps == 0,
+         "A sleeps: menu(556)=%d fight(16667)=%d other=%d (want 10, 3, 0)", menu_sleeps, fight_stalls, other_sleeps);
+}
+
+static void TestRollbackDynamicMenuDelay() {
+  Group("rollback dynamic menu delay: 1->4 in menu, 4->1 on fight with rollbacks, 1->4 after fight, rapid 4->1->2");
+  RbSimWorld w;
+  w.one_way_us = 60'000;  // 120 ms RTT (real playtest ping!)
+  w.delay = 1;
+  w.pred_window = 8;
+  uint8_t cur_menu_delay[2] = {0, 0};
+  bool seen_rb_pending = false;
+  for (int s = 0; s < 2; ++s) {
+    w.p[s].target_frames = 150;
+    // Menu 0..49, Fight 50..99, Menu 100..124, brief Fight 125..126 -> Menu 127..149 (tests rapid drain bounce).
+    w.p[s].window_fn = [](int32_t f) -> uint8_t {
+      return ((f >= 50 && f < 100) || (f >= 125 && f < 127)) ? 8 : 0;
+    };
+    w.p[s].pad_fn = [](int slot, int32_t f) {
+      Pad pad{};
+      pad.buttons = uint16_t(((f + slot) % 3 == 0) ? 0x1000u : 0x2000u);
+      pad.lx = int8_t((f * 7 + slot * 13) & 0x7F);
+      return pad;
+    };
+    w.p[s].before_frame = [s, &cur_menu_delay, &seen_rb_pending](RbSimWorld::Peer& me, int32_t f) {
+      const bool fight_now = (f >= 50 && f < 100) || (f >= 125 && f < 127);
+      const bool has_unconfirmed = (f > 0 && me.gk.remote_received_frame() < f - 1) || me.gk.rollback_pending();
+      const uint8_t desired =
+          rules::RollbackMenuDelay(1, fight_now || has_unconfirmed, me.live->ping_ms(), &cur_menu_delay[s]);
+      if (desired != me.gk.local_delay()) me.gk.SetLocalDelay(desired);
+      me.live->SendLocalEarly(f, me.pad_fn(s, f));
+      if (me.gk.rollback_pending()) seen_rb_pending = true;
+    };
+  }
+  w.Setup();
+  w.Execute();
+  CHECKF(seen_rb_pending, "expected rollback_pending() to become true after SendLocalEarly Poll()");
+  CHECKF(!w.p[0].gk.rollback_pending() && !w.p[1].gk.rollback_pending(), "rollback_pending() cleared at end");
+  CHECKF(w.p[0].cur_frame == 150 && w.p[1].cur_frame == 150,
+         "dynamic delay frames %d / %d (ends %s / %s)", w.p[0].cur_frame, w.p[1].cur_frame,
+         EndName(w.p[0].last.end), EndName(w.p[1].last.end));
+  CHECKF(w.p[0].cur_state == w.p[1].cur_state, "dynamic delay final states match");
+  CHECKF(w.p[0].rollbacks > 0 && w.p[1].rollbacks > 0, "expected real fight rollbacks (%u / %u)",
+         w.p[0].rollbacks, w.p[1].rollbacks);
+  // Once menu delay ramps to 4 (well before frame 20), menu frames 20..49 should have 0 lockstep stalls at 120 ms RTT!
+  uint64_t menu_wait_0 = 0, menu_wait_1 = 0;
+  for (int f = 20; f < 50; ++f) {
+    menu_wait_0 += w.p[0].wait_us_by_frame[size_t(f)];
+    menu_wait_1 += w.p[1].wait_us_by_frame[size_t(f)];
+  }
+  CHECKF(menu_wait_0 == 0 && menu_wait_1 == 0,
+         "menu wait_us frames 20..49 at 120ms RTT: %llu / %llu (want 0/0 with menu delay 4)",
+         (unsigned long long)menu_wait_0, (unsigned long long)menu_wait_1);
+  // Confirmed inputs must match frame-for-frame across the entire run.
+  const size_t n = std::min(w.p[0].tapped.size(), w.p[1].tapped.size());
+  CHECKF(n >= 140, "tapped count %zu / %zu", w.p[0].tapped.size(), w.p[1].tapped.size());
+  bool eq = true;
+  for (size_t i = 0; eq && i < n; ++i) {
+    eq = w.p[0].tapped[i].first == w.p[1].tapped[i].first && w.p[0].tapped[i].second == w.p[1].tapped[i].second;
+  }
+  CHECKF(eq, "dynamic delay confirmed inputs match across all transitions");
+}
+
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   for (int i = 1; i < argc; ++i)
@@ -1789,6 +1884,8 @@ int main(int argc, char** argv) {
   TestRollbackDetectsRealDesync();
   TestRollbackLateTailDesync();
   TestRollbackSendEarlyIdempotentAndEndFrame();
+  TestRollbackVsyncPacer();
+  TestRollbackDynamicMenuDelay();
   g_done = true;
   watchdog.join();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);

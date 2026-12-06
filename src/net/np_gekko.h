@@ -41,8 +41,14 @@ class Session {
   // Active per-frame prediction window (clamped to Config::prediction_window). Starts at 0 when prediction_window > 0
   // so menus/loading run in exact lockstep until the caller raises it during active fights.
   void SetPredictionWindow(uint8_t window);
+  // Dynamically update local input delay (clamped to 0..8). Used in rollback mode to raise delay to RTT-safe lockstep
+  // outside fights and restore the configured fight delay on fight entry.
+  void SetLocalDelay(uint8_t delay);
+  uint8_t local_delay() const;
   // Last sequentially received frame GekkoNet has filed from the remote peer, or -1 before the first.
   int32_t remote_received_frame() const;
+  // True when Poll() filed a mispredicted remote input whose rollback has not yet been emitted by Update().
+  bool rollback_pending() const;
   std::vector<exec::Event> Update();               // one gekko_update_session, converted
   std::vector<SessionEvent> TakeSessionEvents();   // since the last call
   // One gekko_network_poll: receives, and sends what GekkoNet has queued, without advancing (no game event). GekkoNet

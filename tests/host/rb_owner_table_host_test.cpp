@@ -180,6 +180,65 @@ void TestAuditedRollbackTable() {
   Check("audited rollback entries match tools/rb_rung2_owner_table.txt entry-by-entry", eq);
 }
 
+void TestZeroStaticD3dResourceFences() {
+  auto put_be32 = [](std::vector<uint8_t>& b, size_t off, uint32_t v) {
+    b[off] = uint8_t(v >> 24);
+    b[off + 1] = uint8_t(v >> 16);
+    b[off + 2] = uint8_t(v >> 8);
+    b[off + 3] = uint8_t(v);
+  };
+  auto get_be32 = [](const std::vector<uint8_t>& b, size_t off) -> uint32_t {
+    return (uint32_t(b[off]) << 24) | (uint32_t(b[off + 1]) << 16) | (uint32_t(b[off + 2]) << 8) | uint32_t(b[off + 3]);
+  };
+
+  std::vector<uint8_t> scratch;
+  std::vector<uint8_t> short_buf(12, 0xAA);
+  Check("ZeroStaticD3dResourceFences: null/short leaves in_scratch false",
+        !doa4::rb::owner::ZeroStaticD3dResourceFences(nullptr, 64, &scratch, false) &&
+        !doa4::rb::owner::ZeroStaticD3dResourceFences(short_buf.data(), short_buf.size(), &scratch, false) &&
+        scratch.empty());
+
+  std::vector<uint8_t> raw(128, 0x11);
+  Check("ZeroStaticD3dResourceFences: no headers does not copy into scratch",
+        !doa4::rb::owner::ZeroStaticD3dResourceFences(raw.data(), raw.size(), &scratch, false) && scratch.empty());
+
+  // Already-zero fence should not trigger a copy.
+  put_be32(raw, 0, 0x00030001u);
+  put_be32(raw, 4, 0x00000000u);
+  put_be32(raw, 8, 0xFFFF0000u);
+  put_be32(raw, 12, 0xFFFF0000u);
+  Check("ZeroStaticD3dResourceFences: zero fence does not copy",
+        !doa4::rb::owner::ZeroStaticD3dResourceFences(raw.data(), raw.size(), &scratch, false) && scratch.empty());
+
+  // Four valid static D3DResource headers (VB=1, IB=2, Texture=3, Surface=4) + non-matching neighbors.
+  put_be32(raw, 0, 0x00010001u);  put_be32(raw, 4, 0x00008489u);  put_be32(raw, 8, 0xFFFF0000u);  put_be32(raw, 12, 0xFFFF0000u);
+  put_be32(raw, 16, 0x00020001u); put_be32(raw, 20, 0x00009DE5u); put_be32(raw, 24, 0xFFFF0000u); put_be32(raw, 28, 0xFFFF0000u);
+  put_be32(raw, 32, 0x00030001u); put_be32(raw, 36, 0x00001234u); put_be32(raw, 40, 0xFFFF0000u); put_be32(raw, 44, 0xFFFF0000u);
+  put_be32(raw, 48, 0x00040001u); put_be32(raw, 52, 0x00005678u); put_be32(raw, 56, 0xFFFF0000u); put_be32(raw, 60, 0xFFFF0000u);
+  // Non-matching: type 5, type 0, low16 != 1, wrong sentinel.
+  put_be32(raw, 64, 0x00050001u); put_be32(raw, 68, 0x0000AAAAu); put_be32(raw, 72, 0xFFFF0000u); put_be32(raw, 76, 0xFFFF0000u);
+  put_be32(raw, 80, 0x00000001u); put_be32(raw, 84, 0x0000BBBBu); put_be32(raw, 88, 0xFFFF0000u); put_be32(raw, 92, 0xFFFF0000u);
+  put_be32(raw, 96, 0x00030002u); put_be32(raw, 100, 0x0000CCCCu); put_be32(raw, 104, 0xFFFF0000u); put_be32(raw, 108, 0xFFFF0000u);
+  put_be32(raw, 112, 0x00030001u); put_be32(raw, 116, 0x0000DDDDu); put_be32(raw, 120, 0xFFFF0001u); put_be32(raw, 124, 0xFFFF0000u);
+
+  const bool copied = doa4::rb::owner::ZeroStaticD3dResourceFences(raw.data(), raw.size(), &scratch, false);
+  Check("ZeroStaticD3dResourceFences: copies and zeroes all 4 valid resource fences",
+        copied && scratch.size() == raw.size() &&
+        get_be32(scratch, 4) == 0u && get_be32(scratch, 20) == 0u &&
+        get_be32(scratch, 36) == 0u && get_be32(scratch, 52) == 0u);
+  Check("ZeroStaticD3dResourceFences: preserves Common/sentinels and non-matching headers",
+        get_be32(scratch, 0) == 0x00010001u && get_be32(scratch, 8) == 0xFFFF0000u &&
+        get_be32(scratch, 68) == 0x0000AAAAu && get_be32(scratch, 84) == 0x0000BBBBu &&
+        get_be32(scratch, 100) == 0x0000CCCCu && get_be32(scratch, 116) == 0x0000DDDDu);
+
+  // in_scratch = true edits scratch in-place without clobbering prior scratch edits.
+  scratch = raw;
+  put_be32(scratch, 68, 0x12345678u);  // prior edit in scratch
+  const bool in_place = doa4::rb::owner::ZeroStaticD3dResourceFences(raw.data(), raw.size(), &scratch, true);
+  Check("ZeroStaticD3dResourceFences: in_scratch=true preserves prior scratch edits and zeroes fences",
+        in_place && get_be32(scratch, 36) == 0u && get_be32(scratch, 68) == 0x12345678u);
+}
+
 }  // namespace
 
 int main() {
@@ -188,6 +247,7 @@ int main() {
   TestRefusals();
   TestHeader();
   TestAuditedRollbackTable();
+  TestZeroStaticD3dResourceFences();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

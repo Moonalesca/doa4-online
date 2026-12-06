@@ -518,12 +518,27 @@ FrameResult Session::FrameRollback(int32_t f, uint32_t checksum_entering, const 
   const float fa = hooks_.frames_ahead ? hooks_.frames_ahead() : gekko_->FramesAhead();
   frames_ahead_.store(fa);
   ping_ms_.store(hooks_.ping_ms ? hooks_.ping_ms() : gekko_->Stats().ping_ms);
-  if (!r.loaded) {
-    const int extra = rules::PacerExtraUs(fa);
-    if (extra > 0) {
-      const uint64_t p0 = clock_.now_us();
-      clock_.sleep_precise(uint32_t(extra));
-      r.timing.pacer_us = clock_.now_us() - p0;
+  if (active_window == 0) {
+    rb_pacer_debt_us_ = 0;
+    if (!r.loaded) {
+      const int extra = rules::PacerExtraUs(fa);
+      if (extra > 0) {
+        const uint64_t p0 = clock_.now_us();
+        clock_.sleep_precise(uint32_t(extra));
+        r.timing.pacer_us = clock_.now_us() - p0;
+      }
+    }
+  } else {
+    if (!(fa >= rules::kRbPacerResetThreshold)) {
+      rb_pacer_debt_us_ = 0;
+    } else if (!r.loaded) {
+      rb_pacer_debt_us_ += rules::RbPacerStepUs(fa);
+      if (rb_pacer_debt_us_ >= rules::kRbPacerFrameUs) {
+        rb_pacer_debt_us_ = std::min(rb_pacer_debt_us_ - rules::kRbPacerFrameUs, rules::kRbPacerFrameUs / 2);
+        const uint64_t p0 = clock_.now_us();
+        clock_.sleep_precise(uint32_t(rules::kRbPacerFrameUs));
+        r.timing.pacer_us = clock_.now_us() - p0;
+      }
     }
   }
   return r;

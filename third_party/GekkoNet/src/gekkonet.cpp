@@ -91,6 +91,11 @@ int gekko_remote_received_frame(GekkoSession* session, int player)
     return session->RemoteReceivedFrame(player);
 }
 
+bool gekko_rollback_pending(GekkoSession* session)
+{
+    return session->HasPendingRollback();
+}
+
 void gekko_add_local_input(GekkoSession* session, int player, void* input)
 {
     session->AddLocalInput(player, input);

@@ -176,6 +176,7 @@ class Session {
   uint32_t holds_ = 0;
   int32_t early_sent_frame_ = -1;
   int32_t last_local_added_frame_ = -1;
+  int rb_pacer_debt_us_ = 0;
 };
 
 }  // namespace doa4::np::live

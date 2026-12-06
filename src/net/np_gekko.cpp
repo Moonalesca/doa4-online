@@ -55,6 +55,7 @@ struct SessionImpl {
   Session::Receive receive;
   int local_handle = -1;
   int remote_handle = -1;
+  uint8_t local_delay = 0;
   uint32_t added = 0;
   uint8_t peer_addr = 1;  // the one peer's address as GekkoNet sees it; the transport never reads it
   std::vector<GekkoNetResult*> results;
@@ -206,6 +207,7 @@ bool Session::Create(const Config& config, Send send, Receive receive) {
     return false;
   }
   gekko_set_local_delay(im.s, im.local_handle, config.delay);
+  im.local_delay = config.delay;
   gekko_set_disconnect_timeout(im.s, 0);  // R4: no automatic disconnect
   if (config.prediction_window > 0) {
     gekko_set_remote_prediction_window(im.s, 0);  // start in lockstep for menus until caller enables fight window
@@ -236,11 +238,30 @@ void Session::SetPredictionWindow(uint8_t window) {
   gekko_set_remote_prediction_window(im.s, window);
 }
 
+void Session::SetLocalDelay(uint8_t delay) {
+  SessionImpl& im = *impl_;
+  if (!im.s || im.local_handle < 0) return;
+  if (delay > 8) delay = 8;
+  if (im.local_delay == delay) return;
+  Scope scope(&im);
+  gekko_set_local_delay(im.s, im.local_handle, delay);
+  im.local_delay = delay;
+}
+
+uint8_t Session::local_delay() const { return impl_->local_delay; }
+
 int32_t Session::remote_received_frame() const {
   SessionImpl& im = *impl_;
   if (!im.s || im.remote_handle < 0) return -1;
   Scope scope(&im);
   return gekko_remote_received_frame(im.s, im.remote_handle);
+}
+
+bool Session::rollback_pending() const {
+  SessionImpl& im = *impl_;
+  if (!im.s) return false;
+  Scope scope(&im);
+  return gekko_rollback_pending(im.s);
 }
 
 std::vector<exec::Event> Session::Update() {

@@ -384,6 +384,7 @@ struct State {
   uint32_t rb_d3d_snap_gen = 0;
   uint32_t rb_d3d_min = 0;
   uint32_t rb_d3d_max = 0;
+  uint8_t rb_menu_delay = 0;  // hysteresis state for rules::RollbackMenuDelay outside active fights
 #endif
 
   // A game-requested exit() (HalReturnToFirmware, "return to the dashboard": sdk xboxkrnl_hal.cpp:34)
@@ -480,6 +481,7 @@ void RefreshRbD3dSnap(State& s) {
 
 bool CanonicalizeRbD3dBlock(const State& s, const uint8_t* raw, size_t len, std::vector<uint8_t>* scratch,
                             bool in_scratch) {
+  in_scratch = doa4::rb::owner::ZeroStaticD3dResourceFences(raw, len, scratch, in_scratch);
   if (s.rb_d3d_snap.empty()) return in_scratch;
   const uint32_t lo = s.rb_d3d_min;
   const uint32_t span = s.rb_d3d_max - lo;
@@ -1669,6 +1671,7 @@ void TeardownRbOnline(State& s) {
   g_rb_d3d_gen.fetch_add(1, std::memory_order_release);
   s.rb_queue.clear();
   s.rb_pending_live.active = false;
+  s.rb_menu_delay = 0;
 }
 #endif
 
@@ -2084,7 +2087,8 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
     s.staged = step.input;
     const bool fight_step = LastFightState() == kFightRound;
     const int32_t remote_recv = s.gk ? s.gk->remote_received_frame() : -1;
-    const bool has_unconfirmed = (f_step > 0 && remote_recv < int32_t(f_step) - 1) || step.rolling_back;
+    const bool has_unconfirmed =
+        (f_step > 0 && remote_recv < int32_t(f_step) - 1) || step.rolling_back || (s.gk && s.gk->rollback_pending());
     // Mirror [B]'s StopFight() deferral so a re-simulated frame leaving a fight never drops the savestate ring
     // while unconfirmed frames remain in flight.
     if (fight_step || !has_unconfirmed) {
@@ -2199,6 +2203,21 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
   }
 #if defined(DOA4_ROLLBACK)
   const bool retry_live = have_cached_live;
+  if (rb_mode && !retry_live && !script_quit_fired && s.gk) {
+    const bool fight_now = LastFightState() == kFightRound;
+    const int32_t remote_recv_now = s.gk->remote_received_frame();
+    const bool has_unconfirmed_now =
+        (int32_t(f) > 0 && remote_recv_now < int32_t(f) - 1) || s.gk->rollback_pending();
+    const uint8_t desired_delay =
+        rules::RollbackMenuDelay(s.ho.delay, fight_now || has_unconfirmed_now, s.live->ping_ms(), &s.rb_menu_delay);
+    if (desired_delay != s.gk->local_delay()) {
+      const uint8_t prev_delay = s.gk->local_delay();
+      s.gk->SetLocalDelay(desired_delay);
+      Log("rb delay: frame " + std::to_string(f) + " " + std::to_string(prev_delay) + " -> " +
+          std::to_string(desired_delay) + " (" + (fight_now ? "fight" : "menu") + ", ping=" +
+          std::to_string(int(std::lround(double(s.live->ping_ms())))) + " ms)");
+    }
+  }
 #else
   const bool retry_live = false;
 #endif
@@ -2275,7 +2294,8 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
     BufferRow(s, f);
     const bool fight = LastFightState() == kFightRound;
     const int32_t remote_recv = s.gk ? s.gk->remote_received_frame() : -1;
-    const bool has_unconfirmed = int32_t(f) > 0 && remote_recv < int32_t(f) - 1;
+    const bool has_unconfirmed =
+        (int32_t(f) > 0 && remote_recv < int32_t(f) - 1) || (s.gk && s.gk->rollback_pending());
     if (fight || has_unconfirmed || s.rb_sfx_resim_end_frame != 0) {
       g_rb_sfx_active.store(true, std::memory_order_release);
     } else if (g_rb_sfx_active.exchange(false, std::memory_order_acq_rel)) {
@@ -3589,7 +3609,7 @@ static void BlockOnlineItem(uint32_t user, uint32_t state, uint8_t* base) {
   // the item can be chosen.
   if (doa4::rp::Lifted()) return;
   const uint16_t buttons = rex::memory::load_and_swap<uint16_t>(base + state + 4);  // XINPUT_GAMEPAD.wButtons
-  const uint32_t frame = doa4::intro_skip::Frames();
+  const uint32_t frame = doa4::np::Active() ? doa4::np::CurrentFrame() : doa4::intro_skip::Frames();
   const uint16_t kept = doa4::online_item_block::Get().Filter(buttons, frame);
   if (kept == buttons) return;
   rex::memory::store_and_swap<uint16_t>(base + state + 4, kept);

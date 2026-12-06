@@ -1375,6 +1375,53 @@ static void TestDelayPacer() {
   CHECK(rules::PacerExtraUs(std::numeric_limits<float>::max()) == 1000);
   CHECK(rules::PacerExtraUs(-std::numeric_limits<float>::infinity()) == 0);
   CHECK(rules::PacerExtraUs(std::numeric_limits<float>::quiet_NaN()) == 0);
+
+  Group("RbPacerStepUs: VSync-aware rollback pacer debt step per frame, 0 below 1.0, capped at 4200 us");
+  CHECK(rules::kRbPacerFrameUs == 16667);
+  CHECK(rules::RbPacerStepUs(0.99f) == 0);
+  CHECK(rules::RbPacerStepUs(0.0f) == 0);
+  CHECK(rules::RbPacerStepUs(-2.0f) == 0);
+  CHECK(rules::RbPacerStepUs(std::numeric_limits<float>::quiet_NaN()) == 0);
+  CHECK(rules::RbPacerStepUs(-std::numeric_limits<float>::infinity()) == 0);
+  CHECK(rules::RbPacerStepUs(1.0f) == 833);
+  CHECK(rules::RbPacerStepUs(2.0f) == 1667);
+  CHECK(rules::RbPacerStepUs(3.0f) == 2500);
+  CHECK(rules::RbPacerStepUs(5.0f) == 4167);
+  CHECK(rules::RbPacerStepUs(5.1f) == 4200);
+  CHECK(rules::RbPacerStepUs(8.0f) == 4200);
+  CHECK(rules::RbPacerStepUs(std::numeric_limits<float>::infinity()) == 4200);
+
+  Group("RollbackMenuDelay: RTT-safe lockstep delay outside fights with downward hysteresis, base_delay in fights");
+  {
+    uint8_t cur = 0;
+    // Unmeasured ping keeps base_delay
+    CHECK(rules::RollbackMenuDelay(1, false, 0.0f, &cur) == 1 && cur == 0);
+    CHECK(rules::RollbackMenuDelay(1, false, -5.0f, &cur) == 1 && cur == 0);
+    CHECK(rules::RollbackMenuDelay(1, false, std::numeric_limits<float>::quiet_NaN(), &cur) == 1 && cur == 0);
+    // 120 ms ping outside fight -> DelayFromRtt(120) = 4
+    CHECK(rules::RollbackMenuDelay(1, false, 120.0f, &cur) == 4 && cur == 4);
+    // Mild dip to 100 ms (DelayFromRtt = 3): 1-frame hysteresis holds 4 (no flapping)
+    CHECK(rules::RollbackMenuDelay(1, false, 100.0f, &cur) == 4 && cur == 4);
+    // Larger drop to 55 ms (DelayFromRtt = 2): 2 + 1 < 4 steps down to 2
+    CHECK(rules::RollbackMenuDelay(1, false, 55.0f, &cur) == 2 && cur == 2);
+    // Spike up to 150 ms (DelayFromRtt = 5): steps up immediately
+    CHECK(rules::RollbackMenuDelay(1, false, 150.0f, &cur) == 5 && cur == 5);
+    // Transient NaN / 0 ping preserves cur_menu_delay
+    CHECK(rules::RollbackMenuDelay(1, false, 0.0f, &cur) == 5 && cur == 5);
+    // Fight entry drops immediately to base_delay and clears cur
+    CHECK(rules::RollbackMenuDelay(1, true, 150.0f, &cur) == 1 && cur == 0);
+    // Fight exit re-initializes directly from current ping
+    CHECK(rules::RollbackMenuDelay(1, false, 120.0f, &cur) == 4 && cur == 4);
+    // Never drops below base_delay
+    cur = 0;
+    CHECK(rules::RollbackMenuDelay(5, false, 60.0f, &cur) == 5 && cur == 5);
+    // High ping capped at 8
+    cur = 0;
+    CHECK(rules::RollbackMenuDelay(1, false, 400.0f, &cur) == 8 && cur == 8);
+    // base_delay == 0 edge case initializes cleanly
+    cur = 0;
+    CHECK(rules::RollbackMenuDelay(0, false, 120.0f, &cur) == 4 && cur == 4);
+  }
 }
 
 // =====================================================================================================

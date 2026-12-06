@@ -195,6 +195,20 @@ inline constexpr int kManualDelayMax = 8;
 // 1545-1562; controller ruling F5): 0 below 1.0, else min(1000, lround(frames_ahead * 16667 / 60)) - that frame
 // count spread over 60 frames
 int PacerExtraUs(float frames_ahead);
+// VSync-aware rollback pacer (active fights only, active_window > 0): sub-millisecond sleeps are absorbed by 60 Hz
+// VSync idle time when GPU frame time is well below 16.67 ms, letting the faster PC drift +2..+5 frames ahead.
+// Accrue RbPacerStepUs(frames_ahead) per frame and slip one whole frame (kRbPacerFrameUs) once debt reaches a full
+// frame, resetting debt when frames_ahead drops below kRbPacerResetThreshold.
+inline constexpr int kRbPacerFrameUs = 16667;
+inline constexpr float kRbPacerResetThreshold = 0.75f;
+// 0 below 1.0 (or NaN), else min(4200, lround(frames_ahead * 16667 / 20)) (~1 full-frame stall every 10 frames at
+// +2f ahead, capped at 1 stall every 4 frames at >= +5f ahead).
+int RbPacerStepUs(float frames_ahead);
+// Rollback-mode dynamic input delay outside active fights: rollback sessions switch to lockstep (window 0) in menus,
+// character select, and victory screens, where a low fight delay (e.g. 1 frame at 120 ms RTT) would throttle menus to
+// ~30 fps. Outside fights (and once all fight frames are confirmed), raise local delay to RTT-safe lockstep delay
+// [base_delay, 8] with 1-frame downward hysteresis in *cur_menu_delay; drop immediately back to base_delay in fights.
+uint8_t RollbackMenuDelay(uint8_t base_delay, bool fight_or_unconfirmed, float ping_ms, uint8_t* cur_menu_delay);
 
 // ---- Release channel (DOA2U release_channel.c) ----
 // A tag is "<channel>-v<a.b.c>"; each number has at most 9 digits.
