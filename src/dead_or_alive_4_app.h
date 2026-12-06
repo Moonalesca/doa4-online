@@ -1001,8 +1001,22 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     const std::filesystem::path cli_game = GetTitleRuntime().GetTitlePaths().game_root.Get();
     const std::filesystem::path saved =
         doa4::PathFromUtf8(rex::cvar::Query<std::string>("doa4_game_files"));
-    const doa4::gamefiles::StartChoice choice =
+    doa4::gamefiles::StartChoice choice =
         doa4::gamefiles::ChooseStartPath(cli_game, saved, doa4::gamefiles::HasXex);
+    if (!choice.path.empty()) {
+      // Issue #39: verify default.xex SHA-1 even when --game_data_root is passed by a launcher (e.g. RecompLauncher),
+      // so a wrong disc revision (Rev 0 / JP) opens the setup screen with a clear message instead of faulting in
+      // OnPostLoadXexImage on shifted XEX tables.
+      if (doa4::gamefiles::CheckFolder(choice.path) == doa4::gamefiles::Verdict::kWrongVersion) {
+        const std::string bad_path = doa4::Utf8(choice.path);
+        REXLOG_ERROR("[doa4][SETUP] game files {}: default.xex does not match {} (expected SHA-1 {})", bad_path,
+                     doa4::gamefiles::kSupportedDisc, doa4::gamefiles::kSupportedXexSha1);
+        choice.path.clear();
+        choice.reason = "The game files in \"" + bad_path + "\" are not " +
+                        std::string(doa4::gamefiles::kSupportedDisc) + " (expected default.xex SHA-1 " +
+                        std::string(doa4::gamefiles::kSupportedXexSha1) + ").";
+      }
+    }
     if (!choice.path.empty()) {
       game_files_ = choice.path;
       game_files_from_command_line_ = choice.from_command_line;
@@ -4212,15 +4226,20 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       if (kmax) max = gate::CaptureRetailMax(std::span<const uint8_t>(kmax, doa4::costumes::kCharCount));
       for (size_t c = 0; c < doa4::rpo::catalog::kCharCount; ++c) {
         rpo_retail_models_[c].fill(255u);
+        constexpr uint32_t kXexMin = 0x82000000u, kXexMax = 0x84000000u;
         const uint32_t* list_ptr_addr =
             membase.TranslateVirtual<uint32_t*>(doa4::costumes::kListTable + 4u * uint32_t(c));
         const uint32_t list_ptr = list_ptr_addr ? rex::memory::load_and_swap<uint32_t>(list_ptr_addr) : 0;
-        const uint8_t* list_bytes = list_ptr ? membase.TranslateVirtual<uint8_t*>(list_ptr) : nullptr;
+        const uint8_t* list_bytes = (list_ptr >= kXexMin && list_ptr < kXexMax)
+                                        ? membase.TranslateVirtual<uint8_t*>(list_ptr)
+                                        : nullptr;
         rpo_retail_first_model_[c] = list_bytes ? list_bytes[0] : 0;
         const uint32_t* var_ptr_addr =
             membase.TranslateVirtual<uint32_t*>(doa4::costumes::kVarTable + 4u * uint32_t(c));
         const uint32_t var_ptr = var_ptr_addr ? rex::memory::load_and_swap<uint32_t>(var_ptr_addr) : 0;
-        const uint8_t* var_bytes = var_ptr ? membase.TranslateVirtual<uint8_t*>(var_ptr) : nullptr;
+        const uint8_t* var_bytes = (var_ptr >= kXexMin && var_ptr < kXexMax)
+                                       ? membase.TranslateVirtual<uint8_t*>(var_ptr)
+                                       : nullptr;
         const uint32_t rmax = (max && c < max->count) ? max->by_character[c] : 0u;
         if (list_bytes && var_bytes && rmax > 0u) {
           uint32_t list_idx = 0;
