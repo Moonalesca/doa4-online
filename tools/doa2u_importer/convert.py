@@ -52,6 +52,7 @@ DIFFERS = "differs from the known copy"
 NO_KNOWN_COPY = "no known copy: comparison not made"
 LOG_TAIL = 15  # cli.py:28 prints the last 15 lines of a failing step's log
 DROP_ENV = ("PYTHONPATH", "PYTHONHOME", "DOA4_EDITOR_AFS_OWNER")
+BLAS_THREAD_ENV = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _BIN = re.compile(r"runtime/doa2u-[^/]+\.bin\Z")
 PYTHON_FLAGS = ("-X", "utf8", "-E", "-s", "-B")  # issue #30: match parent isolation (-E ignores Windows PythonPath)
@@ -231,11 +232,13 @@ def route_for(character, route=None):
 
 
 def worker_environment(base, *, editor_exe, cache_dir):
-    """runtime_environment() (assets.py:15-26) plus the editor's two keys. Names are matched case-insensitively,
-    as Windows reads them."""
-    env = {k: v for k, v in base.items()
-           if k.upper() not in DROP_ENV + ("DOA4_EDITOR_EXE", "DOA4_EDITOR_CACHE", "PYTHONNOUSERSITE", "PYTHONUTF8")}
+    """runtime_environment() (assets.py:15-26) plus the editor's two keys and single-thread BLAS pins. Names are
+    matched case-insensitively, as Windows reads them."""
+    overrides = ("DOA4_EDITOR_EXE", "DOA4_EDITOR_CACHE", "PYTHONNOUSERSITE", "PYTHONUTF8") + BLAS_THREAD_ENV
+    env = {k: v for k, v in base.items() if k.upper() not in DROP_ENV + overrides}
     env.update(DOA4_EDITOR_EXE=editor_exe, DOA4_EDITOR_CACHE=cache_dir, PYTHONNOUSERSITE="1", PYTHONUTF8="1")
+    for name in BLAS_THREAD_ENV:
+        env[name] = "1"
     return env
 
 
