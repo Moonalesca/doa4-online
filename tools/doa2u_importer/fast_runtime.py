@@ -1,0 +1,711 @@
+"""In-process AFS extraction, resettable Unicorn Machine cache, skeleton cache,
+and PIL textures.png skip hook (Task 4).
+
+Stdlib-only at import time: engine modules and Unicorn are loaded lazily via
+importlib inside runtime helpers/hooks so tools/doa2u_importer stays standard
+library only on host Python and leaves third-party engine.zip untouched.
+"""
+import hashlib
+import importlib
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+_UC_X86_REG_FPCW = 246
+_UC_X86_REG_FPTAG = 247
+_UC_X86_REG_MXCSR = 249
+_SCRATCH_ZERO_RANGES = ((0x1600000, 0x4000), (0x1700400, 0x100))
+_SKELETON_FILES = ("manifest.json", "skeleton-native.bin", "axis-mapping.json")
+_SKELETON_LOG = "skeleton-native.log"
+_SKELETON_ALL_FILES = (*_SKELETON_FILES, _SKELETON_LOG)
+
+_REQUIRED_ATTRS = (
+    ("doa2u_native", ("Machine",)),
+    ("tools.doa2u_resources.cli", ("execute", "source_inspection", "build")),
+    ("tools.editor_paths", ("afs_command",)),
+    ("prepare_doa2u_conversion", ("subprocess",)),
+    ("prepare_doa2u_arm_skeleton", ("main",)),
+)
+
+
+class FastHookError(Exception):
+    """Raised when fast runtime hooks cannot validate or bind target engine modules."""
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write data to a sibling temp file and atomically replace path."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _validate_afs_entry_name(raw_record: bytes, index: int) -> str:
+    """Decode and validate an AFS 48-byte filename directory record."""
+    raw_name = raw_record[:32].split(b"\x00", 1)[0]
+    try:
+        name = raw_name.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Non-ASCII AFS entry name at index {index}: {raw_name!r}") from exc
+    if (
+        not name
+        or "/" in name
+        or "\\" in name
+        or ".." in name
+        or ":" in name
+        or os.path.isabs(name)
+    ):
+        raise ValueError(f"Unsafe AFS entry name at index {index}: {name!r}")
+    return name
+
+
+def extract_afs_entries(archive_path, out_dir, entry_indices) -> list[str]:
+    """Extract requested AFS entries into out_dir as <index:04d>_<name> atomically."""
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    out_abs = os.path.abspath(out_path)
+    written: list[str] = []
+
+    with open(archive_path, "rb") as stream:
+        head = stream.read(8)
+        if len(head) < 8 or head[:4] != b"AFS\0":
+            raise ValueError(f"Not an AFS archive: {archive_path}")
+        count = struct.unpack_from("<I", head, 4)[0]
+        stream.seek(0, 2)
+        file_size = stream.tell()
+        if 8 + 8 * count > file_size:
+            raise ValueError(f"Truncated AFS entry table in {archive_path}")
+
+        dir_off = 0
+        dir_size = 0
+        if 8 + 8 * count + 8 <= file_size:
+            stream.seek(8 + 8 * count)
+            dir_off, dir_size = struct.unpack("<II", stream.read(8))
+
+        for raw_idx in entry_indices:
+            if isinstance(raw_idx, bool):
+                raise ValueError(f"Invalid AFS entry index: {raw_idx!r}")
+            idx = int(raw_idx)
+            if not 0 <= idx < count:
+                raise ValueError(f"AFS entry index {idx} out of range (count={count})")
+
+            stream.seek(8 + 8 * idx)
+            entry_bytes = stream.read(8)
+            if len(entry_bytes) != 8:
+                raise ValueError(f"Truncated AFS entry descriptor at index {idx}")
+            offset, size = struct.unpack("<II", entry_bytes)
+            if offset + size > file_size:
+                raise ValueError(
+                    f"AFS entry {idx} exceeds archive size ({offset + size:#x} > {file_size:#x})"
+                )
+
+            if dir_off:
+                rec_end = dir_off + 48 * (idx + 1)
+                if 48 * (idx + 1) > dir_size or rec_end > file_size:
+                    raise ValueError(f"Truncated AFS filename directory at index {idx}")
+                stream.seek(dir_off + 48 * idx)
+                rec = stream.read(48)
+                if len(rec) != 48:
+                    raise ValueError(f"Truncated AFS filename record at index {idx}")
+                out_name = f"{idx:04d}_{_validate_afs_entry_name(rec, idx)}"
+            else:
+                out_name = f"{idx:04d}.bin"
+
+            dest = out_path / out_name
+            if os.path.dirname(os.path.abspath(dest)) != out_abs:
+                raise ValueError(f"Refusing path outside output directory: {dest}")
+
+            stream.seek(offset)
+            payload = stream.read(size)
+            if len(payload) != size:
+                raise ValueError(f"Short read on AFS entry {idx} ({len(payload)} != {size})")
+            _atomic_write_bytes(dest, payload)
+            written.append(str(dest))
+
+    return written
+
+
+def _xbe_writable_ranges(raw: bytes) -> list[tuple[int, int]]:
+    """Return (va, size) spans for writable or BSS sections in an XBE image."""
+    if not raw or len(raw) < 0x124 or raw[:4] != b"XBEH":
+        return []
+    base = struct.unpack_from("<I", raw, 0x104)[0]
+    count, table = struct.unpack_from("<II", raw, 0x11C)
+    table_off = table - base
+    if table_off < 0 or table_off + 56 * count > len(raw):
+        return []
+    ranges: list[tuple[int, int]] = []
+    for i in range(count):
+        flags, va, vsize, _off, n = struct.unpack_from("<5I", raw, table_off + 56 * i)
+        if (flags & 1) or vsize > n:
+            size = max(vsize, n)
+            if size > 0:
+                ranges.append((va, size))
+    return ranges
+
+
+class MachineCache:
+    """Cache one initialized doa2u_native.Machine and reset writable XBE RAM between calls."""
+
+    def __init__(self, machine_cls=None, *, doa2u_native_mod=None, reg_const=None):
+        self._machine_cls = machine_cls
+        self._doa2u_native_mod = doa2u_native_mod
+        self._reg_const = reg_const
+        self._key = None
+        self._machine = None
+        self._snapshots: tuple[tuple[int, bytes], ...] = ()
+        self._scratch_zeros = tuple((addr, bytes(size)) for addr, size in _SCRATCH_ZERO_RANGES)
+
+    def _regs(self) -> tuple[int, int, int]:
+        rc = self._reg_const
+        if rc is None:
+            try:
+                rc = importlib.import_module("unicorn.x86_const")
+            except ImportError:
+                return _UC_X86_REG_MXCSR, _UC_X86_REG_FPCW, _UC_X86_REG_FPTAG
+        return (
+            getattr(rc, "UC_X86_REG_MXCSR", _UC_X86_REG_MXCSR),
+            getattr(rc, "UC_X86_REG_FPCW", _UC_X86_REG_FPCW),
+            getattr(rc, "UC_X86_REG_FPTAG", _UC_X86_REG_FPTAG),
+        )
+
+    def _resolve_xbe_key(self):
+        env_xbe = os.environ.get("DOA2U_SOURCE_XBE")
+        if env_xbe:
+            xbe_path = env_xbe
+        elif self._doa2u_native_mod is not None and hasattr(self._doa2u_native_mod, "ROOT"):
+            xbe_path = os.path.join(
+                str(self._doa2u_native_mod.ROOT),
+                "reference",
+                "doa2u_workspace",
+                "original",
+                "DOA2.xbe",
+            )
+        else:
+            xbe_path = None
+
+        if xbe_path is not None:
+            try:
+                st = os.stat(xbe_path)
+            except OSError:
+                if env_xbe or self._doa2u_native_mod is not None:
+                    return None
+            else:
+                return (os.path.normcase(os.path.abspath(xbe_path)), st.st_size, st.st_mtime_ns)
+        return ("__in_memory__", id(self._machine_cls))
+
+    def _init_pose_if_needed(self, machine) -> None:
+        if not callable(getattr(machine, "run", None)) or getattr(machine, "pose_initialized", False):
+            return
+        try:
+            code_bytes = bytes(machine.u.mem_read(0x283730, 4))
+        except Exception:
+            return
+        if code_bytes == b"\x00\x00\x00\x00":
+            return
+        un_mod = importlib.import_module("unicorn")
+        reg_mod = importlib.import_module("unicorn.x86_const")
+        machine.run(0x283730, [], 20000000)
+        machine.run(0x2841A0, [])
+        machine.u.mem_write(0x1700300, b"\xd9\xee\xc3")
+
+        def terrain(u, address, size, extra):
+            sp = u.reg_read(reg_mod.UC_X86_REG_ESP)
+            dest = struct.unpack("<I", u.mem_read(sp + 16, 4))[0]
+            u.mem_write(dest, struct.pack("<3f", 0.0, 1.0, 0.0))
+            u.reg_write(reg_mod.UC_X86_REG_EIP, 0x1700300)
+
+        machine.u.hook_add(un_mod.UC_HOOK_CODE, terrain, begin=0x145240, end=0x145240)
+        machine.pose_initialized = True
+
+    def acquire(self):
+        """Return a clean initialized Machine instance, resetting RAM/registers on reuse."""
+        key = self._resolve_xbe_key()
+        if self._machine is not None and key is not None and key == self._key:
+            u = self._machine.u
+            for addr, zeros in self._scratch_zeros:
+                u.mem_write(addr, zeros)
+            for va, data in self._snapshots:
+                u.mem_write(va, data)
+            mxcsr, fpcw, fptag = self._regs()
+            u.reg_write(mxcsr, 0x1F80)
+            u.reg_write(fpcw, 0x27F)
+            u.reg_write(fptag, 0xFFFF)
+            return self._machine
+
+        machine_cls = self._machine_cls
+        if machine_cls is None:
+            native_mod = self._doa2u_native_mod or importlib.import_module("doa2u_native")
+            machine_cls = native_mod.Machine
+
+        machine = machine_cls()
+        self._init_pose_if_needed(machine)
+        raw = getattr(machine, "raw", b"")
+        snapshots = []
+        for va, size in _xbe_writable_ranges(raw):
+            snapshots.append((va, bytes(machine.u.mem_read(va, size))))
+        self._snapshots = tuple(snapshots)
+        self._machine = machine
+        self._key = key
+        return machine
+
+
+def _validate_cache_key(cache_key: str) -> str:
+    if (
+        not isinstance(cache_key, str)
+        or not cache_key
+        or "/" in cache_key
+        or "\\" in cache_key
+        or ".." in cache_key
+        or cache_key in (".", "..")
+    ):
+        raise ValueError(f"Invalid skeleton cache key: {cache_key!r}")
+    return cache_key
+
+
+class SkeletonCache:
+    """Atomic cross-process cache for character skeleton probe outputs."""
+
+    def __init__(self, cache_root):
+        self.root = Path(cache_root)
+
+    @staticmethod
+    def key(character: int, mode: int, flags: int, twist, cal_sha256: str, profile_key: str) -> str:
+        """Compute deterministic SHA-256 key for skeleton generation inputs."""
+        payload = json.dumps(
+            {
+                "c": int(character),
+                "mode": int(mode),
+                "flags": int(flags),
+                "twist": [int(v) for v in twist],
+                "cal": str(cal_sha256),
+                "profile": str(profile_key),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
+    def try_restore(self, cache_key: str, skel_dir, native_log) -> bool:
+        """Restore cached skeleton artifacts if ready.json and all file sizes verify."""
+        entry_dir = self.root / _validate_cache_key(cache_key)
+        ready_path = entry_dir / "ready.json"
+        if not ready_path.is_file():
+            return False
+        try:
+            meta = json.loads(ready_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return False
+
+        sizes = meta.get("files") if isinstance(meta, dict) else None
+        if not isinstance(sizes, dict):
+            return False
+
+        loaded: dict[str, bytes] = {}
+        for name in _SKELETON_ALL_FILES:
+            expected_size = sizes.get(name)
+            if type(expected_size) is not int or expected_size < 0:
+                return False
+            src = entry_dir / name
+            try:
+                data = src.read_bytes()
+            except OSError:
+                return False
+            if len(data) != expected_size:
+                return False
+            loaded[name] = data
+
+        skel_path = Path(skel_dir)
+        log_path = Path(native_log)
+        skel_path.mkdir(parents=True, exist_ok=True)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        for name in _SKELETON_FILES:
+            _atomic_write_bytes(skel_path / name, loaded[name])
+        _atomic_write_bytes(log_path, loaded[_SKELETON_LOG])
+        return True
+
+    def store(self, cache_key: str, skel_dir, native_log) -> None:
+        """Atomically publish skeleton artifacts into <root>/<key>/."""
+        key = _validate_cache_key(cache_key)
+        entry_dir = self.root / key
+        if (entry_dir / "ready.json").is_file():
+            return
+
+        skel_path = Path(skel_dir)
+        log_path = Path(native_log)
+        payloads: dict[str, bytes] = {}
+        for name in _SKELETON_FILES:
+            payloads[name] = (skel_path / name).read_bytes()
+        payloads[_SKELETON_LOG] = log_path.read_bytes()
+
+        self.root.mkdir(parents=True, exist_ok=True)
+        tmp_dir = self.root / f".tmp-{key[:16]}-{uuid.uuid4().hex[:8]}"
+        tmp_dir.mkdir(parents=True, exist_ok=False)
+        try:
+            sizes = {}
+            for name, data in payloads.items():
+                (tmp_dir / name).write_bytes(data)
+                sizes[name] = len(data)
+            (tmp_dir / "ready.json").write_text(
+                json.dumps({"format": 1, "files": sizes}, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            for attempt in range(10):
+                try:
+                    os.rename(tmp_dir, entry_dir)
+                    break
+                except FileExistsError:
+                    if (entry_dir / "ready.json").is_file():
+                        return
+                    raise
+                except PermissionError:
+                    if (entry_dir / "ready.json").is_file():
+                        return
+                    if attempt == 9:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
+        finally:
+            if tmp_dir.exists():
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _norm_cmd_parts(parts) -> list[str]:
+    return [
+        os.path.normcase(os.path.abspath(p)) if ("/" in p or "\\" in p) else os.path.normcase(p)
+        for p in parts
+    ]
+
+
+def _match_afs_extract(command, editor_paths_mod):
+    """Return (archive_path, out_dir, entry_indices) if command invokes AFS --extract."""
+    if not command or isinstance(command, (str, bytes)):
+        return None
+    cmd = [str(part) for part in command]
+
+    env_exe = os.environ.get("DOA4_EDITOR_EXE")
+    if len(cmd) >= 4 and cmd[1] == "--extract":
+        cmd0_base = os.path.basename(cmd[0]).lower()
+        if cmd0_base == "doa4charactereditor.exe" or (
+            env_exe and os.path.normcase(os.path.abspath(cmd[0])) == os.path.normcase(os.path.abspath(env_exe))
+        ):
+            return cmd[2], cmd[3], [int(x) for x in cmd[4:]]
+
+    try:
+        prefix = [str(part) for part in editor_paths_mod.afs_command()]
+    except ValueError:
+        prefix = []
+    if prefix and len(cmd) >= len(prefix) + 3 and cmd[len(prefix)] == "--extract":
+        if _norm_cmd_parts(cmd[:len(prefix)]) == _norm_cmd_parts(prefix):
+            idx_start = len(prefix) + 1
+            return cmd[idx_start], cmd[idx_start + 1], [int(x) for x in cmd[idx_start + 2:]]
+
+    return None
+
+
+def _file_sha256_cached(cache: dict, path: Path) -> str:
+    resolved = str(path.resolve())
+    st = os.stat(resolved)
+    sig = (os.path.normcase(resolved), st.st_size, st.st_mtime_ns)
+    cached = cache.get(sig[0])
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    digest = hashlib.sha256(Path(resolved).read_bytes()).hexdigest()
+    cache[sig[0]] = (sig, digest)
+    return digest
+
+
+class RuntimeHandle:
+    """Handle returned by install_runtime_hooks() to update caches or restore patches."""
+
+    def __init__(self, machine_cache: MachineCache, skel_cache: SkeletonCache | None, originals: list[tuple[object, str, object]]):
+        self.machine_cache = machine_cache
+        self.skel_cache = skel_cache
+        self._originals = originals
+        self._restored = False
+
+    def set_skel_cache(self, path) -> None:
+        """Update or disable the active SkeletonCache directory (Ruling P1)."""
+        if path is None:
+            self.skel_cache = None
+            return
+        norm = os.path.normcase(os.path.abspath(os.fspath(path)))
+        if self.skel_cache is not None:
+            cur = os.path.normcase(os.path.abspath(self.skel_cache.root))
+            if cur == norm:
+                return
+        self.skel_cache = SkeletonCache(path)
+
+    def restore(self) -> None:
+        """Restore all monkeypatched engine attributes cleanly."""
+        if self._restored:
+            return
+        for target, attr, orig in reversed(self._originals):
+            setattr(target, attr, orig)
+        self._restored = True
+
+
+def _load_required_modules(modules):
+    loaded = {}
+    for mod_name, _attrs in _REQUIRED_ATTRS:
+        if modules is None:
+            try:
+                loaded[mod_name] = importlib.import_module(mod_name)
+            except ImportError as exc:
+                raise FastHookError(f"cannot import {mod_name}: {exc}") from exc
+        else:
+            if mod_name not in modules or modules[mod_name] is None:
+                raise FastHookError(f"missing module {mod_name!r}")
+            loaded[mod_name] = modules[mod_name]
+
+    for mod_name, attrs in _REQUIRED_ATTRS:
+        mod = loaded[mod_name]
+        for attr in attrs:
+            val = getattr(mod, attr, None)
+            if attr == "subprocess":
+                if val is None or not callable(getattr(val, "run", None)):
+                    raise FastHookError(f"{mod_name}.subprocess missing required callable 'run'")
+            elif not callable(val):
+                raise FastHookError(f"{mod_name} missing required callable attribute {attr!r}")
+    return loaded
+
+
+def install_runtime_hooks(skel_cache_dir=None, *, modules=None) -> RuntimeHandle:
+    """Install in-process AFS, MachineCache, SkeletonCache, and textures.png skip hooks."""
+    loaded = _load_required_modules(modules)
+    native_mod = loaded["doa2u_native"]
+    cli_mod = loaded["tools.doa2u_resources.cli"]
+    editor_paths_mod = loaded["tools.editor_paths"]
+    prep_conv_mod = loaded["prepare_doa2u_conversion"]
+
+    orig_machine = native_mod.Machine
+    orig_cli_execute = cli_mod.execute
+    orig_cli_inspection = cli_mod.source_inspection
+    orig_cli_build = cli_mod.build
+    subproc_obj = prep_conv_mod.subprocess
+    orig_subproc_run = subproc_obj.run
+
+    machine_cache = MachineCache(orig_machine, doa2u_native_mod=native_mod)
+    skel_cache = SkeletonCache(skel_cache_dir) if skel_cache_dir is not None else None
+    cal_sha_cache: dict[str, tuple[tuple[str, int, int], str]] = {}
+    build_state = threading.local()
+
+    def machine_factory():
+        return machine_cache.acquire()
+
+    def hooked_subproc_run(*args, **kwargs):
+        cmd = args[0] if args else kwargs.get("args")
+        matched = _match_afs_extract(cmd, editor_paths_mod)
+        if matched is None:
+            return orig_subproc_run(*args, **kwargs)
+        archive, out_dir, indices = matched
+        extract_afs_entries(archive, out_dir, indices)
+        wants_text = bool(kwargs.get("text") or kwargs.get("encoding") or kwargs.get("universal_newlines"))
+        empty = "" if wants_text else b""
+        if kwargs.get("capture_output") or kwargs.get("stdout") == subprocess.PIPE:
+            return subprocess.CompletedProcess(cmd, 0, stdout=empty, stderr=empty)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def hooked_cli_execute(command, log):
+        matched = _match_afs_extract(command, editor_paths_mod)
+        if matched is not None:
+            archive, out_dir, indices = matched
+            written = extract_afs_entries(archive, out_dir, indices)
+            log_path = Path(log)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text(
+                f"Extracted {len(written)} AFS entries in-process from {archive}\n",
+                encoding="utf-8",
+            )
+            return
+        return orig_cli_execute(command, log)
+
+    def fast_source_inspection(spec, out, logs):
+        save_fn = getattr(cli_mod, "save", None)
+        script_fn = getattr(cli_mod, "script", None)
+        if not callable(save_fn) or not callable(script_fn):
+            raise FastHookError("tools.doa2u_resources.cli missing required 'save' or 'script'")
+
+        out_path = Path(out)
+        logs_path = Path(logs)
+        source = spec["source"]
+        config = out_path / "source-settings.json"
+        settings = dict(
+            asset=source["asset"],
+            character=source["character"],
+            costume_index=source.get("internal_index"),
+            output=str(out_path / "source"),
+        )
+        if spec.get("source_directory"):
+            settings["source_directory"] = spec["source_directory"]
+        if source.get("archive_entries") is not None:
+            settings["archive_entries"] = source["archive_entries"]
+        if "menu_costume" in source:
+            settings["menu_costume"] = source["menu_costume"]
+        if "menu_variant" in source:
+            settings["menu_variant"] = source["menu_variant"]
+        save_fn(config, settings)
+        script_fn("research/prepare_doa2u_conversion.py", config, logs_path / "source.log")
+
+        info = json.loads((out_path / "source/source.json").read_text(encoding="utf-8"))
+        for entry in info["inputs"]:
+            expected = source.get(entry["name"].split(".")[-1] + "_sha256")
+            if expected and entry["input_sha256"] != expected:
+                raise ValueError("Recipe source hash differs from the archive inventory")
+
+        formats_mod = importlib.import_module("tools.doa2u_resources.formats")
+        layout_mod = importlib.import_module("doa2u_layout")
+        asset = source["asset"]
+        xpr_obj = formats_mod.Xpr((out_path / "source" / (asset + "-resolved.xpr")).read_bytes())
+        cat_obj = formats_mod.Cat((out_path / "source" / (asset + ".cat")).read_bytes())
+        plan = layout_mod.layout(xpr_obj, cat_obj)
+
+        arm_rules = None
+        if spec.get("upper_arm_frame", "whole_arm") == "whole_arm":
+            root_path = getattr(cli_mod, "ROOT", None)
+            if root_path is not None:
+                recomp_scripts = str(Path(root_path) / "recomp/scripts")
+                if os.path.isdir(recomp_scripts) and recomp_scripts not in sys.path:
+                    sys.path.insert(0, recomp_scripts)
+            arm_roll_mod = importlib.import_module("doa2u_arm_roll_package")
+            arm_rules = arm_roll_mod.derive_rules(xpr_obj, cat_obj, plan)
+
+        chain_writer_mod = importlib.import_module("doa2u_chain_writer")
+        chain_writer_mod.costume_physics(cat_obj, plan["ids"])
+
+        report = dict(
+            source=source,
+            visual_description=spec["visual_description"],
+            native_lookup=info["source_slot"],
+            layout=plan,
+            upper_arm_frame=spec.get("upper_arm_frame", "whole_arm"),
+            arm_roll_preflight=arm_rules,
+            note="Internal resource index is not a displayed costume ordinal. Compare textures/rendering with the intended outfit.",
+        )
+        save_fn(out_path / "inspection.json", report)
+        print(
+            f'Inspected {asset}: {len(plan["ids"])} output meshes, {len(plan["fitted"])} fitted meshes; textures: {out_path / "textures.png"}',
+            flush=True,
+        )
+        return out_path / "source"
+
+    originals: list[tuple[object, str, object]] = []
+    handle = RuntimeHandle(machine_cache, skel_cache, originals)
+
+    def fast_build(spec, out, validation="full"):
+        active_skel_cache = handle.skel_cache
+        if active_skel_cache is None:
+            return orig_cli_build(spec, out, validation)
+
+        out_path = Path(out)
+        cur_script = cli_mod.script
+        cur_execute = cli_mod.execute
+        state = {"hit": False, "cache_key": None, "skel_dir": None, "native_log": None}
+        prev_state = getattr(build_state, "active", None)
+        build_state.active = state
+
+        def skel_script(name, config, log, mode=None):
+            st = getattr(build_state, "active", None)
+            if st is None or Path(name).stem != "prepare_doa2u_arm_skeleton" or mode not in ("prepare", "analyze"):
+                return cur_script(name, config, log, mode)
+
+            log_path = Path(log)
+            if mode == "prepare":
+                cfg_data = json.loads(Path(config).read_text(encoding="utf-8"))
+                root_path = Path(getattr(cli_mod, "ROOT", Path(".")))
+                cat_path = root_path / cfg_data["source_cat"]
+                cal_path = root_path / cfg_data["calibration"]
+                skel_dir = root_path / cfg_data["output"]
+                native_log = log_path.parent / _SKELETON_LOG
+
+                formats_mod = importlib.import_module("tools.doa2u_resources.formats")
+                cat_obj = formats_mod.Cat(cat_path.read_bytes())
+                character = cfg_data["character"]
+                mode_op = next(c["operand"] for c in cat_obj.commands if c["opcode"] == -1)
+                flags = machine_cache.acquire().joint_frame_flags(character, cat_obj)
+                cal_sha = _file_sha256_cached(cal_sha_cache, cal_path)
+                profile_key = json.loads((out_path / "game-version.json").read_text(encoding="utf-8"))["key"]
+                cache_key = active_skel_cache.key(
+                    character,
+                    mode_op,
+                    flags,
+                    cfg_data["target_twist_bytes"],
+                    cal_sha,
+                    profile_key,
+                )
+                if active_skel_cache.try_restore(cache_key, skel_dir, native_log):
+                    st["hit"] = True
+                    log_path.parent.mkdir(parents=True, exist_ok=True)
+                    log_path.write_text("Skeleton cache hit\n", encoding="utf-8")
+                    return
+                st["hit"] = False
+                st["cache_key"] = cache_key
+                st["skel_dir"] = skel_dir
+                st["native_log"] = native_log
+                return cur_script(name, config, log, mode)
+
+            if st["hit"]:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                log_path.write_text("Skeleton cache hit\n", encoding="utf-8")
+                return
+
+            result = cur_script(name, config, log, mode)
+            if st["cache_key"] and st["native_log"] is not None and st["native_log"].is_file():
+                if "RESULT failures=0" in st["native_log"].read_text(encoding="utf-8", errors="replace"):
+                    active_skel_cache.store(st["cache_key"], st["skel_dir"], st["native_log"])
+            return result
+
+        def skel_execute(command, log):
+            st = getattr(build_state, "active", None)
+            if st is not None and st["hit"] and "--skeleton-batch" in [str(part) for part in command]:
+                return
+            return cur_execute(command, log)
+
+        cli_mod.script = skel_script
+        cli_mod.execute = skel_execute
+        try:
+            return orig_cli_build(spec, out, validation)
+        finally:
+            cli_mod.script = cur_script
+            cli_mod.execute = cur_execute
+            build_state.active = prev_state
+
+    # Apply all patches only after validation succeeded (atomic fail-closed).
+    originals.append((native_mod, "Machine", orig_machine))
+    native_mod.Machine = machine_factory
+
+    seen_objs = {id(native_mod)}
+    for candidate in (*loaded.values(), *list(sys.modules.values())):
+        if candidate is None or id(candidate) in seen_objs:
+            continue
+        seen_objs.add(id(candidate))
+        if getattr(candidate, "Machine", None) is orig_machine:
+            originals.append((candidate, "Machine", orig_machine))
+            candidate.Machine = machine_factory
+
+    originals.append((subproc_obj, "run", orig_subproc_run))
+    subproc_obj.run = hooked_subproc_run
+
+    originals.append((cli_mod, "execute", orig_cli_execute))
+    cli_mod.execute = hooked_cli_execute
+
+    originals.append((cli_mod, "source_inspection", orig_cli_inspection))
+    cli_mod.source_inspection = fast_source_inspection
+
+    originals.append((cli_mod, "build", orig_cli_build))
+    cli_mod.build = fast_build
+
+    return handle

@@ -1128,5 +1128,682 @@ class FastFitTests(unittest.TestCase):
         self.assertEqual(fake_mod.neutral_fit(None, None, None), ("orig-weights", "orig-local"))
 
 
+def _build_afs_with_names(entries_with_names, order, include_dir=True):
+    """Build a synthetic AFS archive with optional trailing 48-byte filename directory table."""
+    count = len(entries_with_names)
+    head = 8 + 8 * count + (8 if include_dir else 0)
+    pos = (head + 0x7FF) & ~0x7FF
+    offsets = [0] * count
+    blob = bytearray()
+    for idx in order:
+        _, payload = entries_with_names[idx]
+        offsets[idx] = pos + len(blob)
+        blob += payload + bytes(-len(payload) % 0x800)
+    dir_off = pos + len(blob) if include_dir else 0
+    dir_size = 48 * count if include_dir else 0
+    header = bytearray(b"AFS\0" + struct.pack("<I", count))
+    for i, (_, payload) in enumerate(entries_with_names):
+        header += struct.pack("<II", offsets[i], len(payload))
+    if include_dir:
+        header += struct.pack("<II", dir_off, dir_size)
+    header += bytes(pos - len(header))
+    tail = bytearray()
+    if include_dir:
+        for name, _ in entries_with_names:
+            raw_name = name.encode("ascii")
+            rec = bytearray(48)
+            rec[:min(32, len(raw_name))] = raw_name[:32]
+            tail += rec
+    return bytes(header + blob + tail)
+
+
+def _build_synthetic_runtime_xbe(data_init=b"\x11\x22\x33\x44" * 16):
+    """Build a minimal synthetic XBE with a read-only .text section and a writable .data+BSS section."""
+    base = 0x10000
+    sec_tab = 0x180
+    text_off, text_va, text_vsize = 0x400, 0x11000, 0x100
+    data_off, data_va, data_vsize = 0x600, 0x500000, 0x400
+    total = data_off + len(data_init)
+    raw = bytearray(total)
+    raw[0:4] = b"XBEH"
+    struct.pack_into("<I", raw, 0x104, base)
+    struct.pack_into("<II", raw, 0x11C, 2, base + sec_tab)
+    # Section 0: .text (read-only/executable, flags=0x16)
+    struct.pack_into("<5I", raw, sec_tab, 0x16, text_va, text_vsize, text_off, text_vsize)
+    raw[text_off:text_off + text_vsize] = b"\x90" * text_vsize
+    # Section 1: .data (writable + BSS, flags=0x7)
+    struct.pack_into("<5I", raw, sec_tab + 56, 0x7, data_va, data_vsize, data_off, len(data_init))
+    raw[data_off:data_off + len(data_init)] = data_init
+    return bytes(raw)
+
+
+class FastRuntimeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="t_d2u_fast_rt_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_stdlib_only_import(self):
+        path = os.path.join(ROOT, "tools", "doa2u_importer", "fast_runtime.py")
+        with open(path, encoding="utf-8") as f:
+            tree = ast.parse(f.read(), path)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                mods = [a.name.split(".")[0] for a in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    continue
+                mods = [node.module.split(".")[0]]
+            else:
+                continue
+            for mod in mods:
+                self.assertIn(mod, sys.stdlib_module_names, f"fast_runtime.py imports non-stdlib module {mod!r}")
+
+        code = "\n".join((
+            "import sys",
+            f"sys.path.insert(0, {ROOT!r})",
+            "import tools.doa2u_importer.fast_runtime",
+            "for mod in ('numpy', 'unicorn', 'PIL'):",
+            "    assert mod not in sys.modules, f'{mod} eagerly imported'",
+        ))
+        res = subprocess.run([sys.executable, "-X", "utf8", "-E", "-s", "-B", "-c", code], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+
+    def test_extract_afs_entries_writes_indexed_names_and_rejects_traversal(self):
+        from tools.doa2u_importer import fast_runtime
+
+        entries = [
+            ("kas00.xpr", b"XPR-PAYLOAD-0" * 5),
+            ("skip.bin", b"SHOULD-NOT-EXTRACT"),
+            ("kas00.cat", b"CAT-PAYLOAD-2" * 3),
+        ]
+        afs_path = _put(os.path.join(self.tmp, "datadvd.afs"), _build_afs_with_names(entries, order=[2, 0, 1]))
+        out_dir = os.path.join(self.tmp, "out")
+        written = fast_runtime.extract_afs_entries(afs_path, out_dir, [2, 0])
+        self.assertEqual(
+            [os.path.basename(p) for p in written],
+            ["0002_kas00.cat", "0000_kas00.xpr"],
+        )
+        self.assertEqual(sorted(os.listdir(out_dir)), ["0000_kas00.xpr", "0002_kas00.cat"])
+        with open(os.path.join(out_dir, "0002_kas00.cat"), "rb") as f:
+            self.assertEqual(f.read(), entries[2][1])
+        with open(os.path.join(out_dir, "0000_kas00.xpr"), "rb") as f:
+            self.assertEqual(f.read(), entries[0][1])
+
+        # Archive without trailing directory table falls back to <index:04d>.bin
+        nodir_path = _put(os.path.join(self.tmp, "nodir.afs"), _build_afs_with_names(entries, order=[0, 1, 2], include_dir=False))
+        nodir_out = os.path.join(self.tmp, "out_nodir")
+        written_nodir = fast_runtime.extract_afs_entries(nodir_path, nodir_out, [1])
+        self.assertEqual([os.path.basename(p) for p in written_nodir], ["0001.bin"])
+        with open(written_nodir[0], "rb") as f:
+            self.assertEqual(f.read(), entries[1][1])
+
+        # Path traversal names must be rejected
+        for bad_name in ("../evil.xpr", "sub/evil.xpr", "sub\\evil.xpr", "C:evil.xpr", ""):
+            bad_afs = _put(
+                os.path.join(self.tmp, f"bad_{abs(hash(bad_name))}.afs"),
+                _build_afs_with_names([(bad_name, b"evil")], order=[0]),
+            )
+            bad_out = os.path.join(self.tmp, "bad_out")
+            with self.subTest(bad_name=bad_name):
+                with self.assertRaises(ValueError):
+                    fast_runtime.extract_afs_entries(bad_afs, bad_out, [0])
+
+    def test_machine_cache_resets_dirty_memory_and_registers_between_acquires(self):
+        from tools.doa2u_importer import fast_runtime
+
+        data_init = b"\xAB\xCD\xEF\x01" * 16
+        xbe_bytes = _build_synthetic_runtime_xbe(data_init)
+        xbe_path = _put(os.path.join(self.tmp, "DOA2.xbe"), xbe_bytes)
+        xbe_path2 = _put(os.path.join(self.tmp, "DOA2_other.xbe"), xbe_bytes)
+
+        init_calls = 0
+
+        class MockUc:
+            def __init__(self):
+                self.mem = bytearray(0x4000000)
+                self.regs = {}
+                self.reg_writes = []
+
+            def mem_map(self, addr, size):
+                pass
+
+            def mem_read(self, addr, size):
+                return bytes(self.mem[addr:addr + size])
+
+            def mem_write(self, addr, data):
+                self.mem[addr:addr + len(data)] = data
+
+            def reg_write(self, reg_id, val):
+                self.regs[reg_id] = val
+                self.reg_writes.append((reg_id, val))
+
+        class MockMachine:
+            def __init__(self):
+                nonlocal init_calls
+                init_calls += 1
+                with open(os.environ["DOA2U_SOURCE_XBE"], "rb") as f:
+                    self.raw = f.read()
+                self.u = MockUc()
+                self.u.mem_map(0, 0x4000000)
+                base = struct.unpack_from("<I", self.raw, 0x104)[0]
+                count, table = struct.unpack_from("<II", self.raw, 0x11C)
+                for i in range(count):
+                    _, va, _, off, n = struct.unpack_from("<5I", self.raw, table - base + 56 * i)
+                    if n:
+                        self.u.mem_write(va, self.raw[off:off + n])
+                self.u.reg_write(249, 0x1F80)
+                self.u.reg_write(246, 0x27F)
+                self.u.reg_write(247, 0xFFFF)
+
+        cache = fast_runtime.MachineCache(MockMachine)
+        with mock.patch.dict(os.environ, {"DOA2U_SOURCE_XBE": xbe_path}):
+            m1 = cache.acquire()
+            self.assertEqual(init_calls, 1)
+            # Dirty writable .data, .data BSS, scratch regions, and FPU/SSE control registers
+            m1.u.mem_write(0x500004, b"\xDE\xAD\xBE\xEF")
+            m1.u.mem_write(0x500280, b"\x99" * 32)
+            m1.u.mem_write(0x1600040, b"\x77" * 64)
+            m1.u.mem_write(0x1700400, b"\x55" * 16)
+            m1.u.reg_writes.clear()
+            m1.u.reg_write(249, 0)
+            m1.u.reg_write(246, 0)
+            m1.u.reg_write(247, 0)
+
+            m2 = cache.acquire()
+            self.assertIs(m2, m1)
+            self.assertEqual(init_calls, 1)
+            self.assertEqual(m2.u.mem_read(0x500000, len(data_init)), data_init)
+            self.assertEqual(m2.u.mem_read(0x500280, 32), bytes(32))
+            self.assertEqual(m2.u.mem_read(0x1600040, 64), bytes(64))
+            self.assertEqual(m2.u.mem_read(0x1700400, 16), bytes(16))
+            self.assertEqual(m2.u.regs[249], 0x1F80)
+            self.assertEqual(m2.u.regs[246], 0x27F)
+            self.assertEqual(m2.u.regs[247], 0xFFFF)
+
+            # Updating XBE mtime/size invalidates cached Machine
+            st = os.stat(xbe_path)
+            os.utime(xbe_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+            m3 = cache.acquire()
+            self.assertIsNot(m3, m1)
+            self.assertEqual(init_calls, 2)
+
+        # Changing XBE path invalidates cached Machine
+        with mock.patch.dict(os.environ, {"DOA2U_SOURCE_XBE": xbe_path2}):
+            m4 = cache.acquire()
+            self.assertIsNot(m4, m3)
+            self.assertEqual(init_calls, 3)
+
+    def test_skeleton_cache_hit_miss_and_concurrent_race(self):
+        import threading
+        from tools.doa2u_importer import fast_runtime
+
+        cache_root = os.path.join(self.tmp, "skel_cache")
+        cache = fast_runtime.SkeletonCache(cache_root)
+        k1 = cache.key(5, 2, 3, [5, 4], "a" * 64, "retail")
+        k2 = cache.key(5, 2, 3, [5, 5], "a" * 64, "retail")
+        self.assertEqual(len(k1), 64)
+        self.assertNotEqual(k1, k2)
+
+        miss_dir = os.path.join(self.tmp, "miss_skel")
+        miss_log = os.path.join(self.tmp, "miss_logs", "skeleton-native.log")
+        self.assertFalse(cache.try_restore(k1, miss_dir, miss_log))
+
+        src_skel = os.path.join(self.tmp, "src_skel")
+        src_log = os.path.join(self.tmp, "src_logs", "skeleton-native.log")
+        files = {
+            "manifest.json": b'{"source_poses": [1, 2]}\n',
+            "skeleton-native.bin": b"\x00\x01\x02\x03" * 64,
+            "axis-mapping.json": b'[{"bone": 0}]\n',
+        }
+        for name, payload in files.items():
+            _put(os.path.join(src_skel, name), payload)
+        log_bytes = b"PASS: write new probe result\nRESULT failures=0 mode=--skeleton-batch\n"
+        _put(src_log, log_bytes)
+
+        cache.store(k1, src_skel, src_log)
+
+        hit_dir = os.path.join(self.tmp, "hit_skel")
+        hit_log = os.path.join(self.tmp, "hit_logs", "skeleton-native.log")
+        self.assertTrue(cache.try_restore(k1, hit_dir, hit_log))
+        for name, payload in files.items():
+            with open(os.path.join(hit_dir, name), "rb") as f:
+                self.assertEqual(f.read(), payload)
+        with open(hit_log, "rb") as f:
+            self.assertEqual(f.read(), log_bytes)
+
+        # Truncated/corrupt cached file must fail closed (return False)
+        with open(os.path.join(cache_root, k1, "skeleton-native.bin"), "wb") as f:
+            f.write(b"truncated")
+        self.assertFalse(cache.try_restore(k1, os.path.join(self.tmp, "bad_skel"), os.path.join(self.tmp, "bad.log")))
+
+        # Concurrent 4-thread race on the same key
+        race_key = cache.key(6, 2, 1, [4, 4], "b" * 64, "rev1")
+        barrier = threading.Barrier(4)
+        errors = []
+
+        def worker():
+            try:
+                barrier.wait(timeout=5)
+                cache.store(race_key, src_skel, src_log)
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        self.assertEqual(errors, [])
+        self.assertTrue(cache.try_restore(race_key, os.path.join(self.tmp, "race_skel"), os.path.join(self.tmp, "race.log")))
+        self.assertEqual([n for n in os.listdir(cache_root) if n.startswith(".tmp-")], [])
+
+        # Transient Windows PermissionError on os.rename retries cleanly and recovers
+        retry_key = cache.key(7, 2, 1, [4, 4], "c" * 64, "rev1")
+        real_rename = os.rename
+        rename_attempts = 0
+
+        def flaky_rename(src, dst):
+            nonlocal rename_attempts
+            rename_attempts += 1
+            if rename_attempts == 1:
+                raise PermissionError(5, "transient lock")
+            return real_rename(src, dst)
+
+        with mock.patch("os.rename", side_effect=flaky_rename), mock.patch("time.sleep"):
+            cache.store(retry_key, src_skel, src_log)
+        self.assertEqual(rename_attempts, 2)
+        self.assertTrue(cache.try_restore(retry_key, os.path.join(self.tmp, "retry_skel"), os.path.join(self.tmp, "retry.log")))
+        self.assertEqual([n for n in os.listdir(cache_root) if n.startswith(".tmp-")], [])
+
+        # PermissionError when winner already created ready.json returns cleanly without temp leaks
+        win_key = cache.key(8, 2, 1, [4, 4], "d" * 64, "rev1")
+        win_entry = os.path.join(cache_root, win_key)
+
+        def race_lost_rename(src, dst):
+            os.makedirs(win_entry, exist_ok=True)
+            _put(os.path.join(win_entry, "ready.json"), b'{"format": 1}')
+            raise PermissionError(5, "winner holds dir")
+
+        with mock.patch("os.rename", side_effect=race_lost_rename):
+            cache.store(win_key, src_skel, src_log)
+        self.assertEqual([n for n in os.listdir(cache_root) if n.startswith(".tmp-")], [])
+
+    def test_source_inspection_skips_textures_png_and_writes_inspection_json(self):
+        import contextlib
+        import io
+        import json
+        from pathlib import Path
+        from tools.doa2u_importer import fast_runtime
+
+        out = Path(self.tmp) / "build"
+        logs = out / "logs"
+        out.mkdir(parents=True)
+        logs.mkdir(parents=True)
+
+        physics_calls = []
+        roll_calls = []
+
+        def fake_save(path, value):
+            p = Path(path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+
+        def fake_script(name, config, log, mode=None):
+            src_dir = out / "source"
+            src_dir.mkdir(parents=True, exist_ok=True)
+            (src_dir / "kas00-resolved.xpr").write_bytes(b"XPR0-bytes")
+            (src_dir / "kas00.cat").write_bytes(b"CAT-bytes")
+            (src_dir / "source.json").write_text(
+                json.dumps({
+                    "inputs": [{"name": "kas00.xpr", "input_sha256": "e" * 64}],
+                    "source_slot": {"character": 5, "costume_index": 0},
+                }),
+                encoding="utf-8",
+            )
+
+        def fake_orig_source_inspection(spec, o, l):
+            raise AssertionError("original source_inspection should be replaced")
+
+        cli_mod = types.SimpleNamespace(
+            ROOT=Path(self.tmp),
+            save=fake_save,
+            script=fake_script,
+            execute=lambda cmd, log: None,
+            source_inspection=fake_orig_source_inspection,
+            build=lambda spec, o, validation="full": None,
+        )
+        mods = {
+            "doa2u_native": types.SimpleNamespace(Machine=lambda: None),
+            "tools.doa2u_resources.cli": cli_mod,
+            "tools.editor_paths": types.SimpleNamespace(afs_command=lambda: ["DOA4CharacterEditor.exe"]),
+            "prepare_doa2u_conversion": types.SimpleNamespace(subprocess=types.SimpleNamespace(run=lambda *a, **kw: None)),
+            "prepare_doa2u_arm_skeleton": types.SimpleNamespace(main=lambda: None),
+        }
+
+        class FakeXpr:
+            def __init__(self, data):
+                self.data = data
+                self.textures = [types.SimpleNamespace(index=0)]
+
+            def texture_dds(self, tex):
+                raise AssertionError("texture_dds should not be called when skipping textures.png")
+
+        class FakeCat:
+            def __init__(self, data):
+                self.data = data
+
+        fake_formats = types.ModuleType("tools.doa2u_resources.formats")
+        fake_formats.Xpr = FakeXpr
+        fake_formats.Cat = FakeCat
+        fake_layout = types.ModuleType("doa2u_layout")
+        fake_layout.layout = lambda x, c: {"ids": {0: 0}, "fitted": {0: {"bone": 8}}}
+        fake_roll = types.ModuleType("doa2u_arm_roll_package")
+        fake_roll.derive_rules = lambda x, c, p: (roll_calls.append((x, c, p)) or [{"upper": 8}])
+        fake_chain = types.ModuleType("doa2u_chain_writer")
+        fake_chain.costume_physics = lambda c, ids: (physics_calls.append((c, ids)) or (b"", []))
+
+        class PoisonPIL:
+            def __getattr__(self, name):
+                raise AssertionError(f"PIL.{name} must not be accessed")
+
+        stub_sys = {
+            "tools.doa2u_resources.formats": fake_formats,
+            "doa2u_layout": fake_layout,
+            "doa2u_arm_roll_package": fake_roll,
+            "doa2u_chain_writer": fake_chain,
+            "PIL": PoisonPIL(),
+            "PIL.Image": PoisonPIL(),
+            "PIL.ImageDraw": PoisonPIL(),
+        }
+
+        spec = {
+            "source": {"asset": "kas00", "character": 5, "internal_index": 0, "xpr_sha256": "e" * 64},
+            "visual_description": "test kas00",
+        }
+        handle = fast_runtime.install_runtime_hooks(modules=mods)
+        try:
+            stdout_buf = io.StringIO()
+            with mock.patch.dict(sys.modules, stub_sys), contextlib.redirect_stdout(stdout_buf):
+                ret = cli_mod.source_inspection(spec, out, logs)
+            self.assertEqual(ret, out / "source")
+            self.assertIn("Inspected kas00:", stdout_buf.getvalue())
+            self.assertEqual(len(physics_calls), 1)
+            self.assertEqual(len(roll_calls), 1)
+            self.assertFalse((out / "textures.png").exists())
+            insp = json.loads((out / "inspection.json").read_text(encoding="utf-8"))
+            self.assertEqual(insp["layout"], {"ids": {"0": 0}, "fitted": {"0": {"bone": 8}}})
+            self.assertEqual(insp["arm_roll_preflight"], [{"upper": 8}])
+            self.assertEqual(insp["native_lookup"], {"character": 5, "costume_index": 0})
+        finally:
+            handle.restore()
+
+    def test_install_runtime_hooks_set_skel_cache_restore_and_fail_closed(self):
+        from pathlib import Path
+        from tools.doa2u_importer import fast_runtime
+
+        def orig_machine():
+            return "orig-machine"
+
+        def orig_execute(cmd, log):
+            return ("orig-execute", cmd, log)
+
+        def orig_source_inspection(spec, out, logs):
+            return "orig-inspection"
+
+        def orig_build(spec, out, validation="full"):
+            return "orig-build"
+
+        def orig_afs_command():
+            return ["DOA4CharacterEditor.exe"]
+
+        def orig_subproc_run(*a, **kw):
+            return subprocess.CompletedProcess(a[0], 0, stdout="passthrough")
+
+        def orig_skel_main():
+            return "orig-skel"
+
+        def make_mods():
+            return {
+                "doa2u_native": types.SimpleNamespace(Machine=orig_machine),
+                "tools.doa2u_resources.cli": types.SimpleNamespace(
+                    ROOT=Path(self.tmp),
+                    execute=orig_execute,
+                    source_inspection=orig_source_inspection,
+                    build=orig_build,
+                ),
+                "tools.editor_paths": types.SimpleNamespace(afs_command=orig_afs_command),
+                "prepare_doa2u_conversion": types.SimpleNamespace(
+                    Machine=orig_machine,
+                    subprocess=types.SimpleNamespace(run=orig_subproc_run),
+                ),
+                "prepare_doa2u_arm_skeleton": types.SimpleNamespace(
+                    Machine=orig_machine,
+                    main=orig_skel_main,
+                ),
+            }
+
+        # Atomic fail-closed on any missing required attribute
+        for mod_name, attr in (
+            ("doa2u_native", "Machine"),
+            ("tools.doa2u_resources.cli", "execute"),
+            ("tools.doa2u_resources.cli", "source_inspection"),
+            ("tools.doa2u_resources.cli", "build"),
+            ("tools.editor_paths", "afs_command"),
+            ("prepare_doa2u_conversion", "subprocess"),
+            ("prepare_doa2u_arm_skeleton", "main"),
+        ):
+            mods = make_mods()
+            delattr(mods[mod_name], attr)
+            with self.subTest(missing=(mod_name, attr)):
+                with self.assertRaises(fast_runtime.FastHookError):
+                    fast_runtime.install_runtime_hooks(modules=mods)
+                if hasattr(mods["doa2u_native"], "Machine"):
+                    self.assertIs(mods["doa2u_native"].Machine, orig_machine)
+                if hasattr(mods["tools.doa2u_resources.cli"], "execute"):
+                    self.assertIs(mods["tools.doa2u_resources.cli"].execute, orig_execute)
+                if hasattr(mods["prepare_doa2u_conversion"], "subprocess"):
+                    self.assertIs(mods["prepare_doa2u_conversion"].subprocess.run, orig_subproc_run)
+
+        # Also fail closed if prepare_doa2u_conversion.subprocess.run is missing
+        mods_bad_run = make_mods()
+        delattr(mods_bad_run["prepare_doa2u_conversion"].subprocess, "run")
+        with self.assertRaises(fast_runtime.FastHookError):
+            fast_runtime.install_runtime_hooks(modules=mods_bad_run)
+        self.assertIs(mods_bad_run["doa2u_native"].Machine, orig_machine)
+
+        # Valid install: patches Machine (Ruling P3 on step modules too), AFS hooks, set_skel_cache, restore
+        mods = make_mods()
+        already_loaded_step = types.ModuleType("fit_doa2u_conversion")
+        already_loaded_step.Machine = orig_machine
+        with mock.patch.dict(sys.modules, {"fit_doa2u_conversion": already_loaded_step}):
+            handle = fast_runtime.install_runtime_hooks(modules=mods)
+            self.assertIsInstance(handle.machine_cache, fast_runtime.MachineCache)
+            self.assertIsNone(handle.skel_cache)
+            sc_dir = os.path.join(self.tmp, "sc")
+            handle.set_skel_cache(sc_dir)
+            self.assertIsInstance(handle.skel_cache, fast_runtime.SkeletonCache)
+            self.assertEqual(os.path.normcase(str(handle.skel_cache.root)), os.path.normcase(sc_dir))
+            handle.set_skel_cache(None)
+            self.assertIsNone(handle.skel_cache)
+
+            self.assertIsNot(mods["doa2u_native"].Machine, orig_machine)
+            self.assertIs(mods["prepare_doa2u_conversion"].Machine, mods["doa2u_native"].Machine)
+            self.assertIs(mods["prepare_doa2u_arm_skeleton"].Machine, mods["doa2u_native"].Machine)
+            self.assertIs(already_loaded_step.Machine, mods["doa2u_native"].Machine)
+            self.assertIsNot(mods["tools.doa2u_resources.cli"].execute, orig_execute)
+            self.assertIsNot(mods["tools.doa2u_resources.cli"].source_inspection, orig_source_inspection)
+            self.assertIsNot(mods["tools.doa2u_resources.cli"].build, orig_build)
+            self.assertIsNot(mods["prepare_doa2u_conversion"].subprocess.run, orig_subproc_run)
+
+            # AFS --extract interception vs non-AFS passthrough in subprocess.run & cli.execute
+            afs_file = _put(os.path.join(self.tmp, "chrtwo.afs"), _build_afs_with_names([("aya00.tpr", b"TPR0"), ("aya00.cat", b"CAT0")], order=[1, 0]))
+            ext_out = os.path.join(self.tmp, "ext_sub")
+            cp = mods["prepare_doa2u_conversion"].subprocess.run(
+                ["DOA4CharacterEditor.exe", "--extract", afs_file, ext_out, "0"], check=True
+            )
+            self.assertEqual(cp.returncode, 0)
+            self.assertEqual(os.listdir(ext_out), ["0000_aya00.tpr"])
+
+            probe_cp = mods["prepare_doa2u_conversion"].subprocess.run(["doa4_costume_probe.exe", "--skeleton-batch"], check=True)
+            self.assertEqual(probe_cp.stdout, "passthrough")
+
+            ext_cli_out = os.path.join(self.tmp, "ext_cli")
+            cli_log = Path(self.tmp) / "logs" / "ext.log"
+            mods["tools.doa2u_resources.cli"].execute(
+                ["DOA4CharacterEditor.exe", "--extract", afs_file, ext_cli_out, "1"], cli_log
+            )
+            self.assertEqual(os.listdir(ext_cli_out), ["0001_aya00.cat"])
+            self.assertTrue(cli_log.is_file())
+            self.assertEqual(
+                mods["tools.doa2u_resources.cli"].execute(["doa4_costume_probe.exe", "--palette-batch"], cli_log),
+                ("orig-execute", ["doa4_costume_probe.exe", "--palette-batch"], cli_log),
+            )
+
+            handle.restore()
+            self.assertIs(mods["doa2u_native"].Machine, orig_machine)
+            self.assertIs(mods["prepare_doa2u_conversion"].Machine, orig_machine)
+            self.assertIs(mods["prepare_doa2u_arm_skeleton"].Machine, orig_machine)
+            self.assertIs(already_loaded_step.Machine, orig_machine)
+            self.assertIs(mods["tools.doa2u_resources.cli"].execute, orig_execute)
+            self.assertIs(mods["tools.doa2u_resources.cli"].source_inspection, orig_source_inspection)
+            self.assertIs(mods["tools.doa2u_resources.cli"].build, orig_build)
+            self.assertIs(mods["prepare_doa2u_conversion"].subprocess.run, orig_subproc_run)
+
+    def test_build_hook_uses_skeleton_cache_miss_and_hit(self):
+        import contextlib
+        import io
+        import json
+        from pathlib import Path
+        from tools.doa2u_importer import fast_runtime
+
+        cal_path = Path(self.tmp) / "calibration.json"
+        cal_path.write_text('{"source_poses": []}\n', encoding="utf-8")
+        skel_cache_dir = Path(self.tmp) / "skel_cache"
+
+        calls = []
+
+        class StubCat:
+            def __init__(self, data):
+                self.data = data
+                self.commands = [{"opcode": -1, "operand": 2, "payload": None}]
+
+        class StubMachine:
+            def __init__(self):
+                self.raw = b""
+                self.u = types.SimpleNamespace(
+                    mem_read=lambda addr, size: b"\x00" * size,
+                    mem_write=lambda addr, data: None,
+                    reg_write=lambda reg, val: None,
+                )
+
+            def joint_frame_flags(self, character, cat):
+                return 3
+
+        def stub_save(path, value):
+            p = Path(path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+
+        def stub_script(name, config, log, mode=None):
+            calls.append(("script", Path(name).stem, mode, str(config)))
+            cfg = json.loads(Path(config).read_text(encoding="utf-8"))
+            out_dir = Path(self.tmp) / cfg["output"]
+            out_dir.mkdir(parents=True, exist_ok=True)
+            if Path(name).stem == "prepare_doa2u_arm_skeleton" and mode == "prepare":
+                (out_dir / "manifest.json").write_text('{"source_poses": [99]}\n', encoding="utf-8")
+            elif Path(name).stem == "prepare_doa2u_arm_skeleton" and mode == "analyze":
+                (out_dir / "axis-mapping.json").write_text('[{"bone": 0}]\n', encoding="utf-8")
+
+        def stub_execute(cmd, log):
+            cmd_list = [str(x) for x in cmd]
+            calls.append(("execute", cmd_list))
+            Path(log).parent.mkdir(parents=True, exist_ok=True)
+            if "--skeleton-batch" in cmd_list:
+                skel_dir = Path(cmd_list[2])
+                skel_dir.mkdir(parents=True, exist_ok=True)
+                (skel_dir / "skeleton-native.bin").write_bytes(b"NATIVE-SKEL-BIN")
+                Path(log).write_text("RESULT failures=0 mode=--skeleton-batch\n", encoding="utf-8")
+            else:
+                Path(log).write_text("RESULT failures=0\n", encoding="utf-8")
+
+        def stub_build(spec, out, validation="full"):
+            out = Path(out)
+            logs = out / "logs"
+            (out / "source").mkdir(parents=True, exist_ok=True)
+            (out / "source" / f"{spec['source']['asset']}.cat").write_bytes(b"CAT-DATA")
+            cli_mod.save(out / "game-version.json", {"key": "retail", "label": "DOA4 original"})
+            cfg = out / "skeleton-settings.json"
+            cli_mod.save(cfg, {
+                "character": spec["source"]["character"],
+                "source_cat": str(out / "source" / f"{spec['source']['asset']}.cat"),
+                "calibration": str(cal_path),
+                "target_twist_bytes": spec["target_twist_bytes"],
+                "output": str(out / "skeleton"),
+            })
+            cli_mod.script("research/prepare_doa2u_arm_skeleton.py", cfg, logs / "skeleton-prepare.log", "prepare")
+            cli_mod.execute(["doa4_costume_probe.exe", "game", out / "skeleton", out / "native-state/skeleton", "--skeleton-batch"], logs / "skeleton-native.log")
+            cli_mod.script("research/prepare_doa2u_arm_skeleton.py", cfg, logs / "skeleton-analyze.log", "analyze")
+            fit_cfg = out / "fit-settings.json"
+            cli_mod.save(fit_cfg, {"output": str(out / "fit")})
+            cli_mod.script("research/fit_doa2u_conversion.py", fit_cfg, logs / "fit-prepare.log", "prepare")
+
+        cli_mod = types.SimpleNamespace(
+            ROOT=Path(self.tmp),
+            save=stub_save,
+            script=stub_script,
+            execute=stub_execute,
+            source_inspection=lambda spec, out, logs: None,
+            build=stub_build,
+        )
+        mods = {
+            "doa2u_native": types.SimpleNamespace(Machine=StubMachine),
+            "tools.doa2u_resources.cli": cli_mod,
+            "tools.editor_paths": types.SimpleNamespace(afs_command=lambda: ["DOA4CharacterEditor.exe"]),
+            "prepare_doa2u_conversion": types.SimpleNamespace(subprocess=types.SimpleNamespace(run=lambda *a, **kw: None)),
+            "prepare_doa2u_arm_skeleton": types.SimpleNamespace(main=lambda: None),
+        }
+        fake_formats = types.ModuleType("tools.doa2u_resources.formats")
+        fake_formats.Cat = StubCat
+
+        handle = fast_runtime.install_runtime_hooks(skel_cache_dir, modules=mods)
+        try:
+            with mock.patch.dict(sys.modules, {"tools.doa2u_resources.formats": fake_formats}):
+                # 1st build -> cache miss: runs prepare, --skeleton-batch, analyze, and populates cache
+                out1 = Path(self.tmp) / "build1"
+                cli_mod.build({"source": {"asset": "kas00", "character": 5}, "target_twist_bytes": [5, 4]}, out1)
+                self.assertEqual(
+                    [c[0:3] if c[0] == "script" else (c[0], "--skeleton-batch" in c[1]) for c in calls],
+                    [
+                        ("script", "prepare_doa2u_arm_skeleton", "prepare"),
+                        ("execute", True),
+                        ("script", "prepare_doa2u_arm_skeleton", "analyze"),
+                        ("script", "fit_doa2u_conversion", "prepare"),
+                    ],
+                )
+
+                # 2nd build (different asset, same character/mode/flags/twist) -> cache hit: skips skeleton trio!
+                calls.clear()
+                out2 = Path(self.tmp) / "build2"
+                cli_mod.build({"source": {"asset": "kas02", "character": 5}, "target_twist_bytes": [5, 4]}, out2)
+                self.assertEqual(
+                    [c[0:3] if c[0] == "script" else (c[0], "--skeleton-batch" in c[1]) for c in calls],
+                    [("script", "fit_doa2u_conversion", "prepare")],
+                )
+                self.assertTrue((out2 / "skeleton-settings.json").is_file())
+                self.assertEqual((out2 / "skeleton" / "manifest.json").read_text(encoding="utf-8"), '{"source_poses": [99]}\n')
+                self.assertEqual((out2 / "skeleton" / "skeleton-native.bin").read_bytes(), b"NATIVE-SKEL-BIN")
+                self.assertEqual((out2 / "skeleton" / "axis-mapping.json").read_text(encoding="utf-8"), '[{"bone": 0}]\n')
+                self.assertIn("RESULT failures=0", (out2 / "logs" / "skeleton-native.log").read_text(encoding="utf-8"))
+
+                # Disable skeleton cache via set_skel_cache(None) -> runs trio again
+                calls.clear()
+                handle.set_skel_cache(None)
+                out3 = Path(self.tmp) / "build3"
+                cli_mod.build({"source": {"asset": "kas03", "character": 5}, "target_twist_bytes": [5, 4]}, out3)
+                self.assertEqual(len(calls), 4)
+        finally:
+            handle.restore()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
