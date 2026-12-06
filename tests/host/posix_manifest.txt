@@ -108,6 +108,7 @@ select_window | tests/host/select_window_host_test.cpp src/doa4_select_window.cp
 suits_bust | tests/host/suits_bust_test.cpp | -I src
 suits_import_flow | tests/host/suits_import_flow_host_test.cpp src/doa4_suits_import_flow.cpp |
 suits_manifest | tests/host/suits_manifest_host_test.cpp src/doa4_suits_manifest.cpp |
+texture_guard | tests/host/texture_guard_host_test.cpp |
 title_word | tests/host/title_word_host_test.cpp src/doa4_title_word.cpp src/doa4_afs_overlay.cpp |
 tweaks | tests/host/tweaks_host_test.cpp src/doa4_tweaks.cpp src/doa4_costumes.cpp src/doa4_file_rows.cpp src/doa4_suits_manifest.cpp |
 unlocks | tests/host/unlocks_host_test.cpp src/doa4_unlocks.cpp |

@@ -9,11 +9,14 @@
 namespace tg = doa4::texture_guard;
 
 namespace {
+int g_checks = 0;
 int g_failures = 0;
 
 void Check(bool cond, const char* expr, int line) {
+  ++g_checks;
   if (!cond) {
-    std::fprintf(stderr, "FAIL line %d: %s\n", line, expr);
+    std::printf("FAIL %s:%d: %s\n", __FILE__, line, expr);
+    std::fflush(stdout);
     ++g_failures;
   }
 }
@@ -74,10 +77,10 @@ int main() {
   CHECK(tg::ValidateDescriptor(kValidCommon, kValid2DD0, kValid2DD1 | (1u << 10u), kValidCubeD2, 3u << 9u) ==
         tg::Verdict::kBadCube);
 
-  if (g_failures != 0) {
-    std::fprintf(stderr, "texture_guard_host_test: %d failure(s)\n", g_failures);
+  if (g_failures) {
+    std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;
   }
-  std::printf("texture_guard_host_test: ALL PASSED\n");
+  std::printf("PASSED: %d checks, 0 failures\n", g_checks);
   return 0;
 }
