@@ -5784,6 +5784,37 @@ def test_linux_stage_refusals(root):
         check("missing" in str(e) or "broken" in str(e), f"linux stage: broken symlink reason: {e}")
 
 
+def test_netplay_release_linux_job(root):
+    t = workflow_text()
+    check("workflow_dispatch" not in t, "netplay-release: keeps strict PUBLISH RULE (no workflow_dispatch)")
+    # Windows build job passes cross-play release commit defines
+    win_cm = [l for l in configure_step(t) if l.startswith("cmake --preset win-amd64-release")]
+    check(len(win_cm) == 1
+          and "-DDOA4_RELEASE_PORT_COMMIT=" in win_cm[0]
+          and "-DDOA4_RELEASE_SDK_COMMIT=" in win_cm[0],
+          f"netplay-release: Windows configure passes DOA4_RELEASE_PORT_COMMIT and DOA4_RELEASE_SDK_COMMIT: {win_cm}")
+    # Linux build job exists on ubuntu-22.04 with release defines, ABI check, and Linux staging
+    m_linux = re.search(r"(?ms)^  build-linux:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", t)
+    check(m_linux is not None, "netplay-release: has build-linux job")
+    lj = m_linux.group(1) if m_linux else ""
+    check("runs-on: ubuntu-22.04" in lj, "netplay-release build-linux: runs on ubuntu-22.04")
+    check("cmake --preset linux-amd64-release" in lj
+          and "-DDOA4_RPO_RELEASE=ON" in lj
+          and "-DDOA4_RELEASE_PORT_COMMIT=" in lj
+          and "-DDOA4_RELEASE_SDK_COMMIT=" in lj
+          and "-march=x86-64-v2" in lj,
+          "netplay-release build-linux: configures linux-amd64-release with RPO release, commits, and x86-64-v2")
+    check("readelf" in lj and "--version-info" in lj and "2.35" in lj and "3.4.30" in lj,
+          "netplay-release build-linux: checks GLIBC <= 2.35 and GLIBCXX <= 3.4.30")
+    check("tools/release_stage_linux.py" in lj and "release-staging-linux" in lj,
+          "netplay-release build-linux: stages with release_stage_linux.py and uploads release-staging-linux")
+    # publish job waits for build-linux and uploads both Windows and Linux staged assets
+    m_pub = re.search(r"(?ms)^  publish:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", t)
+    pj = m_pub.group(1) if m_pub else ""
+    check("build-linux" in pj and "release-staging-linux" in pj and "staging-linux" in pj,
+          "netplay-release publish: needs build-linux, downloads release-staging-linux, and uploads staging-linux")
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     # RELEASE_TOOLS_ONLY=<prefix>[,<prefix>...] runs only the tests whose names start with one of them (mutation
