@@ -237,6 +237,9 @@ void WriteCtx(void* ctx, const uint8_t* bytes, size_t n) {
 // T15f (plan R-21; fix 2, plan R-34): the kind 1 and host kind 2 sets' copy and write-back (rex::savestate
 // CopyThreadNv / WriteThreadNv, under the global critical region; the write also requires this driver's held cut).
 bool CopyNvOp(uint32_t id, uint8_t* out) { return rex::savestate::CopyThreadNv(id, out); }
+void CopyNvBatchOp(const uint32_t* ids, uint8_t* const* outs, bool* oks, size_t count) {
+  rex::savestate::CopyThreadsNvBatch(ids, outs, oks, count);
+}
 bool WriteNvOp(uint32_t id, const uint8_t* in) { return rex::savestate::WriteThreadNv(id, in); }
 
 void CutPublished() {}  // T15 fix 1 F2 (ledger R220): the host test's seam; nothing in the exe
@@ -334,6 +337,7 @@ DriverOps MakeOps() {
   o.heap_routing_off = &HeapRoutingOff;
   o.disable = &SdkDisable;
   o.terminate = &Terminate;
+  o.copy_nv_batch = &CopyNvBatchOp;
   return o;
 }
 

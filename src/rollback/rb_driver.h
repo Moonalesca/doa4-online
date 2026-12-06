@@ -325,6 +325,8 @@ struct DriverOps {
   // The fatal exit (M2, M10): TerminateProcess(GetCurrentProcess(), code). The test's fake returns; the driver then
   // makes no further call.
   void (*terminate)(uint32_t code);
+  // Optional batched NV register copy (acquires ThreadRegistry lock once for all parked rows).
+  void (*copy_nv_batch)(const uint32_t* ids, uint8_t* const* outs, bool* oks, size_t count) = nullptr;
 };
 
 struct DriverConfig {

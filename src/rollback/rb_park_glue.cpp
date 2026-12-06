@@ -55,7 +55,7 @@ uint64_t HostNowUs() {
 }
 
 size_t SdkCensus(rex::savestate::ThreadRow* rows, size_t cap, size_t* ended, void*) {
-  return rex::savestate::ThreadCensus(rows, cap, ended);
+  return rex::savestate::ThreadCensusNoHash(rows, cap, ended);
 }
 
 }  // namespace
@@ -68,7 +68,11 @@ Park ParkOthersNow(rex::savestate::ThreadRow* rows, size_t* n, ParkStats* stats)
   }
   static constexpr ParkClock kClock{&HostYield, &HostSleep1ms, &HostNowUs};
   static constexpr ParkCensus kCensus{&SdkCensus, nullptr};
-  return ParkOthers(caller, kClock, kCensus, rows, n, stats);
+  const Park result = ParkOthers(caller, kClock, kCensus, rows, n, stats);
+  if (result == Park::kParked && rows != nullptr && n != nullptr && *n > 0) {
+    rex::savestate::FillThreadHashes(rows, *n);
+  }
+  return result;
 }
 
 }  // namespace doa4::rb

@@ -222,16 +222,16 @@ void TestImage() {
   const ByteRange* h = doa4::rb::ImageHoles(&nh);
   // Data checks (green at RED by construction: the stub keeps the real tables; they pin the copy of their file).
   uint64_t total = 0;
-  bool sorted_apart = n == 55;
+  bool sorted_apart = n == 53;
   for (size_t i = 0; i < n; ++i) {
     total += r[i].end - r[i].start;
     if (r[i].end <= r[i].start) sorted_apart = false;
     if (i > 0 && r[i].start <= r[i - 1].end) sorted_apart = false;  // no overlap, no touching (end == next start)
   }
-  Check("data: 55 ranges (census + vRNG + cam vec + 8357A970/C07C + 83303A9C..D3C fx handles merged), sorted, apart",
+  Check("data: 53 ranges (census + vRNG + cam vec + 8357A970/C07C + 83303A9C..D3C + 831A7AD4..DC/8357C2A0..A4 merged), sorted, apart",
         sorted_apart);
-  Check("data: the ranges hold 9,461,139 bytes (census T2 + 16B vRNG + 16B cam + 1084B mats/light + 556B fx handles)",
-        total == 9461139u);
+  Check("data: the ranges hold 9,461,151 bytes (+8B 831A7AD4..DC KO audio fade + 4B 8357C2A0..A4)",
+        total == 9461151u);
   Check("data: the holes are 0x830ADBCC+28 and 0x82E476A0+320 (their netplay_state.cpp:221, :237)",
         nh == 2 && h[0].start == 0x830ADBCCu && h[0].end == 0x830ADBE8u && h[1].start == 0x82E476A0u &&
             h[1].end == 0x82E477E0u);
@@ -245,9 +245,9 @@ void TestImage() {
   }
   Check("M2 pin: 2,285 whole pages (page 83033 whole after closing 83033B30..40 gap; holes ignored)", whole_pages == 2285u);
   Check("M2 pin: 38 masked pages (page 83033 promoted to whole)", plan.masked.size() == 38u);
-  Check("M2 pin: 101,431 mask bits (holes ignored; +16B vRNG; -4080B page 83033; +1084B mats/light; +556B fx handles)",
-        bits == 101431u);
-  Check("M2 pin: whole x 4096 + mask bits = 9,460,791 (NOT 9,461,139)", whole_pages * 4096u + bits == 9460791u);
+  Check("M2 pin: 101,443 mask bits (+8B 831A7AD4..DC + 4B 8357C2A0..A4)",
+        bits == 101443u);
+  Check("M2 pin: whole x 4096 + mask bits = 9,460,803 (NOT 9,461,151)", whole_pages * 4096u + bits == 9460803u);
 
   static const uint32_t kMaskedPages[] = {
       0x82B94, 0x82B95, 0x82B96, 0x82B97, 0x82DA0, 0x82E0B, 0x82E46, 0x82E47, 0x82E50, 0x82F52,

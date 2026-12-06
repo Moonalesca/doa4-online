@@ -156,13 +156,45 @@ uint32_t Driver::BuildBlock(HostBlock* b, void* ctx, size_t ctx_bytes, Park park
   // wait (the 1-to-0 leave is gated); an inner leave is not, so a row at depth >= 2 is copied like one at depth 1.
   // Y5: the loop is timed (nv_us), only when it runs; Boundary's boundary_us does not include it.
   const uint64_t t_nv = ops_.now_us();
-  for (SavedRow& row : b->rows) {
-    const bool host_idle_kind2 = row.kind == 2 && row.start == 0 && row.site == 0 && row.lr == 0;
-    if (row.kind != 1 && !host_idle_kind2) continue;
-    if (ops_.copy_nv(row.id, row.nv.data())) {
-      row.nv_restore = true;
-    } else {
-      totals_.copy_nv_failed.fetch_add(1, std::memory_order_relaxed);
+  if (ops_.copy_nv_batch != nullptr) {
+    uint32_t ids[kDriverRows];
+    uint8_t* outs[kDriverRows];
+    bool oks[kDriverRows];
+    SavedRow* targets[kDriverRows];
+    size_t batch = 0;
+    for (SavedRow& row : b->rows) {
+      const bool host_idle_kind2 = row.kind == 2 && row.start == 0 && row.site == 0 && row.lr == 0;
+      if (row.kind != 1 && !host_idle_kind2) continue;
+      if (batch < kDriverRows) {
+        ids[batch] = row.id;
+        outs[batch] = row.nv.data();
+        targets[batch] = &row;
+        ++batch;
+      } else if (ops_.copy_nv(row.id, row.nv.data())) {
+        row.nv_restore = true;
+      } else {
+        totals_.copy_nv_failed.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    if (batch > 0) {
+      ops_.copy_nv_batch(ids, outs, oks, batch);
+      for (size_t i = 0; i < batch; ++i) {
+        if (oks[i]) {
+          targets[i]->nv_restore = true;
+        } else {
+          totals_.copy_nv_failed.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    }
+  } else {
+    for (SavedRow& row : b->rows) {
+      const bool host_idle_kind2 = row.kind == 2 && row.start == 0 && row.site == 0 && row.lr == 0;
+      if (row.kind != 1 && !host_idle_kind2) continue;
+      if (ops_.copy_nv(row.id, row.nv.data())) {
+        row.nv_restore = true;
+      } else {
+        totals_.copy_nv_failed.fetch_add(1, std::memory_order_relaxed);
+      }
     }
   }
   *nv_us = ops_.now_us() - t_nv;
