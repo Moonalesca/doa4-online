@@ -2,6 +2,8 @@
 
 ## 0.4.2 (2026-12-06)
 
+> **Updating from 0.4.0 or earlier:** Players still on `0.4.0` or older must manually download `DOA4-alpha-v0.4.2-Windows-x64.zip` from GitHub Releases and extract it over their existing game folder (the old `rexruntime.dll` can be deleted). Players already on `0.4.1` can update automatically via **Check for Updates** in the Online tab.
+
 ### Fixed
 - **VSync off, 120/240 FPS unlocked frame rate, and intro movie / attract scenes:** Split host presentation VSync (`gpu.present_vsync`, default off) from the Xbox 360 60 Hz guest vblank clock (`gpu.vsync`, default on) and updated the `present_vsync` setting alias. Unchecking VSync in the Esc menu (or enabling 120/240 FPS / Unlocked) no longer uncaps the guest simulation clock to 200-600+ FPS, fixing runaway game speed, broken 120+ FPS prediction, and broken opening movie / intro attract scenes.
 - **DXGI waitable swapchain scope:** Enabled `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` (`SetMaximumFrameLatency(1)`) only when host VSync is active at 60 FPS, keeping immediate tearing presentation clean at 120/240 FPS and VSync-off.
