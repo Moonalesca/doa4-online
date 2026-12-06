@@ -11,6 +11,9 @@
 ### Improved
 - **Profile-Guided Optimization (PGO):** Added a fresh LLVM 23.1.4 PGO profile (`pgo/doa4.profdata`) trained on ReXGlue v0.13.0 for `0.4.2`.
 
+### Notes
+- **Extended FPS (120 / 240 / Unlocked) & render scale:** Some high render/resolution scale combinations (such as 4x) intentionally stand down to 60 FPS by design whenever the GPU does not have enough headroom inside the 16.67 ms 60 Hz budget, protecting game speed. Use 1x-3x resolution scale for 120/240 FPS in fights (menus stay at 60 FPS by design).
+
 ## 0.4.1 (2026-12-05)
 
 ### New
