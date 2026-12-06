@@ -146,7 +146,7 @@ def decode_dxt_blocks(raw, width, height, fmt):
     needed = nblocks * bpp
 
     mv = memoryview(raw)
-    if not mv.c_contiguous or mv.format != "B":
+    if mv.ndim != 1 or not mv.c_contiguous or mv.format != "B":
         mv = memoryview(mv.tobytes())
     if len(mv) < needed:
         raise ValueError(f"Truncated DXT buffer: need {needed} bytes, got {len(mv)}")
@@ -246,7 +246,7 @@ def decode_tx2d(native, index):
         _require(False, f"Out of bounds: {bad_addr:#x} + {bpp:#x} (file {data_len:#x})")
 
     mv = memoryview(data)
-    if not mv.c_contiguous or mv.format != "B":
+    if mv.ndim != 1 or not mv.c_contiguous or mv.format != "B":
         mv = memoryview(mv.tobytes())
     data_u8 = np.frombuffer(mv, dtype=np.uint8)
     lg = bpp.bit_length() - 1

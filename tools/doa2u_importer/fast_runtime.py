@@ -501,6 +501,9 @@ def _stat_sig(path_like) -> tuple[str, int, int]:
 
 
 def _try_np():
+    mod = sys.modules.get("numpy")
+    if mod is not None:
+        return mod
     try:
         return importlib.import_module("numpy")
     except ImportError:

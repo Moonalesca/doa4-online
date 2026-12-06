@@ -147,6 +147,7 @@ class WorkerPool:
         """Execute one request dict on an idle or freshly spawned worker, returning (exit_code, error)."""
         if self._closed:
             raise RuntimeError("WorkerPool is closed")
+        payload = (json.dumps(request) + "\n").encode("utf-8")
         self._sem.acquire()
         try:
             if self._closed:
@@ -156,11 +157,10 @@ class WorkerPool:
             except OSError as e:
                 return None, "could not start the worker (%s)" % e
 
-            payload = (json.dumps(request) + "\n").encode("utf-8")
             try:
                 slot.proc.stdin.write(payload)
                 slot.proc.stdin.flush()
-            except (BrokenPipeError, OSError) as e:
+            except (BrokenPipeError, OSError, ValueError) as e:
                 self._discard_slot(slot, kill=False)
                 rc = slot.proc.returncode
                 tail = "\n".join(slot.stderr_tail)

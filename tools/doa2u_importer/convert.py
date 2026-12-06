@@ -348,12 +348,24 @@ def _run_attempt(job, folder):
         if exit_code is None:
             run["reason"] = err or "worker failed"
         elif exit_code != 0:
-            tail = _log_tail(log) if os.path.isfile(log) else ""
-            if tail or not err:
-                run["reason"] = "worker exit code %d; last lines of %s:\n%s\n(step logs: %s)" % (
-                    exit_code, log, tail or _log_tail(log), os.path.join(build, "logs"))
-            else:
+            has_log = os.path.isfile(log)
+            tail = _log_tail(log) if has_log else ""
+            logs_dir = os.path.join(build, "logs")
+            if tail:
+                if err and err not in tail:
+                    run["reason"] = "worker exit code %d (%s); last lines of %s:\n%s\n(step logs: %s)" % (
+                        exit_code, err, log, tail, logs_dir)
+                else:
+                    run["reason"] = "worker exit code %d; last lines of %s:\n%s\n(step logs: %s)" % (
+                        exit_code, log, tail, logs_dir)
+            elif err:
                 run["reason"] = "worker exit code %d (%s)" % (exit_code, err)
+            elif has_log:
+                run["reason"] = "worker exit code %d; last lines of %s:\n%s\n(step logs: %s)" % (
+                    exit_code, log, tail, logs_dir)
+            else:
+                run["reason"] = "worker exit code %d; %s missing (step logs: %s)" % (
+                    exit_code, log, logs_dir)
         elif err is not None:
             run["reason"] = err
         else:

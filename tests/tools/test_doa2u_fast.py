@@ -179,7 +179,8 @@ class Task1EnvAndParallelIOTests(unittest.TestCase):
             pool_calls.append(kw.get("max_workers", a[0] if a else None))
             return real_pool(*a, **kw)
 
-        with mock.patch.object(concurrent.futures, "ThreadPoolExecutor", side_effect=spy_pool):
+        with mock.patch.object(library, "IO_WORKERS", 4), \
+                mock.patch.object(concurrent.futures, "ThreadPoolExecutor", side_effect=spy_pool):
             rep_p = library.build([plan_p], out_p)
         self.assertEqual(rep_p["check"]["result"], "ok")
         # Expect pool usage in _hash_sources, copy loop, and _check stage (c)
@@ -622,10 +623,13 @@ class FastTexturesTests(unittest.TestCase):
                     # Confirm no dangling NumPy buffer export prevents bytearray resizing
                     got.extend(b"\x00")
                     self.assertEqual(len(got), len(expected) + 1)
-                    # Also verify bytearray and unaligned memoryview inputs
+                    # Also verify bytearray, unaligned 1D, and 2D memoryview inputs
                     mv = memoryview(b"\xaa" + raw + b"\xbb")[1:-1]
                     self.assertEqual(fast_textures.decode_dxt_blocks(mv, w, h, fmt), expected)
                     self.assertEqual(fast_textures.decode_dxt_blocks(bytearray(raw), w, h, fmt), expected)
+                    if norm != 6:
+                        mv2d = memoryview(raw).cast("B", shape=(bw * bh, bpp))
+                        self.assertEqual(fast_textures.decode_dxt_blocks(mv2d, w, h, fmt), expected)
 
     @unittest.skipUnless(_HAS_NUMPY, "NumPy unavailable in host Python; verified under bundled Python")
     def test_bake_alpha_matches_python_round_exact(self):
@@ -699,14 +703,13 @@ class FastTexturesTests(unittest.TestCase):
         bad_specs = [
             dict(fmt=7, width=4, height=4, raw_blocks=make_block_fn(1)),                 # unsupported fmt
             dict(fmt=18, width=4, height=4, stacked=True, raw_blocks=make_block_fn(2)), # stacked
-            dict(fmt=18, width=4097, height=4097, raw_blocks=lambda bx, by, bpp: bytes(bpp)),  # >16M pixels
+            # Descriptor-only placeholder patched in-place to 4097x4097 (>16M pixels) below without allocating 16M pixels
+            dict(fmt=18, width=4, height=4, raw_blocks=make_block_fn(7)),
             dict(fmt=18, width=64, height=4, pitch=8, raw_blocks=make_block_fn(3)),     # pitch < bw
             dict(fmt=18, width=4, height=4, swizzle=(0, 1, 2, 6), raw_blocks=make_block_fn(4)),  # bad swizzle
             dict(fmt=18, width=4, height=4, desc_size=32, raw_blocks=make_block_fn(5)), # truncated desc
             dict(fmt=18, width=8, height=8, truncate_payload=2, raw_blocks=make_block_fn(6)),  # oob block
         ]
-        # Build descriptor-only for the >16M pixel case without allocating 16M pixels
-        bad_specs[2] = dict(fmt=18, width=4, height=4, raw_blocks=make_block_fn(7))
         bad_native = _build_synthetic_xpr2(bad_specs)
         # Patch descriptor 2's dimensions to 4097x4097 in-place
         bad_buf = bytearray(bad_native.data)
@@ -1931,7 +1934,7 @@ for raw in sys.stdin:
 
 def _write_synthetic_batch_serve_worker(path):
     """Write a synthetic batch_worker --serve script for convert_routes pool tests."""
-    code = '''import json, os, sys
+    code = '''import json, os, sys, time
 from pathlib import Path
 
 for raw in sys.stdin:
@@ -1969,8 +1972,20 @@ for raw in sys.stdin:
             "alternate": req.get("alternate"),
             "solid": req.get("solid"),
         }
-        with open(os.path.join(rec_dir, "events.jsonl"), "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec) + "\\n")
+        lock_dir = os.path.join(rec_dir, ".lock")
+        for _ in range(2500):
+            try:
+                os.mkdir(lock_dir)
+                break
+            except (FileExistsError, PermissionError):
+                time.sleep(0.002)
+        else:
+            raise TimeoutError("timed out waiting for events.jsonl lock")
+        try:
+            with open(os.path.join(rec_dir, "events.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + "\\n")
+        finally:
+            os.rmdir(lock_dir)
     sys.stdout.write(json.dumps({"exit_code": 0, "error": None}) + "\\n")
     sys.stdout.flush()
 '''
@@ -2032,9 +2047,9 @@ class WorkerPoolAndBatchTests(unittest.TestCase):
         pid_dir = os.path.join(self.tmp, "pids")
         cmd = [sys.executable, "-B", script]
         with WorkerPool(cmd, cwd=self.tmp, env=dict(os.environ), max_workers=1) as pool:
-            rc, err = pool.run({"mode": "sleep", "heartbeat": heartbeat, "pid_file": sleep_pid}, timeout=0.4)
+            rc, err = pool.run({"mode": "sleep", "heartbeat": heartbeat, "pid_file": sleep_pid}, timeout=0.8)
             self.assertIsNone(rc)
-            self.assertEqual(err, "timeout after 0.4 s")
+            self.assertEqual(err, "timeout after 0.8 s")
             # Confirm grandchild process tree is dead (heartbeat stops updating).
             self.assertTrue(os.path.isfile(heartbeat))
             first = Path(heartbeat).read_text(encoding="utf-8")
@@ -2071,6 +2086,158 @@ class WorkerPoolAndBatchTests(unittest.TestCase):
             self.assertIsNotNone(err5)
             rc6, err6 = pool.run({"mode": "pid", "id": 3, "pid_dir": pid_dir}, timeout=10.0)
             self.assertEqual((rc6, err6), (0, None))
+
+    def test_worker_pool_non_serializable_request_does_not_leak_slot(self):
+        from tools.doa2u_importer.worker_pool import WorkerPool
+
+        script = _write_synthetic_serve_worker(os.path.join(self.tmp, "serve.py"))
+        pid_dir = os.path.join(self.tmp, "pids")
+        cmd = [sys.executable, "-B", script]
+        with WorkerPool(cmd, cwd=self.tmp, env=dict(os.environ), max_workers=1) as pool:
+            with self.assertRaises(TypeError):
+                pool.run({"bad": object()}, timeout=5.0)
+            self.assertEqual(pool._slots, set())
+            self.assertTrue(pool._idle.empty())
+            self.assertEqual(pool._sem._value, 1)
+
+            rc1, err1 = pool.run({"mode": "pid", "id": 1, "pid_dir": pid_dir}, timeout=10.0)
+            self.assertEqual((rc1, err1), (0, None))
+            pid1 = int(Path(pid_dir, "1.txt").read_text(encoding="utf-8"))
+
+            # Also verify with a warm idle slot already in the pool: slot & semaphore permit stay intact.
+            with self.assertRaises(TypeError):
+                pool.run({"bad": {1, 2}}, timeout=5.0)
+            self.assertEqual(len(pool._slots), 1)
+            self.assertFalse(pool._idle.empty())
+            self.assertEqual(pool._sem._value, 1)
+
+            rc2, err2 = pool.run({"mode": "pid", "id": 2, "pid_dir": pid_dir}, timeout=10.0)
+            self.assertEqual((rc2, err2), (0, None))
+            pid2 = int(Path(pid_dir, "2.txt").read_text(encoding="utf-8"))
+            self.assertEqual(pid2, pid1)
+
+    def test_worker_pool_stdin_value_error_discards_slot_without_leaking(self):
+        from tools.doa2u_importer.worker_pool import WorkerPool
+
+        script = _write_synthetic_serve_worker(os.path.join(self.tmp, "serve.py"))
+        pid_dir = os.path.join(self.tmp, "pids")
+        cmd = [sys.executable, "-B", script]
+        with WorkerPool(cmd, cwd=self.tmp, env=dict(os.environ), max_workers=1) as pool:
+            rc0, err0 = pool.run({"mode": "pid", "id": 0, "pid_dir": pid_dir}, timeout=10.0)
+            self.assertEqual((rc0, err0), (0, None))
+            pid0 = int(Path(pid_dir, "0.txt").read_text(encoding="utf-8"))
+
+            slot = pool._idle.queue[-1]
+            real_stdin = slot.proc.stdin
+
+            class _ClosingStdin:
+                def write(self, data):
+                    real_stdin.close()
+                    raise ValueError("write to closed file")
+
+                def flush(self):
+                    pass
+
+                def close(self):
+                    real_stdin.close()
+
+            slot.proc.stdin = _ClosingStdin()
+            rc, reason = pool.run({"mode": "pid", "id": 1, "pid_dir": pid_dir}, timeout=10.0)
+            self.assertEqual(rc, 0)
+            self.assertIsNotNone(reason)
+            self.assertIn("worker pipe closed", reason)
+            self.assertIn("write to closed file", reason)
+            self.assertNotIn(slot, pool._slots)
+            self.assertTrue(pool._idle.empty())
+            self.assertEqual(pool._sem._value, 1)
+
+            rc2, err2 = pool.run({"mode": "pid", "id": 2, "pid_dir": pid_dir}, timeout=10.0)
+            self.assertEqual((rc2, err2), (0, None))
+            pid2 = int(Path(pid_dir, "2.txt").read_text(encoding="utf-8"))
+            self.assertNotEqual(pid2, pid0)
+
+    def test_pooled_worker_crash_preserves_stderr_and_log_tail(self):
+        from tools.doa2u_importer.worker_pool import WorkerPool
+
+        imp_tests = _load("test_doa2u_importer")
+        crash_script = os.path.join(self.tmp, "crash_serve.py")
+        _put(crash_script, (
+            "import json, pathlib, sys\n"
+            "for raw in sys.stdin:\n"
+            "    line = raw.strip()\n"
+            "    if not line:\n"
+            "        continue\n"
+            "    req = json.loads(line)\n"
+            "    log_p = pathlib.Path(req['log_path'])\n"
+            "    log_p.parent.mkdir(parents=True, exist_ok=True)\n"
+            "    log_p.write_text('import step 1 ok\\nimport step 2 failed\\n', encoding='utf-8')\n"
+            "    sys.stderr.write('native crash stderr detail\\n')\n"
+            "    sys.stderr.flush()\n"
+            "    sys.exit(9)\n"
+        ).encode("utf-8"))
+
+        cache_dir = os.path.join(self.tmp, "cache")
+        os.makedirs(cache_dir, exist_ok=True)
+        cmd = [sys.executable, "-B", crash_script]
+        with WorkerPool(cmd, cwd=self.tmp, env=dict(os.environ), max_workers=1) as pool:
+            job = {
+                "cache": cache_dir,
+                "spec": imp_tests.recipe("kas04", 5, "kas01"),
+                "pool": pool,
+                "route": "editor",
+                "timeout": 10.0,
+                "target": "kas01",
+            }
+            folder = os.path.join(cache_dir, "kas04-1-crash")
+            run = convert._run_attempt(job, folder)
+
+        self.assertEqual(run["exit_code"], 9)
+        self.assertIsNotNone(run["reason"])
+        self.assertTrue(run["reason"].startswith("worker exit code 9 ("), run["reason"])
+        self.assertIn("native crash stderr detail", run["reason"])
+        self.assertIn("import step 1 ok", run["reason"])
+        self.assertIn("import step 2 failed", run["reason"])
+        self.assertIn("(step logs:", run["reason"])
+
+        # Also verify err-already-in-log (legacy format), missing log + empty err, and missing log + err.
+        class _StubPool:
+            def __init__(self, rc, err, write_log=None):
+                self.rc = rc
+                self.err = err
+                self.write_log = write_log
+
+            def run(self, req, timeout):
+                if self.write_log is not None:
+                    Path(req["log_path"]).write_text(self.write_log, encoding="utf-8")
+                return self.rc, self.err
+
+        job_base = {
+            "cache": cache_dir,
+            "spec": imp_tests.recipe("kas04", 5, "kas01"),
+            "route": "editor",
+            "timeout": 10.0,
+            "target": "kas01",
+        }
+        with mock.patch.object(convert, "_log_tail", wraps=convert._log_tail) as spy_tail:
+            f_dup = os.path.join(cache_dir, "kas04-2-dup")
+            r_dup = convert._run_attempt(dict(job_base, pool=_StubPool(3, "solid: refused: x", "solid: refused: x\n")), f_dup)
+            self.assertEqual(spy_tail.call_count, 1)
+            self.assertTrue(r_dup["reason"].startswith("worker exit code 3; last lines of "), r_dup["reason"])
+
+            spy_tail.reset_mock()
+            f_miss = os.path.join(cache_dir, "kas04-3-miss")
+            r_miss = convert._run_attempt(dict(job_base, pool=_StubPool(5, None, None)), f_miss)
+            self.assertEqual(spy_tail.call_count, 0)
+            self.assertEqual(
+                r_miss["reason"],
+                "worker exit code 5; %s missing (step logs: %s)"
+                % (os.path.join(f_miss, "import.log"), os.path.join(f_miss, "build", "logs")),
+            )
+
+            f_err_only = os.path.join(cache_dir, "kas04-4-erronly")
+            r_err_only = convert._run_attempt(dict(job_base, pool=_StubPool(5, "stderr only", None)), f_err_only)
+            self.assertEqual(spy_tail.call_count, 0)
+            self.assertEqual(r_err_only["reason"], "worker exit code 5 (stderr only)")
 
     def test_batch_worker_route_isolation_across_jobs(self):
         from tools.doa2u_importer import alt_worker, batch_worker, pivot_worker, solid_worker
@@ -2646,6 +2813,26 @@ def main():
             run2.conversions(editor_recs + [imp_tests.recipe("jan01", 2, "jan00")], [], table, frozenset(), frozenset())
         self.assertEqual(patched_calls, ["editor", "pivot"])
 
+        # Custom convert_fn preserves legacy per-route log sequencing when the editor route fails.
+        def fail_editor(recs, **kw):
+            if kw["route"] == "editor":
+                raise ImportRefused("editor", "boom")
+            return rep1[kw["route"]]
+
+        buf_seq = io.StringIO()
+        with contextlib.redirect_stdout(buf_seq):
+            run3 = importer._Run(
+                ud, engine, game, doa2u, cache=None, expected=None,
+                clock=lambda: ir_tests.T1, game_running=lambda: False, convert_fn=fail_editor,
+            )
+            run3.xbe = xbe
+            run3.pivot_rows = {2: ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))}
+            with self.assertRaises(ImportRefused):
+                run3.conversions(editor_recs + [imp_tests.recipe("jan01", 2, "jan00")], [], table, frozenset(), frozenset())
+        seq_out = buf_seq.getvalue()
+        self.assertIn("(editor route)", seq_out)
+        self.assertNotIn("(pivot route)", seq_out)
+
 
 def _ref_unpack(data, offset, fmt):
     size = struct.calcsize("<" + fmt)
@@ -3147,8 +3334,8 @@ class FastRuntimeHotspotTests(unittest.TestCase):
                     ]
                 )
                 bad_magic = _build_synthetic_apv_cat(channels_spec=[], bad_magic=True)
-                for bad_cat in (bad_oob_sample, bad_truncated, bad_dest, bad_stride, bad_magic):
-                    with self.subTest(bad_cat=len(bad_cat.data)):
+                for idx, bad_cat in enumerate((bad_oob_sample, bad_truncated, bad_dest, bad_stride, bad_magic)):
+                    with self.subTest(bad_idx=idx):
                         with self.assertRaises(ValueError):
                             morph_mod.channels(bad_cat, model)
             finally:
@@ -3160,7 +3347,7 @@ class FastRuntimeHotspotTests(unittest.TestCase):
     def test_fast_xpr_vertices_matches_reference(self):
         from tools.doa2u_importer import fast_runtime
 
-        # Build synthetic XPR buffer with 32-byte (wk=0) and 36-byte (wk=1) streams at unaligned offset.
+        # Build synthetic XPR buffer with 32-byte (wk=0), 36-byte (wk=1), and 40-byte (wk=2) streams at unaligned offset.
         buf = bytearray(b"\xAA\xBB\xCC")
         off0 = len(buf)
         verts0 = [
@@ -3179,15 +3366,26 @@ class FastRuntimeHotspotTests(unittest.TestCase):
         for idx, (p, n, uv) in enumerate(verts1):
             buf.extend(struct.pack("<3f1f3f2f", *p, 0.25 + 0.5 * idx, *n, *uv))
 
+        off2 = len(buf)
+        verts2 = [
+            ((4.0, -5.0, 6.0), (0.0, 0.0, 1.0), (0.3, 0.7)),
+            ((-0.0, 0.5, -1.25), (1.0, 0.0, 0.0), (0.6, 0.4)),
+        ]
+        # Place non-float/NaN-bit-pattern weight bytes (0xFFFFFFFF, 0x7FC00000) in the 8 skipped mid bytes.
+        for p, n, uv in verts2:
+            buf.extend(struct.pack("<3f2I3f2f", *p, 0xFFFFFFFF, 0x7FC00000, *n, *uv))
+
         xpr = _RefXpr(bytes(buf))
         s0 = types.SimpleNamespace(slot=0, count=len(verts0), vertex_offset=off0, stride=32, weight_kind=0)
         s1 = types.SimpleNamespace(slot=0, count=len(verts1), vertex_offset=off1, stride=36, weight_kind=1)
+        s2 = types.SimpleNamespace(slot=0, count=len(verts2), vertex_offset=off2, stride=40, weight_kind=2)
         s_empty = types.SimpleNamespace(slot=0, count=0, vertex_offset=off0, stride=32, weight_kind=0)
         s_slot1 = types.SimpleNamespace(slot=1, count=1, vertex_offset=off0, stride=32, weight_kind=0)
         s_oob = types.SimpleNamespace(slot=0, count=10, vertex_offset=off0, stride=32, weight_kind=0)
 
         expected0 = xpr.vertices(s0)
         expected1 = xpr.vertices(s1)
+        expected2 = xpr.vertices(s2)
 
         formats_mod = types.SimpleNamespace(Xpr=_RefXpr)
         mods = self._base_mods(extra={"tools.doa2u_resources.formats": formats_mod})
@@ -3197,10 +3395,13 @@ class FastRuntimeHotspotTests(unittest.TestCase):
             self.assertIsNot(_RefXpr.vertices, orig_vertices)
             got0 = xpr.vertices(s0)
             got1 = xpr.vertices(s1)
+            got2 = xpr.vertices(s2)
             self.assertEqual(got0, expected0)
             self.assertEqual(got1, expected1)
+            self.assertEqual(got2, expected2)
             self.assertEqual(math.copysign(1.0, got0[0][0][1]), -1.0)
             self.assertEqual(math.copysign(1.0, got1[1][0][0]), -1.0)
+            self.assertEqual(math.copysign(1.0, got2[1][0][0]), -1.0)
             self.assertEqual(xpr.vertices(s_empty), [])
 
             with self.assertRaises(ValueError):

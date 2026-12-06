@@ -470,15 +470,18 @@ class _Run:
             context = self.reuse_context()
             if context is not None:
                 extra["reuse"] = context
-        for route, chosen in (("editor", editor), ("pivot", pivot)):
-            self.say("converting %d recipes (%s route) into %s" % (len(chosen), route, os.path.join(self.cache, route)))
         if self.convert_fn is _DEFAULT_CONVERT and self.convert_fn is convert.convert:
+            for route, chosen in (("editor", editor), ("pivot", pivot)):
+                self.say("converting %d recipes (%s route) into %s"
+                         % (len(chosen), route, os.path.join(self.cache, route)))
             self.reports = convert.convert_routes(
                 {"editor": editor, "pivot": pivot}, engine_dir=self.engine, cache_root=self.cache,
                 game_dir=self.game, doa2u_dir=self.doa2u, source_executable=self.xbe, expected=self.expected,
                 left_out=left_out, alternate_assets=alternates, solid_assets=solids, **extra)
         else:
             for route, chosen in (("editor", editor), ("pivot", pivot)):
+                self.say("converting %d recipes (%s route) into %s"
+                         % (len(chosen), route, os.path.join(self.cache, route)))
                 self.reports[route] = self.convert_fn(
                     chosen, engine_dir=self.engine, cache_dir=os.path.join(self.cache, route), game_dir=self.game,
                     doa2u_dir=self.doa2u, source_executable=self.xbe, expected=self.expected, left_out=left_out,
