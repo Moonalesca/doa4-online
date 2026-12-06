@@ -160,8 +160,8 @@ void TestHeader() {
 
 void TestAuditedRollbackTable() {
   const auto& entries = doa4::rb::owner::AuditedRollbackEntries();
-  Check("audited rollback table has 27 entries", entries.size() == 27);
-  Check("audited rollback table hash is 0x4972FC3DDB23529B", TableHash(entries) == 0x4972FC3DDB23529Bull);
+  Check("audited rollback table has 25 entries", entries.size() == 25);
+  Check("audited rollback table hash is 0xD0323305500B8D93", TableHash(entries) == 0xD0323305500B8D93ull);
   const auto ranges = doa4::rb::owner::AuditedRollbackRanges();
   Check("audited rollback ranges count matches entries", ranges.size() == entries.size());
 

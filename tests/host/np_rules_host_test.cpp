@@ -1376,20 +1376,21 @@ static void TestDelayPacer() {
   CHECK(rules::PacerExtraUs(-std::numeric_limits<float>::infinity()) == 0);
   CHECK(rules::PacerExtraUs(std::numeric_limits<float>::quiet_NaN()) == 0);
 
-  Group("RbPacerStepUs: VSync-aware rollback pacer debt step per frame, 0 below 1.0, capped at 4200 us");
-  CHECK(rules::kRbPacerFrameUs == 16667);
-  CHECK(rules::RbPacerStepUs(0.99f) == 0);
-  CHECK(rules::RbPacerStepUs(0.0f) == 0);
-  CHECK(rules::RbPacerStepUs(-2.0f) == 0);
-  CHECK(rules::RbPacerStepUs(std::numeric_limits<float>::quiet_NaN()) == 0);
-  CHECK(rules::RbPacerStepUs(-std::numeric_limits<float>::infinity()) == 0);
-  CHECK(rules::RbPacerStepUs(1.0f) == 833);
-  CHECK(rules::RbPacerStepUs(2.0f) == 1667);
-  CHECK(rules::RbPacerStepUs(3.0f) == 2500);
-  CHECK(rules::RbPacerStepUs(5.0f) == 4167);
-  CHECK(rules::RbPacerStepUs(5.1f) == 4200);
-  CHECK(rules::RbPacerStepUs(8.0f) == 4200);
-  CHECK(rules::RbPacerStepUs(std::numeric_limits<float>::infinity()) == 4200);
+  Group("RbTargetFrameUs: rollback frame-period target (15500 us floor below 1.0, 16667 + min(2000, fa*500) at >= 1.0)");
+  CHECK(rules::kRbFrameUs == 16667);
+  CHECK(rules::kRbFrameFloorUs == 15500);
+  CHECK(rules::kRbPacerMaxExtraUs == 2000);
+  CHECK(rules::RbTargetFrameUs(0.99f) == 15500);
+  CHECK(rules::RbTargetFrameUs(0.0f) == 15500);
+  CHECK(rules::RbTargetFrameUs(-2.0f) == 15500);
+  CHECK(rules::RbTargetFrameUs(std::numeric_limits<float>::quiet_NaN()) == 15500);
+  CHECK(rules::RbTargetFrameUs(-std::numeric_limits<float>::infinity()) == 15500);
+  CHECK(rules::RbTargetFrameUs(1.0f) == 17167);
+  CHECK(rules::RbTargetFrameUs(2.0f) == 17667);
+  CHECK(rules::RbTargetFrameUs(3.0f) == 18167);
+  CHECK(rules::RbTargetFrameUs(4.0f) == 18667);
+  CHECK(rules::RbTargetFrameUs(8.0f) == 18667);
+  CHECK(rules::RbTargetFrameUs(std::numeric_limits<float>::infinity()) == 18667);
 
   Group("RollbackMenuDelay: RTT-safe lockstep delay outside fights with downward hysteresis, base_delay in fights");
   {

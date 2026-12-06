@@ -1374,12 +1374,14 @@ struct RbSimWorld {
     uint32_t rollback_only_stalls = 0;
     live::FrameResult last;
     bool done = false;
+    bool waiting_pkt = false;
     uint64_t next_wake_us = 0;
     void* fiber = nullptr;
     std::function<uint8_t(int32_t)> window_fn;
     std::function<Pad(int, int32_t)> pad_fn;
     std::function<void(Peer&, int32_t)> before_frame;
     std::function<float()> fa;
+    std::function<uint64_t(int32_t)> frame_step_fn;
     std::vector<uint32_t> sleeps;
     std::vector<uint64_t> wait_us_by_frame;
   };
@@ -1434,12 +1436,15 @@ struct RbSimWorld {
       clk.now_us = [this] { return now_us; };
       clk.wait_packet = [this, s](uint32_t max_ms) {
         p[s].next_wake_us = now_us + uint64_t(max_ms) * 1000ull;
+        p[s].waiting_pkt = true;
         SwitchToFiber(g_main_fiber);
+        p[s].waiting_pkt = false;
       };
       clk.sleep_precise = [this, s](uint32_t us) {
         p[s].sleeps.push_back(us);
-        p[s].next_wake_us = now_us + us;
-        SwitchToFiber(g_main_fiber);
+        const uint64_t target = now_us + us;
+        p[s].next_wake_us = target;
+        while (now_us < target) SwitchToFiber(g_main_fiber);
       };
       live::Limits lim;
       live::Hooks hooks;
@@ -1506,9 +1511,10 @@ struct RbSimWorld {
         me.cur_state = StepState(me.cur_state, f, r.advances[0].input);
         me.cur_frame = f + 1;
       }
-      // Advance wall clock by 16.667 ms per presented frame.
-      me.next_wake_us = now_us + 16'667ull;
-      SwitchToFiber(g_main_fiber);
+      // Advance wall clock by frame_step_us (default 16.667 ms) per presented frame.
+      const uint64_t target = now_us + (me.frame_step_fn ? me.frame_step_fn(me.cur_frame) : 16'667ull);
+      me.next_wake_us = target;
+      while (now_us < target) SwitchToFiber(g_main_fiber);
     }
     me.done = true;
     SwitchToFiber(g_main_fiber);
@@ -1533,7 +1539,7 @@ struct RbSimWorld {
       uint64_t next = UINT64_MAX;
       for (int s = 0; s < 2; ++s) {
         if (!p[s].done) next = std::min(next, p[s].next_wake_us);
-        if (!p[s].rx.empty() && !p[s].done) next = std::min(next, p[s].rx.front().due_us);
+        if (p[s].waiting_pkt && !p[s].rx.empty() && !p[s].done) next = std::min(next, p[s].rx.front().due_us);
       }
       if (next == UINT64_MAX) break;
       if (next > now_us) now_us = next;
@@ -1544,7 +1550,7 @@ struct RbSimWorld {
       }
       for (int s = 0; s < 2; ++s) {
         if (p[s].done) continue;
-        const bool pkt_due = !p[s].rx.empty() && p[s].rx.front().due_us <= now_us;
+        const bool pkt_due = p[s].waiting_pkt && !p[s].rx.empty() && p[s].rx.front().due_us <= now_us;
         if (p[s].next_wake_us <= now_us || pkt_due) {
           SwitchToFiber(p[s].fiber);
         }
@@ -1749,34 +1755,56 @@ static void TestRollbackSendEarlyIdempotentAndEndFrame() {
   CHECKF(w.p[0].cur_state == w.p[1].cur_state, "retry+early final states match");
 }
 
-static void TestRollbackVsyncPacer() {
-  Group("rollback pacer: VSync-aware full-frame slip in active fights vs legacy sub-ms pacer in menus");
-  RbSimWorld w;
-  w.one_way_us = 10'000;  // 20 ms RTT, delay 1 -> no rollbacks, deterministic sleeps
-  w.delay = 1;
-  w.pred_window = 8;
-  float fa0 = 2.0f;
-  for (int s = 0; s < 2; ++s) {
-    w.p[s].target_frames = 50;
-    // Frames 0..9: menu (window 0, legacy PacerExtraUs = 556 us/frame).
-    // Frames 10..39: fight (window 8, VSync debt accrues 1667 us/frame -> 16667 us stall every 10 frames = 3 stalls).
-    // Frames 40..49: fight with fa = 0.5f -> debt resets, 0 stalls.
-    w.p[s].window_fn = [](int32_t f) -> uint8_t { return f >= 10 ? 8 : 0; };
+static void TestRollbackFramePeriodPacer() {
+  Group("rollback pacer: frame-period floor prevents catch-up bursts and smoothly paces ahead peer");
+  // Part 1: Normal 16.667 ms cadence -> legacy 556 us in menus, smooth 1000 us/frame in fight at fa=2.0, 0 at fa<=0.5.
+  {
+    RbSimWorld w;
+    w.one_way_us = 10'000;
+    w.delay = 1;
+    w.pred_window = 8;
+    for (int s = 0; s < 2; ++s) {
+      w.p[s].target_frames = 50;
+      w.p[s].window_fn = [](int32_t f) -> uint8_t { return f >= 10 ? 8 : 0; };
+    }
+    w.p[0].fa = [&] { return w.p[0].cur_frame >= 40 ? 0.5f : 2.0f; };
+    w.p[1].fa = [] { return -2.0f; };
+    w.Setup();
+    w.Execute();
+    CHECKF(w.p[0].cur_frame == 50 && w.p[1].cur_frame == 50, "pacer frames %d / %d", w.p[0].cur_frame, w.p[1].cur_frame);
+    CHECKF(w.p[1].sleeps.empty(), "B slept %zu times on -2.0", w.p[1].sleeps.size());
+    int menu_sleeps = 0, fight_sleeps = 0, other_sleeps = 0;
+    for (uint32_t us : w.p[0].sleeps) {
+      if (us == 556u) ++menu_sleeps;
+      else if (us == 1000u) ++fight_sleeps;  // 17667 - 16667
+      else ++other_sleeps;
+    }
+    CHECKF(menu_sleeps == 10 && fight_sleeps == 30 && other_sleeps == 0,
+           "A sleeps: menu(556)=%d fight(1000)=%d other=%d (want 10, 30, 0)", menu_sleeps, fight_sleeps, other_sleeps);
   }
-  w.p[0].fa = [&] { return w.p[0].cur_frame >= 40 ? 0.5f : fa0; };
-  w.p[1].fa = [] { return -2.0f; };
-  w.Setup();
-  w.Execute();
-  CHECKF(w.p[0].cur_frame == 50 && w.p[1].cur_frame == 50, "pacer frames %d / %d", w.p[0].cur_frame, w.p[1].cur_frame);
-  CHECKF(w.p[1].sleeps.empty(), "B slept %zu times on -2.0", w.p[1].sleeps.size());
-  int menu_sleeps = 0, fight_stalls = 0, other_sleeps = 0;
-  for (uint32_t us : w.p[0].sleeps) {
-    if (us == 556u) ++menu_sleeps;
-    else if (us == uint32_t(rules::kRbPacerFrameUs)) ++fight_stalls;
-    else ++other_sleeps;
+  // Part 2: Fast 4.0 ms burst frames (audio-drain / Alt+Tab catch-up) -> 11,500 us floor sleep in both menus & fights.
+  {
+    RbSimWorld w;
+    w.one_way_us = 5'000;  // 10 ms RTT < 15.5 ms floor -> no lockstep wait in menus
+    w.delay = 1;
+    w.pred_window = 8;
+    for (int s = 0; s < 2; ++s) {
+      w.p[s].target_frames = 20;
+      w.p[s].window_fn = [](int32_t f) -> uint8_t { return f >= 10 ? 8 : 0; };
+      w.p[s].fa = [] { return 0.0f; };
+      w.p[s].frame_step_fn = [](int32_t) -> uint64_t { return 4'000ull; };
+    }
+    w.Setup();
+    w.Execute();
+    CHECKF(w.p[0].cur_frame == 20 && w.p[1].cur_frame == 20, "burst frames %d / %d", w.p[0].cur_frame, w.p[1].cur_frame);
+    int floor_sleeps = 0, other_sleeps = 0;
+    for (uint32_t us : w.p[0].sleeps) {
+      if (us == 11'500u) ++floor_sleeps;  // 15500 - 4000 (frames 1..19; frame 0 has no prior anchor)
+      else ++other_sleeps;
+    }
+    CHECKF(floor_sleeps == 19 && other_sleeps == 0,
+           "burst floor sleeps(11500)=%d other=%d (want 19, 0)", floor_sleeps, other_sleeps);
   }
-  CHECKF(menu_sleeps == 10 && fight_stalls == 3 && other_sleeps == 0,
-         "A sleeps: menu(556)=%d fight(16667)=%d other=%d (want 10, 3, 0)", menu_sleeps, fight_stalls, other_sleeps);
 }
 
 static void TestRollbackDynamicMenuDelay() {
@@ -1884,7 +1912,7 @@ int main(int argc, char** argv) {
   TestRollbackDetectsRealDesync();
   TestRollbackLateTailDesync();
   TestRollbackSendEarlyIdempotentAndEndFrame();
-  TestRollbackVsyncPacer();
+  TestRollbackFramePeriodPacer();
   TestRollbackDynamicMenuDelay();
   g_done = true;
   watchdog.join();

@@ -490,8 +490,8 @@ src/net/np_session.cpp|doa4::np::g_last_fight_state.store(base[doa4::np::kFightS
 src/net/np_session.cpp|const uint32_t sz1 = rex::memory::load_and_swap<uint32_t>(base + desc_va + 4u);|1|read|M2 online rollback D3D XGMicrocodeHeader physical size read (read-only)
 src/net/np_session.cpp|const uint32_t sz2 = rex::memory::load_and_swap<uint32_t>(base + desc_va + 8u);|1|read|M2 online rollback D3D XGMicrocodeHeader virtual size read (read-only)
 src/net/np_session.cpp|const uint16_t stream = rex::memory::load_and_swap<uint16_t>(base + desc_va + i * 12u);|1|read|M2 online rollback D3D vertex-declaration stream read (read-only)
-src/net/np_session.cpp|if (rb_d3d_canon && CanonicalizeRbD3dBlock(s, base + lo, kBlock, &s.scratch, /*in_scratch=*/false)) {|1|read|M2 online rollback sweep D3D pointer canonicalization (read-only)
-src/net/np_session.cpp|if (rb_d3d_canon) CanonicalizeRbD3dBlock(s, base + lo, kBlock, &s.scratch, /*in_scratch=*/true);|1|read|M2 online rollback sweep D3D pointer canonicalization (read-only)
+src/net/np_session.cpp|if (rb_d3d_canon && CanonicalizeRbD3dBlock(s, lo, base + lo, kBlock, &s.scratch, /*in_scratch=*/false)) {|1|read|M2 online rollback sweep D3D pointer canonicalization (read-only)
+src/net/np_session.cpp|if (rb_d3d_canon) CanonicalizeRbD3dBlock(s, lo, base + lo, kBlock, &s.scratch, /*in_scratch=*/true);|1|read|M2 online rollback sweep D3D pointer canonicalization (read-only)
 src/net/np_session.cpp|const uint32_t ptr = rex::memory::load_and_swap<uint32_t>(base + out_va);|1|read|M2 online rollback D3D vertex-declaration out-slot read (read-only)
 src/net/np_session.cpp|const uint32_t mgr = rex::memory::load_and_swap<uint32_t>(base + 0x831A7AC8);|1|read|M3 online rollback CancelPhantomSfx sound manager pointer read (read-only)
 src/net/np_session.cpp|const uint32_t voice_pool = rex::memory::load_and_swap<uint32_t>(base + mgr + 96);|1|read|M3 online rollback CancelPhantomSfx voice pool pointer read (read-only)
@@ -902,6 +902,9 @@ src/doa4_suits_hooks.cpp|base[kRoomBase + kSlot2Offset + 9u] = saved_model;|1|an
 src/doa4_threshold_readers.cpp|REX_STACK_STORE_U32(ea, ctx.r1.u32);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
 src/doa4_threshold_readers.cpp|REX_STACK_STORE_U32(ea, ctx.r1.u32);|2|store-check|reaches the patched dead_or_alive_4_pch.h store check
 src/net/np_session.cpp|return (uint32_t(Xxh3(base + desc_va, hash_len)) & ~3u) | (tag & 3u);|1|read|v0.13/0.4.0 read of guest memory
+src/net/np_session.cpp|const uint32_t p0 = has_params ? rex::memory::load_and_swap<uint32_t>(base + params_va + 0u) : 0u;|1|read|RbD3dSurfaceCanonicalId reads D3DSURFACE_PARAMETERS.Base
+src/net/np_session.cpp|const uint32_t p1 = has_params ? rex::memory::load_and_swap<uint32_t>(base + params_va + 4u) : 0u;|1|read|RbD3dSurfaceCanonicalId reads D3DSURFACE_PARAMETERS.HierarchicalZBase
+src/net/np_session.cpp|const uint32_t p2 = has_params ? rex::memory::load_and_swap<uint32_t>(base + params_va + 8u) : 0u;|1|read|RbD3dSurfaceCanonicalId reads D3DSURFACE_PARAMETERS.ColorExpBias
 src/net/np_session.cpp|s.digest_row[i] = Xxh3(base + r.address, r.length);|1|read|v0.13/0.4.0 read of guest memory
 src/net/np_session.cpp|s.sweep_row[i] = Xxh3(base + lo, kBlock);|1|read|v0.13/0.4.0 read of guest memory
 src/net/np_session.cpp|ss.scene_state = base[doa4::unlocked_fps::kSceneStateAddr];|1|read|v0.13/0.4.0 read of guest memory

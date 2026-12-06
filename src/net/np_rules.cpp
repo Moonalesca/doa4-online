@@ -670,11 +670,11 @@ int PacerExtraUs(float frames_ahead) {
   return int(std::lround(us));
 }
 
-int RbPacerStepUs(float frames_ahead) {
-  if (!(frames_ahead >= 1.0f)) return 0;  // below 1.0 frame, negative, or NaN
-  const double us = double(frames_ahead) * double(kRbPacerFrameUs) / 20.0;
-  if (us >= 4200.0) return 4200;  // cap at ~1/4 frame per frame (~1 full-frame stall every 4 frames max)
-  return int(std::lround(us));
+int RbTargetFrameUs(float frames_ahead) {
+  if (!(frames_ahead >= 1.0f)) return kRbFrameFloorUs;  // below 1.0 frame, negative, or NaN
+  const double extra = double(frames_ahead) * 500.0;
+  const int clamped = extra >= double(kRbPacerMaxExtraUs) ? kRbPacerMaxExtraUs : int(std::lround(extra));
+  return kRbFrameUs + clamped;
 }
 
 uint8_t RollbackMenuDelay(uint8_t base_delay, bool fight_or_unconfirmed, float ping_ms, uint8_t* cur_menu_delay) {

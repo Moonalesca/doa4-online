@@ -195,15 +195,17 @@ inline constexpr int kManualDelayMax = 8;
 // 1545-1562; controller ruling F5): 0 below 1.0, else min(1000, lround(frames_ahead * 16667 / 60)) - that frame
 // count spread over 60 frames
 int PacerExtraUs(float frames_ahead);
-// VSync-aware rollback pacer (active fights only, active_window > 0): sub-millisecond sleeps are absorbed by 60 Hz
-// VSync idle time when GPU frame time is well below 16.67 ms, letting the faster PC drift +2..+5 frames ahead.
-// Accrue RbPacerStepUs(frames_ahead) per frame and slip one whole frame (kRbPacerFrameUs) once debt reaches a full
-// frame, resetting debt when frames_ahead drops below kRbPacerResetThreshold.
-inline constexpr int kRbPacerFrameUs = 16667;
-inline constexpr float kRbPacerResetThreshold = 0.75f;
-// 0 below 1.0 (or NaN), else min(4200, lround(frames_ahead * 16667 / 20)) (~1 full-frame stall every 10 frames at
-// +2f ahead, capped at 1 stall every 4 frames at >= +5f ahead).
-int RbPacerStepUs(float frames_ahead);
+// Frame-period floor pacer for rollback sessions:
+// Measuring elapsed wall time since the previous frame completed prevents both the 8-chunk audio queue and
+// post-Alt+Tab catch-up bursts from running frames faster than 60 fps and swallowing pacer sleeps.
+//  - Below 1.0 frames ahead (and in menus as an anti-burst floor): kRbFrameFloorUs (15,500 us, ~64.5 fps) so
+//    60 / 59.94 Hz VSync never misses a vblank while still capping fast-forward catch-up bursts.
+//  - At >= 1.0 frames ahead during active fights: kRbFrameUs (16,667 us) + min(2000, lround(frames_ahead * 500)),
+//    smoothly pacing at 58.3..53.6 fps until frames_ahead settles back below 1.0 (works with vsync on or off).
+inline constexpr int kRbFrameUs = 16667;
+inline constexpr int kRbFrameFloorUs = 15500;
+inline constexpr int kRbPacerMaxExtraUs = 2000;
+int RbTargetFrameUs(float frames_ahead);
 // Rollback-mode dynamic input delay outside active fights: rollback sessions switch to lockstep (window 0) in menus,
 // character select, and victory screens, where a low fight delay (e.g. 1 frame at 120 ms RTT) would throttle menus to
 // ~30 fps. Outside fights (and once all fight frames are confirmed), raise local delay to RTT-safe lockstep delay

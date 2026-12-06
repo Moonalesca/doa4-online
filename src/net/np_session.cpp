@@ -135,6 +135,7 @@ REX_EXTERN(__imp__sub_82792038);
 REX_EXTERN(__imp__sub_82751AF0);  // D3DDevice_CreateVertexShader(r3 = bytecode) -> r3 = process-heap ptr
 REX_EXTERN(__imp__sub_827517E8);  // D3DDevice_CreatePixelShader(r3 = bytecode) -> r3 = process-heap ptr
 REX_EXTERN(__imp__sub_823074E0);  // D3DDevice_CreateVertexDeclaration(r3 = dev, r4 = elems, r5 = out_ptr) -> hr
+REX_EXTERN(__imp__sub_8274E6B0);  // D3DDevice_CreateRenderTarget/CreateDepthStencilSurface -> r3 = process-heap D3DSurface*
 REX_EXTERN(__imp__sub_82543A40);  // One-shot SFX funnel(r3 = sound_id, r4 = params) -> r3 = handle or -1
 REX_EXTERN(__imp__sub_8277B888);  // Voice pool stop(r3 = voice_pool, r4 = min_id, r5 = max_id, r6 = 5)
 #endif
@@ -461,6 +462,17 @@ void RecordRbD3dPtr(uint32_t ptr, uint32_t canonical_id) {
   g_rb_d3d_gen.fetch_add(1, std::memory_order_release);
 }
 
+uint32_t RbD3dSurfaceCanonicalId(const uint8_t* base, uint32_t w, uint32_t h, uint32_t fmt, uint32_t msaa,
+                                 uint32_t params_va, uint32_t lr) {
+  const bool has_params = params_va != 0 && base != nullptr;
+  const uint32_t p0 = has_params ? rex::memory::load_and_swap<uint32_t>(base + params_va + 0u) : 0u;
+  const uint32_t p1 = has_params ? rex::memory::load_and_swap<uint32_t>(base + params_va + 4u) : 0u;
+  const uint32_t p2 = has_params ? rex::memory::load_and_swap<uint32_t>(base + params_va + 8u) : 0u;
+  const uint32_t vals[9] = {w, h, fmt, msaa, uint32_t(has_params), p0, p1, p2, lr};
+  const uint32_t h32 = uint32_t(Xxh3(vals, sizeof(vals))) & ~3u;
+  return h32 != 0u ? h32 : 0xD3D00004u;
+}
+
 void RefreshRbD3dSnap(State& s) {
   const uint32_t gen = g_rb_d3d_gen.load(std::memory_order_acquire);
   if (gen == s.rb_d3d_snap_gen) return;
@@ -479,14 +491,27 @@ void RefreshRbD3dSnap(State& s) {
   s.rb_d3d_snap_gen = gen;
 }
 
-bool CanonicalizeRbD3dBlock(const State& s, const uint8_t* raw, size_t len, std::vector<uint8_t>* scratch,
-                            bool in_scratch) {
+std::pair<size_t, size_t> RbD3dPtrScanRange(uint32_t block_lo, size_t len) {
+  // Only D3D renderer tables in .data hold process-heap shader/vdecl/surface pointers, excluding float/simulation
+  // subranges (e.g. 83153598..83158E4C, 8319EE80..8319F4BF, 83200000..8357FFFF) so IEEE-754 floats in 2.0..8.0
+  // (0x40000000..0x41000000) never falsely match a process-heap D3D address on one peer only.
+  if (block_lo == 0x830C0000u || (block_lo >= 0x83160000u && block_lo <= 0x83180000u) || block_lo == 0x831A0000u) {
+    return {0u, len};
+  }
+  if (block_lo == 0x83150000u) return {std::min<size_t>(0xB000u, len), len};
+  if (block_lo == 0x83190000u) return {std::min<size_t>(0xF4C0u, len), len};
+  return {0u, 0u};
+}
+
+bool CanonicalizeRbD3dBlock(const State& s, uint32_t block_lo, const uint8_t* raw, size_t len,
+                            std::vector<uint8_t>* scratch, bool in_scratch) {
   in_scratch = doa4::rb::owner::ZeroStaticD3dResourceFences(raw, len, scratch, in_scratch);
-  if (s.rb_d3d_snap.empty()) return in_scratch;
+  const auto [scan_lo, scan_hi] = RbD3dPtrScanRange(block_lo, len);
+  if (scan_lo >= scan_hi || s.rb_d3d_snap.empty()) return in_scratch;
   const uint32_t lo = s.rb_d3d_min;
   const uint32_t span = s.rb_d3d_max - lo;
   const uint8_t* p = in_scratch ? scratch->data() : raw;
-  for (size_t off = 0; off + 4 <= len; off += 4) {
+  for (size_t off = scan_lo; off + 4 <= scan_hi; off += 4) {
     const uint32_t w = (uint32_t(p[off]) << 24) | (uint32_t(p[off + 1]) << 16) | (uint32_t(p[off + 2]) << 8) |
                        uint32_t(p[off + 3]);
     if (w - lo > span) continue;
@@ -1212,7 +1237,7 @@ void HashRows(State& s, uint8_t* base, uint32_t f) {
       uint8_t before_word[4];
       if (before) std::memcpy(before_word, before, 4);
       const uint32_t stash = SweepBlockCopy(r, raw, before ? before_word : nullptr, &s.scratch);
-      if (rb_d3d_canon) CanonicalizeRbD3dBlock(s, raw, kBlock, &s.scratch, /*in_scratch=*/true);
+      if (rb_d3d_canon) CanonicalizeRbD3dBlock(s, lo, raw, kBlock, &s.scratch, /*in_scratch=*/true);
       s.sweep_row[i] = Xxh3(s.scratch.data(), s.scratch.size());
       for (const Mask& m : s.owner_block_regions[k].masks) {
         if (m.offset >= kBlock) continue;
@@ -1231,7 +1256,7 @@ void HashRows(State& s, uint8_t* base, uint32_t f) {
 #endif
     if (r.masks.empty() && !HasStashWords(base + lo, kBlock, before)) {
 #if defined(DOA4_ROLLBACK)
-      if (rb_d3d_canon && CanonicalizeRbD3dBlock(s, base + lo, kBlock, &s.scratch, /*in_scratch=*/false)) {
+      if (rb_d3d_canon && CanonicalizeRbD3dBlock(s, lo, base + lo, kBlock, &s.scratch, /*in_scratch=*/false)) {
         s.sweep_row[i] = Xxh3(s.scratch.data(), s.scratch.size());
       } else
 #endif
@@ -1241,7 +1266,7 @@ void HashRows(State& s, uint8_t* base, uint32_t f) {
     } else {
       const uint32_t stash = SweepBlockCopy(r, base + lo, before, &s.scratch);
 #if defined(DOA4_ROLLBACK)
-      if (rb_d3d_canon) CanonicalizeRbD3dBlock(s, base + lo, kBlock, &s.scratch, /*in_scratch=*/true);
+      if (rb_d3d_canon) CanonicalizeRbD3dBlock(s, lo, base + lo, kBlock, &s.scratch, /*in_scratch=*/true);
 #endif
       s.sweep_row[i] = Xxh3(s.scratch.data(), s.scratch.size());
       if (stash && k < s.stash_logged.size() && !s.stash_logged[k]) {
@@ -3522,6 +3547,13 @@ void NoteRbD3dResource(const uint8_t* base, uint32_t ptr, uint32_t desc_va, uint
   }
 }
 
+void NoteRbD3dSurface(const uint8_t* base, uint32_t ptr, uint32_t w, uint32_t h, uint32_t fmt, uint32_t msaa,
+                      uint32_t params_va, uint32_t lr) {
+  if (ptr != 0 && g_rb_d3d_track.load(std::memory_order_acquire)) {
+    RecordRbD3dPtr(ptr, RbD3dSurfaceCanonicalId(base, w, h, fmt, msaa, params_va, lr));
+  }
+}
+
 bool RbSfxActive() { return g_rb_sfx_active.load(std::memory_order_acquire); }
 uint32_t RbCurrentFrame() { return g_rb_current_frame.load(std::memory_order_acquire); }
 bool TakeRbSceneDiscontinuity() {
@@ -3755,6 +3787,19 @@ REX_HOOK_RAW(sub_823074E0) {
     const uint32_t ptr = rex::memory::load_and_swap<uint32_t>(base + out_va);
     if (ptr != 0) doa4::np::NoteRbD3dResource(base, ptr, elems, 3u);
   }
+}
+
+// D3DDevice_CreateRenderTarget / CreateDepthStencilSurface funnel (wrapped by sub_823B8A70, called lazily on stage
+// transitions such as the Safari cliffside fall -> 0x831A71DC). Returns a 64-byte process-heap D3DSurface* in r3.
+REX_HOOK_RAW(sub_8274E6B0) {
+  const uint32_t w = ctx.r3.u32;
+  const uint32_t h = ctx.r4.u32;
+  const uint32_t fmt = ctx.r5.u32;
+  const uint32_t msaa = ctx.r6.u32;
+  const uint32_t params_va = ctx.r7.u32;
+  const uint32_t lr = uint32_t(ctx.lr);
+  __imp__sub_8274E6B0(ctx, base);
+  if (ctx.r3.u32 != 0) doa4::np::NoteRbD3dSurface(base, ctx.r3.u32, w, h, fmt, msaa, params_va, lr);
 }
 
 // One-shot SFX funnel hook (M3 online rollback only): deduplicates already-playing SFX during rollback re-sim

@@ -518,28 +518,33 @@ FrameResult Session::FrameRollback(int32_t f, uint32_t checksum_entering, const 
   const float fa = hooks_.frames_ahead ? hooks_.frames_ahead() : gekko_->FramesAhead();
   frames_ahead_.store(fa);
   ping_ms_.store(hooks_.ping_ms ? hooks_.ping_ms() : gekko_->Stats().ping_ms);
-  if (active_window == 0) {
-    rb_pacer_debt_us_ = 0;
-    if (!r.loaded) {
+  const uint64_t done_us = clock_.now_us();
+  if (!r.loaded) {
+    uint32_t want_sleep = 0;
+    if (active_window == 0) {
       const int extra = rules::PacerExtraUs(fa);
-      if (extra > 0) {
-        const uint64_t p0 = clock_.now_us();
-        clock_.sleep_precise(uint32_t(extra));
-        r.timing.pacer_us = clock_.now_us() - p0;
+      if (extra > 0) want_sleep = uint32_t(extra);
+      if (rb_last_frame_us_ != 0 && done_us >= rb_last_frame_us_) {
+        const uint64_t elapsed = done_us - rb_last_frame_us_;
+        if (elapsed < uint64_t(rules::kRbFrameFloorUs)) {
+          want_sleep = std::max(want_sleep, uint32_t(uint64_t(rules::kRbFrameFloorUs) - elapsed));
+        }
+      }
+    } else if (rb_last_frame_us_ != 0 && done_us >= rb_last_frame_us_) {
+      const uint64_t target_us = uint64_t(rules::RbTargetFrameUs(fa));
+      const uint64_t elapsed = done_us - rb_last_frame_us_;
+      if (elapsed < target_us) {
+        want_sleep = uint32_t(target_us - elapsed);
       }
     }
-  } else {
-    if (!(fa >= rules::kRbPacerResetThreshold)) {
-      rb_pacer_debt_us_ = 0;
-    } else if (!r.loaded) {
-      rb_pacer_debt_us_ += rules::RbPacerStepUs(fa);
-      if (rb_pacer_debt_us_ >= rules::kRbPacerFrameUs) {
-        rb_pacer_debt_us_ = std::min(rb_pacer_debt_us_ - rules::kRbPacerFrameUs, rules::kRbPacerFrameUs / 2);
-        const uint64_t p0 = clock_.now_us();
-        clock_.sleep_precise(uint32_t(rules::kRbPacerFrameUs));
-        r.timing.pacer_us = clock_.now_us() - p0;
-      }
+    if (want_sleep > 0) {
+      const uint64_t p0 = clock_.now_us();
+      clock_.sleep_precise(want_sleep);
+      r.timing.pacer_us = clock_.now_us() - p0;
     }
+  }
+  if (!r.loaded || (!r.advances.empty() && r.advances.back().frame == f)) {
+    rb_last_frame_us_ = clock_.now_us();
   }
   return r;
 }
