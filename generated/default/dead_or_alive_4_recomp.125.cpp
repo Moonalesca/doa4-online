@@ -1895,7 +1895,6 @@ DEFINE_REX_FUNC(sub_823D8048) {
 	ctx.lr = 0x823D8050;
 	__savegprlr_20(ctx, base);
 	// stfd f30,-120(r1)
-	ctx.fpscr.DisableFlushMode();
 	REX_STACK_STORE_U64(ctx.r1.u32 + -120, ctx.f30.u64);
 	// stfd f31,-112(r1)
 	REX_STACK_STORE_U64(ctx.r1.u32 + -112, ctx.f31.u64);
@@ -1906,6 +1905,7 @@ DEFINE_REX_FUNC(sub_823D8048) {
 	// mr r20,r3
 	ctx.r20.u64 = ctx.r3.u64;
 	// fmr f31,f1
+	ctx.fpscr.DisableFlushMode();
 	ctx.f31.f64 = ctx.f1.f64;
 	// li r4,720
 	ctx.r4.s64 = 720;
@@ -2468,7 +2468,6 @@ loc_823D8444:
 	// addi r1,r1,256
 	ctx.r1.s64 = ctx.r1.s64 + 256;
 	// lfd f30,-120(r1)
-	ctx.fpscr.DisableFlushMode();
 	ctx.f30.u64 = REX_STACK_LOAD_U64(ctx.r1.u32 + -120);
 	// lfd f31,-112(r1)
 	ctx.f31.u64 = REX_STACK_LOAD_U64(ctx.r1.u32 + -112);
@@ -4548,7 +4547,6 @@ DEFINE_REX_FUNC(sub_824A3388) {
 	ctx.lr = 0x824A3390;
 	__savegprlr_20(ctx, base);
 	// stfd f30,-120(r1)
-	ctx.fpscr.DisableFlushMode();
 	REX_STACK_STORE_U64(ctx.r1.u32 + -120, ctx.f30.u64);
 	// stfd f31,-112(r1)
 	REX_STACK_STORE_U64(ctx.r1.u32 + -112, ctx.f31.u64);
@@ -4677,7 +4675,6 @@ loc_824A3470:
 	// addi r1,r1,400
 	ctx.r1.s64 = ctx.r1.s64 + 400;
 	// lfd f30,-120(r1)
-	ctx.fpscr.DisableFlushMode();
 	ctx.f30.u64 = REX_STACK_LOAD_U64(ctx.r1.u32 + -120);
 	// lfd f31,-112(r1)
 	ctx.f31.u64 = REX_STACK_LOAD_U64(ctx.r1.u32 + -112);
@@ -5718,7 +5715,6 @@ loc_824A3BF0:
 	// addi r1,r1,400
 	ctx.r1.s64 = ctx.r1.s64 + 400;
 	// lfd f30,-120(r1)
-	ctx.fpscr.DisableFlushMode();
 	ctx.f30.u64 = REX_STACK_LOAD_U64(ctx.r1.u32 + -120);
 	// lfd f31,-112(r1)
 	ctx.f31.u64 = REX_STACK_LOAD_U64(ctx.r1.u32 + -112);
@@ -5842,7 +5838,6 @@ loc_824A3CD4:
 	// addi r1,r1,400
 	ctx.r1.s64 = ctx.r1.s64 + 400;
 	// lfd f30,-120(r1)
-	ctx.fpscr.DisableFlushMode();
 	ctx.f30.u64 = REX_STACK_LOAD_U64(ctx.r1.u32 + -120);
 	// lfd f31,-112(r1)
 	ctx.f31.u64 = REX_STACK_LOAD_U64(ctx.r1.u32 + -112);
@@ -16031,7 +16026,6 @@ loc_828AADAC:
 	// mr r11,r22
 	ctx.r11.u64 = ctx.r22.u64;
 	// lfd f0,-14936(r9)
-	ctx.fpscr.DisableFlushMode();
 	ctx.f0.u64 = REX_LOAD_U64(ctx.r9.u32 + -14936);
 loc_828AADEC:
 	// srw r9,r7,r11
@@ -16080,7 +16074,6 @@ loc_828AAE18:
 	// mr r11,r22
 	ctx.r11.u64 = ctx.r22.u64;
 	// lfd f0,-14904(r9)
-	ctx.fpscr.DisableFlushMode();
 	ctx.f0.u64 = REX_LOAD_U64(ctx.r9.u32 + -14904);
 loc_828AAE44:
 	// srw r9,r7,r11
@@ -20495,7 +20488,6 @@ DEFINE_REX_FUNC(sub_829FE7A0) {
 	ctx.lr = 0x829FE7A8;
 	__savegprlr_28(ctx, base);
 	// stfd f31,-48(r1)
-	ctx.fpscr.DisableFlushMode();
 	REX_STACK_STORE_U64(ctx.r1.u32 + -48, ctx.f31.u64);
 	// stwu r1,-192(r1)
 	ea = -192 + ctx.r1.u32;
@@ -20613,9 +20605,9 @@ loc_829FE840:
 	ctx.r9.s64 = ctx.r6.s64 + 16;
 loc_829FE888:
 	// lfd f0,-16(r9)
-	ctx.fpscr.DisableFlushMode();
 	ctx.f0.u64 = REX_LOAD_U64(ctx.r9.u32 + -16);
 	// fsub f0,f1,f0
+	ctx.fpscr.DisableFlushMode();
 	ctx.f0.f64 = ctx.f1.f64 - ctx.f0.f64;
 	// fcmpu cr6,f0,f9
 	ctx.cr6.Compare(ctx.f0.f64, ctx.f9.f64);
@@ -20842,9 +20834,9 @@ loc_829FEA1C:
 	ctx.r10.u64 = ctx.r10.u64 + ctx.r6.u64;
 loc_829FEA2C:
 	// lfd f3,0(r10)
-	ctx.fpscr.DisableFlushMode();
 	ctx.f3.u64 = REX_LOAD_U64(ctx.r10.u32 + 0);
 	// fsub f0,f1,f3
+	ctx.fpscr.DisableFlushMode();
 	ctx.f0.f64 = ctx.f1.f64 - ctx.f3.f64;
 	// fcmpu cr6,f0,f9
 	ctx.cr6.Compare(ctx.f0.f64, ctx.f9.f64);
@@ -20904,6 +20896,7 @@ loc_829FEA8C:
 	if (ctx.cr6.lt) goto loc_829FEA2C;
 loc_829FEA9C:
 	// fcmpu cr6,f13,f12
+	ctx.fpscr.DisableFlushMode();
 	ctx.cr6.Compare(ctx.f13.f64, ctx.f12.f64);
 	// bge cr6,0x829feaa8
 	if (!ctx.cr6.lt) goto loc_829FEAA8;
@@ -21193,7 +21186,6 @@ DEFINE_REX_FUNC(sub_82A189F0) {
 	// lis r11,-32212
 	ctx.r11.s64 = -2111045632;
 	// lfd f1,-5680(r11)
-	ctx.fpscr.DisableFlushMode();
 	ctx.f1.u64 = REX_LOAD_U64(ctx.r11.u32 + -5680);
 	// bl 0x829ff4f0
 	ctx.lr = 0x82A18A08;
@@ -21818,7 +21810,6 @@ DEFINE_REX_FUNC(sub_82A39748) {
 	// lis r11,-32212
 	ctx.r11.s64 = -2111045632;
 	// lfd f1,-5680(r11)
-	ctx.fpscr.DisableFlushMode();
 	ctx.f1.u64 = REX_LOAD_U64(ctx.r11.u32 + -5680);
 	// bl 0x829ff4f0
 	ctx.lr = 0x82A39760;
@@ -21909,7 +21900,6 @@ DEFINE_REX_FUNC(sub_82A3E660) {
 	// lis r11,-32212
 	ctx.r11.s64 = -2111045632;
 	// lfd f1,-5680(r11)
-	ctx.fpscr.DisableFlushMode();
 	ctx.f1.u64 = REX_LOAD_U64(ctx.r11.u32 + -5680);
 	// bl 0x829ff4f0
 	ctx.lr = 0x82A3E678;
@@ -23512,7 +23502,6 @@ DEFINE_REX_FUNC(sub_82AE1E30) {
 	// lis r11,-32212
 	ctx.r11.s64 = -2111045632;
 	// lfd f1,-5680(r11)
-	ctx.fpscr.DisableFlushMode();
 	ctx.f1.u64 = REX_LOAD_U64(ctx.r11.u32 + -5680);
 	// bl 0x829ff4f0
 	ctx.lr = 0x82AE1E48;
