@@ -420,6 +420,17 @@ std::string LowerAscii(std::string text) {
 // online handshake); on POSIX every librex*.so*, libSDL3.so*, libTracyClient.so* beside the exe. XXH3 of each file,
 // then XXH3 of the "<name>=<hash>\n" list, so a rename changes the id too. 0 when any file cannot be read.
 uint64_t ComputeBuildId(std::string* unreadable) {
+#if defined(DOA4_RPO_RELEASE) && defined(DOA4_RELEASE_TAG) && defined(DOA4_RELEASE_PORT_COMMIT) && \
+    defined(DOA4_RELEASE_SDK_COMMIT)
+  const std::string rel_key =
+      rules::ReleaseBuildIdentityKey(DOA4_RELEASE_TAG, DOA4_RELEASE_PORT_COMMIT, DOA4_RELEASE_SDK_COMMIT);
+  if (!rel_key.empty()) {
+    const uint64_t h = Xxh3(rel_key.data(), rel_key.size());
+    const uint64_t id = h == 0 ? 1 : h;
+    Log("build id: " + fmt::format("{:016x}", id) + " (release identity " + std::string(DOA4_RELEASE_TAG) + ")");
+    return id;
+  }
+#endif
   const std::filesystem::path exe = rex::platform::GetExecutablePath();
   const std::filesystem::path dir = exe.parent_path();
   std::vector<std::filesystem::path> files;

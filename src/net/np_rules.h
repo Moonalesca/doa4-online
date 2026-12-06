@@ -250,4 +250,9 @@ std::string SuitStatusText(std::string_view mine, std::string_view theirs);
 // A session process knows the hand-off's state only.
 std::string SuitStatusText(SuitSession s);
 
+// Deterministic cross-OS release build identity key for official CI releases: returns
+// "release\n<tag>\n<port_commit>\n<sdk_commit>\n" when tag is non-empty and not "dev" and both commits are
+// 7..40 lowercase hex digits; otherwise returns empty (caller falls back to hashing local binary files).
+std::string ReleaseBuildIdentityKey(std::string_view tag, std::string_view port_commit, std::string_view sdk_commit);
+
 }  // namespace doa4::np::rules

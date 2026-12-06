@@ -786,7 +786,7 @@ std::string MismatchAdvice(std::string_view mine, std::string_view theirs, bool 
   if (c > 0)
     return "The other player has an older release (" + t + ", you " + m + "): they need to press Check for Updates.";
   return "Both games say the same version (" + (cross ? m + ", " + t : m) +
-         ") but the builds differ: download it again from the Releases page, unless one is native Linux.";
+         ") but the builds differ: download it again from the Releases page.";
 }
 
 // =====================================================================================================
@@ -872,6 +872,28 @@ std::string SuitStatusText(SuitSession s) {
     case SuitSession::kMixed: return "Swimsuits: only one player, or different imports";
   }
   return "";
+}
+
+std::string ReleaseBuildIdentityKey(std::string_view tag, std::string_view port_commit, std::string_view sdk_commit) {
+  auto valid_hex_commit = [](std::string_view s) {
+    if (s.size() < 7 || s.size() > 40) return false;
+    for (char c : s) {
+      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+  };
+  if (tag.empty() || tag == "dev") return {};
+  if (!valid_hex_commit(port_commit) || !valid_hex_commit(sdk_commit)) return {};
+  std::string key;
+  key.reserve(8 + tag.size() + 1 + port_commit.size() + 1 + sdk_commit.size() + 1);
+  key += "release\n";
+  key += tag;
+  key += '\n';
+  key += port_commit;
+  key += '\n';
+  key += sdk_commit;
+  key += '\n';
+  return key;
 }
 
 }  // namespace doa4::np::rules

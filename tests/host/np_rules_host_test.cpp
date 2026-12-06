@@ -1720,10 +1720,10 @@ static void TestAdvice() {
   CHECK(Has(no_tag, "older game") && Has(no_tag, "Releases page") && !Has(no_tag, "Check for Updates"));
   // the same version with different builds: the updater refuses an equal tag, so the page again
   CHECK(Has(same, "same version") && Has(same, "Releases page") && Has(same, "v1.0.14"));
-  // Task 7b: a Windows and a native Linux game never share a build id; the same-version text says so (text only)
-  CHECK(same == "Both games say the same version (v1.0.14) but the builds differ: download it again from the Releases page, unless one is native Linux.");
+  // Official Windows and Linux releases share a release-identity build id, so a same-version mismatch means a broken/different build.
+  CHECK(same == "Both games say the same version (v1.0.14) but the builds differ: download it again from the Releases page.");
   const std::string cross_same = rules::MismatchAdvice("alpha-v0.3.0", "beta-v0.3.0");  // two channels, equal numbers
-  CHECK(cross_same == "Both games say the same version (alpha-v0.3.0, beta-v0.3.0) but the builds differ: download it again from the Releases page, unless one is native Linux.");
+  CHECK(cross_same == "Both games say the same version (alpha-v0.3.0, beta-v0.3.0) but the builds differ: download it again from the Releases page.");
   // the branches whose two games may both be Windows builds name no Linux
   CHECK(!Has(no_tag, "Linux"));
   CHECK(!Has(older_me, "Linux"));
@@ -1737,7 +1737,7 @@ static void TestAdvice() {
   CHECK(same.size() <= 136);
   CHECK(rules::MismatchAdvice("dev", "alpha-v0.3.0").size() <= 136);
   CHECK(rules::MismatchAdvice("alpha-v0.3.0", "dev").size() <= 136);
-  CHECK(cross_same.size() == 152);  // over 136, accepted (ledger L52): two channels with equal numbers do not occur today
+  CHECK(cross_same.size() <= 136);
 
   Group("MismatchAdvice: two channels (P3D-3): the retired netplay channel is the older game whatever its numbers");
   {
@@ -2004,6 +2004,26 @@ static void TestSuitSession() {
   CHECK(rules::SuitStatusText(SuitSession::kNone) == "Swimsuits: neither player");
   CHECK(rules::SuitStatusText(SuitSession::kSame) == "Swimsuits: both");
   CHECK(rules::SuitStatusText(SuitSession::kMixed) == "Swimsuits: only one player, or different imports");
+  Group("ReleaseBuildIdentityKey: cross-platform release identity for official CI releases");
+  {
+    const std::string port = "0123456789abcdef0123456789abcdef01234567";
+    const std::string sdk = "b643ea14b38f8475382840a5eb360b0d4090ae5e";
+    const std::string k1 = rules::ReleaseBuildIdentityKey("alpha-v0.4.3", port, sdk);
+    CHECK(k1 == "release\nalpha-v0.4.3\n" + port + "\n" + sdk + "\n");
+    CHECK(rules::ReleaseBuildIdentityKey("alpha-v0.4.3", port, sdk) == k1);
+    CHECK(rules::ReleaseBuildIdentityKey("alpha-v0.4.4", port, sdk) != k1);
+    CHECK(rules::ReleaseBuildIdentityKey("alpha-v0.4.3", "abcdef0", sdk) != k1);
+    CHECK(rules::ReleaseBuildIdentityKey("alpha-v0.4.3", port, "1234567") != k1);
+    // dev, empty, uppercase, non-hex, too-short or too-long commits return empty (fall back to binary hash)
+    CHECK(rules::ReleaseBuildIdentityKey("dev", port, sdk).empty());
+    CHECK(rules::ReleaseBuildIdentityKey("", port, sdk).empty());
+    CHECK(rules::ReleaseBuildIdentityKey("alpha-v0.4.3", "", sdk).empty());
+    CHECK(rules::ReleaseBuildIdentityKey("alpha-v0.4.3", port, "").empty());
+    CHECK(rules::ReleaseBuildIdentityKey("alpha-v0.4.3", "ABCDEF0", sdk).empty());
+    CHECK(rules::ReleaseBuildIdentityKey("alpha-v0.4.3", "123456", sdk).empty());
+    CHECK(rules::ReleaseBuildIdentityKey("alpha-v0.4.3", port + "0", sdk).empty());
+    CHECK(rules::ReleaseBuildIdentityKey("alpha-v0.4.3", "123456g", sdk).empty());
+  }
 }
 
 int main(int argc, char** argv) {
