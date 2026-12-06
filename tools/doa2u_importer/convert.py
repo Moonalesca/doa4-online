@@ -19,6 +19,7 @@ Rules (plan Task 11, ledger Q11.1-Q11.6, s5_check B1-N5):
 - a timeout ends the whole process tree (taskkill /T /F) and counts as a failure.
 A worker crash is a recipe failure, never an exception out of the driver; refusals of the inputs are ImportRefused.
 """
+import collections
 import concurrent.futures
 import copy
 import hashlib
@@ -33,6 +34,7 @@ import uuid
 from . import DATA_DIR, ImportRefused, sources
 from . import reuse as _reuse
 from .split import PIVOT_CHARACTERS, ROUTES
+from .worker_pool import WorkerPool
 
 MAX_PARALLEL = 2      # the default and the cap without --from-game (the editor's MAX_CONVERSIONS; plan-check B3)
 # The --from-game slot rule (one-pick spec 4.7a, plan-check S14, Task 0's measurement, ruling R1): slots =
@@ -58,6 +60,7 @@ _BIN = re.compile(r"runtime/doa2u-[^/]+\.bin\Z")
 PYTHON_FLAGS = ("-X", "utf8", "-E", "-s", "-B")  # issue #30: match parent isolation (-E ignores Windows PythonPath)
 EDITOR_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "editor_worker.py")
 PIVOT_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pivot_worker.py")
+BATCH_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "batch_worker.py")
 ALT_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "alt_worker.py")   # fix 2b P4
 ALTERNATE_ASSETS = os.path.join(DATA_DIR, "alternate_assets.json")                       # fix 2b P5
 SOLID_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "solid_worker.py")   # fix 3 P2
@@ -172,6 +175,17 @@ def default_solid_command(python, worker_py, base):
     job's route `base` (always 'editor': convert refuses a solid job on the pivot route, and solid_worker.py refuses
     base pivot itself), same python; worker_py is unused, as for default_alternate_command."""
     return [python, *PYTHON_FLAGS, SOLID_WORKER, "--alt-base", base]
+
+
+def default_batch_command(python, worker_py=None):
+    """Persistent batch worker command prefix: runs batch_worker.py --serve with isolated Python flags."""
+    return [python, *PYTHON_FLAGS, BATCH_WORKER, "--serve"]
+
+
+_DEFAULT_WORKER_COMMAND = default_worker_command
+_DEFAULT_PIVOT_COMMAND = default_pivot_command
+_DEFAULT_ALTERNATE_COMMAND = default_alternate_command
+_DEFAULT_SOLID_COMMAND = default_solid_command
 
 
 ALT_LIST = "the alternate-binding list"
@@ -319,6 +333,34 @@ def _run_attempt(job, folder):
         run["seconds"] = time.monotonic() - started
         return run
     build, log = os.path.join(folder, "build"), os.path.join(folder, "import.log")
+    if "pool" in job:
+        req = {
+            "recipe_path": recipe_path,
+            "build_dir": build,
+            "log_path": log,
+            "route": job["route"],
+            "alternate": bool(job.get("alternate", False)),
+            "solid": bool(job.get("solid", False)),
+            "skel_cache": job.get("skel_cache"),
+        }
+        exit_code, err = job["pool"].run(req, job["timeout"])
+        run["exit_code"] = exit_code
+        if exit_code is None:
+            run["reason"] = err or "worker failed"
+        elif exit_code != 0:
+            tail = _log_tail(log) if os.path.isfile(log) else ""
+            if tail or not err:
+                run["reason"] = "worker exit code %d; last lines of %s:\n%s\n(step logs: %s)" % (
+                    exit_code, log, tail or _log_tail(log), os.path.join(build, "logs"))
+            else:
+                run["reason"] = "worker exit code %d (%s)" % (exit_code, err)
+        elif err is not None:
+            run["reason"] = err
+        else:
+            run["reason"] = _check_outputs(build, job["target"])
+        run["seconds"] = time.monotonic() - started
+        return run
+
     argv = [*job["command"], "--build", recipe_path, "--output", build]
     try:
         with open(log, "wb") as out:
@@ -540,10 +582,148 @@ def _convert_one(job):
     return entry
 
 
+def _validate_conversion_inputs(*, engine_dir, game_dir, doa2u_dir, source_executable, expected,
+                                max_parallel, slot_cap, doa4_pins):
+    """Validate slot bounds, engine files, game/source inputs, and expected-hash list."""
+    if not 1 <= slot_cap <= MAX_SLOTS:
+        raise ImportRefused("slot_cap=%r" % (slot_cap,), "is not 1 to %d (MAX_SLOTS)" % MAX_SLOTS)
+    if not 1 <= max_parallel <= slot_cap:
+        raise ImportRefused("max_parallel=%r" % (max_parallel,),
+                            "at most 2 conversions at once (the editor's MAX_CONVERSIONS)" if slot_cap == MAX_PARALLEL
+                            else "at most %d conversions at once (the slot cap)" % slot_cap)
+    engine = os.path.abspath(engine_dir)
+    internal = os.path.join(engine, "_internal")
+    editor_exe = os.path.join(engine, "DOA4CharacterEditor.exe")
+    python = os.path.join(internal, "python", "python.exe")
+    worker_py = os.path.join(internal, "worker.py")
+    for path in (editor_exe, python, worker_py):
+        if not os.path.isfile(path):
+            raise ImportRefused(path, "not found in the editor engine folder")
+    sources.check_doa4(game_dir, doa4_pins)  # build_import identifies the game first (assets.py:106)
+    source_directory = sources.resolve_doa2u_folder(doa2u_dir)
+    if not os.path.isfile(source_executable):
+        raise ImportRefused(source_executable, "not found (pass the path check_doa2u returned)")
+    known = load_expected(expected)
+    return internal, editor_exe, python, worker_py, source_directory, known
+
+
+def _make_job_key_fn(reuse, commands):
+    """Build cached reuse-key computation preserving route/alternate/solid command hashes."""
+    command_hashes = {}
+
+    def job_key(spec, r, alternate, solid):
+        if (r, alternate, solid) not in command_hashes:   # once per (route, alternate, solid) per call
+            base = _reuse.command_hash(commands[r])        # the route's script in every case, never a list prefix's
+            if solid:
+                command_hashes[(r, alternate, solid)] = _reuse.solid_command_hash(base)
+            else:
+                command_hashes[(r, alternate, solid)] = _reuse.alternate_command_hash(base) if alternate else base
+        return _reuse.key(spec, r, reuse["conversion_version"], reuse["engine_hashes"], reuse["input_pins"],
+                          command_hashes[(r, alternate, solid)])
+
+    return job_key
+
+
+def _build_route_jobs(recipes, *, route_fn, cache, internal, run_env, source_directory, game_dir,
+                      source_executable, known, alternate_assets, solid_assets, commands,
+                      alternates, solids, timeout, job_key):
+    """Validate per-route recipes upfront and construct conversion job dicts."""
+    jobs, seen = [], set()
+    for spec in recipes:
+        asset = spec["source"]["asset"]
+        if asset in seen:
+            raise ImportRefused(asset, "appears twice in the recipe list")
+        seen.add(asset)
+        check_attempt_dir(_attempt_dir(cache, asset, 1), cache)
+        r = route_fn(spec["source"]["character"])
+        alternate = asset in alternate_assets
+        solid = asset in solid_assets
+        if solid and r != "editor":
+            raise ImportRefused(asset, "is on %s, but its route is %s (solid_worker.py converts on the editor route "
+                                       "only)" % (SOLID_LIST, r))
+        if solid and r in solids:
+            job_command = solids[r]
+        elif alternate and r in alternates:
+            job_command = alternates[r]
+        else:
+            job_command = commands[r]
+        job = dict(
+            asset=asset,
+            character=spec["source"]["character"],
+            target=spec["target"]["asset"],
+            spec=recipe_input(spec, source_directory=source_directory, game_dir=game_dir,
+                              source_executable=source_executable),
+            listed=known.get((asset, r)),
+            cache=cache,
+            cwd=internal,
+            env=run_env,
+            route=r,
+            alternate=alternate,
+            solid=solid,
+            command=job_command,
+            timeout=timeout,
+        )
+        if job_key is not None:
+            job.update(store=job_key[0], key=job_key[1](spec, r, alternate, solid))
+        jobs.append(job)
+    return jobs
+
+
+def _execute_jobs(items, *, job_of, run_item, pooled, python, internal, run_env, skel_cache, max_parallel):
+    """Execute scheduled items in a ThreadPoolExecutor, optionally backed by one shared WorkerPool."""
+    if pooled:
+        with WorkerPool(default_batch_command(python), cwd=internal, env=run_env, max_workers=max_parallel) as batch_pool:
+            for item in items:
+                job = job_of(item)
+                job["pool"] = batch_pool
+                job["skel_cache"] = skel_cache
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_parallel) as executor:
+                return list(executor.map(run_item, items))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_parallel) as executor:
+        return list(executor.map(run_item, items))
+
+
+def _build_and_write_report(cache, entries, *, game_dir, source_directory, source_executable, left_out, reuse):
+    """Assemble a format-1 conversion report and atomically write <cache>/conversion-report.json."""
+    statuses = [e["status"] for e in entries]
+    per_character = {}
+    for e in entries:
+        if e["status"] in ("ok", "ok-differs"):
+            key = str(e["character"])
+            per_character[key] = per_character.get(key, 0) + 1
+    totals = dict(attempted=len(entries), ok=statuses.count("ok"), ok_differs=statuses.count("ok-differs"),
+                  failed=statuses.count("failed"), skipped=statuses.count("skipped"),
+                  costumes=statuses.count("ok") + statuses.count("ok-differs"), costumes_per_character=per_character,
+                  parts=None, underwear_bodies=None, knock_off_items=None, classified_by="Task 12")
+    if reuse is not None:
+        totals["reused"] = sum(1 for e in entries if e["reused"])
+    report = dict(format=1, cache=cache, game_directory=os.path.abspath(game_dir), source_directory=source_directory,
+                  source_executable=os.path.abspath(source_executable), recipes=entries,
+                  left_out=list(left_out or []),
+                  skips=[dict(asset=e["asset"], reason=e["reason"]) for e in entries if e["status"] == "skipped"],
+                  failures=[dict(asset=e["asset"], reason=e["reason"]) for e in entries if e["status"] == "failed"],
+                  totals=totals, report_write_error=None)
+    path = os.path.join(cache, "conversion-report.json")
+    temp = path + ".tmp%d" % os.getpid()
+    try:
+        with open(temp, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2)
+        os.replace(temp, path)
+    except OSError as e:  # fix round 1 (M1): no temp left behind, and the caller still gets every result
+        try:
+            if os.path.exists(temp):
+                os.remove(temp)
+        except OSError:
+            pass
+        report["report_write_error"] = "could not write %s (%s)" % (path, e)
+    return report
+
+
 def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_executable, worker_command=None,
             expected=None, max_parallel=MAX_PARALLEL, timeout=900, env=None, doa4_pins=None, left_out=None,
             pivot_command=None, route=None, slot_cap=MAX_PARALLEL, progress=None, reuse=None,
-            alternate_assets=frozenset(), alternate_command=None, solid_assets=frozenset(), solid_command=None):
+            alternate_assets=frozenset(), alternate_command=None, solid_assets=frozenset(), solid_command=None,
+            use_pool=None):
     """Convert each recipe on its own; return the report (also written to <cache>/conversion-report.json).
 
     source_executable is check_doa2u's return value. worker_command(python, worker_py) -> argv prefix (tests put the
@@ -570,28 +750,26 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
     alternate default; every solid-listed asset is also on the alternate list, asserted by
     SolidWorkerTests.test_list_shape, and solid_worker always composes with alt_worker); its key's command hash is
     reuse.solid_command_hash(<the route's command hash>). A solid job on the pivot route is ImportRefused before any job
-    starts. A job not in solid_assets keeps the command and key it had without it."""
-    if not 1 <= slot_cap <= MAX_SLOTS:
-        raise ImportRefused("slot_cap=%r" % (slot_cap,), "is not 1 to %d (MAX_SLOTS)" % MAX_SLOTS)
-    if not 1 <= max_parallel <= slot_cap:
-        raise ImportRefused("max_parallel=%r" % (max_parallel,),
-                            "at most 2 conversions at once (the editor's MAX_CONVERSIONS)" if slot_cap == MAX_PARALLEL
-                            else "at most %d conversions at once (the slot cap)" % slot_cap)
-    engine = os.path.abspath(engine_dir)
-    internal = os.path.join(engine, "_internal")
-    editor_exe = os.path.join(engine, "DOA4CharacterEditor.exe")
-    python = os.path.join(internal, "python", "python.exe")
-    worker_py = os.path.join(internal, "worker.py")
-    for path in (editor_exe, python, worker_py):
-        if not os.path.isfile(path):
-            raise ImportRefused(path, "not found in the editor engine folder")
-    sources.check_doa4(game_dir, doa4_pins)  # build_import identifies the game first (assets.py:106)
-    source_directory = sources.resolve_doa2u_folder(doa2u_dir)
-    if not os.path.isfile(source_executable):
-        raise ImportRefused(source_executable, "not found (pass the path check_doa2u returned)")
+    starts. A job not in solid_assets keeps the command and key it had without it.
+    use_pool: None auto-enables WorkerPool when no custom command seams are passed or patched; False forces legacy
+    per-recipe subprocesses."""
+    internal, editor_exe, python, worker_py, source_directory, known = _validate_conversion_inputs(
+        engine_dir=engine_dir, game_dir=game_dir, doa2u_dir=doa2u_dir, source_executable=source_executable,
+        expected=expected, max_parallel=max_parallel, slot_cap=slot_cap, doa4_pins=doa4_pins)
     cache = os.path.abspath(cache_dir)
-    known = load_expected(expected)
     run_env = worker_environment(os.environ if env is None else env, editor_exe=editor_exe, cache_dir=cache)
+    custom_command = (
+        worker_command is not None
+        or pivot_command is not None
+        or alternate_command is not None
+        or solid_command is not None
+        or default_worker_command is not _DEFAULT_WORKER_COMMAND
+        or default_pivot_command is not _DEFAULT_PIVOT_COMMAND
+        or default_alternate_command is not _DEFAULT_ALTERNATE_COMMAND
+        or default_solid_command is not _DEFAULT_SOLID_COMMAND
+    )
+    pooled = (not custom_command) if use_pool is None else bool(use_pool)
+
     command = list((worker_command or default_worker_command)(python, worker_py))
     # Fix round 1 (review I1): a job's route is the route of the command that runs it. A caller's worker_command
     # without a pivot_command is an editor-route command, so a pivot character run through it is recorded "editor"
@@ -630,42 +808,13 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
     def job_route(character):
         r = route_for(character, route)
         return r if r in commands else "editor"
-    command_hashes = {}
 
-    def job_key(spec, r, alternate, solid):
-        if (r, alternate, solid) not in command_hashes:   # once per (route, alternate, solid) per call
-            base = _reuse.command_hash(commands[r])        # the route's script in every case, never a list prefix's
-            if solid:
-                command_hashes[(r, alternate, solid)] = _reuse.solid_command_hash(base)
-            else:
-                command_hashes[(r, alternate, solid)] = _reuse.alternate_command_hash(base) if alternate else base
-        return _reuse.key(spec, r, reuse["conversion_version"], reuse["engine_hashes"], reuse["input_pins"],
-                          command_hashes[(r, alternate, solid)])
-    jobs, seen = [], set()
-    for spec in recipes:
-        asset = spec["source"]["asset"]
-        if asset in seen:
-            raise ImportRefused(asset, "appears twice in the recipe list")
-        seen.add(asset)
-        check_attempt_dir(_attempt_dir(cache, asset, 1), cache)
-        r, alternate = job_route(spec["source"]["character"]), asset in alternate_assets
-        solid = asset in solid_assets
-        if solid and r != "editor":
-            raise ImportRefused(asset, "is on %s, but its route is %s (solid_worker.py converts on the editor route "
-                                       "only)" % (SOLID_LIST, r))
-        if solid and r in solids:
-            job_command = solids[r]
-        elif alternate and r in alternates:
-            job_command = alternates[r]
-        else:
-            job_command = commands[r]
-        jobs.append(dict(asset=asset, character=spec["source"]["character"], target=spec["target"]["asset"],
-                         spec=recipe_input(spec, source_directory=source_directory, game_dir=game_dir,
-                                           source_executable=source_executable),
-                         listed=known.get((asset, r)), cache=cache, cwd=internal, env=run_env, route=r,
-                         command=job_command, timeout=timeout))
-        if reuse is not None:
-            jobs[-1].update(store=reuse["store"], key=job_key(spec, r, alternate, solid))
+    job_key = (reuse["store"], _make_job_key_fn(reuse, commands)) if reuse is not None else None
+    jobs = _build_route_jobs(
+        recipes, route_fn=job_route, cache=cache, internal=internal, run_env=run_env,
+        source_directory=source_directory, game_dir=game_dir, source_executable=source_executable,
+        known=known, alternate_assets=alternate_assets, solid_assets=solid_assets,
+        commands=commands, alternates=alternates, solids=solids, timeout=timeout, job_key=job_key)
     os.makedirs(cache, exist_ok=True)
 
     def run_job(job):
@@ -673,37 +822,86 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
         if progress is not None:
             progress(entry)
         return entry
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_parallel) as pool:
-        entries = list(pool.map(run_job, jobs))
-    statuses = [e["status"] for e in entries]
-    per_character = {}
-    for e in entries:
-        if e["status"] in ("ok", "ok-differs"):
-            key = str(e["character"])
-            per_character[key] = per_character.get(key, 0) + 1
-    totals = dict(attempted=len(entries), ok=statuses.count("ok"), ok_differs=statuses.count("ok-differs"),
-                  failed=statuses.count("failed"), skipped=statuses.count("skipped"),
-                  costumes=statuses.count("ok") + statuses.count("ok-differs"), costumes_per_character=per_character,
-                  parts=None, underwear_bodies=None, knock_off_items=None, classified_by="Task 12")
-    if reuse is not None:
-        totals["reused"] = sum(1 for e in entries if e["reused"])
-    report = dict(format=1, cache=cache, game_directory=os.path.abspath(game_dir), source_directory=source_directory,
-                  source_executable=os.path.abspath(source_executable), recipes=entries,
-                  left_out=list(left_out or []),
-                  skips=[dict(asset=e["asset"], reason=e["reason"]) for e in entries if e["status"] == "skipped"],
-                  failures=[dict(asset=e["asset"], reason=e["reason"]) for e in entries if e["status"] == "failed"],
-                  totals=totals, report_write_error=None)
-    path = os.path.join(cache, "conversion-report.json")
-    temp = path + ".tmp%d" % os.getpid()
-    try:
-        with open(temp, "w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2)
-        os.replace(temp, path)
-    except OSError as e:  # fix round 1 (M1): no temp left behind, and the caller still gets every result
-        try:
-            if os.path.exists(temp):
-                os.remove(temp)
-        except OSError:
-            pass
-        report["report_write_error"] = "could not write %s (%s)" % (path, e)
-    return report
+
+    entries = _execute_jobs(
+        jobs, job_of=lambda j: j, run_item=run_job, pooled=pooled, python=python, internal=internal,
+        run_env=run_env, skel_cache=os.path.join(cache, "_skeleton_cache"), max_parallel=max_parallel)
+
+    return _build_and_write_report(cache, entries, game_dir=game_dir, source_directory=source_directory,
+                                   source_executable=source_executable, left_out=left_out, reuse=reuse)
+
+
+def convert_routes(route_recipes, *, engine_dir, cache_root, game_dir, doa2u_dir, source_executable, expected=None,
+                   max_parallel=MAX_PARALLEL, timeout=900, env=None, doa4_pins=None, left_out=None,
+                   slot_cap=MAX_PARALLEL, progress=None, reuse=None, alternate_assets=frozenset(),
+                   solid_assets=frozenset(), use_pool=True) -> dict[str, dict]:
+    """Convert both editor and pivot route recipe lists in one shared WorkerPool and ThreadPoolExecutor, writing
+    <cache_root>/<route>/conversion-report.json for each route and preserving input recipe order."""
+    internal, editor_exe, python, worker_py, source_directory, known = _validate_conversion_inputs(
+        engine_dir=engine_dir, game_dir=game_dir, doa2u_dir=doa2u_dir, source_executable=source_executable,
+        expected=expected, max_parallel=max_parallel, slot_cap=slot_cap, doa4_pins=doa4_pins)
+    for r in route_recipes:
+        route_for(None, r)
+
+    cache_root_abs = os.path.abspath(cache_root)
+    run_env = worker_environment(os.environ if env is None else env, editor_exe=editor_exe, cache_dir=cache_root_abs)
+    commands = {
+        "editor": list(default_worker_command(python, worker_py)),
+        "pivot": list(default_pivot_command(python, worker_py)),
+    }
+    alternates = {r: list(default_alternate_command(python, worker_py, r)) for r in commands}
+    solids = {"editor": list(default_solid_command(python, worker_py, "editor"))}
+    job_key = (reuse["store"], _make_job_key_fn(reuse, commands)) if reuse is not None else None
+
+    route_caches = {}
+    scheduled = []
+    route_counts = {}
+    for route_idx, (r, recipes) in enumerate(route_recipes.items()):
+        route_cache = os.path.join(cache_root_abs, r)
+        route_caches[r] = route_cache
+        recipes_list = list(recipes)
+        route_counts[r] = len(recipes_list)
+        route_jobs = _build_route_jobs(
+            recipes_list, route_fn=lambda _c, fixed=r: fixed, cache=route_cache, internal=internal,
+            run_env=run_env, source_directory=source_directory, game_dir=game_dir,
+            source_executable=source_executable, known=known, alternate_assets=alternate_assets,
+            solid_assets=solid_assets, commands=commands, alternates=alternates, solids=solids,
+            timeout=timeout, job_key=job_key)
+        for idx, job in enumerate(route_jobs):
+            scheduled.append((route_idx, r, idx, job))
+
+    for route_cache in route_caches.values():
+        os.makedirs(route_cache, exist_ok=True)
+
+    char_counts = collections.Counter(item[3]["character"] for item in scheduled)
+    ordered = sorted(
+        scheduled,
+        key=lambda item: (-char_counts[item[3]["character"]], item[3]["character"], item[0], item[2]),
+    )
+    entries_by_route = {r: [None] * count for r, count in route_counts.items()}
+
+    def run_item(item):
+        _, r, idx, job = item
+        entry = _convert_one(job)
+        if progress is not None:
+            progress(entry)
+        return r, idx, entry
+
+    for r, idx, entry in _execute_jobs(
+        ordered, job_of=lambda item: item[3], run_item=run_item, pooled=bool(use_pool), python=python,
+        internal=internal, run_env=run_env, skel_cache=os.path.join(cache_root_abs, "_skeleton_cache"),
+        max_parallel=max_parallel):
+        entries_by_route[r][idx] = entry
+
+    return {
+        r: _build_and_write_report(
+            route_caches[r],
+            entries_by_route[r],
+            game_dir=game_dir,
+            source_directory=source_directory,
+            source_executable=source_executable,
+            left_out=left_out,
+            reuse=reuse,
+        )
+        for r in route_recipes
+    }

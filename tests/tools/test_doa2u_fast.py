@@ -6,8 +6,12 @@ Run: py -3 -I tests/tools/test_doa2u_fast.py
 """
 import ast
 import concurrent.futures
+import contextlib
+import hashlib
 import importlib
 import importlib.util
+import io
+import json
 import os
 import random
 import shutil
@@ -15,9 +19,11 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
+from pathlib import Path
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -1803,6 +1809,774 @@ class FastRuntimeTests(unittest.TestCase):
                 self.assertEqual(len(calls), 4)
         finally:
             handle.restore()
+
+
+def _write_synthetic_serve_worker(path):
+    """Write a minimal --serve JSON-lines worker script for WorkerPool tests."""
+    code = '''import json, os, subprocess, sys, time
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    mode = req.get("mode", "ok")
+    if mode == "pid":
+        rec_dir = req.get("pid_dir")
+        if rec_dir:
+            os.makedirs(rec_dir, exist_ok=True)
+            with open(os.path.join(rec_dir, f"{req.get('id')}.txt"), "w", encoding="utf-8") as f:
+                f.write(str(os.getpid()))
+        sys.stdout.write(json.dumps({"exit_code": 0, "error": None}) + "\\n")
+        sys.stdout.flush()
+    elif mode == "sleep":
+        beat = req["heartbeat"]
+        child_code = (
+            "import time\\n"
+            f"p = {beat!r}\\n"
+            "while True:\\n"
+            "    with open(p, 'a', encoding='utf-8') as f:\\n"
+            "        f.write('tick\\\\n')\\n"
+            "    time.sleep(0.05)\\n"
+        )
+        subprocess.Popen([sys.executable, "-B", "-c", child_code])
+        pid_file = req.get("pid_file")
+        if pid_file:
+            with open(pid_file, "w", encoding="utf-8") as f:
+                f.write(str(os.getpid()))
+        time.sleep(30.0)
+        sys.stdout.write(json.dumps({"exit_code": 0, "error": None}) + "\\n")
+        sys.stdout.flush()
+    elif mode == "crash":
+        sys.exit(7)
+    elif mode == "bad_json":
+        sys.stdout.write("{not-valid-json\\n")
+        sys.stdout.flush()
+    elif mode == "silent_exit0":
+        sys.exit(0)
+    else:
+        sys.stdout.write(json.dumps({"exit_code": 0, "error": None}) + "\\n")
+        sys.stdout.flush()
+'''
+    _put(path, code.encode("utf-8"))
+    return path
+
+
+def _write_synthetic_batch_serve_worker(path):
+    """Write a synthetic batch_worker --serve script for convert_routes pool tests."""
+    code = '''import json, os, sys
+from pathlib import Path
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if req.get("solid") and req.get("route") == "pivot":
+        sys.stdout.write(json.dumps({"exit_code": 3, "error": "solid: refused: base pivot"}) + "\\n")
+        sys.stdout.flush()
+        continue
+    spec = json.loads(Path(req["recipe_path"]).read_text(encoding="utf-8"))
+    asset = spec["source"]["asset"]
+    target = spec["target"]["asset"]
+    build = Path(req["build_dir"])
+    runtime = build / "runtime"
+    runtime.mkdir(parents=True, exist_ok=True)
+    (runtime / "package.json").write_text(json.dumps({"upper_arm_frame": "whole_arm"}), encoding="utf-8")
+    tag = f"{asset}:{req['route']}:{os.getpid()}".encode("utf-8")
+    (runtime / f"{target}.tpr").write_bytes(b"TPR-" + tag)
+    (runtime / f"{target}.cat").write_bytes(b"CAT-" + tag)
+    (runtime / "doa2u-surface.bin").write_bytes(b"SRF-" + tag)
+    log_path = Path(req["log_path"])
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(f"ok {asset}\\n", encoding="utf-8")
+    rec_dir = os.environ.get("FAKE_BATCH_RECORD")
+    if rec_dir:
+        os.makedirs(rec_dir, exist_ok=True)
+        rec = {
+            "asset": asset,
+            "character": spec["source"]["character"],
+            "route": req["route"],
+            "pid": os.getpid(),
+            "skel_cache": req.get("skel_cache"),
+            "alternate": req.get("alternate"),
+            "solid": req.get("solid"),
+        }
+        with open(os.path.join(rec_dir, "events.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\\n")
+    sys.stdout.write(json.dumps({"exit_code": 0, "error": None}) + "\\n")
+    sys.stdout.flush()
+'''
+    _put(path, code.encode("utf-8"))
+    return path
+
+
+class WorkerPoolAndBatchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="t_d2u_fast_pool_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_stdlib_only_imports_batch_and_pool(self):
+        for rel in ("batch_worker.py", "worker_pool.py"):
+            path = os.path.join(ROOT, "tools", "doa2u_importer", rel)
+            self.assertTrue(os.path.isfile(path), f"missing {path}")
+            with open(path, encoding="utf-8") as f:
+                tree = ast.parse(f.read(), path)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    mods = [a.name.split(".")[0] for a in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level:
+                        continue
+                    mods = [node.module.split(".")[0]]
+                else:
+                    continue
+                for mod in mods:
+                    self.assertIn(mod, sys.stdlib_module_names, f"{rel} imports non-stdlib module {mod!r}")
+
+    def test_worker_pool_reuses_processes_across_jobs(self):
+        from tools.doa2u_importer.worker_pool import WorkerPool
+
+        script = _write_synthetic_serve_worker(os.path.join(self.tmp, "serve.py"))
+        pid_dir = os.path.join(self.tmp, "pids")
+        os.makedirs(pid_dir, exist_ok=True)
+        cmd = [sys.executable, "-B", script]
+        with WorkerPool(cmd, cwd=self.tmp, env=dict(os.environ), max_workers=2) as pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                results = list(
+                    ex.map(
+                        lambda i: pool.run({"mode": "pid", "id": i, "pid_dir": pid_dir}, timeout=10.0),
+                        range(10),
+                    )
+                )
+        self.assertEqual(results, [(0, None)] * 10)
+        files = sorted(os.listdir(pid_dir))
+        self.assertEqual(len(files), 10)
+        pids = {int(Path(pid_dir, fn).read_text(encoding="utf-8")) for fn in files}
+        self.assertGreaterEqual(len(pids), 1)
+        self.assertLessEqual(len(pids), 2)
+
+    def test_worker_pool_timeout_kills_tree_and_respawns(self):
+        from tools.doa2u_importer.worker_pool import WorkerPool
+
+        script = _write_synthetic_serve_worker(os.path.join(self.tmp, "serve.py"))
+        heartbeat = os.path.join(self.tmp, "heartbeat.txt")
+        sleep_pid = os.path.join(self.tmp, "sleep_pid.txt")
+        pid_dir = os.path.join(self.tmp, "pids")
+        cmd = [sys.executable, "-B", script]
+        with WorkerPool(cmd, cwd=self.tmp, env=dict(os.environ), max_workers=1) as pool:
+            rc, err = pool.run({"mode": "sleep", "heartbeat": heartbeat, "pid_file": sleep_pid}, timeout=0.4)
+            self.assertIsNone(rc)
+            self.assertEqual(err, "timeout after 0.4 s")
+            # Confirm grandchild process tree is dead (heartbeat stops updating).
+            self.assertTrue(os.path.isfile(heartbeat))
+            first = Path(heartbeat).read_text(encoding="utf-8")
+            time.sleep(0.4)
+            self.assertEqual(Path(heartbeat).read_text(encoding="utf-8"), first)
+
+            # Follow-up job on the same pool succeeds on a fresh worker PID.
+            rc2, err2 = pool.run({"mode": "pid", "id": 1, "pid_dir": pid_dir}, timeout=10.0)
+            self.assertEqual((rc2, err2), (0, None))
+            timed_out_pid = int(Path(sleep_pid).read_text(encoding="utf-8"))
+            fresh_pid = int(Path(pid_dir, "1.txt").read_text(encoding="utf-8"))
+            self.assertNotEqual(fresh_pid, timed_out_pid)
+
+    def test_worker_pool_crash_recovers_on_next_job(self):
+        from tools.doa2u_importer.worker_pool import WorkerPool
+
+        script = _write_synthetic_serve_worker(os.path.join(self.tmp, "serve.py"))
+        pid_dir = os.path.join(self.tmp, "pids")
+        cmd = [sys.executable, "-B", script]
+        with WorkerPool(cmd, cwd=self.tmp, env=dict(os.environ), max_workers=1) as pool:
+            rc1, err1 = pool.run({"mode": "crash"}, timeout=10.0)
+            self.assertEqual(rc1, 7)
+            self.assertIsNotNone(err1)
+            rc2, err2 = pool.run({"mode": "pid", "id": 1, "pid_dir": pid_dir}, timeout=10.0)
+            self.assertEqual((rc2, err2), (0, None))
+
+            # Malformed JSON and silent exit-0 mid-request must also fail & recover.
+            rc3, err3 = pool.run({"mode": "bad_json"}, timeout=10.0)
+            self.assertIsNotNone(err3)
+            rc4, err4 = pool.run({"mode": "pid", "id": 2, "pid_dir": pid_dir}, timeout=10.0)
+            self.assertEqual((rc4, err4), (0, None))
+
+            rc5, err5 = pool.run({"mode": "silent_exit0"}, timeout=10.0)
+            self.assertIsNotNone(err5)
+            rc6, err6 = pool.run({"mode": "pid", "id": 3, "pid_dir": pid_dir}, timeout=10.0)
+            self.assertEqual((rc6, err6), (0, None))
+
+    def test_batch_worker_route_isolation_across_jobs(self):
+        from tools.doa2u_importer import alt_worker, batch_worker, pivot_worker, solid_worker
+
+        body_writer_source = '''import json, sys
+from pathlib import Path
+
+TRACE_LIST = []
+
+class _Arr:
+    def __init__(self):
+        self.shifted = False
+    def __getitem__(self, key):
+        return self
+    def __setitem__(self, key, value):
+        self.shifted = True
+    def __iadd__(self, other):
+        self.shifted = True
+        return self
+
+def main():
+    verts = _Arr()
+    delta = 1
+    verts[:, :3] += delta
+    route = 0
+    opacity = 0.5
+    blend = route in (1, 3, 4) or opacity < 1
+    from doa2u_chain_writer import costume_physics
+    from doa2u_layout import layout
+    class _Cat:
+        directory = [{"tag": 1, "offset": 0}]
+        data = bytes([0xFE, 0xFF, 0x02, 0x00])
+    cat = _Cat()
+    plan = layout(None, cat, True)
+    block, rows = costume_physics(cat, {1: 1, 2: 2})
+    TRACE_LIST.append({
+        "eye_shift_ran": verts.shifted,
+        "solid_rule_applied": not blend,
+        "dynamic": list(plan["dynamic"]),
+        "alt_block": block,
+    })
+'''
+        job_traces = []
+        layout_calls = []
+        physics_calls = []
+
+        def orig_costume_physics(cat, ids, *a, **kw):
+            physics_calls.append(dict(ids))
+            return b"ORIG-BLOCK", [{"kind": 99, "source_offset": 0, "record_offset": 0}]
+
+        def orig_layout(source, cat, full_physics=True):
+            layout_calls.append(full_physics)
+            return {"ids": {1: 1, 2: 2}, "dynamic": [1]}
+
+        stub_cw = types.ModuleType("doa2u_chain_writer")
+        stub_cw.costume_physics = orig_costume_physics
+        stub_cw.bindings = lambda cat, chain: [(0, 0, 0, 0, 0), (0, 0, 0, 0, 0)]
+        stub_cw.Chain = types.SimpleNamespace(read=lambda cat, off: types.SimpleNamespace(mode=1))
+        stub_cw.mapped_destinations = lambda cat, chain, binding: ([], [], None)
+        stub_cw.append = lambda b, raw: len(b)
+        stub_cw.put = lambda b, off, val: None
+
+        stub_layout = types.ModuleType("doa2u_layout")
+        stub_layout.layout = orig_layout
+
+        alt_engine = types.SimpleNamespace(
+            chain_writer=stub_cw,
+            layout=stub_layout,
+            bindings=stub_cw.bindings,
+            Chain=stub_cw.Chain,
+            mapped_destinations=stub_cw.mapped_destinations,
+            append=stub_cw.append,
+            put=stub_cw.put,
+            normal_program=lambda *a: 0,
+            eye3=None,
+        )
+        # Ensure alternate_targets skips tag 1 rows cleanly (no alternate binding) while add_alternates skips kind != 1.
+        variants = batch_worker.build_body_writer_variants(
+            body_writer_source,
+            "doa2u_body_writer.py",
+            pivot_mod=pivot_worker,
+            solid_mod=solid_worker,
+        )
+        for v in variants.values():
+            v.TRACE_LIST = job_traces
+
+        clear_calls = []
+        skel_calls = []
+        step_calls = []
+
+        class SpyTexCache:
+            def clear(self):
+                clear_calls.append(True)
+
+        class SpyRuntimeHandle:
+            def set_skel_cache(self, path):
+                skel_calls.append(path)
+
+        def stub_recipe(path):
+            return json.loads(Path(path).read_text(encoding="utf-8"))
+
+        def stub_save(path, val):
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_text(json.dumps(val), encoding="utf-8")
+
+        def stub_build(spec, out, validation="basic"):
+            os.environ["DOA2U_SOURCE_XBE"] = spec["source_executable"]
+            logs = Path(out) / "logs"
+            cfg = Path(out) / "body-settings.json"
+            stub_save(cfg, {"asset": spec["source"]["asset"]})
+            cli.script("research/prepare_doa2u_conversion.py", cfg, logs / "prepare.log")
+            cli.script("research/doa2u_body_writer.py", cfg, logs / "doa2u_body_writer.log")
+
+        cli = types.SimpleNamespace(
+            recipe=stub_recipe,
+            save=stub_save,
+            build=stub_build,
+            script=lambda *a, **kw: None,
+        )
+
+        stub_prep = types.SimpleNamespace(main=lambda: step_calls.append(list(sys.argv)))
+        compiled = []
+
+        def stub_compile(out, spec):
+            compiled.append((str(out), spec["source"]["asset"]))
+
+        with mock.patch.dict(
+            sys.modules,
+            {"doa2u_chain_writer": stub_cw, "doa2u_layout": stub_layout},
+        ):
+            runner = batch_worker.BatchRunner(
+                cli=cli,
+                compile_package=stub_compile,
+                variants=variants,
+                alt_engine=alt_engine,
+                alt_mod=alt_worker,
+                pivot_mod=pivot_worker,
+                solid_mod=solid_worker,
+                tex_cache=SpyTexCache(),
+                runtime_handle=SpyRuntimeHandle(),
+                step_modules={"prepare_doa2u_conversion": stub_prep},
+            )
+            seq = [
+                ("pivot", False, False),
+                ("editor", True, True),
+                ("editor", False, False),
+                ("pivot", True, False),
+                ("pivot", False, True),
+            ]
+            prev_xbe = os.environ.get("DOA2U_SOURCE_XBE")
+            os.environ["DOA2U_SOURCE_XBE"] = "BEFORE_BATCH"
+            try:
+                results = []
+                logs = []
+                for idx, (route, alt, solid) in enumerate(seq):
+                    job_dir = Path(self.tmp) / f"job_{idx}"
+                    job_dir.mkdir()
+                    rec_path = job_dir / "recipe.json"
+                    rec_path.write_text(
+                        json.dumps({
+                            "source": {"asset": f"a{idx}", "character": 5},
+                            "target": {"asset": "kas00", "character": 5},
+                            "source_executable": f"XBE_{idx}",
+                        }),
+                        encoding="utf-8",
+                    )
+                    build_dir = job_dir / "build"
+                    log_path = job_dir / "import.log"
+                    resp = runner.run_job({
+                        "recipe_path": str(rec_path),
+                        "build_dir": str(build_dir),
+                        "log_path": str(log_path),
+                        "route": route,
+                        "alternate": alt,
+                        "solid": solid,
+                        "skel_cache": f"SKEL_{idx}",
+                    })
+                    results.append(resp)
+                    bw_log = build_dir / "logs" / "doa2u_body_writer.log"
+                    logs.append(bw_log.read_text(encoding="utf-8") if bw_log.is_file() else "")
+                    # Cross-job isolation: env var, sys.modules, and wrapped engine hooks MUST be restored!
+                    self.assertEqual(os.environ.get("DOA2U_SOURCE_XBE"), "BEFORE_BATCH")
+                    self.assertNotIn("doa2u_body_writer", sys.modules)
+                    self.assertIs(stub_cw.costume_physics, orig_costume_physics)
+                    self.assertIs(stub_layout.layout, orig_layout)
+            finally:
+                if prev_xbe is None:
+                    os.environ.pop("DOA2U_SOURCE_XBE", None)
+                else:
+                    os.environ["DOA2U_SOURCE_XBE"] = prev_xbe
+
+        self.assertEqual(results[:4], [{"exit_code": 0, "error": None}] * 4)
+        self.assertEqual(results[4]["exit_code"], 3)
+        self.assertIn("solid: refused: base pivot", results[4]["error"])
+
+        # Traces for jobs 1-4:
+        # Job 0 (pivot): eye shift removed, no solid, no alt
+        self.assertFalse(job_traces[0]["eye_shift_ran"])
+        self.assertFalse(job_traces[0]["solid_rule_applied"])
+        self.assertEqual(job_traces[0]["dynamic"], [1])
+        self.assertNotIn("alternate: writer installed", logs[0])
+        self.assertIn("pivot: shift removed in doa2u_body_writer", logs[0])
+        # Job 1 (editor+alt+solid): eye shift kept, alt installed, solid rule installed
+        self.assertTrue(job_traces[1]["eye_shift_ran"])
+        self.assertTrue(job_traces[1]["solid_rule_applied"])
+        self.assertEqual(job_traces[1]["dynamic"], [1, 2])
+        self.assertIn("solid: rule installed in doa2u_body_writer", logs[1])
+        self.assertIn("alternate: writer installed", logs[1])
+        # Job 2 (editor): eye shift kept, NO alt, NO solid (zero leakage!)
+        self.assertTrue(job_traces[2]["eye_shift_ran"])
+        self.assertFalse(job_traces[2]["solid_rule_applied"])
+        self.assertEqual(job_traces[2]["dynamic"], [1])
+        self.assertNotIn("solid:", logs[2])
+        self.assertNotIn("alternate:", logs[2])
+        self.assertNotIn("pivot:", logs[2])
+        # Job 3 (pivot+alt): eye shift removed, alt installed, NO solid
+        self.assertFalse(job_traces[3]["eye_shift_ran"])
+        self.assertFalse(job_traces[3]["solid_rule_applied"])
+        self.assertEqual(job_traces[3]["dynamic"], [1, 2])
+        self.assertIn("alternate: writer installed", logs[3])
+        self.assertIn("pivot: shift removed in doa2u_body_writer", logs[3])
+        self.assertNotIn("solid:", logs[3])
+
+        self.assertEqual(len(clear_calls), 4)
+        self.assertEqual(skel_calls, ["SKEL_0", "SKEL_1", "SKEL_2", "SKEL_3"])
+        self.assertEqual([c[1] for c in compiled], ["a0", "a1", "a2", "a3"])
+
+        # Step error + serve() protocol check: step raises -> traceback to step log, tail to job log, runner recovers.
+        def failing_step():
+            print("step diagnostic line")
+            raise RuntimeError("boom in step")
+
+        stub_prep_fail = types.SimpleNamespace(main=failing_step)
+        with mock.patch.dict(
+            sys.modules,
+            {"doa2u_chain_writer": stub_cw, "doa2u_layout": stub_layout},
+        ):
+            runner2 = batch_worker.BatchRunner(
+                cli=cli,
+                compile_package=stub_compile,
+                variants=variants,
+                alt_engine=alt_engine,
+                alt_mod=alt_worker,
+                pivot_mod=pivot_worker,
+                solid_mod=solid_worker,
+                tex_cache=SpyTexCache(),
+                runtime_handle=SpyRuntimeHandle(),
+                step_modules={"prepare_doa2u_conversion": stub_prep_fail},
+            )
+            fail_dir = Path(self.tmp) / "job_fail"
+            fail_dir.mkdir()
+            (fail_dir / "recipe.json").write_text(
+                json.dumps({
+                    "source": {"asset": "afail", "character": 5},
+                    "target": {"asset": "kas00", "character": 5},
+                    "source_executable": "XBE_FAIL",
+                }),
+                encoding="utf-8",
+            )
+            in_buf = io.StringIO(
+                "{bad json\n"
+                + json.dumps({
+                    "recipe_path": str(fail_dir / "recipe.json"),
+                    "build_dir": str(fail_dir / "build"),
+                    "log_path": str(fail_dir / "import.log"),
+                    "route": "editor",
+                    "alternate": False,
+                    "solid": False,
+                    "skel_cache": None,
+                }) + "\n"
+            )
+            out_buf = io.StringIO()
+            self.assertEqual(batch_worker.serve(runner2, in_buf, out_buf), 0)
+            resps = [json.loads(ln) for ln in out_buf.getvalue().splitlines()]
+            self.assertEqual(len(resps), 2)
+            self.assertEqual(resps[0]["exit_code"], 1)
+            self.assertIn("invalid request JSON", resps[0]["error"])
+            self.assertEqual(resps[1]["exit_code"], 1)
+            self.assertIn("Step failed", resps[1]["error"])
+            self.assertIn("boom in step", (fail_dir / "build" / "logs" / "prepare.log").read_text(encoding="utf-8"))
+            self.assertIn("step diagnostic line", (fail_dir / "import.log").read_text(encoding="utf-8"))
+
+    def test_convert_routes_shared_pool_reports_and_sweep_cleans_skel_cache(self):
+        from tools.doa2u_importer import importer, reuse, split
+        from tools.doa2u_importer.worker_pool import WorkerPool
+
+        imp_tests = _load("test_doa2u_importer")
+        ir_tests = _load("test_doa2u_import_run")
+
+        # Build synthetic engine/game/doa2u/ud layout
+        ud = os.path.join(self.tmp, "ud")
+        os.makedirs(ud)
+        engine = os.path.join(self.tmp, "engine")
+        _put(os.path.join(engine, "DOA4CharacterEditor.exe"), b"exe")
+        _put(os.path.join(engine, "_internal", "python", "python.exe"), b"py")
+        _put(os.path.join(engine, "_internal", "worker.py"), b"w")
+        _put(os.path.join(engine, "_internal", "package.json"), b'{"format":1}')
+        _put(os.path.join(engine, "_internal", "engine.zip"), b"zip")
+        _put(os.path.join(engine, "_internal", "data", "expected_outputs.json"), b'{"format":2,"outputs":{}}')
+        game = os.path.join(self.tmp, "game")
+        xex_bytes = b"synthetic default.xex"
+        _put(os.path.join(game, "default.xex"), xex_bytes)
+        _put(os.path.join(game, "chrtwo.afs"), b"afs")
+        _put(os.path.join(game, "chrone.afs"), b"afs")
+        _put(os.path.join(game, "chrthree.afs"), b"afs")
+        pins = {imp_tests.sha256(xex_bytes): dict(key="retail", label="DOA4 original", templates_verified=False)}
+        doa2u = os.path.join(self.tmp, "doa2u")
+        for name in ("datadvd.afs", "datahdd.afs", "datahdd2.afs"):
+            _put(os.path.join(doa2u, "DOA2", name), b"afs")
+        xbe = _put(os.path.join(self.tmp, "xbe", "DOA2.xbe"), b"restored xbe")
+
+        batch_script = _write_synthetic_batch_serve_worker(os.path.join(self.tmp, "fake_batch.py"))
+        rec_dir = os.path.join(self.tmp, "records")
+        env = dict(os.environ, FAKE_BATCH_RECORD=rec_dir)
+
+        editor_recs = [
+            imp_tests.recipe("tin01", 1, "tin00"),
+            imp_tests.recipe("kas04", 5, "kas01"),
+            imp_tests.recipe("leo01", 8, "leo00"),
+            imp_tests.recipe("kas05", 5, "kas01"),
+        ]
+        pivot_recs = [
+            imp_tests.recipe("jan01", 2, "jan00"),
+            imp_tests.recipe("leo01", 8, "leo00"),
+            imp_tests.recipe("leo03", 8, "leo00"),
+        ]
+        cache_root = os.path.join(ud, "costumes_work", "doa2u-cache")
+        progress_seen = []
+        pool_spawns = []
+        real_pool = WorkerPool
+
+        def spy_pool(command, **kw):
+            pool_spawns.append((list(command), kw))
+            return real_pool(command, **kw)
+
+        with mock.patch.object(convert, "default_batch_command", lambda py: [sys.executable, "-B", batch_script]), \
+                mock.patch.object(convert, "WorkerPool", spy_pool):
+            reports = convert.convert_routes(
+                {"editor": editor_recs, "pivot": pivot_recs},
+                engine_dir=engine,
+                cache_root=cache_root,
+                game_dir=game,
+                doa2u_dir=doa2u,
+                source_executable=xbe,
+                expected=None,
+                max_parallel=2,
+                slot_cap=2,
+                env=env,
+                doa4_pins=pins,
+                progress=progress_seen.append,
+                alternate_assets=frozenset({"kas04"}),
+                solid_assets=frozenset({"tin01"}),
+            )
+
+        # Exactly one shared WorkerPool created for both routes
+        self.assertEqual(len(pool_spawns), 1)
+        self.assertEqual(sorted(reports), ["editor", "pivot"])
+        self.assertEqual([e["asset"] for e in reports["editor"]["recipes"]], ["tin01", "kas04", "leo01", "kas05"])
+        self.assertEqual([e["asset"] for e in reports["pivot"]["recipes"]], ["jan01", "leo01", "leo03"])
+        self.assertEqual([e["route"] for e in reports["editor"]["recipes"]], ["editor"] * 4)
+        self.assertEqual([e["route"] for e in reports["pivot"]["recipes"]], ["pivot"] * 3)
+        self.assertEqual(len(progress_seen), 7)
+
+        for route in ("editor", "pivot"):
+            rep_path = os.path.join(cache_root, route, "conversion-report.json")
+            self.assertTrue(os.path.isfile(rep_path))
+            with open(rep_path, encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertEqual(saved["format"], 1)
+            self.assertEqual(saved["cache"], os.path.join(cache_root, route))
+            self.assertEqual(saved["totals"]["ok"], len(saved["recipes"]))
+
+        events = [json.loads(ln) for ln in Path(rec_dir, "events.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(events), 7)
+        expected_skel = os.path.join(cache_root, "_skeleton_cache")
+        self.assertTrue(all(ev["skel_cache"] == expected_skel for ev in events))
+        self.assertLessEqual(len({ev["pid"] for ev in events}), 2)
+
+        # Verify solid-on-pivot refusal happens upfront before spawning any pool
+        pool_spawns.clear()
+        with mock.patch.object(convert, "default_batch_command", lambda py: [sys.executable, "-B", batch_script]), \
+                mock.patch.object(convert, "WorkerPool", spy_pool):
+            with self.assertRaises(ImportRefused):
+                convert.convert_routes(
+                    {"editor": editor_recs, "pivot": pivot_recs},
+                    engine_dir=engine,
+                    cache_root=os.path.join(self.tmp, "c_refused"),
+                    game_dir=game,
+                    doa2u_dir=doa2u,
+                    source_executable=xbe,
+                    doa4_pins=pins,
+                    solid_assets=frozenset({"jan01"}),
+                )
+        self.assertEqual(pool_spawns, [])
+
+        # Verify importer._Run.sweep() deletes <cache>/_skeleton_cache while keeping both conversion-report.json files
+        _put(os.path.join(expected_skel, "abcd", "ready.json"), b"{}")
+        run = importer._Run(
+            ud, engine, game, doa2u, cache=None, expected=None,
+            clock=lambda: ir_tests.T1, game_running=lambda: False, convert_fn=None, from_game=True,
+        )
+        run.reports = reports
+        run.reuse_state = "off: test"
+        run.sweep()
+        self.assertFalse(os.path.exists(expected_skel))
+        self.assertTrue(os.path.isfile(os.path.join(cache_root, "editor", "conversion-report.json")))
+        self.assertTrue(os.path.isfile(os.path.join(cache_root, "pivot", "conversion-report.json")))
+
+    def test_convert_routes_scheduling_order_reuse_and_importer_dispatch(self):
+        from tools.doa2u_importer import importer, reuse
+        from tools.doa2u_importer.worker_pool import WorkerPool
+
+        imp_tests = _load("test_doa2u_importer")
+        ir_tests = _load("test_doa2u_import_run")
+
+        engine = os.path.join(self.tmp, "engine")
+        _put(os.path.join(engine, "DOA4CharacterEditor.exe"), b"exe")
+        _put(os.path.join(engine, "_internal", "python", "python.exe"), b"py")
+        _put(os.path.join(engine, "_internal", "worker.py"), b"w")
+        _put(os.path.join(engine, "_internal", "package.json"), b'{"format":1}')
+        _put(os.path.join(engine, "_internal", "engine.zip"), b"zip")
+        game = os.path.join(self.tmp, "game")
+        xex_bytes = b"synthetic default.xex"
+        _put(os.path.join(game, "default.xex"), xex_bytes)
+        for name in ("chrone.afs", "chrtwo.afs", "chrthree.afs"):
+            _put(os.path.join(game, name), b"afs")
+        pins = {imp_tests.sha256(xex_bytes): dict(key="retail", label="DOA4 original", templates_verified=False)}
+        doa2u = os.path.join(self.tmp, "doa2u")
+        for name in ("datadvd.afs", "datahdd.afs", "datahdd2.afs"):
+            _put(os.path.join(doa2u, "DOA2", name), b"afs")
+        xbe = _put(os.path.join(self.tmp, "xbe", "DOA2.xbe"), b"restored xbe")
+
+        batch_script = _write_synthetic_batch_serve_worker(os.path.join(self.tmp, "fake_batch.py"))
+        rec_dir = os.path.join(self.tmp, "records")
+        env = dict(os.environ, FAKE_BATCH_RECORD=rec_dir)
+
+        # Char 1 has 1 recipe, Char 5 has 3 recipes -> with max_parallel=1, Char 5 MUST run first.
+        editor_recs = [
+            imp_tests.recipe("tin01", 1, "tin00"),
+            imp_tests.recipe("kas04", 5, "kas01"),
+            imp_tests.recipe("kas05", 5, "kas01"),
+        ]
+        pivot_recs = [
+            imp_tests.recipe("kas06", 5, "kas01"),
+            imp_tests.recipe("jan01", 2, "jan00"),
+        ]
+        store = reuse.Store(os.path.join(self.tmp, "reuse_store"))
+        reuse_ctx = dict(
+            store=store,
+            conversion_version=1,
+            engine_hashes={"_internal": reuse.engine_fingerprint(engine)},
+            input_pins=reuse.input_pins(xbe, game, os.path.join(doa2u, "DOA2")),
+        )
+        run_calls = []
+        real_pool = WorkerPool
+
+        class SpyPool(real_pool):
+            def run(self, request, timeout):
+                run_calls.append(request["route"])
+                return super().run(request, timeout)
+
+        with mock.patch.object(convert, "default_batch_command", lambda py: [sys.executable, "-B", batch_script]), \
+                mock.patch.object(convert, "WorkerPool", SpyPool):
+            rep1 = convert.convert_routes(
+                {"editor": editor_recs, "pivot": pivot_recs},
+                engine_dir=engine,
+                cache_root=os.path.join(self.tmp, "c1"),
+                game_dir=game,
+                doa2u_dir=doa2u,
+                source_executable=xbe,
+                max_parallel=1,
+                slot_cap=1,
+                env=env,
+                doa4_pins=pins,
+                reuse=reuse_ctx,
+            )
+            events = [json.loads(ln) for ln in Path(rec_dir, "events.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([ev["asset"] for ev in events], ["kas04", "kas05", "kas06", "tin01", "jan01"])
+            # Output order preserves input order per route:
+            self.assertEqual([e["asset"] for e in rep1["editor"]["recipes"]], ["tin01", "kas04", "kas05"])
+            self.assertEqual([e["asset"] for e in rep1["pivot"]["recipes"]], ["kas06", "jan01"])
+            self.assertEqual(len(run_calls), 5)
+
+            # Second run with same reuse store: 100% cache hit -> ZERO pool.run calls!
+            run_calls.clear()
+            rep2 = convert.convert_routes(
+                {"editor": editor_recs, "pivot": pivot_recs},
+                engine_dir=engine,
+                cache_root=os.path.join(self.tmp, "c2"),
+                game_dir=game,
+                doa2u_dir=doa2u,
+                source_executable=xbe,
+                max_parallel=1,
+                slot_cap=1,
+                env=env,
+                doa4_pins=pins,
+                reuse=reuse_ctx,
+            )
+            self.assertEqual(run_calls, [])
+            self.assertEqual(rep2["editor"]["totals"]["reused"], 3)
+            self.assertEqual(rep2["pivot"]["totals"]["reused"], 2)
+
+            # convert() auto-enables pool when use_pool=None and no custom commands, and skips when use_pool=False.
+            run_calls.clear()
+            rep3 = convert.convert(
+                [imp_tests.recipe("tin01", 1, "tin00")],
+                engine_dir=engine,
+                cache_dir=os.path.join(self.tmp, "c3"),
+                game_dir=game,
+                doa2u_dir=doa2u,
+                source_executable=xbe,
+                env=env,
+                doa4_pins=pins,
+                reuse=reuse_ctx,
+            )
+            self.assertEqual(rep3["totals"]["reused"], 1)  # reuse key parity with convert_routes!
+            self.assertEqual(run_calls, [])
+
+            rep4 = convert.convert(
+                [imp_tests.recipe("tin01", 1, "tin00")],
+                engine_dir=engine,
+                cache_dir=os.path.join(self.tmp, "c4"),
+                game_dir=game,
+                doa2u_dir=doa2u,
+                source_executable=xbe,
+                env=env,
+                doa4_pins=pins,
+            )
+            self.assertEqual(len(run_calls), 1)
+            self.assertEqual(rep4["totals"]["ok"], 1)
+
+            with mock.patch.object(convert, "WorkerPool", side_effect=AssertionError("pool must not be created")):
+                with mock.patch.object(convert, "_run_attempt", return_value={
+                    "folder": os.path.join(self.tmp, "c5", "tin01-1-00000000"),
+                    "exit_code": 0, "seconds": 0.0, "reason": "forced", "comparison": None,
+                }):
+                    rep5 = convert.convert(
+                        [imp_tests.recipe("tin01", 1, "tin00")],
+                        engine_dir=engine,
+                        cache_dir=os.path.join(self.tmp, "c5"),
+                        game_dir=game,
+                        doa2u_dir=doa2u,
+                        source_executable=xbe,
+                        env=env,
+                        doa4_pins=pins,
+                        use_pool=False,
+                    )
+                    self.assertEqual(rep5["totals"]["failed"], 1)
+
+        # Verify importer._Run.conversions uses convert_routes by default, and 2-call seam when convert.convert is patched.
+        ud = os.path.join(self.tmp, "ud_imp")
+        os.makedirs(ud)
+        run = importer._Run(
+            ud, engine, game, doa2u, cache=None, expected=None,
+            clock=lambda: ir_tests.T1, game_running=lambda: False, convert_fn=None,
+        )
+        run.xbe = xbe
+        run.pivot_rows = {2: ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))}
+        table = {"format": 2, "recipes": {}, "outfits": {}, "hairstyles": {}}
+        with contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.object(convert, "convert_routes", return_value={"editor": rep1["editor"], "pivot": rep1["pivot"]}) as cr:
+                run.conversions(editor_recs + [imp_tests.recipe("jan01", 2, "jan00")], [], table, frozenset(), frozenset())
+        cr.assert_called_once()
+        patched_calls = []
+        with contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(convert, "convert", lambda recs, **kw: patched_calls.append(kw["route"]) or rep1[kw["route"]]):
+            run2 = importer._Run(
+                ud, engine, game, doa2u, cache=None, expected=None,
+                clock=lambda: ir_tests.T1, game_running=lambda: False, convert_fn=None,
+            )
+            run2.xbe = xbe
+            run2.pivot_rows = {2: ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))}
+            run2.conversions(editor_recs + [imp_tests.recipe("jan01", 2, "jan00")], [], table, frozenset(), frozenset())
+        self.assertEqual(patched_calls, ["editor", "pivot"])
 
 
 if __name__ == "__main__":
