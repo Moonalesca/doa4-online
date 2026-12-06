@@ -1093,6 +1093,72 @@ class FastFitTests(unittest.TestCase):
         np.testing.assert_array_equal(fast_ws.astype(np.float32), ref_ws.astype(np.float32))
         np.testing.assert_array_equal(fast_ls.astype(np.float32), ref_ls.astype(np.float32))
 
+    @unittest.skipUnless(_HAS_NUMPY, "NumPy unavailable in host Python; verified under bundled Python")
+    def test_neutral_fit_degenerate_duplicate_palette_matches_bit_exact(self):
+        import numpy as np
+        from tools.doa2u_importer import fast_fit
+
+        train = [0, 1, 2, 3, 4, 5, 6]
+        rng = np.random.default_rng(20261207)
+        palette = np.zeros((9, 3, 4, 4), dtype=np.float64)
+        palette[:, :, 3, 3] = 1.0
+        for t in range(9):
+            for k in (0, 2):
+                q, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+                if np.linalg.det(q) < 0:
+                    q[:, 0] *= -1.0
+                palette[t, k, :3, :3] = q
+                palette[t, k, :3, 3] = rng.normal(scale=0.5, size=3)
+            if t in train:
+                palette[t, 1] = palette[t, 0]
+            else:
+                q, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+                if np.linalg.det(q) < 0:
+                    q[:, 0] *= -1.0
+                palette[t, 1, :3, :3] = q
+                palette[t, 1, :3, 3] = rng.normal(scale=0.5, size=3)
+
+        nv = 80
+        true_w = rng.dirichlet([1.0, 1.0, 1.0], size=nv)
+        local_true = np.ones((nv, 4), dtype=np.float64)
+        local_true[:, :3] = rng.normal(scale=0.8, size=(nv, 3))
+        blend = np.einsum("vk,tkij->tvij", true_w, palette)
+        source = np.einsum("tvij,vj->tvi", blend, local_true)[..., :3].copy()
+        source[1:] += rng.normal(scale=0.01, size=source[1:].shape)
+
+        w_ref, l_ref = _ref_neutral_fit(palette, source, train)
+        w_fast, l_fast = fast_fit.neutral_fit(palette, source, train)
+        self.assertEqual(w_fast.dtype, np.float64)
+        self.assertEqual(l_fast.dtype, np.float64)
+        self.assertTrue(np.array_equal(w_fast, w_ref))
+        self.assertTrue(np.array_equal(l_fast, l_ref))
+
+    @unittest.skipUnless(_HAS_NUMPY, "NumPy unavailable in host Python; verified under bundled Python")
+    def test_neutral_fit_nan_cost_and_single_grid_point_match_reference(self):
+        import numpy as np
+        from tools.doa2u_importer import fast_fit
+
+        train = [0, 1, 2, 3, 4, 5, 6]
+        palette, source = _make_synthetic_fit_case(20261208, nposes=9, nweights=3, nv=12, noise=0.01)
+        # NaN on vertex 3 must not win argmin or emit inf-inf RuntimeWarnings under -W error.
+        source[:, 3, :] = np.nan
+        w_ref, l_ref = _ref_neutral_fit(palette, source, train)
+        w_fast, l_fast = fast_fit.neutral_fit(palette, source, train)
+        self.assertTrue(np.array_equal(w_fast, w_ref))
+        self.assertTrue(np.array_equal(l_fast, l_ref, equal_nan=True))
+
+        # Single valid grid point (G_v == 1): only [0.0, 0.0, 1.0] has |det(n0)| > 1e-5.
+        pal_single = palette.copy()
+        pal_single[0, 0, :3, :3] = 0.0
+        pal_single[0, 1, :3, :3] = 0.0
+        diag_scale = (1.2e-5) ** (1.0 / 3.0)
+        pal_single[0, 2, :3, :3] = np.diag([diag_scale, diag_scale, diag_scale])
+        _, src_single = _make_synthetic_fit_case(20261209, nposes=9, nweights=3, nv=10, noise=0.01)
+        w_ref_s, l_ref_s = _ref_neutral_fit(pal_single, src_single, train)
+        w_fast_s, l_fast_s = fast_fit.neutral_fit(pal_single, src_single, train)
+        self.assertTrue(np.array_equal(w_fast_s, w_ref_s))
+        self.assertTrue(np.array_equal(l_fast_s, l_ref_s))
+
     def test_install_and_restore_fail_closed(self):
         from tools.doa2u_importer import fast_fit
 
