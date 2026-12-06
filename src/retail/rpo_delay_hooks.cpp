@@ -165,6 +165,9 @@ REX_HOOK_RAW(sub_82430730) {
   if (g_ready_key.exchange(key, std::memory_order_relaxed) != key || first)
     Log(delay::ReadyLine(host, manual, saved, sent));
   __imp__sub_82430730(ctx, base);
+  const uint32_t resend = Load(base, delay::kReadyResendAt);
+  const uint32_t clamped = delay::ClampReadyResend(resend);
+  if (clamped != resend) Store(base, delay::kReadyResendAt, clamped);
   if (sent) {
     const uint32_t now = Load(base, kNetmatch + delay::kWishAt);
     Store(base, kNetmatch + delay::kWishAt, delay::RestoreAfter(saved, *sent, now));

@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <mutex>
 
+#include <rex/gpu/unlocked/scene.h>
 #include <rex/gpu/xenos_title_control.h>
 #include <rex/logging/log_category.h>
 #include <rex/memory.h>
@@ -32,8 +33,13 @@
 #include "doa4_sdk.h"
 
 REX_EXTERN(__imp__sub_8275A0B8);
+REX_EXTERN(__imp__sub_827598B0);
+REX_EXTERN(__imp__sub_82759408);
+REX_EXTERN(__imp__sub_8275B650);
 REX_EXTERN(__imp__sub_82761AB8);
 REX_EXTERN(__imp__sub_823FC650);
+
+REXCVAR_DECLARE(bool, doa4_low_latency_sync);
 
 namespace {
 namespace iw = doa4::idle_wait;
@@ -73,6 +79,18 @@ extern "C" void doa4_idle_waits_attach(rex::gpu::IXenosTitleControl* cp) {
 extern "C" bool doa4_idle_waits_on() { return g_on.load(std::memory_order_relaxed); }
 
 REX_HOOK_RAW(sub_8275A0B8) {
+  const uint32_t lr = uint32_t(ctx.lr);
+  const uint32_t dev = ctx.r3.u32;
+  // Opt-in 1-slot low-latency GPU sync in D3DDevice_Swap (60 fps only): wait on Frame K's fence directly instead of
+  // Frame K-1's without mutating the 2-slot ring 0x8357A960..6B (preserving exact guest memory for lockstep digests).
+  if (lr == 0x82765E6Cu && ctx.r4.u32 != 0 && REXCVAR_GET(doa4_low_latency_sync) &&
+      rex::gpu::unlocked::ActiveRate() == 60) {
+    const uint32_t idx = rex::memory::load_and_swap<uint32_t>(base + 0x8357A968u) & 1u;
+    const uint32_t fk = rex::memory::load_and_swap<uint32_t>(base + 0x8357A960u + ((idx ^ 1u) * 4u));
+    if (fk != 0) {
+      rex::memory::store_and_swap<uint32_t>(base + ctx.r4.u32, fk);
+    }
+  }
   rex::gpu::IXenosTitleControl* cp = g_on.load(std::memory_order_relaxed) ? g_cp.load(std::memory_order_relaxed) : nullptr;
   if (!cp) {
     __imp__sub_8275A0B8(ctx, base);
@@ -85,6 +103,18 @@ REX_HOOK_RAW(sub_8275A0B8) {
   __imp__sub_8275A0B8(ctx, base);
   t_fence = outer;
   t_seen = outer_seen;
+  // sub_8275A3D8 follows sub_8275A0B8 with a bare spin `while (dev[0xa3f] != 0) {}`; sleep on GPU progress here so
+  // that spin exits immediately on iteration 0 instead of burning 100% CPU.
+  if (lr == 0x8275A43Cu && dev != 0) {
+    uint32_t spins = 0;
+    while (rex::memory::load_and_swap<uint32_t>(base + dev + 10492u) != 0) {
+      if (++spins > iw::kFenceSpinPasses) {
+        const uint32_t seen = cp->GuestWriteProgress();
+        if (rex::memory::load_and_swap<uint32_t>(base + dev + 10492u) == 0) break;
+        cp->WaitForGuestWriteProgress(seen, static_cast<uint32_t>(iw::kFenceSleepLimit.count()));
+      }
+    }
+  }
   thread_local iw::FenceTotals t_totals;
   if (t_totals.Add(wait)) {
     std::lock_guard lk(g_fence_totals_mu);
@@ -101,6 +131,45 @@ REX_HOOK_RAW(sub_8275A0B8) {
     }
     t_totals.Reset();
   }
+}
+
+namespace {
+struct FenceWaitScope {
+  iw::FenceWait wait;
+  iw::FenceWait* outer = nullptr;
+  uint32_t outer_seen = 0;
+  bool armed = false;
+  FenceWaitScope() {
+    if (!t_fence && g_on.load(std::memory_order_relaxed) && g_cp.load(std::memory_order_relaxed)) {
+      outer = t_fence;
+      outer_seen = t_seen;
+      t_fence = &wait;
+      armed = true;
+    }
+  }
+  ~FenceWaitScope() {
+    if (armed) {
+      t_fence = outer;
+      t_seen = outer_seen;
+    }
+  }
+};
+}  // namespace
+
+// Cover the other three D3D spin-wait callers of sub_82761AB8 (ring-space wait, chunk-ring wrap, EndTiling L2 unlock).
+REX_HOOK_RAW(sub_827598B0) {
+  FenceWaitScope scope;
+  __imp__sub_827598B0(ctx, base);
+}
+
+REX_HOOK_RAW(sub_82759408) {
+  FenceWaitScope scope;
+  __imp__sub_82759408(ctx, base);
+}
+
+REX_HOOK_RAW(sub_8275B650) {
+  FenceWaitScope scope;
+  __imp__sub_8275B650(ctx, base);
 }
 
 REX_HOOK_RAW(sub_82761AB8) {

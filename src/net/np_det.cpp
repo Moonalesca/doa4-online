@@ -475,8 +475,25 @@ REX_HOOK_RAW(sub_82793B68) {
 
 // sub_8275AD70(device r3): the D3D runtime's flush before a swap; the kick thread's keep-alive re-present calls it
 // first (keepalive fix). sub_8275AEE0, the second call, is hooked in doa4_photo_hook.cpp (SkipKeepAliveSwap).
+// Also pre-reserve 0x60 dwords via sub_82759140 when near the Indirect Buffer tail so WAIT_REG_MEM and VdSwap never
+// split across two IBs (which would stall the CP on a 100 ms vblank wait before the next IB arrives).
 REX_HOOK_RAW(sub_8275AD70) {
   if (KeepAliveSkip(doa4::np::KeepAliveFn::kAd70, uint32_t(ctx.lr))) return;
+  const uint32_t dev = ctx.r3.u32;
+  if (dev != 0 && rex::memory::load_and_swap<uint32_t>(base + dev + 0xd73u * 4u) != 0x80000000u &&
+      rex::memory::load_and_swap<uint32_t>(base + dev + 0xda6u * 4u) != 0u) {
+    const uint32_t write_ptr = rex::memory::load_and_swap<uint32_t>(base + dev);
+    const uint32_t seg_end = rex::memory::load_and_swap<uint32_t>(base + dev + 4u);
+    if (write_ptr + 0x180u > seg_end) {
+      const PPCContext saved = ctx;
+      const uint32_t host_csr = ctx.fpscr.GetCSR();
+      ctx.r3.u64 = dev;
+      ctx.r4.u64 = 0x60u;
+      sub_82759140(ctx, base);
+      ctx = saved;
+      ctx.fpscr.SetCSR(host_csr);
+    }
+  }
   __imp__sub_8275AD70(ctx, base);
 }
 

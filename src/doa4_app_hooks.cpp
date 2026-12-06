@@ -1047,3 +1047,203 @@ extern "C" void doa4_arm_shutdown_watchdog() {
   }).detach();
 #endif
 }
+
+// ===========================================================================
+// Wave 3 rendering optimizations:
+//  - 3.2 Opt-in single-tile non-MSAA mode (doa4_disable_native_msaa)
+//  - 3.3 Elide dead 0x82765540 debug-FPS GPU interrupt callbacks in D3DDevice_Swap
+//  - 3.4 Elide dead dcbf cache-flush loop + mfence in sub_8275C6A0 on x86-64
+// ===========================================================================
+
+extern "C" {
+REX_EXTERN(__imp__sub_8275A1A0);
+REX_EXTERN(__imp__sub_8275C6A0);
+REX_EXTERN(__imp__sub_82765960);
+REX_EXTERN(__imp__sub_8277A3C0);
+}
+
+REXCVAR_DECLARE(bool, doa4_disable_native_msaa);
+
+REX_HOOK_RAW(sub_8275A1A0) {
+  // Callback 0x82765540 only writes unused debug FPS timestamps (0x8357A560, already masked in kSweepMasks).
+  // Skipping it eliminates two synchronous GPU->PPC interrupt round-trips per frame.
+  if (ctx.r6.u32 == 0x82765540u) {
+    ctx.r3.u64 = ctx.r4.u64;
+    return;
+  }
+  __imp__sub_8275A1A0(ctx, base);
+}
+
+REX_HOOK_RAW(sub_8275C6A0) {
+  // Original function only executes dcbf (commented out by recompiler) + sync. On x86-64 TSO this is a no-op.
+#if !defined(__x86_64__) && !defined(_M_X64)
+  std::atomic_thread_fence(std::memory_order_release);
+#endif
+  (void)ctx;
+  (void)base;
+}
+
+REX_HOOK_RAW(sub_82765960) {
+  if (!doa4::np::Active() && REXCVAR_GET(doa4_disable_native_msaa)) {
+    rex::memory::store_and_swap<uint32_t>(base + 0x8357D0E0u, 0u);
+  }
+  __imp__sub_82765960(ctx, base);
+}
+
+REX_HOOK_RAW(sub_8277A3C0) {
+  if (!doa4::np::Active() && REXCVAR_GET(doa4_disable_native_msaa)) {
+    ctx.r6.u64 = 0u;  // 1x MSAA
+    ctx.r7.u64 = (ctx.r7.u32 & 0x00FFFFFFu) | 0x01000000u;  // single-tile (1 tile)
+  }
+  __imp__sub_8277A3C0(ctx, base);
+}
+
+// ===========================================================================
+// Wave 4 soft-body collision optimization (6.3): native sub_82348D20
+// Replaces per-particle guest sub_8279B450 calls (and their stack spills +
+// MXCSR flushes) with native float32 row-major transforms, and restores exact
+// original world coordinates for particles untouched by capsule callbacks
+// (eliminating both redundant M*v multiplies and M * M^-1 FP drift).
+// ===========================================================================
+
+extern "C" {
+REX_EXTERN(__imp__sub_82348D20);
+}
+
+namespace {
+inline void TransformPointRowMajor(const float m[16], float x, float y, float z, float out[3]) {
+  out[0] = ((z * m[8] + m[12]) + y * m[4]) + x * m[0];
+  out[1] = ((z * m[9] + m[13]) + y * m[5]) + x * m[1];
+  out[2] = ((z * m[10] + m[14]) + y * m[6]) + x * m[2];
+}
+}  // namespace
+
+REX_HOOK_RAW(sub_82348D20) {
+  if (doa4::np::Active()) {
+    __imp__sub_82348D20(ctx, base);
+    return;
+  }
+  const uint32_t cloth = ctx.r3.u32;
+  if (cloth == 0) return;
+  uint32_t cap = LoadU32(base, cloth + 88u);
+  if (cap == 0 || base[cap + 1u] == 255u) return;
+
+  const uint32_t rows = base[cloth + 6u];
+  const uint32_t cols = base[cloth + 7u];
+  const uint32_t total = rows * cols;
+  if (total == 0 || total > 256u) {
+    __imp__sub_82348D20(ctx, base);
+    return;
+  }
+
+  const uint32_t particles = LoadU32(base, cloth + 112u);
+  const uint32_t row_table = LoadU32(base, cloth + 72u);
+  const uint32_t owner = LoadU32(base, cloth + 124u);
+  const uint32_t r18 = base[cloth + 0u] == 0u ? rows : (rows > 0 ? rows - 1u : 0u);
+  const uint32_t r19 = base[cloth + 0u] == 0u ? 0u : 1u;
+  const uint32_t r20 = base[cloth + 0u] == 0u ? (rows > 0 ? rows - 1u : 0u) : 0u;
+
+  constexpr uint32_t kPinLimitAddr = static_cast<uint32_t>(-32212 * 65536 - 13668);  // 0x822BCA9C
+  constexpr uint32_t kWConstAddr = static_cast<uint32_t>(-32251 * 65536 - 400);      // 0x8204FE70
+  constexpr uint32_t kVtableAddr = static_cast<uint32_t>(-32049 * 65536 - 27604);    // 0x82CE942C
+  constexpr uint32_t kScratchMatAddr = static_cast<uint32_t>(-31974 * 65536 - 3392); // 0x8319F2C0
+  constexpr uint32_t kBoneOffset = 0x371B0u;
+
+  const float pin_limit = rex::memory::load_and_swap<float>(base + kPinLimitAddr);
+  uint32_t w_const_raw = 0;
+  std::memcpy(&w_const_raw, base + kWConstAddr, 4);
+
+  struct SavedParticle {
+    uint32_t world_raw[3];
+    uint32_t local_raw[3];
+  };
+  SavedParticle saved[256];
+
+  const PPCContext saved_ctx = ctx;
+  const uint32_t saved_csr = ctx.fpscr.GetCSR();
+
+  while (base[cap + 1u] != 255u) {
+    const uint32_t bone = base[cap + 0u];
+    const uint32_t bone_base = owner + kBoneOffset;
+    const uint32_t inv_addr =
+        bone >= 128u ? (bone_base + (bone - 54u) * 64u) : (LoadU32(base, bone_base + 5460u) + bone * 64u);
+    std::memcpy(base + kScratchMatAddr, base + inv_addr, 64u);
+    float inv[16];
+    for (int k = 0; k < 16; ++k) inv[k] = rex::memory::load_and_swap<float>(base + inv_addr + uint32_t(k) * 4u);
+
+    for (uint32_t i = 0; i < total; ++i) {
+      uint8_t* p = base + particles + i * 64u;
+      std::memcpy(saved[i].world_raw, p, 12u);
+      const float wx = rex::memory::load_and_swap<float>(p + 0u);
+      const float wy = rex::memory::load_and_swap<float>(p + 4u);
+      const float wz = rex::memory::load_and_swap<float>(p + 8u);
+      float loc[3];
+      TransformPointRowMajor(inv, wx, wy, wz, loc);
+      rex::memory::store_and_swap<float>(p + 0u, loc[0]);
+      rex::memory::store_and_swap<float>(p + 4u, loc[1]);
+      rex::memory::store_and_swap<float>(p + 8u, loc[2]);
+      std::memcpy(p + 12u, &w_const_raw, 4u);
+      std::memcpy(saved[i].local_raw, p, 12u);
+    }
+
+    do {
+      const uint32_t shape = base[cap + 1u];
+      const uint32_t fn = LoadU32(base, kVtableAddr + shape * 4u);
+      if (r18 > 0 && cols > 0 && fn != 0) {
+        uint32_t off_b = r19 * 32u;
+        uint32_t off_a = r20 * 32u;
+        for (uint32_t r = 0; r < r18; ++r) {
+          uint32_t pA = LoadU32(base, row_table + off_a + 20u);
+          uint32_t pB = LoadU32(base, row_table + off_b + 20u);
+          for (uint32_t c = 0; c < cols; ++c) {
+            const float pinA = rex::memory::load_and_swap<float>(base + pA + 32u);
+            const float pinB = rex::memory::load_and_swap<float>(base + pB + 32u);
+            if (!(pinA >= pin_limit) && !(pinB >= pin_limit)) {
+              ctx.r3.u64 = pA;
+              ctx.r4.u64 = pB;
+              ctx.r5.u64 = cap + 4u;
+              ctx.ctr.u64 = fn;
+              ctx.lr = 0x82348EE8u;
+              REX_CALL_INDIRECT_FUNC(fn);
+            }
+            pA += 64u;
+            pB += 64u;
+          }
+          off_a = off_b;
+          off_b += 32u;
+        }
+      }
+      cap += 28u;
+    } while (base[cap + 1u] != 255u && base[cap + 0u] == bone);
+
+    const uint32_t fwd_addr =
+        bone >= 128u ? (bone_base + (bone - 64u) * 64u) : (LoadU32(base, bone_base + 5456u) + bone * 64u);
+    std::memcpy(base + kScratchMatAddr, base + fwd_addr, 64u);
+    bool fwd_loaded = false;
+    float fwd[16];
+    for (uint32_t i = 0; i < total; ++i) {
+      uint8_t* p = base + particles + i * 64u;
+      if (std::memcmp(p, saved[i].local_raw, 12u) == 0) {
+        std::memcpy(p, saved[i].world_raw, 12u);
+        std::memcpy(p + 12u, &w_const_raw, 4u);
+      } else {
+        if (!fwd_loaded) {
+          for (int k = 0; k < 16; ++k) fwd[k] = rex::memory::load_and_swap<float>(base + fwd_addr + uint32_t(k) * 4u);
+          fwd_loaded = true;
+        }
+        const float lx = rex::memory::load_and_swap<float>(p + 0u);
+        const float ly = rex::memory::load_and_swap<float>(p + 4u);
+        const float lz = rex::memory::load_and_swap<float>(p + 8u);
+        float wld[3];
+        TransformPointRowMajor(fwd, lx, ly, lz, wld);
+        rex::memory::store_and_swap<float>(p + 0u, wld[0]);
+        rex::memory::store_and_swap<float>(p + 4u, wld[1]);
+        rex::memory::store_and_swap<float>(p + 8u, wld[2]);
+        std::memcpy(p + 12u, &w_const_raw, 4u);
+      }
+    }
+  }
+
+  ctx = saved_ctx;
+  ctx.fpscr.SetCSR(saved_csr);
+}
