@@ -125,7 +125,7 @@ constexpr AliasEntry kSettingAliases[] = {
     // GPU & Xenos
     {"gpu_driver", "gpu.driver"},
     {"vsync", "gpu.vsync"},
-    {"present_vsync", "gpu.vsync"},
+    {"present_vsync", "gpu.present_vsync"},
     {"frame_limit", "gpu.frame_limit"},
     {"vblank_rate", "gpu.vblank_rate"},
     {"unlocked_frame_rate", "gpu.unlocked_frame_rate"},

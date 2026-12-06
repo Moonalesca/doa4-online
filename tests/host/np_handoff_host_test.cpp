@@ -3045,7 +3045,7 @@ static void TestSdkNames(const std::string& sdk_src, const std::string& port_src
   if (is_v13_sdk) {
     // ReXGlue v0.13.0 SDK: pin total scoped REX_SETTING count and verify every carried name resolves
     // through doa4_sdk.cpp aliases/fallbacks, plus pin the kernel/runtime/title/clock non-carried set.
-    CHECK(scoped_v13.size() == 200);
+    CHECK(scoped_v13.size() == 201);
     for (const std::string& n : carried) {
       g_ctx = n;
       CHECK(sdk.count(n) == 1);
