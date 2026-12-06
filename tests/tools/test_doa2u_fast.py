@@ -877,5 +877,256 @@ class FastTexturesTests(unittest.TestCase):
         self.assertIs(d3.decode, orig_doa3_decode)
 
 
+def _ref_neutral_fit(palette, source, train):
+    """Exact copy of tools.doa2u_resources.native_fit.neutral_fit for parity tests."""
+    import numpy as np
+
+    nv = source.shape[1]
+    nweights = palette.shape[1]
+    assert nweights in (2, 3)
+
+    def evaluate(weights):
+        blend = np.einsum("vk,tkij->tvij", weights, palette)
+        neutral = blend[0, :, :3, :3]
+        valid = np.abs(np.linalg.det(neutral)) > 1e-5
+        local = np.zeros((nv, 4))
+        local[:, 3] = 1
+        local[valid, :3] = np.linalg.solve(neutral[valid], (source[0] - blend[0, :, :3, 3])[valid, :, None])[..., 0]
+        prediction = np.einsum("tvij,vj->tvi", blend, local)[..., :3]
+        cost = np.sum((prediction[train] - source[train]) ** 2, axis=(0, 2))
+        cost[~valid] = np.inf
+        return cost, local
+
+    best = np.full(nv, np.inf)
+    weights = np.zeros((nv, nweights))
+    for a in range(11):
+        for b in (range(11 - a) if nweights == 3 else [10 - a]):
+            candidate = np.tile(([a / 10, b / 10, 1 - (a + b) / 10] if nweights == 3 else [a / 10, b / 10]), (nv, 1))
+            cost, _ = evaluate(candidate)
+            improve = cost < best
+            weights[improve] = candidate[improve]
+            best[improve] = cost[improve]
+    directions = [np.eye(nweights)[i] - np.eye(nweights)[j] for i in range(nweights) for j in range(nweights) if i != j]
+    step = 0.05
+    while step > 1e-5:
+        for _ in range(8):
+            changed = False
+            for direction in directions:
+                candidate = weights + step * direction
+                valid = np.all(candidate >= -1e-10, axis=1)
+                candidate[~valid] = weights[~valid]
+                cost, _ = evaluate(candidate)
+                improve = cost < best - 1e-16
+                if improve.any():
+                    changed = True
+                weights[improve] = candidate[improve]
+                best[improve] = cost[improve]
+            if not changed:
+                break
+        step *= 0.5
+    return weights, evaluate(weights)[1]
+
+
+def _make_synthetic_fit_case(seed, nposes, nweights, nv, noise=0.015, near_singular_pose0=False):
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    palette = np.zeros((nposes, nweights, 4, 4), dtype=np.float64)
+    palette[:, :, 3, 3] = 1.0
+    for t in range(nposes):
+        for k in range(nweights):
+            # Build orthogonal rotation via QR + realistic scale/translation
+            q, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+            if np.linalg.det(q) < 0:
+                q[:, 0] *= -1.0
+            if near_singular_pose0 and t == 0:
+                # Near-singular pose 0 where opposing weights drive det(neutral) close to 1e-5
+                if k == 0:
+                    q = np.diag([1.0, 1.0, 1.0])
+                elif k == 1:
+                    q = np.diag([-1.0 + 3e-5, 1.0, 1.0])
+                else:
+                    q = np.diag([0.0, 1.0, 1.0])
+            palette[t, k, :3, :3] = q
+            palette[t, k, :3, 3] = rng.normal(scale=0.5, size=3)
+
+    true_w = rng.dirichlet(np.ones(nweights), size=nv)
+    # Force explicit boundary weights (0.0 and 1.0) on leading vertices
+    boundary = (
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.5, 0.5, 0.0], [0.0, 0.35, 0.65], [0.7, 0.0, 0.3]]
+        if nweights == 3
+        else [[1.0, 0.0], [0.0, 1.0], [0.25, 0.75], [0.5, 0.5]]
+    )
+    for i, bw in enumerate(boundary):
+        if i < nv:
+            true_w[i] = bw
+
+    local_true = np.ones((nv, 4), dtype=np.float64)
+    local_true[:, :3] = rng.normal(scale=0.8, size=(nv, 3))
+    blend = np.einsum("vk,tkij->tvij", true_w, palette)
+    source = np.einsum("tvij,vj->tvi", blend, local_true)[..., :3].copy()
+    if noise > 0.0:
+        source[1:] += rng.normal(scale=noise, size=source[1:].shape)
+    return palette, source
+
+
+class FastFitTests(unittest.TestCase):
+    def test_stdlib_only_import(self):
+        path = os.path.join(ROOT, "tools", "doa2u_importer", "fast_fit.py")
+        with open(path, encoding="utf-8") as f:
+            tree = ast.parse(f.read(), path)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                mods = [a.name.split(".")[0] for a in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    continue
+                mods = [node.module.split(".")[0]]
+            else:
+                continue
+            for mod in mods:
+                self.assertIn(mod, sys.stdlib_module_names, f"fast_fit.py imports non-stdlib module {mod!r}")
+
+        code = (
+            "import sys; sys.path.insert(0, %r); "
+            "import tools.doa2u_importer.fast_fit; "
+            "assert 'numpy' not in sys.modules, 'numpy eagerly imported'"
+        ) % (ROOT,)
+        res = subprocess.run([sys.executable, "-X", "utf8", "-E", "-s", "-B", "-c", code], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+
+    @unittest.skipUnless(_HAS_NUMPY, "NumPy unavailable in host Python; verified under bundled Python")
+    def test_neutral_fit_3weight_and_2weight_match_reference(self):
+        import numpy as np
+        from tools.doa2u_importer import fast_fit
+
+        train = [0, 1, 2, 3, 4, 5, 6]
+        cases = [
+            ("3w_realistic", 3, 300, False),
+            ("2w_realistic", 2, 300, False),
+            ("2w_chunk_boundary", 2, 2055, False),
+            ("3w_near_singular", 3, 60, True),
+            ("2w_near_singular", 2, 60, True),
+            ("3w_empty", 3, 0, False),
+        ]
+        for label, nweights, nv, near_sing in cases:
+            with self.subTest(case=label):
+                palette, source = _make_synthetic_fit_case(
+                    20261206 + nweights + int(near_sing) * 100,
+                    nposes=9,
+                    nweights=nweights,
+                    nv=nv,
+                    noise=0.02,
+                    near_singular_pose0=near_sing,
+                )
+                ref_w, ref_local = _ref_neutral_fit(palette, source, train)
+                fast_w, fast_local = fast_fit.neutral_fit(palette, source, train)
+
+                self.assertEqual(fast_w.shape, ref_w.shape)
+                self.assertEqual(fast_local.shape, ref_local.shape)
+                np.testing.assert_array_equal(fast_w.astype(np.float32), ref_w.astype(np.float32))
+                np.testing.assert_array_equal(fast_local.astype(np.float32), ref_local.astype(np.float32))
+                self.assertTrue(np.allclose(fast_w, ref_w, atol=1e-12, rtol=0.0))
+                self.assertTrue(np.allclose(fast_local, ref_local, atol=1e-12, rtol=0.0))
+
+    @unittest.skipUnless(_HAS_NUMPY, "NumPy unavailable in host Python; verified under bundled Python")
+    def test_neutral_fit_singular_grid_point(self):
+        import numpy as np
+        from tools.doa2u_importer import fast_fit
+
+        train = [0, 1, 2, 3, 4, 5, 6]
+        # Construct 3-weight palette where w0 == w1 (e.g. (0.5,0.5,0.0), (0.4,0.4,0.2), (0.3,0.3,0.4))
+        # has det(neutral) == 0 because row 0 of blend[0, :3, :3] cancels to zero.
+        rng = np.random.default_rng(777)
+        palette = np.zeros((9, 3, 4, 4), dtype=np.float64)
+        palette[:, :, 3, 3] = 1.0
+        for t in range(9):
+            for k in range(3):
+                q, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+                if np.linalg.det(q) < 0:
+                    q[:, 0] *= -1.0
+                palette[t, k, :3, :3] = q
+                palette[t, k, :3, 3] = rng.normal(scale=0.3, size=3)
+        palette[0, 0, :3, :3] = np.diag([1.0, 1.0, 1.0])
+        palette[0, 1, :3, :3] = np.diag([-1.0, 1.0, 1.0])
+        palette[0, 2, :3, :3] = np.diag([0.0, 1.0, 1.0])
+
+        nv = 40
+        true_w = np.tile(np.array([0.4, 0.4, 0.2]), (nv, 1))
+        true_w[:10] = [0.7, 0.2, 0.1]
+        true_w[10:20] = [0.1, 0.6, 0.3]
+        local_true = np.ones((nv, 4), dtype=np.float64)
+        local_true[:, :3] = rng.normal(scale=0.5, size=(nv, 3))
+        blend = np.einsum("vk,tkij->tvij", true_w, palette)
+        source = np.einsum("tvij,vj->tvi", blend, local_true)[..., :3].copy()
+        source[1:] += rng.normal(scale=0.01, size=source[1:].shape)
+
+        ref_w, ref_local = _ref_neutral_fit(palette, source, train)
+        fast_w, fast_local = fast_fit.neutral_fit(palette, source, train)
+        np.testing.assert_array_equal(fast_w.astype(np.float32), ref_w.astype(np.float32))
+        np.testing.assert_array_equal(fast_local.astype(np.float32), ref_local.astype(np.float32))
+        self.assertTrue(np.allclose(fast_w, ref_w, atol=1e-12, rtol=0.0))
+        self.assertTrue(np.allclose(fast_local, ref_local, atol=1e-12, rtol=0.0))
+
+        # 2-weight singular grid point (0.5, 0.5)
+        pal2 = palette[:, :2].copy()
+        ref_w2, ref_local2 = _ref_neutral_fit(pal2, source, train)
+        fast_w2, fast_local2 = fast_fit.neutral_fit(pal2, source, train)
+        np.testing.assert_array_equal(fast_w2.astype(np.float32), ref_w2.astype(np.float32))
+        np.testing.assert_array_equal(fast_local2.astype(np.float32), ref_local2.astype(np.float32))
+        self.assertTrue(np.allclose(fast_w2, ref_w2, atol=1e-12, rtol=0.0))
+        self.assertTrue(np.allclose(fast_local2, ref_local2, atol=1e-12, rtol=0.0))
+
+        # All grid points singular at pose 0
+        pal_all_sing = palette.copy()
+        pal_all_sing[0, :, :3, :3] = 0.0
+        ref_ws, ref_ls = _ref_neutral_fit(pal_all_sing, source[:, :5], train)
+        fast_ws, fast_ls = fast_fit.neutral_fit(pal_all_sing, source[:, :5], train)
+        np.testing.assert_array_equal(fast_ws.astype(np.float32), ref_ws.astype(np.float32))
+        np.testing.assert_array_equal(fast_ls.astype(np.float32), ref_ls.astype(np.float32))
+
+    def test_install_and_restore_fail_closed(self):
+        from tools.doa2u_importer import fast_fit
+
+        def orig_neutral_fit(palette, source, train):
+            return "orig-weights", "orig-local"
+
+        # Missing attribute -> FastHookError without modifying module
+        missing_mod = types.SimpleNamespace()
+        with self.assertRaises(fast_fit.FastHookError):
+            fast_fit.install(module=missing_mod)
+
+        # Non-callable attribute -> FastHookError without overwriting original attribute
+        bad_mod = types.SimpleNamespace(neutral_fit=12345)
+        with self.assertRaises(fast_fit.FastHookError):
+            fast_fit.install(module=bad_mod)
+        self.assertEqual(bad_mod.neutral_fit, 12345)
+
+        # Unresolvable default import raises FastHookError cleanly
+        with mock.patch.object(fast_fit.importlib, "import_module", side_effect=ImportError("no engine")):
+            with self.assertRaises(fast_fit.FastHookError):
+                fast_fit.install()
+
+        # Valid install -> patches neutral_fit, executes, and restore() puts original back
+        fake_mod = types.SimpleNamespace(neutral_fit=orig_neutral_fit)
+        restore = fast_fit.install(module=fake_mod)
+        self.assertIsNot(fake_mod.neutral_fit, orig_neutral_fit)
+        self.assertIs(fake_mod.neutral_fit, fast_fit.neutral_fit)
+
+        if _HAS_NUMPY:
+            import numpy as np
+
+            palette, source = _make_synthetic_fit_case(999, nposes=9, nweights=3, nv=16, noise=0.01)
+            train = [0, 1, 2, 3, 4, 5, 6]
+            ref_w, ref_local = _ref_neutral_fit(palette, source, train)
+            got_w, got_local = fake_mod.neutral_fit(palette, source, train)
+            np.testing.assert_array_equal(got_w.astype(np.float32), ref_w.astype(np.float32))
+            np.testing.assert_array_equal(got_local.astype(np.float32), ref_local.astype(np.float32))
+
+        restore()
+        self.assertIs(fake_mod.neutral_fit, orig_neutral_fit)
+        self.assertEqual(fake_mod.neutral_fit(None, None, None), ("orig-weights", "orig-local"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
