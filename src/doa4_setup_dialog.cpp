@@ -348,6 +348,9 @@ void SetupDialog::OnDraw(ImGuiIO& io) {
       case Stage::kChoose:
         if (ImGui::Button("Choose disc image (.iso)...")) host_.defer([this] { flow_.ChooseImage(); });
         ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("or");
+        ImGui::SameLine();
         if (ImGui::Button("Choose extracted folder...")) host_.defer([this] { flow_.ChooseFolder(); });
         if (section) {
           ImGui::Separator();
