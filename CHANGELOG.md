@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.21 (2026-12-06)
+
+### Fixed
+- **Post-match D3D12 device-lost crash on stale texture descriptors:** Added a `D3DDevice_SetTexture` descriptor guard (`[doa4][TEXGUARD]`) that rejects stale or overwritten `D3DTexture` pointers before bind-count mutation or GPU submission, and hardened ReXGlue's `TextureCache` to reject invalid 1D/3D/Cube fetch constant flags, 0-byte-per-block formats, and textures whose base or mip footprint exceeds the 512 MB Xbox 360 physical address space.
+
 ## 0.4.2 (2026-12-06)
 
 > **Updating from 0.4.0 or earlier:** Players still on `0.4.0` or older must manually download `DOA4-alpha-v0.4.2-Windows-x64.zip` from GitHub Releases and extract it over their existing game folder (the old `rexruntime.dll` can be deleted). Players already on `0.4.1` can update automatically via **Check for Updates** in the Online tab.

@@ -222,7 +222,7 @@ target_link_libraries(dead_or_alive_4 PRIVATE dead_or_alive_4_common)
 set(DOA4_RELEASE_TAG "dev" CACHE STRING "Release tag: alpha-v<major>.<minor>.<patch> in CI")
 set(DOA4_RELEASE_REPO "dwreckgg/doa4-online" CACHE STRING "GitHub repository of the releases")
 set(DOA4_RELEASE_CHANNEL "alpha" CACHE STRING "Release channel (the tag prefix)")
-set(DOA4_NETPLAY_VERSION "0.4.2" CACHE STRING "major.minor.patch of the next release, set by hand")
+set(DOA4_NETPLAY_VERSION "0.4.21" CACHE STRING "major.minor.patch of the next release, set by hand")
 foreach(_doa4_t dead_or_alive_4 dead_or_alive_4_common)
     target_compile_definitions(${_doa4_t} PRIVATE DOA4_RELEASE_TAG="${DOA4_RELEASE_TAG}"
         DOA4_RELEASE_REPO="${DOA4_RELEASE_REPO}" DOA4_RELEASE_CHANNEL="${DOA4_RELEASE_CHANNEL}")
