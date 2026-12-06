@@ -381,6 +381,9 @@ struct Side {
   std::map<std::string, std::string> test;
   bool has_worker_order = false;  // B3: Providers::worker_order is set (to return worker_order) only when true
   std::string worker_order;
+  bool rollback_supported = false;  // M3: Providers::rollback_supported
+  bool has_rollback_window = false;
+  uint8_t rollback_window = 0;
   bool updates_by_launcher = false;  // Providers::updates_by_launcher (RecompLauncher, issue #27)
   // Release plan Task 3: Providers::retail_room answers retail_room; with has_retail_room false it stays empty
   std::atomic<bool> retail_room{false};
@@ -401,6 +404,8 @@ struct Side {
     };
     p.guest_settings = [this] { return guest; };
     if (has_worker_order) p.worker_order = [this] { return worker_order; };  // B3: no provider unless a group sets one
+    p.rollback_supported = rollback_supported;
+    if (has_rollback_window) p.rollback_window = [this] { return rollback_window; };
     p.suits = suits;
     p.save_files = [this](std::string* e) {
       std::lock_guard<std::mutex> lock(save_mu);
@@ -1200,6 +1205,123 @@ static void TestWorkerOrders() {
   OneWorkerOrderCase("lanes", true, "lanes", true, "serial", 0, false);       // the joiner's own value is never read
   OneWorkerOrderCase("none", false, "", true, "serial", 0, false);            // no provider: lanes, no log line
   OneWorkerOrderCase("Serial", true, "Serial", false, "", 0, true);           // not exact: lanes, and the line once
+}
+
+// M3: rollback window v5 negotiation — host writes rollback_window into the hand-off (0..kMaxRollbackWindow, or 0 when
+// !rollback_supported); a rollback-capable joiner accepts; a plain joiner accepts 0 and refuses > 0 with
+// kRollbackUnsupportedText without writing a hand-off.
+static void TestRollbackWindowNegotiation() {
+  if (!Group("rollback window (M3): host carries rollback_window; plain joiner refuses > 0 and accepts 0")) return;
+  // 1. Both rollback-capable, host wants 6 (joiner's own provider says 2 -> ignored; host decides)
+  {
+    Side hs("rb_both_h"), js("rb_both_j");
+    hs.rollback_supported = true;
+    hs.has_rollback_window = true;
+    hs.rollback_window = 6;
+    js.rollback_supported = true;
+    js.has_rollback_window = true;
+    js.rollback_window = 2;
+    online::Lobby host, joiner;
+    if (!StartLobby(host, hs) || !StartLobby(joiner, js)) return;
+    CHECK(ConnectPair(host, joiner));
+    CHECK(WaitCanStart(host));
+    host.StartSession();
+    CHECK(WaitFor([&] { return hs.restarts.load() == 1 && js.restarts.load() == 1; }, 3000));
+    Bytes hb, jb;
+    handoff::Handoff h, j;
+    CHECK(ReadFile(hs.HandoffPath(), &hb) && ReadFile(js.HandoffPath(), &jb));
+    CHECK(handoff::Unpack(hb, &h).empty() && handoff::Unpack(jb, &j).empty());
+    CHECKF(h.rollback_window == 6 && j.rollback_window == 6, "both: got host=%u joiner=%u, want 6", h.rollback_window, j.rollback_window);
+    CHECK(hs.log.Count("rollback 6") >= 1);
+    host.Stop();
+    joiner.Stop();
+  }
+  // 2. Host rollback=6, plain joiner (rollback_supported=false) -> refused with kRollbackUnsupportedText, no hand-off written
+  {
+    Side hs("rb_refuse_h"), js("rb_refuse_j");
+    hs.rollback_supported = true;
+    hs.has_rollback_window = true;
+    hs.rollback_window = 6;
+    js.rollback_supported = false;
+    online::Lobby host, joiner;
+    if (!StartLobby(host, hs) || !StartLobby(joiner, js)) return;
+    CHECK(ConnectPair(host, joiner));
+    CHECK(WaitCanStart(host));
+    host.StartSession();
+    CHECK(WaitFor([&] {
+      return host.status().state == State::kConnected && Contains(host.status().event, online::kRollbackUnsupportedText);
+    }, 3000));
+    CHECK(joiner.status().state == State::kConnected);
+    CHECKF(Contains(joiner.status().event, online::kRollbackUnsupportedText), "joiner event '%s'", joiner.status().event.c_str());
+    SleepMs(200);
+    CHECK(hs.restarts.load() == 0 && js.restarts.load() == 0);
+    CHECK(!fs::exists(hs.HandoffPath()) && !fs::exists(js.HandoffPath()));
+    host.Stop();
+    joiner.Stop();
+  }
+  // 3. Host rollback=0 (lockstep), plain joiner -> accepted cleanly
+  {
+    Side hs("rb_zero_h"), js("rb_zero_j");
+    hs.rollback_supported = true;
+    hs.has_rollback_window = true;
+    hs.rollback_window = 0;
+    js.rollback_supported = false;
+    online::Lobby host, joiner;
+    if (!StartLobby(host, hs) || !StartLobby(joiner, js)) return;
+    CHECK(ConnectPair(host, joiner));
+    CHECK(WaitCanStart(host));
+    host.StartSession();
+    CHECK(WaitFor([&] { return hs.restarts.load() == 1 && js.restarts.load() == 1; }, 3000));
+    Bytes hb, jb;
+    handoff::Handoff h, j;
+    CHECK(ReadFile(hs.HandoffPath(), &hb) && ReadFile(js.HandoffPath(), &jb));
+    CHECK(handoff::Unpack(hb, &h).empty() && handoff::Unpack(jb, &j).empty());
+    CHECKF(h.rollback_window == 0 && j.rollback_window == 0, "zero: got host=%u joiner=%u, want 0", h.rollback_window, j.rollback_window);
+    host.Stop();
+    joiner.Stop();
+  }
+  // 4. Host clamps > kMaxRollbackWindow to 8, and !rollback_supported host forces 0
+  {
+    Side hs("rb_clamp_h"), js("rb_clamp_j");
+    hs.rollback_supported = true;
+    hs.has_rollback_window = true;
+    hs.rollback_window = 99;
+    js.rollback_supported = true;
+    online::Lobby host, joiner;
+    if (!StartLobby(host, hs) || !StartLobby(joiner, js)) return;
+    CHECK(ConnectPair(host, joiner));
+    CHECK(WaitCanStart(host));
+    host.StartSession();
+    CHECK(WaitFor([&] { return hs.restarts.load() == 1 && js.restarts.load() == 1; }, 3000));
+    Bytes hb, jb;
+    handoff::Handoff h, j;
+    CHECK(ReadFile(hs.HandoffPath(), &hb) && ReadFile(js.HandoffPath(), &jb));
+    CHECK(handoff::Unpack(hb, &h).empty() && handoff::Unpack(jb, &j).empty());
+    CHECKF(h.rollback_window == handoff::kMaxRollbackWindow && j.rollback_window == handoff::kMaxRollbackWindow,
+           "clamp: got host=%u joiner=%u, want %u", h.rollback_window, j.rollback_window, handoff::kMaxRollbackWindow);
+    host.Stop();
+    joiner.Stop();
+  }
+  {
+    Side hs("rb_plain_h"), js("rb_plain_j");
+    hs.rollback_supported = false;
+    hs.has_rollback_window = true;
+    hs.rollback_window = 6;
+    js.rollback_supported = false;
+    online::Lobby host, joiner;
+    if (!StartLobby(host, hs) || !StartLobby(joiner, js)) return;
+    CHECK(ConnectPair(host, joiner));
+    CHECK(WaitCanStart(host));
+    host.StartSession();
+    CHECK(WaitFor([&] { return hs.restarts.load() == 1 && js.restarts.load() == 1; }, 3000));
+    Bytes hb, jb;
+    handoff::Handoff h, j;
+    CHECK(ReadFile(hs.HandoffPath(), &hb) && ReadFile(js.HandoffPath(), &jb));
+    CHECK(handoff::Unpack(hb, &h).empty() && handoff::Unpack(jb, &j).empty());
+    CHECKF(h.rollback_window == 0 && j.rollback_window == 0, "plain host: got host=%u joiner=%u, want 0", h.rollback_window, j.rollback_window);
+    host.Stop();
+    joiner.Stop();
+  }
 }
 
 // A session process shows the state its hand-off carries and sends no checksum (like files: the lobby has compared).
@@ -5073,6 +5195,7 @@ int main(int argc, char** argv) {
   TestJoinerRefusesBoot();
   TestSuitStates();
   TestWorkerOrders();
+  TestRollbackWindowNegotiation();
   TestSuitsInSession();
   TestSuitsForgotten();
   TestWelcomeCarriesSuits();

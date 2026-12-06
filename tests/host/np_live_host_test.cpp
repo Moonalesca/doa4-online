@@ -1346,6 +1346,403 @@ static void TestSendLocalEarly() {
          (unsigned long long)w.a[0].state, (unsigned long long)w.a[1].state);
 }
 
+// ---- Task 5 (M2): Rollback-capable live::Session::FrameRollback ----------------------------------------------------
+namespace {
+
+// Self-contained two-peer fake-clock rollback simulation harness (uses the real GekkoNet, real np_exec::Executor
+// with allow_rollback=true, and real live::Session::FrameRollback).
+struct RbSimWorld {
+  struct Packet {
+    uint64_t due_us = 0;
+    std::vector<uint8_t> bytes;
+  };
+  struct Peer {
+    int slot = 0;
+    gekko::Session gk;
+    std::unique_ptr<exec::Executor> ex;
+    std::unique_ptr<live::Session> live;
+    std::vector<std::pair<int32_t, FrameInput>> tapped;
+    std::deque<Packet> rx;
+    // Fake deterministic game state history keyed by frame (state ENTERING frame f).
+    std::vector<uint64_t> state_at;  // state_at[f] = state entering frame f
+    uint64_t cur_state = 0x123456789ABCDEF0ull;
+    int32_t cur_frame = 0;
+    int32_t target_frames = 120;
+    int32_t desync_at_frame = -1;
+    uint32_t rollbacks = 0;
+    uint32_t max_depth = 0;
+    uint32_t rollback_only_stalls = 0;
+    live::FrameResult last;
+    bool done = false;
+    uint64_t next_wake_us = 0;
+    void* fiber = nullptr;
+    std::function<uint8_t(int32_t)> window_fn;
+    std::function<Pad(int, int32_t)> pad_fn;
+    std::function<void(Peer&, int32_t)> before_frame;
+  };
+
+  uint64_t now_us = 0;
+  uint64_t one_way_us = 30'000;  // 60 ms RTT
+  uint8_t delay = 1;
+  uint8_t pred_window = 8;
+  Peer p[2];
+
+  static uint64_t StepState(uint64_t st, int32_t f, const FrameInput& in) {
+    uint64_t h = st ^ (uint64_t(uint32_t(f)) * 0x9E3779B97F4A7C15ull);
+    h = (h ^ in.connected) * 0x100000001B3ull;
+    for (int i = 0; i < 2; ++i) {
+      uint8_t g[12];
+      PadToGuest(in.pad[size_t(i)], g);
+      for (uint8_t b : g) h = (h ^ b) * 0x100000001B3ull;
+    }
+    return h;
+  }
+
+  static uint32_t ChecksumOf(int32_t f, uint64_t st) {
+    const uint64_t d[1] = {st};
+    const uint64_t sw[1] = {st ^ uint64_t(f)};
+    return exec::FoldChecksum(f, d, sw);
+  }
+
+  void Setup() {
+    for (int s = 0; s < 2; ++s) {
+      p[s].slot = s;
+      p[s].state_at.assign(1, p[s].cur_state);
+      gekko::Config cfg;
+      cfg.num_players = 2;
+      cfg.local_slot = s;
+      cfg.delay = delay;
+      cfg.prediction_window = pred_window;
+      CHECK(p[s].gk.Create(
+          cfg,
+          [this, s](std::span<const uint8_t> payload) {
+            p[1 - s].rx.push_back({now_us + one_way_us, std::vector<uint8_t>(payload.begin(), payload.end())});
+          },
+          [this, s](std::vector<uint8_t>* out) {
+            auto& q = p[s].rx;
+            if (q.empty() || q.front().due_us > now_us) return false;
+            *out = std::move(q.front().bytes);
+            q.pop_front();
+            return true;
+          }));
+      p[s].ex = std::make_unique<exec::Executor>(
+          2, [this, s](int32_t f, const FrameInput& in) { p[s].tapped.emplace_back(f, in); }, /*allow_rollback=*/true);
+      live::Clock clk;
+      clk.now_us = [this] { return now_us; };
+      clk.wait_packet = [this, s](uint32_t max_ms) {
+        p[s].next_wake_us = now_us + uint64_t(max_ms) * 1000ull;
+        SwitchToFiber(g_main_fiber);
+      };
+      clk.sleep_precise = [this, s](uint32_t us) {
+        p[s].next_wake_us = now_us + us;
+        SwitchToFiber(g_main_fiber);
+      };
+      live::Limits lim;
+      live::Hooks hooks;
+      hooks.frames_ahead = [] { return 0.f; };
+      hooks.ping_ms = [this] { return float(one_way_us * 2) / 1000.f; };
+      p[s].live = std::make_unique<live::Session>(&p[s].gk, p[s].ex.get(), clk, lim, hooks);
+    }
+  }
+
+  void RunPeer(int s) {
+    Peer& me = p[s];
+    auto save_entering = [&](int32_t f, uint64_t st) {
+      if (size_t(f) >= me.state_at.size()) me.state_at.resize(size_t(f) + 1, 0);
+      me.state_at[size_t(f)] = st;
+    };
+    while (!me.done && me.cur_frame < me.target_frames) {
+      const int32_t f = me.cur_frame;
+      if (me.before_frame) me.before_frame(me, f);
+      save_entering(f, me.cur_state);
+      uint64_t st_for_cs = me.cur_state;
+      if (me.desync_at_frame == f) st_for_cs ^= 0xDEADBEEFull;
+      const uint32_t ce = ChecksumOf(f, st_for_cs);
+      const Pad local = me.pad_fn ? me.pad_fn(s, f) : Pad{};
+      const uint8_t win = me.window_fn ? me.window_fn(f) : pred_window;
+      live::FrameResult r = me.live->FrameRollback(f, ce, local, win);
+      me.last = r;
+      if (!r.ok) {
+        me.done = true;
+        break;
+      }
+      if (r.loaded) {
+        ++me.rollbacks;
+        const int32_t target = r.load_frame + 1;
+        CHECK(target >= 0 && size_t(target) < me.state_at.size());
+        const uint32_t depth = uint32_t(f - target);
+        if (depth > me.max_depth) me.max_depth = depth;
+        me.cur_state = me.state_at[size_t(target)];
+        // Re-simulate every step in r.advances, filling pending saves for each re-simulated frame!
+        int32_t last_f = target - 1;
+        for (size_t i = 0; i < r.advances.size(); ++i) {
+          const auto& a = r.advances[i];
+          save_entering(a.frame, me.cur_state);
+          me.cur_state = StepState(me.cur_state, a.frame, a.input);
+          last_f = a.frame;
+          // The state AFTER a.frame is the state ENTERING a.frame + 1: fill Save(a.frame) if another step follows
+          // or if this was a rollback-only stall (a.frame < f).
+          if (i + 1 < r.advances.size()) {
+            uint64_t next_st = me.cur_state;
+            if (me.desync_at_frame == a.frame + 1) next_st ^= 0xDEADBEEFull;
+            me.ex->FillPendingSave(a.frame, ChecksumOf(a.frame + 1, next_st));
+          }
+        }
+        if (last_f < f) {
+          // Rollback-only stall: re-entered frame f without advancing f yet!
+          ++me.rollback_only_stalls;
+          me.cur_frame = f;
+          continue;  // retry FrameRollback(f, ...) immediately with updated state!
+        }
+        me.cur_frame = last_f + 1;
+      } else {
+        CHECK(r.advances.size() == 1 && r.advances[0].frame == f);
+        me.cur_state = StepState(me.cur_state, f, r.advances[0].input);
+        me.cur_frame = f + 1;
+      }
+      // Advance wall clock by 16.667 ms per presented frame.
+      me.next_wake_us = now_us + 16'667ull;
+      SwitchToFiber(g_main_fiber);
+    }
+    me.done = true;
+    SwitchToFiber(g_main_fiber);
+  }
+
+  struct FiberArg {
+    RbSimWorld* w;
+    int s;
+  };
+  static void WINAPI FiberEntry(void* param) {
+    auto* a = static_cast<FiberArg*>(param);
+    a->w->RunPeer(a->s);
+  }
+
+  void Execute() {
+    FiberArg args[2] = {{this, 0}, {this, 1}};
+    for (int s = 0; s < 2; ++s) {
+      p[s].fiber = CreateFiber(0, &FiberEntry, &args[s]);
+    }
+    int guard = 0;
+    while ((!p[0].done || !p[1].done) && guard++ < 50000) {
+      uint64_t next = UINT64_MAX;
+      for (int s = 0; s < 2; ++s) {
+        if (!p[s].done) next = std::min(next, p[s].next_wake_us);
+        if (!p[s].rx.empty() && !p[s].done) next = std::min(next, p[s].rx.front().due_us);
+      }
+      if (next == UINT64_MAX) break;
+      if (next > now_us) now_us = next;
+      // GekkoNet's handshake SyncRequest timer reads real steady_clock (200 ms); yield 1 ms during frame 0 so
+      // fake-clock jumps do not outrun real-time handshake retries.
+      if ((p[0].cur_frame == 0 || p[1].cur_frame == 0) && (!p[0].done && !p[1].done)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      for (int s = 0; s < 2; ++s) {
+        if (p[s].done) continue;
+        const bool pkt_due = !p[s].rx.empty() && p[s].rx.front().due_us <= now_us;
+        if (p[s].next_wake_us <= now_us || pkt_due) {
+          SwitchToFiber(p[s].fiber);
+        }
+      }
+    }
+    for (int s = 0; s < 2; ++s) {
+      if (p[s].fiber) DeleteFiber(p[s].fiber);
+      p[s].live->Close();
+    }
+  }
+};
+
+}  // namespace
+
+static void TestRollbackEndToEnd() {
+  Group("rollback M2: end-to-end zero desync (menus lockstep -> fight rollback -> round exit)");
+  RbSimWorld w;
+  w.one_way_us = 30'000;  // 60 ms RTT
+  w.delay = 1;
+  w.pred_window = 8;
+  for (int s = 0; s < 2; ++s) {
+    w.p[s].target_frames = 120;
+    w.p[s].window_fn = [](int32_t f) -> uint8_t { return (f >= 20 && f < 100) ? 8 : 0; };
+    w.p[s].pad_fn = [](int slot, int32_t f) {
+      Pad pad{};
+      // Rapid button changes during fight frames 20..99 to force real mispredictions + consecutive rollbacks!
+      if (f >= 20 && f < 100) {
+        pad.buttons = uint16_t(((f + slot * 3) % 4 == 0) ? 0x1000u : (((f + slot) % 3 == 0) ? 0x2000u : 0x4000u));
+      } else {
+        pad.buttons = uint16_t(slot ? 0x0002u : 0x0001u);
+      }
+      return pad;
+    };
+    // Both leave cleanly at frame 120 so confirmations drain and tapped logs match.
+    w.p[s].before_frame = [](RbSimWorld::Peer& me, int32_t f) {
+      if (f == 119) me.live->Leave(119);
+    };
+  }
+  w.Setup();
+  w.Execute();
+  CHECKF(w.p[0].last.end == live::End::kLeft && w.p[1].last.end == live::End::kLeft,
+         "ends %s / %s", EndName(w.p[0].last.end), EndName(w.p[1].last.end));
+  CHECKF(w.p[0].rollbacks > 0 || w.p[1].rollbacks > 0, "expected rollbacks > 0, got %u / %u",
+         w.p[0].rollbacks, w.p[1].rollbacks);
+  CHECKF(w.p[0].tapped.size() == 119 && w.p[1].tapped.size() == 119,
+         "tapped sizes %zu / %zu (want 119)", w.p[0].tapped.size(), w.p[1].tapped.size());
+  bool eq = w.p[0].tapped.size() == w.p[1].tapped.size();
+  for (size_t i = 0; eq && i < w.p[0].tapped.size(); ++i) {
+    eq = w.p[0].tapped[i].first == w.p[1].tapped[i].first && w.p[0].tapped[i].second == w.p[1].tapped[i].second;
+  }
+  CHECKF(eq, "confirmed rec tap identical on both peers");
+  CHECKF(w.p[0].cur_state == w.p[1].cur_state, "final states match: %016llX vs %016llX",
+         (unsigned long long)w.p[0].cur_state, (unsigned long long)w.p[1].cur_state);
+}
+
+static void TestRollbackOnlyStall() {
+  Group("rollback M2: rollback-only stall at edge of prediction window");
+  RbSimWorld w;
+  w.one_way_us = 45'000;  // 90 ms RTT (> 5 frames) with pred_window=1 forces rollback-only stalls!
+  w.delay = 0;
+  w.pred_window = 1;
+  for (int s = 0; s < 2; ++s) {
+    w.p[s].target_frames = 50;
+    w.p[s].window_fn = [](int32_t f) -> uint8_t { return (f >= 5 && f < 40) ? 1 : 0; };
+    w.p[s].pad_fn = [](int slot, int32_t f) {
+      Pad pad{};
+      pad.buttons = uint16_t(((f + slot) & 1) ? 0x1000u : 0x2000u);
+      return pad;
+    };
+    w.p[s].before_frame = [](RbSimWorld::Peer& me, int32_t f) {
+      if (f == 49) me.live->Leave(49);
+    };
+  }
+  w.Setup();
+  w.Execute();
+  CHECKF(w.p[0].last.end == live::End::kLeft && w.p[1].last.end == live::End::kLeft,
+         "stall ends %s / %s", EndName(w.p[0].last.end), EndName(w.p[1].last.end));
+  CHECKF(w.p[0].rollback_only_stalls > 0 || w.p[1].rollback_only_stalls > 0,
+         "expected rollback-only stalls > 0, got %u / %u", w.p[0].rollback_only_stalls, w.p[1].rollback_only_stalls);
+  CHECKF(w.p[0].tapped.size() == 49 && w.p[1].tapped.size() == 49,
+         "stall tapped %zu / %zu", w.p[0].tapped.size(), w.p[1].tapped.size());
+  CHECKF(w.p[0].cur_state == w.p[1].cur_state, "stall final states match");
+}
+
+static void TestRollbackLeaveParity() {
+  Group("rollback M2: Leave confirmation drain yields identical 0..79 rows on both peers");
+  RbSimWorld w;
+  w.one_way_us = 35'000;  // 70 ms RTT
+  w.delay = 1;
+  w.pred_window = 8;
+  for (int s = 0; s < 2; ++s) {
+    w.p[s].target_frames = 90;
+    w.p[s].window_fn = [](int32_t f) -> uint8_t { return f >= 10 ? 8 : 0; };
+    w.p[s].pad_fn = [](int slot, int32_t f) {
+      Pad pad{};
+      pad.buttons = uint16_t(((f * 5 + slot) % 3 == 0) ? 0x8000u : 0x1000u);
+      return pad;
+    };
+    // Both leave right in the middle of active rollback (window 8) at frame 80; skew Peer 1 at frame 75
+    // so Peer 0 reaches frame 80 while 3 frames ahead of confirmation!
+    w.p[s].before_frame = [s, &w](RbSimWorld::Peer& me, int32_t f) {
+      if (s == 1 && f == 75) {
+        me.next_wake_us = w.now_us + 50'000;
+        SwitchToFiber(g_main_fiber);
+      }
+      if (f == 80) me.live->Leave(80);
+    };
+  }
+  w.Setup();
+  w.Execute();
+  CHECKF(w.p[0].last.end == live::End::kLeft && w.p[1].last.end == live::End::kLeft,
+         "leave parity ends %s / %s", EndName(w.p[0].last.end), EndName(w.p[1].last.end));
+  CHECKF(w.p[0].tapped.size() == 80 && w.p[1].tapped.size() == 80,
+         "leave parity tapped %zu / %zu (want 80/80)", w.p[0].tapped.size(), w.p[1].tapped.size());
+  bool eq = w.p[0].tapped.size() == w.p[1].tapped.size();
+  for (size_t i = 0; eq && i < w.p[0].tapped.size(); ++i) {
+    eq = w.p[0].tapped[i].first == w.p[1].tapped[i].first && w.p[0].tapped[i].second == w.p[1].tapped[i].second;
+  }
+  CHECKF(eq, "leave parity: confirmed inputs 0..79 identical on both peers");
+}
+
+static void TestRollbackDetectsRealDesync() {
+  Group("rollback M2: detects real desync on both peers");
+  RbSimWorld w;
+  w.one_way_us = 30'000;
+  w.delay = 1;
+  w.pred_window = 8;
+  for (int s = 0; s < 2; ++s) {
+    w.p[s].target_frames = 120;
+    w.p[s].window_fn = [](int32_t f) -> uint8_t { return f >= 10 ? 8 : 0; };
+    w.p[s].pad_fn = [](int slot, int32_t f) {
+      Pad pad{};
+      pad.buttons = uint16_t(((f + slot) % 2) ? 0x1000u : 0x2000u);
+      return pad;
+    };
+  }
+  w.p[0].desync_at_frame = 50;
+  w.Setup();
+  w.Execute();
+  CHECKF(w.p[0].last.end == live::End::kDesync && w.p[1].last.end == live::End::kDesync,
+         "desync ends %s / %s", EndName(w.p[0].last.end), EndName(w.p[1].last.end));
+}
+
+static void TestRollbackLateTailDesync() {
+  Group("rollback M2: detects late-tail desync within final W+1 frames before Leave (Important #1)");
+  RbSimWorld w;
+  w.one_way_us = 10'000;  // 20 ms RTT
+  w.delay = 1;
+  w.pred_window = 8;
+  for (int s = 0; s < 2; ++s) {
+    w.p[s].target_frames = 35;
+    w.p[s].window_fn = [](int32_t f) -> uint8_t { return (f >= 5 && f < 22) ? 8 : 0; };
+    w.p[s].pad_fn = [](int slot, int32_t f) {
+      Pad pad{};
+      pad.buttons = uint16_t(((f + slot) % 2) ? 0x1000u : 0x2000u);
+      return pad;
+    };
+    w.p[s].before_frame = [](RbSimWorld::Peer& me, int32_t f) {
+      if (f == 30) me.live->Leave(30);
+    };
+  }
+  // Frame 26 is only 4 frames before Leave(30) (< pred_window + 1 = 9).
+  w.p[0].desync_at_frame = 26;
+  w.Setup();
+  w.Execute();
+  CHECKF(w.p[0].last.end == live::End::kDesync || w.p[1].last.end == live::End::kDesync,
+         "late-tail desync must be detected before Leave(30), got %s / %s",
+         EndName(w.p[0].last.end), EndName(w.p[1].last.end));
+}
+
+static void TestRollbackSendEarlyIdempotentAndEndFrame() {
+  Group("rollback M2: SendLocalEarly idempotent after retry + effective_end_frame (Important #3/#4)");
+  // Use RbSimWorld with rollback-only stalls and call SendLocalEarly on every loop entry (including retries).
+  RbSimWorld w;
+  w.one_way_us = 45'000;
+  w.delay = 0;
+  w.pred_window = 1;
+  for (int s = 0; s < 2; ++s) {
+    w.p[s].target_frames = 30;
+    w.p[s].window_fn = [](int32_t f) -> uint8_t { return (f >= 4 && f < 24) ? 1 : 0; };
+    w.p[s].pad_fn = [](int slot, int32_t f) {
+      Pad pad{};
+      pad.buttons = uint16_t(((f + slot) & 1) ? 0x1000u : 0x2000u);
+      return pad;
+    };
+    w.p[s].before_frame = [s](RbSimWorld::Peer& me, int32_t f) {
+      const Pad p = me.pad_fn(s, f);
+      me.live->SendLocalEarly(f, p);
+      if (f == 25) me.live->Leave(25);
+    };
+  }
+  w.Setup();
+  CHECK(w.p[0].live->effective_end_frame() == INT32_MAX);
+  w.Execute();
+  CHECK(w.p[0].live->effective_end_frame() == 25);
+  CHECKF(w.p[0].last.end == live::End::kLeft && w.p[1].last.end == live::End::kLeft,
+         "retry+early ends %s / %s", EndName(w.p[0].last.end), EndName(w.p[1].last.end));
+  CHECKF(w.p[0].rollback_only_stalls > 0 || w.p[1].rollback_only_stalls > 0,
+         "expected rollback-only stalls > 0");
+  CHECKF(w.p[0].tapped.size() == 25 && w.p[1].tapped.size() == 25,
+         "retry+early tapped %zu / %zu", w.p[0].tapped.size(), w.p[1].tapped.size());
+  CHECKF(w.p[0].cur_state == w.p[1].cur_state, "retry+early final states match");
+}
+
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   for (int i = 1; i < argc; ++i)
@@ -1386,6 +1783,12 @@ int main(int argc, char** argv) {
   TestMagicZero();
   TestOvershoot();
   TestForgedInputs();
+  TestRollbackEndToEnd();
+  TestRollbackOnlyStall();
+  TestRollbackLeaveParity();
+  TestRollbackDetectsRealDesync();
+  TestRollbackLateTailDesync();
+  TestRollbackSendEarlyIdempotentAndEndFrame();
   g_done = true;
   watchdog.join();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);

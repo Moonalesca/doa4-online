@@ -50,6 +50,9 @@ struct Timing { uint64_t net_us = 0, wait_us = 0, pacer_us = 0; };  // this fram
 struct FrameResult {
   bool ok = false;      // input staged for the frame
   FrameInput input;
+  bool loaded = false;  // FrameRollback: GekkoNet emitted a kLoad before advances
+  int32_t load_frame = -1;
+  std::vector<exec::AdvanceStep> advances;  // FrameRollback: ordered Advances to execute
   End end = End::kNone;
   // The frame of the end: the Leave / PeerLeft frame for kLeft / kPeerLeft (the same number on both sides), else the
   // frame of the Frame call that returned it. A desync names GekkoNet's frame in `why`.
@@ -121,11 +124,17 @@ class Session {
   // does not end at once runs at least one Update (session events are taken once per Update). Once an end is returned,
   // every later call returns the same end without touching GekkoNet.
   FrameResult Frame(int32_t f, uint32_t checksum_entering, const Pad& local);
+  // Rollback-mode frame step (M2): toggles active prediction window (0 in menus/transitions, W in fights),
+  // supports kLoad + multi-frame Advance batches, drains confirmations on Leave/PeerLeft (up to 2 s cap),
+  // avoids double-adding local input on rollback-only stall retries, and skips pacer sleep on rollback frames.
+  FrameResult FrameRollback(int32_t f, uint32_t checksum_entering, const Pad& local, uint8_t active_window);
   // This side leaves at that frame (UI or the script's quit); any thread. Repeated calls keep the EARLIEST frame. The
   // call that reaches it (or the next call, if it is already past) returns kLeft with end_frame = that frame.
   void Leave(int32_t at_frame);
   // From the lobby channel (I/O thread). Frame and reason are stored as one atomic word, so they cannot tear.
   void PeerLeft(int32_t at_frame, wire::LeaveReason why);
+  // Earliest scheduled clean end frame (min of local Leave and non-desync PeerLeft), or INT32_MAX if none.
+  int32_t effective_end_frame() const;
   bool banner_waiting() const;          // a hold has lasted >= banner_ms (any thread)
   float frames_ahead() const;
   float ping_ms() const;                // the round trip to the peer, refreshed after every advanced frame (any thread)
@@ -166,6 +175,7 @@ class Session {
   uint64_t frame0_begin_us_ = 0;
   uint32_t holds_ = 0;
   int32_t early_sent_frame_ = -1;
+  int32_t last_local_added_frame_ = -1;
 };
 
 }  // namespace doa4::np::live

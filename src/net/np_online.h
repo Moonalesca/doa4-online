@@ -162,6 +162,11 @@ inline constexpr uint32_t kLeaveKeepMs = 10000;
 inline constexpr const char* kRetailRoomText =
     "Please exit the Online Lobby match if you'd like to Host or Join a Private match via Lobby Code";
 
+// M3: refusal text when a host starts a rollback session (rollback_window > 0) and the joiner runs a plain (!DOA4_ROLLBACK)
+// build. Sent in BootReply and shown as the event on both sides; no hand-off is written.
+inline constexpr const char* kRollbackUnsupportedText =
+    "The host enabled rollback netcode, which this build does not support.";
+
 struct Providers {
   std::function<uint64_t()> build;  // np::BuildIdValue() (0 = unreadable: Judge refuses it); a function, so the
                                     // host test can change it after connecting
@@ -179,6 +184,10 @@ struct Providers {
   // (handoff::WorkerOrderFromText); an empty member counts as lanes and logs nothing. Called on the I/O thread with the lobby
   // mutex held, so it may not call back into the lobby.
   std::function<std::string()> worker_order;
+  // M3: true on DOA4_ROLLBACK builds; false on plain builds (forces host rollback_window to 0 and refuses incoming > 0).
+  bool rollback_supported = false;
+  // M3: host's desired rollback window (0..handoff::kMaxRollbackWindow) read once at Start; empty = 0 (lockstep).
+  std::function<uint8_t()> rollback_window;
   std::function<std::vector<handoff::File>(std::string* error)> save_files;  // the host's save under kSavePrefix
   std::string suits;                            // this side's import checksum (suits::ImportChecksum), "" without an import
   std::filesystem::path handoff_path;           // <user data>/netplay/handoff.d4h

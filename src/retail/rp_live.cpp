@@ -19,6 +19,7 @@
 // so a restart or a cancel from another thread during the completion completes nothing twice; a request shorter than
 // the structure its answer reads is not copied, and the answer refuses it.
 #include "rp_live.h"
+#include "rollback/rb_announce.h"
 
 #include <algorithm>  // M1 B3: std::find over the board holds' lists
 #include <array>
@@ -649,6 +650,7 @@ std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
       rp::LogLine(fmt::format("stand-in qos_lookup: consoles={} -> {:#x} (internal error)", r->consoles, session::kFail));
       return session::kFail;
     }
+    DOA4_RB_ANNOUNCE(Host(block), bytes.size());
     std::memcpy(Host(block), bytes.data(), bytes.size());  // == size bytes
     rex::memory::store_and_swap<uint32_t>(Host(r->out), block);
     const uint32_t handed = block;
@@ -700,6 +702,7 @@ std::optional<uint32_t> XnAddrToInAddr(std::span<const uint32_t> args) {
     rp::LogLine(fmt::format("stand-in xnaddr_inaddr: xnaddr=@{} -> not answered ({})", Hex8(xn), why));
     return std::nullopt;
   }
+  DOA4_RB_ANNOUNCE(Host(out), in->size());
   std::memcpy(Host(out), in->data(), in->size());
   rp::LogLine(fmt::format("stand-in xnaddr_inaddr: xnaddr=copy {} -> in_addr {}.{}.{}.{} -> 0x0", net::CopyOf(a),
                           (*in)[0], (*in)[1], (*in)[2], (*in)[3]));
@@ -857,6 +860,7 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
                         uint32_t* written_count) mutable -> uint32_t {
                       if (delivered) return rex::kernel::X_ERROR_NO_MORE_FILES;
                       delivered = true;
+                      DOA4_RB_ANNOUNCE(buffer_data, item.size());
                       std::memcpy(buffer_data, item.data(), item.size());
                       if (written_count) *written_count = 1;
                       return rex::kernel::X_ERROR_SUCCESS;
@@ -896,6 +900,7 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
                 hold->no_world = false;
                 hold_ref = std::move(e);
               }
+              DOA4_RB_ANNOUNCE(Host(block), block_bytes.size());
               std::memcpy(Host(block), block_bytes.data(), block_bytes.size());  // == size bytes
               const uint32_t results = block;
               {  // R168: kept for this handle pointer; the create-before-last's block (m4) is freed below (an
@@ -1013,6 +1018,7 @@ std::optional<uint32_t> NetHook(std::string_view name, std::span<const uint32_t>
     if (s.answers.Skipped("xnaddr") || args.size() < 2) return std::nullopt;
     if (!Mapped(args[1], 36, rex::memory::PageAccess::kReadWrite)) return std::nullopt;  // the SDK's own path
     const auto bytes = XnAddrBytes(s.index);
+    DOA4_RB_ANNOUNCE(Host(args[1]), bytes.size());
     std::memcpy(Host(args[1]), bytes.data(), bytes.size());
     return kXnAddrStatus;
   }
@@ -1152,6 +1158,7 @@ uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
           if (remap_ta_tag_all) {
             doa4::ta_tag_all::RestoreGuestViewIds(reply.bytes, guest_view_ids);
           }
+          DOA4_RB_ANNOUNCE(Host(r.results_ptr), reply.bytes.size());
           std::memcpy(Host(r.results_ptr), reply.bytes.data(), reply.bytes.size());  // == results_size bytes
           cut = stats::DescribeCut(reply);  // Task 11 cols round: rows or column arrays left out for want of room
         }
@@ -1368,6 +1375,7 @@ uint32_t StoragePath(uint32_t buffer) {
           why = "path or length not writable";
         } else {
           if (!reply.path_bytes.empty()) {
+            DOA4_RB_ANNOUNCE(Host(r.server_path_ptr), reply.path_bytes.size());
             std::memcpy(Host(r.server_path_ptr), reply.path_bytes.data(), reply.path_bytes.size());
           }
           rex::memory::store_and_swap<uint32_t>(Host(r.server_path_length_ptr), *reply.length);
@@ -1443,7 +1451,10 @@ uint32_t StorageEnum(uint32_t buffer) {
     if (readable) {
       const storage::EnumReply reply = storage::Enumerate(task, marshalled);
       code = reply.code;
-      if (code == storage::kSuccess) std::memcpy(Host(task->results_ptr), reply.bytes.data(), reply.bytes.size());
+      if (code == storage::kSuccess) {
+        DOA4_RB_ANNOUNCE(Host(task->results_ptr), reply.bytes.size());
+        std::memcpy(Host(task->results_ptr), reply.bytes.data(), reply.bytes.size());
+      }
     }
   }
   rp::LogLine(fmt::format("stand-in storage_enum: path={} start={} max={} results={:#x} at=@{} -> {:#x}{}",
@@ -1509,6 +1520,7 @@ uint32_t StringVerify(uint32_t buffer) {
             why = records;
           } else if (const std::optional<std::vector<uint8_t>> reply =
                          verify::BuildReply(*strings, task.results_ptr, task.results_size)) {
+            DOA4_RB_ANNOUNCE(Host(task.results_ptr), reply->size());
             std::memcpy(Host(task.results_ptr), reply->data(), reply->size());  // == results_size bytes
             code = verify::kSuccess;
           } else {
@@ -1738,7 +1750,9 @@ uint32_t SessionCreateOnline(uint32_t buffer) {
           const std::array<uint8_t, 8> nonce = session::NonceBytes(call->nonce);
           const std::array<uint8_t, session::kInfoSize> info =
               session::InfoBytes(call->sid, int(rpo::live::Number()), session::HostForm::kPlayer);
+          DOA4_RB_ANNOUNCE(Host(c.nonce_ptr), nonce.size());
           std::memcpy(Host(c.nonce_ptr), nonce.data(), nonce.size());
+          DOA4_RB_ANNOUNCE(Host(c.info_ptr), info.size());
           std::memcpy(Host(c.info_ptr), info.data(), info.size());
           SessionsFinishHostCreate(c.object, ticket, call->sid, call->claim_orig_sid);
         }
@@ -1822,7 +1836,9 @@ uint32_t SessionCreate(uint32_t buffer) {
                                                         : r.existed ? std::string(" (removed)")
                                                                     : std::string(" (not there)"));
         }
+        DOA4_RB_ANNOUNCE(Host(c.nonce_ptr), a.nonce_bytes.size());
         std::memcpy(Host(c.nonce_ptr), a.nonce_bytes.data(), a.nonce_bytes.size());
+        DOA4_RB_ANNOUNCE(Host(c.info_ptr), a.info.size());
         std::memcpy(Host(c.info_ptr), a.info.data(), a.info.size());
         {
           std::lock_guard<std::mutex> lock(s.mu);
@@ -1900,7 +1916,9 @@ uint32_t SessionSearchOnline(uint32_t buffer) {
         reply = session::BuildSearch(r, sessions, int(rpo::live::Number()), session::HostForm::kPlayer);
         code = reply.code;
         if (code == session::kSuccess) {
+          DOA4_RB_ANNOUNCE(Host(r.results_ptr), r.results_size);
           std::memset(Host(r.results_ptr), 0, r.results_size);
+          DOA4_RB_ANNOUNCE(Host(r.results_ptr), reply.bytes.size());
           std::memcpy(Host(r.results_ptr), reply.bytes.data(), reply.bytes.size());  // <= results_size bytes
         } else {
           why = "refused by the reply's checks";
@@ -1965,7 +1983,9 @@ uint32_t SessionSearch(uint32_t buffer) {
         reply = session::BuildSearch(r, sessions, s.index);
         code = reply.code;
         if (code == session::kSuccess) {
+          DOA4_RB_ANNOUNCE(Host(r.results_ptr), r.results_size);
           std::memset(Host(r.results_ptr), 0, r.results_size);
+          DOA4_RB_ANNOUNCE(Host(r.results_ptr), reply.bytes.size());
           std::memcpy(Host(r.results_ptr), reply.bytes.data(), reply.bytes.size());  // <= results_size bytes
         } else {
           why = "refused by the reply's checks";
@@ -2290,6 +2310,7 @@ std::optional<uint32_t> LaterHook(uint32_t app, uint32_t message, uint32_t overl
     auto* space = doa4::sdk::GuestSpace();
     const uint32_t copy = space ? space->SystemHeapAlloc(*n) : 0;
     if (copy != 0) {
+      DOA4_RB_ANNOUNCE(Host(copy), *n);
       std::memcpy(Host(copy), Host(buffer), *n);
       r.copy = copy;
     }
@@ -2836,7 +2857,11 @@ void BoardStep() {
           case Path::kServe: {
             uint32_t consumed = 0;
             e->write_items(0, scratch.data(), &consumed);
-            if (bytes) std::memcpy(Host(results), bytes->data(), size);  // kServe: the page's results
+            if (bytes) {
+              DOA4_RB_ANNOUNCE(Host(results), size);
+              std::memcpy(Host(results), bytes->data(), size);  // kServe: the page's results
+            }
+            DOA4_RB_ANNOUNCE(Host(buffer), size);
             std::memcpy(Host(buffer), Host(results), size);              // one item, as XamEnumerate copies it
             CompleteOverlapped(ov, 0, 0, 1);
             break;
@@ -3336,10 +3361,15 @@ REX_HOOK_RAW(sub_82306DF0) {
   __imp__sub_82306DF0(ctx, base);
   const uint32_t dst = ctx.r3.u32;
   if (dst != 0) {
+    DOA4_RB_ANNOUNCE(base + dst + 33, 1);
     base[dst + 33] = 0;  // Match mode: Winner Stays
+    DOA4_RB_ANNOUNCE(base + dst + 34, 1);
     base[dst + 34] = 0;  // Match type: Single Match
+    DOA4_RB_ANNOUNCE(base + dst + 35, 1);
     base[dst + 35] = 3;  // Time limit: 60s
+    DOA4_RB_ANNOUNCE(base + dst + 36, 1);
     base[dst + 36] = 2;  // Match point: 3 rounds (Best of 5)
+    DOA4_RB_ANNOUNCE(base + dst + 37, 1);
     base[dst + 37] = 4;  // Life gauge: Largest
   }
 }

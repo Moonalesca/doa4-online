@@ -33,6 +33,10 @@ rem Every configure also passes -DDOA4_DOA2U_TEST_NP=OFF -DDOA4_DOA2U_EYE_COUNTE
 rem (DOA2U fix 4, and fix 5's portrait option: no preset sets them
 rem and nothing marks the exe, so a cached ON would reach every later build of the folder). A test build with one of
 rem them: cmake -D<option>=ON <build folder> after the configure.
+rem Rollback exe (rollback savestate core, plan R-1): DOA4_ROLLBACK_TARGET=1 configures the second target
+rem dead_or_alive_4_rb (-DDOA4_ROLLBACK_TARGET=ON; any other value or none passes OFF explicitly, since the CMake
+rem cache would keep ON from an earlier configure of the same folder), and "build <tag>" then also copies
+rem rollback\dead_or_alive_4.exe and its DLLs to np_bin\<tag>_rb\. Refused on configure-rpo-release/build-rpo-release.
 set "NP_PRESET=win-amd64-release"
 set "NP_FRESH="
 set "NP_RPO_OFF= -DDOA4_RPO_TEST_BUILD=OFF -DDOA4_RPO_RELEASE=OFF"
@@ -50,6 +54,9 @@ if "%NP_VERB%"=="configure-rpo-release" set "NP_VERB=configure"
 if "%NP_VERB%"=="build-rpo-release" set "NP_PRESET=win-amd64-rpo-release"
 if "%NP_VERB%"=="build-rpo-release" set "NP_VERB=build"
 if not "%NP_VERB%"=="configure" if not "%NP_VERB%"=="build" goto bad_verb
+set "RB_TARGET=OFF"
+if "%DOA4_ROLLBACK_TARGET%"=="1" set "RB_TARGET=ON"
+if "%NP_PRESET%"=="win-amd64-rpo-release" if "%RB_TARGET%"=="ON" goto rb_release_refused
 set "PGO_GEN_DIR="
 if not defined DOA4_PGO goto pgo_dir_done
 if /i not "%DOA4_PGO:~0,4%"=="gen:" goto pgo_dir_done
@@ -97,26 +104,48 @@ findstr /b /l /c:"pgo: use " out\pgo_check.txt >nul && set "PGO_USE_LINE=1"
 if defined PGO_USE_LINE if not defined PGO_C echo pgo: use line read but no flag set
 if defined PGO_USE_LINE if not defined PGO_C exit /b 1
 :pgo_ready
-cmake --preset %NP_PRESET%%NP_FRESH%%NP_RPO_OFF% -DDOA4_DOA2U_TEST_NP=OFF -DDOA4_DOA2U_EYE_COUNTERS=OFF -DDOA4_DOA2U_PORTRAIT_TEST=OFF "-DREXSDK_DIR=%DOA4_SDK%" "-DCMAKE_C_FLAGS=-march=x86-64-v2%PGO_C%" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2%PGO_C%" "-DCMAKE_EXE_LINKER_FLAGS=" "-DCMAKE_SHARED_LINKER_FLAGS=%PGO_SHLINK%" "-DDOA4_RELEASE_CHANNEL=alpha"
+cmake --preset %NP_PRESET%%NP_FRESH%%NP_RPO_OFF% -DDOA4_DOA2U_TEST_NP=OFF -DDOA4_DOA2U_EYE_COUNTERS=OFF -DDOA4_DOA2U_PORTRAIT_TEST=OFF "-DREXSDK_DIR=%DOA4_SDK%" "-DCMAKE_C_FLAGS=-march=x86-64-v2%PGO_C%" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2%PGO_C%" "-DCMAKE_EXE_LINKER_FLAGS=" "-DCMAKE_SHARED_LINKER_FLAGS=%PGO_SHLINK%" "-DDOA4_RELEASE_CHANNEL=alpha" "-DDOA4_ROLLBACK_TARGET=%RB_TARGET%"
 if errorlevel 1 exit /b 1
 exit /b 0
 :build
+rem T10b fix 1, F2 (review m1): "build" follows the folder's cache, not the environment, so the two must agree before
+rem anything is built or copied: DOA4_ROLLBACK_TARGET=1 needs DOA4_ROLLBACK_TARGET:BOOL=ON in the cache (else the
+rem rollback exe would be a stale one from an earlier configure), and without it the cache must not hold ON (a plain
+rem build would also build the second target). A mismatch is refused: run configure first. With no cache, a rollback
+rem build (DOA4_ROLLBACK_TARGET=1) is refused as a mismatch; a plain one is not (no cache reads as OFF, the switch unset).
+set "RB_CACHE=%CD%\out\build\%NP_PRESET%\CMakeCache.txt"
+set "RB_CACHED=OFF"
+findstr /b /l /c:"DOA4_ROLLBACK_TARGET:BOOL=ON" "%RB_CACHE%" >nul 2>&1 && set "RB_CACHED=ON"
+if not "%RB_CACHED%"=="%RB_TARGET%" goto rb_mismatch
 cmake --build --preset %NP_PRESET%
 if errorlevel 1 exit /b 1
 if "%2"=="" exit /b 0
 set "BIN=%CD%\out\build\%NP_PRESET%"
 if exist "%BIN%\np_bin\%2" goto exists
+if "%RB_TARGET%"=="ON" if exist "%BIN%\np_bin\%2_rb" goto exists_rb
 mkdir "%BIN%\np_bin\%2"
 for %%F in (dead_or_alive_4.exe SDL3.dll TracyClient.dll rexapp.dll rexapu-sdl3.dll rexapu.dll rexbase.dll rexfilesystem.dll rexgpu-xenos-d3d12.dll rexgpu-xenos-null.dll rexgpu-xenos-vulkan.dll rexgpu.dll rexhid-sdl3.dll rexhid-xinput.dll rexhid.dll rexkernel.dll rexppc.dll rexui-sdl3.dll rexui.dll rexxam.dll rexxbdm.dll) do call :copy_snap "%%F" "%BIN%" "%BIN%\np_bin\%2" || exit /b 1
 echo snapshot %BIN%\np_bin\%2
+if not "%RB_TARGET%"=="ON" exit /b 0
+mkdir "%BIN%\np_bin\%2_rb"
+for %%F in (dead_or_alive_4.exe SDL3.dll TracyClient.dll rexapp.dll rexapu-sdl3.dll rexapu.dll rexbase.dll rexfilesystem.dll rexgpu-xenos-d3d12.dll rexgpu-xenos-null.dll rexgpu-xenos-vulkan.dll rexgpu.dll rexhid-sdl3.dll rexhid-xinput.dll rexhid.dll rexkernel.dll rexppc.dll rexui-sdl3.dll rexui.dll rexxam.dll rexxbdm.dll) do call :copy_snap "%%F" "%BIN%\rollback" "%BIN%\np_bin\%2_rb" || exit /b 1
+echo snapshot %BIN%\np_bin\%2_rb
 exit /b 0
 :copy_snap
 copy /y "%~2\%~1" "%~3\" >nul
 exit /b %errorlevel%
-exit /b 0
 :exists
 echo snapshot %2 exists
 exit /b 1
 :bad_verb
 echo np_build: refused: unknown verb "%~1" (configure, build [snapshot-tag], configure-rpo-test, build-rpo-test [snapshot-tag], configure-rpo-release, build-rpo-release [snapshot-tag])
 exit /b 2
+:exists_rb
+echo snapshot %2_rb exists
+exit /b 1
+:rb_mismatch
+echo build: refused: DOA4_ROLLBACK_TARGET asks for the rollback target %RB_TARGET%, the folder's cache %RB_CACHE% holds %RB_CACHED%: run configure first
+exit /b 1
+:rb_release_refused
+echo np_build: refused: DOA4_ROLLBACK_TARGET=1 is not allowed with %~1 (a release build never carries the rollback target)
+exit /b 1

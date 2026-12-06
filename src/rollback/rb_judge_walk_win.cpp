@@ -1,0 +1,187 @@
+// The judge's host-tested exe parts (rb_judge_walk_win.h; plan T16; T16e brief Z31, Z33, Z34, Z35's helper; ledger
+// R296, R297). Rollback target only (dead_or_alive_4_rb) and tests/host/rb_judge_walk_host_test.cpp.
+//
+// GuardedCopy and the exe's exception chain (Z34 as BLK-1 words it; read at sdk-rbk 1fb3953c, wt-rbk e21dd7c). An
+// access violation in the save view reaches, in order: the game's DoaFpVeh (doa4_debug_hooks.cpp, the first VEH:
+// EXCEPTION_CONTINUE_SEARCH for every code but the FP and integer ones); the SDK's VEH (exception_handler_win.cpp
+// ExceptionHandlerCallback), which calls its installed handlers in order and returns EXCEPTION_CONTINUE_SEARCH when
+// none returns true: the game's DoaAvHandler (static init, both exes: false for a fault inside [membase, membase +
+// 0x200000000), else one "[doa4][AV]" error block per (pc, fault) site, then false) and MMIOHandler::ExceptionCallback
+// (false for a fault outside [virtual_membase, physical_membase + 0x1FFFFFFF]). The save view is its own mapping of
+// the whole 0x11FFFFFFF-byte file, placed where the OS chooses (savestate_view.cpp PlaceSaveView), so it cannot lie
+// inside the guest views, which fill that span (memory_map_table.h). So SEH sees the fault and the walk goes on; a
+// faulting site may log one [doa4][AV] block (accepted, R297: the point already fails as outside_fault, and T17
+// compares the [doa4][AV] sites with outside_fault=).
+
+#include "rollback/rb_judge_walk_win.h"
+
+#include <algorithm>
+#include <cstring>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+namespace doa4::rb::judge {
+
+namespace {
+
+constexpr uintptr_t kPageBytes = 0x1000u;
+constexpr size_t kValueCut = 32;
+
+std::string Cut(const char* v) {
+  std::string s(v);
+  if (s.size() > kValueCut) s.resize(kValueCut);
+  return s;
+}
+
+bool Readable(const MEMORY_BASIC_INFORMATION& info) {
+  return info.State == MEM_COMMIT && info.Protect != 0 && (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
+}
+
+constexpr DWORD kWriteBits = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+
+// The copy GuardedCopy's __try calls: a callee, so a fault in it is seen by the caller's handler under clang-cl (it
+// catches a fault only in a call, not in the __try body's own instructions). A byte loop (the compiler may make it a
+// memcpy call: still a callee).
+__declspec(noinline) void CopyBytes(uint8_t* dst, const uint8_t* src, size_t n) {
+  for (size_t i = 0; i < n; ++i) dst[i] = src[i];
+}
+
+int CopyFilter(DWORD code) {
+  return code == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
+}
+
+}  // namespace
+
+JudgeSwitches ParseJudgeSwitches(const char* judge, const char* control, const char* noload) {
+  JudgeSwitches s;
+  if (judge == nullptr || std::strcmp(judge, "0") == 0) return s;
+  if (std::strcmp(judge, "1") != 0) {
+    s.off_line = "[rb] judge off (DOA4_RB_JUDGE=" + Cut(judge) + ")";
+    return s;
+  }
+  s.on = true;
+  if (control != nullptr && control[0] != 0) {
+    if (control[1] == 0 && control[0] >= 'a' && control[0] <= 'f') {
+      s.config.control = control[0];
+    } else {
+      s.refused = "control " + Cut(control);
+      return s;
+    }
+  }
+  if (noload != nullptr) {
+    if (std::strcmp(noload, "1") == 0) {
+      s.config.noload = true;
+    } else if (std::strcmp(noload, "0") != 0) {
+      s.refused = "noload " + Cut(noload);
+    }
+  }
+  return s;
+}
+
+bool PageCommitted(const uint8_t* p) {
+  if (p == nullptr) return false;
+  MEMORY_BASIC_INFORMATION info{};
+  if (VirtualQuery(p, &info, sizeof info) == 0) return false;
+  return Readable(info);
+}
+
+size_t CommittedKeys(uint8_t* (*page_ptr)(uint32_t), const uint32_t* keys, size_t n, uint8_t* out) {
+  // The contract and its window: rb_judge_walk_win.h. [lo, hi) empty (lo == hi) until the first successful query.
+  uintptr_t lo = 0, hi = 0;
+  uint8_t verdict = 0;
+  size_t queries = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const uint8_t* const p = page_ptr(keys[i]);
+    if (p == nullptr) {
+      out[i] = 0;  // PageCommitted(nullptr); the cache kept
+      continue;
+    }
+    const uintptr_t at = reinterpret_cast<uintptr_t>(p);
+    if (at >= lo && at < hi) {
+      out[i] = verdict;
+      continue;
+    }
+    MEMORY_BASIC_INFORMATION info{};
+    ++queries;
+    if (VirtualQuery(p, &info, sizeof info) == 0) {
+      out[i] = 0;
+      lo = hi = 0;
+      continue;
+    }
+    verdict = Readable(info) ? 1 : 0;
+    lo = reinterpret_cast<uintptr_t>(info.BaseAddress);
+    hi = lo + info.RegionSize;
+    out[i] = verdict;
+  }
+  return queries;
+}
+
+uint32_t CommitRunOver(uint8_t* (*page_ptr)(uint32_t), uint32_t key, uint32_t end, bool* committed) {
+  *committed = false;
+  uint8_t* const p0 = page_ptr(key);
+  if (p0 == nullptr) return 1;
+  MEMORY_BASIC_INFORMATION info{};
+  if (VirtualQuery(p0, &info, sizeof info) == 0) return 1;
+  *committed = Readable(info);
+  const uintptr_t region_end = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
+  uint32_t r = 1;
+  while (key + r < end) {
+    const uint8_t* const p = page_ptr(key + r);
+    if (p != p0 + (uintptr_t(r) * kPageBytes)) break;           // not linear: another mapping or heap
+    if (reinterpret_cast<uintptr_t>(p) >= region_end) break;    // past VirtualQuery's region
+    ++r;
+  }
+  return r;
+}
+
+bool GuardedCopy(uint8_t* dst, const uint8_t* src, size_t n) {
+  __try {
+    CopyBytes(dst, src, n);
+  } __except (CopyFilter(GetExceptionCode())) {
+    return false;
+  }
+  return true;
+}
+
+uint32_t ReadOnlyPages(const uint8_t* p, size_t pages) {
+  const uintptr_t end = reinterpret_cast<uintptr_t>(p) + pages * kPageBytes;
+  uintptr_t at = reinterpret_cast<uintptr_t>(p);
+  uint32_t n = 0;
+  while (at < end) {
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(reinterpret_cast<const void*>(at), &info, sizeof info) == 0) break;
+    uintptr_t next = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
+    if (next <= at) break;  // never: a region holds the address queried
+    if (next > end) next = end;
+    if (Readable(info) && (info.Protect & kWriteBits) == 0) n += uint32_t((next - at) / kPageBytes);
+    at = next;
+  }
+  return n;
+}
+
+uint32_t GuestViewRuns(uint32_t address, uint32_t length, uint32_t e0_off, ViewRun out[3]) {
+  constexpr uint64_t kA0 = 0xA0000000u, kC0 = 0xC0000000u, kE0 = 0xE0000000u;
+  for (int v = 0; v < 3; ++v) out[v] = ViewRun{0, 0};
+  if (address < kA0 || address >= kC0 || length == 0) return 0;
+  const uint64_t first = uint64_t(address) & ~uint64_t(kPageBytes - 1);
+  const uint64_t last = std::min<uint64_t>(uint64_t(address) + length, kC0);  // 64-bit: no wrap
+  if (first >= last) return 0;  // a second guard: unreachable while the guards above stand (first <= address < last)
+  const uint32_t pages = uint32_t((last - first + kPageBytes - 1) / kPageBytes);
+  const uint64_t pa = first - kA0;
+  out[0] = ViewRun{kA0 + pa, pages};
+  out[1] = ViewRun{kC0 + pa, pages};
+  if (pa >= kPageBytes) {
+    out[2] = ViewRun{kE0 + pa - kPageBytes + e0_off, pages};
+  } else if (pages > 1) {
+    out[2] = ViewRun{kE0 + e0_off, pages - 1};  // pa = 0 has no E0 page; E0 starts at pa = 0x1000
+  }
+  return pages;
+}
+
+}  // namespace doa4::rb::judge

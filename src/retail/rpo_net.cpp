@@ -1,6 +1,10 @@
 // The game's datagrams and addresses under DOA4_RP=online (rpo_net.h). Pure: the host test builds this file with
 // rpo_addr.cpp and rp_rules.cpp (for the proof's offline XNADDR).
 #include "rpo_net.h"
+#if defined(DOA4_ROLLBACK)
+#include <rex/types.h>
+#endif
+#include "rollback/rb_announce.h"
 
 #include <algorithm>
 #include <cstring>
@@ -60,15 +64,22 @@ std::optional<uint32_t> RecvFrom(std::span<const uint32_t> a, const GuestMemory&
     return 0xFFFFFFFFu;  // -1; WSAGetLastError then answers kWouldBlock
   }
   const uint32_t n = uint32_t(std::min<size_t>(d.size(), cap));
-  if (n != 0) std::memcpy(m.base + buf, d.data(), n);
-  if (from != 0) {
-    uint8_t* s = m.base + from;
-    Put16(s, kAfInet);
-    Put16(s + 2, kGamePort);
-    Put32(s + 4, GameAddressOf(sender));
-    std::memset(s + 8, 0, 8);
+  if (n != 0) {
+    DOA4_RB_ANNOUNCE(m.base + buf, n);
+    std::memcpy(m.base + buf, d.data(), n);
   }
-  if (fromlen != 0) Put32(m.base + fromlen, kSockaddrSize);
+  if (from != 0) {
+    uint8_t sock[kSockaddrSize]{};
+    Put16(sock, kAfInet);
+    Put16(sock + 2, kGamePort);
+    Put32(sock + 4, GameAddressOf(sender));
+    DOA4_RB_ANNOUNCE(m.base + from, kSockaddrSize);
+    std::memcpy(m.base + from, sock, kSockaddrSize);
+  }
+  if (fromlen != 0) {
+    DOA4_RB_ANNOUNCE(m.base + fromlen, 4);
+    Put32(m.base + fromlen, kSockaddrSize);
+  }
   t.would_block = false;
   return n;
 }
@@ -97,6 +108,7 @@ std::optional<uint32_t> Answer(std::string_view name, std::span<const uint32_t> 
     if (a.size() < 2 || !In(m, a[1], 36)) return std::nullopt;
     const uint32_t self = port.Self();
     const std::array<uint8_t, 36> x = self != 0 ? XnAddrOf(self) : rp::XnAddrBytes(1);
+    DOA4_RB_ANNOUNCE(m.base + a[1], x.size());
     std::memcpy(m.base + a[1], x.data(), x.size());
     return rp::kXnAddrStatus;
   }
@@ -107,6 +119,7 @@ std::optional<uint32_t> Answer(std::string_view name, std::span<const uint32_t> 
     const std::optional<uint32_t> n = NumberOfXnAddr(std::span<const uint8_t, 36>(x));
     if (!n || !Known(port, *n)) return kSdkFailure;
     if (!In(m, a[3], 4)) return std::nullopt;
+    DOA4_RB_ANNOUNCE(m.base + a[3], 4);
     Put32(m.base + a[3], GameAddressOf(*n));
     return 0u;
   }
@@ -116,6 +129,7 @@ std::optional<uint32_t> Answer(std::string_view name, std::span<const uint32_t> 
     if (!n || !Known(port, *n)) return kSdkFailure;
     if (!In(m, a[2], 36)) return std::nullopt;
     const std::array<uint8_t, 36> x = XnAddrOf(*n);
+    DOA4_RB_ANNOUNCE(m.base + a[2], x.size());
     std::memcpy(m.base + a[2], x.data(), x.size());
     return 0u;
   }

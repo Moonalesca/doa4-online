@@ -16,12 +16,12 @@
 namespace doa4::np::handoff {
 namespace {
 
-constexpr uint16_t kVersion = 4;  // 4: the worker order byte (lockstep port B3)
+constexpr uint16_t kVersion = 5;  // 5: the rollback window byte (M3; 0 = lockstep, 1..8 = rollback frames)
 constexpr char kMagic[4] = {'D', '4', 'H', 'O'};
 // Everything but the release text, the guest settings text and the files: magic 4, version 2, build 8, release
 // length 2, role 1, delay 1, local port 2, peer ip 4, peer port 2, token 4, seed 8, suit state 1, suit holders 1, worker
-// order 1, guest length 4, file count 4.
-constexpr size_t kFixedBytes = 49;
+// order 1, rollback window 1, guest length 4, file count 4.
+constexpr size_t kFixedBytes = 50;
 constexpr uint8_t kMinDelay = 1;
 constexpr uint8_t kMaxDelay = 8;
 
@@ -239,6 +239,8 @@ bool SuitHoldersOk(uint8_t state, uint8_t holders) {
 }
 // The worker order: 0 lanes, 1 serial (lockstep port B3).
 bool WorkerOrderOk(uint8_t v) { return v <= 1; }
+// The rollback window: 0 lockstep, 1..kMaxRollbackWindow rollback frames (M3).
+bool RollbackWindowOk(uint8_t v) { return v <= kMaxRollbackWindow; }
 
 size_t PackedSize(const Handoff& h) {
   size_t n = kFixedBytes + h.release.size() + h.guest_settings.size();
@@ -327,7 +329,8 @@ std::string ParseSettings(std::string_view text, std::vector<std::optional<std::
 // True if Pack may write `h`: every limit and range Unpack enforces.
 bool Packable(const Handoff& h) {
   if (!RoleOk(uint8_t(h.role)) || !DelayOk(h.delay) || !SuitStateOk(uint8_t(h.suit_state)) ||
-      !SuitHoldersOk(uint8_t(h.suit_state), h.suit_holders) || !WorkerOrderOk(h.worker_order) || h.session_token == 0) {
+      !SuitHoldersOk(uint8_t(h.suit_state), h.suit_holders) || !WorkerOrderOk(h.worker_order) ||
+      !RollbackWindowOk(h.rollback_window) || h.session_token == 0) {
     return false;
   }
   if (h.local_port == 0 || h.peer.port == 0 || !PeerAddressOk(h.peer.ip)) return false;
@@ -390,6 +393,7 @@ std::vector<uint8_t> Pack(const Handoff& h) {
   w.U8(uint8_t(h.suit_state));
   w.U8(h.suit_holders);
   w.U8(h.worker_order);
+  w.U8(h.rollback_window);
   w.U32(uint32_t(h.guest_settings.size()));
   w.Text(h.guest_settings);
   w.U32(uint32_t(h.files.size()));
@@ -450,6 +454,8 @@ std::string Unpack(std::span<const uint8_t> bytes, Handoff* out) {
   if (!SuitHoldersOk(suit_state, h.suit_holders)) return "swimsuit holders that do not match the swimsuit state";
   if (!r.U8(&h.worker_order)) return kCut;
   if (!WorkerOrderOk(h.worker_order)) return "an unknown worker order";
+  if (!r.U8(&h.rollback_window)) return kCut;
+  if (!RollbackWindowOk(h.rollback_window)) return "a bad rollback window";
 
   uint32_t guest_len = 0;
   if (!r.U32(&guest_len)) return kCut;

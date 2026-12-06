@@ -66,6 +66,13 @@
 #if !defined(_WIN32)
 #include "net/np_posix.h"  // GetCurrentProcessId
 #endif
+#if defined(DOA4_ROLLBACK)
+#include "rollback/rb_main.h"   // the rollback exe's start (T10, R-6): rollback target only
+#include "rollback/rb_start.h"
+#include "rollback/rb_driver.h"  // T15: rb::Close, the close sequence (K3)
+#include "rollback/rb_changed.h"  // T15g fix 1 F4: SyncCostumeCounts marks the window changed
+#endif
+#include "rollback/rb_announce.h"  // DOA4_RB_ANNOUNCE (T10h): empty in the plain target
 
 #include "doa4_sdk.h"
 #include "doa4_button_prompts.h"
@@ -1066,6 +1073,14 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (auto base = TitleApp::OnTitleLaunch(title); !base) {
       return base;
     }
+#if defined(DOA4_ROLLBACK)
+    // Rollback exe (plan R-6): the store map and the save view go on here, after TitleState::Load initialized guest
+    // memory and before TitleState::Launch starts the APU/XMA/GPU/main threads. A refusal ends the process with exit
+    // code 70 and no dialog.
+    if (!doa4::rb::EnableAtKernelInit(&title)) {
+      doa4::rb::RefuseAndExit();
+    }
+#endif
 
     // ---- Phase 1 (OnPostLoadXexImage): XEX is mapped, before any guest code runs ----
     REXLOG_INFO("[doa4][LIFE] OnPostLoadXexImage: XEX mapped into guest memory");
@@ -1160,6 +1175,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   void OnRun() override {
     TitleApp::OnRun();
+#if defined(DOA4_ROLLBACK)
+    // T15 (ledger R214 K3): stop the rollback driver cleanly before TitleApp::OnStop unloads the title.
+    doa4::rb::Close();
+#endif
     // Shut down netplay BEFORE TitleApp::OnStop() unloads the title: joins writer cleanly and closes session log.
     doa4::np::Shutdown();
   }
@@ -1171,6 +1190,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     doa4_arm_shutdown_watchdog();
     doa4::rp::FlushLog();
     doa4::rp::hash::FlushBetween();
+#if defined(DOA4_ROLLBACK)
+    doa4::rb::Close();
+#endif
     doa4::lagtrace::Stop();
     doa4_file_readers_log("exit");
     doa4::updater::Shutdown(1000);
@@ -1514,6 +1536,14 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                                      "starting offline", h.build, own));
       return;
     }
+#if !defined(DOA4_ROLLBACK)
+    if (h.rollback_window > 0) {
+      doa4::np::EarlyLog(fmt::format("[doa4][NET] WARN session: the hand-off requests rollback_window={} which this build "
+                                     "does not support: starting offline",
+                                     unsigned(h.rollback_window)));
+      return;
+    }
+#endif
     namespace restart = doa4::np::restart;
     const std::filesystem::path session = restart::SessionUserData(user_data_);
     std::string error;
@@ -1558,9 +1588,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         AbortIntoOfflineRelaunch("guest settings");
       } else {
         guest_touched_ = true;
-        doa4::np::EarlyLog(fmt::format("[doa4][NET] hand-off read: {}, delay {}, {} save files; the session starts",
+        doa4::np::EarlyLog(fmt::format("[doa4][NET] hand-off read: {}, delay {}, rollback {}, {} save files; the session starts",
                                        h.role == doa4::np::handoff::Role::kHost ? "host" : "joiner", int(h.delay),
-                                       h.files.size()));
+                                       unsigned(h.rollback_window), h.files.size()));
         session_ = std::move(h);
       }
     }
@@ -1932,6 +1962,13 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
           [](const std::string& name) { return rex::cvar::Query<std::string>(name); });
     };
     p.worker_order = [] { return rex::cvar::Query<std::string>("netplay_worker_order"); };
+#if defined(DOA4_ROLLBACK)
+    p.rollback_supported = true;
+    p.rollback_window = [] { return ResolveHostRollbackWindow(); };
+#else
+    p.rollback_supported = false;
+    p.rollback_window = [] { return uint8_t(0); };
+#endif
     const std::filesystem::path real = user_data_;
     p.save_files = [real](std::string* error) {
       std::vector<doa4::np::handoff::File> files = SaveFilesOf(real, error);
@@ -2272,6 +2309,44 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     });
   }
 
+#if defined(DOA4_ROLLBACK)
+  // M3: resolve host's rollback window (0..8) once when building the v5 hand-off.
+  // Env overrides (DOA4_RB_ONLINE=0 -> 0; DOA4_RB_ONLINE=1 -> DOA4_RB_WINDOW default 8) win over cvars so existing
+  // loopback harnesses work unchanged; otherwise follow Online tab cvars (netplay_rollback / netplay_rollback_window).
+  static uint8_t ResolveHostRollbackWindow() {
+    if (const char* env = std::getenv("DOA4_RB_ONLINE"); env && *env) {
+      if (std::strcmp(env, "0") == 0) return 0;
+      if (std::strcmp(env, "1") == 0) {
+        uint8_t w = doa4::np::handoff::kMaxRollbackWindow;
+        if (const char* raw = std::getenv("DOA4_RB_WINDOW"); raw && *raw) {
+          bool ok = true;
+          uint64_t val = 0;
+          for (const char* c = raw; *c; ++c) {
+            if (*c < '0' || *c > '9') {
+              ok = false;
+              break;
+            }
+            val = val * 10 + uint64_t(*c - '0');
+            if (val > doa4::np::handoff::kMaxRollbackWindow) break;
+          }
+          if (ok && val <= doa4::np::handoff::kMaxRollbackWindow) {
+            w = uint8_t(val);
+          } else {
+            REXLOG_WARN("[rb] invalid DOA4_RB_WINDOW=\"{}\" (expected 0..{}); clamped to {}", raw,
+                        unsigned(doa4::np::handoff::kMaxRollbackWindow), unsigned(w));
+          }
+        }
+        return w;
+      }
+      REXLOG_WARN("[rb] invalid DOA4_RB_ONLINE=\"{}\" (expected 0 or 1); using Online tab settings", env);
+    }
+    if (!rex::cvar::Query<bool>("netplay_rollback")) return 0;
+    const int32_t w = std::clamp(rex::cvar::Query<int32_t>("netplay_rollback_window"), 1,
+                                 int32_t(doa4::np::handoff::kMaxRollbackWindow));
+    return uint8_t(w);
+  }
+#endif
+
   // The Online tab (Task 14) or the first np_ctl.on: the lobby, created once.
   void EnsureLobby() {
     if (lobby_ || session_) return;
@@ -2316,12 +2391,16 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       in.lobby_open = true;
     }
     in.in_session = InOnlineSession();
+#if defined(DOA4_ROLLBACK)
+    in.rollback_supported = true;
+#endif
     if (in.in_session) {
       const doa4::np::NetTiming t = doa4::np::LastTiming();
       in.frame = t.frame;
       in.delay = t.delay;
       in.ping_ms = t.ping_ms;
       in.frames_ahead = t.frames_ahead;
+      in.rollback_window = session_ ? session_->rollback_window : 0;
     }
     in.release = DOA4_RELEASE_TAG;
     if (net_build_id_ == 0 && doa4::online_view::NeedsBuildId(tab_shown, lobby_ != nullptr, in.in_session)) {
@@ -2422,6 +2501,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       const doa4::np::NetTiming t = doa4::np::LastTiming();
       in.delay = t.delay;
       in.ping_ms = ov::SessionPing(t.ping_ms);
+      in.rollback_window = t.rollback_window;
+      in.rollback_depth = t.rb_recent_depth;
     } else if (const std::optional<rm::BoxMatch> box = rm::PublishedBox();
                box && doa4::rpo::live::CurrentSid() != 0) {
       in.room_match = true;
@@ -2623,6 +2704,13 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     const std::optional<uint32_t> loaded = doa4::unlocks::FindLoadedRecord(guest_);
     if (!loaded) return;
     if (int n = doa4::unlocks::ClampCostumeCounts(guest_, *loaded)) {
+#if defined(DOA4_ROLLBACK)
+      // T15g fix 1 F4 (review W-M1): a UI-thread guest write at a wall-clock moment, outside the cut's discipline (its
+      // announce cannot hold on an unparked thread): the window is marked changed, after the write, so no load crosses
+      // it. The clamp and the raise write only on a change (doa4_unlocks.cpp), so no compare here. A write racing an
+      // in-flight Load is not prevented (offline play or DOA4_EXTRAS_REQUEST only; loads only by DOA4_RB_LOAD_SMOKE).
+      doa4::rb::NoteWindowChanged();
+#endif
       REXLOG_INFO("[doa4][EXTRAS] {} costume count(s) above the maximum lowered", n);
     }
     if (!doa4::unlocks::FindProfile(guest_)) return;
@@ -2630,6 +2718,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       if (tweak.additions.empty() || !rex::cvar::Query<bool>(tweak.cvar)) continue;
       for (const doa4::tweaks::CostumeAddition& addition : tweak.additions) {
         if (doa4::unlocks::RaiseCostumes(guest_, *loaded, addition.character)) {
+#if defined(DOA4_ROLLBACK)
+          doa4::rb::NoteWindowChanged();  // T15g fix 1 F4: as the clamp's, after the write
+#endif
           REXLOG_INFO("[doa4][EXTRAS] {}: costumes raised to the maximum for charId {:#x}", tweak.cvar,
                       addition.character);
         }
@@ -2642,7 +2733,6 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       if (active_app_) active_app_->InvokeHotkey(bind_name);
     });
   }
-
   // Configures fonts, DOA4 hotkeys, photo service, UI/pad timers, and typing/guide listener (called from OnInit).
   void SetUpUiAndHotkeys() {
     if (!HasUIWindow()) return;
@@ -5059,12 +5149,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       return *membase.TranslateVirtual<uint8_t*>(address);
     };
     guest_.write = [membase](uint32_t address, uint8_t value) {
+      DOA4_RB_ANNOUNCE(membase.TranslateVirtual<uint8_t*>(address), 1);
       *membase.TranslateVirtual<uint8_t*>(address) = value;
     };
     guest_.write_be32 = [membase](uint32_t address, uint32_t value) {
 #if defined(_WIN32)
+      DOA4_RB_ANNOUNCE(membase.TranslateVirtual<uint32_t*>(address), 4);
       *membase.TranslateVirtual<uint32_t*>(address) = _byteswap_ulong(value);
 #else
+      DOA4_RB_ANNOUNCE(membase.TranslateVirtual<uint32_t*>(address), 4);
       *membase.TranslateVirtual<uint32_t*>(address) = std::byteswap(value);
 #endif
     };
@@ -5235,6 +5328,11 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
           if (doa4::UnlockWithBackup(guest_, *profile, doa4::unlocks::Unlock::kEverything,
                                      SaveFolder(), BackupFolder(), doa4::BackupStamp(),
                                      &state, &error)) {
+#if defined(DOA4_ROLLBACK)
+            // T15g fix 2 G2: the extras test thread's guest write (ApplyUnlock), marked after it as the menu's unlock;
+            // a false return wrote nothing.
+            doa4::rb::NoteWindowChanged();
+#endif
             REXLOG_INFO("[doa4][EXTRAS] test unlock: {} backup: {}", state.last_change,
                         state.backup.empty() ? state.backup_note : doa4::Utf8(state.backup));
             REXLOG_INFO("[doa4][EXTRAS] after  {}", DumpProfile(*profile));

@@ -152,6 +152,13 @@ REXCVAR_DEFINE_STRING(netplay_worker_order, "lanes", "DOA4",
 REXCVAR_DEFINE_BOOL(netplay_match_box, true, "DOA4", "Online play: show ping and input delay during matches");
 REXCVAR_DEFINE_BOOL(netplay_upnp, true, "DOA4",
                     "Online play: open the port on the router (UPnP, then PCP / NAT-PMP) when hosting");
+// Rollback netcode (M3; rollback build only in Online tab). Host-only: resolved into np_handoff v5 rollback_window at Start;
+// not carried in guest_settings (np_handoff's census lists both as not carried).
+REXCVAR_DEFINE_BOOL(netplay_rollback, true, "DOA4",
+                    "Online play (host): use rollback netcode during fights (rollback build only)");
+REXCVAR_DEFINE_INT32(netplay_rollback_window, 8, "DOA4",
+                     "Online play (host): maximum rollback frames during fights (1-8)")
+    .range(1, 8);
 // DOA ONLINE room matches (match-wait plan Task 5; rpo_match_hooks.cpp reads them every frame and clamps them again).
 // Dev tuning, not for players: no menu entry. Host-only: not carried (np_handoff's census lists them as not carried).
 REXCVAR_DEFINE_INT32(rpo_match_wait_ms, 16, "DOA4",

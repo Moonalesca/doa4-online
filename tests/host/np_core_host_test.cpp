@@ -717,6 +717,23 @@ static void TestMtSeeds() {
   std::sort(want.begin(), want.end());
   CHECK(all.size() == size_t(kThreads * kEach));
   CHECK(all == want);
+
+  // SeedSeries::Snapshot / Restore (rollback M1): deterministic sorted snapshot restores exact sequence.
+  SeedSeries snap_s;
+  const uint32_t s1 = snap_s.Next(42, 0x833F7600);
+  const uint32_t s2 = snap_s.Next(42, 0x833F7800);
+  const auto snap = snap_s.Snapshot();
+  CHECK(snap.size() == 2 && snap[0].first == 0x833F7600 && snap[0].second == 1 &&
+        snap[1].first == 0x833F7800 && snap[1].second == 1);
+  const uint32_t a1 = snap_s.Next(42, 0x833F7600);
+  const uint32_t a2 = snap_s.Next(42, 0x833F7A00);
+  const uint32_t a3 = snap_s.Next(42, 0x833F7800);
+  snap_s.Restore(snap);
+  CHECK(snap_s.Next(42, 0x833F7600) == a1);
+  CHECK(snap_s.Next(42, 0x833F7A00) == a2);
+  CHECK(snap_s.Next(42, 0x833F7800) == a3);
+  (void)s1;
+  (void)s2;
 }
 
 // Task 11c. The fix set the t11 builds logged and wrote into every recording's meta (np_runs/t11single_rec:

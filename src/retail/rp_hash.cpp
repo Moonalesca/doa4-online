@@ -1,6 +1,10 @@
 // The retail proof's fight hash (rp_hash.h). No SDK: tests/host/rp_hash_host_test.cpp builds this file with rp_switch.cpp
 // and rp_answers.cpp; the hash is xxHash's XXH3 (header only), the hash np_session.cpp HashRows uses.
 #include "rp_hash.h"
+#if defined(DOA4_ROLLBACK)
+#include <rex/types.h>
+#endif
+#include "rollback/rb_announce.h"
 
 #include <atomic>
 #include <cstring>
@@ -295,6 +299,7 @@ void Writer::OnFrame(Memory& memory, uint32_t session_frame) {
 
 void BaseMemory::Read(uint32_t address, uint8_t* out, uint32_t length) { std::memcpy(out, base_ + address, length); }
 void BaseMemory::Write(uint32_t address, const uint8_t* bytes, uint32_t length) {
+  DOA4_RB_ANNOUNCE(base_ + address, length);
   std::memcpy(base_ + address, bytes, length);
 }
 

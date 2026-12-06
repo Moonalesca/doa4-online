@@ -1,0 +1,948 @@
+# The site table of our hooks' guest writes (rollback savestate core, Stage 3, T10h; plan ruling R-7).
+# Checked by tests/tools/test_rb_announce_sites.py against this tree.
+# Population: every line of every file under src/ matched by P below (POSIX ERE / Python re, case-sensitive);
+# comment lines included. P is the brief's P (t10h-brief.md H4) plus the forms its second key found (a helper that
+# receives a host pointer to guest memory and writes through it: PadToGuest, WriteToRecord, ResyncSceneGenerator,
+# vsm::Pass), and GuestPtr (rollback levelling, ledger R216: rex::memory::GuestPtr(base, a) gives a host pointer to
+# guest memory; the teleport light's byte writer stores through it), with its templated form GuestPtr<T*>(...) too
+# (T15 fix 1 F5, ledger R220: the SDK's hook.h and function.h use it; no use in src at that fix).
+# Row: <path from repo root>|<site text>|<occurrence>|<class>|<note>
+#   site text: the line with leading and trailing whitespace stripped; occurrence: 1 for the first line of that
+#   file with exactly that stripped text, 2 for the second, and so on (never a line number).
+#   class: announced (a hand site: DOA4_RB_ANNOUNCE(host pointer, length) right before the write, on its line or
+#   the line before) | helper (an SDK route that announces itself; the note names it) | backing-user (a write
+#   through GuestBytes or a hook's own struct, announced at its backing) | read | host-buffer (not guest memory) |
+#   store-check (REX_STORE_* reaching the patched init.h) | control (a write made by the savestate's own control
+#   path, never announced: PokeAt, design 6.12; and a load's write-back of the loaded frame's own bytes through the
+#   save view, after Load(F) and with the other threads parked, as LoadFrame's fiber records: T15 fix 1 F5, R220) |
+#   before-enable | not-a-write (a declaration, a comment, a pointer passed on: the note says where its writes
+#   are rowed) | in-range (a derived-pointer write: note "covered by: <site text of the announced row whose
+#   announce covers it>"). A DOA4_RB_ANNOUNCE line of its own is a not-a-write row, note "announce of the next line".
+# Derived-pointer writes (T10h fix 1, ledger R113): a pointer declared on a P line (<type>* n = ..., auto* n = ...,
+#   auto n = ...; not const) is followed through its scope; a line there that writes through it (n[...] =, *n =,
+#   n->field =, memcpy/memset/memmove(n ...)) and is not itself a P hit gets a row too (the test's check (9)).
+#   By eye, not checked (fix 3, ledger R116): an in-range write has no guest call (no park point) between its
+#   covering announce and itself.
+# build-patched: src/doa4_doa2u_copies.cpp
+# build-patched: src/retail/rp_gap.cpp
+# P: \bbase \+ |\bbase\[|TranslateVirtual|virtual_membase|membase\(\)|\bmemcpy\(|\bmemset\(|memmove|std::copy|std::fill|store_and_swap|REX_(MM_)?STORE_(U8|U16|U32|U64)\(|REX_STACK_STORE_(U8|U16|U32|U64)\(|REX_RAW_ADDR\(|GuestBytes\{|\.write = |write_be32 = |PokeAt|DOA4_RB_ANNOUNCE\(|PadToGuest\(|WriteToRecord\(|ResyncSceneGenerator\(|vsm::Pass\(|GuestPtr(<[^;()]*>)?\(|WriteFixedSnapshot\(|WriteRoomRow\(|WriteSharedRoomRow\(|WriteRoomSnapshot\(|\bPut16\(|\bPut32\(|WriteVertices\(
+
+
+src/doa4_afs_overlay.cpp|if (n) std::memcpy(dst, bytes_.data() + offset, n);|1|helper|MemorySource::Read fills a ReadSync buffer: the SDK announces the whole buffer before ReadSync (sdk-rbk src/system/xfile.cpp:159-164, T8)
+src/doa4_afs_overlay.cpp|std::memcpy(out, s->bytes->data() + within, take);|1|helper|Overlay::Read fills a ReadSync buffer: the SDK announces the whole buffer before ReadSync (sdk-rbk src/system/xfile.cpp:159-164, T8)
+src/doa4_afs_overlay.cpp|std::memset(out, 0, take);|1|helper|Overlay::Read zero-fills a ReadSync buffer: the SDK announces the whole buffer before ReadSync (sdk-rbk src/system/xfile.cpp:159-164, T8)
+src/doa4_alpha_colours_hooks.cpp|return doa4::GuestBytes{[base](uint32_t address) { return base[address]; },|1|read|GuestBytes read lambda; the write lambda is the next row
+src/doa4_alpha_colours_hooks.cpp|[base](uint32_t address, uint8_t value) { DOA4_RB_ANNOUNCE(base + address, 1); base[address] = value; }};|1|announced|GuestBytes backing write lambda (Guest(base), the alpha_colours writes): 1 byte
+src/doa4_alpha_select_hooks.cpp|uint8_t operator()(uint32_t address) const { return base[address]; }|1|read|GuestMem read functor
+src/doa4_alpha_select_hooks.cpp|uint32_t Get32(const uint8_t* base, uint32_t a) { return rex::memory::load_and_swap<uint32_t>(base + a); }|1|read|Get32
+src/doa4_alpha_select_hooks.cpp|DOA4_RB_ANNOUNCE(base + a, 4);|1|not-a-write|announce of the next line
+src/doa4_alpha_select_hooks.cpp|base[a] = uint8_t(v >> 24), base[a + 1] = uint8_t(v >> 16), base[a + 2] = uint8_t(v >> 8), base[a + 3] = uint8_t(v);|1|announced|Put32: 4 bytes; the backing of PutFloats, GuestFrame, SetScissor and RunPass's Put32 calls
+src/doa4_alpha_select_hooks.cpp|std::memcpy(&out[i], &u, 4);|1|host-buffer|GetFloats: a u32 local into the caller's float array
+src/doa4_alpha_select_hooks.cpp|std::memcpy(&u, &in[i], 4);|1|host-buffer|PutFloats: the caller's float into a u32 local (the guest write is Put32)
+src/doa4_alpha_select_hooks.cpp|const uint8_t* p = base + address;|1|read|Committed: a VirtualQuery walk, no write
+src/doa4_alpha_select_hooks.cpp|ctx.r5.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection);|1|read|SetProjection's argument words
+src/doa4_alpha_select_hooks.cpp|ctx.r6.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 8);|1|read|SetProjection's argument words
+src/doa4_alpha_select_hooks.cpp|ctx.r7.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 16);|1|read|SetProjection's argument words
+src/doa4_alpha_select_hooks.cpp|ctx.r8.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 24);|1|read|SetProjection's argument words
+src/doa4_alpha_select_hooks.cpp|ctx.r9.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 32);|1|read|SetProjection's argument words
+src/doa4_alpha_select_hooks.cpp|ctx.r10.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 40);|1|read|SetProjection's argument words
+src/doa4_alpha_select_hooks.cpp|DOA4_RB_ANNOUNCE(base + frame.sp + 80, 16);|1|not-a-write|announce of the next line
+src/doa4_alpha_select_hooks.cpp|std::memcpy(base + frame.sp + 80, base + as::kProjection + 48, 16);|1|announced|SetProjection: the last 16 bytes of the matrix into the guest stack frame (+80)
+src/doa4_alpha_select_hooks.cpp|std::memcpy(f.viewport, base + as::kViewport, sizeof(f.viewport));|1|read|ReadFields: guest into the host Fields
+src/doa4_alpha_select_hooks.cpp|std::memcpy(f.projection, base + as::kProjection, 64);|1|read|ReadFields: guest into the host Fields
+src/doa4_alpha_select_hooks.cpp|std::memcpy(f.view_projection, base + as::kViewProjection, 64);|1|read|ReadFields: guest into the host Fields
+src/doa4_alpha_select_hooks.cpp|std::memcpy(f.store_projection, base + as::kMatrixStore + 64, 64);|1|read|ReadFields: guest into the host Fields
+src/doa4_alpha_select_hooks.cpp|std::memcpy(f.scissor_rect, base + device + as::kDeviceScissorRect, 16);|1|read|ReadFields: guest into the host Fields
+src/doa4_alpha_select_hooks.cpp|std::memcpy(f.window, base + device + as::kDeviceWindow, 8);|1|read|ReadFields: guest into the host Fields
+src/doa4_alpha_select_hooks.cpp|std::memcpy(viewport, base + as::kViewport, sizeof(viewport));|1|read|RunPass: guest into host locals
+src/doa4_alpha_select_hooks.cpp|std::memcpy(projection, base + as::kProjection, 64);|1|read|RunPass: guest into host locals
+src/doa4_alpha_select_hooks.cpp|std::memcpy(view_projection, base + as::kViewProjection, 64);|1|read|RunPass: guest into host locals
+src/doa4_alpha_select_hooks.cpp|const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; },|1|read|GuestBytes read lambda; the write lambda is the next row
+src/doa4_alpha_select_hooks.cpp|[base](uint32_t address, uint8_t value) { DOA4_RB_ANNOUNCE(base + address, 1); base[address] = value; }};|1|announced|GuestBytes backing write lambda (RunPass's colour row): 1 byte
+src/doa4_alpha_select_hooks.cpp|DOA4_RB_ANNOUNCE(base + as::kViewport, sizeof(viewport));|1|not-a-write|announce of the next line
+src/doa4_alpha_select_hooks.cpp|std::memcpy(base + as::kViewport, viewport, sizeof(viewport));|1|announced|RunPass puts the viewport back: sizeof(viewport) bytes
+src/doa4_alpha_select_hooks.cpp|DOA4_RB_ANNOUNCE(base + as::kProjection, 64);|1|not-a-write|announce of the next line
+src/doa4_alpha_select_hooks.cpp|std::memcpy(base + as::kProjection, projection, 64);|1|announced|RunPass puts the projection back: 64 bytes
+src/doa4_alpha_select_hooks.cpp|DOA4_RB_ANNOUNCE(base + as::kViewProjection, 64);|1|not-a-write|announce of the next line
+src/doa4_alpha_select_hooks.cpp|std::memcpy(base + as::kViewProjection, view_projection, 64);|1|announced|RunPass puts the view projection back: 64 bytes
+src/doa4_alpha_select_hooks.cpp|uint8_t operator()(uint32_t address) const { return base[address]; }|2|read|GuestRW read functor
+src/doa4_alpha_select_hooks.cpp|void Put8(uint32_t address, uint8_t value) const { DOA4_RB_ANNOUNCE(base + address, 1); base[address] = value; }|1|announced|GuestRW::Put8: 1 byte; the backing of doa4_alpha_select.h's Put32 (WriteAura, the aura release incl. :313)
+src/doa4_alpha_select_hooks.cpp|const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; },|2|read|GuestBytes read lambda; the write lambda is the next row
+src/doa4_alpha_select_hooks.cpp|[base](uint32_t address, uint8_t value) { DOA4_RB_ANNOUNCE(base + address, 1); base[address] = value; }};|2|announced|GuestBytes backing write lambda (FillAlpha152RandomCell): 1 byte
+src/doa4_app_hooks.cpp|return rex::memory::load_and_swap<uint32_t>(base + guest_addr);|1|read|LoadU32
+src/doa4_app_hooks.cpp|const uint32_t bits = rex::memory::load_and_swap<uint32_t>(base + address);|1|read|LoadFloat
+src/doa4_app_hooks.cpp|std::memcpy(&value, &bits, sizeof value);|1|host-buffer|LoadFloat: bits into a float local
+src/doa4_app_hooks.cpp|std::memcpy(&bits, &value, sizeof bits);|1|host-buffer|StoreFloat: a float into a u32 local
+src/doa4_app_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + address, bits);|1|helper|StoreFloat: store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/doa4_app_hooks.cpp|const uint32_t sprite = rex::memory::load_and_swap<uint32_t>(base + draw + 4);|1|read|title word draw
+src/doa4_app_hooks.cpp|const bool visible = (rex::memory::load<uint8_t>(base + draw + 23) & 0x08) != 0;|1|read|title word draw
+src/doa4_app_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + draw + 4, word.id);|1|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/doa4_app_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + draw + 4, doa4::title_word::kLogoSprite);|1|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/doa4_app_hooks.cpp|DOA4_RB_ANNOUNCE(base + addr, kBypassBufBytes);|1|not-a-write|announce of the next line
+src/doa4_app_hooks.cpp|std::memset(base + addr, 0, kBypassBufBytes);|1|announced|GuestHeapAllocZero (FIX 2): the new buffer zeroed, kBypassBufBytes
+src/doa4_app_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + self + 44, buf);|1|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/doa4_app_hooks.cpp|uint8_t b0 = base[buf];|1|read|the JPEG marker check
+src/doa4_app_hooks.cpp|uint8_t b1 = base[buf + 1];|1|read|the JPEG marker check
+src/doa4_app_hooks.cpp|REX_STORE_U32(ea, ctx.r1.u32);|1|store-check|LoaderLoopWithIdleWaits: REX_STORE reaches the patched init.h's store check (plan B2; T10 B-a showed the miss call)
+src/doa4_app_hooks.cpp|REX_STORE_U8(ctx.r31.u32 + 0, ctx.r25.u8);|1|store-check|LoaderLoopWithIdleWaits: REX_STORE reaches the patched init.h's store check (plan B2)
+src/doa4_app_hooks.cpp|REX_STORE_U32(ctx.r1.u32 + 80, ctx.r9.u32);|1|store-check|LoaderLoopWithIdleWaits: REX_STORE reaches the patched init.h's store check (plan B2)
+src/doa4_app_hooks.cpp|REX_STORE_U8(ctx.r31.u32 + 0, ctx.r26.u8);|1|store-check|LoaderLoopWithIdleWaits: REX_STORE reaches the patched init.h's store check (plan B2)
+src/doa4_app_hooks.cpp|REX_STORE_U32(ctx.r30.u32 + 0, ctx.r11.u32);|1|store-check|LoaderLoopWithIdleWaits: REX_STORE reaches the patched init.h's store check (plan B2)
+src/doa4_app_hooks.cpp|REX_STORE_U32(ctx.r30.u32 + 0, ctx.r11.u32);|2|store-check|LoaderLoopWithIdleWaits: REX_STORE reaches the patched init.h's store check (plan B2)
+src/doa4_app_hooks.cpp|const uint8_t* cs = base + kLoaderCriticalSection;|1|read|the loader's critical section, only read
+src/doa4_app_hooks.cpp|std::memcpy(&lock_count, cs + 0x10, 4);|1|read|guest lock count into a host local
+src/doa4_costumes.h|// The select screen's per-player copy of the save's counts: u8[25] per player (row = base + 25 * player), indexed by|1|not-a-write|comment
+src/doa4_debug_hooks.cpp|p = mem->TranslateVirtual<float*>(kMixBufGuestAddr);|1|read|the mix buffer pointer, only hashed (const float*)
+src/doa4_debug_hooks.cpp|//     memcpy(buf + 8, src, dword_count*4)|1|not-a-write|comment
+src/doa4_debug_hooks.cpp|uint32_t buf44 = self ? rex::memory::load_and_swap<uint32_t>(base + self + 44) : 0;|1|read|SSM44 log
+src/doa4_debug_hooks.cpp|// The guest mapping is [virtual_membase, virtual_membase + 0x200000000).|1|not-a-write|comment
+src/doa4_guest.h|// The app backs it with the runtime's guest memory (TranslateVirtual); a host|1|not-a-write|comment
+src/doa4_guest.h|std::function<void(uint32_t address, uint32_t value)> write_be32 = {};|1|not-a-write|the write_be32 member's declaration; its backing rows are in src/dead_or_alive_4_app.h
+src/doa4_idle_waits.cpp|const uint32_t idx = rex::memory::load_and_swap<uint32_t>(base + kLoaderIndex);|1|read|QueuedAtIndex
+src/doa4_idle_waits.cpp|return idx < 16 && base[kLoaderRing + 12 * idx] == 1;|1|read|QueuedAtIndex
+src/doa4_language_hooks.cpp|return GuestBytes{[base](uint32_t a) { return base[a]; }, [base](uint32_t a, uint8_t v) { DOA4_RB_ANNOUNCE(base + a, 1); base[a] = v; }};|1|announced|the line holds GuestBytes's read lambda and its backing write lambda: 1 byte
+src/doa4_move_guard_hooks.cpp|uint8_t operator()(uint32_t address) const { return base[address]; }|1|read|GuestMem read functor
+src/doa4_photo.cpp|std::copy(src, src + size_t(rect.width) * 4, &out.rgbx[size_t(y) * rect.width * 4]);|1|host-buffer|frame pixels into the image's rgbx vector
+src/doa4_photo.cpp|std::fill(acc.begin(), acc.end(), 0.0);|1|host-buffer|the accumulator vector
+src/doa4_photo_hook.cpp|rex::memory::load_and_swap<uint32_t>(base + doa4::photo::kSnapshotStateAddress);|1|read|snapshot state word
+src/doa4_photo_posix.cpp|std::memcpy(image->rgbx.data() + size_t(y) * rgbx->w * 4, static_cast<const uint8_t*>(rgbx->pixels) + y * rgbx->pitch,|1|host-buffer|an SDL surface into the image
+src/doa4_start_rules_hooks.cpp|return (uint32_t(base[a]) << 24) | (uint32_t(base[a + 1]) << 16) | (uint32_t(base[a + 2]) << 8) | uint32_t(base[a + 3]);|1|read|Be32
+src/doa4_start_rules_hooks.cpp|uint16_t Be16(const uint8_t* base, uint32_t a) { return uint16_t((uint32_t(base[a]) << 8) | uint32_t(base[a + 1])); }|1|read|Be16
+src/doa4_start_rules_hooks.cpp|DOA4_RB_ANNOUNCE(base + p, sr::kRecordMemoryBytes);|1|not-a-write|announce of the next line
+src/doa4_start_rules_hooks.cpp|if (p != 0 && sr::WriteToRecord(std::span<uint8_t>(base + p, sr::kRecordMemoryBytes))) {|1|announced|WriteToRecord writes option bytes inside the record span: kRecordMemoryBytes
+src/doa4_start_rules_hooks.cpp|doa4::np::LogLine(sr::MatchRulesLine(base[sr::kTagFlag] != 0, Be16(base, sr::kLifeValue), base[sr::kRoundsToWin],|1|read|match rules line
+src/doa4_start_rules_hooks.cpp|base[sr::kTimeSeconds]));|1|read|match rules line
+src/doa4_suitconv_catx.cpp|const int64_t r = base + off;|1|host-buffer|an integer offset into the converter's host file
+src/doa4_suitconv_catx.cpp|const int64_t target = d.U32(base + static_cast<int64_t>(d.U32(r + 0x4C)));|1|host-buffer|an integer offset into the converter's host file
+src/doa4_suitconv_cloth.cpp|const int64_t cnt = u(base + 48 * i + 0x10), off = u(base + 48 * i + 0x14);|1|host-buffer|offsets read from the converter's host blob
+src/doa4_suitconv_cloth.cpp|for (int64_t i = 0; i < n; ++i) PutF3(blob, base + 48 * i, nodes_new[static_cast<size_t>(i)]);|1|host-buffer|PutF3 into the converter's host blob
+src/doa4_suitconv_job.cpp|prog.bytes_done = base + b;|1|host-buffer|a progress byte count (an integer)
+src/doa4_suitconv_job.cpp|if (check_total > 0) Raise(kCheckWeight * double(base + b) / double(check_total));|1|host-buffer|a progress byte count (an integer)
+src/doa4_suitconv_num.cpp|if (std::fabs(x - t) >= 0.5) t += std::copysign(1.0, x);  // x - t is exact below 2^52|1|not-a-write|std::copysign (matched by std::copy)
+src/doa4_suitconv_num.cpp|if (std::isinf(x) && !std::isnan(y)) mod = std::copysign(std::numeric_limits<double>::quiet_NaN(), x);|1|not-a-write|std::copysign (matched by std::copy)
+src/doa4_suitconv_num.cpp|mod = std::copysign(0.0, y);|1|not-a-write|std::copysign (matched by std::copy)
+src/doa4_suitconv_num.cpp|floordiv = std::copysign(0.0, x / y);|1|not-a-write|std::copysign (matched by std::copy)
+src/doa4_suitconv_slimgrid.cpp|std::memcpy(&u, &d, sizeof u);|1|host-buffer|a bit cast between locals
+src/doa4_suitconv_tpr.cpp|std::memcpy(out.data(), w.bytes().data(), 16);|1|host-buffer|the converter's output vector
+src/doa4_suitconv_tpr.cpp|std::memcpy(out.data() + 16 + 16 * i, w.bytes().data(), 16);|1|host-buffer|the converter's output vector
+src/doa4_suitconv_tpr.cpp|if (!res[i].blob.empty()) std::memcpy(out.data() + 12 + offs[i], res[i].blob.data(), res[i].blob.size());|1|host-buffer|the converter's output vector
+src/doa4_suitconv_tpr.cpp|std::copy(m.begin(), m.end(), h.magic.begin());|1|host-buffer|a host array
+src/doa4_suitconv_tpr.cpp|std::copy(hv.begin(), hv.end(), d.head.begin());|1|host-buffer|a host array
+src/doa4_suitconv_tpr.cpp|const int64_t at = base + 0x40 * static_cast<int64_t>(k);|1|host-buffer|an integer offset into the converter's host file
+src/doa4_suitconv_tpr.cpp|const int64_t at = base + 0x40 * static_cast<int64_t>(k) + 8;|1|host-buffer|an integer offset into the converter's host file
+src/doa4_suitconv_tpr.cpp|std::copy(wv.begin(), wv.end(), oi.words.begin());|1|host-buffer|a host array
+src/doa4_suits_hooks.cpp|uint32_t Be32(uint8_t* base, uint32_t a) { return rex::memory::load_and_swap<uint32_t>(base + a); }|1|read|Be32
+src/doa4_suits_hooks.cpp|const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; },|1|read|GuestBytes read lambda; the write lambda is the next row
+src/doa4_suits_hooks.cpp|[base](uint32_t address, uint8_t value) { DOA4_RB_ANNOUNCE(base + address, 1); base[address] = value; }};|1|announced|GuestBytes backing write lambda (RaiseRow, costumes::RaiseCountRow): 1 byte
+src/doa4_suits_hooks.cpp|if (g_suit_counts[c] == 0 || base[row + c] == 0) continue;|1|read|count rows check
+src/doa4_suits_hooks.cpp|const uint8_t of = base[doa4::costumes::kMaxTable + c];|1|read|count rows check
+src/doa4_suits_hooks.cpp|if (base[row + c] < of && reports.fetch_add(1, std::memory_order_relaxed) < 8) {|1|read|count rows check
+src/doa4_suits_hooks.cpp|p, c, base[row + c], of);|1|read|count rows check
+src/doa4_suits_hooks.cpp|const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; }, {}};|1|read|GuestBytes with no writer
+src/doa4_suits_hooks.cpp|const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; }, {}};|2|read|GuestBytes with no writer
+src/doa4_suits_hooks.cpp|const uint32_t row = base[ctx.r29.u32 + 8];|1|read|the select row
+src/doa4_suits_hooks.cpp|table_max = base[doa4::costumes::kMaxTable + character];|1|read|the max table
+src/doa4_suits_hooks.cpp|const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; },|2|read|GuestBytes read lambda; the write lambda is the next row
+src/doa4_suits_hooks.cpp|[base](uint32_t address, uint8_t value) { DOA4_RB_ANNOUNCE(base + address, 1); base[address] = value; }};|2|announced|GuestBytes backing write lambda (labels::RewriteDrawStruct): 1 byte
+src/doa4_suits_hooks.cpp|const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; }, {}};|3|read|GuestBytes with no writer
+src/doa4_suits_hooks.cpp|const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; },|3|read|GuestBytes read lambda; the write lambda is the next row
+src/doa4_suits_hooks.cpp|[base](uint32_t address, uint8_t value) { DOA4_RB_ANNOUNCE(base + address, 1); base[address] = value; }};|3|announced|GuestBytes backing write lambda (costumes::BeginLoaderTick and its end): 1 byte
+src/doa4_suits_hooks.cpp|uint32_t ReadU32(uint32_t a) const { return rex::memory::load_and_swap<uint32_t>(base + a); }|1|read|GuestMem::ReadU32
+src/doa4_suits_hooks.cpp|void WriteU32(uint32_t a, uint32_t v) { rex::memory::store_and_swap<uint32_t>(base + a, v); }|1|helper|GuestMem::WriteU32 (the backing of doa4_suits_bust.h's writes): store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/doa4_suits_hooks.cpp|if (base[e] == 0xFF) continue;|1|read|scene entry test
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + e, 1);|1|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|base[e] = uint8_t(f.character);|1|announced|scene force test switch: 1 byte
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + e + 1, 1);|1|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|base[e + 1] = uint8_t(model);|1|announced|scene force test switch: 1 byte
+src/doa4_teleport_light_hooks.cpp|// host memory on Windows (rex::memory::detail::PhysicalHostOffset), so base[address] would be wrong there. write_be32 is|1|not-a-write|comment (Guest's note on the vE view; the backing's rows follow)
+src/doa4_teleport_light_hooks.cpp|return doa4::GuestBytes{|1|not-a-write|the GuestBytes backing Guest(base) opens; its read, write and write_be32 lambdas are the next rows
+src/doa4_teleport_light_hooks.cpp|[base](uint32_t a) { return *rex::memory::GuestPtr(base, a); },|1|read|the backing's read lambda (GuestPtr, rollback levelling R216)
+src/doa4_teleport_light_hooks.cpp|[base](uint32_t a, uint8_t v) { DOA4_RB_ANNOUNCE(rex::memory::GuestPtr(base, a), 1); *rex::memory::GuestPtr(base, a) = v; },|1|announced|the backing's write lambda (GuestBytes::Write: doa4_teleport_light.h's set and descriptor bytes, in fights): 1 byte (R216)
+src/doa4_teleport_light_hooks.cpp|[base](uint32_t a, uint32_t v) { rex::memory::store_and_swap<uint32_t>(rex::memory::GuestPtr(base, a), v); }};|1|helper|the backing's write_be32 lambda: store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/doa4_update_notice.cpp|p.write = tag != remembered;|1|not-a-write|a bool field named write of a host struct
+src/doa4_update_notice.cpp|p.write = !remembered.empty();|1|not-a-write|a bool field named write of a host struct
+src/doa4_xdvdfs.cpp|std::memcpy(&v, p, 2);|1|host-buffer|image bytes into a local
+src/doa4_xdvdfs.cpp|std::memcpy(&v, p, 4);|1|host-buffer|image bytes into a local
+src/doa4_xdvdfs.cpp|const uint64_t at = base + 32 * uint64_t(kSector);|1|host-buffer|an integer sector offset
+src/net/np_core.cpp|void PadToGuest(const Pad& pad, uint8_t out[12]) {|1|not-a-write|PadToGuest's definition: it writes its out pointer; guest callers announce (src/net/np_session.cpp rows of its two guest calls)
+src/net/np_core.cpp|PadToGuest(input.pad[u], reinterpret_cast<uint8_t*>(s.data()) + 4 + 12 * u);|1|host-buffer|PadToGuest into the recording string
+src/net/np_core.cpp|std::memset(out->data() + m.offset, 0, n);|1|host-buffer|MaskedCopy: masks zeroed in the host copy vector
+src/net/np_core.cpp|if (region.gate_address && base[region.gate_address] != region.gate_value) {|1|read|RegionCopy gate byte
+src/net/np_core.cpp|MaskedCopy(region, base + region.address, out);|1|read|MaskedCopy copies guest bytes into a host vector
+src/net/np_core.cpp|std::memcpy(name, r.name, std::min(std::strlen(r.name), sizeof(name) - 1));|1|host-buffer|a name buffer
+src/net/np_core.cpp|std::memcpy(&sig, kStashSignature, 4);|1|host-buffer|a signature local
+src/net/np_core.cpp|std::memcpy(&w, bytes + 4 * i, 4);|1|host-buffer|a word local
+src/net/np_core.cpp|std::memset(bytes + at, 0, 4);|1|host-buffer|ZeroStashWords: its only caller passes the host sweep copy (SweepBlockCopy)
+src/net/np_core.cpp|std::memset(out->data() + m.offset, 0, std::min(m.length, region.length - m.offset));|1|host-buffer|SweepBlockCopy: masks zeroed in the host copy vector
+src/net/np_core.cpp|std::memcpy(name, n.data(), std::min(n.size(), sizeof(name) - 1));|1|host-buffer|a name buffer
+src/net/np_core.h|void PadToGuest(const Pad& pad, uint8_t out[12]);|1|not-a-write|PadToGuest's declaration
+src/net/np_det.cpp|handle = rex::memory::load_and_swap<uint32_t>(base + kReaderThreadHandle);|1|read|reader thread handle
+src/net/np_det.cpp|rex::memory::store_and_swap<uint64_t>(base + ctx.r3.u32, doa4::np::AudioTimebase(cb));|1|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/net/np_det.cpp|rex::memory::store_and_swap<uint64_t>(base + ctx.r3.u32, doa4::np::VirtualTimebase(&t_clock, Frame()));|1|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/net/np_det.cpp|rex::memory::store_and_swap<uint64_t>(base + ctx.r3.u32, doa4::np::AudioFileTime(cb));|1|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/net/np_det.cpp|rex::memory::store_and_swap<uint64_t>(base + ctx.r3.u32, doa4::np::VirtualFileTime(&t_clock, Frame()));|1|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/net/np_det_lanes.cpp|return uint32_t(base[a]) << 24 | uint32_t(base[a + 1]) << 16 | uint32_t(base[a + 2]) << 8 | base[a + 3];|1|read|Be32
+src/net/np_det_lanes.cpp|uint8_t* p = base + a;|1|not-a-write|a section header pointer: read here and passed to the SDK's XObject::GetNativeObject, whose header writes are the SDK's own sites (T8)
+src/net/np_det_lanes.cpp|const bool fight = base[kFightState] == kFightRound;|1|read|fight state
+src/net/np_det_lanes.cpp|g_frame_fight = base[kFightState] == kFightRound;|1|read|fight state
+src/net/np_det_lanes.cpp|DOA4_RB_ANNOUNCE(base + manager + vsm::kOffLists, 2 * vsm::kSlots * 4);|1|not-a-write|announce of the next line
+src/net/np_det_lanes.cpp|const vsm::PassResult r = vsm::Pass(base + manager + vsm::kOffLists, count0, count1, !g_test.vsm_hash, &hash);|1|announced|vsm::Pass writes the two lists (2 x kSlots words) when its write flag is set; announced either way
+src/net/np_det_middleware.cpp|const uint8_t s = base[kLoaderRing + 12 * i];|1|read|loader ring
+src/net/np_det_middleware.cpp|const uint8_t* p = base + lo;|1|read|a const pointer for a check
+src/net/np_det_middleware.cpp|const uint8_t* p = base + kMovieNames + 40 * index;|1|read|movie name
+src/net/np_det_middleware.cpp|const uint32_t n = rex::memory::load_and_swap<uint32_t>(base + kExtraVblanksWord);|1|read|extra vblanks word
+src/net/np_det_middleware.cpp|if (On(kAudio) && IsMainThread()) g_limiter_n = rex::memory::load_and_swap<uint32_t>(base + kExtraVblanksWord);|1|read|extra vblanks word
+src/net/np_det_middleware.cpp|const uint32_t word = rex::memory::load_and_swap<uint32_t>(base + kExtraVblanksWord);|1|read|extra vblanks word
+src/net/np_det_middleware.cpp|rex::memory::load_and_swap<uint32_t>(base + obj + 0) == 0 |||1|read|object test
+src/net/np_det_middleware.cpp|rex::memory::load_and_swap<uint32_t>(base + obj + 4) != 0) {|1|read|object test
+src/net/np_det_middleware.cpp|uint32_t id = rex::memory::load_and_swap<uint32_t>(base + obj + 60) + 1;|1|read|object id
+src/net/np_det_middleware.cpp|rex::memory::store_and_swap<uint32_t>(base + obj + 60, id);|1|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/net/np_det_online.cpp|const uint32_t before = rex::memory::load_and_swap<uint32_t>(base + field);|1|read|socket field
+src/net/np_det_online.cpp|rex::memory::store_and_swap<uint32_t>(base + field, kNoSocket);|1|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/net/np_det_online.cpp|const uint32_t before = rex::memory::load_and_swap<uint32_t>(base + field);|2|read|socket field
+src/net/np_det_online.cpp|rex::memory::store_and_swap<uint32_t>(base + field, kNoSocket);|2|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/net/np_det_online.cpp|const uint32_t handle = rex::memory::load_and_swap<uint32_t>(base + field);|1|read|socket field
+src/net/np_det_online.cpp|rex::memory::store_and_swap<uint32_t>(base + field, kNoSocket);|3|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/net/np_det_online.cpp|result, handle, closed, rex::memory::load_and_swap<uint32_t>(base + field));|1|read|socket field
+src/net/np_det_workers.cpp|return uint32_t(base[a]) << 24 | uint32_t(base[a + 1]) << 16 | uint32_t(base[a + 2]) << 8 | base[a + 3];|1|read|Be32
+src/net/np_digest.h|inline bool ResyncSceneGenerator(const uint8_t* main_mt, uint32_t frame, uint8_t* scene) {|1|not-a-write|ResyncSceneGenerator's definition: it writes its scene pointer (DeriveSceneGenerator, kMtBytes); the guest caller announces (src/net/np_session.cpp row of its call)
+src/net/np_exec.cpp|PadToGuest(pad, out);|1|host-buffer|EncodePlayerInput: GekkoNet's input bytes (src/net/np_gekko.cpp:183)
+src/net/np_exec.cpp|std::memset(out + 12, 0, kPlayerInputBytes - 12);|1|host-buffer|EncodePlayerInput: GekkoNet's input bytes
+src/net/np_gekko.cpp|std::memcpy(r->data, buf.data(), buf.size());|1|host-buffer|a GekkoNet buffer
+src/net/np_handoff.cpp|const char a = Upper(base[0]), b = Upper(base[1]), c = Upper(base[2]);|1|not-a-write|base is a file name string
+src/net/np_handoff.cpp|const char a = Upper(base[0]), b = Upper(base[1]), c = Upper(base[2]);|2|not-a-write|base is a file name string
+src/net/np_handoff.cpp|return (com || lpt) && base[3] >= '0' && base[3] <= '9';|1|not-a-write|base is a file name string
+src/net/np_handoff.cpp|std::copy(view.begin(), view.end(), h.peer.ip.begin());|1|host-buffer|a host array
+src/net/np_online.cpp|std::memcpy(e.ip.data(), &reinterpret_cast<sockaddr_in*>(u->Address.lpSockaddr)->sin_addr, 4);|1|host-buffer|an adapter address into a host entry
+src/net/np_online.cpp|std::memcpy(e.ip.data(), &reinterpret_cast<const sockaddr_in*>(a->ifa_addr)->sin_addr, 4);|1|host-buffer|an adapter address into a host entry
+src/net/np_rules.cpp|std::copy(transaction.begin(), transaction.end(), r.begin() + 8);|1|host-buffer|a host array
+src/net/np_session.cpp|void PokeAt(uint8_t* base, uint32_t f) {|1|control|PokeAt (DOA4_NP_POKE test switch): the control site of design 6.12, never announced
+src/net/np_session.cpp|uint8_t* q = base + p.addr;|1|control|PokeAt's pointer
+src/net/np_session.cpp|q[0] = uint8_t(v >> 24), q[1] = uint8_t(v >> 16), q[2] = uint8_t(v >> 8), q[3] = uint8_t(v);|1|control|PokeAt's add write through q (a derived-pointer write, check (9)): the control site, never announced
+src/net/np_session.cpp|std::memcpy(q, p.bytes.data(), p.bytes.size());|1|control|PokeAt's write
+src/net/np_session.cpp|const uint8_t* p = memory->TranslateVirtual<const uint8_t*>(uint32_t(a));|1|read|the heap dump copies guest pages into the job
+src/net/np_session.cpp|const uint8_t* before = lo > kDataLo ? base + lo - 4 : nullptr;|1|read|sweep
+src/net/np_session.cpp|if (r.masks.empty() && !HasStashWords(base + lo, kBlock, before)) {|1|read|sweep
+src/net/np_session.cpp|const uint32_t stash = SweepBlockCopy(r, base + lo, before, &s.scratch);|1|read|sweep
+src/net/np_session.cpp|for (const auto& [address, length] : s.field_ranges) std::fwrite(base + address, 1, length, s.fields);|1|read|field log: guest bytes to a file
+src/net/np_session.cpp|const float period = rex::memory::load_and_swap<float>(base + 0x822BC600);|1|read|HoldFrameTiming inputs
+src/net/np_session.cpp|const float percent = rex::memory::load_and_swap<float>(base + 0x8204FEF8);|1|read|HoldFrameTiming inputs
+src/net/np_session.cpp|const float fps_num = rex::memory::load_and_swap<float>(base + 0x822BC828);|1|read|HoldFrameTiming inputs
+src/net/np_session.cpp|const float fps_cap = rex::memory::load_and_swap<float>(base + 0x82166944);|1|read|HoldFrameTiming inputs
+src/net/np_session.cpp|rex::memory::store_and_swap<float>(base + 0x831008E8, gpu);|1|helper|HoldFrameTiming: store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/net/np_session.cpp|rex::memory::store_and_swap<float>(base + 0x831008E4, fps);|1|helper|HoldFrameTiming: store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/net/np_session.cpp|std::memcpy(&bits, &gpu, 4);|1|host-buffer|a float into a u32 local
+src/net/np_session.cpp|std::memset(n.head, 0, sizeof n.head);|1|host-buffer|the packet note ring
+src/net/np_session.cpp|std::memcpy(n.head, bytes, std::min<size_t>(size, sizeof n.head));|1|host-buffer|the packet note ring
+src/net/np_session.cpp|const uint8_t* w = base + a + 8;|1|read|ForceStash log
+src/net/np_session.cpp|if (!retry_live && base[kFightState] == kFightRound) s.gate_open_frames.fetch_add(1);|1|read|fight state
+src/net/np_session.cpp|job.bytes.assign(base + kDataLo, base + kDataHi);|1|read|dump copy into the job
+src/net/np_session.cpp|DOA4_RB_ANNOUNCE(base + kMtState + 100, 1);|1|not-a-write|announce of the next line
+src/net/np_session.cpp|base[kMtState + 100] ^= 0x01;|1|announced|DOA4_NP_FORCE_DESYNC test switch: 1 byte of the MT state
+src/net/np_session.cpp|DOA4_RB_ANNOUNCE(base + kSceneMt, kMtBytes);|1|not-a-write|announce of the next line
+src/net/np_session.cpp|(ResyncSceneGenerator(base + kMainMt, f, base + kSceneMt) ? s.gen_sync_frames : s.gen_sync_locked).fetch_add(1);|1|announced|ResyncSceneGenerator writes the scene generator (kMtBytes) when its lock is free; announced either way
+src/net/np_session.cpp|PokeAt(base, f);|1|control|the PokeAt call (online frame hook)
+src/net/np_session.cpp|job.bytes.assign(base + kDataLo, base + kDataHi);|2|read|dump copy into the job
+src/net/np_session.cpp|rex::memory::load_and_swap<uint32_t>(base + 0x831A7AC0));|1|read|log
+src/net/np_session.cpp|job.bytes.assign(base + kDataLo, base + kDataHi);|3|read|dump copy into the job
+src/net/np_session.cpp|PokeAt(base, f);  // DOA4_NP_POKE: a scripted run sets up a state its input cannot reach|1|control|the PokeAt call (frame hook)
+src/net/np_session.cpp|doa4::lagtrace::OnFrameStart(base[doa4::np::kFightState], doa4::np::Active(),|1|read|lagtrace frame start
+src/net/np_session.cpp|const uint16_t buttons = rex::memory::load_and_swap<uint16_t>(base + state + 4);  // XINPUT_GAMEPAD.wButtons|1|read|pad buttons
+src/net/np_session.cpp|rex::memory::store_and_swap<uint16_t>(base + state + 4, kept);|1|helper|the pad filter: store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/net/np_session.cpp|const uint16_t buttons = rex::memory::load_and_swap<uint16_t>(base + state + 4);  // XINPUT_GAMEPAD.wButtons|2|read|pad buttons
+src/net/np_session.cpp|rex::memory::store_and_swap<uint16_t>(base + state + 4, kept);|2|helper|the pad filter: store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/net/np_session.cpp|const uint16_t buttons = rex::memory::load_and_swap<uint16_t>(base + state + 4);  // XINPUT_GAMEPAD.wButtons|3|read|pad buttons
+src/net/np_session.cpp|rex::memory::store_and_swap<uint32_t>(base + state, doa4::np::CurrentFrame());|1|helper|the pad state's packet number: store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/net/np_session.cpp|DOA4_RB_ANNOUNCE(base + state + 4, 12);|1|not-a-write|announce of the next line
+src/net/np_session.cpp|doa4::np::PadToGuest(in->pad[user], base + state + 4);|1|announced|PadToGuest writes the 12-byte XINPUT_GAMEPAD
+src/net/np_session.cpp|uint8_t* p = base + caps;|1|not-a-write|a pointer to the guest capabilities struct; its writes are the next rows (the announce covers the 20 bytes the block writes)
+src/net/np_session.cpp|DOA4_RB_ANNOUNCE(p, 20);|1|not-a-write|announce of the next line
+src/net/np_session.cpp|std::memset(p, 0, 20);|1|announced|the capabilities struct: 20 bytes (also covers p[0], p[1], p[16..19])
+src/net/np_session.cpp|DOA4_RB_ANNOUNCE(p + 4, 12);|1|not-a-write|announce of the next line
+src/net/np_session.cpp|doa4::np::PadToGuest(all, p + 4);|1|announced|PadToGuest writes the 12-byte gamepad inside the capabilities struct
+src/net/np_session.cpp|p[0] = 1;  // XINPUT_DEVTYPE_GAMEPAD|1|in-range|covered by: std::memset(p, 0, 20); (its announce DOA4_RB_ANNOUNCE(p, 20) holds byte 0)
+src/net/np_session.cpp|p[1] = 1;  // XINPUT_DEVSUBTYPE_GAMEPAD|1|in-range|covered by: std::memset(p, 0, 20); (its announce DOA4_RB_ANNOUNCE(p, 20) holds byte 1)
+src/net/np_session.cpp|p[16] = p[17] = p[18] = p[19] = 0xFF;  // vibration motors|1|in-range|covered by: std::memset(p, 0, 20); (its announce DOA4_RB_ANNOUNCE(p, 20) holds bytes 16-19)
+src/net/np_session.cpp|// one is due. Guest memory is read only at base[kFightState]; nothing here is sent, hashed or written back.|1|not-a-write|comment (the trace row's note; the read is the next row)
+src/net/np_session.cpp|row.fight_state = base[kFightState];|1|read|the trace row (np_trace.h): the fight byte into a host row (R216)
+src/net/np_start_rules.cpp|bool WriteToRecord(std::span<uint8_t> record) {|1|not-a-write|WriteToRecord's definition: it writes its span; the guest caller announces (src/doa4_start_rules_hooks.cpp row of its call)
+src/net/np_start_rules.h|bool WriteToRecord(std::span<uint8_t> record);|1|not-a-write|WriteToRecord's declaration
+src/net/np_trace.cpp|s.write = true;|1|not-a-write|a bool field named write of a host struct (the trace's file request, R216)
+src/net/np_transport.cpp|std::memcpy(&a.sin_addr, e.ip.data(), 4);  // the array holds the address in network order (a.b.c.d)|1|host-buffer|a sockaddr
+src/net/np_transport.cpp|std::memcpy(e.ip.data(), &a.sin_addr, 4);|1|host-buffer|a host entry
+src/net/np_wire.cpp|std::copy(chunk.payload.begin(), chunk.payload.end(), data_.begin() + size_t(chunk.index) * kChunkBytes);|1|host-buffer|the reassembly buffer
+src/rollback/rb_announce.h|// DOA4_RB_ANNOUNCE(host_pointer, length) (rollback savestate core, Stage 3, plan ruling R-7): a hand site of our hooks|1|not-a-write|comment
+src/rollback/rb_announce.h|// that writes guest memory by a raw host pointer (memcpy, memset, base[a] =, a TranslateVirtual deref) calls it with|1|not-a-write|comment
+src/rollback/rb_announce.h|#define DOA4_RB_ANNOUNCE(p, n) ::rex::savestate::BeforeHostWrite((p), (n))|1|not-a-write|the macro's definition (rollback form)
+src/rollback/rb_announce.h|#define DOA4_RB_ANNOUNCE(p, n) ((void)0)|1|not-a-write|the macro's definition (plain form)
+src/rollback/rb_bracket.cpp|if (!read(r.base + kBigSizeOffset, &size)) {|1|read|CheckBigFree (T12 fix 2, K18): reads the big block's size word through the reader (rb_heap.cpp passes ReadGuestBe32, a load_and_swap read); no write
+src/rollback/rb_driver.h|// The cut: rb::ListFrame's last step (main guest thread, after the drain). Reads the fight byte base[0x830ACF85] == 2.|1|not-a-write|comment (DriverCut's declaration; the read is rb_driver_glue.cpp's fight row)
+src/rollback/rb_driver_glue.cpp|std::memcpy(out + done, src, chunk);|1|read|SaveViewRead (T15): a fiber record's bytes from the save view (SavePtr, one page at a time) into the host block; no guest write
+src/rollback/rb_driver_glue.cpp|std::memcpy(dst, in + done, chunk);|1|control|SaveViewWrite (T15, ledger R215 Q1): LoadFrame's write-back of frame F's fiber records through the save view, after Load(F), the other threads parked; no announce required: the save view is the load's own route (design 6.9; Load writes through it unannounced), and the bytes are F's as copied at F's cut before Boundary(F), so a page F lists already holds them after Load and a page F does not list is not in F's log
+src/rollback/rb_driver_glue.cpp|std::memcpy(ctx, bytes, std::min(n, sizeof(::PPCContext)));|1|host-buffer|WriteCtx (T15): the caller's PPCContext (a host struct, not guest memory) written back from the host block
+src/rollback/rb_driver_glue.cpp|const bool fight = base[kFightState] == 2;|1|read|DriverCut (T15; moved from ListFrame, T11 J11): reads the fight byte 0x830ACF85 (R-12); no write
+src/rollback/rb_fiber.cpp|std::memset(reinterpret_cast<void*>(frame), 0, flow->base - frame);|1|host-buffer|MakeInitialFrame (T13): zeroes a flow's initial frame in its own host stack block (VirtualAlloc, not guest memory)
+src/rollback/rb_fiber.cpp|std::memcpy(reinterpret_cast<void*>(e.rsp), e.stack.data(), e.stack.size());|1|host-buffer|LoadFibers (T13): writes a saved flow's host stack bytes back into its own block (VirtualAlloc, not guest memory)
+src/rollback/rb_fiber.cpp|std::memcpy(reinterpret_cast<void*>(c.from), c.bytes.data(), c.bytes.size());|1|host-buffer|PutBackFlows (T16c, rulings Z4): the judge's put-back of a flow's present host stack bytes [min(rsp at F, rsp now), base) into its own block (VirtualAlloc, not guest memory)
+src/rollback/rb_judge_point.cpp|std::memcpy(out + done, p + off, chunk);|1|host-buffer|PointJudge::ReadGuest (T16d, Z22/Z24): a fiber record's live bytes, page by page through page_ptr (SavePtr), into the judge's own buffer; no guest write
+src/rollback/rb_judge_point.cpp|std::memcpy(p + off, in + done, chunk);|1|control|PointJudge::WriteGuest (T16d, Z24 put-back, G3-F B3): the judge's put-back of a fiber record's present bytes through page_ptr (SavePtr, the save view), inside the cut with the other threads parked, after the judge's own LoadFrame; no announce required: the save view is the load's own route (design 6.9), as LoadFrame's record write-back (rb_driver_glue.cpp SaveViewWrite)
+src/rollback/rb_judge_point.cpp|std::memcpy(out512, mask512, kMaskBytes);|1|host-buffer|PointJudge::OutsideMask (T16d, m1): a compare mask built on the stack (host memory, not guest memory)
+src/rollback/rb_judge_point.cpp|std::memset(out512, 0xFF, kMaskBytes);|1|host-buffer|PointJudge::OutsideMask (T16d, m1): a compare mask built on the stack (host memory, not guest memory)
+src/rollback/rb_judge_point.cpp|std::memcpy(dst, p, kPage);|1|host-buffer|PointJudge::LoadPoint step 8 (T16d, Z23): a listed page's present bytes from page_ptr (SavePtr) into the judge's present buffer (ops alloc, host memory); no guest write
+src/rollback/rb_judge_point.cpp|std::memcpy(p + a, src + a, e - a);|1|control|PointJudge::LoadPoint step 13 (T16d, Z24 put-back, G3-F B3): a masked key's present mask bytes written back through page_ptr (SavePtr, the save view) after the judge's LoadFrame, the other threads parked; no announce required (the load's own route, design 6.9; Load writes the same bytes unannounced)
+src/rollback/rb_judge_point.cpp|std::memcpy(p, src, kPage);|1|control|PointJudge::LoadPoint step 13 (T16d, Z24 put-back, G3-F B3): a whole listed page's present bytes written back through page_ptr (SavePtr, the save view) after the judge's LoadFrame, the other threads parked; no announce required (the load's own route, design 6.9; Load writes the same bytes unannounced)
+src/rollback/rb_judge_point.cpp|std::memcpy(p + off, &v, 1);|1|control|PointJudge::XorByte (T16d2, Z25 controls (b) and (e), m16): one guest byte XORed with 0xFF through page_ptr (SavePtr, the save view) inside the cut with the other threads parked, and XORed back the same way (the poke and its undo); never announced: a control write of the savestate's own test path, as PokeAt (design 6.12)
+src/rollback/rb_judge_glue.cpp|const uint8_t* View(const uint8_t* base, uint64_t offset) { return base + offset; }|1|read|View (T16e, Z35 with BLK-2): a guest view's host address (the guest base plus a view offset) handed to ReadOnlyPages, which only queries its protection (VirtualQuery); nothing is read or written through it
+src/rollback/rb_judge_walk_win.cpp|// (false for a fault outside [virtual_membase, physical_membase + 0x1FFFFFFF]). The save view is its own mapping of|1|not-a-write|comment (T16e, Z34 with BLK-1: the exception chain's MMIO range, quoted); no write
+src/rollback/rb_heap.cpp|uint8_t* g_membase = nullptr;                   // guest virtual memory as the generated code reads it (base + address)|1|not-a-write|comment (the guest base pointer's declaration; nothing writes through it: FightFlag and ReadGuestBe32 only read guest memory)
+src/rollback/rb_heap.cpp|// The pages of [base, base + size): first and count.|1|not-a-write|comment
+src/rollback/rb_heap.cpp|const bool patch_params = parameters != 0 && rex::memory::load_and_swap<uint32_t>(base + parameters) >= 20u;|1|read|M2 game heap init: reads RTL_HEAP_PARAMETERS.Length at boot
+src/rollback/rb_heap.cpp|saved_decommit_free = rex::memory::load_and_swap<uint32_t>(base + parameters + 12u);|1|read|M2 game heap init: saves DeCommitFreeBlockThreshold at boot
+src/rollback/rb_heap.cpp|saved_decommit_total = rex::memory::load_and_swap<uint32_t>(base + parameters + 16u);|1|read|M2 game heap init: saves DeCommitTotalFreeThreshold at boot
+src/rollback/rb_heap.cpp|DOA4_RB_ANNOUNCE(base + parameters + 12u, 4);|1|not-a-write|announce of next line (DeCommitFreeBlockThreshold)
+src/rollback/rb_heap.cpp|rex::memory::store_and_swap<uint32_t>(base + parameters + 12u, kNoDecommitThreshold);|1|announced|M2 game heap init: sets DeCommitFreeBlockThreshold at boot
+src/rollback/rb_heap.cpp|DOA4_RB_ANNOUNCE(base + parameters + 16u, 4);|1|not-a-write|announce of next line (DeCommitTotalFreeThreshold)
+src/rollback/rb_heap.cpp|rex::memory::store_and_swap<uint32_t>(base + parameters + 16u, kNoDecommitThreshold);|1|announced|M2 game heap init: sets DeCommitTotalFreeThreshold at boot
+src/rollback/rb_heap.cpp|DOA4_RB_ANNOUNCE(base + parameters + 12u, 4);|2|not-a-write|announce of next line (restore DeCommitFreeBlockThreshold)
+src/rollback/rb_heap.cpp|rex::memory::store_and_swap<uint32_t>(base + parameters + 12u, saved_decommit_free);|1|announced|M2 game heap init: restores DeCommitFreeBlockThreshold at boot
+src/rollback/rb_heap.cpp|DOA4_RB_ANNOUNCE(base + parameters + 16u, 4);|2|not-a-write|announce of next line (restore DeCommitTotalFreeThreshold)
+src/rollback/rb_heap.cpp|rex::memory::store_and_swap<uint32_t>(base + parameters + 16u, saved_decommit_total);|1|announced|M2 game heap init: restores DeCommitTotalFreeThreshold at boot
+src/rollback/rb_heap.h|// "[rb] function table: <n> starts", keeps the memory's virtual_membase (for reading guest memory), and reads|1|not-a-write|comment
+src/rollback/rb_main.cpp|REXLOG_ERROR("[rb] enable REFUSED: Map() {:016X} is not virtual_membase {:016X} - 0x100000", map, membase);|1|not-a-write|log text
+src/rollback/rb_main.h|// then calls rex::savestate::EnableFor(runtime->memory()), checks Map() == virtual_membase - 0x100000 (R-4: the|1|not-a-write|comment
+src/rollback/rb_spans.h|// One reservation (op 1: AddSpan of [base, base + size) at seq) or release (op 2: SubtractSpan of it at seq); any|1|not-a-write|comment
+src/doa2u_chain.cpp|void store(ChainNode& n,size_t at,const ChainVector& v) { std::copy(v.begin(),v.end(),n.begin()+at); }|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/doa2u_frames.cpp|Matrix Doubles(const FMatrix& input) { Matrix out; std::copy(input.begin(),input.end(),out.begin());return out; }|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/doa2u_frames.cpp|return inverse?std::copysign(Constant(0x3fc90fdb),value)-result:result;|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/doa2u_frames.cpp|if(std::signbit(x)) out+=std::copysign(Constant(0x40490fdb),y);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/doa2u_grid.cpp|std::copy_n(header.begin(),56,result.begin());result[0]=result[1]=0;|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/doa2u_grid.cpp|std::fill(result.begin()+8,result.begin()+12,0);return result;|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/doa2u_grid.cpp|GridRules out;std::copy_n(bytes.begin()+8,32,out.resource_hash.begin());|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/doa2u_grid.cpp|GridRule rule;rule.source=le(bytes,cursor);std::copy_n(bytes.begin()+cursor+4,56,rule.header.begin());cursor+=60;|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/doa2u_guest_accessory.cpp|if(kind==7){auto s=descriptor+4;auto n=REX_LOAD_U16(s+10);if(n<61||n>256)return {};std::vector<uint8_t> out{base[s+10],base[s+11]};for(auto pair:{std::array<uint32_t,2>{56,18},{44,n*6u},{48,n*6u},{52,n*6u},{60,6},{64,48}}){auto p=REX_LOAD_U32(s+pair[0]);if(!p)return {};out.insert(out.end(),base+p,base+p+pair[1]);}return out;}|1|read|AccessorySignature/EmitAccessoryDraw read-only guest copy into host buffer
+src/doa2u_guest_accessory.cpp|if(kind==12){auto p=REX_LOAD_U32(descriptor+60);if(!p)return {};auto n=REX_LOAD_U8(p+2);auto map=REX_LOAD_U32(p+64);if(!n||!map)return {};std::vector<uint8_t> out(base+p,base+p+92);std::fill_n(out.begin()+64,4,0);out.insert(out.end(),base+map,base+map+n*2);return out;}|1|read|AccessorySignature/EmitAccessoryDraw read-only guest copy into host buffer
+src/doa2u_guest_accessory.cpp|if(kind==0){std::vector<uint8_t> out(52);std::memcpy(out.data()+1,base+descriptor+2,3);std::memcpy(out.data()+4,base+descriptor+36,24);std::memcpy(out.data()+28,base+descriptor+64,12);std::memcpy(out.data()+44,base+descriptor+12,6);std::memcpy(out.data()+50,base+descriptor+10,2);return out;}|1|read|AccessorySignature/EmitAccessoryDraw read-only guest copy into host buffer
+src/doa2u_guest_accessory.cpp|if(kind==0){DOA4_RB_ANNOUNCE(base+0x8319F2C0,64);std::memcpy(base+0x8319F2C0,base+descriptor+144,64);}|1|announced|0.3.9 guest write announced inline
+src/doa2u_guest_accessory.cpp|ctx.r1.u64-=256;REX_STORE_U32(ctx.r1.u32,saved.r1.u32);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_guest_accessory.cpp|DOA4_RB_ANNOUNCE(base+ctx.r1.u32+80,16);|1|not-a-write|announce of the next line
+src/doa2u_guest_accessory.cpp|std::memcpy(base+ctx.r1.u32+80,base+0x8319F2F0,16);|1|announced|0.3.9 guest write announced on previous line
+src/doa2u_guest_accessory.cpp|REX_STORE_U32(ctx.r1.u32+100,REX_LOAD_U32(owner+0x3872c));REX_STORE_U32(ctx.r1.u32+108,REX_LOAD_U8(owner+0x38740));|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_guest_chain.cpp|REX_STORE_U32(state.nodes_address+i*64+k*4,std::bit_cast<uint32_t>(state.after[i][k]));|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_guest_effects.cpp|void put(uint8_t* base,uint32_t p,float v){REX_STORE_U32(p,std::bit_cast<uint32_t>(v));}|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_guest_effects.cpp|uint32_t random(uint8_t* base,uint32_t slot){auto seed=REX_LOAD_U32(slot);if(!seed)seed=1;seed=seed*214013u+2531011u;REX_STORE_U32(slot,seed);return (seed>>16)&32767;}|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_guest_effects.cpp|const auto saved=ctx;ctx.r1.u64-=256;REX_STORE_U32(ctx.r1.u32,saved.r1.u32);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_guest_effects.cpp|DOA4_RB_ANNOUNCE(base+ctx.r1.u32+80,16);|1|not-a-write|announce of the next line
+src/doa2u_guest_effects.cpp|std::memcpy(base+ctx.r1.u32+80,base+0x8319F2F0,16);|1|announced|0.3.9 guest write announced on previous line
+src/doa2u_guest_effects.cpp|REX_STORE_U32(ctx.r1.u32+108,REX_LOAD_U32(owner+0x3872c));REX_STORE_U32(ctx.r1.u32+116,REX_LOAD_U8(owner+0x38740));|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_guest_effects.cpp|REX_STORE_U8(s,enabled);if(enabled&&phase!=REX_LOAD_U8(owner+2))REX_STORE_U16(s+2,0);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_guest_effects.cpp|if(age<11){size=sizes[age];REX_STORE_U16(s+2,age+1);}else size=(float(random(base,s+52))*(1.f/32768.f))*.5f+1.f;|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_guest_effects.cpp|REX_STORE_U32(p+24,REX_LOAD_U16(s+4));REX_STORE_U8(s+1,(cursor+1)&31);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_guest_effects.cpp|const bool enabled=REX_LOAD_U8(owner+0x38748)==1,entered=enabled&&!REX_LOAD_U8(s);REX_STORE_U8(s,enabled);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_guest_effects.cpp|if(entered){put(base,s+8,0);for(unsigned i=0;i<16;++i)REX_STORE_U8(pool+i*48,0);}|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_guest_effects.cpp|auto age=get(base,p+4)+get(base,s+4);put(base,p+4,age);if(uint16_t(int(age))>=life){if(!REX_LOAD_U8(h+3)){REX_STORE_U8(p,0);continue;}put(base,p+4,age-float(life));}|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_guest_effects.cpp|auto alpha=get(base,p+8)+get(base,s+24),scale=get(base,p+12)+get(base,s+20);put(base,p+8,alpha);if(alpha<0){REX_STORE_U8(p,0);continue;}put(base,p+12,scale);if(scale<0){REX_STORE_U8(p,0);continue;}|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_guest_effects.cpp|if(!REX_LOAD_U8(p)){REX_STORE_U8(p,1);put(base,p+4,0);put(base,p+8,get(base,h+24));put(base,p+12,get(base,h+16));REX_STORE_U8(s+1,(cursor+1)%16);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_guest_material.cpp|ctx.r1.u64-=4096;REX_STORE_U32(ctx.r1.u32,saved.r1.u32);auto source=ctx.r1.u32+256;|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_guest_material.cpp|DOA4_RB_ANNOUNCE(base+source,blob.size());|1|not-a-write|announce of the next line
+src/doa2u_guest_material.cpp|std::memcpy(base+source,blob.data(),blob.size());ctx.r3.u64=source;sub_82751AF0(ctx,base);|1|announced|0.3.9 guest write announced on previous line
+src/doa2u_guest_material.cpp|ctx.r1.u64-=4096;REX_STORE_U32(ctx.r1.u32,saved.r1.u32);auto source=ctx.r1.u32+256;|2|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_guest_material.cpp|DOA4_RB_ANNOUNCE(base+source,blob.size());|2|not-a-write|announce of the next line
+src/doa2u_guest_material.cpp|std::memcpy(base+source,blob.data(),blob.size());ctx.r3.u64=source;sub_827517E8(ctx,base);|1|announced|0.3.9 guest write announced on previous line
+src/doa2u_runtime.cpp|const auto actual=Sha256(std::span<const uint8_t>(REX_RAW_ADDR(resource),size_t(size)));|1|read|DOA2U runtime read-only guest access (hash/match/capture/signature)
+src/doa2u_runtime.cpp|f.write(reinterpret_cast<const char*>(REX_RAW_ADDR(pointer)),sample.vertices*stride);|1|read|DOA2U runtime read-only guest access (hash/match/capture/signature)
+src/doa2u_runtime.cpp|f.write(reinterpret_cast<const char*>(REX_RAW_ADDR(pointer)),count*stride);|1|read|DOA2U runtime read-only guest access (hash/match/capture/signature)
+src/doa2u_runtime.cpp|ctx.r3.u64=shaders;ctx.r4.u64=shadow_vertex_shader;sub_82768738(ctx,base);REX_STORE_U32(decl+28,0);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_runtime.cpp|for(size_t b=0;b<2;++b)for(uint32_t j=0;j<3;++j)REX_STORE_U32(palette+e::kEyeSlots[b]+(12+j)*4,std::bit_cast<uint32_t>(slots[b][12+j]));|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_runtime.cpp|for(uint32_t b=0;b<3;++b)for(uint32_t j=0;j<3;++j)REX_STORE_U32(palette+doa2u_neck::kMovedSlots[b]+doa2u_neck::kRow3+j*4,w[b*3+j]);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_runtime.cpp|for(uint32_t i=0;i<draw.size();++i)REX_STORE_U32(0x8302B8B0+i*4,draw[i]);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_runtime.cpp|for(uint32_t i=0;i<state.size();++i)REX_STORE_U32(0x8302B280+i*4,state[i]);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_runtime.cpp|REX_STORE_U8(0x82FCC7FB,flag);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_runtime.cpp|// aim Vec3 +184, view +400, view*proj +528). sub_8231C348 allocates records 0..4 (its scan of +3836 ends at base + 25516|1|not-a-write|comment
+src/doa2u_runtime.cpp|for(uint32_t j=0;j<3;++j){REX_STORE_U32(cam+168+j*4,std::bit_cast<uint32_t>(eye[j]));REX_STORE_U32(cam+184+j*4,std::bit_cast<uint32_t>(aim[j]));}|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_runtime.cpp|for(uint32_t j=0;j<16;++j){REX_STORE_U32(cam+400+j*4,std::bit_cast<uint32_t>(view[j]));REX_STORE_U32(cam+528+j*4,std::bit_cast<uint32_t>(view_proj[j]));}|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_runtime.cpp|for(size_t g=0;g<4;++g)for(uint32_t w=0;w<kCameraGroupWords[g];++w)REX_STORE_U32(cam+kCameraGroups[g]+w*4,move.words[i++]);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_runtime.cpp|if(REX_LOAD_U32(at)==move.lowered[i])REX_STORE_U32(at,move.words[i]);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa2u_runtime.cpp|const auto* rule=d2::MatchGrid(instance->package->grids,{REX_RAW_ADDR(descriptor),56},REX_RAW_ADDR(REX_LOAD_U32(descriptor+84)),REX_RAW_ADDR(REX_LOAD_U32(descriptor+104)));|1|read|DOA2U runtime read-only guest access (hash/match/capture/signature)
+src/doa2u_runtime.cpp|const auto* rule=d2::MatchGrid(instance->package->grids,{REX_RAW_ADDR(descriptor),56},REX_RAW_ADDR(REX_LOAD_U32(descriptor+84)),REX_RAW_ADDR(REX_LOAD_U32(descriptor+104)));|2|read|DOA2U runtime read-only guest access (hash/match/capture/signature)
+src/doa2u_runtime.cpp|f.write(reinterpret_cast<const char*>(REX_RAW_ADDR(pointer)),extent);require(bool(f),"cannot write grid capture");|1|read|DOA2U runtime read-only guest access (hash/match/capture/signature)
+src/doa2u_runtime.cpp|std::memcpy(signature.data(),REX_RAW_ADDR(descriptor),72);|1|read|DOA2U runtime read-only guest access (hash/match/capture/signature)
+src/doa2u_runtime.cpp|std::fill_n(signature.begin()+32,4,0);std::fill_n(signature.begin()+48,4,0);|1|host-buffer|DOA2U package/signature host buffer
+src/doa2u_runtime.cpp|const auto body_hash=Sha256(std::span<const uint8_t>(REX_RAW_ADDR(body),size_t(count)*28+4));|1|read|DOA2U runtime read-only guest access (hash/match/capture/signature)
+src/doa2u_runtime.cpp|std::copy(body_hash.begin(),body_hash.end(),signature.begin()+72);|1|host-buffer|DOA2U package/signature host buffer
+src/doa2u_runtime.cpp|} else std::memcpy(signature.data()+72,REX_RAW_ADDR(body),28);|1|read|DOA2U runtime read-only guest access (hash/match/capture/signature)
+src/doa2u_runtime.cpp|DOA4_RB_ANNOUNCE(REX_RAW_ADDR(table),0x100);|1|not-a-write|announce of the next line
+src/doa2u_runtime.cpp|std::memset(REX_RAW_ADDR(table),0,0x100);|1|announced|0.3.9 guest write announced on previous line
+src/doa2u_runtime.cpp|DOA4_RB_ANNOUNCE(REX_RAW_ADDR(pointer),extent);|1|not-a-write|announce of the next line
+src/doa2u_runtime.cpp|d2::WriteVertices({REX_RAW_ADDR(pointer),extent},stride,0,12,values);|1|announced|0.3.9 guest write announced on previous line
+src/doa2u_runtime.cpp|f.write(reinterpret_cast<const char*>(REX_RAW_ADDR(pointer)),extent);|1|read|DOA2U runtime read-only guest access (hash/match/capture/signature)
+src/doa2u_runtime.cpp|package.bytes=le32(data,8);std::copy_n(data.begin()+12,32,package.hash.begin());|1|host-buffer|DOA2U package/signature host buffer
+src/doa2u_shader_recipe.cpp|out.insert(out.end(), base + piece.address, base + piece.address + piece.length);|1|read|DeriveShader reads guest image bytes into host vector
+src/doa2u_surface.cpp|std::copy(t.begin(),t.end(),out.begin()+12);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/doa2u_surface.cpp|auto offset=Identity();std::copy(o.controls[0].begin(),o.controls[0].end(),offset.begin()+12);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/doa4_afs_overlay.cpp|std::memcpy(&o->names_[0x30 * size_t(i)], name.data(), name.size());|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/doa4_doa2u_hooks.cpp|return (uint32_t(base[address]) << 24) | (uint32_t(base[address + 1]) << 16) | (uint32_t(base[address + 2]) << 8) ||1|read|DOA2U select/audio hook read-only guest access
+src/doa4_doa2u_hooks.cpp|uint32_t(base[address + 3]);|1|read|DOA2U select/audio hook read-only guest access
+src/doa4_doa2u_hooks.cpp|return doa4::GuestBytes{[base](uint32_t address) { return base[address]; }, {}};|1|read|DOA2U select/audio hook read-only guest access
+src/doa4_doa2u_hooks.cpp|const uint32_t character = base[s + sel::kCharacterOffset];|1|read|DOA2U select/audio hook read-only guest access
+src/doa4_doa2u_hooks.cpp|const int costume = base[s + sel::kCursorCostumeOffset + character];|1|read|DOA2U select/audio hook read-only guest access
+src/doa4_doa2u_hooks.cpp|const uint32_t pad = base[SelectBe32(base, s + sel::kPadPointerOffset)];|1|read|DOA2U select/audio hook read-only guest access
+src/doa4_doa2u_hooks.cpp|std::memcpy(&gain, &gain_bits, sizeof gain);|1|host-buffer|host bit-cast of float gain
+src/doa4_doa2u_hooks.cpp|const uint32_t character = base[s + sel::kCharacterOffset];|2|read|DOA2U select/audio hook read-only guest access
+src/doa4_doa2u_hooks.cpp|const uint32_t pad = base[SelectBe32(base, s + sel::kPadPointerOffset)];|2|read|DOA2U select/audio hook read-only guest access
+src/doa4_doa2u_hooks.cpp|std::memcpy(&gain, &gain_bits, sizeof gain);|2|host-buffer|host bit-cast of float gain
+src/doa4_doa2u_import_swap.cpp|// importer.py: path, n = os.path.join(folder, base + ext), 0|1|not-a-write|comment
+src/doa4_doa2u_import_swap.cpp|for (int n = 1; LExists(path); ++n) path = folder / (base + "-" + std::to_string(n));|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/doa4_doa2u_importer_unpack.cpp|std::memset(&archive, 0, sizeof(archive));|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/doa4_file_readers.cpp|REX_STORE_U16(ctx.r31.u32 + 10, ctx.r3.u16);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa4_file_readers.cpp|REX_STORE_U32(ctx.r31.u32 + 16, ctx.r4.u32);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa4_file_readers.cpp|REX_STORE_U16(ctx.r31.u32 + 12, ctx.r11.u16);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa4_file_readers.cpp|REX_STORE_U32(ctx.r31.u32 + 24, ctx.r6.u32);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa4_file_readers.cpp|REX_STORE_U32(ctx.r31.u32 + 28, ctx.r11.u32);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa4_file_readers.cpp|REX_STORE_U8(ctx.r31.u32 + 8, ctx.r11.u8);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa4_file_readers.cpp|REX_STORE_U32(ctx.r31.u32 + 0, ctx.r11.u32);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa4_file_readers.cpp|REX_STORE_U32(ctx.r31.u32 + 32, ctx.r3.u32);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa4_file_readers.cpp|REX_STORE_U32(ctx.r31.u32 + 32, ctx.r3.u32);|2|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa4_file_readers.cpp|REX_STORE_U32(ctx.r10.u32 + 3076, ctx.r3.u32);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa4_file_readers.cpp|REX_STORE_U32(ctx.r31.u32 + 20, ctx.r11.u32);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa4_file_readers.cpp|REX_STORE_U32(ctx.r26.u32 + 0, ctx.r11.u32);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa4_file_readers.cpp|REX_STORE_U16(ctx.r31.u32 + 12, ctx.r9.u16);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa4_file_readers.cpp|REX_STORE_U32(ctx.r31.u32 + 28, ctx.r11.u32);|2|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa4_file_readers.cpp|REX_STORE_U32(ctx.r31.u32 + 28, ctx.r10.u32);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa4_file_readers.cpp|REX_STORE_U32(ctx.r31.u32 + 32, ctx.r4.u32);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa4_file_readers.cpp|REX_STORE_U32(ctx.r31.u32 + 28, ctx.r10.u32);|2|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa4_library.cpp|std::copy(raw.begin(), raw.end(), out.begin());|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/doa4_library.cpp|std::copy(raw.begin(), raw.end(), out.begin());|2|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/doa4_select_drawer.cpp|const uint32_t character = rex::memory::load<uint8_t>(base + select + sel::kCharacterOffset);|1|read|select drawer read-only guest access
+src/doa4_select_drawer.cpp|const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; }, {}};|1|read|select drawer read-only guest access
+src/doa4_select_drawer.cpp|const uint32_t bits = rex::memory::load_and_swap<uint32_t>(base + address);|1|read|select drawer read-only guest access
+src/doa4_select_drawer.cpp|std::memcpy(&value, &bits, sizeof value);|1|host-buffer|host float/uint32 bit-cast
+src/doa4_select_drawer.cpp|std::memcpy(&bits, &value, sizeof bits);|1|host-buffer|host float/uint32 bit-cast
+src/doa4_select_drawer.cpp|rex::memory::store_and_swap<uint32_t>(base + address, bits);|1|helper|rex::memory::store/store_and_swap announces via BeforeHostWrite (REX_SAVESTATE_ANNOUNCE)
+src/doa4_select_drawer.cpp|const uint32_t player = rex::memory::load<uint8_t>(base + select + 8);|1|read|select drawer read-only guest access
+src/doa4_select_drawer.cpp|const uint32_t cursor = rex::memory::load_and_swap<uint32_t>(base + select + 44);|1|read|select drawer read-only guest access
+src/doa4_select_drawer.cpp|rex::memory::store<uint8_t>(base + draw + 32, on ? 255 : 127);|1|helper|rex::memory::store/store_and_swap announces via BeforeHostWrite (REX_SAVESTATE_ANNOUNCE)
+src/doa4_select_drawer.cpp|const uint32_t id = rex::memory::load_and_swap<uint32_t>(base + draw + 4);|1|read|select drawer read-only guest access
+src/doa4_select_drawer.cpp|rex::memory::store_and_swap<uint32_t>(base + draw + 4, row.sprites[k].id);|1|helper|rex::memory::store/store_and_swap announces via BeforeHostWrite (REX_SAVESTATE_ANNOUNCE)
+src/doa4_select_drawer.cpp|rex::memory::store_and_swap<uint32_t>(base + draw + 4, id);|1|helper|rex::memory::store/store_and_swap announces via BeforeHostWrite (REX_SAVESTATE_ANNOUNCE)
+src/doa4_select_drawer.cpp|REX_STORE_U32(ctx.r30.u32 + 20, temp.u32);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa4_select_drawer.cpp|REX_STORE_U8(ctx.r30.u32 + 33, ctx.r11.u8);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa4_select_drawer.cpp|REX_STORE_U32(ctx.r30.u32 + 0, temp.u32);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa4_select_drawer.cpp|REX_STORE_U32(ctx.r30.u32 + 4, temp.u32);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa4_sha256.cpp|if (rest) std::memcpy(tail, data.data() + whole, rest);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/doa4_suitconv_chains.cpp|const int64_t r = base + off;|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/doa4_suitconv_chains.cpp|for (int i = 0; i < 5; ++i) blk[i] = base + U32(cat, r + 0x48 + 4 * i);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/doa4_suitconv_chains.cpp|std::copy(v.begin(), v.end(), w.begin());|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/doa4_suitconv_chains.cpp|std::copy(v.begin(), v.end(), w.begin());|2|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/doa4_suitconv_chains.cpp|std::copy(rec.begin(), rec.end(), sec.begin() + rec_at[i]);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/doa4_suitconv_neck.cpp|mod = std::copysign(0.0, b);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/doa4_suitconv_wrist.cpp|nv.insert(nv.end(), data.begin() + ptrdiff_t(base + j * st), data.begin() + ptrdiff_t(base + (j + 1) * st));|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/doa4_suits_hooks.cpp|if (retail_only) std::copy_n(base + row, before.size(), before.begin());|1|read|suits/RPO unlock parity read-only guest access
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + row, doa4::costumes::kCountCopyRow);|1|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|doa4::rpo::gate::ApplyRow(std::span<uint8_t>(base + row, doa4::costumes::kCountCopyRow), RetailMaxOrNone(), retail_only,|1|announced|0.3.9 guest write announced on previous line
+src/doa4_suits_hooks.cpp|for (uint32_t c = 0; c < doa4::costumes::kCountCopyRow; ++c) lowered += base[row + c] != before[c] ? 1 : 0;|1|read|suits/RPO unlock parity read-only guest access
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + grid, gate::kGridBytes);|1|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|gate::WriteFixedGrid(std::span<uint8_t>(base + grid, gate::kGridBytes), *f.select);|1|announced|0.3.9 guest write announced on previous line
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + row, doa4::costumes::kCountCopyRow);|2|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + kTatamiFlags + slot, 1);|1|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|base[kTatamiFlags + slot] = 1;|1|announced|0.3.9 guest write announced on previous line
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + kBiolabFlags + slot, 1);|1|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|base[kBiolabFlags + slot] = 1;|1|announced|0.3.9 guest write announced on previous line
+src/doa4_suits_hooks.cpp|std::copy_n(base + row, doa4::costumes::kCountCopyRow, std::copy_n(base + grid, gate::kGridBytes, bytes.begin()));|1|read|suits/RPO unlock parity read-only guest access
+src/doa4_suits_hooks.cpp|auto at = std::copy_n(base + kSelectGrids, kGridsBytes, bytes.begin());|1|read|suits/RPO unlock parity read-only guest access
+src/doa4_suits_hooks.cpp|at = std::copy_n(base + doa4::costumes::kCountCopy, kRowsBytes, at);|1|read|suits/RPO unlock parity read-only guest access
+src/doa4_suits_hooks.cpp|at = std::copy_n(base + kTatamiFlags, kSelectSlots, at);|1|read|suits/RPO unlock parity read-only guest access
+src/doa4_suits_hooks.cpp|std::copy_n(base + kBiolabFlags, kSelectSlots, at);|1|read|suits/RPO unlock parity read-only guest access
+src/doa4_suits_hooks.cpp|uint32_t(base[GridOf(0) + 22 * uint32_t(gate::kCellBytes)]),|1|read|suits/RPO unlock parity read-only guest access
+src/doa4_suits_hooks.cpp|if (base[doa4::suits::kSelectSwitch] == want) return;|1|read|suits/RPO unlock parity read-only guest access
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + kGridPairs + 8 * p, GridOf(p));|1|helper|rex::memory::store_and_swap announces via BeforeHostWrite (REX_SAVESTATE_ANNOUNCE)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + kGridPairs + 8 * p + 4, uint32_t(gate::kGridCells));|1|helper|rex::memory::store_and_swap announces via BeforeHostWrite (REX_SAVESTATE_ANNOUNCE)
+src/doa4_suits_hooks.cpp|for (uint32_t k = 0; k < kTagStages; ++k) tag += base[kTagAllowed + kTagStride * k] == 1 ? 1 : 0;|1|read|suits/RPO unlock parity read-only guest access
+src/doa4_suits_hooks.cpp|REXLOG_INFO("[doa4][RPO] ulp probe: sw={} tag={} c16={} thread={}", uint32_t(base[doa4::suits::kSelectSwitch]), tag,|1|read|suits/RPO unlock parity read-only guest access
+src/doa4_suits_hooks.cpp|const std::span<uint8_t> snapshot(base + kSelectSnapshot, gate::kSnapshotBytes);|1|not-a-write|span view of kSelectSnapshot; written by WriteFixedSnapshot (announced below)
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + kSelectSnapshot, gate::kSnapshotBytes);|1|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|for (uint32_t k = 0; k < kTagStages; ++k) allowed[k] = base[kTagAllowed + kTagStride * k];|1|read|suits/RPO unlock parity read-only guest access
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + kTagAllowed + kTagStride * k, 1);|1|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|base[kTagAllowed + kTagStride * k] = to[k];|1|announced|0.3.9 guest write announced on previous line
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + character_at, uint32_t(pick.character));|1|helper|rex::memory::store_and_swap announces via BeforeHostWrite (REX_SAVESTATE_ANNOUNCE)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + costume_at, pick.costume);|1|helper|rex::memory::store_and_swap announces via BeforeHostWrite (REX_SAVESTATE_ANNOUNCE)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + model_at, ctx.r3.u32);|1|helper|rex::memory::store_and_swap announces via BeforeHostWrite (REX_SAVESTATE_ANNOUNCE)
+src/doa4_suits_hooks.cpp|uint32_t(base[ctx.r29.u32 + 8]), ctx.r28.u32, card, index, pickable,|1|read|suits/RPO unlock parity read-only guest access
+src/doa4_suits_hooks.cpp|base[doa4::costumes::kLoadSlots + slot * doa4::costumes::kLoadSlotBytes + 3],|1|read|suits/RPO unlock parity read-only guest access
+src/doa4_suits_hooks.cpp|base[doa4::costumes::kLoadSlots + slot * doa4::costumes::kLoadSlotBytes + 4]);|1|read|suits/RPO unlock parity read-only guest access
+src/doa4_threshold_readers.cpp|REX_STORE_U8(ctx.r24.u32 + 0, ctx.r21.u8);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/doa4_threshold_readers.cpp|REX_STORE_U16(ctx.r24.u32 + 2, ctx.r25.u16);|1|store-check|REX_STORE_* reaches patched dead_or_alive_4_init.h
+src/net/np_gateway.cpp|std::memcpy(&a.sin_addr, ip.data(), 4);  // Ipv4 is in network order, byte by byte|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/net/np_gateway.cpp|std::memcpy(ip.data(), &a.sin_addr, 4);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/net/np_gateway.cpp|std::memcpy(&dest, probe.data(), 4);  // network order, as GetBestRoute takes it|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/net/np_gateway.cpp|std::memcpy(gw->data(), &hop, 4);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/net/np_portmap_pure.cpp|void Put16(uint8_t* p, uint16_t v) {|1|not-a-write|helper definition (host-only packet buffer)
+src/net/np_portmap_pure.cpp|Put16(&b[40], m.internal_port);|1|host-buffer|host-only PCP packet buffer (std::array)
+src/net/np_portmap_pure.cpp|Put16(&b[42], m.suggested_port);|1|host-buffer|host-only PCP packet buffer (std::array)
+src/net/np_portmap_pure.cpp|Put16(&b[4], internal_port);|1|host-buffer|host-only NAT-PMP packet buffer (std::array)
+src/net/np_portmap_pure.cpp|Put16(&b[6], suggested_port);|1|host-buffer|host-only NAT-PMP packet buffer (std::array)
+src/net/np_session.cpp|const uint8_t* from = base + a;|1|read|np_session read-only guest hash/state access
+src/net/np_session.cpp|std::memcpy(raw, base + lo, kBlock);|1|read|np_session read-only guest hash/state access
+src/net/np_session.cpp|if (before) std::memcpy(before_word, before, 4);|1|host-buffer|owner-table scratch or host word copy
+src/net/np_session.cpp|std::memset(s.scratch.data() + m.offset, 0, std::min(m.length, kBlock - m.offset));|1|host-buffer|owner-table scratch or host word copy
+src/net/np_session.cpp|rex::memory::load_and_swap<uint32_t>(base + 0x831A7AC0), this_slow);|1|read|np_session read-only guest hash/state access
+src/net/np_session.cpp|// base[kFightState] at the top of the last frame hook (sub_824F4498, below), every process kind (match-box Task 1).|1|not-a-write|comment
+src/net/np_session.cpp|doa4::np::g_last_fight_state.store(base[doa4::np::kFightState], std::memory_order_relaxed);  // LastFightState()|1|read|np_session read-only guest hash/state access
+src/net/np_session.cpp|const uint32_t sz1 = rex::memory::load_and_swap<uint32_t>(base + desc_va + 4u);|1|read|M2 online rollback D3D XGMicrocodeHeader physical size read (read-only)
+src/net/np_session.cpp|const uint32_t sz2 = rex::memory::load_and_swap<uint32_t>(base + desc_va + 8u);|1|read|M2 online rollback D3D XGMicrocodeHeader virtual size read (read-only)
+src/net/np_session.cpp|const uint16_t stream = rex::memory::load_and_swap<uint16_t>(base + desc_va + i * 12u);|1|read|M2 online rollback D3D vertex-declaration stream read (read-only)
+src/net/np_session.cpp|if (rb_d3d_canon && CanonicalizeRbD3dBlock(s, base + lo, kBlock, &s.scratch, /*in_scratch=*/false)) {|1|read|M2 online rollback sweep D3D pointer canonicalization (read-only)
+src/net/np_session.cpp|if (rb_d3d_canon) CanonicalizeRbD3dBlock(s, base + lo, kBlock, &s.scratch, /*in_scratch=*/true);|1|read|M2 online rollback sweep D3D pointer canonicalization (read-only)
+src/net/np_session.cpp|const uint32_t ptr = rex::memory::load_and_swap<uint32_t>(base + out_va);|1|read|M2 online rollback D3D vertex-declaration out-slot read (read-only)
+src/net/np_session.cpp|const uint32_t mgr = rex::memory::load_and_swap<uint32_t>(base + 0x831A7AC8);|1|read|M3 online rollback CancelPhantomSfx sound manager pointer read (read-only)
+src/net/np_session.cpp|const uint32_t voice_pool = rex::memory::load_and_swap<uint32_t>(base + mgr + 96);|1|read|M3 online rollback CancelPhantomSfx voice pool pointer read (read-only)
+src/net/np_session.cpp|std::memcpy(stack_below, base + sp - sizeof(stack_below), sizeof(stack_below));|1|read|M3 CancelPhantomSfx dead guest stack save (read-only)
+src/net/np_session.cpp|std::memcpy(stack_params, base + sp + 20, sizeof(stack_params));|1|read|M3 CancelPhantomSfx PPC param home save (read-only)
+src/net/np_session.cpp|DOA4_RB_ANNOUNCE(base + sp - sizeof(stack_below), sizeof(stack_below));|1|not-a-write|announce of the next line
+src/net/np_session.cpp|std::memcpy(base + sp - sizeof(stack_below), stack_below, sizeof(stack_below));|1|announced|M3 CancelPhantomSfx dead guest stack restore
+src/net/np_session.cpp|DOA4_RB_ANNOUNCE(base + sp + 20, sizeof(stack_params));|1|not-a-write|announce of the next line
+src/net/np_session.cpp|std::memcpy(base + sp + 20, stack_params, sizeof(stack_params));|1|announced|M3 CancelPhantomSfx PPC param home restore
+src/net/np_session.cpp|std::memcpy(sfx_stack_below, base + sp - sizeof(sfx_stack_below), sizeof(sfx_stack_below));|1|read|M3 sub_82543A40 dead guest stack save (read-only)
+src/net/np_session.cpp|std::memcpy(sfx_stack_params, base + sp + 20, sizeof(sfx_stack_params));|1|read|M3 sub_82543A40 PPC param home save (read-only)
+src/net/np_session.cpp|DOA4_RB_ANNOUNCE(base + sp - sizeof(sfx_stack_below), sizeof(sfx_stack_below));|1|not-a-write|announce of the next line
+src/net/np_session.cpp|std::memcpy(base + sp - sizeof(sfx_stack_below), sfx_stack_below, sizeof(sfx_stack_below));|1|announced|M3 sub_82543A40 dead guest stack restore
+src/net/np_session.cpp|DOA4_RB_ANNOUNCE(base + sp + 20, sizeof(sfx_stack_params));|1|not-a-write|announce of the next line
+src/net/np_session.cpp|std::memcpy(base + sp + 20, sfx_stack_params, sizeof(sfx_stack_params));|1|announced|M3 sub_82543A40 PPC param home restore
+src/net/np_session.h|uint8_t LastFightState();  // base[kFightState] of the last frame step, every process kind; 0 before the first (relaxed)|1|not-a-write|comment
+src/retail/rp_board_ui_hooks.cpp|return rex::memory::load_and_swap<uint32_t>(Mem()->TranslateVirtual<uint8_t*>(address));|1|read|rp_board_ui read-only guest access
+src/retail/rp_board_ui_hooks.cpp|return rex::memory::load_and_swap<uint16_t>(Mem()->TranslateVirtual<uint8_t*>(address));|1|read|rp_board_ui read-only guest access
+src/retail/rp_board_ui_hooks.cpp|return *Mem()->TranslateVirtual<uint8_t*>(address);|1|read|rp_board_ui read-only guest access
+src/retail/rp_board_ui_hooks.cpp|rex::memory::store_and_swap<uint32_t>(Mem()->TranslateVirtual<uint8_t*>(address), value);|1|helper|rex::memory::store_and_swap announces via BeforeHostWrite (REX_SAVESTATE_ANNOUNCE)
+src/retail/rp_board_ui_hooks.cpp|uint8_t* host = memory->TranslateVirtual<uint8_t*>(b);|1|not-a-write|derived pointer for store_and_swap loop (announced by helper)
+src/retail/rp_board_ui_hooks.cpp|rex::memory::store_and_swap<uint16_t>(host + 2 * i, uint16_t(ui::kFailureText[i]));|1|helper|rex::memory::store_and_swap announces via BeforeHostWrite (REX_SAVESTATE_ANNOUNCE)
+src/retail/rp_board_ui_hooks.cpp|uint8_t* host = memory->TranslateVirtual<uint8_t*>(b);|2|not-a-write|derived pointer for store_and_swap loop (announced by helper)
+src/retail/rp_board_ui_hooks.cpp|rex::memory::store_and_swap<uint16_t>(host + 2 * i, uint16_t(ui::kNoWorldText[i]));|1|helper|rex::memory::store_and_swap announces via BeforeHostWrite (REX_SAVESTATE_ANNOUNCE)
+src/retail/rp_hash.cpp|void BaseMemory::Read(uint32_t address, uint8_t* out, uint32_t length) { std::memcpy(out, base_ + address, length); }|1|read|BaseMemory::Read copies guest bytes into host buffer
+src/retail/rp_hash.cpp|DOA4_RB_ANNOUNCE(base_ + address, length);|1|not-a-write|announce of the next line
+src/retail/rp_hash.cpp|std::memcpy(base_ + address, bytes, length);|1|announced|0.3.9 guest write announced on previous line
+src/retail/rp_live.cpp|if (p != 0 && Readable(p, 36)) std::memcpy(xn.data(), Host(p), xn.size());|1|read|rp_live read-only copy from guest into host buffer
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(Host(block), bytes.size());|1|not-a-write|announce of the next line
+src/retail/rp_live.cpp|std::memcpy(Host(block), bytes.data(), bytes.size());  // == size bytes|1|announced|0.3.9 guest write announced on previous line
+src/retail/rp_live.cpp|rex::memory::store_and_swap<uint32_t>(Host(r->out), block);|1|helper|rex::memory::store_and_swap announces via BeforeHostWrite (REX_SAVESTATE_ANNOUNCE)
+src/retail/rp_live.cpp|std::memcpy(a.data(), Host(xn), a.size());|1|read|rp_live read-only copy from guest into host buffer
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(Host(out), in->size());|1|not-a-write|announce of the next line
+src/retail/rp_live.cpp|std::memcpy(Host(out), in->data(), in->size());|1|announced|0.3.9 guest write announced on previous line
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(Host(block), reply.bytes.size());|1|not-a-write|announce of the next line
+src/retail/rp_live.cpp|std::memcpy(Host(block), reply.bytes.data(), reply.bytes.size());  // == size bytes|1|announced|0.3.9 guest write announced on previous line
+src/retail/rp_live.cpp|rex::memory::store_and_swap<uint32_t>(Host(w.at), w.value);|1|helper|rex::memory::store_and_swap announces via BeforeHostWrite (REX_SAVESTATE_ANNOUNCE)
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(Host(args[1]), bytes.size());|1|not-a-write|announce of the next line
+src/retail/rp_live.cpp|std::memcpy(Host(args[1]), bytes.data(), bytes.size());|1|announced|0.3.9 guest write announced on previous line
+src/retail/rp_live.cpp|std::memcpy(raw.data(), Host(buffer), raw.size());|1|read|rp_live read-only copy from guest into host buffer
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(Host(r.results_ptr), reply.bytes.size());|1|not-a-write|announce of the next line
+src/retail/rp_live.cpp|std::memcpy(Host(r.results_ptr), reply.bytes.data(), reply.bytes.size());  // == results_size bytes|1|announced|0.3.9 guest write announced on previous line
+src/retail/rp_live.cpp|std::memcpy(raw.data(), Host(buffer), raw.size());|2|read|rp_live read-only copy from guest into host buffer
+src/retail/rp_live.cpp|std::memcpy(raw.data(), Host(buffer), raw.size());|3|read|rp_live read-only copy from guest into host buffer
+src/retail/rp_live.cpp|std::memcpy(raw.data(), Host(buffer), raw.size());|4|read|rp_live read-only copy from guest into host buffer
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(Host(r.server_path_ptr), reply.path_bytes.size());|1|not-a-write|announce of the next line
+src/retail/rp_live.cpp|std::memcpy(Host(r.server_path_ptr), reply.path_bytes.data(), reply.path_bytes.size());|1|announced|0.3.9 guest write announced on previous line
+src/retail/rp_live.cpp|rex::memory::store_and_swap<uint32_t>(Host(r.server_path_length_ptr), *reply.length);|1|helper|rex::memory::store_and_swap announces via BeforeHostWrite (REX_SAVESTATE_ANNOUNCE)
+src/retail/rp_live.cpp|std::memcpy(raw.data(), Host(*task_ptr), raw.size());|1|read|rp_live read-only copy from guest into host buffer
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(Host(task->results_ptr), reply.bytes.size());|1|not-a-write|announce of the next line
+src/retail/rp_live.cpp|std::memcpy(Host(task->results_ptr), reply.bytes.data(), reply.bytes.size());|1|announced|0.3.9 guest write announced on previous line
+src/retail/rp_live.cpp|std::memcpy(raw.data(), Host(*task_ptr), raw.size());|2|read|rp_live read-only copy from guest into host buffer
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(Host(task.results_ptr), reply->size());|1|not-a-write|announce of the next line
+src/retail/rp_live.cpp|std::memcpy(Host(task.results_ptr), reply->data(), reply->size());  // == results_size bytes|1|announced|0.3.9 guest write announced on previous line
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(Host(c.nonce_ptr), nonce.size());|1|not-a-write|announce of the next line
+src/retail/rp_live.cpp|std::memcpy(Host(c.nonce_ptr), nonce.data(), nonce.size());|1|announced|0.3.9 guest write announced on previous line
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(Host(c.info_ptr), info.size());|1|not-a-write|announce of the next line
+src/retail/rp_live.cpp|std::memcpy(Host(c.info_ptr), info.data(), info.size());|1|announced|0.3.9 guest write announced on previous line
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(Host(c.nonce_ptr), a.nonce_bytes.size());|1|not-a-write|announce of the next line
+src/retail/rp_live.cpp|std::memcpy(Host(c.nonce_ptr), a.nonce_bytes.data(), a.nonce_bytes.size());|1|announced|0.3.9 guest write announced on previous line
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(Host(c.info_ptr), a.info.size());|1|not-a-write|announce of the next line
+src/retail/rp_live.cpp|std::memcpy(Host(c.info_ptr), a.info.data(), a.info.size());|1|announced|0.3.9 guest write announced on previous line
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(Host(r.results_ptr), r.results_size);|1|not-a-write|announce of the next line
+src/retail/rp_live.cpp|std::memset(Host(r.results_ptr), 0, r.results_size);|1|announced|0.3.9 guest write announced on previous line
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(Host(r.results_ptr), reply.bytes.size());|2|not-a-write|announce of the next line
+src/retail/rp_live.cpp|std::memcpy(Host(r.results_ptr), reply.bytes.data(), reply.bytes.size());  // <= results_size bytes|1|announced|0.3.9 guest write announced on previous line
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(Host(r.results_ptr), r.results_size);|2|not-a-write|announce of the next line
+src/retail/rp_live.cpp|std::memset(Host(r.results_ptr), 0, r.results_size);|2|announced|0.3.9 guest write announced on previous line
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(Host(r.results_ptr), reply.bytes.size());|3|not-a-write|announce of the next line
+src/retail/rp_live.cpp|std::memcpy(Host(r.results_ptr), reply.bytes.data(), reply.bytes.size());  // <= results_size bytes|2|announced|0.3.9 guest write announced on previous line
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(Host(copy), *n);|1|not-a-write|announce of the next line
+src/retail/rp_live.cpp|std::memcpy(Host(copy), Host(buffer), *n);|1|announced|0.3.9 guest write announced on previous line
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(Host(results), size);|1|not-a-write|announce of the next line
+src/retail/rp_live.cpp|std::memcpy(Host(results), bytes->data(), size);  // kServe: the page's results|1|announced|0.3.9 guest write announced on previous line
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(Host(buffer), size);|1|not-a-write|announce of the next line
+src/retail/rp_live.cpp|std::memcpy(Host(buffer), Host(results), size);              // one item, as XamEnumerate copies it|1|announced|0.3.9 guest write announced on previous line
+src/retail/rp_live.cpp|std::memcpy(name.data(), Host(entry), name.size());|1|read|rp_live read-only copy from guest into host buffer
+src/retail/rp_net.cpp|void Put16(std::vector<uint8_t>& b, size_t at, uint32_t v) {|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rp_net.cpp|Put16(b, info + 6, uint32_t(data[i]->size()));|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rp_net.cpp|std::copy(data[i]->begin(), data[i]->end(), b.begin() + ptrdiff_t(next));|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rp_net.cpp|Put16(b, info + 2, probes & 0xFFFF);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rp_net.cpp|Put16(b, info + 4, probes & 0xFFFF);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rp_net.cpp|Put16(b, info + 12, pings[i] & 0xFFFF);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rp_net.cpp|Put16(b, info + 14, pings[i] & 0xFFFF);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rp_session.cpp|std::copy(addr.begin(), addr.end(), b.begin() + 8);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rp_session.cpp|std::copy(key.begin(), key.end(), b.begin() + 44);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rp_session.cpp|std::copy(info.begin(), info.end(), res);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rp_session.cpp|std::copy(value.begin(), value.begin() + std::min<size_t>(value.size(), 8), out + at + 16);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rpo_addr.h|// The proof's own addresses (rp_rules.h: 10.99.0.k, xuid base + k) decode here as the numbers 0x630000 + k and k: the|1|not-a-write|comment
+src/retail/rpo_client.cpp|std::memcpy(addr, &a, 4);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rpo_client.cpp|std::memcpy(addr, &reinterpret_cast<const sockaddr_in*>(p->ai_addr)->sin_addr, 4);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rpo_client.cpp|std::memcpy(&a.sin_addr, &addr, 4);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rpo_client.cpp|std::memmove(c->in.data(), c->in.data() + n, c->have - n);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rpo_client.cpp|std::copy(front.begin(), front.begin() + std::min<size_t>(16, front.size()), id.begin());|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rpo_client.cpp|std::memcpy(server_ip_.data(), &addr, 4);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rpo_client.cpp|std::copy(kh.begin(), kh.begin() + 32, c->key.begin());|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rpo_costume_gate.cpp|std::copy(kmax_bytes.begin(), kmax_bytes.end(), m.by_character.begin());|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rpo_costume_gate.cpp|std::copy(cells23.begin(), cells23.end(), s.cells.begin());|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rpo_costume_gate.cpp|std::copy(stand_in.begin(), stand_in.end(), s.cells.begin() + kImageBytes);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rpo_costume_gate.cpp|std::copy(profile_char.begin(), profile_char.end(), s.profile_char.begin());|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rpo_costume_gate.cpp|std::copy_n(s.cells.begin() + i * kCellBytes, kStateAt, cell.begin());|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rpo_costume_gate.cpp|bool WriteFixedSnapshot(std::span<uint8_t> snap, const RetailSelect& s, const RetailMax& max) {|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rpo_costume_gate.h|bool WriteFixedSnapshot(std::span<uint8_t> snap, const RetailSelect& s, const RetailMax& max);|1|read|0.3.9 audited read-only access
+src/retail/rpo_crypto.cpp|std::memcpy(copy, seed.data(), 32);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rpo_crypto.cpp|std::memcpy(out->data(), shared, 32);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rpo_crypto.cpp|std::memcpy(mac.data(), full, 16);  // mac16 = the first 16 bytes of HMAC-SHA-512 (Go wire.Mac16)|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/retail/rpo_delay_hooks.cpp|uint32_t Load(uint8_t* base, uint32_t address) { return rex::memory::load_and_swap<uint32_t>(base + address); }|1|read|rpo delay/match hook read-only guest access
+src/retail/rpo_delay_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + address, value);|1|helper|rex::memory::store_and_swap announces via BeforeHostWrite (REX_SAVESTATE_ANNOUNCE)
+src/retail/rpo_delay_hooks.cpp|const uint64_t id = rex::memory::load_and_swap<uint64_t>(base + net::kMemberTable + net::kIdAt);|1|read|rpo delay/match hook read-only guest access
+src/retail/rpo_delay_hooks.cpp|ids[i] = rex::memory::load_and_swap<uint64_t>(base + kNetmatch + doa4::rpo::match::kNmIds + 8 * i);|1|read|rpo delay/match hook read-only guest access
+src/retail/rpo_match_hooks.cpp|return rex::memory::load_and_swap<uint32_t>(base + address);|1|read|rpo delay/match hook read-only guest access
+src/retail/rpo_match_hooks.cpp|return rex::memory::load_and_swap<uint64_t>(base + address);|1|read|rpo delay/match hook read-only guest access
+src/retail/rpo_match_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + address, value);|1|helper|rex::memory::store_and_swap announces via BeforeHostWrite (REX_SAVESTATE_ANNOUNCE)
+src/retail/rpo_match_hooks.cpp|const mt::NetmatchView v = mt::ReadNetmatch(base + kMwNetmatch);|1|read|rpo delay/match hook read-only guest access
+src/retail/rpo_match_hooks.cpp|live::SetMatchBlock(base + kMwNetmatch);|1|not-a-write|stores read-only pointer for match status snapshot
+src/retail/rpo_match_hooks.cpp|const NetmatchView v = ReadNetmatch(base + kMwNetmatch);|1|read|rpo delay/match hook read-only guest access
+src/retail/rpo_net.cpp|void Put16(uint8_t* p, uint16_t v) {|1|not-a-write|helper definition; writes into host stack buffer sock[]
+src/retail/rpo_net.cpp|void Put32(uint8_t* p, uint32_t v) {|1|not-a-write|helper definition; guest callers announce their target bytes
+src/retail/rpo_net.cpp|const std::optional<uint32_t> n = NumberOfGameAddress(Get32(m.base + to + 4));|1|read|rpo_net read-only guest access
+src/retail/rpo_net.cpp|port.Send(*n, std::span<const uint8_t>(len != 0 ? m.base + buf : nullptr, len));|1|read|rpo_net read-only guest access
+src/retail/rpo_net.cpp|DOA4_RB_ANNOUNCE(m.base + buf, n);|1|not-a-write|announce of the next line
+src/retail/rpo_net.cpp|std::memcpy(m.base + buf, d.data(), n);|1|announced|0.3.9 guest write announced on previous line
+src/retail/rpo_net.cpp|Put16(sock, kAfInet);|1|host-buffer|host stack sockaddr buffer (copied to guest below)
+src/retail/rpo_net.cpp|Put16(sock + 2, kGamePort);|1|host-buffer|host stack sockaddr buffer (copied to guest below)
+src/retail/rpo_net.cpp|Put32(sock + 4, GameAddressOf(sender));|1|host-buffer|host stack sockaddr buffer (copied to guest below)
+src/retail/rpo_net.cpp|DOA4_RB_ANNOUNCE(m.base + from, kSockaddrSize);|1|not-a-write|announce of the next line
+src/retail/rpo_net.cpp|std::memcpy(m.base + from, sock, kSockaddrSize);|1|announced|0.3.9 guest write announced on previous line
+src/retail/rpo_net.cpp|DOA4_RB_ANNOUNCE(m.base + fromlen, 4);|1|not-a-write|announce of the next line
+src/retail/rpo_net.cpp|Put32(m.base + fromlen, kSockaddrSize);|1|announced|0.3.9 guest write announced on previous line
+src/retail/rpo_net.cpp|DOA4_RB_ANNOUNCE(m.base + a[1], x.size());|1|not-a-write|announce of the next line
+src/retail/rpo_net.cpp|std::memcpy(m.base + a[1], x.data(), x.size());|1|announced|0.3.9 guest write announced on previous line
+src/retail/rpo_net.cpp|std::memcpy(x.data(), m.base + a[1], x.size());|1|read|rpo_net read-only guest access
+src/retail/rpo_net.cpp|DOA4_RB_ANNOUNCE(m.base + a[3], 4);|1|not-a-write|announce of the next line
+src/retail/rpo_net.cpp|Put32(m.base + a[3], GameAddressOf(*n));|1|announced|0.3.9 guest write announced on previous line
+src/retail/rpo_net.cpp|DOA4_RB_ANNOUNCE(m.base + a[2], x.size());|1|not-a-write|announce of the next line
+src/retail/rpo_net.cpp|std::memcpy(m.base + a[2], x.data(), x.size());|1|announced|0.3.9 guest write announced on previous line
+src/retail/rpo_wire.cpp|if (p) std::copy(p, p + N, out->begin());|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/rollback/rb_rewind.cpp|v = std::min<uint64_t>(v * base + d, 0x100000000ull);|1|host-buffer|host-only buffer or arithmetic (not guest memory)
+src/rollback/rb_rung2_glue.cpp|std::memcpy(p + off, in + done, chunk);|1|control|rung 2 D3D counter write-back through save view at load (other threads parked)
+src/rollback/rb_rung2_glue.cpp|std::memcpy(rec.data() + done, p + off, chunk);|1|read|rung 2 D3D counter snapshot read
+src/doa2u_surface.cpp|void WriteVertices(std::span<uint8_t> stream,size_t stride,size_t po,size_t no,|1|not-a-write|helper definition; its caller doa2u_runtime.cpp announces the target span
+src/doa2u_surface.h|void WriteVertices(std::span<uint8_t> stream, size_t stride,|1|not-a-write|helper declaration; its caller doa2u_runtime.cpp announces the target span
+src/doa4_afs_overlay.cpp|void Put32(uint8_t* p, uint32_t v) {|1|not-a-write|helper definition (host-only AFS overlay header/name vector)
+src/doa4_afs_overlay.cpp|Put32(&o->header_[4], total);|1|host-buffer|host-only AFS overlay header/name vector
+src/doa4_afs_overlay.cpp|Put32(&o->header_[8 + 8 * size_t(i)], uint32_t(o->entry_offsets_[i]));|1|host-buffer|host-only AFS overlay header/name vector
+src/doa4_afs_overlay.cpp|Put32(&o->header_[12 + 8 * size_t(i)], uint32_t(o->entry_sizes_[i]));|1|host-buffer|host-only AFS overlay header/name vector
+src/doa4_afs_overlay.cpp|Put32(&o->names_[0x30 * size_t(i) + 44], words[i]);|1|host-buffer|host-only AFS overlay header/name vector
+src/doa4_afs_overlay.cpp|Put32(&o->header_[8 + 8 * size_t(total)], uint32_t(names_at));|1|host-buffer|host-only AFS overlay header/name vector
+src/doa4_afs_overlay.cpp|Put32(&o->header_[12 + 8 * size_t(total)], names_size);|1|host-buffer|host-only AFS overlay header/name vector
+src/doa4_alpha_colours.h|inline void Put32(const GuestBytes& g, uint32_t a, uint32_t v) {|1|not-a-write|helper definition; writes through GuestBytes backing (announced at backing)
+src/doa4_alpha_colours.h|for (uint32_t i = 0; i < 4; ++i) detail::Put32(g, kRefract + 4 * i, std::bit_cast<uint32_t>(row.refract[i]));|1|backing-user|writes through GuestBytes backing (announced at backing)
+src/doa4_alpha_colours.h|detail::Put32(g, kRefractGuard, s.refract[4] | 1u);|1|backing-user|writes through GuestBytes backing (announced at backing)
+src/doa4_alpha_colours.h|for (uint32_t i = 0; i < 4; ++i) detail::Put32(g, kOutline + 4 * i, std::bit_cast<uint32_t>(row.outline[i]));|1|backing-user|writes through GuestBytes backing (announced at backing)
+src/doa4_alpha_colours.h|for (uint32_t i = 0; i < 5; ++i) detail::Put32(g, kRefract + 4 * i, s.refract[i]);|1|backing-user|writes through GuestBytes backing (announced at backing)
+src/doa4_alpha_colours.h|for (uint32_t i = 0; i < 4; ++i) detail::Put32(g, kOutline + 4 * i, s.outline[i]);|1|backing-user|writes through GuestBytes backing (announced at backing)
+src/doa4_alpha_colours.h|for (uint32_t i = 0; i < 4; ++i) detail::Put32(g, kTrailWords[i], t.w[i]);|1|backing-user|writes through GuestBytes backing (announced at backing)
+src/doa4_alpha_select.h|void Put32(Mem& mem, uint32_t a, uint32_t v) {|1|not-a-write|helper definition; writes through Mem::Put8 backing (announced in doa4_alpha_select_hooks.cpp)
+src/doa4_alpha_select.h|detail::Put32(mem, h, a.object);|1|backing-user|writes through Mem::Put8 backing (announced in doa4_alpha_select_hooks.cpp)
+src/doa4_alpha_select.h|detail::Put32(mem, h + 4, a.node);|1|backing-user|writes through Mem::Put8 backing (announced in doa4_alpha_select_hooks.cpp)
+src/doa4_alpha_select.h|detail::Put32(mem, h + 8, a.flag);|1|backing-user|writes through Mem::Put8 backing (announced in doa4_alpha_select_hooks.cpp)
+src/doa4_alpha_select.h|detail::Put32(mem, a.node + 4, 0);|1|backing-user|writes through Mem::Put8 backing (announced in doa4_alpha_select_hooks.cpp)
+src/doa4_alpha_select.h|detail::Put32(mem, a.object + 4, 0);|1|backing-user|writes through Mem::Put8 backing (announced in doa4_alpha_select_hooks.cpp)
+src/doa4_alpha_select.h|detail::Put32(mem, kAuras + kAuraHandleBytes * slot, 0);|1|backing-user|writes through Mem::Put8 backing (announced in doa4_alpha_select_hooks.cpp)
+src/doa4_alpha_select_hooks.cpp|void Put32(uint8_t* base, uint32_t a, uint32_t v) {|1|not-a-write|helper definition; Put32 announces every 4-byte guest write via DOA4_RB_ANNOUNCE(base + a, 4)
+src/doa4_alpha_select_hooks.cpp|Put32(base, a + 4 * i, u);|1|backing-user|Put32 announces every 4-byte guest write via DOA4_RB_ANNOUNCE(base + a, 4)
+src/doa4_alpha_select_hooks.cpp|Put32(base, sp, r1.u32);|1|backing-user|Put32 announces every 4-byte guest write via DOA4_RB_ANNOUNCE(base + a, 4)
+src/doa4_alpha_select_hooks.cpp|Put32(base, device + as::kDeviceScissorOn, on);|1|backing-user|Put32 announces every 4-byte guest write via DOA4_RB_ANNOUNCE(base + a, 4)
+src/doa4_alpha_select_hooks.cpp|for (uint32_t i = 0; i < 4; ++i) Put32(base, frame.sp + 96 + 4 * i, rect[i]);|1|backing-user|Put32 announces every 4-byte guest write via DOA4_RB_ANNOUNCE(base + a, 4)
+src/doa4_alpha_select_hooks.cpp|Put32(base, as::kGate, 1);|1|backing-user|Put32 announces every 4-byte guest write via DOA4_RB_ANNOUNCE(base + a, 4)
+src/doa4_alpha_select_hooks.cpp|Put32(base, as::kViewport, 0);|1|backing-user|Put32 announces every 4-byte guest write via DOA4_RB_ANNOUNCE(base + a, 4)
+src/doa4_alpha_select_hooks.cpp|Put32(base, as::kViewport + 4, 0);|1|backing-user|Put32 announces every 4-byte guest write via DOA4_RB_ANNOUNCE(base + a, 4)
+src/doa4_alpha_select_hooks.cpp|Put32(base, as::kViewport + 8, uint32_t(call.screen.w));|1|backing-user|Put32 announces every 4-byte guest write via DOA4_RB_ANNOUNCE(base + a, 4)
+src/doa4_alpha_select_hooks.cpp|Put32(base, as::kViewport + 12, uint32_t(call.screen.h));|1|backing-user|Put32 announces every 4-byte guest write via DOA4_RB_ANNOUNCE(base + a, 4)
+src/doa4_alpha_select_hooks.cpp|Put32(base, as::kGate, call.gate);|1|backing-user|Put32 announces every 4-byte guest write via DOA4_RB_ANNOUNCE(base + a, 4)
+src/doa4_suitconv_bust.cpp|void Put32(std::vector<uint8_t>& b, size_t at, uint64_t v) {|1|not-a-write|helper definition (host-only suitconv vector buffer)
+src/doa4_suitconv_bust.cpp|void Put32F(std::vector<uint8_t>& b, size_t at, double x) { Put32(b, at, std::bit_cast<uint32_t>(num::PackF32(x))); }|1|host-buffer|host-only suitconv vector buffer
+src/doa4_suitconv_bust.cpp|Put32(b, b.size() - 4, v);|1|host-buffer|host-only suitconv vector buffer
+src/doa4_suitconv_bust.cpp|Put32(mpp, 4, 1);|1|host-buffer|host-only suitconv vector buffer
+src/doa4_suitconv_bust.cpp|Put32(mpp, 12, static_cast<uint64_t>(chest));|1|host-buffer|host-only suitconv vector buffer
+src/doa4_suitconv_bust.cpp|Put32(mpp, 16, 0);|1|host-buffer|host-only suitconv vector buffer
+src/doa4_suitconv_bust.cpp|Put32(mpp, 20, 3);|1|host-buffer|host-only suitconv vector buffer
+src/doa4_suitconv_bust.cpp|Put32(mpp, 24, 0x50);|1|host-buffer|host-only suitconv vector buffer
+src/doa4_suitconv_bust.cpp|Put32(mpp, 0x28, 0x44583242);|1|host-buffer|host-only suitconv vector buffer
+src/doa4_suitconv_bust.cpp|Put32(mpp, 0x2C, words.size());|1|host-buffer|host-only suitconv vector buffer
+src/doa4_suitconv_bust.cpp|Put32(mpp, 28 + 4 * i, at);|1|host-buffer|host-only suitconv vector buffer
+src/doa4_suitconv_bust.cpp|Put32(mpp, 0x40, at);|1|host-buffer|host-only suitconv vector buffer
+src/doa4_suitconv_bust.cpp|Put32(mpp, 0x44, pins->size());|1|host-buffer|host-only suitconv vector buffer
+src/doa4_suitconv_bust.cpp|Put32(mpv, 4, 1);|1|host-buffer|host-only suitconv vector buffer
+src/doa4_suitconv_bust.cpp|Put32(mpv, 12, 5);|1|host-buffer|host-only suitconv vector buffer
+src/doa4_suitconv_bust.cpp|Put32(mpv, 32, 5);|1|host-buffer|host-only suitconv vector buffer
+src/doa4_suitconv_bust.cpp|Put32(mpv, 36 + 4 * static_cast<size_t>(index), at);|1|host-buffer|host-only suitconv vector buffer
+src/doa4_suitconv_hands.cpp|void Put32(std::vector<uint8_t>& b, size_t at, uint64_t v) {|1|not-a-write|helper definition (host-only suitconv vector buffer)
+src/doa4_suitconv_hands.cpp|Put32(mpp, 4, 1);|1|host-buffer|host-only suitconv vector buffer
+src/doa4_suitconv_hands.cpp|Put32(mpp, 12, static_cast<uint64_t>(oid));|1|host-buffer|host-only suitconv vector buffer
+src/doa4_suitconv_hands.cpp|Put32(mpp, 16, 2);|1|host-buffer|host-only suitconv vector buffer
+src/doa4_suitconv_hands.cpp|Put32(mpp, 20, nposes);|1|host-buffer|host-only suitconv vector buffer
+src/doa4_suitconv_hands.cpp|Put32(mpp, 24, head);|1|host-buffer|host-only suitconv vector buffer
+src/doa4_suitconv_hands.cpp|Put32(mpp, 28 + 4 * i, at);|1|host-buffer|host-only suitconv vector buffer
+src/net/np_portmap_pure.cpp|void Put32(uint8_t* p, uint32_t v) {|1|not-a-write|helper definition (host-only PCP/NAT-PMP packet buffer (std::array))
+src/net/np_portmap_pure.cpp|Put32(&b[4], m.lifetime_s);|1|host-buffer|host-only PCP/NAT-PMP packet buffer (std::array)
+src/net/np_portmap_pure.cpp|Put32(&b[8], lifetime_s);|1|host-buffer|host-only PCP/NAT-PMP packet buffer (std::array)
+src/retail/rp_enum.h|inline void Put32(std::vector<uint8_t>& b, size_t at, uint32_t v) {|1|not-a-write|helper definition (host-only reply.bytes vector buffer)
+src/retail/rp_enum.h|detail::Put32(reply.bytes, view + 4, page_total ? std::max(*page_total, num_rows) : num_rows);|1|host-buffer|host-only reply.bytes vector buffer
+src/retail/rp_enum.h|if (detail::Be32(reply.bytes, rank) == 0) detail::Put32(reply.bytes, rank, 1);|1|host-buffer|host-only reply.bytes vector buffer
+src/retail/rp_net.cpp|void Put32(std::vector<uint8_t>& b, size_t at, uint32_t v) {|1|not-a-write|helper definition (host-only reply vector buffer)
+src/retail/rp_net.cpp|Put32(b, 0, uint32_t(data.size()));|1|host-buffer|host-only reply vector buffer
+src/retail/rp_net.cpp|Put32(b, 4, 0);  // nothing pending|1|host-buffer|host-only reply vector buffer
+src/retail/rp_net.cpp|Put32(b, info + 8, at + uint32_t(next));|1|host-buffer|host-only reply vector buffer
+src/retail/rp_net.cpp|Put32(b, info + 16, kBitsPerSec);|1|host-buffer|host-only reply vector buffer
+src/retail/rp_net.cpp|Put32(b, info + 20, kBitsPerSec);|1|host-buffer|host-only reply vector buffer
+src/retail/rp_session.cpp|void Put32(uint8_t* p, uint32_t v) {|1|not-a-write|helper definition (host-only reply.bytes vector buffer)
+src/retail/rp_session.cpp|Put32(p, uint32_t(v >> 32));|1|host-buffer|host-only reply.bytes vector buffer
+src/retail/rp_session.cpp|Put32(p + 4, uint32_t(v));|1|host-buffer|host-only reply.bytes vector buffer
+src/retail/rp_session.cpp|Put32(out, uint32_t(k));|1|host-buffer|host-only reply.bytes vector buffer
+src/retail/rp_session.cpp|Put32(out + 4, r.results_ptr + kHeaderSize);|1|host-buffer|host-only reply.bytes vector buffer
+src/retail/rp_session.cpp|Put32(res + 60, s.open_public);|1|host-buffer|host-only reply.bytes vector buffer
+src/retail/rp_session.cpp|Put32(res + 64, s.open_private);|1|host-buffer|host-only reply.bytes vector buffer
+src/retail/rp_session.cpp|Put32(res + 68, s.filled_public);|1|host-buffer|host-only reply.bytes vector buffer
+src/retail/rp_session.cpp|Put32(res + 72, s.filled_private);|1|host-buffer|host-only reply.bytes vector buffer
+src/retail/rp_session.cpp|Put32(res + 76, uint32_t(s.properties.size()));|1|host-buffer|host-only reply.bytes vector buffer
+src/retail/rp_session.cpp|Put32(res + 80, uint32_t(s.contexts.size()));|1|host-buffer|host-only reply.bytes vector buffer
+src/retail/rp_session.cpp|Put32(res + 88, r.results_ptr + at);|1|host-buffer|host-only reply.bytes vector buffer
+src/retail/rp_session.cpp|Put32(out + at, id);|1|host-buffer|host-only reply.bytes vector buffer
+src/retail/rp_session.cpp|Put32(out + at + 4, value);|1|host-buffer|host-only reply.bytes vector buffer
+src/retail/rp_session.cpp|Put32(res + 84, r.results_ptr + at);|1|host-buffer|host-only reply.bytes vector buffer
+src/retail/rp_session.cpp|Put32(out + at, id);|2|host-buffer|host-only reply.bytes vector buffer
+src/retail/rp_stats.cpp|void Put32(std::vector<uint8_t>& b, size_t at, uint32_t v) {|1|not-a-write|helper definition (host-only reply vector buffer)
+src/retail/rp_stats.cpp|Put32(b, at, uint32_t(v >> 32));|1|host-buffer|host-only reply vector buffer
+src/retail/rp_stats.cpp|Put32(b, at + 4, uint32_t(v));|1|host-buffer|host-only reply vector buffer
+src/retail/rp_stats.cpp|Put32(b, header, uint32_t(views.size()));|1|host-buffer|host-only reply vector buffer
+src/retail/rp_stats.cpp|Put32(b, header + 4, r.results_ptr + uint32_t(*view_at));|1|host-buffer|host-only reply vector buffer
+src/retail/rp_stats.cpp|Put32(b, at, views[v].id);|1|host-buffer|host-only reply vector buffer
+src/retail/rp_stats.cpp|Put32(b, at + 4, 0);  // total_view_rows: an empty leaderboard|1|host-buffer|host-only reply vector buffer
+src/retail/rp_stats.cpp|Put32(b, at + 8, uint32_t(count));|1|host-buffer|host-only reply vector buffer
+src/retail/rp_stats.cpp|Put32(b, at + 12, r.results_ptr + uint32_t(rows_at));|1|host-buffer|host-only reply vector buffer
+src/retail/rp_stats.cpp|Put32(b, row + 8, list[i].values.rank);|1|host-buffer|host-only reply vector buffer
+src/retail/rp_stats.cpp|Put32(b, row + 40, uint32_t(cols.size()));|1|host-buffer|host-only reply vector buffer
+src/retail/rp_stats.cpp|Put32(b, row + 44, r.results_ptr + uint32_t(*columns_at[i]));|1|host-buffer|host-only reply vector buffer
+src/retail/rp_storage.cpp|void Put32(std::vector<uint8_t>& b, size_t at, uint32_t v) {|1|not-a-write|helper definition (host-only reply vector buffer)
+src/retail/rp_storage.cpp|Put32(b, 0, 0);                                         // total_num_items|1|host-buffer|host-only reply vector buffer
+src/retail/rp_storage.cpp|Put32(b, 4, 0);                                         // num_items_returned|1|host-buffer|host-only reply vector buffer
+src/retail/rp_storage.cpp|Put32(b, 8, task->results_ptr + kEnumResultsSize);      // items_ptr|1|host-buffer|host-only reply vector buffer
+src/dead_or_alive_4_app.h|if (membase.TranslateVirtual<uint8_t*>(0) != nullptr) {|1|read|v0.13 membase TranslateVirtual read/check
+src/dead_or_alive_4_app.h|const uint8_t* kmax = membase.TranslateVirtual<uint8_t*>(doa4::costume_lists::kMax);|1|read|v0.13 membase TranslateVirtual read/check
+src/dead_or_alive_4_app.h|membase.TranslateVirtual<uint32_t*>(doa4::costumes::kListTable + 4u * uint32_t(c));|1|read|v0.13 membase TranslateVirtual read/check
+src/dead_or_alive_4_app.h|const uint8_t* list_bytes = list_ptr ? membase.TranslateVirtual<uint8_t*>(list_ptr) : nullptr;|1|read|v0.13 membase TranslateVirtual read/check
+src/dead_or_alive_4_app.h|membase.TranslateVirtual<uint32_t*>(doa4::costumes::kVarTable + 4u * uint32_t(c));|1|read|v0.13 membase TranslateVirtual read/check
+src/dead_or_alive_4_app.h|const uint8_t* var_bytes = var_ptr ? membase.TranslateVirtual<uint8_t*>(var_ptr) : nullptr;|1|read|v0.13 membase TranslateVirtual read/check
+src/dead_or_alive_4_app.h|const uint8_t* cells = membase.TranslateVirtual<uint8_t*>(kSelectCells);|1|read|v0.13 membase TranslateVirtual read/check
+src/dead_or_alive_4_app.h|const uint8_t* stand_in = membase.TranslateVirtual<uint8_t*>(doa4::tweaks::kSelectStandIn);|1|read|v0.13 membase TranslateVirtual read/check
+src/dead_or_alive_4_app.h|const uint8_t* chars = membase.TranslateVirtual<uint8_t*>(doa4::unlocks::kProfileIndexToChar);|1|read|v0.13 membase TranslateVirtual read/check
+src/dead_or_alive_4_app.h|if (!memory || membase.TranslateVirtual<uint8_t*>(0) == nullptr) {|1|read|v0.13 membase TranslateVirtual read/check
+src/dead_or_alive_4_app.h|return *membase.TranslateVirtual<uint8_t*>(address);|1|read|v0.13 membase TranslateVirtual read/check
+src/dead_or_alive_4_app.h|guest_.write = [membase](uint32_t address, uint8_t value) {|1|not-a-write|GuestBytes write lambda header; write is announced inside
+src/dead_or_alive_4_app.h|DOA4_RB_ANNOUNCE(membase.TranslateVirtual<uint8_t*>(address), 1);|1|not-a-write|announce of the next line
+src/dead_or_alive_4_app.h|*membase.TranslateVirtual<uint8_t*>(address) = value;|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/dead_or_alive_4_app.h|guest_.write_be32 = [membase](uint32_t address, uint32_t value) {|1|not-a-write|GuestBytes write lambda header; write is announced inside
+src/dead_or_alive_4_app.h|DOA4_RB_ANNOUNCE(membase.TranslateVirtual<uint32_t*>(address), 4);|1|not-a-write|announce of the next line
+src/dead_or_alive_4_app.h|*membase.TranslateVirtual<uint32_t*>(address) = _byteswap_ulong(value);|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/dead_or_alive_4_app.h|DOA4_RB_ANNOUNCE(membase.TranslateVirtual<uint32_t*>(address), 4);|2|not-a-write|announce of the next line
+src/dead_or_alive_4_app.h|*membase.TranslateVirtual<uint32_t*>(address) = std::byteswap(value);|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/dead_or_alive_4_app.h|const uint8_t* ptr = membase.TranslateVirtual<uint8_t*>(addr);|1|read|v0.13 membase TranslateVirtual read/check
+src/doa2u_guest_accessory.cpp|const auto saved=ctx;const auto host=ctx.fpscr.GetCSR();std::array<uint8_t,64> matrix{};std::memcpy(matrix.data(),base+0x8319F2C0,64);|1|read|v0.13/0.4.0 read of guest memory
+src/doa2u_guest_accessory.cpp|~Restore(){ctx=saved;ctx.fpscr.SetCSR(host);DOA4_RB_ANNOUNCE(base+0x8319F2C0,64);std::memcpy(base+0x8319F2C0,matrix.data(),64);}} restore{ctx,saved,host,base,matrix};|1|announced|announced on the same line (v0.13/0.4.0 port)
+src/doa2u_guest_effects.cpp|const auto saved=ctx;const auto host=ctx.fpscr.GetCSR();std::array<uint8_t,64> old;std::memcpy(old.data(),base+0x8319F2C0,64);|1|read|v0.13/0.4.0 read of guest memory
+src/doa2u_guest_effects.cpp|struct Restore{PPCContext& c;PPCContext saved;uint32_t host;uint8_t* base;std::array<uint8_t,64>& m;~Restore(){c=saved;c.fpscr.SetCSR(host);DOA4_RB_ANNOUNCE(base+0x8319F2C0,64);std::memcpy(base+0x8319F2C0,m.data(),64);}} restore{ctx,saved,host,base,old};|1|announced|announced on the same line (v0.13/0.4.0 port)
+src/doa4_doa2u_hooks.cpp|const uint32_t c = base[s + sel::kCharacterOffset];|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_doa2u_hooks.cpp|costume = int(base[s + sel::kCursorCostumeOffset + c]);|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_file_readers.cpp|REX_STACK_STORE_U32(ea, ctx.r1.u32);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_file_readers.cpp|REX_STACK_STORE_U32(ea, ctx.r1.u32);|2|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_file_readers.cpp|REX_STACK_STORE_U32(ctx.r1.u32 + -8, ctx.r12.u32);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_file_readers.cpp|REX_STACK_STORE_U64(ctx.r1.u32 + -24, ctx.r30.u64);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_file_readers.cpp|REX_STACK_STORE_U64(ctx.r1.u32 + -16, ctx.r31.u64);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_file_readers.cpp|REX_STACK_STORE_U32(ea, ctx.r1.u32);|3|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_file_readers.cpp|REX_STACK_STORE_U32(ea, ctx.r1.u32);|4|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_sdk.cpp|return rt->GetMembase().TranslateVirtual<uint8_t*>(0);|1|not-a-write|Membase() helper returning virtual_membase pointer
+src/doa4_select_drawer.cpp|REX_STACK_STORE_U64(ctx.r1.u32 + -104, ctx.f30.u64);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_select_drawer.cpp|REX_STACK_STORE_U64(ctx.r1.u32 + -96, ctx.f31.u64);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_select_drawer.cpp|REX_STACK_STORE_U32(ea, ctx.r1.u32);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_select_drawer.cpp|REX_STACK_STORE_U32(ctx.r1.u32 + 116, ctx.r10.u32);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_select_drawer.cpp|REX_STACK_STORE_U8(ctx.r1.u32 + 116, ctx.r10.u8);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_select_drawer.cpp|REX_STACK_STORE_U32(ctx.r1.u32 + 108, temp.u32);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_select_drawer.cpp|REX_STACK_STORE_U32(ctx.r1.u32 + 112, temp.u32);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_select_drawer.cpp|REX_STACK_STORE_U16(ctx.r1.u32 + 96, ctx.r3.u16);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_select_drawer.cpp|REX_STACK_STORE_U16(ctx.r1.u32 + 98, ctx.r9.u16);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_select_drawer.cpp|REX_STACK_STORE_U32(ctx.r1.u32 + 100, ctx.r27.u32);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_select_drawer.cpp|REX_STACK_STORE_U8(ctx.r1.u32 + 119, ctx.r7.u8);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_select_drawer.cpp|REX_STACK_STORE_U32(ctx.r1.u32 + 128, ctx.r6.u32);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_select_drawer.cpp|REX_STACK_STORE_U32(ctx.r1.u32 + 120, temp.u32);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_select_drawer.cpp|REX_STACK_STORE_U32(ctx.r1.u32 + 124, temp.u32);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_select_drawer.cpp|REX_STACK_STORE_U8(ctx.r1.u32 + 117, ctx.r5.u8);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_select_drawer.cpp|REX_STACK_STORE_U64(ctx.r1.u32 + 80, ctx.r4.u64);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_select_drawer.cpp|REX_STACK_STORE_U64(ctx.r1.u32 + 88, ctx.r3.u64);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_select_drawer.cpp|REX_STACK_STORE_U32(ctx.r1.u32 + 100, ctx.r11.u32);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_select_drawer.cpp|REX_STACK_STORE_U8(ctx.r1.u32 + 128, ctx.r22.u8);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_select_drawer.cpp|REX_STACK_STORE_U8(ctx.r1.u32 + 128, ctx.r23.u8);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_select_drawer.cpp|REX_STACK_STORE_U32(ctx.r1.u32 + 120, temp.u32);|2|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_select_drawer.cpp|REX_STACK_STORE_U32(ctx.r1.u32 + 124, temp.u32);|2|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_suits_hooks.cpp|return (uint32_t(base[a]) << 24) | (uint32_t(base[a + 1]) << 16) | (uint32_t(base[a + 2]) << 8) ||1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|uint32_t(base[a + 3]);|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|for (uint32_t i = 0; i < 8; ++i) v = (v << 8) | uint64_t(base[a + i]);|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|return gate::InRoom() && Be32Bytes(base, kOnlineWord) != 0 && base[kRoomBase + kRoomModeOffset] != 2;|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|base[kIsTagByte] != 0, (base[kRoomBase + kRoomSwapOffset] & 1u) != 0, (base[kTeam2pBytes] & 1u) != 0,|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|(base[kTeam2pBytes + 1] & 1u) != 0, Be32Bytes(base, kRoomBase + kRoomMemberCountOffset),|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|gate::WriteRoomRow(std::span<uint8_t>(base + row, doa4::costumes::kCountCopyRow), *f.select, *f.max, cat);|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|uint32_t(base[doa4::suits::kSelectSwitch]), rex::platform::GetCallerSystemThreadID());|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + GridOf(p), gate::kGridBytes);|1|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|gate::WriteFixedGrid(std::span<uint8_t>(base + GridOf(p), gate::kGridBytes), *fixed.select);|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|const std::span<uint8_t> row_span(base + RowOf(p), doa4::costumes::kCountCopyRow);|1|not-a-write|span over guest count-copy row; WriteRoomRow/WriteSharedRoomRow announce before writing
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + RowOf(p), doa4::costumes::kCountCopyRow);|1|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|gate::WriteRoomRow(row_span, *fixed.select, *fixed.max, local_cat ? &*local_cat : nullptr);|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + RowOf(p), doa4::costumes::kCountCopyRow);|2|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|gate::WriteSharedRoomRow(row_span, *fixed.select, *fixed.max, peer_cat ? &*peer_cat : nullptr);|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + RowOf(p), doa4::costumes::kCountCopyRow);|3|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|gate::WriteSharedRoomRow(row_span, *fixed.select, *fixed.max, nullptr);|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + RowOf(p), doa4::costumes::kCountCopyRow);|4|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|gate::WriteRoomRow(row_span, *fixed.select, *fixed.max, local_cat ? &*local_cat : nullptr);|2|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|gate::WriteRoomSnapshot(snapshot, *fixed.select, *fixed.max, local_cat ? &*local_cat : nullptr);|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + addr, std::bit_cast<uint32_t>(v));|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, costume);|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + enter.picker + qp::kCountOffset, count);|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + enter.picker + qp::kCostumeOffset, cos);|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint16_t>(base + str + uint32_t(i) * 2u, uint16_t(uint8_t(text[i])));|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint16_t>(base + str + uint32_t(len) * 2u, 0u);|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint16_t>(base + draw + 0u, 36u);|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint16_t>(base + draw + 2u, 264u);|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + draw + 4u, str);|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + draw + 16u, 0xFFFFFFFFu);|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + draw + 20u, 1);|1|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|base[draw + 20u] = 64u;    // 0x40: horizontally centered|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + draw + 21u, 1);|1|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|base[draw + 21u] = 3u;     // layer 3 (matching sub_8253A028 and sub_8253A160)|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + draw + 22u, 1);|1|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|base[draw + 22u] = 0x21u;  // font 0 / flags (matching sub_8253A028)|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + draw + 23u, 1);|1|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|base[draw + 23u] = 0x30u;  // visible flags (matching sub_8253A028)|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + kSelectGrids, gate::kGridBytes);|1|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|gate::WriteFixedGrid(std::span<uint8_t>(base + kSelectGrids, gate::kGridBytes), *fixed.select);|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|const doa4::GuestBytes guest{[base](uint32_t a) { return base[a]; }, {}};|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + pad_rec + qp::kPadPressedOffset, 0u);|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + pad_rec + qp::kPadDirRepeatOffset, 0u);|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + pad_rec + qp::kPadPressedOffset, pressed);|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + pad_rec + qp::kPadDirRepeatOffset, dir_repeat);|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + picker + qp::kVariantOffset, uint32_t(folded_variant));|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + picker + qp::kPrevCostumeOffset, costume);|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + picker + qp::kStateOffset, 4u);|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|const bool is_random = base[picker + qp::kRandomFlagOffset] != 0;|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|const doa4::GuestBytes guest{[base](uint32_t a) { return base[a]; }, {}};|2|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + picker + qp::kVariantOffset, uint32_t(resolved));|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCellOffset, cell);|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCharOffset, uint32_t(pick.character));|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCountOffset, count);|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, costume);|2|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + picker + qp::kVariantOffset, 0u);|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + picker + qp::kRandomFlagOffset, 1);|1|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|base[picker + qp::kRandomFlagOffset] = 1u;|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|const doa4::GuestBytes guest{[base](uint32_t a) { return base[a]; }, {}};|3|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, qp::kNativeSpriteLimit);|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, costume);|3|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/doa4_suits_hooks.cpp|const uint8_t local_max = base[doa4::costume_lists::kMax + uint32_t(character)];|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|base[variant_addr]);|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + variant_addr, 1);|1|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|base[variant_addr] = *fix;|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|roster.slots[t][i].character = base[entry + 11u];|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|roster.slots[t][i].owner_model = base[entry + 12u];|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + entry + 12u, 1);|1|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|base[entry + 12u] = res.local_models[t][i];|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + entry + 12u, 1);|2|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|base[entry + 12u] = roster.slots[t][i].owner_model;|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + entry + 12u, 1);|3|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|base[entry + 12u] = res.local_models[t][i];|2|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + entry + 12u, 1);|4|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|base[entry + 12u] = roster.slots[t][i].owner_model;|2|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|base[team_base + i * 5u] == roster.slots[t][i].character) {|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + team_base + i * 5u + 1u, 1);|1|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|base[team_base + i * 5u + 1u] = res.local_models[t][i];|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|const uint8_t prev_state = base[kTeamBattleState + 2u];|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|base[team_base + 1u + i] == roster.slots[t][i].character) {|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + team_base + 16u + i, 1);|1|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|base[team_base + 16u + i] = res.local_models[t][i];|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|if (prev_state <= 2u && base[kTeamBattleState + 2u] != 1u) {|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|const bool is_mode3 = base[kRoomBase + kRoomModeOffset] == 2;|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|const uint8_t c = base[entry + 11];|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|const uint8_t m = base[entry + 12];|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|if (base[kGameModeByte] != 8 && IsRoomHost(ctx, base)) {|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|if (mode3_valid[ws] && base[pair] == mode3_char[ws]) {|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + pair + 1, 1);|1|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|base[pair + 1] = mode3_model[ws];|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|if (shared_owner_models[ws] != 255u && base[pair] < cat::kCharCount) {|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + pair + 1, 1);|2|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|base[pair + 1] = shared_owner_models[ws];|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|const bool is_tag = base[kIsTagByte] != 0;|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|const bool swap = (base[kRoomBase + kRoomSwapOffset] & 1u) != 0;|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|const bool team0_2p = (base[kTeam2pBytes] & 1u) != 0;|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|const bool team1_2p = (base[kTeam2pBytes + 1] & 1u) != 0;|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|slots[s].character = base[pair];|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|slots[s].owner_model = base[pair + 1];|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + kRoomBase + kRoomActiveFightersOffset + s * 2u + 1u, 1);|1|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|base[kRoomBase + kRoomActiveFightersOffset + s * 2u + 1u] = res.local_models[s];|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + kRoomBase + kRoomActiveFightersOffset + s * 2u + 1u, 1);|2|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|base[kRoomBase + kRoomActiveFightersOffset + s * 2u + 1u] = slots[s].owner_model;|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|const uint8_t char_id = base[slot2 + 8u];|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|const uint8_t sender_model = base[slot2 + 9u];|1|read|v0.13/0.4.0 read of guest memory
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + slot2 + 9u, 1);|1|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|base[slot2 + 9u] = resolved.model;|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_suits_hooks.cpp|DOA4_RB_ANNOUNCE(base + kRoomBase + kSlot2Offset + 9u, 1);|1|not-a-write|announce of the next line
+src/doa4_suits_hooks.cpp|base[kRoomBase + kSlot2Offset + 9u] = saved_model;|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/doa4_threshold_readers.cpp|REX_STACK_STORE_U32(ea, ctx.r1.u32);|1|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/doa4_threshold_readers.cpp|REX_STACK_STORE_U32(ea, ctx.r1.u32);|2|store-check|reaches the patched dead_or_alive_4_pch.h store check
+src/net/np_session.cpp|return (uint32_t(Xxh3(base + desc_va, hash_len)) & ~3u) | (tag & 3u);|1|read|v0.13/0.4.0 read of guest memory
+src/net/np_session.cpp|s.digest_row[i] = Xxh3(base + r.address, r.length);|1|read|v0.13/0.4.0 read of guest memory
+src/net/np_session.cpp|s.sweep_row[i] = Xxh3(base + lo, kBlock);|1|read|v0.13/0.4.0 read of guest memory
+src/net/np_session.cpp|ss.scene_state = base[doa4::unlocked_fps::kSceneStateAddr];|1|read|v0.13/0.4.0 read of guest memory
+src/net/np_session.cpp|ss.fight_state = base[doa4::unlocked_fps::kFightStateAddr];|1|read|v0.13/0.4.0 read of guest memory
+src/net/np_session.cpp|ss.fight_phase = base[doa4::unlocked_fps::kFightPhaseAddr];|1|read|v0.13/0.4.0 read of guest memory
+src/net/np_session.cpp|ss.pause_flag = base[doa4::unlocked_fps::kPauseFlagAddr];|1|read|v0.13/0.4.0 read of guest memory
+src/net/np_session.cpp|ss.replay_flag = base[doa4::unlocked_fps::kReplayFlagAddr];|1|read|v0.13/0.4.0 read of guest memory
+src/net/np_session.cpp|ss.retail_online = rex::memory::load_and_swap<uint32_t>(base + doa4::unlocked_fps::kRetailOnlineFlagAddr);|1|read|v0.13/0.4.0 read of guest memory
+src/net/np_session.cpp|ss.time_scale = rex::memory::load_and_swap<float>(base + doa4::unlocked_fps::kTimeScaleAddr);|1|read|v0.13/0.4.0 read of guest memory
+src/retail/rp_hash.cpp|std::memcpy(s0, r->side0, kSideLength);|1|host-buffer|host stack copy for model-masked hashing
+src/retail/rp_hash.cpp|std::memcpy(s1, r->side1, kSideLength);|1|host-buffer|host stack copy for model-masked hashing
+src/retail/rp_live.cpp|return doa4::sdk::GuestSpace()->TranslateVirtual<uint8_t*>(address);|1|not-a-write|Host() translation helper
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(buffer_data, item.size());|1|not-a-write|announce of the next line
+src/retail/rp_live.cpp|std::memcpy(buffer_data, item.data(), item.size());|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/retail/rp_live.cpp|rex::memory::store_and_swap<uint32_t>(Host(length), 0u);|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/retail/rp_live.cpp|rex::memory::store_and_swap<uint32_t>(Host(buffer + 16), 0u);|1|helper|store_and_swap reaches memory::store, which announces (include/rex/memory/endian.h)
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(base + dst + 33, 1);|1|not-a-write|announce of the next line
+src/retail/rp_live.cpp|base[dst + 33] = 0;  // Match mode: Winner Stays|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(base + dst + 34, 1);|1|not-a-write|announce of the next line
+src/retail/rp_live.cpp|base[dst + 34] = 0;  // Match type: Single Match|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(base + dst + 35, 1);|1|not-a-write|announce of the next line
+src/retail/rp_live.cpp|base[dst + 35] = 3;  // Time limit: 60s|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(base + dst + 36, 1);|1|not-a-write|announce of the next line
+src/retail/rp_live.cpp|base[dst + 36] = 2;  // Match point: 3 rounds (Best of 5)|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/retail/rp_live.cpp|DOA4_RB_ANNOUNCE(base + dst + 37, 1);|1|not-a-write|announce of the next line
+src/retail/rp_live.cpp|base[dst + 37] = 4;  // Life gauge: Largest|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/retail/rpo_catalog.cpp|std::copy_n(bytes.begin() + std::ptrdiff_t(pos), 20, e.identity.begin());|1|host-buffer|host CatalogEntry identity copy
+src/retail/rpo_costume_gate.cpp|void WriteRoomRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMax& max, const catalog::Catalog* cat) {|1|not-a-write|WriteRoom* / WriteSharedRoomRow definition/declaration; callers announce guest span
+src/retail/rpo_costume_gate.cpp|void WriteSharedRoomRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMax& max,|1|not-a-write|WriteRoom* / WriteSharedRoomRow definition/declaration; callers announce guest span
+src/retail/rpo_costume_gate.cpp|bool WriteRoomSnapshot(std::span<uint8_t> snap, const RetailSelect& s, const RetailMax& max,|1|not-a-write|WriteRoom* / WriteSharedRoomRow definition/declaration; callers announce guest span
+src/retail/rpo_costume_gate.h|void WriteRoomRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMax& max, const catalog::Catalog* cat);|1|not-a-write|WriteRoom* / WriteSharedRoomRow definition/declaration; callers announce guest span
+src/retail/rpo_costume_gate.h|void WriteSharedRoomRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMax& max,|1|not-a-write|WriteRoom* / WriteSharedRoomRow definition/declaration; callers announce guest span
+src/retail/rpo_costume_gate.h|bool WriteRoomSnapshot(std::span<uint8_t> snap, const RetailSelect& s, const RetailMax& max,|1|not-a-write|WriteRoom* / WriteSharedRoomRow definition/declaration; callers announce guest span
+src/retail/rpo_match.cpp|bool ShouldResyncSceneGenerator(bool in_room, bool custom_sync) { return in_room && custom_sync; }|1|not-a-write|predicate ShouldResyncSceneGenerator
+src/retail/rpo_match.h|bool ShouldResyncSceneGenerator(bool in_room, bool custom_sync);|1|not-a-write|predicate ShouldResyncSceneGenerator
+src/retail/rpo_match_hooks.cpp|if (ShouldResyncSceneGenerator(in_room, custom_sync)) {|1|not-a-write|predicate call
+src/retail/rpo_match_hooks.cpp|DOA4_RB_ANNOUNCE(base + doa4::np::kSceneMt, doa4::np::kMtBytes);|1|not-a-write|announce of the next line
+src/retail/rpo_match_hooks.cpp|if (doa4::np::ResyncSceneGenerator(base + doa4::np::kMainMt, netmatch_frame, base + doa4::np::kSceneMt)) {|1|announced|announced on the previous line (v0.13/0.4.0 port)
+src/retail/rpo_ready_hooks.cpp|return rex::memory::load_and_swap<uint32_t>(base + addr);|1|read|v0.13/0.4.0 read of guest memory
+src/retail/rpo_ready_hooks.cpp|return rex::memory::load_and_swap<uint16_t>(base + addr);|1|read|v0.13/0.4.0 read of guest memory
+src/retail/rpo_ready_hooks.cpp|return rex::memory::load_and_swap<uint64_t>(base + addr);|1|read|v0.13/0.4.0 read of guest memory
+src/retail/rpo_ready_hooks.cpp|std::memcpy(buf, base + entry, 16);|1|read|v0.13/0.4.0 read of guest memory
+src/retail/rpo_ready_hooks.cpp|const uint8_t room_mode = rex::memory::load<uint8_t>(base + kRoomObj + 4u);|1|read|v0.13/0.4.0 read of guest memory
+src/retail/rpo_ready_hooks.cpp|const uint8_t queue_gen = rex::memory::load<uint8_t>(base + kRoomObj + 57u);|1|read|v0.13/0.4.0 read of guest memory

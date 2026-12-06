@@ -1,0 +1,43 @@
+# Rung 2's owner table (plan T19 Step 6b; ledger A12, R430 (1)). The rollback exe reads it when DOA4_RB_OWNER_TABLE
+# names this file (np_session.cpp OpenOwnerTable) and writes out/sweep_owner.d4s and out/owner_words.d4w;
+# tools/rb_rung2_compare.py check --owner-table <this file> masks the listed words where the two runs differ inside
+# them. Both parse it by the same rules (src/rollback/rb_owner_table.h ParseOwnerTable and its Python twin).
+#
+# One entry per line:
+#   <address: 8 hex digits> <length: hex> <owner: one token> | <writer text> | <evidence text>
+# exactly ^([0-9A-Fa-f]{8}) ([0-9A-Fa-f]{1,8}) (\S+) \| (.*) \| (.*)$ (one trailing CR stripped). The address is
+# 4-aligned, the length a multiple of 4 in 4..0x1000, the range inside the swept .data 0x82B70000..0x835B0000, no two
+# entries overlap, at most 64 entries. Blank lines and lines starting with '#' are skipped. The table's hash covers
+# the addresses and lengths only (FNV-1a 64 over "%08X %X\n" per entry); the owner and texts are not hashed.
+#
+# The rule: an entry is added only by a ledger ruling with its census (A12 (2), (4)).
+# Entries below are verified by R432 census (D3D fence stamps + present fence pair) and the 0.3.9 rung-2 census
+# (BGM stream play-frame counters in sub_82771650; CRI held boundary-pass counters in 0x829B..0x829E).
+
+82B92AD8 200 audio | sub_829FDB60 XAudio DSP 128-word shuffle noise table | M2 live-rollback census: sub_829FDB60 indexes 0x82B92AD8 + ((r9<<2)&0x1FC), sole callers XAudio DSP sub_82986E00/E68/ED0; outside rb_data_owners.inc
+82FC9398 4 cri | sub_829E1708 CRI server pass counter | census: np_xref 82FC9380..93B0 sole user sub_829E1708 RMW, zero other readers; held in F+1..F+8 (step9=1 if swept in F+1..F+7; diff=0 from F+8 onward)
+830C5A30 4 d3d | fence stamp | R432 census: texture/VB header+4, library fence compare only
+830C5A74 4 d3d | fence stamp | R432 census: texture/VB header+4, library fence compare only
+830C5BFC 4 d3d | fence stamp | R432 census: texture/VB header+4, library fence compare only
+830C6144 4 d3d | fence stamp | R432 census: texture/VB header+4, library fence compare only
+830CA240 200 audio | sub_8249B960/BA98 64-slot 3D positional SFX voice-handle table | M3 review C1 census: sub_8249B960 stores sub_82543A40 voice handles at 0x830CA240..0x830CA43F, sub_8249BA98 polls sub_8277BDA8(voice_pool, handle, 1, 3) to clear finished slots; cosmetic audio handles only
+8310DDEC 4 d3d | fence stamp | R432 census: texture/VB header+4, library fence compare only
+8310DE00 4 d3d | fence stamp | R432 census: texture/VB header+4, library fence compare only
+8319F9D0 230 audio | sub_8276CEA8 sound engine singleton (*0x831A7AC8) | M2 live-rollback census + re/notes/r5_S2.md:39 + r8_G2.md:94: 3D audio listener/mftb/velocity/DSP state in unsaved gap 0x8319F4D0..0x8319FC00; cosmetic audio only
+8319FC64 4 d3d | sub_8276FE60/FFC0 saved D3D RenderTarget0 pointer | M2 live-rollback census: sole writer sub_8276FE60 saves *(device+12552) RT0 process-heap pointer across offscreen pass, sole reader sub_8276FFC0 restores/releases; outside rb_data_owners.inc (gap 0x8319F4D0..0x831A4EF0)
+8319FC7C 4 d3d | fence stamp | R432 census: texture/VB header+4, library fence compare only
+831A2DDC 4 audio | sub_82771650 BGM slot 0 play-frame counter | census: 0x831A2D80+0x5C zero external readers (np_xref + 31432/+100 + .data ptr scan)
+831A2E7C 4 audio | sub_82771650 BGM slot 1 play-frame counter | census: 0x831A2D80+0xFC zero external readers (np_xref + 31432/+100 + .data ptr scan)
+831A2F1C 4 audio | sub_82771650 BGM slot 2 play-frame counter | census: 0x831A2D80+0x19C zero external readers (np_xref + 31432/+100 + .data ptr scan)
+831A3000 1000 audio | sub_8276C450 XACT 8-slot streaming voice bank manager (part 1: header + slots 0..4) | M2 live-rollback census: sole np_xref sub_8276C450 -> *(0x8319F9D0+104), 8*976B slots (sub_8277CBC8) + CS + flag; outside rb_data_owners.inc (gap 0x8319F4D0..0x831A4EF0)
+831A4000 EB0 audio | sub_8276C450 XACT 8-slot streaming voice bank manager (part 2: slots 4..7 + CS + flag) | M2 live-rollback census: sole np_xref sub_8276C450 -> *(0x8319F9D0+104), 8*976B slots (sub_8277CBC8) + CS + flag; outside rb_data_owners.inc (gap 0x8319F4D0..0x831A4EF0)
+831A4EC4 8 audio | sub_8277A8D0 XAudio library manager +4/+8 | M2 live-rollback census: sole ref 0x831A4EC0 in sub_8277A8D0 <- sub_8276C450 <- sub_8276CEA8; outside rb_data_owners.inc (gap 0x8319F4D0..0x831A4EF0)
+8357A140 4 d3d | sub_82765AE0 D3D front/back surface double-buffer index | M2 live-rollback census: 0x83579C28+1304 toggled 0/1 per D3DDevice_Swap; outside rb_data_owners.inc (gap 0x8357A0E4..0x8357A14C); hidden by even 8-frame rewind
+8357A960 8 d3d | present fence pair | R432 census: sub_82765AE0 present fence pair, library only
+8357A968 4 d3d | sub_82765AE0 present fence pair double-buffer index | M2 live-rollback census + re/notes/r5_S2.md:91 [HOST]: xori 1 per D3DDevice_Swap; outside rb_data_owners.inc (gap 0x8357A150..0x8357AEA0); hidden by even 8-frame rewind
+83595408 4 cri | sub_829BF498 CRI group 2 pass counter | census: np_xref 83595400..5430 only sub_829BF140/BF498, zero other readers; held in F+1..F+8 (step9=1 if swept in F+1..F+7; diff=0 from F+8 onward)
+83595410 4 cri | sub_829BF498 CRI group 4 pass counter | census: np_xref 83595400..5430 only sub_829BF140/BF498, zero other readers; held in F+1..F+8 (step9=1 if swept in F+1..F+7; diff=0 from F+8 onward)
+83595418 4 cri | sub_829BF498 CRI group 6 pass counter | census: np_xref 83595400..5430 only sub_829BF140/BF498, zero other readers; held in F+1..F+8 (step9=1 if swept in F+1..F+7; diff=0 from F+8 onward)
+835A2570 4 cri | sub_829D9F68 CRI ADX tick counter | census: np_xref 835A2560..2610 only CRI lib 0x829D..0x829E (sub_829E6958 callers all CRI), zero game readers; held in F+1..F+8 (step9=1 if swept in F+1..F+7; diff=0 from F+8 onward)
+835A25F8 4 cri | sub_829E1708 CRI ADX pass counter | census: np_xref 835A2560..2610 only sub_829D4320/E1708, zero other readers; held in F+1..F+8 (step9=1 if swept in F+1..F+7; diff=0 from F+8 onward)
+835A500C 8 crt | sub_829FFA00 CRT __onexitend/__onexitbegin | M2 live-rollback census: xstart/sub_829FF9A0/829FFA00/82A01B80 atexit table pointers; outside rb_data_owners.inc; lazy static C++ destructor registration increments on rollback re-init

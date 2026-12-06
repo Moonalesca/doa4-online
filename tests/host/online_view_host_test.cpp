@@ -1734,6 +1734,91 @@ static void TestDualPendingOffersDoa2uFirst() {
   }
 }
 
+// M3: rollback UI visibility/locking, in-session status line, and MatchBox rollback telemetry & log deduplication.
+static void TestRollbackViewAndMatchBox() {
+  std::printf("-- TestRollbackViewAndMatchBox\n");
+  // Plain build: rollback_supported=false -> hidden and disabled everywhere
+  {
+    const View plain = Describe(In{});
+    CHECK(!plain.show_rollback);
+    CHECK(!plain.rollback_enabled);
+  }
+  // Rollback build: shown always; enabled offline/hosting/connecting/connected, locked in starting/restarting/session
+  for (State s : {State::kOffline, State::kHosting, State::kConnecting, State::kConnected}) {
+    In in = Open(s, true);
+    in.rollback_supported = true;
+    const View v = Describe(in);
+    CHECK(v.show_rollback);
+    CHECK(v.rollback_enabled);
+  }
+  for (State s : {State::kStarting, State::kRestarting, State::kInSession}) {
+    In in = Open(s, true);
+    in.rollback_supported = true;
+    const View v = Describe(in);
+    CHECK(v.show_rollback);
+    CHECK(!v.rollback_enabled);
+  }
+  {
+    In in;
+    in.rollback_supported = true;
+    in.in_session = true;
+    in.lobby.is_host = true;
+    in.delay = 1;
+    in.ping_ms = 60.0f;
+    in.rollback_window = 8;
+    const View v = Describe(in);
+    CHECK(v.show_rollback);
+    CHECK(!v.rollback_enabled);
+    CHECK_EQ(v.status_line, "In an online session as the host - delay 1 frame (17 ms), ping 60 ms, rollback 8f");
+    in.rollback_window = 0;
+    CHECK_EQ(Describe(in).status_line, "In an online session as the host - delay 1 frame (17 ms), ping 60 ms");
+  }
+  // DescribeMatchBox: rollback_window=0 unchanged; > 0 appends "   Rollback D/Wf"
+  {
+    MatchBoxIn m;
+    m.on = true;
+    m.in_session = true;
+    m.fight_state = 2;
+    m.delay = 1;
+    m.ping_ms = 100u;
+    m.rollback_window = 0;
+    m.rollback_depth = 3;
+    CHECK_EQ(DescribeMatchBox(m).text, "Ping 100 ms   Delay 1 frame");
+    m.rollback_window = 8;
+    CHECK_EQ(DescribeMatchBox(m).text, "Ping 100 ms   Delay 1 frame   Rollback 3/8f");
+    m.ping_ms = std::nullopt;
+    m.rollback_depth = 0;
+    CHECK_EQ(DescribeMatchBox(m).text, "Delay 1 frame   Rollback 0/8f");
+  }
+  // MatchBoxLogLine: logs rb=8 once, ignores rollback_depth jitter, keeps legacy format when rollback_window==0
+  {
+    MatchBoxLog log;
+    MatchBoxIn m;
+    m.on = true;
+    m.in_session = true;
+    m.fight_state = 2;
+    m.delay = 1;
+    m.ping_ms = 100u;
+    m.rollback_window = 8;
+    m.rollback_depth = 0;
+    CHECK_EQ(MatchBoxLogLine(m, DescribeMatchBox(m), &log), "[doa4][NET] match box: shown delay=1 ping=100 rb=8");
+    m.rollback_depth = 3;
+    CHECK_EQ(MatchBoxLogLine(m, DescribeMatchBox(m), &log), "");
+    m.rollback_depth = 8;
+    CHECK_EQ(MatchBoxLogLine(m, DescribeMatchBox(m), &log), "");
+    m.rollback_depth = 0;
+    CHECK_EQ(MatchBoxLogLine(m, DescribeMatchBox(m), &log), "");
+    m.rollback_window = 0;
+    CHECK_EQ(MatchBoxLogLine(m, DescribeMatchBox(m), &log), "[doa4][NET] match box: shown delay=1 ping=100");
+    m.fight_state = 1;
+    CHECK_EQ(MatchBoxLogLine(m, DescribeMatchBox(m), &log), "[doa4][NET] match box: hidden");
+    m.fight_state = 2;
+    m.rollback_window = 6;
+    m.ping_ms = std::nullopt;
+    CHECK_EQ(MatchBoxLogLine(m, DescribeMatchBox(m), &log), "[doa4][NET] match box: shown delay=1 ping=none rb=6");
+  }
+}
+
 int main() {
   TestRpoLineKeepsLobbyControls();
   TestRoomPingLines();
@@ -1784,6 +1869,7 @@ int main() {
   TestQuitConfirmLines();
   TestDoa2uAndDoa3MutuallyExclusive();
   TestDualPendingOffersDoa2uFirst();
+  TestRollbackViewAndMatchBox();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

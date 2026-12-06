@@ -181,7 +181,7 @@ bool Session::Create(const Config& config, Send send, Receive receive) {
   GekkoConfig cfg{};
   cfg.num_players = uint8_t(config.num_players);
   cfg.max_spectators = 0;
-  cfg.input_prediction_window = 0;  // lockstep (R4)
+  cfg.input_prediction_window = config.prediction_window;  // 0 = lockstep (R4); >0 = rollback max window
   cfg.spectator_delay = 0;
   cfg.input_size = exec::kPlayerInputBytes;
   cfg.state_size = sizeof(exec::SaveToken);
@@ -207,6 +207,9 @@ bool Session::Create(const Config& config, Send send, Receive receive) {
   }
   gekko_set_local_delay(im.s, im.local_handle, config.delay);
   gekko_set_disconnect_timeout(im.s, 0);  // R4: no automatic disconnect
+  if (config.prediction_window > 0) {
+    gekko_set_remote_prediction_window(im.s, 0);  // start in lockstep for menus until caller enables fight window
+  }
   return true;
 }
 
@@ -226,6 +229,20 @@ uint32_t Session::sync_responses_dropped() const { return impl_->sync_responses_
 
 int32_t Session::last_remote_input_frame() const { return impl_->last_remote_input; }
 
+void Session::SetPredictionWindow(uint8_t window) {
+  SessionImpl& im = *impl_;
+  if (!im.s) return;
+  Scope scope(&im);
+  gekko_set_remote_prediction_window(im.s, window);
+}
+
+int32_t Session::remote_received_frame() const {
+  SessionImpl& im = *impl_;
+  if (!im.s || im.remote_handle < 0) return -1;
+  Scope scope(&im);
+  return gekko_remote_received_frame(im.s, im.remote_handle);
+}
+
 std::vector<exec::Event> Session::Update() {
   SessionImpl& im = *impl_;
   std::vector<exec::Event> out;
@@ -241,6 +258,7 @@ std::vector<exec::Event> Session::Update() {
         x.kind = exec::Event::kAdvance;
         x.frame = e->data.adv.frame;
         x.inputs.assign(e->data.adv.inputs, e->data.adv.inputs + e->data.adv.input_len);
+        x.rolling_back = e->data.adv.rolling_back;
         break;
       case GekkoSaveEvent:
         x.kind = exec::Event::kSave;

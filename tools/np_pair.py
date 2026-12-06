@@ -844,8 +844,11 @@ class Pair:
 
     def compare(self, host, joiner):
         """(exit code, output lines, first differing digest frame or None) of np_compare.py on the two session folders."""
+        rb_online = all(any(l.startswith("rb online: enabled") for l in s.np_log()) for s in (host, joiner))
         p = subprocess.run([sys.executable, "-I", os.path.join(HERE, "np_compare.py"), host.session_dir(), joiner.session_dir(),
-                            "--allow-unchecked", "--blocks", "0"] + (["--mixed-session"] if getattr(self, "mixed", False) else []),
+                            "--allow-unchecked", "--blocks", "0"] +
+                           (["--mixed-session"] if getattr(self, "mixed", False) else []) +
+                           (["--rollback-session"] if rb_online else []),
                            capture_output=True, text=True, creationflags=CREATE_NO_WINDOW)
         out = (p.stdout + p.stderr).splitlines()
         first = None

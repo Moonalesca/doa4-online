@@ -27,6 +27,19 @@
 #include "doa4_update_notice.h"
 #include "generated/default/dead_or_alive_4_funcs.h"
 #include "net/np_session.h"
+#include "rollback/rb_announce.h"
+#if defined(DOA4_ROLLBACK)
+#include <algorithm>  // T16 fix 1 W12: HostFiberTable's sort and vector, inside the guard (the plain object gains nothing)
+#include <vector>
+
+#include "rollback/rb_driver.h"  // T15: FiberRecordsForRollback's declaration
+#include "rollback/rb_heap.h"
+#if defined(_WIN32)
+#include <rex/savestate.h>
+
+#include "rollback/rb_fiber.h"
+#endif
+#endif
 
 
 namespace {
@@ -207,7 +220,16 @@ uint32_t GuestHeapAllocZero(PPCContext& ctx, uint8_t* base) {
   ctx.r3.s64 = kBypassBufBytes;
   ctx.r4.s64 = 0x64200000;
   ctx.lr = 0;
+#if defined(DOA4_ROLLBACK)
+  {
+    // T12 (ruling H7): this buffer stays in the process heap; the RtlAllocateHeap hook does not route while the
+    // scope lives (cleared on every path out). The call bypasses the XMemAlloc hook, so it carries no allocator ID.
+    const ::doa4::rb::ProcessHeapScope process_heap_only;
+    __imp__sub_827930E0(ctx, base);
+  }
+#else
   __imp__sub_827930E0(ctx, base);
+#endif
   uint32_t addr = (uint32_t)ctx.r3.u64;
 
   ctx.r3.u64 = saved_r3;
@@ -215,6 +237,7 @@ uint32_t GuestHeapAllocZero(PPCContext& ctx, uint8_t* base) {
   ctx.lr = saved_lr;
 
   if (addr) {
+    DOA4_RB_ANNOUNCE(base + addr, kBypassBufBytes);
     std::memset(base + addr, 0, kBypassBufBytes);
   }
   return addr;
@@ -324,6 +347,40 @@ std::unordered_map<uint32_t, std::unique_ptr<GuestFiber>> g_fibers;
 
 }  // namespace
 
+#if defined(DOA4_ROLLBACK)
+// T15 (ledger R214 K4): the registry's records (its keys, the guest fiber records) for the rollback driver's host block
+// (rollback/rb_driver.h). Entries are never erased, so no liveness rule: a record's bytes copied at frame F and written
+// back by a load of F are F's bytes. The premise (T15g fix 1, review W-M2): the guest fiber records live in the game
+// heap, which is listed, so Load(F) has already put back those same bytes (a deleted fiber's record, still registered,
+// included), and R216's committed check skips a page given back. A record in an unlisted heap would be reverted where
+// design 6.4 says memory "stays as it is".
+size_t doa4::rb::FiberRecordsForRollback(uint32_t* out, size_t cap) {
+  std::lock_guard<std::mutex> lk(g_fiber_mu);
+  size_t i = 0;
+  for (const auto& entry : g_fibers) {
+    if (i < cap) out[i] = entry.first;
+    ++i;
+  }
+  return i;
+}
+
+// T16c (rulings Z5, RZ-6; ledger R288): the table itself for the judge (rollback/rb_driver.h), sorted ascending by
+// buf (the map's key): unordered_map order can change on a rehash.
+size_t doa4::rb::HostFiberTable(HostFiberEntry* out, size_t max) {
+  std::lock_guard<std::mutex> lk(g_fiber_mu);
+  const size_t count = g_fibers.size();
+  if (out == nullptr) return count;
+  std::vector<HostFiberEntry> all;
+  all.reserve(count);
+  for (const auto& entry : g_fibers) {
+    all.push_back(HostFiberEntry{entry.first, entry.second->host_fiber, entry.second->is_initial});
+  }
+  std::sort(all.begin(), all.end(), [](const HostFiberEntry& a, const HostFiberEntry& b) { return a.buf < b.buf; });
+  for (size_t i = 0; i < count && i < max; ++i) out[i] = all[i];
+  return count;
+}
+#endif
+
 // Diagnostic heartbeat lives in doa4_debug_hooks.cpp; we just notify it on
 // each successful fiber resume so it can update its per-fiber tables.
 extern "C" bool doa4_fiber_beat_enabled();
@@ -351,7 +408,38 @@ static void DOA4_FIBER_PROC GuestFiberProc(void* param);
 // Host fiber primitives. Windows keeps its Win32 fibers; elsewhere the SDK's
 // rex::thread::Fiber (ucontext), which XThread already uses to convert every
 // guest thread, so Fiber::Current() is set when the swap hook first runs.
-#if defined(_WIN32)
+#if defined(_WIN32) && defined(DOA4_ROLLBACK)
+// The rollback exe (T13, design 6.7, R-14; ledger R166): every guest fiber's host side is a flow of rb_fiber.h, a
+// 1 MiB stack of ours switched by our routine, so SaveFibers / LoadFibers can copy and restore it. The OS thread stays
+// the Win32 fiber XThread::Execute made (xthread.cpp:643-645); GetCurrentFiber() then returns that one handle for
+// every flow, and nothing here reads it. A host fiber handle (GuestFiber::host_fiber, tls_initial_fiber) is a
+// doa4::rb::FlowStack*. Create, delete and FIX 7's restart run under g_fiber_mu; rb_fiber's own registry lock is taken
+// inside them, never the other way round, so no new lock order. The counts (T15g fix 1 F2, ledger R233): kFibNew and
+// kFibDel are counted at the guest CreateFiber / DeleteFiber hooks (rb_list_glue.cpp), not at the host flows here; no
+// counter is bound to rb_fiber's seam (a FIX 7 restart is put back by LoadFibers, so it needs no count).
+void RbFlowEntry(void* param) { GuestFiberProc(param); }
+void RbLogFlowError(const char* line) {
+  REXLOG_ERROR("{}", line);
+  ::rex::log::Flush();  // a guard failure aborts next
+}
+void* HostFiberCreate(GuestFiber* fs) {
+  return doa4::rb::FlowCreate(&RbFlowEntry, fs);
+}
+// No caller in the rollback exe: FIX 7 restarts a flow in place (FlowRestart) instead of deleting it.
+[[maybe_unused]] void HostFiberDelete(void* fiber) { doa4::rb::FlowDelete(static_cast<doa4::rb::FlowStack*>(fiber)); }
+void* HostFiberCurrent() { return doa4::rb::CurrentFlow(); }
+void HostFiberSwitch(void* fiber) { doa4::rb::SwitchTo(static_cast<doa4::rb::FlowStack*>(fiber)); }
+void* HostFiberConvertThread() {
+  // The log seam is bound here: the first call on any thread comes before any create or restart (DoFiberSwap calls
+  // EnsureInitialFiber before GetOrCreateFiber and FIX 7). No Win32 call: the thread's initial flow, made once a thread.
+  // No counting seam (T15g fix 1 F2): the guest fiber hooks count.
+  doa4::rb::SetFlowLog(&RbLogFlowError);
+  return doa4::rb::ConvertThread();
+}
+bool HostFiberDispatched(const GuestFiber* fs) {
+  return fs->host_fiber != nullptr && doa4::rb::FlowUserFlag(static_cast<const doa4::rb::FlowStack*>(fs->host_fiber)) != 0;
+}
+#elif defined(_WIN32)
 // 64 KiB host stack — fibers in DOA4 don't recurse deeply on the host side.
 // (The commit size: the reserve is the exe's default stack reserve.)
 constexpr size_t kHostFiberStack = 64 * 1024;
@@ -386,6 +474,17 @@ void* HostFiberConvertThread() {
   if (!fiber) REXLOG_ERROR("[doa4][Fiber] ConvertCurrentThread FAILED on tid={}", Tid());
   return fiber;
 }
+#endif
+
+// GuestFiberProc's park loop reads tls_initial_fiber after a switch that may come back on another OS thread. In the
+// rollback exe (T13 fix 1, K2, review I1) the read goes through a noinline accessor, so the TLS slot is found again on
+// the thread running then (as rb_fiber.cpp reads its own thread_locals; observation 0919): the compiler hoisted the
+// slot's address out of the loop. The plain exes expand to today's tokens (the plain object stays the same).
+#if defined(_WIN32) && defined(DOA4_ROLLBACK)
+[[gnu::noinline]] void* LoadTlsInitialFiber() { return tls_initial_fiber; }
+#define DOA4_TLS_INITIAL_FIBER() LoadTlsInitialFiber()
+#else
+#define DOA4_TLS_INITIAL_FIBER() tls_initial_fiber
 #endif
 
 GuestFiber* GetOrCreateFiber(uint32_t buf, uint8_t* base, PPCContext* ctx) {
@@ -433,6 +532,18 @@ GuestFiber* GetOrCreateFiber(uint32_t buf, uint8_t* base, PPCContext* ctx) {
 // discarded by the guest when it reinitialised the buffer.
 void RecreateHostFiber(GuestFiber* fs) {
   std::lock_guard<std::mutex> lk(g_fiber_mu);
+#if defined(_WIN32) && defined(DOA4_ROLLBACK)
+  // T13 (design 6.7, R-14): the same flow and block, its initial frame made again in place; a new serial, user_flag
+  // (dispatched) cleared; FlowRestart's kFibDel / kFibNew go to rb_fiber's counting seam, which the product leaves
+  // unbound since T15g fix 1 F2 (not counted). No FlowCreate or FlowDelete here.
+  void* old = fs->host_fiber;
+  void* fresh = old;
+  if (!doa4::rb::FlowRestart(static_cast<doa4::rb::FlowStack*>(old), &RbFlowEntry, fs)) {
+    REXLOG_ERROR("[doa4][Fiber][FIX7] FlowRestart REFUSED for buf={:#x} (null, initial, free or running); keeping old",
+                 fs->buf);
+    return;
+  }
+#else
   void* old = fs->host_fiber;
   void* fresh = HostFiberCreate(fs);
   if (!fresh) {
@@ -442,6 +553,7 @@ void RecreateHostFiber(GuestFiber* fs) {
   fs->host_fiber = fresh;
   fs->dispatched = false;
   if (old) HostFiberDelete(old);  // old is parked (not current/running) -> safe
+#endif
   static std::atomic<uint64_t> s_n{0};
   uint64_t n = s_n.fetch_add(1, std::memory_order_relaxed);
   if (n < 40 || (n % 200) == 0) {
@@ -513,8 +625,13 @@ void DoFiberSwap(PPCContext& ctx, uint8_t* base) {
   // host fiber for it is still parked in a previous execution. Resuming it
   // would run the old chain with the new stack pointer -> corruption. Recreate
   // a clean host fiber so GuestFiberProc runs the new entry from scratch.
+#if defined(_WIN32) && defined(DOA4_ROLLBACK)
+  if ((uint32_t)ctx.lr == 0x82793F70u && HostFiberDispatched(dst) && !dst->is_initial &&
+      dst->host_fiber != HostFiberCurrent()) {
+#else
   if ((uint32_t)ctx.lr == 0x82793F70u && dst->dispatched && !dst->is_initial &&
       dst->host_fiber != HostFiberCurrent()) {
+#endif
     RecreateHostFiber(dst);
   }
 
@@ -552,9 +669,14 @@ static void DOA4_FIBER_PROC GuestFiberProc(void* param) {
     ctx.r3.s64 = (int32_t)arg;
     ctx.ctr.u64 = entry;
     ctx.lr = 0;
+#if defined(_WIN32) && defined(DOA4_ROLLBACK)
+    // T13: FIX 7's mark lives in the flow (user_flag), so SaveFibers / LoadFibers carry it.
+    doa4::rb::SetFlowUserFlag(static_cast<doa4::rb::FlowStack*>(fs->host_fiber), 1);
+#else
     fs->dispatched = true;  // FIX 7: mark this host fiber as carrying a live
                             // dispatch so a later fresh reuse of the buffer
                             // recreates it instead of resuming this chain.
+#endif
 
     REX_CALL_INDIRECT_FUNC(ctx.ctr.u32);
 
@@ -568,8 +690,8 @@ static void DOA4_FIBER_PROC GuestFiberProc(void* param) {
   // Fibers MUST NOT let their proc return. Park forever, yielding to the
   // initial fiber so the rest of the title can keep running.
   while (true) {
-    if (tls_initial_fiber && tls_initial_fiber != HostFiberCurrent()) {
-      HostFiberSwitch(tls_initial_fiber);
+    if (DOA4_TLS_INITIAL_FIBER() && DOA4_TLS_INITIAL_FIBER() != HostFiberCurrent()) {
+      HostFiberSwitch(DOA4_TLS_INITIAL_FIBER());
     } else {
 #if defined(_WIN32)
       Sleep(1000);

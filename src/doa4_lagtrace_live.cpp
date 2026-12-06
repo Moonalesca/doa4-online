@@ -47,6 +47,16 @@ void OnSwapReturn() {}
 
 #include "doa4_sdk.h"
 #include "net/np_spsc.h"
+// The main loop's flow (g_main_fiber) as the calling thread's current one. The rollback exe (T13, design 6.7) runs every
+// guest fiber as a flow of rb_fiber.h on the thread's one Win32 fiber (GetCurrentFiber() is then the same handle on
+// every flow), so the flow tells them apart there. DOA4_ROLLBACK is the rollback target's compile definition
+// (CMakeLists.txt).
+#if defined(DOA4_ROLLBACK)
+#include "rollback/rb_fiber.h"
+#define DOA4_LAG_CURRENT_FIBER() static_cast<void*>(doa4::rb::CurrentFlow())
+#else
+#define DOA4_LAG_CURRENT_FIBER() GetCurrentFiber()
+#endif
 
 namespace doa4::lagtrace {
 
@@ -85,7 +95,7 @@ int64_t NowUs() {
 
 bool OnMain() {
   return GetCurrentThreadId() == g_main.load(std::memory_order_relaxed) &&
-         GetCurrentFiber() == g_main_fiber.load(std::memory_order_relaxed);
+         DOA4_LAG_CURRENT_FIBER() == g_main_fiber.load(std::memory_order_relaxed);
 }
 bool g_logged_pad_main = false;  // main only: the first pad read of the main loop is logged once
 std::atomic<bool> g_logged_pad_other{false};  // the first pad read anywhere else, once
@@ -168,7 +178,7 @@ void Stop() {
 void OnFrameStart(int32_t fight_state, bool session, bool det_audio) {
   const int64_t now = NowUs();
   const DWORD self = GetCurrentThreadId();
-  void* const fiber = GetCurrentFiber();
+  void* const fiber = DOA4_LAG_CURRENT_FIBER();
   if (g_frames_seen == 0) {
     g_main.store(self, std::memory_order_relaxed);
     g_main_fiber.store(fiber, std::memory_order_relaxed);
@@ -211,7 +221,7 @@ void OnPad() {
     // after the first frame hook only (before it every read counts here)
     if (g_main.load(std::memory_order_relaxed) != 0 && !g_logged_pad_other.exchange(true, std::memory_order_relaxed)) {
       REXLOG_INFO("[doa4][LAG] lagtrace: a pad read on host thread {} fiber {}, not the frame hook's (thread {} fiber {})",
-                  GetCurrentThreadId(), GetCurrentFiber(), g_main.load(std::memory_order_relaxed),
+                  GetCurrentThreadId(), DOA4_LAG_CURRENT_FIBER(), g_main.load(std::memory_order_relaxed),
                   g_main_fiber.load(std::memory_order_relaxed));
     }
     return;

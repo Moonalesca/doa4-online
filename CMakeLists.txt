@@ -548,3 +548,301 @@ set(DOA4_COLOURGEN_SOURCES
 target_sources(dead_or_alive_4_common PRIVATE ${DOA4_COLOURGEN_SOURCES})
 set_source_files_properties(${DOA4_COLOURGEN_SOURCES} PROPERTIES
     COMPILE_OPTIONS "${DOA4_SUITCONV_COMPILE_OPTIONS}")
+
+# Rollback exe (rollback savestate core, Stage 3; plan rulings R-1, R-2, B2): a second target, dead_or_alive_4_rb,
+# built from a patched COPY of generated/default in which every guest store tests the store map first
+# (tools/rollback_patch.py). Off by default: CI and release builds never configure it, and with it off the graph is
+# the plain one. tools/np_build.bat turns it on when DOA4_ROLLBACK_TARGET=1. Everything below mirrors the plain
+# three-target layout (recompiled + common + executable) with rollback_gen in place of generated/default: a source or
+# option added to the plain targets above is added here too.
+# ---- rollback target guard (begin) ----
+option(DOA4_ROLLBACK_TARGET "Also build dead_or_alive_4_rb, the rollback exe (patched copy of generated/default)" OFF)
+if(DOA4_ROLLBACK_TARGET)
+    if(DOA4_RPO_RELEASE)
+        message(FATAL_ERROR "DOA4_ROLLBACK_TARGET=ON with DOA4_RPO_RELEASE=ON: a release build never carries "
+            "the rollback target")
+    endif()
+    if(NOT DOA4_RELEASE_TAG STREQUAL "dev")
+        message(FATAL_ERROR "DOA4_ROLLBACK_TARGET=ON with DOA4_RELEASE_TAG=${DOA4_RELEASE_TAG}: a release never "
+            "carries the rollback target")
+    endif()
+endif()
+# ---- rollback target guard (end) ----
+if(DOA4_ROLLBACK_TARGET)
+    # Python runs the patch tool at build time only; 3.8 for os.path.realpath resolving junctions (T10a review m7).
+    find_package(Python3 3.8 COMPONENTS Interpreter REQUIRED)
+    set(DOA4_RB_PLAIN_GEN_DIR ${CMAKE_CURRENT_SOURCE_DIR}/generated/default)
+    set(DOA4_RB_GEN_ROOT ${CMAKE_BINARY_DIR}/rollback_gen)
+    set(DOA4_RB_GEN_DIR ${DOA4_RB_GEN_ROOT}/generated/default)
+    set(DOA4_RB_PATCH_TOOL ${CMAKE_CURRENT_SOURCE_DIR}/tools/rollback_patch.py)
+    # The copy's sources, mapped at configure time from the plain list (generated/default/sources.cmake); the copy's
+    # own sources.cmake does not exist at configure time and is never included.
+    set(DOA4_RB_GEN_SOURCES "")
+    set(DOA4_RB_GEN_FUNCS_INPUTS "")
+    set(DOA4_RB_GEN_FUNCS_OUTPUTS "")
+    foreach(_rb_src IN LISTS GENERATED_SOURCES)
+        cmake_path(GET _rb_src PARENT_PATH _rb_dir)
+        cmake_path(GET _rb_src FILENAME _rb_name)
+        if(NOT _rb_dir STREQUAL DOA4_RB_PLAIN_GEN_DIR)
+            message(FATAL_ERROR "rollback target: generated source ${_rb_src} is not in ${DOA4_RB_PLAIN_GEN_DIR}")
+        endif()
+        list(APPEND DOA4_RB_GEN_SOURCES ${DOA4_RB_GEN_DIR}/${_rb_name})
+        if(_rb_name MATCHES "^dead_or_alive_4_recomp\\.([0-9]+)\\.cpp$")
+            set(_rb_fn "dead_or_alive_4_funcs.${CMAKE_MATCH_1}.h")
+            list(APPEND DOA4_RB_GEN_FUNCS_INPUTS ${DOA4_RB_PLAIN_GEN_DIR}/${_rb_fn})
+            list(APPEND DOA4_RB_GEN_FUNCS_OUTPUTS ${DOA4_RB_GEN_DIR}/${_rb_fn})
+        endif()
+    endforeach()
+    # The tool's 342 inputs and 342 outputs: 170 generated sources, 168 per-part funcs headers, the pch/init/funcs
+    # headers, and sources.cmake.
+    set(DOA4_RB_GEN_INPUTS ${GENERATED_SOURCES} ${DOA4_RB_GEN_FUNCS_INPUTS}
+        ${DOA4_RB_PLAIN_GEN_DIR}/dead_or_alive_4_pch.h
+        ${DOA4_RB_PLAIN_GEN_DIR}/dead_or_alive_4_init.h
+        ${DOA4_RB_PLAIN_GEN_DIR}/dead_or_alive_4_funcs.h
+        ${DOA4_RB_PLAIN_GEN_DIR}/sources.cmake)
+    set(DOA4_RB_GEN_OUTPUTS ${DOA4_RB_GEN_SOURCES} ${DOA4_RB_GEN_FUNCS_OUTPUTS}
+        ${DOA4_RB_GEN_DIR}/dead_or_alive_4_pch.h
+        ${DOA4_RB_GEN_DIR}/dead_or_alive_4_init.h
+        ${DOA4_RB_GEN_DIR}/dead_or_alive_4_funcs.h
+        ${DOA4_RB_GEN_DIR}/sources.cmake)
+    list(LENGTH DOA4_RB_GEN_INPUTS _rb_count)
+    if(NOT _rb_count EQUAL 342)
+        message(FATAL_ERROR "rollback target: ${_rb_count} generated files, the patch tool expects 342")
+    endif()
+    # The stamp is the only OUTPUT: the tool rewrites only the copies whose bytes change, and the copies are
+    # BYPRODUCTS, so with Ninja's restat an unchanged copy recompiles nothing. ROLLBACK_PATCH_EXPECT (the tool's
+    # test-only count override) never reaches a build (T10a review m6).
+    add_custom_command(
+        OUTPUT ${DOA4_RB_GEN_DIR}/rollback_patch.stamp
+        BYPRODUCTS ${DOA4_RB_GEN_OUTPUTS}
+        COMMAND ${CMAKE_COMMAND} -E env --unset=ROLLBACK_PATCH_EXPECT
+                ${Python3_EXECUTABLE} -I ${DOA4_RB_PATCH_TOOL} ${DOA4_RB_PLAIN_GEN_DIR} ${DOA4_RB_GEN_DIR}
+        DEPENDS ${DOA4_RB_GEN_INPUTS} ${DOA4_RB_PATCH_TOOL}
+        COMMENT "rollback: patching a copy of generated/default into ${DOA4_RB_GEN_DIR}"
+        VERBATIM)
+    add_custom_target(dead_or_alive_4_rb_patch DEPENDS ${DOA4_RB_GEN_DIR}/rollback_patch.stamp)
+    add_dependencies(dead_or_alive_4_rb_patch dead_or_alive_4_codegen)
+
+    # Copied recompiled guest code living under src/ (doa4_doa2u_copies.cpp: 128 raw lines / 38 stvx;
+    # retail/rp_gap.cpp: 8 raw lines / 2 stvx): patch copies into rollback_gen/src/ at build time so the src/ originals
+    # stay byte-identical (test_doa2u_copies.py) while dead_or_alive_4_rb store-checks every vector store.
+    set(DOA4_RB_PATCHED_SRC_PLAIN src/doa4_doa2u_copies.cpp src/retail/rp_gap.cpp)
+    set(DOA4_RB_PATCHED_DOA2U ${DOA4_RB_GEN_ROOT}/src/doa4_doa2u_copies.cpp)
+    set(DOA4_RB_PATCHED_RPGAP ${DOA4_RB_GEN_ROOT}/src/retail/rp_gap.cpp)
+    set(DOA4_RB_PATCHED_SRC_OUT ${DOA4_RB_PATCHED_DOA2U} ${DOA4_RB_PATCHED_RPGAP})
+    add_custom_command(
+        OUTPUT ${DOA4_RB_PATCHED_DOA2U}
+        COMMAND ${Python3_EXECUTABLE} -I ${DOA4_RB_PATCH_TOOL} --src-file
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/doa4_doa2u_copies.cpp ${DOA4_RB_PATCHED_DOA2U} 128 38
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/doa4_doa2u_copies.cpp ${DOA4_RB_PATCH_TOOL}
+        COMMENT "rollback: patching src/doa4_doa2u_copies.cpp into ${DOA4_RB_PATCHED_DOA2U}"
+        VERBATIM)
+    add_custom_command(
+        OUTPUT ${DOA4_RB_PATCHED_RPGAP}
+        COMMAND ${Python3_EXECUTABLE} -I ${DOA4_RB_PATCH_TOOL} --src-file
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/retail/rp_gap.cpp ${DOA4_RB_PATCHED_RPGAP} 8 2
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/retail/rp_gap.cpp ${DOA4_RB_PATCH_TOOL}
+        COMMENT "rollback: patching src/retail/rp_gap.cpp into ${DOA4_RB_PATCHED_RPGAP}"
+        VERBATIM)
+    set_source_files_properties(${DOA4_RB_PATCHED_RPGAP} PROPERTIES
+        INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src/retail")
+    set(DEADORALIVE4_RB_SOURCES "")
+    set(_rb_sub_doa2u 0)
+    set(_rb_sub_rpgap 0)
+    foreach(_rb_s IN LISTS DEADORALIVE4_HOST_SOURCES)
+        if(_rb_s STREQUAL "src/doa4_doa2u_copies.cpp")
+            list(APPEND DEADORALIVE4_RB_SOURCES ${DOA4_RB_PATCHED_DOA2U})
+            set(_rb_sub_doa2u 1)
+        elseif(_rb_s STREQUAL "src/retail/rp_gap.cpp")
+            list(APPEND DEADORALIVE4_RB_SOURCES ${DOA4_RB_PATCHED_RPGAP})
+            set(_rb_sub_rpgap 1)
+        else()
+            list(APPEND DEADORALIVE4_RB_SOURCES ${_rb_s})
+        endif()
+    endforeach()
+    if(NOT _rb_sub_doa2u OR NOT _rb_sub_rpgap)
+        message(FATAL_ERROR "rollback target: failed to substitute patched src copies (doa2u=${_rb_sub_doa2u}, rp_gap=${_rb_sub_rpgap})")
+    endif()
+
+    # 1. Patched recompiled OBJECT library (mirrors dead_or_alive_4_recompiled).
+    add_library(dead_or_alive_4_rb_recompiled OBJECT ${DOA4_RB_GEN_SOURCES} ${DOA4_RB_GEN_DIR}/rollback_patch.stamp)
+    add_dependencies(dead_or_alive_4_rb_recompiled dead_or_alive_4_rb_patch)
+    target_include_directories(dead_or_alive_4_rb_recompiled BEFORE PRIVATE ${DOA4_RB_GEN_ROOT} ${DOA4_RB_GEN_DIR})
+    target_include_directories(dead_or_alive_4_rb_recompiled PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(dead_or_alive_4_rb_recompiled PRIVATE rex::sdk)
+    rexglue_apply_target_settings(dead_or_alive_4_rb_recompiled)
+    rexglue_apply_recomp_settings(dead_or_alive_4_rb_recompiled "${DOA4_RB_GEN_DIR}/dead_or_alive_4_pch.h")
+    target_precompile_headers(
+        dead_or_alive_4_rb_recompiled PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/rx12_dot_product.h")
+    target_compile_options(dead_or_alive_4_rb_recompiled PRIVATE -ffp-contract=off -fno-math-errno)
+    target_compile_definitions(dead_or_alive_4_rb_recompiled PRIVATE DOA4_ROLLBACK REX_SAVESTATE_ANNOUNCE)
+
+    # 2. Rollback host OBJECT library (mirrors dead_or_alive_4_common + src/rollback/*).
+    add_library(dead_or_alive_4_rb_common OBJECT ${DEADORALIVE4_RB_SOURCES})
+    add_dependencies(dead_or_alive_4_rb_common dead_or_alive_4_rb_patch)
+    rexglue_apply_target_settings(dead_or_alive_4_rb_common)
+    target_include_directories(dead_or_alive_4_rb_common BEFORE PRIVATE ${DOA4_RB_GEN_ROOT} ${DOA4_RB_GEN_DIR})
+    target_include_directories(dead_or_alive_4_rb_common PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(dead_or_alive_4_rb_common PRIVATE rex::sdk gekkonet miniupnpc doa4_miniz monocypher)
+    if(WIN32)
+        target_link_libraries(dead_or_alive_4_rb_common PRIVATE ws2_32 iphlpapi winhttp bcrypt)
+    endif()
+    # The suit converter's and colour generator's floating-point options are source properties (set above): they
+    # apply in this target too.
+    target_sources(dead_or_alive_4_rb_common PRIVATE ${DOA4_SUITCONV_SOURCES})
+    target_sources(dead_or_alive_4_rb_common PRIVATE src/doa4_extras_copies.cpp)
+    target_sources(dead_or_alive_4_rb_common PRIVATE ${DOA4_COLOURGEN_SOURCES})
+    # The rollback exe's own: its start (src/rollback/), the store test's announce in the SDK's helpers
+    # (REX_SAVESTATE_ANNOUNCE) and DOA4_ROLLBACK for the game's own sites. Never REX_SAVESTATE_IN_DLL: g_on stays
+    # imported (T8 ruling A2).
+    target_sources(dead_or_alive_4_rb_common PRIVATE
+        src/rollback/rb_main.cpp
+        src/rollback/rb_heap.cpp
+        src/rollback/rb_owner.cpp
+        src/rollback/rb_chain.cpp
+        src/rollback/rb_spans.cpp
+        src/rollback/rb_bracket.cpp
+        src/rollback/rb_list_glue.cpp
+        src/rollback/rb_list.cpp
+        src/rollback/rb_fiber.cpp
+        src/rollback/rb_fiber_switch.cpp
+        src/rollback/rb_park.cpp
+        src/rollback/rb_park_glue.cpp
+        src/rollback/rb_driver.cpp
+        src/rollback/rb_driver_glue.cpp
+        src/rollback/rb_judge.cpp
+        src/rollback/rb_judge_point.cpp
+        src/rollback/rb_judge_glue.cpp
+        src/rollback/rb_judge_walk_win.cpp
+        src/rollback/rb_rewind.cpp
+        src/rollback/rb_rung2.cpp
+        src/rollback/rb_rung2_glue.cpp
+        src/rollback/rb_owner_table.cpp
+        src/rollback/rb_host_ring.cpp
+        src/rollback/rb_sfx.cpp)
+
+    # 3. Rollback executable (mirrors dead_or_alive_4, output into ${CMAKE_BINARY_DIR}/rollback/dead_or_alive_4.exe).
+    if(WIN32)
+        add_executable(dead_or_alive_4_rb WIN32 src/main.cpp src/dead_or_alive_4.rc)
+    else()
+        add_executable(dead_or_alive_4_rb src/main.cpp)
+    endif()
+    set_target_properties(dead_or_alive_4_rb PROPERTIES
+        OUTPUT_NAME dead_or_alive_4
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/rollback)
+    add_dependencies(dead_or_alive_4_rb dead_or_alive_4_rb_patch)
+    target_include_directories(dead_or_alive_4_rb BEFORE PRIVATE ${DOA4_RB_GEN_ROOT} ${DOA4_RB_GEN_DIR})
+    target_include_directories(dead_or_alive_4_rb PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(dead_or_alive_4_rb PRIVATE
+        dead_or_alive_4_rb_recompiled dead_or_alive_4_rb_common rex::sdk gekkonet miniupnpc doa4_miniz monocypher)
+    if(WIN32)
+        target_link_libraries(dead_or_alive_4_rb PRIVATE ws2_32 iphlpapi winhttp bcrypt)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/metadata/icons")
+        rexglue_embed_metadata(
+            dead_or_alive_4_rb DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/metadata/icons" PREFIX "icons")
+    endif()
+    rexglue_configure_target(dead_or_alive_4_rb)
+
+    # Common host/exe definitions, thirdparty includes, and FP flags (mirroring dead_or_alive_4 + dead_or_alive_4_common).
+    foreach(_doa4_rb_t dead_or_alive_4_rb dead_or_alive_4_rb_common)
+        target_compile_definitions(${_doa4_rb_t} PRIVATE
+            DOA4_RELEASE_TAG="${DOA4_RELEASE_TAG}"
+            DOA4_RELEASE_REPO="${DOA4_RELEASE_REPO}"
+            DOA4_RELEASE_CHANNEL="${DOA4_RELEASE_CHANNEL}"
+            DOA4_ROLLBACK
+            REX_SAVESTATE_ANNOUNCE)
+        if(DOA4_RPO_TEST_BUILD)
+            target_compile_definitions(${_doa4_rb_t} PRIVATE DOA4_RPO_TEST_BUILD)
+        endif()
+        if(DOA4_DOA2U_TEST_NP)
+            target_compile_definitions(${_doa4_rb_t} PRIVATE DOA4_DOA2U_TEST_NP)
+        endif()
+        if(DOA4_DOA2U_EYE_COUNTERS)
+            target_compile_definitions(${_doa4_rb_t} PRIVATE DOA4_DOA2U_EYE_COUNTERS)
+        endif()
+        if(DOA4_DOA2U_PORTRAIT_TEST)
+            target_compile_definitions(${_doa4_rb_t} PRIVATE DOA4_DOA2U_PORTRAIT_TEST)
+        endif()
+        if(EXISTS "${DOA4_DOA2U_PIN_FILE}")
+            target_compile_definitions(${_doa4_rb_t} PRIVATE
+                DOA4_DOA2U_PIN_NAME="${DOA4_DOA2U_PIN_VALUE_name}"
+                DOA4_DOA2U_PIN_SHA256="${DOA4_DOA2U_PIN_VALUE_sha256}"
+                DOA4_DOA2U_PIN_CONTENT_ID="${DOA4_DOA2U_PIN_VALUE_content_id}"
+                DOA4_DOA2U_PIN_ZIP_BYTES=${DOA4_DOA2U_PIN_VALUE_zip_bytes}ULL
+                DOA4_DOA2U_PIN_UNPACKED_BYTES=${DOA4_DOA2U_PIN_VALUE_unpacked_bytes}ULL
+                DOA4_DOA2U_PIN_FILES=${DOA4_DOA2U_PIN_VALUE_files}u
+                DOA4_DOA2U_PIN_LIBRARY_VERSION=${DOA4_DOA2U_PIN_VALUE_library_version})
+        endif()
+        if(TARGET imgui)
+            target_include_directories(${_doa4_rb_t} PRIVATE $<TARGET_PROPERTY:imgui,INTERFACE_INCLUDE_DIRECTORIES>)
+        endif()
+        if(REXSDK_DIR)
+            target_include_directories(${_doa4_rb_t} PRIVATE
+                ${CMAKE_BINARY_DIR}/rexglue-sdk/include
+                ${REXSDK_DIR}/thirdparty/imgui
+                ${REXSDK_DIR}/thirdparty/tomlplusplus/include
+                ${REXSDK_DIR}/thirdparty/xxHash)
+        elseif(DOA4_SDK_THIRDPARTY)
+            target_include_directories(${_doa4_rb_t} PRIVATE
+                ${DOA4_SDK_THIRDPARTY}/tomlplusplus/include
+                ${DOA4_SDK_THIRDPARTY}/xxHash)
+        endif()
+        target_compile_options(${_doa4_rb_t} PRIVATE -ffp-contract=off -fno-math-errno)
+    endforeach()
+
+    # T10b fix 1, F5 (review m4): the two targets cannot drift silently. dead_or_alive_4_common's SOURCES without its
+    # two build-patched files, and dead_or_alive_4_rb_common's SOURCES without their patched copies and without
+    # src/rollback/*, must be the same set of files; a difference stops the configure and names them.
+    function(doa4_rb_absolute_sources out_var)
+        set(_rb_out "")
+        foreach(_rb_s IN LISTS ARGN)
+            cmake_path(ABSOLUTE_PATH _rb_s BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" NORMALIZE
+                OUTPUT_VARIABLE _rb_abs)
+            list(APPEND _rb_out "${_rb_abs}")
+        endforeach()
+        list(REMOVE_DUPLICATES _rb_out)
+        set(${out_var} "${_rb_out}" PARENT_SCOPE)
+    endfunction()
+    get_target_property(_rb_plain_prop dead_or_alive_4_common SOURCES)
+    get_target_property(_rb_rb_prop dead_or_alive_4_rb_common SOURCES)
+    doa4_rb_absolute_sources(_rb_plain ${_rb_plain_prop})
+    doa4_rb_absolute_sources(_rb_rb_all ${_rb_rb_prop})
+    doa4_rb_absolute_sources(_rb_plain_gen ${DOA4_RB_PATCHED_SRC_PLAIN})
+    doa4_rb_absolute_sources(_rb_rb_gen ${DOA4_RB_PATCHED_SRC_OUT})
+    list(REMOVE_ITEM _rb_plain ${_rb_plain_gen})
+    list(REMOVE_ITEM _rb_rb_all ${_rb_rb_gen})
+    set(_rb_own_dir "${CMAKE_CURRENT_SOURCE_DIR}/src/rollback/")
+    set(_rb_rb "")
+    foreach(_rb_s IN LISTS _rb_rb_all)
+        string(FIND "${_rb_s}" "${_rb_own_dir}" _rb_at)
+        if(NOT _rb_at EQUAL 0)
+            list(APPEND _rb_rb "${_rb_s}")
+        endif()
+    endforeach()
+    set(_rb_only_plain ${_rb_plain})
+    set(_rb_only_rb ${_rb_rb})
+    if(_rb_rb)
+        list(REMOVE_ITEM _rb_only_plain ${_rb_rb})
+    endif()
+    if(_rb_plain)
+        list(REMOVE_ITEM _rb_only_rb ${_rb_plain})
+    endif()
+    list(LENGTH _rb_plain _rb_n_plain)
+    list(LENGTH _rb_rb _rb_n_rb)
+    if(_rb_only_plain OR _rb_only_rb OR _rb_n_plain EQUAL 0)
+        list(JOIN _rb_only_plain ", " _rb_text_plain)
+        list(JOIN _rb_only_rb ", " _rb_text_rb)
+        message(FATAL_ERROR "rollback target: the two targets' sources differ (T10b fix 1, F5). Only in "
+            "dead_or_alive_4_common: [${_rb_text_plain}]. Only in dead_or_alive_4_rb_common: [${_rb_text_rb}]. "
+            "Compared ${_rb_n_plain} plain and ${_rb_n_rb} rollback sources.")
+    endif()
+    message(STATUS "rollback target: sources agree with the plain target (${_rb_n_plain} host files; generated and "
+        "src/rollback/ left out)")
+endif()

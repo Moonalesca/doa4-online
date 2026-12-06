@@ -30,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <xmmintrin.h>
@@ -52,6 +53,17 @@
 #include "../rx12_dot_product.h"
 
 #include "../doa4_sdk.h"
+#include "rollback/rb_announce.h"
+#if defined(DOA4_ROLLBACK)
+#include <rex/kernel/savestate_glue.h>
+#include <rex/savestate.h>
+#include "rollback/rb_driver.h"       // M1/M2: CanRollbackToNpFrame, LoadNpFrame (rollback exe only)
+#include "rollback/rb_list.h"         // T11: the saved list's frame switch (rollback exe only)
+#include "np_rollback_glue.h"         // T18b: rung 2's rewind and the re-run pad (rollback exe only)
+#include "rollback/rb_owner_table.h"  // T19 Step 6b: rung 2's owner table (rollback exe only; ledger A12, R430 (1))
+#include "rollback/rb_rewind.h"       // M2: TheHold().Disarm() on teardown (rollback exe only)
+#include "rollback/rb_sfx.h"          // M3: one-shot SFX dedup + phantom cancellation (rollback exe only)
+#endif
 
 #include "../doa4_alpha_colours.h"
 #include "../doa4_gamefiles.h"
@@ -119,6 +131,13 @@ extern "C" {
 REX_EXTERN(__imp__sub_824F4498);
 REX_EXTERN(__imp__sub_82792040);
 REX_EXTERN(__imp__sub_82792038);
+#if defined(DOA4_ROLLBACK)
+REX_EXTERN(__imp__sub_82751AF0);  // D3DDevice_CreateVertexShader(r3 = bytecode) -> r3 = process-heap ptr
+REX_EXTERN(__imp__sub_827517E8);  // D3DDevice_CreatePixelShader(r3 = bytecode) -> r3 = process-heap ptr
+REX_EXTERN(__imp__sub_823074E0);  // D3DDevice_CreateVertexDeclaration(r3 = dev, r4 = elems, r5 = out_ptr) -> hr
+REX_EXTERN(__imp__sub_82543A40);  // One-shot SFX funnel(r3 = sound_id, r4 = params) -> r3 = handle or -1
+REX_EXTERN(__imp__sub_8277B888);  // Voice pool stop(r3 = voice_pool, r4 = min_id, r5 = max_id, r6 = 5)
+#endif
 }
 
 namespace doa4::np {
@@ -129,6 +148,8 @@ constexpr uint32_t kDataHi = 0x835B0000;  // rounded up to the 64 KB block
 constexpr uint32_t kBlock = 0x10000;
 constexpr uint32_t kNotConnected = 0x48F;  // ERROR_DEVICE_NOT_CONNECTED
 constexpr uint32_t kMtState = 0x833F7600;  // DOA4_NP_FORCE_DESYNC flips a byte of this MT state (Task 10 switch)
+
+uint64_t Xxh3(const void* data, size_t size) { return rex::HashXXH3({static_cast<const rex::u8*>(data), size}); }
 
 enum class Mode { kOff, kRecord, kReplay, kOnline };
 
@@ -197,6 +218,20 @@ struct State {
   // Per sweep block: 1 once its first hash with SDK handle stash words zeroed was logged (sized in Start).
   std::vector<uint8_t> stash_logged;
   bool timing_logged = false;  // HoldFrameTiming's one log line
+#if defined(DOA4_ROLLBACK)
+  // T19 Step 6b (ledger A12, R430 (1)): rung 2's owner table, on when DOA4_RB_OWNER_TABLE names a file the table's
+  // rules accept (OpenHashFiles). Then HashRows reads each swept block once and fills sweep_row, owner_row (the same
+  // copy with the table's ranges also zeroed) and owner_words_row (each entry's raw guest bytes); WriteRows writes
+  // sweep_owner.d4s (sweep.d4s's layout) and owner_words.d4w (rb_owner_table.h OwnerWordsHeader).
+  bool owner_on = false;
+  std::vector<doa4::rb::owner::Entry> owner_entries;
+  std::vector<Region> owner_block_regions;  // per sweep block: the sweep's masks plus the table's ranges
+  FILE* sweep_owner = nullptr;
+  FILE* owner_words = nullptr;
+  std::vector<uint64_t> owner_row;
+  std::vector<uint8_t> owner_raw;        // this frame's swept blocks' raw bytes, slot i at i * kBlock
+  std::vector<uint8_t> owner_words_row;  // the entries' bytes in entry order (the frame is written by WriteRows)
+#endif
 
   // timing (QPC ticks)
   double qpc_us = 0;
@@ -304,6 +339,53 @@ struct State {
   uint32_t trace_prev_holds = 0;             // game thread: r.holds at the last row
   std::vector<uint32_t> test_mark_frames;    // DOA4_NP_TEST_MARK=f,f,... (online, test dir only; game thread)
 
+#if defined(DOA4_ROLLBACK)
+  // Online rollback state (M2/M3; rollback_window comes from np_handoff v5; rollback exe only).
+  bool rb_online = false;
+  uint8_t rb_window = 0;
+  bool rb_discard_active = false;
+  bool rb_scene_discontinuity = false;  // unlocked 120/240 FPS: set on rollback LoadNpFrame kOk, consumed after OnFrame
+  bool rb_list_cut_done = false;  // OnFrameOnline already ran ListFrame(ctx, base) for this frame-hook pass
+  uint32_t rb_sfx_resim_end_frame = 0;  // non-zero while SFX re-sim is active; EndResim runs when frame >= this
+  struct RbDepthSample {
+    uint32_t frame = 0;
+    uint8_t depth = 0;
+  };
+  std::array<RbDepthSample, 16> rb_recent{};
+  size_t rb_recent_head = 0;
+  struct BufferedRow {
+    bool valid = false;
+    uint32_t frame = 0;
+    uint32_t sweep_first = 0;
+    std::vector<uint64_t> digest;
+    std::vector<uint64_t> sweep;
+    std::vector<uint32_t> counters;
+  };
+  static constexpr size_t kRbRowSlots = 32;
+  std::array<BufferedRow, kRbRowSlots> rb_rows{};
+  int32_t rb_flushed_frame = -1;
+  struct PendingLiveFrame {
+    bool active = false;
+    uint32_t frame = 0;
+    Pad local;
+    std::vector<ScriptEvent::Kind> fired;
+  } rb_pending_live;
+  std::deque<exec::AdvanceStep> rb_queue;
+  double rb_resim_start_us = 0;
+  uint64_t rb_rollbacks = 0;
+  uint32_t rb_max_depth = 0;
+  uint64_t rb_resim_frames = 0;
+  double rb_resim_us_sum = 0, rb_resim_us_max = 0;
+  double rb_load_us_sum = 0, rb_load_us_max = 0;
+  uint64_t rb_load_refused = 0;
+  // Canonicalizer snapshot of D3D process-heap shader/vdecl pointers (M2: prevents false sweep desyncs when lazy
+  // shader init allocates at different process-heap addresses across peers after asymmetric rollbacks).
+  std::vector<std::pair<uint32_t, uint32_t>> rb_d3d_snap;
+  uint32_t rb_d3d_snap_gen = 0;
+  uint32_t rb_d3d_min = 0;
+  uint32_t rb_d3d_max = 0;
+#endif
+
   // A game-requested exit() (HalReturnToFirmware, "return to the dashboard": sdk xboxkrnl_hal.cpp:34)
   // runs the static destructors without OnShutdown, so the writer may still be joinable here, and a
   // joinable std::thread's destructor calls std::terminate. Detach it: the process is going away.
@@ -336,6 +418,93 @@ std::string g_skipped;             // fix round M1: guest settings skipped as un
 std::atomic<uint64_t> g_frame_thread{0};
 std::atomic<uint64_t> g_frame_hooks{0};
 std::atomic<bool> g_frame_thread_logged{false};
+
+#if defined(DOA4_ROLLBACK)
+std::atomic<bool> g_rb_sfx_active{false};
+std::atomic<uint32_t> g_rb_current_frame{0};
+std::atomic<bool> g_rb_d3d_track{false};
+std::mutex g_rb_d3d_mu;
+std::unordered_map<uint32_t, uint32_t> g_rb_d3d_map;
+std::atomic<uint32_t> g_rb_d3d_gen{0};
+
+uint32_t RbD3dCanonicalId(const uint8_t* base, uint32_t desc_va, uint32_t tag) {
+  if (desc_va >= 0x82000000u && desc_va < kDataLo) return (desc_va & ~3u) | (tag & 3u);
+  if (desc_va != 0 && base != nullptr) {
+    size_t hash_len = 16;
+    if (tag == 1u || tag == 2u) {
+      // XGMicrocodeHeader: u32[1] = physical/ucode size, u32[2] = virtual/def size (sub_82751AF0 / sub_827517E8).
+      const uint32_t sz1 = rex::memory::load_and_swap<uint32_t>(base + desc_va + 4u);
+      const uint32_t sz2 = rex::memory::load_and_swap<uint32_t>(base + desc_va + 8u);
+      const uint64_t total = uint64_t(sz1) + uint64_t(sz2);
+      hash_len = size_t(std::clamp<uint64_t>(total, 12u, 65536u));
+    } else if (tag == 3u) {
+      // Xbox 360 D3DVERTEXELEMENT9 array: 12-byte elements terminated by Stream == 255 (sub_823074E0).
+      hash_len = 0;
+      for (size_t i = 0; i < 64u; ++i) {
+        const uint16_t stream = rex::memory::load_and_swap<uint16_t>(base + desc_va + i * 12u);
+        hash_len += 12u;
+        if (stream == 255u) break;
+      }
+    }
+    return (uint32_t(Xxh3(base + desc_va, hash_len)) & ~3u) | (tag & 3u);
+  }
+  return 0xD3D00000u | (tag & 3u);
+}
+
+void RecordRbD3dPtr(uint32_t ptr, uint32_t canonical_id) {
+  if (ptr == 0 || !g_rb_d3d_track.load(std::memory_order_acquire)) return;
+  std::lock_guard lk(g_rb_d3d_mu);
+  auto it = g_rb_d3d_map.find(ptr);
+  if (it != g_rb_d3d_map.end() && it->second == canonical_id) return;
+  g_rb_d3d_map[ptr] = canonical_id;
+  g_rb_d3d_gen.fetch_add(1, std::memory_order_release);
+}
+
+void RefreshRbD3dSnap(State& s) {
+  const uint32_t gen = g_rb_d3d_gen.load(std::memory_order_acquire);
+  if (gen == s.rb_d3d_snap_gen) return;
+  std::lock_guard lk(g_rb_d3d_mu);
+  s.rb_d3d_snap.clear();
+  s.rb_d3d_snap.reserve(g_rb_d3d_map.size());
+  for (const auto& kv : g_rb_d3d_map) s.rb_d3d_snap.push_back(kv);
+  std::sort(s.rb_d3d_snap.begin(), s.rb_d3d_snap.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+  if (!s.rb_d3d_snap.empty()) {
+    s.rb_d3d_min = s.rb_d3d_snap.front().first;
+    s.rb_d3d_max = s.rb_d3d_snap.back().first;
+  } else {
+    s.rb_d3d_min = s.rb_d3d_max = 0;
+  }
+  s.rb_d3d_snap_gen = gen;
+}
+
+bool CanonicalizeRbD3dBlock(const State& s, const uint8_t* raw, size_t len, std::vector<uint8_t>* scratch,
+                            bool in_scratch) {
+  if (s.rb_d3d_snap.empty()) return in_scratch;
+  const uint32_t lo = s.rb_d3d_min;
+  const uint32_t span = s.rb_d3d_max - lo;
+  const uint8_t* p = in_scratch ? scratch->data() : raw;
+  for (size_t off = 0; off + 4 <= len; off += 4) {
+    const uint32_t w = (uint32_t(p[off]) << 24) | (uint32_t(p[off + 1]) << 16) | (uint32_t(p[off + 2]) << 8) |
+                       uint32_t(p[off + 3]);
+    if (w - lo > span) continue;
+    auto it = std::lower_bound(s.rb_d3d_snap.begin(), s.rb_d3d_snap.end(), w,
+                               [](const auto& kv, uint32_t v) { return kv.first < v; });
+    if (it == s.rb_d3d_snap.end() || it->first != w) continue;
+    if (!in_scratch) {
+      scratch->assign(raw, raw + len);
+      in_scratch = true;
+      p = scratch->data();
+    }
+    const uint32_t c = it->second;
+    (*scratch)[off] = uint8_t(c >> 24);
+    (*scratch)[off + 1] = uint8_t(c >> 16);
+    (*scratch)[off + 2] = uint8_t(c >> 8);
+    (*scratch)[off + 3] = uint8_t(c);
+  }
+  return in_scratch;
+}
+#endif
 
 // "[doa4][COLOURS] draws <n> frames <m>": the body hook's calls and the frame hook's calls of this process so far, at a
 // session's end and at the process's exit. A PC that drew fewer fighter frames than it simulated shows n below m (with
@@ -408,7 +577,7 @@ bool ReadShared(const std::filesystem::path& path, std::string* out) {
 }
 #endif
 
-uint64_t Xxh3(const void* data, size_t size) { return rex::HashXXH3({static_cast<const rex::u8*>(data), size}); }
+// ComputeBuildId: XXH3 of the executable and runtime DLLs beside it.
 
 std::string LowerAscii(std::string text) {
   for (char& c : text) {
@@ -887,6 +1056,10 @@ void CloseFiles(State& s) {
   if (s.sweep) std::fclose(s.sweep), s.sweep = nullptr;
   if (s.counters) std::fclose(s.counters), s.counters = nullptr;
   if (s.fields) std::fclose(s.fields), s.fields = nullptr;
+#if defined(DOA4_ROLLBACK)
+  if (s.sweep_owner) std::fclose(s.sweep_owner), s.sweep_owner = nullptr;  // T19 Step 6b: where sweep.d4s closes
+  if (s.owner_words) std::fclose(s.owner_words), s.owner_words = nullptr;
+#endif
 }
 
 // Ends the session: closes the recording and the hash files, switches the determinism layer off and
@@ -967,6 +1140,34 @@ void PollRequests(State& s, uint32_t f) {
   }
 }
 
+#if defined(DOA4_ROLLBACK)
+// T19 Step 6b (ledger A12, R430 (1); S5 check m1): the words row of the state entering the frame HashRows hashes, after
+// its sweep loop: each entry's bytes, piece by piece per 64 KB block, from the raw copy of that block kept in
+// owner_raw when the block is one of this frame's swept blocks (the same read its sweep and owner hashes came from),
+// else from guest memory here. ParseOwnerTable keeps every entry inside kDataLo..kDataHi, so k < nblocks.
+void OwnerWordsRow(State& s, const uint8_t* base, uint32_t nblocks) {
+  s.owner_words_row.clear();
+  for (const doa4::rb::owner::Entry& e : s.owner_entries) {
+    uint64_t a = e.address;
+    const uint64_t end = uint64_t(e.address) + e.length;
+    while (a < end) {
+      const uint32_t k = uint32_t((a - kDataLo) / kBlock);
+      const uint64_t block_lo = uint64_t(kDataLo) + uint64_t(k) * kBlock;
+      const uint64_t stop = std::min(end, block_lo + kBlock);
+      const uint8_t* from = base + a;
+      for (uint32_t i = 0; i < s.sweep_per_frame; ++i) {
+        if ((s.sweep_first + i) % nblocks == k) {
+          from = s.owner_raw.data() + size_t(i) * kBlock + size_t(a - block_lo);
+          break;
+        }
+      }
+      s.owner_words_row.insert(s.owner_words_row.end(), from, from + (stop - a));
+      a = stop;
+    }
+  }
+}
+#endif
+
 // The rows of the state entering frame f: digest_row, sweep_row (and sweep_first), counter_row. Always computed
 // (Task 12: the online checksum folds the digest and sweep rows every frame).
 void HashRows(State& s, uint8_t* base, uint32_t f) {
@@ -983,6 +1184,14 @@ void HashRows(State& s, uint8_t* base, uint32_t f) {
   const uint32_t nblocks = (kDataHi - kDataLo) / kBlock;
   s.sweep_first = SweepFirst(f, s.sweep_per_frame, nblocks);
   s.sweep_row.assign(s.sweep_per_frame, 0);
+#if defined(DOA4_ROLLBACK)
+  const bool rb_d3d_canon = s.rb_online && s.rb_window > 0;
+  if (rb_d3d_canon) RefreshRbD3dSnap(s);
+  if (s.owner_on) {  // T19 Step 6b: sized once (the same sizes every frame: no allocation after the first)
+    s.owner_row.assign(s.sweep_per_frame, 0);
+    s.owner_raw.resize(size_t(s.sweep_per_frame) * kBlock);
+  }
+#endif
   for (uint32_t i = 0; i < s.sweep_per_frame; ++i) {
     const uint32_t k = (s.sweep_first + i) % nblocks;
     const uint32_t lo = kDataLo + k * kBlock;
@@ -990,10 +1199,48 @@ void HashRows(State& s, uint8_t* base, uint32_t f) {
     // The SDK's handle stash words (np_core.h kStashSignature) are hashed as zero; the word before the block is
     // read only inside .data (block 0 has no `before`).
     const uint8_t* before = lo > kDataLo ? base + lo - 4 : nullptr;
+#if defined(DOA4_ROLLBACK)
+    if (s.owner_on) {
+      // T19 Step 6b (ledger A12, R430 (1); S5 check m1): ONE read of the block (and of its `before` word) feeds the
+      // sweep row (the same hash as the path below gives for the same bytes: SweepBlockCopy of a block with no masks
+      // and no stash words is the block itself), the owner row (that copy with the table's ranges in k also zeroed)
+      // and the words row (OwnerWordsRow, from the raw bytes kept here).
+      uint8_t* raw = s.owner_raw.data() + size_t(i) * kBlock;
+      std::memcpy(raw, base + lo, kBlock);
+      uint8_t before_word[4];
+      if (before) std::memcpy(before_word, before, 4);
+      const uint32_t stash = SweepBlockCopy(r, raw, before ? before_word : nullptr, &s.scratch);
+      if (rb_d3d_canon) CanonicalizeRbD3dBlock(s, raw, kBlock, &s.scratch, /*in_scratch=*/true);
+      s.sweep_row[i] = Xxh3(s.scratch.data(), s.scratch.size());
+      for (const Mask& m : s.owner_block_regions[k].masks) {
+        if (m.offset >= kBlock) continue;
+        std::memset(s.scratch.data() + m.offset, 0, std::min(m.length, kBlock - m.offset));
+      }
+      s.owner_row[i] = Xxh3(s.scratch.data(), s.scratch.size());
+      if (stash && k < s.stash_logged.size() && !s.stash_logged[k]) {
+        s.stash_logged[k] = 1;
+        char line[128];
+        std::snprintf(line, sizeof(line), "sweep: block %08X: %u SDK handle stash words hashed as zero (frame %u)", lo,
+                      stash, f);
+        Log(line);
+      }
+      continue;
+    }
+#endif
     if (r.masks.empty() && !HasStashWords(base + lo, kBlock, before)) {
-      s.sweep_row[i] = Xxh3(base + lo, kBlock);
+#if defined(DOA4_ROLLBACK)
+      if (rb_d3d_canon && CanonicalizeRbD3dBlock(s, base + lo, kBlock, &s.scratch, /*in_scratch=*/false)) {
+        s.sweep_row[i] = Xxh3(s.scratch.data(), s.scratch.size());
+      } else
+#endif
+      {
+        s.sweep_row[i] = Xxh3(base + lo, kBlock);
+      }
     } else {
       const uint32_t stash = SweepBlockCopy(r, base + lo, before, &s.scratch);
+#if defined(DOA4_ROLLBACK)
+      if (rb_d3d_canon) CanonicalizeRbD3dBlock(s, base + lo, kBlock, &s.scratch, /*in_scratch=*/true);
+#endif
       s.sweep_row[i] = Xxh3(s.scratch.data(), s.scratch.size());
       if (stash && k < s.stash_logged.size() && !s.stash_logged[k]) {
         s.stash_logged[k] = 1;
@@ -1004,6 +1251,9 @@ void HashRows(State& s, uint8_t* base, uint32_t f) {
       }
     }
   }
+#if defined(DOA4_ROLLBACK)
+  if (s.owner_on) OwnerWordsRow(s, base, nblocks);
+#endif
   det::CounterValues(&s.counter_row);
 }
 
@@ -1045,6 +1295,19 @@ void WriteRows(State& s, uint32_t f) {
     std::fwrite(head, sizeof(head), 1, s.sweep);
     std::fwrite(s.sweep_row.data(), sizeof(uint64_t), s.sweep_row.size(), s.sweep);
   }
+#if defined(DOA4_ROLLBACK)
+  // T19 Step 6b (ledger A12, R430 (1)): the owner sweep row in sweep.d4s's row form, and the words row (u32 frame,
+  // then each entry's bytes as HashRows kept them).
+  if (s.sweep_owner) {
+    const uint32_t head[2] = {f, s.sweep_first};
+    std::fwrite(head, sizeof(head), 1, s.sweep_owner);
+    std::fwrite(s.owner_row.data(), sizeof(uint64_t), s.owner_row.size(), s.sweep_owner);
+  }
+  if (s.owner_words) {
+    std::fwrite(&f, sizeof(f), 1, s.owner_words);
+    std::fwrite(s.owner_words_row.data(), 1, s.owner_words_row.size(), s.owner_words);
+  }
+#endif
   if (s.counters) {
     const std::string rec = EncodeCountersFrame(f, s.counter_row);
     std::fwrite(rec.data(), 1, rec.size(), s.counters);
@@ -1052,10 +1315,160 @@ void WriteRows(State& s, uint32_t f) {
   if ((f % 60) == 0) {
     if (s.digest) std::fflush(s.digest);
     if (s.sweep) std::fflush(s.sweep);
+#if defined(DOA4_ROLLBACK)
+    if (s.sweep_owner) std::fflush(s.sweep_owner);
+    if (s.owner_words) std::fflush(s.owner_words);
+#endif
     if (s.counters) std::fflush(s.counters);
     if (s.rec) std::fflush(s.rec);
   }
 }
+
+#if defined(DOA4_ROLLBACK)
+void BufferRow(State& s, uint32_t f) {
+  auto& slot = s.rb_rows[f & (State::kRbRowSlots - 1)];
+  slot.valid = true;
+  slot.frame = f;
+  slot.sweep_first = s.sweep_first;
+  slot.digest = s.digest_row;
+  slot.sweep = s.sweep_row;
+  slot.counters = s.counter_row;
+}
+
+void WriteBufferedRow(State& s, const State::BufferedRow& br) {
+  if (s.digest) {
+    const uint32_t head[2] = {br.frame, 0};
+    std::fwrite(head, sizeof(head), 1, s.digest);
+    std::fwrite(br.digest.data(), sizeof(uint64_t), br.digest.size(), s.digest);
+  }
+  if (s.sweep) {
+    const uint32_t head[2] = {br.frame, br.sweep_first};
+    std::fwrite(head, sizeof(head), 1, s.sweep);
+    std::fwrite(br.sweep.data(), sizeof(uint64_t), br.sweep.size(), s.sweep);
+  }
+  if (s.counters) {
+    const std::string rec = EncodeCountersFrame(br.frame, br.counters);
+    std::fwrite(rec.data(), 1, rec.size(), s.counters);
+  }
+  if ((br.frame % 60) == 0) {
+    if (s.digest) std::fflush(s.digest);
+    if (s.sweep) std::fflush(s.sweep);
+    if (s.counters) std::fflush(s.counters);
+    if (s.rec) std::fflush(s.rec);
+  }
+}
+
+void FlushBufferedRows(State& s, int32_t up_to_frame) {
+  while (s.rb_flushed_frame < up_to_frame) {
+    const uint32_t next = uint32_t(s.rb_flushed_frame + 1);
+    auto& slot = s.rb_rows[next & (State::kRbRowSlots - 1)];
+    if (!slot.valid || slot.frame != next) break;
+    WriteBufferedRow(s, slot);
+    slot.valid = false;
+    s.rb_flushed_frame = int32_t(next);
+  }
+}
+
+void FlushAllConsecutiveBufferedRows(State& s) {
+  for (;;) {
+    const uint32_t next = uint32_t(s.rb_flushed_frame + 1);
+    auto& slot = s.rb_rows[next & (State::kRbRowSlots - 1)];
+    if (!slot.valid || slot.frame != next) break;
+    WriteBufferedRow(s, slot);
+    slot.valid = false;
+    s.rb_flushed_frame = int32_t(next);
+  }
+}
+
+void EndRbGpuDiscard(State& s) {
+  if (s.rb_discard_active) {
+    rex::savestate::EndGpuDiscard();
+    s.rb_discard_active = false;
+  }
+}
+
+void LogRbStats(const State& s, const std::string& when) {
+  if (!s.rb_online || s.rb_window == 0) return;
+  const auto gd = rex::savestate::GetGpuDiscardStats();
+  const auto sfx = doa4::rb::sfx::TheSfx().Stats();
+  const double load_avg_us = s.rb_rollbacks ? (s.rb_load_us_sum / double(s.rb_rollbacks)) : 0.0;
+  const double resim_avg_ms = s.rb_rollbacks ? (s.rb_resim_us_sum / double(s.rb_rollbacks) / 1000.0) : 0.0;
+  char line[384];
+  std::snprintf(line, sizeof line,
+                "rb stats (%s): window=%u rollbacks=%llu max_depth=%u resim_frames=%llu "
+                "load_avg=%.0f us load_max=%.0f us resim_avg=%.2f ms resim_max=%.2f ms load_refused=%llu "
+                "gpu_discard=%llu frames/%llu draws/%llu waits sfx=%llu/%llu/%llu/%llu",
+                when.c_str(), unsigned(s.rb_window), static_cast<unsigned long long>(s.rb_rollbacks),
+                unsigned(s.rb_max_depth), static_cast<unsigned long long>(s.rb_resim_frames), load_avg_us,
+                s.rb_load_us_max, resim_avg_ms, s.rb_resim_us_max / 1000.0,
+                static_cast<unsigned long long>(s.rb_load_refused), static_cast<unsigned long long>(gd.frames),
+                static_cast<unsigned long long>(gd.draws), static_cast<unsigned long long>(gd.waits),
+                static_cast<unsigned long long>(sfx.played_live), static_cast<unsigned long long>(sfx.deduped),
+                static_cast<unsigned long long>(sfx.played_resim), static_cast<unsigned long long>(sfx.cancelled));
+  Log(line);
+}
+
+void RecordRbDepth(State& s, uint32_t f, uint32_t depth) {
+  if (depth == 0) return;
+  s.rb_recent[s.rb_recent_head++ % s.rb_recent.size()] =
+      State::RbDepthSample{f, uint8_t(std::min<uint32_t>(depth, 255u))};
+}
+
+uint8_t RecentRbDepth(const State& s, uint32_t f) {
+  constexpr uint32_t kRecentWindowFrames = 120;  // ~2 s at 60 fps
+  uint8_t best = 0;
+  for (const State::RbDepthSample& e : s.rb_recent) {
+    if (e.depth > best && f >= e.frame && (f - e.frame) <= kRecentWindowFrames) {
+      best = e.depth;
+    }
+  }
+  return best;
+}
+
+void CancelPhantomSfx(PPCContext& ctx, uint8_t* base, const std::vector<int32_t>& handles) {
+  if (handles.empty()) return;
+  const uint32_t mgr = rex::memory::load_and_swap<uint32_t>(base + 0x831A7AC8);
+  if (mgr == 0) return;
+  const uint32_t voice_pool = rex::memory::load_and_swap<uint32_t>(base + mgr + 96);
+  if (voice_pool == 0) return;
+  const PPCContext saved = ctx;
+  const uint32_t csr = _mm_getcsr();
+  const ThreadClock saved_clock = det::SaveCurrentThreadClock();
+  uint8_t stack_below[4096];
+  uint8_t stack_params[32];
+  const uint32_t sp = ctx.r1.u32;
+  const bool save_stack = sp >= 0x70004000u && sp < 0x80000000u;
+  if (save_stack) {
+    std::memcpy(stack_below, base + sp - sizeof(stack_below), sizeof(stack_below));
+    std::memcpy(stack_params, base + sp + 20, sizeof(stack_params));
+  }
+  for (int32_t handle : handles) {
+    if (handle < 0) continue;
+    // Mode 3 stops only the exact voice matching voice[+16] == handle (never touches other active voices with the same sound_id).
+    ctx.r3.u64 = voice_pool;
+    ctx.r4.u64 = uint32_t(handle);
+    ctx.r5.u64 = 1;
+    ctx.r6.u64 = 3;
+    __imp__sub_8277B888(ctx, base);
+  }
+  if (save_stack) {
+    DOA4_RB_ANNOUNCE(base + sp - sizeof(stack_below), sizeof(stack_below));
+    std::memcpy(base + sp - sizeof(stack_below), stack_below, sizeof(stack_below));
+    DOA4_RB_ANNOUNCE(base + sp + 20, sizeof(stack_params));
+    std::memcpy(base + sp + 20, stack_params, sizeof(stack_params));
+  }
+  det::RestoreCurrentThreadClock(saved_clock);
+  ctx = saved;
+  _mm_setcsr(csr);
+}
+
+void FinishRbSfxResim(State& s, PPCContext& ctx, uint8_t* base) {
+  if (s.rb_sfx_resim_end_frame == 0) return;
+  s.rb_sfx_resim_end_frame = 0;
+  const std::vector<int32_t> cancel = doa4::rb::sfx::TheSfx().EndResim();
+  CancelPhantomSfx(ctx, base, cancel);
+}
+#endif
 
 // sub_824F4498 (the frame function; its pre-wrap is the frame hook) measures the GPU's last frame from
 // timestamp ring 2 of the graphics object 0x83579C28 (sub_82765EF8: end - start of the newest complete
@@ -1230,6 +1643,35 @@ void LogGeneratorSync(State& s) {
   if (s.gen_sync_frames.load() || s.gen_sync_locked.load()) Log("scene generator made equal on " + std::to_string(s.gen_sync_frames.load()) + " frames, its lock held on " + std::to_string(s.gen_sync_locked.load()));
 }
 
+#if defined(DOA4_ROLLBACK)
+int32_t RbConfirmCap(const State& s, int32_t frame) {
+  int32_t cap = s.gk ? std::min(s.gk->remote_received_frame(), frame) : -1;
+  if (s.live) {
+    const int32_t end_f = s.live->effective_end_frame();
+    if (end_f < INT32_MAX) {
+      cap = std::min(cap, end_f > 0 ? (end_f - 1) : -1);
+    }
+  }
+  return cap;
+}
+
+void TeardownRbOnline(State& s) {
+  EndRbGpuDiscard(s);
+  g_rb_sfx_active.store(false, std::memory_order_release);
+  s.rb_sfx_resim_end_frame = 0;
+  doa4::rb::sfx::TheSfx().ClearEntries();
+  doa4::rb::rewind::TheHold().Disarm();
+  g_rb_d3d_track.store(false, std::memory_order_release);
+  {
+    std::lock_guard lk(g_rb_d3d_mu);
+    g_rb_d3d_map.clear();
+  }
+  g_rb_d3d_gen.fetch_add(1, std::memory_order_release);
+  s.rb_queue.clear();
+  s.rb_pending_live.active = false;
+}
+#endif
+
 // by_abort: the end is np::Abort's (this PC ended the session itself, with a reason written for the player): the mark
 // is stored beside the result, and only then does AbortReason give the reason out for the banner.
 void EndOnline(State& s, const live::FrameResult& r, bool at_hook, bool by_abort = false) {
@@ -1241,6 +1683,21 @@ void EndOnline(State& s, const live::FrameResult& r, bool at_hook, bool by_abort
   if (!r.why.empty()) Log("session end: " + std::string(live::EndText(r.end)) + " (" + r.why + ")");
   const uint32_t handed = s.ex ? s.ex->saves_filled() : 0;
   if (at_hook) LogNetStats(s, "at the end");
+#if defined(DOA4_ROLLBACK)
+  if (s.rb_online && s.rb_window > 0) {
+    if (r.end == live::End::kDesync) {
+      FlushAllConsecutiveBufferedRows(s);
+    } else {
+      const int32_t confirmed = s.gk ? s.gk->remote_received_frame() : -1;
+      const int32_t cap = f > 0 ? (f - 1) : -1;
+      FlushBufferedRows(s, std::min(confirmed, cap));
+    }
+    TeardownRbOnline(s);
+    LogRbStats(s, "at the end");
+  } else if (s.rb_online) {
+    TeardownRbOnline(s);
+  }
+#endif
   AspeedTotal(s);  // the output speed follower over the whole session (read-only telemetry; every end, hook or not)
   Log("session ended at frame " + std::to_string(f) + ": " + reason);
   Log("checksums handed to GekkoNet: " + std::to_string(handed));
@@ -1348,17 +1805,28 @@ bool CreateLive(State& s) {
   }
 #endif
   s.gk = std::make_unique<gekko::Session>();
-  s.ex = std::make_unique<exec::Executor>(2, [](int32_t, const FrameInput& input) {
-    State& st = S();
-    if (st.rec) {  // rec.d4r = the confirmed-input tap
-      const std::string bytes = EncodeRecFrame(input);
-      std::fwrite(bytes.data(), 1, bytes.size(), st.rec);
-    }
-  });
+#if defined(DOA4_ROLLBACK)
+  const bool rb_on = s.rb_online && s.rb_window > 0;
+#else
+  const bool rb_on = false;
+#endif
+  s.ex = std::make_unique<exec::Executor>(
+      2,
+      [](int32_t, const FrameInput& input) {
+        State& st = S();
+        if (st.rec) {  // rec.d4r = the confirmed-input tap
+          const std::string bytes = EncodeRecFrame(input);
+          std::fwrite(bytes.data(), 1, bytes.size(), st.rec);
+        }
+      },
+      rb_on);
   gekko::Config gc;
   gc.num_players = 2;
   gc.local_slot = s.slot;
   gc.delay = s.ho.delay;
+#if defined(DOA4_ROLLBACK)
+  gc.prediction_window = rb_on ? s.rb_window : 0;
+#endif
   const bool created = s.gk->Create(
       gc,
       [t](std::span<const uint8_t> payload) {
@@ -1555,13 +2023,105 @@ Pad TitleMaskLocalPad(const State& s, uint32_t f, const Pad& local) {
   return out.sent;
 }
 
+// Shared deterministic post-hash mutations for both live [B] and rollback re-simulation [A] frames.
+void PostHashFrameSteps(State& s, uint8_t* base, uint32_t f) {
+  static const std::string force = TestDirEnv("DOA4_NP_FORCE_DESYNC");
+  if (!force.empty() && std::strtoul(force.c_str(), nullptr, 10) == f) {
+    DOA4_RB_ANNOUNCE(base + kMtState + 100, 1);
+    base[kMtState + 100] ^= 0x01;
+    Log("forced desync: one byte of the MT state 0x833F7600 flipped at frame " + std::to_string(f));
+  }
+  // A mixed session: the scene generator made equal on both peers at this boundary, after the row and the field log, so the log shows what the
+  // frame before it drew (np_digest.h says why, and what it leaves). The workers do not run beside this thread: in the serial order (mode 3)
+  // only once main's 2 s wait in np_det_workers.cpp times out, and in the lanes order (mode 4) never, since a worker found inside a section
+  // at the frame hook ends the session (det::PreFrame, before the hash); a frame that finds the generator's lock held is skipped and counted apart, and np_pair fails a pair
+  // on any such frame and on a resync that did not cover every frame.
+  static const bool no_resync = MixedOff("sync");
+  if (ResyncsSceneGenerator(s.ho.suit_state) && !no_resync) {
+    DOA4_RB_ANNOUNCE(base + kSceneMt, kMtBytes);
+    (ResyncSceneGenerator(base + kMainMt, f, base + kSceneMt) ? s.gen_sync_frames : s.gen_sync_locked).fetch_add(1);
+  }
+  PokeAt(base, f);
+  SetCvarAt(f);
+  UnlockStep(s, f);
+}
+
 void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
   State& s = S();
+  if (s.quitting || s.ended) return;
   const double t0 = Now(s);
+#if defined(DOA4_ROLLBACK)
+  s.rb_list_cut_done = false;
+  const bool rb_mode = s.rb_online && s.rb_window > 0;
+  // Path [A]: rollback re-simulation pass (drains s.rb_queue across fast main-loop iterations).
+  if (rb_mode && !s.rb_queue.empty()) {
+    const exec::AdvanceStep step = s.rb_queue.front();
+    s.rb_queue.pop_front();
+    const uint32_t f_step = uint32_t(step.frame);
+    s.frame = f_step + 1;
+    g_rb_current_frame.store(f_step, std::memory_order_release);
+    s.session_frame.store(step.frame);
+    s.last_hook_ms.store(SteadyMs());
+    if (s.rb_sfx_resim_end_frame != 0 && f_step >= s.rb_sfx_resim_end_frame) {
+      FinishRbSfxResim(s, ctx, base);
+    }
+    if (EndOnWorkerRequest(s, f_step)) return;
+    det::PreFrame(f_step, base);
+    if (EndOnWorkerRequest(s, f_step)) return;
+
+    HashRows(s, base, f_step);
+    static const bool no_check_rb = !TestDirEnv("DOA4_NP_TEST_NO_CHECK").empty();
+    const uint32_t checksum =
+        exec::WithWorkerMode(exec::FoldChecksum(step.frame, s.digest_row, s.sweep_row), s.workers_mode);
+    if (s.ex && step.frame > 0) {
+      s.ex->FillPendingSave(step.frame - 1, no_check_rb ? 0u : checksum);
+    }
+    BufferRow(s, f_step);
+    PostHashFrameSteps(s, base, f_step);
+    det::OnFrame(f_step, ctx, base);
+    if (EndOnWorkerRequest(s, f_step)) return;
+
+    s.staged = step.input;
+    const bool fight_step = LastFightState() == kFightRound;
+    const int32_t remote_recv = s.gk ? s.gk->remote_received_frame() : -1;
+    const bool has_unconfirmed = (f_step > 0 && remote_recv < int32_t(f_step) - 1) || step.rolling_back;
+    // Mirror [B]'s StopFight() deferral so a re-simulated frame leaving a fight never drops the savestate ring
+    // while unconfirmed frames remain in flight.
+    if (fight_step || !has_unconfirmed) {
+      doa4::rb::ListFrame(ctx, base);
+    }
+    s.rb_list_cut_done = true;
+    ++s.rb_resim_frames;
+    if (s.rb_queue.empty()) {
+      if (!step.rolling_back) {
+        EndRbGpuDiscard(s);
+      }
+      if (s.rb_resim_start_us > 0) {
+        const double dt = Now(s) - s.rb_resim_start_us;
+        s.rb_resim_us_sum += dt;
+        s.rb_resim_us_max = std::max(s.rb_resim_us_max, dt);
+        s.rb_resim_start_us = 0;
+      }
+      if (s.gk) {
+        const int32_t cap = RbConfirmCap(s, step.frame);
+        FlushBufferedRows(s, cap);
+        doa4::rb::sfx::TheSfx().PruneConfirmed(cap);
+      }
+    }
+    s.last_hook_end_us = Now(s);
+    return;
+  }
+#endif
   const uint32_t f = s.frame++;
   if (s.quitting || s.ended) return;
   s.session_frame.store(int32_t(f));
   s.last_hook_ms.store(SteadyMs());
+#if defined(DOA4_ROLLBACK)
+  g_rb_current_frame.store(f, std::memory_order_release);
+  if (rb_mode && s.rb_sfx_resim_end_frame != 0 && f >= s.rb_sfx_resim_end_frame) {
+    FinishRbSfxResim(s, ctx, base);
+  }
+#endif
   // carry 2f: the game thread away from the frame hook for more than 50 ms
   if (s.last_hook_end_us && t0 - s.last_hook_end_us > 50000 && s.away_logged < 100) {
     ++s.away_logged;
@@ -1598,28 +2158,53 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
   // so our input packet flies over the wire while local hashing and middleware boundaries run in parallel.
   Pad local;
   std::vector<ScriptEvent::Kind> fired;
-  if (s.local_script) {
-    const FrameInput in = s.queue.Next(f, &fired);
-    local = in.pad[s.slot];
-    // Task 9b (HK54, test dir only): from frame F the pad comes from the device as in the scriptless branch below
-    // (neutral when there is no reader or it returns false); the script's events fired above still act below.
-    if (LocalPadFromDevice(s.local_script, s.local_pad_from, f)) {
-      local = Pad{};
-      if (s.host.read_local_pad) {
-        Pad p;
-        if (s.host.read_local_pad(&p)) local = p;
+#if defined(DOA4_ROLLBACK)
+  const bool have_cached_live = rb_mode && s.rb_pending_live.active && s.rb_pending_live.frame == f;
+  if (have_cached_live) {
+    local = s.rb_pending_live.local;
+    fired = s.rb_pending_live.fired;
+  } else
+#endif
+  {
+    if (s.local_script) {
+      const FrameInput in = s.queue.Next(f, &fired);
+      local = in.pad[s.slot];
+      // Task 9b (HK54, test dir only): from frame F the pad comes from the device as in the scriptless branch below
+      // (neutral when there is no reader or it returns false); the script's events fired above still act below.
+      if (LocalPadFromDevice(s.local_script, s.local_pad_from, f)) {
+        local = Pad{};
+        if (s.host.read_local_pad) {
+          Pad p;
+          if (s.host.read_local_pad(&p)) local = p;
+        }
+        if (!s.local_pad_device_logged) {
+          s.local_pad_device_logged = true;
+          Log("test: local pad from the device at frame " + std::to_string(f));
+        }
       }
-      if (!s.local_pad_device_logged) {
-        s.local_pad_device_logged = true;
-        Log("test: local pad from the device at frame " + std::to_string(f));
-      }
+    } else if (s.host.read_local_pad) {
+      Pad p;
+      if (s.host.read_local_pad(&p)) local = p;
     }
-  } else if (s.host.read_local_pad) {
-    Pad p;
-    if (s.host.read_local_pad(&p)) local = p;
+    local = TitleMaskLocalPad(s, f, local);  // before the pad enters the lockstep (np_title_mask.h)
+#if defined(DOA4_ROLLBACK)
+    if (rb_mode) {
+      s.rb_pending_live = State::PendingLiveFrame{true, f, local, fired};
+    }
+#endif
   }
-  local = TitleMaskLocalPad(s, f, local);  // before the pad enters the lockstep (np_title_mask.h)
-  s.live->SendLocalEarly(int32_t(f), local);
+  bool script_quit_fired = false;
+  for (ScriptEvent::Kind k : fired) {
+    if (k == ScriptEvent::kQuit) script_quit_fired = true;
+  }
+#if defined(DOA4_ROLLBACK)
+  const bool retry_live = have_cached_live;
+#else
+  const bool retry_live = false;
+#endif
+  if (!retry_live && !script_quit_fired) {
+    s.live->SendLocalEarly(int32_t(f), local);
+  }
 
   // (1) the state entering f, and its checksum
   const double h0 = Now(s);
@@ -1627,17 +2212,19 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
   // The retail proof's equality control (rp_hash.h, DOA4_RP_HASH_SESSION=1 only): the state entering f, the point whose
   // digest and sweep rows both peers fold into the checksum they compare (so equal on both in a session that agrees).
   doa4::rp::hash::OnSessionFrame(f, base);
-  if (base[kFightState] == kFightRound) s.gate_open_frames.fetch_add(1);
+  if (!retry_live && base[kFightState] == kFightRound) s.gate_open_frames.fetch_add(1);
   // P20: the decided worker mode is mixed in, so two PCs that decided differently disagree at the first compared frame (a desync)
   const uint32_t checksum = exec::WithWorkerMode(exec::FoldChecksum(int32_t(f), s.digest_row, s.sweep_row), s.workers_mode);
   const double h1 = Now(s);
-  WriteFieldRow(s, base, f);
+  if (!retry_live) WriteFieldRow(s, base, f);
 
   // (2) dumps, requests, the forced desync (after hashing: the next frame's state differs)
   bool dump = false;
-  while (!s.dump_frames.empty() && s.dump_frames.front() <= f) {
-    dump = true;
-    s.dump_frames.erase(s.dump_frames.begin());
+  if (!retry_live) {
+    while (!s.dump_frames.empty() && s.dump_frames.front() <= f) {
+      dump = true;
+      s.dump_frames.erase(s.dump_frames.begin());
+    }
   }
   if (dump) {
     Job job{Job::kDump, f, {}, {}};
@@ -1654,25 +2241,7 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
     }
     s.test_mark_frames.erase(s.test_mark_frames.begin());
   }
-  static const std::string force = TestDirEnv("DOA4_NP_FORCE_DESYNC");
-  if (!force.empty() && std::strtoul(force.c_str(), nullptr, 10) == f) {
-    base[kMtState + 100] ^= 0x01;
-    Log("forced desync: one byte of the MT state 0x833F7600 flipped at frame " + std::to_string(f));
-  }
-  // A mixed session: the scene generator made equal on both peers at this boundary, after the row and the field log, so the log shows what the
-  // frame before it drew (np_digest.h says why, and what it leaves). The workers do not run beside this thread: in the serial order (mode 3)
-  // only once main's 2 s wait in np_det_workers.cpp times out, and in the lanes order (mode 4) never, since a worker found inside a section
-  // at the frame hook ends the session (det::PreFrame, before the hash); a frame that finds the generator's lock held is skipped and counted apart, and np_pair fails a pair
-  // on any such frame and on a resync that did not cover every frame.
-  static const bool no_resync = MixedOff("sync");
-  if (ResyncsSceneGenerator(s.ho.suit_state) && !no_resync) {
-    (ResyncSceneGenerator(base + kMainMt, f, base + kSceneMt) ? s.gen_sync_frames : s.gen_sync_locked).fetch_add(1);
-  }
-  PokeAt(base, f);
-  SetCvarAt(f);
-
-  // (3) the unlock
-  UnlockStep(s, f);
+  PostHashFrameSteps(s, base, f);
 
   // (4) the determinism boundary (R1: before any wait for the other side)
   const double d0 = Now(s);
@@ -1693,16 +2262,48 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
     if (k == ScriptEvent::kShot) shot = true;
     if (k == ScriptEvent::kQuit) {
       s.live->Leave(int32_t(f));
-      Log("script quit: leaving at frame " + std::to_string(f));
+      if (!retry_live) Log("script quit: leaving at frame " + std::to_string(f));
     }
   }
 
-  // (6) lockstep. DOA4_NP_TEST_NO_CHECK (test dir only): both copies hand over a constant, so a session whose peers differ runs
+  // (6) lockstep / rollback. DOA4_NP_TEST_NO_CHECK (test dir only): both copies hand over a constant, so a session whose peers differ runs
   // on and the digest, sweep and field files record the whole fight (a measurement; a real session never has this).
   static const bool no_check = !TestDirEnv("DOA4_NP_TEST_NO_CHECK").empty();
-  s.in_hold.store(true);
-  const live::FrameResult r = s.live->Frame(int32_t(f), no_check ? 0u : checksum, local);
-  s.in_hold.store(false);
+  live::FrameResult r;
+#if defined(DOA4_ROLLBACK)
+  if (rb_mode) {
+    BufferRow(s, f);
+    const bool fight = LastFightState() == kFightRound;
+    const int32_t remote_recv = s.gk ? s.gk->remote_received_frame() : -1;
+    const bool has_unconfirmed = int32_t(f) > 0 && remote_recv < int32_t(f) - 1;
+    if (fight || has_unconfirmed || s.rb_sfx_resim_end_frame != 0) {
+      g_rb_sfx_active.store(true, std::memory_order_release);
+    } else if (g_rb_sfx_active.exchange(false, std::memory_order_acq_rel)) {
+      doa4::rb::sfx::TheSfx().ClearEntries();
+    }
+    // Defer StopFight() when leaving a fight while unconfirmed frames remain, so a pending misprediction on the
+    // final fight frame can still roll back cleanly before StopFight drops the savestate ring.
+    if (fight || !has_unconfirmed) {
+      doa4::rb::ListFrame(ctx, base);
+      s.rb_list_cut_done = true;
+    }
+    uint8_t active_window = 0;
+    if (fight) {
+      const int64_t oldest_needed = (remote_recv + 1 >= 0) ? int64_t(remote_recv + 1) : 0;
+      const bool cur_ok = doa4::rb::CanRollbackToNpFrame(int64_t(f));
+      const bool old_ok = (oldest_needed >= int64_t(f)) || doa4::rb::CanRollbackToNpFrame(oldest_needed);
+      if (cur_ok && old_ok) active_window = s.rb_window;
+    }
+    s.in_hold.store(true);
+    r = s.live->FrameRollback(int32_t(f), no_check ? 0u : checksum, local, active_window);
+    s.in_hold.store(false);
+  } else
+#endif
+  {
+    s.in_hold.store(true);
+    r = s.live->Frame(int32_t(f), no_check ? 0u : checksum, local);
+    s.in_hold.store(false);
+  }
   {
     std::lock_guard lk(s.result_mu);
     s.last_result = r;
@@ -1716,8 +2317,78 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
     EndOnline(s, r, true);
     return;
   }
-  s.staged = r.input;
-  WriteRows(s, f);  // the rows of the frames that advanced: a replay of rec.d4r hashes exactly these
+#if defined(DOA4_ROLLBACK)
+  if (rb_mode) {
+    if (r.loaded) {
+      const uint32_t f0 = uint32_t(r.load_frame + 1);
+      const uint32_t depth = f > f0 ? (f - f0) : 0;
+      const bool start_discard = (r.advances.size() > 1) || (!r.advances.empty() && r.advances[0].rolling_back);
+      const double ld0 = Now(s);
+      std::string load_why;
+      const doa4::rb::RbLoad lr =
+          doa4::rb::LoadNpFrame(ctx, base, f0, f, r.advances[0].input, start_discard, &load_why);
+      const double ld_us = Now(s) - ld0;
+      if (lr != doa4::rb::RbLoad::kOk) {
+        ++s.rb_load_refused;
+        if (s.gk) {
+          FlushBufferedRows(s, RbConfirmCap(s, int32_t(f)));
+        }
+        EndRbGpuDiscard(s);
+        live::FrameResult er;
+        er.end = live::End::kInternal;
+        er.end_frame = int32_t(f);
+        er.why = "rollback load refused at np=" + std::to_string(f0) + " from " + std::to_string(f) + ": " + load_why;
+        EndOnline(s, er, true);
+        return;
+      }
+      ++s.rb_rollbacks;
+      s.rb_max_depth = std::max(s.rb_max_depth, depth);
+      RecordRbDepth(s, f, depth);
+      if (depth > 0) {
+        doa4::rb::sfx::TheSfx().BeginResim(f0);
+        s.rb_sfx_resim_end_frame = std::max(s.rb_sfx_resim_end_frame, f);
+        g_rb_sfx_active.store(true, std::memory_order_release);
+      }
+      s.rb_load_us_sum += ld_us;
+      s.rb_load_us_max = std::max(s.rb_load_us_max, ld_us);
+      s.rb_scene_discontinuity = true;
+      if (start_discard) s.rb_discard_active = true;
+      s.rb_resim_start_us = Now(s);
+      s.rb_queue.clear();
+      for (size_t i = 1; i < r.advances.size(); ++i) {
+        s.rb_queue.push_back(r.advances[i]);
+      }
+      if (!r.advances.empty() && r.advances.back().frame >= int32_t(f)) {
+        s.rb_pending_live.active = false;
+      }
+      if (s.gk && f0 > 0) {
+        const int32_t cap = RbConfirmCap(s, int32_t(f0) - 1);
+        FlushBufferedRows(s, cap);
+        doa4::rb::sfx::TheSfx().PruneConfirmed(cap);
+      }
+      s.rb_list_cut_done = true;  // f0 is already saved in the savestate ring; skip ListFrame on this pass
+      s.last_hook_end_us = Now(s);
+      return;
+    }
+    // Case 1 (no rollback): normal live advance of frame f.
+    s.rb_pending_live.active = false;
+    EndRbGpuDiscard(s);
+    if (!s.rb_list_cut_done) {
+      doa4::rb::ListFrame(ctx, base);
+      s.rb_list_cut_done = true;
+    }
+    s.staged = r.input;
+    if (s.gk) {
+      const int32_t cap = RbConfirmCap(s, int32_t(f));
+      FlushBufferedRows(s, cap);
+      doa4::rb::sfx::TheSfx().PruneConfirmed(cap);
+    }
+  } else
+#endif
+  {
+    s.staged = r.input;
+    WriteRows(s, f);  // the rows of the frames that advanced: a replay of rec.d4r hashes exactly these
+  }
 
   // (7) shots
   while (!s.shot_frames.empty() && s.shot_frames.front() <= f) {
@@ -1850,6 +2521,11 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
     s.timing.hook_us = hook;
     s.timing.hash_us = hash;
     s.timing.holds = r.holds;  // ruling F8
+#if defined(DOA4_ROLLBACK)
+    s.timing.rollback_window = s.rb_online ? s.rb_window : 0;
+    s.timing.rb_recent_depth = s.rb_online && s.rb_window > 0 ? RecentRbDepth(s, f) : 0;
+    s.timing.rb_rollbacks = s.rb_rollbacks;
+#endif
   }
   if (++s.window == 600) {
     char line[512];
@@ -1880,6 +2556,9 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
     }
     AspeedWindowLine(s, f);
     LogNetStats(s, "at frame " + std::to_string(f));
+#if defined(DOA4_ROLLBACK)
+    if (s.rb_online && s.rb_window > 0) LogRbStats(s, "at frame " + std::to_string(f));
+#endif
     // R10: the MXCSR control bits against the value at the session's start, logged once per change
     const uint32_t now_csr = _mm_getcsr() & 0xFFC0;
     if (MxcsrControlDiffers(now_csr, s.mxcsr0) && s.mxcsr_logged != now_csr) {
@@ -1959,6 +2638,16 @@ void OnFrame(PPCContext& ctx, uint8_t* base) {
   std::vector<ScriptEvent::Kind> fired;
   if (s.mode == Mode::kReplay) {
     s.staged = s.replay.frames[f];
+#if defined(DOA4_ROLLBACK)
+    // T18b (G4-R6 as G4-F B6): rung 2's re-run pad, armed at the restore only (never in the first pass).
+    {
+      uint16_t pad_old = 0, pad_new = 0;
+      uint32_t pad_user = 0;
+      if (doa4::rb::rewind::ThePad().Apply(f, &s.staged, &pad_old, &pad_new, &pad_user)) {
+        REXLOG_INFO("[rb] rung2 pad applied np={} user={} buttons {:04X}->{:04X}", f, pad_user, pad_old, pad_new);
+      }
+    }
+#endif
   } else {
     s.staged = s.queue.Next(f, &fired);
     if (s.rec) {
@@ -2042,6 +2731,55 @@ void OnFrame(PPCContext& ctx, uint8_t* base) {
   }
 }
 
+#if defined(DOA4_ROLLBACK)
+// T19 Step 6b (ledger A12, R430 (1)): DOA4_RB_OWNER_TABLE=<file> (rollback exe only). Unset: nothing is read, written
+// or logged. Set: the file is read whole and parsed (rb_owner_table.h); a missing or unreadable file or a refusal logs
+// "[rb] owner table refused: <why>" and opens nothing; else "[rb] owner table: entries=<n> bytes=<sum of lengths>
+// hash=<16 hex>" (tools/rb_rung2_compare.py check --owner-table matches it), the owner block table (the sweep's ranges
+// plus the table's; BlockMasks accepts overlapping ranges: each is a memset), sweep_owner.d4s (sweep.d4s's header)
+// and owner_words.d4w (OwnerWordsHeader). With zero entries the owner block table equals block_regions, so
+// sweep_owner.d4s holds the same bytes as sweep.d4s.
+void OpenOwnerTable(State& s, const std::vector<std::pair<uint32_t, uint32_t>>& sweep_ranges, uint32_t nblocks) {
+  const std::string path = Env("DOA4_RB_OWNER_TABLE");
+  if (path.empty()) return;
+  std::string text;
+  if (!ReadFile(std::filesystem::path(path), &text)) {
+    Log("[rb] owner table refused: file not readable: " + path);
+    return;
+  }
+  const doa4::rb::owner::OwnerTable t = doa4::rb::owner::ParseOwnerTable(text, kDataLo, kDataHi);
+  if (!t.ok) {
+    Log("[rb] owner table refused: " + t.why);
+    return;
+  }
+  uint64_t bytes = 0;
+  for (const doa4::rb::owner::Entry& e : t.entries) bytes += e.length;
+  char line[128];
+  std::snprintf(line, sizeof(line), "[rb] owner table: entries=%u bytes=%llu hash=%016llX", unsigned(t.entries.size()),
+                (unsigned long long)bytes, (unsigned long long)t.hash);
+  Log(line);
+  std::vector<std::pair<uint32_t, uint32_t>> ranges = sweep_ranges;
+  for (const auto& r : doa4::rb::owner::TableRanges(t.entries)) ranges.push_back(r);
+  s.owner_block_regions = BlockRegions(kDataLo, kBlock, nblocks, ranges);
+  s.owner_entries = t.entries;
+  s.sweep_owner = doa4::sdk::OpenFile(s.dir / "sweep_owner.d4s", "wb");
+  if (s.sweep_owner) {
+    const std::string head = EncodeSweepHeader(kDataLo, kDataHi, kBlock, s.sweep_per_frame);
+    std::fwrite(head.data(), 1, head.size(), s.sweep_owner);
+  } else {
+    Log("owner table: sweep_owner.d4s cannot be opened");
+  }
+  s.owner_words = doa4::sdk::OpenFile(s.dir / "owner_words.d4w", "wb");
+  if (s.owner_words) {
+    const std::string head = doa4::rb::owner::OwnerWordsHeader(s.owner_entries);
+    std::fwrite(head.data(), 1, head.size(), s.owner_words);
+  } else {
+    Log("owner table: owner_words.d4w cannot be opened");
+  }
+  s.owner_on = true;
+}
+#endif
+
 // Opens the hash files, builds the sweep masks and starts the writer (every mode).
 void OpenHashFiles(State& s) {
   const uint32_t nblocks = (kDataHi - kDataLo) / kBlock;
@@ -2063,7 +2801,15 @@ void OpenHashFiles(State& s) {
     std::fwrite(head.data(), 1, head.size(), s.sweep);
   }
   {
-    const std::vector<std::pair<uint32_t, uint32_t>> ranges = SweepRanges(suits);
+    std::vector<std::pair<uint32_t, uint32_t>> ranges = SweepRanges(suits);
+#if defined(DOA4_ROLLBACK)
+    if (s.mode == Mode::kOnline && s.rb_online && s.rb_window > 0) {
+      const auto audited = doa4::rb::owner::AuditedRollbackRanges();
+      ranges.insert(ranges.end(), audited.begin(), audited.end());
+      Log("rb online: " + std::to_string(audited.size()) + " audited sweep masks active, window " +
+          std::to_string(s.rb_window));
+    }
+#endif
     s.block_regions = BlockRegions(kDataLo, kBlock, nblocks, ranges);
     uint32_t masked = 0, blocks = 0;
     for (const Region& b : s.block_regions) {
@@ -2075,6 +2821,9 @@ void OpenHashFiles(State& s) {
         " bytes in " + std::to_string(blocks) + " blocks hashed as zero; and every SDK handle stash word (the word "
         "after a \"REX\\0\" header signature) hashed as zero");
     s.stash_logged.assign(nblocks, 0);
+#if defined(DOA4_ROLLBACK)
+    OpenOwnerTable(s, ranges, nblocks);  // T19 Step 6b: nothing unless DOA4_RB_OWNER_TABLE is set
+#endif
   }
   s.counters = doa4::sdk::OpenFile(s.dir / "counters.d4k", "wb");
   if (s.counters) {
@@ -2204,6 +2953,53 @@ const FrameInput* StagedInput() { return Active() ? &S().staged : nullptr; }
 
 uint32_t CurrentFrame() { return S().frame ? S().frame - 1 : 0; }
 
+static std::mutex g_pause_reset_mu;
+static doa4::pause_reset::Pads g_pause_reset_pads;
+
+#if defined(DOA4_ROLLBACK)
+// T18b (G4-R1, G4-R3, G4-T rows 1-2; ledger R404): rung 2's rewind of np's frame, staged input and det frame.
+bool RewindForLoad(uint32_t F) {
+  State& s = S();
+  if (s.mode != Mode::kReplay) return false;
+  const doa4::rb::rewind::RewindResult r = doa4::rb::rewind::RewindForLoad(F, s.replay.frames, &s.frame, &s.staged);
+  if (r.status != doa4::rb::rewind::RewindStatus::kOk) return false;
+  det::SetFrameForLoad(r.det_frame);
+  return true;
+}
+
+bool RewindOnlineForLoad(uint32_t F, const FrameInput& first_input) {
+  State& s = S();
+  if (s.mode != Mode::kOnline) return false;
+  s.frame = F + 1;
+  g_rb_current_frame.store(F, std::memory_order_release);
+  s.staged = first_input;
+  det::SetFrameForLoad(F);
+  return true;
+}
+
+bool TakeOnlineRollbackCutDone() {
+  State& s = S();
+  const bool done = s.rb_list_cut_done;
+  s.rb_list_cut_done = false;
+  return done;
+}
+
+uint32_t ReplayFrames() {
+  const State& s = S();
+  return s.mode == Mode::kReplay ? uint32_t(s.replay.frames.size()) : 0;
+}
+
+doa4::pause_reset::Pads PauseResetGet() {
+  std::lock_guard lk(g_pause_reset_mu);
+  return g_pause_reset_pads;
+}
+
+void PauseResetSet(const doa4::pause_reset::Pads& pads) {
+  std::lock_guard lk(g_pause_reset_mu);
+  g_pause_reset_pads = pads;
+}
+
+#endif
 uint64_t SessionSeed() { return S().seed; }
 
 uint64_t BuildIdValue() {
@@ -2438,6 +3234,13 @@ void RefuseRun(const std::string& reason) {
     std::filesystem::remove(s.dir / name, ec);  // a file that is not there is no error
     if (ec) Log(std::string("hash file ") + name + " not removed: " + ec.message());  // one line; the refusal goes on
   }
+#if defined(DOA4_ROLLBACK)
+  for (const char* name : {"sweep_owner.d4s", "owner_words.d4w"}) {  // T19 Step 6b: the owner table's two files
+    std::error_code ec;
+    std::filesystem::remove(s.dir / name, ec);
+    if (ec) Log(std::string("hash file ") + name + " not removed: " + ec.message());
+  }
+#endif
   det::Stop();
   g_active.store(false, std::memory_order_release);
   {
@@ -2461,6 +3264,32 @@ std::string DotProductSelfTest() {
 void Start(Host host) {
   State& s = S();
   if (host.online) {
+#if defined(DOA4_ROLLBACK)
+    // M3: single source of truth from np_handoff v5 (resolved once by host from Online tab cvars or DOA4_RB_ONLINE
+    // override). Both peers run the exact same rollback window.
+    const uint8_t rb_w = std::min<uint8_t>(host.online->rollback_window, handoff::kMaxRollbackWindow);
+    s.rb_online = (rb_w > 0);
+    s.rb_window = rb_w;
+    s.rb_sfx_resim_end_frame = 0;
+    s.rb_recent = {};
+    s.rb_recent_head = 0;
+    g_rb_sfx_active.store(false, std::memory_order_release);
+    doa4::rb::sfx::TheSfx().Reset();
+    {
+      std::lock_guard lk(g_rb_d3d_mu);
+      g_rb_d3d_map.clear();
+    }
+    g_rb_d3d_gen.store(0, std::memory_order_release);
+    g_rb_d3d_track.store(s.rb_online, std::memory_order_release);
+    EarlyLog(s.rb_online ? ("rb online: enabled, max window " + std::to_string(s.rb_window))
+                         : "rb online: off (lockstep, window 0)");
+#else
+    if (host.online->rollback_window > 0) {
+      REXLOG_WARN("[doa4][NET] WARN session: rollback_window={} unsupported in plain build; refusing session",
+                  unsigned(host.online->rollback_window));
+      return;
+    }
+#endif
     StartOnline(std::move(host));
     return;
   }
@@ -2632,6 +3461,16 @@ void Shutdown() {
       LogGeneratorSync(s);
       Event(s, UnixMs(), "session ended at frame " + std::to_string(f) + ": left");
       EndTrace(s);  // the end's trace file, before the writer stops below
+#if defined(DOA4_ROLLBACK)
+      if (s.rb_online && s.rb_window > 0) {
+        const int32_t confirmed = s.gk ? s.gk->remote_received_frame() : -1;
+        FlushBufferedRows(s, std::min(confirmed, f > 0 ? (f - 1) : -1));
+        TeardownRbOnline(s);
+        LogRbStats(s, "at shutdown");
+      } else if (s.rb_online) {
+        TeardownRbOnline(s);
+      }
+#endif
       if (s.live) s.live->Close();
       AspeedTotal(s);  // the output speed follower over the whole session (read-only telemetry)
       CloseFiles(s);
@@ -2656,6 +3495,23 @@ void Shutdown() {
   if (s.log) std::fclose(s.log), s.log = nullptr;
 }
 
+#if defined(DOA4_ROLLBACK)
+void NoteRbD3dResource(const uint8_t* base, uint32_t ptr, uint32_t desc_va, uint32_t tag) {
+  if (ptr != 0 && g_rb_d3d_track.load(std::memory_order_acquire)) {
+    RecordRbD3dPtr(ptr, RbD3dCanonicalId(base, desc_va, tag));
+  }
+}
+
+bool RbSfxActive() { return g_rb_sfx_active.load(std::memory_order_acquire); }
+uint32_t RbCurrentFrame() { return g_rb_current_frame.load(std::memory_order_acquire); }
+bool TakeRbSceneDiscontinuity() {
+  State& s = S();
+  const bool d = s.rb_scene_discontinuity || s.rb_discard_active;
+  s.rb_scene_discontinuity = false;
+  return d;
+}
+#endif
+
 }  // namespace doa4::np
 
 // ---- Hooks ----
@@ -2668,8 +3524,15 @@ REX_HOOK_RAW(sub_824F4498) {
   doa4::np::g_last_fight_state.store(base[doa4::np::kFightState], std::memory_order_relaxed);  // LastFightState()
   // Free Camera frame-head step: checks offline scene eligibility, applies pause/time-scale, restores on exit.
   doa4::freecam::runtime::OnFrameHead(base);
-  // Task 8: feed the unlocked frame rate scene gate from Ghidra-verified guest state (outside lagtrace::On(),
-  // every frame; zero cost at rate 60 — single atomic CAS when active, or skipped when latched rate == 60).
+  doa4::intro_skip::CountFrame();  // the movie log's frame clock (doa4_intro_skip.h), host-only
+  doa4::rp::OnFrame(base);  // the retail proof (rp_switch.h): the log's 600-frame flush and the stand-in's step
+  // The language code's frame step (doa4_language_hooks.h): every frame, in a session or not, before the frame's hash.
+  doa4::language::OnFrame(base);
+  doa4::age_sync::OnFrame(base);
+  if (doa4::np::Active()) doa4::np::OnFrame(ctx, base);
+  // Task 8: feed the unlocked frame rate scene gate from Ghidra-verified guest state AFTER np::OnFrame so any rollback
+  // load sees post-rollback state and signals a scene discontinuity (prevents 120/240 FPS extrapolating across a
+  // rollback teleport; auto-resumes after 2 clean swaps). Zero cost at rate 60.
   if (rex::gpu::unlocked::ActiveRate() != 60) {
     static uint32_t uf_scene_frame = 1;
     doa4::unlocked_fps::SceneSample ss;
@@ -2682,13 +3545,17 @@ REX_HOOK_RAW(sub_824F4498) {
     ss.time_scale = rex::memory::load_and_swap<float>(base + doa4::unlocked_fps::kTimeScaleAddr);
     ss.np_online = doa4::np::Online();
     ss.freecam_active = doa4::freecam::runtime::Active();
-    const bool allows = doa4::unlocked_fps::SceneAllowsUnlocked(ss);
+    bool allows = doa4::unlocked_fps::SceneAllowsUnlocked(ss);
+#if defined(DOA4_ROLLBACK)
+    if (doa4::np::TakeRbSceneDiscontinuity()) allows = false;
+#endif
     if (rex::gpu::unlocked::Instrumented()) {
       static uint64_t prev_sig = UINT64_MAX;
       const uint64_t sig = uint64_t(ss.scene_state) | (uint64_t(ss.fight_state) << 8) |
                            (uint64_t(ss.fight_phase) << 16) | (uint64_t(ss.pause_flag) << 24) |
                            (uint64_t(ss.replay_flag) << 32) | (uint64_t(ss.retail_online != 0) << 40) |
-                           (uint64_t(ss.time_scale >= 0.99f) << 41) | (uint64_t(ss.np_online) << 42);
+                           (uint64_t(ss.time_scale >= 0.99f) << 41) | (uint64_t(ss.np_online) << 42) |
+                           (uint64_t(allows) << 43);
       if (sig != prev_sig) {
         prev_sig = sig;
         REXLOG_INFO("[doa4][UF] scene frame={} allows={} scene={} fstate={} fphase={} pause={} replay={} ronline={} tscale={:.3f} nponline={}",
@@ -2698,15 +3565,14 @@ REX_HOOK_RAW(sub_824F4498) {
     }
     rex::gpu::unlocked::SetSceneAllows(allows, uf_scene_frame++);
   }
-  doa4::intro_skip::CountFrame();  // the movie log's frame clock (doa4_intro_skip.h), host-only
-  doa4::rp::OnFrame(base);  // the retail proof (rp_switch.h): the log's 600-frame flush and the stand-in's step
-  // The language code's frame step (doa4_language_hooks.h): every frame, in a session or not, before the frame's hash.
-  doa4::language::OnFrame(base);
-  doa4::age_sync::OnFrame(base);
-  if (doa4::np::Active()) doa4::np::OnFrame(ctx, base);
   if (doa4::lagtrace::On()) {
     doa4::lagtrace::OnFrameNpDone(doa4::np::Active() ? int64_t(doa4::np::CurrentFrame()) : -1);
   }
+#if defined(DOA4_ROLLBACK)
+  if (!doa4::np::TakeOnlineRollbackCutDone()) {
+    doa4::rb::ListFrame(ctx, base);  // T11 (J11), T15 (K1): the saved list's drain, then the driver's cut, main thread
+  }
+#endif
   __imp__sub_824F4498(ctx, base);
   if (doa4::lagtrace::On()) doa4::lagtrace::OnFrameFnDone();
   // The frame function stores the host-timed GPU frame time into 0x831008E8 / 0x831008E4, which the
@@ -2747,16 +3613,16 @@ static void DelayStartWithBack(uint32_t user, uint32_t state, uint8_t* base) {
     return !off;
   }();
   if (!on) return;
-  static std::mutex mu;
-  static doa4::pause_reset::Pads pads;
   const uint16_t buttons = rex::memory::load_and_swap<uint16_t>(base + state + 4);  // XINPUT_GAMEPAD.wButtons
   uint16_t kept = 0;
   uint32_t delayed = 0, frame = 0;
   {
-    std::lock_guard lk(mu);
-    frame = doa4::intro_skip::Frames();  // read under the lock: the rule gets its frames in order
-    kept = pads.Filter(user, buttons, frame);
-    delayed = pads.Delayed();
+    std::lock_guard lk(doa4::np::g_pause_reset_mu);
+    // In a session (including rollback re-simulation), key on np::CurrentFrame() so re-simulated frames
+    // match the original frame clock; outside a session keep intro_skip::Frames().
+    frame = doa4::np::Active() ? doa4::np::CurrentFrame() : doa4::intro_skip::Frames();
+    kept = doa4::np::g_pause_reset_pads.Filter(user, buttons, frame);
+    delayed = doa4::np::g_pause_reset_pads.Delayed();
   }
   if (kept == buttons) return;
   rex::memory::store_and_swap<uint16_t>(base + state + 4, kept);
@@ -2804,6 +3670,7 @@ REX_HOOK_RAW(sub_82792040) {
   }
   if (state) {
     rex::memory::store_and_swap<uint32_t>(base + state, doa4::np::CurrentFrame());
+    DOA4_RB_ANNOUNCE(base + state + 4, 12);
     doa4::np::PadToGuest(in->pad[user], base + state + 4);
   }
   ctx.r3.u64 = 0;
@@ -2828,6 +3695,7 @@ REX_HOOK_RAW(sub_82792038) {
   }
   if (caps) {
     uint8_t* p = base + caps;
+    DOA4_RB_ANNOUNCE(p, 20);
     std::memset(p, 0, 20);
     p[0] = 1;  // XINPUT_DEVTYPE_GAMEPAD
     p[1] = 1;  // XINPUT_DEVSUBTYPE_GAMEPAD
@@ -2835,8 +3703,71 @@ REX_HOOK_RAW(sub_82792038) {
     all.buttons = 0xF3FF;
     all.lt = all.rt = 0xFF;
     all.lx = all.ly = all.rx = all.ry = int16_t(0xFFC0);
+    DOA4_RB_ANNOUNCE(p + 4, 12);
     doa4::np::PadToGuest(all, p + 4);
     p[16] = p[17] = p[18] = p[19] = 0xFF;  // vibration motors
   }
   ctx.r3.u64 = 0;
 }
+
+#if defined(DOA4_ROLLBACK)
+// D3D shader / vertex-declaration creation hooks (M2 online rollback only): these allocate handles on the unsaved
+// process heap (0x40000000 / 0x40440000). Recording ptr -> canonical descriptor ID lets HashRows canonicalize any
+// process-heap shader/vdecl pointer stored in .data so lazy mid-fight shader creation after asymmetric rollbacks
+// never causes a false sweep desync while still catching mismatched or missing shaders.
+REX_HOOK_RAW(sub_82751AF0) {
+  const uint32_t bc = ctx.r3.u32;
+  __imp__sub_82751AF0(ctx, base);
+  if (ctx.r3.u32 != 0) doa4::np::NoteRbD3dResource(base, ctx.r3.u32, bc, 1u);
+}
+
+REX_HOOK_RAW(sub_827517E8) {
+  const uint32_t bc = ctx.r3.u32;
+  __imp__sub_827517E8(ctx, base);
+  if (ctx.r3.u32 != 0) doa4::np::NoteRbD3dResource(base, ctx.r3.u32, bc, 2u);
+}
+
+REX_HOOK_RAW(sub_823074E0) {
+  const uint32_t elems = ctx.r4.u32;
+  const uint32_t out_va = ctx.r5.u32;
+  __imp__sub_823074E0(ctx, base);
+  if (ctx.r3.u32 == 0 && out_va != 0) {
+    const uint32_t ptr = rex::memory::load_and_swap<uint32_t>(base + out_va);
+    if (ptr != 0) doa4::np::NoteRbD3dResource(base, ptr, elems, 3u);
+  }
+}
+
+// One-shot SFX funnel hook (M3 online rollback only): deduplicates already-playing SFX during rollback re-sim
+// (restoring the original voice handle in r3), preserves dead guest stack bytes around live/re-sim calls so callers
+// with uninitialized stack locals (e.g. sub_82556CD8 -> 0x8310BA84) see identical stack residue on both peers, and
+// records played voice handles so phantom voices are cancelled at re-sim end via sub_8277B888 mode 3. BGM and streamed
+// CRI voices (sub_82544C40 / CriPass) bypass this funnel completely.
+REX_HOOK_RAW(sub_82543A40) {
+  const uint32_t sound_id = ctx.r3.u32;
+  if (!doa4::np::RbSfxActive() || sound_id == 0xFFFFFFFFu) {
+    __imp__sub_82543A40(ctx, base);
+    return;
+  }
+  const uint32_t frame = doa4::np::RbCurrentFrame();
+  if (const std::optional<int32_t> prev = doa4::rb::sfx::TheSfx().TryDedup(frame, sound_id)) {
+    ctx.r3.s64 = int64_t(*prev);
+    return;
+  }
+  uint8_t sfx_stack_below[4096];
+  uint8_t sfx_stack_params[32];
+  const uint32_t sp = ctx.r1.u32;
+  const bool save_stack = sp >= 0x70004000u && sp < 0x80000000u;
+  if (save_stack) {
+    std::memcpy(sfx_stack_below, base + sp - sizeof(sfx_stack_below), sizeof(sfx_stack_below));
+    std::memcpy(sfx_stack_params, base + sp + 20, sizeof(sfx_stack_params));
+  }
+  __imp__sub_82543A40(ctx, base);
+  if (save_stack) {
+    DOA4_RB_ANNOUNCE(base + sp - sizeof(sfx_stack_below), sizeof(sfx_stack_below));
+    std::memcpy(base + sp - sizeof(sfx_stack_below), sfx_stack_below, sizeof(sfx_stack_below));
+    DOA4_RB_ANNOUNCE(base + sp + 20, sizeof(sfx_stack_params));
+    std::memcpy(base + sp + 20, sfx_stack_params, sizeof(sfx_stack_params));
+  }
+  doa4::rb::sfx::TheSfx().RecordPlayed(frame, sound_id, ctx.r3.s32);
+}
+#endif
