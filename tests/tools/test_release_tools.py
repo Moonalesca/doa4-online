@@ -4517,8 +4517,7 @@ POSIX_MANIFEST = os.path.join(HOST, "posix_manifest.txt")
 LINUX_WORKFLOW = os.path.join(REPO, ".github", "workflows", "linux-build.yml")
 BACKSLASH = chr(92)
 LEFT_OUT_STARTS = ("windows header: ", "needs the SDK: ", "needs game files: ", "other: ")
-UPDATER_REFUSAL_FLAGS = ["-D_GLIBCXX_ASSERTIONS", "-D_CRT_SECURE_NO_WARNINGS", "-DDOA4_UPDATER_HOST_TEST", "-pthread", "-I",
-                         "{SDK}/thirdparty"]  # the first 3 are the .bat's translated defines; the rest the POSIX-only flags
+UPDATER_REFUSAL_FLAGS = ["-D_GLIBCXX_ASSERTIONS", "-D_CRT_SECURE_NO_WARNINGS", "-DDOA4_UPDATER_HOST_TEST", "-pthread"]  # the first 3 are the .bat's translated defines; the rest the POSIX-only flags
 
 
 def rel_repo(path):
@@ -4671,7 +4670,6 @@ def include_dirs_of(flags):
     return [flags[i + 1] for i, f in enumerate(flags[:-1]) if f == "-I" and "{SDK}" not in flags[i + 1]]
 
 
-PICOSHA2 = ("src/doa4_updater.cpp", 16, "picosha2/picosha2.h")
 # The runner's WINDOWS_HEADERS, written out here: a name dropped from or added to the constant fails a check below.
 WINDOWS_HEADERS_PIN = ("windows.h", "winsock2.h", "ws2tcpip.h", "winhttp.h", "bcrypt.h", "iphlpapi.h", "intrin.h", "process.h",
                        "psapi.h", "shlobj.h", "shellapi.h", "shobjidl.h", "knownfolders.h", "objbase.h", "wincodec.h",
@@ -4705,8 +4703,7 @@ def left_out_reason(name, rp):
         return "needs the SDK: " + ", ".join(dict.fromkeys(what))
     if pf["fp"]:
         return f"other: floating-point build options ({' '.join(pf['fp'])})"
-    unresolved = [u for p in paths for u in rp.unresolved_includes(p, REPO, dirs)
-                  if not (name == "updater_refusal" and u == PICOSHA2)]
+    unresolved = [u for p in paths for u in rp.unresolved_includes(p, REPO, dirs)]
     if unresolved:
         return "other: an include that is in no repo folder (%s:%d %s)" % unresolved[0]
     if pf["unknown"]:
@@ -4973,8 +4970,8 @@ def test_posix_manifest_windows_reach(root):
         check(bat["shape"] in ("a", "b") and sources == bat["sources"] and flags == want and not bat["outside"],
               f"reach: run line {name} names its .bat's sources and translated flags: shape {bat['shape']}, "
               f"{sources} / {bat['sources']}, {flags} / {want}, outside {bat['outside']}")
-    check(unresolved == {("src/doa4_updater.cpp", 16, "picosha2/picosha2.h")},
-          f"reach: the run lines' one unresolved quoted include is picosha2 (it lives in the SDK): {sorted(unresolved)}")
+    check(unresolved == set(),
+          f"reach: the run lines have no unresolved quoted include: {sorted(unresolved)}")
     for name, reason in left:
         path = os.path.join(HOST, f"run_{name}_test.bat")
         bat = read_runner_bat(path) if os.path.isfile(path) else {"shape": None, "sources": []}

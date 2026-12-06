@@ -12,8 +12,9 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <span>
 
-#include "picosha2/picosha2.h"  // the SDK's thirdparty/picosha2 (okdshin, MIT)
+#include "doa4_sha256.h"
 #endif
 
 #include <atomic>
@@ -421,14 +422,22 @@ std::string Sha256File(const fs::path& file, std::string* error) {
 #if !defined(_WIN32)
   std::ifstream in(file, std::ios::binary);
   if (!in) return fail("cannot open it (" + ErrorText(errno) + ")");
-  picosha2::hash256_one_by_one hasher;
+  std::vector<uint8_t> bytes;
   std::vector<char> buf(1 << 16);
   while (in.read(buf.data(), std::streamsize(buf.size())) || in.gcount() > 0) {
-    hasher.process(buf.begin(), buf.begin() + in.gcount());
+    const auto n = size_t(in.gcount());
+    const auto* p = reinterpret_cast<const uint8_t*>(buf.data());
+    bytes.insert(bytes.end(), p, p + n);
   }
   if (in.bad()) return fail("cannot read it");
-  hasher.finish();
-  return picosha2::get_hash_hex_string(hasher);
+  const auto digest = doa4::Sha256(bytes);
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out(64, '0');
+  for (size_t i = 0; i < digest.size(); ++i) {
+    out[2 * i] = kHex[digest[i] >> 4];
+    out[2 * i + 1] = kHex[digest[i] & 0x0F];
+  }
+  return out;
 #else
   HANDLE f = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                          FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
