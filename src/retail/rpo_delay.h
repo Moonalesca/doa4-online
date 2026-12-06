@@ -203,4 +203,13 @@ bool DelayInRange(uint32_t delay);
 void NoteMatchDelay(uint32_t frames);
 std::optional<uint32_t> LastMatchDelay();
 
+// sub_82430730 (match_SendReady): countdown before resending a ready packet (netmatch + 14596 = 0x830C55B4).
+// The guest reloads it to 0x3C (60 frames = 1000 ms) on every send; clamping to 12 frames (200 ms) matches the
+// game's other reliable resend timers and avoids 1-2 s screen-transition stalls on a single dropped UDP packet.
+inline constexpr uint32_t kReadyResendAt = 0x830C55B4u;
+inline constexpr uint32_t kReadyResendCap = 12u;
+inline constexpr uint32_t ClampReadyResend(uint32_t frames) {
+  return frames > kReadyResendCap ? kReadyResendCap : frames;
+}
+
 }  // namespace doa4::rpo::delay

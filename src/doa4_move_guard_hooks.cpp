@@ -22,6 +22,7 @@
 #include "net/np_session.h"
 
 extern "C" {
+REX_EXTERN(__imp__sub_82322120);
 REX_EXTERN(__imp__sub_82504418);
 REX_EXTERN(__imp__sub_82504500);
 }
@@ -119,5 +120,27 @@ REX_HOOK_RAW(sub_82504500) {
     ctx.r3.u64 = 0;
     return;
   }
+  if (mg::AnswersDamageExtra(GuestMem{base}, player, l.type) && On()) {
+    static std::atomic<uint32_t> extra_lines{0};
+    if (extra_lines.fetch_add(1, std::memory_order_relaxed) < kDetailLines) {
+      REXLOG_WARN(
+          "[doa4][MOVEGUARD] damage-extra: player {} move type {} blocked invalid hit index/table (caller {:#010x}): "
+          "answered with 0",
+          player, l.type, uint32_t(ctx.lr));
+    }
+    ctx.r3.u64 = 0;
+    return;
+  }
   __imp__sub_82504500(ctx, base);
+}
+
+// sub_82322120 (cam_StepViewCycleOnPadButton): in Watch / AI-vs-AI modes (0x0F, 0x10) with zero human pads
+// (0x830B8C84..87 all 0), the guest leaves local_10 uninitialized and indexes 0x830366E8 with stack garbage.
+REX_HOOK_RAW(sub_82322120) {
+  if (uint32_t(int32_t(int8_t(base[0x8321AF6Du]))) <= 4u &&
+      mg::CamCycleHasNoHumanPad(base[mg::kGameModeAddr], base + mg::kHumanFlagsAddr)) {
+    ctx.r3.u64 = 1;
+    return;
+  }
+  __imp__sub_82322120(ctx, base);
 }

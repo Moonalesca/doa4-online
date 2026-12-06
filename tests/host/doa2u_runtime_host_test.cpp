@@ -4680,11 +4680,12 @@ void CaseSwapLockHookWiring() {
   if (g_failures) DumpLog();
 }
 
-// No package: the generated body alone, no stripe taken, nothing counted.
+// No DOA2U package: vanilla DOA4 costumes still populate chain+100 (82338538/82346888), so swap_lock still protects
+// sub_823391D0's body on the owners' stripes and counts the call.
 void CaseSwapLockHookInactive() {
   CHECK(!doa4::doa2u::Active());
   BuildSwapChains();
-  ArmProbe({}, {14, 5});
+  ArmProbe({14, 5}, {});
   const sl::Counts before = sl::Snapshot();
   const auto e = Drive(sub_823391D0, kSwapChains, 2, 0x5005);
   const sl::Counts after = sl::Snapshot();
@@ -4693,7 +4694,9 @@ void CaseSwapLockHookInactive() {
   CHECK(Is(e, {{"imp sub_823391D0", kSwapChains}}));
   CHECK(g_probe.calls == 1);
   CHECK(g_probe.ok);
-  CHECK(CountsEqual(before, after));
+  CHECK(after.calls - before.calls == 1);
+  CHECK(after.checked - before.checked == 1);
+  CHECK(after.stuck - before.stuck == 1);
 }
 
 // Counts outside 1..256: the body alone, no stripe, nothing counted; count 256 (the edge) is locked and counted.

@@ -171,10 +171,9 @@ REX_HOOK_RAW(sub_82337CB0) {
 // check) and the host test's after-check probe (a timed-out guard stands down: the body runs unlocked), then releases
 // them and Records (R13: no log I/O under the stripes). r3/r4 are read before the body; no register is written.
 REX_HOOK_RAW(sub_823391D0) {
-  if (!doa4::doa2u::Active()) return __imp__sub_823391D0(ctx, base);
   const uint32_t first = ctx.r3.u32;
   const int32_t count = ctx.r4.s32;
-  if (count <= 0 || count > 256) return __imp__sub_823391D0(ctx, base);
+  if (first < 0x10000u || count <= 0 || count > 256) return __imp__sub_823391D0(ctx, base);
   const bool enabled = swap_lock::Enabled();
   std::optional<swap_lock::Guard> guard;
   if (enabled) {
@@ -206,12 +205,18 @@ REX_HOOK_RAW(sub_823391D0) {
 // which runs under the owner's stripe (the copy swaps the alternate record as sub_823391D0 does). The stripe is released
 // after the copy, then RecordReset counts the call (also with the switch off). No stuck check, no Record.
 REX_HOOK_RAW(sub_82338668) {
-  if (!doa4::doa2u::Active()) return __imp__sub_82338668(ctx, base);
+  if (ctx.r3.u32 < 0x10000u) {
+    return doa4::doa2u::Active() ? doa4::doa2u_copy::CopyOf_sub_82338668(ctx, base) : __imp__sub_82338668(ctx, base);
+  }
   const uint32_t owner = REX_LOAD_U32(ctx.r3.u32 + 104);
   const bool enabled = swap_lock::Enabled();
   std::optional<swap_lock::Guard> guard;
-  if (enabled) guard.emplace(swap_lock::StripesFor(&owner, 1), swap_lock::kTimeout);
-  doa4::doa2u_copy::CopyOf_sub_82338668(ctx, base);
+  if (enabled) guard.emplace(swap_lock::StripeMask{uint16_t(1u << swap_lock::StripeOf(owner))}, swap_lock::kTimeout);
+  if (doa4::doa2u::Active()) {
+    doa4::doa2u_copy::CopyOf_sub_82338668(ctx, base);
+  } else {
+    __imp__sub_82338668(ctx, base);
+  }
   const bool contended = enabled && guard->contended();
   const bool timed_out = enabled && !guard->locked();
   guard.reset();

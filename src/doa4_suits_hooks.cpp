@@ -2413,7 +2413,7 @@ REX_HOOK_RAW(sub_823FE870) {
                     d.character, d.asked, state->records[d.character], d.use);
       }
     }
-  } else if (gate::InRoom() && d.character < doa4::costumes::kCharCount && d.asked != 255u &&
+  } else if (d.character < doa4::costumes::kCharCount && d.asked != 255u &&
              (!state || state->records[d.character] == 0u)) {
     const uint32_t bounded = doa4::costumes::RecordCountBounded(guest, d.character);
     if (bounded != 0u && d.asked >= bounded) {
@@ -2437,6 +2437,17 @@ REX_HOOK_RAW(sub_823FE150) {
   const uint32_t slot = ctx.r3.u32 & 0xFF;
   const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; },
                                [base](uint32_t address, uint8_t value) { base[address] = value; }};
+  if (!doa4::costumes::LoaderSlotSafe(guest, slot)) {
+    static std::atomic<uint32_t> unsafe_logs{0};
+    if (unsafe_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
+      const uint32_t row = doa4::costumes::kLoadSlots + slot * doa4::costumes::kLoadSlotBytes;
+      REXLOG_WARN("[doa4][SUITS] load slot {}: skipped unsafe loader tick (status {}, charId {})", slot,
+                  slot < doa4::costumes::kLoadSlotCount ? uint32_t(base[row]) : 0xFFu,
+                  slot < doa4::costumes::kLoadSlotCount ? uint32_t(base[row + 3]) : 0xFFu);
+    }
+    ctx.r3.u64 = 0;
+    return;
+  }
   const doa4::costumes::LoaderTick tick = doa4::costumes::BeginLoaderTick(g_state.load(std::memory_order_acquire), guest, slot, doa4::np::SessionSuitsMixed());
   if (tick.swapped) {
     // The measured invariant the swap rests on: nothing else runs beside this thread here.
