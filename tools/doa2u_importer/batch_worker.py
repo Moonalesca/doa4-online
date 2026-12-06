@@ -204,6 +204,9 @@ class BatchRunner:
 
         if self._tex_cache is not None:
             self._tex_cache.clear()
+        clear_job_caches = getattr(self._rt, "clear_job_caches", None) if self._rt is not None else None
+        if callable(clear_job_caches):
+            clear_job_caches()
         if self._rt is not None:
             self._rt.set_skel_cache(req.get("skel_cache"))
 
@@ -255,6 +258,8 @@ class BatchRunner:
                 os.environ["DOA2U_SOURCE_XBE"] = prev_xbe
             self._cli.script = prev_script
             self._job_ctx = None
+            if callable(clear_job_caches):
+                clear_job_caches()
 
 
 def create_runner() -> BatchRunner:

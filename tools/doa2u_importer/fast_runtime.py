@@ -1,21 +1,26 @@
 """In-process AFS extraction, resettable Unicorn Machine cache, skeleton cache,
-and PIL textures.png skip hook (Task 4).
+PIL textures.png skip hook, and profile-driven runtime hotspot hooks.
 
-Stdlib-only at import time: engine modules and Unicorn are loaded lazily via
-importlib inside runtime helpers/hooks so tools/doa2u_importer stays standard
-library only on host Python and leaves third-party engine.zip untouched.
+Stdlib-only at import time: engine modules, NumPy, and Unicorn are loaded lazily
+via importlib inside runtime helpers/hooks so tools/doa2u_importer stays
+standard library only on host Python and leaves third-party engine.zip untouched.
 """
+import copy
 import hashlib
 import importlib
+import io
 import json
+import math
 import os
 from pathlib import Path
 import shutil
+import stat
 import struct
 import subprocess
 import sys
 import threading
 import time
+import types
 import uuid
 
 _UC_X86_REG_FPCW = 246
@@ -33,6 +38,20 @@ _REQUIRED_ATTRS = (
     ("prepare_doa2u_conversion", ("subprocess",)),
     ("prepare_doa2u_arm_skeleton", ("main",)),
 )
+_OPTIONAL_HOTSPOT_ATTRS = (
+    ("tools.doa2u_resources.targets", ("catalog", "resolve")),
+    ("tools.character_editor_app.game_version", ("identify",)),
+    ("tools.doa2u_resources.morph", ("channels", "Channel")),
+    ("tools.doa2u_resources.formats", ("Xpr",)),
+    ("tools.doa4_resources.formats", ("strip_faces",)),
+)
+_CATALOG_FILES = ("costumes.json", "inventory.json", "native-82c4d000.bin", "native-82c2b2b0.bin")
+_BASE_PATH_CLS = type(Path())
+_U32_STRUCT = struct.Struct("<I")
+_APV_HDR_STRUCT = struct.Struct("<7I")
+_VEC3_STRUCT = struct.Struct("<3f")
+_XPR_V0_STRUCT = struct.Struct("<8f")
+_XPR_V1_STRUCT = struct.Struct("<3f4x3f2f")
 
 
 class FastHookError(Exception):
@@ -208,6 +227,12 @@ class MachineCache:
                 return (os.path.normcase(os.path.abspath(xbe_path)), st.st_size, st.st_mtime_ns)
         return ("__in_memory__", id(self._machine_cls))
 
+    def _reset_control_regs(self, u) -> None:
+        mxcsr, fpcw, fptag = self._regs()
+        u.reg_write(mxcsr, 0x1F80)
+        u.reg_write(fpcw, 0x27F)
+        u.reg_write(fptag, 0xFFFF)
+
     def _init_pose_if_needed(self, machine) -> None:
         if not callable(getattr(machine, "run", None)) or getattr(machine, "pose_initialized", False):
             return
@@ -221,6 +246,7 @@ class MachineCache:
         reg_mod = importlib.import_module("unicorn.x86_const")
         machine.run(0x283730, [], 20000000)
         machine.run(0x2841A0, [])
+        self._reset_control_regs(machine.u)
         machine.u.mem_write(0x1700300, b"\xd9\xee\xc3")
 
         def terrain(u, address, size, extra):
@@ -241,10 +267,7 @@ class MachineCache:
                 u.mem_write(addr, zeros)
             for va, data in self._snapshots:
                 u.mem_write(va, data)
-            mxcsr, fpcw, fptag = self._regs()
-            u.reg_write(mxcsr, 0x1F80)
-            u.reg_write(fpcw, 0x27F)
-            u.reg_write(fptag, 0xFFFF)
+            self._reset_control_regs(u)
             return self._machine
 
         machine_cls = self._machine_cls
@@ -431,10 +454,17 @@ def _file_sha256_cached(cache: dict, path: Path) -> str:
 class RuntimeHandle:
     """Handle returned by install_runtime_hooks() to update caches or restore patches."""
 
-    def __init__(self, machine_cache: MachineCache, skel_cache: SkeletonCache | None, originals: list[tuple[object, str, object]]):
+    def __init__(
+        self,
+        machine_cache: MachineCache,
+        skel_cache: SkeletonCache | None,
+        originals: list[tuple[object, str, object]],
+        job_caches: list | tuple = (),
+    ):
         self.machine_cache = machine_cache
         self.skel_cache = skel_cache
         self._originals = originals
+        self._job_caches = list(job_caches)
         self._restored = False
 
     def set_skel_cache(self, path) -> None:
@@ -449,13 +479,416 @@ class RuntimeHandle:
                 return
         self.skel_cache = SkeletonCache(path)
 
+    def clear_job_caches(self) -> None:
+        """Clear per-job caches (such as id()-keyed morph.channels cache) between jobs."""
+        for cache in self._job_caches:
+            cache.clear()
+
     def restore(self) -> None:
         """Restore all monkeypatched engine attributes cleanly."""
         if self._restored:
             return
         for target, attr, orig in reversed(self._originals):
             setattr(target, attr, orig)
+        self.clear_job_caches()
         self._restored = True
+
+
+def _stat_sig(path_like) -> tuple[str, int, int]:
+    raw_path = os.fspath(path_like)
+    st = os.stat(raw_path)
+    return (os.path.normcase(os.path.abspath(raw_path)), st.st_size, st.st_mtime_ns)
+
+
+def _try_np():
+    try:
+        return importlib.import_module("numpy")
+    except ImportError:
+        return None
+
+
+def _rebind_attr(candidates, attr_names, orig_val, new_val, originals, *, skip_ids=()) -> None:
+    seen = set(skip_ids)
+    for candidate in candidates:
+        if candidate is None or id(candidate) in seen:
+            continue
+        seen.add(id(candidate))
+        is_mod = isinstance(candidate, types.ModuleType)
+        for attr in attr_names:
+            # Check __dict__ on modules directly so PEP-562 __getattr__ is never triggered.
+            present = candidate.__dict__.get(attr) is orig_val if is_mod else getattr(candidate, attr, None) is orig_val
+            if present:
+                originals.append((candidate, attr, orig_val))
+                setattr(candidate, attr, new_val)
+
+
+def _make_cached_data_path_cls(data_cache: dict):
+    class _CachedDataPath(_BASE_PATH_CLS):
+        __slots__ = ()
+        _data_cache = data_cache
+
+        def read_bytes(self):
+            raw_path = os.fspath(self)
+            norm = os.path.normcase(os.path.abspath(raw_path))
+            st = os.stat(raw_path)
+            sig = (norm, st.st_size, st.st_mtime_ns)
+            cached = self._data_cache.get(norm)
+            if cached is not None and cached[0] == sig:
+                return cached[1]
+            payload = super().read_bytes()
+            self._data_cache[norm] = (sig, payload)
+            return payload
+
+        def read_text(self, encoding=None, errors=None, newline=None):
+            raw = self.read_bytes()
+            with io.TextIOWrapper(
+                io.BytesIO(raw),
+                encoding=io.text_encoding(encoding),
+                errors=errors,
+                newline=newline,
+            ) as stream:
+                return stream.read()
+
+    return _CachedDataPath
+
+
+def _install_data_cache_hook(editor_paths_mod, all_candidates, originals) -> None:
+    orig_data = editor_paths_mod.data
+    data_cache: dict[str, tuple[tuple[str, int, int], bytes]] = {}
+    cached_path_cls = _make_cached_data_path_cls(data_cache)
+
+    def cached_data(name):
+        p = orig_data(name)
+        return p if isinstance(p, cached_path_cls) else cached_path_cls(p)
+
+    originals.append((editor_paths_mod, "data", orig_data))
+    editor_paths_mod.data = cached_data
+    _rebind_attr(all_candidates, ("data", "input_data"), orig_data, cached_data, originals, skip_ids=(id(editor_paths_mod),))
+
+
+def _install_targets_hooks(targets_mod, editor_paths_mod, originals) -> None:
+    orig_catalog = targets_mod.catalog
+    orig_resolve = targets_mod.resolve
+    catalog_cache: dict = {}
+    resolve_cache: dict = {}
+
+    def _data_fn():
+        fn = getattr(targets_mod, "data", None)
+        if callable(fn):
+            return fn, True
+        ep_fn = getattr(editor_paths_mod, "data", None)
+        if callable(ep_fn):
+            return ep_fn, False
+        return None, False
+
+    def _catalog_key():
+        fn, explicit = _data_fn()
+        if fn is None:
+            return ("__stub__", id(targets_mod))
+        try:
+            return tuple(_stat_sig(fn(name)) for name in _CATALOG_FILES)
+        except (OSError, KeyError, TypeError):
+            return None if explicit else ("__stub__", id(targets_mod))
+
+    def fast_catalog():
+        key = _catalog_key()
+        if key is None:
+            return orig_catalog()
+        cached = catalog_cache.get(key)
+        if cached is not None:
+            return copy.deepcopy(cached)
+        rows = orig_catalog()
+        catalog_cache.clear()
+        catalog_cache[key] = copy.deepcopy(rows)
+        return copy.deepcopy(rows)
+
+    def fast_resolve(target):
+        if not isinstance(target, dict):
+            return orig_resolve(target)
+        cat_key = _catalog_key()
+        if cat_key is None:
+            return orig_resolve(target)
+        try:
+            target_json = json.dumps(target, sort_keys=True)
+        except TypeError:
+            return orig_resolve(target)
+        menus_stat = None
+        fn, _ = _data_fn()
+        if fn is not None:
+            try:
+                menus_stat = _stat_sig(fn("menus.json"))
+            except (OSError, KeyError, TypeError):
+                menus_stat = None
+        rkey = (cat_key, menus_stat, target_json)
+        cached = resolve_cache.get(rkey)
+        if cached is not None:
+            return copy.deepcopy(cached)
+        res = orig_resolve(target)
+        if isinstance(res, dict):
+            resolve_cache[rkey] = copy.deepcopy(res)
+            return copy.deepcopy(res)
+        return res
+
+    originals.append((targets_mod, "catalog", orig_catalog))
+    targets_mod.catalog = fast_catalog
+    originals.append((targets_mod, "resolve", orig_resolve))
+    targets_mod.resolve = fast_resolve
+
+
+def _install_game_version_hook(gv_mod, originals) -> None:
+    orig_identify = gv_mod.identify
+    identify_cache: dict[str, tuple[tuple[str, int, int], dict]] = {}
+
+    def fast_identify(root):
+        xex_path = Path(root) / "default.xex"
+        try:
+            st = os.stat(xex_path)
+        except OSError:
+            return orig_identify(root)
+        if not stat.S_ISREG(st.st_mode):
+            return orig_identify(root)
+        norm_root = os.path.normcase(os.path.abspath(os.fspath(root)))
+        sig = (norm_root, st.st_size, st.st_mtime_ns)
+        cached = identify_cache.get(norm_root)
+        if cached is not None and cached[0] == sig:
+            return dict(cached[1])
+        result = orig_identify(root)
+        if isinstance(result, dict):
+            identify_cache[norm_root] = (sig, dict(result))
+            return dict(result)
+        return result
+
+    originals.append((gv_mod, "identify", orig_identify))
+    gv_mod.identify = fast_identify
+
+
+def _install_morph_hook(morph_mod, all_candidates, originals, job_caches) -> None:
+    orig_channels = morph_mod.channels
+    channels_cache: dict[tuple[int, int], tuple[object, object, int, list]] = {}
+    job_caches.append(channels_cache)
+
+    def fast_channels(cat, model):
+        data = cat.data
+        root = cat.apv
+        cache_key = (id(data), id(model.data))
+        cached = channels_cache.get(cache_key)
+        if cached is not None and cached[0] is data and cached[1] is model.data and cached[2] == root:
+            return cached[3]
+
+        data_len = len(data)
+        if data[root:root + 4] != b"apv\0":
+            raise ValueError("Expected decoded serialized APV")
+        if root + 4 < 0 or root + 8 > data_len:
+            raise ValueError(f"Out-of-range I at {root + 4:#x}")
+
+        unpack_u32 = _U32_STRUCT.unpack_from
+        unpack_hdr = _APV_HDR_STRUCT.unpack_from
+        iter_vec3 = _VEC3_STRUCT.iter_unpack
+        channel_cls = morph_mod.Channel
+        mv = memoryview(data)
+        count_ch = unpack_u32(data, root + 4)[0]
+
+        result = []
+        for index in range(count_ch):
+            off_at = root + 8 + 4 * index
+            if off_at < 0 or off_at + 4 > data_len:
+                raise ValueError(f"Out-of-range I at {off_at:#x}")
+            off = unpack_u32(data, off_at)[0]
+            if not off:
+                continue
+            p = root + off
+            if p < 0 or p + 28 > data_len:
+                raise ValueError(f"Out-of-range 7I at {p:#x}")
+            n, packed, np_, nn, table, pm, nm = unpack_hdr(data, p)
+            obj = packed & 255
+            slot = (packed >> 16) & 15
+            stream = next(s for s in model.objects[obj].streams if s.slot == slot)
+            if slot != 0 or stream.stride != 32:
+                raise ValueError("Only unweighted 32-byte APV streams are supported")
+
+            maps = []
+            for mp, count in ((pm, np_), (nm, nn)):
+                map_off = root + mp
+                if map_off < 0 or map_off + count * 4 > data_len:
+                    raise ValueError(f"Out-of-range {count}I at {map_off:#x}")
+                maps.append(list(struct.unpack_from(f"<{count}I", data, map_off)))
+            limit = stream.count * 32
+            for kind, mapping in enumerate(maps):
+                rem = 12 * kind
+                if any(v % 32 != rem or v + 12 > limit for v in mapping):
+                    raise ValueError("Invalid APV destination")
+
+            table_base = root + table
+            map_lens = (len(maps[0]), len(maps[1]))
+            samples = []
+            for i in range(n):
+                arrays = []
+                row_off = table_base + i * 8
+                for k, cnt in enumerate(map_lens):
+                    ptr_off = row_off + 4 * k
+                    if ptr_off < 0 or ptr_off + 4 > data_len:
+                        raise ValueError(f"Out-of-range I at {ptr_off:#x}")
+                    q = root + unpack_u32(data, ptr_off)[0]
+                    if cnt:
+                        end = q + cnt * 12
+                        if q < 0 or end > data_len:
+                            raise ValueError(f"Out-of-range 3f at {q:#x}")
+                        arrays.append(list(iter_vec3(mv[q:end])))
+                    else:
+                        arrays.append([])
+                samples.append(arrays)
+
+            result.append(
+                channel_cls(
+                    index,
+                    p,
+                    obj,
+                    slot,
+                    bool(packed >> 31),
+                    table_base,
+                    maps,
+                    [root + pm, root + nm],
+                    samples,
+                )
+            )
+
+        # Keep strong refs to cat.data and model.data until clear_job_caches() prevents intra-job id() reuse.
+        channels_cache[cache_key] = (data, model.data, root, result)
+        return result
+
+    originals.append((morph_mod, "channels", orig_channels))
+    morph_mod.channels = fast_channels
+    _rebind_attr(all_candidates, ("channels",), orig_channels, fast_channels, originals, skip_ids=(id(morph_mod),))
+
+
+def _install_xpr_vertices_hook(formats_mod, originals) -> None:
+    xpr_cls = formats_mod.Xpr
+    orig_vertices = xpr_cls.vertices
+
+    def fast_xpr_vertices(self, stream):
+        if stream.slot != 0:
+            raise ValueError("Vertex decoding currently supports slot 0 only")
+        count = stream.count
+        if count <= 0:
+            return []
+        stride = stream.stride
+        wk = stream.weight_kind
+        offset = stream.vertex_offset
+        pad_mid = 4 * wk
+        pad_end = stride - (32 + pad_mid)
+        if wk < 0 or pad_end < 0 or offset < 0 or offset + count * stride > len(self.data):
+            return orig_vertices(self, stream)
+
+        mv = memoryview(self.data)[offset:offset + count * stride]
+        if pad_end == 0:
+            if wk == 0:
+                st = _XPR_V0_STRUCT
+            elif wk == 1:
+                st = _XPR_V1_STRUCT
+            else:
+                st = struct.Struct(f"<3f{pad_mid}x3f2f")
+        else:
+            st = struct.Struct(f"<3f{pad_mid}x3f2f{pad_end}x")
+
+        np_mod = _try_np()
+        if np_mod is not None and stride % 4 == 0:
+            arr = np_mod.frombuffer(mv, dtype="<f4").reshape(count, stride // 4)
+            if wk == 0:
+                finite = np_mod.isfinite(arr[:, :8]).all()
+            else:
+                finite = np_mod.isfinite(arr[:, :3]).all() and np_mod.isfinite(arr[:, 3 + wk:8 + wk]).all()
+            if not finite:
+                raise ValueError("Non-finite vertex")
+            return [((x, y, z), (nx, ny, nz), (u, v)) for x, y, z, nx, ny, nz, u, v in st.iter_unpack(mv)]
+
+        isfinite = math.isfinite
+        result = []
+        append = result.append
+        for x, y, z, nx, ny, nz, u, v in st.iter_unpack(mv):
+            if not (
+                isfinite(x)
+                and isfinite(y)
+                and isfinite(z)
+                and isfinite(nx)
+                and isfinite(ny)
+                and isfinite(nz)
+                and isfinite(u)
+                and isfinite(v)
+            ):
+                raise ValueError("Non-finite vertex")
+            append(((x, y, z), (nx, ny, nz), (u, v)))
+        return result
+
+    originals.append((xpr_cls, "vertices", orig_vertices))
+    xpr_cls.vertices = fast_xpr_vertices
+
+
+def _install_strip_faces_hook(doa4_formats_mod, all_candidates, originals) -> None:
+    orig_strip_faces = doa4_formats_mod.strip_faces
+
+    def fast_strip_faces(indices):
+        if not isinstance(indices, (list, tuple)):
+            indices = list(indices)
+        n = len(indices)
+        if n < 3:
+            return []
+        result = []
+        append = result.append
+        start = 0
+        while start < n:
+            try:
+                end = indices.index(0xFFFF, start)
+            except ValueError:
+                end = n
+            if end - start >= 3:
+                a = indices[start]
+                b = indices[start + 1]
+                odd = False
+                for c in indices[start + 2:end]:
+                    if a != b and b != c and a != c:
+                        append((a, c, b) if odd else (a, b, c))
+                    a = b
+                    b = c
+                    odd = not odd
+            start = end + 1
+        return result
+
+    originals.append((doa4_formats_mod, "strip_faces", orig_strip_faces))
+    doa4_formats_mod.strip_faces = fast_strip_faces
+    _rebind_attr(
+        all_candidates,
+        ("strip_faces",),
+        orig_strip_faces,
+        fast_strip_faces,
+        originals,
+        skip_ids=(id(doa4_formats_mod),),
+    )
+
+
+def _load_optional_hotspot_modules(modules, editor_paths_mod):
+    if hasattr(editor_paths_mod, "data") and not callable(editor_paths_mod.data):
+        raise FastHookError("tools.editor_paths.data is present but not callable")
+
+    optional = {}
+    for mod_name, attrs in _OPTIONAL_HOTSPOT_ATTRS:
+        if modules is None:
+            try:
+                mod = importlib.import_module(mod_name)
+            except ImportError:
+                continue
+        else:
+            mod = modules.get(mod_name)
+            if mod is None:
+                continue
+        for attr in attrs:
+            val = getattr(mod, attr, None)
+            if not callable(val):
+                raise FastHookError(f"{mod_name} missing required callable attribute {attr!r}")
+        if mod_name == "tools.doa2u_resources.formats":
+            if not callable(getattr(mod.Xpr, "vertices", None)):
+                raise FastHookError(f"{mod_name}.Xpr missing required callable attribute 'vertices'")
+        optional[mod_name] = mod
+    return optional
 
 
 def _load_required_modules(modules):
@@ -490,6 +923,7 @@ def install_runtime_hooks(skel_cache_dir=None, *, modules=None) -> RuntimeHandle
     cli_mod = loaded["tools.doa2u_resources.cli"]
     editor_paths_mod = loaded["tools.editor_paths"]
     prep_conv_mod = loaded["prepare_doa2u_conversion"]
+    optional = _load_optional_hotspot_modules(modules, editor_paths_mod)
 
     orig_machine = native_mod.Machine
     orig_cli_execute = cli_mod.execute
@@ -603,7 +1037,7 @@ def install_runtime_hooks(skel_cache_dir=None, *, modules=None) -> RuntimeHandle
         return out_path / "source"
 
     originals: list[tuple[object, str, object]] = []
-    handle = RuntimeHandle(machine_cache, skel_cache, originals)
+    job_caches: list = []
 
     def fast_build(spec, out, validation="full"):
         active_skel_cache = handle.skel_cache
@@ -684,17 +1118,11 @@ def install_runtime_hooks(skel_cache_dir=None, *, modules=None) -> RuntimeHandle
             build_state.active = prev_state
 
     # Apply all patches only after validation succeeded (atomic fail-closed).
+    all_candidates = (*loaded.values(), *optional.values(), *list(sys.modules.values()))
+
     originals.append((native_mod, "Machine", orig_machine))
     native_mod.Machine = machine_factory
-
-    seen_objs = {id(native_mod)}
-    for candidate in (*loaded.values(), *list(sys.modules.values())):
-        if candidate is None or id(candidate) in seen_objs:
-            continue
-        seen_objs.add(id(candidate))
-        if getattr(candidate, "Machine", None) is orig_machine:
-            originals.append((candidate, "Machine", orig_machine))
-            candidate.Machine = machine_factory
+    _rebind_attr(all_candidates, ("Machine",), orig_machine, machine_factory, originals, skip_ids=(id(native_mod),))
 
     originals.append((subproc_obj, "run", orig_subproc_run))
     subproc_obj.run = hooked_subproc_run
@@ -708,4 +1136,18 @@ def install_runtime_hooks(skel_cache_dir=None, *, modules=None) -> RuntimeHandle
     originals.append((cli_mod, "build", orig_cli_build))
     cli_mod.build = fast_build
 
+    if hasattr(editor_paths_mod, "data"):
+        _install_data_cache_hook(editor_paths_mod, all_candidates, originals)
+    if "tools.doa2u_resources.targets" in optional:
+        _install_targets_hooks(optional["tools.doa2u_resources.targets"], editor_paths_mod, originals)
+    if "tools.character_editor_app.game_version" in optional:
+        _install_game_version_hook(optional["tools.character_editor_app.game_version"], originals)
+    if "tools.doa2u_resources.morph" in optional:
+        _install_morph_hook(optional["tools.doa2u_resources.morph"], all_candidates, originals, job_caches)
+    if "tools.doa2u_resources.formats" in optional:
+        _install_xpr_vertices_hook(optional["tools.doa2u_resources.formats"], originals)
+    if "tools.doa4_resources.formats" in optional:
+        _install_strip_faces_hook(optional["tools.doa4_resources.formats"], all_candidates, originals)
+
+    handle = RuntimeHandle(machine_cache, skel_cache, originals, job_caches)
     return handle

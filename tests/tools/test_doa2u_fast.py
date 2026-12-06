@@ -7,11 +7,13 @@ Run: py -3 -I tests/tools/test_doa2u_fast.py
 import ast
 import concurrent.futures
 import contextlib
+from dataclasses import dataclass
 import hashlib
 import importlib
 import importlib.util
 import io
 import json
+import math
 import os
 import random
 import shutil
@@ -2577,6 +2579,823 @@ def main():
             run2.pivot_rows = {2: ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))}
             run2.conversions(editor_recs + [imp_tests.recipe("jan01", 2, "jan00")], [], table, frozenset(), frozenset())
         self.assertEqual(patched_calls, ["editor", "pivot"])
+
+
+def _ref_unpack(data, offset, fmt):
+    size = struct.calcsize("<" + fmt)
+    if offset < 0 or offset + size > len(data):
+        raise ValueError(f"Out-of-range {fmt} at {offset:#x}")
+    return struct.unpack_from("<" + fmt, data, offset)
+
+
+def _ref_word(data, offset):
+    return _ref_unpack(data, offset, "I")[0]
+
+
+@dataclass
+class _RefMorphChannel:
+    index: int
+    offset: int
+    object_index: int
+    stream: int
+    mirror: bool
+    table: int
+    maps: list
+    map_offsets: list
+    samples: list
+
+
+def _ref_morph_channels(cat, model):
+    data = cat.data
+    root = cat.apv
+    if data[root:root + 4] != b"apv\0":
+        raise ValueError("Expected decoded serialized APV")
+    result = []
+    for index in range(_ref_word(data, root + 4)):
+        off = _ref_word(data, root + 8 + 4 * index)
+        if not off:
+            continue
+        p = root + off
+        n, packed, np_, nn, table, pm, nm = _ref_unpack(data, p, "7I")
+        obj = packed & 255
+        slot = (packed >> 16) & 15
+        stream = next(s for s in model.objects[obj].streams if s.slot == slot)
+        if slot != 0 or stream.stride != 32:
+            raise ValueError("Only unweighted 32-byte APV streams are supported")
+        maps = [list(_ref_unpack(data, root + mp, f"{count}I")) for mp, count in ((pm, np_), (nm, nn))]
+        for kind, mapping in enumerate(maps):
+            if any(v % 32 != 12 * kind or v + 12 > stream.count * 32 for v in mapping):
+                raise ValueError("Invalid APV destination")
+        samples = []
+        for i in range(n):
+            arrays = []
+            for k, mp in enumerate(maps):
+                q = root + _ref_word(data, root + table + i * 8 + 4 * k)
+                arrays.append([_ref_unpack(data, q + j * 12, "3f") for j in range(len(mp))])
+            samples.append(arrays)
+        result.append(
+            _RefMorphChannel(index, p, obj, slot, bool(packed >> 31), root + table, maps, [root + pm, root + nm], samples)
+        )
+    return result
+
+
+def _ref_strip_faces(indices):
+    prev = []
+    parity = 0
+    result = []
+    for value in indices:
+        if value == 0xFFFF:
+            prev.clear()
+            parity = 0
+            continue
+        if len(prev) == 2:
+            a, b = prev
+            tri = (a, b, value) if parity % 2 == 0 else (a, value, b)
+            if len(set(tri)) == 3:
+                result.append(tri)
+            prev = [b, value]
+            parity += 1
+        else:
+            prev.append(value)
+    return result
+
+
+class _RefXpr:
+    def __init__(self, data):
+        self.data = bytes(data)
+
+    def vertices(self, stream):
+        if stream.slot != 0:
+            raise ValueError("Vertex decoding currently supports slot 0 only")
+        result = []
+        for i in range(stream.count):
+            p = stream.vertex_offset + i * stream.stride
+            pos = _ref_unpack(self.data, p, "3f")
+            normal = _ref_unpack(self.data, p + 12 + 4 * stream.weight_kind, "3f")
+            uv = _ref_unpack(self.data, p + 24 + 4 * stream.weight_kind, "2f")
+            if not all(map(math.isfinite, pos + normal + uv)):
+                raise ValueError("Non-finite vertex")
+            result.append((pos, normal, uv))
+        return result
+
+
+def _build_synthetic_apv_cat(
+    *,
+    channels_spec,
+    prefix=b"HDR!",
+    truncate_sample_tail=0,
+    bad_magic=False,
+):
+    """Build synthetic CAT bytes containing an APV block at offset len(prefix)."""
+    root = len(prefix)
+    slot_count = len(channels_spec)
+    apv = bytearray(8 + 4 * slot_count)
+    apv[:4] = b"bad\0" if bad_magic else b"apv\0"
+    struct.pack_into("<I", apv, 4, slot_count)
+
+    for idx, ch in enumerate(channels_spec):
+        if ch is None:
+            continue
+        ch_off = len(apv)
+        struct.pack_into("<I", apv, 8 + 4 * idx, ch_off)
+        apv.extend(bytes(28))
+
+        pm_off = len(apv)
+        pos_map = ch["pos_map"]
+        apv.extend(struct.pack(f"<{len(pos_map)}I", *pos_map))
+
+        nm_off = len(apv)
+        norm_map = ch["norm_map"]
+        apv.extend(struct.pack(f"<{len(norm_map)}I", *norm_map))
+
+        samples = ch["samples"]
+        table_off = len(apv)
+        apv.extend(bytes(8 * len(samples)))
+
+        for si, (p_vecs, n_vecs) in enumerate(samples):
+            p_off = len(apv)
+            for v in p_vecs:
+                apv.extend(struct.pack("<3f", *v))
+            n_off = len(apv)
+            for v in n_vecs:
+                apv.extend(struct.pack("<3f", *v))
+            if ch.get("oob_sample") == si:
+                p_off = len(apv) + 64
+            struct.pack_into("<2I", apv, table_off + si * 8, p_off, n_off)
+
+        packed = (ch["obj"] & 255) | ((ch["slot"] & 15) << 16) | ((1 if ch.get("mirror") else 0) << 31)
+        struct.pack_into(
+            "<7I",
+            apv,
+            ch_off,
+            len(samples),
+            packed,
+            len(pos_map),
+            len(norm_map),
+            table_off,
+            pm_off,
+            nm_off,
+        )
+
+    blob = prefix + bytes(apv)
+    if truncate_sample_tail:
+        blob = blob[:-truncate_sample_tail]
+    return types.SimpleNamespace(data=blob, apv=root)
+
+
+class FastRuntimeHotspotTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="t_d2u_fast_hot_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _base_mods(self, *, data_fn=None, extra=None):
+        mods = {
+            "doa2u_native": types.SimpleNamespace(Machine=lambda: None),
+            "tools.doa2u_resources.cli": types.SimpleNamespace(
+                ROOT=Path(self.tmp),
+                execute=lambda cmd, log: None,
+                source_inspection=lambda spec, out, logs: None,
+                build=lambda spec, out, validation="full": None,
+            ),
+            "tools.editor_paths": types.SimpleNamespace(
+                afs_command=lambda: ["DOA4CharacterEditor.exe"],
+                **({"data": data_fn} if data_fn is not None else {}),
+            ),
+            "prepare_doa2u_conversion": types.SimpleNamespace(
+                subprocess=types.SimpleNamespace(run=lambda *a, **kw: None)
+            ),
+            "prepare_doa2u_arm_skeleton": types.SimpleNamespace(main=lambda: None),
+        }
+        if extra:
+            mods.update(extra)
+        return mods
+
+    def test_targets_catalog_and_resolve_cached_with_mutation_isolation(self):
+        from tools.doa2u_importer import fast_runtime
+
+        data_dir = Path(self.tmp) / "data"
+        data_dir.mkdir()
+        for fname, payload in (
+            ("costumes.json", b'[{"c": 5}]'),
+            ("inventory.json", b"[]"),
+            ("native-82c4d000.bin", b"\x00" * 16),
+            ("native-82c2b2b0.bin", b"\x00" * 16),
+            ("menus.json", b'[{"character": 5}]'),
+        ):
+            (data_dir / fname).write_bytes(payload)
+
+        def data_fn(name):
+            return data_dir / name
+
+        catalog_calls = 0
+        resolve_calls = 0
+
+        def stub_catalog():
+            nonlocal catalog_calls
+            catalog_calls += 1
+            extra_tag = json.loads((data_dir / "costumes.json").read_text(encoding="utf-8"))[0]["c"]
+            return [
+                {
+                    "character": extra_tag,
+                    "costume": 0,
+                    "asset": "kas00",
+                    "archive": "chrone.afs",
+                    "entries": [1, 2],
+                    "nested": {"flags": [1, 2]},
+                }
+            ]
+
+        def stub_resolve(target):
+            nonlocal resolve_calls
+            resolve_calls += 1
+            if set(target) - {"character", "costume", "asset", "isolation"} or not {"character", "costume", "asset"} <= set(target):
+                raise ValueError("Target requires character, costume and asset; optional isolation")
+            rows = targets_mod.catalog()
+            row = next((r for r in rows if r["character"] == target["character"] and r["costume"] == target["costume"]), None)
+            if row is None or row["asset"] != target["asset"]:
+                raise ValueError("Target not found")
+            row["resolved"] = True
+            return row
+
+        targets_mod = types.SimpleNamespace(data=data_fn, catalog=stub_catalog, resolve=stub_resolve)
+        mods = self._base_mods(data_fn=data_fn, extra={"tools.doa2u_resources.targets": targets_mod})
+        handle = fast_runtime.install_runtime_hooks(modules=mods)
+        try:
+            self.assertIsNot(targets_mod.catalog, stub_catalog)
+            self.assertIsNot(targets_mod.resolve, stub_resolve)
+
+            # First catalog() computes once; subsequent calls hit cache.
+            rows1 = targets_mod.catalog()
+            rows2 = targets_mod.catalog()
+            self.assertEqual(catalog_calls, 1)
+            self.assertEqual(rows1, rows2)
+
+            # Mutating returned catalog rows must NOT poison cache.
+            rows1[0]["asset"] = "POISONED"
+            rows1[0]["nested"]["flags"].append(999)
+            rows1.append({"evil": True})
+            rows3 = targets_mod.catalog()
+            self.assertEqual(catalog_calls, 1)
+            self.assertEqual(len(rows3), 1)
+            self.assertEqual(rows3[0]["asset"], "kas00")
+            self.assertEqual(rows3[0]["nested"]["flags"], [1, 2])
+
+            # resolve() hits cache and isolates mutations.
+            req = {"character": 5, "costume": 0, "asset": "kas00"}
+            res1 = targets_mod.resolve(req)
+            res2 = targets_mod.resolve(dict(req))
+            self.assertEqual(resolve_calls, 1)
+            self.assertEqual(catalog_calls, 1)
+            self.assertEqual(res1, res2)
+            res1["asset"] = "MUTATED"
+            res1["nested"]["flags"].append(77)
+            res3 = targets_mod.resolve(req)
+            self.assertEqual(resolve_calls, 1)
+            self.assertEqual(res3["asset"], "kas00")
+            self.assertEqual(res3["nested"]["flags"], [1, 2])
+
+            # Invalid target still raises ValueError and is not cached.
+            for _ in range(2):
+                with self.assertRaises(ValueError):
+                    targets_mod.resolve({"character": 5, "costume": 99, "asset": "bad"})
+            self.assertEqual(resolve_calls, 3)
+
+            # Changing menus.json invalidates resolve() cache without invalidating catalog().
+            menus_p = data_dir / "menus.json"
+            menus_p.write_bytes(b'[{"character": 5, "v": 2}]')
+            st_m = menus_p.stat()
+            os.utime(menus_p, ns=(st_m.st_atime_ns, st_m.st_mtime_ns + 5_000_000))
+            targets_mod.resolve(req)
+            self.assertEqual(resolve_calls, 4)
+            self.assertEqual(catalog_calls, 1)
+
+            # Changing costumes.json invalidates both catalog() and resolve() caches.
+            cost_p = data_dir / "costumes.json"
+            cost_p.write_bytes(b'[{"c": 6}]')
+            st_c = cost_p.stat()
+            os.utime(cost_p, ns=(st_c.st_atime_ns, st_c.st_mtime_ns + 5_000_000))
+            rows4 = targets_mod.catalog()
+            self.assertEqual(catalog_calls, 2)
+            self.assertEqual(rows4[0]["character"], 6)
+            res4 = targets_mod.resolve({"character": 6, "costume": 0, "asset": "kas00"})
+            self.assertEqual(res4["character"], 6)
+            self.assertEqual(resolve_calls, 5)
+        finally:
+            handle.restore()
+
+        self.assertIs(targets_mod.catalog, stub_catalog)
+        self.assertIs(targets_mod.resolve, stub_resolve)
+
+    def test_game_version_identify_cached_and_invalidates_on_change(self):
+        from tools.doa2u_importer import fast_runtime
+
+        game_dir = Path(self.tmp) / "game"
+        game_dir.mkdir()
+        xex = game_dir / "default.xex"
+        valid_a = b"RETAIL-XEX-PAYLOAD"
+        valid_b = b"REV1-XEX-PAYLOAD-NEW"
+        bad_xex = b"UNSUPPORTED-XEX"
+        xex.write_bytes(valid_a)
+
+        calls = 0
+
+        def stub_identify(root):
+            nonlocal calls
+            calls += 1
+            p = Path(root) / "default.xex"
+            if not p.is_file():
+                raise ValueError("DOA2U conversion needs default.xex in the opened game folder.")
+            raw = p.read_bytes()
+            sha = hashlib.sha256(raw).hexdigest()
+            if raw == valid_a:
+                return {"key": "retail", "label": "DOA4 original", "sha256": sha}
+            if raw == valid_b:
+                return {"key": "rev1", "label": "DOA4 Rev 1 (DOA4.1)", "sha256": sha}
+            raise ValueError("Unsupported SHA-256: " + sha)
+
+        gv_mod = types.SimpleNamespace(identify=stub_identify)
+        mods = self._base_mods(extra={"tools.character_editor_app.game_version": gv_mod})
+        handle = fast_runtime.install_runtime_hooks(modules=mods)
+        try:
+            self.assertIsNot(gv_mod.identify, stub_identify)
+
+            p1 = gv_mod.identify(game_dir)
+            p2 = gv_mod.identify(str(game_dir))
+            self.assertEqual(calls, 1)
+            self.assertEqual(p1, p2)
+            p1["key"] = "mutated"
+            p3 = gv_mod.identify(game_dir)
+            self.assertEqual(p3["key"], "retail")
+            self.assertEqual(calls, 1)
+
+            # Updating default.xex invalidates cache.
+            xex.write_bytes(valid_b)
+            st = xex.stat()
+            os.utime(xex, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+            p4 = gv_mod.identify(game_dir)
+            self.assertEqual(calls, 2)
+            self.assertEqual(p4["key"], "rev1")
+
+            # Unsupported default.xex raises ValueError and is not cached.
+            xex.write_bytes(bad_xex)
+            st = xex.stat()
+            os.utime(xex, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000))
+            with self.assertRaises(ValueError):
+                gv_mod.identify(game_dir)
+            with self.assertRaises(ValueError):
+                gv_mod.identify(game_dir)
+            self.assertEqual(calls, 4)
+
+            # Missing default.xex raises ValueError.
+            xex.unlink()
+            with self.assertRaises(ValueError):
+                gv_mod.identify(game_dir)
+        finally:
+            handle.restore()
+
+        self.assertIs(gv_mod.identify, stub_identify)
+
+    def test_fast_morph_channels_matches_reference_and_clears_per_job(self):
+        from tools.doa2u_importer import fast_runtime
+
+        model = types.SimpleNamespace(
+            data=b"MODEL-BLOB-1",
+            objects=[
+                types.SimpleNamespace(streams=[types.SimpleNamespace(slot=0, stride=32, count=5)]),
+                types.SimpleNamespace(streams=[types.SimpleNamespace(slot=0, stride=32, count=4)]),
+                types.SimpleNamespace(streams=[types.SimpleNamespace(slot=1, stride=32, count=4)]),
+                types.SimpleNamespace(streams=[types.SimpleNamespace(slot=0, stride=36, count=4)]),
+            ],
+        )
+        cat = _build_synthetic_apv_cat(
+            channels_spec=[
+                {
+                    "obj": 0,
+                    "slot": 0,
+                    "mirror": False,
+                    "pos_map": [0, 64],
+                    "norm_map": [12, 108],
+                    "samples": [
+                        ([(1.0, 2.0, 3.0), (-0.5, 0.25, 4.0)], [(0.0, 1.0, 0.0), (0.0, 0.0, -1.0)]),
+                        ([(0.0, -1.0, 2.5), (3.0, 4.0, 5.0)], [(1.0, 0.0, 0.0), (0.0, -1.0, 0.0)]),
+                    ],
+                },
+                None,
+                {
+                    "obj": 1,
+                    "slot": 0,
+                    "mirror": True,
+                    "pos_map": [32],
+                    "norm_map": [],
+                    "samples": [([(0.125, -0.25, 0.5)], [])],
+                },
+            ]
+        )
+
+        ref_channels = _ref_morph_channels(cat, model)
+        channel_calls = 0
+        orig_ch_init = _RefMorphChannel.__init__
+
+        def tracked_init(self_ch, *args, **kwargs):
+            nonlocal channel_calls
+            channel_calls += 1
+            return orig_ch_init(self_ch, *args, **kwargs)
+
+        morph_mod = types.SimpleNamespace(Channel=_RefMorphChannel, channels=_ref_morph_channels)
+        consumer_mod = types.ModuleType("fake_doa2u_layout")
+        consumer_mod.channels = _ref_morph_channels
+        mods = self._base_mods(extra={"tools.doa2u_resources.morph": morph_mod})
+
+        with mock.patch.dict(sys.modules, {"fake_doa2u_layout": consumer_mod}), \
+                mock.patch.object(_RefMorphChannel, "__init__", tracked_init):
+            handle = fast_runtime.install_runtime_hooks(modules=mods)
+            try:
+                self.assertIsNot(morph_mod.channels, _ref_morph_channels)
+                self.assertIs(consumer_mod.channels, morph_mod.channels)
+
+                got1 = morph_mod.channels(cat, model)
+                self.assertEqual(got1, ref_channels)
+                self.assertEqual(channel_calls, 2)
+
+                # Cache hit on second call returns cached list without reconstructing Channels.
+                got2 = morph_mod.channels(cat, model)
+                self.assertIs(got2, got1)
+                self.assertEqual(channel_calls, 2)
+
+                # clear_job_caches() clears per-job morph cache.
+                handle.clear_job_caches()
+                got3 = morph_mod.channels(cat, model)
+                self.assertIsNot(got3, got1)
+                self.assertEqual(got3, ref_channels)
+                self.assertEqual(channel_calls, 4)
+
+                # Error parity checks:
+                bad_oob_sample = _build_synthetic_apv_cat(
+                    channels_spec=[
+                        {
+                            "obj": 0,
+                            "slot": 0,
+                            "mirror": False,
+                            "pos_map": [0],
+                            "norm_map": [],
+                            "samples": [([(1.0, 2.0, 3.0)], [])],
+                            "oob_sample": 0,
+                        }
+                    ]
+                )
+                bad_truncated = _build_synthetic_apv_cat(
+                    channels_spec=[
+                        {
+                            "obj": 0,
+                            "slot": 0,
+                            "mirror": False,
+                            "pos_map": [0],
+                            "norm_map": [],
+                            "samples": [([(1.0, 2.0, 3.0)], [])],
+                        }
+                    ],
+                    truncate_sample_tail=4,
+                )
+                bad_dest = _build_synthetic_apv_cat(
+                    channels_spec=[
+                        {
+                            "obj": 0,
+                            "slot": 0,
+                            "mirror": False,
+                            "pos_map": [12],
+                            "norm_map": [],
+                            "samples": [([(1.0, 2.0, 3.0)], [])],
+                        }
+                    ]
+                )
+                bad_stride = _build_synthetic_apv_cat(
+                    channels_spec=[
+                        {
+                            "obj": 3,
+                            "slot": 0,
+                            "mirror": False,
+                            "pos_map": [0],
+                            "norm_map": [],
+                            "samples": [([(1.0, 2.0, 3.0)], [])],
+                        }
+                    ]
+                )
+                bad_magic = _build_synthetic_apv_cat(channels_spec=[], bad_magic=True)
+                for bad_cat in (bad_oob_sample, bad_truncated, bad_dest, bad_stride, bad_magic):
+                    with self.subTest(bad_cat=len(bad_cat.data)):
+                        with self.assertRaises(ValueError):
+                            morph_mod.channels(bad_cat, model)
+            finally:
+                handle.restore()
+
+        self.assertIs(morph_mod.channels, _ref_morph_channels)
+        self.assertIs(consumer_mod.channels, _ref_morph_channels)
+
+    def test_fast_xpr_vertices_matches_reference(self):
+        from tools.doa2u_importer import fast_runtime
+
+        # Build synthetic XPR buffer with 32-byte (wk=0) and 36-byte (wk=1) streams at unaligned offset.
+        buf = bytearray(b"\xAA\xBB\xCC")
+        off0 = len(buf)
+        verts0 = [
+            ((1.0, -0.0, 3.5), (0.0, 1.0, 0.0), (0.25, 0.75)),
+            ((-2.5, 0.125, 4.0), (0.0, 0.0, -1.0), (0.5, 0.5)),
+            ((0.0, 0.0, 1e-38), (-1.0, 0.0, 0.0), (1.0, 0.0)),
+        ]
+        for p, n, uv in verts0:
+            buf.extend(struct.pack("<3f3f2f", *p, *n, *uv))
+
+        off1 = len(buf)
+        verts1 = [
+            ((10.0, 20.0, -30.0), (0.5, 0.5, 0.5), (0.1, 0.9)),
+            ((-0.0, 1.25, 0.0), (0.0, -1.0, 0.0), (0.9, 0.1)),
+        ]
+        for idx, (p, n, uv) in enumerate(verts1):
+            buf.extend(struct.pack("<3f1f3f2f", *p, 0.25 + 0.5 * idx, *n, *uv))
+
+        xpr = _RefXpr(bytes(buf))
+        s0 = types.SimpleNamespace(slot=0, count=len(verts0), vertex_offset=off0, stride=32, weight_kind=0)
+        s1 = types.SimpleNamespace(slot=0, count=len(verts1), vertex_offset=off1, stride=36, weight_kind=1)
+        s_empty = types.SimpleNamespace(slot=0, count=0, vertex_offset=off0, stride=32, weight_kind=0)
+        s_slot1 = types.SimpleNamespace(slot=1, count=1, vertex_offset=off0, stride=32, weight_kind=0)
+        s_oob = types.SimpleNamespace(slot=0, count=10, vertex_offset=off0, stride=32, weight_kind=0)
+
+        expected0 = xpr.vertices(s0)
+        expected1 = xpr.vertices(s1)
+
+        formats_mod = types.SimpleNamespace(Xpr=_RefXpr)
+        mods = self._base_mods(extra={"tools.doa2u_resources.formats": formats_mod})
+        orig_vertices = _RefXpr.vertices
+        handle = fast_runtime.install_runtime_hooks(modules=mods)
+        try:
+            self.assertIsNot(_RefXpr.vertices, orig_vertices)
+            got0 = xpr.vertices(s0)
+            got1 = xpr.vertices(s1)
+            self.assertEqual(got0, expected0)
+            self.assertEqual(got1, expected1)
+            self.assertEqual(math.copysign(1.0, got0[0][0][1]), -1.0)
+            self.assertEqual(math.copysign(1.0, got1[1][0][0]), -1.0)
+            self.assertEqual(xpr.vertices(s_empty), [])
+
+            with self.assertRaises(ValueError):
+                xpr.vertices(s_slot1)
+            with self.assertRaises(ValueError):
+                xpr.vertices(s_oob)
+
+            for bad_val in (float("nan"), float("inf"), float("-inf")):
+                bad_buf = bytearray(struct.pack("<3f3f2f", 1.0, 2.0, 3.0, bad_val, 0.0, 1.0, 0.0, 0.0))
+                bad_xpr = _RefXpr(bytes(bad_buf))
+                bad_stream = types.SimpleNamespace(slot=0, count=1, vertex_offset=0, stride=32, weight_kind=0)
+                with self.subTest(bad_val=bad_val):
+                    with self.assertRaises(ValueError):
+                        bad_xpr.vertices(bad_stream)
+        finally:
+            handle.restore()
+
+        self.assertIs(_RefXpr.vertices, orig_vertices)
+
+    def test_fast_strip_faces_matches_reference_with_restarts_and_degenerates(self):
+        from tools.doa2u_importer import fast_runtime
+
+        formats_mod = types.SimpleNamespace(strip_faces=_ref_strip_faces)
+        consumer_mod = types.ModuleType("fake_doa4_consumer")
+        consumer_mod.strip_faces = _ref_strip_faces
+        mods = self._base_mods(extra={"tools.doa4_resources.formats": formats_mod})
+
+        cases = [
+            [],
+            [1],
+            [1, 2],
+            [0xFFFF, 0xFFFF, 0xFFFF],
+            [0, 1, 2],
+            [0, 1, 2, 3, 4, 5, 6],
+            # Degenerates MUST still advance parity!
+            [0, 1, 1, 2, 3, 4],
+            [0, 1, 2, 2, 3, 3, 4, 5, 6],
+            # Multiple 0xffff restart markers + short segments between restarts
+            [0xFFFF, 0, 1, 2, 3, 0xFFFF, 4, 5, 0xFFFF, 6, 7, 8, 9, 0xFFFF, 10],
+            (i for i in [10, 11, 12, 13, 0xFFFF, 14, 15, 16]),
+        ]
+        expected = [_ref_strip_faces(list(c) if not isinstance(c, (list, tuple)) else c) for c in cases]
+        cases_eval = [
+            [],
+            [1],
+            [1, 2],
+            [0xFFFF, 0xFFFF, 0xFFFF],
+            [0, 1, 2],
+            [0, 1, 2, 3, 4, 5, 6],
+            [0, 1, 1, 2, 3, 4],
+            [0, 1, 2, 2, 3, 3, 4, 5, 6],
+            [0xFFFF, 0, 1, 2, 3, 0xFFFF, 4, 5, 0xFFFF, 6, 7, 8, 9, 0xFFFF, 10],
+            (i for i in [10, 11, 12, 13, 0xFFFF, 14, 15, 16]),
+        ]
+
+        with mock.patch.dict(sys.modules, {"fake_doa4_consumer": consumer_mod}):
+            handle = fast_runtime.install_runtime_hooks(modules=mods)
+            try:
+                self.assertIsNot(formats_mod.strip_faces, _ref_strip_faces)
+                self.assertIs(consumer_mod.strip_faces, formats_mod.strip_faces)
+                for idx, (inp, exp) in enumerate(zip(cases_eval, expected)):
+                    with self.subTest(case=idx):
+                        self.assertEqual(formats_mod.strip_faces(inp), exp)
+            finally:
+                handle.restore()
+
+        self.assertIs(formats_mod.strip_faces, _ref_strip_faces)
+        self.assertIs(consumer_mod.strip_faces, _ref_strip_faces)
+
+    def test_cached_data_path_is_path_and_caches_reads(self):
+        from tools.doa2u_importer import fast_runtime
+
+        data_dir = Path(self.tmp) / "static_data"
+        data_dir.mkdir()
+        sample = data_dir / "sample.txt"
+        sample.write_bytes(b"line1\r\nline2\n")
+
+        def orig_data(name):
+            return data_dir / name
+
+        mods = self._base_mods(data_fn=orig_data)
+        mods["tools.doa2u_resources.cli"].data = orig_data
+        mods["prepare_doa2u_conversion"].input_data = orig_data
+
+        handle = fast_runtime.install_runtime_hooks(modules=mods)
+        try:
+            ep = mods["tools.editor_paths"]
+            self.assertIsNot(ep.data, orig_data)
+            self.assertIs(mods["tools.doa2u_resources.cli"].data, ep.data)
+            self.assertIs(mods["prepare_doa2u_conversion"].input_data, ep.data)
+
+            p = ep.data("sample.txt")
+            self.assertIsInstance(p, Path)
+            self.assertEqual(str(p), str(sample))
+            self.assertEqual(os.fspath(p), os.fspath(sample))
+            self.assertEqual(str(p.parent / "other.bin"), str(data_dir / "other.bin"))
+
+            base_path_cls = type(Path())
+            orig_cls_read_bytes = base_path_cls.read_bytes
+            disk_reads = 0
+
+            def spy_read_bytes(self_path):
+                nonlocal disk_reads
+                disk_reads += 1
+                return orig_cls_read_bytes(self_path)
+
+            with mock.patch.object(base_path_cls, "read_bytes", spy_read_bytes):
+                self.assertEqual(ep.data("sample.txt").read_bytes(), b"line1\r\nline2\n")
+                self.assertEqual(ep.data("sample.txt").read_bytes(), b"line1\r\nline2\n")
+                self.assertEqual(ep.data("sample.txt").read_text(encoding="utf-8"), "line1\nline2\n")
+                self.assertEqual(disk_reads, 1)
+
+                # Modifying file content & mtime_ns invalidates cache.
+                sample.write_bytes(b"updated\r\n")
+                st = sample.stat()
+                os.utime(sample, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+                self.assertEqual(ep.data("sample.txt").read_bytes(), b"updated\r\n")
+                self.assertEqual(ep.data("sample.txt").read_text(encoding="utf-8"), "updated\n")
+                self.assertEqual(disk_reads, 2)
+        finally:
+            handle.restore()
+
+        self.assertIs(mods["tools.editor_paths"].data, orig_data)
+        self.assertIs(mods["tools.doa2u_resources.cli"].data, orig_data)
+        self.assertIs(mods["prepare_doa2u_conversion"].input_data, orig_data)
+
+    def test_pep562_module_safety_and_first_acquire_fpu_reset(self):
+        from tools.doa2u_importer import fast_runtime
+
+        pep562_mod = types.ModuleType("fake_pep562_mod")
+        getattr_calls = []
+
+        def _pep562_getattr(name):
+            getattr_calls.append(name)
+            raise AssertionError(f"PEP-562 __getattr__ unexpectedly triggered for {name!r}")
+
+        pep562_mod.__getattr__ = _pep562_getattr
+        mods = self._base_mods(data_fn=lambda name: Path(self.tmp) / name)
+        with mock.patch.dict(sys.modules, {"fake_pep562_mod": pep562_mod}):
+            handle = fast_runtime.install_runtime_hooks(modules=mods)
+            handle.restore()
+        self.assertEqual(getattr_calls, [])
+
+        # Verify MachineCache._init_pose_if_needed resets MXCSR/FPCW/FPTAG after 0x283730/0x2841a0 on first acquire.
+        xbe_path = _put(os.path.join(self.tmp, "DOA2.xbe"), _build_synthetic_runtime_xbe())
+
+        class UcFirstAcquire:
+            def __init__(self):
+                self.regs = {249: 0, 246: 0, 247: 0}
+
+            def mem_read(self, addr, size):
+                if addr == 0x283730:
+                    return b"\x55\x8B\xEC\x90"
+                return b"\x00" * size
+
+            def mem_write(self, addr, data):
+                pass
+
+            def reg_write(self, reg_id, val):
+                self.regs[reg_id] = val
+
+            def hook_add(self, *a, **kw):
+                return 1
+
+        class MachineFirstAcquire:
+            def __init__(self):
+                self.raw = b""
+                self.u = UcFirstAcquire()
+
+            def run(self, addr, args, limit=0):
+                # Simulate init routine leaving FPU/SSE control registers dirty.
+                self.u.regs[249] = 0x1234
+                self.u.regs[246] = 0x111
+                self.u.regs[247] = 0x2222
+
+        fake_un = types.ModuleType("unicorn")
+        fake_un.UC_HOOK_CODE = 1
+        fake_reg = types.ModuleType("unicorn.x86_const")
+        fake_reg.UC_X86_REG_ESP = 1
+        fake_reg.UC_X86_REG_EIP = 2
+        fake_reg.UC_X86_REG_MXCSR = 249
+        fake_reg.UC_X86_REG_FPCW = 246
+        fake_reg.UC_X86_REG_FPTAG = 247
+
+        cache = fast_runtime.MachineCache(MachineFirstAcquire, reg_const=fake_reg)
+        with mock.patch.dict(os.environ, {"DOA2U_SOURCE_XBE": xbe_path}), \
+                mock.patch.dict(sys.modules, {"unicorn": fake_un, "unicorn.x86_const": fake_reg}):
+            m1 = cache.acquire()
+        self.assertEqual(m1.u.regs[249], 0x1F80)
+        self.assertEqual(m1.u.regs[246], 0x27F)
+        self.assertEqual(m1.u.regs[247], 0xFFFF)
+
+    def test_batch_runner_calls_clear_job_caches_start_and_end(self):
+        from tools.doa2u_importer import alt_worker, batch_worker, pivot_worker, solid_worker
+
+        events = []
+
+        class SpyRuntimeHandle:
+            def set_skel_cache(self, path):
+                events.append(("set_skel_cache", path))
+
+            def clear_job_caches(self):
+                events.append(("clear_job_caches",))
+
+        stub_cw = types.ModuleType("doa2u_chain_writer")
+        stub_cw.costume_physics = lambda cat, ids: (b"", [])
+        stub_layout = types.ModuleType("doa2u_layout")
+        stub_layout.layout = lambda src, cat, full=True: {"ids": {}, "dynamic": []}
+        alt_engine = types.SimpleNamespace(chain_writer=stub_cw, layout=stub_layout)
+        cli = types.SimpleNamespace(
+            recipe=lambda p: {"source": {"asset": "kas00", "character": 5}, "target": {"asset": "kas00", "character": 5}},
+            save=lambda p, v: None,
+            build=lambda spec, out, validation="basic": None,
+            script=lambda *a, **kw: None,
+        )
+        variants = batch_worker.build_body_writer_variants(
+            "def main():\n    verts[:, :3] += delta\n    blend = route in (1, 3, 4) or opacity < 1\n",
+            "doa2u_body_writer.py",
+            pivot_mod=pivot_worker,
+            solid_mod=solid_worker,
+        )
+        runner = batch_worker.BatchRunner(
+            cli=cli,
+            compile_package=lambda out, spec: None,
+            variants=variants,
+            alt_engine=alt_engine,
+            alt_mod=alt_worker,
+            pivot_mod=pivot_worker,
+            solid_mod=solid_worker,
+            runtime_handle=SpyRuntimeHandle(),
+        )
+        job_dir = Path(self.tmp) / "j1"
+        job_dir.mkdir()
+        rec_path = job_dir / "recipe.json"
+        rec_path.write_text("{}", encoding="utf-8")
+        resp = runner.run_job({
+            "recipe_path": str(rec_path),
+            "build_dir": str(job_dir / "build"),
+            "log_path": str(job_dir / "job.log"),
+            "route": "editor",
+            "alternate": False,
+            "solid": False,
+            "skel_cache": None,
+        })
+        self.assertEqual(resp, {"exit_code": 0, "error": None})
+        self.assertEqual(events, [("clear_job_caches",), ("set_skel_cache", None), ("clear_job_caches",)])
+
+        # Also verifies finally clears caches even if build raises an error.
+        events.clear()
+        cli.build = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom"))
+        resp_err = runner.run_job({
+            "recipe_path": str(rec_path),
+            "build_dir": str(job_dir / "build_err"),
+            "log_path": str(job_dir / "job_err.log"),
+            "route": "editor",
+            "alternate": False,
+            "solid": False,
+            "skel_cache": None,
+        })
+        self.assertEqual(resp_err["exit_code"], 1)
+        self.assertEqual(events, [("clear_job_caches",), ("set_skel_cache", None), ("clear_job_caches",)])
 
 
 if __name__ == "__main__":
