@@ -14,6 +14,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import traceback
@@ -39,6 +40,7 @@ REPO = os.path.normpath(os.path.join(HERE, "..", ".."))
 TOOLS = os.path.join(REPO, "tools")
 HOST = os.path.join(REPO, "tests", "host")
 STAGE = os.path.join(TOOLS, "release_stage.py")
+STAGE_LINUX = os.path.join(TOOLS, "release_stage_linux.py")
 SECTION = os.path.join(TOOLS, "changelog_section.py")
 RUN_HOST = os.path.join(TOOLS, "run_host_tests.py")
 GAME_FILES = [
@@ -5662,6 +5664,124 @@ def test_extra_block_wiring(root):
     for name, landed, mutant_problems in results:
         check(landed and bool(mutant_problems), f"extra block wiring mutant {name!r}: landed {landed}, "
                                                 f"caught {bool(mutant_problems)}")
+
+
+def make_linux_build(build_dir, marker="release"):
+    """Synthetic Linux build dir with dead_or_alive_4 and representative runtime .so files."""
+    os.makedirs(build_dir, exist_ok=True)
+    rel_marker = stage_release_marker() or b"DOA4_RPO_RELEASE"
+    test_marker = getattr(load("release_stage"), "TEST_BUILD_MARKER", b"DOA4_RPO_TEST_BUILD")
+    if marker == "release":
+        exe_bytes = b"\x7fELF" + b"x" * 1024 + rel_marker + b"y" * 1024
+    elif marker == "test":
+        exe_bytes = b"\x7fELF" + b"x" * 1024 + test_marker + b"y" * 1024
+    else:
+        exe_bytes = b"\x7fELF" + b"x" * 1024
+    write(os.path.join(build_dir, "dead_or_alive_4"), exe_bytes)
+    for lib in ("librexapp.so", "librexbase.so", "librexkernel.so", "libSDL3.so.0.2.0", "libTracyClient.so"):
+        write(os.path.join(build_dir, lib), b"\x7fELF" + lib.encode("ascii"))
+    # Create intra-dir SONAME symlink when OS allows (Linux or Windows Developer Mode)
+    can_symlink = False
+    try:
+        os.symlink("libSDL3.so.0.2.0", os.path.join(build_dir, "libSDL3.so.0"))
+        can_symlink = True
+    except OSError:
+        pass
+    return can_symlink
+
+
+def test_linux_stage_exact_set_and_tarball(root):
+    build = os.path.join(root, "build")
+    out = os.path.join(root, "staging-linux")
+    changelog = os.path.join(root, "CHANGELOG.md")
+    write(changelog, b"## 0.3.0 (2026-12-06)\n\n- Linux release support.\n")
+    can_symlink = make_linux_build(build, marker="release")
+    code, text = run(STAGE_LINUX, "--build", build, "--out", out, "--tag", TAG,
+                     "--port-commit", PORT, "--sdk-commit", SDK, "--changelog", changelog)
+    check(code == 0, f"linux stage: exit {code}\n{text}")
+    tar_name = f"DOA4-{TAG}-Linux-x64.tar.gz"
+    sums_name = "SHA256SUMS-linux.txt"
+    got_files = sorted(os.listdir(out)) if os.path.isdir(out) else []
+    check(got_files == sorted([tar_name, sums_name]),
+          f"linux stage: staging holds only tarball and SHA256SUMS-linux.txt (no Windows asset collisions): {got_files}")
+    if code != 0:
+        return
+    tar_path = os.path.join(out, tar_name)
+    tar_sha = hashlib.sha256(read(tar_path)).hexdigest()
+    sums_text = read(os.path.join(out, sums_name)).decode("ascii")
+    check(sums_text == f"{tar_sha}  {tar_name}\n",
+          f"linux stage: SHA256SUMS-linux.txt hashes the tarball: {sums_text!r}")
+    with tarfile.open(tar_path, "r:gz") as tf:
+        members = {m.name: m for m in tf.getmembers()}
+        want_regular = ["dead_or_alive_4", "libSDL3.so.0.2.0", "libTracyClient.so", "librexapp.so", "librexbase.so", "librexkernel.so"]
+        for name in want_regular + ["SHA256SUMS.txt", "THIRD_PARTY_NOTICES.md", "README-netplay.txt"]:
+            check(name in members, f"linux tarball: contains {name}")
+        if "dead_or_alive_4" in members:
+            check((members["dead_or_alive_4"].mode & 0o777) == 0o755,
+                  f"linux tarball: dead_or_alive_4 mode 0755: {oct(members['dead_or_alive_4'].mode)}")
+        if can_symlink:
+            check("libSDL3.so.0" in members and members["libSDL3.so.0"].issym()
+                  and members["libSDL3.so.0"].linkname == "libSDL3.so.0.2.0",
+                  f"linux tarball: preserves intra-dir SONAME symlink: {members.get('libSDL3.so.0')}")
+        inner_sums = tf.extractfile("SHA256SUMS.txt").read().decode("ascii")
+        expected_inner = "".join(
+            f"{hashlib.sha256(read(os.path.join(build, n))).hexdigest()}  {n}\n"
+            for n in ["dead_or_alive_4"] + sorted(want_regular[1:], key=lambda s: (s.lower(), s))
+        )
+        check(inner_sums == expected_inner, f"linux tarball: inner SHA256SUMS.txt matches binary + regular .so files:\n{inner_sums!r}\nvs\n{expected_inner!r}")
+        readme = tf.extractfile("README-netplay.txt").read().decode("utf-8")
+        check("Linux release support." in readme and "./dead_or_alive_4" in readme and TAG in readme,
+              f"linux tarball: README-netplay.txt has changelog + Linux run instructions")
+
+
+def test_linux_stage_refusals(root):
+    changelog = os.path.join(root, "CHANGELOG.md")
+    write(changelog, b"## 0.3.0 (2026-12-06)\n\n- Notes.\n")
+    # 1. Refuses TEST_BUILD_MARKER
+    b_test = os.path.join(root, "b_test")
+    make_linux_build(b_test, marker="test")
+    code, text = run(STAGE_LINUX, "--build", b_test, "--out", os.path.join(root, "o_test"),
+                     "--tag", TAG, "--port-commit", PORT, "--sdk-commit", SDK, "--changelog", changelog)
+    check(code == 1 and "DOA4_RPO_TEST_BUILD" in text, f"linux stage: refuses TEST_BUILD_MARKER: {code} {text}")
+    # 2. Refuses missing RELEASE_MARKER
+    b_dev = os.path.join(root, "b_dev")
+    make_linux_build(b_dev, marker="none")
+    code, text = run(STAGE_LINUX, "--build", b_dev, "--out", os.path.join(root, "o_dev"),
+                     "--tag", TAG, "--port-commit", PORT, "--sdk-commit", SDK, "--changelog", changelog)
+    check(code == 1 and "DOA4_RPO_RELEASE" in text, f"linux stage: refuses missing RELEASE_MARKER: {code} {text}")
+    # 3. Refuses missing librexapp.so
+    b_nolib = os.path.join(root, "b_nolib")
+    make_linux_build(b_nolib, marker="release")
+    os.remove(os.path.join(b_nolib, "librexapp.so"))
+    code, text = run(STAGE_LINUX, "--build", b_nolib, "--out", os.path.join(root, "o_nolib"),
+                     "--tag", TAG, "--port-commit", PORT, "--sdk-commit", SDK, "--changelog", changelog)
+    check(code == 1 and "librexapp.so" in text, f"linux stage: refuses missing librexapp.so: {code} {text}")
+    # 4. Refuses game data via --extra
+    b_ok = os.path.join(root, "b_ok")
+    make_linux_build(b_ok, marker="release")
+    write(os.path.join(b_ok, "default.xex"), b"xex")
+    code, text = run(STAGE_LINUX, "--build", b_ok, "--out", os.path.join(root, "o_xex"),
+                     "--tag", TAG, "--port-commit", PORT, "--sdk-commit", SDK, "--changelog", changelog,
+                     "--extra", "default.xex")
+    check(code == 1 and "game data" in text, f"linux stage: refuses game data: {code} {text}")
+    # 5. Refuses non-empty staging dir
+    o_used = os.path.join(root, "o_used")
+    write(os.path.join(o_used, "leftover"), b"x")
+    code, text = run(STAGE_LINUX, "--build", b_ok, "--out", o_used,
+                     "--tag", TAG, "--port-commit", PORT, "--sdk-commit", SDK, "--changelog", changelog)
+    check(code == 1 and "not empty" in text, f"linux stage: refuses non-empty staging dir: {code} {text}")
+    # 6. Symlink target validation (escaping build dir or broken target refused)
+    mod = load("release_stage_linux")
+    try:
+        mod.validate_symlink_target(b_ok, "libSDL3.so.0", "../escape.so")
+        check(False, "linux stage: escaping symlink must be refused")
+    except mod.Refused as e:
+        check("outside" in str(e) or "escapes" in str(e), f"linux stage: escaping symlink reason: {e}")
+    try:
+        mod.validate_symlink_target(b_ok, "libSDL3.so.0", "libmissing.so.9")
+        check(False, "linux stage: broken symlink must be refused")
+    except mod.Refused as e:
+        check("missing" in str(e) or "broken" in str(e), f"linux stage: broken symlink reason: {e}")
 
 
 def main():
