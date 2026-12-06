@@ -2,7 +2,7 @@
 rem Real online plan Task 13 Step 5 (hand-run, NOT in the host suite: the name is outside run_<name>_test.bat). Builds
 rem tests/host/rpo_interop.cpp with clang-cl (no CMake) and runs it against a running d4ro-server:
 rem   run_rpo_interop.bat <server IPv4> <port> <server public key hex>
-rem Start the server first (py -3 -I tools\rpo_server.py start --run-dir <dir> --build m1-dev3; its public key is in
+rem Start the server first (py -3 -I tools\rpo_server.py start --run-dir <dir> --build m1-dev4; its public key is in
 rem <dir>\server.pub) and stop it after. Two clients and two room carriers sign in, A creates a room, B joins, a chan 0
 rem datagram crosses each way; then (Task 16a) A's stats write twice (ACK 0, then 1), a read back, and a write naming B
 rem (ACK 2); then (Task 16b) A and B write view 0x0F's rating and two BOARD_READs read the board back (a fresh server

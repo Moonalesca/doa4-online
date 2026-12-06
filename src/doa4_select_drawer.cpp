@@ -40,10 +40,13 @@
 // ("main thread only", doa4_doa2u_select.h). Not covered by a host test (no runner builds this file): ListWindow and
 // RowSprites are (tests/host/select_window_host_test.cpp).
 
+#include <xmmintrin.h>
+
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <string_view>
 
 #include <rex/ppc/hook.h>
 #include <rex/memory.h>
@@ -54,6 +57,7 @@
 #include "doa4_guest.h"
 #include "doa4_select_window.h"
 #include "doa4_suits_labels.h"
+#include "net/np_session.h"
 #include "generated/default/dead_or_alive_4_funcs.h"
 
 namespace {
@@ -71,6 +75,8 @@ struct Window {
   sw::Mode mode = sw::Mode::kGameIds;
   const doa4::labels::DigitInk* ink = nullptr;
   uint32_t first = 0, end = 0;
+  uint32_t count = 0;      // full costume list count (r25) for IsRandomRow
+  bool random_slot = false;
   bool list = false;       // the rows are the DOA2U second list's
   uint32_t highlight = 0;  // with `list`: the row drawn at alpha 255 / scale 1.0
 };
@@ -118,11 +124,133 @@ uint32_t Begin(PPCContext& __restrict ctx, uint8_t* base, Window& window) {
   const sw::ListView view = sw::ListWindow(open, list_cursor, rows, list_previous, cursor, count, previous);
   window.first = view.first;
   window.end = view.end;
+  window.count = count;
+  window.random_slot = !doa4::np::Online();
   window.list = view.row_is_list;
   window.highlight = view.highlight;
   if (known && open) g_list_previous[player].store(view.list_previous, std::memory_order_relaxed);
   if (known && !open) g_previous[player].store(view.costume_previous, std::memory_order_relaxed);
   return window.first;
+}
+
+// Draws a text-less 103x32 button plate for the RANDOM row without touching "COS." pixels or overlapping sprites at
+// alpha 127: under kButtonDigits, tiles kTopRecord (rows 0..4), buffered width-33 plate filler (rows 5..19, columns
+// 59..91), and kBottomRecord (rows 20..31) stretched horizontally across the 90px body (cols 3..92) + kRightRecord (10px shadow).
+void DrawRandomPlate(PPCContext& __restrict ctx, uint8_t* base, uint32_t draw, float x, float y, float pos_sx,
+                     float pos_sy, float row_scale, sw::Mode mode) {
+  if (mode == sw::Mode::kGameIds) return;
+  const uint32_t id = rex::memory::load_and_swap<uint32_t>(base + draw + 4);
+  const float saved_dx = LoadFloat(base, draw + 24);
+  const float saved_dy = LoadFloat(base, draw + 28);
+  const uint64_t lr = ctx.lr;
+  constexpr uint32_t kSheet = doa4::labels::kSheet << 16;
+  const float sx = row_scale * pos_sx;
+  const float sy = row_scale * pos_sy;
+
+  if (mode == sw::Mode::kBlankCell) {
+    const sw::Row row = sw::PlaceRow(0, x, y, sx, sy, nullptr);
+    for (uint32_t k = 0; k < row.count; ++k) {
+      StoreFloat(base, kPosition + 0, row.sprites[k].x);
+      StoreFloat(base, kPosition + 4, row.sprites[k].y);
+      rex::memory::store_and_swap<uint32_t>(base + draw + 4, row.sprites[k].id);
+      ctx.r3.u64 = draw;
+      ctx.lr = lr;
+      sub_823BB470(ctx, base);
+    }
+  } else {
+    constexpr float kLeftMargin = 3.0f;                               // cols 0..2 are transparent left margin on COS. 1..7
+    constexpr float kRightCol = float(doa4::labels::kBandLast + 1);   // col 93: start of 10px right bevel + shadow
+    constexpr float kBodyWidth = kRightCol - kLeftMargin;             // 90px (cols 3..92, aligned flush with COS. 1..7)
+    constexpr float kTopBotWidth = float(doa4::labels::kBandWidth);   // 35px (cols 58..92)
+    constexpr int kMidFillerWidth = doa4::labels::kBandWidth - 2;     // 33px (cols 59..91, buffered from '.' & shadow)
+    constexpr uint32_t kMidFillerRecord = doa4::labels::kFirstFillerRecord + uint32_t(kMidFillerWidth - 1);
+    constexpr float kHalfH = float(doa4::labels::kLabelHeight) * 0.5f;  // 16.0f
+    const float body_x = x + sx * kLeftMargin;
+    struct PlatePart {
+      uint32_t record;
+      float px;
+      float py;
+      float scale_x;
+    };
+    const std::array<PlatePart, 4> parts = {{
+        {doa4::labels::kTopRecord, body_x, y + sy * (0.0f + float(doa4::labels::kDigitY) * 0.5f - kHalfH),
+         row_scale * (kBodyWidth / kTopBotWidth)},
+        {kMidFillerRecord, body_x,
+         y + sy * (float(doa4::labels::kDigitY) + float(doa4::labels::kBottomRow - doa4::labels::kDigitY) * 0.5f -
+                   kHalfH),
+         row_scale * (kBodyWidth / float(kMidFillerWidth))},
+        {doa4::labels::kBottomRecord, body_x,
+         y + sy * (float(doa4::labels::kBottomRow) +
+                   float(doa4::labels::kLabelHeight - doa4::labels::kBottomRow) * 0.5f - kHalfH),
+         row_scale * (kBodyWidth / kTopBotWidth)},
+        {doa4::labels::kRightRecord, x + sx * kRightCol, y, row_scale},
+    }};
+    for (const PlatePart& p : parts) {
+      StoreFloat(base, kPosition + 0, p.px);
+      StoreFloat(base, kPosition + 4, p.py);
+      StoreFloat(base, draw + 24, p.scale_x);
+      StoreFloat(base, draw + 28, row_scale);
+      rex::memory::store_and_swap<uint32_t>(base + draw + 4, kSheet | p.record);
+      ctx.r3.u64 = draw;
+      ctx.lr = lr;
+      sub_823BB470(ctx, base);
+    }
+  }
+  StoreFloat(base, kPosition + 0, x);
+  StoreFloat(base, kPosition + 4, y);
+  StoreFloat(base, draw + 24, saved_dx);
+  StoreFloat(base, draw + 28, saved_dy);
+  rex::memory::store_and_swap<uint32_t>(base + draw + 4, id);
+}
+
+// Draws centered UTF-16BE "RANDOM" text on top of the RANDOM row plate via sub_823BB568 on the same layer as
+// sub_82528190 (strict FIFO within the layer puts the text cleanly in front of the plate just enqueued above).
+void DrawRandomText(PPCContext& __restrict ctx, uint8_t* base, uint32_t draw, const sw::RandomTextAnchor& anchor,
+                    float max_width) {
+  constexpr std::string_view kText = "RANDOM";
+  const auto clamp01 = [](float v) { return v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f; };
+  const float fade_a = clamp01(LoadFloat(base, kPosition + 20));
+  const float tint = clamp01(LoadFloat(base, kPosition + 16));
+  // COS. 1..7 ink is dark charcoal (~RGB 36,36,36) on the bright white/translucent plate. When unfocused (alpha 127),
+  // boost text alpha slightly so compositing over the translucent plate matches the baked-in contrast of COS. 2..7.
+  const float text_a = anchor.alpha == 0u ? 0.0f : (anchor.alpha < 255u ? 196.0f : float(anchor.alpha));
+  const uint8_t eff_alpha = uint8_t(text_a * fade_a);
+  if (eff_alpha == 0u) return;
+  const uint8_t rgb = uint8_t(36.0f * tint);
+  const uint32_t color = (uint32_t(eff_alpha) << 24) | (uint32_t(rgb) << 16) | (uint32_t(rgb) << 8) | uint32_t(rgb);
+
+  const uint8_t pos_layer = base[kPosition + 34] != 0u ? uint8_t(0) : base[kPosition + 33];
+  const uint8_t layer = uint8_t(pos_layer + base[draw + 20]);
+  const PPCContext saved = ctx;
+  const unsigned csr = _mm_getcsr();
+  const uint32_t sp = (ctx.r1.u32 - 128u) & ~15u;
+  ctx.r1.u32 = sp;
+  const uint32_t text_draw = sp + 16u;
+  const uint32_t str = sp + 64u;
+  for (size_t i = 0; i < kText.size(); ++i) {
+    rex::memory::store_and_swap<uint16_t>(base + str + uint32_t(i) * 2u, uint16_t(uint8_t(kText[i])));
+  }
+  rex::memory::store_and_swap<uint16_t>(base + str + uint32_t(kText.size()) * 2u, 0u);
+
+  rex::memory::store_and_swap<uint16_t>(base + text_draw + 0u, 36u);
+  rex::memory::store_and_swap<uint16_t>(base + text_draw + 2u, 264u);
+  rex::memory::store_and_swap<uint32_t>(base + text_draw + 4u, str);
+  StoreFloat(base, text_draw + 8u, anchor.cx);
+  StoreFloat(base, text_draw + 12u, anchor.cy);
+  rex::memory::store_and_swap<uint32_t>(base + text_draw + 16u, color);
+  base[text_draw + 20u] = 0x50u;  // 0x40 horiz center | 0x10 vert center (verified in sub_823C1A48)
+  base[text_draw + 21u] = layer;  // matches sub_82528190's layer (2) -> FIFO draws on top of the plate
+  base[text_draw + 22u] = 0x21u;  // font 0 / standard flags (matching sub_8253A028)
+  base[text_draw + 23u] = 0x10u;  // visible; horizontal-only fit to max_width if needed
+  StoreFloat(base, text_draw + 24u, max_width);
+  StoreFloat(base, text_draw + 28u, anchor.scale);
+  StoreFloat(base, text_draw + 32u, anchor.scale);
+
+  ctx.r3.u64 = text_draw;
+  ctx.r4.u64 = 0u;
+  sub_823BB568(ctx, base);
+  ctx = saved;
+  _mm_setcsr(csr);
 }
 
 // One drawn row, in place of the body's `bl 0x823bb470`: r31 is the costume, r3 the draw struct (r1 + 96), and the
@@ -136,6 +264,17 @@ void DrawRow(PPCContext& __restrict ctx, uint8_t* base, const Window& window) {
     StoreFloat(base, draw + 24, scale);
     StoreFloat(base, draw + 28, scale);
     rex::memory::store<uint8_t>(base + draw + 32, on ? 255 : 127);
+  }
+  if (sw::IsRandomRow(window.random_slot, window.list, costume, window.count)) {
+    const float x = LoadFloat(base, kPosition + 0), y = LoadFloat(base, kPosition + 4);
+    const float pos_sx = LoadFloat(base, kPosition + 24), pos_sy = LoadFloat(base, kPosition + 28);
+    const float row_scale = LoadFloat(base, draw + 24);
+    const uint8_t alpha = rex::memory::load<uint8_t>(base + draw + 32);
+    DrawRandomPlate(ctx, base, draw, x, y, pos_sx, pos_sy, row_scale, window.mode);
+    const sw::RandomTextAnchor anchor = sw::PlaceRandomText(x, y, pos_sx, pos_sy, row_scale, alpha);
+    const float max_width = 82.0f * pos_sx * row_scale;
+    DrawRandomText(ctx, base, draw, anchor, max_width);
+    return;
   }
   if (window.mode == sw::Mode::kGameIds) {
     if (sw::GameId(costume)) sub_823BB470(ctx, base);

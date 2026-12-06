@@ -106,6 +106,7 @@
 #include "doa4_doa2u_import_flow.h"
 #include "doa4_doa2u_import_swap.h"
 #include "doa4_doa2u_select.h"
+#include "doa4_random_costume_slot.h"
 #include "doa4_library.h"
 #include "doa4_library_layout.h"
 #include "doa4_colour_costumes.h"
@@ -841,6 +842,12 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
     // ---- Phase 1 (OnPostLoadXexImage): XEX is mapped, before any guest code runs ----
     REXLOG_INFO("[doa4][LIFE] OnPostLoadXexImage: XEX mapped into guest memory");
+    // Unmodified retail XEX costume maxima (costume_lists::kMax, 25 bytes): capture unconditionally before
+    // SetUpExtras / SetUpSuits so both offline play and DOA ONLINE rooms know exact retail_max[c] for the
+    // per-character RANDOM costume slot (without emitting [RPO] log lines offline).
+    if (const uint8_t* kmax = title.GetMembase().TranslateVirtual<uint8_t*>(doa4::costume_lists::kMax)) {
+      doa4::random_costume_slot::SetRetailMax(std::span<const uint8_t>(kmax, doa4::costumes::kCharCount));
+    }
     if (doa4::rp::Get().mode == doa4::rp::Mode::kOnline) CaptureRetailCostumeMax(title);
     launcher_ = doa4::launcher::Detected(std::getenv("RECOMPLAUNCHER"));
     if (launcher_) REXLOG_INFO("[doa4][UPDATE] started by RecompLauncher: the game's own update check is off");
@@ -1155,7 +1162,6 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     unsetenv("DOA4_NP_AFTER_SESSION");
 #endif
   }
-
   // Fix round I1/I2: a session start that fails once a host-imposed value was applied (or once the redirect is known
   // wrong) never continues in this process: the offline relaunch (a clean process, DOA4_WAIT_PID) starts now, and this
   // process never launches the title.
@@ -3552,7 +3558,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     doa4::rpo::gate::SetLoadFacts(std::move(facts));
   }
 
-  // DOA ONLINE custom costumes (Task 5): builds this PC's binary v1 costume catalog + LocalIndex from startup retail
+  // DOA ONLINE custom costumes (Task 5): builds this PC's binary v2 costume catalog + LocalIndex from startup retail
   // facts, currently active Extras costume boxes, and startup applied custom items, and publishes it to rpo_live.
   void PublishRpoLocalCatalog() {
     if (doa4::rp::Get().mode != doa4::rp::Mode::kOnline) return;
@@ -3922,10 +3928,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     std::array<uint32_t, kCharCount> max_before{}, slots_per{}, library_listed{}, slots_in{}, library_in{};
     for (uint32_t c = 0; c < kCharCount; ++c) max_before[c] = guest_.Read(doa4::costumes::kMaxTable + c);
     for (size_t k = 0; k < extras.size(); ++k) ++(slot_row(k) ? slots_per : library_listed)[extras[k].character];
-    bool any_applied = false;
     std::array<uint8_t, kCharCount> force_models;
     force_models.fill(255);
     doa4::doa2u_select::ClearOutfits();  // DOA2U Task 7: filled below from this call's Apply only
+    doa4::random_costume_slot::ClearLocalPolicies();
     if (!extras.empty()) {
       const doa4::costumes::ApplyResult applied = doa4::costumes::ApplyExcept(
           guest_, alloc, extras, split_refused, doa4::costumes::kMaxCostumesLimit, /*bounded_records=*/true,
@@ -3948,6 +3954,19 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       // keyed by their first model (doa4_doa2u_select.h). Compiled first by Task 7's build; no host test runs this line.
       for (const auto& [character, dims] : doa4::doa2u_select::DimsFromApply(applied.applied, applied_rows, layout.list))
         doa4::doa2u_select::SetOutfits(character, dims);
+      {
+        std::map<int, std::vector<std::pair<int, doa4::random_costume_slot::PartsPolicy>>> policies_by_char;
+        for (size_t j = 0; j < applied.applied.size() && j < applied_rows.size(); ++j) {
+          const size_t k = applied_rows[j];
+          if (k >= layout.list.size() || !layout.list[k].outfit) continue;
+          const doa4::random_costume_slot::PartsPolicy policy =
+              doa4::random_costume_slot::PolicyFromOutfit(*layout.list[k].outfit);
+          policies_by_char[int(applied.applied[j].character)].push_back({int(applied.applied[j].model), policy});
+        }
+        for (auto& [character, policies] : policies_by_char) {
+          doa4::random_costume_slot::SetLocalPolicies(character, std::move(policies));
+        }
+      }
       for (size_t j = 0; j < applied.applied.size(); ++j) {
         const doa4::costumes::Applied& a = applied.applied[j];
         if (slot_row(applied_rows[j])) {
@@ -3993,7 +4012,6 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       doa4::suits::InstallSuitCounts(suit_counts);
       doa4::unlocks::SetSuitCostumes(suit_counts);
       guard = applied.guard;
-      any_applied = !applied.applied.empty();
       applied_records = applied.applied;  // Task 21
       rpo_applied_items_.clear();
       rpo_applied_items_.reserve(applied.applied.size());
@@ -4010,10 +4028,12 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         if (e.outfit) {
           item.underwear = uint8_t(e.outfit->underwear);
           item.rows = uint8_t(e.outfit->parts.size());
+          item.default_row = doa4::random_costume_slot::PolicyFromOutfit(*e.outfit).default_row;
           item.identity = e.outfit->identity;
         } else {
           item.underwear = 1;
           item.rows = 1;
+          item.default_row = 0;
           item.identity = e.costume.identity;
         }
         rpo_applied_items_.push_back(item);
@@ -4066,9 +4086,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     doa4::suits::InstallGuards(guard);
     REXLOG_INFO("[doa4][SUITS] load-request guard: {} costume records point at empty slots",
                 doa4::suits::InstalledEmptySlots());
-    if (any_applied || doa4::rp::Get().mode == doa4::rp::Mode::kOnline) {
-      SetUpLabels(title, memory, game_root, true);  // a lobby (or DOA ONLINE room peer): + the digit cells & 15-row window (ruling C100)
-    }
+    // Every lobby / DOA ONLINE process gets record 204 (blank button plate), digit cells & the 15-row select window
+    // (ruling C100) even with zero custom costumes installed, so vanilla players render the RANDOM row cleanly.
+    SetUpLabels(title, memory, game_root, true);
     LogSafeFileAsServed(title);  // after the last overlay install of a lobby start (SetUpLabels' spr.afs)
     REXLOG_INFO("[doa4][SUITS] {}{}", suits_status_.Summary(),
                 suits_status_.fingerprint.empty() ? std::string() : " (manifest " + suits_status_.fingerprint + ")");

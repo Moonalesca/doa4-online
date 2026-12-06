@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1 (2026-12-05)
+
+### New
+- **ReXGlue v0.13.0 runtime upgrade:** Upgraded from ReXGlue v0.8.0 to ReXGlue v0.13.0 with modular runtime DLLs, manifest-driven in-app updater (`SHA256SUMS.txt`), `dirty_blocks_` frame-end GPU optimization, and ported `gpu_submit_snapshot` (~30% lower GPU frame time, ~21% lower GPU thread CPU, ~11% lower total CPU, and ~8% lower peak RAM vs `0.3.8`, even before PGO).
+- **Per-character `RANDOM` costume slot:** Every character's costume list (main select and in-room `< RANDOM >` quick picker) now ends with a `RANDOM` option that rolls from all unlocked and installed costumes (including retail and DOA2U hairstyles, preserving Leon's original DOA2U glasses on `leo03`/`leo04`/`leo06` and respecting DOA2U underwear confirm buttons), stays spoiler-free until match load, and re-rolls automatically on offline Versus **Fight Again** rematches.
+
 ## 0.4.0 (2026-12-05)
 
 ### New

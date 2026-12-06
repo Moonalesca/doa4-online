@@ -650,8 +650,64 @@ static void TestSecondList() {
   }
 }
 
+static void TestRandomRow() {
+  std::printf("group random_row\n");
+  // Enabled & list closed: true only on the last row when count >= 2.
+  CHECK(!sw::IsRandomRow(true, false, 0, 0));
+  CHECK(!sw::IsRandomRow(true, false, 0, 1));
+  CHECK(!sw::IsRandomRow(true, false, 0, 2));
+  CHECK(sw::IsRandomRow(true, false, 1, 2));
+  CHECK(!sw::IsRandomRow(true, false, 3, 5));
+  CHECK(sw::IsRandomRow(true, false, 4, 5));
+  CHECK(!sw::IsRandomRow(true, false, 23, 25));
+  CHECK(sw::IsRandomRow(true, false, 24, 25));
+  CHECK(sw::IsRandomRow(true, false, 254, 255));
+  CHECK(!sw::IsRandomRow(true, false, 255, 255));
+
+  // DOA2U second list open: NEVER true (last hairstyle row must stay COS. R).
+  CHECK(!sw::IsRandomRow(true, true, 1, 2));
+  CHECK(!sw::IsRandomRow(true, true, 3, 4));
+  CHECK(!sw::IsRandomRow(true, true, 15, 16));
+
+  // Feature disabled (legacy 0.3.8 sessions): NEVER true.
+  CHECK(!sw::IsRandomRow(false, false, 1, 2));
+  CHECK(!sw::IsRandomRow(false, false, 4, 5));
+  CHECK(!sw::IsRandomRow(false, false, 24, 25));
+
+  // Scrolling ListWindow to cursor = count - 1 puts RANDOM at the bottom of the 15-row window.
+  {
+    const uint32_t count = 25;
+    const sw::ListView v = sw::ListWindow(false, count - 1, 0, 0, count - 1, count, 0);
+    CHECK(!v.row_is_list);
+    CHECK(v.first == 10 && v.end == 25 && v.highlight == 24);
+    CHECK(!sw::IsRandomRow(true, v.row_is_list, v.first, count));
+    CHECK(sw::IsRandomRow(true, v.row_is_list, v.end - 1, count));
+    CHECK(sw::IsRandomRow(true, v.row_is_list, v.highlight, count));
+  }
+
+  // PlaceRandomText centers inside the visible button face (cols 3..93, above bottom drop shadow) and scales cleanly.
+  {
+    const sw::RandomTextAnchor on = sw::PlaceRandomText(75.0f, 131.0f, 1.0f, 1.0f, 1.0f, 255);
+    const sw::RandomTextAnchor off = sw::PlaceRandomText(75.0f, 131.0f, 1.0f, 1.0f, 0.8f, 127);
+    CHECK(Near(on.cx, 75.0f + sw::kRandomPlateCenterX));
+    CHECK(Near(on.cy, 131.0f + sw::kRandomTextOffsetY));
+    CHECK(on.scale > 0.0f);
+    CHECK(on.alpha == 255);
+    CHECK(Near(off.cx, 75.0f + sw::kRandomPlateCenterX * 0.8f));
+    CHECK(Near(off.cy, 131.0f + sw::kRandomTextOffsetY * 0.8f));
+    CHECK(Near(off.scale, on.scale * 0.8f));
+    CHECK(off.alpha == 127);
+    // Position-block scale sx / sy propagates cleanly.
+    const sw::RandomTextAnchor scaled = sw::PlaceRandomText(100.0f, 200.0f, 0.5f, 2.0f, 1.0f, 255);
+    CHECK(Near(scaled.cx, 100.0f + sw::kRandomPlateCenterX * 0.5f));
+    CHECK(Near(scaled.cy, 200.0f + sw::kRandomTextOffsetY * 2.0f));
+    CHECK(Near(scaled.scale, on.scale * 2.0f));
+  }
+}
+
 int main() {
   TestSecondList();
+  TestRandomRow();
   TestWalks();
   TestFirstEdges();
   TestEnd();
