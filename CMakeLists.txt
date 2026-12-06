@@ -26,6 +26,7 @@ set(DEADORALIVE4_HOST_SOURCES
     src/doa4_app_hooks.cpp
     src/doa4_idle_waits.cpp
     src/doa4_move_guard_hooks.cpp
+src/doa4_texture_guard_hooks.cpp
     src/doa4_start_rules_hooks.cpp
     src/doa4_alpha_select_hooks.cpp
     src/doa4_alpha_colours_hooks.cpp
