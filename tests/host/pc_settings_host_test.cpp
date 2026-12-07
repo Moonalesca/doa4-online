@@ -1,19 +1,29 @@
-// Host test for PC SETTINGS as a page of the game's OPTIONS screen (src/doa4_pc_settings.h). Built and run by
+// Host test for PC SETTINGS as a category row of the game's OPTIONS screen (src/doa4_pc_settings.h). Built and run by
 // run_pc_settings_test.bat (and the POSIX runner).
 //
-// The contract, over a synthetic guest (page 8's drawers and widget as default.xex Rev1 holds them):
-// - CheckGuest accepts that guest and refuses drawers already on page 7, other page-8 drawers or another widget;
-// - Install writes every text once (UTF-16BE), page 7's widget (page 8's with the page word 7) and drawers (page 8's);
-// - the category list: the pages' names then the "more" row, no values; A enters a page (cursor 0), A on "more" runs it,
-//   B leaves OPTIONS;
+// The contract, over a synthetic guest (page 8's drawers and widget and sheet 14's table as default.xex Rev1 holds them):
+// - CheckGuest accepts that guest and refuses drawers already on page 7, other page-8 drawers, another widget, another
+//   sheet-14 table or another category record;
+// - Install writes every text once (UTF-16BE), page 7's widget (page 8's with the page word 7) and drawers (page 8's),
+//   and sheet 14's table copied with the label's two records after it (the pointer word moved to it);
+// - the category rows' sprites: row 6 is the label (glowing or not), row 7 the game's row 6, the rest unchanged; the
+//   row's help in each language (255: the game's, English before a profile);
+// - the first list: the pages' names then the "more" row, no values; A enters a page (cursor 0), A on "more" runs it,
+//   B goes back to OPTIONS' category list;
 // - a page: its rows' labels, a value for each row with choices ((row << 8) | choice, its text), a change calls set once
-//   and is shown at once; B goes back to the category list on that page's row;
-// - Enter is taken once by the OPTIONS init; DrawsPage7 follows the page word and the drawn page, never page 8.
+//   and is shown at once; B goes back to the first list on that page's row;
+// - DrawsPage7 follows the page word and the drawn page, never page 8.
+// With DOA4_PC_SETTINGS_REAL=<the game's spr.afs>: BuildArtFrom composes entry 34 (the label in images 4 and 9, nothing
+// else changed); DOA4_PC_SETTINGS_DUMP=<file> also writes the composed entry.
 
 #include "../../src/doa4_pc_settings.h"
 
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <unordered_map>
+
+#include "../../src/doa4_xpr_paletted.h"
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -63,7 +73,27 @@ void MakeGame(Guest* g) {
   g->Put32(ps::kPage8Widget + 8, 0x0106005D);
   g->Put32(ps::kPage8Widget + 12, 0x001A0000);
   g->Put32(ps::kPage8Widget + 16, 5);
+  g->Put32(ps::kSheetPointers + 4 * ps::kOptionsSheet, ps::kOptionsTable);
+  // Sheet 14's records as default.xex holds them: the label rows (y 46 * k) of images 4-13, then others.
+  for (uint32_t i = 0; i < ps::kOptionsRecords; ++i) {
+    uint16_t r[6] = {uint16_t(i), 0, 0, 0, 14, 0};
+    if (i >= 0x0f && i < 0x55) {
+      const uint32_t k = (i - 0x0f) % 7, group = (i - 0x0f) / 7;
+      const uint16_t images[10] = {4, 9, 8, 13, 7, 12, 6, 11, 5, 10};
+      r[0] = 197;
+      r[1] = uint16_t(46 * k);
+      r[2] = 512;
+      r[3] = uint16_t(46 * k + 46);
+      r[5] = images[group];
+    }
+    for (int w = 0; w < 6; ++w) {
+      g->bytes[ps::kOptionsTable + 12 * i + 2 * w] = uint8_t(r[w] >> 8);
+      g->bytes[ps::kOptionsTable + 12 * i + 2 * w + 1] = uint8_t(r[w]);
+    }
+  }
 }
+
+uint32_t Record16(Guest& g, uint32_t table, uint32_t index, uint32_t word) { return g.Get16(table + 12 * index + 2 * word); }
 
 }  // namespace
 
@@ -112,6 +142,20 @@ int main() {
     h = g;
     h.Put32(ps::kPage8Widget, 9);
     CHECK(!ps::CheckGuest(h.View()).empty());
+    h = g;
+    h.Put32(ps::kSheetPointers + 4 * ps::kOptionsSheet, 0x40000000);
+    CHECK(!ps::CheckGuest(h.View()).empty());
+    h = g;
+    h.bytes[ps::kOptionsTable + 12 * 0x1d + 11] = 7;  // PARAMETRES in another image
+    CHECK(!ps::CheckGuest(h.View()).empty());
+  }
+
+  {  // the category rows' sprites
+    CHECK(ps::RowSprite(0xE000F, 0, false) == 0xE000F && ps::RowSprite(0xE000F, 5, false) == 0xE0014);
+    CHECK(ps::RowSprite(0xE000F, 6, false) == ps::kPcLabel && ps::RowSprite(0xE0016, 6, true) == ps::kPcGlow);
+    CHECK(ps::RowSprite(0xE000F, 7, false) == 0xE0015 && ps::RowSprite(0xE0024, 7, true) == 0xE002A);
+    CHECK(ps::kLabelY + ps::kLabelStep * (ps::kRows - 1) < ps::kLabelY + ps::kLabelStep * ps::kRows);
+    CHECK(ps::RowHelpText(1) == u"Display, graphics, audio and game settings for this PC." && ps::RowHelpText(9) == ps::RowHelpText(1));
   }
 
   Guest g;
@@ -128,6 +172,23 @@ int main() {
   CHECK(!ps::Install(g.View(), alloc).empty());  // once only
   for (uint32_t k = 0; k < 5; ++k) CHECK(g.Get32(ps::kDrawers + 20 * 7 + 4 * k) == g.Get32(ps::kDrawers + 20 * 8 + 4 * k));
   CHECK(g.Get32(ps::Widget()) == 7 && g.Get32(ps::Widget() + 8) == 0x0106005D && g.Get32(ps::Widget() + 16) == 0);
+  {  // sheet 14's table, the row's help
+    const uint32_t table = g.Get32(ps::kSheetPointers + 4 * ps::kOptionsSheet);
+    CHECK(table != ps::kOptionsTable);
+    bool same = true;
+    for (uint32_t i = 0; i < ps::kOptionsRecords * 12; ++i) same = same && g.bytes[table + i] == g.bytes[ps::kOptionsTable + i];
+    CHECK(same);
+    const uint32_t label[6] = {197, 322, 512, 368, 14, 4}, glow[6] = {197, 322, 512, 368, 14, 9};
+    for (uint32_t w = 0; w < 6; ++w) {
+      CHECK(Record16(g, table, ps::kPcLabel & 0xFFFF, w) == label[w]);
+      CHECK(Record16(g, table, ps::kPcGlow & 0xFFFF, w) == glow[w]);
+    }
+    CHECK(g.Text(ps::RowHelpString(g.View(), 255)) == ps::RowHelpText(1));  // no profile yet: English
+    g.Put32(0x83035CC8, 1);
+    g.bytes[0x82FCC7AF] = 2;
+    CHECK(g.Text(ps::RowHelpString(g.View(), 255)) == ps::RowHelpText(2));
+    CHECK(g.Text(ps::RowHelpString(g.View(), 7)) == ps::RowHelpText(7));
+  }
 
   {  // the category list
     CHECK(ps::Shown() == -1);
@@ -178,13 +239,10 @@ int main() {
     r = ps::Step({0, true, false, std::nullopt});
     CHECK(r.outcome == ps::Outcome::kLeavePage && r.cursor == 1);
     r = ps::Step({0, true, false, std::nullopt});
-    CHECK(r.outcome == ps::Outcome::kLeaveOptions);
+    CHECK(r.outcome == ps::Outcome::kLeaveToCategories && ps::Shown() == -1);
   }
 
-  {  // entering, and whose drawing it is
-    CHECK(!ps::TakeOpening());
-    ps::Enter();
-    CHECK(ps::TakeOpening() && !ps::TakeOpening());
+  {  // whose drawing it is
     g.Put32(ps::kPage, 7);
     g.Put32(ps::kDrawnPage, 0);
     CHECK(ps::Open(g.View()) && ps::DrawsPage7(g.View()));
@@ -202,6 +260,47 @@ int main() {
 
   ps::ResetForTest();
   CHECK(!ps::Installed() && !ps::DrawsPage7(g.View()));
+
+  if (const char* real = std::getenv("DOA4_PC_SETTINGS_REAL"); real && real[0]) {
+    std::string error;
+    const auto spr = doa4::afs::FileSource::Open(real);
+    CHECK(spr != nullptr);
+    std::string why;
+    const std::optional<doa4::afs::Toc> toc = doa4::afs::ReadToc(*spr, &why);
+    CHECK(toc.has_value());
+    const auto art = ps::BuildArtFrom(spr, &error);
+    if (!error.empty()) std::printf("real: %s\n", error.c_str());
+    CHECK(art != nullptr && error.empty());
+    if (art && toc) {
+      std::vector<uint8_t> before(toc->sizes[ps::kSprOptions]), after(size_t(art->entry_size(ps::kSprOptions)));
+      CHECK(spr->Read(toc->offsets[ps::kSprOptions], before.data(), before.size()));
+      CHECK(art->Read(art->entry_offset(ps::kSprOptions), after.data(), after.size()));
+      CHECK(before.size() == after.size());
+      namespace xp = doa4::xpr;
+      for (const uint32_t image : {4u, 9u}) {
+        const auto b = xp::ReadPaletted(before, 2 * image, 512, 512, &why), a = xp::ReadPaletted(after, 2 * image, 512, 512, &why);
+        CHECK(b && a);
+        if (!a || !b) continue;
+        CHECK(xp::Clear(*b, ps::kCellX, ps::kCellY, ps::kCellWidth, ps::kCellHeight));
+        CHECK(!xp::Clear(*a, ps::kCellX, ps::kCellY, ps::kCellWidth, ps::kCellHeight));
+        size_t changed_outside = 0;
+        for (uint32_t y = 0; y < 512; ++y) {
+          for (uint32_t x = 0; x < 512; ++x) {
+            const bool in_cell = y >= ps::kCellY && y < ps::kCellY + ps::kCellHeight && x >= ps::kCellX;
+            if (!in_cell && a->index[y * 512 + x] != b->index[y * 512 + x]) ++changed_outside;
+          }
+        }
+        CHECK(changed_outside == 0);
+      }
+      size_t differ = 0;
+      for (size_t i = 0; i < before.size(); ++i) differ += before[i] != after[i];
+      CHECK(differ > 0);
+      std::printf("real: entry %u composed, %zu bytes changed\n", ps::kSprOptions, differ);
+      if (const char* dump = std::getenv("DOA4_PC_SETTINGS_DUMP"); dump && dump[0]) {
+        std::ofstream(dump, std::ios::binary).write(reinterpret_cast<const char*>(after.data()), std::streamsize(after.size()));
+      }
+    }
+  }
 
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

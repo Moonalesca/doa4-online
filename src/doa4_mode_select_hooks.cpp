@@ -1,5 +1,5 @@
-// The hooks of PC SETTINGS and QUIT GAME on MODE SELECT (doa4_mode_select.h). The init's copy is in
-// doa4_mode_select_copies.cpp (generated); the caption's draw width is in doa4_app_hooks.cpp (the sprite hook).
+// The hooks of QUIT GAME on MODE SELECT (doa4_mode_select.h). The init's copy is in doa4_mode_select_copies.cpp
+// (generated).
 
 #include <atomic>
 #include <cstdint>
@@ -11,7 +11,6 @@
 #include <rex/ppc/context.h>
 
 #include "doa4_mode_select.h"
-#include "doa4_pc_settings.h"
 #include "generated/default/dead_or_alive_4_init.h"
 #include "net/np_session.h"
 
@@ -69,10 +68,8 @@ void CloseQuitPrompt(PPCContext& __restrict ctx, uint8_t* base) {
 }  // namespace
 
 // MODE SELECT's next scene for the chosen mode (r3 = the screen's state, mode at +12): -1 for any mode above 13, which
-// changes nothing. For PC SETTINGS and QUIT GAME the same -1, outside an online session and a replay (both games of a session
-// run this same confirm; neither opens a menu or closes for the other player's press): PC SETTINGS opens OPTIONS on its PC
-// SETTINGS page (scene 6, doa4_pc_settings.h; the Esc menu when that page is not installed), QUIT GAME opens the quit
-// prompt (doa4_mode_select.h).
+// changes nothing. For QUIT GAME the same -1, and outside an online session and a replay (both games of a session run this
+// same confirm; neither closes for the other player's press) the quit prompt opens (doa4_mode_select.h).
 REX_HOOK_RAW(sub_8252E058) {
   using doa4::mode_select::Action;
   const uint32_t mode = REX_LOAD_U32(ctx.r3.u32 + 12);
@@ -82,29 +79,17 @@ REX_HOOK_RAW(sub_8252E058) {
     return;
   }
   ctx.r3.s64 = -1;
-  const char* name = action == Action::kQuit ? "QUIT GAME" : "PC SETTINGS";
   if (doa4::np::Active() || doa4::np::Replaying()) {
     static std::atomic<int> s_logged{0};
-    if (s_logged.fetch_add(1) < 8) REXLOG_INFO("[doa4][MODE] {} chosen in an online session or a replay: nothing done", name);
+    if (s_logged.fetch_add(1) < 8) REXLOG_INFO("[doa4][MODE] QUIT GAME chosen in an online session or a replay: nothing done");
     return;
   }
-  REXLOG_INFO("[doa4][MODE] {} chosen on MODE SELECT", name);
-  if (action == Action::kQuit) {
-    if (!doa4::mode_select::PromptOpen()) {
-      const uint64_t lr = ctx.lr;
-      OpenQuitPrompt(ctx, base);
-      ctx.lr = lr;
-    }
-    ctx.r3.s64 = -1;
-    return;
+  REXLOG_INFO("[doa4][MODE] QUIT GAME chosen on MODE SELECT");
+  if (!doa4::mode_select::PromptOpen()) {
+    const uint64_t lr = ctx.lr;
+    OpenQuitPrompt(ctx, base);
+    ctx.lr = lr;
   }
-  if (doa4::pc_settings::Installed()) {
-    // The game's OPTIONS screen, as SETTINGS opens it, on its PC SETTINGS page (doa4_pc_settings.h).
-    doa4::pc_settings::Enter();
-    ctx.r3.u64 = doa4::pc_settings::kOptionsScene;
-    return;
-  }
-  doa4::mode_select::Run(action);  // no page: the Esc menu
 }
 
 // MODE SELECT's input for one pad slot (r5 = 0..3, called for each slot once a frame until one returns non-zero). While the
@@ -134,10 +119,10 @@ REX_HOOK_RAW(sub_8252F680) {
   ctx.r3.u64 = 0;
 }
 
-// The string for an id and a language (r3, r4): the two items' help lines; every other id is the game's.
+// The string for an id and a language (r3, r4): the item's help line; every other id is the game's.
 REX_HOOK_RAW(sub_82388170) {
   const uint32_t id = ctx.r3.u32;
-  if (id != doa4::mode_select::kPcHelp && id != doa4::mode_select::kQuitHelp) {
+  if (id != doa4::mode_select::kQuitHelp) {
     __imp__sub_82388170(ctx, base);
     return;
   }

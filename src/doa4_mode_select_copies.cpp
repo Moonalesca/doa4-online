@@ -12,8 +12,8 @@
 
 namespace {
 
-// The item table with PC SETTINGS and QUIT GAME, written to kMenu+20 / kMenu+24 (doa4_mode_select.h UseTable); 0 when the
-// items are not installed (the game's table stays).
+// The item table with QUIT GAME, written to kMenu+20 / kMenu+24 (doa4_mode_select.h UseTable); 0 when the
+// item is not installed (the game's table stays).
 uint32_t UseTable(uint8_t* base) {
   const doa4::GuestBytes guest{
       [base](uint32_t a) { return *(const uint8_t*)REX_RAW_ADDR(a); },
