@@ -23,6 +23,7 @@
 #include <rex/system/xthread.h>
 
 #include "doa4_intro_skip.h"
+#include "doa4_mode_select.h"
 #include "doa4_online_item_block.h"
 #include "doa4_title_word.h"
 #include "doa4_update_notice.h"
@@ -145,6 +146,14 @@ REX_HOOK_RAW(sub_823BB470) {
       ctx.r3.u64 = 0;
       return;
     }
+  }
+  // MODE SELECT's PC SETTINGS caption is stored narrowed (doa4_mode_select.h): drawn this once at its composed width.
+  if (const float stretch = doa4::mode_select::LabelStretch(sprite); stretch != 1.0f) {
+    const float scale_x = LoadFloat(base, draw + 24);
+    StoreFloat(base, draw + 24, scale_x * stretch);
+    __imp__sub_823BB470(ctx, base);
+    StoreFloat(base, draw + 24, scale_x);
+    return;
   }
   if (!g_title_word.load(std::memory_order_acquire) || sprite != doa4::title_word::kLogoSprite) {
     __imp__sub_823BB470(ctx, base);

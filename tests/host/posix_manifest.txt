@@ -62,6 +62,7 @@ idle_wait | tests/host/idle_wait_host_test.cpp |
 intro_skip | tests/host/intro_skip_host_test.cpp src/doa4_intro_skip.cpp |
 lagtrace | tests/host/lagtrace_host_test.cpp src/doa4_lagtrace.cpp |
 launcher | tests/host/launcher_host_test.cpp | -D_GLIBCXX_ASSERTIONS
+mode_select | tests/host/mode_select_host_test.cpp src/doa4_mode_select.cpp src/doa4_afs_overlay.cpp | -D_GLIBCXX_ASSERTIONS
 move_guard | tests/host/move_guard_host_test.cpp |
 np_core | tests/host/np_core_host_test.cpp src/net/np_core.cpp |
 np_lanes | tests/host/np_lanes_host_test.cpp src/net/np_lanes_pure.cpp | -D_GLIBCXX_ASSERTIONS
