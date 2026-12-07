@@ -5,11 +5,11 @@
 
 ![Dead or Alive 4 Online title screen running on PC](docs/images/title-screen.jpg)
 
-**Dead or Alive 4 Online** is a native Windows build of **Dead or Alive 4** (Xbox 360) with **DOA ONLINE**
-public lobbies and leaderboards plus private two-player online matches, statically recompiled with the
+**Dead or Alive 4 Online** is a native Windows and Linux (x86-64) build of **Dead or Alive 4** (Xbox 360) with **DOA ONLINE**
+public lobbies and leaderboards plus private two-player online matches (including **Windows-Linux cross-play**), statically recompiled with the
 [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk). It also builds **58 swimsuits from Dead or Alive Xtreme 2**
 (DOAX2) and **costumes from Dead or Alive 2 Ultimate** (DOA2U) on your PC from your own discs. This is
-**alpha 0.3.9**: it works and is used, but it is still an alpha, and the [known issues](#known-issues) are listed
+**alpha 0.4.22**: it works and is used, but it is still an alpha, and the [known issues](#known-issues) are listed
 below. **No game data is included.** You need your own copy of the game, and optional costume imports need your own
 DOAX2 / DOA2U discs.
 
@@ -25,19 +25,18 @@ Building it yourself is for contributors: see [docs/BUILDING.md](docs/BUILDING.m
 
 You do not need to build anything. Each player does steps 1-3 once.
 
-**What you need:** Windows 10 or 11, 64-bit; a CPU with SSE4.2 (Intel Core from 2008 (Nehalem) / AMD FX from 2011 (Bulldozer) or newer) and at
-least two cores; the Microsoft Visual C++ 2015-2022 x64 runtime (if it is missing, the game stops with a "VCRUNTIME140.dll was not found" style error: install it from
-[Microsoft's download page](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist));
-your own copy of *Dead or Alive 4 (USA, Europe) (Rev 1)* as a disc image (`.iso`) or an extracted
-folder; and, only for the swimsuits, your own **USA** copy of *Dead or Alive Xtreme 2*.
+**What you need:**
+- **Windows:** Windows 10 or 11, 64-bit; the Microsoft Visual C++ 2015-2022 x64 runtime (if it is missing, the game stops with a "VCRUNTIME140.dll was not found" style error: install it from [Microsoft's download page](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)).
+- **Linux:** 64-bit Linux x86-64 (Ubuntu 22.04+, Debian 12+, SteamOS / Steam Deck, Fedora, or Arch; glibc 2.35+) with a Vulkan-capable GPU driver.
+- **Both:** a CPU with SSE4.2 (Intel Core from 2008 (Nehalem) / AMD FX from 2011 (Bulldozer) or newer) and at least two cores; your own copy of *Dead or Alive 4 (USA, Europe) (Rev 1)* as a disc image (`.iso`) or an extracted folder; and, only for the swimsuits, your own **USA** copy of *Dead or Alive Xtreme 2*.
 
 1. **Download the game program.** Open the
    [Releases page](https://github.com/Dwreckgg/doa4-online/releases), pick the newest `alpha-v...`
-   release and download `DOA4-alpha-v...-Windows-x64.zip`. Both players must use the **same** release. If you
-   already have an older copy, update it in the game instead: see [Updating](#updating).
-2. **Unzip it** into a folder of its own, for example `C:\Games\Dead or Alive 4 Online` (any
-   characters work in the path, Japanese folder names included).
-3. **Start `dead_or_alive_4.exe`.** The first time, the game shows its setup screen:
+   release and download `DOA4-alpha-v...-Windows-x64.zip` (Windows) or `DOA4-alpha-v...-Linux-x64.tar.gz` (Linux).
+   Both players must use the **same** release (Windows and Linux players on the same official release can cross-play in both DOA ONLINE and Direct Netplay). On Windows, if you already have an older copy, update it in the game instead: see [Updating](#updating).
+2. **Extract it** into a folder of its own — for example `C:\Games\Dead or Alive 4 Online` on Windows (any
+   characters work in the path, Japanese folder names included) or `tar -xzf DOA4-alpha-v...-Linux-x64.tar.gz` on Linux (keep all bundled `.so` files beside `dead_or_alive_4`).
+3. **Start `dead_or_alive_4.exe` (Windows) or `./dead_or_alive_4` (Linux).** The first time, the game shows its setup screen:
 
    ![The setup screen: choose the disc image or the extracted folder](docs/images/setup-screen.png)
 
