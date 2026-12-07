@@ -1,7 +1,7 @@
 // Third-party code: DOA2U import patch (2026-11-04), used in DOA4 Online with its authors' permission; see THIRD_PARTY_NOTICES.md.
 #include "doa2u_guest_accessory.h"
 #include "doa2u_surface.h"
-#include "generated/default/dead_or_alive_4_init.h"
+#include "generated/default/dead_or_alive_4_funcs.h"
 #include <array>
 #include <algorithm>
 #include <bit>
@@ -19,9 +19,9 @@ std::vector<uint8_t> AccessorySignature(uint8_t* base,uint32_t descriptor,uint32
 void EmitAccessoryDraw(PPCContext& ctx,uint8_t* base,uint32_t descriptor,uint32_t kind,uint32_t stage){
  if((kind!=0 && kind!=8) || (kind==8 && (stage>=3 || REX_LOAD_U8(descriptor)!=8)))throw std::runtime_error("unsupported source accessory draw");
  if(kind==0 && (!REX_LOAD_U8(descriptor+1) || REX_LOAD_U8(descriptor)==3))return;
- const auto saved=ctx;const auto host=ctx.fpscr.getcsr();std::array<uint8_t,64> matrix{};std::memcpy(matrix.data(),base+0x8319F2C0,64);
+ const auto saved=ctx;const auto host=ctx.fpscr.GetCSR();std::array<uint8_t,64> matrix{};std::memcpy(matrix.data(),base+0x8319F2C0,64);
  struct Restore {PPCContext& ctx;PPCContext saved;uint32_t host;uint8_t* base;std::array<uint8_t,64>& matrix;
-  ~Restore(){ctx=saved;ctx.fpscr.setcsr(host);std::memcpy(base+0x8319F2C0,matrix.data(),64);}} restore{ctx,saved,host,base,matrix};
+  ~Restore(){ctx=saved;ctx.fpscr.SetCSR(host);std::memcpy(base+0x8319F2C0,matrix.data(),64);}} restore{ctx,saved,host,base,matrix};
  // DOA4 Online: the patch stored SourceMatrixAngles(descriptor+144) into the guest descriptor's angles at +18/+20/+22
  // here (kind 0, stage 0). Removed (DOA2U phase 2 deviation 5): no host code reads them, and the draw below takes the
  // +144 matrix itself.

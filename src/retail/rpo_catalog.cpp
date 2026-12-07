@@ -1,4 +1,4 @@
-// DOA ONLINE custom costumes: binary v1 Costume Catalog codec and remote-pick resolution engine (rpo_catalog.h).
+// DOA ONLINE custom costumes: binary v2 Costume Catalog codec and remote-pick resolution engine (rpo_catalog.h).
 // Standard library only.
 #include "rpo_catalog.h"
 
@@ -12,15 +12,17 @@ namespace {
 bool ValidateEntry(const CatalogEntry& e) {
   if (e.character >= kCharCount) return false;
   if (e.costume_index >= 255 || e.first_model >= 255) return false;
+  if (e.default_row > 15u) return false;
   switch (e.kind) {
     case EntryKind::kRetailAddition:
-      return e.underwear == 1 && e.rows == 1 && e.retail_model < 255;
+      return e.underwear == 1 && e.rows == 1 && e.default_row == 0 && e.retail_model < 255;
     case EntryKind::kCustomAppended:
       if (e.underwear < 1 || e.underwear > 4) return false;
       if (e.rows < 1 || e.rows > 16) return false;
+      if (e.default_row >= e.rows) return false;
       return uint32_t(e.first_model) + uint32_t(e.underwear) * uint32_t(e.rows) <= 255u;
     case EntryKind::kCustomReplaced:
-      return e.underwear == 1 && e.rows == 1;
+      return e.underwear == 1 && e.rows == 1 && e.default_row == 0;
   }
   return false;
 }
@@ -99,7 +101,8 @@ std::vector<uint8_t> Encode(const Catalog& cat) {
     out.push_back(c);
     out.push_back(uint8_t(group.size()));
     for (const CatalogEntry* e : group) {
-      out.push_back(static_cast<uint8_t>(e->kind));
+      const uint8_t packed_kind = uint8_t(static_cast<uint8_t>(e->kind) | uint8_t(e->default_row << 4));
+      out.push_back(packed_kind);
       out.push_back(e->costume_index);
       out.push_back(e->first_model);
       out.push_back(e->underwear);
@@ -138,12 +141,16 @@ std::optional<Catalog> Decode(std::span<const uint8_t> bytes) {
     std::array<bool, 255> used_models{};
     for (uint8_t i = 0; i < entry_count; ++i) {
       if (bytes.size() - pos < 5) return std::nullopt;
-      const uint8_t raw_kind = bytes[pos++];
-      if (raw_kind > 2) return std::nullopt;
+      const uint8_t packed_kind = bytes[pos++];
+      const uint8_t raw_kind = packed_kind & 0x03u;
+      const uint8_t reserved = packed_kind & 0x0Cu;
+      const uint8_t default_row = uint8_t((packed_kind >> 4) & 0x0Fu);
+      if (reserved != 0 || raw_kind > 2) return std::nullopt;
 
       CatalogEntry e;
       e.character = char_id;
       e.kind = static_cast<EntryKind>(raw_kind);
+      e.default_row = default_row;
       e.costume_index = bytes[pos++];
       e.first_model = bytes[pos++];
       e.underwear = bytes[pos++];
@@ -185,7 +192,9 @@ LocalIndex BuildLocalIndex(const Catalog& local_cat, const LocalStartupFacts& fa
     if (e.kind == EntryKind::kCustomAppended || e.kind == EntryKind::kCustomReplaced) {
       if (e.underwear < 1 || e.rows < 1) continue;
       if (uint32_t(e.first_model) + uint32_t(e.underwear) * uint32_t(e.rows) > 255u) continue;
-      idx.by_identity[e.character].try_emplace(e.identity, LocalCustomTarget{e.first_model, e.underwear, e.rows});
+      const uint8_t default_row = e.default_row < e.rows ? e.default_row : uint8_t(0);
+      idx.by_identity[e.character].try_emplace(e.identity,
+                                               LocalCustomTarget{e.first_model, e.underwear, e.rows, default_row});
     }
   }
   return idx;

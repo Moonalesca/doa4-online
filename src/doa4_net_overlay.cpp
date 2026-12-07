@@ -3,8 +3,7 @@
 #include "doa4_net_overlay.h"
 
 #include <imgui.h>
-#include <rex/cvar.h>
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 
 #include <atomic>
 #include <chrono>
@@ -13,11 +12,12 @@
 #include <utility>
 
 #include "doa4_display.h"
+#include "doa4_sdk.h"
 
 namespace doa4 {
 
-NetOverlay::NetOverlay(rex::ui::ImGuiDrawer* drawer, std::function<Content()> poll)
-    : rex::ui::ImGuiDialog(drawer), poll_(std::move(poll)) {}
+NetOverlay::NetOverlay(rex::ui::IUISystem* ui, std::function<Content()> poll)
+    : doa4::ui::ImGuiDialog(ui), poll_(std::move(poll)) {}
 
 // "A touch larger" than the overlay's plain text (user request, when it shared a box with the old F9 lines): the FPS
 // count, alone in its top right corner box.

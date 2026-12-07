@@ -106,6 +106,48 @@ inline bool Guarded(Id kind) { return kind == Id::kPastTable || kind == Id::kCom
 // with 0 without running, which is its own "nothing to add" exit (no event posted).
 inline bool AnswersDamage(const Lookup& l) { return (l.type == 10 || l.type == 11) && Guarded(l.kind); }
 
+// Extra guest-bug guards for sub_82504500 (fighter_GetReactionStunFrames) and sub_82322120 (cam_StepViewCycleOnPadButton).
+inline constexpr uint32_t kHitInfoBase = 0x8310195Cu;
+inline constexpr uint32_t kHitInfoStride = 0x250u;
+inline constexpr uint32_t kHitIdxOffset = 0u;      // 0x8310195C: u8 hit index (1-based; 0 underflows to -1 -> pcVar2[-1])
+inline constexpr uint32_t kHitKindOffset = 4u;     // 0x83101960: u8 hit kind (0x0E = slot hit-table path)
+inline constexpr uint32_t kHitSubOffset = 6u;      // 0x83101962: u8 sub-record index (*0x20 + 4)
+inline constexpr uint32_t kHitSlotOffset = 0x11u;  // 0x8310196D: u8 fighter load slot (0..3)
+inline constexpr uint32_t kHitSlotsTable = 0x830AD880u;  // 0x830AD870 + 0x10 (per-slot hit table pointer, stride 0x84)
+
+// Returns true when sub_82504500 would perform a signed underflow read (pcVar2[-1] when hit_idx == 0)
+// or dereference an out-of-bounds/null 0x830AD880[slot] hit-list pointer in move types 7/8/9/15 (hit_kind == 0x0E).
+template <class Mem>
+bool AnswersDamageExtra(const Mem& mem, uint32_t player, uint8_t move_type) {
+  if (player >= kPlayers) return false;
+  const uint32_t hit = kHitInfoBase + player * kHitInfoStride;
+  const uint8_t hit_idx = mem(hit + kHitIdxOffset);
+  if (move_type == 10 || move_type == 11) {
+    return hit_idx == 0;
+  }
+  if (move_type == 7 || move_type == 8 || move_type == 9 || move_type == 15) {
+    if (mem(hit + kHitKindOffset) != 0x0Eu) return false;
+    const uint8_t slot = mem(hit + kHitSlotOffset);
+    if (slot >= kSlotCount) return true;
+    const uint32_t table = detail::Be32(mem, kHitSlotsTable + uint32_t(slot) * kSlotSize);
+    if (table == 0) return true;
+    const uint32_t list = detail::Be32(mem, table + uint32_t(mem(hit + kHitSubOffset)) * 0x20u + 4u);
+    if (list == 0) return true;
+    return hit_idx == 0;
+  }
+  return false;
+}
+
+// sub_82322120 (cam_StepViewCycleOnPadButton): in Watch / AI-vs-AI modes (0x0F, 0x10), if all four human-controller
+// bytes at 0x830B8C84..87 are 0, loc_823221FC loads an uninitialized stack word 80(r1) and indexes 0x830366E8 + r7*44.
+inline constexpr uint32_t kGameModeAddr = 0x82FCC93Bu;
+inline constexpr uint32_t kHumanFlagsAddr = 0x830B8C84u;
+
+inline bool CamCycleHasNoHumanPad(uint8_t mode, const uint8_t human_flags[4]) {
+  if (mode != 0x0Fu && mode != 0x10u) return false;
+  return human_flags[0] == 0 && human_flags[1] == 0 && human_flags[2] == 0 && human_flags[3] == 0;
+}
+
 // The empty record in a block of kEmptyBlockSize guest bytes: put(address, byte) writes one guest byte.
 template <class Put>
 void FillEmptyRecord(uint32_t block, Put put) {

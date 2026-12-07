@@ -33,13 +33,13 @@
 #include <atomic>
 #include <cstdint>
 
-#include <rex/hook.h>
-#include <rex/logging.h>
+#include <rex/kernel/object/kernel_thread.h>
+#include <rex/logging/log_category.h>
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
-#include <rex/system/xthread.h>
+#include <rex/ppc/hook.h>
 
-#include "generated/default/dead_or_alive_4_init.h"
+#include "generated/default/dead_or_alive_4_funcs.h"
 
 #include "np_core.h"
 #include "np_det_internal.h"
@@ -63,7 +63,7 @@ static uint32_t TakeFailedSocketPath(PPCContext& ctx, uint8_t* base) {
   const uint32_t field = ctx.r3.u32;
   const uint32_t before = rex::memory::load_and_swap<uint32_t>(base + field);
   rex::memory::store_and_swap<uint32_t>(base + field, kNoSocket);
-  if (rex::system::XThread::IsInThread()) rex::system::XThread::SetLastError(kSocketFailedError);
+  if (rex::kernel::KernelThread::IsInThread()) rex::kernel::KernelThread::GetCallingThread()->SetLastError(kSocketFailedError);
   ctx.r3.u64 = kSocketFailedError;
   return before;
 }
@@ -75,7 +75,7 @@ REX_HOOK_RAW(sub_82445178) {
   if (doa4::np::Active() && On(kPort1000)) {
     const uint32_t before = rex::memory::load_and_swap<uint32_t>(base + field);
     rex::memory::store_and_swap<uint32_t>(base + field, kNoSocket);
-    if (rex::system::XThread::IsInThread()) rex::system::XThread::SetLastError(kSocketFailedError);
+    if (rex::kernel::KernelThread::IsInThread()) rex::kernel::KernelThread::GetCallingThread()->SetLastError(kSocketFailedError);
     ctx.r3.u64 = kSocketFailedError;
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1) == 0) {

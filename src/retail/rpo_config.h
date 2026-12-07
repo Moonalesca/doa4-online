@@ -7,8 +7,8 @@
 // CMakeLists.txt refuses it too).
 // - kBuildId is the SIGNIN/HELLO `build_id` (WIRE.md W1 HELLO: str32, so at most 32 bytes; checked below). The
 //   server serves only the build ids its settings list (d4ro.json `builds`). The release build's is DOA4_RPO_BUILD_ID
-//   (CMakeLists.txt passes DOA4_NETPLAY_VERSION, e.g. "0.4.0"); the default and test builds' is "m1-dev3"
-//   (custom costumes online: kProto=2, "m1-dev2" before it).
+//   (CMakeLists.txt passes DOA4_NETPLAY_VERSION, e.g. "0.4.0"); the default and test builds' is "m1-dev4"
+//   (random costume slot: kProto=2, "m1-dev3" before it).
 // - kServerHost and kServerKey (plan Task 22, ruling R283): EMPTY and all zero in the default build; the two-PC test
 //   build and the release build have the droplet's (one definition for both): the server's DNS name (P6-R36), which
 //   rpo::Client resolves to IPv4 at each connect (rpo_client.cpp ResolveV4: AF_INET only, so ruling R54e, IPv4 only,
@@ -60,7 +60,7 @@ inline constexpr std::string_view kBuildId = DOA4_RPO_BUILD_ID;
 inline constexpr char kReleaseMarker[] =
     "DOA4_RPO_RELEASE: the release build (unset DOA4_RP is online, built-in server)";
 #else
-inline constexpr std::string_view kBuildId = "m1-dev3";
+inline constexpr std::string_view kBuildId = "m1-dev4";
 #endif
 #ifdef DOA4_RPO_TEST_BUILD
 inline constexpr char kTestBuildMarker[] =

@@ -23,10 +23,10 @@
 #include <cstdint>
 #include <span>
 
-#include <fmt/format.h>
-
-#include <rex/hook.h>
 #include <rex/ppc/context.h>
+#include <rex/ppc/hook.h>
+
+#include "doa4_sdk.h"
 
 #include "net/np_session.h"
 #include "net/np_start_rules.h"

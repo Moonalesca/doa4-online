@@ -54,11 +54,11 @@
 #include <optional>
 #include <string>
 
-#include <rex/cvar.h>
-#include <rex/hook.h>
-#include <rex/logging.h>
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
+#include <rex/ppc/hook.h>
+
+#include "../doa4_sdk.h"
 
 #include "../net/np_digest.h"
 #include "rp_hash.h"
@@ -73,8 +73,15 @@
 // dead_or_alive_4_recomp.12.cpp:4216-4275).
 REX_EXTERN(sub_829635B8);
 REX_EXTERN(sub_8242BD10);
+REX_EXTERN(__imp__sub_8242BD10);
+REX_EXTERN(sub_824060A8);
+REX_EXTERN(sub_8242D1B0);
+REX_EXTERN(sub_82449BC8);
+REX_EXTERN(__imp__sub_8242F558);
+REX_EXTERN(__imp__sub_82434D48);
+REX_EXTERN(__imp__sub_824F59B0);
+REX_EXTERN(__imp__sub_82965258);
 
-extern "C" {
 // The scheduler that runs the slots, the match step among them; one caller (dead_or_alive_4_recomp.17.cpp:71829).
 REX_EXTERN(__imp__sub_824F31E8);
 // The match step (recomp.11.cpp:18640-19145). The block is the global kNetmatch; the step computes it itself
@@ -84,7 +91,6 @@ REX_EXTERN(__imp__sub_8242F6E0);
 REX_EXTERN(__imp__sub_8242F270);
 REX_EXTERN(__imp__sub_8242F368);
 REX_EXTERN(__imp__sub_8242FA90);
-}
 
 REXCVAR_DECLARE(int32_t, rpo_match_repeats);
 REXCVAR_DECLARE(int32_t, rpo_match_scope);
@@ -213,9 +219,9 @@ int MwTake(PPCContext& ctx, uint8_t* base, uint64_t match_id) {
     uint32_t host;
     ~Restore() {
       ctx = saved;
-      ctx.fpscr.setcsr(host);
+      ctx.fpscr.SetCSR(host);
     }
-  } restore{ctx, ctx, ctx.fpscr.getcsr()};
+  } restore{ctx, ctx, ctx.fpscr.GetCSR()};
   const uint32_t sp = ctx.r1.u32 - 1376;
   MwStore32(base, sp, ctx.r1.u32);  // the back chain
   ctx.r1.u64 = sp;
@@ -259,24 +265,138 @@ REX_HOOK_RAW(sub_8242F368) {
   __imp__sub_8242F368(ctx, base);
 }
 
-// Type-9 input datagram handler (recomp.11.cpp:19147): for normal input frames ((frame & 0x80000000) == 0), the
-// original code rejects frame > tick + 2*delay (loc_82430238:20213), even though the input ring holds 32 slots.
-// Send-Before-Wait from a peer up to `delay` ticks ahead sends `tick + 2*delay + 1`, which gets silently dropped
-// while ArrivalTable still marks it arrived — trapping the lagging peer in a resend loop (s1 stalls, waits=0).
-// Widening the accept window to at least 2*12 = 24 slots (< 32, covering all delays 1..10) lets early pre-sent
-// frames land cleanly in the ring.
+// Type-9 input datagram handler (recomp.11.cpp:19147):
+// 1. Normal input frames ((frame & 0x80000000) == 0): widen accept window to at least 2*12 = 24 slots (< 32) so
+//    send-before-wait frames from a peer up to `delay` ticks ahead land cleanly in the ring.
+// 2. Resend requests ((frame & 0x80000000) != 0): lift the guest's off-by-one upper bound (req > tick + delay - 1)
+//    when the requested frame is already in the 32-slot ring (<= last_sent), fixing delay == 1 resend deadlocks.
 REX_HOOK_RAW(sub_8242FA90) {
   const uint32_t pkt = ctx.r4.u32;
-  if (g_in_room.load(std::memory_order_relaxed) && pkt != 0 && (MwLoad32(base, pkt + 21) & 0x80000000u) == 0) {
+  if (g_in_room.load(std::memory_order_relaxed) && pkt != 0) {
+    const uint32_t raw_frame = MwLoad32(base, pkt + 21);
     const uint32_t orig_delay = MwLoad32(base, kMwNetmatch + mt::kNmDelay);
-    if (orig_delay >= 1 && orig_delay < 12) {
-      MwStore32(base, kMwNetmatch + mt::kNmDelay, 12);
-      __imp__sub_8242FA90(ctx, base);
-      MwStore32(base, kMwNetmatch + mt::kNmDelay, orig_delay);
-      return;
+    if ((raw_frame & 0x80000000u) == 0) {
+      if (orig_delay >= 1 && orig_delay < 12) {
+        MwStore32(base, kMwNetmatch + mt::kNmDelay, 12);
+        __imp__sub_8242FA90(ctx, base);
+        MwStore32(base, kMwNetmatch + mt::kNmDelay, orig_delay);
+        return;
+      }
+    } else {
+      const uint32_t tick = MwLoad32(base, kMwNetmatch + mt::kNmTick);
+      const uint32_t last_sent = MwLoad32(base, mt::kLastSentFrameAt);
+      const uint32_t override_delay = mt::ResendDelayOverride(raw_frame, tick, orig_delay, last_sent);
+      if (override_delay != 0) {
+        MwStore32(base, kMwNetmatch + mt::kNmDelay, override_delay);
+        __imp__sub_8242FA90(ctx, base);
+        MwStore32(base, kMwNetmatch + mt::kNmDelay, orig_delay);
+        return;
+      }
     }
   }
   __imp__sub_8242FA90(ctx, base);
+}
+
+// Retail DOA ONLINE -1 frame input bubble fix: sub_8242F558 latches the current lockstep tick's virtual-pad inputs
+// into 0x831011E0 AFTER slot-0 input polling already copied the previous frame into 0x830366E0. Re-running the
+// idempotent pad-record copy sub_824060A8 immediately in active fight scenes (base[0x830AD1B2] == 4) removes the
+// hidden 1-frame retail latency bubble with zero edge/hold side effects.
+REX_HOOK_RAW(sub_8242F558) {
+  __imp__sub_8242F558(ctx, base);
+  if (g_in_room.load(std::memory_order_relaxed) && base[0x830AD1B2u] == 4u) {
+    const PPCContext saved = ctx;
+    const uint32_t host_csr = ctx.fpscr.GetCSR();
+    sub_824060A8(ctx, base);
+    ctx = saved;
+    ctx.fpscr.SetCSR(host_csr);
+  }
+}
+
+// Guard sub_82434D48 (room_HostOnClientRequest) case 0x0F mode-3 OOB write when sender XUID is absent from the roster.
+REX_HOOK_RAW(sub_82434D48) {
+  const uint32_t pkt = ctx.r4.u32;
+  if (g_in_room.load(std::memory_order_relaxed) && pkt != 0) {
+    const uint8_t sub_kind = base[pkt + 0x15u];
+    const uint8_t room_mode = base[0x833FBF6Cu];
+    const uint32_t room_seq = MwLoad32(base, 0x833FBF68u);
+    const uint32_t pkt_seq = MwLoad32(base, pkt + 0x1Au);
+    const uint32_t count = MwLoad32(base, 0x833FBFA2u);
+    const uint32_t n = count < 16u ? count : 16u;
+    uint64_t roster[16] = {};
+    for (uint32_t i = 0; i < n; ++i) roster[i] = MwLoad64(base, 0x833FBFA6u + i * 0x0Cu);
+    const uint64_t sender = MwLoad64(base, pkt + 0x0Du);
+    if (!mt::Mode3ChoiceHasMember(sub_kind, room_mode, room_seq, pkt_seq, count, roster, sender)) {
+      static std::atomic<uint32_t> oob_logs{0};
+      if (oob_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
+        REXLOG_WARN("[doa4][RPO] dropped mode-3 case 0x0F choice from non-roster sender {:#018x} (count {})", sender,
+                    count);
+      }
+      return;
+    }
+  }
+  __imp__sub_82434D48(ctx, base);
+}
+
+// Handle packet 0x0B (sent by a departing host after 0x0A, dropped by guest sub_8242BD10): if 0x0A was lost and the
+// sender is still slot 0, remove the departed host from the roster and update session counts.
+REX_HOOK_RAW(sub_8242BD10) {
+  const uint32_t pkt = ctx.r3.u32;
+  const uint32_t len = ctx.r5.u32;
+  if (live::Online() && pkt != 0) {
+    const uint32_t mgr = MwLoad32(base, 0x82E6EC10u);
+    if (mgr != 0 && MwLoad32(base, mgr + 0x10u) != 0x10u) {
+      const uint32_t member_count = MwLoad32(base, 0x833F9A90u);
+      const uint64_t host_xuid = member_count != 0 ? MwLoad64(base, 0x833F81E2u) : 0;
+      const uint64_t local_xuid = MwLocalId(base);
+      if (mt::IsHostDepartPacket0B(base + pkt, len, member_count, host_xuid, local_xuid)) {
+        const uint64_t sender = MwLoad64(base, pkt + 0x0Du);
+        REXLOG_INFO("[doa4][RPO] packet 0x0B from departing host {:#018x}: removing host from room roster", sender);
+        const PPCContext saved = ctx;
+        const uint32_t host_csr = ctx.fpscr.GetCSR();
+        ctx.r3.u64 = 0x833F81D0u;
+        ctx.r4.u64 = sender;
+        sub_8242D1B0(ctx, base);
+        ctx.r3.u64 = mgr + 0x18u;
+        sub_82449BC8(ctx, base);
+        ctx = saved;
+        ctx.fpscr.SetCSR(host_csr);
+        return;
+      }
+    }
+  }
+  __imp__sub_8242BD10(ctx, base);
+}
+
+// Fast-path 60 Hz XUserMuteListQuery (sub_82965258) in Retail DOA ONLINE: mute list is always empty, avoiding
+// per-frame XAM marshaling and mutex locks for every room member.
+REX_HOOK_RAW(sub_82965258) {
+  if (live::Online() && ctx.r5.u32 != 0) {
+    MwStore32(base, ctx.r5.u32, 0);
+    ctx.r3.u64 = 0;
+    return;
+  }
+  __imp__sub_82965258(ctx, base);
+}
+
+// Spectator idle position drift fix (sub_824F59B0): when the guest skips updating idle fighter X/Z for
+// sub-meter drift (<= 1.0f), smoothly converge X/Z toward the authoritative packet coordinates.
+REX_HOOK_RAW(sub_824F59B0) {
+  const uint32_t pf = ctx.r3.u32;
+  const uint32_t idx = ctx.r4.u32 & 0xFFu;
+  __imp__sub_824F59B0(ctx, base);
+  if (g_in_room.load(std::memory_order_relaxed) && pf != 0 && idx < 4u) {
+    const uint32_t x_addr = 0x83033B44u + idx * 0x9Cu;
+    const uint32_t z_addr = 0x83033B4Cu + idx * 0x9Cu;
+    const float pkt_x = rex::memory::load_and_swap<float>(base + pf + 0u);
+    const float pkt_z = rex::memory::load_and_swap<float>(base + pf + 8u);
+    const float cur_x = rex::memory::load_and_swap<float>(base + x_addr);
+    const float cur_z = rex::memory::load_and_swap<float>(base + z_addr);
+    float out_x = 0.0f, out_z = 0.0f;
+    if (mt::ConvergeSpectatorXZ(cur_x, cur_z, pkt_x, pkt_z, &out_x, &out_z)) {
+      rex::memory::store_and_swap<float>(base + x_addr, out_x);
+      rex::memory::store_and_swap<float>(base + z_addr, out_z);
+    }
+  }
 }
 
 // The scheduler: take and wait now happen directly inside sub_8242F6E0 (after pre-sending local T + delay), so the
@@ -342,9 +462,9 @@ REX_HOOK_RAW(sub_8242F6E0) {
           uint32_t host;
           ~Restore() {
             ctx = saved;
-            ctx.fpscr.setcsr(host);
+            ctx.fpscr.SetCSR(host);
           }
-        } restore{ctx, ctx, ctx.fpscr.getcsr()};
+        } restore{ctx, ctx, ctx.fpscr.GetCSR()};
         const uint32_t saved_tick = MwLoad32(base, kMwNetmatch + 64);
         const uint32_t saved_written = MwLoad32(base, kMwNetmatch + 60);
         const uint64_t pad_buttons = ctx.r4.u64;

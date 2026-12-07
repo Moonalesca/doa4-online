@@ -3,19 +3,30 @@
 # SDK boilerplate lives in generated/rexglue.cmake.
 
 cmake_minimum_required(VERSION 3.25)
-project(dead_or_alive_4 LANGUAGES CXX)
+project(dead_or_alive_4 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-include(generated/rexglue.cmake)
+if (NOT DEFINED REXGLUE_SKIP_CODEGEN AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/default/sources.cmake" AND NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../xex/DOA4/default.xex")
+    set(REXGLUE_SKIP_CODEGEN ON CACHE BOOL "Skip rexglue codegen when generated sources are checked in and default.xex is absent")
+endif ()
+if (REXSDK_DIR)
+    add_subdirectory("${REXSDK_DIR}" rexglue-sdk)
+else ()
+    find_package(rexglue 0.13.0 REQUIRED CONFIG)
+endif ()
+rexglue_project(dead_or_alive_4 OUTPUT_DIR generated/default)
 
-# Sources
-set(DEADORALIVE4_SOURCES
-    src/main.cpp
+# Host sources (OBJECT library so REX_HOOK_RAW / REX_EXPORT symbols are never dropped by an archive).
+# src/main.cpp stays on the executable.
+set(DEADORALIVE4_HOST_SOURCES
+    src/dead_or_alive_4_hooks.cpp
+    src/doa4_sdk.cpp
     src/doa4_app_hooks.cpp
     src/doa4_idle_waits.cpp
     src/doa4_move_guard_hooks.cpp
+src/doa4_texture_guard_hooks.cpp
     src/doa4_start_rules_hooks.cpp
     src/doa4_alpha_select_hooks.cpp
     src/doa4_alpha_colours_hooks.cpp
@@ -53,6 +64,7 @@ set(DEADORALIVE4_SOURCES
     src/doa4_select_drawer.cpp
     src/doa4_select_window.cpp
     src/doa4_quick_picker.cpp
+    src/doa4_random_costume_slot.cpp
     src/doa4_threshold_readers.cpp
     src/doa4_colour_costumes.cpp
     src/doa4_colour_make.cpp
@@ -186,29 +198,35 @@ set(DEADORALIVE4_SOURCES
 
 # The platform parts behind doa4_photo_win.h and doa4_setup_win.h: Windows' own, or SDL3's elsewhere.
 if(WIN32)
-    list(APPEND DEADORALIVE4_SOURCES src/doa4_photo_win.cpp src/doa4_setup_win.cpp)
+    list(APPEND DEADORALIVE4_HOST_SOURCES src/doa4_photo_win.cpp src/doa4_setup_win.cpp)
 else()
-    list(APPEND DEADORALIVE4_SOURCES src/doa4_photo_posix.cpp src/doa4_setup_posix.cpp src/doa4_sdl_dialog.cpp)
+    list(APPEND DEADORALIVE4_HOST_SOURCES src/doa4_photo_posix.cpp src/doa4_setup_posix.cpp src/doa4_sdl_dialog.cpp)
 endif()
+
+add_library(dead_or_alive_4_common OBJECT ${DEADORALIVE4_HOST_SOURCES})
+rexglue_setup_host_library(dead_or_alive_4_common)
 
 if(WIN32)
     # The window, taskbar, Explorer and Task Manager icon (src/dead_or_alive_4.rc).
     enable_language(RC)
-    add_executable(dead_or_alive_4 WIN32 ${DEADORALIVE4_SOURCES} src/dead_or_alive_4.rc)
+    add_executable(dead_or_alive_4 WIN32 src/main.cpp src/dead_or_alive_4.rc)
 else()
-    add_executable(dead_or_alive_4 ${DEADORALIVE4_SOURCES})
+    add_executable(dead_or_alive_4 src/main.cpp)
 endif()
 
 rexglue_setup_target(dead_or_alive_4)
+target_link_libraries(dead_or_alive_4 PRIVATE dead_or_alive_4_common)
 
 # Release identity (the release workflow sets these; local builds are "dev"). The version is set by hand, three
 # numbers; the workflow builds the tag alpha-v<DOA4_NETPLAY_VERSION> and refuses a version whose release exists.
 set(DOA4_RELEASE_TAG "dev" CACHE STRING "Release tag: alpha-v<major>.<minor>.<patch> in CI")
 set(DOA4_RELEASE_REPO "dwreckgg/doa4-online" CACHE STRING "GitHub repository of the releases")
 set(DOA4_RELEASE_CHANNEL "alpha" CACHE STRING "Release channel (the tag prefix)")
-set(DOA4_NETPLAY_VERSION "0.4.0" CACHE STRING "major.minor.patch of the next release, set by hand")
-target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_RELEASE_TAG="${DOA4_RELEASE_TAG}"
-    DOA4_RELEASE_REPO="${DOA4_RELEASE_REPO}" DOA4_RELEASE_CHANNEL="${DOA4_RELEASE_CHANNEL}")
+set(DOA4_NETPLAY_VERSION "0.4.21" CACHE STRING "major.minor.patch of the next release, set by hand")
+foreach(_doa4_t dead_or_alive_4 dead_or_alive_4_common)
+    target_compile_definitions(${_doa4_t} PRIVATE DOA4_RELEASE_TAG="${DOA4_RELEASE_TAG}"
+        DOA4_RELEASE_REPO="${DOA4_RELEASE_REPO}" DOA4_RELEASE_CHANNEL="${DOA4_RELEASE_CHANNEL}")
+endforeach()
 
 # ---- rpo test build (begin) ----
 # Real online Task 22 (plan D22, rulings R282 and R283): the two-PC test build compiles with DOA4_RPO_TEST_BUILD (an
@@ -230,6 +248,7 @@ if(DOA4_RPO_TEST_BUILD)
     endif()
     message(STATUS "DOA4_RPO_TEST_BUILD: the two-PC test build")
     target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_RPO_TEST_BUILD)
+    target_compile_definitions(dead_or_alive_4_common PRIVATE DOA4_RPO_TEST_BUILD)
 endif()
 # ---- rpo test build (end) ----
 
@@ -256,6 +275,7 @@ if(DOA4_RPO_RELEASE)
     endif()
     message(STATUS "DOA4_RPO_RELEASE: the release build (built-in server, build id ${DOA4_NETPLAY_VERSION})")
     target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_RPO_RELEASE DOA4_RPO_BUILD_ID="${DOA4_NETPLAY_VERSION}")
+    target_compile_definitions(dead_or_alive_4_common PRIVATE DOA4_RPO_RELEASE DOA4_RPO_BUILD_ID="${DOA4_NETPLAY_VERSION}")
 endif()
 # ---- rpo release build (end) ----
 
@@ -278,6 +298,7 @@ if(DOA4_DOA2U_TEST_NP)
     endif()
     message(STATUS "DOA4_DOA2U_TEST_NP: test build (record/replay install DOA2U costumes)")
     target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_DOA2U_TEST_NP)
+    target_compile_definitions(dead_or_alive_4_common PRIVATE DOA4_DOA2U_TEST_NP)
 endif()
 # DOA4_DOA2U_EYE_COUNTERS (plan P7, Task 5; test builds only): the eye hook's counters ("DOA2U eye counters" lines) and
 # the owner log ("DOA2U eye owners" lines) in src/doa2u_runtime.cpp. Default OFF; game target only. A cache option stays
@@ -295,6 +316,7 @@ if(DOA4_DOA2U_EYE_COUNTERS)
     endif()
     message(STATUS "DOA4_DOA2U_EYE_COUNTERS: test build (eye counters and owner log)")
     target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_DOA2U_EYE_COUNTERS)
+    target_compile_definitions(dead_or_alive_4_common PRIVATE DOA4_DOA2U_EYE_COUNTERS)
 endif()
 # DOA4_DOA2U_PORTRAIT_TEST (DOA2U fix 5, Task 2; test builds only): the select-box portrait raise's env override
 # (DOA4_DOA2U_PORTRAIT_TEST, rows "c=r" / "c.k=r" that replace the compiled table) and the instrument lines ("DOA2U box
@@ -312,6 +334,7 @@ if(DOA4_DOA2U_PORTRAIT_TEST)
     endif()
     message(STATUS "DOA4_DOA2U_PORTRAIT_TEST: test build (portrait override and box eye lines)")
     target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_DOA2U_PORTRAIT_TEST)
+    target_compile_definitions(dead_or_alive_4_common PRIVATE DOA4_DOA2U_PORTRAIT_TEST)
 endif()
 # ---- doa2u fix 4 test-build options (end) ----
 
@@ -338,14 +361,16 @@ if(EXISTS "${DOA4_DOA2U_PIN_FILE}")
             message(FATAL_ERROR "doa2u_importer_pin.txt: ${key} missing")
         endif()
     endforeach()
-    target_compile_definitions(dead_or_alive_4 PRIVATE
-        DOA4_DOA2U_PIN_NAME="${DOA4_DOA2U_PIN_VALUE_name}"
-        DOA4_DOA2U_PIN_SHA256="${DOA4_DOA2U_PIN_VALUE_sha256}"
-        DOA4_DOA2U_PIN_CONTENT_ID="${DOA4_DOA2U_PIN_VALUE_content_id}"
-        DOA4_DOA2U_PIN_ZIP_BYTES=${DOA4_DOA2U_PIN_VALUE_zip_bytes}ULL
-        DOA4_DOA2U_PIN_UNPACKED_BYTES=${DOA4_DOA2U_PIN_VALUE_unpacked_bytes}ULL
-        DOA4_DOA2U_PIN_FILES=${DOA4_DOA2U_PIN_VALUE_files}u
-        DOA4_DOA2U_PIN_LIBRARY_VERSION=${DOA4_DOA2U_PIN_VALUE_library_version})
+    foreach(_doa4_t dead_or_alive_4 dead_or_alive_4_common)
+        target_compile_definitions(${_doa4_t} PRIVATE
+            DOA4_DOA2U_PIN_NAME="${DOA4_DOA2U_PIN_VALUE_name}"
+            DOA4_DOA2U_PIN_SHA256="${DOA4_DOA2U_PIN_VALUE_sha256}"
+            DOA4_DOA2U_PIN_CONTENT_ID="${DOA4_DOA2U_PIN_VALUE_content_id}"
+            DOA4_DOA2U_PIN_ZIP_BYTES=${DOA4_DOA2U_PIN_VALUE_zip_bytes}ULL
+            DOA4_DOA2U_PIN_UNPACKED_BYTES=${DOA4_DOA2U_PIN_VALUE_unpacked_bytes}ULL
+            DOA4_DOA2U_PIN_FILES=${DOA4_DOA2U_PIN_VALUE_files}u
+            DOA4_DOA2U_PIN_LIBRARY_VERSION=${DOA4_DOA2U_PIN_VALUE_library_version})
+    endforeach()
     message(STATUS "DOA2U importer pin: ${DOA4_DOA2U_PIN_VALUE_name}")
 else()
     # A pin added later is read only at the next configure (the file is a configure dependency only once it exists).
@@ -374,6 +399,7 @@ add_library(miniupnpc STATIC
 target_include_directories(miniupnpc PUBLIC ${DOA4_UPNP}/include PRIVATE ${DOA4_UPNP} ${DOA4_UPNP}/src)
 target_compile_definitions(miniupnpc PUBLIC MINIUPNP_STATICLIB PRIVATE _WIN32_WINNT=0x0601 _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(dead_or_alive_4 PRIVATE gekkonet miniupnpc)
+target_link_libraries(dead_or_alive_4_common PRIVATE gekkonet miniupnpc)
 # miniz 3.0.2 (MIT, third_party/miniz) for the DOA2U importer's unpack (importer download plan, P4): a reader only, its
 # file functions compiled out (MINIZ_NO_STDIO), so doa4_doa2u_importer_unpack.cpp reads and writes through its own
 # wide-path streams.
@@ -381,9 +407,11 @@ add_library(doa4_miniz STATIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniz/mini
 target_include_directories(doa4_miniz PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniz)
 target_compile_definitions(doa4_miniz PUBLIC MINIZ_NO_STDIO MINIZ_NO_ARCHIVE_WRITING_APIS MINIZ_NO_TIME)
 target_link_libraries(dead_or_alive_4 PRIVATE doa4_miniz)
+target_link_libraries(dead_or_alive_4_common PRIVATE doa4_miniz)
 if(WIN32)
     target_link_libraries(miniupnpc PUBLIC ws2_32 iphlpapi)
     target_link_libraries(dead_or_alive_4 PRIVATE ws2_32 iphlpapi winhttp bcrypt)
+    target_link_libraries(dead_or_alive_4_common PRIVATE ws2_32 iphlpapi winhttp bcrypt)
 endif()
 # Real online: Monocypher 4.0.2 (CC0 or BSD-2, from monocypher.org; third_party/monocypher/VERSION.txt) for the request
 # side's handshake and frame macs (src/retail/rpo_crypto.cpp): RFC 8032 Ed25519 and HMAC-SHA-512 from its optional
@@ -392,33 +420,33 @@ set(DOA4_MONO ${CMAKE_CURRENT_SOURCE_DIR}/third_party/monocypher)
 add_library(monocypher STATIC ${DOA4_MONO}/monocypher.c ${DOA4_MONO}/monocypher-ed25519.c)
 target_include_directories(monocypher PUBLIC ${DOA4_MONO})
 target_link_libraries(dead_or_alive_4 PRIVATE monocypher)
+target_link_libraries(dead_or_alive_4_common PRIVATE monocypher)
 
-# Local build fix: the ReXGlue SDK at v0.8.0 does not pass ImGui's headers on to the
-# game target (src/doa4_diag_overlay.cpp includes <imgui.h>); ImGui itself is
-# already compiled into the SDK's UI library.
+# v0.12.0 SDK: ImGui is exported by rexbase (IMGUI_API=REX_API) and its headers sit in the SDK include / imgui target.
 if(TARGET imgui)
     target_include_directories(dead_or_alive_4 PRIVATE $<TARGET_PROPERTY:imgui,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_include_directories(dead_or_alive_4_common PRIVATE $<TARGET_PROPERTY:imgui,INTERFACE_INCLUDE_DIRECTORIES>)
 endif()
-# Local build fix: with REXSDK_DIR (the SDK built from source alongside the game), the
-# SDK's generated headers (rex/version.h) sit in its build folder, which the game
-# target's own SDK sources (ui/rex_app.cpp) do not search.
 if(REXSDK_DIR)
-    target_include_directories(dead_or_alive_4 PRIVATE ${CMAKE_BINARY_DIR}/rexglue-sdk/include)
+    target_include_directories(dead_or_alive_4 PRIVATE ${CMAKE_BINARY_DIR}/rexglue-sdk/include ${REXSDK_DIR}/thirdparty/imgui ${REXSDK_DIR}/thirdparty/tomlplusplus/include ${REXSDK_DIR}/thirdparty/xxHash)
+    target_include_directories(dead_or_alive_4_common PRIVATE ${CMAKE_BINARY_DIR}/rexglue-sdk/include ${REXSDK_DIR}/thirdparty/imgui ${REXSDK_DIR}/thirdparty/tomlplusplus/include ${REXSDK_DIR}/thirdparty/xxHash)
+else()
+    set(DOA4_SDK_THIRDPARTY "" CACHE PATH "Path to rexglue-sdk thirdparty headers (tomlplusplus, xxHash)")
+    if(DOA4_SDK_THIRDPARTY)
+        target_include_directories(dead_or_alive_4 PRIVATE ${DOA4_SDK_THIRDPARTY}/tomlplusplus/include ${DOA4_SDK_THIRDPARTY}/xxHash)
+        target_include_directories(dead_or_alive_4_common PRIVATE ${DOA4_SDK_THIRDPARTY}/tomlplusplus/include ${DOA4_SDK_THIRDPARTY}/xxHash)
+    endif()
 endif()
-# Outside Windows the game-file SHA-1 (src/doa4_gamefiles.cpp) is the SDK's header-only TinySHA1
-# (thirdparty/crypto), which the SDK keeps to its own targets.
-if(REXSDK_DIR AND NOT WIN32)
-    target_include_directories(dead_or_alive_4 PRIVATE ${REXSDK_DIR}/thirdparty)
+# Netplay (spec section 4, FMA row): no floating-point contraction anywhere in the recompiled or host targets, and
+# disable math-errno so recompiled scalar fsqrt/fsqrts emit inline hardware sqrtsd.
+if(NOT TARGET dead_or_alive_4_recompiled)
+    message(FATAL_ERROR "dead_or_alive_4_recompiled missing (run codegen before configure)")
 endif()
-# Netplay hashing (src/net/np_session.cpp) uses rex/hash.h, whose xxhash.h the SDK
-# keeps to its own targets; header-only use (XXH_INLINE_ALL), nothing to link.
-if(TARGET xxhash)
-    target_include_directories(dead_or_alive_4 PRIVATE $<TARGET_PROPERTY:xxhash,INTERFACE_INCLUDE_DIRECTORIES>)
-endif()
-# Netplay (spec section 4, FMA row): no floating-point contraction anywhere in the game target, so no
-# compiler or flag change can fuse a*b+c differently on one player's build. Phase 0 measured no
-# contraction without it (phase0_facts.md 3); this keeps it that way. Also disable math-errno so
-# recompiled scalar fsqrt/fsqrts emit inline hardware sqrtsd instead of branching into MSVCRT sqrt().
+target_compile_options(dead_or_alive_4_recompiled PRIVATE -ffp-contract=off -fno-math-errno)
+target_precompile_headers(
+    dead_or_alive_4_recompiled PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/rx12_dot_product.h"
+)
+target_compile_options(dead_or_alive_4_common PRIVATE -ffp-contract=off -fno-math-errno)
 target_compile_options(dead_or_alive_4 PRIVATE -ffp-contract=off -fno-math-errno)
 # Suit converter (Plan 2, "Same bytes on every PC"): the converter's sources must give the same bytes on every PC,
 # so they are built with FMA switched off (these options come after -march=x86-64-v2 from CMAKE_CXX_FLAGS), no
@@ -449,10 +477,10 @@ set(DOA4_SUITCONV_SOURCES
     src/doa4_suitconv_slimscan.cpp
     src/doa4_suitconv_slimwrite.cpp
 )
-target_sources(dead_or_alive_4 PRIVATE ${DOA4_SUITCONV_SOURCES})
+target_sources(dead_or_alive_4_common PRIVATE ${DOA4_SUITCONV_SOURCES})
 # Extras copies (the start-up builder that calls the slim core): not a converter file, so not in the list above; the
 # core runs under its own floating-point environment inside SlimCopies.
-target_sources(dead_or_alive_4 PRIVATE src/doa4_extras_copies.cpp)
+target_sources(dead_or_alive_4_common PRIVATE src/doa4_extras_copies.cpp)
 # -mno-fma exists only for x86 targets (clang refuses it for aarch64); arm64 has no implicit FMA once
 # contraction is off.
 set(DOA4_SUITCONV_COMPILE_OPTIONS -ffp-contract=off -fno-fast-math -fno-math-errno)
@@ -469,6 +497,6 @@ set(DOA4_COLOURGEN_SOURCES
     src/doa4_colourgen_dxt.cpp
     src/doa4_colourgen_light.cpp
 )
-target_sources(dead_or_alive_4 PRIVATE ${DOA4_COLOURGEN_SOURCES})
+target_sources(dead_or_alive_4_common PRIVATE ${DOA4_COLOURGEN_SOURCES})
 set_source_files_properties(${DOA4_COLOURGEN_SOURCES} PROPERTIES
     COMPILE_OPTIONS "${DOA4_SUITCONV_COMPILE_OPTIONS}")

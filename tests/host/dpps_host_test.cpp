@@ -19,7 +19,7 @@
 // compiler emits the legacy-SSE dpps as the game does). The only SDK header is
 // <rex/ppc/dot_product.h> (and simde's, which it includes).
 
-#include <rex/ppc/dot_product.h>
+#include "../../src/rx12_dot_product.h"
 
 #include <immintrin.h>
 

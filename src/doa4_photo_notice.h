@@ -9,22 +9,21 @@
 #include <functional>
 #include <string>
 
-#include <rex/ui/imgui_dialog.h>
-#include <rex/ui/imgui_drawer.h>
+#include "doa4_sdk.h"
 
 namespace doa4 {
 
-class PhotoNotice : public rex::ui::ImGuiDialog {
+class PhotoNotice : public doa4::ui::ImGuiDialog {
  public:
   static constexpr std::chrono::milliseconds kShowFor{2000};
 
   // `close` is called once, from OnDraw or CheckExpiry, when the notice has been shown for
   // kShowFor; it must destroy the notice later (not from inside OnDraw).
-  PhotoNotice(rex::ui::ImGuiDrawer* drawer, std::string text, bool error,
+  PhotoNotice(rex::ui::IUISystem* ui, std::string text, bool error,
               std::function<void()> close);
 
   // Display-only toast: repainted by guest frames rather than re-presenting at UI tick rate (~225 Hz).
-  bool WantsContinuousPaint() const override { return false; }
+  bool NeedsContinuousPaint() const override { return false; }
 
   // Called from UiTick so the toast still dismisses on time even when no guest frame arrives.
   void CheckExpiry();

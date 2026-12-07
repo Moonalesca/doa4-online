@@ -3416,6 +3416,47 @@ int main() {
   EndLineTexts();
   // Custom costumes Task 7
   TestSceneGenResync();
+  // Wave 2: 5.1 resend upper-bound deadlock, 5.2 case 0x0F OOB roster check, 5.4 packet 0x0B departed host
+  {  // 5.1: delay == 1 requesting tick + 1 (already sent in last_sent)
+    CHECK(mt::ResendDelayOverride(0x80000000u | 11u, 10, 1, 11) == 2u);  // tick 10, delay 1 -> needs 2
+    CHECK(mt::ResendDelayOverride(0x80000000u | 12u, 10, 1, 12) == 3u);  // Send-Before-Wait tick + delay + 1
+    CHECK(mt::ResendDelayOverride(0x80000000u | 10u, 10, 1, 11) == 0u);  // <= tick + delay - 1 already accepted
+    CHECK(mt::ResendDelayOverride(0x80000000u | 13u, 10, 1, 12) == 0u);  // > last_sent: never sent yet
+    CHECK(mt::ResendDelayOverride(0x80000000u | 11u, 10, 1, 42) == 0u);  // overwritten in 32-slot ring (42 - 11 >= 31)
+    CHECK(mt::ResendDelayOverride(11u, 10, 1, 11) == 0u);                // normal frame, not resend request
+    CHECK(mt::ResendDelayOverride(0xFFFFFFFDu, 10, 1, 11) == 0u);        // control frame >= 0xFFFFFFFC
+  }
+  {  // 5.2: room_HostOnClientRequest (82434D48) case 0x0F mode 3 XUID roster bounds check
+    const uint64_t roster[2] = {kLocal, kOther};
+    CHECK(mt::Mode3ChoiceHasMember(0x0F, 3, 7, 7, 2, roster, kOther));
+    CHECK(!mt::Mode3ChoiceHasMember(0x0F, 3, 7, 7, 2, roster, kThird));   // missing XUID -> reject OOB
+    CHECK(!mt::Mode3ChoiceHasMember(0x0F, 3, 7, 7, 0, roster, kLocal));   // empty roster -> reject OOB
+    CHECK(mt::Mode3ChoiceHasMember(0x0F, 2, 7, 7, 2, roster, kThird));    // mode 2 uses safe room_SetMemberChoiceByXuid
+    CHECK(mt::Mode3ChoiceHasMember(0x1E, 3, 7, 7, 2, roster, kThird));    // non-0x0F sub-kind untouched
+    CHECK(mt::Mode3ChoiceHasMember(0x0F, 3, 7, 8, 2, roster, kThird));    // mismatched room_seq ignored by guest anyway
+  }
+  {  // 5.4: packet 0x0B departed-host fallback
+    uint8_t pkt[0x15] = {};
+    // length check: u16(pkt+0) + u16(pkt+0xB) + 2 == 0x15 -> 0x13 + 0 + 2 == 0x15
+    pkt[0] = 0x00; pkt[1] = 0x13;
+    pkt[2] = 0x0B;
+    for (int i = 0; i < 8; ++i) pkt[0x0D + i] = uint8_t(kOther >> (56 - 8 * i));
+    CHECK(mt::IsHostDepartPacket0B(pkt, 0x15, 2, kOther, kLocal));
+    CHECK(!mt::IsHostDepartPacket0B(pkt, 0x14, 2, kOther, kLocal));       // wrong len
+    CHECK(!mt::IsHostDepartPacket0B(pkt, 0x15, 1, kOther, kLocal));       // < 2 members
+    CHECK(!mt::IsHostDepartPacket0B(pkt, 0x15, 2, kThird, kLocal));       // sender != current host (0x0A already handled)
+    CHECK(!mt::IsHostDepartPacket0B(pkt, 0x15, 2, kOther, kOther));       // sender == local
+    pkt[2] = 0x0A;
+    CHECK(!mt::IsHostDepartPacket0B(pkt, 0x15, 2, kOther, kLocal));       // wrong type
+  }
+  {  // 5.5: spectator idle XZ drift convergence
+    float ox = 0.0f, oz = 0.0f;
+    CHECK(!mt::ConvergeSpectatorXZ(1.0f, 2.0f, 1.0f, 2.0f, &ox, &oz));     // exact match
+    CHECK(!mt::ConvergeSpectatorXZ(1.0f, 2.0f, 1.01f, 2.0f, &ox, &oz));    // <= 0.02f deadzone
+    CHECK(!mt::ConvergeSpectatorXZ(1.0f, 2.0f, 2.5f, 2.0f, &ox, &oz));     // > 1.0f already snapped by guest
+    CHECK(mt::ConvergeSpectatorXZ(1.0f, 2.0f, 1.4f, 2.0f, &ox, &oz));      // sub-meter drift converges 25%
+    CHECK(ox > 1.09f && ox < 1.11f && oz > 1.99f && oz < 2.01f);
+  }
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

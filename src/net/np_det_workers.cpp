@@ -52,12 +52,12 @@
 #include <string>
 #include <vector>
 
-#include <rex/hook.h>
-#include <rex/logging.h>
+#include <rex/kernel/object/kernel_thread.h>
+#include <rex/logging/log_category.h>
 #include <rex/ppc/context.h>
-#include <rex/system/xthread.h>
+#include <rex/ppc/hook.h>
 
-#include "generated/default/dead_or_alive_4_init.h"
+#include "generated/default/dead_or_alive_4_funcs.h"
 
 #include "np_det.h"
 #include "np_det_internal.h"
@@ -259,8 +259,9 @@ bool StageWaitSwitchOn() {
 void StageArrive() {
   if (t_stage < 0) {
     t_stage = stage_wait::IsStageEntry(ThreadStart()) ? 1 : 0;
-    rex::system::XThread* thread = rex::system::XThread::IsInThread() ? rex::system::XThread::GetCurrentThread() : nullptr;
-    const uint32_t tid = thread ? thread->thread_id() : 0;
+    rex::kernel::KernelThread* thread =
+        rex::kernel::KernelThread::IsInThread() ? rex::kernel::KernelThread::GetCallingThread() : nullptr;
+    const uint32_t tid = thread ? thread->GetThreadID() : 0;
     if (t_stage == 1 && !g_stage.Register(tid)) {
       LogLine(fmt::format("stage wait: an eleventh stage worker thread (id {}, start {:08X}): the wait stands down", tid,
                           ThreadStart()));
@@ -393,9 +394,9 @@ REX_HOOK_RAW(sub_827921C0) {
     __imp__sub_827921C0(ctx, base);
     return;
   }
-  rex::system::XThread* thread = rex::system::XThread::GetCurrentThread();
-  const bool main = thread && thread->main_thread();
-  const uint32_t tid = thread ? thread->thread_id() : 0;
+  rex::kernel::KernelThread* thread = rex::kernel::KernelThread::GetCallingThread();
+  const bool main = thread && thread->IsMainThread();
+  const uint32_t tid = thread ? thread->GetThreadID() : 0;
   const uint32_t done = ctx.r3.u32, wait = ctx.r4.u32;  // the worker's done event and the event it waits for, before the original call
   {
     const uint32_t lr = uint32_t(ctx.lr);

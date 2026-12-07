@@ -52,10 +52,10 @@
 #include <windows.h>
 #endif
 
-#include <rex/hook.h>
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
+#include <rex/ppc/hook.h>
 
 #include "doa2u_bridge.h"
 #include "doa2u_runtime.h"

@@ -730,7 +730,8 @@ bool PickRelease(std::string_view json, std::string_view channel, std::span<cons
     if (assets == kNpos || json[assets] != '[') continue;
     const size_t assets_end = BlockEnd(json, assets);
     if (assets_end == kNpos) continue;
-    std::map<std::string, std::string> urls;  // the required assets of this release
+    std::map<std::string, std::string> urls;      // the required assets of this release
+    std::map<std::string, std::string> all_urls;  // every valid asset of this release
     for (size_t a = assets + 1; a < assets_end; ++a) {
       if (json[a] != '{') continue;
       const size_t asset_end = BlockEnd(json, a);
@@ -738,6 +739,7 @@ bool PickRelease(std::string_view json, std::string_view channel, std::span<cons
       std::string name, url;
       if (ReadString(json, Member(json, a, asset_end, "name"), &name) &&
           ReadString(json, Member(json, a, asset_end, "browser_download_url"), &url)) {
+        all_urls.emplace(name, url);
         for (std::string_view want : required)
           if (name == want) urls.emplace(name, url);
       }
@@ -750,6 +752,7 @@ bool PickRelease(std::string_view json, std::string_view channel, std::span<cons
     if (!found || std::lexicographical_compare(best_version.begin(), best_version.end(), version.begin(), version.end())) {
       best.tag = tag;
       best.asset_urls = std::move(urls);
+      best.all_asset_urls = std::move(all_urls);
       best_version = version;
       found = true;
     }

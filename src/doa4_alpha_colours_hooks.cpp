@@ -21,9 +21,9 @@
 #include <cstdint>
 #include <string>
 
-#include <rex/hook.h>
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 #include <rex/ppc/context.h>
+#include <rex/ppc/hook.h>
 
 #include "doa4_alpha_colours.h"
 #include "doa4_guest.h"

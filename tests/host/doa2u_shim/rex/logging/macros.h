@@ -6,8 +6,6 @@
 // The category argument is dropped unevaluated. Contract: one macro call = one stored line, nothing printed.
 #pragma once
 
-#include <rex/logging/api.h>
-
 #include <format>
 #include <string>
 #include <type_traits>
@@ -56,6 +54,7 @@ void Log(const char* level, std::format_string<std::decay_t<A>...> f, A&&... a) 
 #define REXCPU_WARN(...) REXLOG_CAT_WARN(_, __VA_ARGS__)
 #define REXCPU_ERROR(...) REXLOG_CAT_ERROR(_, __VA_ARGS__)
 #define REXCPU_CRITICAL(...) REXLOG_CAT_CRITICAL(_, __VA_ARGS__)
+#define REXCPU_CHECK(cond, ...) do { if (!(cond)) REXCPU_ERROR(__VA_ARGS__); } while (0)
 #define REXKRNL_TRACE(...) REXLOG_CAT_TRACE(_, __VA_ARGS__)
 #define REXKRNL_DEBUG(...) REXLOG_CAT_DEBUG(_, __VA_ARGS__)
 #define REXKRNL_INFO(...) REXLOG_CAT_INFO(_, __VA_ARGS__)

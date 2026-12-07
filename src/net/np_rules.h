@@ -200,7 +200,11 @@ int PacerExtraUs(float frames_ahead);
 bool ParseVersion(std::string_view tag, std::array<int, 3>* out);  // "netplay-v1.2.3", "v1.2.3", "1.2.3"
 int CompareVersions(std::string_view a, std::string_view b);       // <0, 0, >0; an unparsable tag sorts lowest
 bool IsDevBuild(std::string_view tag);                             // a self-built game: an unparsable tag ("dev"); 0.3.0 is a release
-struct ReleasePick { std::string tag; std::map<std::string, std::string> asset_urls; };
+struct ReleasePick {
+  std::string tag;
+  std::map<std::string, std::string> asset_urls;      // required assets (name -> browser_download_url)
+  std::map<std::string, std::string> all_asset_urls;  // every valid asset of the picked release
+};
 // From GitHub's GET /repos/<owner>/<repo>/releases JSON (any order): the highest non-draft release whose tag is
 // "<channel>-v<a.b.c>" and which has every required asset (by exact name). The pick's asset_urls holds exactly the
 // required assets, each name -> its browser_download_url. The text must be a complete JSON array of releases;

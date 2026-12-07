@@ -323,11 +323,13 @@ void TestDoa2uSecondList() {
     CHECK(sounds.size() == 1u && sounds[0] == sel::kConfirmSound);
     CHECK(st.from_open_list);
 
-    // ResolveCommitVariant keeps folded variant and clears open + from_open_list.
+    // ResolveCommitVariant keeps folded variant and clears open + from_open_list + confirm_button.
+    st.confirm_button = 2;
     const int resolved = qp::ResolveCommitVariant(st, committed_variant, &dims, true);
     CHECK(resolved == 6);
     CHECK(!st.doa2u.open);
     CHECK(!st.from_open_list);
+    CHECK(st.confirm_button == 0u);
   }
 
   // Also test non-zero underwear fold (Y -> underwear 2, cursor 3, U = 3 -> 3*3 + 2 = 11).
@@ -432,6 +434,7 @@ void TestResetAndDrawerWindow() {
   st.costume_prev = 5;
   st.list_prev = 2;
   st.from_open_list = true;
+  st.confirm_button = 3;
   qp::Reset(st);
   CHECK(!st.doa2u.open);
   CHECK(st.doa2u.cursor == 0);
@@ -440,6 +443,7 @@ void TestResetAndDrawerWindow() {
   CHECK(st.costume_prev == 0u);
   CHECK(st.list_prev == 0u);
   CHECK(!st.from_open_list);
+  CHECK(st.confirm_button == 0u);
 }
 
 void TestDirectionsAndLabels() {
@@ -522,6 +526,73 @@ void TestInitialCostume() {
   CHECK(dup_calls == 0);
 }
 
+void TestRandomCostumeSlot() {
+  Group("random_costume_slot");
+
+  // PickerCountWithRandom appends +1 for RANDOM, capping real costumes at 254 (total <= 255).
+  CHECK(qp::PickerCountWithRandom(0) == 0u);
+  CHECK(qp::PickerCountWithRandom(1) == 2u);
+  CHECK(qp::PickerCountWithRandom(4) == 5u);
+  CHECK(qp::PickerCountWithRandom(10) == 11u);
+  CHECK(qp::PickerCountWithRandom(254) == 255u);
+  CHECK(qp::PickerCountWithRandom(255) == 255u);
+
+  // ConfirmButtonFromPressed decodes A=0, X=1, Y=2, Start=3, none/B=0.
+  CHECK(qp::ConfirmButtonFromPressed(sel::kA) == 0u);
+  CHECK(qp::ConfirmButtonFromPressed(sel::kX) == 1u);
+  CHECK(qp::ConfirmButtonFromPressed(sel::kY) == 2u);
+  CHECK(qp::ConfirmButtonFromPressed(sel::kStart) == 3u);
+  CHECK(qp::ConfirmButtonFromPressed(0u) == 0u);
+  CHECK(qp::ConfirmButtonFromPressed(sel::kBack) == 0u);
+
+  // InitialCostume takes actual_count (NOT list_count), so it NEVER starts on RANDOM (index == actual_count).
+  CHECK(qp::InitialCostume(5, 5, 4, 4, [](uint32_t) { return false; }) == 0u);
+  CHECK(qp::InitialCostume(5, 5, 3, 4, [](uint32_t c) { return c == 3u; }) == 0u);
+  CHECK(qp::InitialCostume(5, 5, 1, 1, [](uint32_t) { return true; }) == 0u);
+
+  // HandleCostumeInput on RANDOM with cursor_dims == nullptr never opens DOA2U second list and passes confirm through.
+  {
+    qp::State st{};
+    int orig = 0, opened = 0;
+    for (uint32_t btn : {sel::kA, sel::kX, sel::kY, sel::kStart}) {
+      const sel::SelectStep step = qp::HandleCostumeInput(
+          st, 5, 4, nullptr, btn, [] { return false; }, [&] { ++orig; }, [&] { ++opened; });
+      CHECK(step == sel::SelectStep::kOriginal);
+      CHECK(!st.doa2u.open);
+    }
+    CHECK(orig == 4);
+    CHECK(opened == 0);
+  }
+
+  // NeedsCustomLabel / LabelText for RANDOM cursor: works for BOTH short lists (< 10) and long lists (>= 10).
+  {
+    qp::State st{};
+    // Short list: 4 real costumes -> list_count = 5, RANDOM at index 4 (< 10).
+    CHECK(!qp::NeedsCustomLabel(3, st, nullptr, 5));
+    CHECK(qp::NeedsCustomLabel(4, st, nullptr, 5));
+    CHECK(qp::LabelText(4, st, nullptr, 5) == "RANDOM");
+
+    // 1 real costume -> list_count = 2, RANDOM at index 1 (< 10).
+    CHECK(!qp::NeedsCustomLabel(0, st, nullptr, 2));
+    CHECK(qp::NeedsCustomLabel(1, st, nullptr, 2));
+    CHECK(qp::LabelText(1, st, nullptr, 2) == "RANDOM");
+
+    // Long list: 20 real costumes -> list_count = 21, RANDOM at index 20 (>= 10).
+    CHECK(qp::NeedsCustomLabel(19, st, nullptr, 21));
+    CHECK(qp::LabelText(19, st, nullptr, 21) == "COS. 20");
+    CHECK(qp::NeedsCustomLabel(20, st, nullptr, 21));
+    CHECK(qp::LabelText(20, st, nullptr, 21) == "RANDOM");
+
+    // Open DOA2U second list still renders STYLE k/R.
+    const sel::Dims dims{2, 4};
+    st.doa2u.open = true;
+    st.doa2u.cursor = 1;
+    st.doa2u.costume = 3;
+    CHECK(qp::NeedsCustomLabel(3, st, &dims, 5));
+    CHECK(qp::LabelText(3, st, &dims, 5) == "STYLE 2/4");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -533,6 +604,7 @@ int main() {
   TestResetAndDrawerWindow();
   TestDirectionsAndLabels();
   TestInitialCostume();
+  TestRandomCostumeSlot();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

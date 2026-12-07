@@ -33,19 +33,16 @@
 #include <cstdint>
 #include <optional>
 
-#include <fmt/format.h>
-
-#include <rex/hook.h>
+#include <rex/kernel/heap.h>
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/xmemory.h>
+#include <rex/ppc/hook.h>
 
+#include "../doa4_sdk.h"
 #include "rp_board_ui.h"
 #include "rp_live.h"
 #include "rp_switch.h"
 
-extern "C" {
 REX_EXTERN(__imp__sub_8243EF68);  // RESET: the request object's reset (recomp.11.cpp:54230), r3 = O
 REX_EXTERN(__imp__sub_824BF090);  // S's per-frame step (recomp.16.cpp:13634), r3 = its argument (kept for the original)
 REX_EXTERN(__imp__sub_824AAA18);  // the wait screens' waiting method (recomp.15.cpp:38880), r3 = WB
@@ -55,7 +52,6 @@ REX_EXTERN(sub_82790138);  // GetTickCount: r3 = ms (np_det.cpp:387's hook when 
 REX_EXTERN(sub_823B26D8);  // the message push (r3 1, r4 10, r5 text, r6 0, r7 0: recomp.16.cpp:14163-14177)
 REX_EXTERN(sub_823B29B8);  // the message pop (r3 0: recomp.16.cpp:13793-13797)
 REX_EXTERN(sub_823B3570);  // fix 3: the message close (no argument, returns r3 = 1: recomp.7.cpp:24335-24358)
-}
 
 namespace {
 namespace ui = doa4::rp::board_ui;
@@ -65,16 +61,13 @@ namespace fail = doa4::rp::board_fail;  // M1 U16b-1 (R358): the failed mark's k
 constexpr uint32_t kLrS = 0x824BF090;  // the lr our guest calls from the S hook carry (sub_824BF090's entry)
 constexpr uint32_t kLrW = 0x824AAA18;  // ... from the W wait hook (sub_824AAA18's entry)
 
-rex::memory::Memory* Mem() {
-  auto* ks = rex::system::kernel_state();
-  return ks ? ks->memory() : nullptr;
-}
+rex::kernel::GuestAddressSpace* Mem() { return doa4::sdk::GuestSpace(); }
 
-// rp_live.cpp Mapped (:304-314): `size` bytes at `address` are guest memory with at least `access`.
+// rp_live.cpp Mapped: `size` bytes at `address` are guest memory with at least `access`.
 bool Mapped(uint32_t address, uint32_t size, rex::memory::PageAccess access) {
-  rex::memory::Memory* memory = Mem();
+  rex::kernel::GuestAddressSpace* memory = Mem();
   if (!memory || size == 0 || uint64_t(address) + size - 1 > 0xFFFFFFFFull) return false;
-  rex::memory::BaseHeap* heap = memory->LookupHeap(address);
+  rex::kernel::BaseHeap* heap = memory->LookupHeap(address);
   if (!heap || heap != memory->LookupHeap(address + size - 1)) return false;
   const rex::memory::PageAccess got = heap->QueryRangeAccess(address, address + size - 1);
   if (access == rex::memory::PageAccess::kReadWrite) return got == rex::memory::PageAccess::kReadWrite;
@@ -163,7 +156,7 @@ void Close(PPCContext& ctx, uint8_t* base) {
 constexpr uint32_t kTextUnits = uint32_t(sizeof(ui::kFailureText) / sizeof(char16_t));  // the terminator included
 uint32_t FailureText() {
   static const uint32_t block = [] {
-    rex::memory::Memory* memory = Mem();
+    rex::kernel::GuestAddressSpace* memory = Mem();
     const uint32_t b = memory ? memory->SystemHeapAlloc(kTextUnits * 2) : 0;
     if (b == 0) return uint32_t(0);
     uint8_t* host = memory->TranslateVirtual<uint8_t*>(b);
@@ -181,7 +174,7 @@ uint32_t FailureText() {
 constexpr uint32_t kNoWorldUnits = uint32_t(sizeof(ui::kNoWorldText) / sizeof(char16_t));  // the terminator included
 uint32_t NoWorldText() {
   static const uint32_t block = [] {
-    rex::memory::Memory* memory = Mem();
+    rex::kernel::GuestAddressSpace* memory = Mem();
     const uint32_t b = memory ? memory->SystemHeapAlloc(kNoWorldUnits * 2) : 0;
     if (b == 0) return uint32_t(0);
     uint8_t* host = memory->TranslateVirtual<uint8_t*>(b);

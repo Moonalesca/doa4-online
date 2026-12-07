@@ -113,6 +113,7 @@ static std::string Describe(const std::map<std::string, std::string>& m) {
 // ---- the fixture: a release whose three game files hold "abc" ----
 static const char* const kShaAbc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";  // FIPS 180-2
 static const std::string kOld[3] = {"old exe bytes", "old runtime bytes", "old tracy bytes"};
+static constexpr const char* kTestFiles[3] = {"dead_or_alive_4.exe", "rexapp.dll", "TracyClient.dll"};
 static std::string Asset(const std::string& name, const std::string& tag) {
   return "{\"name\":\"" + name + "\",\"browser_download_url\":\"https://github.com/o/r/releases/download/" + tag + "/" +
          name + "\"}";
@@ -122,7 +123,7 @@ static std::string Release(const std::string& tag, const std::vector<std::string
   for (size_t i = 0; i < names.size(); ++i) a += (i ? "," : "") + Asset(names[i], tag);
   return "{\"tag_name\":\"" + tag + "\",\"draft\":false,\"prerelease\":true,\"assets\":[" + a + "]}";
 }
-static const std::vector<std::string> kAll = {"dead_or_alive_4.exe", "rexruntime.dll", "TracyClient.dll",
+static const std::vector<std::string> kAll = {"dead_or_alive_4.exe", "rexapp.dll", "TracyClient.dll",
                                               "SHA256SUMS.txt"};
 
 struct FakeHttp {
@@ -151,9 +152,9 @@ static std::string Url(const std::string& name) { return "https://github.com/o/r
 static void Serve(FakeHttp& h) {
   h.bodies[kApi] = "[" + Release(kTag, kAll) + "]";
   std::string sums;
-  for (int i = 0; i < up::kFileCount; ++i) {
-    h.bodies[Url(up::kFiles[i])] = "abc";
-    sums += std::string(kShaAbc) + "  " + up::kFiles[i] + "\n";
+  for (int i = 0; i < 3; ++i) {
+    h.bodies[Url(kTestFiles[i])] = "abc";
+    sums += std::string(kShaAbc) + "  " + kTestFiles[i] + "\n";
   }
   h.bodies[Url("SHA256SUMS.txt")] = sums;
 }
@@ -168,11 +169,11 @@ static up::Env MakeEnv(FakeHttp& h, const fs::path& dir, const std::string& curr
 }
 static fs::path GameDir(const std::string& tag) {  // the three old files and a toml
   const fs::path d = NewDir(tag);
-  for (int i = 0; i < 3; ++i) Write(d / up::kFiles[i], kOld[i]);
+  for (int i = 0; i < 3; ++i) Write(d / kTestFiles[i], kOld[i]);
   Write(d / "dead_or_alive_4.toml", "t");
   return d;
 }
-static fs::path WithSuffix(const fs::path& d, int i, const char* suffix) { return d / (std::string(up::kFiles[i]) + suffix); }
+static fs::path WithSuffix(const fs::path& d, int i, const char* suffix) { return d / (std::string(kTestFiles[i]) + suffix); }
 // A check that must change nothing: the folder (no update_new left either) and the latch.
 static void ExpectUnchanged(const char* what, const fs::path& d, const std::map<std::string, std::string>& d0) {
   const auto d1 = Snapshot(d);
@@ -299,8 +300,8 @@ static void TestControlThenLatch() {
     const up::Result r = up::CheckAndUpdate(up::Request{}, env);
     CHECK(r.ok);
     CHECK_EQ(r.message, up::UpdatedText(kTag, false));
-    CHECK(h.asked.size() == 5);  // the list, the three files, SHA256SUMS.txt
-    for (int i = 0; i < 3; ++i) CHECK(Holds(d / up::kFiles[i], "abc"));
+    CHECK(h.asked.size() == 5);  // the list, SHA256SUMS.txt, and the three files
+    for (int i = 0; i < 3; ++i) CHECK(Holds(d / kTestFiles[i], "abc"));
     for (int i = 0; i < 3; ++i) CHECK(Holds(WithSuffix(d, i, ".old"), kOld[i]));
     CHECK(!Exists(d / up::kStagingName));
     CHECK(up::RestartPending());
@@ -470,7 +471,7 @@ static void TestCheckOnlyAllowed() {
 static fs::path Planted(const std::string& tag) {  // three files, three .old files, update_new holding a file
   const fs::path d = NewDir(tag);
   for (int i = 0; i < 3; ++i) {
-    Write(d / up::kFiles[i], kOld[i]);
+    Write(d / kTestFiles[i], kOld[i]);
     Write(WithSuffix(d, i, ".old"), "old");
   }
   std::error_code ec;
@@ -482,21 +483,21 @@ static void TestCleanUp() {
   const fs::path d = Planted("cleanup");
   up::CleanUpAtStart(d, false);  // may not install: nothing to clean up, nothing touched
   for (int i = 0; i < 3; ++i) {
-    CHECK(Exists(d / up::kFiles[i]));
+    CHECK(Exists(d / kTestFiles[i]));
     CHECK(Exists(WithSuffix(d, i, ".old")));
   }
   CHECK(Exists(d / up::kStagingName / "dead_or_alive_4.exe"));
   up::CleanUpAtStart(d, true);  // the control: the same folder is cleaned
   for (int i = 0; i < 3; ++i) {
     CHECK(!Exists(WithSuffix(d, i, ".old")));
-    CHECK(Exists(d / up::kFiles[i]));
+    CHECK(Exists(d / kTestFiles[i]));
   }
   CHECK(!Exists(d / up::kStagingName));
   const fs::path d2 = Planted("cleanup_default");
   up::CleanUpAtStart(d2);  // as the game calls it: the build's own rule
   for (int i = 0; i < 3; ++i) {
     CHECK(Exists(WithSuffix(d2, i, ".old")) == !up::kIsWindows);
-    CHECK(Exists(d2 / up::kFiles[i]));
+    CHECK(Exists(d2 / kTestFiles[i]));
   }
   CHECK(Exists(d2 / up::kStagingName) == !up::kIsWindows);
 }

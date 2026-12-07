@@ -35,9 +35,18 @@ std::string ModeText(Mode mode) {
   return "a 13-row window, rows = the game's labels up to COS. 74";
 }
 
+// The ids come from a table, not from kGameIdBase + costume: clang 18 at -O1 and above merges the range check and that
+// sum into one 64-bit add over the whole optional, so a costume near 0xFFFFFFFF carried into the has-value byte and came
+// back "set" (select_window host test, GameId(0xFFFFFFFF)). A table read cannot be done before the check.
+constexpr std::array<uint32_t, kGameIds> kGameIdTable = [] {
+  std::array<uint32_t, kGameIds> ids{};
+  for (uint32_t i = 0; i < kGameIds; ++i) ids[i] = kGameIdBase + i;
+  return ids;
+}();
+
 std::optional<uint32_t> GameId(uint32_t costume) {
-  if (costume >= kGameIds) return std::nullopt;
-  return kGameIdBase + costume;
+  if (costume >= kGameIdTable.size()) return std::nullopt;
+  return kGameIdTable[costume];
 }
 
 Columns DigitColumns(uint32_t number, const labels::DigitInk& ink) {
@@ -141,6 +150,19 @@ ListView ListWindow(bool open, uint32_t list_cursor, uint32_t R, uint32_t list_p
   v.costume_previous = v.first;
   v.list_previous = list_previous;
   return v;
+}
+
+bool IsRandomRow(bool random_slot_enabled, bool list_open, uint32_t row, uint32_t count) {
+  return random_slot_enabled && !list_open && count >= 2u && row == count - 1u;
+}
+
+RandomTextAnchor PlaceRandomText(float x, float y, float sx, float sy, float row_scale, uint8_t alpha) {
+  return RandomTextAnchor{
+      x + kRandomPlateCenterX * sx * row_scale,
+      y + kRandomTextOffsetY * sy * row_scale,
+      kRandomTextBaseScale * row_scale * sy,
+      alpha,
+  };
 }
 
 }  // namespace doa4::select_window

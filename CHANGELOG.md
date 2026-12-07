@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.4.21 (2026-12-06)
+
+### Fixed
+- **Post-match D3D12 device-lost crash on stale texture descriptors:** Added a `D3DDevice_SetTexture` descriptor guard (`[doa4][TEXGUARD]`) that rejects stale or overwritten `D3DTexture` pointers before bind-count mutation or GPU submission, and hardened ReXGlue's `TextureCache` to reject invalid 1D/3D/Cube fetch constant flags, 0-byte-per-block formats, and textures whose base or mip footprint exceeds the 512 MB Xbox 360 physical address space.
+
+## 0.4.2 (2026-12-06)
+
+> **Updating from 0.4.0 or earlier:** Players still on `0.4.0` or older must manually download `DOA4-alpha-v0.4.2-Windows-x64.zip` from GitHub Releases and extract it over their existing game folder (the old `rexruntime.dll` can be deleted). Players already on `0.4.1` can update automatically via **Check for Updates** in the Online tab.
+
+### Fixed
+- **VSync off, 120/240 FPS unlocked frame rate, and intro movie / attract scenes:** Split host presentation VSync (`gpu.present_vsync`, default off) from the Xbox 360 60 Hz guest vblank clock (`gpu.vsync`, default on) and updated the `present_vsync` setting alias. Unchecking VSync in the Esc menu (or enabling 120/240 FPS / Unlocked) no longer uncaps the guest simulation clock to 200-600+ FPS, fixing runaway game speed, broken 120+ FPS prediction, and broken opening movie / intro attract scenes.
+- **DXGI waitable swapchain scope:** Enabled `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` (`SetMaximumFrameLatency(1)`) only when host VSync is active at 60 FPS, keeping immediate tearing presentation clean at 120/240 FPS and VSync-off.
+
+### Improved
+- **Profile-Guided Optimization (PGO):** Added a fresh LLVM 23.1.4 PGO profile (`pgo/doa4.profdata`) trained on ReXGlue v0.13.0 for `0.4.2`.
+
+### Notes
+- **Extended FPS (120 / 240 / Unlocked) & render scale:** Some high render/resolution scale combinations (such as 4x) intentionally stand down to 60 FPS by design whenever the GPU does not have enough headroom inside the 16.67 ms 60 Hz budget, protecting game speed. Use 1x-3x resolution scale for 120/240 FPS in fights (menus stay at 60 FPS by design).
+
+## 0.4.1 (2026-12-05)
+
+### New
+- **ReXGlue v0.13.0 runtime upgrade & codegen optimizations:** Upgraded from ReXGlue v0.8.0 to ReXGlue v0.13.0 with modular runtime DLLs, manifest-driven in-app updater (`SHA256SUMS.txt`), `dirty_blocks_` frame-end GPU optimization, ported `gpu_submit_snapshot`, and regenerated PowerPC codegen that removes over 3,000 redundant FP flush-mode toggles from prologue/epilogue loads and stores.
+- **5.8x faster DOA2U costume importer (`DOA2U-importer-0d0bec27f184.zip`):** Vectorized NumPy texture decoding, persistent conversion worker pool, in-process AFS extraction, skeleton/machine caching, and faster neutral-fit refinement cut full cold imports (255 costumes) from **9m 42s to 1m 40s** (-82.8%) and warm re-imports from **~26s to 6.4s** (-75.5%) with 100% byte-identical output.
+- **Per-character `RANDOM` costume slot:** Every character's costume list (main select and in-room `< RANDOM >` quick picker) now ends with a `RANDOM` option that rolls from all unlocked and installed costumes (including retail and DOA2U hairstyles, preserving Leon's original DOA2U glasses on `leo03`/`leo04`/`leo06` and respecting DOA2U underwear confirm buttons), stays spoiler-free until match load, and re-rolls automatically on offline Versus **Fight Again** rematches.
+
+### Fixed & Improved
+- **Lower frame latency & GPU/CPU overhead:** Added DXGI waitable swapchain (`SetMaximumFrameLatency(1)`), persistent fence event for unlocked FPS, Windows `REX_CHEAP_PHYSICAL_PROTECT=1` default (opt out with `0`), command processor `WAIT_REG_MEM`/`NOP`/`MEM_WRITE` fast paths, presenter frame-time clamping, trimmed guest/middleware idle waits, and native soft-body collision optimization. Also added opt-in `doa4_low_latency_sync` and `doa4_disable_native_msaa` cvars.
+- **XMA audio fixes:** Fixed XMA loop end offset, input buffer wrap handling, sub-packet bit-offset clamping, lockstep ring buffering, and removed XMA lock/unlock log spam.
+- **DOA ONLINE & costume/move-guard hardening:** Fixed online match input/delay hooks (`sub_8242F558`), spectator XZ convergence, command buffer pre-reserve, unconditional DOA2U `swap_lock` protection + chain bounds, move-guard validation, and costume slot edge cases.
+
+### Performance Benchmark (`0.4.1` vs `0.4.0`)
+Measured head-to-head on a quiet PC (`single.txt` 6,994-frame scripted fight, 2x render scale, warm shader caches, 2 repeats each, `0.4.1` non-PGO vs shipped `0.4.0` PGO):
+- **GPU frame time (2x VSync On):** `6.99 ms` -> **`2.54 ms`** (**-63.7%**; draw `-36.4%`, resolve `-96.1%`)
+- **GPU thread CPU:** `3.14 ms/f` -> **`2.46 ms/f`** (**-21.6%**) with **-23.1%** fewer GPU submissions per 600 frames
+- **Total CPU time:** `92.84 s` -> **`71.76 s`** (**-22.7%**, `-10.3%` main-thread fight cycles)
+- **Peak RAM (RSS):** `1,020 MB` -> **`862 MB`** (**-15.5%**, -159 MB; `-19.4%` / -207 MB with VSync Off)
+
 ## 0.4.0 (2026-12-05)
 
 ### New

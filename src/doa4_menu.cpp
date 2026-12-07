@@ -19,25 +19,21 @@
 #include <string>
 #include <vector>
 
-#include <fmt/format.h>
-
-#include <rex/audio/output_gain.h>
-#include <rex/audio/speaker_mode.h>
-#include <rex/cvar.h>
-#include <rex/input/input_system.h>
-#include <rex/input/pad_remap.h>
-#include <rex/input/pad_vibration.h>
-#include <rex/logging.h>
-#include <rex/ui/display_mode.h>
-#include <rex/ui/imgui_drawer.h>
-#include <rex/ui/keybinds.h>
+#include <rex/app/app.h>
+#include <rex/apu/output_gain.h>
+#include <rex/apu/speaker_mode.h>
+#include <rex/hid/input_system.h>
+#include <rex/hid/pad_remap.h>
+#include <rex/hid/pad_vibration.h>
+#include <rex/input_keys.h>
+#include <rex/logging/log_category.h>
+#include <rex/netplay/audio_control.h>
+#include <rex/netplay/hid_control.h>
 #include <rex/ui/ui_event.h>
+#include <rex/ui/ui_system.h>
 #include <rex/ui/window.h>
 
 #if defined(_WIN32)
-#include <rex/ui/d3d12/d3d12_presenter.h>
-#include <rex/ui/window_win.h>
-
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -56,6 +52,7 @@
 #include "doa4_graphics.h"
 #include "doa4_language.h"
 #include "doa4_photo_win.h"
+#include "doa4_sdk.h"
 #include "doa4_suits_import_view.h"
 #include "doa4_speakers.h"
 #include "doa4_suits_bust.h"
@@ -93,9 +90,8 @@ void AddMenuFont(ImFontAtlas* atlas) {
 
 namespace {
 
-using rex::input::PadControl;
-using rex::input::PadRemap;
-using rex::X_RESULT;  // X_ERROR_SUCCESS expands to an unqualified X_RESULT
+using rex::hid::PadControl;
+using rex::hid::PadRemap;
 
 // The quit confirm's popup (HK73): title bar "Quit Game", id doa4_quit_confirm (OpenPopup and BeginPopupModal both use
 // this string in the menu window's ID stack).
@@ -111,9 +107,11 @@ void PushQuitColours() {
 
 constexpr std::array<std::string_view, 4> kPadRemapCvars = {"pad_remap_p1", "pad_remap_p2",
                                                             "pad_remap_p3", "pad_remap_p4"};
+constexpr std::array<std::string_view, 4> kPadVibrationCvars = {"pad_vibration_p1", "pad_vibration_p2",
+                                                                "pad_vibration_p3", "pad_vibration_p4"};
 
 // Indexed by PadControl.
-constexpr std::array<const char*, rex::input::kPadControlCount> kPadLabels = {
+constexpr std::array<const char*, rex::hid::kPadControlCount> kPadLabels = {
     "A",     "B",    "X",           "Y",           "LB",       "RB",         "LT",         "RT",
     "Back",  "Start", "L-stick click", "R-stick click", "D-pad up", "D-pad down", "D-pad left",
     "D-pad right"};
@@ -246,18 +244,79 @@ constexpr const char* kPhotoMonitorNote = "Monitor size: at x4 the same clean, s
 constexpr const char* kPhotoCopyLabel = "Also save a full-quality copy when you save a snapshot to the in-game Album";
 constexpr const char* kPhotoCopyNote = "The copy is the game's 3:2 photo, at the render scale's full quality.";
 
-uint32_t PressedControls(const rex::input::X_INPUT_GAMEPAD& pad) {
+uint32_t PressedControls(const rex::hid::PadState& pad) {
   uint32_t mask = 0;
-  for (size_t i = 0; i < rex::input::kPadControlCount; ++i) {
-    if (rex::input::IsPadControlPressed(pad, static_cast<PadControl>(i))) mask |= 1u << i;
+  for (size_t i = 0; i < rex::hid::kPadControlCount; ++i) {
+    if (rex::hid::IsPadControlPressed(pad, static_cast<PadControl>(i))) mask |= 1u << i;
   }
   return mask;
 }
 
-PadRemap CurrentRemap(int slot) {
+PadRemap CurrentRemap(int slot, rex::netplay::IHidTitleControl* hid) {
+  if (hid) return hid->GetPadRemap(static_cast<uint32_t>(slot));
   PadRemap remap;
-  rex::input::ParsePadRemap(rex::cvar::Query<std::string>(kPadRemapCvars[slot]), &remap);
+  rex::hid::ParsePadRemap(rex::cvar::Query<std::string>(kPadRemapCvars[slot]), &remap);
   return remap;
+}
+
+std::string QueryKeybind(const char* cvar) {
+  std::string v = rex::cvar::Query<std::string>(cvar);
+  if (!v.empty()) return v;
+  const std::string scoped = std::string("hid.") + cvar;
+  if (auto found = rex::GetSettingsRegistry().Find(scoped); found && *found) {
+    return (*found)->GetText();
+  }
+  return {};
+}
+
+std::string DefaultKeybind(const char* cvar) {
+  if (const rex::cvar::FlagEntry* info = rex::cvar::GetFlagInfo(cvar)) {
+    return info->default_value;
+  }
+  const std::string scoped = std::string("hid.") + cvar;
+  if (auto found = rex::GetSettingsRegistry().Find(scoped); found && *found) {
+    return (*found)->GetDefaultText();
+  }
+  return QueryKeybind(cvar);
+}
+
+std::vector<std::pair<uint32_t, uint32_t>> ListWindowedSizes(rex::ui::IUISystem* ui) {
+  static constexpr std::array<std::pair<uint32_t, uint32_t>, 8> kCandidates = {{
+      {640, 360},
+      {960, 540},
+      {1280, 720},
+      {1366, 768},
+      {1600, 900},
+      {1920, 1080},
+      {2560, 1440},
+      {3840, 2160},
+  }};
+  uint32_t max_w = 0, max_h = 0;
+#if defined(_WIN32)
+  if (ui) {
+    if (auto nw = ui->GetNativeWindow(); nw && nw->type == rex::NativeWindow::Type::kWin32 && nw->window) {
+      HMONITOR mon = MonitorFromWindow(static_cast<HWND>(nw->window), MONITOR_DEFAULTTONEAREST);
+      MONITORINFO mi{};
+      mi.cbSize = sizeof(mi);
+      if (mon && GetMonitorInfoW(mon, &mi)) {
+        max_w = static_cast<uint32_t>(std::max<LONG>(0, mi.rcWork.right - mi.rcWork.left));
+        max_h = static_cast<uint32_t>(std::max<LONG>(0, mi.rcWork.bottom - mi.rcWork.top));
+      }
+    }
+  }
+#endif
+  if ((!max_w || !max_h) && ui) {
+    const auto displays = ui->GetDisplays();
+    if (!displays.empty()) {
+      max_w = displays.front().width;
+      max_h = displays.front().height;
+    }
+  }
+  std::vector<std::pair<uint32_t, uint32_t>> out;
+  for (const auto& [cw, ch] : kCandidates) {
+    if (!max_w || !max_h || (cw <= max_w && ch <= max_h)) out.emplace_back(cw, ch);
+  }
+  return out;
 }
 
 // A Hotkeys row's current key: its bind's cvar ("" = (none)).
@@ -273,8 +332,8 @@ const char* RowCvar(const hotkeys::RowRef& r) {
 // either is no key name, only the same text.
 bool SameKeyName(std::string_view a, std::string_view b) {
   return hotkeys::SameKey(a, b, [](std::string_view name) -> std::optional<int> {
-    const rex::ui::VirtualKey vk = rex::ui::ParseVirtualKey(name);
-    if (vk == rex::ui::VirtualKey::kNone) return std::nullopt;
+    const rex::VirtualKey vk = rex::ParseVirtualKey(name);
+    if (vk == rex::VirtualKey::kNone) return std::nullopt;
     return static_cast<int>(vk);
   });
 }
@@ -283,7 +342,7 @@ bool SameKeyName(std::string_view a, std::string_view b) {
 hotkeys::Tables CurrentTables() {
   hotkeys::Tables t;
   for (const KeyRow& row : kKeyRows) {
-    t.keyboard_keys.push_back(rex::cvar::Query<std::string>(row.cvar));
+    t.keyboard_keys.push_back(QueryKeybind(row.cvar));
     t.keyboard_labels.emplace_back(row.label);
   }
   for (size_t i = 0; i < hotkeys::kHotkeys.size(); ++i) t.hotkey_keys.push_back(HotkeyKey(i));
@@ -296,8 +355,7 @@ hotkeys::Tables CurrentTables() {
 std::vector<std::string> KeyboardDefaults() {
   std::vector<std::string> defaults;
   for (const KeyRow& row : kKeyRows) {
-    const rex::cvar::FlagEntry* info = rex::cvar::GetFlagInfo(row.cvar);
-    std::string value = info ? info->default_value : rex::cvar::Query<std::string>(row.cvar);
+    std::string value = DefaultKeybind(row.cvar);
     if (value == "Escape") value = "Return";
     defaults.push_back(std::move(value));
   }
@@ -334,13 +392,15 @@ hotkeys::RowRef WidestLabelRow() {
 
 }  // namespace
 
-MenuDialog::MenuDialog(rex::ui::ImGuiDrawer* drawer, MenuHost host)
-    : rex::ui::ImGuiDialog(drawer), host_(std::move(host)) {
-  host_.window->AddInputListener(this, kInputZOrder);
-  // HK12: ImGui's gamepad navigation while a menu exists (the menu feeds the events itself, DrivePad).
-  ImGuiIO& io = GetIO();
-  io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
-  io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+MenuDialog::MenuDialog(rex::ui::IUISystem* ui_sys, MenuHost host)
+    : doa4::ui::ImGuiDialog(ui_sys), host_(std::move(host)) {
+  if (ui()) {
+    event_listener_guard_ = ui()->AddEventListener(*this);
+    // HK12: ImGui's gamepad navigation while a menu exists (the menu feeds the events itself, DrivePad).
+    ImGuiIO& io = ui()->GetImGuiIO();
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+    io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+  }
   if (host_.opened_by_pad && *host_.opened_by_pad >= 0 && *host_.opened_by_pad < 4) {
     drive_slot_ = *host_.opened_by_pad;  // A2
     slot_ = *host_.opened_by_pad;        // A5: the remap table listens on the pad in the player's hand
@@ -349,9 +409,13 @@ MenuDialog::MenuDialog(rex::ui::ImGuiDrawer* drawer, MenuHost host)
 
 MenuDialog::~MenuDialog() {
   *alive_ = false;
-  ImGuiIO& io = GetIO();  // also makes the drawer's ImGui context current (ImGuiDrawer::GetIO)
-  FeedNav(io, nav_feed_.Stop());  // no key left down in ImGui (applied at its next frame)
-  quit_nav_.Reset();              // paired with every nav_feed_.Stop() (quit confirm plan)
+  if (ui()) {
+    ImGuiIO& io = ui()->GetImGuiIO();
+    FeedNav(io, nav_feed_.Stop());  // no key left down in ImGui (applied at its next frame)
+    io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
+    io.BackendFlags &= ~ImGuiBackendFlags_HasGamepad;
+  }
+  quit_nav_.Reset();  // paired with every nav_feed_.Stop() (quit confirm plan)
   // HK96: the quit confirm never outlives the menu. The menu key, Guide and the Close button destroy the menu on the UI
   // thread outside any ImGui frame (CloseMenu -> menu_.reset()), so there is no frame of this menu to close it in; a
   // popup left in ImGui's open-popup stack would keep blocking mouse hover on every other ImGui window (an inactive
@@ -367,9 +431,12 @@ MenuDialog::~MenuDialog() {
       }
     }
   }
-  io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
-  io.BackendFlags &= ~ImGuiBackendFlags_HasGamepad;
-  host_.window->RemoveInputListener(this);
+  event_listener_guard_.Reset();
+}
+
+rex::netplay::IHidTitleControl* MenuDialog::HidControl() const {
+  if (host_.hid) return host_.hid();
+  return REX_INTERFACE(rex::netplay::IHidTitleControl);
 }
 
 void MenuDialog::FeedNav(ImGuiIO& io, const std::vector<pad_menu::NavEvent>& events) {
@@ -416,9 +483,9 @@ void MenuDialog::ApplyPendingFocus(pad_menu::Spot spot) {
 
 void MenuDialog::DrivePad(ImGuiIO& io) {
   namespace pm = doa4::pad_menu;
-  rex::input::InputSystem* input = host_.input ? host_.input() : nullptr;
-  if (!input) return;
-  const auto sample = [](const rex::input::X_INPUT_GAMEPAD& g) {
+  rex::netplay::IHidTitleControl* hid = HidControl();
+  if (!hid) return;
+  const auto sample = [](const rex::hid::PadState& g) {
     return pm::PadSample{uint16_t(g.buttons), int16_t(g.thumb_lx), int16_t(g.thumb_ly)};
   };
   // A press on a pad that begins from no menu key down (A, B, a direction, LB, RB).
@@ -437,14 +504,13 @@ void MenuDialog::DrivePad(ImGuiIO& io) {
     // Opened by Escape (or the keyboard): the first pad pressed in this opening drives it (A2). Every slot is read on
     // every frame, a listen running or not, so a button held from a listen stays "held" and cannot claim later.
     for (int slot = 0; slot < 4; ++slot) {
-      rex::input::X_INPUT_STATE raw{};
-      const X_RESULT r = input->GetRawState(uint32_t(slot), &raw);
-      if (r == X_ERROR_BUSY) continue;
-      if (r != X_ERROR_SUCCESS) {
+      const rex::netplay::RawPadReading reading = hid->GetRawPadState(uint32_t(slot));
+      if (reading.status == rex::netplay::RawPadStatus::kBusy) continue;
+      if (reading.status != rex::netplay::RawPadStatus::kOk) {
         claim_seen_[slot] = false;
         continue;
       }
-      const pm::PadSample now = sample(raw.gamepad);
+      const pm::PadSample now = sample(reading.state);
       if (!claimer && claim_seen_[slot] && menu_key_down(now) && !menu_key_down(claim_last_[slot])) {
         claimer = slot;
         claim_prev_buttons = claim_last_[slot].buttons;  // TabStep's prev: the sample before the press
@@ -456,12 +522,11 @@ void MenuDialog::DrivePad(ImGuiIO& io) {
     in.claim_press = claimer.has_value();
     in.has_sample = true;
   } else {
-    rex::input::X_INPUT_STATE raw{};
-    const X_RESULT r = input->GetRawState(uint32_t(*drive_slot_), &raw);
-    if (r == X_ERROR_SUCCESS) {
-      s = sample(raw.gamepad);
+    const rex::netplay::RawPadReading reading = hid->GetRawPadState(uint32_t(*drive_slot_));
+    if (reading.status == rex::netplay::RawPadStatus::kOk) {
+      s = sample(reading.state);
       in.has_sample = true;
-    } else if (r != X_ERROR_BUSY) {  // HK46: the driving pad is gone: its keys go up (busy: keep the last state)
+    } else if (reading.status != rex::netplay::RawPadStatus::kBusy) {  // HK46: the driving pad is gone: its keys go up
       FeedNav(io, nav_feed_.Stop());
       quit_nav_.Reset();
       drive_has_last_ = false;
@@ -599,7 +664,7 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
   // with it.
   // The user (2026-11-11): the larger font in fullscreen (borderless or exclusive), the SDK's 10 px one in a window, from
   // the window's live state, so a switch while the menu is open changes it on the next frame.
-  const bool large = host_.window && host_.window->IsFullscreen();
+  const bool large = ui() ? ui()->GetSettings().fullscreen.Get() : rex::cvar::Query<bool>("fullscreen");
   if (!large) {
     ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase);
   } else if (g_menu_font) {
@@ -740,8 +805,11 @@ void MenuDialog::DrawQuitConfirm() {
   ImGui::SetItemDefaultFocus();  // D2: Cancel is the first highlight on every route (only acts on the appearing frame)
   if (quit) {
     REXLOG_INFO("[doa4][menu] Quit Game pressed: closing the game");
-    rex::ui::Window* window = host_.window;
-    host_.defer([window] { window->RequestClose(); });
+    if (host_.request_close) {
+      host_.defer(host_.request_close);
+    } else {
+      host_.defer([] { rex::app::RequestShutdown(0); });
+    }
   } else if (cancel || cancel_pending_) {
     ImGui::CloseCurrentPopup();
     confirm_open_ = false;
@@ -1025,7 +1093,7 @@ void MenuDialog::DrawSpeakerSettings() {
   ImGui::PushID("volume");
   int volume = rex::cvar::Query<int32_t>("audio_volume");
   ImGui::SetNextItemWidth(display::MenuPx(kVolumeSliderWidth, ImGui::GetFontSize()));
-  if (ImGui::SliderInt("##volume", &volume, rex::audio::kVolumePercentMin, rex::audio::kVolumePercentMax,
+  if (ImGui::SliderInt("##volume", &volume, rex::apu::kVolumePercentMin, rex::apu::kVolumePercentMax,
                        "%d %%", ImGuiSliderFlags_AlwaysClamp)) {
     if (!rex::cvar::SetFlagByName("audio_volume", std::to_string(volume))) {
       status_ = fmt::format("Could not set audio_volume to {}.", volume);
@@ -1043,7 +1111,7 @@ void MenuDialog::DrawSpeakerSettings() {
   }
   ImGui::SameLine();
   if (ImGui::Button("Reset")) {
-    SetPresentationSetting("audio_volume", std::to_string(rex::audio::kVolumePercentDefault), false);
+    SetPresentationSetting("audio_volume", std::to_string(rex::apu::kVolumePercentDefault), false);
   }
   ImGui::PopID();
   if (SessionLocked()) ImGui::TextColored(kNoteColor, "%s", kVolumeSessionNote);
@@ -1054,8 +1122,13 @@ void MenuDialog::DrawSpeakerSettings() {
     // Near a session SetPresentationSetting writes no saved line: this one records the flip (the session's own
     // "aspeed switch:" line has the value it started with).
     const bool locked = SessionLocked();
-    if (SetPresentationSetting("audio_follow_speed", follow_speed ? "true" : "false", false) && locked) {
-      REXLOG_INFO("[doa4][UI] audio_follow_speed = {} (this session only, not saved)", follow_speed);
+    if (SetPresentationSetting("audio_follow_speed", follow_speed ? "true" : "false", false)) {
+      if (auto* audio = REX_INTERFACE(rex::netplay::IAudioTitleControl)) {
+        audio->SetSpeedFollowEnabled(follow_speed);
+      }
+      if (locked) {
+        REXLOG_INFO("[doa4][UI] audio_follow_speed = {} (this session only, not saved)", follow_speed);
+      }
     }
   }
   ImGui::TextDisabled("%s", kFollowSpeedNote);
@@ -1098,7 +1171,10 @@ void MenuDialog::DrawSpeakerSettings() {
   for (const char* line : kSpeakersNote) ImGui::TextDisabled("%s", line);
 
   ImGui::SeparatorText("Output device");
-  const rex::audio::OutputInfo info = rex::audio::GetOutputInfo();
+  rex::netplay::AudioOutputInfo info{};
+  if (auto* audio = REX_INTERFACE(rex::netplay::IAudioTitleControl)) {
+    info = audio->GetOutputInfo();
+  }
   ImGui::TextWrapped("%s", speakers::DescribeOutput(info.device_channels, info.stream_channels).c_str());
   if (info.stream_channels != 0) {
     ImGui::TextWrapped("The game is sending: %s.", info.stream_channels == 2 ? "stereo" : "5.1");
@@ -1142,47 +1218,37 @@ void MenuDialog::DrawPadSection() {
       if (listen_ == Listen::kPad) listen_ = Listen::kNone;
     }
   }
-  // Issue #25: this slot's rumble on or off (SDK pad_vibration_pN; every backend, so above the SDL-only note). Saved at
-  // once; turning it off also stops a rumble already running (SDL keeps the motors on until the next call).
+  // Issue #25: this slot's rumble on or off (SDK hid.pad_vibration_pN). Saved at once; turning it off
+  // through IHidTitleControl immediately sends zero motor speeds to stop any active rumble on that slot.
+  rex::netplay::IHidTitleControl* hid = HidControl();
   {
-    const std::string_view cvar = rex::input::kPadVibrationCvars[slot_];
-    bool vibration = rex::cvar::Query<bool>(cvar);
+    const std::string_view cvar = kPadVibrationCvars[slot_];
+    bool vibration = hid ? hid->GetSlotVibration(static_cast<uint32_t>(slot_)) : rex::cvar::Query<bool>(cvar);
     const std::string label = fmt::format("Vibration (Player {})", slot_ + 1);
     if (ImGui::Checkbox(label.c_str(), &vibration)) {
+      if (hid) (void)hid->SetSlotVibration(static_cast<uint32_t>(slot_), vibration);
       SetAndSave(cvar, vibration ? "true" : "false", false);
-      rex::input::InputSystem* input = host_.input ? host_.input() : nullptr;
-      if (!vibration && input) {
-        rex::input::X_INPUT_VIBRATION stop;
-        stop.left_motor_speed = uint16_t(0);
-        stop.right_motor_speed = uint16_t(0);
-        input->SetState(static_cast<uint32_t>(slot_), &stop);
-      }
     }
-  }
-  if (rex::cvar::Query<std::string>("input_backend") != "sdl") {
-    ImGui::TextWrapped("Controller remapping needs the SDL input backend (input_backend = sdl).");
-    return;
   }
 
-  rex::input::InputSystem* input = host_.input ? host_.input() : nullptr;
-  rex::input::X_INPUT_STATE raw{};
-  const X_RESULT result = input ? input->GetRawState(slot_, &raw) : X_ERROR_DEVICE_NOT_CONNECTED;
-  if (result != X_ERROR_BUSY) {  // busy: keep last frame's answer
-    pad_connected_ = result == X_ERROR_SUCCESS;
+  const rex::netplay::RawPadReading reading =
+      hid ? hid->GetRawPadState(static_cast<uint32_t>(slot_)) : rex::netplay::RawPadReading{};
+  if (reading.status != rex::netplay::RawPadStatus::kBusy) {  // busy: keep last frame's answer
+    pad_connected_ = reading.status == rex::netplay::RawPadStatus::kOk;
     if (pad_connected_ && listen_ == Listen::kPad) {
-      PollPadListen(raw.gamepad);
+      PollPadListen(reading.state);
     }
   }
-  const bool connected = pad_connected_ && result == X_ERROR_SUCCESS;
+  const bool connected = pad_connected_ && reading.status == rex::netplay::RawPadStatus::kOk;
   if (!pad_connected_) {
     ImGui::TextDisabled("%s", kNoControllerNote);
   }
 
-  const PadRemap remap = CurrentRemap(slot_);
+  const PadRemap remap = CurrentRemap(slot_, hid);
   if (ImGui::BeginTable("pad", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
     ImGui::TableSetupColumn("Control", ImGuiTableColumnFlags_WidthFixed, display::MenuPx(kTableFirstColumnWidth, ImGui::GetFontSize()));
     ImGui::TableSetupColumn("Driven by");
-    for (size_t row = 0; row < rex::input::kPadControlCount; ++row) {
+    for (size_t row = 0; row < rex::hid::kPadControlCount; ++row) {
       ImGui::TableNextRow();
       ImGui::TableNextColumn();
       ImGui::TextUnformatted(kPadLabels[row]);
@@ -1192,7 +1258,7 @@ void MenuDialog::DrawPadSection() {
       const char* text = listening ? kPadListenText
                                    : kPadLabels[static_cast<size_t>(remap.source[row])];
       if (ImGui::Button(text, ImVec2(-FLT_MIN, 0.0f)) && !listening) {
-        StartPadListen(row, connected ? &raw.gamepad : nullptr);
+        StartPadListen(row, connected ? &reading.state : nullptr);
       }
       ImGui::PopID();
     }
@@ -1201,6 +1267,7 @@ void MenuDialog::DrawPadSection() {
   std::string reset = fmt::format("Reset Player {}", slot_ + 1);
   if (ImGui::Button(reset.c_str())) {
     listen_ = Listen::kNone;
+    if (hid) (void)hid->SetPadRemap(static_cast<uint32_t>(slot_), PadRemap{});
     SetAndSave(kPadRemapCvars[slot_], "", true);
   }
 }
@@ -1211,12 +1278,15 @@ void MenuDialog::DrawKeyboardSection() {
   if (ImGui::Checkbox(kKeyboardLabel, &mnk_mode)) {
     SetAndSave("mnk_mode", mnk_mode ? "true" : "false", false);
   }
-  const int32_t user = rex::cvar::Query<int32_t>("mnk_user_index");
+  rex::netplay::IHidTitleControl* hid = HidControl();
+  const int32_t user =
+      hid ? static_cast<int32_t>(hid->GetKeyboardUserIndex()) : rex::cvar::Query<int32_t>("mnk_user_index");
   ImGui::TextUnformatted("Keyboard is");
   for (int32_t slot = 0; slot < 4; ++slot) {
     ImGui::SameLine();
     std::string label = fmt::format("P{}##kbd", slot + 1);
     if (ImGui::RadioButton(label.c_str(), user == slot) && user != slot) {
+      if (hid) (void)hid->SetKeyboardUserIndex(static_cast<uint32_t>(slot));
       SetAndSave("mnk_user_index", std::to_string(slot), false);
     }
   }
@@ -1231,7 +1301,7 @@ void MenuDialog::DrawKeyboardSection() {
       ImGui::TableNextColumn();
       ImGui::PushID(static_cast<int>(100 + row));
       const bool listening = listen_ == Listen::kKey && listen_row_ == row;
-      std::string key = rex::cvar::Query<std::string>(kKeyRows[row].cvar);
+      std::string key = QueryKeybind(kKeyRows[row].cvar);
       std::string text = listening ? kKeyListenText
                                    : (key.empty() ? "(none)" : key);
       // P1.C4: the pad's navigation skips the key buttons (a key is pressed on the keyboard); the mouse still clicks
@@ -1767,14 +1837,17 @@ bool MenuDialog::SetPresentationSetting(std::string_view name, std::string_view 
   return false;
 }
 
-// The display rows of the Game tab. None is locked in a session (presentation only). Every Window call goes through
-// host_.defer (the UI thread, after the frame), never from this draw.
+// The display rows of the Game tab. None is locked in a session (presentation only). Every window/settings change
+// goes through host_.set_screen_mode or host_.defer (UI thread, after the frame).
 void MenuDialog::DrawDisplayRows() {
-  rex::ui::Window* window = host_.window;
+  rex::ui::IUISystem* ui_sys = ui();
   enum Mode { kWindowed, kBorderless, kExclusive };
-  // The live state: IsFullscreenExclusiveActive is true only while DXGI exclusive is on, so a lost one shows as Borderless.
-  const bool fullscreen = window->IsFullscreen();
-  const Mode mode = !fullscreen ? kWindowed : window->IsFullscreenExclusiveActive() ? kExclusive : kBorderless;
+  const bool fullscreen =
+      ui_sys ? ui_sys->GetSettings().fullscreen.Get() : rex::cvar::Query<bool>("fullscreen");
+  const bool exclusive_wish =
+      ui_sys ? ui_sys->GetSettings().fullscreen_exclusive.Get() : rex::cvar::Query<bool>("fullscreen_exclusive");
+  const bool exclusive_active = fullscreen && exclusive_wish;
+  const Mode mode = !fullscreen ? kWindowed : exclusive_active ? kExclusive : kBorderless;
 
   ImGui::PushID("display_mode");
   // Hotkeys Task 4: a pick only on a frame where a radio was clicked (HK21: never the live mode as a pick, so drawing the
@@ -1787,8 +1860,7 @@ void MenuDialog::DrawDisplayRows() {
   if (ImGui::RadioButton(kDisplayModes[2], mode == kExclusive)) pick = display::ScreenMode::kExclusive;  // Windows only
 #endif
   const bool change =
-      pick && display::StepScreenMode(pick, fullscreen, window->IsFullscreenExclusive(),
-                                      window->IsFullscreenExclusiveActive(),
+      pick && display::StepScreenMode(pick, fullscreen, exclusive_wish, exclusive_active,
                                       rex::cvar::Query<std::string>("doa4_fullscreen_last"),
                                       kExclusiveFullscreenSupported)
                   .change;
@@ -1803,24 +1875,11 @@ void MenuDialog::DrawDisplayRows() {
       status_.clear();
     }
   } else if (change) {
-    // Without the host's function (kept for safety): the radios' own change, as before Task 4 (no doa4_fullscreen_last).
+    // Without the host's function (kept for safety): apply through UISettings / presentation settings.
     const bool fs = *pick != display::ScreenMode::kWindowed;
     const bool exclusive = *pick == display::ScreenMode::kExclusive;
-    if (exclusive) {
-      // Fullscreen first, then the wish: the window is in fullscreen when the exclusive entry is posted.
-      host_.defer([window] {
-        window->SetFullscreen(true);
-        window->SetFullscreenExclusive(true);
-      });
-    } else {
-      // The wish first, so leaving exclusive (SetFullscreen(false) leaves it itself) or entering fullscreen is as asked.
-      host_.defer([window, fs] {
-        window->SetFullscreenExclusive(false);
-        window->SetFullscreen(fs);
-      });
-    }
-    SetPresentationSetting("fullscreen", fs ? "true" : "false", false);
     SetPresentationSetting("fullscreen_exclusive", exclusive ? "true" : "false", false);
+    SetPresentationSetting("fullscreen", fs ? "true" : "false", false);
   }
   ImGui::TextDisabled("%s", kDisplayModeNote);
   ImGui::PopID();
@@ -1843,15 +1902,30 @@ void MenuDialog::DrawDisplayRows() {
   } else {
     display::OutputSizeList list;
     if (mode == kWindowed) {
-      // The window's live client size is the current size (a drag or a maximize shows truthfully); the saved one only
-      // before the window has a size.
-      uint32_t w = window->GetActualPhysicalWidth(), h = window->GetActualPhysicalHeight();
+      // The window's live client size is the current size; the saved one only before the window has a size.
+      uint32_t w = 0, h = 0;
+#if defined(_WIN32)
+      if (ui_sys) {
+        if (auto nw = ui_sys->GetNativeWindow();
+            nw && nw->type == rex::NativeWindow::Type::kWin32 && nw->window) {
+          RECT rc{};
+          if (GetClientRect(static_cast<HWND>(nw->window), &rc)) {
+            w = static_cast<uint32_t>(std::max<LONG>(0, rc.right - rc.left));
+            h = static_cast<uint32_t>(std::max<LONG>(0, rc.bottom - rc.top));
+          }
+        }
+      }
+#endif
+      if ((!w || !h) && ui_sys) {
+        w = static_cast<uint32_t>(std::max<int32_t>(0, ui_sys->GetSettings().window_width.Get()));
+        h = static_cast<uint32_t>(std::max<int32_t>(0, ui_sys->GetSettings().window_height.Get()));
+      }
       if (!w || !h) {
         unsigned sw = 0, sh = 0;
         const std::string saved = rex::cvar::Query<std::string>("window_client_size");
         if (std::sscanf(saved.c_str(), "%ux%u", &sw, &sh) == 2) w = sw, h = sh;
       }
-      list = display::WindowedSizeList(window->ListWindowedClientSizes(), w, h);
+      list = display::WindowedSizeList(ListWindowedSizes(ui_sys), w, h);
     } else {
       list = display::ExclusiveSizeList(ExclusiveModes().modes,
                                         rex::cvar::Query<std::string>("fullscreen_exclusive_mode"));
@@ -1865,12 +1939,21 @@ void MenuDialog::DrawDisplayRows() {
           if (mode == kWindowed) {
             SetPresentationSetting("window_client_size", e.value, true);
             const uint32_t w = e.width, h = e.height;
-            host_.defer([window, w, h] { window->SetWindowedClientSize(w, h); });
+            host_.defer([ui_sys, w, h] {
+              if (ui_sys) {
+                (void)ui_sys->GetSettings().window_width.Set(static_cast<int32_t>(w));
+                (void)ui_sys->GetSettings().window_height.Set(static_cast<int32_t>(h));
+              }
+            });
           } else {
-            // While exclusive the mode changes in place through the reapply call: SetFullscreenExclusive(false) then (true)
-            // would coalesce into nothing.
             SetPresentationSetting("fullscreen_exclusive_mode", e.value, true);
-            host_.defer([window] { window->ReapplyFullscreenExclusiveMode(); });
+            const uint32_t w = e.width, h = e.height;
+            host_.defer([ui_sys, w, h] {
+              if (ui_sys) {
+                (void)ui_sys->GetSettings().window_width.Set(static_cast<int32_t>(w));
+                (void)ui_sys->GetSettings().window_height.Set(static_cast<int32_t>(h));
+              }
+            });
           }
         }
         ImGui::PopID();
@@ -1882,41 +1965,66 @@ void MenuDialog::DrawDisplayRows() {
   ImGui::PopID();
 }
 
-// The monitor's exclusive modes (Task 10 review I1). The listing builds a DXGI factory, so it runs from host_.defer, never
-// inside the draw, and at most once per opening while exclusive is off (display::ExclusiveModesStep). The SDK merges the
-// output's live mode in as the desktop entry: made while exclusive is off that is the desktop mode; made while it is on
-// (only when the game started in exclusive and no list exists yet) it is the mode exclusive set, so it is dropped.
-// DXGI exclusive fullscreen is the only source of the list: Windows only.
+// The monitor's exclusive modes (Task 10 review I1). Enumerated via Win32 EnumDisplaySettingsW from host_.defer
+// (never inside the draw), at most once per opening while exclusive is off.
 void MenuDialog::EnsureExclusiveModes() {
 #if defined(_WIN32)
   const bool first_frame = exclusive_modes_first_frame_;
   exclusive_modes_first_frame_ = false;
-  if (!host_.window) return;
+  if (!ui()) return;
+  const bool exclusive_active =
+      ui()->GetSettings().fullscreen.Get() && ui()->GetSettings().fullscreen_exclusive.Get();
   const display::ExclusiveModesCache& cache = ExclusiveModes();
   if (display::ExclusiveModesStep(first_frame, exclusive_modes_attempted_, cache.built, cache.from_active,
-                                  host_.window->IsFullscreenExclusiveActive()) != display::ModesStep::kBuild) {
+                                  exclusive_active) != display::ModesStep::kBuild) {
     return;
   }
   exclusive_modes_attempted_ = true;
   GuardedDefer()([this] {
-    std::vector<rex::ui::display_mode::DisplayMode> modes;
-    rex::ui::display_mode::DisplayMode desktop;
-    if (!rex::ui::d3d12::D3D12Presenter::ListExclusiveFullscreenModes(host_.window->GetNativeWindowHandle(), modes,
-                                                                     desktop)) {
-      // No output for the window now: the cache stays as it was. Not tried again in this opening (attempted), only at
-      // the next one.
-      return;
+    const wchar_t* device_name = nullptr;
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (ui()) {
+      if (auto nw = ui()->GetNativeWindow();
+          nw && nw->type == rex::NativeWindow::Type::kWin32 && nw->window) {
+        HMONITOR mon = MonitorFromWindow(static_cast<HWND>(nw->window), MONITOR_DEFAULTTONEAREST);
+        if (mon && GetMonitorInfoW(mon, &mi)) {
+          device_name = mi.szDevice;
+        }
+      }
     }
-    const bool active_now = host_.window->IsFullscreenExclusiveActive();
-    display::ExclusiveModesCache& cache = ExclusiveModes();
-    if (active_now && cache.built) return;  // exclusive came on before this ran: keep the list made with it off
-    cache.modes.clear();
-    for (const auto& m : modes) {
-      cache.modes.push_back({m.width, m.height, rex::ui::display_mode::RefreshHz(m), rex::ui::display_mode::ModeText(m)});
+    DEVMODEW cur{};
+    cur.dmSize = sizeof(cur);
+    std::string desktop_text;
+    if (EnumDisplaySettingsW(device_name, ENUM_CURRENT_SETTINGS, &cur)) {
+      desktop_text = fmt::format("{}x{}@{}", cur.dmPelsWidth, cur.dmPelsHeight, cur.dmDisplayFrequency);
     }
-    if (active_now) display::DropModeText(cache.modes, rex::ui::display_mode::ModeText(desktop));
-    cache.built = true;
-    cache.from_active = active_now;
+    std::vector<display::ExclusiveMode> modes;
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    for (DWORD i = 0; EnumDisplaySettingsW(device_name, i, &dm); ++i) {
+      if (dm.dmBitsPerPel < 32 || dm.dmPelsWidth < 640 || dm.dmPelsHeight < 480) continue;
+      const std::string text = fmt::format("{}x{}@{}", dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency);
+      const bool dup = std::any_of(modes.begin(), modes.end(),
+                                   [&](const display::ExclusiveMode& m) { return m.text == text; });
+      if (!dup) {
+        modes.push_back({dm.dmPelsWidth, dm.dmPelsHeight, static_cast<double>(dm.dmDisplayFrequency), text});
+      }
+    }
+    if (modes.empty()) return;
+    std::sort(modes.begin(), modes.end(), [](const display::ExclusiveMode& a, const display::ExclusiveMode& b) {
+      if (a.width != b.width) return a.width > b.width;
+      if (a.height != b.height) return a.height > b.height;
+      return a.hz > b.hz;
+    });
+    const bool active_now =
+        ui() && ui()->GetSettings().fullscreen.Get() && ui()->GetSettings().fullscreen_exclusive.Get();
+    display::ExclusiveModesCache& c = ExclusiveModes();
+    if (active_now && c.built) return;  // exclusive came on before this ran: keep the list made with it off
+    c.modes = std::move(modes);
+    if (active_now && !desktop_text.empty()) display::DropModeText(c.modes, desktop_text);
+    c.built = true;
+    c.from_active = active_now;
   });
 #endif
 }
@@ -2094,14 +2202,14 @@ bool MenuDialog::SetTweak(size_t index, bool on) {
   return true;
 }
 
-void MenuDialog::StartPadListen(size_t row, const rex::input::X_INPUT_GAMEPAD* pad) {
+void MenuDialog::StartPadListen(size_t row, const rex::hid::PadState* pad) {
   listen_ = Listen::kPad;
   listen_row_ = row;
   // Inputs already held count only after they are released.
   pad_held_ = pad ? PressedControls(*pad) : 0;
 }
 
-void MenuDialog::PollPadListen(const rex::input::X_INPUT_GAMEPAD& pad) {
+void MenuDialog::PollPadListen(const rex::hid::PadState& pad) {
   const uint32_t pressed = PressedControls(pad);
   const uint32_t fresh = pressed & ~pad_held_;
   pad_held_ &= pressed;
@@ -2113,10 +2221,12 @@ void MenuDialog::PollPadListen(const rex::input::X_INPUT_GAMEPAD& pad) {
 }
 
 void MenuDialog::AssignPad(size_t target, size_t source) {
-  PadRemap remap = CurrentRemap(slot_);
-  rex::input::AssignPadControl(&remap, static_cast<PadControl>(target),
-                               static_cast<PadControl>(source));
-  SetAndSave(kPadRemapCvars[slot_], rex::input::FormatPadRemap(remap), true);
+  rex::netplay::IHidTitleControl* hid = HidControl();
+  PadRemap remap = CurrentRemap(slot_, hid);
+  rex::hid::AssignPadControl(&remap, static_cast<PadControl>(target),
+                             static_cast<PadControl>(source));
+  if (hid) (void)hid->SetPadRemap(static_cast<uint32_t>(slot_), remap);
+  SetAndSave(kPadRemapCvars[slot_], rex::hid::FormatPadRemap(remap), true);
 }
 
 void MenuDialog::ApplyOutcome(const hotkeys::Outcome& outcome) {
@@ -2148,46 +2258,50 @@ void MenuDialog::ApplyOutcome(const hotkeys::Outcome& outcome) {
   if (!note.empty()) status_ = note;
 }
 
-void MenuDialog::OnKeyDown(rex::ui::KeyEvent& e) {
-  if (listen_ == Listen::kNone) return;
-  if (e.virtual_key() == rex::ui::VirtualKey::kEscape) {
-    listen_ = Listen::kNone;  // cancels the row; the menu stays open
-    e.set_handled(true);
-    return;
-  }
-  if (listen_ != Listen::kKey && listen_ != Listen::kHotkey) return;
-  std::string name = rex::ui::VirtualKeyToString(e.virtual_key());
-  e.set_handled(true);
-  if (name.empty()) return;  // a key the SDK cannot name: keep listening
-  const hotkeys::Table table = listen_ == Listen::kKey ? hotkeys::Table::kKeyboard : hotkeys::Table::kHotkeys;
-  listen_ = Listen::kNone;
-  ApplyOutcome(hotkeys::Assign(CurrentTables(), {table, listen_row_}, name));
-}
+void MenuDialog::OnUIEvent(const rex::ui::UIEvent& /*event*/) {}
 
-void MenuDialog::OnMouseDown(rex::ui::MouseEvent& e) {
-  if (listen_ == Listen::kPad || listen_ == Listen::kHotkey) {
-    // A click elsewhere cancels; the click itself goes on to ImGui. A Hotkeys row never takes a mouse button (goal 6).
+void MenuDialog::OnInputEvent(rex::InputEvent& e) {
+  if (listen_ == Listen::kNone) return;
+  if (e.type == rex::InputEvent::Type::kKeyDown) {
+    if (e.key == rex::VirtualKey::kEscape) {
+      listen_ = Listen::kNone;  // cancels the row; the menu stays open
+      e.handled = true;
+      return;
+    }
+    if (listen_ != Listen::kKey && listen_ != Listen::kHotkey) return;
+    std::string name = rex::VirtualKeyToString(e.key);
+    e.handled = true;
+    if (name.empty()) return;  // a key the SDK cannot name: keep listening
+    const hotkeys::Table table = listen_ == Listen::kKey ? hotkeys::Table::kKeyboard : hotkeys::Table::kHotkeys;
     listen_ = Listen::kNone;
+    ApplyOutcome(hotkeys::Assign(CurrentTables(), {table, listen_row_}, name));
     return;
   }
-  if (listen_ != Listen::kKey) return;
-  const char* name = nullptr;
-  switch (e.button()) {
-    case rex::ui::MouseEvent::Button::kLeft:
-      name = "LMB";
-      break;
-    case rex::ui::MouseEvent::Button::kRight:
-      name = "RMB";
-      break;
-    case rex::ui::MouseEvent::Button::kMiddle:
-      name = "MMB";
-      break;
-    default:
+  if (e.type == rex::InputEvent::Type::kButtonDown) {
+    if (listen_ == Listen::kPad || listen_ == Listen::kHotkey) {
+      // A click elsewhere cancels; the click itself goes on to ImGui. A Hotkeys row never takes a mouse button (goal 6).
+      listen_ = Listen::kNone;
       return;
+    }
+    if (listen_ != Listen::kKey) return;
+    const char* name = nullptr;
+    switch (e.button) {
+      case rex::MouseButton::kLeft:
+        name = "LMB";
+        break;
+      case rex::MouseButton::kRight:
+        name = "RMB";
+        break;
+      case rex::MouseButton::kMiddle:
+        name = "MMB";
+        break;
+      default:
+        return;
+    }
+    e.handled = true;
+    listen_ = Listen::kNone;
+    ApplyOutcome(hotkeys::Assign(CurrentTables(), {hotkeys::Table::kKeyboard, listen_row_}, name));
   }
-  e.set_handled(true);
-  listen_ = Listen::kNone;
-  ApplyOutcome(hotkeys::Assign(CurrentTables(), {hotkeys::Table::kKeyboard, listen_row_}, name));
 }
 
 void MenuDialog::Restart(online_view::Control control) {
@@ -2244,8 +2358,11 @@ void MenuDialog::Restart(online_view::Control control) {
   CloseHandle(process.hThread);
   CloseHandle(process.hProcess);
 #endif
-  rex::ui::Window* window = host_.window;
-  host_.defer([window] { window->RequestClose(); });
+  if (host_.request_close) {
+    host_.defer(host_.request_close);
+  } else {
+    host_.defer([] { rex::app::RequestShutdown(0); });
+  }
 }
 
 bool MenuDialog::SaveThenSet(std::string_view name, std::string_view value, bool quote) {
@@ -2294,7 +2411,14 @@ void MenuDialog::SaveBustSetting(suits::bust::AgeSetting s) {
 }
 
 void MenuDialog::SetAndSave(std::string_view name, std::string_view value, bool quote) {
-  if (!rex::cvar::SetFlagByName(name, value)) {
+  bool set_ok = rex::cvar::SetFlagByName(name, value);
+  if (name.starts_with("keybind_")) {
+    const std::string scoped = std::string("hid.") + std::string(name);
+    if (auto found = rex::GetSettingsRegistry().Find(scoped); found && *found) {
+      if (rex::GetSettingsRegistry().SetText(scoped, value)) set_ok = true;
+    }
+  }
+  if (!set_ok) {
     status_ = fmt::format("Could not set {} to {}.", name, value);
     return;
   }

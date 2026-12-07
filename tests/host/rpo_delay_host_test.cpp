@@ -637,6 +637,16 @@ static void Lines() {
   CHECK(dl::AlertLine(dl::Mark(2)) == "[doa4][F1] ALERT: match delay 1177616386 is outside 1-10");
 }
 
+static void ReadyResendClamp() {
+  CHECK(dl::kReadyResendAt == 0x830C55B4u);
+  CHECK(dl::kReadyResendCap == 12u);
+  CHECK(dl::ClampReadyResend(60) == 12u);  // guest sets 0x3C (1000 ms) -> 200 ms
+  CHECK(dl::ClampReadyResend(13) == 12u);
+  CHECK(dl::ClampReadyResend(12) == 12u);
+  CHECK(dl::ClampReadyResend(5) == 5u);
+  CHECK(dl::ClampReadyResend(0) == 0u);
+}
+
 int main() {
   LastMatchStore();  // first: before any note
   MarkRoundTrip();
@@ -657,6 +667,7 @@ int main() {
   Alert();
   RestoreAfterKeepsNewerValue();
   Texts();
+  ReadyResendClamp();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

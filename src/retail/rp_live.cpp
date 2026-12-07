@@ -39,23 +39,57 @@
 #include <thread>
 #include <vector>
 
-#include <fmt/format.h>
-
-#include <rex/hook.h>
-#include <rex/logging.h>
+#include <rex/kernel/heap.h>
+#include <rex/kernel/object/event_object.h>
+#include <rex/kernel/object/notification_broadcaster.h>
+#include <rex/kernel/object/object_table.h>
+#include <rex/kernel/object/xam_object.h>
+#include <rex/kernel/thread_registry.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/kernel/types/io.h>
+#include <rex/kernel/types/status.h>
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/xam/live_hooks.h>
-#include <rex/system/xenumerator.h>
-#include <rex/system/xevent.h>
-#include <rex/system/xio.h>
-#include <rex/system/xmemory.h>
-#include <rex/system/xthread.h>  // M1 B3: XThread::GetCurrentThreadHandle (the enumerate's pending mark)
+#include <rex/ppc/hook.h>
+#include <rex/utility.h>
+#include <rex/xam/live_hooks.h>
 
-#include "generated/default/dead_or_alive_4_init.h"
+#include "generated/default/dead_or_alive_4_funcs.h"
 
 #include "../doa4_intro_skip.h"
+#include "../doa4_sdk.h"
+
+// Mirrors sdk/src/xam/enumerator_object.h (not yet installed in include/rex/xam/; all symbols are
+// REX_XAM_API exported by rexxam).
+namespace rex::xam {
+using EnumeratorWriter =
+    rex::MoveOnlyFunction<u32(u32 buffer_ptr, u8* buffer_data, u32* written_count)>;
+
+struct EnumeratorObject final : kernel::IXAMObject {
+  static constexpr u32 kTag = 0x454E554D;
+  REX_XAM_API EnumeratorObject(size_t items_per_enumerate_in, size_t item_size_in,
+                               EnumeratorWriter write_items_in);
+  [[nodiscard]] u32 GetTag() const override { return kTag; }
+
+  size_t items_per_enumerate;
+  size_t item_size;
+  EnumeratorWriter write_items;
+  bool results_in_buffer = false;
+};
+
+struct EnumeratorInit {
+  u32 user_index;
+  u32 app_id;
+  u32 open_message;
+  u32 close_message;
+  u32 flags;
+};
+
+REX_XAM_API kernel::X_STATUS CreateEnumerator(kernel::X_HANDLE* out_handle,
+                                              const EnumeratorInit& init,
+                                              EnumeratorObject&& enumerator, u32 extra_size = 0,
+                                              void** extra_buffer = nullptr);
+}  // namespace rex::xam
 
 // M1 B3 (R328): np_session.h:115's declaration alone (that header pulls in the netplay session's headers, which this
 // file needs nothing else of); the definition is np_session.cpp's, in the same game build.
@@ -79,7 +113,12 @@ const char* TestSwitch(const char* name);
 namespace doa4::rp::live {
 namespace {
 
-namespace xam = rex::kernel::xam;
+namespace xam = rex::xam;
+
+// M1 B3 fix 1 (R332), Task 3b (R335/R336): an entry's enumerator reference (State::board_refs) and the fixed holder
+// (kMaxHolds, no allocation) of the references one lock section takes out of State.
+using EnumeratorRef = rex::kernel::Pinned<rex::xam::EnumeratorObject>;
+using BoardOutRefs = rpo::board_hold::OutRefs<EnumeratorRef>;
 
 constexpr uint32_t kUiWord = 0x830C1CAC;
 constexpr uint32_t kBusyWord = 0x830CA810;
@@ -224,7 +263,7 @@ struct State {
   // one item) alive until it is replaced, evicted or claimed and completed; the cost, at most kMaxHolds small objects
   // for the process, is accepted. Reserved once to kMaxHolds + 1 (StatsEnum, before its first add); at every section end it holds at
   // most kMaxHolds (one per entry).
-  std::vector<rpo::board_hold::KeptRef<rex::system::object_ref<rex::system::XEnumerator>>> board_refs;
+  std::vector<rpo::board_hold::KeptRef<EnumeratorRef>> board_refs;
 };
 constexpr size_t kMaxFailedMarks = 16;  // M1 B3: a few game objects' overlapped values
 static_assert(kMaxFailedMarks == board_fail::FailMarks::kMax);  // M1 U16b-1 (R358): the list's own bound
@@ -304,10 +343,9 @@ uint32_t ThreadNumber() {
 
 // `size` bytes at `address` are guest memory with at least `access`.
 bool Mapped(uint32_t address, uint32_t size, rex::memory::PageAccess access) {
-  auto* ks = rex::system::kernel_state();
-  rex::memory::Memory* memory = ks ? ks->memory() : nullptr;
+  rex::kernel::GuestAddressSpace* memory = doa4::sdk::GuestSpace();
   if (!memory || size == 0 || uint64_t(address) + size - 1 > 0xFFFFFFFFull) return false;
-  rex::memory::BaseHeap* heap = memory->LookupHeap(address);
+  rex::kernel::BaseHeap* heap = memory->LookupHeap(address);
   if (!heap || heap != memory->LookupHeap(address + size - 1)) return false;
   const rex::memory::PageAccess got = heap->QueryRangeAccess(address, address + size - 1);
   if (access == rex::memory::PageAccess::kReadWrite) return got == rex::memory::PageAccess::kReadWrite;
@@ -316,7 +354,16 @@ bool Mapped(uint32_t address, uint32_t size, rex::memory::PageAccess access) {
 bool Readable(uint32_t address, uint32_t size) { return Mapped(address, size, rex::memory::PageAccess::kReadOnly); }
 
 uint8_t* Host(uint32_t address) {
-  return rex::system::kernel_state()->memory()->TranslateVirtual<uint8_t*>(address);
+  return doa4::sdk::GuestSpace()->TranslateVirtual<uint8_t*>(address);
+}
+
+bool CompleteOverlapped(uint32_t overlapped, uint32_t result, uint32_t extended, uint32_t length) {
+  auto* disp = REX_INTERFACE(rex::kernel::IOverlappedDispatcher);
+  if (!disp || !Mapped(overlapped, kOverlappedSize, rex::memory::PageAccess::kReadWrite)) {
+    return false;
+  }
+  disp->Complete(overlapped, {.result = result, .extended_error = extended, .length = length});
+  return true;
 }
 std::optional<uint32_t> Read32(uint32_t address) {
   if (!Readable(address, 4)) return std::nullopt;
@@ -405,9 +452,9 @@ const char* Source(const Notification& n) {
 }
 
 void Broadcast(const std::vector<Notification>& notes, const std::string& why) {
-  auto* ks = rex::system::kernel_state();
+  auto* rt = doa4::sdk::Runtime();
   for (const Notification& n : notes) {
-    if (ks) ks->BroadcastNotification(n.id, n.value);
+    if (rt && rt->IsLoaded()) rt->GetNotificationBroadcaster().BroadcastNotification(n.id, n.value);
     rp::LogLine(fmt::format("stand-in {}: notify {:#x} {:#x}{}", Source(n), n.id, n.value, why));
   }
 }
@@ -548,7 +595,8 @@ std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
   // The look-around fix round (B5): the system heap block not yet handed to the game is freed when anything throws (as
   // StatsEnum frees a block it did not keep). Once its address is written to *ppxnqos it is the game's (XNetQosRelease
   // frees it): a throw after that (the event or the line) does not free it, so *ppxnqos never points at a freed block.
-  auto* ks = rex::system::kernel_state();
+  auto* rt = doa4::sdk::Runtime();
+  auto* space = doa4::sdk::GuestSpace();
   uint32_t block = 0;
   try {
     std::vector<std::optional<std::vector<uint8_t>>> data(r->consoles);
@@ -585,7 +633,7 @@ std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
       sizes += (i ? "," : "") + one;
     }
     const uint32_t size = net::QosBlockSize(data);
-    block = ks ? ks->memory()->SystemHeapAlloc(size) : 0;
+    block = space ? space->SystemHeapAlloc(size) : 0;
     if (block == 0) {
       rp::LogLine(fmt::format("stand-in qos_lookup: consoles={} ids=[{}] size={:#x} -> {:#x} (no system heap block)",
                               r->consoles, ids, size, session::kFail));
@@ -594,7 +642,7 @@ std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
     const std::vector<uint8_t> bytes = online ? net::BuildQos(block, r->probes, std::span<const uint32_t>(pings), data)
                                               : net::BuildQos(block, r->probes, s.ping, data);
     if (bytes.size() != size) {  // R113 (wiring, Task 15): a refused block is the internal-error answer
-      ks->memory()->SystemHeapFree(block);  // B5: not handed to the game
+      space->SystemHeapFree(block);  // B5: not handed to the game
       block = 0;
       rp::LogLine(fmt::format("stand-in qos_lookup: consoles={} -> {:#x} (internal error)", r->consoles, session::kFail));
       return session::kFail;
@@ -605,9 +653,10 @@ std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
     block = 0;  // B5: the game's from here (XNetQosRelease)
     std::string event = "none";
     if (r->event != 0) {
-      auto ev = ks->object_table()->LookupObject<rex::system::XEvent>(r->event);
+      auto ev = (rt && rt->IsLoaded()) ? rt->GetObjectTable().Get<rex::kernel::IGuestEvent>(r->event)
+                                       : rex::kernel::Pinned<rex::kernel::IGuestEvent>{};
       event = ev ? "set" : "not found";
-      if (ev) ev->Set(0, false);
+      if (ev) ev->Set();
     }
     rp::LogLine(fmt::format("stand-in qos_lookup: consoles={} ids=[{}] data=[{}] probes={} ping={} event={} block=@{} "
                             "size={:#x} -> 0x0",
@@ -616,7 +665,7 @@ std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
                             event, Hex8(handed), size));
     return 0u;
   } catch (...) {  // an allocation failure never leaves through the hook (R52 m2)
-    if (block != 0) ks->memory()->SystemHeapFree(block);  // B5: not handed to the game: nothing points into it
+    if (block != 0 && space) space->SystemHeapFree(block);  // B5: not handed to the game: nothing points into it
     rp::LogLine(fmt::format("stand-in qos_lookup: consoles={} -> {:#x} (internal error)", r->consoles, session::kFail));
     return session::kFail;
   }
@@ -683,11 +732,6 @@ bool HoldsBlock(const State& s, uint32_t block) {
   return false;
 }
 
-// M1 B3 fix 1 (R332), Task 3b (R335/R336): an entry's enumerator reference (State::board_refs) and the fixed holder
-// (kMaxHolds, no allocation) of the references one lock section takes out of State.
-using EnumeratorRef = rex::system::object_ref<rex::system::XEnumerator>;
-using BoardOutRefs = rpo::board_hold::OutRefs<EnumeratorRef>;
-
 // Task 3b (R336e): declared right AFTER a section's overlapped_mu lock_guard, its destructor runs ReleaseOrphans at the
 // section's end on every exit (a return, the throw path) while the lock is still held, moving each reference whose
 // entry left the list into `out`; `out` is declared BEFORE the lock_guard, so its releases (a last one runs ~XObject)
@@ -732,7 +776,8 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
   // it go after that lock
   EnumeratorRef hold_ref;
   if (check.code == stats_enum::kSuccess) {
-    auto* ks = rex::system::kernel_state();
+    auto* rt = doa4::sdk::Runtime();
+    auto* space = doa4::sdk::GuestSpace();
     uint32_t block = 0;
     try {
       if (!Readable(r.specs_ptr, r.specs_count * stats::kSpecSize)) {  // specs_count <= 64: no overflow
@@ -743,7 +788,7 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
             std::span<const uint8_t>(Host(r.specs_ptr), r.specs_count * stats::kSpecSize), r.specs_count);
         const uint32_t size = stats_enum::BufferSize(r.rows, *rep.views);
         rep.size = size;
-        block = ks ? ks->memory()->SystemHeapAlloc(size) : 0;
+        block = space ? space->SystemHeapAlloc(size) : 0;
         if (block == 0) {
           rep.code = kNotEnoughMemory;
           rep.why = "no system heap block";
@@ -786,13 +831,30 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
                            std::to_string(skipped) + " props skipped"                             // wiring (t16d)
                      : stats::DescribeStored(hits, none_why, misses);
             std::string cut_text = stats::DescribeCut(reply);
-            auto e = rex::system::make_object<rex::system::XStaticUntypedEnumerator>(ks, 1, size);
-            const rex::X_STATUS init = e->Initialize(stats_enum::kUserNone, stats_enum::kApp,
-                                                     stats_enum::kOpenMessage, stats_enum::kCloseMessage, 0);
-            if (XFAILED(init)) {
+            std::vector<uint8_t> item_bytes = reply.bytes;
+            rex::kernel::X_HANDLE enum_handle = rex::kernel::kXInvalidHandleValue;
+            const rex::kernel::X_STATUS init = rex::xam::CreateEnumerator(
+                &enum_handle,
+                rex::xam::EnumeratorInit{stats_enum::kUserNone, stats_enum::kApp,
+                                         stats_enum::kOpenMessage, stats_enum::kCloseMessage, 0},
+                rex::xam::EnumeratorObject(
+                    1, size,
+                    [item = std::move(item_bytes), delivered = false](
+                        uint32_t /*buffer_ptr*/, uint8_t* buffer_data,
+                        uint32_t* written_count) mutable -> uint32_t {
+                      if (delivered) return rex::kernel::X_ERROR_NO_MORE_FILES;
+                      delivered = true;
+                      std::memcpy(buffer_data, item.data(), item.size());
+                      if (written_count) *written_count = 1;
+                      return rex::kernel::X_ERROR_SUCCESS;
+                    }));
+            if (rex::kernel::XFAILED(init)) {
               rep.code = uint32_t(init);
               rep.why = "the enumerator was not made";
             } else {
+              auto e = (rt && rt->IsLoaded())
+                           ? rt->GetObjectTable().Get<rex::xam::EnumeratorObject>(enum_handle)
+                           : EnumeratorRef{};
               // M1 B3 (R314; rp_live.h "the ranking boards' holds"): this create's hold, built before the block is
               // kept (copying the views can throw: the catch then frees the block and keeps nothing). It WAITS when it
               // is on the allow-list (rpo_board_hold.h InAllowList), has a key (rpo_stats.h AskFor, the call BoardFor
@@ -802,11 +864,11 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
               // SDK's path as today); the wait's former rpo::live::Online() term was dropped as redundant: Online()
               // is Started() == kOnline AND P().online, and P().online is written only by AtPostSetup before the start
               // is stored (rpo_live.cpp:398/:429 before :432), so under the gate it is always true.
-              if (BoardHoldsOn()) {
+              if (BoardHoldsOn() && e) {
                 const rpo::stats::BoardAsk ask = rpo::stats::AskFor(r.type, r.pivot, r.rows, *rep.views);
                 hold.emplace();
-                hold->handle = e->handle();
-                hold->enumerator = e->guest_object();  // the SDK object's guest address (CreateNative)
+                hold->handle = enum_handle;
+                hold->enumerator = e.GetGuestAddress();  // the SDK object's guest address
                 hold->results = block;
                 hold->size = size;
                 hold->own_row = row;
@@ -818,10 +880,9 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
                 // M1 U16b-1 (R358, G1): a vote-totals board (no server tally) fails at the first frame step with its
                 // own mark kind (Decide's row 0); the block stays the own-row block (never 0 rows, rp_enum.h).
                 hold->no_world = rpo::board_hold::HasVoteTotalView(*rep.views);
-                hold_ref = e;  // Task 3b (R336b): object_ref<XEnumerator> from e (xobject.h:269-275, noexcept)
+                hold_ref = std::move(e);
               }
               std::memcpy(Host(block), reply.bytes.data(), reply.bytes.size());  // == size bytes
-              std::memcpy(e->AppendItem(), reply.bytes.data(), reply.bytes.size());
               const uint32_t results = block;
               {  // R168: kept for this handle pointer; the create-before-last's block (m4) is freed below (an
                  // allocation that throws here keeps nothing: the catch frees this block, and nothing is freed)
@@ -829,7 +890,7 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
                 freed = s.enum_blocks.Replace(r.handle_ptr, results);
               }
               block = 0;  // kept: the item's pointers point into it
-              rep.made = stats_enum::Made{results, row, shape, e->handle()};
+              rep.made = stats_enum::Made{results, row, shape, enum_handle};
               stored.swap(stored_text);
               cut.swap(cut_text);
             }
@@ -841,9 +902,9 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
       rep.why = "internal error";
       rep.made.reset();
       hold.reset();  // M1 B3: nothing made, nothing held
-      hold_ref.reset();  // Task 3b (R336b): no hold, no reference (no lock is held here)
+      hold_ref = {};  // Task 3b (R336b): no hold, no reference (no lock is held here)
     }
-    if (block != 0) ks->memory()->SystemHeapFree(block);  // not kept: nothing points into it
+    if (block != 0 && space) space->SystemHeapFree(block);  // not kept: nothing points into it
     // M1 B3 (R314): a create that waits wants its key FIRST, before the hold's first Decide (WantFirst clears an old
     // SentAt: review L22cl concern 1; a kRefusedFull answer fails the hold at its first step); no State lock is held.
     if (hold && !hold->ready) {
@@ -896,7 +957,7 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
     // R168, final review m4: the block of the create before last on this handle pointer (the game has closed that
     // enumerator and freed its copy of those rows at the previous create, by sub_8243EDA8's order; the previous
     // create's block, which the game's copy may still point into until after this create, stays kept: rp_enum.h)
-    if (freed && !freed_kept) ks->memory()->SystemHeapFree(*freed);
+    if (freed && !freed_kept && space) space->SystemHeapFree(*freed);
   }
   // every guest write of the call, from rp_enum Writes (the check's zeros; for a made enumerator the size and the
   // handle); each pointer was checked writable by CheckRequest's inputs, and nothing has unmapped it since (same thread)
@@ -928,8 +989,8 @@ constexpr uint32_t kGuestFlatEnd = 0xE0000000;  // from here a heap adds a host 
 std::optional<uint32_t> NetHook(std::string_view name, std::span<const uint32_t> args) {
   State& s = St();
   if (g_online.load(std::memory_order_relaxed)) {  // wiring, compiled by t14a, run first by Task 18
-    auto* ks = rex::system::kernel_state();
-    const rpo::net::GuestMemory mem{ks ? ks->memory()->virtual_membase() : nullptr, kGuestFlatEnd};
+    auto* space = doa4::sdk::GuestSpace();
+    const rpo::net::GuestMemory mem{space ? space->GetVirtualMembase() : nullptr, kGuestFlatEnd};
     const std::optional<uint32_t> a = rpo::net::Answer(name, args, mem, rpo::live::GamePort(), t_net);
     if (a || rpo::net::Owns(name)) return a;
   }
@@ -1268,8 +1329,9 @@ uint32_t StoragePath(uint32_t buffer) {
               // Task 14 (R84): under online the start's xuid (rpo_live.h OwnXuid); wiring, compiled by t14a
               ? std::optional<uint64_t>(rpo::live::OwnXuid(g_online.load(std::memory_order_relaxed), s.index))
               : std::nullopt;
-      auto* ks = rex::system::kernel_state();
-      reply = storage::BuildServerPath(r, on_live, user_xuid, file, *length_in, ks ? ks->title_id() : 0);
+      auto* rt = doa4::sdk::Runtime();
+      reply = storage::BuildServerPath(r, on_live, user_xuid, file, *length_in,
+                                       (rt && rt->IsLoaded()) ? rt->GetTitleID() : 0);
       if (reply.code == storage::kSuccess) {
         const bool path_ok = reply.path_bytes.empty() ||
                              Mapped(r.server_path_ptr, uint32_t(reply.path_bytes.size()),
@@ -1981,8 +2043,8 @@ uint32_t OnlineBegin(uint32_t message, uint32_t copy) {
 // ---- round 4: answered asynchronous messages completed later (rp_async.h) ----
 
 void FreeCopy(uint32_t copy) {
-  auto* ks = rex::system::kernel_state();
-  if (copy != 0 && ks) ks->memory()->SystemHeapFree(copy);
+  auto* space = doa4::sdk::GuestSpace();
+  if (copy != 0 && space) space->SystemHeapFree(copy);
 }
 
 // Diagnostics: the state the stats reader's machine is in, for a completion line: " stats_state=.. mgr+16=..
@@ -2064,12 +2126,12 @@ static_assert([] {
 // call returns, so the newer request is never seen completed with the older one's result. The SDK set the context
 // (the calling thread) and nothing since writes it.
 void MarkPending(uint32_t overlapped) {
-  auto* ks = rex::system::kernel_state();
-  if (!ks || !Mapped(overlapped, kOverlappedSize, rex::memory::PageAccess::kReadWrite)) return;
+  auto* rt = doa4::sdk::Runtime();
+  if (!rt || !rt->IsLoaded() || !Mapped(overlapped, kOverlappedSize, rex::memory::PageAccess::kReadWrite)) return;
   uint8_t* p = Host(overlapped);
-  rex::system::XOverlappedSetResult(p, async::kPending);
-  if (const uint32_t event = rex::system::XOverlappedGetEvent(p)) {
-    if (auto ev = ks->object_table()->LookupObject<rex::system::XEvent>(event)) ev->Reset();
+  rex::kernel::XOverlappedSetResult(p, async::kPending);
+  if (const uint32_t event = rex::kernel::XOverlappedGetEvent(p)) {
+    if (auto ev = rt->GetObjectTable().Get<rex::kernel::IGuestEvent>(event)) ev->Reset();
   }
 }
 
@@ -2127,8 +2189,8 @@ std::optional<uint32_t> LaterHook(uint32_t app, uint32_t message, uint32_t overl
   r.delay = s.timing.delay;
   const uint32_t need = RequestBytes(app, message);
   if (const std::optional<uint32_t> n = async::CopySize(buffer, length, need); n && Readable(buffer, *n)) {
-    auto* ks = rex::system::kernel_state();
-    const uint32_t copy = ks ? ks->memory()->SystemHeapAlloc(*n) : 0;
+    auto* space = doa4::sdk::GuestSpace();
+    const uint32_t copy = space ? space->SystemHeapAlloc(*n) : 0;
     if (copy != 0) {
       std::memcpy(Host(copy), Host(buffer), *n);
       r.copy = copy;
@@ -2240,10 +2302,7 @@ void Complete(const async::Request& r, uint32_t frame) {
       }
       if (retried == async::Retried::kCancelled) {
         const async::Completion c = async::CancelledCompletion();
-        auto* ks = rex::system::kernel_state();
-        if (ks && Mapped(r.overlapped, kOverlappedSize, rex::memory::PageAccess::kReadWrite)) {
-          ks->CompleteOverlappedEx(r.overlapped, c.result, c.extended, c.length);
-        }
+        CompleteOverlapped(r.overlapped, c.result, c.extended, c.length);
       }
     }
     if (retried == async::Retried::kRequeued) {
@@ -2277,11 +2336,9 @@ void Complete(const async::Request& r, uint32_t frame) {
         why = fmt::format(" (cancelled while its answer ran: completed as cancelled, the answer gave {:#x})", code);
         code = c.result;
       }
-      auto* ks = rex::system::kernel_state();
-      if (!ks || !Mapped(r.overlapped, kOverlappedSize, rex::memory::PageAccess::kReadWrite)) {
+      if (!CompleteOverlapped(r.overlapped, c.result, c.extended, c.length)) {
         why += " (overlapped not writable: not completed)";
       } else {
-        ks->CompleteOverlappedEx(r.overlapped, c.result, c.extended, c.length);
         delivered = finished == async::Finished::kComplete;
       }
     }
@@ -2329,11 +2386,8 @@ bool CancelHook(uint32_t overlapped) {
       BoardRefsAtEnd at_end{s, released};
       held = s.board_holds.Remove(overlapped);  // fix 1 (F4): out of the list BEFORE the completion below
       if (held) {
-        auto* ks = rex::system::kernel_state();
-        if (!ks || !Mapped(overlapped, kOverlappedSize, rex::memory::PageAccess::kReadWrite)) {
+        if (!CompleteOverlapped(overlapped, c.result, c.extended, c.length)) {
           why = " (overlapped not writable: not completed)";
-        } else {
-          ks->CompleteOverlappedEx(overlapped, c.result, c.extended, c.length);
         }
       }
     }
@@ -2350,11 +2404,8 @@ bool CancelHook(uint32_t overlapped) {
       cancelled = s.pending.Cancel(overlapped, &r);
     }
     if (cancelled == async::Cancelled::kRemoved && r) {
-      auto* ks = rex::system::kernel_state();
-      if (!ks || !Mapped(overlapped, kOverlappedSize, rex::memory::PageAccess::kReadWrite)) {
+      if (!CompleteOverlapped(overlapped, c.result, c.extended, c.length)) {
         why = " (overlapped not writable: not completed)";
-      } else {
-        ks->CompleteOverlappedEx(overlapped, c.result, c.extended, c.length);
       }
     }
   }
@@ -2376,9 +2427,9 @@ bool CancelHook(uint32_t overlapped) {
     } else if (!Readable(overlapped, kOverlappedSize)) {
       next = "; its event not read (overlapped not readable)";
     } else {
-      auto* ks = rex::system::kernel_state();
-      const uint32_t event = rex::system::XOverlappedGetEvent(Host(overlapped));
-      if (event != 0 && ks && ks->object_table()->LookupObject<rex::system::XEvent>(event)) {
+      auto* rt = doa4::sdk::Runtime();
+      const uint32_t event = rex::kernel::XOverlappedGetEvent(Host(overlapped));
+      if (event != 0 && rt && rt->IsLoaded() && rt->GetObjectTable().Get<rex::kernel::IGuestEvent>(event)) {
         next = fmt::format("; the SDK's cancel waits on its event {:#x} for that completion when the game asked to wait",
                            event);
       } else {
@@ -2402,15 +2453,11 @@ bool CancelHook(uint32_t overlapped) {
 
 // ---- M1 B3 (R314): the ranking boards' holds (rp_live.h; rpo_board_hold.h decides) ----
 
-// The sdk-ro xtypes.h macros below (X_ERROR_FUNCTION_FAILED, X_HRESULT_FROM_WIN32) name X_RESULT and X_HRESULT
-// unqualified; both live in rex:: (M1 B3 Task 6 build b3a: first compile of this file)
-using rex::X_HRESULT;
-using rex::X_RESULT;
 constexpr uint32_t kNoMoreFiles = 0x12;                       // X_ERROR_NO_MORE_FILES: a second enumerate, claimed handle
-// The failure (design 5.4; ruling L22cq 3): X_ERROR_FUNCTION_FAILED (0x65B, sdk-ro xtypes.h:101) and its HRESULT
+// The failure (design 5.4; ruling L22cq 3): X_ERROR_FUNCTION_FAILED (0x65B) and its HRESULT
 // (0x8007065B), length 0
-constexpr uint32_t kBoardFailResult = X_ERROR_FUNCTION_FAILED;
-constexpr uint32_t kBoardFailExtended = X_HRESULT_FROM_WIN32(X_ERROR_FUNCTION_FAILED);
+constexpr uint32_t kBoardFailResult = rex::kernel::X_ERROR_FUNCTION_FAILED;
+constexpr uint32_t kBoardFailExtended = rex::kernel::XHRESULTFromWin32(rex::kernel::X_ERROR_FUNCTION_FAILED);
 static_assert(kBoardFailResult == 0x65B && kBoardFailExtended == 0x8007065B);
 constexpr uint32_t kBadParameter = 0x57;                      // X_ERROR_INVALID_PARAMETER (the SDK's run, buffer 0)
 constexpr uint32_t kShortBuffer = 0x7A;                       // X_ERROR_INSUFFICIENT_BUFFER (R329)
@@ -2423,32 +2470,32 @@ void MarkBoardFailed(State& s, uint32_t overlapped, board_fail::FailKind kind) {
 }
 
 // enumerate_later (sdk-ro live_hooks.h:80-93: the SDK marks NOTHING before it asks; 997 queues nothing, any other value
-// v is completed at once with v, X_HRESULT_FROM_WIN32(v), length 0), on the calling guest thread, installed under online
+// v is completed at once with v, XHRESULTFromWin32(v), length 0), on the calling guest thread, installed under online
 // with Members::later and gated by the start (Install). Under overlapped_mu: the handle's enumerator is looked up as the
-// SDK's XamEnumerate does (sdk-ro xam_enum.cpp:40; none: the SDK's path), then rpo_board_hold.h Claim:
+// SDK's XamEnumerate does (sdk-ro xam_enum.cpp:45; none: the SDK's path), then rpo_board_hold.h Claim:
 //   kClaimed -> the pending mark the SDK's deferred path writes (result 997, context the calling thread: sdk-ro
-//               kernel_state.cpp:1089-1090; no event reset, as that path makes none) into the overlapped, checked
+//               dispatcher.cpp:154-155; no event reset, as that path makes none) into the overlapped, checked
 //               writable first (not: the hold removed, the SDK's path); the overlapped's failed mark cleared; 997
 //   kAgain   -> 0x12 (a second enumerate on a claimed handle; the SDK completes it at once, nothing is held for it)
 //   kNotMine -> the SDK's path (an unmarked handle: every create that was not held)
 std::optional<uint32_t> EnumerateLater(uint32_t handle, uint32_t buffer, uint32_t length, uint32_t overlapped) {
   State& s = St();
-  auto* ks = rex::system::kernel_state();
-  if (!ks) return std::nullopt;
+  auto* rt = doa4::sdk::Runtime();
+  if (!rt || !rt->IsLoaded()) return std::nullopt;
   // fix 1 (R331): no hold is ever marked outside THE GATE (an offline start's creates), so such a call is the SDK's at
   // once, with no lock and no lookup (the gate does not change after the start: no claimed hold is left behind by this)
   if (!BoardHoldsOn()) return std::nullopt;
   // fix 1 (R332), Task 3b (R336e): every reference this call looks up (e) or takes out of State (released, filled by
-  // BoardRefsAtEnd) lives in these locals, declared before the lock, so a last release (~XObject) runs after
+  // BoardRefsAtEnd) lives in these locals, declared before the lock, so a last release (~KernelObject) runs after
   // overlapped_mu is released. No allocation here any more: a claim takes no reference (below).
   EnumeratorRef e;
   BoardOutRefs released;
   std::lock_guard<std::mutex> olock(s.overlapped_mu);
   BoardRefsAtEnd at_end{s, released};
   // the lookup gives the guest address Claim matches on (the mark's own reference keeps that address the object's)
-  e = ks->object_table()->LookupObject<rex::system::XEnumerator>(handle);
+  e = rt->GetObjectTable().Get<rex::xam::EnumeratorObject>(handle);
   if (!e) return std::nullopt;
-  switch (s.board_holds.Claim(handle, e->guest_object(), buffer, length, overlapped)) {
+  switch (s.board_holds.Claim(handle, e.GetGuestAddress(), buffer, length, overlapped)) {
     case rpo::board_hold::ClaimResult::kClaimed: {
       // Task 3b (R336b): the claim PROMOTES the mark's reference (State::board_refs, taken at the Mark and keyed by
       // handle and enumerator, which Claim leaves alone): none is taken here. A claim on an overlapped another claimed
@@ -2459,8 +2506,8 @@ std::optional<uint32_t> EnumerateLater(uint32_t handle, uint32_t buffer, uint32_
         return std::nullopt;
       }
       uint8_t* p = Host(overlapped);
-      rex::system::XOverlappedSetResult(p, async::kPending);
-      rex::system::XOverlappedSetContext(p, rex::system::XThread::GetCurrentThreadHandle());
+      rex::kernel::XOverlappedSetResult(p, async::kPending);
+      rex::kernel::XOverlappedSetContext(p, doa4::sdk::CurrentThreadHandle());
       s.board_failed.Clear(overlapped);
       return async::kPending;
     }
@@ -2512,8 +2559,9 @@ void BoardStep() {
     rp::LogLine(fmt::format("boards: frame step thread {:#x}", ThreadNumber()));
   }
   State& s = St();
-  auto* ks = rex::system::kernel_state();
-  if (!ks) return;
+  auto* rt = doa4::sdk::Runtime();
+  auto* space = doa4::sdk::GuestSpace();
+  if (!rt || !rt->IsLoaded() || !space) return;
   std::vector<std::string> lines;
   std::vector<uint32_t> to_free;
   // fix 1 (R332), Task 3b (R336e): the enumerator references phase B looks up (released, one per claimed hold) and the
@@ -2582,9 +2630,9 @@ void BoardStep() {
         // reissued to a new enumerator resolves here to a different guest_object, and handle plus guest_object is a
         // sound identity of the claimed enumerator (without the reference, a close and a new create of the same size
         // could give back the same handle AND the same guest address: review F2, R335).
-        released.push_back(ks->object_table()->LookupObject<rex::system::XEnumerator>(h->handle));
+        released.push_back(rt->GetObjectTable().Get<rex::xam::EnumeratorObject>(h->handle));
         const EnumeratorRef& e = released.back();
-        if (!e || e->guest_object() != h->enumerator) {
+        if (!e || e.GetGuestAddress() != h->enumerator) {
           lines.push_back(fmt::format("{} -> dropped (handle closed) after {} ms", head, age));
           s.board_holds.Remove(ov);  // its reference leaves through BoardRefsAtEnd (Task 3b)
           continue;
@@ -2656,7 +2704,7 @@ void BoardStep() {
         // host scratch buffer of item_size (xenumerator.h:66), so a later XamEnumerate on this handle gets 0x12 as on
         // the SDK's own path after its item. The scratch is allocated here, before any guest write.
         std::vector<uint8_t> scratch;
-        if (path == Path::kServe) scratch.resize(e->item_size());
+        if (path == Path::kServe) scratch.resize(e->item_size);
         lines.push_back(fmt::format("{} -> {} after {} ms", head, what, age));
         const bool completes = path != Path::kNoWrite;
         // the game may read the block after this completion: a kept one is never freed (its line built here, before)
@@ -2671,20 +2719,20 @@ void BoardStep() {
           case Path::kNoWrite:
             break;
           case Path::kFail:
-            ks->CompleteOverlappedEx(ov, kBoardFailResult, kBoardFailExtended, 0);
+            CompleteOverlapped(ov, kBoardFailResult, kBoardFailExtended, 0);
             break;
           case Path::kNullBuffer:
-            ks->CompleteOverlappedEx(ov, kBadParameter, X_HRESULT_FROM_WIN32(kBadParameter), 0);
+            CompleteOverlapped(ov, kBadParameter, rex::kernel::XHRESULTFromWin32(kBadParameter), 0);
             break;
           case Path::kShort:
-            ks->CompleteOverlappedEx(ov, kShortBuffer, X_HRESULT_FROM_WIN32(kShortBuffer), 0);
+            CompleteOverlapped(ov, kShortBuffer, rex::kernel::XHRESULTFromWin32(kShortBuffer), 0);
             break;
           case Path::kServe: {
             uint32_t consumed = 0;
-            e->WriteItems(0, scratch.data(), &consumed);
+            e->write_items(0, scratch.data(), &consumed);
             if (bytes) std::memcpy(Host(results), bytes->data(), size);  // kServe: the page's results
             std::memcpy(Host(buffer), Host(results), size);              // one item, as XamEnumerate copies it
-            ks->CompleteOverlappedEx(ov, 0, 0, 1);
+            CompleteOverlapped(ov, 0, 0, 1);
             break;
           }
         }
@@ -2708,7 +2756,7 @@ void BoardStep() {
     lines.push_back("boards: hold step: internal error (the holds wait for the next frame)");
   }
   for (const uint32_t block : to_free) {
-    ks->memory()->SystemHeapFree(block);
+    space->SystemHeapFree(block);
     lines.push_back(fmt::format("boards: block @{} freed (no hold left)", Hex8(block)));
   }
   for (const std::string& l : lines) rp::LogLine(l);
@@ -2964,6 +3012,7 @@ void Install(const Switch& sw) {
   if (m.later) {  // round 4: answered asynchronous messages completed by the frame step (rp_async.h)
     h.xmsg_later = LaterHook;
     h.xmsg_cancel = CancelHook;
+    h.current_thread_handle = [] { return doa4::sdk::CurrentThreadHandle(); };
   }
   // M1 B3 (R314): the board holds' enumerate_later rides `later` under online (rp_rules.h Members: no field of its own;
   // the hook is meaningless without CancelHook and the frame step's completions, which `later` gates)

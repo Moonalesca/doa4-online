@@ -41,7 +41,29 @@ HOST = os.path.join(REPO, "tests", "host")
 STAGE = os.path.join(TOOLS, "release_stage.py")
 SECTION = os.path.join(TOOLS, "changelog_section.py")
 RUN_HOST = os.path.join(TOOLS, "run_host_tests.py")
-GAME_FILES = ["dead_or_alive_4.exe", "rexruntime.dll", "TracyClient.dll"]
+GAME_FILES = [
+    "dead_or_alive_4.exe",
+    "SDL3.dll",
+    "TracyClient.dll",
+    "rexapp.dll",
+    "rexapu-sdl3.dll",
+    "rexapu.dll",
+    "rexbase.dll",
+    "rexfilesystem.dll",
+    "rexgpu-xenos-d3d12.dll",
+    "rexgpu-xenos-null.dll",
+    "rexgpu-xenos-vulkan.dll",
+    "rexgpu.dll",
+    "rexhid-sdl3.dll",
+    "rexhid-xinput.dll",
+    "rexhid.dll",
+    "rexkernel.dll",
+    "rexppc.dll",
+    "rexui-sdl3.dll",
+    "rexui.dll",
+    "rexxam.dll",
+    "rexxbdm.dll",
+]
 PORT = "0123456789abcdef0123456789abcdef01234567"
 SDK = "b643ea14b38f8475382840a5eb360b0d4090ae5e"
 TAG = "alpha-v0.3.0"
@@ -113,11 +135,14 @@ def stage_release_marker():
 # hashes one file for every name, gives a different line. The exe is the release build's (release plan Task 2: it ends
 # with release_stage.RELEASE_MARKER, after the same first 300,001 bytes as before), so it stages.
 def contents():
-    return {
+    out = {
         "dead_or_alive_4.exe": bytes((i * 7 + (i >> 8) * 13) % 256 for i in range(300_001)) + (stage_release_marker() or b""),
-        "rexruntime.dll": b"rexruntime stand-in\n" * 50,
         "TracyClient.dll": b"",
     }
+    for idx, name in enumerate(GAME_FILES):
+        if name not in out:
+            out[name] = f"{name} stand-in {idx}\n".encode("ascii") * (10 + idx)
+    return {name: out[name] for name in GAME_FILES}
 
 
 def make_build(root, skip=None, decoys=True):
@@ -177,7 +202,7 @@ def test_stage_exact_set(root):
     want_sums = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in contents().items())
     sums = read(os.path.join(out, "SHA256SUMS.txt")) if os.path.isfile(os.path.join(out, "SHA256SUMS.txt")) else b""
     check(sums == want_sums.encode("ascii"), f"stage: SHA256SUMS.txt is hashlib's three lines\n{sums!r}\nwant\n{want_sums!r}")
-    check(sums.count(b"\n") == 3 and b"\r" not in sums, f"stage: SHA256SUMS.txt has exactly three LF lines (no line for the zips): {sums!r}")
+    check(sums.count(b"\n") == len(GAME_FILES) and b"\r" not in sums, f"stage: SHA256SUMS.txt has exactly {len(GAME_FILES)} LF lines (no line for the zips): {sums!r}")
     # the zip: the three, SHA256SUMS.txt, the notices, README-netplay.txt and recomplauncher.json, nothing else; each
     # member equal to the staged file
     zp = os.path.join(out, ZIP)
@@ -261,9 +286,9 @@ def test_stage_extra_file_refused(root):
     check(code == 1 and "notes.txt" in text and "not one of the release files" in text,
           f"stage --extra notes.txt: refused by the list rule: exit {code}\n{text}")
     check(staged_names(out) == [], f"stage --extra notes.txt: nothing staged: {staged_names(out)}")
-    code, text, out = stage(root, build, "--extra", "rexruntime.dll", out_name="out_dup")
-    check(code == 1 and "rexruntime.dll" in text and "twice" in text, f"stage --extra rexruntime.dll: refused (named twice): exit {code}\n{text}")
-    check(staged_names(out) == [], f"stage --extra rexruntime.dll: nothing staged: {staged_names(out)}")
+    code, text, out = stage(root, build, "--extra", "rexapp.dll", out_name="out_dup")
+    check(code == 1 and "rexapp.dll" in text and "twice" in text, f"stage --extra rexapp.dll: refused (named twice): exit {code}\n{text}")
+    check(staged_names(out) == [], f"stage --extra rexapp.dll: nothing staged: {staged_names(out)}")
 
 
 # ---- real online Task 22 (R282, R283): the two-PC test build's marker -----------------------------------------------
@@ -3100,8 +3125,8 @@ def test_stage_no_doa2u_option(root):
               f"stage {args[0]}: an unknown option (exit 2), nothing staged: exit {code}\n{text}")
     code, text, out = stage(root, build, launcher=False, out_name="plain")
     sums = read(os.path.join(out, "SHA256SUMS.txt")) if os.path.isfile(os.path.join(out, "SHA256SUMS.txt")) else b""
-    check(code == 0 and sums.count(b"\n") == 3 and len(sums.split(b"\n")) == 4,
-          f"stage: SHA256SUMS.txt has exactly three lines: exit {code}\n{sums!r}")
+    check(code == 0 and sums.count(b"\n") == len(GAME_FILES) and len(sums.split(b"\n")) == len(GAME_FILES) + 1,
+          f"stage: SHA256SUMS.txt has exactly {len(GAME_FILES)} lines: exit {code}\n{sums!r}")
 
 
 def test_asset_gate_all_options(root):
@@ -3258,7 +3283,7 @@ def test_stage_never_ships_the_toml(root):
     code, text, out = stage(root, build)
     check(code == 0, f"stage with a toml in the build folder: exit {code}\n{text}")
     members = zip_members(out)
-    check(len(members) == 7, f"stage with a toml: the zip was read ({len(members)} members)")
+    check(len(members) == len(GAME_FILES) + 4, f"stage with a toml: the zip was read ({len(members)} members)")
     staged = [os.path.join(d, f) for d, _, fs in os.walk(out) for f in fs] if os.path.isdir(out) else []
     for name in list(members) + staged:
         base = name.replace("\\", "/").rsplit("/", 1)[-1]
@@ -4281,28 +4306,28 @@ def test_pgo_docs(root):
     check("PGO.md" in s6, "docs/BUILDING.md section 6 links docs/PGO.md")
 
 
-GOOD_LOG = "12:00:00.1 quit at frame 4000: quit frame\n12:00:00.2 pgo dump: exe 0, rexruntime.dll 0\n"
+GOOD_LOG = "12:00:00.1 quit at frame 4000: quit frame\n12:00:00.2 pgo dump: exe 0, dlls 12/12\n"
 
 
 def test_pgo_recipe_run_judge(root):
     rc = load("pgo_recipe")
     judge = rc.judge_run
-    ok, why = judge(0, "status ok\nexit 0 after 74 s\n", GOOD_LOG, 2)
+    ok, why = judge(0, "status ok\nexit 0 after 74 s\n", GOOD_LOG, 13)
     check(ok is True, f"run judge: a good run is good: {why}")
-    ok, why = judge(0, "status ok\r\nexit 0\r\n", GOOD_LOG.replace("\n", "\r\n"), 2)
+    ok, why = judge(0, "status ok\r\nexit 0\r\n", GOOD_LOG.replace("\n", "\r\n"), 13)
     check(ok is True, f"run judge: CRLF files read the same: {why}")
-    bad = [((1, "status ok\n", GOOD_LOG, 2), "exit"),
-           ((0, "status failed\n", GOOD_LOG, 2), "status"),
-           ((0, "note\nstatus ok\n", GOOD_LOG, 2), "status"),
-           ((0, None, GOOD_LOG, 2), "status"),
-           ((0, "status ok\n", GOOD_LOG.replace("rexruntime.dll 0", "rexruntime.dll -101"), 2), "dump"),
-           ((0, "status ok\n", GOOD_LOG.replace("rexruntime.dll 0", "rexruntime.dll -100"), 2), "dump"),
-           ((0, "status ok\n", GOOD_LOG.replace("exe 0,", "exe 3,"), 2), "dump"),
-           ((0, "status ok\n", GOOD_LOG.replace("rexruntime.dll 0", "rexruntime.dll 01"), 2), "dump"),
-           ((0, "status ok\n", "12:00:00.1 quit at frame 4000: quit frame\n", 2), "dump"),
-           ((0, "status ok\n", None, 2), "dump"),
-           ((0, "status ok\n", GOOD_LOG, 1), "profraw"),
-           ((0, "status ok\n", GOOD_LOG, 3), "profraw"),
+    bad = [((1, "status ok\n", GOOD_LOG, 13), "exit"),
+           ((0, "status failed\n", GOOD_LOG, 13), "status"),
+           ((0, "note\nstatus ok\n", GOOD_LOG, 13), "status"),
+           ((0, None, GOOD_LOG, 13), "status"),
+           ((0, "status ok\n", GOOD_LOG.replace("dlls 12/12", "dlls 11/12 (failed: rexapp.dll=-1)"), 13), "dump"),
+           ((0, "status ok\n", GOOD_LOG.replace("dlls 12/12", "dlls 0/0"), 1), "dump"),
+           ((0, "status ok\n", GOOD_LOG.replace("exe 0,", "exe 3,"), 13), "dump"),
+           ((0, "status ok\n", GOOD_LOG.replace("dlls 12/12", "dlls 12/12 extra"), 13), "dump"),
+           ((0, "status ok\n", "12:00:00.1 quit at frame 4000: quit frame\n", 13), "dump"),
+           ((0, "status ok\n", None, 13), "dump"),
+           ((0, "status ok\n", GOOD_LOG, 12), "profraw"),
+           ((0, "status ok\n", GOOD_LOG, 14), "profraw"),
            ((0, "status ok\n", GOOD_LOG, 0), "profraw")]
     for args, token in bad:
         ok, why = judge(*args)
@@ -4719,11 +4744,10 @@ def test_posix_manifest_covers_every_runner(root):
 
 
 POSIX_SDK_MANIFEST = os.path.join(HOST, "posix_sdk_manifest.txt")
-# The SDK's tests/host/run_<name>_test.bat files at 2b29d604 (the SDK the 0.3.9 line pins), written out from
-# `git ls-tree --name-only 2b29d604 tests/host/`: the SDK list names each once. The Linux job compares the list with the
-# SDK checkout itself (--check-names --repo); this copy is what the suite can see without an SDK.
-SDK_HOST_RUNNERS = ("blend_factor_select", "box_input", "keybinds", "output_gain", "output_speed", "pad_refresher",
-                    "pad_remap", "pad_vibration", "speakers", "submit_snapshot", "unlocked", "xma_loop_data", "xma_loop_seam")
+# The SDK's tests/host/run_<name>_test.bat files on ReXGlue v0.13.0 (`rx013-040-sdk`): the SDK list names each once.
+# The Linux job compares the list with the SDK checkout itself (--check-names --repo); this copy is what the suite can
+# see without an SDK.
+SDK_HOST_RUNNERS = ("submit_snapshot", "unlocked")
 
 
 def test_linux_sdk_list(root):
@@ -4749,13 +4773,13 @@ def test_linux_sdk_list(root):
     raw = read(POSIX_SDK_MANIFEST) if os.path.isfile(POSIX_SDK_MANIFEST) else b""
     runs, left, errors = rp.parse_manifest(raw.decode("utf-8"))
     check(bool(raw) and not errors and b"\r" not in raw, f"sdk list: posix_sdk_manifest.txt is there, LF only, parses with no error: {errors}")
-    want_run = [("submit_snapshot", ["tests/host/submit_snapshot_host_test.cpp", "src/graphics/submit_snapshot.cpp"],
-                 ["-I", "include", "-pthread"]),
+    want_run = [("submit_snapshot", ["tests/host/submit_snapshot_host_test.cpp", "src/gpu/submit_snapshot.cpp"],
+                 ["-I", "include", "-DREX_SUBMIT_SNAPSHOT_HOST_TEST", "-pthread"]),
                 ("unlocked", ["tests/host/unlocked_host_test.cpp"], ["-I", "include", "-ffp-contract=off"])]
     check(runs == want_run, f"sdk list: run lines match submit_snapshot and unlocked: {runs}")
     want_left = [(n, "not on the Linux list yet") for n in SDK_HOST_RUNNERS if n not in ("submit_snapshot", "unlocked")]
-    check(len(left) == 11 and sorted(left) == want_left,
-          f"sdk list: 11 left-out lines, one for each other SDK runner, reason 'not on the Linux list yet': {left}")
+    check(len(left) == len(want_left) and sorted(left) == want_left,
+          f"sdk list: left-out lines match other SDK runners: {left}")
 
 
 def test_posix_manifest_parser(root):
@@ -5469,17 +5493,17 @@ def test_linux_workflow(root):
           f"linux workflow: the 'SDK host tests' step runs in doa4-recomp and its run survives the tee (set -o pipefail before it)")
     check(len(sdk_named) == 1 and "continue-on-error" not in sdk_step and re.search(r"(?m)^\s*if:", sdk_step) is None,
           f"linux workflow: the 'SDK host tests' step can fail the job: no continue-on-error and no if: key: {sdk_named}")
-    # the "SDK thread test" step: the SDK's thread_unit_tests, configured with the tests on and the -march pair of the
-    # game's configure (the SDK does not compile without SSSE3), built, found once and run, all through the tee
+    # the "SDK thread test" step: the SDK's unit_tests ([kernel][threads]), configured with the tests on and the -march
+    # pair of the game's configure (the SDK does not compile without SSSE3), built, found once and run, all through tee
     thr = [s for s in steps if s.split("\n")[0].strip() == "name: SDK thread test"]
     thr_step = thr[0] if len(thr) == 1 else ""
     thr_code = "\n".join(l for l in thr_step.split("\n") if not l.strip().startswith("#"))
     thr_words = thr_code.split()
     check(len(thr) == 1 and "-DREXGLUE_BUILD_TESTS=ON" in thr_words and "--target" in thr_words
-          and "thread_unit_tests" in thr_words[thr_words.index("--target") + 1:][:1]
+          and "unit_tests" in thr_words[thr_words.index("--target") + 1:][:1]
           and '"-DCMAKE_C_FLAGS=-march=x86-64-v2"' in thr_words and '"-DCMAKE_CXX_FLAGS=-march=x86-64-v2"' in thr_words,
           f"linux workflow: one step 'SDK thread test' with -DREXGLUE_BUILD_TESTS=ON, the -march=x86-64-v2 pair for C and "
-          f"C++ and --target thread_unit_tests: {len(thr)} steps, {thr_step!r}")
+          f"C++ and --target unit_tests: {len(thr)} steps, {thr_step!r}")
     check("| tee thread_tests.log" in thr_code and "set -o pipefail" in thr_code.split("| tee thread_tests.log")[0]
           and re.search(r"(?m)^        working-directory: doa4-recomp$", thr_step) is not None,
           f"linux workflow: the 'SDK thread test' step runs in doa4-recomp and its output goes through | tee "
@@ -5492,13 +5516,13 @@ def test_linux_workflow(root):
         """The index of the one 'SDK thread test' line that matches pattern in full, else -1 (none, or more than one)."""
         hits = [i for i, l in enumerate(thr_script) if re.fullmatch(pattern, l)]
         return hits[0] if len(hits) == 1 else -1
-    thr_find = thr_at(r'mapfile -t bins < <\(find "\$GITHUB_WORKSPACE/sdk-tests" -type f -name thread_unit_tests -perm -u\+x\)')
+    thr_find = thr_at(r'mapfile -t bins < <\(find "\$GITHUB_WORKSPACE/sdk-tests" -type f -name unit_tests -perm -u\+x\)')
     thr_n = thr_at(r'n=\$\{#bins\[@\]\}')
     thr_one = thr_at(r'if \[ "\$n" -ne 1 \]; then (.*; )?exit 1; fi')
-    thr_run = thr_at(r'"\$\{bins\[0\]\}"')
+    thr_run = thr_at(r'"\$\{bins\[0\]\}" "\[kernel\]\[threads\]"')
     check(0 < thr_find < thr_n < thr_one < thr_run,
-          f"linux workflow: the 'SDK thread test' step finds thread_unit_tests under sdk-tests, fails unless exactly one is "
-          f"found, then runs it: lines {thr_find}, {thr_n}, {thr_one}, {thr_run}")
+          f"linux workflow: the 'SDK thread test' step finds unit_tests under sdk-tests, fails unless exactly one is "
+          f"found, then runs [kernel][threads]: lines {thr_find}, {thr_n}, {thr_one}, {thr_run}")
     ups = [s for s in steps if "actions/upload-artifact" in s]
     up = upload_paths(ups[0]) if len(ups) == 1 else None
     check(up is not None and "doa4-recomp/host_tests_sdk.log" in up and "doa4-recomp/thread_tests.log" in up,
@@ -5555,8 +5579,8 @@ def test_linux_workflow(root):
     check(0 < bin_at < ldd_at < print_at < nf_at,
           f"linux workflow: the 'Runtime libraries' step runs ldd on the binary, prints its output and fails on a "
           f"'not found' line: lines {ldd_at}, {print_at}, {nf_at}")
-    dir_at = at(r'if \[ ! -e "\$\(dirname "\$bin"\)/librexruntime\.so" \]; then (.*; )?exit 1; fi')
-    check(0 < bin_at < dir_at, f"linux workflow: the 'Runtime libraries' step fails when librexruntime.so is not in the "
+    dir_at = at(r'if \[ ! -e "\$\(dirname "\$bin"\)/librexapp\.so" \]; then (.*; )?exit 1; fi')
+    check(0 < bin_at < dir_at, f"linux workflow: the 'Runtime libraries' step fails when librexapp.so is not in the "
           f"binary's own folder: line {dir_at}")
     check(bool(script) and not any(re.search(r"\|\|\s*true\b|\bexit 0\b|^set \+e", l) for l in script),
           f"linux workflow: the 'Runtime libraries' script swallows no failure (no '|| true', 'exit 0' or 'set +e'): {script}")
@@ -5573,7 +5597,7 @@ def test_linux_workflow(root):
                  ('libs=$(ldd "$bin" 2>&1) || { echo "$libs"; echo "ldd failed on $bin"; exit 1; }',),
                  ('echo "$libs"',),
                  ("if grep -q 'not found' <<< \"$libs\"; then echo \"a shared library of $bin is not found\"; exit 1; fi",),
-                 ('if [ ! -e "$(dirname "$bin")/librexruntime.so" ]; then echo "librexruntime.so is not in $(dirname "$bin")"; '
+                 ('if [ ! -e "$(dirname "$bin")/librexapp.so" ]; then echo "librexapp.so is not in $(dirname "$bin")"; '
                   'exit 1; fi',))
     rt_seen = [sum(1 for l in script if l in alts) for alts in rt_pinned]
     rt_free = [l for l in script if not any(l in alts for alts in rt_pinned)]

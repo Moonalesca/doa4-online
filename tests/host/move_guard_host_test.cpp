@@ -185,6 +185,49 @@ int main() {
     for (uint32_t i = 25; i < mg::kEmptyBlockSize; ++i) rest = rest && m(block + i) == 0;
     CHECK(rest);
   }
+  {  // 8.1: cam_StepViewCycleOnPadButton (82322120) uninitialized stack guard in Watch / AI-vs-AI modes (0x0F, 0x10)
+    const uint8_t none[4] = {0, 0, 0, 0};
+    const uint8_t p1[4] = {1, 0, 0, 0};
+    const uint8_t p4[4] = {0, 0, 0, 1};
+    CHECK(mg::CamCycleHasNoHumanPad(0x0F, none));
+    CHECK(mg::CamCycleHasNoHumanPad(0x10, none));
+    CHECK(!mg::CamCycleHasNoHumanPad(0x0F, p1));
+    CHECK(!mg::CamCycleHasNoHumanPad(0x10, p4));
+    CHECK(!mg::CamCycleHasNoHumanPad(0x00, none));
+    CHECK(!mg::CamCycleHasNoHumanPad(0x0B, none));
+  }
+  {  // 8.2: sub_82504500 hit_idx == 0 underflow and 0x0E unchecked slot/pointer guard
+    Mem m;
+    const uint32_t p = 1;
+    const uint32_t hit_base = mg::kHitInfoBase + p * mg::kHitInfoStride;
+    // Types 10/11: hit_idx == 0 triggers underflow pcVar2[-1] -> guarded; hit_idx >= 1 -> allowed
+    m.Put8(hit_base + mg::kHitIdxOffset, 0);
+    CHECK(mg::AnswersDamageExtra(m, p, 10));
+    CHECK(mg::AnswersDamageExtra(m, p, 11));
+    CHECK(!mg::AnswersDamageExtra(m, p, 5));
+    m.Put8(hit_base + mg::kHitIdxOffset, 1);
+    CHECK(!mg::AnswersDamageExtra(m, p, 10));
+    // Types 7/8/9 and 0x0F with hit_kind == 0x0E: bad slot / null table / null list / hit_idx == 0 -> guarded
+    m.Put8(hit_base + mg::kHitKindOffset, 0x0E);
+    m.Put8(hit_base + mg::kHitSlotOffset, 4);  // OOB slot
+    m.Put8(hit_base + mg::kHitIdxOffset, 1);
+    CHECK(mg::AnswersDamageExtra(m, p, 7));
+    CHECK(mg::AnswersDamageExtra(m, p, 15));
+    m.Put8(hit_base + mg::kHitSlotOffset, 2);  // valid slot, but table ptr at 0x830AD880 + 2*0x84 is 0
+    CHECK(mg::AnswersDamageExtra(m, p, 8));
+    m.Put32(mg::kHitSlotsTable + 2 * mg::kSlotSize, 0x40200000u);  // table non-null, list ptr +4 is 0
+    m.Put8(hit_base + mg::kHitSubOffset, 3);
+    CHECK(mg::AnswersDamageExtra(m, p, 9));
+    m.Put32(0x40200000u + 3 * 0x20u + 4u, 0x40201000u);  // valid non-null list ptr + hit_idx == 1
+    CHECK(!mg::AnswersDamageExtra(m, p, 9));
+    CHECK(!mg::AnswersDamageExtra(m, p, 15));
+    m.Put8(hit_base + mg::kHitIdxOffset, 0);  // valid ptrs, but hit_idx == 0 -> underflow guarded
+    CHECK(mg::AnswersDamageExtra(m, p, 7));
+    CHECK(mg::AnswersDamageExtra(m, p, 15));
+    m.Put8(hit_base + mg::kHitKindOffset, 0x01);  // non-0x0E hit_kind -> unguarded
+    CHECK(!mg::AnswersDamageExtra(m, p, 7));
+    CHECK(!mg::AnswersDamageExtra(m, p, 15));
+  }
   if (g_failures) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

@@ -604,4 +604,62 @@ class SceneGenTracker {
 // "scene-gen sync: custom_sync=<0|1> gen_sync_frames=<n> gen_sync_locked=<n>"
 std::string SceneGenSyncLine(const SceneGenSummary& s);
 
+// Wave 2 retail DOA ONLINE bugfix rules (pure, host-tested in rpo_match_host_test.cpp):
+//
+// 1. sub_8242FA90 resend upper-bound off-by-one: guest rejects resend requests with req > tick + delay - 1
+//    (recomp.59.cpp:5416-5423), which deadlocks delay == 1 on burst loss (req == tick + 1 > tick) and drops
+//    in-flight frames already stored in the 32-slot ring (last_sent at 0x830C1CA8). Returns the temporary
+//    delay value to install around __imp__sub_8242FA90, or 0 if no override is needed.
+inline constexpr uint32_t kLastSentFrameAt = 0x830C1CA8u;
+inline constexpr uint32_t ResendDelayOverride(uint32_t raw_frame, uint32_t tick, uint32_t delay,
+                                              uint32_t last_sent) {
+  if ((raw_frame & 0x80000000u) == 0 || raw_frame >= 0xFFFFFFFCu) return 0;
+  const uint32_t req = raw_frame & 0x7FFFFFFFu;
+  if (req < tick || req > last_sent || (last_sent - req) >= 31u) return 0;
+  const uint32_t guest_max = delay > 0 ? (tick + delay - 1u) : 0u;
+  if (delay > 0 && req <= guest_max) return 0;
+  return req - tick + 1u;
+}
+
+// 2. sub_82434D48 (room_HostOnClientRequest) case 0x0F mode 3 OOB write: scans the roster at 0x833FBFA6
+//    (count at 0x833FBFA2) with no uVar8 < 16 check afterward, corrupting 0x833FC06E..6F if the sender XUID
+//    is missing. Returns false only when the packet would trigger that OOB write.
+inline bool Mode3ChoiceHasMember(uint8_t sub_kind, uint8_t room_mode, uint32_t room_seq, uint32_t pkt_seq,
+                                 uint32_t roster_count, const uint64_t* roster_xuids, uint64_t sender_xuid) {
+  if (sub_kind != 0x0Fu || room_mode != 3u || room_seq != pkt_seq) return true;
+  const uint32_t n = roster_count < 16u ? roster_count : 16u;
+  for (uint32_t i = 0; i < n; ++i) {
+    if (roster_xuids[i] == sender_xuid) return true;
+  }
+  return false;
+}
+
+// 3. Packet 0x0B (sent by a departing host to the next member in 82449A48, dropped by 8242BD10): returns true
+//    when a valid 0x15-byte type-0x0B packet arrives from the member still listed at slot 0 (current host),
+//    indicating the host's type-0x0A migration packet was lost.
+inline bool IsHostDepartPacket0B(const uint8_t* pkt, uint32_t len, uint32_t member_count, uint64_t host_xuid,
+                                 uint64_t local_xuid) {
+  if (!pkt || len != 0x15u || pkt[2] != 0x0Bu) return false;
+  const uint32_t body_len = (uint32_t(pkt[0]) << 8) | uint32_t(pkt[1]);
+  const uint32_t voice_len = (uint32_t(pkt[0x0B]) << 8) | uint32_t(pkt[0x0C]);
+  if (body_len + voice_len + 2u != 0x15u) return false;
+  if (member_count < 2u || host_xuid == 0 || host_xuid == local_xuid) return false;
+  uint64_t sender = 0;
+  for (int i = 0; i < 8; ++i) sender = (sender << 8) | uint64_t(pkt[0x0D + i]);
+  return sender == host_xuid;
+}
+
+// 4. Spectator idle XZ drift convergence (sub_824F59B0): the guest skips updating fighter X/Z when idle
+//    whenever hypot(dx, dz) <= 1.0f, leaving persistent sub-meter spacing errors on spectators. When finite
+//    and 0.02f < dist <= 1.0f (and cur != pkt), converge 25% toward pkt per tick.
+inline bool ConvergeSpectatorXZ(float cur_x, float cur_z, float pkt_x, float pkt_z, float* out_x, float* out_z) {
+  const float dx = pkt_x - cur_x;
+  const float dz = pkt_z - cur_z;
+  const float d2 = dx * dx + dz * dz;
+  if (!(d2 > 0.0004f && d2 <= 1.0f)) return false;  // rejects NaN/Inf, <= 0.02f, and > 1.0f
+  if (out_x) *out_x = cur_x + dx * 0.25f;
+  if (out_z) *out_z = cur_z + dz * 0.25f;
+  return true;
+}
+
 }  // namespace doa4::rpo::match

@@ -83,8 +83,9 @@ pad_menu | tests/host/pad_menu_host_test.cpp src/doa4_pad_menu.cpp | -D_GLIBCXX_
 pause_reset | tests/host/pause_reset_host_test.cpp |
 photo | tests/host/photo_host_test.cpp src/doa4_photo.cpp |
 photo_watch | tests/host/photo_watch_host_test.cpp src/doa4_photo_watch.cpp src/doa4_photo.cpp |
-quick_picker | tests/host/quick_picker_host_test.cpp src/doa4_quick_picker.cpp src/doa4_doa2u_select.cpp src/doa4_select_window.cpp src/doa4_suits_labels.cpp src/doa4_afs_overlay.cpp src/retail/rpo_costume_gate.cpp src/retail/rpo_catalog.cpp | -D_GLIBCXX_ASSERTIONS
+quick_picker | tests/host/quick_picker_host_test.cpp src/doa4_quick_picker.cpp src/doa4_doa2u_select.cpp src/doa4_select_window.cpp src/doa4_suits_labels.cpp src/doa4_afs_overlay.cpp src/retail/rpo_costume_gate.cpp src/retail/rpo_catalog.cpp src/doa4_random_costume_slot.cpp | -D_GLIBCXX_ASSERTIONS
 random_costume | tests/host/random_costume_host_test.cpp |
+random_costume_slot | tests/host/random_costume_slot_host_test.cpp src/doa4_random_costume_slot.cpp src/retail/rpo_catalog.cpp | -D_GLIBCXX_ASSERTIONS
 rp_answers | tests/host/rp_answers_host_test.cpp src/retail/rp_answers.cpp | -D_GLIBCXX_ASSERTIONS
 rp_async | tests/host/rp_async_host_test.cpp src/retail/rp_async.cpp | -D_GLIBCXX_ASSERTIONS
 rp_board_ui | tests/host/rp_board_ui_host_test.cpp | -D_GLIBCXX_ASSERTIONS
@@ -98,7 +99,7 @@ rp_storage | tests/host/rp_storage_host_test.cpp src/retail/rp_storage.cpp | -D_
 rp_verify | tests/host/rp_verify_host_test.cpp src/retail/rp_verify.cpp | -D_GLIBCXX_ASSERTIONS
 rpo_board_hold | tests/host/rpo_board_hold_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 rpo_catalog | tests/host/rpo_catalog_host_test.cpp src/retail/rpo_catalog.cpp | -D_GLIBCXX_ASSERTIONS
-rpo_costume_gate | tests/host/rpo_costume_gate_host_test.cpp src/retail/rpo_costume_gate.cpp src/retail/rpo_catalog.cpp | -D_GLIBCXX_ASSERTIONS
+rpo_costume_gate | tests/host/rpo_costume_gate_host_test.cpp src/retail/rpo_costume_gate.cpp src/retail/rpo_catalog.cpp src/doa4_random_costume_slot.cpp | -D_GLIBCXX_ASSERTIONS
 rpo_delay | tests/host/rpo_delay_host_test.cpp src/retail/rpo_delay.cpp | -D_GLIBCXX_ASSERTIONS
 rpo_match | tests/host/rpo_match_host_test.cpp src/retail/rpo_match.cpp | -D_GLIBCXX_ASSERTIONS -fsanitize=undefined -fsanitize-trap=undefined
 rpo_paths | tests/host/rpo_paths_host_test.cpp src/retail/rpo_paths.cpp | -D_GLIBCXX_ASSERTIONS
@@ -107,6 +108,7 @@ select_window | tests/host/select_window_host_test.cpp src/doa4_select_window.cp
 suits_bust | tests/host/suits_bust_test.cpp | -I src
 suits_import_flow | tests/host/suits_import_flow_host_test.cpp src/doa4_suits_import_flow.cpp |
 suits_manifest | tests/host/suits_manifest_host_test.cpp src/doa4_suits_manifest.cpp |
+texture_guard | tests/host/texture_guard_host_test.cpp |
 title_word | tests/host/title_word_host_test.cpp src/doa4_title_word.cpp src/doa4_afs_overlay.cpp |
 tweaks | tests/host/tweaks_host_test.cpp src/doa4_tweaks.cpp src/doa4_costumes.cpp src/doa4_file_rows.cpp src/doa4_suits_manifest.cpp |
 unlocks | tests/host/unlocks_host_test.cpp src/doa4_unlocks.cpp |
@@ -117,14 +119,14 @@ vanilla | tests/host/vanilla_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 !alpha_colours | other: an include that is in no repo folder (src/doa4_gamefiles.cpp:9 crypto/TinySHA1.hpp)
 !colour_costumes | windows header: tests/host/colour_costumes_host_test.cpp:57 windows.h
 !colourgen | other: multi-step build (6 compile lines)
-!d3d12_intel_policy | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
+!d3d12_intel_policy | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\src
 !doa2u_import_swap | other: an include that is in no repo folder (src/doa4_gamefiles.cpp:9 crypto/TinySHA1.hpp)
 !doa2u_importer_unpack | other: multi-step build (2 compile lines)
 !doa2u_runtime | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\simde, %REXSDK_DIR%\thirdparty\fmt\include, %REXSDK_DIR%\thirdparty\spdlog\include
 !dot_product | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\simde, %REXSDK_DIR%\thirdparty\fmt\include, %REXSDK_DIR%\thirdparty\spdlog\include
 !dpps | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\simde
 !early_swap | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
-!exclusive_mode | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
+!exclusive_mode | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\src\base\utf8.cpp, %REXSDK_DIR%\include, %REXSDK_DIR%\src
 !extras_copies | windows header: tests/host/extras_copies_host_test.cpp:58 windows.h
 !gamefiles | windows header: tests/host/gamefiles_host_test.cpp:7 windows.h
 !hotkeys | needs the SDK: ../rexglue-sdk/thirdparty/tomlplusplus/include
@@ -142,7 +144,7 @@ vanilla | tests/host/vanilla_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 !np_upnp | windows header: tests/host/np_upnp_host_test.cpp:4 windows.h
 !photo_service | windows header: src/doa4_photo_win.cpp:11 windows.h
 !photo_win | windows header: src/doa4_photo_win.cpp:11 windows.h
-!present_choice | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
+!present_choice | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\src
 !rp_hash | windows header: tests/host/rp_hash_host_test.cpp:21 windows.h
 !rp_meet | windows header: tests/host/rp_meet_host_test.cpp:43 share.h
 !rp_rules | windows header: tests/host/rp_rules_host_test.cpp:19 winsock2.h

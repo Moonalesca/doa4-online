@@ -393,6 +393,7 @@ catalog::Catalog BuildLocalCatalog(const RetailMax& retail_max, const LocalExtra
       e.first_model = uint8_t(item.model);
       e.underwear = u;
       e.rows = r;
+      e.default_row = item.default_row < r ? item.default_row : uint8_t(0);
       e.identity = item.identity;
       out.entries.push_back(e);
     }

@@ -83,6 +83,8 @@ import time
 from . import (DATA_DIR, LOCKED, NO_SPACE, NO_WRITE, OTHER, READ_ERROR, ImportRefused, convert, library, load_data, reuse,
                sources, split, templates)
 
+_DEFAULT_CONVERT = convert.convert
+
 GAME_IMAGE = "dead_or_alive_4.exe"          # release_stage.py:34; tasklist's image name
 POSIX_NAME = "dead_or_alive_4"              # CMakeLists.txt:133-135 (native Linux); Wine's comm cuts the .exe too
 CHECK_TIMEOUT = 30
@@ -468,12 +470,22 @@ class _Run:
             context = self.reuse_context()
             if context is not None:
                 extra["reuse"] = context
-        for route, chosen in (("editor", editor), ("pivot", pivot)):
-            self.say("converting %d recipes (%s route) into %s" % (len(chosen), route, os.path.join(self.cache, route)))
-            self.reports[route] = self.convert_fn(
-                chosen, engine_dir=self.engine, cache_dir=os.path.join(self.cache, route), game_dir=self.game,
-                doa2u_dir=self.doa2u, source_executable=self.xbe, expected=self.expected, left_out=left_out,
-                route=route, alternate_assets=alternates, solid_assets=solids, **extra)
+        if self.convert_fn is _DEFAULT_CONVERT and self.convert_fn is convert.convert:
+            for route, chosen in (("editor", editor), ("pivot", pivot)):
+                self.say("converting %d recipes (%s route) into %s"
+                         % (len(chosen), route, os.path.join(self.cache, route)))
+            self.reports = convert.convert_routes(
+                {"editor": editor, "pivot": pivot}, engine_dir=self.engine, cache_root=self.cache,
+                game_dir=self.game, doa2u_dir=self.doa2u, source_executable=self.xbe, expected=self.expected,
+                left_out=left_out, alternate_assets=alternates, solid_assets=solids, **extra)
+        else:
+            for route, chosen in (("editor", editor), ("pivot", pivot)):
+                self.say("converting %d recipes (%s route) into %s"
+                         % (len(chosen), route, os.path.join(self.cache, route)))
+                self.reports[route] = self.convert_fn(
+                    chosen, engine_dir=self.engine, cache_dir=os.path.join(self.cache, route), game_dir=self.game,
+                    doa2u_dir=self.doa2u, source_executable=self.xbe, expected=self.expected, left_out=left_out,
+                    route=route, alternate_assets=alternates, solid_assets=solids, **extra)
 
     def reuse_context(self):
         """One-pick Task 2 (R1, R2), --from-game only: the key inputs, read once for the run and shared by both convert

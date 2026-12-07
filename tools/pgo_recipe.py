@@ -34,7 +34,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = ("tag", "single", "single_c", "single_savanna")
-DUMP_RE = re.compile(r"pgo dump: exe 0, rexruntime\.dll 0\s*$")
+DUMP_RE = re.compile(r"pgo dump: exe 0, dlls (\d+)/(\d+)\s*$")
 # names=portable: the instrumented build (np_build.bat gen) always passes the path-free naming flags
 # (pgo_source_id.NAMES_FLAG and the MACRO_ROOTS maps), so a source id naming another mode is not one this recipe made
 SOURCE_RE = re.compile(r"game=[0-9a-f]{64}\nsdk=[0-9a-f]{40}\nllvm=\d+\.\d+\.\d+\nnames=portable\n")
@@ -55,10 +55,13 @@ def judge_run(exit_code, run_result, np_log, profraw_count):
     if first != "status ok":
         return False, f"run_result.txt status line is {first!r}, not 'status ok'"
     dump = [l for l in (np_log or "").splitlines() if "pgo dump:" in l]
-    if not any(DUMP_RE.search(l) for l in dump):
-        return False, f"np_log.txt has no 'pgo dump: exe 0, rexruntime.dll 0' line (pgo dump lines: {dump})"
-    if profraw_count != 2:
-        return False, f"{profraw_count} .profraw files came, not 2 (the exe's and rexruntime.dll's)"
+    matched = [DUMP_RE.search(l) for l in dump]
+    good_dump = next((m for m in matched if m and int(m.group(2)) > 0 and m.group(1) == m.group(2)), None)
+    if not good_dump:
+        return False, f"np_log.txt has no 'pgo dump: exe 0, dlls N/N' line (pgo dump lines: {dump})"
+    want_raw = 1 + int(good_dump.group(2))
+    if profraw_count != want_raw:
+        return False, f"{profraw_count} .profraw files came, not {want_raw} (the exe's and {good_dump.group(2)} runtime DLLs')"
     return True, "good"
 
 
@@ -305,8 +308,8 @@ class Recipe:
 
     def merge(self, llvm_profdata):
         raws = sorted(glob.glob(os.path.join(self.prof, "*", "*.profraw")))
-        if len(raws) != 2 * len(SCRIPTS):
-            raise Stop(f"{len(raws)} .profraw files under {self.prof}, not {2 * len(SCRIPTS)}")
+        if len(raws) < 2 * len(SCRIPTS):
+            raise Stop(f"{len(raws)} .profraw files under {self.prof}, expected at least {2 * len(SCRIPTS)}")
         merged = os.path.join(self.out, "doa4.profdata")
         code = self.to_log("merge.log", [llvm_profdata, "merge", "-o", merged, *raws])
         self.log(f"merge of {len(raws)} .profraw: exit {code}")
