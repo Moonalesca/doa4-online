@@ -3,5 +3,20 @@
  "listen_udp": ":7400",
  "data_dir": "/var/lib/d4ro",
  "key_file": "/var/lib/d4ro/server.key",
- "builds": []
+ "builds": [],
+ "zack_cash_base_pct": 150,
+ "cash_events": [],
+ "promos": [
+  {
+   "id": "holiday-2026",
+   "starts_at": "2026-12-01T00:00:00Z",
+   "ends_at": "2027-01-08T00:00:00Z",
+   "zack_cash": 10000,
+   "lobby_id": 0,
+   "lobby_fallback_pick": true,
+   "popup_text": "Thank you for playing DOA4 Online!\nAs a holiday gift, you have received 10,000 Zack Cash\nand a free Winter Wonderland lobby at Zack's Shop.",
+   "nikki_grant_text": "Happy Holidays! As a thank-you for playing,\nhere is the Winter Wonderland lobby for free!",
+   "nikki_pick_text": "Happy Holidays! You already own Winter Wonderland,\nso please pick another lobby for free!"
+  }
+ ]
 }

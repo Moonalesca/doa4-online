@@ -17,6 +17,7 @@ import (
 	"unicode"
 
 	"d4ro/internal/limits"
+	"d4ro/internal/promos"
 	"d4ro/internal/reqside"
 	"d4ro/internal/store"
 	"d4ro/internal/udpside"
@@ -63,7 +64,7 @@ func TestDefaultsAreW4(t *testing.T) {
 		UdpHelloRate: 10, UdpHelloBurst: 10, UdpRelayRate: 240, UdpRelayBurst: 480, UdpForgetS: 45, UdpMaxHelloSources: 65536,
 		HandshakeS: 5, MaxPlayers: 100000, RelayBytesPerPlayerDay: 4000000000,
 		NewPlayersPerAddrBurst: 5, NewPlayersPerAddrPerH: 6, NewPlayersBurst: 1000, NewPlayersPerH: 1000,
-		HeartbeatS: 5, DebugDelayMs: 0,
+		HeartbeatS: 5, DebugDelayMs: 0, ZackCashBasePct: 100,
 	}
 	if !reflect.DeepEqual(d, want) {
 		t.Fatalf("Defaults() = %+v\nwant       %+v", d, want)
@@ -123,6 +124,13 @@ func TestSettingsReachComponents(t *testing.T) {
 		HandshakeS: 6, MaxPlayers: 100001, RelayBytesPerPlayerDay: 4000000001,
 		NewPlayersPerAddrBurst: 13, NewPlayersPerAddrPerH: 14, NewPlayersBurst: 1003, NewPlayersPerH: 1004,
 		HeartbeatS: 7,
+		ZackCashBasePct: 150,
+		CashEvents: []promos.CashEvent{
+			{Id: "ev1", StartsAt: "2026-12-01T00:00:00Z", EndsAt: "2026-12-02T00:00:00Z", ZackCashPct: 200},
+		},
+		Promos: []promos.Promo{
+			{Id: "p1", StartsAt: "2026-12-01T00:00:00Z", EndsAt: "2026-12-02T00:00:00Z", ZackCash: 1000, PopupText: "hi"},
+		},
 	}
 	if got := UdpLimits(st); got != (udpside.Limits{HelloRate: 11, HelloBurst: 12, RelayRate: 241, RelayBurst: 481,
 		ForgetAfter: 46 * time.Second, MaxHelloSources: 65537, RelayBytesPerPlayerDay: 4000000001}) {
@@ -158,6 +166,10 @@ func TestSettingsReachComponents(t *testing.T) {
 	}
 	if n := r.st.MaxPlayers(); n != 100001 {
 		t.Errorf("store player limit %d", n)
+	}
+	if pe := r.Server().Promos(); pe == nil || pe.EffectiveCashPct(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)) != 200 ||
+		pe.EffectiveCashPct(time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)) != 150 {
+		t.Errorf("promos engine in use = %v, want base=150 and ev1=200", pe)
 	}
 }
 
@@ -425,5 +437,70 @@ func TestKeygen(t *testing.T) {
 	}
 	if again, _ := os.ReadFile(filepath.Join(dir, "server.key")); !bytes.Equal(again, seed) {
 		t.Fatalf("the second keygen changed the key")
+	}
+}
+
+func TestLoadSettingsPromosAndValidation(t *testing.T) {
+	goodJSON := `{
+		"zack_cash_base_pct": 150,
+		"cash_events": [
+			{"id": "x2-weekend", "starts_at": "2026-12-12T00:00:00Z", "ends_at": "2026-12-14T00:00:00Z", "zack_cash_pct": 200}
+		],
+		"promos": [
+			{
+				"id": "holiday-2026",
+				"starts_at": "2026-12-01T00:00:00Z",
+				"ends_at": "2027-01-08T00:00:00Z",
+				"zack_cash": 10000,
+				"lobby_id": 7,
+				"lobby_fallback_pick": true,
+				"popup_text": "Happy Holidays!",
+				"nikki_grant_text": "Free lobby!",
+				"nikki_pick_text": "Pick one!"
+			}
+		]
+	}`
+	st, err := LoadSettings(writeSettings(t, goodJSON))
+	if err != nil {
+		t.Fatalf("LoadSettings(good promo JSON): %v", err)
+	}
+	if st.ZackCashBasePct != 150 || len(st.CashEvents) != 1 || st.CashEvents[0].Id != "x2-weekend" ||
+		len(st.Promos) != 1 || st.Promos[0].Id != "holiday-2026" || st.Promos[0].ZackCash != 10000 ||
+		st.Promos[0].LobbyId != 7 || !st.Promos[0].LobbyFallbackPick {
+		t.Fatalf("parsed settings = %+v", st)
+	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"base pct below 100", `{"zack_cash_base_pct": 50}`},
+		{"base pct above 1000", `{"zack_cash_base_pct": 1001}`},
+		{"cash event bad window", `{"cash_events": [{"id": "ev", "starts_at": "2026-12-02T00:00:00Z", "ends_at": "2026-12-01T00:00:00Z", "zack_cash_pct": 200}]}`},
+		{"cash event bad pct", `{"cash_events": [{"id": "ev", "starts_at": "2026-12-01T00:00:00Z", "ends_at": "2026-12-02T00:00:00Z", "zack_cash_pct": 50}]}`},
+		{"promo invalid lobby_id", `{"promos": [{"id": "p1", "starts_at": "2026-12-01T00:00:00Z", "ends_at": "2026-12-02T00:00:00Z", "lobby_id": 11}]}`},
+		{"promo duplicate id", `{"promos": [{"id": "dup", "starts_at": "2026-12-01T00:00:00Z", "ends_at": "2026-12-02T00:00:00Z"}, {"id": "dup", "starts_at": "2026-12-03T00:00:00Z", "ends_at": "2026-12-04T00:00:00Z"}]}`},
+	} {
+		if _, err := LoadSettings(writeSettings(t, tc.body)); err == nil {
+			t.Errorf("%s: LoadSettings succeeded, want error", tc.name)
+		}
+	}
+
+	// Shipped server/deploy/d4ro.json loads, passes Check(), and carries the Holiday 2026 config.
+	deploy, err := LoadSettings(filepath.Join("..", "..", "deploy", "d4ro.json"))
+	if err != nil {
+		t.Fatalf("LoadSettings(deploy/d4ro.json): %v", err)
+	}
+	if deploy.ZackCashBasePct != 150 {
+		t.Errorf("deploy/d4ro.json zack_cash_base_pct = %d, want 150", deploy.ZackCashBasePct)
+	}
+	if len(deploy.Promos) != 1 {
+		t.Fatalf("deploy/d4ro.json len(promos) = %d, want 1", len(deploy.Promos))
+	}
+	p := deploy.Promos[0]
+	if p.Id != "holiday-2026" || p.StartsAt != "2026-12-01T00:00:00Z" || p.EndsAt != "2027-01-08T00:00:00Z" ||
+		p.ZackCash != 10000 || p.LobbyId != 0 || !p.LobbyFallbackPick ||
+		p.PopupText == "" || p.NikkiGrantText == "" || p.NikkiPickText == "" {
+		t.Errorf("deploy/d4ro.json holiday-2026 = %+v", p)
 	}
 }
