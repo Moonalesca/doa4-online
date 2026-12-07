@@ -18,6 +18,7 @@ REX_EXTERN(__imp__sub_82520DA8);
 REX_EXTERN(__imp__sub_82520E68);
 REX_EXTERN(__imp__sub_82520EC8);
 REX_EXTERN(__imp__sub_825208D8);
+REX_EXTERN(__imp__sub_823A10D8);
 REX_EXTERN(__imp__sub_823A2E18);
 REX_EXTERN(__imp__sub_823A2E30);
 REX_EXTERN(__imp__sub_823A1DE0);
@@ -86,6 +87,17 @@ REX_HOOK_RAW(sub_825208D8) {
     }
   }
   __imp__sub_825208D8(ctx, base);
+}
+
+// The widget of a page (r3), which the label and value drawers (sub_823A1548, sub_823A1738) read their position and
+// fade from: the game's table has none for page 7 (it returns 0, and the drawers then read guest address 16), so page 7
+// gets its own copy of page 8's.
+REX_HOOK_RAW(sub_823A10D8) {
+  if (ps::Installed() && ctx.r3.u32 == ps::kPcPage) {
+    ctx.r3.u64 = ps::Widget();
+    return;
+  }
+  __imp__sub_823A10D8(ctx, base);
 }
 
 // Page 8's enter / leave drawer, also page 7's: page 7's resets its own widget's counter.
