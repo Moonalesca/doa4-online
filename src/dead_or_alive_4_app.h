@@ -114,6 +114,7 @@
 #include "doa4_suits_labels.h"
 #include "doa4_suits_picks.h"
 #include "doa4_title_word.h"
+#include "doa4_mode_select.h"
 #include "doa4_tweaks.h"
 #include "doa4_unlocked_fps.h"
 #include "doa4_unlocks.h"
@@ -985,6 +986,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     MountCacheDevice();
     SetUpTitleWord();  // after the mounts, before any guest code runs: the game reads spr.afs and sheet 3's sprite records
     SetUpButtonPrompts();  // after the title word (served over its spr.afs), before SetUpSuits (whose labels go on top)
+    SetUpModeSelect();     // after the button prompts (served over their spr.afs), before SetUpSuits, as they
     StartDoa2uImportTestSeam();  // before SetUpSuits: its Start waits for the DOA2U swap there (DOA4_TEST_DOA2U_IMPORT only)
     SetUpSuits();      // after the mounts and SetUpExtras (OnPostLoadXexImage), before any guest code runs
     doa4_file_readers_log("start-up");  // the readers' counts (0 before guest code) and the installed second table
@@ -1139,6 +1141,54 @@ class DeadOrAlive4App : public rex::ReXApp {
     title_spr_ = spr;  // SetUpLabels composes on top of this one
     REXLOG_INFO("[doa4][PROMPTS] {} button prompts composed into spr.afs entries {} and {}{}", value,
                 doa4::prompts::kSprBase, doa4::prompts::kSprCmdlst, notes.empty() ? "" : " (in part: see above)");
+  }
+
+  // PC SETTINGS and QUIT GAME on MODE SELECT (doa4_mode_select.h): their labels and the quit picture composed into
+  // spr.afs entries 5-7 on top of the spr.afs the title word and the button prompts serve, then the extended sprite tables,
+  // the item table and the help lines in guest memory. Anything that fails leaves the game's own menu and says why.
+  void SetUpModeSelect() {
+    if (!runtime()) return;
+    namespace ms = doa4::mode_select;
+    const std::filesystem::path game_root = std::filesystem::absolute(runtime()->game_data_root());
+    std::string error = ms::CheckGuest(guest_);
+    ms::Art art;
+    if (error.empty()) art = ms::BuildArt(game_root, title_spr_, &error);
+    if (error.empty() && !art.overlay) error = "no art";
+    if (error.empty()) {
+      error = doa4::afs::InstallOverlays(
+          *runtime()->file_system(), {{ms::kSprArchive, art.overlay}},
+          {{ms::kSprArchive,
+            {{ms::kSprCaptions, "captions (MODE SELECT items)"},
+             {ms::kSprPicturesN, "pictures N (MODE SELECT items)"},
+             {ms::kSprPicturesW, "pictures W (MODE SELECT items)"}}}});
+      if (error.empty()) {
+        title_spr_ = art.overlay;  // served from here on: SetUpLabels composes on top of this one
+        mode_select_line_ = ms::FilesLine(art.overlay.get());
+      }
+    }
+    if (error.empty()) {
+      rex::memory::Memory* memory = runtime()->memory();
+      const auto alloc = [memory](uint32_t size) { return memory ? memory->SystemHeapAlloc(size) : 0u; };
+      error = ms::Install(guest_, alloc, art.quit_label_width, art.pc_label_width);
+    }
+    if (!error.empty()) {
+      REXLOG_WARN("[doa4][MODE] no PC SETTINGS / QUIT GAME on MODE SELECT: {}", error);
+      return;
+    }
+    ms::SetActionHandler([this](ms::Action action) {
+      app_context().CallInUIThreadDeferred([this, action] {
+        if (action == ms::Action::kPcSettings) {
+          if (!menu_) ToggleMenu();  // as Escape: the first pad pressed in the menu drives it
+        } else if (action == ms::Action::kQuit) {
+          REXLOG_INFO("[doa4][MODE] QUIT GAME: closing the game");
+          if (rex::ui::Window* w = window()) w->RequestClose();
+        }
+      });
+    });
+    REXLOG_INFO("[doa4][MODE] PC SETTINGS and QUIT GAME on MODE SELECT: labels {} and {} columns (PC SETTINGS drawn x{:.3f}), "
+                "{}",
+                art.pc_label_width, art.quit_label_width, ms::LabelStretchFor(art.pc_label_width),
+                mode_select_line_.substr(0, mode_select_line_.size() - 1));
   }
 
   // Extras copies (doa4_extras_copies.h; extras-copies plan D1, Task 9): with Helena's opera dress or Kokoro's kimonos
@@ -1374,7 +1424,10 @@ class DeadOrAlive4App : public rex::ReXApp {
     p.updates_by_launcher = launcher_;  // issue #27: local update texts name RecompLauncher
     const std::filesystem::path files_dir = game_files_;
     // title_word_line_ is set once, in OnPostSetup, before any lobby exists. The word sits in guest memory: compared here.
-    p.files = [files_dir, word = title_word_line_] { return doa4::np::files::Text(doa4::np::files::Fingerprint(files_dir)) + word; };
+    // mode_select_line_ likewise (SetUpModeSelect): MODE SELECT's items and their art sit in guest memory too.
+    p.files = [files_dir, word = title_word_line_, items = mode_select_line_] {
+      return doa4::np::files::Text(doa4::np::files::Fingerprint(files_dir)) + word + items;
+    };
     p.guest_settings = [] {
       return doa4::np::handoff::CaptureGuestSettings(
           [](const std::string& name) { return rex::cvar::Query<std::string>(name); });
@@ -2152,6 +2205,7 @@ class DeadOrAlive4App : public rex::ReXApp {
   }
   void OnShutdown() override {
     doa4_arm_shutdown_watchdog();
+    doa4::mode_select::SetActionHandler(nullptr);  // a MODE SELECT confirm from here on asks nothing of the app
     // the retail proof's logs, flushed first (final review m2, LR36): the window-close path can end in the pre-existing
     // shutdown crash before the flushes after np::Shutdown below are reached, so the Live-call log's pending repeat counts
     // and the between record's held lines are written here too. The later pair then writes nothing new (the fold's rule
@@ -3274,6 +3328,7 @@ class DeadOrAlive4App : public rex::ReXApp {
   // Extras tab (doa4_unlocks.h, doa4_tweaks.h): set up at OnPostLoadXexImage.
   doa4::GuestBytes guest_;
   std::string title_word_line_ = doa4::title_word::FilesLine(nullptr);  // np_files' extra line: doa4_title_word.h
+  std::string mode_select_line_ = doa4::mode_select::FilesLine(nullptr);  // and another: doa4_mode_select.h
   bool guest_ready_ = false;
   // Alpha-152's bytes are in guest memory since the load: 1 or 0, and -1 until the load is over (not known yet). The saved
   // setting is the cvar. Written once by the load, read by the menu's draw (another thread).

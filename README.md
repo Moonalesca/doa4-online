@@ -311,6 +311,10 @@ The red **Quit Game** button at the top right asks first ("Quit the game? Any un
 **Quit** closes the game, and **Cancel** (highlighted first) goes back to the menu. While a DOA2U or DOAX2
 costume import is running, the window also says that the import will stop and is offered again at the next start.
 
+The main menu (MODE SELECT) also has a **PC SETTINGS** item, which opens this menu, and a **QUIT GAME** item,
+which closes the game at once without asking. Both sit between DOA ONLINE and STORY and do nothing during an
+online match.
+
 **Game**, from the top:
 - **Display mode:** Windowed, Borderless fullscreen, or Exclusive fullscreen (experimental). The note
   under it: "Experimental: measured no lower input lag than borderless fullscreen." **F11** switches
@@ -575,6 +579,8 @@ Report bugs on the [Issues page](https://github.com/Dwreckgg/doa4-online/issues)
 - cambion0685 (Discord): the DOA2U model editor and import tool that let us bring the DOA2U costumes into DOA4.
   The costume import runs the editor's conversion engine, and the code that draws the costumes in game is built on
   their work. Used with their permission.
+- [NoRain211/doa2u-re](https://github.com/NoRain211/doa2u-re): the idea and reference for the main menu's
+  PC SETTINGS and QUIT GAME items (no code taken).
 - Tekken 6 Native Online by Ekspym and mahmoud-mess
   ([Ekspym/tekken6-native-online-source](https://github.com/Ekspym/tekken6-native-online-source),
   [mahmoud-mess/tekken6-recomp](https://github.com/mahmoud-mess/tekken6-recomp)): the SDK fork's audio
