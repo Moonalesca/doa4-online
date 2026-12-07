@@ -12,6 +12,9 @@
 - **Setup screen clarity (issue #41):** Added "or" between the ISO and folder source buttons and passed per-game ISO dialog titles.
 - **Linux updater SHA-256 build:** Replaced the removed `picosha2` header with the built-in portable SHA-256 implementation so Linux builds compile cleanly.
 
+### Credits
+- Special thanks to **Moonalesca (Moon)** for PR #35 and PR #37!
+
 ## 0.4.21 (2026-12-06)
 
 ### Fixed
