@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+- **Quit confirm:** the Esc menu's Quit Game prompt now just asks "Quit the game?". The game saves each time you
+  return to the main menu, so the "Any unsaved progress will be lost" warning is gone.
+
 ### Added
 - **PC SETTINGS and QUIT GAME on the main menu:** MODE SELECT gets two new items between DOA ONLINE and STORY.
   **PC SETTINGS** opens the Esc menu, and **QUIT GAME** closes the game straight away. Each has its own label, picture
