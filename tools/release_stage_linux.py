@@ -24,7 +24,7 @@ import release_stage  # noqa: E402
 
 BINARY = "dead_or_alive_4"
 REQUIRED_LIB = "librexapp.so"
-LIB_PREFIXES = ("librex", "libSDL3", "libTracyClient")
+LIB_PREFIXES = ("librex", "libSDL3", "libTracyClient", "libc++", "libunwind")
 INNER_SUMS = "SHA256SUMS.txt"
 OUTER_SUMS = "SHA256SUMS-linux.txt"
 README = release_stage.README
@@ -39,7 +39,7 @@ def is_runtime_lib(name):
 
 
 def validate_symlink_target(build_dir, link_name, target):
-    """Ensure a .so symlink stays inside build_dir and points to an existing file (not broken or escaping)."""
+    """Ensure a .so symlink stays in the same top-level build_dir and points to an existing bundled runtime lib."""
     if os.path.isabs(target):
         raise Refused(f"{link_name}: symlink target {target!r} escapes {build_dir} (absolute path)")
     build_real = os.path.realpath(build_dir)
@@ -51,6 +51,10 @@ def validate_symlink_target(build_dir, link_name, target):
         raise Refused(f"{link_name}: symlink target {target!r} resolves outside {build_dir}")
     if not os.path.isfile(resolved):
         raise Refused(f"{link_name}: broken symlink target {target!r} (missing in {build_dir})")
+    if os.path.dirname(resolved) != build_real:
+        raise Refused(f"{link_name}: symlink target {target!r} must be in the same folder as {link_name} (no subdirectory)")
+    if not is_runtime_lib(os.path.basename(resolved)):
+        raise Refused(f"{link_name}: symlink target {target!r} is not a bundled runtime library")
     return target
 
 

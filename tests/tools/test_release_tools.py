@@ -5770,7 +5770,7 @@ def test_linux_stage_refusals(root):
     code, text = run(STAGE_LINUX, "--build", b_ok, "--out", o_used,
                      "--tag", TAG, "--port-commit", PORT, "--sdk-commit", SDK, "--changelog", changelog)
     check(code == 1 and "not empty" in text, f"linux stage: refuses non-empty staging dir: {code} {text}")
-    # 6. Symlink target validation (escaping build dir or broken target refused)
+    # 6. Symlink target validation (escaping, broken, subdirectory, or non-runtime-lib targets refused)
     mod = load("release_stage_linux")
     try:
         mod.validate_symlink_target(b_ok, "libSDL3.so.0", "../escape.so")
@@ -5782,6 +5782,20 @@ def test_linux_stage_refusals(root):
         check(False, "linux stage: broken symlink must be refused")
     except mod.Refused as e:
         check("missing" in str(e) or "broken" in str(e), f"linux stage: broken symlink reason: {e}")
+    write(os.path.join(b_ok, "sub", "libSDL3.so.0.2.0"), b"\x7fELF")
+    try:
+        mod.validate_symlink_target(b_ok, "libSDL3.so.0", "sub/libSDL3.so.0.2.0")
+        check(False, "linux stage: subdirectory symlink target must be refused")
+    except mod.Refused as e:
+        check("same folder" in str(e) or "subdirectory" in str(e), f"linux stage: subdir symlink reason: {e}")
+    write(os.path.join(b_ok, "libother.so.1"), b"\x7fELF")
+    try:
+        mod.validate_symlink_target(b_ok, "librexfoo.so", "libother.so.1")
+        check(False, "linux stage: symlink to non-runtime lib must be refused")
+    except mod.Refused as e:
+        check("runtime library" in str(e) or "not bundled" in str(e), f"linux stage: non-runtime symlink reason: {e}")
+    check(mod.is_runtime_lib("libc++.so.1") and mod.is_runtime_lib("libc++abi.so.1"),
+          "linux stage: recognizes bundled libc++.so.1 and libc++abi.so.1")
 
 
 def test_netplay_release_linux_job(root):
@@ -5798,6 +5812,11 @@ def test_netplay_release_linux_job(root):
     check(m_linux is not None, "netplay-release: has build-linux job")
     lj = m_linux.group(1) if m_linux else ""
     check("runs-on: ubuntu-22.04" in lj, "netplay-release build-linux: runs on ubuntu-22.04")
+    check("glslc" not in lj, "netplay-release build-linux: does not install Ubuntu-24.04-only glslc on 22.04")
+    check("libc++-23-dev" in lj and "libc++abi-23-dev" in lj and "-stdlib=libc++" in lj,
+          "netplay-release build-linux: uses Clang 23 libc++ (supports C++23 <format> with zero GLIBCXX dep)")
+    check("-DREXGLUE_ENABLE_TRACY=OFF" in lj,
+          "netplay-release build-linux: disables Tracy in Release so POST_BUILD does not require libTracyClient.so")
     check("cmake --preset linux-amd64-release" in lj
           and "-DDOA4_RPO_RELEASE=ON" in lj
           and "-DDOA4_RELEASE_PORT_COMMIT=" in lj
@@ -5806,6 +5825,8 @@ def test_netplay_release_linux_job(root):
           "netplay-release build-linux: configures linux-amd64-release with RPO release, commits, and x86-64-v2")
     check("readelf" in lj and "--version-info" in lj and "2.35" in lj and "3.4.30" in lj,
           "netplay-release build-linux: checks GLIBC <= 2.35 and GLIBCXX <= 3.4.30")
+    check('["ldd", t]' in lj,
+          "netplay-release build-linux: runs ldd across dead_or_alive_4 and all bundled .so modules")
     check("tools/release_stage_linux.py" in lj and "release-staging-linux" in lj,
           "netplay-release build-linux: stages with release_stage_linux.py and uploads release-staging-linux")
     # publish job waits for build-linux and uploads both Windows and Linux staged assets
