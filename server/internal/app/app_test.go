@@ -499,7 +499,7 @@ func TestLoadSettingsPromosAndValidation(t *testing.T) {
 	}
 	p := deploy.Promos[0]
 	if p.Id != "holiday-2026" || p.StartsAt != "2026-12-01T00:00:00Z" || p.EndsAt != "2027-01-08T00:00:00Z" ||
-		p.ZackCash != 10000 || p.LobbyId != 0 || !p.LobbyFallbackPick ||
+		p.ZackCash != 10000 || p.LobbyId != 8 || !p.LobbyFallbackPick ||
 		p.PopupText == "" || p.NikkiGrantText == "" || p.NikkiPickText == "" {
 		t.Errorf("deploy/d4ro.json holiday-2026 = %+v", p)
 	}
