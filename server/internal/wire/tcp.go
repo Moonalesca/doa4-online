@@ -1,6 +1,9 @@
 package wire
 
-import "fmt"
+import (
+	"fmt"
+	"unicode/utf8"
+)
 
 // TCP frame types (WIRE.md W1).
 const (
@@ -34,6 +37,21 @@ const (
 	TypeRoomGone      uint8 = 51
 	TypeReplaced      uint8 = 52
 	TypeMemberCatalog uint8 = 53
+	TypePromoList     uint8 = 60
+	TypePromos        uint8 = 61
+	TypePromoClaim    uint8 = 62
+)
+
+// Promo flags and claim stages.
+const (
+	PromoFlagPopupPending      uint8 = 1 << 0
+	PromoFlagLobbyPending      uint8 = 1 << 1
+	PromoFlagLobbyFallbackPick uint8 = 1 << 2
+
+	promoFlagsMask uint8 = PromoFlagPopupPending | PromoFlagLobbyPending | PromoFlagLobbyFallbackPick
+
+	PromoStagePopup uint8 = 1
+	PromoStageLobby uint8 = 2
 )
 
 // Bounds from WIRE.md W1.
@@ -47,8 +65,14 @@ const (
 	MaxProps       = 64    // n_props
 	MaxBoardRows   = 10    // rows
 	MaxMembers     = 16    // MEMBERS count
-	MaxSearchRooms = 25    // ROOM_SEARCH max
-	maxU8Count     = 255   // a u8 count WIRE.md bounds by its width only
+	MaxSearchRooms  = 25    // ROOM_SEARCH max
+	MaxPromos       = 8     // PROMOS count
+	MinZackCashPct  uint16 = 100
+	MaxZackCashPct  uint16 = 1000
+	MaxPromoIdLen   = 32
+	MaxPromoTextLen = 512
+	MaxLobbyId      uint8 = 10
+	maxU8Count      = 255 // a u8 count WIRE.md bounds by its width only
 )
 
 // decodeWith runs f over b and refuses the whole message on any failure.
@@ -846,6 +870,187 @@ func UnmarshalMemberCatalog(b []byte) (MemberCatalog, error) {
 		r.fixed(m.Sid[:])
 		m.Number = r.u32()
 		m.Catalog = r.blob16("catalog", MaxCatalog)
+		return
+	})
+}
+
+// ---- promos --------------------------------------------------------------------
+
+func isPromoIdByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+func writePromoId(w *wr, s string) {
+	if len(s) < 1 || len(s) > MaxPromoIdLen {
+		w.boundPanic("id", "%d bytes, allowed 1 to %d", len(s), MaxPromoIdLen)
+	}
+	for i := 0; i < len(s); i++ {
+		if !isPromoIdByte(s[i]) {
+			w.boundPanic("id", "invalid byte %#02x", s[i])
+		}
+	}
+	w.u8(uint8(len(s)))
+	w.b = append(w.b, s...)
+}
+
+func readPromoId(r *rd) string {
+	n := int(r.u8())
+	if r.err != nil {
+		return ""
+	}
+	if n < 1 || n > MaxPromoIdLen {
+		r.fail(ErrBound, "id", "%d bytes, allowed 1 to %d", n, MaxPromoIdLen)
+		return ""
+	}
+	p := r.take(n)
+	if r.err != nil {
+		return ""
+	}
+	for _, c := range p {
+		if !isPromoIdByte(c) {
+			r.fail(ErrValue, "id", "invalid byte %#02x", c)
+			return ""
+		}
+	}
+	return string(p)
+}
+
+func writePromoText(w *wr, field, s string) {
+	if len(s) > MaxPromoTextLen {
+		w.boundPanic(field, "%d bytes, at most %d", len(s), MaxPromoTextLen)
+	}
+	if !utf8.ValidString(s) {
+		w.boundPanic(field, "invalid UTF-8")
+	}
+	w.u16(uint16(len(s)))
+	w.b = append(w.b, s...)
+}
+
+func readPromoText(r *rd, field string) string {
+	n := int(r.u16())
+	if r.err != nil {
+		return ""
+	}
+	if n > MaxPromoTextLen {
+		r.fail(ErrBound, field, "%d bytes, at most %d", n, MaxPromoTextLen)
+		return ""
+	}
+	p := r.take(n)
+	if r.err != nil {
+		return ""
+	}
+	if !utf8.Valid(p) {
+		r.fail(ErrValue, field, "invalid UTF-8")
+		return ""
+	}
+	return string(p)
+}
+
+// PromoList is PROMO_LIST (type 60): empty body.
+type PromoList struct{}
+
+func (m PromoList) encode(w *wr)    {}
+func (m PromoList) Marshal() []byte { return encodeStrict(m) }
+func UnmarshalPromoList(b []byte) (PromoList, error) {
+	return decodeWith(b, func(r *rd) (m PromoList) { return })
+}
+
+// PromoItem is one promo entry inside PROMOS.
+type PromoItem struct {
+	Id             string `wire:"id"`
+	Flags          uint8  `wire:"flags"`
+	ZackCash       uint32 `wire:"zack_cash"`
+	LobbyId        uint8  `wire:"lobby_id"`
+	PopupText      string `wire:"popup_text"`
+	NikkiGrantText string `wire:"nikki_grant_text"`
+	NikkiPickText  string `wire:"nikki_pick_text"`
+}
+
+// Promos is PROMOS (type 61): zack_cash_pct | count | items.
+type Promos struct {
+	ZackCashPct uint16      `wire:"zack_cash_pct"`
+	Items       []PromoItem `wire:"items"`
+}
+
+func (m Promos) encode(w *wr) {
+	if m.ZackCashPct < MinZackCashPct || m.ZackCashPct > MaxZackCashPct {
+		w.boundPanic("zack_cash_pct", "%d, allowed %d to %d", m.ZackCashPct, MinZackCashPct, MaxZackCashPct)
+	}
+	w.u16(m.ZackCashPct)
+	w.count("count", len(m.Items), 0, MaxPromos)
+	for _, it := range m.Items {
+		writePromoId(w, it.Id)
+		if it.Flags&^promoFlagsMask != 0 {
+			w.boundPanic("flags", "%#02x, allowed bits 0..2", it.Flags)
+		}
+		w.u8(it.Flags)
+		w.u32(it.ZackCash)
+		if it.LobbyId > MaxLobbyId {
+			w.boundPanic("lobby_id", "%d, at most %d", it.LobbyId, MaxLobbyId)
+		}
+		w.u8(it.LobbyId)
+		writePromoText(w, "popup_text", it.PopupText)
+		writePromoText(w, "nikki_grant_text", it.NikkiGrantText)
+		writePromoText(w, "nikki_pick_text", it.NikkiPickText)
+	}
+}
+
+func (m Promos) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalPromos(b []byte) (Promos, error) {
+	return decodeWith(b, func(r *rd) (m Promos) {
+		m.ZackCashPct = r.u16()
+		if r.err == nil && (m.ZackCashPct < MinZackCashPct || m.ZackCashPct > MaxZackCashPct) {
+			r.fail(ErrValue, "zack_cash_pct", "%d, allowed %d to %d", m.ZackCashPct, MinZackCashPct, MaxZackCashPct)
+		}
+		n := r.count("count", 0, MaxPromos)
+		if n == 0 {
+			return
+		}
+		m.Items = make([]PromoItem, n)
+		for i := range m.Items {
+			it := &m.Items[i]
+			it.Id = readPromoId(r)
+			it.Flags = r.u8()
+			if r.err == nil && it.Flags&^promoFlagsMask != 0 {
+				r.fail(ErrValue, "flags", "%#02x, allowed bits 0..2", it.Flags)
+			}
+			it.ZackCash = r.u32()
+			it.LobbyId = r.u8()
+			if r.err == nil && it.LobbyId > MaxLobbyId {
+				r.fail(ErrValue, "lobby_id", "%d, at most %d", it.LobbyId, MaxLobbyId)
+			}
+			it.PopupText = readPromoText(r, "popup_text")
+			it.NikkiGrantText = readPromoText(r, "nikki_grant_text")
+			it.NikkiPickText = readPromoText(r, "nikki_pick_text")
+		}
+		return
+	})
+}
+
+// PromoClaim is PROMO_CLAIM (type 62): id | stage.
+type PromoClaim struct {
+	Id    string `wire:"id"`
+	Stage uint8  `wire:"stage"`
+}
+
+func (m PromoClaim) encode(w *wr) {
+	writePromoId(w, m.Id)
+	if m.Stage != PromoStagePopup && m.Stage != PromoStageLobby {
+		w.boundPanic("stage", "%d, allowed %d or %d", m.Stage, PromoStagePopup, PromoStageLobby)
+	}
+	w.u8(m.Stage)
+}
+
+func (m PromoClaim) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalPromoClaim(b []byte) (PromoClaim, error) {
+	return decodeWith(b, func(r *rd) (m PromoClaim) {
+		m.Id = readPromoId(r)
+		m.Stage = r.u8()
+		if r.err == nil && m.Stage != PromoStagePopup && m.Stage != PromoStageLobby {
+			r.fail(ErrValue, "stage", "%d, allowed %d or %d", m.Stage, PromoStagePopup, PromoStageLobby)
+		}
 		return
 	})
 }
