@@ -167,6 +167,22 @@ static const MessageVector kMessageVectors[] = {
         "b1b2b3b4b5b6b7b8aa0201000e00c1c2c3c4c5c6c7c8c9cacbcccdce",
         "{\"sid\":\"b1b2b3b4b5b6b7b8\",\"number\":66218,\"catalog\":\"c1c2c3c4c5c6c7c8c9cacbcccdce\"}",
         ""},
+    {"promo_list", "tcp", 60,
+        "",
+        "{}",
+        ""},
+    {"promos", "tcp", 61,
+        "9600010c686f6c696461792d323032360710270000072c00486170707920486f6c696461797321202b31302c30303020"
+        "5a61636b204361736820e2809420656e6a6f79211d0057656c636f6d6520746f2074686520486f6c69646179204c6f62"
+        "6279211700486f6c69646179204c6f6262792073656c65637465642e",
+        "{\"zack_cash_pct\":150,\"items\":[{\"id\":\"holiday-2026\",\"flags\":7,\"zack_cash\":10000,\"lobby_id\":7,\"pop"
+        "up_text\":\"Happy Holidays! +10,000 Zack Cash \\u2014 enjoy!\",\"nikki_grant_text\":\"Welcome to the Ho"
+        "liday Lobby!\",\"nikki_pick_text\":\"Holiday Lobby selected.\"}]}",
+        ""},
+    {"promo_claim", "tcp", 62,
+        "0c686f6c696461792d3230323601",
+        "{\"id\":\"holiday-2026\",\"stage\":1}",
+        ""},
     {"udp_hello0", "udp", 1,
         "4434524d0101563412000000000000000000000000000000000000000000000000000000000000000000000000000000"
         "00000000000000000000000000000000",
