@@ -148,6 +148,7 @@ constexpr AliasEntry kSettingAliases[] = {
     {"async_shader_compilation", "gpu.xenos.async_shader_compilation"},
     {"store_shaders", "gpu.xenos.store_shaders"},
     {"half_pixel_offset", "gpu.xenos.half_pixel_offset"},
+    {"draw_resolution_scale_threshold", "gpu.xenos.draw_resolution_scale_threshold"},
     {"gpu_upload_prefetch", "gpu.xenos.gpu_upload_prefetch"},
     {"gpu_submit_snapshot", "gpu.xenos.gpu_submit_snapshot"},
     {"gpu_submit_snapshot_check", "gpu.xenos.gpu_submit_snapshot_check"},
