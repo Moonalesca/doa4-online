@@ -677,12 +677,12 @@ static void TestRandomRow() {
   CHECK(!sw::IsRandomRow(false, false, 4, 5));
   CHECK(!sw::IsRandomRow(false, false, 24, 25));
 
-  // Scrolling ListWindow to cursor = count - 1 puts RANDOM at the bottom of the 15-row window.
+  // Scrolling ListWindow to cursor = count - 1 puts RANDOM at the bottom of the 13-row window.
   {
     const uint32_t count = 25;
     const sw::ListView v = sw::ListWindow(false, count - 1, 0, 0, count - 1, count, 0);
     CHECK(!v.row_is_list);
-    CHECK(v.first == 10 && v.end == 25 && v.highlight == 24);
+    CHECK(v.first == 12 && v.end == 25 && v.highlight == 24);
     CHECK(!sw::IsRandomRow(true, v.row_is_list, v.first, count));
     CHECK(sw::IsRandomRow(true, v.row_is_list, v.end - 1, count));
     CHECK(sw::IsRandomRow(true, v.row_is_list, v.highlight, count));

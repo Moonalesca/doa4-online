@@ -326,7 +326,7 @@ const doa4::rpo::gate::RetailMax& RetailMaxOrNone() {
 // The windowed list (Task 13): switched on once in a lobby / DOA ONLINE process before guest code runs.
 std::atomic<bool> g_select_window{false};
 
-// Per-character RANDOM costume slot: enabled whenever the 15-row select window drawer is installed (every normal
+// Per-character RANDOM costume slot: enabled whenever the 13-row select window drawer is installed (every normal
 // offline launch and DOA ONLINE process) and not in a legacy 0.3.8 direct-netplay match process.
 bool RandomCostumeSlotEnabled() {
   return !doa4::np::Online() && g_select_window.load(std::memory_order_acquire);
