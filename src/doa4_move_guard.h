@@ -148,6 +148,53 @@ inline bool CamCycleHasNoHumanPad(uint8_t mode, const uint8_t human_flags[4]) {
   return human_flags[0] == 0 && human_flags[1] == 0 && human_flags[2] == 0 && human_flags[3] == 0;
 }
 
+// sub_8250A7B0 (fighter_PlaceAfterReaction): places an entering Tag partner at the stage edge in move 0x3B / 0xEC
+// (state flag 0x1D) and sets 0x82FCC93E = 1 until that move exits. On multi-tier non-Tag stages unlocked by
+// doa4_tag_all_stages (e.g. DOATEC Great Hall), the outgoing fighter can leave stage-fall / stage-transition state
+// behind on the side slot:
+// - 0x83033B94 + side*0x9C (stage fall sub-state 0/1/2): when nonzero, sub_82424B98 skips move 0x3B jump-in physics,
+//   freezing the incoming fighter forever while 0x82FCC93E stays 1 (timer stopped, Start menu disabled, enemy idling).
+// - 0x831019EC + side*0x250 (stage-edge / transition state): when nonzero, sub_82510EF8 skips sub_82511C40 so move
+//   0x3B cannot exit.
+// - 0x831019F1 + side*0x250 (ground-check bypass): when nonzero, sub_824275B8 skips landing.
+// - 0x83101660 (be32 stage-transition active side, 0xFFFFFFFF = none): when equal to side (0 or 1), sub_824275B8 skips
+//   landing, and during Tag-KO entry (phase 1) sub_824F74C0 does not run to advance it.
+// Official Tag stages never set these fields, so clearing them on the entering side is a no-op there and deterministic
+// across peers (all four live in the rollback/netplay state image).
+inline constexpr uint32_t kStageFallOffset = 0x54u;          // 0x83033B94 + side * 0x9C
+inline constexpr uint32_t kStageEdgeAddr = 0x831019ECu;      // + side * 0x250
+inline constexpr uint32_t kGroundBypassAddr = 0x831019F1u;   // + side * 0x250
+inline constexpr uint32_t kStageTransSideAddr = 0x83101660u; // be32: 0/1 = active side, 0xFFFFFFFF = none
+
+template <class Mem, class Put>
+bool ClearStaleStageTransitionForTagEntry(const Mem& mem, Put put, uint32_t side) {
+  if (side >= 2u) return false;
+  bool cleared = false;
+  const uint32_t fall_addr = kFighters + side * kFighterSize + kStageFallOffset;
+  if (mem(fall_addr) != 0) {
+    put(fall_addr, uint8_t(0));
+    cleared = true;
+  }
+  const uint32_t edge_addr = kStageEdgeAddr + side * kHitInfoStride;
+  if (mem(edge_addr) != 0) {
+    put(edge_addr, uint8_t(0));
+    cleared = true;
+  }
+  const uint32_t bypass_addr = kGroundBypassAddr + side * kHitInfoStride;
+  if (mem(bypass_addr) != 0) {
+    put(bypass_addr, uint8_t(0));
+    cleared = true;
+  }
+  if (detail::Be32(mem, kStageTransSideAddr) == side) {
+    put(kStageTransSideAddr + 0, uint8_t(0xFF));
+    put(kStageTransSideAddr + 1, uint8_t(0xFF));
+    put(kStageTransSideAddr + 2, uint8_t(0xFF));
+    put(kStageTransSideAddr + 3, uint8_t(0xFF));
+    cleared = true;
+  }
+  return cleared;
+}
+
 // The empty record in a block of kEmptyBlockSize guest bytes: put(address, byte) writes one guest byte.
 template <class Put>
 void FillEmptyRecord(uint32_t block, Put put) {

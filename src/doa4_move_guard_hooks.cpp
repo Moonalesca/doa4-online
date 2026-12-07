@@ -25,6 +25,7 @@ extern "C" {
 REX_EXTERN(__imp__sub_82322120);
 REX_EXTERN(__imp__sub_82504418);
 REX_EXTERN(__imp__sub_82504500);
+REX_EXTERN(__imp__sub_8250A7B0);
 }
 
 namespace {
@@ -143,4 +144,19 @@ REX_HOOK_RAW(sub_82322120) {
     return;
   }
   __imp__sub_82322120(ctx, base);
+}
+
+// sub_8250A7B0 (fighter_PlaceAfterReaction): clear stale multi-tier stage-fall / stage-transition state on the entering
+// side so Tag-in move 0x3B / 0xEC physics and landing always run on non-Tag stages (doa4_tag_all_stages).
+REX_HOOK_RAW(sub_8250A7B0) {
+  const uint32_t side = ctx.r3.u32;
+  if (On() && mg::ClearStaleStageTransitionForTagEntry(
+                  GuestMem{base}, [base](uint32_t a, uint8_t v) { base[a] = v; }, side)) {
+    static std::atomic<uint32_t> tag_lines{0};
+    if (tag_lines.fetch_add(1, std::memory_order_relaxed) < kDetailLines) {
+      REXLOG_WARN("[doa4][MOVEGUARD] tag-entry: cleared stale stage-transition state for side {} (caller {:#010x})",
+                  side, uint32_t(ctx.lr));
+    }
+  }
+  __imp__sub_8250A7B0(ctx, base);
 }

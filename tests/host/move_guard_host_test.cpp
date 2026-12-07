@@ -228,6 +228,34 @@ int main() {
     CHECK(!mg::AnswersDamageExtra(m, p, 7));
     CHECK(!mg::AnswersDamageExtra(m, p, 15));
   }
+  {  // 8.3: sub_8250A7B0 Tag-entry stale multi-tier stage-transition guard (doa4_tag_all_stages softlock)
+    Mem m;
+    auto put = [&m](uint32_t a, uint8_t v) { m.Put8(a, v); };
+    // Clean state (official Tag stage): no-op, returns false.
+    m.Put32(mg::kStageTransSideAddr, 0xFFFFFFFFu);
+    CHECK(!mg::ClearStaleStageTransitionForTagEntry(m, put, 0));
+    CHECK(!mg::ClearStaleStageTransitionForTagEntry(m, put, 1));
+    CHECK(!mg::ClearStaleStageTransitionForTagEntry(m, put, 2));  // OOB side ignored
+    // Stale stage-fall / edge / bypass / active-side on side 0: cleared without touching side 1.
+    m.Put8(kRec0 + 0 * kRecSize + mg::kStageFallOffset, 2);
+    m.Put8(mg::kStageEdgeAddr + 0 * mg::kHitInfoStride, 1);
+    m.Put8(mg::kGroundBypassAddr + 0 * mg::kHitInfoStride, 1);
+    m.Put32(mg::kStageTransSideAddr, 0u);
+    m.Put8(kRec0 + 1 * kRecSize + mg::kStageFallOffset, 2);  // side 1 must stay untouched when side 0 enters
+    CHECK(mg::ClearStaleStageTransitionForTagEntry(m, put, 0));
+    CHECK(m(kRec0 + 0 * kRecSize + mg::kStageFallOffset) == 0);
+    CHECK(m(mg::kStageEdgeAddr + 0 * mg::kHitInfoStride) == 0);
+    CHECK(m(mg::kGroundBypassAddr + 0 * mg::kHitInfoStride) == 0);
+    CHECK(m(mg::kStageTransSideAddr + 0) == 0xFF && m(mg::kStageTransSideAddr + 3) == 0xFF);
+    CHECK(m(kRec0 + 1 * kRecSize + mg::kStageFallOffset) == 2);
+    // Calling again on side 0 is now a no-op; side 1 clears its own stale state (and leaves kStageTransSideAddr alone
+    // when it holds another value).
+    CHECK(!mg::ClearStaleStageTransitionForTagEntry(m, put, 0));
+    m.Put32(mg::kStageTransSideAddr, 3u);
+    CHECK(mg::ClearStaleStageTransitionForTagEntry(m, put, 1));
+    CHECK(m(kRec0 + 1 * kRecSize + mg::kStageFallOffset) == 0);
+    CHECK(m(mg::kStageTransSideAddr + 3) == 3u);
+  }
   if (g_failures) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;
