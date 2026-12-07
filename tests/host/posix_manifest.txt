@@ -37,6 +37,7 @@
 #   Linux line uses -std=c++23 like every other and has no such second compile.
 
 afs_overlay | tests/host/afs_overlay_host_test.cpp src/doa4_afs_overlay.cpp |
+alpha_colours | tests/host/alpha_colours_host_test.cpp src/doa4_colour_costumes.cpp src/doa4_library.cpp src/doa4_suits.cpp src/doa4_suits_manifest.cpp src/doa4_tweaks.cpp src/doa4_afs_overlay.cpp src/doa4_costumes.cpp src/doa4_file_rows.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp |
 alpha_select | tests/host/alpha_select_host_test.cpp |
 archive_grow | tests/host/archive_grow_host_test.cpp src/doa4_archive_grow.cpp |
 backup | tests/host/backup_host_test.cpp src/doa4_backup.cpp |
@@ -49,6 +50,7 @@ doa2u_eyes | tests/host/doa2u_eyes_host_test.cpp src/doa4_doa2u_eyes.cpp | -D_GL
 doa2u_import_disc | tests/host/doa2u_import_disc_host_test.cpp src/doa4_doa2u_import_disc.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_import_flow | tests/host/doa2u_import_flow_host_test.cpp src/doa4_doa2u_import_flow.cpp src/doa4_doa2u_import_runner.cpp src/doa4_doa2u_importer_get.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_import_runner | tests/host/doa2u_import_runner_host_test.cpp src/doa4_doa2u_import_runner.cpp | -D_GLIBCXX_ASSERTIONS
+doa2u_import_swap | tests/host/doa2u_import_swap_host_test.cpp src/doa4_doa2u_import_swap.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_neck | tests/host/doa2u_neck_host_test.cpp src/doa4_doa2u_neck.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_portrait | tests/host/doa2u_portrait_host_test.cpp src/doa4_doa2u_portrait.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_importer_get | tests/host/doa2u_importer_get_host_test.cpp src/doa4_doa2u_importer_get.cpp | -D_GLIBCXX_ASSERTIONS
@@ -60,6 +62,8 @@ idle_wait | tests/host/idle_wait_host_test.cpp |
 intro_skip | tests/host/intro_skip_host_test.cpp src/doa4_intro_skip.cpp |
 lagtrace | tests/host/lagtrace_host_test.cpp src/doa4_lagtrace.cpp |
 launcher | tests/host/launcher_host_test.cpp | -D_GLIBCXX_ASSERTIONS
+library | tests/host/library_host_test.cpp src/doa4_library.cpp src/doa4_suits.cpp src/doa4_afs_overlay.cpp src/doa4_costumes.cpp src/doa4_file_rows.cpp src/doa4_suits_manifest.cpp src/doa4_tweaks.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp |
+library_layout | tests/host/library_layout_host_test.cpp src/doa4_library_layout.cpp src/doa4_library.cpp src/doa4_suits.cpp src/doa4_afs_overlay.cpp src/doa4_costumes.cpp src/doa4_file_rows.cpp src/doa4_suits_manifest.cpp src/doa4_tweaks.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp |
 move_guard | tests/host/move_guard_host_test.cpp |
 np_core | tests/host/np_core_host_test.cpp src/net/np_core.cpp |
 np_lanes | tests/host/np_lanes_host_test.cpp src/net/np_lanes_pure.cpp | -D_GLIBCXX_ASSERTIONS
@@ -104,6 +108,8 @@ rpo_match | tests/host/rpo_match_host_test.cpp src/retail/rpo_match.cpp | -D_GLI
 rpo_paths | tests/host/rpo_paths_host_test.cpp src/retail/rpo_paths.cpp | -D_GLIBCXX_ASSERTIONS
 rpo_ready | tests/host/rpo_ready_host_test.cpp src/retail/rpo_ready.cpp | -D_GLIBCXX_ASSERTIONS
 select_window | tests/host/select_window_host_test.cpp src/doa4_select_window.cpp src/doa4_suits_labels.cpp src/doa4_afs_overlay.cpp | -D_GLIBCXX_ASSERTIONS
+setup_flow | tests/host/setup_flow_host_test.cpp src/doa4_setup_flow.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp |
+suitconv_fixes_posix | tests/host/suitconv_fixes_posix_test.cpp src/doa4_suitconv_num.cpp src/doa4_suitconv_sort.cpp src/doa4_suitconv_tpr.cpp src/doa4_suitconv_recipe.cpp src/doa4_suitconv_inputs.cpp src/doa4_suitconv_core.cpp src/doa4_suitconv_trace.cpp src/doa4_suitconv_catx.cpp src/doa4_suitconv_bust.cpp src/doa4_suitconv_waist.cpp src/doa4_suitconv_hands.cpp src/doa4_suitconv_cloth.cpp src/doa4_suitconv_gencloth.cpp src/doa4_suitconv_wrist.cpp src/doa4_suitconv_neck.cpp src/doa4_suitconv_chains.cpp src/doa4_suitconv_hair.cpp src/doa4_suitconv.cpp src/doa4_afs_overlay.cpp src/doa4_xdvdfs.cpp src/doa4_gamefiles.cpp | -march=x86-64-v2 -mno-fma -ffp-contract=off -fno-fast-math -fno-math-errno
 suits_bust | tests/host/suits_bust_test.cpp | -I src
 suits_import_flow | tests/host/suits_import_flow_host_test.cpp src/doa4_suits_import_flow.cpp |
 suits_manifest | tests/host/suits_manifest_host_test.cpp src/doa4_suits_manifest.cpp |
@@ -115,11 +121,9 @@ update_notice | tests/host/update_notice_host_test.cpp src/doa4_update_notice.cp
 updater_refusal | tests/host/updater_refusal_host_test.cpp src/doa4_updater.cpp src/doa4_sha256.cpp src/net/np_rules.cpp src/net/np_wire.cpp | -D_GLIBCXX_ASSERTIONS -D_CRT_SECURE_NO_WARNINGS -DDOA4_UPDATER_HOST_TEST -pthread
 vanilla | tests/host/vanilla_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 
-!alpha_colours | other: an include that is in no repo folder (src/doa4_gamefiles.cpp:9 crypto/TinySHA1.hpp)
 !colour_costumes | windows header: tests/host/colour_costumes_host_test.cpp:57 windows.h
 !colourgen | other: multi-step build (6 compile lines)
 !d3d12_intel_policy | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\src
-!doa2u_import_swap | other: an include that is in no repo folder (src/doa4_gamefiles.cpp:9 crypto/TinySHA1.hpp)
 !doa2u_importer_unpack | other: multi-step build (2 compile lines)
 !doa2u_runtime | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\simde, %REXSDK_DIR%\thirdparty\fmt\include, %REXSDK_DIR%\thirdparty\spdlog\include
 !dot_product | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\simde, %REXSDK_DIR%\thirdparty\fmt\include, %REXSDK_DIR%\thirdparty\spdlog\include
@@ -130,8 +134,6 @@ vanilla | tests/host/vanilla_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 !gamefiles | windows header: tests/host/gamefiles_host_test.cpp:7 windows.h
 !hotkeys | needs the SDK: ../rexglue-sdk/thirdparty/tomlplusplus/include
 !language | needs the SDK: ../rexglue-sdk/thirdparty/tomlplusplus/include
-!library | other: an include that is in no repo folder (src/doa4_gamefiles.cpp:9 crypto/TinySHA1.hpp)
-!library_layout | other: an include that is in no repo folder (src/doa4_gamefiles.cpp:9 crypto/TinySHA1.hpp)
 !np_exec | windows header: tests/host/np_exec_host_test.cpp:22 windows.h
 !np_files | windows header: tests/host/np_files_host_test.cpp:21 windows.h
 !np_gateway | windows header: tests/host/np_gateway_host_test.cpp:4 windows.h
@@ -164,11 +166,9 @@ vanilla | tests/host/vanilla_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 !rpo_stats | other: multi-step build (2 compile lines)
 !rpo_unsent | windows header: tests/host/rpo_unsent_host_test.cpp:32 process.h
 !rpo_wire | other: multi-step build (2 compile lines)
-!setup_flow | other: an include that is in no repo folder (src/doa4_gamefiles.cpp:9 crypto/TinySHA1.hpp)
 !setup_win | windows header: tests/host/setup_win_host_test.cpp:7 windows.h
 !speakers | needs the SDK: ../rexglue-sdk/thirdparty/tomlplusplus/include
 !suitconv_convert | windows header: tests/host/suitconv_synth.h:7 windows.h
-!suitconv_fixes_posix | other: an include that is in no repo folder (src/doa4_gamefiles.cpp:9 crypto/TinySHA1.hpp)
 !suitconv_golden | windows header: tests/host/suitconv_synth.h:7 windows.h
 !suitconv_inputs | windows header: tests/host/suitconv_synth.h:7 windows.h
 !suitconv_job | windows header: tests/host/suitconv_synth.h:7 windows.h
