@@ -306,6 +306,22 @@ int main() {
     CHECK(px(77, 33)[0] > 150);  // between two teeth
   }
 
+  {  // the quit prompt's question
+    const auto put = [&](uint32_t at, const std::u16string& t) {
+      for (size_t i = 0; i <= t.size(); ++i) {
+        const char16_t c = i < t.size() ? t[i] : 0;
+        g.bytes[at + 2 * i] = uint8_t(c >> 8);
+        g.bytes[at + 2 * i + 1] = uint8_t(c);
+      }
+    };
+    put(0x40100000, u"The current progress will be lost.\nAre you sure you want to quit?");
+    CHECK(ReadUtf16(&g, ms::QuestionOf(g.View(), 0x40100000)) == u"Are you sure you want to quit?");
+    put(0x40100200, u"\u73FE\u5728\u3001\u7D42\u4E86");
+    CHECK(ReadUtf16(&g, ms::QuestionOf(g.View(), 0x40100200)) == u"\u7D42\u4E86");
+    put(0x40100400, u"Quit?");
+    CHECK(ms::QuestionOf(g.View(), 0x40100400) == 0x40100400);
+  }
+
   {  // the quit prompt
     const uint32_t pad1 = ms::kPads + ms::kPadStride * 1 + ms::kPadPressed;
     CHECK(!ms::PromptOpen() && ms::Poll(g.View()) == ms::Answer::kNone);

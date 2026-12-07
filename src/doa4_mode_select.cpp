@@ -727,6 +727,16 @@ void OpenPrompt() { g_prompt.store(1, std::memory_order_relaxed); }
 bool PromptOpen() { return g_prompt.load(std::memory_order_relaxed) != 0; }
 void ClosePrompt() { g_prompt.store(0, std::memory_order_relaxed); }
 
+uint32_t QuestionOf(const GuestBytes& guest, uint32_t text) {
+  for (uint32_t i = 0; i < 256; ++i) {
+    const uint32_t at = text + 2 * i;
+    const uint32_t c = uint32_t(guest.Read(at)) << 8 | guest.Read(at + 1);
+    if (c == 0) break;
+    if (c == 0x000A || c == 0x3001 || c == 0xFF0C) return at + 2;
+  }
+  return text;
+}
+
 Answer Poll(const GuestBytes& guest) {
   const int state = g_prompt.load(std::memory_order_relaxed);
   if (state == 0) return Answer::kNone;

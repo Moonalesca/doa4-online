@@ -38,8 +38,8 @@
 // - The quit prompt is the game's own: the Controller page of OPTIONS asks "discard changes?" the same way
 //   (sub_8251DA10). sub_823B2CD0(buffer 0 = its own, 65, 301, 66, 302) writes the legend "(A) Yes (B) No", and
 //   sub_823B26D8(3, 5, text, legend, 0) opens the message window with it (type 3: the help line's type 0 calls are ignored
-//   while it is up). The text is the game's string 0x23 ("The current progress will be lost. Are you sure you want to
-//   quit?", in all eight languages). While it is open, the hook on MODE SELECT's input sub_8252F680 returns 0 (no input,
+//   while it is up). The text is the question of the game's string 0x23 (QuestionOf: "Are you sure you want to quit?",
+//   in all eight languages). While it is open, the hook on MODE SELECT's input sub_8252F680 returns 0 (no input,
 //   so the carousel stays) and, once a frame, reads the four pads' pressed words (0x830366E0 + 44 * pad + 8) as the
 //   Controller page does (sub_8251CD48 / sub_8251CE58): A (0x10) = Yes, with sound 60; B (0x20) = No, with sound 5.
 //   Either closes the window (sub_823B29B8(0)); Yes then asks the app to close the game.
@@ -106,7 +106,7 @@ inline constexpr uint32_t kPictureX = 380, kPictureY = 256, kPictureSize = 128; 
 inline constexpr uint32_t kPcPictureX = 380, kPcPictureY = 384;                    // the gear, below it
 
 // The quit prompt (the game's message window and pads).
-inline constexpr uint32_t kQuitPromptText = 0x23;  // "The current progress will be lost.\nAre you sure you want to quit?"
+inline constexpr uint32_t kQuitPromptText = 0x23;  // "The current progress will be lost.\nAre you sure you want to quit?"; its question is shown
 inline constexpr uint32_t kYesText = 301, kNoText = 302;
 inline constexpr uint32_t kButtonA = 65, kButtonB = 66;  // the legend's button glyphs
 inline constexpr uint32_t kPromptType = 3, kPromptPriority = 5;
@@ -197,6 +197,11 @@ void Run(Action action);
 // the answer from the pads' pressed words: nothing on the first frame (the press that chose QUIT GAME), then Yes for A,
 // No for B (A wins when both). A Yes or No closes it here; the hook closes the window. UseTable (each entry to MODE
 // SELECT) closes it too.
+// The question of the game's string 0x23 at `text` (UTF-16BE): what follows its first line break, or in Japanese and
+// Chinese (one line) its first comma (U+3001, U+FF0C); the whole string when there is none. "The current progress will
+// be lost.\nAre you sure you want to quit?" -> "Are you sure you want to quit?" (the game saves on the way to MODE
+// SELECT, so nothing is lost there).
+uint32_t QuestionOf(const GuestBytes& guest, uint32_t text);
 enum class Answer { kNone, kYes, kNo };
 void OpenPrompt();
 bool PromptOpen();

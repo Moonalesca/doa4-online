@@ -37,7 +37,7 @@ void PlaySound(PPCContext& __restrict ctx, uint8_t* base, uint32_t id) {
 }
 
 // Opens the quit prompt: the legend "(A) Yes (B) No" in the window's own buffer, then the message window (type 3) with the
-// game's string 0x23 in the game's language.
+// question of the game's string 0x23 in the game's language.
 void OpenQuitPrompt(PPCContext& __restrict ctx, uint8_t* base) {
   namespace ms = doa4::mode_select;
   ctx.r3.u64 = 0;
@@ -50,7 +50,7 @@ void OpenQuitPrompt(PPCContext& __restrict ctx, uint8_t* base) {
   ctx.r3.u64 = ms::kQuitPromptText;
   ctx.r4.u64 = 255;
   sub_82388170(ctx, base);  // through the help hook, which passes the game's ids on
-  const uint32_t text = ctx.r3.u32;
+  const uint32_t text = ms::QuestionOf(GuestOf(base), ctx.r3.u32);
   ctx.r3.u64 = ms::kPromptType;
   ctx.r4.u64 = ms::kPromptPriority;
   ctx.r5.u64 = text;
