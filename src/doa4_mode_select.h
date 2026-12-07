@@ -1,7 +1,7 @@
-// PC SETTINGS and QUIT GAME on MODE SELECT (the main menu), after the main-menu entries of the DOA2U recompilation
-// (github.com/NoRain211/doa2u-re, recomp-runtime/menu_quit.c): two more items in the game's own carousel, with labels
-// cut from the menu's own lettering, pictures of their own and help lines in the game's eight languages. PC SETTINGS opens
-// the mod's own settings page inside the game's OPTIONS screen (doa4_pc_settings.h); QUIT GAME asks first, with the game's own Yes / No prompt, then closes the game.
+// QUIT GAME on MODE SELECT (the main menu), after the main-menu entries of the DOA2U recompilation
+// (github.com/NoRain211/doa2u-re, recomp-runtime/menu_quit.c): one more item in the game's own carousel, with a label
+// cut from the menu's own lettering, a picture of its own and help lines in the game's eight languages. It asks first,
+// with the game's own Yes / No prompt, then closes the game. (PC SETTINGS is a row of OPTIONS: doa4_pc_settings.h.)
 //
 // What the game does (generated/default/dead_or_alive_4_recomp.19.cpp, default.xex Rev1):
 // - MODE SELECT's state is at kMenu (0x831037A0). Its init sub_8252DAB8 points kMenu+20 at the item table kGameTable
@@ -22,19 +22,16 @@
 //   pictures (spr.afs entries 6 and 7, normal and wide; 23 records; images 0-15 the 128x128 item pictures).
 //
 // What this does:
-// - At start-up (the overlay and Install, before any guest code runs): the captions file gets two labels in empty parts
-//   of image 3 (rows 416-447 and 448-479, right of RANKED MATCH and PLAYER MATCH), cut from the menu's own words:
-//   QUIT GAME = QUI of QUICK, the second T of SETTINGS, the end of SETTINGS, GA of GALLERY, ME of TIME; PC SETTINGS = P
-//   of PLAYER, C of QUICK, the end of SETTINGS, then SETTINGS whole, narrowed to fit its 218 columns (the draw widens it
-//   back, LabelStretch). Both picture files get two pictures (round badges like the game's own, drawn here: a gear for PC
-//   SETTINGS, a power symbol for QUIT GAME) in empty corners of image 17. Sheets 4 and 5 get extended copies of their tables with the new records, and a
-//   16-item table is allocated.
+// - At start-up (the overlay and Install, before any guest code runs): the captions file gets the label in an empty part
+//   of image 3 (rows 416-447, right of RANKED MATCH), cut from the menu's own words: QUIT GAME = QUI of QUICK, the second
+//   T of SETTINGS, the end of SETTINGS, GA of GALLERY, ME of TIME. Both picture files get the picture (a round badge like
+//   the game's own, drawn here: a power symbol) in an empty corner of image 17. Sheets 4 and 5 get extended copies of
+//   their tables with the new records, and a 15-item table is allocated.
 // - Every entry to MODE SELECT (UseTable, called from a copy of the init right after it writes the table and the count):
-//   the game's 14 items are copied into that table, PC SETTINGS and QUIT GAME after USER PROFILES (so, from STORY, LEFT
-//   reaches DOA ONLINE, then QUIT GAME, then PC SETTINGS), and kMenu+20 and kMenu+24 name it.
-// - A confirm on mode kPcMode or kQuitMode (the hook on sub_8252E058) returns -1, as for any mode above 13. PC SETTINGS asks
-//   the app for its action; QUIT GAME opens the prompt below. In an online session or a replay nothing is done: both games
-//   run the same confirm.
+//   the game's 14 items are copied into that table, QUIT GAME after USER PROFILES (so, from STORY, LEFT reaches DOA
+//   ONLINE, then QUIT GAME), and kMenu+20 and kMenu+24 name it.
+// - A confirm on mode kQuitMode (the hook on sub_8252E058) returns -1, as for any mode above 13, and opens the prompt
+//   below. In an online session or a replay nothing is done: both games run the same confirm.
 // - The quit prompt is the game's own: the Controller page of OPTIONS asks "discard changes?" the same way
 //   (sub_8251DA10). sub_823B2CD0(buffer 0 = its own, 65, 301, 66, 302) writes the legend "(A) Yes (B) No", and
 //   sub_823B26D8(3, 5, text, legend, 0) opens the message window with it (type 3: the help line's type 0 calls are ignored
@@ -43,7 +40,7 @@
 //   so the carousel stays) and, once a frame, reads the four pads' pressed words (0x830366E0 + 44 * pad + 8) as the
 //   Controller page does (sub_8251CD48 / sub_8251CE58): A (0x10) = Yes, with sound 60; B (0x20) = No, with sound 5.
 //   Either closes the window (sub_823B29B8(0)); Yes then asks the app to close the game.
-// - The help ids kPcHelp and kQuitHelp are answered by the hook on sub_82388170 with strings in guest memory.
+// - The help id kQuitHelp is answered by the hook on sub_82388170 with strings in guest memory.
 // If anything does not look as measured, nothing is installed: the game's own menu, with a line in the log.
 //
 // Pure C++ over GuestBytes and afs::Source (no rex includes), so host tests build it.
@@ -76,17 +73,13 @@ inline constexpr uint32_t kMenuCount = kMenu + 24;  // its items
 inline constexpr uint32_t kGameTable = 0x82C33428;
 inline constexpr uint32_t kGameItems = 14;
 inline constexpr uint32_t kItemSize = 28;
-inline constexpr uint32_t kInsertAt = 12;  // ours go before this game item (BATTLE VIEWER; USER PROFILES is 11)
-inline constexpr uint32_t kItems = kGameItems + 2;
+inline constexpr uint32_t kInsertAt = 12;  // ours goes before this game item (BATTLE VIEWER; USER PROFILES is 11)
+inline constexpr uint32_t kItems = kGameItems + 1;
 
-inline constexpr uint32_t kPcMode = 14;
 inline constexpr uint32_t kQuitMode = 15;
-inline constexpr uint32_t kPcCaption = 0x40062;    // sheet 4 record 98
-inline constexpr uint32_t kQuitCaption = 0x40063;  // sheet 4 record 99
+inline constexpr uint32_t kQuitCaption = 0x40062;  // sheet 4 record 98
 inline constexpr uint32_t kQuitPicture = 0x50017;  // sheet 5 record 23
-inline constexpr uint32_t kPcPicture = 0x50018;    // sheet 5 record 24
-inline constexpr uint32_t kPcHelp = 0x7F00;        // past the game's 1063 string ids
-inline constexpr uint32_t kQuitHelp = 0x7F01;
+inline constexpr uint32_t kQuitHelp = 0x7F01;      // past the game's 1063 string ids
 inline constexpr uint32_t kLanguages = 8;          // ja en fr de it es zh-TW ko
 
 // The sprite sheets.
@@ -98,12 +91,10 @@ inline constexpr uint32_t kCaptionRecords = 98;
 inline constexpr uint32_t kPictureRecords = 23;
 inline constexpr uint32_t kRecordSize = 12;
 
-// The labels' cells in image 3 of the captions file, and the picture's in image 17 of both picture files.
+// The label's cell in image 3 of the captions file, and the picture's in image 17 of both picture files.
 inline constexpr uint32_t kQuitLabelX = 300, kQuitLabelY = 416;
-inline constexpr uint32_t kPcLabelX = 294, kPcLabelY = 448, kPcLabelWidth = 218;
 inline constexpr uint32_t kLabelHeight = 32;
-inline constexpr uint32_t kPictureX = 380, kPictureY = 256, kPictureSize = 128;  // the quit picture
-inline constexpr uint32_t kPcPictureX = 380, kPcPictureY = 384;                    // the gear, below it
+inline constexpr uint32_t kPictureX = 380, kPictureY = 256, kPictureSize = 128;
 
 // The quit prompt (the game's message window and pads).
 inline constexpr uint32_t kQuitPromptText = 0x23;  // "The current progress will be lost.\nAre you sure you want to quit?"; its question is shown
@@ -125,16 +116,14 @@ struct Record {
 struct Art {
   std::shared_ptr<const afs::Overlay> overlay;
   uint32_t quit_label_width = 0;  // columns of QUIT GAME in its cell
-  uint32_t pc_label_width = 0;    // PC SETTINGS as composed, before narrowing to kPcLabelWidth
 };
 
-// Writes both labels into the captions file (spr.afs entry 5). "" or why not (the file is then unchanged).
-std::string ComposeLabels(std::vector<uint8_t>* xpr, uint32_t* quit_width, uint32_t* pc_width);
-// Writes both pictures into a picture file (entry 6 or 7). "" or why not (the file is then unchanged).
+// Writes the label into the captions file (spr.afs entry 5). "" or why not (the file is then unchanged).
+std::string ComposeLabels(std::vector<uint8_t>* xpr, uint32_t* quit_width);
+// Writes the picture into a picture file (entry 6 or 7). "" or why not (the file is then unchanged).
 std::string DrawPictures(std::vector<uint8_t>* xpr);
-// The pictures as RGBA (kPictureSize squared, row by row), before they are fitted to a file's palette.
+// The picture as RGBA (kPictureSize squared, row by row), before it is fitted to a file's palette.
 std::vector<uint8_t> QuitPictureRgba();
-std::vector<uint8_t> PcPictureRgba();
 
 // spr.afs with entries 5, 6 and 7 replaced, on top of `over` (the overlay spr.afs is already served through) or the game
 // folder's own spr.afs; art.overlay is null with *error when any of the three cannot be redrawn.
@@ -142,13 +131,13 @@ Art BuildArt(const std::filesystem::path& game_root, std::shared_ptr<const afs::
 Art BuildArtFrom(std::shared_ptr<const afs::Source> spr, std::string* error);
 
 // The line two players compare when one joins the other (as title_word::FilesLine): "mode-select=<16 hex digits>\n",
-// a digest of the three files as served, or "mode-select=none\n" without the items. The items, their table and the art
+// a digest of the three files as served, or "mode-select=none\n" without the item. The item, its table and the art
 // sit in guest memory, so one PC without them is a refused join that says so.
 std::string FilesLine(const afs::Overlay* overlay);
 
 // ---- The guest (before any guest code runs) ----
 
-// "" if the game's item table, the two sheet pointers and the records the labels are cut from are what was measured, or why
+// "" if the game's item table, the two sheet pointers and the records the label is cut from are what was measured, or why
 // not. Nothing is written.
 std::string CheckGuest(const GuestBytes& guest);
 
@@ -156,8 +145,8 @@ using AllocFn = std::function<uint32_t(uint32_t size)>;
 
 // After CheckGuest: the extended sheet tables (pointer words rewritten), the item table and the help strings. "" or why
 // not; on failure nothing the game reads has changed (a pointer word is written only once its table is complete).
-// The widths are Art's.
-std::string Install(const GuestBytes& guest, const AllocFn& alloc, uint32_t quit_label_width, uint32_t pc_label_width);
+// The width is Art's.
+std::string Install(const GuestBytes& guest, const AllocFn& alloc, uint32_t quit_label_width);
 
 // Host tests only: forgets Install (the guest memory is the test's).
 void ResetForTest();
@@ -166,14 +155,11 @@ void ResetForTest();
 bool Installed();
 uint32_t ItemTable();
 
-// The two items as Install writes them (exposed for the tests).
-std::vector<uint8_t> PcItem();
+// The item as Install writes it (exposed for the tests).
 std::vector<uint8_t> QuitItem();
-// The records Install adds (sheet 4 records 98 and 99, sheet 5 records 23 and 24).
-Record PcCaptionRecord(uint32_t pc_label_width);
+// The records Install adds (sheet 4 record 98, sheet 5 record 23).
 Record QuitCaptionRecord(uint32_t quit_label_width);
 Record QuitPictureRecord();
-Record PcPictureRecord();
 // The help line for an id and a language (0-7), UTF-16 code units; empty for any other id. A language past 7 reads English.
 std::u16string HelpText(uint32_t id, uint32_t language);
 
@@ -186,7 +172,7 @@ uint32_t UseTable(const GuestBytes& guest);
 
 // ---- The hooks ----
 
-enum class Action { kNone, kPcSettings, kQuit };
+enum class Action { kNone, kQuit };
 // The action a confirmed mode asks for.
 Action ActionFor(uint32_t mode);
 // What the app does for an action (UI work goes through its UI thread). Null: nothing.
@@ -212,10 +198,5 @@ void ClosePrompt();
 // language: 255 = the game's language (read from guest memory as the original does).
 std::optional<uint32_t> HelpString(const GuestBytes& guest, uint32_t id, uint32_t language);
 
-// The width factor the draw applies to a caption (PC SETTINGS is stored narrowed): 1 for every other sprite, and before
-// Install.
-float LabelStretch(uint32_t sprite);
-// The factor for PC SETTINGS composed `pc_label_width` columns wide (stored in kPcLabelWidth when wider).
-float LabelStretchFor(uint32_t pc_label_width);
 
 }  // namespace doa4::mode_select

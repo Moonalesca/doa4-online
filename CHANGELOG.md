@@ -3,12 +3,13 @@
 ## Unreleased
 
 ### Added
-- **PC SETTINGS and QUIT GAME on the main menu:** MODE SELECT gets two new items between DOA ONLINE and STORY.
-  **PC SETTINGS** opens a native settings page inside the game's own OPTIONS screen (Display, Graphics, Audio, Game
-  and Controls, plus a More Settings row that opens the Esc menu for everything else), and **QUIT GAME** asks with the game's own Yes / No prompt before it closes the
-  game. Each has its own label, picture (a gear for PC SETTINGS, a power symbol for QUIT GAME) and help line, in every
-  game language. Both do nothing during an online match or a replay. Adapted from the main
-  menu's PC Settings and Quit options in [NoRain211/doa2u-re](https://github.com/NoRain211/doa2u-re).
+- **PC SETTINGS in OPTIONS and QUIT GAME on the main menu:** The game's OPTIONS screen gets a **PC SETTINGS** row
+  between WARNING and EXIT, labelled in the game's own lettering. It opens a native settings page (Display, Graphics,
+  Audio, Game and Controls, plus a More Settings row that opens the Esc menu for everything else). MODE SELECT gets a
+  **QUIT GAME** item between DOA ONLINE and STORY, with its own label, picture and help line in every game language; it
+  asks with the game's own Yes / No prompt before it closes the game, and does nothing during an online match or a
+  replay. Adapted from the PC Settings and Quit options in [NoRain211/doa2u-re](https://github.com/NoRain211/doa2u-re).
+- **Back closes the Esc menu:** a controller's Back button (View, Share / Create, Minus) closes the Esc menu.
 - **Earn extra and imported costumes:** A new box in the Esc menu's Extras tab (Extra costumes). When it's on, the DOAX2 swimsuits, the DOA2U outfits and the extra Helena, Kokoro and Christie costumes unlock one at a time, in list order, by clearing Story Mode or earning Time Attack awards with that character, as the game's own costumes do. Alpha-152's and Spartan-458's colour costumes stay as they were. Turning on an extra costume then no longer unlocks all of that character's costumes or Helena herself. Online matches are unchanged.
 - **Ultrawide (21:9 and 32:9):** Esc menu > Game > **Aspect ratio**. Widens the 3D view, switches sphere culling off and
   stretches the picture over the whole screen, while the HUD and menus stay 16:9 in the centre (fades and cutscene

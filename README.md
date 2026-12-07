@@ -311,16 +311,16 @@ The red **Quit Game** button at the top right asks first ("Quit the game?"):
 **Quit** closes the game, and **Cancel** (highlighted first) goes back to the menu. While a DOA2U or DOAX2
 costume import is running, the window also says that the import will stop and is offered again at the next start.
 
-The main menu (MODE SELECT) also has a **PC SETTINGS** item and a **QUIT GAME** item. **PC SETTINGS** opens a page in
-the game's own OPTIONS style with the most-used settings, in five groups: **Display** (display mode, VSync, FPS counter,
-aspect ratio), **Graphics** (render scale, frame rate, anti-aliasing, texture filtering, GPU uploads), **Audio** (volume,
-follow game speed, speakers), **Game** (skip intro, skippable endings, earn extra costumes, Discord status) and
-**Controls** (button prompts). Pick a group with **A**, change a value with left / right, and go back with **B**. The
-last row, **More Settings**, opens this Esc menu for everything else. Settings that can't change during an online match
-are skipped there, and the page's texts are English only for now. **QUIT GAME**
-first asks with the game's own prompt ("Are you sure you want to quit?";
-**A** Yes, **B** No). Both sit between DOA ONLINE and STORY and do nothing during an
-online match.
+The game's own OPTIONS screen also has a **PC SETTINGS** row, between WARNING and EXIT, with the most-used settings
+in the game's own style, in five groups: **Display** (display mode, VSync, FPS counter, aspect ratio), **Graphics**
+(render scale, frame rate, anti-aliasing, texture filtering, GPU uploads), **Audio** (volume, follow game speed,
+speakers), **Game** (skip intro, skippable endings, earn extra costumes, Discord status) and **Controls** (button
+prompts). Pick a group with **A**, change a value with left / right, and go back with **B**. The last row, **More
+Settings**, opens this Esc menu for everything else. Settings that can't change during an online match are skipped
+there, and the page's texts are English only for now.
+
+The main menu (MODE SELECT) also has a **QUIT GAME** item, between DOA ONLINE and STORY, which first asks with the game's
+own prompt ("Are you sure you want to quit?"; **A** Yes, **B** No). It does nothing during an online match.
 
 **Game**, from the top:
 - **Display mode:** Windowed, Borderless fullscreen, or Exclusive fullscreen (experimental). The note
@@ -463,6 +463,9 @@ menu drives it:
   new button, click its row, then press the button (**A** or any other).
 - On a Series controller the **Share** button, and on a PS controller the touchpad, open and close the
   menu too.
+- **Back** (**View** on a Series controller, **Share** or **Create** on a PS controller, **Minus** on a Switch
+  controller) closes the menu. It doesn't open it, because the game uses that button. While a row waits for a button
+  to be pressed, Back is taken as that button instead.
 - Windows' Xbox Game Bar may open on the same button. Turn it off in **Settings > Gaming > Xbox Game Bar**
   ("Open Xbox Game Bar using this button on a controller"). Steam's overlay can also take the button when the
   game is started through Steam: turn off its controller shortcut in Steam's settings (**Settings >
@@ -586,8 +589,8 @@ Report bugs on the [Issues page](https://github.com/Dwreckgg/doa4-online/issues)
 - cambion0685 (Discord): the DOA2U model editor and import tool that let us bring the DOA2U costumes into DOA4.
   The costume import runs the editor's conversion engine, and the code that draws the costumes in game is built on
   their work. Used with their permission.
-- [NoRain211/doa2u-re](https://github.com/NoRain211/doa2u-re): the idea and reference for the main menu's
-  PC SETTINGS and QUIT GAME items (no code taken).
+- [NoRain211/doa2u-re](https://github.com/NoRain211/doa2u-re): the idea and reference for the PC SETTINGS
+  options and the main menu's QUIT GAME item (no code taken).
 - Tekken 6 Native Online by Ekspym and mahmoud-mess
   ([Ekspym/tekken6-native-online-source](https://github.com/Ekspym/tekken6-native-online-source),
   [mahmoud-mess/tekken6-recomp](https://github.com/mahmoud-mess/tekken6-recomp)): the SDK fork's audio

@@ -1,19 +1,18 @@
-// Host test for PC SETTINGS and QUIT GAME on MODE SELECT (src/doa4_mode_select.h). Built and run by
+// Host test for QUIT GAME on MODE SELECT (src/doa4_mode_select.h). Built and run by
 // run_mode_select_test.bat (and the POSIX runner).
 //
 // The contract, over a synthetic guest (the game's item table, the two sheet pointers and the records the labels are cut
 // from, as default.xex Rev1 holds them):
 // - CheckGuest accepts that guest and refuses any item, pointer or record that differs (nothing written);
 // - Install extends sheets 4 and 5 (the game's records byte for byte, then ours) and rewrites the two pointer words last;
-// - every UseTable writes 16 items, the game's 14 as they are now with PC SETTINGS and QUIT GAME after USER PROFILES,
-//   both with the SETTINGS item's scene bytes, and points kMenu+20 / kMenu+24 at them;
-// - modes 14 and 15 ask for their actions, any other mode for none, and nothing before Install;
-// - the help ids give UTF-16BE strings in guest memory in the game's language (255 = the byte the game reads);
-// - only the PC SETTINGS caption is widened, and only by the factor it was narrowed by;
-// - both pictures are the same bytes every time, clear outside their badges;
+// - every UseTable writes 15 items, the game's 14 as they are now with QUIT GAME after USER PROFILES, with the SETTINGS
+//   item's scene bytes, and points kMenu+20 / kMenu+24 at them;
+// - mode 15 asks for its action, any other mode for none, and nothing before Install;
+// - the help id gives UTF-16BE strings in guest memory in the game's language (255 = the byte the game reads);
+// - the picture is the same bytes every time, clear outside its badge;
 // - the quit prompt answers nothing on its first frame, then Yes for A and No for B on any pad, and closes on an answer
 //   and on UseTable.
-// With DOA4_MODE_SELECT_REAL=<spr.afs>, the art is composed from that file too (both labels' widths, the three files
+// With DOA4_MODE_SELECT_REAL=<spr.afs>, the art is composed from that file too (the label's width, the three files
 // replaced, the line two players compare); DOA4_MODE_SELECT_DUMP=<folder> also writes the composed cells as PAM files.
 
 #include "../../src/doa4_mode_select.h"
@@ -156,36 +155,35 @@ int main() {
     CHECK(g.bytes == before);
   }
 
-  {  // before Install: no table, no actions, no strings, no stretch
+  {  // before Install: no table, no actions, no strings
     ms::ResetForTest();
     Build(&g);
     CHECK(!ms::Installed());
     CHECK(ms::UseTable(g.View()) == 0);
     CHECK(g.Get32(ms::kMenuTable) == 0);
-    CHECK(ms::ActionFor(ms::kPcMode) == ms::Action::kNone);
-    CHECK(!ms::HelpString(g.View(), ms::kPcHelp, 1).has_value());
-    CHECK(ms::LabelStretch(ms::kPcCaption) == 1.0f);
+    CHECK(ms::ActionFor(ms::kQuitMode) == ms::Action::kNone);
+    CHECK(!ms::HelpString(g.View(), ms::kQuitHelp, 1).has_value());
   }
 
   {  // Install refuses a guest that is not as measured, and changes nothing the game reads
     ms::ResetForTest();
     Build(&g);
     g.Put32(ms::kGameTable + 8, 0x40003);  // STORY with SETTINGS' caption
-    CHECK(!ms::Install(g.View(), alloc, 210, 249).empty());
+    CHECK(!ms::Install(g.View(), alloc, 210).empty());
     CHECK(!ms::Installed());
     CHECK(g.Get32(ms::kSheetPointers + 16) == ms::kCaptionTable);
     ms::ResetForTest();
     Build(&g);
-    CHECK(!ms::Install(g.View(), [](uint32_t) { return 0u; }, 210, 249).empty());  // no memory
+    CHECK(!ms::Install(g.View(), [](uint32_t) { return 0u; }, 210).empty());  // no memory
     CHECK(g.Get32(ms::kSheetPointers + 16) == ms::kCaptionTable && g.Get32(ms::kSheetPointers + 20) == ms::kPictureTable);
     CHECK(!ms::Installed());
   }
 
   ms::ResetForTest();
   Build(&g);
-  CHECK(ms::Install(g.View(), alloc, 210, 249).empty());
+  CHECK(ms::Install(g.View(), alloc, 210).empty());
   CHECK(ms::Installed());
-  CHECK(!ms::Install(g.View(), alloc, 210, 249).empty());  // once only
+  CHECK(!ms::Install(g.View(), alloc, 210).empty());  // once only
 
   {  // the extended sprite tables
     const uint32_t captions = g.Get32(ms::kSheetPointers + 16), pictures = g.Get32(ms::kSheetPointers + 20);
@@ -194,11 +192,9 @@ int main() {
     for (uint32_t i = 0; i < ms::kCaptionRecords; ++i) same &= g.GetRecord(captions, i) == g.GetRecord(ms::kCaptionTable, i);
     for (uint32_t i = 0; i < ms::kPictureRecords; ++i) same &= g.GetRecord(pictures, i) == g.GetRecord(ms::kPictureTable, i);
     CHECK(same);
-    CHECK(g.GetRecord(captions, ms::kPcCaption & 0xFFFF) == (ms::Record{294, 448, 512, 480, 4, 3}));
+    CHECK((ms::kQuitCaption & 0xFFFF) == ms::kCaptionRecords && (ms::kQuitPicture & 0xFFFF) == ms::kPictureRecords);
     CHECK(g.GetRecord(captions, ms::kQuitCaption & 0xFFFF) == (ms::Record{300, 416, 510, 448, 4, 3}));
     CHECK(g.GetRecord(pictures, ms::kQuitPicture & 0xFFFF) == (ms::Record{380, 256, 508, 384, 5, 17}));
-    CHECK(g.GetRecord(pictures, ms::kPcPicture & 0xFFFF) == (ms::Record{380, 384, 508, 512, 5, 17}));
-    CHECK(ms::PcCaptionRecord(200) == (ms::Record{294, 448, 494, 480, 4, 3}));  // a label that fits is not narrowed
   }
 
   {  // UseTable, as the init calls it on every entry to the screen
@@ -210,44 +206,41 @@ int main() {
     const uint32_t table = ms::UseTable(g.View());
     CHECK(table == ms::ItemTable() && table != 0);
     CHECK(g.Get32(ms::kMenuTable) == table);
-    CHECK(g.Get32(ms::kMenuCount) == 16);
-    const uint32_t order[16] = {0, 1, 2, 3, 4, 5, 8, 6, 13, 9, 12, 11, ms::kPcMode, ms::kQuitMode, 7, 10};
-    for (uint32_t i = 0; i < 16; ++i) CHECK(g.Get32(table + 28 * i) == order[i]);
+    CHECK(g.Get32(ms::kMenuCount) == 15);
+    const uint32_t order[15] = {0, 1, 2, 3, 4, 5, 8, 6, 13, 9, 12, 11, ms::kQuitMode, 7, 10};
+    for (uint32_t i = 0; i < 15; ++i) CHECK(g.Get32(table + 28 * i) == order[i]);
     // the game's items byte for byte
     bool same = true;
     for (uint32_t i = 0; i < 14; ++i) {
-      const uint32_t to = i < 12 ? i : i + 2;
+      const uint32_t to = i < 12 ? i : i + 1;
       for (uint32_t k = 0; k < 28; ++k) same &= g.bytes[table + 28 * to + k] == g.bytes[ms::kGameTable + 28 * i + k];
     }
     CHECK(same);
     CHECK(g.bytes[table + 5] == 0x22);
     CHECK(g.Get32(table + 28 * 9 + 24) == 0);
     // ours: mode, SETTINGS' scene bytes, caption, both pictures, help; state 0 until the init's loop sets it
-    const uint32_t pc = table + 28 * 12, quit = table + 28 * 13;
-    CHECK(g.Get32(pc + 4) == 0x12120000 && g.Get32(quit + 4) == 0x12120000);
-    CHECK(g.Get32(pc + 8) == ms::kPcCaption && g.Get32(quit + 8) == ms::kQuitCaption);
-    CHECK(g.Get32(pc + 12) == ms::kPcPicture && g.Get32(pc + 16) == ms::kPcPicture);
+    const uint32_t quit = table + 28 * 12;
+    CHECK(g.Get32(quit + 4) == 0x12120000);
+    CHECK(g.Get32(quit + 8) == ms::kQuitCaption);
     CHECK(g.Get32(quit + 12) == ms::kQuitPicture && g.Get32(quit + 16) == ms::kQuitPicture);
-    CHECK(g.Get32(pc + 20) == ms::kPcHelp && g.Get32(quit + 20) == ms::kQuitHelp);
-    CHECK(g.Get32(pc + 24) == 0 && g.Get32(quit + 24) == 0);
+    CHECK(g.Get32(quit + 20) == ms::kQuitHelp);
+    CHECK(g.Get32(quit + 24) == 0);
     // the init's state loop then sets every listed item to 3; the next visit copies the game's items again
-    g.Put32(pc + 24, 3);
+    g.Put32(quit + 24, 3);
     g.Put32(ms::kGameTable + 28 * 0 + 8, 0x40002);
     CHECK(ms::UseTable(g.View()) == table);
-    CHECK(g.Get32(pc + 24) == 0);  // written afresh
+    CHECK(g.Get32(quit + 24) == 0);  // written afresh
   }
 
   {  // actions
-    CHECK(ms::ActionFor(ms::kPcMode) == ms::Action::kPcSettings);
     CHECK(ms::ActionFor(ms::kQuitMode) == ms::Action::kQuit);
-    for (uint32_t mode = 0; mode < 14; ++mode) CHECK(ms::ActionFor(mode) == ms::Action::kNone);
+    for (uint32_t mode = 0; mode < 15; ++mode) CHECK(ms::ActionFor(mode) == ms::Action::kNone);
     CHECK(ms::ActionFor(16) == ms::Action::kNone);
-    int pc = 0, quit = 0;
-    ms::SetActionHandler([&](ms::Action a) { (a == ms::Action::kQuit ? quit : pc)++; });
-    ms::Run(ms::Action::kPcSettings);
+    int quit = 0, other = 0;
+    ms::SetActionHandler([&](ms::Action a) { (a == ms::Action::kQuit ? quit : other)++; });
     ms::Run(ms::Action::kQuit);
     ms::Run(ms::Action::kNone);
-    CHECK(pc == 1 && quit == 1);
+    CHECK(quit == 1 && other == 0);
     ms::SetActionHandler(nullptr);
     ms::Run(ms::Action::kQuit);  // no handler: nothing
     CHECK(quit == 1);
@@ -255,15 +248,14 @@ int main() {
 
   {  // help strings
     for (uint32_t lang = 0; lang < 8; ++lang) {
-      const auto pc = ms::HelpString(g.View(), ms::kPcHelp, lang);
       const auto quit = ms::HelpString(g.View(), ms::kQuitHelp, lang);
-      CHECK(pc && quit && *pc != *quit);
-      if (pc) CHECK(ReadUtf16(&g, *pc) == ms::HelpText(ms::kPcHelp, lang));
+      CHECK(quit.has_value());
       if (quit) CHECK(ReadUtf16(&g, *quit) == ms::HelpText(ms::kQuitHelp, lang));
     }
     CHECK(ms::HelpText(ms::kQuitHelp, 1) == u"Quit the game and return to the desktop.");
     CHECK(ms::HelpText(ms::kQuitHelp, 9) == ms::HelpText(ms::kQuitHelp, 1));
     CHECK(!ms::HelpString(g.View(), 0x6f, 1).has_value());  // the game's own ids
+    CHECK(!ms::HelpString(g.View(), 0x7F00, 1).has_value());
     CHECK(!ms::HelpString(g.View(), 0x7F02, 1).has_value());
     // 255: the game's language, the byte at 0x82FCC7AF once the pointer at 0x83035CC8 is set; English before
     CHECK(ms::HelpString(g.View(), ms::kQuitHelp, 255) == ms::HelpString(g.View(), ms::kQuitHelp, 1));
@@ -272,13 +264,6 @@ int main() {
     CHECK(ms::HelpString(g.View(), ms::kQuitHelp, 255) == ms::HelpString(g.View(), ms::kQuitHelp, 2));
     g.bytes[0x82FCC7AF] = 200;  // out of range: English
     CHECK(ms::HelpString(g.View(), ms::kQuitHelp, 255) == ms::HelpString(g.View(), ms::kQuitHelp, 1));
-  }
-
-  {  // the caption's width
-    CHECK(ms::LabelStretch(ms::kPcCaption) == 249.0f / 218.0f);
-    CHECK(ms::LabelStretch(ms::kQuitCaption) == 1.0f);
-    CHECK(ms::LabelStretch(0x40003) == 1.0f);
-    CHECK(ms::LabelStretchFor(218) == 1.0f && ms::LabelStretchFor(100) == 1.0f);
   }
 
   {  // the quit picture
@@ -293,17 +278,6 @@ int main() {
     CHECK(px(64, 92)[0] < 60);   // the ring, below
     CHECK(px(30, 30)[0] > 150);  // the disc, top left
     CHECK(px(64, 3)[0] > 100);   // the rim
-  }
-
-  {  // the gear
-    const std::vector<uint8_t> a = ms::PcPictureRgba(), b = ms::PcPictureRgba();
-    CHECK(a == b && a != ms::QuitPictureRgba());
-    const auto px = [&](uint32_t x, uint32_t y) { return &a[(size_t(y) * 128 + x) * 4]; };
-    CHECK(px(0, 0)[3] == 0 && px(64, 64)[3] == 255);
-    CHECK(px(64, 64)[0] > 150);  // the hole shows the disc
-    CHECK(px(64, 44)[0] < 60);   // the wheel
-    CHECK(px(64, 31)[0] < 60);   // the top tooth
-    CHECK(px(77, 33)[0] > 150);  // between two teeth
   }
 
   {  // the quit prompt's question
@@ -347,10 +321,10 @@ int main() {
   if (const char* real = std::getenv("DOA4_MODE_SELECT_REAL"); real && real[0]) {
     std::string error;
     const ms::Art art = ms::BuildArtFrom(doa4::afs::FileSource::Open(real), &error);
-    std::printf("real spr.afs: %s (QUIT GAME %u, PC SETTINGS %u columns)\n", error.empty() ? "composed" : error.c_str(),
-                art.quit_label_width, art.pc_label_width);
+    std::printf("real spr.afs: %s (QUIT GAME %u columns)\n", error.empty() ? "composed" : error.c_str(),
+                art.quit_label_width);
     CHECK(error.empty() && art.overlay);
-    CHECK(art.quit_label_width == 210 && art.pc_label_width == 249);
+    CHECK(art.quit_label_width == 210);
     if (art.overlay) {
       const std::string line = ms::FilesLine(art.overlay.get());
       CHECK(line.size() == std::string("mode-select=").size() + 17 && line.rfind("mode-select=", 0) == 0);
@@ -365,7 +339,6 @@ int main() {
               .write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
         }
         WritePam(std::string(dump) + "/quit_picture.pam", ms::QuitPictureRgba(), 128, 128);
-        WritePam(std::string(dump) + "/pc_picture.pam", ms::PcPictureRgba(), 128, 128);
       }
     }
   } else {

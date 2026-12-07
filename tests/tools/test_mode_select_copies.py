@@ -1,4 +1,4 @@
-"""Drift test for src/doa4_mode_select_copies.cpp (PC SETTINGS and QUIT GAME on MODE SELECT, doa4_mode_select.h).
+"""Drift test for src/doa4_mode_select_copies.cpp (QUIT GAME on MODE SELECT, doa4_mode_select.h).
 
 The CopyOf_ function there is a generated body (generated/default) verbatim plus whole lines that end in `// mode_select`.
 This test fails when the copy with its marked lines removed differs from its generated body, when it has no marked line,

@@ -1,5 +1,5 @@
-// The hooks of PC SETTINGS as page 7 of the game's OPTIONS screen (doa4_pc_settings.h). MODE SELECT's PC SETTINGS item
-// enters it (doa4_mode_select_hooks.cpp).
+// The hooks of PC SETTINGS as a category row of the game's OPTIONS screen and its page 7 (doa4_pc_settings.h). The
+// copies of OPTIONS' update and draw are in doa4_pc_settings_copies.cpp (generated).
 
 #include <bit>
 #include <cstdint>
@@ -23,8 +23,9 @@ REX_EXTERN(__imp__sub_823A2E18);
 REX_EXTERN(__imp__sub_823A2E30);
 REX_EXTERN(__imp__sub_823A1DE0);
 REX_EXTERN(__imp__sub_8251EBC0);
-REX_EXTERN(__imp__sub_8251E5F0);
 }
+
+void CopyOf_sub_8251EBC0(PPCContext& __restrict ctx, uint8_t* base);  // doa4_pc_settings_copies.cpp
 
 namespace {
 namespace ps = doa4::pc_settings;
@@ -144,14 +145,11 @@ REX_HOOK_RAW(sub_823A2E30) {
   ctx.r3.u64 = result;
 }
 
-// The help line (r3 page, r4 cursor): page 7's legend "(A) Select (B) Back" and the row's help, when the game's own test
-// lets a page's help show (no input lock, draw state 2).
-REX_HOOK_RAW(sub_823A1DE0) {
-  if (!ps::Installed() || ctx.r3.u32 != ps::kPcPage) {
-    __imp__sub_823A1DE0(ctx, base);
-    return;
-  }
-  const uint32_t row = ctx.r4.u32 & 0xFFFF;
+namespace {
+
+// A help line as page 7's: the legend "(A) Select (B) Back" and `text` when the game's own test lets a page's help show
+// (no input lock, draw state 2), into the message window (type 0) as sub_823A1DE0 writes it.
+void HelpLine(PPCContext& __restrict ctx, uint8_t* base, uint32_t text) {
   const uint64_t lr = ctx.lr;
   ctx.r3.u64 = 0;
   ctx.r4.u64 = 65;
@@ -160,8 +158,7 @@ REX_HOOK_RAW(sub_823A1DE0) {
   ctx.r7.u64 = ps::kBackText;
   sub_823B2CD0(ctx, base);
   const uint32_t legend = ctx.r3.u32;
-  uint32_t text = 0;
-  if (Word(base, ps::kInputLock) == 0 && Word(base, ps::kDrawState) == 2) text = ps::HelpText(row);
+  if (Word(base, ps::kInputLock) != 0 || Word(base, ps::kDrawState) != 2) text = 0;
   ctx.r3.u64 = 0;
   ctx.r4.u64 = 1;
   ctx.r5.u64 = text;
@@ -171,11 +168,45 @@ REX_HOOK_RAW(sub_823A1DE0) {
   ctx.lr = lr;
 }
 
-// OPTIONS' update: page 7's handler while page 7 is open (the game's own update has nothing for page 7).
+}  // namespace
+
+// The help line (r3 page, r4 cursor). Page 7: its legend and the row's help. OPTIONS' category list (page 0, called
+// from its draw: sub_823A3F90 and sub_823A3A70 call this too, for other screens): PC SETTINGS' row gets its help (in the
+// game's language), and EXIT, now row 7, the game's row 6's.
+constexpr uint32_t kOptionsDrawReturn = 0x823A3914;  // sub_823A33A0's call (its copy sets the same lr)
+
+REX_HOOK_RAW(sub_823A1DE0) {
+  if (ps::Installed() && ctx.r3.u32 == ps::kPcPage) {
+    HelpLine(ctx, base, ps::HelpText(ctx.r4.u32 & 0xFFFF));
+    return;
+  }
+  if (ps::Installed() && ctx.r3.u32 == 0 && uint32_t(ctx.lr) == kOptionsDrawReturn) {
+    const uint32_t row = ctx.r4.u32 & 0xFFFF;
+    if (row == ps::kPcRow) {
+      HelpLine(ctx, base, ps::RowHelpString(GuestOf(base), 255));
+      return;
+    }
+    if (row == ps::kExitRow) ctx.r4.u64 = ps::kPcRow;
+  }
+  __imp__sub_823A1DE0(ctx, base);
+}
+
+// OPTIONS' update. Page 7 open (the page word 7, below the category list): page 7's handler in place of the game's (the
+// game's update has nothing for page 7). Otherwise the copy (8 category rows); when its A on PC SETTINGS has just opened
+// page 7, page 7 starts on its first list.
 REX_HOOK_RAW(sub_8251EBC0) {
   const doa4::GuestBytes guest = GuestOf(base);
-  if (!ps::Open(guest) || (Half(base, ps::kDepth) & 0xFFFF) == 0) {
+  if (!ps::Installed()) {
     __imp__sub_8251EBC0(ctx, base);
+    return;
+  }
+  if (!ps::Open(guest) || (Half(base, ps::kDepth) & 0xFFFF) == 0) {
+    const bool categories = (Half(base, ps::kDepth) & 0xFFFF) == 0;
+    CopyOf_sub_8251EBC0(ctx, base);
+    if (categories && ps::Open(guest)) {
+      ps::ResetNav();
+      REXLOG_INFO("[doa4][PC] PC SETTINGS opened");
+    }
     return;
   }
   const uint64_t lr = ctx.lr;
@@ -213,29 +244,14 @@ REX_HOOK_RAW(sub_8251EBC0) {
     case ps::Outcome::kLeavePage:
       SetHalf(base, cursor_at, result.cursor);
       break;
-    case ps::Outcome::kLeaveOptions:
-      // As OPTIONS' own B on its category list: back to depth 0, then the game's way out (MODE SELECT).
-      REXLOG_INFO("[doa4][PC] PC SETTINGS: back to MODE SELECT");
-      SetHalf(base, ps::kDepth, 0);
+    case ps::Outcome::kLeaveToCategories:
+      // As the game's pages go back (page 6's handler): page 0, one depth up; the category cursor is still on our row.
       SetWord(base, ps::kPage, 0);
-      ctx.r3.u64 = 1;
-      sub_82536C88(ctx, base);
-      ctx.r3.u64 = Word(base, ps::kLeaveArg);
-      sub_8230E930(ctx, base);
+      SetHalf(base, ps::kDepth, (Half(base, ps::kDepth) - 1) & 0xFFFF);
       break;
     default:
       break;
   }
   ctx.lr = lr;
   ctx.r3.u64 = 1;
-}
-
-// OPTIONS' init: after MODE SELECT's PC SETTINGS, OPTIONS opens on page 7 (depth 1, first row).
-REX_HOOK_RAW(sub_8251E5F0) {
-  __imp__sub_8251E5F0(ctx, base);
-  if (!ps::Installed() || !ps::TakeOpening()) return;
-  REXLOG_INFO("[doa4][PC] PC SETTINGS: OPTIONS opened on its page");
-  SetWord(base, ps::kPage, ps::kPcPage);
-  SetHalf(base, ps::kDepth, 1);
-  SetHalf(base, ps::kCursors + 2, 0);
 }

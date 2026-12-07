@@ -989,7 +989,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     SetUpTitleWord();  // after the mounts, before any guest code runs: the game reads spr.afs and sheet 3's sprite records
     SetUpButtonPrompts();  // after the title word (served over its spr.afs), before SetUpSuits (whose labels go on top)
     SetUpModeSelect();     // after the button prompts (served over their spr.afs), before SetUpSuits, as they
-    SetUpPcSettings();     // after MODE SELECT's items: its PC SETTINGS opens this page
+    SetUpPcSettings();     // after MODE SELECT's item: its label is composed on top of the spr.afs that one serves
     StartDoa2uImportTestSeam();  // before SetUpSuits: its Start waits for the DOA2U swap there (DOA4_TEST_DOA2U_IMPORT only)
     SetUpSuits();      // after the mounts and SetUpExtras (OnPostLoadXexImage), before any guest code runs
     doa4_file_readers_log("start-up");  // the readers' counts (0 before guest code) and the installed second table
@@ -1146,9 +1146,9 @@ class DeadOrAlive4App : public rex::ReXApp {
                 doa4::prompts::kSprBase, doa4::prompts::kSprCmdlst, notes.empty() ? "" : " (in part: see above)");
   }
 
-  // PC SETTINGS and QUIT GAME on MODE SELECT (doa4_mode_select.h): their labels and the quit picture composed into
-  // spr.afs entries 5-7 on top of the spr.afs the title word and the button prompts serve, then the extended sprite tables,
-  // the item table and the help lines in guest memory. Anything that fails leaves the game's own menu and says why.
+  // QUIT GAME on MODE SELECT (doa4_mode_select.h): its label and picture composed into spr.afs entries 5-7 on top of the
+  // spr.afs the title word and the button prompts serve, then the extended sprite tables, the item table and the help lines
+  // in guest memory. Anything that fails leaves the game's own menu and says why.
   void SetUpModeSelect() {
     if (!runtime()) return;
     namespace ms = doa4::mode_select;
@@ -1172,33 +1172,30 @@ class DeadOrAlive4App : public rex::ReXApp {
     if (error.empty()) {
       rex::memory::Memory* memory = runtime()->memory();
       const auto alloc = [memory](uint32_t size) { return memory ? memory->SystemHeapAlloc(size) : 0u; };
-      error = ms::Install(guest_, alloc, art.quit_label_width, art.pc_label_width);
+      error = ms::Install(guest_, alloc, art.quit_label_width);
     }
     if (!error.empty()) {
-      REXLOG_WARN("[doa4][MODE] no PC SETTINGS / QUIT GAME on MODE SELECT: {}", error);
+      REXLOG_WARN("[doa4][MODE] no QUIT GAME on MODE SELECT: {}", error);
       return;
     }
     ms::SetActionHandler([this](ms::Action action) {
       app_context().CallInUIThreadDeferred([this, action] {
-        if (action == ms::Action::kPcSettings) {
-          if (!menu_) ToggleMenu();  // as Escape: the first pad pressed in the menu drives it
-        } else if (action == ms::Action::kQuit) {
+        if (action == ms::Action::kQuit) {
           REXLOG_INFO("[doa4][MODE] QUIT GAME: closing the game");
           if (rex::ui::Window* w = window()) w->RequestClose();
         }
       });
     });
-    REXLOG_INFO("[doa4][MODE] PC SETTINGS and QUIT GAME on MODE SELECT: labels {} and {} columns (PC SETTINGS drawn x{:.3f}), "
-                "{}",
-                art.pc_label_width, art.quit_label_width, ms::LabelStretchFor(art.pc_label_width),
+    REXLOG_INFO("[doa4][MODE] QUIT GAME on MODE SELECT: label {} columns, {}", art.quit_label_width,
                 mode_select_line_.substr(0, mode_select_line_.size() - 1));
   }
 
-  // PC SETTINGS as a page of the game's OPTIONS screen (doa4_pc_settings.h): this port's settings that are a choice, in
+  // PC SETTINGS as a category row of the game's OPTIONS screen, with its own page (doa4_pc_settings.h): its label
+  // composed into spr.afs entry 34 on top of the spr.afs already served, then this port's settings that are a choice, in
   // five lists, and a last row that opens the Esc menu for the rest. A change comes from the game thread: each one is
   // done on the UI thread, by the same calls the Esc menu makes (save, then set; in memory only near a session).
   void SetUpPcSettings() {
-    if (!runtime() || !doa4::mode_select::Installed()) return;
+    if (!runtime()) return;
     namespace ps = doa4::pc_settings;
     namespace gfx = doa4::graphics;
     const auto ui = [this](std::function<void()> fn) { app_context().CallInUIThreadDeferred(std::move(fn)); };
@@ -1425,14 +1422,25 @@ class DeadOrAlive4App : public rex::ReXApp {
       });
     };
     ps::SetMoreRow(std::move(more));
-    rex::memory::Memory* memory = runtime()->memory();
-    const auto alloc = [memory](uint32_t size) { return memory ? memory->SystemHeapAlloc(size) : 0u; };
-    const std::string error = ps::Install(guest_, alloc);
+    std::string error = ps::CheckGuest(guest_);
+    std::shared_ptr<const doa4::afs::Overlay> art;
+    if (error.empty()) art = ps::BuildArt(std::filesystem::absolute(runtime()->game_data_root()), title_spr_, &error);
+    if (error.empty() && !art) error = "no art";
+    if (error.empty()) {
+      error = doa4::afs::InstallOverlays(*runtime()->file_system(), {{ps::kSprArchive, art}},
+                                         {{ps::kSprArchive, {{ps::kSprOptions, "OPTIONS categories (PC SETTINGS)"}}}});
+      if (error.empty()) title_spr_ = art;  // served from here on: SetUpLabels composes on top of this one
+    }
+    if (error.empty()) {
+      rex::memory::Memory* memory = runtime()->memory();
+      const auto alloc = [memory](uint32_t size) { return memory ? memory->SystemHeapAlloc(size) : 0u; };
+      error = ps::Install(guest_, alloc);
+    }
     if (!error.empty()) {
-      REXLOG_WARN("[doa4][PC] PC SETTINGS stays the Esc menu: {}", error);
+      REXLOG_WARN("[doa4][PC] no PC SETTINGS row in OPTIONS: {}", error);
       return;
     }
-    REXLOG_INFO("[doa4][PC] PC SETTINGS is a page of OPTIONS");
+    REXLOG_INFO("[doa4][PC] PC SETTINGS is a row of OPTIONS");
   }
 
   // Extras copies (doa4_extras_copies.h; extras-copies plan D1, Task 9): with Helena's opera dress or Kokoro's kimonos
@@ -2704,6 +2712,9 @@ class DeadOrAlive4App : public rex::ReXApp {
     if (input) {
       rex::ui::Window* w = window();
       const bool focus = w && w->HasFocus();  // K7, P3.C4: Guide acts only while the game window has focus
+      const bool listening = menu_ && menu_->Listening();
+      const bool hold_back = listening || back_listened_;
+      back_listened_ = listening;
       for (int slot = 0; slot < 4; ++slot) {
         rex::input::X_INPUT_STATE raw{};
         const X_RESULT r = input->GetRawState(uint32_t(slot), &raw);
@@ -2720,10 +2731,22 @@ class DeadOrAlive4App : public rex::ReXApp {
         if (r == X_ERROR_BUSY) continue;  // keep the last state (the watch is not stepped)
         if (r != X_ERROR_SUCCESS) {       // HK46: unplugged: a re-plug with Guide held never toggles (HK42)
           guide_watch_[slot] = doa4::pad_menu::GuideWatch{};
+          back_watch_[slot] = doa4::pad_menu::GuideWatch{};
           continue;
         }
         const bool guide = (uint16_t(raw.gamepad.buttons) & doa4::pad_menu::kGuide) != 0;
         if (guide_watch_[slot].Step(guide, focus)) GuideToggle(slot);
+        // Back (View, Share / Create, Minus, Select) closes the open menu as Guide does, unless a row is waiting for a
+        // button (the press is then the answer). It never opens the menu: Back is a game button.
+        // A Back down while a row listens, or on the tick after a listen ended (the draw may have taken the press
+        // between two ticks), is spent: it closes nothing until it has been released.
+        const bool back = (uint16_t(raw.gamepad.buttons) & doa4::pad_menu::kBack) != 0;
+        if (hold_back) {
+          back_watch_[slot] = doa4::pad_menu::GuideWatch{};
+        } else if (back_watch_[slot].Step(back, focus) && menu_) {
+          REXLOG_INFO("[doa4][UI] pad slot {} Back: closing the menu", slot);
+          GuideToggle(slot);
+        }
       }
     }
     TestSwitchTick(input);
@@ -3542,6 +3565,8 @@ class DeadOrAlive4App : public rex::ReXApp {
   // Hotkeys Task 8 (Refs #6). pad_tick_ posts PadTick (HK9); guide_watch_ is one GuideWatch per pad slot (UI thread).
   std::thread pad_tick_;
   std::array<doa4::pad_menu::GuideWatch, 4> guide_watch_{};
+  std::array<doa4::pad_menu::GuideWatch, 4> back_watch_{};  // the same edges for Back, which only closes the menu
+  bool back_listened_ = false;  // a row was listening at the last PadTick
   // Fix 1 (I2): the hold of the pad whose press closed the menu (UI thread: CloseMenu, ToggleMenu, PadTick) and its
   // published copy per slot (PublishCloseHold), which OnHoldsGuestUser reads on the guest's input threads.
   doa4::pad_menu::CloseHold close_hold_;
