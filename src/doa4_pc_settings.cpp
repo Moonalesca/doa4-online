@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <map>
 
 #include "doa4_xpr_paletted.h"
@@ -179,22 +180,28 @@ constexpr std::array<Piece, 3> kLabelPieces = {
 constexpr std::array<Piece, 3> kGlowPieces = {
     {{13, 0, 232, 250, 329, true}, {9, 138, 328, 348, 344, true}, {9, 0, 364, 512, 364, false}}};
 
-std::string Compose(std::vector<uint8_t>* xpr, uint32_t target, const std::array<Piece, 3>& pieces) {
-  std::string why;
-  const auto read = [&](uint32_t image) {
-    std::optional<Paletted> p = ReadPaletted(*xpr, 2 * image, kImageSize, kImageSize, &why);
-    if (!p) why = "image " + std::to_string(image) + ": " + why;
-    return p;
-  };
-  const std::optional<Paletted> dst = read(target);
-  if (!dst) return why;
-  Nearest nearest(dst->palette);
-  if (nearest.clear() < 0) return "image " + std::to_string(target) + "'s palette has no clear entry";
-  if (!Clear(*dst, kCellX, kCellY, kCellWidth, kCellHeight)) return "image " + std::to_string(target) + "'s 8th cell is not empty";
-  std::vector<uint8_t> cell(size_t(kCellWidth) * kCellHeight, uint8_t(nearest.clear()));
+// A cut letter can carry a few pixels of its neighbour (the foot of PARAMETRES' A beside the P): specks of the label
+// smaller than this, apart from the letters, are dropped.
+constexpr uint32_t kSpeck = 16;
+// The game's glow, measured on its own labels: the letters grown by a pixel, blurred (Gaussian, sigma 1.6) and made
+// 2.5 times as opaque, in one blue. Remade so from the composed label, the glow has no seams where the cut letters'
+// glows met their old neighbours'; within a pixel of a letter the glowing pieces' own (shaded) pixels stay.
+constexpr float kGlowSigma = 1.6f, kGlowGain = 2.5f;
+constexpr int kGlowRadius = 6;
+constexpr Rgba kGlowBlue{118, 128, 253, 255};
+
+using Cell = std::vector<uint8_t>;  // kCellWidth x kCellHeight palette indices
+size_t At(uint32_t x, uint32_t y) { return size_t(y) * kCellWidth + x; }
+
+// The pieces in `target`'s 8th cell, as indices of its palette.
+std::string Cut(const std::vector<uint8_t>& xpr, const Paletted& dst, uint32_t target, Nearest* nearest,
+                const std::array<Piece, 3>& pieces, Cell* cell) {
+  if (!Clear(dst, kCellX, kCellY, kCellWidth, kCellHeight)) return "image " + std::to_string(target) + "'s 8th cell is not empty";
+  cell->assign(size_t(kCellWidth) * kCellHeight, uint8_t(nearest->clear()));
   for (const Piece& piece : pieces) {
-    std::optional<Paletted> src = piece.image == target ? dst : read(piece.image);
-    if (!src) return why;
+    std::string why;
+    std::optional<Paletted> src = piece.image == target ? dst : ReadPaletted(xpr, 2 * piece.image, kImageSize, kImageSize, &why);
+    if (!src) return "image " + std::to_string(piece.image) + ": " + why;
     if (Clear(*src, piece.x0, piece.y0, piece.x1 - piece.x0, kCellHeight) ||
         (piece.word_start && !Clear(*src, piece.x0 - 1, piece.y0, 1, kCellHeight))) {
       return "image " + std::to_string(piece.image) + " does not hold the letters at columns " + std::to_string(piece.x0) +
@@ -202,18 +209,99 @@ std::string Compose(std::vector<uint8_t>* xpr, uint32_t target, const std::array
     }
     for (uint32_t y = 0; y < kCellHeight; ++y) {
       for (uint32_t x = piece.x0; x < piece.x1; ++x) {
-        const Rgba& c = src->palette[src->index[size_t(piece.y0 + y) * kImageSize + x]];
-        const uint8_t v = piece.image == target ? src->index[size_t(piece.y0 + y) * kImageSize + x]
-                                                : nearest.Pick(c.r * c.a / 255, c.g * c.a / 255, c.b * c.a / 255, c.a);
-        uint8_t& out = cell[size_t(y) * kCellWidth + (piece.x + x - piece.x0 - kCellX)];
-        if (dst->palette[v].a > dst->palette[out].a) out = v;  // where two pieces' glows meet, the brighter
+        const uint8_t i = src->index[size_t(piece.y0 + y) * kImageSize + x];
+        const Rgba& c = src->palette[i];
+        const uint8_t v = piece.image == target ? i : nearest->Pick(c.r * c.a / 255, c.g * c.a / 255, c.b * c.a / 255, c.a);
+        uint8_t& out = (*cell)[At(piece.x + x - piece.x0 - kCellX, y)];
+        if (dst.palette[v].a > dst.palette[out].a) out = v;  // where two pieces' glows meet, the brighter
       }
     }
   }
-  for (uint32_t y = 0; y < kCellHeight; ++y) {
-    for (uint32_t x = 0; x < kCellWidth; ++x) WriteIndex(xpr, *dst, kCellX + x, kCellY + y, cell[size_t(y) * kCellWidth + x]);
-  }
   return {};
+}
+
+void DropSpecks(const Paletted& dst, int clear, Cell* cell) {
+  std::vector<uint8_t> seen(cell->size(), 0);
+  std::vector<std::pair<uint32_t, uint32_t>> part, stack;
+  for (uint32_t y0 = 0; y0 < kCellHeight; ++y0) {
+    for (uint32_t x0 = 0; x0 < kCellWidth; ++x0) {
+      if (seen[At(x0, y0)] || dst.palette[(*cell)[At(x0, y0)]].a == 0) continue;
+      part.clear();
+      stack.assign(1, {x0, y0});
+      seen[At(x0, y0)] = 1;
+      while (!stack.empty()) {
+        const auto [x, y] = stack.back();
+        stack.pop_back();
+        part.push_back({x, y});
+        for (int dy = -1; dy <= 1; ++dy) {
+          for (int dx = -1; dx <= 1; ++dx) {
+            const int nx = int(x) + dx, ny = int(y) + dy;
+            if (nx < 0 || ny < 0 || nx >= int(kCellWidth) || ny >= int(kCellHeight)) continue;
+            const size_t n = At(uint32_t(nx), uint32_t(ny));
+            if (seen[n] || dst.palette[(*cell)[n]].a == 0) continue;
+            seen[n] = 1;
+            stack.push_back({uint32_t(nx), uint32_t(ny)});
+          }
+        }
+      }
+      if (part.size() < kSpeck) {
+        for (const auto& [x, y] : part) (*cell)[At(x, y)] = uint8_t(clear);
+      }
+    }
+  }
+}
+
+// The glow of `label` (indices of `label_palette`), keeping `glow`'s own pixels within a pixel of a letter.
+void Glow(const Cell& label, const std::array<Rgba, 256>& label_palette, const Paletted& dst, Nearest* nearest, Cell* glow) {
+  const int w = int(kCellWidth), h = int(kCellHeight);
+  std::vector<float> grown(label.size(), 0.0f), pass(label.size(), 0.0f), blur(label.size(), 0.0f);
+  std::vector<uint8_t> by_letter(label.size(), 0);
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+          const int nx = x + dx, ny = y + dy;
+          if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+          const uint8_t a = label_palette[label[At(uint32_t(nx), uint32_t(ny))]].a;
+          grown[At(uint32_t(x), uint32_t(y))] = std::max(grown[At(uint32_t(x), uint32_t(y))], a / 255.0f);
+          if (a != 0) by_letter[At(uint32_t(x), uint32_t(y))] = 1;
+        }
+      }
+    }
+  }
+  std::array<float, 2 * kGlowRadius + 1> kernel{};
+  float sum = 0.0f;
+  for (int k = -kGlowRadius; k <= kGlowRadius; ++k) sum += kernel[size_t(k + kGlowRadius)] = std::exp(-0.5f * k * k / (kGlowSigma * kGlowSigma));
+  for (float& k : kernel) k /= sum;
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      float v = 0.0f;
+      for (int k = -kGlowRadius; k <= kGlowRadius; ++k) {
+        if (x + k >= 0 && x + k < w) v += kernel[size_t(k + kGlowRadius)] * grown[At(uint32_t(x + k), uint32_t(y))];
+      }
+      pass[At(uint32_t(x), uint32_t(y))] = v;
+    }
+  }
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      float v = 0.0f;
+      for (int k = -kGlowRadius; k <= kGlowRadius; ++k) {
+        if (y + k >= 0 && y + k < h) v += kernel[size_t(k + kGlowRadius)] * pass[At(uint32_t(x), uint32_t(y + k))];
+      }
+      blur[At(uint32_t(x), uint32_t(y))] = v;
+    }
+  }
+  for (size_t i = 0; i < glow->size(); ++i) {
+    const int a = int(std::lround(std::clamp(blur[i] * kGlowGain, 0.0f, 1.0f) * 255.0f));
+    if (by_letter[i] && dst.palette[(*glow)[i]].a == 255) continue;  // the glowing letter itself, with its shading
+    (*glow)[i] = nearest->Pick(kGlowBlue.r * a / 255, kGlowBlue.g * a / 255, kGlowBlue.b * a / 255, a);
+  }
+}
+
+void Write(std::vector<uint8_t>* xpr, const Paletted& dst, const Cell& cell) {
+  for (uint32_t y = 0; y < kCellHeight; ++y) {
+    for (uint32_t x = 0; x < kCellWidth; ++x) WriteIndex(xpr, dst, kCellX + x, kCellY + y, cell[At(x, y)]);
+  }
 }
 
 class OverlayAsSource final : public afs::Source {
@@ -229,10 +317,22 @@ class OverlayAsSource final : public afs::Source {
 }  // namespace
 
 std::string ComposeLabel(std::vector<uint8_t>* xpr) {
-  std::vector<uint8_t> copy = *xpr;  // both images or neither
-  if (std::string why = Compose(&copy, 4, kLabelPieces); !why.empty()) return why;
-  if (std::string why = Compose(&copy, 9, kGlowPieces); !why.empty()) return why;
-  *xpr = std::move(copy);
+  constexpr uint32_t kLabel = 4, kGlow = 9;
+  std::string why;
+  const std::optional<Paletted> label = ReadPaletted(*xpr, 2 * kLabel, kImageSize, kImageSize, &why);
+  if (!label) return "image " + std::to_string(kLabel) + ": " + why;
+  const std::optional<Paletted> glow = ReadPaletted(*xpr, 2 * kGlow, kImageSize, kImageSize, &why);
+  if (!glow) return "image " + std::to_string(kGlow) + ": " + why;
+  Nearest label_nearest(label->palette), glow_nearest(glow->palette);
+  if (label_nearest.clear() < 0) return "image " + std::to_string(kLabel) + "'s palette has no clear entry";
+  if (glow_nearest.clear() < 0) return "image " + std::to_string(kGlow) + "'s palette has no clear entry";
+  Cell label_cell, glow_cell;
+  if (why = Cut(*xpr, *label, kLabel, &label_nearest, kLabelPieces, &label_cell); !why.empty()) return why;
+  if (why = Cut(*xpr, *glow, kGlow, &glow_nearest, kGlowPieces, &glow_cell); !why.empty()) return why;
+  DropSpecks(*label, label_nearest.clear(), &label_cell);
+  Glow(label_cell, label->palette, *glow, &glow_nearest, &glow_cell);
+  Write(xpr, *label, label_cell);  // both images or neither: nothing is written before here
+  Write(xpr, *glow, glow_cell);
   return {};
 }
 
