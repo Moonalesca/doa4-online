@@ -4,7 +4,8 @@
 
 ### Added
 - **PC SETTINGS and QUIT GAME on the main menu:** MODE SELECT gets two new items between DOA ONLINE and STORY.
-  **PC SETTINGS** opens the Esc menu, and **QUIT GAME** asks with the game's own Yes / No prompt before it closes the
+  **PC SETTINGS** opens a native settings page inside the game's own OPTIONS screen (Display, Graphics, Audio, Game
+  and Controls, plus a More Settings row that opens the Esc menu for everything else), and **QUIT GAME** asks with the game's own Yes / No prompt before it closes the
   game. Each has its own label, picture (a gear for PC SETTINGS, a power symbol for QUIT GAME) and help line, in every
   game language. Both do nothing during an online match or a replay. Adapted from the main
   menu's PC Settings and Quit options in [NoRain211/doa2u-re](https://github.com/NoRain211/doa2u-re).

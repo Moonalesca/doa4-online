@@ -115,6 +115,8 @@
 #include "doa4_suits_picks.h"
 #include "doa4_title_word.h"
 #include "doa4_mode_select.h"
+#include "doa4_pc_settings.h"
+#include "doa4_speakers.h"
 #include "doa4_tweaks.h"
 #include "doa4_unlocked_fps.h"
 #include "doa4_unlocks.h"
@@ -987,6 +989,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     SetUpTitleWord();  // after the mounts, before any guest code runs: the game reads spr.afs and sheet 3's sprite records
     SetUpButtonPrompts();  // after the title word (served over its spr.afs), before SetUpSuits (whose labels go on top)
     SetUpModeSelect();     // after the button prompts (served over their spr.afs), before SetUpSuits, as they
+    SetUpPcSettings();     // after MODE SELECT's items: its PC SETTINGS opens this page
     StartDoa2uImportTestSeam();  // before SetUpSuits: its Start waits for the DOA2U swap there (DOA4_TEST_DOA2U_IMPORT only)
     SetUpSuits();      // after the mounts and SetUpExtras (OnPostLoadXexImage), before any guest code runs
     doa4_file_readers_log("start-up");  // the readers' counts (0 before guest code) and the installed second table
@@ -1189,6 +1192,247 @@ class DeadOrAlive4App : public rex::ReXApp {
                 "{}",
                 art.pc_label_width, art.quit_label_width, ms::LabelStretchFor(art.pc_label_width),
                 mode_select_line_.substr(0, mode_select_line_.size() - 1));
+  }
+
+  // PC SETTINGS as a page of the game's OPTIONS screen (doa4_pc_settings.h): this port's settings that are a choice, in
+  // five lists, and a last row that opens the Esc menu for the rest. A change comes from the game thread: each one is
+  // done on the UI thread, by the same calls the Esc menu makes (save, then set; in memory only near a session).
+  void SetUpPcSettings() {
+    if (!runtime() || !doa4::mode_select::Installed()) return;
+    namespace ps = doa4::pc_settings;
+    namespace gfx = doa4::graphics;
+    const auto ui = [this](std::function<void()> fn) { app_context().CallInUIThreadDeferred(std::move(fn)); };
+    const std::vector<std::string> off_on = {"Off", "On"};
+    // An Off / On row over a bool cvar, saved as the Esc menu's box saves it; `then` runs after a successful set.
+    const auto toggle = [this, ui, off_on](std::string label, const char* cvar, std::string help,
+                                           std::function<void(bool)> then = nullptr) {
+      ps::Row r;
+      r.label = std::move(label);
+      r.choices = off_on;
+      r.help = std::move(help);
+      r.get = [cvar] { return rex::cvar::Query<bool>(cvar) ? 1 : 0; };
+      r.set = [this, ui, cvar, then](int v) {
+        ui([this, cvar, then, v] {
+          const std::string error = SetPresentationSetting(cvar, v ? "true" : "false", false);
+          if (!error.empty()) {
+            REXLOG_WARN("[doa4][PC] {}", error);
+          } else if (then) {
+            then(v != 0);
+          }
+        });
+      };
+      return r;
+    };
+    // A row saved for the next start (the running game keeps what it started with), as the Esc menu's restart rows.
+    const auto for_next_start = [this, ui](const char* key, std::string value_literal, std::function<void()> then) {
+      ui([this, key, value_literal, then] {
+        const std::string error = doa4::SaveTomlKey(ConfigPath(), key, value_literal);
+        if (!error.empty()) {
+          REXLOG_WARN("[doa4][PC] could not save {}: {}", key, error);
+          return;
+        }
+        REXLOG_INFO("[doa4][UI] {} = {} saved for the next start", key, value_literal);
+        if (then) then();
+      });
+    };
+
+    std::vector<ps::Page> pages;
+    {  // Display
+      ps::Page p{"Display", "Display mode, VSync, the FPS counter and the screen shape.", {}};
+      ps::Row mode;
+      mode.label = "Display Mode";
+      mode.choices = {"Windowed", "Borderless"};
+      if (doa4::kExclusiveFullscreenSupported) mode.choices.push_back("Fullscreen");
+      mode.help = "Windowed, borderless fullscreen or exclusive fullscreen. F11 also switches.";
+      mode.get = [] {
+        if (!rex::cvar::Query<bool>("fullscreen")) return 0;
+        return rex::cvar::Query<bool>("fullscreen_exclusive") ? 2 : 1;
+      };
+      mode.set = [this, ui](int v) {
+        using doa4::display::ScreenMode;
+        const ScreenMode pick = v == 0 ? ScreenMode::kWindowed : v == 1 ? ScreenMode::kBorderless : ScreenMode::kExclusive;
+        ui([this, pick] {
+          const std::string error = ApplyScreenMode(pick);
+          if (!error.empty()) REXLOG_WARN("[doa4][PC] {}", error);
+        });
+      };
+      p.rows.push_back(std::move(mode));
+      p.rows.push_back(toggle("VSync", "present_vsync", "Removes tearing on monitors without G-Sync or FreeSync."));
+      p.rows.push_back(toggle("Show FPS", "doa4_show_fps", "Shows the frame rate in a corner of the screen."));
+      ps::Row aspect;
+      aspect.label = "Aspect Ratio";
+      for (const char* a : doa4::ultrawide::kAspectLabels) aspect.choices.push_back(a);
+      aspect.help = "Widens the 3D view for ultrawide screens. Applies after a restart; online matches stay 16:9.";
+      aspect.get = [] { return int(doa4::ultrawide::AspectFromText(rex::cvar::Query<std::string>("doa4_aspect_ratio"))); };
+      aspect.set = [this, ui](int v) {
+        ui([this, v] {
+          if (SessionLocked() || !doa4::ultrawide::Lobby()) return;  // as the Esc menu: locked in a match process
+          const char* text = doa4::ultrawide::kAspectLabels[v];
+          const std::string error = doa4::SaveTomlKey(ConfigPath(), "doa4_aspect_ratio", doa4::TomlString(text));
+          if (error.empty() && rex::cvar::SetFlagByName("doa4_aspect_ratio", text)) {
+            REXLOG_INFO("[doa4][UI] doa4_aspect_ratio = {} saved for the next start", text);
+          } else {
+            REXLOG_WARN("[doa4][PC] could not save the aspect ratio: {}", error);
+          }
+        });
+      };
+      p.rows.push_back(std::move(aspect));
+      pages.push_back(std::move(p));
+    }
+    {  // Graphics
+      ps::Page p{"Graphics", "Render scale, frame rate, anti-aliasing and texture filtering.", {}};
+      ps::Row scale;
+      scale.label = "Render Scale";
+      scale.choices = {"x1 (720p)", "x2 (1440p)", "x3 (4K)", "x4 (5K)"};
+      scale.help = "The resolution the game draws at. Applies after a restart.";
+      scale.get = [this] { return saved_scale_ - 1; };
+      scale.set = [this, for_next_start](int v) {
+        for_next_start("resolution_scale", std::to_string(v + 1), [this, v] { saved_scale_ = v + 1; });
+      };
+      p.rows.push_back(std::move(scale));
+      ps::Row fps;
+      fps.label = "Frame Rate";
+      fps.choices = {"60 FPS", "120 FPS", "240 FPS", "Unlocked"};
+      fps.help = "Above 60 is experimental, for offline fights, with VSync off. Applies after a restart.";
+      fps.get = [this] { return gfx::FrameRateIndex(saved_frame_rate_); };
+      fps.set = [this, for_next_start](int v) {
+        const char* value = gfx::kFrameRates[size_t(v)].value;
+        for_next_start("unlocked_frame_rate", value, [this, value] { saved_frame_rate_ = std::atoi(value); });
+      };
+      p.rows.push_back(std::move(fps));
+      ps::Row aa;
+      aa.label = "Anti-Aliasing";
+      for (const gfx::Choice& c : gfx::kAntiAliasing) aa.choices.push_back(c.label);
+      aa.help = "Smooths jagged edges.";
+      aa.get = [] { return gfx::AntiAliasingIndex(rex::cvar::Query<std::string>("swap_post_effect")); };
+      aa.set = [this, ui](int v) {
+        ui([this, v] {
+          const std::string error = SetPresentationSetting("swap_post_effect", gfx::kAntiAliasing[size_t(v)].value, true);
+          if (error.empty()) {
+            SetPostEffect(v);
+          } else {
+            REXLOG_WARN("[doa4][PC] {}", error);
+          }
+        });
+      };
+      p.rows.push_back(std::move(aa));
+      ps::Row aniso;
+      aniso.label = "Texture Filtering";
+      for (const gfx::Choice& c : gfx::kTextureFiltering) aniso.choices.push_back(c.label);
+      aniso.help = "Sharper textures at an angle.";
+      aniso.get = [] { return std::max(0, gfx::TextureFilteringIndex(rex::cvar::Query<int32_t>("anisotropic_override"))); };
+      aniso.set = [this, ui](int v) {
+        ui([this, v] {
+          const std::string error = SetPresentationSetting("anisotropic_override", gfx::kTextureFiltering[size_t(v)].value, false);
+          if (!error.empty()) REXLOG_WARN("[doa4][PC] {}", error);
+        });
+      };
+      p.rows.push_back(std::move(aniso));
+      ps::Row uploads = toggle("GPU Uploads", "gpu_upload_prefetch", "Uploads textures ahead of time. Not changed during an online match.");
+      uploads.set = [this, ui](int v) {
+        ui([this, v] {
+          if (SessionLocked()) return;  // the hand-off carries the host's value: locked in a session, as in the Esc menu
+          const std::string error = SetPresentationSetting("gpu_upload_prefetch", v ? "true" : "false", false);
+          if (!error.empty()) REXLOG_WARN("[doa4][PC] {}", error);
+        });
+      };
+      p.rows.push_back(std::move(uploads));
+      pages.push_back(std::move(p));
+    }
+    {  // Audio
+      ps::Page p{"Audio", "Volume, speed following and speakers.", {}};
+      ps::Row volume;
+      volume.label = "Volume";
+      for (int v = 0; v <= 100; v += 10) volume.choices.push_back(std::to_string(v) + "%");
+      volume.help = "The game's master volume on this PC.";
+      volume.get = [] { return std::clamp((rex::cvar::Query<int32_t>("audio_volume") + 5) / 10, 0, 10); };
+      volume.set = [this, ui](int v) {
+        ui([this, v] {
+          const std::string error = SetPresentationSetting("audio_volume", std::to_string(v * 10), false);
+          if (!error.empty()) REXLOG_WARN("[doa4][PC] {}", error);
+        });
+      };
+      p.rows.push_back(std::move(volume));
+      p.rows.push_back(toggle("Follow Game Speed", "audio_follow_speed",
+                              "Keeps the sound in step when the game runs slower or faster."));
+      ps::Row spk;
+      spk.label = "Speakers";
+      for (const doa4::speakers::Choice& c : doa4::speakers::kChoices) spk.choices.push_back(c.label);
+      spk.help = "Automatic, stereo or 5.1 surround. Applies after a restart.";
+      spk.get = [this] { return doa4::speakers::ChoiceIndex(saved_speakers_); };
+      spk.set = [this, for_next_start](int v) {
+        const char* value = doa4::speakers::kChoices[size_t(v)].value;
+        for_next_start("audio_speakers", doa4::TomlString(value), [this, value] { saved_speakers_ = value; });
+      };
+      p.rows.push_back(std::move(spk));
+      pages.push_back(std::move(p));
+    }
+    {  // Game
+      ps::Page p{"Game", "Movies, story endings, costumes and Discord.", {}};
+      p.rows.push_back(toggle("Skip Intro", "doa4_skip_intro", "Skips the opening movies at start-up."));
+      p.rows.push_back(toggle("Skippable Endings", "doa4_skippable_endings",
+                              "Story endings can be skipped the first time too."));
+      ps::Row earned = toggle("Earn Extra Costumes", "doa4_earned_extra_costumes",
+                              "Extra and imported costumes unlock one at a time, as the game's own do.",
+                              [](bool on) { doa4::unlocks::SetEarnedExtras(on); });
+      const auto earned_set = earned.set;
+      earned.set = [this, ui, earned_set](int v) {
+        ui([this, earned_set, v] {
+          if (!SessionLocked()) earned_set(v);  // locked near a session, as in the Esc menu
+        });
+      };
+      p.rows.push_back(std::move(earned));
+      if (doa4::discord::Available()) {
+        p.rows.push_back(toggle("Discord Status", "doa4_discord_status", "Shows what you are playing on Discord.",
+                                [](bool on) { doa4::discord::SetEnabled(on); }));
+      }
+      pages.push_back(std::move(p));
+    }
+    {  // Controls
+      ps::Page p{"Controls", "Button prompts.", {}};
+      ps::Row prompts;
+      prompts.label = "Button Prompts";
+      prompts.choices = {"Xbox", "PlayStation", "PlayStation (White)", "Switch", "Steam"};
+      prompts.help = "The buttons shown in menus and the Command List. Applies after a restart.";
+      prompts.get = [] {
+        const auto style = doa4::prompts::FromSetting(rex::cvar::Query<std::string>("doa4_button_prompts"));
+        for (size_t i = 0; i < doa4::prompts::kChoices.size(); ++i) {
+          if (doa4::prompts::kChoices[i].style == style) return int(i);
+        }
+        return 0;
+      };
+      prompts.set = [this, ui](int v) {
+        ui([this, v] {
+          const char* value = doa4::prompts::kChoices[size_t(v)].value;
+          const std::string error = doa4::SaveTomlKey(ConfigPath(), "doa4_button_prompts", doa4::TomlString(value));
+          if (error.empty() && rex::cvar::SetFlagByName("doa4_button_prompts", value)) {
+            REXLOG_INFO("[doa4][UI] doa4_button_prompts = {} saved for the next start", value);
+          } else {
+            REXLOG_WARN("[doa4][PC] could not save the button prompts: {}", error);
+          }
+        });
+      };
+      p.rows.push_back(std::move(prompts));
+      pages.push_back(std::move(p));
+    }
+    ps::SetPages(std::move(pages));
+    ps::Row more;
+    more.label = "More Settings";
+    more.help = "Opens the Esc menu for the other settings (controllers, hotkeys, photos, extras, online).";
+    more.act = [this, ui] {
+      ui([this] {
+        if (!menu_) ToggleMenu();
+      });
+    };
+    ps::SetMoreRow(std::move(more));
+    rex::memory::Memory* memory = runtime()->memory();
+    const auto alloc = [memory](uint32_t size) { return memory ? memory->SystemHeapAlloc(size) : 0u; };
+    const std::string error = ps::Install(guest_, alloc);
+    if (!error.empty()) {
+      REXLOG_WARN("[doa4][PC] PC SETTINGS stays the Esc menu: {}", error);
+      return;
+    }
+    REXLOG_INFO("[doa4][PC] PC SETTINGS is a page of OPTIONS");
   }
 
   // Extras copies (doa4_extras_copies.h; extras-copies plan D1, Task 9): with Helena's opera dress or Kokoro's kimonos

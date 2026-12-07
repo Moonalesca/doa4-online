@@ -11,6 +11,7 @@
 #include <rex/ppc/context.h>
 
 #include "doa4_mode_select.h"
+#include "doa4_pc_settings.h"
 #include "generated/default/dead_or_alive_4_init.h"
 #include "net/np_session.h"
 
@@ -69,8 +70,9 @@ void CloseQuitPrompt(PPCContext& __restrict ctx, uint8_t* base) {
 
 // MODE SELECT's next scene for the chosen mode (r3 = the screen's state, mode at +12): -1 for any mode above 13, which
 // changes nothing. For PC SETTINGS and QUIT GAME the same -1, outside an online session and a replay (both games of a session
-// run this same confirm; neither opens a menu or closes for the other player's press): PC SETTINGS asks the app for its
-// action, QUIT GAME opens the quit prompt (doa4_mode_select.h).
+// run this same confirm; neither opens a menu or closes for the other player's press): PC SETTINGS opens OPTIONS on its PC
+// SETTINGS page (scene 6, doa4_pc_settings.h; the Esc menu when that page is not installed), QUIT GAME opens the quit
+// prompt (doa4_mode_select.h).
 REX_HOOK_RAW(sub_8252E058) {
   using doa4::mode_select::Action;
   const uint32_t mode = REX_LOAD_U32(ctx.r3.u32 + 12);
@@ -96,7 +98,13 @@ REX_HOOK_RAW(sub_8252E058) {
     ctx.r3.s64 = -1;
     return;
   }
-  doa4::mode_select::Run(action);
+  if (doa4::pc_settings::Installed()) {
+    // The game's OPTIONS screen, as SETTINGS opens it, on its PC SETTINGS page (doa4_pc_settings.h).
+    doa4::pc_settings::Enter();
+    ctx.r3.u64 = doa4::pc_settings::kOptionsScene;
+    return;
+  }
+  doa4::mode_select::Run(action);  // no page: the Esc menu
 }
 
 // MODE SELECT's input for one pad slot (r5 = 0..3, called for each slot once a frame until one returns non-zero). While the

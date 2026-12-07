@@ -1,7 +1,7 @@
 // PC SETTINGS and QUIT GAME on MODE SELECT (the main menu), after the main-menu entries of the DOA2U recompilation
 // (github.com/NoRain211/doa2u-re, recomp-runtime/menu_quit.c): two more items in the game's own carousel, with labels
 // cut from the menu's own lettering, pictures of their own and help lines in the game's eight languages. PC SETTINGS opens
-// the Esc menu; QUIT GAME asks first, with the game's own Yes / No prompt, then closes the game.
+// the mod's own settings page inside the game's OPTIONS screen (doa4_pc_settings.h); QUIT GAME asks first, with the game's own Yes / No prompt, then closes the game.
 //
 // What the game does (generated/default/dead_or_alive_4_recomp.19.cpp, default.xex Rev1):
 // - MODE SELECT's state is at kMenu (0x831037A0). Its init sub_8252DAB8 points kMenu+20 at the item table kGameTable

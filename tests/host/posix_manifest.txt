@@ -183,3 +183,4 @@ vanilla | tests/host/vanilla_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 !toml_upsert | needs the SDK: ../rexglue-sdk/thirdparty/tomlplusplus/include
 !updater | windows header: tests/host/updater_host_test.cpp:13 windows.h
 !xdvdfs | windows header: tests/host/xdvdfs_host_test.cpp:7 windows.h
+pc_settings | tests/host/pc_settings_host_test.cpp src/doa4_pc_settings.cpp | -D_GLIBCXX_ASSERTIONS
