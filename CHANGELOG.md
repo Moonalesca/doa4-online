@@ -3,7 +3,7 @@
 ## 0.4.23 (2026-12-07)
 
 ### Added
-- **Live hitbox / hurtbox overlay (`F10` or Esc → Game tab):** Toggleable local-only overlay that draws live 3D hurtboxes (yellow) and active hitboxes (red) during matches, automatically hiding on menus and pause screens. Strictly read-only on guest memory and host-only so other players in online matches or lobbies never see it.
+- **Live hitbox / hurtbox overlay (`F10` or Esc -> Game tab):** Toggleable local-only overlay that draws live 3D hurtboxes (yellow) and active hitboxes (red) during matches, automatically hiding on menus and pause screens. Strictly read-only on guest memory and host-only so other players in online matches or lobbies never see it.
 
 ### Fixed
 - **Missing or low-volume character voices and music in XMA1 streams:** Fixed ReXGlue's XMA1 decoder (`XmaContext`) handling of 15-bit frame headers split across 2 KB packet boundaries so voice and music packets are no longer dropped mid-session.

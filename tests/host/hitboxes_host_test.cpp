@@ -8,9 +8,11 @@
 #include <limits>
 #include <map>
 
+static int g_checks = 0;
 static int g_failures = 0;
 #define CHECK(cond)                                               \
   do {                                                            \
+    ++g_checks;                                                   \
     if (!(cond)) {                                                \
       std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
       ++g_failures;                                               \
@@ -184,9 +186,9 @@ int main() {
   TestReadHurtboxesAndLiveHitboxes();
   TestViewportAndProjection();
   if (g_failures == 0) {
-    std::printf("PASS: all hitbox tests passed\n");
+    std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;
   }
-  std::printf("FAILED: %d failure(s)\n", g_failures);
+  std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
   return 1;
 }

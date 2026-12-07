@@ -58,6 +58,7 @@ doa2u_select | tests/host/doa2u_select_host_test.cpp src/doa4_doa2u_select.cpp |
 extras | tests/host/extras_host_test.cpp src/doa4_extras.cpp src/doa4_unlocks.cpp src/doa4_backup.cpp |
 file_rows | tests/host/file_rows_host_test.cpp src/doa4_file_rows.cpp |
 graphics | tests/host/graphics_host_test.cpp src/doa4_graphics.cpp |
+hitboxes | tests/host/hitboxes_host_test.cpp src/doa4_hitboxes.cpp |
 idle_wait | tests/host/idle_wait_host_test.cpp |
 intro_skip | tests/host/intro_skip_host_test.cpp src/doa4_intro_skip.cpp |
 lagtrace | tests/host/lagtrace_host_test.cpp src/doa4_lagtrace.cpp |
