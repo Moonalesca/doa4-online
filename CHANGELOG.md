@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.22 (2026-12-06)
+
+### Added
+- **Ready-to-download Linux x86-64 release (`DOA4-alpha-v0.4.22-Linux-x64.tar.gz`) with Windows-Linux cross-play:** Every release now ships a portable Linux x86-64 archive built on Ubuntu 22.04 (compatible with Ubuntu 22.04+, Debian 12+, SteamOS / Steam Deck, Fedora, and Arch) alongside the Windows zip, with bundled runtime libraries and full cross-play with Windows in both DOA ONLINE and Direct Netplay.
+
+### Fixed
+- **Lobby costume list overflow (PR #37, Moonalesca):** Reduced the windowed costume list from 15 rows to 13 rows so it stays cleanly inside the character preview frame.
+- **Clang 18 `select_window` range check (PR #35, Moonalesca):** `GameId` now reads from a lookup table so Clang 18 cannot fold the bounds check into the index calculation.
+- **Game files verification & startup crash guard (issue #39):** Verify `default.xex` SHA-1 when launched with `--game_data_root` and guard `CaptureRetailCostumeMax` pointers.
+- **Setup screen clarity (issue #41):** Added "or" between the ISO and folder source buttons and passed per-game ISO dialog titles.
+- **Linux updater SHA-256 build:** Replaced the removed `picosha2` header with the built-in portable SHA-256 implementation so Linux builds compile cleanly.
+
 ## 0.4.21 (2026-12-06)
 
 ### Fixed
