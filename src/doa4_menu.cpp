@@ -963,6 +963,17 @@ void MenuDialog::DrawVideoSettings() {
     }
   }
 
+  bool show_hitboxes = rex::cvar::Query<bool>("doa4_show_hitboxes");
+  ImGui::BeginDisabled(!host_.guest);
+  if (ImGui::Checkbox("Show hitboxes / hurtboxes (F10)###show_hitboxes", &show_hitboxes)) {
+    if (SetPresentationSetting("doa4_show_hitboxes", show_hitboxes ? "true" : "false", false) &&
+        host_.set_hitboxes && host_.defer) {
+      host_.defer([fn = host_.set_hitboxes, show_hitboxes] { fn(show_hitboxes); });
+    }
+  }
+  ImGui::EndDisabled();
+  ImGui::TextDisabled("Red = hitbox, yellow = hurtbox. Local only (never shown to other players online).");
+
   ImGui::SeparatorText("Render scale");
   int& saved_scale = *host_.saved_scale;
   for (int scale = 1; scale <= int(graphics::kRenderScales.size()); ++scale) {

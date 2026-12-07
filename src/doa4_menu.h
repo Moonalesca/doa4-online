@@ -153,6 +153,8 @@ struct MenuHost {
   // its saves from.
   std::filesystem::path backup_root;
   ExtrasState* extras = nullptr;   // owned by the app: survives closing the menu
+  // Game tab: toggles the local-only live hitbox/hurtbox overlay (host-only, works online too).
+  std::function<void(bool)> set_hitboxes;
   // The Output size row's exclusive mode list (Task 10 review I1): owned by the app, so a list made while exclusive
   // fullscreen was off serves the openings made while it is on. Null: the menu keeps its own, per opening.
   display::ExclusiveModesCache* exclusive_modes = nullptr;

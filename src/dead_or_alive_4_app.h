@@ -71,6 +71,7 @@
 #include "doa4_config.h"
 #include "doa4_cpu_info.h"
 #include "doa4_diag_overlay.h"
+#include "doa4_hitbox_overlay.h"
 #include "doa4_discord.h"
 #include "doa4_extras.h"
 #include "doa4_gamefiles.h"
@@ -984,6 +985,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     EndMenuSuits();
     EndDoa2uImport();
     diag_overlay_.Reset();
+    hitbox_overlay_.Reset();
     {
       std::lock_guard<std::mutex> lk(snap_mu_);
       snap_stop_.store(true, std::memory_order_release);
@@ -2134,6 +2136,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     (void)PortBind("bind_doa4_diag", [this] { ToggleDiagOverlay(); });
     (void)PortBind("bind_doa4_netstats", [this] { ToggleNetStats(); });
     (void)PortBind("bind_doa4_fps", [this] { ToggleFps(); });
+    (void)PortBind("bind_doa4_hitboxes", [this] { ToggleHitboxOverlay(); });
     (void)PortBind("bind_doa4_audiomark", [] {
       const int32_t f = doa4::np::SessionFrame();
       if (f >= 0) {
@@ -2164,6 +2167,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         {"doa4_diag", {rex::VirtualKey::kF6}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_diag"); }},
         {"doa4_netstats", {rex::VirtualKey::kF9}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_netstats"); }},
         {"doa4_fps", {rex::VirtualKey::kF7}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_fps"); }},
+        {"doa4_hitboxes", {rex::VirtualKey::kF10}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_hitboxes"); }},
         {"doa4_audiomark", {rex::VirtualKey::kF8}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_audiomark"); }},
         {"doa4_menu", {rex::VirtualKey::kEscape}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_menu"); }},
         {"doa4_fullscreen", {rex::VirtualKey::kF11}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_fullscreen"); }},
@@ -2175,6 +2179,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
     const char* diag_env = std::getenv("DOA4_DIAG_OVERLAY");
     if (diag_env && diag_env[0] == '1') ToggleDiagOverlay();
+    if (rex::cvar::Query<bool>("doa4_show_hitboxes") && guest_ready_) {
+      SetHitboxOverlay(true);
+    }
 
     running_scale_ = rex::cvar::Query<int32_t>("resolution_scale");
     saved_scale_ = running_scale_;
@@ -2705,6 +2712,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     host.save_dir = SaveFolder();
     host.backup_root = BackupFolder();
     host.extras = &extras_;
+    host.set_hitboxes = [this](bool on) { SetHitboxOverlay(on); };
     host.exclusive_modes = &exclusive_modes_;
     host.refuse = [this](std::string_view action, std::string* status) {
       return doa4::online_view::Refuse(doa4::online_view::Control::kExtras, SessionLocked(), action, status,
@@ -2802,6 +2810,31 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       diag_overlay_.Attach(ui, std::make_unique<doa4::DiagOverlayDialog>(ui));
       REXLOG_INFO("[doa4][UI] DiagOverlayDialog attached");
     }
+  }
+
+  void SetHitboxOverlay(bool enabled) {
+    if (!enabled) {
+      if (hitbox_overlay_) {
+        hitbox_overlay_.Reset();
+        REXLOG_INFO("[doa4][UI] HitboxOverlayDialog closed");
+      }
+      return;
+    }
+    if (!guest_ready_ || !HasUIWindow()) return;
+    if (!hitbox_overlay_) {
+      rex::ui::IUISystem* ui = FindUI();
+      hitbox_overlay_.Attach(ui, std::make_unique<doa4::HitboxOverlayDialog>(ui, &guest_));
+      REXLOG_INFO("[doa4][UI] HitboxOverlayDialog attached");
+    }
+  }
+
+  // F10: live hitboxes/hurtboxes overlay (in memory only; the Game tab checkbox saves the setting).
+  void ToggleHitboxOverlay() {
+    if (setup_ || !guest_ready_) return;
+    const bool now = !rex::cvar::Query<bool>("doa4_show_hitboxes");
+    rex::cvar::SetFlagByName("doa4_show_hitboxes", now ? "true" : "false");
+    SetHitboxOverlay(now);
+    REXLOG_INFO("[doa4][UI] F10: hitbox overlay {}", now ? "on" : "off");
   }
 
   void NoteSessionLocalSave(std::string_view key, std::string_view value_literal) {
@@ -2938,6 +2971,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   std::filesystem::path user_data_;
   bool game_files_from_command_line_ = false;
   ManagedDialog<doa4::DiagOverlayDialog> diag_overlay_;
+  ManagedDialog<doa4::HitboxOverlayDialog> hitbox_overlay_;
   ManagedDialog<doa4::NetOverlay> net_overlay_;
   doa4::overlay_paint::HoldWatch overlay_hold_;
   std::atomic<bool> net_closing_{false};
@@ -4330,6 +4364,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       }
     }
     guest_ready_ = true;
+    if (rex::cvar::Query<bool>("doa4_show_hitboxes")) {
+      PostToUI([this] { SetHitboxOverlay(true); });
+    }
     const auto& tweaks = doa4::tweaks::AllTweaks();
     if (doa4::vanilla::Running()) REXLOG_INFO("[doa4][VANILLA] on: colour and swimsuit rows left out; tweaks and Age follow their own boxes");
     for (size_t i = 0; i < tweaks.size(); ++i) {

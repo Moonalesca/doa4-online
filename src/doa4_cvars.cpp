@@ -23,6 +23,10 @@ REXCVAR_DEFINE_BOOL(doa4_alpha152, false, "DOA4",
 // Game tab and F7: frames per second over the game. Host-only: not carried to the other player.
 REXCVAR_DEFINE_BOOL(doa4_show_fps, false, "DOA4", "Show frames per second over the game");
 
+// Game tab and F10: live hitboxes (red) and hurtboxes (yellow) during matches. Host-only: not carried to the other player.
+REXCVAR_DEFINE_BOOL(doa4_show_hitboxes, false, "DOA4",
+                    "Show live hitboxes (red) and hurtboxes (yellow) during matches (local overlay only)");
+
 // Issue #4 (CPU heat): the loader and GPU fence waits sleep instead of spinning a core each (doa4_idle_waits.cpp). Read once
 // at start-up; not in the menu (a fallback and the A/B switch). Host-only: not carried to the other player (it changes no
 // guest state, only the host time between the guest's own checks).

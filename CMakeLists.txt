@@ -33,6 +33,8 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_teleport_light_hooks.cpp
     src/doa4_debug_hooks.cpp
     src/doa4_diag_overlay.cpp
+    src/doa4_hitboxes.cpp
+    src/doa4_hitbox_overlay.cpp
     src/doa4_config.cpp
     src/doa4_menu.cpp
     src/doa4_online_view.cpp
