@@ -48,10 +48,12 @@ const (
 )
 
 var (
-	ErrClosed  = errors.New("store: closed")
-	ErrCorrupt = errors.New("store: players.json cannot be used")
-	ErrFull    = errors.New("store: player limit reached")
-	ErrName    = errors.New("store: name empty or longer than 15 bytes")
+	ErrClosed   = errors.New("store: closed")
+	ErrCorrupt  = errors.New("store: players.json cannot be used")
+	ErrFull     = errors.New("store: player limit reached")
+	ErrName     = errors.New("store: name empty or longer than 15 bytes")
+	ErrNotFound = errors.New("store: player not found")
+	ErrPromoKey = errors.New("store: promo key empty")
 )
 
 // Player is what a sign-in returns.
@@ -84,12 +86,13 @@ func (w *WriteId) UnmarshalText(b []byte) error {
 // and Applied (Task 5) are left out of the file while empty, so a record
 // written by Task 3's code and one without stats look the same.
 type record struct {
-	Number  uint32      `json:"number"`
-	Xuid    uint64      `json:"xuid"`
-	Name    string      `json:"name"`
-	Created string      `json:"created,omitempty"`
-	Stats   stats.Views `json:"stats,omitempty"`   // view id -> prop id -> value
-	Applied []WriteId   `json:"applied,omitempty"` // the last 512 applied write_ids, oldest first
+	Number        uint32      `json:"number"`
+	Xuid          uint64      `json:"xuid"`
+	Name          string      `json:"name"`
+	Created       string      `json:"created,omitempty"`
+	Stats         stats.Views `json:"stats,omitempty"`          // view id -> prop id -> value
+	Applied       []WriteId   `json:"applied,omitempty"`        // the last 512 applied write_ids, oldest first
+	ClaimedPromos []string    `json:"claimed_promos,omitempty"` // claimed promo keys
 }
 
 // fileData is players.json.
@@ -191,6 +194,16 @@ func validate(d *fileData) error {
 				return fmt.Errorf("%w: players[%s]: applied holds %x twice", ErrCorrupt, k, a[:])
 			}
 			seen[a] = true
+		}
+		seenPromos := make(map[string]bool, len(r.ClaimedPromos))
+		for _, pk := range r.ClaimedPromos {
+			if pk == "" {
+				return fmt.Errorf("%w: players[%s]: claimed_promos holds empty key", ErrCorrupt, k)
+			}
+			if seenPromos[pk] {
+				return fmt.Errorf("%w: players[%s]: claimed_promos holds %q twice", ErrCorrupt, k, pk)
+			}
+			seenPromos[pk] = true
 		}
 	}
 	if d.LastNumber > MaxNumber {
@@ -514,6 +527,59 @@ func (s *Store) Board(view uint32, rating uint16, mode uint8, startRank uint32, 
 		page.Rows = append(page.Rows, wire.BoardRow{Rank: rank, Xuid: r.Xuid, Name: r.Name, Props: v.Props})
 	}
 	return page, nil
+}
+
+// ClaimedPromos returns a fresh copy of the player's claimed promo keys, or
+// nil when none have been claimed.
+func (s *Store) ClaimedPromos(number uint32) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrClosed
+	}
+	r := s.data.Players[strconv.FormatUint(uint64(number), 10)]
+	if r == nil {
+		return nil, ErrNotFound
+	}
+	if len(r.ClaimedPromos) == 0 {
+		return nil, nil
+	}
+	out := make([]string, len(r.ClaimedPromos))
+	copy(out, r.ClaimedPromos)
+	return out, nil
+}
+
+// ClaimPromo idempotently records key as claimed by the player and atomically
+// saves players.json. If key is already recorded it returns nil without writing
+// to disk. A failed save leaves the store unchanged.
+func (s *Store) ClaimPromo(number uint32, key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+	if key == "" {
+		return ErrPromoKey
+	}
+	r := s.data.Players[strconv.FormatUint(uint64(number), 10)]
+	if r == nil {
+		return ErrNotFound
+	}
+	for _, existing := range r.ClaimedPromos {
+		if existing == key {
+			return nil
+		}
+	}
+	old := r.ClaimedPromos
+	next := make([]string, len(old)+1)
+	copy(next, old)
+	next[len(old)] = key
+	r.ClaimedPromos = next
+	if err := s.save(); err != nil {
+		r.ClaimedPromos = old
+		return err
+	}
+	return nil
 }
 
 // syncDir makes the rename durable where the system allows it (a directory

@@ -774,3 +774,174 @@ func TestKnownAndPlayers(t *testing.T) {
 		t.Errorf("reopened: Players = %d, want 1", got)
 	}
 }
+
+func TestClaimedPromosLegacyFileLoadsCleanly(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("testdata", "task3_players.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(src, []byte("claimed_promos")) {
+		t.Fatalf("fixture already holds claimed_promos")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "players.json"), src, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := mustOpen(t, dir)
+	defer s.Close()
+
+	got, err := s.ClaimedPromos(1)
+	if err != nil {
+		t.Fatalf("ClaimedPromos(1): %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("ClaimedPromos(1) = %v, want empty", got)
+	}
+}
+
+func TestClaimPromoPersistsAcrossReopen(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	p := signIn(t, s, kA, "KASUMI")
+
+	// Empty claimed_promos is omitted from players.json.
+	rec := readFile(t, dir)["players"].(map[string]any)["1"].(map[string]any)
+	if _, has := rec["claimed_promos"]; has {
+		t.Errorf("record without claims wrote \"claimed_promos\": %v", rec)
+	}
+
+	if err := s.ClaimPromo(p.Number, "holiday-2026:popup"); err != nil {
+		t.Fatalf("ClaimPromo: %v", err)
+	}
+	got, err := s.ClaimedPromos(p.Number)
+	if err != nil {
+		t.Fatalf("ClaimedPromos: %v", err)
+	}
+	want := []string{"holiday-2026:popup"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ClaimedPromos = %v, want %v", got, want)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rec = readFile(t, dir)["players"].(map[string]any)["1"].(map[string]any)
+	b, _ := json.Marshal(rec["claimed_promos"])
+	if string(b) != `["holiday-2026:popup"]` {
+		t.Errorf("players.json claimed_promos = %s, want [\"holiday-2026:popup\"]", b)
+	}
+
+	s = mustOpen(t, dir)
+	defer s.Close()
+	got, err = s.ClaimedPromos(p.Number)
+	if err != nil {
+		t.Fatalf("ClaimedPromos after reopen: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ClaimedPromos after reopen = %v, want %v", got, want)
+	}
+}
+
+func TestClaimPromoIdempotentAndNoDiskWrite(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	defer s.Close()
+	p := signIn(t, s, kA, "KASUMI")
+
+	if err := s.ClaimPromo(p.Number, "holiday-2026:popup"); err != nil {
+		t.Fatalf("first ClaimPromo: %v", err)
+	}
+
+	// Block any disk write by occupying players.json.tmp with a directory and
+	// counting syncDir calls.
+	tmp := filepath.Join(dir, "players.json.tmp")
+	if err := os.Mkdir(tmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(tmp)
+	syncCalls := 0
+	s.syncDir = func(string) error { syncCalls++; return nil }
+
+	if err := s.ClaimPromo(p.Number, "holiday-2026:popup"); err != nil {
+		t.Fatalf("duplicate ClaimPromo returned error: %v", err)
+	}
+	if syncCalls != 0 {
+		t.Errorf("duplicate ClaimPromo wrote to disk (%d sync calls)", syncCalls)
+	}
+	got, err := s.ClaimedPromos(p.Number)
+	if err != nil {
+		t.Fatalf("ClaimedPromos: %v", err)
+	}
+	want := []string{"holiday-2026:popup"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ClaimedPromos = %v, want %v", got, want)
+	}
+}
+
+func TestClaimedPromosReturnsDefensiveCopy(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	defer s.Close()
+	p := signIn(t, s, kA, "KASUMI")
+
+	if err := s.ClaimPromo(p.Number, "holiday-2026:popup"); err != nil {
+		t.Fatalf("ClaimPromo: %v", err)
+	}
+	got, err := s.ClaimedPromos(p.Number)
+	if err != nil {
+		t.Fatalf("ClaimedPromos: %v", err)
+	}
+	got[0] = "mutated"
+	_ = append(got, "extra")
+
+	got2, err := s.ClaimedPromos(p.Number)
+	if err != nil {
+		t.Fatalf("ClaimedPromos second call: %v", err)
+	}
+	want := []string{"holiday-2026:popup"}
+	if !reflect.DeepEqual(got2, want) {
+		t.Errorf("store state mutated through returned slice: got %v, want %v", got2, want)
+	}
+}
+
+func TestClaimedPromosAndClaimPromoErrors(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	p := signIn(t, s, kA, "KASUMI")
+
+	if _, err := s.ClaimedPromos(999); !errors.Is(err, ErrNotFound) {
+		t.Errorf("ClaimedPromos(999) = %v, want ErrNotFound", err)
+	}
+	if err := s.ClaimPromo(999, "holiday-2026:popup"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("ClaimPromo(999, key) = %v, want ErrNotFound", err)
+	}
+	if err := s.ClaimPromo(p.Number, ""); !errors.Is(err, ErrPromoKey) {
+		t.Errorf("ClaimPromo(p, \"\") = %v, want ErrPromoKey", err)
+	}
+
+	// Failed save rolls back in-memory state.
+	tmp := filepath.Join(dir, "players.json.tmp")
+	if err := os.Mkdir(tmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClaimPromo(p.Number, "rollback-me"); err == nil {
+		t.Fatalf("ClaimPromo saved through a directory")
+	}
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.ClaimedPromos(p.Number); err != nil || len(got) != 0 {
+		t.Errorf("after failed save ClaimedPromos = (%v, %v), want empty", got, err)
+	}
+
+	// Closed store returns ErrClosed.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ClaimedPromos(p.Number); !errors.Is(err, ErrClosed) {
+		t.Errorf("ClaimedPromos after Close = %v, want ErrClosed", err)
+	}
+	if err := s.ClaimPromo(p.Number, "holiday-2026:popup"); !errors.Is(err, ErrClosed) {
+		t.Errorf("ClaimPromo after Close = %v, want ErrClosed", err)
+	}
+}
