@@ -120,7 +120,7 @@ static void table_order_and_defaults() {
   struct Row {
     const char *cvar, *label, *key;
   };
-  const Row want[10] = {
+  const Row want[11] = {
       {"bind_doa4_menu", "Open / close this menu", "Escape"},
       {"bind_doa4_fullscreen", "Fullscreen / windowed", "F11"},
       {"bind_doa4_photo", "Take a photo", "F12"},
@@ -131,9 +131,10 @@ static void table_order_and_defaults() {
       {"bind_debug_overlay", "Debug overlay", "F3"},
       {"bind_settings", "Settings overlay", "F4"},
       {"bind_console", "Console", "Backtick"},
+      {"bind_doa4_hitboxes", "Show hitboxes / hurtboxes", "F10"},
   };
-  CHECK(kHotkeys.size() == 10);
-  for (size_t i = 0; i < 10 && i < kHotkeys.size(); ++i) {
+  CHECK(kHotkeys.size() == 11);
+  for (size_t i = 0; i < 11 && i < kHotkeys.size(); ++i) {
     CHECK(std::strcmp(kHotkeys[i].cvar, want[i].cvar) == 0);
     CHECK(std::strcmp(kHotkeys[i].label, want[i].label) == 0);
     CHECK(std::strcmp(kHotkeys[i].default_key, want[i].key) == 0);
@@ -144,6 +145,7 @@ static void table_order_and_defaults() {
   CHECK(std::strcmp(kHotkeys[kFps].cvar, "bind_doa4_fps") == 0);
   CHECK(std::strcmp(kHotkeys[kNetStats].cvar, "bind_doa4_netstats") == 0);
   CHECK(std::strcmp(kHotkeys[kConsole].cvar, "bind_console") == 0);
+  CHECK(std::strcmp(kHotkeys[kHitboxes].cvar, "bind_doa4_hitboxes") == 0);
   CHECK(IsMouseKey("LMB") && IsMouseKey("RMB") && IsMouseKey("MMB"));
   CHECK(!IsMouseKey("lmb") && !IsMouseKey("Escape") && !IsMouseKey("") && !IsMouseKey("M"));
 }
@@ -238,7 +240,7 @@ static void assign_same_key_is_no_change() {
   Expect("Guide<-none", Assign(t, K(kGuide), ""), {}, "", {});
   // A row past either table is no change (and no out-of-range read: the runner is built hardened).
   Expect("K99<-F1", Assign(t, K(99), "F1"), {}, "", {});
-  Expect("H10<-F1", Assign(t, H(10), "F1"), {}, "", {});
+  Expect("H11<-F1", Assign(t, H(11), "F1"), {}, "", {});
 }
 
 static void clear_never_swaps() {

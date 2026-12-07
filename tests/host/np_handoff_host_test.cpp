@@ -337,7 +337,7 @@ static const NotCarried kSdkNotCarried[] = {
 // doa4_colour_costumes_dir (colour costumes, plan D1): not carried, host-only; it names a folder on this PC, and what a
 // session reads from that folder changes texture bytes only (every colour entry is overlaid with its file or a stand-in
 // of the same size, and the table rows are compiled in), so the two PCs' tables are equal whatever each one's folder is.
-static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_import_pending", "doa4_show_fps", "doa4_skip_intro", "doa4_discord_status", "doa4_update_notice", "doa4_idle_waits", "doa4_low_latency_sync", "doa4_disable_native_msaa", "doa4_photo_auto","doa4_photo_dir", "doa4_photo_format", "doa4_user_data",
+static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_import_pending", "doa4_show_fps", "doa4_show_hitboxes", "doa4_skip_intro", "doa4_discord_status", "doa4_update_notice", "doa4_idle_waits", "doa4_low_latency_sync", "doa4_disable_native_msaa", "doa4_photo_auto","doa4_photo_dir", "doa4_photo_format", "doa4_user_data",
                                               "doa4_colour_costumes_dir",
                                               // never carried: a window setting of this PC (the fullscreen hotkey's mode)
                                               "doa4_fullscreen_last",
@@ -2645,7 +2645,8 @@ static std::map<std::string, CvarDef> ScanCvars(const std::filesystem::path& roo
 // source trees (a new bind turns the test red until it is classified here).
 static const char* const kRunTimeBindNames[] = {
     "bind_doa4_menu",      "bind_doa4_fullscreen", "bind_doa4_photo",    "bind_doa4_fps",  "bind_doa4_netstats",
-    "bind_doa4_audiomark", "bind_doa4_diag",       "bind_debug_overlay", "bind_settings", "bind_console"};
+    "bind_doa4_audiomark", "bind_doa4_diag",       "bind_debug_overlay", "bind_settings",  "bind_console",
+    "bind_doa4_hitboxes"};
 static constexpr size_t kRunTimeBindCount = sizeof(kRunTimeBindNames) / sizeof(kRunTimeBindNames[0]);
 
 // The literal first argument of every `RegisterBind("<name>"` in text (qualified or not; never the declaration, whose
@@ -2928,9 +2929,9 @@ static void TestSessionLocalKeys(const std::string& sdk_src, const std::string& 
   CHECK(accepted_port == 0);  // doa4_fullscreen_last among them (spec P2.C2: never session-local)
 
   Group("session-local keys: the ten run-time hotkey binds, the player's own");
-  CHECK(kRunTimeBindCount == 10);
+  CHECK(kRunTimeBindCount == 11);
   const std::set<std::string> binds(kRunTimeBindNames, kRunTimeBindNames + kRunTimeBindCount);
-  CHECK(binds.size() == 10);  // no name twice
+  CHECK(binds.size() == 11);  // no name twice
   std::set<std::string> not_carried, port_names;
   for (const NotCarried& e : kSdkNotCarried) not_carried.insert(e.name);
   for (const char* n : kPortNotCarried) port_names.insert(n);
@@ -2986,15 +2987,15 @@ static void TestSessionLocalKeys(const std::string& sdk_src, const std::string& 
       CHECK(binds.count(n));
     }
     g_ctx.clear();
-    CHECK(found.size() == 10);  // one call site each
+    CHECK(found.size() == 11);  // one call site each
   }
-  // the count: 31 among the census and the 10 run-time binds, 41 in all
+  // the count: 31 among the census and the 11 run-time binds, 42 in all
   size_t all = 0;
   for (const NotCarried& e : kSdkNotCarried) all += ho::IsSessionLocalKey(e.name) ? 1 : 0;
   for (const std::string& n : carried) all += ho::IsSessionLocalKey(n) ? 1 : 0;
   all += accepted_port;
   for (const std::string& n : binds) all += ho::IsSessionLocalKey(n) ? 1 : 0;
-  CHECK(all == 41);
+  CHECK(all == 42);
 }
 
 static void TestSdkNames(const std::string& sdk_src, const std::string& port_src) {
@@ -3045,7 +3046,7 @@ static void TestSdkNames(const std::string& sdk_src, const std::string& port_src
   if (is_v13_sdk) {
     // ReXGlue v0.13.0 SDK: pin total scoped REX_SETTING count and verify every carried name resolves
     // through doa4_sdk.cpp aliases/fallbacks, plus pin the kernel/runtime/title/clock non-carried set.
-    CHECK(scoped_v13.size() == 201);
+    CHECK(scoped_v13.size() == 202);
     for (const std::string& n : carried) {
       g_ctx = n;
       CHECK(sdk.count(n) == 1);
