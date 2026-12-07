@@ -10,7 +10,9 @@
 // - modes 14 and 15 ask for their actions, any other mode for none, and nothing before Install;
 // - the help ids give UTF-16BE strings in guest memory in the game's language (255 = the byte the game reads);
 // - only the PC SETTINGS caption is widened, and only by the factor it was narrowed by;
-// - the quit picture is the same bytes every time, clear outside its badge.
+// - both pictures are the same bytes every time, clear outside their badges;
+// - the quit prompt answers nothing on its first frame, then Yes for A and No for B on any pad, and closes on an answer
+//   and on UseTable.
 // With DOA4_MODE_SELECT_REAL=<spr.afs>, the art is composed from that file too (both labels' widths, the three files
 // replaced, the line two players compare); DOA4_MODE_SELECT_DUMP=<folder> also writes the composed cells as PAM files.
 
@@ -195,6 +197,7 @@ int main() {
     CHECK(g.GetRecord(captions, ms::kPcCaption & 0xFFFF) == (ms::Record{294, 448, 512, 480, 4, 3}));
     CHECK(g.GetRecord(captions, ms::kQuitCaption & 0xFFFF) == (ms::Record{300, 416, 510, 448, 4, 3}));
     CHECK(g.GetRecord(pictures, ms::kQuitPicture & 0xFFFF) == (ms::Record{380, 256, 508, 384, 5, 17}));
+    CHECK(g.GetRecord(pictures, ms::kPcPicture & 0xFFFF) == (ms::Record{380, 384, 508, 512, 5, 17}));
     CHECK(ms::PcCaptionRecord(200) == (ms::Record{294, 448, 494, 480, 4, 3}));  // a label that fits is not narrowed
   }
 
@@ -292,6 +295,37 @@ int main() {
     CHECK(px(64, 3)[0] > 100);   // the rim
   }
 
+  {  // the gear
+    const std::vector<uint8_t> a = ms::PcPictureRgba(), b = ms::PcPictureRgba();
+    CHECK(a == b && a != ms::QuitPictureRgba());
+    const auto px = [&](uint32_t x, uint32_t y) { return &a[(size_t(y) * 128 + x) * 4]; };
+    CHECK(px(0, 0)[3] == 0 && px(64, 64)[3] == 255);
+    CHECK(px(64, 64)[0] > 150);  // the hole shows the disc
+    CHECK(px(64, 44)[0] < 60);   // the wheel
+    CHECK(px(64, 31)[0] < 60);   // the top tooth
+    CHECK(px(77, 33)[0] > 150);  // between two teeth
+  }
+
+  {  // the quit prompt
+    const uint32_t pad1 = ms::kPads + ms::kPadStride * 1 + ms::kPadPressed;
+    CHECK(!ms::PromptOpen() && ms::Poll(g.View()) == ms::Answer::kNone);
+    ms::OpenPrompt();
+    g.Put32(pad1, ms::kPadA);
+    CHECK(ms::Poll(g.View()) == ms::Answer::kNone && ms::PromptOpen());  // the press that chose QUIT GAME
+    g.Put32(pad1, 0);
+    CHECK(ms::Poll(g.View()) == ms::Answer::kNone && ms::PromptOpen());
+    g.Put32(pad1, ms::kPadB);
+    CHECK(ms::Poll(g.View()) == ms::Answer::kNo && !ms::PromptOpen());
+    ms::OpenPrompt();
+    ms::Poll(g.View());
+    g.Put32(pad1, ms::kPadA | ms::kPadB);
+    CHECK(ms::Poll(g.View()) == ms::Answer::kYes && !ms::PromptOpen());
+    g.Put32(pad1, 0);
+    ms::OpenPrompt();
+    ms::UseTable(g.View());  // a new visit to the screen
+    CHECK(!ms::PromptOpen());
+  }
+
   ms::ResetForTest();
 
   if (const char* real = std::getenv("DOA4_MODE_SELECT_REAL"); real && real[0]) {
@@ -315,6 +349,7 @@ int main() {
               .write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
         }
         WritePam(std::string(dump) + "/quit_picture.pam", ms::QuitPictureRgba(), 128, 128);
+        WritePam(std::string(dump) + "/pc_picture.pam", ms::PcPictureRgba(), 128, 128);
       }
     }
   } else {

@@ -1,7 +1,7 @@
 // PC SETTINGS and QUIT GAME on MODE SELECT (the main menu), after the main-menu entries of the DOA2U recompilation
 // (github.com/NoRain211/doa2u-re, recomp-runtime/menu_quit.c): two more items in the game's own carousel, with labels
-// cut from the menu's own lettering and help lines in the game's eight languages. PC SETTINGS opens the Esc menu; QUIT
-// GAME closes the game at once.
+// cut from the menu's own lettering, pictures of their own and help lines in the game's eight languages. PC SETTINGS opens
+// the Esc menu; QUIT GAME asks first, with the game's own Yes / No prompt, then closes the game.
 //
 // What the game does (generated/default/dead_or_alive_4_recomp.19.cpp, default.xex Rev1):
 // - MODE SELECT's state is at kMenu (0x831037A0). Its init sub_8252DAB8 points kMenu+20 at the item table kGameTable
@@ -26,14 +26,23 @@
 //   of image 3 (rows 416-447 and 448-479, right of RANKED MATCH and PLAYER MATCH), cut from the menu's own words:
 //   QUIT GAME = QUI of QUICK, the second T of SETTINGS, the end of SETTINGS, GA of GALLERY, ME of TIME; PC SETTINGS = P
 //   of PLAYER, C of QUICK, the end of SETTINGS, then SETTINGS whole, narrowed to fit its 218 columns (the draw widens it
-//   back, LabelStretch). Both picture files get a quit picture (a power symbol on a round badge like the game's own, drawn
-//   here) in an empty corner of image 17. Sheets 4 and 5 get extended copies of their tables with the new records, and a
+//   back, LabelStretch). Both picture files get two pictures (round badges like the game's own, drawn here: a gear for PC
+//   SETTINGS, a power symbol for QUIT GAME) in empty corners of image 17. Sheets 4 and 5 get extended copies of their tables with the new records, and a
 //   16-item table is allocated.
 // - Every entry to MODE SELECT (UseTable, called from a copy of the init right after it writes the table and the count):
 //   the game's 14 items are copied into that table, PC SETTINGS and QUIT GAME after USER PROFILES (so, from STORY, LEFT
 //   reaches DOA ONLINE, then QUIT GAME, then PC SETTINGS), and kMenu+20 and kMenu+24 name it.
-// - A confirm on mode kPcMode or kQuitMode (the hook on sub_8252E058) returns -1, as for any mode above 13, and asks the app
-//   for its action. In an online session or a replay nothing is asked: both games run the same confirm.
+// - A confirm on mode kPcMode or kQuitMode (the hook on sub_8252E058) returns -1, as for any mode above 13. PC SETTINGS asks
+//   the app for its action; QUIT GAME opens the prompt below. In an online session or a replay nothing is done: both games
+//   run the same confirm.
+// - The quit prompt is the game's own: the Controller page of OPTIONS asks "discard changes?" the same way
+//   (sub_8251DA10). sub_823B2CD0(buffer 0 = its own, 65, 301, 66, 302) writes the legend "(A) Yes (B) No", and
+//   sub_823B26D8(3, 5, text, legend, 0) opens the message window with it (type 3: the help line's type 0 calls are ignored
+//   while it is up). The text is the game's string 0x23 ("The current progress will be lost. Are you sure you want to
+//   quit?", in all eight languages). While it is open, the hook on MODE SELECT's input sub_8252F680 returns 0 (no input,
+//   so the carousel stays) and, once a frame, reads the four pads' pressed words (0x830366E0 + 44 * pad + 8) as the
+//   Controller page does (sub_8251CD48 / sub_8251CE58): A (0x10) = Yes, with sound 60; B (0x20) = No, with sound 5.
+//   Either closes the window (sub_823B29B8(0)); Yes then asks the app to close the game.
 // - The help ids kPcHelp and kQuitHelp are answered by the hook on sub_82388170 with strings in guest memory.
 // If anything does not look as measured, nothing is installed: the game's own menu, with a line in the log.
 //
@@ -74,8 +83,8 @@ inline constexpr uint32_t kPcMode = 14;
 inline constexpr uint32_t kQuitMode = 15;
 inline constexpr uint32_t kPcCaption = 0x40062;    // sheet 4 record 98
 inline constexpr uint32_t kQuitCaption = 0x40063;  // sheet 4 record 99
-inline constexpr uint32_t kPcPicture = 0x5000C;    // the game's own computer (USER PROFILES')
 inline constexpr uint32_t kQuitPicture = 0x50017;  // sheet 5 record 23
+inline constexpr uint32_t kPcPicture = 0x50018;    // sheet 5 record 24
 inline constexpr uint32_t kPcHelp = 0x7F00;        // past the game's 1063 string ids
 inline constexpr uint32_t kQuitHelp = 0x7F01;
 inline constexpr uint32_t kLanguages = 8;          // ja en fr de it es zh-TW ko
@@ -93,7 +102,17 @@ inline constexpr uint32_t kRecordSize = 12;
 inline constexpr uint32_t kQuitLabelX = 300, kQuitLabelY = 416;
 inline constexpr uint32_t kPcLabelX = 294, kPcLabelY = 448, kPcLabelWidth = 218;
 inline constexpr uint32_t kLabelHeight = 32;
-inline constexpr uint32_t kPictureX = 380, kPictureY = 256, kPictureSize = 128;
+inline constexpr uint32_t kPictureX = 380, kPictureY = 256, kPictureSize = 128;  // the quit picture
+inline constexpr uint32_t kPcPictureX = 380, kPcPictureY = 384;                    // the gear, below it
+
+// The quit prompt (the game's message window and pads).
+inline constexpr uint32_t kQuitPromptText = 0x23;  // "The current progress will be lost.\nAre you sure you want to quit?"
+inline constexpr uint32_t kYesText = 301, kNoText = 302;
+inline constexpr uint32_t kButtonA = 65, kButtonB = 66;  // the legend's button glyphs
+inline constexpr uint32_t kPromptType = 3, kPromptPriority = 5;
+inline constexpr uint32_t kPads = 0x830366E0, kPadStride = 44, kPadPressed = 8, kPadCount = 4;
+inline constexpr uint32_t kPadA = 0x10, kPadB = 0x20;
+inline constexpr uint32_t kYesSound = 60, kNoSound = 5;
 
 // One 12-byte sprite record: corners in the sheet's image (x1, y1 exclusive), sheet, image.
 struct Record {
@@ -111,10 +130,11 @@ struct Art {
 
 // Writes both labels into the captions file (spr.afs entry 5). "" or why not (the file is then unchanged).
 std::string ComposeLabels(std::vector<uint8_t>* xpr, uint32_t* quit_width, uint32_t* pc_width);
-// Writes the quit picture into a picture file (entry 6 or 7). "" or why not (the file is then unchanged).
-std::string DrawQuitPicture(std::vector<uint8_t>* xpr);
-// The quit picture as RGBA (kPictureSize squared, row by row), before it is fitted to a file's palette.
+// Writes both pictures into a picture file (entry 6 or 7). "" or why not (the file is then unchanged).
+std::string DrawPictures(std::vector<uint8_t>* xpr);
+// The pictures as RGBA (kPictureSize squared, row by row), before they are fitted to a file's palette.
 std::vector<uint8_t> QuitPictureRgba();
+std::vector<uint8_t> PcPictureRgba();
 
 // spr.afs with entries 5, 6 and 7 replaced, on top of `over` (the overlay spr.afs is already served through) or the game
 // folder's own spr.afs; art.overlay is null with *error when any of the three cannot be redrawn.
@@ -149,10 +169,11 @@ uint32_t ItemTable();
 // The two items as Install writes them (exposed for the tests).
 std::vector<uint8_t> PcItem();
 std::vector<uint8_t> QuitItem();
-// The records Install adds (sheet 4 records 98 and 99, sheet 5 record 23).
+// The records Install adds (sheet 4 records 98 and 99, sheet 5 records 23 and 24).
 Record PcCaptionRecord(uint32_t pc_label_width);
 Record QuitCaptionRecord(uint32_t quit_label_width);
 Record QuitPictureRecord();
+Record PcPictureRecord();
 // The help line for an id and a language (0-7), UTF-16 code units; empty for any other id. A language past 7 reads English.
 std::u16string HelpText(uint32_t id, uint32_t language);
 
@@ -171,6 +192,16 @@ Action ActionFor(uint32_t mode);
 // What the app does for an action (UI work goes through its UI thread). Null: nothing.
 void SetActionHandler(std::function<void(Action)> handler);
 void Run(Action action);
+
+// The quit prompt. OpenPrompt marks it open (the hook has opened the window); Poll, once a frame while it is open, gives
+// the answer from the pads' pressed words: nothing on the first frame (the press that chose QUIT GAME), then Yes for A,
+// No for B (A wins when both). A Yes or No closes it here; the hook closes the window. UseTable (each entry to MODE
+// SELECT) closes it too.
+enum class Answer { kNone, kYes, kNo };
+void OpenPrompt();
+bool PromptOpen();
+Answer Poll(const GuestBytes& guest);
+void ClosePrompt();
 
 // The help string for sub_82388170's id and language word (r4): its guest address, or nothing for the game's own ids.
 // language: 255 = the game's language (read from guest memory as the original does).

@@ -4,8 +4,9 @@
 
 ### Added
 - **PC SETTINGS and QUIT GAME on the main menu:** MODE SELECT gets two new items between DOA ONLINE and STORY.
-  **PC SETTINGS** opens the Esc menu, and **QUIT GAME** closes the game straight away. Each has its own label, picture
-  and help line, in every game language. Both do nothing during an online match or a replay. Adapted from the main
+  **PC SETTINGS** opens the Esc menu, and **QUIT GAME** asks with the game's own Yes / No prompt before it closes the
+  game. Each has its own label, picture (a gear for PC SETTINGS, a power symbol for QUIT GAME) and help line, in every
+  game language. Both do nothing during an online match or a replay. Adapted from the main
   menu's PC Settings and Quit options in [NoRain211/doa2u-re](https://github.com/NoRain211/doa2u-re).
 - **Earn extra and imported costumes:** A new box in the Esc menu's Extras tab (Extra costumes). When it's on, the DOAX2 swimsuits, the DOA2U outfits and the extra Helena, Kokoro and Christie costumes unlock one at a time, in list order, by clearing Story Mode or earning Time Attack awards with that character, as the game's own costumes do. Alpha-152's and Spartan-458's colour costumes stay as they were. Turning on an extra costume then no longer unlocks all of that character's costumes or Helena herself. Online matches are unchanged.
 - **Ultrawide (21:9 and 32:9):** Esc menu > Game > **Aspect ratio**. Widens the 3D view, switches sphere culling off and
