@@ -312,7 +312,7 @@ The red **Quit Game** button at the top right asks first ("Quit the game? Any un
 costume import is running, the window also says that the import will stop and is offered again at the next start.
 
 The main menu (MODE SELECT) also has a **PC SETTINGS** item, which opens this menu, and a **QUIT GAME** item,
-which first asks with the game's own prompt ("The current progress will be lost. Are you sure you want to quit?";
+which first asks with the game's own prompt ("Are you sure you want to quit?";
 **A** Yes, **B** No). Both sit between DOA ONLINE and STORY and do nothing during an
 online match.
 
