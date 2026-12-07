@@ -307,12 +307,19 @@ bottom) to close it. You can also open and close it with the Xbox / PS button of
 **The menu from a controller** below). **Esc** is the menu's key until you change it
 under **Controls > Hotkeys**; the other keys named below are the defaults. Your choices are saved to `dead_or_alive_4.toml` next to the exe and come back on
 the next start. The menu has five tabs: **Game**, **Controls**, **Photo**, **Extras** and **Online**.
-The red **Quit Game** button at the top right asks first ("Quit the game? Any unsaved progress will be lost."):
+The red **Quit Game** button at the top right asks first ("Quit the game?"):
 **Quit** closes the game, and **Cancel** (highlighted first) goes back to the menu. While a DOA2U or DOAX2
 costume import is running, the window also says that the import will stop and is offered again at the next start.
 
-The main menu (MODE SELECT) also has a **PC SETTINGS** item, which opens this menu, and a **QUIT GAME** item,
-which closes the game at once without asking. Both sit between DOA ONLINE and STORY and do nothing during an
+The main menu (MODE SELECT) also has a **PC SETTINGS** item and a **QUIT GAME** item. **PC SETTINGS** opens a page in
+the game's own OPTIONS style with the most-used settings, in five groups: **Display** (display mode, VSync, FPS counter,
+aspect ratio), **Graphics** (render scale, frame rate, anti-aliasing, texture filtering, GPU uploads), **Audio** (volume,
+follow game speed, speakers), **Game** (skip intro, skippable endings, earn extra costumes, Discord status) and
+**Controls** (button prompts). Pick a group with **A**, change a value with left / right, and go back with **B**. The
+last row, **More Settings**, opens this Esc menu for everything else. Settings that can't change during an online match
+are skipped there, and the page's texts are English only for now. **QUIT GAME**
+first asks with the game's own prompt ("Are you sure you want to quit?";
+**A** Yes, **B** No). Both sit between DOA ONLINE and STORY and do nothing during an
 online match.
 
 **Game**, from the top:

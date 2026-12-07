@@ -244,14 +244,41 @@ std::vector<uint8_t> Narrow(const std::vector<uint8_t>& label, uint32_t from, ui
   return out;
 }
 
-// ---- The quit picture ----
+// ---- The pictures ----
 
 constexpr uint32_t kPictureImage = 34;  // texture 34 (image 17, 512x512), its palette texture 35
 constexpr uint32_t kPictureFileSize = 512;
 constexpr int kSs = 4;
 
-// One sample of the picture at (x, y) in its 128-pixel square: luminance and coverage (0 or 255).
-void Sample(double x, double y, double* lum, int* alpha) {
+enum class Mark { kPower, kGear };
+
+// Whether (x, y) is on the power symbol: a ring open at the top and a bar through the opening, rounded at both ends.
+bool OnPower(double x, double y) {
+  const double px = x - 64.0, py = y - 68.0;
+  const double pd = std::sqrt(px * px + py * py);
+  bool mark = pd >= 20.0 && pd <= 31.0 && !(py < 0.0 && std::fabs(px) < -py * 0.62);
+  if (x >= 59.0 && x <= 69.0 && y >= 29.0 && y <= 64.0) mark = true;
+  for (const double end : {29.0, 64.0}) {
+    if ((x - 64.0) * (x - 64.0) + (y - end) * (y - end) <= 25.0) mark = true;
+  }
+  return mark;
+}
+
+// Whether (x, y) is on the gear: eight teeth around a wheel with a round hole.
+bool OnGear(double x, double y) {
+  constexpr double kPi = 3.14159265358979323846;
+  const double gx = x - 64.0, gy = y - 64.0;
+  const double d = std::sqrt(gx * gx + gy * gy);
+  if (d < 12.0 || d > 35.0) return false;
+  if (d <= 26.0) return true;
+  // The angle in eighths of a turn, offset so a tooth points straight up; a tooth covers the middle 44% of an eighth.
+  double t = (std::atan2(gy, gx) + kPi / 2.0) / (2.0 * kPi) * 8.0 + 0.5;
+  t -= std::floor(t);
+  return std::fabs(t - 0.5) < 0.22;
+}
+
+// One sample of a picture at (x, y) in its 128-pixel square: luminance and coverage (0 or 255).
+void Sample(Mark which, double x, double y, double* lum, int* alpha) {
   const double dx = x - 64.0, dy = y - 64.0;
   const double d = std::sqrt(dx * dx + dy * dy);
   *alpha = 255;
@@ -271,24 +298,14 @@ void Sample(double x, double y, double* lum, int* alpha) {
   // The disc: white towards the top left, grey at the far edge.
   const double hx = x - 50.0, hy = y - 46.0;
   double l = 252.0 - 150.0 * (hx * hx + hy * hy) / (70.0 * 70.0);
-  // The power symbol: a ring open at the top and a bar through the opening, rounded at both ends.
-  const double px = x - 64.0, py = y - 68.0;
-  const double pd = std::sqrt(px * px + py * py);
-  bool mark = pd >= 20.0 && pd <= 31.0 && !(py < 0.0 && std::fabs(px) < -py * 0.62);
-  if (x >= 59.0 && x <= 69.0 && y >= 29.0 && y <= 64.0) mark = true;
-  for (const double end : {29.0, 64.0}) {
-    if ((x - 64.0) * (x - 64.0) + (y - end) * (y - end) <= 25.0) mark = true;
-  }
-  if (mark) {
+  if (which == Mark::kPower ? OnPower(x, y) : OnGear(x, y)) {
     const double g = std::clamp((x - 40.0) / 60.0, 0.0, 1.0);
     l = 18.0 + 24.0 * (1.0 - g);
   }
   *lum = l;
 }
 
-}  // namespace
-
-std::vector<uint8_t> QuitPictureRgba() {
+std::vector<uint8_t> PictureRgba(Mark which) {
   std::vector<uint8_t> out(size_t(kPictureSize) * kPictureSize * 4);
   for (uint32_t y = 0; y < kPictureSize; ++y) {
     for (uint32_t x = 0; x < kPictureSize; ++x) {
@@ -298,7 +315,7 @@ std::vector<uint8_t> QuitPictureRgba() {
         for (int i = 0; i < kSs; ++i) {
           double lum = 0;
           int alpha = 0;
-          Sample(x + (i + 0.5) / kSs, y + (j + 0.5) / kSs, &lum, &alpha);
+          Sample(which, x + (i + 0.5) / kSs, y + (j + 0.5) / kSs, &lum, &alpha);
           lum_sum += lum * alpha;
           alpha_sum += alpha;
         }
@@ -312,6 +329,11 @@ std::vector<uint8_t> QuitPictureRgba() {
   }
   return out;
 }
+
+}  // namespace
+
+std::vector<uint8_t> QuitPictureRgba() { return PictureRgba(Mark::kPower); }
+std::vector<uint8_t> PcPictureRgba() { return PictureRgba(Mark::kGear); }
 
 std::string ComposeLabels(std::vector<uint8_t>* xpr, uint32_t* quit_width, uint32_t* pc_width) {
   std::string why;
@@ -338,19 +360,22 @@ std::string ComposeLabels(std::vector<uint8_t>* xpr, uint32_t* quit_width, uint3
   return {};
 }
 
-std::string DrawQuitPicture(std::vector<uint8_t>* xpr) {
+std::string DrawPictures(std::vector<uint8_t>* xpr) {
   std::string why;
   const std::optional<Paletted> p = ReadPaletted(*xpr, kPictureImage, kPictureFileSize, kPictureFileSize, &why);
   if (!p) return "image 17: " + why;
-  if (!Clear(*p, kPictureX, kPictureY, kPictureSize, kPictureSize)) return "image 17's corner for the picture is not empty";
+  if (!Clear(*p, kPictureX, kPictureY, kPictureSize, kPictureSize)) return "image 17's cell for the quit picture is not empty";
+  if (!Clear(*p, kPcPictureX, kPcPictureY, kPictureSize, kPictureSize)) return "image 17's cell for the gear is not empty";
   Nearest nearest(p->palette);
   if (nearest.clear() < 0) return "image 17's palette has no clear entry";
-  const std::vector<uint8_t> rgba = QuitPictureRgba();
-  for (uint32_t y = 0; y < kPictureSize; ++y) {
-    for (uint32_t x = 0; x < kPictureSize; ++x) {
-      const uint8_t* c = &rgba[(size_t(y) * kPictureSize + x) * 4];
-      const uint8_t v = nearest.Pick(c[0] * c[3] / 255, c[1] * c[3] / 255, c[2] * c[3] / 255, c[3]);
-      WriteIndex(xpr, *p, kPictureX + x, kPictureY + y, v);
+  for (const auto& [rgba, x0, y0] : {std::tuple{QuitPictureRgba(), kPictureX, kPictureY},
+                                      std::tuple{PcPictureRgba(), kPcPictureX, kPcPictureY}}) {
+    for (uint32_t y = 0; y < kPictureSize; ++y) {
+      for (uint32_t x = 0; x < kPictureSize; ++x) {
+        const uint8_t* c = &rgba[(size_t(y) * kPictureSize + x) * 4];
+        const uint8_t v = nearest.Pick(c[0] * c[3] / 255, c[1] * c[3] / 255, c[2] * c[3] / 255, c[3]);
+        WriteIndex(xpr, *p, x0 + x, y0 + y, v);
+      }
     }
   }
   return {};
@@ -396,7 +421,7 @@ Art BuildArtFrom(std::shared_ptr<const afs::Source> spr, std::string* error) {
       return art;
     }
     why = entry == kSprCaptions ? ComposeLabels(&bytes, &art.quit_label_width, &art.pc_label_width)
-                                : DrawQuitPicture(&bytes);
+                                : DrawPictures(&bytes);
     if (!why.empty()) {
       *error = name + ": " + why;
       return art;
@@ -554,6 +579,10 @@ Record QuitPictureRecord() {
   return Record{uint16_t(kPictureX), uint16_t(kPictureY), uint16_t(kPictureX + kPictureSize),
                 uint16_t(kPictureY + kPictureSize), uint16_t(kPictureSheet), 17};
 }
+Record PcPictureRecord() {
+  return Record{uint16_t(kPcPictureX), uint16_t(kPcPictureY), uint16_t(kPcPictureX + kPictureSize),
+                uint16_t(kPcPictureY + kPictureSize), uint16_t(kPictureSheet), 17};
+}
 
 std::u16string HelpText(uint32_t id, uint32_t language) {
   if (language >= kLanguages) language = 1;
@@ -594,7 +623,7 @@ std::string Install(const GuestBytes& guest, const AllocFn& alloc, uint32_t quit
   if (pc_label_width == 0) return "no PC SETTINGS label";
   // Everything is allocated first, so a failure leaves the game as it was.
   const uint32_t caption_bytes = (kCaptionRecords + 2) * kRecordSize;
-  const uint32_t picture_bytes = (kPictureRecords + 1) * kRecordSize;
+  const uint32_t picture_bytes = (kPictureRecords + 2) * kRecordSize;
   const uint32_t caption_table = alloc(caption_bytes);
   const uint32_t picture_table = alloc(picture_bytes);
   const uint32_t items = alloc(kItems * kItemSize);
@@ -608,6 +637,7 @@ std::string Install(const GuestBytes& guest, const AllocFn& alloc, uint32_t quit
   WriteRecord(guest, caption_table, kCaptionRecords + 1, QuitCaptionRecord(quit_label_width));
   for (uint32_t i = 0; i < kPictureRecords * kRecordSize; ++i) guest.Write(picture_table + i, guest.Read(kPictureTable + i));
   WriteRecord(guest, picture_table, kPictureRecords, QuitPictureRecord());
+  WriteRecord(guest, picture_table, kPictureRecords + 1, PcPictureRecord());
   // The item table: the game's items as they are now (UseTable copies them again at every entry to the screen).
   for (uint32_t i = 0; i < kItems * kItemSize; ++i) guest.Write(items + i, 0);
   // The help lines, UTF-16BE with a 0 at the end.
@@ -633,6 +663,7 @@ std::string Install(const GuestBytes& guest, const AllocFn& alloc, uint32_t quit
 }
 
 void ResetForTest() {
+  ClosePrompt();
   g_installed.store(false, std::memory_order_release);
   g_table.store(0, std::memory_order_relaxed);
   g_stretch_bits.store(std::bit_cast<uint32_t>(1.0f), std::memory_order_relaxed);
@@ -644,6 +675,7 @@ uint32_t ItemTable() { return Installed() ? g_table.load(std::memory_order_relax
 uint32_t UseTable(const GuestBytes& guest) {
   const uint32_t table = ItemTable();
   if (table == 0) return 0;
+  ClosePrompt();  // a new visit to the screen: no prompt is up
   const std::vector<uint8_t> pc = PcItem(), quit = QuitItem();
   uint32_t out = table;
   const auto copy_game = [&](uint32_t i) {
@@ -684,6 +716,39 @@ void Run(Action action) {
     handler = g_handler;
   }
   if (handler) handler(action);
+}
+
+namespace {
+// 0 closed; 1 open, the first frame still to come (the press that chose QUIT GAME); 2 open.
+std::atomic<int> g_prompt{0};
+}  // namespace
+
+void OpenPrompt() { g_prompt.store(1, std::memory_order_relaxed); }
+bool PromptOpen() { return g_prompt.load(std::memory_order_relaxed) != 0; }
+void ClosePrompt() { g_prompt.store(0, std::memory_order_relaxed); }
+
+uint32_t QuestionOf(const GuestBytes& guest, uint32_t text) {
+  for (uint32_t i = 0; i < 256; ++i) {
+    const uint32_t at = text + 2 * i;
+    const uint32_t c = uint32_t(guest.Read(at)) << 8 | guest.Read(at + 1);
+    if (c == 0) break;
+    if (c == 0x000A || c == 0x3001 || c == 0xFF0C) return at + 2;
+  }
+  return text;
+}
+
+Answer Poll(const GuestBytes& guest) {
+  const int state = g_prompt.load(std::memory_order_relaxed);
+  if (state == 0) return Answer::kNone;
+  if (state == 1) {
+    g_prompt.store(2, std::memory_order_relaxed);
+    return Answer::kNone;
+  }
+  uint32_t pressed = 0;
+  for (uint32_t pad = 0; pad < kPadCount; ++pad) pressed |= guest.ReadBe32(kPads + kPadStride * pad + kPadPressed);
+  const Answer answer = (pressed & kPadA) ? Answer::kYes : (pressed & kPadB) ? Answer::kNo : Answer::kNone;
+  if (answer != Answer::kNone) ClosePrompt();
+  return answer;
 }
 
 std::optional<uint32_t> HelpString(const GuestBytes& guest, uint32_t id, uint32_t language) {
