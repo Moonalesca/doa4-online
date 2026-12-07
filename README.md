@@ -499,16 +499,19 @@ These are the default keys; change them under **Controls > Hotkeys**.
 
 ## Linux
 
-Linux is not officially supported yet, and there is no Linux download. **Use the Windows build under Proton**: players
-report that it works offline and online, including online sessions with players on Windows.
+Native Linux x86-64 builds are included on every release (`DOA4-alpha-v...-Linux-x64.tar.gz` on the
+[Releases page](https://github.com/Dwreckgg/doa4-online/releases)), built on Ubuntu 22.04 with bundled
+runtime libraries for compatibility across **Ubuntu 22.04+, Debian 12+, SteamOS / Steam Deck, Fedora, and Arch**.
+Extract the archive into a folder and run `./dead_or_alive_4` (keep the `.so` files beside it).
 
-The source also builds as a native Linux program (thanks to rynoster): see
-[docs/BUILDING.md, section 12](docs/BUILDING.md#12-native-linux-build). Note that a self-built exe can only
-join the same self-built exe online, so use Proton to play online with release builds.
-
-- **Proton notes:** the start-up black screen is fixed (no `net.ipv4.ip_unprivileged_port_start` workaround
-  needed), and Savannah Safari / Experimental Playground skip redundant memory-protection calls for much
-  better performance (set `cheap_physical_protect = false` in `dead_or_alive_4.toml` to disable if needed).
+- **Cross-play:** Official Linux and Windows releases share the same build identity, so Linux and Windows players
+  can play together in both **DOA ONLINE** and **Direct Netplay**.
+- **Updating on Linux:** In-game **Check for Updates** is Windows-only for now; download the new `.tar.gz` from
+  Releases and extract it over your existing folder.
+- **Proton & building from source:** The Windows build also works under Proton (no
+  `net.ipv4.ip_unprivileged_port_start` workaround needed; `cheap_physical_protect = false` in
+  `dead_or_alive_4.toml` disables the Savannah Safari / Experimental Playground optimization if needed). To build
+  from source on Linux, see [docs/BUILDING.md, section 12](docs/BUILDING.md#12-native-linux-build).
 
 ## Troubleshooting
 
@@ -531,7 +534,6 @@ join the same self-built exe online, so use Proton to play online with release b
 | First start with an extracted *Dead or Alive 4* folder: choosing it on the setup screen starts the game right away, before the optional DOAX2 swimsuit step. | Import the swimsuits any time from the Esc menu, **Extras** tab, **Import DOAX2 swimsuits...**. A fix is planned. |
 | Alpha-152 (Esc menu, **Extras** tab, **Alpha-152 playable**): her icon in the Team Battle team list and on the results screen shows "?". | A proper icon is planned. |
 | Alpha-152: her model does not show on character select in an online match where the two players' DOAX2 swimsuit imports differ, or in Tag's second-fighter panel. | She is still playable there; only the select-screen model is missing. A fix is planned. |
-| Online: on a CPU with fewer cores (for example 4 cores) the game can slow down a lot, because both games run at the speed of the slower PC. | Avoid CPU-heavy stages (Savannah Safari, Experimental Playground) and DOAX2 swimsuits online; for a slow GPU, try **Batch GPU uploads** (see [Online play in more detail](#online-play-in-more-detail)). |
 | Keeping the game folder inside OneDrive (for example on a Desktop or in Documents that OneDrive backs up) can make the game crash when it starts or fail to save. | Keep the whole game folder, with its saves, outside OneDrive, for example in `C:\Games\Dead or Alive 4 Online`. |
 | With **Vanilla DoA4 content only** on, the Extras tab still says "DOAX2 swimsuits: N loaded", although the swimsuits are left out of the costume select screen. | Only the text is misleading: the swimsuits stay loaded but are not offered, as the box says. |
 | If the first start is cut off while it prepares the colour costumes (the game is killed or the PC loses power), a temporary file whose name ends in `.tmp` can stay in the `colour_costumes` folder in your saves folder. | It is never used, and the next start makes any missing colour costume again. You can delete the `.tmp` file. |
@@ -541,7 +543,6 @@ join the same self-built exe online, so use Proton to play online with release b
 Planned, no dates:
 
 - Rollback netcode for online play.
-- Online support for extra costumes (DOA2U costumes, DOAX2 swimsuits, and colour costumes) in DOA ONLINE rooms.
 - A free camera / noclip mode.
 - A toggle to show hitboxes and hurtboxes.
 
@@ -614,4 +615,4 @@ This project is under the [MIT License](LICENSE). Third-party code keeps its own
 
 ## AI disclosure
 
-AI tools were used to help write and test the code and documentation of this branch, changes were tested before they were published.
+AI tools were used to help write and test the code and documentation of this branch.
