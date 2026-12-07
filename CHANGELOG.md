@@ -7,6 +7,7 @@
 - **Avatar Lobby chat & lobby name keyboard prompt:** Fixed `XamInputGetKeystrokeEx` to return `X_ERROR_DEVICE_NOT_CONNECTED` for keyboard-only queries when keyboard passthrough is disabled, restoring the `XamShowKeyboardUI` prompt when holding X in Avatar Lobby or entering a lobby name.
 - **Bloom grid artifacts at high resolution scaling (issue #45):** Ported Xenia Canary's `draw_resolution_scale_threshold` for host render targets (D3D12 and Vulkan) and defaulted it to `320` for DOA4 so low-resolution bloom passes render cleanly at native scale without grid artifacts.
 - **Tag-in softlock on multi-tier stages (`All stages in Tag battle`):** Cleared stale stage-fall and stage-transition state (`0x83033B94`, `0x831019EC`, `0x831019F1`, `0x83101660`) for the entering side in `sub_8250A7B0` so incoming tag partners no longer freeze mid-entry with the round timer and pause menu locked on non-Tag stages such as DOATEC Great Hall.
+- **Randomly dropped hit SFX, pain voices, and announcer lines:** Fixed ReXGlue's `ObjectTable::ResolveObject` to validate a sentinel in `X_DISPATCH_HEADER::wait_list_flink` for guest-owned kernel objects, so inline `X_KEVENT` stop-notification structs reused by XACT no longer inherit a stale signaled state from a finished cue and destroy new voices 0 ms after starting.
 
 ## 0.4.22 (2026-12-06)
 
