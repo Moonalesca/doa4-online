@@ -266,12 +266,16 @@ bool RequestDecodes(uint8_t t, std::span<const uint8_t> b, bool post) {
     case wire::kTypeStatsRead: return wire::DecodeStatsRead(b).has_value();
     case wire::kTypeBoardRead: return wire::DecodeBoardRead(b).has_value();
     case wire::kTypeRttReport: return post && wire::DecodeRttReport(b).has_value();
+    case wire::kTypePromoList: return post && wire::DecodePromoList(b).has_value();
+    case wire::kTypePromoClaim: return wire::DecodePromoClaim(b).has_value();
     default: return false;
   }
 }
 
-// WIRE.md W1: the types whose body is empty (PING, REPLACED). An empty Encode result is framed only for these.
-bool EmptyBodyType(uint8_t t) { return t == wire::kTypePing || t == wire::kTypeReplaced; }
+// WIRE.md W1: the types whose body is empty (PING, REPLACED, PROMO_LIST). An empty Encode result is framed only for these.
+bool EmptyBodyType(uint8_t t) {
+  return t == wire::kTypePing || t == wire::kTypeReplaced || t == wire::kTypePromoList;
+}
 
 const char* ResultName(SignIn::Result r) {
   switch (r) {
@@ -526,6 +530,12 @@ void Client::SetLocalCatalog(std::vector<uint8_t> bytes) {
   if (link_ == Link::kUp && !stop_ && !wire_body.empty()) {
     out_.push_back({0, wire::kTypeCatalogSet, std::move(wire_body)});
   }
+}
+
+void Client::ClaimPromo(const std::string& id, uint8_t stage) {
+  std::vector<uint8_t> body = wire::Encode(wire::PromoClaim{id, stage});
+  if (body.empty()) return;
+  Post(wire::kTypePromoClaim, std::move(body));
 }
 
 bool Client::QueueStatsWrite(std::vector<uint8_t> body) {
@@ -1010,6 +1020,15 @@ bool Client::HandleFrame(Conn* c, std::span<const uint8_t> bytes, End* end) {
       if (!wire::DecodeReplaced(body)) return false;
       *end = End::kReplaced;
       return false;
+    case wire::kTypePromos: {
+      auto p = wire::DecodePromos(body);
+      if (!p) {
+        Say("malformed PROMOS from the server: connection closed");
+        return false;
+      }
+      if (cfg_.on_promos) cfg_.on_promos(*p);
+      return true;
+    }
     default:
       Say("unexpected frame type from the server: connection closed");
       return false;
@@ -1199,6 +1218,7 @@ void Client::Run() {
           std::vector<uint8_t> wire_body = wire::Encode(wire::CatalogSet{local_catalog_});
           if (!wire_body.empty()) out_.push_back({0, wire::kTypeCatalogSet, std::move(wire_body)});
         }
+        out_.push_back({0, wire::kTypePromoList, {}});
       }
     }
   }
@@ -1269,6 +1289,7 @@ void Client::Run() {
             std::vector<uint8_t> wire_body = wire::Encode(wire::CatalogSet{local_catalog_});
             if (!wire_body.empty()) out_.push_back({0, wire::kTypeCatalogSet, std::move(wire_body)});
           }
+          out_.push_back({0, wire::kTypePromoList, {}});
         } else {
           ++counters_.errors;
         }

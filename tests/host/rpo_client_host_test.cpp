@@ -225,9 +225,10 @@ void GoodSignIn() {
   CHECK(p.client.link() == Client::Link::kUp);
   CHECK(p.client.udp_ticket() == p.first.udp_ticket);
   CHECK(p.client.ThreadRunning());
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypePromoList) == 1; }, 1500));
   auto got = p.fake.received();
-  CHECK(got.size() == 2);
-  if (got.size() >= 2) {
+  CHECK(got.size() == 3);
+  if (got.size() >= 3) {
     CHECK(got[0].type == wire::kTypeHello && got[0].seq == 1);
     auto h = wire::DecodeHello(got[0].body);
     CHECK(h.has_value() && h->proto == 2 && h->build_id == "m1-test");
@@ -237,6 +238,7 @@ void GoodSignIn() {
     CHECK((s.has_value() && s->fp == std::array<uint8_t, 32>{}));
     CHECK(s.has_value() && s->name == "KASUMI");
     CHECK(s.has_value() && s->pubkey == crypto::Ed25519Public(TestId().seed));
+    CHECK(got[2].type == wire::kTypePromoList && got[2].seq == 3 && got[2].body.empty());
   }
   p.client.Stop();
 }
@@ -411,7 +413,7 @@ void SubmitAndTake() {
   CHECK(ty == wire::kTypeRoomList);
   Received req = LastOf(p.fake, wire::kTypeRoomSearch);
   auto list = wire::DecodeRoomList(body);
-  CHECK(list.has_value() && req.seq == 3 && list->req == req.seq);
+  CHECK(list.has_value() && req.seq == 4 && list->req == req.seq);
   CHECK(p.client.Take(t, &ty, &body) == Client::Poll::kFailed);
   CHECK(p.client.Ready(t));  // a taken ticket is unknown: Take would give kFailed
   CHECK(p.client.Take(987654u, &ty, &body) == Client::Poll::kFailed);
@@ -602,7 +604,7 @@ void KeepAlivePing() {
   Sleep(150);
   CHECK(p.fake.count_type(wire::kTypePing) == 1);
   Received ping = LastOf(p.fake, wire::kTypePing);
-  CHECK(ping.seq == 3 && ping.body.empty());
+  CHECK(ping.seq == 4 && ping.body.empty());
   CHECK(WaitFor([&] { return p.client.counters().pongs_received == 1; }, 1000));
   CHECK(p.client.counters().pings_sent >= 1);
   CHECK(p.client.counters().late_replies == 0);
@@ -613,11 +615,12 @@ void KeepAlivePing() {
 void ServerPingAnswered() {
   Pair p;
   CHECK(p.Up());
+  CHECK(WaitFor([&] { return p.fake.last_seq_sent() >= 3; }, 1500));  // PROMOS reply to auto PROMO_LIST
   p.fake.SendFrame(wire::kTypePing, {});
   CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypePong) == 1; }, 1500));
   Received pong = LastOf(p.fake, wire::kTypePong);
   auto d = wire::DecodePong(pong.body);
-  CHECK(d.has_value() && d->req == 3);  // the server's PING was its frame 3 (WELCOME was 2)
+  CHECK(d.has_value() && d->req == 4);  // server frame 4 (WELCOME was 2, PROMOS was 3)
   CHECK(p.client.counters().pongs_sent == 1);
   CHECK(p.client.link() == Client::Link::kUp);
 }
@@ -920,7 +923,7 @@ void BadBodiesNeverSent() {
   CHECK(e != 0 && p.client.Ready(e) && p.client.Take(e, &ty, &body) == Client::Poll::kFailed);
   CHECK(p.client.counters().encode_failures == 6);
   Sleep(200);
-  CHECK(p.fake.received().size() == 2);  // HELLO and SIGNIN only
+  CHECK(p.fake.received().size() == 3);  // HELLO, SIGNIN, and auto PROMO_LIST only
   CHECK(p.client.link() == Client::Link::kUp);
   CHECK(p.client.counters().losses == 0);
   uint32_t ok = p.client.Submit(wire::kTypeRoomSearch, SearchBody());
@@ -1030,6 +1033,7 @@ void RttOnlyLobbyKeepsLink() {
 void PingOverRateIsLate() {
   Pair p;
   CHECK(p.Up([](ClientConfig* c) { c->keepalive_ms = 150; }));
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypePromoList) == 1; }, 1500));
   p.fake.AckRateNext();
   CHECK(WaitFor([&] { return p.client.counters().late_replies == 1; }, 1500));
   CHECK(p.fake.count_type(wire::kTypePing) >= 1);
@@ -1049,7 +1053,7 @@ void OldTicketKeepsNewSeq() {
     uint32_t t1 = p.client.Submit(wire::kTypeRoomSearch, SearchBody());
     CHECK(WaitFor([&] { return p.client.Ready(t1); }, 1500));  // replied, not taken
     auto tr = Clock::now();
-    CHECK(LastOf(p.fake, wire::kTypeRoomSearch).seq == 3);
+    CHECK(LastOf(p.fake, wire::kTypeRoomSearch).seq == 4);
     p.fake.set_handler(Never);
     p.fake.CloseConn();
     CHECK(WaitFor([&] { return p.client.signins() == 2; }, 2000));
@@ -1058,7 +1062,7 @@ void OldTicketKeepsNewSeq() {
     uint32_t t2 = p.client.Submit(wire::kTypeRoomSearch, SearchBody());  // the new connection's first request
     CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeRoomSearch) == 2; }, 1000));
     Received q = LastOf(p.fake, wire::kTypeRoomSearch);
-    CHECK(q.conn == 2 && q.seq == 3);  // precondition: the same seq as t1's
+    CHECK(q.conn == 2 && q.seq == 4);  // precondition: the same seq as t1's
     uint8_t ty = 0;
     std::vector<uint8_t> body;
     if (via_take) {
@@ -1068,7 +1072,7 @@ void OldTicketKeepsNewSeq() {
       p.client.Post(wire::kTypeRttReport, wire::Encode(wire::RttReport{40}));  // the sweep: t1 is dropped now
       CHECK(p.client.counters().tickets_expired == 1);
     }
-    p.fake.SendFrame(wire::kTypeRoomList, wire::Encode(wire::RoomList{3, {}}));
+    p.fake.SendFrame(wire::kTypeRoomList, wire::Encode(wire::RoomList{4, {}}));
     CHECK(WaitFor([&] { return p.client.Ready(t2); }, 1500));
     CHECK(p.client.Take(t2, &ty, &body) == Client::Poll::kReply);
     CHECK(p.client.counters().late_replies == 0);
@@ -1781,13 +1785,14 @@ void CatalogInitialAndReconnect() {
   CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypeCatalogSet) == 1; }, 1500));
   {
     const auto got = p.fake.received();
-    CHECK(got.size() >= 4);
-    if (got.size() >= 4) {
+    CHECK(got.size() >= 5);
+    if (got.size() >= 5) {
       CHECK(got[0].type == wire::kTypeHello && got[1].type == wire::kTypeSignin);
       CHECK(got[2].type == wire::kTypeCatalogSet && got[2].seq == 3 && got[2].conn == 1);
       auto decoded = wire::DecodeCatalogSet(got[2].body);
       CHECK(decoded.has_value() && decoded->catalog == cat);
-      CHECK(got[3].type == wire::kTypeRoomSearch && got[3].seq == 4);
+      CHECK(got[3].type == wire::kTypePromoList && got[3].seq == 4);
+      CHECK(got[4].type == wire::kTypeRoomSearch && got[4].seq == 5);
     }
   }
   CHECK(WaitFor([&] { return p.client.counters().post_replies >= 1; }, 1500));
@@ -1964,6 +1969,88 @@ void CatalogInitialOversizeCleared() {
   p.client.Stop();
 }
 
+// Server promos: after WELCOME (and reconnect), Client automatically sends PROMO_LIST and invokes on_promos with
+// the decoded reply; ClaimPromo sends PROMO_CLAIM and ignores invalid inputs; malformed PROMOS closes as a loss.
+void PromosAutoFetchAndClaim() {
+  FakeServer::Options o = FakeOpts();
+  o.promos.zack_cash_pct = 150;
+  wire::PromoItem item;
+  item.id = "holiday-2026";
+  item.flags = wire::kPromoFlagPopupPending | wire::kPromoFlagLobbyPending;
+  item.zack_cash = 50000;
+  item.lobby_id = 3;
+  item.popup_text = "Happy Holidays!";
+  item.nikki_grant_text = "Free lobby!";
+  o.promos.items.push_back(item);
+
+  Pair p(o);
+  std::mutex promos_mu;
+  std::vector<wire::Promos> received_promos;
+  CHECK(p.Up([&](ClientConfig* cfg) {
+    cfg->on_promos = [&](const wire::Promos& msg) {
+      std::lock_guard<std::mutex> l(promos_mu);
+      received_promos.push_back(msg);
+    };
+  }));
+  CHECK(WaitFor([&] {
+    std::lock_guard<std::mutex> l(promos_mu);
+    return received_promos.size() == 1;
+  }, 1500));
+  CHECK(p.fake.count_type(wire::kTypePromoList) == 1);
+  {
+    std::lock_guard<std::mutex> l(promos_mu);
+    CHECK(received_promos.size() == 1);
+    if (!received_promos.empty()) {
+      CHECK(received_promos[0].zack_cash_pct == 150);
+      CHECK(received_promos[0].items.size() == 1);
+      if (!received_promos[0].items.empty()) {
+        CHECK(received_promos[0].items[0].id == "holiday-2026");
+        CHECK(received_promos[0].items[0].zack_cash == 50000);
+        CHECK(received_promos[0].items[0].lobby_id == 3);
+      }
+    }
+  }
+
+  // ClaimPromo delivers PromoClaim{"holiday-2026", kPromoStagePopup (1)} to the fake server.
+  p.client.ClaimPromo("holiday-2026", wire::kPromoStagePopup);
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypePromoClaim) == 1; }, 1500));
+  {
+    const auto claims = p.fake.promo_claims();
+    CHECK(claims.size() == 1);
+    if (!claims.empty()) {
+      CHECK(claims[0].id == "holiday-2026");
+      CHECK(claims[0].stage == wire::kPromoStagePopup);
+    }
+  }
+  // Invalid ClaimPromo (empty id, invalid stage) does nothing.
+  p.client.ClaimPromo("", wire::kPromoStagePopup);
+  p.client.ClaimPromo("holiday-2026", 0);
+  Sleep(50);
+  CHECK(p.fake.count_type(wire::kTypePromoClaim) == 1);
+
+  // Reconnect also sends PROMO_LIST and fires on_promos again.
+  wire::Promos updated;
+  updated.zack_cash_pct = 200;
+  p.fake.set_promos(updated);
+  p.fake.CloseConn();
+  CHECK(WaitFor([&] { return p.client.signins() == 2; }, 2000));
+  CHECK(WaitFor([&] {
+    std::lock_guard<std::mutex> l(promos_mu);
+    return received_promos.size() == 2;
+  }, 1500));
+  CHECK(p.fake.count_type(wire::kTypePromoList) == 2);
+  {
+    std::lock_guard<std::mutex> l(promos_mu);
+    CHECK(received_promos.size() == 2 && received_promos[1].zack_cash_pct == 200 &&
+          received_promos[1].items.empty());
+  }
+
+  // Malformed PROMOS body closes the connection as a loss and reconnects.
+  p.fake.SendFrame(wire::kTypePromos, {0x01});  // truncated u16 zack_cash_pct
+  CHECK(WaitFor([&] { return p.client.signins() == 3; }, 2000));
+  p.client.Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -2032,6 +2119,7 @@ int main() {
   CatalogSetLocalLiveAndBounds();
   CatalogPushesBounded64();
   CatalogInitialOversizeCleared();
+  PromosAutoFetchAndClaim();
   std::printf("note: run took %lld ms\n", MsSince(t0));
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

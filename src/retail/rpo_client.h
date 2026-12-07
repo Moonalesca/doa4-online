@@ -134,6 +134,9 @@ struct ClientConfig {
   // Custom costumes (kProto = 2): opaque local catalog bytes (<= wire::kMaxCatalog) uploaded via CATALOG_SET right
   // after WELCOME on initial sign-in and every reconnect. Empty = nothing uploaded until SetLocalCatalog is called.
   std::vector<uint8_t> initial_catalog;
+  // Server promos: optional callback invoked on the client thread (with no client lock held) whenever a PROMOS reply
+  // is decoded.
+  std::function<void(const wire::Promos&)> on_promos;
 };
 
 struct Refusal {  // the latest REFUSE (code 0 and an empty text = none)
@@ -210,6 +213,9 @@ class Client {
   // encode_failures and leave the stored catalog unchanged). Sends CATALOG_SET immediately when link() == kUp, and
   // uploads it right after WELCOME on every reconnect.
   void SetLocalCatalog(std::vector<uint8_t> bytes);
+  // Server promos: encodes wire::PromoClaim{id, stage} and queues it via Post(kTypePromoClaim, body). Does nothing if
+  // encoding fails (empty body).
+  void ClaimPromo(const std::string& id, uint8_t stage);
   // Task 16a: hands a STATS_WRITE body to the client's thread (see the header comment).
   bool QueueStatsWrite(std::vector<uint8_t> body);
 
