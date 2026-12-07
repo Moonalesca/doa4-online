@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.23 (2026-12-07)
+
+### Fixed
+- **Missing or low-volume character voices and music in XMA1 streams:** Fixed ReXGlue's XMA1 decoder (`XmaContext`) handling of 15-bit frame headers split across 2 KB packet boundaries so voice and music packets are no longer dropped mid-session.
+- **Avatar Lobby chat & lobby name keyboard prompt:** Fixed `XamInputGetKeystrokeEx` to return `X_ERROR_DEVICE_NOT_CONNECTED` for keyboard-only queries when keyboard passthrough is disabled, restoring the `XamShowKeyboardUI` prompt when holding X in Avatar Lobby or entering a lobby name.
+- **Bloom grid artifacts at high resolution scaling (issue #45):** Ported Xenia Canary's `draw_resolution_scale_threshold` for host render targets (D3D12 and Vulkan) and defaulted it to `320` for DOA4 so low-resolution bloom passes render cleanly at native scale without grid artifacts.
+
 ## 0.4.22 (2026-12-06)
 
 ### Added
