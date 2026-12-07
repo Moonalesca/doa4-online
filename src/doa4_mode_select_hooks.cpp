@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <optional>
 
+#include <xmmintrin.h>
+
 #include <rex/hook.h>
 #include <rex/logging.h>
 #include <rex/memory.h>
@@ -86,9 +88,16 @@ REX_HOOK_RAW(sub_8252E058) {
   }
   REXLOG_INFO("[doa4][MODE] QUIT GAME chosen on MODE SELECT");
   if (!doa4::mode_select::PromptOpen()) {
-    const uint64_t lr = ctx.lr;
+    // The caller (sub_8252E198) still reads r6, the chosen mode, after this call (the game's own function leaves it): 4 or
+    // 6 there open the online notice, 10 starts a fade to scene -1. The prompt's guest calls change r6 and the other
+    // volatile registers (the likely cause of the crash half a second after QUIT GAME, a call to guest address 1), so every
+    // register comes back as it was, apart from the -1 in r3.
+    const PPCContext saved = ctx;
+    const unsigned csr = _mm_getcsr();
     OpenQuitPrompt(ctx, base);
-    ctx.lr = lr;
+    ctx = saved;
+    _mm_setcsr(csr);
+    ctx.r3.s64 = -1;
   }
 }
 
@@ -104,10 +113,12 @@ REX_HOOK_RAW(sub_8252F680) {
   if (ctx.r5.u32 == 0) {
     const ms::Answer answer = ms::Poll(GuestOf(base));
     if (answer != ms::Answer::kNone) {
-      const uint64_t lr = ctx.lr;
+      const PPCContext saved = ctx;  // as above: the caller gets back only r3
+      const unsigned csr = _mm_getcsr();
       PlaySound(ctx, base, answer == ms::Answer::kYes ? ms::kYesSound : ms::kNoSound);
       CloseQuitPrompt(ctx, base);
-      ctx.lr = lr;
+      ctx = saved;
+      _mm_setcsr(csr);
       if (answer == ms::Answer::kYes) {
         REXLOG_INFO("[doa4][MODE] QUIT GAME: Yes");
         ms::Run(ms::Action::kQuit);
