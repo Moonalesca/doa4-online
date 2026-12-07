@@ -4086,7 +4086,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     doa4::suits::InstallGuards(guard);
     REXLOG_INFO("[doa4][SUITS] load-request guard: {} costume records point at empty slots",
                 doa4::suits::InstalledEmptySlots());
-    // Every lobby / DOA ONLINE process gets record 204 (blank button plate), digit cells & the 15-row select window
+    // Every lobby / DOA ONLINE process gets record 204 (blank button plate), digit cells & the 13-row select window
     // (ruling C100) even with zero custom costumes installed, so vanilla players render the RANDOM row cleanly.
     SetUpLabels(title, memory, game_root, true);
     LogSafeFileAsServed(title);  // after the last overlay install of a lobby start (SetUpLabels' spr.afs)
@@ -4162,7 +4162,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                     art.digits_error);
       }
     }
-    // Task 13 (ruling C112): a lobby draws the costume list as a 15-row window from here on, whatever happens to the
+    // Task 13 (ruling C112): a lobby draws the costume list as a 13-row window from here on, whatever happens to the
     // table below; the digit ink only when the digit cells composed and were installed (NotInstalled drops it).
     const doa4::labels::DigitInk* ink = lobby && art.digits_error.empty() && art.ink ? &*art.ink : nullptr;
     if (lobby) doa4::suits::InstallSelectWindow(ink);
