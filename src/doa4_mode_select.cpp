@@ -192,9 +192,9 @@ constexpr uint32_t kCaptionSize = 512;
 struct Piece {
   uint32_t band, x0, x1;  // rows band*32 .. +32, columns x0 .. x1
 };
-// QUIT GAME: Q U I of QUICK, T of SETTINGS (the second), the end of SETTINGS, G A of GALLERY (with the gap before it), M E
-// of TIME (with the end of the word).
-constexpr std::array<Piece, 5> kQuitPieces = {{{8, 0, 66}, {0, 211, 234}, {0, 316, 323}, {3, 299, 355}, {1, 38, 96}}};
+// QUIT GAME: Q U I of QUICK, T of STORY (shaded as the I before it: SETTINGS' Ts are brighter), the end of SETTINGS,
+// G A of GALLERY (with the gap before it), M E of TIME (with the end of the word).
+constexpr std::array<Piece, 5> kQuitPieces = {{{8, 0, 66}, {0, 30, 53}, {0, 316, 323}, {3, 299, 355}, {1, 38, 96}}};
 // PC SETTINGS: P of PLAYER (with the start of the word), C of QUICK, the end of SETTINGS, SETTINGS (with the gap before it).
 constexpr std::array<Piece, 4> kPcPieces = {{{14, 0, 30}, {8, 66, 89}, {0, 316, 323}, {0, 134, 323}}};
 
