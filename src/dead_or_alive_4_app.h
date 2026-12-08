@@ -2361,7 +2361,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         if (freecam_was_active_ && !freecam_now) {
           const int drv = doa4::freecam::runtime::DrivingPadSlot();
           if (drv >= 0 && drv < 4 && live_buttons[drv] != 0) {
-            close_hold_.Start(drv, live_buttons[drv]);
+            close_hold_.Start(doa4::pad_menu::CloseBy::kPad, drv, live_buttons[drv]);
           }
           freecam_rmb_down_ = false;
           freecam_has_mouse_pos_ = false;
