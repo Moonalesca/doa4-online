@@ -166,6 +166,7 @@ static up::Env MakeEnv(FakeHttp& h, const fs::path& dir, const std::string& curr
   e.repo = "o/r";
   e.channel = "netplay";
   e.current = current;
+  e.platform = up::Platform::kWindows;  // existing refusal/control fixtures serve Windows assets
   return e;
 }
 static fs::path GameDir(const std::string& tag) {  // the three old files and a toml
@@ -205,8 +206,10 @@ static void TestValues() {
   CHECK(up::rules::MayInstall(false) == false);
   CHECK(up::rules::MayInstall(true) == true);
   CHECK_EQ(up::kNoInstallText, "This build cannot update itself. Build the new version from source.");
-  CHECK(up::Env{}.may_install == up::kIsWindows);
-  CHECK(up::GameEnv().may_install == up::kIsWindows);  // GameEnv only fills a struct: nothing is asked
+  CHECK(up::Env{}.may_install == true);
+  CHECK(up::GameEnv().may_install == true);  // GameEnv only fills a struct: nothing is asked
+  CHECK(up::Env{}.platform == (up::kIsWindows ? up::Platform::kWindows : up::Platform::kLinux));
+  CHECK(up::GameEnv().platform == (up::kIsWindows ? up::Platform::kWindows : up::Platform::kLinux));
 }
 
 // ---- 4: a release build that may not install asks nothing and changes nothing ----
@@ -445,7 +448,7 @@ static void TestLauncherWiring() {
   CHECK(up::GameEnv().launcher == false);
   SetVar("1");
   CHECK(up::GameEnv().launcher == true);
-  CHECK(up::GameEnv().may_install == up::kIsWindows);  // the platform rule is left as it was
+  CHECK(up::GameEnv().may_install == true);  // both Windows and Linux support self-updating
   SetVar(had ? before.c_str() : nullptr);
   const char* now = std::getenv("RECOMPLAUNCHER");
   CHECK((now != nullptr) == had && (!had || before == now));
@@ -495,12 +498,12 @@ static void TestCleanUp() {
   }
   CHECK(!Exists(d / up::kStagingName));
   const fs::path d2 = Planted("cleanup_default");
-  up::CleanUpAtStart(d2);  // as the game calls it: the build's own rule
+  up::CleanUpAtStart(d2);  // as the game calls it: both Windows and Linux clean up .old and staging
   for (int i = 0; i < 3; ++i) {
-    CHECK(Exists(WithSuffix(d2, i, ".old")) == !up::kIsWindows);
+    CHECK(!Exists(WithSuffix(d2, i, ".old")));
     CHECK(Exists(d2 / kTestFiles[i]));
   }
-  CHECK(Exists(d2 / up::kStagingName) == !up::kIsWindows);
+  CHECK(!Exists(d2 / up::kStagingName));
 }
 
 static std::string HexOf(const std::array<uint8_t, 32>& d) {
@@ -560,6 +563,92 @@ static void TestSha256Streaming() {
   }
 }
 
+static void TestHttpParsing() {
+  // ParseHttpsHost: https only, no userinfo, extracts host (strips optional :port / path / query / fragment)
+  CHECK_EQ(up::ParseHttpsHost("https://api.github.com/repos/o/r/releases?per_page=30"), "api.github.com");
+  CHECK_EQ(up::ParseHttpsHost("https://objects.githubusercontent.com/path/file?a=1#b"), "objects.githubusercontent.com");
+  CHECK_EQ(up::ParseHttpsHost("https://github.com:443/o/r"), "github.com");
+  CHECK(up::HostAllowed(up::ParseHttpsHost("https://github.com/o/r")));
+  CHECK(up::ParseHttpsHost("http://github.com/o/r").empty());
+  CHECK(up::ParseHttpsHost("https://user@github.com/o/r").empty());
+  CHECK(up::ParseHttpsHost("https://user:pass@github.com/o/r").empty());
+  CHECK(up::ParseHttpsHost("https://").empty());
+  CHECK(up::ParseHttpsHost("/relative/path").empty());
+  CHECK(!up::HostAllowed(up::ParseHttpsHost("https://github.com.evil.com/o/r")));
+
+  // ParseHttpResponseHead: 200 + Content-Length, 302 + Location, proxy CONNECT, 100 Continue, 404, malformed
+  {
+    up::HttpHead h;
+    CHECK(up::ParseHttpResponseHead("HTTP/2 200\r\ncontent-length: 1234\r\ncontent-type: application/json", &h));
+    CHECK(h.status == 200 && !h.proxy_connect && h.has_content_length && h.content_length == 1234 && h.location.empty());
+  }
+  {
+    up::HttpHead h;
+    CHECK(up::ParseHttpResponseHead(
+        "HTTP/1.1 302 Found\r\nLocation: https://objects.githubusercontent.com/asset\r\nContent-Length: 0", &h));
+    CHECK(h.status == 302 && !h.proxy_connect && h.location == "https://objects.githubusercontent.com/asset");
+  }
+  {
+    up::HttpHead h;
+    CHECK(up::ParseHttpResponseHead("HTTP/1.1 200 Connection established\r\nProxy-Agent: test", &h));
+    CHECK(h.status == 200 && h.proxy_connect);
+  }
+  {
+    up::HttpHead h;
+    CHECK(up::ParseHttpResponseHead("HTTP/1.1 100 Continue", &h));
+    CHECK(h.status == 100 && !h.proxy_connect);
+  }
+  {
+    up::HttpHead h;
+    CHECK(up::ParseHttpResponseHead("HTTP/1.1 404 Not Found\r\nContent-Length: 9", &h));
+    CHECK(h.status == 404 && h.has_content_length && h.content_length == 9);
+  }
+  {
+    up::HttpHead h;
+    CHECK(!up::ParseHttpResponseHead("NOT-HTTP 200", &h));
+    CHECK(!up::ParseHttpResponseHead("HTTP/1.1 200 OK\r\nContent-Length: notanumber", &h));
+  }
+}
+
+static void TestLinuxChooseAndNames() {
+  // ValidLinuxUpdateFileName
+  CHECK(up::ValidLinuxUpdateFileName("dead_or_alive_4"));
+  CHECK(up::ValidLinuxUpdateFileName("librexapp.so"));
+  CHECK(up::ValidLinuxUpdateFileName("libSDL3.so.0.2.0"));
+  CHECK(up::ValidLinuxUpdateFileName("libTracyClient.so"));
+  CHECK(up::ValidLinuxUpdateFileName("libc++.so.1"));
+  CHECK(up::ValidLinuxUpdateFileName("libc++abi.so.1"));
+  CHECK(up::ValidLinuxUpdateFileName("libunwind.so.1"));
+  CHECK(!up::ValidLinuxUpdateFileName(""));
+  CHECK(!up::ValidLinuxUpdateFileName("../dead_or_alive_4"));
+  CHECK(!up::ValidLinuxUpdateFileName("sub/librexapp.so"));
+  CHECK(!up::ValidLinuxUpdateFileName("dead_or_alive_4.exe"));
+  CHECK(!up::ValidLinuxUpdateFileName("default.xex"));
+  CHECK(!up::ValidLinuxUpdateFileName("libother.so"));
+  CHECK(!up::ValidLinuxUpdateFileName(".hidden.so"));
+
+  // Choose on Platform::kLinux skips newer Windows-only releases and picks the highest Linux release
+  const std::string json =
+      R"([{"tag_name":"alpha-v0.4.24","draft":false,"assets":[)"
+      R"({"name":"dead_or_alive_4.exe","browser_download_url":"https://github.com/o/r/releases/download/alpha-v0.4.24/dead_or_alive_4.exe"},)"
+      R"({"name":"rexapp.dll","browser_download_url":"https://github.com/o/r/releases/download/alpha-v0.4.24/rexapp.dll"},)"
+      R"({"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/o/r/releases/download/alpha-v0.4.24/SHA256SUMS.txt"}]},)"
+      R"({"tag_name":"alpha-v0.4.23","draft":false,"assets":[)"
+      R"({"name":"DOA4-alpha-v0.4.23-Linux-x64.tar.gz","browser_download_url":"https://github.com/o/r/releases/download/alpha-v0.4.23/DOA4-alpha-v0.4.23-Linux-x64.tar.gz"},)"
+      R"({"name":"SHA256SUMS-linux.txt","browser_download_url":"https://github.com/o/r/releases/download/alpha-v0.4.23/SHA256SUMS-linux.txt"}]}])";
+  const up::Choice c = up::Choose(json, "alpha", "alpha-v0.4.22", up::Platform::kLinux);
+  CHECK(c.update && c.tag == "alpha-v0.4.23");
+  CHECK(c.urls.count("DOA4-alpha-v0.4.23-Linux-x64.tar.gz") == 1);
+  CHECK(c.urls.count(up::kLinuxSumsName) == 1);
+
+  // Release with SHA256SUMS-linux.txt but missing matching tarball is refused with empty tag
+  const std::string missing_tar =
+      R"([{"tag_name":"alpha-v0.4.23","draft":false,"assets":[)"
+      R"({"name":"SHA256SUMS-linux.txt","browser_download_url":"https://github.com/o/r/releases/download/alpha-v0.4.23/SHA256SUMS-linux.txt"}]}])";
+  const up::Choice bad = up::Choose(missing_tar, "alpha", "alpha-v0.4.22", up::Platform::kLinux);
+  CHECK(!bad.update && bad.tag.empty());
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::error_code ec;
@@ -582,6 +671,8 @@ int main() {
   TestLauncherRefusal();
   TestLauncherWiring();
   TestSha256Streaming();
+  TestHttpParsing();
+  TestLinuxChooseAndNames();
   fs::remove_all(g_root, ec);
   CHECK(!ec && !Exists(g_root));
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);

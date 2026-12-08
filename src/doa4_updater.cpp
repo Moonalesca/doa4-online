@@ -8,7 +8,10 @@
 #include <winhttp.h>
 #else
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -228,9 +231,241 @@ bool WinHttpGet(const std::string& url_text, bool api, const Sink& sink, std::st
   return ok;
 }
 #else
-// No HTTPS client is linked into the Linux build yet: the check reports that instead of reaching GitHub.
-bool LinuxHttpGet(const std::string&, bool, const Sink&, std::string* error) {
-  *error = "Check for Updates is not available in the Linux build; build the new version from source";
+// HTTPS GET on Linux via system `curl` (fork + execvp, no shell, zero extra .so ABI deps).
+// Follows up to 5 redirects manually (--max-redirs 0 --include) so HostAllowed and HTTPS-only are enforced BEFORE
+// connecting to any redirected host, skips 1xx and proxy "200 Connection established" header blocks, validates HTTP 200
+// and Content-Length, and polls the pipe so Shutdown (g_cancel) terminates curl promptly.
+bool LinuxHttpGet(const std::string& url_text, bool api, const Sink& sink, std::string* error) {
+  constexpr int kMaxRedirects = 5;
+  constexpr size_t kMaxHeaderBytes = 65536;
+  std::string current_url = url_text;
+  for (int hop = 0; hop <= kMaxRedirects; ++hop) {
+    if (g_cancel.load()) {
+      *error = "stopped";
+      return false;
+    }
+    const std::string host = ParseHttpsHost(current_url);
+    if (host.empty()) {
+      *error = hop == 0 ? "not an https address" : "redirected to a non-https address";
+      return false;
+    }
+    if (!HostAllowed(host)) {
+      *error = (hop == 0 ? "not a GitHub address (" : "redirected to a host that is not GitHub's (") + host + ")";
+      return false;
+    }
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    if (pipe(out_pipe) != 0) {
+      *error = "pipe failed (" + ErrorText(errno) + ")";
+      return false;
+    }
+    if (pipe(err_pipe) != 0) {
+      close(out_pipe[0]);
+      close(out_pipe[1]);
+      *error = "pipe failed (" + ErrorText(errno) + ")";
+      return false;
+    }
+    const pid_t pid = fork();
+    if (pid < 0) {
+      close(out_pipe[0]);
+      close(out_pipe[1]);
+      close(err_pipe[0]);
+      close(err_pipe[1]);
+      *error = "fork failed (" + ErrorText(errno) + ")";
+      return false;
+    }
+    if (pid == 0) {
+      dup2(out_pipe[1], STDOUT_FILENO);
+      dup2(err_pipe[1], STDERR_FILENO);
+      close(out_pipe[0]);
+      close(out_pipe[1]);
+      close(err_pipe[0]);
+      close(err_pipe[1]);
+      std::vector<const char*> args = {
+          "curl", "--silent", "--show-error", "--include", "--max-redirs", "0",
+          "--proto", "=https", "--connect-timeout", "15", "--max-time", "180",
+          "--user-agent", "DOA4-netplay-updater",
+      };
+      if (api && hop == 0) {
+        args.push_back("-H");
+        args.push_back("Accept: application/vnd.github+json");
+      }
+      args.push_back("--");
+      args.push_back(current_url.c_str());
+      args.push_back(nullptr);
+      execvp("curl", const_cast<char* const*>(args.data()));
+      _exit(127);
+    }
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+
+    bool parsing_headers = true;
+    bool have_head = false;
+    bool redirected = false;
+    bool bad_status = false;
+    bool header_error = false;
+    bool sink_ok = true;
+    bool cancelled = false;
+    std::string header_err_text;
+    HttpHead head;
+    std::string hdr_buf;
+    uint64_t got = 0;
+    char buf[16384];
+
+    for (;;) {
+      if (g_cancel.load()) {
+        cancelled = true;
+        kill(pid, SIGTERM);
+        break;
+      }
+      pollfd pfd{out_pipe[0], POLLIN, 0};
+      const int pr = poll(&pfd, 1, 200);
+      if (pr == 0) continue;
+      if (pr < 0) {
+        if (errno == EINTR) continue;
+        sink_ok = false;
+        kill(pid, SIGTERM);
+        break;
+      }
+      const ssize_t n = read(out_pipe[0], buf, sizeof(buf));
+      if (n == 0) break;
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        sink_ok = false;
+        kill(pid, SIGTERM);
+        break;
+      }
+      if (parsing_headers) {
+        hdr_buf.append(buf, size_t(n));
+        bool stop_read = false;
+        while (parsing_headers) {
+          const size_t crlf = hdr_buf.find("\r\n\r\n");
+          const size_t lf = hdr_buf.find("\n\n");
+          size_t sep = std::string::npos;
+          size_t sep_len = 0;
+          if (crlf != std::string::npos && (lf == std::string::npos || crlf < lf)) {
+            sep = crlf;
+            sep_len = 4;
+          } else if (lf != std::string::npos) {
+            sep = lf;
+            sep_len = 2;
+          }
+          if (sep == std::string::npos) {
+            if (hdr_buf.size() > kMaxHeaderBytes) {
+              header_error = true;
+              header_err_text = "response headers too large";
+              kill(pid, SIGTERM);
+              stop_read = true;
+            }
+            break;
+          }
+          HttpHead parsed;
+          if (!ParseHttpResponseHead(std::string_view(hdr_buf.data(), sep), &parsed)) {
+            header_error = true;
+            header_err_text = "malformed HTTP response";
+            kill(pid, SIGTERM);
+            stop_read = true;
+            break;
+          }
+          hdr_buf.erase(0, sep + sep_len);
+          if (parsed.proxy_connect || (parsed.status >= 100 && parsed.status < 200)) continue;
+          head = std::move(parsed);
+          have_head = true;
+          parsing_headers = false;
+          if (head.status == 301 || head.status == 302 || head.status == 303 || head.status == 307 ||
+              head.status == 308) {
+            redirected = true;
+            kill(pid, SIGTERM);
+            stop_read = true;
+            break;
+          }
+          if (head.status != 200) {
+            bad_status = true;
+            kill(pid, SIGTERM);
+            stop_read = true;
+            break;
+          }
+          if (!hdr_buf.empty()) {
+            got += hdr_buf.size();
+            if (!sink(hdr_buf.data(), hdr_buf.size())) {
+              sink_ok = false;
+              kill(pid, SIGTERM);
+              stop_read = true;
+            }
+            hdr_buf.clear();
+          }
+        }
+        if (stop_read) break;
+      } else {
+        got += size_t(n);
+        if (!sink(buf, size_t(n))) {
+          sink_ok = false;
+          kill(pid, SIGTERM);
+          break;
+        }
+      }
+    }
+    close(out_pipe[0]);
+    std::string err_text;
+    if (!redirected && !bad_status && !header_error && sink_ok && !cancelled) {
+      for (;;) {
+        const ssize_t n = read(err_pipe[0], buf, sizeof(buf));
+        if (n > 0 && err_text.size() < 512) err_text.append(buf, size_t(n));
+        else if (n == 0) break;
+        else if (n < 0 && errno != EINTR) break;
+      }
+    }
+    close(err_pipe[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+
+    if (cancelled || !sink_ok) {
+      *error = "stopped";
+      return false;
+    }
+    if (header_error) {
+      *error = header_err_text;
+      return false;
+    }
+    if (redirected) {
+      if (head.location.empty()) {
+        *error = "redirect without Location header";
+        return false;
+      }
+      if (hop == kMaxRedirects) {
+        *error = "too many redirects";
+        return false;
+      }
+      current_url = head.location;
+      continue;
+    }
+    if (bad_status) {
+      *error = "HTTP " + std::to_string(head.status);
+      return false;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+      while (!err_text.empty() && (err_text.back() == '\n' || err_text.back() == '\r')) err_text.pop_back();
+      if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {
+        *error = "curl is not installed";
+      } else {
+        *error = err_text.empty()
+                     ? ("curl exited with status " + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1))
+                     : err_text;
+      }
+      return false;
+    }
+    if (!have_head) {
+      *error = "no HTTP response";
+      return false;
+    }
+    if (head.has_content_length && got != head.content_length) {
+      *error = "the transfer ended early (" + std::to_string(got) + " of " + std::to_string(head.content_length) +
+               " bytes)";
+      return false;
+    }
+    return true;
+  }
+  *error = "too many redirects";
   return false;
 }
 #endif
@@ -302,14 +537,25 @@ bool Download(const Env& env, const std::string& url, const fs::path& path, uint
 
 // ---- the decision ----
 
-Choice Choose(std::string_view json, std::string_view channel, std::string_view current) {
+Choice Choose(std::string_view json, std::string_view channel, std::string_view current, Platform platform) {
   Choice c;
   std::vector<std::string_view> required;
-  for (const char* f : kRequiredAssets) required.push_back(f);
+  if (platform == Platform::kLinux) {
+    required.push_back(kLinuxSumsName);
+  } else {
+    for (const char* f : kRequiredAssets) required.push_back(f);
+  }
   np::rules::ReleasePick pick;
   if (!np::rules::PickRelease(json, channel, required, &pick)) {
     c.message = "No " + std::string(channel) + " release found yet";
     return c;
+  }
+  if (platform == Platform::kLinux) {
+    const std::string tar_name = "DOA4-" + pick.tag + "-Linux-x64.tar.gz";
+    if (pick.all_asset_urls.find(tar_name) == pick.all_asset_urls.end()) {
+      c.message = "No " + std::string(channel) + " Linux release archive found yet";
+      return c;
+    }
   }
   c.tag = pick.tag;
   c.replaces_dev = np::rules::IsDevBuild(current);
@@ -412,6 +658,105 @@ bool ValidUpdateFileName(std::string_view name) {
   if (name.find("..") != std::string_view::npos) return false;
   const std::string low = LowerAscii(name.substr(name.size() - 4));
   return low == ".exe" || low == ".dll";
+}
+
+bool ValidLinuxUpdateFileName(std::string_view name) {
+  if (name.empty() || name.size() > 128) return false;
+  if (name.front() == '.') return false;
+  for (unsigned char ch : name) {
+    if (ch < 0x20 || ch >= 0x7F) return false;
+    if (ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?' || ch == '"' || ch == '<' || ch == '>' ||
+        ch == '|')
+      return false;
+  }
+  if (name.find("..") != std::string_view::npos) return false;
+  if (name == "dead_or_alive_4") return true;
+  if (name.find(".so") == std::string_view::npos) return false;
+  for (std::string_view prefix : {"librex", "libSDL3", "libTracyClient", "libc++", "libunwind"}) {
+    if (name.size() >= prefix.size() && name.compare(0, prefix.size(), prefix) == 0) return true;
+  }
+  return false;
+}
+
+std::string ParseHttpsHost(std::string_view url) {
+  if (url.size() <= 8) return {};
+  if (LowerAscii(url.substr(0, 8)) != "https://") return {};
+  const std::string_view rest = url.substr(8);
+  const size_t auth_end = rest.find_first_of("/?#");
+  const std::string_view authority = auth_end == std::string_view::npos ? rest : rest.substr(0, auth_end);
+  if (authority.empty()) return {};
+  for (unsigned char ch : authority) {
+    if (ch <= 0x20 || ch >= 0x7F || ch == '@') return {};
+  }
+  const size_t colon = authority.find(':');
+  std::string_view host = authority;
+  if (colon != std::string_view::npos) {
+    host = authority.substr(0, colon);
+    const std::string_view port = authority.substr(colon + 1);
+    if (port.empty() || port.size() > 5) return {};
+    for (char ch : port) {
+      if (ch < '0' || ch > '9') return {};
+    }
+  }
+  if (host.empty()) return {};
+  return std::string(host);
+}
+
+bool ParseHttpResponseHead(std::string_view head, HttpHead* out) {
+  if (!out) return false;
+  *out = HttpHead{};
+  size_t pos = 0;
+  size_t line_end = head.find('\n');
+  if (line_end == std::string_view::npos) line_end = head.size();
+  std::string_view status_line = head.substr(0, line_end);
+  while (!status_line.empty() && status_line.back() == '\r') status_line.remove_suffix(1);
+  if (status_line.size() < 10 || status_line.substr(0, 5) != "HTTP/") return false;
+  size_t sp = status_line.find(' ');
+  if (sp == std::string_view::npos || sp == 5) return false;
+  while (sp < status_line.size() && status_line[sp] == ' ') ++sp;
+  if (sp + 3 > status_line.size()) return false;
+  int code = 0;
+  for (size_t i = 0; i < 3; ++i) {
+    const char ch = status_line[sp + i];
+    if (ch < '0' || ch > '9') return false;
+    code = code * 10 + (ch - '0');
+  }
+  if (sp + 3 < status_line.size() && status_line[sp + 3] != ' ') return false;
+  out->status = code;
+  const std::string_view reason = sp + 3 < status_line.size() ? status_line.substr(sp + 3) : std::string_view{};
+  if (code == 200 && LowerAscii(reason).find("connection established") != std::string::npos) {
+    out->proxy_connect = true;
+  }
+  pos = line_end < head.size() ? line_end + 1 : head.size();
+  while (pos < head.size()) {
+    size_t next = head.find('\n', pos);
+    if (next == std::string_view::npos) next = head.size();
+    std::string_view line = head.substr(pos, next - pos);
+    pos = next < head.size() ? next + 1 : head.size();
+    while (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    if (line.empty()) continue;
+    const size_t colon = line.find(':');
+    if (colon == std::string_view::npos) continue;
+    const std::string key = LowerAscii(line.substr(0, colon));
+    std::string_view val = line.substr(colon + 1);
+    while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.remove_prefix(1);
+    while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.remove_suffix(1);
+    if (key == "location") {
+      out->location.assign(val);
+    } else if (key == "content-length") {
+      if (val.empty()) return false;
+      uint64_t len = 0;
+      for (char ch : val) {
+        if (ch < '0' || ch > '9') return false;
+        const uint64_t digit = uint64_t(ch - '0');
+        if (len > (UINT64_MAX - digit) / 10) return false;
+        len = len * 10 + digit;
+      }
+      out->has_content_length = true;
+      out->content_length = len;
+    }
+  }
+  return true;
 }
 
 std::string Sha256File(const fs::path& file, std::string* error) {
@@ -657,7 +1002,7 @@ static bool ListAndChoose(const Env& env, Choice* c, Result* r) {
     r->message = "Could not reach GitHub (" + (err.empty() ? std::string("no answer") : err) + ")";
     return false;
   }
-  *c = Choose(json, env.channel, env.current);
+  *c = Choose(json, env.channel, env.current, env.platform);
   r->tag = c->tag;
   // Choose: no pick -> tag "" (no release of the channel: failed); a pick not newer -> up to date; else newer
   r->found = c->update ? Found::kNewer : c->tag.empty() ? Found::kFailed : Found::kUpToDate;
