@@ -97,6 +97,8 @@
 #include "doa4_launcher.h"
 #include "doa4_photo_win.h"
 #include "doa4_menu.h"
+#include "doa4_freecam_overlay.h"
+#include "doa4_freecam_runtime.h"
 #include "doa4_setup_dialog.h"
 #include "doa4_setup_win.h"
 #include "doa4_afs_overlay.h"
@@ -243,27 +245,84 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
            !u->IsAnyOverlayVisible();
   }
 
-  // IUIEventListener: handles fullscreen auto-repeat suppression and keyboard Guide key.
-  void OnUIEvent(const rex::ui::UIEvent&) override {}
+  // IUIEventListener: releases Free Camera mouse lock on focus loss, minimize, or close.
+  void OnUIEvent(const rex::ui::UIEvent& e) override {
+    if (e.GetType() == rex::ui::UIEvent::Type::kFocus) {
+      rex::ui::IUISystem* ui = FindUI();
+      if (!ui || !ui->IsFocused()) SetFreeCamMouseLock(false);
+    } else if (e.GetType() == rex::ui::UIEvent::Type::kMinimized ||
+               e.GetType() == rex::ui::UIEvent::Type::kClosing) {
+      SetFreeCamMouseLock(false);
+    }
+  }
 
   void OnInputEvent(rex::InputEvent& e) override {
-    if (e.type != rex::InputEvent::Type::kKeyDown || e.handled) return;
+    if (e.handled) return;
     namespace hk = doa4::hotkeys;
     const bool typing = IsTypingText();
     const auto is_event_key = [&e](std::string_view name) {
       const rex::VirtualKey vk = rex::ParseVirtualKey(name);
       return vk != rex::VirtualKey::kNone && vk == e.key;
     };
-    if (!typing && e.repeat) {
+    if (e.type == rex::InputEvent::Type::kKeyDown && !typing && e.repeat) {
       const std::string fs_key = rex::cvar::Query<std::string>(hk::kHotkeys[hk::kFullscreen].cvar);
       if (is_event_key(fs_key)) {
         e.handled = true;
         return;
       }
     }
-    if (!typing && CachedMnkMode() && is_event_key(rex::cvar::Query<std::string>("keybind_guide"))) {
+    if (e.type == rex::InputEvent::Type::kKeyDown && !typing && CachedMnkMode() &&
+        is_event_key(rex::cvar::Query<std::string>("keybind_guide"))) {
       e.handled = true;
       if (!e.repeat) ToggleMenu();
+      return;
+    }
+    // Free Camera keyboard & right-mouse-drag capture (active, offline, menu closed, not typing).
+    if (doa4::freecam::runtime::Active() && !menu_open_.load(std::memory_order_acquire) &&
+        !setup_open_.load(std::memory_order_acquire) && !typing) {
+      if (e.type == rex::InputEvent::Type::kKeyDown || e.type == rex::InputEvent::Type::kKeyUp) {
+        // Global hotkeys (Esc menu, F1 free-cam toggle, F12 photo, F11 fullscreen, etc.) always take precedence.
+        bool is_global = false;
+        for (const hk::Hotkey& h : hk::kHotkeys) {
+          if (is_event_key(rex::cvar::Query<std::string>(h.cvar))) {
+            is_global = true;
+            break;
+          }
+        }
+        if (!is_global) {
+          const std::string key_name = rex::VirtualKeyToString(e.key);
+          if (doa4::freecam::runtime::HandleKeyEvent(key_name, e.type == rex::InputEvent::Type::kKeyDown, e.repeat)) {
+            e.handled = true;
+          }
+        }
+        return;
+      }
+      if (e.type == rex::InputEvent::Type::kButtonDown && e.button == rex::MouseButton::kRight) {
+        SetFreeCamMouseLock(true);
+        freecam_has_mouse_pos_ = true;
+        freecam_last_mx_ = e.x;
+        freecam_last_my_ = e.y;
+        e.handled = true;
+        return;
+      }
+      if (e.type == rex::InputEvent::Type::kButtonUp && e.button == rex::MouseButton::kRight) {
+        SetFreeCamMouseLock(false);
+        e.handled = true;
+        return;
+      }
+      if (e.type == rex::InputEvent::Type::kMotion && freecam_rmb_down_) {
+        float dx = e.dx;
+        float dy = e.dy;
+        if (dx == 0.0f && dy == 0.0f && freecam_has_mouse_pos_) {
+          dx = e.x - freecam_last_mx_;
+          dy = e.y - freecam_last_my_;
+        }
+        freecam_last_mx_ = e.x;
+        freecam_last_my_ = e.y;
+        freecam_has_mouse_pos_ = true;
+        if (doa4::freecam::runtime::HandleMouseDrag(dx, dy, true)) e.handled = true;
+        return;
+      }
     }
   }
 
@@ -992,6 +1051,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     EndDoa2uImport();
     diag_overlay_.Reset();
     hitbox_overlay_.Reset();
+    doa4::freecam::runtime::Shutdown();
+    freecam_overlay_.Reset();
     {
       std::lock_guard<std::mutex> lk(snap_mu_);
       snap_stop_.store(true, std::memory_order_release);
@@ -2084,6 +2145,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (!ui || !ui->HasWindow()) return;
     doa4::display::CursorInputs in;
     in.focused = ui->IsFocused();
+    if (freecam_rmb_down_) return;
     in.menu_open = menu_open_.load(std::memory_order_acquire);
     in.setup_open = setup_open_.load(std::memory_order_acquire);
     in.sdk_overlay_open = ui->IsAnyOverlayVisible();
@@ -2147,6 +2209,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     (void)PortBind("bind_doa4_netstats", [this] { ToggleNetStats(); });
     (void)PortBind("bind_doa4_fps", [this] { ToggleFps(); });
     (void)PortBind("bind_doa4_hitboxes", [this] { ToggleHitboxOverlay(); });
+    (void)PortBind("bind_doa4_freecam", [this] { ToggleFreeCam(); });
+    doa4::freecam::runtime::ReloadSettingsFromCvars();
+    doa4::freecam::runtime::SetPhotoCallback([this] { PostToUI([this] { TakePhoto(); }); });
     (void)PortBind("bind_doa4_audiomark", [] {
       const int32_t f = doa4::np::SessionFrame();
       if (f >= 0) {
@@ -2182,6 +2247,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         {"doa4_menu", {rex::VirtualKey::kEscape}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_menu"); }},
         {"doa4_fullscreen", {rex::VirtualKey::kF11}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_fullscreen"); }},
         {"doa4_photo", {rex::VirtualKey::kF12}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_photo"); }},
+        {"doa4_freecam", {rex::VirtualKey::kF1}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_freecam"); }},
     };
     if (auto added = ui->AddOverlays(kDoa4Overlays); !added) {
       REXLOG_WARN("[doa4][UI] AddOverlays failed: {}", added.error().message);
@@ -2269,13 +2335,16 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     return REX_INTERFACE(rex::netplay::IHidTitleControl);
   }
 
-  // HK9 (UI thread, every 16 ms): the Guide button of every pad slot, and the test switches.
+  // HK9 (UI thread, every 16 ms): the Guide button of every pad slot, Free Camera pad input, and the test switches.
   void PadTick() {
     if (menu_tick_stop_.load(std::memory_order_acquire)) return;
+    doa4::freecam::runtime::SetSessionLocked(SessionLocked());
     rex::netplay::IHidTitleControl* hid = HidControl();
     if (hid) {
       rex::ui::IUISystem* ui = FindUI();
       const bool focus = ui && ui->IsFocused();
+      std::array<bool, 4> slot_input_down{};
+      bool exit_hold_changed = false;
       for (int slot = 0; slot < 4; ++slot) {
         const rex::netplay::RawPadReading raw = hid->GetRawPadState(uint32_t(slot));
         if (close_hold_.Holds(slot)) {
@@ -2289,15 +2358,57 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
             REXLOG_INFO("[doa4][UI] pad slot {} live again after the menu closed", slot);
           }
         }
-        if (raw.status == rex::netplay::RawPadStatus::kBusy) continue;
+        if (raw.status == rex::netplay::RawPadStatus::kBusy) {
+          doa4::freecam::runtime::ClearPadSample(slot, /*disconnected=*/false);
+          slot_input_down[slot] = freecam_last_pad_down_[slot];
+          if (freecam_exit_hold_[slot] > 0) {
+            if (--freecam_exit_hold_[slot] == 0) exit_hold_changed = true;
+          }
+          continue;
+        }
         if (raw.status != rex::netplay::RawPadStatus::kOk) {
           guide_watch_[slot] = doa4::pad_menu::GuideWatch{};
+          doa4::freecam::runtime::ClearPadSample(slot, /*disconnected=*/true);
+          freecam_last_pad_down_[slot] = false;
+          if (freecam_exit_hold_[slot] > 0) {
+            freecam_exit_hold_[slot] = 0;
+            exit_hold_changed = true;
+          }
           continue;
+        }
+        const bool down_now = raw.state.buttons != 0 || raw.state.left_trigger > 30 || raw.state.right_trigger > 30;
+        slot_input_down[slot] = down_now;
+        freecam_last_pad_down_[slot] = down_now;
+        if (freecam_exit_hold_[slot] > 0) {
+          if (!down_now || --freecam_exit_hold_[slot] == 0) {
+            freecam_exit_hold_[slot] = 0;
+            exit_hold_changed = true;
+          }
         }
         const bool guide = (raw.state.buttons & doa4::pad_menu::kGuide) != 0;
         if (guide_watch_[slot].Step(guide, focus)) GuideToggle(slot);
+        doa4::freecam::runtime::FeedPadSample(slot, raw.state.buttons, raw.state.left_trigger,
+                                              raw.state.right_trigger, raw.state.thumb_lx,
+                                              raw.state.thumb_ly, raw.state.thumb_rx,
+                                              raw.state.thumb_ry, focus);
+      }
+      const bool freecam_now = doa4::freecam::runtime::Active();
+      if (freecam_now != freecam_was_active_) {
+        if (freecam_was_active_ && !freecam_now) {
+          for (int slot = 0; slot < 4; ++slot) {
+            if (slot_input_down[slot]) {
+              freecam_exit_hold_[slot] = doa4::pad_menu::kCloseHoldTicks;
+            }
+          }
+          SetFreeCamMouseLock(false);
+        }
+        freecam_was_active_ = freecam_now;
+        PublishCloseHold();
+      } else if (exit_hold_changed) {
+        PublishCloseHold();
       }
     }
+    SyncFreeCamOverlay();
     TestSwitchTick(hid);
   }
 
@@ -2762,6 +2873,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     host.change_game_files = [this] { ChangeGameFiles(); };
     menu_.Attach(ui, std::make_unique<doa4::MenuDialog>(ui, std::move(host)));
     menu_open_.store(true, std::memory_order_release);
+    doa4::freecam::runtime::SetMenuSuspended(true);
+    SetFreeCamMouseLock(false);
     if (pad_slot) {
       REXLOG_INFO("[doa4][UI] menu opened (Guide, pad slot {})", *pad_slot);
     } else {
@@ -2795,6 +2908,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       if (rex::netplay::IHidTitleControl* hid = HidControl()) hid->HoldKeysDownNow();
     }
     menu_open_.store(false, std::memory_order_release);
+    doa4::freecam::runtime::SetMenuSuspended(false);
     menu_.Reset();
     if (slot && close_hold_.Holds(*slot)) {
       REXLOG_INFO("[doa4][UI] menu closed (pad slot {} held neutral until its buttons 0x{:04X} are up)", *slot, buttons);
@@ -2805,7 +2919,50 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   void PublishCloseHold() {
     if (rex::netplay::IHidTitleControl* hid = HidControl()) {
-      for (int s = 0; s < 4; ++s) hid->SetUserNeutralHold(uint32_t(s), close_hold_.Holds(s));
+      const bool fc = doa4::freecam::runtime::Active();
+      for (int s = 0; s < 4; ++s) {
+        hid->SetUserNeutralHold(uint32_t(s), close_hold_.Holds(s) || freecam_exit_hold_[s] > 0 || fc);
+      }
+    }
+  }
+
+  void SetFreeCamMouseLock(bool locked) {
+    if (locked == freecam_rmb_down_) return;
+    freecam_rmb_down_ = locked;
+    if (!locked) {
+      freecam_has_mouse_pos_ = false;
+      cursor_action_ = static_cast<doa4::display::CursorAction>(-1);
+      if (rex::hid::IInputSystem* input = Input()) {
+        input->SetPointerMode(rex::PointerMode::kFree);
+      }
+      UpdateCursor();
+      return;
+    }
+    if (rex::hid::IInputSystem* input = Input()) {
+      input->SetPointerMode(rex::PointerMode::kLocked);
+    }
+  }
+
+  void ToggleFreeCam() {
+    if (setup_ || !guest_ready_ || menu_open_.load(std::memory_order_acquire)) return;
+    doa4::freecam::runtime::SetSessionLocked(SessionLocked());
+    (void)doa4::freecam::runtime::ToggleFromHotkey();
+    if (!doa4::freecam::runtime::Active()) SetFreeCamMouseLock(false);
+    PublishCloseHold();
+    SyncFreeCamOverlay();
+  }
+
+  void SyncFreeCamOverlay() {
+    const auto snap = doa4::freecam::runtime::GetHudSnapshot();
+    const bool want = snap.active && snap.hud_visible && !menu_open_.load(std::memory_order_acquire) && HasUIWindow();
+    if (!want) {
+      if (freecam_overlay_) freecam_overlay_.Reset();
+      return;
+    }
+    if (!freecam_overlay_) {
+      if (rex::ui::IUISystem* ui = FindUI()) {
+        freecam_overlay_.Attach(ui, std::make_unique<doa4::FreeCamOverlayDialog>(ui));
+      }
     }
   }
 
@@ -2982,6 +3139,14 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   bool game_files_from_command_line_ = false;
   ManagedDialog<doa4::DiagOverlayDialog> diag_overlay_;
   ManagedDialog<doa4::HitboxOverlayDialog> hitbox_overlay_;
+  ManagedDialog<doa4::FreeCamOverlayDialog> freecam_overlay_;
+  bool freecam_was_active_ = false;
+  bool freecam_rmb_down_ = false;
+  bool freecam_has_mouse_pos_ = false;
+  float freecam_last_mx_ = 0.0f;
+  float freecam_last_my_ = 0.0f;
+  std::array<bool, 4> freecam_last_pad_down_{};
+  std::array<int, 4> freecam_exit_hold_{};
   ManagedDialog<doa4::NetOverlay> net_overlay_;
   doa4::overlay_paint::HoldWatch overlay_hold_;
   std::atomic<bool> net_closing_{false};

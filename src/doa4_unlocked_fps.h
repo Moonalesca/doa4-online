@@ -42,11 +42,13 @@ struct SceneSample {
   uint32_t retail_online = 0;
   float time_scale = 1.0f;
   bool np_online = false;
+  bool freecam_active = false;
 };
 
 // True during an unpaused, full-speed live fight (offline or DOA4 Online PC netplay; stands down in menus, loading,
-// round intros/outros, KO slow-motion, pause, saved replays, and retail Xbox Live DOA ONLINE).
+// round intros/outros, KO slow-motion, pause, saved replays, free camera, and retail Xbox Live DOA ONLINE).
 constexpr bool SceneAllowsUnlocked(const SceneSample& s) {
+  if (s.freecam_active) return false;
   if (s.retail_online != 0u) return false;
   if (s.scene_state != kSceneFight) return false;
   if (s.fight_state != kFightStateRound) return false;

@@ -48,6 +48,8 @@
 #include "doa4_display.h"
 #include "doa4_doa2u_import_view.h"
 #include "doa4_extras_copies.h"
+#include "doa4_freecam_binds.h"
+#include "doa4_freecam_runtime.h"
 #include "doa4_gamefiles.h"
 #include "doa4_graphics.h"
 #include "doa4_language.h"
@@ -495,7 +497,7 @@ void MenuDialog::DrivePad(ImGuiIO& io) {
   // HK45 on every route (fix round 1): pad_menu::ListenGuard decides, once per frame and before any claim, from the
   // listen state after this frame's PollPadListen.
   pm::PadFrameIn in;
-  in.listening = listen_ == Listen::kPad;
+  in.listening = listen_ == Listen::kPad || listen_ == Listen::kFreeCamPad;
   in.driving = drive_slot_.has_value();
   pm::PadSample s{};
   std::optional<int> claimer;
@@ -898,6 +900,17 @@ float MenuDialog::WidestRow() {
   w.push_back(toggle(kKeyboardLabel));
   w.push_back(row({text("Keyboard is"), toggle("P1##kbd"), toggle("P2##kbd"), toggle("P3##kbd"), toggle("P4##kbd")}));
   w.push_back(button("Reset keyboard"));
+  // Free Camera section in Controls tab.
+  w.push_back(row({toggle("Enable Free Camera (offline only)"), text("(disabled during online sessions)")}));
+  {
+    const float fc_col0 = display::MenuPx(170.0f, ImGui::GetFontSize());
+    w.push_back(fc_col0 + row({button(kPadListenText), button("L3+R3"), button(kHotkeysClear)}) +
+                st.CellPadding.x * 4 + 1.0f);
+    w.push_back(fc_col0 + row({button(kHotkeyListenText), button(kHotkeysClear)}) +
+                st.CellPadding.x * 4 + 1.0f);
+    w.push_back(button("Reset Free Camera controller"));
+    w.push_back(button("Reset Free Camera keyboard"));
+  }
   // Hotkeys (P1.C3): each row as drawn (its label column, its key button with today's key or the listen text, Clear),
   // Reset hotkeys, and the red status line's K1 refusal and K5 reset note for the widest label of either table.
   {
@@ -1215,6 +1228,8 @@ void MenuDialog::DrawControlsTab() {
   ImGui::Spacing();
   DrawKeyboardSection();
   ImGui::Spacing();
+  DrawFreeCameraSection();
+  ImGui::Spacing();
   DrawHotkeysSection();
 }
 
@@ -1226,7 +1241,7 @@ void MenuDialog::DrawPadSection() {
     if (ImGui::RadioButton(label.c_str(), slot_ == slot) && slot_ != slot) {
       slot_ = slot;
       pad_connected_ = false;
-      if (listen_ == Listen::kPad) listen_ = Listen::kNone;
+      if (listen_ == Listen::kPad || listen_ == Listen::kFreeCamPad) listen_ = Listen::kNone;
     }
   }
   // Issue #25: this slot's rumble on or off (SDK hid.pad_vibration_pN). Saved at once; turning it off
@@ -1248,6 +1263,8 @@ void MenuDialog::DrawPadSection() {
     pad_connected_ = reading.status == rex::netplay::RawPadStatus::kOk;
     if (pad_connected_ && listen_ == Listen::kPad) {
       PollPadListen(reading.state);
+    } else if (pad_connected_ && listen_ == Listen::kFreeCamPad) {
+      PollFreeCamPadListen(reading.state);
     }
   }
   const bool connected = pad_connected_ && reading.status == rex::netplay::RawPadStatus::kOk;
@@ -1331,6 +1348,123 @@ void MenuDialog::DrawKeyboardSection() {
     listen_ = Listen::kNone;
     // A hotkey holding a restored key gets (none), except the menu's: that Keyboard row gets (none) instead (K5).
     ApplyOutcome(hotkeys::ResetKeyboard(CurrentTables(), KeyboardDefaults()));
+  }
+}
+
+void MenuDialog::DrawFreeCameraSection() {
+  ImGui::SeparatorText("Free Camera");
+  const bool online_locked = SessionLocked();
+  bool enabled = rex::cvar::Query<bool>("doa4_freecam_enabled");
+  ImGui::BeginDisabled(online_locked);
+  if (ImGui::Checkbox("Enable Free Camera (offline only)", &enabled)) {
+    if (SetPresentationSetting("doa4_freecam_enabled", enabled ? "true" : "false", false)) {
+      freecam::runtime::ReloadSettingsFromCvars();
+      REXLOG_INFO("[doa4][FREECAM] doa4_freecam_enabled = {}", enabled);
+    }
+  }
+  ImGui::EndDisabled();
+  if (online_locked) {
+    ImGui::SameLine();
+    ImGui::TextDisabled("(disabled during online sessions)");
+  }
+
+  rex::netplay::IHidTitleControl* hid = HidControl();
+  const rex::netplay::RawPadReading reading =
+      hid ? hid->GetRawPadState(static_cast<uint32_t>(slot_)) : rex::netplay::RawPadReading{};
+  const bool pad_ok = pad_connected_ && reading.status == rex::netplay::RawPadStatus::kOk;
+  const ImGuiStyle& style = ImGui::GetStyle();
+  const float clear_w = ImGui::CalcTextSize(kHotkeysClear).x + style.FramePadding.x * 2;
+  const float col0_w = display::MenuPx(170.0f, ImGui::GetFontSize());
+
+  if (ImGui::CollapsingHeader("Free Camera controller bindings")) {
+    freecam::PadBindTable pad_binds = freecam::runtime::GetPadBinds();
+    if (ImGui::BeginTable("freecam_pad", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+      ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, col0_w);
+      ImGui::TableSetupColumn("Button");
+      for (size_t row = 0; row < size_t(freecam::PadAction::kCount); ++row) {
+        const auto act = static_cast<freecam::PadAction>(row);
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(freecam::PadActionLabel(act));
+        ImGui::TableNextColumn();
+        ImGui::PushID(static_cast<int>(400 + row));
+        const bool listening = listen_ == Listen::kFreeCamPad && listen_row_ == row;
+        const char* text = listening ? kPadListenText : freecam::PadTokenLabel(pad_binds.bind[row]);
+        const bool is_toggle = act == freecam::PadAction::kToggleFreeCam;
+        const float chord_w = is_toggle ? (ImGui::CalcTextSize("L3+R3").x + style.FramePadding.x * 2 + style.ItemSpacing.x) : 0.0f;
+        const float btn_w = std::max(1.0f, ImGui::GetContentRegionAvail().x - clear_w - style.ItemSpacing.x - chord_w);
+        if (ImGui::Button(text, ImVec2(btn_w, 0.0f)) && !listening) {
+          StartFreeCamPadListen(row, pad_ok ? &reading.state : nullptr);
+        }
+        if (is_toggle) {
+          ImGui::SameLine();
+          if (ImGui::Button("L3+R3")) {
+            listen_ = Listen::kNone;
+            freecam::AssignPadBind(&pad_binds, act, freecam::PadToken::kL3R3Chord);
+            SaveFreeCamPadBinds(pad_binds);
+          }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(kHotkeysClear)) {
+          listen_ = Listen::kNone;
+          freecam::AssignPadBind(&pad_binds, act, freecam::PadToken::kNone);
+          SaveFreeCamPadBinds(pad_binds);
+        }
+        ImGui::PopID();
+      }
+      ImGui::EndTable();
+    }
+    if (ImGui::Button("Reset Free Camera controller")) {
+      listen_ = Listen::kNone;
+      SaveFreeCamPadBinds(freecam::DefaultPadBinds());
+    }
+  }
+
+  if (ImGui::CollapsingHeader("Free Camera keyboard bindings")) {
+    const std::string fc_key = HotkeyKey(hotkeys::kFreeCam);
+    const std::string photo_key = HotkeyKey(hotkeys::kPhoto);
+    const std::string note = fmt::format(
+        "Toggle Free Camera ({}) and Take Photo ({}) are in Hotkeys below. Right-mouse drag looks.",
+        fc_key.empty() ? "unbound" : fc_key, photo_key.empty() ? "unbound" : photo_key);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("%s", note.c_str());
+    ImGui::PopStyleColor();
+    freecam::KeyBindTable key_binds = freecam::runtime::GetKeyBinds();
+    if (ImGui::BeginTable("freecam_key", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+      ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, col0_w);
+      ImGui::TableSetupColumn("Key");
+      for (size_t row = 0; row < size_t(freecam::KeyAction::kCount); ++row) {
+        const auto act = static_cast<freecam::KeyAction>(row);
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(freecam::KeyActionLabel(act));
+        ImGui::TableNextColumn();
+        ImGui::PushID(static_cast<int>(500 + row));
+        const bool listening = listen_ == Listen::kFreeCamKey && listen_row_ == row;
+        const std::string& cur = key_binds.bind[row];
+        const std::string text = listening ? kHotkeyListenText : (cur.empty() ? "(none)" : cur);
+        const float btn_w = std::max(1.0f, ImGui::GetContentRegionAvail().x - clear_w - style.ItemSpacing.x);
+        ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+        const bool clicked = ImGui::Button(text.c_str(), ImVec2(btn_w, 0.0f));
+        ImGui::PopItemFlag();
+        if (clicked && !listening) {
+          listen_ = Listen::kFreeCamKey;
+          listen_row_ = row;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(kHotkeysClear)) {
+          listen_ = Listen::kNone;
+          freecam::AssignKeyBind(&key_binds, act, "");
+          SaveFreeCamKeyBinds(key_binds);
+        }
+        ImGui::PopID();
+      }
+      ImGui::EndTable();
+    }
+    if (ImGui::Button("Reset Free Camera keyboard")) {
+      listen_ = Listen::kNone;
+      SaveFreeCamKeyBinds(freecam::DefaultKeyBinds());
+    }
   }
 }
 
@@ -2240,6 +2374,46 @@ void MenuDialog::AssignPad(size_t target, size_t source) {
   SetAndSave(kPadRemapCvars[slot_], rex::hid::FormatPadRemap(remap), true);
 }
 
+void MenuDialog::StartFreeCamPadListen(size_t row, const rex::hid::PadState* pad) {
+  listen_ = Listen::kFreeCamPad;
+  listen_row_ = row;
+  pad_held_ = pad ? PressedControls(*pad) : 0;
+}
+
+void MenuDialog::PollFreeCamPadListen(const rex::hid::PadState& pad) {
+  const uint32_t pressed = PressedControls(pad);
+  const uint32_t fresh = pressed & ~pad_held_;
+  pad_held_ &= pressed;
+  if (!fresh) return;
+  const uint32_t l3_bit = 1u << static_cast<size_t>(PadControl::kLS);
+  const uint32_t r3_bit = 1u << static_cast<size_t>(PadControl::kRS);
+  freecam::PadToken tok = freecam::PadToken::kNone;
+  if ((pressed & (l3_bit | r3_bit)) == (l3_bit | r3_bit) && (fresh & (l3_bit | r3_bit))) {
+    tok = freecam::PadToken::kL3R3Chord;
+  } else {
+    size_t source = 0;
+    while (source < rex::hid::kPadControlCount && !(fresh & (1u << source))) ++source;
+    if (source >= rex::hid::kPadControlCount) return;
+    tok = static_cast<freecam::PadToken>(source + 1);  // PadControl 0..15 maps 1:1 to PadToken kA..kDpadRight
+  }
+  listen_ = Listen::kNone;
+  freecam::PadBindTable binds = freecam::runtime::GetPadBinds();
+  freecam::AssignPadBind(&binds, static_cast<freecam::PadAction>(listen_row_), tok);
+  SaveFreeCamPadBinds(binds);
+}
+
+void MenuDialog::SaveFreeCamPadBinds(const freecam::PadBindTable& binds) {
+  if (SetPresentationSetting("doa4_freecam_pad_binds", freecam::SerializePadBinds(binds), true)) {
+    freecam::runtime::ReloadSettingsFromCvars();
+  }
+}
+
+void MenuDialog::SaveFreeCamKeyBinds(const freecam::KeyBindTable& binds) {
+  if (SetPresentationSetting("doa4_freecam_key_binds", freecam::SerializeKeyBinds(binds), true)) {
+    freecam::runtime::ReloadSettingsFromCvars();
+  }
+}
+
 void MenuDialog::ApplyOutcome(const hotkeys::Outcome& outcome) {
   if (!outcome.refusal.empty()) {
     status_ = outcome.refusal;  // K1, in red; nothing changed
@@ -2279,6 +2453,26 @@ void MenuDialog::OnInputEvent(rex::InputEvent& e) {
       e.handled = true;
       return;
     }
+    if (listen_ == Listen::kFreeCamKey) {
+      std::string name = rex::VirtualKeyToString(e.key);
+      e.handled = true;
+      if (name.empty()) return;
+      listen_ = Listen::kNone;
+      for (size_t i = 0; i < hotkeys::kHotkeys.size(); ++i) {
+        const std::string hk_key = HotkeyKey(i);
+        if (!hk_key.empty() && SameKeyName(hk_key, name)) {
+          status_ = fmt::format("{} is bound to {} in Hotkeys; clear or rebind it there first.",
+                                name, hotkeys::kHotkeys[i].label);
+          return;
+        }
+      }
+      status_.clear();
+      freecam::KeyBindTable binds = freecam::runtime::GetKeyBinds();
+      if (freecam::AssignKeyBind(&binds, static_cast<freecam::KeyAction>(listen_row_), name)) {
+        SaveFreeCamKeyBinds(binds);
+      }
+      return;
+    }
     if (listen_ != Listen::kKey && listen_ != Listen::kHotkey) return;
     std::string name = rex::VirtualKeyToString(e.key);
     e.handled = true;
@@ -2289,7 +2483,8 @@ void MenuDialog::OnInputEvent(rex::InputEvent& e) {
     return;
   }
   if (e.type == rex::InputEvent::Type::kButtonDown) {
-    if (listen_ == Listen::kPad || listen_ == Listen::kHotkey) {
+    if (listen_ == Listen::kPad || listen_ == Listen::kHotkey ||
+        listen_ == Listen::kFreeCamPad || listen_ == Listen::kFreeCamKey) {
       // A click elsewhere cancels; the click itself goes on to ImGui. A Hotkeys row never takes a mouse button (goal 6).
       listen_ = Listen::kNone;
       return;

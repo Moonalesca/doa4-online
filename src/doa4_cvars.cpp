@@ -27,6 +27,14 @@ REXCVAR_DEFINE_BOOL(doa4_show_fps, false, "DOA4", "Show frames per second over t
 REXCVAR_DEFINE_BOOL(doa4_show_hitboxes, false, "DOA4",
                     "Show live hitboxes (red) and hurtboxes (yellow) during matches (local overlay only)");
 
+// Controls tab: Free Camera mode enable toggle and remappable controller/keyboard binds. Host-only: never carried.
+REXCVAR_DEFINE_BOOL(doa4_freecam_enabled, false, "DOA4",
+                    "Enable Free Camera mode keybinds (offline only; disabled during online play)");
+REXCVAR_DEFINE_STRING(doa4_freecam_pad_binds, "", "DOA4",
+                      "Free Camera controller binding overrides (action=button,...; empty = defaults)");
+REXCVAR_DEFINE_STRING(doa4_freecam_key_binds, "", "DOA4",
+                      "Free Camera keyboard binding overrides (action=key,...; empty = defaults)");
+
 // Issue #4 (CPU heat): the loader and GPU fence waits sleep instead of spinning a core each (doa4_idle_waits.cpp). Read once
 // at start-up; not in the menu (a fallback and the A/B switch). Host-only: not carried to the other player (it changes no
 // guest state, only the host time between the guest's own checks).
