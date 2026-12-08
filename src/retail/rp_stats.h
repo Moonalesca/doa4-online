@@ -424,6 +424,19 @@ inline constexpr std::array<TitleColumn, 555> kTitleColumns = {{
 }};
 // END GENERATED TITLE TABLE
 
+// Custom leaderboard views added by the port (kept separate from the 555-entry retail SPA table above):
+// Time Attack (Tag — All Stages): 0x30 Easy, 0x31 Normal, 0x32 Hard, 0x33 Very Hard (same 5 columns as 0x20/0x02/0x21/0x22).
+inline constexpr std::array<TitleColumn, 20> kCustomTitleColumns = {{
+    {0x00000030, 1, 0x10000005, false}, {0x00000030, 2, 0x00000005, false}, {0x00000030, 3, 0x00000006, false},
+    {0x00000030, 4, 0x00000007, false}, {0x00000030, 65534, 0x20000006, false},
+    {0x00000031, 1, 0x10000005, false}, {0x00000031, 2, 0x00000005, false}, {0x00000031, 3, 0x00000006, false},
+    {0x00000031, 4, 0x00000007, false}, {0x00000031, 65534, 0x20000006, false},
+    {0x00000032, 1, 0x10000005, false}, {0x00000032, 2, 0x00000005, false}, {0x00000032, 3, 0x00000006, false},
+    {0x00000032, 4, 0x00000007, false}, {0x00000032, 65534, 0x20000006, false},
+    {0x00000033, 1, 0x10000005, false}, {0x00000033, 2, 0x00000005, false}, {0x00000033, 3, 0x00000006, false},
+    {0x00000033, 4, 0x00000007, false}, {0x00000033, 65534, 0x20000006, false},
+}};
+
 bool InTitleTable(uint32_t view);
 // The view's entry for a column id, or for a property, or null.
 const TitleColumn* FindTitleColumn(uint32_t view, uint16_t column);

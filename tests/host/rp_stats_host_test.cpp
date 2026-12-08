@@ -805,6 +805,25 @@ int main() {
       CHECK(!InTitleTable(v) && !FindTitleColumn(v, 1) && !FindTitleColumn(v, 65534) &&
             !FindTitleProperty(v, 0x00000005) && !FindTitleProperty(v, 0x20000009));
     }
+    // Custom Time Attack (Tag — All Stages) views 0x30-0x33 mirror retail Time Attack (Tag) 0x20/0x02/0x21/0x22
+    for (const uint32_t v : {0x30u, 0x31u, 0x32u, 0x33u}) {
+      CHECK(InTitleTable(v));
+      const TitleColumn* col1 = FindTitleColumn(v, 1);
+      const TitleColumn* col2 = FindTitleColumn(v, 2);
+      const TitleColumn* col3 = FindTitleColumn(v, 3);
+      const TitleColumn* col4 = FindTitleColumn(v, 4);
+      const TitleColumn* rate = FindTitleColumn(v, 65534);
+      CHECK(col1 && col1->property == 0x10000005u && !col1->sum);
+      CHECK(col2 && col2->property == 0x00000005u && !col2->sum);
+      CHECK(col3 && col3->property == 0x00000006u && !col3->sum);
+      CHECK(col4 && col4->property == 0x00000007u && !col4->sum);
+      CHECK(rate && rate->property == 0x20000006u && !rate->sum);
+      const TitleColumn* pr = FindTitleProperty(v, 0x20000006u);
+      CHECK(pr && pr->column == 65534 && !pr->sum);
+      const std::optional<StoredRow> row =
+          RowFromRecord(v, {{"p10000005", "0000afc8"}, {"p20000006", "000fffffffff5038"}}, {1, 2, 3, 4});
+      CHECK(row && row->rating == 0x000FFFFFFFFF5038ll && row->columns.size() == 4);
+    }
     // property 0x20000015: summed as 0x0D's rating, last in 0x0E and 0x0F (column 2) and as 0x1A's rating
     const TitleColumn* d15 = FindTitleProperty(0x0D, 0x20000015);
     const TitleColumn* e15 = FindTitleProperty(0x0E, 0x20000015);

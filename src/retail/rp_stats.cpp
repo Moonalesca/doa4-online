@@ -252,11 +252,16 @@ const std::string* Find(const meet::Record& record, const std::string& key) {
 }  // namespace
 
 bool InTitleTable(uint32_t view) {
-  return std::any_of(kTitleColumns.begin(), kTitleColumns.end(), [&](const TitleColumn& c) { return c.view == view; });
+  const auto match = [&](const TitleColumn& c) { return c.view == view; };
+  return std::any_of(kTitleColumns.begin(), kTitleColumns.end(), match) ||
+         std::any_of(kCustomTitleColumns.begin(), kCustomTitleColumns.end(), match);
 }
 
 const TitleColumn* FindTitleColumn(uint32_t view, uint16_t column) {
   for (const TitleColumn& c : kTitleColumns) {
+    if (c.view == view && c.column == column) return &c;
+  }
+  for (const TitleColumn& c : kCustomTitleColumns) {
     if (c.view == view && c.column == column) return &c;
   }
   return nullptr;
@@ -279,6 +284,9 @@ const TitleColumn* FindTitleProperty(uint32_t view, uint32_t property) {
   for (const TitleColumn& c : kTitleColumns) {
     if (c.view == view && c.property == property) return &c;
   }
+  for (const TitleColumn& c : kCustomTitleColumns) {
+    if (c.view == view && c.property == property) return &c;
+  }
   return nullptr;
 }
 
@@ -294,9 +302,11 @@ std::optional<int64_t> HeldValue(const meet::Record& record, uint32_t property) 
 std::optional<StoredRow> RowFromRecord(uint32_t view, const meet::Record& record,
                                        const std::vector<uint16_t>& columns, bool answered) {
   std::optional<StoredRow> row;
-  if (std::any_of(kTitleColumns.begin(), kTitleColumns.end(), [&](const TitleColumn& c) {
-        return c.view == view && HeldValue(record, c.property).has_value();
-      })) {
+  const auto held_prop = [&](const TitleColumn& c) {
+    return c.view == view && HeldValue(record, c.property).has_value();
+  };
+  if (std::any_of(kTitleColumns.begin(), kTitleColumns.end(), held_prop) ||
+      std::any_of(kCustomTitleColumns.begin(), kCustomTitleColumns.end(), held_prop)) {
     const TitleColumn* rating = FindTitleColumn(view, kRatingColumn);
     const std::optional<int64_t> v = rating ? HeldValue(record, rating->property) : std::nullopt;
     row = StoredRow{1, v.value_or(0)};
