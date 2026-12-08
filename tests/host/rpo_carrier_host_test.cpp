@@ -946,13 +946,13 @@ void Probes() {
   CHECK(p2.has_value());
   r.Set(c0 + 310);
   CHECK(p2 && answer(*p2, 1));
-  CHECK(r.car.PingMs(2) == std::nullopt);  // two answers
+  CHECK(r.car.PingMs(2) == std::nullopt && r.car.DelayRttMs(2) == std::nullopt);  // two answers
   r.Set(c0 + 500);
   auto p3 = probe(c0 + 500);
   CHECK(p3.has_value());
   r.Set(c0 + 550);
   CHECK(p3 && answer(*p3, 2));
-  CHECK(r.car.PingMs(2) == std::optional<uint32_t>(50));  // 40, 60, 50
+  CHECK(r.car.PingMs(2) == std::optional<uint32_t>(50) && r.car.DelayRttMs(2) == std::optional<uint32_t>(50));  // 40, 60, 50
   // a member's probe is answered with chan 2, its payload echoed
   const Bytes theirs = {1, 2, 3, 4, 5, 6, 7, 8};
   r.To(RelayB(tok, 2, kMe, 1, theirs));
@@ -997,9 +997,22 @@ void Probes() {
     if (m) q.To(RelayB(tok, 2, kMe, 2, m->payload));
     W([&] { return q.car.counters().probe_answers == i + 1; });
   }
-  CHECK(q.car.PingMs(2) == std::optional<uint32_t>(20));
+  CHECK(q.car.PingMs(2) == std::optional<uint32_t>(20) && q.car.DelayRttMs(2) == std::optional<uint32_t>(20));
+  // Jittery sequence: 7 x 100 ms + 3 x 240 ms (< kProbeEveryMs so answers do not emit extra probes);
+  // total 13 samples (3x20, 7x100, 3x240) -> median of newest 9 stays 100, p90 (index 11) catches 240
+  for (uint32_t i = 3; i < 13; ++i) {
+    const uint32_t rtt = (i >= 10) ? 240u : 100u;
+    const uint32_t t = 301000 + 500 * (i - 3);
+    q.Set(t);
+    auto p = q.fake.Take(wire::kKindRelay, [](const Bytes& b) { return Chan(b, 1); });
+    auto m = p ? wire::DecodeRelay(*p) : std::nullopt;
+    q.Set(t + rtt);
+    if (m) q.To(RelayB(tok, 2, kMe, 2, m->payload));
+    W([&] { return q.car.counters().probe_answers == i + 1; });
+  }
+  CHECK(q.car.PingMs(2) == std::optional<uint32_t>(100) && q.car.DelayRttMs(2) == std::optional<uint32_t>(240));
   q.car.SetRoom(Room(tok, {kMe, 3}));
-  CHECK(q.car.PingMs(2) == std::nullopt);
+  CHECK(q.car.PingMs(2) == std::nullopt && q.car.DelayRttMs(2) == std::nullopt);
   q.car.Stop();
 }
 
@@ -1634,7 +1647,7 @@ void FallBackForgetsProbes() {
   CHECK(r.car.counters().fall_backs == 0 && r.car.counters().switches == 1);
   r.Set(t0 + 2000);
   CHECK(W([&] { return r.car.counters().fall_backs == 1; }));
-  CHECK(r.car.PingMs(2, Path::kDirect) == std::nullopt);  // A1: the window forgotten at the fall-back
+  CHECK(r.car.PingMs(2, Path::kDirect) == std::nullopt && r.car.DelayRttMs(2) == std::nullopt);  // A1: forgotten at fall-back
   const CarrierCounters before = r.car.counters();
   for (const Bytes& p : old) peer.u.Send(r.car.port(), DirectB(tok, 2, kMe, 2, p));
   CHECK(old.size() == 3 &&

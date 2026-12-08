@@ -231,7 +231,8 @@ View Describe(const In& in) {
         continue;
       }
       v.room_ping_lines.push_back(p.name + ": ping " + PingText(float(*p.ms)) + ", auto input delay = " +
-                                  std::to_string(np::rules::RoomAutoDelay(int(*p.ms))) + " frames");
+                                  std::to_string(np::rules::RoomAutoDelay(int(p.delay_ms.value_or(*p.ms)))) +
+                                  " frames");
     }
   }
   return v;

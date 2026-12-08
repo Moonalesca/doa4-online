@@ -505,6 +505,16 @@ static void PlanLeadDelayRule() {
     dl::LeadPlan p = Plan(false, false, 3, 4, w, 5);
     CHECK(!p.frames.has_value() && p.source == Source::kNone && p.marked == 0);
   }
+  {  // Auto 9 and 10 (retail room Auto cap > 8): Auto wins when any fighter is Auto; Manual <= 8 wins when all lower
+    std::array<uint32_t, 1> w_auto = {9};
+    dl::LeadPlan p9 = Plan(true, true, std::nullopt, 9, w_auto, 9);
+    CHECK(p9.frames == std::optional<int>(9) && p9.source == Source::kAuto);
+    dl::LeadPlan p10 = Plan(true, true, std::nullopt, 10, w_auto, 10);
+    CHECK(p10.frames == std::optional<int>(10) && p10.source == Source::kAuto);
+    std::array<uint32_t, 1> w_man = {dl::FighterMark(8, 10)};
+    dl::LeadPlan pf = Plan(true, false, 7, 10, w_man, 9);
+    CHECK(pf.frames == std::optional<int>(8) && pf.source == Source::kFighters);
+  }
 }
 
 static void NeverZero() {
@@ -516,7 +526,7 @@ static void NeverZero() {
     CHECK((n.has_value() && *n >= 1 && *n <= 8) || (f.has_value() && f->frames >= 1 && f->frames <= 8));
   }
   for (const std::optional<int>& f : g_plan_frames) {
-    if (f) CHECK(*f >= 1 && *f <= 8);
+    if (f) CHECK(dl::DelayInRange(static_cast<uint32_t>(*f)));
   }
 }
 

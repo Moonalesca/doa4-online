@@ -470,6 +470,7 @@ struct RoomPing {
   uint32_t number = 0;
   std::string name;  // sanitised (MEMBERS)
   std::optional<uint32_t> ms;
+  std::optional<uint32_t> delay_ms;  // jitter-aware p90 RTT on the path in use (same as ms when seamed)
   bool operator==(const RoomPing&) const = default;
 };
 std::vector<RoomPing> RoomPings();

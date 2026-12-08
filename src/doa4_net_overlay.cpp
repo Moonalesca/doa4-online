@@ -112,12 +112,14 @@ void NetOverlay::OnDraw(ImGuiIO& io) {
         io.DisplaySize.x, io.DisplaySize.y, ImGui::GetFontSize(), CachedPresentLetterbox());
     ImGui::SetNextWindowPos(ImVec2(layout.center_x, layout.center_y), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowBgAlpha(0.6f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
     if (ImGui::Begin("##doa4_match_box", nullptr, flags)) {
       ImGui::SetWindowFontScale(layout.font_scale);
       ImGui::TextUnformatted(content.match_box.c_str());
       ImGui::SetWindowFontScale(1.0f);
     }
     ImGui::End();
+    ImGui::PopStyleVar();
   }
   if (!content.fps.empty()) {
     ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 16.0f, 16.0f), ImGuiCond_Always, ImVec2(1.0f, 0.0f));

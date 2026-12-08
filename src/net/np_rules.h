@@ -181,11 +181,12 @@ std::string HostWaitingHint(uint16_t port, RouterOutcome o);
 // floor((rtt*2997 + 199999) / 100000) (9 at 266, 10 from 267, so retail's own 10 at 266 is a jump); then clamped 1..8,
 // which makes everything from 234 ms up 8. Here: < 0 (no measurement) -> 10; 0..33 -> 2; else the formula; clamped.
 int DelayFromRtt(int rtt_ms);
-// The Auto pick of a DOA ONLINE room match (release design item 7, the delay rule's A): min(8, DelayFromRtt(rtt_ms) +
-// offset). 8 is GekkoNet's cap (DV4: above 233 ms the game's own rule would have gone to 9 or 10). kRoomAutoOffset is
-// the frames added so a match at Auto keeps full speed (match-wait Task 9 Step 4, np_runs/ro/mw/TIMING.md "Decisions
-// (Step 4)": with match wait on, Auto itself is full speed, so 0, not +1).
+// The Auto pick of a DOA ONLINE room match (release design item 7, the delay rule's A): extends the send-before-wait
+// step table up to kRoomAutoDelayMax (10, the retail game's own maximum delay: rpo_match.h kStartDelayMax), while
+// Direct Netplay (DelayFromRtt) and the shared Manual slider (kManualDelayMax) remain capped at 8 for GekkoNet.
+// kRoomAutoOffset is the frames added so a match at Auto keeps full speed (match-wait Task 9 Step 4: 0).
 inline constexpr int kRoomAutoOffset = 0;
+inline constexpr int kRoomAutoDelayMax = 10;
 int RoomAutoDelay(int rtt_ms, int offset = kRoomAutoOffset);
 // The Manual input delay range of both online modes (DOA4 Online and DOA ONLINE rooms): 1-8.
 inline constexpr int kManualDelayMin = 1;

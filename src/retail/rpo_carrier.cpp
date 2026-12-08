@@ -1116,6 +1116,14 @@ std::optional<uint32_t> Carrier::PingMs(uint32_t number, Path path) const {
   return (path == Path::kDirect ? m.direct_rtt : m.relay_rtt).Median(PingTable::kMinAnswers);
 }
 
+std::optional<uint32_t> Carrier::DelayRttMs(uint32_t number) const {
+  std::lock_guard<std::mutex> l(impl_->mu);
+  auto it = impl_->members.find(number);
+  if (it == impl_->members.end()) return std::nullopt;
+  const Impl::Member& m = it->second;
+  return (m.path.Current() == Path::kDirect ? m.direct_rtt : m.relay_rtt).P90(PingTable::kMinAnswers);
+}
+
 std::optional<uint32_t> Carrier::ServerRttMs() const {
   std::lock_guard<std::mutex> l(impl_->mu);
   return impl_->server_rtt.Median(1);

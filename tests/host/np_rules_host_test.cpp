@@ -1310,8 +1310,9 @@ static void TestDelayPacer() {
     CHECK(ok);
   }
 
-  Group("RoomAutoDelay: min(8, DelayFromRtt + offset), the Auto pick of a DOA ONLINE room match (delay rule A)");
+  Group("RoomAutoDelay: 1..10 for DOA ONLINE room matches (delay rule A), <0 -> 8");
   CHECK(rules::kRoomAutoOffset == 0);
+  CHECK(rules::kRoomAutoDelayMax == 10);
   CHECK(rules::RoomAutoDelay(0) == 1);
   CHECK(rules::RoomAutoDelay(25) == 1);
   CHECK(rules::RoomAutoDelay(33) == 2);
@@ -1321,16 +1322,38 @@ static void TestDelayPacer() {
   CHECK(rules::RoomAutoDelay(116) == 4);
   CHECK(rules::RoomAutoDelay(140) == 4);
   CHECK(rules::RoomAutoDelay(200) == 6);
+  CHECK(rules::RoomAutoDelay(245) == 7);
   CHECK(rules::RoomAutoDelay(246) == 8);
-  CHECK(rules::RoomAutoDelay(400) == 8);
+  CHECK(rules::RoomAutoDelay(280) == 8);
+  CHECK(rules::RoomAutoDelay(281) == 9);
+  CHECK(rules::RoomAutoDelay(315) == 9);
+  CHECK(rules::RoomAutoDelay(316) == 10);
+  CHECK(rules::RoomAutoDelay(347) == 10);
+  CHECK(rules::RoomAutoDelay(400) == 10);
+  CHECK(rules::RoomAutoDelay(1000) == 10);
   CHECK(rules::RoomAutoDelay(-1) == 8);
+  CHECK(rules::RoomAutoDelay(-100) == 8);
   CHECK(rules::RoomAutoDelay(100, 0) == 3);
-  // offset 1: one more, never above 8 (GekkoNet's cap, DV4)
+  // offset: clamped to 1..kRoomAutoDelayMax (10)
   CHECK(rules::RoomAutoDelay(33, 1) == 3);
   CHECK(rules::RoomAutoDelay(100, 1) == 4);
   CHECK(rules::RoomAutoDelay(200, 1) == 7);
-  CHECK(rules::RoomAutoDelay(246, 1) == 8);  // DelayFromRtt 8 + 1 = 9: the cap
-  CHECK(rules::RoomAutoDelay(400, 1) == 8);
+  CHECK(rules::RoomAutoDelay(246, 1) == 9);
+  CHECK(rules::RoomAutoDelay(281, 1) == 10);
+  CHECK(rules::RoomAutoDelay(316, 1) == 10);
+  CHECK(rules::RoomAutoDelay(300, 2) == 10);
+  CHECK(rules::RoomAutoDelay(400, 1) == 10);
+  CHECK(rules::RoomAutoDelay(10, -5) == 1);
+  {
+    bool ok = true;
+    int prev = 0;
+    for (int rtt = 0; rtt <= 3000; ++rtt) {
+      const int got = rules::RoomAutoDelay(rtt);
+      ok = ok && got >= prev && got >= 1 && got <= rules::kRoomAutoDelayMax;
+      prev = got;
+    }
+    CHECK(ok);
+  }
 
   Group("PacerExtraUs: GekkoNet's frames_ahead as given (already halved), spread over 60 frames, at most 1000 us");
   CHECK(rules::PacerExtraUs(0.99f) == 0);   CHECK(rules::PacerExtraUs(1.0f) == 278);   // 277.78

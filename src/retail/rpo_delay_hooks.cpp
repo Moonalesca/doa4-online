@@ -133,7 +133,7 @@ std::optional<int> AutoPick(uint8_t* base, uint32_t participants) {
     const auto it = std::find_if(pings->begin(), pings->end(),
                                  [number](const doa4::rpo::live::RoomPing& p) { return p.number == number; });
     if (it == pings->end()) return std::nullopt;
-    return it->ms;
+    return it->delay_ms ? it->delay_ms : it->ms;
   };
   const std::optional<uint32_t> largest =
       delay::LargestPing(participants, std::span<const uint64_t>(ids), doa4::rpo::NumberOfXuid, ping_of);
