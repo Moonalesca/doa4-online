@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <span>
 
 #include <rex/kernel/heap.h>
 #include <rex/logging/log_category.h>
@@ -30,10 +31,12 @@ REX_EXTERN(__imp__sub_8252E690);
 REX_EXTERN(__imp__sub_8252F9B0);
 REX_EXTERN(__imp__sub_82536E38);
 
-// Time Attack Tag stage pool & local save PB write
+// Time Attack Tag stage pool, multi-tier stage audio protection, & local save PB write
 REX_EXTERN(__imp__sub_823F5D50);
 REX_EXTERN(__imp__sub_823E4F68);
 REX_EXTERN(__imp__sub_823DAE10);
+REX_EXTERN(__imp__sub_823F51F0);
+REX_EXTERN(__imp__sub_82401210);
 
 // World Ranking & shared ranking header/pill drawing
 REX_EXTERN(__imp__sub_824A88D8);
@@ -58,6 +61,11 @@ constexpr uint32_t kPadEdgeWordAddr = 0x830366E8u;        // stride 0x2C: confir
 constexpr uint32_t kActiveModeAddr = 0x83035CC0u;         // 4 = Time Attack
 constexpr uint32_t kTagFlagAddr = 0x8303683Au;            // 0 = Single, 1 = Tag
 constexpr uint32_t kRetailTagStagePoolAddr = 0x82C650DCu; // {0x14, 0x24, 0x25, 0xFF}
+constexpr uint32_t kStageTierTableAddr = 0x82C59D9Cu;     // 0x33-byte upper->lower stage tier map
+constexpr uint32_t kActiveStageSlotsAddr = 0x83035CC4u;   // active stage IDs per tier slot [0..1]
+constexpr uint32_t kActiveStageIdxAddr = 0x82FCC967u;     // active tier slot index (0 or 1)
+constexpr uint32_t kSoundSlot6KindAddr = 0x830ADD70u;     // Sound Slot 6 kind (3 = stage bank)
+constexpr uint32_t kSoundSlot6IdAddr = 0x830ADD74u;       // Sound Slot 6 loaded stage ID (u16 BE)
 
 constexpr uint32_t kOnlineMgrPtrAddr = 0x82E6EC10u;       // +0x111C = active pad index
 constexpr uint32_t kOnlineMgrPadOffset = 0x111Cu;
@@ -268,34 +276,36 @@ void DrawStageModePrompt(PPCContext& ctx, uint8_t* base) {
   StoreFloat(base, kUiScaleXAddr, 1.0f);
   StoreFloat(base, kUiScaleYAddr, 1.0f);
 
-  // Native DOA4 modal backdrop (matching sub_823B2EF0's 0x80333333 translucent dark slate plate).
-  DrawBox(ctx, base, 640, 360, 780, 286, 0xB828282Eu, 0);
-  // Subtle top/bottom accent hairlines.
-  DrawBox(ctx, base, 640, 218, 780, 2, 0xA098B0CCu, 0);
-  DrawBox(ctx, base, 640, 502, 780, 2, 0xA098B0CCu, 0);
-  // Active row highlight plate.
-  const int16_t active_y = (g_prompt.cursor == 0u) ? int16_t(332) : int16_t(400);
-  DrawBox(ctx, base, 640, active_y, 700, 58, 0x705882B8u, 0);
+  constexpr auto& l = ta::kStageModePromptLayout;
+  const float cx = float(l.outer_cx);
+
+  // Native DOA4 9-slice modal backdrop (sub_823DF010 has a 12 px border inset on all 4 sides).
+  DrawBox(ctx, base, l.outer_cx, l.outer_cy, l.outer_w, l.outer_h, 0xB828282Eu, 0);
+  // Active row highlight plate (sized with generous vertical clearance inside its 12 px top/bottom borders).
+  const int16_t active_y = (g_prompt.cursor == 0u) ? l.row0_cy : l.row1_cy;
+  DrawBox(ctx, base, l.outer_cx, active_y, l.row_box_w, l.row_box_h, 0x705882B8u, 0);
+  // Smaller '>' cursor positioned cleanly inside the active row's highlight box border.
+  DrawText16(ctx, base, u">", l.cursor_x, float(active_y), 0xFFFFFFFFu, l.cursor_scale, 40.0f);
 
   // Title header.
-  DrawText16(ctx, base, u"TIME ATTACK (TAG) - STAGE MODE", 640.0f, 256.0f, 0xFFD8E4F0u, 0.90f, 700.0f);
+  DrawText16(ctx, base, u"TIME ATTACK (TAG) - STAGE MODE", cx, l.title_y, 0xFFD8E4F0u, l.title_scale, l.title_max_w);
 
   // Row 0: Retail Stages.
   const bool retail_sel = (g_prompt.cursor == 0u);
-  DrawText16(ctx, base, retail_sel ? u">  RETAIL STAGES" : u"RETAIL STAGES", 640.0f, 320.0f,
-             retail_sel ? 0xFFFFFFFFu : 0x98B0B8C2u, 0.95f, 660.0f);
-  DrawText16(ctx, base, u"3 Retail Tag Stages  -  Retail Leaderboard", 640.0f, 346.0f,
-             retail_sel ? 0xFFE0ECF8u : 0x7898A2ACu, 0.65f, 660.0f);
+  DrawText16(ctx, base, u"RETAIL STAGES", cx, float(l.row0_cy) + l.row_title_dy,
+             retail_sel ? 0xFFFFFFFFu : 0x98B0B8C2u, l.row_title_scale, l.row_text_max_w);
+  DrawText16(ctx, base, u"3 Retail Tag Stages  -  Retail Leaderboard", cx, float(l.row0_cy) + l.row_sub_dy,
+             retail_sel ? 0xFFE0ECF8u : 0x7898A2ACu, l.row_sub_scale, l.row_text_max_w);
 
   // Row 1: All Stages.
   const bool all_sel = (g_prompt.cursor == 1u);
-  DrawText16(ctx, base, all_sel ? u">  ALL STAGES" : u"ALL STAGES", 640.0f, 388.0f,
-             all_sel ? 0xFFFFFFFFu : 0x98B0B8C2u, 0.95f, 660.0f);
-  DrawText16(ctx, base, u"All 16 Playable Stages  -  All Stages Leaderboard", 640.0f, 414.0f,
-             all_sel ? 0xFFE0ECF8u : 0x7898A2ACu, 0.65f, 660.0f);
+  DrawText16(ctx, base, u"ALL STAGES", cx, float(l.row1_cy) + l.row_title_dy,
+             all_sel ? 0xFFFFFFFFu : 0x98B0B8C2u, l.row_title_scale, l.row_text_max_w);
+  DrawText16(ctx, base, u"All 16 Playable Stages  -  All Stages Leaderboard", cx, float(l.row1_cy) + l.row_sub_dy,
+             all_sel ? 0xFFE0ECF8u : 0x7898A2ACu, l.row_sub_scale, l.row_text_max_w);
 
   // Native Xbox button glyph footer.
-  DrawText16(ctx, base, u"@A  Confirm      @B  Cancel", 640.0f, 472.0f, 0xFFE8EEF5u, 0.78f, 680.0f);
+  DrawText16(ctx, base, u"@A  Confirm      @B  Cancel", cx, l.footer_y, 0xFFE8EEF5u, l.footer_scale, l.footer_max_w);
 
   StoreFloat(base, kUiScaleXAddr, prev_sx);
   StoreFloat(base, kUiScaleYAddr, prev_sy);
@@ -459,6 +469,47 @@ REX_HOOK_RAW(sub_823DAE10) {
     }
   }
   __imp__sub_823DAE10(ctx, base);
+}
+
+// Preload lower-tier stage assets on multi-tier stages in Time Attack (Tag) All Stages
+// instead of jumping straight to next-round preload (which retail only skipped in Single Battle).
+REX_HOOK_RAW(sub_823F51F0) {
+  if (!doa4::np::Active() && ta::AllStagesRunActive() && base[kActiveModeAddr] == 4u && base[kTagFlagAddr] != 0u) {
+    const uint8_t tier_idx = base[kActiveStageIdxAddr];
+    if (tier_idx < 2u) {
+      const uint8_t active_stage = base[kActiveStageSlotsAddr + tier_idx];
+      const std::span<const int8_t> tier_table(reinterpret_cast<const int8_t*>(base + kStageTierTableAddr),
+                                               ta::kStageTierTableSize);
+      if (const auto lower = ta::LowerTierStage(tier_table, active_stage)) {
+        SavedContext guard(ctx);
+        ctx.r3.u64 = *lower;
+        ctx.r4.u64 = 0x1Eu;
+        sub_82401AB0(ctx, base);
+        return;
+      }
+    }
+  }
+  __imp__sub_823F51F0(ctx, base);
+}
+
+// Protect Sound Slot 6 from eviction when fighters fall to a lower tier (e.g. 0x0E->0x16, 0x0F->0x1D, 0x10->0x1E)
+// whose shared stage sound bank is loaded under the upper-tier stage ID.
+REX_HOOK_RAW(sub_82401210) {
+  if (!doa4::np::Active() && ta::AllStagesRunActive() && base[kActiveModeAddr] == 4u && base[kTagFlagAddr] != 0u &&
+      base[kSoundSlot6KindAddr] == 3u) {
+    const uint16_t slot6_id = rex::memory::load_and_swap<uint16_t>(base + kSoundSlot6IdAddr);
+    const uint8_t tier_idx = base[kActiveStageIdxAddr];
+    if (slot6_id <= 0xFFu && tier_idx < 2u) {
+      const uint8_t active_stage = base[kActiveStageSlotsAddr + tier_idx];
+      const std::span<const int8_t> tier_table(reinterpret_cast<const int8_t*>(base + kStageTierTableAddr),
+                                               ta::kStageTierTableSize);
+      if (ta::SameStageAudioGroup(tier_table, active_stage, static_cast<uint8_t>(slot6_id))) {
+        ctx.r3.u64 = 1u;
+        return;
+      }
+    }
+  }
+  __imp__sub_82401210(ctx, base);
 }
 
 // ---- 3. World Ranking (Y Toggle) & Post-Run Screen S Labels ----

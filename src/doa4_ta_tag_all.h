@@ -123,4 +123,46 @@ struct TogglePillLayout {
 };
 inline constexpr TogglePillLayout kWorldRankingTogglePill{};
 
+// 1280x720 layout for the Time Attack (Tag) Retail vs All Stages modal prompt.
+// Accounts for sub_823DF010's 12 px 9-slice border inset on both the outer modal box and active row highlight box,
+// and draws the '>' cursor at a smaller scale inside the highlight box so text never crowds the borders.
+struct PromptLayout {
+  int16_t outer_cx = 640;
+  int16_t outer_cy = 360;
+  int16_t outer_w = 840;
+  int16_t outer_h = 396;
+
+  float title_y = 212.0f;
+  float title_scale = 0.84f;
+  float title_max_w = 760.0f;
+
+  int16_t row_box_w = 756;
+  int16_t row_box_h = 92;
+  int16_t row0_cy = 298;
+  int16_t row1_cy = 404;
+
+  float row_title_dy = -12.0f;
+  float row_title_scale = 0.80f;
+  float row_sub_dy = 16.0f;
+  float row_sub_scale = 0.56f;
+  float row_text_max_w = 640.0f;
+
+  float cursor_x = 316.0f;
+  float cursor_scale = 0.66f;
+
+  float footer_y = 504.0f;
+  float footer_scale = 0.74f;
+  float footer_max_w = 720.0f;
+};
+inline constexpr PromptLayout kStageModePromptLayout{};
+
+// Size of DOA4's guest stage lower-tier lookup table at 0x82C59D9C (0x33 entries: >=0 lower tier, -2 is lower, -1 none).
+inline constexpr size_t kStageTierTableSize = 0x33u;
+
+// Returns the lower-tier stage ID for an upper-tier stage using the guest 0x82C59D9C table, or nullopt if none.
+std::optional<uint8_t> LowerTierStage(std::span<const int8_t> tier_table, uint8_t stage);
+
+// Returns true if active_stage and slot_stage share the same stage sound bank (identical, or upper/lower tier pair).
+bool SameStageAudioGroup(std::span<const int8_t> tier_table, uint8_t active_stage, uint8_t slot_stage);
+
 }  // namespace doa4::ta_tag_all

@@ -319,6 +319,97 @@ void TestWorldRankingTogglePillLayout() {
   CHECK(pill.w >= 200 && pill.h >= 38);
 }
 
+void TestStageModePromptLayout() {
+  // sub_823DF010 draws a 9-slice DOA4 frame with a 12 px border inset on all 4 sides.
+  // sub_823BB568 font 0 glyph base height is 32 px (16 * scale above/below center).
+  constexpr float kBorder = 12.0f;
+  constexpr float kGlyphBaseH = 32.0f;
+  constexpr float kGlyphBaseW = 19.0f;
+  const auto& l = ta::kStageModePromptLayout;
+
+  const float outer_top = float(l.outer_cy) - float(l.outer_h) * 0.5f;
+  const float outer_bottom = float(l.outer_cy) + float(l.outer_h) * 0.5f;
+  const float outer_inner_top = outer_top + kBorder;
+  const float outer_inner_bottom = outer_bottom - kBorder;
+
+  // Title and footer sit comfortably inside the outer box's 12 px borders.
+  const float title_top = l.title_y - 0.5f * kGlyphBaseH * l.title_scale;
+  const float title_bottom = l.title_y + 0.5f * kGlyphBaseH * l.title_scale;
+  CHECK(title_top >= outer_inner_top + 20.0f);
+
+  const float footer_top = l.footer_y - 0.5f * kGlyphBaseH * l.footer_scale;
+  const float footer_bottom = l.footer_y + 0.5f * kGlyphBaseH * l.footer_scale;
+  CHECK(footer_bottom <= outer_inner_bottom - 20.0f);
+
+  // Row highlight boxes sit cleanly between title and footer without overlapping each other.
+  const float row0_top = float(l.row0_cy) - float(l.row_box_h) * 0.5f;
+  const float row0_bottom = float(l.row0_cy) + float(l.row_box_h) * 0.5f;
+  const float row1_top = float(l.row1_cy) - float(l.row_box_h) * 0.5f;
+  const float row1_bottom = float(l.row1_cy) + float(l.row_box_h) * 0.5f;
+  CHECK(row0_top >= title_bottom + 16.0f);
+  CHECK(row1_top >= row0_bottom + 10.0f);
+  CHECK(footer_top >= row1_bottom + 20.0f);
+
+  // Both lines of row text fit cleanly inside each highlight box's 12 px top/bottom borders.
+  const float row_inner_half = float(l.row_box_h) * 0.5f - kBorder;
+  const float row_title_top_rel = float(l.row_title_dy) - 0.5f * kGlyphBaseH * l.row_title_scale;
+  const float row_title_bot_rel = float(l.row_title_dy) + 0.5f * kGlyphBaseH * l.row_title_scale;
+  const float row_sub_top_rel = float(l.row_sub_dy) - 0.5f * kGlyphBaseH * l.row_sub_scale;
+  const float row_sub_bot_rel = float(l.row_sub_dy) + 0.5f * kGlyphBaseH * l.row_sub_scale;
+  CHECK(row_title_top_rel >= -row_inner_half + 8.0f);
+  CHECK(row_sub_top_rel >= row_title_bot_rel + 4.0f);
+  CHECK(row_sub_bot_rel <= row_inner_half - 8.0f);
+
+  // '>' cursor is smaller than the row title and sits well inside the highlight box borders.
+  CHECK(l.cursor_scale > 0.4f && l.cursor_scale < l.row_title_scale);
+  const float cursor_half_h = 0.5f * kGlyphBaseH * l.cursor_scale;
+  const float cursor_half_w = 0.5f * kGlyphBaseW * l.cursor_scale;
+  const float row_inner_left = float(l.outer_cx) - float(l.row_box_w) * 0.5f + kBorder;
+  const float row_inner_right = float(l.outer_cx) + float(l.row_box_w) * 0.5f - kBorder;
+  CHECK(cursor_half_h <= row_inner_half - 16.0f);
+  CHECK(l.cursor_x - cursor_half_w >= row_inner_left + 16.0f);
+  CHECK(l.cursor_x + cursor_half_w <= row_inner_right - 16.0f);
+}
+
+void TestMultiTierStageAudioGroup() {
+  std::array<int8_t, ta::kStageTierTableSize> table{};
+  table.fill(-1);
+  // Retail multi-tier pairs in 0x82C59D9C: Seaside Market, Ninja Hideout, Temple on the Mountain.
+  table[0x0E] = 0x16;
+  table[0x16] = -2;
+  table[0x0F] = 0x1D;
+  table[0x1D] = -2;
+  table[0x10] = 0x1E;
+  table[0x1E] = -2;
+
+  CHECK(ta::LowerTierStage(table, 0x0E) == 0x16u);
+  CHECK(ta::LowerTierStage(table, 0x0F) == 0x1Du);
+  CHECK(ta::LowerTierStage(table, 0x10) == 0x1Eu);
+  CHECK(!ta::LowerTierStage(table, 0x16).has_value());
+  CHECK(!ta::LowerTierStage(table, 0x14).has_value());
+  CHECK(!ta::LowerTierStage(table, 0xFF).has_value());
+
+  // Identical stages always match.
+  CHECK(ta::SameStageAudioGroup(table, 0x14, 0x14));
+  CHECK(ta::SameStageAudioGroup(table, 0x0E, 0x0E));
+  CHECK(ta::SameStageAudioGroup(table, 0x16, 0x16));
+
+  // Upper/lower tier pairs match in both directions so falling to a lower tier never evicts Slot 6.
+  CHECK(ta::SameStageAudioGroup(table, 0x16, 0x0E));
+  CHECK(ta::SameStageAudioGroup(table, 0x0E, 0x16));
+  CHECK(ta::SameStageAudioGroup(table, 0x1D, 0x0F));
+  CHECK(ta::SameStageAudioGroup(table, 0x0F, 0x1D));
+  CHECK(ta::SameStageAudioGroup(table, 0x1E, 0x10));
+  CHECK(ta::SameStageAudioGroup(table, 0x10, 0x1E));
+
+  // Distinct stages and cross-pair combinations do not match.
+  CHECK(!ta::SameStageAudioGroup(table, 0x16, 0x0F));
+  CHECK(!ta::SameStageAudioGroup(table, 0x16, 0x1D));
+  CHECK(!ta::SameStageAudioGroup(table, 0x14, 0x24));
+  CHECK(!ta::SameStageAudioGroup(table, 0xFF, 0x0E));
+  CHECK(!ta::SameStageAudioGroup(table, 0x0E, 0xFF));
+}
+
 }  // namespace
 
 int main() {
@@ -329,6 +420,8 @@ int main() {
   TestRestoreGuestViewIds();
   TestLabels();
   TestWorldRankingTogglePillLayout();
+  TestStageModePromptLayout();
+  TestMultiTierStageAudioGroup();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;

@@ -258,4 +258,18 @@ const char16_t* WorldRankingToggleHint(bool all_stages) {
   return all_stages ? u"@Y  Retail Stages" : u"@Y  All Stages";
 }
 
+std::optional<uint8_t> LowerTierStage(std::span<const int8_t> tier_table, uint8_t stage) {
+  if (stage >= tier_table.size()) return std::nullopt;
+  const int8_t lower = tier_table[stage];
+  if (lower < 0) return std::nullopt;
+  return static_cast<uint8_t>(lower);
+}
+
+bool SameStageAudioGroup(std::span<const int8_t> tier_table, uint8_t active_stage, uint8_t slot_stage) {
+  if (active_stage == slot_stage) return true;
+  if (const auto lower = LowerTierStage(tier_table, active_stage); lower && *lower == slot_stage) return true;
+  if (const auto lower = LowerTierStage(tier_table, slot_stage); lower && *lower == active_stage) return true;
+  return false;
+}
+
 }  // namespace doa4::ta_tag_all
