@@ -2,6 +2,11 @@
 
 ## 0.4.24 (2026-12-08)
 
+### Holiday Event
+- **10,000 bonus Zack Cash:** Sign in to DOA ONLINE during the Holiday Event (active through January 8, 2027) to receive a **10,000 Zack Cash** holiday gift.
+- **Free Winter Wonderland lobby:** Claim the **Winter Wonderland** lobby for free at Zack's Shop (if you already own Winter Wonderland, Nikki lets you pick another lobby of your choice instead).
+- **2x Zack Cash rewards from online play:** Earn **2x (200%) Zack Cash** rewards from DOA ONLINE matches and room play.
+
 ### Added
 - **Free-roam camera mode (`F1` or `L3 + R3`, Esc -> Controls -> Free Camera):** Offline-only 3D fly camera with full noclip through walls, floors, and stage transitions (such as flying down to the lower Temple tier), native pause (`Start` / `P`), +1 frame step (`Y` / `.`), `0.25x` / `0.50x` / `1x` / `2x` speed tiers (`D-Pad Left/Right` or `-` / `=`), `4x` speed boost (`A` / `Shift`), full-quality photo capture (`X` / `F12`), clean-view 2D HUD toggle (`L3` / `U`), toggleable on-screen controls HUD (`B` / `H`), adjustable look sensitivity slider, and remappable controller/keyboard bindings in the Controls tab. Strictly disabled during online play.
 - **DOA ONLINE authoritative economy, timed promos & match attestation (proto 3):** Server-authoritative Zack Cash economy, two-peer match attestation with DOA4 rating calculation and room bonuses, timed server promos and cash multipliers (including Holiday 2026 / Nikki Winter Wonderland greeting and gift), equip sync, and shop rollback protection.
