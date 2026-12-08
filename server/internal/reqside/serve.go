@@ -1326,7 +1326,11 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 			s.log.Error("promo list", err)
 			return false
 		}
-		return s.reply(c, wire.TypePromos, s.promos.ActiveForPlayer(s.now(), claimed))
+		resp := s.promos.ActiveForPlayer(s.now(), claimed)
+		if s.st.CashBonusExcluded(n) {
+			resp.ZackCashPct = wire.MinZackCashPct
+		}
+		return s.reply(c, wire.TypePromos, resp)
 
 	case wire.TypePromoClaim:
 		m, err := wire.UnmarshalPromoClaim(f.Body)

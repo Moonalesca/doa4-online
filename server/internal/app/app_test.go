@@ -139,11 +139,12 @@ func TestSettingsReachComponents(t *testing.T) {
 		Promos: []promos.Promo{
 			{Id: "p1", StartsAt: "2026-12-01T00:00:00Z", EndsAt: "2026-12-02T00:00:00Z", ZackCash: 1000, PopupText: "hi"},
 		},
-		BoardExcludedPlayers:    []uint32{42},
-		BoardExcludedNames:      []string{"Tears"},
-		MigrationBlockedPlayers: []uint32{42},
-		AdminSocket:             filepath.Join(sockDir, "a.sock"),
-		MilestoneThresholdsSec:  []uint64{3600, 7200},
+		BoardExcludedPlayers:     []uint32{42},
+		BoardExcludedNames:       []string{"Tears"},
+		MigrationBlockedPlayers:  []uint32{42},
+		CashBonusExcludedPlayers: []uint32{42},
+		AdminSocket:              filepath.Join(sockDir, "a.sock"),
+		MilestoneThresholdsSec:   []uint64{3600, 7200},
 	}
 	if got := UdpLimits(st); got != (udpside.Limits{HelloRate: 11, HelloBurst: 12, RelayRate: 241, RelayBurst: 481,
 		ForgetAfter: 46 * time.Second, MaxHelloSources: 65537, RelayBytesPerPlayerDay: 4000000001}) {
@@ -200,6 +201,9 @@ func TestSettingsReachComponents(t *testing.T) {
 	}
 	if page, err := r.st.Board(16, 3, 0, 1, 0, 10); err != nil || page.Total != 0 {
 		t.Errorf("board exclusions did not reach store: page=%+v err=%v", page, err)
+	}
+	if !r.st.CashBonusExcluded(42) || r.st.CashBonusExcluded(43) {
+		t.Errorf("cash bonus exclusions did not reach store: 42=%v 43=%v", r.st.CashBonusExcluded(42), r.st.CashBonusExcluded(43))
 	}
 	if _, err := os.Stat(st.AdminSocket); err != nil {
 		t.Errorf("admin socket not created at %s: %v", st.AdminSocket, err)
@@ -521,6 +525,8 @@ func TestLoadSettingsPromosAndValidation(t *testing.T) {
 		{"board excluded empty name", `{"board_excluded_names": ["   "]}`},
 		{"migration blocked player 0", `{"migration_blocked_players": [0]}`},
 		{"migration blocked player out of range", `{"migration_blocked_players": [16777215]}`},
+		{"cash bonus excluded player 0", `{"cash_bonus_excluded_players": [0]}`},
+		{"cash bonus excluded player out of range", `{"cash_bonus_excluded_players": [16777215]}`},
 	} {
 		if _, err := LoadSettings(writeSettings(t, tc.body)); err == nil {
 			t.Errorf("%s: LoadSettings succeeded, want error", tc.name)
@@ -558,6 +564,9 @@ func TestLoadSettingsPromosAndValidation(t *testing.T) {
 	}
 	if !reflect.DeepEqual(deploy.MigrationBlockedPlayers, []uint32{431}) {
 		t.Errorf("deploy/d4ro.json migration_blocked_players = %v, want [431]", deploy.MigrationBlockedPlayers)
+	}
+	if !reflect.DeepEqual(deploy.CashBonusExcludedPlayers, []uint32{431}) {
+		t.Errorf("deploy/d4ro.json cash_bonus_excluded_players = %v, want [431]", deploy.CashBonusExcludedPlayers)
 	}
 }
 

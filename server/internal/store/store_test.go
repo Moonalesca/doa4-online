@@ -1973,3 +1973,42 @@ func TestApplyMigrationBlocks(t *testing.T) {
 		t.Fatalf("player 2 claimed_promos changed after rollback: %v", claimed2)
 	}
 }
+
+func TestCashBonusExclusions(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	defer s.Close()
+
+	p1 := signIn(t, s, kA, "Tears")
+	p2 := signIn(t, s, kB, "KASUMI")
+
+	s.SetCashBonusExclusions([]uint32{p1.Number})
+	if !s.CashBonusExcluded(p1.Number) || s.CashBonusExcluded(p2.Number) {
+		t.Fatalf("CashBonusExcluded = (p1=%v, p2=%v), want (true, false)", s.CashBonusExcluded(p1.Number), s.CashBonusExcluded(p2.Number))
+	}
+
+	// Both players gain +1000 GP under a 200% (2x) cash promo:
+	// excluded p1 gets 1x (+1000 cash), non-excluded p2 gets 2x (+2000 cash).
+	pushes, err := s.ApplyMatchSettlement(matches.Settlement{
+		Sid:      [8]byte{1},
+		MatchSeq: 1,
+		Track:    1,
+		Status:   wire.MatchStatusSettled,
+		Changes: []matches.PlayerChange{
+			{Xuid: p1.Xuid, OldGP: DefaultGP, NewGP: DefaultGP + 1000, GpDelta: 1000, NewStreak: 1, Won: true, MatchSeq: 1},
+			{Xuid: p2.Xuid, OldGP: DefaultGP, NewGP: DefaultGP + 1000, GpDelta: 1000, NewStreak: 1, Won: true, MatchSeq: 1},
+		},
+	}, 200)
+	if err != nil {
+		t.Fatalf("ApplyMatchSettlement: %v", err)
+	}
+	if len(pushes) != 2 {
+		t.Fatalf("len(pushes) = %d, want 2", len(pushes))
+	}
+	if pushes[0].Msg.CashDelta != 1000 || pushes[0].Msg.NewCash != economy.DefaultNewCash+1000 {
+		t.Errorf("excluded player 1 cash push = %+v, want CashDelta=1000 NewCash=%d", pushes[0].Msg, economy.DefaultNewCash+1000)
+	}
+	if pushes[1].Msg.CashDelta != 2000 || pushes[1].Msg.NewCash != economy.DefaultNewCash+2000 {
+		t.Errorf("non-excluded player 2 cash push = %+v, want CashDelta=2000 NewCash=%d", pushes[1].Msg, economy.DefaultNewCash+2000)
+	}
+}

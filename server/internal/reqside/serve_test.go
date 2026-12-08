@@ -3367,6 +3367,29 @@ func TestPromoClaimAndEconomyBuyFlushPlaytime(t *testing.T) {
 	}
 }
 
+func TestPromoListClampsCashPctForExcludedPlayer(t *testing.T) {
+	eng, err := promos.New(200, nil, nil)
+	if err != nil {
+		t.Fatalf("promos.New: %v", err)
+	}
+	se := newServeEnv(t, func(c *ServeConfig) { c.Promos = eng })
+	a := se.signIn("Tears", 0x10, signOpt{})
+	b := se.signIn("KASUMI", 0x20, signOpt{})
+	se.st.SetCashBonusExclusions([]uint32{a.w.Number})
+
+	a.send(wire.TypePromoList, nil)
+	pa, err := wire.UnmarshalPromos(a.expect(wire.TypePromos).Body)
+	if err != nil || pa.ZackCashPct != wire.MinZackCashPct {
+		t.Fatalf("excluded player PROMO_LIST = (%+v, %v), want ZackCashPct=%d", pa, err, wire.MinZackCashPct)
+	}
+
+	b.send(wire.TypePromoList, nil)
+	pb, err := wire.UnmarshalPromos(b.expect(wire.TypePromos).Body)
+	if err != nil || pb.ZackCashPct != 200 {
+		t.Fatalf("normal player PROMO_LIST = (%+v, %v), want ZackCashPct=200", pb, err)
+	}
+}
+
 func hexEncode(b []byte) string {
 	const hexDigits = "0123456789abcdef"
 	out := make([]byte, len(b)*2)

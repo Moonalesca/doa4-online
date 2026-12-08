@@ -199,9 +199,10 @@ type Store struct {
 	now        func() time.Time
 	data       fileData
 	maxPlayers       int
-	boardHidePlayers map[uint32]bool
-	boardHideNames   map[string]bool
-	closed           bool
+	boardHidePlayers  map[uint32]bool
+	boardHideNames    map[string]bool
+	cashBonusExcluded map[uint32]bool
+	closed            bool
 
 	syncDir     func(dir string) error // the step after the rename (tests replace it)
 	syncErrs    int
@@ -387,6 +388,30 @@ func (s *Store) SetBoardExclusions(players []uint32, hiddenNames []string) {
 	} else {
 		s.boardHideNames = nil
 	}
+}
+
+// SetCashBonusExclusions sets the player numbers excluded from online Zack Cash
+// multipliers above 100% (1x). Excluded players receive MinZackCashPct (100%) on
+// PROMO_LIST and match/room-bonus settlements while other players receive the full rate.
+func (s *Store) SetCashBonusExclusions(players []uint32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(players) > 0 {
+		m := make(map[uint32]bool, len(players))
+		for _, n := range players {
+			m[n] = true
+		}
+		s.cashBonusExcluded = m
+	} else {
+		s.cashBonusExcluded = nil
+	}
+}
+
+// CashBonusExcluded reports whether player number is excluded from bonus Zack Cash multipliers.
+func (s *Store) CashBonusExcluded(number uint32) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cashBonusExcluded[number]
 }
 
 // boardHidden reports whether r must be omitted from leaderboards. Caller holds mu.
@@ -1066,7 +1091,11 @@ func (s *Store) ApplyMatchSettlement(settlement matches.Settlement, zackCashPct 
 			}
 			oldCash := r.Economy.ZackCash
 			if ch.GpDelta > 0 {
-				add := scaleOnlineCash(ch.GpDelta, zackCashPct)
+				pct := zackCashPct
+				if s.cashBonusExcluded[r.Number] {
+					pct = wire.MinZackCashPct
+				}
+				add := scaleOnlineCash(ch.GpDelta, pct)
 				newCash = addZackCashClamped(oldCash, add)
 				cashDelta = newCash - oldCash
 				if cashDelta > 0 {
