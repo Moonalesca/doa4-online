@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.24 (2026-12-08)
+
+### Added
+- **Free-roam camera mode (`F1` or `L3 + R3`, Esc -> Controls -> Free Camera):** Offline-only 3D fly camera with full noclip through walls, floors, and stage transitions (such as flying down to the lower Temple tier), native pause (`Start` / `P`), +1 frame step (`Y` / `.`), `0.25x` / `0.50x` / `1x` / `2x` speed tiers (`D-Pad Left/Right` or `-` / `=`), `4x` speed boost (`A` / `Shift`), full-quality photo capture (`X` / `F12`), clean-view 2D HUD toggle (`L3` / `U`), toggleable on-screen controls HUD (`B` / `H`), adjustable look sensitivity slider, and remappable controller/keyboard bindings in the Controls tab. Strictly disabled during online play.
+- **DOA ONLINE authoritative economy, timed promos & match attestation (proto 3):** Server-authoritative Zack Cash economy, two-peer match attestation with DOA4 rating calculation and room bonuses, timed server promos and cash multipliers (including Holiday 2026 / Nikki Winter Wonderland greeting and gift), equip sync, and shop rollback protection.
+- **Jitter-aware DOA ONLINE room Auto delay (`1-10` frames):** Uses 25-sample p90 RTT tracking for room Auto delay selection (extended up to 10 frames), previews jitter-aware Auto delay in the UI, and removes the match-box border for a cleaner HUD.
+
+### Fixed
+- **Deterministic worker lanes in DOA ONLINE rooms:** Runs deterministic worker-lane scheduling during online room matches to prevent multi-thread divergence.
+- **Tag spectator stage-tier and hazard sync:** Syncs stage tier and hazards in the Tag spectator relay trailer so spectators stay aligned across multi-tier transitions.
+- **Setup `--game_data_root` override & costume pointer guard (issue #48):** Overrides `--game_data_root` at runtime, rejects all non-`kOk` game-files verdicts cleanly, and guards costume table pointers.
+- **DOA ONLINE profile save race & economy snapshot sync:** Avoids save races during DOA ONLINE entry profile reload and keeps the client economy snapshot updated after equip sync and match settlement.
+- **Leaderboard column typing & moderation:** Emits `INT32` for context-ID leaderboard columns, frees async `XLiveBase` task blocks from title workspace, and hides blocked names and excluded players from leaderboards.
+
+### Improved
+- **Profile-Guided Optimization (PGO):** Refreshed the LLVM 23.1.4 PGO profile (`pgo/doa4.profdata`) for `0.4.24`.
+
 ## 0.4.23 (2026-12-07)
 
 ### Added
