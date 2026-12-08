@@ -18,7 +18,7 @@ import os
 from pathlib import Path
 import struct
 
-from tools.doa3_importer.doa3_formats import (
+from .doa3_formats import (
     Doa3Cat,
     Doa3Xpr,
     decode_doa3_cat_header,
