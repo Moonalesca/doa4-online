@@ -709,10 +709,17 @@ void CompletePromoLobby(std::string_view promo_id, uint8_t lobby_id = 0);
 bool SyncCompletePromoLobby(std::string_view promo_id, uint8_t picked_lobby_id);
 
 // Server-authoritative economy & match attestation (kProto = 3).
+struct EconomySnapshot {
+  economy::State state;
+  uint64_t revision = 0;
+};
 std::optional<economy::State> CurrentEconomy();
+std::optional<EconomySnapshot> CurrentEconomySnapshot();
 bool NeedsEconomyHydration();
 void MarkEconomyHydrated(uint32_t epoch);
+bool MarkEconomyHydratedRevision(uint32_t epoch, uint64_t revision);
 bool NeedsEconomyMigration();
+bool IsEconomyMigrationPending();
 bool SubmitEconomyMigration(const wire::EconomyMigrate& msg);
 std::optional<economy::State> SyncEconomyBuy(const wire::EconomyBuy& msg);
 std::optional<economy::State> SyncEconomyMilestone(const wire::EconomyMilestone& msg);

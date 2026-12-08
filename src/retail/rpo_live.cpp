@@ -2386,6 +2386,13 @@ std::optional<economy::State> CurrentEconomy() {
   return p.economy;
 }
 
+std::optional<EconomySnapshot> CurrentEconomySnapshot() {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.economy_mu);
+  if (!p.economy) return std::nullopt;
+  return EconomySnapshot{*p.economy, p.economy_revision};
+}
+
 bool NeedsEconomyHydration() {
   Process& p = P();
   std::lock_guard<std::mutex> l(p.economy_mu);
@@ -2403,11 +2410,27 @@ void MarkEconomyHydrated(uint32_t epoch) {
   if (p.economy) p.economy->hydrated_once = true;
 }
 
+bool MarkEconomyHydratedRevision(uint32_t epoch, uint64_t revision) {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.economy_mu);
+  if (!p.economy || p.economy_revision != revision) return false;
+  p.hydrated_revision = revision;
+  p.hydrated_epoch = epoch;
+  p.economy->hydrated_once = true;
+  return true;
+}
+
 bool NeedsEconomyMigration() {
   Process& p = P();
   std::lock_guard<std::mutex> l(p.economy_mu);
   return p.economy && p.economy->loaded && p.economy->migration_eligible && !p.economy->migrated &&
          !p.migration_in_flight;
+}
+
+bool IsEconomyMigrationPending() {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.economy_mu);
+  return p.economy && p.economy->loaded && p.economy->migration_eligible && !p.economy->migrated;
 }
 
 bool SubmitEconomyMigration(const wire::EconomyMigrate& msg) {

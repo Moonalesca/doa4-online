@@ -156,6 +156,7 @@ vanilla | tests/host/vanilla_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 !rpo_carrier | windows header: tests/host/rpo_carrier_host_test.cpp:29 winsock2.h
 !rpo_client | windows header: tests/host/rpo_fake_server.h:33 winsock2.h
 !rpo_crypto | other: multi-step build (2 compile lines)
+!rpo_economy | other: multi-step build (2 compile lines)
 !rpo_identity | other: multi-step build (2 compile lines)
 !rpo_live_qos | windows header: tests/host/rpo_fake_server.h:33 winsock2.h
 !rpo_live_rooms | windows header: tests/host/rpo_fake_server.h:33 winsock2.h
