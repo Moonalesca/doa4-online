@@ -261,8 +261,9 @@ class Carrier {
   // Changes no counter and not the arrival table.
   bool RecvInputForGame(uint64_t match_id, std::vector<uint8_t>* datagram, uint32_t* from_number);
 
-  std::optional<uint32_t> PingMs(uint32_t number) const;          // the window of the path in use
-  std::optional<uint32_t> PingMs(uint32_t number, Path path) const;  // that path's window (logs and tests)
+  std::optional<uint32_t> PingMs(uint32_t number) const;          // the median of the path in use
+  std::optional<uint32_t> PingMs(uint32_t number, Path path) const;  // that path's median (logs and tests)
+  std::optional<uint32_t> DelayRttMs(uint32_t number) const;      // the p90 RTT of the path in use (room Auto delay)
   std::optional<uint32_t> ServerRttMs() const;
   CarrierCounters counters() const;
 

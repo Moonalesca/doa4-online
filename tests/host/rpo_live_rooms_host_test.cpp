@@ -2091,8 +2091,8 @@ static void RoomPingsRows() {
     }, 500));
   };
   push({M(0x010203, "ME", 1), M(kHostNumber, "JOINER", 0)}, 2);
-  // (a) the other member, our own number left out, with the carrier's median
-  CHECK(live::RoomPings() == (Got{{kHostNumber, "JOINER", 92u}}));
+  // (a) the other member, our own number left out, with the carrier's median and delay_ms
+  CHECK(live::RoomPings() == (Got{{kHostNumber, "JOINER", 92u, 92u}}));
   {  // (g) no log line per call: 20 calls give fewer than 20 lines (other threads may log a line or two meanwhile)
     g_log.Take();
     for (int n = 0; n < 20; ++n) live::RoomPings();
@@ -2100,19 +2100,19 @@ static void RoomPingsRows() {
   }
   // (b) a member with no value yet: no number
   seam({}, 40);
-  CHECK(live::RoomPings() == (Got{{kHostNumber, "JOINER", std::nullopt}}));
+  CHECK(live::RoomPings() == (Got{{kHostNumber, "JOINER", std::nullopt, std::nullopt}}));
   // (f) the seam holds only the server's round trip: no sum (PingFor's kServerSum), and no read of the carrier either
   live::SetPingsForTest({}, [] { return std::optional<uint32_t>(40); });
-  CHECK(live::RoomPings() == (Got{{kHostNumber, "JOINER", std::nullopt}}));
+  CHECK(live::RoomPings() == (Got{{kHostNumber, "JOINER", std::nullopt, std::nullopt}}));
   // (e) the cap
   seam({{kHostNumber, 100000}}, std::nullopt);
-  CHECK(live::RoomPings() == (Got{{kHostNumber, "JOINER", live::kMaxPingMs}}));
+  CHECK(live::RoomPings() == (Got{{kHostNumber, "JOINER", live::kMaxPingMs, live::kMaxPingMs}}));
   // (c) our own number in the MIDDLE, B above A: the MEMBERS order, never a sort, never "skip the first"
   seam({{0x0A0B0E, 50}, {0x0A0B0D, 60}}, std::nullopt);
   push({M(0x0A0B0E, "BEE", 0), M(0x010203, "ME", 1), M(0x0A0B0D, "AYE", 0)}, 3);
-  CHECK(live::RoomPings() == (Got{{0x0A0B0E, "BEE", 50u}, {0x0A0B0D, "AYE", 60u}}));
+  CHECK(live::RoomPings() == (Got{{0x0A0B0E, "BEE", 50u, 50u}, {0x0A0B0D, "AYE", 60u, 60u}}));
   push({M(0x010203, "ME", 1), M(0x0A0B0D, "AYE", 0)}, 2);  // B left: its entry is gone
-  CHECK(live::RoomPings() == (Got{{0x0A0B0D, "AYE", 60u}}));
+  CHECK(live::RoomPings() == (Got{{0x0A0B0D, "AYE", 60u, 60u}}));
   // (d) the room ended (the host's delete): nothing, whatever the seam says
   live::Report(*live::ReportTypeFor(0x000B0011), sid);
   CHECK(live::CurrentSid() == 0 && live::RoomPings().empty());
@@ -2132,7 +2132,8 @@ static void RoomPingsCarrier() {
   HostWithJoiner(fake, 1000);
   {
     const std::vector<live::RoomPing> first = live::RoomPings();
-    CHECK(first.size() == 1 && first[0].number == kHostNumber && !first[0].ms.has_value());
+    CHECK(first.size() == 1 && first[0].number == kHostNumber && !first[0].ms.has_value() &&
+          !first[0].delay_ms.has_value());
   }
   std::vector<live::RoomPing> got;
   bool have = false;
@@ -2144,12 +2145,13 @@ static void RoomPingsCarrier() {
     }, 250);
   }
   CHECK(have);
-  CHECK(have && got[0].name == "JOINER" && *got[0].ms < 1000);
+  CHECK(have && got[0].name == "JOINER" && *got[0].ms < 1000 && got[0].delay_ms.has_value() &&
+        *got[0].delay_ms >= *got[0].ms && *got[0].delay_ms < 1000);
   // with a seam set (only the server's value) the carrier is not read, though it holds a median here
   live::SetPingsForTest({}, [] { return std::optional<uint32_t>(40); });
   {
     const std::vector<live::RoomPing> seamed = live::RoomPings();
-    CHECK(seamed.size() == 1 && !seamed[0].ms.has_value());
+    CHECK(seamed.size() == 1 && !seamed[0].ms.has_value() && !seamed[0].delay_ms.has_value());
   }
   live::SetPingsForTest({}, {});
   live::ResetForTest();

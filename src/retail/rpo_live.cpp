@@ -1691,9 +1691,15 @@ std::vector<RoomPing> RoomPings() {
     RoomPing p;
     p.number = m.number;
     p.name = m.name;
-    if (seam.member_ping) p.ms = seam.member_ping(m.number);
-    else if (k) p.ms = k->PingMs(m.number);
+    if (seam.member_ping) {
+      p.ms = seam.member_ping(m.number);
+      p.delay_ms = p.ms;
+    } else if (k) {
+      p.ms = k->PingMs(m.number);
+      p.delay_ms = k->DelayRttMs(m.number);
+    }
     if (p.ms) p.ms = std::min(*p.ms, kMaxPingMs);
+    if (p.delay_ms) p.delay_ms = std::min(*p.delay_ms, kMaxPingMs);
     out.push_back(std::move(p));
   }
   return out;
