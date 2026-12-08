@@ -331,6 +331,16 @@ void FileSink::FileLine(std::string_view line) {
     tried_ = true;
     std::string why;
     if (np_dir_.empty() && !online_file_.empty()) {
+      // Preserve the previous non-empty online fight-hash log across relaunches so a quick restart after a desync
+      // does not wipe the divergence frame. An empty file (0 bytes, e.g. a launch with no fight) leaves .prev intact.
+      std::error_code ec;
+      const auto prev_size = std::filesystem::file_size(online_file_, ec);
+      if (!ec && prev_size > 0) {
+        const std::filesystem::path prev = online_file_.parent_path() / "rp_fight_hash.prev.txt";
+        std::filesystem::remove(prev, ec);
+        ec.clear();
+        std::filesystem::rename(online_file_, prev, ec);
+      }
       // Task 12 (kOnline without DOA4_NP_DIR): <user data>/online/rp_fight_hash.txt, shared for reading as below
 #ifdef _WIN32
       file_ = _wfsopen(online_file_.c_str(), L"wb", _SH_DENYWR);
