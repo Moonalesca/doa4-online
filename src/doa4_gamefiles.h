@@ -51,11 +51,13 @@ struct StartChoice {
 
 // The command line's --game_data_root first (used when it holds default.xex;
 // otherwise the setup screen, naming it), then the saved doa4_game_files (the
-// same), then the setup screen. Any path is usable: the SDK reads its roots as
-// UTF-8 (the old code-page refusal was lifted, ledger U20).
+// same), then `portable_default` when non-empty and holding default.xex, then
+// the setup screen. Any path is usable: the SDK reads its roots as UTF-8 (the
+// old code-page refusal was lifted, ledger U20).
 StartChoice ChooseStartPath(const std::filesystem::path& command_line,
                             const std::filesystem::path& saved,
-                            const std::function<bool(const std::filesystem::path&)>& has_xex);
+                            const std::function<bool(const std::filesystem::path&)>& has_xex,
+                            const std::filesystem::path& portable_default = {});
 
 // The folder for saves and the shader cache. `sdk_value` is what the SDK
 // resolved (the command line's --user_data_root when `from_command_line`,

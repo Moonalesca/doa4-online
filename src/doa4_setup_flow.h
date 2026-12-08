@@ -53,6 +53,8 @@ struct Effects {
   // The game files are in this folder (checked, or just extracted and
   // verified). Called once, on the UI thread.
   std::function<void(const std::filesystem::path& folder)> done;
+  // When non-empty, overrides the default <iso_dir>/DOA4 extraction target.
+  std::filesystem::path default_extract_dir;
 };
 
 class Flow {

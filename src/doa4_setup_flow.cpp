@@ -126,7 +126,7 @@ void Flow::OnImageChecked(const fs::path& iso, gamefiles::ImageCheck check) {
   }
   image_ = iso;
   volume_ = std::move(check.volume);
-  target_ = iso.parent_path() / "DOA4";
+  target_ = fx_.default_extract_dir.empty() ? (iso.parent_path() / "DOA4") : fx_.default_extract_dir;
   stage_ = Stage::kTarget;
   InspectTarget();
 }

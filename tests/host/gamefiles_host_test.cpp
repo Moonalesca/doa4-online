@@ -106,6 +106,37 @@ static void TestChooseStartPath() {
   CHECK(c.reason.find("--game_data_root") == std::string::npos);
   c = ChooseStartPath("", "", has);
   CHECK(c.path.empty() && c.reason.empty());
+
+  // Portable default (<exe_dir>/game): auto-selected only when both command_line
+  // and saved are empty and has_xex(portable_default) is true.
+  const fs::path portable = "F:/portable/game";
+  const std::set<fs::path> valid_with_portable = {good, other, portable};
+  auto has_p = [&](const fs::path& p) { return valid_with_portable.count(p) != 0; };
+
+  c = ChooseStartPath("", "", has_p, portable);
+  CHECK(c.path == portable && !c.from_command_line && c.reason.empty());
+
+  // Missing portable default stays silent (empty path and reason -> first-run setup).
+  c = ChooseStartPath("", "", has_p, gone);
+  CHECK(c.path.empty() && !c.from_command_line && c.reason.empty());
+
+  // Saved path beats portable_default; invalid saved path still reports its
+  // refusal reason rather than silently falling back to portable_default.
+  c = ChooseStartPath("", other, has_p, portable);
+  CHECK(c.path == other && !c.from_command_line && c.reason.empty());
+  c = ChooseStartPath("", gone, has_p, portable);
+  CHECK(c.path.empty() && !c.from_command_line);
+  CHECK(c.reason.find("E:/unplugged/DOA4") != std::string::npos);
+  CHECK(c.reason.find("--game_data_root") == std::string::npos);
+
+  // CLI --game_data_root beats both saved and portable_default; invalid CLI
+  // path still reports its refusal reason rather than falling back.
+  c = ChooseStartPath(good, other, has_p, portable);
+  CHECK(c.path == good && c.from_command_line && c.reason.empty());
+  c = ChooseStartPath(gone, other, has_p, portable);
+  CHECK(c.path.empty() && !c.from_command_line);
+  CHECK(c.reason.find("E:/unplugged/DOA4") != std::string::npos);
+  CHECK(c.reason.find("--game_data_root") != std::string::npos);
 }
 
 static void TestHasXex(const fs::path& dir) {
