@@ -471,7 +471,9 @@ static void TestPlanMerge() {
       in.user_data_from_cli = true;
       const MergePlan plan = PlanMerge(in);
       CHECK(plan.items.size() == 1);
-      CHECK(plan.items[0].is_game_files);
+      if (plan.items.size() == 1) {
+        CHECK(plan.items[0].is_game_files);
+      }
       CHECK(plan.should_prompt_at_startup);
     }
     {
@@ -540,6 +542,81 @@ static void TestPlanMerge() {
         CHECK(plan.items[0].files == 1);
         CHECK(plan.items[0].bytes == 5);
       }
+    }
+  }
+
+  // 7. Symlinked ancestor directory bypass regression:
+  //    real_root/legacy contains app, alias_root -> real_root, so
+  //    exe_dir = alias_root/legacy/app sits inside real_root/legacy.
+  {
+    const fs::path real_root = guard.dir / "sym_anc_real";
+    const fs::path real_legacy = real_root / "legacy";
+    const fs::path real_app = real_legacy / "app";
+    const fs::path alias_root = guard.dir / "sym_anc_alias";
+    CHECK(WriteFileBytes(real_legacy / "save.dat", "PRECIOUS_SAVE"));
+    CHECK(fs::create_directories(real_app, ec) && !ec);
+
+    std::error_code sym_ec;
+    fs::create_directory_symlink(real_root, alias_root, sym_ec);
+#ifndef _WIN32
+    CHECK(!sym_ec);
+#endif
+    if (!sym_ec) {
+      // exe_dir inside src via symlinked parent -> must be excluded.
+      {
+        MergePlanInputs in;
+        in.exe_dir = alias_root / "legacy" / "app";
+        in.exe_writable = true;
+        in.user_data = real_legacy;
+        const MergePlan plan = PlanMerge(in);
+        CHECK(plan.items.empty());
+        CHECK(!plan.should_prompt_at_startup);
+      }
+      // src inside exe_dir via symlinked parent -> must also be excluded.
+      {
+        MergePlanInputs in;
+        in.exe_dir = alias_root;
+        in.exe_writable = true;
+        in.user_data = real_legacy;
+        const MergePlan plan = PlanMerge(in);
+        CHECK(plan.items.empty());
+        CHECK(!plan.should_prompt_at_startup);
+      }
+      CHECK(ReadFileBytes(real_legacy / "save.dat") == "PRECIOUS_SAVE");
+    }
+  }
+
+  // 8. Relative dot exe_dir (".", "./", "a/..") must NOT collapse to empty path.
+  {
+    const fs::path cwd_app = guard.dir / "dot_exe_app";
+    CHECK(fs::create_directories(cwd_app, ec) && !ec);
+    const fs::path orig_cwd = fs::current_path(ec);
+    CHECK(!ec);
+    struct CwdGuard {
+      fs::path prev;
+      ~CwdGuard() {
+        if (!prev.empty()) {
+          std::error_code restore_ec;
+          fs::current_path(prev, restore_ec);
+        }
+      }
+    } cwd_guard{orig_cwd};
+
+    fs::current_path(cwd_app, ec);
+    CHECK(!ec);
+
+    for (const fs::path& dot_exe : {fs::path("."), fs::path("./"), fs::path("a/..")}) {
+      MergePlanInputs in;
+      in.exe_dir = dot_exe;
+      in.exe_writable = true;
+      in.user_data = legacy_user;
+      const MergePlan plan = PlanMerge(in);
+      CHECK(plan.items.size() == 1);
+      if (plan.items.size() == 1) {
+        CHECK(plan.items[0].is_user_data);
+        CHECK(plan.items[0].target == fs::path("user"));
+      }
+      CHECK(plan.should_prompt_at_startup);
     }
   }
 }
@@ -856,6 +933,75 @@ static void TestMoveFolder() {
       CHECK(!fs::exists(link_dst, ec));
       CHECK(ReadFileBytes(real_dir / "keep.txt") == "safe");
     }
+
+    // Symlinked ancestor overlap regression: src = real_root/legacy,
+    // dst = alias_root/legacy/app/user (where alias_root -> real_root).
+    // Both fast path and forced staged copy must refuse without deleting src!
+    {
+      const fs::path real_root = guard.dir / "move_anc_real";
+      const fs::path real_legacy = real_root / "legacy";
+      const fs::path real_app = real_legacy / "app";
+      const fs::path alias_root = guard.dir / "move_anc_alias";
+      CHECK(WriteFileBytes(real_legacy / "save.dat", "DO_NOT_LOSE"));
+      CHECK(fs::create_directories(real_app, ec) && !ec);
+
+      std::error_code anc_ec;
+      fs::create_directory_symlink(real_root, alias_root, anc_ec);
+#ifndef _WIN32
+      CHECK(!anc_ec);
+#endif
+      if (!anc_ec) {
+        const fs::path alias_dst = alias_root / "legacy" / "app" / "user";
+        const MoveResult r_fast = MoveFolder(real_legacy, alias_dst, {}, no_cancel, nullptr);
+        CHECK(r_fast.outcome == MoveOutcome::kFailed);
+        CHECK(!r_fast.error.empty());
+        CHECK(!fs::exists(alias_dst, ec));
+        CHECK(ReadFileBytes(real_legacy / "save.dat") == "DO_NOT_LOSE");
+
+        MoveOptions opts;
+        opts.force_copy_for_test = true;
+        const MoveResult r_copy = MoveFolder(real_legacy, alias_dst, opts, no_cancel, nullptr);
+        CHECK(r_copy.outcome == MoveOutcome::kFailed);
+        CHECK(!r_copy.error.empty());
+        CHECK(!fs::exists(alias_dst, ec));
+        CHECK(!fs::exists(alias_root / "legacy" / "app" / "user.migrating", ec));
+        CHECK(ReadFileBytes(real_legacy / "save.dat") == "DO_NOT_LOSE");
+
+        // Also reverse: alias src == real dst.
+        const MoveResult r_eq = MoveFolder(alias_root / "legacy", real_legacy, {}, no_cancel,
+                                           nullptr);
+        CHECK(r_eq.outcome == MoveOutcome::kFailed);
+        CHECK(ReadFileBytes(real_legacy / "save.dat") == "DO_NOT_LOSE");
+      }
+    }
+  }
+
+  // 7. Relative dot paths (".", "./", "a/..") must not collapse to empty path in MoveFolder.
+  {
+    const fs::path dot_dir = guard.dir / "move_dot_cwd";
+    CHECK(WriteFileBytes(dot_dir / "keep.txt", "alive"));
+    const fs::path orig_cwd = fs::current_path(ec);
+    CHECK(!ec);
+    struct CwdGuard {
+      fs::path prev;
+      ~CwdGuard() {
+        if (!prev.empty()) {
+          std::error_code restore_ec;
+          fs::current_path(prev, restore_ec);
+        }
+      }
+    } cwd_guard{orig_cwd};
+
+    fs::current_path(dot_dir, ec);
+    CHECK(!ec);
+
+    for (const fs::path& dot_src : {fs::path("."), fs::path("./"), fs::path("a/..")}) {
+      const MoveResult r = MoveFolder(dot_src, fs::path("child_dst"), {}, no_cancel, nullptr);
+      CHECK(r.outcome == MoveOutcome::kFailed);
+      CHECK(r.error.find("empty") == std::string::npos);
+      CHECK(r.error.find("overlapping") != std::string::npos);
+    }
+    CHECK(ReadFileBytes(dot_dir / "keep.txt") == "alive");
   }
 }
 

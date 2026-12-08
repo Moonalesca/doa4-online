@@ -86,7 +86,7 @@ fs::path NearestExistingAncestor(const fs::path& p) {
   cur = cur.lexically_normal();
   while (cur.has_relative_path() && (cur.filename().empty() || cur.filename() == ".")) {
     fs::path parent = cur.parent_path();
-    if (parent == cur) break;
+    if (parent.empty() || parent == cur) break;
     cur = std::move(parent);
   }
   while (!cur.empty()) {
@@ -231,7 +231,7 @@ fs::path NormalizeDirPath(const fs::path& p) {
   fs::path cur = p.lexically_normal();
   while (cur.has_relative_path() && (cur.filename().empty() || cur.filename() == ".")) {
     fs::path parent = cur.parent_path();
-    if (parent == cur) break;
+    if (parent.empty() || parent == cur) break;
     cur = std::move(parent);
   }
   return cur;
@@ -245,11 +245,23 @@ fs::path AbsNormalized(const fs::path& p) {
   return NormalizeDirPath(abs);
 }
 
+fs::path CanonicalNormalized(const fs::path& p) {
+  if (p.empty()) return {};
+  std::error_code ec;
+  fs::path canon = fs::weakly_canonical(p, ec);
+  if (ec || canon.empty()) return {};
+  return NormalizeDirPath(canon);
+}
+
 bool PathsOverlap(const fs::path& a, const fs::path& b) {
   if (IsInsideOrEqual(a, b) || IsInsideOrEqual(b, a)) return true;
   const fs::path abs_a = AbsNormalized(a);
   const fs::path abs_b = AbsNormalized(b);
-  return IsInsideOrEqual(abs_a, abs_b) || IsInsideOrEqual(abs_b, abs_a);
+  if (IsInsideOrEqual(abs_a, abs_b) || IsInsideOrEqual(abs_b, abs_a)) return true;
+  const fs::path canon_a = CanonicalNormalized(a);
+  const fs::path canon_b = CanonicalNormalized(b);
+  return !canon_a.empty() && !canon_b.empty() &&
+         (IsInsideOrEqual(canon_a, canon_b) || IsInsideOrEqual(canon_b, canon_a));
 }
 
 bool IsRealDirectory(const fs::path& p) {
@@ -301,6 +313,7 @@ MergePlan PlanMerge(const MergePlanInputs& in) {
 
   const fs::path exe_dir = NormalizeDirPath(in.exe_dir);
   const fs::path abs_exe_dir = AbsNormalized(exe_dir);
+  const fs::path canon_exe_dir = CanonicalNormalized(exe_dir);
   if (exe_dir.empty()) {
     return plan;
   }
@@ -313,7 +326,12 @@ MergePlan PlanMerge(const MergePlanInputs& in) {
     if (src.empty() || dst.empty()) return;
 
     const fs::path abs_src = AbsNormalized(src);
-    if (IsInsideOrEqual(src, exe_dir) || IsInsideOrEqual(abs_src, abs_exe_dir)) return;
+    const fs::path canon_src = CanonicalNormalized(src);
+    if (IsInsideOrEqual(src, exe_dir) || IsInsideOrEqual(abs_src, abs_exe_dir) ||
+        (!canon_src.empty() && !canon_exe_dir.empty() &&
+         IsInsideOrEqual(canon_src, canon_exe_dir))) {
+      return;
+    }
     if (PathsOverlap(src, dst)) return;
     if (!IsRealDirectory(src) || !DirHasContent(src)) return;
     if (!DestinationAvailableForMerge(dst)) return;
@@ -438,18 +456,19 @@ MoveResult MoveFolder(const fs::path& src, const fs::path& dst, const MoveOption
     return {MoveOutcome::kCancelled};
   }
 
+  // Pre-verify XEX SHA-1 before modifying the filesystem or starting a large copy.
+  if (!opts.verify_xex_sha1.empty()) {
+    const gamefiles::Verdict pre_v = gamefiles::CheckFolder(norm_src, opts.verify_xex_sha1);
+    if (pre_v != gamefiles::Verdict::kOk) {
+      return {MoveOutcome::kFailed, DescribeXexVerdict(pre_v, norm_src)};
+    }
+  }
+
   const fs::path dst_parent = norm_dst.parent_path();
   const fs::path volume_probe = dst_parent.empty() ? fs::path(".") : dst_parent;
 
   // Fast same-volume atomic rename path.
   if (!opts.force_copy_for_test && IsSameVolume(norm_src, volume_probe)) {
-    if (!opts.verify_xex_sha1.empty()) {
-      const gamefiles::Verdict pre_v = gamefiles::CheckFolder(norm_src, opts.verify_xex_sha1);
-      if (pre_v != gamefiles::Verdict::kOk) {
-        return {MoveOutcome::kFailed, DescribeXexVerdict(pre_v, norm_src)};
-      }
-    }
-
     std::error_code parent_ec;
     if (!dst_parent.empty()) {
       fs::create_directories(dst_parent, parent_ec);
@@ -481,7 +500,7 @@ MoveResult MoveFolder(const fs::path& src, const fs::path& dst, const MoveOption
   }
 
   // Staged cross-volume copy path through `<dst>.migrating`.
-  fs::path staging = norm_dst;
+  fs::path staging = (norm_dst.filename() == ".") ? AbsNormalized(norm_dst) : norm_dst;
   staging += ".migrating";
   if (PathsOverlap(norm_src, staging)) {
     return {MoveOutcome::kFailed,
