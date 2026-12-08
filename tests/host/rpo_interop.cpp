@@ -112,15 +112,20 @@ bool Ask(Client& c, uint8_t type, std::vector<uint8_t> body, uint8_t* reply_type
 }
 
 struct Player {
+  ~Player() {
+    carrier.Stop();
+    client.Stop();
+  }
+
   std::string who;
   Identity id;
-  Client client;
-  Carrier carrier;
   SignIn signin;
   std::mutex mu;
   std::vector<wire::EconomyState> econ;
   std::vector<wire::MatchSettled> settled;
   std::vector<wire::Promos> promos;
+  Client client;
+  Carrier carrier;
 };
 
 std::string Hex64(int64_t v) {
@@ -385,7 +390,8 @@ std::optional<JsonVal> ParseJson(const std::string& text) {
   return v;
 }
 
-bool RunCmd(const std::string& exe, const std::string& args, std::string* output, DWORD* exit_code) {
+bool RunCmd(const std::string& exe, const std::string& args, std::string* output, DWORD* exit_code,
+            const std::string& cwd = "") {
   SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
   HANDLE h_read = nullptr, h_write = nullptr;
   if (!CreatePipe(&h_read, &h_write, &sa, 0)) return false;
@@ -401,8 +407,8 @@ bool RunCmd(const std::string& exe, const std::string& args, std::string* output
 
   std::string cmd = "\"" + exe + "\" " + args;
   PROCESS_INFORMATION pi{};
-  const BOOL ok = CreateProcessA(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr,
-                                 &si, &pi);
+  const BOOL ok = CreateProcessA(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+                                 cwd.empty() ? nullptr : cwd.c_str(), &si, &pi);
   CloseHandle(h_write);
   if (!ok) {
     CloseHandle(h_read);
@@ -944,16 +950,15 @@ int RunLiveServerCore(const std::string& host, uint16_t port, const crypto::Key3
 int RunSelfTest(const std::string& server_exe, const std::string& scratch_dir) {
   const std::string run1 = scratch_dir + "\\r1";
   const std::string run2 = scratch_dir + "\\r2";
-  const std::string sock_path = scratch_dir + "\\a.sock";
-  if (sock_path.size() >= 104) {
-    return Fail("admin socket path exceeds AF_UNIX sun_path limit");
-  }
+  // Keep admin_socket relative inside run1 (both ServerProc and RunCmd set cwd = run1) so AF_UNIX sun_path stays
+  // well under 104 bytes regardless of caller %TEMP% / scratch_dir length.
+  const std::string sock_rel = "a.sock";
+  const std::string sock_file = run1 + "\\" + sock_rel;
   RemoveDirRecursive(run1);
   RemoveDirRecursive(run2);
-  DeleteFileA(sock_path.c_str());
 
   const auto cleanup_all = [&] {
-    DeleteFileA(sock_path.c_str());
+    DeleteFileA(sock_file.c_str());
     RemoveDirRecursive(run1);
     RemoveDirRecursive(run2);
   };
@@ -984,7 +989,7 @@ int RunSelfTest(const std::string& server_exe, const std::string& scratch_dir) {
        << " \"listen_udp\": \"127.0.0.1:0\",\n"
        << " \"data_dir\": \"" << JsonEscape(run1 + "\\data") << "\",\n"
        << " \"key_file\": \"" << JsonEscape(run1 + "\\server.key") << "\",\n"
-       << " \"admin_socket\": \"" << JsonEscape(sock_path) << "\",\n"
+       << " \"admin_socket\": \"" << sock_rel << "\",\n"
        << " \"builds\": [{\"id\": \"" << kBuildId << "\", \"refuse_text\": \"\"}],\n"
        << " \"zack_cash_base_pct\": 200,\n"
        << " \"promos\": [{\n"
@@ -1105,8 +1110,8 @@ int RunSelfTest(const std::string& server_exe, const std::string& scratch_dir) {
 
     // Inspect A via live admin socket first.
     std::string adm_out;
-    if (!RunCmd(server_exe, "-admin \"" + sock_path + "\" inspect-player -number " + std::to_string(a.signin.number),
-                &adm_out, &ec) ||
+    if (!RunCmd(server_exe, "-admin \"" + sock_rel + "\" inspect-player -number " + std::to_string(a.signin.number),
+                &adm_out, &ec, run1) ||
         ec != 0) {
       srv1.Stop();
       cleanup_all();
@@ -1134,9 +1139,9 @@ int RunSelfTest(const std::string& server_exe, const std::string& scratch_dir) {
     // Scenario 4: live -admin reset-player while B stays in active room sid2 uninterrupted.
     adm_out.clear();
     if (!RunCmd(server_exe,
-                "-admin \"" + sock_path + "\" reset-player -number " + std::to_string(a.signin.number) +
+                "-admin \"" + sock_rel + "\" reset-player -number " + std::to_string(a.signin.number) +
                     " -gp 10000 -cash 0 -wipe-shop",
-                &adm_out, &ec) ||
+                &adm_out, &ec, run1) ||
         ec != 0) {
       srv1.Stop();
       cleanup_all();
