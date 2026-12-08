@@ -95,6 +95,7 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_photo_hook.cpp
     src/doa4_xdvdfs.cpp
     src/doa4_gamefiles.cpp
+    src/doa4_portable.cpp
     src/doa4_setup_flow.cpp
     src/doa4_suits_import_flow.cpp
     src/doa4_suits_import_runner.cpp
