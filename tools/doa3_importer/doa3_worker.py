@@ -7,9 +7,9 @@ import importlib
 import importlib.util
 import io
 import json
+import math
 import os
 from pathlib import Path
-import pkgutil
 import struct
 import sys
 
@@ -30,13 +30,33 @@ DIM_SYNTH_BASE = 0x7F000000
 DIM_STRIDE = 0x200
 _MORPH_SCALE = struct.unpack("<f", bytes.fromhex("00010038"))[0]
 _LNK_SLOTS = (
-    (0, 6, 8, 5, True),
-    (1, 7, 9, 11, True),
-    (2, 1, None, 1, False),
-    (3, 3, None, 1, False),
-    (4, 4, None, 0, False),
+    (0, 6, 8, 5),
+    (1, 7, 9, 11),
+    (2, 1, None, 1),
+    (3, 3, None, 1),
+    (4, 4, None, 0),
 )
 _EYE_SHIFT_BONE_DIM = {0: 0, 1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 8: 8, 9: 9, 10: 10, 11: 11, 12: 12, 13: 13, 14: 14, 17: 15, 21: 16}
+_CROSS_PLANES = {0: (2, 1), 1: (0, 2), 2: (0, 1)}
+# Fallback DOA3 bone-local rest gravity vectors (`wm[:3, :3] @ [0, -1, 0]`) when pose matrices are not supplied.
+_FALLBACK_DIRECT_GRAV = {
+    4: (-0.70710678, 0.0, -0.70710678),
+    6: (0.0, 0.0, 1.0),
+    7: (0.0, 0.0, 1.0),
+    8: (-0.70710678, 0.0, -0.70710678),
+    10: (0.70710678, 0.0, -0.70710678),
+    12: (0.0, 0.0, 1.0),
+    13: (0.0, 0.0, 1.0),
+    14: (0.70710678, 0.0, -0.70710678),
+}
+_PIVOT_FUNCTION = "main"
+_PIVOT_TARGET = "verts[:, :3]"
+_PIVOT_VALUE = "delta"
+REFUSED_EXIT = 3
+
+
+class PivotRefused(RuntimeError):
+    """Raised when `doa2u_body_writer.py` does not match the expected AST for eye-shift patching."""
 
 # Exact det=+1 orthogonal basis permutations mapping DOA3 bone-local coordinates -> DOA4 bone-local coordinates.
 _BONE_BASIS_ROWS = {
@@ -59,39 +79,48 @@ def _bone_basis_map():
     return {b: np.array(rows, dtype=np.float32) for b, rows in _BONE_BASIS_ROWS.items()}
 
 
-def _strip_eye_shift_from_tree(tree):
-    """AST-remove `verts[:, :3] += delta` inside `if bone in (17, 21):` in body writer."""
-    removed = 0
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.If):
-            continue
-        new_body = []
-        for stmt in node.body:
-            if (
-                isinstance(stmt, ast.AugAssign)
-                and isinstance(stmt.op, ast.Add)
-                and isinstance(stmt.target, ast.Subscript)
-                and isinstance(stmt.target.value, ast.Name)
-                and stmt.target.value.id == "verts"
-                and isinstance(stmt.value, ast.Name)
-                and stmt.value.id == "delta"
-            ):
-                removed += 1
-                continue
-            new_body.append(stmt)
-        if len(new_body) != len(node.body):
-            node.body = new_body or [ast.Pass()]
-    return removed
+def _is_shift(node):
+    return (
+        isinstance(node, ast.AugAssign)
+        and isinstance(node.op, ast.Add)
+        and ast.unparse(node.target) == _PIVOT_TARGET
+        and ast.unparse(node.value) == _PIVOT_VALUE
+    )
 
 
-def patch_source(source_text):
-    """Return `doa2u_body_writer` source with eye-bone vertex translation removed via AST."""
-    tree = ast.parse(source_text)
-    removed = _strip_eye_shift_from_tree(tree)
-    if not removed:
-        raise RuntimeError("Could not find eye-shift assignment (`verts[:, :3] += delta`) to remove in doa2u_body_writer")
+def _patch_tree(source_text, filename="doa2u_body_writer.py"):
+    """Parse `doa2u_body_writer` and replace its single `verts[:, :3] += delta` inside `def main` with `pass`."""
+    tree = ast.parse(source_text, filename)
+    shifts = [n for n in ast.walk(tree) if _is_shift(n)]
+    if len(shifts) != 1:
+        raise PivotRefused(
+            f"{filename}: found {len(shifts)} statements '{_PIVOT_TARGET} += {_PIVOT_VALUE}', expected exactly 1"
+        )
+    mains = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == _PIVOT_FUNCTION]
+    if len(mains) != 1:
+        raise PivotRefused(f"{filename}: found {len(mains)} top-level 'def {_PIVOT_FUNCTION}', expected 1")
+    shift = shifts[0]
+    replaced = 0
+    for parent in ast.walk(mains[0]):
+        for field in ("body", "orelse", "finalbody"):
+            block = getattr(parent, field, None)
+            if isinstance(block, list):
+                for i, node in enumerate(block):
+                    if node is shift:
+                        block[i] = ast.copy_location(ast.Pass(), shift)
+                        replaced += 1
+    if replaced != 1:
+        raise PivotRefused(
+            f"{filename}: the statement '{_PIVOT_TARGET} += {_PIVOT_VALUE}' (line {shift.lineno}) lies outside def {_PIVOT_FUNCTION}"
+        )
     ast.fix_missing_locations(tree)
-    return ast.unparse(tree)
+    return tree
+
+
+def patch_source(source_text, filename="doa2u_body_writer.py"):
+    """Return compiled `doa2u_body_writer` code with eye-bone vertex shift removed inside top-level `def main`."""
+    tree = _patch_tree(source_text, filename)
+    return compile(tree, filename, "exec", dont_inherit=True)
 
 
 def _bootstrap(output_dir=None):
@@ -117,7 +146,10 @@ def _bootstrap(output_dir=None):
 
 def _build_dim_table(xbe_raw):
     """Build DOA4-indexed synthetic dim pointer & block buffers from DOA3 Default.xbe."""
-    from doa3_importer.doa3_native import DOA4_TO_DOA3_CHAR, read_dim_rows, translate_doa4_to_doa3
+    if __package__:
+        from .doa3_native import DOA4_TO_DOA3_CHAR, read_dim_rows, translate_doa4_to_doa3
+    else:
+        from doa3_importer.doa3_native import DOA4_TO_DOA3_CHAR, read_dim_rows, translate_doa4_to_doa3
 
     ptrs = {}
     blocks = {}
@@ -250,7 +282,7 @@ def _channels(cat, model):
     op1 = raw_cat.op1_buffers.get(1) or []
     result = []
 
-    for out_idx, pos_slot, nrm_slot, bone_idx, mirror in _LNK_SLOTS:
+    for out_idx, pos_slot, nrm_slot, bone_idx in _LNK_SLOTS:
         if ptrs[pos_slot] <= 0 or not (0 <= bone_idx < len(op1)) or op1[bone_idx] < 0:
             continue
         obj_idx = op1[bone_idx]
@@ -270,6 +302,7 @@ def _channels(cat, model):
 
         # Slot 4 (chest) in DOA3 stores neutral in `base` (`sample=None`) and 2 endpoints in `0, 1`,
         # whereas DOA2U `doa2u_body_writer` expects 3 poses `[neutral, endpointA, endpointB]`.
+        # Native DOA3 slot 4 `0` (+Y) and `1` (-Y) already match the endpoint order `doa2u_body_writer` expects.
         if out_idx == 4:
             sample_keys = [None, 0, 1][:1 + p_ns]
             while len(sample_keys) < 3:
@@ -277,8 +310,6 @@ def _channels(cat, model):
         else:
             sample_keys = list(range(p_ns))
 
-        # Order chest endpoints cleanly `[neutral, negative/down, positive/up]` before writer's `(0, 2, 1)` swap?
-        # Keep raw `[None, 0, 1]` and check native delta signs; native slot 4 `0` (+Y) and `1` (-Y) already match DOA2U!
         spec = {
             "pos_slot": pos_slot,
             "nrm_slot": nrm_slot,
@@ -420,7 +451,7 @@ class _CatAdapter:
     def __init__(self, cat):
         self._raw = cat
         self.data = cat.data
-        self.setup = cat.setup
+        self.setup = getattr(cat, "setup", 0)
         self.physics = cat.physics
         self.morph = cat.morph
         self.apv = cat.apv
@@ -445,7 +476,7 @@ class _CatAdapter:
         self.joints = norm_joints
 
         # Exclude DOA3-only tags (4=VariableCloth, 11=no-op), disabled mode-0 Tag-1 chains,
-        # and Tag-250 copies targeting undrawn op1[7] LOD meshes.
+        # external-table Tag-3 records (`raw_obj & 0xF000 != 0`), and Tag-250 copies targeting undrawn op1[7] LOD meshes.
         raw_data = self.data
         primary_objs = {
             o
@@ -454,7 +485,11 @@ class _CatAdapter:
             if 0 <= o < 0xF0
         }
         primary_objs.update(j["object"] for j in cat.joints)
-        primary_objs.update(struct.unpack_from("<H", raw_data, e["offset"])[0] for e in cat.directory if e["tag"] == 3)
+        for e in cat.directory:
+            if e["tag"] == 3 and e["offset"] + 2 <= len(raw_data):
+                raw_obj = struct.unpack_from("<H", raw_data, e["offset"])[0]
+                if not (raw_obj & 0xF000):
+                    primary_objs.add(raw_obj)
         lod_objs = {o for o in (cat.op1_buffers.get(7) or []) if 0 <= o < 0xF0} - primary_objs
         filtered = []
         for e in cat.directory:
@@ -463,6 +498,10 @@ class _CatAdapter:
                 continue
             if t == 1 and o + 4 <= len(raw_data) and raw_data[o + 3] == 0:
                 continue
+            if t == 3 and o + 2 <= len(raw_data):
+                raw_obj = struct.unpack_from("<H", raw_data, o)[0]
+                if raw_obj & 0xF000:
+                    continue
             if t == 250 and o + 6 <= len(raw_data):
                 dst_obj = struct.unpack_from("<H", raw_data, o + 4)[0]
                 if dst_obj in lod_objs:
@@ -977,6 +1016,257 @@ def _wrap_soft_writer_module():
     return soft_mod
 
 
+def _wrap_chain_bindings_module():
+    """Extend `doa2u_chain_bindings.rigid_objects` and `doa2u_layout` for mode-4 chains and `-3` (`0xFFFD`)."""
+    bind_mod = importlib.import_module("doa2u_chain_bindings")
+    if getattr(bind_mod, "_doa3_wrapped", False):
+        return bind_mod
+
+    def rigid_objects_doa3(cat, chain, binding):
+        if chain.mode not in (1, 3, 4):
+            raise ValueError(f"Unsupported rigid chain mode {chain.mode}")
+        pointer = binding[0]
+        words = []
+        objects = []
+        for _ in range(chain.count):
+            for _ in range(4096):
+                word = struct.unpack_from("<H", cat.data, pointer)[0]
+                pointer += 2
+                if word == 0xFFFD:
+                    words.append(word)
+                    continue
+                if ((chain.mode in (3, 4) and word & 0xF000) or (chain.mode == 1 and word & 0x7000)):
+                    raise ValueError("Unsupported rigid draw flags")
+                words.append(word)
+                objects.append(word & 0xFFF)
+                if not (word & 0x8000):
+                    break
+            else:
+                raise ValueError("Unterminated rigid draw list")
+        return words, objects
+
+    bind_mod.rigid_objects = rigid_objects_doa3
+    bind_mod._doa3_wrapped = True
+
+    spec = importlib.util.find_spec("doa2u_layout")
+    if spec is not None and spec.loader is not None and hasattr(spec.loader, "get_source"):
+        src = spec.loader.get_source("doa2u_layout")
+        if "elif kind>=0:" in src or "elif kind >= 0:" in src:
+            patched_src = src.replace("elif kind>=0:", "elif kind>=0 or kind==-3:").replace(
+                "elif kind >= 0:", "elif kind >= 0 or kind == -3:"
+            )
+            layout_mod = importlib.import_module("doa2u_layout")
+            if not getattr(layout_mod, "_doa3_wrapped", False):
+                exec(compile(patched_src, "doa2u_layout.py", "exec", dont_inherit=True), layout_mod.__dict__)
+                layout_mod._doa3_wrapped = True
+    if "doa2u_layout" in sys.modules:
+        sys.modules["doa2u_layout"].rigid_objects = rigid_objects_doa3
+    return bind_mod
+
+
+def _wrap_grid_writer_module():
+    """Allow DOA3 `offset_mesh` grids whose `NormalProgram` reads `positions[i] == 0` seeded into grid scratch."""
+    grid_mod = importlib.import_module("doa2u_grid_writer")
+    if getattr(grid_mod, "_doa3_wrapped", False):
+        return grid_mod
+
+    orig_append_grid = grid_mod.append_grid
+    norm_mod = importlib.import_module("doa2u_normal_writer")
+    grid_cls = grid_mod.Grid
+
+    def append_grid_doa3(block, cat, offset, ids):
+        c = grid_cls.read(cat, offset)
+        if not (c.offset_mesh and c.pointers[6]):
+            return orig_append_grid(block, cat, offset, ids)
+        orig_np = norm_mod.normal_program
+
+        def _retained_normal_program(blk, ct, ptr, basis, stride=32, retained_positions=()):
+            retained = range(c.columns * c.segments) if not retained_positions else retained_positions
+            return orig_np(blk, ct, ptr, basis, stride, retained_positions=retained)
+
+        norm_mod.normal_program = _retained_normal_program
+        try:
+            return orig_append_grid(block, cat, offset, ids)
+        finally:
+            norm_mod.normal_program = orig_np
+
+    grid_mod.append_grid = append_grid_doa3
+    grid_mod._doa3_wrapped = True
+    return grid_mod
+
+
+def _wrap_chain_writer_module():
+    """Extend `doa2u_chain_writer.costume_physics` for DOA3 mode-3 direct, mode-4 rigid, and `0xFFFD` Tag-1 chains."""
+    cw_mod = importlib.import_module("doa2u_chain_writer")
+    if getattr(cw_mod, "_doa3_wrapped", False):
+        return cw_mod
+
+    import numpy as np
+    from doa3_chain_writer import Chain, bindings, collider_values, collision_records, mapped_destinations
+    from doa3_resource_writer import append, put
+
+    def costume_physics_doa3(cat, ids, selected=None, include_soft=True, include_copies=True):
+        cat.offsets = [0, cat.physics]
+        entries = [
+            e
+            for e in cat.directory
+            if e["tag"] in (0, 1, 2, 3, 5, 7, 8, 9, 12, 14, 250, 251)
+            and (selected is None or e["offset"] in selected)
+            and (e["tag"] != 5 or include_soft)
+            and (e["tag"] != 250 or include_copies)
+        ]
+        block = bytearray((len(entries) + 1) * 8)
+        block[-8] = 255
+        rows = []
+        bases = {i: np.eye(3) for i in range(256)}
+        for index, e in enumerate(entries):
+            tag_id = e["tag"]
+            if tag_id == 2:
+                append_grid = importlib.import_module("doa2u_grid_writer").append_grid
+                row = append_grid(block, cat, e["offset"], ids)
+                at = row["record_offset"]
+            elif tag_id == 5:
+                append_soft = importlib.import_module("doa3_soft_writer").append_soft
+                row = append_soft(block, cat, e["offset"], bases, ids)
+                at = row["record_offset"]
+            elif tag_id == 250:
+                o = e["offset"]
+                flag, src, dst, res, ptr = struct.unpack_from("<4HI", cat.data, o)
+                assert flag == 65535 and src in ids and dst in ids and res == 0
+                p = cat.physics + ptr
+                words = []
+                while True:
+                    source = struct.unpack_from("<I", cat.data, p)[0]
+                    p += 4
+                    words.append(source)
+                    if source == 0xFFFFFFFF:
+                        break
+                    while True:
+                        target = struct.unpack_from("<I", cat.data, p)[0]
+                        p += 4
+                        words.append(target)
+                        if target == 0xFFFFFFFF or not (target & 1):
+                            break
+                at = append(block, struct.pack(">4HI", flag, ids[src], ids[dst], res, 0))
+                put(block, at + 8, append(block, struct.pack(">" + str(len(words)) + "I", *words)))
+                row = dict(
+                    kind=250,
+                    source_offset=o,
+                    record_offset=at,
+                    source_object=src,
+                    target_object=ids[dst],
+                    copy_words=len(words),
+                )
+            elif tag_id == 251:
+                nw = importlib.import_module("doa2u_normal_writer")
+                oi, pointer = nw.standalone(cat, e["offset"])
+                at = append(block, struct.pack(">2HI", ids[oi], 0, 0))
+                put(block, at + 4, nw.normal_program(block, cat, pointer, np.eye(3)))
+                row = dict(
+                    kind=251,
+                    source_offset=e["offset"],
+                    record_offset=at,
+                    source_object=oi,
+                    target_object=ids[oi],
+                    normal_program=pointer,
+                )
+            elif tag_id in (0, 3, 7, 8, 9, 12, 14):
+                append_accessory = importlib.import_module("doa2u_accessory_writer").append_accessory
+                row = append_accessory(block, cat, tag_id, e["offset"], ids)
+                at = row["record_offset"]
+            else:
+                c = Chain.read(cat, e["offset"])
+                if c.mode not in (1, 3, 4):
+                    raise ValueError(f"Unsupported chain mode {c.mode}")
+                binding = bindings(cat, c)[0]
+                tag, oi = struct.unpack_from("<hH", cat.data, binding[0])
+                raw = cat.data[c.source_offset:c.source_offset + 0x64]
+                record = bytearray(raw[:4] + b"".join(raw[p:p + 4][::-1] for p in range(4, 0x64, 4)))
+                if c.anchor_vertex_offset:
+                    if c.anchor_vertex_offset % 32:
+                        raise ValueError("Unsupported chain anchor stream offset")
+                    record[2] = ids[raw[2]]
+                record[0x48:] = bytes(0x1C)
+                at = append(block, record)
+                if tag in (-2, -1):
+                    if c.mode not in (1, 3):
+                        raise ValueError("Unverified direct chain mode")
+                    groups, destinations, _ = mapped_destinations(cat, c, binding)
+                    put(block, at + 0x4C, append(block, struct.pack(">hH", tag, ids[oi])))
+                    offsets = b"".join(
+                        b"".join(struct.pack(">4f", *v, 0.0) for v in group) + struct.pack(">4f", 999.0, 0.0, 0.0, 0.0)
+                        for group in groups
+                    )
+                    put(block, at + 0x50, append(block, offsets))
+                    mapping = []
+                    for run in destinations:
+                        if not run:
+                            mapping.append(0xFFFFFFFF)
+                        else:
+                            mapping.extend(v | int(i < len(run) - 1) for i, v in enumerate(run))
+                    put(block, at + 0x54, append(block, struct.pack(">" + str(len(mapping)) + "I", *mapping)))
+                    if binding[4]:
+                        normal_mod = importlib.import_module("doa2u_normal_writer")
+                        prog = importlib.import_module("mesh_normals").NormalProgram.read(cat, binding[4])
+                        retained = {s[0] for s in prog.seeds}
+                        if prog.positions and prog.positions[0] == 0:
+                            retained.add(0)
+                        put(
+                            block,
+                            at + 0x5C,
+                            normal_mod.normal_program(block, cat, binding[4], np.eye(3), retained_positions=retained),
+                        )
+                    count = sum(map(len, destinations))
+                    mode = "direct" if tag == -2 else "anchored"
+                else:
+                    rigid_objects = importlib.import_module("doa2u_chain_bindings").rigid_objects
+                    if tag < 0 and tag != -3:
+                        raise ValueError("Unsupported rigid binding")
+                    words, objects = rigid_objects(cat, c, binding)
+                    oi = objects[0]
+                    obj_iter = iter(objects)
+                    mapped = [
+                        0xFFFD if w == 0xFFFD else ((w & 0x8000) | ids[next(obj_iter)])
+                        for w in words
+                    ]
+                    put(block, at + 0x4C, append(block, struct.pack(">" + str(len(mapped)) + "H", *mapped)))
+                    count = 0
+                    mode = "rigid"
+                colliders = collision_records(cat, c.pointers[0])
+                data = bytearray()
+                for col in colliders:
+                    data += bytes((col["bone"], col["shape"], *col["reserved"])) + struct.pack(">6f", *collider_values(col, bases))
+                data += bytes((0, 255, 0, 0))
+                put(block, at + 0x48, append(block, data))
+                row = dict(
+                    kind=1,
+                    source_offset=c.source_offset,
+                    record_offset=at,
+                    source_object=oi,
+                    target_object=ids[oi],
+                    count=c.count,
+                    binding=mode,
+                    destinations=count,
+                    collider_bones=[v["bone"] for v in colliders],
+                    omitted_alternate=len(bindings(cat, c)) > 1,
+                )
+                if mode == "rigid":
+                    row["rigid_objects"] = objects
+                    row["dormant_direct_payloads"] = [p for p in binding[1:] if p]
+                if c.anchor_vertex_offset:
+                    row["vertex_anchor"] = dict(
+                        source_object=raw[2], target_object=record[2], offset=c.anchor_vertex_offset
+                    )
+            block[index * 8] = tag_id
+            put(block, index * 8 + 4, at)
+            rows.append(row)
+        return bytes(block), rows
+
+    cw_mod.costume_physics = costume_physics_doa3
+    cw_mod._doa3_wrapped = True
+    return cw_mod
+
+
 def _isolate_cli(cli_mod, pivot=False):
     """Redirect `cli.script` to this worker `--step-mode` and allow DOA3/DOA4 cross-prefix recipes."""
     from doa3_importer.doa3_native import PREFIX_TO_CHAR
@@ -1061,6 +1351,9 @@ def _install_shims(*, pivot=False):
 
     _wrap_arm_roll_module()
     _wrap_soft_writer_module()
+    _wrap_chain_bindings_module()
+    _wrap_grid_writer_module()
+    _wrap_chain_writer_module()
 
     cli_mod = importlib.import_module("tools.doa2u_resources.cli")
     _isolate_cli(cli_mod, pivot=pivot)
@@ -1068,7 +1361,7 @@ def _install_shims(*, pivot=False):
 
 
 def _transform_collider_values(shape, values, rot):
-    """Transform DOA3 bone-local collider bounds/axes into canonical DOA4 bone coordinates."""
+    """Transform DOA3 bone-local collider bounds/axes into canonical `(new_shape, values)` in DOA4 coordinates."""
     import numpy as np
 
     r64 = rot.astype(np.float64)
@@ -1076,7 +1369,7 @@ def _transform_collider_values(shape, values, rot):
     if shape in (0, 1, 5):
         lo = r64 @ np.array([vals[0], vals[2], vals[4]], dtype=np.float64)
         hi = r64 @ np.array([vals[1], vals[3], vals[5]], dtype=np.float64)
-        return (
+        return shape, (
             float(min(lo[0], hi[0])),
             float(max(lo[0], hi[0])),
             float(min(lo[1], hi[1])),
@@ -1086,7 +1379,7 @@ def _transform_collider_values(shape, values, rot):
         )
     if shape in (2, 6):
         axis = int(vals[0])
-        cross = {0: (2, 1), 1: (0, 2), 2: (0, 1)}[axis]
+        cross = _CROSS_PLANES[axis]
         a = np.zeros(3, dtype=np.float64)
         a[list(cross)] = vals[1:3]
         a[axis] = vals[4]
@@ -1095,8 +1388,8 @@ def _transform_collider_values(shape, values, rot):
         a = r64 @ a
         b = r64 @ b
         new_axis = int(np.abs(r64[:, axis]).argmax())
-        nc = {0: (2, 1), 1: (0, 2), 2: (0, 1)}[new_axis]
-        return (
+        nc = _CROSS_PLANES[new_axis]
+        return shape, (
             float(new_axis),
             float(a[nc[0]]),
             float(a[nc[1]]),
@@ -1104,14 +1397,65 @@ def _transform_collider_values(shape, values, rot):
             float(min(a[new_axis], b[new_axis])),
             float(max(a[new_axis], b[new_axis])),
         )
+    if shape == 7:
+        # DOA3 shape 7 is a Z-axis tapered capsule `(cx, cy, r_lo, r_hi, z_lo, z_hi)`.
+        # DOA4 `shape 7` is hardcoded Z-only; when Z maps to X or Y convert cleanly to uniform capsule `shape 2`.
+        p_lo = r64 @ np.array([vals[0], vals[1], vals[4]], dtype=np.float64)
+        p_hi = r64 @ np.array([vals[0], vals[1], vals[5]], dtype=np.float64)
+        new_axis = int(np.abs(r64[:, 2]).argmax())
+        if new_axis == 2:
+            r_lo, r_hi = (vals[3], vals[2]) if p_lo[2] > p_hi[2] else (vals[2], vals[3])
+            return 7, (
+                float(p_lo[0]),
+                float(p_lo[1]),
+                float(r_lo),
+                float(r_hi),
+                float(min(p_lo[2], p_hi[2])),
+                float(max(p_lo[2], p_hi[2])),
+            )
+        nc = _CROSS_PLANES[new_axis]
+        return 2, (
+            float(new_axis),
+            float(p_lo[nc[0]]),
+            float(p_lo[nc[1]]),
+            float(0.5 * (vals[2] + vals[3])),
+            float(min(p_lo[new_axis], p_hi[new_axis])),
+            float(max(p_lo[new_axis], p_hi[new_axis])),
+        )
     if shape == 3:
         p = r64 @ np.array(vals[:3], dtype=np.float64)
-        return (float(p[0]), float(p[1]), float(p[2]), float(vals[3]), float(vals[4]), float(vals[5]))
+        return shape, (float(p[0]), float(p[1]), float(p[2]), float(vals[3]), float(vals[4]), float(vals[5]))
     if shape == 4:
         p = r64 @ np.array(vals[:3], dtype=np.float64)
         radii = np.abs(r64) @ np.array(vals[3:6], dtype=np.float64)
-        return (float(p[0]), float(p[1]), float(p[2]), float(radii[0]), float(radii[1]), float(radii[2]))
+        return shape, (float(p[0]), float(p[1]), float(p[2]), float(radii[0]), float(radii[1]), float(radii[2]))
     raise ValueError(f"Unsupported rotated collider shape {shape}")
+
+
+def _orient_col_matrix(direction):
+    """Return 3x3 column-vector rotation matrix matching `chain_mesh.orient(IDENTITY, direction)`."""
+    import numpy as np
+    from chain_mesh import IDENTITY, orient
+
+    m = np.array(orient(IDENTITY, [float(v) for v in direction]), dtype=np.float64).reshape(4, 4)
+    return m[:3, :3].T
+
+
+def _direct_chain_twist(bone, rot, pose_mats=None):
+    """Return 3x3 correction matrix `Q_grav = R4(rb @ d)^T @ rb @ R3(d)` compensating Euler twist on rotated bones."""
+    import numpy as np
+
+    if pose_mats is not None and 0 <= bone < len(pose_mats):
+        wm3 = np.array(pose_mats[bone], dtype=np.float64).reshape(4, 4)
+        d_grav = wm3[:3, :3] @ np.array([0.0, -1.0, 0.0], dtype=np.float64)
+    else:
+        d_grav = np.array(_FALLBACK_DIRECT_GRAV.get(bone, (0.0, -1.0, 0.0)), dtype=np.float64)
+    norm = float(np.linalg.norm(d_grav))
+    if norm < 1e-6:
+        return rot.astype(np.float64)
+    d_grav = d_grav / norm
+    r64 = rot.astype(np.float64)
+    return _orient_col_matrix(r64 @ d_grav).T @ r64 @ _orient_col_matrix(d_grav)
 
 
 def _rotate_normal_seeds(cb, cat, pointer, rot, seen_ptrs):
@@ -1158,12 +1502,13 @@ def _rotate_offset_groups(cb, pointer, n_groups, rot, seen_ptrs):
             p += 16
 
 
-def _canonicalize_pair_bytes(xpr_bytes, cat_bytes):
+def _canonicalize_pair_bytes(xpr_bytes, cat_bytes, pose_mats=None):
     """Return `(xpr_canon_bytes, cat_canon_bytes)` normalized to DOA4 bone axes & record tags."""
     import numpy as np
     from doa3_importer.doa3_formats import Doa3Cat, Doa3Xpr
     from tools.doa2u_resources.deformation import joint_groups
     from tools.doa2u_resources.physics import Grid
+    from cloth import regular_bias
     from doa2u_chain_writer import Chain, bindings, collision_records
     from doa2u_chain_bindings import rigid_objects
     from doa2u_accessory_writer import objects as acc_objects
@@ -1191,16 +1536,19 @@ def _canonicalize_pair_bytes(xpr_bytes, cat_bytes):
         if t in DOA3_UNSUPPORTED_PHYS_TAGS:
             continue
         if t == 1:
+            if cat.data[o + 3] == 0:
+                continue
             ch = Chain.read(cat, o)
             if ch.mode == 0:
                 continue
             b = bindings(cat, ch)[0]
             tag_b, oi = struct.unpack_from("<hH", cat.data, b[0])
-            if tag_b >= 0:
+            if tag_b >= 0 or tag_b == -3:
                 _, objs = rigid_objects(cat, ch, b)
                 for r_oi in objs:
-                    obj_bone.setdefault(r_oi, ch.bone)
-            else:
+                    if 0 <= r_oi < len(xpr.objects):
+                        obj_bone.setdefault(r_oi, ch.bone)
+            elif 0 <= oi < len(xpr.objects):
                 obj_bone.setdefault(oi, ch.bone)
         elif t == 2:
             g = Grid.read(cat, o)
@@ -1209,13 +1557,15 @@ def _canonicalize_pair_bytes(xpr_bytes, cat_bytes):
             sp = SoftPoints.read(cat, o)
             obj_bone.setdefault(sp.mesh, sp.bone)
         elif t in (0, 3, 7, 8, 9, 12, 14):
+            if t == 3 and (struct.unpack_from("<H", cat.data, o)[0] & 0xF000):
+                continue
             for oi, bn in acc_objects(cat, t, o):
-                if bn < 32:
+                if bn < 32 and 0 <= oi < len(xpr.objects):
                     obj_bone.setdefault(oi, bn)
 
     for oi, bone_idx in obj_bone.items():
         rot = basis.get(bone_idx)
-        if rot is None or not xpr.objects[oi].streams:
+        if rot is None or not (0 <= oi < len(xpr.objects)) or not xpr.objects[oi].streams:
             continue
         st = xpr.objects[oi].streams[0]
         arr = np.frombuffer(xb, dtype="<f4", count=st.count * 8, offset=st.vertex_offset).reshape(-1, 8).copy()
@@ -1261,6 +1611,8 @@ def _canonicalize_pair_bytes(xpr_bytes, cat_bytes):
             if bn in basis:
                 _rotate_normal_seeds(cb, cat, ptr, basis[bn], seen_ptrs)
         elif t == 1:
+            if cat.data[o + 3] == 0:
+                continue
             ch = Chain.read(cat, o)
             if ch.mode == 0:
                 continue
@@ -1268,36 +1620,84 @@ def _canonicalize_pair_bytes(xpr_bytes, cat_bytes):
                 seen_ptrs.add(ch.pointers[0])
                 for col in collision_records(cat, ch.pointers[0]):
                     if col["bone"] in basis:
-                        nv = _transform_collider_values(col["shape"], col["values"], basis[col["bone"]])
+                        new_shape, nv = _transform_collider_values(col["shape"], col["values"], basis[col["bone"]])
+                        cb[col["offset"] + 1] = new_shape
                         struct.pack_into("<6f", cb, col["offset"] + 4, *nv)
             if ch.bone in basis:
                 rb = basis[ch.bone]
-                for field_off in (0x14, 0x24):
+                field_offs = (0x14,) if ch.mode in (0, 4) else (0x14, 0x24)
+                for field_off in field_offs:
                     v = np.array(struct.unpack_from("<3f", cb, o + field_off), dtype=np.float32)
                     nv = rb @ v
                     struct.pack_into("<3f", cb, o + field_off, float(nv[0]), float(nv[1]), float(nv[2]))
                 b = bindings(cat, ch)[0]
                 tag_b, _ = struct.unpack_from("<hH", cat.data, b[0])
                 if tag_b in (-2, -1):
-                    _rotate_offset_groups(cb, b[1], ch.count, rb, seen_ptrs)
+                    q_grav = _direct_chain_twist(ch.bone, rb, pose_mats=pose_mats)
+                    _rotate_offset_groups(cb, b[1], ch.count, q_grav, seen_ptrs)
                     if b[4]:
                         _rotate_normal_seeds(cb, cat, b[4], rb, seen_ptrs)
         elif t == 2:
             g = Grid.read(cat, o)
+            # Clear DOA3-only 0x40 bit at offset +8 (ignored by DOA4 runtime but rejected by `doa2u_grid_writer`).
+            struct.pack_into("<I", cb, o + 8, g.header[8] & ~0x40)
             if g.pointers[5] and g.pointers[5] not in seen_ptrs:
                 seen_ptrs.add(g.pointers[5])
                 for col in collision_records(cat, g.pointers[5]):
                     if col["bone"] in basis:
-                        nv = _transform_collider_values(col["shape"], col["values"], basis[col["bone"]])
+                        new_shape, nv = _transform_collider_values(col["shape"], col["values"], basis[col["bone"]])
+                        cb[col["offset"] + 1] = new_shape
                         struct.pack_into("<6f", cb, col["offset"] + 4, *nv)
             if g.header[2] in basis:
                 rb = basis[g.header[2]]
+                bias_old = regular_bias(cat, g)[0] if (g.pointers[2] and g.pointers[2] not in seen_ptrs) else None
                 axis_old = cb[o + 1]
+                axis_new = axis_old
                 if axis_old in (0, 1, 2):
                     axis_new = int(np.abs(rb[:, axis_old]).argmax())
                     cb[o + 1] = axis_new
                     c5 = struct.unpack_from("<f", cb, o + 0x0C + 5 * 4)[0]
                     struct.pack_into("<f", cb, o + 0x0C + 5 * 4, float(c5 * float(rb[axis_new, axis_old])))
+                if bias_old is not None:
+                    seen_ptrs.add(g.pointers[2])
+                    r64 = rb.astype(np.float64)
+                    new_angles = []
+                    for vec in bias_old:
+                        rv = r64 @ np.array(vec, dtype=np.float64)
+                        y, x = (rv[1], rv[2]) if axis_new == 0 else ((rv[2], rv[0]) if axis_new == 1 else (rv[1], rv[0]))
+                        ang = round(math.atan2(y, x) * 65536.0 / math.tau) - (0x4000 if axis_new else 0)
+                        new_angles.append(((ang + 0x8000) & 0xFFFF) - 0x8000)
+                    struct.pack_into(f"<{len(new_angles)}i", cb, g.pointers[2], *new_angles)
+                if g.pointers[8] and g.pointers[8] not in seen_ptrs:
+                    seen_ptrs.add(g.pointers[8])
+                    p8_ax, cx, cy, limit, mn, mx, _a, _b, _pmin, _pmax, step, unused, _mult = struct.unpack_from(
+                        "<I2fi2f2B6x5f", cb, g.pointers[8]
+                    )
+                    if p8_ax in (0, 1, 2):
+                        p8_new_ax = int(np.abs(rb[:, p8_ax]).argmax())
+                        pt = np.zeros(3, dtype=np.float64)
+                        pt[list(_CROSS_PLANES[p8_ax])] = (cx, cy)
+                        pt = rb.astype(np.float64) @ pt
+                        nc = _CROSS_PLANES[p8_new_ax]
+                        step_new = float(step * float(rb[p8_new_ax, p8_ax]))
+                        struct.pack_into(
+                            "<I2fi2f2B6x5f",
+                            cb,
+                            g.pointers[8],
+                            p8_new_ax,
+                            float(pt[nc[0]]),
+                            float(pt[nc[1]]),
+                            limit,
+                            mn,
+                            mx,
+                            0,
+                            0,
+                            1000.0,
+                            1001.0,
+                            step_new,
+                            unused,
+                            0.0,
+                        )
                 if g.pointers[3] and g.pointers[3] not in seen_ptrs:
                     seen_ptrs.add(g.pointers[3])
                     for ci in range(g.columns):
@@ -1387,8 +1787,16 @@ def _prepare_doa3_conversion(config_path):
 
     xpr = Doa3Xpr(decoded["xpr"])
     cat = Doa3Cat(decoded["cat"])
+    basis_bones = set(_BONE_BASIS_ROWS)
+    pose_mats = None
+    if any(
+        e["tag"] == 1 and cat.data[e["offset"] + 3] != 0 and cat.data[e["offset"] + 1] in basis_bones
+        for e in cat.directory
+    ):
+        pose_res = machine.pose(cfg["character"], [0.0] * 44)
+        pose_mats = pose_res["matrices"] if isinstance(pose_res, dict) else pose_res
     resolved, validation = machine.bind(xpr, cat, cfg["character"])
-    canon_xpr, canon_cat = _canonicalize_pair_bytes(resolved, decoded["cat"])
+    canon_xpr, canon_cat = _canonicalize_pair_bytes(resolved, decoded["cat"], pose_mats=pose_mats)
     (out / f"{asset}.xpr").write_bytes(canon_xpr)
     (out / f"{asset}-resolved.xpr").write_bytes(canon_xpr)
     (out / f"{asset}.cat").write_bytes(canon_cat)
@@ -1458,18 +1866,25 @@ def _prepare_doa3_conversion(config_path):
 
 def _run_body_writer_patched(remaining, pivot):
     """Execute `doa2u_body_writer.py`, stripping eye-bone vertex shift when `pivot=True`."""
-    loader = pkgutil.get_loader("doa2u_body_writer")
+    spec = importlib.util.find_spec("doa2u_body_writer")
+    loader = spec.loader if spec is not None else None
     if loader is None or not hasattr(loader, "get_source"):
         raise RuntimeError("Could not locate doa2u_body_writer source in engine.zip")
     source_text = loader.get_source("doa2u_body_writer")
     if pivot:
-        source_text = patch_source(source_text)
+        try:
+            code = patch_source(source_text, "doa2u_body_writer.py")
+        except PivotRefused as exc:
+            sys.stderr.write(f"{exc}\n")
+            sys.exit(REFUSED_EXIT)
         print("pivot: shift removed on eyes (17, 21) via AST patch", flush=True)
+    else:
+        code = compile(source_text, "doa2u_body_writer.py", "exec", dont_inherit=True)
     mod = importlib.util.module_from_spec(importlib.machinery.ModuleSpec("doa2u_body_writer", loader=None))
     mod.__file__ = "doa2u_body_writer.py"
     sys.modules["doa2u_body_writer"] = mod
     sys.argv = ["doa2u_body_writer", *remaining]
-    exec(compile(source_text, "doa2u_body_writer.py", "exec"), mod.__dict__)
+    exec(code, mod.__dict__)
     mod.main()
 
 

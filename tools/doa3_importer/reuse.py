@@ -1,140 +1,141 @@
-"""Content-addressed conversion reuse store and input/worker fingerprinting for DOA3.
-
-Keys each conversion by DOA3 worker/native/format script hashes, read-only engine
-package/zip digests, DOA3 source folder (`loadfile.afs` + `Default.xbe`) + DOA4 game
-archive digests, route (`editor` or `pivot`), and canonicalized recipe fields.
-"""
-from concurrent.futures import ThreadPoolExecutor
+"""Content-addressed conversion reuse store and per-attempt cleanup for DOA3. Standard library only."""
+import concurrent.futures
 import fnmatch
 import hashlib
 import json
 import os
+import re
 import shutil
-import stat
-import threading
+import time
+import uuid
 
 from . import sources
 
-KEY_VERSION = 1
+ENTRY = "entry.json"
+FORMAT = 1
 ENGINE_FILES = ("package.json", "engine.zip")
 GAME_FILES = ("default.xex", "chrone.afs", "chrtwo.afs", "chrthree.afs")
 DOA3_FILES = (sources.AFS_FILE,)
-RUNTIME_REQUIRED = ("doa2u-surface.bin", "package.json")
 SCRIPT = os.path.abspath(os.path.join(os.path.dirname(__file__), "doa3_worker.py"))
-_HELPER_DEPS = ("doa3_native.py", "doa3_formats.py")
+_HELPER_DEPS = ("doa3_native.py", "doa3_formats.py", "sources.py")
 _VOLATILE_RECIPE_KEYS = ("game_directory", "source_directory", "source_executable")
-_BUF = 1 << 20
+_KEY = re.compile(r"[0-9a-f]{64}\Z")
+RENAME_TRIES, RENAME_WAIT = 20, 0.25
+HASH_WORKERS = min(8, os.cpu_count() or 1)
+FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
 
 def _sha256(path):
     """Stream-hash a regular file as lowercase SHA-256 hex."""
     h = hashlib.sha256()
-    with open(path, "rb") as stream:
-        while True:
-            chunk = stream.read(_BUF)
-            if not chunk:
-                break
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
 
 
-def _hash_map(items, max_workers=None):
-    """Hash `(key, path)` entries cleanly, threading when multiple files exist."""
-    pairs = list(items)
-    if not pairs:
-        return {}
-    workers = min(max_workers or len(pairs), len(pairs), 8)
-    if workers <= 1:
-        return {k: _sha256(p) for k, p in pairs}
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = {k: pool.submit(_sha256, p) for k, p in pairs}
-        return {k: fut.result() for k, fut in futs.items()}
+def _copy(src, dst):
+    """Copy a regular file into the store (test seam)."""
+    shutil.copyfile(src, dst)
+
+
+def _rename_folder(src, dst):
+    """Atomically rename `src` to `dst`, retrying brief Windows `PermissionError` holds."""
+    for attempt in range(RENAME_TRIES):
+        try:
+            os.rename(src, dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == RENAME_TRIES - 1:
+                raise
+            time.sleep(RENAME_WAIT)
 
 
 def is_link_or_junction(path):
-    """Return True if `path` is a symlink or Windows NTFS reparse point / junction."""
+    """True for a symbolic link, Windows directory junction, or other reparse point."""
+    if os.path.islink(path):
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None and isjunction(path):
+        return True
     try:
         st = os.lstat(path)
     except OSError:
         return False
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-    attrs = getattr(st, "st_file_attributes", 0)
-    return bool(reparse and (attrs & reparse))
+    return bool(getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 def remove_path(path):
-    """Remove a file, symlink/junction, or directory tree without traversing junctions."""
-    if not os.path.lexists(path):
-        return
-    if is_link_or_junction(path) or not os.path.isdir(path):
+    """Remove a file or directory tree (without traversing junctions), retrying Windows holds."""
+    for attempt in range(RENAME_TRIES):
         try:
-            os.chmod(path, 0o666)
-        except OSError:
-            pass
-        if os.path.isdir(path):
-            os.rmdir(path)
-        else:
-            os.unlink(path)
-        return
-    for name in os.listdir(path):
-        remove_path(os.path.join(path, name))
-    try:
-        os.chmod(path, 0o777)
-    except OSError:
-        pass
-    os.rmdir(path)
+            if os.path.isdir(path) and not is_link_or_junction(path):
+                shutil.rmtree(path)
+            elif os.path.lexists(path):
+                os.remove(path)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == RENAME_TRIES - 1:
+                raise
+            time.sleep(RENAME_WAIT)
 
 
-def clean_attempt(path):
-    """Ensure `path` does not exist prior to a fresh worker attempt."""
-    if os.path.lexists(path):
-        remove_path(path)
+def _pin(path):
+    return {"size": os.path.getsize(path), "sha256": _sha256(path)}
+
+
+def _parallel_map(fn, items, max_workers=None):
+    """Apply `fn` across `items` in order, threading when multiple items and workers exist."""
+    items = list(items)
+    workers = HASH_WORKERS if max_workers is None else max_workers
+    if workers < 1:
+        raise ValueError("max_workers must be greater than 0")
+    if workers == 1 or len(items) <= 1:
+        return [fn(item) for item in items]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(items))) as pool:
+        futures = [pool.submit(fn, item) for item in items]
+        return [f.result() for f in futures]
 
 
 def engine_fingerprint(engine_dir, max_workers=None):
-    """Digest the read-only conversion engine (`_internal/package.json`, `engine.zip`, internal files)."""
-    root = os.path.abspath(engine_dir)
-    internal = os.path.join(root, "_internal")
+    """Return SHA-256 hex digest over sorted `[rel, size, sha256]` of `<engine>/_internal`."""
+    internal = os.path.join(os.path.abspath(engine_dir), "_internal")
     for name in ENGINE_FILES:
         path = os.path.join(internal, name)
         if not os.path.isfile(path):
-            raise FileNotFoundError(f"Engine bundle missing _internal/{name} in {root}")
-
+            raise FileNotFoundError(2, "not found in the editor engine folder", path)
     items = []
-    for cur, dirs, files in os.walk(internal):
-        dirs[:] = sorted(d for d in dirs if d != "__pycache__" and not fnmatch.fnmatchcase(d.lower(), "*.tmp*"))
-        for fname in sorted(files):
-            if fname.endswith(".pyc") or fnmatch.fnmatchcase(fname.lower(), "*.tmp*"):
+    for folder, dirs, files in os.walk(internal):
+        dirs[:] = [d for d in dirs if d != "__pycache__" and not fnmatch.fnmatchcase(d.lower(), "*.tmp*")]
+        for name in files:
+            if name.endswith(".pyc") or fnmatch.fnmatchcase(name.lower(), "*.tmp*"):
                 continue
-            full = os.path.join(cur, fname)
-            rel = os.path.relpath(full, internal).replace("\\", "/")
-            items.append((rel, full))
-    return _hash_map(items, max_workers=max_workers)
+            path = os.path.join(folder, name)
+            items.append((os.path.relpath(path, internal).replace(os.sep, "/"), path))
+    items.sort(key=lambda item: item[0])
+    rows = _parallel_map(lambda item: [item[0], os.path.getsize(item[1]), _sha256(item[1])], items,
+                         max_workers=max_workers)
+    text = json.dumps(rows, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
 
 
 def input_pins(xbe, game_dir, doa3_folder, max_workers=None):
-    """Hash DOA3 `Default.xbe` + `loadfile.afs` and DOA4 game files."""
+    """Return `{name: {"size", "sha256"}}` of restored DOA3 XBE, DOA4 files, and DOA3 AFS archive."""
     items = [("xbe", os.path.abspath(xbe))]
     gdir = os.path.abspath(game_dir)
     ddir = os.path.abspath(doa3_folder)
-    for name in GAME_FILES:
-        items.append((name, os.path.join(gdir, name)))
-    for name in DOA3_FILES:
-        items.append((name, os.path.join(ddir, name)))
+    items.extend((name, os.path.join(gdir, name)) for name in GAME_FILES)
+    items.extend((name, os.path.join(ddir, name)) for name in DOA3_FILES)
     missing = [path for _, path in items if not os.path.isfile(path)]
     if missing:
         raise FileNotFoundError(f"Missing required input file(s): {', '.join(missing)}")
-    return _hash_map(items, max_workers=max_workers)
+    return dict(_parallel_map(lambda item: (item[0], _pin(item[1])), items, max_workers=max_workers))
 
 
 def command_hash(command):
-    """Hash worker script, ignoring trailing CLI option flags such as `--pivot`.
-
-    When targeting `doa3_worker.py`, also folds in `doa3_native.py` and `doa3_formats.py`
-    so shim or parser updates invalidate previously cached conversions.
-    """
+    """Hash the worker script in `command` (ignoring trailing `--flags`) plus DOA3 helper modules."""
     args = list(command)
     while len(args) > 1 and str(args[-1]).startswith("-"):
         args.pop()
@@ -143,113 +144,126 @@ def command_hash(command):
         base = os.path.dirname(SCRIPT)
         payload = {
             "worker": _sha256(SCRIPT),
-            "helpers": {
-                name: _sha256(os.path.join(base, name))
-                for name in _HELPER_DEPS
-            },
+            "helpers": {name: _sha256(os.path.join(base, name)) for name in _HELPER_DEPS},
         }
-        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        return hashlib.sha256(raw).hexdigest()
+        text = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        return hashlib.sha256(text.encode("ascii")).hexdigest()
     return _sha256(script)
 
 
 def _canonical_recipe(recipe):
     out = dict(recipe)
-    for key_name in _VOLATILE_RECIPE_KEYS:
-        out.pop(key_name, None)
+    for k in _VOLATILE_RECIPE_KEYS:
+        out.pop(k, None)
     return out
 
 
-def key(recipe, *, route, engine_pins, game_pins, cmd_hash):
-    """Compute a deterministic content-addressed reuse key hex digest."""
-    payload = {
-        "version": KEY_VERSION,
-        "route": route,
-        "engine": engine_pins,
-        "game": game_pins,
-        "command": cmd_hash,
-        "recipe": _canonical_recipe(recipe),
-    }
-    blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(blob).hexdigest()
+def key(recipe, route, conversion_version, engine_hashes, input_pins, command_hash):
+    """Compute canonical SHA-256 reuse key across recipe, route, conversion_version, engine, inputs, and command."""
+    payload = dict(
+        format=FORMAT,
+        recipe=_canonical_recipe(recipe),
+        route=route,
+        conversion_version=conversion_version,
+        engine_hashes=engine_hashes,
+        input_pins=input_pins,
+        command_hash=command_hash,
+    )
+    text = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
+def _rel_parts(rel):
+    parts = rel.split("/")
+    if not rel or rel.startswith("/") or any(p in ("", ".", "..") or "\\" in p or ":" in p for p in parts):
+        raise ValueError("not a plain relative output path: %r" % (rel,))
+    return parts
 
 
 class Store:
-    """Thread-safe on-disk reuse cache storing verified conversion `runtime/` trees."""
+    """Content-addressed reuse store `<root>/<key>/` holding verified outputs and `entry.json`."""
 
     def __init__(self, root):
         self.root = os.path.abspath(root)
-        os.makedirs(self.root, exist_ok=True)
-        self._lock = threading.Lock()
 
-    def entry_dir(self, key_hex):
-        return os.path.join(self.root, key_hex)
+    def folder(self, key):
+        if not isinstance(key, str) or not _KEY.match(key):
+            raise ValueError("not a reuse key: %r" % (key,))
+        return os.path.join(self.root, key)
 
-    def _valid_runtime(self, runtime_dir, target_asset):
-        if not os.path.isdir(runtime_dir) or is_link_or_junction(runtime_dir):
-            return False
-        required = (f"{target_asset}.tpr", f"{target_asset}.cat", *RUNTIME_REQUIRED)
-        for name in required:
-            p = os.path.join(runtime_dir, name)
-            if is_link_or_junction(p) or not os.path.isfile(p) or os.path.getsize(p) <= 0:
-                return False
+    def get(self, key):
+        """Return `dict(outputs={rel: path_in_store}, status, comparison, listed, note)` or None on miss/corruption."""
+        folder = self.folder(key)
         try:
-            with open(os.path.join(runtime_dir, "package.json"), "r", encoding="utf-8") as fh:
-                json.loads(fh.read())
-        except Exception:
-            return False
-        return True
-
-    def get(self, key_hex, target_asset, dest_dir):
-        """Materialize a valid cached `runtime/` directory into `dest_dir`, or return None."""
-        entry = self.entry_dir(key_hex)
-        meta_path = os.path.join(entry, "entry.json")
-        cached_rt = os.path.join(entry, "runtime")
-        with self._lock:
-            if not os.path.isfile(meta_path) or not self._valid_runtime(cached_rt, target_asset):
+            with open(os.path.join(folder, ENTRY), encoding="utf-8") as f:
+                entry = json.load(f)
+            if entry.get("format") != FORMAT or not isinstance(entry.get("outputs"), dict) or not entry["outputs"]:
                 return None
+            outputs = {}
+            for rel, rec in sorted(entry["outputs"].items()):
+                path = os.path.join(folder, *_rel_parts(rel))
+                if (
+                    is_link_or_junction(path)
+                    or not os.path.isfile(path)
+                    or os.path.getsize(path) != rec["size"]
+                    or _sha256(path) != rec["sha256"]
+                ):
+                    return None
+                outputs[rel] = path
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+        return dict(
+            outputs=outputs,
+            status=entry.get("status"),
+            comparison=entry.get("comparison"),
+            listed=entry.get("listed"),
+            note=entry.get("note"),
+        )
+
+    def put(self, key, outputs, **info):
+        """Atomically store `{rel: src_path}` outputs with size + SHA-256 verification and `entry.json`."""
+        dest = self.folder(key)
+        os.makedirs(self.root, exist_ok=True)
+        temp = os.path.join(self.root, ".tmp-%s-%s" % (key[:16], uuid.uuid4().hex[:8]))
+        try:
+            os.makedirs(temp)
+            recorded = {}
+            for rel, src in sorted(outputs.items()):
+                dst = os.path.join(temp, *_rel_parts(rel))
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                _copy(src, dst)
+                recorded[rel] = {"sha256": _sha256(dst), "size": os.path.getsize(dst)}
+            with open(os.path.join(temp, ENTRY), "w", encoding="utf-8") as f:
+                json.dump(dict(info, format=FORMAT, key=key, outputs=recorded), f, indent=1, sort_keys=True)
+                f.write("\n")
+            if os.path.lexists(dest):
+                remove_path(dest)
+            _rename_folder(temp, dest)
+        finally:
+            if os.path.lexists(temp):
+                shutil.rmtree(temp, ignore_errors=True)
+        return dict(
+            outputs={rel: os.path.join(dest, *_rel_parts(rel)) for rel in sorted(recorded)},
+            status=info.get("status"),
+            comparison=info.get("comparison"),
+            listed=info.get("listed"),
+            note=info.get("note"),
+        )
+
+
+def clean_attempt(folder, outputs):
+    """Remove every file under `folder` except those in `outputs` (`{rel: path}`), then remove empty dirs."""
+    keep = {os.path.normcase(os.path.abspath(p)) for p in outputs.values()}
+    removed = 0
+    for d, dirs, files in os.walk(folder, topdown=False):
+        for name in files:
+            path = os.path.join(d, name)
+            if os.path.normcase(os.path.abspath(path)) not in keep:
+                remove_path(path)
+                removed += 1
+        for name in dirs:
             try:
-                with open(meta_path, "r", encoding="utf-8") as fh:
-                    meta = json.loads(fh.read())
-            except Exception:
-                return None
-            dest_rt = os.path.join(dest_dir, "runtime")
-            clean_attempt(dest_rt)
-            os.makedirs(dest_rt, exist_ok=True)
-            for name in sorted(os.listdir(cached_rt)):
-                src = os.path.join(cached_rt, name)
-                if is_link_or_junction(src) or not os.path.isfile(src):
-                    continue
-                shutil.copy2(src, os.path.join(dest_rt, name))
-            if not self._valid_runtime(dest_rt, target_asset):
-                clean_attempt(dest_dir)
-                return None
-            return meta
-
-    def put(self, key_hex, attempt_dir, target_asset, metadata=None):
-        """Verify and atomically publish `attempt_dir/runtime` into the reuse store."""
-        src_rt = os.path.join(attempt_dir, "runtime")
-        if not self._valid_runtime(src_rt, target_asset):
-            return False
-        entry = self.entry_dir(key_hex)
-        stage = os.path.join(self.root, f".tmp_{key_hex}_{os.getpid()}_{threading.get_ident()}")
-        with self._lock:
-            if os.path.isfile(os.path.join(entry, "entry.json")) and self._valid_runtime(os.path.join(entry, "runtime"), target_asset):
-                return True
-            clean_attempt(stage)
-            stage_rt = os.path.join(stage, "runtime")
-            os.makedirs(stage_rt, exist_ok=True)
-            for name in sorted(os.listdir(src_rt)):
-                src = os.path.join(src_rt, name)
-                if is_link_or_junction(src) or not os.path.isfile(src):
-                    continue
-                shutil.copy2(src, os.path.join(stage_rt, name))
-            meta = {"key": key_hex, "target_asset": target_asset}
-            if metadata:
-                meta.update(metadata)
-            with open(os.path.join(stage, "entry.json"), "w", encoding="utf-8") as fh:
-                json.dump(meta, fh, indent=2, sort_keys=True)
-                fh.write("\n")
-            clean_attempt(entry)
-            os.replace(stage, entry)
-        return True
+                os.rmdir(os.path.join(d, name))
+            except OSError:
+                pass
+    return removed

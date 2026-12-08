@@ -1,28 +1,42 @@
-"""Parallel DOA3-to-DOA4 conversion driver and route dispatcher."""
-from concurrent.futures import ThreadPoolExecutor, as_completed
+"""Parallel DOA3-to-DOA4 conversion driver and route dispatcher. Standard library only."""
+import concurrent.futures
+import copy
 import ctypes
 import hashlib
 import json
 import math
 import os
+import re
 import subprocess
-import sys
+import time
+import uuid
 
-from . import doa3_native, reuse, sources
+from . import ImportRefused, doa3_native, sources
+from . import reuse as _reuse
 
 WORKER = os.path.abspath(os.path.join(os.path.dirname(__file__), "doa3_worker.py"))
 PYTHON_FLAGS = ("-X", "utf8", "-E", "-s", "-B")
-WORKER_PEAK = 660 * 1024 * 1024
-MAX_SLOTS = 8
 MAX_PARALLEL = 2
+MAX_SLOTS = 8
+WORKER_PEAK = 660 * 1024 * 1024
+CORE_RESERVE = 2
+RAM_SHARE = 0.5
 ROUTES = ("editor", "pivot")
-STRIP_ENV = (
+SAME = "same as the known copy"
+DIFFERS = "differs from the known copy"
+NO_KNOWN_COPY = "no known copy: comparison not made"
+LOG_TAIL = 15
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_BIN = re.compile(r"runtime/doa2u-[^/]+\.bin\Z")
+_HEX64 = re.compile(r"[0-9a-fA-F]{64}\Z")
+DROP_ENV = (
     "PYTHONPATH",
     "PYTHONHOME",
     "PYTHONSTARTUP",
     "PYTHONCASEOK",
     "PYTHONNOUSERSITE",
     "PYTHONUSERBASE",
+    "DOA4_EDITOR_AFS_OWNER",
 )
 SINGLE_THREAD_ENV = {
     "OMP_NUM_THREADS": "1",
@@ -32,40 +46,45 @@ SINGLE_THREAD_ENV = {
     "VECLIB_MAXIMUM_THREADS": "1",
     "BLIS_NUM_THREADS": "1",
 }
-_BUF = 1 << 20
+EXPECTED_SHAPE = 'the expected-hash list is not {"format": 2, "outputs": {asset: {route: {path: sha256}}}}'
 
 
 def slot_count(cores, free_ram, worker_peak=WORKER_PEAK):
-    """Compute safe parallel worker slot count from CPU cores and available RAM."""
-    cpu_bound = max(1, int(cores) - 2)
-    ram_bound = max(1, math.floor(float(free_ram) * 0.5 / float(worker_peak)))
-    return max(1, min(cpu_bound, ram_bound, MAX_SLOTS))
+    """Compute safe parallel worker slot count from CPU cores and available physical RAM."""
+    return max(1, min(int(cores) - CORE_RESERVE, math.floor(float(free_ram) * RAM_SHARE / float(worker_peak)), MAX_SLOTS))
 
 
 def free_ram():
-    """Return available physical system RAM in bytes on Windows (or safe fallback)."""
-    class _MemStatus(ctypes.Structure):
+    """Return available physical RAM in bytes on Windows (raises OSError cleanly elsewhere)."""
+    if not hasattr(ctypes, "windll"):
+        raise OSError("GlobalMemoryStatusEx requires Windows ctypes.windll")
+
+    class _MemoryStatusEx(ctypes.Structure):
         _fields_ = [
             ("dwLength", ctypes.c_uint32),
             ("dwMemoryLoad", ctypes.c_uint32),
-            ("ullTotalPhys", ctypes.c_uint64),
-            ("ullAvailPhys", ctypes.c_uint64),
-            ("ullTotalPageFile", ctypes.c_uint64),
-            ("ullAvailPageFile", ctypes.c_uint64),
-            ("ullTotalVirtual", ctypes.c_uint64),
-            ("ullAvailVirtual", ctypes.c_uint64),
-            ("sullAvailExtendedVirtual", ctypes.c_uint64),
+        ] + [
+            (name, ctypes.c_uint64)
+            for name in (
+                "ullTotalPhys",
+                "ullAvailPhys",
+                "ullTotalPageFile",
+                "ullAvailPageFile",
+                "ullTotalVirtual",
+                "ullAvailVirtual",
+                "ullAvailExtendedVirtual",
+            )
         ]
 
-    status = _MemStatus()
-    status.dwLength = ctypes.sizeof(_MemStatus)
-    if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-        return int(status.ullAvailPhys)
-    return 4 * 1024 * 1024 * 1024
+    status = _MemoryStatusEx()
+    status.dwLength = ctypes.sizeof(_MemoryStatusEx)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        raise OSError("GlobalMemoryStatusEx failed")
+    return int(status.ullAvailPhys)
 
 
 def machine():
-    """Return `(cores, available_ram_bytes)` for the current host."""
+    """Return `(cpu_count, free_ram_bytes)` for the current host."""
     return (os.cpu_count() or 1, free_ram())
 
 
@@ -73,292 +92,503 @@ def route_for(character, route=None):
     """Resolve conversion route (`editor` or `pivot`) for a DOA4 character index."""
     if route is not None:
         if route not in ROUTES:
-            raise ValueError(f"Unsupported conversion route {route!r}")
+            raise ImportRefused("route=%r" % (route,), "is not 'editor' or 'pivot'")
         return route
     return "pivot" if character in doa3_native.PIVOT_CHARACTERS else "editor"
 
 
 def default_worker_command(python_exe, worker_py=WORKER):
-    """Return isolated command list for editor-route DOA3 conversion."""
+    """Return isolated command prefix for editor-route DOA3 conversion."""
     return [os.path.abspath(python_exe), *PYTHON_FLAGS, os.path.abspath(worker_py)]
 
 
 def default_pivot_command(python_exe, worker_py=WORKER):
-    """Return isolated command list for pivot-route (eye-shift removed) DOA3 conversion."""
+    """Return isolated command prefix for pivot-route (eye-shift removed) DOA3 conversion."""
     return [os.path.abspath(python_exe), *PYTHON_FLAGS, os.path.abspath(worker_py), "--pivot"]
 
 
-def worker_environment(extra=None):
-    """Build sanitized isolated environment with single-thread BLAS caps."""
-    env = {k: v for k, v in os.environ.items() if k not in STRIP_ENV}
+def worker_environment(extra=None, *, base=None, editor_exe=None, cache_dir=None):
+    """Build sanitized isolated environment with single-thread BLAS caps and optional editor keys."""
+    src = os.environ if base is None else base
+    drop = {k.upper() for k in DROP_ENV}
+    env = {k: v for k, v in src.items() if k.upper() not in drop}
     if extra:
         for k, v in extra.items():
-            if k not in STRIP_ENV:
+            if k.upper() not in drop:
                 env[k] = str(v)
     env["PYTHONNOUSERSITE"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONUTF8"] = "1"
+    if editor_exe is not None:
+        env["DOA4_EDITOR_EXE"] = str(editor_exe)
+    if cache_dir is not None:
+        env["DOA4_EDITOR_CACHE"] = str(cache_dir)
     env.update(SINGLE_THREAD_ENV)
     return env
 
 
 def recipe_input(recipe, *, game_dir, doa3_dir, source_executable):
-    """Inject resolved read-only game and executable paths into a recipe copy."""
-    out = json.loads(json.dumps(recipe))
-    out["game_directory"] = os.path.abspath(game_dir)
+    """Inject resolved DOA4/DOA3 paths and `upper_arm_frame` into a recipe copy."""
+    out = copy.deepcopy(recipe)
     out["source_directory"] = os.path.abspath(doa3_dir)
+    out["upper_arm_frame"] = "whole_arm"
+    out["game_directory"] = os.path.abspath(game_dir)
     out["source_executable"] = os.path.abspath(source_executable)
     return out
 
 
-def load_expected(path):
-    """Load an optional expected SHA-256 manifest from JSON."""
-    if not path or not os.path.isfile(path):
-        return {}
-    with open(path, "r", encoding="utf-8") as fh:
-        return json.loads(fh.read())
+def _attempt_dir(cache, asset, n):
+    return os.path.join(cache, "%s-%d-%s" % (asset, n, uuid.uuid4().hex[:8]))
 
 
-def write_expected(path, expected):
-    """Write an expected SHA-256 manifest cleanly to JSON."""
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(expected, fh, indent=2, sort_keys=True)
-        fh.write("\n")
+def check_attempt_dir(folder, cache):
+    """Refuse unless `folder` resolves strictly inside `cache` and does not already exist."""
+    real = os.path.normcase(os.path.realpath(folder))
+    root = os.path.normcase(os.path.realpath(cache))
+    if real == root:
+        raise ImportRefused(folder, "is the cache folder itself")
+    try:
+        inside = os.path.commonpath([real, root]) == root
+    except ValueError:
+        inside = False
+    if not inside:
+        raise ImportRefused(folder, "is not inside the cache folder " + cache)
+    if os.path.lexists(folder):
+        raise ImportRefused(folder, "already exists (each attempt needs a fresh folder)")
 
 
-def _file_sha256(path):
+def _end_tree(proc):
+    """Terminate a timed-out worker process and any native-probe grandchildren (`taskkill /T /F` on Windows)."""
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=NO_WINDOW,
+            )
+        except OSError:
+            pass
+    if proc.poll() is None:
+        proc.kill()
+    try:
+        proc.wait(30)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _log_tail(log):
+    try:
+        with open(log, "rb") as f:
+            text = f.read().decode("utf-8", "replace")
+    except OSError as e:
+        return "(import.log unreadable: %s)" % e
+    return "\n".join(text.splitlines()[-LOG_TAIL:])
+
+
+def _sha256(path):
     h = hashlib.sha256()
-    with open(path, "rb") as stream:
-        while True:
-            chunk = stream.read(_BUF)
-            if not chunk:
-                break
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
 
 
-def output_files(attempt_dir, target_asset):
-    """Inspect `<attempt_dir>/runtime` outputs and return `{filename: {path, sha256, size}}`."""
-    rt_dir = os.path.join(attempt_dir, "runtime")
-    required = [f"{target_asset}.tpr", f"{target_asset}.cat", "doa2u-surface.bin", "package.json"]
-    if not os.path.isdir(rt_dir):
-        raise FileNotFoundError(f"Missing runtime output directory: {rt_dir}")
-    files = {}
-    for name in sorted(set(required) | set(os.listdir(rt_dir))):
-        full = os.path.join(rt_dir, name)
-        if name in required and (reuse.is_link_or_junction(full) or not os.path.isfile(full) or os.path.getsize(full) <= 0):
-            raise FileNotFoundError(f"Missing or invalid runtime artifact: {full}")
-        if os.path.isfile(full) and not reuse.is_link_or_junction(full):
-            files[name] = {
-                "path": full,
-                "sha256": _file_sha256(full),
-                "size": os.path.getsize(full),
-            }
-    return files
+def _check_outputs(build, target):
+    """Verify `runtime/package.json` (`upper_arm_frame == 'whole_arm'`), `.tpr`, `.cat`, and `doa2u-surface.bin`."""
+    runtime = os.path.join(build, "runtime")
+    package = os.path.join(runtime, "package.json")
+    if _reuse.is_link_or_junction(package) or not os.path.isfile(package):
+        return "exit code 0 but %s is missing" % package
+    try:
+        with open(package, encoding="utf-8") as f:
+            frame = json.load(f).get("upper_arm_frame")
+    except (OSError, ValueError, AttributeError) as e:
+        return "%s does not parse (%s)" % (package, e)
+    if frame != "whole_arm":
+        return "package.json upper_arm_frame is %r, not 'whole_arm'" % (frame,)
+    for name in (target + ".tpr", target + ".cat", "doa2u-surface.bin"):
+        p = os.path.join(runtime, name)
+        if _reuse.is_link_or_junction(p) or not os.path.isfile(p) or os.path.getsize(p) <= 0:
+            return "exit code 0 but %s is missing" % p
+    return None
 
 
-def compare(outputs, expected_entry):
-    """Compare generated `outputs` against an expected entry (`ok`, `ok-differs`, `missing`)."""
-    if not expected_entry:
-        return "missing"
-    for name, want_hash in expected_entry.items():
-        got = outputs.get(name)
-        if got is None or got["sha256"] != want_hash:
-            return "ok-differs"
-    return "ok"
-
-
-def _run_subprocess(cmd, recipe_path, out_dir, env, timeout):
-    reuse.clean_attempt(out_dir)
-    proc_env = worker_environment(env)
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-    proc = subprocess.run(
-        [*cmd, "--build", recipe_path, "--output", out_dir],
-        env=proc_env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        creationflags=flags,
-    )
-    if proc.returncode != 0:
-        tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-12:]
-        raise RuntimeError(f"worker exited {proc.returncode}: " + " | ".join(tail))
-
-
-def _resolve_command(engine_dir, chosen_route, worker_command, pivot_command):
-    python_exe = os.path.join(os.path.abspath(engine_dir), "_internal", "python", "python.exe")
-    if chosen_route == "pivot":
-        return list(pivot_command) if pivot_command is not None else default_pivot_command(python_exe)
-    return list(worker_command) if worker_command is not None else default_worker_command(python_exe)
-
-
-def _convert_one(
-    idx,
-    raw_recipe,
-    *,
-    engine_dir,
-    cache_dir,
-    game_dir,
-    doa3_dir,
-    source_executable,
-    worker_command,
-    pivot_command,
-    expected_map,
-    timeout,
-    env,
-    route,
-    reuse_store,
-    engine_pins,
-    input_pin_map,
-):
-    asset = raw_recipe["source"]["asset"]
-    target_asset = raw_recipe["target"]["asset"]
-    character = raw_recipe["source"]["character"]
-    chosen_route = route_for(character, route)
-    cmd = _resolve_command(engine_dir, chosen_route, worker_command, pivot_command)
-    full_recipe = recipe_input(
-        raw_recipe,
-        game_dir=game_dir,
-        doa3_dir=doa3_dir,
-        source_executable=source_executable,
-    )
-
-    asset_root = os.path.join(cache_dir, asset)
-    os.makedirs(asset_root, exist_ok=True)
-    recipe_path = os.path.join(asset_root, "recipe.json")
-    with open(recipe_path, "w", encoding="utf-8") as fh:
-        json.dump(full_recipe, fh, indent=2)
-        fh.write("\n")
-
-    final_dir = os.path.join(asset_root, "runtime")
-    reuse_key = None
-    if reuse_store is not None:
-        cmd_h = reuse.command_hash(cmd)
-        reuse_key = reuse.key(
-            full_recipe,
-            route=chosen_route,
-            engine_pins=engine_pins,
-            game_pins=input_pin_map,
-            cmd_hash=cmd_h,
+def output_files(build, target):
+    """Return `{rel: abs_path}` for `runtime/<target>.tpr`, `.cat`, and `runtime/doa2u-*.bin` (never package.json)."""
+    runtime = os.path.join(build, "runtime")
+    names = [
+        n
+        for n in (target + ".tpr", target + ".cat")
+        if os.path.isfile(os.path.join(runtime, n)) and not _reuse.is_link_or_junction(os.path.join(runtime, n))
+    ]
+    if os.path.isdir(runtime) and not _reuse.is_link_or_junction(runtime):
+        names += sorted(
+            n
+            for n in os.listdir(runtime)
+            if _BIN.match("runtime/" + n)
+            and os.path.isfile(os.path.join(runtime, n))
+            and not _reuse.is_link_or_junction(os.path.join(runtime, n))
         )
-        hit = reuse_store.get(reuse_key, target_asset, asset_root)
-        if hit is not None:
-            try:
-                outputs = output_files(asset_root, target_asset)
-                exp_entry = expected_map.get(asset) if expected_map else None
-                cmp_status = compare(outputs, exp_entry) if exp_entry else "ok"
-                return {
-                    "index": idx,
-                    "asset": asset,
-                    "target": target_asset,
-                    "character": character,
-                    "route": chosen_route,
-                    "status": cmp_status,
-                    "ok": True,
-                    "out_dir": asset_root,
-                    "runtime_dir": final_dir,
-                    "outputs": outputs,
-                    "attempts": 0,
-                    "from_reuse": True,
-                    "error": None,
-                    "recipe": full_recipe,
-                }
-            except Exception:
-                pass
+    return {"runtime/" + n: os.path.join(runtime, n) for n in names}
 
-    attempts = 0
-    last_err = None
-    exp_entry = expected_map.get(asset) if expected_map else None
-    max_runs = 2
 
-    while attempts < max_runs:
-        attempts += 1
-        attempt_dir = os.path.join(asset_root, f"attempt_{attempts}")
-        try:
-            _run_subprocess(cmd, recipe_path, attempt_dir, env, timeout)
-            outputs = output_files(attempt_dir, target_asset)
-        except Exception as exc:
-            last_err = str(exc)
-            if attempts < max_runs:
+def load_expected(expected):
+    """Load Format-2 expected hashes `{(asset, route): {rel: sha256}}` or `{}` when `expected` is None/absent."""
+    if expected is None or not os.path.isfile(expected):
+        return {}
+    try:
+        with open(expected, encoding="utf-8") as f:
+            value = json.load(f)
+    except (OSError, ValueError) as e:
+        raise ImportRefused(expected, "the expected-hash list does not parse (%s)" % e)
+    if not isinstance(value, dict):
+        raise ImportRefused(expected, EXPECTED_SHAPE)
+    if "format" not in value:
+        raise ImportRefused(expected, 'the expected-hash list has no "format": 2')
+    if type(value["format"]) is not int or value["format"] != 2:
+        raise ImportRefused(expected, "the expected-hash list is format %s, not 2" % json.dumps(value["format"]))
+    outputs = value.get("outputs")
+    if not isinstance(outputs, dict) or not all(
+        isinstance(routes, dict) and all(isinstance(listed, dict) for listed in routes.values())
+        for routes in outputs.values()
+    ):
+        raise ImportRefused(expected, EXPECTED_SHAPE)
+    out = {}
+    for asset in sorted(outputs):
+        for route in sorted(outputs[asset]):
+            if route not in ROUTES:
+                raise ImportRefused(expected, "%s: route '%s' is not 'editor' or 'pivot'" % (asset, route))
+            listed = out[(asset, route)] = {}
+            for rel in sorted(outputs[asset][route]):
+                digest = outputs[asset][route][rel]
+                if not isinstance(digest, str) or not _HEX64.match(digest):
+                    raise ImportRefused(
+                        expected, "%s %s %s: not a SHA-256 (64 hex digits) in the expected-hash list" % (asset, route, rel)
+                    )
+                listed[rel] = digest.lower()
+    return out
+
+
+def write_expected(reports, path):
+    """Atomically write Format-2 expected-hash JSON from `convert()` reports for all `status == 'ok'` entries."""
+    outputs, seen, written, not_written = {}, set(), [], []
+    for report in reports:
+        for e in report["recipes"]:
+            key = (e["asset"], e["route"])
+            if key in seen:
+                raise ImportRefused(path, "%s %s is in the reports twice" % key)
+            seen.add(key)
+            if e["status"] != "ok":
+                not_written.append({"asset": e["asset"], "route": e["route"], "status": e["status"]})
                 continue
-            return {
-                "index": idx,
-                "asset": asset,
-                "target": target_asset,
-                "character": character,
-                "route": chosen_route,
-                "status": "failed",
-                "ok": False,
-                "out_dir": attempt_dir,
-                "runtime_dir": None,
-                "outputs": {},
-                "attempts": attempts,
-                "from_reuse": False,
-                "error": last_err,
-                "recipe": full_recipe,
+            outputs.setdefault(e["asset"], {})[e["route"]] = {
+                rel: _sha256(p) for rel, p in sorted(e["outputs"].items())
             }
+            written.append(key)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    temp = path + ".tmp%d" % os.getpid()
+    try:
+        with open(temp, "w", encoding="utf-8") as f:
+            json.dump({"format": 2, "outputs": outputs}, f, indent=1, sort_keys=True)
+            f.write("\n")
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.remove(temp)
+    return {"written": sorted(written), "not_written": not_written}
 
-        cmp_status = compare(outputs, exp_entry) if exp_entry else "ok"
-        if cmp_status == "ok-differs" and attempts < max_runs:
-            last_err = "output differs from expected manifest; reconverting once"
-            continue
 
-        # Publish verified attempt runtime (and logs if present) cleanly under asset_root.
-        for sub in ("runtime", "logs"):
-            src_sub = os.path.join(attempt_dir, sub)
-            dst_sub = os.path.join(asset_root, sub)
-            reuse.clean_attempt(dst_sub)
-            if os.path.isdir(src_sub):
-                os.replace(src_sub, dst_sub)
-        for extra_file in ("package.json", "inspection.json", "build.json"):
-            ef = os.path.join(attempt_dir, extra_file)
-            if os.path.isfile(ef):
-                os.replace(ef, os.path.join(asset_root, extra_file))
-        outputs = output_files(asset_root, target_asset)
-        if reuse_store is not None and reuse_key is not None and cmp_status == "ok":
-            reuse_store.put(
-                reuse_key,
-                asset_root,
-                target_asset,
-                metadata={"asset": asset, "character": character, "route": chosen_route},
+def compare(build, target, listed):
+    """Compare actual whitelisted outputs under `build/runtime` against `listed` (`{rel: sha256}` or None)."""
+    if listed is None:
+        return dict(result=NO_KNOWN_COPY, differing=[], ignored=[])
+    keep = {"runtime/%s.tpr" % target, "runtime/%s.cat" % target}
+
+    def whitelisted(rel):
+        return rel in keep or bool(_BIN.match(rel))
+
+    actual = {rel: _sha256(path) for rel, path in output_files(build, target).items()}
+    ignored = sorted(rel for rel in listed if not whitelisted(rel))
+    paths = set(actual) | {rel for rel in listed if whitelisted(rel)}
+    differing = sorted(rel for rel in paths if actual.get(rel) != listed.get(rel))
+    return dict(result=DIFFERS if differing else SAME, differing=differing, ignored=ignored)
+
+
+def _run_attempt(job, folder):
+    started = time.monotonic()
+    run = dict(folder=folder, exit_code=None, seconds=0.0, reason=None, comparison=None, outputs={})
+    try:
+        check_attempt_dir(folder, job["cache"])
+        os.makedirs(folder)
+        recipe_path = os.path.join(folder, "recipe-input.json")
+        with open(recipe_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps(job["spec"], indent=2))
+    except (ImportRefused, OSError) as e:
+        run["reason"] = "could not prepare the attempt folder (%s)" % e
+        run["seconds"] = time.monotonic() - started
+        return run
+
+    build = os.path.join(folder, "build")
+    log = os.path.join(folder, "import.log")
+    argv = [*job["command"], "--build", recipe_path, "--output", build]
+    try:
+        with open(log, "wb") as out:
+            try:
+                proc = subprocess.Popen(
+                    argv,
+                    cwd=job["cwd"],
+                    env=job["env"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=out,
+                    stderr=subprocess.STDOUT,
+                    creationflags=NO_WINDOW,
+                )
+            except OSError as e:
+                run["reason"] = "could not start the worker (%s)" % e
+            else:
+                try:
+                    run["exit_code"] = proc.wait(job["timeout"])
+                except subprocess.TimeoutExpired:
+                    _end_tree(proc)
+                    run["reason"] = "timeout after %g s" % job["timeout"]
+    except OSError as e:
+        run["reason"] = "could not write %s (%s)" % (log, e)
+
+    if run["reason"] is None:
+        if run["exit_code"] != 0:
+            run["reason"] = "worker exit code %d; last lines of %s:\n%s\n(step logs: %s)" % (
+                run["exit_code"],
+                log,
+                _log_tail(log),
+                os.path.join(build, "logs"),
             )
-        reuse.clean_attempt(attempt_dir)
-        return {
-            "index": idx,
-            "asset": asset,
-            "target": target_asset,
-            "character": character,
-            "route": chosen_route,
-            "status": cmp_status,
-            "ok": True,
-            "out_dir": asset_root,
-            "runtime_dir": final_dir,
-            "outputs": outputs,
-            "attempts": attempts,
-            "from_reuse": False,
-            "error": None,
-            "recipe": full_recipe,
-        }
+        else:
+            run["reason"] = _check_outputs(build, job["target"])
+    run["seconds"] = time.monotonic() - started
+    return run
 
-    return {
-        "index": idx,
-        "asset": asset,
-        "target": target_asset,
-        "character": character,
-        "route": chosen_route,
-        "status": "failed",
-        "ok": False,
-        "out_dir": asset_root,
-        "runtime_dir": None,
-        "outputs": {},
-        "attempts": attempts,
-        "from_reuse": False,
-        "error": last_err or "conversion failed",
-        "recipe": full_recipe,
-    }
+
+def _reused_entry(job):
+    hit = job["store"].get(job["key"])
+    if hit is None or hit["status"] not in ("ok", "ok-differs") or hit["listed"] != job["listed"]:
+        return None
+    return dict(
+        asset=job["asset"],
+        character=job["character"],
+        target=job["target"],
+        route=job["route"],
+        status=hit["status"],
+        attempts=0,
+        seconds=0.0,
+        build=job["store"].folder(job["key"]),
+        outputs=hit["outputs"],
+        comparison=hit["comparison"],
+        reason=None,
+        note=hit["note"],
+        runs=[],
+        key=job["key"],
+        reused=True,
+        stored=True,
+        reuse_note=None,
+    )
+
+
+def _store_and_clean(job, entry, runs):
+    try:
+        job["store"].put(
+            job["key"],
+            entry["outputs"],
+            status=entry["status"],
+            comparison=entry["comparison"],
+            listed=job["listed"],
+            note=entry["note"],
+        )
+    except (OSError, ValueError) as e:
+        entry["reuse_note"] = "not stored (%s: %s)" % (type(e).__name__, e)
+        return
+    entry["stored"] = True
+    for run in runs:
+        if run["reason"] is None:
+            try:
+                _reuse.clean_attempt(run["folder"], run["outputs"])
+            except OSError as e:
+                entry["reuse_note"] = "stored; %s not cleaned (%s)" % (run["folder"], e)
+
+
+def _convert_one(job):
+    if job.get("store") is not None:
+        served = _reused_entry(job)
+        if served is not None:
+            return served
+    failures_allowed, reconversions_allowed = 2, 1
+    runs, failed, reconverted, chosen = [], 0, 0, None
+    while True:
+        folder = _attempt_dir(job["cache"], job["asset"], len(runs) + 1)
+        try:
+            run = _run_attempt(job, folder)
+        except Exception as e:
+            run = dict(
+                folder=folder,
+                exit_code=None,
+                seconds=0.0,
+                reason="driver error (%s: %s)" % (type(e).__name__, e),
+                comparison=None,
+                outputs={},
+            )
+        runs.append(run)
+        if run["reason"] is None:
+            build = os.path.join(run["folder"], "build")
+            try:
+                run["comparison"] = compare(build, job["target"], job["listed"])
+                run["outputs"] = output_files(build, job["target"])
+            except Exception as e:
+                run["reason"] = "could not read the outputs (%s: %s)" % (type(e).__name__, e)
+                run["comparison"] = None
+        if run["reason"] is not None:
+            failed += 1
+            if failed < failures_allowed:
+                continue
+            break
+        chosen = run
+        if run["comparison"]["result"] == DIFFERS and reconverted < reconversions_allowed:
+            reconverted += 1
+            continue
+        break
+
+    entry = dict(
+        asset=job["asset"],
+        character=job["character"],
+        target=job["target"],
+        route=job["route"],
+        status=None,
+        attempts=len(runs),
+        seconds=sum(r["seconds"] for r in runs),
+        build=None,
+        outputs={},
+        comparison=None,
+        reason=None,
+        note=None,
+        runs=runs,
+    )
+    if job.get("store") is not None:
+        entry.update(key=job["key"], reused=False, stored=False, reuse_note=None)
+    if chosen is None:
+        entry.update(
+            status="failed",
+            reason="failed twice: " + "; ".join("attempt %d: %s" % (i, r["reason"]) for i, r in enumerate(runs, 1)),
+        )
+        return entry
+    build = os.path.join(chosen["folder"], "build")
+    entry.update(
+        status="ok-differs" if chosen["comparison"]["result"] == DIFFERS else "ok",
+        build=build,
+        outputs=chosen["outputs"],
+        comparison=chosen["comparison"],
+    )
+    if job.get("store") is not None:
+        _store_and_clean(job, entry, runs)
+    return entry
+
+
+def _resolve_cmd(cmd_arg, default_fn, python_exe):
+    if cmd_arg is None:
+        return list(default_fn(python_exe, WORKER))
+    if callable(cmd_arg):
+        return list(cmd_arg(python_exe, WORKER))
+    return [str(x) for x in cmd_arg]
+
+
+def _validate_conversion_inputs(
+    *, engine_dir, game_dir, doa3_dir, source_executable, expected, max_parallel, slot_cap, doa4_pins, needs_python
+):
+    if not 1 <= slot_cap <= MAX_SLOTS:
+        raise ImportRefused("slot_cap=%r" % (slot_cap,), "is not 1 to %d (MAX_SLOTS)" % MAX_SLOTS)
+    if not 1 <= max_parallel <= slot_cap:
+        raise ImportRefused("max_parallel=%r" % (max_parallel,), "exceeds slot_cap=%d" % slot_cap)
+    engine = os.path.abspath(engine_dir)
+    internal = os.path.join(engine, "_internal")
+    for fname in _reuse.ENGINE_FILES:
+        path = os.path.join(internal, fname)
+        if not os.path.isfile(path):
+            raise ImportRefused(path, "not found in the editor engine folder")
+    python = os.path.join(internal, "python", "python.exe")
+    if needs_python and not os.path.isfile(python):
+        raise ImportRefused(python, "not found in the editor engine folder")
+    editor_exe = os.path.join(engine, "DOA4CharacterEditor.exe")
+    sources.check_doa4(game_dir, pins=doa4_pins)
+    source_directory = sources.resolve_doa3_folder(doa3_dir)
+    xbe_abs = os.path.abspath(source_executable)
+    if not os.path.isfile(xbe_abs):
+        raise ImportRefused(xbe_abs, "not found (pass the restored/verified Default.xbe path)")
+    known = load_expected(expected)
+    return internal, editor_exe, python, source_directory, xbe_abs, known
+
+
+def _make_job_key_fn(reuse_cfg, commands):
+    cmd_hashes = {}
+
+    def job_key(spec, r):
+        if r not in cmd_hashes:
+            cmd_hashes[r] = _reuse.command_hash(commands[r])
+        return _reuse.key(
+            spec,
+            r,
+            reuse_cfg["conversion_version"],
+            reuse_cfg["engine_hashes"],
+            reuse_cfg["input_pins"],
+            cmd_hashes[r],
+        )
+
+    return job_key
+
+
+def _build_and_write_report(cache, entries, *, game_dir, source_directory, source_executable, left_out, reuse):
+    statuses = [e["status"] for e in entries]
+    per_character = {}
+    for e in entries:
+        if e["status"] in ("ok", "ok-differs"):
+            k = str(e["character"])
+            per_character[k] = per_character.get(k, 0) + 1
+    totals = dict(
+        attempted=len(entries),
+        ok=statuses.count("ok"),
+        ok_differs=statuses.count("ok-differs"),
+        failed=statuses.count("failed"),
+        skipped=statuses.count("skipped"),
+        costumes=statuses.count("ok") + statuses.count("ok-differs"),
+        costumes_per_character=per_character,
+    )
+    if reuse is not None:
+        totals["reused"] = sum(1 for e in entries if e["reused"])
+    report = dict(
+        format=1,
+        cache=cache,
+        game_directory=os.path.abspath(game_dir),
+        source_directory=source_directory,
+        source_executable=os.path.abspath(source_executable),
+        recipes=entries,
+        left_out=list(left_out or []),
+        skips=[dict(asset=e["asset"], reason=e["reason"]) for e in entries if e["status"] == "skipped"],
+        failures=[dict(asset=e["asset"], reason=e["reason"]) for e in entries if e["status"] == "failed"],
+        totals=totals,
+        report_write_error=None,
+    )
+    path = os.path.join(cache, "conversion-report.json")
+    temp = path + ".tmp%d" % os.getpid()
+    try:
+        with open(temp, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2)
+        os.replace(temp, path)
+    except OSError as e:
+        try:
+            if os.path.exists(temp):
+                os.remove(temp)
+        except OSError:
+            pass
+        report["report_write_error"] = "could not write %s (%s)" % (path, e)
+    return report
 
 
 def convert(
@@ -383,96 +613,98 @@ def convert(
     reuse=None,
     use_pool=None,
 ):
-    """Validate sources and run parallel isolated DOA3 conversions into `cache_dir`."""
-    _ = use_pool  # DOA3 executes isolated per-recipe worker processes directly.
-    sources.check_doa4(game_dir, pins=doa4_pins)
-    doa3_root = sources.resolve_doa3_folder(doa3_dir)
-    xbe_path = os.path.abspath(source_executable)
-    if not os.path.isfile(xbe_path):
-        raise FileNotFoundError(f"DOA3 executable not found: {xbe_path}")
-
-    cache_abs = os.path.abspath(cache_dir)
-    os.makedirs(cache_abs, exist_ok=True)
-    recipe_list = list(recipes)
-    cores, ram = machine()
-    workers = max(1, min(slot_count(cores, ram), int(max_parallel), int(slot_cap), max(1, len(recipe_list))))
-
-    engine_pins = None
-    input_pin_map = None
+    """Validate sources and run isolated per-recipe DOA3 conversions into `cache_dir`."""
+    _ = use_pool
     if reuse is not None:
-        engine_pins = globals()["reuse"].engine_fingerprint(engine_dir)
-        input_pin_map = globals()["reuse"].input_pins(xbe_path, game_dir, doa3_root)
-
-    results = [None] * len(recipe_list)
-    if workers <= 1 or len(recipe_list) <= 1:
-        for idx, rec in enumerate(recipe_list):
-            res = _convert_one(
-                idx,
-                rec,
-                engine_dir=engine_dir,
-                cache_dir=cache_abs,
-                game_dir=game_dir,
-                doa3_dir=doa3_root,
-                source_executable=xbe_path,
-                worker_command=worker_command,
-                pivot_command=pivot_command,
-                expected_map=expected,
-                timeout=timeout,
-                env=env,
-                route=route,
-                reuse_store=reuse,
-                engine_pins=engine_pins,
-                input_pin_map=input_pin_map,
+        if not isinstance(reuse, dict) or not {"store", "conversion_version", "engine_hashes", "input_pins"} <= set(reuse):
+            raise ImportRefused(
+                "reuse", "must be dict(store, conversion_version, engine_hashes, input_pins)"
             )
-            results[idx] = res
-            if progress is not None:
-                progress(res)
-    else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = {
-                pool.submit(
-                    _convert_one,
-                    idx,
-                    rec,
-                    engine_dir=engine_dir,
-                    cache_dir=cache_abs,
-                    game_dir=game_dir,
-                    doa3_dir=doa3_root,
-                    source_executable=xbe_path,
-                    worker_command=worker_command,
-                    pivot_command=pivot_command,
-                    expected_map=expected,
-                    timeout=timeout,
-                    env=env,
-                    route=route,
-                    reuse_store=reuse,
-                    engine_pins=engine_pins,
-                    input_pin_map=input_pin_map,
-                ): idx
-                for idx, rec in enumerate(recipe_list)
-            }
-            for fut in as_completed(futs):
-                res = fut.result()
-                results[res["index"]] = res
-                if progress is not None:
-                    progress(res)
+    needs_python = worker_command is None or (pivot_command is None and worker_command is None)
+    internal, editor_exe, python, source_directory, xbe_abs, known = _validate_conversion_inputs(
+        engine_dir=engine_dir,
+        game_dir=game_dir,
+        doa3_dir=doa3_dir,
+        source_executable=source_executable,
+        expected=expected,
+        max_parallel=max_parallel,
+        slot_cap=slot_cap,
+        doa4_pins=doa4_pins,
+        needs_python=needs_python,
+    )
+    cache = os.path.abspath(cache_dir)
+    run_env = worker_environment(env, editor_exe=editor_exe, cache_dir=cache)
 
-    ok_count = sum(1 for r in results if r and r["ok"])
-    failed_count = sum(1 for r in results if not r or not r["ok"])
-    reused_count = sum(1 for r in results if r and r.get("from_reuse"))
-    report = {
-        "ok": ok_count,
-        "failed": failed_count,
-        "from_reuse": reused_count,
-        "workers": workers,
-        "left_out": list(left_out) if left_out else [],
-        "results": results,
-    }
-    report_path = os.path.join(cache_abs, "conversion-report.json")
-    with open(report_path, "w", encoding="utf-8") as fh:
-        json.dump(report, fh, indent=2)
-        fh.write("\n")
-    return report
+    editor_cmd = _resolve_cmd(worker_command, default_worker_command, python)
+    if pivot_command is not None:
+        commands = {"editor": editor_cmd, "pivot": _resolve_cmd(pivot_command, default_pivot_command, python)}
+    elif worker_command is not None:
+        commands = {"editor": editor_cmd}
+    else:
+        commands = {"editor": editor_cmd, "pivot": _resolve_cmd(None, default_pivot_command, python)}
+
+    if route is not None:
+        route_for(None, route)
+        if route not in commands:
+            raise ImportRefused("route='pivot'", "needs pivot_command when worker_command is given")
+
+    def job_route(character):
+        r = route_for(character, route)
+        return r if r in commands else "editor"
+
+    job_key = (reuse["store"], _make_job_key_fn(reuse, commands)) if reuse is not None else None
+    recipe_list = list(recipes)
+    seen = set()
+    jobs = []
+    for spec in recipe_list:
+        asset = spec["source"]["asset"]
+        if asset in seen:
+            raise ImportRefused(asset, "appears twice in the recipe list")
+        seen.add(asset)
+        check_attempt_dir(_attempt_dir(cache, asset, 1), cache)
+        r = job_route(spec["source"]["character"])
+        job = dict(
+            asset=asset,
+            character=spec["source"]["character"],
+            target=spec["target"]["asset"],
+            spec=recipe_input(spec, game_dir=game_dir, doa3_dir=source_directory, source_executable=xbe_abs),
+            listed=known.get((asset, r)),
+            cache=cache,
+            cwd=internal,
+            env=run_env,
+            route=r,
+            command=commands[r],
+            timeout=timeout,
+        )
+        if job_key is not None:
+            job.update(store=job_key[0], key=job_key[1](spec, r))
+        jobs.append(job)
+
+    os.makedirs(cache, exist_ok=True)
+    cores, ram = machine()
+    workers = max(1, min(slot_count(cores, ram), int(max_parallel), int(slot_cap), max(1, len(jobs))))
+
+    def run_job(job):
+        entry = _convert_one(job)
+        if progress is not None:
+            progress(entry)
+        return entry
+
+    if workers <= 1 or len(jobs) <= 1:
+        entries = [run_job(j) for j in jobs]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            entries = list(executor.map(run_job, jobs))
+
+    return _build_and_write_report(
+        cache,
+        entries,
+        game_dir=game_dir,
+        source_directory=source_directory,
+        source_executable=xbe_abs,
+        left_out=left_out,
+        reuse=reuse,
+    )
 
 
 def convert_routes(
@@ -499,6 +731,8 @@ def convert_routes(
     """Run conversions split by route (`editor`, `pivot`) under `<cache_root>/<route>`."""
     root_abs = os.path.abspath(cache_root)
     os.makedirs(root_abs, exist_ok=True)
+    for r in route_recipes:
+        route_for(None, r)
     reports = {}
     for chosen_route in ROUTES:
         batch = list(route_recipes.get(chosen_route) or ())

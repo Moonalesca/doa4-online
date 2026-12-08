@@ -1,8 +1,9 @@
-"""Tests for DOA3 parallel conversion driver, reuse store, and worker AST shims.
+"""Tests for DOA3 parallel conversion driver, reuse store, and worker AST/bridge shims.
 
-Every test here is offline and synthetic; zero game bytes are read or embedded.
+Every unit test here is offline and synthetic; zero game bytes are committed or required
+(with an optional engine.zip AST sanity check skipped automatically if engine.zip is absent).
 
-Run: py -3 -I -B tests/tools/test_doa3_convert.py -v
+Run: py -3 -I -B -Werror::ResourceWarning tests/tools/test_doa3_convert.py -v
 """
 import hashlib
 import json
@@ -12,7 +13,10 @@ import struct
 import sys
 import tempfile
 import textwrap
+import types
+from types import SimpleNamespace
 import unittest
+import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if ROOT not in sys.path:
@@ -36,8 +40,47 @@ def _build_minimal_afs(count=1174):
     return bytes(out)
 
 
+def _build_synthetic_dim_xbe():
+    """Build a minimal synthetic XBEH binary covering `jp31` `dim_table_va` for all 17 DOA4 fighters."""
+    from tools.doa3_importer import doa3_native
+
+    profile = doa3_native.BUILD_PROFILES["jp31"]
+    base = profile["image_base"]
+    sec_va = profile["dim_table_va"]
+    char_slots = profile["char_slots"]
+    rows_per_char = 17
+    hdr_end = 0x200
+    ptr_tbl_size = char_slots * 4
+    # Lay out 17*16-byte row blocks right after the pointer table inside the same section.
+    sec_raw = bytearray(ptr_tbl_size + char_slots * rows_per_char * 16)
+    expected_rows = {}
+    for doa3_char, doa4_char in doa3_native.DOA3_TO_DOA4_CHAR.items():
+        blk_rel = ptr_tbl_size + doa3_char * rows_per_char * 16
+        struct.pack_into("<I", sec_raw, doa3_char * 4, sec_va + blk_rel)
+        rows = []
+        for row_idx in range(rows_per_char):
+            vec = (
+                float(doa4_char * 100 + row_idx + 1),
+                float(doa3_char * 10 + 0.25),
+                float(-(row_idx + 0.5)),
+                1.0,
+            )
+            struct.pack_into("<4f", sec_raw, blk_rel + row_idx * 16, *vec)
+            rows.append(vec)
+        expected_rows[doa4_char] = rows
+
+    xbe = bytearray(hdr_end + len(sec_raw))
+    xbe[0:4] = b"XBEH"
+    struct.pack_into("<I", xbe, 0x104, base)
+    struct.pack_into("<2I", xbe, 0x11C, 1, base + 0x180)
+    # 1 section header at offset 0x180 (flags, vaddr, vsize, raddr, rsize)
+    struct.pack_into("<5I", xbe, 0x180, 0x7, sec_va, len(sec_raw), hdr_end, len(sec_raw))
+    xbe[hdr_end:] = sec_raw
+    return bytes(xbe), expected_rows
+
+
 def _make_fake_worker_script(path, *, mode="ok"):
-    """Write an isolated synthetic worker script recording calls and emitting valid stubs."""
+    """Write an isolated synthetic worker script recording calls and emitting valid DOA2U-shape stubs."""
     code = textwrap.dedent(f"""
         import argparse, json, os, sys, uuid
 
@@ -57,8 +100,11 @@ def _make_fake_worker_script(path, *, mode="ok"):
         logs = os.path.join(out_dir, "logs")
         os.makedirs(logs, exist_ok=True)
 
-        attempt_name = os.path.basename(os.path.normpath(out_dir))
-        attempt_n = int(attempt_name.split("_")[-1]) if attempt_name.startswith("attempt_") else 1
+        attempt_name = os.path.basename(os.path.dirname(os.path.normpath(out_dir)))
+        attempt_n = 1
+        parts = attempt_name.split("-")
+        if len(parts) >= 2 and parts[-2].isdigit():
+            attempt_n = int(parts[-2])
 
         call_dir = os.environ.get("TEST_WORKER_CALL_DIR")
         if call_dir:
@@ -85,20 +131,25 @@ def _make_fake_worker_script(path, *, mode="ok"):
             sys.stderr.write("synthetic permanent failure\\n")
             sys.exit(3)
 
-        body = b"DIFFERS_BYTES_" + asset.encode("ascii") if mode == "always_differs" else (b"STUB_" + asset.encode("ascii") + (b"_PIV" if args.pivot else b"_ED"))
+        body = b"DIFFERS_BYTES_" + asset.encode("ascii") if mode == "always_differs" else (
+            b"STUB_" + asset.encode("ascii") + (b"_PIV" if args.pivot else b"_ED")
+        )
         with open(os.path.join(rt, asset + ".tpr"), "wb") as fh:
             fh.write(body + b"_TPR")
         with open(os.path.join(rt, asset + ".cat"), "wb") as fh:
             fh.write(body + b"_CAT")
         with open(os.path.join(rt, "doa2u-surface.bin"), "wb") as fh:
             fh.write(body + b"_SURF")
+        frame = "legacy" if mode == "bad_frame" else recipe.get("upper_arm_frame", "whole_arm")
+        pkg = {{
+            "source_asset": recipe["source"]["asset"],
+            "target_asset": asset,
+            "pivot": bool(args.pivot),
+        }}
+        if mode != "missing_frame":
+            pkg["upper_arm_frame"] = frame
         with open(os.path.join(rt, "package.json"), "w", encoding="utf-8") as fh:
-            fh.write(json.dumps({{
-                "source_asset": recipe["source"]["asset"],
-                "target_asset": asset,
-                "upper_arm_frame": recipe.get("upper_arm_frame", "whole_arm"),
-                "pivot": bool(args.pivot),
-            }}))
+            fh.write(json.dumps(pkg))
         for log_name in ("skeleton-native.log", "fit-native.log", "resource-native.log"):
             with open(os.path.join(logs, log_name), "w", encoding="utf-8") as fh:
                 fh.write("RESULT failures=0\\n")
@@ -165,6 +216,16 @@ class TestDoa3ConvertAndReuse(unittest.TestCase):
             fh.write(data)
         return path
 
+    def _reuse_cfg(self, store):
+        from tools.doa3_importer import load_data, reuse
+
+        return {
+            "store": store,
+            "conversion_version": load_data("version.json")["conversion_version"],
+            "engine_hashes": reuse.engine_fingerprint(self.engine_dir),
+            "input_pins": reuse.input_pins(self.xbe_path, self.game_dir, self.doa3_dir, max_workers=2),
+        }
+
     def test_slot_count_caps_at_eight_and_respects_ram_and_cores(self):
         from tools.doa3_importer import convert
         from tools.doa3_importer.doa3_native import PIVOT_CHARACTERS
@@ -187,6 +248,12 @@ class TestDoa3ConvertAndReuse(unittest.TestCase):
         self.assertEqual(convert.route_for(21, "pivot"), "pivot")
         self.assertEqual(convert.route_for(5, "editor"), "editor")
 
+        if not hasattr(__import__("ctypes"), "windll"):
+            with self.assertRaises(OSError):
+                convert.free_ram()
+        else:
+            self.assertGreater(convert.free_ram(), 0)
+
     def test_worker_environment_strips_pythonpath_and_sets_single_thread_blas(self):
         from tools.doa3_importer import convert
 
@@ -196,6 +263,7 @@ class TestDoa3ConvertAndReuse(unittest.TestCase):
             "PYTHONSTARTUP": "C:\\bad\\startup.py",
             "PYTHONCASEOK": "1",
             "PYTHONUSERBASE": "C:\\bad\\userbase",
+            "DOA4_EDITOR_AFS_OWNER": "999",
             "OMP_NUM_THREADS": "16",
             "PATH": "C:\\Windows\\System32",
         }
@@ -203,40 +271,64 @@ class TestDoa3ConvertAndReuse(unittest.TestCase):
         try:
             os.environ.clear()
             os.environ.update(fake_os_env)
-            built = convert.worker_environment({"TEST_CUSTOM": "yes", "PYTHONPATH": "C:\\still_bad"})
+            built = convert.worker_environment(
+                {"TEST_CUSTOM": "yes", "PYTHONPATH": "C:\\still_bad"},
+                cache_dir="C:\\cache",
+            )
         finally:
             os.environ.clear()
             os.environ.update(old_env)
 
-        for key in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONCASEOK", "PYTHONUSERBASE"):
+        for key in (
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "PYTHONSTARTUP",
+            "PYTHONCASEOK",
+            "PYTHONUSERBASE",
+            "DOA4_EDITOR_AFS_OWNER",
+        ):
             self.assertNotIn(key, built)
         self.assertEqual(built["PYTHONNOUSERSITE"], "1")
         self.assertEqual(built["PYTHONDONTWRITEBYTECODE"], "1")
         self.assertEqual(built["PYTHONUTF8"], "1")
+        self.assertEqual(built["DOA4_EDITOR_CACHE"], "C:\\cache")
         for key in convert.SINGLE_THREAD_ENV:
             self.assertEqual(built[key], "1")
         self.assertEqual(built["TEST_CUSTOM"], "yes")
 
-    def test_reuse_store_hit_avoids_reconverting_and_miss_on_script_change(self):
+    def test_reuse_store_integrity_corruption_miss_and_key_invalidation(self):
         from tools.doa3_importer import convert, reuse
 
+        self.assertIn("sources.py", reuse._HELPER_DEPS)
         pins = reuse.input_pins(self.xbe_path, self.game_dir, self.doa3_dir, max_workers=2)
         self.assertEqual(
             set(pins),
             {"xbe", "default.xex", "chrone.afs", "chrtwo.afs", "chrthree.afs", "loadfile.afs"},
         )
+        for v in pins.values():
+            self.assertEqual(set(v), {"size", "sha256"})
 
-        # command_hash ignores trailing --pivot on doa3_worker.py and mixes in doa3_native.py / doa3_formats.py.
+        # command_hash ignores trailing --pivot on doa3_worker.py and folds helper deps including sources.py.
         h_ed = reuse.command_hash([sys.executable, reuse.SCRIPT])
         h_piv = reuse.command_hash([sys.executable, reuse.SCRIPT, "--pivot"])
         self.assertEqual(h_ed, h_piv)
+
+        # Changing sources.py digest changes command_hash.
+        orig_sha = reuse._sha256
+        try:
+            reuse._sha256 = lambda p: ("0" * 64) if os.path.basename(p) == "sources.py" else orig_sha(p)
+            self.assertNotEqual(reuse.command_hash([sys.executable, reuse.SCRIPT]), h_ed)
+        finally:
+            reuse._sha256 = orig_sha
 
         worker_py = _make_fake_worker_script(os.path.join(self.tmp, "fake_worker.py"), mode="ok")
         store_dir = os.path.join(self.tmp, "reuse_store")
         store = reuse.Store(store_dir)
         call_dir = os.path.join(self.tmp, "calls")
         cache1 = os.path.join(self.tmp, "cache1")
+        caller_recipe = self._write(os.path.join(cache1, "recipe.json"), b'{"caller":true}\n')
         recipe = _recipe("kas00", 5, "kas00")
+        reuse_cfg = self._reuse_cfg(store)
 
         rep1 = convert.convert(
             [recipe],
@@ -249,14 +341,23 @@ class TestDoa3ConvertAndReuse(unittest.TestCase):
             pivot_command=[sys.executable, worker_py, "--pivot"],
             doa4_pins=self.doa4_pins,
             env={"TEST_WORKER_CALL_DIR": call_dir},
-            reuse=store,
+            reuse=reuse_cfg,
         )
-        self.assertEqual(rep1["ok"], 1)
-        self.assertEqual(rep1["from_reuse"], 0)
+        self.assertEqual(rep1["format"], 1)
+        self.assertEqual(rep1["totals"]["ok"], 1)
+        self.assertEqual(rep1["totals"]["reused"], 0)
         self.assertEqual(len(_read_call_records(call_dir)), 1)
+        entry = rep1["recipes"][0]
+        self.assertTrue(entry["stored"])
+        self.assertFalse(entry["reused"])
+        self.assertEqual(set(entry["outputs"]), {"runtime/kas00.tpr", "runtime/kas00.cat", "runtime/doa2u-surface.bin"})
+        self.assertNotIn("runtime/package.json", entry["outputs"])
+        # Caller recipe.json is untouched.
+        self.assertTrue(os.path.isfile(caller_recipe))
 
-        # Second run in a fresh cache directory hits the reuse store and avoids running worker subprocess.
+        # Second run in a fresh cache directory hits Store directly and skips worker execution.
         cache2 = os.path.join(self.tmp, "cache2")
+        caller_recipe_2 = self._write(os.path.join(cache2, "recipe.json"), b'{"caller":2}\n')
         rep2 = convert.convert(
             [recipe],
             engine_dir=self.engine_dir,
@@ -268,22 +369,47 @@ class TestDoa3ConvertAndReuse(unittest.TestCase):
             pivot_command=[sys.executable, worker_py, "--pivot"],
             doa4_pins=self.doa4_pins,
             env={"TEST_WORKER_CALL_DIR": call_dir},
-            reuse=store,
+            reuse=reuse_cfg,
         )
-        self.assertEqual(rep2["ok"], 1)
-        self.assertEqual(rep2["from_reuse"], 1)
+        self.assertEqual(rep2["totals"]["ok"], 1)
+        self.assertEqual(rep2["totals"]["reused"], 1)
+        self.assertTrue(rep2["recipes"][0]["reused"])
         self.assertEqual(len(_read_call_records(call_dir)), 1)
-        self.assertTrue(os.path.isfile(os.path.join(cache2, "kas00", "runtime", "kas00.tpr")))
-        self.assertTrue(os.path.isfile(os.path.join(cache2, "kas00", "recipe.json")))
+        self.assertTrue(os.path.isfile(caller_recipe_2))
+        with open(caller_recipe_2, "rb") as fh:
+            self.assertEqual(fh.read(), b'{"caller":2}\n')
 
-        # Changing fake worker script content forces cache miss and re-conversion.
+        # Corrupting a file inside Store returns None from Store.get(), forces reconversion,
+        # and still leaves caller files in cache2 untouched.
+        stored_tpr = rep2["recipes"][0]["outputs"]["runtime/kas00.tpr"]
+        with open(stored_tpr, "ab") as fh:
+            fh.write(b"CORRUPTED")
+        self.assertIsNone(store.get(entry["key"]))
+        rep2_reconv = convert.convert(
+            [recipe],
+            engine_dir=self.engine_dir,
+            cache_dir=os.path.join(self.tmp, "cache2b"),
+            game_dir=self.game_dir,
+            doa3_dir=self.doa3_dir,
+            source_executable=self.xbe_path,
+            worker_command=[sys.executable, worker_py],
+            pivot_command=[sys.executable, worker_py, "--pivot"],
+            doa4_pins=self.doa4_pins,
+            env={"TEST_WORKER_CALL_DIR": call_dir},
+            reuse=reuse_cfg,
+        )
+        self.assertEqual(rep2_reconv["totals"]["reused"], 0)
+        self.assertEqual(len(_read_call_records(call_dir)), 2)
+        self.assertIsNotNone(store.get(entry["key"]))
+        self.assertTrue(os.path.isfile(caller_recipe_2))
+
+        # Changing fake worker script forces cache miss and re-conversion.
         with open(worker_py, "a", encoding="utf-8") as fh:
             fh.write("\n# v2 script bump\n")
-        cache3 = os.path.join(self.tmp, "cache3")
         rep3 = convert.convert(
             [recipe],
             engine_dir=self.engine_dir,
-            cache_dir=cache3,
+            cache_dir=os.path.join(self.tmp, "cache3"),
             game_dir=self.game_dir,
             doa3_dir=self.doa3_dir,
             source_executable=self.xbe_path,
@@ -291,19 +417,18 @@ class TestDoa3ConvertAndReuse(unittest.TestCase):
             pivot_command=[sys.executable, worker_py, "--pivot"],
             doa4_pins=self.doa4_pins,
             env={"TEST_WORKER_CALL_DIR": call_dir},
-            reuse=store,
+            reuse=reuse_cfg,
         )
-        self.assertEqual(rep3["ok"], 1)
-        self.assertEqual(rep3["from_reuse"], 0)
-        self.assertEqual(len(_read_call_records(call_dir)), 2)
+        self.assertEqual(rep3["totals"]["ok"], 1)
+        self.assertEqual(rep3["totals"]["reused"], 0)
+        self.assertEqual(len(_read_call_records(call_dir)), 3)
 
-        # Mutating DOA3 loadfile.afs also forces cache miss.
+        # Mutating DOA3 loadfile.afs updates input_pins and invalidates key.
         self._write(self.afs_path, _build_minimal_afs() + b"\x00" * 64)
-        cache4 = os.path.join(self.tmp, "cache4")
         rep4 = convert.convert(
             [recipe],
             engine_dir=self.engine_dir,
-            cache_dir=cache4,
+            cache_dir=os.path.join(self.tmp, "cache4"),
             game_dir=self.game_dir,
             doa3_dir=self.doa3_dir,
             source_executable=self.xbe_path,
@@ -311,13 +436,164 @@ class TestDoa3ConvertAndReuse(unittest.TestCase):
             pivot_command=[sys.executable, worker_py, "--pivot"],
             doa4_pins=self.doa4_pins,
             env={"TEST_WORKER_CALL_DIR": call_dir},
-            reuse=store,
+            reuse=self._reuse_cfg(store),
         )
-        self.assertEqual(rep4["from_reuse"], 0)
-        self.assertEqual(len(_read_call_records(call_dir)), 3)
+        self.assertEqual(rep4["totals"]["reused"], 0)
+        self.assertEqual(len(_read_call_records(call_dir)), 4)
 
-    def test_convert_routes_dispatches_editor_and_pivot_using_fake_worker(self):
-        from tools.doa3_importer import convert, doa3_worker
+    def test_expected_format2_load_write_compare_and_ok_differs_reconvert_once(self):
+        from tools.doa3_importer import ImportRefused, convert, reuse
+
+        ok_worker = _make_fake_worker_script(os.path.join(self.tmp, "exp_ok_worker.py"), mode="ok")
+        diff_worker = _make_fake_worker_script(os.path.join(self.tmp, "exp_diff_worker.py"), mode="always_differs")
+        call_dir = os.path.join(self.tmp, "exp_calls")
+        cache_ok = os.path.join(self.tmp, "exp_ok_cache")
+        recipe = _recipe("kor00", 21, "kor00")
+
+        rep_ok = convert.convert(
+            [recipe],
+            engine_dir=self.engine_dir,
+            cache_dir=cache_ok,
+            game_dir=self.game_dir,
+            doa3_dir=self.doa3_dir,
+            source_executable=self.xbe_path,
+            worker_command=[sys.executable, ok_worker],
+            pivot_command=[sys.executable, ok_worker, "--pivot"],
+            doa4_pins=self.doa4_pins,
+        )
+        self.assertEqual(rep_ok["totals"]["ok"], 1)
+        exp_path = os.path.join(self.tmp, "expected_outputs.json")
+        written = convert.write_expected([rep_ok], exp_path)
+        self.assertEqual(written["written"], [("kor00", "editor")])
+        self.assertEqual(written["not_written"], [])
+
+        with open(exp_path, encoding="utf-8") as fh:
+            raw_exp = json.loads(fh.read())
+        self.assertEqual(raw_exp["format"], 2)
+        self.assertIn("kor00", raw_exp["outputs"])
+        self.assertEqual(
+            set(raw_exp["outputs"]["kor00"]["editor"]),
+            {"runtime/kor00.tpr", "runtime/kor00.cat", "runtime/doa2u-surface.bin"},
+        )
+        loaded = convert.load_expected(exp_path)
+        self.assertEqual(set(loaded), {("kor00", "editor")})
+
+        # Format/route/hash validation refusals in load_expected.
+        bad_fmt = os.path.join(self.tmp, "bad_fmt.json")
+        self._write(bad_fmt, json.dumps({"format": 1, "outputs": {}}).encode("utf-8"))
+        with self.assertRaises(ImportRefused):
+            convert.load_expected(bad_fmt)
+        bad_route = os.path.join(self.tmp, "bad_route.json")
+        self._write(
+            bad_route,
+            json.dumps({"format": 2, "outputs": {"kor00": {"bogus": {"runtime/kor00.tpr": "a" * 64}}}}).encode("utf-8"),
+        )
+        with self.assertRaises(ImportRefused):
+            convert.load_expected(bad_route)
+
+        # compare() verifies exact bidirectional whitelisted outputs and NO_KNOWN_COPY.
+        ok_build = rep_ok["recipes"][0]["build"]
+        self.assertEqual(convert.compare(ok_build, "kor00", None)["result"], convert.NO_KNOWN_COPY)
+        self.assertEqual(convert.compare(ok_build, "kor00", loaded[("kor00", "editor")])["result"], convert.SAME)
+        extra_bin = os.path.join(ok_build, "runtime", "doa2u-materials.bin")
+        self._write(extra_bin, b"MAT")
+        cmp_extra = convert.compare(ok_build, "kor00", loaded[("kor00", "editor")])
+        self.assertEqual(cmp_extra["result"], convert.DIFFERS)
+        self.assertEqual(cmp_extra["differing"], ["runtime/doa2u-materials.bin"])
+        os.remove(extra_bin)
+
+        # Running with `always_differs` + reuse triggers reconvert-once (attempts == 2, status == ok-differs),
+        # stores ok-differs, cleans BOTH converted attempt dirs, and then a changed listed entry forces cache miss.
+        store = reuse.Store(os.path.join(self.tmp, "diff_store"))
+        cache_diff = os.path.join(self.tmp, "exp_diff_cache")
+        rep_diff = convert.convert(
+            [recipe],
+            engine_dir=self.engine_dir,
+            cache_dir=cache_diff,
+            game_dir=self.game_dir,
+            doa3_dir=self.doa3_dir,
+            source_executable=self.xbe_path,
+            worker_command=[sys.executable, diff_worker],
+            pivot_command=[sys.executable, diff_worker, "--pivot"],
+            doa4_pins=self.doa4_pins,
+            expected=exp_path,
+            env={"TEST_WORKER_CALL_DIR": call_dir},
+            reuse=self._reuse_cfg(store),
+        )
+        self.assertEqual(rep_diff["totals"]["ok"], 0)
+        self.assertEqual(rep_diff["totals"]["ok_differs"], 1)
+        diff_entry = rep_diff["recipes"][0]
+        self.assertEqual(diff_entry["status"], "ok-differs")
+        self.assertEqual(diff_entry["attempts"], 2)
+        self.assertEqual(diff_entry["comparison"]["result"], convert.DIFFERS)
+        self.assertEqual(len(_read_call_records(call_dir)), 2)
+        for run in diff_entry["runs"]:
+            self.assertFalse(os.path.isfile(os.path.join(run["folder"], "recipe-input.json")))
+
+        # Same expected file -> reuse hit serves ok-differs without worker call.
+        rep_hit = convert.convert(
+            [recipe],
+            engine_dir=self.engine_dir,
+            cache_dir=os.path.join(self.tmp, "exp_diff_cache2"),
+            game_dir=self.game_dir,
+            doa3_dir=self.doa3_dir,
+            source_executable=self.xbe_path,
+            worker_command=[sys.executable, diff_worker],
+            pivot_command=[sys.executable, diff_worker, "--pivot"],
+            doa4_pins=self.doa4_pins,
+            expected=exp_path,
+            env={"TEST_WORKER_CALL_DIR": call_dir},
+            reuse=self._reuse_cfg(store),
+        )
+        self.assertEqual(rep_hit["totals"]["reused"], 1)
+        self.assertEqual(rep_hit["recipes"][0]["status"], "ok-differs")
+        self.assertEqual(len(_read_call_records(call_dir)), 2)
+
+        # Updating expected_outputs.json changes job["listed"] so hit["listed"] != job["listed"] reconverts.
+        raw_exp["outputs"]["kor00"]["editor"]["runtime/kor00.tpr"] = "0" * 64
+        self._write(exp_path, json.dumps(raw_exp).encode("utf-8"))
+        rep_miss = convert.convert(
+            [recipe],
+            engine_dir=self.engine_dir,
+            cache_dir=os.path.join(self.tmp, "exp_diff_cache3"),
+            game_dir=self.game_dir,
+            doa3_dir=self.doa3_dir,
+            source_executable=self.xbe_path,
+            worker_command=[sys.executable, diff_worker],
+            pivot_command=[sys.executable, diff_worker, "--pivot"],
+            doa4_pins=self.doa4_pins,
+            expected=exp_path,
+            env={"TEST_WORKER_CALL_DIR": call_dir},
+            reuse=self._reuse_cfg(store),
+        )
+        self.assertEqual(rep_miss["totals"]["reused"], 0)
+        self.assertEqual(len(_read_call_records(call_dir)), 4)
+
+    def test_upper_arm_frame_invalid_or_missing_causes_failure(self):
+        from tools.doa3_importer import convert
+
+        for mode in ("bad_frame", "missing_frame"):
+            wpy = _make_fake_worker_script(os.path.join(self.tmp, f"{mode}_worker.py"), mode=mode)
+            rep = convert.convert(
+                [_recipe("kas00", 5, "kas00")],
+                engine_dir=self.engine_dir,
+                cache_dir=os.path.join(self.tmp, f"{mode}_cache"),
+                game_dir=self.game_dir,
+                doa3_dir=self.doa3_dir,
+                source_executable=self.xbe_path,
+                worker_command=[sys.executable, wpy],
+                pivot_command=[sys.executable, wpy, "--pivot"],
+                doa4_pins=self.doa4_pins,
+            )
+            self.assertEqual(rep["totals"]["ok"], 0)
+            self.assertEqual(rep["totals"]["failed"], 1)
+            entry = rep["recipes"][0]
+            self.assertEqual(entry["status"], "failed")
+            self.assertEqual(entry["attempts"], 2)
+            self.assertIn("upper_arm_frame", entry["reason"])
+
+    def test_convert_routes_dispatches_editor_and_pivot_and_handles_retry_and_failure(self):
+        from tools.doa3_importer import convert
 
         worker_py = _make_fake_worker_script(os.path.join(self.tmp, "fake_routes_worker.py"), mode="ok")
         call_dir = os.path.join(self.tmp, "routes_calls")
@@ -345,8 +621,9 @@ class TestDoa3ConvertAndReuse(unittest.TestCase):
             env={"TEST_WORKER_CALL_DIR": call_dir},
             max_parallel=2,
         )
-        self.assertEqual(reports["editor"]["ok"], 1)
-        self.assertEqual(reports["pivot"]["ok"], 4)
+        self.assertEqual(reports["editor"]["totals"]["ok"], 1)
+        self.assertEqual(reports["pivot"]["totals"]["ok"], 4)
+        self.assertEqual(reports["pivot"]["totals"]["costumes_per_character"], {"5": 1, "20": 1, "19": 1, "11": 1})
         self.assertTrue(os.path.isfile(os.path.join(cache_root, "editor", "conversion-report.json")))
         self.assertTrue(os.path.isfile(os.path.join(cache_root, "pivot", "conversion-report.json")))
 
@@ -358,14 +635,12 @@ class TestDoa3ConvertAndReuse(unittest.TestCase):
         self.assertIsNone(by_asset["kas00"]["pythonpath"])
         self.assertEqual(by_asset["kas00"]["omp"], "1")
 
-        # Verify retry-once semantics on transient worker failure + expected check.
         retry_worker = _make_fake_worker_script(os.path.join(self.tmp, "retry_worker.py"), mode="fail_first")
         retry_dir = os.path.join(self.tmp, "retry_calls")
-        retry_cache = os.path.join(self.tmp, "retry_cache")
         rep_retry = convert.convert(
             [_recipe("kas00", 5, "kas00")],
             engine_dir=self.engine_dir,
-            cache_dir=retry_cache,
+            cache_dir=os.path.join(self.tmp, "retry_cache"),
             game_dir=self.game_dir,
             doa3_dir=self.doa3_dir,
             source_executable=self.xbe_path,
@@ -374,11 +649,10 @@ class TestDoa3ConvertAndReuse(unittest.TestCase):
             doa4_pins=self.doa4_pins,
             env={"TEST_WORKER_CALL_DIR": retry_dir},
         )
-        self.assertEqual(rep_retry["ok"], 1)
-        self.assertEqual(rep_retry["failed"], 0)
+        self.assertEqual(rep_retry["totals"]["ok"], 1)
+        self.assertEqual(rep_retry["totals"]["failed"], 0)
         self.assertEqual(len(_read_call_records(retry_dir)), 2)
 
-        # Verify persistent failure returns failed == 1 cleanly without crashing driver.
         fail_worker = _make_fake_worker_script(os.path.join(self.tmp, "fail_worker.py"), mode="always_fail")
         rep_fail = convert.convert(
             [_recipe("kas00", 5, "kas00")],
@@ -391,25 +665,143 @@ class TestDoa3ConvertAndReuse(unittest.TestCase):
             pivot_command=[sys.executable, fail_worker, "--pivot"],
             doa4_pins=self.doa4_pins,
         )
-        self.assertEqual(rep_fail["ok"], 0)
-        self.assertEqual(rep_fail["failed"], 1)
-        self.assertEqual(rep_fail["results"][0]["status"], "failed")
+        self.assertEqual(rep_fail["totals"]["ok"], 0)
+        self.assertEqual(rep_fail["totals"]["failed"], 1)
+        self.assertEqual(rep_fail["recipes"][0]["status"], "failed")
+        self.assertEqual(len(rep_fail["failures"]), 1)
 
-        # Verify doa3_worker.patch_source AST removes eye shift while preserving fit_metrics.
-        sample_src = textwrap.dedent("""
-            if bone in (17, 21):
-                pivot = np.array(struct.unpack('<3f', machine.u.mem_read(dim + bone * 16, 12)))
-                delta = pivot - np.array(dims[bone])
-                verts[:, :3] += delta
-                fit_metrics = dict(eye_local_translation=delta.tolist(), eye_tracking_unverified=True)
+    def test_memory_proxy_dim_table_bridge_all_17_fighters(self):
+        from tools.doa3_importer import doa3_native, doa3_worker
+
+        xbe_bytes, expected_rows = _build_synthetic_dim_xbe()
+        ptrs, blocks = doa3_worker._build_dim_table(xbe_bytes)
+        self.assertEqual(set(ptrs), set(doa3_native.DOA4_TO_DOA3_CHAR))
+        self.assertEqual(set(blocks), set(doa3_native.DOA4_TO_DOA3_CHAR))
+
+        fallback_log = []
+
+        class _FakeU:
+            def mem_read(self, address, size):
+                fallback_log.append((address, size))
+                return b"\xaa" * size
+
+        proxy = doa3_worker._MemoryProxy(_FakeU(), ptrs, blocks)
+
+        # Verify pointer reads at 0x6978E0 + doa4_char*4 and row reads across Hitomi 21->14, Leon 8->8, Bayman 24->24, etc.
+        for doa4_char in sorted(doa3_native.DOA4_TO_DOA3_CHAR):
+            ptr = struct.unpack("<I", proxy.mem_read(doa3_worker.DIM_TABLE_VA + doa4_char * 4, 4))[0]
+            self.assertEqual(ptr, doa3_worker.DIM_SYNTH_BASE + doa4_char * doa3_worker.DIM_STRIDE)
+            for doa4_bone, row_idx in doa3_worker._EYE_SHIFT_BONE_DIM.items():
+                got = struct.unpack("<3f", proxy.mem_read(ptr + doa4_bone * 16, 12))
+                self.assertEqual(got, expected_rows[doa4_char][row_idx][:3])
+
+        # Unmapped reads delegate to underlying memory.
+        self.assertEqual(proxy.mem_read(0x00400000, 8), b"\xaa" * 8)
+        self.assertEqual(fallback_log, [(0x00400000, 8)])
+
+    def test_cat_adapter_filters_unsupported_tags_disabled_chains_tag3_high_bits_and_lod_copies(self):
+        from tools.doa3_importer import doa3_worker
+
+        # Build synthetic CAT binary buffer holding:
+        # - off 0x20: Tag 0 (kept)
+        # - off 0x30: Tag 1 active (data[o+3] == 1, kept)
+        # - off 0x40: Tag 1 disabled (data[o+3] == 0, filtered)
+        # - off 0x50: Tag 3 valid object 5 (kept)
+        # - off 0x60: Tag 3 external prop 0x1000 (filtered)
+        # - off 0x70: Tag 4 DOA3-only (filtered)
+        # - off 0x80: Tag 11 DOA3-only (filtered)
+        # - off 0x90: Tag 250 copy targeting primary object 1 (kept)
+        # - off 0xA0: Tag 250 copy targeting LOD-only object 9 (filtered)
+        buf = bytearray(0xC0)
+        buf[0x33] = 1
+        buf[0x43] = 0
+        struct.pack_into("<H", buf, 0x50, 5)
+        struct.pack_into("<H", buf, 0x60, 0x1000)
+        struct.pack_into("<3H", buf, 0x90, 0xFFFF, 1, 1)
+        struct.pack_into("<3H", buf, 0xA0, 0xFFFF, 1, 9)
+
+        fake_cat = SimpleNamespace(
+            data=bytes(buf),
+            physics=0x20,
+            setup_flags=0x40,
+            morph=0,
+            apv=0,
+            joint=0,
+            has_lnk=False,
+            op1_buffers={1: [1], 7: [5, 9]},
+            banks=[],
+            commands=[],
+            joints=[],
+            directory=[
+                {"tag": 0, "offset": 0x20},
+                {"tag": 1, "offset": 0x30},
+                {"tag": 1, "offset": 0x40},
+                {"tag": 3, "offset": 0x50},
+                {"tag": 3, "offset": 0x60},
+                {"tag": 4, "offset": 0x70},
+                {"tag": 11, "offset": 0x80},
+                {"tag": 250, "offset": 0x90},
+                {"tag": 250, "offset": 0xA0},
+            ],
+        )
+        adapted = doa3_worker._CatAdapter(fake_cat)
+        kept = [(e["tag"], e["offset"]) for e in adapted.directory]
+        self.assertEqual(kept, [(0, 0x20), (1, 0x30), (3, 0x50), (250, 0x90)])
+
+    def test_patch_source_ast_positive_negative_and_optional_engine_zip(self):
+        from tools.doa3_importer import doa3_worker
+
+        valid_src = textwrap.dedent("""
+            def helper():
+                return 0
+
+            def main():
+                if bone in (17, 21):
+                    verts[:, :3] += delta
+                    fit_metrics = {"ok": True}
+                return verts, fit_metrics
         """)
-        patched = doa3_worker.patch_source(sample_src)
-        self.assertNotIn("verts[:, :3] += delta", patched)
-        self.assertIn("fit_metrics", patched)
-        with self.assertRaises(RuntimeError):
-            doa3_worker.patch_source("x = 1\n")
+        code = doa3_worker.patch_source(valid_src, "test_body_writer.py")
+        self.assertIsInstance(code, types.CodeType)
+        ns = {}
+        exec(code, ns)
 
-    def test_doa3_worker_bone_bases_are_proper_rotations_and_tag_filters_defined(self):
+        class _FakeVerts:
+            def __init__(self):
+                self.added = False
+
+            def __getitem__(self, _idx):
+                return self
+
+            def __setitem__(self, _idx, _val):
+                self.added = True
+
+            def __iadd__(self, _val):
+                self.added = True
+                return self
+
+        verts = _FakeVerts()
+        ns["bone"] = 17
+        ns["verts"] = verts
+        ns["delta"] = 1.0
+        _, metrics = ns["main"]()
+        self.assertFalse(verts.added)
+        self.assertEqual(metrics, {"ok": True})
+
+        with self.assertRaises(doa3_worker.PivotRefused):
+            doa3_worker.patch_source("def main():\n    x = 1\n")
+        with self.assertRaises(doa3_worker.PivotRefused):
+            doa3_worker.patch_source("def other():\n    verts[:, :3] += delta\ndef main():\n    pass\n")
+        with self.assertRaises(doa3_worker.PivotRefused):
+            doa3_worker.patch_source("def main():\n    verts[:, :3] += delta\n    verts[:, :3] += delta\n")
+
+        real_zip = os.path.abspath(os.path.join(ROOT, "..", "0.4.23", "doa2u", "engine", "_internal", "engine.zip"))
+        if os.path.isfile(real_zip):
+            with zipfile.ZipFile(real_zip, "r") as zf:
+                body_src = zf.read("doa2u_body_writer.py").decode("utf-8")
+            self.assertIsInstance(doa3_worker.patch_source(body_src, "doa2u_body_writer.py"), types.CodeType)
+
+    def test_doa3_worker_bone_bases_and_shape7_collider_transform(self):
         from tools.doa3_importer import doa3_worker
 
         bases = doa3_worker._BONE_BASIS_ROWS
@@ -428,6 +820,21 @@ class TestDoa3ConvertAndReuse(unittest.TestCase):
             )
             self.assertEqual(det, 1.0, msg=f"bone {bone} det != +1")
         self.assertEqual(doa3_worker.DOA3_UNSUPPORTED_PHYS_TAGS, (4, 11))
+
+        # Verify rotated Shape 7 (tapered Z capsule) transforms cleanly into uniform Shape 2 on rotated bone 7.
+        try:
+            import numpy as np
+        except ImportError:
+            return
+        rot7 = np.array(bases[7], dtype=np.float32)
+        new_shape, nv = doa3_worker._transform_collider_values(7, (0.02, -0.01, 0.04, 0.08, -0.3, -0.05), rot7)
+        self.assertEqual(new_shape, 2)
+        self.assertEqual(nv[0], 1.0)
+        self.assertAlmostEqual(nv[1], 0.01, places=6)
+        self.assertAlmostEqual(nv[2], -0.02, places=6)
+        self.assertAlmostEqual(nv[3], 0.06, places=6)
+        self.assertAlmostEqual(nv[4], -0.3, places=6)
+        self.assertAlmostEqual(nv[5], -0.05, places=6)
 
 
 if __name__ == "__main__":
