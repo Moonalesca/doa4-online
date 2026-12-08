@@ -31,6 +31,7 @@
 #include "doa4_display.h"
 #include "doa4_doa2u_import_flow.h"
 #include "doa4_extras.h"
+#include "doa4_freecam_binds.h"
 #include "doa4_guest.h"
 #include "doa4_hotkeys.h"
 #include "doa4_online_tab.h"
@@ -211,8 +212,9 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   void OnInputEvent(rex::InputEvent& event) override;
 
  private:
-  // kKey: a Keyboard row listens; kHotkey: a Hotkeys row (listen_row_ is its hotkeys::kHotkeys index).
-  enum class Listen { kNone, kPad, kKey, kHotkey };
+  // kKey: a Keyboard row listens; kHotkey: a Hotkeys row (listen_row_ is its hotkeys::kHotkeys index);
+  // kFreeCamPad / kFreeCamKey: a Free Camera controller or keyboard binding row listens.
+  enum class Listen { kNone, kPad, kKey, kHotkey, kFreeCamPad, kFreeCamKey };
 
   void DrawVideoSettings();
   // The widest row any tab draws without wrapping (the window's minimum width; display::MenuWindowWidth).
@@ -241,6 +243,7 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   void DrawControlsTab();
   void DrawPadSection();
   void DrawKeyboardSection();
+  void DrawFreeCameraSection();
   // The Controls tab's last section (Hotkeys Task 5, spec Part 1): one row per hotkeys::kHotkeys entry, its key button
   // (a click listens), Clear (not on the menu row), then Reset hotkeys.
   void DrawHotkeysSection();
@@ -281,6 +284,10 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   void StartPadListen(size_t row, const rex::hid::PadState* pad);
   void PollPadListen(const rex::hid::PadState& pad);
   void AssignPad(size_t target, size_t source);
+  void StartFreeCamPadListen(size_t row, const rex::hid::PadState* pad);
+  void PollFreeCamPadListen(const rex::hid::PadState& pad);
+  void SaveFreeCamPadBinds(const freecam::PadBindTable& binds);
+  void SaveFreeCamKeyBinds(const freecam::KeyBindTable& binds);
   rex::netplay::IHidTitleControl* HidControl() const;
   // Applies an outcome of hotkeys::Assign / ResetHotkeys / ResetKeyboard (the Keyboard and Hotkeys rows' one route): a
   // refusal goes to status_; else each change through SetAndSave in the order given, then a non-empty
