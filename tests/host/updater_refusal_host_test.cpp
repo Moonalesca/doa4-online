@@ -26,7 +26,14 @@
 #include <thread>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #include "../../src/doa4_launcher.h"
+#include "../../src/doa4_sha256.h"
 #include "../../src/doa4_updater.h"
 
 namespace fs = std::filesystem;
@@ -165,6 +172,7 @@ static up::Env MakeEnv(FakeHttp& h, const fs::path& dir, const std::string& curr
   e.repo = "o/r";
   e.channel = "netplay";
   e.current = current;
+  e.platform = up::Platform::kWindows;  // existing refusal/control fixtures serve Windows assets
   return e;
 }
 static fs::path GameDir(const std::string& tag) {  // the three old files and a toml
@@ -204,8 +212,10 @@ static void TestValues() {
   CHECK(up::rules::MayInstall(false) == false);
   CHECK(up::rules::MayInstall(true) == true);
   CHECK_EQ(up::kNoInstallText, "This build cannot update itself. Build the new version from source.");
-  CHECK(up::Env{}.may_install == up::kIsWindows);
-  CHECK(up::GameEnv().may_install == up::kIsWindows);  // GameEnv only fills a struct: nothing is asked
+  CHECK(up::Env{}.may_install == true);
+  CHECK(up::GameEnv().may_install == true);  // GameEnv only fills a struct: nothing is asked
+  CHECK(up::Env{}.platform == (up::kIsWindows ? up::Platform::kWindows : up::Platform::kLinux));
+  CHECK(up::GameEnv().platform == (up::kIsWindows ? up::Platform::kWindows : up::Platform::kLinux));
 }
 
 // ---- 4: a release build that may not install asks nothing and changes nothing ----
@@ -444,7 +454,7 @@ static void TestLauncherWiring() {
   CHECK(up::GameEnv().launcher == false);
   SetVar("1");
   CHECK(up::GameEnv().launcher == true);
-  CHECK(up::GameEnv().may_install == up::kIsWindows);  // the platform rule is left as it was
+  CHECK(up::GameEnv().may_install == true);  // both Windows and Linux support self-updating
   SetVar(had ? before.c_str() : nullptr);
   const char* now = std::getenv("RECOMPLAUNCHER");
   CHECK((now != nullptr) == had && (!had || before == now));
@@ -494,12 +504,455 @@ static void TestCleanUp() {
   }
   CHECK(!Exists(d / up::kStagingName));
   const fs::path d2 = Planted("cleanup_default");
-  up::CleanUpAtStart(d2);  // as the game calls it: the build's own rule
+  up::CleanUpAtStart(d2);  // as the game calls it: both Windows and Linux clean up .old and staging
   for (int i = 0; i < 3; ++i) {
-    CHECK(Exists(WithSuffix(d2, i, ".old")) == !up::kIsWindows);
+    CHECK(!Exists(WithSuffix(d2, i, ".old")));
     CHECK(Exists(d2 / kTestFiles[i]));
   }
-  CHECK(Exists(d2 / up::kStagingName) == !up::kIsWindows);
+  CHECK(!Exists(d2 / up::kStagingName));
+}
+
+static std::string HexOf(const std::array<uint8_t, 32>& d) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out(64, '0');
+  for (size_t i = 0; i < d.size(); ++i) {
+    out[2 * i] = kHex[d[i] >> 4];
+    out[2 * i + 1] = kHex[d[i] & 0x0F];
+  }
+  return out;
+}
+
+static void TestSha256Streaming() {
+  // Empty message (FIPS 180-4)
+  {
+    doa4::Sha256Hasher h;
+    CHECK_EQ(HexOf(h.Finish()), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  }
+  // "abc" split byte-by-byte
+  {
+    doa4::Sha256Hasher h;
+    const uint8_t abc[3] = {'a', 'b', 'c'};
+    for (uint8_t b : abc) h.Update(std::span<const uint8_t>(&b, 1));
+    CHECK_EQ(HexOf(h.Finish()), kShaAbc);
+  }
+  // 448-bit message (exact 56-byte two-block boundary)
+  {
+    const std::string msg = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    doa4::Sha256Hasher h;
+    const auto* p = reinterpret_cast<const uint8_t*>(msg.data());
+    h.Update(std::span<const uint8_t>(p, 17));
+    h.Update(std::span<const uint8_t>(p + 17, msg.size() - 17));
+    CHECK_EQ(HexOf(h.Finish()), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+  }
+  // 200,003-byte pattern fed in irregular chunks, matching one-shot Sha256 and Sha256File
+  {
+    std::string pat(200003, '\0');
+    for (size_t i = 0; i < pat.size(); ++i) pat[i] = char((i * 7 + 3) & 0xFF);
+    doa4::Sha256Hasher h;
+    const auto* p = reinterpret_cast<const uint8_t*>(pat.data());
+    const size_t chunks[] = {1, 17, 64, 131, 4096, 65536};
+    size_t pos = 0, ci = 0;
+    while (pos < pat.size()) {
+      const size_t n = std::min(chunks[ci++ % 6], pat.size() - pos);
+      h.Update(std::span<const uint8_t>(p + pos, n));
+      pos += n;
+    }
+    const std::string streamed = HexOf(h.Finish());
+    const std::string oneshot = HexOf(doa4::Sha256(std::span<const uint8_t>(p, pat.size())));
+    const fs::path f = NewDir("sha_stream") / "pat.bin";
+    Write(f, pat);
+    std::string err;
+    const std::string from_file = up::Sha256File(f, &err);
+    CHECK_EQ(streamed, "aaa1137a572394ab285096ae86aa5e48fac554adfe277fe868729e38f469329d");
+    CHECK_EQ(streamed, oneshot);
+    CHECK_EQ(from_file, streamed);
+  }
+}
+
+static void TestHttpParsing() {
+  // ParseHttpsHost: https only, no userinfo, extracts host (strips optional :port / path / query / fragment)
+  CHECK_EQ(up::ParseHttpsHost("https://api.github.com/repos/o/r/releases?per_page=30"), "api.github.com");
+  CHECK_EQ(up::ParseHttpsHost("https://objects.githubusercontent.com/path/file?a=1#b"), "objects.githubusercontent.com");
+  CHECK_EQ(up::ParseHttpsHost("https://github.com:443/o/r"), "github.com");
+  CHECK(up::HostAllowed(up::ParseHttpsHost("https://github.com/o/r")));
+  CHECK(up::ParseHttpsHost("http://github.com/o/r").empty());
+  CHECK(up::ParseHttpsHost("https://user@github.com/o/r").empty());
+  CHECK(up::ParseHttpsHost("https://user:pass@github.com/o/r").empty());
+  CHECK(up::ParseHttpsHost("https://").empty());
+  CHECK(up::ParseHttpsHost("/relative/path").empty());
+  CHECK(!up::HostAllowed(up::ParseHttpsHost("https://github.com.evil.com/o/r")));
+
+  // ParseHttpResponseHead: 200 + Content-Length, 302 + Location, proxy CONNECT, 100 Continue, 404, malformed
+  {
+    up::HttpHead h;
+    CHECK(up::ParseHttpResponseHead("HTTP/2 200\r\ncontent-length: 1234\r\ncontent-type: application/json", &h));
+    CHECK(h.status == 200 && !h.proxy_connect && h.has_content_length && h.content_length == 1234 && h.location.empty());
+  }
+  {
+    up::HttpHead h;
+    CHECK(up::ParseHttpResponseHead(
+        "HTTP/1.1 302 Found\r\nLocation: https://objects.githubusercontent.com/asset\r\nContent-Length: 0", &h));
+    CHECK(h.status == 302 && !h.proxy_connect && h.location == "https://objects.githubusercontent.com/asset");
+  }
+  {
+    up::HttpHead h;
+    CHECK(up::ParseHttpResponseHead("HTTP/1.1 200 Connection established\r\nProxy-Agent: test", &h));
+    CHECK(h.status == 200 && h.proxy_connect);
+  }
+  {
+    up::HttpHead h;
+    CHECK(up::ParseHttpResponseHead("HTTP/1.1 100 Continue", &h));
+    CHECK(h.status == 100 && !h.proxy_connect);
+  }
+  {
+    up::HttpHead h;
+    CHECK(up::ParseHttpResponseHead("HTTP/1.1 404 Not Found\r\nContent-Length: 9", &h));
+    CHECK(h.status == 404 && h.has_content_length && h.content_length == 9);
+  }
+  {
+    up::HttpHead h;
+    CHECK(!up::ParseHttpResponseHead("NOT-HTTP 200", &h));
+    CHECK(!up::ParseHttpResponseHead("HTTP/1.1 200 OK\r\nContent-Length: notanumber", &h));
+  }
+}
+
+static void TestLinuxChooseAndNames() {
+  // ValidLinuxUpdateFileName
+  CHECK(up::ValidLinuxUpdateFileName("dead_or_alive_4"));
+  CHECK(up::ValidLinuxUpdateFileName("librexapp.so"));
+  CHECK(up::ValidLinuxUpdateFileName("libSDL3.so.0.2.0"));
+  CHECK(up::ValidLinuxUpdateFileName("libTracyClient.so"));
+  CHECK(up::ValidLinuxUpdateFileName("libc++.so.1"));
+  CHECK(up::ValidLinuxUpdateFileName("libc++abi.so.1"));
+  CHECK(up::ValidLinuxUpdateFileName("libunwind.so.1"));
+  CHECK(!up::ValidLinuxUpdateFileName(""));
+  CHECK(!up::ValidLinuxUpdateFileName("../dead_or_alive_4"));
+  CHECK(!up::ValidLinuxUpdateFileName("sub/librexapp.so"));
+  CHECK(!up::ValidLinuxUpdateFileName("dead_or_alive_4.exe"));
+  CHECK(!up::ValidLinuxUpdateFileName("default.xex"));
+  CHECK(!up::ValidLinuxUpdateFileName("libother.so"));
+  CHECK(!up::ValidLinuxUpdateFileName(".hidden.so"));
+
+  // Choose on Platform::kLinux skips newer Windows-only releases and picks the highest Linux release
+  const std::string json =
+      R"([{"tag_name":"alpha-v0.4.24","draft":false,"assets":[)"
+      R"({"name":"dead_or_alive_4.exe","browser_download_url":"https://github.com/o/r/releases/download/alpha-v0.4.24/dead_or_alive_4.exe"},)"
+      R"({"name":"rexapp.dll","browser_download_url":"https://github.com/o/r/releases/download/alpha-v0.4.24/rexapp.dll"},)"
+      R"({"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/o/r/releases/download/alpha-v0.4.24/SHA256SUMS.txt"}]},)"
+      R"({"tag_name":"alpha-v0.4.23","draft":false,"assets":[)"
+      R"({"name":"DOA4-alpha-v0.4.23-Linux-x64.tar.gz","browser_download_url":"https://github.com/o/r/releases/download/alpha-v0.4.23/DOA4-alpha-v0.4.23-Linux-x64.tar.gz"},)"
+      R"({"name":"SHA256SUMS-linux.txt","browser_download_url":"https://github.com/o/r/releases/download/alpha-v0.4.23/SHA256SUMS-linux.txt"}]}])";
+  const up::Choice c = up::Choose(json, "alpha", "alpha-v0.4.22", up::Platform::kLinux);
+  CHECK(c.update && c.tag == "alpha-v0.4.23");
+  CHECK(c.urls.count("DOA4-alpha-v0.4.23-Linux-x64.tar.gz") == 1);
+  CHECK(c.urls.count(up::kLinuxSumsName) == 1);
+
+  // Release with SHA256SUMS-linux.txt but missing matching tarball is refused with empty tag
+  const std::string missing_tar =
+      R"([{"tag_name":"alpha-v0.4.23","draft":false,"assets":[)"
+      R"({"name":"SHA256SUMS-linux.txt","browser_download_url":"https://github.com/o/r/releases/download/alpha-v0.4.23/SHA256SUMS-linux.txt"}]}])";
+  const up::Choice bad = up::Choose(missing_tar, "alpha", "alpha-v0.4.22", up::Platform::kLinux);
+  CHECK(!bad.update && bad.tag.empty());
+}
+
+static std::string HashBytes(const std::string& bytes) {
+  const auto* p = reinterpret_cast<const uint8_t*>(bytes.data());
+  return HexOf(doa4::Sha256(std::span<const uint8_t>(p, bytes.size())));
+}
+
+static void TestLinuxUpdateFlow() {
+  const std::string json =
+      R"([{"tag_name":"alpha-v0.4.24","draft":false,"assets":[)"
+      R"({"name":"DOA4-alpha-v0.4.24-Linux-x64.tar.gz","browser_download_url":"https://github.com/o/r/releases/download/alpha-v0.4.24/DOA4-alpha-v0.4.24-Linux-x64.tar.gz"},)"
+      R"({"name":"SHA256SUMS-linux.txt","browser_download_url":"https://github.com/o/r/releases/download/alpha-v0.4.24/SHA256SUMS-linux.txt"}]}])";
+  const std::string new_bin = "NEW-ELF-0424";
+  const std::string new_lib = "NEW-LIB-0424";
+  const std::string fake_tar = "FAKE-TARBALL-BYTES-0424";
+  const std::string outer_sums = HashBytes(fake_tar) + "  DOA4-alpha-v0.4.24-Linux-x64.tar.gz\n";
+  const std::string inner_sums = HashBytes(new_bin) + "  dead_or_alive_4\n" + HashBytes(new_lib) + "  librexapp.so\n";
+
+  FakeHttp h;
+  h.bodies[kApi] = json;
+  h.bodies["https://github.com/o/r/releases/download/alpha-v0.4.24/SHA256SUMS-linux.txt"] = outer_sums;
+  h.bodies["https://github.com/o/r/releases/download/alpha-v0.4.24/DOA4-alpha-v0.4.24-Linux-x64.tar.gz"] = fake_tar;
+
+  // 1. Corrupted tarball must be refused BEFORE extract_tar is called
+  {
+    up::ResetForTest();
+    const fs::path d = NewDir("linux_bad_tar");
+    Write(d / "dead_or_alive_4", "OLD-ELF");
+    Write(d / "librexapp.so", "OLD-LIB");
+    FakeHttp bad_h = h;
+    bad_h.bodies["https://github.com/o/r/releases/download/alpha-v0.4.24/DOA4-alpha-v0.4.24-Linux-x64.tar.gz"] = "CORRUPT";
+    bool extracted = false;
+    up::Env env = MakeEnv(bad_h, d, "alpha-v0.4.23");
+    env.channel = "alpha";
+    env.platform = up::Platform::kLinux;
+    env.may_install = true;
+    env.extract_tar = [&](const fs::path&, const fs::path&, std::string*) {
+      extracted = true;
+      return true;
+    };
+    const up::Result r = up::CheckAndUpdate(up::Request{}, env);
+    CHECK(!r.ok && !extracted);
+    CHECK(Holds(d / "dead_or_alive_4", "OLD-ELF"));
+    CHECK(Holds(d / "librexapp.so", "OLD-LIB"));
+    CHECK(!Exists(d / up::kStagingName));
+  }
+
+  // 2. Valid tarball installs, swaps atomically, refreshes existing SHA256SUMS.txt, and sets RestartPending
+  {
+    up::ResetForTest();
+    const fs::path d = NewDir("linux_ok");
+    Write(d / "dead_or_alive_4", "OLD-ELF");
+    Write(d / "librexapp.so", "OLD-LIB");
+    Write(d / "SHA256SUMS.txt", "stale sums\n");
+    up::Env env = MakeEnv(h, d, "alpha-v0.4.23");
+    env.channel = "alpha";
+    env.platform = up::Platform::kLinux;
+    env.may_install = true;
+    env.extract_tar = [&](const fs::path&, const fs::path& dest, std::string*) {
+      Write(dest / "dead_or_alive_4", new_bin);
+      Write(dest / "librexapp.so", new_lib);
+      Write(dest / "SHA256SUMS.txt", inner_sums);
+      return true;
+    };
+    const up::Result r = up::CheckAndUpdate(up::Request{}, env);
+    CHECK(r.ok);
+    CHECK_EQ(r.tag, "alpha-v0.4.24");
+    CHECK_EQ(r.message, up::UpdatedText("alpha-v0.4.24", false));
+    CHECK(Holds(d / "dead_or_alive_4", new_bin));
+    CHECK(Holds(d / "librexapp.so", new_lib));
+    CHECK(Holds(d / "dead_or_alive_4.old", "OLD-ELF"));
+    CHECK(Holds(d / "librexapp.so.old", "OLD-LIB"));
+    CHECK(Holds(d / "SHA256SUMS.txt", inner_sums));
+    CHECK(!Exists(d / up::kStagingName));
+    CHECK(up::RestartPending());
+  }
+
+  // 3. Self-built Linux build ("dev") requires second confirming press and keeps backups as .dev
+  {
+    up::ResetForTest();
+    const fs::path d = NewDir("linux_dev");
+    Write(d / "dead_or_alive_4", "DEV-ELF");
+    Write(d / "librexapp.so", "DEV-LIB");
+    up::Env env = MakeEnv(h, d, "dev");
+    env.channel = "alpha";
+    env.platform = up::Platform::kLinux;
+    env.may_install = true;
+    env.extract_tar = [&](const fs::path&, const fs::path& dest, std::string*) {
+      Write(dest / "dead_or_alive_4", new_bin);
+      Write(dest / "librexapp.so", new_lib);
+      Write(dest / "SHA256SUMS.txt", inner_sums);
+      return true;
+    };
+    const up::Result r1 = up::CheckAndUpdate(up::Request{}, env);
+    CHECK(!r1.ok && up::OfferPending());
+    CHECK_EQ(r1.message, up::OfferText("alpha-v0.4.24"));
+    CHECK(Holds(d / "dead_or_alive_4", "DEV-ELF"));
+    up::Request confirm_req;
+    confirm_req.confirm = true;
+    const up::Result r2 = up::CheckAndUpdate(confirm_req, env);
+    CHECK(r2.ok && !up::OfferPending());
+    CHECK_EQ(r2.message, up::UpdatedText("alpha-v0.4.24", true));
+    CHECK(Holds(d / "dead_or_alive_4", new_bin));
+    CHECK(Holds(d / "dead_or_alive_4.dev", "DEV-ELF"));
+    CHECK(Holds(d / "librexapp.so.dev", "DEV-LIB"));
+  }
+  up::ResetForTest();
+}
+
+static void TestLinuxSymlinkSwapAndRollback() {
+#if !defined(_WIN32)
+  std::error_code ec;
+  const std::string new_bin = "NEW-ELF-SYM";
+  const std::string new_rex = "NEW-REX-SYM";
+  const std::string new_sdl = "NEW-SDL-020";
+  const std::string sums = HashBytes(new_bin) + "  dead_or_alive_4\n" +
+                           HashBytes(new_rex) + "  librexapp.so\n" +
+                           HashBytes(new_sdl) + "  libSDL3.so.0.2.0\n";
+
+  // 1. A manifest entry that is a symlink in staging must be refused before any rename
+  {
+    const fs::path d = NewDir("linux_sym_manifest");
+    const fs::path st = NewDir("linux_sym_manifest_st");
+    Write(d / "dead_or_alive_4", "OLD-ELF");
+    Write(d / "librexapp.so", "OLD-REX");
+    Write(st / "dead_or_alive_4", new_bin);
+    Write(st / "librexapp.so.real", new_rex);
+    fs::create_symlink("librexapp.so.real", st / "librexapp.so", ec);
+    Write(st / "libSDL3.so.0.2.0", new_sdl);
+    const std::string err = up::VerifyAndSwap(d, st, sums, -1, ".old", up::Platform::kLinux);
+    CHECK(!err.empty());
+    CHECK(Holds(d / "dead_or_alive_4", "OLD-ELF"));
+    CHECK(Holds(d / "librexapp.so", "OLD-REX"));
+  }
+
+  // 2. Valid intra-dir .so symlink swaps atomically; escaping/dangling symlinks are ignored; CleanUpAtStart cleans .old symlinks
+  {
+    const fs::path d = NewDir("linux_sym_ok");
+    const fs::path st = NewDir("linux_sym_ok_st");
+    Write(d / "dead_or_alive_4", "OLD-ELF");
+    Write(d / "librexapp.so", "OLD-REX");
+    Write(d / "libSDL3.so.0.1.0", "OLD-SDL-010");
+    fs::create_symlink("libSDL3.so.0.1.0", d / "libSDL3.so.0", ec);
+    Write(st / "dead_or_alive_4", new_bin);
+    Write(st / "librexapp.so", new_rex);
+    Write(st / "libSDL3.so.0.2.0", new_sdl);
+    fs::create_symlink("libSDL3.so.0.2.0", st / "libSDL3.so.0", ec);
+    fs::create_symlink("libSDL3.so.0", st / "libSDL3.so", ec);  // valid 2-hop intra-dir chain
+    fs::create_symlink("/etc/passwd", st / "librex_escape.so", ec);
+    fs::create_symlink("librex_escape.so", st / "libSDL3.so.2hop", ec);  // 2-hop escape must be rejected
+    fs::create_symlink("librex_cycB.so", st / "librex_cycA.so", ec);     // cycle must be rejected
+    fs::create_symlink("librex_cycA.so", st / "librex_cycB.so", ec);
+    fs::create_symlink("dead_or_alive_4", st / "librex_to_bin.so", ec);  // symlink to binary must be rejected
+    fs::create_symlink("libSDL3.so.missing", st / "libSDL3.so.9", ec);
+    const std::string err = up::VerifyAndSwap(d, st, sums, -1, ".old", up::Platform::kLinux);
+    CHECK_EQ(err, "");
+    CHECK(Holds(d / "dead_or_alive_4", new_bin));
+    CHECK(fs::is_symlink(fs::symlink_status(d / "libSDL3.so.0", ec)));
+    CHECK_EQ(fs::read_symlink(d / "libSDL3.so.0", ec).string(), "libSDL3.so.0.2.0");
+    CHECK(fs::is_symlink(fs::symlink_status(d / "libSDL3.so", ec)));
+    CHECK_EQ(fs::read_symlink(d / "libSDL3.so", ec).string(), "libSDL3.so.0");
+    CHECK(fs::is_symlink(fs::symlink_status(d / "libSDL3.so.0.old", ec)));
+    CHECK_EQ(fs::read_symlink(d / "libSDL3.so.0.old", ec).string(), "libSDL3.so.0.1.0");
+    CHECK(!fs::exists(fs::symlink_status(d / "librex_escape.so", ec)));
+    CHECK(!fs::exists(fs::symlink_status(d / "libSDL3.so.2hop", ec)));
+    CHECK(!fs::exists(fs::symlink_status(d / "librex_cycA.so", ec)));
+    CHECK(!fs::exists(fs::symlink_status(d / "librex_cycB.so", ec)));
+    CHECK(!fs::exists(fs::symlink_status(d / "librex_to_bin.so", ec)));
+    CHECK(!fs::exists(fs::symlink_status(d / "libSDL3.so.9", ec)));
+    struct stat sb{};
+    CHECK(stat((d / "dead_or_alive_4").c_str(), &sb) == 0 && (sb.st_mode & 0100) != 0);
+    // CleanUpAtStart removes both regular .old files and .old symlinks, without touching .dev
+    Write(d / "dead_or_alive_4.dev", "KEEP-DEV");
+    up::CleanUpAtStart(d, true);
+    CHECK(!fs::exists(fs::symlink_status(d / "dead_or_alive_4.old", ec)));
+    CHECK(!fs::exists(fs::symlink_status(d / "libSDL3.so.0.old", ec)));
+    CHECK(Holds(d / "dead_or_alive_4.dev", "KEEP-DEV"));
+    CHECK(Holds(d / "libSDL3.so.0.1.0", "OLD-SDL-010"));  // symlink target was never followed or deleted
+  }
+
+  // 3. Failure during symlink placement step rolls back both symlinks and all previously swapped regular files
+  {
+    const fs::path d = NewDir("linux_sym_rb");
+    const fs::path st = NewDir("linux_sym_rb_st");
+    Write(d / "dead_or_alive_4", "OLD-ELF");
+    Write(d / "librexapp.so", "OLD-REX");
+    Write(d / "libSDL3.so.0.1.0", "OLD-SDL-010");
+    fs::create_symlink("libSDL3.so.0.1.0", d / "libSDL3.so.0", ec);
+    Write(st / "dead_or_alive_4", new_bin);
+    Write(st / "librexapp.so", new_rex);
+    Write(st / "libSDL3.so.0.2.0", new_sdl);
+    fs::create_symlink("libSDL3.so.0.2.0", st / "libSDL3.so.0", ec);
+    // 3 regular files (steps 0..5), then 1 symlink: step 6 backs up libSDL3.so.0 -> .old, step 7 places new symlink
+    const std::string err = up::VerifyAndSwap(d, st, sums, 7, ".old", up::Platform::kLinux);
+    CHECK(!err.empty());
+    CHECK(Holds(d / "dead_or_alive_4", "OLD-ELF"));
+    CHECK(Holds(d / "librexapp.so", "OLD-REX"));
+    CHECK(!fs::exists(fs::symlink_status(d / "dead_or_alive_4.old", ec)));
+    CHECK(!fs::exists(fs::symlink_status(d / "libSDL3.so.0.old", ec)));
+    CHECK(fs::is_symlink(fs::symlink_status(d / "libSDL3.so.0", ec)));
+    CHECK_EQ(fs::read_symlink(d / "libSDL3.so.0", ec).string(), "libSDL3.so.0.1.0");
+  }
+#endif
+}
+
+static void TestLinuxRealTarAndCurl() {
+#if !defined(_WIN32)
+  std::error_code ec;
+  // 1. Real LinuxExtractTar via GameEnv().extract_tar over a real .tar.gz built with system `tar`
+  const fs::path pkg = NewDir("linux_real_tar_src");
+  const std::string new_bin = "#!/bin/sh\necho new\n";
+  const std::string new_rex = "REAL-REX-SO";
+  const std::string new_sdl = "REAL-SDL-SO";
+  const std::string inner_sums = HashBytes(new_bin) + "  dead_or_alive_4\n" +
+                                 HashBytes(new_rex) + "  librexapp.so\n" +
+                                 HashBytes(new_sdl) + "  libSDL3.so.0.2.0\n";
+  Write(pkg / "dead_or_alive_4", new_bin);
+  chmod((pkg / "dead_or_alive_4").c_str(), 0644);  // intentionally non-exec in archive to prove VerifyAndSwap sets 0755
+  Write(pkg / "librexapp.so", new_rex);
+  Write(pkg / "libSDL3.so.0.2.0", new_sdl);
+  fs::create_symlink("libSDL3.so.0.2.0", pkg / "libSDL3.so.0", ec);
+  Write(pkg / "SHA256SUMS.txt", inner_sums);
+
+  const fs::path tar_path = NewDir("linux_real_tar_out") / "DOA4-alpha-v0.4.25-Linux-x64.tar.gz";
+  const pid_t pid = fork();
+  if (pid == 0) {
+    const std::string tar_s = tar_path.string();
+    const std::string pkg_s = pkg.string();
+    const char* args[] = {"tar", "-czf", tar_s.c_str(), "-C", pkg_s.c_str(),
+                          "dead_or_alive_4", "librexapp.so", "libSDL3.so.0.2.0", "libSDL3.so.0", "SHA256SUMS.txt",
+                          nullptr};
+    execvp("tar", const_cast<char* const*>(args));
+    _exit(127);
+  }
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+  std::string tar_bytes;
+  CHECK(Read(tar_path, &tar_bytes));
+  const std::string outer_sums = HashBytes(tar_bytes) + "  DOA4-alpha-v0.4.25-Linux-x64.tar.gz\n";
+  const std::string json =
+      R"([{"tag_name":"alpha-v0.4.25","draft":false,"assets":[)"
+      R"({"name":"DOA4-alpha-v0.4.25-Linux-x64.tar.gz","browser_download_url":"https://github.com/o/r/releases/download/alpha-v0.4.25/DOA4-alpha-v0.4.25-Linux-x64.tar.gz"},)"
+      R"({"name":"SHA256SUMS-linux.txt","browser_download_url":"https://github.com/o/r/releases/download/alpha-v0.4.25/SHA256SUMS-linux.txt"}]}])";
+
+  FakeHttp h;
+  h.bodies[kApi] = json;
+  h.bodies["https://github.com/o/r/releases/download/alpha-v0.4.25/SHA256SUMS-linux.txt"] = outer_sums;
+  h.bodies["https://github.com/o/r/releases/download/alpha-v0.4.25/DOA4-alpha-v0.4.25-Linux-x64.tar.gz"] = tar_bytes;
+
+  up::ResetForTest();
+  const fs::path game_dir = NewDir("linux:colon:game");
+  Write(game_dir / "dead_or_alive_4", "OLD-ELF");
+  Write(game_dir / "librexapp.so", "OLD-REX");
+  up::Env env = MakeEnv(h, game_dir, "alpha-v0.4.24");
+  env.channel = "alpha";
+  env.platform = up::Platform::kLinux;
+  env.extract_tar = up::GameEnv().extract_tar;
+  CHECK(bool(env.extract_tar));
+  const up::Result r = up::CheckAndUpdate(up::Request{}, env);
+  CHECK(r.ok);
+  CHECK(Holds(game_dir / "dead_or_alive_4", new_bin));
+  CHECK(Holds(game_dir / "librexapp.so", new_rex));
+  CHECK(Holds(game_dir / "libSDL3.so.0.2.0", new_sdl));
+  CHECK(fs::is_symlink(fs::symlink_status(game_dir / "libSDL3.so.0", ec)));
+  CHECK_EQ(fs::read_symlink(game_dir / "libSDL3.so.0", ec).string(), "libSDL3.so.0.2.0");
+  struct stat sb{};
+  CHECK(stat((game_dir / "dead_or_alive_4").c_str(), &sb) == 0 && (sb.st_mode & 0111) != 0);
+
+  // 2. BuildLinuxCurlArgs enforces -q (first), --globoff, --suppress-connect-headers, stall timeout, and API header only on hop 0
+  {
+    const auto a0 = up::BuildLinuxCurlArgs("https://api.github.com/repos/o/r/releases", true, 0);
+    CHECK(a0.size() >= 2 && a0[0] == "curl" && a0[1] == "-q");
+    auto has = [](const std::vector<std::string>& v, const std::string& x) {
+      return std::find(v.begin(), v.end(), x) != v.end();
+    };
+    CHECK(has(a0, "--globoff"));
+    CHECK(has(a0, "--suppress-connect-headers"));
+    CHECK(has(a0, "--speed-limit"));
+    CHECK(has(a0, "--speed-time"));
+    CHECK(!has(a0, "180"));
+    CHECK(has(a0, "Accept: application/vnd.github+json"));
+    const auto a1 = up::BuildLinuxCurlArgs("https://objects.githubusercontent.com/file", true, 1);
+    CHECK(!has(a1, "Accept: application/vnd.github+json"));
+  }
+
+  // 3. Real LinuxHttpGet refuses non-HTTPS and non-GitHub hosts locally before spawning curl
+  {
+    const auto real_get = up::GameEnv().get;
+    CHECK(bool(real_get));
+    std::string err;
+    CHECK(!real_get("http://github.com/o/r", false, [](const char*, size_t) { return true; }, &err));
+    CHECK(!err.empty());
+    err.clear();
+    CHECK(!real_get("https://example.com/file", false, [](const char*, size_t) { return true; }, &err));
+    CHECK(err.find("example.com") != std::string::npos);
+  }
+  up::ResetForTest();
+#endif
 }
 
 int main() {
@@ -523,6 +976,12 @@ int main() {
   TestCleanUp();
   TestLauncherRefusal();
   TestLauncherWiring();
+  TestSha256Streaming();
+  TestHttpParsing();
+  TestLinuxChooseAndNames();
+  TestLinuxUpdateFlow();
+  TestLinuxSymlinkSwapAndRollback();
+  TestLinuxRealTarAndCurl();
   fs::remove_all(g_root, ec);
   CHECK(!ec && !Exists(g_root));
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);

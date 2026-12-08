@@ -8,15 +8,23 @@
 #include <winhttp.h>
 #else
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstring>
 #include <span>
 
 #include "doa4_sha256.h"
+
+extern char** environ;
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -228,10 +236,321 @@ bool WinHttpGet(const std::string& url_text, bool api, const Sink& sink, std::st
   return ok;
 }
 #else
-// No HTTPS client is linked into the Linux build yet: the check reports that instead of reaching GitHub.
-bool LinuxHttpGet(const std::string&, bool, const Sink&, std::string* error) {
-  *error = "Check for Updates is not available in the Linux build; build the new version from source";
+// Moves a CLOEXEC descriptor to >= 3 if it landed on 0/1/2 so dup2 into 0/1/2 + closefrom(3) can never collide.
+int EnsureFdAboveStd(int fd) {
+  if (fd < 0 || fd >= 3) return fd;
+  const int moved = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+  close(fd);
+  return moved;
+}
+
+// HTTPS GET on Linux via system `curl` (posix_spawnp, no shell, zero extra .so ABI deps).
+// Follows up to 5 redirects manually (--max-redirs 0 --include) so HostAllowed and HTTPS-only are enforced BEFORE
+// connecting to any redirected host, passes -q first to ignore ~/.curlrc, skips 1xx and proxy CONNECT header blocks,
+// validates HTTP 200 and Content-Length, and polls the pipe so Shutdown (g_cancel) terminates curl promptly.
+bool LinuxHttpGet(const std::string& url_text, bool api, const Sink& sink, std::string* error) {
+  constexpr int kMaxRedirects = 5;
+  constexpr size_t kMaxHeaderBytes = 65536;
+  std::string current_url = url_text;
+  for (int hop = 0; hop <= kMaxRedirects; ++hop) {
+    if (g_cancel.load()) {
+      *error = "stopped";
+      return false;
+    }
+    const std::string host = ParseHttpsHost(current_url);
+    if (host.empty()) {
+      *error = hop == 0 ? "not an https address" : "redirected to a non-https address";
+      return false;
+    }
+    if (!HostAllowed(host)) {
+      *error = (hop == 0 ? "not a GitHub address (" : "redirected to a host that is not GitHub's (") + host + ")";
+      return false;
+    }
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    if (pipe2(out_pipe, O_CLOEXEC) != 0) {
+      *error = "pipe2 failed (" + ErrorText(errno) + ")";
+      return false;
+    }
+    if (pipe2(err_pipe, O_CLOEXEC) != 0) {
+      close(out_pipe[0]);
+      close(out_pipe[1]);
+      *error = "pipe2 failed (" + ErrorText(errno) + ")";
+      return false;
+    }
+    out_pipe[1] = EnsureFdAboveStd(out_pipe[1]);
+    err_pipe[1] = EnsureFdAboveStd(err_pipe[1]);
+    if (out_pipe[1] < 0 || err_pipe[1] < 0) {
+      close(out_pipe[0]);
+      if (out_pipe[1] >= 0) close(out_pipe[1]);
+      close(err_pipe[0]);
+      if (err_pipe[1] >= 0) close(err_pipe[1]);
+      *error = "fcntl failed (" + ErrorText(errno) + ")";
+      return false;
+    }
+
+    std::vector<std::string> arg_strings = BuildLinuxCurlArgs(current_url, api, hop);
+    std::vector<char*> argv;
+    argv.reserve(arg_strings.size() + 1);
+    for (std::string& s : arg_strings) argv.push_back(s.data());
+    argv.push_back(nullptr);
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&actions, out_pipe[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, err_pipe[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclosefrom_np(&actions, 3);
+
+    pid_t pid = -1;
+    const int spawn_err = posix_spawnp(&pid, "curl", &actions, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    if (spawn_err != 0) {
+      close(out_pipe[0]);
+      close(err_pipe[0]);
+      *error = spawn_err == ENOENT ? std::string("curl is not installed")
+                                   : ("posix_spawnp failed (" + std::string(std::strerror(spawn_err)) + ")");
+      return false;
+    }
+
+    bool parsing_headers = true;
+    bool have_head = false;
+    bool redirected = false;
+    bool bad_status = false;
+    bool header_error = false;
+    bool sink_ok = true;
+    bool cancelled = false;
+    std::string header_err_text;
+    HttpHead head;
+    std::string hdr_buf;
+    uint64_t got = 0;
+    char buf[16384];
+
+    for (;;) {
+      if (g_cancel.load()) {
+        cancelled = true;
+        kill(pid, SIGTERM);
+        break;
+      }
+      pollfd pfd{out_pipe[0], POLLIN, 0};
+      const int pr = poll(&pfd, 1, 200);
+      if (pr == 0) continue;
+      if (pr < 0) {
+        if (errno == EINTR) continue;
+        sink_ok = false;
+        kill(pid, SIGTERM);
+        break;
+      }
+      const ssize_t n = read(out_pipe[0], buf, sizeof(buf));
+      if (n == 0) break;
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        sink_ok = false;
+        kill(pid, SIGTERM);
+        break;
+      }
+      if (parsing_headers) {
+        hdr_buf.append(buf, size_t(n));
+        bool stop_read = false;
+        while (parsing_headers) {
+          const size_t crlf = hdr_buf.find("\r\n\r\n");
+          const size_t lf = hdr_buf.find("\n\n");
+          size_t sep = std::string::npos;
+          size_t sep_len = 0;
+          if (crlf != std::string::npos && (lf == std::string::npos || crlf < lf)) {
+            sep = crlf;
+            sep_len = 4;
+          } else if (lf != std::string::npos) {
+            sep = lf;
+            sep_len = 2;
+          }
+          if (sep == std::string::npos) {
+            if (hdr_buf.size() > kMaxHeaderBytes) {
+              header_error = true;
+              header_err_text = "response headers too large";
+              kill(pid, SIGTERM);
+              stop_read = true;
+            }
+            break;
+          }
+          HttpHead parsed;
+          if (!ParseHttpResponseHead(std::string_view(hdr_buf.data(), sep), &parsed)) {
+            header_error = true;
+            header_err_text = "malformed HTTP response";
+            kill(pid, SIGTERM);
+            stop_read = true;
+            break;
+          }
+          hdr_buf.erase(0, sep + sep_len);
+          if (parsed.proxy_connect || (parsed.status >= 100 && parsed.status < 200)) continue;
+          head = std::move(parsed);
+          have_head = true;
+          parsing_headers = false;
+          if (head.status == 301 || head.status == 302 || head.status == 303 || head.status == 307 ||
+              head.status == 308) {
+            redirected = true;
+            kill(pid, SIGTERM);
+            stop_read = true;
+            break;
+          }
+          if (head.status != 200) {
+            bad_status = true;
+            kill(pid, SIGTERM);
+            stop_read = true;
+            break;
+          }
+          if (!hdr_buf.empty()) {
+            got += hdr_buf.size();
+            if (!sink(hdr_buf.data(), hdr_buf.size())) {
+              sink_ok = false;
+              kill(pid, SIGTERM);
+              stop_read = true;
+            }
+            hdr_buf.clear();
+          }
+        }
+        if (stop_read) break;
+      } else {
+        got += size_t(n);
+        if (!sink(buf, size_t(n))) {
+          sink_ok = false;
+          kill(pid, SIGTERM);
+          break;
+        }
+      }
+    }
+    close(out_pipe[0]);
+    std::string err_text;
+    if (!redirected && !bad_status && !header_error && sink_ok && !cancelled) {
+      for (;;) {
+        const ssize_t n = read(err_pipe[0], buf, sizeof(buf));
+        if (n > 0 && err_text.size() < 512) err_text.append(buf, std::min(size_t(n), 512 - err_text.size()));
+        else if (n == 0) break;
+        else if (n < 0 && errno != EINTR) break;
+      }
+    }
+    close(err_pipe[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+
+    if (cancelled || !sink_ok) {
+      *error = "stopped";
+      return false;
+    }
+    if (header_error) {
+      *error = header_err_text;
+      return false;
+    }
+    if (redirected) {
+      if (head.location.empty()) {
+        *error = "redirect without Location header";
+        return false;
+      }
+      if (hop == kMaxRedirects) {
+        *error = "too many redirects";
+        return false;
+      }
+      current_url = head.location;
+      continue;
+    }
+    if (bad_status) {
+      *error = "HTTP " + std::to_string(head.status);
+      return false;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+      while (!err_text.empty() && (err_text.back() == '\n' || err_text.back() == '\r')) err_text.pop_back();
+      if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {
+        *error = "curl is not installed";
+      } else {
+        *error = err_text.empty()
+                     ? ("curl exited with status " + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1))
+                     : err_text;
+      }
+      return false;
+    }
+    if (!have_head) {
+      *error = "no HTTP response";
+      return false;
+    }
+    if (head.has_content_length && got != head.content_length) {
+      *error = "the transfer ended early (" + std::to_string(got) + " of " + std::to_string(head.content_length) +
+               " bytes)";
+      return false;
+    }
+    return true;
+  }
+  *error = "too many redirects";
   return false;
+}
+
+bool LinuxExtractTar(const fs::path& archive, const fs::path& dest_dir, std::string* error) {
+  int err_pipe[2] = {-1, -1};
+  if (pipe2(err_pipe, O_CLOEXEC) != 0) {
+    if (error) *error = "pipe2 failed (" + ErrorText(errno) + ")";
+    return false;
+  }
+  err_pipe[1] = EnsureFdAboveStd(err_pipe[1]);
+  if (err_pipe[1] < 0) {
+    close(err_pipe[0]);
+    if (error) *error = "fcntl failed (" + ErrorText(errno) + ")";
+    return false;
+  }
+
+  std::vector<std::string> arg_strings = {
+      "tar", "--force-local", "-xzf", archive.string(), "-C", dest_dir.string(), "--no-same-owner",
+  };
+  std::vector<char*> argv;
+  argv.reserve(arg_strings.size() + 1);
+  for (std::string& s : arg_strings) argv.push_back(s.data());
+  argv.push_back(nullptr);
+
+  posix_spawn_file_actions_t actions;
+  posix_spawn_file_actions_init(&actions);
+  posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+  posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+  posix_spawn_file_actions_adddup2(&actions, err_pipe[1], STDERR_FILENO);
+  posix_spawn_file_actions_addclosefrom_np(&actions, 3);
+
+  pid_t pid = -1;
+  const int spawn_err = posix_spawnp(&pid, "tar", &actions, nullptr, argv.data(), environ);
+  posix_spawn_file_actions_destroy(&actions);
+  close(err_pipe[1]);
+  if (spawn_err != 0) {
+    close(err_pipe[0]);
+    if (error) {
+      *error = spawn_err == ENOENT ? std::string("tar is not installed")
+                                   : ("posix_spawnp failed (" + std::string(std::strerror(spawn_err)) + ")");
+    }
+    return false;
+  }
+
+  std::string err_text;
+  char buf[4096];
+  for (;;) {
+    const ssize_t n = read(err_pipe[0], buf, sizeof(buf));
+    if (n > 0 && err_text.size() < 512) err_text.append(buf, std::min(size_t(n), 512 - err_text.size()));
+    else if (n == 0) break;
+    else if (n < 0 && errno != EINTR) break;
+  }
+  close(err_pipe[0]);
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    while (!err_text.empty() && (err_text.back() == '\n' || err_text.back() == '\r')) err_text.pop_back();
+    if (error) {
+      if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {
+        *error = "tar is not installed";
+      } else {
+        *error = err_text.empty()
+                     ? ("tar exited with status " + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1))
+                     : err_text;
+      }
+    }
+    return false;
+  }
+  return true;
 }
 #endif
 
@@ -302,14 +621,25 @@ bool Download(const Env& env, const std::string& url, const fs::path& path, uint
 
 // ---- the decision ----
 
-Choice Choose(std::string_view json, std::string_view channel, std::string_view current) {
+Choice Choose(std::string_view json, std::string_view channel, std::string_view current, Platform platform) {
   Choice c;
   std::vector<std::string_view> required;
-  for (const char* f : kRequiredAssets) required.push_back(f);
+  if (platform == Platform::kLinux) {
+    required.push_back(kLinuxSumsName);
+  } else {
+    for (const char* f : kRequiredAssets) required.push_back(f);
+  }
   np::rules::ReleasePick pick;
   if (!np::rules::PickRelease(json, channel, required, &pick)) {
     c.message = "No " + std::string(channel) + " release found yet";
     return c;
+  }
+  if (platform == Platform::kLinux) {
+    const std::string tar_name = "DOA4-" + pick.tag + "-Linux-x64.tar.gz";
+    if (pick.all_asset_urls.find(tar_name) == pick.all_asset_urls.end()) {
+      c.message = "No " + std::string(channel) + " Linux release archive found yet";
+      return c;
+    }
   }
   c.tag = pick.tag;
   c.replaces_dev = np::rules::IsDevBuild(current);
@@ -373,9 +703,13 @@ std::string LowerAscii(std::string_view s) {
   return out;
 }
 
-std::string ValidateManifest(const Sums& sums, std::vector<std::string>* out_files) {
+std::string ValidateManifest(const Sums& sums, std::vector<std::string>* out_files, Platform platform) {
   out_files->clear();
-  for (const char* req : {"dead_or_alive_4.exe", "rexapp.dll"}) {
+  const char* reqs[2] = {
+      platform == Platform::kLinux ? "dead_or_alive_4" : "dead_or_alive_4.exe",
+      platform == Platform::kLinux ? "librexapp.so" : "rexapp.dll",
+  };
+  for (const char* req : reqs) {
     const auto n = sums.count.find(req);
     if (n == sums.count.end()) return std::string(req) + " has no line in SHA256SUMS.txt: nothing was changed";
     if (n->second != 1)
@@ -385,7 +719,8 @@ std::string ValidateManifest(const Sums& sums, std::vector<std::string>* out_fil
     return "SHA256SUMS.txt lists too many files (" + std::to_string(sums.order.size()) + "): nothing was changed";
   std::set<std::string> seen_lower;
   for (const std::string& f : sums.order) {
-    if (!ValidUpdateFileName(f)) return f + " is not an allowed release file in SHA256SUMS.txt: nothing was changed";
+    const bool valid = platform == Platform::kLinux ? ValidLinuxUpdateFileName(f) : ValidUpdateFileName(f);
+    if (!valid) return f + " is not an allowed release file in SHA256SUMS.txt: nothing was changed";
     const auto n = sums.count.find(f);
     if (n == sums.count.end() || n->second != 1)
       return f + " has " + std::to_string(n == sums.count.end() ? 0 : n->second) +
@@ -414,6 +749,139 @@ bool ValidUpdateFileName(std::string_view name) {
   return low == ".exe" || low == ".dll";
 }
 
+bool ValidLinuxUpdateFileName(std::string_view name) {
+  if (name.empty() || name.size() > 128) return false;
+  if (name.front() == '.') return false;
+  for (unsigned char ch : name) {
+    if (ch < 0x20 || ch >= 0x7F) return false;
+    if (ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?' || ch == '"' || ch == '<' || ch == '>' ||
+        ch == '|')
+      return false;
+  }
+  if (name.find("..") != std::string_view::npos) return false;
+  if (name == "dead_or_alive_4") return true;
+  if (name.find(".so") == std::string_view::npos) return false;
+  for (std::string_view prefix : {"librex", "libSDL3", "libTracyClient", "libc++", "libunwind"}) {
+    if (name.size() >= prefix.size() && name.compare(0, prefix.size(), prefix) == 0) return true;
+  }
+  return false;
+}
+
+std::string ParseHttpsHost(std::string_view url) {
+  if (url.size() <= 8) return {};
+  if (LowerAscii(url.substr(0, 8)) != "https://") return {};
+  const std::string_view rest = url.substr(8);
+  const size_t auth_end = rest.find_first_of("/?#");
+  const std::string_view authority = auth_end == std::string_view::npos ? rest : rest.substr(0, auth_end);
+  if (authority.empty()) return {};
+  for (unsigned char ch : authority) {
+    if (ch <= 0x20 || ch >= 0x7F || ch == '@') return {};
+  }
+  const size_t colon = authority.find(':');
+  std::string_view host = authority;
+  if (colon != std::string_view::npos) {
+    host = authority.substr(0, colon);
+    const std::string_view port = authority.substr(colon + 1);
+    if (port.empty() || port.size() > 5) return {};
+    for (char ch : port) {
+      if (ch < '0' || ch > '9') return {};
+    }
+  }
+  if (host.empty()) return {};
+  return std::string(host);
+}
+
+bool ParseHttpResponseHead(std::string_view head, HttpHead* out) {
+  if (!out) return false;
+  *out = HttpHead{};
+  size_t pos = 0;
+  size_t line_end = head.find('\n');
+  if (line_end == std::string_view::npos) line_end = head.size();
+  std::string_view status_line = head.substr(0, line_end);
+  while (!status_line.empty() && status_line.back() == '\r') status_line.remove_suffix(1);
+  if (status_line.size() < 10 || status_line.substr(0, 5) != "HTTP/") return false;
+  size_t sp = status_line.find(' ');
+  if (sp == std::string_view::npos || sp == 5) return false;
+  while (sp < status_line.size() && status_line[sp] == ' ') ++sp;
+  if (sp + 3 > status_line.size()) return false;
+  int code = 0;
+  for (size_t i = 0; i < 3; ++i) {
+    const char ch = status_line[sp + i];
+    if (ch < '0' || ch > '9') return false;
+    code = code * 10 + (ch - '0');
+  }
+  if (sp + 3 < status_line.size() && status_line[sp + 3] != ' ') return false;
+  out->status = code;
+  const std::string_view reason = sp + 3 < status_line.size() ? status_line.substr(sp + 3) : std::string_view{};
+  if (code == 200 && LowerAscii(reason).find("connection established") != std::string::npos) {
+    out->proxy_connect = true;
+  }
+  pos = line_end < head.size() ? line_end + 1 : head.size();
+  while (pos < head.size()) {
+    size_t next = head.find('\n', pos);
+    if (next == std::string_view::npos) next = head.size();
+    std::string_view line = head.substr(pos, next - pos);
+    pos = next < head.size() ? next + 1 : head.size();
+    while (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    if (line.empty()) continue;
+    const size_t colon = line.find(':');
+    if (colon == std::string_view::npos) continue;
+    const std::string key = LowerAscii(line.substr(0, colon));
+    std::string_view val = line.substr(colon + 1);
+    while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.remove_prefix(1);
+    while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.remove_suffix(1);
+    if (key == "location") {
+      out->location.assign(val);
+    } else if (key == "content-length") {
+      if (val.empty()) return false;
+      uint64_t len = 0;
+      for (char ch : val) {
+        if (ch < '0' || ch > '9') return false;
+        const uint64_t digit = uint64_t(ch - '0');
+        if (len > (UINT64_MAX - digit) / 10) return false;
+        len = len * 10 + digit;
+      }
+      out->has_content_length = true;
+      out->content_length = len;
+    }
+  }
+  return true;
+}
+
+std::vector<std::string> BuildLinuxCurlArgs(const std::string& url, bool api, int hop) {
+  // -q MUST be the first argument so curl ignores ~/.curlrc (e.g. location/compressed/verbose/output).
+  std::vector<std::string> args = {
+      "curl",
+      "-q",
+      "--silent",
+      "--show-error",
+      "--include",
+      "--globoff",
+      "--suppress-connect-headers",
+      "--max-redirs",
+      "0",
+      "--proto",
+      "=https",
+      "--connect-timeout",
+      "15",
+      "--speed-limit",
+      "1",
+      "--speed-time",
+      "60",
+      "--max-time",
+      "1800",
+      "--user-agent",
+      "DOA4-netplay-updater",
+  };
+  if (api && hop == 0) {
+    args.push_back("-H");
+    args.push_back("Accept: application/vnd.github+json");
+  }
+  args.push_back("--");
+  args.push_back(url);
+  return args;
+}
+
 std::string Sha256File(const fs::path& file, std::string* error) {
   auto fail = [&](const std::string& why) {
     if (error) *error = why;
@@ -422,15 +890,14 @@ std::string Sha256File(const fs::path& file, std::string* error) {
 #if !defined(_WIN32)
   std::ifstream in(file, std::ios::binary);
   if (!in) return fail("cannot open it (" + ErrorText(errno) + ")");
-  std::vector<uint8_t> bytes;
+  doa4::Sha256Hasher hasher;
   std::vector<char> buf(1 << 16);
   while (in.read(buf.data(), std::streamsize(buf.size())) || in.gcount() > 0) {
     const auto n = size_t(in.gcount());
-    const auto* p = reinterpret_cast<const uint8_t*>(buf.data());
-    bytes.insert(bytes.end(), p, p + n);
+    hasher.Update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(buf.data()), n));
   }
   if (in.bad()) return fail("cannot read it");
-  const auto digest = doa4::Sha256(bytes);
+  const auto digest = hasher.Finish();
   static constexpr char kHex[] = "0123456789abcdef";
   std::string out(64, '0');
   for (size_t i = 0; i < digest.size(); ++i) {
@@ -492,18 +959,64 @@ bool HostAllowed(std::string_view host) {
 }
 
 std::string VerifyAndSwap(const fs::path& dir, const fs::path& staging, std::string_view sha256sums, int fail_at,
-                          std::string_view backup_suffix) {
+                          std::string_view backup_suffix, Platform platform) {
   // 1. validate the manifest and check every file's SHA-256 before anything is renamed
   const Sums sums = ParseSums(sha256sums);
   std::vector<std::string> files;
-  if (const std::string err = ValidateManifest(sums, &files); !err.empty()) return err;
+  if (const std::string err = ValidateManifest(sums, &files, platform); !err.empty()) return err;
+  std::set<std::string> manifest_names(files.begin(), files.end());
   for (const std::string& f : files) {
+    if (platform == Platform::kLinux) {
+      std::error_code st_ec;
+      const fs::file_status st = fs::symlink_status(staging / f, st_ec);
+      if (st_ec || fs::is_symlink(st) || !fs::is_regular_file(st))
+        return "the downloaded " + f + " is not a regular file: nothing was changed";
+    }
     std::string err;
     const std::string got = Sha256File(staging / f, &err);
     if (got.empty()) return "the downloaded " + f + " cannot be read (" + err + "): nothing was changed";
     const auto want = sums.hex.find(f);
     if (want == sums.hex.end() || got != want->second)
       return "the downloaded " + f + " does not match SHA256SUMS.txt (a broken download?): nothing was changed";
+  }
+#if !defined(_WIN32)
+  if (platform == Platform::kLinux) {
+    chmod((staging / "dead_or_alive_4").c_str(), 0755);
+  }
+#endif
+  // On Linux, also swap valid intra-dir .so SONAME symlinks (e.g. libSDL3.so -> libSDL3.so.0 -> libSDL3.so.0.2.0)
+  // whose chain resolves strictly within `staging` to a verified regular .so file in `manifest_names`.
+  std::vector<std::string> entries = files;
+  if (platform == Platform::kLinux) {
+    auto resolves_to_verified_lib = [&](const std::string& start_name) {
+      std::set<std::string> visited;
+      std::string cur = start_name;
+      for (int hop = 0; hop < 4; ++hop) {
+        if (!visited.insert(cur).second) return false;
+        std::error_code st_ec;
+        const fs::path target = fs::read_symlink(staging / cur, st_ec);
+        if (st_ec || target.is_absolute() || target.has_parent_path()) return false;
+        const std::string next = target.filename().string();
+        if (next == "dead_or_alive_4" || !ValidLinuxUpdateFileName(next)) return false;
+        if (manifest_names.count(next) > 0) return true;
+        const fs::file_status st = fs::symlink_status(staging / next, st_ec);
+        if (st_ec || !fs::is_symlink(st)) return false;
+        cur = next;
+      }
+      return false;
+    };
+    std::vector<std::string> symlinks;
+    std::error_code sym_ec;
+    for (fs::directory_iterator it(staging, sym_ec); !sym_ec && it != fs::directory_iterator(); it.increment(sym_ec)) {
+      std::error_code st_ec;
+      if (!fs::is_symlink(fs::symlink_status(it->path(), st_ec)) || st_ec) continue;
+      const std::string name = it->path().filename().string();
+      if (name == "dead_or_alive_4" || manifest_names.count(name) > 0 || !ValidLinuxUpdateFileName(name)) continue;
+      if (!resolves_to_verified_lib(name)) continue;
+      symlinks.push_back(name);
+    }
+    std::sort(symlinks.begin(), symlinks.end());
+    entries.insert(entries.end(), symlinks.begin(), symlinks.end());
   }
   // 2. the 2*N renames; each one done is remembered so that a failure can put it back
   struct Move {
@@ -512,9 +1025,9 @@ std::string VerifyAndSwap(const fs::path& dir, const fs::path& staging, std::str
   const std::string suffix(backup_suffix);
   std::vector<Move> done;
   std::string why;
-  const int total_steps = 2 * int(files.size());
+  const int total_steps = 2 * int(entries.size());
   for (int step = 0; step < total_steps; ++step) {
-    const std::string& f = files[size_t(step / 2)];
+    const std::string& f = entries[size_t(step / 2)];
     const bool backup = step % 2 == 0;
     const fs::path from = backup ? dir / f : staging / f;
     const fs::path to = backup ? dir / (f + suffix) : dir / f;
@@ -553,11 +1066,12 @@ void DeleteOldFiles(const fs::path& dir) {
   fs::directory_iterator it(dir, ec);
   for (; !ec && it != fs::directory_iterator(); it.increment(ec)) {
     std::error_code type_ec;
-    if (it->is_directory(type_ec)) continue;
+    const fs::file_status st = fs::symlink_status(it->path(), type_ec);  // never follow symlinks
+    if (type_ec || fs::is_directory(st)) continue;
     const std::string fname = it->path().filename().string();
     if (fname.size() <= 4 || fname.compare(fname.size() - 4, 4, ".old") != 0) continue;
     const std::string base = fname.substr(0, fname.size() - 4);
-    if (!ValidUpdateFileName(base)) continue;
+    if (!ValidUpdateFileName(base) && !ValidLinuxUpdateFileName(base)) continue;
     if (IsMissing(dir / base)) continue;  // the .old may be the only copy left by an interrupted swap
 #if defined(_WIN32)
     DeleteFileW(it->path().c_str());      // in use (an instance still running from it) or absent: left as it is
@@ -606,6 +1120,7 @@ Env GameEnv() {
   e.get = WinHttpGet;
 #else
   e.get = LinuxHttpGet;
+  e.extract_tar = LinuxExtractTar;
 #endif
   e.dir = ExeDir();
   e.repo = DOA4_RELEASE_REPO;
@@ -658,7 +1173,7 @@ static bool ListAndChoose(const Env& env, Choice* c, Result* r) {
     r->message = "Could not reach GitHub (" + (err.empty() ? std::string("no answer") : err) + ")";
     return false;
   }
-  *c = Choose(json, env.channel, env.current);
+  *c = Choose(json, env.channel, env.current, env.platform);
   r->tag = c->tag;
   // Choose: no pick -> tag "" (no release of the channel: failed); a pick not newer -> up to date; else newer
   r->found = c->update ? Found::kNewer : c->tag.empty() ? Found::kFailed : Found::kUpToDate;
@@ -718,22 +1233,66 @@ Result CheckAndUpdate(const Request& request, const Env& env) {
     r.message = "Update to " + c.tag + " failed: " + text;
     return r;
   };
-  // Download SHA256SUMS.txt first: it is the manifest of every .exe/.dll this release ships.
   std::string sums;
-  {
-    const auto url = c.urls.find(kSumsName);
-    std::string why = url == c.urls.end() ? "no download address" : "";
-    if (why.empty()) Download(env, url->second, staging / kSumsName, kMaxSumsBytes, &sums, &why);
-    if (!why.empty()) return fail("could not download " + std::string(kSumsName) + " (" + why + "); nothing was changed");
-  }
-  const Sums parsed = ParseSums(sums);
-  std::vector<std::string> names;
-  if (const std::string err = ValidateManifest(parsed, &names); !err.empty()) return fail(err);
-  for (const std::string& name : names) {
-    const auto url = c.urls.find(name);
-    std::string why = url == c.urls.end() ? "no download address" : "";
-    if (why.empty()) Download(env, url->second, staging / name, env.max_file_bytes, nullptr, &why);
-    if (!why.empty()) return fail("could not download " + name + " (" + why + "); nothing was changed");
+  fs::path swap_src = staging;
+  if (env.platform == Platform::kLinux) {
+    const std::string tar_name = "DOA4-" + c.tag + "-Linux-x64.tar.gz";
+    std::string outer_sums;
+    {
+      const auto url = c.urls.find(kLinuxSumsName);
+      std::string why = url == c.urls.end() ? "no download address" : "";
+      if (why.empty()) Download(env, url->second, staging / kLinuxSumsName, kMaxSumsBytes, &outer_sums, &why);
+      if (!why.empty())
+        return fail("could not download " + std::string(kLinuxSumsName) + " (" + why + "); nothing was changed");
+    }
+    const Sums parsed_outer = ParseSums(outer_sums);
+    const auto cnt = parsed_outer.count.find(tar_name);
+    const auto want_tar_hex = parsed_outer.hex.find(tar_name);
+    if (cnt == parsed_outer.count.end() || cnt->second != 1 || want_tar_hex == parsed_outer.hex.end())
+      return fail(tar_name + " has no valid line in " + std::string(kLinuxSumsName) + "; nothing was changed");
+    {
+      const auto url = c.urls.find(tar_name);
+      std::string why = url == c.urls.end() ? "no download address" : "";
+      if (why.empty()) Download(env, url->second, staging / tar_name, env.max_file_bytes, nullptr, &why);
+      if (!why.empty()) return fail("could not download " + tar_name + " (" + why + "); nothing was changed");
+    }
+    {
+      std::string sha_err;
+      const std::string got_tar_hex = Sha256File(staging / tar_name, &sha_err);
+      if (got_tar_hex.empty() || got_tar_hex != want_tar_hex->second)
+        return fail("the downloaded " + tar_name + " does not match " + std::string(kLinuxSumsName) +
+                    " (a broken download?); nothing was changed");
+    }
+    swap_src = staging / "unpacked";
+    fs::create_directories(swap_src, ec);
+    if (ec) return fail("cannot create unpack folder (" + ec.message() + "); nothing was changed");
+    std::string tar_err;
+    if (!env.extract_tar || !env.extract_tar(staging / tar_name, swap_src, &tar_err))
+      return fail("could not unpack " + tar_name + " (" + (tar_err.empty() ? std::string("failed") : tar_err) +
+                  "); nothing was changed");
+    std::ifstream in_sums(swap_src / kSumsName, std::ios::binary);
+    if (!in_sums) return fail("archive is missing " + std::string(kSumsName) + "; nothing was changed");
+    sums.assign(std::istreambuf_iterator<char>(in_sums), std::istreambuf_iterator<char>());
+    const Sums parsed = ParseSums(sums);
+    std::vector<std::string> names;
+    if (const std::string err = ValidateManifest(parsed, &names, Platform::kLinux); !err.empty()) return fail(err);
+  } else {
+    // Download SHA256SUMS.txt first: it is the manifest of every .exe/.dll this release ships.
+    {
+      const auto url = c.urls.find(kSumsName);
+      std::string why = url == c.urls.end() ? "no download address" : "";
+      if (why.empty()) Download(env, url->second, staging / kSumsName, kMaxSumsBytes, &sums, &why);
+      if (!why.empty()) return fail("could not download " + std::string(kSumsName) + " (" + why + "); nothing was changed");
+    }
+    const Sums parsed = ParseSums(sums);
+    std::vector<std::string> names;
+    if (const std::string err = ValidateManifest(parsed, &names, Platform::kWindows); !err.empty()) return fail(err);
+    for (const std::string& name : names) {
+      const auto url = c.urls.find(name);
+      std::string why = url == c.urls.end() ? "no download address" : "";
+      if (why.empty()) Download(env, url->second, staging / name, env.max_file_bytes, nullptr, &why);
+      if (!why.empty()) return fail("could not download " + name + " (" + why + "); nothing was changed");
+    }
   }
   DeleteOldFiles(dir);  // leftovers of an earlier update that are no longer in use
   std::string why;
@@ -743,7 +1302,7 @@ Result CheckAndUpdate(const Request& request, const Env& env) {
     if (request.may_swap && !request.may_swap())  // review I-1: still offline, no session?
       return fail("online play started during the download; nothing was changed");
     if (g_cancel.load()) return fail("the game is closing; nothing was changed");
-    why = VerifyAndSwap(dir, staging, sums, -1, c.replaces_dev ? ".dev" : ".old");
+    why = VerifyAndSwap(dir, swap_src, sums, -1, c.replaces_dev ? ".dev" : ".old", env.platform);
     if (why.empty()) {
       std::lock_guard<std::mutex> lock(g_mu);
       g_installed = c.tag;

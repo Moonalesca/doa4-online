@@ -33,7 +33,7 @@ You do not need to build anything. Each player does steps 1-3 once.
 1. **Download the game program.** Open the
    [Releases page](https://github.com/Dwreckgg/doa4-online/releases), pick the newest `alpha-v...`
    release and download `DOA4-alpha-v...-Windows-x64.zip` (Windows) or `DOA4-alpha-v...-Linux-x64.tar.gz` (Linux).
-   Both players must use the **same** release (Windows and Linux players on the same official release can cross-play in both DOA ONLINE and Direct Netplay). On Windows, if you already have an older copy, update it in the game instead: see [Updating](#updating).
+   Both players must use the **same** release (Windows and Linux players on the same official release can cross-play in both DOA ONLINE and Direct Netplay). If you already have an older copy, update it in the game instead: see [Updating](#updating).
 2. **Extract it** into a folder of its own — for example `C:\Games\Dead or Alive 4 Online` on Windows (any
    characters work in the path, Japanese folder names included) or `tar -xzf DOA4-alpha-v...-Linux-x64.tar.gz` on Linux (keep all bundled `.so` files beside `dead_or_alive_4`).
 3. **Start `dead_or_alive_4.exe` (Windows) or `./dead_or_alive_4` (Linux).** The first time, the game shows its setup screen:
@@ -281,9 +281,9 @@ Since 0.3.8 Alpha-152 and Spartan-458 have new colour costumes
 ## Updating
 
 When a new release is out, press **Check for Updates** in the Online tab of the Esc menu: it shows the
-newest release, downloads its three files, checks each against its `SHA256SUMS.txt`, swaps them in, and
+newest release, downloads and verifies the release files against its SHA-256 checksums, swaps them in, and
 asks you to restart. Press it again if it says to. It is off while you are online. Both players need the
-same release. You can also download the new zip and unzip it over the old folder.
+same release. You can also download the new `.zip` (Windows) or `.tar.gz` (Linux) and extract it over the old folder.
 
 When a newer release is out, the title screen also says so ("Update available:" with its version number)
 until you press Start. It only tells you and downloads nothing; turn it off in the Online tab with **Tell me
@@ -506,8 +506,9 @@ Extract the archive into a folder and run `./dead_or_alive_4` (keep the `.so` fi
 
 - **Cross-play:** Official Linux and Windows releases share the same build identity, so Linux and Windows players
   can play together in both **DOA ONLINE** and **Direct Netplay**.
-- **Updating on Linux:** In-game **Check for Updates** is Windows-only for now; download the new `.tar.gz` from
-  Releases and extract it over your existing folder.
+- **Updating on Linux:** In-game **Check for Updates** (Esc menu -> Online tab) and the title-screen update notice
+  work on Linux too (requires `curl` and `tar`, preinstalled on Ubuntu/Debian/SteamOS/Fedora/Arch); you can also
+  download a new `.tar.gz` manually from Releases and extract it over your existing folder.
 - **Proton & building from source:** The Windows build also works under Proton (no
   `net.ipv4.ip_unprivileged_port_start` workaround needed; `cheap_physical_protect = false` in
   `dead_or_alive_4.toml` disables the Savannah Safari / Experimental Playground optimization if needed). To build
