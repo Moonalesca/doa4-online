@@ -468,6 +468,17 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
   };
   config.on_match_settled = [](const wire::MatchSettled& ms) {
     Process& proc = P();
+    {
+      std::lock_guard<std::mutex> l(proc.economy_mu);
+      if (proc.economy && proc.economy->loaded) {
+        if (ms.track == 0u) {
+          proc.economy->gp_0e = ms.new_gp;
+        } else if (ms.track == 1u) {
+          proc.economy->gp_0f = ms.new_gp;
+        }
+        proc.economy->zack_cash = std::min<uint64_t>(ms.new_cash, economy::kMaxZackCash);
+      }
+    }
     std::lock_guard<std::mutex> l(proc.match_settled_mu);
     proc.match_settled.push_back(ms);
     if (proc.match_settled.size() > Client::kMaxPushes) proc.match_settled.pop_front();
@@ -2483,7 +2494,14 @@ std::optional<economy::State> SyncEconomyMilestone(const wire::EconomyMilestone&
 bool SendEconomyEquip(const wire::EconomyEquip& msg) {
   if (!Online()) return false;
   Process& p = P();
-  return p.client && p.client->SendEconomyEquip(msg);
+  if (!p.client || !p.client->SendEconomyEquip(msg)) return false;
+  if (auto decoded = economy::DecompressBlobExact(msg.equip_z, economy::kEquipSize)) {
+    std::lock_guard<std::mutex> l(p.economy_mu);
+    if (p.economy && p.economy->loaded) {
+      p.economy->equip = std::move(*decoded);
+    }
+  }
+  return true;
 }
 
 bool SendMatchStart(const wire::MatchStart& msg) {
