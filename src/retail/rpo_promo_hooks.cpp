@@ -111,7 +111,19 @@ struct ShopPromoHookState {
   std::string nikki_greeting;
   std::string nikki_page2;
   std::string fallback_promo_id;
+  bool grant_prompt_active = false;
 };
+
+void PlayShopCue(PPCContext& ctx, uint8_t* base, uint32_t cue_id) {
+  const uint32_t host_csr = ctx.fpscr.GetCSR();
+  PPCContext saved = ctx;
+  ctx.r3.u64 = cue_id;
+  ctx.f1.f64 = 1.0;
+  ctx.lr = 0;
+  sub_82543010(ctx, base);
+  ctx = saved;
+  ctx.fpscr.SetCSR(host_csr);
+}
 
 std::pair<std::string, std::string> SplitNikkiPages(std::string_view text) {
   const size_t sep = text.find("\n\n");
@@ -266,10 +278,19 @@ REX_HOOK_RAW(sub_824C0548) {
       // gift (2) or starter pick (1) is already active on this visit. The server's ECONOMY_STATE push
       // unlocks the lobby bit authoritatively and triggers a profile save.
       if (LoadU32(base, kShopModeAddr) == 0u) {
+        // Play the same entrance voice/fanfare cue (0xD8) that Function_824C0548 plays for first-time
+        // starter lobby pick (mode 1) and playtime milestone gifts (mode 2).
+        PlayShopCue(ctx, base, 0xD8u);
         if (!dec.nikki_text.empty()) {
+          // Temporarily enter mode 3 during State 0 so FUN_824ea5f8 renders the native "(A) Next"
+          // prompt and sub_824EA010 holds Nikki's gift message until the player presses A (then our
+          // sub_824EA010 hook restores mode 0 for normal shop browsing).
+          StoreU32(base, kShopModeAddr, 3u);
+          StoreU32(base, kShopModeCopyAddr, 3u);
           {
             std::lock_guard<std::mutex> lock(g_mu);
             g_shop.nikki_greeting = dec.nikki_text;
+            g_shop.grant_prompt_active = true;
           }
           WriteNikkiText(base, dec.nikki_text);
         }
@@ -281,6 +302,7 @@ REX_HOOK_RAW(sub_824C0548) {
       // Only enter free-pick mode if the shop is in normal mode (0); defer if a milestone gift (2) or
       // starter pick (1) is already active on this visit.
       if (LoadU32(base, kShopModeAddr) == 0u) {
+        PlayShopCue(ctx, base, 0xD8u);
         StoreU32(base, kShopModeAddr, 1u);
         StoreU32(base, kShopModeCopyAddr, 1u);
         auto [page1, page2] = SplitNikkiPages(dec.nikki_text);
@@ -331,8 +353,11 @@ REX_HOOK_RAW(sub_824E9ED0) {
   }
 }
 
-// 3c. Zack Shop State 0 update (sub_824EA010): during active kFreeFallbackPick, skip the 3-page
-// "first-time shop" tutorial (0x3DC/0x3DD/0x3DE) after the player dismisses our custom greeting.
+// 3c. Zack Shop State 0 update (sub_824EA010):
+// - During active kGrantLobby (temp mode 3), restores mode 0 as soon as the player advances past "(A) Next"
+//   so State 1 opens normal shop browsing instead of exiting.
+// - During active kFreeFallbackPick (mode 1), skips the 3-page "first-time shop" tutorial (0x3DC/0x3DD/0x3DE)
+//   after the player dismisses our custom greeting.
 REX_HOOK_RAW(sub_824EA010) {
   if (!doa4::rpo::live::Online()) {
     __imp__sub_824EA010(ctx, base);
@@ -341,13 +366,25 @@ REX_HOOK_RAW(sub_824EA010) {
   std::string page1;
   std::string page2;
   bool is_fallback = false;
+  bool is_grant_prompt = false;
   {
     std::lock_guard<std::mutex> lock(g_mu);
     is_fallback = !g_shop.fallback_promo_id.empty();
+    is_grant_prompt = g_shop.grant_prompt_active;
     if (is_fallback) {
       page1 = g_shop.nikki_greeting;
       page2 = g_shop.nikki_page2;
     }
+  }
+  if (is_grant_prompt && LoadU32(base, kShopModeAddr) == 3u) {
+    __imp__sub_824EA010(ctx, base);
+    if (ctx.r3.u32 == 2u) {
+      StoreU32(base, kShopModeAddr, 0u);
+      StoreU32(base, kShopModeCopyAddr, 0u);
+      std::lock_guard<std::mutex> lock(g_mu);
+      g_shop.grant_prompt_active = false;
+    }
+    return;
   }
   if (!is_fallback || LoadU32(base, kShopModeAddr) != 1u) {
     __imp__sub_824EA010(ctx, base);
