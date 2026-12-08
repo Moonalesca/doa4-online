@@ -422,15 +422,14 @@ std::string Sha256File(const fs::path& file, std::string* error) {
 #if !defined(_WIN32)
   std::ifstream in(file, std::ios::binary);
   if (!in) return fail("cannot open it (" + ErrorText(errno) + ")");
-  std::vector<uint8_t> bytes;
+  doa4::Sha256Hasher hasher;
   std::vector<char> buf(1 << 16);
   while (in.read(buf.data(), std::streamsize(buf.size())) || in.gcount() > 0) {
     const auto n = size_t(in.gcount());
-    const auto* p = reinterpret_cast<const uint8_t*>(buf.data());
-    bytes.insert(bytes.end(), p, p + n);
+    hasher.Update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(buf.data()), n));
   }
   if (in.bad()) return fail("cannot read it");
-  const auto digest = doa4::Sha256(bytes);
+  const auto digest = hasher.Finish();
   static constexpr char kHex[] = "0123456789abcdef";
   std::string out(64, '0');
   for (size_t i = 0; i < digest.size(); ++i) {

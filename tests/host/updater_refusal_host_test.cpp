@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "../../src/doa4_launcher.h"
+#include "../../src/doa4_sha256.h"
 #include "../../src/doa4_updater.h"
 
 namespace fs = std::filesystem;
@@ -502,6 +503,63 @@ static void TestCleanUp() {
   CHECK(Exists(d2 / up::kStagingName) == !up::kIsWindows);
 }
 
+static std::string HexOf(const std::array<uint8_t, 32>& d) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out(64, '0');
+  for (size_t i = 0; i < d.size(); ++i) {
+    out[2 * i] = kHex[d[i] >> 4];
+    out[2 * i + 1] = kHex[d[i] & 0x0F];
+  }
+  return out;
+}
+
+static void TestSha256Streaming() {
+  // Empty message (FIPS 180-4)
+  {
+    doa4::Sha256Hasher h;
+    CHECK_EQ(HexOf(h.Finish()), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  }
+  // "abc" split byte-by-byte
+  {
+    doa4::Sha256Hasher h;
+    const uint8_t abc[3] = {'a', 'b', 'c'};
+    for (uint8_t b : abc) h.Update(std::span<const uint8_t>(&b, 1));
+    CHECK_EQ(HexOf(h.Finish()), kShaAbc);
+  }
+  // 448-bit message (exact 56-byte two-block boundary)
+  {
+    const std::string msg = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    doa4::Sha256Hasher h;
+    const auto* p = reinterpret_cast<const uint8_t*>(msg.data());
+    h.Update(std::span<const uint8_t>(p, 17));
+    h.Update(std::span<const uint8_t>(p + 17, msg.size() - 17));
+    CHECK_EQ(HexOf(h.Finish()), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+  }
+  // 200,003-byte pattern fed in irregular chunks, matching one-shot Sha256 and Sha256File
+  {
+    std::string pat(200003, '\0');
+    for (size_t i = 0; i < pat.size(); ++i) pat[i] = char((i * 7 + 3) & 0xFF);
+    doa4::Sha256Hasher h;
+    const auto* p = reinterpret_cast<const uint8_t*>(pat.data());
+    const size_t chunks[] = {1, 17, 64, 131, 4096, 65536};
+    size_t pos = 0, ci = 0;
+    while (pos < pat.size()) {
+      const size_t n = std::min(chunks[ci++ % 6], pat.size() - pos);
+      h.Update(std::span<const uint8_t>(p + pos, n));
+      pos += n;
+    }
+    const std::string streamed = HexOf(h.Finish());
+    const std::string oneshot = HexOf(doa4::Sha256(std::span<const uint8_t>(p, pat.size())));
+    const fs::path f = NewDir("sha_stream") / "pat.bin";
+    Write(f, pat);
+    std::string err;
+    const std::string from_file = up::Sha256File(f, &err);
+    CHECK_EQ(streamed, "aaa1137a572394ab285096ae86aa5e48fac554adfe277fe868729e38f469329d");
+    CHECK_EQ(streamed, oneshot);
+    CHECK_EQ(from_file, streamed);
+  }
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::error_code ec;
@@ -523,6 +581,7 @@ int main() {
   TestCleanUp();
   TestLauncherRefusal();
   TestLauncherWiring();
+  TestSha256Streaming();
   fs::remove_all(g_root, ec);
   CHECK(!ec && !Exists(g_root));
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
