@@ -205,6 +205,8 @@ struct HttpHead {
 };
 // Parses one HTTP response header block (without the trailing blank-line separator).
 bool ParseHttpResponseHead(std::string_view head, HttpHead* out);
+// Builds the argv vector passed to `curl` by LinuxHttpGet (host-tested on all platforms).
+std::vector<std::string> BuildLinuxCurlArgs(const std::string& url, bool api, int hop);
 // SHA-256 of a file (BCrypt), lower-case hex; "" with *error set when it cannot be read.
 std::string Sha256File(const std::filesystem::path& file, std::string* error);
 // Review M-3: the hosts a request may go to or end at (ASCII case ignored): github.com, api.github.com, or a download

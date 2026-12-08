@@ -10,14 +10,18 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstring>
 #include <span>
 
 #include "doa4_sha256.h"
+
+extern char** environ;
 #endif
 
 #include <algorithm>
@@ -232,10 +236,18 @@ bool WinHttpGet(const std::string& url_text, bool api, const Sink& sink, std::st
   return ok;
 }
 #else
-// HTTPS GET on Linux via system `curl` (fork + execvp, no shell, zero extra .so ABI deps).
+// Moves a CLOEXEC descriptor to >= 3 if it landed on 0/1/2 so dup2 into 0/1/2 + closefrom(3) can never collide.
+int EnsureFdAboveStd(int fd) {
+  if (fd < 0 || fd >= 3) return fd;
+  const int moved = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+  close(fd);
+  return moved;
+}
+
+// HTTPS GET on Linux via system `curl` (posix_spawnp, no shell, zero extra .so ABI deps).
 // Follows up to 5 redirects manually (--max-redirs 0 --include) so HostAllowed and HTTPS-only are enforced BEFORE
-// connecting to any redirected host, skips 1xx and proxy "200 Connection established" header blocks, validates HTTP 200
-// and Content-Length, and polls the pipe so Shutdown (g_cancel) terminates curl promptly.
+// connecting to any redirected host, passes -q first to ignore ~/.curlrc, skips 1xx and proxy CONNECT header blocks,
+// validates HTTP 200 and Content-Length, and polls the pipe so Shutdown (g_cancel) terminates curl promptly.
 bool LinuxHttpGet(const std::string& url_text, bool api, const Sink& sink, std::string* error) {
   constexpr int kMaxRedirects = 5;
   constexpr size_t kMaxHeaderBytes = 65536;
@@ -256,49 +268,52 @@ bool LinuxHttpGet(const std::string& url_text, bool api, const Sink& sink, std::
     }
     int out_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
-    if (pipe(out_pipe) != 0) {
-      *error = "pipe failed (" + ErrorText(errno) + ")";
+    if (pipe2(out_pipe, O_CLOEXEC) != 0) {
+      *error = "pipe2 failed (" + ErrorText(errno) + ")";
       return false;
     }
-    if (pipe(err_pipe) != 0) {
+    if (pipe2(err_pipe, O_CLOEXEC) != 0) {
       close(out_pipe[0]);
       close(out_pipe[1]);
-      *error = "pipe failed (" + ErrorText(errno) + ")";
+      *error = "pipe2 failed (" + ErrorText(errno) + ")";
       return false;
     }
-    const pid_t pid = fork();
-    if (pid < 0) {
+    out_pipe[1] = EnsureFdAboveStd(out_pipe[1]);
+    err_pipe[1] = EnsureFdAboveStd(err_pipe[1]);
+    if (out_pipe[1] < 0 || err_pipe[1] < 0) {
       close(out_pipe[0]);
-      close(out_pipe[1]);
+      if (out_pipe[1] >= 0) close(out_pipe[1]);
       close(err_pipe[0]);
-      close(err_pipe[1]);
-      *error = "fork failed (" + ErrorText(errno) + ")";
+      if (err_pipe[1] >= 0) close(err_pipe[1]);
+      *error = "fcntl failed (" + ErrorText(errno) + ")";
       return false;
     }
-    if (pid == 0) {
-      dup2(out_pipe[1], STDOUT_FILENO);
-      dup2(err_pipe[1], STDERR_FILENO);
-      close(out_pipe[0]);
-      close(out_pipe[1]);
-      close(err_pipe[0]);
-      close(err_pipe[1]);
-      std::vector<const char*> args = {
-          "curl", "--silent", "--show-error", "--include", "--max-redirs", "0",
-          "--proto", "=https", "--connect-timeout", "15", "--max-time", "180",
-          "--user-agent", "DOA4-netplay-updater",
-      };
-      if (api && hop == 0) {
-        args.push_back("-H");
-        args.push_back("Accept: application/vnd.github+json");
-      }
-      args.push_back("--");
-      args.push_back(current_url.c_str());
-      args.push_back(nullptr);
-      execvp("curl", const_cast<char* const*>(args.data()));
-      _exit(127);
-    }
+
+    std::vector<std::string> arg_strings = BuildLinuxCurlArgs(current_url, api, hop);
+    std::vector<char*> argv;
+    argv.reserve(arg_strings.size() + 1);
+    for (std::string& s : arg_strings) argv.push_back(s.data());
+    argv.push_back(nullptr);
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&actions, out_pipe[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, err_pipe[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclosefrom_np(&actions, 3);
+
+    pid_t pid = -1;
+    const int spawn_err = posix_spawnp(&pid, "curl", &actions, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&actions);
     close(out_pipe[1]);
     close(err_pipe[1]);
+    if (spawn_err != 0) {
+      close(out_pipe[0]);
+      close(err_pipe[0]);
+      *error = spawn_err == ENOENT ? std::string("curl is not installed")
+                                   : ("posix_spawnp failed (" + std::string(std::strerror(spawn_err)) + ")");
+      return false;
+    }
 
     bool parsing_headers = true;
     bool have_head = false;
@@ -411,7 +426,7 @@ bool LinuxHttpGet(const std::string& url_text, bool api, const Sink& sink, std::
     if (!redirected && !bad_status && !header_error && sink_ok && !cancelled) {
       for (;;) {
         const ssize_t n = read(err_pipe[0], buf, sizeof(buf));
-        if (n > 0 && err_text.size() < 512) err_text.append(buf, size_t(n));
+        if (n > 0 && err_text.size() < 512) err_text.append(buf, std::min(size_t(n), 512 - err_text.size()));
         else if (n == 0) break;
         else if (n < 0 && errno != EINTR) break;
       }
@@ -472,38 +487,50 @@ bool LinuxHttpGet(const std::string& url_text, bool api, const Sink& sink, std::
 
 bool LinuxExtractTar(const fs::path& archive, const fs::path& dest_dir, std::string* error) {
   int err_pipe[2] = {-1, -1};
-  if (pipe(err_pipe) != 0) {
-    if (error) *error = "pipe failed (" + ErrorText(errno) + ")";
+  if (pipe2(err_pipe, O_CLOEXEC) != 0) {
+    if (error) *error = "pipe2 failed (" + ErrorText(errno) + ")";
     return false;
   }
-  const pid_t pid = fork();
-  if (pid < 0) {
+  err_pipe[1] = EnsureFdAboveStd(err_pipe[1]);
+  if (err_pipe[1] < 0) {
     close(err_pipe[0]);
-    close(err_pipe[1]);
-    if (error) *error = "fork failed (" + ErrorText(errno) + ")";
+    if (error) *error = "fcntl failed (" + ErrorText(errno) + ")";
     return false;
   }
-  if (pid == 0) {
-    const int devnull = open("/dev/null", O_WRONLY);
-    if (devnull >= 0) {
-      dup2(devnull, STDOUT_FILENO);
-      close(devnull);
-    }
-    dup2(err_pipe[1], STDERR_FILENO);
-    close(err_pipe[0]);
-    close(err_pipe[1]);
-    const std::string arch_s = archive.string();
-    const std::string dest_s = dest_dir.string();
-    const char* args[] = {"tar", "-xzf", arch_s.c_str(), "-C", dest_s.c_str(), "--no-same-owner", nullptr};
-    execvp("tar", const_cast<char* const*>(args));
-    _exit(127);
-  }
+
+  std::vector<std::string> arg_strings = {
+      "tar", "--force-local", "-xzf", archive.string(), "-C", dest_dir.string(), "--no-same-owner",
+  };
+  std::vector<char*> argv;
+  argv.reserve(arg_strings.size() + 1);
+  for (std::string& s : arg_strings) argv.push_back(s.data());
+  argv.push_back(nullptr);
+
+  posix_spawn_file_actions_t actions;
+  posix_spawn_file_actions_init(&actions);
+  posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+  posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+  posix_spawn_file_actions_adddup2(&actions, err_pipe[1], STDERR_FILENO);
+  posix_spawn_file_actions_addclosefrom_np(&actions, 3);
+
+  pid_t pid = -1;
+  const int spawn_err = posix_spawnp(&pid, "tar", &actions, nullptr, argv.data(), environ);
+  posix_spawn_file_actions_destroy(&actions);
   close(err_pipe[1]);
+  if (spawn_err != 0) {
+    close(err_pipe[0]);
+    if (error) {
+      *error = spawn_err == ENOENT ? std::string("tar is not installed")
+                                   : ("posix_spawnp failed (" + std::string(std::strerror(spawn_err)) + ")");
+    }
+    return false;
+  }
+
   std::string err_text;
   char buf[4096];
   for (;;) {
     const ssize_t n = read(err_pipe[0], buf, sizeof(buf));
-    if (n > 0 && err_text.size() < 512) err_text.append(buf, size_t(n));
+    if (n > 0 && err_text.size() < 512) err_text.append(buf, std::min(size_t(n), 512 - err_text.size()));
     else if (n == 0) break;
     else if (n < 0 && errno != EINTR) break;
   }
@@ -821,6 +848,40 @@ bool ParseHttpResponseHead(std::string_view head, HttpHead* out) {
   return true;
 }
 
+std::vector<std::string> BuildLinuxCurlArgs(const std::string& url, bool api, int hop) {
+  // -q MUST be the first argument so curl ignores ~/.curlrc (e.g. location/compressed/verbose/output).
+  std::vector<std::string> args = {
+      "curl",
+      "-q",
+      "--silent",
+      "--show-error",
+      "--include",
+      "--globoff",
+      "--suppress-connect-headers",
+      "--max-redirs",
+      "0",
+      "--proto",
+      "=https",
+      "--connect-timeout",
+      "15",
+      "--speed-limit",
+      "1",
+      "--speed-time",
+      "60",
+      "--max-time",
+      "1800",
+      "--user-agent",
+      "DOA4-netplay-updater",
+  };
+  if (api && hop == 0) {
+    args.push_back("-H");
+    args.push_back("Accept: application/vnd.github+json");
+  }
+  args.push_back("--");
+  args.push_back(url);
+  return args;
+}
+
 std::string Sha256File(const fs::path& file, std::string* error) {
   auto fail = [&](const std::string& why) {
     if (error) *error = why;
@@ -923,10 +984,27 @@ std::string VerifyAndSwap(const fs::path& dir, const fs::path& staging, std::str
     chmod((staging / "dead_or_alive_4").c_str(), 0755);
   }
 #endif
-  // On Linux, also swap valid intra-dir .so SONAME symlinks (e.g. libSDL3.so.0 -> libSDL3.so.0.2.0) in the same
-  // rollback-protected rename sequence.
+  // On Linux, also swap valid intra-dir .so SONAME symlinks (e.g. libSDL3.so -> libSDL3.so.0 -> libSDL3.so.0.2.0)
+  // whose chain resolves strictly within `staging` to a verified regular .so file in `manifest_names`.
   std::vector<std::string> entries = files;
   if (platform == Platform::kLinux) {
+    auto resolves_to_verified_lib = [&](const std::string& start_name) {
+      std::set<std::string> visited;
+      std::string cur = start_name;
+      for (int hop = 0; hop < 4; ++hop) {
+        if (!visited.insert(cur).second) return false;
+        std::error_code st_ec;
+        const fs::path target = fs::read_symlink(staging / cur, st_ec);
+        if (st_ec || target.is_absolute() || target.has_parent_path()) return false;
+        const std::string next = target.filename().string();
+        if (next == "dead_or_alive_4" || !ValidLinuxUpdateFileName(next)) return false;
+        if (manifest_names.count(next) > 0) return true;
+        const fs::file_status st = fs::symlink_status(staging / next, st_ec);
+        if (st_ec || !fs::is_symlink(st)) return false;
+        cur = next;
+      }
+      return false;
+    };
     std::vector<std::string> symlinks;
     std::error_code sym_ec;
     for (fs::directory_iterator it(staging, sym_ec); !sym_ec && it != fs::directory_iterator(); it.increment(sym_ec)) {
@@ -934,11 +1012,7 @@ std::string VerifyAndSwap(const fs::path& dir, const fs::path& staging, std::str
       if (!fs::is_symlink(fs::symlink_status(it->path(), st_ec)) || st_ec) continue;
       const std::string name = it->path().filename().string();
       if (name == "dead_or_alive_4" || manifest_names.count(name) > 0 || !ValidLinuxUpdateFileName(name)) continue;
-      const fs::path target = fs::read_symlink(it->path(), st_ec);
-      if (st_ec || target.is_absolute() || target.has_parent_path()) continue;
-      const std::string target_name = target.filename().string();
-      if (!ValidLinuxUpdateFileName(target_name)) continue;
-      if (!fs::exists(fs::symlink_status(staging / target_name, st_ec)) || st_ec) continue;
+      if (!resolves_to_verified_lib(name)) continue;
       symlinks.push_back(name);
     }
     std::sort(symlinks.begin(), symlinks.end());

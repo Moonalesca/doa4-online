@@ -800,16 +800,27 @@ static void TestLinuxSymlinkSwapAndRollback() {
     Write(st / "librexapp.so", new_rex);
     Write(st / "libSDL3.so.0.2.0", new_sdl);
     fs::create_symlink("libSDL3.so.0.2.0", st / "libSDL3.so.0", ec);
+    fs::create_symlink("libSDL3.so.0", st / "libSDL3.so", ec);  // valid 2-hop intra-dir chain
     fs::create_symlink("/etc/passwd", st / "librex_escape.so", ec);
+    fs::create_symlink("librex_escape.so", st / "libSDL3.so.2hop", ec);  // 2-hop escape must be rejected
+    fs::create_symlink("librex_cycB.so", st / "librex_cycA.so", ec);     // cycle must be rejected
+    fs::create_symlink("librex_cycA.so", st / "librex_cycB.so", ec);
+    fs::create_symlink("dead_or_alive_4", st / "librex_to_bin.so", ec);  // symlink to binary must be rejected
     fs::create_symlink("libSDL3.so.missing", st / "libSDL3.so.9", ec);
     const std::string err = up::VerifyAndSwap(d, st, sums, -1, ".old", up::Platform::kLinux);
     CHECK_EQ(err, "");
     CHECK(Holds(d / "dead_or_alive_4", new_bin));
     CHECK(fs::is_symlink(fs::symlink_status(d / "libSDL3.so.0", ec)));
     CHECK_EQ(fs::read_symlink(d / "libSDL3.so.0", ec).string(), "libSDL3.so.0.2.0");
+    CHECK(fs::is_symlink(fs::symlink_status(d / "libSDL3.so", ec)));
+    CHECK_EQ(fs::read_symlink(d / "libSDL3.so", ec).string(), "libSDL3.so.0");
     CHECK(fs::is_symlink(fs::symlink_status(d / "libSDL3.so.0.old", ec)));
     CHECK_EQ(fs::read_symlink(d / "libSDL3.so.0.old", ec).string(), "libSDL3.so.0.1.0");
     CHECK(!fs::exists(fs::symlink_status(d / "librex_escape.so", ec)));
+    CHECK(!fs::exists(fs::symlink_status(d / "libSDL3.so.2hop", ec)));
+    CHECK(!fs::exists(fs::symlink_status(d / "librex_cycA.so", ec)));
+    CHECK(!fs::exists(fs::symlink_status(d / "librex_cycB.so", ec)));
+    CHECK(!fs::exists(fs::symlink_status(d / "librex_to_bin.so", ec)));
     CHECK(!fs::exists(fs::symlink_status(d / "libSDL3.so.9", ec)));
     struct stat sb{};
     CHECK(stat((d / "dead_or_alive_4").c_str(), &sb) == 0 && (sb.st_mode & 0100) != 0);
@@ -894,7 +905,7 @@ static void TestLinuxRealTarAndCurl() {
   h.bodies["https://github.com/o/r/releases/download/alpha-v0.4.25/DOA4-alpha-v0.4.25-Linux-x64.tar.gz"] = tar_bytes;
 
   up::ResetForTest();
-  const fs::path game_dir = NewDir("linux_real_game");
+  const fs::path game_dir = NewDir("linux:colon:game");
   Write(game_dir / "dead_or_alive_4", "OLD-ELF");
   Write(game_dir / "librexapp.so", "OLD-REX");
   up::Env env = MakeEnv(h, game_dir, "alpha-v0.4.24");
@@ -912,7 +923,24 @@ static void TestLinuxRealTarAndCurl() {
   struct stat sb{};
   CHECK(stat((game_dir / "dead_or_alive_4").c_str(), &sb) == 0 && (sb.st_mode & 0111) != 0);
 
-  // 2. Real LinuxHttpGet refuses non-HTTPS and non-GitHub hosts locally before spawning curl
+  // 2. BuildLinuxCurlArgs enforces -q (first), --globoff, --suppress-connect-headers, stall timeout, and API header only on hop 0
+  {
+    const auto a0 = up::BuildLinuxCurlArgs("https://api.github.com/repos/o/r/releases", true, 0);
+    CHECK(a0.size() >= 2 && a0[0] == "curl" && a0[1] == "-q");
+    auto has = [](const std::vector<std::string>& v, const std::string& x) {
+      return std::find(v.begin(), v.end(), x) != v.end();
+    };
+    CHECK(has(a0, "--globoff"));
+    CHECK(has(a0, "--suppress-connect-headers"));
+    CHECK(has(a0, "--speed-limit"));
+    CHECK(has(a0, "--speed-time"));
+    CHECK(!has(a0, "180"));
+    CHECK(has(a0, "Accept: application/vnd.github+json"));
+    const auto a1 = up::BuildLinuxCurlArgs("https://objects.githubusercontent.com/file", true, 1);
+    CHECK(!has(a1, "Accept: application/vnd.github+json"));
+  }
+
+  // 3. Real LinuxHttpGet refuses non-HTTPS and non-GitHub hosts locally before spawning curl
   {
     const auto real_get = up::GameEnv().get;
     CHECK(bool(real_get));
