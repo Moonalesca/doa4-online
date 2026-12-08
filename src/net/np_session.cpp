@@ -2218,6 +2218,11 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
     local = TitleMaskLocalPad(s, f, local);  // before the pad enters the lockstep (np_title_mask.h)
 #if defined(DOA4_ROLLBACK)
     if (rb_mode) {
+      if (!s.local_script) {
+        const bool fight_pad =
+            rules::RollbackFightActive(base[kFightState], base[doa4::unlocked_fps::kFightPhaseAddr]);
+        rules::NormalizeRollbackPadAxes(&local.lt, &local.rt, &local.lx, &local.ly, &local.rx, &local.ry, fight_pad);
+      }
       s.rb_pending_live = State::PendingLiveFrame{true, f, local, fired};
     }
 #endif
@@ -2229,7 +2234,8 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
 #if defined(DOA4_ROLLBACK)
   const bool retry_live = have_cached_live;
   if (rb_mode && !retry_live && !script_quit_fired && s.gk) {
-    const bool fight_now = LastFightState() == kFightRound;
+    const bool fight_now =
+        rules::RollbackFightActive(base[kFightState], base[doa4::unlocked_fps::kFightPhaseAddr]);
     const int32_t remote_recv_now = s.gk->remote_received_frame();
     const bool has_unconfirmed_now =
         (int32_t(f) > 0 && remote_recv_now < int32_t(f) - 1) || s.gk->rollback_pending();
@@ -2317,7 +2323,8 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
 #if defined(DOA4_ROLLBACK)
   if (rb_mode) {
     BufferRow(s, f);
-    const bool fight = LastFightState() == kFightRound;
+    const bool in_round = base[kFightState] == kFightRound;
+    const bool fight = rules::RollbackFightActive(base[kFightState], base[doa4::unlocked_fps::kFightPhaseAddr]);
     const int32_t remote_recv = s.gk ? s.gk->remote_received_frame() : -1;
     const bool has_unconfirmed =
         (int32_t(f) > 0 && remote_recv < int32_t(f) - 1) || (s.gk && s.gk->rollback_pending());
@@ -2326,9 +2333,10 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
     } else if (g_rb_sfx_active.exchange(false, std::memory_order_acq_rel)) {
       doa4::rb::sfx::TheSfx().ClearEntries();
     }
-    // Defer StopFight() when leaving a fight while unconfirmed frames remain, so a pending misprediction on the
-    // final fight frame can still roll back cleanly before StopFight drops the savestate ring.
-    if (fight || !has_unconfirmed) {
+    // Keep rb_driver warm across the whole fight round (including phase 1 loading/intro) and defer StopFight()
+    // when leaving fight_state == 2 while unconfirmed frames remain, so a pending misprediction on the final fight
+    // frame can still roll back cleanly before StopFight drops the savestate ring.
+    if (in_round || !has_unconfirmed) {
       doa4::rb::ListFrame(ctx, base);
       s.rb_list_cut_done = true;
     }

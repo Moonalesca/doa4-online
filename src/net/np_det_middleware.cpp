@@ -555,9 +555,15 @@ void MiddlewareFrame(uint32_t frame, PPCContext& ctx, uint8_t* base) {
   g_boundary_times.audio_ms = ms_since(t);
   g_watch.Check(base, frame, "in the audio step");
 #if defined(DOA4_ROLLBACK)
-  if (held.finished) {  // the re-run's F + 8 (or it left the window): the hold ends, its one line
+  if (held.finished) {  // the re-run's F + 8 (or it left the window): the hold ends, its one line (verbose only)
     const doa4::rb::rewind::HoldCounts c = doa4::rb::rewind::TheHold().Finish();
-    REXLOG_INFO("[rb] rung2 hold: boundaries={} cri={} audio={} limiter={}", c.boundaries, c.cri, c.audio, c.limiter);
+    static const bool verbose = []() {
+      const char* e = std::getenv("DOA4_RB_VERBOSE_LOG");
+      return e != nullptr && e[0] == '1';
+    }();
+    if (verbose) {
+      REXLOG_INFO("[rb] rung2 hold: boundaries={} cri={} audio={} limiter={}", c.boundaries, c.cri, c.audio, c.limiter);
+    }
   }
 #endif
   // Last: after the audio step's grant and its wait, with no lock of this file held (the loader's and CRI's locks were

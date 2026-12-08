@@ -2097,6 +2097,62 @@ static void TestSuitSession() {
   }
 }
 
+static void TestRollbackHelpers() {
+  Group("RollbackDelayFromRtt: RTT breakpoints and unmeasured default");
+  CHECK(rules::RollbackDelayFromRtt(-1) == 2);
+  CHECK(rules::RollbackDelayFromRtt(0) == 1);
+  CHECK(rules::RollbackDelayFromRtt(100) == 1);
+  CHECK(rules::RollbackDelayFromRtt(101) == 2);
+  CHECK(rules::RollbackDelayFromRtt(165) == 2);
+  CHECK(rules::RollbackDelayFromRtt(166) == 3);
+  CHECK(rules::RollbackDelayFromRtt(225) == 3);
+  CHECK(rules::RollbackDelayFromRtt(226) == 4);
+  CHECK(rules::RollbackDelayFromRtt(400) == 4);
+
+  Group("RollbackFightActive: requires fight_state==2 AND fight_phase>=2 (excludes phase 1 loading/intro)");
+  CHECK(!rules::RollbackFightActive(0, 2));
+  CHECK(!rules::RollbackFightActive(1, 2));
+  CHECK(!rules::RollbackFightActive(2, 0));
+  CHECK(!rules::RollbackFightActive(2, 1));
+  CHECK(rules::RollbackFightActive(2, 2));
+  CHECK(rules::RollbackFightActive(2, 3));
+  CHECK(rules::RollbackFightActive(2, 4));
+  CHECK(rules::RollbackFightActive(2, 6));
+  CHECK(!rules::RollbackFightActive(3, 2));
+
+  Group("NormalizeRollbackPadAxes: deadzone zeroes resting stick/trigger drift");
+  {
+    uint8_t lt = 30, rt = 12;
+    int16_t lx = 836, ly = 1954, rx = -643, ry = 1156;
+    rules::NormalizeRollbackPadAxes(&lt, &rt, &lx, &ly, &rx, &ry, false);
+    CHECK(lt == 0 && rt == 0 && lx == 0 && ly == 0 && rx == 0 && ry == 0);
+  }
+  {
+    // Exact boundary: inside deadzone zeroes; 1 past deadzone is kept in menu mode
+    uint8_t lt = 31, rt = 30;
+    int16_t lx = 7850, ly = 0, rx = 0, ry = -8690;
+    rules::NormalizeRollbackPadAxes(&lt, &rt, &lx, &ly, &rx, &ry, false);
+    CHECK(lt == 31 && rt == 0 && lx == 7850 && ly == 0 && rx == 0 && ry == -8690);
+  }
+  Group("NormalizeRollbackPadAxes: fight mode snaps outside-deadzone sticks to DOA4 8-way octants and triggers to 255");
+  {
+    uint8_t lt = 31, rt = 200;
+    int16_t lx = 28000, ly = 2000, rx = -20000, ry = 19500;  // right cardinal + up-left diagonal
+    rules::NormalizeRollbackPadAxes(&lt, &rt, &lx, &ly, &rx, &ry, true);
+    CHECK(lt == 255 && rt == 255);
+    CHECK(lx == 32767 && ly == 0);
+    CHECK(rx == -23170 && ry == 23170);
+  }
+  {
+    // Down-right diagonal and pure down cardinal
+    uint8_t lt = 0, rt = 0;
+    int16_t lx = 18000, ly = -19000, rx = 1000, ry = -25000;
+    rules::NormalizeRollbackPadAxes(&lt, &rt, &lx, &ly, &rx, &ry, true);
+    CHECK(lx == 23170 && ly == -23170);
+    CHECK(rx == 0 && ry == -32767);
+  }
+}
+
 int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i)
     if (std::strcmp(argv[i], "-v") == 0) g_verbose = true;
@@ -2108,6 +2164,7 @@ int main(int argc, char** argv) {
   TestConnectCases();
   TestNeighbours();
   TestDelayPacer();
+  TestRollbackHelpers();
   TestVersions();
   TestPickRelease();
   TestAdvice();

@@ -212,6 +212,26 @@ int RbTargetFrameUs(float frames_ahead);
 // [base_delay, 8] with 1-frame downward hysteresis in *cur_menu_delay; drop immediately back to base_delay in fights.
 uint8_t RollbackMenuDelay(uint8_t base_delay, bool fight_or_unconfirmed, float ping_ms, uint8_t* cur_menu_delay);
 
+// Rollback-mode Auto input delay from measured ping (RTT ms): keeps low input delay while letting the 8-frame
+// rollback window absorb latency + jitter (1f <=100 ms, 2f <=165 ms, 3f <=225 ms, 4f >225 ms; 2f when unmeasured).
+int RollbackDelayFromRtt(int rtt_ms);
+
+// True when a rollback session should predict/roll back: in an active fight round (fight_state == 2) AND past the
+// pre-fight CRI loading / intro phase (fight_phase >= 2; phase 1 still streams stage/character assets via CRI).
+inline constexpr uint8_t kRbFightRoundState = 2;
+inline constexpr uint8_t kRbFightPhaseActiveMin = 2;
+bool RollbackFightActive(uint8_t fight_state, uint8_t fight_phase);
+
+// Normalizes analog pad axes before GekkoNet input comparison in rollback sessions using DOA4's exact Ghidra-verified
+// deadzones (pad_mgr +0xD12..+0xD16: left thumb 7849, right thumb 8689, trigger 30) so resting stick drift never
+// triggers false rollbacks. When snap_sticks is true (active fight), snaps outside-deadzone sticks to DOA4's exact
+// 8-way octant (FUN_827755e8 tan(22.5 deg) / tan(67.5 deg) boundaries) and triggers >30 to 255.
+inline constexpr int16_t kPadLeftThumbDeadzone = 7849;
+inline constexpr int16_t kPadRightThumbDeadzone = 8689;
+inline constexpr uint8_t kPadTriggerThreshold = 30;
+void NormalizeRollbackPadAxes(uint8_t* lt, uint8_t* rt, int16_t* lx, int16_t* ly, int16_t* rx, int16_t* ry,
+                              bool snap_sticks);
+
 // ---- Release channel (DOA2U release_channel.c) ----
 // A tag is "<channel>-v<a.b.c>"; each number has at most 9 digits.
 bool ParseVersion(std::string_view tag, std::array<int, 3>* out);  // "netplay-v1.2.3", "v1.2.3", "1.2.3"

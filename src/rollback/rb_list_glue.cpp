@@ -215,11 +215,17 @@ void ListFrameSealed() {
                    counts.thr_end | counts.susp | counts.detector | counts.heap_seg_alloc | counts.heap_seg_free |
                    counts.fib_new | counts.fib_del;
   if (any) {
-    const int64_t closed_np = doa4::np::Active() ? int64_t(doa4::np::CurrentFrame()) - 1 : -1;
-    REXLOG_INFO("[rb] events closed_np={} va=+{}/-{} pa=+{}/-{} thr=+{}/-{} seg=+{}/-{} fib=+{}/-{} susp={} det={}",
-                closed_np, counts.va_alloc, counts.va_free, counts.pa_alloc, counts.pa_free, counts.thr_new,
-                counts.thr_end, counts.heap_seg_alloc, counts.heap_seg_free, counts.fib_new, counts.fib_del,
-                counts.susp, counts.detector);
+    static const bool verbose = []() {
+      const char* e = std::getenv("DOA4_RB_VERBOSE_LOG");
+      return e != nullptr && e[0] == '1';
+    }();
+    if (verbose || counts.detector != 0 || counts.susp != 0) {
+      const int64_t closed_np = doa4::np::Active() ? int64_t(doa4::np::CurrentFrame()) - 1 : -1;
+      REXLOG_INFO("[rb] events closed_np={} va=+{}/-{} pa=+{}/-{} thr=+{}/-{} seg=+{}/-{} fib=+{}/-{} susp={} det={}",
+                  closed_np, counts.va_alloc, counts.va_free, counts.pa_alloc, counts.pa_free, counts.thr_new,
+                  counts.thr_end, counts.heap_seg_alloc, counts.heap_seg_free, counts.fib_new, counts.fib_del,
+                  counts.susp, counts.detector);
+    }
   }
 }
 

@@ -259,9 +259,20 @@ void Sleep1ms() { Sleep(1); }
 // records=, and in bytes=; R-22: when kind3_miss > 0, " kind3_page=<hex> kind3_thread=<name>" at the end (the sealed
 // frame's first kind-3 miss; name "none" when the seam gave none). T15f fix 2 (Y5): nv_us= (the copy loop's time)
 // right after boundary_us=.
+bool RbVerboseLog() {
+  static const bool on = []() {
+    const char* e = std::getenv("DOA4_RB_VERBOSE_LOG");
+    return e != nullptr && e[0] == '1';
+  }();
+  return on;
+}
+
 void FrameLineOp(const FrameLine& l) {
   if (l.np_frame >= 0 && l.reason == 0) {
     CaptureHostSnap(l.n, l.np_frame);
+  }
+  if (!RbVerboseLog() && l.reason == 0 && l.log.overflow == 0 && l.log.det_count == 0) {
+    return;
   }
   char kind3[96] = "";
   if (l.log.kind3_miss > 0) {
@@ -288,6 +299,10 @@ void LogOp(int level, const char* text) {
   } else if (level == 1) {
     REXLOG_WARN("{}", text);
   } else {
+    if (!RbVerboseLog() && text != nullptr &&
+        (std::strncmp(text, "[rb] nv restored ", 17) == 0 || std::strncmp(text, "[rb] load ", 10) == 0)) {
+      return;
+    }
     REXLOG_INFO("{}", text);
   }
 }

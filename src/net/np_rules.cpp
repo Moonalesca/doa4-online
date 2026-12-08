@@ -701,6 +701,75 @@ uint8_t RollbackMenuDelay(uint8_t base_delay, bool fight_or_unconfirmed, float p
   return cur;
 }
 
+int RollbackDelayFromRtt(int rtt_ms) {
+  if (rtt_ms < 0) return 2;
+  if (rtt_ms <= 100) return 1;
+  if (rtt_ms <= 165) return 2;
+  if (rtt_ms <= 225) return 3;
+  return 4;
+}
+
+bool RollbackFightActive(uint8_t fight_state, uint8_t fight_phase) {
+  return fight_state == kRbFightRoundState && fight_phase >= kRbFightPhaseActiveMin;
+}
+
+namespace {
+void NormalizeStick(int16_t* x, int16_t* y, int16_t deadzone, bool snap_octant) {
+  if (!x || !y) return;
+  const int ix = int(*x);
+  const int iy = int(*y);
+  const int dz = int(deadzone);
+  if (ix >= -dz && ix <= dz && iy >= -dz && iy <= dz) {
+    *x = 0;
+    *y = 0;
+    return;
+  }
+  if (!snap_octant) return;
+  // Matches FUN_827755e8 (re/decomp/r5/827755E8.c) octant boundaries exactly: tan(22.5 deg) and tan(67.5 deg).
+  constexpr double kTan22_5 = 0.41421356237309503;
+  constexpr double kTan67_5 = 2.414213562373095;
+  int dx = 0;
+  int dy = 0;
+  if (iy == 0) {
+    dx = (ix < 0) ? -1 : 1;
+  } else {
+    const double slope = -double(ix) / double(iy);
+    if (iy < 0) {
+      if (slope > kTan22_5) dx = 1;
+      else if (slope < -kTan22_5) dx = -1;
+      if (slope > -kTan67_5 && slope < kTan67_5) dy = -1;
+    } else {
+      if (slope > kTan22_5) dx = -1;
+      else if (slope < -kTan22_5) dx = 1;
+      if (slope > -kTan67_5 && slope < kTan67_5) dy = 1;
+    }
+  }
+  constexpr int16_t kCardinal = 32767;
+  constexpr int16_t kDiagonal = 23170;  // round(32767 / sqrt(2))
+  if (dx != 0 && dy != 0) {
+    *x = int16_t(dx * kDiagonal);
+    *y = int16_t(dy * kDiagonal);
+  } else {
+    *x = int16_t(dx * kCardinal);
+    *y = int16_t(dy * kCardinal);
+  }
+}
+}  // namespace
+
+void NormalizeRollbackPadAxes(uint8_t* lt, uint8_t* rt, int16_t* lx, int16_t* ly, int16_t* rx, int16_t* ry,
+                              bool snap_sticks) {
+  if (lt) {
+    if (*lt <= kPadTriggerThreshold) *lt = 0;
+    else if (snap_sticks) *lt = 255;
+  }
+  if (rt) {
+    if (*rt <= kPadTriggerThreshold) *rt = 0;
+    else if (snap_sticks) *rt = 255;
+  }
+  NormalizeStick(lx, ly, kPadLeftThumbDeadzone, snap_sticks);
+  NormalizeStick(rx, ry, kPadRightThumbDeadzone, snap_sticks);
+}
+
 // =====================================================================================================
 // Release channel
 // =====================================================================================================
