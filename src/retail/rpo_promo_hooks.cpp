@@ -193,8 +193,10 @@ REX_HOOK_RAW(sub_824A6BC8) {
     return;
   }
 
-  // Run authoritative migration -> hydration -> settlement reconciliation BEFORE promos.
-  doa4::rpo::economy_hooks::MaybeSyncEconomyLifecycle(ctx, base);
+  // Submit read-only migration (if eligible) before showing promos. Do NOT hydrate or trigger a
+  // profile save here: Function_824A8250 runs immediately after sub_824A6BC8 and invokes
+  // Function_8230C910, which reloads ups.dat and aborts any in-flight save.
+  doa4::rpo::economy_hooks::MaybeSubmitEconomyMigrationOnEntry(base);
 
   bool is_open = false;
   {

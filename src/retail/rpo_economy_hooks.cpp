@@ -116,6 +116,11 @@ constexpr uint32_t kSaveSlotPtrAddr = 0x83035CC8u;
 constexpr uint32_t kSaveCostumeUnlocksOff = 0x3FC2u;
 constexpr uint32_t kProfileCostumeUnlocksOff = 0x4E4Au;
 constexpr uint32_t kActiveUserSlotAddr = 0x831A4F30u;
+constexpr uint32_t kSaveSlotLoadedBaseAddr = 0x831B99D4u;  // u8[slot * 0x10900] != 0 when profile loaded
+constexpr uint32_t kSaveSlotStride = 0x10900u;
+constexpr uint32_t kSaveStateAddr = 0x82FE0500u;           // u32 DAT_82fe0500 == 0 when save state machine idle
+constexpr uint32_t kSaveLoadingAddr = 0x82FE0508u;         // u32 DAT_82fe0508 != 0 while 0x20 profile load in flight
+constexpr uint32_t kOnlineMenuTransitionAddr = 0x830CA810u; // u32 DAT_830ca810 == 0 when online menu is settled
 
 constexpr uint32_t kOnlinePhaseAddr = 0x833FDB40u;
 constexpr uint32_t kGpSingleAddr = 0x833FDC08u;
@@ -170,6 +175,20 @@ uint32_t g_next_match_seq = 0;
 bool g_has_last_equip = false;
 std::array<uint8_t, economy::kEquipSize> g_last_equip{};
 std::atomic<bool> g_shop_modal_open{false};
+std::atomic<bool> g_rehydrate_after_entry{false};
+std::atomic<bool> g_pending_profile_save{false};
+
+bool IsProfileLoaded(uint8_t* base) {
+  const uint32_t user_slot = LoadU32(base, kActiveUserSlotAddr);
+  if (user_slot >= 4u) {
+    return false;
+  }
+  return LoadU8(base, kSaveSlotLoadedBaseAddr + user_slot * kSaveSlotStride) != 0u;
+}
+
+bool IsProfileSaveIdle(uint8_t* base) {
+  return IsProfileLoaded(base) && LoadU32(base, kSaveLoadingAddr) == 0u && LoadU32(base, kSaveStateAddr) == 0u;
+}
 
 std::span<uint8_t, economy::kProfileBlockSize> ProfileSpan(uint8_t* base, uint32_t profile) {
   return std::span<uint8_t, economy::kProfileBlockSize>(base + profile, economy::kProfileBlockSize);
@@ -368,6 +387,11 @@ void StoreU64(uint8_t* base, uint32_t addr, uint64_t val) {
 }
 
 void TriggerProfileSave(PPCContext& ctx, uint8_t* base) {
+  if (!IsProfileLoaded(base) || LoadU32(base, kSaveLoadingAddr) != 0u) {
+    g_pending_profile_save.store(true);
+    return;
+  }
+  g_pending_profile_save.store(false);
   const uint32_t user_slot = LoadU32(base, kActiveUserSlotAddr);
   const uint32_t host_csr = ctx.fpscr.GetCSR();
   PPCContext saved = ctx;
@@ -452,6 +476,26 @@ void ResetHookState() {
   g_has_last_equip = false;
   g_last_equip.fill(0);
   g_shop_modal_open.store(false);
+  g_rehydrate_after_entry.store(false);
+  g_pending_profile_save.store(false);
+}
+
+void MaybeSubmitEconomyMigrationOnEntry(uint8_t* base) {
+  if (!live::Online()) {
+    return;
+  }
+  // Function_824A8250 runs immediately after sub_824A6BC8 and invokes Function_8230C910, which
+  // reloads ups.dat and aborts any in-flight save. Ensure we re-hydrate once the menu settles.
+  g_rehydrate_after_entry.store(true);
+
+  const uint32_t profile = LoadU32(base, kProfilePtrAddr);
+  if (profile == 0u || !IsProfileLoaded(base) || LoadU32(base, kSaveLoadingAddr) != 0u) {
+    return;
+  }
+  if (live::NeedsEconomyMigration()) {
+    const wire::EconomyMigrate migrate_msg = economy::SnapshotForMigration(ProfileSpan(base, profile));
+    live::SubmitEconomyMigration(migrate_msg);
+  }
 }
 
 void MaybeSyncEconomyLifecycle(PPCContext& ctx, uint8_t* base) {
@@ -459,7 +503,7 @@ void MaybeSyncEconomyLifecycle(PPCContext& ctx, uint8_t* base) {
     return;
   }
   const uint32_t profile = LoadU32(base, kProfilePtrAddr);
-  if (profile == 0u) {
+  if (profile == 0u || !IsProfileLoaded(base) || LoadU32(base, kSaveLoadingAddr) != 0u) {
     return;
   }
 
@@ -470,8 +514,9 @@ void MaybeSyncEconomyLifecycle(PPCContext& ctx, uint8_t* base) {
   }
 
   // 2. Hydrate authoritative economy state (owned, equip, Zack Cash, playtime, milestone, GP).
-  bool modified = false;
-  for (int attempt = 0; attempt < 4 && live::NeedsEconomyHydration(); ++attempt) {
+  bool profile_bytes_changed = false;
+  const bool force_rehydrate = g_rehydrate_after_entry.load();
+  for (int attempt = 0; attempt < 4 && (live::NeedsEconomyHydration() || force_rehydrate); ++attempt) {
     const auto snap = live::CurrentEconomySnapshot();
     if (!snap || !snap->state.loaded) {
       break;
@@ -479,15 +524,21 @@ void MaybeSyncEconomyLifecycle(PPCContext& ctx, uint8_t* base) {
     if (snap->state.migration_eligible && !snap->state.migrated) {
       break;
     }
+    std::array<uint8_t, economy::kProfileBlockSize> before{};
+    std::memcpy(before.data(), base + profile, economy::kProfileBlockSize);
     if (!economy::HydrateProfileBlock(ProfileSpan(base, profile), snap->state)) {
       break;
     }
+    const bool bytes_changed = std::memcmp(before.data(), base + profile, economy::kProfileBlockSize) != 0;
     StoreU64(base, kGpSingleAddr, static_cast<uint64_t>(snap->state.gp_0e));
     StoreU64(base, kGpTagAddr, static_cast<uint64_t>(snap->state.gp_0f));
     UpdateCachedEquip(base, profile);
     SyncShopHudCashIfActive(base, snap->state.zack_cash);
     if (live::MarkEconomyHydratedRevision(snap->state.reset_epoch, snap->revision)) {
-      modified = true;
+      g_rehydrate_after_entry.store(false);
+      if (bytes_changed) {
+        profile_bytes_changed = true;
+      }
       break;
     }
   }
@@ -500,17 +551,22 @@ void MaybeSyncEconomyLifecycle(PPCContext& ctx, uint8_t* base) {
     } else if (settled->track == 1u) {
       StoreU64(base, kGpTagAddr, static_cast<uint64_t>(settled->new_gp));
     }
-    StoreU64(base, profile + economy::kCashOff, clamped_cash);
+    if (LoadU64(base, profile + economy::kCashOff) != clamped_cash) {
+      StoreU64(base, profile + economy::kCashOff, clamped_cash);
+      profile_bytes_changed = true;
+    }
     if (settled->match_seq != 0u || settled->cash_delta > 0u) {
       const uint32_t display_delta =
           static_cast<uint32_t>(std::min<uint64_t>(settled->cash_delta, static_cast<uint64_t>(std::numeric_limits<int32_t>::max())));
       StoreU32(base, kCashEarnedDisplayAddr, display_delta);
     }
     SyncShopHudCashIfActive(base, clamped_cash);
-    modified = true;
   }
 
-  if (modified) {
+  if (profile_bytes_changed) {
+    g_pending_profile_save.store(true);
+  }
+  if (g_pending_profile_save.load() && IsProfileSaveIdle(base)) {
     TriggerProfileSave(ctx, base);
   }
 }
@@ -806,7 +862,8 @@ REX_HOOK_RAW(sub_824ECDF0) {
 // 5. Online menu / lobby / shop common frame update (sub_824A7E50):
 //    hydrates late server ECONOMY_STATE pushes and reconciles incoming MATCH_SETTLED payouts.
 REX_HOOK_RAW(sub_824A7E50) {
-  if (doa4::rpo::live::Online()) {
+  if (doa4::rpo::live::Online() &&
+      doa4::rpo::economy_hooks::LoadU32(base, 0x830CA810u) == 0u) {
     doa4::rpo::economy_hooks::MaybeSyncEconomyLifecycle(ctx, base);
   }
   __imp__sub_824A7E50(ctx, base);

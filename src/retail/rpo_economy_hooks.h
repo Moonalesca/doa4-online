@@ -52,8 +52,14 @@ bool PollButtonA(PPCContext& ctx, uint8_t* base);
 // Resets cached hook state (active match tracker, last synced equip, modal flags).
 void ResetHookState();
 
+// Submits one-time local->server migration during pre-menu DOA ONLINE entry (sub_824A6BC8)
+// without mutating DAT_830f5228 or triggering an async profile save (Function_824A8250 runs
+// Function_8230C910 right after sub_824A6BC8, which reloads ups.dat and aborts any in-flight save).
+// Also marks online entry so MaybeSyncEconomyLifecycle re-hydrates after Function_8230C910 finishes.
+void MaybeSubmitEconomyMigrationOnEntry(uint8_t* base);
+
 // Runs authoritative economy migration, profile hydration, and pending match settlement drain.
-// Safe on any online menu/lobby/shop entry or frame tick when Online() is true.
+// Safe after Function_824A8250 has completed online profile load (e.g. sub_824A7E50 / Zack Shop / match end).
 void MaybeSyncEconomyLifecycle(PPCContext& ctx, uint8_t* base);
 
 // Captures pre-purchase/pre-milestone profile & UI state (queries item price via sub_824C4248
