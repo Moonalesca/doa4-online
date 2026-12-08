@@ -1,0 +1,257 @@
+// Host unit tests for Alternate Stage Tier Starting Points pure core module (src/doa4_stage_tiers.h/.cpp).
+// Pure standard-library C++ (no rex/ or Windows headers); runs on Windows and POSIX.
+
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <string_view>
+#include <vector>
+
+#include "../../src/doa4_stage_tiers.h"
+
+namespace {
+
+namespace st = doa4::stage_tiers;
+
+int g_checks = 0;
+int g_failures = 0;
+
+void Check(bool cond, const char* expr, int line) {
+  ++g_checks;
+  if (!cond) {
+    ++g_failures;
+    std::fprintf(stderr, "FAIL line %d: %s\n", line, expr);
+  }
+}
+
+#define CHECK(expr) Check(static_cast<bool>(expr), #expr, __LINE__)
+
+void PutBe32(std::vector<uint8_t>& buf, size_t at, uint32_t v) {
+  buf[at + 0] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+  buf[at + 1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+  buf[at + 2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+  buf[at + 3] = static_cast<uint8_t>(v & 0xFFu);
+}
+
+void TestStageMappingExhaustive() {
+  CHECK(st::kStageTierPairs.size() == 3u);
+
+  for (uint32_t s = 0; s < 256u; ++s) {
+    const uint8_t id = static_cast<uint8_t>(s);
+    if (id == 0x0Eu) {
+      CHECK(st::ToggleStageTier(id) == 0x16u);
+      CHECK(!st::ParentUpperStage(id).has_value());
+      CHECK(!st::IsLowerTierStage(id));
+      CHECK(st::HasAlternateTier(id));
+      CHECK(st::NormalizeForStageList(s) == 0x0Eu);
+    } else if (id == 0x16u) {
+      CHECK(st::ToggleStageTier(id) == 0x0Eu);
+      CHECK(st::ParentUpperStage(id) == 0x0Eu);
+      CHECK(st::IsLowerTierStage(id));
+      CHECK(st::HasAlternateTier(id));
+      CHECK(st::NormalizeForStageList(s) == 0x0Eu);
+    } else if (id == 0x0Fu) {
+      CHECK(st::ToggleStageTier(id) == 0x1Du);
+      CHECK(!st::ParentUpperStage(id).has_value());
+      CHECK(!st::IsLowerTierStage(id));
+      CHECK(st::HasAlternateTier(id));
+      CHECK(st::NormalizeForStageList(s) == 0x0Fu);
+    } else if (id == 0x1Du) {
+      CHECK(st::ToggleStageTier(id) == 0x0Fu);
+      CHECK(st::ParentUpperStage(id) == 0x0Fu);
+      CHECK(st::IsLowerTierStage(id));
+      CHECK(st::HasAlternateTier(id));
+      CHECK(st::NormalizeForStageList(s) == 0x0Fu);
+    } else if (id == 0x10u) {
+      CHECK(st::ToggleStageTier(id) == 0x1Eu);
+      CHECK(!st::ParentUpperStage(id).has_value());
+      CHECK(!st::IsLowerTierStage(id));
+      CHECK(st::HasAlternateTier(id));
+      CHECK(st::NormalizeForStageList(s) == 0x10u);
+    } else if (id == 0x1Eu) {
+      CHECK(st::ToggleStageTier(id) == 0x10u);
+      CHECK(st::ParentUpperStage(id) == 0x10u);
+      CHECK(st::IsLowerTierStage(id));
+      CHECK(st::HasAlternateTier(id));
+      CHECK(st::NormalizeForStageList(s) == 0x10u);
+    } else {
+      CHECK(!st::ToggleStageTier(id).has_value());
+      CHECK(!st::ParentUpperStage(id).has_value());
+      CHECK(!st::IsLowerTierStage(id));
+      CHECK(!st::HasAlternateTier(id));
+      CHECK(st::NormalizeForStageList(s) == s);
+    }
+  }
+
+  // Sentinels & >0xFF values must pass through untouched (Review Focus #1).
+  CHECK(st::NormalizeForStageList(0xFFFFFFFFu) == 0xFFFFFFFFu);
+  CHECK(st::NormalizeForStageList(0x000000FFu) == 0x000000FFu);
+  CHECK(st::NormalizeForStageList(0x00000116u) == 0x00000116u);
+  CHECK(st::NormalizeForStageList(0x80000016u) == 0x80000016u);
+}
+
+void TestViewerRoleAndBadges() {
+  // Viewer role classification (Review Focus #5).
+  CHECK(st::ResolveViewerRole(true, true, false, 100u, 100u) == st::SelectViewerRole::kSpectator);
+  CHECK(st::ResolveViewerRole(true, true, true, 100u, 100u) == st::SelectViewerRole::kSpectator);
+  CHECK(st::ResolveViewerRole(true, false, false, 0u, 0u) == st::SelectViewerRole::kSpectator);
+
+  CHECK(st::ResolveViewerRole(false, false, false, 0u, 0u) == st::SelectViewerRole::kPicker);
+  CHECK(st::ResolveViewerRole(false, true, true, 100u, 200u) == st::SelectViewerRole::kPicker);
+
+  CHECK(st::ResolveViewerRole(false, true, false, 0x1111u, 0x1111u) == st::SelectViewerRole::kPicker);
+  CHECK(st::ResolveViewerRole(false, true, false, 0x1111u, 0x2222u) == st::SelectViewerRole::kSharedOpponent);
+  CHECK(st::ResolveViewerRole(false, true, false, 0u, 0u) == st::SelectViewerRole::kSharedOpponent);
+  CHECK(st::ResolveViewerRole(false, true, false, 0x1111u, 0u) == st::SelectViewerRole::kSharedOpponent);
+  CHECK(st::ResolveViewerRole(false, true, false, 0u, 0x1111u) == st::SelectViewerRole::kSharedOpponent);
+
+  // Badge lookup across all 256 IDs x 3 roles.
+  for (uint32_t s = 0; s < 256u; ++s) {
+    const uint8_t id = static_cast<uint8_t>(s);
+    const auto b_pick = st::BadgeForStage(id, st::SelectViewerRole::kPicker);
+    const auto b_opp = st::BadgeForStage(id, st::SelectViewerRole::kSharedOpponent);
+    const auto b_spec = st::BadgeForStage(id, st::SelectViewerRole::kSpectator);
+
+    if (id == 0x0Eu || id == 0x0Fu || id == 0x10u) {
+      CHECK(b_pick.has_value());
+      CHECK(!b_pick->highlighted);
+      CHECK(b_pick->text != nullptr && std::u16string_view(b_pick->text).find(u"UP/DOWN") != std::u16string_view::npos);
+      CHECK(!b_opp.has_value());
+      CHECK(!b_spec.has_value());
+    } else if (id == 0x16u || id == 0x1Du || id == 0x1Eu) {
+      CHECK(b_pick.has_value());
+      CHECK(b_pick->highlighted);
+      CHECK(b_pick->text != nullptr && std::u16string_view(b_pick->text).find(u"UP/DOWN") != std::u16string_view::npos);
+
+      CHECK(b_opp.has_value());
+      CHECK(b_opp->highlighted);
+      CHECK(b_opp->text != nullptr && std::u16string_view(b_opp->text).find(u"UP/DOWN") == std::u16string_view::npos);
+
+      CHECK(b_spec.has_value());
+      CHECK(b_spec->highlighted);
+      CHECK(b_spec->text != nullptr && std::u16string_view(b_spec->text).find(u"UP/DOWN") == std::u16string_view::npos);
+      CHECK(std::u16string_view(b_spec->text) != std::u16string_view(b_opp->text));
+    } else {
+      CHECK(!b_pick.has_value());
+      CHECK(!b_opp.has_value());
+      CHECK(!b_spec.has_value());
+    }
+  }
+}
+
+void TestStageTableParentGate() {
+  // Synthetic 17 x 16B big-endian stage table mirroring 0x82C32AF8 (Review Focus #2).
+  std::vector<uint8_t> table(17u * 16u, 0u);
+  auto set_entry = [&](size_t idx, uint8_t stage_id, uint32_t status) {
+    table[idx * 16u] = stage_id;
+    PutBe32(table, idx * 16u + 12u, status);
+  };
+  set_entry(0, 0x25u, 3u);
+  set_entry(5, 0x0Eu, 3u);   // Seaside Market enabled
+  set_entry(6, 0x0Fu, 0u);   // Ninja Hideout hidden (e.g. offline Tag without tweak)
+  set_entry(11, 0x10u, 1u);  // Temple locked
+  set_entry(12, 0xFFu, 3u);  // Random
+
+  CHECK(st::StageTableHasEnabledParent(table, 0x16u));
+  CHECK(!st::StageTableHasEnabledParent(table, 0x1Du));
+  CHECK(!st::StageTableHasEnabledParent(table, 0x1Eu));
+
+  // Enable Ninja Hideout & Temple -> both pass.
+  set_entry(6, 0x0Fu, 3u);
+  set_entry(11, 0x10u, 3u);
+  CHECK(st::StageTableHasEnabledParent(table, 0x1Du));
+  CHECK(st::StageTableHasEnabledParent(table, 0x1Eu));
+
+  // Non-lower stages rejected.
+  CHECK(!st::StageTableHasEnabledParent(table, 0x0Eu));
+  CHECK(!st::StageTableHasEnabledParent(table, 0xFFu));
+  CHECK(!st::StageTableHasEnabledParent(table, 0x14u));
+
+  // Truncated / empty tables rejected.
+  std::vector<uint8_t> tiny(12u, 0u);
+  CHECK(!st::StageTableHasEnabledParent(tiny, 0x16u));
+  CHECK(!st::StageTableHasEnabledParent({}, 0x16u));
+}
+
+void TestToggleInputGuard() {
+  // Review Focus #4: diagonal stick / confirm / cancel / locked / exiting states.
+  CHECK(st::kUpDownEdgeMask == (0x1u | 0x2u | 0x10000u | 0x20000u));
+  CHECK(st::ShouldProcessTierToggle(false, 0u, 5u, 5u, 0u, 0u));
+  CHECK(st::ShouldProcessTierToggle(false, 1u, 5u, 5u, 0u, 0u));
+
+  CHECK(!st::ShouldProcessTierToggle(true, 1u, 5u, 5u, 0u, 0u));   // select locked
+  CHECK(!st::ShouldProcessTierToggle(false, 2u, 5u, 5u, 0u, 0u));  // exiting state 2
+  CHECK(!st::ShouldProcessTierToggle(false, 3u, 5u, 5u, 0u, 0u));  // exiting state 3
+  CHECK(!st::ShouldProcessTierToggle(false, 1u, 5u, 6u, 0u, 0u));  // cursor moved L/R
+  CHECK(!st::ShouldProcessTierToggle(false, 1u, 5u, 5u, 0u, 0x20u));  // confirm
+  CHECK(!st::ShouldProcessTierToggle(false, 1u, 5u, 5u, 0u, 0x10u));  // cancel
+}
+
+void TestSparringResetPolicy() {
+  // Review Focus #3: lower-tier start stays on lower tier; retail upper->drop still resets to upper.
+  CHECK(st::ShouldKeepLowerTierOnSparringReset(0x16u, 0x16u));
+  CHECK(st::ShouldKeepLowerTierOnSparringReset(0x1Du, 0x1Du));
+  CHECK(st::ShouldKeepLowerTierOnSparringReset(0x1Eu, 0x1Eu));
+
+  CHECK(!st::ShouldKeepLowerTierOnSparringReset(0x0Eu, 0x16u));
+  CHECK(!st::ShouldKeepLowerTierOnSparringReset(0x0Fu, 0x1Du));
+  CHECK(!st::ShouldKeepLowerTierOnSparringReset(0x10u, 0x1Eu));
+  CHECK(!st::ShouldKeepLowerTierOnSparringReset(0x16u, 0x1Du));
+  CHECK(!st::ShouldKeepLowerTierOnSparringReset(0x0Eu, 0x0Eu));
+  CHECK(!st::ShouldKeepLowerTierOnSparringReset(0x14u, 0x14u));
+  CHECK(!st::ShouldKeepLowerTierOnSparringReset(0xFFu, 0x16u));
+}
+
+void TestBadgeLayoutGeometry() {
+  constexpr float kBorder = 12.0f;
+  constexpr float kGlyphBaseH = 32.0f;
+  const auto& l = st::kTierBadgeLayout;
+
+  const float left = static_cast<float>(l.cx) - static_cast<float>(l.w) * 0.5f;
+  const float right = static_cast<float>(l.cx) + static_cast<float>(l.w) * 0.5f;
+  const float top = static_cast<float>(l.cy) - static_cast<float>(l.h) * 0.5f;
+  const float bottom = static_cast<float>(l.cy) + static_cast<float>(l.h) * 0.5f;
+
+  CHECK(left >= 40.0f && right <= 1240.0f);
+  CHECK(top >= 40.0f);
+  // Clears native Stage Select banner sprite at y = 472 by >= 10 px.
+  CHECK(bottom <= 462.0f);
+  // Text height fits cleanly inside the 12 px top/bottom 9-slice border.
+  const float inner_h = static_cast<float>(l.h) - 2.0f * kBorder;
+  CHECK(l.text_scale > 0.4f && l.text_scale <= 0.8f);
+  CHECK(kGlyphBaseH * l.text_scale <= inner_h + 1.0f);
+}
+
+void TestDefaultOverrideTables() {
+  CHECK(!st::CustomLowerTierSpawn(0x0Eu).has_value());
+  CHECK(!st::CustomLowerTierSpawn(0x14u).has_value());
+  CHECK(!st::CustomLowerTierSpawn(0xFFu).has_value());
+
+  CHECK(!st::CustomLowerTierPreviewCamera(0x0Eu).has_value());
+  CHECK(!st::CustomLowerTierPreviewCamera(0x14u).has_value());
+  CHECK(!st::CustomLowerTierPreviewCamera(0xFFu).has_value());
+
+  for (uint8_t lower : {uint8_t{0x16}, uint8_t{0x1D}, uint8_t{0x1E}}) {
+    if (const auto sp = st::CustomLowerTierSpawn(lower)) {
+      CHECK(sp->dist > 0.5f && sp->dist < 10.0f);
+    }
+    if (const auto cam = st::CustomLowerTierPreviewCamera(lower)) {
+      CHECK(*cam >= 0);
+    }
+  }
+}
+
+}  // namespace
+
+int main() {
+  TestStageMappingExhaustive();
+  TestViewerRoleAndBadges();
+  TestStageTableParentGate();
+  TestToggleInputGuard();
+  TestSparringResetPolicy();
+  TestBadgeLayoutGeometry();
+  TestDefaultOverrideTables();
+
+  std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}
