@@ -1352,6 +1352,11 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		if !ok {
 			return s.ack(c, f.Seq, StatusInvalid)
 		}
+		if err := s.flushPlaytime(c); err != nil {
+			s.log.Count("promo_write_errors", 1)
+			s.log.Error("promo claim playtime", err)
+			return false
+		}
 		econState, _, err := s.st.ClaimPromoWithEconomy(n, key, grantCash, grantLobby)
 		if errors.Is(err, store.ErrEconomyNotReady) {
 			return s.ack(c, f.Seq, StatusInvalid)
@@ -1452,6 +1457,11 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 	case wire.TypeEconomyBuy:
 		m, err := wire.UnmarshalEconomyBuy(f.Body)
 		if !s.okBody(err) {
+			return false
+		}
+		if err := s.flushPlaytime(c); err != nil {
+			s.log.Count("economy_errors", 1)
+			s.log.Error("economy buy playtime", err)
 			return false
 		}
 		st, status, err := s.st.ApplyBuy(n, m)

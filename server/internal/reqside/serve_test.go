@@ -3312,6 +3312,61 @@ func TestPlaytimeAccumulatedByServerClock(t *testing.T) {
 	}
 }
 
+func TestPromoClaimAndEconomyBuyFlushPlaytime(t *testing.T) {
+	eng, err := promos.New(
+		100,
+		nil,
+		[]promos.Promo{
+			{
+				Id:        "mid-session-bonus",
+				StartsAt:  "2026-11-24T00:00:00Z",
+				EndsAt:    "2026-11-25T00:00:00Z",
+				ZackCash:  10000,
+				PopupText: "Mid-session bonus!",
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("promos.New: %v", err)
+	}
+	se := newServeEnv(t, func(c *ServeConfig) { c.Promos = eng })
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+
+	seq := a.send(wire.TypeEconomyGet, wire.EconomyGet{}.Marshal())
+	es0, err := wire.UnmarshalEconomyState(a.expect(wire.TypeEconomyState).Body)
+	if err != nil || es0.Req != seq || es0.PlaytimeSec != 0 {
+		t.Fatalf("initial ECONOMY_GET = (%+v, %v), want PlaytimeSec=0", es0, err)
+	}
+
+	// Advance clock mid-session, then claim promo: pushed ECONOMY_STATE{Req: 0} must include flushed playtime.
+	se.advance(25 * time.Second)
+	seq = a.send(wire.TypePromoClaim, wire.PromoClaim{Id: "mid-session-bonus", Stage: wire.PromoStagePopup}.Marshal())
+	if stCode := ack(t, a.next(), seq); stCode != StatusOk {
+		t.Fatalf("PROMO_CLAIM status = %d, want %d", stCode, StatusOk)
+	}
+	esPromo, err := wire.UnmarshalEconomyState(a.expect(wire.TypeEconomyState).Body)
+	if err != nil || esPromo.Req != 0 || esPromo.PlaytimeSec != 25 || esPromo.ZackCash != es0.ZackCash+10000 {
+		t.Fatalf("PROMO_CLAIM push ECONOMY_STATE = (%+v, %v), want Req=0 PlaytimeSec=25 ZackCash=%d", esPromo, err, es0.ZackCash+10000)
+	}
+
+	// Advance clock again, then buy: replied ECONOMY_STATE{Req: seq} must include flushed playtime.
+	se.advance(17 * time.Second)
+	owned, err := economy.DecompressExact(esPromo.OwnedZ, economy.OwnedSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owned[0x0100] |= 0x01
+	ownedZ, err := economy.Compress(owned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq = a.send(wire.TypeEconomyBuy, wire.EconomyBuy{Cost: 5000, OwnedZ: ownedZ}.Marshal())
+	esBuy, err := wire.UnmarshalEconomyState(a.expect(wire.TypeEconomyState).Body)
+	if err != nil || esBuy.Req != seq || esBuy.PlaytimeSec != 42 || esBuy.ZackCash != esPromo.ZackCash-5000 {
+		t.Fatalf("ECONOMY_BUY ECONOMY_STATE = (%+v, %v), want Req=%d PlaytimeSec=42 ZackCash=%d", esBuy, err, seq, esPromo.ZackCash-5000)
+	}
+}
+
 func hexEncode(b []byte) string {
 	const hexDigits = "0123456789abcdef"
 	out := make([]byte, len(b)*2)
