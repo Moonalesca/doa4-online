@@ -1,12 +1,9 @@
 @echo off
-rem Real online plan Task 13 Step 5 (hand-run, NOT in the host suite: the name is outside run_<name>_test.bat). Builds
-rem tests/host/rpo_interop.cpp with clang-cl (no CMake) and runs it against a running d4ro-server:
-rem   run_rpo_interop.bat <server IPv4> <port> <server public key hex>
-rem Start the server first (py -3 -I tools\rpo_server.py start --run-dir <dir> --build m1-dev4; its public key is in
-rem <dir>\server.pub) and stop it after. Two clients and two room carriers sign in, A creates a room, B joins, a chan 0
-rem datagram crosses each way; then (Task 16a) A's stats write twice (ACK 0, then 1), a read back, and a write naming B
-rem (ACK 2); then (Task 16b) A and B write view 0x0F's rating and two BOARD_READs read the board back (a fresh server
-rem store: the case asserts total 2). Last line: "interop PASSED" or "interop FAILED: <step>". Links ws2_32, iphlpapi, bcrypt.
+rem Real online plan Task 13 Step 5 / Task 9 Step 2 (outside run_<name>_test.bat). Builds tests/host/rpo_interop.cpp
+rem with clang-cl (no CMake) and runs either:
+rem   run_rpo_interop.bat                                             (builds d4ro-server.exe and runs --self-test)
+rem   run_rpo_interop.bat <server IPv4> <port> <server public key>    (runs against an already-started d4ro-server)
+rem Last line: "interop PASSED" or "interop FAILED: <step>". Links ws2_32, iphlpapi, bcrypt.
 setlocal
 if "%REXSDK_DIR%"=="" set "REXSDK_DIR=%~dp0..\..\..\sdk-ro"
 if not defined DOA4_VSDEVCMD set "DOA4_VSDEVCMD=C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\Tools\VsDevCmd.bat"
@@ -42,4 +39,31 @@ if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1
 )
+if "%~1"=="" goto selftest
 "%OUT%\rpo_interop.exe" %1 %2 %3
+exit /b %errorlevel%
+
+:selftest
+set "GO_BIN=%D4RO_GO%"
+if "%GO_BIN%"=="" (
+  where go >nul 2>&1
+  if not errorlevel 1 set "GO_BIN=go"
+)
+if "%GO_BIN%"=="" if exist "C:\Users\fsop1\tools\go\bin\go.exe" set "GO_BIN=C:\Users\fsop1\tools\go\bin\go.exe"
+if "%GO_BIN%"=="" (
+  echo BUILD FAILED: no go binary on PATH or D4RO_GO
+  exit /b 1
+)
+set "GOFLAGS=-mod=mod"
+set "GOTOOLCHAIN=local"
+set "GOPROXY=off"
+set "GOTELEMETRY=off"
+pushd "%~dp0..\..\server"
+"%GO_BIN%" build -o "%OUT%\d4ro-server.exe" ./cmd/d4ro-server
+set "GO_ERR=%errorlevel%"
+popd
+if not "%GO_ERR%"=="0" (
+  echo BUILD FAILED
+  exit /b 1
+)
+"%OUT%\rpo_interop.exe" --self-test "%OUT%\d4ro-server.exe" "%OUT%"

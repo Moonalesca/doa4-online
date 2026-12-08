@@ -1035,7 +1035,9 @@ void RttOnlyLobbyKeepsLink() {
 void PingOverRateIsLate() {
   Pair p;
   CHECK(p.Up([](ClientConfig* c) { c->keepalive_ms = 150; }));
-  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypePromoList) == 1; }, 1500));
+  CHECK(WaitFor([&] {
+    return p.fake.count_type(wire::kTypePromoList) == 1 && p.fake.count_type(wire::kTypeEconomyGet) == 1;
+  }, 1500));
   p.fake.AckRateNext();
   CHECK(WaitFor([&] { return p.client.counters().late_replies == 1; }, 1500));
   CHECK(p.fake.count_type(wire::kTypePing) >= 1);

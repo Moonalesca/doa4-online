@@ -862,3 +862,80 @@ func TestE2EMatchAttestationEconomyAndAdminReset(t *testing.T) {
 	r.Close()
 	checkLog(t, log.String(), r, []string{"RYUHAYABUSA", "KOKORO"}, []string{"signins=3", "matches_settled=1", "admin_resets=1"})
 }
+
+func TestE2EOptionAMigrationVsNewPlayer(t *testing.T) {
+	w := newWorld(t)
+	dataDir := filepath.Join(filepath.Dir(w.settings), "data")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x7C}, 32))
+	legacyPubHex := hex.EncodeToString(legacyKey.Public().(ed25519.PublicKey))
+	var winsRaw, gpRaw [8]byte
+	winsRaw[0] = 10 // 10 wins -> MigrationCashCap(10) = 25,000 + 20,000 = 45,000
+	gpRaw[0], gpRaw[1] = 0x98, 0x3A // 15,000 GP
+	seedPlayers := fmt.Sprintf(`{
+  "last_number": 1,
+  "keys": {%q: 1},
+  "players": {
+    "1": {
+      "number": 1,
+      "xuid": %d,
+      "name": "LEGACY",
+      "created": "2026-11-24T12:00:00Z",
+      "stats": {
+        "12": {"8201": {"type": 2, "raw": %q}},
+        "15": {"8216": {"type": 2, "raw": %q}}
+      }
+    }
+  }
+}`, legacyPubHex, uint64(0x0009000000000001), hex.EncodeToString(winsRaw[:]), hex.EncodeToString(gpRaw[:]))
+	if err := os.WriteFile(filepath.Join(dataDir, "players.json"), []byte(seedPlayers), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	log := &syncBuf{}
+	r, _ := w.start(log)
+	defer r.Close()
+
+	leg := signIn(t, r.TcpAddr, w.srvPub, legacyKey, "LEGACY", nil)
+	seq := leg.send(wire.TypeEconomyGet, wire.EconomyGet{}.Marshal())
+	esLeg0, err := wire.UnmarshalEconomyState(leg.until(wire.TypeEconomyState, nil).Body)
+	if err != nil || esLeg0.Req != seq || esLeg0.Flags != wire.EconomyFlagMigrationEligible || esLeg0.Gp0f != 15000 {
+		t.Fatalf("legacy initial ECONOMY_GET = (%+v, %v)", esLeg0, err)
+	}
+
+	defOwnedZ, err := economy.Compress(economy.DefaultOwned())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defEquipZ, err := economy.Compress(economy.DefaultEquip())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq = leg.send(wire.TypeEconomyMigrate, wire.EconomyMigrate{
+		ZackCash:    500000,
+		PlaytimeSec: 200000,
+		MilestoneSec: 3600,
+		OwnedZ:      defOwnedZ,
+		EquipZ:      defEquipZ,
+	}.Marshal())
+	esLeg1, err := wire.UnmarshalEconomyState(leg.until(wire.TypeEconomyState, nil).Body)
+	if err != nil || esLeg1.Req != seq || esLeg1.Flags != wire.EconomyFlagMigrated ||
+		esLeg1.ZackCash != 45000 || esLeg1.PlaytimeSec != economy.MaxMigrationPlaytimeSec || esLeg1.MilestoneSec != 3600 {
+		t.Fatalf("legacy ECONOMY_MIGRATE = (%+v, %v)", esLeg1, err)
+	}
+
+	// Brand-new player starts migrated with 10,000 Zack Cash and MigrationEligible=false.
+	freshKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x8D}, 32))
+	fresh := signIn(t, r.TcpAddr, w.srvPub, freshKey, "FRESH", nil)
+	seq = fresh.send(wire.TypeEconomyGet, wire.EconomyGet{}.Marshal())
+	esFresh, err := wire.UnmarshalEconomyState(fresh.until(wire.TypeEconomyState, nil).Body)
+	if err != nil || esFresh.Req != seq || esFresh.Flags != wire.EconomyFlagMigrated ||
+		esFresh.ZackCash != 10000 || esFresh.Gp0e != 10000 || esFresh.Gp0f != 10000 {
+		t.Fatalf("fresh ECONOMY_GET = (%+v, %v)", esFresh, err)
+	}
+
+	r.Close()
+	checkLog(t, log.String(), r, []string{"LEGACY", "FRESH"}, []string{"signins=2", "players=2 "})
+}
