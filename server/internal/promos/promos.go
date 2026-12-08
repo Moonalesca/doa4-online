@@ -6,6 +6,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"d4ro/internal/economy"
 	"d4ro/internal/wire"
 )
 
@@ -289,4 +290,69 @@ func (e *Engine) ValidateClaim(now time.Time, id string, stage uint8, claimed []
 	default:
 		return "", false
 	}
+}
+
+// ActiveClaimKeys returns the claim keys for all stages of promos active at now.
+func (e *Engine) ActiveClaimKeys(now time.Time) []string {
+	if e == nil {
+		return nil
+	}
+	var keys []string
+	for _, p := range e.promos {
+		if !now.Before(p.starts) && now.Before(p.ends) {
+			if p.hasPopup {
+				keys = append(keys, ClaimKey(p.Id, wire.PromoStagePopup))
+			}
+			if p.hasLobby {
+				keys = append(keys, ClaimKey(p.Id, wire.PromoStageLobby))
+			}
+		}
+	}
+	return keys
+}
+
+// ResolveClaimGrant validates a promo claim and resolves the server-authoritative
+// Zack Cash or lobby grant (direct grant, fallback pick 1..10, or silent 0).
+// Already-claimed stages succeed idempotently with zero additional grant.
+func (e *Engine) ResolveClaimGrant(now time.Time, id string, stage uint8, pickedLobby uint8, claimed []string, ownedLobbiesMask uint32) (claimKey string, grantCash uint32, grantLobby uint8, ok bool) {
+	if e == nil {
+		return "", 0, 0, false
+	}
+	key, valid := e.ValidateClaim(now, id, stage, claimed)
+	if !valid {
+		return "", 0, 0, false
+	}
+	if stage == wire.PromoStagePopup {
+		if pickedLobby != 0 {
+			return "", 0, 0, false
+		}
+		if slices.Contains(claimed, key) {
+			return key, 0, 0, true
+		}
+		return key, e.promos[e.byId[id]].ZackCash, 0, true
+	}
+	if pickedLobby > economy.MaxLobbyId {
+		return "", 0, 0, false
+	}
+	if slices.Contains(claimed, key) {
+		return key, 0, 0, true
+	}
+	p := &e.promos[e.byId[id]]
+	owned := ownedLobbiesMask & economy.AllLobbiesMask
+	if owned&(uint32(1)<<p.LobbyId) == 0 {
+		if pickedLobby != 0 && pickedLobby != p.LobbyId {
+			return "", 0, 0, false
+		}
+		return key, 0, p.LobbyId, true
+	}
+	if !p.LobbyFallbackPick || owned == economy.AllLobbiesMask {
+		if pickedLobby != 0 {
+			return "", 0, 0, false
+		}
+		return key, 0, 0, true
+	}
+	if pickedLobby < economy.MinLobbyId || owned&(uint32(1)<<pickedLobby) != 0 {
+		return "", 0, 0, false
+	}
+	return key, 0, pickedLobby, true
 }

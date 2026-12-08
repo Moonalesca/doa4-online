@@ -62,6 +62,7 @@
 #include <rex/ppc/hook.h>
 
 #include "generated/default/dead_or_alive_4_funcs.h"
+#include "rpo_economy_hooks.h"
 #include "rpo_live.h"
 #include "rpo_promos.h"
 
@@ -80,11 +81,8 @@ namespace {
 
 // Guest addresses verified against re/decomp and generated/default.
 constexpr uint32_t kProfilePtrAddr = 0x830F5228u;        // DAT_830f5228
-constexpr uint32_t kProfileCashOff = 0x4EC8u;            // u64 Zack Cash balance
 constexpr uint32_t kProfileLobbiesOff = 0x2CA0u;         // u32 owned lobby bitmask (bits 1..10)
 constexpr uint32_t kProfileDailyDateOff = 0x4D08u;       // 3x u16 (year, month, day) = 6 bytes
-
-constexpr uint32_t kActiveUserSlotAddr = 0x831A4F30u;    // DAT_831a4f30 (arg to sub_8230E930)
 
 // Online Zack Cash earn (sub_823EA018).
 constexpr uint32_t kCashPendingFlagAddr = 0x831A5FA0u;   // DAT_831a5fa0
@@ -96,28 +94,17 @@ constexpr uint32_t kCashEarnedDisplayAddr = 0x8303DB44u; // DAT_8303db44
 constexpr uint32_t kOnlinePhaseAddr = 0x833FDB40u;       // DAT_833fdb40
 constexpr uint32_t kSaveNeededAddr = 0x833FE288u;        // DAT_833fe288
 constexpr uint32_t kSaveAvailAddr = 0x830ADB04u;         // DAT_830adb04
-constexpr uint32_t kMgrPtrAddr = 0x82E6EC10u;            // PTR_DAT_82e6ec10
-constexpr uint32_t kMgrPadOff = 0x111Cu;                 // primary pad index
-constexpr uint32_t kBtnDescA = 0x821B7458u;              // A-button descriptor for sub_824A6388
-constexpr uint32_t kGlyphButtonA = 0x41u;                // 'A' glyph for sub_823B2D58
-constexpr uint32_t kLabelIdOk = 0x12Du;                  // localized OK/Confirm string ID
-constexpr size_t kMaxPopupChars = 255u;                  // 0x831A5998..0x831A5B98 = 512 bytes (256 u16)
 
 // Zack Shop state & Nikki dialogue (sub_824C0548 / sub_824E9ED0 / sub_824EA010 / sub_824EC100 / sub_824EC208).
 constexpr uint32_t kShopModeAddr = 0x830FE3D0u;          // DAT_830fe3d0 (0=normal, 1=free lobby pick)
 constexpr uint32_t kShopModeCopyAddr = 0x8341F758u;      // DAT_8341f758 (copy written by sub_824E9858)
 constexpr uint32_t kNikkiMsgIdAddr = 0x8341F78Cu;        // DAT_8341f78c
-constexpr uint32_t kNikkiTextAddr = 0x8341F790u;         // DAT_8341f790 (UTF-16BE, 0x200 bytes)
-constexpr uint32_t kNikkiColorAddr = 0x8341F990u;        // DAT_8341f990
-constexpr uint32_t kNikkiTimerAddr = 0x8341F994u;        // DAT_8341f994
 constexpr uint32_t kNikkiIntroTimerAddr = 0x8341F9A0u;   // DAT_8341f9a0
 constexpr uint32_t kNikkiIntroFlagAddr = 0x8341F9A4u;    // DAT_8341f9a4
-constexpr size_t kMaxNikkiChars = 255u;                  // 0x8341F990 - 0x8341F790 = 512 bytes (256 u16)
 
 struct ActivePopup {
   bool open = false;
   std::string promo_id;
-  uint32_t zack_cash = 0;
 };
 
 struct ShopPromoHookState {
@@ -138,115 +125,32 @@ std::mutex g_mu;
 ActivePopup g_popup;
 ShopPromoHookState g_shop;
 
-uint32_t LoadU32(uint8_t* base, uint32_t addr) {
-  return rex::memory::load_and_swap<uint32_t>(base + addr);
-}
-
-uint64_t LoadU64(uint8_t* base, uint32_t addr) {
-  return rex::memory::load_and_swap<uint64_t>(base + addr);
-}
-
-void StoreU32(uint8_t* base, uint32_t addr, uint32_t val) {
-  rex::memory::store_and_swap<uint32_t>(base + addr, val);
-}
-
-void StoreU64(uint8_t* base, uint32_t addr, uint64_t val) {
-  rex::memory::store_and_swap<uint64_t>(base + addr, val);
-}
-
-void TriggerProfileSave(PPCContext& ctx, uint8_t* base) {
-  const uint32_t user_slot = LoadU32(base, kActiveUserSlotAddr);
-  const uint32_t host_csr = ctx.fpscr.GetCSR();
-  PPCContext saved = ctx;
-  ctx.r3.u64 = user_slot;
-  sub_8230E930(ctx, base);
-  ctx = saved;
-  ctx.fpscr.SetCSR(host_csr);
-}
-
-void WriteNikkiText(uint8_t* base, std::string_view text) {
-  const auto u16 = doa4::rpo::promos::Utf8ToUtf16Be(text, kMaxNikkiChars);
-  std::memcpy(base + kNikkiTextAddr, u16.data(), u16.size() * sizeof(uint16_t));
-  StoreU32(base, kNikkiTimerAddr, 0x16u);
-  StoreU32(base, kNikkiColorAddr, 0xFF000000u);
-}
-
-void ShowPromoPopupModal(PPCContext& ctx, uint8_t* base, std::string_view popup_text) {
-  const auto u16 = doa4::rpo::promos::Utf8ToUtf16Be(popup_text, kMaxPopupChars);
-  const uint32_t host_csr = ctx.fpscr.GetCSR();
-  PPCContext saved = ctx;
-
-  // Carve a 16-byte-aligned temporary frame off the guest stack. sub_823B2578 immediately
-  // copies both strings via wcscpy_2 into static buffers 0x831A5998 and 0x831A5C98.
-  const uint32_t frame = (ctx.r1.u32 - 1024u) & ~15u;
-  StoreU32(base, frame, ctx.r1.u32);
-  ctx.r1.u32 = frame;
-
-  const uint32_t msg_addr = frame + 128u;  // 512 bytes
-  const uint32_t btn_addr = frame + 640u;  // 256 bytes
-  std::memcpy(base + msg_addr, u16.data(), u16.size() * sizeof(uint16_t));
-  std::memset(base + btn_addr, 0, 256u);
-
-  // Format native localized A-only button prompt string into btn_addr.
-  ctx.r3.u64 = btn_addr;
-  ctx.r4.u64 = kGlyphButtonA;
-  ctx.r5.u64 = kLabelIdOk;
-  ctx.lr = 0;
-  sub_823B2D58(ctx, base);
-
-  // Open native modal dialog: sub_823B2578(1, 10, -1, msg_addr, btn_addr, 0).
-  ctx.r3.u64 = 1u;
-  ctx.r4.u64 = 10u;
-  ctx.r5.s64 = -1;
-  ctx.r6.u64 = msg_addr;
-  ctx.r7.u64 = btn_addr;
-  ctx.r8.u64 = 0u;
-  ctx.lr = 0;
-  sub_823B2578(ctx, base);
-
-  ctx = saved;
-  ctx.fpscr.SetCSR(host_csr);
-}
-
-bool PollButtonA(PPCContext& ctx, uint8_t* base) {
-  const uint32_t mgr = LoadU32(base, kMgrPtrAddr);
-  const uint32_t pad_idx = (mgr != 0u) ? LoadU32(base, mgr + kMgrPadOff) : 0u;
-  const uint32_t host_csr = ctx.fpscr.GetCSR();
-  PPCContext saved = ctx;
-  ctx.r3.u64 = kBtnDescA;
-  ctx.r4.u64 = pad_idx;
-  ctx.lr = 0;
-  sub_824A6388(ctx, base);
-  const bool pressed = (ctx.r3.u32 & 0xFFu) != 0u;
-  ctx = saved;
-  ctx.fpscr.SetCSR(host_csr);
-  return pressed;
-}
-
-void ClosePopupModal(PPCContext& ctx, uint8_t* base) {
-  const uint32_t host_csr = ctx.fpscr.GetCSR();
-  PPCContext saved = ctx;
-  ctx.r3.u64 = 0u;
-  ctx.lr = 0;
-  sub_823B29B8(ctx, base);
-  ctx = saved;
-  ctx.fpscr.SetCSR(host_csr);
-}
+using doa4::rpo::economy_hooks::CloseNativeModal;
+using doa4::rpo::economy_hooks::LoadU32;
+using doa4::rpo::economy_hooks::LoadU64;
+using doa4::rpo::economy_hooks::PollButtonA;
+using doa4::rpo::economy_hooks::ShowNativeModal;
+using doa4::rpo::economy_hooks::StoreU32;
+using doa4::rpo::economy_hooks::TriggerProfileSave;
+using doa4::rpo::economy_hooks::WriteNikkiText;
 
 }  // namespace
 
 namespace doa4::rpo::promos {
 
 void ResetHookState() {
-  std::lock_guard<std::mutex> lock(g_mu);
-  g_popup = {};
-  g_shop = {};
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_popup = {};
+    g_shop = {};
+  }
+  doa4::rpo::economy_hooks::ResetHookState();
 }
 
 }  // namespace doa4::rpo::promos
 
 // 1. Online Zack Cash scaling (sub_823EA018).
-// Mirrors FUN_823ea018 while scaling positive earnings by live::ZackCashPct(). Never modifies DAT_833fdc28.
+// Shows predicted boosted cash delta on KO frame while letting authoritative MATCH_SETTLED commit cash & GP.
 REX_HOOK_RAW(sub_823EA018) {
   if (!doa4::rpo::live::Online()) {
     __imp__sub_823EA018(ctx, base);
@@ -262,13 +166,6 @@ REX_HOOK_RAW(sub_823EA018) {
 
   const uint16_t pct = doa4::rpo::live::ZackCashPct();
   const uint32_t boosted = doa4::rpo::promos::ScaleOnlineCash(base_delta, pct);
-  if (boosted > 0u) {
-    const uint32_t profile = LoadU32(base, kProfilePtrAddr);
-    if (profile != 0u) {
-      const uint64_t cur = LoadU64(base, profile + kProfileCashOff);
-      StoreU64(base, profile + kProfileCashOff, doa4::rpo::promos::AddZackCashClamped(cur, boosted));
-    }
-  }
   const int32_t display_delta = (base_delta > 0) ? static_cast<int32_t>(boosted) : base_delta;
   StoreU32(base, kCashEarnedDisplayAddr, static_cast<uint32_t>(display_delta));
 }
@@ -296,6 +193,9 @@ REX_HOOK_RAW(sub_824A6BC8) {
     return;
   }
 
+  // Run authoritative migration -> hydration -> settlement reconciliation BEFORE promos.
+  doa4::rpo::economy_hooks::MaybeSyncEconomyLifecycle(ctx, base);
+
   bool is_open = false;
   {
     std::lock_guard<std::mutex> lock(g_mu);
@@ -303,7 +203,7 @@ REX_HOOK_RAW(sub_824A6BC8) {
   }
 
   if (!is_open) {
-    if (LoadU32(base, kProfilePtrAddr) == 0u) {
+    if (LoadU32(base, kProfilePtrAddr) == 0u || doa4::rpo::live::IsEconomyMigrationPending()) {
       __imp__sub_824A6BC8(ctx, base);
       return;
     }
@@ -312,36 +212,25 @@ REX_HOOK_RAW(sub_824A6BC8) {
       __imp__sub_824A6BC8(ctx, base);
       return;
     }
-    ShowPromoPopupModal(ctx, base, promo->popup_text);
+    ShowNativeModal(ctx, base, promo->popup_text);
     {
       std::lock_guard<std::mutex> lock(g_mu);
       g_popup.open = true;
       g_popup.promo_id = promo->id;
-      g_popup.zack_cash = promo->zack_cash;
     }
     return;
   }
 
   if (PollButtonA(ctx, base)) {
-    ClosePopupModal(ctx, base);
+    CloseNativeModal(ctx, base);
     std::string claimed_id;
-    uint32_t grant_cash = 0;
     {
       std::lock_guard<std::mutex> lock(g_mu);
       claimed_id = std::move(g_popup.promo_id);
-      grant_cash = g_popup.zack_cash;
       g_popup = {};
     }
-    const uint32_t profile = LoadU32(base, kProfilePtrAddr);
-    if (grant_cash > 0u) {
-      if (profile == 0u) {
-        return;
-      }
-      const uint64_t cur = LoadU64(base, profile + kProfileCashOff);
-      StoreU64(base, profile + kProfileCashOff, doa4::rpo::promos::AddZackCashClamped(cur, grant_cash));
-      TriggerProfileSave(ctx, base);
-    }
     if (!claimed_id.empty()) {
+      // Server confirms PROMO_CLAIM and pushes authoritative ECONOMY_STATE{req:0} with granted Zack Cash.
       doa4::rpo::live::CompletePromoPopup(claimed_id);
     }
   }
@@ -353,9 +242,12 @@ REX_HOOK_RAW(sub_824C0548) {
     std::lock_guard<std::mutex> lock(g_mu);
     g_shop = {};
   }
+  if (doa4::rpo::live::Online()) {
+    doa4::rpo::economy_hooks::MaybeSyncEconomyLifecycle(ctx, base);
+  }
   __imp__sub_824C0548(ctx, base);
 
-  if (!doa4::rpo::live::Online()) {
+  if (!doa4::rpo::live::Online() || doa4::rpo::live::IsEconomyMigrationPending()) {
     return;
   }
   const uint32_t profile = LoadU32(base, kProfilePtrAddr);
@@ -368,13 +260,10 @@ REX_HOOK_RAW(sub_824C0548) {
   using doa4::rpo::promos::ShopAction;
   switch (dec.action) {
     case ShopAction::kGrantLobby: {
-      // Only grant and show Nikki's greeting if the shop is in normal mode (0); defer if a milestone
-      // gift (2) or starter pick (1) is already active on this visit.
+      // Only claim and show Nikki's greeting if the shop is in normal mode (0); defer if a milestone
+      // gift (2) or starter pick (1) is already active on this visit. The server's ECONOMY_STATE push
+      // unlocks the lobby bit authoritatively and triggers a profile save.
       if (LoadU32(base, kShopModeAddr) == 0u) {
-        if (dec.lobby_id >= 1u && dec.lobby_id <= 10u) {
-          StoreU32(base, profile + kProfileLobbiesOff, owned_mask | (1u << dec.lobby_id));
-          TriggerProfileSave(ctx, base);
-        }
         if (!dec.nikki_text.empty()) {
           {
             std::lock_guard<std::mutex> lock(g_mu);
@@ -514,26 +403,35 @@ REX_HOOK_RAW(sub_824EC100) {
   }
 }
 
-// 3e. Zack Shop purchase execution (sub_824EC208): claim Stage 2 ONLY when a free fallback lobby is actually picked.
+// 3e. Zack Shop purchase execution (sub_824EC208): validates fallback lobby picks via SyncCompletePromoLobby
+// and normal/free-starter shop purchases via SyncEconomyBuy, rolling back cleanly on refusal/timeout.
 REX_HOOK_RAW(sub_824EC208) {
-  __imp__sub_824EC208(ctx, base);
   if (!doa4::rpo::live::Online()) {
+    __imp__sub_824EC208(ctx, base);
     return;
   }
-  std::string claimed_id;
+
+  const auto snap = doa4::rpo::economy_hooks::BeginShopSnapshot(ctx, base, true);
+  __imp__sub_824EC208(ctx, base);
+
+  std::string fallback_id;
   {
     std::lock_guard<std::mutex> lock(g_mu);
-    if (!g_shop.fallback_promo_id.empty()) {
-      claimed_id = std::move(g_shop.fallback_promo_id);
-      g_shop.fallback_promo_id.clear();
-      g_shop.nikki_greeting.clear();
-      g_shop.nikki_page2.clear();
+    fallback_id = g_shop.fallback_promo_id;
+  }
+  if (!fallback_id.empty()) {
+    if (doa4::rpo::economy_hooks::FinishFallbackLobbyPick(ctx, base, snap, fallback_id)) {
+      std::lock_guard<std::mutex> lock(g_mu);
+      if (g_shop.fallback_promo_id == fallback_id) {
+        g_shop.fallback_promo_id.clear();
+        g_shop.nikki_greeting.clear();
+        g_shop.nikki_page2.clear();
+      }
     }
+    return;
   }
-  if (!claimed_id.empty()) {
-    TriggerProfileSave(ctx, base);
-    doa4::rpo::live::CompletePromoLobby(claimed_id);
-  }
+
+  doa4::rpo::economy_hooks::FinishShopBuy(ctx, base, snap);
 }
 
 // 4. Daily Zack Shop reroll persistence (sub_824C0D18): immediately enqueue a profile save when the

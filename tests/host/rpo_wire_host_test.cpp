@@ -27,6 +27,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 static int g_checks = 0;
@@ -117,6 +118,7 @@ struct W {
   W& u16(uint32_t v) { for (int i = 0; i < 2; ++i) b.push_back(static_cast<uint8_t>(v >> (8 * i))); return *this; }
   W& u32(uint32_t v) { for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>(v >> (8 * i))); return *this; }
   W& u64(uint64_t v) { for (int i = 0; i < 8; ++i) b.push_back(static_cast<uint8_t>(v >> (8 * i))); return *this; }
+  W& i64(int64_t v) { return u64(static_cast<uint64_t>(v)); }
   W& fill(size_t n, uint8_t v) { b.insert(b.end(), n, v); return *this; }
   W& raw(Span p) { b.insert(b.end(), p.begin(), p.end()); return *this; }
   W& text(std::string_view s) { b.insert(b.end(), s.begin(), s.end()); return *this; }
@@ -199,7 +201,10 @@ std::string Q(std::string_view s) {
   }
   return o + "\"";
 }
-std::string J(uint64_t v) { return std::to_string(v); }
+template <class T>
+std::enable_if_t<std::is_integral_v<T>, std::string> J(T v) {
+  return std::to_string(v);
+}
 std::string J(const std::string& s) { return Q(s); }
 template <size_t N>
 std::string J(const std::array<uint8_t, N>& a) { return Q(ToHex(a)); }
@@ -375,7 +380,68 @@ std::string F(const Promos& m) {
       .f("items", List(m.items, [](const PromoItem& it) { return F(it); }))
       .done();
 }
-std::string F(const PromoClaim& m) { return O().f("id", J(m.id)).f("stage", J(m.stage)).done(); }
+std::string F(const PromoClaim& m) {
+  return O().f("id", J(m.id)).f("stage", J(m.stage)).f("lobby_id", J(m.lobby_id)).done();
+}
+std::string F(const MatchStart& m) {
+  auto u64s = [](const std::vector<uint64_t>& v) { return List(v, [](uint64_t x) { return J(x); }); };
+  return O()
+      .f("sid", J(m.sid))
+      .f("match_seq", J(m.match_seq))
+      .f("track", J(m.track))
+      .f("mode", J(m.mode))
+      .f("rounds", J(m.rounds))
+      .f("team_a", u64s(m.team_a))
+      .f("team_b", u64s(m.team_b))
+      .done();
+}
+std::string F(const MatchResult& m) {
+  return O().f("sid", J(m.sid)).f("match_seq", J(m.match_seq)).f("outcome", J(m.outcome)).done();
+}
+std::string F(const MatchSettled& m) {
+  return O()
+      .f("sid", J(m.sid))
+      .f("match_seq", J(m.match_seq))
+      .f("track", J(m.track))
+      .f("status", J(m.status))
+      .f("new_gp", J(m.new_gp))
+      .f("gp_delta", J(m.gp_delta))
+      .f("new_cash", J(m.new_cash))
+      .f("cash_delta", J(m.cash_delta))
+      .done();
+}
+std::string F(const RoomBonusClaim& m) {
+  return O().f("sid", J(m.sid)).f("track", J(m.track)).f("mode", J(m.mode)).f("rounds", J(m.rounds)).done();
+}
+std::string F(const EconomyGet&) { return "{}"; }
+std::string F(const EconomyState& m) {
+  return O()
+      .f("req", J(m.req))
+      .f("flags", J(m.flags))
+      .f("reset_epoch", J(m.reset_epoch))
+      .f("gp_0e", J(m.gp_0e))
+      .f("gp_0f", J(m.gp_0f))
+      .f("zack_cash", J(m.zack_cash))
+      .f("playtime_sec", J(m.playtime_sec))
+      .f("milestone_sec", J(m.milestone_sec))
+      .f("owned_z", J(m.owned_z))
+      .f("equip_z", J(m.equip_z))
+      .done();
+}
+std::string F(const EconomyMigrate& m) {
+  return O()
+      .f("zack_cash", J(m.zack_cash))
+      .f("playtime_sec", J(m.playtime_sec))
+      .f("milestone_sec", J(m.milestone_sec))
+      .f("owned_z", J(m.owned_z))
+      .f("equip_z", J(m.equip_z))
+      .done();
+}
+std::string F(const EconomyBuy& m) {
+  return O().f("cost", J(m.cost)).f("is_free_starter", J(m.is_free_starter)).f("owned_z", J(m.owned_z)).done();
+}
+std::string F(const EconomyMilestone& m) { return O().f("owned_z", J(m.owned_z)).done(); }
+std::string F(const EconomyEquip& m) { return O().f("equip_z", J(m.equip_z)).done(); }
 std::string F(const Hello0& m) { return O().f("number", J(m.number)).done(); }
 std::string F(const Cookie& m) { return O().f("cookie", J(m.cookie)).done(); }
 std::string F(const Hello1& m) {
@@ -456,6 +522,16 @@ std::vector<Codec> Codecs() {
       Make<PromoList>(true, kTypePromoList, DecodePromoList),
       Make<Promos>(true, kTypePromos, DecodePromos),
       Make<PromoClaim>(true, kTypePromoClaim, DecodePromoClaim),
+      Make<MatchStart>(true, kTypeMatchStart, DecodeMatchStart),
+      Make<MatchResult>(true, kTypeMatchResult, DecodeMatchResult),
+      Make<MatchSettled>(true, kTypeMatchSettled, DecodeMatchSettled),
+      Make<RoomBonusClaim>(true, kTypeRoomBonusClaim, DecodeRoomBonusClaim),
+      Make<EconomyGet>(true, kTypeEconomyGet, DecodeEconomyGet),
+      Make<EconomyState>(true, kTypeEconomyState, DecodeEconomyState),
+      Make<EconomyMigrate>(true, kTypeEconomyMigrate, DecodeEconomyMigrate),
+      Make<EconomyBuy>(true, kTypeEconomyBuy, DecodeEconomyBuy),
+      Make<EconomyMilestone>(true, kTypeEconomyMilestone, DecodeEconomyMilestone),
+      Make<EconomyEquip>(true, kTypeEconomyEquip, DecodeEconomyEquip),
       Make<Hello0>(false, kKindHello0, DecodeHello0),
       Make<Cookie>(false, kKindCookie, DecodeCookie),
       Make<Hello1>(false, kKindHello1, DecodeHello1),
@@ -538,17 +614,40 @@ void VectorRows() {
       if (c->run(Span(bytes.data(), n), nullptr, nullptr)) all_short_refused = false;
     CHECK_MSG(all_short_refused, v.name);
   }
-  CHECK(rows == 43);  // 44 entries in the file, the handshake entry is a frame row
+  CHECK(rows == 53);  // 54 entries in the file, the handshake entry is a frame row
   // every WIRE.md row has at least one vector
   for (const Codec& c : codecs) CHECK((c.tcp ? seen_tcp : seen_udp)[c.type] >= 1);
-  CHECK(codecs.size() == 41);  // 33 W1 types + 8 W2 kinds
-  CHECK(kProto == 2);
+  CHECK(codecs.size() == 51);  // 43 W1 types + 8 W2 kinds
+  CHECK(kProto == 3);
   CHECK(kMaxCatalog == 32768);
+  CHECK(kMaxEconomyBlob == 16384);
   CHECK(kTypeCatalogSet == 21);
   CHECK(kTypeMemberCatalog == 53);
   CHECK(kTypePromoList == 60);
   CHECK(kTypePromos == 61);
   CHECK(kTypePromoClaim == 62);
+  CHECK(kTypeMatchStart == 70);
+  CHECK(kTypeMatchResult == 71);
+  CHECK(kTypeMatchSettled == 72);
+  CHECK(kTypeRoomBonusClaim == 73);
+  CHECK(kTypeEconomyGet == 74);
+  CHECK(kTypeEconomyState == 75);
+  CHECK(kTypeEconomyMigrate == 76);
+  CHECK(kTypeEconomyBuy == 77);
+  CHECK(kTypeEconomyMilestone == 78);
+  CHECK(kTypeEconomyEquip == 79);
+  CHECK(kMatchOutcomeTeamAWin == 1u);
+  CHECK(kMatchOutcomeTeamBWin == 2u);
+  CHECK(kMatchOutcomeDraw == 3u);
+  CHECK(kMatchOutcomeForfeitByOther == 4u);
+  CHECK(kMatchOutcomeForfeitBySelf == 5u);
+  CHECK(kMatchStatusSettled == 0u);
+  CHECK(kMatchStatusConflict == 1u);
+  CHECK(kMatchStatusTimeout == 2u);
+  CHECK(kMatchStatusForfeit == 3u);
+  CHECK(kEconomyFlagMigrated == 1u);
+  CHECK(kEconomyFlagMigrationEligible == 2u);
+  CHECK(kEconomyFlagForceClearNewBadges == 4u);
   CHECK(kPromoFlagPopupPending == 1u);
   CHECK(kPromoFlagLobbyPending == 2u);
   CHECK(kPromoFlagLobbyFallbackPick == 4u);
@@ -925,24 +1024,76 @@ void DecodeBounds() {
     CHECK(!DecodePromos(trailing));
   }
 
-  // PROMO_CLAIM: id 1..32 [a-z0-9_-], stage in {1, 2}, strict no trailing bytes / truncation.
+  // PROMO_CLAIM: id 1..32 [a-z0-9_-], stage in {1, 2}, lobby_id in 0..10, strict no trailing bytes / truncation.
   {
-    CHECK(RoundTrips(DecodePromoClaim, W().str("a").u8(kPromoStagePopup).b));
-    CHECK(RoundTrips(DecodePromoClaim, W().str(std::string(32, 'z')).u8(kPromoStageLobby).b));
-    CHECK(!DecodePromoClaim(W().str("").u8(1).b));
-    CHECK(!DecodePromoClaim(W().str(std::string(33, 'a')).u8(1).b));
-    CHECK(!DecodePromoClaim(W().str("Bad").u8(1).b));
-    CHECK(!DecodePromoClaim(W().str("bad id").u8(1).b));
-    CHECK(!DecodePromoClaim(W().str("ok").u8(0).b));
-    CHECK(!DecodePromoClaim(W().str("ok").u8(3).b));
-    CHECK(!DecodePromoClaim(W().str("ok").u8(255).b));
-    const Bytes good_claim = W().str("holiday-2026").u8(2).b;
+    CHECK(RoundTrips(DecodePromoClaim, W().str("a").u8(kPromoStagePopup).u8(0).b));
+    CHECK(RoundTrips(DecodePromoClaim, W().str(std::string(32, 'z')).u8(kPromoStageLobby).u8(kMaxLobbyId).b));
+    CHECK(!DecodePromoClaim(W().str("").u8(1).u8(0).b));
+    CHECK(!DecodePromoClaim(W().str(std::string(33, 'a')).u8(1).u8(0).b));
+    CHECK(!DecodePromoClaim(W().str("Bad").u8(1).u8(0).b));
+    CHECK(!DecodePromoClaim(W().str("bad id").u8(1).u8(0).b));
+    CHECK(!DecodePromoClaim(W().str("ok").u8(0).u8(0).b));
+    CHECK(!DecodePromoClaim(W().str("ok").u8(3).u8(0).b));
+    CHECK(!DecodePromoClaim(W().str("ok").u8(255).u8(0).b));
+    CHECK(!DecodePromoClaim(W().str("ok").u8(2).u8(11).b));
+    CHECK(!DecodePromoClaim(W().str("ok").u8(2).u8(255).b));
+    const Bytes good_claim = W().str("holiday-2026").u8(2).u8(7).b;
     for (size_t n = 0; n < good_claim.size(); ++n) {
       CHECK(!DecodePromoClaim(Span(good_claim.data(), n)));
     }
     Bytes trailing = good_claim;
     trailing.push_back(0);
     CHECK(!DecodePromoClaim(trailing));
+  }
+
+  // Proto 3 match attestation & economy decode bounds.
+  {
+    const auto match_start = [](size_t na, size_t nb) {
+      W w;
+      w.fill(8, 0x11).u32(42).u8(1).u8(2).u8(3).u8(static_cast<uint32_t>(na));
+      for (size_t i = 0; i < na; ++i) w.u64(0x100 + i);
+      w.u8(static_cast<uint32_t>(nb));
+      for (size_t i = 0; i < nb; ++i) w.u64(0x200 + i);
+      return w.b;
+    };
+    CHECK(RoundTrips(DecodeMatchStart, match_start(1, 1)));
+    CHECK(RoundTrips(DecodeMatchStart, match_start(2, 2)));
+    CHECK(!DecodeMatchStart(match_start(0, 1)));
+    CHECK(!DecodeMatchStart(match_start(3, 1)));
+    CHECK(!DecodeMatchStart(match_start(1, 0)));
+    CHECK(!DecodeMatchStart(match_start(1, 3)));
+    Bytes ms_trailing = match_start(1, 1);
+    ms_trailing.push_back(0);
+    CHECK(!DecodeMatchStart(ms_trailing));
+
+    CHECK(RoundTrips(DecodeMatchResult, W().fill(8, 2).u32(7).u8(200).b));
+    CHECK(RoundTrips(DecodeMatchSettled, W().fill(8, 3).u32(0).u8(1).u8(200).i64(9850).i64(-150).u64(12000).u64(0).b));
+    CHECK(RoundTrips(DecodeRoomBonusClaim, W().fill(8, 4).u8(1).u8(1).u8(3).b));
+    CHECK(RoundTrips(DecodeEconomyGet, {}));
+    CHECK(!DecodeEconomyGet(W().u8(0).b));
+
+    const auto econ_state = [](size_t owned, size_t equip) {
+      return W().u32(9).u8(7).u32(2).i64(9900).i64(12500).u64(50000).u64(3600).u64(1800)
+          .blob(owned, 0xAA).blob(equip, 0xBB).b;
+    };
+    CHECK(RoundTrips(DecodeEconomyState, econ_state(0, 0)));
+    CHECK(RoundTrips(DecodeEconomyState, econ_state(kMaxEconomyBlob, kMaxEconomyBlob)));
+    CHECK(!DecodeEconomyState(econ_state(kMaxEconomyBlob + 1, 0)));
+    CHECK(!DecodeEconomyState(econ_state(0, kMaxEconomyBlob + 1)));
+
+    const auto econ_mig = [](size_t owned, size_t equip) {
+      return W().u64(50000).u64(3600).u64(1800).blob(owned, 0x11).blob(equip, 0x22).b;
+    };
+    CHECK(RoundTrips(DecodeEconomyMigrate, econ_mig(kMaxEconomyBlob, kMaxEconomyBlob)));
+    CHECK(!DecodeEconomyMigrate(econ_mig(kMaxEconomyBlob + 1, 0)));
+    CHECK(!DecodeEconomyMigrate(econ_mig(0, kMaxEconomyBlob + 1)));
+
+    CHECK(RoundTrips(DecodeEconomyBuy, W().u64(500).u8(1).blob(kMaxEconomyBlob, 0x33).b));
+    CHECK(!DecodeEconomyBuy(W().u64(500).u8(1).blob(kMaxEconomyBlob + 1, 0x33).b));
+    CHECK(RoundTrips(DecodeEconomyMilestone, W().blob(kMaxEconomyBlob, 0x44).b));
+    CHECK(!DecodeEconomyMilestone(W().blob(kMaxEconomyBlob + 1, 0x44).b));
+    CHECK(RoundTrips(DecodeEconomyEquip, W().blob(kMaxEconomyBlob, 0x55).b));
+    CHECK(!DecodeEconomyEquip(W().blob(kMaxEconomyBlob + 1, 0x55).b));
   }
 
   // W2: header magic, version, kind; HELLO0 / HELLO1 padding zero and the exact size; RELAY payload 1210 / 1211
@@ -1271,8 +1422,14 @@ void EncodeBounds() {
     CHECK(EncodesAndBack(p, DecodePromos));
   }
   {  // PROMO_CLAIM encode bounds
-    PromoClaim c{"holiday-2026", kPromoStagePopup};
+    PromoClaim def{"holiday-2026", kPromoStagePopup};
+    CHECK(def.lobby_id == 0);
+    CHECK(EncodesAndBack(def, DecodePromoClaim));
+    PromoClaim c{"holiday-2026", kPromoStageLobby, kMaxLobbyId};
     CHECK(EncodesAndBack(c, DecodePromoClaim));
+    c.lobby_id = kMaxLobbyId + 1;
+    CHECK(Encode(c).empty());
+    c.lobby_id = 0;
     c.stage = kPromoStageLobby;
     CHECK(EncodesAndBack(c, DecodePromoClaim));
     c.stage = 0;
@@ -1286,6 +1443,75 @@ void EncodeBounds() {
     CHECK(Encode(c).empty());
     c.id = "Bad_Id";
     CHECK(Encode(c).empty());
+  }
+  {  // Proto 3 match attestation & economy encode bounds
+    MatchStart ms;
+    ms.sid = {1, 2, 3, 4, 5, 6, 7, 8};
+    ms.match_seq = 9;
+    ms.track = 1;
+    ms.mode = 1;
+    ms.rounds = 3;
+    ms.team_a = {101, 102};
+    ms.team_b = {201};
+    CHECK(EncodesAndBack(ms, DecodeMatchStart));
+    ms.team_a.clear();
+    CHECK(Encode(ms).empty());
+    ms.team_a = {101, 102, 103};
+    CHECK(Encode(ms).empty());
+    ms.team_a = {101};
+    ms.team_b.clear();
+    CHECK(Encode(ms).empty());
+    ms.team_b = {201, 202, 203};
+    CHECK(Encode(ms).empty());
+
+    MatchResult mr{{1, 2, 3, 4, 5, 6, 7, 8}, 5, kMatchOutcomeForfeitBySelf};
+    CHECK(EncodesAndBack(mr, DecodeMatchResult));
+    MatchSettled mset{{1, 2, 3, 4, 5, 6, 7, 8}, 5, 1, kMatchStatusForfeit, 9550, -450, 10000, 0};
+    CHECK(EncodesAndBack(mset, DecodeMatchSettled));
+    RoomBonusClaim rbc{{1, 2, 3, 4, 5, 6, 7, 8}, 1, 1, 3};
+    CHECK(EncodesAndBack(rbc, DecodeRoomBonusClaim));
+    CHECK(Encode(EconomyGet{}).empty() && DecodeEconomyGet({}).has_value());
+
+    EconomyState es;
+    es.req = 7;
+    es.flags = kEconomyFlagMigrated | kEconomyFlagForceClearNewBadges;
+    es.reset_epoch = 1;
+    es.gp_0e = 9800;
+    es.gp_0f = 12345;
+    es.zack_cash = 50000;
+    es.playtime_sec = 7200;
+    es.milestone_sec = 3600;
+    es.owned_z.assign(kMaxEconomyBlob, 0x1A);
+    es.equip_z.assign(kMaxEconomyBlob, 0x2B);
+    CHECK(EncodesAndBack(es, DecodeEconomyState));
+    es.owned_z.assign(kMaxEconomyBlob + 1, 0x1A);
+    CHECK(Encode(es).empty());
+    es.owned_z.clear();
+    es.equip_z.assign(kMaxEconomyBlob + 1, 0x2B);
+    CHECK(Encode(es).empty());
+
+    EconomyMigrate em{1000, 2000, 1000, Bytes(kMaxEconomyBlob, 1), Bytes(kMaxEconomyBlob, 2)};
+    CHECK(EncodesAndBack(em, DecodeEconomyMigrate));
+    em.owned_z.assign(kMaxEconomyBlob + 1, 1);
+    CHECK(Encode(em).empty());
+    em.owned_z.clear();
+    em.equip_z.assign(kMaxEconomyBlob + 1, 2);
+    CHECK(Encode(em).empty());
+
+    EconomyBuy eb{500, 0, Bytes(kMaxEconomyBlob, 3)};
+    CHECK(EncodesAndBack(eb, DecodeEconomyBuy));
+    eb.owned_z.assign(kMaxEconomyBlob + 1, 3);
+    CHECK(Encode(eb).empty());
+
+    EconomyMilestone ems{Bytes(kMaxEconomyBlob, 4)};
+    CHECK(EncodesAndBack(ems, DecodeEconomyMilestone));
+    ems.owned_z.assign(kMaxEconomyBlob + 1, 4);
+    CHECK(Encode(ems).empty());
+
+    EconomyEquip eeq{Bytes(kMaxEconomyBlob, 5)};
+    CHECK(EncodesAndBack(eeq, DecodeEconomyEquip));
+    eeq.equip_z.assign(kMaxEconomyBlob + 1, 5);
+    CHECK(Encode(eeq).empty());
   }
 }
 

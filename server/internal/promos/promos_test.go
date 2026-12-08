@@ -2,10 +2,12 @@ package promos
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"d4ro/internal/economy"
 	"d4ro/internal/wire"
 )
 
@@ -521,6 +523,126 @@ func TestValidateClaim(t *testing.T) {
 			if key != tc.wantKey || ok != tc.wantOk {
 				t.Fatalf("ValidateClaim(%s, %q, %d) = (%q, %v), want (%q, %v)",
 					tc.now.Format(time.RFC3339), tc.id, tc.stage, key, ok, tc.wantKey, tc.wantOk)
+			}
+		})
+	}
+}
+
+func TestActiveClaimKeys(t *testing.T) {
+	eng, err := New(100, nil, []Promo{
+		{
+			Id:       "both_active",
+			StartsAt: "2026-12-01T00:00:00Z",
+			EndsAt:   "2026-12-10T00:00:00Z",
+			ZackCash: 10000,
+			LobbyId:  8,
+		},
+		{
+			Id:        "popup_active",
+			StartsAt:  "2026-12-01T00:00:00Z",
+			EndsAt:    "2026-12-10T00:00:00Z",
+			PopupText: "Hi!",
+		},
+		{
+			Id:       "lobby_active",
+			StartsAt: "2026-12-01T00:00:00Z",
+			EndsAt:   "2026-12-10T00:00:00Z",
+			LobbyId:  3,
+		},
+		{
+			Id:       "expired",
+			StartsAt: "2026-11-01T00:00:00Z",
+			EndsAt:   "2026-12-01T00:00:00Z",
+			ZackCash: 5000,
+			LobbyId:  2,
+		},
+		{
+			Id:       "future",
+			StartsAt: "2026-12-20T00:00:00Z",
+			EndsAt:   "2026-12-30T00:00:00Z",
+			ZackCash: 5000,
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	got := eng.ActiveClaimKeys(mustTime(t, "2026-12-05T00:00:00Z"))
+	want := []string{"both_active:popup", "both_active:lobby", "popup_active:popup", "lobby_active:lobby"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ActiveClaimKeys = %v, want %v", got, want)
+	}
+
+	var nilEng *Engine
+	if gotNil := nilEng.ActiveClaimKeys(mustTime(t, "2026-12-05T00:00:00Z")); gotNil != nil {
+		t.Fatalf("nil.ActiveClaimKeys = %v, want nil", gotNil)
+	}
+}
+
+func TestResolveClaimGrant(t *testing.T) {
+	eng, err := New(100, nil, []Promo{
+		{
+			Id:                "holiday",
+			StartsAt:          "2026-12-01T00:00:00Z",
+			EndsAt:            "2026-12-10T00:00:00Z",
+			ZackCash:          10000,
+			LobbyId:           8,
+			LobbyFallbackPick: true,
+		},
+		{
+			Id:                "no_fallback",
+			StartsAt:          "2026-12-01T00:00:00Z",
+			EndsAt:            "2026-12-10T00:00:00Z",
+			LobbyId:           8,
+			LobbyFallbackPick: false,
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	active := mustTime(t, "2026-12-05T00:00:00Z")
+	expired := mustTime(t, "2026-12-10T00:00:00Z")
+	own8 := uint32(1) << 8
+
+	cases := []struct {
+		name      string
+		now       time.Time
+		id        string
+		stage     uint8
+		picked    uint8
+		claimed   []string
+		ownedMask uint32
+		wantKey   string
+		wantCash  uint32
+		wantLobby uint8
+		wantOk    bool
+	}{
+		{"popup cash grant", active, "holiday", wire.PromoStagePopup, 0, nil, 0, "holiday:popup", 10000, 0, true},
+		{"popup rejects pickedLobby", active, "holiday", wire.PromoStagePopup, 3, nil, 0, "", 0, 0, false},
+		{"popup idempotent re-claim", active, "holiday", wire.PromoStagePopup, 0, []string{"holiday:popup"}, 0, "holiday:popup", 0, 0, true},
+		{"direct lobby grant with 0 picked", active, "holiday", wire.PromoStageLobby, 0, nil, 0, "holiday:lobby", 0, 8, true},
+		{"direct lobby grant with matching picked", active, "holiday", wire.PromoStageLobby, 8, nil, 0, "holiday:lobby", 0, 8, true},
+		{"direct lobby rejects mismatch picked", active, "holiday", wire.PromoStageLobby, 3, nil, 0, "", 0, 0, false},
+		{"fallback pick valid unowned lobby", active, "holiday", wire.PromoStageLobby, 3, nil, own8, "holiday:lobby", 0, 3, true},
+		{"fallback pick rejects 0", active, "holiday", wire.PromoStageLobby, 0, nil, own8, "", 0, 0, false},
+		{"fallback pick rejects already owned 8", active, "holiday", wire.PromoStageLobby, 8, nil, own8, "", 0, 0, false},
+		{"fallback pick rejects out of range 11", active, "holiday", wire.PromoStageLobby, 11, nil, own8, "", 0, 0, false},
+		{"all lobbies owned silent claim", active, "holiday", wire.PromoStageLobby, 0, nil, economy.AllLobbiesMask, "holiday:lobby", 0, 0, true},
+		{"all lobbies owned rejects picked", active, "holiday", wire.PromoStageLobby, 3, nil, economy.AllLobbiesMask, "", 0, 0, false},
+		{"no fallback silent claim when owned", active, "no_fallback", wire.PromoStageLobby, 0, nil, own8, "no_fallback:lobby", 0, 0, true},
+		{"no fallback rejects picked when owned", active, "no_fallback", wire.PromoStageLobby, 3, nil, own8, "", 0, 0, false},
+		{"lobby idempotent re-claim", active, "holiday", wire.PromoStageLobby, 3, []string{"holiday:lobby"}, own8 | (1 << 3), "holiday:lobby", 0, 0, true},
+		{"stage-2 grace after expiry", expired, "holiday", wire.PromoStageLobby, 4, []string{"holiday:popup"}, own8, "holiday:lobby", 0, 4, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			key, cash, lobby, ok := eng.ResolveClaimGrant(tc.now, tc.id, tc.stage, tc.picked, tc.claimed, tc.ownedMask)
+			if key != tc.wantKey || cash != tc.wantCash || lobby != tc.wantLobby || ok != tc.wantOk {
+				t.Fatalf("ResolveClaimGrant(%q, %d, %d, %#x) = (%q, %d, %d, %v), want (%q, %d, %d, %v)",
+					tc.id, tc.stage, tc.picked, tc.ownedMask, key, cash, lobby, ok,
+					tc.wantKey, tc.wantCash, tc.wantLobby, tc.wantOk)
 			}
 		})
 	}

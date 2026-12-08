@@ -3,9 +3,9 @@
     "name": "hello",
     "side": "tcp",
     "type": 1,
-    "hex": "4434524f02000f6434726f2d6275696c642d30303031404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f808182838485868788898a8b8c8d8e8f",
+    "hex": "4434524f03000f6434726f2d6275696c642d30303031404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f808182838485868788898a8b8c8d8e8f",
     "fields": {
-      "proto": 2,
+      "proto": 3,
       "build_id": "d4ro-build-0001",
       "client_eph": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
       "client_nonce": "808182838485868788898a8b8c8d8e8f"
@@ -508,10 +508,137 @@
     "name": "promo_claim",
     "side": "tcp",
     "type": 62,
-    "hex": "0c686f6c696461792d3230323601",
+    "hex": "0c686f6c696461792d323032360207",
     "fields": {
       "id": "holiday-2026",
-      "stage": 1
+      "stage": 2,
+      "lobby_id": 7
+    }
+  },
+  {
+    "name": "match_start",
+    "side": "tcp",
+    "type": 70,
+    "hex": "c1c2c3c4c5c6c7c8040302010101030203020100000009000605040000000900010908070000000900",
+    "fields": {
+      "sid": "c1c2c3c4c5c6c7c8",
+      "match_seq": 16909060,
+      "track": 1,
+      "mode": 1,
+      "rounds": 3,
+      "team_a": [
+        2533274790461955,
+        2533274790659334
+      ],
+      "team_b": [
+        2533274790856713
+      ]
+    }
+  },
+  {
+    "name": "match_result",
+    "side": "tcp",
+    "type": 71,
+    "hex": "c2c3c4c5c6c7c8c90807060504",
+    "fields": {
+      "sid": "c2c3c4c5c6c7c8c9",
+      "match_seq": 84281096,
+      "outcome": 4
+    }
+  },
+  {
+    "name": "match_settled",
+    "side": "tcp",
+    "type": 72,
+    "hex": "c3c4c5c6c7c8c9ca0c0b0a0901007a260000000000006affffffffffffff38630000000000009001000000000000",
+    "fields": {
+      "sid": "c3c4c5c6c7c8c9ca",
+      "match_seq": 151653132,
+      "track": 1,
+      "status": 0,
+      "new_gp": 9850,
+      "gp_delta": -150,
+      "new_cash": 25400,
+      "cash_delta": 400
+    }
+  },
+  {
+    "name": "room_bonus_claim",
+    "side": "tcp",
+    "type": 73,
+    "hex": "c4c5c6c7c8c9cacb010103",
+    "fields": {
+      "sid": "c4c5c6c7c8c9cacb",
+      "track": 1,
+      "mode": 1,
+      "rounds": 3
+    }
+  },
+  {
+    "name": "economy_get",
+    "side": "tcp",
+    "type": 74,
+    "hex": "",
+    "fields": {}
+  },
+  {
+    "name": "economy_state",
+    "side": "tcp",
+    "type": 75,
+    "hex": "4433221105020000007a26000000000000d43000000000000031d4000000000000201c000000000000100e0000000000001000d1d2d3d4d5d6d7d8d9dadbdcdddedfe00c00e1e2e3e4e5e6e7e8e9eaebec",
+    "fields": {
+      "req": 287454020,
+      "flags": 5,
+      "reset_epoch": 2,
+      "gp_0e": 9850,
+      "gp_0f": 12500,
+      "zack_cash": 54321,
+      "playtime_sec": 7200,
+      "milestone_sec": 3600,
+      "owned_z": "d1d2d3d4d5d6d7d8d9dadbdcdddedfe0",
+      "equip_z": "e1e2e3e4e5e6e7e8e9eaebec"
+    }
+  },
+  {
+    "name": "economy_migrate",
+    "side": "tcp",
+    "type": 76,
+    "hex": "c8af0000000000002823000000000000100e0000000000000e00b1b2b3b4b5b6b7b8b9babbbcbdbe0a00c1c2c3c4c5c6c7c8c9ca",
+    "fields": {
+      "zack_cash": 45000,
+      "playtime_sec": 9000,
+      "milestone_sec": 3600,
+      "owned_z": "b1b2b3b4b5b6b7b8b9babbbcbdbe",
+      "equip_z": "c1c2c3c4c5c6c7c8c9ca"
+    }
+  },
+  {
+    "name": "economy_buy",
+    "side": "tcp",
+    "type": 77,
+    "hex": "8813000000000000011200a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2",
+    "fields": {
+      "cost": 5000,
+      "is_free_starter": 1,
+      "owned_z": "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2"
+    }
+  },
+  {
+    "name": "economy_milestone",
+    "side": "tcp",
+    "type": 78,
+    "hex": "14009192939495969798999a9b9c9d9e9fa0a1a2a3a4",
+    "fields": {
+      "owned_z": "9192939495969798999a9b9c9d9e9fa0a1a2a3a4"
+    }
+  },
+  {
+    "name": "economy_equip",
+    "side": "tcp",
+    "type": 79,
+    "hex": "16008182838485868788898a8b8c8d8e8f90919293949596",
+    "fields": {
+      "equip_z": "8182838485868788898a8b8c8d8e8f90919293949596"
     }
   },
   {
@@ -624,7 +751,7 @@
     "name": "handshake",
     "side": "tcp",
     "type": 41,
-    "hex": "150000002901000000585125b3b036fbedb55b931e39091ef1",
+    "hex": "1500000029010000008b3274dfe89a5c1083b40828aa50caf1",
     "fields": {
       "build_id": "d4ro-m1-vector-build",
       "server_key_seed": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
@@ -638,20 +765,20 @@
       "client_nonce": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecf",
       "server_nonce": "d0d1d2d3d4d5d6d7d8d9dadbdcdddedf",
       "x25519_shared": "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742",
-      "hello_body": "4434524f0200146434726f2d6d312d766563746f722d6275696c648520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6ac0c1c2c3c4c5c6c7c8c9cacbcccdcecf",
-      "hello_frame": "6000000001010000004434524f0200146434726f2d6d312d766563746f722d6275696c648520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6ac0c1c2c3c4c5c6c7c8c9cacbcccdcecf00000000000000000000000000000000",
-      "challenge_sig": "5249520f20167ccef1013854abfd1be61d2fda7d8749e2c69bba32f6002ce60d6ea41f40917babe2567010a6467a0a19ccdfac44f5a15425c900d3501eb19200",
-      "challenge_body": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4fd0d1d2d3d4d5d6d7d8d9dadbdcdddedf5249520f20167ccef1013854abfd1be61d2fda7d8749e2c69bba32f6002ce60d6ea41f40917babe2567010a6467a0a19ccdfac44f5a15425c900d3501eb19200",
-      "T": "20f021a5d9d5cb5cd370bb028a75be5b1c7c4d6c58cfea527241f89da7a824cd3a2e7948f0501e09338240acd5ed92417eeb4b46cca834abaefa7287a5e6de25",
-      "K": "fb445633f1455a546a2d354581f94e5f67b9a5197995e09a301add71aecc1de1",
+      "hello_body": "4434524f0300146434726f2d6d312d766563746f722d6275696c648520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6ac0c1c2c3c4c5c6c7c8c9cacbcccdcecf",
+      "hello_frame": "6000000001010000004434524f0300146434726f2d6d312d766563746f722d6275696c648520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6ac0c1c2c3c4c5c6c7c8c9cacbcccdcecf00000000000000000000000000000000",
+      "challenge_sig": "8fbfa75d5646c32b021291e4c46727e7eeb90abcf3eb7da21c692eaf4fc8e1ca933d1d2f047504a1a1953647cfd15f8bbc2c104cae2dcd6231248218efff3f00",
+      "challenge_body": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4fd0d1d2d3d4d5d6d7d8d9dadbdcdddedf8fbfa75d5646c32b021291e4c46727e7eeb90abcf3eb7da21c692eaf4fc8e1ca933d1d2f047504a1a1953647cfd15f8bbc2c104cae2dcd6231248218efff3f00",
+      "T": "66006f87b388cd0860ba01d5034fcea3a78b5e4fdef95aff36e1431df1e793b7cf28a0fe23e48ddd239fe555736b6f04912cf28c91288fb0382535c63b795250",
+      "K": "319c0e16e0b8e7900d717694fbe8ad95ec2c406c04ea5b4ed917b75057e44fad",
       "name": "Player1",
       "has_fp": 0,
-      "signin_sig": "5143b83e44cb6964d24c8839d68b3438cb177e201f09d232a3f5561e11186ab841ad4e19a80663ec0479f20007abc02d332608bb069b2c97d8cea6399035c904",
-      "signin_body": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c07506c61796572310000000000000000000000000000000000000000000000000000000000000000005143b83e44cb6964d24c8839d68b3438cb177e201f09d232a3f5561e11186ab841ad4e19a80663ec0479f20007abc02d332608bb069b2c97d8cea6399035c904",
+      "signin_sig": "79fa61bbdedc37b0be49ea1f1581609e75e6e66495bd7446da1493aecf71dcb1712a000640cc154f2df6d462bbd468fd5fa817d88766e95dc1e20cbecb3f8f00",
+      "signin_body": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c07506c617965723100000000000000000000000000000000000000000000000000000000000000000079fa61bbdedc37b0be49ea1f1581609e75e6e66495bd7446da1493aecf71dcb1712a000640cc154f2df6d462bbd468fd5fa817d88766e95dc1e20cbecb3f8f00",
       "ping_dir": 67,
       "ping_seq": 1,
-      "ping_frame": "150000002901000000585125b3b036fbedb55b931e39091ef1",
-      "ping_mac": "585125b3b036fbedb55b931e39091ef1"
+      "ping_frame": "1500000029010000008b3274dfe89a5c1083b40828aa50caf1",
+      "ping_mac": "8b3274dfe89a5c1083b40828aa50caf1"
     }
   }
 ]

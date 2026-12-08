@@ -31,6 +31,7 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,8 +39,10 @@ import (
 	"time"
 
 	"d4ro/internal/limits"
+	"d4ro/internal/matches"
 	"d4ro/internal/promos"
 	"d4ro/internal/rooms"
+	"d4ro/internal/stats"
 	"d4ro/internal/store"
 	"d4ro/internal/udpside"
 	"d4ro/internal/wire"
@@ -94,7 +97,7 @@ type Logger interface {
 
 type nopLog struct{}
 
-func (nopLog) Count(string, int)    {}
+func (nopLog) Count(string, int)   {}
 func (nopLog) Error(string, error) {}
 
 // TcpLimits are the request side's limits; a zero field takes its default.
@@ -162,11 +165,13 @@ type ServeConfig struct {
 	// Handshake is the sign-in's config. Now and AfterFunc must both be set
 	// (production passes time.Now and a time.AfterFunc wrapper; ledger R16).
 	// A nil Sessions gets a new registry.
-	Handshake Config
-	Store     *store.Store
-	Rooms     rooms.Config // Notify must be nil: the server sets it
-	Promos    *promos.Engine
-	Tcp       TcpLimits
+	Handshake              Config
+	Store                  *store.Store
+	Rooms                  rooms.Config // Notify must be nil: the server sets it
+	Promos                 *promos.Engine
+	Matches                *matches.Table // nil = auto-created
+	MilestoneThresholdsSec []uint64
+	Tcp                    TcpLimits
 	// Signups is the new-player throttle; a zero field takes its default
 	// (5 per address, 6 an hour; 1000 server-wide, 1000 an hour).
 	Signups limits.SignupLimits
@@ -202,17 +207,19 @@ func CheckDebugDelay(delay time.Duration, dataDir string) error {
 
 // Server is the request side.
 type Server struct {
-	cfg     ServeConfig
-	lim     TcpLimits
-	now     func() time.Time
-	after   func(d time.Duration, f func()) (stop func() bool)
-	log     Logger
-	st      *store.Store
-	rooms   *rooms.Table
-	promos  *promos.Engine
-	signups *limits.Signups     // the new-player throttle (in memory: a restart refills it)
-	sl      limits.SignupLimits // the throttle's limits, defaults applied (set once in NewServer)
-	ep      atomic.Pointer[func(uint32) (netip.AddrPort, bool)]
+	cfg                 ServeConfig
+	lim                 TcpLimits
+	now                 func() time.Time
+	after               func(d time.Duration, f func()) (stop func() bool)
+	log                 Logger
+	st                  *store.Store
+	rooms               *rooms.Table
+	promos              *promos.Engine
+	matches             *matches.Table
+	milestoneThresholds []uint64
+	signups             *limits.Signups     // the new-player throttle (in memory: a restart refills it)
+	sl                  limits.SignupLimits // the throttle's limits, defaults applied (set once in NewServer)
+	ep                  atomic.Pointer[func(uint32) (netip.AddrPort, bool)]
 
 	tmu     sync.RWMutex
 	tickets map[uint32][16]byte // number -> the current session's udp_ticket
@@ -233,12 +240,12 @@ type Server struct {
 	writing    atomic.Int64 // frame writes in progress (tests settle on it before moving the clock)
 
 	// Test hooks (nil in production).
-	hookDispatch       func(typ uint8)      // called before each request is dispatched
-	hookEnded          func(number uint32)  // called when a signed-in session's end is handled
-	hookBeforeRegister func(number uint32)  // called before a new session's register
-	hookBeforeEnded    func(number uint32)  // called before a session's end is handled
-	hookTimer          func(where string)   // called at the start of each timer callback
-	hookRelease        func()               // called at the start of release (a connection's end)
+	hookDispatch       func(typ uint8)     // called before each request is dispatched
+	hookEnded          func(number uint32) // called when a signed-in session's end is handled
+	hookBeforeRegister func(number uint32) // called before a new session's register
+	hookBeforeEnded    func(number uint32) // called before a session's end is handled
+	hookTimer          func(where string)  // called at the start of each timer callback
+	hookRelease        func()              // called at the start of release (a connection's end)
 }
 
 // player is a number's current connection and cached opaque costume catalog;
@@ -288,21 +295,27 @@ func NewServer(cfg ServeConfig) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	mt := cfg.Matches
+	if mt == nil {
+		mt = matches.New(cfg.Handshake.Now)
+	}
 	s := &Server{
-		cfg:     cfg,
-		lim:     lim,
-		now:     cfg.Handshake.Now,
-		after:   cfg.Handshake.AfterFunc,
-		log:     cfg.Log,
-		st:      cfg.Store,
-		promos:  cfg.Promos,
-		sl:      sl,
-		tickets: map[uint32][16]byte{},
-		perAddr: map[string]int{},
-		conns:   map[*conn]struct{}{},
-		players: map[uint32]*player{},
-		rtt:     map[uint32]uint16{},
-		sent:    map[[8]byte]*sidState{},
+		cfg:                 cfg,
+		lim:                 lim,
+		now:                 cfg.Handshake.Now,
+		after:               cfg.Handshake.AfterFunc,
+		log:                 cfg.Log,
+		st:                  cfg.Store,
+		promos:              cfg.Promos,
+		matches:             mt,
+		milestoneThresholds: slices.Clone(cfg.MilestoneThresholdsSec),
+		sl:                  sl,
+		tickets:             map[uint32][16]byte{},
+		perAddr:             map[string]int{},
+		conns:               map[*conn]struct{}{},
+		players:             map[uint32]*player{},
+		rtt:                 map[uint32]uint16{},
+		sent:                map[[8]byte]*sidState{},
 	}
 	s.perAddrHs, s.refusing = map[string]int{}, map[net.Conn]struct{}{}
 	if s.log == nil {
@@ -352,6 +365,9 @@ func (s *Server) rearmExpire() {
 // test can pin that it happens once per ended session.
 func (s *Server) dropPlayer(n uint32) {
 	s.log.Count("player_drops", 1)
+	if sid, ok := s.rooms.RoomOf(n); ok {
+		s.matches.OnMemberLeft(sid, store.XuidBase+uint64(n))
+	}
 	s.rooms.DropPlayer(n)
 	s.pruneCatalogIfDisconnected(n)
 }
@@ -420,6 +436,28 @@ func (s *Server) Rooms() *rooms.Table { return s.rooms }
 
 // Promos returns the promo engine in use, or nil if none was configured.
 func (s *Server) Promos() *promos.Engine { return s.promos }
+
+// Matches returns the match settlement table in use.
+func (s *Server) Matches() *matches.Table { return s.matches }
+
+// MilestoneThresholds returns a copy of the configured playtime milestone thresholds.
+func (s *Server) MilestoneThresholds() []uint64 { return slices.Clone(s.milestoneThresholds) }
+
+// KickPlayer closes the active TCP session for player number, if connected.
+func (s *Server) KickPlayer(number uint32) bool {
+	s.mu.Lock()
+	p := s.players[number]
+	var cur *conn
+	if p != nil {
+		cur = p.cur
+	}
+	s.mu.Unlock()
+	if cur == nil {
+		return false
+	}
+	cur.kill()
+	return true
+}
 
 // Limits returns the TCP limits in use, defaults applied.
 func (s *Server) Limits() TcpLimits { return s.lim }
@@ -732,6 +770,9 @@ func (s *Server) readLoop(c *conn) {
 // leaves its room now (ledger R25), before this session's first request.
 func (s *Server) register(c *conn) bool {
 	n := c.sess.Player.Number
+	c.playtimeMu.Lock()
+	c.lastPlaytimeFlush = s.now()
+	c.playtimeMu.Unlock()
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -767,6 +808,9 @@ func (s *Server) ended(c *conn) {
 	if s.hookBeforeEnded != nil {
 		s.hookBeforeEnded(n)
 	}
+	if err := s.flushPlaytime(c); err != nil && !errors.Is(err, store.ErrClosed) {
+		s.log.Error("playtime flush", err)
+	}
 	reg := s.cfg.Handshake.Sessions.Get(c.sess.Pubkey)
 	replaced := reg != nil && reg != c.sess
 	s.cfg.Handshake.Sessions.Drop(c.sess)
@@ -786,6 +830,11 @@ func (s *Server) ended(c *conn) {
 	}
 	closed := s.closed
 	s.mu.Unlock()
+	if cur {
+		if sid, ok := s.rooms.RoomOf(n); ok {
+			s.matches.OnMemberLeft(sid, c.sess.Player.Xuid)
+		}
+	}
 	if cur && replaced {
 		s.dropPlayer(n)
 	} else if cur && !closed {
@@ -835,6 +884,9 @@ type conn struct {
 
 	idleMu   sync.Mutex
 	idleStop func() bool
+
+	playtimeMu        sync.Mutex
+	lastPlaytimeFlush time.Time
 }
 
 // kill closes the connection once; the reader and writer end on it.
@@ -1037,6 +1089,22 @@ func parseRequest(f wire.Frame) error {
 		_, err = wire.UnmarshalPromoList(f.Body)
 	case wire.TypePromoClaim:
 		_, err = wire.UnmarshalPromoClaim(f.Body)
+	case wire.TypeMatchStart:
+		_, err = wire.UnmarshalMatchStart(f.Body)
+	case wire.TypeMatchResult:
+		_, err = wire.UnmarshalMatchResult(f.Body)
+	case wire.TypeRoomBonusClaim:
+		_, err = wire.UnmarshalRoomBonusClaim(f.Body)
+	case wire.TypeEconomyGet:
+		_, err = wire.UnmarshalEconomyGet(f.Body)
+	case wire.TypeEconomyMigrate:
+		_, err = wire.UnmarshalEconomyMigrate(f.Body)
+	case wire.TypeEconomyBuy:
+		_, err = wire.UnmarshalEconomyBuy(f.Body)
+	case wire.TypeEconomyMilestone:
+		_, err = wire.UnmarshalEconomyMilestone(f.Body)
+	case wire.TypeEconomyEquip:
+		_, err = wire.UnmarshalEconomyEquip(f.Body)
 	default:
 		err = errNotRequest
 	}
@@ -1117,7 +1185,10 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		if !s.okBody(err) {
 			return false
 		}
-		st := s.rooms.Leave(n, m.Sid)
+		st, left := s.rooms.LeaveMember(n, m.Sid)
+		if left {
+			s.matches.OnMemberLeft(m.Sid, c.sess.Player.Xuid)
+		}
 		if st == rooms.StatusDone && !s.rooms.InAnyRoom(n) {
 			s.clearSentCatalogs(c)
 		}
@@ -1130,9 +1201,16 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		}
 		st, gone, removed := s.rooms.Delete(n, m.Sid)
 		if st == rooms.StatusDone {
+			s.matches.OnMemberLeft(m.Sid, c.sess.Player.Xuid)
 			s.clearSentCatalogs(c)
 		}
 		if removed != 0 { // recorded even when nobody else is told (a solo room; R55)
+			memberXuids := make([]uint64, 0, 1+len(gone))
+			memberXuids = append(memberXuids, c.sess.Player.Xuid)
+			for _, g := range gone {
+				memberXuids = append(memberXuids, store.XuidBase+uint64(g.Number))
+			}
+			s.matches.OnRoomRemoved(m.Sid, memberXuids)
 			s.onRemoved(m.Sid, removed)
 		}
 		s.onGone(gone)
@@ -1264,16 +1342,176 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 			s.log.Error("promo claim read", err)
 			return false
 		}
-		key, ok := s.promos.ValidateClaim(s.now(), m.Id, m.Stage, claimed)
+		ownedMask, err := s.st.OwnedLobbiesMask(n)
+		if err != nil {
+			s.log.Count("promo_read_errors", 1)
+			s.log.Error("promo claim owned mask", err)
+			return false
+		}
+		key, grantCash, grantLobby, ok := s.promos.ResolveClaimGrant(s.now(), m.Id, m.Stage, m.LobbyId, claimed, ownedMask)
 		if !ok {
 			return s.ack(c, f.Seq, StatusInvalid)
 		}
-		if err := s.st.ClaimPromo(n, key); err != nil {
+		if err := s.flushPlaytime(c); err != nil {
+			s.log.Count("promo_write_errors", 1)
+			s.log.Error("promo claim playtime", err)
+			return false
+		}
+		econState, _, err := s.st.ClaimPromoWithEconomy(n, key, grantCash, grantLobby)
+		if errors.Is(err, store.ErrEconomyNotReady) {
+			return s.ack(c, f.Seq, StatusInvalid)
+		}
+		if err != nil {
 			s.log.Count("promo_write_errors", 1)
 			s.log.Error("promo claim write", err)
 			return false
 		}
+		if !s.ack(c, f.Seq, StatusOk) {
+			return false
+		}
+		econState.Req = 0
+		return s.reply(c, wire.TypeEconomyState, econState)
+
+	case wire.TypeMatchStart:
+		m, err := wire.UnmarshalMatchStart(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		xuids, _ := s.rooms.MemberXuids(m.Sid)
+		roomMembers := make(map[uint64]bool, len(xuids))
+		for _, x := range xuids {
+			roomMembers[x] = true
+		}
+		if _, err := s.matches.Start(m.Sid, m.MatchSeq, c.sess.Player.Xuid, m.Track, m.Mode, m.Rounds, m.TeamA, m.TeamB, roomMembers, s.st.MatchSnapshot); err != nil {
+			s.log.Count("match_start_refused", 1)
+			return s.ack(c, f.Seq, StatusInvalid)
+		}
 		return s.ack(c, f.Seq, StatusOk)
+
+	case wire.TypeMatchResult:
+		m, err := wire.UnmarshalMatchResult(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		set, _, err := s.matches.Report(m.Sid, m.MatchSeq, c.sess.Player.Xuid, m.Outcome)
+		if err != nil {
+			s.log.Count("match_result_refused", 1)
+			return s.ack(c, f.Seq, StatusInvalid)
+		}
+		if !s.ack(c, f.Seq, StatusOk) {
+			return false
+		}
+		if set != nil {
+			s.applyAndPushSettlement(*set)
+		}
+		return true
+
+	case wire.TypeRoomBonusClaim:
+		m, err := wire.UnmarshalRoomBonusClaim(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		set, err := s.matches.ClaimRoomBonus(m.Sid, c.sess.Player.Xuid, m.Track, m.Mode, m.Rounds, s.st.MatchSnapshot)
+		if err != nil {
+			s.log.Count("room_bonus_refused", 1)
+			return s.ack(c, f.Seq, StatusInvalid)
+		}
+		if !s.ack(c, f.Seq, StatusOk) {
+			return false
+		}
+		s.applyAndPushSettlement(*set)
+		return true
+
+	case wire.TypeEconomyGet:
+		if err := s.flushPlaytime(c); err != nil {
+			s.log.Count("economy_errors", 1)
+			s.log.Error("economy get playtime", err)
+			return false
+		}
+		st, err := s.st.GetEconomy(n)
+		if err != nil {
+			s.log.Count("economy_errors", 1)
+			s.log.Error("economy get", err)
+			return false
+		}
+		st.Req = f.Seq
+		return s.reply(c, wire.TypeEconomyState, st)
+
+	case wire.TypeEconomyMigrate:
+		m, err := wire.UnmarshalEconomyMigrate(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		st, status, err := s.st.MigrateEconomy(n, m)
+		if err != nil {
+			s.log.Count("economy_errors", 1)
+			s.log.Error("economy migrate", err)
+			return false
+		}
+		if status == stats.StatusDone {
+			st.Req = f.Seq
+			return s.reply(c, wire.TypeEconomyState, st)
+		}
+		return s.ack(c, f.Seq, status)
+
+	case wire.TypeEconomyBuy:
+		m, err := wire.UnmarshalEconomyBuy(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		if err := s.flushPlaytime(c); err != nil {
+			s.log.Count("economy_errors", 1)
+			s.log.Error("economy buy playtime", err)
+			return false
+		}
+		st, status, err := s.st.ApplyBuy(n, m)
+		if err != nil {
+			s.log.Count("economy_errors", 1)
+			s.log.Error("economy buy", err)
+			return false
+		}
+		if status == stats.StatusDone {
+			st.Req = f.Seq
+			return s.reply(c, wire.TypeEconomyState, st)
+		}
+		s.log.Count("economy_buy_refused", 1)
+		return s.ack(c, f.Seq, status)
+
+	case wire.TypeEconomyMilestone:
+		m, err := wire.UnmarshalEconomyMilestone(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		if err := s.flushPlaytime(c); err != nil {
+			s.log.Count("economy_errors", 1)
+			s.log.Error("economy milestone playtime", err)
+			return false
+		}
+		st, status, err := s.st.ApplyMilestone(n, m, s.milestoneThresholds)
+		if err != nil {
+			s.log.Count("economy_errors", 1)
+			s.log.Error("economy milestone", err)
+			return false
+		}
+		if status == stats.StatusDone {
+			st.Req = f.Seq
+			return s.reply(c, wire.TypeEconomyState, st)
+		}
+		s.log.Count("economy_milestone_refused", 1)
+		return s.ack(c, f.Seq, status)
+
+	case wire.TypeEconomyEquip:
+		m, err := wire.UnmarshalEconomyEquip(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		status, err := s.st.UpdateEquip(n, m.EquipZ)
+		if err != nil {
+			s.log.Count("economy_errors", 1)
+			s.log.Error("economy equip", err)
+			return false
+		}
+		return s.ack(c, f.Seq, status)
 	}
 	s.log.Count("tcp_bad_frames", 1) // a type a client never sends
 	return false
@@ -1288,7 +1526,9 @@ func (s *Server) okBody(err error) bool {
 }
 
 // roomEntrySize is a ROOM_LIST entry's size on the wire.
-func roomEntrySize(l rooms.Listing) int { return 8 + 4 + 1 + 1 + 2 + 1 + 2 + len(l.Record) + 2 + len(l.Qos) }
+func roomEntrySize(l rooms.Listing) int {
+	return 8 + 4 + 1 + 1 + 2 + 1 + 2 + len(l.Record) + 2 + len(l.Qos)
+}
 
 // roomList builds ROOM_LIST: host_rtt_ms is the host's latest RTT_REPORT (0
 // when none; ledger R21), and the list is cut at the last room that fits one
@@ -1340,6 +1580,7 @@ func (s *Server) acceptSnapshot(snap rooms.Snapshot) []waiter {
 		s.sent[snap.Sid] = ss
 	}
 	ss.ver, ss.removed, ss.snap = snap.Version, false, &snap
+	s.matches.RecordRoomPeak(snap.Sid, len(snap.Members))
 	return s.queueMembersLocked(&snap)
 }
 
@@ -1553,6 +1794,8 @@ func (s *Server) onGone(gs []rooms.Gone) {
 		return
 	}
 	var maybePrune []uint32
+	expiredBySid := make(map[[8]byte][]uint64)
+	var expiredSids [][8]byte
 	func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -1566,6 +1809,12 @@ func (s *Server) onGone(gs []rooms.Gone) {
 				s.log.Count("gone_stale_dropped", 1)
 				continue
 			}
+			if g.Reason == rooms.ReasonExpired {
+				if _, seen := expiredBySid[g.Sid]; !seen {
+					expiredSids = append(expiredSids, g.Sid)
+				}
+				expiredBySid[g.Sid] = append(expiredBySid[g.Sid], store.XuidBase+uint64(g.Number))
+			}
 			if p == nil || p.cur == nil {
 				continue
 			}
@@ -1578,17 +1827,89 @@ func (s *Server) onGone(gs []rooms.Gone) {
 			p.cur.enqueue(outItem{typ: wire.TypeRoomGone, body: b})
 		}
 	}()
+	for _, sid := range expiredSids {
+		s.matches.OnRoomRemoved(sid, expiredBySid[sid])
+	}
 	for _, num := range maybePrune {
 		s.pruneCatalogIfDisconnected(num)
 	}
 }
 
-// expireTick removes rooms without a heartbeat, sends their ROOM_GONE, forgets
-// removals older than gonePrune, and re-arms.
+func (s *Server) flushPlaytime(c *conn) error {
+	if c == nil || c.sess == nil {
+		return nil
+	}
+	now := s.now()
+	c.playtimeMu.Lock()
+	if c.lastPlaytimeFlush.IsZero() {
+		c.lastPlaytimeFlush = now
+		c.playtimeMu.Unlock()
+		return nil
+	}
+	delta := int64(now.Sub(c.lastPlaytimeFlush) / time.Second)
+	if delta <= 0 {
+		c.playtimeMu.Unlock()
+		return nil
+	}
+	c.lastPlaytimeFlush = c.lastPlaytimeFlush.Add(time.Duration(delta) * time.Second)
+	c.playtimeMu.Unlock()
+	return s.st.AddPlaytime(c.sess.Player.Number, uint64(delta))
+}
+
+func (s *Server) applyAndPushSettlement(set matches.Settlement) {
+	switch set.Status {
+	case wire.MatchStatusSettled:
+		s.log.Count("matches_settled", 1)
+	case wire.MatchStatusConflict:
+		s.log.Count("match_disagreements", 1)
+	case wire.MatchStatusTimeout:
+		s.log.Count("match_timeouts", 1)
+	case wire.MatchStatusForfeit:
+		s.log.Count("match_forfeits", 1)
+	}
+	pct := wire.MinZackCashPct
+	if s.promos != nil {
+		pct = s.promos.EffectiveCashPct(s.now())
+	}
+	pushes, err := s.st.ApplyMatchSettlement(set, pct)
+	if err != nil {
+		s.log.Count("match_settle_errors", 1)
+		s.log.Error("match settle", err)
+		return
+	}
+	type queuedPush struct {
+		c    *conn
+		body []byte
+	}
+	var toSend []queuedPush
+	s.mu.Lock()
+	for _, push := range pushes {
+		p := s.players[push.Number]
+		if p == nil || p.cur == nil {
+			continue
+		}
+		b, err := marshal(push.Msg)
+		if err != nil {
+			s.log.Error("match settled", err)
+			continue
+		}
+		toSend = append(toSend, queuedPush{c: p.cur, body: b})
+	}
+	for _, item := range toSend {
+		item.c.enqueue(outItem{typ: wire.TypeMatchSettled, body: item.body})
+	}
+	s.mu.Unlock()
+}
+
+// expireTick removes rooms without a heartbeat, sends their ROOM_GONE, settles
+// elapsed match timers, forgets removals older than gonePrune, and re-arms.
 // A solo room's expiry returns its host as a Gone, so it is recorded too. A
 // panic in a tick is the guard's: its cleanup arms the next tick instead.
 func (s *Server) expireTick() {
 	s.onGone(s.rooms.Expire())
+	for _, set := range s.matches.Tick(s.now()) {
+		s.applyAndPushSettlement(set)
+	}
 	s.prune()
 	s.rearmExpire()
 }

@@ -351,20 +351,27 @@ func (t *Table) Join(m Member, sid [8]byte) (token [16]byte, status uint8, versi
 // the joiner's own ROOM_DELETE or its drop takes it out. A non-member or an
 // unknown sid: 3.
 func (t *Table) Leave(number uint32, sid [8]byte) uint8 {
+	st, _ := t.LeaveMember(number, sid)
+	return st
+}
+
+// LeaveMember is Leave that also reports whether number was removed from sid
+// (false when number is the host, whose ROOM_LEAVE is a no-op).
+func (t *Table) LeaveMember(number uint32, sid [8]byte) (status uint8, left bool) {
 	t.mu.Lock()
 	r := t.bySid[sid]
 	if r == nil || !r.has(number) {
 		t.mu.Unlock()
-		return StatusNoRoom
+		return StatusNoRoom, false
 	}
 	if r.members[0].Number == number {
 		t.mu.Unlock()
-		return StatusDone
+		return StatusDone, false
 	}
 	snap := t.removeMember(r, number)
 	t.mu.Unlock()
 	t.notify(snap)
-	return StatusDone
+	return StatusDone, true
 }
 
 // Delete: by the host the room is removed and every other member is returned
@@ -426,6 +433,22 @@ func (t *Table) MemberRoom(number uint32) (sid [8]byte, token [16]byte, members 
 		members[i] = m.Number
 	}
 	return r.sid, r.token, members, true
+}
+
+// MemberXuids returns a fresh slice of member XUIDs for the live room sid,
+// or (nil, false) when sid is not live.
+func (t *Table) MemberXuids(sid [8]byte) ([]uint64, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	r := t.bySid[sid]
+	if r == nil {
+		return nil, false
+	}
+	xuids := make([]uint64, len(r.members))
+	for i, m := range r.members {
+		xuids[i] = m.Xuid
+	}
+	return xuids, true
 }
 
 // Start marks the room's match as started. Statuses: 0 (host), 6 (a joiner), 3.

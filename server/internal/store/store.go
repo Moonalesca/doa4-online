@@ -13,19 +13,25 @@ package store
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"d4ro/internal/economy"
+	"d4ro/internal/matches"
 	"d4ro/internal/names"
 	"d4ro/internal/stats"
 	"d4ro/internal/wire"
@@ -47,16 +53,45 @@ const (
 	DefaultMaxPlayers = 100000
 	// maxNameLen is WIRE.md's str15.
 	maxNameLen = 15
+
+	viewWins uint32 = 0x0C
+	viewGP0e uint32 = 0x0E
+	viewGP0f uint32 = 0x0F
+
+	propWins uint16 = 0x2009
+	propGP   uint16 = 0x2018
+
+	// DefaultGP is a player's starting Grade Points before any rated match.
+	DefaultGP int64 = 10_000
 )
 
 var (
-	ErrClosed   = errors.New("store: closed")
-	ErrCorrupt  = errors.New("store: players.json cannot be used")
-	ErrFull     = errors.New("store: player limit reached")
-	ErrName     = errors.New("store: name empty or longer than 15 bytes")
-	ErrNotFound = errors.New("store: player not found")
-	ErrPromoKey = errors.New("store: promo key empty")
+	ErrClosed          = errors.New("store: closed")
+	ErrCorrupt         = errors.New("store: players.json cannot be used")
+	ErrEconomyNotReady = errors.New("store: player economy not migrated")
+	ErrFull            = errors.New("store: player limit reached")
+	ErrName            = errors.New("store: name empty or longer than 15 bytes")
+	ErrNotFound        = errors.New("store: player not found")
+	ErrPromoKey        = errors.New("store: promo key empty")
 )
+
+var (
+	defaultOwnedB64 string
+	defaultEquipB64 string
+)
+
+func init() {
+	oz, err := economy.Compress(economy.DefaultOwned())
+	if err != nil {
+		panic(err)
+	}
+	ez, err := economy.Compress(economy.DefaultEquip())
+	if err != nil {
+		panic(err)
+	}
+	defaultOwnedB64 = base64.StdEncoding.EncodeToString(oz)
+	defaultEquipB64 = base64.StdEncoding.EncodeToString(ez)
+}
 
 // Player is what a sign-in returns.
 type Player struct {
@@ -84,17 +119,70 @@ func (w *WriteId) UnmarshalText(b []byte) error {
 	return nil
 }
 
+// EconomyRecord stores a player's server-authoritative cash, win streaks,
+// playtime milestones, and zlib+base64 shop/customization state in players.json.
+type EconomyRecord struct {
+	Migrated            bool   `json:"migrated"`
+	ResetEpoch          uint32 `json:"reset_epoch"`
+	ForceClearNewBadges bool   `json:"force_clear_new_badges,omitempty"`
+	ZackCash            uint64 `json:"zack_cash"`
+	PlaytimeSec         uint64 `json:"playtime_sec"`
+	MilestoneSec        uint64 `json:"milestone_sec"`
+	WinStreak0e         uint32 `json:"win_streak_0e"`
+	WinStreak0f         uint32 `json:"win_streak_0f"`
+	OwnedZ              string `json:"owned_z"`
+	EquipZ              string `json:"equip_z"`
+}
+
+// SettledPush is a per-player MATCH_SETTLED notification produced by ApplyMatchSettlement.
+type SettledPush struct {
+	Number uint32
+	Xuid   uint64
+	Msg    wire.MatchSettled
+}
+
+// AdminResetOpts configures an administrative player reset.
+type AdminResetOpts struct {
+	Number               uint32
+	SetGP                *int64
+	SetCash              *uint64
+	WipeShop             bool
+	ActivePromoClaimKeys []string
+}
+
+// InspectResult summarizes a player's stored grade, economy, and promo state.
+type InspectResult struct {
+	Number              uint32   `json:"number"`
+	Xuid                uint64   `json:"xuid"`
+	Name                string   `json:"name"`
+	Created             string   `json:"created,omitempty"`
+	Gp0e                int64    `json:"gp_0e"`
+	Gp0f                int64    `json:"gp_0f"`
+	HasEconomy          bool     `json:"has_economy"`
+	Migrated            bool     `json:"migrated"`
+	ResetEpoch          uint32   `json:"reset_epoch"`
+	ForceClearNewBadges bool     `json:"force_clear_new_badges"`
+	ZackCash            uint64   `json:"zack_cash"`
+	PlaytimeSec         uint64   `json:"playtime_sec"`
+	MilestoneSec        uint64   `json:"milestone_sec"`
+	WinStreak0e         uint32   `json:"win_streak_0e"`
+	WinStreak0f         uint32   `json:"win_streak_0f"`
+	OwnedLobbiesMask    uint32   `json:"owned_lobbies_mask"`
+	ClaimedPromos       []string `json:"claimed_promos,omitempty"`
+}
+
 // record is one entry of the "players" table. It never holds a key. Stats
 // and Applied (Task 5) are left out of the file while empty, so a record
 // written by Task 3's code and one without stats look the same.
 type record struct {
-	Number        uint32      `json:"number"`
-	Xuid          uint64      `json:"xuid"`
-	Name          string      `json:"name"`
-	Created       string      `json:"created,omitempty"`
-	Stats         stats.Views `json:"stats,omitempty"`          // view id -> prop id -> value
-	Applied       []WriteId   `json:"applied,omitempty"`        // the last 512 applied write_ids, oldest first
-	ClaimedPromos []string    `json:"claimed_promos,omitempty"` // claimed promo keys
+	Number        uint32         `json:"number"`
+	Xuid          uint64         `json:"xuid"`
+	Name          string         `json:"name"`
+	Created       string         `json:"created,omitempty"`
+	Stats         stats.Views    `json:"stats,omitempty"`          // view id -> prop id -> value
+	Applied       []WriteId      `json:"applied,omitempty"`        // the last 512 applied write_ids, oldest first
+	ClaimedPromos []string       `json:"claimed_promos,omitempty"` // claimed promo keys
+	Economy       *EconomyRecord `json:"economy,omitempty"`        // server-authoritative economy state
 }
 
 // fileData is players.json.
@@ -208,6 +296,11 @@ func validate(d *fileData) error {
 				return fmt.Errorf("%w: players[%s]: claimed_promos holds %q twice", ErrCorrupt, k, pk)
 			}
 			seenPromos[pk] = true
+		}
+		if r.Economy != nil {
+			if err := validateEconomy(k, r.Economy); err != nil {
+				return err
+			}
 		}
 	}
 	if d.LastNumber > MaxNumber {
@@ -353,7 +446,13 @@ func (s *Store) SignIn(pub [32]byte, name string) (Player, error) {
 		return Player{}, ErrFull
 	}
 	ns := strconv.FormatUint(uint64(n), 10)
-	r := &record{Number: n, Xuid: XuidBase + uint64(n), Name: name, Created: s.now().UTC().Format(time.RFC3339)}
+	r := &record{
+		Number:  n,
+		Xuid:    XuidBase + uint64(n),
+		Name:    name,
+		Created: s.now().UTC().Format(time.RFC3339),
+		Economy: newDefaultEconomy(economy.DefaultNewCash),
+	}
 	oldLast := s.data.LastNumber
 	s.data.LastNumber = n
 	s.data.Keys[hk] = n
@@ -423,6 +522,177 @@ func (s *Store) recordOf(xuid uint64) *record {
 	return s.data.Players[strconv.FormatUint(xuid-XuidBase, 10)]
 }
 
+func (s *Store) player(number uint32) *record {
+	return s.data.Players[strconv.FormatUint(uint64(number), 10)]
+}
+
+func newDefaultEconomy(cash uint64) *EconomyRecord {
+	return &EconomyRecord{
+		Migrated: true,
+		ZackCash: cash,
+		OwnedZ:   defaultOwnedB64,
+		EquipZ:   defaultEquipB64,
+	}
+}
+
+func cloneEcon(e *EconomyRecord) *EconomyRecord {
+	if e == nil {
+		return nil
+	}
+	cp := *e
+	return &cp
+}
+
+func decodeEconomyBlob(b64 string, wantLen int) (z []byte, raw []byte, err error) {
+	z, err = base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(z) > wire.MaxEconomyBlob {
+		return nil, nil, fmt.Errorf("compressed blob %d bytes exceeds %d", len(z), wire.MaxEconomyBlob)
+	}
+	raw, err = economy.DecompressExact(z, wantLen)
+	if err != nil {
+		return nil, nil, err
+	}
+	return z, raw, nil
+}
+
+func validateEconomy(k string, e *EconomyRecord) error {
+	if e.ZackCash > economy.MaxZackCash {
+		return fmt.Errorf("%w: players[%s]: economy: zack_cash %d exceeds %d", ErrCorrupt, k, e.ZackCash, economy.MaxZackCash)
+	}
+	if _, _, err := decodeEconomyBlob(e.OwnedZ, economy.OwnedSize); err != nil {
+		return fmt.Errorf("%w: players[%s]: economy: owned_z: %v", ErrCorrupt, k, err)
+	}
+	if _, _, err := decodeEconomyBlob(e.EquipZ, economy.EquipSize); err != nil {
+		return fmt.Errorf("%w: players[%s]: economy: equip_z: %v", ErrCorrupt, k, err)
+	}
+	return nil
+}
+
+func readIntProp(st stats.Views, viewID uint32, propID uint16, def int64) int64 {
+	p, ok := st[viewID][propID]
+	if !ok {
+		return def
+	}
+	switch p.Type {
+	case stats.Int32:
+		return int64(int32(binary.LittleEndian.Uint32(p.Raw[:4])))
+	case stats.Int64:
+		return int64(binary.LittleEndian.Uint64(p.Raw[:]))
+	default:
+		return def
+	}
+}
+
+func gpViewID(track uint8) (uint32, bool) {
+	switch track {
+	case 0:
+		return viewGP0e, true
+	case 1:
+		return viewGP0f, true
+	default:
+		return 0, false
+	}
+}
+
+func gpProp(gp int64) wire.Prop {
+	p := wire.Prop{PropId: propGP, Op: stats.OpSet, Type: stats.Int64}
+	binary.LittleEndian.PutUint64(p.Raw[:], uint64(gp))
+	return p
+}
+
+func scaleOnlineCash(gpDelta int64, zackCashPct uint16) uint64 {
+	if gpDelta <= 0 {
+		return 0
+	}
+	pct := zackCashPct
+	if pct < wire.MinZackCashPct {
+		pct = wire.MinZackCashPct
+	} else if pct > wire.MaxZackCashPct {
+		pct = wire.MaxZackCashPct
+	}
+	d := uint64(gpDelta)
+	if d > economy.MaxZackCash {
+		return economy.MaxZackCash
+	}
+	scaled := (d * uint64(pct)) / 100
+	if scaled > economy.MaxZackCash {
+		return economy.MaxZackCash
+	}
+	return scaled
+}
+
+func addZackCashClamped(current, add uint64) uint64 {
+	if current >= economy.MaxZackCash {
+		return economy.MaxZackCash
+	}
+	room := economy.MaxZackCash - current
+	if add >= room {
+		return economy.MaxZackCash
+	}
+	return current + add
+}
+
+func stripProtectedGPProps(views []wire.View) []wire.View {
+	var out []wire.View
+	for _, v := range views {
+		if v.ViewId != viewGP0e && v.ViewId != viewGP0f {
+			out = append(out, v)
+			continue
+		}
+		var kept []wire.Prop
+		for _, p := range v.Props {
+			if p.PropId != propGP {
+				kept = append(kept, p)
+			}
+		}
+		if len(kept) > 0 {
+			out = append(out, wire.View{ViewId: v.ViewId, Props: kept})
+		}
+	}
+	return out
+}
+
+func (s *Store) economyStateLocked(r *record) (wire.EconomyState, error) {
+	gp0e := readIntProp(r.Stats, viewGP0e, propGP, DefaultGP)
+	gp0f := readIntProp(r.Stats, viewGP0f, propGP, DefaultGP)
+	if r.Economy == nil {
+		return wire.EconomyState{
+			Flags: wire.EconomyFlagMigrationEligible,
+			Gp0e:  gp0e,
+			Gp0f:  gp0f,
+		}, nil
+	}
+	ownedZ, err := base64.StdEncoding.DecodeString(r.Economy.OwnedZ)
+	if err != nil {
+		return wire.EconomyState{}, fmt.Errorf("store: decode owned_z: %w", err)
+	}
+	equipZ, err := base64.StdEncoding.DecodeString(r.Economy.EquipZ)
+	if err != nil {
+		return wire.EconomyState{}, fmt.Errorf("store: decode equip_z: %w", err)
+	}
+	var flags uint8
+	if r.Economy.Migrated {
+		flags |= wire.EconomyFlagMigrated
+	}
+	if r.Economy.ForceClearNewBadges {
+		flags |= wire.EconomyFlagForceClearNewBadges
+	}
+	return wire.EconomyState{
+		Flags:        flags,
+		ResetEpoch:   r.Economy.ResetEpoch,
+		Gp0e:         gp0e,
+		Gp0f:         gp0f,
+		ZackCash:     r.Economy.ZackCash,
+		PlaytimeSec:  r.Economy.PlaytimeSec,
+		MilestoneSec: r.Economy.MilestoneSec,
+		OwnedZ:       ownedZ,
+		EquipZ:       equipZ,
+	}, nil
+}
+
 // ApplyWrite applies a STATS_WRITE from the signed-in player numbered writer.
 // A decided outcome returns its ACK status (WIRE.md W1) and a nil error:
 // 0 applied and saved; 1 the write_id is one of the writer's last 512
@@ -452,7 +722,7 @@ func (s *Store) ApplyWrite(writer uint32, w wire.StatsWrite) (uint8, error) {
 			return stats.StatusAlready, nil
 		}
 	}
-	ns, err := stats.Apply(r.Stats, w.Views)
+	ns, err := stats.Apply(r.Stats, stripProtectedGPProps(w.Views))
 	if err != nil {
 		return stats.StatusRefused, nil
 	}
@@ -629,6 +899,583 @@ func (s *Store) ClaimPromo(number uint32, key string) error {
 		return err
 	}
 	return nil
+}
+
+// MatchSnapshot returns a participant's authoritative GP and win streak on track
+// (0 = view 0x0E, 1 = view 0x0F), defaulting to DefaultGP (10000) and 0 streak.
+func (s *Store) MatchSnapshot(xuid uint64, track uint8) matches.PlayerSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := matches.PlayerSnapshot{Xuid: xuid, Gp: DefaultGP}
+	if s.closed {
+		return out
+	}
+	vid, ok := gpViewID(track)
+	if !ok {
+		return out
+	}
+	r := s.recordOf(xuid)
+	if r == nil {
+		return out
+	}
+	out.Gp = readIntProp(r.Stats, vid, propGP, DefaultGP)
+	if r.Economy != nil {
+		if track == 0 {
+			out.Streak = r.Economy.WinStreak0e
+		} else {
+			out.Streak = r.Economy.WinStreak0f
+		}
+	}
+	return out
+}
+
+// GetEconomy returns a player's current economy state and GP tracks.
+// Pre-rollout accounts with no Economy record receive EconomyFlagMigrationEligible.
+func (s *Store) GetEconomy(number uint32) (wire.EconomyState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return wire.EconomyState{}, ErrClosed
+	}
+	r := s.player(number)
+	if r == nil {
+		return wire.EconomyState{}, ErrNotFound
+	}
+	return s.economyStateLocked(r)
+}
+
+// MigrateEconomy performs one-time Option A migration for a pre-rollout player,
+// capping Zack Cash using view 0x0C prop 0x2009 wins and playtime to 180,000s.
+func (s *Store) MigrateEconomy(number uint32, m wire.EconomyMigrate) (wire.EconomyState, uint8, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return wire.EconomyState{}, stats.StatusNone, ErrClosed
+	}
+	r := s.player(number)
+	if r == nil {
+		return wire.EconomyState{}, stats.StatusNone, ErrNotFound
+	}
+	if r.Economy != nil {
+		st, err := s.economyStateLocked(r)
+		if err != nil {
+			return wire.EconomyState{}, stats.StatusNone, err
+		}
+		return st, stats.StatusAlready, nil
+	}
+	if len(m.OwnedZ) > wire.MaxEconomyBlob || len(m.EquipZ) > wire.MaxEconomyBlob {
+		return wire.EconomyState{}, stats.StatusRefused, nil
+	}
+	if _, err := economy.DecompressExact(m.OwnedZ, economy.OwnedSize); err != nil {
+		return wire.EconomyState{}, stats.StatusRefused, nil
+	}
+	if _, err := economy.DecompressExact(m.EquipZ, economy.EquipSize); err != nil {
+		return wire.EconomyState{}, stats.StatusRefused, nil
+	}
+
+	wins := readIntProp(r.Stats, viewWins, propWins, 0)
+	cash := min(m.ZackCash, economy.MigrationCashCap(wins))
+	playtime := min(m.PlaytimeSec, economy.MaxMigrationPlaytimeSec)
+	milestone := min(m.MilestoneSec, playtime)
+
+	oldEcon := r.Economy
+	r.Economy = &EconomyRecord{
+		Migrated:     true,
+		ZackCash:     cash,
+		PlaytimeSec:  playtime,
+		MilestoneSec: milestone,
+		OwnedZ:       base64.StdEncoding.EncodeToString(m.OwnedZ),
+		EquipZ:       base64.StdEncoding.EncodeToString(m.EquipZ),
+	}
+	if err := s.save(); err != nil {
+		r.Economy = oldEcon
+		return wire.EconomyState{}, stats.StatusNone, err
+	}
+	st, err := s.economyStateLocked(r)
+	if err != nil {
+		return wire.EconomyState{}, stats.StatusNone, err
+	}
+	return st, stats.StatusDone, nil
+}
+
+// ApplyMatchSettlement atomically applies a match or room-bonus settlement across
+// all participants in one players.json save, returning per-player MATCH_SETTLED pushes.
+func (s *Store) ApplyMatchSettlement(settlement matches.Settlement, zackCashPct uint16) ([]SettledPush, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrClosed
+	}
+	vid, ok := gpViewID(settlement.Track)
+	if !ok {
+		return nil, fmt.Errorf("store: invalid settlement track %d", settlement.Track)
+	}
+
+	type snap struct {
+		stats stats.Views
+		econ  *EconomyRecord
+	}
+	saved := make(map[*record]snap, len(settlement.Changes))
+	pushes := make([]SettledPush, 0, len(settlement.Changes))
+	dirty := false
+
+	rollback := func() {
+		for rec, prev := range saved {
+			rec.Stats = prev.stats
+			rec.Economy = prev.econ
+		}
+	}
+
+	for _, ch := range settlement.Changes {
+		r := s.recordOf(ch.Xuid)
+		if r == nil {
+			rollback()
+			return nil, fmt.Errorf("%w: xuid %#x", ErrNotFound, ch.Xuid)
+		}
+		if _, seen := saved[r]; !seen {
+			saved[r] = snap{stats: r.Stats, econ: cloneEcon(r.Economy)}
+		}
+
+		newGP := ch.NewGP
+		if newGP < 0 {
+			newGP = 0
+		}
+		curGP := readIntProp(r.Stats, vid, propGP, DefaultGP)
+		if newGP != curGP {
+			ns, err := stats.Apply(r.Stats, []wire.View{{ViewId: vid, Props: []wire.Prop{gpProp(newGP)}}})
+			if err != nil {
+				rollback()
+				return nil, err
+			}
+			r.Stats = ns
+			dirty = true
+		}
+
+		var newCash, cashDelta uint64
+		if r.Economy != nil {
+			if settlement.Track == 0 {
+				if r.Economy.WinStreak0e != ch.NewStreak {
+					r.Economy.WinStreak0e = ch.NewStreak
+					dirty = true
+				}
+			} else {
+				if r.Economy.WinStreak0f != ch.NewStreak {
+					r.Economy.WinStreak0f = ch.NewStreak
+					dirty = true
+				}
+			}
+			oldCash := r.Economy.ZackCash
+			if ch.GpDelta > 0 {
+				add := scaleOnlineCash(ch.GpDelta, zackCashPct)
+				newCash = addZackCashClamped(oldCash, add)
+				cashDelta = newCash - oldCash
+				if cashDelta > 0 {
+					r.Economy.ZackCash = newCash
+					dirty = true
+				}
+			} else {
+				newCash = oldCash
+			}
+		}
+
+		seq := ch.MatchSeq
+		if seq == 0 {
+			seq = settlement.MatchSeq
+		}
+		pushes = append(pushes, SettledPush{
+			Number: r.Number,
+			Xuid:   r.Xuid,
+			Msg: wire.MatchSettled{
+				Sid:       settlement.Sid,
+				MatchSeq:  seq,
+				Track:     settlement.Track,
+				Status:    settlement.Status,
+				NewGp:     newGP,
+				GpDelta:   ch.GpDelta,
+				NewCash:   newCash,
+				CashDelta: cashDelta,
+			},
+		})
+	}
+
+	if dirty {
+		if err := s.save(); err != nil {
+			rollback()
+			return nil, err
+		}
+	}
+	return pushes, nil
+}
+
+func (s *Store) applyOwnedChange(number uint32, newOwnedZ []byte, validate func(econ *EconomyRecord, oldOwned, newOwned []byte) error) (wire.EconomyState, uint8, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return wire.EconomyState{}, stats.StatusNone, ErrClosed
+	}
+	r := s.player(number)
+	if r == nil {
+		return wire.EconomyState{}, stats.StatusNone, ErrNotFound
+	}
+	curState, err := s.economyStateLocked(r)
+	if err != nil {
+		return wire.EconomyState{}, stats.StatusNone, err
+	}
+	if r.Economy == nil || len(newOwnedZ) > wire.MaxEconomyBlob {
+		return curState, stats.StatusRefused, nil
+	}
+	_, oldOwned, err := decodeEconomyBlob(r.Economy.OwnedZ, economy.OwnedSize)
+	if err != nil {
+		return wire.EconomyState{}, stats.StatusNone, err
+	}
+	newOwned, err := economy.DecompressExact(newOwnedZ, economy.OwnedSize)
+	if err != nil {
+		return curState, stats.StatusRefused, nil
+	}
+	oldEcon := *r.Economy
+	if err := validate(r.Economy, oldOwned, newOwned); err != nil {
+		*r.Economy = oldEcon
+		return curState, stats.StatusRefused, nil
+	}
+	r.Economy.OwnedZ = base64.StdEncoding.EncodeToString(newOwnedZ)
+	r.Economy.ForceClearNewBadges = false
+	if err := s.save(); err != nil {
+		*r.Economy = oldEcon
+		return wire.EconomyState{}, stats.StatusNone, err
+	}
+	st, err := s.economyStateLocked(r)
+	if err != nil {
+		return wire.EconomyState{}, stats.StatusNone, err
+	}
+	return st, stats.StatusDone, nil
+}
+
+// ApplyBuy validates and persists a Zack Shop purchase (or free starter lobby pick).
+func (s *Store) ApplyBuy(number uint32, m wire.EconomyBuy) (wire.EconomyState, uint8, error) {
+	return s.applyOwnedChange(number, m.OwnedZ, func(econ *EconomyRecord, oldOwned, newOwned []byte) error {
+		if m.IsFreeStarter > 1 {
+			return fmt.Errorf("store: invalid is_free_starter %d", m.IsFreeStarter)
+		}
+		newBal, err := economy.ValidateBuy(oldOwned, newOwned, econ.ZackCash, m.Cost, m.IsFreeStarter == 1)
+		if err != nil {
+			return err
+		}
+		econ.ZackCash = newBal
+		return nil
+	})
+}
+
+// ApplyMilestone validates and persists an online playtime milestone unlock.
+func (s *Store) ApplyMilestone(number uint32, m wire.EconomyMilestone, thresholds []uint64) (wire.EconomyState, uint8, error) {
+	return s.applyOwnedChange(number, m.OwnedZ, func(econ *EconomyRecord, oldOwned, newOwned []byte) error {
+		nextMs, err := economy.ValidateMilestone(oldOwned, newOwned, econ.PlaytimeSec, econ.MilestoneSec, thresholds)
+		if err != nil {
+			return err
+		}
+		econ.MilestoneSec = nextMs
+		return nil
+	})
+}
+
+// UpdateEquip validates and persists updated avatar/lobby customization bytes.
+func (s *Store) UpdateEquip(number uint32, equipZ []byte) (uint8, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return stats.StatusNone, ErrClosed
+	}
+	r := s.player(number)
+	if r == nil {
+		return stats.StatusNone, ErrNotFound
+	}
+	if r.Economy == nil || len(equipZ) > wire.MaxEconomyBlob {
+		return stats.StatusRefused, nil
+	}
+	if _, err := economy.DecompressExact(equipZ, economy.EquipSize); err != nil {
+		return stats.StatusRefused, nil
+	}
+	nextB64 := base64.StdEncoding.EncodeToString(equipZ)
+	if r.Economy.EquipZ == nextB64 && !r.Economy.ForceClearNewBadges {
+		return stats.StatusDone, nil
+	}
+	oldEcon := *r.Economy
+	r.Economy.EquipZ = nextB64
+	r.Economy.ForceClearNewBadges = false
+	if err := s.save(); err != nil {
+		*r.Economy = oldEcon
+		return stats.StatusNone, err
+	}
+	return stats.StatusDone, nil
+}
+
+// AddPlaytime adds server-tracked online seconds to a player's economy record.
+func (s *Store) AddPlaytime(number uint32, deltaSec uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+	r := s.player(number)
+	if r == nil {
+		return ErrNotFound
+	}
+	if deltaSec == 0 || r.Economy == nil {
+		return nil
+	}
+	old := r.Economy.PlaytimeSec
+	if deltaSec > math.MaxUint64-old {
+		r.Economy.PlaytimeSec = math.MaxUint64
+	} else {
+		r.Economy.PlaytimeSec = old + deltaSec
+	}
+	if r.Economy.PlaytimeSec == old {
+		return nil
+	}
+	if err := s.save(); err != nil {
+		r.Economy.PlaytimeSec = old
+		return err
+	}
+	return nil
+}
+
+// OwnedLobbiesMask returns the player's owned lobby bitmask (bits 1..10), or 0 if not migrated.
+func (s *Store) OwnedLobbiesMask(number uint32) (uint32, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0, ErrClosed
+	}
+	r := s.player(number)
+	if r == nil {
+		return 0, ErrNotFound
+	}
+	if r.Economy == nil {
+		return 0, nil
+	}
+	_, raw, err := decodeEconomyBlob(r.Economy.OwnedZ, economy.OwnedSize)
+	if err != nil {
+		return 0, err
+	}
+	return economy.LobbyMask(raw)
+}
+
+// ClaimPromoWithEconomy idempotently records claimKey and credits grantCash / sets
+// grantLobbyId bit atomically in one save, returning (state, newlyClaimed, err).
+func (s *Store) ClaimPromoWithEconomy(number uint32, claimKey string, grantCash uint32, grantLobbyId uint8) (wire.EconomyState, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return wire.EconomyState{}, false, ErrClosed
+	}
+	if claimKey == "" {
+		return wire.EconomyState{}, false, ErrPromoKey
+	}
+	if grantLobbyId > economy.MaxLobbyId {
+		return wire.EconomyState{}, false, fmt.Errorf("store: lobbyId %d out of range [0, %d]", grantLobbyId, economy.MaxLobbyId)
+	}
+	r := s.player(number)
+	if r == nil {
+		return wire.EconomyState{}, false, ErrNotFound
+	}
+	if slices.Contains(r.ClaimedPromos, claimKey) {
+		st, err := s.economyStateLocked(r)
+		return st, false, err
+	}
+	if r.Economy == nil && (grantCash > 0 || grantLobbyId > 0) {
+		return wire.EconomyState{}, false, ErrEconomyNotReady
+	}
+
+	var nextOwnedB64 string
+	if r.Economy != nil && grantLobbyId > 0 {
+		_, rawOwned, err := decodeEconomyBlob(r.Economy.OwnedZ, economy.OwnedSize)
+		if err != nil {
+			return wire.EconomyState{}, false, err
+		}
+		nextOwned, err := economy.GrantLobbyBit(rawOwned, grantLobbyId)
+		if err != nil {
+			return wire.EconomyState{}, false, err
+		}
+		nextZ, err := economy.Compress(nextOwned)
+		if err != nil {
+			return wire.EconomyState{}, false, err
+		}
+		nextOwnedB64 = base64.StdEncoding.EncodeToString(nextZ)
+	}
+
+	oldPromos := r.ClaimedPromos
+	oldEcon := cloneEcon(r.Economy)
+
+	nextPromos := make([]string, len(oldPromos)+1)
+	copy(nextPromos, oldPromos)
+	nextPromos[len(oldPromos)] = claimKey
+	r.ClaimedPromos = nextPromos
+
+	if r.Economy != nil {
+		if grantCash > 0 {
+			r.Economy.ZackCash = addZackCashClamped(r.Economy.ZackCash, uint64(grantCash))
+		}
+		if nextOwnedB64 != "" {
+			r.Economy.OwnedZ = nextOwnedB64
+		}
+	}
+
+	if err := s.save(); err != nil {
+		r.ClaimedPromos = oldPromos
+		r.Economy = oldEcon
+		return wire.EconomyState{}, false, err
+	}
+	st, err := s.economyStateLocked(r)
+	if err != nil {
+		return wire.EconomyState{}, false, err
+	}
+	return st, true, nil
+}
+
+func (s *Store) inspectLocked(r *record) (InspectResult, error) {
+	res := InspectResult{
+		Number:  r.Number,
+		Xuid:    r.Xuid,
+		Name:    r.Name,
+		Created: r.Created,
+		Gp0e:    readIntProp(r.Stats, viewGP0e, propGP, DefaultGP),
+		Gp0f:    readIntProp(r.Stats, viewGP0f, propGP, DefaultGP),
+	}
+	if len(r.ClaimedPromos) > 0 {
+		res.ClaimedPromos = slices.Clone(r.ClaimedPromos)
+	}
+	if r.Economy != nil {
+		res.HasEconomy = true
+		res.Migrated = r.Economy.Migrated
+		res.ResetEpoch = r.Economy.ResetEpoch
+		res.ForceClearNewBadges = r.Economy.ForceClearNewBadges
+		res.ZackCash = r.Economy.ZackCash
+		res.PlaytimeSec = r.Economy.PlaytimeSec
+		res.MilestoneSec = r.Economy.MilestoneSec
+		res.WinStreak0e = r.Economy.WinStreak0e
+		res.WinStreak0f = r.Economy.WinStreak0f
+		_, rawOwned, err := decodeEconomyBlob(r.Economy.OwnedZ, economy.OwnedSize)
+		if err != nil {
+			return InspectResult{}, err
+		}
+		mask, err := economy.LobbyMask(rawOwned)
+		if err != nil {
+			return InspectResult{}, err
+		}
+		res.OwnedLobbiesMask = mask
+	}
+	return res, nil
+}
+
+// InspectPlayer returns a snapshot of a player's GP, economy, and claimed promos.
+func (s *Store) InspectPlayer(number uint32) (InspectResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return InspectResult{}, ErrClosed
+	}
+	r := s.player(number)
+	if r == nil {
+		return InspectResult{}, ErrNotFound
+	}
+	return s.inspectLocked(r)
+}
+
+// AdminResetPlayer resets a player's GP, cash, and/or online shop inventory atomically.
+func (s *Store) AdminResetPlayer(opts AdminResetOpts) (InspectResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return InspectResult{}, ErrClosed
+	}
+	r := s.player(opts.Number)
+	if r == nil {
+		return InspectResult{}, ErrNotFound
+	}
+	if opts.SetGP != nil && *opts.SetGP < 0 {
+		return InspectResult{}, fmt.Errorf("store: negative gp %d", *opts.SetGP)
+	}
+	if opts.SetCash != nil && *opts.SetCash > economy.MaxZackCash {
+		return InspectResult{}, fmt.Errorf("store: zack_cash %d exceeds %d", *opts.SetCash, economy.MaxZackCash)
+	}
+
+	oldStats := r.Stats
+	oldEcon := cloneEcon(r.Economy)
+	oldPromos := slices.Clone(r.ClaimedPromos)
+
+	rollback := func() {
+		r.Stats = oldStats
+		r.Economy = oldEcon
+		r.ClaimedPromos = oldPromos
+	}
+
+	if opts.SetGP != nil {
+		views := []wire.View{{ViewId: viewGP0f, Props: []wire.Prop{gpProp(*opts.SetGP)}}}
+		if _, has0e := r.Stats[viewGP0e][propGP]; has0e {
+			views = append(views, wire.View{ViewId: viewGP0e, Props: []wire.Prop{gpProp(*opts.SetGP)}})
+		}
+		ns, err := stats.Apply(r.Stats, views)
+		if err != nil {
+			rollback()
+			return InspectResult{}, err
+		}
+		r.Stats = ns
+		if r.Economy != nil {
+			r.Economy.WinStreak0e = 0
+			r.Economy.WinStreak0f = 0
+		}
+	}
+
+	if opts.WipeShop {
+		cash := uint64(0)
+		if opts.SetCash != nil {
+			cash = *opts.SetCash
+		} else if r.Economy != nil {
+			cash = r.Economy.ZackCash
+		}
+		var nextEpoch uint32 = 1
+		var streak0e, streak0f uint32
+		if r.Economy != nil {
+			nextEpoch = r.Economy.ResetEpoch + 1
+			streak0e = r.Economy.WinStreak0e
+			streak0f = r.Economy.WinStreak0f
+		}
+		r.Economy = &EconomyRecord{
+			Migrated:            true,
+			ResetEpoch:          nextEpoch,
+			ForceClearNewBadges: true,
+			ZackCash:            cash,
+			WinStreak0e:         streak0e,
+			WinStreak0f:         streak0f,
+			OwnedZ:              defaultOwnedB64,
+			EquipZ:              defaultEquipB64,
+		}
+		if len(opts.ActivePromoClaimKeys) > 0 {
+			seen := make(map[string]bool, len(r.ClaimedPromos)+len(opts.ActivePromoClaimKeys))
+			for _, pk := range r.ClaimedPromos {
+				seen[pk] = true
+			}
+			for _, pk := range opts.ActivePromoClaimKeys {
+				if pk != "" && !seen[pk] {
+					seen[pk] = true
+					r.ClaimedPromos = append(r.ClaimedPromos, pk)
+				}
+			}
+		}
+	} else if opts.SetCash != nil {
+		if r.Economy == nil {
+			r.Economy = newDefaultEconomy(*opts.SetCash)
+		} else {
+			r.Economy.ZackCash = *opts.SetCash
+		}
+	}
+
+	if opts.SetGP != nil || opts.SetCash != nil || opts.WipeShop {
+		if err := s.save(); err != nil {
+			rollback()
+			return InspectResult{}, err
+		}
+	}
+	return s.inspectLocked(r)
 }
 
 // syncDir makes the rename durable where the system allows it (a directory
