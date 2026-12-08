@@ -945,3 +945,73 @@ func TestClaimedPromosAndClaimPromoErrors(t *testing.T) {
 		t.Errorf("ClaimPromo after Close = %v, want ErrClosed", err)
 	}
 }
+
+func TestBoardExclusionsAndBlockedNames(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	defer s.Close()
+
+	p1 := signIn(t, s, kA, "Tears")
+	p2 := signIn(t, s, kB, "MoistHoleFaggot")
+	p3 := signIn(t, s, kC, "KASUMI")
+	p4 := signIn(t, s, kD, "HAYATE")
+
+	writeRating := func(p Player, wid byte, rating int64) {
+		t.Helper()
+		w := wire.StatsWrite{
+			WriteId: [16]byte{wid},
+			Xuid:    p.Xuid,
+			Views:   []wire.View{{ViewId: 16, Props: []wire.Prop{i64Prop(3, 0, rating)}}},
+		}
+		if st, err := s.ApplyWrite(p.Number, w); st != 0 || err != nil {
+			t.Fatalf("ApplyWrite(%s): (%d, %v)", p.Name, st, err)
+		}
+	}
+	writeRating(p1, 1, 9999)
+	writeRating(p2, 2, 5000)
+	writeRating(p3, 3, 2000)
+	writeRating(p4, 4, 1000)
+
+	// Blocked names are automatically omitted from Board even with no explicit exclusions.
+	page, err := s.Board(16, 3, 0, 1, 0, 10)
+	if err != nil {
+		t.Fatalf("Board: %v", err)
+	}
+	if page.Total != 3 || len(page.Rows) != 3 {
+		t.Fatalf("auto-filter blocked name: total=%d rows=%d, want 3", page.Total, len(page.Rows))
+	}
+	if page.Rows[0].Name != "Tears" || page.Rows[1].Name != "KASUMI" || page.Rows[2].Name != "HAYATE" {
+		t.Fatalf("auto-filter order = %+v", page.Rows)
+	}
+
+	// Excluding by name (case-insensitive) removes Tears and keeps ranks contiguous.
+	s.SetBoardExclusions(nil, []string{"tears"})
+	page, err = s.Board(16, 3, 0, 1, 0, 10)
+	if err != nil {
+		t.Fatalf("Board after name exclusion: %v", err)
+	}
+	if page.Total != 2 || len(page.Rows) != 2 ||
+		page.Rows[0].Rank != 1 || page.Rows[0].Name != "KASUMI" ||
+		page.Rows[1].Rank != 2 || page.Rows[1].Name != "HAYATE" {
+		t.Fatalf("after name exclusion: total=%d rows=%+v", page.Total, page.Rows)
+	}
+	// Mode 1 (around own xuid) for an excluded player returns empty rows with total=2.
+	ownPage, err := s.Board(16, 3, 1, 0, p1.Xuid, 10)
+	if err != nil {
+		t.Fatalf("Board mode 1 excluded: %v", err)
+	}
+	if ownPage.Total != 2 || len(ownPage.Rows) != 0 {
+		t.Errorf("mode 1 for excluded player = total %d rows %d, want total 2 rows 0", ownPage.Total, len(ownPage.Rows))
+	}
+
+	// Excluding by player number survives a gamertag rename.
+	s.SetBoardExclusions([]uint32{p1.Number}, nil)
+	signIn(t, s, kA, "RenamedTears")
+	page, err = s.Board(16, 3, 0, 1, 0, 10)
+	if err != nil {
+		t.Fatalf("Board after number exclusion + rename: %v", err)
+	}
+	if page.Total != 2 || len(page.Rows) != 2 || page.Rows[0].Name != "KASUMI" || page.Rows[1].Name != "HAYATE" {
+		t.Fatalf("after number exclusion + rename: total=%d rows=%+v", page.Total, page.Rows)
+	}
+}

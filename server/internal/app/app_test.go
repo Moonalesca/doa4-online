@@ -21,6 +21,7 @@ import (
 	"d4ro/internal/reqside"
 	"d4ro/internal/store"
 	"d4ro/internal/udpside"
+	"d4ro/internal/wire"
 )
 
 // snake is the snake_case of a Go field name (TcpReqRate -> tcp_req_rate).
@@ -131,6 +132,8 @@ func TestSettingsReachComponents(t *testing.T) {
 		Promos: []promos.Promo{
 			{Id: "p1", StartsAt: "2026-12-01T00:00:00Z", EndsAt: "2026-12-02T00:00:00Z", ZackCash: 1000, PopupText: "hi"},
 		},
+		BoardExcludedPlayers: []uint32{42},
+		BoardExcludedNames:   []string{"Tears"},
 	}
 	if got := UdpLimits(st); got != (udpside.Limits{HelloRate: 11, HelloBurst: 12, RelayRate: 241, RelayBurst: 481,
 		ForgetAfter: 46 * time.Second, MaxHelloSources: 65537, RelayBytesPerPlayerDay: 4000000001}) {
@@ -170,6 +173,23 @@ func TestSettingsReachComponents(t *testing.T) {
 	if pe := r.Server().Promos(); pe == nil || pe.EffectiveCashPct(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)) != 200 ||
 		pe.EffectiveCashPct(time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)) != 150 {
 		t.Errorf("promos engine in use = %v, want base=150 and ev1=200", pe)
+	}
+	// Board exclusions reached the store (Tears has a rating on view 16, yet is omitted from Board).
+	tp, err := r.st.SignIn([32]byte{1}, "Tears")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw [8]byte
+	raw[0] = 100
+	if st, err := r.st.ApplyWrite(tp.Number, wire.StatsWrite{
+		WriteId: [16]byte{1},
+		Xuid:    tp.Xuid,
+		Views:   []wire.View{{ViewId: 16, Props: []wire.Prop{{PropId: 3, Type: 2, Op: 0, Raw: raw}}}},
+	}); st != 0 || err != nil {
+		t.Fatalf("ApplyWrite(Tears): (%d, %v)", st, err)
+	}
+	if page, err := r.st.Board(16, 3, 0, 1, 0, 10); err != nil || page.Total != 0 {
+		t.Errorf("board exclusions did not reach store: page=%+v err=%v", page, err)
 	}
 }
 
@@ -480,6 +500,9 @@ func TestLoadSettingsPromosAndValidation(t *testing.T) {
 		{"cash event bad pct", `{"cash_events": [{"id": "ev", "starts_at": "2026-12-01T00:00:00Z", "ends_at": "2026-12-02T00:00:00Z", "zack_cash_pct": 50}]}`},
 		{"promo invalid lobby_id", `{"promos": [{"id": "p1", "starts_at": "2026-12-01T00:00:00Z", "ends_at": "2026-12-02T00:00:00Z", "lobby_id": 11}]}`},
 		{"promo duplicate id", `{"promos": [{"id": "dup", "starts_at": "2026-12-01T00:00:00Z", "ends_at": "2026-12-02T00:00:00Z"}, {"id": "dup", "starts_at": "2026-12-03T00:00:00Z", "ends_at": "2026-12-04T00:00:00Z"}]}`},
+		{"board excluded player 0", `{"board_excluded_players": [0]}`},
+		{"board excluded player out of range", `{"board_excluded_players": [16777215]}`},
+		{"board excluded empty name", `{"board_excluded_names": ["   "]}`},
 	} {
 		if _, err := LoadSettings(writeSettings(t, tc.body)); err == nil {
 			t.Errorf("%s: LoadSettings succeeded, want error", tc.name)
@@ -502,5 +525,8 @@ func TestLoadSettingsPromosAndValidation(t *testing.T) {
 		p.ZackCash != 10000 || p.LobbyId != 8 || !p.LobbyFallbackPick ||
 		p.PopupText == "" || p.NikkiGrantText == "" || p.NikkiPickText == "" {
 		t.Errorf("deploy/d4ro.json holiday-2026 = %+v", p)
+	}
+	if !reflect.DeepEqual(deploy.BoardExcludedNames, []string{"Tears", "MoistHoleFaggot"}) {
+		t.Errorf("deploy/d4ro.json board_excluded_names = %v, want [Tears MoistHoleFaggot]", deploy.BoardExcludedNames)
 	}
 }

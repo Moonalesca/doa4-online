@@ -4,6 +4,11 @@
  "data_dir": "/var/lib/d4ro",
  "key_file": "/var/lib/d4ro/server.key",
  "builds": [],
+ "board_excluded_players": [],
+ "board_excluded_names": [
+  "Tears",
+  "MoistHoleFaggot"
+ ],
  "zack_cash_base_pct": 200,
  "cash_events": [],
  "promos": [

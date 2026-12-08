@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -92,6 +93,8 @@ type Settings struct {
 	ZackCashBasePct        int                `json:"zack_cash_base_pct"`
 	CashEvents             []promos.CashEvent `json:"cash_events"`
 	Promos                 []promos.Promo     `json:"promos"`
+	BoardExcludedPlayers   []uint32           `json:"board_excluded_players"`
+	BoardExcludedNames     []string           `json:"board_excluded_names"`
 }
 
 // Defaults returns the settings every absent key takes (WIRE.md W2, W4).
@@ -264,6 +267,16 @@ func (st Settings) Check() error {
 	if _, err := promos.New(st.ZackCashBasePct, st.CashEvents, st.Promos); err != nil {
 		return err
 	}
+	for i, n := range st.BoardExcludedPlayers {
+		if n == 0 || n > store.MaxNumber {
+			return fmt.Errorf("board_excluded_players[%d] is %d, must be 1 to %d", i, n, store.MaxNumber)
+		}
+	}
+	for i, name := range st.BoardExcludedNames {
+		if strings.TrimSpace(name) == "" {
+			return fmt.Errorf("board_excluded_names[%d] is empty", i)
+		}
+	}
 	return nil
 }
 
@@ -358,6 +371,7 @@ func Start(st Settings, logw io.Writer) (*Running, error) {
 		return nil, err
 	}
 	sto.SetMaxPlayers(st.MaxPlayers)
+	sto.SetBoardExclusions(st.BoardExcludedPlayers, st.BoardExcludedNames)
 	fail := func(err error, cs ...io.Closer) (*Running, error) {
 		for _, c := range cs {
 			c.Close()

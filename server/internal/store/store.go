@@ -22,9 +22,11 @@ import (
 	"runtime"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
+	"d4ro/internal/names"
 	"d4ro/internal/stats"
 	"d4ro/internal/wire"
 )
@@ -108,8 +110,10 @@ type Store struct {
 	dir        string
 	now        func() time.Time
 	data       fileData
-	maxPlayers int
-	closed     bool
+	maxPlayers       int
+	boardHidePlayers map[uint32]bool
+	boardHideNames   map[string]bool
+	closed           bool
 
 	syncDir     func(dir string) error // the step after the rename (tests replace it)
 	syncErrs    int
@@ -262,6 +266,48 @@ func (s *Store) SetMaxPlayers(n int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.maxPlayers = n
+}
+
+// SetBoardExclusions sets the player numbers and names (matched case-insensitively)
+// omitted from Board results. Players whose stored name fails names.Check are always
+// omitted regardless of this list.
+func (s *Store) SetBoardExclusions(players []uint32, hiddenNames []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(players) > 0 {
+		m := make(map[uint32]bool, len(players))
+		for _, n := range players {
+			m[n] = true
+		}
+		s.boardHidePlayers = m
+	} else {
+		s.boardHidePlayers = nil
+	}
+	if len(hiddenNames) > 0 {
+		m := make(map[string]bool, len(hiddenNames))
+		for _, name := range hiddenNames {
+			if k := strings.ToLower(strings.TrimSpace(name)); k != "" {
+				m[k] = true
+			}
+		}
+		s.boardHideNames = m
+	} else {
+		s.boardHideNames = nil
+	}
+}
+
+// boardHidden reports whether r must be omitted from leaderboards. Caller holds mu.
+func (s *Store) boardHidden(r *record) bool {
+	if names.Check(r.Name) != nil {
+		return true
+	}
+	if s.boardHidePlayers[r.Number] {
+		return true
+	}
+	if len(s.boardHideNames) > 0 && s.boardHideNames[strings.ToLower(strings.TrimSpace(r.Name))] {
+		return true
+	}
+	return false
 }
 
 // nextNumber returns the number after last that the server may issue.
@@ -505,6 +551,9 @@ func (s *Store) Board(view uint32, rating uint16, mode uint8, startRank uint32, 
 	page := wire.BoardPage{ViewId: view, RatingProp: rating}
 	var es []stats.Entry
 	for _, r := range s.data.Players {
+		if s.boardHidden(r) {
+			continue
+		}
 		if p, ok := r.Stats[view][rating]; ok {
 			es = append(es, stats.Entry{Number: r.Number, Rating: p})
 		}
