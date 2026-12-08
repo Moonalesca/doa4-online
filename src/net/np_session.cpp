@@ -11,6 +11,7 @@
 
 #include "np_session.h"
 #include "np_digest.h"
+#include "../doa4_freecam_runtime.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2661,6 +2662,8 @@ REX_HOOK_RAW(sub_824F4498) {
                                  doa4::np::det::On(doa4::np::det::kAudio));
   }
   doa4::np::g_last_fight_state.store(base[doa4::np::kFightState], std::memory_order_relaxed);  // LastFightState()
+  // Free Camera frame-head step: checks offline scene eligibility, applies pause/time-scale, restores on exit.
+  doa4::freecam::runtime::OnFrameHead(base);
   // Task 8: feed the unlocked frame rate scene gate from Ghidra-verified guest state (outside lagtrace::On(),
   // every frame; zero cost at rate 60 — single atomic CAS when active, or skipped when latched rate == 60).
   if (rex::gpu::unlocked::ActiveRate() != 60) {
@@ -2674,6 +2677,7 @@ REX_HOOK_RAW(sub_824F4498) {
     ss.retail_online = rex::memory::load_and_swap<uint32_t>(base + doa4::unlocked_fps::kRetailOnlineFlagAddr);
     ss.time_scale = rex::memory::load_and_swap<float>(base + doa4::unlocked_fps::kTimeScaleAddr);
     ss.np_online = doa4::np::Online();
+    ss.freecam_active = doa4::freecam::runtime::Active();
     const bool allows = doa4::unlocked_fps::SceneAllowsUnlocked(ss);
     if (rex::gpu::unlocked::Instrumented()) {
       static uint64_t prev_sig = UINT64_MAX;

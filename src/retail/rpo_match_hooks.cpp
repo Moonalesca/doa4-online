@@ -50,6 +50,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+
+#include "../doa4_freecam_runtime.h"
 #include <mutex>
 #include <optional>
 #include <string>
@@ -476,6 +478,15 @@ REX_HOOK_RAW(sub_824F60B8) {
 // scheduler no longer pays an extra 14.6 KB ReadNetmatch copy every frame.
 REX_HOOK_RAW(sub_824F31E8) {
   __imp__sub_824F31E8(ctx, base);
+  if (doa4::freecam::runtime::ShouldDoubleStep()) {
+    static std::atomic<bool> s_in_double{false};
+    if (!s_in_double.exchange(true, std::memory_order_acq_rel)) {
+      const uint64_t saved_lr = ctx.lr;
+      __imp__sub_824F31E8(ctx, base);
+      ctx.lr = saved_lr;
+      s_in_double.store(false, std::memory_order_release);
+    }
+  }
 }
 
 // The match step: send-before-wait (pre-sends local T + delay BEFORE blocking for remote T), early MwTake (2..4
