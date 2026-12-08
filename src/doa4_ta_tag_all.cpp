@@ -1,7 +1,10 @@
 // Time Attack (Tag) — All Stages pure core implementation (doa4_ta_tag_all.h).
 #include "doa4_ta_tag_all.h"
 
+#include <cstring>
+#include <fstream>
 #include <mutex>
+#include <vector>
 
 namespace doa4::ta_tag_all {
 
@@ -12,9 +15,24 @@ constexpr uint32_t kRetailNormal = 0x00000002u;
 constexpr uint32_t kRetailHard = 0x00000021u;
 constexpr uint32_t kRetailVeryHard = 0x00000022u;
 constexpr uint32_t kWorldRankingTaTagCategory = 4u;
+constexpr uint8_t kLocalRecordsMagic[8] = {'D', 'O', 'A', '4', 'T', 'A', 'A', '1'};
+constexpr uint32_t kLocalRecordsVersion = 1u;
 
 std::mutex g_mu;
 ModeState g_mode;
+std::filesystem::path g_local_records_dir;
+
+uint32_t ReadLe32(std::span<const uint8_t> buf, size_t at) {
+  return static_cast<uint32_t>(buf[at]) | (static_cast<uint32_t>(buf[at + 1]) << 8) |
+         (static_cast<uint32_t>(buf[at + 2]) << 16) | (static_cast<uint32_t>(buf[at + 3]) << 24);
+}
+
+void WriteLe32(std::span<uint8_t> buf, size_t at, uint32_t v) {
+  buf[at] = static_cast<uint8_t>(v & 0xFFu);
+  buf[at + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+  buf[at + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+  buf[at + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
 
 uint32_t ReadBe32(std::span<const uint8_t> buf, size_t at) {
   return (static_cast<uint32_t>(buf[at]) << 24) | (static_cast<uint32_t>(buf[at + 1]) << 16) |
@@ -97,6 +115,7 @@ void ModeState::OnMainMenuEnter() {
   in_world_ranking = false;
   world_ranking_cat = 0;
   world_ranking_all_stages = false;
+  offline_records_all_stages = false;
 }
 
 void ModeState::OnSubMenuEnter() { all_stages_run = false; }
@@ -110,6 +129,7 @@ void ModeState::OnOnlineEntry() {
   in_world_ranking = false;
   world_ranking_cat = 0;
   world_ranking_all_stages = false;
+  offline_records_all_stages = false;
 }
 
 void ModeState::OnWorldRankingEnter(uint32_t cat) {
@@ -128,6 +148,13 @@ bool ModeState::ToggleWorldRankingAllStages() {
   if (!in_world_ranking || world_ranking_cat != kWorldRankingTaTagCategory) return false;
   world_ranking_all_stages = !world_ranking_all_stages;
   return true;
+}
+
+void ModeState::OnOfflineRecordsEnter() { offline_records_all_stages = false; }
+
+bool ModeState::ToggleOfflineRecordsAllStages() {
+  offline_records_all_stages = !offline_records_all_stages;
+  return offline_records_all_stages;
 }
 
 bool ModeState::ShouldRemapStatsWrite() const { return all_stages_run; }
@@ -181,6 +208,16 @@ bool ToggleWorldRankingAllStages() {
   return g_mode.ToggleWorldRankingAllStages();
 }
 
+void OnOfflineRecordsEnter() {
+  std::lock_guard<std::mutex> lock(g_mu);
+  g_mode.OnOfflineRecordsEnter();
+}
+
+bool ToggleOfflineRecordsAllStages() {
+  std::lock_guard<std::mutex> lock(g_mu);
+  return g_mode.ToggleOfflineRecordsAllStages();
+}
+
 bool ShouldRemapStatsWrite() {
   std::lock_guard<std::mutex> lock(g_mu);
   return g_mode.ShouldRemapStatsWrite();
@@ -221,6 +258,11 @@ bool WorldRankingAllStages() {
   return g_mode.WorldRankingAllStages();
 }
 
+bool OfflineRecordsAllStages() {
+  std::lock_guard<std::mutex> lock(g_mu);
+  return g_mode.OfflineRecordsAllStages();
+}
+
 void ResetGlobalForTest() {
   std::lock_guard<std::mutex> lock(g_mu);
   g_mode = ModeState{};
@@ -258,6 +300,17 @@ const char16_t* WorldRankingToggleHint(bool all_stages) {
   return all_stages ? u"@Y  Retail Stages" : u"@Y  All Stages";
 }
 
+const char16_t* OfflineRecordsAllStagesLabel(uint32_t records_view) {
+  switch (records_view) {
+    case 2u:
+      return u"Overall (All)";
+    case 3u:
+      return u"Tag Team (All)";
+    default:
+      return nullptr;
+  }
+}
+
 std::optional<uint8_t> LowerTierStage(std::span<const int8_t> tier_table, uint8_t stage) {
   if (stage >= tier_table.size()) return std::nullopt;
   const int8_t lower = tier_table[stage];
@@ -270,6 +323,86 @@ bool SameStageAudioGroup(std::span<const int8_t> tier_table, uint8_t active_stag
   if (const auto lower = LowerTierStage(tier_table, active_stage); lower && *lower == slot_stage) return true;
   if (const auto lower = LowerTierStage(tier_table, slot_stage); lower && *lower == active_stage) return true;
   return false;
+}
+
+std::array<uint8_t, kLocalRecordsFileSize> EncodeLocalRecordsFile(
+    std::span<const uint8_t, kLocalTaTagBlockSize> block) {
+  std::array<uint8_t, kLocalRecordsFileSize> out{};
+  std::memcpy(out.data(), kLocalRecordsMagic, sizeof(kLocalRecordsMagic));
+  WriteLe32(out, 8u, kLocalRecordsVersion);
+  WriteLe32(out, 12u, static_cast<uint32_t>(kLocalTaTagBlockSize));
+  std::memcpy(out.data() + kLocalRecordsHeaderSize, block.data(), kLocalTaTagBlockSize);
+  return out;
+}
+
+bool DecodeLocalRecordsFile(std::span<const uint8_t> file_bytes, std::span<uint8_t, kLocalTaTagBlockSize> out_block) {
+  if (file_bytes.size() != kLocalRecordsFileSize) return false;
+  if (std::memcmp(file_bytes.data(), kLocalRecordsMagic, sizeof(kLocalRecordsMagic)) != 0) return false;
+  if (ReadLe32(file_bytes, 8u) != kLocalRecordsVersion) return false;
+  if (ReadLe32(file_bytes, 12u) != static_cast<uint32_t>(kLocalTaTagBlockSize)) return false;
+  std::memcpy(out_block.data(), file_bytes.data() + kLocalRecordsHeaderSize, kLocalTaTagBlockSize);
+  return true;
+}
+
+void SetLocalRecordsDir(std::filesystem::path dir) {
+  std::lock_guard<std::mutex> lock(g_mu);
+  g_local_records_dir = std::move(dir);
+}
+
+std::filesystem::path LocalRecordsPath() {
+  std::lock_guard<std::mutex> lock(g_mu);
+  if (g_local_records_dir.empty()) return {};
+  return g_local_records_dir / kLocalRecordsFileName;
+}
+
+bool LoadLocalRecordsFromDisk(std::span<uint8_t, kLocalTaTagBlockSize> out_block) {
+  const std::filesystem::path path = LocalRecordsPath();
+  if (path.empty()) return false;
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  if (!in.is_open()) return false;
+  const std::streampos end = in.tellg();
+  if (end != static_cast<std::streampos>(kLocalRecordsFileSize)) return false;
+  in.seekg(0, std::ios::beg);
+  std::array<uint8_t, kLocalRecordsFileSize> raw{};
+  in.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+  if (!in || in.gcount() != static_cast<std::streamsize>(raw.size())) return false;
+  return DecodeLocalRecordsFile(raw, out_block);
+}
+
+bool SaveLocalRecordsToDisk(std::span<const uint8_t, kLocalTaTagBlockSize> block) {
+  const std::filesystem::path path = LocalRecordsPath();
+  if (path.empty()) return false;
+  std::error_code ec;
+  std::filesystem::create_directories(path.parent_path(), ec);
+  if (ec) return false;
+
+  const auto encoded = EncodeLocalRecordsFile(block);
+  std::filesystem::path tmp = path;
+  tmp += ".tmp";
+  {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) return false;
+    out.write(reinterpret_cast<const char*>(encoded.data()), static_cast<std::streamsize>(encoded.size()));
+    out.flush();
+    if (!out.good()) {
+      out.close();
+      std::filesystem::remove(tmp, ec);
+      return false;
+    }
+  }
+  std::filesystem::rename(tmp, path, ec);
+  if (ec) {
+    // Windows rename may fail if destination exists on some filesystems; replace via remove + rename.
+    std::error_code rm_ec;
+    std::filesystem::remove(path, rm_ec);
+    ec.clear();
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+      std::filesystem::remove(tmp, rm_ec);
+      return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace doa4::ta_tag_all

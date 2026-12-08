@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <set>
 #include <string>
 #include <vector>
@@ -410,6 +411,116 @@ void TestMultiTierStageAudioGroup() {
   CHECK(!ta::SameStageAudioGroup(table, 0x0E, 0xFF));
 }
 
+void TestLocalRecordsCodecAndDisk() {
+  static_assert(ta::kLocalTaTagBlockOffset == 0x0CD4u);
+  static_assert(ta::kLocalTaTagBlockSize == 0x1108u);
+  static_assert(ta::kLocalRecordsFileSize == 16u + 0x1108u);
+
+  std::array<uint8_t, ta::kLocalTaTagBlockSize> block{};
+  for (size_t i = 0; i < block.size(); ++i) {
+    block[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+  }
+
+  const auto encoded = ta::EncodeLocalRecordsFile(block);
+  CHECK(encoded.size() == ta::kLocalRecordsFileSize);
+  CHECK(encoded[0] == 'D' && encoded[1] == 'O' && encoded[2] == 'A' && encoded[3] == '4');
+  CHECK(encoded[4] == 'T' && encoded[5] == 'A' && encoded[6] == 'A' && encoded[7] == '1');
+
+  std::array<uint8_t, ta::kLocalTaTagBlockSize> decoded{};
+  CHECK(ta::DecodeLocalRecordsFile(encoded, decoded));
+  CHECK(decoded == block);
+
+  // Corrupt magic / version / payload size / truncated buffer must fail and leave out_block untouched.
+  std::array<uint8_t, ta::kLocalTaTagBlockSize> sentinel{};
+  sentinel.fill(0x5Au);
+
+  auto bad_magic = encoded;
+  bad_magic[7] = '2';
+  CHECK(!ta::DecodeLocalRecordsFile(bad_magic, sentinel));
+  CHECK(sentinel[0] == 0x5Au && sentinel.back() == 0x5Au);
+
+  auto bad_ver = encoded;
+  bad_ver[8] = 2u;
+  CHECK(!ta::DecodeLocalRecordsFile(bad_ver, sentinel));
+  CHECK(sentinel[0] == 0x5Au);
+
+  auto bad_len = encoded;
+  bad_len[12] ^= 1u;
+  CHECK(!ta::DecodeLocalRecordsFile(bad_len, sentinel));
+  CHECK(sentinel[0] == 0x5Au);
+
+  CHECK(!ta::DecodeLocalRecordsFile(std::span<const uint8_t>(encoded.data(), encoded.size() - 1), sentinel));
+  CHECK(sentinel[0] == 0x5Au);
+
+  // Disk persistence round-trip in an isolated temp directory.
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path tmp_dir = fs::temp_directory_path(ec) / "doa4_ta_tag_all_host_test_records";
+  fs::remove_all(tmp_dir, ec);
+  fs::create_directories(tmp_dir, ec);
+
+  ta::SetLocalRecordsDir(tmp_dir);
+  CHECK(ta::LocalRecordsPath() == tmp_dir / "ta_tag_all_records.bin");
+
+  std::array<uint8_t, ta::kLocalTaTagBlockSize> loaded{};
+  loaded.fill(0xEEu);
+  CHECK(!ta::LoadLocalRecordsFromDisk(loaded));
+  CHECK(loaded[0] == 0xEEu);
+
+  CHECK(ta::SaveLocalRecordsToDisk(block));
+  CHECK(fs::exists(tmp_dir / "ta_tag_all_records.bin", ec));
+  CHECK(!fs::exists(tmp_dir / "ta_tag_all_records.bin.tmp", ec));
+
+  CHECK(ta::LoadLocalRecordsFromDisk(loaded));
+  CHECK(loaded == block);
+
+  // Empty dir refuses save/load cleanly.
+  ta::SetLocalRecordsDir({});
+  CHECK(ta::LocalRecordsPath().empty());
+  CHECK(!ta::SaveLocalRecordsToDisk(block));
+  CHECK(!ta::LoadLocalRecordsFromDisk(loaded));
+
+  fs::remove_all(tmp_dir, ec);
+}
+
+void TestOfflineRecordsStateAndLabels() {
+  ta::ModeState m;
+  CHECK(!m.OfflineRecordsAllStages());
+  CHECK(m.ToggleOfflineRecordsAllStages());
+  CHECK(m.OfflineRecordsAllStages());
+  CHECK(!m.ToggleOfflineRecordsAllStages());
+  CHECK(!m.OfflineRecordsAllStages());
+
+  // Entering Offline Records, Main Menu, or DOA Online resets the toggle to Retail.
+  CHECK(m.ToggleOfflineRecordsAllStages());
+  m.OnOfflineRecordsEnter();
+  CHECK(!m.OfflineRecordsAllStages());
+
+  CHECK(m.ToggleOfflineRecordsAllStages());
+  m.OnMainMenuEnter();
+  CHECK(!m.OfflineRecordsAllStages());
+
+  CHECK(m.ToggleOfflineRecordsAllStages());
+  m.OnOnlineEntry();
+  CHECK(!m.OfflineRecordsAllStages());
+
+  // Global wrapper smoke test.
+  ta::ResetGlobalForTest();
+  CHECK(!ta::OfflineRecordsAllStages());
+  CHECK(ta::ToggleOfflineRecordsAllStages());
+  CHECK(ta::OfflineRecordsAllStages());
+  ta::OnOfflineRecordsEnter();
+  CHECK(!ta::OfflineRecordsAllStages());
+  ta::ResetGlobalForTest();
+
+  // Offline Records Time Attack Tag pill labels (2=Overall Ranking, 3=Tag Team Ranking).
+  CHECK(std::u16string(ta::OfflineRecordsAllStagesLabel(2)) == u"Overall (All)");
+  CHECK(std::u16string(ta::OfflineRecordsAllStagesLabel(3)) == u"Tag Team (All)");
+  CHECK(ta::OfflineRecordsAllStagesLabel(0) == nullptr);
+  CHECK(ta::OfflineRecordsAllStagesLabel(1) == nullptr);
+  CHECK(ta::OfflineRecordsAllStagesLabel(4) == nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -422,6 +533,8 @@ int main() {
   TestWorldRankingTogglePillLayout();
   TestStageModePromptLayout();
   TestMultiTierStageAudioGroup();
+  TestLocalRecordsCodecAndDisk();
+  TestOfflineRecordsStateAndLabels();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;

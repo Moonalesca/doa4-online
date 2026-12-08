@@ -73,6 +73,7 @@
 #include "doa4_diag_overlay.h"
 #include "doa4_hitbox_overlay.h"
 #include "doa4_discord.h"
+#include "doa4_ta_tag_all.h"
 #include "doa4_extras.h"
 #include "doa4_gamefiles.h"
 #include "doa4_graphics.h"
@@ -937,6 +938,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     BuildExtrasCopies(title);
     StartNetplaySession(title);
     doa4::rp::AtStart(UserData(), session_.has_value());
+    doa4::ta_tag_all::SetLocalRecordsDir(UserData());
     const bool skip_intro = rex::cvar::Query<bool>("doa4_skip_intro");
     doa4::intro_skip::Arm(skip_intro);
     REXLOG_INFO("[doa4][INTRO] skip the intro: {} (doa4_skip_intro at start-up){}", skip_intro ? "on" : "off",

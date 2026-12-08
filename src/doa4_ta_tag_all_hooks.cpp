@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <span>
 
 #include <rex/kernel/heap.h>
@@ -31,12 +32,20 @@ REX_EXTERN(__imp__sub_8252E690);
 REX_EXTERN(__imp__sub_8252F9B0);
 REX_EXTERN(__imp__sub_82536E38);
 
-// Time Attack Tag stage pool, multi-tier stage audio protection, & local save PB write
+// Time Attack Tag stage pool, multi-tier stage audio protection, & offline local PB store
 REX_EXTERN(__imp__sub_823F5D50);
 REX_EXTERN(__imp__sub_823E4F68);
 REX_EXTERN(__imp__sub_823DAE10);
 REX_EXTERN(__imp__sub_823F51F0);
 REX_EXTERN(__imp__sub_82401210);
+REX_EXTERN(__imp__sub_82305F70);
+REX_EXTERN(__imp__sub_823D9CC8);
+REX_EXTERN(__imp__sub_8252AA50);
+REX_EXTERN(__imp__sub_823A6CF0);
+REX_EXTERN(__imp__sub_82520000);
+REX_EXTERN(__imp__sub_823A51D8);
+REX_EXTERN(__imp__sub_823A6088);
+REX_EXTERN(__imp__sub_823A5820);
 
 // World Ranking & shared ranking header/pill drawing
 REX_EXTERN(__imp__sub_824A88D8);
@@ -66,6 +75,21 @@ constexpr uint32_t kActiveStageSlotsAddr = 0x83035CC4u;   // active stage IDs pe
 constexpr uint32_t kActiveStageIdxAddr = 0x82FCC967u;     // active tier slot index (0 or 1)
 constexpr uint32_t kSoundSlot6KindAddr = 0x830ADD70u;     // Sound Slot 6 kind (3 = stage bank)
 constexpr uint32_t kSoundSlot6IdAddr = 0x830ADD74u;       // Sound Slot 6 loaded stage ID (u16 BE)
+constexpr uint32_t kProfilePtrAddr = 0x83035CC8u;         // active save profile struct pointer (be32)
+
+// Offline Main Menu -> Records globals (verified against dead_or_alive_4_recomp.14/.18/.36.cpp)
+constexpr uint32_t kOfflineRecordsCatAddr = 0x831A64ACu;     // u32 BE: 1 = Time Attack (Tag)
+constexpr uint32_t kOfflineRecordsPageObjAddr = 0x8303EE60u; // u32 BE: active category (1 = Time Attack Tag)
+constexpr uint32_t kOfflineRecordsViewAddr = 0x8303EE64u;    // u32 BE: 2 = Overall, 3 = Tag Team
+constexpr uint32_t kOfflineRecordsScroll16Addr = 0x8303EE6Au;// s16 BE: current page index
+constexpr uint32_t kOfflineRecordsScroll8Addr = 0x831A649Eu; // u8: current page index
+constexpr uint32_t kOfflineRecordsPanelIdxAddr = 0x8303C0A5u;// u8: panel slot index (0xFF = none)
+constexpr uint32_t kOfflineRecordsPanelTblAddr = 0x8303B598u;// stride 20: +0 == 2 when interactive
+constexpr uint32_t kMenuBusyStateAddr = 0x8310B640u;         // u32 BE: != 3 when interactive
+constexpr uint32_t kMenuDialogOpenAddr = 0x831A5970u;        // u32 BE: == 0 when no modal open
+constexpr uint32_t kMenuTransitionAddr = 0x82C79B1Cu;        // u32 BE: != 1 && != 3 when settled
+constexpr uint32_t kMenuInputScopeAddr = 0x831A64A0u;        // u32 BE: 4/0xF/0x10 = single-pad scope
+constexpr uint32_t kMenuActivePadAddr = 0x831A64A4u;         // s16 BE: active pad slot in single-pad scope
 
 constexpr uint32_t kOnlineMgrPtrAddr = 0x82E6EC10u;       // +0x111C = active pad index
 constexpr uint32_t kOnlineMgrPadOffset = 0x111Cu;
@@ -87,10 +111,17 @@ constexpr uint32_t kSfxMove = 9u;
 constexpr uint32_t kSfxConfirm = 0x3Cu;
 constexpr uint32_t kSfxCancel = 5u;
 
-// Main UI-thread prompt state.
+// Main UI-thread prompt & scoped hook state.
 ta::PromptState g_prompt;
 thread_local bool t_intercept_ta_tag = false;
 thread_local bool t_in_ta_tag_stage_pick = false;
+thread_local bool t_in_offline_ta_tag_records = false;
+thread_local bool t_in_offline_records_clear = false;
+
+// Dedicated offline All Stages Time Attack (Tag) PB block (0x1108 bytes = 10 Overall + 69 Per-Char + 30 Pair).
+std::mutex g_local_mu;
+bool g_local_loaded = false;
+std::array<uint8_t, ta::kLocalTaTagBlockSize> g_local_block{};
 
 bool Mapped(uint32_t address, uint32_t size, rex::memory::PageAccess access) {
   auto* memory = doa4::sdk::GuestSpace();
@@ -106,8 +137,16 @@ uint32_t Be32(const uint8_t* base, uint32_t addr) {
   return rex::memory::load_and_swap<uint32_t>(base + addr);
 }
 
+uint16_t Be16(const uint8_t* base, uint32_t addr) {
+  return rex::memory::load_and_swap<uint16_t>(base + addr);
+}
+
 void StoreBe32(uint8_t* base, uint32_t addr, uint32_t val) {
   rex::memory::store_and_swap<uint32_t>(base + addr, val);
+}
+
+void StoreBe16(uint8_t* base, uint32_t addr, uint16_t val) {
+  rex::memory::store_and_swap<uint16_t>(base + addr, val);
 }
 
 void StoreFloat(uint8_t* base, uint32_t addr, float val) {
@@ -258,6 +297,177 @@ uint32_t AllStagesPillGuestAddr(uint32_t subtab) {
     return out;
   }();
   return addrs[subtab];
+}
+
+// Persistent UTF-16BE guest strings for offline Records Time Attack (Tag) "(All)" pills.
+uint32_t OfflineRecordsPillGuestAddr(uint32_t records_view) {
+  const uint32_t slot = (records_view == 2u) ? 0u : (records_view == 3u ? 1u : 2u);
+  if (slot >= 2u) return 0u;
+  static const std::array<uint32_t, 2> addrs = [] {
+    std::array<uint32_t, 2> out{};
+    auto* space = doa4::sdk::GuestSpace();
+    if (!space) return out;
+    const std::array<uint32_t, 2> views = {2u, 3u};
+    for (uint32_t i = 0; i < 2u; ++i) {
+      const char16_t* s = ta::OfflineRecordsAllStagesLabel(views[i]);
+      if (!s) continue;
+      size_t len = 0;
+      while (s[len] != u'\0') ++len;
+      const uint32_t b = space->SystemHeapAlloc(uint32_t((len + 1) * 2));
+      if (!b) continue;
+      uint8_t* host = space->TranslateVirtual<uint8_t*>(b);
+      for (size_t c = 0; c <= len; ++c) {
+        rex::memory::store_and_swap<uint16_t>(host + c * 2, uint16_t(s[c]));
+      }
+      out[i] = b;
+    }
+    return out;
+  }();
+  return addrs[slot];
+}
+
+// Persistent guest scratch buffer (0x1E00 bytes) for calling DOA4's native factory initializer sub_82305F70.
+uint32_t LocalInitScratchGuestAddr() {
+  static const uint32_t addr = [] {
+    auto* space = doa4::sdk::GuestSpace();
+    return space ? space->SystemHeapAlloc(0x1E00u) : 0u;
+  }();
+  return addr;
+}
+
+void InitFactoryLocalBlock(PPCContext& ctx, uint8_t* base, std::array<uint8_t, ta::kLocalTaTagBlockSize>& out) {
+  const uint32_t scratch = LocalInitScratchGuestAddr();
+  if (!scratch) {
+    out.fill(0);
+    return;
+  }
+  std::memset(base + scratch, 0, 0x1E00u);
+  {
+    SavedContext guard(ctx);
+    ctx.r3.u64 = scratch;
+    __imp__sub_82305F70(ctx, base);
+  }
+  std::memcpy(out.data(), base + scratch + ta::kLocalTaTagInitOffset, ta::kLocalTaTagBlockSize);
+}
+
+void EnsureLocalBlockLoaded(PPCContext& ctx, uint8_t* base) {
+  {
+    std::lock_guard<std::mutex> lock(g_local_mu);
+    if (g_local_loaded) return;
+  }
+  std::array<uint8_t, ta::kLocalTaTagBlockSize> loaded{};
+  const bool from_disk = ta::LoadLocalRecordsFromDisk(loaded);
+  if (!from_disk) {
+    InitFactoryLocalBlock(ctx, base, loaded);
+  }
+  std::lock_guard<std::mutex> lock(g_local_mu);
+  if (!g_local_loaded) {
+    g_local_block = loaded;
+    g_local_loaded = true;
+    REXLOG_INFO("[doa4][TA-TAG-ALL] initialized offline All Stages local PB table ({})",
+                from_disk ? "loaded from disk" : "factory defaults");
+  }
+}
+
+// Temporarily swaps DOA4's contiguous 0x1108-byte Time Attack (Tag) PB block inside the active profile
+// with our separate All Stages block, guaranteeing retail save bytes are always restored on exit.
+class ScopedLocalRecordsSwap {
+ public:
+  explicit ScopedLocalRecordsSwap(uint8_t* base) : base_(base), lock_(g_local_mu) {
+    if (!base_) return;
+    const uint32_t profile = Be32(base_, kProfilePtrAddr);
+    if (!profile ||
+        !Mapped(profile + ta::kLocalTaTagBlockOffset, uint32_t(ta::kLocalTaTagBlockSize),
+                rex::memory::PageAccess::kReadWrite)) {
+      return;
+    }
+    guest_addr_ = profile + ta::kLocalTaTagBlockOffset;
+    std::memcpy(saved_retail_.data(), base_ + guest_addr_, ta::kLocalTaTagBlockSize);
+    std::memcpy(base_ + guest_addr_, g_local_block.data(), ta::kLocalTaTagBlockSize);
+    active_ = true;
+  }
+
+  bool Active() const { return active_; }
+
+  bool CommitAndRestore() {
+    if (!active_) return false;
+    std::memcpy(g_local_block.data(), base_ + guest_addr_, ta::kLocalTaTagBlockSize);
+    const auto to_save = g_local_block;
+    RestoreNow();
+    return ta::SaveLocalRecordsToDisk(to_save);
+  }
+
+  ~ScopedLocalRecordsSwap() { RestoreNow(); }
+
+  ScopedLocalRecordsSwap(const ScopedLocalRecordsSwap&) = delete;
+  ScopedLocalRecordsSwap& operator=(const ScopedLocalRecordsSwap&) = delete;
+
+ private:
+  void RestoreNow() {
+    if (active_) {
+      std::memcpy(base_ + guest_addr_, saved_retail_.data(), ta::kLocalTaTagBlockSize);
+      active_ = false;
+    }
+    if (lock_.owns_lock()) lock_.unlock();
+  }
+
+  uint8_t* base_ = nullptr;
+  std::unique_lock<std::mutex> lock_;
+  uint32_t guest_addr_ = 0;
+  bool active_ = false;
+  std::array<uint8_t, ta::kLocalTaTagBlockSize> saved_retail_{};
+};
+
+void DrawPill1280(PPCContext& ctx, uint8_t* base, int16_t cx, int16_t cy, int16_t w, int16_t h, const char16_t* text,
+                  float scale = 0.72f) {
+  SavedContext guard(ctx);
+  const float prev_sx = LoadFloat(base, kUiScaleXAddr);
+  const float prev_sy = LoadFloat(base, kUiScaleYAddr);
+  const uint32_t screen_w = Be32(base, kScreenWidthAddr);
+  const uint32_t screen_h = Be32(base, kScreenHeightAddr);
+
+  {
+    SavedContext vs(ctx);
+    ctx.r3.u64 = 0x500u;
+    ctx.r4.u64 = 0x2D0u;
+    sub_823BF868(ctx, base);
+  }
+  StoreFloat(base, kUiScaleXAddr, 1.0f);
+  StoreFloat(base, kUiScaleYAddr, 1.0f);
+
+  DrawBox(ctx, base, cx, cy, w, h, 0x80333333u, 0);
+  DrawText16(ctx, base, text, float(cx), float(cy), 0xFFE8EEF5u, scale, float(w - 16));
+
+  StoreFloat(base, kUiScaleXAddr, prev_sx);
+  StoreFloat(base, kUiScaleYAddr, prev_sy);
+  {
+    SavedContext vs(ctx);
+    ctx.r3.u64 = screen_w;
+    ctx.r4.u64 = screen_h;
+    sub_823BF868(ctx, base);
+  }
+}
+
+bool PollOfflineRecordsY(const uint8_t* base) {
+  if (Be32(base, kMenuBusyStateAddr) == 3u) return false;
+  if (Be32(base, kMenuDialogOpenAddr) != 0u) return false;
+  const uint32_t trans = Be32(base, kMenuTransitionAddr);
+  if (trans == 1u || trans == 3u) return false;
+
+  const uint8_t panel_idx = base[kOfflineRecordsPanelIdxAddr];
+  if (panel_idx == 0xFFu) return false;
+  if (Be32(base, kOfflineRecordsPanelTblAddr + uint32_t(panel_idx) * 20u) != 2u) return false;
+
+  const uint32_t scope = Be32(base, kMenuInputScopeAddr);
+  if (scope == 4u || scope == 0xFu || scope == 0x10u) {
+    const int16_t slot = static_cast<int16_t>(Be16(base, kMenuActivePadAddr));
+    if (slot < 0 || slot >= 4) return false;
+    return (Be32(base, kPadEdgeWordAddr + uint32_t(slot) * 0x2Cu) & 0x80u) != 0u;
+  }
+  for (uint32_t slot = 0; slot < 4u; ++slot) {
+    if ((Be32(base, kPadEdgeWordAddr + slot * 0x2Cu) & 0x80u) != 0u) return true;
+  }
+  return false;
 }
 
 void DrawStageModePrompt(PPCContext& ctx, uint8_t* base) {
@@ -457,18 +667,134 @@ REX_HOOK_RAW(sub_823E4F68) {
 
 REX_HOOK_RAW(sub_823DAE10) {
   if (!doa4::np::Active() && ta::AllStagesRunActive() && base[kActiveModeAddr] == 4u && base[kTagFlagAddr] != 0u) {
+    EnsureLocalBlockLoaded(ctx, base);
+    ScopedLocalRecordsSwap swap(base);
+    if (swap.Active()) {
+      __imp__sub_823DAE10(ctx, base);
+      const bool saved = swap.CommitAndRestore();
+      REXLOG_INFO("[doa4][TA-TAG-ALL] updated offline All Stages local PB table (disk save: {})",
+                  saved ? "ok" : "skipped/failed");
+      return;
+    }
+    // Fallback if profile pointer is unavailable: still protect retail PBs.
     const uint32_t ranks_ptr = ctx.r3.u32;
     const uint32_t status_ptr = ctx.r4.u32;
     if (Mapped(ranks_ptr, 24u, rex::memory::PageAccess::kReadWrite) &&
         Mapped(status_ptr, 4u, rex::memory::PageAccess::kReadWrite)) {
       for (uint32_t i = 0; i < 6u; ++i) StoreBe32(base, ranks_ptr + i * 4u, 0x000000FFu);
-      StoreBe32(base, status_ptr, 2u);  // normal non-record Tag status (matches 823DAE10.c:38-43)
+      StoreBe32(base, status_ptr, 2u);
       ctx.r3.u64 = 0u;
-      REXLOG_INFO("[doa4][TA-TAG-ALL] skipped retail local-save PB write");
       return;
     }
   }
   __imp__sub_823DAE10(ctx, base);
+}
+
+REX_HOOK_RAW(sub_823D9CC8) {
+  if (!doa4::np::Active() && ta::AllStagesRunActive() && base[kActiveModeAddr] == 4u && base[kTagFlagAddr] != 0u) {
+    EnsureLocalBlockLoaded(ctx, base);
+    {
+      ScopedLocalRecordsSwap swap(base);
+      __imp__sub_823D9CC8(ctx, base);
+    }
+    DrawPill1280(ctx, base, 1110, 66, 200, 44, u"ALL STAGES", 0.72f);
+    return;
+  }
+  __imp__sub_823D9CC8(ctx, base);
+}
+
+REX_HOOK_RAW(sub_8252AA50) {
+  if (!doa4::np::Active() && ta::AllStagesRunActive() && base[kTagFlagAddr] != 0u) {
+    EnsureLocalBlockLoaded(ctx, base);
+    ScopedLocalRecordsSwap swap(base);
+    __imp__sub_8252AA50(ctx, base);
+    return;
+  }
+  __imp__sub_8252AA50(ctx, base);
+}
+
+REX_HOOK_RAW(sub_823A6CF0) {
+  ta::OnOfflineRecordsEnter();
+  __imp__sub_823A6CF0(ctx, base);
+}
+
+REX_HOOK_RAW(sub_82520000) {
+  if (!doa4::np::Active() && Be32(base, kOfflineRecordsCatAddr) == 1u) {
+    if (PollOfflineRecordsY(base)) {
+      const bool now_all = ta::ToggleOfflineRecordsAllStages();
+      REXLOG_INFO("[doa4][TA-TAG-ALL] Offline Records toggled -> {}", now_all ? "All Stages" : "Retail");
+      PlaySfx(ctx, base, kSfxMove);
+      base[kOfflineRecordsScroll8Addr] = 0u;
+      StoreBe16(base, kOfflineRecordsScroll16Addr, 0u);
+      {
+        SavedContext guard(ctx);
+        ctx.r3.u64 = kOfflineRecordsPageObjAddr;
+        sub_823A56D8(ctx, base);
+      }
+      ctx.r3.u64 = 1u;
+      return;
+    }
+    t_in_offline_records_clear = ta::OfflineRecordsAllStages();
+    __imp__sub_82520000(ctx, base);
+    t_in_offline_records_clear = false;
+    return;
+  }
+  __imp__sub_82520000(ctx, base);
+}
+
+REX_HOOK_RAW(sub_82305F70) {
+  if (t_in_offline_records_clear && !doa4::np::Active() && ta::OfflineRecordsAllStages()) {
+    std::array<uint8_t, ta::kLocalTaTagBlockSize> fresh{};
+    InitFactoryLocalBlock(ctx, base, fresh);
+    {
+      std::lock_guard<std::mutex> lock(g_local_mu);
+      g_local_block = fresh;
+      g_local_loaded = true;
+    }
+    const bool saved = ta::SaveLocalRecordsToDisk(fresh);
+    REXLOG_INFO("[doa4][TA-TAG-ALL] cleared offline All Stages local PB table (disk save: {})",
+                saved ? "ok" : "skipped/failed");
+    {
+      SavedContext guard(ctx);
+      ctx.r3.u64 = kOfflineRecordsPageObjAddr;
+      sub_823A56D8(ctx, base);
+    }
+    return;
+  }
+  __imp__sub_82305F70(ctx, base);
+}
+
+REX_HOOK_RAW(sub_823A51D8) {
+  if (!doa4::np::Active() && ta::OfflineRecordsAllStages() && Be32(base, kOfflineRecordsPageObjAddr) == 1u) {
+    EnsureLocalBlockLoaded(ctx, base);
+    ScopedLocalRecordsSwap swap(base);
+    __imp__sub_823A51D8(ctx, base);
+    return;
+  }
+  __imp__sub_823A51D8(ctx, base);
+}
+
+REX_HOOK_RAW(sub_823A6088) {
+  if (!doa4::np::Active() && ta::OfflineRecordsAllStages() && Be32(base, kOfflineRecordsPageObjAddr) == 1u) {
+    EnsureLocalBlockLoaded(ctx, base);
+    ScopedLocalRecordsSwap swap(base);
+    __imp__sub_823A6088(ctx, base);
+    return;
+  }
+  __imp__sub_823A6088(ctx, base);
+}
+
+REX_HOOK_RAW(sub_823A5820) {
+  if (!doa4::np::Active() && Be32(base, kOfflineRecordsPageObjAddr) == 1u) {
+    t_in_offline_ta_tag_records = ta::OfflineRecordsAllStages();
+    __imp__sub_823A5820(ctx, base);
+    t_in_offline_ta_tag_records = false;
+    constexpr auto& pill = ta::kWorldRankingTogglePill;
+    DrawPill1280(ctx, base, pill.cx, pill.cy, pill.w, pill.h,
+                 ta::WorldRankingToggleHint(ta::OfflineRecordsAllStages()));
+    return;
+  }
+  __imp__sub_823A5820(ctx, base);
 }
 
 // Preload lower-tier stage assets on multi-tier stages in Time Attack (Tag) All Stages
@@ -548,11 +874,18 @@ REX_HOOK_RAW(sub_824A9868) {
 }
 
 REX_HOOK_RAW(sub_823C52F8) {
-  if (!doa4::np::Active() && Be32(base, kRankDisplayKindAddr) == 2u && Be32(base, kRankCategoryAddr) == 4u &&
-      ta::ShouldShowAllStagesLabel()) {
-    const uint32_t subtab = Be32(base, kRankSubtabAddr);
-    if (const uint32_t label_addr = AllStagesPillGuestAddr(subtab); label_addr != 0u) {
-      ctx.r3.u64 = label_addr;
+  if (!doa4::np::Active()) {
+    if (t_in_offline_ta_tag_records) {
+      const uint32_t view = Be32(base, kOfflineRecordsViewAddr);
+      if (const uint32_t label_addr = OfflineRecordsPillGuestAddr(view); label_addr != 0u) {
+        ctx.r3.u64 = label_addr;
+      }
+    } else if (Be32(base, kRankDisplayKindAddr) == 2u && Be32(base, kRankCategoryAddr) == 4u &&
+               ta::ShouldShowAllStagesLabel()) {
+      const uint32_t subtab = Be32(base, kRankSubtabAddr);
+      if (const uint32_t label_addr = AllStagesPillGuestAddr(subtab); label_addr != 0u) {
+        ctx.r3.u64 = label_addr;
+      }
     }
   }
   __imp__sub_823C52F8(ctx, base);
@@ -563,33 +896,7 @@ REX_HOOK_RAW(sub_823C2EA8) {
   if (doa4::np::Active() || !ta::InWorldRanking()) return;
   if (Be32(base, kRankDisplayKindAddr) != 2u || Be32(base, kRankCategoryAddr) != 4u) return;
 
-  SavedContext guard(ctx);
-  const float prev_sx = LoadFloat(base, kUiScaleXAddr);
-  const float prev_sy = LoadFloat(base, kUiScaleYAddr);
-  const uint32_t screen_w = Be32(base, kScreenWidthAddr);
-  const uint32_t screen_h = Be32(base, kScreenHeightAddr);
-
-  {
-    SavedContext vs(ctx);
-    ctx.r3.u64 = 0x500u;
-    ctx.r4.u64 = 0x2D0u;
-    sub_823BF868(ctx, base);
-  }
-  StoreFloat(base, kUiScaleXAddr, 1.0f);
-  StoreFloat(base, kUiScaleYAddr, 1.0f);
-
   // Subtle DOA4 pill sitting cleanly to the right of the native difficulty pill (x=[87.1, 442.7], y=[87.0, 138.0]).
   constexpr auto& pill = ta::kWorldRankingTogglePill;
-  DrawBox(ctx, base, pill.cx, pill.cy, pill.w, pill.h, 0x80333333u, 0);
-  DrawText16(ctx, base, ta::WorldRankingToggleHint(ta::WorldRankingAllStages()), float(pill.cx), float(pill.cy),
-             0xFFE8EEF5u, 0.72f, float(pill.w - 16));
-
-  StoreFloat(base, kUiScaleXAddr, prev_sx);
-  StoreFloat(base, kUiScaleYAddr, prev_sy);
-  {
-    SavedContext vs(ctx);
-    ctx.r3.u64 = screen_w;
-    ctx.r4.u64 = screen_h;
-    sub_823BF868(ctx, base);
-  }
+  DrawPill1280(ctx, base, pill.cx, pill.cy, pill.w, pill.h, ta::WorldRankingToggleHint(ta::WorldRankingAllStages()));
 }

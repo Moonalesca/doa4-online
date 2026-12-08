@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <span>
 
@@ -63,6 +64,7 @@ struct ModeState {
   bool in_world_ranking = false;
   uint32_t world_ranking_cat = 0;
   bool world_ranking_all_stages = false;
+  bool offline_records_all_stages = false;
 
   void OnPromptConfirmed(bool all_stages);
   void OnMainMenuEnter();
@@ -72,6 +74,8 @@ struct ModeState {
   void OnWorldRankingEnter(uint32_t cat);
   void OnWorldRankingExit();
   bool ToggleWorldRankingAllStages();
+  void OnOfflineRecordsEnter();
+  bool ToggleOfflineRecordsAllStages();
 
   bool ShouldRemapStatsWrite() const;
   bool ShouldRemapStatsRead() const;
@@ -82,6 +86,7 @@ struct ModeState {
   bool InWorldRanking() const { return in_world_ranking; }
   uint32_t WorldRankingCat() const { return world_ranking_cat; }
   bool WorldRankingAllStages() const { return world_ranking_all_stages; }
+  bool OfflineRecordsAllStages() const { return offline_records_all_stages; }
 };
 
 // Process-wide thread-safe accessors over a single ModeState instance.
@@ -93,6 +98,8 @@ void OnOnlineEntry();
 void OnWorldRankingEnter(uint32_t cat);
 void OnWorldRankingExit();
 bool ToggleWorldRankingAllStages();
+void OnOfflineRecordsEnter();
+bool ToggleOfflineRecordsAllStages();
 
 bool ShouldRemapStatsWrite();
 bool ShouldRemapStatsRead();
@@ -103,15 +110,18 @@ bool AllStagesRunActive();
 bool InWorldRanking();
 uint32_t WorldRankingCat();
 bool WorldRankingAllStages();
+bool OfflineRecordsAllStages();
 void ResetGlobalForTest();
 
 // Overwrites dwViewId in each X_USER_STATS_VIEW entry of a big-endian X_USER_STATS_READ_RESULTS buffer
 // back to the guest's original view IDs while leaving every other byte untouched.
 bool RestoreGuestViewIds(std::span<uint8_t> reply_bytes, std::span<const uint32_t> guest_view_ids);
 
-// UTF-16 labels for difficulty sub-tabs (0=Normal, 1=Hard, 2=Very Hard, 3=Easy) and World Ranking @Y hint.
+// UTF-16 labels for difficulty sub-tabs (0=Normal, 1=Hard, 2=Very Hard, 3=Easy), World Ranking @Y hint,
+// and offline Records Time Attack (Tag) sub-views (2=Overall Ranking, 3=Tag Team Ranking).
 const char16_t* AllStagesDifficultyLabel(uint32_t subtab);
 const char16_t* WorldRankingToggleHint(bool all_stages);
+const char16_t* OfflineRecordsAllStagesLabel(uint32_t records_view);
 
 // 1280x720 layout for the World Ranking @Y toggle pill, placed cleanly to the right of sub_823C52F8's
 // native difficulty pill (which scales from 720x480 cx=149, cy=75, w=200, h=34 to x=[87.1, 442.7], y=[87.0, 138.0]).
@@ -164,5 +174,26 @@ std::optional<uint8_t> LowerTierStage(std::span<const int8_t> tier_table, uint8_
 
 // Returns true if active_stage and slot_stage share the same stage sound bank (identical, or upper/lower tier pair).
 bool SameStageAudioGroup(std::span<const int8_t> tier_table, uint8_t active_stage, uint8_t slot_stage);
+
+// Separate offline PB leaderboard storage for Time Attack (Tag — All Stages).
+// Contiguous DOA4 Time Attack (Tag) record block inside the save profile struct (*(uint32_t*)0x83035CC8):
+//   +0x0CD4 .. +0x0E63 : 10 Overall Top 10 entries   (10 * 0x28 = 0x190)
+//   +0x0E64 .. +0x192B : 69 Per-Character Top 3      (23 * 3 * 0x28 = 0xAC8)
+//   +0x192C .. +0x1DDB : 30 Tag Pair Top 30 entries  (30 * 0x28 = 0x4B0)
+// Total = 109 * 0x28 = 0x1108 (4360) bytes; initialized by sub_82305F70(base) at base + 0x0C58.
+inline constexpr uint32_t kLocalTaTagBlockOffset = 0x0CD4u;
+inline constexpr uint32_t kLocalTaTagInitOffset = 0x0C58u;
+inline constexpr size_t kLocalTaTagBlockSize = 0x1108u;
+inline constexpr size_t kLocalRecordsHeaderSize = 16u;
+inline constexpr size_t kLocalRecordsFileSize = kLocalRecordsHeaderSize + kLocalTaTagBlockSize;
+inline constexpr const char* kLocalRecordsFileName = "ta_tag_all_records.bin";
+
+std::array<uint8_t, kLocalRecordsFileSize> EncodeLocalRecordsFile(std::span<const uint8_t, kLocalTaTagBlockSize> block);
+bool DecodeLocalRecordsFile(std::span<const uint8_t> file_bytes, std::span<uint8_t, kLocalTaTagBlockSize> out_block);
+
+void SetLocalRecordsDir(std::filesystem::path dir);
+std::filesystem::path LocalRecordsPath();
+bool LoadLocalRecordsFromDisk(std::span<uint8_t, kLocalTaTagBlockSize> out_block);
+bool SaveLocalRecordsToDisk(std::span<const uint8_t, kLocalTaTagBlockSize> block);
 
 }  // namespace doa4::ta_tag_all
