@@ -89,6 +89,7 @@
 #include "np_det_internal.h"
 #include "np_det_lanes.h"
 #include "np_digest.h"
+#include "np_rpo_workers_pure.h"
 #include "np_session.h"
 
 #if defined(_WIN32)
@@ -463,7 +464,17 @@ REX_HOOK_RAW(sub_82793B68) {
 #endif
     }
   }
-  if (!doa4::np::Active()) return;
+  if (!doa4::np::Active()) {
+    if (doa4::np::rpo_workers::IsJobWorkerEntry(start)) {
+      const uint32_t handle = ctx.r3.u32;
+      uint32_t tid = 0;
+      if (auto* title = rex::kernel::GetProcessRuntime(); title && handle) {
+        if (const auto thread = title->GetThreadRegistry().FindByHandle(handle)) tid = thread->GetThreadID();
+      }
+      RpoWorkerCreated(start, tid);
+    }
+    return;
+  }
   const uint32_t handle = ctx.r3.u32;
   uint32_t tid = 0;
   if (auto* title = rex::kernel::GetProcessRuntime(); title && handle) {

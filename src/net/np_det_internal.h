@@ -118,6 +118,7 @@ bool WorkersFixAtStart();
 // creation order; start = its guest entry point, tid = XThread::thread_id().
 void ThreadCreated(uint32_t start, uint32_t tid);
 void WorkerCreated(uint32_t start, uint32_t tid);  // np_det_workers.cpp
+void RpoWorkerCreated(uint32_t start, uint32_t tid);  // np_det_workers.cpp: boot-time registry for DOA ONLINE lanes
 
 // np_det_trace.cpp (DOA4_NP_TRACE)
 enum ReadKind {

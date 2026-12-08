@@ -59,10 +59,12 @@
 
 #include "generated/default/dead_or_alive_4_funcs.h"
 
+#include "../retail/rpo_costume_gate.h"
 #include "np_det.h"
 #include "np_det_internal.h"
 #include "np_det_lanes.h"
 #include "np_lanes_pure.h"
+#include "np_rpo_workers_pure.h"
 #include "np_session.h"
 #include "np_stage_wait_pure.h"
 
@@ -305,7 +307,52 @@ void StageWaitBeforeUpdate(uint32_t lr) {
   }
 }
 
+// DOA ONLINE deterministic worker lane ordering (np_rpo_workers_pure.h): keeps the 20 lane workers in s6v1 lane
+// order and never running beside the main thread while inside a DOA ONLINE room (doa4::rpo::gate::InRoom()), closing
+// the Tag kSceneMt / stage-light timer race without affecting Direct Netplay or offline frame pacing.
+rpo_workers::Controller g_rpo_workers;
+thread_local int t_rpo_rank = -2;        // -2 not placed yet, -1 non-worker/failed, 0..24 job worker creation rank
+thread_local uint64_t t_rpo_round = 0;   // active round id while inside a lane/free worker section
+constexpr auto kRpoWorkerTimeout = std::chrono::milliseconds(500);
+std::atomic<uint32_t> g_rpo_timeout_logs{0};
+
+bool RpoWorkersSwitchOn() {
+  static const bool on = [] {
+    const char* e = TestSwitch("DOA4_RPO_WORKERS");
+    const bool v = !(e && e[0] == '0');
+    REXLOG_INFO("[doa4][RPO] job workers: {}",
+                v ? "lanes on inside DOA ONLINE rooms (20 lane workers ordered, never beside main)"
+                  : "OFF (test switch DOA4_RPO_WORKERS=0)");
+    return v;
+  }();
+  return on;
+}
+
+void RpoPlaceThis(uint32_t tid, uint32_t done, uint32_t wait, const uint8_t* base) {
+  const uint32_t entry = ThreadStart();
+  if (!rpo_workers::IsJobWorkerEntry(entry)) {
+    t_rpo_rank = -1;
+    return;
+  }
+  uint32_t starts[lanes::kChains];
+  for (int c = 0; c < lanes::kChains; ++c) starts[c] = Be32(base, kPool + 20u + uint32_t(c) * 4u);
+  bool just_armed = false;
+  bool just_failed = false;
+  t_rpo_rank = g_rpo_workers.PlaceWorker(tid, entry, done, wait, starts, &just_armed, &just_failed);
+  if (just_armed) {
+    REXLOG_INFO("[doa4][RPO] job workers: lanes armed (25 workers matched {})", lanes::kTableId);
+  } else if (just_failed) {
+    REXLOG_WARN("[doa4][RPO] job workers: placement mismatch ({}); lanes stand down", g_rpo_workers.Mismatch());
+  }
+}
+
 }  // namespace
+
+void RpoWorkerCreated(uint32_t start, uint32_t tid) {
+  if (!g_rpo_workers.RegisterCreated(start, tid)) {
+    REXLOG_WARN("[doa4][RPO] job workers: registration stood down ({})", g_rpo_workers.Mismatch());
+  }
+}
 
 void WorkersSetInputs(bool workers_fix_on, bool online, bool handoff_serial, bool replay, const std::string& meta_workers) {
   g_in_fix = workers_fix_on;
@@ -372,6 +419,7 @@ void WorkersStop() {
       g_token = 0;
     }
     g_cv.notify_all();  // waiters see Stopped() and run free
+    g_rpo_workers.Stop();
   }
   // mode 4's waiters too; then the last lanes:, vsm: and cpu: lines (Mode() answers 0 once stopped: the decided mode is read)
   eng::Stop(g_mode.load(std::memory_order_relaxed));
@@ -391,7 +439,24 @@ REX_HOOK_RAW(sub_827921C0) {
   }
   StageArrive();  // issue #10: counted before the original call signals this worker's done event
   if (!doa4::np::Active()) {
+    const uint32_t done = ctx.r3.u32, wait = ctx.r4.u32;
+    if (t_rpo_round != 0) {
+      g_rpo_workers.WorkerEnd(t_rpo_rank, t_rpo_round);
+      t_rpo_round = 0;
+    }
+    if (t_rpo_rank == -2) {
+      rex::kernel::KernelThread* thread =
+          rex::kernel::KernelThread::IsInThread() ? rex::kernel::KernelThread::GetCallingThread() : nullptr;
+      if (thread && !thread->IsMainThread()) {
+        RpoPlaceThis(thread->GetThreadID(), done, wait, base);
+      } else {
+        t_rpo_rank = -1;
+      }
+    }
     __imp__sub_827921C0(ctx, base);
+    if (t_rpo_rank >= 0) {
+      g_rpo_workers.WorkerWake(t_rpo_rank, kRpoWorkerTimeout, &t_rpo_round);
+    }
     return;
   }
   rex::kernel::KernelThread* thread = rex::kernel::KernelThread::GetCallingThread();
@@ -492,9 +557,30 @@ REX_HOOK_RAW(sub_82792140) {
   if (lanes_main && lr == 0x824F491Cu) eng::MainReachedMid();
   // Issue #10: the round opens at the first start event (+20; the five are set in order +20 to +36). The call site is read first,
   // so other SetEvent calls pay one compare.
-  if (lr == 0x824F48ACu && handle == Be32(base, kPool + 20) && IsMainThread()) StageRoundStart();
+  const bool rpo_main = !doa4::np::Active() && (lr == 0x824F48ACu || lr == 0x824F491Cu) && IsMainThread();
+  if (lr == 0x824F48ACu && handle == Be32(base, kPool + 20) && IsMainThread()) {
+    StageRoundStart();
+    if (rpo_main) {
+      g_rpo_workers.BeginRound(doa4::rpo::gate::InRoom() && RpoWorkersSwitchOn());
+    }
+  }
+  if (rpo_main && lr == 0x824F491Cu) g_rpo_workers.MainReachedMid();
   __imp__sub_82792140(ctx, base);
   if (lr == 0x824F491Cu && IsMainThread()) g_stage_window = true;  // issue #10: the stage update waits from here to the join
+  if (rpo_main) {
+    if (lr == 0x824F48ACu && handle == Be32(base, kPool + 36)) {
+      if (!g_rpo_workers.MainWaitFirst(kRpoWorkerTimeout) && g_rpo_timeout_logs.fetch_add(1, std::memory_order_relaxed) < 20) {
+        REXLOG_WARN("[doa4][RPO] job workers: main first wait timed out ({} ms); round stood down",
+                    kRpoWorkerTimeout.count());
+      }
+    } else if (lr == 0x824F491Cu) {
+      if (!g_rpo_workers.MainWaitSecond(kRpoWorkerTimeout) && g_rpo_timeout_logs.fetch_add(1, std::memory_order_relaxed) < 20) {
+        REXLOG_WARN("[doa4][RPO] job workers: main second wait timed out ({} ms); round stood down",
+                    kRpoWorkerTimeout.count());
+      }
+    }
+    return;
+  }
   if (lanes_main) {
     if (lr == 0x824F48ACu && handle == Be32(base, kPool + 36)) {
       AddMainWait(eng::MainWait(false));  // the first wait, after the fifth start event (rule 3)
@@ -526,6 +612,14 @@ REX_HOOK_RAW(sub_82791190) {
     eng::StallTest(w);
     return;
   }
+  if (!doa4::np::Active() && t_rpo_rank >= 0 && t_rpo_round != 0 && ctx.r3.u32 == Be32(base, kPool + 60)) {
+    const int w = t_rpo_rank;
+    const uint64_t r = t_rpo_round;
+    g_rpo_workers.WorkerMidWaitBegin(w, r);
+    __imp__sub_82791190(ctx, base);
+    g_rpo_workers.WorkerMidWaitEnd(w, r);
+    return;
+  }
   if (!doa4::np::Active() || t_rank < 0 || ctx.r3.u32 != Be32(base, kPool + 60)) {
     __imp__sub_82791190(ctx, base);
     return;
@@ -545,7 +639,14 @@ REX_HOOK_RAW(sub_82791190) {
 // so the cost of the ordered modes can be read beside the parallel one.
 REX_HOOK_RAW(sub_827922E0) {
   if (uint32_t(ctx.lr) == 0x824F4AE8u && IsMainThread()) g_stage_window = false;  // issue #10: the window ends at the join
-  if (!doa4::np::Active() || uint32_t(ctx.lr) != 0x824F4AE8u) {
+  if (!doa4::np::Active()) {
+    const bool rpo_join = uint32_t(ctx.lr) == 0x824F4AE8u && IsMainThread();
+    if (rpo_join) g_rpo_workers.MainBeforeJoin();
+    __imp__sub_827922E0(ctx, base);
+    if (rpo_join) g_rpo_workers.MainAfterJoin();
+    return;
+  }
+  if (uint32_t(ctx.lr) != 0x824F4AE8u) {
     __imp__sub_827922E0(ctx, base);
     return;
   }
