@@ -39,6 +39,7 @@
 #include <thread>
 #include <vector>
 
+#include <rex/kernel/guest_allocator.h>
 #include <rex/kernel/heap.h>
 #include <rex/kernel/object/event_object.h>
 #include <rex/kernel/object/notification_broadcaster.h>
@@ -1356,6 +1357,27 @@ uint32_t StoragePath(uint32_t buffer) {
   return reply.code;
 }
 
+// Async XLiveBase (0xFC) tasks (XStorageEnumerate 0x0005000A, XStringVerify 0x0005000D) allocate their
+// XLIVE_ASYNC_TASK block (~12-36 KB) from the 384 KB title workspace via XamAlloc(0, ...) and skip XamFree when
+// XMsgStartIORequest returns ERROR_IO_PENDING; XLiveBase owns freeing the block on completion. Free it here so
+// repeated chat verifications and storage enumerations never exhaust the title workspace (E_OUTOFMEMORY -> censored
+// lobby chat).
+bool IsAsyncTaskMessage(uint32_t app, uint32_t message) {
+  return app == verify::kApp && (message == storage::kEnumerate || message == verify::kMessage);
+}
+
+void FreeTaskBlock(uint32_t task_ptr) {
+  if (task_ptr == 0) return;
+  if (auto* rt = doa4::sdk::Runtime(); rt && rt->IsLoaded()) {
+    rt->GetGuestWorkspace().Free(task_ptr);
+  }
+}
+
+void FreeDroppedTask(const async::Request& r) {
+  if (!IsAsyncTaskMessage(r.app, r.message) || r.copy == 0) return;
+  if (const std::optional<uint32_t> task_ptr = Read32(r.copy)) FreeTaskBlock(*task_ptr);
+}
+
 // XStorageEnumerate (built-in answer storage_enum; rp_storage.h). The message's first word (the task), the task's 0x4C
 // bytes and its marshalled request (at most kMaxMarshalled bytes) are read through checks; the results are written only
 // when [results_ptr, results_ptr + results_size) is writable guest memory, checked before anything is built. One line:
@@ -1403,6 +1425,7 @@ uint32_t StorageEnum(uint32_t buffer) {
                           req ? storage::Ascii(req->path) : "-", req ? req->starting_index : 0,
                           req ? req->max_results : 0, task ? task->results_size : 0,
                           Hex8(task ? task->results_ptr : 0), code, why.empty() ? "" : " (" + why + ")"));
+  if (task_ptr && *task_ptr != 0) FreeTaskBlock(*task_ptr);
   return code;
 }
 
@@ -1422,13 +1445,14 @@ uint32_t StringVerify(uint32_t buffer) {
   std::string why;
   std::optional<uint16_t> strings;
   std::string req = "-";  // fix round 1 (LR34): verify::RequestText once the request range is readable
+  std::optional<uint32_t> task_ptr;
   storage::Task task;
   // The look-around fix round (M6 of 2a's review, R-g): verify::BuildReply allocates results_size host bytes, a size the
   // guest sets, so the whole answer runs under a catch, as StatsEnum's (an allocation failure never leaves through the
   // hook, R52 m2): X_E_FAIL (session::kFail), the reason "internal error", nothing written (the only guest write is the
   // last statement of the success branch, after which nothing throws).
   try {
-    const std::optional<uint32_t> task_ptr = buffer ? Read32(buffer) : std::nullopt;
+    task_ptr = buffer ? Read32(buffer) : std::nullopt;
     if (!task_ptr) {
       why = "message @" + Hex8(buffer) + " not readable";
     } else if (*task_ptr == 0 || !Readable(*task_ptr, storage::kTaskSize)) {
@@ -1476,6 +1500,7 @@ uint32_t StringVerify(uint32_t buffer) {
   rp::LogLine(fmt::format("stand-in string_verify: strings={} req={} results=@{} size={} -> {:#x}{}",
                           strings ? std::to_string(*strings) : std::string("-"), req, Hex8(task.results_ptr),
                           task.results_size, code, why.empty() ? "" : " (" + why + ")"));
+  if (task_ptr && *task_ptr != 0) FreeTaskBlock(*task_ptr);
   return code;
 }
 
@@ -2163,6 +2188,7 @@ std::optional<uint32_t> LaterHook(uint32_t app, uint32_t message, uint32_t overl
       superseded = s.pending.Supersede(overlapped, &dropped);
     }
     if (superseded == async::Superseded::kDropped && dropped) {
+      FreeDroppedTask(*dropped);
       FreeCopy(dropped->copy);
       if (dropped->held != 0) rpo::live::Abandon(dropped->held);  // Task 14 (wiring): its ticket is Taken until done
       SessionsDropTicket(dropped->held);                           // R298: superseded, never told success
@@ -2242,6 +2268,7 @@ std::optional<uint32_t> LaterHook(uint32_t app, uint32_t message, uint32_t overl
     if (added != async::Added::kRefused) MarkPending(overlapped);
   }
   if (added == async::Added::kRefused) {
+    FreeDroppedTask(r);
     FreeCopy(r.copy);
     if (r.held != 0) rpo::live::Abandon(r.held);  // Task 14 (wiring)
     SessionsDropTicket(r.held);                   // R298: refused by the full queue
@@ -2250,6 +2277,7 @@ std::optional<uint32_t> LaterHook(uint32_t app, uint32_t message, uint32_t overl
     return async::kRefused;
   }
   if (added == async::Added::kReplaced && dropped) {
+    FreeDroppedTask(*dropped);
     FreeCopy(dropped->copy);
     if (dropped->held != 0) rpo::live::Abandon(dropped->held);  // Task 14 (wiring)
     SessionsDropTicket(dropped->held);                           // R298: replaced, never told success
@@ -2443,6 +2471,7 @@ bool CancelHook(uint32_t overlapped) {
     return here;
   }
   if (!r) return true;
+  FreeDroppedTask(*r);
   FreeCopy(r->copy);
   if (r->held != 0) rpo::live::Abandon(r->held);  // Task 14 (wiring): its ticket is Taken until done
   SessionsDropTicket(r->held);                     // R298: cancelled before its answer, never told success
