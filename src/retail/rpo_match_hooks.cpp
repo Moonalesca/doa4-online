@@ -80,6 +80,10 @@ REX_EXTERN(sub_82449BC8);
 REX_EXTERN(__imp__sub_8242F558);
 REX_EXTERN(__imp__sub_82434D48);
 REX_EXTERN(__imp__sub_824F59B0);
+REX_EXTERN(__imp__sub_824F5F48);
+REX_EXTERN(__imp__sub_824F60B8);
+REX_EXTERN(sub_823EB618);
+REX_EXTERN(sub_823EB758);
 REX_EXTERN(__imp__sub_82965258);
 
 // The scheduler that runs the slots, the match step among them; one caller (dead_or_alive_4_recomp.17.cpp:71829).
@@ -397,6 +401,75 @@ REX_HOOK_RAW(sub_824F59B0) {
       rex::memory::store_and_swap<float>(base + z_addr, out_z);
     }
   }
+}
+
+// Tag spectator stage/camera sync (Host packer, sub_824F5F48; single caller sub_823EACB8 with r3 = record+76):
+// sub_823EAA68 already wrote Stage 6/8's 2-byte timer to buf+10..11 before sub_824F5F48 overwrites buf+0..11.
+// Pack the skipped stage-sync data into the unused 11-byte trailer at buf+12..22 (record+88..98).
+REX_HOOK_RAW(sub_824F5F48) {
+  const uint32_t buf = ctx.r3.u32;
+  const bool in_room = g_in_room.load(std::memory_order_relaxed) && buf != 0;
+  uint8_t saved_s8[2] = {0, 0};
+  if (in_room) {
+    saved_s8[0] = base[buf + 10u];
+    saved_s8[1] = base[buf + 11u];
+  }
+  __imp__sub_824F5F48(ctx, base);
+  if (!in_room) return;
+
+  static std::atomic<uint32_t> s_tag_stage_seq{0};
+  const mt::TagStageKind kind = mt::ClassifyRelayStage(base[0x83035CC0u], base[0x83035CC6u]);
+  const uint32_t seq = s_tag_stage_seq.fetch_add(1u, std::memory_order_relaxed);
+  const uint8_t magic = mt::SelectTagStageMagic(kind, seq);
+
+  std::memset(base + buf + mt::kTagStageTrailerOffset, 0, mt::kTagStageTrailerBytes);
+  base[buf + mt::kTagStageTrailerOffset] = magic;
+  if (magic == mt::kTagStageMagicTier) {
+    const PPCContext saved_ctx = ctx;
+    const uint32_t host_csr = ctx.fpscr.GetCSR();
+    ctx.r3.u64 = buf + mt::kTagStageTrailerOffset + 1u;
+    sub_823EB618(ctx, base);
+    ctx = saved_ctx;
+    ctx.fpscr.SetCSR(host_csr);
+  } else if (magic == mt::kTagStageMagicStage8) {
+    base[buf + mt::kTagStageTrailerOffset + 1u] = saved_s8[0];
+    base[buf + mt::kTagStageTrailerOffset + 2u] = saved_s8[1];
+  } else if (magic == mt::kTagStageMagicStage6) {
+    std::memcpy(base + buf + mt::kTagStageTrailerOffset + 1u, base + 0x830AD3E4u, 10u);
+  }
+}
+
+// Tag spectator stage/camera sync (Spectator unpacker, sub_824F60B8; single caller sub_823EAF18 with r3 = slot+76):
+// Apply the stage trailer BEFORE __imp__sub_824F60B8 so tier/sub-stage collision & camera bounds (82550B00/B80)
+// are already switched before sub_824F60B8 and sub_824F59B0 resolve fighter ground heights.
+REX_HOOK_RAW(sub_824F60B8) {
+  const uint32_t buf = ctx.r3.u32;
+  if (g_in_room.load(std::memory_order_relaxed) && buf != 0) {
+    const mt::TagStageKind kind = mt::ClassifyRelayStage(base[0x83035CC0u], base[0x83035CC6u]);
+    const uint8_t magic = base[buf + mt::kTagStageTrailerOffset];
+    if (mt::AcceptTagStageMagic(magic, kind)) {
+      if (magic == mt::kTagStageMagicTier) {
+        const PPCContext saved_ctx = ctx;
+        const uint32_t host_csr = ctx.fpscr.GetCSR();
+        ctx.r3.u64 = buf + mt::kTagStageTrailerOffset + 1u;
+        sub_823EB758(ctx, base);
+        ctx = saved_ctx;
+        ctx.fpscr.SetCSR(host_csr);
+      } else if (magic == mt::kTagStageMagicStage6) {
+        std::memcpy(base + 0x830AD3E4u, base + buf + mt::kTagStageTrailerOffset + 1u, 10u);
+      } else if (magic == mt::kTagStageMagicStage8) {
+        const int32_t view = static_cast<int8_t>(base[0x8321AF6Eu]);
+        if (static_cast<uint32_t>(view) <= 4u) {
+          const uint32_t entry = 0x8320D110u + static_cast<uint32_t>(view) * 4336u;
+          if (base[entry + 3836u] != 0) {
+            base[entry + 3876u] = base[buf + mt::kTagStageTrailerOffset + 1u];
+            base[entry + 3877u] = base[buf + mt::kTagStageTrailerOffset + 2u];
+          }
+        }
+      }
+    }
+  }
+  __imp__sub_824F60B8(ctx, base);
 }
 
 // The scheduler: take and wait now happen directly inside sub_8242F6E0 (after pre-sending local T + delay), so the

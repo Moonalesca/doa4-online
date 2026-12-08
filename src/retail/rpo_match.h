@@ -662,4 +662,47 @@ inline bool ConvergeSpectatorXZ(float cur_x, float cur_z, float pkt_x, float pkt
   return true;
 }
 
+// 5. Tag spectator stage/camera sync trailer (sub_824F5F48 / sub_824F60B8):
+//    Retail DOA4 forbade multi-tier and special stages in Tag, so sub_823EACB8 / sub_823EAF18 reused the
+//    12-byte stage-sync slot (record+76..87) for Tag partner data and skipped stage sync entirely.
+//    With doa4_tag_all_stages, Tag matches on tiered/special stages leave spectators stuck on tier 0 /
+//    sub-stage 0 with wrong floor heights and camera framing. Bytes +88..+98 of the 99-byte relay record
+//    (buf+12..22 relative to sub_824F5F48/sub_824F60B8's r3) are unused and zeroed by the game; we carry
+//    a magic-tagged stage trailer there (backwards-compatible with older hosts that leave buf+12 == 0).
+inline constexpr uint32_t kTagStageTrailerOffset = 12u;
+inline constexpr uint32_t kTagStageTrailerBytes = 11u;
+inline constexpr uint8_t kTagStageMagicTier = 0xA5u;    // +13..15: 3 bytes from sub_823EB618
+inline constexpr uint8_t kTagStageMagicStage6 = 0xA6u;  // +13..22: 10 bytes from 0x830AD3E4..ED
+inline constexpr uint8_t kTagStageMagicStage8 = 0xA8u;  // +13..14: 2 bytes for DAT_8320E034 (Stage 6 & 8)
+
+enum class TagStageKind : uint8_t { kTiered = 0, kStage6 = 1, kStage8 = 2 };
+
+inline TagStageKind ClassifyRelayStage(uint8_t stage_id, uint8_t sub_stage) {
+  if (stage_id == 6u || (stage_id == 21u && sub_stage == 4u)) return TagStageKind::kStage6;
+  if (stage_id == 8u || (stage_id == 21u && sub_stage == 3u)) return TagStageKind::kStage8;
+  return TagStageKind::kTiered;
+}
+
+// Selects which trailer magic a Tag host emits for this relay packet. Stage 6 needs both the 10-byte traffic
+// block (0xA6) and the 2-byte ambient timer (0xA8) in an 11-byte trailer, so it sends 0xA8 every 4th packet
+// and 0xA6 on the other 3 packets.
+inline uint8_t SelectTagStageMagic(TagStageKind kind, uint32_t seq) {
+  switch (kind) {
+    case TagStageKind::kStage6: return (seq & 3u) == 0u ? kTagStageMagicStage8 : kTagStageMagicStage6;
+    case TagStageKind::kStage8: return kTagStageMagicStage8;
+    case TagStageKind::kTiered: return kTagStageMagicTier;
+  }
+  return 0u;
+}
+
+// Validates that an incoming trailer magic byte matches the spectator's locally loaded stage.
+inline bool AcceptTagStageMagic(uint8_t magic, TagStageKind local_kind) {
+  switch (local_kind) {
+    case TagStageKind::kTiered: return magic == kTagStageMagicTier;
+    case TagStageKind::kStage6: return magic == kTagStageMagicStage6 || magic == kTagStageMagicStage8;
+    case TagStageKind::kStage8: return magic == kTagStageMagicStage8;
+  }
+  return false;
+}
+
 }  // namespace doa4::rpo::match

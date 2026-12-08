@@ -3457,6 +3457,42 @@ int main() {
     CHECK(mt::ConvergeSpectatorXZ(1.0f, 2.0f, 1.4f, 2.0f, &ox, &oz));      // sub-meter drift converges 25%
     CHECK(ox > 1.09f && ox < 1.11f && oz > 1.99f && oz < 2.01f);
   }
+  {  // Tag spectator stage/camera sync trailer (sub_824F5F48 / sub_824F60B8)
+    static_assert(mt::kTagStageTrailerOffset == 12u);
+    static_assert(mt::kTagStageTrailerOffset + mt::kTagStageTrailerBytes == 23u);  // 76 + 23 == 99-byte record
+    CHECK(mt::ClassifyRelayStage(6, 0) == mt::TagStageKind::kStage6);
+    CHECK(mt::ClassifyRelayStage(21, 4) == mt::TagStageKind::kStage6);
+    CHECK(mt::ClassifyRelayStage(8, 0) == mt::TagStageKind::kStage8);
+    CHECK(mt::ClassifyRelayStage(21, 3) == mt::TagStageKind::kStage8);
+    CHECK(mt::ClassifyRelayStage(21, 0) == mt::TagStageKind::kTiered);
+    CHECK(mt::ClassifyRelayStage(0, 0) == mt::TagStageKind::kTiered);
+    CHECK(mt::ClassifyRelayStage(14, 1) == mt::TagStageKind::kTiered);
+
+    // Tiered stages always emit 0xA5; Stage 8 always emits 0xA8; Stage 6 alternates 0xA8 (1/4) and 0xA6 (3/4).
+    CHECK(mt::SelectTagStageMagic(mt::TagStageKind::kTiered, 0) == mt::kTagStageMagicTier);
+    CHECK(mt::SelectTagStageMagic(mt::TagStageKind::kTiered, 1) == mt::kTagStageMagicTier);
+    CHECK(mt::SelectTagStageMagic(mt::TagStageKind::kStage8, 0) == mt::kTagStageMagicStage8);
+    CHECK(mt::SelectTagStageMagic(mt::TagStageKind::kStage8, 3) == mt::kTagStageMagicStage8);
+    CHECK(mt::SelectTagStageMagic(mt::TagStageKind::kStage6, 0) == mt::kTagStageMagicStage8);
+    CHECK(mt::SelectTagStageMagic(mt::TagStageKind::kStage6, 1) == mt::kTagStageMagicStage6);
+    CHECK(mt::SelectTagStageMagic(mt::TagStageKind::kStage6, 2) == mt::kTagStageMagicStage6);
+    CHECK(mt::SelectTagStageMagic(mt::TagStageKind::kStage6, 3) == mt::kTagStageMagicStage6);
+    CHECK(mt::SelectTagStageMagic(mt::TagStageKind::kStage6, 4) == mt::kTagStageMagicStage8);
+
+    // Backwards-compatible: 0x00 from older hosts is rejected for all stage kinds; cross-kind magics rejected.
+    CHECK(!mt::AcceptTagStageMagic(0x00, mt::TagStageKind::kTiered));
+    CHECK(!mt::AcceptTagStageMagic(0x00, mt::TagStageKind::kStage6));
+    CHECK(!mt::AcceptTagStageMagic(0x00, mt::TagStageKind::kStage8));
+    CHECK(mt::AcceptTagStageMagic(mt::kTagStageMagicTier, mt::TagStageKind::kTiered));
+    CHECK(!mt::AcceptTagStageMagic(mt::kTagStageMagicStage6, mt::TagStageKind::kTiered));
+    CHECK(!mt::AcceptTagStageMagic(mt::kTagStageMagicStage8, mt::TagStageKind::kTiered));
+    CHECK(mt::AcceptTagStageMagic(mt::kTagStageMagicStage6, mt::TagStageKind::kStage6));
+    CHECK(mt::AcceptTagStageMagic(mt::kTagStageMagicStage8, mt::TagStageKind::kStage6));
+    CHECK(!mt::AcceptTagStageMagic(mt::kTagStageMagicTier, mt::TagStageKind::kStage6));
+    CHECK(mt::AcceptTagStageMagic(mt::kTagStageMagicStage8, mt::TagStageKind::kStage8));
+    CHECK(!mt::AcceptTagStageMagic(mt::kTagStageMagicStage6, mt::TagStageKind::kStage8));
+    CHECK(!mt::AcceptTagStageMagic(mt::kTagStageMagicTier, mt::TagStageKind::kStage8));
+  }
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }
