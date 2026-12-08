@@ -198,13 +198,14 @@ int PacerExtraUs(float frames_ahead);
 // Frame-period floor pacer for rollback sessions:
 // Measuring elapsed wall time since the previous frame completed prevents both the 8-chunk audio queue and
 // post-Alt+Tab catch-up bursts from running frames faster than 60 fps and swallowing pacer sleeps.
-//  - Below 1.0 frames ahead (and in menus as an anti-burst floor): kRbFrameFloorUs (15,500 us, ~64.5 fps) so
-//    60 / 59.94 Hz VSync never misses a vblank while still capping fast-forward catch-up bursts.
-//  - At >= 1.0 frames ahead during active fights: kRbFrameUs (16,667 us) + min(2000, lround(frames_ahead * 500)),
-//    smoothly pacing at 58.3..53.6 fps until frames_ahead settles back below 1.0 (works with vsync on or off).
+//  - Below kRbPacerMinAhead (0.5 frames ahead, and in menus as an anti-burst floor): kRbFrameFloorUs (15,500 us,
+//    ~64.5 fps) so 60 / 59.94 Hz VSync never misses a vblank while still capping fast-forward catch-up bursts.
+//  - At >= 0.5 frames ahead during active fights: kRbFrameUs (16,667 us) + min(2000, lround(frames_ahead * 500)),
+//    smoothly pacing at 59.1..53.6 fps until frames_ahead settles back below 0.5 (works with vsync on or off).
 inline constexpr int kRbFrameUs = 16667;
 inline constexpr int kRbFrameFloorUs = 15500;
 inline constexpr int kRbPacerMaxExtraUs = 2000;
+inline constexpr float kRbPacerMinAhead = 0.5f;
 int RbTargetFrameUs(float frames_ahead);
 // Rollback-mode dynamic input delay outside active fights: rollback sessions switch to lockstep (window 0) in menus,
 // character select, and victory screens, where a low fight delay (e.g. 1 frame at 120 ms RTT) would throttle menus to
@@ -212,8 +213,9 @@ int RbTargetFrameUs(float frames_ahead);
 // [base_delay, 8] with 1-frame downward hysteresis in *cur_menu_delay; drop immediately back to base_delay in fights.
 uint8_t RollbackMenuDelay(uint8_t base_delay, bool fight_or_unconfirmed, float ping_ms, uint8_t* cur_menu_delay);
 
-// Rollback-mode Auto input delay from measured ping (RTT ms): keeps low input delay while letting the 8-frame
-// rollback window absorb latency + jitter (1f <=100 ms, 2f <=165 ms, 3f <=225 ms, 4f >225 ms; 2f when unmeasured).
+// Rollback-mode Auto input delay from measured ping (RTT ms): keeps baseline rollback depth around 1-2 frames so both
+// fast and slower/Proton peers hold a locked 60 fps while still saving 1-3 frames vs lockstep
+// (1f <=75 ms, 2f <=115 ms, 3f <=170 ms, 4f <=225 ms, 5f >225 ms; 2f when unmeasured).
 int RollbackDelayFromRtt(int rtt_ms);
 
 // True when a rollback session should predict/roll back: in an active fight round (fight_state == 2) AND past the

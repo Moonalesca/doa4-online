@@ -149,6 +149,13 @@ const std::vector<Entry>& AuditedRollbackEntries() {
   static const std::vector<Entry> kEntries = {
       {0x82B92AD8u, 0x200u, "audio"},
       {0x82FC9398u, 4u, "cri"},
+      {0x830ADD00u, 8u, "audio"},
+      {0x830ADD14u, 8u, "audio"},
+      {0x830ADD28u, 8u, "audio"},
+      {0x830ADD3Cu, 8u, "audio"},
+      {0x830ADD50u, 8u, "audio"},
+      {0x830ADD64u, 8u, "audio"},
+      {0x830ADD78u, 8u, "audio"},
       {0x830C5A30u, 4u, "d3d"},
       {0x830C5A74u, 4u, "d3d"},
       {0x830C5BFCu, 4u, "d3d"},
@@ -187,10 +194,16 @@ bool ZeroStaticD3dResourceFences(const uint8_t* raw, size_t len, std::vector<uin
     return (uint32_t(b[off]) << 24) | (uint32_t(b[off + 1]) << 16) | (uint32_t(b[off + 2]) << 8) | uint32_t(b[off + 3]);
   };
   for (size_t off = 4; off + 12 <= len; off += 4) {
-    if (rd32(p, off + 4) != 0xFFFF0000u || rd32(p, off + 8) != 0xFFFF0000u) continue;
+    if (rd32(p, off + 4) != 0xFFFF0000u) continue;
     const uint32_t common = rd32(p, off - 4);
     const uint32_t rtype = common >> 16;
     if (rtype < 1 || rtype > 4 || (common & 0xFFFFu) != 1u) continue;
+    const uint32_t word_c = rd32(p, off + 8);
+    if (word_c != 0xFFFF0000u) {
+      // Xbox 360 D3DVertexBuffer (type 1, 20 bytes) stores GPUVERTEX_FETCH_CONSTANT dword[0] at +0x0C
+      // (low 2 bits == 3 = GPUCONSTANTTYPE_VERTEX, non-zero physical address in upper 16 bits; e.g. 0x83457870).
+      if (rtype != 1u || (word_c & 3u) != 3u || (word_c & 0xFFFF0000u) == 0u) continue;
+    }
     if (rd32(p, off) == 0u) continue;
     if (!in_scratch) {
       scratch->assign(raw, raw + len);

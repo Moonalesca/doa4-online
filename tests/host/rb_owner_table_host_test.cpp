@@ -160,8 +160,8 @@ void TestHeader() {
 
 void TestAuditedRollbackTable() {
   const auto& entries = doa4::rb::owner::AuditedRollbackEntries();
-  Check("audited rollback table has 25 entries", entries.size() == 25);
-  Check("audited rollback table hash is 0xD0323305500B8D93", TableHash(entries) == 0xD0323305500B8D93ull);
+  Check("audited rollback table has 32 entries", entries.size() == 32);
+  Check("audited rollback table hash is 0xF9D9F7E5D5AA61C8", TableHash(entries) == 0xF9D9F7E5D5AA61C8ull);
   const auto ranges = doa4::rb::owner::AuditedRollbackRanges();
   Check("audited rollback ranges count matches entries", ranges.size() == entries.size());
 
@@ -237,6 +237,23 @@ void TestZeroStaticD3dResourceFences() {
   const bool in_place = doa4::rb::owner::ZeroStaticD3dResourceFences(raw.data(), raw.size(), &scratch, true);
   Check("ZeroStaticD3dResourceFences: in_scratch=true preserves prior scratch edits and zeroes fences",
         in_place && get_be32(scratch, 36) == 0u && get_be32(scratch, 68) == 0x12345678u);
+
+  // Xbox 360 static D3DVertexBuffer (type 1, 20 bytes) stores GPUVERTEX_FETCH_CONSTANT dword[0] at +0x0C
+  // (e.g. 0x83457870: 00010001 000108DD FFFF0000 F7341003 00004B02). Must zero +0x04 while rejecting non-VB
+  // headers (type 3 with non-FFFF0000 +0x0C, or VB with invalid fetch constant type/address).
+  std::vector<uint8_t> vb_buf(96, 0x00);
+  put_be32(vb_buf, 0, 0x00010001u);  put_be32(vb_buf, 4, 0x000108DDu);  put_be32(vb_buf, 8, 0xFFFF0000u);  put_be32(vb_buf, 12, 0xF7341003u); put_be32(vb_buf, 16, 0x00004B02u);
+  put_be32(vb_buf, 20, 0x00010001u); put_be32(vb_buf, 24, 0x000108E3u); put_be32(vb_buf, 28, 0xFFFF0000u); put_be32(vb_buf, 32, 0xF7346003u); put_be32(vb_buf, 36, 0x00004B02u);
+  // Non-matching: type 3 with +0x0C != FFFF0000 (like 0x82C5945C), type 1 with (word_c & 3) != 3, type 1 with upper16 == 0.
+  put_be32(vb_buf, 40, 0x00030001u); put_be32(vb_buf, 44, 0x01AB0003u); put_be32(vb_buf, 48, 0xFFFF0000u); put_be32(vb_buf, 52, 0x0000000Cu);
+  put_be32(vb_buf, 56, 0x00010001u); put_be32(vb_buf, 60, 0x00001111u); put_be32(vb_buf, 64, 0xFFFF0000u); put_be32(vb_buf, 68, 0xF7341002u);
+  put_be32(vb_buf, 72, 0x00010001u); put_be32(vb_buf, 76, 0x00002222u); put_be32(vb_buf, 80, 0xFFFF0000u); put_be32(vb_buf, 84, 0x00000003u);
+  scratch.clear();
+  const bool vb_ok = doa4::rb::owner::ZeroStaticD3dResourceFences(vb_buf.data(), vb_buf.size(), &scratch, false);
+  Check("ZeroStaticD3dResourceFences: zeroes Xbox 360 D3DVertexBuffer fences (0x83457870 layout) without false positives",
+        vb_ok && get_be32(scratch, 4) == 0u && get_be32(scratch, 24) == 0u &&
+        get_be32(scratch, 12) == 0xF7341003u && get_be32(scratch, 32) == 0xF7346003u &&
+        get_be32(scratch, 44) == 0x01AB0003u && get_be32(scratch, 60) == 0x00001111u && get_be32(scratch, 76) == 0x00002222u);
 }
 
 }  // namespace

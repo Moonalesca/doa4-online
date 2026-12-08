@@ -65,8 +65,9 @@ std::vector<std::pair<uint32_t, uint32_t>> AuditedRollbackRanges();
 
 // Zeroes the host-wall-clock-dependent D3D Fence word (+0x04) of any static Xbox 360 D3DResource embedded in a
 // rollback sweep block (big-endian signature: Common = (type << 16) | 1 with type in 1..4 [VB/IB/Texture/Surface],
-// Fence != 0, ReadFence == 0xFFFF0000, Identifier == 0xFFFF0000). Copies raw into *scratch lazily on the first
-// modification; returns true iff *scratch holds the canonicalized bytes.
+// Fence != 0, ReadFence == 0xFFFF0000, and either Identifier == 0xFFFF0000 or, for D3DVertexBuffer (type 1, sizeof
+// 0x14), a valid GPUVERTEX_FETCH_CONSTANT dword[0] with low 2 bits == 3 and non-zero upper address bits). Copies raw
+// into *scratch lazily on the first modification; returns true iff *scratch holds the canonicalized bytes.
 bool ZeroStaticD3dResourceFences(const uint8_t* raw, size_t len, std::vector<uint8_t>* scratch, bool in_scratch);
 
 }  // namespace doa4::rb::owner

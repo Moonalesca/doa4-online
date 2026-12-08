@@ -671,7 +671,7 @@ int PacerExtraUs(float frames_ahead) {
 }
 
 int RbTargetFrameUs(float frames_ahead) {
-  if (!(frames_ahead >= 1.0f)) return kRbFrameFloorUs;  // below 1.0 frame, negative, or NaN
+  if (!(frames_ahead >= kRbPacerMinAhead)) return kRbFrameFloorUs;  // below 0.5 frame, negative, or NaN
   const double extra = double(frames_ahead) * 500.0;
   const int clamped = extra >= double(kRbPacerMaxExtraUs) ? kRbPacerMaxExtraUs : int(std::lround(extra));
   return kRbFrameUs + clamped;
@@ -703,10 +703,11 @@ uint8_t RollbackMenuDelay(uint8_t base_delay, bool fight_or_unconfirmed, float p
 
 int RollbackDelayFromRtt(int rtt_ms) {
   if (rtt_ms < 0) return 2;
-  if (rtt_ms <= 100) return 1;
-  if (rtt_ms <= 165) return 2;
-  if (rtt_ms <= 225) return 3;
-  return 4;
+  if (rtt_ms <= 75) return 1;
+  if (rtt_ms <= 115) return 2;
+  if (rtt_ms <= 170) return 3;
+  if (rtt_ms <= 225) return 4;
+  return 5;
 }
 
 bool RollbackFightActive(uint8_t fight_state, uint8_t fight_phase) {

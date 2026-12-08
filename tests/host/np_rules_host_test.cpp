@@ -1376,15 +1376,18 @@ static void TestDelayPacer() {
   CHECK(rules::PacerExtraUs(-std::numeric_limits<float>::infinity()) == 0);
   CHECK(rules::PacerExtraUs(std::numeric_limits<float>::quiet_NaN()) == 0);
 
-  Group("RbTargetFrameUs: rollback frame-period target (15500 us floor below 1.0, 16667 + min(2000, fa*500) at >= 1.0)");
+  Group("RbTargetFrameUs: rollback frame-period target (15500 us floor below 0.5, 16667 + min(2000, fa*500) at >= 0.5)");
   CHECK(rules::kRbFrameUs == 16667);
   CHECK(rules::kRbFrameFloorUs == 15500);
   CHECK(rules::kRbPacerMaxExtraUs == 2000);
-  CHECK(rules::RbTargetFrameUs(0.99f) == 15500);
+  CHECK(rules::kRbPacerMinAhead == 0.5f);
+  CHECK(rules::RbTargetFrameUs(0.49f) == 15500);
   CHECK(rules::RbTargetFrameUs(0.0f) == 15500);
   CHECK(rules::RbTargetFrameUs(-2.0f) == 15500);
   CHECK(rules::RbTargetFrameUs(std::numeric_limits<float>::quiet_NaN()) == 15500);
   CHECK(rules::RbTargetFrameUs(-std::numeric_limits<float>::infinity()) == 15500);
+  CHECK(rules::RbTargetFrameUs(0.5f) == 16917);
+  CHECK(rules::RbTargetFrameUs(0.8f) == 17067);
   CHECK(rules::RbTargetFrameUs(1.0f) == 17167);
   CHECK(rules::RbTargetFrameUs(2.0f) == 17667);
   CHECK(rules::RbTargetFrameUs(3.0f) == 18167);
@@ -2101,13 +2104,16 @@ static void TestRollbackHelpers() {
   Group("RollbackDelayFromRtt: RTT breakpoints and unmeasured default");
   CHECK(rules::RollbackDelayFromRtt(-1) == 2);
   CHECK(rules::RollbackDelayFromRtt(0) == 1);
-  CHECK(rules::RollbackDelayFromRtt(100) == 1);
-  CHECK(rules::RollbackDelayFromRtt(101) == 2);
-  CHECK(rules::RollbackDelayFromRtt(165) == 2);
-  CHECK(rules::RollbackDelayFromRtt(166) == 3);
-  CHECK(rules::RollbackDelayFromRtt(225) == 3);
-  CHECK(rules::RollbackDelayFromRtt(226) == 4);
-  CHECK(rules::RollbackDelayFromRtt(400) == 4);
+  CHECK(rules::RollbackDelayFromRtt(75) == 1);
+  CHECK(rules::RollbackDelayFromRtt(76) == 2);
+  CHECK(rules::RollbackDelayFromRtt(115) == 2);
+  CHECK(rules::RollbackDelayFromRtt(116) == 3);
+  CHECK(rules::RollbackDelayFromRtt(125) == 3);
+  CHECK(rules::RollbackDelayFromRtt(170) == 3);
+  CHECK(rules::RollbackDelayFromRtt(171) == 4);
+  CHECK(rules::RollbackDelayFromRtt(225) == 4);
+  CHECK(rules::RollbackDelayFromRtt(226) == 5);
+  CHECK(rules::RollbackDelayFromRtt(400) == 5);
 
   Group("RollbackFightActive: requires fight_state==2 AND fight_phase>=2 (excludes phase 1 loading/intro)");
   CHECK(!rules::RollbackFightActive(0, 2));

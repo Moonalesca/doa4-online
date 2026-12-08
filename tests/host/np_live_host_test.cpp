@@ -1757,30 +1757,37 @@ static void TestRollbackSendEarlyIdempotentAndEndFrame() {
 
 static void TestRollbackFramePeriodPacer() {
   Group("rollback pacer: frame-period floor prevents catch-up bursts and smoothly paces ahead peer");
-  // Part 1: Normal 16.667 ms cadence -> legacy 556 us in menus, smooth 1000 us/frame in fight at fa=2.0, 0 at fa<=0.5.
+  // Part 1: Normal 16.667 ms cadence -> legacy 556 us in menus, smooth 1000 us/frame in fight at fa=2.0,
+  // gentle 300 us/frame at fa=0.6, and 0 at fa<0.5 (0.25).
   {
     RbSimWorld w;
     w.one_way_us = 10'000;
     w.delay = 1;
     w.pred_window = 8;
     for (int s = 0; s < 2; ++s) {
-      w.p[s].target_frames = 50;
+      w.p[s].target_frames = 55;
       w.p[s].window_fn = [](int32_t f) -> uint8_t { return f >= 10 ? 8 : 0; };
     }
-    w.p[0].fa = [&] { return w.p[0].cur_frame >= 40 ? 0.5f : 2.0f; };
+    w.p[0].fa = [&] {
+      if (w.p[0].cur_frame >= 45) return 0.25f;
+      if (w.p[0].cur_frame >= 40) return 0.6f;
+      return 2.0f;
+    };
     w.p[1].fa = [] { return -2.0f; };
     w.Setup();
     w.Execute();
-    CHECKF(w.p[0].cur_frame == 50 && w.p[1].cur_frame == 50, "pacer frames %d / %d", w.p[0].cur_frame, w.p[1].cur_frame);
+    CHECKF(w.p[0].cur_frame == 55 && w.p[1].cur_frame == 55, "pacer frames %d / %d", w.p[0].cur_frame, w.p[1].cur_frame);
     CHECKF(w.p[1].sleeps.empty(), "B slept %zu times on -2.0", w.p[1].sleeps.size());
-    int menu_sleeps = 0, fight_sleeps = 0, other_sleeps = 0;
+    int menu_sleeps = 0, fight_sleeps = 0, gentle_sleeps = 0, other_sleeps = 0;
     for (uint32_t us : w.p[0].sleeps) {
       if (us == 556u) ++menu_sleeps;
-      else if (us == 1000u) ++fight_sleeps;  // 17667 - 16667
+      else if (us == 1000u) ++fight_sleeps;   // 17667 - 16667 (fa = 2.0)
+      else if (us == 300u) ++gentle_sleeps;   // 16967 - 16667 (fa = 0.6)
       else ++other_sleeps;
     }
-    CHECKF(menu_sleeps == 10 && fight_sleeps == 30 && other_sleeps == 0,
-           "A sleeps: menu(556)=%d fight(1000)=%d other=%d (want 10, 30, 0)", menu_sleeps, fight_sleeps, other_sleeps);
+    CHECKF(menu_sleeps == 10 && fight_sleeps == 30 && gentle_sleeps == 5 && other_sleeps == 0,
+           "A sleeps: menu(556)=%d fight(1000)=%d gentle(300)=%d other=%d (want 10, 30, 5, 0)", menu_sleeps,
+           fight_sleeps, gentle_sleeps, other_sleeps);
   }
   // Part 2: Fast 4.0 ms burst frames (audio-drain / Alt+Tab catch-up) -> 11,500 us floor sleep in both menus & fights.
   {
