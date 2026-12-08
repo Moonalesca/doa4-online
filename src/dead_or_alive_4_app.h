@@ -2137,6 +2137,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     (void)PortBind("bind_doa4_netstats", [this] { ToggleNetStats(); });
     (void)PortBind("bind_doa4_fps", [this] { ToggleFps(); });
     (void)PortBind("bind_doa4_hitboxes", [this] { ToggleHitboxOverlay(); });
+    (void)PortBind("bind_doa4_freecam", [] {});  // Task 7 wires ToggleFreeCam()
     (void)PortBind("bind_doa4_audiomark", [] {
       const int32_t f = doa4::np::SessionFrame();
       if (f >= 0) {

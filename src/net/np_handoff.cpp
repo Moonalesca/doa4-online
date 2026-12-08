@@ -496,7 +496,7 @@ const std::vector<std::string>& GuestSettingNames() { return Reg().names; }
 bool IsSessionLocalKey(std::string_view name) {
   // The Controls tab's 31 controller keys, then (hotkeys Task 3) the Hotkeys table's ten run-time binds (RegisterBind's
   // cvars; the list in src/doa4_hotkeys.cpp kHotkeys, kept apart here: the host test checks the two agree).
-  static constexpr std::array<std::string_view, 42> kKeys = {
+  static constexpr std::array<std::string_view, 43> kKeys = {
       "pad_remap_p1",          "pad_remap_p2",          "pad_remap_p3",         "pad_remap_p4",
       "pad_vibration_p1",      "pad_vibration_p2",      "pad_vibration_p3",     "pad_vibration_p4",
       "mnk_mode",              "mnk_user_index",        "keybind_a",            "keybind_b",
@@ -507,7 +507,7 @@ bool IsSessionLocalKey(std::string_view name) {
       "keybind_dpad_down",     "keybind_dpad_left",     "keybind_dpad_right",
       "bind_doa4_menu",        "bind_doa4_fullscreen",  "bind_doa4_photo",      "bind_doa4_fps",
       "bind_doa4_netstats",    "bind_doa4_audiomark",   "bind_doa4_diag",       "bind_debug_overlay",
-      "bind_settings",         "bind_console",          "bind_doa4_hitboxes"};
+      "bind_settings",         "bind_console",          "bind_doa4_hitboxes",   "bind_doa4_freecam"};
   return std::find(kKeys.begin(), kKeys.end(), name) != kKeys.end();
 }
 

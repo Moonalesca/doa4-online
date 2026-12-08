@@ -120,7 +120,7 @@ static void table_order_and_defaults() {
   struct Row {
     const char *cvar, *label, *key;
   };
-  const Row want[11] = {
+  const Row want[12] = {
       {"bind_doa4_menu", "Open / close this menu", "Escape"},
       {"bind_doa4_fullscreen", "Fullscreen / windowed", "F11"},
       {"bind_doa4_photo", "Take a photo", "F12"},
@@ -132,9 +132,10 @@ static void table_order_and_defaults() {
       {"bind_settings", "Settings overlay", "F4"},
       {"bind_console", "Console", "Backtick"},
       {"bind_doa4_hitboxes", "Show hitboxes / hurtboxes", "F10"},
+      {"bind_doa4_freecam", "Toggle free camera", "F1"},
   };
-  CHECK(kHotkeys.size() == 11);
-  for (size_t i = 0; i < 11 && i < kHotkeys.size(); ++i) {
+  CHECK(kHotkeys.size() == 12);
+  for (size_t i = 0; i < 12 && i < kHotkeys.size(); ++i) {
     CHECK(std::strcmp(kHotkeys[i].cvar, want[i].cvar) == 0);
     CHECK(std::strcmp(kHotkeys[i].label, want[i].label) == 0);
     CHECK(std::strcmp(kHotkeys[i].default_key, want[i].key) == 0);
@@ -146,6 +147,7 @@ static void table_order_and_defaults() {
   CHECK(std::strcmp(kHotkeys[kNetStats].cvar, "bind_doa4_netstats") == 0);
   CHECK(std::strcmp(kHotkeys[kConsole].cvar, "bind_console") == 0);
   CHECK(std::strcmp(kHotkeys[kHitboxes].cvar, "bind_doa4_hitboxes") == 0);
+  CHECK(std::strcmp(kHotkeys[kFreeCam].cvar, "bind_doa4_freecam") == 0);
   CHECK(IsMouseKey("LMB") && IsMouseKey("RMB") && IsMouseKey("MMB"));
   CHECK(!IsMouseKey("lmb") && !IsMouseKey("Escape") && !IsMouseKey("") && !IsMouseKey("M"));
 }
@@ -240,7 +242,7 @@ static void assign_same_key_is_no_change() {
   Expect("Guide<-none", Assign(t, K(kGuide), ""), {}, "", {});
   // A row past either table is no change (and no out-of-range read: the runner is built hardened).
   Expect("K99<-F1", Assign(t, K(99), "F1"), {}, "", {});
-  Expect("H11<-F1", Assign(t, H(11), "F1"), {}, "", {});
+  Expect("H12<-F13", Assign(t, H(12), "F13"), {}, "", {});
 }
 
 static void clear_never_swaps() {
@@ -586,7 +588,7 @@ static void menu_key_at_start_m1() {
   CHECK(MenuKeyAtStart("F11", FakeIsKeyName, &why, others, FakeSameKey) == "Escape");  // the second row: fullscreen
   CHECK(why == "bind_doa4_menu \"F11\" is also bind_doa4_fullscreen's key: the menu keeps Escape");
   why = "stale";
-  CHECK(MenuKeyAtStart("F1", FakeIsKeyName, &why, others, FakeSameKey) == "F1");  // a free key is kept
+  CHECK(MenuKeyAtStart("F2", FakeIsKeyName, &why, others, FakeSameKey) == "F2");  // a free key is kept
   CHECK(why.empty());
   // the fps row moved off F7 (its own saved value, applied before the menu's): F7 is free
   std::vector<std::pair<std::string, std::string>> moved = others;
@@ -674,7 +676,7 @@ static void apply_all_or_undo_m4() {
   }
   // A reset with three changes: three hotkeys moved off their defaults and back; the 2nd save fails, the 3rd never runs.
   Tables moved = before;
-  moved.hotkey_keys[kFullscreen] = "F1";
+  moved.hotkey_keys[kFullscreen] = "F13";
   moved.hotkey_keys[kPhoto] = "F2";
   moved.hotkey_keys[kFps] = "F5";
   const Outcome reset = ResetHotkeys(moved);
@@ -684,7 +686,7 @@ static void apply_all_or_undo_m4() {
     const ApplyResult r = ApplyAllOrUndo(moved, reset.changes, [&](const Change& c) { return s.Apply(c); });
     CHECK(r.failed == std::optional<size_t>(1) && !r.undo_failed);
     CHECK(s.t.hotkey_keys == moved.hotkey_keys);
-    CHECK(s.log == (std::vector<std::string>{"H1=F11", "H2=F12", "H2=F2", "H1=F1"}));
+    CHECK(s.log == (std::vector<std::string>{"H1=F11", "H2=F12", "H2=F2", "H1=F13"}));
   }
   {  // an undo fails too: reported, and the undo goes on to the first change
     Store s{before, 0, {2, 3}};
