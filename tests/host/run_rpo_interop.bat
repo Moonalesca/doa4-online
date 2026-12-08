@@ -17,9 +17,15 @@ set "OUT=%TEMP%\doa4_rpo_interop"
 if not exist "%OUT%" mkdir "%OUT%"
 if exist "%OUT%\rpo_interop.exe" del "%OUT%\rpo_interop.exe"
 set "MONO=%~dp0..\..\third_party\monocypher"
+set "MINIZ=%~dp0..\..\third_party\miniz"
 set "R=%~dp0..\..\src\retail"
 set "N=%~dp0..\..\src\net"
 clang-cl /nologo /c /O2 /I"%MONO%" "%MONO%\monocypher.c" "%MONO%\monocypher-ed25519.c" /Fo"%OUT%\\"
+if errorlevel 1 (
+  echo BUILD FAILED
+  exit /b 1
+)
+clang-cl /nologo /c /O2 /DMINIZ_NO_STDIO /DMINIZ_NO_ARCHIVE_WRITING_APIS /DMINIZ_NO_TIME /I"%MINIZ%" "%MINIZ%\miniz.c" /Fo"%OUT%\miniz.obj"
 if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1
@@ -31,7 +37,7 @@ if errorlevel 1 (
 )
 rem Task 16a: the stats case encodes with rpo_stats.cpp (and rp_stats.cpp's title table); Task 16b (R155): rpo_stats.cpp's
 rem Boards calls rpo_identity.cpp's SanitiseName (which calls rpo_addr.cpp)
-clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 /I"%REXSDK_DIR%\include" /I"%MONO%" "%~dp0rpo_interop.cpp" "%R%\rpo_stats.cpp" "%R%\rp_stats.cpp" "%R%\rpo_identity.cpp" "%R%\rpo_addr.cpp" "%R%\rpo_carrier.cpp" "%R%\rpo_match.cpp" "%R%\rpo_paths.cpp" "%R%\rpo_ping.cpp" "%R%\rpo_client.cpp" "%R%\rpo_wire.cpp" "%R%\rpo_crypto.cpp" "%OUT%\np_transport.obj" "%OUT%\np_wire.obj" "%OUT%\np_rules.obj" "%OUT%\monocypher.obj" "%OUT%\monocypher-ed25519.obj" ws2_32.lib iphlpapi.lib bcrypt.lib /Fo"%OUT%\\" /Fe"%OUT%\rpo_interop.exe"
+clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 /DMINIZ_NO_STDIO /DMINIZ_NO_ARCHIVE_WRITING_APIS /DMINIZ_NO_TIME /I"%REXSDK_DIR%\include" /I"%MONO%" /I"%MINIZ%" "%~dp0rpo_interop.cpp" "%R%\rpo_economy.cpp" "%R%\rpo_stats.cpp" "%R%\rp_stats.cpp" "%R%\rpo_identity.cpp" "%R%\rpo_addr.cpp" "%R%\rpo_carrier.cpp" "%R%\rpo_match.cpp" "%R%\rpo_paths.cpp" "%R%\rpo_ping.cpp" "%R%\rpo_client.cpp" "%R%\rpo_wire.cpp" "%R%\rpo_crypto.cpp" "%OUT%\np_transport.obj" "%OUT%\np_wire.obj" "%OUT%\np_rules.obj" "%OUT%\monocypher.obj" "%OUT%\monocypher-ed25519.obj" "%OUT%\miniz.obj" ws2_32.lib iphlpapi.lib bcrypt.lib /Fo"%OUT%\\" /Fe"%OUT%\rpo_interop.exe"
 if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1

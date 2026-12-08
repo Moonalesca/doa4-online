@@ -17,6 +17,7 @@
 #include "../../src/retail/rpo_client.h"
 #include "../../src/retail/rpo_config.h"
 #include "../../src/retail/rpo_crypto.h"
+#include "../../src/retail/rpo_economy.h"
 #include "../../src/retail/rpo_identity.h"
 #include "../../src/retail/rpo_stats.h"
 #include "../../src/retail/rpo_wire.h"
@@ -96,7 +97,16 @@ struct Player {
   Client client;
   Carrier carrier;
   SignIn signin;
+  std::mutex mu;
+  std::vector<wire::EconomyState> econ;
+  std::vector<wire::MatchSettled> settled;
 };
+
+std::string Hex64(int64_t v) {
+  char buf[17];
+  std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(v));
+  return buf;
+}
 
 }  // namespace
 
@@ -122,9 +132,31 @@ int main(int argc, char** argv) {
     cfg.port = uint16_t(port);
     cfg.server_key = key;
     cfg.build_id = std::string(kBuildId);
+    cfg.on_economy_state = [p](const wire::EconomyState& st) {
+      std::lock_guard<std::mutex> l(p->mu);
+      p->econ.push_back(st);
+    };
+    cfg.on_match_settled = [p](const wire::MatchSettled& ms) {
+      std::lock_guard<std::mutex> l(p->mu);
+      p->settled.push_back(ms);
+    };
     p->signin = p->client.Start(cfg, p->id, Prefixed(p->who));
     if (p->signin.result != SignIn::Result::kOk) return Fail("sign-in of " + p->who);
     std::printf("signed in: %s is player %u\n", p->who.c_str(), unsigned(p->signin.number));
+    if (!Wait([&] {
+          std::lock_guard<std::mutex> l(p->mu);
+          return !p->econ.empty();
+        }, 3000)) {
+      return Fail("ECONOMY_GET auto-fetch for " + p->who);
+    }
+    {
+      std::lock_guard<std::mutex> l(p->mu);
+      const auto parsed = economy::FromWire(p->econ.front());
+      if (!parsed || !parsed->migrated || parsed->gp_0e != 10000 || parsed->gp_0f != 10000 ||
+          parsed->zack_cash != 10000) {
+        return Fail("initial ECONOMY_STATE mismatch for " + p->who);
+      }
+    }
     std::array<uint8_t, 4> ip{};
     uint16_t sport = 0;
     if (!p->client.server_address(&ip, &sport)) return Fail("server_address of " + p->who);
@@ -192,6 +224,79 @@ int main(int argc, char** argv) {
   const auto ca = a.carrier.counters(), cb = b.carrier.counters();
   std::printf("carrier A: relays %u delivered %u pongs %u; carrier B: relays %u delivered %u pongs %u\n",
               ca.relays_queued, ca.delivered, ca.pongs, cb.relays_queued, cb.delivered, cb.pongs);
+
+  // Task 7 (kProto = 3): match attestation (MATCH_START + MATCH_RESULT -> MATCH_SETTLED on track 1 / view 0x0F),
+  // synchronous shop buy (SyncEconomyBuy), and equip persistence (SendEconomyEquip + ECONOMY_GET).
+  int64_t a_settled_gp = 0;
+  int64_t b_settled_gp = 0;
+  uint64_t a_cash_after_match = 0;
+  {
+    wire::MatchStart ms;
+    ms.sid = rc.sid;
+    ms.match_seq = 1;
+    ms.track = 1;  // view 0x0F (Tag)
+    ms.mode = 0;   // Single
+    ms.rounds = 3;
+    ms.team_a = {a.signin.xuid};
+    ms.team_b = {b.signin.xuid};
+    const std::vector<uint8_t> ms_body = wire::Encode(ms);
+    for (Player* p : {&a, &b}) {
+      std::vector<uint8_t> rep;
+      if (!Ask(p->client, wire::kTypeMatchStart, ms_body, &type, &rep)) return Fail("MATCH_START: no reply");
+      const auto k = wire::DecodeAck(rep);
+      if (type != wire::kTypeAck || !k || k->status != 0) return Fail("MATCH_START refused for " + p->who);
+    }
+    const wire::MatchResult mr{rc.sid, 1, wire::kMatchOutcomeTeamAWin};
+    if (!a.client.SendMatchResult(mr) || !b.client.SendMatchResult(mr)) return Fail("SendMatchResult");
+    if (!Wait([&] {
+          std::lock_guard<std::mutex> la(a.mu);
+          std::lock_guard<std::mutex> lb(b.mu);
+          return a.settled.size() == 1 && b.settled.size() == 1;
+        }, 3000)) {
+      return Fail("MATCH_SETTLED timeout");
+    }
+    {
+      std::lock_guard<std::mutex> la(a.mu);
+      std::lock_guard<std::mutex> lb(b.mu);
+      if (a.settled[0].status != wire::kMatchStatusSettled || a.settled[0].track != 1 || a.settled[0].new_gp <= 10000 ||
+          a.settled[0].cash_delta == 0) {
+        return Fail("MATCH_SETTLED A unexpected values");
+      }
+      if (b.settled[0].status != wire::kMatchStatusSettled || b.settled[0].track != 1 || b.settled[0].new_gp >= 10000) {
+        return Fail("MATCH_SETTLED B unexpected values");
+      }
+      a_settled_gp = a.settled[0].new_gp;
+      b_settled_gp = b.settled[0].new_gp;
+      a_cash_after_match = a.settled[0].new_cash;
+    }
+    std::printf("match settled: A GP=%lld cash=%llu, B GP=%lld\n", static_cast<long long>(a_settled_gp),
+                static_cast<unsigned long long>(a_cash_after_match), static_cast<long long>(b_settled_gp));
+
+    // ECONOMY_BUY (SyncEconomyBuy) + refusal + ECONOMY_EQUIP + ECONOMY_GET check.
+    auto owned = economy::BuildDefaultOwned();
+    owned[0x2023] |= 0x02u;
+    const auto bought = a.client.SyncEconomyBuy(wire::EconomyBuy{500, 0, economy::CompressBlob(owned)});
+    if (!bought || bought->zack_cash != a_cash_after_match - 500) {
+      return Fail("SyncEconomyBuy failed or cash mismatch");
+    }
+    const auto bought_state = economy::FromWire(*bought);
+    if (!bought_state || bought_state->owned != owned) return Fail("SyncEconomyBuy owned mismatch");
+    if (a.client.SyncEconomyBuy(wire::EconomyBuy{economy::kMaxZackCash, 0, bought->owned_z}).has_value()) {
+      return Fail("over-budget SyncEconomyBuy was not refused");
+    }
+    auto equip = economy::BuildDefaultEquip();
+    equip[4] = 0x05u;
+    if (!a.client.SendEconomyEquip(wire::EconomyEquip{economy::CompressBlob(equip)})) return Fail("SendEconomyEquip");
+    std::vector<uint8_t> get_rep;
+    if (!Ask(a.client, wire::kTypeEconomyGet, {}, &type, &get_rep)) return Fail("ECONOMY_GET verify failed");
+    const auto es = wire::DecodeEconomyState(get_rep);
+    const auto es_parsed = es ? economy::FromWire(*es) : std::nullopt;
+    if (type != wire::kTypeEconomyState || !es_parsed || es_parsed->zack_cash != a_cash_after_match - 500 ||
+        es_parsed->equip != equip || es_parsed->gp_0f != a_settled_gp) {
+      return Fail("ECONOMY_GET did not reflect settled GP, buy cash, and equip");
+    }
+    std::printf("economy: SyncEconomyBuy, SendEconomyEquip, and ECONOMY_GET verified\n");
+  }
 
   // Task 16a (item 13): a stats write from the game's own encoder (rpo_stats.h Views::Apply: an int64 sum, an int32
   // sum, a context set in view 0x0D, rp_stats.h:232-235) sent twice with the same write_id gets ACK 0 then 1; a
@@ -282,12 +387,12 @@ int main(int argc, char** argv) {
     if (!read(rs::AskFor(1, 1, 10, spec), &top)) return Fail("boards: BOARD_READ mode 0");
     if (top.total != 2 || top.rows.size() != 2) return Fail("boards: mode 0 total " + std::to_string(top.total));
     if (top.rows[0].xuid != a.signin.xuid || top.rows[0].rank != 1 || top.rows[0].name != a.id.name ||
-        rating_of(top.rows[0]) != "0000000000002328")
-      return Fail("boards: mode 0 row 1 is not A's");
+        rating_of(top.rows[0]) != Hex64(a_settled_gp))
+      return Fail("boards: mode 0 row 1 is not A's settled GP");
     if (top.rows[1].xuid != b.signin.xuid || top.rows[1].rank != 2 || top.rows[1].name != b.id.name ||
-        rating_of(top.rows[1]) != "0000000000001b58")
-      return Fail("boards: mode 0 row 2 is not B's");
-    std::printf("boards: mode 0 gives A then B, total 2, their names\n");
+        rating_of(top.rows[1]) != Hex64(b_settled_gp))
+      return Fail("boards: mode 0 row 2 is not B's settled GP");
+    std::printf("boards: mode 0 gives A then B, total 2, authoritative GP + names\n");
     // fix round 1 (R3): the real server's page (each row the player's whole view) through GuestRows and
     // BuildPageResults, as rp_live.cpp builds a by-rank create's results; each row's two columns read back from the
     // guest bytes by following the block's own pointers (rp_stats.h layout)
@@ -318,8 +423,8 @@ int main(int argc, char** argv) {
         if (be64(row) != want[i].xuid || be32(row + 8) != i + 1 || be32(row + 40) != 2)
           return Fail("boards: guest row " + std::to_string(i + 1));
         const size_t cols = be32(row + 44) - at;
-        // column 1: id 1, type 0 (context), the 4-byte value in the union's first 4 bytes; column 2: id 2, type 2
-        if ((be32(cols) >> 16) != 1 || res.bytes[cols + 8] != 0 || be64(cols + 16) != want[i].c1 ||
+        // column 1: id 1, type 1 (INT32 for context-ID properties per rp_stats.cpp:324), value in high 4 bytes; column 2: id 2, type 2
+        if ((be32(cols) >> 16) != 1 || res.bytes[cols + 8] != 1 || be64(cols + 16) != want[i].c1 ||
             (be32(cols + 0x18) >> 16) != 2 || res.bytes[cols + 0x18 + 8] != 2 || be64(cols + 0x18 + 16) != want[i].c2)
           return Fail("boards: guest row " + std::to_string(i + 1) + "'s columns");
       }

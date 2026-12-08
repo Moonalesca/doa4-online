@@ -76,6 +76,7 @@
 #include "rpo_identity.h"
 #include "rpo_net.h"
 #include "rpo_board_hold.h"  // M1 B3: kBoardViews (kPrefetchViews)
+#include "rpo_economy.h"     // Server-authoritative economy state and match outcome mapping
 #include "rpo_promos.h"      // Server promos: PromoState, ShopDecision
 #include "rpo_stats.h"  // Task 16b: the boards cache's types
 #include "rpo_wire.h"
@@ -704,6 +705,22 @@ uint16_t ZackCashPct();
 std::optional<wire::PromoItem> NextPendingPromoPopup();
 void CompletePromoPopup(const std::string& id);
 promos::ShopDecision DecideShopPromo(uint32_t owned_lobby_mask);
-void CompletePromoLobby(const std::string& id);
+void CompletePromoLobby(std::string_view promo_id, uint8_t lobby_id = 0);
+bool SyncCompletePromoLobby(std::string_view promo_id, uint8_t picked_lobby_id);
+
+// Server-authoritative economy & match attestation (kProto = 3).
+std::optional<economy::State> CurrentEconomy();
+bool NeedsEconomyHydration();
+void MarkEconomyHydrated(uint32_t epoch);
+bool NeedsEconomyMigration();
+bool SubmitEconomyMigration(const wire::EconomyMigrate& msg);
+std::optional<economy::State> SyncEconomyBuy(const wire::EconomyBuy& msg);
+std::optional<economy::State> SyncEconomyMilestone(const wire::EconomyMilestone& msg);
+bool SendEconomyEquip(const wire::EconomyEquip& msg);
+bool SendMatchStart(const wire::MatchStart& msg);
+bool SendMatchResult(const wire::MatchResult& msg);
+bool SendRoomBonusClaim(const wire::RoomBonusClaim& msg);
+std::optional<wire::MatchSettled> TakePendingMatchSettled();
+std::optional<std::array<uint8_t, 8>> CurrentRoomSid();
 
 }  // namespace doa4::rpo::live
