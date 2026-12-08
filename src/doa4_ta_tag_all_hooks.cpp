@@ -527,10 +527,11 @@ REX_HOOK_RAW(sub_823C2EA8) {
   StoreFloat(base, kUiScaleXAddr, 1.0f);
   StoreFloat(base, kUiScaleYAddr, 1.0f);
 
-  // Subtle DOA4 pill sitting cleanly to the right of the difficulty pill in the top header area.
-  DrawBox(ctx, base, 520, 112, 224, 38, 0x80333333u, 0);
-  DrawText16(ctx, base, ta::WorldRankingToggleHint(ta::WorldRankingAllStages()), 520.0f, 112.0f, 0xFFE8EEF5u, 0.72f,
-             208.0f);
+  // Subtle DOA4 pill sitting cleanly to the right of the native difficulty pill (x=[87.1, 442.7], y=[87.0, 138.0]).
+  constexpr auto& pill = ta::kWorldRankingTogglePill;
+  DrawBox(ctx, base, pill.cx, pill.cy, pill.w, pill.h, 0x80333333u, 0);
+  DrawText16(ctx, base, ta::WorldRankingToggleHint(ta::WorldRankingAllStages()), float(pill.cx), float(pill.cy),
+             0xFFE8EEF5u, 0.72f, float(pill.w - 16));
 
   StoreFloat(base, kUiScaleXAddr, prev_sx);
   StoreFloat(base, kUiScaleYAddr, prev_sy);

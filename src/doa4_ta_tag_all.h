@@ -113,4 +113,14 @@ bool RestoreGuestViewIds(std::span<uint8_t> reply_bytes, std::span<const uint32_
 const char16_t* AllStagesDifficultyLabel(uint32_t subtab);
 const char16_t* WorldRankingToggleHint(bool all_stages);
 
+// 1280x720 layout for the World Ranking @Y toggle pill, placed cleanly to the right of sub_823C52F8's
+// native difficulty pill (which scales from 720x480 cx=149, cy=75, w=200, h=34 to x=[87.1, 442.7], y=[87.0, 138.0]).
+struct TogglePillLayout {
+  int16_t cx = 580;
+  int16_t cy = 112;
+  int16_t w = 224;
+  int16_t h = 50;
+};
+inline constexpr TogglePillLayout kWorldRankingTogglePill{};
+
 }  // namespace doa4::ta_tag_all

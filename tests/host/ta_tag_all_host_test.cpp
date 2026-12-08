@@ -305,6 +305,20 @@ void TestLabels() {
   CHECK(std::u16string(ta::WorldRankingToggleHint(true)) == u"@Y  Retail Stages");
 }
 
+void TestWorldRankingTogglePillLayout() {
+  // Native difficulty pill in sub_823C52F8 is cx=149, cy=75, w=200, h=34 in 720x480 virtual space,
+  // which scales to x=[87.1, 442.7] px, y=[87.0, 138.0] px in 1280x720.
+  const auto& pill = ta::kWorldRankingTogglePill;
+  const int left = pill.cx - pill.w / 2;
+  const int right = pill.cx + pill.w / 2;
+  const int top = pill.cy - pill.h / 2;
+  const int bottom = pill.cy + pill.h / 2;
+  CHECK(left >= 463);   // >= 20 px clear of native difficulty pill right edge (442.7 px)
+  CHECK(right <= 900);  // well clear of right-side ranking total counter
+  CHECK(top >= 85 && bottom <= 140);
+  CHECK(pill.w >= 200 && pill.h >= 38);
+}
+
 }  // namespace
 
 int main() {
@@ -314,6 +328,7 @@ int main() {
   TestModeStateLifecycle();
   TestRestoreGuestViewIds();
   TestLabels();
+  TestWorldRankingTogglePillLayout();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;
