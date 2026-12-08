@@ -1741,6 +1741,61 @@ void TestT15f() {
                                                                          HasLine("id=12 ctx_hash"));
   }
   {
+    // Audited guest kind-2 loader thread (0x823FC5A0) parked at its idle wait (site 6, lr 0x823FC648): copied at
+    // every parked save and restored on load when a job changed dead scratch NV regs (r27/r28/r31) between cuts and
+    // returned to the same site, sp and lr.
+    Fixture f;
+    IdleKind2(f, 0x2222, doa4::rb::kLoaderIdleWaitLr, doa4::rb::kLoaderIdleWaitSite, doa4::rb::kLoaderThreadStart);
+    NvFights(f, 4);
+    const HostBlock b2 = Copy(f.d->BlockOf(2));
+    Check("(n loader) parked loader copied at every cut, nv_restore true",
+          CountOf(f.w.calls, "copy_nv(12)") == 4 && b2.rows.size() == 2 && b2.rows[1].id == kNvId &&
+              b2.rows[1].nv_restore);
+    IdleKind2(f, 0x9999, doa4::rb::kLoaderIdleWaitLr, doa4::rb::kLoaderIdleWaitSite, doa4::rb::kLoaderThreadStart);
+    f.w.nv_live[kNvId] = NvPattern(77);
+    f.w.calls.clear();
+    f.w.lines.clear();
+    const RbLoad r = LoadInsideNextCut(f, 2);
+    Check("(n loader) hash differs at same site/sp/lr: kOk, write_nv(12) with frame 2's bytes",
+          r == RbLoad::kOk && CountOf(f.w.calls, "write_nv(12)") == 1 && f.w.nv_written.count(kNvId) == 1 &&
+              f.w.nv_written[kNvId] == NvPattern(2) && !HasLine("id=12 ctx_hash"));
+  }
+  {
+    // Guards for the loader thread: differing site/lr/sp or depth==0 still refuses kSitesDiffer with no write_nv,
+    // and saving the loader at any other wait site/lr never copies NV (keeps hash compare).
+    Fixture f;
+    IdleKind2(f, 0x2222, doa4::rb::kLoaderIdleWaitLr, doa4::rb::kLoaderIdleWaitSite, doa4::rb::kLoaderThreadStart);
+    NvFights(f, 4);
+    IdleKind2(f, 0x9999, 0x823FC60Cu, doa4::rb::kLoaderIdleWaitSite, doa4::rb::kLoaderThreadStart);
+    f.w.calls.clear();
+    f.w.lines.clear();
+    const RbLoad r_lr = LoadInsideNextCut(f, 2);
+    Check("(n loader guard) now different lr: kSitesDiffer lr, no write_nv",
+          r_lr == RbLoad::kSitesDiffer && HasLine("id=12 lr kind=2") && CountOf(f.w.calls, "write_nv(12)") == 0);
+
+    IdleKind2(f, 0x9999, doa4::rb::kLoaderIdleWaitLr, doa4::rb::kLoaderIdleWaitSite, doa4::rb::kLoaderThreadStart);
+    for (ThreadRow& row : f.w.census) {
+      if (row.id == kNvId) row.depth = 0;
+    }
+    f.w.calls.clear();
+    f.w.lines.clear();
+    const RbLoad r_unparked = LoadInsideNextCut(f, 2);
+    Check("(n loader guard) now depth 0: kSitesDiffer not parked now, no write_nv",
+          r_unparked == RbLoad::kSitesDiffer && HasLine("id=12 not parked now kind=2") &&
+              CountOf(f.w.calls, "write_nv(12)") == 0);
+
+    Fixture f2;
+    IdleKind2(f2, 0x2222, doa4::rb::kLoaderIdleWaitLr, 4, doa4::rb::kLoaderThreadStart);
+    NvFights(f2, 4);
+    Check("(n loader guard) saved at non-idle site 4: no copy_nv",
+          CountOf(f2.w.calls, "copy_nv(12)") == 0 && !Copy(f2.d->BlockOf(2)).rows[1].nv_restore);
+    IdleKind2(f2, 0x9999, doa4::rb::kLoaderIdleWaitLr, 4, doa4::rb::kLoaderThreadStart);
+    f2.w.lines.clear();
+    const RbLoad r_other = LoadInsideNextCut(f2, 2);
+    Check("(n loader guard) saved at site 4, hash differs: kSitesDiffer ctx_hash",
+          r_other == RbLoad::kSitesDiffer && HasLine("id=12 ctx_hash kind=2"));
+  }
+  {
     // (h) a kind-1 row idle at site 0 lr 0. T15f fix 2 (R-34): copied at every parked cut (it has a live set here),
     // and a differing hash no longer refuses: kOk with its set written back (was: never copied, kSitesDiffer ctx_hash)
     Fixture f;

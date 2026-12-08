@@ -213,9 +213,9 @@ int RbTargetFrameUs(float frames_ahead);
 // [base_delay, 8] with 1-frame downward hysteresis in *cur_menu_delay; drop immediately back to base_delay in fights.
 uint8_t RollbackMenuDelay(uint8_t base_delay, bool fight_or_unconfirmed, float ping_ms, uint8_t* cur_menu_delay);
 
-// Rollback-mode Auto input delay from measured ping (RTT ms): keeps baseline rollback depth around 1-2 frames so both
+// Rollback-mode Auto input delay from measured ping (RTT ms): accounts for ~15 ms lobby-to-fight RTT rise so both
 // fast and slower/Proton peers hold a locked 60 fps while still saving 1-3 frames vs lockstep
-// (1f <=75 ms, 2f <=115 ms, 3f <=170 ms, 4f <=225 ms, 5f >225 ms; 2f when unmeasured).
+// (1f <=65 ms, 2f <=100 ms, 3f <=155 ms, 4f <=210 ms, 5f >210 ms; 2f when unmeasured).
 int RollbackDelayFromRtt(int rtt_ms);
 
 // True when a rollback session should predict/roll back: in an active fight round (fight_state == 2) AND past the

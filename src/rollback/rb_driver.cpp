@@ -9,6 +9,15 @@
 
 namespace doa4::rb {
 
+namespace {
+bool RowCopiesNv(const SavedRow& row) {
+  if (row.kind == 1) return true;
+  if (row.kind != 2) return false;
+  if (row.start == 0 && row.site == 0 && row.lr == 0) return true;
+  return row.start == kLoaderThreadStart && row.site == kLoaderIdleWaitSite && row.lr == kLoaderIdleWaitLr;
+}
+}  // namespace
+
 const char* RbLoadName(RbLoad r) {
   switch (r) {
     case RbLoad::kOk: return "kOk";
@@ -163,8 +172,7 @@ uint32_t Driver::BuildBlock(HostBlock* b, void* ctx, size_t ctx_bytes, Park park
     SavedRow* targets[kDriverRows];
     size_t batch = 0;
     for (SavedRow& row : b->rows) {
-      const bool host_idle_kind2 = row.kind == 2 && row.start == 0 && row.site == 0 && row.lr == 0;
-      if (row.kind != 1 && !host_idle_kind2) continue;
+      if (!RowCopiesNv(row)) continue;
       if (batch < kDriverRows) {
         ids[batch] = row.id;
         outs[batch] = row.nv.data();
@@ -188,8 +196,7 @@ uint32_t Driver::BuildBlock(HostBlock* b, void* ctx, size_t ctx_bytes, Park park
     }
   } else {
     for (SavedRow& row : b->rows) {
-      const bool host_idle_kind2 = row.kind == 2 && row.start == 0 && row.site == 0 && row.lr == 0;
-      if (row.kind != 1 && !host_idle_kind2) continue;
+      if (!RowCopiesNv(row)) continue;
       if (ops_.copy_nv(row.id, row.nv.data())) {
         row.nv_restore = true;
       } else {
@@ -263,16 +270,16 @@ bool Driver::SitesDiffer(const HostBlock& b) {
     const char* field = nullptr;
     if (now == nullptr) {
       field = "gone";
-    } else if (s.nv_restore && s.kind == 2 && (now->site != 0 || now->lr != 0)) {
-      // T15f (R-21, brief F5): a kind-2 row whose set a load writes back must be idle outside guest code now too (a
-      // callback in flight at this cut would be overwritten); tested before the site compare so its field shows.
-      // Kind 2 only (fix 2, Y2): a kind 1 row's lr is never 0 at a pool wait.
+    } else if (s.nv_restore && s.kind == 2 && s.start == 0 && (now->site != 0 || now->lr != 0)) {
+      // T15f (R-21, brief F5): a host kind-2 row whose set a load writes back must be idle outside guest code now too
+      // (a callback in flight at this cut would be overwritten); tested before the site compare so its field shows.
+      // Host kind 2 only (fix 2, Y2; loader idle wait): guest rows have non-zero lr at their parked wait site.
       field = "not idle now";
-    } else if (s.nv_restore && s.kind == 1 && now->depth == 0) {
-      // T15f fix 2 (R-34, Y2): a kind 1 row whose set a load writes back must be parked now (depth >= 1); tested before
-      // the site compare so its field shows. Defensive: a load runs only in a cut that parked (an unparked cut marks
-      // its open frame and CanLoad then refuses every older frame), so a real load never sees a kind 1 row at depth 0;
-      // the host row (p3) reaches it through the fake's forced park verdict only.
+    } else if (s.nv_restore && (s.kind == 1 || s.start != 0) && now->depth == 0) {
+      // T15f fix 2 (R-34, Y2) and parked guest loader kind-2 row: a guest row whose set a load writes back must be
+      // parked now (depth >= 1); tested before the site compare so its field shows. Defensive: a load runs only in a
+      // cut that parked (an unparked cut marks its open frame and CanLoad then refuses every older frame), so a real
+      // load never sees a parked row at depth 0; the host test reaches it through the fake's forced park verdict only.
       field = "not parked now";
     } else if (now->site != s.site) {
       field = "site";

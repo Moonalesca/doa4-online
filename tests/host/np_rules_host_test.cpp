@@ -2104,15 +2104,15 @@ static void TestRollbackHelpers() {
   Group("RollbackDelayFromRtt: RTT breakpoints and unmeasured default");
   CHECK(rules::RollbackDelayFromRtt(-1) == 2);
   CHECK(rules::RollbackDelayFromRtt(0) == 1);
-  CHECK(rules::RollbackDelayFromRtt(75) == 1);
-  CHECK(rules::RollbackDelayFromRtt(76) == 2);
-  CHECK(rules::RollbackDelayFromRtt(115) == 2);
-  CHECK(rules::RollbackDelayFromRtt(116) == 3);
-  CHECK(rules::RollbackDelayFromRtt(125) == 3);
-  CHECK(rules::RollbackDelayFromRtt(170) == 3);
-  CHECK(rules::RollbackDelayFromRtt(171) == 4);
-  CHECK(rules::RollbackDelayFromRtt(225) == 4);
-  CHECK(rules::RollbackDelayFromRtt(226) == 5);
+  CHECK(rules::RollbackDelayFromRtt(65) == 1);
+  CHECK(rules::RollbackDelayFromRtt(66) == 2);
+  CHECK(rules::RollbackDelayFromRtt(100) == 2);
+  CHECK(rules::RollbackDelayFromRtt(101) == 3);
+  CHECK(rules::RollbackDelayFromRtt(112) == 3);
+  CHECK(rules::RollbackDelayFromRtt(155) == 3);
+  CHECK(rules::RollbackDelayFromRtt(156) == 4);
+  CHECK(rules::RollbackDelayFromRtt(210) == 4);
+  CHECK(rules::RollbackDelayFromRtt(211) == 5);
   CHECK(rules::RollbackDelayFromRtt(400) == 5);
 
   Group("RollbackFightActive: requires fight_state==2 AND fight_phase>=2 (excludes phase 1 loading/intro)");

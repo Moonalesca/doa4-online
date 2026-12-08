@@ -114,6 +114,12 @@ inline constexpr uint32_t kSmokeEvery = 300;         // the smoke's loads: at th
 inline constexpr uint32_t kSmokeLoads = 3;
 inline constexpr uint32_t kDetectorSites = 8;        // DetectorSite 0-6, one spare
 inline constexpr uint32_t kStopRetryEvery = 30;      // a deferred Stop is retried at every 30th non-fight cut (F1 (a))
+// Audited guest kind-2 loader thread idle wait (doa4_app_hooks.cpp LoaderLoopWithIdleWaits + doa4_loader_idle_wait):
+// after a job runs and drains before a frame boundary, r27/r28/r31 hold dead job pointers even though the loader is
+// parked at the exact same site, sp and lr. Copying/restoring its NV set avoids false kSitesDiffer refusals.
+inline constexpr uint32_t kLoaderThreadStart = 0x823FC5A0u;
+inline constexpr int kLoaderIdleWaitSite = 6;
+inline constexpr uint32_t kLoaderIdleWaitLr = 0x823FC648u;
 
 // LoadFrame's answer (K6, M10). Refusals in this order: kNotAtCut, kNotLoadable, kSitesDiffer, kFiberRunning, kGpuBusy,
 // then Load's own: kNotStarted -> kNotLoadable, kProtectOnRelease, kNotLoadable, kNoMemory.

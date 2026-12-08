@@ -703,10 +703,10 @@ uint8_t RollbackMenuDelay(uint8_t base_delay, bool fight_or_unconfirmed, float p
 
 int RollbackDelayFromRtt(int rtt_ms) {
   if (rtt_ms < 0) return 2;
-  if (rtt_ms <= 75) return 1;
-  if (rtt_ms <= 115) return 2;
-  if (rtt_ms <= 170) return 3;
-  if (rtt_ms <= 225) return 4;
+  if (rtt_ms <= 65) return 1;
+  if (rtt_ms <= 100) return 2;
+  if (rtt_ms <= 155) return 3;
+  if (rtt_ms <= 210) return 4;
   return 5;
 }
 
