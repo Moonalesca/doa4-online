@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"d4ro/internal/admin"
 	"d4ro/internal/limits"
 	"d4ro/internal/logx"
 	"d4ro/internal/promos"
@@ -35,8 +36,8 @@ import (
 	"d4ro/internal/wire"
 )
 
-// Version is the program's version ("d4ro-server m1-<n> proto 2").
-const Version = "m1-2"
+// Version is the program's version ("d4ro-server m1-<n> proto 3").
+const Version = "m1-3"
 
 // CounterEvery is how often the counter line is written.
 const CounterEvery = time.Minute
@@ -56,42 +57,44 @@ type Build struct {
 // (ledger R49; a test holds them equal). Durations are whole seconds (_s) or
 // milliseconds (_ms).
 type Settings struct {
-	ListenTcp              string  `json:"listen_tcp"`
-	ListenUdp              string  `json:"listen_udp"`
-	DataDir                string  `json:"data_dir"`
-	KeyFile                string  `json:"key_file"`
-	Builds                 []Build `json:"builds"`
-	RoomCap                int     `json:"room_cap"`
-	MaxRooms               int     `json:"max_rooms"`
-	MaxRoomsPerAddr        int     `json:"max_rooms_per_addr"`
-	RoomExpiryS            int     `json:"room_expiry_s"`
-	TcpConnsPerAddr        int     `json:"tcp_conns_per_addr"`
-	TcpConns               int     `json:"tcp_conns"`
-	TcpReqRate             float64 `json:"tcp_req_rate"`
-	TcpReqBurst            float64 `json:"tcp_req_burst"`
-	TcpIdleS               int     `json:"tcp_idle_s"`
-	TcpPingS               int     `json:"tcp_ping_s"`
-	HandshakesPerAddr      int     `json:"handshakes_per_addr"`
-	Handshakes             int     `json:"handshakes"`
-	RefuseSlots            int     `json:"refuse_slots"`
-	UdpHelloRate           float64 `json:"udp_hello_rate"`
-	UdpHelloBurst          float64 `json:"udp_hello_burst"`
-	UdpRelayRate           float64 `json:"udp_relay_rate"`
-	UdpRelayBurst          float64 `json:"udp_relay_burst"`
-	UdpForgetS             int     `json:"udp_forget_s"`
-	UdpMaxHelloSources     int     `json:"udp_max_hello_sources"`
-	RelayBytesPerPlayerDay int64   `json:"relay_bytes_per_player_day"`
-	HandshakeS             int     `json:"handshake_s"`
-	MaxPlayers             int     `json:"max_players"`
-	NewPlayersPerAddrBurst float64 `json:"new_players_per_addr_burst"`
-	NewPlayersPerAddrPerH  float64 `json:"new_players_per_addr_per_h"`
-	NewPlayersBurst        float64 `json:"new_players_burst"`
-	NewPlayersPerH         float64 `json:"new_players_per_h"`
+	ListenTcp              string             `json:"listen_tcp"`
+	ListenUdp              string             `json:"listen_udp"`
+	DataDir                string             `json:"data_dir"`
+	KeyFile                string             `json:"key_file"`
+	Builds                 []Build            `json:"builds"`
+	RoomCap                int                `json:"room_cap"`
+	MaxRooms               int                `json:"max_rooms"`
+	MaxRoomsPerAddr        int                `json:"max_rooms_per_addr"`
+	RoomExpiryS            int                `json:"room_expiry_s"`
+	TcpConnsPerAddr        int                `json:"tcp_conns_per_addr"`
+	TcpConns               int                `json:"tcp_conns"`
+	TcpReqRate             float64            `json:"tcp_req_rate"`
+	TcpReqBurst            float64            `json:"tcp_req_burst"`
+	TcpIdleS               int                `json:"tcp_idle_s"`
+	TcpPingS               int                `json:"tcp_ping_s"`
+	HandshakesPerAddr      int                `json:"handshakes_per_addr"`
+	Handshakes             int                `json:"handshakes"`
+	RefuseSlots            int                `json:"refuse_slots"`
+	UdpHelloRate           float64            `json:"udp_hello_rate"`
+	UdpHelloBurst          float64            `json:"udp_hello_burst"`
+	UdpRelayRate           float64            `json:"udp_relay_rate"`
+	UdpRelayBurst          float64            `json:"udp_relay_burst"`
+	UdpForgetS             int                `json:"udp_forget_s"`
+	UdpMaxHelloSources     int                `json:"udp_max_hello_sources"`
+	RelayBytesPerPlayerDay int64              `json:"relay_bytes_per_player_day"`
+	HandshakeS             int                `json:"handshake_s"`
+	MaxPlayers             int                `json:"max_players"`
+	NewPlayersPerAddrBurst float64            `json:"new_players_per_addr_burst"`
+	NewPlayersPerAddrPerH  float64            `json:"new_players_per_addr_per_h"`
+	NewPlayersBurst        float64            `json:"new_players_burst"`
+	NewPlayersPerH         float64            `json:"new_players_per_h"`
 	HeartbeatS             int                `json:"heartbeat_s"`
 	DebugDelayMs           int                `json:"debug_delay_ms"`
 	ZackCashBasePct        int                `json:"zack_cash_base_pct"`
 	CashEvents             []promos.CashEvent `json:"cash_events"`
 	Promos                 []promos.Promo     `json:"promos"`
+	AdminSocket            string             `json:"admin_socket"`
+	MilestoneThresholdsSec []uint64           `json:"milestone_thresholds_sec"`
 }
 
 // Defaults returns the settings every absent key takes (WIRE.md W2, W4).
@@ -134,6 +137,8 @@ func Defaults() Settings {
 		ZackCashBasePct:        100,
 		CashEvents:             nil,
 		Promos:                 nil,
+		AdminSocket:            "",
+		MilestoneThresholdsSec: nil,
 	}
 }
 
@@ -312,6 +317,7 @@ type Running struct {
 	TcpAddr, UdpAddr string // the bound addresses
 	srv              *reqside.Server
 	side             *udpside.Side
+	adm              *admin.Server
 	tl               net.Listener
 	uc               net.PacketConn
 	st               *store.Store
@@ -396,9 +402,10 @@ func Start(st Settings, logw io.Writer) (*Running, error) {
 			AfterFunc:  realAfterFunc,
 			Limit:      sec(st.HandshakeS),
 		},
-		Store: sto,
-		Rooms: rooms.Config{Cap: st.RoomCap, MaxRooms: st.MaxRooms, MaxPerAddr: st.MaxRoomsPerAddr, Expiry: sec(st.RoomExpiryS)},
-		Promos: promoEng,
+		Store:                  sto,
+		Rooms:                  rooms.Config{Cap: st.RoomCap, MaxRooms: st.MaxRooms, MaxPerAddr: st.MaxRoomsPerAddr, Expiry: sec(st.RoomExpiryS)},
+		Promos:                 promoEng,
+		MilestoneThresholdsSec: st.MilestoneThresholdsSec,
 		Tcp: reqside.TcpLimits{ConnsPerAddr: st.TcpConnsPerAddr, Conns: st.TcpConns, ReqRate: st.TcpReqRate,
 			ReqBurst: st.TcpReqBurst, Idle: sec(st.TcpIdleS), PingAfter: sec(st.TcpPingS),
 			HandshakesPerAddr: st.HandshakesPerAddr, Handshakes: st.Handshakes, RefuseSlots: st.RefuseSlots},
@@ -413,6 +420,20 @@ func Start(st Settings, logw io.Writer) (*Running, error) {
 	}
 	side := udpside.New(uc, srv.UdpDeps(UdpLimits(st)), time.Now)
 	srv.SetEndpoint(side.Endpoint)
+	var adm *admin.Server
+	if st.AdminSocket != "" {
+		adm, err = admin.Listen(st.AdminSocket, admin.Deps{
+			Store:  sto,
+			Promos: promoEng,
+			Kick:   srv.KickPlayer,
+			Now:    time.Now,
+			Log:    lg,
+		})
+		if err != nil {
+			srv.Close()
+			return fail(err, tl, uc)
+		}
+	}
 	lg.Gauge("store_sync_errors", func() int64 { n, _ := sto.SyncErrors(); return int64(n) })
 	lg.Gauge("players", func() int64 { return int64(sto.Players()) })
 	for _, g := range []struct {
@@ -435,7 +456,7 @@ func Start(st Settings, logw io.Writer) (*Running, error) {
 		lg.Gauge(g.name, func() int64 { return int64(g.f(side.Counts())) })
 	}
 
-	r := &Running{TcpAddr: tl.Addr().String(), UdpAddr: uc.LocalAddr().String(), srv: srv, side: side, tl: tl, uc: uc, st: sto, lg: lg,
+	r := &Running{TcpAddr: tl.Addr().String(), UdpAddr: uc.LocalAddr().String(), srv: srv, side: side, adm: adm, tl: tl, uc: uc, st: sto, lg: lg,
 		sweep: srv.Sweep}
 	// The first line names the server's own bind addresses (ledger R5); it is
 	// the only line that ever holds an address.
@@ -483,6 +504,9 @@ func (r *Running) Close() {
 		stop := r.stopTick
 		r.mu.Unlock()
 		stop()
+		if r.adm != nil {
+			_ = r.adm.Close()
+		}
 		r.tl.Close()
 		r.uc.Close()
 		r.srv.Close()
@@ -497,6 +521,8 @@ func (r *Running) Close() {
 func usage(w io.Writer) {
 	fmt.Fprintf(w, `usage:
   d4ro-server -config <file>     serve with the settings in <file> (JSON)
+  d4ro-server -admin <sock> reset-player -number <n> [-gp <v>] [-cash <v>] [-wipe-shop]
+  d4ro-server -admin <sock> inspect-player -number <n>
   d4ro-server -version           print the version
   d4ro-server keygen -out <dir>  write <dir>/server.key and print the public key (64 hex)
 
@@ -511,6 +537,94 @@ an empty refuse_text means served):
 		fmt.Fprintf(w, "  %-27s %s\n", t.Field(i).Tag.Get("json"), v)
 	}
 	fmt.Fprintf(w, "debug_delay_ms above 0 needs a data_dir with a path element named np_runs.\n")
+}
+
+// RunAdmin executes an administrative CLI subcommand against a live Unix admin socket.
+func RunAdmin(sockPath string, args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "d4ro-server -admin: subcommand required (reset-player | inspect-player)")
+		return 2
+	}
+	switch args[0] {
+	case admin.CmdInspectPlayer:
+		sfs := flag.NewFlagSet("d4ro-server -admin inspect-player", flag.ContinueOnError)
+		sfs.SetOutput(stderr)
+		num := sfs.Uint64("number", 0, "player number")
+		if err := sfs.Parse(args[1:]); err != nil {
+			return 2
+		}
+		if *num == 0 || *num > math.MaxUint32 || sfs.NArg() != 0 {
+			fmt.Fprintln(stderr, "d4ro-server -admin inspect-player: valid -number <n> is required")
+			return 2
+		}
+		resp, err := admin.Call(sockPath, admin.Request{Cmd: admin.CmdInspectPlayer, Number: uint32(*num)})
+		if err != nil {
+			fmt.Fprintf(stderr, "d4ro-server -admin: %v\n", err)
+			return 1
+		}
+		if !resp.Ok {
+			fmt.Fprintf(stderr, "d4ro-server -admin: %s\n", resp.Error)
+			return 1
+		}
+		b, _ := json.MarshalIndent(resp, "", "  ")
+		fmt.Fprintln(stdout, string(b))
+		return 0
+
+	case admin.CmdResetPlayer:
+		sfs := flag.NewFlagSet("d4ro-server -admin reset-player", flag.ContinueOnError)
+		sfs.SetOutput(stderr)
+		num := sfs.Uint64("number", 0, "player number")
+		gp := sfs.Int64("gp", 0, "new grade points")
+		cash := sfs.Uint64("cash", 0, "new Zack Cash balance")
+		wipeShop := sfs.Bool("wipe-shop", false, "wipe shop inventory, increment reset epoch, and block active promos")
+		if err := sfs.Parse(args[1:]); err != nil {
+			return 2
+		}
+		var hasGP, hasCash bool
+		sfs.Visit(func(fl *flag.Flag) {
+			switch fl.Name {
+			case "gp":
+				hasGP = true
+			case "cash":
+				hasCash = true
+			}
+		})
+		if *num == 0 || *num > math.MaxUint32 || sfs.NArg() != 0 {
+			fmt.Fprintln(stderr, "d4ro-server -admin reset-player: valid -number <n> is required")
+			return 2
+		}
+		if !hasGP && !hasCash && !*wipeShop {
+			fmt.Fprintln(stderr, "d4ro-server -admin reset-player: specify at least one of -gp, -cash, or -wipe-shop")
+			return 2
+		}
+		if hasGP && *gp < 0 {
+			fmt.Fprintln(stderr, "d4ro-server -admin reset-player: -gp must be >= 0")
+			return 2
+		}
+		req := admin.Request{Cmd: admin.CmdResetPlayer, Number: uint32(*num), WipeShop: *wipeShop}
+		if hasGP {
+			req.SetGP = gp
+		}
+		if hasCash {
+			req.SetCash = cash
+		}
+		resp, err := admin.Call(sockPath, req)
+		if err != nil {
+			fmt.Fprintf(stderr, "d4ro-server -admin: %v\n", err)
+			return 1
+		}
+		if !resp.Ok {
+			fmt.Fprintf(stderr, "d4ro-server -admin: %s\n", resp.Error)
+			return 1
+		}
+		b, _ := json.MarshalIndent(resp, "", "  ")
+		fmt.Fprintln(stdout, string(b))
+		return 0
+
+	default:
+		fmt.Fprintf(stderr, "d4ro-server -admin: unknown subcommand %q (want reset-player or inspect-player)\n", args[0])
+		return 2
+	}
 }
 
 // Main runs the program and returns its exit code.
@@ -538,12 +652,20 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	fs.Usage = func() { usage(stderr) }
 	cfg := fs.String("config", "", "settings file")
+	adminSock := fs.String("admin", "", "admin unix socket path")
 	ver := fs.Bool("version", false, "print the version")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
 		return 2
+	}
+	if *adminSock != "" {
+		if *cfg != "" || *ver {
+			fmt.Fprintln(stderr, "d4ro-server: -admin cannot be combined with -config or -version")
+			return 2
+		}
+		return RunAdmin(*adminSock, fs.Args(), stdout, stderr)
 	}
 	if *ver {
 		fmt.Fprintf(stdout, "d4ro-server %s proto %d\n", Version, wire.Proto)

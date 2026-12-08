@@ -22,7 +22,11 @@ import (
 	"testing"
 	"time"
 
+	"d4ro/internal/admin"
 	"d4ro/internal/app"
+	"d4ro/internal/economy"
+	"d4ro/internal/matches"
+	"d4ro/internal/stats"
 	"d4ro/internal/wire"
 )
 
@@ -673,10 +677,14 @@ func TestE2EPromosFlow(t *testing.T) {
 		t.Fatalf("initial PROMOS = %+v, want pct=150 holiday-2026 flags=%#02x", p1, wantBoth)
 	}
 
-	// 2. Claim stage 1 (popup).
+	// 2. Claim stage 1 (popup) -> ACK(0) + ECONOMY_STATE(Req=0, ZackCash=20000).
 	seq := a.send(wire.TypePromoClaim, wire.PromoClaim{Id: "holiday-2026", Stage: wire.PromoStagePopup}.Marshal())
 	if st := ackStatus(t, a.next(), seq); st != 0 {
 		t.Fatalf("PROMO_CLAIM(1) status = %d, want 0", st)
+	}
+	es1, err := wire.UnmarshalEconomyState(a.until(wire.TypeEconomyState, nil).Body)
+	if err != nil || es1.Req != 0 || es1.ZackCash != 20000 {
+		t.Fatalf("after PROMO_CLAIM(1) ECONOMY_STATE = (%+v, %v), want ZackCash=20000", es1, err)
 	}
 
 	// 3. Disconnect and reconnect as the same player.
@@ -690,10 +698,21 @@ func TestE2EPromosFlow(t *testing.T) {
 		t.Fatalf("reconnected PROMOS = %+v, want pct=150 holiday-2026 flags=%#02x", p2, wantLobbyOnly)
 	}
 
-	// 5. Claim stage 2 (lobby).
+	// 5. Claim stage 2 (lobby) -> ACK(0) + ECONOMY_STATE(Req=0, lobby bit 1 set).
 	seq = a2.send(wire.TypePromoClaim, wire.PromoClaim{Id: "holiday-2026", Stage: wire.PromoStageLobby}.Marshal())
 	if st := ackStatus(t, a2.next(), seq); st != 0 {
 		t.Fatalf("PROMO_CLAIM(2) status = %d, want 0", st)
+	}
+	es2, err := wire.UnmarshalEconomyState(a2.until(wire.TypeEconomyState, nil).Body)
+	if err != nil || es2.Req != 0 {
+		t.Fatalf("after PROMO_CLAIM(2) ECONOMY_STATE = (%+v, %v)", es2, err)
+	}
+	owned2, err := economy.DecompressExact(es2.OwnedZ, economy.OwnedSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mask, err := economy.LobbyMask(owned2); err != nil || mask != (1<<1) {
+		t.Fatalf("after PROMO_CLAIM(2) lobby mask = %#x (%v), want %#x", mask, err, 1<<1)
 	}
 
 	// 6. Final PROMO_LIST sees 0 promos and zack_cash_pct == 150.
@@ -701,4 +720,145 @@ func TestE2EPromosFlow(t *testing.T) {
 	if p3.ZackCashPct != 150 || len(p3.Items) != 0 {
 		t.Fatalf("final PROMOS = %+v, want pct=150 and 0 items", p3)
 	}
+}
+
+func TestE2EMatchAttestationEconomyAndAdminReset(t *testing.T) {
+	if wire.Proto != 3 {
+		t.Fatalf("wire.Proto = %d, want 3", wire.Proto)
+	}
+	w := newWorld(t)
+	sockDir, err := os.MkdirTemp("", "d4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "a.sock")
+	body := fmt.Sprintf(`{
+  "listen_tcp": "127.0.0.1:0",
+  "listen_udp": "127.0.0.1:0",
+  "data_dir": "data",
+  "key_file": "server.key",
+  "builds": [{"id": %q, "refuse_text": ""}],
+  "zack_cash_base_pct": 200,
+  "admin_socket": %q,
+  "milestone_thresholds_sec": [60]
+}`, e2eBuild, sockPath)
+	if err := os.WriteFile(w.settings, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	log := &syncBuf{}
+	r, _ := w.start(log)
+	defer r.Close()
+
+	keyA := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0xA3}, 32))
+	keyB := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0xB4}, 32))
+	a := signIn(t, r.TcpAddr, w.srvPub, keyA, "RYUHAYABUSA", nil)
+	b := signIn(t, r.TcpAddr, w.srvPub, keyB, "KOKORO", nil)
+
+	// 1. ECONOMY_GET shows fresh migrated state.
+	seq := a.send(wire.TypeEconomyGet, wire.EconomyGet{}.Marshal())
+	esA, err := wire.UnmarshalEconomyState(a.until(wire.TypeEconomyState, nil).Body)
+	if err != nil || esA.Req != seq || esA.Flags != wire.EconomyFlagMigrated || esA.ZackCash != 10000 || esA.Gp0f != 10000 {
+		t.Fatalf("A ECONOMY_GET = (%+v, %v)", esA, err)
+	}
+
+	// 2. Room + Match attestation settles GP & 200% cash.
+	sid := [8]byte{'M', 'T', 'C', '1'}
+	seq = a.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: sid, PublicSlots: 1, PrivateSlots: 1}.Marshal())
+	if rc, _ := wire.UnmarshalRoomCreated(a.until(wire.TypeRoomCreated, nil).Body); rc.Req != seq || rc.Status != 0 {
+		t.Fatalf("ROOM_CREATED %+v", rc)
+	}
+	seq = b.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sid}.Marshal())
+	if rj, _ := wire.UnmarshalRoomJoined(b.until(wire.TypeRoomJoined, nil).Body); rj.Req != seq || rj.Status != 0 {
+		t.Fatalf("ROOM_JOINED %+v", rj)
+	}
+	a.until(wire.TypeMembers, func(f wire.Frame) bool { return len(mustMembers(t, f).Members) == 2 })
+	ms := wire.MatchStart{Sid: sid, MatchSeq: 1, Track: 1, Mode: matches.ModeSingle, Rounds: 2, TeamA: []uint64{a.w.Xuid}, TeamB: []uint64{b.w.Xuid}}
+	seq = a.send(wire.TypeMatchStart, ms.Marshal())
+	if st := ackStatus(t, a.next(), seq); st != 0 {
+		t.Fatalf("A MATCH_START status %d", st)
+	}
+	seq = b.send(wire.TypeMatchStart, ms.Marshal())
+	if st := ackStatus(t, b.next(), seq); st != 0 {
+		t.Fatalf("B MATCH_START status %d", st)
+	}
+	seq = a.send(wire.TypeMatchResult, wire.MatchResult{Sid: sid, MatchSeq: 1, Outcome: wire.MatchOutcomeTeamAWin}.Marshal())
+	if st := ackStatus(t, a.next(), seq); st != 0 {
+		t.Fatalf("A MATCH_RESULT status %d", st)
+	}
+	seq = b.send(wire.TypeMatchResult, wire.MatchResult{Sid: sid, MatchSeq: 1, Outcome: wire.MatchOutcomeTeamAWin}.Marshal())
+	if st := ackStatus(t, b.next(), seq); st != 0 {
+		t.Fatalf("B MATCH_RESULT status %d", st)
+	}
+	sa, err := wire.UnmarshalMatchSettled(a.until(wire.TypeMatchSettled, nil).Body)
+	if err != nil || sa.NewGp != 10100 || sa.GpDelta != 100 || sa.NewCash != 10200 || sa.CashDelta != 200 {
+		t.Fatalf("A MATCH_SETTLED = (%+v, %v)", sa, err)
+	}
+	sb, err := wire.UnmarshalMatchSettled(b.until(wire.TypeMatchSettled, nil).Body)
+	if err != nil || sb.NewGp != 9900 || sb.GpDelta != -100 || sb.NewCash != 10000 || sb.CashDelta != 0 {
+		t.Fatalf("B MATCH_SETTLED = (%+v, %v)", sb, err)
+	}
+
+	// 3. Forged STATS_WRITE for prop 0x2018 on view 0x0F is stripped while non-GP prop 0x0005 persists.
+	var gpRaw, charRaw [8]byte
+	gpRaw[0], gpRaw[1], gpRaw[2] = 0x3F, 0x42, 0x0F // ~1,000,000 GP
+	charRaw[0] = 7
+	sw := wire.StatsWrite{
+		WriteId: [16]byte{0x99},
+		Xuid:    a.w.Xuid,
+		Views: []wire.View{{ViewId: 0x0F, Props: []wire.Prop{
+			{PropId: 0x2018, Op: stats.OpSet, Type: stats.Int64, Raw: gpRaw},
+			{PropId: 0x0005, Op: stats.OpSet, Type: stats.Int32, Raw: charRaw},
+		}}},
+	}
+	seq = a.send(wire.TypeStatsWrite, sw.Marshal())
+	if st := ackStatus(t, a.next(), seq); st != 0 {
+		t.Fatalf("STATS_WRITE status %d, want 0", st)
+	}
+	seq = a.send(wire.TypeEconomyGet, wire.EconomyGet{}.Marshal())
+	esAfterForge, err := wire.UnmarshalEconomyState(a.until(wire.TypeEconomyState, nil).Body)
+	if err != nil || esAfterForge.Req != seq || esAfterForge.Gp0f != 10100 {
+		t.Fatalf("after forged STATS_WRITE: Gp0f = %d, want 10100", esAfterForge.Gp0f)
+	}
+
+	// 4. Live admin socket resets A to 10000 GP, 0 cash, wipes shop, and kicks A; B remains connected.
+	gp10k := int64(10000)
+	cash0 := uint64(0)
+	admResp, err := admin.Call(sockPath, admin.Request{
+		Cmd:      admin.CmdResetPlayer,
+		Number:   a.w.Number,
+		SetGP:    &gp10k,
+		SetCash:  &cash0,
+		WipeShop: true,
+	})
+	if err != nil || !admResp.Ok || !admResp.Kicked || admResp.Player.Gp0f != 10000 || admResp.Player.ZackCash != 0 {
+		t.Fatalf("admin reset = (%+v, %v)", admResp, err)
+	}
+	select {
+	case _, ok := <-a.frames:
+		if ok {
+			t.Fatalf("expected kicked player A connection to close")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("player A was not disconnected by admin kick within 5s")
+	}
+
+	// B stays connected and responsive.
+	seq = b.send(wire.TypePing, nil)
+	if p, err := wire.UnmarshalPong(b.until(wire.TypePong, nil).Body); err != nil || p.Req != seq {
+		t.Fatalf("B ping after A kick = (%+v, %v)", p, err)
+	}
+
+	// A reconnects and hydrates clean reset state.
+	a2 := signIn(t, r.TcpAddr, w.srvPub, keyA, "RYUHAYABUSA", nil)
+	seq = a2.send(wire.TypeEconomyGet, wire.EconomyGet{}.Marshal())
+	esReset, err := wire.UnmarshalEconomyState(a2.until(wire.TypeEconomyState, nil).Body)
+	if err != nil || esReset.Req != seq || esReset.Gp0f != 10000 || esReset.ZackCash != 0 ||
+		esReset.ResetEpoch != 1 || esReset.Flags&wire.EconomyFlagForceClearNewBadges == 0 {
+		t.Fatalf("reconnected A ECONOMY_STATE = (%+v, %v)", esReset, err)
+	}
+
+	r.Close()
+	checkLog(t, log.String(), r, []string{"RYUHAYABUSA", "KOKORO"}, []string{"signins=3", "matches_settled=1", "admin_resets=1"})
 }

@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode"
 
+	"d4ro/internal/admin"
 	"d4ro/internal/limits"
 	"d4ro/internal/promos"
 	"d4ro/internal/reqside"
@@ -65,6 +66,7 @@ func TestDefaultsAreW4(t *testing.T) {
 		HandshakeS: 5, MaxPlayers: 100000, RelayBytesPerPlayerDay: 4000000000,
 		NewPlayersPerAddrBurst: 5, NewPlayersPerAddrPerH: 6, NewPlayersBurst: 1000, NewPlayersPerH: 1000,
 		HeartbeatS: 5, DebugDelayMs: 0, ZackCashBasePct: 100,
+		AdminSocket: "", MilestoneThresholdsSec: nil,
 	}
 	if !reflect.DeepEqual(d, want) {
 		t.Fatalf("Defaults() = %+v\nwant       %+v", d, want)
@@ -114,6 +116,11 @@ func TestSettingsReachComponents(t *testing.T) {
 	if _, err := Keygen(dir); err != nil {
 		t.Fatal(err)
 	}
+	sockDir, err := os.MkdirTemp("", "d4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(sockDir) })
 	st := Settings{
 		ListenTcp: "127.0.0.1:0", ListenUdp: "127.0.0.1:0", DataDir: filepath.Join(dir, "data"), KeyFile: filepath.Join(dir, "server.key"),
 		Builds:  []Build{{Id: "m1-a"}, {Id: "m1-old", RefuseText: "Update."}},
@@ -123,7 +130,7 @@ func TestSettingsReachComponents(t *testing.T) {
 		UdpHelloRate: 11, UdpHelloBurst: 12, UdpRelayRate: 241, UdpRelayBurst: 481, UdpForgetS: 46, UdpMaxHelloSources: 65537,
 		HandshakeS: 6, MaxPlayers: 100001, RelayBytesPerPlayerDay: 4000000001,
 		NewPlayersPerAddrBurst: 13, NewPlayersPerAddrPerH: 14, NewPlayersBurst: 1003, NewPlayersPerH: 1004,
-		HeartbeatS: 7,
+		HeartbeatS:      7,
 		ZackCashBasePct: 150,
 		CashEvents: []promos.CashEvent{
 			{Id: "ev1", StartsAt: "2026-12-01T00:00:00Z", EndsAt: "2026-12-02T00:00:00Z", ZackCashPct: 200},
@@ -131,6 +138,8 @@ func TestSettingsReachComponents(t *testing.T) {
 		Promos: []promos.Promo{
 			{Id: "p1", StartsAt: "2026-12-01T00:00:00Z", EndsAt: "2026-12-02T00:00:00Z", ZackCash: 1000, PopupText: "hi"},
 		},
+		AdminSocket:            filepath.Join(sockDir, "a.sock"),
+		MilestoneThresholdsSec: []uint64{3600, 7200},
 	}
 	if got := UdpLimits(st); got != (udpside.Limits{HelloRate: 11, HelloBurst: 12, RelayRate: 241, RelayBurst: 481,
 		ForgetAfter: 46 * time.Second, MaxHelloSources: 65537, RelayBytesPerPlayerDay: 4000000001}) {
@@ -170,6 +179,12 @@ func TestSettingsReachComponents(t *testing.T) {
 	if pe := r.Server().Promos(); pe == nil || pe.EffectiveCashPct(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)) != 200 ||
 		pe.EffectiveCashPct(time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)) != 150 {
 		t.Errorf("promos engine in use = %v, want base=150 and ev1=200", pe)
+	}
+	if _, err := os.Stat(st.AdminSocket); err != nil {
+		t.Errorf("admin socket not created at %s: %v", st.AdminSocket, err)
+	}
+	if got := r.Server().MilestoneThresholds(); !reflect.DeepEqual(got, []uint64{3600, 7200}) {
+		t.Errorf("milestone thresholds in use = %v, want [3600 7200]", got)
 	}
 }
 
@@ -260,7 +275,7 @@ func TestShownAddr(t *testing.T) {
 
 func TestVersionLine(t *testing.T) {
 	var out, errb bytes.Buffer
-	if code := Main([]string{"-version"}, &out, &errb); code != 0 || out.String() != "d4ro-server m1-2 proto 3\n" {
+	if code := Main([]string{"-version"}, &out, &errb); code != 0 || out.String() != "d4ro-server m1-3 proto 3\n" {
 		t.Fatalf("-version: exit %d out %q", code, out.String())
 	}
 }
@@ -494,6 +509,12 @@ func TestLoadSettingsPromosAndValidation(t *testing.T) {
 	if deploy.ZackCashBasePct != 200 {
 		t.Errorf("deploy/d4ro.json zack_cash_base_pct = %d, want 200", deploy.ZackCashBasePct)
 	}
+	if deploy.AdminSocket != "/run/d4ro/admin.sock" {
+		t.Errorf("deploy/d4ro.json admin_socket = %q, want %q", deploy.AdminSocket, "/run/d4ro/admin.sock")
+	}
+	if len(deploy.MilestoneThresholdsSec) != 0 {
+		t.Errorf("deploy/d4ro.json milestone_thresholds_sec = %v, want empty [] in repo", deploy.MilestoneThresholdsSec)
+	}
 	if len(deploy.Promos) != 1 {
 		t.Fatalf("deploy/d4ro.json len(promos) = %d, want 1", len(deploy.Promos))
 	}
@@ -502,5 +523,67 @@ func TestLoadSettingsPromosAndValidation(t *testing.T) {
 		p.ZackCash != 10000 || p.LobbyId != 8 || !p.LobbyFallbackPick ||
 		p.PopupText == "" || p.NikkiGrantText == "" || p.NikkiPickText == "" {
 		t.Errorf("deploy/d4ro.json holiday-2026 = %+v", p)
+	}
+}
+
+func TestAdminCLISubcommands(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Keygen(dir); err != nil {
+		t.Fatal(err)
+	}
+	sockDir, err := os.MkdirTemp("", "d4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "a.sock")
+	st := Defaults()
+	st.ListenTcp, st.ListenUdp = "127.0.0.1:0", "127.0.0.1:0"
+	st.DataDir, st.KeyFile = filepath.Join(dir, "data"), filepath.Join(dir, "server.key")
+	st.AdminSocket = sockPath
+
+	var srvLog bytes.Buffer
+	r, err := Start(st, &srvLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	var pub [32]byte
+	copy(pub[:], ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x41}, 32)).Public().(ed25519.PublicKey))
+	pl, err := r.st.SignIn(pub, "TEARS")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errb bytes.Buffer
+	if code := Main([]string{"-admin", sockPath, "inspect-player", "-number", strconv.FormatUint(uint64(pl.Number), 10)}, &out, &errb); code != 0 {
+		t.Fatalf("inspect-player exit %d stderr=%q", code, errb.String())
+	}
+	var insp admin.Response
+	if err := json.Unmarshal(out.Bytes(), &insp); err != nil || !insp.Ok || insp.Player == nil || insp.Player.Number != pl.Number {
+		t.Fatalf("inspect-player output = %q (%v)", out.String(), err)
+	}
+
+	out.Reset()
+	errb.Reset()
+	if code := Main([]string{"-admin", sockPath, "reset-player", "-number", strconv.FormatUint(uint64(pl.Number), 10), "-gp", "10000", "-cash", "0", "-wipe-shop"}, &out, &errb); code != 0 {
+		t.Fatalf("reset-player exit %d stderr=%q", code, errb.String())
+	}
+	var reset admin.Response
+	if err := json.Unmarshal(out.Bytes(), &reset); err != nil || !reset.Ok || reset.Player == nil || reset.Player.ZackCash != 0 || reset.Player.ResetEpoch != 1 {
+		t.Fatalf("reset-player output = %q (%v)", out.String(), err)
+	}
+
+	// Bad CLI usages return exit 2 / 1 cleanly.
+	out.Reset()
+	errb.Reset()
+	if code := Main([]string{"-admin", sockPath, "unknown"}, &out, &errb); code != 2 {
+		t.Fatalf("unknown admin subcommand exit %d, want 2", code)
+	}
+	out.Reset()
+	errb.Reset()
+	if code := Main([]string{"-admin", sockPath, "reset-player", "-number", "1"}, &out, &errb); code != 2 {
+		t.Fatalf("reset-player with no action exit %d, want 2", code)
 	}
 }
