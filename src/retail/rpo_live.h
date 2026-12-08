@@ -76,6 +76,7 @@
 #include "rpo_identity.h"
 #include "rpo_net.h"
 #include "rpo_board_hold.h"  // M1 B3: kBoardViews (kPrefetchViews)
+#include "rpo_promos.h"      // Server promos: PromoState, ShopDecision
 #include "rpo_stats.h"  // Task 16b: the boards cache's types
 #include "rpo_wire.h"
 
@@ -695,5 +696,14 @@ void SetBoardTest(std::string_view value);
 // payloads from the carrier I/O thread.
 bool SendReadyPacket(uint64_t to_xuid, std::span<const uint8_t> bytes);
 void SetReadyPacketSink(std::function<void(uint32_t from, std::span<const uint8_t> payload)> sink);
+
+// Server promos: thread-safe accessors over PromoState populated via ClientConfig::on_promos and reset on
+// ResetForTest() / AtPostSetup(). CompletePromoPopup and CompletePromoLobby mark the stage claimed locally and
+// dispatch ClaimPromo through the live client (outside the promos mutex).
+uint16_t ZackCashPct();
+std::optional<wire::PromoItem> NextPendingPromoPopup();
+void CompletePromoPopup(const std::string& id);
+promos::ShopDecision DecideShopPromo(uint32_t owned_lobby_mask);
+void CompletePromoLobby(const std::string& id);
 
 }  // namespace doa4::rpo::live

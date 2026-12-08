@@ -177,6 +177,8 @@ src/doa4_texture_guard_hooks.cpp
     src/retail/rp_hash.cpp
     src/retail/rpo_crypto.cpp
     src/retail/rpo_wire.cpp
+    src/retail/rpo_promos.cpp
+    src/retail/rpo_promo_hooks.cpp
     src/retail/rpo_addr.cpp
     src/retail/rpo_identity.cpp
     src/retail/rpo_client.cpp

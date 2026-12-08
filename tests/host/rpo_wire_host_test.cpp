@@ -121,6 +121,7 @@ struct W {
   W& raw(Span p) { b.insert(b.end(), p.begin(), p.end()); return *this; }
   W& text(std::string_view s) { b.insert(b.end(), s.begin(), s.end()); return *this; }
   W& str(std::string_view s) { return u8(static_cast<uint32_t>(s.size())).text(s); }  // strN with the length given
+  W& str16(std::string_view s) { return u16(static_cast<uint32_t>(s.size())).text(s); }  // u16 len + bytes
   W& blob(size_t n, uint8_t v) { return u16(static_cast<uint32_t>(n)).fill(n, v); }    // blob16 of n bytes
   W& udp(uint8_t kind) { return u32(kMagicUdp).u8(1).u8(kind); }
   W& prop(uint16_t id, uint8_t op, uint8_t type) { return u16(id).u8(op).u8(type).fill(8, 0x5A); }
@@ -134,20 +135,66 @@ struct W {
 // ---- the decoded value as compact JSON, in WIRE.md's field order (the vector file's "fields") ----
 std::string Q(std::string_view s) {
   std::string o = "\"";
-  for (unsigned char c : s) {
-    if (c == '"') o += "\\\"";
-    else if (c == '\\') o += "\\\\";
-    else if (c == '\n') o += "\\n";
-    else if (c == '\r') o += "\\r";
-    else if (c == '\t') o += "\\t";
-    else if (c == '\b') o += "\\b";
-    else if (c == '\f') o += "\\f";
-    else if (c < 0x20 || c >= 0x80) {
+  for (size_t i = 0; i < s.size();) {
+    unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c == '"') { o += "\\\""; ++i; }
+    else if (c == '\\') { o += "\\\\"; ++i; }
+    else if (c == '\n') { o += "\\n"; ++i; }
+    else if (c == '\r') { o += "\\r"; ++i; }
+    else if (c == '\t') { o += "\\t"; ++i; }
+    else if (c == '\b') { o += "\\b"; ++i; }
+    else if (c == '\f') { o += "\\f"; ++i; }
+    else if (c < 0x20) {
       char buf[8];
       std::snprintf(buf, sizeof buf, "\\u%04x", c);
       o += buf;
-    } else {
+      ++i;
+    } else if (c < 0x80) {
       o += static_cast<char>(c);
+      ++i;
+    } else {
+      // Decode UTF-8 codepoint to match Python json.dumps(..., ensure_ascii=True).
+      uint32_t cp = 0;
+      size_t len = 0;
+      if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
+        unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+        if ((c1 & 0xC0) == 0x80) {
+          cp = ((c & 0x1Fu) << 6) | (c1 & 0x3Fu);
+          if (cp >= 0x80) len = 2;
+        }
+      } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
+        unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+        unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+        if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80) {
+          cp = ((c & 0x0Fu) << 12) | ((c1 & 0x3Fu) << 6) | (c2 & 0x3Fu);
+          if (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) len = 3;
+        }
+      } else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) {
+        unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+        unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+        unsigned char c3 = static_cast<unsigned char>(s[i + 3]);
+        if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80) {
+          cp = ((c & 0x07u) << 18) | ((c1 & 0x3Fu) << 12) | ((c2 & 0x3Fu) << 6) | (c3 & 0x3Fu);
+          if (cp >= 0x10000 && cp <= 0x10FFFF) len = 4;
+        }
+      }
+      if (len == 0) {
+        char buf[8];
+        std::snprintf(buf, sizeof buf, "\\u%04x", c);
+        o += buf;
+        ++i;
+      } else if (cp <= 0xFFFF) {
+        char buf[8];
+        std::snprintf(buf, sizeof buf, "\\u%04x", cp);
+        o += buf;
+        i += len;
+      } else {
+        uint32_t u = cp - 0x10000;
+        char buf[16];
+        std::snprintf(buf, sizeof buf, "\\u%04x\\u%04x", 0xD800 + (u >> 10), 0xDC00 + (u & 0x3FF));
+        o += buf;
+        i += len;
+      }
     }
   }
   return o + "\"";
@@ -310,6 +357,25 @@ std::string F(const Replaced&) { return "{}"; }
 std::string F(const MemberCatalog& m) {
   return O().f("sid", J(m.sid)).f("number", J(m.number)).f("catalog", J(m.catalog)).done();
 }
+std::string F(const PromoList&) { return "{}"; }
+std::string F(const PromoItem& it) {
+  return O()
+      .f("id", J(it.id))
+      .f("flags", J(it.flags))
+      .f("zack_cash", J(it.zack_cash))
+      .f("lobby_id", J(it.lobby_id))
+      .f("popup_text", J(it.popup_text))
+      .f("nikki_grant_text", J(it.nikki_grant_text))
+      .f("nikki_pick_text", J(it.nikki_pick_text))
+      .done();
+}
+std::string F(const Promos& m) {
+  return O()
+      .f("zack_cash_pct", J(m.zack_cash_pct))
+      .f("items", List(m.items, [](const PromoItem& it) { return F(it); }))
+      .done();
+}
+std::string F(const PromoClaim& m) { return O().f("id", J(m.id)).f("stage", J(m.stage)).done(); }
 std::string F(const Hello0& m) { return O().f("number", J(m.number)).done(); }
 std::string F(const Cookie& m) { return O().f("cookie", J(m.cookie)).done(); }
 std::string F(const Hello1& m) {
@@ -387,6 +453,9 @@ std::vector<Codec> Codecs() {
       Make<RoomGone>(true, kTypeRoomGone, DecodeRoomGone),
       Make<Replaced>(true, kTypeReplaced, DecodeReplaced),
       Make<MemberCatalog>(true, kTypeMemberCatalog, DecodeMemberCatalog),
+      Make<PromoList>(true, kTypePromoList, DecodePromoList),
+      Make<Promos>(true, kTypePromos, DecodePromos),
+      Make<PromoClaim>(true, kTypePromoClaim, DecodePromoClaim),
       Make<Hello0>(false, kKindHello0, DecodeHello0),
       Make<Cookie>(false, kKindCookie, DecodeCookie),
       Make<Hello1>(false, kKindHello1, DecodeHello1),
@@ -469,14 +538,28 @@ void VectorRows() {
       if (c->run(Span(bytes.data(), n), nullptr, nullptr)) all_short_refused = false;
     CHECK_MSG(all_short_refused, v.name);
   }
-  CHECK(rows == 40);  // 41 entries in the file, the handshake entry is a frame row
+  CHECK(rows == 43);  // 44 entries in the file, the handshake entry is a frame row
   // every WIRE.md row has at least one vector
   for (const Codec& c : codecs) CHECK((c.tcp ? seen_tcp : seen_udp)[c.type] >= 1);
-  CHECK(codecs.size() == 38);  // 30 W1 types + 8 W2 kinds
+  CHECK(codecs.size() == 41);  // 33 W1 types + 8 W2 kinds
   CHECK(kProto == 2);
   CHECK(kMaxCatalog == 32768);
   CHECK(kTypeCatalogSet == 21);
   CHECK(kTypeMemberCatalog == 53);
+  CHECK(kTypePromoList == 60);
+  CHECK(kTypePromos == 61);
+  CHECK(kTypePromoClaim == 62);
+  CHECK(kPromoFlagPopupPending == 1u);
+  CHECK(kPromoFlagLobbyPending == 2u);
+  CHECK(kPromoFlagLobbyFallbackPick == 4u);
+  CHECK(kPromoStagePopup == 1u);
+  CHECK(kPromoStageLobby == 2u);
+  CHECK(kMaxPromos == 8);
+  CHECK(kMaxPromoIdLen == 32);
+  CHECK(kMaxPromoTextLen == 512);
+  CHECK(kMinZackCashPct == 100);
+  CHECK(kMaxZackCashPct == 1000);
+  CHECK(kMaxLobbyId == 10);
 }
 
 void FrameRows() {
@@ -748,6 +831,120 @@ void DecodeBounds() {
   // ROOM_GONE reason: any value
   CHECK(RoundTrips(DecodeRoomGone, W().fill(8, 1).u8(200).b));
 
+  // PROMO_LIST: empty body accepted, any trailing byte refused.
+  CHECK(RoundTrips(DecodePromoList, {}));
+  CHECK(!DecodePromoList(W().u8(0).b));
+
+  // PROMOS: zack_cash_pct [100, 1000], count [0, 8], id 1..32 [a-z0-9_-], flags bits 0..2,
+  // lobby_id [0, 10], text fields 0..512 valid UTF-8, strict no trailing bytes / truncation.
+  {
+    const auto promos_item = [](W& w, std::string_view id, uint8_t flags, uint32_t cash, uint8_t lobby,
+                                std::string_view popup, std::string_view grant, std::string_view pick) {
+      w.str(id).u8(flags).u32(cash).u8(lobby).str16(popup).str16(grant).str16(pick);
+    };
+    const auto promos_one = [&](uint16_t pct, std::string_view id, uint8_t flags, uint32_t cash, uint8_t lobby,
+                                std::string_view popup, std::string_view grant, std::string_view pick) {
+      W w;
+      w.u16(pct).u8(1);
+      promos_item(w, id, flags, cash, lobby, popup, grant, pick);
+      return w.b;
+    };
+    // Empty items, min/max zack_cash_pct
+    CHECK(RoundTrips(DecodePromos, W().u16(100).u8(0).b));
+    CHECK(RoundTrips(DecodePromos, W().u16(1000).u8(0).b));
+    CHECK(!DecodePromos(W().u16(99).u8(0).b));
+    CHECK(!DecodePromos(W().u16(1001).u8(0).b));
+    CHECK(!DecodePromos(W().u16(0).u8(0).b));
+    // Count 8 accepted, 9 refused
+    {
+      W w8;
+      w8.u16(150).u8(8);
+      for (int i = 0; i < 8; ++i)
+        promos_item(w8, "promo_" + std::to_string(i), 0x07, 1000u + i, static_cast<uint8_t>(i), "p", "g", "k");
+      CHECK(RoundTrips(DecodePromos, w8.b));
+      W w9;
+      w9.u16(150).u8(9);
+      for (int i = 0; i < 9; ++i)
+        promos_item(w9, "promo_" + std::to_string(i), 0x07, 1000u + i, 0, "p", "g", "k");
+      CHECK(!DecodePromos(w9.b));
+    }
+    // Promo id: 1 and 32 bytes [a-z0-9_-] accepted; 0, 33, uppercase, space, slash, high byte refused
+    CHECK(RoundTrips(DecodePromos, promos_one(100, "a", 0, 0, 0, "", "", "")));
+    CHECK(RoundTrips(DecodePromos, promos_one(100, "a0_-" + std::string(28, 'z'), 7, 500, 10, "", "", "")));
+    CHECK(!DecodePromos(promos_one(100, "", 0, 0, 0, "", "", "")));
+    CHECK(!DecodePromos(promos_one(100, std::string(33, 'a'), 0, 0, 0, "", "", "")));
+    CHECK(!DecodePromos(promos_one(100, "Holiday", 0, 0, 0, "", "", "")));
+    CHECK(!DecodePromos(promos_one(100, "bad id", 0, 0, 0, "", "", "")));
+    CHECK(!DecodePromos(promos_one(100, "bad/id", 0, 0, 0, "", "", "")));
+    CHECK(!DecodePromos(promos_one(100, std::string("a\x80", 2), 0, 0, 0, "", "", "")));
+    // Flags: 0..7 accepted; unknown bits 0x08, 0x10, 0x80, 0xFF refused
+    for (uint8_t fl = 0; fl <= 7; ++fl) {
+      CHECK(RoundTrips(DecodePromos, promos_one(100, "ok", fl, 0, 0, "", "", "")));
+    }
+    CHECK(!DecodePromos(promos_one(100, "ok", 0x08, 0, 0, "", "", "")));
+    CHECK(!DecodePromos(promos_one(100, "ok", 0x10, 0, 0, "", "", "")));
+    CHECK(!DecodePromos(promos_one(100, "ok", 0x80, 0, 0, "", "", "")));
+    CHECK(!DecodePromos(promos_one(100, "ok", 0xFF, 0, 0, "", "", "")));
+    // lobby_id: 0..10 accepted; 11 and 255 refused
+    CHECK(RoundTrips(DecodePromos, promos_one(100, "ok", 0, 0, 0, "", "", "")));
+    CHECK(RoundTrips(DecodePromos, promos_one(100, "ok", 0, 0, 10, "", "", "")));
+    CHECK(!DecodePromos(promos_one(100, "ok", 0, 0, 11, "", "", "")));
+    CHECK(!DecodePromos(promos_one(100, "ok", 0, 0, 255, "", "", "")));
+    // Text bounds: 512 accepted, 513 refused for each of the 3 text fields
+    const std::string t512(512, 'x');
+    const std::string t513(513, 'x');
+    CHECK(RoundTrips(DecodePromos, promos_one(100, "ok", 0, 0, 0, t512, t512, t512)));
+    CHECK(!DecodePromos(promos_one(100, "ok", 0, 0, 0, t513, "", "")));
+    CHECK(!DecodePromos(promos_one(100, "ok", 0, 0, 0, "", t513, "")));
+    CHECK(!DecodePromos(promos_one(100, "ok", 0, 0, 0, "", "", t513)));
+    // Valid multi-byte UTF-8 (2-byte, 3-byte em-dash, 4-byte emoji) accepted
+    const std::string utf8_ok = "caf\xC3\xA9 \xE2\x80\x94 \xF0\x9F\x8E\x89";
+    CHECK(RoundTrips(DecodePromos, promos_one(200, "utf8-ok", 3, 999, 5, utf8_ok, utf8_ok, utf8_ok)));
+    // Invalid UTF-8 sequences refused in each text field
+    const std::vector<std::string> bad_utf8 = {
+        std::string("\x80", 1),                  // lone continuation
+        std::string("\xC2", 1),                  // truncated 2-byte
+        std::string("\xC0\xAF", 2),              // overlong 2-byte
+        std::string("\xE0\x80\xAF", 3),          // overlong 3-byte
+        std::string("\xED\xA0\x80", 3),          // UTF-16 surrogate U+D800
+        std::string("\xF4\x90\x80\x80", 4),      // > U+10FFFF
+        std::string("\xFF", 1),                  // invalid lead byte
+    };
+    for (const std::string& bad : bad_utf8) {
+      CHECK(!DecodePromos(promos_one(100, "ok", 0, 0, 0, bad, "", "")));
+      CHECK(!DecodePromos(promos_one(100, "ok", 0, 0, 0, "", bad, "")));
+      CHECK(!DecodePromos(promos_one(100, "ok", 0, 0, 0, "", "", bad)));
+    }
+    // Truncation and trailing byte
+    const Bytes good_promos = promos_one(150, "winter_2026", 5, 25000, 3, "hi", "grant", "pick");
+    for (size_t n = 0; n < good_promos.size(); ++n) {
+      CHECK(!DecodePromos(Span(good_promos.data(), n)));
+    }
+    Bytes trailing = good_promos;
+    trailing.push_back(0);
+    CHECK(!DecodePromos(trailing));
+  }
+
+  // PROMO_CLAIM: id 1..32 [a-z0-9_-], stage in {1, 2}, strict no trailing bytes / truncation.
+  {
+    CHECK(RoundTrips(DecodePromoClaim, W().str("a").u8(kPromoStagePopup).b));
+    CHECK(RoundTrips(DecodePromoClaim, W().str(std::string(32, 'z')).u8(kPromoStageLobby).b));
+    CHECK(!DecodePromoClaim(W().str("").u8(1).b));
+    CHECK(!DecodePromoClaim(W().str(std::string(33, 'a')).u8(1).b));
+    CHECK(!DecodePromoClaim(W().str("Bad").u8(1).b));
+    CHECK(!DecodePromoClaim(W().str("bad id").u8(1).b));
+    CHECK(!DecodePromoClaim(W().str("ok").u8(0).b));
+    CHECK(!DecodePromoClaim(W().str("ok").u8(3).b));
+    CHECK(!DecodePromoClaim(W().str("ok").u8(255).b));
+    const Bytes good_claim = W().str("holiday-2026").u8(2).b;
+    for (size_t n = 0; n < good_claim.size(); ++n) {
+      CHECK(!DecodePromoClaim(Span(good_claim.data(), n)));
+    }
+    Bytes trailing = good_claim;
+    trailing.push_back(0);
+    CHECK(!DecodePromoClaim(trailing));
+  }
+
   // W2: header magic, version, kind; HELLO0 / HELLO1 padding zero and the exact size; RELAY payload 1210 / 1211
   CHECK(RoundTrips(DecodeHello0, W().udp(kKindHello0).u32(77).fill(54, 0).b));
   {
@@ -1013,10 +1210,82 @@ void EncodeBounds() {
     d.payload.assign(1211, 1);
     CHECK(Encode(d).empty());
   }
-  {  // the two empty bodies and the fixed sizes of W2
+  {  // the three empty bodies and the fixed sizes of W2
     CHECK(Encode(Ping{}).empty() && DecodePing({}).has_value());
     CHECK(Encode(Replaced{}).empty() && DecodeReplaced({}).has_value());
+    CHECK(Encode(PromoList{}).empty() && DecodePromoList({}).has_value());
     CHECK(Encode(Hello0{}).size() == kHelloSize && Encode(Hello1{}).size() == kHelloSize);
+  }
+  {  // PROMOS encode bounds
+    Promos p;
+    p.zack_cash_pct = kMinZackCashPct;
+    CHECK(EncodesAndBack(p, DecodePromos));
+    p.zack_cash_pct = kMaxZackCashPct;
+    CHECK(EncodesAndBack(p, DecodePromos));
+    p.zack_cash_pct = 99;
+    CHECK(Encode(p).empty());
+    p.zack_cash_pct = 1001;
+    CHECK(Encode(p).empty());
+
+    p.zack_cash_pct = 150;
+    PromoItem good_item;
+    good_item.id = "holiday-2026";
+    good_item.flags = kPromoFlagPopupPending | kPromoFlagLobbyPending | kPromoFlagLobbyFallbackPick;
+    good_item.zack_cash = 10000;
+    good_item.lobby_id = kMaxLobbyId;
+    good_item.popup_text = std::string(kMaxPromoTextLen, 'a');
+    good_item.nikki_grant_text = "grant";
+    good_item.nikki_pick_text = "pick";
+    p.items.assign(kMaxPromos, good_item);
+    CHECK(EncodesAndBack(p, DecodePromos));
+    p.items.push_back(good_item);  // 9 items
+    CHECK(Encode(p).empty());
+
+    p.items = {good_item};
+    p.items[0].id = "";
+    CHECK(Encode(p).empty());
+    p.items[0].id = std::string(kMaxPromoIdLen + 1, 'a');
+    CHECK(Encode(p).empty());
+    p.items[0].id = "UPPER";
+    CHECK(Encode(p).empty());
+    p.items[0].id = "ok_1";
+    p.items[0].flags = 0x08;
+    CHECK(Encode(p).empty());
+    p.items[0].flags = 0x01;
+    p.items[0].lobby_id = kMaxLobbyId + 1;
+    CHECK(Encode(p).empty());
+    p.items[0].lobby_id = 0;
+    p.items[0].popup_text = std::string(kMaxPromoTextLen + 1, 'a');
+    CHECK(Encode(p).empty());
+    p.items[0].popup_text = std::string("\xFF", 1);
+    CHECK(Encode(p).empty());
+    p.items[0].popup_text = "ok";
+    p.items[0].nikki_grant_text = std::string("\xED\xA0\x80", 3);
+    CHECK(Encode(p).empty());
+    p.items[0].nikki_grant_text = "ok";
+    p.items[0].nikki_pick_text = std::string(kMaxPromoTextLen + 1, 'b');
+    CHECK(Encode(p).empty());
+    p.items[0].nikki_pick_text = std::string("\xC0\xAF", 2);
+    CHECK(Encode(p).empty());
+    p.items[0].nikki_pick_text = "ok";
+    CHECK(EncodesAndBack(p, DecodePromos));
+  }
+  {  // PROMO_CLAIM encode bounds
+    PromoClaim c{"holiday-2026", kPromoStagePopup};
+    CHECK(EncodesAndBack(c, DecodePromoClaim));
+    c.stage = kPromoStageLobby;
+    CHECK(EncodesAndBack(c, DecodePromoClaim));
+    c.stage = 0;
+    CHECK(Encode(c).empty());
+    c.stage = 3;
+    CHECK(Encode(c).empty());
+    c.stage = kPromoStagePopup;
+    c.id = "";
+    CHECK(Encode(c).empty());
+    c.id = std::string(kMaxPromoIdLen + 1, 'a');
+    CHECK(Encode(c).empty());
+    c.id = "Bad_Id";
+    CHECK(Encode(c).empty());
   }
 }
 

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"d4ro/internal/limits"
+	"d4ro/internal/promos"
 	"d4ro/internal/rooms"
 	"d4ro/internal/store"
 	"d4ro/internal/wire"
@@ -2626,4 +2627,135 @@ func TestCatalogSetIgnoredOnSupersededConnection(t *testing.T) {
 		t.Fatalf("p.catalogRev bumped by superseded conn: got %d, want %d", revAfter, revBefore)
 	}
 	h.sentinel("host receives no stale MEMBER_CATALOG from superseded conn")
+}
+
+func (c *sclient) promoList() wire.Promos {
+	c.t.Helper()
+	c.send(wire.TypePromoList, wire.PromoList{}.Marshal())
+	f := c.expect(wire.TypePromos)
+	p, err := wire.UnmarshalPromos(f.Body)
+	if err != nil {
+		c.t.Fatalf("UnmarshalPromos: %v", err)
+	}
+	return p
+}
+
+func (c *sclient) promoClaim(id string, stage uint8) uint8 {
+	c.t.Helper()
+	seq := c.send(wire.TypePromoClaim, wire.PromoClaim{Id: id, Stage: stage}.Marshal())
+	return ack(c.t, c.next(), seq)
+}
+
+func TestPromoListNilEngine(t *testing.T) {
+	se := newServeEnv(t, nil)
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+
+	got := a.promoList()
+	if got.ZackCashPct != wire.MinZackCashPct || len(got.Items) != 0 {
+		t.Fatalf("nil engine PROMO_LIST = %+v, want zack_cash_pct=%d and 0 items", got, wire.MinZackCashPct)
+	}
+	if st := a.promoClaim("holiday-2026", wire.PromoStagePopup); st != StatusInvalid {
+		t.Fatalf("nil engine PROMO_CLAIM status = %d, want %d (StatusInvalid)", st, StatusInvalid)
+	}
+}
+
+func TestPromoListAndClaimFlow(t *testing.T) {
+	// fakeClock starts at 2026-11-24T12:00:00Z.
+	eng, err := promos.New(
+		150,
+		[]promos.CashEvent{
+			{
+				Id:          "weekend-2x",
+				StartsAt:    "2026-11-24T11:00:00Z",
+				EndsAt:      "2026-11-24T12:30:00Z",
+				ZackCashPct: 200,
+			},
+		},
+		[]promos.Promo{
+			{
+				Id:                "holiday-2026",
+				StartsAt:          "2026-11-24T00:00:00Z",
+				EndsAt:            "2026-11-24T13:00:00Z",
+				ZackCash:          10000,
+				LobbyId:           7,
+				LobbyFallbackPick: true,
+				PopupText:         "Happy Holidays!",
+				NikkiGrantText:    "Here is your lobby!",
+				NikkiPickText:     "Pick another lobby!",
+			},
+			{
+				Id:        "cash-only",
+				StartsAt:  "2026-11-24T00:00:00Z",
+				EndsAt:    "2026-11-24T13:00:00Z",
+				ZackCash:  5000,
+				PopupText: "Bonus cash!",
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("promos.New: %v", err)
+	}
+
+	se := newServeEnv(t, func(c *ServeConfig) { c.Promos = eng })
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+
+	// Active cash event (200%) + both promos active.
+	got := a.promoList()
+	if got.ZackCashPct != 200 || len(got.Items) != 2 {
+		t.Fatalf("initial PROMO_LIST = %+v, want pct=200 and 2 items", got)
+	}
+	wantFlags := uint8(wire.PromoFlagPopupPending | wire.PromoFlagLobbyPending | wire.PromoFlagLobbyFallbackPick)
+	if got.Items[0].Id != "holiday-2026" || got.Items[0].Flags != wantFlags || got.Items[0].ZackCash != 10000 || got.Items[0].LobbyId != 7 {
+		t.Fatalf("item[0] = %+v, want holiday-2026 flags=%#02x", got.Items[0], wantFlags)
+	}
+
+	// Claim stage 1 (popup) -> ACK(StatusOk); subsequent PROMO_LIST clears popup_pending.
+	if st := a.promoClaim("holiday-2026", wire.PromoStagePopup); st != StatusOk {
+		t.Fatalf("claim stage 1 status = %d, want %d", st, StatusOk)
+	}
+	got = a.promoList()
+	wantAfterPopup := uint8(wire.PromoFlagLobbyPending | wire.PromoFlagLobbyFallbackPick)
+	if len(got.Items) != 2 || got.Items[0].Id != "holiday-2026" || got.Items[0].Flags != wantAfterPopup {
+		t.Fatalf("after stage 1 PROMO_LIST = %+v, want holiday-2026 flags=%#02x", got, wantAfterPopup)
+	}
+
+	// Duplicate claim of stage 1 is idempotent -> ACK(StatusOk).
+	if st := a.promoClaim("holiday-2026", wire.PromoStagePopup); st != StatusOk {
+		t.Fatalf("duplicate claim stage 1 status = %d, want %d", st, StatusOk)
+	}
+
+	// Unknown promo ID and unclaimable stage (lobby stage on popup-only promo) -> ACK(StatusInvalid).
+	if st := a.promoClaim("no-such-promo", wire.PromoStagePopup); st != StatusInvalid {
+		t.Fatalf("unknown promo claim status = %d, want %d", st, StatusInvalid)
+	}
+	if st := a.promoClaim("cash-only", wire.PromoStageLobby); st != StatusInvalid {
+		t.Fatalf("unclaimable lobby stage status = %d, want %d", st, StatusInvalid)
+	}
+
+	// Advance clock past ends_at (12:00 -> 14:00, past both cash event 12:30 and promos 13:00).
+	se.advance(2 * time.Hour)
+
+	// Player A already claimed stage 1 of holiday-2026, so lobby_pending still shows and can be claimed.
+	// Cash event expired so ZackCashPct falls back to base 150.
+	got = a.promoList()
+	if got.ZackCashPct != 150 || len(got.Items) != 1 || got.Items[0].Id != "holiday-2026" || got.Items[0].Flags != wantAfterPopup {
+		t.Fatalf("expired PROMO_LIST for A = %+v, want pct=150 and holiday-2026 lobby_pending", got)
+	}
+	if st := a.promoClaim("holiday-2026", wire.PromoStageLobby); st != StatusOk {
+		t.Fatalf("expired stage 2 claim for A status = %d, want %d", st, StatusOk)
+	}
+	got = a.promoList()
+	if got.ZackCashPct != 150 || len(got.Items) != 0 {
+		t.Fatalf("after stage 2 PROMO_LIST for A = %+v, want pct=150 and 0 items", got)
+	}
+
+	// Player B never claimed stage 1, so after expiry sees 0 promos and cannot claim.
+	gotB := b.promoList()
+	if gotB.ZackCashPct != 150 || len(gotB.Items) != 0 {
+		t.Fatalf("expired PROMO_LIST for B = %+v, want pct=150 and 0 items", gotB)
+	}
+	if st := b.promoClaim("holiday-2026", wire.PromoStagePopup); st != StatusInvalid {
+		t.Fatalf("expired stage 1 claim for B status = %d, want %d", st, StatusInvalid)
+	}
 }

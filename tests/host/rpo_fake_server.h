@@ -94,6 +94,8 @@ class FakeServer {
     // Release plan 3, item 6 (additive, off = every earlier test's bytes): a RELAY chan 1 (a round-trip probe) is answered
     // like the member it names would (RELAY chan 2 from it, the payload echoed)
     bool echo_relay_probes = false;
+    // Server promos (additive; default zack_cash_pct = 100, empty items so all earlier tests stay green)
+    wire::Promos promos;
   };
   using Handler = std::function<std::vector<Reply>(const Received&)>;
 
@@ -225,6 +227,20 @@ class FakeServer {
     std::lock_guard<std::mutex> l(mu_);
     o_.refuse_text = std::move(t);
   }
+  void set_promos(wire::Promos p) {
+    std::lock_guard<std::mutex> l(mu_);
+    o_.promos = std::move(p);
+  }
+  std::vector<wire::PromoClaim> promo_claims() const {
+    std::lock_guard<std::mutex> l(mu_);
+    std::vector<wire::PromoClaim> out;
+    for (const auto& r : got_) {
+      if (r.type == wire::kTypePromoClaim) {
+        if (auto c = wire::DecodePromoClaim(r.body)) out.push_back(std::move(*c));
+      }
+    }
+    return out;
+  }
 
   // ---- Task 14 (additive, PR-G3): room scripting, any thread. Only the default answer path (no handler set) reads
   // it, and with nothing scripted that path is DefaultReply as before. The statuses a test scripts are the Go server's:
@@ -321,7 +337,9 @@ class FakeServer {
       case wire::kTypeRoomEnd:
       case wire::kTypeRoomHeartbeat:
       case wire::kTypeCatalogSet:
-      case wire::kTypeStatsWrite: return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 0})}};
+      case wire::kTypeStatsWrite:
+      case wire::kTypePromoClaim: return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 0})}};
+      case wire::kTypePromoList: return {{wire::kTypePromos, wire::Encode(wire::Promos{})}};
       case wire::kTypeStatsRead: return {{wire::kTypeStats, wire::Encode(wire::Stats{r.seq, {}})}};
       case wire::kTypeBoardRead: {
         wire::Board b;
@@ -687,7 +705,17 @@ class FakeServer {
         }
       }
     }
-    if (!step) return DefaultReply(r);
+    if (!step) {
+      if (r.type == wire::kTypePromoList) {
+        wire::Promos p;
+        {
+          std::lock_guard<std::mutex> l(mu_);
+          p = o_.promos;
+        }
+        return {{wire::kTypePromos, wire::Encode(p)}};
+      }
+      return DefaultReply(r);
+    }
     if (step->ack) return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, step->status})}};
     wire::Token tok{};
     tok[0] = 0x77;

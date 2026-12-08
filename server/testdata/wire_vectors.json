@@ -478,6 +478,43 @@
     }
   },
   {
+    "name": "promo_list",
+    "side": "tcp",
+    "type": 60,
+    "hex": "",
+    "fields": {}
+  },
+  {
+    "name": "promos",
+    "side": "tcp",
+    "type": 61,
+    "hex": "9600010c686f6c696461792d323032360710270000072c00486170707920486f6c696461797321202b31302c303030205a61636b204361736820e2809420656e6a6f79211d0057656c636f6d6520746f2074686520486f6c69646179204c6f626279211700486f6c69646179204c6f6262792073656c65637465642e",
+    "fields": {
+      "zack_cash_pct": 150,
+      "items": [
+        {
+          "id": "holiday-2026",
+          "flags": 7,
+          "zack_cash": 10000,
+          "lobby_id": 7,
+          "popup_text": "Happy Holidays! +10,000 Zack Cash — enjoy!",
+          "nikki_grant_text": "Welcome to the Holiday Lobby!",
+          "nikki_pick_text": "Holiday Lobby selected."
+        }
+      ]
+    }
+  },
+  {
+    "name": "promo_claim",
+    "side": "tcp",
+    "type": 62,
+    "hex": "0c686f6c696461792d3230323601",
+    "fields": {
+      "id": "holiday-2026",
+      "stage": 1
+    }
+  },
+  {
     "name": "udp_hello0",
     "side": "udp",
     "type": 1,

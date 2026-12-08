@@ -609,3 +609,96 @@ func TestE2ECatalogSetAndMemberCatalogBeforeMembers(t *testing.T) {
 		t.Fatalf("B live MEMBER_CATALOG %+v %v, want A's catA2", mcLive, err)
 	}
 }
+
+// End-to-end over real TCP: sign-in -> PROMO_LIST (150% + holiday-2026 both stages) ->
+// PROMO_CLAIM(1) -> disconnect & reconnect -> PROMO_LIST (lobby_pending only) ->
+// PROMO_CLAIM(2) -> PROMO_LIST (0 promos, 150%).
+func TestE2EPromosFlow(t *testing.T) {
+	w := newWorld(t)
+	now := time.Now().UTC()
+	startsAt := now.Add(-time.Hour).Format(time.RFC3339)
+	endsAt := now.Add(24 * time.Hour).Format(time.RFC3339)
+	body := fmt.Sprintf(`{
+  "listen_tcp": "127.0.0.1:0",
+  "listen_udp": "127.0.0.1:0",
+  "data_dir": "data",
+  "key_file": "server.key",
+  "builds": [{"id": %q, "refuse_text": ""}],
+  "zack_cash_base_pct": 150,
+  "cash_events": [],
+  "promos": [
+    {
+      "id": "holiday-2026",
+      "starts_at": %q,
+      "ends_at": %q,
+      "zack_cash": 10000,
+      "lobby_id": 1,
+      "lobby_fallback_pick": true,
+      "popup_text": "Thank you for playing DOA4 Online!\nAs a holiday gift, you have received 10,000 Zack Cash\nand a free Winter Wonderland lobby at Zack's Shop.",
+      "nikki_grant_text": "Happy Holidays! As a thank-you for playing,\nhere is the Winter Wonderland lobby for free!",
+      "nikki_pick_text": "Happy Holidays! You already own Winter Wonderland,\nso please pick another lobby for free!"
+    }
+  ]
+}`, e2eBuild, startsAt, endsAt)
+	if err := os.WriteFile(w.settings, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	log := &syncBuf{}
+	r, _ := w.start(log)
+	defer r.Close()
+
+	keyA := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0xE1}, 32))
+	a := signIn(t, r.TcpAddr, w.srvPub, keyA, "KASUMI", nil)
+
+	queryPromos := func(c *tcli) wire.Promos {
+		t.Helper()
+		c.send(wire.TypePromoList, wire.PromoList{}.Marshal())
+		f := c.next()
+		if f.Type != wire.TypePromos {
+			t.Fatalf("got frame type %d, want PROMOS (%d)", f.Type, wire.TypePromos)
+		}
+		p, err := wire.UnmarshalPromos(f.Body)
+		if err != nil {
+			t.Fatalf("UnmarshalPromos: %v", err)
+		}
+		return p
+	}
+
+	// 1. Initial PROMO_LIST sees 150% and holiday-2026 with both stages pending.
+	p1 := queryPromos(a)
+	wantBoth := uint8(wire.PromoFlagPopupPending | wire.PromoFlagLobbyPending | wire.PromoFlagLobbyFallbackPick)
+	if p1.ZackCashPct != 150 || len(p1.Items) != 1 || p1.Items[0].Id != "holiday-2026" ||
+		p1.Items[0].Flags != wantBoth || p1.Items[0].ZackCash != 10000 || p1.Items[0].LobbyId != 1 {
+		t.Fatalf("initial PROMOS = %+v, want pct=150 holiday-2026 flags=%#02x", p1, wantBoth)
+	}
+
+	// 2. Claim stage 1 (popup).
+	seq := a.send(wire.TypePromoClaim, wire.PromoClaim{Id: "holiday-2026", Stage: wire.PromoStagePopup}.Marshal())
+	if st := ackStatus(t, a.next(), seq); st != 0 {
+		t.Fatalf("PROMO_CLAIM(1) status = %d, want 0", st)
+	}
+
+	// 3. Disconnect and reconnect as the same player.
+	a.conn.Close()
+	a2 := signIn(t, r.TcpAddr, w.srvPub, keyA, "KASUMI", nil)
+
+	// 4. PROMO_LIST after reconnect sees only lobby_pending (popup_pending cleared).
+	p2 := queryPromos(a2)
+	wantLobbyOnly := uint8(wire.PromoFlagLobbyPending | wire.PromoFlagLobbyFallbackPick)
+	if p2.ZackCashPct != 150 || len(p2.Items) != 1 || p2.Items[0].Id != "holiday-2026" || p2.Items[0].Flags != wantLobbyOnly {
+		t.Fatalf("reconnected PROMOS = %+v, want pct=150 holiday-2026 flags=%#02x", p2, wantLobbyOnly)
+	}
+
+	// 5. Claim stage 2 (lobby).
+	seq = a2.send(wire.TypePromoClaim, wire.PromoClaim{Id: "holiday-2026", Stage: wire.PromoStageLobby}.Marshal())
+	if st := ackStatus(t, a2.next(), seq); st != 0 {
+		t.Fatalf("PROMO_CLAIM(2) status = %d, want 0", st)
+	}
+
+	// 6. Final PROMO_LIST sees 0 promos and zack_cash_pct == 150.
+	p3 := queryPromos(a2)
+	if p3.ZackCashPct != 150 || len(p3.Items) != 0 {
+		t.Fatalf("final PROMOS = %+v, want pct=150 and 0 items", p3)
+	}
+}

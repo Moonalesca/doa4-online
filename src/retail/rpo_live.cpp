@@ -83,6 +83,9 @@ struct Process {
   std::mutex catalog_mu;
   std::shared_ptr<const catalog::LocalIndex> local_catalog_index;
   std::vector<uint8_t> local_catalog_bytes;
+  // Server promos: active cash multiplier and one-time promos from PROMOS replies (leaf mutex).
+  std::mutex promos_mu;
+  promos::PromoState promos;
 };
 
 // Fix round 1 (R158, F1), fix round 2 (R163, N1/N2): the unsent file as the client's outbox, keeping Boards' pending
@@ -369,6 +372,10 @@ bool CutLog(const std::filesystem::path& file, uintmax_t keep, std::string* why)
 
 StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_data, Log log) {
   Process& p = P();
+  {
+    std::lock_guard<std::mutex> l(p.promos_mu);
+    p.promos.Reset();
+  }
   p.log = log;  // Task 14: the rooms' lines (read only after `start` is stored below)
   const auto say = [&log](const std::string& line) {
     if (log) log(line);
@@ -415,6 +422,11 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
     std::lock_guard<std::mutex> l(p.catalog_mu);
     config.initial_catalog = p.local_catalog_bytes;
   }
+  config.on_promos = [](const wire::Promos& msg) {
+    Process& proc = P();
+    std::lock_guard<std::mutex> l(proc.promos_mu);
+    proc.promos.ApplyServerPromos(msg);
+  };
   // Task 16a (R126): the unsent stats writes, loaded BEFORE the client's thread exists; the client sends them first
   if (!p.unsent) p.unsent = new Unsent(UnsentFile(user_data), log);
   const size_t kept = p.unsent->Load();
@@ -641,6 +653,10 @@ void ResetForTest() {
     std::lock_guard<std::mutex> l(p.catalog_mu);
     p.local_catalog_index.reset();
     p.local_catalog_bytes.clear();
+  }
+  {
+    std::lock_guard<std::mutex> l(p.promos_mu);
+    p.promos.Reset();
   }
   p.log = nullptr;
   p.notices_asked.store(0);
@@ -2251,5 +2267,44 @@ BoardCounters BoardCount() {
 stats::BoardsCounters BoardsCacheCount() { return P().boards.counters(); }
 
 uint32_t BoardsPendingWrites(uint32_t view) { return P().boards.PendingWrites(view); }
+
+uint16_t ZackCashPct() {
+  if (!Online()) return wire::kMinZackCashPct;
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.promos_mu);
+  return p.promos.zack_cash_pct();
+}
+
+std::optional<wire::PromoItem> NextPendingPromoPopup() {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.promos_mu);
+  return p.promos.NextPendingPopup();
+}
+
+void CompletePromoPopup(const std::string& id) {
+  Process& p = P();
+  {
+    std::lock_guard<std::mutex> l(p.promos_mu);
+    p.promos.MarkPopupClaimed(id);
+  }
+  Client* c = Started() ? p.client : nullptr;
+  if (c) c->ClaimPromo(id, wire::kPromoStagePopup);
+}
+
+promos::ShopDecision DecideShopPromo(uint32_t owned_lobby_mask) {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.promos_mu);
+  return p.promos.DecideShopAction(owned_lobby_mask);
+}
+
+void CompletePromoLobby(const std::string& id) {
+  Process& p = P();
+  {
+    std::lock_guard<std::mutex> l(p.promos_mu);
+    p.promos.MarkLobbyClaimed(id);
+  }
+  Client* c = Started() ? p.client : nullptr;
+  if (c) c->ClaimPromo(id, wire::kPromoStageLobby);
+}
 
 }  // namespace doa4::rpo::live

@@ -38,14 +38,19 @@ import (
 	"time"
 
 	"d4ro/internal/limits"
+	"d4ro/internal/promos"
 	"d4ro/internal/rooms"
 	"d4ro/internal/store"
 	"d4ro/internal/udpside"
 	"d4ro/internal/wire"
 )
 
-// StatusRate is the ACK status of a request over the connection's rate (WIRE.md W1, W4).
-const StatusRate uint8 = 7
+// ACK status codes (WIRE.md W1, W4).
+const (
+	StatusOk      uint8 = rooms.StatusDone
+	StatusInvalid uint8 = rooms.StatusRefused
+	StatusRate    uint8 = 7
+)
 
 // Defaults: WIRE.md W4, and the rulings named.
 const (
@@ -160,6 +165,7 @@ type ServeConfig struct {
 	Handshake Config
 	Store     *store.Store
 	Rooms     rooms.Config // Notify must be nil: the server sets it
+	Promos    *promos.Engine
 	Tcp       TcpLimits
 	// Signups is the new-player throttle; a zero field takes its default
 	// (5 per address, 6 an hour; 1000 server-wide, 1000 an hour).
@@ -203,6 +209,7 @@ type Server struct {
 	log     Logger
 	st      *store.Store
 	rooms   *rooms.Table
+	promos  *promos.Engine
 	signups *limits.Signups     // the new-player throttle (in memory: a restart refills it)
 	sl      limits.SignupLimits // the throttle's limits, defaults applied (set once in NewServer)
 	ep      atomic.Pointer[func(uint32) (netip.AddrPort, bool)]
@@ -288,6 +295,7 @@ func NewServer(cfg ServeConfig) (*Server, error) {
 		after:   cfg.Handshake.AfterFunc,
 		log:     cfg.Log,
 		st:      cfg.Store,
+		promos:  cfg.Promos,
 		sl:      sl,
 		tickets: map[uint32][16]byte{},
 		perAddr: map[string]int{},
@@ -409,6 +417,9 @@ func (s *Server) Signups() limits.SignupLimits { return s.sl }
 
 // Rooms returns the room table (the UDP side's SameRoom).
 func (s *Server) Rooms() *rooms.Table { return s.rooms }
+
+// Promos returns the promo engine in use, or nil if none was configured.
+func (s *Server) Promos() *promos.Engine { return s.promos }
 
 // Limits returns the TCP limits in use, defaults applied.
 func (s *Server) Limits() TcpLimits { return s.lim }
@@ -1022,6 +1033,10 @@ func parseRequest(f wire.Frame) error {
 		_, err = wire.UnmarshalPing(f.Body)
 	case wire.TypePong:
 		_, err = wire.UnmarshalPong(f.Body)
+	case wire.TypePromoList:
+		_, err = wire.UnmarshalPromoList(f.Body)
+	case wire.TypePromoClaim:
+		_, err = wire.UnmarshalPromoClaim(f.Body)
 	default:
 		err = errNotRequest
 	}
@@ -1222,6 +1237,43 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 			return false
 		}
 		return s.reply(c, wire.TypePong, wire.Pong{Req: f.Seq})
+
+	case wire.TypePromoList:
+		if s.promos == nil {
+			return s.reply(c, wire.TypePromos, wire.Promos{ZackCashPct: wire.MinZackCashPct})
+		}
+		claimed, err := s.st.ClaimedPromos(n)
+		if err != nil {
+			s.log.Count("promo_read_errors", 1)
+			s.log.Error("promo list", err)
+			return false
+		}
+		return s.reply(c, wire.TypePromos, s.promos.ActiveForPlayer(s.now(), claimed))
+
+	case wire.TypePromoClaim:
+		m, err := wire.UnmarshalPromoClaim(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		if s.promos == nil {
+			return s.ack(c, f.Seq, StatusInvalid)
+		}
+		claimed, err := s.st.ClaimedPromos(n)
+		if err != nil {
+			s.log.Count("promo_read_errors", 1)
+			s.log.Error("promo claim read", err)
+			return false
+		}
+		key, ok := s.promos.ValidateClaim(s.now(), m.Id, m.Stage, claimed)
+		if !ok {
+			return s.ack(c, f.Seq, StatusInvalid)
+		}
+		if err := s.st.ClaimPromo(n, key); err != nil {
+			s.log.Count("promo_write_errors", 1)
+			s.log.Error("promo claim write", err)
+			return false
+		}
+		return s.ack(c, f.Seq, StatusOk)
 	}
 	s.log.Count("tcp_bad_frames", 1) // a type a client never sends
 	return false

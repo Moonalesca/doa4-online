@@ -27,6 +27,7 @@ import (
 
 	"d4ro/internal/limits"
 	"d4ro/internal/logx"
+	"d4ro/internal/promos"
 	"d4ro/internal/reqside"
 	"d4ro/internal/rooms"
 	"d4ro/internal/store"
@@ -86,8 +87,11 @@ type Settings struct {
 	NewPlayersPerAddrPerH  float64 `json:"new_players_per_addr_per_h"`
 	NewPlayersBurst        float64 `json:"new_players_burst"`
 	NewPlayersPerH         float64 `json:"new_players_per_h"`
-	HeartbeatS             int     `json:"heartbeat_s"`
-	DebugDelayMs           int     `json:"debug_delay_ms"`
+	HeartbeatS             int                `json:"heartbeat_s"`
+	DebugDelayMs           int                `json:"debug_delay_ms"`
+	ZackCashBasePct        int                `json:"zack_cash_base_pct"`
+	CashEvents             []promos.CashEvent `json:"cash_events"`
+	Promos                 []promos.Promo     `json:"promos"`
 }
 
 // Defaults returns the settings every absent key takes (WIRE.md W2, W4).
@@ -127,6 +131,9 @@ func Defaults() Settings {
 		NewPlayersPerH:         1000,
 		HeartbeatS:             5,
 		DebugDelayMs:           0,
+		ZackCashBasePct:        100,
+		CashEvents:             nil,
+		Promos:                 nil,
 	}
 }
 
@@ -251,7 +258,13 @@ func (st Settings) Check() error {
 	if st.DebugDelayMs < 0 {
 		return fmt.Errorf("debug_delay_ms is %d, must be 0 or more", st.DebugDelayMs)
 	}
-	return reqside.CheckDebugDelay(time.Duration(st.DebugDelayMs)*time.Millisecond, st.DataDir)
+	if err := reqside.CheckDebugDelay(time.Duration(st.DebugDelayMs)*time.Millisecond, st.DataDir); err != nil {
+		return err
+	}
+	if _, err := promos.New(st.ZackCashBasePct, st.CashEvents, st.Promos); err != nil {
+		return err
+	}
+	return nil
 }
 
 // ReadKey reads the server's private key: a file of exactly the 32-byte seed.
@@ -332,6 +345,10 @@ func Start(st Settings, logw io.Writer) (*Running, error) {
 	if err := st.Check(); err != nil {
 		return nil, err
 	}
+	promoEng, err := promos.New(st.ZackCashBasePct, st.CashEvents, st.Promos)
+	if err != nil {
+		return nil, err
+	}
 	key, err := ReadKey(st.KeyFile)
 	if err != nil {
 		return nil, err
@@ -381,6 +398,7 @@ func Start(st Settings, logw io.Writer) (*Running, error) {
 		},
 		Store: sto,
 		Rooms: rooms.Config{Cap: st.RoomCap, MaxRooms: st.MaxRooms, MaxPerAddr: st.MaxRoomsPerAddr, Expiry: sec(st.RoomExpiryS)},
+		Promos: promoEng,
 		Tcp: reqside.TcpLimits{ConnsPerAddr: st.TcpConnsPerAddr, Conns: st.TcpConns, ReqRate: st.TcpReqRate,
 			ReqBurst: st.TcpReqBurst, Idle: sec(st.TcpIdleS), PingAfter: sec(st.TcpPingS),
 			HandshakesPerAddr: st.HandshakesPerAddr, Handshakes: st.Handshakes, RefuseSlots: st.RefuseSlots},

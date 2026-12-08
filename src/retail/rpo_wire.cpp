@@ -143,6 +143,115 @@ bool AllZero(const std::array<uint8_t, N>& a) {
   return acc == 0;
 }
 
+constexpr uint8_t kPromoFlagsMask =
+    kPromoFlagPopupPending | kPromoFlagLobbyPending | kPromoFlagLobbyFallbackPick;
+
+bool IsPromoIdByte(uint8_t c) {
+  return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+}
+
+bool ValidUtf8(std::span<const uint8_t> s) {
+  size_t i = 0;
+  const size_t n = s.size();
+  while (i < n) {
+    const uint8_t c = s[i];
+    if (c < 0x80) {
+      ++i;
+    } else if (c >= 0xC2 && c <= 0xDF) {
+      if (i + 1 >= n || (s[i + 1] & 0xC0) != 0x80) return false;
+      i += 2;
+    } else if (c == 0xE0) {
+      if (i + 2 >= n || s[i + 1] < 0xA0 || s[i + 1] > 0xBF || (s[i + 2] & 0xC0) != 0x80) return false;
+      i += 3;
+    } else if ((c >= 0xE1 && c <= 0xEC) || c == 0xEE || c == 0xEF) {
+      if (i + 2 >= n || (s[i + 1] & 0xC0) != 0x80 || (s[i + 2] & 0xC0) != 0x80) return false;
+      i += 3;
+    } else if (c == 0xED) {
+      if (i + 2 >= n || s[i + 1] < 0x80 || s[i + 1] > 0x9F || (s[i + 2] & 0xC0) != 0x80) return false;
+      i += 3;
+    } else if (c == 0xF0) {
+      if (i + 3 >= n || s[i + 1] < 0x90 || s[i + 1] > 0xBF || (s[i + 2] & 0xC0) != 0x80 ||
+          (s[i + 3] & 0xC0) != 0x80)
+        return false;
+      i += 4;
+    } else if (c >= 0xF1 && c <= 0xF3) {
+      if (i + 3 >= n || (s[i + 1] & 0xC0) != 0x80 || (s[i + 2] & 0xC0) != 0x80 || (s[i + 3] & 0xC0) != 0x80)
+        return false;
+      i += 4;
+    } else if (c == 0xF4) {
+      if (i + 3 >= n || s[i + 1] < 0x80 || s[i + 1] > 0x8F || (s[i + 2] & 0xC0) != 0x80 ||
+          (s[i + 3] & 0xC0) != 0x80)
+        return false;
+      i += 4;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+void WritePromoId(Writer& w, const std::string& s) {
+  if (s.empty() || s.size() > kMaxPromoIdLen) {
+    w.ok = false;
+    return;
+  }
+  for (char ch : s) {
+    if (!IsPromoIdByte(static_cast<uint8_t>(ch))) {
+      w.ok = false;
+      return;
+    }
+  }
+  w.u8(static_cast<uint8_t>(s.size()));
+  w.b.insert(w.b.end(), s.begin(), s.end());
+}
+
+std::string ReadPromoId(Reader& r) {
+  const size_t n = r.u8();
+  if (!r.ok) return {};
+  if (n < 1 || n > kMaxPromoIdLen) {
+    r.fail();
+    return {};
+  }
+  const uint8_t* p = r.take(n);
+  if (!p) return {};
+  for (size_t i = 0; i < n; ++i) {
+    if (!IsPromoIdByte(p[i])) {
+      r.fail();
+      return {};
+    }
+  }
+  return std::string(reinterpret_cast<const char*>(p), n);
+}
+
+void WritePromoText(Writer& w, const std::string& s) {
+  if (s.size() > kMaxPromoTextLen) {
+    w.ok = false;
+    return;
+  }
+  if (!ValidUtf8(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(s.data()), s.size()))) {
+    w.ok = false;
+    return;
+  }
+  w.u16(static_cast<uint16_t>(s.size()));
+  w.b.insert(w.b.end(), s.begin(), s.end());
+}
+
+std::string ReadPromoText(Reader& r) {
+  const size_t n = r.u16();
+  if (!r.ok) return {};
+  if (n > kMaxPromoTextLen) {
+    r.fail();
+    return {};
+  }
+  const uint8_t* p = r.take(n);
+  if (!p) return {};
+  if (!ValidUtf8(std::span<const uint8_t>(p, n))) {
+    r.fail();
+    return {};
+  }
+  return std::string(reinterpret_cast<const char*>(p), n);
+}
+
 // ---- shared pieces ----
 void WriteProps(Writer& w, const std::vector<Prop>& ps) {
   w.count(ps.size(), 0, kMaxProps);
@@ -701,6 +810,65 @@ std::optional<MemberCatalog> DecodeMemberCatalog(std::span<const uint8_t> b) {
     r.fixed(&m.sid);
     m.number = r.u32();
     m.catalog = r.blob16(kMaxCatalog);
+  });
+}
+
+Bytes Encode(const PromoList&) { return {}; }
+std::optional<PromoList> DecodePromoList(std::span<const uint8_t> b) {
+  return DecodeWith<PromoList>(b, [](Reader&, PromoList&) {});
+}
+
+Bytes Encode(const Promos& m) {
+  if (m.zack_cash_pct < kMinZackCashPct || m.zack_cash_pct > kMaxZackCashPct) return {};
+  Writer w;
+  w.u16(m.zack_cash_pct);
+  w.count(m.items.size(), 0, kMaxPromos);
+  for (const PromoItem& it : m.items) {
+    WritePromoId(w, it.id);
+    if ((it.flags & ~kPromoFlagsMask) != 0) return {};
+    w.u8(it.flags);
+    w.u32(it.zack_cash);
+    if (it.lobby_id > kMaxLobbyId) return {};
+    w.u8(it.lobby_id);
+    WritePromoText(w, it.popup_text);
+    WritePromoText(w, it.nikki_grant_text);
+    WritePromoText(w, it.nikki_pick_text);
+  }
+  return w.done();
+}
+std::optional<Promos> DecodePromos(std::span<const uint8_t> b) {
+  return DecodeWith<Promos>(b, [](Reader& r, Promos& m) {
+    m.zack_cash_pct = r.u16();
+    if (r.ok && (m.zack_cash_pct < kMinZackCashPct || m.zack_cash_pct > kMaxZackCashPct)) r.fail();
+    const size_t n = r.count(0, kMaxPromos);
+    for (size_t i = 0; i < n && r.ok; ++i) {
+      PromoItem it;
+      it.id = ReadPromoId(r);
+      it.flags = r.u8();
+      if (r.ok && (it.flags & ~kPromoFlagsMask) != 0) r.fail();
+      it.zack_cash = r.u32();
+      it.lobby_id = r.u8();
+      if (r.ok && it.lobby_id > kMaxLobbyId) r.fail();
+      it.popup_text = ReadPromoText(r);
+      it.nikki_grant_text = ReadPromoText(r);
+      it.nikki_pick_text = ReadPromoText(r);
+      m.items.push_back(std::move(it));
+    }
+  });
+}
+
+Bytes Encode(const PromoClaim& m) {
+  if (m.stage != kPromoStagePopup && m.stage != kPromoStageLobby) return {};
+  Writer w;
+  WritePromoId(w, m.id);
+  w.u8(m.stage);
+  return w.done();
+}
+std::optional<PromoClaim> DecodePromoClaim(std::span<const uint8_t> b) {
+  return DecodeWith<PromoClaim>(b, [](Reader& r, PromoClaim& m) {
+    m.id = ReadPromoId(r);
+    m.stage = r.u8();
+    if (r.ok && m.stage != kPromoStagePopup && m.stage != kPromoStageLobby) r.fail();
   });
 }
 

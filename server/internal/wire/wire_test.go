@@ -124,6 +124,19 @@ func samples() []sample {
 		{name: "room_gone", side: "tcp", typ: 51, msg: RoomGone{Sid: a8(0xA1), Reason: 2}, decode: dec(UnmarshalRoomGone)},
 		{name: "replaced", side: "tcp", typ: 52, msg: Replaced{}, decode: dec(UnmarshalReplaced)},
 		{name: "member_catalog", side: "tcp", typ: 53, msg: MemberCatalog{Sid: a8(0xB1), Number: 0x000102AA, Catalog: seqBytes(14, 0xC1)}, decode: dec(UnmarshalMemberCatalog)},
+		{name: "promo_list", side: "tcp", typ: 60, msg: PromoList{}, decode: dec(UnmarshalPromoList)},
+		{name: "promos", side: "tcp", typ: 61, msg: Promos{ZackCashPct: 150, Items: []PromoItem{
+			{
+				Id:             "holiday-2026",
+				Flags:          PromoFlagPopupPending | PromoFlagLobbyPending | PromoFlagLobbyFallbackPick,
+				ZackCash:       10000,
+				LobbyId:        7,
+				PopupText:      "Happy Holidays! +10,000 Zack Cash — enjoy!",
+				NikkiGrantText: "Welcome to the Holiday Lobby!",
+				NikkiPickText:  "Holiday Lobby selected.",
+			},
+		}}, decode: dec(UnmarshalPromos)},
+		{name: "promo_claim", side: "tcp", typ: 62, msg: PromoClaim{Id: "holiday-2026", Stage: PromoStagePopup}, decode: dec(UnmarshalPromoClaim)},
 		// W2 room side
 		{name: "udp_hello0", side: "udp", typ: 1, msg: Hello0{Number: 0x00123456}, decode: dec(UnmarshalHello0)},
 		{name: "udp_cookie", side: "udp", typ: 2, msg: Cookie{Cookie: a16(0x13)}, decode: dec(UnmarshalCookie)},
@@ -183,6 +196,9 @@ func TestTypeNumbersFollowWire(t *testing.T) {
 		"board_read": {TypeBoardRead, 33}, "board": {TypeBoard, 34}, "rtt_report": {TypeRttReport, 40}, "ping": {TypePing, 41},
 		"pong": {TypePong, 42}, "members": {TypeMembers, 50}, "room_gone": {TypeRoomGone, 51}, "replaced": {TypeReplaced, 52},
 		"member_catalog": {TypeMemberCatalog, 53},
+		"promo_list":     {TypePromoList, 60},
+		"promos":         {TypePromos, 61},
+		"promo_claim":    {TypePromoClaim, 62},
 		"udp_hello0":     {KindHello0, 1}, "udp_cookie": {KindCookie, 2}, "udp_hello1": {KindHello1, 3}, "udp_hello_ok": {KindHelloOk, 4},
 		"udp_ping": {KindPing, 5}, "udp_pong": {KindPong, 6}, "udp_relay": {KindRelay, 7}, "udp_direct": {KindDirect, 8},
 	}
@@ -202,7 +218,7 @@ func TestTypeNumbersFollowWire(t *testing.T) {
 	for _, s := range samples() {
 		have[fmt.Sprintf("%s/%d", s.side, s.typ)] = true
 	}
-	for _, n := range []int{1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 30, 31, 32, 33, 34, 40, 41, 42, 50, 51, 52, 53} {
+	for _, n := range []int{1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 30, 31, 32, 33, 34, 40, 41, 42, 50, 51, 52, 53, 60, 61, 62} {
 		if !have[fmt.Sprintf("tcp/%d", n)] {
 			t.Errorf("no sample for tcp type %d", n)
 		}
@@ -461,6 +477,15 @@ func boundCases() []boundCase {
 	stats := func(n int) Stats { return Stats{Req: 1, Views: []View{{ViewId: 1, Props: propsN(n)}}} }
 	relay := func(n int) Relay { return Relay{Token: a16(1), From: 1, To: 2, Chan: 0, Payload: make([]byte, n)} }
 	direct := func(n int) Direct { return Direct{Token: a16(1), From: 1, To: 2, Chan: 0, Payload: make([]byte, n)} }
+	promoItemsN := func(n int) []PromoItem {
+		items := make([]PromoItem, n)
+		for i := range items {
+			items[i] = PromoItem{Id: fmt.Sprintf("promo-%d", i), Flags: PromoFlagPopupPending, ZackCash: 100, LobbyId: 1}
+		}
+		return items
+	}
+	promoWith := func(it PromoItem) Promos { return Promos{ZackCashPct: 100, Items: []PromoItem{it}} }
+	validItem := PromoItem{Id: "ok-1", Flags: 0x07, ZackCash: 500, LobbyId: 10}
 	return []boundCase{
 		{"hello build_id 32/33", "build_id", ErrBound, Hello{Proto: Proto, BuildId: name(32)}, Hello{Proto: Proto, BuildId: name(33)}, dec(UnmarshalHello)},
 		{"refuse text 120/121", "text", ErrBound, Refuse{Code: 1, Text: name(120)}, Refuse{Code: 1, Text: name(121)}, dec(UnmarshalRefuse)},
@@ -488,6 +513,25 @@ func boundCases() []boundCase {
 		{"member name 15/16", "name", ErrBound, Members{Members: []Member{{Name: name(15)}}}, Members{Members: []Member{{Name: name(16)}}}, dec(UnmarshalMembers)},
 		{"relay payload 1210/1211", "payload", ErrBound, relay(1210), relay(1211), dec(UnmarshalRelay)},
 		{"direct payload 1210/1211", "payload", ErrBound, direct(1210), direct(1211), dec(UnmarshalDirect)},
+		{"promos zack_cash_pct 100/99", "zack_cash_pct", ErrValue, Promos{ZackCashPct: 100}, Promos{ZackCashPct: 99}, dec(UnmarshalPromos)},
+		{"promos zack_cash_pct 1000/1001", "zack_cash_pct", ErrValue, Promos{ZackCashPct: 1000}, Promos{ZackCashPct: 1001}, dec(UnmarshalPromos)},
+		{"promos count 8/9", "count", ErrBound, Promos{ZackCashPct: 100, Items: promoItemsN(8)}, Promos{ZackCashPct: 100, Items: promoItemsN(9)}, dec(UnmarshalPromos)},
+		{"promos lobby_id 10/11", "lobby_id", ErrValue, promoWith(validItem), promoWith(PromoItem{Id: "ok-1", LobbyId: 11}), dec(UnmarshalPromos)},
+		{"promos id len 1/0", "id", ErrBound, promoWith(PromoItem{Id: "a"}), promoWith(PromoItem{Id: ""}), dec(UnmarshalPromos)},
+		{"promos id len 32/33", "id", ErrBound, promoWith(PromoItem{Id: strings.Repeat("a", 32)}), promoWith(PromoItem{Id: strings.Repeat("a", 33)}), dec(UnmarshalPromos)},
+		{"promos id invalid char", "id", ErrValue, promoWith(PromoItem{Id: "a_b-0"}), promoWith(PromoItem{Id: "Bad Id"}), dec(UnmarshalPromos)},
+		{"promos flags 0x07/0x08", "flags", ErrValue, promoWith(PromoItem{Id: "ok-1", Flags: 0x07}), promoWith(PromoItem{Id: "ok-1", Flags: 0x08}), dec(UnmarshalPromos)},
+		{"promos popup_text 512/513", "popup_text", ErrBound, promoWith(PromoItem{Id: "ok-1", PopupText: strings.Repeat("x", 512)}), promoWith(PromoItem{Id: "ok-1", PopupText: strings.Repeat("x", 513)}), dec(UnmarshalPromos)},
+		{"promos nikki_grant_text 512/513", "nikki_grant_text", ErrBound, promoWith(PromoItem{Id: "ok-1", NikkiGrantText: strings.Repeat("x", 512)}), promoWith(PromoItem{Id: "ok-1", NikkiGrantText: strings.Repeat("x", 513)}), dec(UnmarshalPromos)},
+		{"promos nikki_pick_text 512/513", "nikki_pick_text", ErrBound, promoWith(PromoItem{Id: "ok-1", NikkiPickText: strings.Repeat("x", 512)}), promoWith(PromoItem{Id: "ok-1", NikkiPickText: strings.Repeat("x", 513)}), dec(UnmarshalPromos)},
+		{"promos popup_text invalid utf8", "popup_text", ErrValue, promoWith(PromoItem{Id: "ok-1", PopupText: "ok"}), promoWith(PromoItem{Id: "ok-1", PopupText: string([]byte{0xff, 0xfe})}), dec(UnmarshalPromos)},
+		{"promos nikki_grant_text invalid utf8", "nikki_grant_text", ErrValue, promoWith(PromoItem{Id: "ok-1", NikkiGrantText: "ok"}), promoWith(PromoItem{Id: "ok-1", NikkiGrantText: string([]byte{0xc0, 0xaf})}), dec(UnmarshalPromos)},
+		{"promos nikki_pick_text invalid utf8", "nikki_pick_text", ErrValue, promoWith(PromoItem{Id: "ok-1", NikkiPickText: "ok"}), promoWith(PromoItem{Id: "ok-1", NikkiPickText: string([]byte{0x80})}), dec(UnmarshalPromos)},
+		{"promo_claim stage 1/0", "stage", ErrValue, PromoClaim{Id: "ok-1", Stage: 1}, PromoClaim{Id: "ok-1", Stage: 0}, dec(UnmarshalPromoClaim)},
+		{"promo_claim stage 2/3", "stage", ErrValue, PromoClaim{Id: "ok-1", Stage: 2}, PromoClaim{Id: "ok-1", Stage: 3}, dec(UnmarshalPromoClaim)},
+		{"promo_claim id len 1/0", "id", ErrBound, PromoClaim{Id: "a", Stage: 1}, PromoClaim{Id: "", Stage: 1}, dec(UnmarshalPromoClaim)},
+		{"promo_claim id len 32/33", "id", ErrBound, PromoClaim{Id: strings.Repeat("a", 32), Stage: 1}, PromoClaim{Id: strings.Repeat("a", 33), Stage: 1}, dec(UnmarshalPromoClaim)},
+		{"promo_claim id invalid char", "id", ErrValue, PromoClaim{Id: "a_b-0", Stage: 2}, PromoClaim{Id: "Bad Id", Stage: 2}, dec(UnmarshalPromoClaim)},
 	}
 }
 
@@ -961,5 +1005,64 @@ func TestMac16MatchesStdlibHmac(t *testing.T) {
 		_ = frameMac(k32, DirServer, f64)
 	}); allocs != 0 {
 		t.Errorf("frameMac allocs = %v, want 0", allocs)
+	}
+}
+
+func TestPromoCodecs(t *testing.T) {
+	// promo_list: empty body round-trip; trailing byte rejected.
+	plBytes := (PromoList{}).Marshal()
+	if len(plBytes) != 0 {
+		t.Fatalf("PromoList layout: got %x, want empty", plBytes)
+	}
+	if _, err := UnmarshalPromoList(plBytes); err != nil {
+		t.Fatalf("UnmarshalPromoList(empty): %v", err)
+	}
+	if _, err := UnmarshalPromoList([]byte{0x00}); !errors.Is(err, ErrTrailing) {
+		t.Fatalf("UnmarshalPromoList(trailing): got %v, want ErrTrailing", err)
+	}
+
+	// promos: 0 items round-trip (ZackCashPct: 200).
+	pEmpty := Promos{ZackCashPct: 200}
+	pEmptyBytes := pEmpty.Marshal()
+	wantEmpty := []byte{0xc8, 0x00, 0x00} // u16(200) LE | u8(0)
+	if !bytes.Equal(pEmptyBytes, wantEmpty) {
+		t.Fatalf("empty Promos layout: got %x, want %x", pEmptyBytes, wantEmpty)
+	}
+	if got, err := UnmarshalPromos(pEmptyBytes); err != nil || !reflect.DeepEqual(got, pEmpty) {
+		t.Fatalf("empty Promos round-trip: got %#v (%v), want %#v", got, err, pEmpty)
+	}
+	if _, err := UnmarshalPromos(append(pEmptyBytes, 0x01)); !errors.Is(err, ErrTrailing) {
+		t.Fatalf("Promos trailing byte: got %v, want ErrTrailing", err)
+	}
+
+	// promos: 1 item round-trip with UTF-8 texts.
+	pOne := Promos{
+		ZackCashPct: 150,
+		Items: []PromoItem{{
+			Id:             "holiday-2026",
+			Flags:          0x07,
+			ZackCash:       10000,
+			LobbyId:        7,
+			PopupText:      "Happy Holidays! +10,000 Zack Cash — enjoy!",
+			NikkiGrantText: "Welcome to the Holiday Lobby! ❄",
+			NikkiPickText:  "Holiday Lobby selected.",
+		}},
+	}
+	pOneBytes := pOne.Marshal()
+	if got, err := UnmarshalPromos(pOneBytes); err != nil || !reflect.DeepEqual(got, pOne) {
+		t.Fatalf("1-item Promos round-trip: got %#v (%v), want %#v", got, err, pOne)
+	}
+
+	// promo_claim: stage 1 and stage 2 round-trip + trailing byte rejection.
+	for _, stage := range []uint8{PromoStagePopup, PromoStageLobby} {
+		pc := PromoClaim{Id: "holiday-2026", Stage: stage}
+		b := pc.Marshal()
+		got, err := UnmarshalPromoClaim(b)
+		if err != nil || !reflect.DeepEqual(got, pc) {
+			t.Fatalf("PromoClaim stage %d round-trip: got %#v (%v), want %#v", stage, got, err, pc)
+		}
+		if _, err := UnmarshalPromoClaim(append(b, 0x00)); !errors.Is(err, ErrTrailing) {
+			t.Fatalf("PromoClaim stage %d trailing byte: got %v, want ErrTrailing", stage, err)
+		}
 	}
 }
