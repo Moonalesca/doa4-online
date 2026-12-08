@@ -1840,7 +1840,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     in.retail_room = doa4::rpo::live::CurrentSid() != 0;
     if (tab_shown && in.retail_room) {
       for (doa4::rpo::live::RoomPing& p : doa4::rpo::live::RoomPings()) {
-        in.room_pings.push_back({std::move(p.name), p.ms});
+        in.room_pings.push_back({std::move(p.name), p.ms, p.delay_ms});
       }
     }
     return in;

@@ -1454,9 +1454,10 @@ static void TestRoomPingLines() {
   CHECK(doa4::np::rules::RoomAutoDelay(92) == 3 && doa4::np::rules::RoomAutoDelay(33) == 2 &&
         doa4::np::rules::RoomAutoDelay(25) == 1);
   const std::vector<std::pair<uint32_t, int>> rows = {{0, 1},   {1, 1},   {25, 1},   {33, 2},   {116, 4},
-                                                      {233, 7}, {246, 8}, {1000, 8}, {65535, 8}};
+                                                      {233, 7}, {246, 8}, {280, 8},  {281, 9},  {315, 9},
+                                                      {316, 10}, {347, 10}, {1000, 10}, {65535, 10}};
   for (const auto& [ms, frames] : rows) {
-    CHECK(doa4::np::rules::DelayFromRtt(int(ms)) == frames);
+    CHECK(doa4::np::rules::DelayFromRtt(int(ms)) == std::min(8, frames));
     CHECK(doa4::np::rules::RoomAutoDelay(int(ms)) == frames);
     In one;
     one.retail_room = true;
@@ -1465,6 +1466,18 @@ static void TestRoomPingLines() {
     CHECK(got.size() == 1);
     CHECK_EQ(got.empty() ? std::string() : got[0],
              "NINA: ping " + std::to_string(ms) + " ms, auto input delay = " + std::to_string(frames) + " frames");  // (c)
+  }
+  // Jitter-aware preview: ping shows median ms, auto input delay uses delay_ms (falling back to ms when nullopt)
+  {
+    In jitter;
+    jitter.retail_room = true;
+    jitter.room_pings = {{"WIFI", 221u, 260u}, {"WIRED", 221u, 223u}, {"FALLBACK", 221u, std::nullopt}};
+    const std::vector<std::string> want_j = {
+        "WIFI: ping 221 ms, auto input delay = 8 frames",
+        "WIRED: ping 221 ms, auto input delay = 7 frames",
+        "FALLBACK: ping 221 ms, auto input delay = 7 frames",
+    };
+    CHECK(Describe(jitter).room_ping_lines == want_j);
   }
   // (b) no value: no number and no delay, beside a member with 0 ms, whose 0 is a value
   in.room_pings = {{"NINA", std::nullopt}, {"ZERO", 0u}};
