@@ -59,6 +59,7 @@
 
 #include "../doa4_intro_skip.h"
 #include "../doa4_sdk.h"
+#include "../doa4_ta_tag_all.h"
 
 // Mirrors sdk/src/xam/enumerator_object.h (not yet installed in include/rex/xam/; all symbols are
 // REX_XAM_API exported by rexxam).
@@ -787,6 +788,13 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
       } else {
         rep.views = stats::DecodeSpecs(
             std::span<const uint8_t>(Host(r.specs_ptr), r.specs_count * stats::kSpecSize), r.specs_count);
+        std::vector<uint32_t> guest_view_ids;
+        guest_view_ids.reserve(rep.views->size());
+        const bool remap_ta_tag_all = doa4::ta_tag_all::ShouldRemapStatsEnum();
+        for (stats::View& v : *rep.views) {
+          guest_view_ids.push_back(v.id);
+          v.id = doa4::ta_tag_all::MaybeRemapView(v.id, remap_ta_tag_all);
+        }
         const uint32_t size = stats_enum::BufferSize(r.rows, *rep.views);
         rep.size = size;
         block = space ? space->SystemHeapAlloc(size) : 0;
@@ -833,6 +841,10 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
                      : stats::DescribeStored(hits, none_why, misses);
             std::string cut_text = stats::DescribeCut(reply);
             std::vector<uint8_t> item_bytes = reply.bytes;
+            if (remap_ta_tag_all) {
+              doa4::ta_tag_all::RestoreGuestViewIds(item_bytes, guest_view_ids);
+            }
+            const std::vector<uint8_t> block_bytes = item_bytes;
             rex::kernel::X_HANDLE enum_handle = rex::kernel::kXInvalidHandleValue;
             const rex::kernel::X_STATUS init = rex::xam::CreateEnumerator(
                 &enum_handle,
@@ -875,6 +887,7 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
                 hold->own_row = row;
                 hold->request = r;
                 hold->views = *rep.views;
+                hold->guest_view_ids = guest_view_ids;
                 if (ask.key) hold->key = *ask.key;
                 hold->began_ms = rpo::live::BoardNow();  // ONE CLOCK (rpo_live.h BoardNow)
                 hold->ready = !(rpo::board_hold::InAllowList(r, *rep.views) && ask.key && !page);
@@ -883,7 +896,7 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
                 hold->no_world = rpo::board_hold::HasVoteTotalView(*rep.views);
                 hold_ref = std::move(e);
               }
-              std::memcpy(Host(block), reply.bytes.data(), reply.bytes.size());  // == size bytes
+              std::memcpy(Host(block), block_bytes.data(), block_bytes.size());  // == size bytes
               const uint32_t results = block;
               {  // R168: kept for this handle pointer; the create-before-last's block (m4) is freed below (an
                  // allocation that throws here keeps nothing: the catch frees this block, and nothing is freed)
@@ -1093,6 +1106,13 @@ uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
       ids = stats::DecodeIds(std::span<const uint8_t>(Host(r.xuids_ptr), r.xuids_count * 8), r.xuids_count);
       views = stats::DecodeSpecs(std::span<const uint8_t>(Host(r.specs_ptr), r.specs_count * stats::kSpecSize),
                                  r.specs_count);
+      std::vector<uint32_t> guest_view_ids;
+      guest_view_ids.reserve(views.size());
+      const bool remap_ta_tag_all = doa4::ta_tag_all::ShouldRemapStatsRead();
+      for (stats::View& v : views) {
+        guest_view_ids.push_back(v.id);
+        v.id = doa4::ta_tag_all::MaybeRemapView(v.id, remap_ta_tag_all);
+      }
       // The buffer is checked first: a size the guest has not mapped is never allocated here.
       if (!Mapped(r.results_ptr, r.results_size, rex::memory::PageAccess::kReadWrite)) {
         code = stats::kInvalidArg;
@@ -1109,7 +1129,7 @@ uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
           };
         }
         stats::StoreOutcome outcome = stats::StoreOutcome::kAnswer;
-        const stats::Reply reply =
+        stats::Reply reply =
             stats::BuildReply(r, ids, views, shape, stats::StoreRows(read, &hits, &misses, &outcome));
         code = reply.code;
         if (outcome == stats::StoreOutcome::kUnreadableRetry && t_may_retry) {
@@ -1129,6 +1149,9 @@ uint32_t StatsRead(uint32_t buffer, stats::Shape shape) {
           why = "the result does not fit";
           hits.clear();  // nothing was written: no row was given
         } else {
+          if (remap_ta_tag_all) {
+            doa4::ta_tag_all::RestoreGuestViewIds(reply.bytes, guest_view_ids);
+          }
           std::memcpy(Host(r.results_ptr), reply.bytes.data(), reply.bytes.size());  // == results_size bytes
           cut = stats::DescribeCut(reply);  // Task 11 cols round: rows or column arrays left out for want of room
         }
@@ -1200,7 +1223,9 @@ uint32_t StatsWrite(uint32_t buffer) {
         bool online = false;  // Task 16a: the result is the online write's, set after the loop
       };
       std::vector<ViewLine> view_lines;
-      for (const stats::WriteView& v : views) {
+      const bool remap_ta_tag_all = doa4::ta_tag_all::ShouldRemapStatsWrite();
+      for (stats::WriteView v : views) {
+        v.id = doa4::ta_tag_all::MaybeRemapView(v.id, remap_ta_tag_all);
         const uint32_t n = stats::TakenProperties(v.properties_count);
         std::vector<stats::Property> properties;
         stats::StoreResult result;
@@ -2604,6 +2629,7 @@ void BoardStep() {
       rpo::stats::BoardKey key;
       stats_enum::Request request;
       std::vector<stats::View> views;
+      std::vector<uint32_t> guest_view_ids;
       bh::BoardState state;
       std::optional<stats::Reply> built;
     };
@@ -2620,6 +2646,7 @@ void BoardStep() {
         v.key = h.key;
         v.request = h.request;
         v.views = h.views;
+        v.guest_view_ids = h.guest_view_ids;
         seen.push_back(std::move(v));
       }
     }
@@ -2631,6 +2658,9 @@ void BoardStep() {
         const rpo::stats::GuestPage guest = rpo::stats::GuestRows(*v.state.fresh, &skipped);
         v.built = stats_enum::BuildPageResults(v.request, v.views, v.results, v.size, guest.ids,
                                                v.state.fresh->total, guest.rows);
+        if (v.built->code == stats_enum::kSuccess && !v.guest_view_ids.empty()) {
+          doa4::ta_tag_all::RestoreGuestViewIds(v.built->bytes, v.guest_view_ids);
+        }
       }
     }
     released.reserve(bh::kMaxHolds);  // R332, Task 3b: per claimed hold (at most kMaxHolds) its lookup only

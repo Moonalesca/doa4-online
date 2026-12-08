@@ -62,6 +62,7 @@
 #include <rex/ppc/hook.h>
 
 #include "generated/default/dead_or_alive_4_funcs.h"
+#include "../doa4_ta_tag_all.h"
 #include "rpo_economy_hooks.h"
 #include "rpo_live.h"
 #include "rpo_promos.h"
@@ -184,6 +185,7 @@ REX_HOOK_RAW(sub_823EA018) {
 
 // 2. DOA Online entry pop-up (sub_824A6BC8).
 REX_HOOK_RAW(sub_824A6BC8) {
+  doa4::ta_tag_all::OnOnlineEntry();
   if (!doa4::rpo::live::Online()) {
     {
       std::lock_guard<std::mutex> lock(g_mu);
