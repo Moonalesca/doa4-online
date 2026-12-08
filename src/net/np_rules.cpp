@@ -648,8 +648,19 @@ int DelayFromRtt(int rtt_ms) {
 }
 
 int RoomAutoDelay(int rtt_ms, int offset) {
-  constexpr int kGekkoCap = 8;  // GekkoNet's highest input delay (DV4)
-  return std::min(kGekkoCap, DelayFromRtt(rtt_ms) + offset);
+  int base = 8;
+  if (rtt_ms < 0) {
+    base = 8;  // no measurement: keep 8 fallback
+  } else if (rtt_ms <= 245) {
+    base = DelayFromRtt(rtt_ms);
+  } else if (rtt_ms <= 280) {
+    base = 8;
+  } else if (rtt_ms <= 315) {
+    base = 9;
+  } else {
+    base = 10;
+  }
+  return std::clamp(base + offset, 1, kRoomAutoDelayMax);
 }
 
 int PacerExtraUs(float frames_ahead) {
