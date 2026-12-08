@@ -24,6 +24,7 @@ struct Writer {
   void u64(uint64_t v) {
     for (int i = 0; i < 8; ++i) b.push_back(static_cast<uint8_t>(v >> (8 * i)));
   }
+  void i64(int64_t v) { u64(static_cast<uint64_t>(v)); }
   void raw(std::span<const uint8_t> p) { b.insert(b.end(), p.begin(), p.end()); }
   // strN: one length byte then the bytes.
   void str(const std::string& s, size_t max) {
@@ -83,6 +84,7 @@ struct Reader {
   uint16_t u16() { return static_cast<uint16_t>(le(2)); }
   uint32_t u32() { return static_cast<uint32_t>(le(4)); }
   uint64_t u64() { return le(8); }
+  int64_t i64() { return static_cast<int64_t>(u64()); }
   template <size_t N>
   void fixed(std::array<uint8_t, N>* out) {
     const uint8_t* p = take(N);
@@ -318,6 +320,18 @@ BoardPage ReadBoardPage(Reader& r) {
     p.rows.push_back(std::move(row));
   }
   return p;
+}
+
+void WriteTeamXuids(Writer& w, const std::vector<uint64_t>& xs) {
+  w.count(xs.size(), 1, kMaxTeamPlayers);
+  for (uint64_t x : xs) w.u64(x);
+}
+std::vector<uint64_t> ReadTeamXuids(Reader& r) {
+  const size_t n = r.count(1, kMaxTeamPlayers);
+  std::vector<uint64_t> xs;
+  xs.reserve(n);
+  for (size_t i = 0; i < n && r.ok; ++i) xs.push_back(r.u64());
+  return xs;
 }
 
 // ---- W2 header, padding, relay body ----
@@ -858,10 +872,11 @@ std::optional<Promos> DecodePromos(std::span<const uint8_t> b) {
 }
 
 Bytes Encode(const PromoClaim& m) {
-  if (m.stage != kPromoStagePopup && m.stage != kPromoStageLobby) return {};
+  if ((m.stage != kPromoStagePopup && m.stage != kPromoStageLobby) || m.lobby_id > kMaxLobbyId) return {};
   Writer w;
   WritePromoId(w, m.id);
   w.u8(m.stage);
+  w.u8(m.lobby_id);
   return w.done();
 }
 std::optional<PromoClaim> DecodePromoClaim(std::span<const uint8_t> b) {
@@ -869,6 +884,179 @@ std::optional<PromoClaim> DecodePromoClaim(std::span<const uint8_t> b) {
     m.id = ReadPromoId(r);
     m.stage = r.u8();
     if (r.ok && m.stage != kPromoStagePopup && m.stage != kPromoStageLobby) r.fail();
+    m.lobby_id = r.u8();
+    if (r.ok && m.lobby_id > kMaxLobbyId) r.fail();
+  });
+}
+
+// ---- match attestation & economy (proto 3) ----
+Bytes Encode(const MatchStart& m) {
+  Writer w;
+  w.raw(m.sid);
+  w.u32(m.match_seq);
+  w.u8(m.track);
+  w.u8(m.mode);
+  w.u8(m.rounds);
+  WriteTeamXuids(w, m.team_a);
+  WriteTeamXuids(w, m.team_b);
+  return w.done();
+}
+std::optional<MatchStart> DecodeMatchStart(std::span<const uint8_t> b) {
+  return DecodeWith<MatchStart>(b, [](Reader& r, MatchStart& m) {
+    r.fixed(&m.sid);
+    m.match_seq = r.u32();
+    m.track = r.u8();
+    m.mode = r.u8();
+    m.rounds = r.u8();
+    m.team_a = ReadTeamXuids(r);
+    m.team_b = ReadTeamXuids(r);
+  });
+}
+
+Bytes Encode(const MatchResult& m) {
+  Writer w;
+  w.raw(m.sid);
+  w.u32(m.match_seq);
+  w.u8(m.outcome);
+  return w.done();
+}
+std::optional<MatchResult> DecodeMatchResult(std::span<const uint8_t> b) {
+  return DecodeWith<MatchResult>(b, [](Reader& r, MatchResult& m) {
+    r.fixed(&m.sid);
+    m.match_seq = r.u32();
+    m.outcome = r.u8();
+  });
+}
+
+Bytes Encode(const MatchSettled& m) {
+  Writer w;
+  w.raw(m.sid);
+  w.u32(m.match_seq);
+  w.u8(m.track);
+  w.u8(m.status);
+  w.i64(m.new_gp);
+  w.i64(m.gp_delta);
+  w.u64(m.new_cash);
+  w.u64(m.cash_delta);
+  return w.done();
+}
+std::optional<MatchSettled> DecodeMatchSettled(std::span<const uint8_t> b) {
+  return DecodeWith<MatchSettled>(b, [](Reader& r, MatchSettled& m) {
+    r.fixed(&m.sid);
+    m.match_seq = r.u32();
+    m.track = r.u8();
+    m.status = r.u8();
+    m.new_gp = r.i64();
+    m.gp_delta = r.i64();
+    m.new_cash = r.u64();
+    m.cash_delta = r.u64();
+  });
+}
+
+Bytes Encode(const RoomBonusClaim& m) {
+  Writer w;
+  w.raw(m.sid);
+  w.u8(m.track);
+  w.u8(m.mode);
+  w.u8(m.rounds);
+  return w.done();
+}
+std::optional<RoomBonusClaim> DecodeRoomBonusClaim(std::span<const uint8_t> b) {
+  return DecodeWith<RoomBonusClaim>(b, [](Reader& r, RoomBonusClaim& m) {
+    r.fixed(&m.sid);
+    m.track = r.u8();
+    m.mode = r.u8();
+    m.rounds = r.u8();
+  });
+}
+
+Bytes Encode(const EconomyGet&) { return {}; }
+std::optional<EconomyGet> DecodeEconomyGet(std::span<const uint8_t> b) {
+  return DecodeWith<EconomyGet>(b, [](Reader&, EconomyGet&) {});
+}
+
+Bytes Encode(const EconomyState& m) {
+  Writer w;
+  w.u32(m.req);
+  w.u8(m.flags);
+  w.u32(m.reset_epoch);
+  w.i64(m.gp_0e);
+  w.i64(m.gp_0f);
+  w.u64(m.zack_cash);
+  w.u64(m.playtime_sec);
+  w.u64(m.milestone_sec);
+  w.blob16(m.owned_z, kMaxEconomyBlob);
+  w.blob16(m.equip_z, kMaxEconomyBlob);
+  return w.done();
+}
+std::optional<EconomyState> DecodeEconomyState(std::span<const uint8_t> b) {
+  return DecodeWith<EconomyState>(b, [](Reader& r, EconomyState& m) {
+    m.req = r.u32();
+    m.flags = r.u8();
+    m.reset_epoch = r.u32();
+    m.gp_0e = r.i64();
+    m.gp_0f = r.i64();
+    m.zack_cash = r.u64();
+    m.playtime_sec = r.u64();
+    m.milestone_sec = r.u64();
+    m.owned_z = r.blob16(kMaxEconomyBlob);
+    m.equip_z = r.blob16(kMaxEconomyBlob);
+  });
+}
+
+Bytes Encode(const EconomyMigrate& m) {
+  Writer w;
+  w.u64(m.zack_cash);
+  w.u64(m.playtime_sec);
+  w.u64(m.milestone_sec);
+  w.blob16(m.owned_z, kMaxEconomyBlob);
+  w.blob16(m.equip_z, kMaxEconomyBlob);
+  return w.done();
+}
+std::optional<EconomyMigrate> DecodeEconomyMigrate(std::span<const uint8_t> b) {
+  return DecodeWith<EconomyMigrate>(b, [](Reader& r, EconomyMigrate& m) {
+    m.zack_cash = r.u64();
+    m.playtime_sec = r.u64();
+    m.milestone_sec = r.u64();
+    m.owned_z = r.blob16(kMaxEconomyBlob);
+    m.equip_z = r.blob16(kMaxEconomyBlob);
+  });
+}
+
+Bytes Encode(const EconomyBuy& m) {
+  Writer w;
+  w.u64(m.cost);
+  w.u8(m.is_free_starter);
+  w.blob16(m.owned_z, kMaxEconomyBlob);
+  return w.done();
+}
+std::optional<EconomyBuy> DecodeEconomyBuy(std::span<const uint8_t> b) {
+  return DecodeWith<EconomyBuy>(b, [](Reader& r, EconomyBuy& m) {
+    m.cost = r.u64();
+    m.is_free_starter = r.u8();
+    m.owned_z = r.blob16(kMaxEconomyBlob);
+  });
+}
+
+Bytes Encode(const EconomyMilestone& m) {
+  Writer w;
+  w.blob16(m.owned_z, kMaxEconomyBlob);
+  return w.done();
+}
+std::optional<EconomyMilestone> DecodeEconomyMilestone(std::span<const uint8_t> b) {
+  return DecodeWith<EconomyMilestone>(b, [](Reader& r, EconomyMilestone& m) {
+    m.owned_z = r.blob16(kMaxEconomyBlob);
+  });
+}
+
+Bytes Encode(const EconomyEquip& m) {
+  Writer w;
+  w.blob16(m.equip_z, kMaxEconomyBlob);
+  return w.done();
+}
+std::optional<EconomyEquip> DecodeEconomyEquip(std::span<const uint8_t> b) {
+  return DecodeWith<EconomyEquip>(b, [](Reader& r, EconomyEquip& m) {
+    m.equip_z = r.blob16(kMaxEconomyBlob);
   });
 }
 

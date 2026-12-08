@@ -7,9 +7,9 @@
 // {name, side, type, hex, fields (compact JSON, the file's key order), extra (compact JSON or empty)}
 static const MessageVector kMessageVectors[] = {
     {"hello", "tcp", 1,
-        "4434524f02000f6434726f2d6275696c642d30303031404142434445464748494a4b4c4d4e4f50515253545556575859"
+        "4434524f03000f6434726f2d6275696c642d30303031404142434445464748494a4b4c4d4e4f50515253545556575859"
         "5a5b5c5d5e5f808182838485868788898a8b8c8d8e8f",
-        "{\"proto\":2,\"build_id\":\"d4ro-build-0001\",\"client_eph\":\"404142434445464748494a4b4c4d4e4f5051525354"
+        "{\"proto\":3,\"build_id\":\"d4ro-build-0001\",\"client_eph\":\"404142434445464748494a4b4c4d4e4f5051525354"
         "55565758595a5b5c5d5e5f\",\"client_nonce\":\"808182838485868788898a8b8c8d8e8f\"}",
         ""},
     {"challenge", "tcp", 2,
@@ -180,8 +180,55 @@ static const MessageVector kMessageVectors[] = {
         "liday Lobby!\",\"nikki_pick_text\":\"Holiday Lobby selected.\"}]}",
         ""},
     {"promo_claim", "tcp", 62,
-        "0c686f6c696461792d3230323601",
-        "{\"id\":\"holiday-2026\",\"stage\":1}",
+        "0c686f6c696461792d323032360207",
+        "{\"id\":\"holiday-2026\",\"stage\":2,\"lobby_id\":7}",
+        ""},
+    {"match_start", "tcp", 70,
+        "c1c2c3c4c5c6c7c8040302010101030203020100000009000605040000000900010908070000000900",
+        "{\"sid\":\"c1c2c3c4c5c6c7c8\",\"match_seq\":16909060,\"track\":1,\"mode\":1,\"rounds\":3,\"team_a\":[253327479"
+        "0461955,2533274790659334],\"team_b\":[2533274790856713]}",
+        ""},
+    {"match_result", "tcp", 71,
+        "c2c3c4c5c6c7c8c90807060504",
+        "{\"sid\":\"c2c3c4c5c6c7c8c9\",\"match_seq\":84281096,\"outcome\":4}",
+        ""},
+    {"match_settled", "tcp", 72,
+        "c3c4c5c6c7c8c9ca0c0b0a0901007a260000000000006affffffffffffff38630000000000009001000000000000",
+        "{\"sid\":\"c3c4c5c6c7c8c9ca\",\"match_seq\":151653132,\"track\":1,\"status\":0,\"new_gp\":9850,\"gp_delta\":-1"
+        "50,\"new_cash\":25400,\"cash_delta\":400}",
+        ""},
+    {"room_bonus_claim", "tcp", 73,
+        "c4c5c6c7c8c9cacb010103",
+        "{\"sid\":\"c4c5c6c7c8c9cacb\",\"track\":1,\"mode\":1,\"rounds\":3}",
+        ""},
+    {"economy_get", "tcp", 74,
+        "",
+        "{}",
+        ""},
+    {"economy_state", "tcp", 75,
+        "4433221105020000007a26000000000000d43000000000000031d4000000000000201c000000000000100e0000000000"
+        "001000d1d2d3d4d5d6d7d8d9dadbdcdddedfe00c00e1e2e3e4e5e6e7e8e9eaebec",
+        "{\"req\":287454020,\"flags\":5,\"reset_epoch\":2,\"gp_0e\":9850,\"gp_0f\":12500,\"zack_cash\":54321,\"playtim"
+        "e_sec\":7200,\"milestone_sec\":3600,\"owned_z\":\"d1d2d3d4d5d6d7d8d9dadbdcdddedfe0\",\"equip_z\":\"e1e2e3e"
+        "4e5e6e7e8e9eaebec\"}",
+        ""},
+    {"economy_migrate", "tcp", 76,
+        "c8af0000000000002823000000000000100e0000000000000e00b1b2b3b4b5b6b7b8b9babbbcbdbe0a00c1c2c3c4c5c6"
+        "c7c8c9ca",
+        "{\"zack_cash\":45000,\"playtime_sec\":9000,\"milestone_sec\":3600,\"owned_z\":\"b1b2b3b4b5b6b7b8b9babbbcb"
+        "dbe\",\"equip_z\":\"c1c2c3c4c5c6c7c8c9ca\"}",
+        ""},
+    {"economy_buy", "tcp", 77,
+        "8813000000000000011200a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2",
+        "{\"cost\":5000,\"is_free_starter\":1,\"owned_z\":\"a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2\"}",
+        ""},
+    {"economy_milestone", "tcp", 78,
+        "14009192939495969798999a9b9c9d9e9fa0a1a2a3a4",
+        "{\"owned_z\":\"9192939495969798999a9b9c9d9e9fa0a1a2a3a4\"}",
+        ""},
+    {"economy_equip", "tcp", 79,
+        "16008182838485868788898a8b8c8d8e8f90919293949596",
+        "{\"equip_z\":\"8182838485868788898a8b8c8d8e8f90919293949596\"}",
         ""},
     {"udp_hello0", "udp", 1,
         "4434524d0101563412000000000000000000000000000000000000000000000000000000000000000000000000000000"
@@ -231,14 +278,14 @@ static const MessageVector kMessageVectors[] = {
 // {name, dir, seq, type, key hex (empty: the zero mac), body hex, frame hex}
 static const FrameVector kFrameVectors[] = {
     {"handshake.ping_frame", 0x43, 1, 41,
-        "fb445633f1455a546a2d354581f94e5f67b9a5197995e09a301add71aecc1de1",
+        "319c0e16e0b8e7900d717694fbe8ad95ec2c406c04ea5b4ed917b75057e44fad",
         "",
-        "150000002901000000585125b3b036fbedb55b931e39091ef1"},
+        "1500000029010000008b3274dfe89a5c1083b40828aa50caf1"},
     {"handshake.hello_frame", 0x43, 1, 1,
         "",
-        "4434524f0200146434726f2d6d312d766563746f722d6275696c648520f0098930a754748b7ddcb43ef75a0dbf3a0d26"
+        "4434524f0300146434726f2d6d312d766563746f722d6275696c648520f0098930a754748b7ddcb43ef75a0dbf3a0d26"
         "381af4eba4a98eaa9b4e6ac0c1c2c3c4c5c6c7c8c9cacbcccdcecf",
-        "6000000001010000004434524f0200146434726f2d6d312d766563746f722d6275696c648520f0098930a754748b7ddc"
+        "6000000001010000004434524f0300146434726f2d6d312d766563746f722d6275696c648520f0098930a754748b7ddc"
         "b43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6ac0c1c2c3c4c5c6c7c8c9cacbcccdcecf000000000000000000000000"
         "00000000"},
 };

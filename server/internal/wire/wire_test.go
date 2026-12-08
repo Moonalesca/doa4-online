@@ -136,7 +136,23 @@ func samples() []sample {
 				NikkiPickText:  "Holiday Lobby selected.",
 			},
 		}}, decode: dec(UnmarshalPromos)},
-		{name: "promo_claim", side: "tcp", typ: 62, msg: PromoClaim{Id: "holiday-2026", Stage: PromoStagePopup}, decode: dec(UnmarshalPromoClaim)},
+		{name: "promo_claim", side: "tcp", typ: 62, msg: PromoClaim{Id: "holiday-2026", Stage: PromoStageLobby, LobbyId: 7}, decode: dec(UnmarshalPromoClaim)},
+		// Proto 3 match attestation & economy
+		{name: "match_start", side: "tcp", typ: 70, msg: MatchStart{Sid: a8(0xC1), MatchSeq: 0x01020304, Track: 1, Mode: 1, Rounds: 3,
+			TeamA: []uint64{0x0009000000010203, 0x0009000000040506}, TeamB: []uint64{0x0009000000070809}}, decode: dec(UnmarshalMatchStart)},
+		{name: "match_result", side: "tcp", typ: 71, msg: MatchResult{Sid: a8(0xC2), MatchSeq: 0x05060708, Outcome: MatchOutcomeForfeitByOther}, decode: dec(UnmarshalMatchResult)},
+		{name: "match_settled", side: "tcp", typ: 72, msg: MatchSettled{Sid: a8(0xC3), MatchSeq: 0x090A0B0C, Track: 1, Status: MatchStatusSettled,
+			NewGp: 9850, GpDelta: -150, NewCash: 25400, CashDelta: 400}, decode: dec(UnmarshalMatchSettled)},
+		{name: "room_bonus_claim", side: "tcp", typ: 73, msg: RoomBonusClaim{Sid: a8(0xC4), Track: 1, Mode: 1, Rounds: 3}, decode: dec(UnmarshalRoomBonusClaim)},
+		{name: "economy_get", side: "tcp", typ: 74, msg: EconomyGet{}, decode: dec(UnmarshalEconomyGet)},
+		{name: "economy_state", side: "tcp", typ: 75, msg: EconomyState{Req: 0x11223344, Flags: EconomyFlagMigrated | EconomyFlagForceClearNewBadges,
+			ResetEpoch: 2, Gp0e: 9850, Gp0f: 12500, ZackCash: 54321, PlaytimeSec: 7200, MilestoneSec: 3600,
+			OwnedZ: seqBytes(16, 0xD1), EquipZ: seqBytes(12, 0xE1)}, decode: dec(UnmarshalEconomyState)},
+		{name: "economy_migrate", side: "tcp", typ: 76, msg: EconomyMigrate{ZackCash: 45000, PlaytimeSec: 9000, MilestoneSec: 3600,
+			OwnedZ: seqBytes(14, 0xB1), EquipZ: seqBytes(10, 0xC1)}, decode: dec(UnmarshalEconomyMigrate)},
+		{name: "economy_buy", side: "tcp", typ: 77, msg: EconomyBuy{Cost: 5000, IsFreeStarter: 1, OwnedZ: seqBytes(18, 0xA1)}, decode: dec(UnmarshalEconomyBuy)},
+		{name: "economy_milestone", side: "tcp", typ: 78, msg: EconomyMilestone{OwnedZ: seqBytes(20, 0x91)}, decode: dec(UnmarshalEconomyMilestone)},
+		{name: "economy_equip", side: "tcp", typ: 79, msg: EconomyEquip{EquipZ: seqBytes(22, 0x81)}, decode: dec(UnmarshalEconomyEquip)},
 		// W2 room side
 		{name: "udp_hello0", side: "udp", typ: 1, msg: Hello0{Number: 0x00123456}, decode: dec(UnmarshalHello0)},
 		{name: "udp_cookie", side: "udp", typ: 2, msg: Cookie{Cookie: a16(0x13)}, decode: dec(UnmarshalCookie)},
@@ -196,10 +212,20 @@ func TestTypeNumbersFollowWire(t *testing.T) {
 		"board_read": {TypeBoardRead, 33}, "board": {TypeBoard, 34}, "rtt_report": {TypeRttReport, 40}, "ping": {TypePing, 41},
 		"pong": {TypePong, 42}, "members": {TypeMembers, 50}, "room_gone": {TypeRoomGone, 51}, "replaced": {TypeReplaced, 52},
 		"member_catalog": {TypeMemberCatalog, 53},
-		"promo_list":     {TypePromoList, 60},
-		"promos":         {TypePromos, 61},
-		"promo_claim":    {TypePromoClaim, 62},
-		"udp_hello0":     {KindHello0, 1}, "udp_cookie": {KindCookie, 2}, "udp_hello1": {KindHello1, 3}, "udp_hello_ok": {KindHelloOk, 4},
+		"promo_list":        {TypePromoList, 60},
+		"promos":            {TypePromos, 61},
+		"promo_claim":       {TypePromoClaim, 62},
+		"match_start":       {TypeMatchStart, 70},
+		"match_result":      {TypeMatchResult, 71},
+		"match_settled":     {TypeMatchSettled, 72},
+		"room_bonus_claim":  {TypeRoomBonusClaim, 73},
+		"economy_get":       {TypeEconomyGet, 74},
+		"economy_state":     {TypeEconomyState, 75},
+		"economy_migrate":   {TypeEconomyMigrate, 76},
+		"economy_buy":       {TypeEconomyBuy, 77},
+		"economy_milestone": {TypeEconomyMilestone, 78},
+		"economy_equip":     {TypeEconomyEquip, 79},
+		"udp_hello0":        {KindHello0, 1}, "udp_cookie": {KindCookie, 2}, "udp_hello1": {KindHello1, 3}, "udp_hello_ok": {KindHelloOk, 4},
 		"udp_ping": {KindPing, 5}, "udp_pong": {KindPong, 6}, "udp_relay": {KindRelay, 7}, "udp_direct": {KindDirect, 8},
 	}
 	for name, p := range tcp {
@@ -207,8 +233,8 @@ func TestTypeNumbersFollowWire(t *testing.T) {
 			t.Errorf("%s: constant %d, WIRE.md says %d", name, p[0], p[1])
 		}
 	}
-	if Proto != 2 || MagicTCP != 0x4F523444 || MagicUDP != 0x4D523444 || MaxFrame != 65535 || MaxGamePayload != 1210 || MaxCatalog != 32768 {
-		t.Errorf("constants: Proto %d MagicTCP %#x MagicUDP %#x MaxFrame %d MaxGamePayload %d MaxCatalog %d", Proto, MagicTCP, MagicUDP, MaxFrame, MaxGamePayload, MaxCatalog)
+	if Proto != 3 || MagicTCP != 0x4F523444 || MagicUDP != 0x4D523444 || MaxFrame != 65535 || MaxGamePayload != 1210 || MaxCatalog != 32768 || MaxEconomyBlob != 16384 {
+		t.Errorf("constants: Proto %d MagicTCP %#x MagicUDP %#x MaxFrame %d MaxGamePayload %d MaxCatalog %d MaxEconomyBlob %d", Proto, MagicTCP, MagicUDP, MaxFrame, MaxGamePayload, MaxCatalog, MaxEconomyBlob)
 	}
 	if DirClient != 0x43 || DirServer != 0x53 {
 		t.Errorf("dir bytes %#x %#x", DirClient, DirServer)
@@ -218,7 +244,7 @@ func TestTypeNumbersFollowWire(t *testing.T) {
 	for _, s := range samples() {
 		have[fmt.Sprintf("%s/%d", s.side, s.typ)] = true
 	}
-	for _, n := range []int{1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 30, 31, 32, 33, 34, 40, 41, 42, 50, 51, 52, 53, 60, 61, 62} {
+	for _, n := range []int{1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 30, 31, 32, 33, 34, 40, 41, 42, 50, 51, 52, 53, 60, 61, 62, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79} {
 		if !have[fmt.Sprintf("tcp/%d", n)] {
 			t.Errorf("no sample for tcp type %d", n)
 		}
@@ -287,7 +313,7 @@ func TestTrailingByteFails(t *testing.T) {
 
 func TestLayoutHello(t *testing.T) {
 	b := Hello{Proto: Proto, BuildId: "ab", ClientEph: a32(0x40), ClientNonce: a16(0x80)}.Marshal()
-	want := append(mustHex(t, "4434524f"+"0200"+"02"+"6162"), seqBytes(32, 0x40)...)
+	want := append(mustHex(t, "4434524f"+"0300"+"02"+"6162"), seqBytes(32, 0x40)...)
 	want = append(want, seqBytes(16, 0x80)...)
 	if !bytes.Equal(b, want) {
 		t.Fatalf("HELLO layout\n got  %x\n want %x", b, want)
@@ -532,6 +558,18 @@ func boundCases() []boundCase {
 		{"promo_claim id len 1/0", "id", ErrBound, PromoClaim{Id: "a", Stage: 1}, PromoClaim{Id: "", Stage: 1}, dec(UnmarshalPromoClaim)},
 		{"promo_claim id len 32/33", "id", ErrBound, PromoClaim{Id: strings.Repeat("a", 32), Stage: 1}, PromoClaim{Id: strings.Repeat("a", 33), Stage: 1}, dec(UnmarshalPromoClaim)},
 		{"promo_claim id invalid char", "id", ErrValue, PromoClaim{Id: "a_b-0", Stage: 2}, PromoClaim{Id: "Bad Id", Stage: 2}, dec(UnmarshalPromoClaim)},
+		{"promo_claim lobby_id 10/11", "lobby_id", ErrValue, PromoClaim{Id: "ok-1", Stage: 2, LobbyId: 10}, PromoClaim{Id: "ok-1", Stage: 2, LobbyId: 11}, dec(UnmarshalPromoClaim)},
+		{"match_start team_a 1/0", "team_a", ErrBound, MatchStart{TeamA: []uint64{1}, TeamB: []uint64{2}}, MatchStart{TeamA: nil, TeamB: []uint64{2}}, dec(UnmarshalMatchStart)},
+		{"match_start team_a 2/3", "team_a", ErrBound, MatchStart{TeamA: []uint64{1, 2}, TeamB: []uint64{3}}, MatchStart{TeamA: []uint64{1, 2, 3}, TeamB: []uint64{4}}, dec(UnmarshalMatchStart)},
+		{"match_start team_b 1/0", "team_b", ErrBound, MatchStart{TeamA: []uint64{1}, TeamB: []uint64{2}}, MatchStart{TeamA: []uint64{1}, TeamB: nil}, dec(UnmarshalMatchStart)},
+		{"match_start team_b 2/3", "team_b", ErrBound, MatchStart{TeamA: []uint64{1}, TeamB: []uint64{2, 3}}, MatchStart{TeamA: []uint64{1}, TeamB: []uint64{2, 3, 4}}, dec(UnmarshalMatchStart)},
+		{"economy_state owned_z 16384/16385", "owned_z", ErrBound, EconomyState{OwnedZ: make([]byte, MaxEconomyBlob)}, EconomyState{OwnedZ: make([]byte, MaxEconomyBlob+1)}, dec(UnmarshalEconomyState)},
+		{"economy_state equip_z 16384/16385", "equip_z", ErrBound, EconomyState{EquipZ: make([]byte, MaxEconomyBlob)}, EconomyState{EquipZ: make([]byte, MaxEconomyBlob+1)}, dec(UnmarshalEconomyState)},
+		{"economy_migrate owned_z 16384/16385", "owned_z", ErrBound, EconomyMigrate{OwnedZ: make([]byte, MaxEconomyBlob)}, EconomyMigrate{OwnedZ: make([]byte, MaxEconomyBlob+1)}, dec(UnmarshalEconomyMigrate)},
+		{"economy_migrate equip_z 16384/16385", "equip_z", ErrBound, EconomyMigrate{EquipZ: make([]byte, MaxEconomyBlob)}, EconomyMigrate{EquipZ: make([]byte, MaxEconomyBlob+1)}, dec(UnmarshalEconomyMigrate)},
+		{"economy_buy owned_z 16384/16385", "owned_z", ErrBound, EconomyBuy{OwnedZ: make([]byte, MaxEconomyBlob)}, EconomyBuy{OwnedZ: make([]byte, MaxEconomyBlob+1)}, dec(UnmarshalEconomyBuy)},
+		{"economy_milestone owned_z 16384/16385", "owned_z", ErrBound, EconomyMilestone{OwnedZ: make([]byte, MaxEconomyBlob)}, EconomyMilestone{OwnedZ: make([]byte, MaxEconomyBlob+1)}, dec(UnmarshalEconomyMilestone)},
+		{"economy_equip equip_z 16384/16385", "equip_z", ErrBound, EconomyEquip{EquipZ: make([]byte, MaxEconomyBlob)}, EconomyEquip{EquipZ: make([]byte, MaxEconomyBlob+1)}, dec(UnmarshalEconomyEquip)},
 	}
 }
 
@@ -895,6 +933,22 @@ func TestEnumFieldsDecodeAnyValue(t *testing.T) {
 	if p := got.Views[0].Props[0]; p.Op != 200 || p.Type != 201 {
 		t.Errorf("PROP op %d type %d, want 200 and 201", p.Op, p.Type)
 	}
+	mr := MatchResult{Sid: a8(1), MatchSeq: 2, Outcome: 200}
+	if got, err := UnmarshalMatchResult(mr.Marshal()); err != nil || !reflect.DeepEqual(got, mr) {
+		t.Errorf("MATCH_RESULT outcome 200: %#v %v", got, err)
+	}
+	ms := MatchSettled{Sid: a8(1), MatchSeq: 2, Track: 200, Status: 201}
+	if got, err := UnmarshalMatchSettled(ms.Marshal()); err != nil || !reflect.DeepEqual(got, ms) {
+		t.Errorf("MATCH_SETTLED track 200 status 201: %#v %v", got, err)
+	}
+	es := EconomyState{Req: 1, Flags: 200}
+	if got, err := UnmarshalEconomyState(es.Marshal()); err != nil || !reflect.DeepEqual(got, es) {
+		t.Errorf("ECONOMY_STATE flags 200: %#v %v", got, err)
+	}
+	eb := EconomyBuy{Cost: 1, IsFreeStarter: 200}
+	if got, err := UnmarshalEconomyBuy(eb.Marshal()); err != nil || !reflect.DeepEqual(got, eb) {
+		t.Errorf("ECONOMY_BUY is_free_starter 200: %#v %v", got, err)
+	}
 }
 
 func TestParseRelayHeader(t *testing.T) {
@@ -1053,16 +1107,89 @@ func TestPromoCodecs(t *testing.T) {
 		t.Fatalf("1-item Promos round-trip: got %#v (%v), want %#v", got, err, pOne)
 	}
 
-	// promo_claim: stage 1 and stage 2 round-trip + trailing byte rejection.
-	for _, stage := range []uint8{PromoStagePopup, PromoStageLobby} {
-		pc := PromoClaim{Id: "holiday-2026", Stage: stage}
+	// promo_claim: stage 1 and stage 2 (with default lobby_id=0 and explicit lobby_id=10) round-trip + trailing byte rejection.
+	for _, pc := range []PromoClaim{
+		{Id: "holiday-2026", Stage: PromoStagePopup},
+		{Id: "holiday-2026", Stage: PromoStageLobby},
+		{Id: "holiday-2026", Stage: PromoStageLobby, LobbyId: MaxLobbyId},
+	} {
 		b := pc.Marshal()
 		got, err := UnmarshalPromoClaim(b)
 		if err != nil || !reflect.DeepEqual(got, pc) {
-			t.Fatalf("PromoClaim stage %d round-trip: got %#v (%v), want %#v", stage, got, err, pc)
+			t.Fatalf("PromoClaim %#v round-trip: got %#v (%v)", pc, got, err)
 		}
 		if _, err := UnmarshalPromoClaim(append(b, 0x00)); !errors.Is(err, ErrTrailing) {
-			t.Fatalf("PromoClaim stage %d trailing byte: got %v, want ErrTrailing", stage, err)
+			t.Fatalf("PromoClaim %#v trailing byte: got %v, want ErrTrailing", pc, err)
 		}
+	}
+}
+
+func TestProto3MatchAndEconomyCodecs(t *testing.T) {
+	if Proto != 3 {
+		t.Fatalf("Proto = %d, want 3", Proto)
+	}
+	if MatchOutcomeTeamAWin != 1 || MatchOutcomeTeamBWin != 2 || MatchOutcomeDraw != 3 ||
+		MatchOutcomeForfeitByOther != 4 || MatchOutcomeForfeitBySelf != 5 {
+		t.Fatalf("unexpected MatchOutcome constants")
+	}
+	if MatchStatusSettled != 0 || MatchStatusConflict != 1 || MatchStatusTimeout != 2 || MatchStatusForfeit != 3 {
+		t.Fatalf("unexpected MatchStatus constants")
+	}
+	if EconomyFlagMigrated != 1 || EconomyFlagMigrationEligible != 2 || EconomyFlagForceClearNewBadges != 4 {
+		t.Fatalf("unexpected EconomyFlag constants")
+	}
+
+	// Round-trip all 10 new Proto 3 messages.
+	msgs := []struct {
+		name   string
+		msg    encoder
+		decode func([]byte) (any, error)
+	}{
+		{"match_start_1v1", MatchStart{Sid: a8(1), MatchSeq: 10, Track: 1, Mode: 0, Rounds: 2, TeamA: []uint64{101}, TeamB: []uint64{202}}, dec(UnmarshalMatchStart)},
+		{"match_start_2v2", MatchStart{Sid: a8(2), MatchSeq: 11, Track: 0, Mode: 4, Rounds: 3, TeamA: []uint64{101, 102}, TeamB: []uint64{201, 202}}, dec(UnmarshalMatchStart)},
+		{"match_result", MatchResult{Sid: a8(3), MatchSeq: 12, Outcome: MatchOutcomeTeamBWin}, dec(UnmarshalMatchResult)},
+		{"match_settled_neg", MatchSettled{Sid: a8(4), MatchSeq: 13, Track: 1, Status: MatchStatusForfeit, NewGp: 9550, GpDelta: -450, NewCash: 10000, CashDelta: 0}, dec(UnmarshalMatchSettled)},
+		{"match_settled_bonus", MatchSettled{Sid: a8(5), MatchSeq: 0, Track: 1, Status: MatchStatusSettled, NewGp: 10200, GpDelta: 200, NewCash: 10400, CashDelta: 400}, dec(UnmarshalMatchSettled)},
+		{"room_bonus_claim", RoomBonusClaim{Sid: a8(6), Track: 1, Mode: 1, Rounds: 3}, dec(UnmarshalRoomBonusClaim)},
+		{"economy_get", EconomyGet{}, dec(UnmarshalEconomyGet)},
+		{"economy_state_empty_blobs", EconomyState{Req: 0, Flags: EconomyFlagMigrationEligible, ResetEpoch: 0, Gp0e: 10000, Gp0f: 10000, ZackCash: 10000}, dec(UnmarshalEconomyState)},
+		{"economy_state_full", EconomyState{Req: 7, Flags: EconomyFlagMigrated | EconomyFlagForceClearNewBadges, ResetEpoch: 3, Gp0e: 9900, Gp0f: 15000, ZackCash: 25000, PlaytimeSec: 3600, MilestoneSec: 1800, OwnedZ: seqBytes(24, 0x10), EquipZ: seqBytes(16, 0x40)}, dec(UnmarshalEconomyState)},
+		{"economy_migrate", EconomyMigrate{ZackCash: 50000, PlaytimeSec: 12000, MilestoneSec: 7200, OwnedZ: seqBytes(20, 0x20), EquipZ: seqBytes(14, 0x50)}, dec(UnmarshalEconomyMigrate)},
+		{"economy_buy", EconomyBuy{Cost: 1500, IsFreeStarter: 0, OwnedZ: seqBytes(18, 0x30)}, dec(UnmarshalEconomyBuy)},
+		{"economy_milestone", EconomyMilestone{OwnedZ: seqBytes(12, 0x60)}, dec(UnmarshalEconomyMilestone)},
+		{"economy_equip", EconomyEquip{EquipZ: seqBytes(10, 0x70)}, dec(UnmarshalEconomyEquip)},
+	}
+	for _, tc := range msgs {
+		b := marshal(t, tc.msg)
+		got, err := tc.decode(b)
+		if err != nil {
+			t.Fatalf("%s decode: %v", tc.name, err)
+		}
+		if !reflect.DeepEqual(got, tc.msg) {
+			t.Fatalf("%s round-trip:\n got  %#v\n want %#v", tc.name, got, tc.msg)
+		}
+		if _, err := tc.decode(append(append([]byte(nil), b...), 0x00)); !errors.Is(err, ErrTrailing) {
+			t.Fatalf("%s trailing byte: got %v, want ErrTrailing", tc.name, err)
+		}
+	}
+
+	// UnmarshalMatchStart rejects len(TeamA) == 0, len(TeamA) == 3, and trailing bytes.
+	if _, err := UnmarshalMatchStart(encodeLax(MatchStart{Sid: a8(1), TeamA: nil, TeamB: []uint64{1}})); !errors.Is(err, ErrBound) {
+		t.Fatalf("MatchStart TeamA=0: got %v, want ErrBound", err)
+	}
+	if _, err := UnmarshalMatchStart(encodeLax(MatchStart{Sid: a8(1), TeamA: []uint64{1, 2, 3}, TeamB: []uint64{4}})); !errors.Is(err, ErrBound) {
+		t.Fatalf("MatchStart TeamA=3: got %v, want ErrBound", err)
+	}
+
+	// UnmarshalEconomyState and UnmarshalEconomyBuy reject OwnedZ / EquipZ > MaxEconomyBlob (16384).
+	over := make([]byte, MaxEconomyBlob+1)
+	if _, err := UnmarshalEconomyState(encodeLax(EconomyState{OwnedZ: over})); !errors.Is(err, ErrBound) {
+		t.Fatalf("EconomyState OwnedZ>MaxEconomyBlob: got %v, want ErrBound", err)
+	}
+	if _, err := UnmarshalEconomyState(encodeLax(EconomyState{EquipZ: over})); !errors.Is(err, ErrBound) {
+		t.Fatalf("EconomyState EquipZ>MaxEconomyBlob: got %v, want ErrBound", err)
+	}
+	if _, err := UnmarshalEconomyBuy(encodeLax(EconomyBuy{OwnedZ: over})); !errors.Is(err, ErrBound) {
+		t.Fatalf("EconomyBuy OwnedZ>MaxEconomyBlob: got %v, want ErrBound", err)
 	}
 }

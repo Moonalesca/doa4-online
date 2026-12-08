@@ -465,7 +465,7 @@ func TestRefuseBuild(t *testing.T) {
 }
 
 func TestRefuseProto(t *testing.T) {
-	for _, proto := range []uint16{0, 1, 3} { // old proto 1 and both sides of the one served value (2)
+	for _, proto := range []uint16{0, 1, 2, 4} { // old protos (1, 2) and both sides of the one served value (3)
 		e := newEnv(t)
 		conn, _, res := e.start()
 		c := newClient(t, conn, 0x30)
