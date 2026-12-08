@@ -75,6 +75,7 @@ BUILD_PROFILES: dict[str, dict] = {
         "grid_direct_va": 0x0003DC80,
         "grid_offset_va": 0x0003DE90,
         "soft_step_va": 0x000438C0,
+        "soft_mesh_reset_end_va": 0x000439A5,
         "soft_scatter0_va": 0x00043CC0,
         "soft_scatter1_va": 0x00043D80,
         "soft_tag4_ctor_va": 0x00043E90,
@@ -90,12 +91,14 @@ BUILD_PROFILES: dict[str, dict] = {
         "pose_eyes_va": 0x00098620,
         "pose_limbs_va": 0x0009B000,
         "pose_inv_va": 0x0004A3B0,
+        "pose_no_terrain_flag_va": 0x009B26BC,
         # Globals / runtime tables
         "pushbuf_ptr_va": 0x001EDE80,
         "slot_phys_inv_ptr_va": 0x004E0750,
         "slot_phys_objs_ptr_va": 0x004E0754,
         "slot_phys_buf_va": 0x004E0758,
         "normals_scratch_va": 0x00568BE8,
+        "normals_scratch_size": 0x1900,
         "phys_world_ptr_va": 0x0056CD9C,
         "morph_bone_map_va": 0x0058428C,
         "slot_joint_tbl_va": 0x00588030,
@@ -169,6 +172,14 @@ _COSTUME_EXTS = ("cat", "xpr", "apv", "sup", "acs")
 _POSE_ANGLE_CHANNELS = (*range(3, 12), *(s + j for s in (12, 20, 28, 36) for j in range(3, 8)))
 _IDENT_MAT = (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
 _ZERO_MAT = (0.0,) * 16
+# DOA3 CAT LNK\0 + 0x20 channel slots -> (pos_slot, nrm_slot, op1_bone_idx)
+_LNK_CHANNEL_SPEC: dict[int, tuple[int, int | None, int]] = {
+    1: (1, None, 1),   # head eyes/brows -> bone 1
+    3: (3, None, 1),   # head mouth -> bone 1
+    4: (4, None, 0),   # chest -> bone 0
+    6: (6, 8, 5),      # hand A (pos=6, nrm=8) -> bone 5
+    7: (7, 9, 11),     # hand B (pos=7, nrm=9) -> bone 11
+}
 
 # Fixed Unicorn guest VA layout (< 64 MB physical Xbox address space + 0x80000000 mirror).
 _XPR_BASE = 0x01800000
@@ -289,7 +300,7 @@ def read_bone_row(
 def _resolve_xbe_path(xbe_path: str | Path | None) -> Path:
     if xbe_path is not None:
         return Path(xbe_path)
-    env_path = os.environ.get("DOA3_SOURCE_XBE")
+    env_path = os.environ.get("DOA3_SOURCE_XBE") or os.environ.get("DOA2U_SOURCE_XBE")
     if env_path:
         return Path(env_path)
     repo_root = Path(__file__).resolve().parents[2]
@@ -304,6 +315,25 @@ def _obj_field(obj, key, default=None):
     if isinstance(obj, dict):
         return obj.get(key, default)
     return getattr(obj, key, default)
+
+
+def _validate_lnk_map(data: bytes, map_start: int, vertex_count: int, kind: str) -> None:
+    """Validate every vertex index in a DOA3 LNK scatter map before invoking native code."""
+    p = map_start
+    while True:
+        count = unpack(data, p, "h")[0]
+        p += 2
+        if count == 0:
+            break
+        if count < 0:
+            raise ValueError(f"Invalid negative vertex-run count {count} in LNK {kind} map at {p - 2:#x}")
+        indices = unpack(data, p, f"{count}h")
+        p += count * 2
+        for v_idx in indices:
+            if not (0 <= v_idx < vertex_count):
+                raise ValueError(
+                    f"LNK {kind} map vertex index {v_idx} out of bounds for vertex count {vertex_count}"
+                )
 
 
 class Machine:
@@ -332,6 +362,7 @@ class Machine:
         # Twin Xbox memory layout: XPR window < 64 MB aliased to uncached mirror (+0x80000000).
         self.u.mem_map(0, _XPR_BASE)
         self._xpr_buf = (ctypes.c_uint8 * _XPR_SIZE)()
+        self._last_xpr_len = 0
         self.u.mem_map_ptr(_XPR_BASE, _XPR_SIZE, un.UC_PROT_ALL, ctypes.addressof(self._xpr_buf))
         self.u.mem_map(_XPR_BASE + _XPR_SIZE, 0x04000000 - (_XPR_BASE + _XPR_SIZE))
         self.u.mem_map_ptr(_XPR_MIRROR_BASE, _XPR_SIZE, un.UC_PROT_ALL, ctypes.addressof(self._xpr_buf))
@@ -408,8 +439,10 @@ class Machine:
     def _load_xpr(self, data: bytes) -> None:
         if len(data) > _XPR_SIZE:
             raise ValueError(f"XPR size {len(data):#x} exceeds twin XPR window {_XPR_SIZE:#x}")
-        ctypes.memset(ctypes.addressof(self._xpr_buf), 0, min(_XPR_SIZE, len(data) + 64))
+        clear_len = min(_XPR_SIZE, max(len(data) + 64, self._last_xpr_len))
+        ctypes.memset(ctypes.addressof(self._xpr_buf), 0, clear_len)
         ctypes.memmove(ctypes.addressof(self._xpr_buf), data, len(data))
+        self._last_xpr_len = len(data)
 
     def _load_cat(self, data: bytes) -> None:
         if len(data) > _CAT_MAX_SIZE:
@@ -612,9 +645,11 @@ class Machine:
         flags = int(_obj_field(joint, "flags", 1)) & 0xFF
 
         self.u.mem_write(prof["world_mat_top_va"], struct.pack("<16f", *relative))
+        pat_va = _CAT_BASE + pat_off if pat_off else 0
+        verts_va = _CAT_BASE + verts_off if verts_off else 0
         self.u.mem_write(
             _SCRATCH_JDESC_VA,
-            struct.pack("<3I2B2x4I", obj_va, _CAT_BASE + pat_off, _CAT_BASE + verts_off, b1, b2, flags, 0, 0, 0),
+            struct.pack("<3I3Bx4I", obj_va, pat_va, verts_va, b1, b2, flags, 0, 0, 0, 0),
         )
         self.run(prof["joint_step_va"], eax=_SCRATCH_JDESC_VA)
         return bytes(self._xpr_buf[stream.vertex_offset:stream.vertex_offset + stream.count * stream.stride])
@@ -626,6 +661,8 @@ class Machine:
         flat_inv = [v for row in inv_matrices for v in row] if inv_matrices and isinstance(inv_matrices[0], (list, tuple)) else list(inv_matrices)
         if len(flat_mats) < 23 * 16 or len(flat_inv) < 23 * 16:
             raise ValueError("Expected at least 23 4x4 matrices for joint_eval")
+        if len(flat_mats) * 4 > 0x10000 or len(flat_inv) * 4 > 0x10000:
+            raise ValueError("Matrix bank exceeds 64 KB scratch window (0x10000 bytes)")
 
         self._reset_ram()
         self._run_bind_pipeline(model, cat, doa3_char)
@@ -639,67 +676,154 @@ class Machine:
         translate_doa4_to_doa3(character)
         return 0
 
-    def morph(self, model: Doa3Xpr, cat: Doa3Cat, channel, sample: int) -> bytes:
-        """Execute native DOA3 morph position/normal scatter (`0x04B050`/`0x04B6A0`)."""
+    def _apply_morph_target(
+        self,
+        cat_data: bytes,
+        map_off: int,
+        base_off: int,
+        delta_off: int | None,
+        obj_va: int,
+        vertex_count: int,
+        weight: float,
+        v1_va: int,
+        v2_va: int,
+        desc_va: int,
+        kind: str,
+    ) -> None:
+        """Validate LNK scatter indices against `vertex_count` and execute base or weighted delta scatter."""
+        _validate_lnk_map(cat_data, map_off, vertex_count, kind)
+        if base_off < 0 or base_off >= len(cat_data):
+            raise ValueError(f"LNK {kind} base offset {base_off:#x} out of range")
+        if delta_off is None:
+            self.u.mem_write(desc_va, struct.pack("<5I", 0, _CAT_BASE + map_off, _CAT_BASE + base_off, 0, obj_va))
+            self.run(v1_va, eax=desc_va)
+            return
+        if delta_off < 0 or delta_off >= len(cat_data):
+            raise ValueError(f"LNK {kind} delta offset {delta_off:#x} out of range")
+        self.u.mem_write(
+            desc_va,
+            struct.pack("<5If", 0, _CAT_BASE + map_off, _CAT_BASE + base_off, _CAT_BASE + delta_off, obj_va, float(weight)),
+        )
+        self.run(v2_va, eax=desc_va)
+
+    def morph(self, model: Doa3Xpr, cat: Doa3Cat, channel, sample: int | None, *, weight: float = 1.0) -> bytes:
+        """Execute native DOA3 LNK morph scatter (`0x04B050`/`0x04B110` pos, `0x04B6A0`/`0x04B760` nrm).
+
+        `channel` may be a DOA3 LNK slot ID (`1`=eyes/brows, `3`=mouth, `4`=chest, `6`=hand A, `7`=hand B)
+        or a structured channel mapping/object providing `object_index`, `map_offsets`, and block `origin`/`table`.
+        Pass `sample=None` to scatter the neutral `base` state or an integer index for weighted delta evaluation.
+        """
         if not cat.has_lnk:
             raise ValueError("CAT asset does not contain a LNK\\0 morph table")
         prof = self.profile
+
+        if isinstance(channel, int) and not isinstance(channel, bool):
+            if channel not in _LNK_CHANNEL_SPEC:
+                supported = tuple(sorted(_LNK_CHANNEL_SPEC))
+                raise ValueError(f"Unsupported DOA3 LNK morph channel {channel}; expected one of {supported}")
+            pos_slot, nrm_slot, bone_idx = _LNK_CHANNEL_SPEC[channel]
+            lnk_base = cat.morph + 0x20
+            lnk_ptrs = unpack(cat.data, lnk_base, "10i")
+            pos_rel = lnk_ptrs[pos_slot]
+            if pos_rel <= 0:
+                raise ValueError(f"Morph channel {channel} absent in CAT LNK table")
+            op1 = cat.op1_buffers.get(1)
+            if not op1 or not (0 <= bone_idx < len(op1)) or op1[bone_idx] < 0:
+                raise ValueError(f"CAT op1[1] bone {bone_idx} unmapped for morph channel {channel}")
+            obj_idx = op1[bone_idx]
+            targets: list[tuple[int, int, int | None, int, int, int, str]] = []
+            for slot, v1_key, v2_key, desc_off, kind in (
+                (pos_slot, "morph_vtx1_va", "morph_vtx2_va", 0x00, "position"),
+                (nrm_slot, "morph_nrm1_va", "morph_nrm2_va", 0x40, "normal"),
+            ):
+                if slot is None or lnk_ptrs[slot] <= 0:
+                    continue
+                blk = lnk_base + lnk_ptrs[slot]
+                n_s, map_rel, base_rel = unpack(cat.data, blk, "3I")
+                if sample is None:
+                    delta_off = None
+                else:
+                    if slot == pos_slot and not (0 <= sample < n_s):
+                        raise ValueError(f"Morph sample {sample} out of range (n={n_s})")
+                    if slot != pos_slot and not (0 <= sample < n_s):
+                        continue
+                    delta_off = blk + word(cat.data, blk + 0x0C + sample * 4)
+                targets.append((blk + map_rel, blk + base_rel, delta_off, prof[v1_key], prof[v2_key], desc_off, kind))
+        else:
+            obj_idx = _require_int_id(int(_obj_field(channel, "object_index")), "object_index")
+            table_off = _obj_field(channel, "table")
+            nrm_table_off = _obj_field(channel, "nrm_table")
+            map_offsets = _obj_field(channel, "map_offsets")
+            if not map_offsets:
+                raise ValueError("Structured morph channel requires non-empty 'map_offsets'")
+            base_offsets = _obj_field(channel, "base_offsets")
+            pos_origin = _obj_field(channel, "origin")
+            if pos_origin is None:
+                pos_origin = _obj_field(channel, "pos_origin")
+            if pos_origin is None:
+                pos_origin = _obj_field(channel, "offset")
+            if pos_origin is None:
+                pos_origin = (table_off - 0x0C) if table_off is not None and table_off >= 0x0C else cat.morph
+            nrm_origin = _obj_field(channel, "nrm_origin")
+            if nrm_origin is None:
+                nrm_origin = pos_origin
+            table_stride = int(_obj_field(channel, "table_stride", 4))
+
+            targets = []
+            for idx, (orig, v1_key, v2_key, desc_off, kind) in enumerate((
+                (pos_origin, "morph_vtx1_va", "morph_vtx2_va", 0x00, "position"),
+                (nrm_origin, "morph_nrm1_va", "morph_nrm2_va", 0x40, "normal"),
+            )):
+                if idx >= len(map_offsets) or not map_offsets[idx]:
+                    continue
+                map_off = int(map_offsets[idx])
+                if base_offsets is not None and idx < len(base_offsets) and base_offsets[idx] is not None:
+                    base_off = int(base_offsets[idx])
+                else:
+                    base_off = int(orig) + word(cat.data, int(orig) + 8)
+                if sample is None:
+                    delta_off = None
+                else:
+                    if sample < 0:
+                        raise ValueError(f"Morph sample {sample} out of range")
+                    tbl = table_off if idx == 0 or nrm_table_off is None else nrm_table_off
+                    if tbl is None:
+                        raise ValueError("Structured morph channel requires 'table' when sample is given")
+                    entry_off = tbl + sample * table_stride + (4 if idx == 1 and nrm_table_off is None and table_stride == 8 else 0)
+                    delta_off = int(orig) + word(cat.data, entry_off)
+                targets.append((map_off, base_off, delta_off, prof[v1_key], prof[v2_key], desc_off, kind))
+
+        if not (0 <= obj_idx < len(model.objects)) or not model.objects[obj_idx].streams:
+            raise ValueError(f"Morph target object {obj_idx} missing vertex stream")
+        stream = model.objects[obj_idx].streams[0]
+        if stream.stride != 32:
+            raise ValueError(f"Expected 32-byte vertex stream on object {obj_idx}, got stride {stream.stride}")
+        for map_off, base_off, delta_off, _, _, _, kind in targets:
+            _validate_lnk_map(cat.data, map_off, stream.count, kind)
+            if base_off < 0 or base_off >= len(cat.data):
+                raise ValueError(f"LNK {kind} base offset {base_off:#x} out of range")
+            if delta_off is not None and (delta_off < 0 or delta_off >= len(cat.data)):
+                raise ValueError(f"LNK {kind} delta offset {delta_off:#x} out of range")
+
         self._reset_ram()
         self._load_xpr(model.data)
         self._load_cat(cat.data)
         self.run(prof["bind_va"], (0, 0), eax=_XPR_BASE)
-
-        if isinstance(channel, int):
-            lnk_base = cat.morph + 0x20
-            lnk_ptrs = unpack(cat.data, lnk_base, "10i")
-            pos_rel = lnk_ptrs[6] if channel == 0 else lnk_ptrs[3]
-            if pos_rel <= 0:
-                raise ValueError(f"Morph channel {channel} absent in CAT LNK table")
-            pos_blk = lnk_base + pos_rel
-            n_samples, map_off = unpack(cat.data, pos_blk, "2I")
-            if not (0 <= sample < n_samples):
-                raise ValueError(f"Morph sample {sample} out of range (n={n_samples})")
-            sample_off = word(cat.data, pos_blk + 0x0C + sample * 4)
-            obj_idx = cat.op1_buffers.get(1, [0])[channel] if cat.op1_buffers.get(1) else 0
-            if obj_idx < 0:
-                obj_idx = 0
-            stream = model.objects[obj_idx].streams[0]
-            obj_va = word(bytes(self.u.mem_read(prof["slot_xpr_objs_va"] + obj_idx * 4, 4)), 0)
-            self.u.mem_write(
-                _SCRATCH_DESC_VA,
-                struct.pack("<5I", 0, _CAT_BASE + pos_blk + map_off, _CAT_BASE + pos_blk + sample_off, 0, obj_va),
-            )
-            self.run(prof["morph_vtx1_va"], eax=_SCRATCH_DESC_VA)
-
-            if channel == 0 and lnk_ptrs[7] > 0:
-                nrm_blk = lnk_base + lnk_ptrs[7]
-                n_nrm, nrm_map_off = unpack(cat.data, nrm_blk, "2I")
-                if sample < n_nrm:
-                    nrm_sample_off = word(cat.data, nrm_blk + 0x0C + sample * 4)
-                    self.u.mem_write(
-                        _SCRATCH_DESC_VA + 0x40,
-                        struct.pack(
-                            "<5I",
-                            0,
-                            _CAT_BASE + nrm_blk + nrm_map_off,
-                            _CAT_BASE + nrm_blk + nrm_sample_off,
-                            0,
-                            obj_va,
-                        ),
-                    )
-                    self.run(prof["morph_nrm1_va"], eax=_SCRATCH_DESC_VA + 0x40)
-            return bytes(self._xpr_buf[stream.vertex_offset:stream.vertex_offset + stream.count * stream.stride])
-
-        # Structured DOA2U-style channel object
-        obj_idx = _obj_field(channel, "object_index")
-        table_off = _obj_field(channel, "table")
-        map_offsets = _obj_field(channel, "map_offsets")
-        stream = model.objects[obj_idx].streams[0]
         obj_va = word(bytes(self.u.mem_read(prof["slot_xpr_objs_va"] + obj_idx * 4, 4)), 0)
-        map_va = _CAT_BASE + map_offsets[0]
-        vtx_rel = word(cat.data, table_off + sample * 8)
-        self.u.mem_write(_SCRATCH_DESC_VA, struct.pack("<5I", 0, map_va, _CAT_BASE + cat.apv + vtx_rel, 0, obj_va))
-        self.run(prof["morph_vtx1_va"], eax=_SCRATCH_DESC_VA)
+        for map_off, base_off, delta_off, v1_va, v2_va, desc_off, kind in targets:
+            self._apply_morph_target(
+                cat.data,
+                map_off,
+                base_off,
+                delta_off,
+                obj_va,
+                stream.count,
+                weight,
+                v1_va,
+                v2_va,
+                _SCRATCH_DESC_VA + desc_off,
+                kind,
+            )
         return bytes(self._xpr_buf[stream.vertex_offset:stream.vertex_offset + stream.count * stream.stride])
 
     def soft_mesh(self, cat: Doa3Cat, config, translation, nodes: bytes, initial: bytes) -> tuple[bytes, bytes]:
@@ -727,10 +851,14 @@ class Machine:
             t = [float(v) * sign for v in translation]
             self.u.mem_write(bank + bone_idx * 64, struct.pack("<16f", 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, *t, 1))
 
-        # 0x0438C0 writes initialized nodes before 0x0439A5 (call 0x043CC0/0x043D80), then calls 0x03CF50.
+        # 0x0438C0 writes initialized nodes before soft_mesh_reset_end_va (0x0439A5), then calls 0x03CF50.
+        reset_end_va = prof["soft_mesh_reset_end_va"]
         self.put(_SP_TOP, _HALT_VA, _SCRATCH_DESC_VA)
         self.u.reg_write(self._reg.UC_X86_REG_ESP, _SP_TOP)
-        self.u.emu_start(prof["soft_step_va"], 0x000439A5, count=8_000_000)
+        self.u.emu_start(prof["soft_step_va"], reset_end_va, count=8_000_000)
+        eip = self.u.reg_read(self._reg.UC_X86_REG_EIP)
+        if eip != reset_end_va:
+            raise RuntimeError(f"soft_mesh reset stopped at {eip:#x} instead of {reset_end_va:#x}")
         reset = bytes(self.u.mem_read(_SCRATCH_POINTS_VA, len(nodes)))
 
         self.u.mem_write(_SCRATCH_POINTS_VA, nodes)
@@ -756,6 +884,14 @@ class Machine:
         """Execute native `0x03CF50` smooth vertex-normal reconstruction on `initial` VB."""
         prof = self.profile
         cnt, _res, *ptrs = unpack(cat.data, pointer, "2H5I")
+        scratch_size = prof["normals_scratch_size"]
+        if cnt * 16 > scratch_size:
+            raise ValueError(f"NormalProgram count {cnt} exceeds scratch capacity ({scratch_size // 16})")
+        saved_scratch = (
+            bytes(self.u.mem_read(prof["normals_scratch_va"], scratch_size))
+            if preserve_scratch
+            else None
+        )
         self._reset_ram()
         self._load_cat(cat.data)
         obj_va, vb_len = self._prepare_stub_vbh(initial)
@@ -763,7 +899,9 @@ class Machine:
         phys_origin = _CAT_BASE + cat.physics
         for i, p in enumerate(ptrs):
             self.put(_CAT_BASE + pointer + 4 + i * 4, phys_origin + p if p else 0)
-        if not preserve_scratch:
+        if saved_scratch is not None:
+            self.u.mem_write(prof["normals_scratch_va"], saved_scratch)
+        else:
             for i in range(cnt):
                 xyz = (0.0, 0.0, 0.0) if scratch is None else scratch[i]
                 self.u.mem_write(prof["normals_scratch_va"] + i * 16, struct.pack("<4f", *xyz, 1.0))
@@ -855,6 +993,7 @@ class Machine:
         self.u.mem_write(prof["pose_stage_mode_va"], b"\x01")
         self.u.mem_write(0x005CB688, b"\x00")
         self.u.mem_write(prof["pose_freeze_flag_va"], b"\x00")
+        self.u.mem_write(prof["pose_no_terrain_flag_va"], b"\x01")
         self.u.mem_write(0x00C59862, b"\x00")
         self.u.mem_write(0x0059D068, struct.pack("<f", 1.0))
 
@@ -862,11 +1001,15 @@ class Machine:
         for offset, start in ((0x30, 3), (0x10, 6), (0x20, 9)):
             self.u.mem_write(pose_ptr + offset, struct.pack("<3i", *(_units(i) for i in range(start, start + 3))))
 
+        pelvis_y = float(sample[1])
         for limb_idx, start in enumerate((12, 20, 28, 36)):
             limb_va = pose_ptr + 0x40 + limb_idx * 0x28
-            self.u.mem_write(limb_va, struct.pack("<3f", *(float(sample[j]) for j in range(start, start + 3))))
             self.u.mem_write(
-                limb_va + 0x0C,
+                limb_va,
+                struct.pack("<3f", float(sample[start]), float(sample[start + 1]) - pelvis_y, float(sample[start + 2])),
+            )
+            self.u.mem_write(
+                limb_va + 0x10,
                 struct.pack("<3i", *(_units(j) for j in range(start + 3, start + 6))),
             )
             self.u.mem_write(limb_va + 0x20, struct.pack("<2i", _units(start + 6), _units(start + 7)))
