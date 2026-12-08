@@ -81,6 +81,8 @@ bool BuildOne(const Costume& c, const ReadEntry& read_entry, suitconv::slim::Res
   bool ok = false;
   try {
     ok = suitconv::slim::SlimCopies(c.name, tpr, cat, tpr, cat, suitconv::slim::CopyMode::kSlim, &built, &error);
+    // the copies' decl flags as every retail costume sets them (Kyoto in Bloom / dinosaur stage water reflections)
+    if (ok) ok = suitconv::slim::RetailDeclFlags(&built, &error);
   } catch (const std::exception& e) {  // SlimCopies promises not to throw; this is the game's start-up (Task 6 M7)
     ok = false;
     error = std::string("unexpected error: ") + e.what();

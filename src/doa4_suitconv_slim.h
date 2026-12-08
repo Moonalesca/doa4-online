@@ -54,6 +54,19 @@ bool SlimCopies(std::string_view name, std::span<const uint8_t> tpr, std::span<c
                 std::span<const uint8_t> ref_tpr, std::span<const uint8_t> ref_cat, CopyMode mode, Result* out,
                 std::string* error);
 
+// Kyoto in Bloom / dinosaur stage water (not the Python tool's: runs after SlimCopies, which stays byte for byte the
+// Python tool's). Sets two decl head words of every copy object (the objects of the 0x02 and 0x04 groups of the type-2
+// map) the way all 16 retail gameplay costumes checked set them (each goes through unchanged), where the Python tool
+// does not:
+//  - head[6], the number of texture-coordinate sets: 0 on a shadow (0x04) copy, whose vertex is a bare position (the
+//    tool writes 1);
+//  - head[8], a per-body-part flag: a copy carries the value of the main-group objects of its code (set when any decl
+//    of any of them has it), where the tool writes 0 on every copy.
+// The likely cause of neither fighter's reflection showing on the two stages whose water the fighters stand in when one
+// wore a costume with built copies (not yet confirmed in the game). Everything else in the files is unchanged (the .cat
+// is not touched). True = done (*r updated); false = *error says why and *r is unchanged. Never throws.
+bool RetailDeclFlags(Result* r, std::string* error);
+
 // ---------------------------------------------------------------- grid (Task 4, bodies in doa4_suitconv_slimgrid.cpp)
 // slim.py: origin, merge, count, choose_h. A corner carries a source identity (vid), a position and an opaque payload
 // index; a key is an opaque integer id given by the caller (it only names the bucket: output order is the keys'

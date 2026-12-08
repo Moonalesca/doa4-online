@@ -23,8 +23,10 @@ namespace doa4::suitconv {
 // 10c) the 24 extra suits, so a 34-suit import of an older build gets the line too. The oracles' manifests carry their own
 // word (oracle_040's says "converter x040-oracle"), so the gated oracle comparisons treat the converter line as their one
 // exception. The online checksum (suits::ImportChecksum) never reads it. proto-2c (issue #24) adds the reflection and
-// shadow copies to every suit, so proto-2b imports are told to re-import.
-inline constexpr std::string_view kConverterWord = "proto-2c";
+// shadow copies to every suit, so proto-2b imports are told to re-import. proto-2d sets the copies' decl flags the retail
+// way (slim::RetailDeclFlags: both fighters' reflections vanished on the Kyoto in Bloom and dinosaur stage water), so
+// proto-2c imports are told to re-import too.
+inline constexpr std::string_view kConverterWord = "proto-2d";
 
 // A cooperative cancel flag, shared by the caller and the converter's worker threads.
 class CancelToken {

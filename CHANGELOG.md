@@ -36,7 +36,14 @@
     **Import the swimsuits again** to get them: imports made before this show the "built by an older importer" note.
     A suit whose copies cannot be built is still imported, without them, and the import log names it ("reflection and
     shadow copies not built").
-  - Not yet fixed: reflections on the Kyoto in Bloom and dinosaur stages' water, and the swimsuits' missing physics.
+  - **Kyoto in Bloom and dinosaur stage water:** the reflection and shadow copies built for the extras costumes and the
+    DOAX2 swimsuits now set two model settings the way every retail costume does (the shadow copies said they had a
+    texture they don't have, and every copy dropped a per-body-part setting its costume part carries). This is the likely
+    reason neither fighter showed a reflection on the two stages whose water the fighters stand in. The extras costumes are
+    rebuilt at start-up by themselves; **import the swimsuits again** (the "built by an older importer" note shows).
+    Not yet tested in the game. DOA2U outfits have no reflection copies at all yet, so a fight with one there may still
+    lose its reflections.
+  - Not yet fixed: the swimsuits' missing physics.
 
 ## 0.4.0 (2026-12-05)
 
