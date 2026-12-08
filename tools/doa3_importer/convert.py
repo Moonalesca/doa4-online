@@ -758,3 +758,30 @@ def convert_routes(
             use_pool=use_pool,
         )
     return reports
+
+
+def build_recipes(data_dir=None):
+    """Return `(recipes, left_out)` loaded from `<data_dir>/doa3-recipes.json` (all 95 playable DOA3 models)."""
+    import copy
+
+    if data_dir is None:
+        from . import DATA_DIR
+        data_dir = DATA_DIR
+    path = os.path.join(os.path.abspath(data_dir), "doa3-recipes.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise ImportRefused(path, f"could not read recipes JSON ({exc})") from exc
+    if isinstance(raw, dict):
+        recipes = raw.get("recipes")
+        left_out = raw.get("left_out", [])
+    elif isinstance(raw, list):
+        recipes = raw
+        left_out = []
+    else:
+        raise ImportRefused(path, "doa3-recipes.json must hold a dict or list")
+    if not isinstance(recipes, list) or not isinstance(left_out, list):
+        raise ImportRefused(path, "doa3-recipes.json recipes and left_out must be lists")
+    return copy.deepcopy(recipes), copy.deepcopy(left_out)
+

@@ -712,7 +712,10 @@ def _wrap_arm_roll_module():
                 if points is None or not len(points):
                     bounds.append(None)
                     continue
-                _, ix = np.where(np.linalg.norm(points[:, None] - arm_rest[None], axis=2) < 1e-4)
+                dists = np.linalg.norm(points[:, None] - arm_rest[None], axis=2)
+                _, ix = np.where(dists < 1e-4)
+                if not len(ix):
+                    _, ix = np.where(dists < 1e-3)
                 if not len(ix):
                     raise ArmRollUnsupported("No shared shoulder/upper-arm or elbow/upper-arm collar")
                 bounds.append(arm_rest[ix, 0])
