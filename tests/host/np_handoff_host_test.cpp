@@ -337,7 +337,7 @@ static const NotCarried kSdkNotCarried[] = {
 // doa4_colour_costumes_dir (colour costumes, plan D1): not carried, host-only; it names a folder on this PC, and what a
 // session reads from that folder changes texture bytes only (every colour entry is overlaid with its file or a stand-in
 // of the same size, and the table rows are compiled in), so the two PCs' tables are equal whatever each one's folder is.
-static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_import_pending", "doa4_show_fps", "doa4_show_hitboxes", "doa4_freecam_enabled", "doa4_freecam_pad_binds", "doa4_freecam_key_binds", "doa4_skip_intro", "doa4_discord_status", "doa4_update_notice", "doa4_idle_waits", "doa4_low_latency_sync", "doa4_disable_native_msaa", "doa4_photo_auto","doa4_photo_dir", "doa4_photo_format", "doa4_user_data",
+static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_import_pending", "doa4_show_fps", "doa4_show_hitboxes", "doa4_freecam_enabled", "doa4_freecam_look_sens", "doa4_freecam_pad_binds", "doa4_freecam_key_binds", "doa4_skip_intro", "doa4_discord_status", "doa4_update_notice", "doa4_idle_waits", "doa4_low_latency_sync", "doa4_disable_native_msaa", "doa4_photo_auto","doa4_photo_dir", "doa4_photo_format", "doa4_user_data",
                                               "doa4_colour_costumes_dir",
                                               // never carried: a window setting of this PC (the fullscreen hotkey's mode)
                                               "doa4_fullscreen_last",

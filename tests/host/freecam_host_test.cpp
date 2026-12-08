@@ -35,6 +35,7 @@ void TestBeginAndTargetRoundTrip() {
   CHECK(Near(cam.position[1], 2.0f));
   CHECK(Near(cam.position[2], -5.0f));
   CHECK(Near(cam.focus, 10.0f));
+  CHECK(kSpeedScale >= 1.2f);
   CHECK(Near(cam.speed, 10.0f * kSpeedScale));
   CHECK(Near(cam.fov, 0.5f));
   CHECK(Near(cam.roll, 0.25f));
@@ -139,6 +140,24 @@ void TestLookPitchClampZoomAndRollWrap() {
   StepCamera(&narrow, mouse, 0.016f);
   CHECK(Near(wide.heading, -0.2f));
   CHECK(Near(narrow.heading, -0.1f));
+
+  // Look sensitivity scales both stick/key look and mouse turn, clamped to [kLookSensMin, kLookSensMax].
+  CameraState base{}, fast_look{}, clamped_look{};
+  CHECK(BeginFromView(&base, eye, tgt, 1.0f, 0.0f));
+  CHECK(BeginFromView(&fast_look, eye, tgt, 1.0f, 0.0f));
+  CHECK(BeginFromView(&clamped_look, eye, tgt, 1.0f, 0.0f));
+  CameraInput l1{};
+  l1.look[0] = 0.5f;
+  l1.look_sensitivity = 1.0f;
+  StepCamera(&base, l1, 0.02f);
+  CameraInput l2 = l1;
+  l2.look_sensitivity = 2.0f;
+  StepCamera(&fast_look, l2, 0.02f);
+  CHECK(Near(fast_look.heading, base.heading * 2.0f));
+  CameraInput l3 = l1;
+  l3.look_sensitivity = 100.0f;  // clamps to kLookSensMax
+  StepCamera(&clamped_look, l3, 0.02f);
+  CHECK(Near(clamped_look.heading, base.heading * kLookSensMax));
 }
 
 void TestNormalizeStickAndTrigger() {
@@ -166,7 +185,7 @@ int main() {
   TestLookPitchClampZoomAndRollWrap();
   TestNormalizeStickAndTrigger();
   if (g_failures != 0) {
-    std::fprintf(stderr, "FAILED: %d/%d checks failed\n", g_failures, g_checks);
+    std::fprintf(stderr, "FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;
   }
   std::printf("PASSED: %d checks, 0 failures\n", g_checks);

@@ -15,11 +15,16 @@ inline constexpr float kFovMin = 0.05f;
 inline constexpr float kFovMax = 2.6f;
 inline constexpr float kPitchLimit = 1.55f;
 inline constexpr float kBoostScale = 4.0f;
-inline constexpr float kSpeedScale = 0.5f;
+inline constexpr float kSpeedScale = 1.25f;
 inline constexpr float kMaxStepSeconds = 0.05f;
 inline constexpr float kStickDeadzone = 0.15f;
 inline constexpr float kTriggerDeadzone = 0.05f;
-inline constexpr float kMouseRadiansPerPixel = 0.004f;
+inline constexpr float kMouseRadiansPerPixel = 0.0055f;
+inline constexpr float kLookSensMin = 0.25f;
+inline constexpr float kLookSensMax = 3.0f;
+inline constexpr int kLookSensPercentMin = 25;
+inline constexpr int kLookSensPercentMax = 300;
+inline constexpr int kLookSensPercentDefault = 100;
 
 struct CameraState {
   float position[3]{};
@@ -37,6 +42,7 @@ struct CameraInput {
   float turn[2]{};  // instant yaw/pitch delta in radians (mouse drag)
   float zoom = 0.0f;  // positive narrows FOV (zoom in)
   float roll = 0.0f;  // positive rolls right
+  float look_sensitivity = 1.0f;  // multiplier in [kLookSensMin, kLookSensMax]
   bool fast = false;
 };
 

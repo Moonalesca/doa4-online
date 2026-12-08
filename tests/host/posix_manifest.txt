@@ -57,6 +57,9 @@ doa2u_importer_get | tests/host/doa2u_importer_get_host_test.cpp src/doa4_doa2u_
 doa2u_select | tests/host/doa2u_select_host_test.cpp src/doa4_doa2u_select.cpp | -D_GLIBCXX_ASSERTIONS
 extras | tests/host/extras_host_test.cpp src/doa4_extras.cpp src/doa4_unlocks.cpp src/doa4_backup.cpp |
 file_rows | tests/host/file_rows_host_test.cpp src/doa4_file_rows.cpp |
+freecam | tests/host/freecam_host_test.cpp src/doa4_freecam.cpp | -D_GLIBCXX_ASSERTIONS
+freecam_binds | tests/host/freecam_binds_host_test.cpp src/doa4_freecam_binds.cpp src/doa4_freecam_state.cpp | -D_GLIBCXX_ASSERTIONS
+freecam_state | tests/host/freecam_state_host_test.cpp src/doa4_freecam_state.cpp | -D_GLIBCXX_ASSERTIONS
 graphics | tests/host/graphics_host_test.cpp src/doa4_graphics.cpp |
 hitboxes | tests/host/hitboxes_host_test.cpp src/doa4_hitboxes.cpp |
 idle_wait | tests/host/idle_wait_host_test.cpp |

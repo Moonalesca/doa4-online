@@ -27,9 +27,12 @@ REXCVAR_DEFINE_BOOL(doa4_show_fps, false, "DOA4", "Show frames per second over t
 REXCVAR_DEFINE_BOOL(doa4_show_hitboxes, false, "DOA4",
                     "Show live hitboxes (red) and hurtboxes (yellow) during matches (local overlay only)");
 
-// Controls tab: Free Camera mode enable toggle and remappable controller/keyboard binds. Host-only: never carried.
-REXCVAR_DEFINE_BOOL(doa4_freecam_enabled, false, "DOA4",
+// Controls tab: Free Camera mode enable toggle, look sensitivity, and remappable controller/keyboard binds. Host-only: never carried.
+REXCVAR_DEFINE_BOOL(doa4_freecam_enabled, true, "DOA4",
                     "Enable Free Camera mode keybinds (offline only; disabled during online play)");
+REXCVAR_DEFINE_INT32(doa4_freecam_look_sens, 100, "DOA4",
+                     "Free Camera look sensitivity percentage (25-300; 100 = default)")
+    .range(25, 300);
 REXCVAR_DEFINE_STRING(doa4_freecam_pad_binds, "", "DOA4",
                       "Free Camera controller binding overrides (action=button,...; empty = defaults)");
 REXCVAR_DEFINE_STRING(doa4_freecam_key_binds, "", "DOA4",

@@ -69,8 +69,9 @@ struct RuntimeState {
   SceneSnapshot last_scene{};
   PadBindTable pad_binds = DefaultPadBinds();
   KeyBindTable key_binds = DefaultKeyBinds();
-  bool feature_enabled = false;
+  bool feature_enabled = true;
   bool session_locked = false;
+  float look_sensitivity = 1.0f;
 
   std::function<void()> photo_cb;
 
@@ -172,6 +173,7 @@ CameraInput BuildCombinedInputLocked() {
 
   in.turn[0] = g_rt.pending_mouse_yaw;
   in.turn[1] = g_rt.pending_mouse_pitch;
+  in.look_sensitivity = g_rt.look_sensitivity;
   g_rt.pending_mouse_yaw = 0.0f;
   g_rt.pending_mouse_pitch = 0.0f;
   return in;
@@ -243,10 +245,12 @@ void SetMenuSuspended(bool suspended) {
 
 void ReloadSettingsFromCvars() {
   const bool enabled = rex::cvar::Query<bool>("doa4_freecam_enabled");
+  const int32_t sens_pct = rex::cvar::Query<int32_t>("doa4_freecam_look_sens");
   const std::string pad_str = rex::cvar::Query<std::string>("doa4_freecam_pad_binds");
   const std::string key_str = rex::cvar::Query<std::string>("doa4_freecam_key_binds");
   std::lock_guard<std::mutex> lk(g_rt.mu);
   g_rt.feature_enabled = enabled;
+  g_rt.look_sensitivity = std::clamp(float(sens_pct) / 100.0f, kLookSensMin, kLookSensMax);
   g_rt.pad_binds = ParsePadBinds(pad_str);
   g_rt.key_binds = ParseKeyBinds(key_str);
   if (!enabled && g_rt.session.active()) {

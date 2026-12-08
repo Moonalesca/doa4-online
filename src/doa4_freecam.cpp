@@ -9,7 +9,7 @@ namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kTwoPi = 2.0f * kPi;
-constexpr float kLookRateRadPerSec = 2.0f;  // at FOV = 1 rad
+constexpr float kLookRateRadPerSec = 3.0f;  // at FOV = 1 rad, sensitivity = 1.0
 constexpr float kZoomRateLogPerSec = 1.2f;
 constexpr float kRollRateRadPerSec = 1.5f;
 constexpr float kMinFocus = 0.001f;
@@ -47,7 +47,7 @@ bool BeginFromView(CameraState* out, const float eye[3], const float target[3],
   out->fov = std::clamp(fov, kFovMin, kFovMax);
   out->roll = WrapPi(roll);
   out->focus = dist;
-  out->speed = std::max(0.5f, dist * kSpeedScale);
+  out->speed = std::max(1.25f, dist * kSpeedScale);
   return true;
 }
 
@@ -62,10 +62,14 @@ void StepCamera(CameraState* cam, const CameraInput& in, float dt_seconds) {
 
   // Look: heading grows turning left (+X), so positive right-turn subtracts heading.
   const float fov_scale = cam->fov;
-  const float d_yaw = (std::isfinite(in.look[0]) ? in.look[0] * kLookRateRadPerSec * dt : 0.0f) +
-                      (std::isfinite(in.turn[0]) ? in.turn[0] : 0.0f);
-  const float d_pitch = (std::isfinite(in.look[1]) ? in.look[1] * kLookRateRadPerSec * dt : 0.0f) +
-                        (std::isfinite(in.turn[1]) ? in.turn[1] : 0.0f);
+  const float sens = std::clamp(std::isfinite(in.look_sensitivity) ? in.look_sensitivity : 1.0f,
+                                kLookSensMin, kLookSensMax);
+  const float d_yaw = ((std::isfinite(in.look[0]) ? in.look[0] * kLookRateRadPerSec * dt : 0.0f) +
+                       (std::isfinite(in.turn[0]) ? in.turn[0] : 0.0f)) *
+                      sens;
+  const float d_pitch = ((std::isfinite(in.look[1]) ? in.look[1] * kLookRateRadPerSec * dt : 0.0f) +
+                         (std::isfinite(in.turn[1]) ? in.turn[1] : 0.0f)) *
+                        sens;
   cam->heading = WrapPi(cam->heading - d_yaw * fov_scale);
   cam->pitch = std::clamp(cam->pitch + d_pitch * fov_scale, -kPitchLimit, kPitchLimit);
 

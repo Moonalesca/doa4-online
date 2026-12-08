@@ -300,6 +300,6 @@ int main() {
   TestPlacementAndRejection();
   TestFull25ThreadSimulation();
   TestTimeoutStandsDownWithoutDeadlock();
-  std::printf("PASSED: %d checks, %d failures\n", g_checks, g_fails);
+  std::printf("%s: %d checks, %d failures\n", g_fails ? "FAILED" : "PASSED", g_checks, g_fails);
   return g_fails == 0 ? 0 : 1;
 }

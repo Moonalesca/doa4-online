@@ -294,7 +294,7 @@ int main() {
   TestMenuSuspendPreservesShotAndDisableRestores();
   TestPausedStepAt2xDoesNotDoubleStep();
   if (g_failures != 0) {
-    std::fprintf(stderr, "FAILED: %d/%d checks failed\n", g_failures, g_checks);
+    std::fprintf(stderr, "FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;
   }
   std::printf("PASSED: %d checks, 0 failures\n", g_checks);

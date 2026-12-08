@@ -48,6 +48,7 @@
 #include "doa4_display.h"
 #include "doa4_doa2u_import_view.h"
 #include "doa4_extras_copies.h"
+#include "doa4_freecam.h"
 #include "doa4_freecam_binds.h"
 #include "doa4_freecam_runtime.h"
 #include "doa4_gamefiles.h"
@@ -902,6 +903,8 @@ float MenuDialog::WidestRow() {
   w.push_back(button("Reset keyboard"));
   // Free Camera section in Controls tab.
   w.push_back(row({toggle("Enable Free Camera (offline only)"), text("(disabled during online sessions)")}));
+  w.push_back(row({text("Look sensitivity"), display::MenuPx(kVolumeSliderWidth, ImGui::GetFontSize()),
+                   button("Reset")}));
   {
     const float fc_col0 = display::MenuPx(170.0f, ImGui::GetFontSize());
     w.push_back(fc_col0 + row({button(kPadListenText), button("L3+R3"), button(kHotkeysClear)}) +
@@ -1367,6 +1370,40 @@ void MenuDialog::DrawFreeCameraSection() {
     ImGui::SameLine();
     ImGui::TextDisabled("(disabled during online sessions)");
   }
+
+  // Look sensitivity slider (live-updating while dragging, persisted on release).
+  ImGui::PushID("freecam_look_sens");
+  int look_sens = rex::cvar::Query<int32_t>("doa4_freecam_look_sens");
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted("Look sensitivity");
+  ImGui::SameLine();
+  ImGui::SetNextItemWidth(display::MenuPx(kVolumeSliderWidth, ImGui::GetFontSize()));
+  if (ImGui::SliderInt("##look_sens", &look_sens, freecam::kLookSensPercentMin,
+                       freecam::kLookSensPercentMax, "%d %%", ImGuiSliderFlags_AlwaysClamp)) {
+    if (rex::cvar::SetFlagByName("doa4_freecam_look_sens", std::to_string(look_sens))) {
+      freecam::runtime::ReloadSettingsFromCvars();
+    } else {
+      status_ = fmt::format("Could not set doa4_freecam_look_sens to {}.", look_sens);
+    }
+  }
+  if (ImGui::IsItemDeactivatedAfterEdit() && !online_locked) {
+    const int saved_sens = rex::cvar::Query<int32_t>("doa4_freecam_look_sens");
+    std::string error = SaveTomlKey(host_.config_path, "doa4_freecam_look_sens", std::to_string(saved_sens));
+    if (error.empty()) {
+      status_.clear();
+      REXLOG_INFO("[doa4][FREECAM] doa4_freecam_look_sens = {} saved", saved_sens);
+    } else {
+      status_ = "Could not save settings: " + error;
+    }
+  }
+  ImGui::SameLine();
+  if (ImGui::Button("Reset")) {
+    if (SetPresentationSetting("doa4_freecam_look_sens",
+                               std::to_string(freecam::kLookSensPercentDefault), false)) {
+      freecam::runtime::ReloadSettingsFromCvars();
+    }
+  }
+  ImGui::PopID();
 
   rex::netplay::IHidTitleControl* hid = HidControl();
   const rex::netplay::RawPadReading reading =

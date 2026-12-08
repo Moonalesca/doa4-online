@@ -2,6 +2,8 @@
 
 #include <imgui.h>
 
+#include <algorithm>
+#include <cmath>
 #include <string>
 
 #include "doa4_display.h"
@@ -33,16 +35,20 @@ void FreeCamOverlayDialog::OnDraw(ImGuiIO& io) {
       ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
       ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus;
 
-  const float font = ImGui::GetFontSize();
-  const float pad_xy = display::MenuPx(10.0f, font);
-  const float margin = display::MenuPx(14.0f, font);
+  const float base_font = ImGui::GetStyle().FontSizeBase;
+  const float res_scale = std::clamp(io.DisplaySize.y / 720.0f, 1.0f, 2.5f);
+  const float status_px = std::round(base_font * 1.65f * res_scale);
+  const float legend_px = std::round(base_font * 1.20f * res_scale);
+  const float margin = display::MenuPx(14.0f, legend_px);
 
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, display::MenuPx(6.0f, font));
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad_xy, display::MenuPx(6.0f, font)));
-  ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.06f, 0.07f, 0.09f, 0.72f));
-  ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.45f, 0.75f, 0.95f, 0.45f));
+  ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.06f, 0.07f, 0.09f, 0.78f));
+  ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.45f, 0.75f, 0.95f, 0.55f));
 
-  // 1. Top-center status pill.
+  // 1. Top-center status pill (larger font for easy at-a-glance reading).
+  ImGui::PushFont(nullptr, status_px);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, display::MenuPx(6.0f, status_px));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                      ImVec2(display::MenuPx(12.0f, status_px), display::MenuPx(7.0f, status_px)));
   ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, margin), ImGuiCond_Always,
                           ImVec2(0.5f, 0.0f));
   if (ImGui::Begin("##doa4_freecam_status", nullptr, kFlags)) {
@@ -51,14 +57,20 @@ void FreeCamOverlayDialog::OnDraw(ImGuiIO& io) {
     ImGui::TextColored(status_col, "%s", view.status_line.c_str());
   }
   ImGui::End();
+  ImGui::PopStyleVar(2);
+  ImGui::PopFont();
 
-  // 2. Bottom-left compact controls legend.
+  // 2. Bottom-left controls legend (larger font scaled with display height).
+  ImGui::PushFont(nullptr, legend_px);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, display::MenuPx(6.0f, legend_px));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                      ImVec2(display::MenuPx(10.0f, legend_px), display::MenuPx(7.0f, legend_px)));
   ImGui::SetNextWindowPos(ImVec2(margin, io.DisplaySize.y - margin), ImGuiCond_Always,
                           ImVec2(0.0f, 1.0f));
   if (ImGui::Begin("##doa4_freecam_controls", nullptr, kFlags)) {
     const ImVec4 key_col(1.0f, 0.86f, 0.42f, 1.0f);
-    const ImVec4 act_col(0.92f, 0.94f, 0.97f, 1.0f);
-    const float col_w = display::MenuPx(120.0f, font);
+    const ImVec4 act_col(0.94f, 0.96f, 0.99f, 1.0f);
+    const float col_w = display::MenuPx(130.0f, legend_px);
     if (ImGui::BeginTable("freecam_hud_tbl", 2, ImGuiTableFlags_SizingFixedFit)) {
       ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthFixed, col_w);
       ImGui::TableSetupColumn("Action");
@@ -73,9 +85,10 @@ void FreeCamOverlayDialog::OnDraw(ImGuiIO& io) {
     }
   }
   ImGui::End();
+  ImGui::PopStyleVar(2);
+  ImGui::PopFont();
 
   ImGui::PopStyleColor(2);
-  ImGui::PopStyleVar(2);
 }
 
 }  // namespace doa4
