@@ -526,6 +526,9 @@ func TestLoadSettingsPromosAndValidation(t *testing.T) {
 		p.PopupText == "" || p.NikkiGrantText == "" || p.NikkiPickText == "" {
 		t.Errorf("deploy/d4ro.json holiday-2026 = %+v", p)
 	}
+	if !reflect.DeepEqual(deploy.BoardExcludedPlayers, []uint32{140, 431}) {
+		t.Errorf("deploy/d4ro.json board_excluded_players = %v, want [140 431]", deploy.BoardExcludedPlayers)
+	}
 	if !reflect.DeepEqual(deploy.BoardExcludedNames, []string{"Tears", "MoistHoleFaggot"}) {
 		t.Errorf("deploy/d4ro.json board_excluded_names = %v, want [Tears MoistHoleFaggot]", deploy.BoardExcludedNames)
 	}
