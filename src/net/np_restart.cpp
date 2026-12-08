@@ -235,6 +235,26 @@ RelaunchPlan PlanRelaunch(const std::wstring& command_line, unsigned long parent
   return plan;
 }
 
+fs::path ResolveRelaunchExe(const fs::path& exe) {
+  if (exe.empty()) return exe;
+  std::string name = Text(exe.filename());
+  const std::string original = name;
+  constexpr std::string_view kDeleted = " (deleted)";
+  if (name.size() > kDeleted.size() && name.compare(name.size() - kDeleted.size(), kDeleted.size(), kDeleted) == 0) {
+    name.resize(name.size() - kDeleted.size());
+  }
+  for (std::string_view suffix : {".old", ".dev"}) {
+    if (name.size() > suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+      name.resize(name.size() - suffix.size());
+      break;
+    }
+  }
+  if (name == original || name.empty()) return exe;
+  const fs::path candidate = exe.parent_path() / fs::path(std::u8string(name.begin(), name.end()));
+  std::error_code ec;
+  return fs::is_regular_file(candidate, ec) ? candidate : exe;
+}
+
 #if defined(_WIN32)
 bool Relaunch(const fs::path* handoff, bool after_session, std::string* error) {
   wchar_t exe[MAX_PATH];
@@ -319,7 +339,7 @@ std::vector<char*> PointerList(std::vector<std::string>& strings) {
 
 bool Relaunch(const fs::path* handoff, bool after_session, std::string* error) {
   std::error_code ec;
-  const std::string exe = fs::read_symlink("/proc/self/exe", ec).string();
+  const std::string exe = ResolveRelaunchExe(fs::read_symlink("/proc/self/exe", ec)).string();
   std::vector<std::string> args = OwnArguments();
   if (exe.empty() || args.empty()) {
     *error = "cannot find the game's executable";
