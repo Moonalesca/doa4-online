@@ -294,6 +294,10 @@ REX_HOOK_RAW(sub_824A6BC8) {
   }
 
   if (!is_open) {
+    if (LoadU32(base, kProfilePtrAddr) == 0u) {
+      __imp__sub_824A6BC8(ctx, base);
+      return;
+    }
     const auto promo = doa4::rpo::live::NextPendingPromoPopup();
     if (!promo) {
       __imp__sub_824A6BC8(ctx, base);
@@ -319,13 +323,14 @@ REX_HOOK_RAW(sub_824A6BC8) {
       grant_cash = g_popup.zack_cash;
       g_popup = {};
     }
+    const uint32_t profile = LoadU32(base, kProfilePtrAddr);
     if (grant_cash > 0u) {
-      const uint32_t profile = LoadU32(base, kProfilePtrAddr);
-      if (profile != 0u) {
-        const uint64_t cur = LoadU64(base, profile + kProfileCashOff);
-        StoreU64(base, profile + kProfileCashOff, doa4::rpo::promos::AddZackCashClamped(cur, grant_cash));
-        TriggerProfileSave(ctx, base);
+      if (profile == 0u) {
+        return;
       }
+      const uint64_t cur = LoadU64(base, profile + kProfileCashOff);
+      StoreU64(base, profile + kProfileCashOff, doa4::rpo::promos::AddZackCashClamped(cur, grant_cash));
+      TriggerProfileSave(ctx, base);
     }
     if (!claimed_id.empty()) {
       doa4::rpo::live::CompletePromoPopup(claimed_id);
@@ -354,18 +359,22 @@ REX_HOOK_RAW(sub_824C0548) {
   using doa4::rpo::promos::ShopAction;
   switch (dec.action) {
     case ShopAction::kGrantLobby: {
-      if (dec.lobby_id >= 1u && dec.lobby_id <= 10u) {
-        StoreU32(base, profile + kProfileLobbiesOff, owned_mask | (1u << dec.lobby_id));
-        TriggerProfileSave(ctx, base);
-      }
-      if (!dec.nikki_text.empty()) {
-        {
-          std::lock_guard<std::mutex> lock(g_mu);
-          g_shop.nikki_greeting = dec.nikki_text;
+      // Only grant and show Nikki's greeting if the shop is in normal mode (0); defer if a milestone
+      // gift (2) or starter pick (1) is already active on this visit.
+      if (LoadU32(base, kShopModeAddr) == 0u) {
+        if (dec.lobby_id >= 1u && dec.lobby_id <= 10u) {
+          StoreU32(base, profile + kProfileLobbiesOff, owned_mask | (1u << dec.lobby_id));
+          TriggerProfileSave(ctx, base);
         }
-        WriteNikkiText(base, dec.nikki_text);
+        if (!dec.nikki_text.empty()) {
+          {
+            std::lock_guard<std::mutex> lock(g_mu);
+            g_shop.nikki_greeting = dec.nikki_text;
+          }
+          WriteNikkiText(base, dec.nikki_text);
+        }
+        doa4::rpo::live::CompletePromoLobby(dec.promo_id);
       }
-      doa4::rpo::live::CompletePromoLobby(dec.promo_id);
       break;
     }
     case ShopAction::kFreeFallbackPick: {

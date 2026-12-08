@@ -535,7 +535,11 @@ void Client::SetLocalCatalog(std::vector<uint8_t> bytes) {
 void Client::ClaimPromo(const std::string& id, uint8_t stage) {
   std::vector<uint8_t> body = wire::Encode(wire::PromoClaim{id, stage});
   if (body.empty()) return;
-  Post(wire::kTypePromoClaim, std::move(body));
+  std::lock_guard<std::mutex> l(mu_);
+  for (const auto& p : pending_promo_claims_) {
+    if (p.id == id && p.stage == stage) return;
+  }
+  pending_promo_claims_.push_back(PendingPromoClaim{id, stage, std::move(body), 0, {}});
 }
 
 bool Client::QueueStatsWrite(std::vector<uint8_t> body) {
@@ -789,6 +793,10 @@ void Client::FailWaitingLocked() {
   seq_to_ticket_.clear();
   post_seqs_.clear();
   out_.clear();
+  for (auto& p : pending_promo_claims_) {
+    p.inflight_seq = 0;
+    p.due_at = {};
+  }
 }
 
 // ---- the client thread ----
@@ -966,6 +974,19 @@ bool Client::HandleFrame(Conn* c, std::span<const uint8_t> bytes, End* end) {
       ++counters_.late_replies;
       return true;
     }
+    auto pc = std::find_if(pending_promo_claims_.begin(), pending_promo_claims_.end(),
+                           [req](const PendingPromoClaim& p) { return p.inflight_seq == req; });
+    if (pc != pending_promo_claims_.end()) {
+      if (type == wire::kTypeAck && (body[4] == 0 || body[4] == 2)) {
+        pending_promo_claims_.erase(pc);
+      } else {
+        pc->inflight_seq = 0;
+        pc->due_at = Clock::now() + std::chrono::milliseconds(cfg_.stats_retry_ms);
+      }
+      ++counters_.post_replies;
+      if (type == wire::kTypeAck && body[4] != 0) ++counters_.post_nonzero;
+      return true;
+    }
     auto ps = std::find(post_seqs_.begin(), post_seqs_.end(), req);
     if (ps != post_seqs_.end()) {
       post_seqs_.erase(ps);
@@ -1039,6 +1060,38 @@ Client::End Client::Serve(Conn* c) {
   std::vector<uint8_t> frame;
   while (true) {
     if (stop_.load()) return End::kStop;
+    // Durable promo claims: send any un-ACKed claims due now before draining out_ (so on reconnect they go before
+    // PROMO_LIST).
+    struct DueClaim {
+      std::string id;
+      uint8_t stage = 0;
+      std::vector<uint8_t> body;
+    };
+    std::vector<DueClaim> due_claims;
+    {
+      const auto now = Clock::now();
+      std::lock_guard<std::mutex> l(mu_);
+      for (const auto& p : pending_promo_claims_) {
+        if (p.inflight_seq == 0 && now >= p.due_at) {
+          due_claims.push_back(DueClaim{p.id, p.stage, p.body});
+        }
+      }
+    }
+    for (const auto& dc : due_claims) {
+      const uint32_t seq = c->send_seq + 1;
+      if (!QueueFrame(c, wire::kTypePromoClaim, dc.body)) {
+        std::lock_guard<std::mutex> l(mu_);
+        ++counters_.encode_failures;
+        continue;
+      }
+      std::lock_guard<std::mutex> l(mu_);
+      for (auto& p : pending_promo_claims_) {
+        if (p.id == dc.id && p.stage == dc.stage && p.inflight_seq == 0) {
+          p.inflight_seq = seq;
+          break;
+        }
+      }
+    }
     // requests: moved out under the lock, framed outside it, their seqs recorded under it again
     std::deque<Out> batch;
     {

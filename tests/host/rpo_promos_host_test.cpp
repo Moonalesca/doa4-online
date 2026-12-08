@@ -119,6 +119,35 @@ static void PromoStateLifecycle() {
   CHECK(st.DecideShopAction(1u << 1).action == pm::ShopAction::kNone);
 }
 
+static void LocallyClaimedSurvivesReconnectSnapshot() {
+  pm::PromoState st;
+  wire::Promos snap;
+  snap.zack_cash_pct = 150;
+  snap.items.push_back(MakePromo("holiday-2026",
+                                 wire::kPromoFlagPopupPending | wire::kPromoFlagLobbyPending,
+                                 8, 50000, "Happy Holidays!", "Welcome!", "Pick!"));
+  st.ApplyServerPromos(snap);
+  CHECK(st.NextPendingPopup().has_value());
+
+  // Claim Stage 1 locally; a subsequent reconnect snapshot with both flags still set must not re-arm the popup.
+  st.MarkPopupClaimed("holiday-2026");
+  st.ApplyServerPromos(snap);
+  CHECK(!st.NextPendingPopup().has_value());
+  auto d1 = st.DecideShopAction(1u << 1);
+  CHECK(d1.action == pm::ShopAction::kGrantLobby && d1.promo_id == "holiday-2026" && d1.lobby_id == 8u);
+
+  // Claim Stage 2 locally; a subsequent reconnect snapshot with both flags still set must not re-arm either stage.
+  st.MarkLobbyClaimed("holiday-2026");
+  st.ApplyServerPromos(snap);
+  CHECK(!st.NextPendingPopup().has_value());
+  CHECK(st.DecideShopAction(1u << 1).action == pm::ShopAction::kNone);
+
+  // Reset() clears the session claim memory so a fresh sign-in / new session starts clean.
+  st.Reset();
+  st.ApplyServerPromos(snap);
+  CHECK(st.NextPendingPopup().has_value() && st.NextPendingPopup()->id == "holiday-2026");
+}
+
 static void DecideShopActionRows() {
   // 1. Ignores promo when popup_pending is still true
   {
@@ -313,6 +342,7 @@ int main() {
   ScaleOnlineCashRows();
   AddZackCashClampedRows();
   PromoStateLifecycle();
+  LocallyClaimedSurvivesReconnectSnapshot();
   DecideShopActionRows();
   Utf8ToUtf16BeRows();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);

@@ -213,8 +213,9 @@ class Client {
   // encode_failures and leave the stored catalog unchanged). Sends CATALOG_SET immediately when link() == kUp, and
   // uploads it right after WELCOME on every reconnect.
   void SetLocalCatalog(std::vector<uint8_t> bytes);
-  // Server promos: encodes wire::PromoClaim{id, stage} and queues it via Post(kTypePromoClaim, body). Does nothing if
-  // encoding fails (empty body).
+  // Server promos: encodes wire::PromoClaim{id, stage} and tracks it for durable delivery (deduplicated by (id,
+  // stage)). Sent when link() == kUp and resent after WELCOME / reconnect before PROMO_LIST until acknowledged with
+  // ACK StatusOk (0) or StatusInvalid (2). Does nothing if encoding fails (empty body).
   void ClaimPromo(const std::string& id, uint8_t stage);
   // Task 16a: hands a STATS_WRITE body to the client's thread (see the header comment).
   bool QueueStatsWrite(std::vector<uint8_t> body);
@@ -251,6 +252,13 @@ class Client {
     uint32_t ticket = 0;  // 0 = a Post
     uint8_t type = 0;
     std::vector<uint8_t> body;
+  };
+  struct PendingPromoClaim {
+    std::string id;
+    uint8_t stage = 0;
+    std::vector<uint8_t> body;
+    uint32_t inflight_seq = 0;  // 0 = not yet sent on the current connection
+    Clock::time_point due_at{};
   };
 
   void Run();
@@ -315,6 +323,7 @@ class Client {
   std::deque<std::vector<uint8_t>> stats_in_;  // Task 16a: bodies handed over by QueueStatsWrite, not yet filed
   std::vector<uint8_t> local_catalog_;
   bool has_local_catalog_ = false;
+  std::vector<PendingPromoClaim> pending_promo_claims_;
 };
 
 }  // namespace doa4::rpo

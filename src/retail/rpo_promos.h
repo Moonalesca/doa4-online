@@ -58,8 +58,16 @@ class PromoState {
   void MarkLobbyClaimed(std::string_view id);
 
  private:
+  struct ClaimKey {
+    std::string id;
+    uint8_t stage = 0;
+  };
+  bool IsClaimed(std::string_view id, uint8_t stage) const;
+  void RecordClaimed(std::string_view id, uint8_t stage);
+
   uint16_t zack_cash_pct_ = wire::kMinZackCashPct;
   std::vector<wire::PromoItem> promos_;
+  std::vector<ClaimKey> claimed_;
 };
 
 }  // namespace doa4::rpo::promos

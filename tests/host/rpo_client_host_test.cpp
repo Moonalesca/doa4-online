@@ -2051,6 +2051,69 @@ void PromosAutoFetchAndClaim() {
   p.client.Stop();
 }
 
+// Durable PROMO_CLAIM: claims queued while disconnected or un-ACKed across a drop are delivered on reconnect before
+// PROMO_LIST, deduplicated by (id, stage), and cleared once ACKed (StatusOk or StatusInvalid).
+void PromosClaimDurableAcrossDisconnect() {
+  Pair p;
+  CHECK(p.Up([](ClientConfig* cfg) {
+    cfg->signin_wait_ms = 500;
+    cfg->reconnect_ms = {100, 100, 100, 100};
+  }));
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypePromoList) == 1; }, 1500));
+
+  // Case 1: ClaimPromo called while disconnected (and duplicated) is delivered once on reconnect before PROMO_LIST.
+  p.fake.set_silent_after_hello(true);
+  p.fake.CloseConn();
+  CHECK(WaitFor([&] { return p.client.link() == Client::Link::kDown; }, 1500));
+  p.client.ClaimPromo("holiday-2026", wire::kPromoStagePopup);
+  p.client.ClaimPromo("holiday-2026", wire::kPromoStagePopup);  // duplicate ignored
+  p.fake.set_silent_after_hello(false);
+  CHECK(WaitFor([&] { return p.client.signins() == 2; }, 3000));
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypePromoList) == 2; }, 1500));
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypePromoClaim) == 1; }, 1500));
+  {
+    const auto all = p.fake.received();
+    uint32_t claim_seq = 0, list_seq = 0;
+    for (const auto& r : all) {
+      if (r.conn == 2 && r.type == wire::kTypePromoClaim) claim_seq = r.seq;
+      if (r.conn == 2 && r.type == wire::kTypePromoList) list_seq = r.seq;
+    }
+    CHECK(claim_seq != 0 && list_seq != 0 && claim_seq < list_seq);
+    const auto claims = p.fake.promo_claims();
+    CHECK(claims.size() == 1 && claims[0].id == "holiday-2026" && claims[0].stage == wire::kPromoStagePopup);
+  }
+  CHECK(WaitFor([&] { return p.client.counters().post_replies >= 1; }, 1500));
+
+  // Case 2: ClaimPromo sent while connected, but TCP drops before ACK arrives -> resent on reconnect before PROMO_LIST.
+  p.fake.set_handler([](const Received& r) -> std::vector<Reply> {
+    if (r.type == wire::kTypePromoClaim && r.conn == 2) return {};
+    return FakeServer::DefaultReply(r);
+  });
+  p.client.ClaimPromo("holiday-2026", wire::kPromoStageLobby);
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypePromoClaim) == 2; }, 1500));
+  p.fake.CloseConn();
+  CHECK(WaitFor([&] { return p.client.signins() == 3; }, 3000));
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypePromoList) == 3; }, 1500));
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypePromoClaim) == 3; }, 1500));
+  {
+    const auto all = p.fake.received();
+    uint32_t claim_seq = 0, list_seq = 0;
+    for (const auto& r : all) {
+      if (r.conn == 3 && r.type == wire::kTypePromoClaim) claim_seq = r.seq;
+      if (r.conn == 3 && r.type == wire::kTypePromoList) list_seq = r.seq;
+    }
+    CHECK(claim_seq != 0 && list_seq != 0 && claim_seq < list_seq);
+  }
+
+  // Case 3: After ACK, a further reconnect does NOT resend already-ACKed claims.
+  CHECK(WaitFor([&] { return p.client.counters().post_replies >= 2; }, 1500));
+  p.fake.CloseConn();
+  CHECK(WaitFor([&] { return p.client.signins() == 4; }, 3000));
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypePromoList) == 4; }, 1500));
+  CHECK(p.fake.count_type(wire::kTypePromoClaim) == 3);
+  p.client.Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -2120,6 +2183,7 @@ int main() {
   CatalogPushesBounded64();
   CatalogInitialOversizeCleared();
   PromosAutoFetchAndClaim();
+  PromosClaimDurableAcrossDisconnect();
   std::printf("note: run took %lld ms\n", MsSince(t0));
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

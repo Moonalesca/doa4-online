@@ -11445,8 +11445,8 @@ def test_rpo_wire_vectors_inc(root):
     check(gen.generate(crlf).encode("ascii") == gen.generate(lf).encode("ascii") == fresh,
           "rpo_wire_vectors.inc: the CRLF and the LF vector file give the same .inc")
     check(b'\n    {"handshake.ping_frame", 0x43, 1, 41,\n' in fresh and b'{"handshake", ' not in fresh
-          and fresh.count(b"\n    {\"") == 40 + 2,
-          "rpo_wire_vectors.inc: the handshake entry is the two frame rows, not a message row (40 message rows)")
+          and fresh.count(b"\n    {\"") == 43 + 2,
+          "rpo_wire_vectors.inc: the handshake entry is the two frame rows, not a message row (43 message rows)")
     folder = os.path.join(root, "gen")
     os.makedirs(folder)
     src = os.path.join(folder, "v.json")

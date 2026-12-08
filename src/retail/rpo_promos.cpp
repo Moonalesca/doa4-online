@@ -118,14 +118,39 @@ std::vector<uint16_t> Utf8ToUtf16Be(std::string_view utf8, size_t max_chars) {
   return out;
 }
 
+bool PromoState::IsClaimed(std::string_view id, uint8_t stage) const {
+  for (const ClaimKey& k : claimed_) {
+    if (k.id == id && k.stage == stage) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void PromoState::RecordClaimed(std::string_view id, uint8_t stage) {
+  if (id.empty() || IsClaimed(id, stage)) {
+    return;
+  }
+  claimed_.push_back(ClaimKey{std::string(id), stage});
+}
+
 void PromoState::ApplyServerPromos(const wire::Promos& msg) {
   zack_cash_pct_ = std::clamp(msg.zack_cash_pct, wire::kMinZackCashPct, wire::kMaxZackCashPct);
   promos_ = msg.items;
+  for (wire::PromoItem& item : promos_) {
+    if (IsClaimed(item.id, wire::kPromoStagePopup)) {
+      item.flags = static_cast<uint8_t>(item.flags & ~wire::kPromoFlagPopupPending);
+    }
+    if (IsClaimed(item.id, wire::kPromoStageLobby)) {
+      item.flags = static_cast<uint8_t>(item.flags & ~wire::kPromoFlagLobbyPending);
+    }
+  }
 }
 
 void PromoState::Reset() {
   zack_cash_pct_ = wire::kMinZackCashPct;
   promos_.clear();
+  claimed_.clear();
 }
 
 std::optional<wire::PromoItem> PromoState::NextPendingPopup() const {
@@ -138,6 +163,7 @@ std::optional<wire::PromoItem> PromoState::NextPendingPopup() const {
 }
 
 void PromoState::MarkPopupClaimed(std::string_view id) {
+  RecordClaimed(id, wire::kPromoStagePopup);
   for (wire::PromoItem& item : promos_) {
     if (item.id == id) {
       item.flags = static_cast<uint8_t>(item.flags & ~wire::kPromoFlagPopupPending);
@@ -176,6 +202,7 @@ ShopDecision PromoState::DecideShopAction(uint32_t owned_lobby_mask) const {
 }
 
 void PromoState::MarkLobbyClaimed(std::string_view id) {
+  RecordClaimed(id, wire::kPromoStageLobby);
   for (wire::PromoItem& item : promos_) {
     if (item.id == id) {
       item.flags = static_cast<uint8_t>(item.flags & ~wire::kPromoFlagLobbyPending);
