@@ -26,6 +26,12 @@
 #include <thread>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #include "../../src/doa4_launcher.h"
 #include "../../src/doa4_sha256.h"
 #include "../../src/doa4_updater.h"
@@ -649,6 +655,278 @@ static void TestLinuxChooseAndNames() {
   CHECK(!bad.update && bad.tag.empty());
 }
 
+static std::string HashBytes(const std::string& bytes) {
+  const auto* p = reinterpret_cast<const uint8_t*>(bytes.data());
+  return HexOf(doa4::Sha256(std::span<const uint8_t>(p, bytes.size())));
+}
+
+static void TestLinuxUpdateFlow() {
+  const std::string json =
+      R"([{"tag_name":"alpha-v0.4.24","draft":false,"assets":[)"
+      R"({"name":"DOA4-alpha-v0.4.24-Linux-x64.tar.gz","browser_download_url":"https://github.com/o/r/releases/download/alpha-v0.4.24/DOA4-alpha-v0.4.24-Linux-x64.tar.gz"},)"
+      R"({"name":"SHA256SUMS-linux.txt","browser_download_url":"https://github.com/o/r/releases/download/alpha-v0.4.24/SHA256SUMS-linux.txt"}]}])";
+  const std::string new_bin = "NEW-ELF-0424";
+  const std::string new_lib = "NEW-LIB-0424";
+  const std::string fake_tar = "FAKE-TARBALL-BYTES-0424";
+  const std::string outer_sums = HashBytes(fake_tar) + "  DOA4-alpha-v0.4.24-Linux-x64.tar.gz\n";
+  const std::string inner_sums = HashBytes(new_bin) + "  dead_or_alive_4\n" + HashBytes(new_lib) + "  librexapp.so\n";
+
+  FakeHttp h;
+  h.bodies[kApi] = json;
+  h.bodies["https://github.com/o/r/releases/download/alpha-v0.4.24/SHA256SUMS-linux.txt"] = outer_sums;
+  h.bodies["https://github.com/o/r/releases/download/alpha-v0.4.24/DOA4-alpha-v0.4.24-Linux-x64.tar.gz"] = fake_tar;
+
+  // 1. Corrupted tarball must be refused BEFORE extract_tar is called
+  {
+    up::ResetForTest();
+    const fs::path d = NewDir("linux_bad_tar");
+    Write(d / "dead_or_alive_4", "OLD-ELF");
+    Write(d / "librexapp.so", "OLD-LIB");
+    FakeHttp bad_h = h;
+    bad_h.bodies["https://github.com/o/r/releases/download/alpha-v0.4.24/DOA4-alpha-v0.4.24-Linux-x64.tar.gz"] = "CORRUPT";
+    bool extracted = false;
+    up::Env env = MakeEnv(bad_h, d, "alpha-v0.4.23");
+    env.channel = "alpha";
+    env.platform = up::Platform::kLinux;
+    env.may_install = true;
+    env.extract_tar = [&](const fs::path&, const fs::path&, std::string*) {
+      extracted = true;
+      return true;
+    };
+    const up::Result r = up::CheckAndUpdate(up::Request{}, env);
+    CHECK(!r.ok && !extracted);
+    CHECK(Holds(d / "dead_or_alive_4", "OLD-ELF"));
+    CHECK(Holds(d / "librexapp.so", "OLD-LIB"));
+    CHECK(!Exists(d / up::kStagingName));
+  }
+
+  // 2. Valid tarball installs, swaps atomically, refreshes existing SHA256SUMS.txt, and sets RestartPending
+  {
+    up::ResetForTest();
+    const fs::path d = NewDir("linux_ok");
+    Write(d / "dead_or_alive_4", "OLD-ELF");
+    Write(d / "librexapp.so", "OLD-LIB");
+    Write(d / "SHA256SUMS.txt", "stale sums\n");
+    up::Env env = MakeEnv(h, d, "alpha-v0.4.23");
+    env.channel = "alpha";
+    env.platform = up::Platform::kLinux;
+    env.may_install = true;
+    env.extract_tar = [&](const fs::path&, const fs::path& dest, std::string*) {
+      Write(dest / "dead_or_alive_4", new_bin);
+      Write(dest / "librexapp.so", new_lib);
+      Write(dest / "SHA256SUMS.txt", inner_sums);
+      return true;
+    };
+    const up::Result r = up::CheckAndUpdate(up::Request{}, env);
+    CHECK(r.ok);
+    CHECK_EQ(r.tag, "alpha-v0.4.24");
+    CHECK_EQ(r.message, up::UpdatedText("alpha-v0.4.24", false));
+    CHECK(Holds(d / "dead_or_alive_4", new_bin));
+    CHECK(Holds(d / "librexapp.so", new_lib));
+    CHECK(Holds(d / "dead_or_alive_4.old", "OLD-ELF"));
+    CHECK(Holds(d / "librexapp.so.old", "OLD-LIB"));
+    CHECK(Holds(d / "SHA256SUMS.txt", inner_sums));
+    CHECK(!Exists(d / up::kStagingName));
+    CHECK(up::RestartPending());
+  }
+
+  // 3. Self-built Linux build ("dev") requires second confirming press and keeps backups as .dev
+  {
+    up::ResetForTest();
+    const fs::path d = NewDir("linux_dev");
+    Write(d / "dead_or_alive_4", "DEV-ELF");
+    Write(d / "librexapp.so", "DEV-LIB");
+    up::Env env = MakeEnv(h, d, "dev");
+    env.channel = "alpha";
+    env.platform = up::Platform::kLinux;
+    env.may_install = true;
+    env.extract_tar = [&](const fs::path&, const fs::path& dest, std::string*) {
+      Write(dest / "dead_or_alive_4", new_bin);
+      Write(dest / "librexapp.so", new_lib);
+      Write(dest / "SHA256SUMS.txt", inner_sums);
+      return true;
+    };
+    const up::Result r1 = up::CheckAndUpdate(up::Request{}, env);
+    CHECK(!r1.ok && up::OfferPending());
+    CHECK_EQ(r1.message, up::OfferText("alpha-v0.4.24"));
+    CHECK(Holds(d / "dead_or_alive_4", "DEV-ELF"));
+    up::Request confirm_req;
+    confirm_req.confirm = true;
+    const up::Result r2 = up::CheckAndUpdate(confirm_req, env);
+    CHECK(r2.ok && !up::OfferPending());
+    CHECK_EQ(r2.message, up::UpdatedText("alpha-v0.4.24", true));
+    CHECK(Holds(d / "dead_or_alive_4", new_bin));
+    CHECK(Holds(d / "dead_or_alive_4.dev", "DEV-ELF"));
+    CHECK(Holds(d / "librexapp.so.dev", "DEV-LIB"));
+  }
+  up::ResetForTest();
+}
+
+static void TestLinuxSymlinkSwapAndRollback() {
+#if !defined(_WIN32)
+  std::error_code ec;
+  const std::string new_bin = "NEW-ELF-SYM";
+  const std::string new_rex = "NEW-REX-SYM";
+  const std::string new_sdl = "NEW-SDL-020";
+  const std::string sums = HashBytes(new_bin) + "  dead_or_alive_4\n" +
+                           HashBytes(new_rex) + "  librexapp.so\n" +
+                           HashBytes(new_sdl) + "  libSDL3.so.0.2.0\n";
+
+  // 1. A manifest entry that is a symlink in staging must be refused before any rename
+  {
+    const fs::path d = NewDir("linux_sym_manifest");
+    const fs::path st = NewDir("linux_sym_manifest_st");
+    Write(d / "dead_or_alive_4", "OLD-ELF");
+    Write(d / "librexapp.so", "OLD-REX");
+    Write(st / "dead_or_alive_4", new_bin);
+    Write(st / "librexapp.so.real", new_rex);
+    fs::create_symlink("librexapp.so.real", st / "librexapp.so", ec);
+    Write(st / "libSDL3.so.0.2.0", new_sdl);
+    const std::string err = up::VerifyAndSwap(d, st, sums, -1, ".old", up::Platform::kLinux);
+    CHECK(!err.empty());
+    CHECK(Holds(d / "dead_or_alive_4", "OLD-ELF"));
+    CHECK(Holds(d / "librexapp.so", "OLD-REX"));
+  }
+
+  // 2. Valid intra-dir .so symlink swaps atomically; escaping/dangling symlinks are ignored; CleanUpAtStart cleans .old symlinks
+  {
+    const fs::path d = NewDir("linux_sym_ok");
+    const fs::path st = NewDir("linux_sym_ok_st");
+    Write(d / "dead_or_alive_4", "OLD-ELF");
+    Write(d / "librexapp.so", "OLD-REX");
+    Write(d / "libSDL3.so.0.1.0", "OLD-SDL-010");
+    fs::create_symlink("libSDL3.so.0.1.0", d / "libSDL3.so.0", ec);
+    Write(st / "dead_or_alive_4", new_bin);
+    Write(st / "librexapp.so", new_rex);
+    Write(st / "libSDL3.so.0.2.0", new_sdl);
+    fs::create_symlink("libSDL3.so.0.2.0", st / "libSDL3.so.0", ec);
+    fs::create_symlink("/etc/passwd", st / "librex_escape.so", ec);
+    fs::create_symlink("libSDL3.so.missing", st / "libSDL3.so.9", ec);
+    const std::string err = up::VerifyAndSwap(d, st, sums, -1, ".old", up::Platform::kLinux);
+    CHECK_EQ(err, "");
+    CHECK(Holds(d / "dead_or_alive_4", new_bin));
+    CHECK(fs::is_symlink(fs::symlink_status(d / "libSDL3.so.0", ec)));
+    CHECK_EQ(fs::read_symlink(d / "libSDL3.so.0", ec).string(), "libSDL3.so.0.2.0");
+    CHECK(fs::is_symlink(fs::symlink_status(d / "libSDL3.so.0.old", ec)));
+    CHECK_EQ(fs::read_symlink(d / "libSDL3.so.0.old", ec).string(), "libSDL3.so.0.1.0");
+    CHECK(!fs::exists(fs::symlink_status(d / "librex_escape.so", ec)));
+    CHECK(!fs::exists(fs::symlink_status(d / "libSDL3.so.9", ec)));
+    struct stat sb{};
+    CHECK(stat((d / "dead_or_alive_4").c_str(), &sb) == 0 && (sb.st_mode & 0100) != 0);
+    // CleanUpAtStart removes both regular .old files and .old symlinks, without touching .dev
+    Write(d / "dead_or_alive_4.dev", "KEEP-DEV");
+    up::CleanUpAtStart(d, true);
+    CHECK(!fs::exists(fs::symlink_status(d / "dead_or_alive_4.old", ec)));
+    CHECK(!fs::exists(fs::symlink_status(d / "libSDL3.so.0.old", ec)));
+    CHECK(Holds(d / "dead_or_alive_4.dev", "KEEP-DEV"));
+    CHECK(Holds(d / "libSDL3.so.0.1.0", "OLD-SDL-010"));  // symlink target was never followed or deleted
+  }
+
+  // 3. Failure during symlink placement step rolls back both symlinks and all previously swapped regular files
+  {
+    const fs::path d = NewDir("linux_sym_rb");
+    const fs::path st = NewDir("linux_sym_rb_st");
+    Write(d / "dead_or_alive_4", "OLD-ELF");
+    Write(d / "librexapp.so", "OLD-REX");
+    Write(d / "libSDL3.so.0.1.0", "OLD-SDL-010");
+    fs::create_symlink("libSDL3.so.0.1.0", d / "libSDL3.so.0", ec);
+    Write(st / "dead_or_alive_4", new_bin);
+    Write(st / "librexapp.so", new_rex);
+    Write(st / "libSDL3.so.0.2.0", new_sdl);
+    fs::create_symlink("libSDL3.so.0.2.0", st / "libSDL3.so.0", ec);
+    // 3 regular files (steps 0..5), then 1 symlink: step 6 backs up libSDL3.so.0 -> .old, step 7 places new symlink
+    const std::string err = up::VerifyAndSwap(d, st, sums, 7, ".old", up::Platform::kLinux);
+    CHECK(!err.empty());
+    CHECK(Holds(d / "dead_or_alive_4", "OLD-ELF"));
+    CHECK(Holds(d / "librexapp.so", "OLD-REX"));
+    CHECK(!fs::exists(fs::symlink_status(d / "dead_or_alive_4.old", ec)));
+    CHECK(!fs::exists(fs::symlink_status(d / "libSDL3.so.0.old", ec)));
+    CHECK(fs::is_symlink(fs::symlink_status(d / "libSDL3.so.0", ec)));
+    CHECK_EQ(fs::read_symlink(d / "libSDL3.so.0", ec).string(), "libSDL3.so.0.1.0");
+  }
+#endif
+}
+
+static void TestLinuxRealTarAndCurl() {
+#if !defined(_WIN32)
+  std::error_code ec;
+  // 1. Real LinuxExtractTar via GameEnv().extract_tar over a real .tar.gz built with system `tar`
+  const fs::path pkg = NewDir("linux_real_tar_src");
+  const std::string new_bin = "#!/bin/sh\necho new\n";
+  const std::string new_rex = "REAL-REX-SO";
+  const std::string new_sdl = "REAL-SDL-SO";
+  const std::string inner_sums = HashBytes(new_bin) + "  dead_or_alive_4\n" +
+                                 HashBytes(new_rex) + "  librexapp.so\n" +
+                                 HashBytes(new_sdl) + "  libSDL3.so.0.2.0\n";
+  Write(pkg / "dead_or_alive_4", new_bin);
+  chmod((pkg / "dead_or_alive_4").c_str(), 0644);  // intentionally non-exec in archive to prove VerifyAndSwap sets 0755
+  Write(pkg / "librexapp.so", new_rex);
+  Write(pkg / "libSDL3.so.0.2.0", new_sdl);
+  fs::create_symlink("libSDL3.so.0.2.0", pkg / "libSDL3.so.0", ec);
+  Write(pkg / "SHA256SUMS.txt", inner_sums);
+
+  const fs::path tar_path = NewDir("linux_real_tar_out") / "DOA4-alpha-v0.4.25-Linux-x64.tar.gz";
+  const pid_t pid = fork();
+  if (pid == 0) {
+    const std::string tar_s = tar_path.string();
+    const std::string pkg_s = pkg.string();
+    const char* args[] = {"tar", "-czf", tar_s.c_str(), "-C", pkg_s.c_str(),
+                          "dead_or_alive_4", "librexapp.so", "libSDL3.so.0.2.0", "libSDL3.so.0", "SHA256SUMS.txt",
+                          nullptr};
+    execvp("tar", const_cast<char* const*>(args));
+    _exit(127);
+  }
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+  std::string tar_bytes;
+  CHECK(Read(tar_path, &tar_bytes));
+  const std::string outer_sums = HashBytes(tar_bytes) + "  DOA4-alpha-v0.4.25-Linux-x64.tar.gz\n";
+  const std::string json =
+      R"([{"tag_name":"alpha-v0.4.25","draft":false,"assets":[)"
+      R"({"name":"DOA4-alpha-v0.4.25-Linux-x64.tar.gz","browser_download_url":"https://github.com/o/r/releases/download/alpha-v0.4.25/DOA4-alpha-v0.4.25-Linux-x64.tar.gz"},)"
+      R"({"name":"SHA256SUMS-linux.txt","browser_download_url":"https://github.com/o/r/releases/download/alpha-v0.4.25/SHA256SUMS-linux.txt"}]}])";
+
+  FakeHttp h;
+  h.bodies[kApi] = json;
+  h.bodies["https://github.com/o/r/releases/download/alpha-v0.4.25/SHA256SUMS-linux.txt"] = outer_sums;
+  h.bodies["https://github.com/o/r/releases/download/alpha-v0.4.25/DOA4-alpha-v0.4.25-Linux-x64.tar.gz"] = tar_bytes;
+
+  up::ResetForTest();
+  const fs::path game_dir = NewDir("linux_real_game");
+  Write(game_dir / "dead_or_alive_4", "OLD-ELF");
+  Write(game_dir / "librexapp.so", "OLD-REX");
+  up::Env env = MakeEnv(h, game_dir, "alpha-v0.4.24");
+  env.channel = "alpha";
+  env.platform = up::Platform::kLinux;
+  env.extract_tar = up::GameEnv().extract_tar;
+  CHECK(bool(env.extract_tar));
+  const up::Result r = up::CheckAndUpdate(up::Request{}, env);
+  CHECK(r.ok);
+  CHECK(Holds(game_dir / "dead_or_alive_4", new_bin));
+  CHECK(Holds(game_dir / "librexapp.so", new_rex));
+  CHECK(Holds(game_dir / "libSDL3.so.0.2.0", new_sdl));
+  CHECK(fs::is_symlink(fs::symlink_status(game_dir / "libSDL3.so.0", ec)));
+  CHECK_EQ(fs::read_symlink(game_dir / "libSDL3.so.0", ec).string(), "libSDL3.so.0.2.0");
+  struct stat sb{};
+  CHECK(stat((game_dir / "dead_or_alive_4").c_str(), &sb) == 0 && (sb.st_mode & 0111) != 0);
+
+  // 2. Real LinuxHttpGet refuses non-HTTPS and non-GitHub hosts locally before spawning curl
+  {
+    const auto real_get = up::GameEnv().get;
+    CHECK(bool(real_get));
+    std::string err;
+    CHECK(!real_get("http://github.com/o/r", false, [](const char*, size_t) { return true; }, &err));
+    CHECK(!err.empty());
+    err.clear();
+    CHECK(!real_get("https://example.com/file", false, [](const char*, size_t) { return true; }, &err));
+    CHECK(err.find("example.com") != std::string::npos);
+  }
+  up::ResetForTest();
+#endif
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::error_code ec;
@@ -673,6 +951,9 @@ int main() {
   TestSha256Streaming();
   TestHttpParsing();
   TestLinuxChooseAndNames();
+  TestLinuxUpdateFlow();
+  TestLinuxSymlinkSwapAndRollback();
+  TestLinuxRealTarAndCurl();
   fs::remove_all(g_root, ec);
   CHECK(!ec && !Exists(g_root));
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);

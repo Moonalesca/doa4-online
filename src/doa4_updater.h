@@ -169,7 +169,8 @@ std::string OfferText(std::string_view tag);
 // so far. `fail_at` (tests only) makes step n fail without trying it. Returns "" when all six steps were done, else why
 // it failed (naming the file). `backup` is ".old" or ".dev".
 std::string VerifyAndSwap(const std::filesystem::path& dir, const std::filesystem::path& staging,
-                          std::string_view sha256sums, int fail_at = -1, std::string_view backup = ".old");
+                          std::string_view sha256sums, int fail_at = -1, std::string_view backup = ".old",
+                          Platform platform = Platform::kWindows);
 
 // Deletes <dir>/<f>.old for every kFiles[i] whose <dir>/<f> exists (an .old whose file is missing may be the only copy
 // left by an interrupted swap: kept). Never touches <f>.dev or anything else; a file that cannot be deleted (still in

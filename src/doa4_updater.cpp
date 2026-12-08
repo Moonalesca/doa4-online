@@ -20,6 +20,7 @@
 #include "doa4_sha256.h"
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -468,6 +469,62 @@ bool LinuxHttpGet(const std::string& url_text, bool api, const Sink& sink, std::
   *error = "too many redirects";
   return false;
 }
+
+bool LinuxExtractTar(const fs::path& archive, const fs::path& dest_dir, std::string* error) {
+  int err_pipe[2] = {-1, -1};
+  if (pipe(err_pipe) != 0) {
+    if (error) *error = "pipe failed (" + ErrorText(errno) + ")";
+    return false;
+  }
+  const pid_t pid = fork();
+  if (pid < 0) {
+    close(err_pipe[0]);
+    close(err_pipe[1]);
+    if (error) *error = "fork failed (" + ErrorText(errno) + ")";
+    return false;
+  }
+  if (pid == 0) {
+    const int devnull = open("/dev/null", O_WRONLY);
+    if (devnull >= 0) {
+      dup2(devnull, STDOUT_FILENO);
+      close(devnull);
+    }
+    dup2(err_pipe[1], STDERR_FILENO);
+    close(err_pipe[0]);
+    close(err_pipe[1]);
+    const std::string arch_s = archive.string();
+    const std::string dest_s = dest_dir.string();
+    const char* args[] = {"tar", "-xzf", arch_s.c_str(), "-C", dest_s.c_str(), "--no-same-owner", nullptr};
+    execvp("tar", const_cast<char* const*>(args));
+    _exit(127);
+  }
+  close(err_pipe[1]);
+  std::string err_text;
+  char buf[4096];
+  for (;;) {
+    const ssize_t n = read(err_pipe[0], buf, sizeof(buf));
+    if (n > 0 && err_text.size() < 512) err_text.append(buf, size_t(n));
+    else if (n == 0) break;
+    else if (n < 0 && errno != EINTR) break;
+  }
+  close(err_pipe[0]);
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    while (!err_text.empty() && (err_text.back() == '\n' || err_text.back() == '\r')) err_text.pop_back();
+    if (error) {
+      if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {
+        *error = "tar is not installed";
+      } else {
+        *error = err_text.empty()
+                     ? ("tar exited with status " + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1))
+                     : err_text;
+      }
+    }
+    return false;
+  }
+  return true;
+}
 #endif
 
 // Downloads `url` into the new file `path` (it must not exist), at most `cap` bytes; a copy of the bytes goes to `copy`
@@ -619,9 +676,13 @@ std::string LowerAscii(std::string_view s) {
   return out;
 }
 
-std::string ValidateManifest(const Sums& sums, std::vector<std::string>* out_files) {
+std::string ValidateManifest(const Sums& sums, std::vector<std::string>* out_files, Platform platform) {
   out_files->clear();
-  for (const char* req : {"dead_or_alive_4.exe", "rexapp.dll"}) {
+  const char* reqs[2] = {
+      platform == Platform::kLinux ? "dead_or_alive_4" : "dead_or_alive_4.exe",
+      platform == Platform::kLinux ? "librexapp.so" : "rexapp.dll",
+  };
+  for (const char* req : reqs) {
     const auto n = sums.count.find(req);
     if (n == sums.count.end()) return std::string(req) + " has no line in SHA256SUMS.txt: nothing was changed";
     if (n->second != 1)
@@ -631,7 +692,8 @@ std::string ValidateManifest(const Sums& sums, std::vector<std::string>* out_fil
     return "SHA256SUMS.txt lists too many files (" + std::to_string(sums.order.size()) + "): nothing was changed";
   std::set<std::string> seen_lower;
   for (const std::string& f : sums.order) {
-    if (!ValidUpdateFileName(f)) return f + " is not an allowed release file in SHA256SUMS.txt: nothing was changed";
+    const bool valid = platform == Platform::kLinux ? ValidLinuxUpdateFileName(f) : ValidUpdateFileName(f);
+    if (!valid) return f + " is not an allowed release file in SHA256SUMS.txt: nothing was changed";
     const auto n = sums.count.find(f);
     if (n == sums.count.end() || n->second != 1)
       return f + " has " + std::to_string(n == sums.count.end() ? 0 : n->second) +
@@ -836,18 +898,51 @@ bool HostAllowed(std::string_view host) {
 }
 
 std::string VerifyAndSwap(const fs::path& dir, const fs::path& staging, std::string_view sha256sums, int fail_at,
-                          std::string_view backup_suffix) {
+                          std::string_view backup_suffix, Platform platform) {
   // 1. validate the manifest and check every file's SHA-256 before anything is renamed
   const Sums sums = ParseSums(sha256sums);
   std::vector<std::string> files;
-  if (const std::string err = ValidateManifest(sums, &files); !err.empty()) return err;
+  if (const std::string err = ValidateManifest(sums, &files, platform); !err.empty()) return err;
+  std::set<std::string> manifest_names(files.begin(), files.end());
   for (const std::string& f : files) {
+    if (platform == Platform::kLinux) {
+      std::error_code st_ec;
+      const fs::file_status st = fs::symlink_status(staging / f, st_ec);
+      if (st_ec || fs::is_symlink(st) || !fs::is_regular_file(st))
+        return "the downloaded " + f + " is not a regular file: nothing was changed";
+    }
     std::string err;
     const std::string got = Sha256File(staging / f, &err);
     if (got.empty()) return "the downloaded " + f + " cannot be read (" + err + "): nothing was changed";
     const auto want = sums.hex.find(f);
     if (want == sums.hex.end() || got != want->second)
       return "the downloaded " + f + " does not match SHA256SUMS.txt (a broken download?): nothing was changed";
+  }
+#if !defined(_WIN32)
+  if (platform == Platform::kLinux) {
+    chmod((staging / "dead_or_alive_4").c_str(), 0755);
+  }
+#endif
+  // On Linux, also swap valid intra-dir .so SONAME symlinks (e.g. libSDL3.so.0 -> libSDL3.so.0.2.0) in the same
+  // rollback-protected rename sequence.
+  std::vector<std::string> entries = files;
+  if (platform == Platform::kLinux) {
+    std::vector<std::string> symlinks;
+    std::error_code sym_ec;
+    for (fs::directory_iterator it(staging, sym_ec); !sym_ec && it != fs::directory_iterator(); it.increment(sym_ec)) {
+      std::error_code st_ec;
+      if (!fs::is_symlink(fs::symlink_status(it->path(), st_ec)) || st_ec) continue;
+      const std::string name = it->path().filename().string();
+      if (name == "dead_or_alive_4" || manifest_names.count(name) > 0 || !ValidLinuxUpdateFileName(name)) continue;
+      const fs::path target = fs::read_symlink(it->path(), st_ec);
+      if (st_ec || target.is_absolute() || target.has_parent_path()) continue;
+      const std::string target_name = target.filename().string();
+      if (!ValidLinuxUpdateFileName(target_name)) continue;
+      if (!fs::exists(fs::symlink_status(staging / target_name, st_ec)) || st_ec) continue;
+      symlinks.push_back(name);
+    }
+    std::sort(symlinks.begin(), symlinks.end());
+    entries.insert(entries.end(), symlinks.begin(), symlinks.end());
   }
   // 2. the 2*N renames; each one done is remembered so that a failure can put it back
   struct Move {
@@ -856,9 +951,9 @@ std::string VerifyAndSwap(const fs::path& dir, const fs::path& staging, std::str
   const std::string suffix(backup_suffix);
   std::vector<Move> done;
   std::string why;
-  const int total_steps = 2 * int(files.size());
+  const int total_steps = 2 * int(entries.size());
   for (int step = 0; step < total_steps; ++step) {
-    const std::string& f = files[size_t(step / 2)];
+    const std::string& f = entries[size_t(step / 2)];
     const bool backup = step % 2 == 0;
     const fs::path from = backup ? dir / f : staging / f;
     const fs::path to = backup ? dir / (f + suffix) : dir / f;
@@ -897,11 +992,12 @@ void DeleteOldFiles(const fs::path& dir) {
   fs::directory_iterator it(dir, ec);
   for (; !ec && it != fs::directory_iterator(); it.increment(ec)) {
     std::error_code type_ec;
-    if (it->is_directory(type_ec)) continue;
+    const fs::file_status st = fs::symlink_status(it->path(), type_ec);  // never follow symlinks
+    if (type_ec || fs::is_directory(st)) continue;
     const std::string fname = it->path().filename().string();
     if (fname.size() <= 4 || fname.compare(fname.size() - 4, 4, ".old") != 0) continue;
     const std::string base = fname.substr(0, fname.size() - 4);
-    if (!ValidUpdateFileName(base)) continue;
+    if (!ValidUpdateFileName(base) && !ValidLinuxUpdateFileName(base)) continue;
     if (IsMissing(dir / base)) continue;  // the .old may be the only copy left by an interrupted swap
 #if defined(_WIN32)
     DeleteFileW(it->path().c_str());      // in use (an instance still running from it) or absent: left as it is
@@ -950,6 +1046,7 @@ Env GameEnv() {
   e.get = WinHttpGet;
 #else
   e.get = LinuxHttpGet;
+  e.extract_tar = LinuxExtractTar;
 #endif
   e.dir = ExeDir();
   e.repo = DOA4_RELEASE_REPO;
@@ -1062,22 +1159,66 @@ Result CheckAndUpdate(const Request& request, const Env& env) {
     r.message = "Update to " + c.tag + " failed: " + text;
     return r;
   };
-  // Download SHA256SUMS.txt first: it is the manifest of every .exe/.dll this release ships.
   std::string sums;
-  {
-    const auto url = c.urls.find(kSumsName);
-    std::string why = url == c.urls.end() ? "no download address" : "";
-    if (why.empty()) Download(env, url->second, staging / kSumsName, kMaxSumsBytes, &sums, &why);
-    if (!why.empty()) return fail("could not download " + std::string(kSumsName) + " (" + why + "); nothing was changed");
-  }
-  const Sums parsed = ParseSums(sums);
-  std::vector<std::string> names;
-  if (const std::string err = ValidateManifest(parsed, &names); !err.empty()) return fail(err);
-  for (const std::string& name : names) {
-    const auto url = c.urls.find(name);
-    std::string why = url == c.urls.end() ? "no download address" : "";
-    if (why.empty()) Download(env, url->second, staging / name, env.max_file_bytes, nullptr, &why);
-    if (!why.empty()) return fail("could not download " + name + " (" + why + "); nothing was changed");
+  fs::path swap_src = staging;
+  if (env.platform == Platform::kLinux) {
+    const std::string tar_name = "DOA4-" + c.tag + "-Linux-x64.tar.gz";
+    std::string outer_sums;
+    {
+      const auto url = c.urls.find(kLinuxSumsName);
+      std::string why = url == c.urls.end() ? "no download address" : "";
+      if (why.empty()) Download(env, url->second, staging / kLinuxSumsName, kMaxSumsBytes, &outer_sums, &why);
+      if (!why.empty())
+        return fail("could not download " + std::string(kLinuxSumsName) + " (" + why + "); nothing was changed");
+    }
+    const Sums parsed_outer = ParseSums(outer_sums);
+    const auto cnt = parsed_outer.count.find(tar_name);
+    const auto want_tar_hex = parsed_outer.hex.find(tar_name);
+    if (cnt == parsed_outer.count.end() || cnt->second != 1 || want_tar_hex == parsed_outer.hex.end())
+      return fail(tar_name + " has no valid line in " + std::string(kLinuxSumsName) + "; nothing was changed");
+    {
+      const auto url = c.urls.find(tar_name);
+      std::string why = url == c.urls.end() ? "no download address" : "";
+      if (why.empty()) Download(env, url->second, staging / tar_name, env.max_file_bytes, nullptr, &why);
+      if (!why.empty()) return fail("could not download " + tar_name + " (" + why + "); nothing was changed");
+    }
+    {
+      std::string sha_err;
+      const std::string got_tar_hex = Sha256File(staging / tar_name, &sha_err);
+      if (got_tar_hex.empty() || got_tar_hex != want_tar_hex->second)
+        return fail("the downloaded " + tar_name + " does not match " + std::string(kLinuxSumsName) +
+                    " (a broken download?); nothing was changed");
+    }
+    swap_src = staging / "unpacked";
+    fs::create_directories(swap_src, ec);
+    if (ec) return fail("cannot create unpack folder (" + ec.message() + "); nothing was changed");
+    std::string tar_err;
+    if (!env.extract_tar || !env.extract_tar(staging / tar_name, swap_src, &tar_err))
+      return fail("could not unpack " + tar_name + " (" + (tar_err.empty() ? std::string("failed") : tar_err) +
+                  "); nothing was changed");
+    std::ifstream in_sums(swap_src / kSumsName, std::ios::binary);
+    if (!in_sums) return fail("archive is missing " + std::string(kSumsName) + "; nothing was changed");
+    sums.assign(std::istreambuf_iterator<char>(in_sums), std::istreambuf_iterator<char>());
+    const Sums parsed = ParseSums(sums);
+    std::vector<std::string> names;
+    if (const std::string err = ValidateManifest(parsed, &names, Platform::kLinux); !err.empty()) return fail(err);
+  } else {
+    // Download SHA256SUMS.txt first: it is the manifest of every .exe/.dll this release ships.
+    {
+      const auto url = c.urls.find(kSumsName);
+      std::string why = url == c.urls.end() ? "no download address" : "";
+      if (why.empty()) Download(env, url->second, staging / kSumsName, kMaxSumsBytes, &sums, &why);
+      if (!why.empty()) return fail("could not download " + std::string(kSumsName) + " (" + why + "); nothing was changed");
+    }
+    const Sums parsed = ParseSums(sums);
+    std::vector<std::string> names;
+    if (const std::string err = ValidateManifest(parsed, &names, Platform::kWindows); !err.empty()) return fail(err);
+    for (const std::string& name : names) {
+      const auto url = c.urls.find(name);
+      std::string why = url == c.urls.end() ? "no download address" : "";
+      if (why.empty()) Download(env, url->second, staging / name, env.max_file_bytes, nullptr, &why);
+      if (!why.empty()) return fail("could not download " + name + " (" + why + "); nothing was changed");
+    }
   }
   DeleteOldFiles(dir);  // leftovers of an earlier update that are no longer in use
   std::string why;
@@ -1087,7 +1228,7 @@ Result CheckAndUpdate(const Request& request, const Env& env) {
     if (request.may_swap && !request.may_swap())  // review I-1: still offline, no session?
       return fail("online play started during the download; nothing was changed");
     if (g_cancel.load()) return fail("the game is closing; nothing was changed");
-    why = VerifyAndSwap(dir, staging, sums, -1, c.replaces_dev ? ".dev" : ".old");
+    why = VerifyAndSwap(dir, swap_src, sums, -1, c.replaces_dev ? ".dev" : ".old", env.platform);
     if (why.empty()) {
       std::lock_guard<std::mutex> lock(g_mu);
       g_installed = c.tag;
