@@ -3259,6 +3259,67 @@ static void TestSlimCopiesRefusalContract() {
   CHECK(ok2 && err2 == "untouched" && direct && built.tpr == direct->tpr && built.cat == direct->cat);
 }
 
+// RetailDeclFlags (Kyoto in Bloom / dinosaur stage water): on every synthetic add case that builds, the copies' decl
+// head words 6 and 8 follow the retail rule (a 0x04 copy has word 6 = 0; a copy's word 8 = 1 exactly when a main-group
+// object of one of its codes has a decl with word 8 = 1), nothing else changes (same size, same cat, every other byte
+// of the tpr the same as the slim core's outside the copies' decl heads), a second pass changes nothing, and garbage is
+// refused with *r untouched.
+static void TestRetailDeclFlags() {
+  int cases = 0, changed = 0;
+  for (const char* name : {"base", "keys60", "dense", "vorder", "frames", "map_i1", "g4_first", "self"}) {
+    const add::AddCase* c = add::FindAdd(name);
+    CHECKF(c != nullptr, "%s: case", name);
+    if (!c) continue;
+    const add::Files f = add::FilesOf(*c);
+    sl::Result core;
+    std::string err;
+    if (!sl::SlimCopies(name, f.tpr, f.cat, f.ref_tpr, f.ref_cat, CopyMode::kSlim, &core, &err)) continue;
+    ++cases;
+    sl::Result r = core;
+    CHECKF(sl::RetailDeclFlags(&r, &err), "%s: flags (%s)", name, err.c_str());
+    CHECKF(r.cat == core.cat && r.tpr.size() == core.tpr.size(), "%s: cat and size kept", name);
+    if (r.tpr != core.tpr) ++changed;
+    // the rule, read back from the result
+    const tp::Xpr x = tp::Xpr::Parse(r.tpr);
+    const auto geo = tp::ParseMdlGeo(x.res[1].blob);
+    uint32_t t2 = 0;
+    for (const auto& [t, v] : tp::CatDir(r.cat))
+      if (t == 2) t2 = v;
+    const auto groups = tp::ParseT2(r.cat, t2).first;
+    const auto main_flag = [&](uint32_t code) {
+      for (const auto& [cd, id] : groups[0].items)
+        if (cd == code)
+          for (const auto& dc : geo.at(id).decls)
+            if (dc.head[8] == 1) return true;
+      return false;
+    };
+    for (size_t gi = 1; gi < groups.size(); ++gi) {
+      const auto& g = groups[gi];
+      if (g.kind != tp::T2Group::Kind::kMarker || (g.value != 2 && g.value != 4)) continue;
+      for (const auto& [code, id] : g.items) {
+        bool want8 = false;
+        for (size_t gj = 1; gj < groups.size(); ++gj)
+          if (groups[gj].kind == tp::T2Group::Kind::kMarker && (groups[gj].value == 2 || groups[gj].value == 4))
+            for (const auto& [c2, id2] : groups[gj].items)
+              if (id2 == id && main_flag(c2)) want8 = true;
+        for (const auto& dc : geo.at(id).decls) {
+          CHECKF(dc.head[8] == (want8 ? 1u : 0u), "%s: copy %u word 8", name, unsigned(id));
+          if (g.value == 4) CHECKF(dc.head[6] == 0, "%s: shadow copy %u word 6", name, unsigned(id));
+        }
+      }
+    }
+    // idempotent
+    sl::Result again = r;
+    CHECKF(sl::RetailDeclFlags(&again, &err) && again.tpr == r.tpr && again.cat == r.cat, "%s: second pass", name);
+  }
+  CHECKF(cases >= 6 && changed >= 1, "%d cases built, %d changed", cases, changed);
+  // refusals leave *r as it was
+  sl::Result junk{{1, 2, 3}, {4, 5}};
+  std::string why;
+  CHECK(!sl::RetailDeclFlags(&junk, &why) && !why.empty() && junk.tpr == (Bytes{1, 2, 3}) && junk.cat == (Bytes{4, 5}));
+  CHECK(!sl::RetailDeclFlags(nullptr, &why));
+}
+
 // Malformed input through the public entry (final fix wave F5): the synthetic "base" add case's files, each of the
 // four truncated at a spread of lengths and each header word of the suit's tpr and cat (and of the reference's tpr)
 // flipped, in both modes. Per call: no crash, and either a build (*out replaced) or a refusal that leaves *out as it
@@ -3707,6 +3768,7 @@ int main(int argc, char** argv) {
   if (argc == 3 && std::strcmp(argv[1], "--dump") == 0) return Dump(argv[2]);
   if (argc == 2 && std::strcmp(argv[1], "--bench") == 0) return Bench();
   RunGroup(TestSynthRoundTrip, "synth_round_trip");
+  RunGroup(TestRetailDeclFlags, "retail_decl_flags");
   RunGroup(TestStripRemovesCopies, "strip_removes_copies");
   RunGroup(TestStripNotTrailing, "strip_not_trailing_in_list_order");
   RunGroup(TestStripRefusals, "strip_refusals");

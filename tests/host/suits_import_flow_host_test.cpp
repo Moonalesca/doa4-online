@@ -814,9 +814,11 @@ static void TestReimportNote() {
   // are told to re-import.
   CHECK(!ReimportNote("proto-1e").empty());
   CHECK(ReimportNote("proto-2a") == std::string(kReimportLine));
-  // Issue #24: proto-2c (reflection and shadow copies) is current; proto-2b imports are told to re-import.
+  // Issue #24: proto-2c (reflection and shadow copies); proto-2b imports are told to re-import.
   CHECK(ReimportNote("proto-2b") == std::string(kReimportLine));
-  CHECK(ReimportNote("proto-2c").empty());
+  // proto-2d (the copies' retail decl flags: Kyoto in Bloom / dinosaur stage water) is current; proto-2c re-imports.
+  CHECK(ReimportNote("proto-2c") == std::string(kReimportLine));
+  CHECK(ReimportNote("proto-2d").empty());
   CHECK(ReimportNote(sc::kConverterWord).empty());
   // Task 6c: imports made before the Helena map fix carry proto-1d and are told to re-import.
   CHECK(ReimportNote("proto-1d") == std::string(kReimportLine));

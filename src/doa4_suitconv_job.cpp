@@ -1030,6 +1030,8 @@ struct ImportJob::Impl {
       try {
         ok = suitconv::slim::SlimCopies(pick.Label(), out->tpr, out->cat, *in.ref_tpr, *in.ref_cat,
                                         suitconv::slim::CopyMode::kSlim, &copies, &why);
+        // proto-2d: the copies' decl flags as every retail costume sets them (Kyoto in Bloom / dinosaur stage water)
+        if (ok) ok = suitconv::slim::RetailDeclFlags(&copies, &why);
       } catch (const std::bad_alloc&) {
         ok = false;
         why = "out of memory";
