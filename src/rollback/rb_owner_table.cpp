@@ -1,6 +1,7 @@
 // Rung 2's owner table (rb_owner_table.h; plan T19 Step 6b, ledger A12, R430 (1)). Pure, standard C++ only.
 #include "rb_owner_table.h"
 
+#include <algorithm>
 #include <cstdio>
 
 namespace doa4::rb::owner {
@@ -215,6 +216,59 @@ bool ZeroStaticD3dResourceFences(const uint8_t* raw, size_t len, std::vector<uin
     (*scratch)[off + 2] = 0;
     (*scratch)[off + 3] = 0;
   }
+  return in_scratch;
+}
+
+const std::vector<uint32_t>& StaticRbD3dSurfaceSlots() {
+  // Direct callers of sub_8274E6B0 that store process-heap D3DSurface* pointers in .data outside the renderer scan
+  // ranges (0x830C0000, 0x8315B000..0x8318FFFF, 0x8319F4C0..0x831AFFFF). Must remain strictly sorted ascending.
+  static const std::vector<uint32_t> kSlots = {
+      0x82E6ECA8u, 0x82E6ECACu,  // sub_824601B0 (+0x18, +0x1C)
+      0x82E6EE28u, 0x82E6EE2Cu,  // sub_82473CF8 (+0x18, +0x1C)
+      0x82E6EEA0u, 0x82E6EEA4u,  // sub_824759C8 (+0x10, +0x14)
+      0x82E76248u, 0x82E7624Cu,  // sub_824F4CE8 (+0x30, +0x34)
+      0x8342DA48u, 0x8342DA4Cu,  // sub_8258EBE0 Stage 0x0C slot 0 (0x83421E70 + 0xBBD8 / +0xBBDC)
+      0x83439878u, 0x8343987Cu,  // sub_8258EBE0 Stage 0x0C slot 1 (0x8342DCA0 + 0xBBD8 / +0xBBDC)
+  };
+  return kSlots;
+}
+
+bool CanonicalizeTrackedD3dSlots(uint32_t block_lo, const uint8_t* raw, size_t len,
+                                 const std::vector<std::pair<uint32_t, uint32_t>>& ptr_map,
+                                 const std::vector<uint32_t>& extra_slots, std::vector<uint8_t>* scratch,
+                                 bool in_scratch) {
+  if (!raw || !scratch || len < 4 || ptr_map.empty()) return in_scratch;
+  const uint64_t block_hi = uint64_t(block_lo) + len;
+  const uint32_t ptr_lo = ptr_map.front().first;
+  const uint32_t ptr_span = ptr_map.back().first - ptr_lo;
+  const uint8_t* p = in_scratch ? scratch->data() : raw;
+
+  auto apply_list = [&](const std::vector<uint32_t>& slots) {
+    auto it = std::lower_bound(slots.begin(), slots.end(), block_lo);
+    for (; it != slots.end() && uint64_t(*it) + 4 <= block_hi; ++it) {
+      const size_t off = size_t(*it - block_lo);
+      if ((off & 3u) != 0) continue;
+      const uint32_t w = (uint32_t(p[off]) << 24) | (uint32_t(p[off + 1]) << 16) | (uint32_t(p[off + 2]) << 8) |
+                         uint32_t(p[off + 3]);
+      if (w - ptr_lo > ptr_span) continue;
+      auto pit = std::lower_bound(ptr_map.begin(), ptr_map.end(), w,
+                                  [](const auto& kv, uint32_t v) { return kv.first < v; });
+      if (pit == ptr_map.end() || pit->first != w) continue;
+      if (!in_scratch) {
+        scratch->assign(raw, raw + len);
+        in_scratch = true;
+        p = scratch->data();
+      }
+      const uint32_t c = pit->second;
+      (*scratch)[off] = uint8_t(c >> 24);
+      (*scratch)[off + 1] = uint8_t(c >> 16);
+      (*scratch)[off + 2] = uint8_t(c >> 8);
+      (*scratch)[off + 3] = uint8_t(c);
+    }
+  };
+
+  apply_list(StaticRbD3dSurfaceSlots());
+  if (!extra_slots.empty()) apply_list(extra_slots);
   return in_scratch;
 }
 

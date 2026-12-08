@@ -70,4 +70,17 @@ std::vector<std::pair<uint32_t, uint32_t>> AuditedRollbackRanges();
 // into *scratch lazily on the first modification; returns true iff *scratch holds the canonicalized bytes.
 bool ZeroStaticD3dResourceFences(const uint8_t* raw, size_t len, std::vector<uint8_t>* scratch, bool in_scratch);
 
+// Audited direct-caller .data slots (sorted ascending) that store process-heap D3DSurface* pointers returned by
+// sub_8274E6B0 outside the renderer scan ranges (e.g. Stage 0x0C sub_8258EBE0 at 0x8342DA48/C & 0x83439878/C, plus
+// renderer surfaces in 0x82E6E... / 0x82E76...). Canonicalizing only exact slots avoids false float collisions.
+const std::vector<uint32_t>& StaticRbD3dSurfaceSlots();
+
+// Canonicalizes any 4-byte aligned guest .data slot in StaticRbD3dSurfaceSlots() or sorted `extra_slots` that lies
+// within [block_lo, block_lo + len) AND whose current big-endian 32-bit word matches a live key in sorted `ptr_map`
+// (ptr -> canonical_id). Copies raw into *scratch lazily on the first modification; leaves zero/untracked words intact.
+bool CanonicalizeTrackedD3dSlots(uint32_t block_lo, const uint8_t* raw, size_t len,
+                                 const std::vector<std::pair<uint32_t, uint32_t>>& ptr_map,
+                                 const std::vector<uint32_t>& extra_slots, std::vector<uint8_t>* scratch,
+                                 bool in_scratch);
+
 }  // namespace doa4::rb::owner

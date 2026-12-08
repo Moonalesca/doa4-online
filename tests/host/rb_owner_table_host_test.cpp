@@ -256,6 +256,71 @@ void TestZeroStaticD3dResourceFences() {
         get_be32(scratch, 44) == 0x01AB0003u && get_be32(scratch, 60) == 0x00001111u && get_be32(scratch, 76) == 0x00002222u);
 }
 
+void TestCanonicalizeTrackedD3dSlots() {
+  auto put_be32 = [](std::vector<uint8_t>& b, size_t off, uint32_t v) {
+    b[off] = uint8_t(v >> 24);
+    b[off + 1] = uint8_t(v >> 16);
+    b[off + 2] = uint8_t(v >> 8);
+    b[off + 3] = uint8_t(v);
+  };
+  auto get_be32 = [](const std::vector<uint8_t>& b, size_t off) -> uint32_t {
+    return (uint32_t(b[off]) << 24) | (uint32_t(b[off + 1]) << 16) | (uint32_t(b[off + 2]) << 8) | uint32_t(b[off + 3]);
+  };
+
+  // Static list must be strictly ascending, 4-byte aligned, and cover Stage 0x0C slots 0x8342DA48/C and 0x83439878/C.
+  const auto& statics = doa4::rb::owner::StaticRbD3dSurfaceSlots();
+  bool sorted_aligned = !statics.empty();
+  for (size_t i = 0; i < statics.size(); ++i) {
+    if ((statics[i] & 3u) != 0) sorted_aligned = false;
+    if (i > 0 && statics[i] <= statics[i - 1]) sorted_aligned = false;
+  }
+  Check("StaticRbD3dSurfaceSlots: strictly sorted and 4-byte aligned", sorted_aligned);
+
+  // Stage 0x0C block 0x83430000: Host has 0x4075BA00/0x4075B9B0, Joiner has 0x4074C610/0x40740BE0 at 0x83439878/7C,
+  // plus a nearby simulation float with identical bit pattern 0x4075BA00 at 0x83439874 that MUST NOT be rewritten.
+  std::vector<uint8_t> host_blk(0x10000, 0x00);
+  std::vector<uint8_t> join_blk(0x10000, 0x00);
+  put_be32(host_blk, 0x9874, 0x4075BA00u);  // float outside the audited slot
+  put_be32(join_blk, 0x9874, 0x4075BA00u);
+  put_be32(host_blk, 0x9878, 0x4075BA00u);
+  put_be32(host_blk, 0x987C, 0x4075B9B0u);
+  put_be32(join_blk, 0x9878, 0x4074C610u);
+  put_be32(join_blk, 0x987C, 0x40740BE0u);
+
+  const std::vector<std::pair<uint32_t, uint32_t>> host_map = {
+      {0x4075B9B0u, 0xC1000004u}, {0x4075BA00u, 0xC2000008u}};
+  const std::vector<std::pair<uint32_t, uint32_t>> join_map = {
+      {0x40740BE0u, 0xC1000004u}, {0x4074C610u, 0xC2000008u}};
+  std::vector<uint8_t> h_scratch, j_scratch;
+  const bool h_mod = doa4::rb::owner::CanonicalizeTrackedD3dSlots(0x83430000u, host_blk.data(), host_blk.size(),
+                                                                  host_map, {}, &h_scratch, false);
+  const bool j_mod = doa4::rb::owner::CanonicalizeTrackedD3dSlots(0x83430000u, join_blk.data(), join_blk.size(),
+                                                                  join_map, {}, &j_scratch, false);
+  Check("CanonicalizeTrackedD3dSlots: Stage 0x0C 0x83439878/7C canonicalize identically while leaving nearby float intact",
+        h_mod && j_mod && h_scratch == j_scratch &&
+        get_be32(h_scratch, 0x9878) == 0xC2000008u && get_be32(h_scratch, 0x987C) == 0xC1000004u &&
+        get_be32(h_scratch, 0x9874) == 0x4075BA00u);
+
+  // Dynamic extra slot (e.g. from sub_823B8A70 in Stage 0x18 0x83516460): rewritten when tracked, untouched when zero/untracked.
+  std::vector<uint8_t> dyn_blk(0x10000, 0x00);
+  put_be32(dyn_blk, 0x6460, 0x4075BA00u);
+  put_be32(dyn_blk, 0x6464, 0x12345678u);  // untracked value in second dynamic slot
+  std::vector<uint8_t> dyn_scratch;
+  const std::vector<uint32_t> extra = {0x83516460u, 0x83516464u, 0x83516468u};
+  const bool d_mod = doa4::rb::owner::CanonicalizeTrackedD3dSlots(0x83510000u, dyn_blk.data(), dyn_blk.size(),
+                                                                  host_map, extra, &dyn_scratch, false);
+  Check("CanonicalizeTrackedD3dSlots: dynamic slot rewritten only when matching tracked ptr",
+        d_mod && get_be32(dyn_scratch, 0x6460) == 0xC2000008u &&
+        get_be32(dyn_scratch, 0x6464) == 0x12345678u && get_be32(dyn_scratch, 0x6468) == 0u);
+
+  // No matching pointers -> lazy copy skipped (scratch stays empty).
+  std::vector<uint8_t> zero_blk(0x10000, 0x00);
+  std::vector<uint8_t> empty_scratch;
+  const bool z_mod = doa4::rb::owner::CanonicalizeTrackedD3dSlots(0x83430000u, zero_blk.data(), zero_blk.size(),
+                                                                  host_map, {}, &empty_scratch, false);
+  Check("CanonicalizeTrackedD3dSlots: zero slots do not copy into scratch", !z_mod && empty_scratch.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -265,6 +330,7 @@ int main() {
   TestHeader();
   TestAuditedRollbackTable();
   TestZeroStaticD3dResourceFences();
+  TestCanonicalizeTrackedD3dSlots();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;
