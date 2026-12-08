@@ -1,16 +1,21 @@
-// Host test for src/doa4_portable.{h,cpp}: pure portable path helpers and
-// ResolveUserData. Built and run by run_portable_test.bat (Windows) and
+// Host test for src/doa4_portable.{h,cpp}: portable path helpers,
+// ResolveUserData, PlanMerge, MoveFolder, and CleanUpMigratingAtStart.
+// Built and run by run_portable_test.bat (Windows) and
 // tools/run_host_tests_posix.py (Linux).
 
 #include "../../src/doa4_portable.h"
 #include "../../src/doa4_utf8.h"
 
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <system_error>
+#include <vector>
 
 namespace fs = std::filesystem;
 using namespace doa4::portable;
@@ -303,11 +308,596 @@ static void TestResolveUserData() {
   }
 }
 
+static bool WriteFileBytes(const fs::path& path, const std::string& data) {
+  std::error_code ec;
+  if (!path.parent_path().empty()) {
+    fs::create_directories(path.parent_path(), ec);
+    if (ec) return false;
+  }
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  if (!out.is_open()) return false;
+  if (!data.empty()) {
+    out.write(data.data(), static_cast<std::streamsize>(data.size()));
+  }
+  out.close();
+  return !out.fail();
+}
+
+static std::string ReadFileBytes(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in.is_open()) return {};
+  return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+static void TestPlanMerge() {
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  TempDirGuard guard{fs::temp_directory_path() /
+                     ("doa4_portable_plan_test_" + std::to_string(stamp))};
+  std::error_code ec;
+  fs::remove_all(guard.dir, ec);
+  CHECK(fs::create_directories(guard.dir, ec) && !ec);
+
+  CHECK(kSpaceSlack == (64ull << 20));
+
+  const fs::path exe_dir = guard.dir / "app";
+  const fs::path legacy_user = guard.dir / "legacy_user";
+  const fs::path legacy_game = guard.dir / "legacy_game";
+  CHECK(fs::create_directories(exe_dir, ec) && !ec);
+  CHECK(WriteFileBytes(legacy_user / "save.dat", "1234567890"));
+  CHECK(WriteFileBytes(legacy_user / "costumes" / "kasumi.bin", "abcdef"));
+  CHECK(WriteFileBytes(legacy_game / "default.xex", "XEXDATA12345678901234"));
+  CHECK(WriteFileBytes(legacy_game / "data" / "stage.afs", "STAGE"));
+
+  // 1. Both external user_data and game_files -> 2 items, accurate bytes/files, prompt enabled.
+  {
+    MergePlanInputs in;
+    in.exe_dir = exe_dir;
+    in.exe_writable = true;
+    in.user_data = legacy_user;
+    in.game_files = legacy_game;
+    in.free_bytes = 1024;  // tiny free space, but same-volume needs 0 extra bytes.
+
+    const MergePlan plan = PlanMerge(in);
+    CHECK(plan.items.size() == 2);
+    if (plan.items.size() == 2) {
+      CHECK(plan.items[0].label == "Saves, costumes & settings");
+      CHECK(plan.items[0].source == legacy_user.lexically_normal());
+      CHECK(plan.items[0].target == (exe_dir / "user").lexically_normal());
+      CHECK(plan.items[0].files == 2);
+      CHECK(plan.items[0].bytes == 16);
+      CHECK(plan.items[0].same_volume);
+      CHECK(plan.items[0].is_user_data);
+      CHECK(!plan.items[0].is_game_files);
+
+      CHECK(plan.items[1].label == "Xbox 360 game files");
+      CHECK(plan.items[1].source == legacy_game.lexically_normal());
+      CHECK(plan.items[1].target == (exe_dir / "game").lexically_normal());
+      CHECK(plan.items[1].files == 2);
+      CHECK(plan.items[1].bytes == 26);
+      CHECK(plan.items[1].same_volume);
+      CHECK(!plan.items[1].is_user_data);
+      CHECK(plan.items[1].is_game_files);
+    }
+    CHECK(plan.extra_bytes_needed == 0);
+    CHECK(plan.free_bytes.has_value() && *plan.free_bytes == 1024);
+    CHECK(plan.has_enough_space);
+    CHECK(plan.should_prompt_at_startup);
+  }
+
+  // 2. Items already inside exe_dir -> excluded.
+  {
+    const fs::path inside_user = exe_dir / "inside_user";
+    const fs::path inside_game = exe_dir / "inside_game";
+    CHECK(WriteFileBytes(inside_user / "u.dat", "u"));
+    CHECK(WriteFileBytes(inside_game / "g.dat", "g"));
+
+    MergePlanInputs in;
+    in.exe_dir = exe_dir;
+    in.exe_writable = true;
+    in.user_data = inside_user;
+    in.game_files = inside_game;
+
+    const MergePlan plan = PlanMerge(in);
+    CHECK(plan.items.empty());
+    CHECK(!plan.should_prompt_at_startup);
+
+    fs::remove_all(inside_user, ec);
+    fs::remove_all(inside_game, ec);
+  }
+
+  // 3. Ancestor/descendant trap: exe_dir sits inside user_data or game_files -> excluded.
+  {
+    const fs::path nested_exe = legacy_user / "app";
+    CHECK(fs::create_directories(nested_exe, ec) && !ec);
+
+    MergePlanInputs in;
+    in.exe_dir = nested_exe;
+    in.exe_writable = true;
+    in.user_data = legacy_user;
+    in.game_files = legacy_game;
+
+    const MergePlan plan = PlanMerge(in);
+    CHECK(plan.items.size() == 1);
+    if (plan.items.size() == 1) {
+      CHECK(plan.items[0].is_game_files);
+    }
+    CHECK(plan.should_prompt_at_startup);
+
+    fs::remove_all(nested_exe, ec);
+  }
+
+  // 4. Non-empty destination (exe_dir/user) -> excluded; empty destination still allowed.
+  {
+    const fs::path dst_user = exe_dir / "user";
+    CHECK(fs::create_directories(dst_user, ec) && !ec);
+
+    MergePlanInputs in;
+    in.exe_dir = exe_dir;
+    in.exe_writable = true;
+    in.user_data = legacy_user;
+    in.game_files = legacy_game;
+    // Empty destination directory should still allow planning.
+    CHECK(PlanMerge(in).items.size() == 2);
+
+    // Once destination has content, user_data is excluded.
+    CHECK(WriteFileBytes(dst_user / "existing.sav", "x"));
+    const MergePlan plan = PlanMerge(in);
+    CHECK(plan.items.size() == 1);
+    if (plan.items.size() == 1) {
+      CHECK(plan.items[0].is_game_files);
+    }
+    fs::remove_all(dst_user, ec);
+  }
+
+  // 5. Suppressed, CLI overrides, read-only exe_dir, prompt_done, merge_pending.
+  {
+    MergePlanInputs base;
+    base.exe_dir = exe_dir;
+    base.exe_writable = true;
+    base.user_data = legacy_user;
+    base.game_files = legacy_game;
+
+    // Suppressed.
+    {
+      MergePlanInputs in = base;
+      in.suppressed = true;
+      const MergePlan plan = PlanMerge(in);
+      CHECK(plan.items.size() == 2);
+      CHECK(!plan.should_prompt_at_startup);
+    }
+    // CLI overrides exclude the overridden candidate(s).
+    {
+      MergePlanInputs in = base;
+      in.user_data_from_cli = true;
+      const MergePlan plan = PlanMerge(in);
+      CHECK(plan.items.size() == 1);
+      CHECK(plan.items[0].is_game_files);
+      CHECK(plan.should_prompt_at_startup);
+    }
+    {
+      MergePlanInputs in = base;
+      in.user_data_from_cli = true;
+      in.game_files_from_cli = true;
+      const MergePlan plan = PlanMerge(in);
+      CHECK(plan.items.empty());
+      CHECK(!plan.should_prompt_at_startup);
+    }
+    // Read-only exe_dir.
+    {
+      MergePlanInputs in = base;
+      in.exe_writable = false;
+      const MergePlan plan = PlanMerge(in);
+      CHECK(!plan.should_prompt_at_startup);
+    }
+    // prompt_done == true && !merge_pending -> no startup prompt.
+    {
+      MergePlanInputs in = base;
+      in.prompt_done = true;
+      in.merge_pending = false;
+      const MergePlan plan = PlanMerge(in);
+      CHECK(plan.items.size() == 2);
+      CHECK(!plan.should_prompt_at_startup);
+    }
+    // merge_pending == true overrides prompt_done == true.
+    {
+      MergePlanInputs in = base;
+      in.prompt_done = true;
+      in.merge_pending = true;
+      const MergePlan plan = PlanMerge(in);
+      CHECK(plan.items.size() == 2);
+      CHECK(plan.should_prompt_at_startup);
+    }
+    // Suppressed still blocks even when merge_pending == true.
+    {
+      MergePlanInputs in = base;
+      in.prompt_done = true;
+      in.merge_pending = true;
+      in.suppressed = true;
+      CHECK(!PlanMerge(in).should_prompt_at_startup);
+    }
+  }
+
+  // 6. Symlink inside source is not followed when measuring bytes/files in PlanMerge.
+  {
+    const fs::path outside_big = guard.dir / "outside_huge.bin";
+    CHECK(WriteFileBytes(outside_big, std::string(4096, 'Z')));
+    const fs::path sym_user = guard.dir / "sym_plan_user";
+    CHECK(WriteFileBytes(sym_user / "real.dat", "12345"));
+
+    std::error_code sym_ec;
+    fs::create_symlink(outside_big, sym_user / "link.bin", sym_ec);
+#ifndef _WIN32
+    CHECK(!sym_ec);
+#endif
+    if (!sym_ec) {
+      MergePlanInputs in;
+      in.exe_dir = exe_dir;
+      in.exe_writable = true;
+      in.user_data = sym_user;
+      const MergePlan plan = PlanMerge(in);
+      CHECK(plan.items.size() == 1);
+      if (plan.items.size() == 1) {
+        CHECK(plan.items[0].files == 1);
+        CHECK(plan.items[0].bytes == 5);
+      }
+    }
+  }
+}
+
+static void TestMoveFolder() {
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  TempDirGuard guard{fs::temp_directory_path() /
+                     ("doa4_portable_move_test_" + std::to_string(stamp))};
+  std::error_code ec;
+  fs::remove_all(guard.dir, ec);
+  CHECK(fs::create_directories(guard.dir, ec) && !ec);
+
+  std::atomic<bool> no_cancel{false};
+
+  // 1. Fast path (same volume, force_copy_for_test == false).
+  {
+    const fs::path src = guard.dir / "fast_src";
+    const fs::path dst = guard.dir / "fast_dst";
+    CHECK(WriteFileBytes(src / "a.txt", "hello"));
+    CHECK(WriteFileBytes(src / "nested" / "b.bin", "world123"));
+    CHECK(fs::create_directories(src / "empty_sub", ec) && !ec);
+
+    const MoveResult r = MoveFolder(src, dst, {}, no_cancel, nullptr);
+    CHECK(r.outcome == MoveOutcome::kDone);
+    CHECK(r.error.empty());
+    CHECK(r.cleanup_warning.empty());
+    CHECK(!fs::exists(src, ec));
+    CHECK(ReadFileBytes(dst / "a.txt") == "hello");
+    CHECK(ReadFileBytes(dst / "nested" / "b.bin") == "world123");
+    CHECK(fs::is_directory(dst / "empty_sub", ec));
+  }
+
+  // 2. Cross-volume staged path (force_copy_for_test == true) with multi-chunk file & progress.
+  {
+    const fs::path src = guard.dir / "copy_src";
+    const fs::path dst = guard.dir / "copy_dst";
+    std::string big_payload(2500000, '\0');
+    for (size_t i = 0; i < big_payload.size(); ++i) {
+      big_payload[i] = static_cast<char>((i * 31 + 7) & 0xFF);
+    }
+    CHECK(WriteFileBytes(src / "big.bin", big_payload));
+    CHECK(WriteFileBytes(src / "sub" / "small.txt", "tiny"));
+    CHECK(WriteFileBytes(src / "sub" / "zero.dat", ""));
+    CHECK(fs::create_directories(src / "empty_dir", ec) && !ec);
+
+    // Pre-create an abandoned .migrating dir and an empty dst dir to verify both are handled.
+    CHECK(WriteFileBytes(guard.dir / "copy_dst.migrating" / "stale.tmp", "old"));
+    CHECK(fs::create_directories(dst, ec) && !ec);
+
+    int callbacks = 0;
+    uint64_t prev_bytes = 0;
+    size_t prev_files = 0;
+    MoveProgress last_progress;
+    bool monotonic = true;
+
+    MoveOptions opts;
+    opts.force_copy_for_test = true;
+    const MoveResult r = MoveFolder(src, dst, opts, no_cancel, [&](const MoveProgress& p) {
+      ++callbacks;
+      if (p.bytes_done < prev_bytes || p.files_done < prev_files) {
+        monotonic = false;
+      }
+      prev_bytes = p.bytes_done;
+      prev_files = p.files_done;
+      last_progress = p;
+    });
+
+    CHECK(r.outcome == MoveOutcome::kDone);
+    CHECK(r.error.empty());
+    CHECK(r.cleanup_warning.empty());
+    CHECK(callbacks > 1);
+    CHECK(monotonic);
+    CHECK(last_progress.bytes_total == big_payload.size() + 4);
+    CHECK(last_progress.bytes_done == last_progress.bytes_total);
+    CHECK(last_progress.files_total == 3);
+    CHECK(last_progress.files_done == 3);
+    CHECK(!last_progress.current_file.empty());
+    CHECK(!fs::exists(src, ec));
+    CHECK(!fs::exists(guard.dir / "copy_dst.migrating", ec));
+    CHECK(ReadFileBytes(dst / "big.bin") == big_payload);
+    CHECK(ReadFileBytes(dst / "sub" / "small.txt") == "tiny");
+    CHECK(fs::is_regular_file(dst / "sub" / "zero.dat", ec));
+    CHECK(fs::file_size(dst / "sub" / "zero.dat", ec) == 0);
+    CHECK(fs::is_directory(dst / "empty_dir", ec));
+  }
+
+  // 3. verify_xex_sha1: matching succeeds (fast + staged); mismatch fails & cleans up.
+  {
+    const std::string xex_content = "SYNTHETIC_DOA4_DEFAULT_XEX_PAYLOAD_FOR_TEST";
+    const std::string good_sha1 =
+        doa4::gamefiles::Sha1Hex(xex_content.data(), xex_content.size());
+    const std::string bad_sha1 = "0000000000000000000000000000000000000000";
+
+    // Fast path, good SHA-1.
+    {
+      const fs::path src = guard.dir / "xex_fast_ok_src";
+      const fs::path dst = guard.dir / "xex_fast_ok_dst";
+      CHECK(WriteFileBytes(src / "default.xex", xex_content));
+      MoveOptions opts;
+      opts.verify_xex_sha1 = good_sha1;
+      const MoveResult r = MoveFolder(src, dst, opts, no_cancel, nullptr);
+      CHECK(r.outcome == MoveOutcome::kDone);
+      CHECK(!fs::exists(src, ec));
+      CHECK(ReadFileBytes(dst / "default.xex") == xex_content);
+    }
+
+    // Staged copy path, good SHA-1.
+    {
+      const fs::path src = guard.dir / "xex_copy_ok_src";
+      const fs::path dst = guard.dir / "xex_copy_ok_dst";
+      CHECK(WriteFileBytes(src / "default.xex", xex_content));
+      MoveOptions opts;
+      opts.verify_xex_sha1 = good_sha1;
+      opts.force_copy_for_test = true;
+      const MoveResult r = MoveFolder(src, dst, opts, no_cancel, nullptr);
+      CHECK(r.outcome == MoveOutcome::kDone);
+      CHECK(!fs::exists(src, ec));
+      CHECK(!fs::exists(guard.dir / "xex_copy_ok_dst.migrating", ec));
+      CHECK(ReadFileBytes(dst / "default.xex") == xex_content);
+    }
+
+    // Fast path, wrong SHA-1 -> kFailed, src untouched, dst absent.
+    {
+      const fs::path src = guard.dir / "xex_fast_bad_src";
+      const fs::path dst = guard.dir / "xex_fast_bad_dst";
+      CHECK(WriteFileBytes(src / "default.xex", xex_content));
+      MoveOptions opts;
+      opts.verify_xex_sha1 = bad_sha1;
+      const MoveResult r = MoveFolder(src, dst, opts, no_cancel, nullptr);
+      CHECK(r.outcome == MoveOutcome::kFailed);
+      CHECK(!r.error.empty());
+      CHECK(!fs::exists(dst, ec));
+      CHECK(ReadFileBytes(src / "default.xex") == xex_content);
+    }
+
+    // Staged copy path, wrong SHA-1 -> kFailed, .migrating removed, src untouched.
+    {
+      const fs::path src = guard.dir / "xex_copy_bad_src";
+      const fs::path dst = guard.dir / "xex_copy_bad_dst";
+      CHECK(WriteFileBytes(src / "default.xex", xex_content));
+      MoveOptions opts;
+      opts.verify_xex_sha1 = bad_sha1;
+      opts.force_copy_for_test = true;
+      const MoveResult r = MoveFolder(src, dst, opts, no_cancel, nullptr);
+      CHECK(r.outcome == MoveOutcome::kFailed);
+      CHECK(!r.error.empty());
+      CHECK(!fs::exists(dst, ec));
+      CHECK(!fs::exists(guard.dir / "xex_copy_bad_dst.migrating", ec));
+      CHECK(ReadFileBytes(src / "default.xex") == xex_content);
+    }
+
+    // Missing default.xex when verify_xex_sha1 is set -> kFailed on both paths.
+    {
+      const fs::path src = guard.dir / "xex_missing_src";
+      const fs::path dst = guard.dir / "xex_missing_dst";
+      CHECK(WriteFileBytes(src / "other.bin", "data"));
+      MoveOptions opts;
+      opts.verify_xex_sha1 = good_sha1;
+      CHECK(MoveFolder(src, dst, opts, no_cancel, nullptr).outcome == MoveOutcome::kFailed);
+      CHECK(!fs::exists(dst, ec));
+      opts.force_copy_for_test = true;
+      CHECK(MoveFolder(src, dst, opts, no_cancel, nullptr).outcome == MoveOutcome::kFailed);
+      CHECK(!fs::exists(dst, ec));
+      CHECK(!fs::exists(guard.dir / "xex_missing_dst.migrating", ec));
+      CHECK(ReadFileBytes(src / "other.bin") == "data");
+    }
+  }
+
+  // 4. Cancel mid-copy -> kCancelled, dst & .migrating absent, src intact.
+  {
+    const fs::path src = guard.dir / "cancel_src";
+    const fs::path dst = guard.dir / "cancel_dst";
+    CHECK(WriteFileBytes(src / "file1.bin", std::string(1500000, 'A')));
+    CHECK(WriteFileBytes(src / "file2.bin", std::string(1500000, 'B')));
+
+    // Already cancelled before starting.
+    {
+      std::atomic<bool> pre_cancel{true};
+      MoveOptions opts;
+      opts.force_copy_for_test = true;
+      const MoveResult r = MoveFolder(src, dst, opts, pre_cancel, nullptr);
+      CHECK(r.outcome == MoveOutcome::kCancelled);
+      CHECK(!fs::exists(dst, ec));
+      CHECK(!fs::exists(guard.dir / "cancel_dst.migrating", ec));
+    }
+
+    std::atomic<bool> cancel{false};
+    int callbacks = 0;
+    MoveOptions opts;
+    opts.force_copy_for_test = true;
+    const MoveResult r = MoveFolder(src, dst, opts, cancel, [&](const MoveProgress&) {
+      ++callbacks;
+      cancel.store(true, std::memory_order_release);
+    });
+
+    CHECK(callbacks >= 1);
+    CHECK(r.outcome == MoveOutcome::kCancelled);
+    CHECK(!fs::exists(dst, ec));
+    CHECK(!fs::exists(guard.dir / "cancel_dst.migrating", ec));
+    CHECK(fs::file_size(src / "file1.bin", ec) == 1500000);
+    CHECK(fs::file_size(src / "file2.bin", ec) == 1500000);
+  }
+
+  // 5. Refusals: missing src, non-empty dst, ancestor/descendant collisions, trailing slash copy.
+  {
+    // Non-existent src.
+    {
+      const MoveResult r = MoveFolder(guard.dir / "nope", guard.dir / "nope_dst", {}, no_cancel,
+                                      nullptr);
+      CHECK(r.outcome == MoveOutcome::kFailed);
+      CHECK(!r.error.empty());
+    }
+    // Non-empty dst.
+    {
+      const fs::path src = guard.dir / "refuse_src";
+      const fs::path dst = guard.dir / "refuse_nonempty_dst";
+      CHECK(WriteFileBytes(src / "s.txt", "src_data"));
+      CHECK(WriteFileBytes(dst / "d.txt", "dst_data"));
+
+      const MoveResult r = MoveFolder(src, dst, {}, no_cancel, nullptr);
+      CHECK(r.outcome == MoveOutcome::kFailed);
+      CHECK(!r.error.empty());
+      CHECK(ReadFileBytes(src / "s.txt") == "src_data");
+      CHECK(ReadFileBytes(dst / "d.txt") == "dst_data");
+    }
+    // dst inside src, dst == src, and src inside dst.
+    {
+      const fs::path parent = guard.dir / "collision_parent";
+      const fs::path child = parent / "child";
+      CHECK(WriteFileBytes(child / "f.txt", "keep"));
+
+      CHECK(MoveFolder(parent, parent, {}, no_cancel, nullptr).outcome == MoveOutcome::kFailed);
+      CHECK(MoveFolder(parent, parent / "sub_dst", {}, no_cancel, nullptr).outcome ==
+            MoveOutcome::kFailed);
+      CHECK(MoveFolder(child, parent, {}, no_cancel, nullptr).outcome == MoveOutcome::kFailed);
+      CHECK(ReadFileBytes(child / "f.txt") == "keep");
+    }
+    // Trailing slash on dst uses sibling .migrating and succeeds cleanly.
+    {
+      const fs::path src = guard.dir / "trailing_src";
+      const fs::path dst = guard.dir / "trailing_dst";
+      CHECK(WriteFileBytes(src / "ok.txt", "trail"));
+      MoveOptions opts;
+      opts.force_copy_for_test = true;
+      const MoveResult r = MoveFolder(src, dst / "", opts, no_cancel, nullptr);
+      CHECK(r.outcome == MoveOutcome::kDone);
+      CHECK(!fs::exists(src, ec));
+      CHECK(!fs::exists(guard.dir / "trailing_dst.migrating", ec));
+      CHECK(ReadFileBytes(dst / "ok.txt") == "trail");
+    }
+  }
+
+  // 6. Symlink safety during staged copy (file symlink, directory symlink, and src as symlink).
+  {
+    const fs::path outside_file = guard.dir / "outside_secret.txt";
+    CHECK(WriteFileBytes(outside_file, "SECRET_DO_NOT_COPY"));
+
+    const fs::path src = guard.dir / "symlink_src";
+    const fs::path dst = guard.dir / "symlink_dst";
+    CHECK(WriteFileBytes(src / "normal.txt", "normal"));
+
+    std::error_code sym_ec;
+    fs::create_symlink(outside_file, src / "evil_link.txt", sym_ec);
+#ifndef _WIN32
+    CHECK(!sym_ec);
+#endif
+    if (!sym_ec) {
+      MoveOptions opts;
+      opts.force_copy_for_test = true;
+      const MoveResult r = MoveFolder(src, dst, opts, no_cancel, nullptr);
+      CHECK(r.outcome == MoveOutcome::kFailed);
+      CHECK(!r.error.empty());
+      CHECK(!fs::exists(dst, ec));
+      CHECK(!fs::exists(guard.dir / "symlink_dst.migrating", ec));
+      CHECK(ReadFileBytes(outside_file) == "SECRET_DO_NOT_COPY");
+      CHECK(ReadFileBytes(src / "normal.txt") == "normal");
+      CHECK(fs::is_symlink(fs::symlink_status(src / "evil_link.txt", ec)));
+    }
+
+    // Directory symlink cycle inside src.
+    const fs::path cyc_src = guard.dir / "symlink_cycle_src";
+    const fs::path cyc_dst = guard.dir / "symlink_cycle_dst";
+    CHECK(WriteFileBytes(cyc_src / "ok.txt", "ok"));
+    std::error_code dsym_ec;
+    fs::create_directory_symlink(cyc_src, cyc_src / "loop_back", dsym_ec);
+#ifndef _WIN32
+    CHECK(!dsym_ec);
+#endif
+    if (!dsym_ec) {
+      MoveOptions opts;
+      opts.force_copy_for_test = true;
+      const MoveResult r = MoveFolder(cyc_src, cyc_dst, opts, no_cancel, nullptr);
+      CHECK(r.outcome == MoveOutcome::kFailed);
+      CHECK(!r.error.empty());
+      CHECK(!fs::exists(cyc_dst, ec));
+      CHECK(!fs::exists(guard.dir / "symlink_cycle_dst.migrating", ec));
+      CHECK(ReadFileBytes(cyc_src / "ok.txt") == "ok");
+    }
+
+    // Source itself is a symlink -> refused without touching target.
+    const fs::path real_dir = guard.dir / "real_target_dir";
+    const fs::path link_src = guard.dir / "link_as_src";
+    const fs::path link_dst = guard.dir / "link_as_dst";
+    CHECK(WriteFileBytes(real_dir / "keep.txt", "safe"));
+    std::error_code lsrc_ec;
+    fs::create_directory_symlink(real_dir, link_src, lsrc_ec);
+#ifndef _WIN32
+    CHECK(!lsrc_ec);
+#endif
+    if (!lsrc_ec) {
+      const MoveResult r = MoveFolder(link_src, link_dst, {}, no_cancel, nullptr);
+      CHECK(r.outcome == MoveOutcome::kFailed);
+      CHECK(!r.error.empty());
+      CHECK(!fs::exists(link_dst, ec));
+      CHECK(ReadFileBytes(real_dir / "keep.txt") == "safe");
+    }
+  }
+}
+
+static void TestCleanUpMigratingAtStart() {
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  TempDirGuard guard{fs::temp_directory_path() /
+                     ("doa4_portable_cleanup_test_" + std::to_string(stamp))};
+  std::error_code ec;
+  fs::remove_all(guard.dir, ec);
+  CHECK(fs::create_directories(guard.dir, ec) && !ec);
+
+  const fs::path exe_dir = guard.dir / "app";
+  CHECK(WriteFileBytes(exe_dir / "user.migrating" / "foo", "partial_user"));
+  CHECK(WriteFileBytes(exe_dir / "game.migrating" / "bar", "partial_game"));
+  CHECK(WriteFileBytes(exe_dir / "user" / "save.dat", "REAL_SAVE"));
+  CHECK(WriteFileBytes(exe_dir / "game" / "default.xex", "REAL_GAME"));
+
+  const std::vector<std::string> notes = CleanUpMigratingAtStart(exe_dir);
+  CHECK(notes.size() == 2);
+  for (const auto& note : notes) {
+    CHECK(!note.empty());
+  }
+  CHECK(!fs::exists(exe_dir / "user.migrating", ec));
+  CHECK(!fs::exists(exe_dir / "game.migrating", ec));
+  CHECK(ReadFileBytes(exe_dir / "user" / "save.dat") == "REAL_SAVE");
+  CHECK(ReadFileBytes(exe_dir / "game" / "default.xex") == "REAL_GAME");
+
+  // Clean exe_dir -> empty vector; empty exe_dir -> empty vector.
+  const std::vector<std::string> second = CleanUpMigratingAtStart(exe_dir);
+  CHECK(second.empty());
+  CHECK(ReadFileBytes(exe_dir / "user" / "save.dat") == "REAL_SAVE");
+  CHECK(CleanUpMigratingAtStart(fs::path{}).empty());
+}
+
 int main() {
   TestIsInsideOrEqual();
   TestResolveAndFormatSavedPath();
   TestFilesystemHelpers();
   TestResolveUserData();
+  TestPlanMerge();
+  TestMoveFolder();
+  TestCleanUpMigratingAtStart();
 
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

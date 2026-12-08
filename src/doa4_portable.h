@@ -3,8 +3,15 @@
 
 #pragma once
 
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "doa4_gamefiles.h"
 
@@ -57,5 +64,77 @@ struct UserDataDecision {
 // Decides the active user_root from CLI override, saved config, portable
 // `exe_dir/user`, and legacy OS user-data directory.
 UserDataDecision ResolveUserData(const UserDataInputs& in);
+
+inline constexpr uint64_t kSpaceSlack = 64ull << 20;
+
+struct MergeItem {
+  std::string label;
+  std::filesystem::path source;
+  std::filesystem::path target;
+  uint64_t bytes = 0;
+  size_t files = 0;
+  bool same_volume = false;
+  bool is_user_data = false;
+  bool is_game_files = false;
+};
+
+struct MergePlanInputs {
+  std::filesystem::path exe_dir;
+  bool exe_writable = false;
+  std::filesystem::path user_data;
+  bool user_data_from_cli = false;
+  std::filesystem::path game_files;
+  bool game_files_from_cli = false;
+  bool prompt_done = false;
+  bool merge_pending = false;
+  bool suppressed = false;
+  std::optional<uint64_t> free_bytes;
+};
+
+struct MergePlan {
+  std::vector<MergeItem> items;
+  uint64_t extra_bytes_needed = 0;
+  std::optional<uint64_t> free_bytes;
+  bool has_enough_space = true;
+  bool should_prompt_at_startup = false;
+};
+
+// Inspects legacy user-data and game-files folders relative to `exe_dir` and
+// decides which items can be merged into `exe_dir/user` and `exe_dir/game`.
+MergePlan PlanMerge(const MergePlanInputs& in);
+
+struct MoveProgress {
+  uint64_t bytes_done = 0;
+  uint64_t bytes_total = 0;
+  size_t files_done = 0;
+  size_t files_total = 0;
+  std::string current_file;
+};
+
+enum class MoveOutcome { kDone, kCancelled, kFailed };
+
+struct MoveResult {
+  MoveOutcome outcome = MoveOutcome::kFailed;
+  std::string error;
+  std::string cleanup_warning;
+};
+
+struct MoveOptions {
+  std::string_view verify_xex_sha1;
+  bool force_copy_for_test = false;
+};
+
+// Moves `src` to `dst`, using a same-volume atomic rename when possible and a
+// verified staged copy through `<dst>.migrating` otherwise. Never follows
+// symlinks during copy and leaves `src` intact on failure or cancellation.
+MoveResult MoveFolder(const std::filesystem::path& src,
+                      const std::filesystem::path& dst,
+                      const MoveOptions& opts,
+                      const std::atomic<bool>& cancel,
+                      const std::function<void(const MoveProgress&)>& progress);
+
+// Removes any abandoned `user.migrating` / `game.migrating` staging folders
+// inside `exe_dir`, returning one log note per entry found.
+std::vector<std::string> CleanUpMigratingAtStart(const std::filesystem::path& exe_dir);
 
 }  // namespace doa4::portable
