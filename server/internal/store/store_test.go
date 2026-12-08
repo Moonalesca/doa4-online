@@ -1845,3 +1845,131 @@ func TestOpenRejectsCorruptEconomyRecords(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyMigrationBlocks(t *testing.T) {
+	dir := t.TempDir()
+	// Seed two pre-rollout players with no "economy" field (matching pre-0.4.24 players.json).
+	path := filepath.Join(dir, "players.json")
+	seed := `{
+  "last_number": 2,
+  "keys": {
+    "` + hex.EncodeToString(kA[:]) + `": 1,
+    "` + hex.EncodeToString(kB[:]) + `": 2
+  },
+  "players": {
+    "1": {
+      "number": 1,
+      "xuid": 2533274790395905,
+      "name": "Tears",
+      "stats": {
+        "14": {"8216": {"type": 2, "raw": "92b6020000000000"}},
+        "15": {"8216": {"type": 2, "raw": "92b6020000000000"}}
+      }
+    },
+    "2": {
+      "number": 2,
+      "xuid": 2533274790395906,
+      "name": "KASUMI",
+      "stats": {
+        "15": {"8216": {"type": 2, "raw": "50c3000000000000"}}
+      }
+    }
+  }
+}`
+	if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s := mustOpen(t, dir)
+	defer s.Close()
+
+	// Blocking player 1 (and unknown player 999) initializes only player 1 with 0 cash,
+	// default shop/equip, DefaultGP (10,000), reset_epoch=1, force_clear_new_badges=true,
+	// and claims active promos.
+	if err := s.ApplyMigrationBlocks([]uint32{1, 999, 1}, []string{"holiday-2026:popup", "holiday-2026:lobby"}); err != nil {
+		t.Fatalf("ApplyMigrationBlocks: %v", err)
+	}
+
+	st1, err := s.GetEconomy(1)
+	if err != nil {
+		t.Fatalf("GetEconomy(1): %v", err)
+	}
+	wantFlags := wire.EconomyFlagMigrated | wire.EconomyFlagForceClearNewBadges
+	if st1.Flags != wantFlags || st1.ResetEpoch != 1 || st1.ZackCash != 0 || st1.PlaytimeSec != 0 || st1.MilestoneSec != 0 ||
+		st1.Gp0e != DefaultGP || st1.Gp0f != DefaultGP {
+		t.Fatalf("blocked player 1 state = %+v, want flags=%#x epoch=1 cash=0 gp=%d", st1, wantFlags, DefaultGP)
+	}
+	owned1, err := economy.DecompressExact(st1.OwnedZ, economy.OwnedSize)
+	if err != nil || !bytes.Equal(owned1, economy.DefaultOwned()) {
+		t.Fatalf("blocked player 1 owned != DefaultOwned (err=%v)", err)
+	}
+	equip1, err := economy.DecompressExact(st1.EquipZ, economy.EquipSize)
+	if err != nil || !bytes.Equal(equip1, economy.DefaultEquip()) {
+		t.Fatalf("blocked player 1 equip != DefaultEquip (err=%v)", err)
+	}
+	claimed1, err := s.ClaimedPromos(1)
+	if err != nil || len(claimed1) != 2 || claimed1[0] != "holiday-2026:popup" || claimed1[1] != "holiday-2026:lobby" {
+		t.Fatalf("blocked player 1 claimed_promos = %v (err=%v)", claimed1, err)
+	}
+
+	// Attempting to migrate player 1's local save is rejected as already migrated and keeps cash=0.
+	cheatedOwned := economy.DefaultOwned()
+	cheatedOwned[0x10] = 0xFF
+	stMig, status, err := s.MigrateEconomy(1, wire.EconomyMigrate{
+		ZackCash:    999_999,
+		PlaytimeSec: 50000,
+		OwnedZ:      mustCompress(t, cheatedOwned),
+		EquipZ:      mustCompress(t, economy.DefaultEquip()),
+	})
+	if err != nil || status != stats.StatusAlready || stMig.ZackCash != 0 {
+		t.Fatalf("MigrateEconomy(1) = (%+v, status=%d, err=%v), want StatusAlready & cash=0", stMig, status, err)
+	}
+
+	// Player 2 (not blocked) remains eligible to migrate normally.
+	st2, err := s.GetEconomy(2)
+	if err != nil || st2.Flags != wire.EconomyFlagMigrationEligible {
+		t.Fatalf("unblocked player 2 state = (%+v, %v), want MigrationEligible", st2, err)
+	}
+
+	// Legitimate post-rollout cash and GP earned by player 1 are NOT re-wiped on a subsequent startup.
+	earned := uint64(4200)
+	earnedGP := int64(14500)
+	if _, err := s.AdminResetPlayer(AdminResetOpts{Number: 1, SetCash: &earned, SetGP: &earnedGP}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyMigrationBlocks([]uint32{1}, []string{"later-promo:popup"}); err != nil {
+		t.Fatalf("second ApplyMigrationBlocks: %v", err)
+	}
+	if st1After, err := s.GetEconomy(1); err != nil || st1After.ZackCash != 4200 || st1After.Gp0f != 14500 || st1After.ResetEpoch != 1 {
+		t.Fatalf("re-running ApplyMigrationBlocks altered migrated player: %+v (%v)", st1After, err)
+	}
+	if claimedAfter, _ := s.ClaimedPromos(1); len(claimedAfter) != 2 {
+		t.Fatalf("re-running ApplyMigrationBlocks added promos to already-migrated player: %v", claimedAfter)
+	}
+
+	// Reopening from disk preserves player 1's blocked/migrated state.
+	s.Close()
+	if err := s.ApplyMigrationBlocks([]uint32{2}, nil); !errors.Is(err, ErrClosed) {
+		t.Fatalf("ApplyMigrationBlocks after Close = %v, want ErrClosed", err)
+	}
+	s2 := mustOpen(t, dir)
+	defer s2.Close()
+
+	// Save failure rolls back in-memory state cleanly.
+	tmp := filepath.Join(dir, tmpName)
+	if err := os.Mkdir(tmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.ApplyMigrationBlocks([]uint32{2}, []string{"p:popup"}); err == nil {
+		t.Fatal("ApplyMigrationBlocks succeeded through dir tmp")
+	}
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+	if st2After, err := s2.GetEconomy(2); err != nil || st2After.Flags != wire.EconomyFlagMigrationEligible || st2After.Gp0f != 50000 {
+		t.Fatalf("player 2 state changed after rollback: %+v (%v)", st2After, err)
+	}
+	if claimed2, _ := s2.ClaimedPromos(2); len(claimed2) != 0 {
+		t.Fatalf("player 2 claimed_promos changed after rollback: %v", claimed2)
+	}
+}

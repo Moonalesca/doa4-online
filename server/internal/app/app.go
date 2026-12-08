@@ -94,10 +94,11 @@ type Settings struct {
 	ZackCashBasePct        int                `json:"zack_cash_base_pct"`
 	CashEvents             []promos.CashEvent `json:"cash_events"`
 	Promos                 []promos.Promo     `json:"promos"`
-	BoardExcludedPlayers   []uint32           `json:"board_excluded_players"`
-	BoardExcludedNames     []string           `json:"board_excluded_names"`
-	AdminSocket            string             `json:"admin_socket"`
-	MilestoneThresholdsSec []uint64           `json:"milestone_thresholds_sec"`
+	BoardExcludedPlayers    []uint32           `json:"board_excluded_players"`
+	BoardExcludedNames      []string           `json:"board_excluded_names"`
+	MigrationBlockedPlayers []uint32           `json:"migration_blocked_players"`
+	AdminSocket             string             `json:"admin_socket"`
+	MilestoneThresholdsSec  []uint64           `json:"milestone_thresholds_sec"`
 }
 
 // Defaults returns the settings every absent key takes (WIRE.md W2, W4).
@@ -282,6 +283,11 @@ func (st Settings) Check() error {
 			return fmt.Errorf("board_excluded_names[%d] is empty", i)
 		}
 	}
+	for i, n := range st.MigrationBlockedPlayers {
+		if n == 0 || n > store.MaxNumber {
+			return fmt.Errorf("migration_blocked_players[%d] is %d, must be 1 to %d", i, n, store.MaxNumber)
+		}
+	}
 	return nil
 }
 
@@ -378,6 +384,12 @@ func Start(st Settings, logw io.Writer) (*Running, error) {
 	}
 	sto.SetMaxPlayers(st.MaxPlayers)
 	sto.SetBoardExclusions(st.BoardExcludedPlayers, st.BoardExcludedNames)
+	if len(st.MigrationBlockedPlayers) > 0 {
+		if err := sto.ApplyMigrationBlocks(st.MigrationBlockedPlayers, promoEng.ActiveClaimKeys(time.Now())); err != nil {
+			sto.Close()
+			return nil, err
+		}
+	}
 	fail := func(err error, cs ...io.Closer) (*Running, error) {
 		for _, c := range cs {
 			c.Close()

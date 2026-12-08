@@ -1380,6 +1380,93 @@ func (s *Store) InspectPlayer(number uint32) (InspectResult, error) {
 	return s.inspectLocked(r)
 }
 
+func appendClaimedPromos(existing, keys []string) []string {
+	if len(keys) == 0 {
+		return existing
+	}
+	seen := make(map[string]bool, len(existing)+len(keys))
+	for _, pk := range existing {
+		seen[pk] = true
+	}
+	out := existing
+	for _, pk := range keys {
+		if pk != "" && !seen[pk] {
+			seen[pk] = true
+			out = append(out, pk)
+		}
+	}
+	return out
+}
+
+// ApplyMigrationBlocks pre-initializes unmigrated pre-rollout accounts listed
+// in players to a wiped, zero-cash default economy (Migrated=true, ResetEpoch=1,
+// ForceClearNewBadges=true, ZackCash=0, default owned/equip), resets their GP
+// to DefaultGP (10,000), and marks any activePromoClaimKeys as claimed so their
+// local save cannot migrate and their online balance starts at 0. Accounts not
+// present in the store or already having an Economy record are left untouched,
+// making repeated startup calls idempotent.
+func (s *Store) ApplyMigrationBlocks(players []uint32, activePromoClaimKeys []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+	if len(players) == 0 {
+		return nil
+	}
+	type rollbackEntry struct {
+		r         *record
+		oldStats  stats.Views
+		oldPromos []string
+	}
+	var modified []rollbackEntry
+	rollbackAll := func() {
+		for _, m := range modified {
+			m.r.Stats = m.oldStats
+			m.r.Economy = nil
+			m.r.ClaimedPromos = m.oldPromos
+		}
+	}
+	for _, n := range players {
+		r := s.player(n)
+		if r == nil || r.Economy != nil {
+			continue
+		}
+		views := []wire.View{{ViewId: viewGP0f, Props: []wire.Prop{gpProp(DefaultGP)}}}
+		if _, has0e := r.Stats[viewGP0e][propGP]; has0e {
+			views = append(views, wire.View{ViewId: viewGP0e, Props: []wire.Prop{gpProp(DefaultGP)}})
+		}
+		ns, err := stats.Apply(r.Stats, views)
+		if err != nil {
+			rollbackAll()
+			return err
+		}
+		modified = append(modified, rollbackEntry{
+			r:         r,
+			oldStats:  r.Stats,
+			oldPromos: slices.Clone(r.ClaimedPromos),
+		})
+		r.Stats = ns
+		r.Economy = &EconomyRecord{
+			Migrated:            true,
+			ResetEpoch:          1,
+			ForceClearNewBadges: true,
+			ZackCash:            0,
+			OwnedZ:              defaultOwnedB64,
+			EquipZ:              defaultEquipB64,
+		}
+		r.ClaimedPromos = appendClaimedPromos(r.ClaimedPromos, activePromoClaimKeys)
+	}
+	if len(modified) == 0 {
+		return nil
+	}
+	if err := s.save(); err != nil {
+		rollbackAll()
+		return err
+	}
+	return nil
+}
+
 // AdminResetPlayer resets a player's GP, cash, and/or online shop inventory atomically.
 func (s *Store) AdminResetPlayer(opts AdminResetOpts) (InspectResult, error) {
 	s.mu.Lock()
@@ -1449,18 +1536,7 @@ func (s *Store) AdminResetPlayer(opts AdminResetOpts) (InspectResult, error) {
 			OwnedZ:              defaultOwnedB64,
 			EquipZ:              defaultEquipB64,
 		}
-		if len(opts.ActivePromoClaimKeys) > 0 {
-			seen := make(map[string]bool, len(r.ClaimedPromos)+len(opts.ActivePromoClaimKeys))
-			for _, pk := range r.ClaimedPromos {
-				seen[pk] = true
-			}
-			for _, pk := range opts.ActivePromoClaimKeys {
-				if pk != "" && !seen[pk] {
-					seen[pk] = true
-					r.ClaimedPromos = append(r.ClaimedPromos, pk)
-				}
-			}
-		}
+		r.ClaimedPromos = appendClaimedPromos(r.ClaimedPromos, opts.ActivePromoClaimKeys)
 	} else if opts.SetCash != nil {
 		if r.Economy == nil {
 			r.Economy = newDefaultEconomy(*opts.SetCash)

@@ -13,6 +13,9 @@
   "Tears",
   "MoistHoleFaggot"
  ],
+ "migration_blocked_players": [
+  431
+ ],
  "zack_cash_base_pct": 200,
  "milestone_thresholds_sec": [],
  "cash_events": [],

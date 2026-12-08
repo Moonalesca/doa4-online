@@ -139,10 +139,11 @@ func TestSettingsReachComponents(t *testing.T) {
 		Promos: []promos.Promo{
 			{Id: "p1", StartsAt: "2026-12-01T00:00:00Z", EndsAt: "2026-12-02T00:00:00Z", ZackCash: 1000, PopupText: "hi"},
 		},
-		BoardExcludedPlayers:   []uint32{42},
-		BoardExcludedNames:     []string{"Tears"},
-		AdminSocket:            filepath.Join(sockDir, "a.sock"),
-		MilestoneThresholdsSec: []uint64{3600, 7200},
+		BoardExcludedPlayers:    []uint32{42},
+		BoardExcludedNames:      []string{"Tears"},
+		MigrationBlockedPlayers: []uint32{42},
+		AdminSocket:             filepath.Join(sockDir, "a.sock"),
+		MilestoneThresholdsSec:  []uint64{3600, 7200},
 	}
 	if got := UdpLimits(st); got != (udpside.Limits{HelloRate: 11, HelloBurst: 12, RelayRate: 241, RelayBurst: 481,
 		ForgetAfter: 46 * time.Second, MaxHelloSources: 65537, RelayBytesPerPlayerDay: 4000000001}) {
@@ -518,6 +519,8 @@ func TestLoadSettingsPromosAndValidation(t *testing.T) {
 		{"board excluded player 0", `{"board_excluded_players": [0]}`},
 		{"board excluded player out of range", `{"board_excluded_players": [16777215]}`},
 		{"board excluded empty name", `{"board_excluded_names": ["   "]}`},
+		{"migration blocked player 0", `{"migration_blocked_players": [0]}`},
+		{"migration blocked player out of range", `{"migration_blocked_players": [16777215]}`},
 	} {
 		if _, err := LoadSettings(writeSettings(t, tc.body)); err == nil {
 			t.Errorf("%s: LoadSettings succeeded, want error", tc.name)
@@ -552,6 +555,73 @@ func TestLoadSettingsPromosAndValidation(t *testing.T) {
 	}
 	if !reflect.DeepEqual(deploy.BoardExcludedNames, []string{"Tears", "MoistHoleFaggot"}) {
 		t.Errorf("deploy/d4ro.json board_excluded_names = %v, want [Tears MoistHoleFaggot]", deploy.BoardExcludedNames)
+	}
+	if !reflect.DeepEqual(deploy.MigrationBlockedPlayers, []uint32{431}) {
+		t.Errorf("deploy/d4ro.json migration_blocked_players = %v, want [431]", deploy.MigrationBlockedPlayers)
+	}
+}
+
+func TestStartAppliesMigrationBlocks(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Keygen(dir); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Join(dir, "data")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var pub [32]byte
+	copy(pub[:], ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x42}, 32)).Public().(ed25519.PublicKey))
+	seed := `{
+  "last_number": 431,
+  "keys": {
+    "` + hex.EncodeToString(pub[:]) + `": 431
+  },
+  "players": {
+    "431": {
+      "number": 431,
+      "xuid": 2533274790396335,
+      "name": "Tears",
+      "stats": {
+        "15": {"8216": {"type": 2, "raw": "92b6020000000000"}}
+      }
+    }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(dataDir, "players.json"), []byte(seed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	st := Defaults()
+	st.ListenTcp, st.ListenUdp = "127.0.0.1:0", "127.0.0.1:0"
+	st.DataDir, st.KeyFile = dataDir, filepath.Join(dir, "server.key")
+	st.MigrationBlockedPlayers = []uint32{431}
+	st.Promos = []promos.Promo{{
+		Id:        "active-gift",
+		StartsAt:  now.Add(-time.Hour).Format(time.RFC3339),
+		EndsAt:    now.Add(time.Hour).Format(time.RFC3339),
+		ZackCash:  10000,
+		PopupText: "Gift",
+	}}
+
+	var log bytes.Buffer
+	r, err := Start(st, &log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	insp, err := r.st.InspectPlayer(431)
+	if err != nil {
+		t.Fatalf("InspectPlayer(431): %v", err)
+	}
+	if !insp.HasEconomy || !insp.Migrated || insp.ResetEpoch != 1 || !insp.ForceClearNewBadges ||
+		insp.ZackCash != 0 || insp.OwnedLobbiesMask != 0 || insp.Gp0e != store.DefaultGP || insp.Gp0f != store.DefaultGP {
+		t.Fatalf("InspectPlayer(431) = %+v, want wiped zero-cash migrated economy with DefaultGP", insp)
+	}
+	if !reflect.DeepEqual(insp.ClaimedPromos, []string{"active-gift:popup"}) {
+		t.Fatalf("ClaimedPromos(431) = %v, want [active-gift:popup]", insp.ClaimedPromos)
 	}
 }
 
