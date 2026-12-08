@@ -491,8 +491,8 @@ func TestLoadSettingsPromosAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadSettings(deploy/d4ro.json): %v", err)
 	}
-	if deploy.ZackCashBasePct != 150 {
-		t.Errorf("deploy/d4ro.json zack_cash_base_pct = %d, want 150", deploy.ZackCashBasePct)
+	if deploy.ZackCashBasePct != 200 {
+		t.Errorf("deploy/d4ro.json zack_cash_base_pct = %d, want 200", deploy.ZackCashBasePct)
 	}
 	if len(deploy.Promos) != 1 {
 		t.Fatalf("deploy/d4ro.json len(promos) = %d, want 1", len(deploy.Promos))

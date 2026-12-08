@@ -122,8 +122,17 @@ struct ActivePopup {
 
 struct ShopPromoHookState {
   std::string nikki_greeting;
+  std::string nikki_page2;
   std::string fallback_promo_id;
 };
+
+std::pair<std::string, std::string> SplitNikkiPages(std::string_view text) {
+  const size_t sep = text.find("\n\n");
+  if (sep == std::string_view::npos) {
+    return {std::string(text), {}};
+  }
+  return {std::string(text.substr(0, sep)), std::string(text.substr(sep + 2))};
+}
 
 std::mutex g_mu;
 ActivePopup g_popup;
@@ -383,13 +392,15 @@ REX_HOOK_RAW(sub_824C0548) {
       if (LoadU32(base, kShopModeAddr) == 0u) {
         StoreU32(base, kShopModeAddr, 1u);
         StoreU32(base, kShopModeCopyAddr, 1u);
+        auto [page1, page2] = SplitNikkiPages(dec.nikki_text);
         {
           std::lock_guard<std::mutex> lock(g_mu);
           g_shop.fallback_promo_id = dec.promo_id;
-          g_shop.nikki_greeting = dec.nikki_text;
+          g_shop.nikki_greeting = page1;
+          g_shop.nikki_page2 = page2;
         }
-        if (!dec.nikki_text.empty()) {
-          WriteNikkiText(base, dec.nikki_text);
+        if (!page1.empty()) {
+          WriteNikkiText(base, page1);
         }
       }
       break;
@@ -436,13 +447,15 @@ REX_HOOK_RAW(sub_824EA010) {
     __imp__sub_824EA010(ctx, base);
     return;
   }
-  std::string greeting;
+  std::string page1;
+  std::string page2;
   bool is_fallback = false;
   {
     std::lock_guard<std::mutex> lock(g_mu);
     is_fallback = !g_shop.fallback_promo_id.empty();
     if (is_fallback) {
-      greeting = g_shop.nikki_greeting;
+      page1 = g_shop.nikki_greeting;
+      page2 = g_shop.nikki_page2;
     }
   }
   if (!is_fallback || LoadU32(base, kShopModeAddr) != 1u) {
@@ -457,9 +470,22 @@ REX_HOOK_RAW(sub_824EA010) {
   if (obj != 0u) {
     const uint32_t step_after = LoadU32(base, obj + 0x18u);
     if (step_before == 1u && step_after == 2u) {
-      if (!greeting.empty()) {
-        WriteNikkiText(base, greeting);
+      if (!page2.empty()) {
+        // Two-page fallback greeting: show page 2 with the native (A) prompt before entering the picker.
+        WriteNikkiText(base, page2);
+        StoreU32(base, kNikkiMsgIdAddr, 0x3DCu);
+      } else {
+        if (!page1.empty()) {
+          WriteNikkiText(base, page1);
+        }
+        StoreU32(base, kNikkiMsgIdAddr, 0x3DEu);
+        StoreU32(base, kNikkiIntroTimerAddr, 0x1Eu);
+        rex::memory::store<uint8_t>(base + kNikkiIntroFlagAddr, 0u);
+        StoreU32(base, obj + 0x18u, 4u);
+        ctx.r3.u64 = 2u;  // transition directly to State 1 (lobby picker)
       }
+    } else if (step_before == 2u && step_after == 3u && !page2.empty()) {
+      WriteNikkiText(base, page2);
       StoreU32(base, kNikkiMsgIdAddr, 0x3DEu);
       StoreU32(base, kNikkiIntroTimerAddr, 0x1Eu);
       rex::memory::store<uint8_t>(base + kNikkiIntroFlagAddr, 0u);
@@ -480,7 +506,7 @@ REX_HOOK_RAW(sub_824EC100) {
   {
     std::lock_guard<std::mutex> lock(g_mu);
     if (!g_shop.fallback_promo_id.empty()) {
-      greeting = g_shop.nikki_greeting;
+      greeting = g_shop.nikki_page2.empty() ? g_shop.nikki_greeting : g_shop.nikki_page2;
     }
   }
   if (!greeting.empty()) {
@@ -501,6 +527,7 @@ REX_HOOK_RAW(sub_824EC208) {
       claimed_id = std::move(g_shop.fallback_promo_id);
       g_shop.fallback_promo_id.clear();
       g_shop.nikki_greeting.clear();
+      g_shop.nikki_page2.clear();
     }
   }
   if (!claimed_id.empty()) {
