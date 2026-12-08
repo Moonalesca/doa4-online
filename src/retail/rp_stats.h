@@ -77,9 +77,10 @@
 // the table and the record holds, with 8 or 16 hex digits, at least one property of that view's table; the row's rank is
 // 1 and its rating the value of the view's rating property (its column 65534) as a signed integer (8 bytes as they are,
 // 4 bytes sign-extended), 0 when the record does not hold it. The row carries one column per column id the read asked
-// for that the view's table holds, in the order asked: the id, the type byte of the property id's top four bits (the
-// reference's X_USER_DATA_TYPE numbers, fork: src/xenia/kernel/xam/user_data.h:35-45, the type taken from the id as
-// UserData::get_type does, :24-31 and :152-154) and the stored value (a 4-byte type's value in the first 4 bytes of the
+// for that the view's table holds, in the order asked: the id, the type byte of the property id's top four bits (with
+// context ids, top nibble 0, emitted as INT32 = 1 because X_USER_STATS_COLUMN / DOA4's stats_GetColumnValue 0x824443F0
+// only reads INT32 and INT64 and the game's own write templates tag context columns as INT32; fork:
+// src/xenia/kernel/xam/user_data.h:35-45) and the stored value (a 4-byte type's value in the first 4 bytes of the
 // 8, the rest zero). A property the record does not hold is given as type UNSET (0xFF) with a zero value: the
 // reference's backend returns UNSET for a requested column without stats (fork:
 // src/xenia/kernel/json/leaderboard_object_json.cc:191-195), and WriteResults copies the column as it comes (:456-457).

@@ -313,11 +313,15 @@ std::optional<StoredRow> RowFromRecord(uint32_t view, const meet::Record& record
   for (const uint16_t id : columns) {
     const bool system = id == kRankColumn || id == kRatingColumn || id == kGamertagColumn;
     const TitleColumn* c = system ? nullptr : FindTitleColumn(view, id);
-    const uint32_t type = c ? c->property >> 28 : 0;
-    if (!c || type == 4 || type == 6) {  // not the view's, a system id, or a string or binary (never a column)
+    const uint32_t prop_type = c ? c->property >> 28 : 0;
+    if (!c || prop_type == 4 || prop_type == 6) {  // not the view's, a system id, or a string or binary (never a column)
       row->left_out.push_back(id);
       continue;
     }
+    // Context-ID stats columns (0x00000005 Flag, 0x00000006 Character, 0x00000007 Tag Partner) carry
+    // X_USER_DATA_TYPE::INT32 (1) in X_USER_STATS_COLUMN: DOA4's property templates write them with type 1 and
+    // stats_GetColumnValue (0x824443F0) only reads types 1 (INT32) and 2 (INT64), returning 0 for type 0 (CONTEXT).
+    const uint8_t type = prop_type == 0 ? 1 : uint8_t(prop_type);
     const std::optional<int64_t> v = HeldValue(record, c->property);
     const auto encoded = [&](int64_t x) {  // a 4-byte type's value in the first 4 bytes of the 8, the rest zero
       return ValueSize(c->property) == 4 ? uint64_t(uint32_t(x)) << 32 : uint64_t(x);
@@ -327,15 +331,15 @@ std::optional<StoredRow> RowFromRecord(uint32_t view, const meet::Record& record
     if (const AnsweredColumn* a = answered ? FindAnsweredColumn(view, id) : nullptr) {
       const std::string* text = Find(record, PropertyKey(c->property));
       const bool held = text && text->size() == size_t(ValueSize(c->property)) * 2 && v && *v == a->value;
-      row->columns.push_back(Column{id, uint8_t(type), encoded(a->value), false, !held});
+      row->columns.push_back(Column{id, type, encoded(a->value), false, !held});
       continue;
     }
     if (!v) {  // absent, or present with a value that is not 8 or 16 hex digits (marked for the log)
       row->columns.push_back(Column{id, kTypeUnset, 0, Find(record, PropertyKey(c->property)) != nullptr});
     } else if (ValueSize(c->property) == 4) {
-      row->columns.push_back(Column{id, uint8_t(type), uint64_t(uint32_t(*v)) << 32});
+      row->columns.push_back(Column{id, type, uint64_t(uint32_t(*v)) << 32});
     } else {
-      row->columns.push_back(Column{id, uint8_t(type), uint64_t(*v)});
+      row->columns.push_back(Column{id, type, uint64_t(*v)});
     }
   }
   return row;

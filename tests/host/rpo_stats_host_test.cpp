@@ -686,7 +686,7 @@ void GuestRowsOfPage() {
   std::optional<ps16::StoredRow> r = g.rows(0x0F, 0x0009000000000005ull, {1, 2});
   CHECK(r && r->rank == 12 && r->rating == 9600 && r->name == "ABC" && r->columns.size() == 2);
   if (r && r->columns.size() == 2) {
-    CHECK(r->columns[0].id == 1 && r->columns[0].type == 0 && r->columns[0].value == 0x0000000700000000ull);
+    CHECK(r->columns[0].id == 1 && r->columns[0].type == 1 && r->columns[0].value == 0x0000000700000000ull);
     CHECK(r->columns[1].id == 2 && r->columns[1].type == ps16::kTypeUnset);  // the refused prop is not held
   }
   r = g.rows(0x0F, 0x0009000000000009ull, {1, 2});
@@ -700,6 +700,27 @@ void GuestRowsOfPage() {
   // another view than the page's: no row
   const rs::GuestPage h = rs::GuestRows(page, nullptr);
   CHECK(h.rows && !h.rows(0x0E, 0x0009000000000009ull, {1, 2}));
+  // Time Attack Tag (0x02) & Survival Single (0x04): wire props 0x0005/0x0006/0x0007 (Flag/Character/Tag Partner)
+  // decode to X_USER_DATA_TYPE INT32 (1) so DOA4's stats_GetColumnValue reads the real characters.
+  const wire::BoardPage ta_tag = PageOf(
+      0x02, 0x2006, 1,
+      {Row(1, 0x0009000000000053ull, "Dwreck",
+           {P(0x1005, 1, {0x34, 0x12, 0, 0, 0, 0, 0, 0}), P(0x0005, 1, {0x02, 0, 0, 0, 0, 0, 0, 0}),
+            P(0x0006, 1, {0x05, 0, 0, 0, 0, 0, 0, 0}), P(0x0007, 1, {0x0E, 0, 0, 0, 0, 0, 0, 0}),
+            P(0x2006, 2, {0x01, 0, 0, 0, 0, 0, 0, 0})})});
+  uint32_t ta_skipped = 0;
+  const rs::GuestPage ta_g = rs::GuestRows(ta_tag, &ta_skipped);
+  CHECK(ta_skipped == 0 && ta_g.rows);
+  if (ta_g.rows) {
+    const std::optional<ps16::StoredRow> tr = ta_g.rows(0x02, 0x0009000000000053ull, {1, 2, 3, 4});
+    CHECK(tr && tr->columns.size() == 4);
+    if (tr && tr->columns.size() == 4) {
+      CHECK(tr->columns[0].id == 1 && tr->columns[0].type == 1 && tr->columns[0].value == 0x0000123400000000ull);
+      CHECK(tr->columns[1].id == 2 && tr->columns[1].type == 1 && tr->columns[1].value == 0x0000000200000000ull);
+      CHECK(tr->columns[2].id == 3 && tr->columns[2].type == 1 && tr->columns[2].value == 0x0000000500000000ull);
+      CHECK(tr->columns[3].id == 4 && tr->columns[3].type == 1 && tr->columns[3].value == 0x0000000E00000000ull);
+    }
+  }
 }
 
 // Fix round 1, F1 (R158): an own write's stale mark is never undone by a page the server may have answered before it

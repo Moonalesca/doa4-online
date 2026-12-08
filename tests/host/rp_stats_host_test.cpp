@@ -952,9 +952,56 @@ int main() {
     // (mark round, R159: 0x0D's column 1 is the stand-in's answer, type 2 value 1, no longer UNSET)
     CHECK(r && r->rating == 3 &&
           r->columns == (Cols{{8, 1, 0xFFFFFF9C00000000ull}, {1, 2, 1, false, true}}));  // NOT ..FFFF9C
-    // a context property (type 0, 4 bytes): 0x0C column 1, p00000005
+    // a context property (top nibble 0, 4 bytes): 0x0C column 1, p00000005. Xbox Live / DOA4's stats_GetColumnValue
+    // (0x824443F0) only reads X_USER_DATA_TYPE INT32 (1) and INT64 (2), returning 0 for CONTEXT (0); the game's own
+    // write templates also tag 0x00000005/6/7 as INT32 (1).
     r = RowFromRecord(0x0C, {{"p00000005", "00000007"}}, {1});
-    CHECK(r && r->columns == (Cols{{1, 0, 0x0000000700000000ull}}) && r->rating == 0);
+    CHECK(r && r->columns == (Cols{{1, 1, 0x0000000700000000ull}}) && r->rating == 0);
+    // Time Attack & Survival single/tag boards: Flag (0x00000005), Character (0x00000006) and Tag Partner
+    // (0x00000007) must all carry X_USER_DATA_TYPE INT32 (1) so DOA4 reads the real characters instead of 0 (Zack /
+    // 0xFD -> Spartan).
+    r = RowFromRecord(0x01,
+                      {{"p10000005", "00001234"},
+                       {"p00000005", "00000002"},
+                       {"p00000006", "0000000a"},
+                       {"p20000006", "000fffffffffedcc"}},
+                      {1, 2, 3});
+    CHECK(r && r->columns == (Cols{{1, 1, 0x0000123400000000ull},
+                                   {2, 1, 0x0000000200000000ull},
+                                   {3, 1, 0x0000000A00000000ull}}));
+    r = RowFromRecord(0x02,
+                      {{"p10000005", "00002345"},
+                       {"p00000005", "00000003"},
+                       {"p00000006", "00000005"},
+                       {"p00000007", "0000000e"},
+                       {"p20000006", "000fffffffffdcbb"}},
+                      {1, 2, 3, 4});
+    CHECK(r && r->columns == (Cols{{1, 1, 0x0000234500000000ull},
+                                   {2, 1, 0x0000000300000000ull},
+                                   {3, 1, 0x0000000500000000ull},
+                                   {4, 1, 0x0000000E00000000ull}}));
+    r = RowFromRecord(0x04,
+                      {{"p10000008", "00000019"},
+                       {"p00000005", "00000001"},
+                       {"p00000006", "00000010"},
+                       {"p20000007", "00000000000f4240"}},
+                      {1, 2, 3});
+    CHECK(r && r->rating == 1000000 &&
+          r->columns == (Cols{{1, 1, 0x0000001900000000ull},
+                              {2, 1, 0x0000000100000000ull},
+                              {3, 1, 0x0000001000000000ull}}));
+    r = RowFromRecord(0x08,
+                      {{"p10000008", "00000032"},
+                       {"p00000005", "00000004"},
+                       {"p00000006", "00000007"},
+                       {"p00000007", "00000014"},
+                       {"p20000007", "00000000001e8480"}},
+                      {1, 2, 3, 4});
+    CHECK(r && r->rating == 2000000 &&
+          r->columns == (Cols{{1, 1, 0x0000003200000000ull},
+                              {2, 1, 0x0000000400000000ull},
+                              {3, 1, 0x0000000700000000ull},
+                              {4, 1, 0x0000001400000000ull}}));
     // only a property outside the view's table: no row; a value that is not 8 or 16 hex digits is not held
     CHECK(!RowFromRecord(0x0C, {{"p20000018", "0000000000002774"}}, {2, 3, 4}));
     CHECK(!RowFromRecord(0x0C, {{"p2000000a", "000000000000000z"}}, {2}));
@@ -1212,12 +1259,12 @@ int main() {
     // a row from the hand keys alone is a row the store gives: column 1 answered there too
     r = RowFromRecord(0x0D, {{"rank", "4"}}, {1, 2});
     CHECK(r && r->rank == 4 && r->columns == (Cols{answered, {2, 0xFF, 0}}));
-    // views 0x0C (column 1 is p00000005, type 0) and 0x1A (column 1 is p20000048, type 2 like 0x0D's): as today
-    // (controls: they go red only under a rule applied to other views)
+    // views 0x0C (column 1 is p00000005, context emitted as INT32 = 1) and 0x1A (column 1 is p20000048, type 2 like
+    // 0x0D's): not substituted by kAnsweredColumns (controls: they go red only under a rule applied to other views)
     r = RowFromRecord(0x0C, {{"p20000009", "0000000000000001"}}, {1, 2});
     CHECK(r && r->columns == (Cols{{1, 0xFF, 0}, {2, 2, 1}}));
     r = RowFromRecord(0x0C, {{"p00000005", "00000000"}, {"p20000009", "0000000000000001"}}, {1});
-    CHECK(r && r->columns == (Cols{{1, 0, 0}}));
+    CHECK(r && r->columns == (Cols{{1, 1, 0}}));
     r = RowFromRecord(0x1A, {{"p20000049", "0000000000000003"}}, {1, 2});
     CHECK(r && r->columns == (Cols{{1, 0xFF, 0}, {2, 2, 3}}));
     r = RowFromRecord(0x1A, {{"p20000048", "0000000000000000"}}, {1});
