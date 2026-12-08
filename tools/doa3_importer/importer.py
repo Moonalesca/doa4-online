@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 
-from . import DATA_DIR, ImportRefused, LOCKED, NO_SPACE, NO_WRITE, OTHER, READ_ERROR, convert, library, load_data, reuse, sources, split
+from . import DATA_DIR, ImportRefused, LOCKED, NO_SPACE, NO_WRITE, OTHER, READ_ERROR, REFUSAL_CODES, convert, library, load_data, reuse, sources, split
 
 if __package__ and "." in __package__:
     from .. import doa2u_importer as _doa2u
@@ -36,6 +36,7 @@ REUSE_DIR = "doa3-reuse"
 VERSION_FILE = "doa3-import.json"
 READY = "ready"
 CHECK_TIMEOUT = 30
+RENAME_TRIES, RENAME_WAIT = 20, 0.25
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 RENAME_CHECK = re.compile(r"^doa3\.rename-check-(\d{8}-\d{6})(?:-(\d+))?$")
 _EMIT_LOCK = threading.Lock()
@@ -144,21 +145,32 @@ def _sha1_file(path):
 def _write_new(path, data):
     temp = path + f".tmp{os.getpid()}"
     try:
-        with open(temp, "wb") as fh:
-            fh.write(data)
-        os.replace(temp, path)
-    finally:
-        if os.path.lexists(temp):
-            try:
-                os.remove(temp)
-            except OSError:
-                pass
+        try:
+            with open(temp, "wb") as fh:
+                fh.write(data)
+            _rename(temp, path)
+        finally:
+            if os.path.lexists(temp):
+                _remove(temp)
+    except OSError as exc:
+        raise ImportRefused(
+            path,
+            f"could not be written ({exc})",
+            code=NO_SPACE if _disk_full(exc) else NO_WRITE,
+        ) from exc
 
 
 def _rename(src, dst):
     if os.path.lexists(dst):
         raise FileExistsError(errno.EEXIST, "already exists", dst)
-    os.replace(src, dst)
+    for attempt in range(RENAME_TRIES):
+        try:
+            os.rename(src, dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == RENAME_TRIES - 1:
+                raise
+            time.sleep(RENAME_WAIT)
 
 
 def _remove(path):
@@ -187,7 +199,8 @@ def _call_doa2u(fn, *args, **kwargs):
     try:
         return fn(*args, **kwargs)
     except _doa2u.ImportRefused as exc:
-        raise ImportRefused(exc.path, getattr(exc, "reason", str(exc)), code=exc.code) from exc
+        code = exc.code if exc.code in REFUSAL_CODES else OTHER
+        raise ImportRefused(exc.path, getattr(exc, "reason", str(exc)), code=code) from exc
 
 
 class _Run:
@@ -240,7 +253,7 @@ class _Run:
         self.plan_reports = {}
 
     def say(self, text):
-        print(f"doa3_importer: {text}")
+        emit(f"doa3_importer: {text}")
 
     def act(self, text):
         self.actions.append(text)
@@ -248,7 +261,7 @@ class _Run:
 
     def at(self, *fields):
         if self.progress is not None:
-            self.progress("@" + " ".join(str(x) for x in fields))
+            self.progress("@" + " ".join(_one_line(x) for x in fields))
 
     def run(self):
         try:

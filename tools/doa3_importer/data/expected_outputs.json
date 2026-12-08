@@ -143,7 +143,7 @@
   },
   "gen01": {
    "pivot": {
-    "runtime/doa2u-accessories.bin": "0b3d09e1e380c7d4d8982bd4c67b2369051dba4096d64e0942b952a2f732c891",
+    "runtime/doa2u-accessories.bin": "811a201a5955a1de106794d52d085265a30fa459ce183c86d673e1c795bee3c2",
     "runtime/doa2u-arm-roll.bin": "524bec3f154a1cc6f944cdc50348ff7c622cdbe52328e8487fdfb27d1e2cf8d6",
     "runtime/doa2u-surface.bin": "4956ffb4dc966c8b7a067c5045797d636eb037cd4ab210ac0afa5ad37da26548",
     "runtime/gen00.cat": "5feb2ccf73d58a2345e22a5fc95bbf59933c14d260f2158964ef7e32f56ec8b2",

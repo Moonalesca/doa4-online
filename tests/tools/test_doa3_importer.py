@@ -1,5 +1,6 @@
 """Offline unit tests for the DOA3 Task 5 importer, planner, library builder, recipes, and CLI."""
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -593,7 +594,6 @@ class TestDoa3ImporterRunAndCli(unittest.TestCase):
             ]), 1)
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(cli.main(["import"]), 2)
-
         # Verify standalone python -E -s -B -m doa3_importer --help works from tools/ cwd
         env = dict(os.environ)
         env.pop("PYTHONPATH", None)
@@ -607,6 +607,199 @@ class TestDoa3ImporterRunAndCli(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("doa3", proc.stdout.lower())
+
+
+class TestDoa3FixRound1(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="doa3_fix1_")
+        self.ud = os.path.join(self.tmp, "ud")
+        self.engine = os.path.join(self.tmp, "engine")
+        self.game = os.path.join(self.tmp, "game")
+        self.doa3 = os.path.join(self.tmp, "doa3")
+        for d in (self.ud, os.path.join(self.engine, "_internal", "data"), self.game, self.doa3):
+            os.makedirs(d, exist_ok=True)
+        self.xbe_path = _write_bytes(os.path.join(self.doa3, "Default.xbe"), _synthetic_doa3_xbe({
+            14: {1: (0.0, 0.30, 0.0), 17: (0.02, -0.03, 0.04), 21: (-0.02, 0.03, -0.04)},
+        }))
+        _write_bytes(os.path.join(self.doa3, "loadfile.afs"), b"AFS\0")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_d2acc1_deduplicate_prefers_non_mode3_and_rejects_dup_source(self):
+        from tools.doa3_importer import doa3_worker
+
+        rhash = hashlib.sha256(b"pkg").digest()
+        sig_a = bytearray(52)
+        sig_a[1:4] = b"\x01\x01\x32"
+        sig_b = bytearray(52)
+        sig_b[1:4] = b"\x01\x00\x32"
+        sig_c = b"TAG9BYTE"
+
+        # 4 records where 0x477c (mode 2) and 0x47b0 (mode 3) share sig_b, plus duplicate source 0x4714
+        entries = [
+            (0, 0x4714, bytes(sig_a)),
+            (0, 0x47b0, bytes(sig_b)),   # mode 3 appears BEFORE mode 2
+            (0, 0x477c, bytes(sig_b)),   # mode 2 duplicate sig -> must win and replace 0x47b0!
+            (0, 0x4714, b"\x00" + b"\xff" * 51),  # duplicate source_offset -> dropped!
+            (9, 0x5000, sig_c),
+        ]
+        blob = b"D2ACC1\0\0" + rhash + struct.pack("<I", len(entries))
+        for kind, src, sig in entries:
+            blob += struct.pack("<3I", kind, src, len(sig)) + sig
+
+        modes = {0x4714: 1, 0x47b0: 3, 0x477c: 2}
+        deduped, meta = doa3_worker._deduplicate_d2acc1_bytes(blob, modes)
+        self.assertEqual(deduped[:40], blob[:40])
+        out_count, = struct.unpack_from("<I", deduped, 40)
+        self.assertEqual(out_count, 3)
+
+        pos = 44
+        parsed_recs = []
+        for _ in range(out_count):
+            kind, src, sz = struct.unpack_from("<3I", deduped, pos)
+            pos += 12
+            sig = deduped[pos:pos + sz]
+            pos += sz
+            parsed_recs.append((kind, src, sig))
+        self.assertEqual(pos, len(deduped))
+        self.assertEqual([(k, s) for k, s, _ in parsed_recs], [(0, 0x4714), (0, 0x477c), (9, 0x5000)])
+        self.assertEqual(len({s for _, s, _ in parsed_recs}), 3)
+        self.assertEqual(len({sig for _, _, sig in parsed_recs}), 3)
+        self.assertEqual(meta, [(0, 0x4714), (0, 0x477c), (9, 0x5000)])
+
+    def test_write_new_maps_oserror_to_no_write_and_no_space(self):
+        from tools.doa3_importer import ImportRefused, NO_SPACE, NO_WRITE, importer
+
+        target = os.path.join(self.tmp, "doa3.ready")
+        with mock.patch("tools.doa3_importer.importer._rename", side_effect=PermissionError(13, "denied", target)):
+            with self.assertRaises(ImportRefused) as ctx:
+                importer._write_new(target, b"abc\n")
+        self.assertEqual(ctx.exception.code, NO_WRITE)
+
+        enospc = OSError(errno.ENOSPC, "No space left on device")
+        with mock.patch("tools.doa3_importer.importer._rename", side_effect=enospc):
+            with self.assertRaises(ImportRefused) as ctx2:
+                importer._write_new(target, b"abc\n")
+        self.assertEqual(ctx2.exception.code, NO_SPACE)
+
+        # Unknown sibling error code falls back to OTHER via _call_doa2u
+        from tools.doa2u_importer import ImportRefused as Doa2uRefused
+        from tools.doa3_importer import OTHER
+
+        with self.assertRaises(ImportRefused) as ctx3:
+            importer._call_doa2u(
+                mock.Mock(side_effect=Doa2uRefused(self.game, "weird code", code="wrong-doa2u")),
+            )
+        self.assertEqual(ctx3.exception.code, OTHER)
+
+        # _rename retries PermissionError on Windows before succeeding
+        src = _write_bytes(os.path.join(self.tmp, "retry.src"), b"X")
+        dst = os.path.join(self.tmp, "retry.dst")
+        calls = [PermissionError(5, "locked"), PermissionError(5, "locked"), None]
+        orig_os_rename = os.rename
+
+        def flaky_rename(a, b):
+            v = calls.pop(0)
+            if v is not None:
+                raise v
+            orig_os_rename(a, b)
+
+        with mock.patch("tools.doa3_importer.importer.os.name", "nt"), \
+             mock.patch("tools.doa3_importer.importer.os.rename", side_effect=flaky_rename), \
+             mock.patch("tools.doa3_importer.importer.time.sleep") as m_sleep:
+            importer._rename(src, dst)
+        self.assertEqual(m_sleep.call_count, 2)
+        self.assertTrue(os.path.isfile(dst))
+
+    def test_multiline_refusal_flattened_and_say_uses_emit(self):
+        from tools.doa3_importer import WRONG_DOA3, ImportRefused, importer
+
+        lines = []
+        with mock.patch("tools.doa3_importer.importer.sources.check_doa4", return_value={"key": "rev1"}), \
+             mock.patch("tools.doa3_importer.importer.sources.check_doa3",
+                        side_effect=ImportRefused(self.doa3, "line one\nline two\r\n  line three", code=WRONG_DOA3)):
+            with self.assertRaises(ImportRefused):
+                importer.run_import(
+                    self.ud,
+                    engine_dir=self.engine,
+                    game_dir=self.game,
+                    doa3_dir=self.doa3,
+                    from_game=True,
+                    progress=lines.append,
+                )
+        ref_lines = [ln for ln in lines if ln.startswith("@refused ")]
+        self.assertEqual(len(ref_lines), 1)
+        self.assertNotIn("\n", ref_lines[0])
+        self.assertNotIn("\r", ref_lines[0])
+        self.assertIn("line one line two line three", ref_lines[0])
+
+        emitted = []
+        with mock.patch("tools.doa3_importer.importer.emit", side_effect=emitted.append):
+            with mock.patch("tools.doa3_importer.importer.sources.check_doa4", return_value={"key": "rev1"}), \
+                 mock.patch("tools.doa3_importer.importer.sources.check_doa3",
+                            return_value={"xbe": self.xbe_path, "afs_folder": self.doa3}):
+                # Force a safe early refusal inside locked_steps or test _Run.say directly
+                r = importer._Run(self.ud, self.engine, self.game, self.doa3, None, "-", None, None, None, from_game=True)
+                r.say("hello utf8")
+        self.assertEqual(emitted, ["doa3_importer: hello utf8"])
+
+    def test_leftovers_handles_stale_doa3_new_and_ready_marker(self):
+        from tools.doa3_importer import importer
+
+        work = os.path.join(self.ud, "costumes_work")
+        new_dir = os.path.join(work, "doa3.new")
+        ready_file = os.path.join(work, "doa3.ready")
+        os.makedirs(new_dir, exist_ok=True)
+        manifest_bytes = b"doa4-costumes 2\n"
+        _write_bytes(os.path.join(new_dir, "manifest.txt"), manifest_bytes)
+        _write_bytes(ready_file, (hashlib.sha1(manifest_bytes).hexdigest() + "\n").encode("ascii"))
+
+        r = importer._Run(self.ud, self.engine, self.game, self.doa3, None, "-", None, None, None, from_game=True)
+        r.leftovers()
+        self.assertFalse(os.path.exists(new_dir))
+        self.assertFalse(os.path.exists(ready_file))
+        archived = [n for n in os.listdir(os.path.join(self.ud, "costumes_old")) if n.startswith("doa3.new-")]
+        self.assertEqual(len(archived), 1)
+
+    def test_split_cut_preserves_tag0_knockoff_and_drops_unselected_binds(self):
+        from tools.doa2u_importer import heads
+        from tools.doa3_importer import split
+
+        # Construct a real big-endian DOA4 CAT parseable by heads.read_cat:
+        # setup list at 0x14: [0x01000200, stream_off, 0]
+        # stream at 0x20: [0x90, 0, 0] (body bone 0 obj 0), [0x90, 1, 1] (head bone 1 obj 1), 0x00, padded to 0x30
+        # directory at 0x30: row0=Tag0 at dir+0x20 (file 0x50), row1=Tag255 end
+        # payload at 0x50: 52-byte Tag-0 knockoff record (mode=1, bone=1, ..., obj_idx=1)
+        cat = bytearray(0x88)
+        struct.pack_into(">I", cat, 0x04, 0x14)   # setup offset
+        struct.pack_into(">I", cat, 0x08, 0x30)   # physics directory offset
+        struct.pack_into(">3I", cat, 0x14, 0x01000200, 0x20, 0)
+        cat[0x20:0x27] = bytes([0x90, 0, 0, 0x90, 1, 1, 0])
+        # Directory row 0: tag=0, offset=0x20 relative to directory (0x30 + 0x20 = 0x50)
+        struct.pack_into(">4BI", cat, 0x30, 0, 0, 0, 0, 0x20)
+        struct.pack_into(">4BI", cat, 0x38, 255, 0, 0, 0, 0)
+        payload = bytearray(52)
+        payload[0] = 1
+        payload[1] = 1
+        struct.pack_into(">H", payload, 50, 0)
+        payload[4:20] = b"DOA3_TAG0_KEEP!!"
+        cat[0x50:0x50 + 52] = payload
+
+        src = bytes(cat)
+        out_bytes, kept_binds, kept_rows = split.cut(
+            src,
+            keep_bind=lambda obj: obj == 0,
+            keep_row=lambda idx: idx == 0,
+            drop_twist=False,
+        )
+        self.assertEqual(kept_binds, [0])
+        self.assertEqual(kept_rows, [0])
+        self.assertEqual(out_bytes[0x50:0x50 + 52], bytes(payload))
+        parsed = heads.read_cat(out_bytes)
+        self.assertEqual([(r["index"], r["tag"]) for r in parsed["rows"]], [(0, 0)])
+        self.assertEqual([(b, o) for b, o, _ in parsed["binds"]], [(0, 0)])
+
 
 
 if __name__ == "__main__":

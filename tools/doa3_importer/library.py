@@ -6,7 +6,7 @@ Stdlib only. Reuses sibling `doa2u_importer.library` and `doa2u_importer.manifes
 import json
 import os
 
-from . import DATA_DIR, ImportRefused
+from . import DATA_DIR, ImportRefused, OTHER, REFUSAL_CODES
 
 if __package__ and "." in __package__:
     from .. import doa2u_importer as _doa2u
@@ -31,4 +31,5 @@ def build(plans, out_dir, *, row_names=None, splits=None, limits=None) -> dict:
     try:
         return _doa2u_library.build(plans, out_dir, row_names=row_names, splits=splits, limits=limits)
     except _doa2u.ImportRefused as exc:
-        raise ImportRefused(exc.path, getattr(exc, "reason", str(exc)), code=exc.code) from exc
+        code = exc.code if exc.code in REFUSAL_CODES else OTHER
+        raise ImportRefused(exc.path, getattr(exc, "reason", str(exc)), code=code) from exc

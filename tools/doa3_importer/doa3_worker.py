@@ -646,6 +646,101 @@ def _materials_plan_doa3(source, material):
     )
 
 
+def _deduplicate_d2acc1_bytes(data: bytes, modes_by_source: dict[int, int] | None = None):
+    """Deduplicate D2ACC1 rules by `source` and `signature`, preferring non-`mode == 3` Tag-0 rows."""
+    if len(data) < 44 or data[:8] != b"D2ACC1\0\0":
+        raise ValueError("Expected D2ACC1 header")
+    count = struct.unpack_from("<I", data, 40)[0]
+    pos = 44
+    kept = []
+    idx_by_src = {}
+    idx_by_sig = {}
+    for _ in range(count):
+        if pos + 12 > len(data):
+            raise ValueError("Truncated D2ACC1 rule header")
+        kind, src, size = struct.unpack_from("<3I", data, pos)
+        pos += 12
+        if pos + size > len(data):
+            raise ValueError("Truncated D2ACC1 rule payload")
+        sig = data[pos:pos + size]
+        pos += size
+        prefer = not (kind == 0 and modes_by_source is not None and modes_by_source.get(src) == 3)
+        rec = {"kind": kind, "source": src, "sig": sig, "prefer": prefer}
+        if src in idx_by_src:
+            old_i = idx_by_src[src]
+            if not kept[old_i]["prefer"] and prefer:
+                del idx_by_sig[kept[old_i]["sig"]]
+                kept[old_i] = rec
+                idx_by_sig[sig] = old_i
+            continue
+        if sig in idx_by_sig:
+            old_i = idx_by_sig[sig]
+            if not kept[old_i]["prefer"] and prefer:
+                del idx_by_src[kept[old_i]["source"]]
+                kept[old_i] = rec
+                idx_by_src[src] = old_i
+            continue
+        i = len(kept)
+        kept.append(rec)
+        idx_by_src[src] = i
+        idx_by_sig[sig] = i
+    if pos != len(data):
+        raise ValueError("Unexpected D2ACC1 trailing bytes")
+    out = bytearray(data[:40])
+    out.extend(struct.pack("<I", len(kept)))
+    meta = []
+    for rec in kept:
+        out.extend(struct.pack("<3I", rec["kind"], rec["source"], len(rec["sig"])))
+        out.extend(rec["sig"])
+        meta.append((rec["kind"], rec["source"]))
+    return bytes(out), meta
+
+
+def _deduplicate_runtime_accessories(build, out, spec):
+    """Deduplicate `runtime/doa2u-accessories.bin` and sync `package.json` if present."""
+    acc_path = out / "doa2u-accessories.bin"
+    if not acc_path.is_file():
+        return
+    modes = {}
+    manifest_path = build / "body" / "manifest.json"
+    cat_path = out / (spec["target"]["asset"] + ".cat")
+    if manifest_path.is_file() and cat_path.is_file():
+        cat_bytes = cat_path.read_bytes()
+        physics = struct.unpack_from(">I", cat_bytes, 8)[0]
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for row in manifest.get("cat", {}).get("head_chains", ()):
+            if row.get("source_draw_supplement") and row.get("kind") == 0:
+                modes[row["source_offset"]] = cat_bytes[physics + row["record_offset"]]
+    orig = acc_path.read_bytes()
+    deduped, meta = _deduplicate_d2acc1_bytes(orig, modes or None)
+    if deduped != orig:
+        acc_path.write_bytes(deduped)
+        pkg_path = out / "package.json"
+        if pkg_path.is_file():
+            pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
+            pkg["source_accessories"] = [{"kind": k, "source_offset": s} for k, s in meta]
+            if "artifact_sha256" in pkg:
+                pkg["artifact_sha256"]["doa2u-accessories.bin"] = hashlib.sha256(deduped).hexdigest()
+            pkg_path.write_text(json.dumps(pkg, indent=2) + "\n", encoding="utf-8")
+
+
+def _wrap_import_package_module():
+    """Wrap `doa2u_import_package.compile_package` to enforce `ReadPackage` D2ACC1 uniqueness."""
+    pkg_mod = importlib.import_module("doa2u_import_package")
+    if getattr(pkg_mod, "_doa3_wrapped", False):
+        return pkg_mod
+    orig_compile = pkg_mod.compile_package
+
+    def compile_package_doa3(build, spec):
+        out = orig_compile(build, spec)
+        _deduplicate_runtime_accessories(build, out, spec)
+        return out
+
+    pkg_mod.compile_package = compile_package_doa3
+    pkg_mod._doa3_wrapped = True
+    return pkg_mod
+
+
 def _wrap_arm_roll_module():
     """Adapt `doa2u_arm_roll_package` for DOA3 costumes that omit `(5, 24)`/`(11, 25)` wrist joints."""
     arm_mod = importlib.import_module("doa2u_arm_roll_package")
@@ -1359,6 +1454,7 @@ def _install_shims(*, pivot=False):
     _wrap_grid_writer_module()
     _wrap_chain_writer_module()
     _wrap_arm_roll_module()
+    _wrap_import_package_module()
 
     cli_mod = importlib.import_module("tools.doa2u_resources.cli")
     _isolate_cli(cli_mod, pivot=pivot)
