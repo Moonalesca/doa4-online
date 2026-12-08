@@ -654,9 +654,7 @@ def _wrap_arm_roll_module():
     import numpy as np
 
     ArmRollUnsupported = arm_mod.ArmRollUnsupported
-    from tools.doa2u_resources.formats import Cat, Xpr as Source
     from tools.doa2u_resources.deformation import joint_groups
-    from doa2u_layout import layout
 
     def derive_rules_doa3(source, cat, plan):
         by_bones = {}
@@ -770,10 +768,14 @@ def _wrap_arm_roll_module():
         from doa3_resource_writer import append, rebuild, put
         from tools.doa2u_resources.surface_package import package
 
+        formats_mod = importlib.import_module("tools.doa2u_resources.formats")
+        Source = formats_mod.Xpr
+        Cat = formats_mod.Cat
         asset = spec["source"]["asset"]
         target = spec["target"]["asset"]
         source = Source((build / "source" / (asset + "-resolved.xpr")).read_bytes())
         cat = Cat((build / "source" / (asset + ".cat")).read_bytes())
+        layout = importlib.import_module("doa2u_layout").layout
         plan = layout(source, cat)
         rules = derive_rules_doa3(source, cat, plan)
         out = compile_package(build, {**spec, "upper_arm_frame": "aligned", "_whole_arm_package": True})
@@ -978,11 +980,11 @@ def _wrap_soft_writer_module():
 
     import dataclasses
     orig_append_soft = soft_mod.append_soft
-    put = importlib.import_module("doa3_resource_writer").put
-    normal_program = importlib.import_module("doa2u_normal_writer").normal_program
     soft_cls = soft_mod.SoftPoints
 
     def append_soft_doa3(block, cat, offset, bases, object_map):
+        put = importlib.import_module("doa3_resource_writer").put
+        normal_program = importlib.import_module("doa2u_normal_writer").normal_program
         c = soft_cls.read(cat, offset)
         p3 = c.pointers[3]
         if p3 is None:
@@ -1349,11 +1351,11 @@ def _install_shims(*, pivot=False):
     native_mod = importlib.import_module("doa2u_native")
     native_mod.Machine = _Doa3MachineShim
 
-    _wrap_arm_roll_module()
-    _wrap_soft_writer_module()
     _wrap_chain_bindings_module()
+    _wrap_soft_writer_module()
     _wrap_grid_writer_module()
     _wrap_chain_writer_module()
+    _wrap_arm_roll_module()
 
     cli_mod = importlib.import_module("tools.doa2u_resources.cli")
     _isolate_cli(cli_mod, pivot=pivot)

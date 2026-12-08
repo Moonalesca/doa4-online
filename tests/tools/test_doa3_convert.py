@@ -836,6 +836,207 @@ class TestDoa3ConvertAndReuse(unittest.TestCase):
         self.assertAlmostEqual(nv[4], -0.3, places=6)
         self.assertAlmostEqual(nv[5], -0.05, places=6)
 
+    def test_install_shims_wraps_layout_before_arm_roll_compile_whole_arm(self):
+        import importlib
+        import subprocess
+        from pathlib import Path
+        from tools.doa3_importer import doa3_worker
+
+        shim_dir = os.path.join(self.tmp, "shim_mods")
+        os.makedirs(shim_dir, exist_ok=True)
+        # Real doa2u_layout.py on disk so find_spec("doa2u_layout").loader.get_source() works.
+        with open(os.path.join(shim_dir, "doa2u_layout.py"), "w", encoding="utf-8") as fh:
+            fh.write(
+                textwrap.dedent(
+                    """
+                    from types import SimpleNamespace
+                    from doa2u_chain_bindings import rigid_objects
+
+                    def layout(source, cat):
+                        kind = getattr(cat, "test_kind", 0)
+                        if kind < -10:
+                            return None
+                        elif kind >= 0:
+                            return ("ok", kind, rigid_objects(cat, SimpleNamespace(count=1, mode=4), (0,)))
+                        raise ValueError(f"Unsupported chain binding {kind}")
+                    """
+                ).lstrip()
+            )
+        with open(os.path.join(shim_dir, "doa2u_chain_bindings.py"), "w", encoding="utf-8") as fh:
+            fh.write("def rigid_objects(cat, chain, binding):\n    return [], []\n")
+
+        def _mod(name, **attrs):
+            m = types.ModuleType(name)
+            for k, v in attrs.items():
+                setattr(m, k, v)
+            return m
+
+        class _SentinelStop(RuntimeError):
+            pass
+
+        class _ArmUnsupported(Exception):
+            pass
+
+        seen_plans = []
+
+        class _FakeCat:
+            def __init__(self, _b):
+                self.joints = []
+                self.test_kind = -3
+                self.data = b"\xfd\xff\x05\x00"
+
+        class _FakeXpr:
+            def __init__(self, _b):
+                self.objects = []
+
+        def _fake_compile_package(_build, _spec):
+            raise _SentinelStop("reached after layout")
+
+        def _noop(*_a, **_kw):
+            return None
+
+        saved_sys_path = list(sys.path)
+        saved_modules = dict(sys.modules)
+        fake_mod_names = [
+            "numpy",
+            "doa2u_layout",
+            "doa2u_chain_bindings",
+            "doa2u_arm_roll_package",
+            "doa2u_normal_writer",
+            "doa3_soft_writer",
+            "doa2u_grid_writer",
+            "doa2u_chain_writer",
+            "doa3_chain_writer",
+            "doa3_resource_writer",
+            "doa2u_accessory_writer",
+            "doa2u_import_package",
+            "doa2u_native",
+            "tools.doa2u_resources",
+            "tools.doa2u_resources.formats",
+            "tools.doa2u_resources.deformation",
+            "tools.doa2u_resources.morph",
+            "tools.doa2u_resources.materials",
+            "tools.doa2u_resources.cli",
+            "tools.doa2u_resources.surface_package",
+            "tools.doa4_resources",
+            "tools.doa4_resources.formats",
+            "tools.doa4_resources.character",
+        ]
+        try:
+            for name in fake_mod_names:
+                sys.modules.pop(name, None)
+            sys.path.insert(0, shim_dir)
+            if os.path.join(ROOT, "tools") not in sys.path:
+                sys.path.insert(1, os.path.join(ROOT, "tools"))
+            if "numpy" not in saved_modules:
+                sys.modules["numpy"] = _mod("numpy")
+            sys.modules["doa2u_arm_roll_package"] = _mod(
+                "doa2u_arm_roll_package",
+                ArmRollUnsupported=_ArmUnsupported,
+                derive_rules=_noop,
+                compile_whole_arm=_noop,
+            )
+            sys.modules["doa2u_normal_writer"] = _mod("doa2u_normal_writer", normal_program=_noop, standalone=_noop)
+            sys.modules["doa3_soft_writer"] = _mod("doa3_soft_writer", append_soft=_noop, SoftPoints=object)
+            sys.modules["doa2u_grid_writer"] = _mod("doa2u_grid_writer", append_grid=_noop, Grid=object)
+            sys.modules["doa2u_chain_writer"] = _mod("doa2u_chain_writer", costume_physics=_noop)
+            sys.modules["doa3_chain_writer"] = _mod(
+                "doa3_chain_writer",
+                Chain=object,
+                bindings=_noop,
+                collider_values=_noop,
+                collision_records=_noop,
+                mapped_destinations=_noop,
+            )
+            sys.modules["doa3_resource_writer"] = _mod("doa3_resource_writer", append=_noop, rebuild=_noop, put=_noop)
+            sys.modules["doa2u_accessory_writer"] = _mod("doa2u_accessory_writer", objects=_noop)
+            sys.modules["doa2u_import_package"] = _mod("doa2u_import_package", compile_package=_fake_compile_package)
+            sys.modules["doa2u_native"] = _mod("doa2u_native", Machine=object)
+            sys.modules["tools.doa2u_resources"] = _mod("tools.doa2u_resources")
+            sys.modules["tools.doa2u_resources.formats"] = _mod("tools.doa2u_resources.formats")
+            sys.modules["tools.doa2u_resources.deformation"] = _mod("tools.doa2u_resources.deformation", joint_groups=_noop)
+            sys.modules["tools.doa2u_resources.morph"] = _mod("tools.doa2u_resources.morph")
+            sys.modules["tools.doa2u_resources.materials"] = _mod("tools.doa2u_resources.materials")
+            sys.modules["tools.doa2u_resources.cli"] = _mod("tools.doa2u_resources.cli", recipe=_noop, script=_noop, digest=_noop, save=_noop)
+            sys.modules["tools.doa2u_resources.surface_package"] = _mod("tools.doa2u_resources.surface_package", package=_noop)
+            sys.modules["tools.doa4_resources"] = _mod("tools.doa4_resources")
+            sys.modules["tools.doa4_resources.formats"] = _mod("tools.doa4_resources.formats", Xpr=_FakeXpr, Reader=object)
+            sys.modules["tools.doa4_resources.character"] = _mod("tools.doa4_resources.character", Cat=_FakeCat)
+
+            doa3_worker._install_shims(pivot=False)
+
+            # Verify patched doa2u_layout supports kind == -3 AND compile_whole_arm sees the patched layout.
+            layout_mod = importlib.import_module("doa2u_layout")
+            self.assertTrue(getattr(layout_mod, "_doa3_wrapped", False))
+            self.assertEqual(
+                layout_mod.layout(None, SimpleNamespace(test_kind=-3, data=b"\xfd\xff\x05\x00")),
+                ("ok", -3, ([0xFFFD, 5], [5])),
+            )
+
+            arm_mod = importlib.import_module("doa2u_arm_roll_package")
+            self.assertNotIn("layout", arm_mod.compile_whole_arm.__code__.co_freevars)
+            formats_mod = importlib.import_module("tools.doa2u_resources.formats")
+            formats_mod.Xpr = _FakeXpr
+            formats_mod.Cat = _FakeCat
+
+            orig_layout = layout_mod.layout
+
+            def _recording_layout(src, cat):
+                res = orig_layout(src, cat)
+                seen_plans.append(res)
+                return {"ids": {}, "ordinary": {}, "fitted": {}, "dynamic": {}, "layout_res": res}
+
+            layout_mod.layout = _recording_layout
+            build_dir = Path(self.tmp) / "fake_build"
+            (build_dir / "source").mkdir(parents=True, exist_ok=True)
+            (build_dir / "source" / "ryu00-resolved.xpr").write_bytes(b"XPR")
+            (build_dir / "source" / "ryu00.cat").write_bytes(b"CAT")
+            with self.assertRaises(_ArmUnsupported):
+                arm_mod.compile_whole_arm(
+                    build_dir,
+                    {"source": {"asset": "ryu00", "character": 4}, "target": {"asset": "ryu00", "character": 4}},
+                )
+            self.assertEqual(seen_plans, [("ok", -3, ([0xFFFD, 5], [5]))])
+        finally:
+            sys.path[:] = saved_sys_path
+            for name in fake_mod_names:
+                if name in saved_modules:
+                    sys.modules[name] = saved_modules[name]
+                else:
+                    sys.modules.pop(name, None)
+            for name in list(sys.modules):
+                if name == "doa3_importer" or name.startswith("doa3_importer."):
+                    if name in saved_modules:
+                        sys.modules[name] = saved_modules[name]
+                    else:
+                        sys.modules.pop(name, None)
+
+        # If engine.zip + _internal python exist locally, also verify real _install_shims() binding order.
+        internal_py = os.path.abspath(os.path.join(ROOT, "..", "0.4.23", "doa2u", "engine", "_internal", "python", "python.exe"))
+        real_zip = os.path.abspath(os.path.join(ROOT, "..", "0.4.23", "doa2u", "engine", "_internal", "engine.zip"))
+        if os.path.isfile(internal_py) and os.path.isfile(real_zip):
+            probe = textwrap.dedent(
+                f"""
+                import inspect, os, sys
+                os.environ["DOA4_EDITOR_BUNDLE"] = os.path.dirname({real_zip!r})
+                sys.path.insert(0, os.path.join({ROOT!r}, "tools"))
+                sys.path.insert(0, {real_zip!r})
+                import doa3_importer.doa3_worker as dw
+                dw._install_shims(pivot=True)
+                import doa2u_arm_roll_package as arm
+                import doa2u_layout as dl
+                assert getattr(dl, "_doa3_wrapped", False), "doa2u_layout was not wrapped"
+                assert -3 in dl.layout.__code__.co_consts, "doa2u_layout.layout missing -3 constant"
+                assert "layout" not in arm.compile_whole_arm.__code__.co_freevars
+                print("ENGINE_ZIP_SHIM_ORDER_OK")
+                """
+            )
+            env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME")}
+            res = subprocess.run([internal_py, "-X", "utf8", "-E", "-s", "-B", "-c", probe], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            self.assertIn("ENGINE_ZIP_SHIM_ORDER_OK", res.stdout)
+
+
 
 if __name__ == "__main__":
     unittest.main()
