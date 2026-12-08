@@ -1,0 +1,323 @@
+// Host unit tests for Time Attack (Tag) — All Stages pure core module (src/doa4_ta_tag_all.h/.cpp).
+#include "../../src/doa4_ta_tag_all.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace ta = doa4::ta_tag_all;
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+void Check(bool ok, const char* expr, int line) {
+  ++g_checks;
+  if (!ok) {
+    ++g_failures;
+    std::fprintf(stderr, "FAIL line %d: %s\n", line, expr);
+  }
+}
+
+#define CHECK(expr) Check(static_cast<bool>(expr), #expr, __LINE__)
+
+void PutBe32(std::vector<uint8_t>& buf, size_t at, uint32_t v) {
+  buf[at] = static_cast<uint8_t>(v >> 24);
+  buf[at + 1] = static_cast<uint8_t>(v >> 16);
+  buf[at + 2] = static_cast<uint8_t>(v >> 8);
+  buf[at + 3] = static_cast<uint8_t>(v);
+}
+
+uint32_t GetBe32(const std::vector<uint8_t>& buf, size_t at) {
+  return (static_cast<uint32_t>(buf[at]) << 24) | (static_cast<uint32_t>(buf[at + 1]) << 16) |
+         (static_cast<uint32_t>(buf[at + 2]) << 8) | static_cast<uint32_t>(buf[at + 3]);
+}
+
+void TestStagePool() {
+  CHECK(ta::kAllStagesPool.size() == 17);
+  CHECK(ta::kAllStagesPool[16] == 0xFFu);
+
+  std::set<uint8_t> seen;
+  for (size_t i = 0; i < 16; ++i) {
+    const uint8_t id = ta::kAllStagesPool[i];
+    CHECK(id != 0xFFu);
+    CHECK(seen.insert(id).second);
+  }
+  CHECK(seen.size() == 16);
+
+  // All 3 retail Tag stages
+  for (uint8_t id : {uint8_t{0x14}, uint8_t{0x24}, uint8_t{0x25}}) {
+    CHECK(seen.count(id) == 1);
+  }
+  // All 12 Time Attack Single stages
+  for (uint8_t id : {uint8_t{0x0A}, uint8_t{0x0D}, uint8_t{0x0E}, uint8_t{0x0F}, uint8_t{0x10}, uint8_t{0x11},
+                     uint8_t{0x14}, uint8_t{0x15}, uint8_t{0x18}, uint8_t{0x1A}, uint8_t{0x24}, uint8_t{0x25}}) {
+    CHECK(seen.count(id) == 1);
+  }
+  // All 4 extra Versus stages (Biolab Core, Nassau Station, Tatami, Kyoto in Bloom Night)
+  for (uint8_t id : {uint8_t{0x0C}, uint8_t{0x13}, uint8_t{0x17}, uint8_t{0x1F}}) {
+    CHECK(seen.count(id) == 1);
+  }
+}
+
+void TestViewMapping() {
+  CHECK(ta::kViewEasy == 0x00000030u);
+  CHECK(ta::kViewNormal == 0x00000031u);
+  CHECK(ta::kViewHard == 0x00000032u);
+  CHECK(ta::kViewVeryHard == 0x00000033u);
+
+  CHECK(ta::RetailToAllStagesView(0x20u) == ta::kViewEasy);
+  CHECK(ta::RetailToAllStagesView(0x02u) == ta::kViewNormal);
+  CHECK(ta::RetailToAllStagesView(0x21u) == ta::kViewHard);
+  CHECK(ta::RetailToAllStagesView(0x22u) == ta::kViewVeryHard);
+
+  CHECK(ta::AllStagesToRetailView(ta::kViewEasy) == 0x20u);
+  CHECK(ta::AllStagesToRetailView(ta::kViewNormal) == 0x02u);
+  CHECK(ta::AllStagesToRetailView(ta::kViewHard) == 0x21u);
+  CHECK(ta::AllStagesToRetailView(ta::kViewVeryHard) == 0x22u);
+
+  // Inactive remap leaves every view unchanged
+  for (uint32_t v : {0x20u, 0x02u, 0x21u, 0x22u, 0x01u, 0x0Du, 0x0Fu}) {
+    CHECK(ta::MaybeRemapView(v, false) == v);
+  }
+  // Active remap transforms only retail Time Attack Tag views
+  CHECK(ta::MaybeRemapView(0x20u, true) == ta::kViewEasy);
+  CHECK(ta::MaybeRemapView(0x02u, true) == ta::kViewNormal);
+  CHECK(ta::MaybeRemapView(0x21u, true) == ta::kViewHard);
+  CHECK(ta::MaybeRemapView(0x22u, true) == ta::kViewVeryHard);
+
+  // Strict allowlist: unrelated views (Single TA, Survival, GP, Reliability, vote totals, custom views) never remap
+  for (uint32_t v : {0x00u, 0x01u, 0x03u, 0x07u, 0x08u, 0x0Cu, 0x0Du, 0x0Fu, 0x12u, 0x1Bu, 0x23u, 0x30u, 0x31u}) {
+    CHECK(!ta::RetailToAllStagesView(v).has_value());
+    CHECK(ta::MaybeRemapView(v, true) == v);
+  }
+  for (uint32_t v : {0x00u, 0x02u, 0x20u, 0x21u, 0x22u, 0x2Fu, 0x34u}) {
+    CHECK(!ta::AllStagesToRetailView(v).has_value());
+  }
+}
+
+void TestPromptState() {
+  ta::PromptState p;
+  CHECK(!p.open);
+  CHECK(p.cursor == 0);
+  // Closed prompt ignores all inputs
+  CHECK(p.Step(true, false, true, true) == ta::PromptAction::kNone);
+  CHECK(!p.open);
+
+  // Open defaults to Retail Stages (cursor 0)
+  p.Open();
+  CHECK(p.open);
+  CHECK(p.cursor == 0);
+
+  // No input -> kNone
+  CHECK(p.Step(false, false, false, false) == ta::PromptAction::kNone);
+  CHECK(p.open && p.cursor == 0);
+
+  // Simultaneous up & down -> no move
+  CHECK(p.Step(true, true, false, false) == ta::PromptAction::kNone);
+  CHECK(p.open && p.cursor == 0);
+
+  // Down moves 0 -> 1, Down again wraps 1 -> 0, Up moves 0 -> 1
+  CHECK(p.Step(false, true, false, false) == ta::PromptAction::kMoved);
+  CHECK(p.cursor == 1);
+  CHECK(p.Step(false, true, false, false) == ta::PromptAction::kMoved);
+  CHECK(p.cursor == 0);
+  CHECK(p.Step(true, false, false, false) == ta::PromptAction::kMoved);
+  CHECK(p.cursor == 1);
+
+  // Confirm on cursor 1 -> All Stages and closes
+  CHECK(p.Step(false, false, true, false) == ta::PromptAction::kConfirmAllStages);
+  CHECK(!p.open);
+  // Further input after close -> kNone
+  CHECK(p.Step(false, false, true, false) == ta::PromptAction::kNone);
+
+  // Reopen resets cursor to 0; Confirm -> Retail
+  p.Open();
+  CHECK(p.open && p.cursor == 0);
+  CHECK(p.Step(false, false, true, false) == ta::PromptAction::kConfirmRetail);
+  CHECK(!p.open);
+
+  // Cancel takes precedence over confirm when both pressed
+  p.Open();
+  CHECK(p.Step(false, true, false, false) == ta::PromptAction::kMoved);
+  CHECK(p.Step(false, false, true, true) == ta::PromptAction::kCancel);
+  CHECK(!p.open);
+
+  // Close() resets open without returning an action
+  p.Open();
+  p.Close();
+  CHECK(!p.open);
+}
+
+void TestModeStateLifecycle() {
+  ta::ModeState m;
+  CHECK(!m.AllStagesRunActive());
+  CHECK(!m.InWorldRanking());
+  CHECK(!m.ShouldRemapStatsWrite());
+  CHECK(!m.ShouldRemapStatsRead());
+  CHECK(!m.ShouldRemapStatsEnum());
+  CHECK(!m.ShouldShowAllStagesLabel());
+
+  // Confirm All Stages -> active for write, read, enum, label, and survives commit(is_tag=true) + retries
+  m.OnPromptConfirmed(true);
+  CHECK(m.AllStagesRunActive());
+  m.OnSubMenuCommit(true);
+  CHECK(m.AllStagesRunActive());
+  CHECK(m.ShouldRemapStatsWrite());
+  CHECK(m.ShouldRemapStatsRead());
+  CHECK(m.ShouldRemapStatsEnum());
+  CHECK(m.ShouldShowAllStagesLabel());
+
+  // Single Battle commit clears all_stages_run
+  m.OnSubMenuCommit(false);
+  CHECK(!m.AllStagesRunActive());
+  CHECK(!m.ShouldRemapStatsWrite());
+
+  // Backing out from Character Select to Page 1 clears all_stages_run
+  m.OnPromptConfirmed(true);
+  CHECK(m.AllStagesRunActive());
+  m.OnSubMenuEnter();
+  CHECK(!m.AllStagesRunActive());
+
+  // Main menu and DOA Online entry clear all flags
+  m.OnPromptConfirmed(true);
+  m.OnMainMenuEnter();
+  CHECK(!m.AllStagesRunActive() && !m.InWorldRanking() && !m.WorldRankingAllStages());
+
+  // World Ranking Cat 4 (Time Attack Tag): Y toggles read, enum, and label — never write!
+  m.OnPromptConfirmed(true);
+  m.OnWorldRankingEnter(4);
+  CHECK(!m.AllStagesRunActive());
+  CHECK(m.InWorldRanking() && m.WorldRankingCat() == 4 && !m.WorldRankingAllStages());
+  CHECK(!m.ShouldRemapStatsRead() && !m.ShouldRemapStatsEnum() && !m.ShouldShowAllStagesLabel());
+  CHECK(!m.ShouldRemapStatsWrite());
+
+  CHECK(m.ToggleWorldRankingAllStages());
+  CHECK(m.WorldRankingAllStages());
+  CHECK(m.ShouldRemapStatsRead());
+  CHECK(m.ShouldRemapStatsEnum());
+  CHECK(m.ShouldShowAllStagesLabel());
+  CHECK(!m.ShouldRemapStatsWrite());
+
+  // Toggle back to Retail
+  CHECK(m.ToggleWorldRankingAllStages());
+  CHECK(!m.WorldRankingAllStages());
+  CHECK(!m.ShouldRemapStatsRead() && !m.ShouldRemapStatsEnum() && !m.ShouldShowAllStagesLabel());
+
+  // World Ranking non-Tag categories ignore ToggleWorldRankingAllStages
+  m.OnWorldRankingEnter(3);  // Time Attack Single
+  CHECK(!m.ToggleWorldRankingAllStages());
+  CHECK(!m.ShouldRemapStatsRead() && !m.ShouldRemapStatsEnum());
+
+  m.OnWorldRankingEnter(0);  // Grade Points
+  CHECK(!m.ToggleWorldRankingAllStages());
+
+  // Exit World Ranking clears in_world_ranking & world_ranking_all_stages
+  m.OnWorldRankingEnter(4);
+  CHECK(m.ToggleWorldRankingAllStages());
+  m.OnWorldRankingExit();
+  CHECK(!m.InWorldRanking() && !m.WorldRankingAllStages());
+  CHECK(!m.ToggleWorldRankingAllStages());
+
+  // Online entry clears everything
+  m.OnWorldRankingEnter(4);
+  CHECK(m.ToggleWorldRankingAllStages());
+  m.OnOnlineEntry();
+  CHECK(!m.InWorldRanking() && !m.WorldRankingAllStages() && !m.AllStagesRunActive());
+
+  // Global wrappers smoke test
+  ta::ResetGlobalForTest();
+  ta::OnPromptConfirmed(true);
+  CHECK(ta::AllStagesRunActive() && ta::ShouldRemapStatsWrite());
+  ta::OnWorldRankingEnter(4);
+  CHECK(!ta::AllStagesRunActive() && ta::InWorldRanking());
+  CHECK(ta::ToggleWorldRankingAllStages());
+  CHECK(ta::ShouldRemapStatsRead() && ta::ShouldRemapStatsEnum() && ta::ShouldShowAllStagesLabel());
+  ta::OnWorldRankingExit();
+  CHECK(!ta::InWorldRanking() && !ta::ShouldRemapStatsEnum());
+  ta::ResetGlobalForTest();
+}
+
+void TestRestoreGuestViewIds() {
+  // Single view buffer (8-byte header + 16-byte view + 48-byte row payload)
+  std::vector<uint8_t> buf(8 + 16 + 48, 0xAA);
+  PutBe32(buf, 0, 1);          // num_views = 1
+  PutBe32(buf, 4, 0x40000008); // views_ptr
+  PutBe32(buf, 8, 0x00000031); // dwViewId = wire view Normal (All)
+  PutBe32(buf, 12, 42);        // total_view_rows
+  PutBe32(buf, 16, 1);         // num_rows
+  PutBe32(buf, 20, 0x40000018);// rows_ptr
+  const std::vector<uint8_t> before = buf;
+
+  const std::array<uint32_t, 1> guest = {0x00000002u};
+  CHECK(ta::RestoreGuestViewIds(buf, guest));
+  CHECK(GetBe32(buf, 8) == 0x00000002u);
+  // Every other byte untouched
+  CHECK(GetBe32(buf, 0) == 1);
+  CHECK(GetBe32(buf, 4) == 0x40000008u);
+  CHECK(GetBe32(buf, 12) == 42);
+  CHECK(GetBe32(buf, 16) == 1);
+  CHECK(GetBe32(buf, 20) == 0x40000018u);
+  for (size_t i = 24; i < buf.size(); ++i) CHECK(buf[i] == 0xAAu);
+
+  // Two-view buffer
+  std::vector<uint8_t> buf2(8 + 32 + 16, 0x55);
+  PutBe32(buf2, 0, 2);
+  PutBe32(buf2, 8, 0x31u);
+  PutBe32(buf2, 24, 0x32u);
+  const std::array<uint32_t, 2> guest2 = {0x02u, 0x21u};
+  CHECK(ta::RestoreGuestViewIds(buf2, guest2));
+  CHECK(GetBe32(buf2, 8) == 0x02u);
+  CHECK(GetBe32(buf2, 24) == 0x21u);
+  CHECK(buf2[40] == 0x55u);
+
+  // Error cases: buffer too short for header, too short for views, or guest list too short -> false, unmodified
+  std::vector<uint8_t> tiny(4, 0x11);
+  CHECK(!ta::RestoreGuestViewIds(tiny, guest));
+  CHECK(tiny[0] == 0x11u);
+
+  std::vector<uint8_t> short_views(8 + 12, 0x22);
+  PutBe32(short_views, 0, 1);
+  CHECK(!ta::RestoreGuestViewIds(short_views, guest));
+  CHECK(GetBe32(short_views, 8) == 0x22222222u);
+
+  std::vector<uint8_t> mismatch(8 + 32, 0x33);
+  PutBe32(mismatch, 0, 2);
+  PutBe32(mismatch, 8, 0x31u);
+  CHECK(!ta::RestoreGuestViewIds(mismatch, guest));  // only 1 guest id for 2 views
+  CHECK(GetBe32(mismatch, 8) == 0x31u);
+}
+
+void TestLabels() {
+  CHECK(std::u16string(ta::AllStagesDifficultyLabel(0)) == u"Normal (All)");
+  CHECK(std::u16string(ta::AllStagesDifficultyLabel(1)) == u"Hard (All)");
+  CHECK(std::u16string(ta::AllStagesDifficultyLabel(2)) == u"Very Hard (All)");
+  CHECK(std::u16string(ta::AllStagesDifficultyLabel(3)) == u"Easy (All)");
+  CHECK(ta::AllStagesDifficultyLabel(4) == nullptr);
+  CHECK(ta::AllStagesDifficultyLabel(99) == nullptr);
+
+  CHECK(std::u16string(ta::WorldRankingToggleHint(false)) == u"@Y  All Stages");
+  CHECK(std::u16string(ta::WorldRankingToggleHint(true)) == u"@Y  Retail Stages");
+}
+
+}  // namespace
+
+int main() {
+  TestStagePool();
+  TestViewMapping();
+  TestPromptState();
+  TestModeStateLifecycle();
+  TestRestoreGuestViewIds();
+  TestLabels();
+  if (g_failures == 0) {
+    std::printf("PASSED: %d checks, 0 failures\n", g_checks);
+    return 0;
+  }
+  std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
+  return 1;
+}
