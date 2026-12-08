@@ -254,6 +254,35 @@ void TestMenuSuspendPreservesShotAndDisableRestores() {
   CHECK(!a.hide_game_hud);
 }
 
+void TestPausedStepAt2xDoesNotDoubleStep() {
+  SessionState st;
+  const SceneSnapshot fight = OfflineFight();
+  CHECK(st.TryEnter(fight, true, 0, InputDevice::kKeyboard));
+  st.StepSpeed(+1);  // 2x
+  CHECK(st.speed() == SpeedTier::kDouble);
+  st.TogglePause();
+  FrameActions a = st.StepFrame(fight, true, 0, 1.0f);
+  CHECK(a.write_pause && a.pause_value == 1);
+  CHECK(!a.double_step);
+
+  // Stepping +1 frame while paused at 2x must run exactly 1 tick (double_step == false).
+  st.RequestStepFrame();
+  a = st.StepFrame(fight, true, 1, 1.0f);
+  CHECK(a.write_pause && a.pause_value == 0);
+  CHECK(!a.double_step);
+
+  // Next tick re-pauses without double_step.
+  a = st.StepFrame(fight, true, 0, 1.0f);
+  CHECK(a.write_pause && a.pause_value == 1);
+  CHECK(!a.double_step);
+
+  // Resuming at 2x re-enables double_step.
+  st.TogglePause();
+  a = st.StepFrame(fight, true, 1, 1.0f);
+  CHECK(a.write_pause && a.pause_value == 0);
+  CHECK(a.double_step);
+}
+
 }  // namespace
 
 int main() {
@@ -263,6 +292,7 @@ int main() {
   TestRoundResetReassertsSlowMo();
   TestSceneExitAndOnlineForceRestore();
   TestMenuSuspendPreservesShotAndDisableRestores();
+  TestPausedStepAt2xDoesNotDoubleStep();
   if (g_failures != 0) {
     std::fprintf(stderr, "FAILED: %d/%d checks failed\n", g_failures, g_checks);
     return 1;

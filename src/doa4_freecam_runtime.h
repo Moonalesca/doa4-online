@@ -36,6 +36,7 @@ bool ToggleFromHotkey();
 
 void FeedPadSample(int slot, uint16_t buttons, uint8_t lt, uint8_t rt,
                    int16_t lx, int16_t ly, int16_t rx, int16_t ry, bool has_focus);
+void ClearPadSample(int slot, bool disconnected);
 bool HandleKeyEvent(std::string_view key_name, bool down, bool repeat);
 bool HandleMouseDrag(float dx, float dy, bool rmb_down);
 

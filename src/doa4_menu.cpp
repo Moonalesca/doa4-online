@@ -900,6 +900,17 @@ float MenuDialog::WidestRow() {
   w.push_back(toggle(kKeyboardLabel));
   w.push_back(row({text("Keyboard is"), toggle("P1##kbd"), toggle("P2##kbd"), toggle("P3##kbd"), toggle("P4##kbd")}));
   w.push_back(button("Reset keyboard"));
+  // Free Camera section in Controls tab.
+  w.push_back(row({toggle("Enable Free Camera (offline only)"), text("(disabled during online sessions)")}));
+  {
+    const float fc_col0 = display::MenuPx(170.0f, ImGui::GetFontSize());
+    w.push_back(fc_col0 + row({button(kPadListenText), button("L3+R3"), button(kHotkeysClear)}) +
+                st.CellPadding.x * 4 + 1.0f);
+    w.push_back(fc_col0 + row({button(kHotkeyListenText), button(kHotkeysClear)}) +
+                st.CellPadding.x * 4 + 1.0f);
+    w.push_back(button("Reset Free Camera controller"));
+    w.push_back(button("Reset Free Camera keyboard"));
+  }
   // Hotkeys (P1.C3): each row as drawn (its label column, its key button with today's key or the listen text, Clear),
   // Reset hotkeys, and the red status line's K1 refusal and K5 reset note for the widest label of either table.
   {
@@ -1410,7 +1421,14 @@ void MenuDialog::DrawFreeCameraSection() {
   }
 
   if (ImGui::CollapsingHeader("Free Camera keyboard bindings")) {
-    ImGui::TextDisabled("Toggle Free Camera (F1) and Take Photo (F12) are in Hotkeys below. Right-mouse drag looks.");
+    const std::string fc_key = HotkeyKey(hotkeys::kFreeCam);
+    const std::string photo_key = HotkeyKey(hotkeys::kPhoto);
+    const std::string note = fmt::format(
+        "Toggle Free Camera ({}) and Take Photo ({}) are in Hotkeys below. Right-mouse drag looks.",
+        fc_key.empty() ? "unbound" : fc_key, photo_key.empty() ? "unbound" : photo_key);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("%s", note.c_str());
+    ImGui::PopStyleColor();
     freecam::KeyBindTable key_binds = freecam::runtime::GetKeyBinds();
     if (ImGui::BeginTable("freecam_key", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
       ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, col0_w);
@@ -2440,6 +2458,15 @@ void MenuDialog::OnInputEvent(rex::InputEvent& e) {
       e.handled = true;
       if (name.empty()) return;
       listen_ = Listen::kNone;
+      for (size_t i = 0; i < hotkeys::kHotkeys.size(); ++i) {
+        const std::string hk_key = HotkeyKey(i);
+        if (!hk_key.empty() && SameKeyName(hk_key, name)) {
+          status_ = fmt::format("{} is bound to {} in Hotkeys; clear or rebind it there first.",
+                                name, hotkeys::kHotkeys[i].label);
+          return;
+        }
+      }
+      status_.clear();
       freecam::KeyBindTable binds = freecam::runtime::GetKeyBinds();
       if (freecam::AssignKeyBind(&binds, static_cast<freecam::KeyAction>(listen_row_), name)) {
         SaveFreeCamKeyBinds(binds);

@@ -177,6 +177,7 @@ constexpr AliasEntry kSettingAliases[] = {
     {"bind_doa4_netstats", "ui.bind.doa4_netstats"},
     {"bind_doa4_audiomark", "ui.bind.doa4_audiomark"},
     {"bind_doa4_diag", "ui.bind.doa4_diag"},
+    {"bind_doa4_freecam", "ui.bind.doa4_freecam"},
     // HID / Input
     {"hid", "hid.drivers"},
     {"input_drivers", "hid.drivers"},

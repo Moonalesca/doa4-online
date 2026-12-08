@@ -70,11 +70,11 @@ constexpr std::array<KeyActionMeta, size_t(KeyAction::kCount)> kKeyActions = {{
     {"roll_r",     "Roll Right",             "RBracket"},
     {"zoom_in",    "Zoom In (FOV)",          "Z"},
     {"zoom_out",   "Zoom Out (FOV)",         "X"},
-    {"boost",      "Move Faster (hold)",     "LShift"},
+    {"boost",      "Move Faster (hold)",     "Shift"},
     {"pause",      "Pause / Resume Game",    "P"},
     {"step",       "Step +1 Frame",          "Period"},
     {"speed_down", "Slower Speed",           "Minus"},
-    {"speed_up",   "Faster Speed",           "Equal"},
+    {"speed_up",   "Faster Speed",           "Plus"},
     {"hud",        "Toggle Controls HUD",    "H"},
     {"game_hud",   "Hide / Show Game HUD",   "U"},
     {"reset",      "Reset Camera View",      "R"},
@@ -139,14 +139,20 @@ bool ParsePadTokenId(std::string_view id, PadToken* out) {
   return false;
 }
 
+std::string_view CanonicalizeKeyName(std::string_view key) {
+  if (key == "Equal") return "Plus";
+  if (key == "LShift" || key == "RShift") return "Shift";
+  return key;
+}
+
 std::string KeyLabel(std::string_view key) {
   if (key.empty()) return "(none)";
   if (key == "LBracket") return "[";
   if (key == "RBracket") return "]";
   if (key == "Period") return ".";
   if (key == "Minus") return "-";
-  if (key == "Equal") return "=";
-  if (key == "LShift" || key == "RShift") return "Shift";
+  if (key == "Plus" || key == "Equal") return "=";
+  if (key == "Shift" || key == "LShift" || key == "RShift") return "Shift";
   if (key == "Escape") return "Esc";
   return std::string(key);
 }
@@ -215,6 +221,11 @@ PadBindTable ParsePadBinds(std::string_view text) {
     if (!ParsePadTokenId(val, &tok)) continue;
     for (size_t i = 0; i < kPadActions.size(); ++i) {
       if (id == kPadActions[i].id) {
+        if (tok != PadToken::kNone) {
+          for (size_t j = 0; j < kPadActions.size(); ++j) {
+            if (j != i && t.bind[j] == tok) t.bind[j] = PadToken::kNone;
+          }
+        }
         t.bind[i] = tok;
         break;
       }
@@ -265,9 +276,15 @@ KeyBindTable ParseKeyBinds(std::string_view text) {
     const std::string_view id = item.substr(0, eq);
     const std::string_view val = item.substr(eq + 1);
     if (IsMouseName(val) || !ValidKeyChars(val)) continue;
+    const std::string_view canon = CanonicalizeKeyName(val);
     for (size_t i = 0; i < kKeyActions.size(); ++i) {
       if (id == kKeyActions[i].id) {
-        t.bind[i] = std::string(val);
+        if (!canon.empty()) {
+          for (size_t j = 0; j < kKeyActions.size(); ++j) {
+            if (j != i && t.bind[j] == canon) t.bind[j].clear();
+          }
+        }
+        t.bind[i] = std::string(canon);
         break;
       }
     }
@@ -280,16 +297,17 @@ bool AssignKeyBind(KeyBindTable* t, KeyAction action, std::string_view key) {
   const size_t idx = size_t(action);
   if (idx >= kKeyActions.size()) return false;
   if (IsMouseName(key) || !ValidKeyChars(key)) return false;
+  const std::string_view canon = CanonicalizeKeyName(key);
   const std::string prev = t->bind[idx];
-  if (prev == key) return true;
-  if (!key.empty()) {
+  if (prev == canon) return true;
+  if (!canon.empty()) {
     for (size_t i = 0; i < kKeyActions.size(); ++i) {
-      if (i != idx && t->bind[i] == key) {
+      if (i != idx && t->bind[i] == canon) {
         t->bind[i] = prev;
       }
     }
   }
-  t->bind[idx] = std::string(key);
+  t->bind[idx] = std::string(canon);
   return true;
 }
 

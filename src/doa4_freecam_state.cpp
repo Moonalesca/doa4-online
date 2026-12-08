@@ -170,7 +170,7 @@ FrameActions SessionState::StepFrame(const SceneSnapshot& s, bool feature_enable
     time_scale_modified_ = false;
   }
 
-  out.double_step = (speed_ == SpeedTier::kDouble) && !want_paused_this_tick;
+  out.double_step = (speed_ == SpeedTier::kDouble) && !paused_;
   return out;
 }
 

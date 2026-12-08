@@ -61,11 +61,11 @@ void TestDefaultTablesMatchSpec() {
   CHECK(keys.bind[size_t(KeyAction::kRollRight)] == "RBracket");
   CHECK(keys.bind[size_t(KeyAction::kZoomIn)] == "Z");
   CHECK(keys.bind[size_t(KeyAction::kZoomOut)] == "X");
-  CHECK(keys.bind[size_t(KeyAction::kBoost)] == "LShift");
+  CHECK(keys.bind[size_t(KeyAction::kBoost)] == "Shift");
   CHECK(keys.bind[size_t(KeyAction::kPause)] == "P");
   CHECK(keys.bind[size_t(KeyAction::kStepFrame)] == "Period");
   CHECK(keys.bind[size_t(KeyAction::kSpeedDown)] == "Minus");
-  CHECK(keys.bind[size_t(KeyAction::kSpeedUp)] == "Equal");
+  CHECK(keys.bind[size_t(KeyAction::kSpeedUp)] == "Plus");
   CHECK(keys.bind[size_t(KeyAction::kToggleHud)] == "H");
   CHECK(keys.bind[size_t(KeyAction::kToggleGameHud)] == "U");
   CHECK(keys.bind[size_t(KeyAction::kResetCam)] == "R");
@@ -119,6 +119,27 @@ void TestParseMalformedAndSwapUniqueness() {
   CHECK(kparsed.bind[size_t(KeyAction::kPause)] == "Space");
   CHECK(kparsed.bind[size_t(KeyAction::kStepFrame)].empty());
   CHECK(kparsed.bind[size_t(KeyAction::kToggleHud)] == "H");  // LMB refused -> stays default
+
+  // Hand-edited duplicate pad binds deduplicate (clearing conflicting default/earlier action).
+  CHECK(parsed.bind[size_t(PadAction::kStepFrame)] == PadToken::kNone);
+  const PadBindTable pad_dup = ParsePadBinds("photo=Y,pause=Y");
+  CHECK(pad_dup.bind[size_t(PadAction::kPause)] == PadToken::kY);
+  CHECK(pad_dup.bind[size_t(PadAction::kPhoto)] == PadToken::kNone);
+  CHECK(pad_dup.bind[size_t(PadAction::kStepFrame)] == PadToken::kNone);
+
+  // Hand-edited duplicate key binds deduplicate and normalize legacy aliases (Equal -> Plus, LShift/RShift -> Shift).
+  const KeyBindTable key_dup = ParseKeyBinds("pause=W");
+  CHECK(key_dup.bind[size_t(KeyAction::kPause)] == "W");
+  CHECK(key_dup.bind[size_t(KeyAction::kMoveForward)].empty());
+
+  const KeyBindTable key_alias = ParseKeyBinds("speed_up=Equal,boost=LShift");
+  CHECK(key_alias.bind[size_t(KeyAction::kSpeedUp)] == "Plus");
+  CHECK(key_alias.bind[size_t(KeyAction::kBoost)] == "Shift");
+  CHECK(SerializeKeyBinds(key_alias).empty());
+
+  const KeyBindTable key_alias_dup = ParseKeyBinds("pause=Equal");
+  CHECK(key_alias_dup.bind[size_t(KeyAction::kPause)] == "Plus");
+  CHECK(key_alias_dup.bind[size_t(KeyAction::kSpeedUp)].empty());
 }
 
 void TestEvalPadTokenDigitalAndAnalog() {
@@ -168,13 +189,15 @@ void TestBuildHudViewReflectsCustomBindsAndStatus() {
                                        /*game_hud_hidden=*/false);
   CHECK(key_hud.status_line.find("PAUSED") == std::string::npos);
   CHECK(key_hud.status_line.find("2x") != std::string::npos);
-  bool found_custom_photo = false, found_custom_toggle = false;
+  bool found_custom_photo = false, found_custom_toggle = false, found_speed = false;
   for (const HudRow& r : key_hud.rows) {
     if (r.action.find("Photo") != std::string::npos && r.control == "F9") found_custom_photo = true;
     if (r.action.find("Exit") != std::string::npos && r.control == "F2") found_custom_toggle = true;
+    if (r.action.find("Speed") != std::string::npos && r.control == "- / =") found_speed = true;
   }
   CHECK(found_custom_photo);
   CHECK(found_custom_toggle);
+  CHECK(found_speed);
 }
 
 }  // namespace

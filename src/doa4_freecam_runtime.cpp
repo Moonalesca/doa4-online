@@ -216,6 +216,10 @@ bool KeyNameMatches(std::string_view event_key, std::string_view bound_key) {
       (event_key == "LShift" || event_key == "RShift" || event_key == "Shift")) {
     return true;
   }
+  if ((bound_key == "Plus" || bound_key == "Equal") &&
+      (event_key == "Plus" || event_key == "Equal")) {
+    return true;
+  }
   return false;
 }
 
@@ -258,6 +262,27 @@ bool FeatureEnabled() {
 bool ToggleFromHotkey() {
   std::lock_guard<std::mutex> lk(g_rt.mu);
   return TryToggleLocked(0, InputDevice::kKeyboard);
+}
+
+void ClearPadSample(int slot, bool disconnected) {
+  if (slot < 0 || slot >= 4) return;
+  std::lock_guard<std::mutex> lk(g_rt.mu);
+  PadLive& p = g_rt.pads[slot];
+  p.lx = 0;
+  p.ly = 0;
+  p.rx = 0;
+  p.ry = 0;
+  p.lt = 0;
+  p.rt = 0;
+  if (disconnected) {
+    p.valid = false;
+    p.buttons = 0;
+    p.toggle_armed = true;
+    p.prev_down.fill(false);
+    if (g_rt.session.active() && g_rt.session.pad_slot() == slot) {
+      g_rt.step_held = false;
+    }
+  }
 }
 
 void FeedPadSample(int slot, uint16_t buttons, uint8_t lt, uint8_t rt,
@@ -466,9 +491,26 @@ void OnBuildViewProjection(PPCContext& ctx, uint8_t* base) {
     const bool active_slot_valid =
         active_idx < kCameraCount &&
         base[kCameraBase + uint32_t(active_idx) * kCameraStride + kCameraActiveOffset] != 0u;
-    const bool is_target_slot = active_slot_valid ? (slot_idx == active_idx) : true;
 
     std::lock_guard<std::mutex> lk(g_rt.mu);
+    bool is_target_slot = false;
+    if (active_slot_valid) {
+      is_target_slot = (slot_idx == active_idx);
+    } else if (g_rt.cam_initialized && g_rt.flown_view >= kCameraBase &&
+               g_rt.flown_view < kCameraBase + kCameraCount * kCameraStride &&
+               base[g_rt.flown_view + kCameraActiveOffset] != 0u) {
+      is_target_slot = (view_ptr == g_rt.flown_view);
+    } else {
+      uint32_t first_active = kCameraCount;
+      for (uint32_t i = 0; i < kCameraCount; ++i) {
+        if (base[kCameraBase + i * kCameraStride + kCameraActiveOffset] != 0u) {
+          first_active = i;
+          break;
+        }
+      }
+      is_target_slot = (slot_idx == first_active);
+    }
+
     if (g_rt.session.active() && is_target_slot) {
       // Handle view-slot changes (e.g. stage-tier transitions) without resetting camera pose.
       if (g_rt.cam_initialized && g_rt.flown_view != 0u && g_rt.flown_view != view_ptr) {
