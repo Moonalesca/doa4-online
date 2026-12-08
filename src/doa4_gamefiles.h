@@ -103,6 +103,13 @@ ImageCheck CheckImage(const std::filesystem::path& iso,
 Verdict CheckFolder(const std::filesystem::path& dir,
                     std::string_view expected_sha1 = kSupportedXexSha1);
 
+// Verifies a non-empty StartChoice via `check_folder`. Any verdict other than
+// Verdict::kOk clears `choice->path` and `choice->from_command_line` and sets
+// `choice->reason` naming the rejected folder. An already-empty choice is left
+// untouched and returns Verdict::kNoXex.
+Verdict VerifyStartChoice(StartChoice* choice,
+                          const std::function<Verdict(const std::filesystem::path&)>& check_folder);
+
 enum class TargetState { kNew, kEmpty, kNotEmpty, kNotAFolder };
 TargetState InspectTarget(const std::filesystem::path& target);
 

@@ -315,6 +315,35 @@ Verdict CheckFolder(const fs::path& dir, std::string_view expected_sha1) {
   return *digest == expected_sha1 ? Verdict::kOk : Verdict::kWrongVersion;
 }
 
+Verdict VerifyStartChoice(StartChoice* choice,
+                          const std::function<Verdict(const fs::path&)>& check_folder) {
+  if (!choice || choice->path.empty()) return Verdict::kNoXex;
+  const Verdict verdict = check_folder(choice->path);
+  if (verdict == Verdict::kOk) return Verdict::kOk;
+  const std::string bad_path = Utf8(choice->path);
+  choice->path.clear();
+  choice->from_command_line = false;
+  switch (verdict) {
+    case Verdict::kWrongVersion:
+      choice->reason = "The game files in \"" + bad_path + "\" are not " +
+                       std::string(kSupportedDisc) + " (expected default.xex SHA-1 " +
+                       std::string(kSupportedXexSha1) + ").";
+      break;
+    case Verdict::kIncomplete:
+      choice->reason = "The game files in \"" + bad_path +
+                       "\" hold an unfinished extraction (a .part file). Delete the folder and "
+                       "extract the disc image again.";
+      break;
+    case Verdict::kUnreadable:
+      choice->reason = "default.xex in \"" + bad_path + "\" could not be read.";
+      break;
+    default:
+      choice->reason = "The game files were not found at \"" + bad_path + "\".";
+      break;
+  }
+  return verdict;
+}
+
 TargetState InspectTarget(const fs::path& target) {
   std::error_code ec;
   const auto status = fs::status(target, ec);

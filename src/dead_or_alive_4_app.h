@@ -476,7 +476,13 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
   }
   void FinishStartSetup(const std::filesystem::path& game_root) {
-    (void)GetTitleRuntime().GetTitlePaths().game_root.Set(game_root);
+    // SettingLayer::kRuntime beats SettingLayer::kCommandLine (--game_data_root), so picking a valid folder in the
+    // setup screen overrides a rejected launcher argument (issue #48).
+    if (auto r = GetTitleRuntime().GetTitlePaths().game_root.Set(rex::SettingLayer::kRuntime, game_root); !r) {
+      REXLOG_ERROR("[doa4][SETUP] failed to set title.game_root to {}: {}", doa4::Utf8(game_root),
+                   r.error().GetDescription());
+      rex::app::RequestShutdown(1);
+    }
     needs_setup_ = false;
   }
 
@@ -1008,17 +1014,14 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     doa4::gamefiles::StartChoice choice =
         doa4::gamefiles::ChooseStartPath(cli_game, saved, doa4::gamefiles::HasXex);
     if (!choice.path.empty()) {
-      // Issue #39: verify default.xex SHA-1 even when --game_data_root is passed by a launcher (e.g. RecompLauncher),
-      // so a wrong disc revision (Rev 0 / JP) opens the setup screen with a clear message instead of faulting in
-      // OnPostLoadXexImage on shifted XEX tables.
-      if (doa4::gamefiles::CheckFolder(choice.path) == doa4::gamefiles::Verdict::kWrongVersion) {
-        const std::string bad_path = doa4::Utf8(choice.path);
-        REXLOG_ERROR("[doa4][SETUP] game files {}: default.xex does not match {} (expected SHA-1 {})", bad_path,
-                     doa4::gamefiles::kSupportedDisc, doa4::gamefiles::kSupportedXexSha1);
-        choice.path.clear();
-        choice.reason = "The game files in \"" + bad_path + "\" are not " +
-                        std::string(doa4::gamefiles::kSupportedDisc) + " (expected default.xex SHA-1 " +
-                        std::string(doa4::gamefiles::kSupportedXexSha1) + ").";
+      // Issues #39 / #48: verify default.xex SHA-1 and completeness even when --game_data_root is passed by a launcher
+      // (e.g. RecompLauncher), rejecting any non-kOk verdict so shifted XEX tables never load.
+      const std::filesystem::path candidate = choice.path;
+      const doa4::gamefiles::Verdict verdict = doa4::gamefiles::VerifyStartChoice(
+          &choice, [](const std::filesystem::path& dir) { return doa4::gamefiles::CheckFolder(dir); });
+      if (verdict != doa4::gamefiles::Verdict::kOk) {
+        REXLOG_ERROR("[doa4][SETUP] game files {} rejected (verdict {}): {}", doa4::Utf8(candidate), int(verdict),
+                     choice.reason);
       }
     }
     if (!choice.path.empty()) {
@@ -1026,7 +1029,12 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       game_files_from_command_line_ = choice.from_command_line;
       REXLOG_INFO("[doa4][SETUP] game files: {} ({})", doa4::Utf8(choice.path),
                   choice.from_command_line ? "--game_data_root" : "saved by the setup");
-      (void)GetTitleRuntime().GetTitlePaths().game_root.Set(choice.path);
+      if (auto r = GetTitleRuntime().GetTitlePaths().game_root.Set(rex::SettingLayer::kRuntime, choice.path); !r) {
+        REXLOG_ERROR("[doa4][SETUP] failed to set title.game_root to {}: {}", doa4::Utf8(choice.path),
+                     r.error().GetDescription());
+        rex::app::RequestShutdown(1);
+        return;
+      }
       // An import that did not finish last time (and no session): the start-up offer. Plan 3, Task 5.
       if (HasUIWindow() && doa4::suits_import::DecideStartup(session_.has_value(),
                                                              rex::cvar::Query<bool>("doa4_suits_import_pending"), false)
@@ -1045,6 +1053,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       needs_setup_ = false;
       return;
     }
+    // Clear any rejected --game_data_root so LaunchTitle() can never boot an unverified folder (issue #48).
+    (void)GetTitleRuntime().GetTitlePaths().game_root.Reset();
     REXLOG_INFO("[doa4][SETUP] setup screen: {}",
                 choice.reason.empty() ? std::string("no game files configured") : choice.reason);
     if (!HasUIWindow()) return;  // headless: let LaunchTitle report missing path
