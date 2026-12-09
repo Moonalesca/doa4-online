@@ -53,6 +53,13 @@ _PIVOT_FUNCTION = "main"
 _PIVOT_TARGET = "verts[:, :3]"
 _PIVOT_VALUE = "delta"
 REFUSED_EXIT = 3
+_DOA3_SPECULAR_SCALE = 0.5
+_NEAR_ONE_OPACITY = 0.999
+# Unfinished/cut DOA3 costumes whose head mesh is offset from the character's shared eye bone (`dim[15..16]`):
+# `bas01` head (`obj=2`) was authored 2.15 cm lower in Y than `bas00/02/03/04` (`nose Y=0.1645` vs `0.1860`).
+_ASSET_EYE_LOCAL_OFFSETS = {
+    "bas01": (0.0, -0.0215, 0.0),
+}
 
 
 class PivotRefused(RuntimeError):
@@ -556,14 +563,25 @@ class _XprAdapter:
                 # instead of hard binary alpha-test cutouts.
                 if getattr(mc, "hide_flag", 0) == 1:
                     mc.flags = (mc.flags & ~7) | 1
+                # DOA3 `state & 3 == 1` enables culling while storing front-face winding in `draws[0][3]`:
+                # `0x900` (NV2A GL_CW) maps to DOA2U state 1 (DOA4 cull=2); `0x901` (NV2A GL_CCW, reversed
+                # winding used by Ein's/Jann Lee's hair and ~900 submeshes) maps to DOA2U state 2 (DOA4 cull=1).
+                draws = getattr(mc, "draws", None)
+                if (mc.state & 3) == 1 and draws and draws[0][3] == 0x901:
+                    mc.state = (mc.state & ~3) | 2
                 # DOA3 `cull_flag == 2` (`mp+10`) marks depth-write-disabled outer hair/veil shells
                 # matching DOA2U `state & 8` (`zwrite = 0`).
                 if getattr(mc, "cull_flag", 0) == 2:
                     mc.state |= 8
+                # Snap near-1.0 floating-point rounding opacity from DOA3 `0x04C1A0` bind (`gen01`, `gok01`, `lei04`)
+                # back to exact 1.0 so opaque skin/body materials stay `blend=0`, `pass_class=2`, DXT1.
+                cols = getattr(mc, "colors", None)
+                if cols is not None and len(cols) >= 4 and _NEAR_ONE_OPACITY <= cols[3] < 1.0:
+                    cols = (*cols[:3], 1.0, *cols[4:])
+                    mc.colors = cols
                 # Direct3D 8 treats `D3DMATERIAL8.Power == 0.0` as specular disabled, whereas DOA4's
                 # Xbox 360 HLSL evaluates `pow(NdotH, 0.0) == 1.0`, flooding the entire surface with
                 # `specular` RGB. Zero out specular and set a safe exponent for any `power <= 0.0`.
-                cols = getattr(mc, "colors", None)
                 if cols is not None and len(cols) >= 17 and cols[16] <= 0.0:
                     mc.colors = (*cols[:8], 0.0, 0.0, 0.0, 0.0, *cols[12:16], 1.0)
                 mats.append(mc)
@@ -1762,7 +1780,82 @@ def _normalize_eye_specular_power(xb, xpr, cat, default_power=50.0):
                 struct.pack_into("<f", xb, mat.offset + 0x64, float(default_power))
 
 
-def _canonicalize_pair_bytes(xpr_bytes, cat_bytes, pose_mats=None):
+def _normalize_doa3_material_colors(
+    xb,
+    xpr,
+    cat,
+    *,
+    default_eye_power=50.0,
+    specular_scale=_DOA3_SPECULAR_SCALE,
+):
+    """Normalize DOA3 `0x04C1A0` bound material colors for DOA4's ~2x brighter lighting.
+
+    - Restores `Power = 50.0` on `op1[2]` eye materials with `Power <= 0.0`.
+    - Snaps near-1.0 rounding opacity (`>= 0.999`, e.g. `gen01`/`gok01`/`lei04`) back to exact `1.0`.
+    - Clamps over-bright `ambient` RGB (`> 1.0`, e.g. Christie `1.30`) to `1.0` matching DOA2U.
+    - Scales non-eye `specular` RGB by `0.5` (matching `diffuse_scale = 0.5`) to eliminate plastic/oily
+      sheen on DOA3 skin while preserving crisp eye catchlights.
+    """
+    _normalize_eye_specular_power(xb, xpr, cat, default_power=default_eye_power)
+    eye_objs = {oi for oi in (cat.op1_buffers.get(2) or ()) if oi >= 0}
+    for obj in xpr.objects:
+        is_eye = obj.index in eye_objs
+        for mat in obj.materials:
+            if len(mat.colors) < 17:
+                continue
+            cols = list(struct.unpack_from("<17f", xb, mat.offset + 0x24))
+            changed = False
+            if _NEAR_ONE_OPACITY <= cols[3] < 1.0:
+                cols[3] = 1.0
+                changed = True
+            for i in (4, 5, 6):
+                if cols[i] > 1.0:
+                    cols[i] = 1.0
+                    changed = True
+            if not is_eye and specular_scale != 1.0:
+                for i in (8, 9, 10):
+                    if cols[i] != 0.0:
+                        cols[i] = float(cols[i] * specular_scale)
+                        changed = True
+            if changed:
+                struct.pack_into("<17f", xb, mat.offset + 0x24, *cols)
+
+
+def _normalize_tag1_extra_frame_bone(cb, cat):
+    """Remap DOA3 `Tag 1` extra-frame sentinel `bone == 255` (`0xFF`) to DOA4 extra-frame 0 (`128`/`0x80`).
+
+    DOA3 `gen01` encodes bamboo-hat tassel/finial chains as `bone=0xFF` (attached to the preceding Tag-0
+    accessory frame); DOA4's `Tag 1` evaluator (`sub_82338754`) expects `bone=128` (`(bone-64)*64 = 0x1000`)
+    and reads 8 KB out of bounds on `0xFF`.
+    """
+    for e in cat.directory:
+        if e["tag"] == 1:
+            o = e["offset"]
+            if o + 4 <= len(cb) and cb[o + 1] == 0xFF:
+                cb[o + 1] = 128
+
+
+def _apply_asset_eye_offset(xb, xpr, cat, asset):
+    """Apply per-asset local-space vertex shift to `op1[2]` eye meshes (e.g. `bas01` head -2.15 cm offset)."""
+    offset = _ASSET_EYE_LOCAL_OFFSETS.get((asset or "").lower())
+    if offset is None:
+        return
+    eye_objs = {oi for oi in (cat.op1_buffers.get(2) or ()) if oi >= 0}
+    if not eye_objs:
+        return
+    dx, dy, dz = offset
+    for obj in xpr.objects:
+        if obj.index not in eye_objs or not obj.streams:
+            continue
+        st = obj.streams[0]
+        stride = st.stride
+        for vi in range(st.count):
+            at = st.vertex_offset + vi * stride
+            x, y, z = struct.unpack_from("<3f", xb, at)
+            struct.pack_into("<3f", xb, at, x + dx, y + dy, z + dz)
+
+
+def _canonicalize_pair_bytes(xpr_bytes, cat_bytes, pose_mats=None, asset=None):
     """Return `(xpr_canon_bytes, cat_canon_bytes)` normalized to DOA4 bone axes & record tags."""
     import numpy as np
     from doa3_importer.doa3_formats import Doa3Cat, Doa3Xpr
@@ -1782,7 +1875,9 @@ def _canonicalize_pair_bytes(xpr_bytes, cat_bytes, pose_mats=None):
     ident = np.eye(3, dtype=np.float32)
     xb = bytearray(xpr_bytes)
     cb = bytearray(cat_bytes)
-    _normalize_eye_specular_power(xb, xpr, cat)
+    _normalize_doa3_material_colors(xb, xpr, cat)
+    _normalize_tag1_extra_frame_bone(cb, cat)
+    _apply_asset_eye_offset(xb, xpr, cat, asset)
 
     obj_bone = {}
     for bank in cat.banks:
@@ -2057,7 +2152,7 @@ def _prepare_doa3_conversion(config_path):
         pose_res = machine.pose(cfg["character"], [0.0] * 44)
         pose_mats = pose_res["matrices"] if isinstance(pose_res, dict) else pose_res
     resolved, validation = machine.bind(xpr, cat, cfg["character"])
-    canon_xpr, canon_cat = _canonicalize_pair_bytes(resolved, decoded["cat"], pose_mats=pose_mats)
+    canon_xpr, canon_cat = _canonicalize_pair_bytes(resolved, decoded["cat"], pose_mats=pose_mats, asset=asset)
     (out / f"{asset}.xpr").write_bytes(canon_xpr)
     (out / f"{asset}-resolved.xpr").write_bytes(canon_xpr)
     (out / f"{asset}.cat").write_bytes(canon_cat)

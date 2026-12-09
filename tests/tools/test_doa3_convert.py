@@ -1374,6 +1374,140 @@ class Doa3MorphAndApaTests(unittest.TestCase):
         self.assertAlmostEqual(struct.unpack_from("<f", xb, eye_mat.offset + 0x64)[0], 50.0, places=5)
         self.assertAlmostEqual(struct.unpack_from("<f", xb, body_mat.offset + 0x64)[0], 0.0, places=5)
 
+    def test_xpr_adapter_reversed_winding_cull_and_near_one_opacity(self) -> None:
+        doa3_worker = self.doa3_worker
+        mat_ccw_hair = SimpleNamespace(
+            selectors=[1],
+            textures=[3],
+            flags=0x80000000,
+            hide_flag=1,
+            cull_flag=0,
+            state=1,
+            shader_mode=0,
+            draws=[(0, 0, 5, 0x901)],
+            colors=(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.2, 0.2, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 20.0),
+        )
+        mat_cw_cloth = SimpleNamespace(
+            selectors=[0],
+            textures=[4],
+            flags=0x80000000,
+            hide_flag=0,
+            cull_flag=2,
+            state=1,
+            shader_mode=0,
+            draws=[(0, 0, 5, 0x900)],
+            colors=(1.0, 1.0, 1.0, 0.9999993, 1.0, 1.0, 1.0, 1.0, 0.2, 0.2, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 20.0),
+        )
+        mat_translucent = SimpleNamespace(
+            selectors=[1],
+            textures=[5],
+            flags=0x80000000,
+            hide_flag=1,
+            cull_flag=0,
+            state=0,
+            shader_mode=0,
+            draws=[(0, 0, 5, 0)],
+            colors=(1.0, 1.0, 1.0, 0.97, 1.0, 1.0, 1.0, 1.0, 0.2, 0.2, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 20.0),
+        )
+        fake_xpr = SimpleNamespace(
+            data=b"",
+            payload=0,
+            header_size=0,
+            vertex_headers=[],
+            texture_headers=[],
+            textures=[],
+            objects=[SimpleNamespace(index=0, materials=[mat_ccw_hair, mat_cw_cloth, mat_translucent])],
+        )
+        adapted = doa3_worker._XprAdapter(fake_xpr)
+        m_ccw, m_cw, m_trans = adapted.objects[0].materials
+        # 0x901 (GL_CCW) -> DOA2U state 2 (DOA4 cull=1) instead of culling front faces
+        self.assertEqual(m_ccw.state & 3, 2)
+        self.assertEqual(m_ccw.flags & 7, 1)
+        # 0x900 (GL_CW) -> stays state 1 (DOA4 cull=2) with zwrite bit 8 preserved; near-1.0 alpha snapped to 1.0
+        self.assertEqual(m_cw.state & 3, 1)
+        self.assertEqual(m_cw.state & 8, 8)
+        self.assertEqual(m_cw.colors[3], 1.0)
+        # Genuine translucency preserved
+        self.assertAlmostEqual(m_trans.colors[3], 0.97, places=5)
+
+    def test_normalize_material_colors_scales_non_eye_specular_and_clamps_ambient(self) -> None:
+        doa3_worker = self.doa3_worker
+        xb = bytearray(0x180)
+        face_mat = SimpleNamespace(
+            offset=0x00,
+            colors=(1.1, 1.1, 1.1, 0.9999993, 1.3, 1.15, 1.1, 1.0, 0.8, 0.6, 0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0),
+        )
+        eye_mat = SimpleNamespace(
+            offset=0x80,
+            colors=(1.0, 1.0, 1.0, 1.0, 1.2, 1.0, 1.0, 1.0, 0.8, 0.8, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        )
+        struct.pack_into("<17f", xb, face_mat.offset + 0x24, *face_mat.colors)
+        struct.pack_into("<17f", xb, eye_mat.offset + 0x24, *eye_mat.colors)
+        fake_xpr = SimpleNamespace(
+            objects=[
+                SimpleNamespace(index=1, materials=[face_mat]),
+                SimpleNamespace(index=6, materials=[eye_mat]),
+            ]
+        )
+        fake_cat = SimpleNamespace(op1_buffers={2: [6]})
+        doa3_worker._normalize_doa3_material_colors(xb, fake_xpr, fake_cat)
+        f_cols = struct.unpack_from("<17f", xb, face_mat.offset + 0x24)
+        e_cols = struct.unpack_from("<17f", xb, eye_mat.offset + 0x24)
+        # Non-eye: alpha snapped to 1.0, ambient clamped <= 1.0, specular scaled by 0.5, pow preserved
+        self.assertEqual(f_cols[3], 1.0)
+        self.assertEqual(tuple(round(c, 4) for c in f_cols[4:7]), (1.0, 1.0, 1.0))
+        self.assertEqual(tuple(round(c, 4) for c in f_cols[8:11]), (0.4, 0.3, 0.2))
+        self.assertAlmostEqual(f_cols[16], 10.0, places=5)
+        # Eye: ambient clamped <= 1.0, specular NOT halved (keeps catchlight), pow 0.0 -> 50.0
+        self.assertEqual(tuple(round(c, 4) for c in e_cols[4:7]), (1.0, 1.0, 1.0))
+        self.assertEqual(tuple(round(c, 4) for c in e_cols[8:11]), (0.8, 0.8, 1.0))
+        self.assertAlmostEqual(e_cols[16], 50.0, places=5)
+
+    def test_normalize_tag1_extra_frame_bone_remaps_255_to_128(self) -> None:
+        doa3_worker = self.doa3_worker
+        cb = bytearray(0x40)
+        cb[0x00:0x04] = bytes((2, 255, 0, 1))
+        cb[0x10:0x14] = bytes((9, 1, 0, 1))
+        cb[0x20:0x24] = bytes((3, 2, 7, 1))
+        fake_cat = SimpleNamespace(
+            directory=[
+                {"tag": 1, "offset": 0x00},
+                {"tag": 1, "offset": 0x10},
+                {"tag": 1, "offset": 0x20},
+            ]
+        )
+        doa3_worker._normalize_tag1_extra_frame_bone(cb, fake_cat)
+        self.assertEqual(cb[0x01], 128)
+        self.assertEqual(cb[0x11], 1)
+        self.assertEqual(cb[0x21], 2)
+
+    def test_apply_asset_eye_offset_shifts_bas01_eyes_only(self) -> None:
+        doa3_worker = self.doa3_worker
+        xb = bytearray(64)
+        # Vertex 0 (eye): pos=(0.01, 0.0, 0.014), nrm=(0, 0, 1), uv=(0.5, 0.5)
+        struct.pack_into("<8f", xb, 0, 0.01, 0.0, 0.014, 0.0, 0.0, 1.0, 0.5, 0.5)
+        # Vertex 1 (body): pos=(0.0, 0.2, 0.0), nrm=(0, 1, 0), uv=(0.0, 0.0)
+        struct.pack_into("<8f", xb, 32, 0.0, 0.2, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+        fake_xpr = SimpleNamespace(
+            objects=[
+                SimpleNamespace(index=0, streams=[SimpleNamespace(count=1, vertex_offset=32, stride=32)]),
+                SimpleNamespace(index=8, streams=[SimpleNamespace(count=1, vertex_offset=0, stride=32)]),
+            ]
+        )
+        fake_cat = SimpleNamespace(op1_buffers={2: [8]})
+        xb_other = bytearray(xb)
+        doa3_worker._apply_asset_eye_offset(xb_other, fake_xpr, fake_cat, "bas00")
+        self.assertEqual(xb_other, xb)
+
+        doa3_worker._apply_asset_eye_offset(xb, fake_xpr, fake_cat, "bas01")
+        v_eye = struct.unpack_from("<8f", xb, 0)
+        v_body = struct.unpack_from("<8f", xb, 32)
+        self.assertAlmostEqual(v_eye[0], 0.01, places=5)
+        self.assertAlmostEqual(v_eye[1], -0.0215, places=5)
+        self.assertAlmostEqual(v_eye[2], 0.014, places=5)
+        self.assertEqual(v_eye[3:], (0.0, 0.0, 1.0, 0.5, 0.5))
+        self.assertAlmostEqual(v_body[1], 0.2, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()
