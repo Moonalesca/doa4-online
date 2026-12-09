@@ -225,11 +225,9 @@ void TestStorySpoofAndRandomRoll() {
     } else if (id == st::kStageHeliportNormal) {
       CHECK(st::HasRandomStoryVariants(id));
       CHECK(st::RollStoryVariantOnRandom(id, 0u) == st::kStageHeliportNormal);
-      CHECK(st::RollStoryVariantOnRandom(id, 1u) == st::kStageHeliportProgressive);
-      CHECK(st::RollStoryVariantOnRandom(id, 2u) == st::kStageHeliportInferno);
-      CHECK(st::RollStoryVariantOnRandom(id, 3u) == st::kStageHeliportNormal);
-      CHECK(st::RollStoryVariantOnRandom(id, 4u) == st::kStageHeliportProgressive);
-      CHECK(st::RollStoryVariantOnRandom(id, 5u) == st::kStageHeliportInferno);
+      CHECK(st::RollStoryVariantOnRandom(id, 1u) == st::kStageHeliportInferno);
+      CHECK(st::RollStoryVariantOnRandom(id, 2u) == st::kStageHeliportNormal);
+      CHECK(st::RollStoryVariantOnRandom(id, 3u) == st::kStageHeliportInferno);
     } else {
       CHECK(!st::HasRandomStoryVariants(id));
       for (uint32_t r = 0; r < 6u; ++r) {

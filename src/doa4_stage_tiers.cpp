@@ -117,14 +117,7 @@ uint8_t RollStoryVariantOnRandom(uint8_t picked_stage, uint32_t rng_val) {
     return (rng_val % 2u) == 0u ? kStageGreatHallNormal : kStageGreatHallBurning;
   }
   if (picked_stage == kStageHeliportNormal) {
-    switch (rng_val % 3u) {
-      case 0u:
-        return kStageHeliportNormal;
-      case 1u:
-        return kStageHeliportProgressive;
-      default:
-        return kStageHeliportInferno;
-    }
+    return (rng_val % 2u) == 0u ? kStageHeliportNormal : kStageHeliportInferno;
   }
   return picked_stage;
 }
