@@ -3175,6 +3175,102 @@ void HistoryKeepsNewestAfterResend() {
   r.car.Stop();
 }
 
+// Spectator smoothness: plain 669-byte (0x29D) type-0x10 kind 4/5 blocks get one staggered plain resend after
+// kSpectatorResendDelayMs (25 ms), deduped per (member, stream_key, block_seq), gated on repeats > 0, and
+// cancelled on ClearRoom.
+Bytes MakeSpecBlock(uint32_t stream_key, uint32_t block_seq, uint32_t kind = 4u) {
+  Bytes b(match::kSpectatorBlockSize, 0);
+  auto put = [&](size_t at, uint64_t v, int w) {
+    for (int i = 0; i < w; ++i) b[at + i] = uint8_t(v >> (8 * (w - 1 - i)));
+  };
+  put(0, match::kSpectatorBlockSize - 2u, 2);
+  b[2] = 0x10u;
+  put(0x0Du, kMwSender, 8);
+  put(0x15u, stream_key, 4);
+  put(0x1Du, kind, 4);
+  put(0x21u, block_seq, 4);
+  b[0x25u] = uint8_t(block_seq & 0xFFu);
+  return b;
+}
+
+void SpectatorStaggeredResend() {
+  Rig r;
+  std::atomic<int> k{4};
+  r.repeats = [&k] { return k.load(); };
+  const wire::Token tok = Tok(0xB5);
+  CHECK(MwUp(r, tok, {kMe, kMwFrom, kMwThird}));
+
+  // 1. Primary leaves immediately; no resend at +20 ms; plain duplicate leaves at +25 ms.
+  const Bytes blk10 = MakeSpecBlock(0x100u, 10u);
+  CHECK(SendWire(r, kMwFrom, blk10) == blk10);
+  const uint32_t t0 = r.clock.load();
+  r.Set(t0 + 20);
+  Quiet();
+  CHECK(!TakeRelayTo(r, kMwFrom).has_value());
+  CHECK(r.car.counters().spectator_resends == 0);
+  r.Set(t0 + 25);
+  std::optional<Bytes> dup;
+  CHECK(W([&] {
+    dup = TakeRelayTo(r, kMwFrom);
+    return dup.has_value();
+  }));
+  const auto dec = wire::DecodeRelay(*dup);
+  CHECK(dec && dec->payload == blk10);
+  CHECK(r.car.counters().spectator_resends == 1);
+
+  // 2. Duplicate SendFromGame of the same (stream_key, block_seq) to the same peer does NOT queue another resend
+  //    (prevents group-head relay amplification).
+  CHECK(SendWire(r, kMwFrom, blk10) == blk10);
+  r.Set(r.clock.load() + 40);
+  Quiet();
+  CHECK(!TakeRelayTo(r, kMwFrom).has_value());
+  CHECK(r.car.counters().spectator_resends == 1);
+
+  // 3. Same block sent to a different member (kMwThird) DOES get its own staggered resend.
+  CHECK(SendWire(r, kMwThird, blk10) == blk10);
+  r.Set(r.clock.load() + 25);
+  std::optional<Bytes> dup3;
+  CHECK(W([&] {
+    dup3 = TakeRelayTo(r, kMwThird);
+    return dup3.has_value();
+  }));
+  const auto dec3 = wire::DecodeRelay(*dup3);
+  CHECK(dec3 && dec3->payload == blk10);
+  CHECK(r.car.counters().spectator_resends == 2);
+
+  // 4. repeats == 0 disables staggered spectator resends.
+  k.store(0);
+  const Bytes blk11 = MakeSpecBlock(0x100u, 11u);
+  CHECK(SendWire(r, kMwFrom, blk11) == blk11);
+  r.Set(r.clock.load() + 40);
+  Quiet();
+  CHECK(!TakeRelayTo(r, kMwFrom).has_value());
+  CHECK(r.car.counters().spectator_resends == 2);
+
+  // 5. Non-spectator type-0x10 kind 10 (0x22 bytes stream close) is NOT resent.
+  k.store(4);
+  Bytes close_pkt(0x22u, 0);
+  close_pkt[1] = 0x20u;
+  close_pkt[2] = 0x10u;
+  close_pkt[0x20u] = 10u;
+  CHECK(SendWire(r, kMwFrom, close_pkt) == close_pkt);
+  r.Set(r.clock.load() + 40);
+  Quiet();
+  CHECK(!TakeRelayTo(r, kMwFrom).has_value());
+  CHECK(r.car.counters().spectator_resends == 2);
+
+  // 6. ClearRoom cancels any pending resend before its due time.
+  const Bytes blk12 = MakeSpecBlock(0x100u, 12u);
+  CHECK(SendWire(r, kMwFrom, blk12) == blk12);
+  r.car.ClearRoom();
+  r.Set(r.clock.load() + 50);
+  Quiet();
+  CHECK(!TakeRelayTo(r, kMwFrom).has_value());
+  CHECK(r.car.counters().spectator_resends == 2);
+
+  r.car.Stop();
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The log names no address and no port (item 7, design rule): a dot-separated address and the fake's ports never
 // appear in any carrier line of the whole run. The needles are first shown to match a line that has them (T4.2).
@@ -3282,6 +3378,7 @@ int main() {
   RecvInputEmpty();
   RecvInputKeepsTable();
   HistoryKeepsNewestAfterResend();
+  SpectatorStaggeredResend();
   // a session whose fake port is known, for the grep (the HELLO_OK port 54321 is in every Rig's answers)
   std::vector<uint16_t> ports = {54321};
   {
