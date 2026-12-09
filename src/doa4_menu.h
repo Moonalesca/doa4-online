@@ -171,10 +171,13 @@ struct MenuHost {
   // Game tab: the folder the game started from, whether --game_data_root
   // chose it, and the action that closes the menu and opens the setup screen
   // to choose another (used from the next start).
+  std::filesystem::path exe_dir;
   std::filesystem::path game_files;
   bool game_files_from_command_line = false;
-  std::filesystem::path user_data;  // saves and the shader cache (shown only)
+  std::filesystem::path user_data;  // saves and the shader cache
   std::function<void()> change_game_files;
+  bool can_move_portable = false;
+  std::function<std::string()> move_portable;
   // Hotkeys Task 8 (Refs #6): the pad slot (0-3) whose Guide button opened the menu (the keyboard's Guide key gives
   // mnk_user_index), or nothing when Escape or a test hook opened it. That pad drives the menu (A2), the first control
   // of the current tab gets the highlight (A4) and the Controls tab's "Player" starts on it (A5).

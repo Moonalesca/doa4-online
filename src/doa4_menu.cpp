@@ -55,6 +55,7 @@
 #include "doa4_graphics.h"
 #include "doa4_language.h"
 #include "doa4_photo_win.h"
+#include "doa4_portable.h"
 #include "doa4_sdk.h"
 #include "doa4_suits_import_view.h"
 #include "doa4_speakers.h"
@@ -889,6 +890,7 @@ float MenuDialog::WidestRow() {
   w.push_back(toggle(kDiscordLabel));
   w.push_back(text(DiscordNote()));
   w.push_back(row({button("Change..."), text(online_view::kLockedText), button("Open folder")}));
+  w.push_back(button("Move files into game folder..."));
   // Controls
   w.push_back(toggles(std::array<std::string, 4>{"Player 1", "Player 2", "Player 3", "Player 4"}));
   w.push_back(toggle("Vibration (Player 4)"));
@@ -2234,9 +2236,12 @@ void MenuDialog::DrawGameTab() {
   ImGui::PushID("discord");
   DrawDiscordSettings();
   ImGui::PopID();
+  const std::filesystem::path raw_saved = PathFromUtf8(rex::cvar::Query<std::string>("doa4_game_files"));
+  const std::filesystem::path resolved_saved = portable::ResolveSavedPath(host_.exe_dir, raw_saved);
+  const std::filesystem::path normalized_now =
+      host_.game_files.empty() ? host_.game_files : host_.game_files.lexically_normal();
   const gamefiles::GameTab tab = gamefiles::DescribeGameTab(
-      host_.game_files, host_.game_files_from_command_line,
-      PathFromUtf8(rex::cvar::Query<std::string>("doa4_game_files")));
+      normalized_now, host_.game_files_from_command_line, resolved_saved);
   ImGui::SeparatorText("Game files");
   ImGui::TextWrapped("%s", Utf8(tab.now).c_str());
   if (!tab.note.empty()) ImGui::TextWrapped("%s", tab.note.c_str());
@@ -2267,6 +2272,51 @@ void MenuDialog::DrawGameTab() {
   ImGui::TextDisabled("%s", kGameFilesNote);
   ImGui::SeparatorText("Saves");
   ImGui::TextWrapped("%s", Utf8(host_.user_data).c_str());
+  ImGui::BeginDisabled(host_.user_data.empty());
+  if (ImGui::Button("Open folder##saves")) {
+    host_.defer([close = host_.close_menu, dir = host_.user_data] {
+      if (close) close();
+      photo::OpenInExplorer(dir);
+    });
+  }
+  ImGui::EndDisabled();
+  if (host_.can_move_portable && host_.move_portable) {
+    const bool session_locked = Locked(online_view::Control::kGameChange);
+    const bool doa2u_busy = host_.doa2u_import && host_.doa2u_import->busy();
+    const bool suits_busy = host_.suits_import && host_.suits_import->busy();
+    const bool move_disabled = session_locked || doa2u_busy || suits_busy;
+    ImGui::Spacing();
+    ImGui::BeginDisabled(move_disabled);
+    if (ImGui::Button("Move files into game folder...")) {
+      const auto log_fn = [](const std::string& line) { REXLOG_INFO("{}", line); };
+      if (!online_view::Refuse(online_view::Control::kGameChange, SessionLocked(), "move portable files", &status_,
+                               log_fn) &&
+          !online_view::RefuseRelaunch(doa2u_busy, "move portable files", &status_, log_fn) &&
+          !suits_busy) {
+        const std::string err = host_.move_portable();
+        if (!err.empty()) {
+          status_ = err;
+        } else {
+          status_.clear();
+        }
+      }
+    }
+    ImGui::EndDisabled();
+    if (session_locked) {
+      ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
+    } else if (doa2u_busy || suits_busy) {
+      ImGui::TextColored(kNoteColor, "%s", "Wait for the active costume import to finish.");
+    }
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("%s",
+                       "Restarts into the move screen so no game files are in use. Photos stay in Pictures/DOA4.");
+    ImGui::PopStyleColor();
+    if (host_.extras) {
+      if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
+        ImGui::TextColored(kErrorColor, "%s", warning);
+      }
+    }
+  }
 }
 
 void MenuDialog::DrawPhotoTab() {

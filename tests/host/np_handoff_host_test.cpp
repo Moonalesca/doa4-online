@@ -343,6 +343,8 @@ static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_imp
                                               "doa4_fullscreen_last",
                                               // DOA2U one-pick (Task 5): the import's own start-up state, never sent
                                               "doa4_doa2u_import_pending", "doa4_doa2u_source",
+                                              // portable folder migration: local start-up prompt and merge flag, never sent
+                                              "doa4_portable_prompt_done", "doa4_portable_merge_pending",
                                               // never sent: a lobby-only setting; a match process ignores it
                                               "doa4_vanilla_only",
                                               "netplay_port", "netplay_delay_auto", "netplay_delay", "netplay_last_join",
