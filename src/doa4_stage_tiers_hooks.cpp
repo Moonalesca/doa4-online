@@ -16,6 +16,7 @@
 
 #include "doa4_sdk.h"
 #include "doa4_stage_tiers.h"
+#include "doa4_stage_tiers_copies.h"
 #include "doa4_stage_tiers_hooks.h"
 #include "net/np_session.h"
 
@@ -36,19 +37,14 @@ REX_EXTERN(__imp__sub_823E20E0);
 REX_EXTERN(__imp__sub_8231F140);
 // Story-mode stage variant hooks: DOATEC Great Hall (0x0D)
 REX_EXTERN(__imp__sub_826CB9C8);
-REX_EXTERN(__imp__sub_826CDC28);
-REX_EXTERN(__imp__sub_826CE000);
-REX_EXTERN(__imp__sub_826D0D38);
 REX_EXTERN(__imp__sub_826D4530);
 // Story-mode stage variant hooks: Tritower Heliport (0x25)
 REX_EXTERN(__imp__sub_825F9290);
 REX_EXTERN(__imp__sub_825F9400);
-REX_EXTERN(__imp__sub_825F9498);
 REX_EXTERN(__imp__sub_825F9518);
 REX_EXTERN(__imp__sub_82606F18);
 REX_EXTERN(__imp__sub_825F4410);
 REX_EXTERN(__imp__sub_825FDBA8);
-REX_EXTERN(__imp__sub_825FE070);
 REX_EXTERN(__imp__sub_825FF0A8);
 REX_EXTERN(__imp__sub_825FFB30);
 REX_EXTERN(__imp__sub_82600288);
@@ -56,7 +52,6 @@ REX_EXTERN(__imp__sub_82604538);
 REX_EXTERN(__imp__sub_826051C0);
 REX_EXTERN(__imp__sub_826056A8);
 REX_EXTERN(__imp__sub_82606440);
-REX_EXTERN(__imp__sub_8260D280);
 }
 
 namespace {
@@ -94,8 +89,6 @@ constexpr uint32_t kStageResStateAddr = 0x830ADCDFu;       // stride 0xC: s8 loa
 constexpr uint32_t kCameraModeAddr = 0x82FCC952u;          // u8: 2 = preview/script camera mode
 
 constexpr uint32_t kGameModeAddr = 0x83035CC0u;            // u8: game mode (3 = Story)
-constexpr uint32_t kStoryBoutAddr = 0x82FCCC43u;           // u8: Story round/bout index
-constexpr uint32_t kStoryCharAddr = 0x830ACFCDu;           // u8: Story character ID
 constexpr uint32_t kRtmActiveAddr = 0x83036A30u;           // u8: 1 = cutscene/RTM active
 constexpr uint32_t kLoadStagePrimaryAddr = 0x830AD0BDu;    // u8: primary stage ID read by sub_823E45F8
 constexpr uint32_t kRoomMatchStageAddr = 0x833FC06Eu;      // u8: online room match stage byte (low 7 bits)
@@ -309,44 +302,16 @@ int PollUpDownDirectionForActivePicker(const uint8_t* base) {
   return check_pad(picker_pad);
 }
 
-// Temporarily spoofs (DAT_83035CC0, DAT_82FCCC43, DAT_830ACFCD) around stage-private
-// update/draw/reset functions when a Story-mode stage variant is active outside real Story Mode.
-// Re-entrant: nested calls see DAT_83035CC0 == 3 and become no-ops until the outer scope restores.
-class ScopedStorySpoof {
- public:
-  ScopedStorySpoof(uint8_t* base, uint8_t expected_stage) : base_(base) {
-    if (!base_ || doa4::np::Online()) return;
-    if (base_[kGameModeAddr] == 3u || base_[kRtmActiveAddr] == 1u) return;
-    const uint8_t slot = base_[kActiveStageIdxAddr];
-    if (slot >= 2u || base_[kActiveStageSlotsAddr + slot] != expected_stage) return;
-    const auto params = st::StorySpoofFor(g_story_variant.load(std::memory_order_acquire), expected_stage);
-    if (!params) return;
-    saved_mode_ = base_[kGameModeAddr];
-    saved_bout_ = base_[kStoryBoutAddr];
-    saved_char_ = base_[kStoryCharAddr];
-    base_[kGameModeAddr] = params->mode;
-    base_[kStoryBoutAddr] = params->bout;
-    base_[kStoryCharAddr] = params->ch;
-    active_ = true;
-  }
-
-  ~ScopedStorySpoof() {
-    if (!active_) return;
-    base_[kGameModeAddr] = saved_mode_;
-    base_[kStoryBoutAddr] = saved_bout_;
-    base_[kStoryCharAddr] = saved_char_;
-  }
-
-  ScopedStorySpoof(const ScopedStorySpoof&) = delete;
-  ScopedStorySpoof& operator=(const ScopedStorySpoof&) = delete;
-
- private:
-  uint8_t* base_ = nullptr;
-  uint8_t saved_mode_ = 0u;
-  uint8_t saved_bout_ = 0u;
-  uint8_t saved_char_ = 0u;
-  bool active_ = false;
-};
+// Returns the Story spoof parameters when a Story-mode stage variant is active outside real Story Mode.
+// Purely read-only: never writes shared guest globals (DAT_83035CC0/DAT_82FCCC43/DAT_830ACFCD), so
+// parallel stage worker threads (sub_825689E8 -> sub_825FFB30) can never race with fight_FighterTask.
+std::optional<st::StorySpoofParams> ActiveStorySpoof(const uint8_t* base, uint8_t expected_stage) {
+  if (!base || doa4::np::Online()) return std::nullopt;
+  if (base[kGameModeAddr] == 3u || base[kRtmActiveAddr] == 1u) return std::nullopt;
+  const uint8_t slot = base[kActiveStageIdxAddr];
+  if (slot >= 2u || base[kActiveStageSlotsAddr + slot] != expected_stage) return std::nullopt;
+  return st::StorySpoofFor(g_story_variant.load(std::memory_order_acquire), expected_stage);
+}
 
 st::SelectViewerRole ComputeViewerRole(PPCContext& ctx, uint8_t* base) {
   const bool select_locked = Be32(base, kSelectLockedAddr) != 0u;
@@ -655,16 +620,16 @@ REX_HOOK_RAW(sub_826CB9C8) {
   __imp__sub_826CB9C8(ctx, base);
 }
 
-#define DOA4_STORY_SPOOF_HOOK(fn, stage_id) \
-  REX_HOOK_RAW(fn) {                        \
-    ScopedStorySpoof spoof(base, stage_id); \
-    __imp__##fn(ctx, base);                 \
+#define DOA4_STORY_COPY_HOOK(fn, stage_id)                        \
+  REX_HOOK_RAW(fn) {                                              \
+    if (const auto spoof = ActiveStorySpoof(base, stage_id)) {    \
+      doa4::stage_tiers_copy::CopyOf_##fn(ctx, base, *spoof);     \
+      return;                                                     \
+    }                                                             \
+    __imp__##fn(ctx, base);                                       \
   }
 
-DOA4_STORY_SPOOF_HOOK(sub_826CDC28, st::kStageGreatHallNormal)
-DOA4_STORY_SPOOF_HOOK(sub_826CE000, st::kStageGreatHallNormal)
-DOA4_STORY_SPOOF_HOOK(sub_826D0D38, st::kStageGreatHallNormal)
-DOA4_STORY_SPOOF_HOOK(sub_826D4530, st::kStageGreatHallNormal)
+DOA4_STORY_COPY_HOOK(sub_826D4530, st::kStageGreatHallNormal)
 
 // ---- 4e. Story Stage Variant Hooks: Tritower Heliport (0x25) ----
 
@@ -682,23 +647,20 @@ REX_HOOK_RAW(sub_825F9290) {
   __imp__sub_825F9290(ctx, base);
 }
 
-DOA4_STORY_SPOOF_HOOK(sub_825F9400, st::kStageHeliportNormal)
-DOA4_STORY_SPOOF_HOOK(sub_825F9498, st::kStageHeliportNormal)
-DOA4_STORY_SPOOF_HOOK(sub_825F9518, st::kStageHeliportNormal)
-DOA4_STORY_SPOOF_HOOK(sub_82606F18, st::kStageHeliportNormal)
-DOA4_STORY_SPOOF_HOOK(sub_825F4410, st::kStageHeliportNormal)
-DOA4_STORY_SPOOF_HOOK(sub_825FDBA8, st::kStageHeliportNormal)
-DOA4_STORY_SPOOF_HOOK(sub_825FE070, st::kStageHeliportNormal)
-DOA4_STORY_SPOOF_HOOK(sub_825FF0A8, st::kStageHeliportNormal)
-DOA4_STORY_SPOOF_HOOK(sub_825FFB30, st::kStageHeliportNormal)
-DOA4_STORY_SPOOF_HOOK(sub_82600288, st::kStageHeliportNormal)
-DOA4_STORY_SPOOF_HOOK(sub_82604538, st::kStageHeliportNormal)
-DOA4_STORY_SPOOF_HOOK(sub_826051C0, st::kStageHeliportNormal)
-DOA4_STORY_SPOOF_HOOK(sub_826056A8, st::kStageHeliportNormal)
-DOA4_STORY_SPOOF_HOOK(sub_82606440, st::kStageHeliportNormal)
-DOA4_STORY_SPOOF_HOOK(sub_8260D280, st::kStageHeliportNormal)
+DOA4_STORY_COPY_HOOK(sub_825F9400, st::kStageHeliportNormal)
+DOA4_STORY_COPY_HOOK(sub_825F9518, st::kStageHeliportNormal)
+DOA4_STORY_COPY_HOOK(sub_82606F18, st::kStageHeliportNormal)
+DOA4_STORY_COPY_HOOK(sub_825F4410, st::kStageHeliportNormal)
+DOA4_STORY_COPY_HOOK(sub_825FDBA8, st::kStageHeliportNormal)
+DOA4_STORY_COPY_HOOK(sub_825FF0A8, st::kStageHeliportNormal)
+DOA4_STORY_COPY_HOOK(sub_825FFB30, st::kStageHeliportNormal)
+DOA4_STORY_COPY_HOOK(sub_82600288, st::kStageHeliportNormal)
+DOA4_STORY_COPY_HOOK(sub_82604538, st::kStageHeliportNormal)
+DOA4_STORY_COPY_HOOK(sub_826051C0, st::kStageHeliportNormal)
+DOA4_STORY_COPY_HOOK(sub_826056A8, st::kStageHeliportNormal)
+DOA4_STORY_COPY_HOOK(sub_82606440, st::kStageHeliportNormal)
 
-#undef DOA4_STORY_SPOOF_HOOK
+#undef DOA4_STORY_COPY_HOOK
 
 // ---- 5. Sparring Reset Lower-Tier Preservation (Retail Upper->Drop->Reset Untouched) ----
 

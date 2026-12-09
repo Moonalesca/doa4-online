@@ -31,6 +31,7 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_ta_tag_all.cpp
     src/doa4_ta_tag_all_hooks.cpp
     src/doa4_stage_tiers.cpp
+    src/doa4_stage_tiers_copies.cpp
     src/doa4_stage_tiers_hooks.cpp
     src/doa4_alpha_select_hooks.cpp
     src/doa4_alpha_colours_hooks.cpp
