@@ -22,6 +22,16 @@ namespace doa4::doa3_import {
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
+static_assert(static_cast<int>(Progress::Step::kWaiting) == static_cast<int>(doa2u_import::Progress::Step::kWaiting));
+static_assert(static_cast<int>(Progress::Step::kDisc) == static_cast<int>(doa2u_import::Progress::Step::kDisc));
+static_assert(static_cast<int>(Progress::Step::kStarting) ==
+              static_cast<int>(doa2u_import::Progress::Step::kStarting));
+static_assert(static_cast<int>(Progress::Step::kImporter) ==
+              static_cast<int>(doa2u_import::Progress::Step::kImporter));
+static_assert(static_cast<int>(Progress::Step::kDownload) ==
+              static_cast<int>(doa2u_import::Progress::Step::kDownload));
+static_assert(static_cast<int>(Progress::Step::kUnpack) == static_cast<int>(doa2u_import::Progress::Step::kUnpack));
+
 struct Token {
   Flow* flow = nullptr;
 };
@@ -155,6 +165,11 @@ struct FlowBridge {
     if (R.download) {
       std::optional<Result> stop = Download(run);
       if (stop) return std::move(*stop);
+      std::error_code ec;
+      const fs::path entry = ImporterEntry(R.exe_folder);
+      if (!fs::is_regular_file(fs::status(entry, ec))) {
+        return Make(Outcome::kMissingImporter, Utf8(entry));
+      }
     }
     fs::path doa3 = R.source;
     if (R.image) {
@@ -873,12 +888,9 @@ const std::string& Flow::DownloadNote() {
     if (!fx_.windows || !fx_.pin || DecideDoa3(fx_.exe_folder, fx_.pin) != doa2u_importer::Need::kDownload) {
       download_note_ = "";
     } else {
-      std::string note = doa2u_importer::DownloadNote(fx_.exe_folder, fx_.pin);
-      if (note.empty()) {
-        note = "The first import downloads the DOA2U importer from GitHub (about " + FormatMB(fx_.pin->zip_bytes) +
-               ", about " + FormatMB(fx_.pin->unpacked_bytes) + " on disk).";
-      }
-      download_note_ = std::move(note);
+      download_note_ = "The first import downloads the DOA3 importer from GitHub (about " +
+                       FormatMB(fx_.pin->zip_bytes) + ", about " + FormatMB(fx_.pin->unpacked_bytes) +
+                       " on disk).";
     }
   }
   return *download_note_;

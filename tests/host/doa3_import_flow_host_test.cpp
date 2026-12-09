@@ -1105,7 +1105,7 @@ static void TestOldBytes() {
 
 static void TestSharedDownloadAndExtractCancel() {
   namespace dl = doa4::doa2u_importer;
-  using S = dl::GetProgress::Step;
+  using Step = dl::GetProgress::Step;
   dl::Pin pin;
   pin.name = "DOA2U-importer-0123456789ab.zip";
   pin.sha256 = "aa00bb11cc22dd33ee44ff5566778899aa00bb11cc22dd33ee44ff5566778899";
@@ -1114,6 +1114,9 @@ static void TestSharedDownloadAndExtractCancel() {
   pin.files = 783;
   pin.content_id = kPinId;
   pin.library_version = 1;
+
+  const std::string kNoteText =
+      "The first import downloads the DOA3 importer from GitHub (about 183 MB, about 433 MB on disk).";
 
   g_row = "download_before_extract";
   {
@@ -1125,9 +1128,9 @@ static void TestSharedDownloadAndExtractCancel() {
     f.exe_folder = e.exe;
     f.chunks = kReadyChunks;
     f.get_install = true;
-    f.get_posts = {{S::kDownload, 47185921, 190840833}, {S::kUnpack, 300, 783}};
+    f.get_posts = {{Step::kDownload, 47185921, 190840833}, {Step::kUnpack, 300, 783}};
     Flow flow(f.Make());
-    CHECK(!flow.DownloadNote().empty());
+    CHECK(flow.DownloadNote() == kNoteText);
     flow.SetSource(e.root / "d.iso");
     CHECK(flow.Start(e.game, e.ud, e.exe));
     CHECK(f.gets == 1 && f.extracts == 1 && f.requests.size() == 1);
@@ -1136,6 +1139,28 @@ static void TestSharedDownloadAndExtractCancel() {
     CHECK(flow.DownloadNote().empty());
     CHECK(AnyHas(f.logs, "phase Downloading the DOA3 importer: 0 of 183 MB"));
     CHECK(AnyHas(f.logs, "phase Unpacking the DOA3 importer: 300 of 783 files"));
+  }
+  g_row = "download_note_cache";
+  {
+    Env e = MakeEnv("note_cache");
+    WriteFile(e.exe / "doa2u" / "engine" / "_internal" / "python" / "python.exe", "MZ");
+    Fake f;
+    f.pin = pin;
+    f.exe_folder = e.exe;
+    f.defer = true;
+    f.chunks = kReadyChunks;
+    f.get_install = true;
+    Flow flow(f.Make());
+    CHECK(flow.DownloadNote() == kNoteText);
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    InstallImporter(e.exe, kPinId);
+    CHECK(DecideDoa3(e.exe, f.pin) == dl::Need::kUse);
+    CHECK(flow.DownloadNote() == kNoteText);  // cached until Finish
+    f.RunQueued();
+    CHECK(f.gets == 1);
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kReady);
+    CHECK(flow.DownloadNote().empty());  // invalidated by Finish
   }
   g_row = "outdated_doa2u_without_doa3_entry_triggers_download";
   {
@@ -1148,11 +1173,32 @@ static void TestSharedDownloadAndExtractCancel() {
     f.chunks = kReadyChunks;
     f.get_install = true;
     Flow flow(f.Make());
-    CHECK(!flow.DownloadNote().empty());
+    CHECK(flow.DownloadNote() == kNoteText);
     flow.SetSource(e.src);
     CHECK(flow.Start(e.game, e.ud, e.exe));
     CHECK(f.gets == 1 && f.requests.size() == 1);
     CHECK(flow.result() && flow.result()->outcome == Outcome::kReady);
+  }
+  g_row = "post_get_importer_still_missing_doa3_entry";
+  {
+    Env e = MakeEnv("post_get_no_entry");
+    WriteFile(e.exe / "doa2u" / "importer.json", MarkerJson(kPinId));
+    fs::remove(ImporterEntry(e.exe));
+    WriteFile(e.root / "d.iso", "x");
+    Fake f;
+    f.pin = pin;
+    f.exe_folder = e.exe;
+    f.chunks = kReadyChunks;
+    f.get_install = false;
+    f.get_result.outcome = dl::GetResult::Outcome::kOk;
+    f.get_result.downloaded = false;
+    Flow flow(f.Make());
+    flow.SetSource(e.root / "d.iso");
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(f.gets == 1 && f.extracts == 0 && f.requests.empty());
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kMissingImporter);
+    CHECK(flow.result() && flow.result()->detail == doa4::Utf8(ImporterEntry(e.exe)));
+    CHECK_LINES(flow.ResultLines(), Lines{S(kMissingImporterLine)});
   }
   g_row = "extract_cancel";
   {
