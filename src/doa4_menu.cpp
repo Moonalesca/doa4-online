@@ -227,7 +227,7 @@ constexpr const char* kDiscordNoteUnavailable = "Not available in this build yet
 const char* DiscordNote() { return discord::Available() ? kDiscordNote : kDiscordNoteUnavailable; }
 constexpr float kLocalNameFieldWidth = 220.0f;
 constexpr const char* kLocalNameLabel = "Name";
-constexpr const char* kLocalNameRule = "1-15 letters, numbers, spaces, '-', '_' or '.'. Leave blank for User.";
+constexpr const char* kLocalNameRule = "1-15 characters, this name will be used for local leaderboard entries.";
 constexpr const char* kLocalNameSaved = "Saved. Applies right away to your profile and local leaderboards.";
 constexpr const char* kLocalNameReset = "Reset to default (User).";
 constexpr const char* kLocalNameBad =
