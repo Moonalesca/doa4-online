@@ -85,6 +85,7 @@
 #include "doa4_alpha_colours.h"
 #include "doa4_alpha_select.h"
 #include "doa4_move_guard.h"
+#include "doa4_jannlee_taunt.h"
 #include "doa4_teleport_light.h"
 #include "doa4_net_overlay.h"
 #include "doa4_online_view.h"
@@ -4740,6 +4741,22 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       const uint32_t block = memory->SystemHeapAlloc(doa4::move_guard::kEmptyBlockSize);
       if (block) doa4::move_guard::FillEmptyRecord(block, [this](uint32_t a, uint8_t v) { guest_.Write(a, v); });
       doa4::move_guard::Install(block);
+    }
+    {  // Base-kit restoration of Jann Lee's CPU-only taunt (move 0x131) as Taunt 3 on 88 F+P+K / 8a.
+      const uint32_t buf = memory->SystemHeapAlloc(doa4::jannlee_taunt::kGuestBufferSize);
+      if (!buf) {
+        REXLOG_ERROR("[doa4][JANNLEE] SystemHeapAlloc({}) failed; Taunt 3 restoration skipped",
+                     doa4::jannlee_taunt::kGuestBufferSize);
+      } else {
+        const std::string err =
+            doa4::jannlee_taunt::GlobalPatcher().InstallCommandList(guest_, buf, protect_);
+        if (err.empty()) {
+          REXLOG_INFO("[doa4][JANNLEE] Taunt 3 (move 0x131 on 88 F+P+K / 8a) installed at {:#010x}",
+                      buf);
+        } else {
+          REXLOG_ERROR("[doa4][JANNLEE] Taunt 3 command list patch failed: {}", err);
+        }
+      }
     }
     {  // Alpha-152's teleport light block (doa4_teleport_light.h, plan D2 / ruling TC19).
       namespace tl = doa4::teleport_light;

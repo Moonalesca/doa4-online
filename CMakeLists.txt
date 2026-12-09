@@ -86,6 +86,8 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_suits_labels.cpp
     src/doa4_unlocks.cpp
     src/doa4_tweaks.cpp
+    src/doa4_jannlee_taunt.cpp
+    src/doa4_jannlee_taunt_hooks.cpp
     src/doa4_backup.cpp
     src/doa4_extras.cpp
     src/doa4_cvars.cpp
