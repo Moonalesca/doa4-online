@@ -33,6 +33,9 @@ struct Row {
 // The compiled table: the Task 4 measured raises (Task 5), rendered into doa4_doa2u_portrait.cpp by table.py --cpp.
 extern const std::span<const Row> kRows;
 
+// DOA3 select-box portrait raises, separate from DOA2U's `kRows` so DOA3 never collides with DOA2U per-key rows.
+extern const std::span<const Row> kDoa3Rows;
+
 // r for (character, key): a valid key row wins over the character's -1 row; an invalid key row (non-finite, or
 // std::fabs(r) > 0.20f compared in float) falls back to the character's -1 row; an invalid -1 row or no row: 0.0f;
 // character > 24: 0.0f. Several rows with the same (character, key): the first in span order counts.
@@ -64,6 +67,9 @@ int32_t KeyFromNames(std::span<const std::string> names, bool* conflict);
 // DOA3 Task 6 (portrait collision guard): true iff `names` is non-empty and every entry starts with "doa2u/".
 // Non-DOA2U packages (such as "doa3/...") must not inherit DOA2U's hardcoded portrait camera raise rows.
 bool IsDoa2uNames(std::span<const std::string> names);
+
+// True iff `names` is non-empty and every entry starts with "doa3/".
+bool IsDoa3Names(std::span<const std::string> names);
 
 // Task 2: the test build's instrument line. The eye midpoint `mid` (world) through the box camera: clip = (mid, 1) *
 // view_proj (row-vector), ndc_y = clip.y / clip.w, eye_px = box_y + (1 - ndc_y) / 2 * box_h, depth = the view-space z

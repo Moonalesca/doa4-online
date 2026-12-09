@@ -37,6 +37,21 @@ constexpr std::array<Row, 8> kTable{{
 }};
 // END kTable (table.py --cpp)
 
+// DOA3 select-box portrait raises: the 8 neck characters shared with DOA2U carry bit-identical
+// D2NECK1 rows (including Ein = +4.809 cm); Hayate (11) is DOA3-only (+2.410 cm, scaled by the
+// select-pose head-tilt factor from his +2.61 cm neck+eye Y delta).
+constexpr std::array<Row, 9> kDoa3Table{{
+    {0, -1, 0.00741f},   // zac
+    {2, -1, 0.00149f},   // jan
+    {3, -1, 0.04809f},   // ein (kte)
+    {4, -1, 0.00830f},   // ryu
+    {6, -1, 0.03600f},   // gen
+    {8, -1, 0.02272f},   // leo (bay)
+    {9, -1, 0.03711f},   // bas
+    {11, -1, 0.02410f},  // hyt (nin)
+    {24, -1, 0.04276f},  // bay (sam)
+}};
+
 bool ValidRaise(float r) { return std::isfinite(r) && !(std::fabs(r) > kMaxRaise); }
 
 // A non-empty run of decimal digits whose value is <= max; nothing else (no sign, no space).
@@ -74,6 +89,7 @@ std::optional<Row> ParseItem(std::string_view item) {
 }  // namespace
 
 const std::span<const Row> kRows{kTable};
+const std::span<const Row> kDoa3Rows{kDoa3Table};
 
 float RaiseFor(std::span<const Row> rows, uint8_t character, int32_t key) {
   if (character > kMaxCharacter) return 0.0f;
@@ -147,6 +163,14 @@ bool IsDoa2uNames(std::span<const std::string> names) {
   if (names.empty()) return false;
   for (const std::string& name : names) {
     if (!name.starts_with("doa2u/")) return false;
+  }
+  return true;
+}
+
+bool IsDoa3Names(std::span<const std::string> names) {
+  if (names.empty()) return false;
+  for (const std::string& name : names) {
+    if (!name.starts_with("doa3/")) return false;
   }
   return true;
 }

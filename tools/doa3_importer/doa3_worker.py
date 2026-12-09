@@ -530,7 +530,7 @@ def _requests(cat):
 
 
 class _XprAdapter:
-    """Non-mutating wrapper around `Doa3Xpr` adapting DOA3 `[5]`/`0x888` untextured materials."""
+    """Non-mutating wrapper around `Doa3Xpr` adapting DOA3 materials, blend/zwrite flags, and specular power."""
 
     def __init__(self, xpr):
         self._raw = xpr
@@ -551,6 +551,21 @@ class _XprAdapter:
                 elif len(mc.selectors) > 1 and mc.selectors[-1] == 5 and len(mc.textures) >= len(mc.selectors) and mc.textures[-1] == 0x888:
                     # Keep multi-stage `[3, 4, 5]` selector signature expected by `materials.plan`.
                     pass
+                # DOA3 `hide_flag == 1` (`mp+8`) marks alpha-blended transparent passes (e.g. DXT5 hair cards);
+                # translate to DOA2U `route = 1` (`flags & 7 == 1`) so `doa2u_body_writer` enables alpha blending
+                # instead of hard binary alpha-test cutouts.
+                if getattr(mc, "hide_flag", 0) == 1:
+                    mc.flags = (mc.flags & ~7) | 1
+                # DOA3 `cull_flag == 2` (`mp+10`) marks depth-write-disabled outer hair/veil shells
+                # matching DOA2U `state & 8` (`zwrite = 0`).
+                if getattr(mc, "cull_flag", 0) == 2:
+                    mc.state |= 8
+                # Direct3D 8 treats `D3DMATERIAL8.Power == 0.0` as specular disabled, whereas DOA4's
+                # Xbox 360 HLSL evaluates `pow(NdotH, 0.0) == 1.0`, flooding the entire surface with
+                # `specular` RGB. Zero out specular and set a safe exponent for any `power <= 0.0`.
+                cols = getattr(mc, "colors", None)
+                if cols is not None and len(cols) >= 17 and cols[16] <= 0.0:
+                    mc.colors = (*cols[:8], 0.0, 0.0, 0.0, 0.0, *cols[12:16], 1.0)
                 mats.append(mc)
             oc = copy.copy(obj)
             oc.materials = mats
@@ -1728,6 +1743,25 @@ def _rotate_offset_groups(cb, pointer, n_groups, rot, seen_ptrs):
             p += 16
 
 
+def _normalize_eye_specular_power(xb, xpr, cat, default_power=50.0):
+    """Restore cornea specular exponent on DOA3 `op1[2]` eye objects whose `D3DMATERIAL8.Power == 0.0`.
+
+    In DOA3, 11 of 17 characters leave `shader_mode == 4` and `Power == 0.0` on eye meshes while
+    authoring glossy eye specular RGB (`0.6..1.0`); DOA3's `kas00` `op3` override and DOA2U eyes
+    use `Power = 40..60` (sharp cornea catchlight). Setting `50.0` at `mat+0x64` prevents DOA4's
+    `pow(NdotH, 0.0) == 1.0` full-eyeball white glow while keeping natural eye catchlights.
+    """
+    eye_objs = {oi for oi in (cat.op1_buffers.get(2) or ()) if oi >= 0}
+    if not eye_objs:
+        return
+    for obj in xpr.objects:
+        if obj.index not in eye_objs:
+            continue
+        for mat in obj.materials:
+            if len(mat.colors) >= 17 and mat.colors[16] <= 0.0 and any(c > 0.0 for c in mat.colors[8:11]):
+                struct.pack_into("<f", xb, mat.offset + 0x64, float(default_power))
+
+
 def _canonicalize_pair_bytes(xpr_bytes, cat_bytes, pose_mats=None):
     """Return `(xpr_canon_bytes, cat_canon_bytes)` normalized to DOA4 bone axes & record tags."""
     import numpy as np
@@ -1748,6 +1782,7 @@ def _canonicalize_pair_bytes(xpr_bytes, cat_bytes, pose_mats=None):
     ident = np.eye(3, dtype=np.float32)
     xb = bytearray(xpr_bytes)
     cb = bytearray(cat_bytes)
+    _normalize_eye_specular_power(xb, xpr, cat)
 
     obj_bone = {}
     for bank in cat.banks:

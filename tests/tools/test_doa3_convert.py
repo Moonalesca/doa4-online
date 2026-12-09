@@ -1282,6 +1282,98 @@ class Doa3MorphAndApaTests(unittest.TestCase):
         # req 4 (delta 3) must be omitted because ns3 == 2 -> max valid pose is 2
         self.assertEqual(apas[2]["mapping"], [(0, 0), (1, 0), (2, 1)])
 
+    def test_xpr_adapter_hair_blend_zwrite_and_zero_specular_power(self) -> None:
+        doa3_worker = self.doa3_worker
+        mat_hair_inner = SimpleNamespace(
+            selectors=[1],
+            textures=[5],
+            flags=0x80000000,
+            hide_flag=1,
+            cull_flag=0,
+            state=0,
+            shader_mode=0,
+            colors=(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.3, 0.3, 0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 20.0),
+        )
+        mat_hair_outer = SimpleNamespace(
+            selectors=[1],
+            textures=[6],
+            flags=0x80000000,
+            hide_flag=1,
+            cull_flag=2,
+            state=1,
+            shader_mode=0,
+            colors=(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.3, 0.3, 0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 20.0),
+        )
+        mat_zero_pow = SimpleNamespace(
+            selectors=[0],
+            textures=[7],
+            flags=0x80000000,
+            hide_flag=0,
+            cull_flag=0,
+            state=0,
+            shader_mode=4,
+            colors=(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.8, 0.7, 0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        )
+        mat_eye_glossy = SimpleNamespace(
+            selectors=[0],
+            textures=[8],
+            flags=0x80000000,
+            hide_flag=0,
+            cull_flag=0,
+            state=0,
+            shader_mode=0,
+            colors=(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 50.0),
+        )
+        fake_xpr = SimpleNamespace(
+            data=b"",
+            payload=0,
+            header_size=0,
+            vertex_headers=[],
+            texture_headers=[],
+            textures=[],
+            objects=[SimpleNamespace(index=0, materials=[mat_hair_inner, mat_hair_outer, mat_zero_pow, mat_eye_glossy])],
+        )
+        adapted = doa3_worker._XprAdapter(fake_xpr)
+        m0, m1, m2, m3 = adapted.objects[0].materials
+        # hide_flag == 1 -> route 1 (alpha blend ON)
+        self.assertEqual(m0.flags & 7, 1)
+        self.assertEqual(m0.state & 8, 0)
+        # hide_flag == 1 + cull_flag == 2 + state == 1 -> blend ON, zwrite OFF (bit 8), cull bit 1 preserved
+        self.assertEqual(m1.flags & 7, 1)
+        self.assertEqual(m1.state & 8, 8)
+        self.assertEqual(m1.state & 3, 1)
+        # pow == 0.0 on non-eye material -> specular zeroed, pow = 1.0 (no pow(x, 0) == 1 flood)
+        self.assertEqual(m2.colors[8:12], (0.0, 0.0, 0.0, 0.0))
+        self.assertEqual(m2.colors[16], 1.0)
+        # positive pow preserved cleanly
+        self.assertEqual(m3.colors[8:11], (1.0, 1.0, 1.0))
+        self.assertEqual(m3.colors[16], 50.0)
+
+    def test_normalize_eye_specular_power_sets_50_only_on_eye_objects(self) -> None:
+        doa3_worker = self.doa3_worker
+        xb = bytearray(0x100)
+        eye_mat = SimpleNamespace(
+            offset=0x00,
+            colors=(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.9, 0.9, 0.9, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        )
+        body_mat = SimpleNamespace(
+            offset=0x80,
+            colors=(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5, 0.4, 0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        )
+        struct.pack_into("<17f", xb, eye_mat.offset + 0x24, *eye_mat.colors)
+        struct.pack_into("<17f", xb, body_mat.offset + 0x24, *body_mat.colors)
+        fake_xpr = SimpleNamespace(
+            objects=[
+                SimpleNamespace(index=0, materials=[body_mat]),
+                SimpleNamespace(index=6, materials=[eye_mat]),
+            ]
+        )
+        fake_cat = SimpleNamespace(op1_buffers={2: [6]})
+        doa3_worker._normalize_eye_specular_power(xb, fake_xpr, fake_cat)
+        # Eye object gets pow=50.0 at mat+0x64; body object stays 0.0 (zeroed later by _XprAdapter)
+        self.assertAlmostEqual(struct.unpack_from("<f", xb, eye_mat.offset + 0x64)[0], 50.0, places=5)
+        self.assertAlmostEqual(struct.unpack_from("<f", xb, body_mat.offset + 0x64)[0], 0.0, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()
