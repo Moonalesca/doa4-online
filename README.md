@@ -5,633 +5,330 @@
 
 ![Dead or Alive 4 Online title screen running on PC](docs/images/title-screen.jpg)
 
-**Dead or Alive 4 Online** is a native Windows and Linux (x86-64) build of **Dead or Alive 4** (Xbox 360) with **DOA ONLINE**
-public lobbies and leaderboards plus private two-player online matches (including **Windows-Linux cross-play**), statically recompiled with the
-[ReXGlue SDK](https://github.com/rexglue/rexglue-sdk). It also builds **58 swimsuits from Dead or Alive Xtreme 2**
-(DOAX2) and **costumes from Dead or Alive 2 Ultimate** (DOA2U) on your PC from your own discs. This is
-**alpha 0.4.22**: it works and is used, but it is still an alpha, and the [known issues](#known-issues) are listed
-below. **No game data is included.** You need your own copy of the game, and optional costume imports need your own
-DOAX2 / DOA2U discs.
+**Dead or Alive 4 Online** is a native Windows and Linux (x86-64) PC port of **Dead or Alive 4** (Xbox 360), statically recompiled with the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk). It brings back **DOA ONLINE** public lobbies, leaderboards, and Zack's Shop with **Windows–Linux cross-play**, alongside optional **DOAX2 swimsuits**, **DOA2U costumes**, **120/240 FPS** support, **Free Camera**, **live hitboxes**, and more.
 
-It is a fork of [parkerallan/doa4-recomp](https://github.com/parkerallan/doa4-recomp), published at
-[Dwreckgg/doa4-online](https://github.com/Dwreckgg/doa4-online). On top of it: **DOA ONLINE** public rooms and
-leaderboards, private lobby-code **online play** (down to 1-frame input delay), DOAX2 swimsuits, DOA2U costumes,
-colour costumes for Alpha-152 and Spartan-458, a first-run setup that finds or extracts the game files, an Esc menu
-(with full controller navigation, rebindable hotkeys, graphics and display options), an option to skip the boot intro,
-full-quality photos, a toggle to unlock all in-game content, and more.
-Building it yourself is for contributors: see [docs/BUILDING.md](docs/BUILDING.md).
+> **No game data is included.** You need your own copy of *Dead or Alive 4* (USA/Europe Rev 1), and optional costume imports require your own *DOAX2* (USA) or *DOA2U* (NTSC) discs. This project is currently in **alpha (`0.4.25`)** — see [Known issues](#known-issues).
 
-## Easy setup and how to play online with a friend
+Forked from [parkerallan/doa4-recomp](https://github.com/parkerallan/doa4-recomp) and published at [Dwreckgg/doa4-online](https://github.com/Dwreckgg/doa4-online). Contributors looking to build from source should see [docs/BUILDING.md](docs/BUILDING.md).
 
-You do not need to build anything. Each player does steps 1-3 once.
+---
 
-**What you need:**
-- **Windows:** Windows 10 or 11, 64-bit; the Microsoft Visual C++ 2015-2022 x64 runtime (if it is missing, the game stops with a "VCRUNTIME140.dll was not found" style error: install it from [Microsoft's download page](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)).
+## Table of Contents
+
+- [Easy setup](#easy-setup)
+- [DOA ONLINE](#doa-online)
+  - [Private 2-player matches (Lobby Code)](#private-2-player-matches-lobby-code)
+- [PC features & enhancements](#pc-features--enhancements)
+- [Custom costumes](#custom-costumes)
+  - [DOAX2 swimsuits](#doax2-swimsuits)
+  - [DOA2U costumes](#doa2u-costumes)
+  - [Colour costumes](#colour-costumes)
+- [The Esc menu and hotkeys](#the-esc-menu-and-hotkeys)
+  - [Controller navigation](#controller-navigation)
+  - [Hotkeys](#hotkeys)
+- [Updating](#updating)
+- [Saves, settings, photos and logs](#saves-settings-photos-and-logs)
+- [Linux](#linux)
+- [Troubleshooting](#troubleshooting)
+- [Known issues](#known-issues)
+- [Roadmap](#roadmap)
+- [Community & reporting bugs](#community--reporting-bugs)
+- [Credits](#credits)
+- [Contributing, license & AI disclosure](#contributing-license--ai-disclosure)
+
+---
+
+## Easy setup
+
+No building required — just download, extract, and point the game at your disc image or folder.
+
+### Requirements
+
+- **Windows:** Windows 10/11 (64-bit) and the [Visual C++ 2015–2022 x64 runtime](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) (required if you see a `VCRUNTIME140.dll` error).
 - **Linux:** 64-bit Linux x86-64 (Ubuntu 22.04+, Debian 12+, SteamOS / Steam Deck, Fedora, or Arch; glibc 2.35+) with a Vulkan-capable GPU driver.
-- **Both:** a CPU with SSE4.2 (Intel Core from 2008 (Nehalem) / AMD FX from 2011 (Bulldozer) or newer) and at least two cores; your own copy of *Dead or Alive 4 (USA, Europe) (Rev 1)* as a disc image (`.iso`) or an extracted folder; and, only for the swimsuits, your own **USA** copy of *Dead or Alive Xtreme 2*.
+- **Hardware & game files:** A 2+ core CPU with SSE4.2 (Intel Nehalem 2008 / AMD Bulldozer 2011 or newer) and your own copy of *Dead or Alive 4 (USA, Europe) (Rev 1)* as an `.iso` or extracted folder.
 
-1. **Download the game program.** Open the
-   [Releases page](https://github.com/Dwreckgg/doa4-online/releases), pick the newest `alpha-v...`
-   release and download `DOA4-alpha-v...-Windows-x64.zip` (Windows) or `DOA4-alpha-v...-Linux-x64.tar.gz` (Linux).
-   Both players must use the **same** release (Windows and Linux players on the same official release can cross-play in both DOA ONLINE and Direct Netplay). If you already have an older copy, update it in the game instead: see [Updating](#updating).
-2. **Extract it** into a folder of its own — for example `C:\Games\Dead or Alive 4 Online` on Windows (any
-   characters work in the path, Japanese folder names included) or `tar -xzf DOA4-alpha-v...-Linux-x64.tar.gz` on Linux (keep all bundled `.so` files beside `dead_or_alive_4`).
-3. **Start `dead_or_alive_4.exe` (Windows) or `./dead_or_alive_4` (Linux).** The first time, the game shows its setup screen:
+### Steps
+
+1. **Download the latest release.** Go to the [Releases page](https://github.com/Dwreckgg/doa4-online/releases) and grab `DOA4-alpha-v...-Windows-x64.zip` (Windows) or `DOA4-alpha-v...-Linux-x64.tar.gz` (Linux). If you already have an older version, use **Check for Updates** in the Esc menu's **Online** tab instead ([Updating](#updating)).
+2. **Extract to its own folder** — e.g. `C:\Games\Dead or Alive 4 Online` on Windows (outside OneDrive; any Unicode characters work in the path) or `tar -xzf DOA4-alpha-v...-Linux-x64.tar.gz` on Linux (keep all bundled `.so` files beside `dead_or_alive_4`).
+3. **Run `dead_or_alive_4.exe` (Windows) or `./dead_or_alive_4` (Linux).** On first launch, the setup screen walks you through everything:
 
    ![The setup screen: choose the disc image or the extracted folder](docs/images/setup-screen.png)
 
-   - Pick your *Dead or Alive 4* disc image or an already extracted game folder, and it sets itself up
-     (a disc image is extracted into `game/` beside the executable by default; it shows the space needed
-     and free, and a progress bar). No game data comes with the download.
-   - **Optional: the DOAX2 swimsuits.** The setup then offers the swimsuits: pick your **USA** DOAX2 disc
-     image (`.iso`) or its extracted folder. Nothing from DOAX2 is installed or downloaded: the game
-     builds the swimsuits on your PC, which takes a few seconds on a recent PC, and writes about 535 MB
-     into your saves folder (it needs about 600 MB free there). Press **Start without swimsuits** to
-     skip it; you can import later from the Esc menu ([DOAX2 swimsuits](#doax2-swimsuits-and-doa2u-costumes)).
-   - **Optional: the DOA2U costumes.** Below the swimsuits, pick your *Dead or Alive 2 Ultimate* (NTSC) disc image
-     or folder. The import runs while you play and takes about 10 minutes on a fast PC (longer on a slower one);
-     restart the game when it is done. See [DOAX2 swimsuits and DOA2U costumes](#doax2-swimsuits-and-doa2u-costumes).
-4. **Connect.** In the game press **Esc** and open the **Online** tab.
-   - The **host** presses **Host**, then **Copy** to copy the code, and sends it to the friend.
-   - The **friend** pastes the code and presses **Join**.
-   - **Windows Firewall:** when Windows asks, tick **both Private and Public** and allow the game
-     (both players). If the prompt is hidden behind the game, press **Alt+Tab**.
-5. **Play.** When both show *Connected*, the host presses **Start online session**. Both games
-   restart into the session (host = player 1). Pick **Versus**, your characters and a stage, and
-   fight. Everything is unlocked in a session and your own save is never changed.
-6. **Finish.** **Leave online session** in the Online tab; both games restart offline.
+   - **DOA4 files:** Pick your *Dead or Alive 4* `.iso` (extracted to `game/` beside the executable by default) or an already extracted folder.
+   - **Optional — DOAX2 swimsuits:** Pick your **USA** *DOAX2* `.iso` or folder to build all 58 swimsuits locally in a few seconds (~535 MB in `user/doax2_suits`), or skip and import later from **Esc -> Extras**.
+   - **Optional — DOA2U costumes (Windows):** Pick your **NTSC** *DOA2U* `.iso` or folder to import in the background (~1–2 minutes on a fast PC), or skip and import later from **Esc -> Extras**.
+4. **Play online.** Select **DOA ONLINE** from the in-game **MODE SELECT** menu to join or create a public lobby — no Xbox account or port forwarding needed. Set your gamertag anytime in **Esc -> Online**.
 
-**Can't connect?** On the host's router, turn on UPnP or NAT-PMP, or forward **UDP port 7200** to the host's PC.
-If the friend's game shows its own code while connecting, the host can type it under
-**Strict router?** and press **Reach out**. More detail, and what each message means:
-[Online play](#online-play-in-more-detail).
+---
 
-## Online play in more detail
+## DOA ONLINE
 
-**How it works:** online play links the two games so they play as if both players sat at one console. The host is player 1 and the friend is player 2 of an ordinary offline game (pick **Versus**, characters and a stage as you would at home), and each player's controller input is sent to the other PC. This is the private mode with a lobby code, in the Esc menu's **Online** tab. The game's own online mode, with public lobbies, rooms and ranking boards, is [DOA ONLINE](#doa-online-the-games-own-online-mode).
+**DOA ONLINE** restores Dead or Alive 4's retail Xbox Live lobby system using a built-in replacement server. Pick **DOA ONLINE** from **MODE SELECT** to jump right in — no account signup or extra setup is needed.
 
-**Language in a session:** both games use the host's text language and subtitles. Your own choice is not
-changed, and it is back when the session ends.
+### How lobbies work
 
-**Slower PCs:** both games run at the speed of the slower PC. On a CPU with fewer cores (for example 4
-cores) the game can slow down a lot when playing online. Online, avoid the CPU-heavy stages, such as
-Savannah Safari and Experimental Playground, and avoid the DOAX2 swimsuits: they take more CPU than the
-original DOA4 costumes.
+- **Public rooms (up to 6 players):** Create or browse live lobbies with real-time player counts. Official Windows and Linux builds on the same release can **cross-play** seamlessly (every player must be on the same release version).
+- **Automatic connection & relay:** The game attempts a direct peer-to-peer connection first and automatically falls back to the server relay when a direct path isn't possible.
+- **Default room rules:** New rooms (and pressing **Default** on Create Match) default to **Single Match**, **60 seconds**, **Largest** health bar, and **Best of 5 (first to 3)**.
+- **Post-match ready-up:** Between matches, both fighters confirm ready-up (or back out) on a 15-second timer so AFK players never stall a room.
+- **Spectating:** Watch live matches from the lobby queue with improved packet-loss recovery and press **Back** to toggle the spectator camera icon.
+- **Lobby chat:** Press **X (Hold)** in the avatar lobby (outside the match queue) to open the text chat prompt. Voice chat is not supported.
 
-**Slow graphics card:** if your graphics card is the slow part (a built-in or older card), try the Esc menu,
-**Game** tab, **Performance**, **Batch GPU uploads (for slower graphics cards)**. It can raise the frame rate; as a
-side effect, hair and other moving parts can be drawn one frame late now and then. It does not help a slow CPU,
-which is what slows online play down above. Online, the host's choice is used for both players, so the host ticks
-it. If the game ran slowly for you before 0.3.6 because of the graphics card, please try it and tell us how it goes
-in [issue #20](https://github.com/dwreckgg/doa4-online/issues/20): your graphics card, the frame rate with it off
-and on, and anything that looks wrong.
+### Supported modes
 
-**Worker order (host only):** since 0.3.6 an online session runs the game's job workers side by side, in one fixed
-order that both PCs follow (`netplay_worker_order = "lanes"` in `dead_or_alive_4.toml`, the default). The host can
-set it to `"serial"` to run them one at a time as 0.3.5 did; the host's choice is used for both players. Try it only
-if sessions end with "could not keep the session's timing" or go out of sync where 0.3.5 did not, and say so in an
-issue.
+All retail DOA ONLINE room modes are playable:
+- **Single Match** & **Winner Stays**
+- **Tag Battle** (including 3–4 player Tag)
+- **Survival**, **Team Battle**, and **Tournament**
 
-Both players need the **same** release: the online handshake compares the compiled code, so two
-different builds refuse each other. The releases are built by GitHub Actions and published as
-pre-releases named `alpha-v<x.y.z>` on
-[the Releases page](https://github.com/Dwreckgg/doa4-online/releases). A release holds the game's exe
-and its two DLLs (the zip also holds RecompLauncher's `recomplauncher.json`), never game data. `SHA256SUMS.txt` (in the zip and on the page) holds the SHA-256 of
-the three files.
+### Costumes & stages online
 
-**Firewall (both players):** the first time you **Host or Join**, Windows asks whether to allow the game
-through the firewall. Tick **both Private and Public networks**: Public is unticked by default, and a
-Public network then blocks the connection. The prompt can hide behind the fullscreen game: press
-**Alt+Tab**. If the other player still cannot connect, turn on UPnP or NAT-PMP in the host's router, or forward
-UDP 7200 to the host PC.
+- **Full retail unlocks in rooms:** Every retail fighter (except Alpha-152, who stays offline/private-only), retail costume, and retail stage is automatically unlocked inside DOA ONLINE rooms without modifying your local save.
+- **Custom costumes work online:** Across every room mode and for spectators, you can wear:
+  - **DOAX2 swimsuits** (all 58 suits)
+  - **DOA2U costumes** (including hairstyles, underwear variants, and accessories)
+  - **Spartan-458 colour costumes** (COS. 8–11)
+  - **Extras costumes** (Helena's opera dress, Kokoro's kimonos, Christie's cutscene costume)
+  - The **`RANDOM` costume slot** at the end of each character's list
+- **Automatic catalog sync:** Players exchange compact costume catalogs when joining a room. Anyone who owns the same custom costume sees it regardless of install order; players without it seamlessly see **COS. 1** with no desyncs.
+- **Alternate stage tiers:** Lower-tier starting points (*Seaside Market – Beach*, *Ninja Hideout – Cavern*, *Temple – Basement*) can be selected with **Up/Down** on Stage Select in online rooms too.
 
-**When the code does not connect:** the host's game asks the router to open its port (UPnP or NAT-PMP). If the
-router does not, the host's tab offers **Strict router?** ("If the other player cannot connect, type
-the code they show and press Reach out."); failing that, forward UDP port 7200 (DOA4 uses 7200-7215:
-7200 unless another program holds it) on the host's router to the host PC. Some routers refuse a
-mapping that expires after an hour; the game then asks for a permanent one. A permanent mapping stays
-until the router restarts or you remove it in the router's own settings. While hosting, the host's tab
-shows a **Router:** line: whether the router opened the port, whether it sits behind another router or
-the internet provider's equipment, or whether the game's traffic may leave through another address (a
-VPN, or a second internet connection). When it says so, the other player hosts instead, or the host
-uses **Reach out** with the joiner's code; for a VPN, the host can also turn the VPN off for the game.
+### Avatars, accessories, lobbies & Zack's Shop
 
-**What the messages mean:**
+- **Full avatar & lobby customization:** Buy and equip avatars, accessories, lobby themes, and BGM at **Zack's Shop**, and earn **Zack Cash** and playtime milestone gifts by playing online.
+- **Server-synced progression:** Your Zack Cash, owned items, equipped avatar/accessories/lobby, and GP grades are stored server-side and tied to your identity key (`user/online/identity`). Even if competitive ranks are ever reset (e.g., when rollback netcode arrives), your avatars, lobbies, accessories, cosmetics, and Zack Cash are **never reset**.
 
-| Message | Meaning |
-|---|---|
-| "You have an older release (...): press Check for Updates, then restart the game." / "The other player has an older release (...): they need to press Check for Updates." | Two different releases: refused at the handshake. The older side updates. |
-| "You run a self-built exe ..." / "The other player runs a self-built exe ..." | One game was built from source: both players should use the latest release. |
-| "The game files differ (...): both players need the same game files." | The named file groups of the two games' data differ. |
-| "A direct connection is not possible between your networks; relay arrives with lobbies." | Direct connections failed in a private lobby-code match (for example symmetric NAT). Try swapping who hosts, or play in a **DOA ONLINE** room (which falls back to the server relay automatically). |
-| "Waiting for the other player..." | The other player's input is late and the game holds. After 10 s: "The other player stopped responding. The session ended; both games restart." |
-| "The games went out of sync. The session ended; both games restart." | A desync. Both games wrote diagnostics: send the session logs (below). |
-| "This PC could not keep the session's timing. The session ended; both games restart." / "The other player's PC could not keep the session's timing. ..." | One PC fell more than 8 seconds behind in a frame (a long hitch: a virus scan, another heavy program) and ended the session cleanly before the games could go out of sync. Close other heavy programs and start a new session. If it happens again, send the session logs (below) of the PC that shows "This PC". A hitch longer than 10 s can show "The other player stopped responding" on the other PC instead. |
+### Ranks & leaderboards
 
-**Session logs:** **Open session logs** in the Online tab opens `<saves folder>\netplay\sessions`
-(the saves folder is the one the Game tab shows, [Saves, settings, photos and logs](#saves-settings-photos-and-logs)). After a
-desync, send the newest session's folder. If you pressed F8 during the session, send that session's folder too: it
-holds the trace files.
+- Every match in a public DOA ONLINE lobby is **ranked** (separate Single and Tag GP tracks).
+- **World Ranking** boards sync automatically (including **Time Attack**, **Survival**, and **Time Attack Tag — All Stages**). *World Popularity* and *Strength* boards are not yet available.
 
-## DOA ONLINE (the game's own online mode)
+### Input delay & ping
 
-**What it is.** DOA4's own online mode, the one the Xbox 360 game ran through Xbox Live, with its lobbies, rooms and
-ranking boards. This build runs it through a server that stands in for Xbox Live. You do not need an Xbox account.
+- **Input delay (Esc -> Online):** Choose **Auto** (recommended) or **Manual** (**1–8 frames**). In DOA ONLINE rooms, **Auto** uses jitter-aware p90 RTT tracking (**1–10 frames**, down to **1 frame** on low-ping `<= 25 ms` links).
+  - When the room host fights on Manual, their delay is used; when the host spectates, Auto is used unless all active fighters set a lower Manual delay.
+- **Live ping readout:** **Esc -> Online -> Current Connections** lists each room member's live ping and Auto delay. Toggle the compact in-match Ping & Delay HUD with **F9**.
 
-**How to get in.** Start the game and pick **DOA ONLINE** on MODE SELECT. It is on for everyone; there is no switch to
-turn it on. Your gamertag and the sign-in line are in the Esc menu's **Online** tab (**Gamertag**; "DOA ONLINE: signed in
-as <name>").
+### Gamertag & server privacy
 
-**Ranks.** Every match played through a public lobby is ranked. Private matches through a lobby code don't affect your
-rank. The project owner may reset all ranks in the future, for example when rollback netcode is released. Avatars,
-lobbies, cosmetics and Zack cash are never reset.
+- **Gamertag rules:** 1–15 characters (letters in any case, numbers, and single spaces; must start with a letter; no leading/trailing/double spaces). Changed in **Esc -> Online** and applied on next start. Duplicate gamertags are allowed.
+- **What the server stores:** Only your generated sign-in key, gamertag, player number, ranking results, and online economy/cosmetic profile. Back up `user/online/identity` to keep your identity and cosmetics on a new PC. Server logs record aggregate counts and errors only — never IPs beside names or match histories, and never your local save files.
+- **Server limits:** If the server is full or a limit is hit, the Online tab explains why and offers **Restart now** once a slot opens.
 
-**Chat.** There is no voice chat. You can type messages to other players only in the avatar lobby, after you leave the
-match queue.
+### Private 2-player matches (Lobby Code)
 
-**What you need.**
-- The same release as the other players: the server and the game compare the build, and rooms made by other builds are
-  not listed.
-- A connection that can reach the server. The game tries a direct link to the other player first and uses the server as
-  a relay when it cannot.
-- The costumes in a DOA ONLINE room are DOA4's own: DOA2U costumes, DOAX2 swimsuits and the colour costumes are not
-  offered for now. Extra costumes are planned for DOA ONLINE later, once the public lobbies are more polished.
+For unranked 2-player direct matches outside the public server (where **Alpha-152** and all offline tweaks also work), open **Esc -> Online** (available whenever you aren't inside a DOA ONLINE room):
 
-**Players and ping.** In the Esc overlay menu's **Online** tab, under **Current Connections**, each other player in your
-room shows as "NAME: ping N ms, auto input delay = N frames", or "NAME: measuring" until the game has a ping for them.
+1. The **host** clicks **Host**, copies the join code, and sends it to a friend; the **friend** pastes it and clicks **Join**.
+2. Allow the game through **Windows Firewall** on **both Private and Public** networks (Alt+Tab if the prompt is hidden).
+3. Once connected, the host clicks **Start online session** (both games restart with everything unlocked; local saves stay untouched). Click **Leave online session** to return offline.
 
-**Gamertag rules.** 1 to 15 characters. Letters in either case (kept as you type them), digits and single spaces. The
-first character must be a letter. No space at the start or the end, no two spaces in a row. A new gamertag is used from
-the next start. Two players can have the same gamertag. If a name does not fit, the tab says: "Use 1 to 15 letters,
-numbers and single spaces, starting with a letter." The hint under the field says: "1-15 letters, numbers and spaces,
-starting with a letter."
+**Connection tips & troubleshooting:**
+- **Can't connect?** Enable UPnP / NAT-PMP on the host's router, forward **UDP port 7200** (range `7200–7215`), swap who hosts, or paste the joiner's code into **Strict router? -> Reach out**. If a direct connection still fails (e.g., symmetric NAT), use a **DOA ONLINE** room instead for automatic server relay.
+- **Host settings:** In private sessions, both PCs run at the speed of the slower PC and inherit the host's language, **Batch GPU uploads**, **Age** physics, and `netplay_worker_order` (`"lanes"` default, or `"serial"` fallback in `dead_or_alive_4.toml`).
+- **Session logs:** Click **Open session logs** in the Online tab (`user/netplay/sessions`) to grab logs after a desync or an **F8** glitch mark.
 
-**What the server keeps.**
-- Your sign-in key (made by your game) and the gamertag with it, a player number, and your ranking-board results. A
-  gamertag and number are tied to the key, so your saved identity stays yours. Keep the file `online\identity` in your
-  saves folder if you want the same gamertag on a new PC.
-- The server's log holds counts and errors only: no names beside addresses, no history of who played whom.
-- Rooms last while a host keeps one open (a room with no heartbeat for 15 s is removed).
-- It does not keep your saves or game files.
+---
 
-**Server limits.** If a server limit stops you, the Online tab says which, and a new player who was refused is offered
-**Restart now** when there is room.
+## PC features & enhancements
 
-**Ranking boards.** Boards download when you sign in and again when you open one that is not fresh. World Popularity
-and Strength are not available yet.
+- **Unlocked frame rate (120 / 240 / Unlocked FPS — experimental):** Select under **Esc -> Game -> Frame rate** (requires VSync off and a restart). Uses predicted presentation during live fights at 1x–3x render scale, automatically adapting to GPU headroom and stepping down cleanly to 60 FPS in menus, intros/outros, KO slow-motion, Free Camera, 4x scale, or DOA ONLINE rooms.
+- **Free Camera (`F1` or `L3 + R3`, offline only):** Full 3D noclip fly camera through walls, floors, and stage tiers with pause (`Start` / `P`), +1 frame step (`Y` / `.`), `0.25x`–`2x` speed tiers (`D-Pad Left/Right` or `-`/`=`), `4x` boost (`A` / `Shift`), full-quality photo capture (`X` / `F12`), 2D HUD toggle (`L3` / `U`), controls HUD toggle (`B` / `H`), look sensitivity slider, and remappable bindings under **Esc -> Controls -> Free Camera**.
+- **Live hitbox & hurtbox overlay (`F10`):** Toggleable local-only 3D overlay (red = active hitbox, yellow = hurtbox) that hides automatically on menus and pause screens and is never visible to other players online.
+- **Alternate stage tier starting points:** Press **Up/Down** on Stage Select to start directly on lower tiers: *Seaside Market – Beach*, *Ninja Hideout – Cavern*, and *Temple – Basement* (works offline and online, with dedicated lower-tier camera previews and Sparring reset support).
+- **Time Attack (Tag) — All Stages:** Choose between retail stages or all 16 stages when entering Tag Time Attack, complete with separate offline personal-best records and dedicated online World Ranking boards (toggle with **Y**).
+- **`RANDOM` costume slot:** Added to the end of every character's costume list (main select and in-room quick picker), rolling from all unlocked/installed costumes (including hairstyles/accessories) and automatically re-rolling on offline Versus rematches.
 
-**DOA ONLINE and private matches.** DOA ONLINE has public lobbies and rooms (up to 6 players, supporting 1v1 and 3-4
-player Tag). Private matches through a lobby code (Host / Join in the Esc menu's **Online** tab) are a separate mode
-for the two of you only, with no server lobbies, and they don't affect your rank. While you are in a DOA ONLINE room,
-**Host** and **Join** are greyed and the tab says: "Please exit the Online Lobby match if you'd like to Host or Join a
-Private match via Lobby Code". The input delay is set in the same place for both (**Input delay**, **Auto** or **Manual**
-1 to 8 frames, down to 1 frame on low-ping connections <= 25 ms).
+---
 
-**Known issues.** A DOA ONLINE room match can, rarely, go out of sync. The server can be busy or full in release week.
-
-## DOAX2 swimsuits and DOA2U costumes
+## Custom costumes
 
 ### DOAX2 swimsuits
 
-The game can build 58 swimsuits from *Dead or Alive Xtreme 2* as extra costumes for the girls. They
-come after each character's own and extra costumes on the costume select screen, and you can pick them
-straight away on any save.
+Build **58 swimsuits** from *Dead or Alive Xtreme 2* locally from your own disc. They appear after each character's regular and extra costumes and work both **offline** and in **DOA ONLINE** rooms.
 
-![Ayane and Tina in two of the DOAX2 swimsuits, in Training mode](docs/images/doax2-swimsuits.jpg)
+![Ayane and Kasumi in two DOAX2 swimsuits on Seaside Market](docs/images/doax2-swimsuits.jpg)
 
-- **You need your own USA copy of DOAX2**, as a disc image (`.iso`) or an extracted folder. Other
-  pressings do not match and are refused as a wrong disc. Your *Dead or Alive 4* files must be the Rev 1
-  files the game is set up with.
-- **Where:** on the first start (the setup screen's optional step), or any time in the Esc menu: **Extras**
-  tab, **Import DOAX2 swimsuits...** (it reads **Import again...** once you have them). It shows its
-  progress and has **Cancel**.
-- **How long, how much:** under a minute on a recent PC (all 58 suits took about 6 seconds on the test PC
-  with its default threads, about 17 seconds on one thread). It writes about 535 MB into a
-  `doax2_suits` folder in your saves folder and needs about 600 MB free there while it works. Nothing
-  else is written, and DOAX2 itself is only read.
-- **Restart to use them.** When an import changes the suits, the result screen offers **Restart now**.
-  Host and Join stay off until you restart.
-- **Costumes:** importing also unlocks all the DOA4 costumes for the nine girls who have them. Your save
-  isn't changed.
-
-**Online with swimsuits:**
-
-- A player with the suits keeps them in a session. If the other player does not have them, that player
-  sees **COS. 1** for those costumes.
-- A session where only one player has the suits has weaker protection against the two games drifting
-  apart (a desync). The Online tab says who has them (*Swimsuits: both*, *only you*, *only the other
-  player*, or *neither player*).
-- Two players without the swimsuits play exactly as before.
-- Two imports made by different versions of the importer count as different imports.
+- **Required disc:** Your own **USA** copy of *DOAX2* (`.iso` or extracted folder), paired with *DOA4* Rev 1 files.
+- **How to import:** Offered during first-run setup, or anytime via **Esc -> Extras -> Import DOAX2 swimsuits...** (**Import again...** to refresh).
+- **Time & space:** ~6 seconds on a modern multi-core PC (~17s single-threaded); writes ~535 MB to `user/doax2_suits` (needs ~600 MB free). Restart when prompted (**Restart now**).
+- **Bonus:** Importing unlocks all retail DOA4 costumes for the nine girls who receive swimsuits without altering your save.
+- **Online:** Works in both **DOA ONLINE** (automatic per-player catalog sync; players without a suit see **COS. 1**) and private lobby-code sessions (best when both players use the same importer version).
 
 ### DOA2U costumes
 
-The game can also build the costumes of *Dead or Alive 2 Ultimate* as extra costumes. They come after each
-character's other costumes on the costume select screen.
+Build the costumes of *Dead or Alive 2 Ultimate* (including hairstyles, underwear variants, and accessories) locally from your own disc. They work both **offline** and in **DOA ONLINE** rooms.
 
-- **You need your own copy of the NTSC version of DOA2U** (the European PAL version does not work), as a disc image
-  (`.iso`) or its folder. A copy the costumes cannot be built from is refused, and nothing is changed. The folder's
-  name must use English letters for now. Windows only for now.
-- **Where:** on the first start, the setup screen has a DOA2U step under the swimsuits: pick the disc image or the
-  folder, and the import starts by itself once the game is set up (the game does not wait for it). Or any time in the
-  Esc menu: **Extras** tab, **Import DOA2U costumes...**. It shows its progress ("Converting: N of 256 jobs done",
-  then an estimate of the time left) and has **Cancel**.
-- **The importer is downloaded once.** The game's zip does not carry the DOA2U importer. The first import downloads
-  it from the release page on GitHub (`DOA2U-importer-<id>.zip`, about 171 MB) and unpacks it into the `doa2u`
-  folder beside `dead_or_alive_4.exe` (about 412 MB). The import shows "Downloading the DOA2U importer: N of 171 MB",
-  then "Unpacking the DOA2U importer: N of 790 files". The file is checked against the checksum built into the game
-  before it is used. Later imports, and game updates whose importer did not change, download nothing.
-- **No connection, or the download fails?** The import says why and keeps the importer you already had, if any. Press
-  **Import** again later, or do it by hand: download `DOA2U-importer-<id>.zip` from the same release's page, delete
-  the old `doa2u` folder beside `dead_or_alive_4.exe` if there is one, and unzip the file so that the `doa2u` folder
-  sits beside `dead_or_alive_4.exe`.
-- **How long, how much:** the first import took 9 to 11 minutes on the developer's PC (AMD Ryzen 7 9800X3D, 32 GB
-  DDR5-5600, Samsung 990 PRO NVMe SSD), not counting the importer download; it can take longer on a slower PC.
-  Importing again later reuses what was already built, so it is much quicker (about 20 seconds when nothing changed).
-  It needs about 3 GB free in your saves folder while it works, and about 4.2 GB more from a disc image, plus about
-  412 MB for the importer in the game folder. The costumes go in `costumes\doa2u` in your saves
-  folder; DOA2U itself is only read.
-- **Restart to use them.** When the import is done, **Restart now** puts them in place. If the game closes while an
-  import is running, the next start offers **Import the DOA2U costumes again** or **Start without DOA2U costumes**.
-- **Offline only for now.** Online sessions use DOA4's own costumes, whether or not the players have DOA2U costumes.
-  The DOA2U costumes will be made available online in a future update.
-- **Thanks to cambion0685** (Discord), whose DOA2U model editor and import tool this is built on (see
-  [Credits](#credits)).
+- **Required disc & platform:** Your own **NTSC** *DOA2U* `.iso` or extracted folder (PAL is not supported; folder path must use ASCII letters). **Windows only** for now.
+- **How to import:** Offered during first-run setup or anytime via **Esc -> Extras -> Import DOA2U costumes...**. Runs in the background while you play; click **Restart now** when finished.
+- **One-time importer download:** The first import automatically downloads and SHA-256-verifies `DOA2U-importer-<id>.zip` (~171 MB download, ~412 MB unpacked into `doa2u/` beside the exe) from GitHub Releases. If the download fails, you can retry or manually extract `doa2u/` from the release page beside `dead_or_alive_4.exe`.
+- **Time & space:** Cold import takes **~1 min 40 sec** on a fast PC (longer on slower CPUs); warm re-imports take **~6 seconds**. Needs ~3 GB free in `user/` while working (+~4.2 GB temporarily if extracting from an `.iso`). Output goes to `user/costumes/doa2u`.
+- **Thanks to cambion0685 (Discord)**, whose DOA2U model editor and conversion engine powers this feature (see [Credits](#credits)).
 
-## Colour costumes
+### Colour costumes
 
-Since 0.3.8 Alpha-152 and Spartan-458 have new colour costumes
-([issue #13](https://github.com/dwreckgg/doa4-online/issues/13)):
+Alpha-152 and Spartan-458 include extra colour variants built locally on first launch (~1 second, ~86 MB in `user/colour_costumes`):
+- **Alpha-152** *(requires **Alpha-152 playable** in Extras; offline & private matches only)*: COS. 2 red, COS. 3 blue, COS. 4 lilac (with matching teleport glow).
+- **Spartan-458** *(works offline, in DOA ONLINE, and in private matches)*: COS. 8 Halo 3 pink, COS. 9 Halo 3 orchid, COS. 10 Halo 2 orange, COS. 11 Halo 2 cyan.
 
-- **Alpha-152:** COS. 2 red, COS. 3 blue and COS. 4 lilac. COS. 1 is unchanged; COS. 2 used to be a copy of
-  it. She needs **Alpha-152 playable** (Esc menu, **Extras** tab).
-- **Spartan-458:** COS. 8 Halo 3 pink, COS. 9 Halo 3 orchid, COS. 10 Halo 2 orange and COS. 11 Halo 2 cyan,
-  after her seven own costumes, which are unchanged.
-- **Made on your PC.** No game data comes with the download: at the first start the game makes the seven
-  costumes from your own *Dead or Alive 4* files and checks each one. It takes about a second; meanwhile the
-  window title says "Preparing colour costumes". They go into a `colour_costumes`
-  folder in your saves folder (about 86 MB), and later starts use them as they are.
-- **If one cannot be made** (for example the drive is full), that costume shows a stand-in on your PC, and
-  the game tries again at the next start. The log's `[doa4][COLOURS]` lines say why.
-- **Online:** in private lobby-code sessions, both players have the seven colour costumes whether or not they
-  have the swimsuits (in **DOA ONLINE** public rooms, extra and colour costumes are not offered yet). A PC that
-  shows a stand-in plays the same match; only the look differs on that PC.
-- **Vanilla DoA4 content only** (Esc menu, **Extras** tab) leaves them out of offline play
-  ([the Esc menu](#the-esc-menu-and-hotkeys)).
+Turn off all non-retail custom costumes offline with **Esc -> Extras -> Vanilla DoA4 content only**.
 
-## Updating
-
-When a new release is out, press **Check for Updates** in the Online tab of the Esc menu: it shows the
-newest release, downloads and verifies the release files against its SHA-256 checksums, swaps them in, and
-asks you to restart. Press it again if it says to. It is off while you are online. Both players need the
-same release. You can also download the new `.zip` (Windows) or `.tar.gz` (Linux) and extract it over the old folder.
-
-When a newer release is out, the title screen also says so ("Update available:" with its version number)
-until you press Start. It only tells you and downloads nothing; turn it off in the Online tab with **Tell me
-about new versions at start-up**.
-
-- **Upgrading from older `netplay-v1.0.x` releases or the retired launcher:** start `dead_or_alive_4.exe` directly
-  and press **Check for Updates** (the old DOA4 launcher is no longer shipped and its Update button should not be used).
-
-### RecompLauncher
-
-You can also install and update the game with [RecompLauncher](https://github.com/elripalda/RecompLauncher). It sets
-the game up from your own copy (disc image or extracted folder) and backs up the saves the game keeps in
-`Documents\dead_or_alive_4` (not a moved `doa4_user_data` folder). While the releases are pre-releases, the launcher
-only shows them with its beta button. Online, both players still need the same release.
+---
 
 ## The Esc menu and hotkeys
 
-Press **Esc** at any time in the game to open the menu, and **Esc** again (or **Close (Esc)** at the
-bottom) to close it. You can also open and close it with the Xbox / PS button of a controller (see
-**The menu from a controller** below). **Esc** is the menu's key until you change it
-under **Controls > Hotkeys**; the other keys named below are the defaults. Your choices are saved to `dead_or_alive_4.toml` next to the exe and come back on
-the next start. The menu has five tabs: **Game**, **Controls**, **Photo**, **Extras** and **Online**.
-The red **Quit Game** button at the top right asks first ("Quit the game? Any unsaved progress will be lost."):
-**Quit** closes the game, and **Cancel** (highlighted first) goes back to the menu. While a DOA2U or DOAX2
-costume import is running, the window also says that the import will stop and is offered again at the next start.
-
-**Game**, from the top:
-- **Display mode:** Windowed, Borderless fullscreen, or Exclusive fullscreen (experimental). The note
-  under it: "Experimental: measured no lower input lag than borderless fullscreen." **F11** switches
-  between fullscreen and windowed without opening the menu (see **Hotkeys** below).
-- **VSync** (off unless you turn it on): "Removes tearing on monitors without G-Sync/FreeSync; can add up
-  to one screen refresh of input lag."
-- **Output size:** the size of the window in Windowed, the monitor mode in Exclusive fullscreen, and
-  always the desktop size in Borderless fullscreen. "The size the picture is shown at. Render scale sets
-  how sharp the game draws."
-- **Show FPS over the game (F7).**
-- **Render scale:** x1 (1280x720), x2 (2560x1440), x3 (3840x2160) or x4 (5120x2880, supersampling).
-  It takes effect after a restart: until then the tab says "Applies after a restart (running at x1)."
-  (with the scale the game runs at), and **Restart now** restarts the game for you.
-- **Anti-aliasing:** Off, FXAA or FXAA Extreme. "The game uses 2x MSAA; FXAA Extreme suits it best. FXAA
-  also softens text a little."
-- **Texture filtering:** Off, 2x, 4x, 8x or 16x. "Applies to textures as the game draws them; you may
-  see it after the next screen loads."
-- **Volume:** the game's overall loudness on your PC, 0 to 200 % (100 % by default), with a **Reset**
-  button and **Slow the sound with the game (online)** (on by default, prevents audio crackling if an online match slows
-  down). It acts at once. In an online session the tab says "In an online session the volume is kept until the game
-  closes."
-- **Speakers:** Automatic, Stereo or 5.1 surround. "Automatic follows Windows: 5.1 when the speakers are
-  set to 5.1 or more, stereo otherwise. 5.1 surround always sends six channels." It takes effect after a
-  restart: until then the tab says "Applies after a restart (running on Automatic)." (with the choice
-  the game runs on) and offers **Restart now**. **Output device** under it shows how many channels your
-  device has and what the game is sending.
-- **Language:** the game's text language: English, Japanese, French, German, Italian, Spanish,
-  Traditional Chinese or Korean. Your pick is applied to the running game and kept for the next start.
-  The text language and subtitles you choose on the game's own options screen are kept the same way.
-- **Start-up:** **Skip the intro at start-up** (off unless you turn it on): "Starts at the title screen.
-  Applies at the next start."
-- **Game files:** the folder the game runs from, with **Change...** to pick another and **Open
-  folder**. "A new location is used from the next start."
-- **Saves:** the folder that holds your saves and shader cache, with **Open folder**. When your saves
-  or game files live outside the game folder, **Move files into game folder...** restarts into the
-  move screen to move them into `user/` and `game/` beside the executable (Photos still default to
-  your system `Pictures/DOA4` folder).
-
-The top of the Game tab:
+Press **Esc** (or the **Xbox / PS** controller button) anytime to open the overlay menu. Settings save to `dead_or_alive_4.toml` beside the executable. The red **Quit Game** button in the top right always asks for confirmation first.
 
 ![The top of the Esc menu's Game tab: the Quit Game button, the tabs, display mode, VSync, output size, Show FPS and render scale](docs/images/game-tab.png)
 
-**Controls**
-- **Controller:** pick **Player 1** to **Player 4**, then click a button in the list and press the
-  controller button you want for it (Esc cancels). **Reset Player N** restores the default layout.
-  Remapping needs the SDL input backend (`input_backend = sdl`).
-- **Vibration (Player N)** under the player buttons (on unless you turn it off): off means the controller in
-  that slot never vibrates, and unticking it stops a vibration at once. It works with every input backend. It is
-  your own setting: online, the other player's game is not affected.
-- **Keyboard:** **Use keyboard as controller** turns keyboard play on. Choose which player the
-  keyboard is (**P1** to **P4**), click an action and press the key you want for it; **Reset keyboard**
-  restores the defaults. Esc opens the menu, so the keyboard's Start is Enter. The **Guide** row (no key
-  by default) opens and closes the menu from the keyboard, while **Use keyboard as controller** is on;
-  the game never sees that key as a button.
-- **Hotkeys:** rebind any of the keys listed in [Hotkeys](#hotkeys) below (Esc cancels; mouse buttons are not
-  accepted). **Clear** sets a row to `(none)`; **Reset hotkeys** restores defaults. Changes save immediately,
-  even during an online session.
-  - Pressing a key already bound to another row (in Hotkeys or Keyboard) swaps the two bindings.
-  - **Open / close this menu** always keeps a key (no **Clear**), and resets that reclaim a key from the other
-    table set that row to `(none)` with a red notice under the table.
-  - Labels across the UI (**Show FPS**, **Close**, Photo tab) update to show your chosen key.
+### Tabs at a glance
 
-**Photo**
-- **F12** (or the key you set for **Take a photo**) saves a photo of the game's own frame at the render scale, without any overlay.
-- **Format:** PNG at monitor size (the default), PNG at full render size, or JPG at full render size.
-- **Folder:** where photos go (default `Pictures\DOA4`): **Choose folder...**, **Open folder**, and
-  **Use default** to go back to the default.
-- **In-game snapshots:** "Also save a full-quality copy when you save a snapshot to the in-game Album"
-  saves a full-quality copy of every snapshot you save in the game's own photo mode (the game's Album
-  keeps a small, compressed copy).
-  ![A snapshot from the game's photo mode, saved as a full-quality copy (shown here reduced)](docs/images/photo-mode.jpg)
-
-**Extras**
-- **Vanilla DoA4 content only** (off unless you turn it on), with the note beside it "(Turns off all custom
-  costumes not included inside the retail DoA4 game files)". While it is on, the costume select screen leaves
-  out the [colour costumes](#colour-costumes) and the DOAX2 swimsuits, and **Import DOAX2 swimsuits...** is off
-  ("off: vanilla mode"). Nothing is deleted. The game tweaks, the extra costumes and **Age:** follow their own
-  boxes as usual. It applies after a restart: until then the tab says "Applies after a restart" and offers
-  **Restart now**. It only changes the game you start: an online session ignores it, and it is not sent to the
-  other player.
-- **Unlocks:** Unlock all characters, Unlock all costumes, Unlock all system voices, Unlock all
-  stages, or Unlock everything. Load your profile first (reach the main menu). Before the first unlock
-  the game backs up your save, and the tab shows where.
-- **Game tweaks:** "All stages in Tag battle", "Hidden characters in multiplayer select" and "Alpha-152
-  playable". "Alpha-152 playable" applies after a restart: the tab says so and offers **Restart now**.
-- **Extra costumes:** "Helena's opera dress", "Kokoro's pink and blue kimonos" and "Christie's cutscene
-  costume", added after each character's own costumes. Since 0.3.8 the opera dress and the kimonos show in stage
-  reflections and shadows: the game builds those copies from your game files at start-up, so after ticking one of
-  them the tab offers **Restart now**.
-- **Wipe unlocks...** locks everything again, as in a new save, after it asks; a backup of your save is
-  made first.
-- **Physics:** **Age:** sets the breast movement for every costume. Off (the default) is retail DOA4; on, the
-  slider goes from 1 to 99, and 18 is retail ("Breast movement. 18 is the default amount of physics in retail
-  DOA4."). It takes effect at once. Online, the host's setting is used for both players.
-- **DOAX2 swimsuits:** **Import DOAX2 swimsuits...** (or **Import again...**), then **Restart now** to
-  use them; see [DOAX2 swimsuits](#doax2-swimsuits-and-doa2u-costumes).
-- **DOA2U costumes:** **Import DOA2U costumes...** (NTSC disc image or folder), then **Restart now** once
-  finished; see [DOA2U costumes](#doa2u-costumes).
-
-**Online**
-- **Play with a friend:** **Host** shows **Your code** (**Copy** puts it on the clipboard); the other
-  player types it and presses **Join**. The tab then shows the connection and the ping. The host
-  presses **Start online session** to begin, and **Leave online session** ends it. **Disconnect**
-  stops hosting or drops the connection before a session starts.
-- **Input delay:** **Auto**, or **Manual** with a slider from **1 to 8 frames** (applies to both private matches and
-  DOA ONLINE rooms). Auto picks 1 frame at <= 25 ms, 2 at 26-65 ms, 3 at 66-105 ms, 4 at 106-140 ms, 5 at 141-175 ms,
-  6 at 176-210 ms, 7 at 211-245 ms, and 8 above 245 ms. Once connected, the host sees what Auto picks for the measured
-  ping.
-- **Router:** (the host, while hosting) what the router did with the game's port: opened it, sits behind
-  another router or the internet provider's equipment, opened it but the game's traffic may leave
-  through another address (a VPN, or a second internet connection), or did not open it. In the last
-  three cases the line is highlighted and the hint below says what to do: often, let the other player
-  host; for a VPN, turn the VPN off for the game.
-- **Strict router?:** if the other player cannot connect, type the code their game shows and press
-  **Reach out**.
-- **Show ping and input delay during matches (F9)** (on unless you turn it off): a small box at the top
-  of the screen while you fight online.
-- **Check for Updates** downloads the newest release, **Read release notes** opens the GitHub releases page, and
-  **Open session logs** opens the folder of online session logs. **About** shows which version you run.
-- **Tell me about new versions at start-up** (on unless you turn it off): when a newer release is out,
-  the title screen shows "Update available:" with its version number until you press Start. It only tells you;
-  **Check for Updates** does the download.
-
-During an online session some options are locked so both games stay identical: the Extras tab, options
-that need a restart, the language, and changing the game folder. Controls tab settings changed during a
-session (button remaps, the keyboard keys and player, **Use keyboard as controller** and
-**Vibration (Player N)**) are your own and are kept. Other settings changed during a session are
-restored when it ends.
-
-**The menu from a controller**
-
-Press the **Xbox button** (or the **PS button**) of a controller while the game window has focus to open
-the menu, and press it again to close it. The game never sees that button. The controller that opened the
-menu drives it:
-- The D-pad or the left stick moves, **A** presses the highlighted control, **B** goes back (it closes an
-  open drop-down list).
-- **LB** and **RB** step to the previous and next tab.
-- With the **Online** tab's name highlighted, **Right** goes up to **Quit Game** and **Left** comes back,
-  and in the window **Quit Game** opens, **B** is the same as **Cancel**.
-- The key buttons in the Keyboard and Hotkeys tables are skipped (a key is pressed on the keyboard, or
-  clicked with the mouse); **Clear** and **Reset hotkeys** can be reached. To give a controller control a
-  new button, click its row, then press the button (**A** or any other).
-- On a Series controller the **Share** button, and on a PS controller the touchpad, open and close the
-  menu too.
-- Windows' Xbox Game Bar may open on the same button. Turn it off in **Settings > Gaming > Xbox Game Bar**
-  ("Open Xbox Game Bar using this button on a controller"). Steam's overlay can also take the button when the
-  game is started through Steam: turn off its controller shortcut in Steam's settings (**Settings >
-  Controller**), or start the game outside Steam.
-- The controller menu needs the SDL input backend (`input_backend = sdl`, the default). With another
-  backend the Controls tab says "Controller remapping needs the SDL input backend (input_backend =
-  sdl)." and the button does nothing. Esc and the mouse work as always.
-- The menu is opened from the controller only while `guide_button` is on. The game turns it on at start-up
-  unless `dead_or_alive_4.toml` sets it; `guide_button = false` there turns the controller's way in off.
-
-**F11** switches the window between fullscreen and windowed. From windowed it goes to borderless
-fullscreen; it goes to exclusive fullscreen if the last fullscreen mode you picked under **Display
-mode** was **Exclusive** (Windows only). From fullscreen it goes to windowed. The change is saved like a
-pick in the Game tab, except during an online session: then the window changes but nothing is saved, and
-when the session ends the game goes back to your saved display mode.
-
-**Hotkeys**
-
-These are the default keys; change them under **Controls > Hotkeys**.
-
-| Key | What it does |
+| Tab | What's inside |
 |---|---|
-| **Esc** | Opens and closes the menu |
-| **F11** | Fullscreen / windowed |
-| **F12** | Saves a photo |
-| **F7** | Shows the frames per second |
-| **F9** | Shows or hides the ping and input delay during online matches |
-| **F6** | Shows the diagnostics overlay |
-| **F3** | Shows the debug overlay |
-| **F4** | Shows the settings overlay |
-| **Backtick** | Opens the console |
-| **F8** | Online: marks a glitch (sound, picture or timing). About 2 seconds later the last 12 seconds are saved frame by frame as `trace_f<frame>.csv` in the session's folder; when the session ends in the game (not after a crash), `trace_end_f<frame>.csv` is saved too. Send the session's folder with your report |
+| **Game** | **Display mode** (Windowed, Borderless fullscreen, Exclusive fullscreen [Windows]), **VSync**, **Output size**, **Show FPS** (`F7`), **Show hitboxes / hurtboxes** (`F10`), **Render scale** (x1 720p to x4 2880p; restart), **Frame rate** (60 / 120 / 240 / Unlocked; restart), **Anti-aliasing** (Off / FXAA / FXAA Extreme), **Texture filtering** (Off to 16x), **Batch GPU uploads** (for slower GPUs), **Volume** (0–200%) & **Slow the sound with the game (online)**, **Speakers** (Automatic / Stereo / 5.1; restart) & output channel info, **Language** (8 languages), **Skip intro at start-up**, **Discord Rich Presence**, **Offline player name** (when DOA ONLINE is off), **Game files** & **Saves** folders (+ **Move files into game folder...**). |
+| **Controls** | Per-slot **Controller remapping** (P1–P4, requires default SDL backend) & **Vibration** toggle, **Keyboard as controller** (P1–P4 + remappable keys; `Enter` is Start), **Free Camera** enable/sensitivity/bindings, and the **Hotkeys** table (rebindable with automatic conflict swapping; `Open / close this menu` always keeps a key). |
+| **Photo** | **F12** clean frame capture (no overlays), **Format** (PNG monitor size, PNG full render size, JPG full render size), **Folder** (default `Pictures/DOA4`), and **In-game snapshots** auto-copy (saves a full-quality copy whenever you save to DOA4's in-game Album). |
+| **Extras** | **Vanilla DoA4 content only** toggle (restart), **Unlocks** (characters, costumes, voices, stages, or everything — auto-backs up your save first) & **Wipe unlocks...**, **Game tweaks** (*All stages in Tag battle*, *Hidden characters in multiplayer select*, *Alpha-152 playable* [restart]), **Extra costumes** (*Helena's opera dress*, *Kokoro's kimonos*, *Christie's cutscene costume* — with reflections/shadows after restart), **Physics** (`Age:` 1–99; 18 = retail), and the **DOAX2** & **DOA2U** importers. |
+| **Online** | **DOA ONLINE** status, **Gamertag**, **Current Connections** (room pings & Auto delay), **Private match** Host / Join / Strict router? controls, **Input delay** (Auto / Manual 1–8), **Show ping and input delay** (`F9`), **Check for Updates**, **Read release notes**, **Start-up update notice**, and **Open session logs**. |
+
+![A snapshot from the game's photo mode, saved as a full-quality copy (shown here reduced)](docs/images/photo-mode.jpg)
+
+> During a private online session, settings that affect simulation parity (Extras, language, restart-required options, game folder) are locked, while your personal Controls changes are kept and other presentation tweaks revert when the session ends.
+
+### Controller navigation
+
+- Press the **Xbox / PS button** (or Series **Share** / PS **touchpad**) to open and close the menu (requires default `input_backend = sdl`; disable with `guide_button = false` in `dead_or_alive_4.toml`).
+- Navigate with **D-pad / Left stick**, **A** to confirm, **B** to cancel/back, **LB / RB** to switch tabs, and **Right** from the Online tab header to reach **Quit Game**.
+- If Windows Xbox Game Bar or Steam overlay intercepts the Guide button, turn off its controller shortcut in Windows/Steam settings.
+
+### Hotkeys
+
+Default keys (all rebindable under **Controls -> Hotkeys**):
+
+| Key | Action |
+|---|---|
+| **Esc** | Open / close the Esc menu |
+| **F1** | Toggle Free Camera *(offline only; controller default: `L3 + R3`)* |
+| **F3** | Debug overlay |
+| **F4** | Settings overlay |
+| **F6** | Diagnostics overlay |
+| **F7** | Show / hide FPS counter |
+| **F8** | Online: mark a glitch and save frame-by-frame trace CSVs to the session folder |
+| **F9** | Show / hide online ping and input delay HUD |
+| **F10** | Show / hide live hitboxes & hurtboxes *(local only)* |
+| **F11** | Toggle fullscreen / windowed |
+| **F12** | Take a full-quality photo |
+| **Backtick (`` ` ``)** | Open / close the console |
+
+---
+
+## Updating
+
+- **In-game updater (Windows & Linux):** Open **Esc -> Online** and click **Check for Updates**. The game downloads the latest release archive, verifies its SHA-256 checksums, swaps the files in safely, and prompts you to restart.
+- **Start-up notice:** When a new release is out, the title screen displays `"Update available: ..."` until you press Start (toggleable in **Esc -> Online**).
+- **Manual update:** Download the latest `.zip` (Windows) or `.tar.gz` (Linux) from [Releases](https://github.com/Dwreckgg/doa4-online/releases) and extract it over your existing game folder.
+- **RecompLauncher:** Also supported via [RecompLauncher](https://github.com/elripalda/RecompLauncher) (enable its beta toggle while releases are pre-releases). Note that its save backup targets `Documents\dead_or_alive_4`, not portable `user/` folders.
+
+---
 
 ## Saves, settings, photos and logs
 
-- **Saves and the shader cache:** starting with `0.4.25`, DOA4 Online is **portable by default** — saves,
-  shader cache, DOAX2 swimsuits (`doax2_suits`), DOA2U costumes (`costumes/doa2u`), colour costumes
-  (`colour_costumes`), and DOA ONLINE identity (`online/identity`) live in `user/` beside the game executable
-  (unless `doa4_user_data` in `dead_or_alive_4.toml` points elsewhere, for example
-  `doa4_user_data = "C:/Games/DOA4saves"` with forward slashes, or the game folder is read-only). Keep the
-  game folder outside OneDrive if you can (OneDrive can lock files the game is writing). The Esc menu's
-  Game tab shows the folder in use.
-- **Game files:** newly extracted Xbox 360 game files default to `game/` beside the executable
-  (`doa4_game_files` in `dead_or_alive_4.toml` is saved as a relative path when inside the game folder, so
-  moving the whole folder to another drive or PC works without reconfiguring).
-- **Settings** live in `dead_or_alive_4.toml` next to the exe; the **Esc** menu edits them.
-- **Photos:** full-quality photos still default to your system `Pictures/DOA4` folder (configurable in
-  **Esc menu -> Photo tab**; **Open folder** opens it).
-- **Upgrading from an older version (merging folders):** upgrading players whose saves are in
-  `Documents\dead_or_alive_4` (Windows) or `~/.local/share/dead_or_alive_4` (Linux), or whose game files
-  live outside the game folder, are offered a one-click option at startup to **move** those folders into the
-  game folder (`user/` and `game/`). Players who choose to keep their existing layout can run the move
-  anytime later from **Esc menu -> Game tab -> Move files into game folder...** (which restarts into the
-  move screen so no files are open).
-- **Logs:** `logs\dead_or_alive_4_NNN.log` next to the exe. Send the newest one with a bug report.
-- **Online session logs:** **Open session logs** in the Online tab ([Online play in more detail](#online-play-in-more-detail)).
+Starting with **`0.4.25`**, DOA4 Online is **portable by default**:
+
+- **Saves & custom data (`user/` beside the exe):** Holds your saves, shader cache, `doax2_suits/`, `costumes/doa2u/`, `colour_costumes/`, `online/identity`, and `netplay/sessions/` (unless overridden by `doa4_user_data` in `dead_or_alive_4.toml` or a read-only game folder). Keep your game folder outside OneDrive.
+- **Game files (`game/` beside the exe):** Default extraction target for your DOA4 ISO, stored as a relative path so moving the entire game folder to another drive or PC works automatically.
+- **Upgrading from older versions:** Players with existing saves in `Documents\dead_or_alive_4` (Windows) or `~/.local/share/dead_or_alive_4` (Linux), or external game files, are offered a one-click startup prompt to move them into `user/` and `game/` — or can do so later via **Esc -> Game -> Move files into game folder...**.
+- **Settings:** `dead_or_alive_4.toml` beside the executable.
+- **Photos:** Default to your system `Pictures/DOA4` folder (changeable in **Esc -> Photo**).
+- **Logs:** `logs/dead_or_alive_4_NNN.log` beside the executable.
+
+---
 
 ## Linux
 
-Native Linux x86-64 builds are included on every release (`DOA4-alpha-v...-Linux-x64.tar.gz` on the
-[Releases page](https://github.com/Dwreckgg/doa4-online/releases)), built on Ubuntu 22.04 with bundled
-runtime libraries for compatibility across **Ubuntu 22.04+, Debian 12+, SteamOS / Steam Deck, Fedora, and Arch**.
-Extract the archive into a folder and run `./dead_or_alive_4` (keep the `.so` files beside it).
+Native Linux x86-64 builds (`DOA4-alpha-v...-Linux-x64.tar.gz`) ship with every release on the [Releases page](https://github.com/Dwreckgg/doa4-online/releases), built on Ubuntu 22.04 with bundled runtime libraries for **Ubuntu 22.04+, Debian 12+, SteamOS / Steam Deck, Fedora, and Arch**. Extract and run `./dead_or_alive_4` (keep all `.so` files beside the binary).
 
-- **Cross-play:** Official Linux and Windows releases share the same build identity, so Linux and Windows players
-  can play together in both **DOA ONLINE** and **Direct Netplay**.
-- **Portable folders:** Starting with `0.4.25`, saves and extracted game files default to `user/` and `game/`
-  beside `dead_or_alive_4`; upgrading players with saves in `~/.local/share/dead_or_alive_4` are offered to
-  move them at startup, or anytime later via **Esc menu -> Game tab -> Move files into game folder...**.
-- **Updating on Linux:** In-game **Check for Updates** (Esc menu -> Online tab) and the title-screen update notice
-  work on Linux too (requires `curl` and `tar`, preinstalled on Ubuntu/Debian/SteamOS/Fedora/Arch); you can also
-  download a new `.tar.gz` manually from Releases and extract it over your existing folder.
-- **Proton & building from source:** The Windows build also works under Proton (no
-  `net.ipv4.ip_unprivileged_port_start` workaround needed; `cheap_physical_protect = false` in
-  `dead_or_alive_4.toml` disables the Savannah Safari / Experimental Playground optimization if needed). To build
-  from source on Linux, see [docs/BUILDING.md, section 12](docs/BUILDING.md#12-native-linux-build).
+- **Cross-play:** Official Linux and Windows builds share the same build identity and cross-play in both **DOA ONLINE** and **Direct Netplay**.
+- **Portable folders:** Defaults to `user/` and `game/` beside `./dead_or_alive_4` (with startup migration from `~/.local/share/dead_or_alive_4`).
+- **In-game updater:** Works natively on Linux via **Esc -> Online -> Check for Updates** (requires `curl` and `tar`, preinstalled on supported distros).
+- **Proton & building from source:** The Windows build also runs under Proton (set `cheap_physical_protect = false` in `dead_or_alive_4.toml` if needed). To build natively from source, see [docs/BUILDING.md, section 12](docs/BUILDING.md#12-native-linux-build).
+
+---
 
 ## Troubleshooting
 
-| Symptom | Cause and fix |
+| Symptom | Cause & fix |
 |---|---|
-| The game does not start | Check the newest log in `logs\` (lines tagged `[doa4][SETUP]` say which game folder was used and why). |
-| The game does not start after Check for Updates | Rename `dead_or_alive_4.exe.old` back to `dead_or_alive_4.exe` (and the same for a `.dll.old`), or unzip the newest release over the folder. |
-| The setup screen keeps coming back | The saved location could not be written to `dead_or_alive_4.toml` (the log says why), or the folder has moved. |
-| "This folder holds an unfinished extraction" | An earlier extraction was interrupted. Delete that folder and extract again. |
-| DOAX2 import refused (wrong disc, non-Rev 1 DOA4, space, or permissions) | Use the **USA** pressing of DOAX2 with **USA/Europe Rev 1** DOA4 files, and ensure at least ~600 MB free and write access in your saves folder (or move it via `doa4_user_data`). |
-| DOAX2 import failed, skipped suits, or differs from reference | Check `logs\` for the exact reason. If suits were built by an older importer, run **Extras > Import again...** so they match other players online. |
-| DOAX2 import says to restart ("The swimsuits are ready..." / "Restart the game to use them.") | Press **Restart now** (or restart the game) so the new files take effect. |
+| Game does not start | Check the newest log in `logs/` (`[doa4][SETUP]` lines show which game folder was used and why). |
+| Game does not start after Check for Updates | Rename `dead_or_alive_4.exe.old` (and any `.dll.old`) back, or extract the latest release archive over the folder. |
+| Setup screen keeps reappearing | `dead_or_alive_4.toml` couldn't be written (check `logs/`), or the game folder moved. |
+| *"This folder holds an unfinished extraction"* | An earlier extraction was interrupted. Delete that folder and extract again. |
+| DOAX2 import refused | Use the **USA** DOAX2 disc/folder with **USA/Europe Rev 1** DOA4 files, ~600 MB free space, and write permissions in `user/`. |
+| DOAX2 suits missing or mismatched online | Check `logs/`. If imported on an older version, run **Extras -> Import again...** and restart. |
+| Slowdown on older/integrated GPU | Try **Esc -> Game -> Performance -> Batch GPU uploads** (may draw moving hair/cloth 1 frame late occasionally). |
+| Private match: *"older release"* / *"self-built exe"* | Both players need the exact same official release — run **Check for Updates** and restart. |
+| Private match: *"could not keep the session's timing"* | One PC hitched >8 s (close heavy background apps), or try `netplay_worker_order = "serial"` on the host. |
+
+---
 
 ## Known issues
 
 | Issue | Status |
 |---|---|
-| A rare crash with `Call to invalid or unregistered function at guest address 0x...` in the log, at one particular move or moment. | A function the recompiler missed. Send the log (`logs\`) and say which move or moment, so it can be added in the next release. |
-| The imported DOAX2 swimsuits still need polish: some show clipping, physics that don't look right, or visible seams in the models. | Being worked on in later releases. |
-| First start with an extracted *Dead or Alive 4* folder: choosing it on the setup screen starts the game right away, before the optional DOAX2 swimsuit step. | Import the swimsuits any time from the Esc menu, **Extras** tab, **Import DOAX2 swimsuits...**. A fix is planned. |
-| Alpha-152 (Esc menu, **Extras** tab, **Alpha-152 playable**): her icon in the Team Battle team list and on the results screen shows "?". | A proper icon is planned. |
-| Alpha-152: her model does not show on character select in an online match where the two players' DOAX2 swimsuit imports differ, or in Tag's second-fighter panel. | She is still playable there; only the select-screen model is missing. A fix is planned. |
-| Keeping the game folder inside OneDrive (for example on a Desktop or in Documents that OneDrive backs up) can make the game crash when it starts or fail to save. | Keep the whole game folder, with its saves, outside OneDrive, for example in `C:\Games\Dead or Alive 4 Online`. |
-| With **Vanilla DoA4 content only** on, the Extras tab still says "DOAX2 swimsuits: N loaded", although the swimsuits are left out of the costume select screen. | Only the text is misleading: the swimsuits stay loaded but are not offered, as the box says. |
-| If the first start is cut off while it prepares the colour costumes (the game is killed or the PC loses power), a temporary file whose name ends in `.tmp` can stay in the `colour_costumes` folder in your saves folder. | It is never used, and the next start makes any missing colour costume again. You can delete the `.tmp` file. |
+| Rare crash with `Call to invalid or unregistered function at guest address 0x...` at a specific move/moment | A guest function missed by the recompiler. Report it with `logs/` and the move/moment so it can be added. |
+| Rare desync in DOA ONLINE rooms | Can still occur rarely (especially under high ping or aggressive delay). Report with match details and logs. |
+| DOAX2 swimsuits visual polish | Some suits still have minor clipping, physics quirks, or visible seams; ongoing improvements are in progress. |
+| First start with an already extracted DOA4 folder skips the setup screen's DOAX2 offer | Import anytime from **Esc -> Extras -> Import DOAX2 swimsuits...**. Fix planned. |
+| Alpha-152 icon shows `?` in Team Battle lists and results screens | Proper icon planned. |
+| Alpha-152 select-screen model hidden in mixed-swimsuit private online matches | She remains playable; only the preview model is hidden in that edge case. |
+| Game folder stored inside OneDrive can crash on start or fail to save | Move the game folder outside OneDrive (e.g., `C:\Games\Dead or Alive 4 Online`). |
+| Extras tab still prints `"DOAX2 swimsuits: N loaded"` while **Vanilla DoA4 content only** is enabled | Display text only; the swimsuits are hidden from costume select as expected. |
+| Interrupted first-start colour costume generation leaves a `.tmp` file in `user/colour_costumes/` | Harmless; the next start regenerates any missing costume and you can delete the `.tmp` file. |
+
+---
 
 ## Roadmap
 
-Planned, no dates:
+Planned (no dates):
+- **Rollback netcode** for online play.
 
-- Rollback netcode for online play.
-- A free camera / noclip mode.
-- A toggle to show hitboxes and hurtboxes.
+---
 
-## Community
+## Community & reporting bugs
 
-The [Discord](https://discord.gg/3VtKVreXww) and the subreddit [r/doa4online](https://www.reddit.com/r/doa4online)
-are the places to share feedback and to find other players to play with online. Bugs should still be reported on the Issues page (next section).
+Join the [Discord](https://discord.gg/3VtKVreXww) or [r/doa4online](https://www.reddit.com/r/doa4online) to find matches and share feedback.
 
-## Reporting bugs
+Please report bugs on the [GitHub Issues page](https://github.com/Dwreckgg/doa4-online/issues):
+1. Search existing issues first and add your details if one already matches.
+2. Include your **version** (**Esc -> Online -> About**), steps to reproduce, offline vs. online, and whether DOAX2/DOA2U costumes are imported.
+3. Attach your newest log (`logs/dead_or_alive_4_NNN.log`), plus the newest folder from **Esc -> Online -> Open session logs** for online issues (both players' logs help most).
+4. **Never attach game files, disc images, or extracted assets.**
 
-Report bugs on the [Issues page](https://github.com/Dwreckgg/doa4-online/issues):
-
-1. Search the open issues first. If yours is already there, add what you saw to it.
-2. Otherwise press **New issue** and describe:
-   - which release you run (the Esc menu's **About** shows it);
-   - what you did, what you expected, and what happened instead;
-   - whether it happened offline or online, and whether you have the DOAX2 swimsuits imported.
-3. Attach the newest log, `logs\dead_or_alive_4_NNN.log` next to the exe. For a problem online, also
-   attach the newest folder from **Open session logs** in the Online tab. Both players' logs help most.
-4. Do not attach game files, disc images or anything extracted from them.
+---
 
 ## Credits
 
-- **Major thanks to NoRain211** for helping with development and driving rapid, major optimizations across the
-  project, spanning both netcode and CPU/GPU performance.
-- [parkerallan](https://github.com/parkerallan): the original
-  [doa4-recomp](https://github.com/parkerallan/doa4-recomp) this is a fork of, and the DOA2U
-  recompilation whose netplay layer this port's lobby, join codes and connection code are ported from.
-- The ReXGlue SDK ([rexglue/rexglue-sdk](https://github.com/rexglue/rexglue-sdk)).
-- cambion0685 (Discord): the DOA2U model editor and import tool that let us bring the DOA2U costumes into DOA4.
-  The costume import runs the editor's conversion engine, and the code that draws the costumes in game is built on
-  their work. Used with their permission.
-- Tekken 6 Native Online by Ekspym and mahmoud-mess
-  ([Ekspym/tekken6-native-online-source](https://github.com/Ekspym/tekken6-native-online-source),
-  [mahmoud-mess/tekken6-recomp](https://github.com/mahmoud-mess/tekken6-recomp)): the SDK fork's audio
-  and XMA lockstep is theirs; also the main reference for the rollback-ready design.
-- [GekkoNet](https://github.com/HeatXD/GekkoNet) by HeatXD (the input exchange) and
-  [miniupnpc](https://github.com/miniupnp/miniupnp) by Thomas Bernard (the router port); licences in
-  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-- [MK-3D-rollback](https://github.com/Jstackzz/MK-3D-rollback) by Jstackzz: studied for the lobby,
-  rotation and hold-point design.
-- Also studied for the rollback research, no code taken:
-  [Project Slippi](https://github.com/project-slippi/Ishiiruka),
-  [Flycast](https://github.com/flyinghead/flycast),
-  [Xenia Canary netplay](https://github.com/AdrianCassar/xenia-canary) (AdrianCassar),
-  [RMG-K](https://github.com/Jay-Day/RMG-K), [3SX](https://github.com/crowded-street/3sx) and
-  [Giuroll](https://github.com/Hagb/giuroll).
-- [Project Slippi](https://github.com/project-slippi/Ishiiruka) and Arte
-  ([JulienBernard3383279](https://github.com/JulienBernard3383279)): the one-frame input lag fix in 0.3.7 was found
-  by checking Slippi 3.7.0's "input suggestions" (Arte's "subframe rollback" idea) against this game. The fix
-  itself is different (Slippi sends mid-frame inputs to the other player; this reads your own pad fresh); no code
-  taken.
-- [sheikproject](https://github.com/sheikproject): the original Blender script to import models into
-  DOA4 was found on the XeNTaX forums; it could load a basic armature and the models. sheikproject
-  heavily modified and updated it, and the swimsuit converter's recipe is built on that version. The
-  original script's author is not known.
-- Thanks to everyone who helped playtest the online play, all users who downloaded the recomp, and everyone who
-  has taken the time to report the bugs they found.
+- **Major thanks to NoRain211** for helping with development and driving major optimizations across netcode and CPU/GPU performance.
+- [parkerallan](https://github.com/parkerallan): the original [doa4-recomp](https://github.com/parkerallan/doa4-recomp) this is forked from, and the DOA2U recompilation whose netplay lobby/join-code layer this port built upon.
+- The [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) team.
+- **cambion0685 (Discord)**: the DOA2U model editor and conversion engine that powers the DOA2U costume import and in-game rendering (used with permission).
+- **ryu_highabusa** ([xenia-canary/game-patches](https://github.com/xenia-canary/game-patches)): author of the Xenia Rev 1 game patches (`544307D1 - DEAD OR ALIVE 4 (Rev1).patch.toml`) behind **All stages in Tag battle**, **Alpha-152 playable**, **Hidden characters in multiplayer select**, and the unlockable cutscene costumes.
+- **Moonalesca (Moon)**: community PRs for lobby costume list sizing and Clang 18 fixes.
+- **Tekken 6 Native Online** by Ekspym and mahmoud-mess ([tekken6-native-online-source](https://github.com/Ekspym/tekken6-native-online-source), [tekken6-recomp](https://github.com/mahmoud-mess/tekken6-recomp)): audio/XMA lockstep and rollback-ready design reference.
+- [GekkoNet](https://github.com/HeatXD/GekkoNet) by HeatXD (input exchange) and [miniupnpc](https://github.com/miniupnp/miniupnp) by Thomas Bernard (router port mapping); licenses in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- [MK-3D-rollback](https://github.com/Jstackzz/MK-3D-rollback) by Jstackzz (studied for lobby, rotation, and hold-point design).
+- Rollback research references (no code taken): [Project Slippi](https://github.com/project-slippi/Ishiiruka) (and Arte / [JulienBernard3383279](https://github.com/JulienBernard3383279), whose input-suggestion concept led to our 1-frame pad lag fix), [Flycast](https://github.com/flyinghead/flycast), [Xenia Canary netplay](https://github.com/AdrianCassar/xenia-canary) (AdrianCassar), [RMG-K](https://github.com/Jay-Day/RMG-K), [3SX](https://github.com/crowded-street/3sx), and [Giuroll](https://github.com/Hagb/giuroll).
+- [sheikproject](https://github.com/sheikproject): heavily modified XeNTaX Blender DOA4 import script that informed the DOAX2 swimsuit converter recipe.
+- Everyone who playtested online, downloaded the port, and reported bugs.
 
-The same names, and the licences of the code taken, are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Full attributions and licenses are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-## Contributing
+---
 
-Pull requests are welcome. To build the game yourself, see [docs/BUILDING.md](docs/BUILDING.md).
+## Contributing, license & AI disclosure
 
-## License
-
-This project is under the [MIT License](LICENSE). Third-party code keeps its own licenses, listed in
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). No game data is included. You need your own copy of the game.
-
-## AI disclosure
-
-AI tools were used to help write and test the code and documentation of this branch.
+- **Contributing:** Pull requests are welcome! See [docs/BUILDING.md](docs/BUILDING.md) to build from source.
+- **License:** [MIT License](LICENSE). Third-party code keeps its own licenses ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)). No game data is included.
+- **AI disclosure:** AI tools were used to help write and test the code and documentation of this branch.
