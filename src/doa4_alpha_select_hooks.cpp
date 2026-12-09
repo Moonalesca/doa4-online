@@ -28,7 +28,7 @@
 // sub_82758800 the device's, the camera's projection and view-projection (64 bytes each) and through sub_8276A6F0 the
 // matrix store's projection, the device's scissor enable and rectangle and through sub_82758738 its window scissor,
 // and, with the colour slots installed, her RefractColor and outline words (doa4_alpha_colours.h, BeginFighterDraw).
-// The first time the pass runs for a view (player 1's panel, player 2's panel), one log line says whether a snapshot of
+// The first time the pass runs for a view (views 0..3: main panels and Tag partner panels), one log line says whether a snapshot of
 // those fields taken before equals one taken after. What the game's own functions leave behind as they do in a match is
 // not put back and needs no putting back: the pass's resources (made once), the zoom box the pass works out anew every
 // time (0x82C4D0C4, 0x831A61CC), and the render states, shader constants and matrices of its own draws, which the next
