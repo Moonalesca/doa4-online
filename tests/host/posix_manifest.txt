@@ -64,6 +64,7 @@ graphics | tests/host/graphics_host_test.cpp src/doa4_graphics.cpp |
 hitboxes | tests/host/hitboxes_host_test.cpp src/doa4_hitboxes.cpp |
 idle_wait | tests/host/idle_wait_host_test.cpp |
 intro_skip | tests/host/intro_skip_host_test.cpp src/doa4_intro_skip.cpp |
+jannlee_taunt | tests/host/jannlee_taunt_host_test.cpp src/doa4_jannlee_taunt.cpp |
 lagtrace | tests/host/lagtrace_host_test.cpp src/doa4_lagtrace.cpp |
 launcher | tests/host/launcher_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 library | tests/host/library_host_test.cpp src/doa4_library.cpp src/doa4_suits.cpp src/doa4_afs_overlay.cpp src/doa4_costumes.cpp src/doa4_file_rows.cpp src/doa4_suits_manifest.cpp src/doa4_tweaks.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp |

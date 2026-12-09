@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.25 (2026-12-09)
+
+### Added
+- **Jann Lee Taunt 3 (`88 F+P+K` / `8a`):** Restored Jann Lee's retail CPU-only taunt (move `0x131`) to his base kit as **Taunt 3**, added to his Command List and Command Training without replacing any existing taunts.
+- **Time Attack (Tag) - All Stages:** Native DOA4 stage-pool prompt for Tag Time Attack with all 16 stages, dedicated World Ranking views (`Y` toggle), and a separate offline local PB leaderboard in Records.
+- **Selectable lower-tier & Story stage variants:** Press Up/Down on Stage Select to pick lower tiers of multi-tier stages (with preview camera orbits and tier badges) as well as Story burning variants for DOATEC Great Hall and Tritower Heliport (including Random Select support).
+- **Portable default layout & zip-based Windows updater:** Defaults saves and game files beside the executable with a first-launch merge prompt for legacy folders, and switches Windows in-game updates to zip-based staging.
+- **Linux in-game Check for Updates & self-updater:** Native Linux release downloads, tar extraction, and rollback-safe executable/symlink swaps.
+- **Editable offline local player name (`doa4_player_name`):** Customize your local offline display name in the menu.
+
+### Fixed
+- **DOA ONLINE spectator smoothness under packet loss:** Added staggered spectator resends, ring-stall skip recovery, and late-rewind guards.
+- **Alpha-152 Tag character select:** Fixed P2 and P4 preview rendering when selecting Alpha-152 in Tag Battle.
+
+### Improved
+- **Profile-Guided Optimization (PGO):** Refreshed the LLVM 23.1.4 PGO profile (`pgo/doa4.profdata`) for `0.4.25`.
+
 ## 0.4.24 (2026-12-08)
 
 ### Holiday Event
