@@ -214,6 +214,8 @@ constexpr std::array<const char*, 2> kSpeakersNote = {
     "Automatic follows Windows: 5.1 when the speakers are set to 5.1 or more,",
     "stereo otherwise. 5.1 surround always sends six channels."};
 constexpr float kVolumeSliderWidth = 260.0f;
+constexpr const char* kMuteMusicLabel = "Mute music";
+constexpr const char* kStarGitHubLabel = "Star on GitHub";
 constexpr const char* kVolumeSessionNote = "In an online session the volume is kept until the game closes.";
 constexpr const char* kFollowSpeedLabel = "Slow the sound with the game (online)";
 constexpr const char* kFollowSpeedNote =
@@ -776,6 +778,25 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
     if (ImGui::Button((CloseLabel() + "###close").c_str())) {
       host_.defer(host_.close_menu);
     }
+    const std::string star_url = online_view::RepoPageUrl(DOA4_RELEASE_REPO);
+    if (!star_url.empty()) {
+      const float star_w = ImGui::CalcTextSize(kStarGitHubLabel).x + ImGui::GetStyle().FramePadding.x * 2;
+      ImGui::SameLine();
+      const float avail = ImGui::GetContentRegionAvail().x;
+      if (avail > star_w) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - star_w));
+      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.24f, 0.28f, 0.70f));
+      ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.32f, 0.36f, 0.44f, 0.90f));
+      ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.18f, 0.20f, 0.25f, 1.00f));
+      if (ImGui::Button(kStarGitHubLabel)) {
+        REXLOG_INFO("[doa4][menu] Star on GitHub: {}", star_url);
+        host_.defer([close = host_.close_menu, star_url] {
+          if (close) close();
+          photo::OpenUrl(star_url);
+        });
+      }
+      ImGui::PopStyleColor(3);
+      ImGui::SetItemTooltip("Enjoying DOA4 Online? Click to star the project on GitHub!");
+    }
     // The quit confirm, in the menu window's own ID stack (HK73). Invariant: on every drawn frame the popup is open
     // exactly when confirm_open_ is set. A popup left in ImGui's popup stack by a menu closed with the confirm up (the
     // menu key or Guide; a new MenuDialog starts with confirm_open_ false) is closed on the frame it is seen.
@@ -885,7 +906,7 @@ float MenuDialog::WidestRow() {
   w.push_back(toggle(kFollowSpeedLabel));
   w.push_back(text(kFollowSpeedNote));
   w.push_back(text(kFollowSpeedSessionNote));
-  w.push_back(row({display::MenuPx(kVolumeSliderWidth, ImGui::GetFontSize()), text("Reset")}));
+  w.push_back(row({display::MenuPx(kVolumeSliderWidth, ImGui::GetFontSize()), button("Reset"), toggle(kMuteMusicLabel)}));
   w.push_back(text(fmt::format("Custom ({}) set in dead_or_alive_4.toml.", rex::cvar::Query<int32_t>("anisotropic_override"))));
   {
     ExtrasState unsaved;  // both restart warnings (UnsavedUnlocksWarning), whichever shows
@@ -977,7 +998,7 @@ float MenuDialog::WidestRow() {
   if (host_.online.state) in = host_.online.state(false);
   w.push_back(OnlineTab::WidestRow(in, online_view::Describe(in),
                                    host_.extras ? UnsavedUnlocksWarning(*host_.extras) : nullptr));
-  w.push_back(button(CloseLabel()));  // under every tab
+  w.push_back(row({button(CloseLabel()), button(kStarGitHubLabel)}));  // footer bar under every tab
   float widest = 0;
   for (float x : w) widest = std::max(widest, x);
   return widest;
@@ -1156,6 +1177,11 @@ void MenuDialog::DrawSpeakerSettings() {
   if (ImGui::Button("Reset")) {
     SetPresentationSetting("audio_volume", std::to_string(rex::apu::kVolumePercentDefault), false);
   }
+  ImGui::SameLine();
+  bool mute_music = rex::cvar::Query<bool>("doa4_mute_music");
+  if (ImGui::Checkbox(kMuteMusicLabel, &mute_music)) {
+    SetPresentationSetting("doa4_mute_music", mute_music ? "true" : "false", false);
+  }
   ImGui::PopID();
   if (SessionLocked()) ImGui::TextColored(kNoteColor, "%s", kVolumeSessionNote);
   // The output speed follower (audio_follow_speed, read by the audio driver for every chunk it plays): this PC's own
@@ -1228,32 +1254,50 @@ void MenuDialog::DrawSpeakerSettings() {
 }
 
 void MenuDialog::DrawControlsTab() {
-  DrawPadSection();
-  ImGui::Spacing();
-  ImGui::SeparatorText("What the buttons do");
-  if (ImGui::BeginTable("button_notes", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
-    ImGui::TableSetupColumn("Button", ImGuiTableColumnFlags_WidthFixed, display::MenuPx(kTableFirstColumnWidth, ImGui::GetFontSize()));
-    ImGui::TableSetupColumn("Action");
-    for (const auto& note : kButtonNotes) {
-      ImGui::TableNextRow();
-      ImGui::TableNextColumn();
-      ImGui::TextUnformatted(note[0]);
-      ImGui::TableNextColumn();
-      ImGui::TextUnformatted(note[1]);
+  if (ImGui::CollapsingHeader("Controller", ImGuiTreeNodeFlags_DefaultOpen)) {
+    DrawPadSection();
+    ImGui::Spacing();
+    ImGui::SeparatorText("What the buttons do");
+    if (ImGui::BeginTable("button_notes", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+      ImGui::TableSetupColumn("Button", ImGuiTableColumnFlags_WidthFixed, display::MenuPx(kTableFirstColumnWidth, ImGui::GetFontSize()));
+      ImGui::TableSetupColumn("Action");
+      for (const auto& note : kButtonNotes) {
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(note[0]);
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(note[1]);
+      }
+      ImGui::EndTable();
     }
-    ImGui::EndTable();
+    ImGui::TextDisabled("%s", kButtonNotesNote);
+    ImGui::Spacing();
+  } else if (listen_ == Listen::kPad) {
+    listen_ = Listen::kNone;
   }
-  ImGui::TextDisabled("%s", kButtonNotesNote);
-  ImGui::Spacing();
-  DrawKeyboardSection();
-  ImGui::Spacing();
-  DrawFreeCameraSection();
-  ImGui::Spacing();
-  DrawHotkeysSection();
+
+  if (ImGui::CollapsingHeader("Keyboard", ImGuiTreeNodeFlags_DefaultOpen)) {
+    DrawKeyboardSection();
+    ImGui::Spacing();
+  } else if (listen_ == Listen::kKey) {
+    listen_ = Listen::kNone;
+  }
+
+  if (ImGui::CollapsingHeader("Free Camera", ImGuiTreeNodeFlags_DefaultOpen)) {
+    DrawFreeCameraSection();
+    ImGui::Spacing();
+  } else if (listen_ == Listen::kFreeCamPad || listen_ == Listen::kFreeCamKey) {
+    listen_ = Listen::kNone;
+  }
+
+  if (ImGui::CollapsingHeader("Hotkeys", ImGuiTreeNodeFlags_DefaultOpen)) {
+    DrawHotkeysSection();
+  } else if (listen_ == Listen::kHotkey) {
+    listen_ = Listen::kNone;
+  }
 }
 
 void MenuDialog::DrawPadSection() {
-  ImGui::SeparatorText("Controller");
   for (int slot = 0; slot < 4; ++slot) {
     if (slot) ImGui::SameLine();
     std::string label = fmt::format("Player {}", slot + 1);
@@ -1320,7 +1364,6 @@ void MenuDialog::DrawPadSection() {
 }
 
 void MenuDialog::DrawKeyboardSection() {
-  ImGui::SeparatorText("Keyboard");
   bool mnk_mode = rex::cvar::Query<bool>("mnk_mode");
   if (ImGui::Checkbox(kKeyboardLabel, &mnk_mode)) {
     SetAndSave("mnk_mode", mnk_mode ? "true" : "false", false);
@@ -1371,7 +1414,6 @@ void MenuDialog::DrawKeyboardSection() {
 }
 
 void MenuDialog::DrawFreeCameraSection() {
-  ImGui::SeparatorText("Free Camera");
   const bool online_locked = SessionLocked();
   bool enabled = rex::cvar::Query<bool>("doa4_freecam_enabled");
   ImGui::BeginDisabled(online_locked);
@@ -1522,7 +1564,6 @@ void MenuDialog::DrawFreeCameraSection() {
 }
 
 void MenuDialog::DrawHotkeysSection() {
-  ImGui::SeparatorText("Hotkeys");
   if (ImGui::BeginTable("hotkeys", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
     ImGui::TableSetupColumn("Hotkey", ImGuiTableColumnFlags_WidthFixed, HotkeyLabelWidth());
     ImGui::TableSetupColumn("Key");
@@ -1603,156 +1644,164 @@ void MenuDialog::DrawExtrasTab() {
     }
   }
 
-  ImGui::SeparatorText("Unlocks");
-  const std::optional<uint32_t> profile =
-      host_.guest ? unlocks::FindProfile(*host_.guest) : std::nullopt;
-  if (!profile) {
-    ImGui::TextDisabled("%s", kLoadProfileNote);
-  }
-  for (const UnlockRow& row : kUnlockRows) {
-    const bool done = profile && unlocks::IsUnlocked(*host_.guest, *profile, row.what);
-    ImGui::BeginDisabled(!profile || done || extras_locked);
-    if (ImGui::Button(row.label, ImVec2(display::MenuPx(kExtrasButtonWidth, ImGui::GetFontSize()), 0.0f)) &&
-        !(host_.refuse && host_.refuse(std::string("unlock ") + row.label, &status_))) {
-      std::string error;
-      if (UnlockWithBackup(*host_.guest, *profile, row.what, host_.save_dir, host_.backup_root,
-                           BackupStamp(), host_.extras, &error)) {
-        status_.clear();
-        REXLOG_INFO("[doa4][EXTRAS] {}: {}", row.label, host_.extras->last_change);
-      } else {
-        status_ = error;
-        REXLOG_ERROR("[doa4][EXTRAS] {}: {}", row.label, error);
+  if (ImGui::CollapsingHeader("Unlocks", ImGuiTreeNodeFlags_DefaultOpen)) {
+    const std::optional<uint32_t> profile =
+        host_.guest ? unlocks::FindProfile(*host_.guest) : std::nullopt;
+    if (!profile) {
+      ImGui::TextDisabled("%s", kLoadProfileNote);
+    }
+    for (const UnlockRow& row : kUnlockRows) {
+      const bool done = profile && unlocks::IsUnlocked(*host_.guest, *profile, row.what);
+      ImGui::BeginDisabled(!profile || done || extras_locked);
+      if (ImGui::Button(row.label, ImVec2(display::MenuPx(kExtrasButtonWidth, ImGui::GetFontSize()), 0.0f)) &&
+          !(host_.refuse && host_.refuse(std::string("unlock ") + row.label, &status_))) {
+        std::string error;
+        if (UnlockWithBackup(*host_.guest, *profile, row.what, host_.save_dir, host_.backup_root,
+                             BackupStamp(), host_.extras, &error)) {
+          status_.clear();
+          REXLOG_INFO("[doa4][EXTRAS] {}: {}", row.label, host_.extras->last_change);
+        } else {
+          status_ = error;
+          REXLOG_ERROR("[doa4][EXTRAS] {}: {}", row.label, error);
+        }
+      }
+      ImGui::EndDisabled();
+      if (done) {
+        ImGui::SameLine();
+        ImGui::TextColored(kDoneColor, "Unlocked");
+      }
+      if (row.what == unlocks::Unlock::kStages) {
+        ImGui::Indent();
+        ImGui::TextWrapped(
+            "Also unlocks characters, costumes and voices, and records one Story clear for each "
+            "Story character (shown in Records).");
+        ImGui::Unindent();
       }
     }
-    ImGui::EndDisabled();
-    if (done) {
-      ImGui::SameLine();
-      ImGui::TextColored(kDoneColor, "Unlocked");
+
+    DrawWipeUnlocks(profile, extras_locked);
+
+    ExtrasState& state = *host_.extras;
+    if (!state.last_change.empty()) {
+      ImGui::Spacing();
+      ImGui::TextWrapped("%s", state.last_change.c_str());
     }
-    if (row.what == unlocks::Unlock::kStages) {
-      ImGui::Indent();
+    if (state.waiting_for_save) {
+      ImGui::TextColored(kNoteColor, "Waiting for the game to save...");
       ImGui::TextWrapped(
-          "Also unlocks characters, costumes and voices, and records one Story clear for each "
-          "Story character (shown in Records).");
-      ImGui::Unindent();
+          "Change any Options setting, or finish a mode, to save now. Re-enter character or "
+          "stage select to see the change.");
+    } else if (state.saved) {
+      ImGui::TextColored(kDoneColor, "Saved.");
     }
-  }
-
-  DrawWipeUnlocks(profile, extras_locked);
-
-  ExtrasState& state = *host_.extras;
-  if (!state.last_change.empty()) {
+    if (!state.backup.empty()) {
+      ImGui::TextWrapped("Backup of your save from before the first unlock: %s",
+                         Utf8(state.backup).c_str());
+    } else if (!state.backup_note.empty()) {
+      ImGui::TextWrapped("%s", state.backup_note.c_str());
+    }
+    if (!state.wipe_backup.empty()) {
+      ImGui::TextWrapped("Backup of your save from just before the wipe: %s", Utf8(state.wipe_backup).c_str());
+    }
     ImGui::Spacing();
-    ImGui::TextWrapped("%s", state.last_change.c_str());
-  }
-  if (state.waiting_for_save) {
-    ImGui::TextColored(kNoteColor, "Waiting for the game to save...");
-    ImGui::TextWrapped(
-        "Change any Options setting, or finish a mode, to save now. Re-enter character or "
-        "stage select to see the change.");
-  } else if (state.saved) {
-    ImGui::TextColored(kDoneColor, "Saved.");
-  }
-  if (!state.backup.empty()) {
-    ImGui::TextWrapped("Backup of your save from before the first unlock: %s",
-                       Utf8(state.backup).c_str());
-  } else if (!state.backup_note.empty()) {
-    ImGui::TextWrapped("%s", state.backup_note.c_str());
-  }
-  if (!state.wipe_backup.empty()) {
-    ImGui::TextWrapped("Backup of your save from just before the wipe: %s", Utf8(state.wipe_backup).c_str());
   }
 
-  ImGui::SeparatorText("Game tweaks");
-  const bool rpo_room_locked = host_.rpo_in_room && host_.rpo_in_room();
-  for (const size_t i : tweaks::kMenuOrder) {
-    const tweaks::Tweak& tweak = tweaks::AllTweaks()[i];
-    if (i == tweaks::kHelenaOpera) {
-      ImGui::SeparatorText("Extra costumes");
-      ImGui::TextWrapped(
-          "Added after each character's own costumes. Turning one on also unlocks that character's other costumes. "
-          "Re-enter character select to see the change.");
-      if (rpo_room_locked) {
-        ImGui::TextColored(kNoteColor, "Leave the DOA ONLINE room to change extra costumes.");
+  if (ImGui::CollapsingHeader("Game tweaks & Extra costumes", ImGuiTreeNodeFlags_DefaultOpen)) {
+    const bool rpo_room_locked = host_.rpo_in_room && host_.rpo_in_room();
+    for (const size_t i : tweaks::kMenuOrder) {
+      const tweaks::Tweak& tweak = tweaks::AllTweaks()[i];
+      if (i == tweaks::kHelenaOpera) {
+        ImGui::SeparatorText("Extra costumes");
+        ImGui::TextWrapped(
+            "Added after each character's own costumes. Turning one on also unlocks that character's other costumes. "
+            "Re-enter character select to see the change.");
+        if (rpo_room_locked) {
+          ImGui::TextColored(kNoteColor, "Leave the DOA ONLINE room to change extra costumes.");
+        }
+      }
+      bool on = rex::cvar::Query<bool>(tweak.cvar);
+      // A live tweak is applied to guest memory; an at-load-only one (Alpha-152) is only saved, for the next start.
+      const bool rpo_costume_locked = !tweak.additions.empty() && rpo_room_locked;
+      ImGui::BeginDisabled((!tweak.at_load_only && !host_.guest) || extras_locked || rpo_costume_locked);
+      if (ImGui::Checkbox(tweak.label, &on)) {
+        SetTweak(i, on);
+      }
+      ImGui::EndDisabled();
+      // The game copies her select cell once at boot: the box changes the saved setting, the running game keeps its own.
+      // The running state is asked now, not when the menu was built (before the load it is not known: no note).
+      const tweaks::RestartNote note =
+          i == tweaks::kAlpha152
+              ? tweaks::RestartNoteFor(rex::cvar::Query<bool>(tweak.cvar),
+                                       host_.running_alpha152 ? host_.running_alpha152() : std::nullopt)
+              : tweaks::RestartNote::kNone;
+      if (note != tweaks::RestartNote::kNone) {
+        ImGui::TextColored(kNoteColor, "%s", AlphaRestartNote(note == tweaks::RestartNote::kRunningWith));
+        ImGui::BeginDisabled(extras_locked);
+        if (ImGui::Button("Restart now##alpha152")) {
+          Restart(online_view::Control::kExtras);
+        }
+        ImGui::EndDisabled();
+        if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
+          ImGui::TextColored(kErrorColor, "%s", warning);
+        }
       }
     }
-    bool on = rex::cvar::Query<bool>(tweak.cvar);
-    // A live tweak is applied to guest memory; an at-load-only one (Alpha-152) is only saved, for the next start.
-    const bool rpo_costume_locked = !tweak.additions.empty() && rpo_room_locked;
-    ImGui::BeginDisabled((!tweak.at_load_only && !host_.guest) || extras_locked || rpo_costume_locked);
-    if (ImGui::Checkbox(tweak.label, &on)) {
-      SetTweak(i, on);
+    // Directly under the extra-costume boxes (the loop's last rows): the restart note, always shown, and "Restart now"
+    // while a box is on now that was off at start (its reflection and shadow copies are built only at start-up,
+    // doa4_extras_copies.h). Both values are asked each draw: this menu may be built before the load.
+    for (const char* line : extras_copies::kRestartNote) ImGui::TextDisabled("%s", line);
+    {
+      const int at_start = host_.extras_copies_at_start ? host_.extras_copies_at_start() : -1;
+      const bool opera_now = rex::cvar::Query<bool>(tweaks::AllTweaks()[tweaks::kHelenaOpera].cvar);
+      const bool kimonos_now = rex::cvar::Query<bool>(tweaks::AllTweaks()[tweaks::kKokoroKimonos].cvar);
+      if (extras_copies::ShowRestartButton(at_start, opera_now, kimonos_now)) {
+        ImGui::BeginDisabled(extras_locked);
+        if (ImGui::Button(extras_copies::kRestartButton)) {
+          Restart(online_view::Control::kExtras);
+        }
+        ImGui::EndDisabled();
+        if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
+          ImGui::TextColored(kErrorColor, "%s", warning);
+        }
+      }
     }
+    ImGui::Spacing();
+  }
+
+  if (ImGui::CollapsingHeader("Physics", ImGuiTreeNodeFlags_DefaultOpen)) {
+    // The "Age:" box on its own line, the slider below it. Box off: retail DOA4 for every costume, the slider greyed.
+    // Shown (display only; the hook latches its own): in a session (online, or a replay) the session's box and age
+    // (np::SessionBust), offline this PC's saved ones through this line's rule. Locked in a session like the rest of the
+    // tab (its lock note above covers it), and whenever the session's values are shown, so they are never saved here.
+    if (!session_bust_) session_bust_.emplace(np::SessionBust());  // engaged even when SessionBust has nothing
+    const bool session_shown = session_bust_->has_value();
+    suits::bust::AgeSetting s =
+        session_shown ? **session_bust_
+                      : suits::bust::LineSetting(rex::cvar::Query<int32_t>("doa4_bust_age"),
+                                                 rex::cvar::Query<bool>("doa4_bust_age_on"));
+    ImGui::BeginDisabled(extras_locked || session_shown);
+    if (ImGui::Checkbox("Age:", &s.on)) SaveBustSetting(s);
+    ImGui::BeginDisabled(!s.on);
+    ImGui::SetNextItemWidth(display::MenuPx(kBustAgeSliderWidth, ImGui::GetFontSize()));
+    if (ImGui::SliderInt("##bust_age", &s.age, 1, 99, "%d", ImGuiSliderFlags_AlwaysClamp)) {
+      SetBustSetting(s);  // live while dragging; the toml is saved once, on release
+    }
+    if (ImGui::IsItemDeactivatedAfterEdit()) SaveBustSetting(s);
     ImGui::EndDisabled();
-    // The game copies her select cell once at boot: the box changes the saved setting, the running game keeps its own.
-    // The running state is asked now, not when the menu was built (before the load it is not known: no note).
-    const tweaks::RestartNote note =
-        i == tweaks::kAlpha152
-            ? tweaks::RestartNoteFor(rex::cvar::Query<bool>(tweak.cvar),
-                                     host_.running_alpha152 ? host_.running_alpha152() : std::nullopt)
-            : tweaks::RestartNote::kNone;
-    if (note != tweaks::RestartNote::kNone) {
-      ImGui::TextColored(kNoteColor, "%s", AlphaRestartNote(note == tweaks::RestartNote::kRunningWith));
-      ImGui::BeginDisabled(extras_locked);
-      if (ImGui::Button("Restart now##alpha152")) {
-        Restart(online_view::Control::kExtras);
-      }
-      ImGui::EndDisabled();
-      if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
-        ImGui::TextColored(kErrorColor, "%s", warning);
-      }
-    }
-  }
-  // Directly under the extra-costume boxes (the loop's last rows): the restart note, always shown, and "Restart now"
-  // while a box is on now that was off at start (its reflection and shadow copies are built only at start-up,
-  // doa4_extras_copies.h). Both values are asked each draw: this menu may be built before the load.
-  for (const char* line : extras_copies::kRestartNote) ImGui::TextDisabled("%s", line);
-  {
-    const int at_start = host_.extras_copies_at_start ? host_.extras_copies_at_start() : -1;
-    const bool opera_now = rex::cvar::Query<bool>(tweaks::AllTweaks()[tweaks::kHelenaOpera].cvar);
-    const bool kimonos_now = rex::cvar::Query<bool>(tweaks::AllTweaks()[tweaks::kKokoroKimonos].cvar);
-    if (extras_copies::ShowRestartButton(at_start, opera_now, kimonos_now)) {
-      ImGui::BeginDisabled(extras_locked);
-      if (ImGui::Button(extras_copies::kRestartButton)) {
-        Restart(online_view::Control::kExtras);
-      }
-      ImGui::EndDisabled();
-      if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
-        ImGui::TextColored(kErrorColor, "%s", warning);
-      }
-    }
+    ImGui::EndDisabled();
+    // After EndDisabled, so the tooltip is drawn at full strength (EndDisabled keeps the last item, the slider).
+    ImGui::SetItemTooltip("Breast movement. 18 is the default amount of physics in retail DOA4.");
+    ImGui::Spacing();
   }
 
-  ImGui::SeparatorText("Physics");
-  // The "Age:" box on its own line, the slider below it. Box off: retail DOA4 for every costume, the slider greyed.
-  // Shown (display only; the hook latches its own): in a session (online, or a replay) the session's box and age
-  // (np::SessionBust), offline this PC's saved ones through this line's rule. Locked in a session like the rest of the
-  // tab (its lock note above covers it), and whenever the session's values are shown, so they are never saved here.
-  if (!session_bust_) session_bust_.emplace(np::SessionBust());  // engaged even when SessionBust has nothing
-  const bool session_shown = session_bust_->has_value();
-  suits::bust::AgeSetting s =
-      session_shown ? **session_bust_
-                    : suits::bust::LineSetting(rex::cvar::Query<int32_t>("doa4_bust_age"),
-                                               rex::cvar::Query<bool>("doa4_bust_age_on"));
-  ImGui::BeginDisabled(extras_locked || session_shown);
-  if (ImGui::Checkbox("Age:", &s.on)) SaveBustSetting(s);
-  ImGui::BeginDisabled(!s.on);
-  ImGui::SetNextItemWidth(display::MenuPx(kBustAgeSliderWidth, ImGui::GetFontSize()));
-  if (ImGui::SliderInt("##bust_age", &s.age, 1, 99, "%d", ImGuiSliderFlags_AlwaysClamp)) {
-    SetBustSetting(s);  // live while dragging; the toml is saved once, on release
+  if (ImGui::CollapsingHeader("Imported costumes", ImGuiTreeNodeFlags_DefaultOpen)) {
+    ImGui::SeparatorText("DOAX2 swimsuits");
+    ImGui::TextWrapped("%s", host_.suits_summary.empty() ? "DOAX2 swimsuits: none imported" : host_.suits_summary.c_str());
+    for (const std::string& note : host_.suits_notes) ImGui::TextColored(kErrorColor, "%s", note.c_str());
+    ImGui::TextWrapped("Imported suits come after each character's own and extra costumes.");
+    DrawSuitsImport();
+    DrawDoa2uImport();
   }
-  if (ImGui::IsItemDeactivatedAfterEdit()) SaveBustSetting(s);
-  ImGui::EndDisabled();
-  ImGui::EndDisabled();
-  // After EndDisabled, so the tooltip is drawn at full strength (EndDisabled keeps the last item, the slider).
-  ImGui::SetItemTooltip("Breast movement. 18 is the default amount of physics in retail DOA4.");
-
-  ImGui::SeparatorText("DOAX2 swimsuits");
-  ImGui::TextWrapped("%s", host_.suits_summary.empty() ? "DOAX2 swimsuits: none imported" : host_.suits_summary.c_str());
-  for (const std::string& note : host_.suits_notes) ImGui::TextColored(kErrorColor, "%s", note.c_str());
-  ImGui::TextWrapped("Imported suits come after each character's own and extra costumes.");
-  DrawSuitsImport();
-  DrawDoa2uImport();
 }
 
 // The import (Plan 3, Task 6): choose, import with progress and cancel, the result, and "Restart now" after one that
@@ -2267,109 +2316,119 @@ void MenuDialog::DrawGameTab() {
   // Each section has its own ID scope: the video and speakers parts both have a "Restart now" button, and both show when a
   // render scale and a speakers choice are pending (ImGui's ID-conflict highlight). Wrapping at the call keeps every return
   // path of a section balanced.
-  ImGui::PushID("video");
-  DrawVideoSettings();
-  ImGui::PopID();
-  ImGui::Spacing();
-  ImGui::PushID("speakers");
-  DrawSpeakerSettings();
-  ImGui::PopID();
-  ImGui::SeparatorText("Language");
-  ImGui::PushID("language");
-  DrawLanguageSettings();
-  ImGui::PopID();
-  ImGui::SeparatorText("Start-up");
-  ImGui::PushID("intro");
-  DrawIntroSettings();
-  ImGui::PopID();
-  ImGui::SeparatorText("Discord");
-  ImGui::PushID("discord");
-  DrawDiscordSettings();
-  ImGui::PopID();
-  if (!rpo::live::NameFieldShown(rpo::live::Started())) {
-    ImGui::SeparatorText("Player name");
-    ImGui::PushID("player_name");
-    DrawPlayerNameSettings();
+  if (ImGui::CollapsingHeader("Video", ImGuiTreeNodeFlags_DefaultOpen)) {
+    ImGui::PushID("video");
+    DrawVideoSettings();
     ImGui::PopID();
-  }
-  const std::filesystem::path raw_saved = PathFromUtf8(rex::cvar::Query<std::string>("doa4_game_files"));
-  const std::filesystem::path resolved_saved = portable::ResolveSavedPath(host_.exe_dir, raw_saved);
-  const std::filesystem::path normalized_now =
-      host_.game_files.empty() ? host_.game_files : host_.game_files.lexically_normal();
-  const gamefiles::GameTab tab = gamefiles::DescribeGameTab(
-      normalized_now, host_.game_files_from_command_line, resolved_saved);
-  ImGui::SeparatorText("Game files");
-  ImGui::TextWrapped("%s", Utf8(tab.now).c_str());
-  if (!tab.note.empty()) ImGui::TextWrapped("%s", tab.note.c_str());
-  const bool change_locked = Locked(online_view::Control::kGameChange);
-  ImGui::BeginDisabled(!tab.can_change || !host_.change_game_files || change_locked);
-  if (ImGui::Button("Change...") &&
-      !online_view::Refuse(online_view::Control::kGameChange, SessionLocked(), "change game files", &status_,
-                           [](const std::string& line) { REXLOG_INFO("{}", line); })) {
-    // After this frame, with the menu closed first (the setup screen takes
-    // its place; the menu must not be destroyed while it is drawing).
-    host_.defer([close = host_.close_menu, change = host_.change_game_files] {
-      close();
-      change();
-    });
-  }
-  ImGui::EndDisabled();
-  if (change_locked) {
-    ImGui::SameLine();
-    ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
-  }
-  ImGui::SameLine();
-  if (ImGui::Button("Open folder")) {
-    host_.defer([close = host_.close_menu, dir = tab.now] {
-      close();
-      photo::OpenInExplorer(dir);
-    });
-  }
-  ImGui::TextDisabled("%s", kGameFilesNote);
-  ImGui::SeparatorText("Saves");
-  ImGui::TextWrapped("%s", Utf8(host_.user_data).c_str());
-  ImGui::BeginDisabled(host_.user_data.empty());
-  if (ImGui::Button("Open folder##saves")) {
-    host_.defer([close = host_.close_menu, dir = host_.user_data] {
-      if (close) close();
-      photo::OpenInExplorer(dir);
-    });
-  }
-  ImGui::EndDisabled();
-  if (host_.can_move_portable && host_.move_portable) {
-    const bool session_locked = Locked(online_view::Control::kGameChange);
-    const bool doa2u_busy = host_.doa2u_import && host_.doa2u_import->busy();
-    const bool suits_busy = host_.suits_import && host_.suits_import->busy();
-    const bool move_disabled = session_locked || doa2u_busy || suits_busy;
     ImGui::Spacing();
-    ImGui::BeginDisabled(move_disabled);
-    if (ImGui::Button("Move files into game folder...")) {
-      const auto log_fn = [](const std::string& line) { REXLOG_INFO("{}", line); };
-      if (!online_view::Refuse(online_view::Control::kGameChange, SessionLocked(), "move portable files", &status_,
-                               log_fn) &&
-          !online_view::RefuseRelaunch(doa2u_busy, "move portable files", &status_, log_fn) &&
-          !suits_busy) {
-        const std::string err = host_.move_portable();
-        if (!err.empty()) {
-          status_ = err;
-        } else {
-          status_.clear();
-        }
-      }
+  }
+  if (ImGui::CollapsingHeader("Audio", ImGuiTreeNodeFlags_DefaultOpen)) {
+    ImGui::PushID("speakers");
+    DrawSpeakerSettings();
+    ImGui::PopID();
+    ImGui::Spacing();
+  }
+  if (ImGui::CollapsingHeader("General", ImGuiTreeNodeFlags_DefaultOpen)) {
+    ImGui::SeparatorText("Language");
+    ImGui::PushID("language");
+    DrawLanguageSettings();
+    ImGui::PopID();
+    ImGui::SeparatorText("Start-up");
+    ImGui::PushID("intro");
+    DrawIntroSettings();
+    ImGui::PopID();
+    ImGui::SeparatorText("Discord");
+    ImGui::PushID("discord");
+    DrawDiscordSettings();
+    ImGui::PopID();
+    if (!rpo::live::NameFieldShown(rpo::live::Started())) {
+      ImGui::SeparatorText("Player name");
+      ImGui::PushID("player_name");
+      DrawPlayerNameSettings();
+      ImGui::PopID();
+    }
+    ImGui::Spacing();
+  }
+  if (ImGui::CollapsingHeader("Files & Saves", ImGuiTreeNodeFlags_DefaultOpen)) {
+    const std::filesystem::path raw_saved = PathFromUtf8(rex::cvar::Query<std::string>("doa4_game_files"));
+    const std::filesystem::path resolved_saved = portable::ResolveSavedPath(host_.exe_dir, raw_saved);
+    const std::filesystem::path normalized_now =
+        host_.game_files.empty() ? host_.game_files : host_.game_files.lexically_normal();
+    const gamefiles::GameTab tab = gamefiles::DescribeGameTab(
+        normalized_now, host_.game_files_from_command_line, resolved_saved);
+    ImGui::SeparatorText("Game files");
+    ImGui::TextWrapped("%s", Utf8(tab.now).c_str());
+    if (!tab.note.empty()) ImGui::TextWrapped("%s", tab.note.c_str());
+    const bool change_locked = Locked(online_view::Control::kGameChange);
+    ImGui::BeginDisabled(!tab.can_change || !host_.change_game_files || change_locked);
+    if (ImGui::Button("Change...") &&
+        !online_view::Refuse(online_view::Control::kGameChange, SessionLocked(), "change game files", &status_,
+                             [](const std::string& line) { REXLOG_INFO("{}", line); })) {
+      // After this frame, with the menu closed first (the setup screen takes
+      // its place; the menu must not be destroyed while it is drawing).
+      host_.defer([close = host_.close_menu, change = host_.change_game_files] {
+        close();
+        change();
+      });
     }
     ImGui::EndDisabled();
-    if (session_locked) {
+    if (change_locked) {
+      ImGui::SameLine();
       ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
-    } else if (doa2u_busy || suits_busy) {
-      ImGui::TextColored(kNoteColor, "%s", "Wait for the active costume import to finish.");
     }
-    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-    ImGui::TextWrapped("%s",
-                       "Restarts into the move screen so no game files are in use. Photos stay in Pictures/DOA4.");
-    ImGui::PopStyleColor();
-    if (host_.extras) {
-      if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
-        ImGui::TextColored(kErrorColor, "%s", warning);
+    ImGui::SameLine();
+    if (ImGui::Button("Open folder")) {
+      host_.defer([close = host_.close_menu, dir = tab.now] {
+        close();
+        photo::OpenInExplorer(dir);
+      });
+    }
+    ImGui::TextDisabled("%s", kGameFilesNote);
+    ImGui::SeparatorText("Saves");
+    ImGui::TextWrapped("%s", Utf8(host_.user_data).c_str());
+    ImGui::BeginDisabled(host_.user_data.empty());
+    if (ImGui::Button("Open folder##saves")) {
+      host_.defer([close = host_.close_menu, dir = host_.user_data] {
+        if (close) close();
+        photo::OpenInExplorer(dir);
+      });
+    }
+    ImGui::EndDisabled();
+    if (host_.can_move_portable && host_.move_portable) {
+      const bool session_locked = Locked(online_view::Control::kGameChange);
+      const bool doa2u_busy = host_.doa2u_import && host_.doa2u_import->busy();
+      const bool suits_busy = host_.suits_import && host_.suits_import->busy();
+      const bool move_disabled = session_locked || doa2u_busy || suits_busy;
+      ImGui::Spacing();
+      ImGui::BeginDisabled(move_disabled);
+      if (ImGui::Button("Move files into game folder...")) {
+        const auto log_fn = [](const std::string& line) { REXLOG_INFO("{}", line); };
+        if (!online_view::Refuse(online_view::Control::kGameChange, SessionLocked(), "move portable files", &status_,
+                                 log_fn) &&
+            !online_view::RefuseRelaunch(doa2u_busy, "move portable files", &status_, log_fn) &&
+            !suits_busy) {
+          const std::string err = host_.move_portable();
+          if (!err.empty()) {
+            status_ = err;
+          } else {
+            status_.clear();
+          }
+        }
+      }
+      ImGui::EndDisabled();
+      if (session_locked) {
+        ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
+      } else if (doa2u_busy || suits_busy) {
+        ImGui::TextColored(kNoteColor, "%s", "Wait for the active costume import to finish.");
+      }
+      ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+      ImGui::TextWrapped("%s",
+                         "Restarts into the move screen so no game files are in use. Photos stay in Pictures/DOA4.");
+      ImGui::PopStyleColor();
+      if (host_.extras) {
+        if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
+          ImGui::TextColored(kErrorColor, "%s", warning);
+        }
       }
     }
   }

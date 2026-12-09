@@ -168,10 +168,11 @@ std::string Doa2uImportDisabledWhy(const Doa2uImportGate& gate);
 // window's right edge (the menu-width design's failure). Release Task 3 fix round 1 (T3-R3): join_host_note is left
 // out while join_host_note_wraps (drawn wrapped inside a DOA ONLINE room), and rpo_line (always wrapped) never measured.
 std::vector<const std::string*> UnwrappedNotes(const View& v);
-// The release notes page for the button: "https://github.com/" + repo + "/releases" when repo is "owner/name" (exactly one
-// '/', both sides non-empty, every other character in [A-Za-z0-9._-]); else "" (the button is then disabled). The string
-// goes to the OS (ShellExecuteW on Windows, SDL_OpenURL on Linux), so the character check is a guard: nothing but a
-// fixed GitHub releases URL, with no spaces, quotes, '&' or a scheme of its own, can reach it.
+// The repository page ("https://github.com/" + repo) and releases page (".../releases") when repo is "owner/name"
+// (exactly one '/', both sides non-empty, every other character in [A-Za-z0-9._-]); else "" (the button is then
+// hidden/disabled). The string goes to the OS (ShellExecuteW on Windows, SDL_OpenURL on Linux), so the character check
+// is a guard: nothing but a fixed GitHub URL, with no spaces, quotes, '&' or a scheme of its own, can reach it.
+std::string RepoPageUrl(std::string_view repo);
 std::string ReleasesPageUrl(std::string_view repo);
 
 // The one notion of "locked": this process is in a session, or its lobby is Starting / Restarting into one (the

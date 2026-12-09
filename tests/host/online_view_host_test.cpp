@@ -1247,6 +1247,14 @@ static void TestReleasesPageUrl() {
   }
 }
 
+static void TestRepoPageUrl() {
+  CHECK_EQ(RepoPageUrl("dwreckgg/doa4-online"), "https://github.com/dwreckgg/doa4-online");
+  CHECK_EQ(RepoPageUrl("owner.1/repo_2-x"), "https://github.com/owner.1/repo_2-x");
+  for (const char* bad : {"", "noslash", "/repo", "owner/", "a/b/c", "a/b?x=1", "a/b&calc", "a/b c"}) {
+    CHECK_EQ(RepoPageUrl(bad), "");
+  }
+}
+
 // A code that arrives by the Paste buttons or Ctrl+V loses its whitespace (the user, 2026-11-11): spaces, tabs, line
 // breaks, other control characters, no-break space U+00A0, zero-width space U+200B, BOM U+FEFF; nothing else.
 static void TestCodeSpaces() {
@@ -1559,6 +1567,7 @@ int main() {
   TestReleaseNotesButton();
   TestUnwrappedNotes();
   TestReleasesPageUrl();
+  TestRepoPageUrl();
   TestQuitConfirmLines();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
