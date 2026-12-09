@@ -35,8 +35,7 @@ GuestBytes Guest(uint8_t* base) {
 }
 
 bool SessionActive() {
-  static const bool offline_stand_in = np::TestSwitch("DOA4_EXTRAS_REQUEST") != nullptr;
-  return np::Online() || np::Replaying() || (np::Active() && !offline_stand_in);
+  return np::Online() || np::Replaying() || np::Active();
 }
 
 }  // namespace
