@@ -955,6 +955,73 @@ static void TestLinuxRealTarAndCurl() {
 #endif
 }
 
+static void TestWindowsArchiveFlow() {
+  const std::string tag = "alpha-v0.4.25";
+  const std::string zip_name = "DOA4-" + tag + "-Windows-x64.zip";
+  const std::string json =
+      "[" + Release(tag, {zip_name, up::kWindowsSumsName, "DOA4-" + tag + "-Linux-x64.tar.gz", up::kLinuxSumsName}) + "]";
+  const std::string fake_zip = "FAKE-WIN-ZIP-0425";
+  const std::string outer_sums = HashBytes(fake_zip) + "  " + zip_name + "\n";
+  const std::string inner_sums = std::string(kShaAbc) + "  dead_or_alive_4.exe\n" +
+                                 std::string(kShaAbc) + "  rexapp.dll\n" +
+                                 std::string(kShaAbc) + "  TracyClient.dll\n";
+  const std::string base = "https://github.com/o/r/releases/download/" + tag + "/";
+
+  // 1. Corrupted zip is refused before extract_zip runs
+  {
+    up::ResetForTest();
+    FakeHttp h;
+    h.bodies[kApi] = json;
+    h.bodies[base + up::kWindowsSumsName] = outer_sums;
+    h.bodies[base + zip_name] = "CORRUPT";
+    const fs::path d = GameDir("win_arch_corrupt");
+    const auto d0 = Snapshot(d);
+    bool extracted = false;
+    up::Env env = MakeEnv(h, d, "alpha-v0.4.24");
+    env.channel = "alpha";
+    env.platform = up::Platform::kWindows;
+    env.may_install = true;
+    env.extract_zip = [&](const fs::path&, const fs::path&, std::string*) {
+      extracted = true;
+      return true;
+    };
+    const up::Result r = up::CheckAndUpdate(up::Request{}, env);
+    CHECK(!r.ok && !extracted);
+    ExpectUnchanged("corrupt windows archive", d, d0);
+  }
+
+  // 2. Valid archive downloads only 3 URLs (no loose DLLs), unpacks, swaps, refreshes SHA256SUMS.txt
+  {
+    up::ResetForTest();
+    FakeHttp h;
+    h.bodies[kApi] = json;
+    h.bodies[base + up::kWindowsSumsName] = outer_sums;
+    h.bodies[base + zip_name] = fake_zip;
+    const fs::path d = GameDir("win_arch_ok");
+    Write(d / "SHA256SUMS.txt", "stale\n");
+    up::Env env = MakeEnv(h, d, "alpha-v0.4.24");
+    env.channel = "alpha";
+    env.platform = up::Platform::kWindows;
+    env.may_install = true;
+    env.extract_zip = [&](const fs::path&, const fs::path& dest, std::string*) {
+      for (int i = 0; i < 3; ++i) Write(dest / kTestFiles[i], "abc");
+      Write(dest / "SHA256SUMS.txt", inner_sums);
+      return true;
+    };
+    const up::Result r = up::CheckAndUpdate(up::Request{}, env);
+    CHECK(r.ok);
+    CHECK_EQ(r.tag, tag);
+    CHECK_EQ(r.message, up::UpdatedText(tag, false));
+    CHECK(h.asked.size() == 3);
+    for (int i = 0; i < 3; ++i) CHECK(Holds(d / kTestFiles[i], "abc"));
+    for (int i = 0; i < 3; ++i) CHECK(Holds(WithSuffix(d, i, ".old"), kOld[i]));
+    CHECK(Holds(d / "SHA256SUMS.txt", inner_sums));
+    CHECK(!Exists(d / up::kStagingName));
+    CHECK(up::RestartPending());
+  }
+  up::ResetForTest();
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::error_code ec;
@@ -980,6 +1047,7 @@ int main() {
   TestHttpParsing();
   TestLinuxChooseAndNames();
   TestLinuxUpdateFlow();
+  TestWindowsArchiveFlow();
   TestLinuxSymlinkSwapAndRollback();
   TestLinuxRealTarAndCurl();
   fs::remove_all(g_root, ec);

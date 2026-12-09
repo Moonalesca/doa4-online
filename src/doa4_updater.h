@@ -47,6 +47,7 @@ inline constexpr int kFileCount = 21;
 inline constexpr const char* kRequiredAssets[] = {"dead_or_alive_4.exe", "rexapp.dll", "SHA256SUMS.txt"};
 inline constexpr size_t kMaxManifestFiles = 128;
 inline constexpr const char* kSumsName = "SHA256SUMS.txt";
+inline constexpr const char* kWindowsSumsName = "SHA256SUMS-windows.txt";
 inline constexpr const char* kLinuxSumsName = "SHA256SUMS-linux.txt";
 // The folder beside the exe the downloads go to (removed after every check, and at start).
 inline constexpr const char* kStagingName = "update_new";
@@ -100,6 +101,10 @@ using Sink = std::function<bool(const char* data, size_t n)>;  // false = stop t
 struct Env {
   // GET `url` over HTTPS: the body goes to `sink`; false with *error set when it failed. `api`: the GitHub API request.
   std::function<bool(const std::string& url, bool api, const Sink& sink, std::string* error)> get;
+  // Windows archive updates: extracts SHA256SUMS.txt and .exe/.dll files from a verified .zip archive into `dest_dir`;
+  // false with *error set on failure.
+  std::function<bool(const std::filesystem::path& archive, const std::filesystem::path& dest_dir, std::string* error)>
+      extract_zip;
   // Linux only: extracts a verified .tar.gz release archive into `dest_dir`; false with *error set on failure.
   std::function<bool(const std::filesystem::path& archive, const std::filesystem::path& dest_dir, std::string* error)>
       extract_tar;
@@ -191,6 +196,8 @@ struct Sums {
 Sums ParseSums(std::string_view text);
 // Plain basename (no path separators, no "..", no leading ".", printable ASCII) ending in .exe or .dll.
 bool ValidUpdateFileName(std::string_view name);
+// Extracts SHA256SUMS.txt and top-level .exe/.dll entries from a verified Windows release zip into `dest_dir`.
+bool ExtractWindowsZip(const std::filesystem::path& archive, const std::filesystem::path& dest_dir, std::string* error);
 // Plain basename for Linux release binaries/runtime libraries (dead_or_alive_4, librex*.so*, libSDL3.so*, etc.).
 bool ValidLinuxUpdateFileName(std::string_view name);
 // Pure URL & HTTP response-head helpers used by LinuxHttpGet (host-tested on all platforms).

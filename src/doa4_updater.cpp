@@ -623,21 +623,37 @@ bool Download(const Env& env, const std::string& url, const fs::path& path, uint
 
 Choice Choose(std::string_view json, std::string_view channel, std::string_view current, Platform platform) {
   Choice c;
-  std::vector<std::string_view> required;
-  if (platform == Platform::kLinux) {
-    required.push_back(kLinuxSumsName);
-  } else {
-    for (const char* f : kRequiredAssets) required.push_back(f);
-  }
   np::rules::ReleasePick pick;
-  if (!np::rules::PickRelease(json, channel, required, &pick)) {
-    c.message = "No " + std::string(channel) + " release found yet";
-    return c;
-  }
   if (platform == Platform::kLinux) {
+    std::vector<std::string_view> required = {kLinuxSumsName};
+    if (!np::rules::PickRelease(json, channel, required, &pick)) {
+      c.message = "No " + std::string(channel) + " release found yet";
+      return c;
+    }
     const std::string tar_name = "DOA4-" + pick.tag + "-Linux-x64.tar.gz";
     if (pick.all_asset_urls.find(tar_name) == pick.all_asset_urls.end()) {
       c.message = "No " + std::string(channel) + " Linux release archive found yet";
+      return c;
+    }
+  } else {
+    // Windows: accept both archive releases (DOA4-<tag>-Windows-x64.zip + SHA256SUMS-windows.txt, v0.4.25+)
+    // and legacy loose-asset releases (dead_or_alive_4.exe + rexapp.dll + SHA256SUMS.txt), preferring archive on equal tag.
+    std::vector<std::string_view> zip_req = {kWindowsSumsName};
+    std::vector<std::string_view> loose_req;
+    for (const char* f : kRequiredAssets) loose_req.push_back(f);
+    np::rules::ReleasePick zip_pick, loose_pick;
+    const bool have_zip_sums = np::rules::PickRelease(json, channel, zip_req, &zip_pick);
+    const bool have_zip =
+        have_zip_sums && zip_pick.all_asset_urls.find("DOA4-" + zip_pick.tag + "-Windows-x64.zip") !=
+                             zip_pick.all_asset_urls.end();
+    const bool have_loose = np::rules::PickRelease(json, channel, loose_req, &loose_pick);
+    if (have_zip && (!have_loose || np::rules::CompareVersions(zip_pick.tag, loose_pick.tag) >= 0)) {
+      pick = std::move(zip_pick);
+    } else if (have_loose) {
+      pick = std::move(loose_pick);
+    } else {
+      c.message = have_zip_sums ? ("No " + std::string(channel) + " Windows release archive found yet")
+                                : ("No " + std::string(channel) + " release found yet");
       return c;
     }
   }
@@ -1118,6 +1134,9 @@ Env GameEnv() {
   Env e;
 #if defined(_WIN32)
   e.get = WinHttpGet;
+#if !defined(DOA4_UPDATER_HOST_TEST) || defined(DOA4_UPDATER_WITH_ZIP)
+  e.extract_zip = ExtractWindowsZip;
+#endif
 #else
   e.get = LinuxHttpGet;
   e.extract_tar = LinuxExtractTar;
@@ -1277,21 +1296,75 @@ Result CheckAndUpdate(const Request& request, const Env& env) {
     std::vector<std::string> names;
     if (const std::string err = ValidateManifest(parsed, &names, Platform::kLinux); !err.empty()) return fail(err);
   } else {
-    // Download SHA256SUMS.txt first: it is the manifest of every .exe/.dll this release ships.
-    {
-      const auto url = c.urls.find(kSumsName);
-      std::string why = url == c.urls.end() ? "no download address" : "";
-      if (why.empty()) Download(env, url->second, staging / kSumsName, kMaxSumsBytes, &sums, &why);
-      if (!why.empty()) return fail("could not download " + std::string(kSumsName) + " (" + why + "); nothing was changed");
-    }
-    const Sums parsed = ParseSums(sums);
-    std::vector<std::string> names;
-    if (const std::string err = ValidateManifest(parsed, &names, Platform::kWindows); !err.empty()) return fail(err);
-    for (const std::string& name : names) {
-      const auto url = c.urls.find(name);
-      std::string why = url == c.urls.end() ? "no download address" : "";
-      if (why.empty()) Download(env, url->second, staging / name, env.max_file_bytes, nullptr, &why);
-      if (!why.empty()) return fail("could not download " + name + " (" + why + "); nothing was changed");
+    const std::string zip_name = "DOA4-" + c.tag + "-Windows-x64.zip";
+    const bool use_zip = c.urls.find(kWindowsSumsName) != c.urls.end() && c.urls.find(zip_name) != c.urls.end();
+    if (use_zip) {
+      std::string outer_sums;
+      {
+        const auto url = c.urls.find(kWindowsSumsName);
+        std::string why = url == c.urls.end() ? "no download address" : "";
+        if (why.empty()) Download(env, url->second, staging / kWindowsSumsName, kMaxSumsBytes, &outer_sums, &why);
+        if (!why.empty())
+          return fail("could not download " + std::string(kWindowsSumsName) + " (" + why + "); nothing was changed");
+      }
+      const Sums parsed_outer = ParseSums(outer_sums);
+      const auto cnt = parsed_outer.count.find(zip_name);
+      const auto want_zip_hex = parsed_outer.hex.find(zip_name);
+      if (cnt == parsed_outer.count.end() || cnt->second != 1 || want_zip_hex == parsed_outer.hex.end())
+        return fail(zip_name + " has no valid line in " + std::string(kWindowsSumsName) + "; nothing was changed");
+      {
+        const auto url = c.urls.find(zip_name);
+        std::string why = url == c.urls.end() ? "no download address" : "";
+        if (why.empty()) Download(env, url->second, staging / zip_name, env.max_file_bytes, nullptr, &why);
+        if (!why.empty()) return fail("could not download " + zip_name + " (" + why + "); nothing was changed");
+      }
+      {
+        std::string sha_err;
+        const std::string got_zip_hex = Sha256File(staging / zip_name, &sha_err);
+        if (got_zip_hex.empty() || got_zip_hex != want_zip_hex->second)
+          return fail("the downloaded " + zip_name + " does not match " + std::string(kWindowsSumsName) +
+                      " (a broken download?); nothing was changed");
+      }
+      swap_src = staging / "unpacked";
+      fs::create_directories(swap_src, ec);
+      if (ec) return fail("cannot create unpack folder (" + ec.message() + "); nothing was changed");
+      std::string zip_err;
+      if (!env.extract_zip || !env.extract_zip(staging / zip_name, swap_src, &zip_err))
+        return fail("could not unpack " + zip_name + " (" + (zip_err.empty() ? std::string("failed") : zip_err) +
+                    "); nothing was changed");
+      std::error_code sums_ec;
+      const fs::path inner_sums_path = swap_src / kSumsName;
+      const fs::file_status st = fs::symlink_status(inner_sums_path, sums_ec);
+      if (sums_ec || fs::is_symlink(st) || !fs::is_regular_file(st))
+        return fail("archive is missing " + std::string(kSumsName) + "; nothing was changed");
+      const uintmax_t sums_size = fs::file_size(inner_sums_path, sums_ec);
+      if (sums_ec || sums_size > kMaxSumsBytes)
+        return fail(std::string(kSumsName) + " in archive is larger than " + SizeText(kMaxSumsBytes) +
+                    "; nothing was changed");
+      std::ifstream in_sums(inner_sums_path, std::ios::binary);
+      if (!in_sums) return fail("archive is missing " + std::string(kSumsName) + "; nothing was changed");
+      sums.assign(std::istreambuf_iterator<char>(in_sums), std::istreambuf_iterator<char>());
+      const Sums parsed = ParseSums(sums);
+      std::vector<std::string> names;
+      if (const std::string err = ValidateManifest(parsed, &names, Platform::kWindows); !err.empty()) return fail(err);
+    } else {
+      // Legacy loose-asset release: download SHA256SUMS.txt first, then every validated .exe/.dll listed in it.
+      {
+        const auto url = c.urls.find(kSumsName);
+        std::string why = url == c.urls.end() ? "no download address" : "";
+        if (why.empty()) Download(env, url->second, staging / kSumsName, kMaxSumsBytes, &sums, &why);
+        if (!why.empty())
+          return fail("could not download " + std::string(kSumsName) + " (" + why + "); nothing was changed");
+      }
+      const Sums parsed = ParseSums(sums);
+      std::vector<std::string> names;
+      if (const std::string err = ValidateManifest(parsed, &names, Platform::kWindows); !err.empty()) return fail(err);
+      for (const std::string& name : names) {
+        const auto url = c.urls.find(name);
+        std::string why = url == c.urls.end() ? "no download address" : "";
+        if (why.empty()) Download(env, url->second, staging / name, env.max_file_bytes, nullptr, &why);
+        if (!why.empty()) return fail("could not download " + name + " (" + why + "); nothing was changed");
+      }
     }
   }
   DeleteOldFiles(dir);  // leftovers of an earlier update that are no longer in use

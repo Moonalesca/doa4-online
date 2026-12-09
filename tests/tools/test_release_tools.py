@@ -195,33 +195,43 @@ def test_stage_exact_set(root):
     build = make_build(root)
     code, text, out = stage(root, build)
     check(code == 0, f"stage: exit {code}\n{text}")
-    want = sorted(GAME_FILES + ["SHA256SUMS.txt", NOTICES, ZIP, "DOA4-launcher.zip"])
+    outer_sums_name = "SHA256SUMS-windows.txt"
+    bridge = bool(getattr(load("release_stage"), "BRIDGE_LOOSE_ASSETS", False))
+    want = sorted([ZIP, outer_sums_name, "DOA4-launcher.zip"] + (GAME_FILES + ["SHA256SUMS.txt", NOTICES] if bridge else []))
     check(staged_names(out) == want, f"stage: the staging set is exactly {want}: {staged_names(out)}")
-    for name, data in contents().items():
-        p = os.path.join(out, name)
-        check(os.path.isfile(p) and read(p) == data, f"stage: {name} is a byte copy of the build's")
-    # SHA256SUMS: one line per game file, '<lower hex>  <name>', in the order exe, rexruntime, Tracy; the oracle is hashlib
-    want_sums = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in contents().items())
-    sums = read(os.path.join(out, "SHA256SUMS.txt")) if os.path.isfile(os.path.join(out, "SHA256SUMS.txt")) else b""
-    check(sums == want_sums.encode("ascii"), f"stage: SHA256SUMS.txt is hashlib's three lines\n{sums!r}\nwant\n{want_sums!r}")
-    check(sums.count(b"\n") == len(GAME_FILES) and b"\r" not in sums, f"stage: SHA256SUMS.txt has exactly {len(GAME_FILES)} LF lines (no line for the zips): {sums!r}")
-    # the zip: the three, SHA256SUMS.txt, the notices, README-netplay.txt and recomplauncher.json, nothing else; each
-    # member equal to the staged file
+    # Outer SHA256SUMS-windows.txt: one LF line hashing the zip
     zp = os.path.join(out, ZIP)
+    outer_sums = read(os.path.join(out, outer_sums_name)) if os.path.isfile(os.path.join(out, outer_sums_name)) else b""
+    want_outer = f"{hashlib.sha256(read(zp)).hexdigest()}  {ZIP}\n".encode("ascii") if os.path.isfile(zp) else b""
+    check(outer_sums == want_outer and outer_sums.count(b"\n") == 1 and b"\r" not in outer_sums,
+          f"stage: {outer_sums_name} hashes {ZIP}\n{outer_sums!r}\nwant\n{want_outer!r}")
+    # the zip: all GAME_FILES, inner SHA256SUMS.txt, the notices, README-netplay.txt and recomplauncher.json, nothing else
     members = {}
     if os.path.isfile(zp):
         with zipfile.ZipFile(zp) as z:
             members = {i.filename: z.read(i) for i in z.infolist()}
     want_members = sorted(GAME_FILES + ["SHA256SUMS.txt", NOTICES, "README-netplay.txt", RL_JSON])
     check(sorted(members) == want_members, f"stage: zip members exactly {want_members}: {sorted(members)}")
-    for name in GAME_FILES + ["SHA256SUMS.txt"]:
-        p = os.path.join(out, name)
-        check(name in members and os.path.isfile(p) and members[name] == read(p), f"stage: zip member {name} equals the staged file")
-    # R4-2: the BSD notice duty: THIRD_PARTY_NOTICES.md (the repository's own file) is staged and is in the zip, byte for byte
+    for name, data in contents().items():
+        check(name in members and members[name] == data, f"stage: zip member {name} is a byte copy of the build's")
+        if bridge:
+            p = os.path.join(out, name)
+            check(os.path.isfile(p) and read(p) == data, f"stage (bridge): loose {name} equals the build's")
+    # Inner SHA256SUMS.txt: one line per game file, '<lower hex>  <name>', LF, in GAME_FILES order
+    want_sums = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in contents().items())
+    sums = members.get("SHA256SUMS.txt", b"")
+    check(sums == want_sums.encode("ascii"), f"stage: inner SHA256SUMS.txt matches hashlib\n{sums!r}\nwant\n{want_sums!r}")
+    check(sums.count(b"\n") == len(GAME_FILES) and b"\r" not in sums, f"stage: inner SHA256SUMS.txt has exactly {len(GAME_FILES)} LF lines: {sums!r}")
+    if bridge:
+        loose_sums = read(os.path.join(out, "SHA256SUMS.txt")) if os.path.isfile(os.path.join(out, "SHA256SUMS.txt")) else b""
+        check(loose_sums == sums, "stage (bridge): loose SHA256SUMS.txt matches inner SHA256SUMS.txt")
+    # R4-2: the BSD notice duty: THIRD_PARTY_NOTICES.md (the repository's own file) is in the zip, byte for byte
     notices = read(os.path.join(REPO, NOTICES))
     check(len(notices) > 100, f"stage: the repository's {NOTICES} is a real file ({len(notices)} bytes)")
-    check(os.path.isfile(os.path.join(out, NOTICES)) and read(os.path.join(out, NOTICES)) == notices, f"stage: staged {NOTICES} is the repository's file")
     check(members.get(NOTICES) == notices, f"stage: zip member {NOTICES} is the repository's file")
+    if bridge:
+        check(os.path.isfile(os.path.join(out, NOTICES)) and read(os.path.join(out, NOTICES)) == notices,
+              f"stage (bridge): loose {NOTICES} is the repository's file")
     # the notices of the ported code (P3D-12): numpy (BSD-3), CPython (PSF-2.0) and the libm of Plan 2 (musl), each by name
     for needle in ("numpy", "Python Software Foundation", "musl"):
         check(needle in notices.decode("utf-8", "replace"), f"stage: {NOTICES} names {needle!r}")
@@ -243,14 +253,15 @@ def test_stage_exact_set(root):
     for needle in ("Thirty-one", "Twenty-nine", "## 0."):
         check(needle not in readme, f"stage: README-netplay.txt has no {needle!r} (another version's section)\n{readme}")
     check(b"\r\n" in raw and b"\n" not in raw.replace(b"\r\n", b""), f"stage: README-netplay.txt has CRLF line ends only\n{raw!r}")
-    lp =os.path.join(out, "DOA4-launcher.zip")
+    lp = os.path.join(out, "DOA4-launcher.zip")
     check(os.path.isfile(lp) and read(lp) == b"PK launcher stand-in", "stage: DOA4-launcher.zip is a copy of --launcher-zip")
 
 
 def test_stage_without_launcher(root):
     build = make_build(root, decoys=False)
     code, text, out = stage(root, build, launcher=False)
-    want = sorted(GAME_FILES + ["SHA256SUMS.txt", NOTICES, ZIP])
+    bridge = bool(getattr(load("release_stage"), "BRIDGE_LOOSE_ASSETS", False))
+    want = sorted([ZIP, "SHA256SUMS-windows.txt"] + (GAME_FILES + ["SHA256SUMS.txt", NOTICES] if bridge else []))
     check(code == 0 and staged_names(out) == want, f"stage without --launcher-zip: exit {code}, {staged_names(out)}\n{text}")
 
 
@@ -439,7 +450,8 @@ def test_stage_refuses_a_test_build_exe(root):
     build = make_build(sub)
     write(os.path.join(build, EXE), with_release(exe_with(marker[:-1], 5000, size)))
     code, text, out = stage(sub, build)
-    check(code == 0 and EXE in staged_names(out), f"stage, an exe with the marker less one byte: staged: exit {code}\n{text}")
+    check(code == 0 and ZIP in staged_names(out) and EXE in zip_members(out),
+          f"stage, an exe with the marker less one byte: staged: exit {code}\n{text}")
 
 
 def release_refused(code, text, out):
@@ -474,7 +486,8 @@ def test_stage_requires_the_release_marker(root):
     build = make_build(sub)
     write(os.path.join(build, EXE), exe_with(rel, (1 << 20) - 10, size))
     code, text, out = stage(sub, build)
-    check(code == 0 and EXE in staged_names(out), f"stage, the release marker across 1 MiB: staged: exit {code}\n{text}")
+    check(code == 0 and ZIP in staged_names(out) and EXE in zip_members(out),
+          f"stage, the release marker across 1 MiB: staged: exit {code}\n{text}")
     # (the --doa2u row of the release-0.3.9 line went with the option: since the importer download plan release_stage
     # stages no doa2u/ tree, so the exe check above covers every release)
 
@@ -3126,9 +3139,12 @@ def test_stage_no_doa2u_option(root):
         check(code == 2 and args[0] in text and staged_names(out) == [],
               f"stage {args[0]}: an unknown option (exit 2), nothing staged: exit {code}\n{text}")
     code, text, out = stage(root, build, launcher=False, out_name="plain")
-    sums = read(os.path.join(out, "SHA256SUMS.txt")) if os.path.isfile(os.path.join(out, "SHA256SUMS.txt")) else b""
-    check(code == 0 and sums.count(b"\n") == len(GAME_FILES) and len(sums.split(b"\n")) == len(GAME_FILES) + 1,
-          f"stage: SHA256SUMS.txt has exactly {len(GAME_FILES)} lines: exit {code}\n{sums!r}")
+    sums = zip_members(out).get("SHA256SUMS.txt", b"")
+    bridge = bool(getattr(load("release_stage"), "BRIDGE_LOOSE_ASSETS", False))
+    want_plain = sorted([ZIP, "SHA256SUMS-windows.txt"] + (GAME_FILES + ["SHA256SUMS.txt", NOTICES] if bridge else []))
+    check(code == 0 and staged_names(out) == want_plain
+          and sums.count(b"\n") == len(GAME_FILES) and len(sums.split(b"\n")) == len(GAME_FILES) + 1,
+          f"stage: inner SHA256SUMS.txt has exactly {len(GAME_FILES)} lines and staging matches expected set: exit {code}\n{sums!r}")
 
 
 def test_asset_gate_all_options(root):
@@ -3267,13 +3283,18 @@ def test_stage_recomplauncher_json(root):
         check(doc.get("saves") == want_saves, f"stage: {RL_JSON} saves is exactly {want_saves}: {doc.get('saves')!r}")
         program = (doc.get("start") or {}).get("program") or [None]
         check(program[0] in GAME_FILES, f"stage: {RL_JSON} start.program[0] {program[0]!r} is one of {GAME_FILES}")
-    # every name our own updater fetches (updater::kFiles) and SHA256SUMS.txt stay loose staged files
+    # Windows release staging always stages the zip + SHA256SUMS-windows.txt (and loose bridge files while
+    # BRIDGE_LOOSE_ASSETS is True for 0.4.25); every name updater::kFiles expects and inner SHA256SUMS.txt live in the zip.
     header = read(os.path.join(REPO, "src", "doa4_updater.h")).decode("utf-8")
     m = re.search(r"kFiles\[\]\s*=\s*\{([^}]*)\}", header)
     kfiles = re.findall(r'"([^"]+)"', m.group(1)) if m else []
-    check(sorted(kfiles) == sorted(GAME_FILES), f"stage: updater::kFiles is the three game files: {kfiles}")
+    check(sorted(kfiles) == sorted(GAME_FILES), f"stage: updater::kFiles matches GAME_FILES: {kfiles}")
+    bridge = bool(getattr(load("release_stage"), "BRIDGE_LOOSE_ASSETS", False))
+    want_staged = sorted([ZIP, "SHA256SUMS-windows.txt"] + (GAME_FILES + ["SHA256SUMS.txt", NOTICES] if bridge else []))
+    check(staged_names(out) == want_staged,
+          f"stage: staging matches expected set (bridge={bridge}): {staged_names(out)}")
     for name in kfiles + ["SHA256SUMS.txt"]:
-        check(os.path.isfile(os.path.join(out, name)), f"stage: {name} is a loose staged file: {staged_names(out)}")
+        check(name in members, f"stage: {name} is inside {ZIP}: {sorted(members)}")
 
 
 def test_stage_never_ships_the_toml(root):
