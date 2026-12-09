@@ -48,7 +48,7 @@ PortableDialog::PortableDialog(rex::ui::IUISystem* ui, PortableHost host)
 }
 
 PortableDialog::~PortableDialog() {
-  const bool moving = stage_ == Stage::kMoving;
+  const bool moving = stage_ == Stage::kMoving && !finish_sent_;
   cancel_.store(true, std::memory_order_release);
   if (alive_) {
     *alive_ = false;
@@ -276,6 +276,7 @@ void PortableDialog::DrawChoose() {
     extra_needed = (std::numeric_limits<uint64_t>::max)();
   } else if (cross_volume_bytes > 0) {
     if (cross_volume_bytes > (std::numeric_limits<uint64_t>::max)() - portable::kSpaceSlack) {
+      overflow = true;
       extra_needed = (std::numeric_limits<uint64_t>::max)();
     } else {
       extra_needed = cross_volume_bytes + portable::kSpaceSlack;
@@ -283,8 +284,9 @@ void PortableDialog::DrawChoose() {
   }
 
   const bool enough_space =
-      extra_needed == 0 ||
-      (host_.plan.free_bytes.has_value() && *host_.plan.free_bytes >= extra_needed);
+      !overflow &&
+      (extra_needed == 0 ||
+       (host_.plan.free_bytes.has_value() && *host_.plan.free_bytes >= extra_needed));
 
   if (extra_needed > 0) {
     std::string space = "Extra space needed during move: " + setup::FormatGB(extra_needed);
