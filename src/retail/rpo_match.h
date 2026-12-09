@@ -705,4 +705,58 @@ inline bool AcceptTagStageMagic(uint8_t magic, TagStageKind local_kind) {
   return false;
 }
 
+// 6. Spectator smoothness under packet loss (sub_8243ADF8, sub_824395E0, and rpo_carrier staggered resend):
+//    Retail DOA4 sends one 669-byte (0x29D) type-0x10 kind 4/5 spectator block every 6 frames (100 ms) into a
+//    4-slot ring (0x833F9F00). Under packet loss:
+//      - sub_8243ADF8 stalls for 24 frames (400 ms) on any missing slot even when future slots are already filled,
+//        which also lets subsequent packets collide and trigger a 500 ms full-ring wipe in sub_824395E0.
+//      - sub_824395E0 (loc_82439720) rewinds cur_chunk backward onto an already-played chunk if a late duplicate
+//        arrives while cur_chunk is not playing, jerking playback backward and overwriting a future slot.
+inline constexpr size_t kSpectatorBlockSize = 0x29Du;       // 669 bytes
+inline constexpr uint32_t kSpectatorSkipGraceFrames = 4u;   // ~83 ms grace (frame 0..4) before skipping missing chunk
+
+struct SpectatorBlockInfo {
+  uint64_t sender_id = 0;   // +0x0D u64 BE
+  uint32_t stream_key = 0;  // +0x15 u32 BE
+  uint32_t kind = 0;        // +0x1D u32 BE & 0x7FFFFFFF (4 or 5)
+  uint32_t block_seq = 0;   // +0x21 u32 BE
+  uint64_t group_head = 0;  // +0x27D u64 BE
+};
+
+// Parses a plain retail DOA4 type-0x10 kind 4/5 spectator frame block (669 bytes). Returns nullopt for any
+// non-spectator packet, stream-close (kind 10), viewer-group table (kind 11), or malformed header length.
+std::optional<SpectatorBlockInfo> ParseSpectatorBlock(std::span<const uint8_t> datagram);
+
+struct SpectatorRingView {
+  uint32_t state = 0;          // 0x833F9F00 (5 = spectating)
+  uint32_t cur_chunk = 0;      // 0x833F9F04
+  uint32_t sub_frame = 0;      // 0x833F9F08
+  uint32_t record_idx = 0;     // 0x833F9F0C
+  uint32_t stream_key = 0;     // 0x833FA888
+  uint32_t stall_frames = 0;   // 0x833FA8A0
+  uint32_t slot_state[4] = {}; // 0x833FA874..80 (0 = empty, 1 = filled, 2 = playing)
+};
+
+// Called after sub_8243ADF8: when spectating (state == 5), stalled on an empty current slot for at least
+// kSpectatorSkipGraceFrames, and a future slot (cur_chunk + 1..3) is already filled (state == 1), skips
+// cur_chunk forward to the earliest filled slot and begins playing it immediately. Leaves the ring untouched
+// when no future slot is filled (preserving retail's stall_frames > 60 end-of-stream timeout).
+bool RecoverSpectatorRing(SpectatorRingView* ring);
+
+// Tracks the highest chunk sequence that has actively played for the current spectator stream so sub_824395E0
+// cannot rewind playback backward onto an already-played or skipped chunk when a late duplicate arrives.
+class SpectatorPlayTracker {
+ public:
+  void Reset();
+  void ObserveStep(uint32_t state, uint32_t stream_key, uint32_t cur_chunk, uint32_t cur_slot_state);
+  bool ShouldDropLateRewind(uint32_t state, uint32_t stream_key, uint32_t cur_chunk, uint32_t cur_slot_state,
+                            uint32_t pkt_kind, uint32_t pkt_key, uint32_t pkt_seq) const;
+
+ private:
+  bool active_ = false;
+  bool has_played_ = false;
+  uint32_t stream_key_ = 0;
+  uint32_t max_played_ = 0;
+};
+
 }  // namespace doa4::rpo::match
