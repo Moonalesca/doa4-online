@@ -41,7 +41,8 @@ You do not need to build anything. Each player does steps 1-3 once.
    ![The setup screen: choose the disc image or the extracted folder](docs/images/setup-screen.png)
 
    - Pick your *Dead or Alive 4* disc image or an already extracted game folder, and it sets itself up
-     (it shows the space needed and free, and a progress bar). No game data comes with the download.
+     (a disc image is extracted into `game/` beside the executable by default; it shows the space needed
+     and free, and a progress bar). No game data comes with the download.
    - **Optional: the DOAX2 swimsuits.** The setup then offers the swimsuits: pick your **USA** DOAX2 disc
      image (`.iso`) or its extracted folder. Nothing from DOAX2 is installed or downloaded: the game
      builds the swimsuits on your PC, which takes a few seconds on a recent PC, and writes about 535 MB
@@ -343,7 +344,10 @@ costume import is running, the window also says that the import will stop and is
   Applies at the next start."
 - **Game files:** the folder the game runs from, with **Change...** to pick another and **Open
   folder**. "A new location is used from the next start."
-- **Saves:** the folder that holds your saves and shader cache.
+- **Saves:** the folder that holds your saves and shader cache, with **Open folder**. When your saves
+  or game files live outside the game folder, **Move files into game folder...** restarts into the
+  move screen to move them into `user/` and `game/` beside the executable (Photos still default to
+  your system `Pictures/DOA4` folder).
 
 The top of the Game tab:
 
@@ -486,14 +490,25 @@ These are the default keys; change them under **Controls > Hotkeys**.
 
 ## Saves, settings, photos and logs
 
-- **Saves and the shader cache** go to the folder in `doa4_user_data` in `dead_or_alive_4.toml` (for
-  example `doa4_user_data = "C:/Games/DOA4saves"`, with forward slashes), else to
-  `Documents\dead_or_alive_4`. Keep it outside OneDrive if you can (OneDrive can lock files the game is
-  writing). The Esc menu's Game tab shows the folder in use. It also holds `doax2_suits` (DOAX2 swimsuits),
-  `costumes\doa2u` (DOA2U costumes), `colour_costumes` (Alpha-152 / Spartan-458 colours), and `online\identity`
-  (your DOA ONLINE sign-in key).
+- **Saves and the shader cache:** starting with `0.4.25`, DOA4 Online is **portable by default** — saves,
+  shader cache, DOAX2 swimsuits (`doax2_suits`), DOA2U costumes (`costumes/doa2u`), colour costumes
+  (`colour_costumes`), and DOA ONLINE identity (`online/identity`) live in `user/` beside the game executable
+  (unless `doa4_user_data` in `dead_or_alive_4.toml` points elsewhere, for example
+  `doa4_user_data = "C:/Games/DOA4saves"` with forward slashes, or the game folder is read-only). Keep the
+  game folder outside OneDrive if you can (OneDrive can lock files the game is writing). The Esc menu's
+  Game tab shows the folder in use.
+- **Game files:** newly extracted Xbox 360 game files default to `game/` beside the executable
+  (`doa4_game_files` in `dead_or_alive_4.toml` is saved as a relative path when inside the game folder, so
+  moving the whole folder to another drive or PC works without reconfiguring).
 - **Settings** live in `dead_or_alive_4.toml` next to the exe; the **Esc** menu edits them.
-- **Photos** go to `Pictures\DOA4` unless the Photo tab says otherwise (**Open folder** opens it).
+- **Photos:** full-quality photos still default to your system `Pictures/DOA4` folder (configurable in
+  **Esc menu -> Photo tab**; **Open folder** opens it).
+- **Upgrading from an older version (merging folders):** upgrading players whose saves are in
+  `Documents\dead_or_alive_4` (Windows) or `~/.local/share/dead_or_alive_4` (Linux), or whose game files
+  live outside the game folder, are offered a one-click option at startup to **move** those folders into the
+  game folder (`user/` and `game/`). Players who choose to keep their existing layout can run the move
+  anytime later from **Esc menu -> Game tab -> Move files into game folder...** (which restarts into the
+  move screen so no files are open).
 - **Logs:** `logs\dead_or_alive_4_NNN.log` next to the exe. Send the newest one with a bug report.
 - **Online session logs:** **Open session logs** in the Online tab ([Online play in more detail](#online-play-in-more-detail)).
 
@@ -506,6 +521,9 @@ Extract the archive into a folder and run `./dead_or_alive_4` (keep the `.so` fi
 
 - **Cross-play:** Official Linux and Windows releases share the same build identity, so Linux and Windows players
   can play together in both **DOA ONLINE** and **Direct Netplay**.
+- **Portable folders:** Starting with `0.4.25`, saves and extracted game files default to `user/` and `game/`
+  beside `dead_or_alive_4`; upgrading players with saves in `~/.local/share/dead_or_alive_4` are offered to
+  move them at startup, or anytime later via **Esc menu -> Game tab -> Move files into game folder...**.
 - **Updating on Linux:** In-game **Check for Updates** (Esc menu -> Online tab) and the title-screen update notice
   work on Linux too (requires `curl` and `tar`, preinstalled on Ubuntu/Debian/SteamOS/Fedora/Arch); you can also
   download a new `.tar.gz` manually from Releases and extract it over your existing folder.
