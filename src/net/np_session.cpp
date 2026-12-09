@@ -57,6 +57,7 @@
 #include "../doa4_gamefiles.h"
 #include "../doa4_intro_skip.h"
 #include "../doa4_lagtrace.h"
+#include "../doa4_age_sync.h"
 #include "../doa4_language_hooks.h"
 #include "../doa4_updater.h"
 #include "../doa4_utf8.h"
@@ -2698,6 +2699,7 @@ REX_HOOK_RAW(sub_824F4498) {
   doa4::rp::OnFrame(base);  // the retail proof (rp_switch.h): the log's 600-frame flush and the stand-in's step
   // The language code's frame step (doa4_language_hooks.h): every frame, in a session or not, before the frame's hash.
   doa4::language::OnFrame(base);
+  doa4::age_sync::OnFrame(base);
   if (doa4::np::Active()) doa4::np::OnFrame(ctx, base);
   if (doa4::lagtrace::On()) {
     doa4::lagtrace::OnFrameNpDone(doa4::np::Active() ? int64_t(doa4::np::CurrentFrame()) : -1);

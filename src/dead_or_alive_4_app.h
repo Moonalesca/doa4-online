@@ -80,6 +80,7 @@
 #include "doa4_hotkeys.h"
 #include "doa4_intro_skip.h"
 #include "doa4_lagtrace.h"
+#include "doa4_age_sync.h"
 #include "doa4_language.h"
 #include "doa4_lowmem.h"
 #include "doa4_alpha_colours.h"
@@ -2232,6 +2233,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (doa2u_flow_) doa2u_flow_->Tick();
     PollExtrasRequest();
     SaveLanguageChoice();
+    SaveAgeChoice();
     PollUpdateNotice();
     PollOnlineNotice();
     if (photo_notice_) photo_notice_->CheckExpiry();
@@ -2305,6 +2307,25 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     rex::cvar::SetFlagByName("doa4_language", text);
     rex::cvar::SetFlagByName("doa4_subtitles", subtitles);
     REXLOG_INFO("[doa4][LANG] saved text {} subtitles {} (game options)", text, subtitles);
+  }
+
+  void SaveAgeChoice() {
+    const std::optional<uint8_t> age = doa4::age_sync::TakePendingSave();
+    if (!age) return;
+    const std::string age_text = std::to_string(*age);
+    if (!doa4::language::SavesChoices(session_.has_value(), guest_touched_)) {
+      REXLOG_INFO("[doa4][AGE] age {} not saved (a session process never saves)", age_text);
+      return;
+    }
+    const std::string error =
+        doa4::SaveTomlKeys(ConfigPath(), {{"doa4_bust_age_on", "true"}, {"doa4_bust_age", age_text}});
+    if (!error.empty()) {
+      REXLOG_WARN("[doa4][AGE] age {} not saved: {}", age_text, error);
+      return;
+    }
+    rex::cvar::SetFlagByName("doa4_bust_age_on", "true");
+    rex::cvar::SetFlagByName("doa4_bust_age", age_text);
+    REXLOG_INFO("[doa4][AGE] saved doa4_bust_age_on = true, doa4_bust_age = {} (game options)", age_text);
   }
 
   void PollExtrasRequest() {

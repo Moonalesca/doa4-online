@@ -62,6 +62,8 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_lagtrace_live.cpp
     src/doa4_language.cpp
     src/doa4_language_hooks.cpp
+    src/doa4_age_sync.cpp
+    src/doa4_age_sync_hooks.cpp
     src/doa4_music_mute_hooks.cpp
     src/doa4_title_word.cpp
     src/doa4_intro_skip.cpp

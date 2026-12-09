@@ -37,6 +37,7 @@
 #   Linux line uses -std=c++23 like every other and has no such second compile.
 
 afs_overlay | tests/host/afs_overlay_host_test.cpp src/doa4_afs_overlay.cpp |
+age_sync | tests/host/age_sync_host_test.cpp src/doa4_age_sync.cpp |
 alpha_colours | tests/host/alpha_colours_host_test.cpp src/doa4_colour_costumes.cpp src/doa4_library.cpp src/doa4_suits.cpp src/doa4_suits_manifest.cpp src/doa4_tweaks.cpp src/doa4_afs_overlay.cpp src/doa4_costumes.cpp src/doa4_file_rows.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp |
 alpha_select | tests/host/alpha_select_host_test.cpp |
 archive_grow | tests/host/archive_grow_host_test.cpp src/doa4_archive_grow.cpp |

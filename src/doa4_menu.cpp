@@ -44,6 +44,7 @@
 #include <windows.h>
 #endif
 
+#include "doa4_age_sync.h"
 #include "doa4_config.h"
 #include "doa4_discord.h"
 #include "doa4_display.h"
@@ -2740,7 +2741,9 @@ void MenuDialog::SetBustSetting(suits::bust::AgeSetting s) {
   const std::string age = std::to_string(s.age);
   if (!rex::cvar::SetFlagByName("doa4_bust_age", age)) {
     status_ = fmt::format("Could not set {} to {}.", "doa4_bust_age", age);
+    return;
   }
+  age_sync::RequestLiveAge(suits::bust::WantedAge(s));
 }
 
 void MenuDialog::SaveBustSetting(suits::bust::AgeSetting s) {
