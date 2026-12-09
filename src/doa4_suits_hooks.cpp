@@ -129,6 +129,7 @@
 #include "doa4_random_costume.h"
 #include "doa4_random_costume_slot.h"
 #include "doa4_sdk.h"
+#include "doa4_stage_tiers.h"
 #include "doa4_suits_bust.h"
 #include "doa4_suits_labels.h"
 #include "doa4_unlocks.h"
@@ -947,6 +948,9 @@ REX_HOOK_RAW(sub_82523A38) {
 // held across the call. Accepted race: the Esc menu toggling that option inside this call (the next toggle or start puts
 // it right).
 REX_HOOK_RAW(sub_82537458) {
+  if (!doa4::np::Online()) {
+    ctx.r3.u64 = doa4::stage_tiers::NormalizeForStageList(ctx.r3.u32);
+  }
   const Fixed fixed = FixedIf(gate::RetailOnly());
   if (!fixed) {
     __imp__sub_82537458(ctx, base);

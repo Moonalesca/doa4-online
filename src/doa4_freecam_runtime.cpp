@@ -15,6 +15,7 @@
 
 #include "doa4_freecam.h"
 #include "doa4_sdk.h"
+#include "doa4_stage_tiers_hooks.h"
 #include "net/np_session.h"
 
 extern "C" {
@@ -481,6 +482,7 @@ void Shutdown() {
 
 void OnBuildViewProjection(PPCContext& ctx, uint8_t* base) {
   if (!g_active.load(std::memory_order_acquire)) {
+    doa4::stage_tiers::hooks::ApplyStageSelectPreviewCamera(base, ctx.r3.u32);
     __imp__sub_8231A4D8(ctx, base);
     return;
   }
