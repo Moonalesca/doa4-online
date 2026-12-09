@@ -26,6 +26,7 @@
 extern "C" {
 REX_EXTERN(__imp__sub_825379D0);
 REX_EXTERN(__imp__sub_82538A88);
+REX_EXTERN(__imp__sub_82538D50);
 REX_EXTERN(__imp__sub_82538438);
 REX_EXTERN(__imp__sub_825382A8);
 REX_EXTERN(__imp__sub_8272FC68);
@@ -46,10 +47,10 @@ constexpr uint32_t kStageTablePtrAddr = 0x8310B728u;       // u32 BE ptr -> 0x82
 constexpr uint32_t kStageTableCountAddr = 0x8310B72Cu;     // u32 BE count (17)
 constexpr uint32_t kSelectOnlineAddr = 0x8310B784u;        // u32 BE: !=0 when in online select
 constexpr uint32_t kSelectExitReasonAddr = 0x8310B63Cu;    // u32 BE: 0xFFFFFFFF active, 0x10 cancel, 0x20 confirm
-constexpr uint32_t kSelectExitNone = 0xFFFFFFFFu;
 
 constexpr uint32_t kPadConnectedAddr = 0x830B8C84u;        // u8[4]: 1 = connected
 constexpr uint32_t kPadSlotMapAddr = 0x82E76354u;          // stride 8: byte +0 = slot index (0..3)
+constexpr uint32_t kPadHeldWordAddr = 0x830366E0u;         // stride 0x2C: held direction/button word
 constexpr uint32_t kPadEdgeWordAddr = 0x830366E8u;         // stride 0x2C: rising-edge button word
 
 constexpr uint32_t kOnlineMgrPtrAddr = 0x82E6EC10u;        // u32 BE ptr; +0x10F0 = u64 BE local XUID
@@ -221,7 +222,9 @@ bool PollUpDownEdgeForActivePicker(const uint8_t* base) {
     if (pad >= 4u || base[kPadConnectedAddr + pad] != 1u) return false;
     const uint32_t slot = base[kPadSlotMapAddr + pad * 8u];
     if (slot >= 4u) return false;
-    return (Be32(base, kPadEdgeWordAddr + slot * 0x2Cu) & st::kUpDownEdgeMask) != 0u;
+    const uint32_t held = Be32(base, kPadHeldWordAddr + slot * 0x2Cu);
+    const uint32_t edge = Be32(base, kPadEdgeWordAddr + slot * 0x2Cu);
+    return st::HasCleanUpDownToggle(held, edge);
   };
   if (picker_pad == 0xFFFFFFFFu) {
     for (uint32_t pad = 0; pad < 4u; ++pad) {
@@ -248,11 +251,14 @@ st::SelectViewerRole ComputeViewerRole(PPCContext& ctx, uint8_t* base) {
   }
 
   uint64_t picker_xuid = 0u;
+  const uint32_t picker_pad = Be32(base, kPickerPadAddr);
   const uint32_t roster_count = Be32(base, kRoomRosterCountAddr);
-  const uint32_t picker_idx = CallRosterIndexForPicker(ctx, base, Be32(base, kPickerPadAddr));
-  if (picker_idx < roster_count && picker_idx < 16u &&
-      Mapped(kRoomRosterXuidsAddr + picker_idx * 0xCu, 8u, rex::memory::PageAccess::kReadOnly)) {
-    picker_xuid = Be64(base, kRoomRosterXuidsAddr + picker_idx * 0xCu);
+  if (picker_pad < 4u) {
+    const uint32_t picker_idx = CallRosterIndexForPicker(ctx, base, picker_pad);
+    if (picker_idx < roster_count && picker_idx < 16u &&
+        Mapped(kRoomRosterXuidsAddr + picker_idx * 0xCu, 8u, rex::memory::PageAccess::kReadOnly)) {
+      picker_xuid = Be64(base, kRoomRosterXuidsAddr + picker_idx * 0xCu);
+    }
   }
 
   return st::ResolveViewerRole(select_locked, in_online, is_mode3, local_xuid, picker_xuid);
@@ -327,20 +333,12 @@ REX_HOOK_RAW(sub_82538A88) {
   __imp__sub_82538A88(ctx, base);
 
   if (doa4::np::Online()) return;
-
-  const uint32_t cur_exit = Be32(base, kSelectExitReasonAddr);
-  if (cur_exit != kSelectExitNone) {
-    g_preview_ttl.store(0u, std::memory_order_release);
-  } else {
-    g_preview_tick.fetch_add(1u, std::memory_order_relaxed);
-    g_preview_ttl.store(8u, std::memory_order_release);
-  }
-
   if (!Mapped(scene_obj + 0x28u, 4u, rex::memory::PageAccess::kReadOnly)) return;
 
   const uint32_t scene_state = Be32(base, scene_obj + 0x28u);
   const bool select_locked = Be32(base, kSelectLockedAddr) != 0u;
   const uint32_t cur_cursor = Be32(base, kStageCursorAddr);
+  const uint32_t cur_exit = Be32(base, kSelectExitReasonAddr);
   if (!st::ShouldProcessTierToggle(select_locked, scene_state, prev_cursor, cur_cursor, prev_exit, cur_exit)) {
     return;
   }
@@ -360,6 +358,28 @@ REX_HOOK_RAW(sub_82538A88) {
     sub_82538E88(ctx, base);
   }
   REXLOG_INFO("[doa4][STAGE-TIERS] toggled stage {:#04x} -> {:#04x}", cur_stage, unsigned(*next_stage));
+}
+
+// ---- 2b. Stage Select Preview Camera Driver (Runs Every Frame for Pickers, Opponents, Mode-3 Hosts & Spectators) ----
+
+REX_HOOK_RAW(sub_82538D50) {
+  const uint32_t scene_obj = ctx.r3.u32;
+  __imp__sub_82538D50(ctx, base);
+
+  if (doa4::np::Online()) return;
+  if (!Mapped(scene_obj + 0x28u, 4u, rex::memory::PageAccess::kReadOnly)) {
+    g_preview_ttl.store(0u, std::memory_order_release);
+    return;
+  }
+
+  const uint32_t scene_state = Be32(base, scene_obj + 0x28u);
+  const uint32_t cur_exit = Be32(base, kSelectExitReasonAddr);
+  if (st::ShouldKeepPreviewCameraActive(scene_state, cur_exit)) {
+    g_preview_tick.fetch_add(1u, std::memory_order_relaxed);
+    g_preview_ttl.store(8u, std::memory_order_release);
+  } else {
+    g_preview_ttl.store(0u, std::memory_order_release);
+  }
 }
 
 // ---- 3. Stage Select Banner Parent Lookup + Role-Aware Native Tier Badge ----
@@ -472,7 +492,6 @@ namespace doa4::stage_tiers::hooks {
 void ApplyStageSelectPreviewCamera(uint8_t* base, uint32_t view_ptr) {
   if (!base || doa4::np::Online()) return;
   uint32_t ttl = g_preview_ttl.load(std::memory_order_acquire);
-  if (ttl == 0u) return;
   if (ttl == 0u) return;
 
   const uint8_t active_idx = base[kActiveViewIndexAddr];

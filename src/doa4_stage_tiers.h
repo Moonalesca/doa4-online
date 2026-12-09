@@ -75,9 +75,12 @@ struct PreviewCameraPose {
   float roll_rad;
 };
 
-// Rising-edge bitmask in DOA4's per-slot pad edge word (0x830366E8 + slot * 0x2C):
-// D-pad Up (0x1), D-pad Down (0x2), Left-Stick Up (0x10000), Left-Stick Down (0x20000).
+// Direction bitmasks in DOA4's per-slot pad held (0x830366E0) and rising-edge (0x830366E8) words:
+// Up/Down: D-pad Up (0x1), D-pad Down (0x2), Left-Stick Up (0x10000), Left-Stick Down (0x20000).
+// Left/Right: D-pad Left (0x4), D-pad Right (0x8), Left-Stick Left (0x40000), Left-Stick Right (0x80000).
 inline constexpr uint32_t kUpDownEdgeMask = 0x00030003u;
+inline constexpr uint32_t kLeftRightMask = 0x000C000Cu;
+inline constexpr uint32_t kSelectExitNone = 0xFFFFFFFFu;
 
 std::optional<uint8_t> ToggleStageTier(uint8_t stage_id);
 std::optional<uint8_t> ParentUpperStage(uint8_t stage_id);
@@ -91,11 +94,13 @@ std::optional<TierBadge> BadgeForStage(uint8_t stage_id, SelectViewerRole role);
 
 bool ShouldProcessTierToggle(bool select_locked, uint32_t scene_state, uint32_t prev_cursor, uint32_t cur_cursor,
                              uint32_t prev_exit, uint32_t cur_exit);
+bool HasCleanUpDownToggle(uint32_t held_word, uint32_t edge_word);
 bool StageTableHasEnabledParent(std::span<const uint8_t> table_bytes, uint8_t lower_stage_id);
 bool ShouldKeepLowerTierOnSparringReset(uint8_t match_start_stage, uint8_t active_stage);
 
 std::optional<StageSpawn> CustomLowerTierSpawn(uint8_t stage_id);
 std::optional<int16_t> CustomLowerTierPreviewCamera(uint8_t stage_id);
+bool ShouldKeepPreviewCameraActive(uint32_t scene_state, uint32_t exit_reason);
 bool ShouldApplyLowerTierPreviewCamera(uint32_t stage_select_ttl, uint8_t camera_mode, uint8_t active_stage);
 std::optional<PreviewOrbitConfig> CustomLowerTierPreviewOrbit(uint8_t stage_id);
 std::optional<PreviewCameraPose> ComputeLowerTierPreviewPose(uint8_t stage_id, uint32_t tick);

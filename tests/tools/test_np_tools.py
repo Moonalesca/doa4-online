@@ -7570,7 +7570,7 @@ def test_rp_pair_match_cvars_on_command_line(root):
               f"rp_pair match cvars mw3: copy {n}'s arguments after --cache_path= are exactly {want}: {got} {first}")
 
 
-def test_rp_pair_server_build_is_m1_dev4(root):
+def test_rp_pair_server_build_is_m1_dev5(root):
     # MW plan Task 6 (D5) / Random costume slot Task 5: the local server's start gets --build m1-dev5 without --server-build, and --server-build's id with
     # it; the driver's SERVER_BUILD is the default build's kBuildId (src/retail/rpo_config.h, read here: the non-release
     # branch's literal), and so is tools/rpo_probe.py's --build default. Excluded wrong versions: the id changed in one of

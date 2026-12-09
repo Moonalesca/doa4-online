@@ -182,15 +182,34 @@ void TestStageTableParentGate() {
 void TestToggleInputGuard() {
   // Review Focus #4: diagonal stick / confirm / cancel / locked / exiting states.
   CHECK(st::kUpDownEdgeMask == (0x1u | 0x2u | 0x10000u | 0x20000u));
-  CHECK(st::ShouldProcessTierToggle(false, 0u, 5u, 5u, 0u, 0u));
-  CHECK(st::ShouldProcessTierToggle(false, 1u, 5u, 5u, 0u, 0u));
+  CHECK(st::kLeftRightMask == (0x4u | 0x8u | 0x40000u | 0x80000u));
+  CHECK(st::ShouldProcessTierToggle(false, 0u, 5u, 5u, 0xFFFFFFFFu, 0xFFFFFFFFu));
+  CHECK(st::ShouldProcessTierToggle(false, 1u, 5u, 5u, 0xFFFFFFFFu, 0xFFFFFFFFu));
 
-  CHECK(!st::ShouldProcessTierToggle(true, 1u, 5u, 5u, 0u, 0u));   // select locked
-  CHECK(!st::ShouldProcessTierToggle(false, 2u, 5u, 5u, 0u, 0u));  // exiting state 2
-  CHECK(!st::ShouldProcessTierToggle(false, 3u, 5u, 5u, 0u, 0u));  // exiting state 3
-  CHECK(!st::ShouldProcessTierToggle(false, 1u, 5u, 6u, 0u, 0u));  // cursor moved L/R
-  CHECK(!st::ShouldProcessTierToggle(false, 1u, 5u, 5u, 0u, 0x20u));  // confirm
-  CHECK(!st::ShouldProcessTierToggle(false, 1u, 5u, 5u, 0u, 0x10u));  // cancel
+  CHECK(!st::ShouldProcessTierToggle(true, 1u, 5u, 5u, 0xFFFFFFFFu, 0xFFFFFFFFu));   // select locked
+  CHECK(!st::ShouldProcessTierToggle(false, 2u, 5u, 5u, 0xFFFFFFFFu, 0xFFFFFFFFu));  // exiting state 2
+  CHECK(!st::ShouldProcessTierToggle(false, 3u, 5u, 5u, 0xFFFFFFFFu, 0xFFFFFFFFu));  // exiting state 3
+  CHECK(!st::ShouldProcessTierToggle(false, 1u, 5u, 6u, 0xFFFFFFFFu, 0xFFFFFFFFu));  // cursor moved L/R
+  CHECK(!st::ShouldProcessTierToggle(false, 1u, 5u, 5u, 0xFFFFFFFFu, 0x20u));        // confirm
+  CHECK(!st::ShouldProcessTierToggle(false, 1u, 5u, 5u, 0xFFFFFFFFu, 0x10u));        // cancel
+
+  // Clean Up/Down edge detection rejects simultaneous held or rising Left/Right (diagonal drift).
+  CHECK(st::HasCleanUpDownToggle(0u, 0x1u));
+  CHECK(st::HasCleanUpDownToggle(0u, 0x2u));
+  CHECK(st::HasCleanUpDownToggle(0u, 0x10000u));
+  CHECK(st::HasCleanUpDownToggle(0u, 0x20000u));
+  CHECK(st::HasCleanUpDownToggle(0x10000u, 0x10000u));  // holding Up on the Up edge frame is clean
+  CHECK(!st::HasCleanUpDownToggle(0u, 0u));
+  CHECK(!st::HasCleanUpDownToggle(0u, 0x4u));
+  CHECK(!st::HasCleanUpDownToggle(0u, 0x40000u));
+  // Left/Right held between carousel repeat ticks must block Up/Down drift toggles.
+  for (uint32_t lr : {0x4u, 0x8u, 0x40000u, 0x80000u}) {
+    for (uint32_t ud : {0x1u, 0x2u, 0x10000u, 0x20000u}) {
+      CHECK(!st::HasCleanUpDownToggle(lr, ud));
+      CHECK(!st::HasCleanUpDownToggle(lr | ud, ud));
+      CHECK(!st::HasCleanUpDownToggle(0u, lr | ud));
+    }
+  }
 }
 
 void TestSparringResetPolicy() {
@@ -248,6 +267,15 @@ void TestDefaultOverrideTables() {
 }
 
 void TestPreviewCameraOrbit() {
+  // Preview camera stays active only while Stage Select is in active states {0, 1} with no exit reason.
+  CHECK(st::ShouldKeepPreviewCameraActive(0u, st::kSelectExitNone));
+  CHECK(st::ShouldKeepPreviewCameraActive(1u, st::kSelectExitNone));
+  CHECK(!st::ShouldKeepPreviewCameraActive(2u, st::kSelectExitNone));  // exiting state 2
+  CHECK(!st::ShouldKeepPreviewCameraActive(3u, st::kSelectExitNone));  // offline B-cancel sets state=3, exit=0xFFFFFFFF
+  CHECK(!st::ShouldKeepPreviewCameraActive(1u, 0x20u));                // confirm exit
+  CHECK(!st::ShouldKeepPreviewCameraActive(1u, 0x10u));                // cancel exit
+  CHECK(!st::ShouldKeepPreviewCameraActive(1u, 0u));                   // non-active exit sentinel
+
   // Only active Stage Select (ttl > 0) in camera preview mode (2) on the 3 lower tiers gets the override.
   CHECK(st::ShouldApplyLowerTierPreviewCamera(1u, 2u, 0x16u));
   CHECK(st::ShouldApplyLowerTierPreviewCamera(8u, 2u, 0x1Du));

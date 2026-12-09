@@ -80,6 +80,11 @@ bool ShouldProcessTierToggle(bool select_locked, uint32_t scene_state, uint32_t 
   return true;
 }
 
+bool HasCleanUpDownToggle(uint32_t held_word, uint32_t edge_word) {
+  return (edge_word & kUpDownEdgeMask) != 0u && (held_word & kLeftRightMask) == 0u &&
+         (edge_word & kLeftRightMask) == 0u;
+}
+
 bool StageTableHasEnabledParent(std::span<const uint8_t> table_bytes, uint8_t lower_stage_id) {
   const auto parent = ParentUpperStage(lower_stage_id);
   if (!parent) return false;
@@ -101,6 +106,10 @@ bool ShouldKeepLowerTierOnSparringReset(uint8_t match_start_stage, uint8_t activ
 std::optional<StageSpawn> CustomLowerTierSpawn(uint8_t /*stage_id*/) { return std::nullopt; }
 
 std::optional<int16_t> CustomLowerTierPreviewCamera(uint8_t /*stage_id*/) { return std::nullopt; }
+
+bool ShouldKeepPreviewCameraActive(uint32_t scene_state, uint32_t exit_reason) {
+  return (scene_state == 0u || scene_state == 1u) && exit_reason == kSelectExitNone;
+}
 
 bool ShouldApplyLowerTierPreviewCamera(uint32_t stage_select_ttl, uint8_t camera_mode, uint8_t active_stage) {
   constexpr uint8_t kCameraModePreview = 2u;
