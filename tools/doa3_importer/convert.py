@@ -761,7 +761,7 @@ def convert_routes(
 
 
 def build_recipes(data_dir=None):
-    """Return `(recipes, left_out)` loaded from `<data_dir>/doa3-recipes.json` (all 95 playable DOA3 models)."""
+    """Return `(recipes, left_out)` loaded from `<data_dir>/doa3-recipes.json` (all 91 DOA3 costume models)."""
     import copy
 
     if data_dir is None:

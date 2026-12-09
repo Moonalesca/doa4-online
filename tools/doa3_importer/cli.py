@@ -20,7 +20,7 @@ def parser():
     imp = sub.add_parser(
         "import",
         help="convert, plan, and write the DOA3 library",
-        description="Convert all 95 DOA3 costume recipes with the DOA4 Character Editor engine and build the Format 2 library.",
+        description="Convert all 91 DOA3 costume recipes with the DOA4 Character Editor engine and build the Format 2 library.",
     )
     imp.add_argument("--user-data", required=True, help="the DOA4 user data folder (must exist)")
     imp.add_argument("--engine", required=True, help="the DOA4 Character Editor folder (holds _internal)")

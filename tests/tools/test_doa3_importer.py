@@ -34,7 +34,7 @@ EXPECTED_COUNTS_BY_CHAR = {
     13: 5,  # aya
     19: 5,  # sui -> bra
     20: 5,  # gok -> cri
-    21: 11, # kor (DOA3 14 -> DOA4 21)
+    21: 7,  # kor (DOA3 14 -> DOA4 21; excludes 4 unused prototype white gi duplicates kor00/01/03/06)
     24: 4,  # sam -> bay
 }
 
@@ -92,11 +92,11 @@ def _make_valid_cat(asset_slots=1, tag0_knockoffs=0):
 
 
 class TestDoa3Recipes(unittest.TestCase):
-    def test_recipes_cover_all_95_playable_and_exclude_genra_chin(self):
+    def test_recipes_cover_all_91_playable_and_exclude_genra_chin_and_kor_prototypes(self):
         from tools.doa3_importer import DATA_DIR, convert, doa3_native
 
         recipes, left_out = convert.build_recipes(DATA_DIR)
-        self.assertEqual(len(recipes), 95)
+        self.assertEqual(len(recipes), 91)
 
         # Deterministic (source.character, source.internal_index) ordering
         order_keys = [(r["source"]["character"], r["source"]["internal_index"]) for r in recipes]
@@ -127,9 +127,12 @@ class TestDoa3Recipes(unittest.TestCase):
 
         self.assertEqual(counts, EXPECTED_COUNTS_BY_CHAR)
 
-        # Verify Genra (bni00, bni01) and Chin/Tengu/etc. exclusions in left_out
+        # Verify Genra (bni00, bni01), Chin (chi00), and unused broken Hitomi prototype gis in left_out
+        self.assertIn("kor02", assets)
+        for proto in ("kor00", "kor01", "kor03", "kor06"):
+            self.assertNotIn(proto, assets)
         left_assets = {item["asset"] for item in left_out}
-        self.assertEqual(left_assets, {"bni00", "bni01", "chi00"})
+        self.assertEqual(left_assets, {"bni00", "bni01", "chi00", "kor00", "kor01", "kor03", "kor06"})
 
         # Verify static data JSON files
         with open(os.path.join(DATA_DIR, "head_sets.json"), encoding="utf-8") as f:
@@ -145,7 +148,7 @@ class TestDoa3Recipes(unittest.TestCase):
         self.assertIn("conversion_version", ver)
         self.assertIn("library_version", ver)
 
-        # Verify expected_outputs.json loads cleanly via Format-2 loader and covers all 95 recipes' routes
+        # Verify expected_outputs.json loads cleanly via Format-2 loader and covers all 91 recipes' routes
         from tools.doa3_importer import split
         exp = convert.load_expected(os.path.join(DATA_DIR, "expected_outputs.json"))
         want_keys = {

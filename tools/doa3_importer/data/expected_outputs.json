@@ -432,24 +432,6 @@
     "runtime/kas01.tpr": "b4214068a0a287e3ace5e11bd6e877ae1129b6b4036a4578cc3793af6d7bf614"
    }
   },
-  "kor00": {
-   "editor": {
-    "runtime/doa2u-arm-roll.bin": "de3d8d489a22709b9fa6f7103fae04f5ed449152dcd332b4d29dac77a462e0f4",
-    "runtime/doa2u-chains.bin": "3c761ad5c5689e59da3b16c7674c444bd091936702a28a6af443aa473745a420",
-    "runtime/doa2u-surface.bin": "e786d7ca6bfd82e4eaf5b68937f5abb5ae5e7efbca5c4a115e377dbb57a73556",
-    "runtime/kor00.cat": "3ca6abee5e3efbc63cc8ad31d22959421816ce4a9e6d4fe0d3acfcdf4b69e3d6",
-    "runtime/kor00.tpr": "43d0b4aa734674f6cae0e8749263ad93d4c8b5c8b3bf50c5c67aff8847b30a22"
-   }
-  },
-  "kor01": {
-   "editor": {
-    "runtime/doa2u-arm-roll.bin": "e056cc502cc44b0a5758ff1fbd8ec1ecc254d1dc7f53c649c31c92e6a52026d1",
-    "runtime/doa2u-chains.bin": "346b3042c6c0533047ec9e8eb2e8e01bdd78c7b375d715b914633dfeb9df5deb",
-    "runtime/doa2u-surface.bin": "8ba79f667793a8ada162610ffe1f9f9de49b03692243c4d9c8e33db0f3862496",
-    "runtime/kor00.cat": "1a13e39b599c9a97650155518d44359f60348e3472722b0b0b155a37e9d82125",
-    "runtime/kor00.tpr": "9c9a7d1bb2fab2cc8f6c19b127315c35054365add9557f022a0fdee70b8ebd7a"
-   }
-  },
   "kor02": {
    "editor": {
     "runtime/doa2u-arm-roll.bin": "965df56421d2508c7aeab941577c9c7d3bc8b978a9d30c7af4c168e04d732325",
@@ -457,15 +439,6 @@
     "runtime/doa2u-surface.bin": "a2df36af8772a600d8cc0da6df68e3ac6ac4cee326fda69e10dfd5e011c1097a",
     "runtime/kor00.cat": "d041e3b35db445408ceb19e358f091e05472f532a098543c54495a14117bffb3",
     "runtime/kor00.tpr": "2304af59d40d4ca0289bdfcf734f0b1c8fab62ec21bb3af4f7ee052ea66bd697"
-   }
-  },
-  "kor03": {
-   "editor": {
-    "runtime/doa2u-arm-roll.bin": "4f691c30bf344b88d4f14bef9da12f4798f8fb5febc6fa1abf2e478925384287",
-    "runtime/doa2u-chains.bin": "e7750ad724ca1e31a2e2237c378046ccb7fe7154fa62b2f82d65ff0ac30356c5",
-    "runtime/doa2u-surface.bin": "e5e64cf2a70f3062ba0a694b7cfd9344eed47dda5ca2aee7e543de5baedfd540",
-    "runtime/kor00.cat": "27b1dbca6972c0e32353428d971771e6ef853f362cd1f37c3e3c0a2abc525786",
-    "runtime/kor00.tpr": "0e4ceaede262e6ddfc1bde55ab5ea6ba5780ceb76efa5bcb0710e362076bc962"
    }
   },
   "kor04": {
@@ -484,15 +457,6 @@
     "runtime/doa2u-surface.bin": "42512239eb047f2603f65b4b4d5408e815fa6b2aad9ec58524bce16bd787a918",
     "runtime/kor00.cat": "052e04dd646385fd0ef3ad5324f59a897d18a29c9b5ebb41494788e7e11e94e3",
     "runtime/kor00.tpr": "4efd819b7aeb601fba836f7b1bd4ecbc719c8428ea430fcec3bdb37899e37cd8"
-   }
-  },
-  "kor06": {
-   "editor": {
-    "runtime/doa2u-arm-roll.bin": "596aa75f7ce0d53313d0eece9b4e6aacb2b9f4421f18f16d5b71cadca8f28937",
-    "runtime/doa2u-chains.bin": "ea77097ac9baaeeb47f129db64974510a207e8e8b7440928d75d98ef301a0261",
-    "runtime/doa2u-surface.bin": "957b193559e391400cc75b5ad6d4244ae5178ea6dac0dc98d982293c4600baae",
-    "runtime/kor00.cat": "162970608230382dc0c198e0f1f7415fa1fd2574ca1d58030925ad3afd028a04",
-    "runtime/kor00.tpr": "e7cf052a7ba27f289add258d57b4a97bf2d3fe0e8f0fa05b88a22e2ed522dada"
    }
   },
   "kor07": {

@@ -1,6 +1,6 @@
 """End-to-end DOA3 costume importer orchestrator.
 
-Stdlib only. Validates DOA4 + DOA3 inputs, derives engine templates on `--from-game`, converts all 95 recipes across
+Stdlib only. Validates DOA4 + DOA3 inputs, derives engine templates on `--from-game`, converts all 91 recipes across
 editor and pivot routes with reuse caching, plans outfits with DOA3 eye/neck offsets, builds the Format 2 library into
 `<user_data>/costumes_work/doa3.new`, and either writes `doa3-import.json` + `costumes_work/doa3.ready` (`--from-game`)
 or swaps into `<user_data>/costumes/doa3` (standalone).

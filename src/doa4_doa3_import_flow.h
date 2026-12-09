@@ -66,7 +66,7 @@ inline constexpr std::string_view kOfferSkipButton = "Start without DOA3 costume
 inline constexpr std::string_view kChosenPrefix = "DOA3 costumes from: ";
 
 // ---- Free space -----------------------------------------------------------------------------------------------------
-// DOA3 has 95 models (~1/3 of DOA2U's 255) and disc image copies ~422 MiB (loadfile.afs ~418 MiB + Default.xbe ~4 MiB).
+// DOA3 has 91 models (~1/3 of DOA2U's 255) and disc image copies ~422 MiB (loadfile.afs ~418 MiB + Default.xbe ~4 MiB).
 inline constexpr uint64_t kImportPeakBytes = uint64_t(2) << 30;
 inline constexpr uint64_t kDiscExtractBytes = uint64_t(512) << 20;
 

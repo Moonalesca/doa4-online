@@ -1959,61 +1959,11 @@
   },
   {
    "source": {
-    "asset": "kor00",
-    "character": 21,
-    "doa3_character": 14,
-    "internal_index": 0,
-    "menu_costume": 1,
-    "xpr_sha256": "d147af5ece00d6294c8d2e6009c1f9c333eee6ad455e6481a587d2685a16ad26",
-    "cat_sha256": "4b8b6865e17e3dc8d983ff45be9fbed908b0cfc713c217af253a4d434b2248e3"
-   },
-   "target": {
-    "character": 21,
-    "costume": 0,
-    "asset": "kor00",
-    "isolation": "inline_head"
-   },
-   "visual_description": "DOA3 Hitomi costume 1 (kor00).",
-   "target_twist_bytes": [
-    4,
-    6
-   ],
-   "diffuse_scale": 0.5,
-   "seams": "auto",
-   "upper_arm_frame": "whole_arm"
-  },
-  {
-   "source": {
-    "asset": "kor01",
-    "character": 21,
-    "doa3_character": 14,
-    "internal_index": 1,
-    "menu_costume": 2,
-    "xpr_sha256": "aa63eb69823ab8a2313cb988047bdecdd1a3a22b2b0ca274d048579efecc085b",
-    "cat_sha256": "c43dc8269439054603de1ce01d295094fc2a4b246f827fbc94c9eacfce49aded"
-   },
-   "target": {
-    "character": 21,
-    "costume": 0,
-    "asset": "kor00",
-    "isolation": "inline_head"
-   },
-   "visual_description": "DOA3 Hitomi costume 2 (kor01).",
-   "target_twist_bytes": [
-    4,
-    6
-   ],
-   "diffuse_scale": 0.5,
-   "seams": "auto",
-   "upper_arm_frame": "whole_arm"
-  },
-  {
-   "source": {
     "asset": "kor02",
     "character": 21,
     "doa3_character": 14,
     "internal_index": 2,
-    "menu_costume": 3,
+    "menu_costume": 1,
     "xpr_sha256": "01ee0ae1b1f2288385221497d9b4df5075c889344417b1f2003c710cecb1fe8a",
     "cat_sha256": "940f2a9c4c2648732c6af277cf63e6f8b64ce226be74d89226adb15db67afbad"
    },
@@ -2023,32 +1973,7 @@
     "asset": "kor00",
     "isolation": "inline_head"
    },
-   "visual_description": "DOA3 Hitomi costume 3 (kor02).",
-   "target_twist_bytes": [
-    4,
-    6
-   ],
-   "diffuse_scale": 0.5,
-   "seams": "auto",
-   "upper_arm_frame": "whole_arm"
-  },
-  {
-   "source": {
-    "asset": "kor03",
-    "character": 21,
-    "doa3_character": 14,
-    "internal_index": 3,
-    "menu_costume": 4,
-    "xpr_sha256": "0dc141586eb9e1ae077b72dbbb19b06597942cff1db49d23fe3b224541e89486",
-    "cat_sha256": "03ab03e5b6d14a2dcba2b3ae31bf11643dd484ba4a30c6a90e9823b90407a057"
-   },
-   "target": {
-    "character": 21,
-    "costume": 0,
-    "asset": "kor00",
-    "isolation": "inline_head"
-   },
-   "visual_description": "DOA3 Hitomi costume 4 (kor03).",
+   "visual_description": "DOA3 Hitomi costume 1 (kor02).",
    "target_twist_bytes": [
     4,
     6
@@ -2063,7 +1988,7 @@
     "character": 21,
     "doa3_character": 14,
     "internal_index": 4,
-    "menu_costume": 5,
+    "menu_costume": 2,
     "xpr_sha256": "5b9f965ba9181de27cd9148d96e836297fbe416d45543d8fa9d216e389b4e598",
     "cat_sha256": "6f51cf0f7cf25d8fbef92d25cb64156b6f0bf1dcf5bf700db650a8690dd1898c"
    },
@@ -2073,7 +1998,7 @@
     "asset": "kor00",
     "isolation": "inline_head"
    },
-   "visual_description": "DOA3 Hitomi costume 5 (kor04).",
+   "visual_description": "DOA3 Hitomi costume 2 (kor04).",
    "target_twist_bytes": [
     4,
     6
@@ -2088,7 +2013,7 @@
     "character": 21,
     "doa3_character": 14,
     "internal_index": 5,
-    "menu_costume": 6,
+    "menu_costume": 3,
     "xpr_sha256": "73addb2d9c38e5e556b17a1fd4442856631212c99ae66a6180d3a88fa782d2f7",
     "cat_sha256": "7d63688aed55f8c347cd1583fffe2fc881a0a21f9bba9dbf8341512f086d69d0"
    },
@@ -2098,32 +2023,7 @@
     "asset": "kor00",
     "isolation": "inline_head"
    },
-   "visual_description": "DOA3 Hitomi costume 6 (kor05).",
-   "target_twist_bytes": [
-    4,
-    6
-   ],
-   "diffuse_scale": 0.5,
-   "seams": "auto",
-   "upper_arm_frame": "whole_arm"
-  },
-  {
-   "source": {
-    "asset": "kor06",
-    "character": 21,
-    "doa3_character": 14,
-    "internal_index": 6,
-    "menu_costume": 7,
-    "xpr_sha256": "0d7476e64ed5e981711889b5b176a18f36df0952fdf1d81f0338d4b503b86094",
-    "cat_sha256": "2844e9857b3c24e98216e2ac56303a7bdcb64874b8feae7ff45c72cd6f5ad33a"
-   },
-   "target": {
-    "character": 21,
-    "costume": 0,
-    "asset": "kor00",
-    "isolation": "inline_head"
-   },
-   "visual_description": "DOA3 Hitomi costume 7 (kor06).",
+   "visual_description": "DOA3 Hitomi costume 3 (kor05).",
    "target_twist_bytes": [
     4,
     6
@@ -2138,7 +2038,7 @@
     "character": 21,
     "doa3_character": 14,
     "internal_index": 7,
-    "menu_costume": 8,
+    "menu_costume": 4,
     "xpr_sha256": "0ff84300d218aedbc2ef68fc77dac5a2ea89a20b2e3693527a078c4b5abf29a0",
     "cat_sha256": "4f69825a527181a698f7a785639f3d4eb8161fa6eb7a2749ee21196be2af5d02"
    },
@@ -2148,7 +2048,7 @@
     "asset": "kor00",
     "isolation": "inline_head"
    },
-   "visual_description": "DOA3 Hitomi costume 8 (kor07).",
+   "visual_description": "DOA3 Hitomi costume 4 (kor07).",
    "target_twist_bytes": [
     4,
     6
@@ -2163,7 +2063,7 @@
     "character": 21,
     "doa3_character": 14,
     "internal_index": 9,
-    "menu_costume": 9,
+    "menu_costume": 5,
     "xpr_sha256": "6dd1a89fdccdbb467f51bb630a67b639858a03dc7a71f8d0f63986dfb88e51a4",
     "cat_sha256": "1b6b5e1bcaacacfaa680222c3cc22fb5f466ace88776aa62f4070411bc960ae6"
    },
@@ -2173,7 +2073,7 @@
     "asset": "kor00",
     "isolation": "inline_head"
    },
-   "visual_description": "DOA3 Hitomi costume 9 (kor09).",
+   "visual_description": "DOA3 Hitomi costume 5 (kor09).",
    "target_twist_bytes": [
     4,
     6
@@ -2188,7 +2088,7 @@
     "character": 21,
     "doa3_character": 14,
     "internal_index": 10,
-    "menu_costume": 10,
+    "menu_costume": 6,
     "xpr_sha256": "8c2fb64e49fade1541d0b7615e9de52dc411b66310a5d7953d55ec69c0351b18",
     "cat_sha256": "bc89375152bb6f05288dc2121aac38d0b6d853873636264df9e51d0edcd931a7"
    },
@@ -2198,7 +2098,7 @@
     "asset": "kor00",
     "isolation": "inline_head"
    },
-   "visual_description": "DOA3 Hitomi costume 10 (kor10).",
+   "visual_description": "DOA3 Hitomi costume 6 (kor10).",
    "target_twist_bytes": [
     4,
     6
@@ -2213,7 +2113,7 @@
     "character": 21,
     "doa3_character": 14,
     "internal_index": 11,
-    "menu_costume": 11,
+    "menu_costume": 7,
     "xpr_sha256": "369d901753dd82422ae381e1faf0b634221a9e3f02a5cdcca8e30764d8ba8e66",
     "cat_sha256": "4abb0e57ea8a22abe2681f7841e8705aff3e04237b00b3d50102331d5cc5df73"
    },
@@ -2223,7 +2123,7 @@
     "asset": "kor00",
     "isolation": "inline_head"
    },
-   "visual_description": "DOA3 Hitomi costume 11 (kor11).",
+   "visual_description": "DOA3 Hitomi costume 7 (kor11).",
    "target_twist_bytes": [
     4,
     6
@@ -2347,6 +2247,30 @@
    "doa3_character": 23,
    "internal_index": 0,
    "reason": "non-playable ending/story model"
+  },
+  {
+   "asset": "kor00",
+   "doa3_character": 14,
+   "internal_index": 0,
+   "reason": "unused prototype white karate gi duplicate of kor02 (no elbow joints)"
+  },
+  {
+   "asset": "kor01",
+   "doa3_character": 14,
+   "internal_index": 1,
+   "reason": "unused prototype white karate gi duplicate of kor02 (no elbow joints)"
+  },
+  {
+   "asset": "kor03",
+   "doa3_character": 14,
+   "internal_index": 3,
+   "reason": "unused prototype white karate gi duplicate of kor02 (no elbow joints)"
+  },
+  {
+   "asset": "kor06",
+   "doa3_character": 14,
+   "internal_index": 6,
+   "reason": "unused prototype white karate gi duplicate of kor02 (no elbow joints)"
   }
  ]
 }
