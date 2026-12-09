@@ -2359,7 +2359,8 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
       s.rb_list_cut_done = true;
     }
     uint8_t active_window = 0;
-    if (fight) {
+    const bool async_load = det::AsyncLoadActive(base);
+    if (rules::RollbackPredictionAllowed(base[kFightState], base[doa4::unlocked_fps::kFightPhaseAddr], async_load)) {
       const int64_t oldest_needed = (remote_recv + 1 >= 0) ? int64_t(remote_recv + 1) : 0;
       const bool cur_ok = doa4::rb::CanRollbackToNpFrame(int64_t(f));
       const bool old_ok = (oldest_needed >= int64_t(f)) || doa4::rb::CanRollbackToNpFrame(oldest_needed);

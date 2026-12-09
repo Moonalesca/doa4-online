@@ -42,6 +42,8 @@ bool CountersGet(uint32_t* out, int n);       // false unless n == kCounterCount
 bool CountersSet(const uint32_t* in, int n);  // false unless n == kCounterCount
 std::vector<std::pair<uint32_t, uint32_t>> SeedsGet();
 void SeedsSet(const std::vector<std::pair<uint32_t, uint32_t>>& snap);
+doa4::np::ThreadClock SaveCurrentThreadClock();
+void RestoreCurrentThreadClock(const doa4::np::ThreadClock& saved);
 
 // np_det_middleware.cpp.
 doa4::rb::rewind::UnitsSnap UnitsGet();  // g_audio_units, g_audio_units_init (read only: the snapshot line)

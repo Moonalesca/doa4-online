@@ -197,6 +197,16 @@ src/net/np_det_middleware.cpp|rex::memory::load_and_swap<uint32_t>(base + obj + 
 src/net/np_det_middleware.cpp|rex::memory::load_and_swap<uint32_t>(base + obj + 4) != 0) {|1|read|object test
 src/net/np_det_middleware.cpp|uint32_t id = rex::memory::load_and_swap<uint32_t>(base + obj + 60) + 1;|1|read|object id
 src/net/np_det_middleware.cpp|rex::memory::store_and_swap<uint32_t>(base + obj + 60, id);|1|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/net/np_det_middleware.cpp|std::memcpy(stack_below, base + sp - sizeof(stack_below), sizeof(stack_below));|1|read|AdxfServerPass dead guest stack save (read-only)
+src/net/np_det_middleware.cpp|std::memcpy(stack_params, base + sp + 20, sizeof(stack_params));|1|read|AdxfServerPass dead guest stack param-save save (read-only)
+src/net/np_det_middleware.cpp|DOA4_RB_ANNOUNCE(base + sp - sizeof(stack_below), sizeof(stack_below));|1|not-a-write|announce of the next line
+src/net/np_det_middleware.cpp|std::memcpy(base + sp - sizeof(stack_below), stack_below, sizeof(stack_below));|1|announced|AdxfServerPass dead guest stack restore
+src/net/np_det_middleware.cpp|DOA4_RB_ANNOUNCE(base + sp + 20, sizeof(stack_params));|1|not-a-write|announce of the next line
+src/net/np_det_middleware.cpp|std::memcpy(base + sp + 20, stack_params, sizeof(stack_params));|1|announced|AdxfServerPass dead guest stack param-save restore
+src/net/np_det_middleware.cpp|const uint8_t queue_busy = base[rules::kAsyncFileQueueBusyAddr];|1|read|AsyncLoadActive: async file queue busy flag
+src/net/np_det_middleware.cpp|const uint8_t slot0_state = base[rules::kAsyncFileSlot0StateAddr];|1|read|AsyncLoadActive: async file queue slot 0 state
+src/net/np_det_middleware.cpp|const uint32_t adxf_handle = rex::memory::load_and_swap<uint32_t>(base + rules::kAsyncReaderHandleAddr);|1|read|AsyncLoadActive: open CRI ADXF reader handle
+src/net/np_det_middleware.cpp|const uint32_t adxf_handle = rex::memory::load_and_swap<uint32_t>(base + rules::kAsyncReaderHandleAddr);|2|read|MiddlewareFrame RerunHold: open CRI ADXF reader handle
 src/net/np_det_online.cpp|const uint32_t before = rex::memory::load_and_swap<uint32_t>(base + field);|1|read|socket field
 src/net/np_det_online.cpp|rex::memory::store_and_swap<uint32_t>(base + field, kNoSocket);|1|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
 src/net/np_det_online.cpp|const uint32_t before = rex::memory::load_and_swap<uint32_t>(base + field);|2|read|socket field
@@ -281,6 +291,14 @@ src/rollback/rb_driver_glue.cpp|std::memcpy(out + done, src, chunk);|1|read|Save
 src/rollback/rb_driver_glue.cpp|std::memcpy(dst, in + done, chunk);|1|control|SaveViewWrite (T15, ledger R215 Q1): LoadFrame's write-back of frame F's fiber records through the save view, after Load(F), the other threads parked; no announce required: the save view is the load's own route (design 6.9; Load writes through it unannounced), and the bytes are F's as copied at F's cut before Boundary(F), so a page F lists already holds them after Load and a page F does not list is not in F's log
 src/rollback/rb_driver_glue.cpp|std::memcpy(ctx, bytes, std::min(n, sizeof(::PPCContext)));|1|host-buffer|WriteCtx (T15): the caller's PPCContext (a host struct, not guest memory) written back from the host block
 src/rollback/rb_driver_glue.cpp|const bool fight = base[kFightState] == 2;|1|read|DriverCut (T15; moved from ListFrame, T11 J11): reads the fight byte 0x830ACF85 (R-12); no write
+src/rollback/rb_driver_glue.cpp|std::memcpy(stack_below, base + sp - sizeof(stack_below), sizeof(stack_below));|1|read|CloseSpeculativeAdxf dead guest stack save (read-only)
+src/rollback/rb_driver_glue.cpp|std::memcpy(stack_params, base + sp + 20, sizeof(stack_params));|1|read|CloseSpeculativeAdxf dead guest stack param-save save (read-only)
+src/rollback/rb_driver_glue.cpp|DOA4_RB_ANNOUNCE(base + sp - sizeof(stack_below), sizeof(stack_below));|1|not-a-write|announce of the next line
+src/rollback/rb_driver_glue.cpp|std::memcpy(base + sp - sizeof(stack_below), stack_below, sizeof(stack_below));|1|announced|CloseSpeculativeAdxf dead guest stack restore
+src/rollback/rb_driver_glue.cpp|DOA4_RB_ANNOUNCE(base + sp + 20, sizeof(stack_params));|1|not-a-write|announce of the next line
+src/rollback/rb_driver_glue.cpp|std::memcpy(base + sp + 20, stack_params, sizeof(stack_params));|1|announced|CloseSpeculativeAdxf dead guest stack param-save restore
+src/rollback/rb_driver_glue.cpp|(base != nullptr) ? rex::memory::load_and_swap<uint32_t>(base + doa4::np::rules::kAsyncReaderHandleAddr) : 0u;|1|read|LoadNpFrame pre-load CRI ADXF reader handle
+src/rollback/rb_driver_glue.cpp|rex::memory::load_and_swap<uint32_t>(base + doa4::np::rules::kAsyncReaderHandleAddr);|1|read|LoadNpFrame post-load CRI ADXF reader handle
 src/rollback/rb_fiber.cpp|std::memset(reinterpret_cast<void*>(frame), 0, flow->base - frame);|1|host-buffer|MakeInitialFrame (T13): zeroes a flow's initial frame in its own host stack block (VirtualAlloc, not guest memory)
 src/rollback/rb_fiber.cpp|std::memcpy(reinterpret_cast<void*>(e.rsp), e.stack.data(), e.stack.size());|1|host-buffer|LoadFibers (T13): writes a saved flow's host stack bytes back into its own block (VirtualAlloc, not guest memory)
 src/rollback/rb_fiber.cpp|std::memcpy(reinterpret_cast<void*>(c.from), c.bytes.data(), c.bytes.size());|1|host-buffer|PutBackFlows (T16c, rulings Z4): the judge's put-back of a flow's present host stack bytes [min(rsp at F, rsp now), base) into its own block (VirtualAlloc, not guest memory)
@@ -903,8 +921,11 @@ src/doa4_threshold_readers.cpp|REX_STACK_STORE_U32(ea, ctx.r1.u32);|1|store-chec
 src/doa4_threshold_readers.cpp|REX_STACK_STORE_U32(ea, ctx.r1.u32);|2|store-check|reaches the patched dead_or_alive_4_pch.h store check
 src/net/np_session.cpp|return (uint32_t(Xxh3(base + desc_va, hash_len)) & ~3u) | (tag & 3u);|1|read|v0.13/0.4.0 read of guest memory
 src/net/np_session.cpp|const uint32_t p0 = has_params ? rex::memory::load_and_swap<uint32_t>(base + params_va + 0u) : 0u;|1|read|RbD3dSurfaceCanonicalId reads D3DSURFACE_PARAMETERS.Base
-src/net/np_session.cpp|const uint32_t p1 = has_params ? rex::memory::load_and_swap<uint32_t>(base + params_va + 4u) : 0u;|1|read|RbD3dSurfaceCanonicalId reads D3DSURFACE_PARAMETERS.HierarchicalZBase
-src/net/np_session.cpp|const uint32_t p2 = has_params ? rex::memory::load_and_swap<uint32_t>(base + params_va + 8u) : 0u;|1|read|RbD3dSurfaceCanonicalId reads D3DSURFACE_PARAMETERS.ColorExpBias
+src/net/np_session.cpp|rules::RollbackFightActive(base[kFightState], base[doa4::unlocked_fps::kFightPhaseAddr]);|1|read|rollback pad normalization fight-active check
+src/net/np_session.cpp|rules::RollbackFightActive(base[kFightState], base[doa4::unlocked_fps::kFightPhaseAddr]);|2|read|rollback menu delay fight-active check
+src/net/np_session.cpp|const bool in_round = base[kFightState] == kFightRound;|1|read|rollback active round check
+src/net/np_session.cpp|const bool fight = rules::RollbackFightActive(base[kFightState], base[doa4::unlocked_fps::kFightPhaseAddr]);|1|read|rollback fight-active check
+src/net/np_session.cpp|if (rules::RollbackPredictionAllowed(base[kFightState], base[doa4::unlocked_fps::kFightPhaseAddr], async_load)) {|1|read|rollback prediction gate (fight active and no mid-fight async load)
 src/net/np_session.cpp|s.digest_row[i] = Xxh3(base + r.address, r.length);|1|read|v0.13/0.4.0 read of guest memory
 src/net/np_session.cpp|s.sweep_row[i] = Xxh3(base + lo, kBlock);|1|read|v0.13/0.4.0 read of guest memory
 src/net/np_session.cpp|ss.scene_state = base[doa4::unlocked_fps::kSceneStateAddr];|1|read|v0.13/0.4.0 read of guest memory

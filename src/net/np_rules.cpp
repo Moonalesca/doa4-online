@@ -714,6 +714,22 @@ bool RollbackFightActive(uint8_t fight_state, uint8_t fight_phase) {
   return fight_state == kRbFightRoundState && fight_phase >= kRbFightPhaseActiveMin;
 }
 
+bool RollbackAsyncLoadActive(uint8_t queue_busy, uint8_t slot0_state, uint32_t adxf_handle, bool loader_pending) {
+  return queue_busy != 0 || slot0_state != kAsyncFileSlotEmpty || adxf_handle != 0 || loader_pending;
+}
+
+bool RollbackPredictionAllowed(uint8_t fight_state, uint8_t fight_phase, bool async_load_active) {
+  return RollbackFightActive(fight_state, fight_phase) && !async_load_active;
+}
+
+bool ShouldCloseSpeculativeAdxf(uint32_t pre_load_adxf, uint32_t post_load_adxf) {
+  return pre_load_adxf != 0 && pre_load_adxf != post_load_adxf;
+}
+
+bool ShouldStepAdxfDuringHold(bool cri_ready, uint32_t adxf_handle) {
+  return cri_ready && adxf_handle != 0;
+}
+
 namespace {
 void NormalizeStick(int16_t* x, int16_t* y, int16_t deadzone, bool snap_octant) {
   if (!x || !y) return;

@@ -58,4 +58,8 @@ std::string FixSetName();
 // False outside a session, so the hook runs the original exactly as before. lr = the call's return address.
 bool SkipKeepAliveSwap(uint32_t lr);
 
+// True while the game's async CRI file queue, active CRI ADXF reader handle, or loader job ring has work in flight.
+// Used by rollback sessions to drop prediction to lockstep during mid-fight asset streaming (e.g. Temple stairs).
+bool AsyncLoadActive(const uint8_t* base);
+
 }  // namespace doa4::np::det

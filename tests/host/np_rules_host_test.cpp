@@ -2126,6 +2126,39 @@ static void TestRollbackHelpers() {
   CHECK(rules::RollbackFightActive(2, 6));
   CHECK(!rules::RollbackFightActive(3, 2));
 
+  Group("RollbackAsyncLoadActive: flags any active/queued file read, CRI ADXF handle, or loader job");
+  CHECK(rules::kAsyncFileQueueBusyAddr == 0x830B5378u);
+  CHECK(rules::kAsyncFileSlot0StateAddr == 0x830B537Du);
+  CHECK(rules::kAsyncReaderHandleAddr == 0x830B679Cu);
+  CHECK(rules::kAsyncFileSlotEmpty == 0xFFu);
+  CHECK(!rules::RollbackAsyncLoadActive(0, 0xFFu, 0u, false));
+  CHECK(rules::RollbackAsyncLoadActive(1, 0xFFu, 0u, false));
+  CHECK(rules::RollbackAsyncLoadActive(0, 0xFEu, 0u, false));          // queued before sub_82402600 opens handle
+  CHECK(rules::RollbackAsyncLoadActive(0, 0x00u, 0u, false));          // active slot 0 read
+  CHECK(rules::RollbackAsyncLoadActive(0, 0xFFu, 0x835978A0u, false)); // open CRI ADXF handle
+  CHECK(rules::RollbackAsyncLoadActive(0, 0xFFu, 0u, true));           // pending loader ring job
+
+  Group("RollbackPredictionAllowed: drops to lockstep during mid-fight async stage/asset loads");
+  CHECK(rules::RollbackPredictionAllowed(2, 2, false));
+  CHECK(rules::RollbackPredictionAllowed(2, 3, false));
+  CHECK(!rules::RollbackPredictionAllowed(2, 2, true));  // Temple stairs mid-fight tier stream
+  CHECK(!rules::RollbackPredictionAllowed(2, 3, true));
+  CHECK(!rules::RollbackPredictionAllowed(2, 1, false)); // pre-fight phase 1 still blocked
+  CHECK(!rules::RollbackPredictionAllowed(3, 2, false)); // post-round still blocked
+  CHECK(!rules::RollbackPredictionAllowed(0, 2, false));
+
+  Group("ShouldCloseSpeculativeAdxf: closes CRI handle only when opened after target_np");
+  CHECK(!rules::ShouldCloseSpeculativeAdxf(0u, 0u));
+  CHECK(rules::ShouldCloseSpeculativeAdxf(0x835978A0u, 0u));
+  CHECK(!rules::ShouldCloseSpeculativeAdxf(0x835978A0u, 0x835978A0u));
+  CHECK(!rules::ShouldCloseSpeculativeAdxf(0u, 0x835978A0u));
+
+  Group("ShouldStepAdxfDuringHold: steps ADXF group 4 under RerunHold only when CRI ready and handle open");
+  CHECK(!rules::ShouldStepAdxfDuringHold(false, 0u));
+  CHECK(!rules::ShouldStepAdxfDuringHold(false, 0x835978A0u));
+  CHECK(!rules::ShouldStepAdxfDuringHold(true, 0u));
+  CHECK(rules::ShouldStepAdxfDuringHold(true, 0x835978A0u));
+
   Group("NormalizeRollbackPadAxes: deadzone zeroes resting stick/trigger drift");
   {
     uint8_t lt = 30, rt = 12;

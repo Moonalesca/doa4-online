@@ -19,6 +19,7 @@
 // R408): rung 2's install (DOA4_RB_RUNG2* parsed once before ReadConfig's lines; on and not refused, it refuses the
 // smoke and the judge, and with the driver on its hook takes the judge slot), FinishRung2 after FinishJudge.
 
+#include "rollback/rb_announce.h"
 #include "rollback/rb_driver.h"
 #include "rollback/rb_changed.h"
 #include "rollback/rb_heap.h"
@@ -29,6 +30,8 @@
 #include "rollback/rb_rewind.h"
 #include "rollback/rb_rung2.h"
 #include "rollback/rb_rung2_glue.h"
+
+#include <xmmintrin.h>
 
 #include <algorithm>
 #include <chrono>
@@ -51,11 +54,18 @@
 #include <rex/kernel/savestate_glue.h>
 #include <rex/logging/log_category.h>
 #include <rex/logging/logger.h>
+#include <rex/memory.h>
 #include <rex/ppc/context.h>
+#include <rex/ppc/hook.h>
 #include <rex/savestate.h>
 
 #include "net/np_rollback_glue.h"
+#include "net/np_rules.h"
 #include "net/np_session.h"
+
+extern "C" {
+REX_EXTERN(__imp__sub_829BBCF0);
+}
 
 namespace doa4::rb {
 
@@ -402,6 +412,40 @@ Installed& TheInstalled() {
 }
 Driver& TheDriver() { return *TheInstalled().driver; }
 
+// Closes a CRI ADXF handle opened on a speculative frame that was rolled back out of guest memory.
+// CRI ADXF/ADXSTM/cvFs globals live outside the savestate range, so leaving the handle open leaks a slot
+// or causes stale completion state on re-simulation. Preserves registers, MXCSR, virtual clock, det
+// counters (closing can invoke inline CRI jobs), and dead guest stack bytes.
+void CloseSpeculativeAdxf(::PPCContext& ctx, uint8_t* base, uint32_t handle) {
+  const ::PPCContext saved = ctx;
+  const unsigned csr = _mm_getcsr();
+  const doa4::np::ThreadClock saved_clock = doa4::np::det::SaveCurrentThreadClock();
+  uint32_t saved_counters[doa4::np::det::kGlueCounterCount] = {};
+  const bool have_counters = doa4::np::det::CountersGet(saved_counters, doa4::np::det::kGlueCounterCount);
+  uint8_t stack_below[4096];
+  uint8_t stack_params[32];
+  const uint32_t sp = ctx.r1.u32;
+  const bool save_stack = sp >= 0x70004000u && sp < 0x80000000u;
+  if (save_stack) {
+    std::memcpy(stack_below, base + sp - sizeof(stack_below), sizeof(stack_below));
+    std::memcpy(stack_params, base + sp + 20, sizeof(stack_params));
+  }
+  ctx.r3.u64 = handle;
+  __imp__sub_829BBCF0(ctx, base);
+  if (save_stack) {
+    DOA4_RB_ANNOUNCE(base + sp - sizeof(stack_below), sizeof(stack_below));
+    std::memcpy(base + sp - sizeof(stack_below), stack_below, sizeof(stack_below));
+    DOA4_RB_ANNOUNCE(base + sp + 20, sizeof(stack_params));
+    std::memcpy(base + sp + 20, stack_params, sizeof(stack_params));
+  }
+  if (have_counters) {
+    (void)doa4::np::det::CountersSet(saved_counters, doa4::np::det::kGlueCounterCount);
+  }
+  doa4::np::det::RestoreCurrentThreadClock(saved_clock);
+  ctx = saved;
+  _mm_setcsr(csr);
+}
+
 }  // namespace
 
 void DriverCut(::PPCContext& ctx, uint8_t* base) {
@@ -453,7 +497,7 @@ bool CanRollbackToNpFrame(int64_t target_np, std::string* why) {
   return true;
 }
 
-RbLoad LoadNpFrame(::PPCContext& ctx, uint8_t* /*base*/, uint32_t target_np, uint32_t current_np,
+RbLoad LoadNpFrame(::PPCContext& ctx, uint8_t* base, uint32_t target_np, uint32_t current_np,
                    const doa4::np::FrameInput& target_input, bool discard_gpu, std::string* why) {
   if (!CanRollbackToNpFrame(int64_t(target_np), why)) {
     return RbLoad::kNotLoadable;
@@ -463,6 +507,8 @@ RbLoad LoadNpFrame(::PPCContext& ctx, uint8_t* /*base*/, uint32_t target_np, uin
     if (why != nullptr) *why = "no host snap";
     return RbLoad::kNotLoadable;
   }
+  const uint32_t pre_load_adxf =
+      (base != nullptr) ? rex::memory::load_and_swap<uint32_t>(base + doa4::np::rules::kAsyncReaderHandleAddr) : 0u;
   const HostSnap snap = *snap_ptr;
   struct ApplyCtx {
     const HostSnap* snap;
@@ -494,6 +540,15 @@ RbLoad LoadNpFrame(::PPCContext& ctx, uint8_t* /*base*/, uint32_t target_np, uin
     return true;
   };
   const RbLoad r = TheDriver().LoadCut(&ctx, sizeof ctx, snap.save_frame, apply_fn, &apply);
+  if (r == RbLoad::kOk && base != nullptr) {
+    const uint32_t post_load_adxf =
+        rex::memory::load_and_swap<uint32_t>(base + doa4::np::rules::kAsyncReaderHandleAddr);
+    if (doa4::np::rules::ShouldCloseSpeculativeAdxf(pre_load_adxf, post_load_adxf)) {
+      CloseSpeculativeAdxf(ctx, base, pre_load_adxf);
+      REXLOG_INFO("[rb] closed speculative CRI ADXF handle 0x{:08X} on rollback {} -> {} (restored=0x{:08X})",
+                  pre_load_adxf, current_np, target_np, post_load_adxf);
+    }
+  }
   if (r != RbLoad::kOk && why != nullptr && why->empty()) {
     *why = RbLoadName(r);
   }

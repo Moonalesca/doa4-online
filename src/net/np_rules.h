@@ -224,6 +224,21 @@ inline constexpr uint8_t kRbFightRoundState = 2;
 inline constexpr uint8_t kRbFightPhaseActiveMin = 2;
 bool RollbackFightActive(uint8_t fight_state, uint8_t fight_phase);
 
+// Mid-fight CRI async file-load state (sub_82401CD8 / sub_82402600 / sub_824026E8):
+//   0x830B5378  u8    async file queue busy flag (non-zero while a request is active)
+//   0x830B537D  u8    async file queue slot 0 state (0xFF empty, 0xFE queued before open, 0 reading)
+//   0x830B679C  be32  single async reader slot's open CRI ADXF handle pointer (0x835978A0.. or 0)
+// CRI ADXF/ADXSTM/cvFs globals (0x835978A0+) live outside the savestate range, so mid-fight tier streaming
+// (e.g. Temple stairs files 610/611) must run in lockstep and unwind any handle opened on a speculative frame.
+inline constexpr uint32_t kAsyncFileQueueBusyAddr = 0x830B5378u;
+inline constexpr uint32_t kAsyncFileSlot0StateAddr = 0x830B537Du;
+inline constexpr uint32_t kAsyncReaderHandleAddr = 0x830B679Cu;
+inline constexpr uint8_t kAsyncFileSlotEmpty = 0xFFu;
+bool RollbackAsyncLoadActive(uint8_t queue_busy, uint8_t slot0_state, uint32_t adxf_handle, bool loader_pending);
+bool RollbackPredictionAllowed(uint8_t fight_state, uint8_t fight_phase, bool async_load_active);
+bool ShouldCloseSpeculativeAdxf(uint32_t pre_load_adxf, uint32_t post_load_adxf);
+bool ShouldStepAdxfDuringHold(bool cri_ready, uint32_t adxf_handle);
+
 // Normalizes analog pad axes before GekkoNet input comparison in rollback sessions using DOA4's exact Ghidra-verified
 // deadzones (pad_mgr +0xD12..+0xD16: left thumb 7849, right thumb 8689, trigger 30) so resting stick drift never
 // triggers false rollbacks. When snap_sticks is true (active fight), snaps outside-deadzone sticks to DOA4's exact

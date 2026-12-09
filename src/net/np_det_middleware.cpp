@@ -45,9 +45,12 @@
 #include "generated/default/dead_or_alive_4_funcs.h"
 
 #include "../doa4_intro_skip.h"
+#include "np_det.h"
 #include "np_det_internal.h"
+#include "np_rules.h"
 #include "np_session.h"
 #include "np_slow_fps.h"
+#include "rollback/rb_announce.h"
 #include "rollback/rb_wait.h"
 #if defined(DOA4_ROLLBACK)
 #include "np_rollback_glue.h"  // T18b: rung 2's audio units, slow-motion refusals and SDK audio values
@@ -69,6 +72,7 @@ REX_EXTERN(__imp__sub_8242A3A8);
 REX_EXTERN(__imp__sub_8242A0F0);
 REX_EXTERN(__imp__sub_8277EFC8);
 REX_EXTERN(__imp__sub_829BC7F0);
+REX_EXTERN(__imp__sub_829BCD60);
 REX_EXTERN(__imp__sub_829BF498);
 REX_EXTERN(__imp__sub_829C9958);
 REX_EXTERN(__imp__sub_8296DFE8);
@@ -371,6 +375,37 @@ void CriPass(PPCContext& ctx, uint8_t* base) {
   _mm_setcsr(csr);  // the cached flush mode in ctx must match the hardware again
 }
 
+#if defined(DOA4_ROLLBACK)
+// Steps only ADXF_ExecServer (CRI group 4's sole callback sub_829BCF30 -> sub_829BCD60) during RerunHold when
+// a CRI ADXF handle is open (e.g. re-opened on a re-simulated frame after a rollback). Leaves audio/BGM groups
+// (2 and 6) untouched and preserves registers, MXCSR, virtual clock, and dead guest stack bytes.
+void AdxfServerPass(PPCContext& ctx, uint8_t* base) {
+  const PPCContext saved = ctx;
+  const unsigned csr = _mm_getcsr();
+  const doa4::np::ThreadClock saved_clock = SaveCurrentThreadClock();
+  uint8_t stack_below[4096];
+  uint8_t stack_params[32];
+  const uint32_t sp = ctx.r1.u32;
+  const bool save_stack = sp >= 0x70004000u && sp < 0x80000000u;
+  if (save_stack) {
+    std::memcpy(stack_below, base + sp - sizeof(stack_below), sizeof(stack_below));
+    std::memcpy(stack_params, base + sp + 20, sizeof(stack_params));
+  }
+  t_on_main_pass = true;
+  __imp__sub_829BCD60(ctx, base);
+  t_on_main_pass = false;
+  if (save_stack) {
+    DOA4_RB_ANNOUNCE(base + sp - sizeof(stack_below), sizeof(stack_below));
+    std::memcpy(base + sp - sizeof(stack_below), stack_below, sizeof(stack_below));
+    DOA4_RB_ANNOUNCE(base + sp + 20, sizeof(stack_params));
+    std::memcpy(base + sp + 20, stack_params, sizeof(stack_params));
+  }
+  RestoreCurrentThreadClock(saved_clock);
+  ctx = saved;
+  _mm_setcsr(csr);
+}
+#endif
+
 // Hunt instrument (DOA4_NP_WATCH=<hex address>,<hex length>): logs which step
 // of the frame boundary changes the watched bytes (none should: the boundary
 // runs no game code except the middleware passes).
@@ -403,6 +438,14 @@ Watch g_watch;
 
 void MiddlewareThreadCreated(uint32_t start) {
   if (start == kCriThreadB) g_cri_created.store(true, std::memory_order_release);
+}
+
+bool AsyncLoadActive(const uint8_t* base) {
+  if (base == nullptr) return false;
+  const uint8_t queue_busy = base[rules::kAsyncFileQueueBusyAddr];
+  const uint8_t slot0_state = base[rules::kAsyncFileSlot0StateAddr];
+  const uint32_t adxf_handle = rex::memory::load_and_swap<uint32_t>(base + rules::kAsyncReaderHandleAddr);
+  return rules::RollbackAsyncLoadActive(queue_busy, slot0_state, adxf_handle, LoaderPending(base));
 }
 
 void MiddlewareStart() {
@@ -526,9 +569,13 @@ void MiddlewareFrame(uint32_t frame, PPCContext& ctx, uint8_t* base) {
     t = Clk::now();
 #if defined(DOA4_ROLLBACK)
     if (held.hold) {
-      if (g_cri_ready.load(std::memory_order_acquire)) {  // CriPass's own test and count; no pass
+      if (g_cri_ready.load(std::memory_order_acquire)) {  // CriPass's own test and count; no full pass
         Count(kPrCriPasses);
         doa4::rb::rewind::TheHold().NoteCri();
+        const uint32_t adxf_handle = rex::memory::load_and_swap<uint32_t>(base + rules::kAsyncReaderHandleAddr);
+        if (rules::ShouldStepAdxfDuringHold(true, adxf_handle)) {
+          AdxfServerPass(ctx, base);
+        }
       }
     } else {
       CriPass(ctx, base);
