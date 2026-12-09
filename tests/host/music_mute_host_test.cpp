@@ -1,4 +1,4 @@
-// Host test for src/doa4_music_mute.h (BGM category-0 volume mute guard).
+// Host test for src/doa4_music_mute.h (BGM category-1 volume mute guard at *(u32*)0x831A7AD8 + 4).
 #include "../../src/doa4_music_mute.h"
 
 #include <bit>
@@ -75,25 +75,25 @@ void TestNullAndInvalidPtr() {
   WriteBe32(mem.data(), kTestPtrAddr, kTestTableAddr + 2u);
   CHECK(!mm::BgmVolumeAddr(mem.data(), kTestPtrAddr).has_value());
 
-  // Valid minimum and maximum boundary addresses
+  // Valid minimum and maximum boundary addresses (BGM is slot [1] = table + 4)
   WriteBe32(mem.data(), kTestPtrAddr, mm::kGuestAddrMin);
-  CHECK(mm::BgmVolumeAddr(mem.data(), kTestPtrAddr) == mm::kGuestAddrMin);
+  CHECK(mm::BgmVolumeAddr(mem.data(), kTestPtrAddr) == mm::kGuestAddrMin + mm::kBgmCategoryOffset);
   WriteBe32(mem.data(), kTestPtrAddr, mm::kGuestAddrMax - 12u);
-  CHECK(mm::BgmVolumeAddr(mem.data(), kTestPtrAddr) == mm::kGuestAddrMax - 12u);
+  CHECK(mm::BgmVolumeAddr(mem.data(), kTestPtrAddr) == mm::kGuestAddrMax - 12u + mm::kBgmCategoryOffset);
 }
 
 void TestMutedZeroesOnlyBgmAndRestores() {
   std::vector<uint8_t> mem(0x20000u, 0);
   WriteBe32(mem.data(), kTestPtrAddr, kTestTableAddr);
-  WriteBeFloat(mem.data(), kTestTableAddr + 0u, 0.8f);
-  WriteBeFloat(mem.data(), kTestTableAddr + 4u, 0.7f);
-  WriteBeFloat(mem.data(), kTestTableAddr + 8u, 0.6f);
+  WriteBeFloat(mem.data(), kTestTableAddr + 0u, 0.8f);  // [0] SE (SFX)
+  WriteBeFloat(mem.data(), kTestTableAddr + 4u, 0.7f);  // [1] BGM
+  WriteBeFloat(mem.data(), kTestTableAddr + 8u, 0.6f);  // [2] Voice
 
   {
     mm::ScopedBgmMute m(mem.data(), true, kTestPtrAddr);
     CHECK(m.active());
-    CHECK(ReadBe32(mem.data(), kTestTableAddr + 0u) == 0u);
-    CHECK(ReadBeFloat(mem.data(), kTestTableAddr + 4u) == 0.7f);
+    CHECK(ReadBeFloat(mem.data(), kTestTableAddr + 0u) == 0.8f);
+    CHECK(ReadBe32(mem.data(), kTestTableAddr + 4u) == 0u);
     CHECK(ReadBeFloat(mem.data(), kTestTableAddr + 8u) == 0.6f);
   }
 
@@ -105,42 +105,42 @@ void TestMutedZeroesOnlyBgmAndRestores() {
 void TestUnmutedLeavesBgmUntouched() {
   std::vector<uint8_t> mem(0x20000u, 0);
   WriteBe32(mem.data(), kTestPtrAddr, kTestTableAddr);
-  WriteBeFloat(mem.data(), kTestTableAddr + 0u, 0.8f);
+  WriteBeFloat(mem.data(), kTestTableAddr + 4u, 0.8f);
 
   {
     mm::ScopedBgmMute m(mem.data(), false, kTestPtrAddr);
     CHECK(!m.active());
-    CHECK(ReadBeFloat(mem.data(), kTestTableAddr + 0u) == 0.8f);
+    CHECK(ReadBeFloat(mem.data(), kTestTableAddr + 4u) == 0.8f);
   }
-  CHECK(ReadBeFloat(mem.data(), kTestTableAddr + 0u) == 0.8f);
+  CHECK(ReadBeFloat(mem.data(), kTestTableAddr + 4u) == 0.8f);
 }
 
 void TestAlreadyZeroStaysZero() {
   std::vector<uint8_t> mem(0x20000u, 0);
   WriteBe32(mem.data(), kTestPtrAddr, kTestTableAddr);
-  WriteBeFloat(mem.data(), kTestTableAddr + 0u, 0.0f);
+  WriteBeFloat(mem.data(), kTestTableAddr + 4u, 0.0f);
 
   {
     mm::ScopedBgmMute m(mem.data(), true, kTestPtrAddr);
-    CHECK(ReadBe32(mem.data(), kTestTableAddr + 0u) == 0u);
+    CHECK(ReadBe32(mem.data(), kTestTableAddr + 4u) == 0u);
   }
-  CHECK(ReadBe32(mem.data(), kTestTableAddr + 0u) == 0u);
+  CHECK(ReadBe32(mem.data(), kTestTableAddr + 4u) == 0u);
 }
 
 void TestConcurrentWriteNotClobbered() {
   std::vector<uint8_t> mem(0x20000u, 0);
   WriteBe32(mem.data(), kTestPtrAddr, kTestTableAddr);
-  WriteBeFloat(mem.data(), kTestTableAddr + 0u, 0.8f);
+  WriteBeFloat(mem.data(), kTestTableAddr + 4u, 0.8f);
 
   {
     mm::ScopedBgmMute m(mem.data(), true, kTestPtrAddr);
     CHECK(m.active());
-    CHECK(ReadBe32(mem.data(), kTestTableAddr + 0u) == 0u);
+    CHECK(ReadBe32(mem.data(), kTestTableAddr + 4u) == 0u);
     // Simulate concurrent game-thread write while sound tick is muted.
-    WriteBeFloat(mem.data(), kTestTableAddr + 0u, 0.5f);
+    WriteBeFloat(mem.data(), kTestTableAddr + 4u, 0.5f);
   }
   // Destructor CAS must not clobber the newer 0.5f back to 0.8f.
-  CHECK(ReadBeFloat(mem.data(), kTestTableAddr + 0u) == 0.5f);
+  CHECK(ReadBeFloat(mem.data(), kTestTableAddr + 4u) == 0.5f);
 }
 
 }  // namespace

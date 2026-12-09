@@ -5,9 +5,9 @@
 //   - sub_827723A0 (snd_UpdateVoices3DAndVolume): voice-bank voices
 //   - sub_82776988 (snd_UpdateMixerSlots3DAndVolume): 8 mixer slots
 // All three multiply each sound's volume by categoryVolume[category], where categoryVolume is
-// *(u32*)0x831A7AD8 and category 0 is BGM. Wrapping each call in ScopedBgmMute zeroes only category 0
-// while doa4_mute_music is true, leaving Voice/Movie (category 1), SE (category 2), and the player's
-// saved in-game BGM volume (profile + 0x21) untouched.
+// *(u32*)0x831A7AD8 and category 1 (+4) is BGM (verified in sub_823069B8, sub_8251D328, sub_82730EF8).
+// Wrapping each call in ScopedBgmMute zeroes only category 1 while doa4_mute_music is true, leaving
+// SE (category 0), Voice/Movie (category 2), and the player's saved in-game BGM volume (profile + 0x20) untouched.
 
 #include "doa4_music_mute.h"
 

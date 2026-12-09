@@ -72,6 +72,24 @@ namespace doa4 {
 
 namespace {
 ImFont* g_menu_font = nullptr;  // AddMenuFont's; set once at start-up on the UI thread, before any menu draws
+
+// Draws a crisp filled 5-pointed star centered at `center` with outer radius `outer_r`.
+// Uses precomputed vertices (outer radius 1.0, inner radius 0.42, -90 deg + k * 36 deg) for ASCII-only ProggyClean.
+void DrawStarIcon(ImDrawList* draw, ImVec2 center, float outer_r, ImU32 fill) {
+  constexpr float kVx[10] = {
+      0.0f,         0.24686981f,  0.95105652f,  0.39944374f,  0.58778525f,
+      0.0f,        -0.58778525f, -0.39944374f, -0.95105652f, -0.24686981f};
+  constexpr float kVy[10] = {
+     -1.0f,        -0.33978714f, -0.30901699f,  0.12978714f,  0.80901699f,
+      0.42f,        0.80901699f,  0.12978714f, -0.30901699f, -0.33978714f};
+  ImVec2 pts[10];
+  for (int i = 0; i < 10; ++i) {
+    pts[i] = ImVec2(center.x + kVx[i] * outer_r, center.y + kVy[i] * outer_r);
+  }
+  for (int i = 0; i < 10; ++i) {
+    draw->AddTriangleFilled(center, pts[i], pts[(i + 1) % 10], fill);
+  }
+}
 }  // namespace
 
 void AddMenuFont(ImFontAtlas* atlas) {
@@ -215,7 +233,7 @@ constexpr std::array<const char*, 2> kSpeakersNote = {
     "Automatic follows Windows: 5.1 when the speakers are set to 5.1 or more,",
     "stereo otherwise. 5.1 surround always sends six channels."};
 constexpr float kVolumeSliderWidth = 260.0f;
-constexpr const char* kMuteMusicLabel = "Mute music";
+constexpr const char* kMuteMusicLabel = "Mute BGM";
 constexpr const char* kStarGitHubLabel = "Star on GitHub";
 constexpr const char* kVolumeSessionNote = "In an online session the volume is kept until the game closes.";
 constexpr const char* kFollowSpeedLabel = "Slow the sound with the game (online)";
@@ -704,25 +722,39 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
   // (a constraint, so a narrower size from an earlier opening or a drag cannot cut text off); clamped to the display.
   const ImGuiStyle& style = ImGui::GetStyle();
   const float width = display::MenuWindowWidth(WidestRow(), style.WindowPadding.x, style.ScrollbarSize, io.DisplaySize.x);
+  const float max_h = std::max(120.0f, io.DisplaySize.y - 32.0f);
   ImGui::SetNextWindowSize(ImVec2(width, 0.0f), font_changed ? ImGuiCond_Always : ImGuiCond_Appearing);
-  ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.0f), ImVec2(FLT_MAX, FLT_MAX));
-  // Menu-width design: a minimum that grows while the menu is open (a longer row on another tab or state) would widen the
-  // window to the right, past the game window's edge; it moves left as needed instead. Only from a recorded frame
-  // (last_x_ set), never on a font change (that frame keeps its centring call above).
-  if (!font_changed && last_x_) {
-    if (auto x = display::MenuWindowXAfterWiden(*last_x_, *last_w_, *last_min_w_, width, io.DisplaySize.x)) {
-      ImGui::SetNextWindowPos(ImVec2(*x, *last_y_), ImGuiCond_Always, ImVec2(0, 0));
+  ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.0f), ImVec2(FLT_MAX, max_h));
+  // Menu-width/height clamp: when the menu widens or grows taller (for example, expanding a collapsed section) past an
+  // edge of the game window, shift it back inside. Never on a font change (that frame keeps its centring call above).
+  if (font_changed) pending_y_.reset();
+  if (!font_changed && last_x_ && last_y_) {
+    std::optional<float> nx = display::MenuWindowXAfterWiden(*last_x_, *last_w_, *last_min_w_, width, io.DisplaySize.x);
+    std::optional<float> ny = pending_y_;
+    pending_y_.reset();
+    if (nx || ny) {
+      ImGui::SetNextWindowPos(ImVec2(nx.value_or(*last_x_), ny.value_or(*last_y_)), ImGuiCond_Always, ImVec2(0, 0));
     }
   }
-  if (ImGui::Begin("DOA4###doa4_menu", nullptr, ImGuiWindowFlags_NoCollapse)) {
+  if (ImGui::Begin("DOA4###doa4_menu", nullptr, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
     // Record from this opening's second drawn frame on: ImGui hides a newly created window for its first frame and
     // applies the centring pivot a frame later (imgui.cpp 1.92.5, HiddenFramesCannotSkipItems / SetWindowPosVal; no ini
     // file, imgui_drawer.cpp:121), so frame 1's position is not the centred one, and recording it and clamping on frame 2
     // would cancel the pending centring.
     if (++frames_drawn_ >= 2) {
-      last_x_ = ImGui::GetWindowPos().x;
-      last_y_ = ImGui::GetWindowPos().y;
-      last_w_ = ImGui::GetWindowSize().x;
+      const float cur_x = ImGui::GetWindowPos().x;
+      const float cur_y = ImGui::GetWindowPos().y;
+      const float cur_w = ImGui::GetWindowSize().x;
+      const float cur_h = ImGui::GetWindowSize().y;
+      if (last_h_) {
+        if (auto ny = display::MenuWindowYAfterGrow(cur_y, *last_h_, cur_h, io.DisplaySize.y)) {
+          pending_y_ = *ny;
+        }
+      }
+      last_x_ = cur_x;
+      last_y_ = cur_y;
+      last_w_ = cur_w;
+      last_h_ = cur_h;
       last_min_w_ = width;
     }
     // A4 (Hotkeys Task 8): an opening by pad highlights the first control of the tab shown. The window's first frame
@@ -787,22 +819,35 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
     }
     const std::string star_url = online_view::RepoPageUrl(DOA4_RELEASE_REPO);
     if (!star_url.empty()) {
-      const float star_w = ImGui::CalcTextSize(kStarGitHubLabel).x + ImGui::GetStyle().FramePadding.x * 2;
+      const ImGuiStyle& st = ImGui::GetStyle();
+      const float icon_w = ImGui::GetFontSize();
+      const float gap = st.ItemInnerSpacing.x;
+      const float text_w = ImGui::CalcTextSize(kStarGitHubLabel).x;
+      const float star_w = st.FramePadding.x * 2 + icon_w + gap + text_w;
       ImGui::SameLine();
       const float avail = ImGui::GetContentRegionAvail().x;
       if (avail > star_w) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - star_w));
       ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.24f, 0.28f, 0.70f));
       ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.32f, 0.36f, 0.44f, 0.90f));
       ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.18f, 0.20f, 0.25f, 1.00f));
-      if (ImGui::Button(kStarGitHubLabel)) {
+      const bool clicked = ImGui::Button("##star_github", ImVec2(star_w, 0.0f));
+      const ImVec2 bmin = ImGui::GetItemRectMin();
+      const ImVec2 bmax = ImGui::GetItemRectMax();
+      const float mid_y = (bmin.y + bmax.y) * 0.5f;
+      ImDrawList* draw = ImGui::GetWindowDrawList();
+      DrawStarIcon(draw, ImVec2(bmin.x + st.FramePadding.x + icon_w * 0.5f, mid_y), icon_w * 0.46f,
+                   IM_COL32(245, 200, 66, 255));
+      draw->AddText(ImVec2(bmin.x + st.FramePadding.x + icon_w + gap, mid_y - ImGui::GetFontSize() * 0.5f),
+                    ImGui::GetColorU32(ImGuiCol_Text), kStarGitHubLabel);
+      ImGui::PopStyleColor(3);
+      if (clicked) {
         REXLOG_INFO("[doa4][menu] Star on GitHub: {}", star_url);
         host_.defer([close = host_.close_menu, star_url] {
           if (close) close();
           photo::OpenUrl(star_url);
         });
       }
-      ImGui::PopStyleColor(3);
-      ImGui::SetItemTooltip("Enjoying DOA4 Online? Click to star the project on GitHub!");
+      ImGui::SetItemTooltip("Enjoying DOA4 Online? Click to open the GitHub repo and star the project!");
     }
     // The quit confirm, in the menu window's own ID stack (HK73). Invariant: on every drawn frame the popup is open
     // exactly when confirm_open_ is set. A popup left in ImGui's popup stack by a menu closed with the confirm up (the
@@ -1018,7 +1063,8 @@ float MenuDialog::WidestRow() {
   if (host_.online.state) in = host_.online.state(false);
   w.push_back(OnlineTab::WidestRow(in, online_view::Describe(in),
                                    host_.extras ? UnsavedUnlocksWarning(*host_.extras) : nullptr));
-  w.push_back(row({button(CloseLabel()), button(kStarGitHubLabel)}));  // footer bar under every tab
+  const float star_button_w = button(kStarGitHubLabel) + ImGui::GetFontSize() + st.ItemInnerSpacing.x;
+  w.push_back(row({button(CloseLabel()), star_button_w}));  // footer bar under every tab
   float widest = 0;
   for (float x : w) widest = std::max(widest, x);
   return widest;
