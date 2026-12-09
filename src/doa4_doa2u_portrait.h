@@ -61,6 +61,10 @@ int32_t KeyFromName(std::string_view name);
 // No names: -1.
 int32_t KeyFromNames(std::span<const std::string> names, bool* conflict);
 
+// DOA3 Task 6 (portrait collision guard): true iff `names` is non-empty and every entry starts with "doa2u/".
+// Non-DOA2U packages (such as "doa3/...") must not inherit DOA2U's hardcoded portrait camera raise rows.
+bool IsDoa2uNames(std::span<const std::string> names);
+
 // Task 2: the test build's instrument line. The eye midpoint `mid` (world) through the box camera: clip = (mid, 1) *
 // view_proj (row-vector), ndc_y = clip.y / clip.w, eye_px = box_y + (1 - ndc_y) / 2 * box_h, depth = the view-space z
 // ((mid, 1) * view, column 2), px_per_m = (eye_px(mid) - eye_px(mid + 0.01 on world y)) / 0.01. A field that is not

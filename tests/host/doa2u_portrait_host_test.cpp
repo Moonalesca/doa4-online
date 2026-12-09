@@ -498,6 +498,30 @@ void CaseBoxEyeRow() {
   CHECK(!e.ndc_y && !e.eye_px && !e.px_per_m && !e.depth);
 }
 
+// ---- DOA3 Task 6: portrait collision guard (IsDoa2uNames) ----
+
+void TestDoa3NeckPackageGetsZeroPortraitRaise() {
+  g_case = "doa3_neck_package_gets_zero_portrait_raise";
+  const std::vector<std::string> doa2u_one = {"doa2u/bas00 bas00-pv.tpr"};
+  const std::vector<std::string> doa2u_two = {"doa2u/bas00 bas00-pv.tpr", "doa2u/bas01 bas00-pv.tpr"};
+  const std::vector<std::string> doa3_one = {"doa3/bas00 bas00-pv.tpr"};
+  const std::vector<std::string> mixed = {"doa2u/bas00 bas00-pv.tpr", "doa3/bas00 bas00-pv.tpr"};
+  const std::vector<std::string> empty;
+  const std::vector<std::string> bare = {"bas00-pv.tpr"};
+  const std::vector<std::string> prefix_only = {"doa2u_old/bas00 bas00-pv.tpr"};
+  const std::vector<std::string> no_slash = {"doa2u"};
+  CHECK(P::IsDoa2uNames(doa2u_one));
+  CHECK(P::IsDoa2uNames(doa2u_two));
+  CHECK(!P::IsDoa2uNames(doa3_one));
+  CHECK(!P::IsDoa2uNames(mixed));
+  CHECK(!P::IsDoa2uNames(empty));
+  CHECK(!P::IsDoa2uNames(bare));
+  CHECK(!P::IsDoa2uNames(prefix_only));
+  CHECK(!P::IsDoa2uNames(no_slash));
+  // Precondition: Bass (char 9) has a non-zero row in kRows, which DOA3 packages must not inherit.
+  CHECK(P::RaiseFor(P::kRows, 9, 0) != 0.0f);
+}
+
 struct Case {
   const char* name;
   void (*run)();
@@ -528,6 +552,7 @@ const Case kCases[] = {
     {"key_from_name", CaseKeyFromName},
     {"key_from_names", CaseKeyFromNames},
     {"box_eye_row", CaseBoxEyeRow},
+    {"doa3_neck_package_gets_zero_portrait_raise", TestDoa3NeckPackageGetsZeroPortraitRaise},
 };
 
 }  // namespace

@@ -143,6 +143,14 @@ int32_t KeyFromNames(std::span<const std::string> names, bool* conflict) {
   return first;
 }
 
+bool IsDoa2uNames(std::span<const std::string> names) {
+  if (names.empty()) return false;
+  for (const std::string& name : names) {
+    if (!name.starts_with("doa2u/")) return false;
+  }
+  return true;
+}
+
 EyeRow BoxEyeRow(const Vec3& mid, const Matrix& view, const Matrix& view_proj, float box_y, float box_h) {
   EyeRow out;
   const auto column = [](const Matrix& m, double x, double y, double z, int j) {

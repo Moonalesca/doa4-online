@@ -189,9 +189,12 @@ Layout Order(const std::vector<Entry>& builtin, const std::vector<Checked>& load
   std::vector<Entry> all;
   all.reserve(builtin.size() + loaded.size() + outfits.size());
   all.insert(all.end(), builtin.begin(), builtin.end());
-  // Design 6 (DOA2U Task 6, ruling Q6.1): the doa2u outfits before the format 1 costumes (the swimsuits among them).
+  // Design 6 (DOA2U Task 6, ruling Q6.1) + DOA3 Task 6: doa2u outfits, then doa3 outfits, before the format 1 costumes.
   for (const CheckedOutfit& c : outfits) {
     if (IsDoa2uSource(c.outfit.source)) all.push_back(OutfitEntry(c));
+  }
+  for (const CheckedOutfit& c : outfits) {
+    if (IsDoa3Source(c.outfit.source)) all.push_back(OutfitEntry(c));
   }
   for (const Checked& c : loaded) {
     Entry e;
@@ -202,10 +205,10 @@ Layout Order(const std::vector<Entry>& builtin, const std::vector<Checked>& load
     all.push_back(std::move(e));
   }
   for (const CheckedOutfit& c : outfits) {
-    if (!IsDoa2uSource(c.outfit.source)) all.push_back(OutfitEntry(c));
+    if (!IsDoa2uSource(c.outfit.source) && !IsDoa3Source(c.outfit.source)) all.push_back(OutfitEntry(c));
   }
-  // D1: characters ascending; stable, so builtin stays before the doa2u outfits, those before loaded, loaded before the
-  // other outfits, and each keeps its own order inside a character.
+  // D1: characters ascending; stable, so builtin stays before doa2u, doa2u before doa3, doa3 before loaded, loaded
+  // before the other outfits, and each keeps its own order inside a character.
   std::stable_sort(all.begin(), all.end(),
                    [](const Entry& a, const Entry& b) { return a.costume.character < b.costume.character; });
 
@@ -299,10 +302,14 @@ Layout Order(const std::vector<Entry>& builtin, const std::vector<Checked>& load
 
 bool IsDoa2uSource(std::string_view source) { return source == "doa2u"; }
 
+bool IsDoa3Source(std::string_view source) { return source == "doa3"; }
+
 std::set<std::string> Layout::YieldingKeys() const {
   std::set<std::string> out;
   for (const Entry& e : list) {
-    if (e.outfit && IsDoa2uSource(e.costume.source)) out.insert(e.costume.source + "/" + e.costume.label);
+    if (e.outfit && (IsDoa2uSource(e.costume.source) || IsDoa3Source(e.costume.source))) {
+      out.insert(e.costume.source + "/" + e.costume.label);
+    }
   }
   return out;
 }

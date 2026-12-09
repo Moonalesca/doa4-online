@@ -634,7 +634,7 @@ void neck_apply(PPCContext& ctx,uint8_t* base) {
     size_t filled=0;
     {
       std::scoped_lock neck_lock(neck_mutexes[0],neck_mutexes[1],neck_mutexes[2],neck_mutexes[3]);
-      struct Candidate { bool on=false; uint32_t player=0; std::optional<n::Row> row[2]; };
+      struct Candidate { bool on=false; uint32_t player=0; std::optional<n::Row> row[2]; bool doa2u_portrait=false; };
       std::array<Candidate,4> slots{};
       // DOA2U fix 5: every player's decision is stamped with this call's frame and cleared (no raise)
       const uint32_t frame=REX_LOAD_U32(kFrameCounter);
@@ -644,7 +644,7 @@ void neck_apply(PPCContext& ctx,uint8_t* base) {
         const uint32_t owner=e::kOwnerBase+s*e::kOwnerStride;
         const uint32_t p=REX_LOAD_U8(owner+e::kOwnerPlayer);
         if(p>=e::kPlayers)continue;
-        bool all_pass=true,any_neck=false;
+        bool all_pass=true,any_neck=false,all_doa2u=true;
         std::optional<n::Row> row[2];
         const Package* first=nullptr;  // fix 5: the first holder's package that passes the test (packages are never freed)
         bool held=false;               // fix 5: a non-null holder (an owner without one names no model: it decides nothing)
@@ -656,6 +656,7 @@ void neck_apply(PPCContext& ctx,uint8_t* base) {
           std::lock_guard lock(registry_mutex);const auto found=registry.find(model_object);
           if(found==registry.end() || !found->second->ready || REX_LOAD_U32(model_object)!=found->second->resource){all_pass=false;continue;}
           if(!first)first=found->second->package.get();
+          if(!portrait::IsDoa2uNames(found->second->package->names))all_doa2u=false;
           if(found->second->package->neck){row[k]=found->second->package->neck;any_neck=true;}
         }
         // fix 5 (P7): d2u, the key NN from the package's names, the slot's character byte; before the any_neck skip
@@ -670,7 +671,7 @@ void neck_apply(PPCContext& ctx,uint8_t* base) {
         ++calls;
         if(neck_fill_slot(base,p)!=s){++idle;continue;}  // the game fills p from another slot or not at all: no rejection
         if(!all_pass){++mix;++pc.skipped_unkeyed;rejections[rejected++]={"mix",p,s};continue;}
-        slots[s].on=true;slots[s].player=p;slots[s].row[0]=row[0];slots[s].row[1]=row[1];
+        slots[s].on=true;slots[s].player=p;slots[s].row[0]=row[0];slots[s].row[1]=row[1];slots[s].doa2u_portrait=first && all_doa2u;
       }
       // (d) two or more candidate slots naming one player: none of them moves; counted once for that player (it can not
       // fire while the gate above holds: the game names one slot per player)
@@ -709,9 +710,9 @@ void neck_apply(PPCContext& ctx,uint8_t* base) {
         const n::Words9 moved=n::Moved(source,chest,row.v,h4);  // the same chest and h4 as the guard
         neck_store(base,palette,window.Begin(source,moved));
         ++corrections;
-        {  // fix 5: the raise is keyed on this head move (design; user decision LK90)
+        {  // fix 5: the raise is keyed on this head move (design; user decision LK90); DOA3 Task 6 gates to doa2u/* only
           Portrait& decision=portraits[p];
-          const float r=portrait::RaiseFor(portrait_rows(),decision.character,decision.key);
+          const float r=c.doa2u_portrait?portrait::RaiseFor(portrait_rows(),decision.character,decision.key):0.0f;
           const bool in_box=portrait_in_box(base,p);
           decision.r=portrait::RaiseApplies(true,in_box,r)?r:0.0f;
           decision.decided=true;
@@ -1390,7 +1391,7 @@ InstallResult InstallPackages(const std::vector<PackageFiles>& entries) {
         for(auto j:same) result.refused.emplace_back(read[j].files->name,"same model as "+joined(names)+" with different role files");
         continue;
       }
-      if(accepted.size()>=512) {
+      if(accepted.size()>=1024) {
         for(auto j:same) result.refused.emplace_back(read[j].files->name,"too many source packages");
         continue;
       }

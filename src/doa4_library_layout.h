@@ -2,10 +2,11 @@
 // (D2), the second file table's bytes, the archive's appended entries and the costume table rows.
 //
 // D1: characters ascending; inside a character the colour slots (`builtin`) first, then the format 2 outfits whose source
-// is exactly `doa2u` (IsDoa2uSource; DOA2U Task 6, design 6: listed before the swimsuits), then the library costumes
-// (`loaded`) in their order, then every other format 2 outfit, each group in its own order (Load's). Only outfits move: a
-// format 1 manifest in a folder named `doa2u` keeps its place among the library costumes, so a library with no `doa2u`
-// outfit is listed as before Task 6. k is an entry's position in that whole list.
+// is exactly `doa2u` (IsDoa2uSource; DOA2U Task 6, design 6: listed before the swimsuits), then the format 2 outfits whose
+// source is exactly `doa3` (IsDoa3Source; DOA3 Task 6: listed after doa2u and before the swimsuits), then the library
+// costumes (`loaded`) in their order, then every other format 2 outfit, each group in its own order (Load's). Only
+// outfits move: a format 1 manifest in a folder named `doa2u` or `doa3` keeps its place among the library costumes, so a
+// library with no `doa2u` or `doa3` outfit is listed as before Task 6. k is an entry's position in that whole list.
 // D2: numbers are given in list order from 1640, densely. A format 1 entry (colour slot or library costume) takes 4:
 // {0 body tpr, 1 body cat, 2 part tpr, 3 part cat}, used or not, so a library of format 1 entries only numbers costume k
 // 1640 + 4k + {0..3} as before Task 4. A format 2 outfit takes 2 per distinct body (a body whose tpr and cat bytes equal
@@ -112,8 +113,9 @@ struct Layout {
 
   // ---- DOA2U Task 6: start-up wiring ----
 
-  // The keys (Extra::key, "<source>/<label>") of the listed outfits whose source IsDoa2uSource: the extras that yield to the
-  // others when a character's limit binds (costumes::Apply's `yielding`). Format 1 costumes never yield.
+  // The keys (Extra::key, "<source>/<label>") of the listed outfits whose source IsDoa2uSource or IsDoa3Source: the
+  // extras that yield to the others when a character's limit binds (costumes::Apply's `yielding`). Format 1 costumes
+  // never yield.
   std::set<std::string> YieldingKeys() const;
 
   // The archive overlay's label of appended entry i (file number 1640 + i), from uses[i]: "<name> body tpr", "body cat",
@@ -152,6 +154,9 @@ struct Layout {
 
 // The one rule for a DOA2U source (DOA2U Task 6, design 6): its folder name is exactly "doa2u" (byte compare).
 bool IsDoa2uSource(std::string_view source);
+
+// The one rule for a DOA3 source (DOA3 Task 6): its folder name is exactly "doa3" (byte compare).
+bool IsDoa3Source(std::string_view source);
 
 // key -> why for every outfit refused by the package step: list.refused, then for each refused entry of `result` (in its
 // order) the outfit keys[i] of the entry named so, with the runtime's reason (the first reason per key is kept).
