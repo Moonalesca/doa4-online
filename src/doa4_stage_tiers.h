@@ -23,8 +23,8 @@ struct StageTierPair {
 
 inline constexpr std::array<StageTierPair, 3> kStageTierPairs = {{
     {0x0Eu, 0x16u, u"UP/DOWN  UPPER: MARKET", u"UP/DOWN  LOWER: BEACH", u"LOWER: BEACH", u"SEASIDE MARKET - BEACH"},
-    {0x0Fu, 0x1Du, u"UP/DOWN  UPPER: HIDEOUT", u"UP/DOWN  LOWER: COURTYARD", u"LOWER: COURTYARD",
-     u"NINJA HIDEOUT - LOWER"},
+    {0x0Fu, 0x1Du, u"UP/DOWN  UPPER: HIDEOUT", u"UP/DOWN  LOWER: CAVERN", u"LOWER: CAVERN",
+     u"NINJA HIDEOUT - CAVERN"},
     {0x10u, 0x1Eu, u"UP/DOWN  UPPER: TEMPLE", u"UP/DOWN  LOWER: BASEMENT", u"LOWER: BASEMENT", u"TEMPLE - BASEMENT"},
 }};
 
@@ -57,6 +57,24 @@ struct StageSpawn {
   float dist;
 };
 
+struct PreviewOrbitConfig {
+  float target_x;
+  float target_y;
+  float target_z;
+  float radius;
+  float eye_y;
+  float start_angle_rad;
+  float rad_per_tick;
+  float fov_rad;
+};
+
+struct PreviewCameraPose {
+  float eye[3];
+  float target[3];
+  float fov_rad;
+  float roll_rad;
+};
+
 // Rising-edge bitmask in DOA4's per-slot pad edge word (0x830366E8 + slot * 0x2C):
 // D-pad Up (0x1), D-pad Down (0x2), Left-Stick Up (0x10000), Left-Stick Down (0x20000).
 inline constexpr uint32_t kUpDownEdgeMask = 0x00030003u;
@@ -78,5 +96,8 @@ bool ShouldKeepLowerTierOnSparringReset(uint8_t match_start_stage, uint8_t activ
 
 std::optional<StageSpawn> CustomLowerTierSpawn(uint8_t stage_id);
 std::optional<int16_t> CustomLowerTierPreviewCamera(uint8_t stage_id);
+bool ShouldApplyLowerTierPreviewCamera(uint32_t stage_select_ttl, uint8_t camera_mode, uint8_t active_stage);
+std::optional<PreviewOrbitConfig> CustomLowerTierPreviewOrbit(uint8_t stage_id);
+std::optional<PreviewCameraPose> ComputeLowerTierPreviewPose(uint8_t stage_id, uint32_t tick);
 
 }  // namespace doa4::stage_tiers

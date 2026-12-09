@@ -2,6 +2,7 @@
 // Pure standard-library C++ (no rex/ or Windows headers); runs on Windows and POSIX.
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string_view>
@@ -137,6 +138,11 @@ void TestViewerRoleAndBadges() {
       CHECK(!b_spec.has_value());
     }
   }
+
+  // Exact lower-tier place names match the in-game arenas (Beach / Cavern / Basement).
+  CHECK(std::u16string_view(st::BadgeForStage(0x16u, st::SelectViewerRole::kSharedOpponent)->text) == u"LOWER: BEACH");
+  CHECK(std::u16string_view(st::BadgeForStage(0x1Du, st::SelectViewerRole::kSharedOpponent)->text) == u"LOWER: CAVERN");
+  CHECK(std::u16string_view(st::BadgeForStage(0x1Eu, st::SelectViewerRole::kSharedOpponent)->text) == u"LOWER: BASEMENT");
 }
 
 void TestStageTableParentGate() {
@@ -241,6 +247,56 @@ void TestDefaultOverrideTables() {
   }
 }
 
+void TestPreviewCameraOrbit() {
+  // Only active Stage Select (ttl > 0) in camera preview mode (2) on the 3 lower tiers gets the override.
+  CHECK(st::ShouldApplyLowerTierPreviewCamera(1u, 2u, 0x16u));
+  CHECK(st::ShouldApplyLowerTierPreviewCamera(8u, 2u, 0x1Du));
+  CHECK(st::ShouldApplyLowerTierPreviewCamera(8u, 2u, 0x1Eu));
+
+  CHECK(!st::ShouldApplyLowerTierPreviewCamera(0u, 2u, 0x16u));   // not in Stage Select
+  CHECK(!st::ShouldApplyLowerTierPreviewCamera(8u, 0u, 0x16u));   // fight camera mode
+  CHECK(!st::ShouldApplyLowerTierPreviewCamera(8u, 4u, 0x16u));   // non-preview camera mode
+  CHECK(!st::ShouldApplyLowerTierPreviewCamera(8u, 2u, 0x0Eu));   // upper stage uses native cam
+  CHECK(!st::ShouldApplyLowerTierPreviewCamera(8u, 2u, 0x0Fu));
+  CHECK(!st::ShouldApplyLowerTierPreviewCamera(8u, 2u, 0x10u));
+  CHECK(!st::ShouldApplyLowerTierPreviewCamera(8u, 2u, 0xFFu));
+
+  for (uint32_t s = 0; s < 256u; ++s) {
+    const uint8_t id = static_cast<uint8_t>(s);
+    const auto orb = st::CustomLowerTierPreviewOrbit(id);
+    const auto p0 = st::ComputeLowerTierPreviewPose(id, 0u);
+    if (st::IsLowerTierStage(id)) {
+      CHECK(orb.has_value());
+      CHECK(p0.has_value());
+      CHECK(orb->radius > 1.0f && orb->radius < 20.0f);
+      CHECK(orb->fov_rad > 0.3f && orb->fov_rad < 1.4f);
+      CHECK(orb->rad_per_tick > 0.0f && orb->rad_per_tick < 0.05f);
+
+      const auto p1 = st::ComputeLowerTierPreviewPose(id, 120u);
+      const auto p1_repeat = st::ComputeLowerTierPreviewPose(id, 120u);
+      CHECK(p1.has_value() && p1_repeat.has_value());
+      for (int i = 0; i < 3; ++i) {
+        CHECK(std::isfinite(p0->eye[i]) && std::isfinite(p0->target[i]));
+        CHECK(std::isfinite(p1->eye[i]) && std::isfinite(p1->target[i]));
+        // Exact determinism for online lockstep.
+        CHECK(p1->eye[i] == p1_repeat->eye[i]);
+        CHECK(p1->target[i] == p1_repeat->target[i]);
+      }
+      CHECK(p0->roll_rad == 0.0f && p1->roll_rad == 0.0f);
+      CHECK(p0->fov_rad == orb->fov_rad);
+      const float dx0 = p0->eye[0] - p0->target[0];
+      const float dz0 = p0->eye[2] - p0->target[2];
+      const float r0 = std::hypot(dx0, dz0);
+      CHECK(std::fabs(r0 - orb->radius) < 1e-3f);
+      // Orbit advances smoothly over ticks.
+      CHECK(std::hypot(p1->eye[0] - p0->eye[0], p1->eye[2] - p0->eye[2]) > 0.1f);
+    } else {
+      CHECK(!orb.has_value());
+      CHECK(!p0.has_value());
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -251,6 +307,7 @@ int main() {
   TestSparringResetPolicy();
   TestBadgeLayoutGeometry();
   TestDefaultOverrideTables();
+  TestPreviewCameraOrbit();
 
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

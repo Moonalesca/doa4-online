@@ -1,6 +1,7 @@
 // Guest hooks & native DOA4 UI for Alternate Stage Tier Starting Points.
 // See docs/superpowers/specs/2026-12-08-stage-tier-start-design.md.
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <span>
@@ -15,6 +16,7 @@
 
 #include "doa4_sdk.h"
 #include "doa4_stage_tiers.h"
+#include "doa4_stage_tiers_hooks.h"
 #include "net/np_session.h"
 
 #if defined(_MSC_VER) || defined(__SSE__)
@@ -43,7 +45,8 @@ constexpr uint32_t kSelectLockedAddr = 0x8310B720u;        // u32 BE: 0 = active
 constexpr uint32_t kStageTablePtrAddr = 0x8310B728u;       // u32 BE ptr -> 0x82C32AF8 (stride 16)
 constexpr uint32_t kStageTableCountAddr = 0x8310B72Cu;     // u32 BE count (17)
 constexpr uint32_t kSelectOnlineAddr = 0x8310B784u;        // u32 BE: !=0 when in online select
-constexpr uint32_t kSelectExitReasonAddr = 0x8310B63Cu;    // u32 BE: 0x10 cancel, 0x20 confirm
+constexpr uint32_t kSelectExitReasonAddr = 0x8310B63Cu;    // u32 BE: 0xFFFFFFFF active, 0x10 cancel, 0x20 confirm
+constexpr uint32_t kSelectExitNone = 0xFFFFFFFFu;
 
 constexpr uint32_t kPadConnectedAddr = 0x830B8C84u;        // u8[4]: 1 = connected
 constexpr uint32_t kPadSlotMapAddr = 0x82E76354u;          // stride 8: byte +0 = slot index (0..3)
@@ -58,6 +61,21 @@ constexpr uint32_t kMatchChosenStageAddr = 0x82FCC96Eu;    // u8: stage ID chose
 constexpr uint32_t kActiveStageSlotsAddr = 0x83035CC4u;    // u8[2]: stage IDs loaded in slots 0 and 1
 constexpr uint32_t kActiveStageIdxAddr = 0x82FCC967u;      // u8: active stage slot index (0 or 1)
 constexpr uint32_t kStageResStateAddr = 0x830ADCDFu;       // stride 0xC: s8 loaded resource state (-1 = unloaded)
+constexpr uint32_t kCameraModeAddr = 0x82FCC952u;          // u8: 2 = preview/script camera mode
+
+constexpr uint32_t kCameraBase = 0x8320D110u;
+constexpr uint32_t kCameraStride = 0x10F0u;
+constexpr uint32_t kCameraCount = 5u;
+constexpr uint32_t kCameraActiveOffset = 0xEFCu;
+constexpr uint32_t kCameraEyeOffset = 0xA8u;
+constexpr uint32_t kCameraTargetOffset = 0xB8u;
+constexpr uint32_t kCameraFovOffset = 0xD8u;
+constexpr uint32_t kCameraRollOffset = 0xDCu;
+constexpr uint32_t kActiveViewIndexAddr = 0x8321AF6Du;
+
+std::atomic<uint32_t> g_preview_ttl{0u};
+std::atomic<uint32_t> g_preview_tick{0u};
+std::atomic<uint8_t> g_preview_stage{0xFFu};
 
 constexpr uint32_t kScreenWidthAddr = 0x8357D0D0u;
 constexpr uint32_t kScreenHeightAddr = 0x8357D0D4u;
@@ -286,6 +304,9 @@ uint32_t CustomSpawnGuestBuf() {
 // ---- 1. Stage Select Entry Normalization (Offline Change Stage / B-Backout) ----
 
 REX_HOOK_RAW(sub_825379D0) {
+  g_preview_ttl.store(0u, std::memory_order_release);
+  g_preview_tick.store(0u, std::memory_order_release);
+  g_preview_stage.store(0xFFu, std::memory_order_release);
   if (!doa4::np::Online()) {
     const uint32_t cur = Be32(base, kSelectedStageAddr);
     const uint32_t norm = st::NormalizeForStageList(cur);
@@ -306,12 +327,20 @@ REX_HOOK_RAW(sub_82538A88) {
   __imp__sub_82538A88(ctx, base);
 
   if (doa4::np::Online()) return;
+
+  const uint32_t cur_exit = Be32(base, kSelectExitReasonAddr);
+  if (cur_exit != kSelectExitNone) {
+    g_preview_ttl.store(0u, std::memory_order_release);
+  } else {
+    g_preview_tick.fetch_add(1u, std::memory_order_relaxed);
+    g_preview_ttl.store(8u, std::memory_order_release);
+  }
+
   if (!Mapped(scene_obj + 0x28u, 4u, rex::memory::PageAccess::kReadOnly)) return;
 
   const uint32_t scene_state = Be32(base, scene_obj + 0x28u);
   const bool select_locked = Be32(base, kSelectLockedAddr) != 0u;
   const uint32_t cur_cursor = Be32(base, kStageCursorAddr);
-  const uint32_t cur_exit = Be32(base, kSelectExitReasonAddr);
   if (!st::ShouldProcessTierToggle(select_locked, scene_state, prev_cursor, cur_cursor, prev_exit, cur_exit)) {
     return;
   }
@@ -427,10 +456,50 @@ REX_HOOK_RAW(sub_823E20E0) {
 
 REX_HOOK_RAW(sub_8231F140) {
   if (!doa4::np::Online() && ctx.r3.u32 < 0x100u) {
-    if (const auto cam = st::CustomLowerTierPreviewCamera(static_cast<uint8_t>(ctx.r3.u32))) {
+    const uint8_t stage_id = static_cast<uint8_t>(ctx.r3.u32);
+    g_preview_stage.store(stage_id, std::memory_order_release);
+    g_preview_tick.store(0u, std::memory_order_release);
+    if (const auto cam = st::CustomLowerTierPreviewCamera(stage_id)) {
       ctx.r3.u64 = static_cast<uint16_t>(*cam);
       return;
     }
   }
   __imp__sub_8231F140(ctx, base);
 }
+
+namespace doa4::stage_tiers::hooks {
+
+void ApplyStageSelectPreviewCamera(uint8_t* base, uint32_t view_ptr) {
+  if (!base || doa4::np::Online()) return;
+  uint32_t ttl = g_preview_ttl.load(std::memory_order_acquire);
+  if (ttl == 0u) return;
+  if (ttl == 0u) return;
+
+  const uint8_t active_idx = base[kActiveViewIndexAddr];
+  if (active_idx >= kCameraCount) return;
+  const uint32_t active_view = kCameraBase + static_cast<uint32_t>(active_idx) * kCameraStride;
+  if (view_ptr != active_view || base[view_ptr + kCameraActiveOffset] == 0u) return;
+
+  while (ttl > 0u && !g_preview_ttl.compare_exchange_weak(ttl, ttl - 1u, std::memory_order_acq_rel)) {
+  }
+  if (ttl == 0u) return;
+
+  const uint8_t active_stage = g_preview_stage.load(std::memory_order_acquire);
+  const uint8_t camera_mode = base[kCameraModeAddr];
+  if (!st::ShouldApplyLowerTierPreviewCamera(ttl, camera_mode, active_stage)) return;
+
+  const uint32_t tick = g_preview_tick.load(std::memory_order_acquire);
+  const auto pose = st::ComputeLowerTierPreviewPose(active_stage, tick);
+  if (!pose) return;
+
+  StoreFloat(base, view_ptr + kCameraEyeOffset, pose->eye[0]);
+  StoreFloat(base, view_ptr + kCameraEyeOffset + 4u, pose->eye[1]);
+  StoreFloat(base, view_ptr + kCameraEyeOffset + 8u, pose->eye[2]);
+  StoreFloat(base, view_ptr + kCameraTargetOffset, pose->target[0]);
+  StoreFloat(base, view_ptr + kCameraTargetOffset + 4u, pose->target[1]);
+  StoreFloat(base, view_ptr + kCameraTargetOffset + 8u, pose->target[2]);
+  StoreFloat(base, view_ptr + kCameraFovOffset, pose->fov_rad);
+  StoreFloat(base, view_ptr + kCameraRollOffset, pose->roll_rad);
+}
+
+}  // namespace doa4::stage_tiers::hooks
