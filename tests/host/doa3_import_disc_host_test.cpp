@@ -8,6 +8,7 @@
 // as its last line.
 
 #include "../../src/doa4_doa3_import_disc.h"
+#include "../../src/doa4_utf8.h"
 #include "xdvdfs_fixtures.h"
 
 #include <algorithm>
@@ -290,6 +291,7 @@ void TestNotDoa3() {
     const R r = imp::ExtractDoa3Files(image, row / "t", nullptr, nullptr, kSmallChunk);
     CHECK(r.outcome == R::kNotDoa3);
     CHECK(Has(r.detail, "Default.xbe"));
+    CHECK(Has(r.detail, "neither"));
     CHECK(!fs::exists(row / "t"));
   }
   {
@@ -298,6 +300,7 @@ void TestNotDoa3() {
     const R r = imp::ExtractDoa3Files(image, row / "t", nullptr, nullptr, kSmallChunk);
     CHECK(r.outcome == R::kNotDoa3);
     CHECK(Has(r.detail, "Default.xbe"));
+    CHECK(Has(r.detail, "not in the disc's root"));
     CHECK(!fs::exists(row / "t"));
   }
   {
@@ -414,7 +417,7 @@ void TestSourceStamp() {
     const fs::path image = WriteImage(row, a);
     CHECK(imp::ExtractDoa3Files(image, row / "t", nullptr, nullptr, kSmallChunk).outcome == R::kOk);
     const std::string stamp = ReadAll(row / "t" / "DOA3" / "source.txt");
-    const std::string prefix = fs::absolute(image).string() + "\t" + std::to_string(fs::file_size(image)) + "\t";
+    const std::string prefix = doa4::Utf8(fs::absolute(image)) + "\t" + std::to_string(fs::file_size(image)) + "\t";
     CHECK(stamp.compare(0, prefix.size(), prefix) == 0);
     CHECK(stamp.size() > prefix.size() + 1 && stamp.back() == '\n' && stamp.find('\n') == stamp.size() - 1);
     CHECK(!fs::exists(row / "t" / "DOA3" / "source.txt.tmp"));

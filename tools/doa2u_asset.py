@@ -31,12 +31,14 @@ character, a backslash, a colon, an empty, . or .. part, a part ending in a dot 
 com1.txt, two names equal in ASCII case, the marker's name included), as "doa2u_asset: entry refused: <entry>: <why>",
 before any file is read.
 The gate (moved from tools/release_stage.py, P12): a report whose verdict is not pass, whose game side is empty or
-under 1 GiB (--min-game-bytes, tests only) or lacks one of default.xex, chrtwo.afs, datadvd.afs (base names, any case),
-whose third-party list is not tools/doa2u_third_party.json or whose third_party files are not pinned there by (path,
-size, sha256) (a container member <file>!<member>: its tree file, or the member itself by the report's members entry),
-whose (path, size, sha256) list is not the tree's as it is now, or that lies inside the tree; a tree file named *.xex,
-*.afs, *.sfd or *.dat, or one of the nine derived template names (doa2u_stage.template_names(), any case), or under a
-__pycache__ folder; a tree without engine/_internal/python/python.exe; a link in the tree. The report is never zipped.
+under 1 GiB (--min-game-bytes, tests only) or lacks one of default.xex, chrtwo.afs, datadvd.afs (base names, any case;
+when importer/doa3_importer/ is present, loadfile.afs on the game side and importer/doa3_importer/__main__.py and
+importer/doa3_importer/data/version.json in the tree are also required), whose third-party list is not
+tools/doa2u_third_party.json or whose third_party files are not pinned there by (path, size, sha256) (a container member
+<file>!<member>: its tree file, or the member itself by the report's members entry), whose (path, size, sha256) list is
+not the tree's as it is now, or that lies inside the tree; a tree file named *.xex, *.xbe, *.afs, *.sfd or *.dat, or one
+of the nine derived template names (doa2u_stage.template_names(), any case), or under a __pycache__ folder; a tree
+without engine/_internal/python/python.exe; a link in the tree. The report is never zipped.
 
 The second form checks a pin file: exit 0 when it is exactly the seven keys in the order above, one key=value per
 line, LF or CRLF line ends; sha256 and content_id 64 lower-case hex digits; zip_bytes, unpacked_bytes and files

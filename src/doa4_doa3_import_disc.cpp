@@ -147,9 +147,9 @@ DiscResult Extract(xdvdfs::Source& source, const std::string& image_name, const 
   const xdvdfs::Entry* xbe = FileIn(*volume, folder, "Default.xbe");
   if (!xbe && !folder.empty()) xbe = FileIn(*volume, "", "Default.xbe");
   if (!xbe) {
-    const std::string where = folder.empty() ? std::string("the disc's root")
-                                             : "neither " + shown + " nor the disc's root";
-    return Result(DiscResult::kNotDoa3, image_name + ": Default.xbe is in " + where);
+    return Result(DiscResult::kNotDoa3,
+                  folder.empty() ? (image_name + ": Default.xbe is not in the disc's root")
+                                 : (image_name + ": Default.xbe is in neither " + shown + " nor the disc's root"));
   }
   plan.push_back({xbe, "Default.xbe"});
 
