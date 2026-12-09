@@ -323,10 +323,10 @@ void DrawStageTierOverlay(PPCContext& ctx, uint8_t* base, const std::optional<st
 
   if (badge) {
     constexpr auto& l = st::kTierBadgeLayout;
-    const uint32_t box_argb = badge->highlighted ? 0x905882B8u : 0x7828282Eu;
-    const uint32_t txt_argb = badge->highlighted ? 0xFFFFFFFFu : 0xFFE0ECF8u;
-    DrawBox(ctx, base, l.cx, l.cy, l.w, l.h, box_argb, 0);
-    DrawText16(ctx, base, badge->text, static_cast<float>(l.cx), static_cast<float>(l.cy), txt_argb, l.text_scale,
+    constexpr uint32_t kBoxArgb = 0x7828282Eu;
+    constexpr uint32_t kTxtArgb = 0xFFFFFFFFu;
+    DrawBox(ctx, base, l.cx, l.cy, l.w, l.h, kBoxArgb, 0);
+    DrawText16(ctx, base, badge->text, static_cast<float>(l.cx), static_cast<float>(l.cy), kTxtArgb, l.text_scale,
                static_cast<float>(l.w - 28));
   }
 
@@ -445,6 +445,7 @@ REX_HOOK_RAW(sub_82538438) {
     return;
   }
 
+  const uint32_t scene_obj = ctx.r3.u32;
   const uint32_t raw_stage = Be32(base, kSelectedStageAddr);
   const uint32_t norm_stage = st::NormalizeForStageList(raw_stage);
   if (norm_stage != raw_stage) {
@@ -459,9 +460,17 @@ REX_HOOK_RAW(sub_82538438) {
     const uint8_t stage_byte = static_cast<uint8_t>(raw_stage);
     const auto role = ComputeViewerRole(ctx, base);
     const auto badge = st::BadgeForStage(stage_byte, role);
-    const auto arrows = st::ComputeThumbnailArrows(
-        stage_byte, role, base[kCarouselVisibleCountAddr], Be32(base, kCarouselVisibleSlotAddr),
-        LoadFloat(base, kCarouselStrideXAddr), LoadFloat(base, kCarouselScrollXAddr));
+    int32_t blink_frame = 0;
+    if (Mapped(scene_obj + 0x30u, 4u, rex::memory::PageAccess::kReadOnly)) {
+      blink_frame = static_cast<int32_t>(Be32(base, scene_obj + 0x30u));
+    }
+    std::optional<st::ThumbnailArrowLayout> arrows;
+    if (st::ShouldBlinkArrowsVisible(blink_frame)) {
+      arrows = st::ComputeThumbnailArrows(stage_byte, role, base[kCarouselVisibleCountAddr],
+                                          Be32(base, kCarouselVisibleSlotAddr),
+                                          LoadFloat(base, kCarouselStrideXAddr),
+                                          LoadFloat(base, kCarouselScrollXAddr));
+    }
     DrawStageTierOverlay(ctx, base, badge, arrows);
   }
 }

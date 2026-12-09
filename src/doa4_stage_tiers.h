@@ -107,6 +107,7 @@ std::optional<TierBadge> BadgeForStage(uint8_t stage_id, SelectViewerRole role);
 std::optional<ThumbnailArrowLayout> ComputeThumbnailArrows(uint8_t stage_id, SelectViewerRole role,
                                                            uint8_t visible_count, uint32_t visible_slot,
                                                            float stride_x, float scroll_x);
+bool ShouldBlinkArrowsVisible(int32_t scene_blink_frame);
 
 bool ShouldProcessTierToggle(bool select_locked, uint32_t scene_state, uint32_t prev_cursor, uint32_t cur_cursor,
                              uint32_t prev_exit, uint32_t cur_exit);

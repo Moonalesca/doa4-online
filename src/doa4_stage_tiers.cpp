@@ -92,6 +92,11 @@ std::optional<ThumbnailArrowLayout> ComputeThumbnailArrows(uint8_t stage_id, Sel
   return ThumbnailArrowLayout{cx, 499.0f, 620.0f, 0.38f};
 }
 
+bool ShouldBlinkArrowsVisible(int32_t scene_blink_frame) {
+  // Exact 40-frame blink phase of DOA4's native Left/Right carousel arrows in sub_82538600.
+  return (scene_blink_frame % 40) < 20;
+}
+
 bool ShouldProcessTierToggle(bool select_locked, uint32_t scene_state, uint32_t prev_cursor, uint32_t cur_cursor,
                              uint32_t prev_exit, uint32_t cur_exit) {
   if (select_locked) return false;

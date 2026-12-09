@@ -378,6 +378,14 @@ void TestThumbnailArrows() {
   CHECK(!st::ComputeThumbnailArrows(0x0Eu, st::SelectViewerRole::kPicker, 5u, 0u, 0.0f, 0.0f).has_value());
   CHECK(!st::ComputeThumbnailArrows(0x0Eu, st::SelectViewerRole::kPicker, 5u, 0u, -200.0f, 0.0f).has_value());
   CHECK(!st::ComputeThumbnailArrows(0x0Eu, st::SelectViewerRole::kPicker, 5u, 0u, 200.0f, -900.0f).has_value());
+
+  // Blink phase matches native Stage Select Left/Right arrows (sub_82538600: frame % 40 < 20).
+  for (int32_t f = 0; f < 120; ++f) {
+    CHECK(st::ShouldBlinkArrowsVisible(f) == ((f % 40) < 20));
+  }
+  CHECK(st::ShouldBlinkArrowsVisible(1000));
+  CHECK(!st::ShouldBlinkArrowsVisible(1020));
+  CHECK(st::ShouldBlinkArrowsVisible(-1));
 }
 
 }  // namespace
