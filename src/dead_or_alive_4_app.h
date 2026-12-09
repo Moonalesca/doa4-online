@@ -97,6 +97,8 @@
 #include "doa4_update_notice.h"
 #include "doa4_launcher.h"
 #include "doa4_photo_win.h"
+#include "doa4_portable.h"
+#include "doa4_portable_dialog.h"
 #include "doa4_menu.h"
 #include "doa4_freecam_overlay.h"
 #include "doa4_freecam_runtime.h"
@@ -606,7 +608,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   // Esc menu, Game tab: choose another location (used from the next start).
   void ChangeGameFiles() {
-    if (setup_) return;
+    if (setup_ || portable_dialog_) return;
     REXLOG_INFO("[doa4][SETUP] change screen opened");
     OpenSetup(doa4::SetupHost::Mode::kChange, "", [this](const std::filesystem::path& folder) {
       return SaveGameFiles(folder);
@@ -614,9 +616,14 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   }
 
   void CloseSetup() {
-    setup_open_.store(false, std::memory_order_release);
+    setup_open_.store(static_cast<bool>(portable_dialog_), std::memory_order_release);
     StopSetupTestTick();  // joined before the dialog dies; the timer only posts (never waits for the UI thread), so this cannot deadlock
     setup_.Reset();
+  }
+
+  void ClosePortableDialog() {
+    setup_open_.store(static_cast<bool>(setup_), std::memory_order_release);
+    portable_dialog_.Reset();
   }
 
   // DOA4_SETUP_TEST only: a minimized window never paints, so the dialog's scripted steps also run from this timer (every
@@ -651,6 +658,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     host.hwnd = OwnerWindow();
     host.reason = std::move(reason);
     host.current = game_files_;
+    host.default_extract_dir =
+        doa4::portable::IsDirWritable(ExeFolder()) ? (ExeFolder() / "game") : std::filesystem::path{};
     host.defer = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
     host.post = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
     host.done = std::move(done);
@@ -699,7 +708,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   // stays readable when an older build (whose F4 "Save to config" wrote
   // strings unescaped) saves it again, and easy to edit by hand.
   std::string SaveGameFiles(const std::filesystem::path& folder) {
-    const std::string text = doa4::Utf8Generic(folder);
+    const std::string text = doa4::portable::FormatSavedPath(ExeFolder(), folder);
     const std::string error =
         doa4::SaveTomlKey(ConfigPath(), "doa4_game_files", doa4::TomlString(text));
     if (error.empty()) {
@@ -769,6 +778,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       doa2u_cleanup_notes_ = doa4::doa2u_importer::CleanUpAtStart(doa4::updater::ExeDir());
     }
 #endif
+    portable_cleanup_notes_ = doa4::portable::CleanUpMigratingAtStart(ExeFolder());
     // Register v0.8 -> v0.13 setting aliases and DOA4 local cvars BEFORE App::Init loads dead_or_alive_4.toml and CLI.
     doa4::sdk::RegisterSettingsAndAliases();
     doa4::sdk::LoadLocalCvarsFromToml(ConfigPath());
@@ -786,11 +796,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     (void)settings.SetText(rex::SettingLayer::kTitle, "apu.limiter", "true");
     (void)settings.SetText(rex::SettingLayer::kTitle, "gpu.xenos.draw_resolution_scale_threshold",
                            "320");
-    const std::filesystem::path default_ud = rex::platform::GetUserFolder() / std::string(GetName());
-    (void)REX_PATHS().user_root.Set(rex::SettingLayer::kTitle, default_ud);
 
-    // Resolve the player's base user_data_ folder (CLI --user_data_root/--app.user_root, else doa4_user_data, else default)
-    // BEFORE kInitOnly freezes app.user_root and app.cache_root.
+    // Resolve the player's base user_data_ folder (CLI --user_data_root/--app.user_root, else doa4_user_data, else
+    // portable <exe_dir>/user or legacy fallback) BEFORE kInitOnly freezes app.user_root and app.cache_root.
     const rex::CLIArgList& cli = GetCommandLine();
     const std::optional<std::string_view> cli_ud =
         cli.Get("app.user_root") ? cli.Get("app.user_root") : cli.Get("user_data_root");
@@ -800,15 +808,23 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         : cli.Get("cache_root")   ? cli.Get("cache_root")
                                   : cli.Get("cache_path");
     const bool cli_cache_set = cli_cache.has_value() && !cli_cache->empty();
-    const std::filesystem::path saved_ud =
-        doa4::PathFromUtf8(rex::cvar::Query<std::string>("doa4_user_data"));
-    const std::filesystem::path base_ud = cli_ud_set ? doa4::PathFromUtf8(*cli_ud) : default_ud;
-    const doa4::gamefiles::UserDataChoice ud_choice =
-        doa4::gamefiles::ChooseUserData(base_ud, cli_ud_set, saved_ud);
-    user_data_ = ud_choice.path;
-    user_data_source_ = ud_choice.source;
-    if (ud_choice.source == doa4::gamefiles::UserDataSource::kSaved) {
-      (void)REX_PATHS().user_root.Set(rex::SettingLayer::kFile, ud_choice.path);
+    doa4::portable::UserDataInputs ud_in;
+    ud_in.exe_dir = ExeFolder();
+    ud_in.legacy_dir = rex::platform::GetUserFolder() / std::string(GetName());
+    ud_in.cli_dir = cli_ud_set ? doa4::PathFromUtf8(*cli_ud) : std::filesystem::path{};
+    ud_in.saved_dir = doa4::PathFromUtf8(rex::cvar::Query<std::string>("doa4_user_data"));
+    ud_in.exe_writable = doa4::portable::IsDirWritable(ud_in.exe_dir);
+    ud_in.portable_has_content = doa4::portable::DirHasContent(ud_in.exe_dir / "user");
+    ud_in.legacy_has_content = doa4::portable::DirHasContent(ud_in.legacy_dir);
+    ud_in.prefer_legacy = doa4::launcher::Detected(std::getenv("RECOMPLAUNCHER"));
+    const doa4::portable::UserDataDecision ud = doa4::portable::ResolveUserData(ud_in);
+    user_data_ = ud.path;
+    user_data_source_ = ud.source;
+    used_legacy_fallback_ = ud.used_legacy_fallback;
+    if (ud.source == doa4::gamefiles::UserDataSource::kSaved) {
+      (void)REX_PATHS().user_root.Set(rex::SettingLayer::kFile, ud.path);
+    } else if (ud.source == doa4::gamefiles::UserDataSource::kDefault) {
+      (void)REX_PATHS().user_root.Set(rex::SettingLayer::kTitle, ud.path);
     }
 
     // Record relaunch markers before clearing them, and peek DOA4_NP_HANDOFF early so a valid online session can redirect
@@ -824,6 +840,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       update_relaunch_ = doa4::update_notice::SessionRelaunch(std::getenv("DOA4_NP_HANDOFF"),
                                                               std::getenv("DOA4_NP_AFTER_SESSION"),
                                                               std::getenv("DOA4_WAIT_PID"), false);
+      after_session_ = AfterSession();
     }
     if (const char* t = std::getenv("DOA4_NP_TEST_DIR"); t && *t) test_dir_ = doa4::PathFromUtf8(t);
 
@@ -889,9 +906,13 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 #endif
     NetplayAtStart();
 
+    for (const std::string& note : portable_cleanup_notes_) {
+      REXLOG_INFO("[doa4][PORTABLE] start-up clean-up: {}", note);
+    }
     static constexpr const char* kSource[] = {"--user_data_root", "doa4_user_data", "default"};
-    REXLOG_INFO("[doa4][SETUP] user data: {} ({}), cache {}", doa4::Utf8(user_data_),
-                kSource[int(user_data_source_)], doa4::Utf8(REX_PATHS().cache_root.Get()));
+    REXLOG_INFO("[doa4][SETUP] user data: {} ({}{}), cache {}", doa4::Utf8(user_data_),
+                kSource[int(user_data_source_)], used_legacy_fallback_ ? ", legacy fallback" : "",
+                doa4::Utf8(REX_PATHS().cache_root.Get()));
 
     if (launch_refused_) {
       REXLOG_WARN("[doa4][NET] the runtime is not built: this process quits (the offline relaunch runs instead)");
@@ -1040,6 +1061,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       const size_t dropped = photo_->Stop();
       if (dropped) REXLOG_WARN("[doa4][PHOTO] {} queued photo(s) dropped at shutdown", dropped);
     }
+    if (portable_dialog_) {
+      REXLOG_INFO("[doa4][PORTABLE] portable merge screen closed at shutdown");
+      ClosePortableDialog();
+    }
     if (setup_) {
       REXLOG_INFO("[doa4][SETUP] setup screen closed at shutdown");
       CloseSetup();
@@ -1069,13 +1094,14 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   }
 
  public:
-  // Resolves game_files_ (CLI --game_data_root/--title.game_root, else saved doa4_game_files, else first-run SetupDialog).
+  // Resolves game_files_ (CLI --game_data_root/--title.game_root, else saved doa4_game_files, else portable
+  // <exe_dir>/game, else first-run SetupDialog) and opens PortableDialog before LaunchTitle() when a legacy move is due.
   void FinalizeStartPaths() {
     const std::filesystem::path cli_game = GetTitleRuntime().GetTitlePaths().game_root.Get();
-    const std::filesystem::path saved =
-        doa4::PathFromUtf8(rex::cvar::Query<std::string>("doa4_game_files"));
+    const std::filesystem::path saved = doa4::portable::ResolveSavedPath(
+        ExeFolder(), doa4::PathFromUtf8(rex::cvar::Query<std::string>("doa4_game_files")));
     doa4::gamefiles::StartChoice choice =
-        doa4::gamefiles::ChooseStartPath(cli_game, saved, doa4::gamefiles::HasXex);
+        doa4::gamefiles::ChooseStartPath(cli_game, saved, doa4::gamefiles::HasXex, ExeFolder() / "game");
     if (!choice.path.empty()) {
       // Issues #39 / #48: verify default.xex SHA-1 and completeness even when --game_data_root is passed by a launcher
       // (e.g. RecompLauncher), rejecting any non-kOk verdict so shifted XEX tables never load.
@@ -1087,6 +1113,156 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                      choice.reason);
       }
     }
+    doa4::portable::MergePlanInputs pin;
+    pin.exe_dir = ExeFolder();
+    pin.exe_writable = doa4::portable::IsDirWritable(pin.exe_dir);
+    pin.user_data = user_data_;
+    pin.user_data_from_cli = (user_data_source_ == doa4::gamefiles::UserDataSource::kCommandLine);
+    pin.game_files = choice.path;
+    pin.game_files_from_cli = choice.from_command_line;
+    pin.prompt_done = rex::cvar::Query<bool>("doa4_portable_prompt_done");
+    pin.merge_pending = rex::cvar::Query<bool>("doa4_portable_merge_pending");
+    pin.suppressed = (!HasUIWindow() || session_.has_value() || had_handoff_ || after_session_ ||
+                      doa4::launcher::Detected(std::getenv("RECOMPLAUNCHER")) ||
+                      std::getenv("DOA4_NP") != nullptr || std::getenv("DOA4_SETUP_TEST") != nullptr);
+    pin.free_bytes = doa4::setup::FreeBytes(pin.exe_dir);
+    doa4::portable::MergePlan plan = doa4::portable::PlanMerge(pin);
+    if (pin.merge_pending && !plan.should_prompt_at_startup && !pin.suppressed) {
+      const std::string err = doa4::SaveTomlKey(ConfigPath(), "doa4_portable_merge_pending", "false");
+      if (!err.empty()) {
+        REXLOG_WARN("[doa4][PORTABLE] could not clear doa4_portable_merge_pending: {}", err);
+      }
+      rex::cvar::SetFlagByName("doa4_portable_merge_pending", "false");
+    }
+    if (plan.should_prompt_at_startup) {
+      if (rex::ui::IUISystem* ui = FindUI(); ui && ui->HasWindow()) {
+        REXLOG_INFO("[doa4][PORTABLE] opening portable folder merge screen ({} item(s))", plan.items.size());
+        doa4::PortableHost host;
+        host.exe_dir = pin.exe_dir;
+        host.plan = std::move(plan);
+        host.defer = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
+        host.post = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
+        host.log = [](const std::string& line) { REXLOG_INFO("[doa4][PORTABLE] {}", line); };
+        host.on_committed = [this](bool user_moved, bool game_moved) {
+          if (!user_moved && !game_moved) return;
+          const std::string empty_str = doa4::TomlString("");
+          const std::string game_str = doa4::TomlString("game");
+          const std::string legacy_text = doa4::Utf8Generic(user_data_);
+          const std::string legacy_str = doa4::TomlString(legacy_text);
+          std::string err;
+          if (user_moved && game_moved) {
+            err = doa4::SaveTomlKeys(ConfigPath(),
+                                     {{"doa4_user_data", empty_str},
+                                      {"doa4_game_files", game_str},
+                                      {"doa4_portable_prompt_done", "true"},
+                                      {"doa4_portable_merge_pending", "false"}});
+          } else if (user_moved) {
+            err = doa4::SaveTomlKeys(ConfigPath(),
+                                     {{"doa4_user_data", empty_str},
+                                      {"doa4_portable_prompt_done", "true"},
+                                      {"doa4_portable_merge_pending", "false"}});
+          } else if (used_legacy_fallback_) {
+            err = doa4::SaveTomlKeys(ConfigPath(),
+                                     {{"doa4_user_data", legacy_str},
+                                      {"doa4_game_files", game_str},
+                                      {"doa4_portable_prompt_done", "true"},
+                                      {"doa4_portable_merge_pending", "false"}});
+          } else {
+            err = doa4::SaveTomlKeys(ConfigPath(),
+                                     {{"doa4_game_files", game_str},
+                                      {"doa4_portable_prompt_done", "true"},
+                                      {"doa4_portable_merge_pending", "false"}});
+          }
+          if (!err.empty()) {
+            REXLOG_WARN("[doa4][PORTABLE] could not save config after move (user_moved={}, game_moved={}): {}",
+                        user_moved, game_moved, err);
+          }
+          if (user_moved) {
+            rex::cvar::SetFlagByName("doa4_user_data", "");
+          } else if (game_moved && used_legacy_fallback_) {
+            rex::cvar::SetFlagByName("doa4_user_data", legacy_text);
+          }
+          if (game_moved) {
+            rex::cvar::SetFlagByName("doa4_game_files", "game");
+          }
+          rex::cvar::SetFlagByName("doa4_portable_prompt_done", "true");
+          rex::cvar::SetFlagByName("doa4_portable_merge_pending", "false");
+        };
+        host.finish = [this, choice, was_pending = pin.merge_pending](const doa4::PortableResult& r) {
+          for (const std::string& w : r.cleanup_warnings) {
+            REXLOG_WARN("[doa4][PORTABLE] cleanup warning: {}", w);
+          }
+          if (r.quit_requested) {
+            REXLOG_INFO("[doa4][PORTABLE] quit from portable merge screen");
+            if (was_pending) {
+              const std::string err = doa4::SaveTomlKey(ConfigPath(), "doa4_portable_merge_pending", "false");
+              if (!err.empty()) {
+                REXLOG_WARN("[doa4][PORTABLE] could not clear doa4_portable_merge_pending: {}", err);
+              }
+              rex::cvar::SetFlagByName("doa4_portable_merge_pending", "false");
+            }
+            ClosePortableDialog();
+            needs_setup_ = false;
+            rex::app::RequestShutdown(0);
+            return;
+          }
+          if (r.user_moved) {
+            ClosePortableDialog();
+            REXLOG_INFO("[doa4][PORTABLE] user data moved (game_moved={}): relaunching cleanly", r.game_moved);
+            std::string relaunch_err;
+            if (!RelaunchGame(nullptr, false, &relaunch_err)) {
+              REXLOG_ERROR("[doa4][PORTABLE] relaunch after user move failed: {}", relaunch_err);
+            }
+            needs_setup_ = false;
+            rex::app::RequestShutdown(0);
+            return;
+          }
+          if (r.game_moved) {
+            ClosePortableDialog();
+            REXLOG_INFO("[doa4][PORTABLE] game files moved to portable folder: continuing start");
+            doa4::gamefiles::StartChoice next;
+            next.path = ExeFolder() / "game";
+            ContinueAfterPortable(next);
+            return;
+          }
+          if (r.kept_current) {
+            const std::string legacy_text = doa4::Utf8Generic(user_data_);
+            const std::string legacy_str = doa4::TomlString(legacy_text);
+            const std::string err =
+                used_legacy_fallback_
+                    ? doa4::SaveTomlKeys(ConfigPath(),
+                                         {{"doa4_user_data", legacy_str},
+                                          {"doa4_portable_prompt_done", "true"},
+                                          {"doa4_portable_merge_pending", "false"}})
+                    : doa4::SaveTomlKeys(ConfigPath(),
+                                         {{"doa4_portable_prompt_done", "true"},
+                                          {"doa4_portable_merge_pending", "false"}});
+            if (!err.empty()) {
+              REXLOG_WARN("[doa4][PORTABLE] could not save config after keeping current folders: {}", err);
+            }
+            if (used_legacy_fallback_) {
+              rex::cvar::SetFlagByName("doa4_user_data", legacy_text);
+            }
+            rex::cvar::SetFlagByName("doa4_portable_prompt_done", "true");
+            rex::cvar::SetFlagByName("doa4_portable_merge_pending", "false");
+            ClosePortableDialog();
+            REXLOG_INFO("[doa4][PORTABLE] kept current folders: continuing start");
+            ContinueAfterPortable(choice);
+            return;
+          }
+          ClosePortableDialog();
+          ContinueAfterPortable(choice);
+        };
+        needs_setup_ = true;
+        setup_open_.store(true, std::memory_order_release);
+        portable_dialog_.Attach(ui, std::make_unique<doa4::PortableDialog>(ui, std::move(host)));
+        return;
+      }
+    }
+    ContinueAfterPortable(choice);
+  }
+
+  void ContinueAfterPortable(const doa4::gamefiles::StartChoice& choice) {
     if (!choice.path.empty()) {
       game_files_ = choice.path;
       game_files_from_command_line_ = choice.from_command_line;
@@ -1120,7 +1296,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     (void)GetTitleRuntime().GetTitlePaths().game_root.Reset();
     REXLOG_INFO("[doa4][SETUP] setup screen: {}",
                 choice.reason.empty() ? std::string("no game files configured") : choice.reason);
-    if (!HasUIWindow()) return;  // headless: let LaunchTitle report missing path
+    if (!HasUIWindow()) {
+      needs_setup_ = false;
+      return;  // headless: let LaunchTitle report missing path
+    }
     first_run_shown_ = true;
     needs_setup_ = true;
     BeginStartupSuits(doa4::suits_import::Mode::kFirstRun);
@@ -2234,7 +2413,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       ToggleMenu();
     });
     (void)PortBind("bind_doa4_fullscreen", [this] {
-      if (setup_ || !HasUIWindow()) return;
+      if (setup_ || portable_dialog_ || !HasUIWindow()) return;
       const std::string error = ApplyScreenMode(std::nullopt);
       if (!error.empty()) REXLOG_WARN("[doa4][UI] fullscreen hotkey: {}", error);
     });
@@ -2771,7 +2950,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   }
 
   void ToggleMenu(std::optional<int> pad_slot = std::nullopt) {
-    if (setup_) return;  // the setup screen is up: nothing else to show yet
+    if (setup_ || portable_dialog_) return;  // a pre-launch screen is up: nothing else to show yet
     if (menu_) {
       CloseMenu(pad_slot ? CloseRoute::kGuide : CloseRoute::kKeyOrMouse, pad_slot);
       return;
@@ -2869,10 +3048,46 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       UpdateNetOverlay();
     };
     host.online.check_updates = [this] { doa4::updater::Start(UpdateRequest(doa4::updater::OfferPending())); };
+    host.exe_dir = ExeFolder();
     host.game_files = game_files_;
     host.game_files_from_command_line = game_files_from_command_line_;
     host.user_data = UserData();
     host.change_game_files = [this] { ChangeGameFiles(); };
+    {
+      doa4::portable::MergePlanInputs pin;
+      pin.exe_dir = host.exe_dir;
+      pin.exe_writable = doa4::portable::IsDirWritable(pin.exe_dir);
+      pin.user_data = host.user_data;
+      pin.user_data_from_cli = (user_data_source_ == doa4::gamefiles::UserDataSource::kCommandLine);
+      pin.game_files = host.game_files;
+      pin.game_files_from_cli = host.game_files_from_command_line;
+      pin.prompt_done = false;
+      pin.merge_pending = true;
+      pin.suppressed = (doa4::launcher::Detected(std::getenv("RECOMPLAUNCHER")) ||
+                        std::getenv("DOA4_NP") != nullptr ||
+                        std::getenv("DOA4_SETUP_TEST") != nullptr);
+      pin.measure_sizes = false;
+      host.can_move_portable = doa4::portable::PlanMerge(pin).should_prompt_at_startup;
+    }
+    host.move_portable = [this]() -> std::string {
+      const std::string save_err =
+          doa4::SaveTomlKey(ConfigPath(), "doa4_portable_merge_pending", "true");
+      if (!save_err.empty()) {
+        REXLOG_WARN("[doa4][PORTABLE] could not save doa4_portable_merge_pending: {}", save_err);
+        return "Could not save settings: " + save_err;
+      }
+      rex::cvar::SetFlagByName("doa4_portable_merge_pending", "true");
+      std::string err;
+      if (!RelaunchGame(nullptr, false, &err)) {
+        REXLOG_ERROR("[doa4][PORTABLE] relaunch for portable merge failed: {}", err);
+        (void)doa4::SaveTomlKey(ConfigPath(), "doa4_portable_merge_pending", "false");
+        rex::cvar::SetFlagByName("doa4_portable_merge_pending", "false");
+        return "Restart failed (" + err + ").";
+      }
+      REXLOG_INFO("[doa4][PORTABLE] restarting into portable folder merge screen");
+      rex::app::RequestShutdown(0);
+      return {};
+    };
     menu_.Attach(ui, std::make_unique<doa4::MenuDialog>(ui, std::move(host)));
     menu_open_.store(true, std::memory_order_release);
     doa4::freecam::runtime::SetMenuSuspended(true);
@@ -2946,7 +3161,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   }
 
   void ToggleFreeCam() {
-    if (setup_ || !guest_ready_ || menu_open_.load(std::memory_order_acquire)) return;
+    if (setup_ || portable_dialog_ || !guest_ready_ || menu_open_.load(std::memory_order_acquire)) return;
     doa4::freecam::runtime::SetSessionLocked(SessionLocked());
     (void)doa4::freecam::runtime::ToggleFromHotkey();
     if (!doa4::freecam::runtime::Active()) SetFreeCamMouseLock(false);
@@ -2999,7 +3214,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   // F10: live hitboxes/hurtboxes overlay (in memory only; the Game tab checkbox saves the setting).
   void ToggleHitboxOverlay() {
-    if (setup_ || !guest_ready_) return;
+    if (setup_ || portable_dialog_ || !guest_ready_) return;
     const bool now = !rex::cvar::Query<bool>("doa4_show_hitboxes");
     rex::cvar::SetFlagByName("doa4_show_hitboxes", now ? "true" : "false");
     SetHitboxOverlay(now);
@@ -3091,6 +3306,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   inline static DeadOrAlive4App* active_app_ = nullptr;
   bool needs_setup_ = false;
   bool had_handoff_ = false;
+  bool after_session_ = false;
   bool stopped_once_ = false;
   doa4::gamefiles::UserDataSource user_data_source_ = doa4::gamefiles::UserDataSource::kDefault;
   std::optional<doa4::np::handoff::Handoff> pending_handoff_;
@@ -3122,6 +3338,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   bool online_notice_up_ = false;
 
   ManagedDialog<doa4::SetupDialog> setup_;
+  ManagedDialog<doa4::PortableDialog> portable_dialog_;
+  bool used_legacy_fallback_ = false;
+  std::vector<std::string> portable_cleanup_notes_;
   std::unique_ptr<doa4::suits_import::Flow> suits_flow_;
   std::thread suits_worker_;
   std::unique_ptr<doa4::suits_import::Flow> menu_suits_flow_;

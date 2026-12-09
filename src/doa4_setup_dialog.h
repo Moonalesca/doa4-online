@@ -54,6 +54,8 @@ struct SetupHost {
   void* hwnd = nullptr;   // owner of the file dialogs
   std::string reason;     // UTF-8; shown above the buttons when not empty
   std::filesystem::path current;  // kChange: the folder in use now
+  // When non-empty, overrides the default <iso_dir>/DOA4 extraction target.
+  std::filesystem::path default_extract_dir;
   // Runs `fn` on the UI thread after the current frame (file dialogs and
   // closing must not happen while the dialog is drawing).
   std::function<void(std::function<void()> fn)> defer;

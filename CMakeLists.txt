@@ -95,11 +95,13 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_photo_hook.cpp
     src/doa4_xdvdfs.cpp
     src/doa4_gamefiles.cpp
+    src/doa4_portable.cpp
     src/doa4_setup_flow.cpp
     src/doa4_suits_import_flow.cpp
     src/doa4_suits_import_runner.cpp
     src/doa4_suits_import_view.cpp
     src/doa4_setup_dialog.cpp
+    src/doa4_portable_dialog.cpp
     src/doa4_sha256.cpp
     # The DOA2U runtime (third-party: the DOA2U import patch, see THIRD_PARTY_NOTICES.md); portable, so in the list
     # every platform builds. Inert until doa2u::InstallPackages loads a package.

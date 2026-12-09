@@ -126,6 +126,7 @@ setup::Effects SetupDialog::MakeEffects() {
     game_folder_ = folder;
     if (host_.done) save_error_ = host_.done(folder);
   };
+  fx.default_extract_dir = host_.default_extract_dir;
   return fx;
 }
 

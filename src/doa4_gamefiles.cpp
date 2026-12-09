@@ -234,7 +234,8 @@ UserDataChoice ChooseUserData(const fs::path& sdk_value, bool from_command_line,
 }
 
 StartChoice ChooseStartPath(const fs::path& command_line, const fs::path& saved,
-                            const std::function<bool(const fs::path&)>& has_xex) {
+                            const std::function<bool(const fs::path&)>& has_xex,
+                            const fs::path& portable_default) {
   StartChoice choice;
   if (!command_line.empty()) {
     if (has_xex(command_line)) {
@@ -252,6 +253,10 @@ StartChoice ChooseStartPath(const fs::path& command_line, const fs::path& saved,
     } else {
       choice.reason = "The game files were not found at " + Utf8(saved) + ".";
     }
+    return choice;
+  }
+  if (!portable_default.empty() && has_xex(portable_default)) {
+    choice.path = portable_default;
   }
   return choice;
 }

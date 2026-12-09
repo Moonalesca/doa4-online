@@ -89,10 +89,17 @@ REXCVAR_DEFINE_STRING(doa4_doa2u_source, "", "DOA4",
 REXCVAR_DEFINE_STRING(doa4_colour_costumes_dir, "", "DOA4",
                       "Folder holding the colour costume files (empty: the user data folder's colour_costumes)");
 
-// The save and shader-cache folder (doa4_gamefiles.h ChooseUserData); the
-// command line's --user_data_root overrides it. Empty: Documents\dead_or_alive_4.
+// The save and shader-cache folder (doa4_portable.h ResolveUserData); the
+// command line's --user_data_root overrides it. Empty: portable <exe_dir>/user
+// (or the legacy OS user-data folder while migrating or when <exe_dir> is read-only).
 REXCVAR_DEFINE_STRING(doa4_user_data, "", "DOA4",
-                      "Folder for saves and the shader cache (empty: Documents/dead_or_alive_4)");
+                      "Folder for saves and the shader cache (empty: portable <exe_dir>/user)");
+
+// Portable folder migration (doa4_portable.h, doa4_portable_dialog.h). Host-only: never carried.
+REXCVAR_DEFINE_BOOL(doa4_portable_prompt_done, false, "DOA4",
+                    "Whether the startup prompt to move legacy folders into the portable game folder has been handled");
+REXCVAR_DEFINE_BOOL(doa4_portable_merge_pending, false, "DOA4",
+                    "One-shot flag set by the Esc menu to open the portable folder merge screen on next start");
 
 // Photo tab: full-quality photos (doa4_photo_service.h).
 REXCVAR_DEFINE_STRING(doa4_photo_format, "png_monitor", "DOA4",
