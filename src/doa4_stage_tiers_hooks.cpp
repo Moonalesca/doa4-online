@@ -1,0 +1,436 @@
+// Guest hooks & native DOA4 UI for Alternate Stage Tier Starting Points.
+// See docs/superpowers/specs/2026-12-08-stage-tier-start-design.md.
+
+#include <cstdint>
+#include <cstring>
+#include <span>
+
+#include <rex/kernel/heap.h>
+#include <rex/logging/log_category.h>
+#include <rex/memory.h>
+#include <rex/ppc/context.h>
+#include <rex/ppc/hook.h>
+
+#include "generated/default/dead_or_alive_4_funcs.h"
+
+#include "doa4_sdk.h"
+#include "doa4_stage_tiers.h"
+#include "net/np_session.h"
+
+#if defined(_MSC_VER) || defined(__SSE__)
+#include <xmmintrin.h>
+#endif
+
+extern "C" {
+REX_EXTERN(__imp__sub_825379D0);
+REX_EXTERN(__imp__sub_82538A88);
+REX_EXTERN(__imp__sub_82538438);
+REX_EXTERN(__imp__sub_825382A8);
+REX_EXTERN(__imp__sub_8272FC68);
+REX_EXTERN(__imp__sub_823E20E0);
+REX_EXTERN(__imp__sub_8231F140);
+}
+
+namespace {
+
+namespace st = doa4::stage_tiers;
+
+// Guest addresses verified against re/decomp and default.xex.
+constexpr uint32_t kSelectedStageAddr = 0x8310B710u;       // u32 BE: active Stage Select stage ID (0xFF = Random)
+constexpr uint32_t kPickerPadAddr = 0x8310B714u;           // u32 BE: picking pad/side index (0..3, or 0xFFFFFFFF any)
+constexpr uint32_t kStageCursorAddr = 0x8310B718u;         // u32 BE: Stage Select carousel cursor index
+constexpr uint32_t kSelectLockedAddr = 0x8310B720u;        // u32 BE: 0 = active select, !=0 = spectator/Mode-3 Host
+constexpr uint32_t kStageTablePtrAddr = 0x8310B728u;       // u32 BE ptr -> 0x82C32AF8 (stride 16)
+constexpr uint32_t kStageTableCountAddr = 0x8310B72Cu;     // u32 BE count (17)
+constexpr uint32_t kSelectOnlineAddr = 0x8310B784u;        // u32 BE: !=0 when in online select
+constexpr uint32_t kSelectExitReasonAddr = 0x8310B63Cu;    // u32 BE: 0x10 cancel, 0x20 confirm
+
+constexpr uint32_t kPadConnectedAddr = 0x830B8C84u;        // u8[4]: 1 = connected
+constexpr uint32_t kPadSlotMapAddr = 0x82E76354u;          // stride 8: byte +0 = slot index (0..3)
+constexpr uint32_t kPadEdgeWordAddr = 0x830366E8u;         // stride 0x2C: rising-edge button word
+
+constexpr uint32_t kOnlineMgrPtrAddr = 0x82E6EC10u;        // u32 BE ptr; +0x10F0 = u64 BE local XUID
+constexpr uint32_t kOnlineMgrLocalXuidOffset = 0x10F0u;
+constexpr uint32_t kRoomRosterCountAddr = 0x833FBFA2u;     // u32 BE roster count (0..16)
+constexpr uint32_t kRoomRosterXuidsAddr = 0x833FBFA6u;     // stride 0xC: u64 BE member XUID
+
+constexpr uint32_t kMatchChosenStageAddr = 0x82FCC96Eu;    // u8: stage ID chosen at match setup
+constexpr uint32_t kActiveStageSlotsAddr = 0x83035CC4u;    // u8[2]: stage IDs loaded in slots 0 and 1
+constexpr uint32_t kActiveStageIdxAddr = 0x82FCC967u;      // u8: active stage slot index (0 or 1)
+constexpr uint32_t kStageResStateAddr = 0x830ADCDFu;       // stride 0xC: s8 loaded resource state (-1 = unloaded)
+
+constexpr uint32_t kScreenWidthAddr = 0x8357D0D0u;
+constexpr uint32_t kScreenHeightAddr = 0x8357D0D4u;
+constexpr uint32_t kUiScaleXAddr = 0x82C68CECu;
+constexpr uint32_t kUiScaleYAddr = 0x82C68CF0u;
+
+constexpr uint32_t kSfxMove = 9u;
+
+bool Mapped(uint32_t address, uint32_t size, rex::memory::PageAccess access) {
+  auto* memory = doa4::sdk::GuestSpace();
+  if (!memory || size == 0 || uint64_t(address) + size - 1 > 0xFFFFFFFFull) return false;
+  auto* heap = memory->LookupHeap(address);
+  if (!heap || heap != memory->LookupHeap(address + size - 1)) return false;
+  const auto got = heap->QueryRangeAccess(address, address + size - 1);
+  if (access == rex::memory::PageAccess::kReadWrite) return got == rex::memory::PageAccess::kReadWrite;
+  return got != rex::memory::PageAccess::kNoAccess;
+}
+
+uint32_t Be32(const uint8_t* base, uint32_t addr) {
+  return rex::memory::load_and_swap<uint32_t>(base + addr);
+}
+
+uint64_t Be64(const uint8_t* base, uint32_t addr) {
+  return rex::memory::load_and_swap<uint64_t>(base + addr);
+}
+
+void StoreBe32(uint8_t* base, uint32_t addr, uint32_t val) {
+  rex::memory::store_and_swap<uint32_t>(base + addr, val);
+}
+
+float LoadFloat(const uint8_t* base, uint32_t addr) {
+  const uint32_t bits = rex::memory::load_and_swap<uint32_t>(base + addr);
+  float val = 0.0f;
+  std::memcpy(&val, &bits, sizeof(bits));
+  return val;
+}
+
+void StoreFloat(uint8_t* base, uint32_t addr, float val) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &val, sizeof(bits));
+  rex::memory::store_and_swap<uint32_t>(base + addr, bits);
+}
+
+// Preserves the full guest PPCContext and SSE MXCSR around nested guest calls.
+struct SavedContext {
+  PPCContext& ctx;
+  PPCContext saved;
+#if defined(_MSC_VER) || defined(__SSE__)
+  unsigned csr;
+#endif
+  explicit SavedContext(PPCContext& c)
+      : ctx(c),
+        saved(c)
+#if defined(_MSC_VER) || defined(__SSE__)
+        ,
+        csr(_mm_getcsr())
+#endif
+  {
+  }
+  ~SavedContext() {
+    ctx = saved;
+#if defined(_MSC_VER) || defined(__SSE__)
+    _mm_setcsr(csr);
+#endif
+  }
+  SavedContext(const SavedContext&) = delete;
+  SavedContext& operator=(const SavedContext&) = delete;
+};
+
+void PlaySfx(PPCContext& ctx, uint8_t* base, uint32_t cue_id) {
+  SavedContext guard(ctx);
+  ctx.f1.f64 = 1.0;
+  ctx.r3.u64 = cue_id;
+  sub_82543010(ctx, base);
+}
+
+void DrawBox(PPCContext& ctx, uint8_t* base, int16_t cx, int16_t cy, int16_t w, int16_t h, uint32_t argb,
+             int32_t layer = 0) {
+  SavedContext guard(ctx);
+  ctx.f1.f64 = 1.0;
+  ctx.f2.f64 = 1.0;
+  ctx.r3.s64 = cx;
+  ctx.r4.s64 = cy;
+  ctx.r5.s64 = w;
+  ctx.r6.s64 = h;
+  ctx.r7.s64 = layer;
+  ctx.r8.u64 = argb;
+  ctx.r9.s64 = -1;
+  sub_823DF010(ctx, base);
+}
+
+void DrawText16(PPCContext& ctx, uint8_t* base, const char16_t* text, float cx, float cy, uint32_t argb, float scale,
+                float max_width, uint8_t align = 0x50u, uint8_t layer = 0u) {
+  if (!text) return;
+  size_t len = 0;
+  while (text[len] != u'\0' && len < 120u) ++len;
+
+  SavedContext guard(ctx);
+  const uint32_t sp = (ctx.r1.u32 - 384u) & ~15u;
+  ctx.r1.u32 = sp;
+  const uint32_t desc = sp + 16u;
+  const uint32_t str = sp + 64u;
+  for (size_t i = 0; i < len; ++i) {
+    rex::memory::store_and_swap<uint16_t>(base + str + uint32_t(i) * 2u, uint16_t(text[i]));
+  }
+  rex::memory::store_and_swap<uint16_t>(base + str + uint32_t(len) * 2u, 0u);
+
+  rex::memory::store_and_swap<uint16_t>(base + desc + 0u, 36u);
+  rex::memory::store_and_swap<uint16_t>(base + desc + 2u, 264u);
+  rex::memory::store_and_swap<uint32_t>(base + desc + 4u, str);
+  StoreFloat(base, desc + 8u, cx);
+  StoreFloat(base, desc + 12u, cy);
+  rex::memory::store_and_swap<uint32_t>(base + desc + 16u, argb);
+  base[desc + 20u] = align;  // 0x50 = horiz center | vert center
+  base[desc + 21u] = layer;  // 0 = overlay layer
+  base[desc + 22u] = 0x21u;  // font 0 / standard flags
+  base[desc + 23u] = 0x31u;  // visible | fit to max_width | shadow/outline
+  StoreFloat(base, desc + 24u, max_width);
+  StoreFloat(base, desc + 28u, scale);
+  StoreFloat(base, desc + 32u, scale);
+
+  ctx.r3.u64 = desc;
+  ctx.r4.u64 = 0u;
+  sub_823BB568(ctx, base);
+}
+
+uint32_t CallSelectMode(PPCContext& ctx, uint8_t* base) {
+  SavedContext guard(ctx);
+  sub_8253E3C8(ctx, base);
+  return ctx.r3.u32;
+}
+
+uint32_t CallRosterIndexForPicker(PPCContext& ctx, uint8_t* base, uint32_t picker_side) {
+  SavedContext guard(ctx);
+  ctx.r3.u64 = picker_side;
+  sub_8253EB40(ctx, base);
+  return ctx.r3.u32;
+}
+
+bool PollUpDownEdgeForActivePicker(const uint8_t* base) {
+  const uint32_t picker_pad = Be32(base, kPickerPadAddr);
+  auto check_pad = [base](uint32_t pad) -> bool {
+    if (pad >= 4u || base[kPadConnectedAddr + pad] != 1u) return false;
+    const uint32_t slot = base[kPadSlotMapAddr + pad * 8u];
+    if (slot >= 4u) return false;
+    return (Be32(base, kPadEdgeWordAddr + slot * 0x2Cu) & st::kUpDownEdgeMask) != 0u;
+  };
+  if (picker_pad == 0xFFFFFFFFu) {
+    for (uint32_t pad = 0; pad < 4u; ++pad) {
+      if (check_pad(pad)) return true;
+    }
+    return false;
+  }
+  return check_pad(picker_pad);
+}
+
+st::SelectViewerRole ComputeViewerRole(PPCContext& ctx, uint8_t* base) {
+  const bool select_locked = Be32(base, kSelectLockedAddr) != 0u;
+  const bool in_online = Be32(base, kSelectOnlineAddr) != 0u;
+  if (select_locked) return st::SelectViewerRole::kSpectator;
+  if (!in_online) return st::SelectViewerRole::kPicker;
+
+  const bool is_mode3 = (CallSelectMode(ctx, base) == 3u);
+  if (is_mode3) return st::SelectViewerRole::kPicker;
+
+  uint64_t local_xuid = 0u;
+  const uint32_t mgr = Be32(base, kOnlineMgrPtrAddr);
+  if (mgr != 0u && Mapped(mgr + kOnlineMgrLocalXuidOffset, 8u, rex::memory::PageAccess::kReadOnly)) {
+    local_xuid = Be64(base, mgr + kOnlineMgrLocalXuidOffset);
+  }
+
+  uint64_t picker_xuid = 0u;
+  const uint32_t roster_count = Be32(base, kRoomRosterCountAddr);
+  const uint32_t picker_idx = CallRosterIndexForPicker(ctx, base, Be32(base, kPickerPadAddr));
+  if (picker_idx < roster_count && picker_idx < 16u &&
+      Mapped(kRoomRosterXuidsAddr + picker_idx * 0xCu, 8u, rex::memory::PageAccess::kReadOnly)) {
+    picker_xuid = Be64(base, kRoomRosterXuidsAddr + picker_idx * 0xCu);
+  }
+
+  return st::ResolveViewerRole(select_locked, in_online, is_mode3, local_xuid, picker_xuid);
+}
+
+void DrawTierBadge(PPCContext& ctx, uint8_t* base, const st::TierBadge& badge) {
+  SavedContext guard(ctx);
+  const float prev_sx = LoadFloat(base, kUiScaleXAddr);
+  const float prev_sy = LoadFloat(base, kUiScaleYAddr);
+  const uint32_t screen_w = Be32(base, kScreenWidthAddr);
+  const uint32_t screen_h = Be32(base, kScreenHeightAddr);
+
+  {
+    SavedContext vs(ctx);
+    ctx.r3.u64 = 0x500u;  // 1280
+    ctx.r4.u64 = 0x2D0u;  // 720
+    sub_823BF868(ctx, base);
+  }
+  StoreFloat(base, kUiScaleXAddr, 1.0f);
+  StoreFloat(base, kUiScaleYAddr, 1.0f);
+
+  constexpr auto& l = st::kTierBadgeLayout;
+  const uint32_t box_argb = badge.highlighted ? 0x905882B8u : 0x7828282Eu;
+  const uint32_t txt_argb = badge.highlighted ? 0xFFFFFFFFu : 0xFFE0ECF8u;
+  DrawBox(ctx, base, l.cx, l.cy, l.w, l.h, box_argb, 0);
+  DrawText16(ctx, base, badge.text, static_cast<float>(l.cx), static_cast<float>(l.cy), txt_argb, l.text_scale,
+             static_cast<float>(l.w - 28));
+
+  StoreFloat(base, kUiScaleXAddr, prev_sx);
+  StoreFloat(base, kUiScaleYAddr, prev_sy);
+  {
+    SavedContext vs(ctx);
+    ctx.r3.u64 = screen_w;
+    ctx.r4.u64 = screen_h;
+    sub_823BF868(ctx, base);
+  }
+}
+
+uint32_t CustomSpawnGuestBuf() {
+  static const uint32_t addr = [] {
+    auto* space = doa4::sdk::GuestSpace();
+    return space ? space->SystemHeapAlloc(16u) : 0u;
+  }();
+  return addr;
+}
+
+}  // namespace
+
+// ---- 1. Stage Select Entry Normalization (Offline Change Stage / B-Backout) ----
+
+REX_HOOK_RAW(sub_825379D0) {
+  if (!doa4::np::Online()) {
+    const uint32_t cur = Be32(base, kSelectedStageAddr);
+    const uint32_t norm = st::NormalizeForStageList(cur);
+    if (norm != cur) {
+      StoreBe32(base, kSelectedStageAddr, norm);
+    }
+  }
+  __imp__sub_825379D0(ctx, base);
+}
+
+// ---- 2. Stage Select Up/Down Toggle (Runs in Lockstep on Shared Select Fighters) ----
+
+REX_HOOK_RAW(sub_82538A88) {
+  const uint32_t scene_obj = ctx.r3.u32;
+  const uint32_t prev_cursor = Be32(base, kStageCursorAddr);
+  const uint32_t prev_exit = Be32(base, kSelectExitReasonAddr);
+
+  __imp__sub_82538A88(ctx, base);
+
+  if (doa4::np::Online()) return;
+  if (!Mapped(scene_obj + 0x28u, 4u, rex::memory::PageAccess::kReadOnly)) return;
+
+  const uint32_t scene_state = Be32(base, scene_obj + 0x28u);
+  const bool select_locked = Be32(base, kSelectLockedAddr) != 0u;
+  const uint32_t cur_cursor = Be32(base, kStageCursorAddr);
+  const uint32_t cur_exit = Be32(base, kSelectExitReasonAddr);
+  if (!st::ShouldProcessTierToggle(select_locked, scene_state, prev_cursor, cur_cursor, prev_exit, cur_exit)) {
+    return;
+  }
+
+  const uint32_t cur_stage = Be32(base, kSelectedStageAddr);
+  if (cur_stage >= 0x100u) return;
+  const auto next_stage = st::ToggleStageTier(static_cast<uint8_t>(cur_stage));
+  if (!next_stage) return;
+
+  if (!PollUpDownEdgeForActivePicker(base)) return;
+
+  StoreBe32(base, kSelectedStageAddr, *next_stage);
+  PlaySfx(ctx, base, kSfxMove);
+  {
+    SavedContext guard(ctx);
+    ctx.r3.u64 = kSelectedStageAddr;
+    sub_82538E88(ctx, base);
+  }
+  REXLOG_INFO("[doa4][STAGE-TIERS] toggled stage {:#04x} -> {:#04x}", cur_stage, unsigned(*next_stage));
+}
+
+// ---- 3. Stage Select Banner Parent Lookup + Role-Aware Native Tier Badge ----
+
+REX_HOOK_RAW(sub_82538438) {
+  if (doa4::np::Online()) {
+    __imp__sub_82538438(ctx, base);
+    return;
+  }
+
+  const uint32_t raw_stage = Be32(base, kSelectedStageAddr);
+  const uint32_t norm_stage = st::NormalizeForStageList(raw_stage);
+  if (norm_stage != raw_stage) {
+    StoreBe32(base, kSelectedStageAddr, norm_stage);
+  }
+  __imp__sub_82538438(ctx, base);
+  if (norm_stage != raw_stage) {
+    StoreBe32(base, kSelectedStageAddr, raw_stage);
+  }
+
+  if (raw_stage < 0x100u) {
+    const auto role = ComputeViewerRole(ctx, base);
+    if (const auto badge = st::BadgeForStage(static_cast<uint8_t>(raw_stage), role)) {
+      DrawTierBadge(ctx, base, *badge);
+    }
+  }
+}
+
+// ---- 4. Explicit Lower-Tier Pass-Through in stage_PickRandomStage (Random Untouched) ----
+
+REX_HOOK_RAW(sub_825382A8) {
+  if (!doa4::np::Online()) {
+    const uint32_t raw_stage = Be32(base, kSelectedStageAddr);
+    if (raw_stage < 0x100u && st::IsLowerTierStage(static_cast<uint8_t>(raw_stage))) {
+      const bool mode2_early = (Be32(base, kSelectOnlineAddr) != 0u && CallSelectMode(ctx, base) == 2u);
+      if (!mode2_early) {
+        const uint32_t table_ptr = Be32(base, kStageTablePtrAddr);
+        const uint32_t table_cnt = Be32(base, kStageTableCountAddr);
+        if (table_ptr != 0u && table_cnt > 0u && table_cnt <= 32u &&
+            Mapped(table_ptr, table_cnt * 16u, rex::memory::PageAccess::kReadOnly)) {
+          const std::span<const uint8_t> table(base + table_ptr, table_cnt * 16u);
+          if (st::StageTableHasEnabledParent(table, static_cast<uint8_t>(raw_stage))) {
+            ctx.r3.u64 = raw_stage;
+            return;
+          }
+        }
+      }
+    }
+  }
+  __imp__sub_825382A8(ctx, base);
+}
+
+// ---- 5. Sparring Reset Lower-Tier Preservation (Retail Upper->Drop->Reset Untouched) ----
+
+REX_HOOK_RAW(sub_8272FC68) {
+  if (!doa4::np::Online()) {
+    const uint8_t slot = base[kActiveStageIdxAddr];
+    if (slot < 2u) {
+      const uint8_t match_start = base[kMatchChosenStageAddr];
+      const uint8_t active_stage = base[kActiveStageSlotsAddr + slot];
+      if (st::ShouldKeepLowerTierOnSparringReset(match_start, active_stage)) {
+        const uint32_t alt_res_addr = kStageResStateAddr + static_cast<uint32_t>(slot ^ 1u) * 0xCu;
+        const uint8_t saved = base[alt_res_addr];
+        base[alt_res_addr] = 0xFFu;
+        __imp__sub_8272FC68(ctx, base);
+        base[alt_res_addr] = saved;
+        return;
+      }
+    }
+  }
+  __imp__sub_8272FC68(ctx, base);
+}
+
+// ---- 6. Optional Deterministic Lower-Tier Spawn & Preview Camera Overrides ----
+
+REX_HOOK_RAW(sub_823E20E0) {
+  if (!doa4::np::Online()) {
+    const uint8_t slot = base[kActiveStageIdxAddr];
+    if (slot < 2u) {
+      const uint8_t active_stage = base[kActiveStageSlotsAddr + slot];
+      if (const auto sp = st::CustomLowerTierSpawn(active_stage)) {
+        if (const uint32_t buf = CustomSpawnGuestBuf(); buf != 0u) {
+          StoreFloat(base, buf + 0u, sp->x);
+          StoreFloat(base, buf + 4u, sp->z);
+          StoreFloat(base, buf + 8u, sp->yaw);
+          StoreFloat(base, buf + 12u, sp->dist);
+          ctx.r3.u64 = buf;
+        }
+      }
+    }
+  }
+  __imp__sub_823E20E0(ctx, base);
+}
+
+REX_HOOK_RAW(sub_8231F140) {
+  if (!doa4::np::Online() && ctx.r3.u32 < 0x100u) {
+    if (const auto cam = st::CustomLowerTierPreviewCamera(static_cast<uint8_t>(ctx.r3.u32))) {
+      ctx.r3.u64 = static_cast<uint16_t>(*cam);
+      return;
+    }
+  }
+  __imp__sub_8231F140(ctx, base);
+}
