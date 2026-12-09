@@ -84,6 +84,8 @@ REX_EXTERN(__imp__sub_82434D48);
 REX_EXTERN(__imp__sub_824F59B0);
 REX_EXTERN(__imp__sub_824F5F48);
 REX_EXTERN(__imp__sub_824F60B8);
+REX_EXTERN(__imp__sub_824395E0);
+REX_EXTERN(__imp__sub_8243ADF8);
 REX_EXTERN(sub_823EB618);
 REX_EXTERN(sub_823EB758);
 REX_EXTERN(__imp__sub_82965258);
@@ -107,6 +109,7 @@ namespace mt = doa4::rpo::match;
 namespace live = doa4::rpo::live;
 
 constexpr uint32_t kMwNetmatch = doa4::rp::hash::kNetmatch;  // 0x830C1CB0
+constexpr uint32_t kSpectatorStream = 0x833F9F00u;           // spectator 4-slot stream ring & state
 constexpr uint32_t kMwFightCaller = 0x82403E8C;              // MW-12: the fight handler's call of the step
 constexpr int64_t kMwLateUs = 25000;                         // a frame gap above this counts `late`
 
@@ -131,6 +134,10 @@ mt::ScopeLatch g_latch;
 // Custom costumes Task 7: per-match scene-generator resync tracker (guarded by g_scene_gen_mu; never held across logs).
 std::mutex g_scene_gen_mu;
 mt::SceneGenTracker g_scene_gen;
+
+// Spectator smoothness: per-stream playback high-water tracker (guarded by g_spec_mu; never held across guest calls).
+std::mutex g_spec_mu;
+mt::SpectatorPlayTracker g_spec_tracker;
 
 // Send-before-wait state used inside sub_8242F6E0 (guarded by g_step_mu for pure state reads/writes only, never held
 // across WaitForOthers or guest calls).
@@ -474,6 +481,62 @@ REX_HOOK_RAW(sub_824F60B8) {
   __imp__sub_824F60B8(ctx, base);
 }
 
+// Spectator smoothness (sub_8243ADF8): after retail steps the 4-slot spectator ring, skip past a missing chunk
+// once the short grace window elapses if a newer chunk is already buffered, avoiding 400 ms freezes and 500 ms
+// full-ring wipes. Also records active chunk playback for the late-duplicate rewind guard below.
+REX_HOOK_RAW(sub_8243ADF8) {
+  __imp__sub_8243ADF8(ctx, base);
+  if (!g_in_room.load(std::memory_order_relaxed)) return;
+  mt::SpectatorRingView r;
+  r.state = MwLoad32(base, kSpectatorStream + 0u);
+  r.cur_chunk = MwLoad32(base, kSpectatorStream + 4u);
+  r.sub_frame = MwLoad32(base, kSpectatorStream + 8u);
+  r.record_idx = MwLoad32(base, kSpectatorStream + 12u);
+  r.stream_key = MwLoad32(base, kSpectatorStream + 2440u);
+  r.stall_frames = MwLoad32(base, kSpectatorStream + 2464u);
+  for (uint32_t i = 0; i < 4u; ++i) {
+    r.slot_state[i] = MwLoad32(base, kSpectatorStream + 2420u + i * 4u);
+  }
+  if (mt::RecoverSpectatorRing(&r)) {
+    MwStore32(base, kSpectatorStream + 4u, r.cur_chunk);
+    MwStore32(base, kSpectatorStream + 8u, r.sub_frame);
+    MwStore32(base, kSpectatorStream + 12u, r.record_idx);
+    MwStore32(base, kSpectatorStream + 2464u, r.stall_frames);
+    MwStore32(base, kSpectatorStream + 2420u + (r.cur_chunk & 3u) * 4u, r.slot_state[r.cur_chunk & 3u]);
+  }
+  std::lock_guard<std::mutex> lk(g_spec_mu);
+  g_spec_tracker.ObserveStep(r.state, r.stream_key, r.cur_chunk, r.slot_state[r.cur_chunk & 3u]);
+}
+
+// Spectator smoothness (sub_824395E0): block retail's loc_82439720 backward rewind when a late duplicate of an
+// already-played or skipped chunk arrives while cur_chunk is not playing, preventing backward jerks and
+// preventing the stale packet from overwriting a buffered future slot sharing (pkt_seq & 3).
+REX_HOOK_RAW(sub_824395E0) {
+  const uint32_t pkt = ctx.r4.u32;
+  if (g_in_room.load(std::memory_order_relaxed) && pkt != 0) {
+    const uint32_t state = MwLoad32(base, kSpectatorStream + 0u);
+    if (state == 5u) {
+      const uint32_t pkt_kind = MwLoad32(base, pkt + 29u);
+      const uint32_t kind_masked = pkt_kind & 0x7FFFFFFFu;
+      if (kind_masked == 4u || kind_masked == 5u) {
+        const uint32_t stream_key = MwLoad32(base, kSpectatorStream + 2440u);
+        const uint32_t cur_chunk = MwLoad32(base, kSpectatorStream + 4u);
+        const uint32_t cur_slot_state = MwLoad32(base, kSpectatorStream + 2420u + (cur_chunk & 3u) * 4u);
+        const uint32_t pkt_key = MwLoad32(base, pkt + 21u);
+        const uint32_t pkt_seq = MwLoad32(base, pkt + 33u);
+        bool drop = false;
+        {
+          std::lock_guard<std::mutex> lk(g_spec_mu);
+          drop = g_spec_tracker.ShouldDropLateRewind(state, stream_key, cur_chunk, cur_slot_state, pkt_kind, pkt_key,
+                                                     pkt_seq);
+        }
+        if (drop) return;
+      }
+    }
+  }
+  __imp__sub_824395E0(ctx, base);
+}
+
 // The scheduler: take and wait now happen directly inside sub_8242F6E0 (after pre-sending local T + delay), so the
 // scheduler no longer pays an extra 14.6 KB ReadNetmatch copy every frame.
 REX_HOOK_RAW(sub_824F31E8) {
@@ -707,6 +770,10 @@ void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figure
       std::lock_guard<std::mutex> lk(g_step_mu);
       g_step_giveup.Reset();
       g_pre_send.Reset();
+    }
+    {
+      std::lock_guard<std::mutex> lk(g_spec_mu);
+      g_spec_tracker.Reset();
     }
     std::optional<SceneGenSummary> finished_scene_gen;
     {
