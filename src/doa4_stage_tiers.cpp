@@ -14,17 +14,38 @@ uint32_t ReadBe32(std::span<const uint8_t> buf, size_t at) {
 
 }  // namespace
 
-std::optional<uint8_t> ToggleStageTier(uint8_t stage_id) {
+std::optional<uint8_t> CycleStageVariant(uint8_t stage_id, int direction) {
+  if (direction == 0) return std::nullopt;
   for (const auto& pair : kStageTierPairs) {
     if (stage_id == pair.upper_id) return pair.lower_id;
     if (stage_id == pair.lower_id) return pair.upper_id;
   }
+  if (stage_id == kStageGreatHallNormal) return kStageGreatHallBurning;
+  if (stage_id == kStageGreatHallBurning) return kStageGreatHallNormal;
+
+  constexpr std::array<uint8_t, 3> kHeliportCycle = {
+      kStageHeliportNormal,
+      kStageHeliportProgressive,
+      kStageHeliportInferno,
+  };
+  for (size_t i = 0; i < kHeliportCycle.size(); ++i) {
+    if (stage_id == kHeliportCycle[i]) {
+      const size_t next = (direction > 0) ? ((i + 1u) % kHeliportCycle.size())
+                                          : ((i + kHeliportCycle.size() - 1u) % kHeliportCycle.size());
+      return kHeliportCycle[next];
+    }
+  }
   return std::nullopt;
 }
+
+std::optional<uint8_t> ToggleStageTier(uint8_t stage_id) { return CycleStageVariant(stage_id, 1); }
 
 std::optional<uint8_t> ParentUpperStage(uint8_t stage_id) {
   for (const auto& pair : kStageTierPairs) {
     if (stage_id == pair.lower_id) return pair.upper_id;
+  }
+  for (const auto& entry : kStoryStageEntries) {
+    if (stage_id == entry.virtual_id) return entry.parent_id;
   }
   return std::nullopt;
 }
@@ -37,9 +58,76 @@ uint32_t NormalizeForStageList(uint32_t stage_id) {
   return stage_id;
 }
 
-bool IsLowerTierStage(uint8_t stage_id) { return ParentUpperStage(stage_id).has_value(); }
+bool IsLowerTierStage(uint8_t stage_id) {
+  for (const auto& pair : kStageTierPairs) {
+    if (stage_id == pair.lower_id) return true;
+  }
+  return false;
+}
 
-bool HasAlternateTier(uint8_t stage_id) { return ToggleStageTier(stage_id).has_value(); }
+bool IsStoryVariantStage(uint8_t stage_id) { return StoryVariantForStage(stage_id) != StoryVariant::kNone; }
+
+bool IsAlternateStage(uint8_t stage_id) { return ParentUpperStage(stage_id).has_value(); }
+
+bool HasAlternateTier(uint8_t stage_id) { return CycleStageVariant(stage_id, 1).has_value(); }
+
+uint8_t RealStageId(uint8_t stage_id) {
+  for (const auto& entry : kStoryStageEntries) {
+    if (stage_id == entry.virtual_id) return entry.parent_id;
+  }
+  return stage_id;
+}
+
+StoryVariant StoryVariantForStage(uint8_t stage_id) {
+  for (const auto& entry : kStoryStageEntries) {
+    if (stage_id == entry.virtual_id) return entry.variant;
+  }
+  return StoryVariant::kNone;
+}
+
+std::optional<StorySpoofParams> StorySpoofFor(StoryVariant variant, uint8_t active_real_stage) {
+  switch (variant) {
+    case StoryVariant::kGreatHallBurning:
+      if (active_real_stage == kStageGreatHallNormal) {
+        return StorySpoofParams{3u, 7u, 0x07u};  // Story Mode, Helena Round 7 (burning Great Hall)
+      }
+      return std::nullopt;
+    case StoryVariant::kHeliportProgressive:
+      if (active_real_stage == kStageHeliportNormal) {
+        return StorySpoofParams{3u, 6u, 0x07u};  // Story Mode, Helena Round 6 (3 fires + 93 timed events)
+      }
+      return std::nullopt;
+    case StoryVariant::kHeliportInferno:
+      if (active_real_stage == kStageHeliportNormal) {
+        return StorySpoofParams{3u, 6u, 0x00u};  // Story Mode, Zack Round 6 (all 96 fires + 18 helipad FX)
+      }
+      return std::nullopt;
+    case StoryVariant::kNone:
+    default:
+      return std::nullopt;
+  }
+}
+
+bool HasRandomStoryVariants(uint8_t stage_id) {
+  return stage_id == kStageGreatHallNormal || stage_id == kStageHeliportNormal;
+}
+
+uint8_t RollStoryVariantOnRandom(uint8_t picked_stage, uint32_t rng_val) {
+  if (picked_stage == kStageGreatHallNormal) {
+    return (rng_val % 2u) == 0u ? kStageGreatHallNormal : kStageGreatHallBurning;
+  }
+  if (picked_stage == kStageHeliportNormal) {
+    switch (rng_val % 3u) {
+      case 0u:
+        return kStageHeliportNormal;
+      case 1u:
+        return kStageHeliportProgressive;
+      default:
+        return kStageHeliportInferno;
+    }
+  }
+  return picked_stage;
+}
 
 SelectViewerRole ResolveViewerRole(bool select_locked, bool in_online, bool is_mode3, uint64_t local_xuid,
                                    uint64_t picker_xuid) {
@@ -65,6 +153,26 @@ std::optional<TierBadge> BadgeForStage(uint8_t stage_id, SelectViewerRole role) 
           return TierBadge{pair.opponent_lower, true};
         case SelectViewerRole::kSpectator:
           return TierBadge{pair.spectator_lower, true};
+      }
+    }
+  }
+  if (stage_id == kStageGreatHallNormal) {
+    if (role == SelectViewerRole::kPicker) return TierBadge{u"NORMAL: HALL", false};
+    return std::nullopt;
+  }
+  if (stage_id == kStageHeliportNormal) {
+    if (role == SelectViewerRole::kPicker) return TierBadge{u"NORMAL: HELIPORT", false};
+    return std::nullopt;
+  }
+  for (const auto& entry : kStoryStageEntries) {
+    if (stage_id == entry.virtual_id) {
+      switch (role) {
+        case SelectViewerRole::kPicker:
+          return TierBadge{entry.picker_label, true};
+        case SelectViewerRole::kSharedOpponent:
+          return TierBadge{entry.opponent_label, true};
+        case SelectViewerRole::kSpectator:
+          return TierBadge{entry.spectator_label, true};
       }
     }
   }
@@ -106,13 +214,21 @@ bool ShouldProcessTierToggle(bool select_locked, uint32_t scene_state, uint32_t 
   return true;
 }
 
-bool HasCleanUpDownToggle(uint32_t held_word, uint32_t edge_word) {
-  return (edge_word & kUpDownEdgeMask) != 0u && (held_word & kLeftRightMask) == 0u &&
-         (edge_word & kLeftRightMask) == 0u;
+int CleanUpDownDirection(uint32_t held_word, uint32_t edge_word) {
+  if ((held_word & kLeftRightMask) != 0u || (edge_word & kLeftRightMask) != 0u) return 0;
+  const bool up = (edge_word & kUpEdgeMask) != 0u;
+  const bool down = (edge_word & kDownEdgeMask) != 0u;
+  if (up && !down) return -1;
+  if (down) return 1;
+  return 0;
 }
 
-bool StageTableHasEnabledParent(std::span<const uint8_t> table_bytes, uint8_t lower_stage_id) {
-  const auto parent = ParentUpperStage(lower_stage_id);
+bool HasCleanUpDownToggle(uint32_t held_word, uint32_t edge_word) {
+  return CleanUpDownDirection(held_word, edge_word) != 0;
+}
+
+bool StageTableHasEnabledParent(std::span<const uint8_t> table_bytes, uint8_t alt_stage_id) {
+  const auto parent = ParentUpperStage(alt_stage_id);
   if (!parent) return false;
   constexpr size_t kEntryStride = 16u;
   constexpr size_t kStatusOffset = 12u;

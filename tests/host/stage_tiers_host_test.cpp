@@ -36,52 +36,156 @@ void PutBe32(std::vector<uint8_t>& buf, size_t at, uint32_t v) {
 
 void TestStageMappingExhaustive() {
   CHECK(st::kStageTierPairs.size() == 3u);
+  CHECK(st::kStoryStageEntries.size() == 3u);
 
   for (uint32_t s = 0; s < 256u; ++s) {
     const uint8_t id = static_cast<uint8_t>(s);
     if (id == 0x0Eu) {
       CHECK(st::ToggleStageTier(id) == 0x16u);
+      CHECK(st::CycleStageVariant(id, 1) == 0x16u);
+      CHECK(st::CycleStageVariant(id, -1) == 0x16u);
       CHECK(!st::ParentUpperStage(id).has_value());
       CHECK(!st::IsLowerTierStage(id));
+      CHECK(!st::IsStoryVariantStage(id));
+      CHECK(!st::IsAlternateStage(id));
       CHECK(st::HasAlternateTier(id));
+      CHECK(st::RealStageId(id) == id);
+      CHECK(st::StoryVariantForStage(id) == st::StoryVariant::kNone);
       CHECK(st::NormalizeForStageList(s) == 0x0Eu);
     } else if (id == 0x16u) {
       CHECK(st::ToggleStageTier(id) == 0x0Eu);
+      CHECK(st::CycleStageVariant(id, 1) == 0x0Eu);
+      CHECK(st::CycleStageVariant(id, -1) == 0x0Eu);
       CHECK(st::ParentUpperStage(id) == 0x0Eu);
       CHECK(st::IsLowerTierStage(id));
+      CHECK(!st::IsStoryVariantStage(id));
+      CHECK(st::IsAlternateStage(id));
       CHECK(st::HasAlternateTier(id));
+      CHECK(st::RealStageId(id) == id);
+      CHECK(st::StoryVariantForStage(id) == st::StoryVariant::kNone);
       CHECK(st::NormalizeForStageList(s) == 0x0Eu);
     } else if (id == 0x0Fu) {
       CHECK(st::ToggleStageTier(id) == 0x1Du);
+      CHECK(st::CycleStageVariant(id, 1) == 0x1Du);
+      CHECK(st::CycleStageVariant(id, -1) == 0x1Du);
       CHECK(!st::ParentUpperStage(id).has_value());
       CHECK(!st::IsLowerTierStage(id));
+      CHECK(!st::IsStoryVariantStage(id));
+      CHECK(!st::IsAlternateStage(id));
       CHECK(st::HasAlternateTier(id));
+      CHECK(st::RealStageId(id) == id);
+      CHECK(st::StoryVariantForStage(id) == st::StoryVariant::kNone);
       CHECK(st::NormalizeForStageList(s) == 0x0Fu);
     } else if (id == 0x1Du) {
       CHECK(st::ToggleStageTier(id) == 0x0Fu);
+      CHECK(st::CycleStageVariant(id, 1) == 0x0Fu);
+      CHECK(st::CycleStageVariant(id, -1) == 0x0Fu);
       CHECK(st::ParentUpperStage(id) == 0x0Fu);
       CHECK(st::IsLowerTierStage(id));
+      CHECK(!st::IsStoryVariantStage(id));
+      CHECK(st::IsAlternateStage(id));
       CHECK(st::HasAlternateTier(id));
+      CHECK(st::RealStageId(id) == id);
+      CHECK(st::StoryVariantForStage(id) == st::StoryVariant::kNone);
       CHECK(st::NormalizeForStageList(s) == 0x0Fu);
     } else if (id == 0x10u) {
       CHECK(st::ToggleStageTier(id) == 0x1Eu);
+      CHECK(st::CycleStageVariant(id, 1) == 0x1Eu);
+      CHECK(st::CycleStageVariant(id, -1) == 0x1Eu);
       CHECK(!st::ParentUpperStage(id).has_value());
       CHECK(!st::IsLowerTierStage(id));
+      CHECK(!st::IsStoryVariantStage(id));
+      CHECK(!st::IsAlternateStage(id));
       CHECK(st::HasAlternateTier(id));
+      CHECK(st::RealStageId(id) == id);
+      CHECK(st::StoryVariantForStage(id) == st::StoryVariant::kNone);
       CHECK(st::NormalizeForStageList(s) == 0x10u);
     } else if (id == 0x1Eu) {
       CHECK(st::ToggleStageTier(id) == 0x10u);
+      CHECK(st::CycleStageVariant(id, 1) == 0x10u);
+      CHECK(st::CycleStageVariant(id, -1) == 0x10u);
       CHECK(st::ParentUpperStage(id) == 0x10u);
       CHECK(st::IsLowerTierStage(id));
+      CHECK(!st::IsStoryVariantStage(id));
+      CHECK(st::IsAlternateStage(id));
       CHECK(st::HasAlternateTier(id));
+      CHECK(st::RealStageId(id) == id);
+      CHECK(st::StoryVariantForStage(id) == st::StoryVariant::kNone);
       CHECK(st::NormalizeForStageList(s) == 0x10u);
-    } else {
-      CHECK(!st::ToggleStageTier(id).has_value());
+    } else if (id == st::kStageGreatHallNormal) {
+      CHECK(st::ToggleStageTier(id) == st::kStageGreatHallBurning);
+      CHECK(st::CycleStageVariant(id, 1) == st::kStageGreatHallBurning);
+      CHECK(st::CycleStageVariant(id, -1) == st::kStageGreatHallBurning);
       CHECK(!st::ParentUpperStage(id).has_value());
       CHECK(!st::IsLowerTierStage(id));
+      CHECK(!st::IsStoryVariantStage(id));
+      CHECK(!st::IsAlternateStage(id));
+      CHECK(st::HasAlternateTier(id));
+      CHECK(st::RealStageId(id) == st::kStageGreatHallNormal);
+      CHECK(st::StoryVariantForStage(id) == st::StoryVariant::kNone);
+      CHECK(st::NormalizeForStageList(s) == st::kStageGreatHallNormal);
+    } else if (id == st::kStageGreatHallBurning) {
+      CHECK(st::ToggleStageTier(id) == st::kStageGreatHallNormal);
+      CHECK(st::CycleStageVariant(id, 1) == st::kStageGreatHallNormal);
+      CHECK(st::CycleStageVariant(id, -1) == st::kStageGreatHallNormal);
+      CHECK(st::ParentUpperStage(id) == st::kStageGreatHallNormal);
+      CHECK(!st::IsLowerTierStage(id));
+      CHECK(st::IsStoryVariantStage(id));
+      CHECK(st::IsAlternateStage(id));
+      CHECK(st::HasAlternateTier(id));
+      CHECK(st::RealStageId(id) == st::kStageGreatHallNormal);
+      CHECK(st::StoryVariantForStage(id) == st::StoryVariant::kGreatHallBurning);
+      CHECK(st::NormalizeForStageList(s) == st::kStageGreatHallNormal);
+    } else if (id == st::kStageHeliportNormal) {
+      CHECK(st::ToggleStageTier(id) == st::kStageHeliportProgressive);
+      CHECK(st::CycleStageVariant(id, 1) == st::kStageHeliportProgressive);
+      CHECK(st::CycleStageVariant(id, -1) == st::kStageHeliportInferno);
+      CHECK(!st::ParentUpperStage(id).has_value());
+      CHECK(!st::IsLowerTierStage(id));
+      CHECK(!st::IsStoryVariantStage(id));
+      CHECK(!st::IsAlternateStage(id));
+      CHECK(st::HasAlternateTier(id));
+      CHECK(st::RealStageId(id) == st::kStageHeliportNormal);
+      CHECK(st::StoryVariantForStage(id) == st::StoryVariant::kNone);
+      CHECK(st::NormalizeForStageList(s) == st::kStageHeliportNormal);
+    } else if (id == st::kStageHeliportProgressive) {
+      CHECK(st::ToggleStageTier(id) == st::kStageHeliportInferno);
+      CHECK(st::CycleStageVariant(id, 1) == st::kStageHeliportInferno);
+      CHECK(st::CycleStageVariant(id, -1) == st::kStageHeliportNormal);
+      CHECK(st::ParentUpperStage(id) == st::kStageHeliportNormal);
+      CHECK(!st::IsLowerTierStage(id));
+      CHECK(st::IsStoryVariantStage(id));
+      CHECK(st::IsAlternateStage(id));
+      CHECK(st::HasAlternateTier(id));
+      CHECK(st::RealStageId(id) == st::kStageHeliportNormal);
+      CHECK(st::StoryVariantForStage(id) == st::StoryVariant::kHeliportProgressive);
+      CHECK(st::NormalizeForStageList(s) == st::kStageHeliportNormal);
+    } else if (id == st::kStageHeliportInferno) {
+      CHECK(st::ToggleStageTier(id) == st::kStageHeliportNormal);
+      CHECK(st::CycleStageVariant(id, 1) == st::kStageHeliportNormal);
+      CHECK(st::CycleStageVariant(id, -1) == st::kStageHeliportProgressive);
+      CHECK(st::ParentUpperStage(id) == st::kStageHeliportNormal);
+      CHECK(!st::IsLowerTierStage(id));
+      CHECK(st::IsStoryVariantStage(id));
+      CHECK(st::IsAlternateStage(id));
+      CHECK(st::HasAlternateTier(id));
+      CHECK(st::RealStageId(id) == st::kStageHeliportNormal);
+      CHECK(st::StoryVariantForStage(id) == st::StoryVariant::kHeliportInferno);
+      CHECK(st::NormalizeForStageList(s) == st::kStageHeliportNormal);
+    } else {
+      CHECK(!st::ToggleStageTier(id).has_value());
+      CHECK(!st::CycleStageVariant(id, 1).has_value());
+      CHECK(!st::CycleStageVariant(id, -1).has_value());
+      CHECK(!st::ParentUpperStage(id).has_value());
+      CHECK(!st::IsLowerTierStage(id));
+      CHECK(!st::IsStoryVariantStage(id));
+      CHECK(!st::IsAlternateStage(id));
       CHECK(!st::HasAlternateTier(id));
+      CHECK(st::RealStageId(id) == id);
+      CHECK(st::StoryVariantForStage(id) == st::StoryVariant::kNone);
       CHECK(st::NormalizeForStageList(s) == s);
     }
+    CHECK(!st::CycleStageVariant(id, 0).has_value());
   }
 
   // Sentinels & >0xFF values must pass through untouched (Review Focus #1).
@@ -89,6 +193,50 @@ void TestStageMappingExhaustive() {
   CHECK(st::NormalizeForStageList(0x000000FFu) == 0x000000FFu);
   CHECK(st::NormalizeForStageList(0x00000116u) == 0x00000116u);
   CHECK(st::NormalizeForStageList(0x80000016u) == 0x80000016u);
+  CHECK(st::NormalizeForStageList(0x0000012Au) == 0x0000012Au);
+}
+
+void TestStorySpoofAndRandomRoll() {
+  // Story spoof parameters only activate on the matching real stage.
+  const auto tc = st::StorySpoofFor(st::StoryVariant::kGreatHallBurning, st::kStageGreatHallNormal);
+  CHECK(tc.has_value() && tc->mode == 3u && tc->bout == 7u && tc->ch == 0x07u);
+  CHECK(!st::StorySpoofFor(st::StoryVariant::kGreatHallBurning, st::kStageHeliportNormal).has_value());
+
+  const auto hel_p = st::StorySpoofFor(st::StoryVariant::kHeliportProgressive, st::kStageHeliportNormal);
+  CHECK(hel_p.has_value() && hel_p->mode == 3u && hel_p->bout == 6u && hel_p->ch == 0x07u);
+  CHECK(!st::StorySpoofFor(st::StoryVariant::kHeliportProgressive, st::kStageGreatHallNormal).has_value());
+
+  const auto hel_i = st::StorySpoofFor(st::StoryVariant::kHeliportInferno, st::kStageHeliportNormal);
+  CHECK(hel_i.has_value() && hel_i->mode == 3u && hel_i->bout == 6u && hel_i->ch == 0x00u);
+  CHECK(!st::StorySpoofFor(st::StoryVariant::kHeliportInferno, st::kStageGreatHallNormal).has_value());
+
+  CHECK(!st::StorySpoofFor(st::StoryVariant::kNone, st::kStageGreatHallNormal).has_value());
+  CHECK(!st::StorySpoofFor(st::StoryVariant::kNone, st::kStageHeliportNormal).has_value());
+
+  // Random stage Story variant roll: only 0x0D and 0x25 participate; lower tiers stay out of Random.
+  for (uint32_t s = 0; s < 256u; ++s) {
+    const uint8_t id = static_cast<uint8_t>(s);
+    if (id == st::kStageGreatHallNormal) {
+      CHECK(st::HasRandomStoryVariants(id));
+      CHECK(st::RollStoryVariantOnRandom(id, 0u) == st::kStageGreatHallNormal);
+      CHECK(st::RollStoryVariantOnRandom(id, 1u) == st::kStageGreatHallBurning);
+      CHECK(st::RollStoryVariantOnRandom(id, 2u) == st::kStageGreatHallNormal);
+      CHECK(st::RollStoryVariantOnRandom(id, 3u) == st::kStageGreatHallBurning);
+    } else if (id == st::kStageHeliportNormal) {
+      CHECK(st::HasRandomStoryVariants(id));
+      CHECK(st::RollStoryVariantOnRandom(id, 0u) == st::kStageHeliportNormal);
+      CHECK(st::RollStoryVariantOnRandom(id, 1u) == st::kStageHeliportProgressive);
+      CHECK(st::RollStoryVariantOnRandom(id, 2u) == st::kStageHeliportInferno);
+      CHECK(st::RollStoryVariantOnRandom(id, 3u) == st::kStageHeliportNormal);
+      CHECK(st::RollStoryVariantOnRandom(id, 4u) == st::kStageHeliportProgressive);
+      CHECK(st::RollStoryVariantOnRandom(id, 5u) == st::kStageHeliportInferno);
+    } else {
+      CHECK(!st::HasRandomStoryVariants(id));
+      for (uint32_t r = 0; r < 6u; ++r) {
+        CHECK(st::RollStoryVariantOnRandom(id, r) == id);
+      }
+    }
+  }
 }
 
 void TestViewerRoleAndBadges() {
@@ -113,13 +261,14 @@ void TestViewerRoleAndBadges() {
     const auto b_opp = st::BadgeForStage(id, st::SelectViewerRole::kSharedOpponent);
     const auto b_spec = st::BadgeForStage(id, st::SelectViewerRole::kSpectator);
 
-    if (id == 0x0Eu || id == 0x0Fu || id == 0x10u) {
+    if (id == 0x0Eu || id == 0x0Fu || id == 0x10u || id == st::kStageGreatHallNormal ||
+        id == st::kStageHeliportNormal) {
       CHECK(b_pick.has_value());
       CHECK(!b_pick->highlighted);
       CHECK(b_pick->text != nullptr && std::u16string_view(b_pick->text).find(u"UP/DOWN") == std::u16string_view::npos);
       CHECK(!b_opp.has_value());
       CHECK(!b_spec.has_value());
-    } else if (id == 0x16u || id == 0x1Du || id == 0x1Eu) {
+    } else if (st::IsAlternateStage(id)) {
       CHECK(b_pick.has_value());
       CHECK(b_pick->highlighted);
       CHECK(b_pick->text != nullptr && std::u16string_view(b_pick->text).find(u"UP/DOWN") == std::u16string_view::npos);
@@ -139,7 +288,7 @@ void TestViewerRoleAndBadges() {
     }
   }
 
-  // Exact upper & lower tier labels match the in-game arenas without UP/DOWN prefix.
+  // Exact upper, lower, and Story variant labels.
   CHECK(std::u16string_view(st::BadgeForStage(0x0Eu, st::SelectViewerRole::kPicker)->text) == u"UPPER: MARKET");
   CHECK(std::u16string_view(st::BadgeForStage(0x16u, st::SelectViewerRole::kPicker)->text) == u"LOWER: BEACH");
   CHECK(std::u16string_view(st::BadgeForStage(0x0Fu, st::SelectViewerRole::kPicker)->text) == u"UPPER: HIDEOUT");
@@ -149,6 +298,18 @@ void TestViewerRoleAndBadges() {
   CHECK(std::u16string_view(st::BadgeForStage(0x16u, st::SelectViewerRole::kSharedOpponent)->text) == u"LOWER: BEACH");
   CHECK(std::u16string_view(st::BadgeForStage(0x1Du, st::SelectViewerRole::kSharedOpponent)->text) == u"LOWER: CAVERN");
   CHECK(std::u16string_view(st::BadgeForStage(0x1Eu, st::SelectViewerRole::kSharedOpponent)->text) == u"LOWER: BASEMENT");
+
+  CHECK(std::u16string_view(st::BadgeForStage(0x0Du, st::SelectViewerRole::kPicker)->text) == u"NORMAL: HALL");
+  CHECK(std::u16string_view(st::BadgeForStage(0x2Au, st::SelectViewerRole::kPicker)->text) == u"STORY: BURNING");
+  CHECK(std::u16string_view(st::BadgeForStage(0x2Au, st::SelectViewerRole::kSpectator)->text) ==
+        u"GREAT HALL - BURNING");
+  CHECK(std::u16string_view(st::BadgeForStage(0x25u, st::SelectViewerRole::kPicker)->text) == u"NORMAL: HELIPORT");
+  CHECK(std::u16string_view(st::BadgeForStage(0x2Bu, st::SelectViewerRole::kPicker)->text) == u"STORY: BURNING");
+  CHECK(std::u16string_view(st::BadgeForStage(0x2Bu, st::SelectViewerRole::kSpectator)->text) ==
+        u"HELIPORT - BURNING");
+  CHECK(std::u16string_view(st::BadgeForStage(0x2Cu, st::SelectViewerRole::kPicker)->text) == u"STORY: INFERNO");
+  CHECK(std::u16string_view(st::BadgeForStage(0x2Cu, st::SelectViewerRole::kSpectator)->text) ==
+        u"HELIPORT - INFERNO");
 }
 
 void TestStageTableParentGate() {
@@ -158,21 +319,27 @@ void TestStageTableParentGate() {
     table[idx * 16u] = stage_id;
     PutBe32(table, idx * 16u + 12u, status);
   };
-  set_entry(0, 0x25u, 3u);
+  set_entry(0, 0x25u, 3u);   // Tritower Heliport enabled
   set_entry(5, 0x0Eu, 3u);   // Seaside Market enabled
   set_entry(6, 0x0Fu, 0u);   // Ninja Hideout hidden (e.g. offline Tag without tweak)
+  set_entry(10, 0x0Du, 0u);  // DOATEC Great Hall hidden
   set_entry(11, 0x10u, 1u);  // Temple locked
   set_entry(12, 0xFFu, 3u);  // Random
 
   CHECK(st::StageTableHasEnabledParent(table, 0x16u));
   CHECK(!st::StageTableHasEnabledParent(table, 0x1Du));
   CHECK(!st::StageTableHasEnabledParent(table, 0x1Eu));
+  CHECK(!st::StageTableHasEnabledParent(table, 0x2Au));
+  CHECK(st::StageTableHasEnabledParent(table, 0x2Bu));
+  CHECK(st::StageTableHasEnabledParent(table, 0x2Cu));
 
-  // Enable Ninja Hideout & Temple -> both pass.
+  // Enable Ninja Hideout, DOATEC Great Hall & Temple -> all pass.
   set_entry(6, 0x0Fu, 3u);
+  set_entry(10, 0x0Du, 3u);
   set_entry(11, 0x10u, 3u);
   CHECK(st::StageTableHasEnabledParent(table, 0x1Du));
   CHECK(st::StageTableHasEnabledParent(table, 0x1Eu));
+  CHECK(st::StageTableHasEnabledParent(table, 0x2Au));
 
   // Non-lower stages rejected.
   CHECK(!st::StageTableHasEnabledParent(table, 0x0Eu));
@@ -200,6 +367,13 @@ void TestToggleInputGuard() {
   CHECK(!st::ShouldProcessTierToggle(false, 1u, 5u, 5u, 0xFFFFFFFFu, 0x10u));        // cancel
 
   // Clean Up/Down edge detection rejects simultaneous held or rising Left/Right (diagonal drift).
+  CHECK(st::CleanUpDownDirection(0u, 0x1u) == -1);
+  CHECK(st::CleanUpDownDirection(0u, 0x2u) == 1);
+  CHECK(st::CleanUpDownDirection(0u, 0x10000u) == -1);
+  CHECK(st::CleanUpDownDirection(0u, 0x20000u) == 1);
+  CHECK(st::CleanUpDownDirection(0x10000u, 0x10000u) == -1);
+  CHECK(st::CleanUpDownDirection(0u, 0u) == 0);
+  CHECK(st::CleanUpDownDirection(0x4u, 0x1u) == 0);
   CHECK(st::HasCleanUpDownToggle(0u, 0x1u));
   CHECK(st::HasCleanUpDownToggle(0u, 0x2u));
   CHECK(st::HasCleanUpDownToggle(0u, 0x10000u));
@@ -392,6 +566,7 @@ void TestThumbnailArrows() {
 
 int main() {
   TestStageMappingExhaustive();
+  TestStorySpoofAndRandomRoll();
   TestViewerRoleAndBadges();
   TestStageTableParentGate();
   TestToggleInputGuard();
