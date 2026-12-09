@@ -164,3 +164,6 @@ REXCVAR_DEFINE_BOOL(doa4_suits_full_bust, false, "DOA4",
 // Host-only, never carried into a P2P netplay session.
 REXCVAR_DEFINE_STRING(doa4_player_name, "", "DOA4",
                       "Offline player name for local profile and leaderboards (1-15 chars; empty uses User)");
+// Game tab, Audio: mute only the in-game music (BGM) track (doa4_music_mute.h). Host-only, live online and offline.
+REXCVAR_DEFINE_BOOL(doa4_mute_music, false, "DOA4",
+                    "Mute only the in-game music (BGM) track while keeping SFX and voices audible");
