@@ -1,6 +1,7 @@
 // In-game menu (Escape): Game, Controls, Photo, Extras and Online tabs. See doa4_menu.h.
 
 #include "doa4_menu.h"
+#include "doa4_ta_tag_all.h"
 #include "doa4_vanilla.h"
 
 #include <imgui.h>
@@ -224,6 +225,13 @@ constexpr const char* kDiscordLabel = "Show \"Playing Dead or Alive 4 Online\" o
 constexpr const char* kDiscordNote = "Needs the Discord app running on this PC. Applies at once.";
 constexpr const char* kDiscordNoteUnavailable = "Not available in this build yet.";
 const char* DiscordNote() { return discord::Available() ? kDiscordNote : kDiscordNoteUnavailable; }
+constexpr float kLocalNameFieldWidth = 220.0f;
+constexpr const char* kLocalNameLabel = "Name";
+constexpr const char* kLocalNameRule = "1-15 letters, numbers, spaces, '-', '_' or '.'. Leave blank for User.";
+constexpr const char* kLocalNameSaved = "Saved. Applies right away to your profile and local leaderboards.";
+constexpr const char* kLocalNameReset = "Reset to default (User).";
+constexpr const char* kLocalNameBad =
+    "Use 1-15 letters, numbers, spaces, '-', '_' or '.' (no leading, trailing or double spaces).";
 constexpr const char* kGameFilesNote = "A new location is used from the next start.";
 constexpr const char* kButtonNotesNote = "The game's Type A layout. Its Button Config (Options) can change these.";
 constexpr const char* kNoControllerNote = "No controller in this slot.";
@@ -889,6 +897,11 @@ float MenuDialog::WidestRow() {
   w.push_back(toggle(kSkipIntroLabel));
   w.push_back(toggle(kDiscordLabel));
   w.push_back(text(DiscordNote()));
+  if (!rpo::live::NameFieldShown(rpo::live::Started())) {
+    w.push_back(row({text(kLocalNameLabel), display::MenuPx(kLocalNameFieldWidth, ImGui::GetFontSize()),
+                     button("Save##local_player_name")}));
+    w.push_back(text(kLocalNameRule));
+  }
   w.push_back(row({button("Change..."), text(online_view::kLockedText), button("Open folder")}));
   w.push_back(button("Move files into game folder..."));
   // Controls
@@ -1997,6 +2010,42 @@ void MenuDialog::DrawDiscordSettings() {
   ImGui::TextDisabled("%s", DiscordNote());
 }
 
+void MenuDialog::DrawPlayerNameSettings() {
+  if (!local_name_seeded_) {
+    local_name_seeded_ = true;
+    const std::string saved = rex::cvar::Query<std::string>("doa4_player_name");
+    std::snprintf(local_name_, sizeof local_name_, "%s", saved.c_str());
+  }
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted(kLocalNameLabel);
+  ImGui::SameLine();
+  ImGui::SetNextItemWidth(display::MenuPx(kLocalNameFieldWidth, ImGui::GetFontSize()));
+  const bool enter =
+      ImGui::InputText("##local_player_name", local_name_, sizeof local_name_, ImGuiInputTextFlags_EnterReturnsTrue);
+  ImGui::SameLine();
+  const bool clicked = ImGui::Button("Save##local_player_name");
+  if (enter || clicked) {
+    const std::string_view candidate(local_name_);
+    if (!ta_tag_all::IsValidLocalPlayerName(candidate)) {
+      local_name_ok_ = false;
+      local_name_note_ = kLocalNameBad;
+    } else if (SetPresentationSetting("doa4_player_name", candidate, true)) {
+      ta_tag_all::ApplyLocalPlayerNameLive(candidate);
+      local_name_ok_ = true;
+      local_name_note_ = candidate.empty() ? kLocalNameReset : kLocalNameSaved;
+    } else {
+      local_name_ok_ = false;
+      local_name_note_ = status_.empty() ? "Could not save player name." : status_;
+    }
+  }
+  ImGui::TextDisabled("%s", kLocalNameRule);
+  if (!local_name_note_.empty()) {
+    ImGui::PushStyleColor(ImGuiCol_Text, local_name_ok_ ? kDoneColor : kErrorColor);
+    ImGui::TextWrapped("%s", local_name_note_.c_str());
+    ImGui::PopStyleColor();
+  }
+}
+
 void MenuDialog::SetSkipIntro(bool on) {
   SetPresentationSetting("doa4_skip_intro", on ? "true" : "false", false);
 }
@@ -2236,6 +2285,12 @@ void MenuDialog::DrawGameTab() {
   ImGui::PushID("discord");
   DrawDiscordSettings();
   ImGui::PopID();
+  if (!rpo::live::NameFieldShown(rpo::live::Started())) {
+    ImGui::SeparatorText("Player name");
+    ImGui::PushID("player_name");
+    DrawPlayerNameSettings();
+    ImGui::PopID();
+  }
   const std::filesystem::path raw_saved = PathFromUtf8(rex::cvar::Query<std::string>("doa4_game_files"));
   const std::filesystem::path resolved_saved = portable::ResolveSavedPath(host_.exe_dir, raw_saved);
   const std::filesystem::path normalized_now =

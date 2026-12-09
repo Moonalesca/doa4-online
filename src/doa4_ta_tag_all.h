@@ -8,6 +8,8 @@
 #include <filesystem>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 
 namespace doa4::ta_tag_all {
 
@@ -195,5 +197,21 @@ void SetLocalRecordsDir(std::filesystem::path dir);
 std::filesystem::path LocalRecordsPath();
 bool LoadLocalRecordsFromDisk(std::span<uint8_t, kLocalTaTagBlockSize> out_block);
 bool SaveLocalRecordsToDisk(std::span<const uint8_t, kLocalTaTagBlockSize> block);
+
+// Offline local player name override (replaces SDK default "User" when DOA ONLINE is off).
+inline constexpr size_t kMaxLocalPlayerNameLen = 15u;
+inline constexpr uint32_t kGuestProfileSlot0SignedInAddr = 0x831B99D4u;
+inline constexpr uint32_t kGuestProfileSlot0NameAddr = 0x831A90E0u;
+
+bool IsValidLocalPlayerName(std::string_view name);
+std::string EffectiveLocalPlayerName(std::string_view configured);
+void EncodeUtf16BeName16(std::string_view name, std::span<uint8_t, 32> out);
+
+void SetLocalPlayerName(std::string_view name);
+std::string GetLocalPlayerName();
+
+// Implemented in doa4_ta_tag_all_hooks.cpp (game runtime only; not linked by host tests).
+void InstallLocalNameHook();
+void ApplyLocalPlayerNameLive(std::string_view name);
 
 }  // namespace doa4::ta_tag_all

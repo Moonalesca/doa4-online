@@ -521,6 +521,57 @@ void TestOfflineRecordsStateAndLabels() {
   CHECK(ta::OfflineRecordsAllStagesLabel(4) == nullptr);
 }
 
+void TestLocalPlayerNameHelpers() {
+  static_assert(ta::kMaxLocalPlayerNameLen == 15u);
+
+  // Empty is valid and resets to default "User".
+  CHECK(ta::IsValidLocalPlayerName(""));
+  CHECK(ta::EffectiveLocalPlayerName("") == "User");
+
+  // Valid names: 1-15 letters, digits, spaces, '-', '_', '.'; no leading/trailing/double spaces.
+  CHECK(ta::IsValidLocalPlayerName("A"));
+  CHECK(ta::IsValidLocalPlayerName("Kasumi"));
+  CHECK(ta::IsValidLocalPlayerName("Hayabusa 99"));
+  CHECK(ta::IsValidLocalPlayerName("Ryu_H-1.0"));
+  CHECK(ta::IsValidLocalPlayerName("123456789012345"));  // exactly 15 chars
+  CHECK(ta::EffectiveLocalPlayerName("Hayabusa 99") == "Hayabusa 99");
+
+  // Invalid names: >15 chars, leading/trailing/double spaces, control or unsupported punctuation.
+  CHECK(!ta::IsValidLocalPlayerName("1234567890123456"));  // 16 chars
+  CHECK(!ta::IsValidLocalPlayerName(" "));
+  CHECK(!ta::IsValidLocalPlayerName(" Ryu"));
+  CHECK(!ta::IsValidLocalPlayerName("Ryu "));
+  CHECK(!ta::IsValidLocalPlayerName("Ryu  H"));
+  CHECK(!ta::IsValidLocalPlayerName("Ryu\"H"));
+  CHECK(!ta::IsValidLocalPlayerName("Ryu\\H"));
+  CHECK(!ta::IsValidLocalPlayerName("Ryu\nH"));
+  CHECK(!ta::IsValidLocalPlayerName("Ryu!"));
+  CHECK(ta::EffectiveLocalPlayerName(" Bad ") == "User");
+
+  // UTF-16BE 16-wchar encoding (32 bytes, NUL-padded and NUL-terminated).
+  std::array<uint8_t, 32> buf{};
+  buf.fill(0xAAu);
+  ta::EncodeUtf16BeName16("DOA4", buf);
+  CHECK(buf[0] == 0x00u && buf[1] == 'D');
+  CHECK(buf[2] == 0x00u && buf[3] == 'O');
+  CHECK(buf[4] == 0x00u && buf[5] == 'A');
+  CHECK(buf[6] == 0x00u && buf[7] == '4');
+  for (size_t i = 8; i < 32; ++i) CHECK(buf[i] == 0x00u);
+
+  // Truncates safely at 15 chars with NUL at [15].
+  ta::EncodeUtf16BeName16("ABCDEFGHIJKLMNOPQRST", buf);
+  CHECK(buf[28] == 0x00u && buf[29] == 'O');
+  CHECK(buf[30] == 0x00u && buf[31] == 0x00u);
+
+  // Process-wide setter/getter sanitizes invalid input to empty (default "User").
+  ta::SetLocalPlayerName("Dwreck");
+  CHECK(ta::GetLocalPlayerName() == "Dwreck");
+  ta::SetLocalPlayerName("  invalid  ");
+  CHECK(ta::GetLocalPlayerName().empty());
+  ta::SetLocalPlayerName("");
+  CHECK(ta::GetLocalPlayerName().empty());
+}
+
 }  // namespace
 
 int main() {
@@ -535,6 +586,7 @@ int main() {
   TestMultiTierStageAudioGroup();
   TestLocalRecordsCodecAndDisk();
   TestOfflineRecordsStateAndLabels();
+  TestLocalPlayerNameHelpers();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;

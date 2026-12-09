@@ -160,3 +160,7 @@ REXCVAR_DEFINE_INT32(doa4_bust_age, 0, "DOA4",
 // and carried (np_handoff kPortSettings) so a recording or hand-off that holds its line still applies.
 REXCVAR_DEFINE_BOOL(doa4_suits_full_bust, false, "DOA4",
                     "Old setting from 0.3.7, no longer read (kept so old recordings and hand-offs still apply)");
+// Offline local player name override (Esc -> Game -> Player name): replaces SDK default "User" when DOA ONLINE is off.
+// Host-only, never carried into a P2P netplay session.
+REXCVAR_DEFINE_STRING(doa4_player_name, "", "DOA4",
+                      "Offline player name for local profile and leaderboards (1-15 chars; empty uses User)");

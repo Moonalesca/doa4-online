@@ -347,6 +347,8 @@ static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_imp
                                               "doa4_portable_prompt_done", "doa4_portable_merge_pending",
                                               // never sent: a lobby-only setting; a match process ignores it
                                               "doa4_vanilla_only",
+                                              // offline local player name override; never carried into a netplay session
+                                              "doa4_player_name",
                                               "netplay_port", "netplay_delay_auto", "netplay_delay", "netplay_last_join",
                                               "netplay_match_box", "netplay_upnp",
                                               // local tuning of DOA ONLINE rooms (match-wait Task 5), never carried

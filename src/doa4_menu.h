@@ -267,6 +267,7 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   // menu (OnShutdown), so a call that passes this check still has its flow.
   std::function<void(std::function<void()>)> GuardedDefer();
   void DrawGameTab();
+  void DrawPlayerNameSettings();
   bool SessionLocked() const;
   bool Locked(online_view::Control control) const;  // LockedInSession(control, SessionLocked())
   // Logs the Online tab's state and the locks once per change (every frame the menu draws, whichever tab is shown).
@@ -367,6 +368,10 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   // listing is tried again at the next opening, not on every frame).
   bool exclusive_modes_attempted_ = false;
   std::string status_;     // last error, shown in red
+  char local_name_[16] = {};
+  bool local_name_seeded_ = false;
+  std::string local_name_note_;
+  bool local_name_ok_ = true;
   OnlineTab online_tab_;
   std::string logged_tab_line_;  // the last "[doa4][NET] tab: ..." line written
   bool logged_locks_ = false;    // the "menu: locked in session" line was written

@@ -12,6 +12,7 @@
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
+#include <rex/xam/live_hooks.h>
 
 #include "generated/default/dead_or_alive_4_funcs.h"
 
@@ -122,6 +123,7 @@ thread_local bool t_in_offline_records_clear = false;
 std::mutex g_local_mu;
 bool g_local_loaded = false;
 std::array<uint8_t, ta::kLocalTaTagBlockSize> g_local_block{};
+std::atomic<bool> g_local_name_hook_installed{false};
 
 bool Mapped(uint32_t address, uint32_t size, rex::memory::PageAccess access) {
   auto* memory = doa4::sdk::GuestSpace();
@@ -900,3 +902,39 @@ REX_HOOK_RAW(sub_823C2EA8) {
   constexpr auto& pill = ta::kWorldRankingTogglePill;
   DrawPill1280(ctx, base, pill.cx, pill.cy, pill.w, pill.h, ta::WorldRankingToggleHint(ta::WorldRankingAllStages()));
 }
+
+namespace doa4::ta_tag_all {
+
+void InstallLocalNameHook() {
+  auto& hooks = rex::xam::live_hooks();
+  if (hooks.name) return;  // DOA ONLINE / proof stand-in owns XamUserGetName
+  hooks.name = [](uint32_t user) -> std::optional<std::string> {
+    if (user != 0u) return std::nullopt;
+    std::string name = GetLocalPlayerName();
+    if (name.empty()) return std::nullopt;
+    return name;
+  };
+  g_local_name_hook_installed.store(true, std::memory_order_release);
+  const std::string configured = GetLocalPlayerName();
+  if (!configured.empty()) {
+    REXLOG_INFO("[doa4][PROFILE] offline local player name override active: '{}'", configured);
+  }
+}
+
+void ApplyLocalPlayerNameLive(std::string_view name) {
+  SetLocalPlayerName(name);
+  if (!g_local_name_hook_installed.load(std::memory_order_acquire)) return;
+  auto* space = doa4::sdk::GuestSpace();
+  if (!space) return;
+  if (!Mapped(kGuestProfileSlot0SignedInAddr, 1u, rex::memory::PageAccess::kReadOnly)) return;
+  if (!Mapped(kGuestProfileSlot0NameAddr, 32u, rex::memory::PageAccess::kReadWrite)) return;
+  if (*space->TranslateVirtual<const uint8_t*>(kGuestProfileSlot0SignedInAddr) == 0u) return;
+
+  const std::string effective = EffectiveLocalPlayerName(GetLocalPlayerName());
+  std::array<uint8_t, 32> utf16{};
+  EncodeUtf16BeName16(effective, utf16);
+  std::memcpy(space->TranslateVirtual<uint8_t*>(kGuestProfileSlot0NameAddr), utf16.data(), utf16.size());
+  REXLOG_INFO("[doa4][PROFILE] updated live guest profile name -> '{}'", effective);
+}
+
+}  // namespace doa4::ta_tag_all

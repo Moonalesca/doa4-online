@@ -21,6 +21,7 @@ constexpr uint32_t kLocalRecordsVersion = 1u;
 std::mutex g_mu;
 ModeState g_mode;
 std::filesystem::path g_local_records_dir;
+std::string g_local_player_name;
 
 uint32_t ReadLe32(std::span<const uint8_t> buf, size_t at) {
   return static_cast<uint32_t>(buf[at]) | (static_cast<uint32_t>(buf[at + 1]) << 8) |
@@ -403,6 +404,56 @@ bool SaveLocalRecordsToDisk(std::span<const uint8_t, kLocalTaTagBlockSize> block
     }
   }
   return true;
+}
+
+bool IsValidLocalPlayerName(std::string_view name) {
+  if (name.empty()) return true;
+  if (name.size() > kMaxLocalPlayerNameLen) return false;
+  if (name.front() == ' ' || name.back() == ' ') return false;
+  bool prev_space = false;
+  for (unsigned char ch : name) {
+    const bool is_alpha = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+    const bool is_digit = (ch >= '0' && ch <= '9');
+    const bool is_extra = (ch == ' ' || ch == '-' || ch == '_' || ch == '.');
+    if (!is_alpha && !is_digit && !is_extra) return false;
+    if (ch == ' ') {
+      if (prev_space) return false;
+      prev_space = true;
+    } else {
+      prev_space = false;
+    }
+  }
+  return true;
+}
+
+std::string EffectiveLocalPlayerName(std::string_view configured) {
+  if (!configured.empty() && IsValidLocalPlayerName(configured)) {
+    return std::string(configured);
+  }
+  return "User";
+}
+
+void EncodeUtf16BeName16(std::string_view name, std::span<uint8_t, 32> out) {
+  std::memset(out.data(), 0, out.size());
+  const size_t n = name.size() < kMaxLocalPlayerNameLen ? name.size() : kMaxLocalPlayerNameLen;
+  for (size_t i = 0; i < n; ++i) {
+    out[i * 2u] = 0u;
+    out[i * 2u + 1u] = static_cast<uint8_t>(name[i]);
+  }
+}
+
+void SetLocalPlayerName(std::string_view name) {
+  std::lock_guard<std::mutex> lock(g_mu);
+  if (!name.empty() && IsValidLocalPlayerName(name)) {
+    g_local_player_name.assign(name.data(), name.size());
+  } else {
+    g_local_player_name.clear();
+  }
+}
+
+std::string GetLocalPlayerName() {
+  std::lock_guard<std::mutex> lock(g_mu);
+  return g_local_player_name;
 }
 
 }  // namespace doa4::ta_tag_all

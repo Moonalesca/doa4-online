@@ -960,6 +960,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     StartNetplaySession(title);
     doa4::rp::AtStart(UserData(), session_.has_value());
     doa4::ta_tag_all::SetLocalRecordsDir(UserData());
+    doa4::ta_tag_all::SetLocalPlayerName(rex::cvar::Query<std::string>("doa4_player_name"));
+    doa4::ta_tag_all::InstallLocalNameHook();
     const bool skip_intro = rex::cvar::Query<bool>("doa4_skip_intro");
     doa4::intro_skip::Arm(skip_intro);
     REXLOG_INFO("[doa4][INTRO] skip the intro: {} (doa4_skip_intro at start-up){}", skip_intro ? "on" : "off",
