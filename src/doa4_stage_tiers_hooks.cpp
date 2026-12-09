@@ -45,6 +45,10 @@ constexpr uint32_t kStageCursorAddr = 0x8310B718u;         // u32 BE: Stage Sele
 constexpr uint32_t kSelectLockedAddr = 0x8310B720u;        // u32 BE: 0 = active select, !=0 = spectator/Mode-3 Host
 constexpr uint32_t kStageTablePtrAddr = 0x8310B728u;       // u32 BE ptr -> 0x82C32AF8 (stride 16)
 constexpr uint32_t kStageTableCountAddr = 0x8310B72Cu;     // u32 BE count (17)
+constexpr uint32_t kCarouselVisibleCountAddr = 0x8310B744u;  // u8: visible thumbnail slots in carousel (5)
+constexpr uint32_t kCarouselStrideXAddr = 0x8310B74Cu;       // f32 BE: horizontal spacing between thumbnails (200)
+constexpr uint32_t kCarouselScrollXAddr = 0x8310B750u;       // f32 BE: smooth carousel scroll offset
+constexpr uint32_t kCarouselVisibleSlotAddr = 0x8310B758u;   // u32 BE: highlighted slot index within visible strip
 constexpr uint32_t kSelectOnlineAddr = 0x8310B784u;        // u32 BE: !=0 when in online select
 constexpr uint32_t kSelectExitReasonAddr = 0x8310B63Cu;    // u32 BE: 0xFFFFFFFF active, 0x10 cancel, 0x20 confirm
 
@@ -82,6 +86,9 @@ constexpr uint32_t kScreenWidthAddr = 0x8357D0D0u;
 constexpr uint32_t kScreenHeightAddr = 0x8357D0D4u;
 constexpr uint32_t kUiScaleXAddr = 0x82C68CECu;
 constexpr uint32_t kUiScaleYAddr = 0x82C68CF0u;
+constexpr uint32_t kSpriteRotDegAddr = 0x8309A228u;
+constexpr uint32_t kSpriteLayerBiasAddr = 0x8309A2C9u;
+constexpr uint32_t kArrowRightSpriteId = 0x00040060u;  // native Stage Select right arrow (38x61)
 
 constexpr uint32_t kSfxMove = 9u;
 
@@ -203,6 +210,38 @@ void DrawText16(PPCContext& ctx, uint8_t* base, const char16_t* text, float cx, 
   sub_823BB568(ctx, base);
 }
 
+void DrawArrowSprite(PPCContext& ctx, uint8_t* base, float cx, float cy, float scale, uint32_t angle_deg) {
+  SavedContext guard(ctx);
+  const uint32_t sp = (ctx.r1.u32 - 128u) & ~15u;
+  ctx.r1.u32 = sp;
+  const uint32_t desc = sp + 16u;
+
+  // Match native Stage Select arrow descriptor 0x82C77E64 (36 bytes, sprite 0x00040060).
+  // Rotation in sub_823C0FE0 pivots around (x + w*sx/2, y + h*sy/2), so offset by half unrotated scaled size.
+  const float x = cx - (st::kArrowSpriteW * scale) * 0.5f;
+  const float y = cy - (st::kArrowSpriteH * scale) * 0.5f;
+
+  rex::memory::store_and_swap<uint16_t>(base + desc + 0u, 36u);
+  rex::memory::store_and_swap<uint16_t>(base + desc + 2u, 257u);
+  rex::memory::store_and_swap<uint32_t>(base + desc + 4u, kArrowRightSpriteId);
+  rex::memory::store_and_swap<uint32_t>(base + desc + 8u, 0u);
+  StoreFloat(base, desc + 12u, x);
+  StoreFloat(base, desc + 16u, y);
+  base[desc + 20u] = 0u;
+  base[desc + 21u] = 0u;
+  base[desc + 22u] = 0u;
+  base[desc + 23u] = 0x0Cu;
+  StoreFloat(base, desc + 24u, scale);
+  StoreFloat(base, desc + 28u, scale);
+  rex::memory::store_and_swap<uint32_t>(base + desc + 32u, 0xFFFFFFFFu);
+
+  const uint32_t prev_rot = Be32(base, kSpriteRotDegAddr);
+  StoreBe32(base, kSpriteRotDegAddr, angle_deg);
+  ctx.r3.u64 = desc;
+  sub_823BB470(ctx, base);
+  StoreBe32(base, kSpriteRotDegAddr, prev_rot);
+}
+
 uint32_t CallSelectMode(PPCContext& ctx, uint8_t* base) {
   SavedContext guard(ctx);
   sub_8253E3C8(ctx, base);
@@ -264,7 +303,9 @@ st::SelectViewerRole ComputeViewerRole(PPCContext& ctx, uint8_t* base) {
   return st::ResolveViewerRole(select_locked, in_online, is_mode3, local_xuid, picker_xuid);
 }
 
-void DrawTierBadge(PPCContext& ctx, uint8_t* base, const st::TierBadge& badge) {
+void DrawStageTierOverlay(PPCContext& ctx, uint8_t* base, const std::optional<st::TierBadge>& badge,
+                          const std::optional<st::ThumbnailArrowLayout>& arrows) {
+  if (!badge && !arrows) return;
   SavedContext guard(ctx);
   const float prev_sx = LoadFloat(base, kUiScaleXAddr);
   const float prev_sy = LoadFloat(base, kUiScaleYAddr);
@@ -280,12 +321,26 @@ void DrawTierBadge(PPCContext& ctx, uint8_t* base, const st::TierBadge& badge) {
   StoreFloat(base, kUiScaleXAddr, 1.0f);
   StoreFloat(base, kUiScaleYAddr, 1.0f);
 
-  constexpr auto& l = st::kTierBadgeLayout;
-  const uint32_t box_argb = badge.highlighted ? 0x905882B8u : 0x7828282Eu;
-  const uint32_t txt_argb = badge.highlighted ? 0xFFFFFFFFu : 0xFFE0ECF8u;
-  DrawBox(ctx, base, l.cx, l.cy, l.w, l.h, box_argb, 0);
-  DrawText16(ctx, base, badge.text, static_cast<float>(l.cx), static_cast<float>(l.cy), txt_argb, l.text_scale,
-             static_cast<float>(l.w - 28));
+  if (badge) {
+    constexpr auto& l = st::kTierBadgeLayout;
+    const uint32_t box_argb = badge->highlighted ? 0x905882B8u : 0x7828282Eu;
+    const uint32_t txt_argb = badge->highlighted ? 0xFFFFFFFFu : 0xFFE0ECF8u;
+    DrawBox(ctx, base, l.cx, l.cy, l.w, l.h, box_argb, 0);
+    DrawText16(ctx, base, badge->text, static_cast<float>(l.cx), static_cast<float>(l.cy), txt_argb, l.text_scale,
+               static_cast<float>(l.w - 28));
+  }
+
+  if (arrows) {
+    {
+      SavedContext rp(ctx);
+      sub_82388268(ctx, base);
+    }
+    const uint8_t prev_layer_bias = base[kSpriteLayerBiasAddr];
+    base[kSpriteLayerBiasAddr] = 2u;  // same overlay layer as Stage Select's native Left/Right arrows
+    DrawArrowSprite(ctx, base, arrows->cx, arrows->up_y, arrows->sprite_scale, st::kArrowUpDeg);
+    DrawArrowSprite(ctx, base, arrows->cx, arrows->down_y, arrows->sprite_scale, st::kArrowDownDeg);
+    base[kSpriteLayerBiasAddr] = prev_layer_bias;
+  }
 
   StoreFloat(base, kUiScaleXAddr, prev_sx);
   StoreFloat(base, kUiScaleYAddr, prev_sy);
@@ -401,10 +456,13 @@ REX_HOOK_RAW(sub_82538438) {
   }
 
   if (raw_stage < 0x100u) {
+    const uint8_t stage_byte = static_cast<uint8_t>(raw_stage);
     const auto role = ComputeViewerRole(ctx, base);
-    if (const auto badge = st::BadgeForStage(static_cast<uint8_t>(raw_stage), role)) {
-      DrawTierBadge(ctx, base, *badge);
-    }
+    const auto badge = st::BadgeForStage(stage_byte, role);
+    const auto arrows = st::ComputeThumbnailArrows(
+        stage_byte, role, base[kCarouselVisibleCountAddr], Be32(base, kCarouselVisibleSlotAddr),
+        LoadFloat(base, kCarouselStrideXAddr), LoadFloat(base, kCarouselScrollXAddr));
+    DrawStageTierOverlay(ctx, base, badge, arrows);
   }
 }
 

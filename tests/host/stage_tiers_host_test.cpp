@@ -116,13 +116,13 @@ void TestViewerRoleAndBadges() {
     if (id == 0x0Eu || id == 0x0Fu || id == 0x10u) {
       CHECK(b_pick.has_value());
       CHECK(!b_pick->highlighted);
-      CHECK(b_pick->text != nullptr && std::u16string_view(b_pick->text).find(u"UP/DOWN") != std::u16string_view::npos);
+      CHECK(b_pick->text != nullptr && std::u16string_view(b_pick->text).find(u"UP/DOWN") == std::u16string_view::npos);
       CHECK(!b_opp.has_value());
       CHECK(!b_spec.has_value());
     } else if (id == 0x16u || id == 0x1Du || id == 0x1Eu) {
       CHECK(b_pick.has_value());
       CHECK(b_pick->highlighted);
-      CHECK(b_pick->text != nullptr && std::u16string_view(b_pick->text).find(u"UP/DOWN") != std::u16string_view::npos);
+      CHECK(b_pick->text != nullptr && std::u16string_view(b_pick->text).find(u"UP/DOWN") == std::u16string_view::npos);
 
       CHECK(b_opp.has_value());
       CHECK(b_opp->highlighted);
@@ -139,7 +139,13 @@ void TestViewerRoleAndBadges() {
     }
   }
 
-  // Exact lower-tier place names match the in-game arenas (Beach / Cavern / Basement).
+  // Exact upper & lower tier labels match the in-game arenas without UP/DOWN prefix.
+  CHECK(std::u16string_view(st::BadgeForStage(0x0Eu, st::SelectViewerRole::kPicker)->text) == u"UPPER: MARKET");
+  CHECK(std::u16string_view(st::BadgeForStage(0x16u, st::SelectViewerRole::kPicker)->text) == u"LOWER: BEACH");
+  CHECK(std::u16string_view(st::BadgeForStage(0x0Fu, st::SelectViewerRole::kPicker)->text) == u"UPPER: HIDEOUT");
+  CHECK(std::u16string_view(st::BadgeForStage(0x1Du, st::SelectViewerRole::kPicker)->text) == u"LOWER: CAVERN");
+  CHECK(std::u16string_view(st::BadgeForStage(0x10u, st::SelectViewerRole::kPicker)->text) == u"UPPER: TEMPLE");
+  CHECK(std::u16string_view(st::BadgeForStage(0x1Eu, st::SelectViewerRole::kPicker)->text) == u"LOWER: BASEMENT");
   CHECK(std::u16string_view(st::BadgeForStage(0x16u, st::SelectViewerRole::kSharedOpponent)->text) == u"LOWER: BEACH");
   CHECK(std::u16string_view(st::BadgeForStage(0x1Du, st::SelectViewerRole::kSharedOpponent)->text) == u"LOWER: CAVERN");
   CHECK(std::u16string_view(st::BadgeForStage(0x1Eu, st::SelectViewerRole::kSharedOpponent)->text) == u"LOWER: BASEMENT");
@@ -325,6 +331,55 @@ void TestPreviewCameraOrbit() {
   }
 }
 
+void TestThumbnailArrows() {
+  // Arrows show ONLY for the active picker on the 3 multi-tier pairs (upper or lower); disappear on 1-level stages.
+  for (uint32_t s = 0; s < 256u; ++s) {
+    const uint8_t id = static_cast<uint8_t>(s);
+    const auto a_pick = st::ComputeThumbnailArrows(id, st::SelectViewerRole::kPicker, 5u, 2u, 200.0f, 0.0f);
+    const auto a_opp = st::ComputeThumbnailArrows(id, st::SelectViewerRole::kSharedOpponent, 5u, 2u, 200.0f, 0.0f);
+    const auto a_spec = st::ComputeThumbnailArrows(id, st::SelectViewerRole::kSpectator, 5u, 2u, 200.0f, 0.0f);
+    CHECK(!a_opp.has_value());
+    CHECK(!a_spec.has_value());
+    if (st::HasAlternateTier(id)) {
+      CHECK(a_pick.has_value());
+    } else {
+      CHECK(!a_pick.has_value());
+    }
+  }
+
+  // Tatami (0x0A) and Random (0xFF) explicitly have no Up/Down arrows.
+  CHECK(!st::ComputeThumbnailArrows(0x0Au, st::SelectViewerRole::kPicker, 5u, 1u, 200.0f, 0.0f).has_value());
+  CHECK(!st::ComputeThumbnailArrows(0xFFu, st::SelectViewerRole::kPicker, 5u, 2u, 200.0f, 0.0f).has_value());
+
+  // Exact carousel slot centers for 5 visible thumbnails with 200 px stride.
+  const float expected_cx[5] = {240.0f, 440.0f, 640.0f, 840.0f, 1040.0f};
+  for (uint32_t slot = 0; slot < 5u; ++slot) {
+    const auto a = st::ComputeThumbnailArrows(0x0Eu, st::SelectViewerRole::kPicker, 5u, slot, 200.0f, 0.0f);
+    CHECK(a.has_value());
+    CHECK(std::fabs(a->cx - expected_cx[slot]) < 0.01f);
+    // Above thumbnail top (507) and clearing banner (493); below thumbnail bottom (610) and clearing footer (640).
+    CHECK(a->up_y >= 496.0f && a->up_y <= 503.0f);
+    CHECK(a->down_y >= 616.0f && a->down_y <= 626.0f);
+    CHECK(a->sprite_scale >= 0.25f && a->sprite_scale <= 0.60f);
+    const float rot_half_h = (st::kArrowSpriteW * a->sprite_scale) * 0.5f;
+    CHECK(a->up_y + rot_half_h <= 507.0f);
+    CHECK(a->down_y - rot_half_h >= 610.0f);
+    CHECK(a->down_y + rot_half_h <= 638.0f);
+  }
+
+  // Smooth carousel scroll offset shifts cx directly.
+  const auto scrolled = st::ComputeThumbnailArrows(0x16u, st::SelectViewerRole::kPicker, 5u, 1u, 200.0f, 35.0f);
+  CHECK(scrolled.has_value() && std::fabs(scrolled->cx - 475.0f) < 0.01f);
+
+  // Invalid geometry rejected safely.
+  CHECK(!st::ComputeThumbnailArrows(0x0Eu, st::SelectViewerRole::kPicker, 0u, 0u, 200.0f, 0.0f).has_value());
+  CHECK(!st::ComputeThumbnailArrows(0x0Eu, st::SelectViewerRole::kPicker, 9u, 0u, 200.0f, 0.0f).has_value());
+  CHECK(!st::ComputeThumbnailArrows(0x0Eu, st::SelectViewerRole::kPicker, 5u, 7u, 200.0f, 0.0f).has_value());
+  CHECK(!st::ComputeThumbnailArrows(0x0Eu, st::SelectViewerRole::kPicker, 5u, 0u, 0.0f, 0.0f).has_value());
+  CHECK(!st::ComputeThumbnailArrows(0x0Eu, st::SelectViewerRole::kPicker, 5u, 0u, -200.0f, 0.0f).has_value());
+  CHECK(!st::ComputeThumbnailArrows(0x0Eu, st::SelectViewerRole::kPicker, 5u, 0u, 200.0f, -900.0f).has_value());
+}
+
 }  // namespace
 
 int main() {
@@ -336,6 +391,7 @@ int main() {
   TestBadgeLayoutGeometry();
   TestDefaultOverrideTables();
   TestPreviewCameraOrbit();
+  TestThumbnailArrows();
 
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

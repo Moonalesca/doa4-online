@@ -71,6 +71,27 @@ std::optional<TierBadge> BadgeForStage(uint8_t stage_id, SelectViewerRole role) 
   return std::nullopt;
 }
 
+std::optional<ThumbnailArrowLayout> ComputeThumbnailArrows(uint8_t stage_id, SelectViewerRole role,
+                                                           uint8_t visible_count, uint32_t visible_slot,
+                                                           float stride_x, float scroll_x) {
+  if (role != SelectViewerRole::kPicker || !HasAlternateTier(stage_id)) return std::nullopt;
+  if (visible_count == 0u || visible_count > 8u) return std::nullopt;
+  if (visible_slot > static_cast<uint32_t>(visible_count)) return std::nullopt;
+  if (!std::isfinite(stride_x) || stride_x <= 0.0f || stride_x > 640.0f) return std::nullopt;
+  if (!std::isfinite(scroll_x)) return std::nullopt;
+
+  // Matches sub_82538600 thumbnail center X on the 1280x720 virtual screen:
+  // start_x + thumb_w/2 = 640 - 0.5 * (visible_count - 1) * stride_x.
+  const float cx = 640.0f + (static_cast<float>(visible_slot) - 0.5f * static_cast<float>(visible_count - 1u)) *
+                                stride_x +
+                   scroll_x;
+  if (cx < 60.0f || cx > 1220.0f) return std::nullopt;
+
+  // Highlighted thumbnail border spans y=507..610; stage banner spans y=478..493; footer starts at y=640.
+  // Sprite 0x00040060 (38x61) rotated 90 deg at scale 0.38 is ~23.2 px wide x 14.4 px tall.
+  return ThumbnailArrowLayout{cx, 499.0f, 620.0f, 0.38f};
+}
+
 bool ShouldProcessTierToggle(bool select_locked, uint32_t scene_state, uint32_t prev_cursor, uint32_t cur_cursor,
                              uint32_t prev_exit, uint32_t cur_exit) {
   if (select_locked) return false;

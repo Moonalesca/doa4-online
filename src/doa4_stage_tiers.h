@@ -22,10 +22,9 @@ struct StageTierPair {
 };
 
 inline constexpr std::array<StageTierPair, 3> kStageTierPairs = {{
-    {0x0Eu, 0x16u, u"UP/DOWN  UPPER: MARKET", u"UP/DOWN  LOWER: BEACH", u"LOWER: BEACH", u"SEASIDE MARKET - BEACH"},
-    {0x0Fu, 0x1Du, u"UP/DOWN  UPPER: HIDEOUT", u"UP/DOWN  LOWER: CAVERN", u"LOWER: CAVERN",
-     u"NINJA HIDEOUT - CAVERN"},
-    {0x10u, 0x1Eu, u"UP/DOWN  UPPER: TEMPLE", u"UP/DOWN  LOWER: BASEMENT", u"LOWER: BASEMENT", u"TEMPLE - BASEMENT"},
+    {0x0Eu, 0x16u, u"UPPER: MARKET", u"LOWER: BEACH", u"LOWER: BEACH", u"SEASIDE MARKET - BEACH"},
+    {0x0Fu, 0x1Du, u"UPPER: HIDEOUT", u"LOWER: CAVERN", u"LOWER: CAVERN", u"NINJA HIDEOUT - CAVERN"},
+    {0x10u, 0x1Eu, u"UPPER: TEMPLE", u"LOWER: BASEMENT", u"LOWER: BASEMENT", u"TEMPLE - BASEMENT"},
 }};
 
 enum class SelectViewerRole : uint8_t {
@@ -44,11 +43,25 @@ struct TierBadge {
 struct TierBadgeLayout {
   int16_t cx = 640;
   int16_t cy = 432;
-  int16_t w = 340;
+  int16_t w = 264;
   int16_t h = 44;
   float text_scale = 0.64f;
 };
 inline constexpr TierBadgeLayout kTierBadgeLayout{};
+
+// 1280x720 virtual UI layout for Up/Down cursor arrows drawn above and below the
+// highlighted stage thumbnail on Stage Select when the stage has an alternate tier.
+// Uses native Stage Select arrow sprite 0x00040060 (38x61) rotated +90 deg (Up) and 270 deg (Down).
+struct ThumbnailArrowLayout {
+  float cx;
+  float up_y;
+  float down_y;
+  float sprite_scale;
+};
+inline constexpr float kArrowSpriteW = 38.0f;
+inline constexpr float kArrowSpriteH = 61.0f;
+inline constexpr uint32_t kArrowUpDeg = 90u;
+inline constexpr uint32_t kArrowDownDeg = 270u;
 
 struct StageSpawn {
   float x;
@@ -91,6 +104,9 @@ bool HasAlternateTier(uint8_t stage_id);
 SelectViewerRole ResolveViewerRole(bool select_locked, bool in_online, bool is_mode3, uint64_t local_xuid,
                                    uint64_t picker_xuid);
 std::optional<TierBadge> BadgeForStage(uint8_t stage_id, SelectViewerRole role);
+std::optional<ThumbnailArrowLayout> ComputeThumbnailArrows(uint8_t stage_id, SelectViewerRole role,
+                                                           uint8_t visible_count, uint32_t visible_slot,
+                                                           float stride_x, float scroll_x);
 
 bool ShouldProcessTierToggle(bool select_locked, uint32_t scene_state, uint32_t prev_cursor, uint32_t cur_cursor,
                              uint32_t prev_exit, uint32_t cur_exit);
