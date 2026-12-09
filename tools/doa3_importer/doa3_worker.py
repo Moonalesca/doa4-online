@@ -271,15 +271,87 @@ class _Channel:
         self._spec = _spec
 
 
+def _lnk_slot_sample_counts(data, lnk):
+    """Return `{slot: n_s}` for active DOA3 `LNK\\0` morph slots."""
+    lnk_base = lnk + 0x20
+    ptrs = struct.unpack_from("<10i", data, lnk_base)
+    counts = {}
+    for slot in (1, 3, 4, 6, 7):
+        if ptrs[slot] > 0:
+            counts[slot] = struct.unpack_from("<I", data, lnk_base + ptrs[slot])[0]
+        else:
+            counts[slot] = 0
+    return counts
+
+
+def _read_p14_tables(data, lnk):
+    """Parse DOA3 `LNK+0x14` request tables (`0`=eyes, `1`=mouth, `2`=R hand, `3`=L hand)."""
+    hdr = struct.unpack_from("<8I", data, lnk)
+    p14 = lnk + hdr[5]
+    cnt = struct.unpack_from("<I", data, p14)[0]
+    ptrs = struct.unpack_from(f"<{cnt}I", data, p14 + 4)
+
+    face = {}
+    hands = {}
+    for idx in range(min(cnt, 4)):
+        off = p14 + ptrs[idx]
+        if idx < 2:
+            n_s, n_req = struct.unpack_from("<2i", data, off)
+            n_req = min(max(n_req, 0), 24)
+            vals = struct.unpack_from(f"<{n_req}i", data, off + 8)
+            face[idx] = (n_s, [(r, v) for r, v in enumerate(vals) if v != -1])
+        else:
+            n_s, n_req = struct.unpack_from("<2I", data, off)
+            pairs = [struct.unpack_from("<2I", data, off + 8 + j * 8) for j in range(n_req)]
+            seqs = []
+            for r, (req_len, rel) in enumerate(pairs):
+                if req_len > 0:
+                    seq = struct.unpack_from(f"<{req_len}i", data, off + rel)
+                    seqs.append((r, seq))
+            hands[idx] = (n_s, seqs)
+    return face, hands
+
+
+def _select_hand_plan(slot_counts, hands_p14):
+    """Align DOA3 L/R hand channels (`pos_slot=6,7`) with DOA4's single shared `apa[0]` table."""
+    ns6 = slot_counts.get(6, 0)
+    ns7 = slot_counts.get(7, 0)
+    h2 = hands_p14.get(2)
+    h3 = hands_p14.get(3)
+
+    # Kasumi costumes (`kas00..05`) have 13 left-hand deltas (`p14[3]`) and 14 right-hand deltas
+    # (`p14[2]`, which inserts one extra pose at delta 9 for req 8/9). Pad channel 0 to 15 poses
+    # by repeating its req 8/9 endpoint (`delta[2]`) at slot 9 so both hands share `p14[2]` cleanly.
+    if ns6 == 13 and ns7 == 14 and h2 is not None and h2[0] == 14 and h3 is not None and h3[0] == 13:
+        ch0_keys = [None, 0, 1, 2, 3, 4, 5, 6, 7, 8, 2, 9, 10, 11, 12]
+        ch1_keys = [None, *range(14)]
+        return ch0_keys, ch1_keys, h2, 14
+
+    ch0_keys = [None, *range(ns6)]
+    ch1_keys = [None, *range(ns7)]
+    aligned_ns = min(ns6, ns7) if (ns6 > 0 and ns7 > 0) else max(ns6, ns7)
+    if h2 is not None and (h2[0] <= aligned_ns or h3 is None):
+        chosen = h2
+    elif h3 is not None and h3[0] <= aligned_ns:
+        chosen = h3
+    else:
+        chosen = h2 if h2 is not None else h3
+    return ch0_keys, ch1_keys, chosen, aligned_ns
+
+
 def _channels(cat, model):
     """Extract DOA2U-shape morph channels (`0..4`) from DOA3 `LNK\\0` (or `[]` when absent)."""
     if not getattr(cat, "has_lnk", False):
         return []
     raw_cat = getattr(cat, "_raw", cat)
     data = raw_cat.data
-    lnk_base = raw_cat.morph + 0x20
+    lnk = raw_cat.morph
+    lnk_base = lnk + 0x20
     ptrs = struct.unpack_from("<10i", data, lnk_base)
     op1 = raw_cat.op1_buffers.get(1) or []
+    slot_counts = _lnk_slot_sample_counts(data, lnk)
+    _, hands_p14 = _read_p14_tables(data, lnk)
+    ch0_keys, ch1_keys, _, _ = _select_hand_plan(slot_counts, hands_p14)
     result = []
 
     for out_idx, pos_slot, nrm_slot, bone_idx in _LNK_SLOTS:
@@ -300,15 +372,19 @@ def _channels(cat, model):
         pos_map = [vi * 32 for vi in p_unique]
         nrm_map = [vi * 32 + 12 for vi in n_unique] if has_nrm else []
 
-        # Slot 4 (chest) in DOA3 stores neutral in `base` (`sample=None`) and 2 endpoints in `0, 1`,
-        # whereas DOA2U `doa2u_body_writer` expects 3 poses `[neutral, endpointA, endpointB]`.
-        # Native DOA3 slot 4 `0` (+Y) and `1` (-Y) already match the endpoint order `doa2u_body_writer` expects.
+        # DOA4 always treats pose 0 as the neutral rest pose (open eyes, closed mouth, open hands,
+        # neutral chest). DOA3 stores that rest state in `base` (`skey = None`) and deformed poses
+        # in `deltas[0..p_ns-1]`.
         if out_idx == 4:
             sample_keys = [None, 0, 1][:1 + p_ns]
             while len(sample_keys) < 3:
                 sample_keys.append(None)
+        elif out_idx == 0:
+            sample_keys = list(ch0_keys)
+        elif out_idx == 1:
+            sample_keys = list(ch1_keys)
         else:
-            sample_keys = list(range(p_ns))
+            sample_keys = [None, *range(p_ns)]
 
         spec = {
             "pos_slot": pos_slot,
@@ -360,48 +436,97 @@ def _signed_i8(val):
 
 
 def _requests(cat):
-    """Translate DOA3 `LNK+0x14` request tables into DOA2U `apa\\0` descriptor dicts."""
+    """Translate DOA3 `LNK+0x14` request tables into DOA4's 3-entry `apa\\0` (`[hands, eyes, mouth]`)."""
     if not getattr(cat, "has_lnk", False):
         return []
     raw_cat = getattr(cat, "_raw", cat)
     data = raw_cat.data
     lnk = raw_cat.morph
-    hdr = struct.unpack_from("<8I", data, lnk)
-    p14 = lnk + hdr[5]
-    cnt = struct.unpack_from("<I", data, p14)[0]
-    ptrs = struct.unpack_from(f"<{cnt}I", data, p14 + 4)
+    slot_counts = _lnk_slot_sample_counts(data, lnk)
+    face_p14, hands_p14 = _read_p14_tables(data, lnk)
+    _, _, chosen_hand, aligned_hand_ns = _select_hand_plan(slot_counts, hands_p14)
 
-    result = []
-    # DOA3 p14[2], p14[3] hold left/right hand animation request maps of 28 slots each.
-    for idx in range(min(cnt, 4)):
-        if idx < 2:
-            continue
-        off = p14 + ptrs[idx]
-        n_samples, n_req = struct.unpack_from("<2I", data, off)
-        pairs = [struct.unpack_from("<2I", data, off + 8 + j * 8) for j in range(n_req)]
-        seq_rules = {}
-        mapping = []
-        rules = []
-        for req_len, abs_rel in pairs:
-            if req_len == 0:
-                mapping.append((-1, -1))
+    # apa[0]: Hands — pose 0 is neutral `base`, delta `d` is pose `d + 1`.
+    hand_mapping = [(0, 0)]
+    hand_rule_rows = []
+    seen_targets = set()
+    start_poses = [0]
+    if chosen_hand is not None and aligned_hand_ns > 0:
+        _, hand_seqs = chosen_hand
+        for req_id, seq in hand_seqs:
+            if not seq or any(not (0 <= p < aligned_hand_ns) or p + 1 >= 32 for p in seq):
                 continue
-            seq_off = p14 + abs_rel
-            poses = tuple(struct.unpack_from(f"<{req_len}i", data, seq_off))
-            first_pose = _signed_i8(poses[0]) if poses else -1
-            rule_idx = seq_rules.get(poses)
-            if rule_idx is None:
-                rule_idx = len(rules)
-                seq_rules[poses] = rule_idx
-                # Encode DOA2U APA transitions `(pose, op in 0..2, duration, 0)`.
-                steps = []
-                for step_i, pval in enumerate(poses):
-                    op = 0 if step_i == 0 else 1
-                    steps.append((_signed_i8(pval), op, 2, 0))
-                rules.append((0, steps))
-            mapping.append((first_pose, _signed_i8(rule_idx)))
-        result.append(dict(mapping=mapping, rules=rules))
-    return result
+            target = seq[-1] + 1
+            hand_mapping.append((_signed_i8(req_id), _signed_i8(target)))
+            if len(seq) == 2 and target not in seen_targets:
+                seen_targets.add(target)
+                hand_rule_rows.append((_signed_i8(target), 1, _signed_i8(seq[0] + 1), 0))
+            elif len(seq) >= 3 and target not in seen_targets:
+                seen_targets.add(target)
+                hand_rule_rows.append((_signed_i8(target), 2, _signed_i8(seq[0] + 1), _signed_i8(seq[-2] + 1)))
+            if req_id == 10 and len(seq) == 1 and target not in start_poses:
+                start_poses.append(target)
+    hand_rules = [(st, list(hand_rule_rows)) for st in start_poses] if hand_rule_rows else []
+
+    # apa[1]: Eyes — pose 0 is neutral open eyes (`v == p_ns`), delta `v` is pose `v + 1`.
+    eye_mapping = [(0, 0)]
+    ns_eyes = slot_counts.get(1, 0)
+    if 0 in face_p14 and ns_eyes > 0:
+        eye_pns, eye_entries = face_p14[0]
+        eye_by_req = dict(eye_entries)
+
+        def _eye_pose(v):
+            if v == eye_pns:
+                return 0
+            if 0 <= v < ns_eyes:
+                return v + 1
+            return None
+
+        if 1 in eye_by_req:
+            p1 = _eye_pose(eye_by_req[1])
+            if p1 is not None:
+                eye_mapping.append((1, _signed_i8(p1)))
+                eye_mapping.append((2, _signed_i8(p1)))
+        if 9 in eye_by_req:
+            p9 = _eye_pose(eye_by_req[9])
+            if p9 is not None:
+                eye_mapping.append((101, _signed_i8(p9)))
+        if 8 in eye_by_req:
+            p8 = _eye_pose(eye_by_req[8])
+            if p8 is not None:
+                eye_mapping.append((102, _signed_i8(p8)))
+
+    # apa[2]: Mouth — pose 0 is neutral closed mouth (`v == p_ns`), delta `v` is pose `v + 1`.
+    mouth_mapping = [(0, 0), (1, 0)]
+    ns_mouth = slot_counts.get(3, 0)
+    if 1 in face_p14 and ns_mouth > 0:
+        mouth_pns, mouth_entries = face_p14[1]
+
+        def _mouth_pose(v):
+            if v == mouth_pns:
+                return 0
+            if 0 <= v < ns_mouth:
+                return v + 1
+            return None
+
+        for req_id, val in mouth_entries:
+            if req_id in (0, 1):
+                continue
+            pose = _mouth_pose(val)
+            if pose is None:
+                continue
+            if 2 <= req_id <= 7:
+                mouth_mapping.append((_signed_i8(req_id), _signed_i8(pose)))
+            elif req_id == 8:
+                mouth_mapping.append((101, _signed_i8(pose)))
+            elif req_id == 9:
+                mouth_mapping.append((102, _signed_i8(pose)))
+
+    return [
+        dict(mapping=hand_mapping, rules=hand_rules),
+        dict(mapping=eye_mapping, rules=[]),
+        dict(mapping=mouth_mapping, rules=[]),
+    ]
 
 
 class _XprAdapter:

@@ -1037,6 +1037,251 @@ class TestDoa3ConvertAndReuse(unittest.TestCase):
             self.assertIn("ENGINE_ZIP_SHIM_ORDER_OK", res.stdout)
 
 
+def _pack_lnk_block(n_s, base_i16=(100, 200, 300), delta_step=(10, -20, 5)):
+    """Pack one minimal 1-group DOA3 LNK morph block."""
+    # Header: n_s, map_rel, base_rel, delta_rel[0..n_s-1]
+    hdr_sz = 12 + 4 * n_s
+    map_rel = hdr_sz
+    run_map = struct.pack("<3H", 1, 0, 0)  # 1 group containing vertex 0, terminated by 0
+    base_rel = map_rel + len(run_map)
+    base_bytes = struct.pack("<3h", *base_i16)
+    out = bytearray(hdr_sz)
+    out.extend(run_map)
+    out.extend(base_bytes)
+    delta_rels = []
+    for si in range(n_s):
+        delta_rels.append(len(out))
+        out.extend(struct.pack("<3h", delta_step[0] * (si + 1), delta_step[1] * (si + 1), delta_step[2] * (si + 1)))
+    struct.pack_into("<3I", out, 0, n_s, map_rel, base_rel)
+    for si, rel in enumerate(delta_rels):
+        struct.pack_into("<I", out, 12 + si * 4, rel)
+    return bytes(out)
+
+
+def _pack_p14_face(n_s, active_pairs):
+    vals = [-1] * 24
+    for req_id, v in active_pairs:
+        vals[req_id] = v
+    return struct.pack("<2i24i", n_s, 24, *vals)
+
+
+def _pack_p14_hand(n_s, active_seqs, n_req=28):
+    # Header: n_s, n_req, followed by n_req * (len, rel_from_off), then sequences
+    out = bytearray(8 + n_req * 8)
+    struct.pack_into("<2I", out, 0, n_s, n_req)
+    seq_by_req = dict(active_seqs)
+    for r in range(n_req):
+        seq = seq_by_req.get(r)
+        if not seq:
+            continue
+        rel = len(out)
+        out.extend(struct.pack(f"<{len(seq)}i", *seq))
+        struct.pack_into("<2I", out, 8 + r * 8, len(seq), rel)
+    return bytes(out)
+
+
+def _build_synthetic_lnk_cat_and_model(
+    *,
+    ns_slots,
+    p14_eyes,
+    p14_mouth,
+    p14_hand2,
+    p14_hand3,
+):
+    """Build a synthetic DOA3 cat & model with a complete LNK\\0 + p14[0..3] layout."""
+    # Prefix before LNK so morph != 0 and p14 != off (catches wrong base offset bugs!).
+    prefix = b"\x00" * 0x40
+    lnk_off = len(prefix)
+    buf = bytearray(prefix)
+    buf.extend(b"\x00" * 0x20)  # LNK header
+    lnk_base = len(buf)
+    buf.extend(b"\x00" * 40)  # 10 i32 slot pointers
+
+    slot_ptrs = [0] * 10
+    for slot, n_s in ns_slots.items():
+        if n_s is None:
+            continue
+        while len(buf) % 4:
+            buf.append(0)
+        slot_ptrs[slot] = len(buf) - lnk_base
+        buf.extend(_pack_lnk_block(n_s))
+    struct.pack_into("<10i", buf, lnk_base, *slot_ptrs)
+
+    while len(buf) % 4:
+        buf.append(0)
+    p14_off = len(buf)
+    p14_chunks = [
+        _pack_p14_face(*p14_eyes),
+        _pack_p14_face(*p14_mouth),
+        _pack_p14_hand(*p14_hand2),
+        _pack_p14_hand(*p14_hand3),
+    ]
+    p14_hdr_sz = 4 + 4 * len(p14_chunks)
+    p14_body = bytearray(p14_hdr_sz)
+    struct.pack_into("<I", p14_body, 0, len(p14_chunks))
+    for i, chunk in enumerate(p14_chunks):
+        while len(p14_body) % 4:
+            p14_body.append(0)
+        struct.pack_into("<I", p14_body, 4 + i * 4, len(p14_body))
+        p14_body.extend(chunk)
+    buf.extend(p14_body)
+
+    # LNK header: magic, version, ..., hdr[5] = p14_off - lnk_off
+    buf[lnk_off:lnk_off + 8] = b"LNK\0" + b"0100"
+    struct.pack_into("<I", buf, lnk_off + 20, p14_off - lnk_off)
+
+    # op1[1]: map bones 0 (chest), 1 (face), 5 (L hand), 11 (R hand) -> objects 0..3
+    op1_map = [-1] * 12
+    op1_map[0] = 0
+    op1_map[1] = 1
+    op1_map[5] = 2
+    op1_map[11] = 3
+    cat = SimpleNamespace(
+        data=bytes(buf),
+        morph=lnk_off,
+        has_lnk=True,
+        op1_buffers={1: op1_map},
+    )
+    objs = [
+        SimpleNamespace(streams=[SimpleNamespace(slot=0, count=2, vertex_offset=0)])
+        for _ in range(4)
+    ]
+    model = SimpleNamespace(objects=objs)
+    return cat, model
+
+
+class Doa3MorphAndApaTests(unittest.TestCase):
+    def setUp(self) -> None:
+        from tools.doa3_importer import doa3_worker
+
+        self.doa3_worker = doa3_worker
+
+    def test_channels_prepend_neutral_base_pose_for_all_channels(self) -> None:
+        doa3_worker = self.doa3_worker
+        cat, model = _build_synthetic_lnk_cat_and_model(
+            ns_slots={1: 3, 3: 5, 4: 2, 6: 4, 7: 4, 8: 4, 9: 4},
+            p14_eyes=(3, [(0, 3), (1, 0), (8, 1), (9, 2)]),
+            p14_mouth=(5, [(0, 5), (2, 0), (3, 0), (4, 3), (5, 1), (6, 2), (7, 4)]),
+            p14_hand2=(4, [(1, (0, 1, 2)), (10, (3,))]),
+            p14_hand3=(4, [(1, (0, 1, 2)), (10, (3,))]),
+        )
+        chs = {c.index: c for c in doa3_worker._channels(cat, model)}
+        self.assertEqual(sorted(chs), [0, 1, 2, 3, 4])
+        # Every channel must put neutral `base` (None) at pose 0!
+        self.assertEqual(chs[0]._spec["sample_keys"], [None, 0, 1, 2, 3])
+        self.assertEqual(chs[1]._spec["sample_keys"], [None, 0, 1, 2, 3])
+        self.assertEqual(chs[2]._spec["sample_keys"], [None, 0, 1, 2])
+        self.assertEqual(chs[3]._spec["sample_keys"], [None, 0, 1, 2, 3, 4])
+        self.assertEqual(chs[4]._spec["sample_keys"], [None, 0, 1])
+
+        # Verify _scatter(pose 0) writes exact neutral base (not base + delta[0]).
+        initial = bytes(64)
+        scale = doa3_worker._MORPH_SCALE
+        for ci in (0, 1, 2, 3):
+            out0 = doa3_worker._scatter(initial, chs[ci], 0)
+            p0 = struct.unpack_from("<3f", out0, 0)
+            self.assertAlmostEqual(p0[0], 100 * scale, places=6)
+            self.assertAlmostEqual(p0[1], 200 * scale, places=6)
+            self.assertAlmostEqual(p0[2], 300 * scale, places=6)
+
+            out1 = doa3_worker._scatter(initial, chs[ci], 1)
+            p1 = struct.unpack_from("<3f", out1, 0)
+            self.assertAlmostEqual(p1[0], 110 * scale, places=6)
+            self.assertAlmostEqual(p1[1], 180 * scale, places=6)
+            self.assertAlmostEqual(p1[2], 305 * scale, places=6)
+
+    def test_requests_emit_three_apa_tables_hands_eyes_mouth(self) -> None:
+        doa3_worker = self.doa3_worker
+        cat, _ = _build_synthetic_lnk_cat_and_model(
+            ns_slots={1: 3, 3: 5, 4: 2, 6: 13, 7: 13},
+            p14_eyes=(3, [(0, 3), (1, 0), (8, 1), (9, 2)]),
+            p14_mouth=(5, [(0, 5), (2, 0), (3, 0), (4, 3), (5, 1), (6, 2), (7, 4)]),
+            p14_hand2=(13, [(1, (0, 1, 2)), (3, (3, 4, 5)), (4, (6, 7, 8)), (6, (6, 7, 8)), (8, (0, 9)), (10, (10,))]),
+            p14_hand3=(13, [(1, (0, 1, 2)), (3, (3, 4, 5)), (4, (6, 7, 8)), (6, (6, 7, 8)), (8, (0, 9)), (10, (10,))]),
+        )
+        apas = doa3_worker._requests(cat)
+        self.assertEqual(len(apas), 3)
+
+        # apa[0]: hands — req 0 -> pose 0, target = seq[-1] + 1, rules op=1/2 with intermediates + 1
+        hands = apas[0]
+        self.assertEqual(
+            hands["mapping"],
+            [(0, 0), (1, 3), (3, 6), (4, 9), (6, 9), (8, 10), (10, 11)],
+        )
+        expected_rows = [
+            (3, 2, 1, 2),
+            (6, 2, 4, 5),
+            (9, 2, 7, 8),
+            (10, 1, 1, 0),
+        ]
+        self.assertEqual(hands["rules"], [(0, expected_rows), (11, expected_rows)])
+
+        # apa[1]: eyes — req 0 -> 0 (open), req 1 & 2 -> 1 (blink/closed), 101 -> 3 (req 9), 102 -> 2 (req 8)
+        eyes = apas[1]
+        self.assertEqual(eyes["rules"], [])
+        self.assertEqual(eyes["mapping"], [(0, 0), (1, 1), (2, 1), (101, 3), (102, 2)])
+
+        # apa[2]: mouth — req 0 & 1 -> 0 (closed), reqs 2..7 shifted +1
+        mouth = apas[2]
+        self.assertEqual(mouth["rules"], [])
+        self.assertEqual(
+            mouth["mapping"],
+            [(0, 0), (1, 0), (2, 1), (3, 1), (4, 4), (5, 2), (6, 3), (7, 5)],
+        )
+
+    def test_kas00_13_vs_14_hand_alignment_and_kas10_p14_3_fallback(self) -> None:
+        doa3_worker = self.doa3_worker
+        # kas00..05 pattern: slot 6 has 13 deltas (p14[3]), slot 7 has 14 deltas (p14[2])
+        p2 = (14, [(1, (0, 1, 2)), (3, (3, 4, 5)), (4, (6, 7, 8)), (8, (0, 9)), (10, (10,)), (13, (11, 12, 13))])
+        p3 = (13, [(1, (0, 1, 2)), (3, (3, 4, 5)), (4, (6, 7, 8)), (8, (0, 1, 2)), (10, (9,)), (13, (10, 11, 12))])
+        cat_k00, model_k00 = _build_synthetic_lnk_cat_and_model(
+            ns_slots={1: 3, 3: 5, 4: 2, 6: 13, 7: 14},
+            p14_eyes=(3, [(0, 3), (1, 0)]),
+            p14_mouth=(5, [(0, 5), (2, 0)]),
+            p14_hand2=p2,
+            p14_hand3=p3,
+        )
+        chs = {c.index: c for c in doa3_worker._channels(cat_k00, model_k00)}
+        # ch 0 padded to 15 poses aligned to p14[2] (inserting delta[2] at pose 10 for req 8/9)
+        self.assertEqual(chs[0]._spec["sample_keys"], [None, 0, 1, 2, 3, 4, 5, 6, 7, 8, 2, 9, 10, 11, 12])
+        self.assertEqual(chs[1]._spec["sample_keys"], [None, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])
+        hands_k00 = doa3_worker._requests(cat_k00)[0]
+        self.assertIn((13, 14), hands_k00["mapping"])
+        self.assertIn((8, 10), hands_k00["mapping"])
+
+        # kas10 pattern: slot 6 and slot 7 BOTH have 13 deltas while p14[2].ns == 14 -> must use p14[3]
+        cat_k10, model_k10 = _build_synthetic_lnk_cat_and_model(
+            ns_slots={1: 3, 3: 5, 4: 2, 6: 13, 7: 13},
+            p14_eyes=(3, [(0, 3), (1, 0)]),
+            p14_mouth=(5, [(0, 5), (2, 0)]),
+            p14_hand2=(14, [(1, (0, 1, 2)), (8, (0, 9)), (10, (10,))]),
+            p14_hand3=p3,
+        )
+        chs10 = {c.index: c for c in doa3_worker._channels(cat_k10, model_k10)}
+        self.assertEqual(len(chs10[0]._spec["sample_keys"]), 14)
+        self.assertEqual(len(chs10[1]._spec["sample_keys"]), 14)
+        hands_k10 = doa3_worker._requests(cat_k10)[0]
+        self.assertIn((10, 10), hands_k10["mapping"])
+        self.assertIn((13, 13), hands_k10["mapping"])
+        for _, pose in hands_k10["mapping"]:
+            self.assertLess(pose, 14)
+
+    def test_eye_and_mouth_p14_skips_out_of_bounds_deltas(self) -> None:
+        doa3_worker = self.doa3_worker
+        # kor02..04 pattern: p14[0].ns == 3, but pos_slot=1 only has 2 deltas (poses 0..2).
+        cat, _ = _build_synthetic_lnk_cat_and_model(
+            ns_slots={1: 2, 3: 2, 4: 2, 6: 4, 7: 4},
+            p14_eyes=(3, [(0, 3), (1, 0), (8, 1), (9, 2)]),
+            p14_mouth=(5, [(0, 5), (2, 0), (4, 3)]),
+            p14_hand2=(4, [(1, (0, 1, 2))]),
+            p14_hand3=(4, [(1, (0, 1, 2))]),
+        )
+        apas = doa3_worker._requests(cat)
+        # req 9 (delta 2) must be omitted because ns1 == 2 -> max valid pose is 2
+        self.assertEqual(apas[1]["mapping"], [(0, 0), (1, 1), (2, 1), (102, 2)])
+        # req 4 (delta 3) must be omitted because ns3 == 2 -> max valid pose is 2
+        self.assertEqual(apas[2]["mapping"], [(0, 0), (1, 0), (2, 1)])
+
 
 if __name__ == "__main__":
     unittest.main()
