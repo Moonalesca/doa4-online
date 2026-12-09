@@ -978,6 +978,7 @@ def test_stage_default_changelog(root):
 DSTAGE = os.path.join(TOOLS, "doa2u_stage.py")
 GBC = os.path.join(TOOLS, "game_bytes_check.py")
 IMPORTER = os.path.join(TOOLS, "doa2u_importer")
+DOA3_IMPORTER = os.path.join(TOOLS, "doa3_importer")
 # the nine derived templates (tools/doa2u_importer/data/templates.json), written out here so a misread table shows
 TEMPLATES = ("model-template.tpr", "native-8216f2a4.bin", "native-822a9fbc.bin", "native-822aab6c.bin",
              "native-82c2b2b0.bin", "native-82c434b0.bin", "native-82c44a30.bin", "native-82c47650.bin",
@@ -1053,6 +1054,10 @@ def importer_files():
         "doa2u_importer/data/version.json": b"{\"conversion_version\": 7, \"library_version\": 9}",
         "doa2u_importer/__pycache__/cli.cpython-314.pyc": b"pyc",
         "doa2u_importer/data/__pycache__/x.pyc": b"pyc",
+        "doa3_importer/__init__.py": b"# doa3 importer stand-in\n",
+        "doa3_importer/__main__.py": b"# doa3 main\n",
+        "doa3_importer/data/version.json": b"{\"conversion_version\": 1, \"library_version\": 1}",
+        "doa3_importer/__pycache__/main.cpython-314.pyc": b"pyc",
     }
 
 
@@ -1084,8 +1089,10 @@ def dstage(root, ed=None, imp=None, out_name="doa2u", importer=True):
     if importer:  # OP-SDD39 (B m3): the stage copies the files git tracks, so the fixture's folder is a repository
         git_track(imp_dir)
     out = os.path.join(root, out_name)
-    # --importer names the package folder itself, as its default tools/doa2u_importer does
-    args = ["--editor", ed_dir, "--out", out] + (["--importer", os.path.join(imp_dir, "doa2u_importer")] if importer else [])
+    # --importer and --doa3-importer name the package folders themselves, as their defaults tools/doa*_importer do
+    args = ["--editor", ed_dir, "--out", out] + (
+        ["--importer", os.path.join(imp_dir, "doa2u_importer"),
+         "--doa3-importer", os.path.join(imp_dir, "doa3_importer")] if importer else [])
     code, text = run(DSTAGE, *args)
     return code, text, out
 
@@ -1186,13 +1193,19 @@ def test_doa2u_stage_default_importer(root):
     vp = os.path.join(out, "importer", "doa2u_importer", "data", "version.json")
     src = read(os.path.join(IMPORTER, "data", "version.json"))
     check(os.path.isfile(vp) and read(vp) == src, f"doa2u_stage: version.json is the repository's, byte for byte")
-    # OP-SDD39 (B m3): the files git tracks under tools/doa2u_importer (listed here by git itself)
-    tracked = subprocess.run(["git", "-C", IMPORTER, "ls-files", "-z", "--", "."], capture_output=True,
-                             check=True).stdout.decode("utf-8").split("\0")
-    want = {"importer/doa2u_importer/" + r: read(os.path.join(IMPORTER, *r.split("/"))) for r in tracked if r}
+    vp3 = os.path.join(out, "importer", "doa3_importer", "data", "version.json")
+    src3 = read(os.path.join(DOA3_IMPORTER, "data", "version.json"))
+    check(os.path.isfile(vp3) and read(vp3) == src3, f"doa2u_stage: doa3 version.json is the repository's, byte for byte")
+    # OP-SDD39 (B m3): the files git tracks under tools/doa2u_importer and tools/doa3_importer (listed here by git itself)
+    tracked2 = subprocess.run(["git", "-C", IMPORTER, "ls-files", "-z", "--", "."], capture_output=True,
+                              check=True).stdout.decode("utf-8").split("\0")
+    tracked3 = subprocess.run(["git", "-C", DOA3_IMPORTER, "ls-files", "-z", "--", "."], capture_output=True,
+                              check=True).stdout.decode("utf-8").split("\0")
+    want = {"importer/doa2u_importer/" + r: read(os.path.join(IMPORTER, *r.split("/"))) for r in tracked2 if r}
+    want.update({"importer/doa3_importer/" + r: read(os.path.join(DOA3_IMPORTER, *r.split("/"))) for r in tracked3 if r})
     got = {r: d for r, d in tree_files(out).items() if r.startswith("importer/")}
     check(len(want) > 20 and sorted(got) == sorted(want) and all(got[r] == want[r] for r in want),
-          f"doa2u_stage: importer/ is what git tracks of tools/doa2u_importer: {sorted(set(got) ^ set(want))}")
+          f"doa2u_stage: importer/ is what git tracks of tools/doa2u_importer and tools/doa3_importer: {sorted(set(got) ^ set(want))}")
 
 
 def test_doa2u_stage_untracked_left_out(root):
@@ -1207,7 +1220,8 @@ def test_doa2u_stage_untracked_left_out(root):
     write(os.path.join(imp_dir, "doa2u_importer", "stray.bin"), b"an untracked file (game bytes, say)")
     write(os.path.join(imp_dir, "doa2u_importer", "data", "run.log"), b"an ignored file")
     out = os.path.join(root, "doa2u")
-    code, text = run(DSTAGE, "--editor", ed_dir, "--out", out, "--importer", os.path.join(imp_dir, "doa2u_importer"))
+    code, text = run(DSTAGE, "--editor", ed_dir, "--out", out, "--importer", os.path.join(imp_dir, "doa2u_importer"),
+                     "--doa3-importer", os.path.join(imp_dir, "doa3_importer"))
     got = tree_files(out)
     want = want_stage(editor_files(), imp)
     check(code == 0 and sorted(got) == sorted(want),

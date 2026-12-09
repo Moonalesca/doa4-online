@@ -58,11 +58,15 @@ sys.dont_write_bytecode = True  # the import below must not leave tools/__pycach
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the script's folder off the path
 import doa2u_stage  # noqa: E402  (template_names(): OP-SDD39 B m1)
 
-GAME_DATA = re.compile(r".*\.(xex|afs|sfd|dat)", re.IGNORECASE)
+GAME_DATA = re.compile(r".*\.(xex|xbe|afs|sfd|dat)", re.IGNORECASE)
 DOA2U = "doa2u"
 DOA2U_PYTHON = "engine/_internal/python/python.exe"  # the game starts the importer with it (doa4_doa2u_import_flow.cpp)
 MIN_GAME_BYTES = 1 << 30  # a check report's game side must hold at least this much (the real one is about 8.3 GB)
 GAME_SIDE_NAMES = ("default.xex", "chrtwo.afs", "datadvd.afs")  # a check report's game files must include these
+DOA3_IMPORTER_PREFIX = "importer/doa3_importer/"
+DOA3_MAIN = "importer/doa3_importer/__main__.py"
+DOA3_VERSION_JSON = "importer/doa3_importer/data/version.json"
+DOA3_GAME_SIDE_NAMES = ("loadfile.afs",)  # also required when importer/doa3_importer/ is staged
 # the pinned third-party list a check report must have used (R2-2): the repository's, beside this script
 THIRD_PARTY_LIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "doa2u_third_party.json")
 
@@ -240,13 +244,19 @@ def check_doa2u(tree, report, min_game_bytes=MIN_GAME_BYTES):
         if "__pycache__" in rel.split("/"):
             raise Refused(f"{DOA2U}/{rel}: a __pycache__ file is never staged")
         if GAME_DATA.fullmatch(rel.rsplit("/", 1)[-1]):
-            raise Refused(f"{DOA2U}/{rel}: game data (*.xex, *.afs, *.sfd, *.dat) is never staged")
+            raise Refused(f"{DOA2U}/{rel}: game data (*.xex, *.xbe, *.afs, *.sfd, *.dat) is never staged")
         # OP-SDD39 (B m1): an installed doa2u/ holds the nine templates the importer derives from the player's DOA4
         if rel.rsplit("/", 1)[-1].lower() in templates:
             raise Refused(f"{DOA2U}/{rel}: a derived template name (game data the importer writes on the player's PC) "
                           f"is never staged")
     if not any(rel == DOA2U_PYTHON for rel, _s, _h in listing):
         raise Refused(f"{DOA2U}/{DOA2U_PYTHON}: missing (the game starts the DOA2U importer with it)")
+    has_doa3 = (os.path.isdir(os.path.join(tree, "importer", "doa3_importer"))
+                or any(rel.startswith(DOA3_IMPORTER_PREFIX) for rel, _s, _h in listing))
+    if has_doa3:
+        if not any(rel == DOA3_MAIN for rel, _s, _h in listing):
+            raise Refused(f"{DOA2U}/{DOA3_MAIN}: missing (required when importer/doa3_importer/ is staged)")
+        check_doa3_version(tree)
     try:
         with open(report, encoding="utf-8") as f:
             rep = json.load(f)
@@ -286,10 +296,13 @@ def check_doa2u(tree, report, min_game_bytes=MIN_GAME_BYTES):
     # OP-SDD39 (B m2): bound by name too, not only by size: DOA4's two files the templates come from and DOA2U's main
     # archive must be among the game files read (base names, any case)
     have = {str(p).replace(chr(92), "/").rsplit("/", 1)[-1].lower() for p, _s in game}
-    lack = [n for n in GAME_SIDE_NAMES if n not in have]
+    required_names = GAME_SIDE_NAMES + (DOA3_GAME_SIDE_NAMES if has_doa3 else ())
+    lack = [n for n in required_names if n not in have]
     if lack:
+        what = ("DOA4's default.xex and chrtwo.afs, DOA2U's datadvd.afs, and DOA3's loadfile.afs"
+                if has_doa3 else "DOA4's default.xex and chrtwo.afs and DOA2U's datadvd.afs")
         raise Refused(f"--doa2u-check {report}: the check's game files lack {', '.join(lack)} (the check must read "
-                      f"DOA4's default.xex and chrtwo.afs and DOA2U's datadvd.afs)")
+                      f"{what})")
     if game_bytes < min_game_bytes:
         raise Refused(f"--doa2u-check {report}: the check's game side is {game_bytes} bytes, under {min_game_bytes} "
                       f"(the player's DOA4 and DOA2U files)")
@@ -334,6 +347,24 @@ def library_version(tree):
     if type(value) is not int or value < 1:
         raise Refused(f"{DOA2U}/{VERSION_JSON}: library_version {value!r} is not an integer of at least 1")
     return value
+
+
+def check_doa3_version(tree):
+    """doa3_importer/data/version.json's library_version and conversion_version: positive ints (bool refused)."""
+    path = os.path.join(tree, *DOA3_VERSION_JSON.split("/"))
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError, TypeError) as e:
+        raise Refused(f"{DOA2U}/{DOA3_VERSION_JSON}: not readable ({type(e).__name__}: {e})")
+    if not isinstance(data, dict):
+        raise Refused(f"{DOA2U}/{DOA3_VERSION_JSON}: expected a JSON object")
+    for key in ("library_version", "conversion_version"):
+        if key not in data:
+            raise Refused(f"{DOA2U}/{DOA3_VERSION_JSON}: missing {key}")
+        value = data[key]
+        if type(value) is not int or value < 1:
+            raise Refused(f"{DOA2U}/{DOA3_VERSION_JSON}: {key} {value!r} is not an integer of at least 1")
 
 
 def entry_names(listing):
