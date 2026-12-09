@@ -1254,6 +1254,20 @@ void MenuDialog::DrawSpeakerSettings() {
 }
 
 void MenuDialog::DrawControlsTab() {
+  // Poll the selected pad before any CollapsingHeader so pad_connected_ and Free Camera pad listens stay active
+  // even when the Controller section is collapsed.
+  if (rex::netplay::IHidTitleControl* hid = HidControl()) {
+    const rex::netplay::RawPadReading reading = hid->GetRawPadState(static_cast<uint32_t>(slot_));
+    if (reading.status != rex::netplay::RawPadStatus::kBusy) {  // busy: keep last frame's answer
+      pad_connected_ = reading.status == rex::netplay::RawPadStatus::kOk;
+      if (pad_connected_ && listen_ == Listen::kPad) {
+        PollPadListen(reading.state);
+      } else if (pad_connected_ && listen_ == Listen::kFreeCamPad) {
+        PollFreeCamPadListen(reading.state);
+      }
+    }
+  }
+
   if (ImGui::CollapsingHeader("Controller", ImGuiTreeNodeFlags_DefaultOpen)) {
     DrawPadSection();
     ImGui::Spacing();
@@ -1322,13 +1336,8 @@ void MenuDialog::DrawPadSection() {
 
   const rex::netplay::RawPadReading reading =
       hid ? hid->GetRawPadState(static_cast<uint32_t>(slot_)) : rex::netplay::RawPadReading{};
-  if (reading.status != rex::netplay::RawPadStatus::kBusy) {  // busy: keep last frame's answer
+  if (reading.status != rex::netplay::RawPadStatus::kBusy) {  // refresh if Player slot radio changed this frame
     pad_connected_ = reading.status == rex::netplay::RawPadStatus::kOk;
-    if (pad_connected_ && listen_ == Listen::kPad) {
-      PollPadListen(reading.state);
-    } else if (pad_connected_ && listen_ == Listen::kFreeCamPad) {
-      PollFreeCamPadListen(reading.state);
-    }
   }
   const bool connected = pad_connected_ && reading.status == rex::netplay::RawPadStatus::kOk;
   if (!pad_connected_) {

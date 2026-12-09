@@ -243,6 +243,27 @@ void TestProfilePointerChangeRetriggersLoad() {
   CHECK(mem.ReadU8(kProfileB + as::kProfileAgeOffset) == 33);
 }
 
+void TestLiveEscRequestClearsStalePendingSave() {
+  FakeGuest mem;
+  mem.WriteBe32(as::kProfilePtrAddr, kProfileA);
+  mem.WriteU8(kProfileA + as::kProfileAgeOffset, 17);
+  doa4::GuestBytes g = mem.View();
+
+  as::SyncState st;
+  st.ApplyFrame(g, false, false, 0);
+
+  // Player edits in-game Options Age to 50 -> queues pending_save_ = 50.
+  mem.WriteU8(kProfileA + as::kProfileAgeOffset, 50);
+  CHECK(st.NoteOptionsAge(g, false) == uint8_t(50));
+
+  // Before UiTick drains pending_save_, player drags ESC Age slider to 72 -> must supersede stale 50.
+  st.RequestLiveAge(72);
+  CHECK(!st.TakePendingSave().has_value());
+  const as::FrameStep step = st.ApplyFrame(g, false, true, 72);
+  CHECK(step.wrote_game_age == uint8_t(72));
+  CHECK(mem.ReadU8(kProfileA + as::kProfileAgeOffset) == 72);
+}
+
 void TestSameAddressSaveLoadOverwriteRealigns() {
   // Case A: ESC has Age=60; ups.dat later overwrites the SAME profile buffer with 17 -> re-pushes 60.
   {
@@ -294,6 +315,7 @@ int main() {
   TestSessionActiveIsolation();
   TestProfilePointerChangeRetriggersLoad();
   TestSameAddressSaveLoadOverwriteRealigns();
+  TestLiveEscRequestClearsStalePendingSave();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;

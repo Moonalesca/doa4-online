@@ -52,6 +52,7 @@ void SyncState::Reset() {
 }
 
 void SyncState::RequestLiveAge(int esc_wanted_age) {
+  pending_save_.store(0u, std::memory_order_release);  // newer ESC edit supersedes any unconsumed Options/load save
   live_request_.store(int(ClampGameAge(esc_wanted_age)), std::memory_order_release);
 }
 

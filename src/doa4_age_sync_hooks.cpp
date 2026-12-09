@@ -57,13 +57,16 @@ void OnFrame(uint8_t* base) {
   }
 }
 
+void OnOptionsStep(uint8_t* base) {
+  if (!base || SessionActive()) return;
+  if (const std::optional<uint8_t> noted = GlobalState().NoteOptionsAge(Guest(base), false)) {
+    REXLOG_INFO("[doa4][AGE] in-game Options age changed -> {} (queued for ESC)", *noted);
+  }
+}
+
 }  // namespace doa4::age_sync
 
 REX_HOOK_RAW(sub_8251E1C8) {
   __imp__sub_8251E1C8(ctx, base);
-  if (doa4::np::Online() || doa4::np::Replaying()) return;
-  const doa4::GuestBytes g{[base](uint32_t a) { return base[a]; }, [base](uint32_t a, uint8_t v) { base[a] = v; }};
-  if (const std::optional<uint8_t> noted = doa4::age_sync::GlobalState().NoteOptionsAge(g, false)) {
-    REXLOG_INFO("[doa4][AGE] in-game Options age changed -> {} (queued for ESC)", *noted);
-  }
+  doa4::age_sync::OnOptionsStep(base);
 }
