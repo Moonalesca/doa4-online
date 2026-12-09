@@ -87,7 +87,7 @@ np_transport | tests/host/np_transport_host_test.cpp src/net/np_transport.cpp sr
 np_vsm | tests/host/np_vsm_host_test.cpp src/net/np_vsm_pure.cpp | -D_GLIBCXX_ASSERTIONS
 np_wire | tests/host/np_wire_host_test.cpp src/net/np_wire.cpp | -D_GLIBCXX_ASSERTIONS
 online_item_block | tests/host/online_item_block_host_test.cpp |
-online_view | tests/host/online_view_host_test.cpp src/doa4_online_view.cpp src/net/np_rules.cpp src/net/np_wire.cpp | -D_GLIBCXX_ASSERTIONS
+online_view | tests/host/online_view_host_test.cpp src/doa4_online_view.cpp src/doa4_doa3_import_flow.cpp src/doa4_doa2u_import_flow.cpp src/doa4_doa2u_import_runner.cpp src/doa4_doa2u_importer_get.cpp src/doa4_doa2u_import_swap.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp src/net/np_rules.cpp src/net/np_wire.cpp | -D_GLIBCXX_ASSERTIONS
 overlay_paint | tests/host/overlay_paint_host_test.cpp |
 pad_box | tests/host/pad_box_host_test.cpp src/doa4_pad_box.cpp | -D_GLIBCXX_ASSERTIONS
 pad_menu | tests/host/pad_menu_host_test.cpp src/doa4_pad_menu.cpp | -D_GLIBCXX_ASSERTIONS

@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "doa4_doa2u_import_view.h"
+#include "doa4_doa3_import_view.h"
 #include "doa4_photo_win.h"
 #include "doa4_setup_win.h"
 #include "doa4_suits_import_view.h"
@@ -55,7 +56,7 @@ SetupDialog::SetupDialog(rex::ui::IUISystem* ui, SetupHost host)
       host_(std::move(host)),
       flow_(MakeEffects()),
       test_(setup::ParseTestScript(std::getenv("DOA4_SETUP_TEST"))) {
-  if ((test_.active() || test_.doax2_active() || test_.doa2u_active()) && host_.log) {
+  if ((test_.active() || test_.doax2_active() || test_.doa2u_active() || test_.doa3_active()) && host_.log) {
     host_.log("test script active (DOA4_SETUP_TEST)");
   }
   if (host_.mode == SetupHost::Mode::kSuitsOffer && test_.active() && host_.log) {
@@ -63,6 +64,9 @@ SetupDialog::SetupDialog(rex::ui::IUISystem* ui, SetupHost host)
   }
   if (host_.mode == SetupHost::Mode::kDoa2uOffer && (test_.active() || test_.doax2_active()) && host_.log) {
     host_.log("test script: the DOA4 and DOAX2 parts are ignored in the DOA2U offer");
+  }
+  if (host_.mode == SetupHost::Mode::kDoa3Offer && (test_.active() || test_.doax2_active()) && host_.log) {
+    host_.log("test script: the DOA4 and DOAX2 parts are ignored in the DOA3 offer");
   }
   game_folder_ = host_.current;
 }
@@ -207,6 +211,27 @@ void SetupDialog::FinishDoa2uOffer(bool skip) {
   host_.defer(skip ? host_.doa2u_skip : host_.doa2u_again);
 }
 
+// kDoa3Offer: the last DOA3 import did not finish. Both buttons go on into the game; the import runs in the background.
+void SetupDialog::DrawDoa3Offer() {
+  Wrapped(nullptr, std::string(doa3_import::kSectionTitle));
+  doa3_import::DrawDoa3ChosenLine(*host_.doa3);
+  const std::string note = host_.doa3->DownloadNote();
+  if (!note.empty()) Wrapped(nullptr, note);
+  ImGui::Spacing();
+  ImGui::BeginDisabled(host_.doa3->source().empty());  // no saved source: only the second button
+  if (ImGui::Button(std::string(doa3_import::kOfferAgainButton).c_str())) FinishDoa3Offer(false);
+  ImGui::EndDisabled();
+  ImGui::SameLine();
+  if (ImGui::Button(std::string(doa3_import::kOfferSkipButton).c_str())) FinishDoa3Offer(true);
+}
+
+void SetupDialog::FinishDoa3Offer(bool skip) {
+  if (finish_requested_) return;
+  finish_requested_ = true;
+  if (host_.log) host_.log(skip ? "DOA3 offer: start without DOA3 costumes" : "DOA3 offer: import again");
+  host_.defer(skip ? host_.doa3_skip : host_.doa3_again);
+}
+
 // The scripted run: choose, (for an image) change the target, extract. Stops
 // at the first refusal; the log says why.
 void SetupDialog::RunTestScript() {
@@ -226,6 +251,24 @@ void SetupDialog::RunTestScript() {
         host_.log(*skip ? "test: doa2u=skip: Start without DOA2U costumes" : "test: doa2u=again: Import the DOA2U costumes again");
       }
       FinishDoa2uOffer(*skip);
+    }
+    return;
+  }
+  // The DOA3 offer: its doa3= step presses one of the two buttons, through FinishDoa3Offer.
+  if (host_.mode == SetupHost::Mode::kDoa3Offer && host_.doa3 &&
+      (test_.active() || test_.doax2_active() || test_.doa2u_active() || test_.doa3_active())) {
+    if (test_doa3_done_) return;
+    test_doa3_done_ = true;
+    const std::optional<bool> skip = setup::Doa3OfferPress(test_);
+    if (!skip) {
+      if (host_.log) host_.log("test: no doa3= step: the DOA3 offer waits");
+    } else if (!*skip && host_.doa3->source().empty()) {
+      if (host_.log) host_.log("test: doa3=again: no saved source (the button is disabled): the DOA3 offer waits");
+    } else {
+      if (host_.log) {
+        host_.log(*skip ? "test: doa3=skip: Start without DOA3 costumes" : "test: doa3=again: Import the DOA3 costumes again");
+      }
+      FinishDoa3Offer(*skip);
     }
     return;
   }
@@ -263,7 +306,8 @@ void SetupDialog::RunTestScript() {
       }
     }
   }
-  if (!test_.active() || host_.mode == SetupHost::Mode::kSuitsOffer || host_.mode == SetupHost::Mode::kDoa2uOffer) {
+  if (!test_.active() || host_.mode == SetupHost::Mode::kSuitsOffer || host_.mode == SetupHost::Mode::kDoa2uOffer ||
+      host_.mode == SetupHost::Mode::kDoa3Offer) {
     return;  // the offers have no DOA4 part (no done callback)
   }
   if (flow_.stage() == Stage::kChoose && !test_started_) {
@@ -319,6 +363,11 @@ void SetupDialog::OnDraw(ImGuiIO& io) {
                                  ImGuiWindowFlags_AlwaysAutoResize;
   if (host_.mode == SetupHost::Mode::kDoa2uOffer && host_.doa2u) {
     if (ImGui::Begin("Dead or Alive 4 - DOA2U costumes##doa4_setup", nullptr, flags)) DrawDoa2uOffer();
+    ImGui::End();
+    return;
+  }
+  if (host_.mode == SetupHost::Mode::kDoa3Offer && host_.doa3) {
+    if (ImGui::Begin("Dead or Alive 4 - DOA3 costumes##doa4_setup", nullptr, flags)) DrawDoa3Offer();
     ImGui::End();
     return;
   }

@@ -109,6 +109,10 @@
 #include "doa4_doa2u_import_flow.h"
 #include "doa4_doa2u_import_swap.h"
 #include "doa4_doa2u_select.h"
+#include "doa4_doa3_import_disc.h"
+#include "doa4_doa3_import_flow.h"
+#include "doa4_doa3_import_swap.h"
+#include "doa4_doa3_import_view.h"
 #include "doa4_random_costume_slot.h"
 #include "doa4_library.h"
 #include "doa4_library_layout.h"
@@ -526,12 +530,19 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     needs_setup_ = true;
     OpenSetup(doa4::SetupHost::Mode::kDoa2uOffer, "", nullptr);
   }
-  // X2's offer ended (ResumeFromSetup has closed its screen): the DOA2U offer when it is due, else the start goes on.
+  // X2's offer ended (ResumeFromSetup has closed its screen): the DOA2U offer (or DOA3 if only DOA3 is due), else the
+  // start goes on. If both are pending, DOA2U runs first and DOA3 stays pending for the next launch or Extras.
   void OfferDoa2uOrResume(const std::filesystem::path& game_root) {
-    if (Doa2uOfferDue()) {
-      OpenDoa2uOffer(game_root);
-    } else {
-      FinishStartSetup(game_root);
+    switch (doa4::online_view::PickStartupImportOffer(Doa2uOfferDue(), Doa3OfferDue())) {
+      case doa4::online_view::StartupOffer::kDoa2u:
+        OpenDoa2uOffer(game_root);
+        break;
+      case doa4::online_view::StartupOffer::kDoa3:
+        OpenDoa3Offer(game_root);
+        break;
+      case doa4::online_view::StartupOffer::kNone:
+        FinishStartSetup(game_root);
+        break;
     }
   }
   void FinishStartSetup(const std::filesystem::path& game_root) {
@@ -577,6 +588,87 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
           user_data_, ExeFolder(), pin ? std::optional<int>(pin->library_version) : std::nullopt);
     }
     doa4::MenuHost::Doa2uImportInfo info = doa2u_info_;
+    info.game_root = SuitsGameRoot();
+    info.user_data = user_data_;
+    info.exe_folder = ExeFolder();
+    return info;
+  }
+
+  // ---- The DOA3 one-pick import (doa4_doa3_import_flow.h; Esc -> Extras + unfinished-import offer only per Q1=A) ----
+  doa4::doa3_import::Flow* EnsureDoa3Flow() {
+    if (doa3_flow_) return doa3_flow_.get();
+    doa4::doa3_import::Effects fx;
+    fx.pick_iso = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
+      return doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive 3 disc image");
+    };
+    fx.pick_folder = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
+      return doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the DOA3 folder");
+    };
+    fx.start_job = doa4::doa3_import::StartChildJob;
+    fx.extract_disc = [](const std::filesystem::path& image, const std::filesystem::path& target,
+                         std::function<bool()> cancelled, std::function<void(uint64_t, uint64_t)> progress) {
+      return doa4::doa3_import::ExtractDoa3Files(image, target, std::move(cancelled), std::move(progress));
+    };
+    fx.run_async = [this](std::function<void()> work) {
+      if (doa3_worker_.joinable()) doa3_worker_.join();
+      doa3_worker_ = std::thread(std::move(work));
+    };
+    fx.post = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
+    fx.save_pending = [this](bool pending) { return SaveDoa3ImportPending(pending); };
+    fx.save_source = [this](const std::filesystem::path& source) { return SaveDoa3Source(source); };
+    fx.swap_done = [this] { return doa3_swap_done_.load(); };
+    fx.log = [](const std::string& line) { REXLOG_INFO("[doa4][DOA3-IMPORT] {}", line); };
+    fx.pin = doa4::doa2u_importer::GameReleasePin();
+    fx.get_importer = [](const auto& exe, const auto& pin, const auto& c, const auto& p) {
+      return doa4::doa2u_importer::GetImporter(exe, pin, doa4::doa2u_importer::GameDeps(), c, p);
+    };
+    fx.exe_folder = ExeFolder();
+    doa3_flow_ = std::make_unique<doa4::doa3_import::Flow>(std::move(fx));
+    return doa3_flow_.get();
+  }
+
+  bool Doa3ImportBusy() const { return doa3_flow_ && doa3_flow_->busy(); }
+
+  bool Doa3OfferDue() {
+    return HasUIWindow() && doa4::doa3_import::DecideStartup(Doa2uLobby(),
+                                                              rex::cvar::Query<bool>("doa4_doa3_import_pending"),
+                                                              first_run_shown_)
+                                .offer;
+  }
+
+  void OpenDoa3Offer(const std::filesystem::path& game_root) {
+    REXLOG_INFO("[doa4][SETUP] setup screen: DOA3 offer");
+    EnsureDoa3Flow()->SetSource(doa4::PathFromUtf8(rex::cvar::Query<std::string>("doa4_doa3_source")));
+    setup_resume_ = [this, game_root] { FinishStartSetup(game_root); };
+    needs_setup_ = true;
+    OpenSetup(doa4::SetupHost::Mode::kDoa3Offer, "", nullptr);
+  }
+
+  void EndDoa3Import() {
+    if (!doa3_flow_) return;
+    const bool busy = doa3_flow_->busy();
+    if (busy) REXLOG_INFO("[doa4][DOA3-IMPORT] import busy at shutdown: cancelling");
+    const bool ended = doa3_flow_->Shutdown(kDoa2uShutdownBound);
+    if (doa3_worker_.joinable()) {
+      if (ended) {
+        doa3_worker_.join();
+      } else {
+        doa3_worker_.detach();
+        REXLOG_WARN("[doa4][DOA3-IMPORT] the import's worker did not end within {} ms: detached",
+                    kDoa2uShutdownBound.count());
+      }
+    }
+    doa3_flow_.reset();
+    if (busy) REXLOG_INFO("[doa4][DOA3-IMPORT] import stopped at shutdown (pending stays set: the next start offers it)");
+  }
+
+  doa4::MenuHost::Doa3ImportInfo Doa3MenuInfo() {
+    if (!doa3_notes_ready_ && doa3_swap_done_.load()) {
+      doa3_notes_ready_ = true;
+      doa3_info_.swap_problem = doa3_swap_problem_;
+      doa3_info_.reimport_note = doa4::doa3_import::ReimportNote(user_data_, ExeFolder());
+    }
+    doa4::MenuHost::Doa3ImportInfo info = doa3_info_;
     info.game_root = SuitsGameRoot();
     info.user_data = user_data_;
     info.exe_folder = ExeFolder();
@@ -686,6 +778,19 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         ResumeFromSetup();
       };
     }
+    if (mode == doa4::SetupHost::Mode::kDoa3Offer) {
+      host.doa3 = EnsureDoa3Flow();  // the DOA3 offer only (Q1=A: omitted from kFirstRun)
+      host.doa3_again = [this] {     // "Import the DOA3 costumes again": the saved source, in the background
+        if (doa3_flow_ && doa4::doa3_import::StartAllowed(Doa2uLobby()) && !Doa2uImportBusy()) {
+          doa3_flow_->Start(game_files_, UserData(), ExeFolder());
+        }
+        ResumeFromSetup();
+      };
+      host.doa3_skip = [this] {  // "Start without DOA3 costumes": pending cleared, not offered again
+        SaveDoa3ImportPending(false);
+        ResumeFromSetup();
+      };
+    }
     setup_open_.store(true, std::memory_order_release);
     setup_.Attach(ui, std::make_unique<doa4::SetupDialog>(ui, std::move(host)));
     StartSetupTestTick();
@@ -747,6 +852,29 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       REXLOG_INFO("[doa4][DOA2U-IMPORT] saved doa4_doa2u_source = {}", text);
     } else {
       REXLOG_WARN("[doa4][DOA2U-IMPORT] could not save doa4_doa2u_source ({})", error);
+    }
+    return error;
+  }
+
+  std::string SaveDoa3ImportPending(bool pending) {
+    const std::string error =
+        doa4::SaveTomlKey(ConfigPath(), "doa4_doa3_import_pending", pending ? "true" : "false");
+    if (error.empty()) {
+      rex::cvar::SetFlagByName("doa4_doa3_import_pending", pending ? "true" : "false");
+      REXLOG_INFO("[doa4][DOA3-IMPORT] saved doa4_doa3_import_pending = {}", pending ? "true" : "false");
+    } else {
+      REXLOG_WARN("[doa4][DOA3-IMPORT] could not save doa4_doa3_import_pending ({})", error);
+    }
+    return error;
+  }
+  std::string SaveDoa3Source(const std::filesystem::path& source) {
+    const std::string text = doa4::Utf8Generic(source);
+    const std::string error = doa4::SaveTomlKey(ConfigPath(), "doa4_doa3_source", doa4::TomlString(text));
+    if (error.empty()) {
+      rex::cvar::SetFlagByName("doa4_doa3_source", text);
+      REXLOG_INFO("[doa4][DOA3-IMPORT] saved doa4_doa3_source = {}", text);
+    } else {
+      REXLOG_WARN("[doa4][DOA3-IMPORT] could not save doa4_doa3_source ({})", error);
     }
     return error;
   }
@@ -959,6 +1087,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     MountCacheDevice(title);
     SetUpTitleWord(title);
     StartDoa2uImportTestSeam();
+    StartDoa3ImportTestSeam();
     SetUpSuits(title);
     doa4_file_readers_log("start-up");
     doa4::rp::OnlineStart(UserData(), session_.has_value());
@@ -1049,6 +1178,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     menu_.Reset();
     EndMenuSuits();
     EndDoa2uImport();
+    EndDoa3Import();
     diag_overlay_.Reset();
     hitbox_overlay_.Reset();
     doa4::freecam::runtime::Shutdown();
@@ -1107,9 +1237,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         OpenSetup(doa4::SetupHost::Mode::kSuitsOffer, "", nullptr);
         return;
       }
-      if (Doa2uOfferDue()) {
-        OpenDoa2uOffer(choice.path);
-        return;
+      switch (doa4::online_view::PickStartupImportOffer(Doa2uOfferDue(), Doa3OfferDue())) {
+        case doa4::online_view::StartupOffer::kDoa2u:
+          OpenDoa2uOffer(choice.path);
+          return;
+        case doa4::online_view::StartupOffer::kDoa3:
+          OpenDoa3Offer(choice.path);
+          return;
+        case doa4::online_view::StartupOffer::kNone:
+          break;
       }
       needs_setup_ = false;
       return;
@@ -1635,6 +1771,28 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                                                                       : std::string("ended at once (see the result)"));
   }
 
+  // ---- the DOA3 import's test seam (DOA4_TEST_DOA3_IMPORT=<source>, mirrors DOA4_TEST_DOA2U_IMPORT) ----
+  void StartDoa3ImportTestSeam() {
+    const char* source = doa4::np::TestSwitch("DOA4_TEST_DOA3_IMPORT");
+    if (!source || !*source) return;
+    if (!doa4::doa3_import::StartAllowed(Doa2uLobby())) {
+      REXLOG_INFO("[doa4][DOA3-IMPORT] TEST SEAM: DOA4_TEST_DOA3_IMPORT={} refused: not a lobby process", source);
+      return;
+    }
+    if (Doa2uImportBusy()) {
+      REXLOG_INFO("[doa4][DOA3-IMPORT] TEST SEAM: DOA4_TEST_DOA3_IMPORT={} refused: {}", source,
+                  doa4::doa2u_import::kBusyText);
+      return;
+    }
+    doa4::doa3_import::Flow* flow = EnsureDoa3Flow();
+    flow->SetSource(std::filesystem::path(source));
+    const bool started = flow->Start(SuitsGameRoot(), UserData(), ExeFolder());
+    REXLOG_INFO("[doa4][DOA3-IMPORT] TEST SEAM: DOA4_TEST_DOA3_IMPORT={}: {}", source,
+                !started ? "refused: " + flow->refusal()
+                : flow->stage() == doa4::doa3_import::Stage::kQueued ? std::string("queued until the swap at start")
+                                                                     : std::string("ended at once (see the result)"));
+  }
+
   // ---- the start-up update notice (update G7, Task 15; doa4_update_notice.h) ----
   // Test seam (inert unless set; one log line each when used; never set by the game or its launcher):
   //   DOA4_TEST_UPDATE_TAG=<tag>    the running tag for the notice and its check, instead of DOA4_RELEASE_TAG
@@ -1906,6 +2064,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     in.suits_import_busy = menu_suits_flow_ && menu_suits_flow_->busy();
     in.suits_restart_pending = suits_restart_pending_;
     in.doa2u_import_busy = Doa2uImportBusy();
+    in.doa3_import_busy = Doa3ImportBusy();
     in.launcher = launcher_;
     in.rpo_line = doa4::rpo::live::TabLine();
     in.retail_room = doa4::rpo::live::CurrentSid() != 0;
@@ -2046,6 +2205,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     SyncCostumeCounts();
     LatchSuitsRestart();
     if (doa2u_flow_) doa2u_flow_->Tick();
+    if (doa3_flow_) doa3_flow_->Tick();
     PollExtrasRequest();
     SaveLanguageChoice();
     PollUpdateNotice();
@@ -2830,6 +2990,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     host.doa2u_import = EnsureDoa2uFlow();
     host.doa2u_lobby = Doa2uLobby();
     host.doa2u_import_info = [this] { return Doa2uMenuInfo(); };
+    host.doa3_import = EnsureDoa3Flow();
+    host.doa3_lobby = Doa2uLobby();
+    host.doa3_import_info = [this] { return Doa3MenuInfo(); };
     host.save_dir = SaveFolder();
     host.backup_root = BackupFolder();
     host.extras = &extras_;
@@ -3130,6 +3293,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   bool doa2u_notes_ready_ = false;
   doa4::MenuHost::Doa2uImportInfo doa2u_info_;
   std::vector<std::string> doa2u_cleanup_notes_;
+  std::unique_ptr<doa4::doa3_import::Flow> doa3_flow_;
+  std::thread doa3_worker_;
+  bool doa3_notes_ready_ = false;
+  doa4::MenuHost::Doa3ImportInfo doa3_info_;
   std::function<void()> setup_resume_;
   std::thread setup_test_tick_;
   std::atomic<bool> setup_test_tick_stop_{false};
@@ -3225,6 +3392,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   std::string suits_swap_problem_;
   std::string doa2u_swap_problem_;
   std::atomic<bool> doa2u_swap_done_{false};
+  std::string doa3_swap_problem_;
+  std::atomic<bool> doa3_swap_done_{false};
   std::string suits_checksum_;
   std::shared_ptr<const doa4::afs::Overlay> title_spr_;
   doa4::tweaks::ProtectFn protect_;
@@ -3334,6 +3503,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (!memory || !guest_ready_) {
       REXLOG_WARN("[doa4][SUITS] no guest memory or file system; swimsuits not loaded");
       doa2u_swap_done_ = true;
+      doa3_swap_done_ = true;
       return;
     }
     doa4::costumes::GuardState guard = doa4::costumes::ReadGuardState(guest_);
@@ -3405,8 +3575,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         REXLOG_WARN("[doa4][DOA2U] the finished import could not be put in place: {}", why);
         doa2u_swap_problem_ = why;  // Task 5 shows it in the Extras note
       }
+      const std::string doa3_why = doa4::doa3_import::CompleteSwapAtStart(
+          UserData(), [](const std::string& line) { REXLOG_INFO("[doa4][DOA3] {}", line); });
+      if (!doa3_why.empty()) {
+        REXLOG_WARN("[doa4][DOA3] the finished import could not be put in place: {}", doa3_why);
+        doa3_swap_problem_ = doa3_why;
+      }
     }
     doa2u_swap_done_ = true;  // whatever the outcome (plan-check S3: a DOA2U Start waits for this)
+    doa3_swap_done_ = true;   // whatever the outcome (a DOA3 Start waits for this)
     const SuitSession suit_state = session ? session_->suit_state : SuitSession::kNone;
     if (session) {
       REXLOG_INFO("[doa4][SUITS] session: the hand-off says swimsuits {}", doa4::np::rules::SuitSessionName(suit_state));
