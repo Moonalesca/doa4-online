@@ -1,0 +1,2276 @@
+{
+ "format": 1,
+ "recipes": [
+  {
+   "source": {
+    "asset": "zac00",
+    "character": 0,
+    "doa3_character": 0,
+    "internal_index": 0,
+    "menu_costume": 1,
+    "xpr_sha256": "7f108943f26abcbab1bd737c4e13b80858b751ec4730c5e4a6bcdcd571fe82dc",
+    "cat_sha256": "9177bf17c668d7abc4fd68c234b897e56a5e2a64c15c1711eaafa8ce76f5e81a"
+   },
+   "target": {
+    "character": 0,
+    "costume": 0,
+    "asset": "zac00"
+   },
+   "visual_description": "DOA3 Zack costume 1 (zac00).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "zac01",
+    "character": 0,
+    "doa3_character": 0,
+    "internal_index": 1,
+    "menu_costume": 2,
+    "xpr_sha256": "eebcb8c566cecaa866ca61504d971c2d1399b0a743c1ab26008b9695424e6aa8",
+    "cat_sha256": "f3e1ae26fb386b24e4ce79eafbe4e667989ee46b983ec21ddcae6522ba21a83c"
+   },
+   "target": {
+    "character": 0,
+    "costume": 0,
+    "asset": "zac00"
+   },
+   "visual_description": "DOA3 Zack costume 2 (zac01).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "zac02",
+    "character": 0,
+    "doa3_character": 0,
+    "internal_index": 2,
+    "menu_costume": 3,
+    "xpr_sha256": "fff079ec0c54f3e5d70823e45943ac02118d999f8a6d016c2e2b585482571449",
+    "cat_sha256": "fd3b8a72b48480d47dc5de269278811c63e3192b3d430de117e0954eda425190"
+   },
+   "target": {
+    "character": 0,
+    "costume": 0,
+    "asset": "zac00"
+   },
+   "visual_description": "DOA3 Zack costume 3 (zac02).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "zac03",
+    "character": 0,
+    "doa3_character": 0,
+    "internal_index": 3,
+    "menu_costume": 4,
+    "xpr_sha256": "2e51e42f8e61c90f1aa42aedef47f5f304a6eae05b8d6ca34f876c96abaa0d60",
+    "cat_sha256": "5e51210c0b05b36965a0a228157375ca56111749992f585b359eec99db4ca523"
+   },
+   "target": {
+    "character": 0,
+    "costume": 0,
+    "asset": "zac00"
+   },
+   "visual_description": "DOA3 Zack costume 4 (zac03).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "tin00",
+    "character": 1,
+    "doa3_character": 1,
+    "internal_index": 0,
+    "menu_costume": 1,
+    "xpr_sha256": "0fa5c0c1494066cf8567c96842c299e4a353cd6b8dbf444fe8c9520df48ab010",
+    "cat_sha256": "0d178f49407848be2129e5c990a437cd4261dc1d54f8de5f55e5811f62d9c887"
+   },
+   "target": {
+    "character": 1,
+    "costume": 0,
+    "asset": "tin00"
+   },
+   "visual_description": "DOA3 Tina costume 1 (tin00).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "tin01",
+    "character": 1,
+    "doa3_character": 1,
+    "internal_index": 1,
+    "menu_costume": 2,
+    "xpr_sha256": "7aaf8e07eb4d50ebd4657df33dd6d3b0104658bcbb2e40b46123973de6d1e4f6",
+    "cat_sha256": "b38042935797d0b73e85eda1e8f8d72b194d96a67195872bbd856d7a490f901e"
+   },
+   "target": {
+    "character": 1,
+    "costume": 0,
+    "asset": "tin00"
+   },
+   "visual_description": "DOA3 Tina costume 2 (tin01).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "tin02",
+    "character": 1,
+    "doa3_character": 1,
+    "internal_index": 2,
+    "menu_costume": 3,
+    "xpr_sha256": "d5b6e0aaf8b1e351a8e316f0702993a77cc1e94648668e1f2dc591113dc02913",
+    "cat_sha256": "02f1a148a60b4e4a6c09481b00a588e7fd8a001c3651189260363251687e2816"
+   },
+   "target": {
+    "character": 1,
+    "costume": 0,
+    "asset": "tin00"
+   },
+   "visual_description": "DOA3 Tina costume 3 (tin02).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "tin03",
+    "character": 1,
+    "doa3_character": 1,
+    "internal_index": 3,
+    "menu_costume": 4,
+    "xpr_sha256": "c869e899694cd223358d93d51b8191e8e5d681c8b24166478701c4de16db9d6b",
+    "cat_sha256": "d8897002930bad766c0e6fca3d42925e591270397f30fdf66ab3681d6595d24a"
+   },
+   "target": {
+    "character": 1,
+    "costume": 0,
+    "asset": "tin00"
+   },
+   "visual_description": "DOA3 Tina costume 4 (tin03).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "jan00",
+    "character": 2,
+    "doa3_character": 2,
+    "internal_index": 0,
+    "menu_costume": 1,
+    "xpr_sha256": "8dae15f2f42021e5d4beb066ba83eb87aa049611b00b7a2e10b7ca563c02fbb7",
+    "cat_sha256": "d3a6d886f237125c2a373b3342b4e240e43e277172173f4f849ffbb00770e986"
+   },
+   "target": {
+    "character": 2,
+    "costume": 0,
+    "asset": "jan00",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Jann Lee costume 1 (jan00).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "jan01",
+    "character": 2,
+    "doa3_character": 2,
+    "internal_index": 1,
+    "menu_costume": 2,
+    "xpr_sha256": "fe76352b3d29a07b57079e09f8550c8ae4f41a08ce54fcc514a96902c968cb4e",
+    "cat_sha256": "c32f894ca577c129cb1768af146ba8e9224bc674d51bb0026d940dfd37308564"
+   },
+   "target": {
+    "character": 2,
+    "costume": 0,
+    "asset": "jan00",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Jann Lee costume 2 (jan01).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "jan02",
+    "character": 2,
+    "doa3_character": 2,
+    "internal_index": 2,
+    "menu_costume": 3,
+    "xpr_sha256": "b62eddd5e71dfd5fbd3414c9a648b324baa076838391e64a9991b95fafa58aa6",
+    "cat_sha256": "e7229075232a606b78193e9c53717fd3ec2e9506469baf811d4fb24f1efda70b"
+   },
+   "target": {
+    "character": 2,
+    "costume": 0,
+    "asset": "jan00",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Jann Lee costume 3 (jan02).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "jan03",
+    "character": 2,
+    "doa3_character": 2,
+    "internal_index": 3,
+    "menu_costume": 4,
+    "xpr_sha256": "932bdec1c6efd6d00dbf3afd0f646fd13bf33c088c0e7860334e90b670a35db7",
+    "cat_sha256": "7a4370de7d8034ea7547837dd798cf519e0684041200dce22701e687bc0e7f07"
+   },
+   "target": {
+    "character": 2,
+    "costume": 0,
+    "asset": "jan00",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Jann Lee costume 4 (jan03).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "jan04",
+    "character": 2,
+    "doa3_character": 2,
+    "internal_index": 4,
+    "menu_costume": 5,
+    "xpr_sha256": "7bf56c728f5d9c1ea18c8ec2259ed4e1e5f949cedc80b61b07f5a6cb865254e8",
+    "cat_sha256": "b8cb00e62c58f64f43507cceb6dc76036bf6842eac505f1513e3119c93af008b"
+   },
+   "target": {
+    "character": 2,
+    "costume": 0,
+    "asset": "jan00",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Jann Lee costume 5 (jan04).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kte00",
+    "character": 3,
+    "doa3_character": 3,
+    "internal_index": 0,
+    "menu_costume": 1,
+    "xpr_sha256": "d729db4f852aae94b66bf871c48babc728fa2e6f24cf1e2795ac8e580d4c0fe2",
+    "cat_sha256": "6b663cf1e47d1b04e25d5d1079abbfc57141615a092d932250afd2875ecfa369"
+   },
+   "target": {
+    "character": 3,
+    "costume": 0,
+    "asset": "ein00",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Ein costume 1 (kte00).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kte01",
+    "character": 3,
+    "doa3_character": 3,
+    "internal_index": 1,
+    "menu_costume": 2,
+    "xpr_sha256": "b653885e712aa38f4bc591a6ed567beaa5a5456e2d5eae5706041fb658ff5e14",
+    "cat_sha256": "bf8ef2f62d810efa644b99277703c7d39666870037637e6c5e227ee34c8ea244"
+   },
+   "target": {
+    "character": 3,
+    "costume": 0,
+    "asset": "ein00",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Ein costume 2 (kte01).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kte02",
+    "character": 3,
+    "doa3_character": 3,
+    "internal_index": 2,
+    "menu_costume": 3,
+    "xpr_sha256": "0ecb8b462f5d539dbaf81e269dcbcaa701103b43ffee955b20eb5126d95f6f5d",
+    "cat_sha256": "d984a966de665e47ca8ba1c91df7ba32fefce75eff85434265d5b1964ca8500e"
+   },
+   "target": {
+    "character": 3,
+    "costume": 0,
+    "asset": "ein00",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Ein costume 3 (kte02).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "ryu00",
+    "character": 4,
+    "doa3_character": 4,
+    "internal_index": 0,
+    "menu_costume": 1,
+    "xpr_sha256": "835c98278cf74d621b6ed50e8e2cadaec4636a131375539e73543d03b94d08c7",
+    "cat_sha256": "61fc260e47c33846eabadcfdc72b3cafb3590d7c4d15a5eb9cd041e67c663cbc"
+   },
+   "target": {
+    "character": 4,
+    "costume": 0,
+    "asset": "ryu00"
+   },
+   "visual_description": "DOA3 Ryu Hayabusa costume 1 (ryu00).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "ryu01",
+    "character": 4,
+    "doa3_character": 4,
+    "internal_index": 1,
+    "menu_costume": 2,
+    "xpr_sha256": "856cfcdcabf2e98667b11e3b1a4babd7b75d15f045e94562017b57c57ddd2545",
+    "cat_sha256": "eb3253b6291efe3548321a9d152ea43885f207585feede242b096379847b80a0"
+   },
+   "target": {
+    "character": 4,
+    "costume": 0,
+    "asset": "ryu00"
+   },
+   "visual_description": "DOA3 Ryu Hayabusa costume 2 (ryu01).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "ryu02",
+    "character": 4,
+    "doa3_character": 4,
+    "internal_index": 2,
+    "menu_costume": 3,
+    "xpr_sha256": "0a5d317573455eb8fb03452373cb9cd5e1f87df86cec554a67981c7706762163",
+    "cat_sha256": "669d9a585c0d7b9ef826cac2c2cb141a3ad8de076351a7486f41f28d881db78d"
+   },
+   "target": {
+    "character": 4,
+    "costume": 0,
+    "asset": "ryu00"
+   },
+   "visual_description": "DOA3 Ryu Hayabusa costume 3 (ryu02).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "ryu03",
+    "character": 4,
+    "doa3_character": 4,
+    "internal_index": 3,
+    "menu_costume": 4,
+    "xpr_sha256": "8ff6ba21d3910c9a485efa8d370b438857e86d51a466d388db5ea35b3e9e7af9",
+    "cat_sha256": "84dda6527e382785fd15620790c7038515474bd81397f8a0bcf5e0b4cb842c15"
+   },
+   "target": {
+    "character": 4,
+    "costume": 0,
+    "asset": "ryu00"
+   },
+   "visual_description": "DOA3 Ryu Hayabusa costume 4 (ryu03).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kas00",
+    "character": 5,
+    "doa3_character": 5,
+    "internal_index": 0,
+    "menu_costume": 1,
+    "xpr_sha256": "2d048d4c0343c6a50ccd2a362a00980c88b09ee229dc5e6adce24cfc17ecf18d",
+    "cat_sha256": "c287751f21ed8ba13c6fb2a9ec1e3f623eb8c9638a9bf09c4ce7845df1255262"
+   },
+   "target": {
+    "character": 5,
+    "costume": 1,
+    "asset": "kas01",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Kasumi costume 1 (kas00).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kas01",
+    "character": 5,
+    "doa3_character": 5,
+    "internal_index": 1,
+    "menu_costume": 2,
+    "xpr_sha256": "d786e2e9c1d87d6f0fa4f5273a8c4b0a19f2f6c43cb34acac5384a75131f916f",
+    "cat_sha256": "142bfd145fa36c68471ebff4b21c2f427901d911cee2f8a655c047f4855e7801"
+   },
+   "target": {
+    "character": 5,
+    "costume": 1,
+    "asset": "kas01",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Kasumi costume 2 (kas01).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kas02",
+    "character": 5,
+    "doa3_character": 5,
+    "internal_index": 2,
+    "menu_costume": 3,
+    "xpr_sha256": "1b50572a1168ecddaaf3767fbf92a76a39753f40baf05e56ed5da9730e7695f0",
+    "cat_sha256": "00a54908864fe695439b6b1f5d62d361c29425b1ab2d62db5e55cd6e88160b78"
+   },
+   "target": {
+    "character": 5,
+    "costume": 1,
+    "asset": "kas01",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Kasumi costume 3 (kas02).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kas03",
+    "character": 5,
+    "doa3_character": 5,
+    "internal_index": 3,
+    "menu_costume": 4,
+    "xpr_sha256": "592e41a73e671e41b66fbcbe73aeb6064812e63ba62cc21b69c91d827b1d5a48",
+    "cat_sha256": "ae4d41e0c5b94f3d7a352c0f634072e8ad9e002f750d5d0b7b88925c64926e0e"
+   },
+   "target": {
+    "character": 5,
+    "costume": 1,
+    "asset": "kas01",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Kasumi costume 4 (kas03).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kas04",
+    "character": 5,
+    "doa3_character": 5,
+    "internal_index": 4,
+    "menu_costume": 5,
+    "xpr_sha256": "dbea2b5835ce58a4d64f79959907b0e256cd0d3c4df26849683b2a1429f312e5",
+    "cat_sha256": "cc8d420366cfecc1606f4a27b12e0299b96594c54d9c7ca5874b1c02fc26c61b"
+   },
+   "target": {
+    "character": 5,
+    "costume": 1,
+    "asset": "kas01",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Kasumi costume 5 (kas04).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kas05",
+    "character": 5,
+    "doa3_character": 5,
+    "internal_index": 5,
+    "menu_costume": 6,
+    "xpr_sha256": "a4366ec7dcaf53626e0fdfb925ae1c69e8a71ab3d3bf6618d62607670b89df77",
+    "cat_sha256": "f57f15ff03bb2852ee53dd4e333151f0b872779b20e8b664fadcbd296801f0cd"
+   },
+   "target": {
+    "character": 5,
+    "costume": 1,
+    "asset": "kas01",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Kasumi costume 6 (kas05).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kas06",
+    "character": 5,
+    "doa3_character": 5,
+    "internal_index": 6,
+    "menu_costume": 7,
+    "xpr_sha256": "f9968e1b7a96d44fed484936fc746155c32215871a1e33a4d83d8ff63b8263d9",
+    "cat_sha256": "4f26f7b8657118fe337d60b07548970eaf7a5866c941eb39823d554de3a5b78a"
+   },
+   "target": {
+    "character": 5,
+    "costume": 1,
+    "asset": "kas01",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Kasumi costume 7 (kas06).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kas07",
+    "character": 5,
+    "doa3_character": 5,
+    "internal_index": 7,
+    "menu_costume": 8,
+    "xpr_sha256": "5456aed47fd6c72a1d02a0cb021654f9a59a782f7b0a7141d183a131ab068e49",
+    "cat_sha256": "918eeed9c016f3f90a54016720a11b0a31a536839ea0f214b835e04b674d6923"
+   },
+   "target": {
+    "character": 5,
+    "costume": 1,
+    "asset": "kas01",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Kasumi costume 8 (kas07).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kas08",
+    "character": 5,
+    "doa3_character": 5,
+    "internal_index": 8,
+    "menu_costume": 9,
+    "xpr_sha256": "a2062aa97f4c11c95f6e29d886a9e9fafa603c8d295cd7d5489f54247cc0bf8d",
+    "cat_sha256": "fa2bef0007e736b66437c42387219e5d1f4c6a6ddd8d1f90c538af8ffe2619cd"
+   },
+   "target": {
+    "character": 5,
+    "costume": 1,
+    "asset": "kas01",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Kasumi costume 9 (kas08).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kas10",
+    "character": 5,
+    "doa3_character": 5,
+    "internal_index": 10,
+    "menu_costume": 10,
+    "xpr_sha256": "858bd9cb7f55248cde98cad3770abca5d16dd2de81eefba11fa3fa671004aba1",
+    "cat_sha256": "a9f3c1bf7016f4a29df346e908edacb36bec73839f4ccc56636e92cf0653bb99"
+   },
+   "target": {
+    "character": 5,
+    "costume": 1,
+    "asset": "kas01",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Kasumi costume 10 (kas10).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kas11",
+    "character": 5,
+    "doa3_character": 5,
+    "internal_index": 11,
+    "menu_costume": 11,
+    "xpr_sha256": "0dfbeef421c6c205e086983c2fc0bb1b55f38343d4d55fd2cdc0c1e5694a4890",
+    "cat_sha256": "1a443750664d4bd97731f1ffc0658d3018a09023b4530d1b3c6e7b89a398ec94"
+   },
+   "target": {
+    "character": 5,
+    "costume": 1,
+    "asset": "kas01",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Kasumi costume 11 (kas11).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kas12",
+    "character": 5,
+    "doa3_character": 5,
+    "internal_index": 12,
+    "menu_costume": 12,
+    "xpr_sha256": "b949f47ea48694c3e6c0390016fe20809db253857e00b4f7913d4726e8f576f8",
+    "cat_sha256": "860779829475d001739877208e410bcb5b45a24e7780cd4af2977be3a360badc"
+   },
+   "target": {
+    "character": 5,
+    "costume": 1,
+    "asset": "kas01",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Kasumi costume 12 (kas12).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kas13",
+    "character": 5,
+    "doa3_character": 5,
+    "internal_index": 13,
+    "menu_costume": 13,
+    "xpr_sha256": "70d390cf942bc44d324537998ca15d93d9d80eb254db187f34ab6207d1905fb9",
+    "cat_sha256": "19da84f6ba9c48e04dcc1fd7d8d440c1c35e8b8c5c22e67805a6275942b9a5aa"
+   },
+   "target": {
+    "character": 5,
+    "costume": 1,
+    "asset": "kas01",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Kasumi costume 13 (kas13).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kas14",
+    "character": 5,
+    "doa3_character": 5,
+    "internal_index": 14,
+    "menu_costume": 14,
+    "xpr_sha256": "65909ae4cd361afad727c3c0fe89c449409ce24fa39ff9efa70fff87165784ef",
+    "cat_sha256": "5743101505e8f025564e37667e2b1ebc61a1e4e04df2feeabb76ee0b96484d4c"
+   },
+   "target": {
+    "character": 5,
+    "costume": 1,
+    "asset": "kas01",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Kasumi costume 14 (kas14).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kas15",
+    "character": 5,
+    "doa3_character": 5,
+    "internal_index": 15,
+    "menu_costume": 15,
+    "xpr_sha256": "1d00d5625100cb2a60bfdee02ff1d56a2296988695aeb8409d40e0966f99325e",
+    "cat_sha256": "2a70afbd50fbd209f2e82d0de689ac9294db3ab0a9dd266f9907fd919a0ef58f"
+   },
+   "target": {
+    "character": 5,
+    "costume": 1,
+    "asset": "kas01",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Kasumi costume 15 (kas15).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kas16",
+    "character": 5,
+    "doa3_character": 5,
+    "internal_index": 16,
+    "menu_costume": 16,
+    "xpr_sha256": "dfea7c36b9e3f0d7dcaa34492f1c2d3c6e76adc17961703eaa3b321525548fc8",
+    "cat_sha256": "609cf3a2ad036c4cb6eb0eebd0606490333a67d1be4f6caf1ca28c13765c78b6"
+   },
+   "target": {
+    "character": 5,
+    "costume": 1,
+    "asset": "kas01",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Kasumi costume 16 (kas16).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "gen00",
+    "character": 6,
+    "doa3_character": 6,
+    "internal_index": 0,
+    "menu_costume": 1,
+    "xpr_sha256": "cb563af79950e86896d6f1656f731a020dc58086f2b456daca70fddc1fe2fdad",
+    "cat_sha256": "f11d0c5f3954fbc3c61552d38c0de815e7fb5f23440d32f7c5ebdcf6f20a0136"
+   },
+   "target": {
+    "character": 6,
+    "costume": 0,
+    "asset": "gen00"
+   },
+   "visual_description": "DOA3 Gen Fu costume 1 (gen00).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "gen01",
+    "character": 6,
+    "doa3_character": 6,
+    "internal_index": 1,
+    "menu_costume": 2,
+    "xpr_sha256": "d168346287b5aecca24f5402f7cd99fa30c69e01f7d2b2cb66b18c33bfc8f0ff",
+    "cat_sha256": "fbc9280f0bbaf36d023c4d52222fc412a1b9fad0ff5a942443d326a77216be49"
+   },
+   "target": {
+    "character": 6,
+    "costume": 0,
+    "asset": "gen00"
+   },
+   "visual_description": "DOA3 Gen Fu costume 2 (gen01).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "gen02",
+    "character": 6,
+    "doa3_character": 6,
+    "internal_index": 2,
+    "menu_costume": 3,
+    "xpr_sha256": "1d78a69cfdd189e1e00ca349c06e39e048687a6e1837ddc09313929653a8f530",
+    "cat_sha256": "78a3f575d305aeee06aa282e2abe1842d20b8a3d8166939bdf586419ef513678"
+   },
+   "target": {
+    "character": 6,
+    "costume": 0,
+    "asset": "gen00"
+   },
+   "visual_description": "DOA3 Gen Fu costume 3 (gen02).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "gen03",
+    "character": 6,
+    "doa3_character": 6,
+    "internal_index": 3,
+    "menu_costume": 4,
+    "xpr_sha256": "bf930049465541dd5332bfe5d637b70cd2a833279a0fa42fe023827dd7d5d0ff",
+    "cat_sha256": "564b9d192bec0d5b2e4a6e2f7b06e7fb819201c0a40db34bf2824e7eceb9dff8"
+   },
+   "target": {
+    "character": 6,
+    "costume": 0,
+    "asset": "gen00"
+   },
+   "visual_description": "DOA3 Gen Fu costume 4 (gen03).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "hik00",
+    "character": 7,
+    "doa3_character": 7,
+    "internal_index": 0,
+    "menu_costume": 1,
+    "xpr_sha256": "11512b4dfba0e1659ae8a6d82060c3f9ef43a0e52ac012370769ecbc520bf4e8",
+    "cat_sha256": "81d092cf5fa404002e9e56efd0ed48073e8bf08e164d6a00254f608724313cfd"
+   },
+   "target": {
+    "character": 7,
+    "costume": 6,
+    "asset": "hel06"
+   },
+   "visual_description": "DOA3 Helena costume 1 (hik00).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "hik01",
+    "character": 7,
+    "doa3_character": 7,
+    "internal_index": 1,
+    "menu_costume": 2,
+    "xpr_sha256": "832744911c2ef65084b219b4dfba0591101f532cb0ab5b007966370c5d6ad4ed",
+    "cat_sha256": "0d2619b9c5fd3cd012fdeca69efec516a11ecc6dbba8ba14a742818692279be1"
+   },
+   "target": {
+    "character": 7,
+    "costume": 6,
+    "asset": "hel06"
+   },
+   "visual_description": "DOA3 Helena costume 2 (hik01).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "hik02",
+    "character": 7,
+    "doa3_character": 7,
+    "internal_index": 2,
+    "menu_costume": 3,
+    "xpr_sha256": "13283b05760d301ba4bd96094c00a37010b4729660ee345881f0085caf8e2037",
+    "cat_sha256": "aa69c91bfbe331cd3adc23186fad642ed0effc5a64b7b3a6e77d394c075eef38"
+   },
+   "target": {
+    "character": 7,
+    "costume": 6,
+    "asset": "hel06"
+   },
+   "visual_description": "DOA3 Helena costume 3 (hik02).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "hik03",
+    "character": 7,
+    "doa3_character": 7,
+    "internal_index": 3,
+    "menu_costume": 4,
+    "xpr_sha256": "29c966d09937e765e6df43b493409039d35be53a2f1849dbc03aff9b3fe5243d",
+    "cat_sha256": "a3e6f6bb5843dd5e112a50cf38335f05d606da23feaf88c8de09828295ac5f01"
+   },
+   "target": {
+    "character": 7,
+    "costume": 6,
+    "asset": "hel06"
+   },
+   "visual_description": "DOA3 Helena costume 4 (hik03).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "bay01",
+    "character": 8,
+    "doa3_character": 8,
+    "internal_index": 0,
+    "menu_costume": 1,
+    "xpr_sha256": "272c3f75f86cd5fe125aa4358fe2c41448673dd560216a18b5bc8d6f5f5d72fc",
+    "cat_sha256": "a9d31d0cf779318d7db16531fe68736ae1909c5cb22cba01a42025ef4291d148"
+   },
+   "target": {
+    "character": 8,
+    "costume": 0,
+    "asset": "leo00"
+   },
+   "visual_description": "DOA3 Leon costume 1 (bay01).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "bay02",
+    "character": 8,
+    "doa3_character": 8,
+    "internal_index": 1,
+    "menu_costume": 2,
+    "xpr_sha256": "5195807c081c66938194bbe740f5c02d16477780974144d0c5e7b0f6b7a02cb9",
+    "cat_sha256": "73ef743e26096936881c1cc1ad3b1aa2d63f300f363594cbf434dc86980a3e2e"
+   },
+   "target": {
+    "character": 8,
+    "costume": 0,
+    "asset": "leo00"
+   },
+   "visual_description": "DOA3 Leon costume 2 (bay02).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "bay03",
+    "character": 8,
+    "doa3_character": 8,
+    "internal_index": 2,
+    "menu_costume": 3,
+    "xpr_sha256": "3eafee81869502484fb2453417bf09f90ea07af6e1ca434064e4ce278e47ad82",
+    "cat_sha256": "20b0cb0edc79e9fc0d2de5a455d5d34258f845539b8f794c1dbac5c760f8c838"
+   },
+   "target": {
+    "character": 8,
+    "costume": 0,
+    "asset": "leo00"
+   },
+   "visual_description": "DOA3 Leon costume 3 (bay03).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "bay04",
+    "character": 8,
+    "doa3_character": 8,
+    "internal_index": 3,
+    "menu_costume": 4,
+    "xpr_sha256": "5aeb41023a0f50eab35618f3c9ae4ce60aa6c1127f88a9e2174685ce0285e048",
+    "cat_sha256": "12dbbcbd700e61fd7f52fa0a20713d7d5930604ad6b83595e683881e7c74122a"
+   },
+   "target": {
+    "character": 8,
+    "costume": 0,
+    "asset": "leo00"
+   },
+   "visual_description": "DOA3 Leon costume 4 (bay04).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "bay05",
+    "character": 8,
+    "doa3_character": 8,
+    "internal_index": 4,
+    "menu_costume": 5,
+    "xpr_sha256": "ecc6e76230711bb91b6aece4e9f9b433db586d64838c3300eb4e842cd5557bf3",
+    "cat_sha256": "3438b9c1053fb20c64e96b03aa8d8fcc966eeb40d1b9c44904678c16488c4e51"
+   },
+   "target": {
+    "character": 8,
+    "costume": 0,
+    "asset": "leo00"
+   },
+   "visual_description": "DOA3 Leon costume 5 (bay05).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "bas00",
+    "character": 9,
+    "doa3_character": 9,
+    "internal_index": 0,
+    "menu_costume": 1,
+    "xpr_sha256": "f7ebfaffac027d34ec2fa66c0409e5fd313e0c7bea973fb2e741148a46609356",
+    "cat_sha256": "6d71db17720727a0914c6a9784248de636fc74613300da431d2d20cb60448059"
+   },
+   "target": {
+    "character": 9,
+    "costume": 0,
+    "asset": "bas00"
+   },
+   "visual_description": "DOA3 Bass costume 1 (bas00).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "bas01",
+    "character": 9,
+    "doa3_character": 9,
+    "internal_index": 1,
+    "menu_costume": 2,
+    "xpr_sha256": "a1438aa66ed484c68c1151ff98e3cc65779455dd40f6e4709fab582141350845",
+    "cat_sha256": "04eb66ebf189e06e8ed08f3166395fa387ea926a4ba695ca7bdfef6a6aa6b36d"
+   },
+   "target": {
+    "character": 9,
+    "costume": 0,
+    "asset": "bas00"
+   },
+   "visual_description": "DOA3 Bass costume 2 (bas01).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "bas02",
+    "character": 9,
+    "doa3_character": 9,
+    "internal_index": 2,
+    "menu_costume": 3,
+    "xpr_sha256": "f7a395aa91169b03686dedee297f6f271ba74b66c53b33fad27a7649671d75b9",
+    "cat_sha256": "2ef73ec94536782dfa8cccd4fb7ecc9c5806ad1f2b6ed4a82e3309e2e8a76565"
+   },
+   "target": {
+    "character": 9,
+    "costume": 0,
+    "asset": "bas00"
+   },
+   "visual_description": "DOA3 Bass costume 3 (bas02).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "bas03",
+    "character": 9,
+    "doa3_character": 9,
+    "internal_index": 3,
+    "menu_costume": 4,
+    "xpr_sha256": "16876209b5d1f38688b9ad665dc99cdfbe21604153d7774fdabc2f825ef2b627",
+    "cat_sha256": "69a2eb45462d864f1087039a04c68b242910725c7960cf439adc97299fab5a16"
+   },
+   "target": {
+    "character": 9,
+    "costume": 0,
+    "asset": "bas00"
+   },
+   "visual_description": "DOA3 Bass costume 4 (bas03).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "bas04",
+    "character": 9,
+    "doa3_character": 9,
+    "internal_index": 4,
+    "menu_costume": 5,
+    "xpr_sha256": "0dae7cc6784184f5c6d4220b279e4b7ab04a1b9309219737279e22399573bcbd",
+    "cat_sha256": "a8105b1947e753faed7fa27cb74504c2d40a76890eed4174dad8a5c0e4d9ad2d"
+   },
+   "target": {
+    "character": 9,
+    "costume": 0,
+    "asset": "bas00"
+   },
+   "visual_description": "DOA3 Bass costume 5 (bas04).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "nin00",
+    "character": 11,
+    "doa3_character": 11,
+    "internal_index": 0,
+    "menu_costume": 1,
+    "xpr_sha256": "8dcbc01c19c5b020c7751fb7ad9dac2ca1a6b77889cd8267f564546f354520e2",
+    "cat_sha256": "a590d4e57e8fc9d88b6bf9fe68c7f180e03db864b0bb67304582841c5fe814af"
+   },
+   "target": {
+    "character": 11,
+    "costume": 0,
+    "asset": "hyt00"
+   },
+   "visual_description": "DOA3 Hayate costume 1 (nin00).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "nin01",
+    "character": 11,
+    "doa3_character": 11,
+    "internal_index": 1,
+    "menu_costume": 2,
+    "xpr_sha256": "5240a758a5d14a3b07316d524c7b57a968cec40f52a4462efdba4f106c18c446",
+    "cat_sha256": "24288013bb062fa223565fb14069b2b14e2b177208283e7c2ef94fbbcad17034"
+   },
+   "target": {
+    "character": 11,
+    "costume": 0,
+    "asset": "hyt00"
+   },
+   "visual_description": "DOA3 Hayate costume 2 (nin01).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "nin02",
+    "character": 11,
+    "doa3_character": 11,
+    "internal_index": 2,
+    "menu_costume": 3,
+    "xpr_sha256": "3b94a9b020a72a6a8d472506b973638723cbecae2085eb535b0f719f69b6cbd8",
+    "cat_sha256": "fc375a1fffdfef3e4fb2eff12fba7558ace1969f612ad5e278a68124dfa76806"
+   },
+   "target": {
+    "character": 11,
+    "costume": 0,
+    "asset": "hyt00"
+   },
+   "visual_description": "DOA3 Hayate costume 3 (nin02).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "nin03",
+    "character": 11,
+    "doa3_character": 11,
+    "internal_index": 3,
+    "menu_costume": 4,
+    "xpr_sha256": "a563dc87552b96c47908451d9c2ecfcc948a5a5c71349fdf0b3223b1ac5d637a",
+    "cat_sha256": "10510a4ef080031b9396d1958eeacca6cd920602060c3a777f9dfe3ebef99d09"
+   },
+   "target": {
+    "character": 11,
+    "costume": 0,
+    "asset": "hyt00"
+   },
+   "visual_description": "DOA3 Hayate costume 4 (nin03).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "lei00",
+    "character": 12,
+    "doa3_character": 12,
+    "internal_index": 0,
+    "menu_costume": 1,
+    "xpr_sha256": "e4068c5d86b307efddb385c2e1392803b74a075e9d19bbafeae85c1c9eff5957",
+    "cat_sha256": "c588c5528e1914c563ce31405d946945b4819097bc260f2741b657a112893dfd"
+   },
+   "target": {
+    "character": 12,
+    "costume": 1,
+    "asset": "lei01",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Lei Fang costume 1 (lei00).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "lei01",
+    "character": 12,
+    "doa3_character": 12,
+    "internal_index": 1,
+    "menu_costume": 2,
+    "xpr_sha256": "3bfbc3421299de2500cf0d0f1e4cdb0609e731111a188204b94968af43a30815",
+    "cat_sha256": "b9e4d75c078d34edce9dd3d9ab1c661095ac26ed65e2a387115a6f890036db54"
+   },
+   "target": {
+    "character": 12,
+    "costume": 1,
+    "asset": "lei01",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Lei Fang costume 2 (lei01).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "lei02",
+    "character": 12,
+    "doa3_character": 12,
+    "internal_index": 2,
+    "menu_costume": 3,
+    "xpr_sha256": "ef09feed100959f2ca3b4b26727521c03e6337dd76fdbe46e9d1b840b17847f8",
+    "cat_sha256": "a13afd29410b9d10be0da3d63a13464fdc748c4bdc4f5ac6d83f5e5e8616a77a"
+   },
+   "target": {
+    "character": 12,
+    "costume": 1,
+    "asset": "lei01",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Lei Fang costume 3 (lei02).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "lei03",
+    "character": 12,
+    "doa3_character": 12,
+    "internal_index": 3,
+    "menu_costume": 4,
+    "xpr_sha256": "2d07927522fe2e574232fe4b2017749772ef224822c18418d067a8afd31eba27",
+    "cat_sha256": "841df1845bc3a1783ad3d9951de7ee6fd7085f8d67cf993b147d623b914f1fb3"
+   },
+   "target": {
+    "character": 12,
+    "costume": 1,
+    "asset": "lei01",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Lei Fang costume 4 (lei03).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "lei04",
+    "character": 12,
+    "doa3_character": 12,
+    "internal_index": 4,
+    "menu_costume": 5,
+    "xpr_sha256": "cc8f955d875d985e3a77c5a6bfe27efb614d869e1c2ed3cf0c39c97659986de8",
+    "cat_sha256": "f0deb69aa64ffd0d047c9adafa0c92db945dbdecac69dfbce9fa47f48153ae81"
+   },
+   "target": {
+    "character": 12,
+    "costume": 1,
+    "asset": "lei01",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Lei Fang costume 5 (lei04).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "lei05",
+    "character": 12,
+    "doa3_character": 12,
+    "internal_index": 5,
+    "menu_costume": 6,
+    "xpr_sha256": "cf2c5dfc0797e51b9407fc0aded593e064c700da6d4b28a9bb9e8b840266ad34",
+    "cat_sha256": "2fe9fc8d05ab3e2359299a09bdd10ee94ee9c19a383229cd9fa7d6614721fe72"
+   },
+   "target": {
+    "character": 12,
+    "costume": 1,
+    "asset": "lei01",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Lei Fang costume 6 (lei05).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "lei06",
+    "character": 12,
+    "doa3_character": 12,
+    "internal_index": 6,
+    "menu_costume": 7,
+    "xpr_sha256": "ed1a14fc69318bdd367922e1fdbe8fefc706035695f8d019da661ef8db3215b0",
+    "cat_sha256": "f2d28de9ff4ec0da654bb07248cab441a472d1a0ee2eb68f5e84e48d3eae0166"
+   },
+   "target": {
+    "character": 12,
+    "costume": 1,
+    "asset": "lei01",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Lei Fang costume 7 (lei06).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "aya00",
+    "character": 13,
+    "doa3_character": 13,
+    "internal_index": 0,
+    "menu_costume": 1,
+    "xpr_sha256": "5a720c15838d64d24761529c373dd18c78f19251cd6655fefef67619f87851ea",
+    "cat_sha256": "1376c974416315b5ab79d0d2a4ba0d9b2e6b54af629633d298fab38dcc1af64a"
+   },
+   "target": {
+    "character": 13,
+    "costume": 5,
+    "asset": "aya05"
+   },
+   "visual_description": "DOA3 Ayane costume 1 (aya00).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "aya01",
+    "character": 13,
+    "doa3_character": 13,
+    "internal_index": 1,
+    "menu_costume": 2,
+    "xpr_sha256": "7911021526a5230f4d9fd9d9c594a7fe2170d03f2303dfb70778c78d798794ba",
+    "cat_sha256": "0f6ccd10fea1948f64053e4eb89a640a915864d66ac90062c8b3164296e9df4f"
+   },
+   "target": {
+    "character": 13,
+    "costume": 5,
+    "asset": "aya05"
+   },
+   "visual_description": "DOA3 Ayane costume 2 (aya01).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "aya02",
+    "character": 13,
+    "doa3_character": 13,
+    "internal_index": 2,
+    "menu_costume": 3,
+    "xpr_sha256": "cd8250c6bdcd48666beb23db5bd8232b5485493b5a638acc7faa15c17b26fcb5",
+    "cat_sha256": "fc137880bded0849e0bbf9e4c38a7322bd3018f2b873325b815272390b48bba5"
+   },
+   "target": {
+    "character": 13,
+    "costume": 5,
+    "asset": "aya05"
+   },
+   "visual_description": "DOA3 Ayane costume 3 (aya02).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "aya03",
+    "character": 13,
+    "doa3_character": 13,
+    "internal_index": 3,
+    "menu_costume": 4,
+    "xpr_sha256": "5ceddaa1d59f08ea0bb34fd4529f275b869e0a5d2804d33ea8e98801928350da",
+    "cat_sha256": "e417491abe3e3fdd207bc2b9eb1aec3484cc24f78810bd26f026380d7a94a206"
+   },
+   "target": {
+    "character": 13,
+    "costume": 5,
+    "asset": "aya05"
+   },
+   "visual_description": "DOA3 Ayane costume 4 (aya03).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "aya04",
+    "character": 13,
+    "doa3_character": 13,
+    "internal_index": 4,
+    "menu_costume": 5,
+    "xpr_sha256": "d3d97763657ce48b4ceaa1c5e219a6f1687809e714cf54dd5668b9eda7b5533e",
+    "cat_sha256": "02d4a055ea95e3d74288a4561e35af3d277b865efa6d766ad928453861e433e6"
+   },
+   "target": {
+    "character": 13,
+    "costume": 5,
+    "asset": "aya05"
+   },
+   "visual_description": "DOA3 Ayane costume 5 (aya04).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "sui00",
+    "character": 19,
+    "doa3_character": 19,
+    "internal_index": 0,
+    "menu_costume": 1,
+    "xpr_sha256": "f9ee54051140f5b3a6f1a0bf1c209cdb77b2a96ce52adf1881bd546d19f38fb1",
+    "cat_sha256": "a4ce6eb95cc29cfb13cfa766d4e984e85a26abe0ab079c804fbd62b4e5fcc050"
+   },
+   "target": {
+    "character": 19,
+    "costume": 1,
+    "asset": "bra01"
+   },
+   "visual_description": "DOA3 Brad Wong costume 1 (sui00).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "sui01",
+    "character": 19,
+    "doa3_character": 19,
+    "internal_index": 1,
+    "menu_costume": 2,
+    "xpr_sha256": "acf529f4e4753feaf72168f74f7a7c1dcb9bcca054ba75cce76a8b1a0cea651f",
+    "cat_sha256": "eafe72ce12ecd7aacfd8476b3ffb679de747511f357937382d9010ef13059a0b"
+   },
+   "target": {
+    "character": 19,
+    "costume": 1,
+    "asset": "bra01"
+   },
+   "visual_description": "DOA3 Brad Wong costume 2 (sui01).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "sui02",
+    "character": 19,
+    "doa3_character": 19,
+    "internal_index": 2,
+    "menu_costume": 3,
+    "xpr_sha256": "f89263196c2928c0420f55fb1c4062796cfb5e344befa68a77c9b48bf4e3399e",
+    "cat_sha256": "a2ee9151c3367271bf15525027e18f5d0889ffcf9c1d67ad83507121907415d5"
+   },
+   "target": {
+    "character": 19,
+    "costume": 1,
+    "asset": "bra01"
+   },
+   "visual_description": "DOA3 Brad Wong costume 3 (sui02).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "sui03",
+    "character": 19,
+    "doa3_character": 19,
+    "internal_index": 3,
+    "menu_costume": 4,
+    "xpr_sha256": "3f1b19b9357b3d76e0c434a4b4ab9c83dfdc512bac04576868a47e6cceb3b752",
+    "cat_sha256": "10b8542231c5d53f2dc75fdfaf2b9422f3097f8ce29fed24215feda45268dbda"
+   },
+   "target": {
+    "character": 19,
+    "costume": 1,
+    "asset": "bra01"
+   },
+   "visual_description": "DOA3 Brad Wong costume 4 (sui03).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "sui04",
+    "character": 19,
+    "doa3_character": 19,
+    "internal_index": 4,
+    "menu_costume": 5,
+    "xpr_sha256": "c75f6f62cc6a69f2db9001d73c34d8527bdbc3efa9317bf702bc9b1f1e7ca83a",
+    "cat_sha256": "bc12ebfd6ff0db0e120a568f0f60d3911002845a4e389e0437cc9f30f96bff01"
+   },
+   "target": {
+    "character": 19,
+    "costume": 1,
+    "asset": "bra01"
+   },
+   "visual_description": "DOA3 Brad Wong costume 5 (sui04).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "gok00",
+    "character": 20,
+    "doa3_character": 20,
+    "internal_index": 0,
+    "menu_costume": 1,
+    "xpr_sha256": "3daf9fe17c4560a17f4d0572299ecdd49008574da4bce8f94e4b840f4b9b45d5",
+    "cat_sha256": "3d01c222c204bb11aa9149bd0ca8bd940202c8bd2de7f11717cb5b09d0d22e45"
+   },
+   "target": {
+    "character": 20,
+    "costume": 0,
+    "asset": "cri00",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Christie costume 1 (gok00).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "gok01",
+    "character": 20,
+    "doa3_character": 20,
+    "internal_index": 1,
+    "menu_costume": 2,
+    "xpr_sha256": "29f88a5cb22fe48645660b3dc6c6d2b5177698bfe1c6db5bfd72bba9ae3deeb8",
+    "cat_sha256": "780bce1c19757aa951c71f662b7c58ed4cb73fde420f23468948c3e2561b826e"
+   },
+   "target": {
+    "character": 20,
+    "costume": 0,
+    "asset": "cri00",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Christie costume 2 (gok01).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "gok02",
+    "character": 20,
+    "doa3_character": 20,
+    "internal_index": 2,
+    "menu_costume": 3,
+    "xpr_sha256": "a912a9d6365b5400ce6f3fc68943238180174a5101438643a729c22e4ec95284",
+    "cat_sha256": "ccfb7ea7f40e8005360310396c1bd2996ac824412c5c2b60552ca4bf2c0999c2"
+   },
+   "target": {
+    "character": 20,
+    "costume": 0,
+    "asset": "cri00",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Christie costume 3 (gok02).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "gok03",
+    "character": 20,
+    "doa3_character": 20,
+    "internal_index": 3,
+    "menu_costume": 4,
+    "xpr_sha256": "138758ce6f10382bf2e50e192b7d141669e3d542828da24106d40936354f4103",
+    "cat_sha256": "be9ab8601c9417359102a583e7353c5c031137409b9cf4f4b61fe58f4b1701d9"
+   },
+   "target": {
+    "character": 20,
+    "costume": 0,
+    "asset": "cri00",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Christie costume 4 (gok03).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "gok04",
+    "character": 20,
+    "doa3_character": 20,
+    "internal_index": 4,
+    "menu_costume": 5,
+    "xpr_sha256": "301393bbc69fab6bf3f7a7024baf19457fa5ad953f5eb53c4dd1f7a60ecdf96f",
+    "cat_sha256": "8803985865b9d4f3e64800f64e72aed0d18234d038911d166d15935f13e96012"
+   },
+   "target": {
+    "character": 20,
+    "costume": 0,
+    "asset": "cri00",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Christie costume 5 (gok04).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kor02",
+    "character": 21,
+    "doa3_character": 14,
+    "internal_index": 2,
+    "menu_costume": 1,
+    "xpr_sha256": "01ee0ae1b1f2288385221497d9b4df5075c889344417b1f2003c710cecb1fe8a",
+    "cat_sha256": "940f2a9c4c2648732c6af277cf63e6f8b64ce226be74d89226adb15db67afbad"
+   },
+   "target": {
+    "character": 21,
+    "costume": 0,
+    "asset": "kor00",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Hitomi costume 1 (kor02).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kor04",
+    "character": 21,
+    "doa3_character": 14,
+    "internal_index": 4,
+    "menu_costume": 2,
+    "xpr_sha256": "5b9f965ba9181de27cd9148d96e836297fbe416d45543d8fa9d216e389b4e598",
+    "cat_sha256": "6f51cf0f7cf25d8fbef92d25cb64156b6f0bf1dcf5bf700db650a8690dd1898c"
+   },
+   "target": {
+    "character": 21,
+    "costume": 0,
+    "asset": "kor00",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Hitomi costume 2 (kor04).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kor05",
+    "character": 21,
+    "doa3_character": 14,
+    "internal_index": 5,
+    "menu_costume": 3,
+    "xpr_sha256": "73addb2d9c38e5e556b17a1fd4442856631212c99ae66a6180d3a88fa782d2f7",
+    "cat_sha256": "7d63688aed55f8c347cd1583fffe2fc881a0a21f9bba9dbf8341512f086d69d0"
+   },
+   "target": {
+    "character": 21,
+    "costume": 0,
+    "asset": "kor00",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Hitomi costume 3 (kor05).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kor07",
+    "character": 21,
+    "doa3_character": 14,
+    "internal_index": 7,
+    "menu_costume": 4,
+    "xpr_sha256": "0ff84300d218aedbc2ef68fc77dac5a2ea89a20b2e3693527a078c4b5abf29a0",
+    "cat_sha256": "4f69825a527181a698f7a785639f3d4eb8161fa6eb7a2749ee21196be2af5d02"
+   },
+   "target": {
+    "character": 21,
+    "costume": 0,
+    "asset": "kor00",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Hitomi costume 4 (kor07).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kor09",
+    "character": 21,
+    "doa3_character": 14,
+    "internal_index": 9,
+    "menu_costume": 5,
+    "xpr_sha256": "6dd1a89fdccdbb467f51bb630a67b639858a03dc7a71f8d0f63986dfb88e51a4",
+    "cat_sha256": "1b6b5e1bcaacacfaa680222c3cc22fb5f466ace88776aa62f4070411bc960ae6"
+   },
+   "target": {
+    "character": 21,
+    "costume": 0,
+    "asset": "kor00",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Hitomi costume 5 (kor09).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kor10",
+    "character": 21,
+    "doa3_character": 14,
+    "internal_index": 10,
+    "menu_costume": 6,
+    "xpr_sha256": "8c2fb64e49fade1541d0b7615e9de52dc411b66310a5d7953d55ec69c0351b18",
+    "cat_sha256": "bc89375152bb6f05288dc2121aac38d0b6d853873636264df9e51d0edcd931a7"
+   },
+   "target": {
+    "character": 21,
+    "costume": 0,
+    "asset": "kor00",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Hitomi costume 6 (kor10).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "kor11",
+    "character": 21,
+    "doa3_character": 14,
+    "internal_index": 11,
+    "menu_costume": 7,
+    "xpr_sha256": "369d901753dd82422ae381e1faf0b634221a9e3f02a5cdcca8e30764d8ba8e66",
+    "cat_sha256": "4abb0e57ea8a22abe2681f7841e8705aff3e04237b00b3d50102331d5cc5df73"
+   },
+   "target": {
+    "character": 21,
+    "costume": 0,
+    "asset": "kor00",
+    "isolation": "inline_head"
+   },
+   "visual_description": "DOA3 Hitomi costume 7 (kor11).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "sam00",
+    "character": 24,
+    "doa3_character": 24,
+    "internal_index": 0,
+    "menu_costume": 1,
+    "xpr_sha256": "77c34c8dafd6383e60e1cb1d67460a8549dbe9035865b710638b9bd32a415a27",
+    "cat_sha256": "7349d105d8f84f69a43cf1e35c6255b14045f8162597257fed9a0b8ce142b34c"
+   },
+   "target": {
+    "character": 24,
+    "costume": 0,
+    "asset": "bay00"
+   },
+   "visual_description": "DOA3 Bayman costume 1 (sam00).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "sam01",
+    "character": 24,
+    "doa3_character": 24,
+    "internal_index": 1,
+    "menu_costume": 2,
+    "xpr_sha256": "27755554d4e9fc65a5ad8fc1d75dddea92b76d517eb5562147dd1c55f5eebc40",
+    "cat_sha256": "015adc34f14f36d02ee7c6798104ca1be07d24c3bae8e439ece68196075a464b"
+   },
+   "target": {
+    "character": 24,
+    "costume": 0,
+    "asset": "bay00"
+   },
+   "visual_description": "DOA3 Bayman costume 2 (sam01).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "sam02",
+    "character": 24,
+    "doa3_character": 24,
+    "internal_index": 2,
+    "menu_costume": 3,
+    "xpr_sha256": "62979a25e5ef3cac301f05dbf137a621a788d4195e7857c69de2a9159cb189c3",
+    "cat_sha256": "cdaea7d9f380fae6248d879ddcffc4e94de1b49588c9bf3c95d00a506e9f21d6"
+   },
+   "target": {
+    "character": 24,
+    "costume": 0,
+    "asset": "bay00"
+   },
+   "visual_description": "DOA3 Bayman costume 3 (sam02).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  },
+  {
+   "source": {
+    "asset": "sam03",
+    "character": 24,
+    "doa3_character": 24,
+    "internal_index": 3,
+    "menu_costume": 4,
+    "xpr_sha256": "8736bc8f3ce1df61fc33439aea1dea226a29315bf8cd1f7f0a1617ff7303389b",
+    "cat_sha256": "4301e3afe91dc0e88cce8098a80519d4c712517ae815421b4dfe23e7447b71bf"
+   },
+   "target": {
+    "character": 24,
+    "costume": 0,
+    "asset": "bay00"
+   },
+   "visual_description": "DOA3 Bayman costume 4 (sam03).",
+   "target_twist_bytes": [
+    4,
+    6
+   ],
+   "diffuse_scale": 0.5,
+   "seams": "auto",
+   "upper_arm_frame": "whole_arm"
+  }
+ ],
+ "left_out": [
+  {
+   "asset": "bni00",
+   "doa3_character": 18,
+   "internal_index": 0,
+   "reason": "non-playable boss/NPC character (Genra)"
+  },
+  {
+   "asset": "bni01",
+   "doa3_character": 18,
+   "internal_index": 1,
+   "reason": "non-playable boss/NPC character (Genra)"
+  },
+  {
+   "asset": "chi00",
+   "doa3_character": 23,
+   "internal_index": 0,
+   "reason": "non-playable ending/story model"
+  },
+  {
+   "asset": "kor00",
+   "doa3_character": 14,
+   "internal_index": 0,
+   "reason": "unused prototype white karate gi duplicate of kor02 (no elbow joints)"
+  },
+  {
+   "asset": "kor01",
+   "doa3_character": 14,
+   "internal_index": 1,
+   "reason": "unused prototype white karate gi duplicate of kor02 (no elbow joints)"
+  },
+  {
+   "asset": "kor03",
+   "doa3_character": 14,
+   "internal_index": 3,
+   "reason": "unused prototype white karate gi duplicate of kor02 (no elbow joints)"
+  },
+  {
+   "asset": "kor06",
+   "doa3_character": 14,
+   "internal_index": 6,
+   "reason": "unused prototype white karate gi duplicate of kor02 (no elbow joints)"
+  }
+ ]
+}

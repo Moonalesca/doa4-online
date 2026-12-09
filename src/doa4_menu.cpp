@@ -48,6 +48,7 @@
 #include "doa4_discord.h"
 #include "doa4_display.h"
 #include "doa4_doa2u_import_view.h"
+#include "doa4_doa3_import_view.h"
 #include "doa4_extras_copies.h"
 #include "doa4_freecam.h"
 #include "doa4_freecam_binds.h"
@@ -806,7 +807,8 @@ void MenuDialog::DrawQuitConfirm() {
   ImGui::TextUnformatted("Quit the game? Any unsaved progress will be lost.");
   for (const char* line : online_view::QuitConfirmLines(
            SessionLocked(), host_.doa2u_import && host_.doa2u_import->busy(),
-           host_.suits_import && host_.suits_import->busy())) {
+           host_.suits_import && host_.suits_import->busy(),
+           host_.doa3_import && host_.doa3_import->busy())) {
     ImGui::TextUnformatted(line);
   }
   PushQuitColours();
@@ -1752,6 +1754,7 @@ void MenuDialog::DrawExtrasTab() {
   ImGui::TextWrapped("Imported suits come after each character's own and extra costumes.");
   DrawSuitsImport();
   DrawDoa2uImport();
+  DrawDoa3Import();
 }
 
 // The import (Plan 3, Task 6): choose, import with progress and cancel, the result, and "Restart now" after one that
@@ -1807,6 +1810,7 @@ bool MenuDialog::Doa2uImportEnabled(std::string* why) const {
   gate.flow = host_.doa2u_import != nullptr;
   gate.windows = doa2u_import::kWindows;
   gate.busy = gate.flow && host_.doa2u_import->busy();
+  gate.doa3_import_busy = host_.doa3_import && host_.doa3_import->busy();
   gate.vanilla = vanilla::Running();
   gate.session_locked = Locked(online_view::Control::kExtras);
   std::optional<online_view::In> in;
@@ -1832,6 +1836,58 @@ void MenuDialog::StartDoa2uImport() {
   }
   REXLOG_INFO("[doa4][DOA2U-IMPORT] import: game files {}, user data {}", Utf8(info.game_root), Utf8(info.user_data));
   host_.doa2u_import->Start(info.game_root, info.user_data, info.exe_folder);
+}
+
+void MenuDialog::DrawDoa3Import() {
+  if (!host_.doa3_import) return;
+  doa3_import::Flow& flow = *host_.doa3_import;
+  const MenuHost::Doa3ImportInfo info = host_.doa3_import_info ? host_.doa3_import_info() : MenuHost::Doa3ImportInfo{};
+  doa3_import::DrawHooks hooks;
+  hooks.defer = GuardedDefer();
+  hooks.start_import = [this] { StartDoa3Import(); };
+  hooks.import_label = "Import DOA3 costumes...";
+  hooks.restart = [this] { Restart(online_view::Control::kUpdateRestart); };  // the session lock applies as for the update's
+  hooks.enabled = Doa3ImportEnabled(&hooks.disabled_text);
+  if (!info.swap_problem.empty()) hooks.notes.push_back(info.swap_problem);
+  // A ready import in this process supersedes the older-importer note (it replaces what that note is about).
+  const bool ready = flow.stage() == doa3_import::Stage::kResult && flow.result() &&
+                     flow.result()->outcome == doa3_import::Outcome::kReady;
+  if (!info.reimport_note.empty() && !ready) hooks.notes.push_back(info.reimport_note);
+  ImGui::Spacing();
+  doa3_import::DrawDoa3Import(flow, hooks);
+}
+
+bool MenuDialog::Doa3ImportEnabled(std::string* why) const {
+  online_view::Doa3ImportGate gate;
+  gate.flow = host_.doa3_import != nullptr;
+  gate.windows = doa3_import::kWindows;
+  gate.busy = gate.flow && host_.doa3_import->busy();
+  gate.doa2u_import_busy = host_.doa2u_import && host_.doa2u_import->busy();
+  gate.vanilla = vanilla::Running();
+  gate.session_locked = Locked(online_view::Control::kExtras);
+  std::optional<online_view::In> in;
+  if (host_.online.state) in = host_.online.state(false);
+  gate.online = in ? &*in : nullptr;
+  gate.lobby = host_.doa3_lobby;
+  const std::string reason = online_view::Doa3ImportDisabledWhy(gate);
+  if (why) *why = reason;
+  return reason.empty();
+}
+
+void MenuDialog::StartDoa3Import() {
+  if (!host_.doa3_import) return;
+  std::string why;
+  if (!Doa3ImportEnabled(&why)) {
+    REXLOG_INFO("[doa4][DOA3-IMPORT] import: start refused: {}", why);
+    return;
+  }
+  const MenuHost::Doa3ImportInfo info = host_.doa3_import_info ? host_.doa3_import_info() : MenuHost::Doa3ImportInfo{};
+  if (info.game_root.empty() || info.user_data.empty()) {
+    REXLOG_INFO("[doa4][DOA3-IMPORT] import: start refused: the game files or the user data folder is not known yet");
+    return;
+  }
+  REXLOG_INFO("[doa4][DOA3-IMPORT] import: game files {}, user data {}", Utf8(info.game_root), Utf8(info.user_data));
+  host_.doa3_import->Start(info.game_root, info.user_data, info.exe_folder);
 }
 
 void MenuDialog::DrawWipeUnlocks(const std::optional<uint32_t>& profile, bool locked) {
@@ -2338,15 +2394,16 @@ void MenuDialog::DrawGameTab() {
   if (host_.can_move_portable && host_.move_portable) {
     const bool session_locked = Locked(online_view::Control::kGameChange);
     const bool doa2u_busy = host_.doa2u_import && host_.doa2u_import->busy();
+    const bool doa3_busy = host_.doa3_import && host_.doa3_import->busy();
     const bool suits_busy = host_.suits_import && host_.suits_import->busy();
-    const bool move_disabled = session_locked || doa2u_busy || suits_busy;
+    const bool move_disabled = session_locked || doa2u_busy || doa3_busy || suits_busy;
     ImGui::Spacing();
     ImGui::BeginDisabled(move_disabled);
     if (ImGui::Button("Move files into game folder...")) {
       const auto log_fn = [](const std::string& line) { REXLOG_INFO("{}", line); };
       if (!online_view::Refuse(online_view::Control::kGameChange, SessionLocked(), "move portable files", &status_,
                                log_fn) &&
-          !online_view::RefuseRelaunch(doa2u_busy, "move portable files", &status_, log_fn) &&
+          !online_view::RefuseRelaunch(doa2u_busy, "move portable files", &status_, log_fn, doa3_busy) &&
           !suits_busy) {
         const std::string err = host_.move_portable();
         if (!err.empty()) {
@@ -2359,7 +2416,7 @@ void MenuDialog::DrawGameTab() {
     ImGui::EndDisabled();
     if (session_locked) {
       ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
-    } else if (doa2u_busy || suits_busy) {
+    } else if (doa2u_busy || doa3_busy || suits_busy) {
       ImGui::TextColored(kNoteColor, "%s", "Wait for the active costume import to finish.");
     }
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
@@ -2657,9 +2714,10 @@ void MenuDialog::Restart(online_view::Control control) {
                           [](const std::string& line) { REXLOG_INFO("{}", line); })) {
     return;
   }
-  // The relaunch lock (one-pick spec 11.1, plan-check S9): this process ends below, which would end the DOA2U import.
+  // The relaunch lock (one-pick spec 11.1, plan-check S9): this process ends below, which would end a running import.
   if (online_view::RefuseRelaunch(host_.doa2u_import && host_.doa2u_import->busy(), "restart", &status_,
-                                  [](const std::string& line) { REXLOG_INFO("{}", line); })) {
+                                  [](const std::string& line) { REXLOG_INFO("{}", line); },
+                                  host_.doa3_import && host_.doa3_import->busy())) {
     return;
   }
 #if !defined(_WIN32)

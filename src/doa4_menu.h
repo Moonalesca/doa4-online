@@ -30,6 +30,7 @@
 
 #include "doa4_display.h"
 #include "doa4_doa2u_import_flow.h"
+#include "doa4_doa3_import_flow.h"
 #include "doa4_extras.h"
 #include "doa4_freecam_binds.h"
 #include "doa4_guest.h"
@@ -149,6 +150,15 @@ struct MenuHost {
     std::string swap_problem, reimport_note;
   };
   std::function<Doa2uImportInfo()> doa2u_import_info;
+  // The DOA3 one-pick import: the app's one flow, shared with the start-up offer; borrowed as doa2u_import is (the app
+  // shuts it down after this menu). Null: no DOA3 section.
+  doa3_import::Flow* doa3_import = nullptr;
+  bool doa3_lobby = false;  // a lobby process (the app's Doa2uLobby): the section's Start is made only there
+  struct Doa3ImportInfo {
+    std::filesystem::path game_root, user_data, exe_folder;
+    std::string swap_problem, reimport_note;
+  };
+  std::function<Doa3ImportInfo()> doa3_import_info;
   std::filesystem::path save_dir;  // the ups.dat save package folder, or empty
   // Where the one-time save backup goes: outside the folder the game lists
   // its saves from.
@@ -263,6 +273,10 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   void DrawDoa2uImport();
   bool Doa2uImportEnabled(std::string* why) const;
   void StartDoa2uImport();
+  // The DOA3 section right after DOA2U: mutually exclusive with DOA2U via online_view::Doa3ImportDisabledWhy.
+  void DrawDoa3Import();
+  bool Doa3ImportEnabled(std::string* why) const;
+  void StartDoa3Import();
   // host_.defer, but a call queued before this menu was destroyed does nothing. The import flow is destroyed only after the
   // menu (OnShutdown), so a call that passes this check still has its flow.
   std::function<void(std::function<void()>)> GuardedDefer();
