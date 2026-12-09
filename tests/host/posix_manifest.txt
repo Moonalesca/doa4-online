@@ -56,6 +56,8 @@ doa2u_portrait | tests/host/doa2u_portrait_host_test.cpp src/doa4_doa2u_portrait
 doa2u_importer_get | tests/host/doa2u_importer_get_host_test.cpp src/doa4_doa2u_importer_get.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_select | tests/host/doa2u_select_host_test.cpp src/doa4_doa2u_select.cpp | -D_GLIBCXX_ASSERTIONS
 doa3_import_disc | tests/host/doa3_import_disc_host_test.cpp src/doa4_doa3_import_disc.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
+doa3_import_flow | tests/host/doa3_import_flow_host_test.cpp src/doa4_doa3_import_flow.cpp src/doa4_doa2u_import_flow.cpp src/doa4_doa2u_import_runner.cpp src/doa4_doa2u_importer_get.cpp src/doa4_doa2u_import_swap.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
+doa3_import_swap | tests/host/doa3_import_swap_host_test.cpp src/doa4_doa3_import_swap.cpp src/doa4_doa2u_import_swap.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
 extras | tests/host/extras_host_test.cpp src/doa4_extras.cpp src/doa4_unlocks.cpp src/doa4_backup.cpp |
 file_rows | tests/host/file_rows_host_test.cpp src/doa4_file_rows.cpp |
 freecam | tests/host/freecam_host_test.cpp src/doa4_freecam.cpp | -D_GLIBCXX_ASSERTIONS
