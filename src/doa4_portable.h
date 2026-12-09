@@ -53,6 +53,7 @@ struct UserDataInputs {
   bool exe_writable = false;
   bool portable_has_content = false;
   bool legacy_has_content = false;
+  bool prefer_legacy = false;
 };
 
 struct UserDataDecision {
@@ -88,6 +89,7 @@ struct MergePlanInputs {
   bool prompt_done = false;
   bool merge_pending = false;
   bool suppressed = false;
+  bool measure_sizes = true;
   std::optional<uint64_t> free_bytes;
 };
 

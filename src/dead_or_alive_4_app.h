@@ -816,6 +816,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     ud_in.exe_writable = doa4::portable::IsDirWritable(ud_in.exe_dir);
     ud_in.portable_has_content = doa4::portable::DirHasContent(ud_in.exe_dir / "user");
     ud_in.legacy_has_content = doa4::portable::DirHasContent(ud_in.legacy_dir);
+    ud_in.prefer_legacy = doa4::launcher::Detected(std::getenv("RECOMPLAUNCHER"));
     const doa4::portable::UserDataDecision ud = doa4::portable::ResolveUserData(ud_in);
     user_data_ = ud.path;
     user_data_source_ = ud.source;
@@ -839,6 +840,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       update_relaunch_ = doa4::update_notice::SessionRelaunch(std::getenv("DOA4_NP_HANDOFF"),
                                                               std::getenv("DOA4_NP_AFTER_SESSION"),
                                                               std::getenv("DOA4_WAIT_PID"), false);
+      after_session_ = AfterSession();
     }
     if (const char* t = std::getenv("DOA4_NP_TEST_DIR"); t && *t) test_dir_ = doa4::PathFromUtf8(t);
 
@@ -1120,12 +1122,12 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     pin.game_files_from_cli = choice.from_command_line;
     pin.prompt_done = rex::cvar::Query<bool>("doa4_portable_prompt_done");
     pin.merge_pending = rex::cvar::Query<bool>("doa4_portable_merge_pending");
-    pin.suppressed = (!HasUIWindow() || session_.has_value() || had_handoff_ || AfterSession() ||
+    pin.suppressed = (!HasUIWindow() || session_.has_value() || had_handoff_ || after_session_ ||
                       doa4::launcher::Detected(std::getenv("RECOMPLAUNCHER")) ||
                       std::getenv("DOA4_NP") != nullptr || std::getenv("DOA4_SETUP_TEST") != nullptr);
     pin.free_bytes = doa4::setup::FreeBytes(pin.exe_dir);
     doa4::portable::MergePlan plan = doa4::portable::PlanMerge(pin);
-    if (pin.merge_pending && !plan.should_prompt_at_startup) {
+    if (pin.merge_pending && !plan.should_prompt_at_startup && !pin.suppressed) {
       const std::string err = doa4::SaveTomlKey(ConfigPath(), "doa4_portable_merge_pending", "false");
       if (!err.empty()) {
         REXLOG_WARN("[doa4][PORTABLE] could not clear doa4_portable_merge_pending: {}", err);
@@ -1141,6 +1143,51 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         host.defer = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
         host.post = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
         host.log = [](const std::string& line) { REXLOG_INFO("[doa4][PORTABLE] {}", line); };
+        host.on_committed = [this](bool user_moved, bool game_moved) {
+          if (!user_moved && !game_moved) return;
+          const std::string empty_str = doa4::TomlString("");
+          const std::string game_str = doa4::TomlString("game");
+          const std::string legacy_text = doa4::Utf8Generic(user_data_);
+          const std::string legacy_str = doa4::TomlString(legacy_text);
+          std::string err;
+          if (user_moved && game_moved) {
+            err = doa4::SaveTomlKeys(ConfigPath(),
+                                     {{"doa4_user_data", empty_str},
+                                      {"doa4_game_files", game_str},
+                                      {"doa4_portable_prompt_done", "true"},
+                                      {"doa4_portable_merge_pending", "false"}});
+          } else if (user_moved) {
+            err = doa4::SaveTomlKeys(ConfigPath(),
+                                     {{"doa4_user_data", empty_str},
+                                      {"doa4_portable_prompt_done", "true"},
+                                      {"doa4_portable_merge_pending", "false"}});
+          } else if (used_legacy_fallback_) {
+            err = doa4::SaveTomlKeys(ConfigPath(),
+                                     {{"doa4_user_data", legacy_str},
+                                      {"doa4_game_files", game_str},
+                                      {"doa4_portable_prompt_done", "true"},
+                                      {"doa4_portable_merge_pending", "false"}});
+          } else {
+            err = doa4::SaveTomlKeys(ConfigPath(),
+                                     {{"doa4_game_files", game_str},
+                                      {"doa4_portable_prompt_done", "true"},
+                                      {"doa4_portable_merge_pending", "false"}});
+          }
+          if (!err.empty()) {
+            REXLOG_WARN("[doa4][PORTABLE] could not save config after move (user_moved={}, game_moved={}): {}",
+                        user_moved, game_moved, err);
+          }
+          if (user_moved) {
+            rex::cvar::SetFlagByName("doa4_user_data", "");
+          } else if (game_moved && used_legacy_fallback_) {
+            rex::cvar::SetFlagByName("doa4_user_data", legacy_text);
+          }
+          if (game_moved) {
+            rex::cvar::SetFlagByName("doa4_game_files", "game");
+          }
+          rex::cvar::SetFlagByName("doa4_portable_prompt_done", "true");
+          rex::cvar::SetFlagByName("doa4_portable_merge_pending", "false");
+        };
         host.finish = [this, choice, was_pending = pin.merge_pending](const doa4::PortableResult& r) {
           for (const std::string& w : r.cleanup_warnings) {
             REXLOG_WARN("[doa4][PORTABLE] cleanup warning: {}", w);
@@ -1160,26 +1207,6 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
             return;
           }
           if (r.user_moved) {
-            const std::string empty_str = doa4::TomlString("");
-            const std::string game_str = doa4::TomlString("game");
-            const std::string err =
-                r.game_moved
-                    ? doa4::SaveTomlKeys(ConfigPath(),
-                                         {{"doa4_user_data", empty_str},
-                                          {"doa4_game_files", game_str},
-                                          {"doa4_portable_prompt_done", "true"},
-                                          {"doa4_portable_merge_pending", "false"}})
-                    : doa4::SaveTomlKeys(ConfigPath(),
-                                         {{"doa4_user_data", empty_str},
-                                          {"doa4_portable_prompt_done", "true"},
-                                          {"doa4_portable_merge_pending", "false"}});
-            if (!err.empty()) {
-              REXLOG_WARN("[doa4][PORTABLE] could not save config after user move: {}", err);
-            }
-            rex::cvar::SetFlagByName("doa4_user_data", "");
-            if (r.game_moved) rex::cvar::SetFlagByName("doa4_game_files", "game");
-            rex::cvar::SetFlagByName("doa4_portable_prompt_done", "true");
-            rex::cvar::SetFlagByName("doa4_portable_merge_pending", "false");
             ClosePortableDialog();
             REXLOG_INFO("[doa4][PORTABLE] user data moved (game_moved={}): relaunching cleanly", r.game_moved);
             std::string relaunch_err;
@@ -1191,17 +1218,6 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
             return;
           }
           if (r.game_moved) {
-            const std::string game_str = doa4::TomlString("game");
-            const std::string err = doa4::SaveTomlKeys(
-                ConfigPath(), {{"doa4_game_files", game_str},
-                               {"doa4_portable_prompt_done", "true"},
-                               {"doa4_portable_merge_pending", "false"}});
-            if (!err.empty()) {
-              REXLOG_WARN("[doa4][PORTABLE] could not save config after game move: {}", err);
-            }
-            rex::cvar::SetFlagByName("doa4_game_files", "game");
-            rex::cvar::SetFlagByName("doa4_portable_prompt_done", "true");
-            rex::cvar::SetFlagByName("doa4_portable_merge_pending", "false");
             ClosePortableDialog();
             REXLOG_INFO("[doa4][PORTABLE] game files moved to portable folder: continuing start");
             doa4::gamefiles::StartChoice next;
@@ -3047,7 +3063,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       pin.game_files_from_cli = host.game_files_from_command_line;
       pin.prompt_done = false;
       pin.merge_pending = true;
-      pin.suppressed = doa4::launcher::Detected(std::getenv("RECOMPLAUNCHER"));
+      pin.suppressed = (doa4::launcher::Detected(std::getenv("RECOMPLAUNCHER")) ||
+                        std::getenv("DOA4_NP") != nullptr ||
+                        std::getenv("DOA4_SETUP_TEST") != nullptr);
+      pin.measure_sizes = false;
       host.can_move_portable = doa4::portable::PlanMerge(pin).should_prompt_at_startup;
     }
     host.move_portable = [this]() -> std::string {
@@ -3287,6 +3306,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   inline static DeadOrAlive4App* active_app_ = nullptr;
   bool needs_setup_ = false;
   bool had_handoff_ = false;
+  bool after_session_ = false;
   bool stopped_once_ = false;
   doa4::gamefiles::UserDataSource user_data_source_ = doa4::gamefiles::UserDataSource::kDefault;
   std::optional<doa4::np::handoff::Handoff> pending_handoff_;

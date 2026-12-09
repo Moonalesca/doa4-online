@@ -32,6 +32,7 @@ struct PortableHost {
   portable::MergePlan plan;
   std::function<void(std::function<void()>)> defer;
   std::function<void(std::function<void()>)> post;
+  std::function<void(bool user_moved, bool game_moved)> on_committed;
   std::function<void(const PortableResult&)> finish;
   std::function<void(const std::string&)> log;
 };
@@ -78,6 +79,10 @@ class PortableDialog : public doa4::ui::ImGuiDialog {
   std::vector<NoticeLine> notice_lines_;
 
   std::atomic<bool> cancel_{false};
+  std::atomic<bool> committed_user_{false};
+  std::atomic<bool> committed_game_{false};
+  bool committed_persisted_user_ = false;
+  bool committed_persisted_game_ = false;
   mutable std::mutex progress_mutex_;
   std::string current_label_;
   portable::MoveProgress progress_;

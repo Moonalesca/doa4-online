@@ -78,17 +78,23 @@ bool IsInsideOrEqualParts(const PathParts& cand, const PathParts& root) {
   return true;
 }
 
-fs::path NearestExistingAncestor(const fs::path& p) {
+fs::path NormalizeDirPath(const fs::path& p) {
   if (p.empty()) return {};
-  std::error_code ec;
-  fs::path cur = fs::absolute(p, ec);
-  if (ec || cur.empty()) cur = p;
-  cur = cur.lexically_normal();
+  fs::path cur = p.lexically_normal();
   while (cur.has_relative_path() && (cur.filename().empty() || cur.filename() == ".")) {
     fs::path parent = cur.parent_path();
     if (parent.empty() || parent == cur) break;
     cur = std::move(parent);
   }
+  return cur;
+}
+
+fs::path NearestExistingAncestor(const fs::path& p) {
+  if (p.empty()) return {};
+  std::error_code ec;
+  fs::path cur = fs::absolute(p, ec);
+  if (ec || cur.empty()) cur = p;
+  cur = NormalizeDirPath(cur);
   while (!cur.empty()) {
     ec.clear();
     if (fs::exists(cur, ec) && !ec) return cur;
@@ -176,9 +182,9 @@ bool IsSameVolume(const fs::path& a, const fs::path& b) {
 fs::path ResolveSavedPath(const fs::path& exe_dir, const fs::path& saved) {
   if (saved.empty()) return {};
   if (saved.is_relative() && !exe_dir.empty()) {
-    return (exe_dir / saved).lexically_normal();
+    return NormalizeDirPath(exe_dir / saved);
   }
-  return saved.lexically_normal();
+  return NormalizeDirPath(saved);
 }
 
 std::string FormatSavedPath(const fs::path& exe_dir, const fs::path& target) {
@@ -213,6 +219,9 @@ UserDataDecision ResolveUserData(const UserDataInputs& in) {
   if (!portable_dir.empty() && in.portable_has_content) {
     return {portable_dir, UserDataSource::kDefault, false};
   }
+  if (in.prefer_legacy) {
+    return {in.legacy_dir, UserDataSource::kDefault, false};
+  }
   if (!portable_dir.empty() && in.exe_writable) {
     if (in.legacy_has_content && !in.legacy_dir.empty()) {
       return {in.legacy_dir, UserDataSource::kDefault, true};
@@ -225,17 +234,6 @@ UserDataDecision ResolveUserData(const UserDataInputs& in) {
 namespace {
 
 constexpr size_t kCopyChunk = 1u << 20;
-
-fs::path NormalizeDirPath(const fs::path& p) {
-  if (p.empty()) return {};
-  fs::path cur = p.lexically_normal();
-  while (cur.has_relative_path() && (cur.filename().empty() || cur.filename() == ".")) {
-    fs::path parent = cur.parent_path();
-    if (parent.empty() || parent == cur) break;
-    cur = std::move(parent);
-  }
-  return cur;
-}
 
 fs::path AbsNormalized(const fs::path& p) {
   if (p.empty()) return {};
@@ -344,17 +342,19 @@ MergePlan PlanMerge(const MergePlanInputs& in) {
     item.is_user_data = is_user;
     item.is_game_files = is_game;
 
-    std::error_code it_ec;
-    fs::recursive_directory_iterator it(src, fs::directory_options::none, it_ec);
-    for (const fs::recursive_directory_iterator end; !it_ec && it != end; it.increment(it_ec)) {
-      std::error_code st_ec;
-      const fs::file_status st = it->symlink_status(st_ec);
-      if (st_ec || !fs::is_regular_file(st)) continue;
-      ++item.files;
-      std::error_code sz_ec;
-      const uint64_t sz = fs::file_size(it->path(), sz_ec);
-      if (!sz_ec) {
-        item.bytes += sz;
+    if (in.measure_sizes) {
+      std::error_code it_ec;
+      fs::recursive_directory_iterator it(src, fs::directory_options::none, it_ec);
+      for (const fs::recursive_directory_iterator end; !it_ec && it != end; it.increment(it_ec)) {
+        std::error_code st_ec;
+        const fs::file_status st = it->symlink_status(st_ec);
+        if (st_ec || !fs::is_regular_file(st)) continue;
+        ++item.files;
+        std::error_code sz_ec;
+        const uint64_t sz = fs::file_size(it->path(), sz_ec);
+        if (!sz_ec) {
+          item.bytes += sz;
+        }
       }
     }
 

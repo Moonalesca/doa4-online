@@ -57,6 +57,15 @@ PortableDialog::~PortableDialog() {
   if (worker_.joinable()) {
     worker_.join();
   }
+  if (host_.on_committed) {
+    const bool u = committed_user_.load(std::memory_order_acquire);
+    const bool g = committed_game_.load(std::memory_order_acquire);
+    if ((u && !committed_persisted_user_) || (g && !committed_persisted_game_)) {
+      host_.on_committed(u, g);
+      committed_persisted_user_ = u;
+      committed_persisted_game_ = g;
+    }
+  }
   if (moving && host_.log) {
     host_.log("portable: closed while moving: cancelled");
   }
@@ -115,6 +124,10 @@ void PortableDialog::StartMove() {
 
   error_.clear();
   cancel_.store(false, std::memory_order_release);
+  committed_user_.store(false, std::memory_order_release);
+  committed_game_.store(false, std::memory_order_release);
+  committed_persisted_user_ = false;
+  committed_persisted_game_ = false;
   {
     std::lock_guard<std::mutex> lock(progress_mutex_);
     current_label_ = items.front().label;
@@ -153,8 +166,14 @@ void PortableDialog::StartMove() {
           portable::MoveFolder(item.source, item.target, opts, cancel_, progress_cb);
 
       if (r.outcome == portable::MoveOutcome::kDone) {
-        if (item.is_user_data) result.user_moved = true;
-        if (item.is_game_files) result.game_moved = true;
+        if (item.is_user_data) {
+          result.user_moved = true;
+          committed_user_.store(true, std::memory_order_release);
+        }
+        if (item.is_game_files) {
+          result.game_moved = true;
+          committed_game_.store(true, std::memory_order_release);
+        }
         if (!r.cleanup_warning.empty()) {
           result.cleanup_warnings.push_back(r.cleanup_warning);
           if (host_.log) {
@@ -201,6 +220,12 @@ void PortableDialog::OnMoveFinished(PortableResult result, std::string partial_e
     error_ = partial_error.empty() ? "Move did not complete." : std::move(partial_error);
     stage_ = Stage::kChoose;
     return;
+  }
+
+  if (host_.on_committed) {
+    host_.on_committed(result.user_moved, result.game_moved);
+    committed_persisted_user_ = result.user_moved;
+    committed_persisted_game_ = result.game_moved;
   }
 
   if (!result.cleanup_warnings.empty() || !partial_error.empty()) {

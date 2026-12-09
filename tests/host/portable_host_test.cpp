@@ -104,15 +104,25 @@ static void TestResolveAndFormatSavedPath() {
   const fs::path sibling_dir("/opt/Games/DOA4_old");
 #endif
 
-  // ResolveSavedPath: relative, empty, absolute outside, moved exe_dir.
+  // ResolveSavedPath: relative, empty, absolute outside, moved exe_dir, trailing slash/dot.
   CHECK(ResolveSavedPath(exe_dir, fs::path{}).empty());
   CHECK(ResolveSavedPath(exe_dir, fs::path("game")) == (exe_dir / "game").lexically_normal());
+  CHECK(ResolveSavedPath(exe_dir, fs::path("game/")) ==
+        ResolveSavedPath(exe_dir, fs::path("game")));
+  CHECK(ResolveSavedPath(exe_dir, fs::path("game/.")) ==
+        ResolveSavedPath(exe_dir, fs::path("game")));
   CHECK(ResolveSavedPath(exe_dir, fs::path("sub/game")) ==
         (exe_dir / "sub" / "game").lexically_normal());
+  CHECK(ResolveSavedPath(exe_dir, fs::path("sub/game/")) ==
+        ResolveSavedPath(exe_dir, fs::path("sub/game")));
+  CHECK(ResolveSavedPath(exe_dir, fs::path(".")) == exe_dir.lexically_normal());
   CHECK(ResolveSavedPath(exe_dir, outside_dir) == outside_dir.lexically_normal());
+  CHECK(ResolveSavedPath(exe_dir, outside_dir / "") ==
+        ResolveSavedPath(exe_dir, outside_dir));
   CHECK(ResolveSavedPath(moved_exe_dir, fs::path("game")) ==
         (moved_exe_dir / "game").lexically_normal());
   CHECK(ResolveSavedPath(fs::path{}, fs::path("game")) == fs::path("game").lexically_normal());
+  CHECK(ResolveSavedPath(fs::path{}, fs::path("game/")) == fs::path("game"));
 
   // FormatSavedPath: empty, inside, nested, equal, outside, sibling trap.
   CHECK(FormatSavedPath(exe_dir, fs::path{}).empty());
@@ -303,6 +313,49 @@ static void TestResolveUserData() {
     in.legacy_has_content = true;
     const UserDataDecision d = ResolveUserData(in);
     CHECK(d.path == legacy_dir);
+    CHECK(d.source == UserDataSource::kDefault);
+    CHECK(!d.used_legacy_fallback);
+  }
+
+  // 8. prefer_legacy == true (e.g. RecompLauncher): empty portable -> legacy_dir, no fallback flag.
+  {
+    UserDataInputs in;
+    in.exe_dir = exe_dir;
+    in.legacy_dir = legacy_dir;
+    in.exe_writable = true;
+    in.portable_has_content = false;
+    in.legacy_has_content = false;
+    in.prefer_legacy = true;
+    const UserDataDecision d = ResolveUserData(in);
+    CHECK(d.path == legacy_dir);
+    CHECK(d.source == UserDataSource::kDefault);
+    CHECK(!d.used_legacy_fallback);
+  }
+  {
+    UserDataInputs in;
+    in.exe_dir = exe_dir;
+    in.legacy_dir = legacy_dir;
+    in.exe_writable = true;
+    in.portable_has_content = false;
+    in.legacy_has_content = true;
+    in.prefer_legacy = true;
+    const UserDataDecision d = ResolveUserData(in);
+    CHECK(d.path == legacy_dir);
+    CHECK(d.source == UserDataSource::kDefault);
+    CHECK(!d.used_legacy_fallback);
+  }
+
+  // 9. prefer_legacy == true when portable already has content -> still uses exe_dir/user.
+  {
+    UserDataInputs in;
+    in.exe_dir = exe_dir;
+    in.legacy_dir = legacy_dir;
+    in.exe_writable = true;
+    in.portable_has_content = true;
+    in.legacy_has_content = true;
+    in.prefer_legacy = true;
+    const UserDataDecision d = ResolveUserData(in);
+    CHECK(d.path == expected_portable);
     CHECK(d.source == UserDataSource::kDefault);
     CHECK(!d.used_legacy_fallback);
   }
@@ -618,6 +671,42 @@ static void TestPlanMerge() {
       }
       CHECK(plan.should_prompt_at_startup);
     }
+  }
+
+  // 9. measure_sizes == false skips recursive byte/file scan while keeping eligibility identical.
+  {
+    MergePlanInputs in;
+    in.exe_dir = exe_dir;
+    in.exe_writable = true;
+    in.user_data = legacy_user;
+    in.game_files = legacy_game;
+    in.measure_sizes = false;
+
+    const MergePlan plan = PlanMerge(in);
+    CHECK(plan.items.size() == 2);
+    if (plan.items.size() == 2) {
+      CHECK(plan.items[0].is_user_data);
+      CHECK(plan.items[0].bytes == 0);
+      CHECK(plan.items[0].files == 0);
+      CHECK(plan.items[1].is_game_files);
+      CHECK(plan.items[1].bytes == 0);
+      CHECK(plan.items[1].files == 0);
+    }
+    CHECK(plan.extra_bytes_needed == 0);
+    CHECK(plan.has_enough_space);
+    CHECK(plan.should_prompt_at_startup);
+
+    // Non-empty destination is still excluded when measure_sizes == false.
+    const fs::path dst_user = exe_dir / "user";
+    CHECK(WriteFileBytes(dst_user / "keep.dat", "k"));
+    const MergePlan filtered = PlanMerge(in);
+    CHECK(filtered.items.size() == 1);
+    if (filtered.items.size() == 1) {
+      CHECK(filtered.items[0].is_game_files);
+      CHECK(filtered.items[0].bytes == 0);
+      CHECK(filtered.items[0].files == 0);
+    }
+    fs::remove_all(dst_user, ec);
   }
 }
 
