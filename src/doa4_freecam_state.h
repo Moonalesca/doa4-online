@@ -38,6 +38,7 @@ struct FrameActions {
   bool active = false;
   bool write_pause = false;
   uint8_t pause_value = 0;
+  bool freeze_timers = false;
   bool write_time_scale = false;
   float time_scale = 1.0f;
   bool double_step = false;

@@ -88,30 +88,35 @@ void TestEnterLivePauseAndSingleFrameStep() {
   FrameActions a = st.StepFrame(fight, true, 0, 1.0f);
   CHECK(a.active);
   CHECK(!a.write_pause);
+  CHECK(!a.freeze_timers);
 
-  // Pause writes pause=1.
+  // Pause writes pause=1 and freezes round/transition timers.
   st.TogglePause();
   CHECK(st.paused());
   a = st.StepFrame(fight, true, 0, 1.0f);
   CHECK(a.active);
   CHECK(a.write_pause && a.pause_value == 1);
+  CHECK(a.freeze_timers);
 
-  // Single-frame step clears pause for exactly one tick, then re-freezes.
+  // Single-frame step clears pause and unfreezes timers for exactly one tick, then re-freezes.
   st.RequestStepFrame();
   a = st.StepFrame(fight, true, 1, 1.0f);
   CHECK(a.active);
   CHECK(a.write_pause && a.pause_value == 0);
+  CHECK(!a.freeze_timers);
 
   a = st.StepFrame(fight, true, 0, 1.0f);
   CHECK(a.active);
   CHECK(a.write_pause && a.pause_value == 1);
+  CHECK(a.freeze_timers);
 
-  // Resume writes pause=0.
+  // Resume writes pause=0 and unfreezes timers.
   st.TogglePause();
   CHECK(!st.paused());
   a = st.StepFrame(fight, true, 1, 1.0f);
   CHECK(a.active);
   CHECK(a.write_pause && a.pause_value == 0);
+  CHECK(!a.freeze_timers);
 }
 
 void TestSpeedTiersAndDoubleStep() {
@@ -205,6 +210,7 @@ void TestSceneExitAndOnlineForceRestore() {
     CHECK(a.write_time_scale && Near(a.time_scale, 1.0f));
     CHECK(!a.hide_game_hud);
     CHECK(!a.double_step);
+    CHECK(!a.freeze_timers);
     CHECK(!st.active());
   }
 
@@ -225,6 +231,7 @@ void TestSceneExitAndOnlineForceRestore() {
     CHECK(a.write_pause && a.pause_value == 0);
     CHECK(a.write_time_scale && Near(a.time_scale, 1.0f));
     CHECK(!a.hide_game_hud);
+    CHECK(!a.freeze_timers);
   }
 }
 
@@ -244,6 +251,7 @@ void TestMenuSuspendPreservesShotAndDisableRestores() {
   CHECK(a.active);
   CHECK(!a.exited_now);
   CHECK(a.hide_game_hud);
+  CHECK(a.freeze_timers);
 
   // Unchecking "Enable Free Camera" while Esc is open immediately exits & restores.
   a = st.StepFrame(fight, /*feature_enabled=*/false, 1, 0.50f);
@@ -252,6 +260,7 @@ void TestMenuSuspendPreservesShotAndDisableRestores() {
   CHECK(a.write_pause && a.pause_value == 0);
   CHECK(a.write_time_scale && Near(a.time_scale, 1.0f));
   CHECK(!a.hide_game_hud);
+  CHECK(!a.freeze_timers);
 }
 
 void TestPausedStepAt2xDoesNotDoubleStep() {

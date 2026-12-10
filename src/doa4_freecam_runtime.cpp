@@ -21,6 +21,8 @@
 extern "C" {
 REX_EXTERN(__imp__sub_8231A4D8);
 REX_EXTERN(__imp__sub_823886D8);
+REX_EXTERN(__imp__sub_8251B2D8);
+REX_EXTERN(__imp__sub_823E8378);
 }
 
 namespace doa4::freecam::runtime {
@@ -100,6 +102,7 @@ struct RuntimeState {
 RuntimeState g_rt;
 std::atomic<bool> g_active{false};
 std::atomic<bool> g_double_step{false};
+std::atomic<bool> g_freeze_timers{false};
 std::atomic<bool> g_hide_game_hud{false};
 std::atomic<uint64_t> g_render_frame{0};
 std::atomic<int> g_driving_slot{0};
@@ -463,6 +466,7 @@ void OnFrameHead(uint8_t* base) {
   }
 
   g_double_step.store(act.double_step, std::memory_order_release);
+  g_freeze_timers.store(act.freeze_timers, std::memory_order_release);
   g_hide_game_hud.store(act.hide_game_hud, std::memory_order_release);
   g_active.store(act.active, std::memory_order_release);
 }
@@ -471,12 +475,17 @@ bool ShouldDoubleStep() {
   return g_double_step.load(std::memory_order_acquire);
 }
 
+bool ShouldFreezeTimers() {
+  return g_freeze_timers.load(std::memory_order_acquire);
+}
+
 void Shutdown() {
   std::lock_guard<std::mutex> lk(g_rt.mu);
   g_rt.session.RequestExit();
   g_rt.photo_cb = nullptr;
   g_active.store(false, std::memory_order_release);
   g_double_step.store(false, std::memory_order_release);
+  g_freeze_timers.store(false, std::memory_order_release);
   g_hide_game_hud.store(false, std::memory_order_release);
 }
 
@@ -603,4 +612,28 @@ REX_HOOK_RAW(sub_8231A4D8) {
 // DOA4 executes its normal UI render-state reset without drawing 2D fight HUDs.
 REX_HOOK_RAW(sub_823886D8) {
   doa4::freecam::runtime::OnRenderHudFrame(ctx, base);
+}
+
+// Hook 3: fight_IsTimerAndDamageFrozen (0x8251B2D8).
+// While Free Camera is paused, returning 1 stops sub_8251A888 (round countdown
+// timer 0x83033B0A / 0x830366DA and elapsed clock), Survival score tick, and
+// pending damage drain so matches never time out or reset while frozen.
+REX_HOOK_RAW(sub_8251B2D8) {
+  if (doa4::freecam::runtime::ShouldFreezeTimers()) {
+    ctx.r3.u64 = 1u;
+    return;
+  }
+  __imp__sub_8251B2D8(ctx, base);
+}
+
+// Hook 4: fight_IsOnlineHoldActive (0x823E8378).
+// While Free Camera is paused, returning 1 holds fight-flow wait loops (KO
+// slow-mo, victory pose, and round transition countdowns on 0x830ACF94) so the
+// round or match never advances while frozen.
+REX_HOOK_RAW(sub_823E8378) {
+  if (doa4::freecam::runtime::ShouldFreezeTimers()) {
+    ctx.r3.u64 = 1u;
+    return;
+  }
+  __imp__sub_823E8378(ctx, base);
 }

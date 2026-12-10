@@ -123,6 +123,7 @@ FrameActions SessionState::StepFrame(const SceneSnapshot& s, bool feature_enable
       }
       out.hide_game_hud = false;
       out.double_step = false;
+      out.freeze_timers = false;
       pause_written_ = false;
       time_scale_modified_ = false;
       was_active_ = false;
@@ -140,6 +141,7 @@ FrameActions SessionState::StepFrame(const SceneSnapshot& s, bool feature_enable
     want_paused_this_tick = false;
     step_pending_ = false;
   }
+  out.freeze_timers = want_paused_this_tick;
 
   if (want_paused_this_tick) {
     if (guest_pause_now == 0u || !pause_written_) {

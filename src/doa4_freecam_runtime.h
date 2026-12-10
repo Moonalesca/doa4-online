@@ -52,6 +52,10 @@ void OnFrameHead(uint8_t* base);
 // Called from sub_824F31E8 (src/retail/rpo_match_hooks.cpp) for 2x speed cadence.
 bool ShouldDoubleStep();
 
+// Called from sub_8251B2D8 / sub_823E8378 while Free Camera is paused to freeze
+// the round countdown timer and round-end/transition wait loops.
+bool ShouldFreezeTimers();
+
 void Shutdown();
 
 }  // namespace doa4::freecam::runtime
