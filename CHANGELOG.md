@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.26 (2026-12-10)
+
+### Added
+- **Ultrawide (`21:9` / `32:9`) & skippable story endings (PR #33, Moonalesca):** Added `21:9` and `32:9` aspect ratio options in Esc -> Game (with live hitbox viewport alignment and edge-to-edge HUD backdrop gradients) and a live **Skip story endings on first playthrough** toggle.
+- **PlayStation, Nintendo Switch, and Steam Controller button prompts (PR #34 & PR #38, Moonalesca):** Added **PlayStation (DualShock 4 colours)**, **PlayStation (DualSense white)**, **Nintendo Switch**, and **Steam Controller** prompt styles in Esc -> Controls via an in-memory `spr.afs` overlay. Prompts automatically match your connected controller at startup until you choose a style manually, and Sparring Command List `F`/`P`/`K` balls stay cleanly separated from controller icons with retail colour coding.
+- **Mute BGM toggle:** Added a **Mute BGM** toggle beside Volume in Esc -> Game that mutes background music only while leaving SFX and character voices intact.
+- **Two-way Age sync:** Synced the Esc -> Extras **Age** slider (`1-99`) with the in-game Options **Age** setting (`13-99`) so both always stay aligned.
+- **Collapsible Esc menu sections & Star on GitHub button:** Added collapsible groups across the Game, Controls, and Extras tabs with automatic window resizing on expand, plus a non-intrusive **Star on GitHub** button in the Esc menu footer.
+
+### Fixed
+- **Free Camera pause timer & Battle Viewer replay pause:** Freezing gameplay in Free Camera now also freezes the match round timer, round-transition countdowns, and Battle Viewer replay playback (while keeping `+1` frame step working in sync).
+
+### Improved
+- **Profile-Guided Optimization (PGO):** Refreshed the LLVM 23.1.4 PGO profile (`pgo/doa4.profdata`) for `0.4.26`.
+
+### Credits
+- Special thanks to **Moonalesca (Moon)** for PR #33 (ultrawide & skippable story endings), PR #34 (PlayStation & Nintendo Switch button prompts), and PR #38 (Steam Controller button prompts)!
+
 ## 0.4.25 (2026-12-09)
 
 ### Added
