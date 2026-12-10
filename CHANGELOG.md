@@ -7,6 +7,7 @@
 - **GPU-thread CPU overhead (`rexglue-sdk` `962db0de`, `a2d7a9a5`):** Batched 2-frame watch-ahead page protection with a lockless no-upload fast path, added a kernel-watched guest `IM_LOAD` shader cache, per-fetch texture-key caching, and bulk plain-register copies — reducing GPU-thread CPU cycles by ~21% on top of upload hoisting (~30–33% cumulative).
 
 ### Fixed
+- **DOA ONLINE host migration (rooms no longer disband when host leaves or drops):** Kept multi-player rooms alive across both clean host departures and host timeouts/crashes while preserving UDP direct/relay connections, custom costume catalogs, and in-progress spectated matches. The game's promoted host now claims the existing room in place via `ROOM_CLAIM` (with retry handling and clean fallback) so remaining players stay together in the lobby instead of being booted back to the avatar screen.
 - **Asleep-monitor / headless CPU spin (`rexglue-sdk` `483e206f`):** Paced `DXGI UI Tick` when `WaitForVBlank` returns immediately while displays are asleep or headless, cutting UI-tick thread CPU by 99.8% (saving a full CPU core) while preserving normal vblank waits on awake monitors.
 
 ## 0.4.26 (2026-12-10)
