@@ -246,6 +246,7 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   void PickLanguage(uint8_t id);
   void DrawControlsTab();
   void DrawPadSection();
+  void DrawButtonPromptsSection();
   void DrawKeyboardSection();
   void DrawFreeCameraSection();
   // The Controls tab's last section (Hotkeys Task 5, spec Part 1): one row per hotkeys::kHotkeys entry, its key button

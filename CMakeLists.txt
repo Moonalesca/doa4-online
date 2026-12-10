@@ -66,6 +66,7 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_age_sync_hooks.cpp
     src/doa4_music_mute_hooks.cpp
     src/doa4_title_word.cpp
+    src/doa4_button_prompts.cpp
     src/doa4_intro_skip.cpp
     src/doa4_discord.cpp
     src/doa4_discord_proto.cpp

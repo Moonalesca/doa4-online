@@ -321,6 +321,7 @@ Please report bugs on the [GitHub Issues page](https://github.com/Dwreckgg/doa4-
 - [MK-3D-rollback](https://github.com/Jstackzz/MK-3D-rollback) by Jstackzz (studied for lobby, rotation, and hold-point design).
 - Rollback research references (no code taken): [Project Slippi](https://github.com/project-slippi/Ishiiruka) (and Arte / [JulienBernard3383279](https://github.com/JulienBernard3383279), whose input-suggestion concept led to our 1-frame pad lag fix), [Flycast](https://github.com/flyinghead/flycast), [Xenia Canary netplay](https://github.com/AdrianCassar/xenia-canary) (AdrianCassar), [RMG-K](https://github.com/Jay-Day/RMG-K), [3SX](https://github.com/crowded-street/3sx), and [Giuroll](https://github.com/Hagb/giuroll).
 - [sheikproject](https://github.com/sheikproject): heavily modified XeNTaX Blender DOA4 import script that informed the DOAX2 swimsuit converter recipe.
+- [Kenney](https://kenney.nl): the PlayStation, Nintendo Switch and Steam Deck button icons (the "Input Prompts" pack, CC0).
 - Everyone who playtested online, downloaded the port, and reported bugs.
 
 Full attributions and licenses are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

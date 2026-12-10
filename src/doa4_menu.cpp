@@ -45,6 +45,7 @@
 #endif
 
 #include "doa4_age_sync.h"
+#include "doa4_button_prompts.h"
 #include "doa4_config.h"
 #include "doa4_discord.h"
 #include "doa4_display.h"
@@ -261,6 +262,9 @@ constexpr const char* kLocalNameReset = "Reset to default (User).";
 constexpr const char* kLocalNameBad =
     "Use 1-15 letters, numbers, spaces, '-', '_' or '.' (no leading, trailing or double spaces).";
 constexpr const char* kGameFilesNote = "A new location is used from the next start.";
+constexpr float kButtonPromptsComboWidth = 260.0f;
+constexpr const char* kButtonPromptsNote =
+    "Shown in menus, tutorials and the Command List. Icons by Kenney (kenney.nl, CC0).";
 constexpr const char* kButtonNotesNote = "The game's Type A layout. Its Button Config (Options) can change these.";
 constexpr const char* kNoControllerNote = "No controller in this slot.";
 constexpr const char* kKeyboardLabel = "Use keyboard as controller";
@@ -992,6 +996,11 @@ float MenuDialog::WidestRow() {
   w.push_back(row({button("Change..."), text(online_view::kLockedText), button("Open folder")}));
   w.push_back(button("Move files into game folder..."));
   // Controls
+  w.push_back(display::MenuPx(kButtonPromptsComboWidth, ImGui::GetFontSize()));
+  w.push_back(text(kButtonPromptsNote));
+  for (const prompts::Choice& c : prompts::kChoices) {
+    w.push_back(text(fmt::format("Applies after a restart. Now showing: {}.", c.label)));
+  }
   w.push_back(toggles(std::array<std::string, 4>{"Player 1", "Player 2", "Player 3", "Player 4"}));
   w.push_back(toggle("Vibration (Player 4)"));
   w.push_back(text(kNoControllerNote));
@@ -1340,7 +1349,8 @@ void MenuDialog::DrawControlsTab() {
     DrawPadSection();
     ImGui::Spacing();
     ImGui::SeparatorText("What the buttons do");
-    if (ImGui::BeginTable("button_notes", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+    if (ImGui::BeginTable("button_notes", 2,
+                          ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchSame)) {
       ImGui::TableSetupColumn("Button", ImGuiTableColumnFlags_WidthFixed, display::MenuPx(kTableFirstColumnWidth, ImGui::GetFontSize()));
       ImGui::TableSetupColumn("Action");
       for (const auto& note : kButtonNotes) {
@@ -1356,6 +1366,11 @@ void MenuDialog::DrawControlsTab() {
     ImGui::Spacing();
   } else if (listen_ == Listen::kPad) {
     listen_ = Listen::kNone;
+  }
+
+  if (ImGui::CollapsingHeader("Button prompts", ImGuiTreeNodeFlags_DefaultOpen)) {
+    DrawButtonPromptsSection();
+    ImGui::Spacing();
   }
 
   if (ImGui::CollapsingHeader("Keyboard", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -1376,6 +1391,41 @@ void MenuDialog::DrawControlsTab() {
     DrawHotkeysSection();
   } else if (listen_ == Listen::kHotkey) {
     listen_ = Listen::kNone;
+  }
+}
+
+// The button prompts (doa4_button_prompts.h): read once at start-up, so a pick is saved for the next start and the
+// running game keeps its pictures. Host-only (only pictures change; netplay never hashes them), so the choice is saved in
+// a session too, as the render scale is; only the restart is locked there.
+void MenuDialog::DrawButtonPromptsSection() {
+  const prompts::Style saved = prompts::FromSetting(rex::cvar::Query<std::string>("doa4_button_prompts"));
+  ImGui::SetNextItemWidth(display::MenuPx(kButtonPromptsComboWidth, ImGui::GetFontSize()));
+  if (ImGui::BeginCombo("##button_prompts", prompts::ChoiceOf(saved).label)) {
+    for (const prompts::Choice& choice : prompts::kChoices) {
+      const bool selected = choice.style == saved;
+      if (ImGui::Selectable(choice.label, selected) && !selected) {
+        SaveThenSet("doa4_button_prompts", choice.value, true);
+      }
+      if (selected) ImGui::SetItemDefaultFocus();
+    }
+    ImGui::EndCombo();
+  }
+  ImGui::TextDisabled("%s", kButtonPromptsNote);
+  if (saved != prompts::Running()) {
+    ImGui::TextColored(kNoteColor, "Applies after a restart. Now showing: %s.", prompts::ChoiceOf(prompts::Running()).label);
+    ImGui::BeginDisabled(Locked(online_view::Control::kVideoRestart));
+    if (ImGui::Button("Restart now##prompts")) {
+      Restart(online_view::Control::kVideoRestart);
+    }
+    ImGui::EndDisabled();
+    if (Locked(online_view::Control::kVideoRestart)) {
+      ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
+    }
+    if (host_.extras) {
+      if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
+        ImGui::TextColored(kErrorColor, "%s", warning);
+      }
+    }
   }
 }
 
@@ -1413,7 +1463,8 @@ void MenuDialog::DrawPadSection() {
   }
 
   const PadRemap remap = CurrentRemap(slot_, hid);
-  if (ImGui::BeginTable("pad", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+  if (ImGui::BeginTable("pad", 2,
+                        ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchSame)) {
     ImGui::TableSetupColumn("Control", ImGuiTableColumnFlags_WidthFixed, display::MenuPx(kTableFirstColumnWidth, ImGui::GetFontSize()));
     ImGui::TableSetupColumn("Driven by");
     for (size_t row = 0; row < rex::hid::kPadControlCount; ++row) {
@@ -1458,7 +1509,8 @@ void MenuDialog::DrawKeyboardSection() {
     }
   }
 
-  if (ImGui::BeginTable("keys", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+  if (ImGui::BeginTable("keys", 2,
+                        ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchSame)) {
     ImGui::TableSetupColumn("Control", ImGuiTableColumnFlags_WidthFixed, display::MenuPx(kTableFirstColumnWidth, ImGui::GetFontSize()));
     ImGui::TableSetupColumn("Key");
     for (size_t row = 0; row < kKeyRows.size(); ++row) {
@@ -1550,7 +1602,8 @@ void MenuDialog::DrawFreeCameraSection() {
 
   if (ImGui::CollapsingHeader("Free Camera controller bindings")) {
     freecam::PadBindTable pad_binds = freecam::runtime::GetPadBinds();
-    if (ImGui::BeginTable("freecam_pad", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+    if (ImGui::BeginTable("freecam_pad", 2,
+                          ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchSame)) {
       ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, col0_w);
       ImGui::TableSetupColumn("Button");
       for (size_t row = 0; row < size_t(freecam::PadAction::kCount); ++row) {
@@ -1602,7 +1655,8 @@ void MenuDialog::DrawFreeCameraSection() {
     ImGui::TextWrapped("%s", note.c_str());
     ImGui::PopStyleColor();
     freecam::KeyBindTable key_binds = freecam::runtime::GetKeyBinds();
-    if (ImGui::BeginTable("freecam_key", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+    if (ImGui::BeginTable("freecam_key", 2,
+                          ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchSame)) {
       ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, col0_w);
       ImGui::TableSetupColumn("Key");
       for (size_t row = 0; row < size_t(freecam::KeyAction::kCount); ++row) {
@@ -1641,7 +1695,8 @@ void MenuDialog::DrawFreeCameraSection() {
 }
 
 void MenuDialog::DrawHotkeysSection() {
-  if (ImGui::BeginTable("hotkeys", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+  if (ImGui::BeginTable("hotkeys", 2,
+                        ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchSame)) {
     ImGui::TableSetupColumn("Hotkey", ImGuiTableColumnFlags_WidthFixed, HotkeyLabelWidth());
     ImGui::TableSetupColumn("Key");
     const ImGuiStyle& style = ImGui::GetStyle();
