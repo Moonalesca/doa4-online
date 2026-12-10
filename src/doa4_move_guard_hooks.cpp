@@ -22,6 +22,8 @@
 #include "net/np_session.h"
 
 extern "C" {
+REX_EXTERN(__imp__sub_822F0098);
+REX_EXTERN(__imp__sub_82305728);
 REX_EXTERN(__imp__sub_82322120);
 REX_EXTERN(__imp__sub_82504418);
 REX_EXTERN(__imp__sub_82504500);
@@ -159,4 +161,44 @@ REX_HOOK_RAW(sub_8250A7B0) {
     }
   }
   __imp__sub_8250A7B0(ctx, base);
+}
+
+// sub_82305728 (partner Tag-change check): when spectating a 3p/4p online Tag match, sub_824B13F0 leaves
+// 0x830B8C84[1..3] == 0 and 0x830B8C88[1..3] == 0xFF while sub_824060A8 mirrors the spectator's local pad into
+// slot 2. Skip the partner check (return -1 / 0xFFFF = no tag action) when the partner slot is inactive or has an
+// invalid button-config ID so spectator buttons never feed fighter 0 or dereference NULL in sub_822F0098.
+REX_HOOK_RAW(sub_82305728) {
+  const uint32_t player = ctx.r3.u32;
+  if (mg::ShouldSkipPartnerTagCheck(GuestMem{base}, player)) {
+    static std::atomic<uint32_t> partner_lines{0};
+    if (partner_lines.fetch_add(1, std::memory_order_relaxed) < kDetailLines) {
+      const uint32_t partner = mg::PartnerSlotForFighter(GuestMem{base}, player);
+      REXLOG_WARN(
+          "[doa4][MOVEGUARD] partner-tag: player {} partner slot {} inactive/unassigned (active={}, pad_id={:#04x}, "
+          "caller {:#010x}): skipped",
+          player, partner, unsigned(base[mg::kHumanFlagsAddr + partner]),
+          unsigned(base[mg::kPadConfigIdsAddr + partner]), uint32_t(ctx.lr));
+    }
+    ctx.r3.s64 = -1;
+    return;
+  }
+  __imp__sub_82305728(ctx, base);
+}
+
+// sub_822F0098 (pad-to-action translator): defense-in-depth against sub_822F3178 returning NULL for pad_id == 4 or
+// pad_id >= 10 (such as 0xFF unassigned). Returning 0 avoids the NULL dereference on any pressed button bit.
+REX_HOOK_RAW(sub_822F0098) {
+  const uint8_t pad_id = uint8_t(ctx.r4.u32 & 0xFFu);
+  if (!mg::PadConfigIdValid(pad_id)) {
+    static std::atomic<uint32_t> pad_lines{0};
+    if (pad_lines.fetch_add(1, std::memory_order_relaxed) < kDetailLines) {
+      REXLOG_WARN(
+          "[doa4][MOVEGUARD] pad-translate: invalid pad_id {:#04x} (raw_buttons={:#010x}, caller {:#010x}): "
+          "answered with 0",
+          unsigned(pad_id), ctx.r3.u32, uint32_t(ctx.lr));
+    }
+    ctx.r3.u64 = 0;
+    return;
+  }
+  __imp__sub_822F0098(ctx, base);
 }

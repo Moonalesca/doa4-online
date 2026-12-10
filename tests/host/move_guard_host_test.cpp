@@ -256,6 +256,98 @@ int main() {
     CHECK(m(kRec0 + 1 * kRecSize + mg::kStageFallOffset) == 0);
     CHECK(m(mg::kStageTransSideAddr + 3) == 3u);
   }
+  {  // 8.4: sub_822F0098 / sub_82305728 unassigned partner pad guard (spectating 3p/4p online Tag Battle)
+    // sub_822F3178 accepts local pads 0..3 and online remote pads 5..9; returns NULL for 4 and >= 10 (incl. 0xFF).
+    for (uint32_t id = 0; id < 256; ++id) {
+      const bool expect_valid = (id < 4u) || (id >= 5u && id <= 9u);
+      CHECK(mg::PadConfigIdValid(uint8_t(id)) == expect_valid);
+    }
+
+    // Helper to populate the 4-entry fighter-slot roster table at 0x830AD108 (stride 77 per team, 5 per member, +3).
+    auto set_roster = [](Mem& m, uint8_t s0, uint8_t s1, uint8_t s2, uint8_t s3) {
+      m.Put8(0x830AD108u + 0 * 77 + 0 * 5 + 3, s0);  // slot 0 (team 0, member 0)
+      m.Put8(0x830AD108u + 1 * 77 + 0 * 5 + 3, s1);  // slot 1 (team 1, member 0)
+      m.Put8(0x830AD108u + 0 * 77 + 1 * 5 + 3, s2);  // slot 2 (team 0, member 1)
+      m.Put8(0x830AD108u + 1 * 77 + 1 * 5 + 3, s3);  // slot 3 (team 1, member 1)
+    };
+    auto set_pads = [](Mem& m, uint8_t a0, uint8_t a1, uint8_t a2, uint8_t a3, uint8_t c0, uint8_t c1, uint8_t c2,
+                       uint8_t c3) {
+      m.Put8(mg::kHumanFlagsAddr + 0, a0);
+      m.Put8(mg::kHumanFlagsAddr + 1, a1);
+      m.Put8(mg::kHumanFlagsAddr + 2, a2);
+      m.Put8(mg::kHumanFlagsAddr + 3, a3);
+      m.Put8(mg::kPadConfigIdsAddr + 0, c0);
+      m.Put8(mg::kPadConfigIdsAddr + 1, c1);
+      m.Put8(mg::kPadConfigIdsAddr + 2, c2);
+      m.Put8(mg::kPadConfigIdsAddr + 3, c3);
+    };
+
+    // Crash scenario (dead_or_alive_4_0033.log): spectator in 3p/4p online Tag (sub_824B13F0 r31 == -1).
+    // Only slot 0 is active (local pad 0); slots 1..3 are inactive (0) with config ID 0xFF.
+    {
+      Mem m;
+      set_roster(m, 10, 11, 12, 13);
+      m.Put8(kRec0 + 0 * kRecSize + 33, 10);  // fighter 0 -> slot 0 -> partner slot 2
+      m.Put8(kRec0 + 1 * kRecSize + 33, 11);  // fighter 1 -> slot 1 -> partner slot 3
+      set_pads(m, 1, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF);
+      CHECK(mg::PartnerSlotForFighter(m, 0) == 2u);
+      CHECK(mg::PartnerSlotForFighter(m, 1) == 3u);
+      CHECK(mg::ShouldSkipPartnerTagCheck(m, 0));  // slot 2 inactive & 0xFF -> skipped!
+      CHECK(mg::ShouldSkipPartnerTagCheck(m, 1));  // slot 3 inactive & 0xFF -> skipped!
+    }
+
+    // Online 2v2 Tag participant: all 4 slots active with online config IDs 5..8 -> NOT skipped.
+    {
+      Mem m;
+      set_roster(m, 10, 11, 12, 13);
+      m.Put8(kRec0 + 0 * kRecSize + 33, 10);  // slot 0 -> partner 2
+      m.Put8(kRec0 + 1 * kRecSize + 33, 11);  // slot 1 -> partner 3
+      m.Put8(kRec0 + 2 * kRecSize + 33, 12);  // slot 2 -> partner 0
+      m.Put8(kRec0 + 3 * kRecSize + 33, 13);  // slot 3 -> partner 1
+      set_pads(m, 1, 1, 1, 1, 5, 7, 6, 8);
+      CHECK(mg::PartnerSlotForFighter(m, 0) == 2u);
+      CHECK(mg::PartnerSlotForFighter(m, 1) == 3u);
+      CHECK(mg::PartnerSlotForFighter(m, 2) == 0u);
+      CHECK(mg::PartnerSlotForFighter(m, 3) == 1u);
+      CHECK(!mg::ShouldSkipPartnerTagCheck(m, 0));
+      CHECK(!mg::ShouldSkipPartnerTagCheck(m, 1));
+      CHECK(!mg::ShouldSkipPartnerTagCheck(m, 2));
+      CHECK(!mg::ShouldSkipPartnerTagCheck(m, 3));
+    }
+
+    // Online 2v1 Tag participant (team 0 has 2 humans: slots 0 & 2 active; team 1 solo: slot 1 active, slot 3 inactive).
+    {
+      Mem m;
+      set_roster(m, 10, 11, 12, 13);
+      m.Put8(kRec0 + 0 * kRecSize + 33, 10);  // slot 0 -> partner 2 (valid)
+      m.Put8(kRec0 + 1 * kRecSize + 33, 11);  // slot 1 -> partner 3 (inactive/0xFF)
+      set_pads(m, 1, 1, 1, 0, 5, 7, 6, 0xFF);
+      CHECK(!mg::ShouldSkipPartnerTagCheck(m, 0));
+      CHECK(mg::ShouldSkipPartnerTagCheck(m, 1));
+    }
+
+    // Offline 2v2 Tag: local pads 0..3 -> NOT skipped; invalid pad config ID 4 even when active -> skipped.
+    {
+      Mem m;
+      set_roster(m, 10, 11, 12, 13);
+      m.Put8(kRec0 + 0 * kRecSize + 33, 10);
+      m.Put8(kRec0 + 1 * kRecSize + 33, 11);
+      set_pads(m, 1, 1, 1, 1, 0, 1, 2, 4);  // partner of fighter 1 (slot 3) has invalid config ID 4
+      CHECK(!mg::ShouldSkipPartnerTagCheck(m, 0));
+      CHECK(mg::ShouldSkipPartnerTagCheck(m, 1));
+    }
+
+    // Unmatched fighter slot falls back to slot 0 (matching sub_823E61A0), partner slot 2; OOB player stands down.
+    {
+      Mem m;
+      set_roster(m, 10, 11, 12, 13);
+      m.Put8(kRec0 + 0 * kRecSize + 33, 99);  // not in roster -> sub_823E61A0 returns 0 -> partner slot 2
+      set_pads(m, 1, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF);
+      CHECK(mg::PartnerSlotForFighter(m, 0) == 2u);
+      CHECK(mg::ShouldSkipPartnerTagCheck(m, 0));
+      CHECK(!mg::ShouldSkipPartnerTagCheck(m, 4));  // OOB player stands down
+    }
+  }
   if (g_failures) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

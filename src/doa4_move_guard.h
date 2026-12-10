@@ -195,6 +195,49 @@ bool ClearStaleStageTransitionForTagEntry(const Mem& mem, Put put, uint32_t side
   return cleared;
 }
 
+// sub_822F0098 (pad-to-action translator) / sub_82305728 (2P-team Tag partner change check):
+// When spectating a 3p/4p online Tag Battle, sub_824B13F0 sees sub_8243C3B0() == -1 (spectator), still sets
+// 0x830318F0[side] = 1 (2 human players on team) and fighter[0..1].type = 1, but only populates slot 0 in
+// 0x830B8C84/0x830B8C88 ({1,0,0,0} / {0,0xFF,0xFF,0xFF}). Every frame sub_824060A8 mirrors slot 0's local pad into
+// slot 2 (0x830366E0 + 2*44) because 0x830B8C84[2] == 0. When the spectator presses a button, sub_82305728(0) passes
+// that mirrored button word and pad_id = 0x830B8C88[2] = 0xFF into sub_822F0098; sub_822F3178(0xFF) returns NULL
+// (valid IDs are local 0..3 and online remote 5..9), and sub_822F0098 dereferences 0x00000000.
+inline constexpr uint32_t kPadConfigIdsAddr = 0x830B8C88u;  // u8[4]: 0..3 local, 5..9 online, 0xFF unassigned
+inline constexpr uint32_t kFighterSlotOffset = 33u;         // +33 in fighter record (0x83033B40 + player * 156)
+inline constexpr uint32_t kSlotRosterBase = 0x830AD108u;    // 0x830B0000 - 12024 (read by sub_823E61A0)
+inline constexpr uint32_t kSlotRosterTeamStride = 77u;
+inline constexpr uint32_t kSlotRosterMemberStride = 5u;
+inline constexpr uint32_t kSlotRosterIdOffset = 3u;
+
+inline bool PadConfigIdValid(uint8_t pad_id) {
+  return pad_id < 4u || (pad_id >= 5u && pad_id <= 9u);
+}
+
+// Replicates sub_823E61A0(fighter[player].slot) ^ 2: returns the tag partner's controller slot (0..3).
+template <class Mem>
+uint32_t PartnerSlotForFighter(const Mem& mem, uint32_t player) {
+  const uint8_t target = mem(kFighters + player * kFighterSize + kFighterSlotOffset);
+  uint32_t slot = 0u;
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    const uint32_t team = i & 1u;
+    const uint32_t member = i >> 1u;
+    const uint32_t addr =
+        kSlotRosterBase + team * kSlotRosterTeamStride + member * kSlotRosterMemberStride + kSlotRosterIdOffset;
+    if (mem(addr) == target) {
+      slot = i;
+      break;
+    }
+  }
+  return slot ^ 2u;
+}
+
+template <class Mem>
+bool ShouldSkipPartnerTagCheck(const Mem& mem, uint32_t player) {
+  if (player >= kPlayers) return false;
+  const uint32_t partner_slot = PartnerSlotForFighter(mem, player);
+  return mem(kHumanFlagsAddr + partner_slot) == 0u || !PadConfigIdValid(mem(kPadConfigIdsAddr + partner_slot));
+}
+
 // The empty record in a block of kEmptyBlockSize guest bytes: put(address, byte) writes one guest byte.
 template <class Put>
 void FillEmptyRecord(uint32_t block, Put put) {

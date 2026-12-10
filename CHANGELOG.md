@@ -10,6 +10,7 @@
 - **Collapsible Esc menu sections & Star on GitHub button:** Added collapsible groups across the Game, Controls, and Extras tabs with automatic window resizing on expand, plus a non-intrusive **Star on GitHub** button in the Esc menu footer.
 
 ### Fixed
+- **3P/4P online Tag Battle spectator crash:** Guarded the Tag partner-change check (`sub_82305728`) and pad-to-action translator (`sub_822F0098`) against unassigned spectator pad-config IDs (`0xFF`) so pressing buttons while spectating a 3-player or 4-player online Tag match no longer crashes the game.
 - **Free Camera pause timer & Battle Viewer replay pause:** Freezing gameplay in Free Camera now also freezes the match round timer, round-transition countdowns, and Battle Viewer replay playback (while keeping `+1` frame step working in sync).
 
 ### Improved
