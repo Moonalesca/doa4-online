@@ -23,6 +23,7 @@ REX_EXTERN(__imp__sub_8231A4D8);
 REX_EXTERN(__imp__sub_823886D8);
 REX_EXTERN(__imp__sub_8251B2D8);
 REX_EXTERN(__imp__sub_823E8378);
+REX_EXTERN(__imp__sub_823F0118);
 }
 
 namespace doa4::freecam::runtime {
@@ -628,12 +629,39 @@ REX_HOOK_RAW(sub_8251B2D8) {
 
 // Hook 4: fight_IsOnlineHoldActive (0x823E8378).
 // While Free Camera is paused, returning 1 holds fight-flow wait loops (KO
-// slow-mo, victory pose, and round transition countdowns on 0x830ACF94) so the
-// round or match never advances while frozen.
+// slow-mo, victory pose, round transition countdowns on 0x830ACF94, and
+// Battle Viewer's outer loop sub_823E10B0) so rounds/replays stay frozen.
 REX_HOOK_RAW(sub_823E8378) {
   if (doa4::freecam::runtime::ShouldFreezeTimers()) {
     ctx.r3.u64 = 1u;
     return;
   }
   __imp__sub_823E8378(ctx, base);
+}
+
+// Hook 5: replay_StepController (0x823F0118).
+// In Battle Viewer replays, this advances the replay timeline cursor
+// (0x830AD428 -> 0x830366DC) and overwrites 0x82FCCC3F = 0 whenever the cursor
+// moves, which previously undid Free Camera's pause flag every frame. If
+// reached while Free Camera is paused, zeroing the frame delta and playback
+// mode makes it take its own native paused branch (cursor unchanged,
+// 0x82FCCC3F = 1, audio clock paused) and restores both on return.
+REX_HOOK_RAW(sub_823F0118) {
+  if (!doa4::freecam::runtime::ShouldFreezeTimers()) {
+    __imp__sub_823F0118(ctx, base);
+    return;
+  }
+  constexpr uint32_t kReplayFrameDeltaAddr = 0x83033A10u;
+  constexpr uint32_t kReplayPlaybackModeAddr = 0x830AD438u;
+  constexpr uint32_t kReplayCameraModeAddr = 0x82FCC953u;
+  const float saved_dt = rex::memory::load_and_swap<float>(base + kReplayFrameDeltaAddr);
+  const uint8_t saved_mode = base[kReplayPlaybackModeAddr];
+  const uint8_t saved_cam = base[kReplayCameraModeAddr];
+  rex::memory::store_and_swap<float>(base + kReplayFrameDeltaAddr, 0.0f);
+  base[kReplayPlaybackModeAddr] = 0u;
+  base[kReplayCameraModeAddr] = 0u;
+  __imp__sub_823F0118(ctx, base);
+  rex::memory::store_and_swap<float>(base + kReplayFrameDeltaAddr, saved_dt);
+  base[kReplayPlaybackModeAddr] = saved_mode;
+  base[kReplayCameraModeAddr] = saved_cam;
 }
