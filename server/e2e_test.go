@@ -26,6 +26,7 @@ import (
 	"d4ro/internal/app"
 	"d4ro/internal/economy"
 	"d4ro/internal/matches"
+	"d4ro/internal/rooms"
 	"d4ro/internal/stats"
 	"d4ro/internal/wire"
 )
@@ -1028,4 +1029,69 @@ func TestE2EHostMigrationCleanAndCrash(t *testing.T) {
 	if rl.Req != srSeq || len(rl.Rooms) != 1 || rl.Rooms[0].Sid != sid || rl.Rooms[0].HostNumber != b.w.Number {
 		t.Fatalf("A ROOM_SEARCH after B claim = %+v", rl)
 	}
+
+	// Phase 2: Unclean host crash / expiry (B stops heartbeating for RoomExpiryS=10s).
+	// A rejoins sid so A and C remain together when B expires.
+	a.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sid}.Marshal())
+	a.until(wire.TypeRoomJoined, nil)
+	relayAC := func(tag string) {
+		t.Helper()
+		dg := wire.Relay{Token: tok, From: a.w.Number, To: c.w.Number, Chan: 0, Payload: []byte(tag)}.Marshal()
+		if _, err := ua.conn.WriteToUDP(dg, udpSrv); err != nil {
+			t.Fatal(err)
+		}
+		if got := uc.read(); !bytes.Equal(got, dg) {
+			t.Fatalf("%s: C got %x, want %x", tag, got, dg)
+		}
+	}
+	relayAC("before-host-crash")
+
+	untilWithin := func(cl *tcli, typ uint8, wait time.Duration, ok func(wire.Frame) bool) wire.Frame {
+		t.Helper()
+		deadline := time.After(wait)
+		for {
+			select {
+			case f, open := <-cl.frames:
+				if !open {
+					t.Fatalf("%s: connection closed waiting for type %d", cl.name, typ)
+				}
+				if f.Type == typ && (ok == nil || ok(f)) {
+					return f
+				}
+			case <-deadline:
+				t.Fatalf("%s: no matching frame type %d within %v", cl.name, typ, wait)
+			}
+		}
+	}
+
+	// B never heartbeats -> Expire() evicts B after RoomExpiryS=10s:
+	// B gets ROOM_GONE(ReasonExpired); A and C stay in sid (hostAbsent, same token) and keep relaying UDP.
+	rgFrame := untilWithin(b, wire.TypeRoomGone, 15*time.Second, nil)
+	rg, err := wire.UnmarshalRoomGone(rgFrame.Body)
+	if err != nil || rg.Sid != sid || rg.Reason != rooms.ReasonExpired {
+		t.Fatalf("evicted host B ROOM_GONE = (%+v, %v), want sid %x reason %d", rg, err, sid, rooms.ReasonExpired)
+	}
+	ma := mustMembers(t, untilWithin(a, wire.TypeMembers, 5*time.Second, func(f wire.Frame) bool {
+		m := mustMembers(t, f)
+		return len(m.Members) == 2 && m.Members[0].Flags == 0 && m.Members[1].Flags == 0
+	}))
+	if ma.Token != tok {
+		t.Fatalf("crash hostAbsent token %x != %x", ma.Token, tok)
+	}
+	relayAC("during-crash-host-absent")
+
+	// C claims host in place after B's crash: same sid & token, UDP relay continues.
+	clSeq2 := c.send(wire.TypeRoomClaim, wire.RoomClaim{Sid: sid, PublicSlots: 4, Record: []byte("recC"), Qos: []byte("qC")}.Marshal())
+	mcHost := mustMembers(t, c.until(wire.TypeMembers, func(f wire.Frame) bool {
+		m := mustMembers(t, f)
+		return len(m.Members) == 2 && m.Members[0].Number == c.w.Number && m.Members[0].Flags == 1
+	}))
+	if mcHost.Token != tok {
+		t.Fatalf("post-crash-claim token %x != %x", mcHost.Token, tok)
+	}
+	rc3, _ := wire.UnmarshalRoomCreated(c.until(wire.TypeRoomCreated, nil).Body)
+	if rc3.Req != clSeq2 || rc3.Status != 0 || rc3.Token != tok {
+		t.Fatalf("C ROOM_CLAIM reply %+v, want status 0 tok %x", rc3, tok)
+	}
+	relayAC("after-crash-claim")
 }

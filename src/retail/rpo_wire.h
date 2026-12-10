@@ -239,6 +239,7 @@ struct RoomClaim {  // 22
   uint8_t private_slots = 0;
   Bytes record;  // blob16(8192)
   Bytes qos;     // blob16(4096)
+  bool operator==(const RoomClaim&) const = default;
 };
 struct StatsWrite {  // 30
   std::array<uint8_t, 16> write_id{};

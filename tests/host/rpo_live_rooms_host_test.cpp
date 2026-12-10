@@ -2851,6 +2851,58 @@ static void ClaimFallbackAbortsIfSidMoved() {
   CHECK(fake.count_type(wire::kTypeRoomCreate) == 0);
   live::Abandon(jt2);
   live::ResetForTest();
+
+  // 2. Overlapping ROOM_CLAIM on the same sid: claim #1 succeeds and promotes r.hosting = true
+  //    (r.member = false); claim #2 falling back must NOT clobber the live hosted room or
+  //    submit a fresh ROOM_CREATE. Also BeginClaim rejects fallback_sid == 0.
+  {
+    FakeServer fake2({});
+    CHECK(fake2.Start());
+    GateFresh();
+    CHECK(StartOnline(fake2));
+    CHECK(live::BeginClaim(kRoomSid, 0, doa4::rp::meet::Record{{"host", "3"}}, {}, 4, 0) == 0);
+
+    At(1000);
+    const uint32_t jt_ov = live::BeginJoin(kRoomSid);
+    CHECK(jt_ov != 0 && WaitUntil([&] { return live::Ready(jt_ov); }, 500));
+    CHECK(live::FinishJoin(jt_ov) == 0);
+
+    std::atomic<int> claim_n{0};
+    fake2.set_handler([&](const doa4::rpo::fake::Received& r) -> std::vector<doa4::rpo::fake::Reply> {
+      if (r.type == wire::kTypeRoomClaim) {
+        if (++claim_n == 1) {
+          return {{wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{r.seq, 0, Tok77()})}};
+        }
+        return {{wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{r.seq, 2, {}})}};
+      }
+      return {};
+    });
+
+    At(1020);
+    const live::CreateCall c1 =
+        live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x6001, 0x7001, kRoomSid);
+    const live::CreateCall c2 =
+        live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x6002, 0x7002, kRoomSid);
+    CHECK(c1.ticket != 0 && c2.ticket != 0);
+    CHECK(WaitUntil([&] {
+      Frame(1030);
+      return live::Ready(c1.ticket) && claim_n.load() == 2;
+    }, 500));
+    CHECK(live::FinishGameCreate(c1.ticket) == 0);
+    CHECK(live::CurrentSid() == kRoomSid && live::Hosting());
+
+    // Advance so c2 (now in kWaitRetry or handling its refusal) attempts transition_to_fallback.
+    CHECK(WaitUntil([&] {
+      Frame(1040);
+      return live::Ready(c2.ticket);
+    }, 500));
+    CHECK(live::FinishGameCreate(c2.ticket) == live::kRefusedResult);
+    CHECK(live::CurrentSid() == kRoomSid && live::Hosting());
+    CHECK(fake2.count_type(wire::kTypeRoomCreate) == 0);
+    CHECK(fake2.count_type(wire::kTypeRoomLeave) == 0);
+    CHECK(live::Counters().claim_fallbacks == 0);
+    live::ResetForTest();
+  }
 }
 
 // Review Focus #3 + Step 7 + UndeliveredCreate + EvictedHost ACK 6:

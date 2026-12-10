@@ -1213,7 +1213,7 @@ uint32_t BeginCreate(uint64_t sid, const rp::meet::Record& record, std::span<con
 uint32_t BeginClaim(uint64_t sid, uint64_t fallback_sid, const rp::meet::Record& record, std::span<const uint8_t> qos,
                     uint8_t pub, uint8_t priv) {
   Client* c = TheClient();
-  if (!c || !CarrierRunning() || sid == 0) return 0;
+  if (!c || !CarrierRunning() || sid == 0 || fallback_sid == 0) return 0;
   wire::RoomClaim m;
   m.sid = SidBytes(sid);
   m.public_slots = pub;
@@ -1411,7 +1411,10 @@ uint32_t FinishClaim(uint32_t ticket) {
       result = 0;
       GateOnLocked(r, fallback ? "create ok" : "claim ok", r.sid, true, lines);
     } else {
-      if (h.claim_result == 0) c->Post(wire::kTypeRoomDelete, wire::Encode(wire::RoomDelete{SidBytes(h.sid)}));
+      if (h.claim_result == 0) {
+        c->Post(wire::kTypeRoomDelete, wire::Encode(wire::RoomDelete{SidBytes(h.sid)}));
+        if (r.gate_sid == h.sid) GateOffLocked(r, "stale claim", h.sid, lines);
+      }
       if (h.claim_stage == Held::ClaimStage::kFallback) EndRoomLocked(r, h.sid);
     }
   }
@@ -1559,6 +1562,8 @@ void Abandon(uint32_t ticket) {
           EndRoomLocked(r, h.sid);
           GateOffLocked(r, "abandoned claim", h.sid, lines);
           if (Carrier* k = TheCarrier()) k->ClearRoom();
+        } else if (r.gate_sid == h.sid) {
+          GateOffLocked(r, "abandoned claim", h.sid, lines);
         }
       } else {
         if (h.claim_stage == Held::ClaimStage::kFallback) EndRoomLocked(r, h.sid);
@@ -1765,7 +1770,7 @@ void OnFrame(uint32_t now) {
       return c->Submit(wire::kTypeRoomClaim, body);
     };
     const auto transition_to_fallback = [&](uint32_t outer_ticket, Held& h, bool post_leave) {
-      if (r.sid != 0 && r.sid != h.sid) {
+      if (r.sid != 0 && !(r.sid == h.sid && r.member)) {
         h.claim_result = kRefusedResult;
         h.claim_done = true;
         SetClaimReady(outer_ticket, true);
@@ -1893,7 +1898,7 @@ void OnFrame(uint32_t now) {
           }
         }
       }
-      if (!h.claim_done && h.claim_stage != Held::ClaimStage::kFallback && h.sid == r.sid) {
+      if ((!h.claim_done || h.claim_result == 0) && h.claim_stage != Held::ClaimStage::kFallback && h.sid == r.sid) {
         claim_active_for_sid = true;
       }
     }
@@ -1989,10 +1994,14 @@ void OnFrame(uint32_t now) {
             ++r.counters.late_deleted;
             lines.push_back(h.type == wire::kTypeRoomClaim ? "rooms: late claim answered with a delete"
                                                            : "rooms: late create answered with a delete");
-            if (h.type == wire::kTypeRoomClaim && r.sid == h.sid) {
-              EndRoomLocked(r, h.sid);
-              GateOffLocked(r, "late claim", h.sid, lines);
-              if (Carrier* k = TheCarrier()) k->ClearRoom();
+            if (h.type == wire::kTypeRoomClaim) {
+              if (r.sid == h.sid) {
+                EndRoomLocked(r, h.sid);
+                GateOffLocked(r, "late claim", h.sid, lines);
+                if (Carrier* k = TheCarrier()) k->ClearRoom();
+              } else if (r.gate_sid == h.sid) {
+                GateOffLocked(r, "late claim", h.sid, lines);
+              }
             }
           } else if (j && j->status == 0) {
             c->Post(wire::kTypeRoomLeave, wire::Encode(wire::RoomLeave{SidBytes(h.sid)}));
