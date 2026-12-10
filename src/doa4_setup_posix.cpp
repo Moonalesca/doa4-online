@@ -8,15 +8,17 @@
 #include <system_error>
 
 #include "doa4_sdl_dialog.h"
+#include "doa4_utf8.h"
 
 namespace doa4::setup {
 
 namespace fs = std::filesystem;
 
-std::optional<fs::path> PickIsoFile(void* owner_hwnd, const fs::path& start) {
+std::optional<fs::path> PickIsoFile(void* owner_hwnd, const fs::path& start, const wchar_t* title) {
   static constexpr sdl_dialog::Filter kTypes[] = {{"Disc images (*.iso)", "iso"}, {"All files", "*"}};
-  return sdl_dialog::PickFile(static_cast<SDL_Window*>(owner_hwnd), "Choose your Dead or Alive 4 disc image", start,
-                              kTypes, 2);
+  return sdl_dialog::PickFile(static_cast<SDL_Window*>(owner_hwnd),
+                              Utf8(fs::path(title ? title : L"Choose your Dead or Alive 4 disc image")), start, kTypes,
+                              2);
 }
 
 std::optional<uint64_t> FreeBytes(const fs::path& target) {

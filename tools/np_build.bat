@@ -107,13 +107,12 @@ if "%2"=="" exit /b 0
 set "BIN=%CD%\out\build\%NP_PRESET%"
 if exist "%BIN%\np_bin\%2" goto exists
 mkdir "%BIN%\np_bin\%2"
-copy /y "%BIN%\dead_or_alive_4.exe" "%BIN%\np_bin\%2\" >nul
-if errorlevel 1 exit /b 1
-copy /y "%BIN%\rexruntime.dll" "%BIN%\np_bin\%2\" >nul
-if errorlevel 1 exit /b 1
-copy /y "%BIN%\TracyClient.dll" "%BIN%\np_bin\%2\" >nul
-if errorlevel 1 exit /b 1
+for %%F in (dead_or_alive_4.exe SDL3.dll TracyClient.dll rexapp.dll rexapu-sdl3.dll rexapu.dll rexbase.dll rexfilesystem.dll rexgpu-xenos-d3d12.dll rexgpu-xenos-null.dll rexgpu-xenos-vulkan.dll rexgpu.dll rexhid-sdl3.dll rexhid-xinput.dll rexhid.dll rexkernel.dll rexppc.dll rexui-sdl3.dll rexui.dll rexxam.dll rexxbdm.dll) do call :copy_snap "%%F" "%BIN%" "%BIN%\np_bin\%2" || exit /b 1
 echo snapshot %BIN%\np_bin\%2
+exit /b 0
+:copy_snap
+copy /y "%~2\%~1" "%~3\" >nul
+exit /b %errorlevel%
 exit /b 0
 :exists
 echo snapshot %2 exists

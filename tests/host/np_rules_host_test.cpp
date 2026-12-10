@@ -1310,8 +1310,9 @@ static void TestDelayPacer() {
     CHECK(ok);
   }
 
-  Group("RoomAutoDelay: min(8, DelayFromRtt + offset), the Auto pick of a DOA ONLINE room match (delay rule A)");
+  Group("RoomAutoDelay: 1..10 for DOA ONLINE room matches (delay rule A), <0 -> 8");
   CHECK(rules::kRoomAutoOffset == 0);
+  CHECK(rules::kRoomAutoDelayMax == 10);
   CHECK(rules::RoomAutoDelay(0) == 1);
   CHECK(rules::RoomAutoDelay(25) == 1);
   CHECK(rules::RoomAutoDelay(33) == 2);
@@ -1321,16 +1322,38 @@ static void TestDelayPacer() {
   CHECK(rules::RoomAutoDelay(116) == 4);
   CHECK(rules::RoomAutoDelay(140) == 4);
   CHECK(rules::RoomAutoDelay(200) == 6);
+  CHECK(rules::RoomAutoDelay(245) == 7);
   CHECK(rules::RoomAutoDelay(246) == 8);
-  CHECK(rules::RoomAutoDelay(400) == 8);
+  CHECK(rules::RoomAutoDelay(280) == 8);
+  CHECK(rules::RoomAutoDelay(281) == 9);
+  CHECK(rules::RoomAutoDelay(315) == 9);
+  CHECK(rules::RoomAutoDelay(316) == 10);
+  CHECK(rules::RoomAutoDelay(347) == 10);
+  CHECK(rules::RoomAutoDelay(400) == 10);
+  CHECK(rules::RoomAutoDelay(1000) == 10);
   CHECK(rules::RoomAutoDelay(-1) == 8);
+  CHECK(rules::RoomAutoDelay(-100) == 8);
   CHECK(rules::RoomAutoDelay(100, 0) == 3);
-  // offset 1: one more, never above 8 (GekkoNet's cap, DV4)
+  // offset: clamped to 1..kRoomAutoDelayMax (10)
   CHECK(rules::RoomAutoDelay(33, 1) == 3);
   CHECK(rules::RoomAutoDelay(100, 1) == 4);
   CHECK(rules::RoomAutoDelay(200, 1) == 7);
-  CHECK(rules::RoomAutoDelay(246, 1) == 8);  // DelayFromRtt 8 + 1 = 9: the cap
-  CHECK(rules::RoomAutoDelay(400, 1) == 8);
+  CHECK(rules::RoomAutoDelay(246, 1) == 9);
+  CHECK(rules::RoomAutoDelay(281, 1) == 10);
+  CHECK(rules::RoomAutoDelay(316, 1) == 10);
+  CHECK(rules::RoomAutoDelay(300, 2) == 10);
+  CHECK(rules::RoomAutoDelay(400, 1) == 10);
+  CHECK(rules::RoomAutoDelay(10, -5) == 1);
+  {
+    bool ok = true;
+    int prev = 0;
+    for (int rtt = 0; rtt <= 3000; ++rtt) {
+      const int got = rules::RoomAutoDelay(rtt);
+      ok = ok && got >= prev && got >= 1 && got <= rules::kRoomAutoDelayMax;
+      prev = got;
+    }
+    CHECK(ok);
+  }
 
   Group("PacerExtraUs: GekkoNet's frames_ahead as given (already halved), spread over 60 frames, at most 1000 us");
   CHECK(rules::PacerExtraUs(0.99f) == 0);   CHECK(rules::PacerExtraUs(1.0f) == 278);   // 277.78
@@ -1720,10 +1743,10 @@ static void TestAdvice() {
   CHECK(Has(no_tag, "older game") && Has(no_tag, "Releases page") && !Has(no_tag, "Check for Updates"));
   // the same version with different builds: the updater refuses an equal tag, so the page again
   CHECK(Has(same, "same version") && Has(same, "Releases page") && Has(same, "v1.0.14"));
-  // Task 7b: a Windows and a native Linux game never share a build id; the same-version text says so (text only)
-  CHECK(same == "Both games say the same version (v1.0.14) but the builds differ: download it again from the Releases page, unless one is native Linux.");
+  // Official Windows and Linux releases share a release-identity build id, so a same-version mismatch means a broken/different build.
+  CHECK(same == "Both games say the same version (v1.0.14) but the builds differ: download it again from the Releases page.");
   const std::string cross_same = rules::MismatchAdvice("alpha-v0.3.0", "beta-v0.3.0");  // two channels, equal numbers
-  CHECK(cross_same == "Both games say the same version (alpha-v0.3.0, beta-v0.3.0) but the builds differ: download it again from the Releases page, unless one is native Linux.");
+  CHECK(cross_same == "Both games say the same version (alpha-v0.3.0, beta-v0.3.0) but the builds differ: download it again from the Releases page.");
   // the branches whose two games may both be Windows builds name no Linux
   CHECK(!Has(no_tag, "Linux"));
   CHECK(!Has(older_me, "Linux"));
@@ -1737,7 +1760,7 @@ static void TestAdvice() {
   CHECK(same.size() <= 136);
   CHECK(rules::MismatchAdvice("dev", "alpha-v0.3.0").size() <= 136);
   CHECK(rules::MismatchAdvice("alpha-v0.3.0", "dev").size() <= 136);
-  CHECK(cross_same.size() == 152);  // over 136, accepted (ledger L52): two channels with equal numbers do not occur today
+  CHECK(cross_same.size() <= 136);
 
   Group("MismatchAdvice: two channels (P3D-3): the retired netplay channel is the older game whatever its numbers");
   {
@@ -2004,6 +2027,26 @@ static void TestSuitSession() {
   CHECK(rules::SuitStatusText(SuitSession::kNone) == "Swimsuits: neither player");
   CHECK(rules::SuitStatusText(SuitSession::kSame) == "Swimsuits: both");
   CHECK(rules::SuitStatusText(SuitSession::kMixed) == "Swimsuits: only one player, or different imports");
+  Group("ReleaseBuildIdentityKey: cross-platform release identity for official CI releases");
+  {
+    const std::string port = "0123456789abcdef0123456789abcdef01234567";
+    const std::string sdk = "b643ea14b38f8475382840a5eb360b0d4090ae5e";
+    const std::string k1 = rules::ReleaseBuildIdentityKey("alpha-v0.4.3", port, sdk);
+    CHECK(k1 == "release\nalpha-v0.4.3\n" + port + "\n" + sdk + "\n");
+    CHECK(rules::ReleaseBuildIdentityKey("alpha-v0.4.3", port, sdk) == k1);
+    CHECK(rules::ReleaseBuildIdentityKey("alpha-v0.4.4", port, sdk) != k1);
+    CHECK(rules::ReleaseBuildIdentityKey("alpha-v0.4.3", "abcdef0", sdk) != k1);
+    CHECK(rules::ReleaseBuildIdentityKey("alpha-v0.4.3", port, "1234567") != k1);
+    // dev, empty, uppercase, non-hex, too-short or too-long commits return empty (fall back to binary hash)
+    CHECK(rules::ReleaseBuildIdentityKey("dev", port, sdk).empty());
+    CHECK(rules::ReleaseBuildIdentityKey("", port, sdk).empty());
+    CHECK(rules::ReleaseBuildIdentityKey("alpha-v0.4.3", "", sdk).empty());
+    CHECK(rules::ReleaseBuildIdentityKey("alpha-v0.4.3", port, "").empty());
+    CHECK(rules::ReleaseBuildIdentityKey("alpha-v0.4.3", "ABCDEF0", sdk).empty());
+    CHECK(rules::ReleaseBuildIdentityKey("alpha-v0.4.3", "123456", sdk).empty());
+    CHECK(rules::ReleaseBuildIdentityKey("alpha-v0.4.3", port + "0", sdk).empty());
+    CHECK(rules::ReleaseBuildIdentityKey("alpha-v0.4.3", "123456g", sdk).empty());
+  }
 }
 
 int main(int argc, char** argv) {

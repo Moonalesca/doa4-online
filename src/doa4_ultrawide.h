@@ -15,8 +15,10 @@
 // of a session draw and cull the same way. The story-ending skip is doa4_skippable_endings, read live, lobby only.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 
 namespace doa4::ultrawide {
@@ -41,14 +43,14 @@ inline Aspect LatchValue(bool lobby, Aspect saved) { return lobby ? saved : Aspe
 // The patch's values for one ratio. Bit patterns are the Xenia patch's own (its constants at 0x822E5000 and the camera
 // constant at 0x822BD124), so every float the copies compute is the one the patched game computes.
 struct Constants {
-  uint32_t camera_aspect;  // be32 at kCameraAspect: height / width of the 3D view (16:9 retail 0x3F100000 = 9/16)
-  uint32_t scale;          // the 2D narrowing: 16:9 width / chosen width (0.75, 0.5)
-  uint32_t one_minus;      // 1 - scale
-  uint32_t effect_43;      // the effect cameras' aspect where the game loads 0x822BCA40
-  uint32_t effect_169;     // the effect cameras' aspect where the game loads 0x822BCAAC
-  uint32_t inverse;        // 1 / scale
-  uint32_t portrait_depth; // 0.99999994: the max depth that marks a character-select portrait viewport
-  uint32_t offset;         // 640 * (1 - scale): the left edge of the centred 16:9 area, in the game's 2D units
+  uint32_t camera_aspect;   // be32 at kCameraAspect: height / width of the 3D view (16:9 retail 0x3F100000 = 9/16)
+  uint32_t scale;           // the 2D narrowing: 16:9 width / chosen width (0.75, 0.5)
+  uint32_t one_minus;       // 1 - scale
+  uint32_t effect_43;       // the effect cameras' aspect where the game loads 0x822BCA40
+  uint32_t effect_169;      // the effect cameras' aspect where the game loads 0x822BCAAC
+  uint32_t inverse;         // 1 / scale
+  uint32_t portrait_depth;  // 0.99999994: the max depth that marks a character-select portrait viewport
+  uint32_t offset;          // 640 * (1 - scale): the left edge of the centred 16:9 area, in the game's 2D units
 };
 inline constexpr Constants kConstants21x9 = {0x3ED80000, 0x3F400000, 0x3E800000, 0x3FE38E39,
                                              0x4017B426, 0x3FAAAAAB, 0x3F7FFFFF, 0x43200000};
@@ -79,6 +81,48 @@ inline bool Lobby() { return detail::g_lobby.load(std::memory_order_acquire); }
 // Whether the ultrawide copies run (any latched ratio but 16:9).
 inline bool Active() { return Running() != Aspect::k16x9; }
 inline const Constants& Values() { return Running() == Aspect::k32x9 ? kConstants32x9 : kConstants21x9; }
+
+// Full-width untextured HUD backdrop quad widening (sub_823B9CC8 -> sub_823BDA38, ops 0x12 / 0x13).
+// Training HUD top/bottom vertical gradients (0x13, x=0..1280, horizontally uniform colors) and full-screen
+// 1-color dimmers/fades (0x12, full width and height) are widened past the centered 16:9 edges so they run
+// edge-to-edge without vertical seams across 21:9 / 32:9. Partial-width UI panels, gauges, horizontal fades,
+// and Photo-mode letterbox bars stay untouched inside the 16:9 area.
+struct BackdropQuad {
+  uint8_t op = 0;  // 0x12 (1-color) or 0x13 (4-corner gradient)
+  float left = 0.0f;
+  float top = 0.0f;
+  float width = 0.0f;
+  float height = 0.0f;
+  uint32_t c_tl = 0, c_tr = 0, c_bl = 0, c_br = 0;
+};
+
+struct WidenedX {
+  float delta_x = 0.0f;    // shift to add to cmd.x
+  float new_width = 0.0f;  // replacement cmd.w
+};
+
+inline std::optional<WidenedX> WidenBackdropQuad(const BackdropQuad& q, float half_w, float full_h, float inverse) {
+  if (half_w <= 0.0f || full_h <= 0.0f || inverse <= 1.0f) return std::nullopt;
+  const float full_w = half_w * 2.0f;
+  constexpr float kEdgeTol = 1.0f;
+  const bool full_width = q.left <= kEdgeTol && (q.left + q.width) >= (full_w - kEdgeTol);
+  if (!full_width) return std::nullopt;
+
+  bool eligible = false;
+  if (q.op == 0x13u) {
+    // Pure vertical gradient or solid 4-corner quad: horizontally uniform colors stretch with zero distortion.
+    eligible = (q.c_tl == q.c_tr) && (q.c_bl == q.c_br);
+  } else if (q.op == 0x12u) {
+    // 1-color flat quad: only widen full-screen dimmers/fades (leaves partial-height crop/frame bars untouched).
+    eligible = q.top <= kEdgeTol && (q.top + q.height) >= (full_h - kEdgeTol);
+  }
+  if (!eligible) return std::nullopt;
+
+  const float margin = half_w * (inverse - 1.0f);
+  const float target_left = std::min(q.left, -margin);
+  const float target_right = std::max(q.left + q.width, full_w + margin);
+  return WidenedX{target_left - q.left, target_right - target_left};
+}
 
 }  // namespace doa4::ultrawide
 

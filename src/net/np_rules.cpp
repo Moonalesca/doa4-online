@@ -648,8 +648,19 @@ int DelayFromRtt(int rtt_ms) {
 }
 
 int RoomAutoDelay(int rtt_ms, int offset) {
-  constexpr int kGekkoCap = 8;  // GekkoNet's highest input delay (DV4)
-  return std::min(kGekkoCap, DelayFromRtt(rtt_ms) + offset);
+  int base = 8;
+  if (rtt_ms < 0) {
+    base = 8;  // no measurement: keep 8 fallback
+  } else if (rtt_ms <= 245) {
+    base = DelayFromRtt(rtt_ms);
+  } else if (rtt_ms <= 280) {
+    base = 8;
+  } else if (rtt_ms <= 315) {
+    base = 9;
+  } else {
+    base = 10;
+  }
+  return std::clamp(base + offset, 1, kRoomAutoDelayMax);
 }
 
 int PacerExtraUs(float frames_ahead) {
@@ -730,7 +741,8 @@ bool PickRelease(std::string_view json, std::string_view channel, std::span<cons
     if (assets == kNpos || json[assets] != '[') continue;
     const size_t assets_end = BlockEnd(json, assets);
     if (assets_end == kNpos) continue;
-    std::map<std::string, std::string> urls;  // the required assets of this release
+    std::map<std::string, std::string> urls;      // the required assets of this release
+    std::map<std::string, std::string> all_urls;  // every valid asset of this release
     for (size_t a = assets + 1; a < assets_end; ++a) {
       if (json[a] != '{') continue;
       const size_t asset_end = BlockEnd(json, a);
@@ -738,6 +750,7 @@ bool PickRelease(std::string_view json, std::string_view channel, std::span<cons
       std::string name, url;
       if (ReadString(json, Member(json, a, asset_end, "name"), &name) &&
           ReadString(json, Member(json, a, asset_end, "browser_download_url"), &url)) {
+        all_urls.emplace(name, url);
         for (std::string_view want : required)
           if (name == want) urls.emplace(name, url);
       }
@@ -750,6 +763,7 @@ bool PickRelease(std::string_view json, std::string_view channel, std::span<cons
     if (!found || std::lexicographical_compare(best_version.begin(), best_version.end(), version.begin(), version.end())) {
       best.tag = tag;
       best.asset_urls = std::move(urls);
+      best.all_asset_urls = std::move(all_urls);
       best_version = version;
       found = true;
     }
@@ -783,7 +797,7 @@ std::string MismatchAdvice(std::string_view mine, std::string_view theirs, bool 
   if (c > 0)
     return "The other player has an older release (" + t + ", you " + m + "): they need to press Check for Updates.";
   return "Both games say the same version (" + (cross ? m + ", " + t : m) +
-         ") but the builds differ: download it again from the Releases page, unless one is native Linux.";
+         ") but the builds differ: download it again from the Releases page.";
 }
 
 // =====================================================================================================
@@ -869,6 +883,28 @@ std::string SuitStatusText(SuitSession s) {
     case SuitSession::kMixed: return "Swimsuits: only one player, or different imports";
   }
   return "";
+}
+
+std::string ReleaseBuildIdentityKey(std::string_view tag, std::string_view port_commit, std::string_view sdk_commit) {
+  auto valid_hex_commit = [](std::string_view s) {
+    if (s.size() < 7 || s.size() > 40) return false;
+    for (char c : s) {
+      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+  };
+  if (tag.empty() || tag == "dev") return {};
+  if (!valid_hex_commit(port_commit) || !valid_hex_commit(sdk_commit)) return {};
+  std::string key;
+  key.reserve(8 + tag.size() + 1 + port_commit.size() + 1 + sdk_commit.size() + 1);
+  key += "release\n";
+  key += tag;
+  key += '\n';
+  key += port_commit;
+  key += '\n';
+  key += sdk_commit;
+  key += '\n';
+  return key;
 }
 
 }  // namespace doa4::np::rules

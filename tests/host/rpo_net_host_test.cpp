@@ -199,10 +199,10 @@ int main() {
     CHECK(!Call("NetDll_XNetXnAddrToInAddr", {0, 0xFFF0, 0, kIn}, g, p, t).has_value());
   }
   {  // the address hook: bind -> 127.0.0.1 port 0 for any endpoint; the other routes unchanged (no answer)
-    const rex::kernel::xam::LiveEndpoint e{0x0A000003, 1000};
+    const rex::xam::LiveEndpoint e{0x0A000003, 1000};
     const net::Address b = net::AnswerAddress(net::Route::kBind, e);
     CHECK(b.kind == net::Kind::kUse && b.endpoint.address == 0x7F000001 && b.endpoint.port == 0);
-    const net::Address b0 = net::AnswerAddress(net::Route::kBind, rex::kernel::xam::LiveEndpoint{0, 7301});
+    const net::Address b0 = net::AnswerAddress(net::Route::kBind, rex::xam::LiveEndpoint{0, 7301});
     CHECK(b0.kind == net::Kind::kUse && b0.endpoint.address == 0x7F000001 && b0.endpoint.port == 0);
     CHECK(net::AnswerAddress(net::Route::kSendTo, e).kind == net::Kind::kNoAnswer);
     CHECK(net::AnswerAddress(net::Route::kRecvFrom, e).kind == net::Kind::kNoAnswer);

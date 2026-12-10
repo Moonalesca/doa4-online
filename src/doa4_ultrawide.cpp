@@ -2,7 +2,7 @@
 
 #include "doa4_ultrawide.h"
 
-#include <rex/cvar.h>
+#include "doa4_sdk.h"
 
 REXCVAR_DECLARE(bool, doa4_skippable_endings);
 

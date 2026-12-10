@@ -77,9 +77,10 @@
 // the table and the record holds, with 8 or 16 hex digits, at least one property of that view's table; the row's rank is
 // 1 and its rating the value of the view's rating property (its column 65534) as a signed integer (8 bytes as they are,
 // 4 bytes sign-extended), 0 when the record does not hold it. The row carries one column per column id the read asked
-// for that the view's table holds, in the order asked: the id, the type byte of the property id's top four bits (the
-// reference's X_USER_DATA_TYPE numbers, fork: src/xenia/kernel/xam/user_data.h:35-45, the type taken from the id as
-// UserData::get_type does, :24-31 and :152-154) and the stored value (a 4-byte type's value in the first 4 bytes of the
+// for that the view's table holds, in the order asked: the id, the type byte of the property id's top four bits (with
+// context ids, top nibble 0, emitted as INT32 = 1 because X_USER_STATS_COLUMN / DOA4's stats_GetColumnValue 0x824443F0
+// only reads INT32 and INT64 and the game's own write templates tag context columns as INT32; fork:
+// src/xenia/kernel/xam/user_data.h:35-45) and the stored value (a 4-byte type's value in the first 4 bytes of the
 // 8, the rest zero). A property the record does not hold is given as type UNSET (0xFF) with a zero value: the
 // reference's backend returns UNSET for a requested column without stats (fork:
 // src/xenia/kernel/json/leaderboard_object_json.cc:191-195), and WriteResults copies the column as it comes (:456-457).
@@ -422,6 +423,19 @@ inline constexpr std::array<TitleColumn, 555> kTitleColumns = {{
     {0x00000022, 3, 0x00000006, false}, {0x00000022, 4, 0x00000007, false}, {0x00000022, 65534, 0x20000006, false},
 }};
 // END GENERATED TITLE TABLE
+
+// Custom leaderboard views added by the port (kept separate from the 555-entry retail SPA table above):
+// Time Attack (Tag — All Stages): 0x30 Easy, 0x31 Normal, 0x32 Hard, 0x33 Very Hard (same 5 columns as 0x20/0x02/0x21/0x22).
+inline constexpr std::array<TitleColumn, 20> kCustomTitleColumns = {{
+    {0x00000030, 1, 0x10000005, false}, {0x00000030, 2, 0x00000005, false}, {0x00000030, 3, 0x00000006, false},
+    {0x00000030, 4, 0x00000007, false}, {0x00000030, 65534, 0x20000006, false},
+    {0x00000031, 1, 0x10000005, false}, {0x00000031, 2, 0x00000005, false}, {0x00000031, 3, 0x00000006, false},
+    {0x00000031, 4, 0x00000007, false}, {0x00000031, 65534, 0x20000006, false},
+    {0x00000032, 1, 0x10000005, false}, {0x00000032, 2, 0x00000005, false}, {0x00000032, 3, 0x00000006, false},
+    {0x00000032, 4, 0x00000007, false}, {0x00000032, 65534, 0x20000006, false},
+    {0x00000033, 1, 0x10000005, false}, {0x00000033, 2, 0x00000005, false}, {0x00000033, 3, 0x00000006, false},
+    {0x00000033, 4, 0x00000007, false}, {0x00000033, 65534, 0x20000006, false},
+}};
 
 bool InTitleTable(uint32_t view);
 // The view's entry for a column id, or for a property, or null.

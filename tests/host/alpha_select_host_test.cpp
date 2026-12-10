@@ -2,9 +2,10 @@
 // run_alpha_select_test.bat.
 //
 // The contract:
-// - the hook acts only on the select callback's own flush of a view (one return address), for views 0 and 1, when that
-//   view's player is visible and is character 16, and only when the option was applied at load; anything else is not its
-//   business and is passed over without a word (an ordinary character never produces a warning);
+// - the hook acts only on the select callback's own flush of a view (one return address), for views 0..3 (views 0 and 1
+//   from the main player records, Tag views 2 and 3 from the Tag partner records), when that view's player is visible and
+//   is character 16, and only when the option was applied at load; anything else is not its business and is passed over
+//   without a word (an ordinary character never produces a warning);
 // - with all of that true it still stands down, with a reason, when the effect pass's gate is already set (a stage is
 //   being drawn), the frame's opening viewport was never seen, the view's viewport is not a panel inside the screen, the
 //   device cannot be read or the guest stack pointer is out of range;
@@ -72,15 +73,19 @@ struct Mem {
 //   0x83579C28, its viewport words at +4 (x, y, width, height), its device at +60, and 0x8252B15C, the return address of
 //   its one sub_82783BA8 call (0x8252B164 is the next call's);
 //   sub_8245D598 (recomp.12.cpp:50321): a player's record 0x83033B40 + player * 156, visible byte +32, character byte +1,
-//   and the 16 it compares with; sub_8245D718 (recomp.12.cpp:50537): the gate, renderer + 1312;
+//   and the 16 it compares with; Tag partner records 0x830BCEB0 (even, view 2 / P2) and 0x830BC6C0 (odd, view 3 / P4),
+//   shown byte +4, character byte +6, hidden byte +85 (sub_8234F9A8, sub_82354C38, sub_8241EA78); sub_8245D718
+//   (recomp.12.cpp:50537): the gate, renderer + 1312;
 //   sub_824F4878 (recomp.17.cpp:71772): 0x824F4958, the return address of its sub_824F4E90 call;
 //   sub_8245ACF0 (recomp.12.cpp:44241): 0x8245AE18, the return address of its sub_8231A3D8 call, made with
 //   r8 = 0x831A61CC and r9 = 0x82C4D0C4.
 constexpr uint32_t kRenderer = 0x83579C28, kPlayer0 = 0x83033B40, kPlayerBytes = 156;
+constexpr uint32_t kTagOdd = 0x830BC6C0, kTagEven = 0x830BCEB0;
 constexpr uint32_t kFlushReturn = 0x8252B15C, kNextCallReturn = 0x8252B164, kFrameOpenReturn = 0x824F4958;
 constexpr uint32_t kGlowReturn = 0x8245AE18, kBoxOffset = 0x831A61CC, kBoxScale = 0x82C4D0C4;
 
-// The select screen with player 1 on Alpha-152 and player 2 on Kasumi, both shown; view 0's panel is the viewport.
+// The select screen with player 1 on Alpha-152, player 2 (view 1) on Kasumi, Tag view 2 (P2) on Alpha-152 and Tag
+// view 3 (P4) on Kasumi, all shown; view 0's panel is the viewport.
 static Mem SelectScreen() {
   Mem m;
   for (uint32_t p = 0; p < 4; ++p) {
@@ -90,12 +95,23 @@ static Mem SelectScreen() {
     m.Put8(rec + 31, 0x79);
     m.Put8(rec + 33, 0x7A);
   }
+  for (const uint32_t tag : {kTagEven, kTagOdd}) {
+    m.Put8(tag + 3, 0x71);
+    m.Put8(tag + 5, 0x72);
+    m.Put8(tag + 7, 0x73);
+    m.Put8(tag + 84, 0x74);
+    m.Put8(tag + 86, 0x75);
+  }
   m.Put8(kPlayer0 + 1, 16);
   m.Put8(kPlayer0 + 32, 1);
   m.Put8(kPlayer0 + kPlayerBytes + 1, 5);
   m.Put8(kPlayer0 + kPlayerBytes + 32, 2);  // any non-zero value is "visible"
-  m.Put8(kPlayer0 + 2 * kPlayerBytes + 1, 16);  // a third and fourth fighter (Tag): never read
-  m.Put8(kPlayer0 + 2 * kPlayerBytes + 32, 1);
+  m.Put8(kTagEven + 4, 1);   // view 2 (Tag P2): shown, not hidden, Alpha-152
+  m.Put8(kTagEven + 6, 16);
+  m.Put8(kTagEven + 85, 0);
+  m.Put8(kTagOdd + 4, 2);    // view 3 (Tag P4): shown, not hidden, Kasumi
+  m.Put8(kTagOdd + 6, 5);
+  m.Put8(kTagOdd + 85, 0);
   m.Put32(kRenderer + 0, 0x11111111);
   m.Put32(kRenderer + 4, 83);
   m.Put32(kRenderer + 8, 93);
@@ -186,7 +202,21 @@ static void TestReadCall() {
     m.Put32(kRenderer + 1312, 0x01000000);  // a gate whose low byte is 0 is still set
     CHECK(as::ReadCall(m, 0).gate == 0x01000000);
   }
-  for (const uint32_t view : {2u, 3u, 4u, 0xFFFFFFFFu}) {  // not a panel this hook draws: nothing is read
+  {  // view 2 (Tag P2) reads kTagEven, view 3 (Tag P4) reads kTagOdd; +85 non-zero hides the partner
+    Mem m = SelectScreen();
+    const as::Call v2 = as::ReadCall(m, 2);
+    CHECK(v2.view == 2 && v2.visible == 1 && v2.character == 16 && v2.gate == 0 && v2.panel.w == 539 &&
+          v2.device == 0x40006880);
+    const as::Call v3 = as::ReadCall(m, 3);
+    CHECK(v3.view == 3 && v3.visible == 1 && v3.character == 5);
+    m.Put8(kTagOdd + 6, 16);
+    CHECK(as::ReadCall(m, 3).character == 16 && as::ReadCall(m, 3).visible == 1);
+    m.Put8(kTagEven + 85, 1);  // hidden: not visible even while +4 is non-zero
+    CHECK(as::ReadCall(m, 2).visible == 0);
+    m.Put8(kTagOdd + 4, 0);    // shown 0: not visible even while +85 is 0
+    CHECK(as::ReadCall(m, 3).visible == 0);
+  }
+  for (const uint32_t view : {4u, 5u, 0xFFFFFFFFu}) {  // not a panel this hook draws: nothing is read
     const Mem m = SelectScreen();
     const as::Call c = as::ReadCall(m, view);
     CHECK(c.view == view);
@@ -204,9 +234,9 @@ static void TestDecide() {
   using V = as::Verdict;
   CHECK(as::Decide(Good()).verdict == V::kAct);
   CHECK(std::string(as::Decide(Good()).why).empty());
-  {  // player 2's panel
+  for (const uint32_t view : {1u, 2u, 3u}) {  // player 2 (view 1) and Tag partner panels (views 2 and 3)
     as::Call c = Good();
-    c.view = 1;
+    c.view = view;
     CHECK(as::Decide(c).verdict == V::kAct);
   }
   // ---- not this hook's business: passed over, with no reason to report ----
@@ -224,7 +254,7 @@ static void TestDecide() {
     c.return_address = ra;
     CHECK(not_ours(c));
   }
-  for (const uint32_t view : {2u, 3u, 4u, 0xFFFFFFFFu}) {
+  for (const uint32_t view : {4u, 5u, 0xFFFFFFFFu}) {
     as::Call c = Good();
     c.view = view;
     CHECK(not_ours(c));
@@ -251,7 +281,7 @@ static void TestDecide() {
     c.visible = 0;
     CHECK(not_ours(c));
     c.visible = 1;
-    c.view = 2;
+    c.view = 4;
     CHECK(not_ours(c));
     c.view = 0;
     c.return_address = kNextCallReturn;
@@ -328,7 +358,7 @@ static void TestDecide() {
   // says so as a ruling; her panel stays empty there. Everything that is not her panel is passed over as before. ----
   CHECK(!Good().mixed_session && !as::Decide(Good()).by_rule);  // the call that acts is not a mixed session's
   const std::string mixed_reason = "the session's swimsuits are mixed (her pass stands down there; the panel stays empty)";
-  for (const uint32_t view : {0u, 1u}) {
+  for (const uint32_t view : {0u, 1u, 2u, 3u}) {
     as::Call c = Good();
     c.view = view;
     c.mixed_session = true;
@@ -361,7 +391,7 @@ static void TestDecide() {
     c.visible = 0;
     CHECK(not_ours(c));
     c.visible = 1;
-    c.view = 2;
+    c.view = 4;
     CHECK(not_ours(c));
     c.view = 0;
     c.return_address = kNextCallReturn;

@@ -14,6 +14,7 @@
 
 #include "../../src/retail/rp_switch.h"
 #include "../../src/retail/rpo_costume_gate.h"  // Task 21 (R256): a made-up captured table before the starts
+#include "../../src/retail/rpo_economy.h"
 #include "../../src/retail/rpo_live.h"
 #include "../../src/retail/rpo_stats.h"
 #include "../../src/retail/rpo_unsent.h"
@@ -211,8 +212,9 @@ std::string Get(const std::optional<Record>& r, const std::string& key) {
 // as Go's dispatch answers ANY request over the rate), stats_next answers a STATS instead (a reply of another type).
 constexpr uint64_t kThird = kOwn + 7;
 // M1 B3 (R314, G5): the sign-in prefetch's views, the brief's literals (every board view the two board screens use)
-constexpr std::array<uint32_t, 21> kBoardViewsLit = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0C,
-                                                     0x0D, 0x0F, 0x10, 0x11, 0x1B, 0x1C, 0x1D, 0x20, 0x21, 0x22};
+constexpr std::array<uint32_t, 25> kBoardViewsLit = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0C,
+                                                     0x0D, 0x0F, 0x10, 0x11, 0x1B, 0x1C, 0x1D, 0x20, 0x21, 0x22, 0x30,
+                                                     0x31, 0x32, 0x33};
 struct Entry16 {
   uint64_t xuid;
   const char* name;
@@ -351,8 +353,9 @@ void OnlineReadsAndWrites(const fs::path& root) {
   CHECK(log.Holds("stats: read of another player (xuid 0009000000010204): no row"));
   CHECK(live::StatsCount().other_reads == 1);
 
-  const live::WriteOutcome a = live::StatsWrite(kOwn, {{0x0F, {{"p20000018", "00000000000026ac"}}},
-                                                      {0x0D, {{"p20000015", "0000000000000001"}}}});
+  const live::WriteOutcome a = live::StatsWrite(
+      kOwn, {{0x0F, {{"p20000018", "00000000000026ac"}, {"p00000005", "00000003"}}},
+             {0x0D, {{"p20000015", "0000000000000001"}}}});
   CHECK(a.fate == live::WriteFate::kQueued);
   CHECK(a.reason.empty());
   CHECK(Get(live::StatsRead(kOwn, 0x0F), "p20000018") == "00000000000026ac");
@@ -363,8 +366,9 @@ void OnlineReadsAndWrites(const fs::path& root) {
   if (seen.size() == 1) {
     CHECK(seen[0].xuid == kOwn);
     CHECK(seen[0].views.size() == 2);
-    const wire::Prop* gp = PropOf(seen[0], 0x0F, 0x2018);  // 0x0F 0x20000018 last (rp_stats.h:237): a set
-    CHECK(gp && gp->op == 0 && gp->type == 2 && gp->raw == (std::array<uint8_t, 8>{0xac, 0x26, 0, 0, 0, 0, 0, 0}));
+    CHECK(PropOf(seen[0], 0x0F, 0x2018) == nullptr);  // Task 7: 0x2018 stripped from STATS_WRITE on 0x0E/0x0F
+    const wire::Prop* w05 = PropOf(seen[0], 0x0F, 0x0005);
+    CHECK(w05 && w05->op == 0 && w05->type == 1);
     const wire::Prop* bp = PropOf(seen[0], 0x0D, 0x2015);  // 0x0D 0x20000015 sum (rp_stats.h:235)
     CHECK(bp && bp->op == 1);
   }
@@ -563,10 +567,10 @@ void BoardsOnline(const fs::path& root) {
   // 0x0F first, then the list's order without 0x0F. Wrong: no prefetch, the prefetch of other views/modes/rows, the old
   // two views only, the create's want sent twice
   CHECK(live::kPrefetchViews == kBoardViewsLit);
-  CHECK(Frames([&] { return go.Reads().size() >= 21; }, 3000));
+  CHECK(Frames([&] { return go.Reads().size() >= 25; }, 3000));
   std::vector<wire::BoardRead> reads = go.Reads();
-  CHECK(reads.size() == 21);
-  if (reads.size() == 21) {
+  CHECK(reads.size() == 25);
+  if (reads.size() == 25) {
     CHECK(ReadIs(reads[0], 0x0F, 0x2018, 1, 0, kOwn, 10));
     size_t i = 1;
     for (const uint32_t v : kBoardViewsLit) {
@@ -582,7 +586,7 @@ void BoardsOnline(const fs::path& root) {
 
   // 3. the replies are Put (the 19 boards the fake holds empty are pages of no row); the next create gets the page
   // (names sanitised: "ab-c" -> "abc"; "me" stays "me")
-  CHECK(Frames([&] { return live::BoardCount().pages == 21; }, 3000));
+  CHECK(Frames([&] { return live::BoardCount().pages == 25; }, 3000));
   std::optional<wire::BoardPage> page = live::BoardFor(0, kOwn, 10, Spec(0x0F));
   CHECK(page && page->total == 3 && page->rows.size() == 3);
   if (page && page->rows.size() == 3) {
@@ -590,7 +594,7 @@ void BoardsOnline(const fs::path& root) {
     CHECK(page->rows[1].name == "me" && page->rows[1].xuid == kOwn && page->rows[1].rank == 2);
   }
   CHECK(log.Count(head0F + "page (3 rows, total 3)") == 1);
-  CHECK(live::BoardCount().sent == 21);
+  CHECK(live::BoardCount().sent == 25);
 
   // 4. freshness (D17): fresh at +59,999, stale at +60,000: the own row, one more read at the next frame, then the page.
   // Wrong: a timer refetch, a stale page answered
@@ -599,30 +603,30 @@ void BoardsOnline(const fs::path& root) {
   g_now = 1000 + 60000;
   CHECK(!live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value());
   CHECK(log.Count(head0F + "own row (stale)") == 1);
-  CHECK(Frames([&] { return go.Reads().size() >= 22; }, 3000));
-  CHECK(Frames([&] { return live::BoardCount().pages == 22; }, 3000));
+  CHECK(Frames([&] { return go.Reads().size() >= 26; }, 3000));
+  CHECK(Frames([&] { return live::BoardCount().pages == 26; }, 3000));
   reads = go.Reads();
-  CHECK(reads.size() == 22 && ReadIs(reads[21], 0x0F, 0x2018, 1, 0, kOwn, 10));
+  CHECK(reads.size() == 26 && ReadIs(reads[25], 0x0F, 0x2018, 1, 0, kOwn, 10));
   CHECK(live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value());
 
   // 5. a by-rank create (type 1, pivot 1; the WORLD RANKING form on a player board): mode 0 from rank 1, xuid 0
   const auto spec04 = std::vector<doa4::rp::stats::View>{doa4::rp::stats::View{0x04, {1, 2, 3}}};
   CHECK(!live::BoardFor(1, 1, 10, spec04).has_value());
-  CHECK(Frames([&] { return live::BoardCount().pages == 23; }, 3000));
+  CHECK(Frames([&] { return live::BoardCount().pages == 27; }, 3000));
   reads = go.Reads();
-  CHECK(reads.size() == 23 && ReadIs(reads[22], 0x04, 0x2007, 0, 1, 0, 10));
+  CHECK(reads.size() == 27 && ReadIs(reads[26], 0x04, 0x2007, 0, 1, 0, 10));
   page = live::BoardFor(1, 1, 10, spec04);
   CHECK(page && page->rows.size() == 1 && page->rows[0].xuid == kOwn && page->rows[0].rank == 1);
 
   // 6. an own write naming 0x0F makes 0x0F's pages stale (R149); 0x04's stay fresh. Wrong: no mark, every view marked
-  CHECK(live::StatsWrite(kOwn, {{0x0F, {{"p20000018", "00000000000026ac"}}}}).fate == live::WriteFate::kQueued);
+  CHECK(live::StatsWrite(kOwn, {{0x0F, {{"p00000005", "00000003"}}}}).fate == live::WriteFate::kQueued);
   CHECK(!live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value());
   CHECK(log.Count(head0F + "own row (stale)") == 2);
   CHECK(live::BoardFor(1, 1, 10, spec04).has_value());
   // fix round 1 (F1): the refetch counts only once the write's ACK is in (no frame runs until then, so the want goes
   // out after it); a page fetched before the ACK would be stored stale (BoardsOwnWriteOrder)
   CHECK(WaitUntil([] { return live::BoardsPendingWrites(0x0F) == 0; }, 3000));
-  CHECK(Frames([&] { return live::BoardCount().pages == 24; }, 3000));
+  CHECK(Frames([&] { return live::BoardCount().pages == 28; }, 3000));
   CHECK(live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value());
 
   // 7. no fetch, each with its reason (R147, R145): by rating, specs not 1, vote totals, no rating column
@@ -644,7 +648,7 @@ void BoardsOnline(const fs::path& root) {
   // stale (R156). Wrong: 0 rows answered, a refetch every create
   const auto spec0E = Spec(0x0E);
   CHECK(!live::BoardFor(0, kOwn, 10, spec0E).has_value());
-  CHECK(Frames([&] { return live::BoardCount().pages == 25; }, 3000));
+  CHECK(Frames([&] { return live::BoardCount().pages == 29; }, 3000));
   CHECK(!live::BoardFor(0, kOwn, 10, spec0E).has_value());
   CHECK(log.Count("boards: create view 0x0000000E type 0 rows 10 -> own row (missing)") == 2);
   Frames([] { return false; }, 150);
@@ -662,7 +666,7 @@ void BoardsOnline(const fs::path& root) {
   Frames([] { return false; }, 150);
   CHECK(go.Reads().size() == before + 2);  // not resent
   CHECK(!live::BoardFor(0, kOther, 10, Spec(0x0F)).has_value());
-  CHECK(Frames([&] { return live::BoardCount().pages == 26; }, 3000));
+  CHECK(Frames([&] { return live::BoardCount().pages == 30; }, 3000));
   page = live::BoardFor(0, kOther, 10, Spec(0x0F));
   CHECK(page && page->rows.size() == 3);
 
@@ -701,7 +705,7 @@ void BoardsOnline(const fs::path& root) {
   CHECK(Frames([&] {
     size_t n = 0;
     for (const Received& r : fake.received_of(wire::kTypeBoardRead)) n += r.conn == 2;
-    return n >= 21;
+    return n >= 25;
   }, 3000));
   size_t on2 = 0;
   for (const Received& r : fake.received_of(wire::kTypeBoardRead)) {
@@ -711,7 +715,7 @@ void BoardsOnline(const fs::path& root) {
           std::find(kBoardViewsLit.begin(), kBoardViewsLit.end(), q->view_id) != kBoardViewsLit.end());
     ++on2;
   }
-  CHECK(on2 == 21);
+  CHECK(on2 == 25);
   live::ResetForTest();
   live::SetClockForTest({});
   live::SetReconnectForTest(std::nullopt);
@@ -738,7 +742,7 @@ void BoardsOwnWriteOrder(const fs::path& root) {
   live::SetClockForTest([] { return g_now; });
   CHECK(live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink()).start ==
         live::Start::kOnline);
-  CHECK(Frames([&] { return live::BoardCount().pages == 21; }, 3000));  // the prefetch
+  CHECK(Frames([&] { return live::BoardCount().pages == 25; }, 3000));  // the prefetch
   CHECK(live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value());
   // a fetch IN FLIGHT when the write is handed over (the page around kOther: sent by one frame, Put by a later one)
   CHECK(!live::BoardFor(0, kOther, 10, Spec(0x0F)).has_value());
@@ -746,11 +750,11 @@ void BoardsOwnWriteOrder(const fs::path& root) {
   live::OnFrame(g_now);
   CHECK(WaitUntil([&] { return go.Reads().size() == sent0 + 1; }, 2000));
   // the write, then the own create at once: the own row (stale), one pending write
-  CHECK(live::StatsWrite(kOwn, {{0x0F, {{"p20000018", "00000000000026ac"}}}}).fate == live::WriteFate::kQueued);
+  CHECK(live::StatsWrite(kOwn, {{0x0F, {{"p00000005", "00000003"}}}}).fate == live::WriteFate::kQueued);
   CHECK(live::BoardsPendingWrites(0x0F) == 1);
   CHECK(!live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value());
   // the in-flight read is answered before the ACK (700 ms): Put, but stored stale (F1's generation)
-  CHECK(Frames([&] { return live::BoardCount().pages == 22; }, 3000));
+  CHECK(Frames([&] { return live::BoardCount().pages == 26; }, 3000));
   CHECK(live::BoardsPendingWrites(0x0F) == 1);  // the precondition: the page arrived before the ACK
   CHECK(live::BoardsCacheCount().stale_puts == 1);
   CHECK(!live::BoardFor(0, kOther, 10, Spec(0x0F)).has_value());
@@ -764,7 +768,7 @@ void BoardsOwnWriteOrder(const fs::path& root) {
   // the ACK reaches the outbox: nothing pending; the next frames send the held keys, and their pages are fresh
   CHECK(WaitUntil([] { return live::BoardsPendingWrites(0x0F) == 0; }, 3000));
   CHECK(live::BoardsCacheCount().writes_acked == 1);
-  CHECK(Frames([&] { return live::BoardCount().pages == 24; }, 3000));
+  CHECK(Frames([&] { return live::BoardCount().pages == 28; }, 3000));
   CHECK(go.Reads().size() == sent0 + 3);
   CHECK(live::BoardFor(0, kOwn, 10, Spec(0x0F)).has_value());
   CHECK(live::BoardFor(0, kOther, 10, Spec(0x0F)).has_value());
@@ -787,7 +791,7 @@ void BoardsSurvivalTiming(const fs::path& root) {
   live::SetClockForTest([] { return g_now; });
   CHECK(live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink()).start ==
         live::Start::kOnline);
-  CHECK(Frames([&] { return live::BoardCount().pages == 21; }, 3000));  // the prefetch (the 21 board views)
+  CHECK(Frames([&] { return live::BoardCount().pages == 25; }, 3000));  // the prefetch (the 25 board views)
   // the run's end: the write of view 0x04 (its rating p20000007), the first create at once
   CHECK(live::StatsWrite(kOwn, {{0x04, {{"p20000007", "0000000000000064"}}}}).fate == live::WriteFate::kQueued);
   CHECK(!live::BoardFor(0, kOwn, 10, Spec(0x04)).has_value());
@@ -862,8 +866,8 @@ void BoardsAdoptedRecord(const fs::path& root) {
         live::Start::kOnline);
   CHECK(log.Holds("stats: 0 unsent write(s) from an earlier run"));  // the precondition: Load could not read it
   if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-  CHECK(Frames([&] { return live::BoardCount().pages == 21; }, 3000));  // the prefetch
-  CHECK(live::StatsWrite(kOwn, {{0x0F, {{"p20000018", "00000000000026ac"}}}}).fate == live::WriteFate::kQueued);
+  CHECK(Frames([&] { return live::BoardCount().pages == 25; }, 3000));  // the prefetch
+  CHECK(live::StatsWrite(kOwn, {{0x0F, {{"p00000005", "00000003"}}}}).fate == live::WriteFate::kQueued);
   // the old record is adopted at W's Append (counted), sent first and acked at once: W stays pending
   CHECK(WaitUntil([&] { return live::BoardsCacheCount().writes_acked >= 1; }, 3000));
   const std::vector<Received> got = fake.received_of(wire::kTypeStatsWrite);
@@ -899,7 +903,7 @@ void BoardsOutboxFull(const fs::path& root) {
   CHECK(live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink()).start ==
         live::Start::kOnline);
   CHECK(live::BoardsPendingWrites(0x0D) == 256);
-  CHECK(live::StatsWrite(kOwn, {{0x0F, {{"p20000018", "00000000000026ac"}}}}).fate == live::WriteFate::kQueued);
+  CHECK(live::StatsWrite(kOwn, {{0x0F, {{"p00000005", "00000003"}}}}).fate == live::WriteFate::kQueued);
   const Client* c = live::ProcessClient();
   CHECK(c && WaitUntil([&] { return c->counters().stats_full == 1; }, 3000));  // the precondition: refused, full
   CHECK(WaitUntil([] { return live::BoardsPendingWrites(0x0F) == 0; }, 1000));
@@ -927,7 +931,7 @@ void BoardsAdoptionDrops(const fs::path& root) {
   CHECK(h != INVALID_HANDLE_VALUE);
   CHECK(live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink()).start ==
         live::Start::kOnline);
-  CHECK(live::StatsWrite(kOwn, {{0x0F, {{"p20000018", "00000000000026ac"}}}}).fate == live::WriteFate::kQueued);
+  CHECK(live::StatsWrite(kOwn, {{0x0F, {{"p00000005", "00000003"}}}}).fate == live::WriteFate::kQueued);
   // W filed while the file is held (kept in memory only) and sent: the precondition
   CHECK(WaitUntil([&] { return fake.count_type(wire::kTypeStatsWrite) >= 1; }, 3000));
   CHECK(live::BoardsPendingWrites(0x0F) == 1);
@@ -973,7 +977,7 @@ bool StartBoards(const fs::path& ud, FakeServer& fake, GoLikeBoards& go, Lines& 
       live::Start::kOnline) {
     return false;
   }
-  return Frames([] { return live::BoardCount().pages == 21; }, 3000);
+  return Frames([] { return live::BoardCount().pages == 25; }, 3000);
 }
 void EndBoards() {
   live::ResetForTest();
@@ -1238,6 +1242,213 @@ void TestSwitchJunk(const fs::path& root) {
   EndBoards();
 }
 
+// Task 7: NeedsEconomyMigration -> SubmitEconomyMigration -> NeedsEconomyHydration + MarkEconomyHydrated +
+// SyncEconomyBuy + SyncEconomyMilestone + SendEconomyEquip + SyncCompletePromoLobby + promo push re-hydration.
+void EconomySyncAndMigration(const fs::path& root) {
+  namespace ec = doa4::rpo::economy;
+  const fs::path ud = root / "economy_mig";
+  FakeServer::Options o = Opts();
+  o.economy_state = wire::EconomyState{};
+  o.economy_state.flags = wire::kEconomyFlagMigrationEligible;
+  o.economy_state.reset_epoch = 1;
+  o.economy_state.gp_0e = 2500;
+  o.economy_state.gp_0f = 3000;
+  wire::PromoItem lp;
+  lp.id = "promo-lobby-1";
+  lp.flags = wire::kPromoFlagLobbyPending | wire::kPromoFlagLobbyFallbackPick;
+  lp.lobby_id = 4;
+  lp.nikki_grant_text = "Lobby promo";
+  lp.nikki_pick_text = "Pick free lobby";
+  o.promos.items.push_back(lp);
+  o.promo_claim_pushes_economy = true;
+
+  FakeServer fake(o);
+  CHECK(fake.Start());
+  Lines log;
+  CHECK(live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink()).start ==
+        live::Start::kOnline);
+
+  CHECK(WaitUntil([] { return live::CurrentEconomy().has_value(); }, 2000));
+  CHECK(live::NeedsEconomyMigration());
+  CHECK(!live::NeedsEconomyHydration());
+
+  wire::EconomyMigrate mig;
+  mig.zack_cash = 42000;
+  mig.playtime_sec = 7200;
+  mig.milestone_sec = 3600;
+  mig.owned_z = ec::CompressBlob(ec::BuildDefaultOwned());
+  mig.equip_z = ec::CompressBlob(ec::BuildDefaultEquip());
+  CHECK(live::SubmitEconomyMigration(mig));
+  CHECK(!live::NeedsEconomyMigration());  // migration_in_flight_ suppresses duplicate submits
+  CHECK(WaitUntil([] {
+    auto st = live::CurrentEconomy();
+    return st && st->migrated && !st->migration_eligible;
+  }, 2000));
+  CHECK(!live::NeedsEconomyMigration());
+  CHECK(live::NeedsEconomyHydration());
+  {
+    auto st = live::CurrentEconomy();
+    CHECK(st && st->zack_cash == 42000 && st->gp_0e == 2500 && st->gp_0f == 3000 && st->playtime_sec == 7200);
+    live::MarkEconomyHydrated(st->reset_epoch);
+  }
+  CHECK(!live::NeedsEconomyHydration());
+
+  // SyncEconomyBuy updates CurrentEconomy and marks hydration needed again even on the same reset_epoch.
+  auto new_owned = ec::BuildDefaultOwned();
+  new_owned[0x2023] |= 0x04u;  // set an item/lobby bit
+  wire::EconomyBuy buy;
+  buy.cost = 2000;
+  buy.is_free_starter = 0;
+  buy.owned_z = ec::CompressBlob(new_owned);
+  auto bought = live::SyncEconomyBuy(buy);
+  CHECK(bought.has_value() && bought->zack_cash == 40000 && bought->owned == new_owned);
+  CHECK(live::NeedsEconomyHydration());
+  live::MarkEconomyHydrated(bought->reset_epoch);
+  CHECK(!live::NeedsEconomyHydration());
+
+  // Refused buy returns std::nullopt.
+  fake.AckNext(wire::kTypeEconomyBuy, 2);
+  CHECK(!live::SyncEconomyBuy(buy).has_value());
+
+  // SyncEconomyMilestone updates owned and marks hydration needed.
+  new_owned[0x10] = 0x5Au;
+  auto ms = live::SyncEconomyMilestone(wire::EconomyMilestone{ec::CompressBlob(new_owned)});
+  CHECK(ms.has_value() && ms->owned == new_owned);
+  CHECK(live::NeedsEconomyHydration());
+  live::MarkEconomyHydrated(ms->reset_epoch);
+
+  // SendEconomyEquip sends ECONOMY_EQUIP.
+  auto eq_blob = ec::BuildDefaultEquip();
+  eq_blob[4] = 0x09u;
+  CHECK(live::SendEconomyEquip(wire::EconomyEquip{ec::CompressBlob(eq_blob)}));
+  CHECK(WaitUntil([&] { return fake.count_type(wire::kTypeEconomyEquip) == 1; }, 1500));
+
+  // SyncCompletePromoLobby: refusal preserves promo claimability; success returns true and push re-flags hydration.
+  CHECK(WaitUntil(
+      [] { return live::DecideShopPromo(1u << 4).action == doa4::rpo::promos::ShopAction::kFreeFallbackPick; },
+      1500));
+  fake.AckNext(wire::kTypePromoClaim, 2);
+  CHECK(!live::SyncCompletePromoLobby("promo-lobby-1", 5));
+  CHECK(live::DecideShopPromo(1u << 4).action == doa4::rpo::promos::ShopAction::kFreeFallbackPick);
+
+  CHECK(live::SyncCompletePromoLobby("promo-lobby-1", 5));
+  CHECK(WaitUntil([] { return live::NeedsEconomyHydration(); }, 1500));
+  live::MarkEconomyHydrated(live::CurrentEconomy()->reset_epoch);
+
+  // Backward-compatible 1-arg CompletePromoLobby continues to compile and emit PROMO_CLAIM.
+  live::CompletePromoLobby("compat-lobby-promo");
+  CHECK(WaitUntil([&] { return fake.promo_claims().size() >= 3; }, 1500));
+  live::ResetForTest();
+}
+
+// Task 7: CurrentRoomSid, SendMatchStart, SendMatchResult, SendRoomBonusClaim, and TakePendingMatchSettled FIFO.
+void MatchAttestationAndSettledQueue(const fs::path& root) {
+  const fs::path ud = root / "match_settled";
+  FakeServer fake(Opts());
+  CHECK(fake.Start());
+  Lines log;
+  CHECK(live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink()).start ==
+        live::Start::kOnline);
+  CHECK(!live::CurrentRoomSid().has_value());
+
+  const uint64_t sid64 = 0x8000000000001234ull;
+  const uint32_t t = live::BeginCreate(sid64, doa4::rp::meet::Record{}, {}, 2, 0);
+  CHECK(t != 0);
+  CHECK(WaitUntil([t] { return live::Ready(t); }, 1500));
+  CHECK(live::FinishCreate(t) == 0);
+  auto rsid = live::CurrentRoomSid();
+  CHECK(rsid.has_value());
+  CHECK(rsid && (*rsid)[0] == 0x80 && (*rsid)[7] == 0x34);
+
+  wire::MatchStart ms;
+  ms.sid = *rsid;
+  ms.match_seq = 1;
+  ms.track = 1;
+  ms.mode = 2;
+  ms.rounds = 3;
+  ms.team_a = {kOwn};
+  ms.team_b = {kOther};
+  CHECK(live::SendMatchStart(ms));
+  CHECK(live::SendMatchResult(wire::MatchResult{*rsid, 1, wire::kMatchOutcomeTeamAWin}));
+  CHECK(live::SendRoomBonusClaim(wire::RoomBonusClaim{*rsid, 0, 1, 2}));
+  CHECK(WaitUntil([&] {
+    return fake.count_type(wire::kTypeMatchStart) == 1 && fake.count_type(wire::kTypeMatchResult) == 1 &&
+           fake.count_type(wire::kTypeRoomBonusClaim) == 1;
+  }, 1500));
+
+  wire::MatchSettled s1;
+  s1.sid = *rsid;
+  s1.match_seq = 1;
+  s1.track = 1;
+  s1.status = wire::kMatchStatusSettled;
+  s1.new_gp = 10050;
+  s1.gp_delta = 50;
+  s1.new_cash = 10500;
+  s1.cash_delta = 500;
+  wire::MatchSettled s2 = s1;
+  s2.match_seq = 0;
+  s2.cash_delta = 200;
+  fake.PushMatchSettled(s1);
+  fake.PushMatchSettled(s2);
+
+  std::optional<wire::MatchSettled> p1;
+  CHECK(WaitUntil([&] {
+    p1 = live::TakePendingMatchSettled();
+    return p1.has_value();
+  }, 1500));
+  CHECK(p1->match_seq == 1 && p1->gp_delta == 50 && p1->cash_delta == 500);
+
+  std::optional<wire::MatchSettled> p2;
+  CHECK(WaitUntil([&] {
+    p2 = live::TakePendingMatchSettled();
+    return p2.has_value();
+  }, 1500));
+  CHECK(p2->match_seq == 0 && p2->cash_delta == 200);
+  CHECK(!live::TakePendingMatchSettled().has_value());
+  live::ResetForTest();
+}
+
+// Task 7: StatsWrite strips prop 0x2018 on views 0x0E/0x0F (dropping empty views and skipping empty STATS_WRITE),
+// while preserving non-0x2018 props on 0x0E/0x0F and 0x2018 on non-GP views.
+void StatsWriteStrips0x2018(const fs::path& root) {
+  const fs::path ud = root / "strip_2018";
+  FakeServer fake(Opts());
+  GoLikeStats go;
+  fake.set_handler(go.Handler());
+  CHECK(fake.Start());
+  Lines log;
+  CHECK(live::AtPostSetup(Parsed(OnlineEnv(fake.port(), fake.server_public())), ud, log.Sink()).start ==
+        live::Start::kOnline);
+
+  // Pure 0x2018 write on 0x0E and 0x0F: dropped completely from outbox / wire, returns kQueued.
+  const live::WriteOutcome skipped = live::StatsWrite(
+      kOwn, {{0x0E, {{"p20000018", "0000000000001111"}}}, {0x0F, {{"p20000018", "0000000000002222"}}}});
+  CHECK(skipped.fate == live::WriteFate::kQueued);
+  CHECK(live::BoardsPendingWrites(0x0E) == 0 && live::BoardsPendingWrites(0x0F) == 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  CHECK(fake.count_type(wire::kTypeStatsWrite) == 0);
+  CHECK(!fs::exists(live::UnsentFile(ud)));
+
+  // Mixed write: 0x0F becomes empty (dropped), 0x0E keeps p00000005 without p20000018, 0x0D stays intact.
+  const live::WriteOutcome mixed = live::StatsWrite(
+      kOwn, {{0x0E, {{"p20000018", "0000000000001111"}, {"p00000005", "00000002"}}},
+             {0x0F, {{"p20000018", "0000000000002222"}}},
+             {0x0D, {{"p20000015", "0000000000000001"}}}});
+  CHECK(mixed.fate == live::WriteFate::kQueued);
+  CHECK(live::BoardsPendingWrites(0x0F) == 0);
+  CHECK(WaitUntil([&] { return WritesSeen(fake).size() == 1; }, 3000));
+  const auto seen = WritesSeen(fake);
+  CHECK(seen.size() == 1 && seen[0].views.size() == 2);
+  if (seen.size() == 1) {
+    CHECK(PropOf(seen[0], 0x0E, 0x2018) == nullptr);
+    CHECK(PropOf(seen[0], 0x0E, 0x0005) != nullptr);
+    CHECK(PropOf(seen[0], 0x0F, 0x2018) == nullptr);
+    CHECK(PropOf(seen[0], 0x0D, 0x2015) != nullptr);
+  }
+  CHECK(WaitUntil([&] { return live::BoardsPendingWrites(0x0E) == 0 && live::BoardsPendingWrites(0x0D) == 0; }, 3000));
+  live::ResetForTest();
+}
+
 }  // namespace
 
 int main() {
@@ -1275,6 +1486,9 @@ int main() {
   TestSwitchFail(root);
   TestSwitchBeforeLog(root);
   TestSwitchJunk(root);
+  EconomySyncAndMigration(root);
+  MatchAttestationAndSettledQueue(root);
+  StatsWriteStrips0x2018(root);
   live::ResetForTest();
   CHECK(g_unexpected_stops == 0);
   fs::remove_all(root, ec);

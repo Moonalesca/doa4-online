@@ -276,6 +276,28 @@ static void TestNoRestartSwitch() {
   CHECK(!restart::TestNoRestart(false, nullptr));
 }
 
+// Linux post-update restart: /proc/self/exe tracks renames to .old/.dev (and " (deleted)"), so ResolveRelaunchExe
+// resolves back to the newly installed sibling binary when present.
+static void TestResolveRelaunchExe() {
+  const fs::path d = g_root / "relaunch_exe";
+  const fs::path fresh = d / "dead_or_alive_4";
+  WriteFile(fresh, "new binary");
+  CHECK(restart::ResolveRelaunchExe(fresh) == fresh);
+  CHECK(restart::ResolveRelaunchExe(d / "dead_or_alive_4.old") == fresh);
+  CHECK(restart::ResolveRelaunchExe(d / "dead_or_alive_4.dev") == fresh);
+  CHECK(restart::ResolveRelaunchExe(d / "dead_or_alive_4.old (deleted)") == fresh);
+  CHECK(restart::ResolveRelaunchExe(d / "dead_or_alive_4.dev (deleted)") == fresh);
+  CHECK(restart::ResolveRelaunchExe(d / "dead_or_alive_4 (deleted)") == fresh);
+  // Missing sibling or directory sibling: fall back to the original path unchanged.
+  const fs::path orphan = d / "other_bin.old";
+  CHECK(restart::ResolveRelaunchExe(orphan) == orphan);
+  std::error_code ec;
+  fs::create_directories(d / "dir_bin", ec);
+  const fs::path dir_old = d / "dir_bin.old";
+  CHECK(restart::ResolveRelaunchExe(dir_old) == dir_old);
+  CHECK(restart::ResolveRelaunchExe(fs::path{}).empty());
+}
+
 int main() {
 #if defined(_WIN32)
   wchar_t tmp[MAX_PATH];
@@ -292,6 +314,7 @@ int main() {
   TestRelaunchPlan();
   TestRedirectAndNames();
   TestNoRestartSwitch();
+  TestResolveRelaunchExe();
   // clean up only what this run made: remove junctions as links first (never through them)
   std::string error;
   restart::ClearFolder(g_root, &error);

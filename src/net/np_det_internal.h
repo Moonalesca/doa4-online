@@ -10,22 +10,15 @@
 #include <string>
 
 #include <rex/ppc/context.h>
-#include <rex/system/kernel_state.h>
+
+#include "../doa4_sdk.h"
 
 namespace doa4::np::det {
 
-// Issue #22: a window close runs KernelState::TerminateTitle, which kills guest threads asleep on this layer's
-// condition variables and leaves their wait blocks linked to freed stacks; the closing thread then reaches Stop()
-// (np::Shutdown, Quit). Stop's wakes (WorkersStop, eng WakeAll, MiddlewareStop) are made holding this pass and skipped
-// without one: once the title is terminated those sleepers are dead and the wake would walk their freed stacks. While a
-// wake holds the pass, TerminateTitle waits before it suspends anyone. The other wakes of these variables run on guest
-// threads only, and TerminateTitle suspends every guest thread before it kills any, so none of them runs after a kill.
+// Issue #22 at v0.8: a window close killed guest threads asleep on this layer's condition variables, and Stop's wakes
+// (WorkersStop, eng WakeAll, MiddlewareStop) were made holding the SDK's pass and skipped without one. v0.13.0 asks a
+// guest thread to stop and waits for it, it kills none, so this is a pass that always succeeds.
 inline std::shared_lock<std::shared_mutex> GuestWakePass() {
-  if (auto* ks = rex::system::kernel_state()) {
-    return ks->TryGuestWakePass();
-  }
-  // No kernel state: before the runtime exists, or after it is gone (np::Shutdown runs before the runtime is reset):
-  // a pass that always succeeds.
   static std::shared_mutex no_title;
   return std::shared_lock<std::shared_mutex>(no_title);
 }
@@ -125,6 +118,7 @@ bool WorkersFixAtStart();
 // creation order; start = its guest entry point, tid = XThread::thread_id().
 void ThreadCreated(uint32_t start, uint32_t tid);
 void WorkerCreated(uint32_t start, uint32_t tid);  // np_det_workers.cpp
+void RpoWorkerCreated(uint32_t start, uint32_t tid);  // np_det_workers.cpp: boot-time registry for DOA ONLINE lanes
 
 // np_det_trace.cpp (DOA4_NP_TRACE)
 enum ReadKind {

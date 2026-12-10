@@ -27,7 +27,9 @@
 
 namespace doa4::select_window {
 
-inline constexpr uint32_t kRows = 15;  // y = 131 + 25 * row, row 0..14 (design section 7): the last row at 481
+// 13 rows: y = 131 + 25 * row, row 0..12, the last row at 431. The design's 15 (last row at 481) drew rows 14 and 15
+// below the character preview's frame onto the portrait strip; row 13's button still ends inside the frame.
+inline constexpr uint32_t kRows = 13;
 inline constexpr int kFirstY = 131;
 inline constexpr int kRowStep = 25;
 
@@ -46,7 +48,7 @@ enum class Mode {
   kBlankCell,     // the lobby table without the digit art: the button record alone (it shows the blank cell)
   kButtonDigits,  // the lobby table with the digit art: the button and the digits of costume + 1
 };
-// The start-up line's text for a mode: "a 15-row window, rows = the button + digits" and the like.
+// The start-up line's text for a mode: "a 13-row window, rows = the button + digits" and the like.
 std::string ModeText(Mode mode);
 
 // The game's own sprite for `costume` (kGameIds): 0x6007B + costume while that record lies inside sheet 6's own table
@@ -125,5 +127,29 @@ struct ListView {
 };
 ListView ListWindow(bool open, uint32_t list_cursor, uint32_t R, uint32_t list_previous, uint32_t costume_cursor,
                     uint32_t count, uint32_t costume_previous);
+
+// ---- Per-character RANDOM costume row (random-costume-slot Task 4).
+// True when `row` is the appended RANDOM row at the end of a costume list: requires the feature enabled (false in
+// legacy 0.3.8 direct-netplay sessions), the DOA2U second list closed (so a DOA2U hairstyle list's last row stays
+// COS. R), `count >= 2`, and `row == count - 1`.
+bool IsRandomRow(bool random_slot_enabled, bool list_open, uint32_t row, uint32_t count);
+
+// Base font scale, horizontal face center (cols 3..93 excluding 3px left margin and 10px right drop shadow),
+// and vertical face center offset (above the 6px bottom drop shadow) for sub_823BB568 at row_scale == 1.0.
+inline constexpr float kRandomTextBaseScale = 0.86f;
+inline constexpr float kRandomPlateCenterX = 48.0f;
+inline constexpr float kRandomTextOffsetY = -3.25f;
+
+struct RandomTextAnchor {
+  float cx = 0.0f;
+  float cy = 0.0f;
+  float scale = 1.0f;
+  uint8_t alpha = 255;
+  bool operator==(const RandomTextAnchor&) const = default;
+};
+
+// Centered text anchor and scale for the "RANDOM" row over the 103x32 button plate:
+// `cx = x + 48.0f * sx * row_scale`, `cy = y - 3.25f * sy * row_scale`, `scale = kRandomTextBaseScale * row_scale * sy`.
+RandomTextAnchor PlaceRandomText(float x, float y, float sx, float sy, float row_scale, uint8_t alpha);
 
 }  // namespace doa4::select_window

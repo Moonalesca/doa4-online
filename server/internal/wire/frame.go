@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	Proto          = 2
+	Proto          = 3
 	MagicTCP       = 0x4F523444 // "D4RO" on the wire
 	MagicUDP       = 0x4D523444 // "D4RM" on the wire
 	MaxFrame       = 65535      // largest value of a frame's len field
@@ -142,6 +142,7 @@ func (w *wr) u8(v uint8)   { w.b = append(w.b, v) }
 func (w *wr) u16(v uint16) { w.b = binary.LittleEndian.AppendUint16(w.b, v) }
 func (w *wr) u32(v uint32) { w.b = binary.LittleEndian.AppendUint32(w.b, v) }
 func (w *wr) u64(v uint64) { w.b = binary.LittleEndian.AppendUint64(w.b, v) }
+func (w *wr) i64(v int64)  { w.u64(uint64(v)) }
 func (w *wr) raw(p []byte) { w.b = append(w.b, p...) }
 
 // str writes strN: one length byte then the bytes.
@@ -230,6 +231,8 @@ func (r *rd) u64() uint64 {
 	}
 	return 0
 }
+
+func (r *rd) i64() int64 { return int64(r.u64()) }
 
 func (r *rd) fixed(dst []byte) {
 	if p := r.take(len(dst)); p != nil {

@@ -46,11 +46,10 @@
 #define RP_LOG_GETPID getpid
 #endif
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
-#include <rex/system/xam/live_hooks.h>
+#include <rex/xam/live_hooks.h>
 
 #include "../doa4_intro_skip.h"
+#include "../doa4_sdk.h"
 #include "rp_fold.h"
 #include "rp_hash.h"
 #include "rp_live.h"
@@ -294,7 +293,7 @@ void AtStart(const std::filesystem::path& user_data, bool session_process) {
 #ifdef DOA4_RPO_RELEASE
     LogLine(rpo::kReleaseMarker);  // release plan Task 1: a player's rpo.log names the release build too
 #endif
-    rex::kernel::xam::live_hooks().log = WriteLine;
+    rex::xam::live_hooks().log = WriteLine;
     REXLOG_INFO("[doa4][RP] DOA4_RP=online: rpo.log {}, server {}, key {}, udp port {}", shown,
                 s.rpo_server_given ? "DOA4_RPO_SERVER" : s.rpo_host.empty() ? "none (built-in empty)" : "built-in",
                 s.rpo_key_given ? "DOA4_RPO_KEY" : "built-in", s.rpo_udp_port);
@@ -316,7 +315,7 @@ void AtStart(const std::filesystem::path& user_data, bool session_process) {
   // LR8: an appended start's first line, through the fold like every line; this process's line counter starts at 0, so
   // this line is its start's 1 and the numbers restart at every start in the file
   if (appended) LogLine(StartLine());
-  rex::kernel::xam::live_hooks().log = WriteLine;
+  rex::xam::live_hooks().log = WriteLine;
   // N4: the mode line only once the log is open (a refusal above prints the refusal alone).
   if (s.mode == Mode::kOn) {
     REXLOG_INFO("[doa4][RP] DOA4_RP=on: copy {} name {} dir {} ping {} poke {} stats {} answers {}", s.index, s.name,

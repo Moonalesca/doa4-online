@@ -231,7 +231,8 @@ View Describe(const In& in) {
         continue;
       }
       v.room_ping_lines.push_back(p.name + ": ping " + PingText(float(*p.ms)) + ", auto input delay = " +
-                                  std::to_string(np::rules::RoomAutoDelay(int(*p.ms))) + " frames");
+                                  std::to_string(np::rules::RoomAutoDelay(int(p.delay_ms.value_or(*p.ms)))) +
+                                  " frames");
     }
   }
   return v;
@@ -396,7 +397,7 @@ std::vector<const std::string*> UnwrappedNotes(const View& v) {
   return notes;
 }
 
-std::string ReleasesPageUrl(std::string_view repo) {
+std::string RepoPageUrl(std::string_view repo) {
   // The ShellExecuteW guard: only owner/name with [A-Za-z0-9._-] on both sides of one '/' reaches the OS.
   size_t slashes = 0;
   for (const char c : repo) {
@@ -413,6 +414,12 @@ std::string ReleasesPageUrl(std::string_view repo) {
   // string + string_view is C++26 only (the product builds at C++23): append.
   std::string s = "https://github.com/";
   s.append(repo);
+  return s;
+}
+
+std::string ReleasesPageUrl(std::string_view repo) {
+  std::string s = RepoPageUrl(repo);
+  if (s.empty()) return "";
   s.append("/releases");
   return s;
 }

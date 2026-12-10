@@ -11,8 +11,10 @@ namespace doa4::setup {
 
 // Windows file dialog for a disc image (*.iso first, any file allowed),
 // starting in `start` when it is a folder. nullopt when cancelled or on error.
-std::optional<std::filesystem::path> PickIsoFile(void* owner_hwnd,
-                                                 const std::filesystem::path& start);
+std::optional<std::filesystem::path> PickIsoFile(
+    void* owner_hwnd,
+    const std::filesystem::path& start,
+    const wchar_t* title = L"Choose your Dead or Alive 4 disc image");
 
 // Free bytes for the current user on the drive of `target`'s nearest
 // existing folder (the target itself usually does not exist yet). nullopt

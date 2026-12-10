@@ -206,6 +206,7 @@ struct CarrierCounters {
   uint32_t repeats_used = 0;   // repeats received that were news (put in the inbound ring)
   uint32_t repeats_dup = 0;    // repeats received whose frame the arrival table had already seen
   uint32_t bundles_bad = 0;    // bundles received and refused whole (nothing delivered)
+  uint32_t spectator_resends = 0;  // staggered plain 0x29D spectator resends sent
   uint32_t DroppedTotal() const {
     return drop_malformed + drop_kind + drop_source + drop_no_room + drop_token + drop_to + drop_from + drop_payload +
            held_expired + held_overflow + held_cleared + in_full + direct_blocked + direct_drop_source +
@@ -261,8 +262,9 @@ class Carrier {
   // Changes no counter and not the arrival table.
   bool RecvInputForGame(uint64_t match_id, std::vector<uint8_t>* datagram, uint32_t* from_number);
 
-  std::optional<uint32_t> PingMs(uint32_t number) const;          // the window of the path in use
-  std::optional<uint32_t> PingMs(uint32_t number, Path path) const;  // that path's window (logs and tests)
+  std::optional<uint32_t> PingMs(uint32_t number) const;          // the median of the path in use
+  std::optional<uint32_t> PingMs(uint32_t number, Path path) const;  // that path's median (logs and tests)
+  std::optional<uint32_t> DelayRttMs(uint32_t number) const;      // the p90 RTT of the path in use (room Auto delay)
   std::optional<uint32_t> ServerRttMs() const;
   CarrierCounters counters() const;
 

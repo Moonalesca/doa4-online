@@ -20,6 +20,7 @@ namespace doa4::online_view {
 struct RoomPing {
   std::string name;
   std::optional<uint32_t> ms;
+  std::optional<uint32_t> delay_ms;  // jitter-aware p90 RTT for RoomAutoDelay; falls back to ms when nullopt
 };
 
 struct In {
@@ -53,8 +54,8 @@ struct View {
   std::string status_line;
   std::string rpo_line;  // In::rpo_line, drawn as its own line above the status line; "" = not drawn
   // Release plan 3, item 6: one line per entry of In::room_pings, in its order, only with In::retail_room (whatever the
-  // lobby state or in_session say): "<name>: ping N ms, auto input delay = M frames" with
-  // M = np::rules::RoomAutoDelay(N) (the number the room delay rule uses for that ping; capped at 8), or
+  // lobby state or in_session say): "<name>: ping N ms, auto input delay = M frames" with N = ms (median) and
+  // M = np::rules::RoomAutoDelay(delay_ms.value_or(N)) (the room delay rule's Auto pick, 1-10), or
   // "<name>: measuring" while the ping has no value. Drawn in the tab's own "Current Connections" section (only with
   // lines), wrapped, never measured (UnwrappedNotes leaves it out).
   std::vector<std::string> room_ping_lines;
@@ -167,10 +168,11 @@ std::string Doa2uImportDisabledWhy(const Doa2uImportGate& gate);
 // window's right edge (the menu-width design's failure). Release Task 3 fix round 1 (T3-R3): join_host_note is left
 // out while join_host_note_wraps (drawn wrapped inside a DOA ONLINE room), and rpo_line (always wrapped) never measured.
 std::vector<const std::string*> UnwrappedNotes(const View& v);
-// The release notes page for the button: "https://github.com/" + repo + "/releases" when repo is "owner/name" (exactly one
-// '/', both sides non-empty, every other character in [A-Za-z0-9._-]); else "" (the button is then disabled). The string
-// goes to the OS (ShellExecuteW on Windows, SDL_OpenURL on Linux), so the character check is a guard: nothing but a
-// fixed GitHub releases URL, with no spaces, quotes, '&' or a scheme of its own, can reach it.
+// The repository page ("https://github.com/" + repo) and releases page (".../releases") when repo is "owner/name"
+// (exactly one '/', both sides non-empty, every other character in [A-Za-z0-9._-]); else "" (the button is then
+// hidden/disabled). The string goes to the OS (ShellExecuteW on Windows, SDL_OpenURL on Linux), so the character check
+// is a guard: nothing but a fixed GitHub URL, with no spaces, quotes, '&' or a scheme of its own, can reach it.
+std::string RepoPageUrl(std::string_view repo);
 std::string ReleasesPageUrl(std::string_view repo);
 
 // The one notion of "locked": this process is in a session, or its lobby is Starting / Restarting into one (the

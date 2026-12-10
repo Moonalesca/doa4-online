@@ -98,6 +98,11 @@ func toFields(t testing.TB, v reflect.Value) any {
 		return v.String()
 	case reflect.Uint8, reflect.Uint16, reflect.Uint32:
 		return v.Uint()
+	case reflect.Int64:
+		if v.Int() <= -(1<<53) || v.Int() >= 1<<53 {
+			t.Fatalf("i64 %d does not survive a JSON number; pick a smaller sample", v.Int())
+		}
+		return v.Int()
 	case reflect.Uint64:
 		if v.Uint() >= 1<<53 {
 			t.Fatalf("u64 %#x does not survive a JSON number; pick a smaller sample", v.Uint())
@@ -332,7 +337,7 @@ func TestVectorMagicPrefixes(t *testing.T) {
 	for _, e := range buildVectors(t) {
 		switch {
 		case e.Name == "hello":
-			if !strings.HasPrefix(e.Hex, "4434524f0200") {
+			if !strings.HasPrefix(e.Hex, "4434524f0300") {
 				t.Errorf("hello starts %s", e.Hex[:12])
 			}
 		case e.Side == "udp":

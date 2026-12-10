@@ -21,16 +21,34 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace doa4::updater {
 
-// The game files a release replaces, in swap order, and the checksum file published beside them.
-// FROZEN (review M-4): every updater already deployed reads exactly this list and installs exactly these files from the
-// releases it fetches. A release that needs a fourth file cannot be installed by them; adding one needs a new
-// mechanism (a manifest the updater reads, or a new channel), never a longer list here.
-inline constexpr const char* kFiles[] = {"dead_or_alive_4.exe", "rexruntime.dll", "TracyClient.dll"};
-inline constexpr int kFileCount = 3;
+// The game files this v0.13.0 release ships (exe + 20 modular DLLs), and the checksum manifest published beside them.
+// Manifest-driven updates (ReXGlue v0.13.0+): Choose() requires dead_or_alive_4.exe, rexapp.dll and SHA256SUMS.txt
+// (mutually exclusive with v0.8.0 releases which ship rexruntime.dll instead of rexapp.dll). CheckAndUpdate() downloads
+// SHA256SUMS.txt first and installs every validated .exe/.dll listed in it, so future SDK module additions or renames
+// update cleanly without changing the updater.
+inline constexpr const char* kFiles[] = {
+    "dead_or_alive_4.exe",     "SDL3.dll",
+    "TracyClient.dll",         "rexapp.dll",
+    "rexapu-sdl3.dll",         "rexapu.dll",
+    "rexbase.dll",             "rexfilesystem.dll",
+    "rexgpu-xenos-d3d12.dll",  "rexgpu-xenos-null.dll",
+    "rexgpu-xenos-vulkan.dll", "rexgpu.dll",
+    "rexhid-sdl3.dll",         "rexhid-xinput.dll",
+    "rexhid.dll",              "rexkernel.dll",
+    "rexppc.dll",              "rexui-sdl3.dll",
+    "rexui.dll",               "rexxam.dll",
+    "rexxbdm.dll",
+};
+inline constexpr int kFileCount = 21;
+inline constexpr const char* kRequiredAssets[] = {"dead_or_alive_4.exe", "rexapp.dll", "SHA256SUMS.txt"};
+inline constexpr size_t kMaxManifestFiles = 128;
 inline constexpr const char* kSumsName = "SHA256SUMS.txt";
+inline constexpr const char* kWindowsSumsName = "SHA256SUMS-windows.txt";
+inline constexpr const char* kLinuxSumsName = "SHA256SUMS-linux.txt";
 // The folder beside the exe the downloads go to (removed after every check, and at start).
 inline constexpr const char* kStagingName = "update_new";
 // Shown beside the disabled button, and the answer to an np_ctl.on "update" request in online play.
@@ -64,13 +82,14 @@ struct Request {
   std::function<void(const Result&)> done;      // Start: the result, on the check's thread, after its last log line
 };
 
-// True in a Windows build. A non-Windows build never downloads or installs a release (the release's files are
-// Windows programs); it may still list releases (CheckOnly).
+// True in a Windows build. Both Windows and Linux support in-game Check for Updates and self-updating;
+// Env::may_install can still be set to false to disable installation (e.g., host tests).
 #if defined(_WIN32)
 inline constexpr bool kIsWindows = true;
 #else
 inline constexpr bool kIsWindows = false;
 #endif
+enum class Platform { kWindows, kLinux };
 namespace rules {
 constexpr bool MayInstall(bool is_windows) { return is_windows; }
 }  // namespace rules
@@ -82,10 +101,18 @@ using Sink = std::function<bool(const char* data, size_t n)>;  // false = stop t
 struct Env {
   // GET `url` over HTTPS: the body goes to `sink`; false with *error set when it failed. `api`: the GitHub API request.
   std::function<bool(const std::string& url, bool api, const Sink& sink, std::string* error)> get;
+  // Windows archive updates: extracts SHA256SUMS.txt and .exe/.dll files from a verified .zip archive into `dest_dir`;
+  // false with *error set on failure.
+  std::function<bool(const std::filesystem::path& archive, const std::filesystem::path& dest_dir, std::string* error)>
+      extract_zip;
+  // Linux only: extracts a verified .tar.gz release archive into `dest_dir`; false with *error set on failure.
+  std::function<bool(const std::filesystem::path& archive, const std::filesystem::path& dest_dir, std::string* error)>
+      extract_tar;
   std::filesystem::path dir;           // the game's folder (absolute)
   std::string repo, channel, current;  // DOA4_RELEASE_REPO, DOA4_RELEASE_CHANNEL, DOA4_RELEASE_TAG
   uint64_t max_file_bytes = kMaxFileBytes;
-  bool may_install = rules::MayInstall(kIsWindows);  // false: CheckAndUpdate refuses before anything is asked or written
+  Platform platform = kIsWindows ? Platform::kWindows : Platform::kLinux;
+  bool may_install = true;  // false: CheckAndUpdate refuses before anything is asked or written
   // true: started by RecompLauncher (RECOMPLAUNCHER=1, doa4_launcher.h), which updates the game itself. CheckAndUpdate
   // and CheckOnly then refuse first of all (before may_install, the latches and any Env call): launcher::kUpdatesText.
   bool launcher = false;
@@ -130,7 +157,8 @@ struct Choice {
   std::map<std::string, std::string> urls;
   std::string message;
 };
-Choice Choose(std::string_view json, std::string_view channel, std::string_view current);
+Choice Choose(std::string_view json, std::string_view channel, std::string_view current,
+              Platform platform = kIsWindows ? Platform::kWindows : Platform::kLinux);
 // The message after a successful swap: "Updated to <tag>. Restart the game to use it.", with
 // " (your self-built files are kept as .dev)" after the tag when `replaces_dev`.
 std::string UpdatedText(std::string_view tag, bool replaces_dev);
@@ -146,16 +174,16 @@ std::string OfferText(std::string_view tag);
 // so far. `fail_at` (tests only) makes step n fail without trying it. Returns "" when all six steps were done, else why
 // it failed (naming the file). `backup` is ".old" or ".dev".
 std::string VerifyAndSwap(const std::filesystem::path& dir, const std::filesystem::path& staging,
-                          std::string_view sha256sums, int fail_at = -1, std::string_view backup = ".old");
+                          std::string_view sha256sums, int fail_at = -1, std::string_view backup = ".old",
+                          Platform platform = Platform::kWindows);
 
 // Deletes <dir>/<f>.old for every kFiles[i] whose <dir>/<f> exists (an .old whose file is missing may be the only copy
 // left by an interrupted swap: kept). Never touches <f>.dev or anything else; a file that cannot be deleted (still in
 // use) is left for the next start.
 void DeleteOldFiles(const std::filesystem::path& dir);
 // At start (OnPreSetup, after the previous instance has exited): DeleteOldFiles and removes a leftover <dir>/update_new
-// (review M-2). Nothing happens for an empty or relative `dir`. Nothing happens when !may_install (a non-Windows build:
-// no install can have left an .old or an update_new).
-void CleanUpAtStart(const std::filesystem::path& dir, bool may_install = rules::MayInstall(kIsWindows));
+// (review M-2). Nothing happens for an empty or relative `dir`. Nothing happens when !may_install.
+void CleanUpAtStart(const std::filesystem::path& dir, bool may_install = true);
 
 // SHA256SUMS.txt lines: "<64 hex digits>  <name>" (sha256sum's text mode) or "<64 hex> *<name>" (binary mode); CRLF or
 // LF; a UTF-8 BOM is skipped; other lines are ignored. `hex`: name -> lower-case hex (the last line for a name);
@@ -163,8 +191,29 @@ void CleanUpAtStart(const std::filesystem::path& dir, bool may_install = rules::
 struct Sums {
   std::map<std::string, std::string> hex;
   std::map<std::string, int> count;
+  std::vector<std::string> order;  // unique names in order of first appearance
 };
 Sums ParseSums(std::string_view text);
+// Plain basename (no path separators, no "..", no leading ".", printable ASCII) ending in .exe or .dll.
+bool ValidUpdateFileName(std::string_view name);
+// Extracts SHA256SUMS.txt and top-level .exe/.dll entries from a verified Windows release zip into `dest_dir`.
+bool ExtractWindowsZip(const std::filesystem::path& archive, const std::filesystem::path& dest_dir, std::string* error);
+// Plain basename for Linux release binaries/runtime libraries (dead_or_alive_4, librex*.so*, libSDL3.so*, etc.).
+bool ValidLinuxUpdateFileName(std::string_view name);
+// Pure URL & HTTP response-head helpers used by LinuxHttpGet (host-tested on all platforms).
+// Extracts the host from an https:// URL (stripping optional valid :port); returns "" for non-https, userinfo, or bad syntax.
+std::string ParseHttpsHost(std::string_view url);
+struct HttpHead {
+  int status = 0;
+  bool proxy_connect = false;
+  std::string location;
+  bool has_content_length = false;
+  uint64_t content_length = 0;
+};
+// Parses one HTTP response header block (without the trailing blank-line separator).
+bool ParseHttpResponseHead(std::string_view head, HttpHead* out);
+// Builds the argv vector passed to `curl` by LinuxHttpGet (host-tested on all platforms).
+std::vector<std::string> BuildLinuxCurlArgs(const std::string& url, bool api, int hop);
 // SHA-256 of a file (BCrypt), lower-case hex; "" with *error set when it cannot be read.
 std::string Sha256File(const std::filesystem::path& file, std::string* error);
 // Review M-3: the hosts a request may go to or end at (ASCII case ignored): github.com, api.github.com, or a download

@@ -1,18 +1,20 @@
 // dead_or_alive_4 - ReXGlue Recompiled Project
 //
-// Customize your app by overriding virtual hooks from rex::ReXApp.
+// Customize your app by overriding virtual hooks from rex::app::TitleApp.
 
 #pragma once
 
-#include <atomic>
-#include <bit>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <bit>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -27,54 +29,64 @@
 #include <utility>
 #include <vector>
 
-#include <fmt/format.h>
+#include <imgui.h>
 
-#include <rex/cvar.h>
-#include <rex/filesystem.h>
-#include <rex/input/input_system.h>
-#include <rex/kernel/xam/module.h>
-#include <rex/filesystem/devices/host_path_device.h>
-#include <rex/filesystem/entry.h>
-#include <rex/filesystem/vfs.h>
-#include <rex/graphics/command_processor.h>
-#include <rex/graphics/graphics_system.h>
-#include <rex/graphics/unlocked/scene.h>
-#include <rex/ui/presenter.h>
-#if defined(_WIN32)
-#include <rex/ui/window_win.h>
-#else
-#include <rex/ui/window_sdl.h>
-
+#include <rex/app/app.h>
+#include <rex/app/title_app.h>
+#include <rex/cli.h>
+#include <rex/filesystem/file.h>
+#include <rex/filesystem/file_open.h>
+#include <rex/filesystem/file_system.h>
+#include <rex/gpu/unlocked/scene.h>
+#include <rex/gpu/xenos_title_control.h>
+#include <rex/hid/input_system.h>
+#include <rex/hid/pad.h>
+#include <rex/input_keys.h>
+#include <rex/kernel/heap.h>
+#include <rex/kernel/object/kernel_thread.h>
+#include <rex/kernel/thread_registry.h>
+#include <rex/kernel/thread_state.h>
+#include <rex/kernel/title_paths.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/logging/log_category.h>
+#include <rex/logging/logger.h>
+#include <rex/module.h>
+#include <rex/netplay/audio_control.h>
+#include <rex/netplay/hid_control.h>
+#include <rex/netplay/lockstep.h>
+#include <rex/path_settings.h>
+#include <rex/platform/file.h>
+#include <rex/platform/native_window.h>
+#include <rex/platform/thread.h>
+#include <rex/setting.h>
+#include <rex/settings_registry.h>
+#include <rex/ui/ui_event.h>
+#include <rex/ui/ui_system.h>
+#include <rex/utility.h>
+#if !defined(_WIN32)
 #include "net/np_posix.h"  // GetCurrentProcessId
 #endif
-#include <rex/logging.h>
-#include <rex/memory.h>
-#include <rex/rex_app.h>
-#include <rex/ui/keybinds.h>
-#include <rex/ui/window.h>
-#include <rex/ui/window_listener.h>
-#include <rex/runtime.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/thread_state.h>
-#include <rex/system/user_module.h>
-#include <rex/system/util/object_table.h>
-#include <rex/system/xthread.h>
 
+#include "doa4_sdk.h"
 #include "doa4_config.h"
 #include "doa4_cpu_info.h"
 #include "doa4_diag_overlay.h"
+#include "doa4_hitbox_overlay.h"
 #include "doa4_discord.h"
+#include "doa4_ta_tag_all.h"
 #include "doa4_extras.h"
 #include "doa4_gamefiles.h"
 #include "doa4_graphics.h"
 #include "doa4_hotkeys.h"
 #include "doa4_intro_skip.h"
 #include "doa4_lagtrace.h"
+#include "doa4_age_sync.h"
 #include "doa4_language.h"
 #include "doa4_lowmem.h"
 #include "doa4_alpha_colours.h"
 #include "doa4_alpha_select.h"
 #include "doa4_move_guard.h"
+#include "doa4_jannlee_taunt.h"
 #include "doa4_teleport_light.h"
 #include "doa4_net_overlay.h"
 #include "doa4_online_view.h"
@@ -87,7 +99,11 @@
 #include "doa4_update_notice.h"
 #include "doa4_launcher.h"
 #include "doa4_photo_win.h"
+#include "doa4_portable.h"
+#include "doa4_portable_dialog.h"
 #include "doa4_menu.h"
+#include "doa4_freecam_overlay.h"
+#include "doa4_freecam_runtime.h"
 #include "doa4_setup_dialog.h"
 #include "doa4_setup_win.h"
 #include "doa4_afs_overlay.h"
@@ -98,6 +114,7 @@
 #include "doa4_doa2u_import_flow.h"
 #include "doa4_doa2u_import_swap.h"
 #include "doa4_doa2u_select.h"
+#include "doa4_random_costume_slot.h"
 #include "doa4_library.h"
 #include "doa4_library_layout.h"
 #include "doa4_colour_costumes.h"
@@ -117,8 +134,8 @@
 #include "doa4_unlocked_fps.h"
 #include "doa4_unlocks.h"
 #include "doa4_updater.h"
-#include "doa4_utf8.h"
 #include "doa4_ultrawide.h"
+#include "doa4_utf8.h"
 #include "doa4_vanilla.h"
 #include "net/np_files.h"
 #include "net/np_handoff.h"
@@ -154,165 +171,190 @@ inline bool CachedMnkMode() {
   return value.load(std::memory_order_relaxed);
 }
 
-extern "C" void doa4_arm_shutdown_watchdog();       // doa4_app_hooks.cpp
-extern "C" void doa4_wait_for_previous_instance();  // doa4_app_hooks.cpp
-extern "C" void doa4_idle_waits_attach(rex::graphics::CommandProcessor* cp);  // doa4_idle_waits.cpp
-extern "C" void doa4_file_readers_log(const char* when);  // doa4_file_readers.cpp: the file-table readers' counts
-extern "C" void doa4_set_fiber_beat_enabled(bool on);     // doa4_debug_hooks.cpp: gate fiber beat/prof diagnostics
+extern "C" void doa4_arm_shutdown_watchdog();                                 // doa4_app_hooks.cpp
+extern "C" void doa4_wait_for_previous_instance();                            // doa4_app_hooks.cpp
+extern "C" void doa4_idle_waits_attach(rex::gpu::IXenosTitleControl* cp);     // doa4_idle_waits.cpp
+extern "C" void doa4_file_readers_log(const char* when);                      // doa4_file_readers.cpp
+extern "C" void doa4_set_fiber_beat_enabled(bool on);                         // doa4_debug_hooks.cpp
 
-// Hotkeys Task 5, the typing gate (spec K3, HK6, HK28): an input listener between the ImGui drawer (z-order 64) and the
-// SDK's binds (ReXApp, 0) and the keyboard-as-controller driver (0). The window calls the highest z-order first and stops
-// at a listener that marks the event handled (sdk-hk src/ui/window.cpp PropagateEventThroughInputListeners); the drawer
-// never marks a key-down handled, so it still sees every key.
-// The decision is hotkeys::GateSwallows (host-tested), in this order:
-// - HK35 (Task 6c): while a text field has the keyboard AND the SDK console is open, the key bound to bind_console
-//   (read at each event, so a rebind is followed; a cleared or unknown name never matches) is NOT marked handled, so the
-//   binds close the console even while its command field has the keyboard. The console state is the app's
-//   ReXApp::IsConsoleOpen (protected, so the app sets `console_open`); it changes only in the bind's callback and at
-//   shutdown, both on the UI thread, where this listener runs.
-// - Otherwise, while an ImGui text field has the keyboard, every key-down is marked handled: no hotkey fires (letters may
-//   be bound). Read from the window's text-input state, which the drawer keeps equal to ImGui's WantTextInput
-//   (PlatformSetImeData) and clears when its last dialog goes (so a menu closed with a field focused cannot leave every
-//   key swallowed).
-// - Otherwise an auto-repeat of the fullscreen hotkey's key is marked handled (HK28), so a held key flips the screen
-//   mode once; the cvar is read at each event, so a rebind is followed.
-class TypingGate : public rex::ui::WindowInputListener {
+class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListener {
  public:
-  static constexpr size_t kZOrder = 32;  // below the drawer's 64, above the binds' and the driver's 0
-  rex::ui::Window* window = nullptr;
-  std::function<bool()> console_open;  // set and cleared with `window` by the app
-  // Hotkeys Task 8 (HK8, P3.C3): the keyboard's Guide key. While mnk_mode is on and the gate lets the key through, a
-  // key-down of keybind_guide's key (read at each event) is marked handled, so neither the binds nor the
-  // keyboard-as-controller driver see it, and its first down (not an auto-repeat, 6b) calls this: the app's menu toggle
-  // with the keyboard's slot. Set and cleared with `window`.
-  std::function<void()> guide_key;
+  DeadOrAlive4App() : TitleApp("dead_or_alive_4", kPPCImageConfig) {}
 
-  void OnKeyDown(rex::ui::KeyEvent& e) override {
+  // True while first-run setup or a start-up import offer is open before LaunchTitle().
+  bool NeedsSetup() const { return needs_setup_; }
+
+  // ---- Managed dialog & hotkey overlay helpers (v0.13 IUISystem) ----
+  template <typename T>
+  struct ManagedDialog {
+    std::unique_ptr<T> dialog;
+    rex::ScopeGuard guard;
+
+    void Attach(rex::ui::IUISystem* ui, std::unique_ptr<T> d) {
+      Reset();
+      if (!ui || !d) return;
+      dialog = std::move(d);
+      guard = ui->AddDialog(*dialog);
+    }
+
+    void Reset() {
+      guard.Reset();  // remove from IUISystem BEFORE destroying the dialog
+      dialog.reset();
+    }
+
+    T* get() const { return dialog.get(); }
+    T* operator->() const { return dialog.get(); }
+    explicit operator bool() const { return dialog != nullptr; }
+    ~ManagedDialog() { Reset(); }
+  };
+
+  class ActionOverlayDialog final : public rex::ui::DialogBase {
+   public:
+    explicit ActionOverlayDialog(std::function<void()> on_trigger)
+        : on_trigger_(std::move(on_trigger)) {}
+    bool Draw(ImGuiIO&) override { return false; }
+    bool OnToggle() override {
+      if (on_trigger_) on_trigger_();
+      return true;  // handled: stays hidden
+    }
+
+   private:
+    std::function<void()> on_trigger_;
+  };
+
+  // Posts work to the UI thread (safe from any thread; no-op once UI is unavailable).
+  void PostToUI(std::function<void()> fn) {
+    if (rex::ui::IUISystem* u = FindUI()) {
+      u->PostTask(std::move(fn));
+    }
+  }
+
+  // True when the UI has an active non-headless window.
+  bool HasUIWindow() {
+    rex::ui::IUISystem* u = FindUI();
+    return u && !u->IsHeadless() && u->HasWindow();
+  }
+
+  // True while an ImGui text input field owns keyboard input.
+  bool IsTypingText() {
+    rex::ui::IUISystem* u = FindUI();
+    return u && !u->IsHeadless() && u->HasWindow() && u->GetImGuiIO().WantTextInput;
+  }
+
+  // True when a XAM modal prompt is holding exclusive input (neither our menu/setup nor an SDK overlay).
+  bool IsXamDialogOpen() {
+    rex::ui::IUISystem* u = FindUI();
+    if (!u || !u->HasWindow()) return false;
+    return u->IsExclusiveInputActive() &&
+           !menu_open_.load(std::memory_order_acquire) &&
+           !setup_open_.load(std::memory_order_acquire) &&
+           !u->IsAnyOverlayVisible();
+  }
+
+  // IUIEventListener: releases Free Camera mouse lock on focus loss, minimize, or close.
+  void OnUIEvent(const rex::ui::UIEvent& e) override {
+    if (e.GetType() == rex::ui::UIEvent::Type::kFocus) {
+      rex::ui::IUISystem* ui = FindUI();
+      if (!ui || !ui->IsFocused()) SetFreeCamMouseLock(false);
+    } else if (e.GetType() == rex::ui::UIEvent::Type::kMinimized ||
+               e.GetType() == rex::ui::UIEvent::Type::kClosing) {
+      SetFreeCamMouseLock(false);
+    }
+  }
+
+  void OnInputEvent(rex::InputEvent& e) override {
+    if (e.handled) return;
     namespace hk = doa4::hotkeys;
-    const bool typing = window && window->IsTextInputActive();
-    const bool console = typing && console_open && console_open();
-    const std::string console_key =
-        console ? rex::cvar::Query<std::string>(hk::kHotkeys[hk::kConsole].cvar) : std::string();
-    const std::string fullscreen_key =
-        typing ? std::string() : rex::cvar::Query<std::string>(hk::kHotkeys[hk::kFullscreen].cvar);
-    // The SDK's own match (ProcessKeyEvent): a key name that parses, equal to the event's key.
+    const bool typing = IsTypingText();
     const auto is_event_key = [&e](std::string_view name) {
-      const rex::ui::VirtualKey vk = rex::ui::ParseVirtualKey(name);
-      return vk != rex::ui::VirtualKey::kNone && vk == e.virtual_key();
+      const rex::VirtualKey vk = rex::ParseVirtualKey(name);
+      return vk != rex::VirtualKey::kNone && vk == e.key;
     };
-    if (hk::GateSwallows(typing, console, console_key, fullscreen_key, e.prev_state(), is_event_key)) {
-      e.set_handled(true);
+    if (e.type == rex::InputEvent::Type::kKeyDown && !typing && e.repeat) {
+      const std::string fs_key = rex::cvar::Query<std::string>(hk::kHotkeys[hk::kFullscreen].cvar);
+      if (is_event_key(fs_key)) {
+        e.handled = true;
+        return;
+      }
+    }
+    if (e.type == rex::InputEvent::Type::kKeyDown && !typing && CachedMnkMode() &&
+        is_event_key(rex::cvar::Query<std::string>("keybind_guide"))) {
+      e.handled = true;
+      if (!e.repeat) ToggleMenu();
       return;
     }
-    // the gate is open for this key-down (6c: the same GateSwallows answer, not a second derivation)
-    if (guide_key && CachedMnkMode() && is_event_key(rex::cvar::Query<std::string>("keybind_guide"))) {
-      e.set_handled(true);
-      if (!e.prev_state()) guide_key();  // an auto-repeat of the held key toggles nothing
+    // Free Camera keyboard & right-mouse-drag capture (active, offline, menu closed, not typing).
+    if (doa4::freecam::runtime::Active() && !menu_open_.load(std::memory_order_acquire) &&
+        !setup_open_.load(std::memory_order_acquire) && !typing) {
+      if (e.type == rex::InputEvent::Type::kKeyDown || e.type == rex::InputEvent::Type::kKeyUp) {
+        // Global hotkeys (Esc menu, F1 free-cam toggle, F12 photo, F11 fullscreen, etc.) always take precedence.
+        bool is_global = false;
+        for (const hk::Hotkey& h : hk::kHotkeys) {
+          if (is_event_key(rex::cvar::Query<std::string>(h.cvar))) {
+            is_global = true;
+            break;
+          }
+        }
+        if (!is_global) {
+          const std::string key_name = rex::VirtualKeyToString(e.key);
+          if (doa4::freecam::runtime::HandleKeyEvent(key_name, e.type == rex::InputEvent::Type::kKeyDown, e.repeat)) {
+            e.handled = true;
+          }
+        }
+        return;
+      }
+      if (e.type == rex::InputEvent::Type::kButtonDown && e.button == rex::MouseButton::kRight) {
+        SetFreeCamMouseLock(true);
+        freecam_has_mouse_pos_ = true;
+        freecam_last_mx_ = e.x;
+        freecam_last_my_ = e.y;
+        e.handled = true;
+        return;
+      }
+      if (e.type == rex::InputEvent::Type::kButtonUp && e.button == rex::MouseButton::kRight) {
+        SetFreeCamMouseLock(false);
+        e.handled = true;
+        return;
+      }
+      if (e.type == rex::InputEvent::Type::kMotion && freecam_rmb_down_) {
+        float dx = e.dx;
+        float dy = e.dy;
+        if (dx == 0.0f && dy == 0.0f && freecam_has_mouse_pos_) {
+          dx = e.x - freecam_last_mx_;
+          dy = e.y - freecam_last_my_;
+        }
+        freecam_last_mx_ = e.x;
+        freecam_last_my_ = e.y;
+        freecam_has_mouse_pos_ = true;
+        if (doa4::freecam::runtime::HandleMouseDrag(dx, dy, true)) e.handled = true;
+        return;
+      }
     }
   }
-};
 
-class DeadOrAlive4App : public rex::ReXApp {
- public:
-  using rex::ReXApp::ReXApp;
-
-  static std::unique_ptr<rex::ui::WindowedApp> Create(
-      rex::ui::WindowedAppContext& ctx) {
-    return std::unique_ptr<DeadOrAlive4App>(new DeadOrAlive4App(ctx, "dead_or_alive_4",
-        PPCImageConfig));
-  }
-
-  // Where the game files are: --game_data_root, else the folder the
-  // first-run setup saved (doa4_game_files), else the setup screen, which
-  // resumes start-up once the user has chosen. The SDK calls this after the
-  // window, the ImGui drawer and the toml exist, before the runtime.
-  std::optional<rex::PathConfig> OnFinalizePaths(
-      const rex::PathConfig& sdk_defaults, std::function<void(rex::PathConfig)> resume) override {
-    // The SDK has just titled the window with the exe's name and its build stamp; this is the first app code after that.
-    if (window()) window()->SetTitle(doa4::display::kWindowTitle);
-    const rex::PathConfig defaults = WithUserData(sdk_defaults);
-    if (launch_refused_) {  // fix round I1: a session start that failed after a host setting was applied
-      REXLOG_WARN("[doa4][NET] the runtime is not built: this process quits (the offline relaunch runs instead)");
-      app_context().CallInUIThreadDeferred([this] { app_context().QuitFromUIThread(); });
-      return std::nullopt;
+  // Invokes a registered DOA4 hotkey by its v0.8 bind name, respecting the typing gate.
+  void InvokeHotkey(std::string_view bind_name) {
+    if (IsTypingText()) return;
+    if (auto it = port_binds_.find(bind_name); it != port_binds_.end() && it->second) {
+      it->second();
     }
-    const std::filesystem::path saved =
-        doa4::PathFromUtf8(rex::cvar::Query<std::string>("doa4_game_files"));
-    const doa4::gamefiles::StartChoice choice =
-        doa4::gamefiles::ChooseStartPath(defaults.game_data_root, saved, doa4::gamefiles::HasXex);
-    if (!choice.path.empty()) {
-      game_files_ = choice.path;
-      game_files_from_command_line_ = choice.from_command_line;
-      REXLOG_INFO("[doa4][SETUP] game files: {} ({})", doa4::Utf8(choice.path),
-                  choice.from_command_line ? "--game_data_root" : "saved by the setup");
-      rex::PathConfig paths = defaults;
-      paths.game_data_root = choice.path;
-      // An import that did not finish last time (and no session): the start-up offer. Plan 3, Task 5.
-      if (drawer_ && doa4::suits_import::DecideStartup(session_.has_value(),
-                                                       rex::cvar::Query<bool>("doa4_suits_import_pending"), false)
-                         .offer) {
-        REXLOG_INFO("[doa4][SETUP] setup screen: suits offer");
-        BeginStartupSuits(doa4::suits_import::Mode::kStartOffer);
-        setup_resume_ = [this, paths, resume] { OfferDoa2uOrResume(paths, resume); };  // OP6: the DOA2U offer after X2's
-        OpenSetup(doa4::SetupHost::Mode::kSuitsOffer, "", nullptr);
-        return std::nullopt;
-      }
-      if (Doa2uOfferDue()) {  // a DOA2U import that did not finish last time (one-pick spec 4.6)
-        OpenDoa2uOffer(paths, resume);
-        return std::nullopt;
-      }
-      return paths;
-    }
-    REXLOG_INFO("[doa4][SETUP] setup screen: {}",
-                choice.reason.empty() ? std::string("no game files configured") : choice.reason);
-    if (!drawer_) return defaults;  // no window to ask in: the SDK reports the missing path
-    first_run_shown_ = true;  // SetUpSuits: no second offer in this process (DecideStartup)
-    BeginStartupSuits(doa4::suits_import::Mode::kFirstRun);
-    OpenSetup(doa4::SetupHost::Mode::kFirstRun, choice.reason,
-              [this, defaults, resume](const std::filesystem::path& folder) {
-                // The game files are saved first, so a kill in the middle of the import leaves them saved and the next
-                // start can offer the import.
-                std::string error = SaveGameFiles(folder);
-                game_files_ = folder;
-                rex::PathConfig paths = defaults;
-                paths.game_data_root = folder;
-                setup_resume_ = [this, paths, resume] { resume(paths); };
-                // The DOA2U import never holds the start (one-pick N12): Start queues it until the swap at start has
-                // run (S3), and that runs after the resume below, which X2's import holds until it ends (OP6).
-                if (doa2u_flow_ && !doa2u_flow_->source().empty()) {
-                  if (doa4::doa2u_import::StartAllowed(Doa2uLobby())) {
-                    REXLOG_INFO("[doa4][SETUP] DOA2U import: starting (it waits for the swap at start)");
-                    doa2u_flow_->Start(folder, UserData(), ExeFolder());
-                  } else {
-                    REXLOG_INFO("[doa4][SETUP] DOA2U import: not started (not a lobby process)");
-                  }
-                }
-                if (suits_flow_ && !suits_flow_->source().empty()) {
-                  // The dialog now shows the progress and, at the end, the result; its buttons (or an automatic start)
-                  // call ResumeFromSetup.
-                  REXLOG_INFO("[doa4][SETUP] swimsuit import: starting");
-                  suits_flow_->Start(folder, UserData(), 0);
-                } else {
-                  app_context().CallInUIThreadDeferred([this] { ResumeFromSetup(); });
-                }
-                return error;
-              });
-    return std::nullopt;
   }
 
   // ---- The start-up swimsuit section (Plan 3, Task 5) ----------------------------------------------------------------
   // The app owns the import flow and the one worker thread its run_async uses. Both die on the UI thread, in this order: the
   // flow (its destructor cancels a running import once), then the worker (joined; never from the worker itself). That happens
-  // when the section ends (ResumeFromSetup) and at shutdown (OnShutdown), whichever comes first.
+  // when the section ends (ResumeFromSetup) and at shutdown (OnStop), whichever comes first.
   // The game window's handle for the dialogs it owns and the display it is on: the HWND on Windows, the SDL_Window
   // elsewhere (what doa4_photo_win.h and doa4_setup_win.h take as their owner).
   void* OwnerWindow() {
+    rex::ui::IUISystem* u = FindUI();
+    if (!u || !u->HasWindow()) return nullptr;
+    auto nw = u->GetNativeWindow();
+    if (!nw) return nullptr;
 #if defined(_WIN32)
-    auto* win32 = dynamic_cast<rex::ui::Win32Window*>(window());
-    return win32 ? win32->hwnd() : nullptr;
+    return nw->window;
 #else
-    auto* sdl = dynamic_cast<rex::ui::WindowSDL*>(window());
-    return sdl ? sdl->sdl_window() : nullptr;
+    return nw->sdl;
 #endif
   }
 
@@ -323,7 +365,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     doa4::suits_import::Effects fx;
     fx.pick_iso = [this, script](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
       if (script.doax2) return script.doax2;
-      return doa4::setup::PickIsoFile(OwnerWindow(), start);
+      return doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive Xtreme 2 disc image");
     };
     fx.pick_folder = [this, script](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
       if (script.doax2) return script.doax2;
@@ -336,7 +378,7 @@ class DeadOrAlive4App : public rex::ReXApp {
       if (suits_worker_.joinable()) suits_worker_.join();  // the previous waiter has posted its result
       suits_worker_ = std::thread(std::move(work));
     };
-    fx.post = [this](std::function<void()> fn) { app_context().CallInUIThread(std::move(fn)); };
+    fx.post = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
     fx.save_pending = [this](bool pending) { return SaveSuitsImportPending(pending); };
     fx.log = [](const std::string& line) { REXLOG_INFO("[doa4][SETUP] {}", line); };
     suits_flow_ = std::make_unique<doa4::suits_import::Flow>(mode, std::move(fx));
@@ -365,7 +407,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     doa4::suits_import::Effects fx;
     fx.pick_iso = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
       if (const auto t = test_source()) return t;
-      return doa4::setup::PickIsoFile(OwnerWindow(), start);
+      return doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive Xtreme 2 disc image");
     };
     fx.pick_folder = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
       if (const auto t = test_source()) return t;
@@ -381,7 +423,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     // The restart latch is also set here, in the posted callback that ended the import (UI thread), after the flow handled it;
     // UiTick re-checks it, so nothing depends on a painted frame.
     fx.post = [this](std::function<void()> fn) {
-      app_context().CallInUIThread([this, fn = std::move(fn)] {
+      PostToUI([this, fn = std::move(fn)] {
         fn();
         LatchSuitsRestart();
       });
@@ -412,8 +454,8 @@ class DeadOrAlive4App : public rex::ReXApp {
   // The game files the import reads: the folder in use (the one the game runs from).
   std::filesystem::path SuitsGameRoot() {
     if (!game_files_.empty()) return game_files_;
-    rex::Runtime* rt = runtime();
-    return rt ? std::filesystem::absolute(rt->game_data_root()) : std::filesystem::path();
+    const std::filesystem::path p = GetTitleRuntime().GetTitlePaths().game_root.Get();
+    return p.empty() ? std::filesystem::path() : std::filesystem::absolute(p);
   }
 
   // ---- The DOA2U one-pick import (one-pick plan Task 5; doa4_doa2u_import_flow.h) ------------------------------------
@@ -425,7 +467,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     if (doa2u_flow_) return doa2u_flow_.get();
     doa4::doa2u_import::Effects fx;
     fx.pick_iso = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
-      return doa4::setup::PickIsoFile(OwnerWindow(), start);
+      return doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive 2 Ultimate disc image");
     };
     fx.pick_folder = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
       return doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the DOA2U folder");
@@ -444,7 +486,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     };
     // The callable queued is the Flow's own (it holds only the Flow's token): nothing of the app is added to it, since a
     // callable queued before Shutdown may run after the Flow is gone (5a re-review N2; not the X2 menu's [this, fn] wrapper).
-    fx.post = [this](std::function<void()> fn) { app_context().CallInUIThread(std::move(fn)); };
+    fx.post = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
     fx.save_pending = [this](bool pending) { return SaveDoa2uImportPending(pending); };
     fx.save_source = [this](const std::filesystem::path& source) { return SaveDoa2uSource(source); };
     fx.swap_done = [this] { return doa2u_swap_done_.load(); };
@@ -465,10 +507,10 @@ class DeadOrAlive4App : public rex::ReXApp {
   // kQueued counts: a queued Start launches later in this process.
   bool Doa2uImportBusy() const { return doa2u_flow_ && doa2u_flow_->busy(); }
 
-  static std::filesystem::path ExeFolder() { return rex::filesystem::GetExecutableFolder(); }
+  static std::filesystem::path ExeFolder() { return rex::platform::GetExecutableFolder(); }
 
   // A lobby process (5b fix 1, M6): no session and no DOA4_NP record or replay run, by the rule kind_ uses. Computed here
-  // because OnFinalizePaths runs before kind_ is set (OnPostLoadXexImage). Every DOA2U Start and the offer read it.
+  // because start-up setup runs before kind_ is set (OnTitleLaunch). Every DOA2U Start and the offer read it.
   bool Doa2uLobby() const {
     const char* np_mode = std::getenv("DOA4_NP");
     return doa4::colour_costumes::KindOf(session_.has_value(), np_mode ? np_mode : "") ==
@@ -477,39 +519,39 @@ class DeadOrAlive4App : public rex::ReXApp {
 
   // The start-up offer (one-pick spec 4.6; DecideStartup: a lobby process, pending set, not the first run), after X2's (OP6).
   bool Doa2uOfferDue() {
-    return drawer_ && doa4::doa2u_import::DecideStartup(Doa2uLobby(),
-                                                        rex::cvar::Query<bool>("doa4_doa2u_import_pending"),
-                                                        first_run_shown_)
-                          .offer;
+    return HasUIWindow() && doa4::doa2u_import::DecideStartup(Doa2uLobby(),
+                                                              rex::cvar::Query<bool>("doa4_doa2u_import_pending"),
+                                                              first_run_shown_)
+                                .offer;
   }
-  void OpenDoa2uOffer(const rex::PathConfig& paths, const std::function<void(rex::PathConfig)>& resume) {
+  void OpenDoa2uOffer(const std::filesystem::path& game_root) {
     REXLOG_INFO("[doa4][SETUP] setup screen: DOA2U offer");
     // "Import the DOA2U costumes again" uses the saved source (doa4_doa2u_source); the screen shows it.
     EnsureDoa2uFlow()->SetSource(doa4::PathFromUtf8(rex::cvar::Query<std::string>("doa4_doa2u_source")));
-    setup_resume_ = [this, paths, resume] { resume(paths); };
+    setup_resume_ = [this, game_root] { FinishStartSetup(game_root); };
+    needs_setup_ = true;
     OpenSetup(doa4::SetupHost::Mode::kDoa2uOffer, "", nullptr);
   }
   // X2's offer ended (ResumeFromSetup has closed its screen): the DOA2U offer when it is due, else the start goes on.
-  void OfferDoa2uOrResume(const rex::PathConfig& paths, const std::function<void(rex::PathConfig)>& resume) {
+  void OfferDoa2uOrResume(const std::filesystem::path& game_root) {
     if (Doa2uOfferDue()) {
-      OpenDoa2uOffer(paths, resume);
+      OpenDoa2uOffer(game_root);
     } else {
-      resume(paths);
+      FinishStartSetup(game_root);
     }
   }
+  void FinishStartSetup(const std::filesystem::path& game_root) {
+    // SettingLayer::kRuntime beats SettingLayer::kCommandLine (--game_data_root), so picking a valid folder in the
+    // setup screen overrides a rejected launcher argument (issue #48).
+    if (auto r = GetTitleRuntime().GetTitlePaths().game_root.Set(rex::SettingLayer::kRuntime, game_root); !r) {
+      REXLOG_ERROR("[doa4][SETUP] failed to set title.game_root to {}: {}", doa4::Utf8(game_root),
+                   r.error().GetDescription());
+      rex::app::RequestShutdown(1);
+    }
+    needs_setup_ = false;
+  }
 
-  // Game exit (plan-check S10; OnShutdown, after EndMenuSuits). The shutdown watchdog (doa4_app_hooks.cpp, armed at the top
-  // of OnShutdown) ends the process 5 s after it was armed. This bound, plus the one X2 join that can be busy with it
-  // (EndStartupSuits or EndMenuSuits: the start-up flow is gone before the menu's exists), is about 2.55 s: 1.5 s here +
-  // about 1.05 s for X2 (its cancel is looked at between 4 MiB reads, with CancelSynchronousIo every 10 ms, its rename
-  // retries take about a second, and its waiter polls every 50 ms). That is NOT the whole budget: OnShutdown's earlier
-  // steps share the same 5 s (the updater up to 1 s mid-swap, Discord up to 0.25 s, the lobby's UPnP removal up to 2 s,
-  // the photo drain up to 1.9 s), so in the worst case the watchdog ends the process before or during this step (final
-  // review A m-2, OP-SDD39). The outcome is still safe: the process exit closes the ChildJob's job handle, and
-  // KILL_ON_JOB_CLOSE (doa4_doa2u_import_runner.cpp) ends the importer's whole process tree; only the flow's clean-up
-  // after the child (the ready marker's removal, flow.cpp DropMarker) is then skipped. A Shutdown that ends the child
-  // returns within one poll (250 ms); only a disc extract blocked in a read uses the whole bound, and its worker is then
-  // detached.
+  // Game exit (plan-check S10; OnStop, after EndMenuSuits).
   static constexpr std::chrono::milliseconds kDoa2uShutdownBound{1500};
   void EndDoa2uImport() {
     if (!doa2u_flow_) return;
@@ -542,7 +584,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
     doa4::MenuHost::Doa2uImportInfo info = doa2u_info_;
     info.game_root = SuitsGameRoot();
-    info.user_data = user_data_;  // the resolved folder (OnFinalizePaths); empty until then, as the X2 section's
+    info.user_data = user_data_;
     info.exe_folder = ExeFolder();
     return info;
   }
@@ -560,72 +602,16 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
   }
 
-  // The save and shader-cache folder: --user_data_root, else doa4_user_data,
-  // else the SDK's default (Documents\dead_or_alive_4). The SDK reads its own
-  // user_data_root before the toml is loaded, so a saved folder can only be
-  // applied here; the app's own readers use UserData(), never the base
-  // class's user_data_root(), which keeps the pre-hook value.
-  rex::PathConfig WithUserData(const rex::PathConfig& sdk) {
-    rex::PathConfig paths = sdk;
-    const doa4::gamefiles::UserDataChoice choice = doa4::gamefiles::ChooseUserData(
-        sdk.user_data_root, !rex::cvar::Query<std::string>("user_data_root").empty(),
-        doa4::PathFromUtf8(rex::cvar::Query<std::string>("doa4_user_data")));
-    if (choice.source == doa4::gamefiles::UserDataSource::kSaved) {
-      paths.user_data_root = choice.path;
-      if (rex::cvar::Query<std::string>("cache_path").empty()) {
-        paths.cache_root = choice.path / "cache";  // the SDK's rule, re-applied
-      }
-    }
-    user_data_ = paths.user_data_root;
-    static constexpr const char* kSource[] = {"--user_data_root", "doa4_user_data", "default"};
-    REXLOG_INFO("[doa4][SETUP] user data: {} ({}), cache {}", doa4::Utf8(user_data_),
-                kSource[int(choice.source)], doa4::Utf8(paths.cache_root));
-    if (session_) RedirectUserData(&paths);
-    return paths;
-  }
-
-  // Netplay (Task 12): a process started for an online session runs the guest on <U>/netplay/session, a folder
-  // cleared and filled with the host's save. Only the RUNTIME is redirected: user_data_ keeps <U> (the pre-redirect
-  // root), which every app-side reader of UserData() reads (photos, the menu, the save backups), and the session's
-  // own folders are built from it. The cache stays the player's (<U>/cache or cache_path). A folder that cannot be
-  // cleared or written leaves the session off: the process starts offline on <U>.
-  void RedirectUserData(rex::PathConfig* paths) {
-    namespace restart = doa4::np::restart;
-    const std::filesystem::path session = restart::SessionUserData(user_data_);
-    std::string error;
-    if (!restart::ClearFolder(session, &error) || !restart::WriteSaveFiles(session, session_->files, &error)) {
-      REXLOG_WARN("[doa4][NET] WARN session: the session folder {} cannot be prepared ({}): relaunching offline",
-                  doa4::Utf8(session), error);
-      session_.reset();
-      AbortIntoOfflineRelaunch("the session folder cannot be prepared");
-      return;
-    }
-    size_t bytes = 0;
-    for (const doa4::np::handoff::File& f : session_->files) bytes += f.data.size();
-    paths->user_data_root = session;
-    session_user_data_ = session;
-    const std::string line =
-        fmt::format("[doa4][NET] session user data: {} (save from the host: {} files, {} bytes), cache {}",
-                    doa4::Utf8Generic(session), session_->files.size(), bytes, doa4::Utf8Generic(paths->cache_root));
-    doa4::np::EarlyLog(line);
-    // Starting rules (ruling S14 d): decided once, here, before any guest code, from the hand-off's files, which both
-    // sides hold byte-equal (the host packed them, the joiner unpacked the same bytes): a save that already holds the
-    // rules (the host's lobby edited its packed copy, np_start_rules.h ApplyToSaveFiles) gets no in-memory write.
-    const bool armed = !doa4::np::start_rules::RulesHeld(session_->files);
-    doa4::np::start_rules::ArmMemoryWrite(armed);
-    doa4::np::EarlyLog(armed ? "[doa4][NET] start rules: the session's save does not hold them (no profile record, one "
-                               "too short, or one whose option bytes are not at the targets): written in memory at the "
-                               "first match-rule load"
-                             : "[doa4][NET] start rules: the session's save holds them: no in-memory write");
-  }
-
   const std::filesystem::path& UserData() const {
-    return user_data_.empty() ? user_data_root() : user_data_;
+    if (!user_data_.empty()) return user_data_;
+    static std::filesystem::path fallback;
+    fallback = REX_PATHS().user_root.Get();
+    return fallback;
   }
 
   // Esc menu, Game tab: choose another location (used from the next start).
   void ChangeGameFiles() {
-    if (setup_) return;
+    if (setup_ || portable_dialog_) return;
     REXLOG_INFO("[doa4][SETUP] change screen opened");
     OpenSetup(doa4::SetupHost::Mode::kChange, "", [this](const std::filesystem::path& folder) {
       return SaveGameFiles(folder);
@@ -633,9 +619,14 @@ class DeadOrAlive4App : public rex::ReXApp {
   }
 
   void CloseSetup() {
-    setup_open_.store(false, std::memory_order_release);
+    setup_open_.store(static_cast<bool>(portable_dialog_), std::memory_order_release);
     StopSetupTestTick();  // joined before the dialog dies; the timer only posts (never waits for the UI thread), so this cannot deadlock
-    setup_.reset();
+    setup_.Reset();
+  }
+
+  void ClosePortableDialog() {
+    setup_open_.store(static_cast<bool>(setup_), std::memory_order_release);
+    portable_dialog_.Reset();
   }
 
   // DOA4_SETUP_TEST only: a minimized window never paints, so the dialog's scripted steps also run from this timer (every
@@ -647,7 +638,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     setup_test_tick_ = std::thread([this] {
       using namespace std::chrono_literals;
       while (!setup_test_tick_stop_.load(std::memory_order_acquire)) {
-        app_context().CallInUIThreadDeferred([this] {
+        PostToUI([this] {
           if (setup_) setup_->TestTick();
         });
         for (int i = 0; i < 4 && !setup_test_tick_stop_.load(std::memory_order_acquire); ++i) {
@@ -663,20 +654,23 @@ class DeadOrAlive4App : public rex::ReXApp {
 
   void OpenSetup(doa4::SetupHost::Mode mode, std::string reason,
                  std::function<std::string(const std::filesystem::path&)> done) {
+    rex::ui::IUISystem* ui = FindUI();
+    if (!ui || !ui->HasWindow()) return;
     doa4::SetupHost host;
     host.mode = mode;
     host.hwnd = OwnerWindow();
     host.reason = std::move(reason);
     host.current = game_files_;
-    host.defer = [this](std::function<void()> fn) {
-      app_context().CallInUIThreadDeferred(std::move(fn));
-    };
-    host.post = [this](std::function<void()> fn) { app_context().CallInUIThread(std::move(fn)); };
+    host.default_extract_dir =
+        doa4::portable::IsDirWritable(ExeFolder()) ? (ExeFolder() / "game") : std::filesystem::path{};
+    host.defer = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
+    host.post = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
     host.done = std::move(done);
     host.close = [this, mode] {
       if (mode == doa4::SetupHost::Mode::kFirstRun) {
         REXLOG_INFO("[doa4][SETUP] quit from the setup screen");
-        app_context().QuitFromUIThread();
+        needs_setup_ = false;
+        rex::app::RequestShutdown(0);
       } else {
         REXLOG_INFO("[doa4][SETUP] change screen closed");
         CloseSetup();
@@ -706,7 +700,7 @@ class DeadOrAlive4App : public rex::ReXApp {
       };
     }
     setup_open_.store(true, std::memory_order_release);
-    setup_ = std::make_unique<doa4::SetupDialog>(drawer_, std::move(host));
+    setup_.Attach(ui, std::make_unique<doa4::SetupDialog>(ui, std::move(host)));
     StartSetupTestTick();
   }
 
@@ -717,7 +711,7 @@ class DeadOrAlive4App : public rex::ReXApp {
   // stays readable when an older build (whose F4 "Save to config" wrote
   // strings unescaped) saves it again, and easy to edit by hand.
   std::string SaveGameFiles(const std::filesystem::path& folder) {
-    const std::string text = doa4::Utf8Generic(folder);
+    const std::string text = doa4::portable::FormatSavedPath(ExeFolder(), folder);
     const std::string error =
         doa4::SaveTomlKey(ConfigPath(), "doa4_game_files", doa4::TomlString(text));
     if (error.empty()) {
@@ -770,51 +764,74 @@ class DeadOrAlive4App : public rex::ReXApp {
     return error;
   }
 
-  std::filesystem::path ConfigPath() {
-    return rex::filesystem::GetExecutableFolder() / (GetName() + ".toml");
+  std::filesystem::path ConfigPath() const {
+    return ExeFolder() / (std::string(GetName()) + ".toml");
   }
 
-  // Override virtual hooks for customization:
-  void OnPostInitLogging() override {
-    // The dot-product NaN redirect is compile-time, and the build id hashes bytes, not features: this line says
-    // whether this exe has it (netplay phase 1, Task 1; the gate reads it from every run's game.log).
-    REXLOG_INFO("[doa4][LIFE] dot products: canonical NaN {}", doa4::np::DotProductSelfTest());
-    // The netplay release identity (CMakeLists.txt: DOA4_RELEASE_*; "dev" for local builds). A [LIFE] line, so an
-    // offline run still has no [NET]/[NP] line (gate S9); plan 1b reads it.
-    REXLOG_INFO("[doa4][LIFE] version {} ({} releases of {})", DOA4_RELEASE_TAG, DOA4_RELEASE_CHANNEL, DOA4_RELEASE_REPO);
-    // The machine's processor and memory (the GPU has its own "DXGI adapter" lines): a slowdown report needs both.
-    REXLOG_INFO("[doa4][LIFE] cpu: {}", doa4::cpu_info::LogLine(doa4::cpu_info::Read()));
-    // Task 12 review A Minor 1 (spec G1, "the log names the value it ignored"): a doa4_language / doa4_subtitles value in the
-    // settings file the SDK did not take as written ("fr", 2.5, true). The SDK loaded this file (ConfigPath() = its
-    // config_path) before logging started, so its own WARN never reached the log.
-    {
-      std::ifstream f(ConfigPath(), std::ios::binary);
-      if (f) {
-        const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        for (const std::string& note : doa4::language::SettingsFileNotes(text)) {
-          REXLOG_INFO("[doa4][LANG] settings: {}", note);
-        }
-      }
-    }
+ protected:
+  // ---- ReXGlue v0.13 TitleApp lifecycle hooks ------------------------------------------------------------------------
+
+  rex::Result<void> OnConfigure(rex::SettingsRegistry& settings) override {
+    // Wait for the previous instance after "Restart now" before reading config or touching update files.
+    doa4_wait_for_previous_instance();
+    // Clean up old binaries renamed away by Check for Updates and any interrupted DOA2U importer download.
+    doa4::updater::CleanUpAtStart(doa4::updater::ExeDir());
 #if defined(_WIN32)
-    // Task 10 review I4 (carry 2k): how this process was asked to show its window (a relaunch passes it on).
-    {
-      STARTUPINFOW si{};
-      si.cb = sizeof si;
-      GetStartupInfoW(&si);
-      REXLOG_INFO("[doa4][LIFE] started show_window={}", (si.dwFlags & STARTF_USESHOWWINDOW) ? int(si.wShowWindow) : -1);
+    if (doa4::doa2u_importer::GameReleasePin()) {
+      doa2u_cleanup_notes_ = doa4::doa2u_importer::CleanUpAtStart(doa4::updater::ExeDir());
     }
 #endif
-    NetplayAtStart();
-  }
+    portable_cleanup_notes_ = doa4::portable::CleanUpMigratingAtStart(ExeFolder());
+    // Register v0.8 -> v0.13 setting aliases and DOA4 local cvars BEFORE App::Init loads dead_or_alive_4.toml and CLI.
+    doa4::sdk::RegisterSettingsAndAliases();
+    doa4::sdk::LoadLocalCvarsFromToml(ConfigPath());
+    for (const rex::CLIOption& opt : GetCommandLine().GetOptions()) {
+      if (doa4::sdk::IsLocalCvar(opt.name)) {
+        rex::cvar::SetFlagByName(opt.name, opt.value ? *opt.value : "true");
+      }
+    }
 
-  // Netplay (Task 12), before the runtime and the game's first thread: the test dir, the hand-off of a session process
-  // (read, deleted, the variable cleared, its build checked, the host's guest settings applied and read back), the
-  // switch gate (R22), a replay's recording rules (R21) and the pids.txt line.
-  void NetplayAtStart() {
-    // The start-up update notice (Task 15): the relaunch markers as this process got them, before this function clears
-    // two of them and OnPreSetup the third (doa4_wait_for_previous_instance). DOA4_WAIT_PID is logged but does not count
-    // (R106: alone it is a restart the player chose).
+    // DOA4 title-layer defaults (overridden by TOML, env, or CLI).
+    (void)settings.SetText(rex::SettingLayer::kTitle, "ui.title", doa4::display::kWindowTitle);
+    (void)settings.SetText(rex::SettingLayer::kTitle, "ui.fullscreen", "false");
+    (void)settings.SetText(rex::SettingLayer::kTitle, "ui.video_mode_width", "1280");
+    (void)settings.SetText(rex::SettingLayer::kTitle, "ui.video_mode_height", "720");
+    (void)settings.SetText(rex::SettingLayer::kTitle, "apu.limiter", "true");
+    (void)settings.SetText(rex::SettingLayer::kTitle, "gpu.xenos.draw_resolution_scale_threshold",
+                           "320");
+
+    // Resolve the player's base user_data_ folder (CLI --user_data_root/--app.user_root, else doa4_user_data, else
+    // portable <exe_dir>/user or legacy fallback) BEFORE kInitOnly freezes app.user_root and app.cache_root.
+    const rex::CLIArgList& cli = GetCommandLine();
+    const std::optional<std::string_view> cli_ud =
+        cli.Get("app.user_root") ? cli.Get("app.user_root") : cli.Get("user_data_root");
+    const bool cli_ud_set = cli_ud.has_value() && !cli_ud->empty();
+    const std::optional<std::string_view> cli_cache =
+        cli.Get("app.cache_root") ? cli.Get("app.cache_root")
+        : cli.Get("cache_root")   ? cli.Get("cache_root")
+                                  : cli.Get("cache_path");
+    const bool cli_cache_set = cli_cache.has_value() && !cli_cache->empty();
+    doa4::portable::UserDataInputs ud_in;
+    ud_in.exe_dir = ExeFolder();
+    ud_in.legacy_dir = rex::platform::GetUserFolder() / std::string(GetName());
+    ud_in.cli_dir = cli_ud_set ? doa4::PathFromUtf8(*cli_ud) : std::filesystem::path{};
+    ud_in.saved_dir = doa4::PathFromUtf8(rex::cvar::Query<std::string>("doa4_user_data"));
+    ud_in.exe_writable = doa4::portable::IsDirWritable(ud_in.exe_dir);
+    ud_in.portable_has_content = doa4::portable::DirHasContent(ud_in.exe_dir / "user");
+    ud_in.legacy_has_content = doa4::portable::DirHasContent(ud_in.legacy_dir);
+    ud_in.prefer_legacy = doa4::launcher::Detected(std::getenv("RECOMPLAUNCHER"));
+    const doa4::portable::UserDataDecision ud = doa4::portable::ResolveUserData(ud_in);
+    user_data_ = ud.path;
+    user_data_source_ = ud.source;
+    used_legacy_fallback_ = ud.used_legacy_fallback;
+    if (ud.source == doa4::gamefiles::UserDataSource::kSaved) {
+      (void)REX_PATHS().user_root.Set(rex::SettingLayer::kFile, ud.path);
+    } else if (ud.source == doa4::gamefiles::UserDataSource::kDefault) {
+      (void)REX_PATHS().user_root.Set(rex::SettingLayer::kTitle, ud.path);
+    }
+
+    // Record relaunch markers before clearing them, and peek DOA4_NP_HANDOFF early so a valid online session can redirect
+    // app.user_root to <U>/netplay/session (keeping app.cache_root at the player's cache) before kInitOnly freezes.
     {
       const auto set = [](const char* name) {
         const char* v = std::getenv(name);
@@ -826,15 +843,16 @@ class DeadOrAlive4App : public rex::ReXApp {
       update_relaunch_ = doa4::update_notice::SessionRelaunch(std::getenv("DOA4_NP_HANDOFF"),
                                                               std::getenv("DOA4_NP_AFTER_SESSION"),
                                                               std::getenv("DOA4_WAIT_PID"), false);
+      after_session_ = AfterSession();
     }
     if (const char* t = std::getenv("DOA4_NP_TEST_DIR"); t && *t) test_dir_ = doa4::PathFromUtf8(t);
-    bool had_handoff = false;
+
 #if defined(_WIN32)
     if (const wchar_t* h = _wgetenv(L"DOA4_NP_HANDOFF"); h && *h) {
 #else
     if (const char* h = std::getenv("DOA4_NP_HANDOFF"); h && *h) {
 #endif
-      had_handoff = true;
+      had_handoff_ = true;
       {  // carry 2b: the config file as it was before any host setting is applied
         std::error_code ec;
         std::ifstream f(ConfigPath(), std::ios::binary);
@@ -846,53 +864,475 @@ class DeadOrAlive4App : public rex::ReXApp {
       SetEnvironmentVariableW(L"DOA4_NP_HANDOFF", nullptr);  // the offline relaunch at the end must not inherit it
       _wputenv(L"DOA4_NP_HANDOFF=");
 #else
-      unsetenv("DOA4_NP_HANDOFF");  // the offline relaunch at the end must not inherit it
+      unsetenv("DOA4_NP_HANDOFF");
 #endif
-      ReadHandoff(path);
-      // DOA4_NP_TEST_MENU_SAVE: TestMenuSave runs in OnCreateDialogs, after the binds are registered (fix 1, M7)
+      UnpackHandoffEarly(path, cli_cache_set);
     }
-    doa4::np::SetSwitchContext(session_.has_value(), !test_dir_.empty());
-    doa4::np::PrepareReplayRules();
-    if (!test_dir_.empty()) {
-      const char* kind = (session_ || launch_refused_) ? "session" : (had_handoff || AfterSession()) ? "offline" : "lobby";
-      std::error_code ec;
-      std::filesystem::create_directories(test_dir_, ec);
-      std::ofstream out(test_dir_ / "pids.txt", std::ios::binary | std::ios::app);
-      out << "pid " << GetCurrentProcessId() << ' ' << kind << ' '
-          << std::chrono::duration_cast<std::chrono::milliseconds>(
-                 std::chrono::system_clock::now().time_since_epoch()).count()
-          << '\n';
+
+    return TitleApp::OnConfigure(settings);
+  }
+
+  rex::Result<void> OnInit() override {
+    if (auto base = TitleApp::OnInit(); !base) {
+      return base;
     }
-    // fix round M2: like DOA4_WAIT_PID, the marker is for this process only (its own relaunches start clean)
+    active_app_ = this;
+
+    // Ensure audio soft limiter matches apu.limiter (DOA4 default true).
+    if (auto* audio = REX_INTERFACE(rex::netplay::IAudioTitleControl)) {
+      audio->SetLimiterEnabled(rex::cvar::Query<bool>("audio_limiter"));
+    }
+
+    // The dot-product NaN redirect is compile-time, and the build id hashes bytes, not features: this line says
+    // whether this exe has it (netplay phase 1, Task 1; the gate reads it from every run's game.log).
+    REXLOG_INFO("[doa4][LIFE] dot products: canonical NaN {}", doa4::np::DotProductSelfTest());
+    // The netplay release identity (CMakeLists.txt: DOA4_RELEASE_*; "dev" for local builds).
+    REXLOG_INFO("[doa4][LIFE] version {} ({} releases of {})", DOA4_RELEASE_TAG, DOA4_RELEASE_CHANNEL, DOA4_RELEASE_REPO);
+    // The machine's processor and memory (the GPU has its own "DXGI adapter" lines): a slowdown report needs both.
+    REXLOG_INFO("[doa4][LIFE] cpu: {}", doa4::cpu_info::LogLine(doa4::cpu_info::Read()));
+    {
+      std::ifstream f(ConfigPath(), std::ios::binary);
+      if (f) {
+        const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        for (const std::string& note : doa4::language::SettingsFileNotes(text)) {
+          REXLOG_INFO("[doa4][LANG] settings: {}", note);
+        }
+      }
+    }
 #if defined(_WIN32)
-    SetEnvironmentVariableW(L"DOA4_NP_AFTER_SESSION", nullptr);
-    _wputenv(L"DOA4_NP_AFTER_SESSION=");
-#else
-    unsetenv("DOA4_NP_AFTER_SESSION");
-#endif
-  }
-
-  // Fix round I1/I2: a session start that fails once a host-imposed value was applied (or once the redirect is known
-  // wrong) never continues in this process: the offline relaunch (a clean process, DOA4_WAIT_PID) starts now, and this
-  // process never builds the runtime (OnFinalizePaths) or never launches the module (OnPreLaunchModule).
-  void AbortIntoOfflineRelaunch(const std::string& why) {
-    launch_refused_ = true;
-    guest_touched_ = true;
-    std::string e;
-    if (!RelaunchGame(nullptr, true, &e)) {
-      REXLOG_ERROR("[doa4][NET] offline relaunch failed: {}", e);
+    {
+      STARTUPINFOW si{};
+      si.cb = sizeof si;
+      GetStartupInfoW(&si);
+      REXLOG_INFO("[doa4][LIFE] started show_window={}", (si.dwFlags & STARTF_USESHOWWINDOW) ? int(si.wShowWindow) : -1);
     }
-    REXLOG_WARN("[doa4][NET] session start aborted ({}): offline relaunch started, this process quits", why);
+#endif
+    NetplayAtStart();
+
+    for (const std::string& note : portable_cleanup_notes_) {
+      REXLOG_INFO("[doa4][PORTABLE] start-up clean-up: {}", note);
+    }
+    static constexpr const char* kSource[] = {"--user_data_root", "doa4_user_data", "default"};
+    REXLOG_INFO("[doa4][SETUP] user data: {} ({}{}), cache {}", doa4::Utf8(user_data_),
+                kSource[int(user_data_source_)], used_legacy_fallback_ ? ", legacy fallback" : "",
+                doa4::Utf8(REX_PATHS().cache_root.Get()));
+
+    if (launch_refused_) {
+      REXLOG_WARN("[doa4][NET] the runtime is not built: this process quits (the offline relaunch runs instead)");
+      rex::app::RequestShutdown(0);
+      return {};
+    }
+
+    SetUpUiAndHotkeys();
+    FinalizeStartPaths();
+    return {};
   }
 
-  static bool AfterSession() {
-    const char* a = std::getenv("DOA4_NP_AFTER_SESSION");
-    return a && a[0] == '1';
+  rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime& title) override {
+    if (auto base = TitleApp::OnTitleLaunch(title); !base) {
+      return base;
+    }
+
+    // ---- Phase 1 (OnPostLoadXexImage): XEX is mapped, before any guest code runs ----
+    REXLOG_INFO("[doa4][LIFE] OnPostLoadXexImage: XEX mapped into guest memory");
+    // Unmodified retail XEX costume maxima (costume_lists::kMax, 25 bytes): capture unconditionally before
+    // SetUpExtras / SetUpSuits so both offline play and DOA ONLINE rooms know exact retail_max[c] for the
+    // per-character RANDOM costume slot (without emitting [RPO] log lines offline).
+    if (const uint8_t* kmax = title.GetMembase().TranslateVirtual<uint8_t*>(doa4::costume_lists::kMax)) {
+      doa4::random_costume_slot::SetRetailMax(std::span<const uint8_t>(kmax, doa4::costumes::kCharCount));
+    }
+    if (doa4::rp::Get().mode == doa4::rp::Mode::kOnline) CaptureRetailCostumeMax(title);
+    launcher_ = doa4::launcher::Detected(std::getenv("RECOMPLAUNCHER"));
+    if (launcher_) REXLOG_INFO("[doa4][UPDATE] started by RecompLauncher: the game's own update check is off");
+    DumpGuestStrings(title);
+    // Keeps fighter data out of low addresses (Ryu Hayabusa / Brad Wong crash).
+    doa4::ReserveLowGuestMemory(title);
+    {
+      const char* np_mode = std::getenv("DOA4_NP");
+      kind_ = doa4::colour_costumes::KindOf(session_.has_value(), np_mode ? np_mode : "");
+      np_mode_ = np_mode ? np_mode : "";
+    }
+    SetUpExtras(title);
+    SetUpSnapshotWatcher();
+    if (rex::cvar::SetFlagByName("async_shader_compilation", "false")) {
+      REXLOG_INFO("[doa4][GPU] async_shader_compilation=false (no skipped draws on a pipeline's first use)");
+    } else {
+      REXLOG_WARN("[doa4][GPU] failed to set async_shader_compilation cvar");
+    }
+    BuildExtrasCopies(title);
+    StartNetplaySession(title);
+    doa4::rp::AtStart(UserData(), session_.has_value());
+    doa4::ta_tag_all::SetLocalRecordsDir(UserData());
+    doa4::ta_tag_all::SetLocalPlayerName(rex::cvar::Query<std::string>("doa4_player_name"));
+    doa4::ta_tag_all::InstallLocalNameHook();
+    const bool skip_intro = rex::cvar::Query<bool>("doa4_skip_intro");
+    doa4::intro_skip::Arm(skip_intro);
+    REXLOG_INFO("[doa4][INTRO] skip the intro: {} (doa4_skip_intro at start-up){}", skip_intro ? "on" : "off",
+                doa4::np::Active() ? "; a session runs: its movie gate decides" : "");
+    auto* file_times = REX_INTERFACE(rex::netplay::IFileTimes);
+    if (const uint64_t ft = file_times ? file_times->GetFixedTimestamp() : 0) {
+      REXLOG_INFO("[doa4][LIFE] file times: every file reports {:016X}", ft);
+    } else {
+      REXLOG_INFO("[doa4][LIFE] file times: the real ones");
+    }
+
+    // ---- Phase 2 (OnPostSetup): mounts, title word, costumes, GPU/photo hooks ----
+    REXLOG_INFO("[doa4][LIFE] OnPostSetup: runtime ready");
+    for (const std::string& note : doa2u_cleanup_notes_) {
+      REXLOG_INFO("[doa4][DOA2U-IMPORT] start-up clean-up: {}", note);
+    }
+    if (const char* change = std::getenv("DOA4_SETUP_CHANGE_TEST"); change && change[0] == '1') {
+      PostToUI([this] { ChangeGameFiles(); });
+    }
+    MountCacheDevice(title);
+    SetUpTitleWord(title);
+    StartDoa2uImportTestSeam();
+    SetUpSuits(title);
+    doa4_file_readers_log("start-up");
+    doa4::rp::OnlineStart(UserData(), session_.has_value());
+    StartThreadSnapshotter();
+    StartTestLobbyWatch();
+    {
+      auto* xenos = REX_INTERFACE(rex::gpu::IXenosTitleControl);
+      doa4_idle_waits_attach(xenos);
+      if (rex::cvar::HasNonDefaultValue("readback_resolve")) {
+        doa4::photo::InstallReadbackCommandProcessor(nullptr, false);
+        REXLOG_INFO("[doa4][GPU] readback_resolve={} (user override; on-demand toggle off)",
+                    rex::cvar::Query<std::string>("readback_resolve"));
+      } else {
+        doa4::photo::InstallReadbackCommandProcessor(xenos, xenos != nullptr);
+        REXLOG_INFO("[doa4][GPU] readback_resolve=none (on-demand 'some' during photo/snapshot capture)");
+      }
+    }
+    StartUpdateNotice();
+
+    // ---- Phase 3 (OnPreLaunchModule): final guard and lagtrace before main guest thread ----
+    if (launch_refused_) {
+      REXLOG_WARN("[doa4][NET] module launch refused: the session start was aborted; this process ends now");
+      rex::GetLogger().Flush();
+#if defined(_WIN32)
+      TerminateProcess(GetCurrentProcess(), 0);
+#else
+      _exit(0);
+#endif
+    }
+    REXLOG_INFO("[doa4][LIFE] OnPreLaunchModule: about to spawn main guest thread");
+    doa4::lagtrace::Start(ExeFolder());
+    return {};
   }
 
-  // The hand-off of a session process: read and delete the file (one restart per hand-off), unpack, check the build,
-  // apply the host's guest settings. Anything wrong: this process starts offline (the peer gives up after 60 s).
-  void ReadHandoff(const std::filesystem::path& path) {
+  void OnRun() override {
+    TitleApp::OnRun();
+    // Shut down netplay BEFORE TitleApp::OnStop() unloads the title: joins writer cleanly and closes session log.
+    doa4::np::Shutdown();
+  }
+
+  void OnStop() override {
+    if (stopped_once_) return;
+    stopped_once_ = true;
+    active_app_ = nullptr;
+    doa4_arm_shutdown_watchdog();
+    doa4::rp::FlushLog();
+    doa4::rp::hash::FlushBetween();
+    doa4::lagtrace::Stop();
+    doa4_file_readers_log("exit");
+    doa4::updater::Shutdown(1000);
+    menu_tick_stop_.store(true, std::memory_order_release);
+    if (menu_tick_.joinable()) menu_tick_.join();
+    if (ui_tick_.joinable()) ui_tick_.join();
+    if (pad_tick_.joinable()) pad_tick_.join();
+    ClearTestInject("shutdown");
+    doa4::discord::Stop();
+    if (session_ || guest_touched_) CheckConfigUnchanged();
+    doa4::np::Shutdown();
+    doa4::rp::FlushLog();
+    doa4::rp::hash::FlushBetween();
+    lobby_watch_stop_.store(true, std::memory_order_release);
+    if (lobby_watch_.joinable()) lobby_watch_.join();
+    doa4::rpo::live::SetRoomStartedHook({});
+    if (lobby_) {
+      lobby_->Stop();
+      if (NetConfig().upnp) doa4::np::upnp::Shutdown(2000);
+    }
+    event_listener_guard_.Reset();
+    net_closing_.store(true, std::memory_order_release);
+    photo_closing_.store(true, std::memory_order_release);
+    doa4::photo::InstallReadbackCommandProcessor(nullptr, false);
+    doa4::photo::InstallSnapshotWatcher(nullptr);
+    doa4_idle_waits_attach(nullptr);
+    photo_stop_.store(true, std::memory_order_release);
+    if (photo_test_thread_.joinable()) photo_test_thread_.join();
+    if (photo_) {
+      const size_t dropped = photo_->Stop();
+      if (dropped) REXLOG_WARN("[doa4][PHOTO] {} queued photo(s) dropped at shutdown", dropped);
+    }
+    if (portable_dialog_) {
+      REXLOG_INFO("[doa4][PORTABLE] portable merge screen closed at shutdown");
+      ClosePortableDialog();
+    }
+    if (setup_) {
+      REXLOG_INFO("[doa4][SETUP] setup screen closed at shutdown");
+      CloseSetup();
+    }
+    StopSetupTestTick();
+    EndStartupSuits();
+    photo_notice_.Reset();
+    net_overlay_.Reset();
+    menu_.Reset();
+    EndMenuSuits();
+    EndDoa2uImport();
+    diag_overlay_.Reset();
+    hitbox_overlay_.Reset();
+    doa4::freecam::runtime::Shutdown();
+    freecam_overlay_.Reset();
+    {
+      std::lock_guard<std::mutex> lk(snap_mu_);
+      snap_stop_.store(true, std::memory_order_release);
+    }
+    snap_cv_.notify_all();
+    if (snap_thread_.joinable()) snap_thread_.join();
+    extras_stop_.store(true, std::memory_order_release);
+    gfx_stop_.store(true, std::memory_order_release);
+    if (gfx_test_thread_.joinable()) gfx_test_thread_.join();
+    if (extras_thread_.joinable()) extras_thread_.join();
+    TitleApp::OnStop();
+  }
+
+ public:
+  // Resolves game_files_ (CLI --game_data_root/--title.game_root, else saved doa4_game_files, else portable
+  // <exe_dir>/game, else first-run SetupDialog) and opens PortableDialog before LaunchTitle() when a legacy move is due.
+  void FinalizeStartPaths() {
+    const std::filesystem::path cli_game = GetTitleRuntime().GetTitlePaths().game_root.Get();
+    const std::filesystem::path saved = doa4::portable::ResolveSavedPath(
+        ExeFolder(), doa4::PathFromUtf8(rex::cvar::Query<std::string>("doa4_game_files")));
+    doa4::gamefiles::StartChoice choice =
+        doa4::gamefiles::ChooseStartPath(cli_game, saved, doa4::gamefiles::HasXex, ExeFolder() / "game");
+    if (!choice.path.empty()) {
+      // Issues #39 / #48: verify default.xex SHA-1 and completeness even when --game_data_root is passed by a launcher
+      // (e.g. RecompLauncher), rejecting any non-kOk verdict so shifted XEX tables never load.
+      const std::filesystem::path candidate = choice.path;
+      const doa4::gamefiles::Verdict verdict = doa4::gamefiles::VerifyStartChoice(
+          &choice, [](const std::filesystem::path& dir) { return doa4::gamefiles::CheckFolder(dir); });
+      if (verdict != doa4::gamefiles::Verdict::kOk) {
+        REXLOG_ERROR("[doa4][SETUP] game files {} rejected (verdict {}): {}", doa4::Utf8(candidate), int(verdict),
+                     choice.reason);
+      }
+    }
+    doa4::portable::MergePlanInputs pin;
+    pin.exe_dir = ExeFolder();
+    pin.exe_writable = doa4::portable::IsDirWritable(pin.exe_dir);
+    pin.user_data = user_data_;
+    pin.user_data_from_cli = (user_data_source_ == doa4::gamefiles::UserDataSource::kCommandLine);
+    pin.game_files = choice.path;
+    pin.game_files_from_cli = choice.from_command_line;
+    pin.prompt_done = rex::cvar::Query<bool>("doa4_portable_prompt_done");
+    pin.merge_pending = rex::cvar::Query<bool>("doa4_portable_merge_pending");
+    pin.suppressed = (!HasUIWindow() || session_.has_value() || had_handoff_ || after_session_ ||
+                      doa4::launcher::Detected(std::getenv("RECOMPLAUNCHER")) ||
+                      std::getenv("DOA4_NP") != nullptr || std::getenv("DOA4_SETUP_TEST") != nullptr);
+    pin.free_bytes = doa4::setup::FreeBytes(pin.exe_dir);
+    doa4::portable::MergePlan plan = doa4::portable::PlanMerge(pin);
+    if (pin.merge_pending && !plan.should_prompt_at_startup && !pin.suppressed) {
+      const std::string err = doa4::SaveTomlKey(ConfigPath(), "doa4_portable_merge_pending", "false");
+      if (!err.empty()) {
+        REXLOG_WARN("[doa4][PORTABLE] could not clear doa4_portable_merge_pending: {}", err);
+      }
+      rex::cvar::SetFlagByName("doa4_portable_merge_pending", "false");
+    }
+    if (plan.should_prompt_at_startup) {
+      if (rex::ui::IUISystem* ui = FindUI(); ui && ui->HasWindow()) {
+        REXLOG_INFO("[doa4][PORTABLE] opening portable folder merge screen ({} item(s))", plan.items.size());
+        doa4::PortableHost host;
+        host.exe_dir = pin.exe_dir;
+        host.plan = std::move(plan);
+        host.defer = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
+        host.post = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
+        host.log = [](const std::string& line) { REXLOG_INFO("[doa4][PORTABLE] {}", line); };
+        host.on_committed = [this](bool user_moved, bool game_moved) {
+          if (!user_moved && !game_moved) return;
+          const std::string empty_str = doa4::TomlString("");
+          const std::string game_str = doa4::TomlString("game");
+          const std::string legacy_text = doa4::Utf8Generic(user_data_);
+          const std::string legacy_str = doa4::TomlString(legacy_text);
+          std::string err;
+          if (user_moved && game_moved) {
+            err = doa4::SaveTomlKeys(ConfigPath(),
+                                     {{"doa4_user_data", empty_str},
+                                      {"doa4_game_files", game_str},
+                                      {"doa4_portable_prompt_done", "true"},
+                                      {"doa4_portable_merge_pending", "false"}});
+          } else if (user_moved) {
+            err = doa4::SaveTomlKeys(ConfigPath(),
+                                     {{"doa4_user_data", empty_str},
+                                      {"doa4_portable_prompt_done", "true"},
+                                      {"doa4_portable_merge_pending", "false"}});
+          } else if (used_legacy_fallback_) {
+            err = doa4::SaveTomlKeys(ConfigPath(),
+                                     {{"doa4_user_data", legacy_str},
+                                      {"doa4_game_files", game_str},
+                                      {"doa4_portable_prompt_done", "true"},
+                                      {"doa4_portable_merge_pending", "false"}});
+          } else {
+            err = doa4::SaveTomlKeys(ConfigPath(),
+                                     {{"doa4_game_files", game_str},
+                                      {"doa4_portable_prompt_done", "true"},
+                                      {"doa4_portable_merge_pending", "false"}});
+          }
+          if (!err.empty()) {
+            REXLOG_WARN("[doa4][PORTABLE] could not save config after move (user_moved={}, game_moved={}): {}",
+                        user_moved, game_moved, err);
+          }
+          if (user_moved) {
+            rex::cvar::SetFlagByName("doa4_user_data", "");
+          } else if (game_moved && used_legacy_fallback_) {
+            rex::cvar::SetFlagByName("doa4_user_data", legacy_text);
+          }
+          if (game_moved) {
+            rex::cvar::SetFlagByName("doa4_game_files", "game");
+          }
+          rex::cvar::SetFlagByName("doa4_portable_prompt_done", "true");
+          rex::cvar::SetFlagByName("doa4_portable_merge_pending", "false");
+        };
+        host.finish = [this, choice, was_pending = pin.merge_pending](const doa4::PortableResult& r) {
+          for (const std::string& w : r.cleanup_warnings) {
+            REXLOG_WARN("[doa4][PORTABLE] cleanup warning: {}", w);
+          }
+          if (r.quit_requested) {
+            REXLOG_INFO("[doa4][PORTABLE] quit from portable merge screen");
+            if (was_pending) {
+              const std::string err = doa4::SaveTomlKey(ConfigPath(), "doa4_portable_merge_pending", "false");
+              if (!err.empty()) {
+                REXLOG_WARN("[doa4][PORTABLE] could not clear doa4_portable_merge_pending: {}", err);
+              }
+              rex::cvar::SetFlagByName("doa4_portable_merge_pending", "false");
+            }
+            ClosePortableDialog();
+            needs_setup_ = false;
+            rex::app::RequestShutdown(0);
+            return;
+          }
+          if (r.user_moved) {
+            ClosePortableDialog();
+            REXLOG_INFO("[doa4][PORTABLE] user data moved (game_moved={}): relaunching cleanly", r.game_moved);
+            std::string relaunch_err;
+            if (!RelaunchGame(nullptr, false, &relaunch_err)) {
+              REXLOG_ERROR("[doa4][PORTABLE] relaunch after user move failed: {}", relaunch_err);
+            }
+            needs_setup_ = false;
+            rex::app::RequestShutdown(0);
+            return;
+          }
+          if (r.game_moved) {
+            ClosePortableDialog();
+            REXLOG_INFO("[doa4][PORTABLE] game files moved to portable folder: continuing start");
+            doa4::gamefiles::StartChoice next;
+            next.path = ExeFolder() / "game";
+            ContinueAfterPortable(next);
+            return;
+          }
+          if (r.kept_current) {
+            const std::string legacy_text = doa4::Utf8Generic(user_data_);
+            const std::string legacy_str = doa4::TomlString(legacy_text);
+            const std::string err =
+                used_legacy_fallback_
+                    ? doa4::SaveTomlKeys(ConfigPath(),
+                                         {{"doa4_user_data", legacy_str},
+                                          {"doa4_portable_prompt_done", "true"},
+                                          {"doa4_portable_merge_pending", "false"}})
+                    : doa4::SaveTomlKeys(ConfigPath(),
+                                         {{"doa4_portable_prompt_done", "true"},
+                                          {"doa4_portable_merge_pending", "false"}});
+            if (!err.empty()) {
+              REXLOG_WARN("[doa4][PORTABLE] could not save config after keeping current folders: {}", err);
+            }
+            if (used_legacy_fallback_) {
+              rex::cvar::SetFlagByName("doa4_user_data", legacy_text);
+            }
+            rex::cvar::SetFlagByName("doa4_portable_prompt_done", "true");
+            rex::cvar::SetFlagByName("doa4_portable_merge_pending", "false");
+            ClosePortableDialog();
+            REXLOG_INFO("[doa4][PORTABLE] kept current folders: continuing start");
+            ContinueAfterPortable(choice);
+            return;
+          }
+          ClosePortableDialog();
+          ContinueAfterPortable(choice);
+        };
+        needs_setup_ = true;
+        setup_open_.store(true, std::memory_order_release);
+        portable_dialog_.Attach(ui, std::make_unique<doa4::PortableDialog>(ui, std::move(host)));
+        return;
+      }
+    }
+    ContinueAfterPortable(choice);
+  }
+
+  void ContinueAfterPortable(const doa4::gamefiles::StartChoice& choice) {
+    if (!choice.path.empty()) {
+      game_files_ = choice.path;
+      game_files_from_command_line_ = choice.from_command_line;
+      REXLOG_INFO("[doa4][SETUP] game files: {} ({})", doa4::Utf8(choice.path),
+                  choice.from_command_line ? "--game_data_root" : "saved by the setup");
+      if (auto r = GetTitleRuntime().GetTitlePaths().game_root.Set(rex::SettingLayer::kRuntime, choice.path); !r) {
+        REXLOG_ERROR("[doa4][SETUP] failed to set title.game_root to {}: {}", doa4::Utf8(choice.path),
+                     r.error().GetDescription());
+        rex::app::RequestShutdown(1);
+        return;
+      }
+      // An import that did not finish last time (and no session): the start-up offer. Plan 3, Task 5.
+      if (HasUIWindow() && doa4::suits_import::DecideStartup(session_.has_value(),
+                                                             rex::cvar::Query<bool>("doa4_suits_import_pending"), false)
+                               .offer) {
+        REXLOG_INFO("[doa4][SETUP] setup screen: suits offer");
+        BeginStartupSuits(doa4::suits_import::Mode::kStartOffer);
+        setup_resume_ = [this, path = choice.path] { OfferDoa2uOrResume(path); };
+        needs_setup_ = true;
+        OpenSetup(doa4::SetupHost::Mode::kSuitsOffer, "", nullptr);
+        return;
+      }
+      if (Doa2uOfferDue()) {
+        OpenDoa2uOffer(choice.path);
+        return;
+      }
+      needs_setup_ = false;
+      return;
+    }
+    // Clear any rejected --game_data_root so LaunchTitle() can never boot an unverified folder (issue #48).
+    (void)GetTitleRuntime().GetTitlePaths().game_root.Reset();
+    REXLOG_INFO("[doa4][SETUP] setup screen: {}",
+                choice.reason.empty() ? std::string("no game files configured") : choice.reason);
+    if (!HasUIWindow()) {
+      needs_setup_ = false;
+      return;  // headless: let LaunchTitle report missing path
+    }
+    first_run_shown_ = true;
+    needs_setup_ = true;
+    BeginStartupSuits(doa4::suits_import::Mode::kFirstRun);
+    OpenSetup(doa4::SetupHost::Mode::kFirstRun, choice.reason,
+              [this](const std::filesystem::path& folder) {
+                std::string error = SaveGameFiles(folder);
+                game_files_ = folder;
+                setup_resume_ = [this, folder] { FinishStartSetup(folder); };
+                if (doa2u_flow_ && !doa2u_flow_->source().empty()) {
+                  if (doa4::doa2u_import::StartAllowed(Doa2uLobby())) {
+                    REXLOG_INFO("[doa4][SETUP] DOA2U import: starting (it waits for the swap at start)");
+                    doa2u_flow_->Start(folder, UserData(), ExeFolder());
+                  } else {
+                    REXLOG_INFO("[doa4][SETUP] DOA2U import: not started (not a lobby process)");
+                  }
+                }
+                if (suits_flow_ && !suits_flow_->source().empty()) {
+                  REXLOG_INFO("[doa4][SETUP] swimsuit import: starting");
+                  suits_flow_->Start(folder, UserData(), 0);
+                } else {
+                  PostToUI([this] { ResumeFromSetup(); });
+                }
+                return error;
+              });
+  }
+
+  // OnConfigure step for DOA4_NP_HANDOFF: read, delete, unpack, verify build, and redirect app.user_root before kInitOnly freezes.
+  void UnpackHandoffEarly(const std::filesystem::path& path, bool cli_cache_set) {
     std::vector<uint8_t> bytes;
     {
 #if defined(_WIN32)
@@ -928,157 +1368,96 @@ class DeadOrAlive4App : public rex::ReXApp {
                                      "starting offline", h.build, own));
       return;
     }
-    // carry 2b: the SDK never calls rex::cvar::FinalizeInit (sdk-np1 src/core/cvar.cpp: defined, no caller), so the
-    // init-only cvars (rexcrt_heap_*) can still be set here, before the runtime exists; ApplyGuestSettings validates
-    // the whole text before it sets anything.
-    std::string why;
-    bool touched = false;
-    if (!doa4::np::ApplyGuestText(h.guest_settings, &why, &touched)) {
-      if (!touched) {  // refused before any set: this process is still the player's own, it starts offline
-        doa4::np::EarlyLog("[doa4][NET] WARN session: the host's guest settings were refused (" + why +
-                           "): the session does not start; starting offline");
-        return;
-      }
-      doa4::np::EarlyLog("[doa4][NET] WARN session: the host's guest settings did not take (" + why +
-                         ") after some were set: relaunching offline");
-      AbortIntoOfflineRelaunch("guest settings");
+    namespace restart = doa4::np::restart;
+    const std::filesystem::path session = restart::SessionUserData(user_data_);
+    std::string error;
+    if (!restart::ClearFolder(session, &error) || !restart::WriteSaveFiles(session, h.files, &error)) {
+      REXLOG_WARN("[doa4][NET] WARN session: the session folder {} cannot be prepared ({}): relaunching offline",
+                  doa4::Utf8(session), error);
+      AbortIntoOfflineRelaunch("the session folder cannot be prepared");
+      rex::app::RequestShutdown(0);
       return;
     }
-    guest_touched_ = true;
-    doa4::np::EarlyLog(fmt::format("[doa4][NET] hand-off read: {}, delay {}, {} save files; the session starts",
-                                   h.role == doa4::np::handoff::Role::kHost ? "host" : "joiner", int(h.delay),
-                                   h.files.size()));
-    session_ = std::move(h);
+    size_t file_bytes = 0;
+    for (const doa4::np::handoff::File& f : h.files) file_bytes += f.data.size();
+    session_user_data_ = session;
+    (void)REX_PATHS().user_root.Set(rex::SettingLayer::kRuntime, session);
+    if (!cli_cache_set) {
+      (void)REX_PATHS().cache_root.Set(rex::SettingLayer::kRuntime, user_data_ / "cache");
+    }
+    doa4::np::EarlyLog(fmt::format("[doa4][NET] session user data: {} (save from the host: {} files, {} bytes), cache {}",
+                                   doa4::Utf8Generic(session), h.files.size(), file_bytes,
+                                   doa4::Utf8Generic(REX_PATHS().cache_root.Get())));
+    const bool armed = !doa4::np::start_rules::RulesHeld(h.files);
+    doa4::np::start_rules::ArmMemoryWrite(armed);
+    doa4::np::EarlyLog(armed ? "[doa4][NET] start rules: the session's save does not hold them (no profile record, one "
+                               "too short, or one whose option bytes are not at the targets): written in memory at the "
+                               "first match-rule load"
+                             : "[doa4][NET] start rules: the session's save holds them: no in-memory write");
+    pending_handoff_ = std::move(h);
   }
-  void OnPreSetup(rex::RuntimeConfig& config) override {
-    (void)config;
-    doa4_wait_for_previous_instance();  // after "Restart now" in the menu
-    // Plan 1b Task 4: the game files Check for Updates renamed away (<name>.old) are no longer in use once the instance
-    // that ran from them has exited; one still in use (another instance) stays for the next start. An interrupted
-    // check's update_new goes too (fix round M-2); a self-built game's .dev files stay.
-    doa4::updater::CleanUpAtStart(doa4::updater::ExeDir());
-#if defined(_WIN32)
-    // Importer download spec 4.3 "Start-up clean-up" (release exe only): an interrupted download's doa2u_download and
-    // doa2u_new go, a D5 doa2u.old is put back or removed. Under the folder lock (D4), so a copy downloading from this
-    // folder is left alone. The notes are logged at OnPostSetup (P13: the logger may not be ready here).
-    if (doa4::doa2u_importer::GameReleasePin()) {
-      doa2u_cleanup_notes_ = doa4::doa2u_importer::CleanUpAtStart(doa4::updater::ExeDir());
-    }
-#endif
-  }
-  // void OnLoadXexImage(std::string& xex_image) override {}
-  void OnPostSetup() override {
-    REXLOG_INFO("[doa4][LIFE] OnPostSetup: runtime ready");
-    for (const std::string& note : doa2u_cleanup_notes_) {  // OnPreSetup's importer clean-up (P13); none on a clean folder
-      REXLOG_INFO("[doa4][DOA2U-IMPORT] start-up clean-up: {}", note);
-    }
-    // Test switch: open the Game tab's change screen once the game runs (with
-    // DOA4_SETUP_TEST choosing the folder), as "Change..." would.
-    if (const char* change = std::getenv("DOA4_SETUP_CHANGE_TEST"); change && change[0] == '1') {
-      app_context().CallInUIThreadDeferred([this] { ChangeGameFiles(); });
-    }
-    // NOTE: log_noisy intentionally left OFF. It was force-enabled during boot
-    // bring-up to trace kernel imports; that trace is hot-path spam now and is
-    // a no-op at the relwithdebinfo log level (info) anyway.
-    MountDiscRoot();
-    MountCacheDevice();
-    SetUpTitleWord();  // after the mounts, before any guest code runs: the game reads spr.afs and sheet 3's sprite records
-    StartDoa2uImportTestSeam();  // before SetUpSuits: its Start waits for the DOA2U swap there (DOA4_TEST_DOA2U_IMPORT only)
-    SetUpSuits();      // after the mounts and SetUpExtras (OnPostLoadXexImage), before any guest code runs
-    doa4_file_readers_log("start-up");  // the readers' counts (0 before guest code) and the installed second table
-    // Real online Task 12 (DOA4_RP=online only; rp_switch.h OnlineStart): the identity and the bounded sign-in, after
-    // the last install of a start (SetUpSuits) and before any guest code; never in a session process
-    doa4::rp::OnlineStart(UserData(), session_.has_value());
-    StartThreadSnapshotter();
-    StartTestLobbyWatch();  // netplay: DOA4_NP_TEST_DIR only (np_ctl.on creates the lobby)
-    {
-      // Idle waits (issue #4, doa4_idle_waits.cpp): the loader and GPU fence waits sleep instead of spinning. Before any
-      // guest code runs; reads doa4_idle_waits once.
-      rex::Runtime* rt = runtime();
-      auto* graphics = rt ? dynamic_cast<rex::graphics::GraphicsSystem*>(rt->graphics_system()) : nullptr;
-      auto* cp = graphics ? graphics->command_processor() : nullptr;
-      doa4_idle_waits_attach(cp);
 
-      // Photo/snapshot capture reads the rendered frame back from guest memory,
-      // while normal gameplay does not read resolved render targets from the CPU.
-      // In the D3D12 backend, readback_resolve="some" still runs the resolve
-      // downscale compute pass (when scaled >1x), 4 barriers, and a PCIe readback
-      // copy on every resolve every frame (plus pipeline stalls on new targets).
-      // Keep readback_resolve="none" during normal play and toggle "some" on demand
-      // on the GPU command thread only while kSnapshotStateAddress (0x831013D8) != 0,
-      // unless the user explicitly configured readback_resolve.
-      if (rex::cvar::HasNonDefaultValue("readback_resolve")) {
-        doa4::photo::InstallReadbackCommandProcessor(nullptr, false);
-        REXLOG_INFO("[doa4][GPU] readback_resolve={} (user override; on-demand toggle off)",
-                    rex::cvar::Query<std::string>("readback_resolve"));
+  // Netplay (Task 12), in OnInit after driver plugins loaded: apply host's guest settings from pending_handoff_,
+  // set switch gate, prepare replay rules, write pids.txt, clear DOA4_NP_AFTER_SESSION.
+  void NetplayAtStart() {
+    if (pending_handoff_) {
+      doa4::np::handoff::Handoff h = std::move(*pending_handoff_);
+      pending_handoff_.reset();
+      std::string why;
+      bool touched = false;
+      if (!doa4::np::ApplyGuestText(h.guest_settings, &why, &touched)) {
+        // Because app.user_root was already redirected to <U>/netplay/session in OnConfigure, always relaunch offline cleanly.
+        doa4::np::EarlyLog("[doa4][NET] WARN session: the host's guest settings did not take (" + why +
+                           "): relaunching offline");
+        AbortIntoOfflineRelaunch("guest settings");
       } else {
-        doa4::photo::InstallReadbackCommandProcessor(cp, cp != nullptr);
-        REXLOG_INFO("[doa4][GPU] readback_resolve=none (on-demand 'some' during photo/snapshot capture)");
+        guest_touched_ = true;
+        doa4::np::EarlyLog(fmt::format("[doa4][NET] hand-off read: {}, delay {}, {} save files; the session starts",
+                                       h.role == doa4::np::handoff::Role::kHost ? "host" : "joiner", int(h.delay),
+                                       h.files.size()));
+        session_ = std::move(h);
       }
     }
-    StartUpdateNotice();  // after StartNetplaySession (np::Active is known); the check runs on its own thread
+    doa4::np::SetSwitchContext(session_.has_value(), !test_dir_.empty());
+    doa4::np::PrepareReplayRules();
+    if (!test_dir_.empty()) {
+      const char* kind = (session_ || launch_refused_) ? "session" : (had_handoff_ || AfterSession()) ? "offline" : "lobby";
+      std::error_code ec;
+      std::filesystem::create_directories(test_dir_, ec);
+      std::ofstream out(test_dir_ / "pids.txt", std::ios::binary | std::ios::app);
+      out << "pid " << GetCurrentProcessId() << ' ' << kind << ' '
+          << std::chrono::duration_cast<std::chrono::milliseconds>(
+                 std::chrono::system_clock::now().time_since_epoch()).count()
+          << '\n';
+    }
+#if defined(_WIN32)
+    SetEnvironmentVariableW(L"DOA4_NP_AFTER_SESSION", nullptr);
+    _wputenv(L"DOA4_NP_AFTER_SESSION=");
+#else
+    unsetenv("DOA4_NP_AFTER_SESSION");
+#endif
   }
-  void OnPostLoadXexImage() override {
-    REXLOG_INFO("[doa4][LIFE] OnPostLoadXexImage: XEX mapped into guest memory");
-    // Real online Task 21 (DOA4_RP=online only; R252): the image's own costume maxima, first, before anything in this
-    // process can raise them (SetUpExtras' boxes below, Apply in SetUpSuits); rpo_costume_gate.h. Nothing above writes
-    // guest memory.
-    if (doa4::rp::Get().mode == doa4::rp::Mode::kOnline) CaptureRetailCostumeMax();
-    // Issue #27: RecompLauncher (RECOMPLAUNCHER=1) keeps the game up to date itself; the updater reads the same variable
-    // through GameEnv() and refuses every check, and StartUpdateNotice stays off. Read once, before StartNetplaySession.
-    launcher_ = doa4::launcher::Detected(std::getenv("RECOMPLAUNCHER"));
-    if (launcher_) REXLOG_INFO("[doa4][UPDATE] started by RecompLauncher: the game's own update check is off");
-    DumpGuestStrings();
-    // Before any guest code allocates: keeps fighter data out of low addresses,
-    // where the game's relocation test skips tables (Ryu Hayabusa / Brad Wong crash).
-    doa4::ReserveLowGuestMemory(runtime() ? runtime()->memory() : nullptr);
-    // What this process is for the colour costumes (doa4_colour_make.h): a match process when it was started for a
-    // session (session_, read from the hand-off before the runtime existed) or DOA4_NP is set to anything; else a
-    // lobby process. Decided once, here, before SetUpExtras; SetUpSuits (OnPostSetup) reads it.
-    {
-      const char* np_mode = std::getenv("DOA4_NP");
-      kind_ = doa4::colour_costumes::KindOf(session_.has_value(), np_mode ? np_mode : "");
-      np_mode_ = np_mode ? np_mode : "";  // DOA2U fix 4 (Task 6b): the same value, for the costume route
+  // Fix round I1/I2: a session start that fails once a host-imposed value was applied (or once the redirect is known
+  // wrong) never continues in this process: the offline relaunch (a clean process, DOA4_WAIT_PID) starts now, and this
+  // process never launches the title.
+  void AbortIntoOfflineRelaunch(const std::string& why) {
+    launch_refused_ = true;
+    guest_touched_ = true;
+    std::string e;
+    if (!RelaunchGame(nullptr, true, &e)) {
+      REXLOG_ERROR("[doa4][NET] offline relaunch failed: {}", e);
     }
-    SetUpExtras();  // before any guest code runs: the tweaks patch tables read at boot
-    SetUpSnapshotWatcher();  // before the first guest swap, so the swap counts start together
-    // Kyoto in Bloom water (ou_runs/kyoto/REPORT.md): with asynchronous compilation the SDK skips a draw whose pipeline
-    // is not created yet but still carries out the resolve after it. The canal's ripple simulation feeds each frame from
-    // the last, so the one frame it meets its pipelines cold (the fall into the canal, fresh shader cache) copies
-    // leftover memory into it and the water stays flat and streaked for the rest of the fight. Compile before drawing
-    // instead: a short hitch the first time each new pipeline appears, until the shader cache holds it. Here, before
-    // StartNetplaySession and before any guest code runs: a session's host captures this value, and the value a joiner
-    // applies from the host's hand-off is the one that stays (OnPostSetup runs after this hook).
-    if (rex::cvar::SetFlagByName("async_shader_compilation", "false")) {
-      REXLOG_INFO("[doa4][GPU] async_shader_compilation=false (no skipped draws on a pipeline's first use)");
-    } else {
-      REXLOG_WARN("[doa4][GPU] failed to set async_shader_compilation cvar");
-    }
-    BuildExtrasCopies();     // before StartNetplaySession: its meta carries the copies' SHA-1
-    StartNetplaySession();   // DOA4_NP only: record / replay / hash from the first frame
-    // the retail online proof's switch (src/retail/rp_switch.h): before the game's XNetStartup. DOA4_RP=online (Task 12):
-    // rpo.log under UserData()/online, or the base build in a session process (session_ is final here: the hand-off
-    // was read in NetplayAtStart and a failed redirect cleared it in OnFinalizePaths)
-    doa4::rp::AtStart(UserData(), session_.has_value());
-    // Skip the boot intro (doa4_intro_skip.h): the start-up value, before any guest code runs; a later change in the menu applies
-    // at the next start. In a session the session's movie gate decides alone.
-    const bool skip_intro = rex::cvar::Query<bool>("doa4_skip_intro");
-    doa4::intro_skip::Arm(skip_intro);
-    REXLOG_INFO("[doa4][INTRO] skip the intro: {} (doa4_skip_intro at start-up){}", skip_intro ? "on" : "off",
-                doa4::np::Active() ? "; a session runs: its movie gate decides" : "");
-    // fix-filetimes: what the guest is shown as file times from here on (np_det.cpp filetimes; a [LIFE] line, so an
-    // offline run says so without any [NET]/[NP] line)
-    if (const uint64_t ft = rex::filesystem::Entry::fixed_timestamp()) {
-      REXLOG_INFO("[doa4][LIFE] file times: every file reports {:016X}", ft);
-    } else {
-      REXLOG_INFO("[doa4][LIFE] file times: the real ones");
-    }
+    REXLOG_WARN("[doa4][NET] session start aborted ({}): offline relaunch started, this process quits", why);
+  }
+
+  static bool AfterSession() {
+    const char* a = std::getenv("DOA4_NP_AFTER_SESSION");
+    return a && a[0] == '1';
   }
 
   // "ONLINE" under the title logo (doa4_title_word.h). Any check that fails leaves the game's own title and says why here.
-  void SetUpTitleWord() {
-    if (!runtime()) return;
-    const std::filesystem::path game_root = std::filesystem::absolute(runtime()->game_data_root());
+  void SetUpTitleWord(rex::kernel::TitleRuntime& title) {
+    const std::filesystem::path game_root = std::filesystem::absolute(title.GetTitlePaths().game_root.Get());
     uint32_t width = 0, height = 0;
     std::string error;
     // The record first: if it is not what was measured, nothing is installed at all.
@@ -1087,7 +1466,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     if (error.empty()) spr = doa4::title_word::BuildOverlay(game_root, &width, &height, &error);
     if (spr) {
       error = doa4::afs::InstallOverlays(
-          *runtime()->file_system(), {{doa4::title_word::kSprArchive, spr}},
+          title.GetFileSystem(), {{doa4::title_word::kSprArchive, spr}},
           {{doa4::title_word::kSprArchive,
             {{doa4::title_word::kSprLogoN, "spLogoN.xpr (title word)"}, {doa4::title_word::kSprLogoW, "spLogoW.xpr (title word)"}}}});
     }
@@ -1107,21 +1486,18 @@ class DeadOrAlive4App : public rex::ReXApp {
   // Extras copies (doa4_extras_copies.h; extras-copies plan D1, Task 9): with Helena's opera dress or Kokoro's kimonos
   // switched on, the three retail costumes are read from this PC's chrtwo.afs and given their reflection and shadow
   // copies, once, here: in every process kind (lobby, online match, record, replay; there is no hash mode), and in
-  // vanilla mode too (the copies come from retail files). A replay has applied the recording's guest settings, the two
-  // boxes among them, before this hook (PrepareReplayRules, from NetplayAtStart). SetUpSuits (OnPostSetup) installs the
-  // result as its own first overlay attempt; StartNetplaySession puts its SHA-1 in the session's meta.
-  void BuildExtrasCopies() {
+  // vanilla mode too (the copies come from retail files).
+  void BuildExtrasCopies(rex::kernel::TitleRuntime& title) {
     const bool opera_on = rex::cvar::Query<bool>("doa4_helena_opera");
     const bool kimonos_on = rex::cvar::Query<bool>("doa4_kokoro_kimonos");
     std::filesystem::path archive;
-    if (rex::Runtime* rt = runtime()) {
+    {
+      const std::filesystem::path raw_root = title.GetTitlePaths().game_root.Get();
       std::error_code ec;
-      const std::filesystem::path root = std::filesystem::absolute(rt->game_data_root(), ec);
-      archive = (ec ? rt->game_data_root() : root) / "chrtwo.afs";
+      const std::filesystem::path root = std::filesystem::absolute(raw_root, ec);
+      archive = (ec ? raw_root : root) / "chrtwo.afs";
     }
     {
-      // The reader keeps chrtwo.afs open while it lives and is for this thread only: made, used and destroyed here
-      // (never stored). With both boxes off Build never calls it, so the file is not even opened.
       const doa4::extras_copies::ReadEntry read_entry = doa4::extras_copies::ReadEntryFrom(archive);
       extras_built_ = doa4::extras_copies::Build(opera_on, kimonos_on, read_entry);
     }
@@ -1131,18 +1507,13 @@ class DeadOrAlive4App : public rex::ReXApp {
 
   // Netplay phase 0 (src/net/np_session.h): inert unless DOA4_NP is set; phase 1 (Task 12): the online session of a
   // process started from a hand-off.
-  void StartNetplaySession() {
+  void StartNetplaySession(rex::kernel::TitleRuntime& title) {
     doa4::np::Host host;
-    // The extras copies' key (np::ExtrasCopiesMetaLine): their SHA-1 when copies were built, else none (the same as both
-    // boxes off). Built::sha1 is "" exactly when chrtwo is empty; the decision reads chrtwo all the same (ledger X80).
     host.extras_copies_sha1 = extras_built_.chrtwo.empty() ? std::string() : extras_built_.sha1;
     REXLOG_INFO("[doa4][EXTRAS] extras copies: sha1={} built={}",
                 host.extras_copies_sha1.empty() ? std::string("none") : host.extras_copies_sha1,
                 extras_built_.chrtwo.size() / 2);
 #ifdef DOA4_DOA2U_TEST_NP
-    // DOA2U fix 4 plan P8 (Task 6b), test build only: the DOA2U library's key (np::Doa2uMetaLine, record and replay): the
-    // lowercase hex SHA-1 of the bytes of <user data>/costumes/doa2u/manifest.txt (the file doa4_library.cpp ReadManifest
-    // reads) as found now, before SetUpSuits installs anything, or "none" when the file is absent or cannot be read.
     host.doa2u_sha1 = "none";
     try {
       const std::filesystem::path manifest = UserData() / "costumes" / "doa2u" / "manifest.txt";
@@ -1161,12 +1532,9 @@ class DeadOrAlive4App : public rex::ReXApp {
     REXLOG_INFO("[doa4][DOA2U] test build: library manifest sha1={}", host.doa2u_sha1);
 #endif
     host.capture = [this](doa4::photo::Image* image) { return CaptureFrame(image); };
-    host.quit = [this] {
-      app_context().CallInUIThreadDeferred([this] { app_context().QuitFromUIThread(); });
-    };
-    // The folder the game was loaded from (the one MountDiscRoot mounts as the disc), else the one the
-    // setup chose: the session hashes its default.xex into the recording's meta.
-    if (auto* rt = runtime()) host.game_data_root = std::filesystem::absolute(rt->game_data_root());
+    host.quit = [] { rex::app::RequestShutdown(0); };
+    const std::filesystem::path raw_root = title.GetTitlePaths().game_root.Get();
+    if (!raw_root.empty()) host.game_data_root = std::filesystem::absolute(raw_root);
     if (host.game_data_root.empty()) host.game_data_root = game_files_;
     host.guest = guest_ready_ ? &guest_ : nullptr;  // the unlock of a session, and of a replay of one (R21)
     if (!session_) {
@@ -1178,9 +1546,8 @@ class DeadOrAlive4App : public rex::ReXApp {
 
   void StartOnlineSession(doa4::np::Host host) {
     namespace restart = doa4::np::restart;
-    // The redirect proof (#0282): the RUNTIME's user data (the root the content manager mounts), not the app's variable.
-    rex::Runtime* rt = runtime();
-    const std::filesystem::path runtime_ud = rt ? rt->user_data_root() : std::filesystem::path();
+    // The redirect proof (#0282): the SDK's active user_root (the root the content manager mounts), not user_data_.
+    const std::filesystem::path runtime_ud = REX_PATHS().user_root.Get();
     if (!restart::RedirectHolds(runtime_ud, session_user_data_)) {
       REXLOG_WARN("[doa4][NET] WARN session: user data is {}, not the session folder {}: relaunching offline",
                   doa4::Utf8Generic(runtime_ud), doa4::Utf8Generic(session_user_data_));
@@ -1214,7 +1581,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     host.release = DOA4_RELEASE_TAG;
     host.read_local_pad = [this](doa4::np::Pad* pad) { return ReadLocalPad(pad); };
     host.restart = [this](bool with_handoff) {
-      app_context().CallInUIThreadDeferred([this, with_handoff] {
+      PostToUI([this, with_handoff] {
         std::string e;
         const std::filesystem::path h = restart::HandoffPath(user_data_);
         if (!RelaunchGame(with_handoff ? &h : nullptr, !with_handoff, &e)) {
@@ -1224,12 +1591,12 @@ class DeadOrAlive4App : public rex::ReXApp {
             std::filesystem::remove(h, ec);
           }
         }
-        app_context().QuitFromUIThread();
+        rex::app::RequestShutdown(0);
       });
     };
     // the hold banner and the end banner (Task 14): posted to the UI thread, which creates / destroys the overlay
     host.overlay_changed = [this] {
-      app_context().CallInUIThreadDeferred([this] { UpdateNetOverlay(); });
+      PostToUI([this] { UpdateNetOverlay(); });
     };
     host.send_leave = [this](int32_t frame, doa4::np::wire::LeaveReason reason) {
       if (lobby_) lobby_->SendLeave(frame, reason);
@@ -1258,18 +1625,17 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
   }
 
-  // InputSystem::GetState(0): what XamInputGetState returns for user 0 (the session's local pad without a test script).
-  // Fix 1 (I2): GetState applies the menu-close hold (OnHoldsGuestUser(0)), so a held slot 0 is sent as a neutral pad:
-  // the hold is part of this player's own input, which both games then simulate alike.
+  // IInputSystem::GetState(0): what XamInputGetState returns for user 0 (the session's local pad without a test script).
+  // GetState applies both UI blocks and SetUserNeutralHold(0, ...), so a held slot 0 is sent as a neutral pad.
   bool ReadLocalPad(doa4::np::Pad* pad) {
     if (menu_open_.load(std::memory_order_acquire) || setup_open_.load(std::memory_order_acquire)) return false;
-    rex::Runtime* rt = runtime();
-    auto* input = rt ? dynamic_cast<rex::input::InputSystem*>(rt->input_system()) : nullptr;
+    rex::hid::IInputSystem* input = Input();
     if (!input) return false;
-    rex::input::X_INPUT_STATE state{};
-    if (input->GetState(0, &state) != 0) return false;
-    if (!test_dir_.empty()) {  // Hotkeys Task 8 (P3.C2, amendment S9): what GetState returned, before PadFromGuest
-      const uint16_t buttons = uint16_t(state.gamepad.buttons);
+    auto reading = input->GetState(0);
+    if (!reading) return false;
+    const rex::hid::PadState& st = reading->state;
+    if (!test_dir_.empty()) {
+      const uint16_t buttons = st.buttons;
       const int32_t frame = doa4::np::SessionFrame();
       if (test_inject_on_.load(std::memory_order_acquire) && test_inject_reads_logged_ < 10) {
         ++test_inject_reads_logged_;
@@ -1280,15 +1646,21 @@ class DeadOrAlive4App : public rex::ReXApp {
         TestLine(fmt::format("WARN [doa4][TEST] guide bit in local pad at frame {}", frame));
       }
     }
-    *pad = doa4::np::PadFromGuest(reinterpret_cast<const uint8_t*>(&state.gamepad));
+    pad->buttons = st.buttons;
+    pad->lt = st.left_trigger;
+    pad->rt = st.right_trigger;
+    pad->lx = st.thumb_lx;
+    pad->ly = st.thumb_ly;
+    pad->rx = st.thumb_rx;
+    pad->ry = st.thumb_ry;
     return true;
   }
 
   void RelaunchOffline() {
-    app_context().CallInUIThreadDeferred([this] {
+    PostToUI([this] {
       std::string e;
       if (!RelaunchGame(nullptr, true, &e)) REXLOG_ERROR("[doa4][NET] relaunch failed: {}", e);
-      app_context().QuitFromUIThread();
+      rex::app::RequestShutdown(0);
     });
   }
 
@@ -1333,19 +1705,14 @@ class DeadOrAlive4App : public rex::ReXApp {
     p.release = DOA4_RELEASE_TAG;
     p.updates_by_launcher = launcher_;  // issue #27: local update texts name RecompLauncher
     const std::filesystem::path files_dir = game_files_;
-    // title_word_line_ is set once, in OnPostSetup, before any lobby exists. The word sits in guest memory: compared here.
+    // title_word_line_ is set once, in OnTitleLaunch, before any lobby exists. The word sits in guest memory: compared here.
     p.files = [files_dir, word = title_word_line_] { return doa4::np::files::Text(doa4::np::files::Fingerprint(files_dir)) + word; };
     p.guest_settings = [] {
       return doa4::np::handoff::CaptureGuestSettings(
           [](const std::string& name) { return rex::cvar::Query<std::string>(name); });
     };
-    // Lockstep port B3: the host's worker order text, read by the lobby once where it builds the hand-off (the form of the text keys
-    // read elsewhere in this file, e.g. doa4_photo_dir); a session process never asks for it.
     p.worker_order = [] { return rex::cvar::Query<std::string>("netplay_worker_order"); };
     const std::filesystem::path real = user_data_;
-    // Starting rules (np_start_rules.h): the hand-off carries the save with the three match options set, in this packed
-    // copy only (the files on disk are never written). A record too short to edit goes unedited (logged); the session
-    // then writes the rules in memory instead.
     p.save_files = [real](std::string* error) {
       std::vector<doa4::np::handoff::File> files = SaveFilesOf(real, error);
       if (error->empty()) {
@@ -1355,16 +1722,12 @@ class DeadOrAlive4App : public rex::ReXApp {
       }
       return files;
     };
-    p.suits = suits_checksum_;  // set in SetUpSuits, before any lobby of a process that is not a session (a session sends none)
+    p.suits = suits_checksum_;  // set in SetUpSuits, before any lobby of a process that is not a session
     p.handoff_path = restart::HandoffPath(user_data_);
     p.restart_into_session = [this] {
-      app_context().CallInUIThreadDeferred([this] {
+      PostToUI([this] {
         std::string e;
         const std::filesystem::path h = doa4::np::restart::HandoffPath(user_data_);
-        // Release plan Task 3 (DV4, S4): never relaunch out of a DOA ONLINE room, whoever asked (the backstop for a room
-        // that started after the joiner's boot answer; the lobby refuses Host, Join, Start and the boot itself). No
-        // hand-off is left behind; the lobby leaves kRestarting (RestartFailed), then is closed (Disconnect, queued after
-        // it), so a host never sits in kHosting inside a room. The game keeps running.
         if (doa4::rpo::live::CurrentSid() != 0) {
           REXLOG_WARN("[doa4][NET] relaunch into the session refused: {}", doa4::np::online::kRetailRoomText);
           std::error_code ec;
@@ -1376,13 +1739,9 @@ class DeadOrAlive4App : public rex::ReXApp {
           return;
         }
         if (doa4::np::restart::TestNoRestart(!test_dir_.empty(), std::getenv("DOA4_NP_TEST_NO_RESTART"))) {
-          // Task 15 carry f (gate S8d): the harness's lobby-only peer. It said yes but stays a lobby, so the other
-          // game's session Hello reaches a lobby; no hand-off is left behind for a later start.
           REXLOG_INFO("[doa4][NET] test: DOA4_NP_TEST_NO_RESTART=1: not restarting into the session (staying a lobby)");
           std::error_code ec;
           std::filesystem::remove(h, ec);
-          // final review R1-1: a lobby in kRestarting stays silent to a session Hello, so this lobby leaves that state
-          // to answer as the lobby it stays (kSession), as the gate expects
           if (lobby_) lobby_->RestartFailed("DOA4_NP_TEST_NO_RESTART");
           return;
         }
@@ -1391,7 +1750,7 @@ class DeadOrAlive4App : public rex::ReXApp {
           std::error_code ec;
           std::filesystem::remove(h, ec);  // fix round M5
         }
-        app_context().QuitFromUIThread();
+        rex::app::RequestShutdown(0);
       });
     };
     // Release plan Task 3 (DV4): inside a DOA ONLINE room (a pending one counts) the lobby refuses Host, Join and Start,
@@ -1663,7 +2022,7 @@ class DeadOrAlive4App : public rex::ReXApp {
       while (!lobby_watch_stop_.load(std::memory_order_acquire)) {
         std::error_code ec;
         if (std::filesystem::exists(test_dir_ / "np_ctl.on", ec)) {
-          app_context().CallInUIThreadDeferred([this] { EnsureLobby(); });
+          PostToUI([this] { EnsureLobby(); });
           return;
         }
         std::this_thread::sleep_for(100ms);
@@ -1674,22 +2033,16 @@ class DeadOrAlive4App : public rex::ReXApp {
   // The Online tab (Task 14) or the first np_ctl.on: the lobby, created once.
   void EnsureLobby() {
     if (lobby_ || session_) return;
-    // Release plan Task 3 (DV3): the lobby-code lobby runs beside DOA ONLINE (Task 12's early return under the mode is
-    // gone; rpo_live.h BlocksLobby says why). Inside a DOA ONLINE room the lobby refuses Host, Join and Start itself.
     lobby_ = std::make_unique<doa4::np::online::Lobby>();
     lobby_live_.store(lobby_.get(), std::memory_order_release);  // the updater's may_swap question reads it
-    // DV4: a lobby waiting or about to start when this game's DOA ONLINE room starts is closed. The hook runs on the
-    // guest thread that began the room, after the rooms mutex: it only posts; OnShutdown clears it (it captures this; a
-    // copy taken before the clear may still post once, final review M2).
     doa4::rpo::live::SetRoomStartedHook([this] {
-      app_context().CallInUIThreadDeferred([this] { CloseLobbyForRoom(); });
+      PostToUI([this] { CloseLobbyForRoom(); });
     });
     std::string error;
     if (!lobby_->Start(LobbyProviders(false), NetConfig(), &error)) {
       REXLOG_WARN("[doa4][NET] the lobby could not start: {}", error);
     } else {
       REXLOG_INFO("[doa4][NET] lobby started on port {}", lobby_->status().port);
-      // the player's delay preference (with a test dir the harness's DOA4_NP_DELAY, read by the lobby itself, stays in charge)
       if (test_dir_.empty()) {
         lobby_->SetDelay(rex::cvar::Query<bool>("netplay_delay_auto"), rex::cvar::Query<int32_t>("netplay_delay"));
       }
@@ -1729,25 +2082,22 @@ class DeadOrAlive4App : public rex::ReXApp {
       in.frames_ahead = t.frames_ahead;
     }
     in.release = DOA4_RELEASE_TAG;
-    // Only when the Online tab draws or a lobby / session exists (spec 4: an offline game that never opened the tab
-    // hashes nothing); once, on the UI thread. net_build_hashes_ counts the computations (the log line below).
     if (net_build_id_ == 0 && doa4::online_view::NeedsBuildId(tab_shown, lobby_ != nullptr, in.in_session)) {
       net_build_id_ = doa4::np::BuildIdValue();
       REXLOG_INFO("[doa4][NET] build id hashed for the Online tab/lobby (computation {})", ++net_build_hashes_);
     }
     in.build = net_build_id_;
-    in.update_busy = doa4::updater::Busy();  // fix round I-1: Join, Host and the button follow the updater
+    in.update_busy = doa4::updater::Busy();
     in.restart_pending = doa4::updater::RestartPending();
-    in.suits_import_busy = menu_suits_flow_ && menu_suits_flow_->busy();  // the Esc import runs (UI thread)
-    in.suits_restart_pending = suits_restart_pending_;                    // the latch, not restart_needed()
-    in.doa2u_import_busy = Doa2uImportBusy();  // the relaunch into a session would end it (one-pick S6); no latch after
-    in.launcher = launcher_;  // issue #27: the launcher line in the button's place
-    in.rpo_line = doa4::rpo::live::TabLine();  // Task 12: DOA4_RP=online's line (its own line since release Task 3), or ""
-    in.retail_room = doa4::rpo::live::CurrentSid() != 0;  // release Task 3 (D3): Join, Host and Start off in a room
-    // Release plan 3, item 6: the ping lines, only while the Online tab draws (the per-frame callers pass false)
+    in.suits_import_busy = menu_suits_flow_ && menu_suits_flow_->busy();
+    in.suits_restart_pending = suits_restart_pending_;
+    in.doa2u_import_busy = Doa2uImportBusy();
+    in.launcher = launcher_;
+    in.rpo_line = doa4::rpo::live::TabLine();
+    in.retail_room = doa4::rpo::live::CurrentSid() != 0;
     if (tab_shown && in.retail_room) {
       for (doa4::rpo::live::RoomPing& p : doa4::rpo::live::RoomPings()) {
-        in.room_pings.push_back({std::move(p.name), p.ms});
+        in.room_pings.push_back({std::move(p.name), p.ms, p.delay_ms});
       }
     }
     return in;
@@ -1757,11 +2107,11 @@ class DeadOrAlive4App : public rex::ReXApp {
     namespace ov = doa4::online_view;
     const bool in_session = InOnlineSession();
     ov::Ending ending = ov::Ending::kNone;
-    std::string reason;  // of this PC's own internal end only (BannerText reads it for kInternal alone)
+    std::string reason;
     if (in_session) {
       switch (doa4::np::LastResult().end) {
         case doa4::np::live::End::kLeft: ending = ov::Ending::kLeft; break;
-        case doa4::np::live::End::kPeerLeft: {  // review I2: the text follows the reason
+        case doa4::np::live::End::kPeerLeft: {
           const doa4::np::live::FrameResult r = doa4::np::LastResult();
           ending = ov::PeerLeftEnding(r.peer_reason, r.end_frame, doa4::np::SessionRefused());
           break;
@@ -1770,23 +2120,19 @@ class DeadOrAlive4App : public rex::ReXApp {
         case doa4::np::live::End::kDesync: ending = ov::Ending::kDesync; break;
         case doa4::np::live::End::kFrame0Timeout: ending = ov::Ending::kFrame0Timeout; break;
         case doa4::np::live::End::kInternal:
-          // An end np::Abort made (this PC cannot build the costume tables, or its port did not open) carries a reason
-          // written to be shown: it goes into this PC's banner. Every other internal end has none here (AbortReason
-          // is empty: their texts are for the log) and keeps the fixed text. Nothing sends it to the other PC.
           ending = ov::Ending::kInternal;
           reason = doa4::np::AbortReason();
           break;
-        case doa4::np::live::End::kWorkerOrder: ending = ov::Ending::kWorkerOrder; break;  // lockstep port B3
+        case doa4::np::live::End::kWorkerOrder: ending = ov::Ending::kWorkerOrder; break;
         case doa4::np::live::End::kNone: break;
       }
     }
     doa4::NetOverlay::Content c;
     c.banner = ov::BannerText(in_session && doa4::np::BannerWaiting(), ending, reason);
-    // the match box as RefreshMatchBox last decided it, not drawn while a banner or a timed text is up (DV7)
     c.match_box = ov::MatchBoxDrawn(match_box_.text, !c.banner.empty(), net_overlay_ && net_overlay_->TimedUp());
     if (REXCVAR_GET(doa4_show_fps)) {
       c.fps = doa4::unlocked_fps::FpsText(fps_meter_.Text(), presented_rate_meter_.Rate(),
-                                          rex::graphics::unlocked::ActiveRate() != 60);
+                                          rex::gpu::unlocked::ActiveRate() != 60);
     }
     if (update_notice_shown_) c.notice = doa4::update_notice::DisplayText(update_notice_tag_);
     const auto ready_hud = doa4::rpo::ready::PublishedHud(ReadyNowMs());
@@ -1796,13 +2142,12 @@ class DeadOrAlive4App : public rex::ReXApp {
     return c;
   }
 
-  // The overlay exists only while the banner is up, the match box wants it (match_box_.overlay: the setting is on and this
-  // copy fights an online match, RefreshMatchBox), the FPS line is on, the update notice or a timed text is up: while
-  // any ImGui dialog exists the presenter paints from the UI thread. UI thread only.
+  // The overlay exists only while the banner is up, the match box wants it, the FPS line is on, the update notice or a
+  // timed text is up. UI thread only.
   void UpdateNetOverlay() {
-    if (net_closing_.load(std::memory_order_acquire) || !drawer_) return;
+    if (net_closing_.load(std::memory_order_acquire) || !HasUIWindow()) return;
+    rex::ui::IUISystem* ui = FindUI();
     const bool in_session = InOnlineSession();
-    // the banner text is logged here, not in the overlay's OnDraw: a minimized window never paints (the harness's games)
     const std::string banner = in_session ? NetOverlayContent().banner : std::string();
     const bool want = match_box_.overlay || REXCVAR_GET(doa4_show_fps) ||
                       update_notice_shown_ ||  // Task 15: the start-up update notice on the title
@@ -1814,21 +2159,15 @@ class DeadOrAlive4App : public rex::ReXApp {
       if (!banner.empty()) REXLOG_INFO("[doa4][NET] overlay: banner \"{}\"", banner);
     }
     if (want && !net_overlay_) {
-      net_overlay_ = std::make_unique<doa4::NetOverlay>(drawer_, [this] { return NetOverlayContent(); });
+      net_overlay_.Attach(ui, std::make_unique<doa4::NetOverlay>(ui, [this] { return NetOverlayContent(); }));
       REXLOG_INFO("[doa4][NET] overlay: shown");
     } else if (!want && net_overlay_) {
-      net_overlay_.reset();
+      net_overlay_.Reset();
       REXLOG_INFO("[doa4][NET] overlay: hidden");
     }
   }
 
-  // The match box (match-box plan Task 2), its one owner: builds online_view::MatchBoxIn, stores match_box_ and the log
-  // state, logs a change ("[doa4][NET] match box: ..."; a minimized window never paints, so the line is the evidence)
-  // and returns whether match_box_ changed. The caller then calls UpdateNetOverlay when it did. UI thread only; the
-  // callers are UiTick (10 a second), F9 (ToggleNetStats) and the Online tab's checkbox (host.online.shown_changed).
-  // The box (rpo::match::PublishedBox) and np::LastFightState() are as of the last frame step: while the game steps no
-  // frame (a load, a hold, the Esc menu if the game pauses there) they keep the last values; CurrentSid() != 0 covers
-  // leaving the room meanwhile; the look (Task 3) checks Esc menu open and loads.
+  // The match box (match-box plan Task 2). UI thread only.
   bool RefreshMatchBox() {
     namespace ov = doa4::online_view;
     namespace rm = doa4::rpo::match;
@@ -1836,17 +2175,14 @@ class DeadOrAlive4App : public rex::ReXApp {
     in.on = REXCVAR_GET(netplay_match_box);
     in.in_session = InOnlineSession();
     in.fight_state = doa4::np::LastFightState();
-    if (in.in_session) {  // a lobby-code session (it wins: it cannot co-occur with a room match)
+    if (in.in_session) {
       const doa4::np::NetTiming t = doa4::np::LastTiming();
       in.delay = t.delay;
       in.ping_ms = ov::SessionPing(t.ping_ms);
     } else if (const std::optional<rm::BoxMatch> box = rm::PublishedBox();
-               box && doa4::rpo::live::CurrentSid() != 0) {  // a DOA ONLINE room match this copy fights in
+               box && doa4::rpo::live::CurrentSid() != 0) {
       in.room_match = true;
       in.delay = int(box->delay);
-      // The ping: the largest over the other fighters (BoxPing), each found by its number in the room's ping list.
-      // RoomPings() takes the rooms', the seam's and the carrier's mutexes in turn: called once per refresh (a local copy
-      // the lookup reads), and only when the box can show its text.
       if (in.on && (in.fight_state == 2 || in.fight_state == 3)) {
         const std::vector<doa4::rpo::live::RoomPing> pings = doa4::rpo::live::RoomPings();
         in.ping_ms = rm::BoxPing(*box, [&pings](uint64_t id) -> std::optional<uint32_t> {
@@ -1867,8 +2203,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     return true;
   }
 
-  // F9: the match box on or off (in memory only; the Online tab checkbox saves the setting). The box goes or comes at
-  // once (the refresh, then the overlay).
+  // F9: the match box on or off (in memory only; the Online tab checkbox saves the setting).
   void ToggleNetStats() {
     const bool now = !rex::cvar::Query<bool>("netplay_match_box");
     rex::cvar::SetFlagByName("netplay_match_box", now ? "true" : "false");
@@ -1886,10 +2221,8 @@ class DeadOrAlive4App : public rex::ReXApp {
   }
 
   uint32_t GpuSwaps() {
-    rex::Runtime* rt = runtime();
-    auto* graphics = rt ? dynamic_cast<rex::graphics::GraphicsSystem*>(rt->graphics_system()) : nullptr;
-    rex::graphics::CommandProcessor* processor = graphics ? graphics->command_processor() : nullptr;
-    return processor ? processor->swap_count() : 0;
+    auto* xenos = REX_INTERFACE(rex::gpu::IXenosTitleControl);
+    return xenos ? static_cast<uint32_t>(xenos->SwapCount()) : 0u;
   }
 
   // Ten times a second on the UI thread: everything that follows state other parts of the game change.
@@ -1897,12 +2230,13 @@ class DeadOrAlive4App : public rex::ReXApp {
     if (net_closing_.load(std::memory_order_acquire)) return;
     UpdateCursor();
     SyncCostumeCounts();
-    LatchSuitsRestart();  // the Esc import ended (a timer, not a painted frame)
-    if (doa2u_flow_) doa2u_flow_->Tick();  // a DOA2U Start queued until the swap at start launches here (S3)
+    LatchSuitsRestart();
+    if (doa2u_flow_) doa2u_flow_->Tick();
     PollExtrasRequest();
     SaveLanguageChoice();
-    PollUpdateNotice();  // Task 15: arrived answers, the title watch (a timer: a minimized window never paints)
-    PollOnlineNotice();  // real online Task 12: an offline start's text after the game's sign-in screen
+    SaveAgeChoice();
+    PollUpdateNotice();
+    PollOnlineNotice();
     if (photo_notice_) photo_notice_->CheckExpiry();
     // match-box Task 2 (MB-T2d): before PaintOverlayDuringHold, so the hold watch sees the new content on this tick
     const bool ready_now = doa4::rpo::ready::PublishedHud(ReadyNowMs()).mode != doa4::rpo::ready::HudMode::kNone;
@@ -1912,8 +2246,8 @@ class DeadOrAlive4App : public rex::ReXApp {
     if (REXCVAR_GET(doa4_show_fps)) {
       const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
       fps_meter_.Sample(GpuSwaps(), now);
-      const bool unlocked_on = rex::graphics::unlocked::ActiveRate() != 60;
-      if (unlocked_on) presented_rate_meter_.Sample(rex::graphics::unlocked::PresentedCount(), now);
+      const bool unlocked_on = rex::gpu::unlocked::ActiveRate() != 60;
+      if (unlocked_on) presented_rate_meter_.Sample(rex::gpu::unlocked::PresentedCount(), now);
       if (now >= fps_next_log_) {  // the harness's evidence: a minimized window never paints the box
         fps_next_log_ = now + 10.0;
         REXLOG_INFO("[doa4][UI] fps: {}",
@@ -1931,13 +2265,14 @@ class DeadOrAlive4App : public rex::ReXApp {
   // goes when the text has ended and nothing else wants it. The text is logged when shown (a minimized window never
   // paints: the harness's evidence).
   void PollOnlineNotice() {
-    if (!drawer_) return;
+    if (!HasUIWindow()) return;
+    rex::ui::IUISystem* ui = FindUI();
     std::string text;
     const uint32_t ms = doa4::rpo::live::kNoticeMs;
     const bool show = doa4::rpo::live::TakeNotice(&text) && !text.empty();
     if (show) {
       if (!net_overlay_) {
-        net_overlay_ = std::make_unique<doa4::NetOverlay>(drawer_, [this] { return NetOverlayContent(); });
+        net_overlay_.Attach(ui, std::make_unique<doa4::NetOverlay>(ui, [this] { return NetOverlayContent(); }));
         REXLOG_INFO("[doa4][NET] overlay: shown");
       }
       net_overlay_->ShowFor(text, ms);
@@ -1945,31 +2280,17 @@ class DeadOrAlive4App : public rex::ReXApp {
       REXLOG_INFO("[doa4][RPO] notice shown for {} ms: {}", ms, text);
     } else if (online_notice_up_ && !(net_overlay_ && net_overlay_->TimedUp())) {
       online_notice_up_ = false;
-      UpdateNetOverlay();  // the text has ended: the overlay stays only if something else wants it
+      UpdateNetOverlay();
     }
   }
 
-  // Issue #4: the overlay is display-only (doa4_net_overlay.h), so the guest output's frames repaint it. During a hold
-  // (no guest frame: "Waiting for the other player...") nothing would paint a new banner or match box text, so a paint is
-  // requested while the overlay still has content it has not shown AND no guest frame came since the previous tick
-  // (overlay_paint::HoldWatch): while the game runs, even slowly, its frames draw the change, and a request there would
-  // only add a present that repeats the last frame. A minimized window never paints; the request is a no-op there.
   void PaintOverlayDuringHold() {
     const bool needs = net_overlay_ && net_overlay_->NeedsPaint(NetOverlayContent());
-    if (!overlay_hold_.Tick(needs, GpuSwaps())) return;  // every tick, so the count stays the previous tick's
+    if (!overlay_hold_.Tick(needs, GpuSwaps())) return;
     if (overlay_hold_.StreakStarted()) REXLOG_INFO("[doa4][NET] overlay: no frame for a tick, a paint is requested");
-    rex::Runtime* rt = runtime();
-    auto* graphics = rt ? dynamic_cast<rex::graphics::GraphicsSystem*>(rt->graphics_system()) : nullptr;
-    rex::ui::Presenter* presenter = graphics ? graphics->presenter() : nullptr;
-    if (presenter) presenter->RequestUIPaintFromUIThread();
+    PostToUI([] {});  // wake UI loop so any pending overlay state draws
   }
 
-  // A language picked on the game's own options screen (doa4_language_hooks.cpp notes it on the game thread, never in a
-  // session or a replay): both keys saved as integers, then the cvars set to match, so the SDK's F4 "Save to config"
-  // (which writes every changed cvar) keeps them. What this run applied is latched (SavedForThisRun) and does not change.
-  // A process started for a session never saves (R15): session_ (the hand-off was read) or guest_touched_ (a host value
-  // was applied; it stays set after an aborted start). That covers a start that fails before np::Start (ClearFolder ->
-  // RelaunchOffline), where np::Online() is false and the hook's gate is open while the module runs until the quit.
   void SaveLanguageChoice() {
     const std::optional<doa4::language::Seen> seen = doa4::language::TakePendingSave();
     if (!seen) return;
@@ -1989,10 +2310,27 @@ class DeadOrAlive4App : public rex::ReXApp {
     REXLOG_INFO("[doa4][LANG] saved text {} subtitles {} (game options)", text, subtitles);
   }
 
-  // Test switch: DOA4_EXTRAS_REQUEST=<file>: the file's text goes to MenuDialog::TestAction, once (a minimized window
-  // never paints the menu, and a test never clicks in front of the user).
+  void SaveAgeChoice() {
+    const std::optional<uint8_t> age = doa4::age_sync::TakePendingSave();
+    if (!age) return;
+    const std::string age_text = std::to_string(*age);
+    if (!doa4::language::SavesChoices(session_.has_value(), guest_touched_)) {
+      REXLOG_INFO("[doa4][AGE] age {} not saved (a session process never saves)", age_text);
+      return;
+    }
+    const std::string error =
+        doa4::SaveTomlKeys(ConfigPath(), {{"doa4_bust_age_on", "true"}, {"doa4_bust_age", age_text}});
+    if (!error.empty()) {
+      REXLOG_WARN("[doa4][AGE] age {} not saved: {}", age_text, error);
+      return;
+    }
+    rex::cvar::SetFlagByName("doa4_bust_age_on", "true");
+    rex::cvar::SetFlagByName("doa4_bust_age", age_text);
+    REXLOG_INFO("[doa4][AGE] saved doa4_bust_age_on = true, doa4_bust_age = {} (game options)", age_text);
+  }
+
   void PollExtrasRequest() {
-    static const char* const path = doa4::np::TestSwitch("DOA4_EXTRAS_REQUEST");  // what a click would do: not a player's to set online
+    static const char* const path = doa4::np::TestSwitch("DOA4_EXTRAS_REQUEST");
     if (!path || !path[0]) return;
     std::error_code ec;
     if (!std::filesystem::exists(path, ec)) return;
@@ -2002,22 +2340,23 @@ class DeadOrAlive4App : public rex::ReXApp {
       std::getline(in, action);
     }
     std::filesystem::remove(path, ec);
-    const bool was_open = menu_ != nullptr;
+    const bool was_open = menu_.get() != nullptr;
     if (!was_open) ToggleMenu();
     if (menu_) menu_->TestAction(action);
     if (!was_open && menu_) CloseMenu();
   }
 
   void UpdateCursor() {
-    rex::ui::Window* w = window();
-    if (!w) return;
+    rex::ui::IUISystem* ui = FindUI();
+    if (!ui || !ui->HasWindow()) return;
     doa4::display::CursorInputs in;
-    in.focused = w->HasFocus();
+    in.focused = ui->IsFocused();
+    if (freecam_rmb_down_) return;
     in.menu_open = menu_open_.load(std::memory_order_acquire);
     in.setup_open = setup_open_.load(std::memory_order_acquire);
-    in.sdk_overlay_open = HasSdkOverlayOpen();
+    in.sdk_overlay_open = ui->IsAnyOverlayVisible();
     in.mnk_mode = CachedMnkMode();
-    in.xam_dialog_open = rex::kernel::xam::xeXamIsUIActive();
+    in.xam_dialog_open = IsXamDialogOpen();
     const doa4::display::CursorAction action = doa4::display::DecideCursor(in);
     if (action == cursor_action_) return;
     cursor_action_ = action;
@@ -2026,17 +2365,12 @@ class DeadOrAlive4App : public rex::ReXApp {
       return;
     }
     const bool hide = action == doa4::display::CursorAction::kHide;
-    w->SetCursorVisibility(hide ? rex::ui::Window::CursorVisibility::kHidden
-                                : rex::ui::Window::CursorVisibility::kVisible);
+    if (rex::hid::IInputSystem* input = Input()) {
+      input->SetPointerMode(hide ? rex::PointerMode::kHidden : rex::PointerMode::kFree);
+    }
     REXLOG_INFO("[doa4][UI] cursor: {}", hide ? "hidden" : "shown");
   }
 
-  // Keeps the save's costume counts in line with the costume tweaks: a count above a maximum (a save from while a box
-  // was on) comes down, and a character with a box on stays at her maximum, since the added costumes come last. Writes
-  // guest memory off the game thread, so never near a session (UnlockStep does the same at a frame boundary there) nor
-  // in a record or replay run, whose guest must not change at a wall-clock moment; DOA4_EXTRAS_REQUEST is the one
-  // exception, a record run standing in for an offline game because only it can take scripted pad input. Its two writes,
-  // the clamp and the raise, run alike in vanilla mode and with it off (vanilla mode leaves the tweaks to their boxes).
   void SyncCostumeCounts() {
     if (!guest_ready_) return;
     static const bool offline_stand_in = doa4::np::TestSwitch("DOA4_EXTRAS_REQUEST") != nullptr;
@@ -2058,158 +2392,33 @@ class DeadOrAlive4App : public rex::ReXApp {
       }
     }
   }
-  void OnPreLaunchModule() override {
-    if (launch_refused_) {  // fix round I2: the guest never runs on the wrong user data (the module is not launched)
-      REXLOG_WARN("[doa4][NET] module launch refused: the session start was aborted; this process ends now");
-      if (auto l = ::rex::GetLogger()) l->flush();
-#if defined(_WIN32)
-      TerminateProcess(GetCurrentProcess(), 0);
-#else
-      _exit(0);
-#endif
-    }
-    REXLOG_INFO("[doa4][LIFE] OnPreLaunchModule: about to spawn main guest thread");
-    // Pad boxes (R13): DOA4_TEST_BOX's presses, parsed in SetUpTestSwitches, reach the InputSystem now (it exists here,
-    // and no guest thread runs yet). Test dir only (SetUpTestSwitches returns before the parse without one).
-    if (test_box_presses_) {
-      if (rex::input::InputSystem* input = Input()) {
-        const size_t n = test_box_presses_->size();
-        input->SetTestBoxPresses(std::move(*test_box_presses_));
-        REXLOG_INFO("[doa4][TEST] DOA4_TEST_BOX: {} presses", n);
-      } else {
-        REXLOG_INFO("[doa4][TEST] DOA4_TEST_BOX not applied: no input system");
-      }
-      test_box_presses_.reset();  // handed over (or not applicable) once; a relaunch does not re-apply
-    }
-    // The latency trace (DOA4_LAG_TRACE=1, doa4_lagtrace.h): on before the guest's first VdSwap.
-    doa4::lagtrace::Start(rex::filesystem::GetExecutableFolder());
-  }
-  void OnPostLaunchModule(rex::system::XThread* thread) override {
-    REXLOG_INFO("[doa4][LIFE] OnPostLaunchModule: main thread tid={} created (suspended)",
-                thread ? thread->thread_id() : 0u);
-  }
-  void OnGuestThreadExit(rex::system::XThread* thread) override {
-    REXLOG_INFO("[doa4][LIFE] OnGuestThreadExit: main thread tid={} exited",
-                thread ? thread->thread_id() : 0u);
-  }
-  void OnShutdown() override {
-    doa4_arm_shutdown_watchdog();
-    // the retail proof's logs, flushed first (final review m2, LR36): the window-close path can end in the pre-existing
-    // shutdown crash before the flushes after np::Shutdown below are reached, so the Live-call log's pending repeat counts
-    // and the between record's held lines are written here too. The later pair then writes nothing new (the fold's rule
-    // 5c: a flushed count is zero and a count of zero writes nothing; FlushBetween returns with nothing held). No log
-    // open, no Writer: both return at once.
-    doa4::rp::FlushLog();
-    doa4::rp::hash::FlushBetween();
-    doa4::lagtrace::Stop();  // the latency trace's last rows (<= 50 ms; nothing without DOA4_LAG_TRACE)
-    doa4_file_readers_log("exit");  // one line: the file-table readers' counts
-    // the very first step (plan 1b Task 4, fix round M-1): no further download or swap; a swap in progress (milliseconds
-    // of renames) gets at most 1 s to finish, so the process never ends between two of its renames by our own exit; the
-    // updater's may_swap question reads the lobby, which is stopped below
-    doa4::updater::Shutdown(1000);
-    // first of all (fix round M5): the menu timer posts to the UI thread and reads the lobby; <= 25 ms to join, before
-    // the lobby stop and the UPnP removal spend the 5 s watchdog's budget
-    menu_tick_stop_.store(true, std::memory_order_release);
-    if (menu_tick_.joinable()) menu_tick_.join();
-    if (ui_tick_.joinable()) ui_tick_.join();  // the same flag; it sleeps 25 ms at a time
-    if (pad_tick_.joinable()) pad_tick_.join();  // the same flag; it sleeps 8 ms at a time (HK9)
-    ClearTestInject("shutdown");  // seam writer (#0868): the runtime still exists here
-    doa4::discord::Stop();  // the Discord status worker: <= 250 ms to join
-    if (session_ || guest_touched_) CheckConfigUnchanged();  // carry 2b, while np_log is still open
-    // first: the session's writer captures frames through the presenter; np::Shutdown stops the session's transport
-    // before anything else (Stop is bounded by 200 ms, Task 7)
-    doa4::np::Shutdown();
-    // the retail proof's Live-call log (look-around fix round, LR8): its pending repeat counts reach the file at exit
-    // outside a session too (a session's own Quit flushed it inside np::Shutdown above; this second flush then writes
-    // nothing new; under DOA4_RP=online the log is rpo.log). No log open (DOA4_RP unset or refused): returns at once. The
-    // between record (rp_between.txt, --diag)
-    // beside it, in np_session.cpp Quit's order (final review m1): since B6 this is its only exit route outside a session.
-    doa4::rp::FlushLog();
-    doa4::rp::hash::FlushBetween();
-    // np::Shutdown returns at once without a session (a lobby process): the lobby is stopped here, whenever one exists.
-    // Budget under the 5 s watchdog (#0321): shot drain (1.9 s for 36 shots) + transport 200 ms + lobby 200 ms + UPnP 2 s.
-    lobby_watch_stop_.store(true, std::memory_order_release);
-    if (lobby_watch_.joinable()) lobby_watch_.join();
-    // Release Task 3: the hook captures this. No new copy of the hook is taken after this point; a copy already
-    // taken on a guest thread may still post once (final review M2).
-    doa4::rpo::live::SetRoomStartedHook({});
-    if (lobby_) {
-      lobby_->Stop();  // idempotent: in a session process its transport is already stopped
-      if (NetConfig().upnp) doa4::np::upnp::Shutdown(2000);  // Task 7's contract: the router mapping is removed
-    }
-    rex::ui::UnregisterBind("bind_doa4_menu");
-    rex::ui::UnregisterBind("bind_doa4_photo");
-    rex::ui::UnregisterBind("bind_doa4_netstats");
-    rex::ui::UnregisterBind("bind_doa4_fps");
-    rex::ui::UnregisterBind("bind_doa4_fullscreen");
-    if (typing_gate_window_) {  // Hotkeys Task 5: before the base app destroys the ImGui drawer and the window
-      typing_gate_window_->RemoveInputListener(&typing_gate_);
-      typing_gate_window_ = nullptr;
-      typing_gate_.window = nullptr;
-      typing_gate_.console_open = nullptr;
-      typing_gate_.guide_key = nullptr;
-    }
-    net_closing_.store(true, std::memory_order_release);
-    photo_closing_.store(true, std::memory_order_release);
-    doa4::photo::InstallReadbackCommandProcessor(nullptr, false);
-    doa4::photo::InstallSnapshotWatcher(nullptr);  // the watcher itself lives until exit
-    photo_stop_.store(true, std::memory_order_release);
-    if (photo_test_thread_.joinable()) photo_test_thread_.join();
-    if (photo_) {
-      const size_t dropped = photo_->Stop();
-      if (dropped) REXLOG_WARN("[doa4][PHOTO] {} queued photo(s) dropped at shutdown", dropped);
-    }
-    if (setup_) {
-      // Before the base app destroys the ImGui drawer; also cancels a running
-      // extraction and waits for its clean-up.
-      REXLOG_INFO("[doa4][SETUP] setup screen closed at shutdown");
-      CloseSetup();
-    }
-    StopSetupTestTick();  // before the dialog dies (CloseSetup stops it too; this covers a path with no dialog)
-    EndStartupSuits();  // quit while the setup screen runs an import: cancel it once, then join its waiter
-    photo_notice_.reset();  // before the base app destroys the ImGui drawer
-    net_overlay_.reset();   // likewise
-    menu_.reset();  // before the base app destroys the ImGui drawer
-    EndMenuSuits();  // after the menu (its deferred calls are guarded by it), before the runtime: cancel once, destroy, join
-    EndDoa2uImport();  // after the menu and the setup screen (they borrow it): Shutdown under its bound, join or detach, destroy
-    rex::ui::UnregisterBind("bind_doa4_diag");
-    diag_overlay_.reset();  // before the base app destroys the ImGui drawer
-    {
-      std::lock_guard<std::mutex> lk(snap_mu_);
-      snap_stop_.store(true, std::memory_order_release);
-    }
-    snap_cv_.notify_all();
-    if (snap_thread_.joinable()) snap_thread_.join();
-    extras_stop_.store(true, std::memory_order_release);
-    gfx_stop_.store(true, std::memory_order_release);
-    if (gfx_test_thread_.joinable()) gfx_test_thread_.join();
-    if (extras_thread_.joinable()) extras_thread_.join();
-  }
-  // void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {}
 
-  // The diagnostics overlay is off until F6 (bind_doa4_diag) or
-  // DOA4_DIAG_OVERLAY=1 turns it on: while any ImGui dialog exists the
-  // presenter paints from the UI thread (every guest frame waits for a UI
-  // repaint, and the UI repaints continuously), instead of presenting each
-  // frame straight from the GPU thread.
-  // The Esc menu's 13 px font (doa4_menu.h AddMenuFont), added after the SDK's own fonts (its default stays the first).
-  void OnConfigureFonts(ImFontAtlas* atlas) override { doa4::AddMenuFont(atlas); }
-  void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {
-    if (!drawer) return;
-    // PortBind (Hotkeys Task 8, HK49): each port bind's callback is also kept by name for DOA4_TEST_HOTKEY.
-    rex::ui::RegisterBind("bind_doa4_diag", "F6", "Toggle DOA4 diagnostics overlay",
-                          PortBind("bind_doa4_diag", [this, drawer] { ToggleDiagOverlay(drawer); }));
-    const char* env = std::getenv("DOA4_DIAG_OVERLAY");
-    if (env && env[0] == '1') ToggleDiagOverlay(drawer);
-    rex::ui::RegisterBind("bind_doa4_netstats", "F9", "Show the online ping and input delay",
-                          PortBind("bind_doa4_netstats", [this] { ToggleNetStats(); }));
-    rex::ui::RegisterBind("bind_doa4_fps", "F7", "Show frames per second",
-                          PortBind("bind_doa4_fps", [this] { ToggleFps(); }));
-    // Audio diagnostics: the player presses F8 when they hear the glitch; the line carries the session frame,
-    // so it lines up with the 'adiag:' lines in np_log.txt.
-    // In an online session it also asks for the trace file (np_trace.h): the last 12 s, frame by frame.
-    rex::ui::RegisterBind("bind_doa4_audiomark", "F8", "Mark a glitch in the online session log",
-                          PortBind("bind_doa4_audiomark", [] {
+  static std::unique_ptr<rex::ui::IDialog> MakeHotkeyOverlay(const char* bind_name) {
+    return std::make_unique<ActionOverlayDialog>([bind_name] {
+      if (active_app_) active_app_->InvokeHotkey(bind_name);
+    });
+  }
+
+  // Configures fonts, DOA4 hotkeys, photo service, UI/pad timers, and typing/guide listener (called from OnInit).
+  void SetUpUiAndHotkeys() {
+    if (!HasUIWindow()) return;
+    rex::ui::IUISystem* ui = FindUI();
+    doa4::AddMenuFont(&ui->GetFonts());
+
+    // Free F7 from the SDK's default achievements overlay bind so F7 belongs to DOA4's FPS counter.
+    if (rex::cvar::Query<std::string>("ui.bind.achievements") == "F7") {
+      rex::cvar::SetFlagByName("ui.bind.achievements", "");
+    }
+
+    // Register all seven DOA4 port bind callbacks (also invoked by DOA4_TEST_HOTKEY).
+    (void)PortBind("bind_doa4_diag", [this] { ToggleDiagOverlay(); });
+    (void)PortBind("bind_doa4_netstats", [this] { ToggleNetStats(); });
+    (void)PortBind("bind_doa4_fps", [this] { ToggleFps(); });
+    (void)PortBind("bind_doa4_hitboxes", [this] { ToggleHitboxOverlay(); });
+    (void)PortBind("bind_doa4_freecam", [this] { ToggleFreeCam(); });
+    doa4::freecam::runtime::ReloadSettingsFromCvars();
+    doa4::freecam::runtime::SetPhotoCallback([this] { PostToUI([this] { TakePhoto(); }); });
+    (void)PortBind("bind_doa4_audiomark", [] {
       const int32_t f = doa4::np::SessionFrame();
       if (f >= 0) {
         doa4::np::LogLine("adiag: MARK - the player pressed F8 at frame " + std::to_string(f));
@@ -2217,9 +2426,45 @@ class DeadOrAlive4App : public rex::ReXApp {
       } else {
         REXLOG_INFO("[doa4][NP] adiag: MARK - F8 pressed outside an online session");
       }
-    }));
+    });
+    (void)PortBind("bind_doa4_menu", [this] {
+      const rex::VirtualKey key = rex::ParseVirtualKey(
+          rex::cvar::Query<std::string>(doa4::hotkeys::kHotkeys[doa4::hotkeys::kMenu].cvar));
+      const bool escape_or_return = key == rex::VirtualKey::kEscape || key == rex::VirtualKey::kReturn;
+      if (doa4::pad_box::MenuKeyStandsDown(IsXamDialogOpen(), menu_.get() != nullptr, escape_or_return)) {
+        REXLOG_INFO("[doa4][UI] menu key stood down: a message box is open");
+        return;
+      }
+      ToggleMenu();
+    });
+    (void)PortBind("bind_doa4_fullscreen", [this] {
+      if (setup_ || portable_dialog_ || !HasUIWindow()) return;
+      const std::string error = ApplyScreenMode(std::nullopt);
+      if (!error.empty()) REXLOG_WARN("[doa4][UI] fullscreen hotkey: {}", error);
+    });
+    (void)PortBind("bind_doa4_photo", [this] { TakePhoto(); });
 
-    drawer_ = drawer;
+    static constexpr rex::ui::OverlayConfig kDoa4Overlays[] = {
+        {"doa4_diag", {rex::VirtualKey::kF6}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_diag"); }},
+        {"doa4_netstats", {rex::VirtualKey::kF9}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_netstats"); }},
+        {"doa4_fps", {rex::VirtualKey::kF7}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_fps"); }},
+        {"doa4_hitboxes", {rex::VirtualKey::kF10}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_hitboxes"); }},
+        {"doa4_audiomark", {rex::VirtualKey::kF8}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_audiomark"); }},
+        {"doa4_menu", {rex::VirtualKey::kEscape}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_menu"); }},
+        {"doa4_fullscreen", {rex::VirtualKey::kF11}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_fullscreen"); }},
+        {"doa4_photo", {rex::VirtualKey::kF12}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_photo"); }},
+        {"doa4_freecam", {rex::VirtualKey::kF1}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_freecam"); }},
+    };
+    if (auto added = ui->AddOverlays(kDoa4Overlays); !added) {
+      REXLOG_WARN("[doa4][UI] AddOverlays failed: {}", added.error().message);
+    }
+
+    const char* diag_env = std::getenv("DOA4_DIAG_OVERLAY");
+    if (diag_env && diag_env[0] == '1') ToggleDiagOverlay();
+    if (rex::cvar::Query<bool>("doa4_show_hitboxes") && guest_ready_) {
+      SetHitboxOverlay(true);
+    }
+
     running_scale_ = rex::cvar::Query<int32_t>("resolution_scale");
     saved_scale_ = running_scale_;
     running_frame_rate_ = rex::cvar::Query<int32_t>("unlocked_frame_rate");
@@ -2231,53 +2476,28 @@ class DeadOrAlive4App : public rex::ReXApp {
                 running_scale_, rex::cvar::Query<bool>("fullscreen"),
                 rex::cvar::Query<std::string>("swap_post_effect"),
                 rex::cvar::Query<int32_t>("anisotropic_override"));
-    // Pad boxes (spec 6.4, Review Focus 5): while a XAM message box is open and the menu is closed, Escape / Return on
-    // this bind belong to the box (ImGui sees every key first, PB1), so the bind stands down instead of opening the menu
-    // over it. With the menu open, the key still closes it. The key test reads the bind's current key with the SDK's
-    // own parse (ProcessKeyEvent's); the Guide button and the keyboard Guide key are unchanged.
-    rex::ui::RegisterBind("bind_doa4_menu", "Escape", "Toggle DOA4 menu",
-                          PortBind("bind_doa4_menu", [this] {
-      const rex::ui::VirtualKey key = rex::ui::ParseVirtualKey(
-          rex::cvar::Query<std::string>(doa4::hotkeys::kHotkeys[doa4::hotkeys::kMenu].cvar));
-      const bool escape_or_return = key == rex::ui::VirtualKey::kEscape || key == rex::ui::VirtualKey::kReturn;
-      if (doa4::pad_box::MenuKeyStandsDown(rex::kernel::xam::xeXamIsUIActive(), menu_ != nullptr, escape_or_return)) {
-        REXLOG_INFO("[doa4][UI] menu key stood down: a message box is open");
-        return;
-      }
-      ToggleMenu();
-    }));
-    // Hotkeys Task 4 (spec Part 2): fullscreen <-> windowed, through the function the Game tab's display radios call.
-    // Bind callbacks run on the UI thread (the SDK's ReXApp::OnKeyDown -> ProcessKeyEvent); the window calls are deferred.
-    rex::ui::RegisterBind("bind_doa4_fullscreen", "F11", "Toggle fullscreen / windowed",
-                          PortBind("bind_doa4_fullscreen", [this] {
-      // a setup screen is up (first run, Change game files, or the suits offer): ignored, as the menu's Escape is
-      if (setup_ || !window()) return;
-      const std::string error = ApplyScreenMode(std::nullopt);
-      if (!error.empty()) REXLOG_WARN("[doa4][UI] fullscreen hotkey: {}", error);
-    }));
+
     const char* menu_env = std::getenv("DOA4_MENU_OPEN");  // for tests
     if (menu_env && menu_env[0] == '1') {
       ToggleMenu();
-      // test hook: the tab and lock log lines come from a timer (a minimized window never paints the menu)
       menu_tick_ = std::thread([this] {
         using namespace std::chrono_literals;
         while (!menu_tick_stop_.load(std::memory_order_acquire)) {
-          app_context().CallInUIThreadDeferred([this] {
+          PostToUI([this] {
             if (menu_) menu_->PollNetState();
           });
-          // 250 ms in 25 ms slices: OnShutdown joins this thread first and must not wait a whole period (M5)
           for (int i = 0; i < 10 && !menu_tick_stop_.load(std::memory_order_acquire); ++i) {
             std::this_thread::sleep_for(25ms);
           }
         }
       });
     }
-    UpdateNetOverlay();  // the FPS line (doa4_show_fps on) from the start; the match box follows from the first UiTick
-    doa4::discord::Start();  // the Discord status (doa4_discord.h), when doa4_discord_status is on
+    UpdateNetOverlay();
+    doa4::discord::Start();
     ui_tick_ = std::thread([this] {
       using namespace std::chrono_literals;
       while (!menu_tick_stop_.load(std::memory_order_acquire)) {
-        app_context().CallInUIThreadDeferred([this] { UiTick(); });
+        PostToUI([this] { UiTick(); });
         for (int i = 0; i < 4 && !menu_tick_stop_.load(std::memory_order_acquire); ++i) {
           std::this_thread::sleep_for(25ms);
         }
@@ -2285,14 +2505,8 @@ class DeadOrAlive4App : public rex::ReXApp {
     });
     StartGfxTest();
     SetUpPhotos();
-    // Hotkeys Task 5: every bind is registered now (the SDK's three before this call, the port's seven above and in
-    // SetUpPhotos), so the saved keys go on them; then the typing gate.
+
     const std::string config_text = ReapplySavedHotkeys();
-    // Escape opening the menu cannot also be the keyboard's Start (the SDK default for keyboard-as-controller): Start's
-    // Escape becomes Return in memory, never saved, whether or not mnk_mode is on, so turning keyboard play on later
-    // cannot clash. HK31 + fix 1 (I1), decided after the re-apply (hotkeys::StartTakesReturn): while the menu is on
-    // Escape, and whatever the menu's key when the file does not set keybind_start (the unsaved SDK default is no
-    // choice; the Keyboard table showed Return before the restart). A saved Start stays; a menu on Return keeps it (K5).
     if (doa4::hotkeys::StartTakesReturn(
             config_text, rex::cvar::Query<std::string>(doa4::hotkeys::kHotkeys[doa4::hotkeys::kMenu].cvar),
             rex::cvar::Query<std::string>("keybind_start"), SameKeyName) &&
@@ -2300,24 +2514,13 @@ class DeadOrAlive4App : public rex::ReXApp {
       REXLOG_INFO("[doa4][UI] keybind_start Escape -> Return (not saved; the menu's key is {})",
                   rex::cvar::Query<std::string>(doa4::hotkeys::kHotkeys[doa4::hotkeys::kMenu].cvar));
     }
-    // Fix 1 (M7): the test save runs once every bind is registered (SetUpPhotos above), so a bind name can be saved.
     TestMenuSave();
-    if (rex::ui::Window* w = window()) {
-      typing_gate_.window = w;
-      typing_gate_.console_open = [this] { return IsConsoleOpen(); };  // protected in ReXApp: made in this member
-      // HK8: the keyboard's Guide key (UI thread, as the gate). Fix 1 (M2): no driving slot, as Escape: the keyboard has
-      // no raw pad state (only the SDL driver answers GetRawState), so the first pad pressed takes the menu over (A2).
-      typing_gate_.guide_key = [this] { ToggleMenu(); };
-      w->AddInputListener(&typing_gate_, TypingGate::kZOrder);
-      typing_gate_window_ = w;
-    }
-    // Hotkeys Task 8: the test switches (every port bind is registered now), then the 16 ms pad poll (HK9): it posts
-    // PadTick to the UI thread every 16 ms in two 8 ms slices, stops on menu_tick_stop_ and is joined in OnShutdown.
+    event_listener_guard_ = ui->AddEventListener(*this);
     SetUpTestSwitches();
     pad_tick_ = std::thread([this] {
       using namespace std::chrono_literals;
       while (!menu_tick_stop_.load(std::memory_order_acquire)) {
-        app_context().CallInUIThreadDeferred([this] { PadTick(); });
+        PostToUI([this] { PadTick(); });
         for (int i = 0; i < 2 && !menu_tick_stop_.load(std::memory_order_acquire); ++i) {
           std::this_thread::sleep_for(8ms);
         }
@@ -2325,60 +2528,98 @@ class DeadOrAlive4App : public rex::ReXApp {
     });
   }
 
-  // Hotkeys Task 8 (HK49): keeps a port bind's callback under its name (the RegisterBind call's own literal, which the
-  // np_handoff host test's bind census reads) and returns it for RegisterBind, so DOA4_TEST_HOTKEY presses a bind
-  // through the very function a key press runs.
   std::function<void()> PortBind(std::string_view name, std::function<void()> callback) {
     port_binds_[std::string(name)] = callback;
     return callback;
   }
 
-  // The InputSystem, or null before the runtime exists.
-  rex::input::InputSystem* Input() {
-    rex::Runtime* rt = runtime();
-    return rt ? dynamic_cast<rex::input::InputSystem*>(rt->input_system()) : nullptr;
+  static rex::hid::IInputSystem* Input() {
+    return REX_INTERFACE(rex::hid::IInputSystem);
   }
 
-  // HK9 (UI thread, every 16 ms): the Guide button of every pad slot, and the test switches. Reads no ImGui state (#1032):
-  // the menu draws no frame while it is closed. While the menu is open, its own draw reads the driving pad (HK50).
+  static rex::netplay::IHidTitleControl* HidControl() {
+    return REX_INTERFACE(rex::netplay::IHidTitleControl);
+  }
+
+  // HK9 (UI thread, every 16 ms): the Guide button of every pad slot, Free Camera pad input, and the test switches.
   void PadTick() {
-    using rex::X_RESULT;  // the X_ERROR_* macros name it unqualified (rex/system/xtypes.h)
-    if (menu_tick_stop_.load(std::memory_order_acquire)) return;  // OnShutdown has begun: a call posted before the join
-    rex::input::InputSystem* input = Input();
-    if (input) {
-      rex::ui::Window* w = window();
-      const bool focus = w && w->HasFocus();  // K7, P3.C4: Guide acts only while the game window has focus
+    if (menu_tick_stop_.load(std::memory_order_acquire)) return;
+    doa4::freecam::runtime::SetSessionLocked(SessionLocked());
+    rex::netplay::IHidTitleControl* hid = HidControl();
+    if (hid) {
+      rex::ui::IUISystem* ui = FindUI();
+      const bool focus = ui && ui->IsFocused();
+      std::array<bool, 4> slot_input_down{};
+      bool exit_hold_changed = false;
       for (int slot = 0; slot < 4; ++slot) {
-        rex::input::X_INPUT_STATE raw{};
-        const X_RESULT r = input->GetRawState(uint32_t(slot), &raw);
-        if (close_hold_.Holds(slot)) {  // fix 1 (I2): the close hold ends when this slot's buttons are all up (bounded)
+        const rex::netplay::RawPadReading raw = hid->GetRawPadState(uint32_t(slot));
+        if (close_hold_.Holds(slot)) {
           namespace pm = doa4::pad_menu;
-          close_hold_.Step(slot, r == X_ERROR_SUCCESS ? pm::PadRead::kOk : r == X_ERROR_BUSY ? pm::PadRead::kBusy
-                                                                                               : pm::PadRead::kGone,
-                           uint16_t(raw.gamepad.buttons));
+          const pm::PadRead status = raw.status == rex::netplay::RawPadStatus::kOk     ? pm::PadRead::kOk
+                                     : raw.status == rex::netplay::RawPadStatus::kBusy ? pm::PadRead::kBusy
+                                                                                       : pm::PadRead::kGone;
+          close_hold_.Step(slot, status, raw.state.buttons);
           if (!close_hold_.Holds(slot)) {
             PublishCloseHold();
             REXLOG_INFO("[doa4][UI] pad slot {} live again after the menu closed", slot);
           }
         }
-        if (r == X_ERROR_BUSY) continue;  // keep the last state (the watch is not stepped)
-        if (r != X_ERROR_SUCCESS) {       // HK46: unplugged: a re-plug with Guide held never toggles (HK42)
-          guide_watch_[slot] = doa4::pad_menu::GuideWatch{};
+        if (raw.status == rex::netplay::RawPadStatus::kBusy) {
+          doa4::freecam::runtime::ClearPadSample(slot, /*disconnected=*/false);
+          slot_input_down[slot] = freecam_last_pad_down_[slot];
+          if (freecam_exit_hold_[slot] > 0) {
+            if (--freecam_exit_hold_[slot] == 0) exit_hold_changed = true;
+          }
           continue;
         }
-        const bool guide = (uint16_t(raw.gamepad.buttons) & doa4::pad_menu::kGuide) != 0;
+        if (raw.status != rex::netplay::RawPadStatus::kOk) {
+          guide_watch_[slot] = doa4::pad_menu::GuideWatch{};
+          doa4::freecam::runtime::ClearPadSample(slot, /*disconnected=*/true);
+          freecam_last_pad_down_[slot] = false;
+          if (freecam_exit_hold_[slot] > 0) {
+            freecam_exit_hold_[slot] = 0;
+            exit_hold_changed = true;
+          }
+          continue;
+        }
+        const bool down_now = raw.state.buttons != 0 || raw.state.left_trigger > 30 || raw.state.right_trigger > 30;
+        slot_input_down[slot] = down_now;
+        freecam_last_pad_down_[slot] = down_now;
+        if (freecam_exit_hold_[slot] > 0) {
+          if (!down_now || --freecam_exit_hold_[slot] == 0) {
+            freecam_exit_hold_[slot] = 0;
+            exit_hold_changed = true;
+          }
+        }
+        const bool guide = (raw.state.buttons & doa4::pad_menu::kGuide) != 0;
         if (guide_watch_[slot].Step(guide, focus)) GuideToggle(slot);
+        doa4::freecam::runtime::FeedPadSample(slot, raw.state.buttons, raw.state.left_trigger,
+                                              raw.state.right_trigger, raw.state.thumb_lx,
+                                              raw.state.thumb_ly, raw.state.thumb_rx,
+                                              raw.state.thumb_ry, focus);
+      }
+      const bool freecam_now = doa4::freecam::runtime::Active();
+      if (freecam_now != freecam_was_active_) {
+        if (freecam_was_active_ && !freecam_now) {
+          for (int slot = 0; slot < 4; ++slot) {
+            if (slot_input_down[slot]) {
+              freecam_exit_hold_[slot] = doa4::pad_menu::kCloseHoldTicks;
+            }
+          }
+          SetFreeCamMouseLock(false);
+        }
+        freecam_was_active_ = freecam_now;
+        PublishCloseHold();
+      } else if (exit_hold_changed) {
+        PublishCloseHold();
       }
     }
-    TestSwitchTick(input);
+    SyncFreeCamOverlay();
+    TestSwitchTick(hid);
   }
 
-  // A Guide press edge on `slot` (A2): opens the menu driven by that pad, or closes it (a pad listen in progress is
-  // cancelled with it, HK11). The test switch's synthetic edge comes here too.
   void GuideToggle(int slot) { ToggleMenu(slot); }
 
-  // DOA4_TEST_GUIDE and DOA4_TEST_HOTKEY (HK13, test dir only; evaluated in PadTick while an online session runs, HK47).
-  // Read once here, on the UI thread.
   void SetUpTestSwitches() {
     if (test_dir_.empty()) return;
     if (const char* t = std::getenv("DOA4_TEST_GUIDE"); t && *t) {
@@ -2390,14 +2631,6 @@ class DeadOrAlive4App : public rex::ReXApp {
         REXLOG_INFO("[doa4][TEST] DOA4_TEST_GUIDE ignored: {}", t);
       }
     }
-    // Pad boxes (PB14, ruling R13): presses the XAM message boxes add to the pad slot they read, from each box's first
-    // drawn frame. Parsed here; this runs in SetupPresentation, before the runtime (and its InputSystem) exists, so the
-    // presses are kept in test_box_presses_ and handed to the InputSystem in OnPreLaunchModule (UI thread, runtime built,
-    // before the guest thread starts, so before any box can open).
-    if (const char* t = std::getenv("DOA4_TEST_BOX"); t && *t) {
-      test_box_presses_ = rex::input::box::ParseTestPresses(t);
-      if (!test_box_presses_) REXLOG_INFO("[doa4][TEST] DOA4_TEST_BOX ignored: {}", t);
-    }
     if (const char* t = std::getenv("DOA4_TEST_HOTKEY"); t && *t) {
       const std::optional<std::vector<doa4::hotkeys::HotkeyPress>> presses = doa4::hotkeys::ParseTestHotkey(t);
       if (!presses) {
@@ -2406,7 +2639,7 @@ class DeadOrAlive4App : public rex::ReXApp {
         for (const doa4::hotkeys::HotkeyPress& p : *presses) {
           if (port_binds_.count(p.name)) {
             test_hotkeys_.push_back(TestHotkeyPress{p, false});
-          } else {  // HK49: the port's own binds only
+          } else {
             REXLOG_INFO("[doa4][TEST] DOA4_TEST_HOTKEY ignored: {}@{}", p.name, p.frame);
           }
         }
@@ -2414,24 +2647,22 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
   }
 
-  // HK47: each switch event fires at the first tick whose session frame is >= its frame, once. UI thread.
-  void TestSwitchTick(rex::input::InputSystem* input) {
+  void TestSwitchTick(rex::netplay::IHidTitleControl* hid) {
     if (!test_guide_ && test_hotkeys_.empty()) return;
-    // the session ended (Leave, abort, the end of the fight's session): the inject goes off with it (#0868)
     if (test_inject_on_.load(std::memory_order_acquire) && !doa4::np::Active()) ClearTestInject("the session ended");
     if (test_dir_.empty() || !InOnlineSession()) return;
     const int32_t frame = doa4::np::LastTiming().frame;
     if (test_guide_) {
       const doa4::pad_menu::TestGuideStep step = test_guide_->Step(frame);
-      if (step.inject == doa4::pad_menu::Inject::kOn && input && doa4::np::Active()) {
-        input->SetTestButtons(kTestGuideBits);  // HK39: Guide plus 0x0800 (no Xbox 360 pad control uses it)
+      if (step.inject == doa4::pad_menu::Inject::kOn && hid && doa4::np::Active()) {
+        hid->SetTestButtons(kTestGuideBits);
         test_inject_on_.store(true, std::memory_order_release);
         TestLine("[doa4][TEST] guide inject on at frame " + std::to_string(frame));
       } else if (step.inject == doa4::pad_menu::Inject::kOff && ClearTestInject("")) {
         TestLine("[doa4][TEST] guide inject off at frame " + std::to_string(frame));
       }
       if (step.toggle) {
-        GuideToggle(0);  // the same toggle as a pad's Guide edge
+        GuideToggle(0);
         TestLine("[doa4][TEST] guide toggle at frame " + std::to_string(frame) + " -> " + (menu_ ? "open" : "closed"));
       }
     }
@@ -2443,13 +2674,10 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
   }
 
-  // Seam writer (#0868): the inject's bits back to 0. Called at the inject's end, when the session ends, at every relaunch
-  // and in OnShutdown; `why` non-empty logs the forced end. Does nothing without DOA4_TEST_GUIDE. Returns whether the
-  // inject was on.
   bool ClearTestInject(const char* why) {
     if (!test_guide_) return false;
     const bool was_on = test_inject_on_.exchange(false, std::memory_order_acq_rel);
-    if (rex::input::InputSystem* input = Input()) input->SetTestButtons(0);
+    if (rex::netplay::IHidTitleControl* hid = HidControl()) hid->SetTestButtons(0);
     if (was_on && why && *why) {
       TestLine(std::string("[doa4][TEST] guide inject off at frame ") + std::to_string(doa4::np::SessionFrame()) +
                " (" + why + ")");
@@ -2457,28 +2685,19 @@ class DeadOrAlive4App : public rex::ReXApp {
     return was_on;
   }
 
-  // A [doa4][TEST] line: the game log, and np_log while a session runs (the pair harness reads both).
   static void TestLine(const std::string& line) {
     REXLOG_INFO("{}", line);
     if (doa4::np::Active()) doa4::np::LogLine(line);
   }
 
-  // Hotkeys Task 5 (spec P1.C1, HK16): the SDK applies dead_or_alive_4.toml before the binds exist, so a bind registered
-  // later starts at its default. The file is read once here (missing = nothing to apply) and each of the ten hotkeys'
-  // saved values is set as the text the SDK would have applied (hotkeys::SavedValues; the later of two values for one
-  // name wins, as in the SDK). The menu row keeps Escape unless its value is a key name and not a mouse button
-  // (hotkeys::MenuKeyAtStart). Then HK2: guide_button on, unless the file sets it (set, never saved). UI thread; nothing
-  // else writes the file at start in parallel (every start-up writer runs on this thread, before this call).
-  // HK19's same_key, as the menu's Tables use it (doa4_menu.cpp SameKeyName): one key when both names parse to one key.
   static bool SameKeyName(std::string_view a, std::string_view b) {
     return doa4::hotkeys::SameKey(a, b, [](std::string_view name) -> std::optional<int> {
-      const rex::ui::VirtualKey vk = rex::ui::ParseVirtualKey(name);
-      if (vk == rex::ui::VirtualKey::kNone) return std::nullopt;
+      const rex::VirtualKey vk = rex::ParseVirtualKey(name);
+      if (vk == rex::VirtualKey::kNone) return std::nullopt;
       return static_cast<int>(vk);
     });
   }
 
-  // Returns the file's text as read ("" when missing), for the Start rule after it (fix 1, I1).
   std::string ReapplySavedHotkeys() {
     std::string text;
     {
@@ -2491,8 +2710,6 @@ class DeadOrAlive4App : public rex::ReXApp {
     const std::vector<doa4::hotkeys::SavedValue> values = doa4::hotkeys::SavedValues(text, names, &notes);
     for (const std::string& note : notes) REXLOG_INFO("[doa4][UI] {}", note);
     const std::string_view menu_cvar = doa4::hotkeys::kHotkeys[doa4::hotkeys::kMenu].cvar;
-    // Fix 1 (M1): the menu's value goes last (its last value, the one the SDK kept), so MenuKeyAtStart sees the other
-    // rows as the re-apply left them: a key another bind holds would fire that bind (registered first), not the menu.
     std::vector<doa4::hotkeys::SavedValue> ordered;
     std::optional<doa4::hotkeys::SavedValue> menu_value;
     for (const doa4::hotkeys::SavedValue& v : values) {
@@ -2514,13 +2731,13 @@ class DeadOrAlive4App : public rex::ReXApp {
                               rex::cvar::Query<std::string>(doa4::hotkeys::kHotkeys[i].cvar));
         }
         value = doa4::hotkeys::MenuKeyAtStart(
-            v.text, [](std::string_view n) { return rex::ui::ParseVirtualKey(n) != rex::ui::VirtualKey::kNone; }, &why,
+            v.text, [](std::string_view n) { return rex::ParseVirtualKey(n) != rex::VirtualKey::kNone; }, &why,
             others, SameKeyName);
       }
       if (!rex::cvar::SetFlagByName(v.name, value)) {
         REXLOG_WARN("[doa4][UI] hotkey {}: could not set {}", v.name, value);
       } else if (!why.empty()) {
-        REXLOG_INFO("[doa4][UI] hotkeys: {}", why);  // the menu keeps Escape (set again: a later value replaces an earlier)
+        REXLOG_INFO("[doa4][UI] hotkeys: {}", why);
       } else {
         REXLOG_INFO("[doa4][UI] hotkey {} = {} (saved)", v.name, value);
       }
@@ -2560,17 +2777,12 @@ class DeadOrAlive4App : public rex::ReXApp {
         REXLOG_INFO("[doa4][PHOTO] {} ({})", result.text,
                     doa4::photo::PathText(result.path.parent_path()));
       }
-      app_context().CallInUIThreadDeferred([this, result] { ShowPhotoNotice(result); });
+      PostToUI([this, result] { ShowPhotoNotice(result); });
     };
     photo_ = std::make_unique<doa4::photo::Service>(std::move(hooks));
-    rex::ui::RegisterBind("bind_doa4_photo", "F12", "Save a full-quality photo",
-                          PortBind("bind_doa4_photo", [this] { TakePhoto(); }));
     StartPhotoTest();
   }
 
-  // Full-quality copies of in-game snapshots: the guest-swap hook
-  // (doa4_photo_hook.cpp) calls the watcher after every guest swap. Installed
-  // before the guest runs so its swap count matches the GPU's from the start.
   void SetUpSnapshotWatcher() {
     doa4::photo::SnapshotWatcher::Hooks hooks;
     hooks.gpu_swaps = [this]() -> uint32_t {
@@ -2604,12 +2816,9 @@ class DeadOrAlive4App : public rex::ReXApp {
   // The game's frame after the render scale and FXAA, before the window
   // downscale and any overlay. Callable from any thread.
   bool CaptureFrame(doa4::photo::Image* image) {
-    rex::Runtime* rt = runtime();
-    auto* graphics = rt ? dynamic_cast<rex::graphics::GraphicsSystem*>(rt->graphics_system())
-                        : nullptr;
-    rex::ui::Presenter* presenter = graphics ? graphics->presenter() : nullptr;
-    rex::ui::RawImage raw;
-    if (!presenter || !presenter->CaptureGuestOutput(raw)) return false;
+    auto* xenos = REX_INTERFACE(rex::gpu::IXenosTitleControl);
+    rex::gpu::CapturedFrame raw;
+    if (!xenos || !xenos->CaptureGuestOutput(raw)) return false;
     if (raw.stride != size_t(raw.width) * 4 ||
         raw.data.size() != size_t(raw.width) * raw.height * 4) {
       return false;
@@ -2633,27 +2842,20 @@ class DeadOrAlive4App : public rex::ReXApp {
   }
 
   void ShowPhotoNotice(const doa4::photo::Result& result) {
-    if (photo_closing_.load(std::memory_order_acquire) || !drawer_) return;
-    photo_notice_.reset();
+    if (photo_closing_.load(std::memory_order_acquire) || !HasUIWindow()) return;
+    rex::ui::IUISystem* ui = FindUI();
+    photo_notice_.Reset();
     const uint64_t serial = result.serial;
-    photo_notice_ = std::make_unique<doa4::PhotoNotice>(
-        drawer_, result.text, result.error, [this, serial] {
-          app_context().CallInUIThreadDeferred([this, serial] {
-            // Only the notice this callback belongs to: a newer one may have
-            // replaced it.
-            if (photo_notice_serial_ == serial) photo_notice_.reset();
+    photo_notice_.Attach(ui, std::make_unique<doa4::PhotoNotice>(
+        ui, result.text, result.error, [this, serial] {
+          PostToUI([this, serial] {
+            if (photo_notice_serial_ == serial) photo_notice_.Reset();
           });
-        });
+        }));
     photo_notice_serial_ = serial;
   }
 
-  // DOA4_PHOTO_TEST=hotkey: take a photo on the UI thread through TakePhoto,
-  // as F12 does, 20, 40, 60 and 80 s after start (the first seconds of attract
-  // mode are black logo screens). For runtime checks only.
   void StartPhotoTest() {
-    // DOA4_SUITS_PHOTOS=<start ds>:<every ds>:<count> (deciseconds): a burst of photos on the UI
-    // thread through TakePhoto, for the swimsuit runs (ported from the stage-0 probe's
-    // DOA4_SWIM_PHOTOS_DS). For runtime checks only.
     if (const char* suits_photos = std::getenv("DOA4_SUITS_PHOTOS")) {
       int start = 0, every = 0, count = 0;
       if (std::sscanf(suits_photos, "%d:%d:%d", &start, &every, &count) == 3 && every > 0 &&
@@ -2668,7 +2870,7 @@ class DeadOrAlive4App : public rex::ReXApp {
             }
             if (photo_stop_.load(std::memory_order_acquire)) return;
             REXLOG_INFO("[doa4][SUITS] test: photo {} of {}", shot + 1, count);
-            app_context().CallInUIThreadDeferred([this] { TakePhoto(); });
+            PostToUI([this] { TakePhoto(); });
           }
         });
         return;
@@ -2684,35 +2886,25 @@ class DeadOrAlive4App : public rex::ReXApp {
           std::this_thread::sleep_for(100ms);
         }
         if (photo_stop_.load(std::memory_order_acquire)) return;
-        app_context().CallInUIThreadDeferred([this] { TakePhoto(); });
+        PostToUI([this] { TakePhoto(); });
       }
     });
   }
 
-  // Live anti-aliasing switch, for the menu and DOA4_GFX_TEST: the SDK reads
-  // swap_post_effect only at start, so hand the new value to the GPU thread
-  // (CommandProcessor::SetDesiredSwapPostEffect; applied at the next swap).
+  // Live anti-aliasing switch, for the menu and DOA4_GFX_TEST.
   void SetPostEffect(int index) {
-    using Effect = rex::graphics::CommandProcessor::SwapPostEffect;
-    static constexpr Effect kEffects[] = {Effect::kNone, Effect::kFxaa, Effect::kFxaaExtreme};
     if (index < 0 || index >= int(doa4::graphics::kAntiAliasing.size())) return;
     const char* value = doa4::graphics::kAntiAliasing[index].value;
-    rex::Runtime* rt = runtime();
-    auto* graphics = rt ? dynamic_cast<rex::graphics::GraphicsSystem*>(rt->graphics_system())
-                        : nullptr;
-    rex::graphics::CommandProcessor* processor = graphics ? graphics->command_processor() : nullptr;
-    if (!processor) {
+    auto* xenos = REX_INTERFACE(rex::gpu::IXenosTitleControl);
+    if (!xenos) {
       REXLOG_WARN("[doa4][GFX] post effect -> {}: no graphics system; applies at the next start",
                   value);
       return;
     }
-    processor->SetDesiredSwapPostEffect(kEffects[index]);
+    xenos->SetSwapPostEffect(value);
     REXLOG_INFO("[doa4][GFX] post effect -> {}", value);
   }
 
-  // DOA4_GFX_TEST=cycle: 20 s after start, switch FXAA, FXAA Extreme, Off two
-  // seconds apart on the UI thread, through SetPostEffect as the menu does.
-  // For runtime checks only.
   void StartGfxTest() {
     const char* env = std::getenv("DOA4_GFX_TEST");
     if (!env || std::string_view(env) != "cycle") return;
@@ -2727,7 +2919,7 @@ class DeadOrAlive4App : public rex::ReXApp {
       };
       if (!nap(200)) return;
       for (int index : {1, 2, 0}) {
-        app_context().CallInUIThreadDeferred([this, index] { SetPostEffect(index); });
+        PostToUI([this, index] { SetPostEffect(index); });
         if (!nap(20)) return;
       }
     });
@@ -2759,29 +2951,19 @@ class DeadOrAlive4App : public rex::ReXApp {
   // doa4_fullscreen_last are saved through SetPresentationSetting, all three tried. Returns the first failure's text.
   std::string ApplyScreenMode(std::optional<doa4::display::ScreenMode> pick) {
     using doa4::display::ScreenMode;
-    rex::ui::Window* w = window();
-    if (!w) return "Could not change the screen mode: no window.";
+    rex::ui::IUISystem* ui = FindUI();
+    if (!ui || !ui->HasWindow()) return "Could not change the screen mode: no window.";
+    const bool cur_fs = ui->GetSettings().fullscreen.Get();
+    const bool cur_excl = ui->GetSettings().fullscreen_exclusive.Get();
     const doa4::display::ScreenStep step = doa4::display::StepScreenMode(
-        pick, w->IsFullscreen(), w->IsFullscreenExclusive(), w->IsFullscreenExclusiveActive(),
+        pick, cur_fs, cur_excl, cur_fs && cur_excl,
         rex::cvar::Query<std::string>("doa4_fullscreen_last"), doa4::kExclusiveFullscreenSupported);
     if (!step.change) return {};
     const bool fs = step.target != ScreenMode::kWindowed;
     const bool exclusive = step.target == ScreenMode::kExclusive;
-    if (exclusive) {
-      // Fullscreen first, then the wish: the window is in fullscreen when the exclusive entry is posted.
-      app_context().CallInUIThreadDeferred([w] {
-        w->SetFullscreen(true);
-        w->SetFullscreenExclusive(true);
-      });
-    } else {
-      // The wish first, so leaving exclusive (SetFullscreen(false) leaves it itself) or entering fullscreen is as asked.
-      app_context().CallInUIThreadDeferred([w, fs] {
-        w->SetFullscreenExclusive(false);
-        w->SetFullscreen(fs);
-      });
-    }
     REXLOG_INFO("[doa4][UI] screen mode -> {} ({})",
                 exclusive ? "exclusive" : fs ? "borderless" : "windowed", pick ? "menu" : "hotkey");
+    // In v0.13 UISystem::WatchWindowSettings watches ui.fullscreen and ui.fullscreen_exclusive and applies them live.
     std::string error = SetPresentationSetting("fullscreen", fs ? "true" : "false", false);
     std::string next = SetPresentationSetting("fullscreen_exclusive", exclusive ? "true" : "false", false);
     if (error.empty()) error = std::move(next);
@@ -2792,41 +2974,33 @@ class DeadOrAlive4App : public rex::ReXApp {
     return error;
   }
 
-  // `pad_slot`: the pad slot whose Guide button asked; that pad drives the menu it opens (MenuHost::opened_by_pad), and
-  // a close by it holds that pad neutral until released (I2). Escape, the keyboard's Guide key (fix 1, M2) and the
-  // test hooks pass nothing.
   void ToggleMenu(std::optional<int> pad_slot = std::nullopt) {
-    if (setup_) return;  // the setup screen is up: nothing else to show yet
+    if (setup_ || portable_dialog_) return;  // a pre-launch screen is up: nothing else to show yet
     if (menu_) {
-      // a pad listen in progress ends with the menu (HK11): nothing was assigned. A Guide press holds its pad (I2).
       CloseMenu(pad_slot ? CloseRoute::kGuide : CloseRoute::kKeyOrMouse, pad_slot);
       return;
     }
-    if (!drawer_ || !window()) return;
-    close_hold_.Clear();  // fix 1 (I2): an opening blocks the guest's input anyway; the next close decides again
+    if (!HasUIWindow()) return;
+    rex::ui::IUISystem* ui = FindUI();
+    close_hold_.Clear();
     PublishCloseHold();
     doa4::MenuHost host;
     host.opened_by_pad = pad_slot;
-    host.window = window();
     host.dialog_owner = OwnerWindow();
-    host.config_path = rex::filesystem::GetExecutableFolder() / (GetName() + ".toml");
+    host.config_path = ConfigPath();
     host.running_scale = running_scale_;
     host.saved_scale = &saved_scale_;
     host.running_frame_rate = running_frame_rate_;
     host.saved_frame_rate = &saved_frame_rate_;
     host.running_speakers = running_speakers_;
     host.saved_speakers = &saved_speakers_;
-    host.input = [this]() -> rex::input::InputSystem* {
-      rex::Runtime* rt = runtime();
-      return rt ? dynamic_cast<rex::input::InputSystem*>(rt->input_system()) : nullptr;
-    };
+    host.hid = [] { return HidControl(); };
+    host.request_close = [] { rex::app::RequestShutdown(0); };
     host.note_saved = [this](std::string_view key, std::string_view value_literal) {
       NoteSessionLocalSave(key, value_literal);
     };
-    host.defer = [this](std::function<void()> fn) {
-      app_context().CallInUIThreadDeferred(std::move(fn));
-    };
-    host.close_menu = [this] { CloseMenu(CloseRoute::kMenuControl); };  // Close and the controls that close the menu
+    host.defer = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
+    host.close_menu = [this] { CloseMenu(CloseRoute::kMenuControl); };
     host.set_post_effect = [this](int index) { SetPostEffect(index); };
     host.set_screen_mode = [this](std::optional<doa4::display::ScreenMode> pick) { return ApplyScreenMode(pick); };
     host.set_presentation = [this](std::string_view name, std::string_view value, bool quote) {
@@ -2836,11 +3010,11 @@ class DeadOrAlive4App : public rex::ReXApp {
     host.photo_default_dir = doa4::photo::DefaultPhotoDir();
     if (host.photo_default_dir.empty()) host.photo_default_dir = UserData() / "photos";
     host.guest = guest_ready_ ? &guest_ : nullptr;
-    host.running_alpha152 = [this]() -> std::optional<bool> {  // read when drawn: this menu may be built before the load
+    host.running_alpha152 = [this]() -> std::optional<bool> {
       const int running = running_alpha152_.load(std::memory_order_acquire);
       return running < 0 ? std::nullopt : std::optional<bool>(running != 0);
     };
-    host.extras_copies_at_start = [this]() -> int {  // read when drawn, as running_alpha152: -1 until the build has run
+    host.extras_copies_at_start = [this]() -> int {
       return extras_copies_at_start_.load(std::memory_order_acquire);
     };
     host.rpo_in_room = [] { return doa4::rpo::live::CurrentSid() != 0; };
@@ -2850,24 +3024,24 @@ class DeadOrAlive4App : public rex::ReXApp {
     host.suits_summary = suits_status_.Summary();
     host.suits_notes = suits_status_.skipped;
     host.suits_import = EnsureMenuSuitsFlow();
-    host.suits_import_info = [this] {  // read when used: this menu may be built before the paths and the runtime exist
+    host.suits_import_info = [this] {
       doa4::MenuHost::SuitsImportInfo info;
       info.game_root = SuitsGameRoot();
-      info.user_data = user_data_;  // the resolved folder (OnFinalizePaths); empty until then, never the SDK default
+      info.user_data = user_data_;
       info.loaded = !suits_status_.suits.empty();
       info.note = !suits_swap_problem_.empty() ? suits_swap_problem_
                                                : doa4::suits_import::ReimportNote(suits_status_.converter);
       return info;
     };
-    host.doa2u_import = EnsureDoa2uFlow();  // the DOA2U section, after X2's (one-pick spec 4.6)
-    host.doa2u_lobby = Doa2uLobby();        // its Start only in a lobby process (5b fix 1, M6)
-    host.doa2u_import_info = [this] { return Doa2uMenuInfo(); };  // read when used; the notes are computed once
+    host.doa2u_import = EnsureDoa2uFlow();
+    host.doa2u_lobby = Doa2uLobby();
+    host.doa2u_import_info = [this] { return Doa2uMenuInfo(); };
     host.save_dir = SaveFolder();
     host.backup_root = BackupFolder();
     host.extras = &extras_;
+    host.set_hitboxes = [this](bool on) { SetHitboxOverlay(on); };
     host.exclusive_modes = &exclusive_modes_;
     host.refuse = [this](std::string_view action, std::string* status) {
-      // the same predicate as the Extras controls' disabled state (online_view::LockedInSession)
       return doa4::online_view::Refuse(doa4::online_view::Control::kExtras, SessionLocked(), action, status,
                                        [](const std::string& line) { REXLOG_INFO("{}", line); });
     };
@@ -2898,14 +3072,51 @@ class DeadOrAlive4App : public rex::ReXApp {
       RefreshMatchBox();
       UpdateNetOverlay();
     };
-    // Check for Updates: a press while a self-built game has been offered a release is the confirming second press
     host.online.check_updates = [this] { doa4::updater::Start(UpdateRequest(doa4::updater::OfferPending())); };
+    host.exe_dir = ExeFolder();
     host.game_files = game_files_;
     host.game_files_from_command_line = game_files_from_command_line_;
     host.user_data = UserData();
     host.change_game_files = [this] { ChangeGameFiles(); };
-    menu_ = std::make_unique<doa4::MenuDialog>(drawer_, std::move(host));
+    {
+      doa4::portable::MergePlanInputs pin;
+      pin.exe_dir = host.exe_dir;
+      pin.exe_writable = doa4::portable::IsDirWritable(pin.exe_dir);
+      pin.user_data = host.user_data;
+      pin.user_data_from_cli = (user_data_source_ == doa4::gamefiles::UserDataSource::kCommandLine);
+      pin.game_files = host.game_files;
+      pin.game_files_from_cli = host.game_files_from_command_line;
+      pin.prompt_done = false;
+      pin.merge_pending = true;
+      pin.suppressed = (doa4::launcher::Detected(std::getenv("RECOMPLAUNCHER")) ||
+                        std::getenv("DOA4_NP") != nullptr ||
+                        std::getenv("DOA4_SETUP_TEST") != nullptr);
+      pin.measure_sizes = false;
+      host.can_move_portable = doa4::portable::PlanMerge(pin).should_prompt_at_startup;
+    }
+    host.move_portable = [this]() -> std::string {
+      const std::string save_err =
+          doa4::SaveTomlKey(ConfigPath(), "doa4_portable_merge_pending", "true");
+      if (!save_err.empty()) {
+        REXLOG_WARN("[doa4][PORTABLE] could not save doa4_portable_merge_pending: {}", save_err);
+        return "Could not save settings: " + save_err;
+      }
+      rex::cvar::SetFlagByName("doa4_portable_merge_pending", "true");
+      std::string err;
+      if (!RelaunchGame(nullptr, false, &err)) {
+        REXLOG_ERROR("[doa4][PORTABLE] relaunch for portable merge failed: {}", err);
+        (void)doa4::SaveTomlKey(ConfigPath(), "doa4_portable_merge_pending", "false");
+        rex::cvar::SetFlagByName("doa4_portable_merge_pending", "false");
+        return "Restart failed (" + err + ").";
+      }
+      REXLOG_INFO("[doa4][PORTABLE] restarting into portable folder merge screen");
+      rex::app::RequestShutdown(0);
+      return {};
+    };
+    menu_.Attach(ui, std::make_unique<doa4::MenuDialog>(ui, std::move(host)));
     menu_open_.store(true, std::memory_order_release);
+    doa4::freecam::runtime::SetMenuSuspended(true);
+    SetFreeCamMouseLock(false);
     if (pad_slot) {
       REXLOG_INFO("[doa4][UI] menu opened (Guide, pad slot {})", *pad_slot);
     } else {
@@ -2913,24 +3124,19 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
   }
 
-  // Fix 1 (I2): how the menu is being closed. kKeyOrMouse: Escape, the keyboard's Guide key, the test hooks;
-  // kGuide: a pad's Guide press (`guide_slot`); kMenuControl: a control in the menu (Close, Change game files, ...),
-  // which a pad's A, a key or a click can press: MenuDialog::PadPressNow tells.
   enum class CloseRoute { kKeyOrMouse, kGuide, kMenuControl };
 
   void CloseMenu(CloseRoute route = CloseRoute::kKeyOrMouse, std::optional<int> guide_slot = std::nullopt) {
     if (!menu_) return;
-    // I2: the pad whose press closes the menu still holds it down; that slot stays neutral to the guest until all its
-    // buttons are up (pad_menu::CloseHold, stepped in PadTick, read by OnHoldsGuestUser).
     std::optional<int> slot;
     uint16_t buttons = 0;
     if (route == CloseRoute::kGuide && guide_slot) {
-      using rex::X_RESULT;  // the X_ERROR_* macros name it unqualified (rex/system/xtypes.h)
       slot = guide_slot;
-      rex::input::X_INPUT_STATE raw{};
-      rex::input::InputSystem* input = Input();
-      if (input && input->GetRawState(uint32_t(*slot), &raw) == X_ERROR_SUCCESS) {
-        buttons = uint16_t(raw.gamepad.buttons);
+      if (rex::netplay::IHidTitleControl* hid = HidControl()) {
+        const rex::netplay::RawPadReading raw = hid->GetRawPadState(uint32_t(*slot));
+        if (raw.status == rex::netplay::RawPadStatus::kOk) {
+          buttons = raw.state.buttons;
+        }
       }
     } else if (route == CloseRoute::kMenuControl) {
       if (const std::optional<doa4::MenuDialog::PadPress> p = menu_->PadPressNow()) {
@@ -2940,8 +3146,12 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
     close_hold_.Start(slot ? doa4::pad_menu::CloseBy::kPad : doa4::pad_menu::CloseBy::kKeyboardOrMouse, slot, buttons);
     PublishCloseHold();
+    if (!slot) {
+      if (rex::netplay::IHidTitleControl* hid = HidControl()) hid->HoldKeysDownNow();
+    }
     menu_open_.store(false, std::memory_order_release);
-    menu_.reset();
+    doa4::freecam::runtime::SetMenuSuspended(false);
+    menu_.Reset();
     if (slot && close_hold_.Holds(*slot)) {
       REXLOG_INFO("[doa4][UI] menu closed (pad slot {} held neutral until its buttons 0x{:04X} are up)", *slot, buttons);
     } else {
@@ -2949,63 +3159,99 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
   }
 
-  // I2: close_hold_ (UI thread) to the flags the guest's input reads use.
   void PublishCloseHold() {
-    for (int s = 0; s < 4; ++s) close_hold_flags_[s].store(close_hold_.Holds(s), std::memory_order_release);
+    if (rex::netplay::IHidTitleControl* hid = HidControl()) {
+      const bool fc = doa4::freecam::runtime::Active();
+      for (int s = 0; s < 4; ++s) {
+        hid->SetUserNeutralHold(uint32_t(s), close_hold_.Holds(s) || freecam_exit_hold_[s] > 0 || fc);
+      }
+    }
   }
 
-  // The game sees an untouched controller and keyboard while the menu is open
-  // (the button pressed to remap something must not also act in the game).
-  // Called from the guest's input polls: reads only the atomic.
-  bool OnBlocksGuestInput() override {
-    return menu_open_.load(std::memory_order_acquire) ||
-           setup_open_.load(std::memory_order_acquire);
+  void SetFreeCamMouseLock(bool locked) {
+    if (locked == freecam_rmb_down_) return;
+    freecam_rmb_down_ = locked;
+    if (!locked) {
+      freecam_has_mouse_pos_ = false;
+      cursor_action_ = static_cast<doa4::display::CursorAction>(-1);
+      if (rex::hid::IInputSystem* input = Input()) {
+        input->SetPointerMode(rex::PointerMode::kFree);
+      }
+      UpdateCursor();
+      return;
+    }
+    if (rex::hid::IInputSystem* input = Input()) {
+      input->SetPointerMode(rex::PointerMode::kLocked);
+    }
   }
 
-  // Fix 1 (I2): the slot whose pad press closed the menu, until its buttons are up (bounded, pad_menu::CloseHold).
-  // InputSystem::GetState asks it for every user, offline (the guest's XamInputGetState) and online (ReadLocalPad's
-  // GetState(0), what this player sends as its own input). Any thread: reads only the atomics.
-  bool OnHoldsGuestUser(uint32_t user_index) override {
-    return user_index < 4 && close_hold_flags_[user_index].load(std::memory_order_acquire);
+  void ToggleFreeCam() {
+    if (setup_ || portable_dialog_ || !guest_ready_ || menu_open_.load(std::memory_order_acquire)) return;
+    doa4::freecam::runtime::SetSessionLocked(SessionLocked());
+    (void)doa4::freecam::runtime::ToggleFromHotkey();
+    if (!doa4::freecam::runtime::Active()) SetFreeCamMouseLock(false);
+    PublishCloseHold();
+    SyncFreeCamOverlay();
   }
 
-  // Pad boxes (spec 3): B / Esc does nothing on the save-setup boxes (Select a Device, Sign In: the player picks a button);
-  // every other box keeps the SDK default. Guest thread (any thread): reads only the title it is given.
-  rex::input::box::BackAnswer OnMessageBoxBack(const rex::input::box::BoxInfo& info) override {
-    return doa4::pad_box::IsSaveSetupTitle(info.title) ? rex::input::box::BackAnswer::Nothing()
-                                                       : rex::input::box::BackAnswer::Default();
+  void SyncFreeCamOverlay() {
+    const auto snap = doa4::freecam::runtime::GetHudSnapshot();
+    const bool want = snap.active && snap.hud_visible && !menu_open_.load(std::memory_order_acquire) && HasUIWindow();
+    if (!want) {
+      if (freecam_overlay_) freecam_overlay_.Reset();
+      return;
+    }
+    if (!freecam_overlay_) {
+      if (rex::ui::IUISystem* ui = FindUI()) {
+        freecam_overlay_.Attach(ui, std::make_unique<doa4::FreeCamOverlayDialog>(ui));
+      }
+    }
   }
 
-  // Pad boxes (PB17, PB18): the Esc menu or a setup screen is over the XAM boxes, so they wait for it. Any thread: reads
-  // only the atomics.
-  bool OnAppMenuOpen() override {
-    return menu_open_.load(std::memory_order_acquire) || setup_open_.load(std::memory_order_acquire);
-  }
-
-  void ToggleDiagOverlay(rex::ui::ImGuiDrawer* drawer) {
+  void ToggleDiagOverlay() {
     if (diag_overlay_) {
-      diag_overlay_.reset();
+      diag_overlay_.Reset();
       doa4_set_fiber_beat_enabled(false);
       REXLOG_INFO("[doa4][UI] DiagOverlayDialog closed");
-    } else {
+    } else if (HasUIWindow()) {
+      rex::ui::IUISystem* ui = FindUI();
       doa4_set_fiber_beat_enabled(true);
-      diag_overlay_ = std::make_unique<doa4::DiagOverlayDialog>(drawer);
+      diag_overlay_.Attach(ui, std::make_unique<doa4::DiagOverlayDialog>(ui));
       REXLOG_INFO("[doa4][UI] DiagOverlayDialog attached");
     }
   }
 
-  // Task 2b (the user, 2026-11-22: controller settings changed online must save): the menu reports each save it wrote;
-  // only the player's own controller keys are kept. Recorded in every process (cheap); only a session process restores.
+  void SetHitboxOverlay(bool enabled) {
+    if (!enabled) {
+      if (hitbox_overlay_) {
+        hitbox_overlay_.Reset();
+        REXLOG_INFO("[doa4][UI] HitboxOverlayDialog closed");
+      }
+      return;
+    }
+    if (!guest_ready_ || !HasUIWindow()) return;
+    if (!hitbox_overlay_) {
+      rex::ui::IUISystem* ui = FindUI();
+      hitbox_overlay_.Attach(ui, std::make_unique<doa4::HitboxOverlayDialog>(ui, &guest_));
+      REXLOG_INFO("[doa4][UI] HitboxOverlayDialog attached");
+    }
+  }
+
+  // F10: live hitboxes/hurtboxes overlay (in memory only; the Game tab checkbox saves the setting).
+  void ToggleHitboxOverlay() {
+    if (setup_ || portable_dialog_ || !guest_ready_) return;
+    const bool now = !rex::cvar::Query<bool>("doa4_show_hitboxes");
+    rex::cvar::SetFlagByName("doa4_show_hitboxes", now ? "true" : "false");
+    SetHitboxOverlay(now);
+    REXLOG_INFO("[doa4][UI] F10: hitbox overlay {}", now ? "on" : "off");
+  }
+
   void NoteSessionLocalSave(std::string_view key, std::string_view value_literal) {
     if (!doa4::np::handoff::IsSessionLocalKey(key)) return;
     std::lock_guard<std::mutex> lock(session_saves_mutex_);
     session_saves_.emplace_back(std::string(key), std::string(value_literal));
   }
 
-  // DOA4_NP_TEST_MENU_SAVE=<name>=<value> (test dir only, a session process, after the host's settings are applied): the
-  // save the Esc menu's SetAndSave makes (the cvar, the config line, NoteSessionLocalSave), standing in for a player's
-  // click during a session, so a two-copy run can show Task 2b's keep (or, for another key, the restore). Amendment B2:
-  // a value written "..." is a TOML string (the cvar gets it without the quotes); hotkeys::ParseTestMenuSave splits it.
   void TestMenuSave() {
     if (test_dir_.empty() || !session_) return;
     const char* t = std::getenv("DOA4_NP_TEST_MENU_SAVE");
@@ -3016,8 +3262,6 @@ class DeadOrAlive4App : public rex::ReXApp {
         rex::cvar::SetFlagByName(s->name, s->flag_value) ? std::string() : std::string("the cvar refused it");
     if (error.empty()) error = doa4::SaveTomlKey(ConfigPath(), s->name, s->toml_value);
     if (error.empty()) NoteSessionLocalSave(s->name, s->toml_value);
-    // Fix 1 (M7): this runs in OnCreateDialogs, after np::Start opened np_log (OnPostLoadXexImage), so a running
-    // session gets the line directly; EarlyLog's lines are only written when np_log opens.
     const std::string line =
         "[doa4][NET] test: menu save " + s->name + " = " + s->toml_value + (error.empty() ? "" : ": " + error);
     if (doa4::np::Active()) {
@@ -3027,10 +3271,6 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
   }
 
-  // Carry 2b: a session applies the host's guest settings to the cvars; nothing may save them into the player's config
-  // (the settings overlay's "Save to config", a menu save). The file must be byte-identical after the session: if it is
-  // not, the snapshot taken at OnPostInitLogging is written back and a WARN line goes to np_log (the harness fails it).
-  // Task 2b: the exception is the player's own controller saves (NoteSessionLocalSave), replayed onto the snapshot.
   void CheckConfigUnchanged() {
     std::error_code ec;
     std::string now;
@@ -3042,8 +3282,6 @@ class DeadOrAlive4App : public rex::ReXApp {
         now.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
       }
     }
-    // Task 2b: the player's own controller saves made with the Esc menu during the session (IsSessionLocalKey: never a
-    // carried or trusted key) are replayed onto the snapshot in save order; every other change is still undone.
     std::vector<std::pair<std::string, std::string>> kept;
     {
       std::lock_guard<std::mutex> lock(session_saves_mutex_);
@@ -3051,7 +3289,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
     if (kept.empty()) {
       if (has == toml_had_ && now == toml_snapshot_) return;
-      if (toml_had_) {  // fix round M3: a temp file, then a rename over the config
+      if (toml_had_) {
         const std::filesystem::path tmp = ConfigPath().wstring() + L".np_restore";
         {
           std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
@@ -3060,14 +3298,14 @@ class DeadOrAlive4App : public rex::ReXApp {
 #if defined(_WIN32)
         MoveFileExW(tmp.c_str(), ConfigPath().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
 #else
-        std::filesystem::rename(tmp, ConfigPath(), ec);  // rename(2) replaces in one step
+        std::filesystem::rename(tmp, ConfigPath(), ec);
 #endif
       } else {
         std::filesystem::remove(ConfigPath(), ec);
       }
     } else {
       const std::string expected = doa4::ConfigAfterSession(toml_had_ ? toml_snapshot_ : std::string(), kept);
-      if (has && now == expected) return;  // only the player's own controller saves changed: keep them, no WARN
+      if (has && now == expected) return;
       const std::filesystem::path tmp = ConfigPath().wstring() + L".np_restore";
       {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
@@ -3076,89 +3314,89 @@ class DeadOrAlive4App : public rex::ReXApp {
 #if defined(_WIN32)
       MoveFileExW(tmp.c_str(), ConfigPath().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
 #else
-      std::filesystem::rename(tmp, ConfigPath(), ec);  // rename(2) replaces in one step
+      std::filesystem::rename(tmp, ConfigPath(), ec);
 #endif
     }
     doa4::np::LogLine("WARN session: the config file " + doa4::Utf8Generic(ConfigPath()) +
                       " changed during the session (host-imposed settings must never be saved): restored");
   }
 
-  // Every relaunch of the game from this process (np::restart::Relaunch has no other caller in the app). Ruling R114
-  // (Task 12 review A Minor 2): a process that ran with host-imposed settings (session_ or guest_touched_, as OnShutdown's
-  // check) puts the player's config back BEFORE the new process starts: that process loads the config first (the SDK's
-  // rex_app.cpp LoadConfig) and waits for this one's exit only later (OnPreSetup, DOA4_WAIT_PID), so the restore at
-  // OnShutdown came too late for it (the SDK's F4 "Save to config" may have written the host's values). OnShutdown keeps
-  // its own call (a quit with no relaunch, and anything written after this point); with the file already restored it
-  // finds it unchanged and does nothing. A killed or crashed session process still never restores (known limit).
   bool RelaunchGame(const std::filesystem::path* handoff, bool after_session, std::string* error) {
-    ClearTestInject("relaunch");  // seam writer (#0868): every relaunch from this process
+    ClearTestInject("relaunch");
     if (session_ || guest_touched_) CheckConfigUnchanged();
     return doa4::np::restart::Relaunch(handoff, after_session, error);
   }
 
  private:
+  inline static DeadOrAlive4App* active_app_ = nullptr;
+  bool needs_setup_ = false;
+  bool had_handoff_ = false;
+  bool after_session_ = false;
+  bool stopped_once_ = false;
+  doa4::gamefiles::UserDataSource user_data_source_ = doa4::gamefiles::UserDataSource::kDefault;
+  std::optional<doa4::np::handoff::Handoff> pending_handoff_;
+
   // Netplay (Task 12)
-  std::filesystem::path test_dir_;                                // DOA4_NP_TEST_DIR, or empty
-  std::optional<doa4::np::handoff::Handoff> session_;             // this process was started for a session
-  std::filesystem::path session_user_data_;                       // <U>/netplay/session once the runtime is redirected
-  std::unique_ptr<doa4::np::online::Lobby> lobby_;                // the lobby, or the session lobby
-  std::atomic<const doa4::np::online::Lobby*> lobby_live_{nullptr};  // lobby_.get() for the updater's thread (set once)
-  std::thread lobby_watch_;                                       // test dir: waits for the first np_ctl.on
+  std::filesystem::path test_dir_;
+  std::optional<doa4::np::handoff::Handoff> session_;
+  std::filesystem::path session_user_data_;
+  std::unique_ptr<doa4::np::online::Lobby> lobby_;
+  std::atomic<const doa4::np::online::Lobby*> lobby_live_{nullptr};
+  std::thread lobby_watch_;
   std::atomic<bool> lobby_watch_stop_{false};
   std::string toml_snapshot_;
   bool toml_had_ = false;
-  // Task 2b: (key, value literal) of each Esc-menu save of a session-local controller key, in save order (UI thread
-  // writes, CheckConfigUnchanged reads at relaunch or shutdown).
   std::mutex session_saves_mutex_;
   std::vector<std::pair<std::string, std::string>> session_saves_;
-  bool guest_touched_ = false;   // a host-imposed setting was applied in this process (fix round I1)
-  bool launch_refused_ = false;  // the session start was aborted: no runtime / no module launch (I1, I2)
-  // The start-up update notice (Task 15). update_relaunch_*: set once in NetplayAtStart; the rest on the UI thread.
-  bool update_relaunch_ = false;        // DOA4_NP_HANDOFF / DOA4_NP_AFTER_SESSION at start-up (R106)
-  bool launcher_ = false;               // RECOMPLAUNCHER=1 at start-up (issue #27): set once in OnPostLoadXexImage
-  std::string update_relaunch_env_;     // which of them, for the log line
-  std::string update_remembered_;       // the memory file's tag as last read or written ("" = none)
-  std::string update_notice_tag_;       // the tag the notice shows ("" = none)
-  bool update_title_ended_ = false;     // the Start press on the title was confirmed: the notice is gone for this run (R105)
-  bool update_title_drawn_ = false;     // PRESS START on screen at the last tick (for its log lines)
-  bool update_title_pending_ = false;   // a press on the title was pending at the last tick (for its log lines)
-  int update_title_lines_ = 0;          // how many of those lines were logged (capped at 32)
-  bool update_notice_shown_ = false;    // the overlay shows the notice now
-  bool online_notice_up_ = false;       // real online Task 12: the overlay shows an offline start's text (UI thread)
+  bool guest_touched_ = false;
+  bool launch_refused_ = false;
+  bool update_relaunch_ = false;
+  bool launcher_ = false;
+  std::string update_relaunch_env_;
+  std::string update_remembered_;
+  std::string update_notice_tag_;
+  bool update_title_ended_ = false;
+  bool update_title_drawn_ = false;
+  bool update_title_pending_ = false;
+  int update_title_lines_ = 0;
+  bool update_notice_shown_ = false;
+  bool online_notice_up_ = false;
 
-  // First-run setup (doa4_setup_dialog.h): the screen while it is open, and
-  // the folder the game started from.
-  std::unique_ptr<doa4::SetupDialog> setup_;
-  // The start-up swimsuit section (BeginStartupSuits..EndStartupSuits): the flow, its one worker thread, and the rest of
-  // OnFinalizePaths that runs when the section ends.
+  ManagedDialog<doa4::SetupDialog> setup_;
+  ManagedDialog<doa4::PortableDialog> portable_dialog_;
+  bool used_legacy_fallback_ = false;
+  std::vector<std::string> portable_cleanup_notes_;
   std::unique_ptr<doa4::suits_import::Flow> suits_flow_;
   std::thread suits_worker_;
-  // The Esc menu's import (EnsureMenuSuitsFlow..EndMenuSuits): its flow, its own worker thread, and the restart latch.
   std::unique_ptr<doa4::suits_import::Flow> menu_suits_flow_;
   std::thread menu_suits_worker_;
-  bool suits_restart_pending_ = false;  // UI thread; set once a menu import changed the folder, never cleared
-  // The DOA2U one-pick import (EnsureDoa2uFlow..EndDoa2uImport): the one flow of all three places, its worker thread, and
-  // the Extras notes computed once after the swap at start (Doa2uMenuInfo). UI thread.
+  bool suits_restart_pending_ = false;
   std::unique_ptr<doa4::doa2u_import::Flow> doa2u_flow_;
   std::thread doa2u_worker_;
   bool doa2u_notes_ready_ = false;
   doa4::MenuHost::Doa2uImportInfo doa2u_info_;
-  // The importer download's start-up clean-up notes (doa2u_importer::CleanUpAtStart): set in OnPreSetup (release exe,
-  // Windows), logged at OnPostSetup (P13).
   std::vector<std::string> doa2u_cleanup_notes_;
   std::function<void()> setup_resume_;
-  std::thread setup_test_tick_;  // DOA4_SETUP_TEST only (StartSetupTestTick)
+  std::thread setup_test_tick_;
   std::atomic<bool> setup_test_tick_stop_{false};
-  std::atomic<bool> setup_open_{false};  // read by the guest's input polls
+  std::atomic<bool> setup_open_{false};
   std::filesystem::path game_files_;
-  std::filesystem::path user_data_;  // the resolved save folder (WithUserData)
+  std::filesystem::path user_data_;
   bool game_files_from_command_line_ = false;
-  std::unique_ptr<doa4::DiagOverlayDialog> diag_overlay_;
-  std::unique_ptr<doa4::NetOverlay> net_overlay_;  // the banner / match box / FPS line; exists only while one is shown
-  doa4::overlay_paint::HoldWatch overlay_hold_;      // PaintOverlayDuringHold's hold detector (UI thread)
-  std::atomic<bool> net_closing_{false};           // set at shutdown: no new overlay
-  std::string net_logged_banner_;                  // the last banner text logged (UI thread)
-  // The match box (match-box plan Task 2): what RefreshMatchBox decided last and its log state. UI thread only.
+  ManagedDialog<doa4::DiagOverlayDialog> diag_overlay_;
+  ManagedDialog<doa4::HitboxOverlayDialog> hitbox_overlay_;
+  ManagedDialog<doa4::FreeCamOverlayDialog> freecam_overlay_;
+  bool freecam_was_active_ = false;
+  bool freecam_rmb_down_ = false;
+  bool freecam_has_mouse_pos_ = false;
+  float freecam_last_mx_ = 0.0f;
+  float freecam_last_my_ = 0.0f;
+  std::array<bool, 4> freecam_last_pad_down_{};
+  std::array<int, 4> freecam_exit_hold_{};
+  ManagedDialog<doa4::NetOverlay> net_overlay_;
+  doa4::overlay_paint::HoldWatch overlay_hold_;
+  std::atomic<bool> net_closing_{false};
+  std::string net_logged_banner_;
   doa4::online_view::MatchBox match_box_;
   doa4::online_view::MatchBoxLog match_box_log_;
   bool ready_hud_active_ = false;
@@ -3176,37 +3414,24 @@ class DeadOrAlive4App : public rex::ReXApp {
   double fps_next_log_ = 0;                        // UI thread
   // The cursor's last decision; none of the three values at first, so the first tick applies its answer.
   doa4::display::CursorAction cursor_action_ = static_cast<doa4::display::CursorAction>(-1);
-  uint64_t net_build_id_ = 0;                      // np::BuildIdValue(), hashed on first use (UI thread)
-  std::unique_ptr<doa4::MenuDialog> menu_;
+  uint64_t net_build_id_ = 0;
+  ManagedDialog<doa4::MenuDialog> menu_;
   std::atomic<bool> menu_open_{false};
-  rex::ui::ImGuiDrawer* drawer_ = nullptr;
-  // Hotkeys Task 5: the typing gate (TypingGate) and the window it listens on (null until OnCreateDialogs added it).
-  TypingGate typing_gate_;
-  rex::ui::Window* typing_gate_window_ = nullptr;
-  // Hotkeys Task 8 (Refs #6). pad_tick_ posts PadTick (HK9); guide_watch_ is one GuideWatch per pad slot (UI thread).
+  rex::ScopeGuard event_listener_guard_;
   std::thread pad_tick_;
   std::array<doa4::pad_menu::GuideWatch, 4> guide_watch_{};
-  // Fix 1 (I2): the hold of the pad whose press closed the menu (UI thread: CloseMenu, ToggleMenu, PadTick) and its
-  // published copy per slot (PublishCloseHold), which OnHoldsGuestUser reads on the guest's input threads.
   doa4::pad_menu::CloseHold close_hold_;
-  std::array<std::atomic<bool>, 4> close_hold_flags_{};
-  // The port's binds by name (PortBind; UI thread): DOA4_TEST_HOTKEY presses them.
   std::map<std::string, std::function<void()>, std::less<>> port_binds_;
-  // The test switches (SetUpTestSwitches; test dir only). UI thread, except test_inject_on_, which ReadLocalPad reads on
-  // the session thread, and the two line counts, which only ReadLocalPad (the session thread) touches.
-  static constexpr uint16_t kTestGuideBits = 0x0C00;  // HK39
+  static constexpr uint16_t kTestGuideBits = 0x0C00;
   std::optional<doa4::pad_menu::TestGuideSchedule> test_guide_;
-  // DOA4_TEST_BOX's parsed presses (R13), from SetUpTestSwitches until OnPreLaunchModule hands them to the InputSystem.
-  // UI thread only.
-  std::optional<std::vector<rex::input::box::TestPress>> test_box_presses_;
   struct TestHotkeyPress {
     doa4::hotkeys::HotkeyPress press;
     bool done = false;
   };
   std::vector<TestHotkeyPress> test_hotkeys_;
   std::atomic<bool> test_inject_on_{false};
-  int test_inject_reads_logged_ = 0;  // "local pad read ... while inject on" lines (at most 10)
-  int test_guide_bits_logged_ = 0;    // "guide bit in local pad" lines (at most 10)
+  int test_inject_reads_logged_ = 0;
+  int test_guide_bits_logged_ = 0;
   int running_scale_ = 1;
   int saved_scale_ = 1;  // what the menu last saved for the next start
   int running_frame_rate_ = 60;
@@ -3215,19 +3440,10 @@ class DeadOrAlive4App : public rex::ReXApp {
   std::string saved_speakers_ = "auto";     // what the menu last saved for the next start
   // Extras tab (doa4_unlocks.h, doa4_tweaks.h): set up at OnPostLoadXexImage.
   doa4::GuestBytes guest_;
-  std::string title_word_line_ = doa4::title_word::FilesLine(nullptr);  // np_files' extra line: doa4_title_word.h
+  std::string title_word_line_ = doa4::title_word::FilesLine(nullptr);
   bool guest_ready_ = false;
-  // Alpha-152's bytes are in guest memory since the load: 1 or 0, and -1 until the load is over (not known yet). The saved
-  // setting is the cvar. Written once by the load, read by the menu's draw (another thread).
   std::atomic<int> running_alpha152_{-1};
-  // The extras copies (BuildExtrasCopies): written once in OnPostLoadXexImage before StartNetplaySession, and read later
-  // by StartNetplaySession (the meta key) and SetUpSuits (OnPostSetup: the overlay attempt and the refusals), in the
-  // hooks' order: the same hand-off kind_ and guest_ rely on (which thread runs each hook is the SDK's). Copies are
-  // installed only when chrtwo is not empty (its "built" log lines can stay when the hash failed and nothing is: ledger
-  // X80).
   doa4::extras_copies::Built extras_built_;
-  // Built::boxes_at_start, or -1 until the build has run. Written once by the load, read by the menu's draw (another
-  // thread), like running_alpha152_.
   std::atomic<int> extras_copies_at_start_{-1};
   // DOA ONLINE custom costumes (Task 5): captured startup retail model-0 per character, pre-Apply record counts,
   // whether extras_built_ chrtwo replacements were installed, and startup applied custom items so PublishRpoLocalCatalog
@@ -3243,106 +3459,57 @@ class DeadOrAlive4App : public rex::ReXApp {
   std::vector<doa4::rpo::gate::LocalAppliedItem> rpo_applied_items_;
   bool rpo_extras_installed_ = false;
   doa4::tweaks::TweakPatcher patcher_;
-  doa4::suits::ImportStatus suits_status_;  // DOAX2 swimsuits (SetUpSuits)
-  // What this process is for the colour costumes (colour_costumes::KindOf): set once in OnPostLoadXexImage, before
-  // SetUpExtras; read by SetUpSuits (OnPostSetup, later). A lobby process makes the missing colour files; a match
-  // process makes none and must not run without the colour entries installed. kMatch until it is set: nothing is made.
+  doa4::suits::ImportStatus suits_status_;
   doa4::colour_costumes::ProcessKind kind_ = doa4::colour_costumes::ProcessKind::kMatch;
-  // DOA2U fix 4 plan P8 (Task 6b): DOA4_NP as kind_ read it (set beside it, OnPostLoadXexImage), "" when unset; the
-  // costume route reads it (colour_costumes::LobbyCostumeRoute), with kDoa2uTestNp, the test-build switch
-  // DOA4_DOA2U_TEST_NP (CMake option, test builds only; false in every other build).
   std::string np_mode_;
 #ifdef DOA4_DOA2U_TEST_NP
   static constexpr bool kDoa2uTestNp = true;
 #else
   static constexpr bool kDoa2uTestNp = false;
 #endif
-  // Set by the first-run setup screen (Task 5, OnFinalizePaths) before SetUpSuits runs.
   bool first_run_shown_ = false;
-  // Why the finished import could not be put in place at this start ("" when it was, or there was none); Task 6 draws it in Extras.
   std::string suits_swap_problem_;
-  // The same for the DOA2U import's swap at start (doa2u_import::CompleteSwapAtStart); Task 5 shows it in the Extras note.
   std::string doa2u_swap_problem_;
-  // Set once InstallSuitsAndColours has run the DOA2U swap step (or decided it has none); Task 5 may read it from another thread.
   std::atomic<bool> doa2u_swap_done_{false};
-  std::string suits_checksum_;              // suits::ImportChecksum, what this PC tells the other player; "" without an import
-  std::shared_ptr<const doa4::afs::Overlay> title_spr_;  // spr.afs as the title word serves it (SetUpLabels goes on top)
+  std::string suits_checksum_;
+  std::shared_ptr<const doa4::afs::Overlay> title_spr_;
   doa4::tweaks::ProtectFn protect_;
   doa4::ExtrasState extras_;
-  // The Esc menu's exclusive mode list (Task 10 review I1): kept across menu openings (MenuHost::exclusive_modes).
   doa4::display::ExclusiveModesCache exclusive_modes_;
   std::atomic<bool> extras_stop_{false};
-  std::thread extras_thread_;  // DOA4_EXTRAS_TEST only
+  std::thread extras_thread_;
   std::atomic<bool> gfx_stop_{false};
-  std::thread gfx_test_thread_;  // DOA4_GFX_TEST only
+  std::thread gfx_test_thread_;
   std::unique_ptr<doa4::photo::Service> photo_;
-  std::unique_ptr<doa4::PhotoNotice> photo_notice_;
+  ManagedDialog<doa4::PhotoNotice> photo_notice_;
   uint64_t photo_notice_serial_ = 0;
-  std::atomic<bool> photo_closing_{false};  // set at shutdown: no new notices
+  std::atomic<bool> photo_closing_{false};
   std::atomic<bool> photo_stop_{false};
-  std::thread photo_test_thread_;  // DOA4_PHOTO_TEST only
-  std::unique_ptr<doa4::photo::SnapshotWatcher> photo_watcher_;  // used by the swap hook
+  std::thread photo_test_thread_;
+  std::unique_ptr<doa4::photo::SnapshotWatcher> photo_watcher_;
   std::mutex snap_mu_;
   std::condition_variable snap_cv_;
   std::atomic<bool> snap_stop_{false};
   std::thread snap_thread_;
 
-  // Guest memory access for the Extras tab, the game tweaks the config turns
-  // on (applied before any guest code runs, as Xenia applies patches), and the
-  // DOA4_EXTRAS_TEST watcher.
-  // DOAX2 swimsuits (<user data>/doax2_suits; spec section 3): the combined character archives
-  // replace chrone/chrtwo/chrthree.afs behind d: and cache:, then the costume tables gain the
-  // suits. Needs the mounts (OnPostSetup) and guest_ (SetUpExtras, OnPostLoadXexImage); runs
-  // before any guest code. With no import, or any failure before the tables change, the game's
-  // own archives and tables stay as they are.
-  // A session process (the suit state read from the hand-off, ReadHandoff): kNone reads and applies no SWIMSUIT, whatever
-  // this PC has. kSame and kMixed build the tables from the compiled picks, not from a manifest, so a PC with no files
-  // builds the same bytes as a PC with all of them; overlays only for the picks' files this PC holds, and whatever it lacks stays
-  // an empty slot the guard sends to COS. 1. An overlay that cannot be built costs this PC its suits, never the tables.
-  // The colour costumes are part of the build in EVERY process, a kNone session, a record run and a replay included:
-  // their seven entries are always overlaid (a slot's own file, or a stand-in of the same size) and their rows come from
-  // compiled-in numbers, so both PCs of a match build equal tables whatever files each holds. A match process that
-  // cannot install the entries would build other tables: it is refused, on the one exit of SetUpSuits.
-  // A LOBBY process does not overlay them: it lists the slots as built-in entries of the costume library
-  // (InstallLobbyCostumes, costume limit plan Task 11), and is never refused.
   struct ColourSetup {
     doa4::colour_costumes::InstallOutcome outcome = doa4::colour_costumes::InstallOutcome::kNotUsable;
-    bool usable = false;                  // Load's Status::usable: the colour entries could go into the build
-    std::vector<std::string> load_notes;  // Load's notes (Status::notes); when not usable, the last one says why
-    std::string error, retry_error;       // the overlay install's, and the retry's without the colour entries
-    bool test_unusable = false;           // DOA4_COLOURS_TEST_UNUSABLE
-    bool test_unequal = false;            // DOA4_COLOURS_TEST_UNEQUAL
-    // The extras copies' attempt X (InstallSuitsAndColours): installed, or dropped with X's error (extras_error set).
-    // extras_installed stays false when X never ran (no copies built, or the install's early return).
+    bool usable = false;
+    std::vector<std::string> load_notes;
+    std::string error, retry_error;
+    bool test_unusable = false;
+    bool test_unequal = false;
     bool extras_installed = false;
     std::string extras_error;
-    // The extra swimsuits' block (X040 Task 10d, a match process with extra::BlockOn true): why chrone.afs's entry count, the
-    // second file table or the ptinfo move could not be set up, before any overlay was built. Empty otherwise; a lobby
-    // process never sets it.
     std::string extra_block_error;
   };
-  void SetUpSuits() {
-    // The costume library's test switch acts in a lobby process only (InstallLobbyCostumes, ruling C76): a match process
-    // says once that it ignores it, and nothing else reads it there.
-    if (const char* force = std::getenv("DOA4_LIBRARY_TEST_FORCE");  // "1", the value a lobby acts on
+  void SetUpSuits(rex::kernel::TitleRuntime& title) {
+    if (const char* force = std::getenv("DOA4_LIBRARY_TEST_FORCE");
         force && force[0] == '1' && kind_ == doa4::colour_costumes::ProcessKind::kMatch) {
       REXLOG_WARN("[doa4][LIBRARY] test switch DOA4_LIBRARY_TEST_FORCE ignored: a match process has no costume library");
     }
-    ColourSetup colour;  // kNotUsable until InstallSuitsAndColours installs: also on its early return
-    InstallSuitsAndColours(&colour);
-    // The one exit. Every way out of the install passes here, so a match process that did not install the colour
-    // entries never runs its match: an online session ends through np::Abort, a record or replay run quits with a
-    // "refused: " line (np::RefuseRun). The test switch DOA4_COLOURS_TEST_UNEQUAL skips it on purpose.
-    // The extras copies: a match process (online, record, replay) is refused in two more cases. (1) Its copies were
-    // built but not installed (fix wave 1, the user's decision, ledger X84): its meta already carries their
-    // extras_copies key (written at session start, before the install). (2) A selected costume's copies were not built
-    // on this PC (Task 11 fix wave, the user's decision, ledger X99: a read error, a retail SHA-1 mismatch, a size
-    // limit, the hash failing twice): it would draw the stand-in where a PC that built draws the copy, and two live PCs
-    // compare no meta. A lobby process is never refused (it keeps the stand-in). One else-if chain, so RefuseRun is
-    // called at most once: the colour message wins, then (1), then (2); all after the test_unequal return, so that
-    // test switch skips the extras refusals too, as it skips the colour one.
-    // X040 Task 10d: the extra swimsuits' block that could not be set up (extra_block_error) is the chain's FIRST branch: its
-    // failure returns before any overlay is built, so the colour message would otherwise name the wrong cause. Match only.
+    ColourSetup colour;
+    InstallSuitsAndColours(title, &colour);
     if (colour.test_unequal) return;
     const bool match_process = kind_ == doa4::colour_costumes::ProcessKind::kMatch;
     if (match_process && !colour.extra_block_error.empty()) {
@@ -3358,12 +3525,6 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
   }
 
-  // The lobby step: makes the colour costume files this PC lacks, from its own game files, before Load reads the
-  // folder (no Status is alive on it yet: a loaded file is held open without write sharing). A match process, a
-  // process whose session start was refused, and a folder named by doa4_colour_costumes_dir make nothing. Runs in
-  // line on the thread that runs SetUpSuits (the UI thread, before or between its messages): about half a second for
-  // all seven files on four threads. Once they are made, every lobby start still checks the seven files here (a
-  // SHA-1 of each, about 86 MB in all) before Load hashes them again; nothing is written then.
   void MakeColourFiles(const std::filesystem::path& colour_dir, const std::filesystem::path& game_root,
                        bool folder_overridden) {
     namespace cc = doa4::colour_costumes;
@@ -3379,7 +3540,6 @@ class DeadOrAlive4App : public rex::ReXApp {
                       std::string* why) -> std::optional<std::vector<uint8_t>> {
       return doa4::colourgen::Make(slot, source, why);
     };
-    // Called once a call, on this thread: so the line below is written at most once in a process.
     opt.free_bytes = [](const std::filesystem::path& folder) -> uint64_t {
       std::error_code ec;
       const std::filesystem::space_info info = std::filesystem::space(folder, ec);
@@ -3392,23 +3552,20 @@ class DeadOrAlive4App : public rex::ReXApp {
     };
     opt.temp_tag = cc::MakeTempTag();
     opt.threads = (std::min)(4u, (std::max)(1u, std::thread::hardware_concurrency()));
-    // The window says what the wait is while the files are made, and gets its own title back afterwards, also when
-    // MakeMissing returned early.
-    rex::ui::Window* w = window();
-    const std::string title = w ? w->GetTitle() : std::string();
+    rex::ui::IUISystem* ui = FindUI();
+    const bool has_ui = ui && ui->HasWindow();
+    const std::string title = has_ui ? ui->GetSettings().title.Get() : std::string();
     bool titled = false;
-    opt.on_start = [w, &title, &titled](size_t to_make) {
+    opt.on_start = [ui, has_ui, &title, &titled](size_t to_make) {
       REXLOG_INFO("[doa4][COLOURS] making: {} files to make", to_make);
-      if (!w) return;
+      if (!has_ui) return;
       titled = true;
-      w->SetTitle(title + " - Preparing colour costumes");
+      (void)ui->GetSettings().title.Set(title + " - Preparing colour costumes");
     };
     const cc::MakeReport report = cc::MakeMissing(cc::Slots(), cc::MakeDefs(), colour_dir, game_root, guest_, opt);
-    if (titled) w->SetTitle(title);
+    if (titled) (void)ui->GetSettings().title.Set(title);
     REXLOG_INFO("[doa4][COLOURS] making: {} already made, {} made in {:.2f} s, {} not made", report.good, report.made,
                 report.seconds, report.not_made);
-    // Every note goes out the same way, whatever its cause, except the one that can appear for a moment when two
-    // copies of the game start together.
     for (const std::string& note : report.notes) {
       if (cc::IsPassingNote(note)) {
         REXLOG_INFO("[doa4][COLOURS] {} (another copy of the game may be writing it; the next lobby start writes it)", note);
@@ -3418,18 +3575,13 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
   }
 
-  void InstallSuitsAndColours(ColourSetup* colour) {
-    rex::Runtime* rt = runtime();
-    rex::memory::Memory* memory = rt ? rt->memory() : nullptr;
-    if (!memory || !rt->file_system() || !guest_ready_) {
+  void InstallSuitsAndColours(rex::kernel::TitleRuntime& title, ColourSetup* colour) {
+    auto* memory = &static_cast<rex::kernel::GuestAddressSpace&>(title.GetGuestHeap());
+    if (!memory || !guest_ready_) {
       REXLOG_WARN("[doa4][SUITS] no guest memory or file system; swimsuits not loaded");
-      // OP-SDD8: no DOA2U swap can run in this process (SetUpSuits, called once from OnPostSetup, is this function's only
-      // caller), so a queued DOA2U Start need not wait for one; the import writes only N and M.
       doa2u_swap_done_ = true;
-      return;  // nothing installed (colour->outcome stays kNotUsable): SetUpSuits refuses a match process
+      return;
     }
-    // The load-request guard's state: the image's record counts first; the FINAL state (Apply's
-    // counts, plus the empty-slot marks) replaces it below, still before any guest code runs.
     doa4::costumes::GuardState guard = doa4::costumes::ReadGuardState(guest_);
     doa4::suits::InstallGuards(guard);
     // Real online Task 21 (rule (b)) + DOA ONLINE custom costumes: read bounded image record counts before Apply moves
@@ -3440,7 +3592,7 @@ class DeadOrAlive4App : public rex::ReXApp {
       image_records[c] = doa4::costumes::RecordCountBounded(guest_, c);
     }
     std::vector<doa4::costumes::Applied> applied_records;
-    const std::filesystem::path game_root = std::filesystem::absolute(rt->game_data_root());
+    const std::filesystem::path game_root = std::filesystem::absolute(title.GetTitlePaths().game_root.Get());
     using doa4::np::rules::SuitSession;
     const bool session = session_.has_value();
     // The colour costumes (doa4_colour_costumes.h), first, in every process: a lobby process makes the files this PC
@@ -3513,10 +3665,11 @@ class DeadOrAlive4App : public rex::ReXApp {
     // session, a record run, a replay) runs the code below, the 0.3.8 path, unchanged (ruling C1), except a
     // DOA4_DOA2U_TEST_NP or DOA4_RP=online record/replay process (no session and DOA4_NP record or replay take this
     // route too, kind_ staying kMatch; colour_costumes::LobbyCostumeRoute).
-    if (doa4::colour_costumes::LobbyCostumeRoute(kind_, session, np_mode_, kDoa2uTestNp, doa4::rp::Get().mode == doa4::rp::Mode::kOnline)) {
+    if (doa4::colour_costumes::LobbyCostumeRoute(kind_, session, np_mode_, kDoa2uTestNp,
+                                                 doa4::rp::Get().mode == doa4::rp::Mode::kOnline)) {
       // also installs the DOA2U packages (never in a match process, except a DOA4_DOA2U_TEST_NP (test builds only) or
       // DOA4_RP=online record/replay process)
-      InstallLobbyCostumes(colour, colours, game_root, guard);
+      InstallLobbyCostumes(title, colour, colours, game_root, guard);
       return;
     }
     // The extra swimsuits' block (X040 Task 10d): files 1640-1687 = chrone.afs entries 73-120, in a match process when BlockOn
@@ -3604,7 +3757,7 @@ class DeadOrAlive4App : public rex::ReXApp {
       }
       std::string x_error;
       auto x_overlays = doa4::suits::BuildOverlays(suits_status_, game_root, guest_, &x_error, x_entries, extra_block);
-      if (!x_overlays.empty()) x_error = doa4::afs::InstallOverlays(*rt->file_system(), x_overlays, x_labels);
+      if (!x_overlays.empty()) x_error = doa4::afs::InstallOverlays(title.GetFileSystem(), x_overlays, x_labels);
       if (!x_overlays.empty() && x_error.empty()) {
         extras_installed = true;
         colour->extras_installed = true;
@@ -3646,7 +3799,7 @@ class DeadOrAlive4App : public rex::ReXApp {
       std::string error;
       auto overlays = doa4::suits::BuildOverlays(suits_status_, game_root, guest_, &error, colour_entries, extra_block);
       const bool build_ok = !overlays.empty();
-      if (build_ok) error = doa4::afs::InstallOverlays(*rt->file_system(), overlays, labels_with(colours.usable));
+      if (build_ok) error = doa4::afs::InstallOverlays(title.GetFileSystem(), overlays, labels_with(colours.usable));
       const bool install_ok = build_ok && error.empty();
       // A failure while the colour entries were in it: they are dropped and the suits built and installed again without
       // them (InstallOverlays checks every target before it replaces any, so a failed install left nothing behind).
@@ -3660,7 +3813,7 @@ class DeadOrAlive4App : public rex::ReXApp {
         } else {
           without_colours = doa4::suits::BuildOverlays(suits_status_, game_root, guest_, &retry_error, {}, extra_block);
           if (!without_colours.empty()) {
-            retry_error = doa4::afs::InstallOverlays(*rt->file_system(), without_colours, labels_with(false));
+            retry_error = doa4::afs::InstallOverlays(title.GetFileSystem(), without_colours, labels_with(false));
           }
           retry_ok = !without_colours.empty() && retry_error.empty();
         }
@@ -3824,7 +3977,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     // Read back from the installed state (not from the local), so a state that was never installed shows.
     REXLOG_INFO("[doa4][SUITS] load-request guard: {} costume records point at empty slots",
                 doa4::suits::InstalledEmptySlots());
-    if (any_applied) SetUpLabels(memory, game_root, false);  // the match path: COS. 11-17 only (ruling C1)
+    if (any_applied) SetUpLabels(title, memory, game_root, false);  // the match path: COS. 11-17 only (ruling C1)
     REXLOG_INFO("[doa4][SUITS] {}{}", suits_status_.Summary(),
                 suits_status_.fingerprint.empty() ? std::string()
                                                   : " (manifest " + suits_status_.fingerprint + ")");
@@ -3876,7 +4029,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     doa4::rpo::gate::SetLoadFacts(std::move(facts));
   }
 
-  // DOA ONLINE custom costumes (Task 5): builds this PC's binary v1 costume catalog + LocalIndex from startup retail
+  // DOA ONLINE custom costumes (Task 5): builds this PC's binary v2 costume catalog + LocalIndex from startup retail
   // facts, currently active Extras costume boxes, and startup applied custom items, and publishes it to rpo_live.
   void PublishRpoLocalCatalog() {
     if (doa4::rp::Get().mode != doa4::rp::Mode::kOnline) return;
@@ -3923,7 +4076,8 @@ class DeadOrAlive4App : public rex::ReXApp {
                 entry_count, encoded_bytes, facts.helena_opera_copies, facts.kokoro_kimonos_copies);
   }
 
-  void InstallLobbyCostumes(ColourSetup* colour, const doa4::colour_costumes::Status& colours,
+  void InstallLobbyCostumes(rex::kernel::TitleRuntime& title, ColourSetup* colour,
+                            const doa4::colour_costumes::Status& colours,
                             const std::filesystem::path& game_root, doa4::costumes::GuardState guard) {
     namespace lib = doa4::library;
     namespace cc = doa4::colour_costumes;
@@ -3937,8 +4091,7 @@ class DeadOrAlive4App : public rex::ReXApp {
       bounded_image_records[c] = doa4::costumes::RecordCountBounded(guest_, c);
     }
     std::vector<doa4::costumes::Applied> applied_records;
-    rex::Runtime* rt = runtime();
-    rex::memory::Memory* memory = rt->memory();
+    auto* memory = &static_cast<rex::kernel::GuestAddressSpace&>(title.GetGuestHeap());
     const auto alloc = [memory](uint32_t size) { return memory->SystemHeapAlloc(size); };
     // What the lobby tells the other player (Hello.suits): 0.3.8's ImportChecksum of LoadImport's status. A lobby process
     // builds no swimsuit overlay, so no overlay failure clears it here.
@@ -4146,7 +4299,7 @@ class DeadOrAlive4App : public rex::ReXApp {
         overlays.emplace("chrone.afs", grown);
         labels["chrone.afs"] = appended_labels;
       }
-      *error = doa4::afs::InstallOverlays(*rt->file_system(), overlays, labels);
+      *error = doa4::afs::InstallOverlays(title.GetFileSystem(), overlays, labels);
       if (!error->empty()) return false;
       installed = std::move(overlays);
       const auto avt = entries.find("avt.afs");
@@ -4246,10 +4399,10 @@ class DeadOrAlive4App : public rex::ReXApp {
     std::array<uint32_t, kCharCount> max_before{}, slots_per{}, library_listed{}, slots_in{}, library_in{};
     for (uint32_t c = 0; c < kCharCount; ++c) max_before[c] = guest_.Read(doa4::costumes::kMaxTable + c);
     for (size_t k = 0; k < extras.size(); ++k) ++(slot_row(k) ? slots_per : library_listed)[extras[k].character];
-    bool any_applied = false;
     std::array<uint8_t, kCharCount> force_models;
     force_models.fill(255);
     doa4::doa2u_select::ClearOutfits();  // DOA2U Task 7: filled below from this call's Apply only
+    doa4::random_costume_slot::ClearLocalPolicies();
     if (!extras.empty()) {
       const doa4::costumes::ApplyResult applied = doa4::costumes::ApplyExcept(
           guest_, alloc, extras, split_refused, doa4::costumes::kMaxCostumesLimit, /*bounded_records=*/true,
@@ -4272,6 +4425,19 @@ class DeadOrAlive4App : public rex::ReXApp {
       // keyed by their first model (doa4_doa2u_select.h). Compiled first by Task 7's build; no host test runs this line.
       for (const auto& [character, dims] : doa4::doa2u_select::DimsFromApply(applied.applied, applied_rows, layout.list))
         doa4::doa2u_select::SetOutfits(character, dims);
+      {
+        std::map<int, std::vector<std::pair<int, doa4::random_costume_slot::PartsPolicy>>> policies_by_char;
+        for (size_t j = 0; j < applied.applied.size() && j < applied_rows.size(); ++j) {
+          const size_t k = applied_rows[j];
+          if (k >= layout.list.size() || !layout.list[k].outfit) continue;
+          const doa4::random_costume_slot::PartsPolicy policy =
+              doa4::random_costume_slot::PolicyFromOutfit(*layout.list[k].outfit);
+          policies_by_char[int(applied.applied[j].character)].push_back({int(applied.applied[j].model), policy});
+        }
+        for (auto& [character, policies] : policies_by_char) {
+          doa4::random_costume_slot::SetLocalPolicies(character, std::move(policies));
+        }
+      }
       for (size_t j = 0; j < applied.applied.size(); ++j) {
         const doa4::costumes::Applied& a = applied.applied[j];
         if (slot_row(applied_rows[j])) {
@@ -4317,7 +4483,6 @@ class DeadOrAlive4App : public rex::ReXApp {
       doa4::suits::InstallSuitCounts(suit_counts);
       doa4::unlocks::SetSuitCostumes(suit_counts);
       guard = applied.guard;
-      any_applied = !applied.applied.empty();
       applied_records = applied.applied;  // Task 21
       rpo_applied_items_.clear();
       rpo_applied_items_.reserve(applied.applied.size());
@@ -4334,10 +4499,12 @@ class DeadOrAlive4App : public rex::ReXApp {
         if (e.outfit) {
           item.underwear = uint8_t(e.outfit->underwear);
           item.rows = uint8_t(e.outfit->parts.size());
+          item.default_row = doa4::random_costume_slot::PolicyFromOutfit(*e.outfit).default_row;
           item.identity = e.outfit->identity;
         } else {
           item.underwear = 1;
           item.rows = 1;
+          item.default_row = 0;
           item.identity = e.costume.identity;
         }
         rpo_applied_items_.push_back(item);
@@ -4390,68 +4557,59 @@ class DeadOrAlive4App : public rex::ReXApp {
     doa4::suits::InstallGuards(guard);
     REXLOG_INFO("[doa4][SUITS] load-request guard: {} costume records point at empty slots",
                 doa4::suits::InstalledEmptySlots());
-    if (any_applied || doa4::rp::Get().mode == doa4::rp::Mode::kOnline) {
-      SetUpLabels(memory, game_root, true);  // a lobby (or DOA ONLINE room peer): + the digit cells & 15-row window (ruling C100)
-    }
-    LogSafeFileAsServed();  // after the last overlay install of a lobby start (SetUpLabels' spr.afs)
+    // Every lobby / DOA ONLINE process gets record 204 (blank button plate), digit cells & the 13-row select window
+    // (ruling C100) even with zero custom costumes installed, so vanilla players render the RANDOM row cleanly.
+    SetUpLabels(title, memory, game_root, true);
+    LogSafeFileAsServed(title);  // after the last overlay install of a lobby start (SetUpLabels' spr.afs)
     REXLOG_INFO("[doa4][SUITS] {}{}", suits_status_.Summary(),
                 suits_status_.fingerprint.empty() ? std::string() : " (manifest " + suits_status_.fingerprint + ")");
     for (const std::string& s : suits_status_.skipped) REXLOG_WARN("[doa4][SUITS] skipped {}", s);
   }
 
-  // Ruling C83's observing line: file 952 (file_rows::kSafeFile) read through the installed VFS on d:
-  // (\Device\Cdrom0), its TOC entry and its bytes, as the game would read them. Evidence only: nothing depends on it.
-  void LogSafeFileAsServed() {
-    using rex::X_STATUS;  // the X_STATUS_* codes are macros that cast to the unqualified name (as doa4_afs_vfs.cpp)
+  // Ruling C83's observing line: file 952 (file_rows::kSafeFile) read through the installed VFS on d:,
+  // its TOC entry and its bytes, as the game would read them. Evidence only: nothing depends on it.
+  void LogSafeFileAsServed(rex::kernel::TitleRuntime& title) {
     const char* verdict = "no";
     uint64_t bytes = 0;
     const std::optional<doa4::costumes::FileLoc> loc = doa4::costumes::FileLocation(guest_, doa4::file_rows::kSafeFile);
-    rex::filesystem::Entry* entry =
-        loc ? runtime()->file_system()->ResolvePath(std::string("\\Device\\Cdrom0\\") + loc->archive) : nullptr;
-    rex::filesystem::File* file = nullptr;
-    if (entry && entry->Open(rex::filesystem::FileAccess::kGenericRead, &file) == X_STATUS_SUCCESS && file) {
-      const auto read = [file](uint64_t at, std::span<uint8_t> out) {
-        size_t n = 0;
-        return file->ReadSync(out, size_t(at), &n) == X_STATUS_SUCCESS && n == out.size();
-      };
-      std::vector<uint8_t> toc(8 + 8 * (size_t(loc->entry) + 1));
-      if (read(0, toc)) {
-        const auto le32 = [&toc](size_t i) {
-          return uint32_t(toc[i]) | uint32_t(toc[i + 1]) << 8 | uint32_t(toc[i + 2]) << 16 | uint32_t(toc[i + 3]) << 24;
+    if (loc) {
+      rex::filesystem::OpenOptions opts;
+      opts.disposition = rex::filesystem::Disposition::kOpen;
+      opts.access = rex::filesystem::Access::kReadAccess;
+      if (auto opened = title.GetFileSystem().Open(std::string("d:\\") + loc->archive, opts);
+          opened && opened->file) {
+        auto* file = opened->file.get();
+        const auto read = [file](uint64_t at, std::span<uint8_t> out) {
+          auto res = file->Read(out, at);
+          return res && *res == out.size();
         };
-        if (loc->entry < le32(4)) {
-          const uint32_t offset = le32(8 + 8 * size_t(loc->entry)), size = le32(12 + 8 * size_t(loc->entry));
-          bytes = size;
-          uint8_t b[16] = {};
-          if (size == doa4::suits::kPlaceholderSize && read(offset, b) &&
-              std::all_of(std::begin(b), std::end(b), [](uint8_t x) { return x == doa4::suits::kPlaceholderByte; })) {
-            verdict = "yes";
+        std::vector<uint8_t> toc(8 + 8 * (size_t(loc->entry) + 1));
+        if (read(0, toc)) {
+          const auto le32 = [&toc](size_t i) {
+            return uint32_t(toc[i]) | uint32_t(toc[i + 1]) << 8 | uint32_t(toc[i + 2]) << 16 | uint32_t(toc[i + 3]) << 24;
+          };
+          if (loc->entry < le32(4)) {
+            const uint32_t offset = le32(8 + 8 * size_t(loc->entry)), size = le32(12 + 8 * size_t(loc->entry));
+            bytes = size;
+            uint8_t b[16] = {};
+            if (size == doa4::suits::kPlaceholderSize && read(offset, b) &&
+                std::all_of(std::begin(b), std::end(b), [](uint8_t x) { return x == doa4::suits::kPlaceholderByte; })) {
+              verdict = "yes";
+            }
           }
         }
       }
-      file->Destroy();
     }
     REXLOG_INFO("[doa4][LIBRARY] file {} as served: 16 x 0x77 {} ({} bytes)", doa4::file_rows::kSafeFile, verdict, bytes);
   }
 
-  // Costume-select labels past COS. 10 (doa4_suits_labels.h; SetUpSuits calls it only when a suit
-  // was added to the tables). The labels COS. 11-17 are composed from the game folder's own
-  // spChrN.xpr and spChrW.xpr and served through spr.afs on both devices, on top of the title word's
-  // spr.afs when that is in place (one archive, one entry per device: the second overlay must carry
-  // the first). An extended sheet-6 sprite table is installed for good (records 0-196 the original,
-  // 197-203 the labels, or a blank cell if the art failed), and the costume list's ids 133-139 are
-  // steered to 197-203 by the hooks. Without the extended table nothing is steered and the game draws
-  // what it always did.
-  // `lobby` (costume limit plan Task 12, ruling C100): a lobby process also gets the blank "COS." button and
-  // the digit cells 0-9 composed into the same two files (each part independently) and records 204-253 in
-  // a 254-record table (Task 14 fix 1: 215-253 the row parts). A match process (`lobby` false) composes, installs and logs exactly what it did
-  // before (ruling C1: BuildLabelArt / ExtendTableFor / DescribeInstalled give the BASE bytes and text there).
-  void SetUpLabels(rex::memory::Memory* memory, const std::filesystem::path& game_root, bool lobby) {
+  void SetUpLabels(rex::kernel::TitleRuntime& title, rex::kernel::GuestAddressSpace* memory,
+                   const std::filesystem::path& game_root, bool lobby) {
     doa4::labels::LabelArt art = doa4::labels::BuildLabelArt(game_root, lobby, title_spr_);
     if (art.overlay) {
       const std::string parts = doa4::labels::OverlayParts(art);
       const std::string installed = doa4::afs::InstallOverlays(
-          *runtime()->file_system(), {{doa4::labels::kSprArchive, art.overlay}},
+          title.GetFileSystem(), {{doa4::labels::kSprArchive, art.overlay}},
           {{doa4::labels::kSprArchive,
             {{doa4::labels::kSprChrN, "spChrN.xpr " + parts}, {doa4::labels::kSprChrW, "spChrW.xpr " + parts}}}});
       if (!installed.empty()) doa4::labels::NotInstalled(&art, installed);
@@ -4475,7 +4633,7 @@ class DeadOrAlive4App : public rex::ReXApp {
                     art.digits_error);
       }
     }
-    // Task 13 (ruling C112): a lobby draws the costume list as a 15-row window from here on, whatever happens to the
+    // Task 13 (ruling C112): a lobby draws the costume list as a 13-row window from here on, whatever happens to the
     // table below; the digit ink only when the digit cells composed and were installed (NotInstalled drops it).
     const doa4::labels::DigitInk* ink = lobby && art.digits_error.empty() && art.ink ? &*art.ink : nullptr;
     if (lobby) doa4::suits::InstallSelectWindow(ink);
@@ -4515,26 +4673,30 @@ class DeadOrAlive4App : public rex::ReXApp {
   // captured, and rpo_live's AtPostSetup then makes an offline start (R256). With the maxima the image's own select cells
   // (23 of 40 bytes), the stand-in record and the profile index table (unlock parity plan Task 2): without them there is
   // no maximum either, so a room never runs with half of the fixed set.
-  void CaptureRetailCostumeMax() {
-    rex::Runtime* rt = runtime();
-    rex::memory::Memory* memory = rt ? rt->memory() : nullptr;
+  void CaptureRetailCostumeMax(rex::kernel::TitleRuntime& title) {
+    const rex::memory::GuestMembase membase = title.GetMembase();
     std::optional<doa4::rpo::gate::RetailMax> max;
     std::optional<doa4::rpo::gate::RetailSelect> select;
-    if (memory) {
+    if (membase.TranslateVirtual<uint8_t*>(0) != nullptr) {
       namespace gate = doa4::rpo::gate;
-      const uint8_t* kmax = memory->TranslateVirtual<uint8_t*>(doa4::costume_lists::kMax);
+      const uint8_t* kmax = membase.TranslateVirtual<uint8_t*>(doa4::costume_lists::kMax);
       if (kmax) max = gate::CaptureRetailMax(std::span<const uint8_t>(kmax, doa4::costumes::kCharCount));
       for (size_t c = 0; c < doa4::rpo::catalog::kCharCount; ++c) {
         rpo_retail_models_[c].fill(255u);
+        constexpr uint32_t kXexMin = 0x82000000u, kXexMax = 0x84000000u;
         const uint32_t* list_ptr_addr =
-            memory->TranslateVirtual<uint32_t*>(doa4::costumes::kListTable + 4u * uint32_t(c));
+            membase.TranslateVirtual<uint32_t*>(doa4::costumes::kListTable + 4u * uint32_t(c));
         const uint32_t list_ptr = list_ptr_addr ? rex::memory::load_and_swap<uint32_t>(list_ptr_addr) : 0;
-        const uint8_t* list_bytes = list_ptr ? memory->TranslateVirtual<uint8_t*>(list_ptr) : nullptr;
+        const uint8_t* list_bytes = (list_ptr >= kXexMin && list_ptr < kXexMax)
+                                        ? membase.TranslateVirtual<uint8_t*>(list_ptr)
+                                        : nullptr;
         rpo_retail_first_model_[c] = list_bytes ? list_bytes[0] : 0;
         const uint32_t* var_ptr_addr =
-            memory->TranslateVirtual<uint32_t*>(doa4::costumes::kVarTable + 4u * uint32_t(c));
+            membase.TranslateVirtual<uint32_t*>(doa4::costumes::kVarTable + 4u * uint32_t(c));
         const uint32_t var_ptr = var_ptr_addr ? rex::memory::load_and_swap<uint32_t>(var_ptr_addr) : 0;
-        const uint8_t* var_bytes = var_ptr ? memory->TranslateVirtual<uint8_t*>(var_ptr) : nullptr;
+        const uint8_t* var_bytes = (var_ptr >= kXexMin && var_ptr < kXexMax)
+                                       ? membase.TranslateVirtual<uint8_t*>(var_ptr)
+                                       : nullptr;
         const uint32_t rmax = (max && c < max->count) ? max->by_character[c] : 0u;
         if (list_bytes && var_bytes && rmax > 0u) {
           uint32_t list_idx = 0;
@@ -4549,9 +4711,9 @@ class DeadOrAlive4App : public rex::ReXApp {
       }
       constexpr uint32_t kSelectCells = 0x82F5EF30;  // the Versus select table (24 cells; the last is filled at boot)
       constexpr size_t kImageCells = gate::kGridCells - 1;
-      const uint8_t* cells = memory->TranslateVirtual<uint8_t*>(kSelectCells);
-      const uint8_t* stand_in = memory->TranslateVirtual<uint8_t*>(doa4::tweaks::kSelectStandIn);
-      const uint8_t* chars = memory->TranslateVirtual<uint8_t*>(doa4::unlocks::kProfileIndexToChar);
+      const uint8_t* cells = membase.TranslateVirtual<uint8_t*>(kSelectCells);
+      const uint8_t* stand_in = membase.TranslateVirtual<uint8_t*>(doa4::tweaks::kSelectStandIn);
+      const uint8_t* chars = membase.TranslateVirtual<uint8_t*>(doa4::unlocks::kProfileIndexToChar);
       if (cells && stand_in && chars) {
         select = gate::CaptureRetailSelect(std::span<const uint8_t>(cells, kImageCells * gate::kCellBytes),
                                            std::span<const uint8_t>(stand_in, gate::kCellBytes),
@@ -4586,46 +4748,45 @@ class DeadOrAlive4App : public rex::ReXApp {
       uw::FallBackTo16x9();
       return;
     }
-    if (!rex::cvar::SetFlagByName("present_letterbox", "false")) {
+    // Set at kLock so SDK F4 "Save to config" never persists present_letterbox = false into dead_or_alive_4.toml.
+    if (!rex::GetSettingsRegistry().SetText(rex::SettingLayer::kLock, "gpu.xenos.present_letterbox", "false")) {
       REXLOG_WARN("[doa4][ULTRAWIDE] could not switch present_letterbox off: the picture may be pillarboxed");
     }
     REXLOG_INFO("[doa4][ULTRAWIDE] running at {} (camera {:#010x}, 2D scale {:#010x})", uw::AspectText(uw::Running()), value,
                 uw::Values().scale);
   }
 
-  void SetUpExtras() {
-    // Vanilla mode (doa4_vanilla.h): latched once, first, before the early return below (a lobby with no guest memory still
-    // latches) and before any covered reader runs. A match process latches off whatever is saved.
+  void SetUpExtras(rex::kernel::TitleRuntime& title) {
     doa4::vanilla::Latch(doa4::vanilla::LatchValue(kind_, rex::cvar::Query<bool>("doa4_vanilla_only")));
     {  // The aspect ratio (doa4_ultrawide.h): latched once, here, before any guest code; a match process runs 16:9.
       namespace uw = doa4::ultrawide;
       const bool lobby = kind_ == doa4::colour_costumes::ProcessKind::kLobby;
       uw::Latch(uw::LatchValue(lobby, uw::AspectFromText(rex::cvar::Query<std::string>("doa4_aspect_ratio"))), lobby);
     }
-    rex::Runtime* rt = runtime();
-    rex::memory::Memory* memory = rt ? rt->memory() : nullptr;
-    if (!memory) {
+    auto* memory = &static_cast<rex::kernel::GuestAddressSpace&>(title.GetGuestHeap());
+    const rex::memory::GuestMembase membase = title.GetMembase();
+    if (!memory || membase.TranslateVirtual<uint8_t*>(0) == nullptr) {
       REXLOG_WARN("[doa4][EXTRAS] no guest memory; Extras tab disabled");
       return;
     }
-    guest_.read = [memory](uint32_t address) {
-      return *memory->TranslateVirtual<uint8_t*>(address);
+    guest_.read = [membase](uint32_t address) {
+      return *membase.TranslateVirtual<uint8_t*>(address);
     };
-    guest_.write = [memory](uint32_t address, uint8_t value) {
-      *memory->TranslateVirtual<uint8_t*>(address) = value;
+    guest_.write = [membase](uint32_t address, uint8_t value) {
+      *membase.TranslateVirtual<uint8_t*>(address) = value;
     };
-    guest_.write_be32 = [memory](uint32_t address, uint32_t value) {
+    guest_.write_be32 = [membase](uint32_t address, uint32_t value) {
 #if defined(_WIN32)
-      *memory->TranslateVirtual<uint32_t*>(address) = _byteswap_ulong(value);
+      *membase.TranslateVirtual<uint32_t*>(address) = _byteswap_ulong(value);
 #else
-      *memory->TranslateVirtual<uint32_t*>(address) = std::byteswap(value);
+      *membase.TranslateVirtual<uint32_t*>(address) = std::byteswap(value);
 #endif
     };
     protect_ = [memory](uint32_t address, uint32_t size, bool writable) {
-      rex::memory::BaseHeap* heap = memory->LookupHeap(address);
+      rex::kernel::BaseHeap* heap = memory->LookupHeap(address);
       const uint32_t access =
-          writable ? (rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite)
-                   : rex::memory::kMemoryProtectRead;
+          writable ? (rex::kernel::kMemoryProtectRead | rex::kernel::kMemoryProtectWrite)
+                   : rex::kernel::kMemoryProtectRead;
       return heap && heap->Protect(address, size, access);
     };
     patcher_.CaptureOriginals(guest_, [memory](uint32_t size) { return memory->SystemHeapAlloc(size); });
@@ -4634,16 +4795,30 @@ class DeadOrAlive4App : public rex::ReXApp {
       if (block) doa4::move_guard::FillEmptyRecord(block, [this](uint32_t a, uint8_t v) { guest_.Write(a, v); });
       doa4::move_guard::Install(block);
     }
-    {  // Alpha-152's teleport light block (doa4_teleport_light.h, plan D2 / ruling TC19): in every process, never
-       // conditional on colour rows, the lowest free vE range bottom-up (0xE0FFF000 = physical 0x01000000 expected, just
-       // above the SDK's GPU writeback); the game allocates top-down there. A failed reservation installs nothing.
+    {  // Base-kit restoration of Jann Lee's CPU-only taunt (move 0x131) as Taunt 3 on 88 F+P+K / 8a.
+      const uint32_t buf = memory->SystemHeapAlloc(doa4::jannlee_taunt::kGuestBufferSize);
+      if (!buf) {
+        REXLOG_ERROR("[doa4][JANNLEE] SystemHeapAlloc({}) failed; Taunt 3 restoration skipped",
+                     doa4::jannlee_taunt::kGuestBufferSize);
+      } else {
+        const std::string err =
+            doa4::jannlee_taunt::GlobalPatcher().InstallCommandList(guest_, buf, protect_);
+        if (err.empty()) {
+          REXLOG_INFO("[doa4][JANNLEE] Taunt 3 (move 0x131 on 88 F+P+K / 8a) installed at {:#010x}",
+                      buf);
+        } else {
+          REXLOG_ERROR("[doa4][JANNLEE] Taunt 3 command list patch failed: {}", err);
+        }
+      }
+    }
+    {  // Alpha-152's teleport light block (doa4_teleport_light.h, plan D2 / ruling TC19).
       namespace tl = doa4::teleport_light;
-      rex::memory::BaseHeap* heap = memory->LookupHeapByType(true, 4096);
+      rex::kernel::BaseHeap* heap = memory->LookupHeapByType(true, 4096);
       uint32_t address = 0;
       const bool ok = heap && heap->AllocRange(0xE0000000u, 0xFFCFFFFFu, tl::kBlockBytes, 4096,
-                                               rex::memory::kMemoryAllocationReserve |
-                                                   rex::memory::kMemoryAllocationCommit,
-                                               rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite,
+                                               rex::kernel::kMemoryAllocationReserve |
+                                                   rex::kernel::kMemoryAllocationCommit,
+                                               rex::kernel::kMemoryProtectRead | rex::kernel::kMemoryProtectWrite,
                                                false, &address);
       if (ok && address) {
         const uint32_t physical = memory->GetPhysicalAddress(address);
@@ -4658,8 +4833,10 @@ class DeadOrAlive4App : public rex::ReXApp {
     }
     guest_ready_ = true;
     SetUpUltrawide();
+    if (rex::cvar::Query<bool>("doa4_show_hitboxes")) {
+      PostToUI([this] { SetHitboxOverlay(true); });
+    }
     const auto& tweaks = doa4::tweaks::AllTweaks();
-    // Vanilla mode leaves out the colour and swimsuit rows only: the saved tweak boxes apply at load as with it off.
     if (doa4::vanilla::Running()) REXLOG_INFO("[doa4][VANILLA] on: colour and swimsuit rows left out; tweaks and Age follow their own boxes");
     for (size_t i = 0; i < tweaks.size(); ++i) {
       if (!rex::cvar::Query<bool>(tweaks[i].cvar)) continue;
@@ -4672,21 +4849,15 @@ class DeadOrAlive4App : public rex::ReXApp {
                      error.empty() ? "no error" : error, in_memory);
       }
     }
-    // The load is over: the at-load-only tweak (Alpha-152) is refused from here on, in both directions, so nothing of it is
-    // patched while the game runs. Her select model follows the bytes in memory, not the cvar (which the menu may change).
     patcher_.EndLoad();
     const bool running_alpha152 = patcher_.IsOn(guest_, doa4::tweaks::kAlpha152);
-    doa4::alpha_select::Enable(running_alpha152);  // before any guest code: the boot copy's hook reads it
+    doa4::alpha_select::Enable(running_alpha152);
     running_alpha152_.store(running_alpha152 ? 1 : 0, std::memory_order_release);
     if (running_alpha152) {
-      // Unlock parity plan Task 2 (real online): the 24th select cell's switch is hers; in a DOA ONLINE room it reads 0,
-      // as on a PC without her, and 1 again outside (doa4_suits_hooks.cpp SyncSelectSwitch). Never installed without her.
-      // It runs on guest threads: its own lock, and copies of what it calls (never `this`). One failed unprotect switches
-      // it off (a hook that runs every frame calls it).
       doa4::suits::InstallSelectSwitchWriter([read = guest_.read, write = guest_.write,
                                               protect = protect_](uint8_t value) {
         static std::mutex mutex;
-        static bool off = false, warned_open = false;  // under the mutex
+        static bool off = false, warned_open = false;
         constexpr uint32_t kSwitch = doa4::suits::kSelectSwitch;
         std::lock_guard<std::mutex> lock(mutex);
         if (off) return false;
@@ -4694,14 +4865,14 @@ class DeadOrAlive4App : public rex::ReXApp {
         if (!protect(kSwitch, 1, true)) {
           off = true;
           REXLOG_WARN("[doa4][RPO] select switch {:#010x} could not be made writable; it stays {} thread={}", kSwitch,
-                      read(kSwitch), rex::thread::current_thread_system_id());
+                      read(kSwitch), rex::platform::GetCallerSystemThreadID());
           return false;
         }
         write(kSwitch, value);
         if (!protect(kSwitch, 1, false) && !warned_open) {
           warned_open = true;
           REXLOG_WARN("[doa4][RPO] select switch {:#010x} = {}, but it could not be made read-only again thread={}", kSwitch,
-                      value, rex::thread::current_thread_system_id());
+                      value, rex::platform::GetCallerSystemThreadID());
         }
         return true;
       });
@@ -4709,12 +4880,9 @@ class DeadOrAlive4App : public rex::ReXApp {
     StartExtrasTestWatcher();
   }
 
-  // <user_data_root>/<XUID>/544307D1/00000001/ups.dat, or empty before the
-  // kernel has a profile.
+  // <user_data_root>/<XUID>/544307D1/00000001/ups.dat (ReXGlue's fixed offline profile XUID).
   std::filesystem::path SaveFolder() const {
-    auto* ks = rex::system::kernel_state();
-    const uint64_t xuid = ks && ks->user_profile() ? ks->user_profile()->xuid() : 0;
-    return doa4::SaveDir(UserData(), xuid);
+    return doa4::SaveDir(UserData(), 0xB13EBABEBABEBABEULL);
   }
 
   // <user_data_root>/doa4_save_backups: outside the folder the game lists its
@@ -4785,51 +4953,25 @@ class DeadOrAlive4App : public rex::ReXApp {
     });
   }
 
-  // DOA4 accesses its data via paths like d:\chrone.afs, D:\Sound\... and
-  // d:\dic\... where the disc root *is* the game data directory (NOT a
-  // parent containing a DOA4\ subdir). Mount our game_data_root directly at
-  // \Device\Cdrom0 and point d: there.
-  void MountDiscRoot() {
-    auto* rt = runtime();
-    if (!rt || !rt->file_system()) return;
-    std::filesystem::path game_root = std::filesystem::absolute(rt->game_data_root());
-    if (game_root.empty()) {
-      REXLOG_WARN("[doa4][DISC] game_data_root empty; leaving d: as-is");
-      return;
-    }
-    const char* disc_mount = "\\Device\\Cdrom0";
-    auto disc = std::make_unique<rex::filesystem::HostPathDevice>(disc_mount, game_root, true);
-    if (!disc->Initialize() || !rt->file_system()->RegisterDevice(std::move(disc))) {
-      REXLOG_WARN("[doa4][DISC] failed to mount {} at {}", doa4::Utf8(game_root), disc_mount);
-      return;
-    }
-    rt->file_system()->UnregisterSymbolicLink("d:");
-    rt->file_system()->RegisterSymbolicLink("d:", disc_mount);
-    REXLOG_INFO("[doa4][DISC] mounted {} at {}; d: -> {} (d:\\foo == game:\\foo)",
-                doa4::Utf8(game_root), disc_mount, disc_mount);
-  }
-
   // DOA4 opens cache:\chrone.afs, cmn.afs, mot.afs, etc. and treats failure
-  // as fatal (KeBugCheck(14)). On Xbox 360 these are pre-staged from the
-  // game disc into the HDD cache partition; for us the original files live
-  // in the game data directory, so just symlink cache: to the same place.
-  void MountCacheDevice() {
-    auto* rt = runtime();
-    if (!rt || !rt->file_system()) return;
-    rt->file_system()->RegisterSymbolicLink("cache:", "\\Device\\Harddisk0\\Partition1");
-    REXLOG_INFO("[doa4][CACHE] symlinked cache: -> \\Device\\Harddisk0\\Partition1 (game data)");
+  // as fatal (KeBugCheck(14)). v0.13's standard mounts already link d: to
+  // \Device\Harddisk0\Partition1 (the game data folder), so link cache: there too.
+  void MountCacheDevice(rex::kernel::TitleRuntime& title) {
+    if (auto linked = title.GetFileSystem().Link("cache:", "\\Device\\Harddisk0\\Partition1"); !linked) {
+      REXLOG_WARN("[doa4][CACHE] link cache: failed: {}", linked.error().message);
+    } else {
+      REXLOG_INFO("[doa4][CACHE] symlinked cache: -> \\Device\\Harddisk0\\Partition1 (game data)");
+    }
   }
 
-  static std::string ReadGuestString(uint32_t addr, size_t max_len = 128) {
+  static std::string ReadGuestString(const rex::memory::GuestMembase& membase, uint32_t addr, size_t max_len = 128) {
     if (addr == 0) return "<null>";
-    auto* ks = rex::system::kernel_state();
-    if (!ks || !ks->memory()) return "<no-base>";
-    auto* base = ks->memory()->virtual_membase();
-    if (!base) return "<no-base>";
+    const uint8_t* ptr = membase.TranslateVirtual<uint8_t*>(addr);
+    if (!ptr) return "<no-base>";
     std::string out;
     out.reserve(max_len);
     for (size_t i = 0; i < max_len; ++i) {
-      uint8_t c = base[addr + i];
+      uint8_t c = ptr[i];
       if (c == 0) break;
       if (c < 0x20 || c > 0x7e) {
         out.push_back('?');
@@ -4840,9 +4982,8 @@ class DeadOrAlive4App : public rex::ReXApp {
     return out;
   }
 
-  void DumpGuestStrings() {
-    // Assertion string-literal triplets passed to sub_82892670 by various
-    // getters. lis -32254 -> 0x82020000 base.
+  void DumpGuestStrings(rex::kernel::TitleRuntime& title) {
+    const rex::memory::GuestMembase membase = title.GetMembase();
     auto base_addr = [](int32_t off) -> uint32_t { return 0x82020000u + (uint32_t)off; };
     struct Entry { const char* tag; uint32_t addr; };
     Entry exact[] = {
@@ -4855,7 +4996,7 @@ class DeadOrAlive4App : public rex::ReXApp {
     };
     for (auto& e : exact) {
       REXLOG_INFO("[doa4][STR] {} @ {:#x} = '{}'", e.tag, e.addr,
-                  ReadGuestString(e.addr, 200));
+                  ReadGuestString(membase, e.addr, 200));
     }
   }
 
@@ -4936,22 +5077,21 @@ class DeadOrAlive4App : public rex::ReXApp {
       auto nap = [&wait_or_stop] { wait_or_stop(5000ms); };
       size_t prev_running = 0;
       for (int round = 0; round < 240 && !snap_stop_.load(std::memory_order_acquire); ++round) {
-        auto* ks = rex::system::kernel_state();
-        auto* ot = ks ? ks->object_table() : nullptr;
-        if (!ot) { nap(); continue; }
-        std::vector<rex::system::object_ref<rex::system::XThread>> threads;
-        try { threads = ot->GetObjectsByType<rex::system::XThread>(); }
+        auto* rt = doa4::sdk::Runtime();
+        if (!rt || !rt->IsLoaded()) { nap(); continue; }
+        std::vector<rex::kernel::ThreadPin> threads;
+        try { threads = rt->GetThreadRegistry().All(); }
         catch (...) { nap(); continue; }
 
         uint32_t main_lr = 0;
         size_t guest_total = 0, guest_running = 0;
         for (auto& t : threads) {
-          if (!t || !t->is_guest_thread()) continue;
+          if (!t || !t->IsGuestThread()) continue;
           ++guest_total;
-          if (t->is_running()) ++guest_running;
-          if (t->main_thread()) {
-            auto* ts = t->thread_state();
-            auto* pctx = ts ? ts->context() : nullptr;
+          if (t->IsRunning()) ++guest_running;
+          if (t->IsMainThread()) {
+            auto* ts = t->GetThreadState();
+            auto* pctx = ts ? ts->GetContext() : nullptr;
             if (pctx) main_lr = (uint32_t)pctx->lr;
           }
         }
@@ -4962,14 +5102,14 @@ class DeadOrAlive4App : public rex::ReXApp {
           REXLOG_INFO("[doa4][SNAP] full dump (round {}{}) guest={} running={}",
                       round, collapse ? ", running collapsed" : "", guest_total, guest_running);
           for (auto& t : threads) {
-            if (!t || !t->is_guest_thread()) continue;
-            auto* ts = t->thread_state();
-            auto* pctx = ts ? ts->context() : nullptr;
+            if (!t || !t->IsGuestThread()) continue;
+            auto* ts = t->GetThreadState();
+            auto* pctx = ts ? ts->GetContext() : nullptr;
             uint32_t lr = pctx ? (uint32_t)pctx->lr : 0u;
             uint32_t r1 = pctx ? (uint32_t)pctx->r1.u64 : 0u;
             REXLOG_INFO("[doa4][SNAP]  tid={:2} {}{} lr={} r1={:#x}",
-                        t->thread_id(), t->main_thread() ? "M" : " ",
-                        t->is_running() ? "R" : "-", symbolize(lr), r1);
+                        t->GetThreadID(), t->IsMainThread() ? "M" : " ",
+                        t->IsRunning() ? "R" : "-", symbolize(lr), r1);
           }
         } else {
           REXLOG_INFO("[doa4][SNAP] guest run={}/{} main_lr={}",

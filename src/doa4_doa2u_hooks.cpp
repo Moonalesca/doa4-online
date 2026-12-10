@@ -32,15 +32,15 @@
 #include <cstring>
 #include <optional>
 
-#include <rex/hook.h>
 #include <rex/ppc/context.h>
+#include <rex/ppc/hook.h>
 
 #include "doa2u_bridge.h"
 #include "doa2u_runtime.h"
 #include "doa4_doa2u_copies.h"
 #include "doa4_doa2u_select.h"
 #include "doa4_doa2u_swap_lock.h"
-#include "generated/default/dead_or_alive_4_init.h"
+#include "generated/default/dead_or_alive_4_funcs.h"
 
 // doa4_suits_hooks.cpp (real online): the commit's parity line and shared-select remote variant preservation; outside
 // a DOA ONLINE room both do nothing.
@@ -49,6 +49,13 @@ extern "C" bool doa4_rpo_remote_commit_slot(PPCContext& ctx, uint8_t* base, uint
                                             uint8_t* out_team, uint8_t* out_idx);
 extern "C" void doa4_rpo_preserve_remote_variant(uint8_t* base, int player, int character, int costume, uint8_t team,
                                                  uint8_t idx, int variant);
+extern "C" bool doa4_random_costume_is_cursor(const uint8_t* base, uint32_t select_struct, int character, int costume);
+extern "C" bool doa4_random_costume_prepare_commit(PPCContext& ctx, uint8_t* base, uint32_t select_struct, int player,
+                                                   int character, int costume, uint32_t lr, int r5, uint8_t* out_team,
+                                                   uint8_t* out_idx, uint8_t* out_button, uint8_t* out_list_count,
+                                                   bool* out_is_mode3);
+extern "C" void doa4_random_costume_finish_commit(uint8_t* base, uint32_t select_struct, int character, uint8_t team,
+                                                  uint8_t idx, uint8_t button, uint8_t list_count, bool is_mode3);
 
 namespace swap_lock = doa4::doa2u_swap_lock;
 
@@ -164,10 +171,9 @@ REX_HOOK_RAW(sub_82337CB0) {
 // check) and the host test's after-check probe (a timed-out guard stands down: the body runs unlocked), then releases
 // them and Records (R13: no log I/O under the stripes). r3/r4 are read before the body; no register is written.
 REX_HOOK_RAW(sub_823391D0) {
-  if (!doa4::doa2u::Active()) return __imp__sub_823391D0(ctx, base);
   const uint32_t first = ctx.r3.u32;
   const int32_t count = ctx.r4.s32;
-  if (count <= 0 || count > 256) return __imp__sub_823391D0(ctx, base);
+  if (first < 0x10000u || count <= 0 || count > 256) return __imp__sub_823391D0(ctx, base);
   const bool enabled = swap_lock::Enabled();
   std::optional<swap_lock::Guard> guard;
   if (enabled) {
@@ -199,12 +205,18 @@ REX_HOOK_RAW(sub_823391D0) {
 // which runs under the owner's stripe (the copy swaps the alternate record as sub_823391D0 does). The stripe is released
 // after the copy, then RecordReset counts the call (also with the switch off). No stuck check, no Record.
 REX_HOOK_RAW(sub_82338668) {
-  if (!doa4::doa2u::Active()) return __imp__sub_82338668(ctx, base);
+  if (ctx.r3.u32 < 0x10000u) {
+    return doa4::doa2u::Active() ? doa4::doa2u_copy::CopyOf_sub_82338668(ctx, base) : __imp__sub_82338668(ctx, base);
+  }
   const uint32_t owner = REX_LOAD_U32(ctx.r3.u32 + 104);
   const bool enabled = swap_lock::Enabled();
   std::optional<swap_lock::Guard> guard;
-  if (enabled) guard.emplace(swap_lock::StripesFor(&owner, 1), swap_lock::kTimeout);
-  doa4::doa2u_copy::CopyOf_sub_82338668(ctx, base);
+  if (enabled) guard.emplace(swap_lock::StripeMask{uint16_t(1u << swap_lock::StripeOf(owner))}, swap_lock::kTimeout);
+  if (doa4::doa2u::Active()) {
+    doa4::doa2u_copy::CopyOf_sub_82338668(ctx, base);
+  } else {
+    __imp__sub_82338668(ctx, base);
+  }
   const bool contended = enabled && guard->contended();
   const bool timed_out = enabled && !guard->locked();
   guard.reset();
@@ -271,6 +283,9 @@ Cursor CursorOf(uint8_t* base, uint32_t s, int player) {
   const uint32_t character = base[s + sel::kCharacterOffset];
   if (character >= doa4::costumes::kCharCount) return {};
   const int costume = base[s + sel::kCursorCostumeOffset + character];
+  if (doa4_random_costume_is_cursor(base, s, int(character), costume)) {
+    return {costume, std::nullopt, int(character)};
+  }
   return {costume, sel::DimsForPlayer(SelectGuest(base), player, int(character), costume), int(character)};
 }
 
@@ -396,6 +411,8 @@ REX_HOOK_RAW(sub_82524D78) {
 REX_HOOK_RAW(sub_82525848) {
   const uint32_t s = ctx.r4.u32;
   const int player = sel::PlayerIndex(s);
+  const uint32_t lr = uint32_t(ctx.lr);
+  const int orig_r5 = int(ctx.r5.s32);
   doa4_rpo_commit_line(base, player);
   int character = -1, costume = -1;
   if (player >= 0) {
@@ -404,7 +421,7 @@ REX_HOOK_RAW(sub_82525848) {
       character = cursor.character;
       costume = cursor.costume;
       const std::optional<int> variant =
-          sel::CommitDecision(sel::LivePlayers(), player, uint32_t(ctx.lr), int(ctx.r5.s32),
+          sel::CommitDecision(sel::LivePlayers(), player, lr, orig_r5,
                               cursor.dims ? &*cursor.dims : nullptr, cursor.character, cursor.costume);
       if (variant) ctx.r5.u64 = uint64_t(*variant);
     } else {
@@ -414,6 +431,16 @@ REX_HOOK_RAW(sub_82525848) {
         costume = int(base[s + sel::kCursorCostumeOffset + c]);
       }
     }
+  }
+  uint8_t rand_team = 0xFF, rand_idx = 0xFF, rand_button = 0, rand_list_count = 0;
+  bool rand_mode3 = false;
+  if (player >= 0 && doa4_random_costume_prepare_commit(ctx, base, s, player, character, costume, lr, orig_r5,
+                                                        &rand_team, &rand_idx, &rand_button, &rand_list_count,
+                                                        &rand_mode3)) {
+    __imp__sub_82525848(ctx, base);
+    doa4_random_costume_finish_commit(base, s, character, rand_team, rand_idx, rand_button, rand_list_count,
+                                      rand_mode3);
+    return;
   }
   uint8_t team = 0, idx = 0;
   const int final_variant = int(ctx.r5.s32);

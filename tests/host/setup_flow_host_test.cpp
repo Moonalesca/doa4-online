@@ -113,6 +113,35 @@ static void TestImageHappyPath() {
   CHECK(flow.progress().done == 7 * kGB / 2 && flow.progress().total == 7 * kGB);
 }
 
+static void TestDefaultExtractDir() {
+  // Non-empty default_extract_dir overrides <iso_dir>/DOA4.
+  {
+    Fake f;
+    f.isos = {fs::path("/isos/doa4.iso")};
+    Effects fx = f.Make();
+    fx.default_extract_dir = fs::path("/games/DOA4/game");
+    Flow flow(std::move(fx));
+    flow.ChooseImage();
+    CHECK(flow.stage() == Stage::kTarget);
+    CHECK(flow.target() == fs::path("/games/DOA4/game"));
+    CHECK(flow.CanExtract());
+    flow.Extract();
+    CHECK(flow.stage() == Stage::kFinished);
+    CHECK(f.done == std::vector<fs::path>{fs::path("/games/DOA4/game")});
+  }
+  // Empty default_extract_dir falls back to iso.parent_path() / "DOA4".
+  {
+    Fake f;
+    f.isos = {fs::path("/isos/doa4.iso")};
+    Effects fx = f.Make();
+    CHECK(fx.default_extract_dir.empty());
+    Flow flow(std::move(fx));
+    flow.ChooseImage();
+    CHECK(flow.stage() == Stage::kTarget);
+    CHECK(flow.target() == fs::path("/isos/DOA4"));
+  }
+}
+
 static void TestImageRefusals() {
   const fs::path iso = "D:/isos/x.iso";
   for (const auto& [verdict, needle] : std::vector<std::pair<Verdict, std::string>>{
@@ -414,6 +443,7 @@ static void TestScriptDoa2u() {
 
 int main() {
   TestImageHappyPath();
+  TestDefaultExtractDir();
   TestImageRefusals();
   TestDialogCancelChangesNothing();
   TestFolderPath();

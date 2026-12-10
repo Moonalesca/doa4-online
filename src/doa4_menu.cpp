@@ -1,6 +1,7 @@
 // In-game menu (Escape): Game, Controls, Photo, Extras and Online tabs. See doa4_menu.h.
 
 #include "doa4_menu.h"
+#include "doa4_ta_tag_all.h"
 #include "doa4_vanilla.h"
 
 #include <imgui.h>
@@ -19,25 +20,21 @@
 #include <string>
 #include <vector>
 
-#include <fmt/format.h>
-
-#include <rex/audio/output_gain.h>
-#include <rex/audio/speaker_mode.h>
-#include <rex/cvar.h>
-#include <rex/input/input_system.h>
-#include <rex/input/pad_remap.h>
-#include <rex/input/pad_vibration.h>
-#include <rex/logging.h>
-#include <rex/ui/display_mode.h>
-#include <rex/ui/imgui_drawer.h>
-#include <rex/ui/keybinds.h>
+#include <rex/app/app.h>
+#include <rex/apu/output_gain.h>
+#include <rex/apu/speaker_mode.h>
+#include <rex/hid/input_system.h>
+#include <rex/hid/pad_remap.h>
+#include <rex/hid/pad_vibration.h>
+#include <rex/input_keys.h>
+#include <rex/logging/log_category.h>
+#include <rex/netplay/audio_control.h>
+#include <rex/netplay/hid_control.h>
 #include <rex/ui/ui_event.h>
+#include <rex/ui/ui_system.h>
 #include <rex/ui/window.h>
 
 #if defined(_WIN32)
-#include <rex/ui/d3d12/d3d12_presenter.h>
-#include <rex/ui/window_win.h>
-
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -47,15 +44,21 @@
 #include <windows.h>
 #endif
 
+#include "doa4_age_sync.h"
 #include "doa4_config.h"
 #include "doa4_discord.h"
 #include "doa4_display.h"
 #include "doa4_doa2u_import_view.h"
 #include "doa4_extras_copies.h"
+#include "doa4_freecam.h"
+#include "doa4_freecam_binds.h"
+#include "doa4_freecam_runtime.h"
 #include "doa4_gamefiles.h"
 #include "doa4_graphics.h"
 #include "doa4_language.h"
 #include "doa4_photo_win.h"
+#include "doa4_portable.h"
+#include "doa4_sdk.h"
 #include "doa4_suits_import_view.h"
 #include "doa4_speakers.h"
 #include "doa4_suits_bust.h"
@@ -94,9 +97,8 @@ void AddMenuFont(ImFontAtlas* atlas) {
 
 namespace {
 
-using rex::input::PadControl;
-using rex::input::PadRemap;
-using rex::X_RESULT;  // X_ERROR_SUCCESS expands to an unqualified X_RESULT
+using rex::hid::PadControl;
+using rex::hid::PadRemap;
 
 // The quit confirm's popup (HK73): title bar "Quit Game", id doa4_quit_confirm (OpenPopup and BeginPopupModal both use
 // this string in the menu window's ID stack).
@@ -112,9 +114,11 @@ void PushQuitColours() {
 
 constexpr std::array<std::string_view, 4> kPadRemapCvars = {"pad_remap_p1", "pad_remap_p2",
                                                             "pad_remap_p3", "pad_remap_p4"};
+constexpr std::array<std::string_view, 4> kPadVibrationCvars = {"pad_vibration_p1", "pad_vibration_p2",
+                                                                "pad_vibration_p3", "pad_vibration_p4"};
 
 // Indexed by PadControl.
-constexpr std::array<const char*, rex::input::kPadControlCount> kPadLabels = {
+constexpr std::array<const char*, rex::hid::kPadControlCount> kPadLabels = {
     "A",     "B",    "X",           "Y",           "LB",       "RB",         "LT",         "RT",
     "Back",  "Start", "L-stick click", "R-stick click", "D-pad up", "D-pad down", "D-pad left",
     "D-pad right"};
@@ -211,6 +215,8 @@ constexpr std::array<const char*, 2> kSpeakersNote = {
     "Automatic follows Windows: 5.1 when the speakers are set to 5.1 or more,",
     "stereo otherwise. 5.1 surround always sends six channels."};
 constexpr float kVolumeSliderWidth = 260.0f;
+constexpr const char* kMuteMusicLabel = "Mute music";
+constexpr const char* kStarGitHubLabel = "Star on GitHub";
 constexpr const char* kVolumeSessionNote = "In an online session the volume is kept until the game closes.";
 constexpr const char* kFollowSpeedLabel = "Slow the sound with the game (online)";
 constexpr const char* kFollowSpeedNote =
@@ -221,13 +227,21 @@ constexpr const char* kSkipIntroLabel = "Skip the intro at start-up";
 constexpr const char* kSkipIntroNote = "Starts at the title screen. Applies at the next start.";
 constexpr const char* kSkippableEndingsLabel = "Story endings can be skipped the first time";
 constexpr const char* kSkippableEndingsNote = "Every story ending can be skipped, even before you have seen it.";
-constexpr const char* kAspectNote =
-    "Pick your screen's shape. 21:9 and 32:9 widen the 3D view over the whole screen; the HUD and menus stay 16:9, centred.";
+constexpr std::array<const char*, 2> kAspectNote = {
+    "Pick your screen's shape. 21:9 and 32:9 widen the 3D view over",
+    "the whole screen; the HUD and menus stay 16:9, centred."};
 constexpr const char* kAspectMatchNote = "Online matches always run at 16:9.";
 constexpr const char* kDiscordLabel = "Show \"Playing Dead or Alive 4 Online\" on Discord";
 constexpr const char* kDiscordNote = "Needs the Discord app running on this PC. Applies at once.";
 constexpr const char* kDiscordNoteUnavailable = "Not available in this build yet.";
 const char* DiscordNote() { return discord::Available() ? kDiscordNote : kDiscordNoteUnavailable; }
+constexpr float kLocalNameFieldWidth = 220.0f;
+constexpr const char* kLocalNameLabel = "Name";
+constexpr const char* kLocalNameRule = "1-15 characters, this name will be used for local leaderboard entries.";
+constexpr const char* kLocalNameSaved = "Saved. Applies right away to your profile and local leaderboards.";
+constexpr const char* kLocalNameReset = "Reset to default (User).";
+constexpr const char* kLocalNameBad =
+    "Use 1-15 letters, numbers, spaces, '-', '_' or '.' (no leading, trailing or double spaces).";
 constexpr const char* kGameFilesNote = "A new location is used from the next start.";
 constexpr const char* kButtonNotesNote = "The game's Type A layout. Its Button Config (Options) can change these.";
 constexpr const char* kNoControllerNote = "No controller in this slot.";
@@ -252,18 +266,79 @@ constexpr const char* kPhotoMonitorNote = "Monitor size: at x4 the same clean, s
 constexpr const char* kPhotoCopyLabel = "Also save a full-quality copy when you save a snapshot to the in-game Album";
 constexpr const char* kPhotoCopyNote = "The copy is the game's 3:2 photo, at the render scale's full quality.";
 
-uint32_t PressedControls(const rex::input::X_INPUT_GAMEPAD& pad) {
+uint32_t PressedControls(const rex::hid::PadState& pad) {
   uint32_t mask = 0;
-  for (size_t i = 0; i < rex::input::kPadControlCount; ++i) {
-    if (rex::input::IsPadControlPressed(pad, static_cast<PadControl>(i))) mask |= 1u << i;
+  for (size_t i = 0; i < rex::hid::kPadControlCount; ++i) {
+    if (rex::hid::IsPadControlPressed(pad, static_cast<PadControl>(i))) mask |= 1u << i;
   }
   return mask;
 }
 
-PadRemap CurrentRemap(int slot) {
+PadRemap CurrentRemap(int slot, rex::netplay::IHidTitleControl* hid) {
+  if (hid) return hid->GetPadRemap(static_cast<uint32_t>(slot));
   PadRemap remap;
-  rex::input::ParsePadRemap(rex::cvar::Query<std::string>(kPadRemapCvars[slot]), &remap);
+  rex::hid::ParsePadRemap(rex::cvar::Query<std::string>(kPadRemapCvars[slot]), &remap);
   return remap;
+}
+
+std::string QueryKeybind(const char* cvar) {
+  std::string v = rex::cvar::Query<std::string>(cvar);
+  if (!v.empty()) return v;
+  const std::string scoped = std::string("hid.") + cvar;
+  if (auto found = rex::GetSettingsRegistry().Find(scoped); found && *found) {
+    return (*found)->GetText();
+  }
+  return {};
+}
+
+std::string DefaultKeybind(const char* cvar) {
+  if (const rex::cvar::FlagEntry* info = rex::cvar::GetFlagInfo(cvar)) {
+    return info->default_value;
+  }
+  const std::string scoped = std::string("hid.") + cvar;
+  if (auto found = rex::GetSettingsRegistry().Find(scoped); found && *found) {
+    return (*found)->GetDefaultText();
+  }
+  return QueryKeybind(cvar);
+}
+
+std::vector<std::pair<uint32_t, uint32_t>> ListWindowedSizes(rex::ui::IUISystem* ui) {
+  static constexpr std::array<std::pair<uint32_t, uint32_t>, 8> kCandidates = {{
+      {640, 360},
+      {960, 540},
+      {1280, 720},
+      {1366, 768},
+      {1600, 900},
+      {1920, 1080},
+      {2560, 1440},
+      {3840, 2160},
+  }};
+  uint32_t max_w = 0, max_h = 0;
+#if defined(_WIN32)
+  if (ui) {
+    if (auto nw = ui->GetNativeWindow(); nw && nw->type == rex::NativeWindow::Type::kWin32 && nw->window) {
+      HMONITOR mon = MonitorFromWindow(static_cast<HWND>(nw->window), MONITOR_DEFAULTTONEAREST);
+      MONITORINFO mi{};
+      mi.cbSize = sizeof(mi);
+      if (mon && GetMonitorInfoW(mon, &mi)) {
+        max_w = static_cast<uint32_t>(std::max<LONG>(0, mi.rcWork.right - mi.rcWork.left));
+        max_h = static_cast<uint32_t>(std::max<LONG>(0, mi.rcWork.bottom - mi.rcWork.top));
+      }
+    }
+  }
+#endif
+  if ((!max_w || !max_h) && ui) {
+    const auto displays = ui->GetDisplays();
+    if (!displays.empty()) {
+      max_w = displays.front().width;
+      max_h = displays.front().height;
+    }
+  }
+  std::vector<std::pair<uint32_t, uint32_t>> out;
+  for (const auto& [cw, ch] : kCandidates) {
+    if (!max_w || !max_h || (cw <= max_w && ch <= max_h)) out.emplace_back(cw, ch);
+  }
+  return out;
 }
 
 // A Hotkeys row's current key: its bind's cvar ("" = (none)).
@@ -279,8 +354,8 @@ const char* RowCvar(const hotkeys::RowRef& r) {
 // either is no key name, only the same text.
 bool SameKeyName(std::string_view a, std::string_view b) {
   return hotkeys::SameKey(a, b, [](std::string_view name) -> std::optional<int> {
-    const rex::ui::VirtualKey vk = rex::ui::ParseVirtualKey(name);
-    if (vk == rex::ui::VirtualKey::kNone) return std::nullopt;
+    const rex::VirtualKey vk = rex::ParseVirtualKey(name);
+    if (vk == rex::VirtualKey::kNone) return std::nullopt;
     return static_cast<int>(vk);
   });
 }
@@ -289,7 +364,7 @@ bool SameKeyName(std::string_view a, std::string_view b) {
 hotkeys::Tables CurrentTables() {
   hotkeys::Tables t;
   for (const KeyRow& row : kKeyRows) {
-    t.keyboard_keys.push_back(rex::cvar::Query<std::string>(row.cvar));
+    t.keyboard_keys.push_back(QueryKeybind(row.cvar));
     t.keyboard_labels.emplace_back(row.label);
   }
   for (size_t i = 0; i < hotkeys::kHotkeys.size(); ++i) t.hotkey_keys.push_back(HotkeyKey(i));
@@ -302,8 +377,7 @@ hotkeys::Tables CurrentTables() {
 std::vector<std::string> KeyboardDefaults() {
   std::vector<std::string> defaults;
   for (const KeyRow& row : kKeyRows) {
-    const rex::cvar::FlagEntry* info = rex::cvar::GetFlagInfo(row.cvar);
-    std::string value = info ? info->default_value : rex::cvar::Query<std::string>(row.cvar);
+    std::string value = DefaultKeybind(row.cvar);
     if (value == "Escape") value = "Return";
     defaults.push_back(std::move(value));
   }
@@ -340,13 +414,15 @@ hotkeys::RowRef WidestLabelRow() {
 
 }  // namespace
 
-MenuDialog::MenuDialog(rex::ui::ImGuiDrawer* drawer, MenuHost host)
-    : rex::ui::ImGuiDialog(drawer), host_(std::move(host)) {
-  host_.window->AddInputListener(this, kInputZOrder);
-  // HK12: ImGui's gamepad navigation while a menu exists (the menu feeds the events itself, DrivePad).
-  ImGuiIO& io = GetIO();
-  io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
-  io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+MenuDialog::MenuDialog(rex::ui::IUISystem* ui_sys, MenuHost host)
+    : doa4::ui::ImGuiDialog(ui_sys), host_(std::move(host)) {
+  if (ui()) {
+    event_listener_guard_ = ui()->AddEventListener(*this);
+    // HK12: ImGui's gamepad navigation while a menu exists (the menu feeds the events itself, DrivePad).
+    ImGuiIO& io = ui()->GetImGuiIO();
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+    io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+  }
   if (host_.opened_by_pad && *host_.opened_by_pad >= 0 && *host_.opened_by_pad < 4) {
     drive_slot_ = *host_.opened_by_pad;  // A2
     slot_ = *host_.opened_by_pad;        // A5: the remap table listens on the pad in the player's hand
@@ -355,9 +431,13 @@ MenuDialog::MenuDialog(rex::ui::ImGuiDrawer* drawer, MenuHost host)
 
 MenuDialog::~MenuDialog() {
   *alive_ = false;
-  ImGuiIO& io = GetIO();  // also makes the drawer's ImGui context current (ImGuiDrawer::GetIO)
-  FeedNav(io, nav_feed_.Stop());  // no key left down in ImGui (applied at its next frame)
-  quit_nav_.Reset();              // paired with every nav_feed_.Stop() (quit confirm plan)
+  if (ui()) {
+    ImGuiIO& io = ui()->GetImGuiIO();
+    FeedNav(io, nav_feed_.Stop());  // no key left down in ImGui (applied at its next frame)
+    io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
+    io.BackendFlags &= ~ImGuiBackendFlags_HasGamepad;
+  }
+  quit_nav_.Reset();  // paired with every nav_feed_.Stop() (quit confirm plan)
   // HK96: the quit confirm never outlives the menu. The menu key, Guide and the Close button destroy the menu on the UI
   // thread outside any ImGui frame (CloseMenu -> menu_.reset()), so there is no frame of this menu to close it in; a
   // popup left in ImGui's open-popup stack would keep blocking mouse hover on every other ImGui window (an inactive
@@ -373,9 +453,12 @@ MenuDialog::~MenuDialog() {
       }
     }
   }
-  io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
-  io.BackendFlags &= ~ImGuiBackendFlags_HasGamepad;
-  host_.window->RemoveInputListener(this);
+  event_listener_guard_.Reset();
+}
+
+rex::netplay::IHidTitleControl* MenuDialog::HidControl() const {
+  if (host_.hid) return host_.hid();
+  return REX_INTERFACE(rex::netplay::IHidTitleControl);
 }
 
 void MenuDialog::FeedNav(ImGuiIO& io, const std::vector<pad_menu::NavEvent>& events) {
@@ -422,9 +505,9 @@ void MenuDialog::ApplyPendingFocus(pad_menu::Spot spot) {
 
 void MenuDialog::DrivePad(ImGuiIO& io) {
   namespace pm = doa4::pad_menu;
-  rex::input::InputSystem* input = host_.input ? host_.input() : nullptr;
-  if (!input) return;
-  const auto sample = [](const rex::input::X_INPUT_GAMEPAD& g) {
+  rex::netplay::IHidTitleControl* hid = HidControl();
+  if (!hid) return;
+  const auto sample = [](const rex::hid::PadState& g) {
     return pm::PadSample{uint16_t(g.buttons), int16_t(g.thumb_lx), int16_t(g.thumb_ly)};
   };
   // A press on a pad that begins from no menu key down (A, B, a direction, LB, RB).
@@ -434,7 +517,7 @@ void MenuDialog::DrivePad(ImGuiIO& io) {
   // HK45 on every route (fix round 1): pad_menu::ListenGuard decides, once per frame and before any claim, from the
   // listen state after this frame's PollPadListen.
   pm::PadFrameIn in;
-  in.listening = listen_ == Listen::kPad;
+  in.listening = listen_ == Listen::kPad || listen_ == Listen::kFreeCamPad;
   in.driving = drive_slot_.has_value();
   pm::PadSample s{};
   std::optional<int> claimer;
@@ -443,14 +526,13 @@ void MenuDialog::DrivePad(ImGuiIO& io) {
     // Opened by Escape (or the keyboard): the first pad pressed in this opening drives it (A2). Every slot is read on
     // every frame, a listen running or not, so a button held from a listen stays "held" and cannot claim later.
     for (int slot = 0; slot < 4; ++slot) {
-      rex::input::X_INPUT_STATE raw{};
-      const X_RESULT r = input->GetRawState(uint32_t(slot), &raw);
-      if (r == X_ERROR_BUSY) continue;
-      if (r != X_ERROR_SUCCESS) {
+      const rex::netplay::RawPadReading reading = hid->GetRawPadState(uint32_t(slot));
+      if (reading.status == rex::netplay::RawPadStatus::kBusy) continue;
+      if (reading.status != rex::netplay::RawPadStatus::kOk) {
         claim_seen_[slot] = false;
         continue;
       }
-      const pm::PadSample now = sample(raw.gamepad);
+      const pm::PadSample now = sample(reading.state);
       if (!claimer && claim_seen_[slot] && menu_key_down(now) && !menu_key_down(claim_last_[slot])) {
         claimer = slot;
         claim_prev_buttons = claim_last_[slot].buttons;  // TabStep's prev: the sample before the press
@@ -462,12 +544,11 @@ void MenuDialog::DrivePad(ImGuiIO& io) {
     in.claim_press = claimer.has_value();
     in.has_sample = true;
   } else {
-    rex::input::X_INPUT_STATE raw{};
-    const X_RESULT r = input->GetRawState(uint32_t(*drive_slot_), &raw);
-    if (r == X_ERROR_SUCCESS) {
-      s = sample(raw.gamepad);
+    const rex::netplay::RawPadReading reading = hid->GetRawPadState(uint32_t(*drive_slot_));
+    if (reading.status == rex::netplay::RawPadStatus::kOk) {
+      s = sample(reading.state);
       in.has_sample = true;
-    } else if (r != X_ERROR_BUSY) {  // HK46: the driving pad is gone: its keys go up (busy: keep the last state)
+    } else if (reading.status != rex::netplay::RawPadStatus::kBusy) {  // HK46: the driving pad is gone: its keys go up
       FeedNav(io, nav_feed_.Stop());
       quit_nav_.Reset();
       drive_has_last_ = false;
@@ -605,7 +686,7 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
   // with it.
   // The user (2026-11-11): the larger font in fullscreen (borderless or exclusive), the SDK's 10 px one in a window, from
   // the window's live state, so a switch while the menu is open changes it on the next frame.
-  const bool large = host_.window && host_.window->IsFullscreen();
+  const bool large = ui() ? ui()->GetSettings().fullscreen.Get() : rex::cvar::Query<bool>("fullscreen");
   if (!large) {
     ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase);
   } else if (g_menu_font) {
@@ -704,6 +785,25 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
     if (ImGui::Button((CloseLabel() + "###close").c_str())) {
       host_.defer(host_.close_menu);
     }
+    const std::string star_url = online_view::RepoPageUrl(DOA4_RELEASE_REPO);
+    if (!star_url.empty()) {
+      const float star_w = ImGui::CalcTextSize(kStarGitHubLabel).x + ImGui::GetStyle().FramePadding.x * 2;
+      ImGui::SameLine();
+      const float avail = ImGui::GetContentRegionAvail().x;
+      if (avail > star_w) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - star_w));
+      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.24f, 0.28f, 0.70f));
+      ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.32f, 0.36f, 0.44f, 0.90f));
+      ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.18f, 0.20f, 0.25f, 1.00f));
+      if (ImGui::Button(kStarGitHubLabel)) {
+        REXLOG_INFO("[doa4][menu] Star on GitHub: {}", star_url);
+        host_.defer([close = host_.close_menu, star_url] {
+          if (close) close();
+          photo::OpenUrl(star_url);
+        });
+      }
+      ImGui::PopStyleColor(3);
+      ImGui::SetItemTooltip("Enjoying DOA4 Online? Click to star the project on GitHub!");
+    }
     // The quit confirm, in the menu window's own ID stack (HK73). Invariant: on every drawn frame the popup is open
     // exactly when confirm_open_ is set. A popup left in ImGui's popup stack by a menu closed with the confirm up (the
     // menu key or Guide; a new MenuDialog starts with confirm_open_ false) is closed on the frame it is seen.
@@ -746,8 +846,11 @@ void MenuDialog::DrawQuitConfirm() {
   ImGui::SetItemDefaultFocus();  // D2: Cancel is the first highlight on every route (only acts on the appearing frame)
   if (quit) {
     REXLOG_INFO("[doa4][menu] Quit Game pressed: closing the game");
-    rex::ui::Window* window = host_.window;
-    host_.defer([window] { window->RequestClose(); });
+    if (host_.request_close) {
+      host_.defer(host_.request_close);
+    } else {
+      host_.defer([] { rex::app::RequestShutdown(0); });
+    }
   } else if (cancel || cancel_pending_) {
     ImGui::CloseCurrentPopup();
     confirm_open_ = false;
@@ -780,9 +883,18 @@ float MenuDialog::WidestRow() {
   std::vector<float> w;
   // Game
   for (const char* m : kDisplayModes) w.push_back(toggle(m));
-  for (const char* t : {kDisplayModeNote, kVsyncNote, kOutputSizeNote, kSkipIntroNote, kGameFilesNote, kSkippableEndingsNote,
-                        kAspectNote, kAspectMatchNote}) {
+  for (const char* t : {kDisplayModeNote, kVsyncNote, kOutputSizeNote, kSkipIntroNote, kGameFilesNote,
+                        kSkippableEndingsNote, kAspectMatchNote}) {
     w.push_back(text(t));
+  }
+  for (const char* t : kAspectNote) w.push_back(text(t));
+  {
+    std::vector<std::string> aspects;
+    for (int i = 0; i < ultrawide::kAspectCount; ++i) {
+      aspects.push_back(ultrawide::kAspectLabels[i]);
+      w.push_back(text(fmt::format("Applies after a restart (running at {}).", ultrawide::kAspectLabels[i])));
+    }
+    w.push_back(toggles(aspects));
   }
   w.push_back(toggle("VSync"));
   w.push_back(row({text(kOutputSizeLabel), display::MenuPx(kOutputSizeComboWidth, ImGui::GetFontSize())}));
@@ -813,7 +925,7 @@ float MenuDialog::WidestRow() {
   w.push_back(toggle(kFollowSpeedLabel));
   w.push_back(text(kFollowSpeedNote));
   w.push_back(text(kFollowSpeedSessionNote));
-  w.push_back(row({display::MenuPx(kVolumeSliderWidth, ImGui::GetFontSize()), text("Reset")}));
+  w.push_back(row({display::MenuPx(kVolumeSliderWidth, ImGui::GetFontSize()), button("Reset"), toggle(kMuteMusicLabel)}));
   w.push_back(text(fmt::format("Custom ({}) set in dead_or_alive_4.toml.", rex::cvar::Query<int32_t>("anisotropic_override"))));
   {
     ExtrasState unsaved;  // both restart warnings (UnsavedUnlocksWarning), whichever shows
@@ -827,7 +939,13 @@ float MenuDialog::WidestRow() {
   w.push_back(toggle(kSkippableEndingsLabel));
   w.push_back(toggle(kDiscordLabel));
   w.push_back(text(DiscordNote()));
+  if (!rpo::live::NameFieldShown(rpo::live::Started())) {
+    w.push_back(row({text(kLocalNameLabel), display::MenuPx(kLocalNameFieldWidth, ImGui::GetFontSize()),
+                     button("Save##local_player_name")}));
+    w.push_back(text(kLocalNameRule));
+  }
   w.push_back(row({button("Change..."), text(online_view::kLockedText), button("Open folder")}));
+  w.push_back(button("Move files into game folder..."));
   // Controls
   w.push_back(toggles(std::array<std::string, 4>{"Player 1", "Player 2", "Player 3", "Player 4"}));
   w.push_back(toggle("Vibration (Player 4)"));
@@ -840,6 +958,19 @@ float MenuDialog::WidestRow() {
   w.push_back(toggle(kKeyboardLabel));
   w.push_back(row({text("Keyboard is"), toggle("P1##kbd"), toggle("P2##kbd"), toggle("P3##kbd"), toggle("P4##kbd")}));
   w.push_back(button("Reset keyboard"));
+  // Free Camera section in Controls tab.
+  w.push_back(row({toggle("Enable Free Camera (offline only)"), text("(disabled during online sessions)")}));
+  w.push_back(row({text("Look sensitivity"), display::MenuPx(kVolumeSliderWidth, ImGui::GetFontSize()),
+                   button("Reset")}));
+  {
+    const float fc_col0 = display::MenuPx(170.0f, ImGui::GetFontSize());
+    w.push_back(fc_col0 + row({button(kPadListenText), button("L3+R3"), button(kHotkeysClear)}) +
+                st.CellPadding.x * 4 + 1.0f);
+    w.push_back(fc_col0 + row({button(kHotkeyListenText), button(kHotkeysClear)}) +
+                st.CellPadding.x * 4 + 1.0f);
+    w.push_back(button("Reset Free Camera controller"));
+    w.push_back(button("Reset Free Camera keyboard"));
+  }
   // Hotkeys (P1.C3): each row as drawn (its label column, its key button with today's key or the listen text, Clear),
   // Reset hotkeys, and the red status line's K1 refusal and K5 reset note for the widest label of either table.
   {
@@ -887,7 +1018,7 @@ float MenuDialog::WidestRow() {
   if (host_.online.state) in = host_.online.state(false);
   w.push_back(OnlineTab::WidestRow(in, online_view::Describe(in),
                                    host_.extras ? UnsavedUnlocksWarning(*host_.extras) : nullptr));
-  w.push_back(button(CloseLabel()));  // under every tab
+  w.push_back(row({button(CloseLabel()), button(kStarGitHubLabel)}));  // footer bar under every tab
   float widest = 0;
   for (float x : w) widest = std::max(widest, x);
   return widest;
@@ -904,6 +1035,17 @@ void MenuDialog::DrawVideoSettings() {
       host_.online.shown_changed();
     }
   }
+
+  bool show_hitboxes = rex::cvar::Query<bool>("doa4_show_hitboxes");
+  ImGui::BeginDisabled(!host_.guest);
+  if (ImGui::Checkbox("Show hitboxes / hurtboxes (F10)###show_hitboxes", &show_hitboxes)) {
+    if (SetPresentationSetting("doa4_show_hitboxes", show_hitboxes ? "true" : "false", false) &&
+        host_.set_hitboxes && host_.defer) {
+      host_.defer([fn = host_.set_hitboxes, show_hitboxes] { fn(show_hitboxes); });
+    }
+  }
+  ImGui::EndDisabled();
+  ImGui::TextDisabled("Red = hitbox, yellow = hurtbox. Local only (never shown to other players online).");
 
   ImGui::SeparatorText("Render scale");
   int& saved_scale = *host_.saved_scale;
@@ -1037,7 +1179,7 @@ void MenuDialog::DrawSpeakerSettings() {
   ImGui::PushID("volume");
   int volume = rex::cvar::Query<int32_t>("audio_volume");
   ImGui::SetNextItemWidth(display::MenuPx(kVolumeSliderWidth, ImGui::GetFontSize()));
-  if (ImGui::SliderInt("##volume", &volume, rex::audio::kVolumePercentMin, rex::audio::kVolumePercentMax,
+  if (ImGui::SliderInt("##volume", &volume, rex::apu::kVolumePercentMin, rex::apu::kVolumePercentMax,
                        "%d %%", ImGuiSliderFlags_AlwaysClamp)) {
     if (!rex::cvar::SetFlagByName("audio_volume", std::to_string(volume))) {
       status_ = fmt::format("Could not set audio_volume to {}.", volume);
@@ -1055,7 +1197,12 @@ void MenuDialog::DrawSpeakerSettings() {
   }
   ImGui::SameLine();
   if (ImGui::Button("Reset")) {
-    SetPresentationSetting("audio_volume", std::to_string(rex::audio::kVolumePercentDefault), false);
+    SetPresentationSetting("audio_volume", std::to_string(rex::apu::kVolumePercentDefault), false);
+  }
+  ImGui::SameLine();
+  bool mute_music = rex::cvar::Query<bool>("doa4_mute_music");
+  if (ImGui::Checkbox(kMuteMusicLabel, &mute_music)) {
+    SetPresentationSetting("doa4_mute_music", mute_music ? "true" : "false", false);
   }
   ImGui::PopID();
   if (SessionLocked()) ImGui::TextColored(kNoteColor, "%s", kVolumeSessionNote);
@@ -1066,8 +1213,13 @@ void MenuDialog::DrawSpeakerSettings() {
     // Near a session SetPresentationSetting writes no saved line: this one records the flip (the session's own
     // "aspeed switch:" line has the value it started with).
     const bool locked = SessionLocked();
-    if (SetPresentationSetting("audio_follow_speed", follow_speed ? "true" : "false", false) && locked) {
-      REXLOG_INFO("[doa4][UI] audio_follow_speed = {} (this session only, not saved)", follow_speed);
+    if (SetPresentationSetting("audio_follow_speed", follow_speed ? "true" : "false", false)) {
+      if (auto* audio = REX_INTERFACE(rex::netplay::IAudioTitleControl)) {
+        audio->SetSpeedFollowEnabled(follow_speed);
+      }
+      if (locked) {
+        REXLOG_INFO("[doa4][UI] audio_follow_speed = {} (this session only, not saved)", follow_speed);
+      }
     }
   }
   ImGui::TextDisabled("%s", kFollowSpeedNote);
@@ -1110,7 +1262,10 @@ void MenuDialog::DrawSpeakerSettings() {
   for (const char* line : kSpeakersNote) ImGui::TextDisabled("%s", line);
 
   ImGui::SeparatorText("Output device");
-  const rex::audio::OutputInfo info = rex::audio::GetOutputInfo();
+  rex::netplay::AudioOutputInfo info{};
+  if (auto* audio = REX_INTERFACE(rex::netplay::IAudioTitleControl)) {
+    info = audio->GetOutputInfo();
+  }
   ImGui::TextWrapped("%s", speakers::DescribeOutput(info.device_channels, info.stream_channels).c_str());
   if (info.stream_channels != 0) {
     ImGui::TextWrapped("The game is sending: %s.", info.stream_channels == 2 ? "stereo" : "5.1");
@@ -1121,80 +1276,101 @@ void MenuDialog::DrawSpeakerSettings() {
 }
 
 void MenuDialog::DrawControlsTab() {
-  DrawPadSection();
-  ImGui::Spacing();
-  ImGui::SeparatorText("What the buttons do");
-  if (ImGui::BeginTable("button_notes", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
-    ImGui::TableSetupColumn("Button", ImGuiTableColumnFlags_WidthFixed, display::MenuPx(kTableFirstColumnWidth, ImGui::GetFontSize()));
-    ImGui::TableSetupColumn("Action");
-    for (const auto& note : kButtonNotes) {
-      ImGui::TableNextRow();
-      ImGui::TableNextColumn();
-      ImGui::TextUnformatted(note[0]);
-      ImGui::TableNextColumn();
-      ImGui::TextUnformatted(note[1]);
+  // Poll the selected pad before any CollapsingHeader so pad_connected_ and Free Camera pad listens stay active
+  // even when the Controller section is collapsed.
+  if (rex::netplay::IHidTitleControl* hid = HidControl()) {
+    const rex::netplay::RawPadReading reading = hid->GetRawPadState(static_cast<uint32_t>(slot_));
+    if (reading.status != rex::netplay::RawPadStatus::kBusy) {  // busy: keep last frame's answer
+      pad_connected_ = reading.status == rex::netplay::RawPadStatus::kOk;
+      if (pad_connected_ && listen_ == Listen::kPad) {
+        PollPadListen(reading.state);
+      } else if (pad_connected_ && listen_ == Listen::kFreeCamPad) {
+        PollFreeCamPadListen(reading.state);
+      }
     }
-    ImGui::EndTable();
   }
-  ImGui::TextDisabled("%s", kButtonNotesNote);
-  ImGui::Spacing();
-  DrawKeyboardSection();
-  ImGui::Spacing();
-  DrawHotkeysSection();
+
+  if (ImGui::CollapsingHeader("Controller", ImGuiTreeNodeFlags_DefaultOpen)) {
+    DrawPadSection();
+    ImGui::Spacing();
+    ImGui::SeparatorText("What the buttons do");
+    if (ImGui::BeginTable("button_notes", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+      ImGui::TableSetupColumn("Button", ImGuiTableColumnFlags_WidthFixed, display::MenuPx(kTableFirstColumnWidth, ImGui::GetFontSize()));
+      ImGui::TableSetupColumn("Action");
+      for (const auto& note : kButtonNotes) {
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(note[0]);
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(note[1]);
+      }
+      ImGui::EndTable();
+    }
+    ImGui::TextDisabled("%s", kButtonNotesNote);
+    ImGui::Spacing();
+  } else if (listen_ == Listen::kPad) {
+    listen_ = Listen::kNone;
+  }
+
+  if (ImGui::CollapsingHeader("Keyboard", ImGuiTreeNodeFlags_DefaultOpen)) {
+    DrawKeyboardSection();
+    ImGui::Spacing();
+  } else if (listen_ == Listen::kKey) {
+    listen_ = Listen::kNone;
+  }
+
+  if (ImGui::CollapsingHeader("Free Camera", ImGuiTreeNodeFlags_DefaultOpen)) {
+    DrawFreeCameraSection();
+    ImGui::Spacing();
+  } else if (listen_ == Listen::kFreeCamPad || listen_ == Listen::kFreeCamKey) {
+    listen_ = Listen::kNone;
+  }
+
+  if (ImGui::CollapsingHeader("Hotkeys", ImGuiTreeNodeFlags_DefaultOpen)) {
+    DrawHotkeysSection();
+  } else if (listen_ == Listen::kHotkey) {
+    listen_ = Listen::kNone;
+  }
 }
 
 void MenuDialog::DrawPadSection() {
-  ImGui::SeparatorText("Controller");
   for (int slot = 0; slot < 4; ++slot) {
     if (slot) ImGui::SameLine();
     std::string label = fmt::format("Player {}", slot + 1);
     if (ImGui::RadioButton(label.c_str(), slot_ == slot) && slot_ != slot) {
       slot_ = slot;
       pad_connected_ = false;
-      if (listen_ == Listen::kPad) listen_ = Listen::kNone;
+      if (listen_ == Listen::kPad || listen_ == Listen::kFreeCamPad) listen_ = Listen::kNone;
     }
   }
-  // Issue #25: this slot's rumble on or off (SDK pad_vibration_pN; every backend, so above the SDL-only note). Saved at
-  // once; turning it off also stops a rumble already running (SDL keeps the motors on until the next call).
+  // Issue #25: this slot's rumble on or off (SDK hid.pad_vibration_pN). Saved at once; turning it off
+  // through IHidTitleControl immediately sends zero motor speeds to stop any active rumble on that slot.
+  rex::netplay::IHidTitleControl* hid = HidControl();
   {
-    const std::string_view cvar = rex::input::kPadVibrationCvars[slot_];
-    bool vibration = rex::cvar::Query<bool>(cvar);
+    const std::string_view cvar = kPadVibrationCvars[slot_];
+    bool vibration = hid ? hid->GetSlotVibration(static_cast<uint32_t>(slot_)) : rex::cvar::Query<bool>(cvar);
     const std::string label = fmt::format("Vibration (Player {})", slot_ + 1);
     if (ImGui::Checkbox(label.c_str(), &vibration)) {
+      if (hid) (void)hid->SetSlotVibration(static_cast<uint32_t>(slot_), vibration);
       SetAndSave(cvar, vibration ? "true" : "false", false);
-      rex::input::InputSystem* input = host_.input ? host_.input() : nullptr;
-      if (!vibration && input) {
-        rex::input::X_INPUT_VIBRATION stop;
-        stop.left_motor_speed = uint16_t(0);
-        stop.right_motor_speed = uint16_t(0);
-        input->SetState(static_cast<uint32_t>(slot_), &stop);
-      }
     }
-  }
-  if (rex::cvar::Query<std::string>("input_backend") != "sdl") {
-    ImGui::TextWrapped("Controller remapping needs the SDL input backend (input_backend = sdl).");
-    return;
   }
 
-  rex::input::InputSystem* input = host_.input ? host_.input() : nullptr;
-  rex::input::X_INPUT_STATE raw{};
-  const X_RESULT result = input ? input->GetRawState(slot_, &raw) : X_ERROR_DEVICE_NOT_CONNECTED;
-  if (result != X_ERROR_BUSY) {  // busy: keep last frame's answer
-    pad_connected_ = result == X_ERROR_SUCCESS;
-    if (pad_connected_ && listen_ == Listen::kPad) {
-      PollPadListen(raw.gamepad);
-    }
+  const rex::netplay::RawPadReading reading =
+      hid ? hid->GetRawPadState(static_cast<uint32_t>(slot_)) : rex::netplay::RawPadReading{};
+  if (reading.status != rex::netplay::RawPadStatus::kBusy) {  // refresh if Player slot radio changed this frame
+    pad_connected_ = reading.status == rex::netplay::RawPadStatus::kOk;
   }
-  const bool connected = pad_connected_ && result == X_ERROR_SUCCESS;
+  const bool connected = pad_connected_ && reading.status == rex::netplay::RawPadStatus::kOk;
   if (!pad_connected_) {
     ImGui::TextDisabled("%s", kNoControllerNote);
   }
 
-  const PadRemap remap = CurrentRemap(slot_);
+  const PadRemap remap = CurrentRemap(slot_, hid);
   if (ImGui::BeginTable("pad", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
     ImGui::TableSetupColumn("Control", ImGuiTableColumnFlags_WidthFixed, display::MenuPx(kTableFirstColumnWidth, ImGui::GetFontSize()));
     ImGui::TableSetupColumn("Driven by");
-    for (size_t row = 0; row < rex::input::kPadControlCount; ++row) {
+    for (size_t row = 0; row < rex::hid::kPadControlCount; ++row) {
       ImGui::TableNextRow();
       ImGui::TableNextColumn();
       ImGui::TextUnformatted(kPadLabels[row]);
@@ -1204,7 +1380,7 @@ void MenuDialog::DrawPadSection() {
       const char* text = listening ? kPadListenText
                                    : kPadLabels[static_cast<size_t>(remap.source[row])];
       if (ImGui::Button(text, ImVec2(-FLT_MIN, 0.0f)) && !listening) {
-        StartPadListen(row, connected ? &raw.gamepad : nullptr);
+        StartPadListen(row, connected ? &reading.state : nullptr);
       }
       ImGui::PopID();
     }
@@ -1213,22 +1389,25 @@ void MenuDialog::DrawPadSection() {
   std::string reset = fmt::format("Reset Player {}", slot_ + 1);
   if (ImGui::Button(reset.c_str())) {
     listen_ = Listen::kNone;
+    if (hid) (void)hid->SetPadRemap(static_cast<uint32_t>(slot_), PadRemap{});
     SetAndSave(kPadRemapCvars[slot_], "", true);
   }
 }
 
 void MenuDialog::DrawKeyboardSection() {
-  ImGui::SeparatorText("Keyboard");
   bool mnk_mode = rex::cvar::Query<bool>("mnk_mode");
   if (ImGui::Checkbox(kKeyboardLabel, &mnk_mode)) {
     SetAndSave("mnk_mode", mnk_mode ? "true" : "false", false);
   }
-  const int32_t user = rex::cvar::Query<int32_t>("mnk_user_index");
+  rex::netplay::IHidTitleControl* hid = HidControl();
+  const int32_t user =
+      hid ? static_cast<int32_t>(hid->GetKeyboardUserIndex()) : rex::cvar::Query<int32_t>("mnk_user_index");
   ImGui::TextUnformatted("Keyboard is");
   for (int32_t slot = 0; slot < 4; ++slot) {
     ImGui::SameLine();
     std::string label = fmt::format("P{}##kbd", slot + 1);
     if (ImGui::RadioButton(label.c_str(), user == slot) && user != slot) {
+      if (hid) (void)hid->SetKeyboardUserIndex(static_cast<uint32_t>(slot));
       SetAndSave("mnk_user_index", std::to_string(slot), false);
     }
   }
@@ -1243,7 +1422,7 @@ void MenuDialog::DrawKeyboardSection() {
       ImGui::TableNextColumn();
       ImGui::PushID(static_cast<int>(100 + row));
       const bool listening = listen_ == Listen::kKey && listen_row_ == row;
-      std::string key = rex::cvar::Query<std::string>(kKeyRows[row].cvar);
+      std::string key = QueryKeybind(kKeyRows[row].cvar);
       std::string text = listening ? kKeyListenText
                                    : (key.empty() ? "(none)" : key);
       // P1.C4: the pad's navigation skips the key buttons (a key is pressed on the keyboard); the mouse still clicks
@@ -1265,8 +1444,157 @@ void MenuDialog::DrawKeyboardSection() {
   }
 }
 
+void MenuDialog::DrawFreeCameraSection() {
+  const bool online_locked = SessionLocked();
+  bool enabled = rex::cvar::Query<bool>("doa4_freecam_enabled");
+  ImGui::BeginDisabled(online_locked);
+  if (ImGui::Checkbox("Enable Free Camera (offline only)", &enabled)) {
+    if (SetPresentationSetting("doa4_freecam_enabled", enabled ? "true" : "false", false)) {
+      freecam::runtime::ReloadSettingsFromCvars();
+      REXLOG_INFO("[doa4][FREECAM] doa4_freecam_enabled = {}", enabled);
+    }
+  }
+  ImGui::EndDisabled();
+  if (online_locked) {
+    ImGui::SameLine();
+    ImGui::TextDisabled("(disabled during online sessions)");
+  }
+
+  // Look sensitivity slider (live-updating while dragging, persisted on release).
+  ImGui::PushID("freecam_look_sens");
+  int look_sens = rex::cvar::Query<int32_t>("doa4_freecam_look_sens");
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted("Look sensitivity");
+  ImGui::SameLine();
+  ImGui::SetNextItemWidth(display::MenuPx(kVolumeSliderWidth, ImGui::GetFontSize()));
+  if (ImGui::SliderInt("##look_sens", &look_sens, freecam::kLookSensPercentMin,
+                       freecam::kLookSensPercentMax, "%d %%", ImGuiSliderFlags_AlwaysClamp)) {
+    if (rex::cvar::SetFlagByName("doa4_freecam_look_sens", std::to_string(look_sens))) {
+      freecam::runtime::ReloadSettingsFromCvars();
+    } else {
+      status_ = fmt::format("Could not set doa4_freecam_look_sens to {}.", look_sens);
+    }
+  }
+  if (ImGui::IsItemDeactivatedAfterEdit() && !online_locked) {
+    const int saved_sens = rex::cvar::Query<int32_t>("doa4_freecam_look_sens");
+    std::string error = SaveTomlKey(host_.config_path, "doa4_freecam_look_sens", std::to_string(saved_sens));
+    if (error.empty()) {
+      status_.clear();
+      REXLOG_INFO("[doa4][FREECAM] doa4_freecam_look_sens = {} saved", saved_sens);
+    } else {
+      status_ = "Could not save settings: " + error;
+    }
+  }
+  ImGui::SameLine();
+  if (ImGui::Button("Reset")) {
+    if (SetPresentationSetting("doa4_freecam_look_sens",
+                               std::to_string(freecam::kLookSensPercentDefault), false)) {
+      freecam::runtime::ReloadSettingsFromCvars();
+    }
+  }
+  ImGui::PopID();
+
+  rex::netplay::IHidTitleControl* hid = HidControl();
+  const rex::netplay::RawPadReading reading =
+      hid ? hid->GetRawPadState(static_cast<uint32_t>(slot_)) : rex::netplay::RawPadReading{};
+  const bool pad_ok = pad_connected_ && reading.status == rex::netplay::RawPadStatus::kOk;
+  const ImGuiStyle& style = ImGui::GetStyle();
+  const float clear_w = ImGui::CalcTextSize(kHotkeysClear).x + style.FramePadding.x * 2;
+  const float col0_w = display::MenuPx(170.0f, ImGui::GetFontSize());
+
+  if (ImGui::CollapsingHeader("Free Camera controller bindings")) {
+    freecam::PadBindTable pad_binds = freecam::runtime::GetPadBinds();
+    if (ImGui::BeginTable("freecam_pad", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+      ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, col0_w);
+      ImGui::TableSetupColumn("Button");
+      for (size_t row = 0; row < size_t(freecam::PadAction::kCount); ++row) {
+        const auto act = static_cast<freecam::PadAction>(row);
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(freecam::PadActionLabel(act));
+        ImGui::TableNextColumn();
+        ImGui::PushID(static_cast<int>(400 + row));
+        const bool listening = listen_ == Listen::kFreeCamPad && listen_row_ == row;
+        const char* text = listening ? kPadListenText : freecam::PadTokenLabel(pad_binds.bind[row]);
+        const bool is_toggle = act == freecam::PadAction::kToggleFreeCam;
+        const float chord_w = is_toggle ? (ImGui::CalcTextSize("L3+R3").x + style.FramePadding.x * 2 + style.ItemSpacing.x) : 0.0f;
+        const float btn_w = std::max(1.0f, ImGui::GetContentRegionAvail().x - clear_w - style.ItemSpacing.x - chord_w);
+        if (ImGui::Button(text, ImVec2(btn_w, 0.0f)) && !listening) {
+          StartFreeCamPadListen(row, pad_ok ? &reading.state : nullptr);
+        }
+        if (is_toggle) {
+          ImGui::SameLine();
+          if (ImGui::Button("L3+R3")) {
+            listen_ = Listen::kNone;
+            freecam::AssignPadBind(&pad_binds, act, freecam::PadToken::kL3R3Chord);
+            SaveFreeCamPadBinds(pad_binds);
+          }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(kHotkeysClear)) {
+          listen_ = Listen::kNone;
+          freecam::AssignPadBind(&pad_binds, act, freecam::PadToken::kNone);
+          SaveFreeCamPadBinds(pad_binds);
+        }
+        ImGui::PopID();
+      }
+      ImGui::EndTable();
+    }
+    if (ImGui::Button("Reset Free Camera controller")) {
+      listen_ = Listen::kNone;
+      SaveFreeCamPadBinds(freecam::DefaultPadBinds());
+    }
+  }
+
+  if (ImGui::CollapsingHeader("Free Camera keyboard bindings")) {
+    const std::string fc_key = HotkeyKey(hotkeys::kFreeCam);
+    const std::string photo_key = HotkeyKey(hotkeys::kPhoto);
+    const std::string note = fmt::format(
+        "Toggle Free Camera ({}) and Take Photo ({}) are in Hotkeys below. Right-mouse drag looks.",
+        fc_key.empty() ? "unbound" : fc_key, photo_key.empty() ? "unbound" : photo_key);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("%s", note.c_str());
+    ImGui::PopStyleColor();
+    freecam::KeyBindTable key_binds = freecam::runtime::GetKeyBinds();
+    if (ImGui::BeginTable("freecam_key", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+      ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, col0_w);
+      ImGui::TableSetupColumn("Key");
+      for (size_t row = 0; row < size_t(freecam::KeyAction::kCount); ++row) {
+        const auto act = static_cast<freecam::KeyAction>(row);
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(freecam::KeyActionLabel(act));
+        ImGui::TableNextColumn();
+        ImGui::PushID(static_cast<int>(500 + row));
+        const bool listening = listen_ == Listen::kFreeCamKey && listen_row_ == row;
+        const std::string& cur = key_binds.bind[row];
+        const std::string text = listening ? kHotkeyListenText : (cur.empty() ? "(none)" : cur);
+        const float btn_w = std::max(1.0f, ImGui::GetContentRegionAvail().x - clear_w - style.ItemSpacing.x);
+        ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+        const bool clicked = ImGui::Button(text.c_str(), ImVec2(btn_w, 0.0f));
+        ImGui::PopItemFlag();
+        if (clicked && !listening) {
+          listen_ = Listen::kFreeCamKey;
+          listen_row_ = row;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(kHotkeysClear)) {
+          listen_ = Listen::kNone;
+          freecam::AssignKeyBind(&key_binds, act, "");
+          SaveFreeCamKeyBinds(key_binds);
+        }
+        ImGui::PopID();
+      }
+      ImGui::EndTable();
+    }
+    if (ImGui::Button("Reset Free Camera keyboard")) {
+      listen_ = Listen::kNone;
+      SaveFreeCamKeyBinds(freecam::DefaultKeyBinds());
+    }
+  }
+}
+
 void MenuDialog::DrawHotkeysSection() {
-  ImGui::SeparatorText("Hotkeys");
   if (ImGui::BeginTable("hotkeys", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
     ImGui::TableSetupColumn("Hotkey", ImGuiTableColumnFlags_WidthFixed, HotkeyLabelWidth());
     ImGui::TableSetupColumn("Key");
@@ -1347,156 +1675,164 @@ void MenuDialog::DrawExtrasTab() {
     }
   }
 
-  ImGui::SeparatorText("Unlocks");
-  const std::optional<uint32_t> profile =
-      host_.guest ? unlocks::FindProfile(*host_.guest) : std::nullopt;
-  if (!profile) {
-    ImGui::TextDisabled("%s", kLoadProfileNote);
-  }
-  for (const UnlockRow& row : kUnlockRows) {
-    const bool done = profile && unlocks::IsUnlocked(*host_.guest, *profile, row.what);
-    ImGui::BeginDisabled(!profile || done || extras_locked);
-    if (ImGui::Button(row.label, ImVec2(display::MenuPx(kExtrasButtonWidth, ImGui::GetFontSize()), 0.0f)) &&
-        !(host_.refuse && host_.refuse(std::string("unlock ") + row.label, &status_))) {
-      std::string error;
-      if (UnlockWithBackup(*host_.guest, *profile, row.what, host_.save_dir, host_.backup_root,
-                           BackupStamp(), host_.extras, &error)) {
-        status_.clear();
-        REXLOG_INFO("[doa4][EXTRAS] {}: {}", row.label, host_.extras->last_change);
-      } else {
-        status_ = error;
-        REXLOG_ERROR("[doa4][EXTRAS] {}: {}", row.label, error);
+  if (ImGui::CollapsingHeader("Unlocks", ImGuiTreeNodeFlags_DefaultOpen)) {
+    const std::optional<uint32_t> profile =
+        host_.guest ? unlocks::FindProfile(*host_.guest) : std::nullopt;
+    if (!profile) {
+      ImGui::TextDisabled("%s", kLoadProfileNote);
+    }
+    for (const UnlockRow& row : kUnlockRows) {
+      const bool done = profile && unlocks::IsUnlocked(*host_.guest, *profile, row.what);
+      ImGui::BeginDisabled(!profile || done || extras_locked);
+      if (ImGui::Button(row.label, ImVec2(display::MenuPx(kExtrasButtonWidth, ImGui::GetFontSize()), 0.0f)) &&
+          !(host_.refuse && host_.refuse(std::string("unlock ") + row.label, &status_))) {
+        std::string error;
+        if (UnlockWithBackup(*host_.guest, *profile, row.what, host_.save_dir, host_.backup_root,
+                             BackupStamp(), host_.extras, &error)) {
+          status_.clear();
+          REXLOG_INFO("[doa4][EXTRAS] {}: {}", row.label, host_.extras->last_change);
+        } else {
+          status_ = error;
+          REXLOG_ERROR("[doa4][EXTRAS] {}: {}", row.label, error);
+        }
+      }
+      ImGui::EndDisabled();
+      if (done) {
+        ImGui::SameLine();
+        ImGui::TextColored(kDoneColor, "Unlocked");
+      }
+      if (row.what == unlocks::Unlock::kStages) {
+        ImGui::Indent();
+        ImGui::TextWrapped(
+            "Also unlocks characters, costumes and voices, and records one Story clear for each "
+            "Story character (shown in Records).");
+        ImGui::Unindent();
       }
     }
-    ImGui::EndDisabled();
-    if (done) {
-      ImGui::SameLine();
-      ImGui::TextColored(kDoneColor, "Unlocked");
+
+    DrawWipeUnlocks(profile, extras_locked);
+
+    ExtrasState& state = *host_.extras;
+    if (!state.last_change.empty()) {
+      ImGui::Spacing();
+      ImGui::TextWrapped("%s", state.last_change.c_str());
     }
-    if (row.what == unlocks::Unlock::kStages) {
-      ImGui::Indent();
+    if (state.waiting_for_save) {
+      ImGui::TextColored(kNoteColor, "Waiting for the game to save...");
       ImGui::TextWrapped(
-          "Also unlocks characters, costumes and voices, and records one Story clear for each "
-          "Story character (shown in Records).");
-      ImGui::Unindent();
+          "Change any Options setting, or finish a mode, to save now. Re-enter character or "
+          "stage select to see the change.");
+    } else if (state.saved) {
+      ImGui::TextColored(kDoneColor, "Saved.");
     }
-  }
-
-  DrawWipeUnlocks(profile, extras_locked);
-
-  ExtrasState& state = *host_.extras;
-  if (!state.last_change.empty()) {
+    if (!state.backup.empty()) {
+      ImGui::TextWrapped("Backup of your save from before the first unlock: %s",
+                         Utf8(state.backup).c_str());
+    } else if (!state.backup_note.empty()) {
+      ImGui::TextWrapped("%s", state.backup_note.c_str());
+    }
+    if (!state.wipe_backup.empty()) {
+      ImGui::TextWrapped("Backup of your save from just before the wipe: %s", Utf8(state.wipe_backup).c_str());
+    }
     ImGui::Spacing();
-    ImGui::TextWrapped("%s", state.last_change.c_str());
-  }
-  if (state.waiting_for_save) {
-    ImGui::TextColored(kNoteColor, "Waiting for the game to save...");
-    ImGui::TextWrapped(
-        "Change any Options setting, or finish a mode, to save now. Re-enter character or "
-        "stage select to see the change.");
-  } else if (state.saved) {
-    ImGui::TextColored(kDoneColor, "Saved.");
-  }
-  if (!state.backup.empty()) {
-    ImGui::TextWrapped("Backup of your save from before the first unlock: %s",
-                       Utf8(state.backup).c_str());
-  } else if (!state.backup_note.empty()) {
-    ImGui::TextWrapped("%s", state.backup_note.c_str());
-  }
-  if (!state.wipe_backup.empty()) {
-    ImGui::TextWrapped("Backup of your save from just before the wipe: %s", Utf8(state.wipe_backup).c_str());
   }
 
-  ImGui::SeparatorText("Game tweaks");
-  const bool rpo_room_locked = host_.rpo_in_room && host_.rpo_in_room();
-  for (const size_t i : tweaks::kMenuOrder) {
-    const tweaks::Tweak& tweak = tweaks::AllTweaks()[i];
-    if (i == tweaks::kHelenaOpera) {
-      ImGui::SeparatorText("Extra costumes");
-      ImGui::TextWrapped(
-          "Added after each character's own costumes. Turning one on also unlocks that character's other costumes. "
-          "Re-enter character select to see the change.");
-      if (rpo_room_locked) {
-        ImGui::TextColored(kNoteColor, "Leave the DOA ONLINE room to change extra costumes.");
+  if (ImGui::CollapsingHeader("Game tweaks & Extra costumes", ImGuiTreeNodeFlags_DefaultOpen)) {
+    const bool rpo_room_locked = host_.rpo_in_room && host_.rpo_in_room();
+    for (const size_t i : tweaks::kMenuOrder) {
+      const tweaks::Tweak& tweak = tweaks::AllTweaks()[i];
+      if (i == tweaks::kHelenaOpera) {
+        ImGui::SeparatorText("Extra costumes");
+        ImGui::TextWrapped(
+            "Added after each character's own costumes. Turning one on also unlocks that character's other costumes. "
+            "Re-enter character select to see the change.");
+        if (rpo_room_locked) {
+          ImGui::TextColored(kNoteColor, "Leave the DOA ONLINE room to change extra costumes.");
+        }
+      }
+      bool on = rex::cvar::Query<bool>(tweak.cvar);
+      // A live tweak is applied to guest memory; an at-load-only one (Alpha-152) is only saved, for the next start.
+      const bool rpo_costume_locked = !tweak.additions.empty() && rpo_room_locked;
+      ImGui::BeginDisabled((!tweak.at_load_only && !host_.guest) || extras_locked || rpo_costume_locked);
+      if (ImGui::Checkbox(tweak.label, &on)) {
+        SetTweak(i, on);
+      }
+      ImGui::EndDisabled();
+      // The game copies her select cell once at boot: the box changes the saved setting, the running game keeps its own.
+      // The running state is asked now, not when the menu was built (before the load it is not known: no note).
+      const tweaks::RestartNote note =
+          i == tweaks::kAlpha152
+              ? tweaks::RestartNoteFor(rex::cvar::Query<bool>(tweak.cvar),
+                                       host_.running_alpha152 ? host_.running_alpha152() : std::nullopt)
+              : tweaks::RestartNote::kNone;
+      if (note != tweaks::RestartNote::kNone) {
+        ImGui::TextColored(kNoteColor, "%s", AlphaRestartNote(note == tweaks::RestartNote::kRunningWith));
+        ImGui::BeginDisabled(extras_locked);
+        if (ImGui::Button("Restart now##alpha152")) {
+          Restart(online_view::Control::kExtras);
+        }
+        ImGui::EndDisabled();
+        if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
+          ImGui::TextColored(kErrorColor, "%s", warning);
+        }
       }
     }
-    bool on = rex::cvar::Query<bool>(tweak.cvar);
-    // A live tweak is applied to guest memory; an at-load-only one (Alpha-152) is only saved, for the next start.
-    const bool rpo_costume_locked = !tweak.additions.empty() && rpo_room_locked;
-    ImGui::BeginDisabled((!tweak.at_load_only && !host_.guest) || extras_locked || rpo_costume_locked);
-    if (ImGui::Checkbox(tweak.label, &on)) {
-      SetTweak(i, on);
+    // Directly under the extra-costume boxes (the loop's last rows): the restart note, always shown, and "Restart now"
+    // while a box is on now that was off at start (its reflection and shadow copies are built only at start-up,
+    // doa4_extras_copies.h). Both values are asked each draw: this menu may be built before the load.
+    for (const char* line : extras_copies::kRestartNote) ImGui::TextDisabled("%s", line);
+    {
+      const int at_start = host_.extras_copies_at_start ? host_.extras_copies_at_start() : -1;
+      const bool opera_now = rex::cvar::Query<bool>(tweaks::AllTweaks()[tweaks::kHelenaOpera].cvar);
+      const bool kimonos_now = rex::cvar::Query<bool>(tweaks::AllTweaks()[tweaks::kKokoroKimonos].cvar);
+      if (extras_copies::ShowRestartButton(at_start, opera_now, kimonos_now)) {
+        ImGui::BeginDisabled(extras_locked);
+        if (ImGui::Button(extras_copies::kRestartButton)) {
+          Restart(online_view::Control::kExtras);
+        }
+        ImGui::EndDisabled();
+        if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
+          ImGui::TextColored(kErrorColor, "%s", warning);
+        }
+      }
     }
+    ImGui::Spacing();
+  }
+
+  if (ImGui::CollapsingHeader("Physics", ImGuiTreeNodeFlags_DefaultOpen)) {
+    // The "Age:" box on its own line, the slider below it. Box off: retail DOA4 for every costume, the slider greyed.
+    // Shown (display only; the hook latches its own): in a session (online, or a replay) the session's box and age
+    // (np::SessionBust), offline this PC's saved ones through this line's rule. Locked in a session like the rest of the
+    // tab (its lock note above covers it), and whenever the session's values are shown, so they are never saved here.
+    if (!session_bust_) session_bust_.emplace(np::SessionBust());  // engaged even when SessionBust has nothing
+    const bool session_shown = session_bust_->has_value();
+    suits::bust::AgeSetting s =
+        session_shown ? **session_bust_
+                      : suits::bust::LineSetting(rex::cvar::Query<int32_t>("doa4_bust_age"),
+                                                 rex::cvar::Query<bool>("doa4_bust_age_on"));
+    ImGui::BeginDisabled(extras_locked || session_shown);
+    if (ImGui::Checkbox("Age:", &s.on)) SaveBustSetting(s);
+    ImGui::BeginDisabled(!s.on);
+    ImGui::SetNextItemWidth(display::MenuPx(kBustAgeSliderWidth, ImGui::GetFontSize()));
+    if (ImGui::SliderInt("##bust_age", &s.age, 1, 99, "%d", ImGuiSliderFlags_AlwaysClamp)) {
+      SetBustSetting(s);  // live while dragging; the toml is saved once, on release
+    }
+    if (ImGui::IsItemDeactivatedAfterEdit()) SaveBustSetting(s);
     ImGui::EndDisabled();
-    // The game copies her select cell once at boot: the box changes the saved setting, the running game keeps its own.
-    // The running state is asked now, not when the menu was built (before the load it is not known: no note).
-    const tweaks::RestartNote note =
-        i == tweaks::kAlpha152
-            ? tweaks::RestartNoteFor(rex::cvar::Query<bool>(tweak.cvar),
-                                     host_.running_alpha152 ? host_.running_alpha152() : std::nullopt)
-            : tweaks::RestartNote::kNone;
-    if (note != tweaks::RestartNote::kNone) {
-      ImGui::TextColored(kNoteColor, "%s", AlphaRestartNote(note == tweaks::RestartNote::kRunningWith));
-      ImGui::BeginDisabled(extras_locked);
-      if (ImGui::Button("Restart now##alpha152")) {
-        Restart(online_view::Control::kExtras);
-      }
-      ImGui::EndDisabled();
-      if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
-        ImGui::TextColored(kErrorColor, "%s", warning);
-      }
-    }
-  }
-  // Directly under the extra-costume boxes (the loop's last rows): the restart note, always shown, and "Restart now"
-  // while a box is on now that was off at start (its reflection and shadow copies are built only at start-up,
-  // doa4_extras_copies.h). Both values are asked each draw: this menu may be built before the load.
-  for (const char* line : extras_copies::kRestartNote) ImGui::TextDisabled("%s", line);
-  {
-    const int at_start = host_.extras_copies_at_start ? host_.extras_copies_at_start() : -1;
-    const bool opera_now = rex::cvar::Query<bool>(tweaks::AllTweaks()[tweaks::kHelenaOpera].cvar);
-    const bool kimonos_now = rex::cvar::Query<bool>(tweaks::AllTweaks()[tweaks::kKokoroKimonos].cvar);
-    if (extras_copies::ShowRestartButton(at_start, opera_now, kimonos_now)) {
-      ImGui::BeginDisabled(extras_locked);
-      if (ImGui::Button(extras_copies::kRestartButton)) {
-        Restart(online_view::Control::kExtras);
-      }
-      ImGui::EndDisabled();
-      if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
-        ImGui::TextColored(kErrorColor, "%s", warning);
-      }
-    }
+    ImGui::EndDisabled();
+    // After EndDisabled, so the tooltip is drawn at full strength (EndDisabled keeps the last item, the slider).
+    ImGui::SetItemTooltip("Breast movement. 18 is the default amount of physics in retail DOA4.");
+    ImGui::Spacing();
   }
 
-  ImGui::SeparatorText("Physics");
-  // The "Age:" box on its own line, the slider below it. Box off: retail DOA4 for every costume, the slider greyed.
-  // Shown (display only; the hook latches its own): in a session (online, or a replay) the session's box and age
-  // (np::SessionBust), offline this PC's saved ones through this line's rule. Locked in a session like the rest of the
-  // tab (its lock note above covers it), and whenever the session's values are shown, so they are never saved here.
-  if (!session_bust_) session_bust_.emplace(np::SessionBust());  // engaged even when SessionBust has nothing
-  const bool session_shown = session_bust_->has_value();
-  suits::bust::AgeSetting s =
-      session_shown ? **session_bust_
-                    : suits::bust::LineSetting(rex::cvar::Query<int32_t>("doa4_bust_age"),
-                                               rex::cvar::Query<bool>("doa4_bust_age_on"));
-  ImGui::BeginDisabled(extras_locked || session_shown);
-  if (ImGui::Checkbox("Age:", &s.on)) SaveBustSetting(s);
-  ImGui::BeginDisabled(!s.on);
-  ImGui::SetNextItemWidth(display::MenuPx(kBustAgeSliderWidth, ImGui::GetFontSize()));
-  if (ImGui::SliderInt("##bust_age", &s.age, 1, 99, "%d", ImGuiSliderFlags_AlwaysClamp)) {
-    SetBustSetting(s);  // live while dragging; the toml is saved once, on release
+  if (ImGui::CollapsingHeader("Imported costumes", ImGuiTreeNodeFlags_DefaultOpen)) {
+    ImGui::SeparatorText("DOAX2 swimsuits");
+    ImGui::TextWrapped("%s", host_.suits_summary.empty() ? "DOAX2 swimsuits: none imported" : host_.suits_summary.c_str());
+    for (const std::string& note : host_.suits_notes) ImGui::TextColored(kErrorColor, "%s", note.c_str());
+    ImGui::TextWrapped("Imported suits come after each character's own and extra costumes.");
+    DrawSuitsImport();
+    DrawDoa2uImport();
   }
-  if (ImGui::IsItemDeactivatedAfterEdit()) SaveBustSetting(s);
-  ImGui::EndDisabled();
-  ImGui::EndDisabled();
-  // After EndDisabled, so the tooltip is drawn at full strength (EndDisabled keeps the last item, the slider).
-  ImGui::SetItemTooltip("Breast movement. 18 is the default amount of physics in retail DOA4.");
-
-  ImGui::SeparatorText("DOAX2 swimsuits");
-  ImGui::TextWrapped("%s", host_.suits_summary.empty() ? "DOAX2 swimsuits: none imported" : host_.suits_summary.c_str());
-  for (const std::string& note : host_.suits_notes) ImGui::TextColored(kErrorColor, "%s", note.c_str());
-  ImGui::TextWrapped("Imported suits come after each character's own and extra costumes.");
-  DrawSuitsImport();
-  DrawDoa2uImport();
 }
 
 // The import (Plan 3, Task 6): choose, import with progress and cancel, the result, and "Restart now" after one that
@@ -1772,7 +2108,8 @@ void MenuDialog::DrawAspectSettings() {
     }
   }
   ImGui::EndDisabled();
-  ImGui::TextDisabled("%s", kAspectNote);
+  if (SessionLocked() && uw::Lobby()) ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
+  for (const char* line : kAspectNote) ImGui::TextDisabled("%s", line);
   ImGui::TextDisabled("%s", kAspectMatchNote);
   if (uw::Lobby() && saved != uw::Running()) {
     ImGui::TextColored(kNoteColor, "Applies after a restart (running at %s).", uw::AspectText(uw::Running()));
@@ -1780,7 +2117,9 @@ void MenuDialog::DrawAspectSettings() {
     if (ImGui::Button("Restart now")) Restart(online_view::Control::kVideoRestart);
     ImGui::EndDisabled();
     if (Locked(online_view::Control::kVideoRestart)) ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
-    if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) ImGui::TextColored(kErrorColor, "%s", warning);
+    if (host_.extras) {
+      if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) ImGui::TextColored(kErrorColor, "%s", warning);
+    }
   }
   ImGui::PopID();
 }
@@ -1795,6 +2134,42 @@ void MenuDialog::DrawDiscordSettings() {
   }
   ImGui::EndDisabled();
   ImGui::TextDisabled("%s", DiscordNote());
+}
+
+void MenuDialog::DrawPlayerNameSettings() {
+  if (!local_name_seeded_) {
+    local_name_seeded_ = true;
+    const std::string saved = rex::cvar::Query<std::string>("doa4_player_name");
+    std::snprintf(local_name_, sizeof local_name_, "%s", saved.c_str());
+  }
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted(kLocalNameLabel);
+  ImGui::SameLine();
+  ImGui::SetNextItemWidth(display::MenuPx(kLocalNameFieldWidth, ImGui::GetFontSize()));
+  const bool enter =
+      ImGui::InputText("##local_player_name", local_name_, sizeof local_name_, ImGuiInputTextFlags_EnterReturnsTrue);
+  ImGui::SameLine();
+  const bool clicked = ImGui::Button("Save##local_player_name");
+  if (enter || clicked) {
+    const std::string_view candidate(local_name_);
+    if (!ta_tag_all::IsValidLocalPlayerName(candidate)) {
+      local_name_ok_ = false;
+      local_name_note_ = kLocalNameBad;
+    } else if (SetPresentationSetting("doa4_player_name", candidate, true)) {
+      ta_tag_all::ApplyLocalPlayerNameLive(candidate);
+      local_name_ok_ = true;
+      local_name_note_ = candidate.empty() ? kLocalNameReset : kLocalNameSaved;
+    } else {
+      local_name_ok_ = false;
+      local_name_note_ = status_.empty() ? "Could not save player name." : status_;
+    }
+  }
+  ImGui::TextDisabled("%s", kLocalNameRule);
+  if (!local_name_note_.empty()) {
+    ImGui::PushStyleColor(ImGuiCol_Text, local_name_ok_ ? kDoneColor : kErrorColor);
+    ImGui::TextWrapped("%s", local_name_note_.c_str());
+    ImGui::PopStyleColor();
+  }
 }
 
 void MenuDialog::SetSkipIntro(bool on) {
@@ -1821,14 +2196,17 @@ bool MenuDialog::SetPresentationSetting(std::string_view name, std::string_view 
   return false;
 }
 
-// The display rows of the Game tab. None is locked in a session (presentation only). Every Window call goes through
-// host_.defer (the UI thread, after the frame), never from this draw.
+// The display rows of the Game tab. None is locked in a session (presentation only). Every window/settings change
+// goes through host_.set_screen_mode or host_.defer (UI thread, after the frame).
 void MenuDialog::DrawDisplayRows() {
-  rex::ui::Window* window = host_.window;
+  rex::ui::IUISystem* ui_sys = ui();
   enum Mode { kWindowed, kBorderless, kExclusive };
-  // The live state: IsFullscreenExclusiveActive is true only while DXGI exclusive is on, so a lost one shows as Borderless.
-  const bool fullscreen = window->IsFullscreen();
-  const Mode mode = !fullscreen ? kWindowed : window->IsFullscreenExclusiveActive() ? kExclusive : kBorderless;
+  const bool fullscreen =
+      ui_sys ? ui_sys->GetSettings().fullscreen.Get() : rex::cvar::Query<bool>("fullscreen");
+  const bool exclusive_wish =
+      ui_sys ? ui_sys->GetSettings().fullscreen_exclusive.Get() : rex::cvar::Query<bool>("fullscreen_exclusive");
+  const bool exclusive_active = fullscreen && exclusive_wish;
+  const Mode mode = !fullscreen ? kWindowed : exclusive_active ? kExclusive : kBorderless;
 
   ImGui::PushID("display_mode");
   // Hotkeys Task 4: a pick only on a frame where a radio was clicked (HK21: never the live mode as a pick, so drawing the
@@ -1841,8 +2219,7 @@ void MenuDialog::DrawDisplayRows() {
   if (ImGui::RadioButton(kDisplayModes[2], mode == kExclusive)) pick = display::ScreenMode::kExclusive;  // Windows only
 #endif
   const bool change =
-      pick && display::StepScreenMode(pick, fullscreen, window->IsFullscreenExclusive(),
-                                      window->IsFullscreenExclusiveActive(),
+      pick && display::StepScreenMode(pick, fullscreen, exclusive_wish, exclusive_active,
                                       rex::cvar::Query<std::string>("doa4_fullscreen_last"),
                                       kExclusiveFullscreenSupported)
                   .change;
@@ -1857,24 +2234,11 @@ void MenuDialog::DrawDisplayRows() {
       status_.clear();
     }
   } else if (change) {
-    // Without the host's function (kept for safety): the radios' own change, as before Task 4 (no doa4_fullscreen_last).
+    // Without the host's function (kept for safety): apply through UISettings / presentation settings.
     const bool fs = *pick != display::ScreenMode::kWindowed;
     const bool exclusive = *pick == display::ScreenMode::kExclusive;
-    if (exclusive) {
-      // Fullscreen first, then the wish: the window is in fullscreen when the exclusive entry is posted.
-      host_.defer([window] {
-        window->SetFullscreen(true);
-        window->SetFullscreenExclusive(true);
-      });
-    } else {
-      // The wish first, so leaving exclusive (SetFullscreen(false) leaves it itself) or entering fullscreen is as asked.
-      host_.defer([window, fs] {
-        window->SetFullscreenExclusive(false);
-        window->SetFullscreen(fs);
-      });
-    }
-    SetPresentationSetting("fullscreen", fs ? "true" : "false", false);
     SetPresentationSetting("fullscreen_exclusive", exclusive ? "true" : "false", false);
+    SetPresentationSetting("fullscreen", fs ? "true" : "false", false);
   }
   ImGui::TextDisabled("%s", kDisplayModeNote);
   ImGui::PopID();
@@ -1897,15 +2261,30 @@ void MenuDialog::DrawDisplayRows() {
   } else {
     display::OutputSizeList list;
     if (mode == kWindowed) {
-      // The window's live client size is the current size (a drag or a maximize shows truthfully); the saved one only
-      // before the window has a size.
-      uint32_t w = window->GetActualPhysicalWidth(), h = window->GetActualPhysicalHeight();
+      // The window's live client size is the current size; the saved one only before the window has a size.
+      uint32_t w = 0, h = 0;
+#if defined(_WIN32)
+      if (ui_sys) {
+        if (auto nw = ui_sys->GetNativeWindow();
+            nw && nw->type == rex::NativeWindow::Type::kWin32 && nw->window) {
+          RECT rc{};
+          if (GetClientRect(static_cast<HWND>(nw->window), &rc)) {
+            w = static_cast<uint32_t>(std::max<LONG>(0, rc.right - rc.left));
+            h = static_cast<uint32_t>(std::max<LONG>(0, rc.bottom - rc.top));
+          }
+        }
+      }
+#endif
+      if ((!w || !h) && ui_sys) {
+        w = static_cast<uint32_t>(std::max<int32_t>(0, ui_sys->GetSettings().window_width.Get()));
+        h = static_cast<uint32_t>(std::max<int32_t>(0, ui_sys->GetSettings().window_height.Get()));
+      }
       if (!w || !h) {
         unsigned sw = 0, sh = 0;
         const std::string saved = rex::cvar::Query<std::string>("window_client_size");
         if (std::sscanf(saved.c_str(), "%ux%u", &sw, &sh) == 2) w = sw, h = sh;
       }
-      list = display::WindowedSizeList(window->ListWindowedClientSizes(), w, h);
+      list = display::WindowedSizeList(ListWindowedSizes(ui_sys), w, h);
     } else {
       list = display::ExclusiveSizeList(ExclusiveModes().modes,
                                         rex::cvar::Query<std::string>("fullscreen_exclusive_mode"));
@@ -1919,12 +2298,21 @@ void MenuDialog::DrawDisplayRows() {
           if (mode == kWindowed) {
             SetPresentationSetting("window_client_size", e.value, true);
             const uint32_t w = e.width, h = e.height;
-            host_.defer([window, w, h] { window->SetWindowedClientSize(w, h); });
+            host_.defer([ui_sys, w, h] {
+              if (ui_sys) {
+                (void)ui_sys->GetSettings().window_width.Set(static_cast<int32_t>(w));
+                (void)ui_sys->GetSettings().window_height.Set(static_cast<int32_t>(h));
+              }
+            });
           } else {
-            // While exclusive the mode changes in place through the reapply call: SetFullscreenExclusive(false) then (true)
-            // would coalesce into nothing.
             SetPresentationSetting("fullscreen_exclusive_mode", e.value, true);
-            host_.defer([window] { window->ReapplyFullscreenExclusiveMode(); });
+            const uint32_t w = e.width, h = e.height;
+            host_.defer([ui_sys, w, h] {
+              if (ui_sys) {
+                (void)ui_sys->GetSettings().window_width.Set(static_cast<int32_t>(w));
+                (void)ui_sys->GetSettings().window_height.Set(static_cast<int32_t>(h));
+              }
+            });
           }
         }
         ImGui::PopID();
@@ -1936,41 +2324,66 @@ void MenuDialog::DrawDisplayRows() {
   ImGui::PopID();
 }
 
-// The monitor's exclusive modes (Task 10 review I1). The listing builds a DXGI factory, so it runs from host_.defer, never
-// inside the draw, and at most once per opening while exclusive is off (display::ExclusiveModesStep). The SDK merges the
-// output's live mode in as the desktop entry: made while exclusive is off that is the desktop mode; made while it is on
-// (only when the game started in exclusive and no list exists yet) it is the mode exclusive set, so it is dropped.
-// DXGI exclusive fullscreen is the only source of the list: Windows only.
+// The monitor's exclusive modes (Task 10 review I1). Enumerated via Win32 EnumDisplaySettingsW from host_.defer
+// (never inside the draw), at most once per opening while exclusive is off.
 void MenuDialog::EnsureExclusiveModes() {
 #if defined(_WIN32)
   const bool first_frame = exclusive_modes_first_frame_;
   exclusive_modes_first_frame_ = false;
-  if (!host_.window) return;
+  if (!ui()) return;
+  const bool exclusive_active =
+      ui()->GetSettings().fullscreen.Get() && ui()->GetSettings().fullscreen_exclusive.Get();
   const display::ExclusiveModesCache& cache = ExclusiveModes();
   if (display::ExclusiveModesStep(first_frame, exclusive_modes_attempted_, cache.built, cache.from_active,
-                                  host_.window->IsFullscreenExclusiveActive()) != display::ModesStep::kBuild) {
+                                  exclusive_active) != display::ModesStep::kBuild) {
     return;
   }
   exclusive_modes_attempted_ = true;
   GuardedDefer()([this] {
-    std::vector<rex::ui::display_mode::DisplayMode> modes;
-    rex::ui::display_mode::DisplayMode desktop;
-    if (!rex::ui::d3d12::D3D12Presenter::ListExclusiveFullscreenModes(host_.window->GetNativeWindowHandle(), modes,
-                                                                     desktop)) {
-      // No output for the window now: the cache stays as it was. Not tried again in this opening (attempted), only at
-      // the next one.
-      return;
+    const wchar_t* device_name = nullptr;
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (ui()) {
+      if (auto nw = ui()->GetNativeWindow();
+          nw && nw->type == rex::NativeWindow::Type::kWin32 && nw->window) {
+        HMONITOR mon = MonitorFromWindow(static_cast<HWND>(nw->window), MONITOR_DEFAULTTONEAREST);
+        if (mon && GetMonitorInfoW(mon, &mi)) {
+          device_name = mi.szDevice;
+        }
+      }
     }
-    const bool active_now = host_.window->IsFullscreenExclusiveActive();
-    display::ExclusiveModesCache& cache = ExclusiveModes();
-    if (active_now && cache.built) return;  // exclusive came on before this ran: keep the list made with it off
-    cache.modes.clear();
-    for (const auto& m : modes) {
-      cache.modes.push_back({m.width, m.height, rex::ui::display_mode::RefreshHz(m), rex::ui::display_mode::ModeText(m)});
+    DEVMODEW cur{};
+    cur.dmSize = sizeof(cur);
+    std::string desktop_text;
+    if (EnumDisplaySettingsW(device_name, ENUM_CURRENT_SETTINGS, &cur)) {
+      desktop_text = fmt::format("{}x{}@{}", cur.dmPelsWidth, cur.dmPelsHeight, cur.dmDisplayFrequency);
     }
-    if (active_now) display::DropModeText(cache.modes, rex::ui::display_mode::ModeText(desktop));
-    cache.built = true;
-    cache.from_active = active_now;
+    std::vector<display::ExclusiveMode> modes;
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    for (DWORD i = 0; EnumDisplaySettingsW(device_name, i, &dm); ++i) {
+      if (dm.dmBitsPerPel < 32 || dm.dmPelsWidth < 640 || dm.dmPelsHeight < 480) continue;
+      const std::string text = fmt::format("{}x{}@{}", dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency);
+      const bool dup = std::any_of(modes.begin(), modes.end(),
+                                   [&](const display::ExclusiveMode& m) { return m.text == text; });
+      if (!dup) {
+        modes.push_back({dm.dmPelsWidth, dm.dmPelsHeight, static_cast<double>(dm.dmDisplayFrequency), text});
+      }
+    }
+    if (modes.empty()) return;
+    std::sort(modes.begin(), modes.end(), [](const display::ExclusiveMode& a, const display::ExclusiveMode& b) {
+      if (a.width != b.width) return a.width > b.width;
+      if (a.height != b.height) return a.height > b.height;
+      return a.hz > b.hz;
+    });
+    const bool active_now =
+        ui() && ui()->GetSettings().fullscreen.Get() && ui()->GetSettings().fullscreen_exclusive.Get();
+    display::ExclusiveModesCache& c = ExclusiveModes();
+    if (active_now && c.built) return;  // exclusive came on before this ran: keep the list made with it off
+    c.modes = std::move(modes);
+    if (active_now && !desktop_text.empty()) display::DropModeText(c.modes, desktop_text);
+    c.built = true;
+    c.from_active = active_now;
   });
 #endif
 }
@@ -1979,58 +2392,122 @@ void MenuDialog::DrawGameTab() {
   // Each section has its own ID scope: the video and speakers parts both have a "Restart now" button, and both show when a
   // render scale and a speakers choice are pending (ImGui's ID-conflict highlight). Wrapping at the call keeps every return
   // path of a section balanced.
-  ImGui::PushID("video");
-  DrawVideoSettings();
-  ImGui::PopID();
-  ImGui::Spacing();
-  ImGui::PushID("speakers");
-  DrawSpeakerSettings();
-  ImGui::PopID();
-  ImGui::SeparatorText("Language");
-  ImGui::PushID("language");
-  DrawLanguageSettings();
-  ImGui::PopID();
-  ImGui::SeparatorText("Start-up");
-  ImGui::PushID("intro");
-  DrawIntroSettings();
-  ImGui::PopID();
-  ImGui::SeparatorText("Discord");
-  ImGui::PushID("discord");
-  DrawDiscordSettings();
-  ImGui::PopID();
-  const gamefiles::GameTab tab = gamefiles::DescribeGameTab(
-      host_.game_files, host_.game_files_from_command_line,
-      PathFromUtf8(rex::cvar::Query<std::string>("doa4_game_files")));
-  ImGui::SeparatorText("Game files");
-  ImGui::TextWrapped("%s", Utf8(tab.now).c_str());
-  if (!tab.note.empty()) ImGui::TextWrapped("%s", tab.note.c_str());
-  const bool change_locked = Locked(online_view::Control::kGameChange);
-  ImGui::BeginDisabled(!tab.can_change || !host_.change_game_files || change_locked);
-  if (ImGui::Button("Change...") &&
-      !online_view::Refuse(online_view::Control::kGameChange, SessionLocked(), "change game files", &status_,
-                           [](const std::string& line) { REXLOG_INFO("{}", line); })) {
-    // After this frame, with the menu closed first (the setup screen takes
-    // its place; the menu must not be destroyed while it is drawing).
-    host_.defer([close = host_.close_menu, change = host_.change_game_files] {
-      close();
-      change();
-    });
+  if (ImGui::CollapsingHeader("Video", ImGuiTreeNodeFlags_DefaultOpen)) {
+    ImGui::PushID("video");
+    DrawVideoSettings();
+    ImGui::PopID();
+    ImGui::Spacing();
   }
-  ImGui::EndDisabled();
-  if (change_locked) {
+  if (ImGui::CollapsingHeader("Audio", ImGuiTreeNodeFlags_DefaultOpen)) {
+    ImGui::PushID("speakers");
+    DrawSpeakerSettings();
+    ImGui::PopID();
+    ImGui::Spacing();
+  }
+  if (ImGui::CollapsingHeader("General", ImGuiTreeNodeFlags_DefaultOpen)) {
+    ImGui::SeparatorText("Language");
+    ImGui::PushID("language");
+    DrawLanguageSettings();
+    ImGui::PopID();
+    ImGui::SeparatorText("Start-up");
+    ImGui::PushID("intro");
+    DrawIntroSettings();
+    ImGui::PopID();
+    ImGui::SeparatorText("Discord");
+    ImGui::PushID("discord");
+    DrawDiscordSettings();
+    ImGui::PopID();
+    if (!rpo::live::NameFieldShown(rpo::live::Started())) {
+      ImGui::SeparatorText("Player name");
+      ImGui::PushID("player_name");
+      DrawPlayerNameSettings();
+      ImGui::PopID();
+    }
+    ImGui::Spacing();
+  }
+  if (ImGui::CollapsingHeader("Files & Saves", ImGuiTreeNodeFlags_DefaultOpen)) {
+    const std::filesystem::path raw_saved = PathFromUtf8(rex::cvar::Query<std::string>("doa4_game_files"));
+    const std::filesystem::path resolved_saved = portable::ResolveSavedPath(host_.exe_dir, raw_saved);
+    const std::filesystem::path normalized_now =
+        host_.game_files.empty() ? host_.game_files : host_.game_files.lexically_normal();
+    const gamefiles::GameTab tab = gamefiles::DescribeGameTab(
+        normalized_now, host_.game_files_from_command_line, resolved_saved);
+    ImGui::SeparatorText("Game files");
+    ImGui::TextWrapped("%s", Utf8(tab.now).c_str());
+    if (!tab.note.empty()) ImGui::TextWrapped("%s", tab.note.c_str());
+    const bool change_locked = Locked(online_view::Control::kGameChange);
+    ImGui::BeginDisabled(!tab.can_change || !host_.change_game_files || change_locked);
+    if (ImGui::Button("Change...") &&
+        !online_view::Refuse(online_view::Control::kGameChange, SessionLocked(), "change game files", &status_,
+                             [](const std::string& line) { REXLOG_INFO("{}", line); })) {
+      // After this frame, with the menu closed first (the setup screen takes
+      // its place; the menu must not be destroyed while it is drawing).
+      host_.defer([close = host_.close_menu, change = host_.change_game_files] {
+        close();
+        change();
+      });
+    }
+    ImGui::EndDisabled();
+    if (change_locked) {
+      ImGui::SameLine();
+      ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
+    }
     ImGui::SameLine();
-    ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
+    if (ImGui::Button("Open folder")) {
+      host_.defer([close = host_.close_menu, dir = tab.now] {
+        close();
+        photo::OpenInExplorer(dir);
+      });
+    }
+    ImGui::TextDisabled("%s", kGameFilesNote);
+    ImGui::SeparatorText("Saves");
+    ImGui::TextWrapped("%s", Utf8(host_.user_data).c_str());
+    ImGui::BeginDisabled(host_.user_data.empty());
+    if (ImGui::Button("Open folder##saves")) {
+      host_.defer([close = host_.close_menu, dir = host_.user_data] {
+        if (close) close();
+        photo::OpenInExplorer(dir);
+      });
+    }
+    ImGui::EndDisabled();
+    if (host_.can_move_portable && host_.move_portable) {
+      const bool session_locked = Locked(online_view::Control::kGameChange);
+      const bool doa2u_busy = host_.doa2u_import && host_.doa2u_import->busy();
+      const bool suits_busy = host_.suits_import && host_.suits_import->busy();
+      const bool move_disabled = session_locked || doa2u_busy || suits_busy;
+      ImGui::Spacing();
+      ImGui::BeginDisabled(move_disabled);
+      if (ImGui::Button("Move files into game folder...")) {
+        const auto log_fn = [](const std::string& line) { REXLOG_INFO("{}", line); };
+        if (!online_view::Refuse(online_view::Control::kGameChange, SessionLocked(), "move portable files", &status_,
+                                 log_fn) &&
+            !online_view::RefuseRelaunch(doa2u_busy, "move portable files", &status_, log_fn) &&
+            !suits_busy) {
+          const std::string err = host_.move_portable();
+          if (!err.empty()) {
+            status_ = err;
+          } else {
+            status_.clear();
+          }
+        }
+      }
+      ImGui::EndDisabled();
+      if (session_locked) {
+        ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
+      } else if (doa2u_busy || suits_busy) {
+        ImGui::TextColored(kNoteColor, "%s", "Wait for the active costume import to finish.");
+      }
+      ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+      ImGui::TextWrapped("%s",
+                         "Restarts into the move screen so no game files are in use. Photos stay in Pictures/DOA4.");
+      ImGui::PopStyleColor();
+      if (host_.extras) {
+        if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
+          ImGui::TextColored(kErrorColor, "%s", warning);
+        }
+      }
+    }
   }
-  ImGui::SameLine();
-  if (ImGui::Button("Open folder")) {
-    host_.defer([close = host_.close_menu, dir = tab.now] {
-      close();
-      photo::OpenInExplorer(dir);
-    });
-  }
-  ImGui::TextDisabled("%s", kGameFilesNote);
-  ImGui::SeparatorText("Saves");
-  ImGui::TextWrapped("%s", Utf8(host_.user_data).c_str());
 }
 
 void MenuDialog::DrawPhotoTab() {
@@ -2148,14 +2625,14 @@ bool MenuDialog::SetTweak(size_t index, bool on) {
   return true;
 }
 
-void MenuDialog::StartPadListen(size_t row, const rex::input::X_INPUT_GAMEPAD* pad) {
+void MenuDialog::StartPadListen(size_t row, const rex::hid::PadState* pad) {
   listen_ = Listen::kPad;
   listen_row_ = row;
   // Inputs already held count only after they are released.
   pad_held_ = pad ? PressedControls(*pad) : 0;
 }
 
-void MenuDialog::PollPadListen(const rex::input::X_INPUT_GAMEPAD& pad) {
+void MenuDialog::PollPadListen(const rex::hid::PadState& pad) {
   const uint32_t pressed = PressedControls(pad);
   const uint32_t fresh = pressed & ~pad_held_;
   pad_held_ &= pressed;
@@ -2167,10 +2644,52 @@ void MenuDialog::PollPadListen(const rex::input::X_INPUT_GAMEPAD& pad) {
 }
 
 void MenuDialog::AssignPad(size_t target, size_t source) {
-  PadRemap remap = CurrentRemap(slot_);
-  rex::input::AssignPadControl(&remap, static_cast<PadControl>(target),
-                               static_cast<PadControl>(source));
-  SetAndSave(kPadRemapCvars[slot_], rex::input::FormatPadRemap(remap), true);
+  rex::netplay::IHidTitleControl* hid = HidControl();
+  PadRemap remap = CurrentRemap(slot_, hid);
+  rex::hid::AssignPadControl(&remap, static_cast<PadControl>(target),
+                             static_cast<PadControl>(source));
+  if (hid) (void)hid->SetPadRemap(static_cast<uint32_t>(slot_), remap);
+  SetAndSave(kPadRemapCvars[slot_], rex::hid::FormatPadRemap(remap), true);
+}
+
+void MenuDialog::StartFreeCamPadListen(size_t row, const rex::hid::PadState* pad) {
+  listen_ = Listen::kFreeCamPad;
+  listen_row_ = row;
+  pad_held_ = pad ? PressedControls(*pad) : 0;
+}
+
+void MenuDialog::PollFreeCamPadListen(const rex::hid::PadState& pad) {
+  const uint32_t pressed = PressedControls(pad);
+  const uint32_t fresh = pressed & ~pad_held_;
+  pad_held_ &= pressed;
+  if (!fresh) return;
+  const uint32_t l3_bit = 1u << static_cast<size_t>(PadControl::kLS);
+  const uint32_t r3_bit = 1u << static_cast<size_t>(PadControl::kRS);
+  freecam::PadToken tok = freecam::PadToken::kNone;
+  if ((pressed & (l3_bit | r3_bit)) == (l3_bit | r3_bit) && (fresh & (l3_bit | r3_bit))) {
+    tok = freecam::PadToken::kL3R3Chord;
+  } else {
+    size_t source = 0;
+    while (source < rex::hid::kPadControlCount && !(fresh & (1u << source))) ++source;
+    if (source >= rex::hid::kPadControlCount) return;
+    tok = static_cast<freecam::PadToken>(source + 1);  // PadControl 0..15 maps 1:1 to PadToken kA..kDpadRight
+  }
+  listen_ = Listen::kNone;
+  freecam::PadBindTable binds = freecam::runtime::GetPadBinds();
+  freecam::AssignPadBind(&binds, static_cast<freecam::PadAction>(listen_row_), tok);
+  SaveFreeCamPadBinds(binds);
+}
+
+void MenuDialog::SaveFreeCamPadBinds(const freecam::PadBindTable& binds) {
+  if (SetPresentationSetting("doa4_freecam_pad_binds", freecam::SerializePadBinds(binds), true)) {
+    freecam::runtime::ReloadSettingsFromCvars();
+  }
+}
+
+void MenuDialog::SaveFreeCamKeyBinds(const freecam::KeyBindTable& binds) {
+  if (SetPresentationSetting("doa4_freecam_key_binds", freecam::SerializeKeyBinds(binds), true)) {
+    freecam::runtime::ReloadSettingsFromCvars();
+  }
 }
 
 void MenuDialog::ApplyOutcome(const hotkeys::Outcome& outcome) {
@@ -2202,46 +2721,71 @@ void MenuDialog::ApplyOutcome(const hotkeys::Outcome& outcome) {
   if (!note.empty()) status_ = note;
 }
 
-void MenuDialog::OnKeyDown(rex::ui::KeyEvent& e) {
-  if (listen_ == Listen::kNone) return;
-  if (e.virtual_key() == rex::ui::VirtualKey::kEscape) {
-    listen_ = Listen::kNone;  // cancels the row; the menu stays open
-    e.set_handled(true);
-    return;
-  }
-  if (listen_ != Listen::kKey && listen_ != Listen::kHotkey) return;
-  std::string name = rex::ui::VirtualKeyToString(e.virtual_key());
-  e.set_handled(true);
-  if (name.empty()) return;  // a key the SDK cannot name: keep listening
-  const hotkeys::Table table = listen_ == Listen::kKey ? hotkeys::Table::kKeyboard : hotkeys::Table::kHotkeys;
-  listen_ = Listen::kNone;
-  ApplyOutcome(hotkeys::Assign(CurrentTables(), {table, listen_row_}, name));
-}
+void MenuDialog::OnUIEvent(const rex::ui::UIEvent& /*event*/) {}
 
-void MenuDialog::OnMouseDown(rex::ui::MouseEvent& e) {
-  if (listen_ == Listen::kPad || listen_ == Listen::kHotkey) {
-    // A click elsewhere cancels; the click itself goes on to ImGui. A Hotkeys row never takes a mouse button (goal 6).
+void MenuDialog::OnInputEvent(rex::InputEvent& e) {
+  if (listen_ == Listen::kNone) return;
+  if (e.type == rex::InputEvent::Type::kKeyDown) {
+    if (e.key == rex::VirtualKey::kEscape) {
+      listen_ = Listen::kNone;  // cancels the row; the menu stays open
+      e.handled = true;
+      return;
+    }
+    if (listen_ == Listen::kFreeCamKey) {
+      std::string name = rex::VirtualKeyToString(e.key);
+      e.handled = true;
+      if (name.empty()) return;
+      listen_ = Listen::kNone;
+      for (size_t i = 0; i < hotkeys::kHotkeys.size(); ++i) {
+        const std::string hk_key = HotkeyKey(i);
+        if (!hk_key.empty() && SameKeyName(hk_key, name)) {
+          status_ = fmt::format("{} is bound to {} in Hotkeys; clear or rebind it there first.",
+                                name, hotkeys::kHotkeys[i].label);
+          return;
+        }
+      }
+      status_.clear();
+      freecam::KeyBindTable binds = freecam::runtime::GetKeyBinds();
+      if (freecam::AssignKeyBind(&binds, static_cast<freecam::KeyAction>(listen_row_), name)) {
+        SaveFreeCamKeyBinds(binds);
+      }
+      return;
+    }
+    if (listen_ != Listen::kKey && listen_ != Listen::kHotkey) return;
+    std::string name = rex::VirtualKeyToString(e.key);
+    e.handled = true;
+    if (name.empty()) return;  // a key the SDK cannot name: keep listening
+    const hotkeys::Table table = listen_ == Listen::kKey ? hotkeys::Table::kKeyboard : hotkeys::Table::kHotkeys;
     listen_ = Listen::kNone;
+    ApplyOutcome(hotkeys::Assign(CurrentTables(), {table, listen_row_}, name));
     return;
   }
-  if (listen_ != Listen::kKey) return;
-  const char* name = nullptr;
-  switch (e.button()) {
-    case rex::ui::MouseEvent::Button::kLeft:
-      name = "LMB";
-      break;
-    case rex::ui::MouseEvent::Button::kRight:
-      name = "RMB";
-      break;
-    case rex::ui::MouseEvent::Button::kMiddle:
-      name = "MMB";
-      break;
-    default:
+  if (e.type == rex::InputEvent::Type::kButtonDown) {
+    if (listen_ == Listen::kPad || listen_ == Listen::kHotkey ||
+        listen_ == Listen::kFreeCamPad || listen_ == Listen::kFreeCamKey) {
+      // A click elsewhere cancels; the click itself goes on to ImGui. A Hotkeys row never takes a mouse button (goal 6).
+      listen_ = Listen::kNone;
       return;
+    }
+    if (listen_ != Listen::kKey) return;
+    const char* name = nullptr;
+    switch (e.button) {
+      case rex::MouseButton::kLeft:
+        name = "LMB";
+        break;
+      case rex::MouseButton::kRight:
+        name = "RMB";
+        break;
+      case rex::MouseButton::kMiddle:
+        name = "MMB";
+        break;
+      default:
+        return;
+    }
+    e.handled = true;
+    listen_ = Listen::kNone;
+    ApplyOutcome(hotkeys::Assign(CurrentTables(), {hotkeys::Table::kKeyboard, listen_row_}, name));
   }
-  e.set_handled(true);
-  listen_ = Listen::kNone;
-  ApplyOutcome(hotkeys::Assign(CurrentTables(), {hotkeys::Table::kKeyboard, listen_row_}, name));
 }
 
 void MenuDialog::Restart(online_view::Control control) {
@@ -2298,8 +2842,11 @@ void MenuDialog::Restart(online_view::Control control) {
   CloseHandle(process.hThread);
   CloseHandle(process.hProcess);
 #endif
-  rex::ui::Window* window = host_.window;
-  host_.defer([window] { window->RequestClose(); });
+  if (host_.request_close) {
+    host_.defer(host_.request_close);
+  } else {
+    host_.defer([] { rex::app::RequestShutdown(0); });
+  }
 }
 
 bool MenuDialog::SaveThenSet(std::string_view name, std::string_view value, bool quote) {
@@ -2329,7 +2876,9 @@ void MenuDialog::SetBustSetting(suits::bust::AgeSetting s) {
   const std::string age = std::to_string(s.age);
   if (!rex::cvar::SetFlagByName("doa4_bust_age", age)) {
     status_ = fmt::format("Could not set {} to {}.", "doa4_bust_age", age);
+    return;
   }
+  age_sync::RequestLiveAge(suits::bust::WantedAge(s));
 }
 
 void MenuDialog::SaveBustSetting(suits::bust::AgeSetting s) {
@@ -2348,7 +2897,14 @@ void MenuDialog::SaveBustSetting(suits::bust::AgeSetting s) {
 }
 
 void MenuDialog::SetAndSave(std::string_view name, std::string_view value, bool quote) {
-  if (!rex::cvar::SetFlagByName(name, value)) {
+  bool set_ok = rex::cvar::SetFlagByName(name, value);
+  if (name.starts_with("keybind_")) {
+    const std::string scoped = std::string("hid.") + std::string(name);
+    if (auto found = rex::GetSettingsRegistry().Find(scoped); found && *found) {
+      if (rex::GetSettingsRegistry().SetText(scoped, value)) set_ok = true;
+    }
+  }
+  if (!set_ok) {
     status_ = fmt::format("Could not set {} to {}.", name, value);
     return;
   }

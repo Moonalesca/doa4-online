@@ -10,8 +10,8 @@
 
 namespace doa4::pad_menu {
 
-// Button bits of the pad state, with XInput's values (XINPUT_GAMEPAD_*; the SDK's X_INPUT_GAMEPAD_* in
-// include/rex/input/input.h, enum X_INPUT_GAMEPAD_BUTTON, has the same ones). Plain numbers, so this header needs no SDK.
+// Button bits of the pad state, with XInput's values (XINPUT_GAMEPAD_*; the SDK's rex::hid::PadButton in
+// include/rex/hid/pad.h has the same ones). Plain numbers, so this header needs no SDK.
 constexpr uint16_t kDpadUp = 0x0001;
 constexpr uint16_t kDpadDown = 0x0002;
 constexpr uint16_t kDpadLeft = 0x0004;
@@ -175,7 +175,7 @@ class TestGuideSchedule {
 // One hold at a time: a new close replaces it. UI thread; the app publishes Holds(slot) to the guest's input reads.
 constexpr int kCloseHoldTicks = 120;
 enum class CloseBy { kKeyboardOrMouse, kPad };
-enum class PadRead { kOk, kBusy, kGone };  // GetRawState: X_ERROR_SUCCESS, X_ERROR_BUSY, anything else (unplugged)
+enum class PadRead { kOk, kBusy, kGone };  // GetRawPadState: RawPadStatus::kOk, kBusy, kNotConnected
 class CloseHold {
  public:
   // At the close. `slot`: the pad whose press closed the menu (0-3; else nothing is held); `buttons`: its raw buttons

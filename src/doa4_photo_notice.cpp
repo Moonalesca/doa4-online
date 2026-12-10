@@ -8,9 +8,9 @@
 
 namespace doa4 {
 
-PhotoNotice::PhotoNotice(rex::ui::ImGuiDrawer* drawer, std::string text, bool error,
+PhotoNotice::PhotoNotice(rex::ui::IUISystem* ui, std::string text, bool error,
                          std::function<void()> close)
-    : rex::ui::ImGuiDialog(drawer),
+    : doa4::ui::ImGuiDialog(ui),
       text_(std::move(text)),
       error_(error),
       close_(std::move(close)),

@@ -26,6 +26,9 @@ void Section(Flow& flow, const DrawHooks& hooks) {
   Wrapped(std::string(kSectionTitle));
   if (ImGui::Button("Choose disc image (.iso)...##suits")) hooks.defer([&flow] { flow.ChooseImage(); });
   ImGui::SameLine();
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted("or");
+  ImGui::SameLine();
   if (ImGui::Button("Choose extracted folder...##suits")) hooks.defer([&flow] { flow.ChooseFolder(); });
   DrawSuitChosenLine(flow);
   if (!flow.source().empty()) {

@@ -2895,6 +2895,31 @@ int main() {
     ++g_checks;
     ++g_failures;
   }
+  {  // 8.3: LoaderSlotSafe guards sub_823FE150 against OOB slot/charId and NULL psVar20 in state 0
+    std::unordered_map<uint32_t, uint8_t> mem;
+    auto put8 = [&](uint32_t a, uint8_t v) { mem[a] = v; };
+    auto put32 = [&](uint32_t a, uint32_t v) {
+      for (int i = 0; i < 4; ++i) mem[a + uint32_t(i)] = uint8_t(v >> (24 - 8 * i));
+    };
+    const doa4::GuestBytes g{[&](uint32_t a) -> uint8_t { auto it = mem.find(a); return it == mem.end() ? 0 : it->second; }, {}};
+    CHECK(!doa4::costumes::LoaderSlotSafe(g, 4));  // OOB slot
+    const uint32_t row0 = kLoadSlots;
+    put8(row0 + 0, 0xFF);  // idle slot -> always safe
+    put8(row0 + 3, 99);
+    CHECK(doa4::costumes::LoaderSlotSafe(g, 0));
+    put8(row0 + 0, 0);     // state 0, charId 25 (OOB, != 0xFE) -> unsafe
+    put8(row0 + 3, 25);
+    CHECK(!doa4::costumes::LoaderSlotSafe(g, 0));
+    put8(row0 + 3, 0xFE);  // state 0, charId 0xFE -> unsafe (psVar20 would be OOB deref)
+    CHECK(!doa4::costumes::LoaderSlotSafe(g, 0));
+    put8(row0 + 0, 2);     // non-0 state, charId 0xFE -> allowed (uses DAT_82c5dc6c)
+    CHECK(doa4::costumes::LoaderSlotSafe(g, 0));
+    put8(row0 + 0, 0);     // state 0, charId 5, but model table ptr is 0 (NULL psVar20) -> unsafe
+    put8(row0 + 3, 5);
+    CHECK(!doa4::costumes::LoaderSlotSafe(g, 0));
+    put32(kModelTable + 8 * 5 + 4, 0x82C5E000u);  // valid non-null record table ptr -> safe
+    CHECK(doa4::costumes::LoaderSlotSafe(g, 0));
+  }
   std::printf("costumes: %d checks run\n", g_checks);
   if (g_failures) {
     std::printf("%d check(s) failed\n", g_failures);

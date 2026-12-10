@@ -126,11 +126,15 @@ jobs:
           findstr /b /l /c:"pgo: use " "%RUNNER_TEMP%\pgo_check.txt" >nul && set "PGO_USE_LINE=1"
           if defined PGO_USE_LINE if not defined PGO_USE echo pgo: use line read but no flag set
           if defined PGO_USE_LINE if not defined PGO_USE exit /b 1
-          cmake --preset win-amd64-release -DREXSDK_DIR=%GITHUB_WORKSPACE:\=/%/rexglue-sdk "-DCMAKE_C_FLAGS=-march=x86-64-v2%PGO_USE%" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2%PGO_USE%" -DDOA4_RELEASE_TAG=${{ needs.preflight.outputs.tag }} -DDOA4_RELEASE_REPO=${{ github.repository }} -DDOA4_RELEASE_CHANNEL=alpha -DDOA4_RPO_RELEASE=ON
+          set "SDK_COMMIT="
+          for /f "usebackq tokens=1,* delims==" %%a in ("netplay_sdk.txt") do if "%%a"=="commit" set "SDK_COMMIT=%%b"
+          if not defined SDK_COMMIT echo netplay_sdk.txt: commit is empty
+          if not defined SDK_COMMIT exit /b 1
+          cmake --preset win-amd64-release -DREXSDK_DIR=%GITHUB_WORKSPACE:\=/%/rexglue-sdk -DREXGLUE_SKIP_CODEGEN=ON "-DCMAKE_C_FLAGS=-march=x86-64-v2%PGO_USE%" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2%PGO_USE%" -DDOA4_RELEASE_TAG=${{ needs.preflight.outputs.tag }} -DDOA4_RELEASE_REPO=${{ github.repository }} -DDOA4_RELEASE_CHANNEL=alpha -DDOA4_RPO_RELEASE=ON -DDOA4_RELEASE_PORT_COMMIT=%GITHUB_SHA% -DDOA4_RELEASE_SDK_COMMIT=%SDK_COMMIT%
           if errorlevel 1 exit /b 1
-          rem Build the SDK runtime (small translation units) across all 4 cores first, then the game executable at -j 2
+          rem Build the modular SDK runtime DLLs (small translation units) across all 4 cores first, then the game executable at -j 2
           rem so the largest generated/*.cpp files stay within memory, skipping unused rexglue.exe / SDL3_test targets.
-          cmake --build --preset win-amd64-release --target rexruntime -- -j 4
+          cmake --build --preset win-amd64-release --target rexbase rexppc rexkernel rexapp rexfilesystem rexapu rexhid rexui rexgpu rexxam rexxbdm rexgpu-xenos-null rexgpu-xenos-vulkan rexgpu-xenos-d3d12 rexapu-sdl3 rexhid-sdl3 rexui-sdl3 rexhid-xinput -- -j 4
           if errorlevel 1 exit /b 1
           cmake --build --preset win-amd64-release --target dead_or_alive_4 -- -j 2
           if errorlevel 1 exit /b 1
@@ -147,6 +151,137 @@ jobs:
         with:
           name: release-staging
           path: staging
+          retention-days: 1
+
+  build-linux:
+    needs: preflight
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with: { path: doa4-recomp, persist-credentials: false }   # the build never sees a write token
+      - name: SDK at the pinned commit
+        run: |
+          repo=$(sed -n 's/^repo=//p' doa4-recomp/netplay_sdk.txt | tr -d '[:space:]')
+          commit=$(sed -n 's/^commit=//p' doa4-recomp/netplay_sdk.txt | tr -d '[:space:]')
+          if [ -z "$repo" ] || [ -z "$commit" ]; then echo "netplay_sdk.txt: repo or commit is empty"; exit 1; fi
+          echo "SDK $repo at $commit"
+          git clone --filter=blob:none "$repo" rexglue-sdk
+          git -C rexglue-sdk checkout "$commit"
+          git -C rexglue-sdk submodule update --init --recursive
+      - name: Clang 23, CMake, Ninja and Linux libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wget gnupg lsb-release ca-certificates software-properties-common
+          # Clang 23 + libc++ 23 from apt.llvm.org (matching Windows LLVM 23.1.4; libc++ provides full C++23 <format>
+          # without linking against GCC 13+ libstdc++, avoiding GLIBCXX > 3.4.30 and host Mesa/Vulkan libstdc++ clashes)
+          wget -q https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 23
+          sudo apt-get install -y clang-23 lld-23 libc++-23-dev libc++abi-23-dev
+          # CMake >= 3.25 from Kitware's apt repository for Ubuntu 22.04 (jammy ships 3.22)
+          wget -qO - https://apt.kitware.com/keys/kitware-archive-latest.asc 2>/dev/null | gpg --dearmor - | sudo tee /usr/share/keyrings/kitware-archive-keyring.gpg >/dev/null
+          echo 'deb [signed-by=/usr/share/keyrings/kitware-archive-keyring.gpg] https://apt.kitware.com/ubuntu/ jammy main' | sudo tee /etc/apt/sources.list.d/kitware.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build build-essential git curl unzip autoconf
+          sudo apt-get install -y pkg-config libx11-xcb-dev libwayland-dev libgtk-3-dev
+          sudo apt-get install -y libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev \
+            libxss-dev libxtst-dev libxkbcommon-dev libdecor-0-dev libdbus-1-dev libibus-1.0-dev libudev-dev \
+            libdrm-dev libgbm-dev libegl1-mesa-dev
+          sudo apt-get install -y libasound2-dev libpulse-dev libpipewire-0.3-dev
+          sudo apt-get install -y libvulkan-dev glslang-tools
+          clang-23 --version
+          cmake --version
+          ninja --version
+      - name: Configure and build (Linux)
+        working-directory: doa4-recomp
+        run: |
+          commit=$(sed -n 's/^commit=//p' netplay_sdk.txt | tr -d '[:space:]')
+          if [ -z "$commit" ]; then echo "netplay_sdk.txt: commit is empty"; exit 1; fi
+          cmake --preset linux-amd64-release \
+            -DCMAKE_C_COMPILER=clang-23 -DCMAKE_CXX_COMPILER=clang++-23 \
+            "-DCMAKE_C_FLAGS=-march=x86-64-v2" \
+            "-DCMAKE_CXX_FLAGS=-march=x86-64-v2 -stdlib=libc++" \
+            "-DCMAKE_EXE_LINKER_FLAGS=-stdlib=libc++ -lc++abi" \
+            "-DCMAKE_SHARED_LINKER_FLAGS=-stdlib=libc++ -lc++abi" \
+            -DREXSDK_DIR="$GITHUB_WORKSPACE/rexglue-sdk" -DREXGLUE_SKIP_CODEGEN=ON \
+            -DREXGLUE_ENABLE_TRACY=OFF \
+            -DDOA4_RELEASE_TAG=${{ needs.preflight.outputs.tag }} \
+            -DDOA4_RELEASE_REPO=${{ github.repository }} \
+            -DDOA4_RELEASE_CHANNEL=alpha \
+            -DDOA4_RPO_RELEASE=ON \
+            -DDOA4_RELEASE_PORT_COMMIT="$GITHUB_SHA" \
+            -DDOA4_RELEASE_SDK_COMMIT="$commit"
+          cmake --build --preset linux-amd64-release --target \
+            rexbase rexppc rexkernel rexapp rexfilesystem rexapu rexhid rexui rexgpu rexxam rexxbdm \
+            rexgpu-xenos-null rexgpu-xenos-vulkan rexapu-sdl3 rexhid-sdl3 rexui-sdl3 -- -j 4
+          cmake --build --preset linux-amd64-release --target dead_or_alive_4 -- -j 2
+          # Bundle libc++ / libc++abi beside dead_or_alive_4 (resolved via $ORIGIN RPATH, isolated from host libstdc++)
+          build="out/build/linux-amd64-release"
+          for lib in libc++.so.1 libc++abi.so.1; do
+            src=$(clang++-23 -stdlib=libc++ -print-file-name="$lib")
+            if [ ! -f "$src" ]; then echo "missing $lib ($src)"; exit 1; fi
+            cp -L "$src" "$build/$lib"
+            chmod 755 "$build/$lib"
+          done
+      - name: Verify runtime libraries and ABI floor
+        working-directory: doa4-recomp
+        run: |
+          set -euo pipefail
+          build="out/build/linux-amd64-release"
+          bin="$build/dead_or_alive_4"
+          if [ ! -x "$bin" ]; then echo "missing $bin"; exit 1; fi
+          if [ ! -e "$build/librexapp.so" ]; then echo "missing $build/librexapp.so"; exit 1; fi
+          # Verify ldd across dead_or_alive_4 and all bundled .so modules (including dlopen'd providers)
+          # and enforce Ubuntu 22.04 ABI floor: GLIBC <= 2.35 and GLIBCXX <= 3.4.30
+          python3 - <<'PY'
+          import glob, os, re, subprocess, sys
+          build = "out/build/linux-amd64-release"
+          targets = [os.path.join(build, "dead_or_alive_4")]
+          for pat in ("librex*.so*", "libSDL3.so*", "libTracyClient.so*", "libc++.so*", "libc++abi.so*"):
+              for p in sorted(glob.glob(os.path.join(build, pat))):
+                  if os.path.isfile(p) and not os.path.islink(p):
+                      targets.append(p)
+          max_glibc = (2, 35)
+          max_glibcxx = (3, 4, 30)
+          bad = []
+          for t in targets:
+              ldd_out = subprocess.check_output(["ldd", t], text=True, errors="replace")
+              for line in ldd_out.splitlines():
+                  if "not found" in line:
+                      bad.append(f"{os.path.basename(t)}: ldd {line.strip()}")
+              out = subprocess.check_output(["readelf", "--version-info", t], text=True, errors="replace")
+              for m in re.finditer(r"\bGLIBC_(\d+)\.(\d+)(?:\.(\d+))?", out):
+                  v = (int(m.group(1)), int(m.group(2)))
+                  if v > max_glibc:
+                      bad.append(f"{os.path.basename(t)}: GLIBC_{m.group(1)}.{m.group(2)} > 2.35")
+              for m in re.finditer(r"\bGLIBCXX_(\d+)\.(\d+)\.(\d+)", out):
+                  v = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                  if v > max_glibcxx:
+                      bad.append(f"{os.path.basename(t)}: GLIBCXX_{m.group(1)}.{m.group(2)}.{m.group(3)} > 3.4.30")
+          if bad:
+              print("Runtime library / ABI floor check failed:\n" + "\n".join(sorted(set(bad))))
+              sys.exit(1)
+          print(f"Runtime libraries & ABI floor OK ({len(targets)} binaries/libraries checked: zero missing ldd, GLIBC <= 2.35, GLIBCXX <= 3.4.30)")
+          PY
+      - name: Stage (Linux)
+        run: |
+          commit=$(sed -n 's/^commit=//p' doa4-recomp/netplay_sdk.txt | tr -d '[:space:]')
+          python3 -I doa4-recomp/tools/release_stage_linux.py \
+            --build doa4-recomp/out/build/linux-amd64-release \
+            --out staging-linux \
+            --tag ${{ needs.preflight.outputs.tag }} \
+            --port-commit "$GITHUB_SHA" \
+            --sdk-commit "$commit"
+          ls -la staging-linux
+      - name: Upload staged Linux release
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-staging-linux
+          path: staging-linux
           retention-days: 1
 
   host-tests:
@@ -252,7 +387,7 @@ jobs:
           if errorlevel 1 exit /b 1
 
   publish:
-    needs: [preflight, build, host-tests, release-tool-tests, netplay-tool-tests]
+    needs: [preflight, build, build-linux, host-tests, release-tool-tests, netplay-tool-tests]
     permissions:
       contents: write
     runs-on: windows-2025-vs2026
@@ -265,6 +400,11 @@ jobs:
         with:
           name: release-staging
           path: staging
+      - name: Download staged Linux release
+        uses: actions/download-artifact@v4
+        with:
+          name: release-staging-linux
+          path: staging-linux
       - name: Publish
         shell: pwsh
         env:
@@ -284,9 +424,11 @@ jobs:
 
           Download the zip (or use Check for Updates in the game's Online tab).
           The DOA2U importer ($importer) is downloaded by the game on the first DOA2U import.
+          Linux x86-64: download DOA4-${{ needs.preflight.outputs.tag }}-Linux-x64.tar.gz (Ubuntu 22.04+ / Debian 12+ / SteamOS / Arch / Fedora; supports Windows-Linux cross-play).
           "@
           $notes = "What's new in ${version}:`n`n$changes`n$notes"
           Set-Content notes.md $notes -Encoding utf8
-          gh release create ${{ needs.preflight.outputs.tag }} (Get-ChildItem staging).FullName --repo $env:GITHUB_REPOSITORY `
+          $assets = @(Get-ChildItem staging | ForEach-Object { $_.FullName }) + @(Get-ChildItem staging-linux | ForEach-Object { $_.FullName })
+          gh release create ${{ needs.preflight.outputs.tag }} $assets --repo $env:GITHUB_REPOSITORY `
             --prerelease --draft --target $env:GITHUB_SHA --title "Dead or Alive 4 Online ${{ needs.preflight.outputs.tag }}" --notes-file notes.md
           if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
