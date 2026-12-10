@@ -338,6 +338,80 @@ void ReadLeaveXuidsCases() {
   CHECK(!ReadLeaveXuids(kBuf, read32).has_value());
 }
 
+void HasActiveJoinedCases() {
+  Group("HasActiveJoinedCases");
+  Table t;
+  CHECK(!t.HasActiveJoined(kO2, kS1));
+  CHECK(!t.HasActiveJoined(kO2, 0));
+  t.PutRoom(kO1, kS1, false, kT1);
+  CHECK(t.HasActiveJoined(kO2, kS1));
+  CHECK(!t.HasActiveJoined(kO1, kS1));   // same object excluded
+  CHECK(!t.HasActiveJoined(kO2, kS2));   // different sid
+  CHECK(!t.HasActiveJoined(kO2, 0));     // sid 0 never matches
+  t.PutRoom(kO3, kS3, true, kT3);        // hosted room does not count as joined
+  CHECK(!t.HasActiveJoined(kO2, kS3));
+  t.PutLocal(kO4);                       // local does not count
+  CHECK(!t.HasActiveJoined(kO2, 0));
+  // Once left, no longer active.
+  CHECK(Is(t.Report(kO1, Kind::kLeave), What::kPost, kS1));
+  CHECK(!t.HasActiveJoined(kO2, kS1));
+}
+
+void LeaveJoinedExceptCases() {
+  Group("LeaveJoinedExceptCases");
+  Table t;
+  t.PutRoom(kO3, kS3, false, kT3);
+  t.PutRoom(kO1, kS1, false, kT1);
+  t.PutRoom(kO2, kS2, true, kT2);  // hosted: untouched
+  // Keep kS1, leave other joined rooms (kS3).
+  CHECK(t.LeaveJoinedExcept(kO4, kS1) == std::vector<uint64_t>{kS3});
+  CHECK(t.HasActiveJoined(kO4, kS1));
+  CHECK(Is(t.Report(kO1, Kind::kOther), What::kPost, kS1));
+  CHECK(Is(t.Report(kO3, Kind::kDelete), What::kLeft, kS3));
+  CHECK(Is(t.Report(kO2, Kind::kOther), What::kPost, kS2));
+}
+
+void FinishHostCreateClaimAndFallback() {
+  Group("FinishHostCreateClaimAndFallback");
+  // Claim success: O2 takes over S1 as host, O1 marked left so 82447D10 delete does not post.
+  {
+    Table t;
+    t.PutRoom(kO1, kS1, false, kT1);
+    t.PutRoom(kO2, kS1, true, kT2);
+    t.FinishHostCreate(kO2, kT2, kS1, kS1);
+    CHECK(Is(t.Report(kO1, Kind::kDelete), What::kLeft, kS1));
+    CHECK(Is(t.Report(kO2, Kind::kOther), What::kPost, kS1));
+    CHECK(Is(t.Report(kO2, Kind::kLeave), What::kPost, kS1));
+    CHECK(Is(t.Report(kO2, Kind::kDelete), What::kPost, kS1));
+  }
+  // Fallback: O2 started with S1, fell back to S2; FinishHostCreate updates O2's sid and marks O1 left.
+  {
+    Table t;
+    t.PutRoom(kO1, kS1, false, kT1);
+    t.PutRoom(kO2, kS1, true, kT2);
+    t.FinishHostCreate(kO2, kT3, kS3, 0);  // wrong ticket: O2 sid unchanged, O1 still active
+    CHECK(Is(t.Report(kO2, Kind::kOther), What::kPost, kS1));
+    CHECK(t.HasActiveJoined(kO2, kS1));
+    t.FinishHostCreate(kO2, kT2, kS2, kS1);
+    CHECK(Is(t.Report(kO1, Kind::kDelete), What::kLeft, kS1));
+    CHECK(Is(t.Report(kO2, Kind::kOther), What::kPost, kS2));
+  }
+  // MarkJoinedLeft ignores hosted rooms, exclude_object, and sid 0.
+  {
+    Table t;
+    t.PutRoom(kO1, kS1, false, kT1);
+    t.PutRoom(kO2, kS1, true, kT2);
+    t.MarkJoinedLeft(kO1, kS1);  // excludes kO1
+    CHECK(t.HasActiveJoined(kO2, kS1));
+    t.MarkJoinedLeft(kO2, 0);    // sid 0 no-op
+    CHECK(t.HasActiveJoined(kO2, kS1));
+    t.MarkJoinedLeft(kO2, kS1);
+    CHECK(!t.HasActiveJoined(kO2, kS1));
+    CHECK(Is(t.Report(kO1, Kind::kDelete), What::kLeft, kS1));
+    CHECK(Is(t.Report(kO2, Kind::kOther), What::kPost, kS1));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -355,6 +429,9 @@ int main() {
   RefusedCreate();
   ClassifyLeaveCases();
   ReadLeaveXuidsCases();
+  HasActiveJoinedCases();
+  LeaveJoinedExceptCases();
+  FinishHostCreateClaimAndFallback();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;

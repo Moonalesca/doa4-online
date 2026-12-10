@@ -107,6 +107,8 @@ func samples() []sample {
 		{name: "room_end", side: "tcp", typ: 19, msg: RoomEnd{Sid: a8(0x71)}, decode: dec(UnmarshalRoomEnd)},
 		{name: "room_heartbeat", side: "tcp", typ: 20, msg: RoomHeartbeat{Sid: a8(0x81), Filled: 2, Qos: seqBytes(7, 0x91)}, decode: dec(UnmarshalRoomHeartbeat)},
 		{name: "catalog_set", side: "tcp", typ: 21, msg: CatalogSet{Catalog: seqBytes(12, 0xA1)}, decode: dec(UnmarshalCatalogSet)},
+		{name: "room_claim", side: "tcp", typ: 22, msg: RoomClaim{Sid: a8(0x22), PublicSlots: 4, PrivateSlots: 2,
+			Record: seqBytes(24, 0x15), Qos: seqBytes(8, 0xE1)}, decode: dec(UnmarshalRoomClaim)},
 		{name: "stats_write", side: "tcp", typ: 30, msg: StatsWrite{WriteId: a16(0x12), Xuid: 0x0009000000ABCD02,
 			Views: []View{sampleView(), {ViewId: 0x99AABBCC}}}, decode: dec(UnmarshalStatsWrite)},
 		{name: "stats_read", side: "tcp", typ: 31, msg: StatsRead{Xuid: 0x0009000000ABCD03, ViewIds: []uint32{0x01020304, 0x05060708}}, decode: dec(UnmarshalStatsRead)},
@@ -208,7 +210,7 @@ func TestTypeNumbersFollowWire(t *testing.T) {
 		"welcome": {TypeWelcome, 5}, "ack": {TypeAck, 9}, "room_create": {TypeRoomCreate, 10}, "room_created": {TypeRoomCreated, 11},
 		"room_search": {TypeRoomSearch, 12}, "room_list": {TypeRoomList, 13}, "room_join": {TypeRoomJoin, 14}, "room_joined": {TypeRoomJoined, 15},
 		"room_leave": {TypeRoomLeave, 16}, "room_delete": {TypeRoomDelete, 17}, "room_start": {TypeRoomStart, 18}, "room_end": {TypeRoomEnd, 19},
-		"room_heartbeat": {TypeRoomHeartbeat, 20}, "catalog_set": {TypeCatalogSet, 21}, "stats_write": {TypeStatsWrite, 30}, "stats_read": {TypeStatsRead, 31}, "stats": {TypeStats, 32},
+		"room_heartbeat": {TypeRoomHeartbeat, 20}, "catalog_set": {TypeCatalogSet, 21}, "room_claim": {TypeRoomClaim, 22}, "stats_write": {TypeStatsWrite, 30}, "stats_read": {TypeStatsRead, 31}, "stats": {TypeStats, 32},
 		"board_read": {TypeBoardRead, 33}, "board": {TypeBoard, 34}, "rtt_report": {TypeRttReport, 40}, "ping": {TypePing, 41},
 		"pong": {TypePong, 42}, "members": {TypeMembers, 50}, "room_gone": {TypeRoomGone, 51}, "replaced": {TypeReplaced, 52},
 		"member_catalog": {TypeMemberCatalog, 53},
@@ -244,7 +246,7 @@ func TestTypeNumbersFollowWire(t *testing.T) {
 	for _, s := range samples() {
 		have[fmt.Sprintf("%s/%d", s.side, s.typ)] = true
 	}
-	for _, n := range []int{1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 30, 31, 32, 33, 34, 40, 41, 42, 50, 51, 52, 53, 60, 61, 62, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79} {
+	for _, n := range []int{1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 30, 31, 32, 33, 34, 40, 41, 42, 50, 51, 52, 53, 60, 61, 62, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79} {
 		if !have[fmt.Sprintf("tcp/%d", n)] {
 			t.Errorf("no sample for tcp type %d", n)
 		}
@@ -1191,5 +1193,29 @@ func TestProto3MatchAndEconomyCodecs(t *testing.T) {
 	}
 	if _, err := UnmarshalEconomyBuy(encodeLax(EconomyBuy{OwnedZ: over})); !errors.Is(err, ErrBound) {
 		t.Fatalf("EconomyBuy OwnedZ>MaxEconomyBlob: got %v, want ErrBound", err)
+	}
+}
+
+func TestRoomClaimBounds(t *testing.T) {
+	empty := RoomClaim{Sid: a8(0x33), PublicSlots: 2, PrivateSlots: 1}
+	b := empty.Marshal()
+	got, err := UnmarshalRoomClaim(b)
+	if err != nil {
+		t.Fatalf("empty RoomClaim decode: %v", err)
+	}
+	if !reflect.DeepEqual(got, empty) {
+		t.Fatalf("empty RoomClaim round-trip: got %#v want %#v", got, empty)
+	}
+	if _, err := UnmarshalRoomClaim(encodeLax(RoomClaim{Sid: a8(0x33), Record: make([]byte, MaxRecord+1)})); !errors.Is(err, ErrBound) {
+		t.Fatalf("RoomClaim Record>MaxRecord: got %v, want ErrBound", err)
+	}
+	if _, err := UnmarshalRoomClaim(encodeLax(RoomClaim{Sid: a8(0x33), Qos: make([]byte, MaxQos+1)})); !errors.Is(err, ErrBound) {
+		t.Fatalf("RoomClaim Qos>MaxQos: got %v, want ErrBound", err)
+	}
+	if msg := marshalPanics(RoomClaim{Sid: a8(0x33), Record: make([]byte, MaxRecord+1)}); msg == "" {
+		t.Fatalf("RoomClaim.Marshal with Record>MaxRecord did not panic")
+	}
+	if msg := marshalPanics(RoomClaim{Sid: a8(0x33), Qos: make([]byte, MaxQos+1)}); msg == "" {
+		t.Fatalf("RoomClaim.Marshal with Qos>MaxQos did not panic")
 	}
 }

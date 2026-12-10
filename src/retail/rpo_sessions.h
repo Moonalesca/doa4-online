@@ -89,6 +89,16 @@ class Table {  // not thread-safe: the caller holds its own lock
   // Every ROOM entry other than `object` that this player JOINED (host == false) and has not left: marked left, its sid
   // returned (ascending by object). Called right before a host create is begun.
   std::vector<uint64_t> LeaveJoinedBefore(uint32_t object);
+  // True when an active joined ROOM entry (room && !host && !left) exists for `sid` on an object other than
+  // `exclude_object`.
+  bool HasActiveJoined(uint32_t exclude_object, uint64_t sid) const;
+  // Like LeaveJoinedBefore, except active joined entries matching `keep_sid` stay untouched for an in-place claim.
+  std::vector<uint64_t> LeaveJoinedExcept(uint32_t object, uint64_t keep_sid);
+  // Marks every active joined ROOM entry (excluding `exclude_object`) matching `sid` as left (sid 0 is a no-op).
+  void MarkJoinedLeft(uint32_t exclude_object, uint64_t sid);
+  // Finishes a host create/claim: if `object` still holds `ticket`, updates its sid to `final_sid`; then marks any
+  // active joined ROOM entry for `mark_left_sid` (other than `object`) as left so its later XSessionDelete is ignored.
+  void FinishHostCreate(uint32_t object, uint32_t ticket, uint64_t final_sid, uint64_t mark_left_sid);
   // Where a report for `object` goes:
   //   ROOM, not left -> {kPost, sid}; and a kLeave on a JOINED room marks it left (a host's leave never does: R105, the
   //                     game's leave on a host is its report of a member leaving, and the host goes on hosting; a leave

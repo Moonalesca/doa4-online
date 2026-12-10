@@ -368,7 +368,10 @@ func (s *Server) dropPlayer(n uint32) {
 	if sid, ok := s.rooms.RoomOf(n); ok {
 		s.matches.OnMemberLeft(sid, store.XuidBase+uint64(n))
 	}
-	s.rooms.DropPlayer(n)
+	if sid, removed := s.rooms.DropPlayer(n); removed != 0 {
+		s.matches.OnRoomRemoved(sid, []uint64{store.XuidBase + uint64(n)})
+		s.onRemoved(sid, removed)
+	}
 	s.pruneCatalogIfDisconnected(n)
 }
 
@@ -1073,6 +1076,8 @@ func parseRequest(f wire.Frame) error {
 		// Decoded in dispatch so malformed/oversize bodies answer ACK status 2
 		// instead of closing the connection (WIRE.md W1, design 5.1).
 		return nil
+	case wire.TypeRoomClaim:
+		_, err = wire.UnmarshalRoomClaim(f.Body)
 	case wire.TypeStatsWrite:
 		_, err = wire.UnmarshalStatsWrite(f.Body)
 	case wire.TypeStatsRead:
@@ -1185,9 +1190,13 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		if !s.okBody(err) {
 			return false
 		}
-		st, left := s.rooms.LeaveMember(n, m.Sid)
+		st, left, removed := s.rooms.LeaveMember(n, m.Sid)
 		if left {
 			s.matches.OnMemberLeft(m.Sid, c.sess.Player.Xuid)
+		}
+		if removed != 0 {
+			s.matches.OnRoomRemoved(m.Sid, []uint64{c.sess.Player.Xuid})
+			s.onRemoved(m.Sid, removed)
 		}
 		if st == rooms.StatusDone && !s.rooms.InAnyRoom(n) {
 			s.clearSentCatalogs(c)
@@ -1213,7 +1222,7 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 			s.matches.OnRoomRemoved(m.Sid, memberXuids)
 			s.onRemoved(m.Sid, removed)
 		}
-		s.onGone(gone)
+		s.onGone(gone, false)
 		return s.ack(c, f.Seq, st)
 
 	case wire.TypeRoomStart:
@@ -1261,6 +1270,20 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 			s.pushLiveCatalog(n, cat, rev)
 		}
 		return s.ack(c, f.Seq, rooms.StatusDone)
+
+	case wire.TypeRoomClaim:
+		m, err := wire.UnmarshalRoomClaim(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		tok, st, why := s.rooms.ClaimWhy(c.member(), c.addr, m.Sid, m.PublicSlots, m.PrivateSlots, m.Record, m.Qos)
+		if st != rooms.StatusDone {
+			tok = [16]byte{}
+			s.log.Count("room_claim_refused_"+why, 1)
+		} else {
+			s.log.Count("room_claims", 1)
+		}
+		return s.replyHeld(c, wire.TypeRoomCreated, wire.RoomCreated{Req: f.Seq, Status: st, Token: tok})
 
 	case wire.TypeStatsWrite:
 		m, err := wire.UnmarshalStatsWrite(f.Body)
@@ -1789,17 +1812,60 @@ func (s *Server) onRemoved(sid [8]byte, v uint64) {
 	s.removedLocked(sid, v, s.now())
 }
 
+// onEvictedHosts handles silent hosts evicted from multi-player rooms that
+// transitioned to hostAbsent on Expire(). It marks the host departed in
+// matches, clears only the old token's sentCatalogs and sends ROOM_GONE
+// (ReasonExpired) to that evicted host ONLY (without marking s.sent[sid]
+// removed, because the room is still live for remaining members), skipping the
+// push/clear if the player has already rejoined sid at a newer snapshot Version.
+func (s *Server) onEvictedHosts(evicted []rooms.EvictedHost) {
+	if len(evicted) == 0 {
+		return
+	}
+	for _, eh := range evicted {
+		s.matches.OnMemberLeft(eh.Sid, eh.Xuid)
+		func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if ss := s.sent[eh.Sid]; ss != nil && !ss.removed && ss.ver > eh.Version && ss.snap != nil {
+				for _, rm := range ss.snap.Members {
+					if rm.Number == eh.Number {
+						return
+					}
+				}
+			}
+			p := s.players[eh.Number]
+			if p == nil || p.cur == nil {
+				return
+			}
+			for k := range p.cur.sentCatalogs {
+				if k.token == eh.Token {
+					delete(p.cur.sentCatalogs, k)
+				}
+			}
+			b, err := marshal(wire.RoomGone{Sid: eh.Sid, Reason: rooms.ReasonExpired})
+			if err != nil {
+				s.log.Error("room gone", err)
+				return
+			}
+			p.cur.enqueue(outItem{typ: wire.TypeRoomGone, body: b})
+		}()
+		s.pruneCatalogIfDisconnected(eh.Number)
+	}
+}
+
 // onGone sends ROOM_GONE for each removal not older than the last thing sent
-// for its sid; the removal's Version becomes the sid's last (R26). For any
-// affected player who is disconnected and no longer in a room, their cached
-// catalog is pruned after releasing s.mu.
-func (s *Server) onGone(gs []rooms.Gone) {
+// for its sid; the removal's Version becomes the sid's last (R26). When
+// notifyMatches is true, s.matches.OnRoomRemoved is called for every sid whose
+// removedLocked returned true. For any affected player who is disconnected and
+// no longer in a room, their cached catalog is pruned after releasing s.mu.
+func (s *Server) onGone(gs []rooms.Gone, notifyMatches bool) {
 	if len(gs) == 0 {
 		return
 	}
 	var maybePrune []uint32
-	expiredBySid := make(map[[8]byte][]uint64)
-	var expiredSids [][8]byte
+	removedBySid := make(map[[8]byte][]uint64)
+	var removedSids [][8]byte
 	func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -1813,11 +1879,11 @@ func (s *Server) onGone(gs []rooms.Gone) {
 				s.log.Count("gone_stale_dropped", 1)
 				continue
 			}
-			if g.Reason == rooms.ReasonExpired {
-				if _, seen := expiredBySid[g.Sid]; !seen {
-					expiredSids = append(expiredSids, g.Sid)
+			if notifyMatches {
+				if _, seen := removedBySid[g.Sid]; !seen {
+					removedSids = append(removedSids, g.Sid)
 				}
-				expiredBySid[g.Sid] = append(expiredBySid[g.Sid], store.XuidBase+uint64(g.Number))
+				removedBySid[g.Sid] = append(removedBySid[g.Sid], store.XuidBase+uint64(g.Number))
 			}
 			if p == nil || p.cur == nil {
 				continue
@@ -1831,8 +1897,8 @@ func (s *Server) onGone(gs []rooms.Gone) {
 			p.cur.enqueue(outItem{typ: wire.TypeRoomGone, body: b})
 		}
 	}()
-	for _, sid := range expiredSids {
-		s.matches.OnRoomRemoved(sid, expiredBySid[sid])
+	for _, sid := range removedSids {
+		s.matches.OnRoomRemoved(sid, removedBySid[sid])
 	}
 	for _, num := range maybePrune {
 		s.pruneCatalogIfDisconnected(num)
@@ -1910,7 +1976,9 @@ func (s *Server) applyAndPushSettlement(set matches.Settlement) {
 // A solo room's expiry returns its host as a Gone, so it is recorded too. A
 // panic in a tick is the guard's: its cleanup arms the next tick instead.
 func (s *Server) expireTick() {
-	s.onGone(s.rooms.Expire())
+	res := s.rooms.Expire()
+	s.onEvictedHosts(res.EvictedHosts)
+	s.onGone(res.Gone, true)
 	for _, set := range s.matches.Tick(s.now()) {
 		s.applyAndPushSettlement(set)
 	}

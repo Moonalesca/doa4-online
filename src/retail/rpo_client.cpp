@@ -264,6 +264,7 @@ bool RequestDecodes(uint8_t t, std::span<const uint8_t> b, bool post) {
     case wire::kTypeRoomEnd: return wire::DecodeRoomEnd(b).has_value();
     case wire::kTypeRoomHeartbeat: return wire::DecodeRoomHeartbeat(b).has_value();
     case wire::kTypeCatalogSet: return wire::DecodeCatalogSet(b).has_value();
+    case wire::kTypeRoomClaim: return wire::DecodeRoomClaim(b).has_value();
     case wire::kTypeStatsWrite: return wire::DecodeStatsWrite(b).has_value();
     case wire::kTypeStatsRead: return wire::DecodeStatsRead(b).has_value();
     case wire::kTypeBoardRead: return wire::DecodeBoardRead(b).has_value();

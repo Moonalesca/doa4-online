@@ -273,6 +273,19 @@
     }
   },
   {
+    "name": "room_claim",
+    "side": "tcp",
+    "type": 22,
+    "hex": "22232425262728290402180015161718191a1b1c1d1e1f202122232425262728292a2b2c0800e1e2e3e4e5e6e7e8",
+    "fields": {
+      "sid": "2223242526272829",
+      "public_slots": 4,
+      "private_slots": 2,
+      "record": "15161718191a1b1c1d1e1f202122232425262728292a2b2c",
+      "qos": "e1e2e3e4e5e6e7e8"
+    }
+  },
+  {
     "name": "stats_write",
     "side": "tcp",
     "type": 30,

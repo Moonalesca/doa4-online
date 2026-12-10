@@ -328,6 +328,15 @@ std::string F(const RoomHeartbeat& m) {
   return O().f("sid", J(m.sid)).f("filled", J(m.filled)).f("qos", J(m.qos)).done();
 }
 std::string F(const CatalogSet& m) { return O().f("catalog", J(m.catalog)).done(); }
+std::string F(const RoomClaim& m) {
+  return O()
+      .f("sid", J(m.sid))
+      .f("public_slots", J(m.public_slots))
+      .f("private_slots", J(m.private_slots))
+      .f("record", J(m.record))
+      .f("qos", J(m.qos))
+      .done();
+}
 std::string F(const StatsWrite& m) {
   return O().f("write_id", J(m.write_id)).f("xuid", J(m.xuid)).f("views", Views(m.views)).done();
 }
@@ -507,6 +516,7 @@ std::vector<Codec> Codecs() {
       Make<RoomEnd>(true, kTypeRoomEnd, DecodeRoomEnd),
       Make<RoomHeartbeat>(true, kTypeRoomHeartbeat, DecodeRoomHeartbeat),
       Make<CatalogSet>(true, kTypeCatalogSet, DecodeCatalogSet),
+      Make<RoomClaim>(true, kTypeRoomClaim, DecodeRoomClaim),
       Make<StatsWrite>(true, kTypeStatsWrite, DecodeStatsWrite),
       Make<StatsRead>(true, kTypeStatsRead, DecodeStatsRead),
       Make<Stats>(true, kTypeStats, DecodeStats),
@@ -614,14 +624,15 @@ void VectorRows() {
       if (c->run(Span(bytes.data(), n), nullptr, nullptr)) all_short_refused = false;
     CHECK_MSG(all_short_refused, v.name);
   }
-  CHECK(rows == 53);  // 54 entries in the file, the handshake entry is a frame row
+  CHECK(rows == 54);  // 55 entries in the file, the handshake entry is a frame row
   // every WIRE.md row has at least one vector
   for (const Codec& c : codecs) CHECK((c.tcp ? seen_tcp : seen_udp)[c.type] >= 1);
-  CHECK(codecs.size() == 51);  // 43 W1 types + 8 W2 kinds
+  CHECK(codecs.size() == 52);  // 44 W1 types + 8 W2 kinds
   CHECK(kProto == 3);
   CHECK(kMaxCatalog == 32768);
   CHECK(kMaxEconomyBlob == 16384);
   CHECK(kTypeCatalogSet == 21);
+  CHECK(kTypeRoomClaim == 22);
   CHECK(kTypeMemberCatalog == 53);
   CHECK(kTypePromoList == 60);
   CHECK(kTypePromos == 61);
@@ -1602,6 +1613,28 @@ int main() {
   DecodeBounds();
   EncodeBounds();
   Records();
+  {
+    // RoomClaim empty round-trip and record/qos upper bounds.
+    RoomClaim m;
+    m.sid = {1, 2, 3, 4, 5, 6, 7, 8};
+    m.public_slots = 4;
+    m.private_slots = 2;
+    CHECK(EncodesAndBack(m, DecodeRoomClaim));
+    RoomClaim max_m = m;
+    max_m.record.assign(kMaxRecord, 0x2A);
+    max_m.qos.assign(kMaxQos, 0x3B);
+    CHECK(EncodesAndBack(max_m, DecodeRoomClaim));
+    RoomClaim bad_rec = m;
+    bad_rec.record.assign(kMaxRecord + 1, 0x2A);
+    CHECK(Encode(bad_rec).empty());
+    Bytes bad_rec_wire = W().raw(m.sid).u8(4).u8(2).u16(kMaxRecord + 1).fill(kMaxRecord + 1, 0x2A).u16(0).b;
+    CHECK(!DecodeRoomClaim(bad_rec_wire));
+    RoomClaim bad_qos = m;
+    bad_qos.qos.assign(kMaxQos + 1, 0x3B);
+    CHECK(Encode(bad_qos).empty());
+    Bytes bad_qos_wire = W().raw(m.sid).u8(4).u8(2).u16(0).u16(kMaxQos + 1).fill(kMaxQos + 1, 0x3B).b;
+    CHECK(!DecodeRoomClaim(bad_qos_wire));
+  }
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;

@@ -343,16 +343,21 @@ inline constexpr uint32_t kExpireMs = 8000;  // = ClientConfig::request_limit_ms
 inline constexpr uint32_t kHeartbeatMs = 5000;
 inline constexpr uint32_t kRejoinMs = 5000;
 inline constexpr uint32_t kRepostMs = 30000;  // R106: an end-of-room report this young is posted again after a sign-in
+inline constexpr uint32_t kClaimRetryMs = 150;
+inline constexpr uint32_t kClaimRetryWindowMs = 1500;
 inline constexpr size_t kMaxRooms = 25;  // ROOM_SEARCH max, and the cut of a ROOM_LIST
 inline constexpr uint32_t kRefusedResult = 0x80004005;  // = rp::async::kRefused (X_E_FAIL)
 
 uint32_t BeginCreate(uint64_t sid, const rp::meet::Record& record, std::span<const uint8_t> qos, uint8_t pub,
                      uint8_t priv);
+uint32_t BeginClaim(uint64_t sid, uint64_t fallback_sid, const rp::meet::Record& record, std::span<const uint8_t> qos,
+                    uint8_t pub, uint8_t priv);
 uint32_t BeginSearch();
 uint32_t BeginJoin(uint64_t sid);
 uint32_t HeldUntil(uint32_t ticket);  // the held request's limit (its Begin + kHoldMs); 0 for an unknown ticket
-bool Ready(uint32_t ticket);          // = Client::Ready (false with no client)
+bool Ready(uint32_t ticket);          // = Client::Ready (or claim gate for ROOM_CLAIM; never takes Rooms::mu)
 uint32_t FinishCreate(uint32_t ticket);
+uint32_t FinishClaim(uint32_t ticket);
 // `result` (when given) gets 0 or kRefusedResult: an empty list is also a refusal's answer (deviation: the brief's
 // signature has no result for the search; this out-parameter is additive).
 std::vector<rp::meet::Entry> FinishSearch(uint32_t ticket, uint32_t* result = nullptr);
@@ -371,9 +376,12 @@ struct CreateCall {
   uint32_t ticket = 0;
   bool host = false;
   uint64_t sid = 0, nonce = 0;
+  uint64_t claim_orig_sid = 0;
+  bool left_previous = false;
 };
 CreateCall BeginGameCreate(const rp::session::CreateRequest& create, std::optional<uint64_t> joined,
-                           const rp::session::Settings& settings, uint64_t random_id, uint64_t nonce);
+                           const rp::session::Settings& settings, uint64_t random_id, uint64_t nonce,
+                           std::optional<uint64_t> claim_sid = std::nullopt);
 std::optional<CreateCall> GameCreate(uint32_t ticket);  // a ticket of BeginGameCreate not yet finished
 uint32_t FinishGameCreate(uint32_t ticket);
 
@@ -547,6 +555,7 @@ struct RoomCounters {
   uint32_t catalogs_dropped = 0, catalogs_bad = 0;
   uint32_t heartbeats = 0, recreates = 0, rejoins = 0, rtt_reports = 0, set_tickets = 0;
   uint32_t reposts = 0, undelivered = 0;  // R106, R107
+  uint32_t claims = 0, claim_retries = 0, claim_fallbacks = 0;
 };
 RoomCounters Counters();
 

@@ -59,10 +59,11 @@ const (
 // taking all 64 rooms needs 16 addresses; a host's room outlives its
 // connection until expiry, so this cap binds apart from the connection cap.
 const (
-	DefaultCap        = 2
-	DefaultMaxRooms   = 64
-	DefaultMaxPerAddr = 4
-	DefaultExpiry     = 15 * time.Second
+	DefaultCap             = 2
+	DefaultMaxRooms        = 64
+	DefaultMaxPerAddr      = 4
+	DefaultExpiry          = 15 * time.Second
+	DefaultMigrationExpiry = 5 * time.Minute
 	// MaxCap is what MEMBERS can carry (count 1 to 16).
 	MaxCap = 16
 	// tokenDraws bounds the redraws when the source repeats a live room's token.
@@ -72,12 +73,13 @@ const (
 // Config holds the table's settings. A zero or negative number takes its
 // default; Cap above MaxCap becomes MaxCap.
 type Config struct {
-	Cap        int            // members in a room (`room_cap`)
-	MaxRooms   int            // rooms in total
-	MaxPerAddr int            // live rooms created from one source address key
-	Expiry     time.Duration  // a room is removed when now - last heartbeat >= Expiry
-	Notify     func(Snapshot) // called after every member-list change; nil = none
-	Rand       io.Reader      // token source; nil = crypto/rand.Reader
+	Cap             int            // members in a room (`room_cap`)
+	MaxRooms        int            // rooms in total
+	MaxPerAddr      int            // live rooms created from one source address key
+	Expiry          time.Duration  // a hosted room expires when now - last heartbeat >= Expiry
+	MigrationExpiry time.Duration  // a host-absent room expires when now - last host departure >= MigrationExpiry
+	Notify          func(Snapshot) // called after every member-list change; nil = none
+	Rand            io.Reader      // token source; nil = crypto/rand.Reader
 }
 
 // Member is a player as the table keeps it.
@@ -129,18 +131,36 @@ type Gone struct {
 	Version uint64
 }
 
+// EvictedHost names a silent host evicted from a multi-player room on Expiry
+// while the room stayed alive in hostAbsent state for remaining members.
+type EvictedHost struct {
+	Number  uint32
+	Xuid    uint64
+	Sid     [8]byte
+	Token   [16]byte
+	Version uint64
+}
+
+// ExpireResult holds both completely removed rooms (Gone) and silent hosts
+// evicted from multi-player rooms that transitioned to hostAbsent.
+type ExpireResult struct {
+	Gone         []Gone
+	EvictedHosts []EvictedHost
+}
+
 type room struct {
-	sid     [8]byte
-	token   [16]byte
-	addrKey string
-	build   string
-	total   uint8
-	record  []byte
-	qos     []byte
-	members []Member // members[0] is the host
-	last    time.Time
-	started bool
-	seq     uint64 // creation order, for Search
+	sid        [8]byte
+	token      [16]byte
+	addrKey    string
+	build      string
+	total      uint8
+	record     []byte
+	qos        []byte
+	members    []Member // when !hostAbsent, members[0] is the host
+	hostAbsent bool     // true after host departs/expires with remaining members
+	last       time.Time
+	started    bool
+	seq        uint64 // creation order, for Search
 }
 
 // Table is the room table.
@@ -173,6 +193,9 @@ func New(cfg Config, now func() time.Time) *Table {
 	if cfg.Expiry <= 0 {
 		cfg.Expiry = DefaultExpiry
 	}
+	if cfg.MigrationExpiry <= 0 {
+		cfg.MigrationExpiry = DefaultMigrationExpiry
+	}
 	if cfg.Rand == nil {
 		cfg.Rand = rand.Reader
 	}
@@ -202,6 +225,8 @@ const (
 	CauseSid     = "sid"      // status 2: a live room has this sid
 	CauseToken   = "token"    // status 2: a live room holds the given token
 	CauseDraw    = "draw"     // status 2: no free token could be drawn
+	CauseNoRoom  = "no_room"  // status 3: unknown sid or claimant not a member
+	CauseHasHost = "has_host" // status 2: room currently has a live host
 )
 
 // Create makes a room hosted by host. given non-nil (ROOM_CREATE has_token 1)
@@ -291,7 +316,7 @@ func (t *Table) Search(asker uint32, build string, max int) []Listing {
 	}
 	rs := make([]*room, 0, len(t.bySid))
 	for _, r := range t.bySid {
-		if r.build != build || len(r.members) >= t.cfg.Cap || r.has(asker) {
+		if r.hostAbsent || r.build != build || len(r.members) >= t.cfg.Cap || r.has(asker) {
 			continue
 		}
 		rs = append(rs, r)
@@ -325,7 +350,7 @@ func (t *Table) Join(m Member, sid [8]byte) (token [16]byte, status uint8, versi
 		return token, StatusInRoom, 0
 	}
 	r := t.bySid[sid]
-	if r == nil {
+	if r == nil || r.hostAbsent {
 		t.mu.Unlock()
 		return token, StatusNoRoom, 0
 	}
@@ -345,41 +370,98 @@ func (t *Table) Join(m Member, sid [8]byte) (token [16]byte, status uint8, versi
 	return snap.Token, StatusDone, snap.Version
 }
 
+// Claim promotes an existing member of a host-absent room to host in place,
+// preserving sid, token, and remaining members. Statuses: 0, 2 (has_host or
+// per_addr), 3 (no_room).
+func (t *Table) Claim(claimer Member, addrKey string, sid [8]byte, pub, priv uint8, record, qos []byte) (token [16]byte, status uint8) {
+	token, status, _ = t.ClaimWhy(claimer, addrKey, sid, pub, priv, record, qos)
+	return token, status
+}
+
+// ClaimWhy is Claim that also names the refusal cause ("" on success).
+func (t *Table) ClaimWhy(claimer Member, addrKey string, sid [8]byte, pub, priv uint8, record, qos []byte) (token [16]byte, status uint8, cause string) {
+	t.mu.Lock()
+	r := t.bySid[sid]
+	if r == nil || !r.has(claimer.Number) {
+		t.mu.Unlock()
+		return token, StatusNoRoom, CauseNoRoom
+	}
+	if !r.hostAbsent {
+		t.mu.Unlock()
+		return token, StatusRefused, CauseHasHost
+	}
+	if t.perAddr[addrKey] >= t.cfg.MaxPerAddr {
+		t.mu.Unlock()
+		return token, StatusRefused, CausePerAddr
+	}
+	idx := -1
+	for i, m := range r.members {
+		if m.Number == claimer.Number {
+			idx = i
+			break
+		}
+	}
+	if idx > 0 {
+		copy(r.members[1:idx+1], r.members[0:idx])
+	}
+	r.members[0] = claimer
+	r.hostAbsent = false
+	r.addrKey = addrKey
+	t.perAddr[addrKey]++
+	total := int(pub) + int(priv)
+	if total > 255 {
+		total = 255
+	}
+	r.total = uint8(total)
+	r.record = clone(record)
+	r.qos = clone(qos)
+	r.last = t.now()
+	snap := t.changed(r)
+	t.mu.Unlock()
+	t.notify(snap)
+	return snap.Token, StatusDone, ""
+}
+
 // Leave: a joiner leaves the room (0). The host's ROOM_LEAVE changes nothing and
 // answers 0: the game makes its leave call only on the host, when a member
 // leaves, and the message cannot say which member (proof_code_seams.md:150);
 // the joiner's own ROOM_DELETE or its drop takes it out. A non-member or an
 // unknown sid: 3.
 func (t *Table) Leave(number uint32, sid [8]byte) uint8 {
-	st, _ := t.LeaveMember(number, sid)
+	st, _, _ := t.LeaveMember(number, sid)
 	return st
 }
 
 // LeaveMember is Leave that also reports whether number was removed from sid
-// (false when number is the host, whose ROOM_LEAVE is a no-op).
-func (t *Table) LeaveMember(number uint32, sid [8]byte) (status uint8, left bool) {
+// (false when number is the active host, whose ROOM_LEAVE is a no-op) and the
+// removal's Version when leaving emptied a host-absent room (else 0).
+func (t *Table) LeaveMember(number uint32, sid [8]byte) (status uint8, left bool, removed uint64) {
 	t.mu.Lock()
 	r := t.bySid[sid]
 	if r == nil || !r.has(number) {
 		t.mu.Unlock()
-		return StatusNoRoom, false
+		return StatusNoRoom, false, 0
 	}
-	if r.members[0].Number == number {
+	if !r.hostAbsent && r.members[0].Number == number {
 		t.mu.Unlock()
-		return StatusDone, false
+		return StatusDone, false, 0
+	}
+	if len(r.members) == 1 {
+		v := t.removeRoom(r)
+		t.mu.Unlock()
+		return StatusDone, true, v
 	}
 	snap := t.removeMember(r, number)
 	t.mu.Unlock()
 	t.notify(snap)
-	return StatusDone, true
+	return StatusDone, true, 0
 }
 
-// Delete: by the host the room is removed and every other member is returned
-// with reason 2 (no Notify: ROOM_GONE is the message); by a joiner it is a
-// leave and the room stays (rule R103). A non-member or an unknown sid: 3.
-// removed is the removal's Version when the room was removed (also when no
-// other member is returned: a solo room), else 0, so the caller can record
-// the sid's removal even with nobody to tell (ledger R55).
+// Delete: by the active host of a multi-player room, only the host leaves and
+// the room transitions to hostAbsent (notifying remaining members with Host=false);
+// by the host of a solo room (or the last member of a hostAbsent room), the room
+// is removed and removed returns the removal's Version; by a joiner (or one of
+// multiple members of a hostAbsent room), only that member leaves.
 func (t *Table) Delete(number uint32, sid [8]byte) (status uint8, gone []Gone, removed uint64) {
 	t.mu.Lock()
 	r := t.bySid[sid]
@@ -387,19 +469,26 @@ func (t *Table) Delete(number uint32, sid [8]byte) (status uint8, gone []Gone, r
 		t.mu.Unlock()
 		return StatusNoRoom, nil, 0
 	}
-	if r.members[0].Number != number {
-		snap := t.removeMember(r, number)
+	if !r.hostAbsent && r.members[0].Number == number {
+		if len(r.members) == 1 {
+			v := t.removeRoom(r)
+			t.mu.Unlock()
+			return StatusDone, nil, v
+		}
+		snap := t.evictHost(r, t.now())
 		t.mu.Unlock()
 		t.notify(snap)
 		return StatusDone, nil, 0
 	}
-	others := r.members[1:]
-	v := t.removeRoom(r)
-	for _, m := range others {
-		gone = append(gone, Gone{Number: m.Number, Sid: r.sid, Reason: ReasonDeleted, Version: v})
+	if len(r.members) == 1 {
+		v := t.removeRoom(r)
+		t.mu.Unlock()
+		return StatusDone, nil, v
 	}
+	snap := t.removeMember(r, number)
 	t.mu.Unlock()
-	return StatusDone, gone, v
+	t.notify(snap)
+	return StatusDone, nil, 0
 }
 
 // RoomOf returns the sid of the live room number is a member of.
@@ -464,7 +553,7 @@ func (t *Table) setStarted(number uint32, sid [8]byte, v bool) uint8 {
 	if r == nil {
 		return StatusNoRoom
 	}
-	if r.members[0].Number != number {
+	if r.hostAbsent || r.members[0].Number != number {
 		return StatusNotHost
 	}
 	r.started = v
@@ -474,7 +563,7 @@ func (t *Table) setStarted(number uint32, sid [8]byte, v bool) uint8 {
 // Heartbeat keeps the room alive and, when qos is not empty, replaces its QoS
 // data. filled is the host game's own count; the table's member count stays the
 // one Search and Join use. Statuses: 0, 3 (unknown sid: the host re-creates,
-// plan Review Focus 4), 6 (not the room's host).
+// plan Review Focus 4), 6 (not the room's host, including a host-absent room).
 func (t *Table) Heartbeat(number uint32, sid [8]byte, filled uint8, qos []byte) uint8 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -482,7 +571,7 @@ func (t *Table) Heartbeat(number uint32, sid [8]byte, filled uint8, qos []byte) 
 	if r == nil {
 		return StatusNoRoom
 	}
-	if r.members[0].Number != number {
+	if r.hostAbsent || r.members[0].Number != number {
 		return StatusNotHost
 	}
 	r.last = t.now()
@@ -492,42 +581,78 @@ func (t *Table) Heartbeat(number uint32, sid [8]byte, filled uint8, qos []byte) 
 	return StatusDone
 }
 
-// Expire removes every room with now - last heartbeat >= Expiry and returns
-// each of its members (host first) with reason 1, rooms in creation order.
-func (t *Table) Expire() []Gone {
+// Expire checks every room in creation order:
+//   - A hosted room with now - last >= Expiry: if solo, removes the room with
+//     ReasonExpired; if multi-player, evicts only the silent host into
+//     EvictedHosts, transitions the room to hostAbsent (resetting last to now),
+//     and notifies remaining members after releasing t.mu.
+//   - A host-absent room with now - last >= MigrationExpiry: removes the room
+//     and returns each remaining member with ReasonDeleted.
+func (t *Table) Expire() ExpireResult {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	now := t.now()
 	var old []*room
 	for _, r := range t.bySid {
-		if now.Sub(r.last) >= t.cfg.Expiry {
+		if (!r.hostAbsent && now.Sub(r.last) >= t.cfg.Expiry) ||
+			(r.hostAbsent && now.Sub(r.last) >= t.cfg.MigrationExpiry) {
 			old = append(old, r)
 		}
 	}
 	sort.Slice(old, func(i, j int) bool { return old[i].seq < old[j].seq })
-	var gone []Gone
+	var res ExpireResult
+	var snaps []Snapshot
 	for _, r := range old {
-		v := t.removeRoom(r)
-		for _, m := range r.members {
-			gone = append(gone, Gone{Number: m.Number, Sid: r.sid, Reason: ReasonExpired, Version: v})
+		if r.hostAbsent {
+			v := t.removeRoom(r)
+			for _, m := range r.members {
+				res.Gone = append(res.Gone, Gone{Number: m.Number, Sid: r.sid, Reason: ReasonDeleted, Version: v})
+			}
+			continue
 		}
+		if len(r.members) == 1 {
+			v := t.removeRoom(r)
+			res.Gone = append(res.Gone, Gone{Number: r.members[0].Number, Sid: r.sid, Reason: ReasonExpired, Version: v})
+			continue
+		}
+		oldHost := r.members[0]
+		snap := t.evictHost(r, now)
+		snaps = append(snaps, snap)
+		res.EvictedHosts = append(res.EvictedHosts, EvictedHost{
+			Number:  oldHost.Number,
+			Xuid:    oldHost.Xuid,
+			Sid:     r.sid,
+			Token:   r.token,
+			Version: snap.Version,
+		})
 	}
-	return gone
+	t.mu.Unlock()
+	for _, snap := range snaps {
+		t.notify(snap)
+	}
+	return res
 }
 
-// DropPlayer is called when a player's session ends. A joiner leaves its room;
-// a host stays recorded, so its room stays listed until it expires (or the host
-// signs in again and heartbeats).
-func (t *Table) DropPlayer(number uint32) {
+// DropPlayer is called when a player's session ends. A joiner (or any member
+// of a host-absent room) leaves its room; an active host stays recorded until
+// Expiry. When dropping empties a host-absent room, removed is the removal's
+// Version (else 0).
+func (t *Table) DropPlayer(number uint32) (sid [8]byte, removed uint64) {
 	t.mu.Lock()
 	r := t.byPlayer[number]
-	if r == nil || r.members[0].Number == number {
+	if r == nil || (!r.hostAbsent && r.members[0].Number == number) {
 		t.mu.Unlock()
-		return
+		return [8]byte{}, 0
+	}
+	sid = r.sid
+	if len(r.members) == 1 {
+		v := t.removeRoom(r)
+		t.mu.Unlock()
+		return sid, v
 	}
 	snap := t.removeMember(r, number)
 	t.mu.Unlock()
 	t.notify(snap)
+	return sid, 0
 }
 
 // SameRoom reports whether from and to are two different members of the live
@@ -562,6 +687,24 @@ func (t *Table) removeMember(r *room, number uint32) Snapshot {
 	return t.changed(r)
 }
 
+// evictHost removes r.members[0] from a multi-player hosted room, releases its
+// perAddr slot, marks the room hostAbsent, resets r.last to now, and returns
+// the snapshot for remaining members.
+func (t *Table) evictHost(r *room, now time.Time) Snapshot {
+	hostNum := r.members[0].Number
+	r.members = append(r.members[:0:0], r.members[1:]...)
+	delete(t.byPlayer, hostNum)
+	if !r.hostAbsent {
+		if t.perAddr[r.addrKey]--; t.perAddr[r.addrKey] <= 0 {
+			delete(t.perAddr, r.addrKey)
+		}
+	}
+	r.addrKey = ""
+	r.hostAbsent = true
+	r.last = now
+	return t.changed(r)
+}
+
 // removeRoom takes the room out of every index and returns the Version of the
 // removal (the table-wide counter, advanced). r.members is left as it was.
 func (t *Table) removeRoom(r *room) uint64 {
@@ -571,8 +714,10 @@ func (t *Table) removeRoom(r *room) uint64 {
 	}
 	delete(t.bySid, r.sid)
 	delete(t.byToken, r.token)
-	if t.perAddr[r.addrKey]--; t.perAddr[r.addrKey] <= 0 {
-		delete(t.perAddr, r.addrKey)
+	if !r.hostAbsent {
+		if t.perAddr[r.addrKey]--; t.perAddr[r.addrKey] <= 0 {
+			delete(t.perAddr, r.addrKey)
+		}
 	}
 	return t.version
 }
@@ -582,7 +727,7 @@ func (t *Table) changed(r *room) Snapshot {
 	t.version++
 	ms := make([]RoomMember, len(r.members))
 	for i, m := range r.members {
-		ms[i] = RoomMember{Member: m, Host: i == 0}
+		ms[i] = RoomMember{Member: m, Host: !r.hostAbsent && i == 0}
 	}
 	return Snapshot{Sid: r.sid, Token: r.token, Verdict: verdict(r.members), Version: t.version, Members: ms}
 }

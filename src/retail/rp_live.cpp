@@ -1646,6 +1646,27 @@ std::vector<uint64_t> SessionsLeaveJoinedBefore(uint32_t object) {
   std::lock_guard<std::mutex> lock(s.sessions_mu);
   return s.sessions.LeaveJoinedBefore(object);
 }
+bool SessionsHasActiveJoined(uint32_t exclude_object, uint64_t sid) {
+  State& s = St();
+  std::lock_guard<std::mutex> lock(s.sessions_mu);
+  return s.sessions.HasActiveJoined(exclude_object, sid);
+}
+std::vector<uint64_t> SessionsLeaveJoinedExcept(uint32_t object, uint64_t keep_sid) {
+  State& s = St();
+  std::lock_guard<std::mutex> lock(s.sessions_mu);
+  return s.sessions.LeaveJoinedExcept(object, keep_sid);
+}
+void SessionsMarkJoinedLeft(uint32_t exclude_object, uint64_t sid) {
+  if (sid == 0) return;
+  State& s = St();
+  std::lock_guard<std::mutex> lock(s.sessions_mu);
+  s.sessions.MarkJoinedLeft(exclude_object, sid);
+}
+void SessionsFinishHostCreate(uint32_t object, uint32_t ticket, uint64_t final_sid, uint64_t mark_left_sid) {
+  State& s = St();
+  std::lock_guard<std::mutex> lock(s.sessions_mu);
+  s.sessions.FinishHostCreate(object, ticket, final_sid, mark_left_sid);
+}
 rpo::sessions::Route SessionsReport(uint32_t object, rpo::sessions::Kind kind) {
   State& s = St();
   std::lock_guard<std::mutex> lock(s.sessions_mu);
@@ -1687,8 +1708,15 @@ uint32_t SessionCreateOnline(uint32_t buffer) {
   uint32_t code = rpo::live::kRefusedResult;
   std::string what = "not held", why;
   std::optional<session::CreateRequest> local;  // R298: a local create's request
+  std::optional<rpo::live::CreateCall> call;
+  uint32_t create_obj = 0;
   try {
-    const std::optional<rpo::live::CreateCall> call = ticket ? rpo::live::GameCreate(ticket) : std::nullopt;
+    call = ticket ? rpo::live::GameCreate(ticket) : std::nullopt;
+    if (buffer != 0 && Readable(buffer, session::kCreateRequestSize)) {
+      create_obj = session::DecodeCreate(
+                       std::span<const uint8_t, session::kCreateRequestSize>(Host(buffer), session::kCreateRequestSize))
+                       .object;
+    }
     if (call) {
       code = rpo::live::FinishGameCreate(ticket);  // first: the ticket is taken whatever follows
       what = std::string(call->host ? "host" : "join") + " id=" + session::IdText(call->sid);
@@ -1703,6 +1731,7 @@ uint32_t SessionCreateOnline(uint32_t buffer) {
         }
         if (!ok) {
           rpo::live::Report(rpo::wire::kTypeRoomDelete, call->sid);
+          if (call->claim_orig_sid != 0) SessionsMarkJoinedLeft(create_obj, call->claim_orig_sid);
           code = session::kInvalidArg;
           why = "info or nonce not writable: the room is deleted again";
         } else {
@@ -1711,6 +1740,7 @@ uint32_t SessionCreateOnline(uint32_t buffer) {
               session::InfoBytes(call->sid, int(rpo::live::Number()), session::HostForm::kPlayer);
           std::memcpy(Host(c.nonce_ptr), nonce.data(), nonce.size());
           std::memcpy(Host(c.info_ptr), info.data(), info.size());
+          SessionsFinishHostCreate(c.object, ticket, call->sid, call->claim_orig_sid);
         }
       }
     } else if (ticket != 0) {
@@ -1736,7 +1766,12 @@ uint32_t SessionCreateOnline(uint32_t buffer) {
     rp::LogLine(
         fmt::format("stand-in session_create: online {} -> {:#x}{}", what, code, why.empty() ? "" : " (" + why + ")"));
   }
-  if (code != 0) SessionsDropTicket(ticket);  // R298: no success for the game, no session entry
+  if (code != 0) {
+    if (call && call->left_previous && call->claim_orig_sid != 0) {
+      SessionsMarkJoinedLeft(create_obj, call->claim_orig_sid);
+    }
+    SessionsDropTicket(ticket);  // R298: no success for the game, no session entry
+  }
   return code;
 }
 
@@ -2079,13 +2114,25 @@ uint32_t OnlineBegin(uint32_t message, uint32_t copy) {
     settings = s.settings;
   }
   const bool host = rpo::sessions::ShapeOf(c.flags) == rpo::sessions::Shape::kHost;  // R298
+  std::optional<uint64_t> claim_sid;
   if (host) {
-    for (const uint64_t sid : SessionsLeaveJoinedBefore(c.object)) {
-      rpo::live::Report(rpo::wire::kTypeRoomLeave, sid);
-      rp::LogLine(fmt::format("stand-in session: left {} before a host create", session::IdText(sid)));
+    const uint64_t cur = rpo::live::CurrentSid();
+    if (cur != 0 && !rpo::live::Hosting() && SessionsHasActiveJoined(c.object, cur)) {
+      claim_sid = cur;
+      for (const uint64_t sid : SessionsLeaveJoinedExcept(c.object, cur)) {
+        rpo::live::Report(rpo::wire::kTypeRoomLeave, sid);
+        rp::LogLine(fmt::format("stand-in session: left {} before a host create", session::IdText(sid)));
+      }
+      rp::LogLine(fmt::format("stand-in session: claiming {} for host migration", session::IdText(*claim_sid)));
+    } else {
+      for (const uint64_t sid : SessionsLeaveJoinedBefore(c.object)) {
+        rpo::live::Report(rpo::wire::kTypeRoomLeave, sid);
+        rp::LogLine(fmt::format("stand-in session: left {} before a host create", session::IdText(sid)));
+      }
     }
   }
-  const rpo::live::CreateCall call = rpo::live::BeginGameCreate(c, joined, settings, Random64(), Random64());
+  const rpo::live::CreateCall call =
+      rpo::live::BeginGameCreate(c, joined, settings, Random64(), Random64(), claim_sid);
   if (call.ticket != 0) SessionsPutRoom(c.object, call.sid, host, call.ticket);  // R298
   return call.ticket;
 }
