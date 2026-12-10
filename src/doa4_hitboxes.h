@@ -111,6 +111,10 @@ FrameSnapshot ReadFrame(const GuestBytes& guest);
 // Computes the centered letterboxed/pillarboxed game viewport inside a host display.
 Viewport ComputeLetterboxedViewport(float display_w, float display_h, float game_aspect);
 
+// Computes the presented game viewport inside a host display: letterboxed to `game_aspect` when
+// `letterbox` is true, or stretched over the full display when `letterbox` is false (e.g. ultrawide).
+Viewport ComputePresentViewport(float display_w, float display_h, float game_aspect, bool letterbox);
+
 // Projects a world-space point into host display pixels. Returns false if behind
 // the camera plane or non-finite.
 bool ProjectPoint(const Mat4& vp, const Viewport& rect, const Vec3& world, Vec2* out_screen,

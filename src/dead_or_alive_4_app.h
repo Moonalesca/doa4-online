@@ -134,6 +134,7 @@
 #include "doa4_unlocked_fps.h"
 #include "doa4_unlocks.h"
 #include "doa4_updater.h"
+#include "doa4_ultrawide.h"
 #include "doa4_utf8.h"
 #include "doa4_vanilla.h"
 #include "net/np_files.h"
@@ -4729,8 +4730,39 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
   }
 
+  // A wide ratio (doa4_ultrawide.h): the camera constant (READONLY_DATA) is written before any guest code runs, and the
+  // presenter stretches the 16:9 picture over the whole display (present_letterbox off, in memory only: never saved). The
+  // copies in doa4_ultrawide_copies.cpp follow the latched ratio by themselves.
+  void SetUpUltrawide() {
+    namespace uw = doa4::ultrawide;
+    if (!uw::Active()) return;
+    const uint32_t value = uw::Values().camera_aspect;
+    if (protect_(uw::kCameraAspect, 4, true)) {
+      guest_.write_be32(uw::kCameraAspect, value);
+      if (!protect_(uw::kCameraAspect, 4, false)) {
+        REXLOG_WARN("[doa4][ULTRAWIDE] {:#010x} could not be made read-only again", uw::kCameraAspect);
+      }
+    } else {
+      // The 3D view would stay 16:9: run all of it at 16:9 (letterboxed, the 2D copies off) rather than stretch it.
+      REXLOG_ERROR("[doa4][ULTRAWIDE] {:#010x} could not be made writable: running at 16:9", uw::kCameraAspect);
+      uw::FallBackTo16x9();
+      return;
+    }
+    // Set at kLock so SDK F4 "Save to config" never persists present_letterbox = false into dead_or_alive_4.toml.
+    if (!rex::GetSettingsRegistry().SetText(rex::SettingLayer::kLock, "gpu.xenos.present_letterbox", "false")) {
+      REXLOG_WARN("[doa4][ULTRAWIDE] could not switch present_letterbox off: the picture may be pillarboxed");
+    }
+    REXLOG_INFO("[doa4][ULTRAWIDE] running at {} (camera {:#010x}, 2D scale {:#010x})", uw::AspectText(uw::Running()), value,
+                uw::Values().scale);
+  }
+
   void SetUpExtras(rex::kernel::TitleRuntime& title) {
     doa4::vanilla::Latch(doa4::vanilla::LatchValue(kind_, rex::cvar::Query<bool>("doa4_vanilla_only")));
+    {  // The aspect ratio (doa4_ultrawide.h): latched once, here, before any guest code; a match process runs 16:9.
+      namespace uw = doa4::ultrawide;
+      const bool lobby = kind_ == doa4::colour_costumes::ProcessKind::kLobby;
+      uw::Latch(uw::LatchValue(lobby, uw::AspectFromText(rex::cvar::Query<std::string>("doa4_aspect_ratio"))), lobby);
+    }
     auto* memory = &static_cast<rex::kernel::GuestAddressSpace&>(title.GetGuestHeap());
     const rex::memory::GuestMembase membase = title.GetMembase();
     if (!memory || membase.TranslateVirtual<uint8_t*>(0) == nullptr) {
@@ -4800,6 +4832,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       }
     }
     guest_ready_ = true;
+    SetUpUltrawide();
     if (rex::cvar::Query<bool>("doa4_show_hitboxes")) {
       PostToUI([this] { SetHitboxOverlay(true); });
     }

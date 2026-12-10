@@ -158,6 +158,31 @@ void TestViewportAndProjection() {
   CHECK_NEAR(tall.x, 0.0f, 0.1f);
   CHECK_NEAR(tall.y, 150.0f, 0.1f);
 
+  // Present viewport with letterbox on matches ComputeLetterboxedViewport.
+  const Viewport lb_on = ComputePresentViewport(2560.0f, 1080.0f, 16.0f / 9.0f, true);
+  CHECK_NEAR(lb_on.width, 1920.0f, 0.1f);
+  CHECK_NEAR(lb_on.height, 1080.0f, 0.1f);
+  CHECK_NEAR(lb_on.x, 320.0f, 0.1f);
+  CHECK_NEAR(lb_on.y, 0.0f, 0.1f);
+
+  // Present viewport with letterbox off (ultrawide 21:9 / 32:9) fills the full display.
+  const Viewport lb_off_21 = ComputePresentViewport(3440.0f, 1440.0f, 16.0f / 9.0f, false);
+  CHECK_NEAR(lb_off_21.x, 0.0f, 0.1f);
+  CHECK_NEAR(lb_off_21.y, 0.0f, 0.1f);
+  CHECK_NEAR(lb_off_21.width, 3440.0f, 0.1f);
+  CHECK_NEAR(lb_off_21.height, 1440.0f, 0.1f);
+
+  const Viewport lb_off_32 = ComputePresentViewport(5120.0f, 1440.0f, 16.0f / 9.0f, false);
+  CHECK_NEAR(lb_off_32.x, 0.0f, 0.1f);
+  CHECK_NEAR(lb_off_32.y, 0.0f, 0.1f);
+  CHECK_NEAR(lb_off_32.width, 5120.0f, 0.1f);
+  CHECK_NEAR(lb_off_32.height, 1440.0f, 0.1f);
+
+  // Degenerate display dimensions stay zeroed even when letterbox is off.
+  const Viewport empty = ComputePresentViewport(0.0f, 1440.0f, 16.0f / 9.0f, false);
+  CHECK_NEAR(empty.width, 0.0f, 0.1f);
+  CHECK_NEAR(empty.height, 0.0f, 0.1f);
+
   Mat4 vp{};
   vp.m[0] = 1.0f;
   vp.m[5] = 2.0f;

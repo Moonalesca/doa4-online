@@ -238,6 +238,7 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   void DrawLanguageSettings();
   // The Game tab's "Skip the intro at start-up" box (doa4_skip_intro, read at the next start; doa4_intro_skip.h).
   void DrawIntroSettings();
+  void DrawAspectSettings();
   void DrawDiscordSettings();
   // The box's change (and the test action "skip_intro B"): saved, then set; near a session only set, as Show FPS does.
   void SetSkipIntro(bool on);

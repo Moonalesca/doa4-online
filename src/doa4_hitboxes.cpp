@@ -181,6 +181,13 @@ Viewport ComputeLetterboxedViewport(float display_w, float display_h, float game
   return rect;
 }
 
+Viewport ComputePresentViewport(float display_w, float display_h, float game_aspect,
+                                bool letterbox) {
+  if (display_w <= 0.0f || display_h <= 0.0f) return Viewport{};
+  if (!letterbox) return Viewport{0.0f, 0.0f, display_w, display_h};
+  return ComputeLetterboxedViewport(display_w, display_h, game_aspect);
+}
+
 bool ProjectPoint(const Mat4& vp, const Viewport& rect, const Vec3& world, Vec2* out_screen,
                   float* out_clip_w) {
   const float* m = vp.m;

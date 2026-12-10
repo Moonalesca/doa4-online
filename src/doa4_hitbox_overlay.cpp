@@ -9,6 +9,7 @@
 #include <cmath>
 
 #include "doa4_hitboxes.h"
+#include "doa4_sdk.h"
 
 namespace doa4 {
 
@@ -140,8 +141,9 @@ void HitboxOverlayDialog::OnDraw(ImGuiIO& io) {
   const hitboxes::FrameSnapshot frame = hitboxes::ReadFrame(*guest_);
   if (!frame.active || frame.volumes.empty()) return;
 
-  const hitboxes::Viewport rect =
-      hitboxes::ComputeLetterboxedViewport(io.DisplaySize.x, io.DisplaySize.y, frame.aspect);
+  const hitboxes::Viewport rect = hitboxes::ComputePresentViewport(
+      io.DisplaySize.x, io.DisplaySize.y, frame.aspect,
+      rex::cvar::Query<bool>("present_letterbox"));
   if (rect.width <= 0.0f || rect.height <= 0.0f) return;
 
   const float max_radius = std::max(rect.width, rect.height) * 0.5f;
