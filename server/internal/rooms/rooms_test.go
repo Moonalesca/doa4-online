@@ -256,35 +256,45 @@ func TestDeleteByTheJoinerOnlyTakesTheJoinerOut(t *testing.T) {
 	f.join(mem(2, "b"), s, 0) // the joiner is out, so it may join again
 }
 
-func TestDeleteByTheHostRemovesTheRoom(t *testing.T) {
-	f := newFixture(t, Config{})
+func TestDeleteByTheHostMultiPlayerTransitionsToHostAbsent(t *testing.T) {
+	f := newFixture(t, Config{Cap: 4, MaxPerAddr: 1})
 	s := sidOf(1)
-	f.create(mem(1, "b"), s, 1, 1)
+	tok := f.create(mem(1, "b"), s, 3, 1)
 	f.join(mem(2, "b"), s, 0)
+	f.join(mem(3, "b"), s, 0)
 	before := f.rec.count()
-	st, gone, _ := f.tab.Delete(1, s)
-	if st != 0 {
-		t.Fatalf("Delete by the host: status %d, want 0", st)
+	st, gone, removed := f.tab.Delete(1, s)
+	if st != StatusDone || len(gone) != 0 || removed != 0 {
+		t.Fatalf("Delete by host of multi-player room: status %d gone %+v removed %d, want 0, none, 0", st, gone, removed)
 	}
-	if len(gone) != 1 || noVer(gone[0]) != (Gone{Number: 2, Sid: s, Reason: 2}) {
-		t.Fatalf("gone = %+v, want exactly {2 %x 2}", gone, s)
+	if f.rec.count() != before+1 {
+		t.Fatalf("host departure in multi-player room did not fire Notify: count %d want %d", f.rec.count(), before+1)
 	}
-	if f.rec.count() != before {
-		t.Fatalf("removing a room fired Notify")
+	sn := f.rec.last(t)
+	if len(sn.Members) != 2 || sn.Members[0].Number != 2 || sn.Members[1].Number != 3 || sn.Members[0].Host || sn.Members[1].Host {
+		t.Fatalf("hostAbsent snapshot = %+v, want [2, 3] with Host=false", sn.Members)
 	}
-	if n := len(f.listed(3, "b")); n != 0 {
-		t.Fatalf("Search after the host's delete: %d rooms", n)
+	if n := len(f.listed(4, "b")); n != 0 {
+		t.Fatalf("Search while hostAbsent: %d rooms, want 0", n)
 	}
-	f.join(mem(3, "b"), s, 3)
-	if st := f.tab.Heartbeat(1, s, 1, nil); st != 3 {
-		t.Fatalf("heartbeat after delete: %d, want 3", st)
+	// Existing members stay in room and UDP relay works; outsiders cannot join.
+	if !f.tab.SameRoom(tok, 2, 3) || f.tab.SameRoom(tok, 1, 2) {
+		t.Fatalf("SameRoom while hostAbsent wrong")
 	}
-	f.create(mem(1, "b"), sidOf(2), 1, 1) // both are free again
-	f.create(mem(2, "b"), sidOf(3), 1, 1)
-	if st, _, _ := f.tab.Delete(1, sidOf(9)); st != 3 {
+	f.join(mem(4, "b"), s, StatusNoRoom)
+	f.join(mem(2, "b"), s, StatusInRoom)
+	if st := f.tab.Heartbeat(1, s, 1, nil); st != StatusNotHost {
+		t.Fatalf("old host heartbeat while hostAbsent: %d, want %d", st, StatusNotHost)
+	}
+	if st := f.tab.Start(2, s); st != StatusNotHost {
+		t.Fatalf("member Start while hostAbsent: %d, want %d", st, StatusNotHost)
+	}
+	// Departing host's perAddr slot was released immediately, so old host can create a new room (MaxPerAddr=1).
+	f.create(mem(1, "b"), sidOf(2), 1, 1)
+	if st, _, _ := f.tab.Delete(1, sidOf(9)); st != StatusNoRoom {
 		t.Fatalf("Delete of an unknown sid: %d, want 3", st)
 	}
-	if st, _, _ := f.tab.Delete(4, sidOf(2)); st != 3 {
+	if st, _, _ := f.tab.Delete(4, sidOf(2)); st != StatusNoRoom {
 		t.Fatalf("Delete by a non-member: %d, want 3", st)
 	}
 }
@@ -324,28 +334,55 @@ func TestDeleteReturnsTheRemovalVersion(t *testing.T) {
 }
 
 func TestExpiryWithoutHeartbeatAtExactly15s(t *testing.T) {
-	f := newFixture(t, Config{})
+	f := newFixture(t, Config{Cap: 3})
 	s := sidOf(1)
-	f.create(mem(1, "b"), s, 1, 1)
+	tok := f.create(mem(1, "b"), s, 2, 1)
 	f.join(mem(2, "b"), s, 0)
+	f.join(mem(3, "b"), s, 0)
 	f.clk.advance(ms(14999))
-	if gone := f.tab.Expire(); len(gone) != 0 {
-		t.Fatalf("Expire at 14.999 s: %+v, want none", gone)
+	if res := f.tab.Expire(); len(res.Gone) != 0 || len(res.EvictedHosts) != 0 {
+		t.Fatalf("Expire at 14.999 s: %+v, want none", res)
 	}
+	before := f.rec.count()
 	f.clk.advance(ms(1)) // now - last == 15.0 s
-	gone := f.tab.Expire()
-	want := []Gone{{Number: 1, Sid: s, Reason: 1}, {Number: 2, Sid: s, Reason: 1}}
-	if len(gone) != 2 || noVer(gone[0]) != want[0] || noVer(gone[1]) != want[1] {
-		t.Fatalf("Expire at 15.0 s: %+v, want %+v", gone, want)
+	res := f.tab.Expire()
+	if len(res.Gone) != 0 || len(res.EvictedHosts) != 1 {
+		t.Fatalf("Expire at 15.0 s: %+v, want 0 gone and 1 evicted host", res)
 	}
-	if n := len(f.listed(3, "b")); n != 0 {
-		t.Fatalf("expired room still listed")
+	eh := res.EvictedHosts[0]
+	if eh.Number != 1 || eh.Sid != s || eh.Token != tok || eh.Version == 0 {
+		t.Fatalf("EvictedHost = %+v", eh)
 	}
-	if st := f.tab.Heartbeat(1, s, 1, nil); st != 3 {
-		t.Fatalf("heartbeat for the expired room: %d, want 3", st)
+	if f.rec.count() != before+1 {
+		t.Fatalf("Expire eviction did not fire Notify")
 	}
-	if gone := f.tab.Expire(); len(gone) != 0 {
-		t.Fatalf("second Expire reported again: %+v", gone)
+	sn := f.rec.last(t)
+	if sn.Version != eh.Version || len(sn.Members) != 2 || sn.Members[0].Number != 2 || sn.Members[0].Host || sn.Members[1].Host {
+		t.Fatalf("post-eviction snapshot = %+v", sn)
+	}
+	if n := len(f.listed(4, "b")); n != 0 {
+		t.Fatalf("hostAbsent room still listed")
+	}
+	// Evicted host heartbeat returns StatusNotHost (6), not StatusNoRoom (3), so it cannot recreate.
+	if st := f.tab.Heartbeat(1, s, 1, nil); st != StatusNotHost {
+		t.Fatalf("heartbeat from evicted host: %d, want %d", st, StatusNotHost)
+	}
+	if !f.tab.SameRoom(tok, 2, 3) {
+		t.Fatalf("remaining members lost SameRoom after host expiry")
+	}
+	// Survives past another 15s Expiry (mid-fight grace), expires at DefaultMigrationExpiry (5m).
+	f.clk.advance(60 * time.Second)
+	if res := f.tab.Expire(); len(res.Gone) != 0 || len(res.EvictedHosts) != 0 {
+		t.Fatalf("Expire during MigrationExpiry window: %+v, want none", res)
+	}
+	f.clk.advance(DefaultMigrationExpiry - 60*time.Second)
+	res2 := f.tab.Expire()
+	want := []Gone{{Number: 2, Sid: s, Reason: ReasonDeleted}, {Number: 3, Sid: s, Reason: ReasonDeleted}}
+	if len(res2.Gone) != 2 || noVer(res2.Gone[0]) != want[0] || noVer(res2.Gone[1]) != want[1] {
+		t.Fatalf("Expire at MigrationExpiry: %+v, want %+v", res2.Gone, want)
+	}
+	if res3 := f.tab.Expire(); len(res3.Gone) != 0 || len(res3.EvictedHosts) != 0 {
+		t.Fatalf("second Expire reported again: %+v", res3)
 	}
 }
 
@@ -358,16 +395,16 @@ func TestHeartbeatAt14_9sKeepsTheRoom(t *testing.T) {
 		t.Fatalf("heartbeat at 14.9 s: %d, want 0", st)
 	}
 	f.clk.advance(ms(100)) // 15.0 s after create, 0.1 s after the heartbeat
-	if gone := f.tab.Expire(); len(gone) != 0 {
-		t.Fatalf("Expire 15.0 s after create but 0.1 s after a heartbeat: %+v", gone)
+	if res := f.tab.Expire(); len(res.Gone) != 0 {
+		t.Fatalf("Expire 15.0 s after create but 0.1 s after a heartbeat: %+v", res)
 	}
 	f.clk.advance(ms(14800)) // 14.9 s after the heartbeat
-	if gone := f.tab.Expire(); len(gone) != 0 {
-		t.Fatalf("Expire 14.9 s after the heartbeat: %+v", gone)
+	if res := f.tab.Expire(); len(res.Gone) != 0 {
+		t.Fatalf("Expire 14.9 s after the heartbeat: %+v", res)
 	}
 	f.clk.advance(ms(100)) // 15.0 s after the heartbeat
-	if gone := f.tab.Expire(); len(gone) != 1 || noVer(gone[0]) != (Gone{Number: 1, Sid: s, Reason: 1}) {
-		t.Fatalf("Expire 15.0 s after the heartbeat: %+v, want the host with reason 1", gone)
+	if res := f.tab.Expire(); len(res.Gone) != 1 || noVer(res.Gone[0]) != (Gone{Number: 1, Sid: s, Reason: 1}) {
+		t.Fatalf("Expire 15.0 s after the heartbeat: %+v, want the host with reason 1", res)
 	}
 }
 
@@ -375,8 +412,8 @@ func TestExpirySetting(t *testing.T) {
 	f := newFixture(t, Config{Expiry: 3 * time.Second})
 	f.create(mem(1, "b"), sidOf(1), 1, 1)
 	f.clk.advance(ms(3000))
-	if gone := f.tab.Expire(); len(gone) != 1 {
-		t.Fatalf("Expiry 3 s: %d gone at 3 s, want 1", len(gone))
+	if res := f.tab.Expire(); len(res.Gone) != 1 {
+		t.Fatalf("Expiry 3 s: %d gone at 3 s, want 1", len(res.Gone))
 	}
 }
 
@@ -532,8 +569,8 @@ func TestDropPlayer(t *testing.T) {
 		t.Fatalf("after dropping the host Search = %+v, want the room still listed", got)
 	}
 	f.clk.advance(ms(15000))
-	if gone := f.tab.Expire(); len(gone) != 1 || noVer(gone[0]) != (Gone{Number: 1, Sid: s, Reason: 1}) {
-		t.Fatalf("Expire after the host dropped: %+v", gone)
+	if res := f.tab.Expire(); len(res.Gone) != 1 || noVer(res.Gone[0]) != (Gone{Number: 1, Sid: s, Reason: 1}) {
+		t.Fatalf("Expire after the host dropped: %+v", res)
 	}
 	f.tab.DropPlayer(42) // nobody: no panic, nothing changes
 }
@@ -551,7 +588,12 @@ func TestTokens(t *testing.T) {
 	if _, st := f.tab.Create(mem(3, "b"), "a3", sidOf(3), 1, 1, &T, nil, nil); st != 2 {
 		t.Fatalf("second room with a live room's token: status %d, want 2", st)
 	}
+	// Host leaves, joiner remains: token stays reserved for the hostAbsent room until the last member leaves.
 	f.tab.Delete(1, sidOf(1))
+	if _, st := f.tab.Create(mem(3, "b"), "a3", sidOf(3), 1, 1, &T, nil, nil); st != 2 {
+		t.Fatalf("token while hostAbsent room still live: status %d, want 2", st)
+	}
+	f.tab.Delete(2, sidOf(1))
 	if got, st := f.tab.Create(mem(3, "b"), "a3", sidOf(3), 1, 1, &T, nil, nil); st != 0 || got != T {
 		t.Fatalf("token after its room went: %x status %d, want %x 0", got, st, T)
 	}
@@ -772,40 +814,41 @@ func waitJoin(t *testing.T, res <-chan joinResult) joinResult {
 	return joinResult{}
 }
 
-// I1: a host Delete that overtakes a Join's MEMBERS still in flight carries a
-// Version above that MEMBERS' snapshot, and Join reports the snapshot's Version.
+// I1: a host Delete + final member Delete that overtakes a Join's MEMBERS still
+// in flight carries a Version above that MEMBERS' snapshot, and Join reports the snapshot's Version.
 func TestRemovalByDeleteIsNewerThanAHeldJoin(t *testing.T) {
 	tab, held, release, res := heldJoin(t, newClock())
-	st, gone, _ := tab.Delete(1, sidOf(1))
-	if st != 0 || len(gone) != 1 || gone[0].Number != 2 || gone[0].Reason != 2 {
-		t.Fatalf("Delete during the held join: %d %+v", st, gone)
+	st, gone, removed := tab.Delete(1, sidOf(1))
+	if st != 0 || len(gone) != 0 || removed != 0 {
+		t.Fatalf("host Delete during held join: %d %+v %d", st, gone, removed)
 	}
-	if gone[0].Version <= held.Version {
-		t.Fatalf("Gone version %d not above the held MEMBERS version %d", gone[0].Version, held.Version)
+	st2, gone2, removed2 := tab.Delete(2, sidOf(1))
+	if st2 != 0 || len(gone2) != 0 || removed2 <= held.Version {
+		t.Fatalf("final member Delete during held join: %d %+v %d (held=%d)", st2, gone2, removed2, held.Version)
 	}
 	release()
 	j := waitJoin(t, res)
 	if j.st != 0 || j.ver != held.Version || j.tok != held.Token {
 		t.Fatalf("Join = %+v, want status 0, version %d, the snapshot's token", j, held.Version)
 	}
-	if j.ver >= gone[0].Version {
-		t.Fatalf("Join version %d not below the removal's %d", j.ver, gone[0].Version)
+	if j.ver >= removed2 {
+		t.Fatalf("Join version %d not below the removal's %d", j.ver, removed2)
 	}
 }
 
-// I1 for Expire: the same order with the room removed by expiry.
+// I1 for Expire: host eviction and subsequent MigrationExpiry both carry versions above the held Join.
 func TestRemovalByExpireIsNewerThanAHeldJoin(t *testing.T) {
 	clk := newClock()
 	tab, held, release, res := heldJoin(t, clk)
 	clk.advance(15 * time.Second)
-	gone := tab.Expire()
-	if len(gone) != 2 {
-		t.Fatalf("Expire during the held join: %+v, want host and joiner", gone)
+	ev := tab.Expire()
+	if len(ev.Gone) != 0 || len(ev.EvictedHosts) != 1 || ev.EvictedHosts[0].Version <= held.Version {
+		t.Fatalf("host eviction Expire during held join: %+v (held=%d)", ev, held.Version)
 	}
-	for _, g := range gone {
-		if g.Version <= held.Version || g.Reason != 1 {
-			t.Fatalf("Gone %+v: version not above the held MEMBERS version %d, or reason not 1", g, held.Version)
-		}
+	clk.advance(DefaultMigrationExpiry)
+	fin := tab.Expire()
+	if len(fin.Gone) != 1 || fin.Gone[0].Number != 2 || fin.Gone[0].Reason != ReasonDeleted || fin.Gone[0].Version <= ev.EvictedHosts[0].Version {
+		t.Fatalf("migration expiry during held join: %+v", fin)
 	}
 	release()
 	if j := waitJoin(t, res); j.st != 0 || j.ver != held.Version {
@@ -822,13 +865,15 @@ func TestVersionAcrossARecreatedSid(t *testing.T) {
 	f.join(mem(2, "b"), s, 0)
 	f.join(mem(3, "b"), s, 0)
 	old := f.rec.last(t).Version
-	_, gone, _ := f.tab.Delete(1, s)
-	if len(gone) != 2 || gone[0].Version != gone[1].Version || gone[0].Version <= old {
-		t.Fatalf("gone %+v: want two entries sharing one version above %d", gone, old)
+	f.tab.Delete(1, s)
+	f.clk.advance(DefaultMigrationExpiry)
+	res := f.tab.Expire()
+	if len(res.Gone) != 2 || res.Gone[0].Version != res.Gone[1].Version || res.Gone[0].Version <= old {
+		t.Fatalf("gone %+v: want two entries sharing one version above %d", res.Gone, old)
 	}
 	f.create(mem(1, "b"), s, 1, 1)
-	if v := f.rec.last(t).Version; v <= gone[0].Version {
-		t.Fatalf("re-created sid's snapshot version %d not above the removal's %d", v, gone[0].Version)
+	if v := f.rec.last(t).Version; v <= res.Gone[0].Version {
+		t.Fatalf("re-created sid's snapshot version %d not above the removal's %d", v, res.Gone[0].Version)
 	}
 }
 
@@ -839,9 +884,9 @@ func TestExpireTakesOnlyTheOldRoom(t *testing.T) {
 	f.clk.advance(10 * time.Second)
 	f.create(mem(2, "b"), sidOf(2), 1, 1)
 	f.clk.advance(5 * time.Second) // room 1 at 15 s, room 2 at 5 s
-	gone := f.tab.Expire()
-	if len(gone) != 1 || noVer(gone[0]) != (Gone{Number: 1, Sid: sidOf(1), Reason: 1}) {
-		t.Fatalf("Expire: %+v, want only room 1's host", gone)
+	res := f.tab.Expire()
+	if len(res.Gone) != 1 || noVer(res.Gone[0]) != (Gone{Number: 1, Sid: sidOf(1), Reason: 1}) {
+		t.Fatalf("Expire: %+v, want only room 1's host", res)
 	}
 	if got := f.listed(9, "b"); len(got) != 1 || got[0].Sid != sidOf(2) {
 		t.Fatalf("after Expire Search = %+v, want room 2 only", got)
@@ -1015,16 +1060,132 @@ func TestMemberXuidsAndLeaveMember(t *testing.T) {
 		t.Fatalf("mutating MemberXuids mutated table: %v", again)
 	}
 
-	// Host ROOM_LEAVE is a no-op -> left=false.
-	if st, left := f.tab.LeaveMember(1, s); st != StatusDone || left {
-		t.Fatalf("host LeaveMember = (%d, %v), want (0, false)", st, left)
+	// Host ROOM_LEAVE is a no-op -> left=false, removed=0.
+	if st, left, rem := f.tab.LeaveMember(1, s); st != StatusDone || left || rem != 0 {
+		t.Fatalf("host LeaveMember = (%d, %v, %d), want (0, false, 0)", st, left, rem)
 	}
-	// Joiner ROOM_LEAVE removes joiner -> left=true.
-	if st, left := f.tab.LeaveMember(2, s); st != StatusDone || !left {
-		t.Fatalf("joiner LeaveMember = (%d, %v), want (0, true)", st, left)
+	// Joiner ROOM_LEAVE removes joiner -> left=true, removed=0.
+	if st, left, rem := f.tab.LeaveMember(2, s); st != StatusDone || !left || rem != 0 {
+		t.Fatalf("joiner LeaveMember = (%d, %v, %d), want (0, true, 0)", st, left, rem)
 	}
-	// Non-member ROOM_LEAVE -> StatusNoRoom, left=false.
-	if st, left := f.tab.LeaveMember(2, s); st != StatusNoRoom || left {
-		t.Fatalf("absent LeaveMember = (%d, %v), want (3, false)", st, left)
+	// Non-member ROOM_LEAVE -> StatusNoRoom, left=false, removed=0.
+	if st, left, rem := f.tab.LeaveMember(2, s); st != StatusNoRoom || left || rem != 0 {
+		t.Fatalf("absent LeaveMember = (%d, %v, %d), want (3, false, 0)", st, left, rem)
+	}
+}
+
+func TestClaimWhySuccessAndRefusals(t *testing.T) {
+	f := newFixture(t, Config{Cap: 4, MaxPerAddr: 1})
+	s := sidOf(1)
+	tok, st := f.tab.Create(mem(1, "b"), "same-ip", s, 3, 1, nil, []byte("rec1"), []byte("qos1"))
+	if st != StatusDone {
+		t.Fatalf("Create: %d", st)
+	}
+	f.join(mem(2, "b"), s, StatusDone)
+	f.join(mem(3, "b"), s, StatusDone)
+
+	// Refused while host is still alive.
+	if _, st, why := f.tab.ClaimWhy(mem(2, "b"), "ip2", s, 3, 1, []byte("rec2"), nil); st != StatusRefused || why != CauseHasHost {
+		t.Fatalf("Claim while hosted = (%d, %q), want (2, %q)", st, why, CauseHasHost)
+	}
+	// Unknown sid / non-member refused.
+	if _, st, why := f.tab.ClaimWhy(mem(9, "b"), "ip9", s, 3, 1, nil, nil); st != StatusNoRoom || why != CauseNoRoom {
+		t.Fatalf("Claim non-member = (%d, %q), want (3, %q)", st, why, CauseNoRoom)
+	}
+	if _, st, why := f.tab.ClaimWhy(mem(2, "b"), "ip2", sidOf(99), 3, 1, nil, nil); st != StatusNoRoom || why != CauseNoRoom {
+		t.Fatalf("Claim unknown sid = (%d, %q), want (3, %q)", st, why, CauseNoRoom)
+	}
+
+	// Host departs -> room transitions to hostAbsent and releases "same-ip" perAddr slot.
+	f.tab.Delete(1, s)
+
+	// Another address at MaxPerAddr is refused.
+	f.tab.Create(mem(9, "b"), "busy-ip", sidOf(9), 1, 0, nil, nil, nil)
+	if _, st, why := f.tab.ClaimWhy(mem(3, "b"), "busy-ip", s, 3, 1, []byte("rec3"), nil); st != StatusRefused || why != CausePerAddr {
+		t.Fatalf("Claim over perAddr = (%d, %q), want (2, %q)", st, why, CausePerAddr)
+	}
+
+	// Same-IP household member 3 claims host: succeeds because old host released "same-ip".
+	gotTok, st, why := f.tab.ClaimWhy(mem(3, "b"), "same-ip", s, 2, 1, []byte("rec3"), []byte("qos3"))
+	if st != StatusDone || why != "" || gotTok != tok {
+		t.Fatalf("Claim = (%x, %d, %q), want (%x, 0, \"\")", gotTok, st, why, tok)
+	}
+	sn := f.rec.last(t)
+	if len(sn.Members) != 2 || sn.Members[0].Number != 3 || !sn.Members[0].Host || sn.Members[1].Number != 2 || sn.Members[1].Host {
+		t.Fatalf("post-claim snapshot = %+v, want [3(host), 2]", sn.Members)
+	}
+	// Second concurrent claimant sees CauseHasHost.
+	if _, st, why := f.tab.ClaimWhy(mem(2, "b"), "ip2", s, 2, 1, []byte("rec2"), nil); st != StatusRefused || why != CauseHasHost {
+		t.Fatalf("second Claim = (%d, %q), want (2, %q)", st, why, CauseHasHost)
+	}
+	// Reappears in Search with new host, record, qos, total (first room in seq order).
+	ls := f.listed(4, "b")
+	if len(ls) != 2 || ls[0].Sid != s || ls[0].HostNumber != 3 || ls[0].Total != 3 || string(ls[0].Record) != "rec3" || string(ls[0].Qos) != "qos3" {
+		t.Fatalf("Search after claim = %+v", ls)
+	}
+	if st := f.tab.Heartbeat(3, s, 2, nil); st != StatusDone {
+		t.Fatalf("new host heartbeat = %d, want 0", st)
+	}
+	if st := f.tab.Heartbeat(1, s, 2, nil); st != StatusNotHost {
+		t.Fatalf("old host heartbeat = %d, want 6", st)
+	}
+	if st := f.tab.Start(3, s); st != StatusDone {
+		t.Fatalf("new host Start = %d, want 0", st)
+	}
+	if st := f.tab.End(3, s); st != StatusDone {
+		t.Fatalf("new host End = %d, want 0", st)
+	}
+}
+
+func TestHostAbsentLastMemberCleanup(t *testing.T) {
+	// 1. LeaveMember on last remaining member of a hostAbsent room removes it cleanly.
+	{
+		f := newFixture(t, Config{Cap: 3})
+		s := sidOf(1)
+		f.create(mem(1, "b"), s, 2, 0)
+		f.join(mem(2, "b"), s, StatusDone)
+		f.tab.Delete(1, s)
+		before := f.rec.count()
+		st, left, rem := f.tab.LeaveMember(2, s)
+		if st != StatusDone || !left || rem == 0 {
+			t.Fatalf("LeaveMember last hostAbsent = (%d, %v, %d), want (0, true, >0)", st, left, rem)
+		}
+		if f.rec.count() != before || f.tab.InAnyRoom(2) {
+			t.Fatalf("LeaveMember last hostAbsent fired Notify or left member in room")
+		}
+	}
+	// 2. Delete on last remaining member of a hostAbsent room removes it cleanly.
+	{
+		f := newFixture(t, Config{Cap: 3})
+		s := sidOf(2)
+		f.create(mem(1, "b"), s, 2, 0)
+		f.join(mem(2, "b"), s, StatusDone)
+		f.tab.Delete(1, s)
+		before := f.rec.count()
+		st, gone, rem := f.tab.Delete(2, s)
+		if st != StatusDone || len(gone) != 0 || rem == 0 {
+			t.Fatalf("Delete last hostAbsent = (%d, %+v, %d), want (0, nil, >0)", st, gone, rem)
+		}
+		if f.rec.count() != before || f.tab.InAnyRoom(2) {
+			t.Fatalf("Delete last hostAbsent fired Notify or left member in room")
+		}
+	}
+	// 3. DropPlayer drops members[0] of a hostAbsent room and removes the room when the last member drops.
+	{
+		f := newFixture(t, Config{Cap: 3})
+		s := sidOf(3)
+		f.create(mem(1, "b"), s, 2, 0)
+		f.join(mem(2, "b"), s, StatusDone)
+		f.join(mem(3, "b"), s, StatusDone)
+		f.tab.Delete(1, s) // members = [2, 3], hostAbsent = true
+		sid1, rem1 := f.tab.DropPlayer(2)
+		if sid1 != s || rem1 != 0 || f.tab.InAnyRoom(2) {
+			t.Fatalf("DropPlayer(members[0]) in 2-member hostAbsent = (%x, %d)", sid1, rem1)
+		}
+		before := f.rec.count()
+		sid2, rem2 := f.tab.DropPlayer(3)
+		if sid2 != s || rem2 == 0 || f.tab.InAnyRoom(3) || f.rec.count() != before {
+			t.Fatalf("DropPlayer(last) in hostAbsent = (%x, %d)", sid2, rem2)
+		}
 	}
 }
