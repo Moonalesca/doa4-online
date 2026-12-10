@@ -71,9 +71,9 @@ GAME_FILES = (
 )
 SUMS = "SHA256SUMS.txt"
 OUTER_SUMS = "SHA256SUMS-windows.txt"
-# 0.4.25 bridge release: keep loose GAME_FILES + SHA256SUMS.txt + THIRD_PARTY_NOTICES.md one last time so 0.4.24 and
-# earlier Windows builds auto-update into 0.4.25's zip-based updater. Set to False (and remove the bridge branch) in 0.4.26.
-BRIDGE_LOOSE_ASSETS = True
+# 0.4.25 bridge release kept loose GAME_FILES + SHA256SUMS.txt + THIRD_PARTY_NOTICES.md one last time so 0.4.24 and
+# earlier Windows builds could auto-update into 0.4.25's zip-based updater. Disabled in 0.4.26 (zip-only release).
+BRIDGE_LOOSE_ASSETS = False
 README = "README-netplay.txt"
 NOTICES = "THIRD_PARTY_NOTICES.md"
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
