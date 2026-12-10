@@ -337,16 +337,25 @@ static const NotCarried kSdkNotCarried[] = {
 // doa4_colour_costumes_dir (colour costumes, plan D1): not carried, host-only; it names a folder on this PC, and what a
 // session reads from that folder changes texture bytes only (every colour entry is overlaid with its file or a stand-in
 // of the same size, and the table rows are compiled in), so the two PCs' tables are equal whatever each one's folder is.
-static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_import_pending", "doa4_show_fps", "doa4_skip_intro", "doa4_discord_status", "doa4_update_notice", "doa4_idle_waits", "doa4_photo_auto","doa4_photo_dir", "doa4_photo_format", "doa4_user_data",
+static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_import_pending", "doa4_show_fps", "doa4_show_hitboxes", "doa4_freecam_enabled", "doa4_freecam_look_sens", "doa4_freecam_pad_binds", "doa4_freecam_key_binds", "doa4_skip_intro", "doa4_discord_status", "doa4_update_notice", "doa4_idle_waits", "doa4_low_latency_sync", "doa4_disable_native_msaa", "doa4_photo_auto","doa4_photo_dir", "doa4_photo_format", "doa4_user_data",
                                               "doa4_colour_costumes_dir",
                                               // never carried: a window setting of this PC (the fullscreen hotkey's mode)
                                               "doa4_fullscreen_last",
                                               // DOA2U one-pick (Task 5): the import's own start-up state, never sent
                                               "doa4_doa2u_import_pending", "doa4_doa2u_source",
+                                              // portable folder migration: local start-up prompt and merge flag, never sent
+                                              "doa4_portable_prompt_done", "doa4_portable_merge_pending",
                                               // never sent: a lobby-only setting; a match process ignores it
                                               "doa4_vanilla_only",
                                               // never sent: the button pictures of this PC (doa4_button_prompts.h)
                                               "doa4_button_prompts",
+                                              // never sent: lobby-only settings (doa4_ultrawide.h); a match process runs 16:9
+                                              // and story mode never runs in one
+                                              "doa4_aspect_ratio", "doa4_skippable_endings",
+                                              // offline local player name override; never carried into a netplay session
+                                              "doa4_player_name",
+                                              // host-only music (BGM) mute toggle beside Volume; never carried
+                                              "doa4_mute_music",
                                               "netplay_port", "netplay_delay_auto", "netplay_delay", "netplay_last_join",
                                               "netplay_match_box", "netplay_upnp",
                                               // local tuning of DOA ONLINE rooms (match-wait Task 5), never carried
@@ -2596,6 +2605,11 @@ static std::map<std::string, CvarDef> ScanCvars(const std::filesystem::path& roo
       return p;
     };
     for (size_t at = text.find(kKey); at != std::string::npos; at = text.find(kKey, at + 1)) {
+      // Skip macro definitions (#define REXCVAR_DEFINE_*(name, ...)) in doa4_sdk.h
+      size_t ls = at;
+      while (ls > 0 && text[ls - 1] != '\n') --ls;
+      while (ls < at && std::isspace(static_cast<unsigned char>(text[ls]))) ++ls;
+      if (ls < at && text[ls] == '#') continue;
       size_t p = at + kKey.size();
       const size_t type_begin = p;
       while (p < text.size() && (std::isupper(static_cast<unsigned char>(text[p])) || std::isdigit(static_cast<unsigned char>(text[p])) || text[p] == '_')) ++p;
@@ -2642,7 +2656,8 @@ static std::map<std::string, CvarDef> ScanCvars(const std::filesystem::path& roo
 // source trees (a new bind turns the test red until it is classified here).
 static const char* const kRunTimeBindNames[] = {
     "bind_doa4_menu",      "bind_doa4_fullscreen", "bind_doa4_photo",    "bind_doa4_fps",  "bind_doa4_netstats",
-    "bind_doa4_audiomark", "bind_doa4_diag",       "bind_debug_overlay", "bind_settings", "bind_console"};
+    "bind_doa4_audiomark", "bind_doa4_diag",       "bind_debug_overlay", "bind_settings",  "bind_console",
+    "bind_doa4_hitboxes",  "bind_doa4_freecam"};
 static constexpr size_t kRunTimeBindCount = sizeof(kRunTimeBindNames) / sizeof(kRunTimeBindNames[0]);
 
 // The literal first argument of every `RegisterBind("<name>"` in text (qualified or not; never the declaration, whose
@@ -2661,6 +2676,7 @@ static std::vector<std::string> ScanBindsInText(const std::string& text, std::ve
 }
 
 // ScanBindsInText over every .cpp, .h and .cc under root; `where` gets "<file>:<line>" per site (same index).
+// Supports both v0.8 RegisterBind("<name>") and v0.13 PortBind("<name>") + SDK kStandardOverlayEntries.
 static std::vector<std::string> ScanRegisterBinds(const std::filesystem::path& root, std::vector<std::string>* where) {
   std::vector<std::string> names;
   std::error_code ec;
@@ -2674,8 +2690,197 @@ static std::vector<std::string> ScanRegisterBinds(const std::filesystem::path& r
     std::vector<size_t> lines;
     for (std::string& n : ScanBindsInText(text, &lines)) names.push_back(std::move(n));
     for (size_t line : lines) where->push_back(it->path().filename().string() + ":" + std::to_string(line));
+    // v0.13 port binds: PortBind("bind_doa4_...", ...)
+    static const std::string kPortKey = "PortBind(\"";
+    for (size_t at = text.find(kPortKey); at != std::string::npos; at = text.find(kPortKey, at + 1)) {
+      const size_t begin = at + kPortKey.size();
+      const size_t close = text.find('"', begin);
+      if (close == std::string::npos) continue;
+      names.push_back(text.substr(begin, close - begin));
+      const size_t line = 1 + static_cast<size_t>(std::count(text.begin(), text.begin() + static_cast<std::ptrdiff_t>(at), '\n'));
+      where->push_back(it->path().filename().string() + ":" + std::to_string(line));
+    }
+    // v0.13 SDK standard overlay entries in src/ui/ui_system.cpp
+    if (it->path().filename() == "ui_system.cpp") {
+      const size_t tbl = text.find("kStandardOverlayEntries[]");
+      const size_t end_tbl = tbl == std::string::npos ? std::string::npos : text.find("};", tbl);
+      if (tbl != std::string::npos && end_tbl != std::string::npos) {
+        const std::string block = text.substr(tbl, end_tbl - tbl);
+        for (const std::pair<const char*, const char*> entry :
+             {std::pair{"\"debug\"", "bind_debug_overlay"}, std::pair{"\"console\"", "bind_console"},
+              std::pair{"\"settings\"", "bind_settings"}}) {
+          const size_t pos = block.find(entry.first);
+          if (pos != std::string::npos) {
+            names.push_back(entry.second);
+            const size_t line = 1 + static_cast<size_t>(std::count(text.begin(), text.begin() + static_cast<std::ptrdiff_t>(tbl + pos), '\n'));
+            where->push_back(it->path().filename().string() + ":" + std::to_string(line));
+          }
+        }
+      }
+    }
   }
   return names;
+}
+
+// ReXGlue v0.13.0 SDK setting scanner: collects every REX_SETTING(type, name, default, ...) under
+// <sdk_root>/src and <sdk_root>/include, keyed by "<SettingOwner>.<name>".
+static std::string MapV13Type(const std::string& cpp_type) {
+  if (cpp_type == "bool") return "BOOL";
+  if (cpp_type == "std::string" || cpp_type == "std::filesystem::path") return "STRING";
+  if (cpp_type == "i32" || cpp_type == "int32_t") return "INT32";
+  if (cpp_type == "u32" || cpp_type == "uint32_t") return "UINT32";
+  if (cpp_type == "i64" || cpp_type == "int64_t") return "INT64";
+  if (cpp_type == "u64" || cpp_type == "uint64_t") return "UINT64";
+  if (cpp_type == "f64" || cpp_type == "double") return "DOUBLE";
+  return cpp_type;
+}
+
+static std::map<std::string, CvarDef> ScanV13SdkSettings(const std::filesystem::path& sdk_src,
+                                                         const std::filesystem::path& port_src,
+                                                         size_t* files,
+                                                         std::map<std::string, CvarDef>* scoped_out) {
+  const std::filesystem::path sdk_root = sdk_src.parent_path();
+  std::map<std::string, std::string> class_owner;
+  std::vector<std::filesystem::path> all_files;
+  std::error_code ec;
+  *files = 0;
+  for (const std::filesystem::path& dir : {sdk_src, sdk_root / "include"}) {
+    for (std::filesystem::recursive_directory_iterator it(dir, std::filesystem::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end; it.increment(ec)) {
+      if (!it->is_regular_file(ec)) continue;
+      const std::string ext = it->path().extension().string();
+      if (ext != ".cpp" && ext != ".h" && ext != ".cc") continue;
+      all_files.push_back(it->path());
+      ++*files;
+    }
+    ec.clear();
+  }
+  // Pass 1: find SettingOwner("prefix") constructors -> class_owner[ClassName] = "prefix"
+  for (const auto& path : all_files) {
+    std::ifstream in(path, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    static const std::string kOwner = "SettingOwner(\"";
+    for (size_t at = text.find(kOwner); at != std::string::npos; at = text.find(kOwner, at + 1)) {
+      const size_t p0 = at + kOwner.size();
+      const size_t p1 = text.find('"', p0);
+      if (p1 == std::string::npos) continue;
+      const std::string prefix = text.substr(p0, p1 - p0);
+      const size_t win_start = at > 160 ? at - 160 : 0;
+      const std::string ctx = text.substr(win_start, at - win_start);
+      const size_t lp = ctx.rfind('(');
+      if (lp == std::string::npos) continue;
+      size_t id_end = lp;
+      while (id_end > 0 && std::isspace(static_cast<unsigned char>(ctx[id_end - 1]))) --id_end;
+      size_t id_beg = id_end;
+      while (id_beg > 0 && (std::isalnum(static_cast<unsigned char>(ctx[id_beg - 1])) || ctx[id_beg - 1] == '_')) --id_beg;
+      if (id_end > id_beg) class_owner[ctx.substr(id_beg, id_end - id_beg)] = prefix;
+    }
+  }
+  // Pass 2: scan REX_SETTING(type, name, default, ...)
+  std::map<std::string, CvarDef> scoped;
+  for (const auto& path : all_files) {
+    if (path.filename() == "setting.h") continue;  // macro definition & doc comment
+    std::ifstream in(path, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    static const std::string kKey = "REX_SETTING(";
+    if (text.find(kKey) == std::string::npos) continue;
+    auto skip_space = [&](size_t p) {
+      while (p < text.size() && std::isspace(static_cast<unsigned char>(text[p]))) ++p;
+      return p;
+    };
+    for (size_t at = text.find(kKey); at != std::string::npos; at = text.find(kKey, at + 1)) {
+      // Find enclosing SettingOwner subclass before `at`
+      std::string owner = "?";
+      size_t best = std::string::npos;
+      for (const auto& kv : class_owner) {
+        const std::string needle1 = "class " + kv.first;
+        const std::string needle2 = "struct " + kv.first;
+        const std::string needle3 = "API " + kv.first;
+        for (const std::string& nd : {needle1, needle2, needle3}) {
+          const size_t pos = text.rfind(nd, at);
+          if (pos != std::string::npos && (best == std::string::npos || pos > best)) {
+            best = pos;
+            owner = kv.second;
+          }
+        }
+      }
+      size_t p = skip_space(at + kKey.size());
+      const size_t comma1 = text.find(',', p);
+      if (comma1 == std::string::npos) continue;
+      std::string cpp_type = text.substr(p, comma1 - p);
+      while (!cpp_type.empty() && std::isspace(static_cast<unsigned char>(cpp_type.back()))) cpp_type.pop_back();
+      p = skip_space(comma1 + 1);
+      size_t q = p;
+      while (q < text.size() && (std::isalnum(static_cast<unsigned char>(text[q])) || text[q] == '_')) ++q;
+      if (q == p) continue;
+      const std::string leaf = text.substr(p, q - p);
+      p = skip_space(q);
+      std::string token;
+      if (p < text.size() && text[p] == ',') {
+        p = skip_space(p + 1);
+        int depth = 0;
+        bool quoted = false;
+        for (; p < text.size(); ++p) {
+          const char c = text[p];
+          if (quoted) {
+            token += c;
+            if (c == '\\' && p + 1 < text.size()) token += text[++p];
+            else if (c == '"') quoted = false;
+            continue;
+          }
+          if (c == '"') quoted = true;
+          else if (c == '(') ++depth;
+          else if (c == ')' && depth == 0) break;
+          else if (c == ')') --depth;
+          else if (c == ',' && depth == 0) break;
+          token += c;
+        }
+        while (!token.empty() && std::isspace(static_cast<unsigned char>(token.back()))) token.pop_back();
+      }
+      scoped.emplace(owner + "." + leaf, CvarDef{MapV13Type(cpp_type), token});
+    }
+  }
+  if (scoped_out) *scoped_out = scoped;
+
+  // Map v0.8 flat names through doa4_sdk.cpp kSettingAliases + add_fallback + sdk aliases.cpp
+  std::map<std::string, CvarDef> flat;
+  auto load_aliases = [&](const std::filesystem::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    for (size_t at = text.find("{\""); at != std::string::npos; at = text.find("{\"", at + 2)) {
+      const size_t a0 = at + 2;
+      const size_t a1 = text.find('"', a0);
+      if (a1 == std::string::npos) break;
+      const size_t c = text.find(',', a1);
+      if (c == std::string::npos || c > a1 + 4) continue;
+      const size_t b0 = text.find('"', c);
+      if (b0 == std::string::npos || b0 > c + 12) continue;
+      const size_t b1 = text.find('"', b0 + 1);
+      if (b1 == std::string::npos) break;
+      const std::string old_name = text.substr(a0, a1 - a0);
+      const std::string new_name = text.substr(b0 + 1, b1 - (b0 + 1));
+      const auto it = scoped.find(new_name);
+      if (it != scoped.end()) flat.emplace(old_name, it->second);
+    }
+    static const std::string kFb = "add_fallback(\"";
+    for (size_t at = text.find(kFb); at != std::string::npos; at = text.find(kFb, at + 1)) {
+      const size_t a0 = at + kFb.size();
+      const size_t a1 = text.find('"', a0);
+      if (a1 == std::string::npos) break;
+      const size_t b0 = text.find('"', a1 + 1);
+      if (b0 == std::string::npos) break;
+      const size_t b1 = text.find('"', b0 + 1);
+      if (b1 == std::string::npos) break;
+      const std::string name = text.substr(a0, a1 - a0);
+      const std::string def = text.substr(b0 + 1, b1 - (b0 + 1));
+      const std::string typ = (def == "true" || def == "false") ? "BOOL" : "STRING";
+      const std::string tok = (typ == "STRING") ? ("\"" + def + "\"") : def;
+      flat.emplace(name, CvarDef{typ, tok});
+    }
+  };
+  load_aliases(port_src / "doa4_sdk.cpp");
+  load_aliases(sdk_src / "base" / "settings" / "aliases.cpp");
+  return flat;
 }
 
 // Task 2b: the controller keys a session keeps in the player's config (the Esc menu's Controls tab saves) are exactly
@@ -2735,9 +2940,9 @@ static void TestSessionLocalKeys(const std::string& sdk_src, const std::string& 
   CHECK(accepted_port == 0);  // doa4_fullscreen_last among them (spec P2.C2: never session-local)
 
   Group("session-local keys: the ten run-time hotkey binds, the player's own");
-  CHECK(kRunTimeBindCount == 10);
+  CHECK(kRunTimeBindCount == 12);
   const std::set<std::string> binds(kRunTimeBindNames, kRunTimeBindNames + kRunTimeBindCount);
-  CHECK(binds.size() == 10);  // no name twice
+  CHECK(binds.size() == 12);  // no name twice
   std::set<std::string> not_carried, port_names;
   for (const NotCarried& e : kSdkNotCarried) not_carried.insert(e.name);
   for (const char* n : kPortNotCarried) port_names.insert(n);
@@ -2793,15 +2998,15 @@ static void TestSessionLocalKeys(const std::string& sdk_src, const std::string& 
       CHECK(binds.count(n));
     }
     g_ctx.clear();
-    CHECK(found.size() == 10);  // one call site each
+    CHECK(found.size() == 12);  // one call site each
   }
-  // the count: 31 among the census and the 10 run-time binds, 41 in all
+  // the count: 31 among the census and the 12 run-time binds, 43 in all
   size_t all = 0;
   for (const NotCarried& e : kSdkNotCarried) all += ho::IsSessionLocalKey(e.name) ? 1 : 0;
   for (const std::string& n : carried) all += ho::IsSessionLocalKey(n) ? 1 : 0;
   all += accepted_port;
   for (const std::string& n : binds) all += ho::IsSessionLocalKey(n) ? 1 : 0;
-  CHECK(all == 41);
+  CHECK(all == 43);
 }
 
 static void TestSdkNames(const std::string& sdk_src, const std::string& port_src) {
@@ -2809,11 +3014,16 @@ static void TestSdkNames(const std::string& sdk_src, const std::string& port_src
   CHECK(!sdk_src.empty() && !port_src.empty());  // the runner passes --sdk-src and --port-src; a missing one is a failure, not a skip
   if (sdk_src.empty() || port_src.empty()) return;
   size_t sdk_files = 0, port_files = 0;
-  const std::map<std::string, CvarDef> sdk = ScanCvars(sdk_src, &sdk_files);
+  std::map<std::string, CvarDef> sdk = ScanCvars(sdk_src, &sdk_files);
+  std::map<std::string, CvarDef> scoped_v13;
+  const bool is_v13_sdk = sdk.empty();
+  if (is_v13_sdk) {
+    sdk = ScanV13SdkSettings(sdk_src, port_src, &sdk_files, &scoped_v13);
+  }
   const std::map<std::string, CvarDef> port = ScanCvars(port_src, &port_files);
-  if (g_verbose) std::printf("sdk: %zu files, %zu cvars; port: %zu files, %zu cvars\n", sdk_files, sdk.size(), port_files, port.size());
+  if (g_verbose) std::printf("sdk: %zu files, %zu cvars (%zu v13 scoped); port: %zu files, %zu cvars\n", sdk_files, sdk.size(), scoped_v13.size(), port_files, port.size());
   // non-vacuity floors and the scanner's own controls
-  CHECK(sdk_files > 300 && sdk.size() > 150);
+  CHECK(sdk_files > 300 && (is_v13_sdk ? scoped_v13.size() > 150 : sdk.size() > 150));
   CHECK(port_files > 20 && port.size() >= 7);
   CHECK(sdk.count("vsync") && sdk.count("user_language"));
   CHECK(sdk.count("audio_maxqframes"));  // a definition whose name is on the line after the macro
@@ -2844,20 +3054,62 @@ static void TestSdkNames(const std::string& sdk_src, const std::string& port_src
   CHECK(not_carried.size() == kSdkNotCarriedCount);
   for (const std::string& n : carried) CHECK(!not_carried.count(n));
   CHECK(kSdkCount + kSdkNotCarriedCount == kSdkTotal);
-  CHECK(sdk.size() == kSdkTotal);
-
-  // every defined name is in exactly one list; every listed name is defined
-  for (const auto& d : sdk) {
-    g_ctx = d.first;
-    CHECK(carried.count(d.first) + not_carried.count(d.first) == 1);
-  }
-  for (const std::string& n : carried) {
-    g_ctx = n;
-    CHECK(sdk.count(n) == 1);
-  }
-  for (const std::string& n : not_carried) {
-    g_ctx = n;
-    CHECK(sdk.count(n) == 1);
+  if (is_v13_sdk) {
+    // ReXGlue v0.13.0 SDK: pin total scoped REX_SETTING count and verify every carried name resolves
+    // through doa4_sdk.cpp aliases/fallbacks, plus pin the kernel/runtime/title/clock non-carried set.
+    CHECK(scoped_v13.size() == 202);
+    for (const std::string& n : carried) {
+      g_ctx = n;
+      CHECK(sdk.count(n) == 1);
+    }
+    static const std::set<std::string> kV13CoreKnown = {
+        "clock.no_scaling",
+        "kernel.command_line",
+        "kernel.debug_text_encoding",
+        "kernel.headless",
+        "kernel.license_mask",
+        "kernel.user_country",
+        "kernel.user_language",
+        "runtime.ffmpeg_verbose",
+        "runtime.heap_size_mb",
+        "runtime.ignore_thread_affinities",
+        "runtime.ignore_thread_priorities",
+        "runtime.protect_on_release",
+        "runtime.protect_zero",
+        "runtime.scribble_heap",
+        "runtime.terminate_timeout_ms",
+        "runtime.title_memory_mb",
+        "runtime.writable_code_segments",
+        "title.entry",
+        "title.game_root",
+        "title.game_writable",
+        "title.imports",
+        "title.metadata_root",
+        "title.update_root",
+    };
+    std::set<std::string> v13_core_found;
+    for (const auto& kv : scoped_v13) {
+      if (kv.first.rfind("kernel.", 0) == 0 || kv.first.rfind("runtime.", 0) == 0 ||
+          kv.first.rfind("title.", 0) == 0 || kv.first.rfind("clock.", 0) == 0) {
+        v13_core_found.insert(kv.first);
+      }
+    }
+    CHECK(v13_core_found == kV13CoreKnown);
+  } else {
+    CHECK(sdk.size() == kSdkTotal);
+    // every defined name is in exactly one list; every listed name is defined
+    for (const auto& d : sdk) {
+      g_ctx = d.first;
+      CHECK(carried.count(d.first) + not_carried.count(d.first) == 1);
+    }
+    for (const std::string& n : carried) {
+      g_ctx = n;
+      CHECK(sdk.count(n) == 1);
+    }
+    for (const std::string& n : not_carried) {
+      g_ctx = n;
+      CHECK(sdk.count(n) == 1);
+    }
   }
   g_ctx.clear();
   CHECK(not_carried.count("headless") == 1);  // the one deliberate exclusion

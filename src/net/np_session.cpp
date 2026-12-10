@@ -11,6 +11,7 @@
 
 #include "np_session.h"
 #include "np_digest.h"
+#include "../doa4_freecam_runtime.h"
 
 #include <algorithm>
 #include <atomic>
@@ -33,28 +34,32 @@
 
 #include <xmmintrin.h>
 
-#include <rex/audio/output_speed.h>
-#include <rex/chrono/clock.h>
-#include <rex/cvar.h>
-#include <rex/filesystem.h>
-#include <rex/graphics/graphics_system.h>
+#include <rex/chrono.h>
 #include <rex/hash.h>
-#include <rex/hook.h>
-#include <rex/logging.h>
+#include <rex/kernel/heap.h>
+#include <rex/logging/log_category.h>
 #include <rex/memory.h>
-#include <rex/graphics/unlocked/scene.h>
+#include <rex/gpu/unlocked/scene.h>
+#include <rex/module.h>
+#include <rex/netplay/audio_control.h>
+#include <rex/netplay/lockstep.h>
+#include <rex/platform/file.h>
 #include <rex/ppc/context.h>
-#include <rex/runtime.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/xmemory.h>
+#include <rex/ppc/hook.h>
 
-#include "generated/default/dead_or_alive_4_init.h"
+#include "generated/default/dead_or_alive_4_funcs.h"
+
+#include "../rx12_dot_product.h"
+
+#include "../doa4_sdk.h"
 
 #include "../doa4_alpha_colours.h"
 #include "../doa4_gamefiles.h"
 #include "../doa4_intro_skip.h"
 #include "../doa4_lagtrace.h"
+#include "../doa4_age_sync.h"
 #include "../doa4_language_hooks.h"
+#include "../doa4_updater.h"
 #include "../doa4_utf8.h"
 #include "../doa4_online_item_block.h"
 #include "../doa4_pause_reset.h"
@@ -80,7 +85,9 @@
 #include "np_transport.h"
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -112,11 +119,6 @@ extern "C" {
 REX_EXTERN(__imp__sub_824F4498);
 REX_EXTERN(__imp__sub_82792040);
 REX_EXTERN(__imp__sub_82792038);
-// SDK netplay diagnostics export (sdk-np1 src/audio/sdl/sdl_audio_driver.cpp)
-REX_DLL_IMPORT void rex_audio_out_stats(uint64_t* silence_fills, uint32_t* queue_depth);
-// SDK output speed follower diagnostics (sdk src/audio/sdl/sdl_audio_driver.cpp, src/audio/audio_system.cpp)
-REX_DLL_IMPORT void rex_audio_speed_stats(rex::audio::AudioSpeedStats* out);
-REX_DLL_IMPORT float rex_audio_production_rate();
 }
 
 namespace doa4::np {
@@ -219,8 +221,8 @@ struct State {
   // aspeed_init: set (release) by the game thread once aspeed_base is filled; the end routes may run on another thread
   std::atomic<bool> aspeed_init{false};
   std::atomic<bool> aspeed_total_logged{false};  // AspeedTotal: once per session, whichever end route comes first
-  rex::audio::AudioSpeedStats aspeed_base{};  // at the session's first frame hook
-  rex::audio::AudioSpeedStats aspeed_prev{};  // at the last window line
+  rex::netplay::AudioSpeedStats aspeed_base{};  // at the session's first frame hook
+  rex::netplay::AudioSpeedStats aspeed_prev{};  // at the last window line
 
   // writer thread
   std::thread writer;
@@ -406,26 +408,72 @@ bool ReadShared(const std::filesystem::path& path, std::string* out) {
 }
 #endif
 
-// The exe and the runtime DLL beside it (XXH3), computed once: 0 when either cannot be read.
+uint64_t Xxh3(const void* data, size_t size) { return rex::HashXXH3({static_cast<const rex::u8*>(data), size}); }
+
+std::string LowerAscii(std::string text) {
+  for (char& c : text) {
+    if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+  }
+  return text;
+}
+
+// The exe, then its runtime shared libraries sorted by file name without case: on Windows the exact 20 v0.13.0 DLLs
+// of doa4::updater::kFiles (so a stale rexruntime.dll or a third-party overlay DLL beside the exe never breaks the
+// online handshake); on POSIX every librex*.so*, libSDL3.so*, libTracyClient.so* beside the exe. XXH3 of each file,
+// then XXH3 of the "<name>=<hash>\n" list, so a rename changes the id too. 0 when any file cannot be read.
 uint64_t ComputeBuildId(std::string* unreadable) {
-#if defined(_WIN32)
-  std::wstring path(32768, L'\0');
-  const DWORD n = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
-  const std::filesystem::path exe(path.substr(0, n));
-  const std::filesystem::path runtime = exe.parent_path() / "rexruntime.dll";
-#else
-  const std::filesystem::path exe = rex::filesystem::GetExecutablePath();
-  const std::filesystem::path runtime = exe.parent_path() / "librexruntime.so";
+#if defined(DOA4_RPO_RELEASE) && defined(DOA4_RELEASE_TAG) && defined(DOA4_RELEASE_PORT_COMMIT) && \
+    defined(DOA4_RELEASE_SDK_COMMIT)
+  const std::string rel_key =
+      rules::ReleaseBuildIdentityKey(DOA4_RELEASE_TAG, DOA4_RELEASE_PORT_COMMIT, DOA4_RELEASE_SDK_COMMIT);
+  if (!rel_key.empty()) {
+    const uint64_t h = Xxh3(rel_key.data(), rel_key.size());
+    const uint64_t id = h == 0 ? 1 : h;
+    Log("build id: " + fmt::format("{:016x}", id) + " (release identity " + std::string(DOA4_RELEASE_TAG) + ")");
+    return id;
+  }
 #endif
-  uint64_t h = 0;
-  for (const std::filesystem::path& p : {exe, runtime}) {
+  const std::filesystem::path exe = rex::platform::GetExecutablePath();
+  const std::filesystem::path dir = exe.parent_path();
+  std::vector<std::filesystem::path> files;
+#if defined(_WIN32)
+  for (int i = 1; i < doa4::updater::kFileCount; ++i) files.push_back(dir / doa4::updater::kFiles[i]);
+#else
+  std::error_code ec;
+  std::filesystem::directory_iterator it(dir, ec);
+  for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+    std::error_code type_ec;
+    if (it->is_directory(type_ec)) continue;
+    const std::string fn = doa4::Utf8(it->path().filename());
+    if (fn.find(".so") == std::string::npos) continue;
+    if (fn.rfind("librex", 0) == 0 || fn.rfind("libSDL3", 0) == 0 || fn.rfind("libTracyClient", 0) == 0)
+      files.push_back(it->path());
+  }
+  if (ec) {
+    *unreadable = "the folder " + doa4::Utf8(dir);
+    return 0;
+  }
+#endif
+  std::sort(files.begin(), files.end(), [](const std::filesystem::path& a, const std::filesystem::path& b) {
+    const std::string x = doa4::Utf8(a.filename()), y = doa4::Utf8(b.filename());
+    const std::string lx = LowerAscii(x), ly = LowerAscii(y);
+    return lx != ly ? lx < ly : x < y;
+  });
+  files.insert(files.begin(), exe);
+  std::string list;
+  for (const std::filesystem::path& p : files) {
     std::string bytes;
     if (!ReadFile(p, &bytes) || bytes.empty()) {
       *unreadable = doa4::Utf8(p);
       return 0;
     }
-    h = XXH3_64bits_withSeed(bytes.data(), bytes.size(), h);
+    const std::string name = doa4::Utf8(p.filename());
+    const std::string hash = fmt::format("{:016x}", Xxh3(bytes.data(), bytes.size()));
+    Log("build id: " + name + " " + std::to_string(bytes.size()) + " bytes " + hash);
+    list += name + "=" + hash + "\n";
   }
+  const uint64_t h = Xxh3(list.data(), list.size());
+  Log("build id: " + fmt::format("{:016x}", h) + " over " + std::to_string(files.size()) + " files");
   return h == 0 ? 1 : h;  // (0 means unreadable)
 }
 
@@ -461,7 +509,7 @@ std::string DataId(const std::filesystem::path& game_data_root) {
     Log("game data: " + doa4::Utf8(xex) + " cannot be read; data=unreadable (a recording made or replayed here is refused)");
     return "unreadable";
   }
-  return fmt::format("{:016x}", XXH3_64bits(bytes.data(), bytes.size()));
+  return fmt::format("{:016x}", Xxh3(bytes.data(), bytes.size()));
 }
 
 // A guest settings text as one meta value: newlines written as ';'.
@@ -497,7 +545,7 @@ bool Take(const char* name, std::string* text) {
 }
 
 double Now(State& s) {
-  return double(rex::chrono::Clock::host_tick_count_platform()) * s.qpc_us;  // QueryPerformanceCounter on Windows
+  return double(rex::Clock::GetHostTickCount()) * s.qpc_us;  // QueryPerformanceCounter on Windows
 }
 
 int64_t SteadyMs() {
@@ -625,25 +673,24 @@ void SetCvarAt(uint32_t f) {
 // Physical heaps (A0000000.., GPU-written) are left out. The index lists each region as
 // "base size allocation_base allocation_size" (hex), in the order the bytes follow.
 void EnqueueHeapDump(uint32_t f) {
-  auto* ks = rex::system::kernel_state();
-  rex::memory::Memory* memory = ks ? ks->memory() : nullptr;
+  rex::kernel::GuestAddressSpace* memory = doa4::sdk::GuestSpace();
   if (!memory) {
     Log("heap dump " + std::to_string(f) + ": no guest memory");
     return;
   }
   Job job{Job::kHeap, f, {}, {}};
   for (const uint32_t heap_base : {0x00000000u, 0x40000000u}) {
-    rex::memory::BaseHeap* heap = memory->LookupHeap(heap_base == 0 ? 0x00010000u : heap_base);
+    rex::kernel::BaseHeap* heap = memory->LookupHeap(heap_base == 0 ? 0x00010000u : heap_base);
     if (!heap) continue;
-    const uint64_t end = uint64_t(heap->heap_base()) + heap->heap_size();
-    uint64_t a = heap->heap_base();
+    const uint64_t end = uint64_t(heap->GetHeapBase()) + heap->GetHeapSize();
+    uint64_t a = heap->GetHeapBase();
     while (a < end) {
-      rex::memory::HeapAllocationInfo info{};
+      rex::kernel::HeapAllocation info{};
       if (!heap->QueryRegionInfo(uint32_t(a), &info) || info.region_size == 0) {
-        a += heap->page_size();
+        a += heap->GetPageSize();
         continue;
       }
-      if ((info.state & rex::memory::kMemoryAllocationCommit) && (info.protect & rex::memory::kMemoryProtectRead)) {
+      if ((info.state & rex::kernel::kMemoryAllocationCommit) && (info.protect & rex::kernel::kMemoryProtectRead)) {
         const uint8_t* p = memory->TranslateVirtual<const uint8_t*>(uint32_t(a));
         job.bytes.insert(job.bytes.end(), p, p + info.region_size);
         char line[64];
@@ -706,14 +753,39 @@ void WriterLoop() {
   }
 }
 
-// Output speed diagnostics (rex_audio_speed_stats; read-only: nothing sent, hashed or written to guest memory). The
+// Output speed diagnostics (IAudioTitleControl; read-only: nothing sent, hashed or written to guest memory). The
 // baseline is taken at the session's first frame hook, like adiag_init. The switch's value at that hook is logged
 // once per session ("aspeed switch:"; a flip during the session is the menu's "[doa4][UI]" line).
+void GetAudioOutStats(uint64_t* silence_fills, uint32_t* queue_depth) {
+  if (auto* audio = REX_INTERFACE(rex::netplay::IAudioTitleControl)) {
+    audio->GetOutputStats(silence_fills, queue_depth);
+  } else {
+    if (silence_fills) *silence_fills = 0;
+    if (queue_depth) *queue_depth = 0;
+  }
+}
+
+void GetAudioSpeedStats(rex::netplay::AudioSpeedStats* out) {
+  if (!out) return;
+  if (auto* audio = REX_INTERFACE(rex::netplay::IAudioTitleControl)) {
+    audio->GetSpeedStats(out);
+  } else {
+    *out = {};
+  }
+}
+
+float GetAudioProductionRate() {
+  if (auto* audio = REX_INTERFACE(rex::netplay::IAudioTitleControl)) {
+    return audio->GetProductionRate();
+  }
+  return 1.0f;
+}
+
 void AspeedInit(State& s) {
   if (s.aspeed_init.load(std::memory_order_relaxed)) return;
   Log(std::string("aspeed switch: audio_follow_speed ") +
       (rex::cvar::Query<bool>("audio_follow_speed") ? "true" : "false"));
-  rex_audio_speed_stats(&s.aspeed_base);
+  GetAudioSpeedStats(&s.aspeed_base);
   s.aspeed_prev = s.aspeed_base;
   s.aspeed_init.store(true, std::memory_order_release);
 }
@@ -724,9 +796,9 @@ void AspeedInit(State& s) {
 // depth p5 / p50: the smallest depth whose cumulative count reaches 5 % / 50 % of the pops (64 = 64 or more); min: the
 // lowest depth with a count; Q: the queue size. ratio min: the lowest ratio bin with a count, as 0.xx (1.00 = bin 51);
 // avg: the pops' mean ratio from the bins (a bin below 1 counts as its middle, 0.xx5); below-1: pops in bins 0-50.
-// rate avg: the production rate's mean over the follow pops ("-" without one); now: rex_audio_production_rate() read
+// rate avg: the production rate's mean over the follow pops ("-" without one); now: GetAudioProductionRate() read
 // here, so the rate shows with the switch off too. "-" for a value with no pops.
-std::string AspeedText(const rex::audio::AudioSpeedStats& now, const rex::audio::AudioSpeedStats& prev) {
+std::string AspeedText(const rex::netplay::AudioSpeedStats& now, const rex::netplay::AudioSpeedStats& prev) {
   const uint64_t pops = now.pops - prev.pops;
   const uint64_t follow = now.follow_pops - prev.follow_pops;
   uint64_t depth[65], ratio[52];
@@ -783,7 +855,7 @@ std::string AspeedText(const rex::audio::AudioSpeedStats& now, const rex::audio:
                 static_cast<unsigned long long>(pops), static_cast<unsigned long long>(now.silence - prev.silence),
                 static_cast<unsigned long long>(follow), percentile(0.05).c_str(), percentile(0.50).c_str(),
                 depth_min.c_str(), now.queue_frames, ratio_min.c_str(), ratio_avg.c_str(),
-                static_cast<unsigned long long>(below), rate_avg.c_str(), double(rex_audio_production_rate()),
+                static_cast<unsigned long long>(below), rate_avg.c_str(), double(GetAudioProductionRate()),
                 static_cast<unsigned long long>(now.fades_out - prev.fades_out),
                 static_cast<unsigned long long>(now.fades_in - prev.fades_in));
   return line;
@@ -792,8 +864,8 @@ std::string AspeedText(const rex::audio::AudioSpeedStats& now, const rex::audio:
 // The 600-frame window's line (frames f - 599 to f), beside the window's timing line; then the window moves on.
 void AspeedWindowLine(State& s, uint32_t f) {
   if (!s.aspeed_init.load(std::memory_order_relaxed)) return;
-  rex::audio::AudioSpeedStats now{};
-  rex_audio_speed_stats(&now);
+  rex::netplay::AudioSpeedStats now{};
+  GetAudioSpeedStats(&now);
   Log("aspeed: frames " + std::to_string(f - 599) + "-" + std::to_string(f) + ": " + AspeedText(now, s.aspeed_prev));
   s.aspeed_prev = now;
 }
@@ -804,8 +876,8 @@ void AspeedWindowLine(State& s, uint32_t f) {
 void AspeedTotal(State& s) {
   if (!s.aspeed_init.load(std::memory_order_acquire)) return;
   if (s.aspeed_total_logged.exchange(true)) return;
-  rex::audio::AudioSpeedStats now{};
-  rex_audio_speed_stats(&now);
+  rex::netplay::AudioSpeedStats now{};
+  GetAudioSpeedStats(&now);
   Log("aspeed total: " + AspeedText(now, s.aspeed_base));
 }
 
@@ -833,18 +905,28 @@ void Quit(State& s, const std::string& why, bool ask_host = true) {
   doa4::rp::hash::FlushBetween();  // the retail proof's between record (rp_between.txt, --diag): its held lines
 #ifdef DOA4_PGO_DUMP
   // PGO (docs/PGO.md), instrumented build only: the shutdown watchdog ends the process with TerminateProcess, so the
-  // profile runtime's atexit writer never runs. Write the exe's profile here, and rexruntime.dll's through the dump
-  // function that build exports (-Wl,/export:__llvm_profile_dump on its DLL links). tools/pgo_recipe.py refuses a
-  // training run without the line 'pgo dump: exe 0, rexruntime.dll 0'. Without the define this block does not exist
-  // (its lines still count, so __LINE__ in the SDK's log macros is the physical line in every build).
+  // profile runtime's atexit writer never runs. Write the exe's profile here, and every loaded runtime DLL's through
+  // the dump function that build exports (-Wl,/export:__llvm_profile_dump on its DLL links). tools/pgo_recipe.py
+  // requires 'pgo dump: exe 0, dlls <ok>/<total>' with ok == total && total > 0.
   {
     const int exe_rc = __llvm_profile_dump();
-    int dll_rc = -100;
-    if (HMODULE dll = GetModuleHandleW(L"rexruntime.dll")) {
-      if (auto dump = reinterpret_cast<int (*)(void)>(GetProcAddress(dll, "__llvm_profile_dump"))) dll_rc = dump();
-      else dll_rc = -101;
+    int dll_ok = 0, dll_total = 0;
+    std::string dll_fails;
+#if defined(_WIN32)
+    for (int i = 1; i < doa4::updater::kFileCount; ++i) {
+      const char* name = doa4::updater::kFiles[i];
+      if (HMODULE dll = GetModuleHandleA(name)) {
+        if (auto dump = reinterpret_cast<int (*)(void)>(GetProcAddress(dll, "__llvm_profile_dump"))) {
+          ++dll_total;
+          const int rc = dump();
+          if (rc == 0) ++dll_ok;
+          else dll_fails += std::string(dll_fails.empty() ? "" : ", ") + name + "=" + std::to_string(rc);
+        }
+      }
     }
-    Log("pgo dump: exe " + std::to_string(exe_rc) + ", rexruntime.dll " + std::to_string(dll_rc));
+#endif
+    Log("pgo dump: exe " + std::to_string(exe_rc) + ", dlls " + std::to_string(dll_ok) + "/" +
+        std::to_string(dll_total) + (dll_fails.empty() ? "" : " (failed: " + dll_fails + ")"));
   }
 #endif
   if (ask_host && s.host.quit) s.host.quit();
@@ -892,10 +974,10 @@ void HashRows(State& s, uint8_t* base, uint32_t f) {
   for (size_t i = 0; i < s.regions.size(); ++i) {
     const Region& r = s.regions[i];
     if (r.masks.empty() && !r.gate_address) {
-      s.digest_row[i] = XXH3_64bits(base + r.address, r.length);
+      s.digest_row[i] = Xxh3(base + r.address, r.length);
     } else {
       RegionCopy(r, base, &s.scratch);
-      s.digest_row[i] = XXH3_64bits(s.scratch.data(), s.scratch.size());
+      s.digest_row[i] = Xxh3(s.scratch.data(), s.scratch.size());
     }
   }
   const uint32_t nblocks = (kDataHi - kDataLo) / kBlock;
@@ -909,10 +991,10 @@ void HashRows(State& s, uint8_t* base, uint32_t f) {
     // read only inside .data (block 0 has no `before`).
     const uint8_t* before = lo > kDataLo ? base + lo - 4 : nullptr;
     if (r.masks.empty() && !HasStashWords(base + lo, kBlock, before)) {
-      s.sweep_row[i] = XXH3_64bits(base + lo, kBlock);
+      s.sweep_row[i] = Xxh3(base + lo, kBlock);
     } else {
       const uint32_t stash = SweepBlockCopy(r, base + lo, before, &s.scratch);
-      s.sweep_row[i] = XXH3_64bits(s.scratch.data(), s.scratch.size());
+      s.sweep_row[i] = Xxh3(s.scratch.data(), s.scratch.size());
       if (stash && k < s.stash_logged.size() && !s.stash_logged[k]) {
         s.stash_logged[k] = 1;
         char line[128];
@@ -933,7 +1015,7 @@ void OpenFieldLog(State& s, const std::string& text) {
   s.field_ranges = ParseFieldRanges(text, &error);
   if (!error.empty()) Log("DOA4_NP_TEST_FIELDS: " + error);
   if (s.field_ranges.empty()) return;
-  s.fields = rex::filesystem::OpenFile(s.dir / "fields.d4f", "wb");
+  s.fields = doa4::sdk::OpenFile(s.dir / "fields.d4f", "wb");
   if (!s.fields) {
     Log("DOA4_NP_TEST_FIELDS: fields.d4f cannot be opened");
     return;
@@ -1670,7 +1752,7 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
   uint32_t depth = 0;
   {
     uint64_t fills = 0;
-    rex_audio_out_stats(&fills, &depth);
+    GetAudioOutStats(&fills, &depth);
     if (!s.adiag_init) {
       s.adiag_init = true;
       s.adiag_fills = fills;
@@ -1905,13 +1987,12 @@ void OnFrame(PPCContext& ctx, uint8_t* base) {
   }
   if (s.shot_every && f % s.shot_every == 0) shot = true;
   if (shot) Enqueue({Job::kShot, f, {}});
-  // DOA4_NP_GPUTRACE=f,f,... (a debug test switch, record and replay runs): the SDK writes one frame of the GPU command stream as
-  // an .xtr file under --trace_gpu_prefix, from the next swap. Issue #10's verification raises the slit rate with it.
+  // DOA4_NP_GPUTRACE=f,f,... (a debug test switch, record and replay runs): v0.8 requested a one-frame .xtr
+  // capture via GraphicsSystem::RequestFrameTrace(); v0.13.0 does not yet expose RequestFrameTrace on
+  // rex::gpu::IXenosTitleControl.
   while (!s.gpu_trace_frames.empty() && s.gpu_trace_frames.front() <= f) {
     if (s.gpu_trace_frames.front() == f) {
-      auto* graphics = dynamic_cast<rex::graphics::GraphicsSystem*>(rex::Runtime::instance()->graphics_system());
-      if (graphics) graphics->RequestFrameTrace();
-      Log("gpu trace at frame " + std::to_string(f) + (graphics ? ": requested" : ": NOT requested, no graphics system"));
+      Log("gpu trace at frame " + std::to_string(f) + ": NOT requested (not exposed on IXenosTitleControl in SDK v0.13.0)");
     }
     s.gpu_trace_frames.erase(s.gpu_trace_frames.begin());
   }
@@ -1968,12 +2049,12 @@ void OpenHashFiles(State& s) {
     s.regions.push_back({"stage_fx", 0x82EDA260, 0x4A0, {}});
     s.regions.push_back({"ctr_831A7AC0", 0x831A7AC0, 0x20, {}});
   }
-  s.digest = rex::filesystem::OpenFile(s.dir / "digest.d4d", "wb");
+  s.digest = doa4::sdk::OpenFile(s.dir / "digest.d4d", "wb");
   if (s.digest) {
     const std::string head = EncodeDigestHeader(s.regions);
     std::fwrite(head.data(), 1, head.size(), s.digest);
   }
-  s.sweep = rex::filesystem::OpenFile(s.dir / "sweep.d4s", "wb");
+  s.sweep = doa4::sdk::OpenFile(s.dir / "sweep.d4s", "wb");
   if (s.sweep) {
     const std::string head = EncodeSweepHeader(kDataLo, kDataHi, kBlock, s.sweep_per_frame);
     std::fwrite(head.data(), 1, head.size(), s.sweep);
@@ -1992,7 +2073,7 @@ void OpenHashFiles(State& s) {
         "after a \"REX\\0\" header signature) hashed as zero");
     s.stash_logged.assign(nblocks, 0);
   }
-  s.counters = rex::filesystem::OpenFile(s.dir / "counters.d4k", "wb");
+  s.counters = doa4::sdk::OpenFile(s.dir / "counters.d4k", "wb");
   if (s.counters) {
     const std::string head = EncodeCountersHeader(det::CounterNames());
     std::fwrite(head.data(), 1, head.size(), s.counters);
@@ -2002,8 +2083,8 @@ void OpenHashFiles(State& s) {
 
 // Opens np_log.txt (with the lines EarlyLog kept) and the QPC scale.
 void OpenLog(State& s) {
-  s.log = rex::filesystem::OpenFile(s.dir / "np_log.txt", "w");
-  s.qpc_us = 1e6 / double(rex::chrono::Clock::host_tick_frequency_platform());  // QueryPerformanceFrequency on Windows
+  s.log = doa4::sdk::OpenFile(s.dir / "np_log.txt", "w");
+  s.qpc_us = 1e6 / double(rex::Clock::GetHostTickFrequency());  // QueryPerformanceFrequency on Windows
   std::vector<std::string> early;
   {
     std::lock_guard lk(g_early_mu);
@@ -2044,7 +2125,7 @@ void StartOnline(Host host) {
   Log(std::string("session: ") + (s.slot == 0 ? "host" : "joiner") + ", delay " + std::to_string(s.ho.delay) +
       ", token " + tok + ", peer " + rules::EndpointText(s.ho.peer) + ", seed " + std::to_string(s.seed) + ", swimsuits " +
       rules::SuitSessionName(s.ho.suit_state) + ", holders " + std::to_string(unsigned(s.ho.suit_holders)));
-  s.events = rex::filesystem::OpenFile(s.dir / "events.txt", "a");
+  s.events = doa4::sdk::OpenFile(s.dir / "events.txt", "a");
   ReadSweepSetting(s, TestDirEnv("DOA4_NP_SWEEP"));
   if (!SweepOn(s.ho.suit_state)) s.sweep_per_frame = 0;  // whatever a test switch asked: both peers fold the same empty row
   s.unlock = true;
@@ -2065,7 +2146,7 @@ void StartOnline(Host host) {
   det::SetWorkerInputs(true, s.ho.worker_order == 1, false, std::string());
   const std::string meta = CurrentMeta(s.host.game_data_root, s.sweep_per_frame, extra);
   s.workers_mode = det::WorkersMode();  // decided by CurrentMeta's workers= line: latched once, mixed into every checksum (P20)
-  s.rec = rex::filesystem::OpenFile(s.dir / "rec.d4r", "wb");
+  s.rec = doa4::sdk::OpenFile(s.dir / "rec.d4r", "wb");
   const std::string head = EncodeRecHeader(s.seed, 0, meta);
   if (s.rec) std::fwrite(head.data(), 1, head.size(), s.rec);
   if (const std::string path = TestDirEnv("DOA4_NP_LOCAL_SCRIPT"); !path.empty()) {
@@ -2368,9 +2449,8 @@ void RefuseRun(const std::string& reason) {
 
 uint64_t FrameHookThread() { return g_frame_thread.load(std::memory_order_relaxed); }
 
-// This file reaches the SDK's simde_mm_dp_ps redirect the way every generated file does
-// (generated/default/dead_or_alive_4_init.h -> <rex/ppc.h> -> intrinsics.h -> dot_product.h), so the lambda below
-// meets the same macro the recompiled code does.
+// This file reaches the simde_mm_dp_ps redirect through ../rx12_dot_product.h, the header every generated file gets
+// force-included, so the lambda below meets the same macro the recompiled code does.
 std::string DotProductSelfTest() {
   return selftest::CanonicalNaN([](__m128 a, __m128 b) { return simde_mm_dp_ps(a, b, 0xFF); });
 }
@@ -2464,7 +2544,7 @@ void Start(Host host) {
     if (const std::string seed = Env("DOA4_NP_SEED"); !seed.empty()) {
       s.seed = std::strtoull(seed.c_str(), nullptr, 0);
     }
-    s.rec = rex::filesystem::OpenFile(s.dir / "rec.d4r", "wb");
+    s.rec = doa4::sdk::OpenFile(s.dir / "rec.d4r", "wb");
     const std::string head = EncodeRecHeader(s.seed, 0, meta);
     if (s.rec) std::fwrite(head.data(), 1, head.size(), s.rec);
     if (const std::string path = Env("DOA4_NP_SCRIPT"); !path.empty()) {
@@ -2583,9 +2663,11 @@ REX_HOOK_RAW(sub_824F4498) {
                                  doa4::np::det::On(doa4::np::det::kAudio));
   }
   doa4::np::g_last_fight_state.store(base[doa4::np::kFightState], std::memory_order_relaxed);  // LastFightState()
+  // Free Camera frame-head step: checks offline scene eligibility, applies pause/time-scale, restores on exit.
+  doa4::freecam::runtime::OnFrameHead(base);
   // Task 8: feed the unlocked frame rate scene gate from Ghidra-verified guest state (outside lagtrace::On(),
   // every frame; zero cost at rate 60 — single atomic CAS when active, or skipped when latched rate == 60).
-  if (rex::graphics::unlocked::ActiveRate() != 60) {
+  if (rex::gpu::unlocked::ActiveRate() != 60) {
     static uint32_t uf_scene_frame = 1;
     doa4::unlocked_fps::SceneSample ss;
     ss.scene_state = base[doa4::unlocked_fps::kSceneStateAddr];
@@ -2596,8 +2678,9 @@ REX_HOOK_RAW(sub_824F4498) {
     ss.retail_online = rex::memory::load_and_swap<uint32_t>(base + doa4::unlocked_fps::kRetailOnlineFlagAddr);
     ss.time_scale = rex::memory::load_and_swap<float>(base + doa4::unlocked_fps::kTimeScaleAddr);
     ss.np_online = doa4::np::Online();
+    ss.freecam_active = doa4::freecam::runtime::Active();
     const bool allows = doa4::unlocked_fps::SceneAllowsUnlocked(ss);
-    if (rex::graphics::unlocked::Instrumented()) {
+    if (rex::gpu::unlocked::Instrumented()) {
       static uint64_t prev_sig = UINT64_MAX;
       const uint64_t sig = uint64_t(ss.scene_state) | (uint64_t(ss.fight_state) << 8) |
                            (uint64_t(ss.fight_phase) << 16) | (uint64_t(ss.pause_flag) << 24) |
@@ -2610,12 +2693,13 @@ REX_HOOK_RAW(sub_824F4498) {
                     ss.replay_flag, ss.retail_online, ss.time_scale, ss.np_online);
       }
     }
-    rex::graphics::unlocked::SetSceneAllows(allows, uf_scene_frame++);
+    rex::gpu::unlocked::SetSceneAllows(allows, uf_scene_frame++);
   }
   doa4::intro_skip::CountFrame();  // the movie log's frame clock (doa4_intro_skip.h), host-only
   doa4::rp::OnFrame(base);  // the retail proof (rp_switch.h): the log's 600-frame flush and the stand-in's step
   // The language code's frame step (doa4_language_hooks.h): every frame, in a session or not, before the frame's hash.
   doa4::language::OnFrame(base);
+  doa4::age_sync::OnFrame(base);
   if (doa4::np::Active()) doa4::np::OnFrame(ctx, base);
   if (doa4::lagtrace::On()) {
     doa4::lagtrace::OnFrameNpDone(doa4::np::Active() ? int64_t(doa4::np::CurrentFrame()) : -1);

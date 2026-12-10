@@ -22,9 +22,9 @@ struct Hotkey {
   const char* default_key;
 };
 
-// The rows in the menu's order. kMenu, kFullscreen, kPhoto, kFps, kNetStats and kConsole name the rows other code reads.
-extern const std::array<Hotkey, 10> kHotkeys;
-constexpr size_t kMenu = 0, kFullscreen = 1, kPhoto = 2, kFps = 3, kNetStats = 4, kConsole = 9;
+// The rows in the menu's order. kMenu, kFullscreen, kPhoto, kFps, kNetStats, kConsole, kHitboxes and kFreeCam name the rows other code reads.
+extern const std::array<Hotkey, 12> kHotkeys;
+constexpr size_t kMenu = 0, kFullscreen = 1, kPhoto = 2, kFps = 3, kNetStats = 4, kConsole = 9, kHitboxes = 10, kFreeCam = 11;
 
 // The mouse names of the SDK's kKeyNames (src/ui/keybinds.cpp): "LMB", "RMB", "MMB". Binds fire on key events only.
 bool IsMouseKey(std::string_view key);

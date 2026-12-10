@@ -37,7 +37,7 @@
 
 namespace doa4::rpo::wire {
 
-inline constexpr uint16_t kProto = 2;
+inline constexpr uint16_t kProto = 3;
 inline constexpr uint32_t kMagicTcp = 0x4F523444;  // "D4RO" on the wire
 inline constexpr uint32_t kMagicUdp = 0x4D523444;  // "D4RM" on the wire
 inline constexpr uint8_t kUdpVersion = 1;
@@ -58,6 +58,11 @@ inline constexpr size_t kMaxProps = 64;
 inline constexpr size_t kMaxBoardRows = 10;
 inline constexpr size_t kMaxMembers = 16;
 inline constexpr size_t kMaxSearchRooms = 25;
+inline constexpr size_t kMaxPromos = 8, kMaxPromoIdLen = 32, kMaxPromoTextLen = 512;
+inline constexpr uint16_t kMinZackCashPct = 100, kMaxZackCashPct = 1000;
+inline constexpr uint8_t kMaxLobbyId = 10;
+inline constexpr size_t kMaxEconomyBlob = 16384;
+inline constexpr size_t kMaxTeamPlayers = 2;
 inline constexpr size_t kMaxU8Count = 255;
 inline constexpr size_t kMaxGamePayload = 1210;
 inline constexpr size_t kUdpHeader = 6;
@@ -73,7 +78,23 @@ inline constexpr uint8_t kTypeHello = 1, kTypeChallenge = 2, kTypeRefuse = 3, kT
                          kTypeRoomDelete = 17, kTypeRoomStart = 18, kTypeRoomEnd = 19, kTypeRoomHeartbeat = 20,
                          kTypeCatalogSet = 21, kTypeStatsWrite = 30, kTypeStatsRead = 31, kTypeStats = 32,
                          kTypeBoardRead = 33, kTypeBoard = 34, kTypeRttReport = 40, kTypePing = 41, kTypePong = 42,
-                         kTypeMembers = 50, kTypeRoomGone = 51, kTypeReplaced = 52, kTypeMemberCatalog = 53;
+                         kTypeMembers = 50, kTypeRoomGone = 51, kTypeReplaced = 52, kTypeMemberCatalog = 53,
+                         kTypePromoList = 60, kTypePromos = 61, kTypePromoClaim = 62,
+                         kTypeMatchStart = 70, kTypeMatchResult = 71, kTypeMatchSettled = 72,
+                         kTypeRoomBonusClaim = 73, kTypeEconomyGet = 74, kTypeEconomyState = 75,
+                         kTypeEconomyMigrate = 76, kTypeEconomyBuy = 77, kTypeEconomyMilestone = 78,
+                         kTypeEconomyEquip = 79;
+// Promo flags and claim stages.
+inline constexpr uint8_t kPromoFlagPopupPending = 1u << 0, kPromoFlagLobbyPending = 1u << 1,
+                         kPromoFlagLobbyFallbackPick = 1u << 2;
+inline constexpr uint8_t kPromoStagePopup = 1, kPromoStageLobby = 2;
+// Match outcomes (MATCH_RESULT), settled statuses (MATCH_SETTLED), and economy flags (ECONOMY_STATE).
+inline constexpr uint8_t kMatchOutcomeTeamAWin = 1, kMatchOutcomeTeamBWin = 2, kMatchOutcomeDraw = 3,
+                         kMatchOutcomeForfeitByOther = 4, kMatchOutcomeForfeitBySelf = 5;
+inline constexpr uint8_t kMatchStatusSettled = 0, kMatchStatusConflict = 1, kMatchStatusTimeout = 2,
+                         kMatchStatusForfeit = 3;
+inline constexpr uint8_t kEconomyFlagMigrated = 1u << 0, kEconomyFlagMigrationEligible = 1u << 1,
+                         kEconomyFlagForceClearNewBadges = 1u << 2;
 // UDP datagram kinds.
 inline constexpr uint8_t kKindHello0 = 1, kKindCookie = 2, kKindHello1 = 3, kKindHelloOk = 4, kKindPing = 5,
                          kKindPong = 6, kKindRelay = 7, kKindDirect = 8;
@@ -263,6 +284,104 @@ struct MemberCatalog {  // 53
   Bytes catalog;  // blob16(32768)
   bool operator==(const MemberCatalog&) const = default;
 };
+struct PromoList {  // 60, empty
+  bool operator==(const PromoList&) const = default;
+};
+struct PromoItem {
+  std::string id;
+  uint8_t flags = 0;
+  uint32_t zack_cash = 0;
+  uint8_t lobby_id = 0;
+  std::string popup_text;
+  std::string nikki_grant_text;
+  std::string nikki_pick_text;
+  bool operator==(const PromoItem&) const = default;
+};
+struct Promos {  // 61
+  uint16_t zack_cash_pct = kMinZackCashPct;
+  std::vector<PromoItem> items;
+  bool operator==(const Promos&) const = default;
+};
+struct PromoClaim {  // 62
+  std::string id;
+  uint8_t stage = 0;
+  uint8_t lobby_id = 0;
+  bool operator==(const PromoClaim&) const = default;
+};
+
+// ---- match attestation & economy (proto 3) ----
+struct MatchStart {  // 70
+  Sid sid{};
+  uint32_t match_seq = 0;
+  uint8_t track = 0;
+  uint8_t mode = 0;
+  uint8_t rounds = 0;
+  std::vector<uint64_t> team_a;  // 1 to 2
+  std::vector<uint64_t> team_b;  // 1 to 2
+  bool operator==(const MatchStart&) const = default;
+};
+struct MatchResult {  // 71
+  Sid sid{};
+  uint32_t match_seq = 0;
+  uint8_t outcome = 0;
+  bool operator==(const MatchResult&) const = default;
+};
+struct MatchSettled {  // 72; match_seq == 0 for ROOM_BONUS_CLAIM
+  Sid sid{};
+  uint32_t match_seq = 0;
+  uint8_t track = 0;
+  uint8_t status = 0;
+  int64_t new_gp = 0;
+  int64_t gp_delta = 0;
+  uint64_t new_cash = 0;
+  uint64_t cash_delta = 0;
+  bool operator==(const MatchSettled&) const = default;
+};
+struct RoomBonusClaim {  // 73
+  Sid sid{};
+  uint8_t track = 0;
+  uint8_t mode = 0;
+  uint8_t rounds = 0;
+  bool operator==(const RoomBonusClaim&) const = default;
+};
+struct EconomyGet {  // 74, empty
+  bool operator==(const EconomyGet&) const = default;
+};
+struct EconomyState {  // 75
+  uint32_t req = 0;
+  uint8_t flags = 0;
+  uint32_t reset_epoch = 0;
+  int64_t gp_0e = 0;
+  int64_t gp_0f = 0;
+  uint64_t zack_cash = 0;
+  uint64_t playtime_sec = 0;
+  uint64_t milestone_sec = 0;
+  Bytes owned_z;  // blob16(16384)
+  Bytes equip_z;  // blob16(16384)
+  bool operator==(const EconomyState&) const = default;
+};
+struct EconomyMigrate {  // 76
+  uint64_t zack_cash = 0;
+  uint64_t playtime_sec = 0;
+  uint64_t milestone_sec = 0;
+  Bytes owned_z;  // blob16(16384)
+  Bytes equip_z;  // blob16(16384)
+  bool operator==(const EconomyMigrate&) const = default;
+};
+struct EconomyBuy {  // 77
+  uint64_t cost = 0;
+  uint8_t is_free_starter = 0;
+  Bytes owned_z;  // blob16(16384)
+  bool operator==(const EconomyBuy&) const = default;
+};
+struct EconomyMilestone {  // 78
+  Bytes owned_z;  // blob16(16384)
+  bool operator==(const EconomyMilestone&) const = default;
+};
+struct EconomyEquip {  // 79
+  Bytes equip_z;  // blob16(16384)
+  bool operator==(const EconomyEquip&) const = default;
+};
 
 // ---- W2 room side (each encodes and decodes with its 6-byte header) ----
 struct Hello0 {  // 1, exactly 64 bytes, zero padding
@@ -339,6 +458,19 @@ Bytes Encode(const Members&);
 Bytes Encode(const RoomGone&);
 Bytes Encode(const Replaced&);
 Bytes Encode(const MemberCatalog&);
+Bytes Encode(const PromoList&);
+Bytes Encode(const Promos&);
+Bytes Encode(const PromoClaim&);
+Bytes Encode(const MatchStart&);
+Bytes Encode(const MatchResult&);
+Bytes Encode(const MatchSettled&);
+Bytes Encode(const RoomBonusClaim&);
+Bytes Encode(const EconomyGet&);
+Bytes Encode(const EconomyState&);
+Bytes Encode(const EconomyMigrate&);
+Bytes Encode(const EconomyBuy&);
+Bytes Encode(const EconomyMilestone&);
+Bytes Encode(const EconomyEquip&);
 Bytes Encode(const Hello0&);
 Bytes Encode(const Cookie&);
 Bytes Encode(const Hello1&);
@@ -379,6 +511,19 @@ std::optional<Members> DecodeMembers(std::span<const uint8_t>);
 std::optional<RoomGone> DecodeRoomGone(std::span<const uint8_t>);
 std::optional<Replaced> DecodeReplaced(std::span<const uint8_t>);
 std::optional<MemberCatalog> DecodeMemberCatalog(std::span<const uint8_t>);
+std::optional<PromoList> DecodePromoList(std::span<const uint8_t>);
+std::optional<Promos> DecodePromos(std::span<const uint8_t>);
+std::optional<PromoClaim> DecodePromoClaim(std::span<const uint8_t>);
+std::optional<MatchStart> DecodeMatchStart(std::span<const uint8_t>);
+std::optional<MatchResult> DecodeMatchResult(std::span<const uint8_t>);
+std::optional<MatchSettled> DecodeMatchSettled(std::span<const uint8_t>);
+std::optional<RoomBonusClaim> DecodeRoomBonusClaim(std::span<const uint8_t>);
+std::optional<EconomyGet> DecodeEconomyGet(std::span<const uint8_t>);
+std::optional<EconomyState> DecodeEconomyState(std::span<const uint8_t>);
+std::optional<EconomyMigrate> DecodeEconomyMigrate(std::span<const uint8_t>);
+std::optional<EconomyBuy> DecodeEconomyBuy(std::span<const uint8_t>);
+std::optional<EconomyMilestone> DecodeEconomyMilestone(std::span<const uint8_t>);
+std::optional<EconomyEquip> DecodeEconomyEquip(std::span<const uint8_t>);
 std::optional<Hello0> DecodeHello0(std::span<const uint8_t>);
 std::optional<Cookie> DecodeCookie(std::span<const uint8_t>);
 std::optional<Hello1> DecodeHello1(std::span<const uint8_t>);

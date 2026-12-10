@@ -61,9 +61,11 @@
 
 namespace doa4::rpo::board_hold {
 
-// The board views (M1 B3, R314, G5): views 0x01-0x0A, 0x0C, 0x0D, 0x0F-0x11, 0x1B-0x1D, 0x20-0x22.
-inline constexpr std::array<uint32_t, 21> kBoardViews = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0C,
-                                                         0x0D, 0x0F, 0x10, 0x11, 0x1B, 0x1C, 0x1D, 0x20, 0x21, 0x22};
+// The board views (M1 B3, R314, G5): retail 0x01-0x0A, 0x0C, 0x0D, 0x0F-0x11, 0x1B-0x1D, 0x20-0x22 + Time Attack Tag
+// All Stages 0x30-0x33.
+inline constexpr std::array<uint32_t, 25> kBoardViews = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0C,
+                                                         0x0D, 0x0F, 0x10, 0x11, 0x1B, 0x1C, 0x1D, 0x20, 0x21, 0x22, 0x30,
+                                                         0x31, 0x32, 0x33};
 inline constexpr uint32_t kHoldSendMs = 10000;  // G3: from the send
 inline constexpr uint32_t kHoldMaxMs = 30000;   // the cap from the create, whatever the send waits for
 inline constexpr size_t kMaxHolds = 8;
@@ -75,6 +77,7 @@ struct Hold {
   stats::BoardKey key;
   rp::stats_enum::Request request;
   std::vector<rp::stats::View> views;
+  std::vector<uint32_t> guest_view_ids;  // original guest view IDs to restore into X_USER_STATS_VIEW on completion
   uint32_t began_ms = 0;
   bool ready = false /* the results block is final */, want_refused = false, enumerated = false /* claimed */;
   bool no_world = false;  // M1 U16b-1 (R358): a vote-totals board (HasVoteTotalView), failed by Decide's row 0

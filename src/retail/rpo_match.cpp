@@ -699,4 +699,82 @@ std::string SceneGenSyncLine(const SceneGenSummary& s) {
          " gen_sync_locked=" + std::to_string(s.gen_sync_locked);
 }
 
+std::optional<SpectatorBlockInfo> ParseSpectatorBlock(std::span<const uint8_t> d) {
+  if (d.size() != kSpectatorBlockSize) return std::nullopt;
+  if (d[2] != 0x10u) return std::nullopt;
+  const uint64_t body_len = ReadBE(d, 0, 2);
+  const uint64_t voice_len = ReadBE(d, 0x0B, 2);
+  if (body_len + voice_len + 2u != kSpectatorBlockSize) return std::nullopt;
+  const uint32_t kind = static_cast<uint32_t>(ReadBE(d, 0x1D, 4)) & 0x7FFFFFFFu;
+  if (kind != 4u && kind != 5u) return std::nullopt;
+  SpectatorBlockInfo info;
+  info.sender_id = ReadBE(d, 0x0D, 8);
+  info.stream_key = static_cast<uint32_t>(ReadBE(d, 0x15, 4));
+  info.kind = kind;
+  info.block_seq = static_cast<uint32_t>(ReadBE(d, 0x21, 4));
+  info.group_head = ReadBE(d, 0x27D, 8);
+  return info;
+}
+
+bool RecoverSpectatorRing(SpectatorRingView* ring) {
+  if (!ring) return false;
+  if (ring->state != 5u) return false;
+  if (ring->slot_state[ring->cur_chunk & 3u] != 0u) return false;
+  if (ring->stall_frames < kSpectatorSkipGraceFrames) return false;
+  for (uint32_t k = 1u; k <= 3u; ++k) {
+    const uint32_t next_chunk = ring->cur_chunk + k;
+    const uint32_t slot = next_chunk & 3u;
+    if (ring->slot_state[slot] == 1u) {
+      ring->cur_chunk = next_chunk;
+      ring->sub_frame = 0u;
+      ring->record_idx = slot * 6u;
+      ring->stall_frames = 0u;
+      ring->slot_state[slot] = 2u;
+      return true;
+    }
+  }
+  return false;
+}
+
+void SpectatorPlayTracker::Reset() {
+  active_ = false;
+  has_played_ = false;
+  stream_key_ = 0;
+  max_played_ = 0;
+}
+
+void SpectatorPlayTracker::ObserveStep(uint32_t state, uint32_t stream_key, uint32_t cur_chunk,
+                                       uint32_t cur_slot_state) {
+  if (state != 5u) {
+    Reset();
+    return;
+  }
+  if (!active_ || stream_key_ != stream_key) {
+    active_ = true;
+    has_played_ = false;
+    stream_key_ = stream_key;
+    max_played_ = 0;
+  }
+  if (cur_slot_state == 2u) {
+    if (!has_played_ || static_cast<int32_t>(cur_chunk - max_played_) > 0) {
+      max_played_ = cur_chunk;
+      has_played_ = true;
+    }
+  }
+}
+
+bool SpectatorPlayTracker::ShouldDropLateRewind(uint32_t state, uint32_t stream_key, uint32_t cur_chunk,
+                                                uint32_t cur_slot_state, uint32_t pkt_kind, uint32_t pkt_key,
+                                                uint32_t pkt_seq) const {
+  if (state != 5u) return false;
+  const uint32_t k = pkt_kind & 0x7FFFFFFFu;
+  if (k != 4u && k != 5u) return false;
+  if (pkt_key != stream_key) return false;
+  if (cur_slot_state == 2u) return false;
+  const uint32_t behind = cur_chunk - pkt_seq;
+  if (behind == 0u || behind >= 3u) return false;
+  if (!active_ || !has_played_ || stream_key_ != stream_key) return false;
+  return static_cast<int32_t>(pkt_seq - max_played_) <= 0;
+}
+
 }  // namespace doa4::rpo::match

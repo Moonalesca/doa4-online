@@ -993,3 +993,38 @@ func TestInAnyRoomAndMemberRoom(t *testing.T) {
 		t.Fatalf("MemberRoom(1) ok = true after Expire")
 	}
 }
+
+func TestMemberXuidsAndLeaveMember(t *testing.T) {
+	f := newFixture(t, Config{Cap: 3})
+	s := sidOf(9)
+	if xuids, ok := f.tab.MemberXuids(s); ok || xuids != nil {
+		t.Fatalf("MemberXuids missing room = (%v, %v), want (nil, false)", xuids, ok)
+	}
+
+	m1 := Member{Number: 1, Xuid: 0x0009000000000001, Name: "H", Build: "b"}
+	m2 := Member{Number: 2, Xuid: 0x0009000000000002, Name: "J", Build: "b"}
+	f.create(m1, s, 2, 0)
+	f.join(m2, s, 0)
+
+	xuids, ok := f.tab.MemberXuids(s)
+	if !ok || len(xuids) != 2 || xuids[0] != m1.Xuid || xuids[1] != m2.Xuid {
+		t.Fatalf("MemberXuids = (%v, %v)", xuids, ok)
+	}
+	xuids[0] = 0
+	if again, _ := f.tab.MemberXuids(s); again[0] != m1.Xuid {
+		t.Fatalf("mutating MemberXuids mutated table: %v", again)
+	}
+
+	// Host ROOM_LEAVE is a no-op -> left=false.
+	if st, left := f.tab.LeaveMember(1, s); st != StatusDone || left {
+		t.Fatalf("host LeaveMember = (%d, %v), want (0, false)", st, left)
+	}
+	// Joiner ROOM_LEAVE removes joiner -> left=true.
+	if st, left := f.tab.LeaveMember(2, s); st != StatusDone || !left {
+		t.Fatalf("joiner LeaveMember = (%d, %v), want (0, true)", st, left)
+	}
+	// Non-member ROOM_LEAVE -> StatusNoRoom, left=false.
+	if st, left := f.tab.LeaveMember(2, s); st != StatusNoRoom || left {
+		t.Fatalf("absent LeaveMember = (%d, %v), want (3, false)", st, left)
+	}
+}

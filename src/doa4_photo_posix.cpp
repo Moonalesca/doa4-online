@@ -9,7 +9,7 @@
 #include <cstring>
 #include <system_error>
 
-#include <rex/logging.h>
+#include "doa4_sdk.h"
 
 #include "doa4_sdl_dialog.h"
 #include "doa4_utf8.h"

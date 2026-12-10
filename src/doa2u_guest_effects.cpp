@@ -1,6 +1,6 @@
 // Third-party code: DOA2U import patch (2026-11-04), used in DOA4 Online with its authors' permission; see THIRD_PARTY_NOTICES.md.
 #include "doa2u_guest_effects.h"
-#include "generated/default/dead_or_alive_4_init.h"
+#include "generated/default/dead_or_alive_4_funcs.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -93,8 +93,8 @@ void particles(PPCContext& ctx,uint8_t* base,uint32_t d,uint32_t owner,uint32_t 
 }
 }
 void EvaluateSourceEffect(PPCContext& ctx,uint8_t* base,uint32_t descriptor,uint32_t kind){
- const auto saved=ctx;const auto host=ctx.fpscr.getcsr();std::array<uint8_t,64> old;std::memcpy(old.data(),base+0x8319F2C0,64);
- struct Restore{PPCContext& c;PPCContext saved;uint32_t host;uint8_t* base;std::array<uint8_t,64>& m;~Restore(){c=saved;c.fpscr.setcsr(host);std::memcpy(base+0x8319F2C0,m.data(),64);}} restore{ctx,saved,host,base,old};
+ const auto saved=ctx;const auto host=ctx.fpscr.GetCSR();std::array<uint8_t,64> old;std::memcpy(old.data(),base+0x8319F2C0,64);
+ struct Restore{PPCContext& c;PPCContext saved;uint32_t host;uint8_t* base;std::array<uint8_t,64>& m;~Restore(){c=saved;c.fpscr.SetCSR(host);std::memcpy(base+0x8319F2C0,m.data(),64);}} restore{ctx,saved,host,base,old};
  const auto owner=REX_LOAD_U32(descriptor+72),part=REX_LOAD_U32(descriptor+76);require(owner&&part<2,"effect ownership");
  if(kind==9)trail(ctx,base,descriptor,owner,part);else if(kind==12)particles(ctx,base,descriptor,owner,part);else throw std::runtime_error("effect family");
 }

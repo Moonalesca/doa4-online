@@ -770,6 +770,12 @@ DOA2U_TEST_IMP(sub_82525848)
 extern "C" void doa4_rpo_commit_line(uint8_t*, int) {}  // doa4_suits_hooks.cpp's log line, not linked here
 extern "C" bool doa4_rpo_remote_commit_slot(PPCContext&, uint8_t*, uint32_t, int, uint8_t*, uint8_t*) { return false; }
 extern "C" void doa4_rpo_preserve_remote_variant(uint8_t*, int, int, int, uint8_t, uint8_t, int) {}
+extern "C" bool doa4_random_costume_is_cursor(const uint8_t*, uint32_t, int, int) { return false; }
+extern "C" bool doa4_random_costume_prepare_commit(PPCContext&, uint8_t*, uint32_t, int, int, int, uint32_t, int,
+                                                   uint8_t*, uint8_t*, uint8_t*, uint8_t*, bool*) {
+  return false;
+}
+extern "C" void doa4_random_costume_finish_commit(uint8_t*, uint32_t, int, uint8_t, uint8_t, uint8_t, uint8_t, bool) {}
 DOA2U_TEST_IMP(sub_82526B78)
 DOA2U_TEST_IMP(sub_825249A0)  // Task 8's reset hooks (no case drives them either)
 DOA2U_TEST_IMP(sub_82524D78)
@@ -937,7 +943,7 @@ extern "C" REX_FUNC(sub_823538E0) {
     for (auto& w : d) w = 3 * w + 1;  // differs after one call and after two (~ twice is the value again)
     PutFillGlobals(d);
     for (auto* r : ContextRegisters(ctx)) r->u64 = ~r->u64;
-    for (auto* f : ContextFields(ctx)) f->set_raw(~f->raw());
+    for (auto* f : ContextFields(ctx)) f->SetRaw(~f->GetRaw());
     ctx.lr = ~ctx.lr;
     ctx.fpscr.csr = ~ctx.fpscr.csr;
     _mm_setcsr(kFillHostCsr);
@@ -3398,7 +3404,7 @@ void CaseNeckFillRestoresGlobalsAndContext() {
   ctx.lr = 0x82345678;
   ctx.fpscr.csr = 0x1FA0;
   uint32_t field = 0;
-  for (auto* f : ContextFields(ctx)) f->set_raw(++field);
+  for (auto* f : ContextFields(ctx)) f->SetRaw(++field);
   PPCContext before = ctx;
   g_fill.record = g_fill.clobber = true;
   g_events.clear();
@@ -3416,7 +3422,7 @@ void CaseNeckFillRestoresGlobalsAndContext() {
   const auto now = ContextRegisters(ctx), then = ContextRegisters(before);
   for (size_t i = 0; i < now.size(); ++i) CHECK(now[i]->u64 == then[i]->u64);
   const auto now_fields = ContextFields(ctx), then_fields = ContextFields(before);
-  for (size_t i = 0; i < now_fields.size(); ++i) CHECK(now_fields[i]->raw() == then_fields[i]->raw());
+  for (size_t i = 0; i < now_fields.size(); ++i) CHECK(now_fields[i]->GetRaw() == then_fields[i]->GetRaw());
   CHECK(ctx.lr == before.lr);
   CHECK(ctx.fpscr.csr == before.fpscr.csr);
   if (g_failures) DumpLog();
@@ -4674,11 +4680,12 @@ void CaseSwapLockHookWiring() {
   if (g_failures) DumpLog();
 }
 
-// No package: the generated body alone, no stripe taken, nothing counted.
+// No DOA2U package: vanilla DOA4 costumes still populate chain+100 (82338538/82346888), so swap_lock still protects
+// sub_823391D0's body on the owners' stripes and counts the call.
 void CaseSwapLockHookInactive() {
   CHECK(!doa4::doa2u::Active());
   BuildSwapChains();
-  ArmProbe({}, {14, 5});
+  ArmProbe({14, 5}, {});
   const sl::Counts before = sl::Snapshot();
   const auto e = Drive(sub_823391D0, kSwapChains, 2, 0x5005);
   const sl::Counts after = sl::Snapshot();
@@ -4687,7 +4694,9 @@ void CaseSwapLockHookInactive() {
   CHECK(Is(e, {{"imp sub_823391D0", kSwapChains}}));
   CHECK(g_probe.calls == 1);
   CHECK(g_probe.ok);
-  CHECK(CountsEqual(before, after));
+  CHECK(after.calls - before.calls == 1);
+  CHECK(after.checked - before.checked == 1);
+  CHECK(after.stuck - before.stuck == 1);
 }
 
 // Counts outside 1..256: the body alone, no stripe, nothing counted; count 256 (the edge) is locked and counted.

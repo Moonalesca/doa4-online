@@ -9,7 +9,7 @@
 #include <system_error>
 #include <vector>
 
-#include <rex/logging.h>
+#include "doa4_sdk.h"
 
 #include "doa4_utf8.h"
 

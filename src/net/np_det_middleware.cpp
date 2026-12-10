@@ -36,12 +36,13 @@
 #include <utility>
 #include <vector>
 
-#include <rex/hook.h>
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 #include <rex/memory.h>
+#include <rex/netplay/lockstep.h>
 #include <rex/ppc/context.h>
+#include <rex/ppc/hook.h>
 
-#include "generated/default/dead_or_alive_4_init.h"
+#include "generated/default/dead_or_alive_4_funcs.h"
 
 #include "../doa4_intro_skip.h"
 #include "np_det_internal.h"
@@ -70,12 +71,6 @@ REX_EXTERN(__imp__sub_8296DFE8);
 REX_EXTERN(__imp__sub_824F1360);
 REX_EXTERN(__imp__sub_824F0C60);
 REX_EXTERN(__imp__sub_8275AAA8);
-// SDK netplay exports (sdk-np0 src/audio/audio_system.cpp, src/system/xnotifylistener.cpp).
-REX_DLL_IMPORT void rex_audio_lockstep(int on);
-REX_DLL_IMPORT int rex_audio_advance(uint32_t n, int timeout_ms);
-REX_DLL_IMPORT uint32_t rex_audio_registrations();
-REX_DLL_IMPORT void rex_notify_frame();
-REX_DLL_IMPORT uint32_t rex_notify_delivered();
 }
 
 namespace doa4::np::det {
@@ -607,6 +602,8 @@ REX_HOOK_RAW(sub_824F1360) {
   if (g_limiter_granted) LimiterWait();  // a guard: the closing D3D call's hook normally waited already
 }
 
+extern "C" bool doa4_idle_waits_on();
+
 // The limiter's poll loop: at its start read, grant the pending slow-motion share (grant only; the worker renders
 // it while the loop waits) and set the schedule point; its poll reads then report the request as reached exactly at
 // that point. Every other call of sub_824F0C60 (a plain read of the vblank counter) passes straight through.
@@ -647,15 +644,24 @@ REX_HOOK_RAW(sub_824F0C60) {
   if (lr == kLimiterPollLr && g_limiter_sched && IsMainThread()) {
     // The loop compares the read against start + the request word, which it re-reads every pass: from the schedule
     // point on, report a value that reaches the word as it is NOW (so a request raised mid-loop cannot hold it).
-    if (SteadyClock::now() >= g_sched_point) {
+    const auto now = SteadyClock::now();
+    if (now >= g_sched_point) {
       const uint32_t word = rex::memory::load_and_swap<uint32_t>(base + kExtraVblanksWord);
       ctx.r3.u64 = uint64_t(uint32_t(g_limiter_start + std::max(word, g_limiter_n)));
     } else {
+      if (doa4_idle_waits_on()) {
+        const auto rem = g_sched_point - now;
+        const auto cap = std::chrono::microseconds(500);
+        std::this_thread::sleep_for(rem < cap ? rem : cap);
+      }
       ctx.r3.u64 = g_limiter_start;
     }
     return;
   }
   __imp__sub_824F0C60(ctx, base);
+  if (lr == kLimiterPollLr && !g_limiter_sched && IsMainThread() && doa4_idle_waits_on()) {
+    std::this_thread::sleep_for(std::chrono::microseconds(500));
+  }
 }
 
 // The limiter's closing D3D call: the granted callbacks have run before it (and before the game goes on).

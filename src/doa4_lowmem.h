@@ -25,9 +25,10 @@
 
 #include <cstdint>
 
-namespace rex::memory {
-class Memory;
-}
+namespace rex::kernel {
+class GuestAddressSpace;
+class TitleRuntime;
+}  // namespace rex::kernel
 
 namespace doa4 {
 
@@ -43,6 +44,7 @@ inline constexpr uint32_t kLowGuestFloor = 0x10000000;
 // after the runtime is set up and before the first guest thread runs. Logs the
 // outcome; returns false when the range could not be reserved (an allocation
 // is already inside it), in which case the game runs as before.
-bool ReserveLowGuestMemory(rex::memory::Memory* memory);
+bool ReserveLowGuestMemory(rex::kernel::GuestAddressSpace* memory);
+bool ReserveLowGuestMemory(rex::kernel::TitleRuntime& runtime);
 
 }  // namespace doa4

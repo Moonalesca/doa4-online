@@ -393,10 +393,19 @@ void AskMap() {
   CHECK(!rs::WirePropId(0x80000018));  // top bits 8
   CHECK(rs::RatingPropOf(0x0F) == std::optional<uint16_t>(0x2018));
   CHECK(rs::RatingPropOf(0x04) == std::optional<uint16_t>(0x2007));
+  for (const uint32_t v : {0x30u, 0x31u, 0x32u, 0x33u}) {
+    CHECK(rs::RatingPropOf(v) == std::optional<uint16_t>(0x2006));
+  }
   CHECK(!rs::RatingPropOf(0x23));  // not in the table
   const uint64_t x = 0x0009000000ABCDEFull;
   rs::BoardAsk a = rs::AskFor(0, x, 10, One(0x0F));
   CHECK(a.reason.empty() && SameKey(a.key, Key(0x0F, 1, 0, x, 10)));
+  {
+    const rs::BoardAsk ta_ask = rs::AskFor(0, x, 10, {ps16::View{0x31, {1, 2, 3, 4}}});
+    CHECK(ta_ask.reason.empty() && SameKey(ta_ask.key, Key(0x31, 1, 0, x, 10)));
+    const std::optional<wire::Prop> wp = rs::ToWireProp(0x31, 0x20000006u, "000fffffffff5038");
+    CHECK(wp && wp->prop_id == 0x2006u && wp->op == 0 && wp->type == 2);
+  }
   a = rs::AskFor(1, 21, 10, One(0x04));
   CHECK(a.reason.empty() && SameKey(a.key, Key(0x04, 0, 21, 0, 10)));
   a = rs::AskFor(2, 31, 3, One(0x0F));
@@ -641,15 +650,17 @@ void SentAtKept() {
 // brief's literals, checked equal to board_hold::kBoardViews. Wrong versions: a view with no rating column in the list
 // (no key: never prefetched), the list shorter.
 void PrefetchKeys() {
-  constexpr std::array<uint32_t, 21> kViews = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0C,
-                                               0x0D, 0x0F, 0x10, 0x11, 0x1B, 0x1C, 0x1D, 0x20, 0x21, 0x22};
+  constexpr std::array<uint32_t, 25> kViews = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0C,
+                                               0x0D, 0x0F, 0x10, 0x11, 0x1B, 0x1C, 0x1D, 0x20, 0x21, 0x22, 0x30,
+                                               0x31, 0x32, 0x33};
   CHECK(doa4::rpo::board_hold::kBoardViews == kViews);
   for (const uint32_t v : kViews) {
     const rs::BoardAsk a = rs::AskFor(0, kOwn, 10, One(v));
     if (!a.key) std::printf("  view 0x%X: no key (%s)\n", v, a.reason.c_str());
     CHECK(SameKey(a.key, Key(v, 1, 0, kOwn, 10)));
-    size_t ratings = 0;  // the view's 65534 (kRatingColumn) entries in the title table
+    size_t ratings = 0;  // the view's 65534 (kRatingColumn) entries in the retail + custom title tables
     for (const ps16::TitleColumn& c : ps16::kTitleColumns) ratings += c.view == v && c.column == 65534;
+    for (const ps16::TitleColumn& c : ps16::kCustomTitleColumns) ratings += c.view == v && c.column == 65534;
     CHECK(ratings == 1);
   }
 }
@@ -686,7 +697,7 @@ void GuestRowsOfPage() {
   std::optional<ps16::StoredRow> r = g.rows(0x0F, 0x0009000000000005ull, {1, 2});
   CHECK(r && r->rank == 12 && r->rating == 9600 && r->name == "ABC" && r->columns.size() == 2);
   if (r && r->columns.size() == 2) {
-    CHECK(r->columns[0].id == 1 && r->columns[0].type == 0 && r->columns[0].value == 0x0000000700000000ull);
+    CHECK(r->columns[0].id == 1 && r->columns[0].type == 1 && r->columns[0].value == 0x0000000700000000ull);
     CHECK(r->columns[1].id == 2 && r->columns[1].type == ps16::kTypeUnset);  // the refused prop is not held
   }
   r = g.rows(0x0F, 0x0009000000000009ull, {1, 2});
@@ -700,6 +711,27 @@ void GuestRowsOfPage() {
   // another view than the page's: no row
   const rs::GuestPage h = rs::GuestRows(page, nullptr);
   CHECK(h.rows && !h.rows(0x0E, 0x0009000000000009ull, {1, 2}));
+  // Time Attack Tag (0x02) & Survival Single (0x04): wire props 0x0005/0x0006/0x0007 (Flag/Character/Tag Partner)
+  // decode to X_USER_DATA_TYPE INT32 (1) so DOA4's stats_GetColumnValue reads the real characters.
+  const wire::BoardPage ta_tag = PageOf(
+      0x02, 0x2006, 1,
+      {Row(1, 0x0009000000000053ull, "Dwreck",
+           {P(0x1005, 1, {0x34, 0x12, 0, 0, 0, 0, 0, 0}), P(0x0005, 1, {0x02, 0, 0, 0, 0, 0, 0, 0}),
+            P(0x0006, 1, {0x05, 0, 0, 0, 0, 0, 0, 0}), P(0x0007, 1, {0x0E, 0, 0, 0, 0, 0, 0, 0}),
+            P(0x2006, 2, {0x01, 0, 0, 0, 0, 0, 0, 0})})});
+  uint32_t ta_skipped = 0;
+  const rs::GuestPage ta_g = rs::GuestRows(ta_tag, &ta_skipped);
+  CHECK(ta_skipped == 0 && ta_g.rows);
+  if (ta_g.rows) {
+    const std::optional<ps16::StoredRow> tr = ta_g.rows(0x02, 0x0009000000000053ull, {1, 2, 3, 4});
+    CHECK(tr && tr->columns.size() == 4);
+    if (tr && tr->columns.size() == 4) {
+      CHECK(tr->columns[0].id == 1 && tr->columns[0].type == 1 && tr->columns[0].value == 0x0000123400000000ull);
+      CHECK(tr->columns[1].id == 2 && tr->columns[1].type == 1 && tr->columns[1].value == 0x0000000200000000ull);
+      CHECK(tr->columns[2].id == 3 && tr->columns[2].type == 1 && tr->columns[2].value == 0x0000000500000000ull);
+      CHECK(tr->columns[3].id == 4 && tr->columns[3].type == 1 && tr->columns[3].value == 0x0000000E00000000ull);
+    }
+  }
 }
 
 // Fix round 1, F1 (R158): an own write's stale mark is never undone by a page the server may have answered before it

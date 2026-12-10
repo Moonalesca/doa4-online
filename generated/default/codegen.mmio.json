@@ -1,0 +1,117 @@
+{
+  "declared": [],
+  "guarded": [
+    {
+      "access": "write",
+      "address": "0x82759354",
+      "function": "0x827592D0",
+      "reason": "eieio"
+    },
+    {
+      "access": "read",
+      "address": "0x82761854",
+      "function": "0x82761810",
+      "reason": "offset"
+    },
+    {
+      "access": "write",
+      "address": "0x827618FC",
+      "function": "0x82761810",
+      "reason": "offset"
+    },
+    {
+      "access": "read",
+      "address": "0x82761914",
+      "function": "0x82761810",
+      "reason": "offset"
+    }
+  ],
+  "matched": [
+    {
+      "access": "write",
+      "address": "0x82759ACC",
+      "block": "GPU",
+      "function": "0x82759980",
+      "target": "0x7FC80714"
+    },
+    {
+      "access": "read",
+      "address": "0x8275A35C",
+      "block": "GPU",
+      "function": "0x8275A2C0",
+      "target": "0x7FC86544"
+    },
+    {
+      "access": "read",
+      "address": "0x8275AD08",
+      "block": "GPU",
+      "function": "0x8275ACA0",
+      "target": "0x7FC86530"
+    },
+    {
+      "access": "read",
+      "address": "0x8275AD0C",
+      "block": "GPU",
+      "function": "0x8275ACA0",
+      "target": "0x7FC86584"
+    },
+    {
+      "access": "write",
+      "address": "0x8275B364",
+      "block": "GPU",
+      "function": "0x8275AEE0",
+      "target": "0x7FC86110"
+    },
+    {
+      "access": "read",
+      "address": "0x827619A0",
+      "block": "GPU",
+      "function": "0x82761980",
+      "target": "0x7FC81740"
+    },
+    {
+      "access": "read",
+      "address": "0x827619A8",
+      "block": "GPU",
+      "function": "0x82761980",
+      "target": "0x7FC83C98"
+    },
+    {
+      "access": "read",
+      "address": "0x827619B0",
+      "block": "GPU",
+      "function": "0x82761980",
+      "target": "0x7FC815EC"
+    },
+    {
+      "access": "read",
+      "address": "0x827619BC",
+      "block": "GPU",
+      "function": "0x82761980",
+      "target": "0x7FC81740"
+    },
+    {
+      "access": "write",
+      "address": "0x82764090",
+      "block": "GPU",
+      "function": "0x82764088",
+      "target": "0x7FC83214"
+    },
+    {
+      "access": "read",
+      "address": "0x82764190",
+      "block": "GPU",
+      "function": "0x827640A0",
+      "target": "0x7FC83C04"
+    },
+    {
+      "access": "read",
+      "address": "0x8276548C",
+      "block": "GPU",
+      "function": "0x82765390",
+      "target": "0x7FC83C00"
+    }
+  ],
+  "unserved": [],
+  "unsupported": []
+}

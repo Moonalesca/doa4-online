@@ -22,6 +22,7 @@ folder and renames it into place; get() verifies every recorded file and returns
 clean_attempt(folder, outputs) removes everything in a converted attempt folder except its outputs (Task 0's KEEP
 list, np_runs/d2u2op/t0/RESULTS.md "Disk"; those are what output_files() names).
 """
+import concurrent.futures
 import fnmatch
 import hashlib
 import json
@@ -41,6 +42,7 @@ ENGINE_FILES = ("package.json", "engine.zip")          # in <engine>/_internal: 
 GAME_FILES = ("default.xex", "chrone.afs", "chrtwo.afs", "chrthree.afs")
 _KEY = re.compile(r"[0-9a-f]{64}\Z")
 RENAME_TRIES, RENAME_WAIT = 20, 0.25    # as importer._rename: about 5 s for a scanner's brief hold (Windows only)
+HASH_WORKERS = min(8, os.cpu_count() or 1)
 
 
 def _sha256(path):
@@ -112,8 +114,22 @@ def _pin(path):
     return {"size": os.path.getsize(path), "sha256": _sha256(path)}
 
 
+def _parallel_map(fn, items, max_workers=None):
+    """Apply `fn` across `items` in order; run serially when one worker or item, else in a thread pool, raising the
+    earliest failure in `items` order."""
+    items = list(items)
+    workers = HASH_WORKERS if max_workers is None else max_workers
+    if workers < 1:
+        raise ValueError("max_workers must be greater than 0")
+    if workers == 1 or len(items) <= 1:
+        return [fn(item) for item in items]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(items))) as pool:
+        futures = [pool.submit(fn, item) for item in items]
+        return [f.result() for f in futures]
+
+
 # ------------------------------------------------------------------------------------------------------------ the key
-def engine_fingerprint(engine_dir):
+def engine_fingerprint(engine_dir, max_workers=None):
     """Fix round 1 (I1 ruling, over R1's two-file engine_hashes): the SHA-256 of the canonical JSON (no whitespace,
     ASCII) of the sorted list [relative path with /, size, SHA-256] of every file under <engine>/_internal, leaving out
     __pycache__ folders, *.pyc files and *.tmp* files (any case; OP-SDD39: a killed run's temp file). It covers
@@ -125,7 +141,7 @@ def engine_fingerprint(engine_dir):
         path = os.path.join(internal, name)
         if not os.path.isfile(path):
             raise FileNotFoundError(2, "not found in the editor engine folder", path)
-    rows = []
+    items = []
     for folder, dirs, files in os.walk(internal):
         dirs[:] = [d for d in dirs if d != "__pycache__"]
         for name in files:
@@ -134,21 +150,22 @@ def engine_fingerprint(engine_dir):
             if name.endswith(".pyc") or fnmatch.fnmatchcase(name.lower(), "*.tmp*"):
                 continue
             path = os.path.join(folder, name)
-            rows.append([os.path.relpath(path, internal).replace(os.sep, "/"), os.path.getsize(path), _sha256(path)])
-    text = json.dumps(sorted(rows), separators=(",", ":"), ensure_ascii=True)
+            items.append((os.path.relpath(path, internal).replace(os.sep, "/"), path))
+    items.sort(key=lambda item: item[0])
+    rows = _parallel_map(lambda item: [item[0], os.path.getsize(item[1]), _sha256(item[1])], items,
+                         max_workers=max_workers)
+    text = json.dumps(rows, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(text.encode("ascii")).hexdigest()
 
 
-def input_pins(xbe, game_dir, afs_folder):
+def input_pins(xbe, game_dir, afs_folder, max_workers=None):
     """{name: {size, sha256}} of the restored DOA2U xbe, the DOA4 folder's default.xex, chrone.afs, chrtwo.afs and
     chrthree.afs (GAME_FILES), and the DOA2U datadvd.afs, datahdd.afs and datahdd2.afs (sources.AFS_FILES); names, not
     paths, so a moved folder keeps its entries. OSError when one cannot be read."""
-    out = {"xbe": _pin(xbe)}
-    for name in GAME_FILES:
-        out[name] = _pin(os.path.join(game_dir, name))
-    for name in AFS_FILES:
-        out[name] = _pin(os.path.join(afs_folder, name))
-    return out
+    items = [("xbe", xbe)]
+    items.extend((name, os.path.join(game_dir, name)) for name in GAME_FILES)
+    items.extend((name, os.path.join(afs_folder, name)) for name in AFS_FILES)
+    return dict(_parallel_map(lambda item: (item[0], _pin(item[1])), items, max_workers=max_workers))
 
 
 def command_hash(command):

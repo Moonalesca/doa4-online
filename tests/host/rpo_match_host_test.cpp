@@ -3416,6 +3416,236 @@ int main() {
   EndLineTexts();
   // Custom costumes Task 7
   TestSceneGenResync();
+  // Wave 2: 5.1 resend upper-bound deadlock, 5.2 case 0x0F OOB roster check, 5.4 packet 0x0B departed host
+  {  // 5.1: delay == 1 requesting tick + 1 (already sent in last_sent)
+    CHECK(mt::ResendDelayOverride(0x80000000u | 11u, 10, 1, 11) == 2u);  // tick 10, delay 1 -> needs 2
+    CHECK(mt::ResendDelayOverride(0x80000000u | 12u, 10, 1, 12) == 3u);  // Send-Before-Wait tick + delay + 1
+    CHECK(mt::ResendDelayOverride(0x80000000u | 10u, 10, 1, 11) == 0u);  // <= tick + delay - 1 already accepted
+    CHECK(mt::ResendDelayOverride(0x80000000u | 13u, 10, 1, 12) == 0u);  // > last_sent: never sent yet
+    CHECK(mt::ResendDelayOverride(0x80000000u | 11u, 10, 1, 42) == 0u);  // overwritten in 32-slot ring (42 - 11 >= 31)
+    CHECK(mt::ResendDelayOverride(11u, 10, 1, 11) == 0u);                // normal frame, not resend request
+    CHECK(mt::ResendDelayOverride(0xFFFFFFFDu, 10, 1, 11) == 0u);        // control frame >= 0xFFFFFFFC
+  }
+  {  // 5.2: room_HostOnClientRequest (82434D48) case 0x0F mode 3 XUID roster bounds check
+    const uint64_t roster[2] = {kLocal, kOther};
+    CHECK(mt::Mode3ChoiceHasMember(0x0F, 3, 7, 7, 2, roster, kOther));
+    CHECK(!mt::Mode3ChoiceHasMember(0x0F, 3, 7, 7, 2, roster, kThird));   // missing XUID -> reject OOB
+    CHECK(!mt::Mode3ChoiceHasMember(0x0F, 3, 7, 7, 0, roster, kLocal));   // empty roster -> reject OOB
+    CHECK(mt::Mode3ChoiceHasMember(0x0F, 2, 7, 7, 2, roster, kThird));    // mode 2 uses safe room_SetMemberChoiceByXuid
+    CHECK(mt::Mode3ChoiceHasMember(0x1E, 3, 7, 7, 2, roster, kThird));    // non-0x0F sub-kind untouched
+    CHECK(mt::Mode3ChoiceHasMember(0x0F, 3, 7, 8, 2, roster, kThird));    // mismatched room_seq ignored by guest anyway
+  }
+  {  // 5.4: packet 0x0B departed-host fallback
+    uint8_t pkt[0x15] = {};
+    // length check: u16(pkt+0) + u16(pkt+0xB) + 2 == 0x15 -> 0x13 + 0 + 2 == 0x15
+    pkt[0] = 0x00; pkt[1] = 0x13;
+    pkt[2] = 0x0B;
+    for (int i = 0; i < 8; ++i) pkt[0x0D + i] = uint8_t(kOther >> (56 - 8 * i));
+    CHECK(mt::IsHostDepartPacket0B(pkt, 0x15, 2, kOther, kLocal));
+    CHECK(!mt::IsHostDepartPacket0B(pkt, 0x14, 2, kOther, kLocal));       // wrong len
+    CHECK(!mt::IsHostDepartPacket0B(pkt, 0x15, 1, kOther, kLocal));       // < 2 members
+    CHECK(!mt::IsHostDepartPacket0B(pkt, 0x15, 2, kThird, kLocal));       // sender != current host (0x0A already handled)
+    CHECK(!mt::IsHostDepartPacket0B(pkt, 0x15, 2, kOther, kOther));       // sender == local
+    pkt[2] = 0x0A;
+    CHECK(!mt::IsHostDepartPacket0B(pkt, 0x15, 2, kOther, kLocal));       // wrong type
+  }
+  {  // 5.5: spectator idle XZ drift convergence
+    float ox = 0.0f, oz = 0.0f;
+    CHECK(!mt::ConvergeSpectatorXZ(1.0f, 2.0f, 1.0f, 2.0f, &ox, &oz));     // exact match
+    CHECK(!mt::ConvergeSpectatorXZ(1.0f, 2.0f, 1.01f, 2.0f, &ox, &oz));    // <= 0.02f deadzone
+    CHECK(!mt::ConvergeSpectatorXZ(1.0f, 2.0f, 2.5f, 2.0f, &ox, &oz));     // > 1.0f already snapped by guest
+    CHECK(mt::ConvergeSpectatorXZ(1.0f, 2.0f, 1.4f, 2.0f, &ox, &oz));      // sub-meter drift converges 25%
+    CHECK(ox > 1.09f && ox < 1.11f && oz > 1.99f && oz < 2.01f);
+  }
+  {  // Tag spectator stage/camera sync trailer (sub_824F5F48 / sub_824F60B8)
+    static_assert(mt::kTagStageTrailerOffset == 12u);
+    static_assert(mt::kTagStageTrailerOffset + mt::kTagStageTrailerBytes == 23u);  // 76 + 23 == 99-byte record
+    CHECK(mt::ClassifyRelayStage(6, 0) == mt::TagStageKind::kStage6);
+    CHECK(mt::ClassifyRelayStage(21, 4) == mt::TagStageKind::kStage6);
+    CHECK(mt::ClassifyRelayStage(8, 0) == mt::TagStageKind::kStage8);
+    CHECK(mt::ClassifyRelayStage(21, 3) == mt::TagStageKind::kStage8);
+    CHECK(mt::ClassifyRelayStage(21, 0) == mt::TagStageKind::kTiered);
+    CHECK(mt::ClassifyRelayStage(0, 0) == mt::TagStageKind::kTiered);
+    CHECK(mt::ClassifyRelayStage(14, 1) == mt::TagStageKind::kTiered);
+
+    // Tiered stages always emit 0xA5; Stage 8 always emits 0xA8; Stage 6 alternates 0xA8 (1/4) and 0xA6 (3/4).
+    CHECK(mt::SelectTagStageMagic(mt::TagStageKind::kTiered, 0) == mt::kTagStageMagicTier);
+    CHECK(mt::SelectTagStageMagic(mt::TagStageKind::kTiered, 1) == mt::kTagStageMagicTier);
+    CHECK(mt::SelectTagStageMagic(mt::TagStageKind::kStage8, 0) == mt::kTagStageMagicStage8);
+    CHECK(mt::SelectTagStageMagic(mt::TagStageKind::kStage8, 3) == mt::kTagStageMagicStage8);
+    CHECK(mt::SelectTagStageMagic(mt::TagStageKind::kStage6, 0) == mt::kTagStageMagicStage8);
+    CHECK(mt::SelectTagStageMagic(mt::TagStageKind::kStage6, 1) == mt::kTagStageMagicStage6);
+    CHECK(mt::SelectTagStageMagic(mt::TagStageKind::kStage6, 2) == mt::kTagStageMagicStage6);
+    CHECK(mt::SelectTagStageMagic(mt::TagStageKind::kStage6, 3) == mt::kTagStageMagicStage6);
+    CHECK(mt::SelectTagStageMagic(mt::TagStageKind::kStage6, 4) == mt::kTagStageMagicStage8);
+
+    // Backwards-compatible: 0x00 from older hosts is rejected for all stage kinds; cross-kind magics rejected.
+    CHECK(!mt::AcceptTagStageMagic(0x00, mt::TagStageKind::kTiered));
+    CHECK(!mt::AcceptTagStageMagic(0x00, mt::TagStageKind::kStage6));
+    CHECK(!mt::AcceptTagStageMagic(0x00, mt::TagStageKind::kStage8));
+    CHECK(mt::AcceptTagStageMagic(mt::kTagStageMagicTier, mt::TagStageKind::kTiered));
+    CHECK(!mt::AcceptTagStageMagic(mt::kTagStageMagicStage6, mt::TagStageKind::kTiered));
+    CHECK(!mt::AcceptTagStageMagic(mt::kTagStageMagicStage8, mt::TagStageKind::kTiered));
+    CHECK(mt::AcceptTagStageMagic(mt::kTagStageMagicStage6, mt::TagStageKind::kStage6));
+    CHECK(mt::AcceptTagStageMagic(mt::kTagStageMagicStage8, mt::TagStageKind::kStage6));
+    CHECK(!mt::AcceptTagStageMagic(mt::kTagStageMagicTier, mt::TagStageKind::kStage6));
+    CHECK(mt::AcceptTagStageMagic(mt::kTagStageMagicStage8, mt::TagStageKind::kStage8));
+    CHECK(!mt::AcceptTagStageMagic(mt::kTagStageMagicStage6, mt::TagStageKind::kStage8));
+    CHECK(!mt::AcceptTagStageMagic(mt::kTagStageMagicTier, mt::TagStageKind::kStage8));
+  }
+  {  // Spectator smoothness: ParseSpectatorBlock (type 0x10, kind 4/5, size 0x29D)
+    auto make_spec = [](uint64_t sender, uint32_t stream_key, uint32_t kind, uint32_t block_seq,
+                        uint64_t group_head) {
+      Bytes b(mt::kSpectatorBlockSize, 0);
+      PutBE(b, 0, mt::kSpectatorBlockSize - 2u, 2);  // +0 u16 gameDataLen
+      b[2] = 0x10u;                                  // +2 type 16
+      PutBE(b, 0x0Du, sender, 8);
+      PutBE(b, 0x15u, stream_key, 4);
+      PutBE(b, 0x1Du, kind, 4);
+      PutBE(b, 0x21u, block_seq, 4);
+      PutBE(b, 0x27Du, group_head, 8);
+      return b;
+    };
+
+    const Bytes p4 = make_spec(kOther, 0x1234u, 4u, 77u, kLocal);
+    const auto info4 = mt::ParseSpectatorBlock(p4);
+    CHECK(info4.has_value());
+    CHECK(info4->sender_id == kOther);
+    CHECK(info4->stream_key == 0x1234u);
+    CHECK(info4->kind == 4u);
+    CHECK(info4->block_seq == 77u);
+    CHECK(info4->group_head == kLocal);
+
+    // Kind 5 with bit 31 set (masked by retail 824395E0) is valid.
+    const Bytes p5 = make_spec(kOther, 0x5678u, 0x80000005u, 999u, 0u);
+    const auto info5 = mt::ParseSpectatorBlock(p5);
+    CHECK(info5.has_value());
+    CHECK(info5->kind == 5u);
+    CHECK(info5->block_seq == 999u);
+
+    // Rejects wrong kind (e.g. kind 10 close, kind 0xB viewer table), wrong type, wrong size, wrong header len.
+    CHECK(!mt::ParseSpectatorBlock(make_spec(kOther, 1u, 10u, 0u, 0u)).has_value());
+    CHECK(!mt::ParseSpectatorBlock(make_spec(kOther, 1u, 0xBu, 0u, 0u)).has_value());
+    Bytes bad_type = p4;
+    bad_type[2] = 9u;
+    CHECK(!mt::ParseSpectatorBlock(bad_type).has_value());
+    Bytes bad_size = p4;
+    bad_size.pop_back();
+    CHECK(!mt::ParseSpectatorBlock(bad_size).has_value());
+    Bytes bad_len = p4;
+    PutBE(bad_len, 0, mt::kSpectatorBlockSize - 3u, 2);
+    CHECK(!mt::ParseSpectatorBlock(bad_len).has_value());
+    Bytes bad_voice = p4;
+    PutBE(bad_voice, 0x0Bu, 1u, 2);  // voice_len non-zero breaks gameDataLen + voiceLen + 2 == 0x29D
+    CHECK(!mt::ParseSpectatorBlock(bad_voice).has_value());
+  }
+  {  // Spectator smoothness: RecoverSpectatorRing (sub_8243ADF8 post-step skip)
+    mt::SpectatorRingView r{};
+    r.state = 5u;
+    r.cur_chunk = 10u;
+    r.sub_frame = 0u;
+    r.record_idx = (10u & 3u) * 6u;
+    r.stream_key = 42u;
+    r.stall_frames = mt::kSpectatorSkipGraceFrames - 1u;  // still within grace window
+    r.slot_state[10u & 3u] = 0u;
+    r.slot_state[11u & 3u] = 1u;
+    CHECK(!mt::RecoverSpectatorRing(&r));
+    CHECK(r.cur_chunk == 10u && r.slot_state[11u & 3u] == 1u);
+
+    // At grace threshold: skips missing chunk 10 -> starts buffered chunk 11 immediately.
+    r.stall_frames = mt::kSpectatorSkipGraceFrames;
+    CHECK(mt::RecoverSpectatorRing(&r));
+    CHECK(r.cur_chunk == 11u);
+    CHECK(r.sub_frame == 0u);
+    CHECK(r.record_idx == (11u & 3u) * 6u);
+    CHECK(r.stall_frames == 0u);
+    CHECK(r.slot_state[11u & 3u] == 2u);
+
+    // Picks smallest filled offset when both +2 and +3 are filled.
+    mt::SpectatorRingView r2{};
+    r2.state = 5u;
+    r2.cur_chunk = 20u;
+    r2.stall_frames = mt::kSpectatorSkipGraceFrames;
+    r2.slot_state[20u & 3u] = 0u;
+    r2.slot_state[21u & 3u] = 0u;
+    r2.slot_state[22u & 3u] = 1u;
+    r2.slot_state[23u & 3u] = 1u;
+    CHECK(mt::RecoverSpectatorRing(&r2));
+    CHECK(r2.cur_chunk == 22u);
+    CHECK(r2.slot_state[22u & 3u] == 2u);
+    CHECK(r2.slot_state[23u & 3u] == 1u);
+    CHECK(r2.record_idx == (22u & 3u) * 6u);
+
+    // No-op when no future slot is filled (preserves retail stall_frames > 60 stream-end timeout).
+    mt::SpectatorRingView end_r{};
+    end_r.state = 5u;
+    end_r.cur_chunk = 30u;
+    end_r.stall_frames = 55u;
+    CHECK(!mt::RecoverSpectatorRing(&end_r));
+    CHECK(end_r.cur_chunk == 30u && end_r.stall_frames == 55u);
+
+    // No-op when already playing, or when state != 5 (fighter recording or idle).
+    mt::SpectatorRingView playing{};
+    playing.state = 5u;
+    playing.cur_chunk = 10u;
+    playing.stall_frames = 10u;
+    playing.slot_state[10u & 3u] = 2u;
+    playing.slot_state[11u & 3u] = 1u;
+    CHECK(!mt::RecoverSpectatorRing(&playing));
+
+    mt::SpectatorRingView fighter{};
+    fighter.state = 1u;
+    fighter.cur_chunk = 10u;
+    fighter.stall_frames = 10u;
+    fighter.slot_state[11u & 3u] = 1u;
+    CHECK(!mt::RecoverSpectatorRing(&fighter));
+
+    // Handles uint32_t cur_chunk wraparound cleanly.
+    mt::SpectatorRingView wrap{};
+    wrap.state = 5u;
+    wrap.cur_chunk = 0xFFFFFFFFu;
+    wrap.stall_frames = mt::kSpectatorSkipGraceFrames;
+    wrap.slot_state[3u] = 0u;
+    wrap.slot_state[0u] = 1u;  // chunk 0
+    CHECK(mt::RecoverSpectatorRing(&wrap));
+    CHECK(wrap.cur_chunk == 0u);
+    CHECK(wrap.slot_state[0u] == 2u);
+    CHECK(wrap.record_idx == 0u);
+  }
+  {  // Spectator smoothness: SpectatorPlayTracker (blocks loc_82439720 late-duplicate rewind)
+    mt::SpectatorPlayTracker tr;
+    // Before any chunk has played (e.g. chunk 11 arrived before chunk 10 on stream open), allow out-of-order 10.
+    tr.ObserveStep(5u, 7u, 11u, 1u);
+    CHECK(!tr.ShouldDropLateRewind(5u, 7u, 11u, 1u, 4u, 7u, 10u));
+
+    // Once chunk 10 has played, finishing 10 -> stalling on missing 11: late duplicate of 10 or 9 MUST be dropped.
+    tr.ObserveStep(5u, 7u, 10u, 2u);
+    CHECK(tr.ShouldDropLateRewind(5u, 7u, 11u, 0u, 4u, 7u, 10u));
+    CHECK(tr.ShouldDropLateRewind(5u, 7u, 11u, 0u, 5u, 7u, 9u));
+    // Kind 10 (stream close), forward chunks (>= cur_chunk), wrong stream_key, or currently playing slot are untouched.
+    CHECK(!tr.ShouldDropLateRewind(5u, 7u, 11u, 0u, 10u, 7u, 10u));
+    CHECK(!tr.ShouldDropLateRewind(5u, 7u, 11u, 0u, 4u, 7u, 11u));
+    CHECK(!tr.ShouldDropLateRewind(5u, 7u, 11u, 0u, 4u, 7u, 12u));
+    CHECK(!tr.ShouldDropLateRewind(5u, 7u, 11u, 0u, 4u, 8u, 10u));
+    CHECK(!tr.ShouldDropLateRewind(5u, 7u, 11u, 2u, 4u, 7u, 10u));
+    // Beyond retail's <3 rewind window (e.g. 11 - 8 == 3): retail already ignores it; guard returns false.
+    CHECK(!tr.ShouldDropLateRewind(5u, 7u, 11u, 0u, 4u, 7u, 8u));
+
+    // After skipping missing chunk 11 to play chunk 12, late arrival of 11 when cur_chunk == 13 is also dropped.
+    tr.ObserveStep(5u, 7u, 12u, 2u);
+    CHECK(tr.ShouldDropLateRewind(5u, 7u, 13u, 0u, 4u, 7u, 11u));
+    CHECK(tr.ShouldDropLateRewind(5u, 7u, 13u, 0u, 4u, 7u, 12u));
+
+    // Stream reset (state != 5 or new stream_key) clears history so new match starts fresh.
+    tr.ObserveStep(0u, 7u, 0u, 0u);
+    CHECK(!tr.ShouldDropLateRewind(5u, 7u, 11u, 0u, 4u, 7u, 10u));
+
+    // Wraparound across 0xFFFFFFFF -> 0: chunk 0 played, stalled on chunk 1, late 0xFFFFFFFF must be dropped.
+    tr.ObserveStep(5u, 9u, 0xFFFFFFFFu, 2u);
+    tr.ObserveStep(5u, 9u, 0u, 2u);
+    CHECK(tr.ShouldDropLateRewind(5u, 9u, 1u, 0u, 4u, 9u, 0u));
+    CHECK(tr.ShouldDropLateRewind(5u, 9u, 1u, 0u, 4u, 9u, 0xFFFFFFFFu));
+  }
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

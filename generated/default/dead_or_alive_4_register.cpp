@@ -1,12 +1,12 @@
-//=============================================================================
 // ReXGlue Generated - dead_or_alive_4 Function Registration
-//=============================================================================
 
 #include "dead_or_alive_4_init.h"
-#include <rex/system/function_dispatcher.h>
+#include <rex/kernel/function_dispatcher.h>
+#include <rex/kernel/module.h>
 
 
-void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar) {
+
+void dead_or_alive_4_RegisterFunctions(rex::kernel::IFunctionRegistrar* registrar) {
 
   registrar->SetFunction(0x822F0000, sub_822F0000);
   registrar->SetFunction(0x822F0048, sub_822F0048);
@@ -531,6 +531,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x82334E70, sub_82334E70);
   registrar->SetFunction(0x82334E98, sub_82334E98);
   registrar->SetFunction(0x82334EC0, sub_82334EC0);
+  registrar->SetFunction(0x82334EE0, sub_82334EE0);
   registrar->SetFunction(0x82334EE8, sub_82334EE8);
   registrar->SetFunction(0x82334F60, sub_82334F60);
   registrar->SetFunction(0x82334FE8, sub_82334FE8);
@@ -2479,6 +2480,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x824062A8, sub_824062A8);
   registrar->SetFunction(0x824063E8, sub_824063E8);
   registrar->SetFunction(0x82406458, sub_82406458);
+  registrar->SetFunction(0x82406520, sub_82406520);
   registrar->SetFunction(0x82406530, sub_82406530);
   registrar->SetFunction(0x82406590, sub_82406590);
   registrar->SetFunction(0x824065F8, sub_824065F8);
@@ -3204,7 +3206,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x82450A30, sub_82450A30);
   registrar->SetFunction(0x82450B90, sub_82450B90);
   registrar->SetFunction(0x82450C60, sub_82450C60);
-  registrar->SetFunction(0x82450CA0, sub_82450CA0);
+  registrar->SetFunction(0x82450C88, sub_82450C88);
   registrar->SetFunction(0x82450CB0, sub_82450CB0);
   registrar->SetFunction(0x82450D78, sub_82450D78);
   registrar->SetFunction(0x82450E48, sub_82450E48);
@@ -3705,7 +3707,9 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x824A6108, sub_824A6108);
   registrar->SetFunction(0x824A6158, sub_824A6158);
   registrar->SetFunction(0x824A61A8, sub_824A61A8);
+  registrar->SetFunction(0x824A6210, sub_824A6210);
   registrar->SetFunction(0x824A6218, sub_824A6218);
+  registrar->SetFunction(0x824A6284, sub_824A6284);
   registrar->SetFunction(0x824A6288, sub_824A6288);
   registrar->SetFunction(0x824A6388, sub_824A6388);
   registrar->SetFunction(0x824A63F8, sub_824A63F8);
@@ -3895,6 +3899,8 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x824B1AA0, sub_824B1AA0);
   registrar->SetFunction(0x824B1B30, sub_824B1B30);
   registrar->SetFunction(0x824B1E30, sub_824B1E30);
+  registrar->SetFunction(0x824B1E40, sub_824B1E40);
+  registrar->SetFunction(0x824B1E50, sub_824B1E50);
   registrar->SetFunction(0x824B1E60, sub_824B1E60);
   registrar->SetFunction(0x824B2150, sub_824B2150);
   registrar->SetFunction(0x824B2DC8, sub_824B2DC8);
@@ -4389,6 +4395,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x824E77D8, sub_824E77D8);
   registrar->SetFunction(0x824E79E8, sub_824E79E8);
   registrar->SetFunction(0x824E7B00, sub_824E7B00);
+  registrar->SetFunction(0x824E7B2C, sub_824E7B2C);
   registrar->SetFunction(0x824E7B30, sub_824E7B30);
   registrar->SetFunction(0x824E7B70, sub_824E7B70);
   registrar->SetFunction(0x824E7BA0, sub_824E7BA0);
@@ -5519,6 +5526,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x8255F8F0, sub_8255F8F0);
   registrar->SetFunction(0x8255F9C0, sub_8255F9C0);
   registrar->SetFunction(0x8255FAB8, sub_8255FAB8);
+  registrar->SetFunction(0x8255FB08, sub_8255FB08);
   registrar->SetFunction(0x8255FB10, sub_8255FB10);
   registrar->SetFunction(0x8255FCC8, sub_8255FCC8);
   registrar->SetFunction(0x8255FDD8, sub_8255FDD8);
@@ -5590,6 +5598,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x82567658, sub_82567658);
   registrar->SetFunction(0x82567748, sub_82567748);
   registrar->SetFunction(0x825677F8, sub_825677F8);
+  registrar->SetFunction(0x8256785C, sub_8256785C);
   registrar->SetFunction(0x82567860, sub_82567860);
   registrar->SetFunction(0x82567918, sub_82567918);
   registrar->SetFunction(0x82567978, sub_82567978);
@@ -6219,6 +6228,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x825CB298, sub_825CB298);
   registrar->SetFunction(0x825CB2B0, sub_825CB2B0);
   registrar->SetFunction(0x825CB5B8, sub_825CB5B8);
+  registrar->SetFunction(0x825CBD3C, sub_825CBD3C);
   registrar->SetFunction(0x825CBD40, sub_825CBD40);
   registrar->SetFunction(0x825CC028, sub_825CC028);
   registrar->SetFunction(0x825CC328, sub_825CC328);
@@ -6385,6 +6395,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x825E4A10, sub_825E4A10);
   registrar->SetFunction(0x825E4A28, sub_825E4A28);
   registrar->SetFunction(0x825E4A98, sub_825E4A98);
+  registrar->SetFunction(0x825E4B7C, sub_825E4B7C);
   registrar->SetFunction(0x825E4B80, sub_825E4B80);
   registrar->SetFunction(0x825E4CC0, sub_825E4CC0);
   registrar->SetFunction(0x825E5290, sub_825E5290);
@@ -6459,8 +6470,10 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x825EC1B8, sub_825EC1B8);
   registrar->SetFunction(0x825EC220, sub_825EC220);
   registrar->SetFunction(0x825EC4D8, sub_825EC4D8);
+  registrar->SetFunction(0x825EC4F0, sub_825EC4F0);
   registrar->SetFunction(0x825EC4F8, sub_825EC4F8);
   registrar->SetFunction(0x825EC588, sub_825EC588);
+  registrar->SetFunction(0x825EC5A8, sub_825EC5A8);
   registrar->SetFunction(0x825EC5B0, sub_825EC5B0);
   registrar->SetFunction(0x825EC8F0, sub_825EC8F0);
   registrar->SetFunction(0x825EC9F8, sub_825EC9F8);
@@ -7010,6 +7023,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x8263BE08, sub_8263BE08);
   registrar->SetFunction(0x8263C030, sub_8263C030);
   registrar->SetFunction(0x8263C270, sub_8263C270);
+  registrar->SetFunction(0x8263C28C, sub_8263C28C);
   registrar->SetFunction(0x8263C290, sub_8263C290);
   registrar->SetFunction(0x8263C4A0, sub_8263C4A0);
   registrar->SetFunction(0x8263C518, sub_8263C518);
@@ -7077,6 +7091,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x82644628, sub_82644628);
   registrar->SetFunction(0x826449B0, sub_826449B0);
   registrar->SetFunction(0x82644AC0, sub_82644AC0);
+  registrar->SetFunction(0x82644AE0, sub_82644AE0);
   registrar->SetFunction(0x82644AE8, sub_82644AE8);
   registrar->SetFunction(0x826450F8, sub_826450F8);
   registrar->SetFunction(0x826453A8, sub_826453A8);
@@ -7201,6 +7216,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x826526A8, sub_826526A8);
   registrar->SetFunction(0x826526C0, sub_826526C0);
   registrar->SetFunction(0x826528E8, sub_826528E8);
+  registrar->SetFunction(0x82652AEC, sub_82652AEC);
   registrar->SetFunction(0x82652AF0, sub_82652AF0);
   registrar->SetFunction(0x82652C48, sub_82652C48);
   registrar->SetFunction(0x826534F0, sub_826534F0);
@@ -7669,6 +7685,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x82690EB0, sub_82690EB0);
   registrar->SetFunction(0x82690FA0, sub_82690FA0);
   registrar->SetFunction(0x82691020, sub_82691020);
+  registrar->SetFunction(0x8269107C, sub_8269107C);
   registrar->SetFunction(0x82691080, sub_82691080);
   registrar->SetFunction(0x82691190, sub_82691190);
   registrar->SetFunction(0x826911E0, sub_826911E0);
@@ -7941,7 +7958,9 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x826AE348, sub_826AE348);
   registrar->SetFunction(0x826AE448, sub_826AE448);
   registrar->SetFunction(0x826AE7A8, sub_826AE7A8);
+  registrar->SetFunction(0x826AE7B4, sub_826AE7B4);
   registrar->SetFunction(0x826AE7B8, sub_826AE7B8);
+  registrar->SetFunction(0x826AE7C4, sub_826AE7C4);
   registrar->SetFunction(0x826AE7C8, sub_826AE7C8);
   registrar->SetFunction(0x826AE998, sub_826AE998);
   registrar->SetFunction(0x826AEB50, sub_826AEB50);
@@ -9616,6 +9635,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x82766148, sub_82766148);
   registrar->SetFunction(0x82766248, sub_82766248);
   registrar->SetFunction(0x827662C0, sub_827662C0);
+  registrar->SetFunction(0x82766324, sub_82766324);
   registrar->SetFunction(0x82766328, sub_82766328);
   registrar->SetFunction(0x82766390, sub_82766390);
   registrar->SetFunction(0x82766400, sub_82766400);
@@ -9678,6 +9698,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x8276C450, sub_8276C450);
   registrar->SetFunction(0x8276CD48, sub_8276CD48);
   registrar->SetFunction(0x8276CE88, sub_8276CE88);
+  registrar->SetFunction(0x8276CEA0, sub_8276CEA0);
   registrar->SetFunction(0x8276CEA8, sub_8276CEA8);
   registrar->SetFunction(0x8276D078, sub_8276D078);
   registrar->SetFunction(0x8276D0C8, sub_8276D0C8);
@@ -9876,6 +9897,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x8277E9D0, sub_8277E9D0);
   registrar->SetFunction(0x8277EA38, sub_8277EA38);
   registrar->SetFunction(0x8277EBF8, sub_8277EBF8);
+  registrar->SetFunction(0x8277ED3C, sub_8277ED3C);
   registrar->SetFunction(0x8277ED40, sub_8277ED40);
   registrar->SetFunction(0x8277EFC8, sub_8277EFC8);
   registrar->SetFunction(0x8277F0A8, sub_8277F0A8);
@@ -10291,7 +10313,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x82793D20, sub_82793D20);
   registrar->SetFunction(0x82793EF0, sub_82793EF0);
   registrar->SetFunction(0x82793F48, sub_82793F48);
-  registrar->SetFunction(0x82793F70, sub_82793F70);
+  registrar->SetFunction(0x82793F74, sub_82793F74);
   registrar->SetFunction(0x82793F80, sub_82793F80);
   registrar->SetFunction(0x827941C8, sub_827941C8);
   registrar->SetFunction(0x827941D8, sub_827941D8);
@@ -10804,6 +10826,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x827DAFF0, sub_827DAFF0);
   registrar->SetFunction(0x827DB000, sub_827DB000);
   registrar->SetFunction(0x827DB038, sub_827DB038);
+  registrar->SetFunction(0x827DB04C, sub_827DB04C);
   registrar->SetFunction(0x827DB050, sub_827DB050);
   registrar->SetFunction(0x827DB098, sub_827DB098);
   registrar->SetFunction(0x827DB0E8, sub_827DB0E8);
@@ -10867,6 +10890,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x827DFFE0, sub_827DFFE0);
   registrar->SetFunction(0x827E0048, sub_827E0048);
   registrar->SetFunction(0x827E0068, sub_827E0068);
+  registrar->SetFunction(0x827E007C, sub_827E007C);
   registrar->SetFunction(0x827E0080, sub_827E0080);
   registrar->SetFunction(0x827E00E8, sub_827E00E8);
   registrar->SetFunction(0x827E0110, sub_827E0110);
@@ -11112,6 +11136,16 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x827F45A8, sub_827F45A8);
   registrar->SetFunction(0x827F45B0, sub_827F45B0);
   registrar->SetFunction(0x827F45D0, sub_827F45D0);
+  registrar->SetFunction(0x827F45F0, sub_827F45F0);
+  registrar->SetFunction(0x827F4600, sub_827F4600);
+  registrar->SetFunction(0x827F4610, sub_827F4610);
+  registrar->SetFunction(0x827F4620, sub_827F4620);
+  registrar->SetFunction(0x827F4630, sub_827F4630);
+  registrar->SetFunction(0x827F4640, sub_827F4640);
+  registrar->SetFunction(0x827F4650, sub_827F4650);
+  registrar->SetFunction(0x827F4660, sub_827F4660);
+  registrar->SetFunction(0x827F4670, sub_827F4670);
+  registrar->SetFunction(0x827F4680, sub_827F4680);
   registrar->SetFunction(0x827F4690, sub_827F4690);
   registrar->SetFunction(0x827F46E0, sub_827F46E0);
   registrar->SetFunction(0x827F4780, sub_827F4780);
@@ -11532,6 +11566,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x8281BF30, sub_8281BF30);
   registrar->SetFunction(0x8281C070, sub_8281C070);
   registrar->SetFunction(0x8281C1B0, sub_8281C1B0);
+  registrar->SetFunction(0x8281C24C, sub_8281C24C);
   registrar->SetFunction(0x8281C250, sub_8281C250);
   registrar->SetFunction(0x8281C2C8, sub_8281C2C8);
   registrar->SetFunction(0x8281C2D0, sub_8281C2D0);
@@ -12184,6 +12219,8 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x8287D8C0, sub_8287D8C0);
   registrar->SetFunction(0x8287D910, sub_8287D910);
   registrar->SetFunction(0x8287D918, sub_8287D918);
+  registrar->SetFunction(0x8287D928, sub_8287D928);
+  registrar->SetFunction(0x8287D938, sub_8287D938);
   registrar->SetFunction(0x8287D9B0, sub_8287D9B0);
   registrar->SetFunction(0x8287DA28, sub_8287DA28);
   registrar->SetFunction(0x8287DAD0, sub_8287DAD0);
@@ -12414,7 +12451,9 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x828925D8, sub_828925D8);
   registrar->SetFunction(0x82892670, sub_82892670);
   registrar->SetFunction(0x82892880, sub_82892880);
+  registrar->SetFunction(0x828928D0, sub_828928D0);
   registrar->SetFunction(0x828928D8, sub_828928D8);
+  registrar->SetFunction(0x82892908, sub_82892908);
   registrar->SetFunction(0x82892910, sub_82892910);
   registrar->SetFunction(0x82892948, sub_82892948);
   registrar->SetFunction(0x828929A0, sub_828929A0);
@@ -12519,6 +12558,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x82899228, sub_82899228);
   registrar->SetFunction(0x82899250, sub_82899250);
   registrar->SetFunction(0x82899468, sub_82899468);
+  registrar->SetFunction(0x82899484, sub_82899484);
   registrar->SetFunction(0x82899488, sub_82899488);
   registrar->SetFunction(0x828994B0, sub_828994B0);
   registrar->SetFunction(0x828994B8, sub_828994B8);
@@ -13374,7 +13414,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x8290C340, sub_8290C340);
   registrar->SetFunction(0x8290C360, sub_8290C360);
   registrar->SetFunction(0x8290C4A0, sub_8290C4A0);
-  registrar->SetFunction(0x8290C4E8, sub_8290C4E8);
+  registrar->SetFunction(0x8290C4D0, sub_8290C4D0);
   registrar->SetFunction(0x8290C4F0, sub_8290C4F0);
   registrar->SetFunction(0x8290C4F8, sub_8290C4F8);
   registrar->SetFunction(0x8290C620, sub_8290C620);
@@ -14487,6 +14527,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x82967A58, sub_82967A58);
   registrar->SetFunction(0x82967C20, sub_82967C20);
   registrar->SetFunction(0x82967C78, sub_82967C78);
+  registrar->SetFunction(0x82967C94, sub_82967C94);
   registrar->SetFunction(0x82967C98, sub_82967C98);
   registrar->SetFunction(0x82967D20, sub_82967D20);
   registrar->SetFunction(0x82967EA0, sub_82967EA0);
@@ -14908,6 +14949,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x82987A50, sub_82987A50);
   registrar->SetFunction(0x82987A68, sub_82987A68);
   registrar->SetFunction(0x82987A80, sub_82987A80);
+  registrar->SetFunction(0x82987ABC, sub_82987ABC);
   registrar->SetFunction(0x82987AC0, sub_82987AC0);
   registrar->SetFunction(0x82987B80, sub_82987B80);
   registrar->SetFunction(0x82987B90, sub_82987B90);
@@ -14950,12 +14992,19 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x82989258, sub_82989258);
   registrar->SetFunction(0x82989278, sub_82989278);
   registrar->SetFunction(0x829892A0, sub_829892A0);
+  registrar->SetFunction(0x829892BC, sub_829892BC);
   registrar->SetFunction(0x829892C0, sub_829892C0);
+  registrar->SetFunction(0x829892DC, sub_829892DC);
   registrar->SetFunction(0x829892E0, sub_829892E0);
+  registrar->SetFunction(0x829892FC, sub_829892FC);
   registrar->SetFunction(0x82989300, sub_82989300);
+  registrar->SetFunction(0x8298931C, sub_8298931C);
   registrar->SetFunction(0x82989320, sub_82989320);
+  registrar->SetFunction(0x8298933C, sub_8298933C);
   registrar->SetFunction(0x82989340, sub_82989340);
+  registrar->SetFunction(0x8298935C, sub_8298935C);
   registrar->SetFunction(0x82989360, sub_82989360);
+  registrar->SetFunction(0x829893D8, sub_829893D8);
   registrar->SetFunction(0x829893E0, sub_829893E0);
   registrar->SetFunction(0x829894D8, sub_829894D8);
   registrar->SetFunction(0x82989530, sub_82989530);
@@ -15209,6 +15258,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x82991690, sub_82991690);
   registrar->SetFunction(0x829916F8, sub_829916F8);
   registrar->SetFunction(0x829917A0, sub_829917A0);
+  registrar->SetFunction(0x829917CC, sub_829917CC);
   registrar->SetFunction(0x829917D0, sub_829917D0);
   registrar->SetFunction(0x829917E8, sub_829917E8);
   registrar->SetFunction(0x82991930, sub_82991930);
@@ -15313,11 +15363,17 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x82995D28, sub_82995D28);
   registrar->SetFunction(0x82995D68, sub_82995D68);
   registrar->SetFunction(0x82995DC0, sub_82995DC0);
+  registrar->SetFunction(0x82995DDC, sub_82995DDC);
   registrar->SetFunction(0x82995DE0, sub_82995DE0);
+  registrar->SetFunction(0x82995DFC, sub_82995DFC);
   registrar->SetFunction(0x82995E00, sub_82995E00);
+  registrar->SetFunction(0x82995E1C, sub_82995E1C);
   registrar->SetFunction(0x82995E20, sub_82995E20);
+  registrar->SetFunction(0x82995E3C, sub_82995E3C);
   registrar->SetFunction(0x82995E40, sub_82995E40);
+  registrar->SetFunction(0x82995E5C, sub_82995E5C);
   registrar->SetFunction(0x82995E60, sub_82995E60);
+  registrar->SetFunction(0x82995E7C, sub_82995E7C);
   registrar->SetFunction(0x82995E80, sub_82995E80);
   registrar->SetFunction(0x82995EA8, sub_82995EA8);
   registrar->SetFunction(0x82995ED0, sub_82995ED0);
@@ -15338,9 +15394,13 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x82996BF0, sub_82996BF0);
   registrar->SetFunction(0x82996C58, sub_82996C58);
   registrar->SetFunction(0x82996CC0, sub_82996CC0);
+  registrar->SetFunction(0x82996CD0, sub_82996CD0);
   registrar->SetFunction(0x82996CD8, sub_82996CD8);
+  registrar->SetFunction(0x82996CE8, sub_82996CE8);
   registrar->SetFunction(0x82996CF0, sub_82996CF0);
+  registrar->SetFunction(0x82996D00, sub_82996D00);
   registrar->SetFunction(0x82996D08, sub_82996D08);
+  registrar->SetFunction(0x82996D18, sub_82996D18);
   registrar->SetFunction(0x82996D20, sub_82996D20);
   registrar->SetFunction(0x82996D38, sub_82996D38);
   registrar->SetFunction(0x82996D50, sub_82996D50);
@@ -15543,7 +15603,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x8299E668, sub_8299E668);
   registrar->SetFunction(0x8299E7C8, sub_8299E7C8);
   registrar->SetFunction(0x8299E828, sub_8299E828);
-  registrar->SetFunction(0x8299E8C0, sub_8299E8C0);
+  registrar->SetFunction(0x8299E8B0, sub_8299E8B0);
   registrar->SetFunction(0x8299E8D0, sub_8299E8D0);
   registrar->SetFunction(0x8299E8E0, sub_8299E8E0);
   registrar->SetFunction(0x8299E908, sub_8299E908);
@@ -16173,6 +16233,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x829C17A0, sub_829C17A0);
   registrar->SetFunction(0x829C17F8, sub_829C17F8);
   registrar->SetFunction(0x829C1820, sub_829C1820);
+  registrar->SetFunction(0x829C1848, sub_829C1848);
   registrar->SetFunction(0x829C1850, sub_829C1850);
   registrar->SetFunction(0x829C18E0, sub_829C18E0);
   registrar->SetFunction(0x829C1998, sub_829C1998);
@@ -16187,6 +16248,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x829C2018, sub_829C2018);
   registrar->SetFunction(0x829C20A8, sub_829C20A8);
   registrar->SetFunction(0x829C2138, sub_829C2138);
+  registrar->SetFunction(0x829C2170, sub_829C2170);
   registrar->SetFunction(0x829C2178, sub_829C2178);
   registrar->SetFunction(0x829C21A8, sub_829C21A8);
   registrar->SetFunction(0x829C2250, sub_829C2250);
@@ -16359,6 +16421,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x829C7AA0, sub_829C7AA0);
   registrar->SetFunction(0x829C7B00, sub_829C7B00);
   registrar->SetFunction(0x829C7B10, sub_829C7B10);
+  registrar->SetFunction(0x829C7C1C, sub_829C7C1C);
   registrar->SetFunction(0x829C7C20, sub_829C7C20);
   registrar->SetFunction(0x829C7C88, sub_829C7C88);
   registrar->SetFunction(0x829C7CD8, sub_829C7CD8);
@@ -16434,6 +16497,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x829CA400, sub_829CA400);
   registrar->SetFunction(0x829CA518, sub_829CA518);
   registrar->SetFunction(0x829CA660, sub_829CA660);
+  registrar->SetFunction(0x829CA68C, sub_829CA68C);
   registrar->SetFunction(0x829CA690, sub_829CA690);
   registrar->SetFunction(0x829CA6D0, sub_829CA6D0);
   registrar->SetFunction(0x829CA710, sub_829CA710);
@@ -16514,9 +16578,11 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x829CCCE8, sub_829CCCE8);
   registrar->SetFunction(0x829CCDD8, sub_829CCDD8);
   registrar->SetFunction(0x829CCEC0, sub_829CCEC0);
+  registrar->SetFunction(0x829CCEDC, sub_829CCEDC);
   registrar->SetFunction(0x829CCEE0, sub_829CCEE0);
   registrar->SetFunction(0x829CCF40, sub_829CCF40);
   registrar->SetFunction(0x829CCF50, sub_829CCF50);
+  registrar->SetFunction(0x829CCF6C, sub_829CCF6C);
   registrar->SetFunction(0x829CCF70, sub_829CCF70);
   registrar->SetFunction(0x829CD080, sub_829CD080);
   registrar->SetFunction(0x829CD120, sub_829CD120);
@@ -16755,9 +16821,11 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x829D4878, sub_829D4878);
   registrar->SetFunction(0x829D4898, sub_829D4898);
   registrar->SetFunction(0x829D4900, sub_829D4900);
+  registrar->SetFunction(0x829D4920, sub_829D4920);
   registrar->SetFunction(0x829D4928, sub_829D4928);
   registrar->SetFunction(0x829D4990, sub_829D4990);
   registrar->SetFunction(0x829D49B0, sub_829D49B0);
+  registrar->SetFunction(0x829D49CC, sub_829D49CC);
   registrar->SetFunction(0x829D49D0, sub_829D49D0);
   registrar->SetFunction(0x829D4A50, sub_829D4A50);
   registrar->SetFunction(0x829D4AB8, sub_829D4AB8);
@@ -16797,7 +16865,9 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x829D5830, sub_829D5830);
   registrar->SetFunction(0x829D5848, sub_829D5848);
   registrar->SetFunction(0x829D58B8, sub_829D58B8);
+  registrar->SetFunction(0x829D58E8, sub_829D58E8);
   registrar->SetFunction(0x829D58F0, sub_829D58F0);
+  registrar->SetFunction(0x829D5924, sub_829D5924);
   registrar->SetFunction(0x829D5928, sub_829D5928);
   registrar->SetFunction(0x829D5930, sub_829D5930);
   registrar->SetFunction(0x829D5948, sub_829D5948);
@@ -17299,6 +17369,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x829E4038, sub_829E4038);
   registrar->SetFunction(0x829E4050, sub_829E4050);
   registrar->SetFunction(0x829E4060, sub_829E4060);
+  registrar->SetFunction(0x829E4090, sub_829E4090);
   registrar->SetFunction(0x829E4098, sub_829E4098);
   registrar->SetFunction(0x829E40C8, sub_829E40C8);
   registrar->SetFunction(0x829E40D0, sub_829E40D0);
@@ -17322,6 +17393,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x829E4580, sub_829E4580);
   registrar->SetFunction(0x829E4598, sub_829E4598);
   registrar->SetFunction(0x829E45F8, sub_829E45F8);
+  registrar->SetFunction(0x829E462C, sub_829E462C);
   registrar->SetFunction(0x829E4630, sub_829E4630);
   registrar->SetFunction(0x829E4640, sub_829E4640);
   registrar->SetFunction(0x829E4690, sub_829E4690);
@@ -17535,6 +17607,7 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x829EB3F0, sub_829EB3F0);
   registrar->SetFunction(0x829EB468, sub_829EB468);
   registrar->SetFunction(0x829EB480, sub_829EB480);
+  registrar->SetFunction(0x829EB4A4, sub_829EB4A4);
   registrar->SetFunction(0x829EB4A8, sub_829EB4A8);
   registrar->SetFunction(0x829EB4B8, sub_829EB4B8);
   registrar->SetFunction(0x829EB4E8, sub_829EB4E8);
@@ -18313,7 +18386,6 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x82A13340, sub_82A13340);
   registrar->SetFunction(0x82A1339C, sub_82A1339C);
   registrar->SetFunction(0x82A13460, sub_82A13460);
-  registrar->SetFunction(0x82A13504, sub_82A13504);
   registrar->SetFunction(0x82A1350C, sub_82A1350C);
   registrar->SetFunction(0x82A13530, sub_82A13530);
   registrar->SetFunction(0x82A13558, sub_82A13558);
@@ -23918,3 +23990,5 @@ void dead_or_alive_4_RegisterFunctions(rex::runtime::IModuleRegistrar* registrar
   registrar->SetFunction(0x82B63860, sub_82B63860);
   registrar->SetFunction(0x82B63E80, sub_82B63E80);
 }
+
+

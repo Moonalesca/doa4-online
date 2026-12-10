@@ -11,10 +11,9 @@
 #include <string>
 #include <vector>
 
-#include <rex/cvar.h>
-
 #include "doa4_display.h"
 #include "doa4_hotkeys.h"
+#include "doa4_sdk.h"
 #include "doa4_updater.h"  // Message() only (the app starts checks)
 #include "net/np_rules.h"
 #include "retail/rpo_delay.h"

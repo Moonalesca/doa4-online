@@ -1,6 +1,9 @@
 package wire
 
-import "fmt"
+import (
+	"fmt"
+	"unicode/utf8"
+)
 
 // TCP frame types (WIRE.md W1).
 const (
@@ -34,6 +37,49 @@ const (
 	TypeRoomGone      uint8 = 51
 	TypeReplaced      uint8 = 52
 	TypeMemberCatalog uint8 = 53
+	TypePromoList        uint8 = 60
+	TypePromos           uint8 = 61
+	TypePromoClaim       uint8 = 62
+	TypeMatchStart       uint8 = 70
+	TypeMatchResult      uint8 = 71
+	TypeMatchSettled     uint8 = 72
+	TypeRoomBonusClaim   uint8 = 73
+	TypeEconomyGet       uint8 = 74
+	TypeEconomyState     uint8 = 75
+	TypeEconomyMigrate   uint8 = 76
+	TypeEconomyBuy       uint8 = 77
+	TypeEconomyMilestone uint8 = 78
+	TypeEconomyEquip     uint8 = 79
+)
+
+// Promo flags and claim stages.
+const (
+	PromoFlagPopupPending      uint8 = 1 << 0
+	PromoFlagLobbyPending      uint8 = 1 << 1
+	PromoFlagLobbyFallbackPick uint8 = 1 << 2
+
+	promoFlagsMask uint8 = PromoFlagPopupPending | PromoFlagLobbyPending | PromoFlagLobbyFallbackPick
+
+	PromoStagePopup uint8 = 1
+	PromoStageLobby uint8 = 2
+)
+
+// Match outcomes (MATCH_RESULT), settled statuses (MATCH_SETTLED), and economy flags (ECONOMY_STATE).
+const (
+	MatchOutcomeTeamAWin       uint8 = 1
+	MatchOutcomeTeamBWin       uint8 = 2
+	MatchOutcomeDraw           uint8 = 3
+	MatchOutcomeForfeitByOther uint8 = 4
+	MatchOutcomeForfeitBySelf  uint8 = 5
+
+	MatchStatusSettled  uint8 = 0
+	MatchStatusConflict uint8 = 1
+	MatchStatusTimeout  uint8 = 2
+	MatchStatusForfeit  uint8 = 3
+
+	EconomyFlagMigrated            uint8 = 1 << 0
+	EconomyFlagMigrationEligible   uint8 = 1 << 1
+	EconomyFlagForceClearNewBadges uint8 = 1 << 2
 )
 
 // Bounds from WIRE.md W1.
@@ -47,8 +93,16 @@ const (
 	MaxProps       = 64    // n_props
 	MaxBoardRows   = 10    // rows
 	MaxMembers     = 16    // MEMBERS count
-	MaxSearchRooms = 25    // ROOM_SEARCH max
-	maxU8Count     = 255   // a u8 count WIRE.md bounds by its width only
+	MaxSearchRooms  = 25    // ROOM_SEARCH max
+	MaxPromos       = 8     // PROMOS count
+	MinZackCashPct  uint16 = 100
+	MaxZackCashPct  uint16 = 1000
+	MaxPromoIdLen   = 32
+	MaxPromoTextLen = 512
+	MaxLobbyId      uint8 = 10
+	MaxEconomyBlob        = 16384 // blob16(16384) owned_z / equip_z
+	MaxTeamPlayers        = 2     // MATCH_START team_a / team_b
+	maxU8Count            = 255   // a u8 count WIRE.md bounds by its width only
 )
 
 // decodeWith runs f over b and refuses the whole message on any failure.
@@ -846,6 +900,487 @@ func UnmarshalMemberCatalog(b []byte) (MemberCatalog, error) {
 		r.fixed(m.Sid[:])
 		m.Number = r.u32()
 		m.Catalog = r.blob16("catalog", MaxCatalog)
+		return
+	})
+}
+
+// ---- promos --------------------------------------------------------------------
+
+func isPromoIdByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+func writePromoId(w *wr, s string) {
+	if len(s) < 1 || len(s) > MaxPromoIdLen {
+		w.boundPanic("id", "%d bytes, allowed 1 to %d", len(s), MaxPromoIdLen)
+	}
+	for i := 0; i < len(s); i++ {
+		if !isPromoIdByte(s[i]) {
+			w.boundPanic("id", "invalid byte %#02x", s[i])
+		}
+	}
+	w.u8(uint8(len(s)))
+	w.b = append(w.b, s...)
+}
+
+func readPromoId(r *rd) string {
+	n := int(r.u8())
+	if r.err != nil {
+		return ""
+	}
+	if n < 1 || n > MaxPromoIdLen {
+		r.fail(ErrBound, "id", "%d bytes, allowed 1 to %d", n, MaxPromoIdLen)
+		return ""
+	}
+	p := r.take(n)
+	if r.err != nil {
+		return ""
+	}
+	for _, c := range p {
+		if !isPromoIdByte(c) {
+			r.fail(ErrValue, "id", "invalid byte %#02x", c)
+			return ""
+		}
+	}
+	return string(p)
+}
+
+func writePromoText(w *wr, field, s string) {
+	if len(s) > MaxPromoTextLen {
+		w.boundPanic(field, "%d bytes, at most %d", len(s), MaxPromoTextLen)
+	}
+	if !utf8.ValidString(s) {
+		w.boundPanic(field, "invalid UTF-8")
+	}
+	w.u16(uint16(len(s)))
+	w.b = append(w.b, s...)
+}
+
+func readPromoText(r *rd, field string) string {
+	n := int(r.u16())
+	if r.err != nil {
+		return ""
+	}
+	if n > MaxPromoTextLen {
+		r.fail(ErrBound, field, "%d bytes, at most %d", n, MaxPromoTextLen)
+		return ""
+	}
+	p := r.take(n)
+	if r.err != nil {
+		return ""
+	}
+	if !utf8.Valid(p) {
+		r.fail(ErrValue, field, "invalid UTF-8")
+		return ""
+	}
+	return string(p)
+}
+
+// PromoList is PROMO_LIST (type 60): empty body.
+type PromoList struct{}
+
+func (m PromoList) encode(w *wr)    {}
+func (m PromoList) Marshal() []byte { return encodeStrict(m) }
+func UnmarshalPromoList(b []byte) (PromoList, error) {
+	return decodeWith(b, func(r *rd) (m PromoList) { return })
+}
+
+// PromoItem is one promo entry inside PROMOS.
+type PromoItem struct {
+	Id             string `wire:"id"`
+	Flags          uint8  `wire:"flags"`
+	ZackCash       uint32 `wire:"zack_cash"`
+	LobbyId        uint8  `wire:"lobby_id"`
+	PopupText      string `wire:"popup_text"`
+	NikkiGrantText string `wire:"nikki_grant_text"`
+	NikkiPickText  string `wire:"nikki_pick_text"`
+}
+
+// Promos is PROMOS (type 61): zack_cash_pct | count | items.
+type Promos struct {
+	ZackCashPct uint16      `wire:"zack_cash_pct"`
+	Items       []PromoItem `wire:"items"`
+}
+
+func (m Promos) encode(w *wr) {
+	if m.ZackCashPct < MinZackCashPct || m.ZackCashPct > MaxZackCashPct {
+		w.boundPanic("zack_cash_pct", "%d, allowed %d to %d", m.ZackCashPct, MinZackCashPct, MaxZackCashPct)
+	}
+	w.u16(m.ZackCashPct)
+	w.count("count", len(m.Items), 0, MaxPromos)
+	for _, it := range m.Items {
+		writePromoId(w, it.Id)
+		if it.Flags&^promoFlagsMask != 0 {
+			w.boundPanic("flags", "%#02x, allowed bits 0..2", it.Flags)
+		}
+		w.u8(it.Flags)
+		w.u32(it.ZackCash)
+		if it.LobbyId > MaxLobbyId {
+			w.boundPanic("lobby_id", "%d, at most %d", it.LobbyId, MaxLobbyId)
+		}
+		w.u8(it.LobbyId)
+		writePromoText(w, "popup_text", it.PopupText)
+		writePromoText(w, "nikki_grant_text", it.NikkiGrantText)
+		writePromoText(w, "nikki_pick_text", it.NikkiPickText)
+	}
+}
+
+func (m Promos) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalPromos(b []byte) (Promos, error) {
+	return decodeWith(b, func(r *rd) (m Promos) {
+		m.ZackCashPct = r.u16()
+		if r.err == nil && (m.ZackCashPct < MinZackCashPct || m.ZackCashPct > MaxZackCashPct) {
+			r.fail(ErrValue, "zack_cash_pct", "%d, allowed %d to %d", m.ZackCashPct, MinZackCashPct, MaxZackCashPct)
+		}
+		n := r.count("count", 0, MaxPromos)
+		if n == 0 {
+			return
+		}
+		m.Items = make([]PromoItem, n)
+		for i := range m.Items {
+			it := &m.Items[i]
+			it.Id = readPromoId(r)
+			it.Flags = r.u8()
+			if r.err == nil && it.Flags&^promoFlagsMask != 0 {
+				r.fail(ErrValue, "flags", "%#02x, allowed bits 0..2", it.Flags)
+			}
+			it.ZackCash = r.u32()
+			it.LobbyId = r.u8()
+			if r.err == nil && it.LobbyId > MaxLobbyId {
+				r.fail(ErrValue, "lobby_id", "%d, at most %d", it.LobbyId, MaxLobbyId)
+			}
+			it.PopupText = readPromoText(r, "popup_text")
+			it.NikkiGrantText = readPromoText(r, "nikki_grant_text")
+			it.NikkiPickText = readPromoText(r, "nikki_pick_text")
+		}
+		return
+	})
+}
+
+// PromoClaim is PROMO_CLAIM (type 62): id | stage | lobby_id.
+type PromoClaim struct {
+	Id      string `wire:"id"`
+	Stage   uint8  `wire:"stage"`
+	LobbyId uint8  `wire:"lobby_id"`
+}
+
+func (m PromoClaim) encode(w *wr) {
+	writePromoId(w, m.Id)
+	if m.Stage != PromoStagePopup && m.Stage != PromoStageLobby {
+		w.boundPanic("stage", "%d, allowed %d or %d", m.Stage, PromoStagePopup, PromoStageLobby)
+	}
+	w.u8(m.Stage)
+	if m.LobbyId > MaxLobbyId {
+		w.boundPanic("lobby_id", "%d, at most %d", m.LobbyId, MaxLobbyId)
+	}
+	w.u8(m.LobbyId)
+}
+
+func (m PromoClaim) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalPromoClaim(b []byte) (PromoClaim, error) {
+	return decodeWith(b, func(r *rd) (m PromoClaim) {
+		m.Id = readPromoId(r)
+		m.Stage = r.u8()
+		if r.err == nil && m.Stage != PromoStagePopup && m.Stage != PromoStageLobby {
+			r.fail(ErrValue, "stage", "%d, allowed %d or %d", m.Stage, PromoStagePopup, PromoStageLobby)
+		}
+		m.LobbyId = r.u8()
+		if r.err == nil && m.LobbyId > MaxLobbyId {
+			r.fail(ErrValue, "lobby_id", "%d, at most %d", m.LobbyId, MaxLobbyId)
+		}
+		return
+	})
+}
+
+// ---- match attestation & economy (proto 3) -------------------------------------
+
+func writeTeamXuids(w *wr, field string, xs []uint64) {
+	w.count(field, len(xs), 1, MaxTeamPlayers)
+	for _, x := range xs {
+		w.u64(x)
+	}
+}
+
+func readTeamXuids(r *rd, field string) []uint64 {
+	n := r.count(field, 1, MaxTeamPlayers)
+	if n == 0 {
+		return nil
+	}
+	xs := make([]uint64, n)
+	for i := range xs {
+		xs[i] = r.u64()
+	}
+	return xs
+}
+
+// MatchStart is MATCH_START (type 70).
+type MatchStart struct {
+	Sid      [8]byte  `wire:"sid"`
+	MatchSeq uint32   `wire:"match_seq"`
+	Track    uint8    `wire:"track"`
+	Mode     uint8    `wire:"mode"`
+	Rounds   uint8    `wire:"rounds"`
+	TeamA    []uint64 `wire:"team_a"`
+	TeamB    []uint64 `wire:"team_b"`
+}
+
+func (m MatchStart) encode(w *wr) {
+	w.raw(m.Sid[:])
+	w.u32(m.MatchSeq)
+	w.u8(m.Track)
+	w.u8(m.Mode)
+	w.u8(m.Rounds)
+	writeTeamXuids(w, "team_a", m.TeamA)
+	writeTeamXuids(w, "team_b", m.TeamB)
+}
+
+func (m MatchStart) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalMatchStart(b []byte) (MatchStart, error) {
+	return decodeWith(b, func(r *rd) (m MatchStart) {
+		r.fixed(m.Sid[:])
+		m.MatchSeq = r.u32()
+		m.Track = r.u8()
+		m.Mode = r.u8()
+		m.Rounds = r.u8()
+		m.TeamA = readTeamXuids(r, "team_a")
+		m.TeamB = readTeamXuids(r, "team_b")
+		return
+	})
+}
+
+// MatchResult is MATCH_RESULT (type 71).
+type MatchResult struct {
+	Sid      [8]byte `wire:"sid"`
+	MatchSeq uint32  `wire:"match_seq"`
+	Outcome  uint8   `wire:"outcome"`
+}
+
+func (m MatchResult) encode(w *wr) {
+	w.raw(m.Sid[:])
+	w.u32(m.MatchSeq)
+	w.u8(m.Outcome)
+}
+
+func (m MatchResult) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalMatchResult(b []byte) (MatchResult, error) {
+	return decodeWith(b, func(r *rd) (m MatchResult) {
+		r.fixed(m.Sid[:])
+		m.MatchSeq = r.u32()
+		m.Outcome = r.u8()
+		return
+	})
+}
+
+// MatchSettled is MATCH_SETTLED (type 72). MatchSeq is 0 for ROOM_BONUS_CLAIM.
+type MatchSettled struct {
+	Sid       [8]byte `wire:"sid"`
+	MatchSeq  uint32  `wire:"match_seq"`
+	Track     uint8   `wire:"track"`
+	Status    uint8   `wire:"status"`
+	NewGp     int64   `wire:"new_gp"`
+	GpDelta   int64   `wire:"gp_delta"`
+	NewCash   uint64  `wire:"new_cash"`
+	CashDelta uint64  `wire:"cash_delta"`
+}
+
+func (m MatchSettled) encode(w *wr) {
+	w.raw(m.Sid[:])
+	w.u32(m.MatchSeq)
+	w.u8(m.Track)
+	w.u8(m.Status)
+	w.i64(m.NewGp)
+	w.i64(m.GpDelta)
+	w.u64(m.NewCash)
+	w.u64(m.CashDelta)
+}
+
+func (m MatchSettled) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalMatchSettled(b []byte) (MatchSettled, error) {
+	return decodeWith(b, func(r *rd) (m MatchSettled) {
+		r.fixed(m.Sid[:])
+		m.MatchSeq = r.u32()
+		m.Track = r.u8()
+		m.Status = r.u8()
+		m.NewGp = r.i64()
+		m.GpDelta = r.i64()
+		m.NewCash = r.u64()
+		m.CashDelta = r.u64()
+		return
+	})
+}
+
+// RoomBonusClaim is ROOM_BONUS_CLAIM (type 73).
+type RoomBonusClaim struct {
+	Sid    [8]byte `wire:"sid"`
+	Track  uint8   `wire:"track"`
+	Mode   uint8   `wire:"mode"`
+	Rounds uint8   `wire:"rounds"`
+}
+
+func (m RoomBonusClaim) encode(w *wr) {
+	w.raw(m.Sid[:])
+	w.u8(m.Track)
+	w.u8(m.Mode)
+	w.u8(m.Rounds)
+}
+
+func (m RoomBonusClaim) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalRoomBonusClaim(b []byte) (RoomBonusClaim, error) {
+	return decodeWith(b, func(r *rd) (m RoomBonusClaim) {
+		r.fixed(m.Sid[:])
+		m.Track = r.u8()
+		m.Mode = r.u8()
+		m.Rounds = r.u8()
+		return
+	})
+}
+
+// EconomyGet is ECONOMY_GET (type 74): empty body.
+type EconomyGet struct{}
+
+func (m EconomyGet) encode(w *wr)    {}
+func (m EconomyGet) Marshal() []byte { return encodeStrict(m) }
+func UnmarshalEconomyGet(b []byte) (EconomyGet, error) {
+	return decodeWith(b, func(r *rd) (m EconomyGet) { return })
+}
+
+// EconomyState is ECONOMY_STATE (type 75).
+type EconomyState struct {
+	Req          uint32 `wire:"req"`
+	Flags        uint8  `wire:"flags"`
+	ResetEpoch   uint32 `wire:"reset_epoch"`
+	Gp0e         int64  `wire:"gp_0e"`
+	Gp0f         int64  `wire:"gp_0f"`
+	ZackCash     uint64 `wire:"zack_cash"`
+	PlaytimeSec  uint64 `wire:"playtime_sec"`
+	MilestoneSec uint64 `wire:"milestone_sec"`
+	OwnedZ       []byte `wire:"owned_z"`
+	EquipZ       []byte `wire:"equip_z"`
+}
+
+func (m EconomyState) encode(w *wr) {
+	w.u32(m.Req)
+	w.u8(m.Flags)
+	w.u32(m.ResetEpoch)
+	w.i64(m.Gp0e)
+	w.i64(m.Gp0f)
+	w.u64(m.ZackCash)
+	w.u64(m.PlaytimeSec)
+	w.u64(m.MilestoneSec)
+	w.blob16("owned_z", m.OwnedZ, MaxEconomyBlob)
+	w.blob16("equip_z", m.EquipZ, MaxEconomyBlob)
+}
+
+func (m EconomyState) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalEconomyState(b []byte) (EconomyState, error) {
+	return decodeWith(b, func(r *rd) (m EconomyState) {
+		m.Req = r.u32()
+		m.Flags = r.u8()
+		m.ResetEpoch = r.u32()
+		m.Gp0e = r.i64()
+		m.Gp0f = r.i64()
+		m.ZackCash = r.u64()
+		m.PlaytimeSec = r.u64()
+		m.MilestoneSec = r.u64()
+		m.OwnedZ = r.blob16("owned_z", MaxEconomyBlob)
+		m.EquipZ = r.blob16("equip_z", MaxEconomyBlob)
+		return
+	})
+}
+
+// EconomyMigrate is ECONOMY_MIGRATE (type 76).
+type EconomyMigrate struct {
+	ZackCash     uint64 `wire:"zack_cash"`
+	PlaytimeSec  uint64 `wire:"playtime_sec"`
+	MilestoneSec uint64 `wire:"milestone_sec"`
+	OwnedZ       []byte `wire:"owned_z"`
+	EquipZ       []byte `wire:"equip_z"`
+}
+
+func (m EconomyMigrate) encode(w *wr) {
+	w.u64(m.ZackCash)
+	w.u64(m.PlaytimeSec)
+	w.u64(m.MilestoneSec)
+	w.blob16("owned_z", m.OwnedZ, MaxEconomyBlob)
+	w.blob16("equip_z", m.EquipZ, MaxEconomyBlob)
+}
+
+func (m EconomyMigrate) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalEconomyMigrate(b []byte) (EconomyMigrate, error) {
+	return decodeWith(b, func(r *rd) (m EconomyMigrate) {
+		m.ZackCash = r.u64()
+		m.PlaytimeSec = r.u64()
+		m.MilestoneSec = r.u64()
+		m.OwnedZ = r.blob16("owned_z", MaxEconomyBlob)
+		m.EquipZ = r.blob16("equip_z", MaxEconomyBlob)
+		return
+	})
+}
+
+// EconomyBuy is ECONOMY_BUY (type 77).
+type EconomyBuy struct {
+	Cost          uint64 `wire:"cost"`
+	IsFreeStarter uint8  `wire:"is_free_starter"`
+	OwnedZ        []byte `wire:"owned_z"`
+}
+
+func (m EconomyBuy) encode(w *wr) {
+	w.u64(m.Cost)
+	w.u8(m.IsFreeStarter)
+	w.blob16("owned_z", m.OwnedZ, MaxEconomyBlob)
+}
+
+func (m EconomyBuy) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalEconomyBuy(b []byte) (EconomyBuy, error) {
+	return decodeWith(b, func(r *rd) (m EconomyBuy) {
+		m.Cost = r.u64()
+		m.IsFreeStarter = r.u8()
+		m.OwnedZ = r.blob16("owned_z", MaxEconomyBlob)
+		return
+	})
+}
+
+// EconomyMilestone is ECONOMY_MILESTONE (type 78).
+type EconomyMilestone struct {
+	OwnedZ []byte `wire:"owned_z"`
+}
+
+func (m EconomyMilestone) encode(w *wr) {
+	w.blob16("owned_z", m.OwnedZ, MaxEconomyBlob)
+}
+
+func (m EconomyMilestone) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalEconomyMilestone(b []byte) (EconomyMilestone, error) {
+	return decodeWith(b, func(r *rd) (m EconomyMilestone) {
+		m.OwnedZ = r.blob16("owned_z", MaxEconomyBlob)
+		return
+	})
+}
+
+// EconomyEquip is ECONOMY_EQUIP (type 79).
+type EconomyEquip struct {
+	EquipZ []byte `wire:"equip_z"`
+}
+
+func (m EconomyEquip) encode(w *wr) {
+	w.blob16("equip_z", m.EquipZ, MaxEconomyBlob)
+}
+
+func (m EconomyEquip) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalEconomyEquip(b []byte) (EconomyEquip, error) {
+	return decodeWith(b, func(r *rd) (m EconomyEquip) {
+		m.EquipZ = r.blob16("equip_z", MaxEconomyBlob)
 		return
 	})
 }

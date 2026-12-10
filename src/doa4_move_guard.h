@@ -106,6 +106,95 @@ inline bool Guarded(Id kind) { return kind == Id::kPastTable || kind == Id::kCom
 // with 0 without running, which is its own "nothing to add" exit (no event posted).
 inline bool AnswersDamage(const Lookup& l) { return (l.type == 10 || l.type == 11) && Guarded(l.kind); }
 
+// Extra guest-bug guards for sub_82504500 (fighter_GetReactionStunFrames) and sub_82322120 (cam_StepViewCycleOnPadButton).
+inline constexpr uint32_t kHitInfoBase = 0x8310195Cu;
+inline constexpr uint32_t kHitInfoStride = 0x250u;
+inline constexpr uint32_t kHitIdxOffset = 0u;      // 0x8310195C: u8 hit index (1-based; 0 underflows to -1 -> pcVar2[-1])
+inline constexpr uint32_t kHitKindOffset = 4u;     // 0x83101960: u8 hit kind (0x0E = slot hit-table path)
+inline constexpr uint32_t kHitSubOffset = 6u;      // 0x83101962: u8 sub-record index (*0x20 + 4)
+inline constexpr uint32_t kHitSlotOffset = 0x11u;  // 0x8310196D: u8 fighter load slot (0..3)
+inline constexpr uint32_t kHitSlotsTable = 0x830AD880u;  // 0x830AD870 + 0x10 (per-slot hit table pointer, stride 0x84)
+
+// Returns true when sub_82504500 would perform a signed underflow read (pcVar2[-1] when hit_idx == 0)
+// or dereference an out-of-bounds/null 0x830AD880[slot] hit-list pointer in move types 7/8/9/15 (hit_kind == 0x0E).
+template <class Mem>
+bool AnswersDamageExtra(const Mem& mem, uint32_t player, uint8_t move_type) {
+  if (player >= kPlayers) return false;
+  const uint32_t hit = kHitInfoBase + player * kHitInfoStride;
+  const uint8_t hit_idx = mem(hit + kHitIdxOffset);
+  if (move_type == 10 || move_type == 11) {
+    return hit_idx == 0;
+  }
+  if (move_type == 7 || move_type == 8 || move_type == 9 || move_type == 15) {
+    if (mem(hit + kHitKindOffset) != 0x0Eu) return false;
+    const uint8_t slot = mem(hit + kHitSlotOffset);
+    if (slot >= kSlotCount) return true;
+    const uint32_t table = detail::Be32(mem, kHitSlotsTable + uint32_t(slot) * kSlotSize);
+    if (table == 0) return true;
+    const uint32_t list = detail::Be32(mem, table + uint32_t(mem(hit + kHitSubOffset)) * 0x20u + 4u);
+    if (list == 0) return true;
+    return hit_idx == 0;
+  }
+  return false;
+}
+
+// sub_82322120 (cam_StepViewCycleOnPadButton): in Watch / AI-vs-AI modes (0x0F, 0x10), if all four human-controller
+// bytes at 0x830B8C84..87 are 0, loc_823221FC loads an uninitialized stack word 80(r1) and indexes 0x830366E8 + r7*44.
+inline constexpr uint32_t kGameModeAddr = 0x82FCC93Bu;
+inline constexpr uint32_t kHumanFlagsAddr = 0x830B8C84u;
+
+inline bool CamCycleHasNoHumanPad(uint8_t mode, const uint8_t human_flags[4]) {
+  if (mode != 0x0Fu && mode != 0x10u) return false;
+  return human_flags[0] == 0 && human_flags[1] == 0 && human_flags[2] == 0 && human_flags[3] == 0;
+}
+
+// sub_8250A7B0 (fighter_PlaceAfterReaction): places an entering Tag partner at the stage edge in move 0x3B / 0xEC
+// (state flag 0x1D) and sets 0x82FCC93E = 1 until that move exits. On multi-tier non-Tag stages unlocked by
+// doa4_tag_all_stages (e.g. DOATEC Great Hall), the outgoing fighter can leave stage-fall / stage-transition state
+// behind on the side slot:
+// - 0x83033B94 + side*0x9C (stage fall sub-state 0/1/2): when nonzero, sub_82424B98 skips move 0x3B jump-in physics,
+//   freezing the incoming fighter forever while 0x82FCC93E stays 1 (timer stopped, Start menu disabled, enemy idling).
+// - 0x831019EC + side*0x250 (stage-edge / transition state): when nonzero, sub_82510EF8 skips sub_82511C40 so move
+//   0x3B cannot exit.
+// - 0x831019F1 + side*0x250 (ground-check bypass): when nonzero, sub_824275B8 skips landing.
+// - 0x83101660 (be32 stage-transition active side, 0xFFFFFFFF = none): when equal to side (0 or 1), sub_824275B8 skips
+//   landing, and during Tag-KO entry (phase 1) sub_824F74C0 does not run to advance it.
+// Official Tag stages never set these fields, so clearing them on the entering side is a no-op there and deterministic
+// across peers (all four live in the rollback/netplay state image).
+inline constexpr uint32_t kStageFallOffset = 0x54u;          // 0x83033B94 + side * 0x9C
+inline constexpr uint32_t kStageEdgeAddr = 0x831019ECu;      // + side * 0x250
+inline constexpr uint32_t kGroundBypassAddr = 0x831019F1u;   // + side * 0x250
+inline constexpr uint32_t kStageTransSideAddr = 0x83101660u; // be32: 0/1 = active side, 0xFFFFFFFF = none
+
+template <class Mem, class Put>
+bool ClearStaleStageTransitionForTagEntry(const Mem& mem, Put put, uint32_t side) {
+  if (side >= 2u) return false;
+  bool cleared = false;
+  const uint32_t fall_addr = kFighters + side * kFighterSize + kStageFallOffset;
+  if (mem(fall_addr) != 0) {
+    put(fall_addr, uint8_t(0));
+    cleared = true;
+  }
+  const uint32_t edge_addr = kStageEdgeAddr + side * kHitInfoStride;
+  if (mem(edge_addr) != 0) {
+    put(edge_addr, uint8_t(0));
+    cleared = true;
+  }
+  const uint32_t bypass_addr = kGroundBypassAddr + side * kHitInfoStride;
+  if (mem(bypass_addr) != 0) {
+    put(bypass_addr, uint8_t(0));
+    cleared = true;
+  }
+  if (detail::Be32(mem, kStageTransSideAddr) == side) {
+    put(kStageTransSideAddr + 0, uint8_t(0xFF));
+    put(kStageTransSideAddr + 1, uint8_t(0xFF));
+    put(kStageTransSideAddr + 2, uint8_t(0xFF));
+    put(kStageTransSideAddr + 3, uint8_t(0xFF));
+    cleared = true;
+  }
+  return cleared;
+}
+
 // The empty record in a block of kEmptyBlockSize guest bytes: put(address, byte) writes one guest byte.
 template <class Put>
 void FillEmptyRecord(uint32_t block, Put put) {

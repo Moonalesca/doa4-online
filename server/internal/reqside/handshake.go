@@ -300,16 +300,22 @@ func refuse(conn net.Conn, seq uint32, code uint8, text string) error {
 	return fmt.Errorf("%w: code %d", ErrRefused, code)
 }
 
+// configuredBuild looks up the first entry in cfg.Builds matching id.
+func configuredBuild(cfg Config, id string) (Build, bool) {
+	for _, b := range cfg.Builds {
+		if b.Id == id {
+			return b, true
+		}
+	}
+	return Build{}, false
+}
+
 // served reports whether cfg serves the build id: listed in Builds (the first
 // entry with that id decides) with an empty RefuseText. The handshake and the
 // serve loop's refusal answer (refuseReply) both ask it.
 func served(cfg Config, id string) bool {
-	for _, b := range cfg.Builds {
-		if b.Id == id {
-			return b.RefuseText == ""
-		}
-	}
-	return false
+	b, ok := configuredBuild(cfg, id)
+	return ok && b.RefuseText == ""
 }
 
 func handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
@@ -331,19 +337,19 @@ func handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: HELLO: %v", ErrMalformed, err)
 	}
+	// Check configured retired-build refuse_text before proto mismatch so
+	// retired builds receive their update message instead of RefuseProto.
+	b, listed := configuredBuild(cfg, hello.BuildId)
+	if listed && b.RefuseText != "" {
+		return nil, refuse(conn, 1, RefuseBuild, b.RefuseText)
+	}
 	if hello.Proto != wire.Proto {
 		return nil, refuse(conn, 1, RefuseProto, textProto)
 	}
-	if !served(cfg, hello.BuildId) {
+	if !listed {
 		text := cfg.UnknownBuildText
 		if text == "" {
 			text = DefaultUnknownBuildText
-		}
-		for _, b := range cfg.Builds {
-			if b.Id == hello.BuildId { // listed with a refuse text
-				text = b.RefuseText
-				break
-			}
 		}
 		return nil, refuse(conn, 1, RefuseBuild, text)
 	}
