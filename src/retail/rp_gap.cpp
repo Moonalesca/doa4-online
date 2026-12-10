@@ -32,13 +32,15 @@
 #include <mutex>
 #include <string>
 
-#include <fmt/format.h>
-#include <rex/logging.h>
+#include <rex/kernel/function_dispatcher.h>
+#include <rex/kernel/module.h>
+#include <rex/kernel/object/module_object.h>
+#include <rex/kernel/object/object_table.h>
+#include <rex/kernel/title_runtime.h>
 #include <rex/ppc/context.h>
-#include <rex/system/function_dispatcher.h>
-#include <rex/system/kernel_state.h>
 
-#include "generated/default/dead_or_alive_4_init.h"
+#include "../doa4_sdk.h"
+#include "generated/default/dead_or_alive_4_funcs.h"
 
 namespace {
 
@@ -67,24 +69,11 @@ REX_FUNC(rp_sub_82406520) {
 	return;
 }
 
-// 0x82450C88, 0x18 bytes: r3 = *r3; non-zero: tail call sub_82450CA0; zero: return 0x80004003 (chosen by sub_8244FA70)
+// 0x82450C88, 0x18 bytes: generated directly in v0.13 codegen (loc_82450CA0 is inlined in sub_82450C88)
 REX_FUNC(rp_sub_82450C88) {
 	REX_FUNC_PROLOGUE();
 	Entered(1, "sub_82450C88", ctx);
-	// lwz r3,0(r3)
-	ctx.r3.u64 = REX_LOAD_U32(ctx.r3.u32 + 0);
-	// cmplwi cr6,r3,0
-	ctx.cr6.compare<uint32_t>(ctx.r3.u32, 0, ctx.xer);
-	// bne cr6,0x82450ca0
-	if (!ctx.cr6.eq) {
-		sub_82450CA0(ctx, base);
-		return;
-	}
-	// lis r3,-32768
-	ctx.r3.s64 = -2147483648;
-	// ori r3,r3,16387
-	ctx.r3.u64 = ctx.r3.u64 | 16387;
-	// blr 
+	sub_82450C88(ctx, base);
 	return;
 }
 
@@ -279,7 +268,7 @@ REX_FUNC(rp_sub_8287D928) {
 	ctx.r11.s64 = ctx.r11.s64 + 20384;
 	// lvx128 v1,r0,r11
 	ea = (ctx.r11.u32) & ~0xF;
-	simde_mm_store_si128((simde__m128i*)ctx.v1.u8, simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR(ea)), simde_mm_load_si128((simde__m128i*)VectorMaskL)));
+	simde_mm_store_si128((simde__m128i*)ctx.v1.u8, simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR(ea)), simde_mm_load_si128((simde__m128i*)kVectorMaskL)));
 	// b 0x8287d758
 	sub_8287D758(ctx, base);
 	return;
@@ -320,93 +309,69 @@ REX_FUNC(rp_sub_8287D938) {
 	ctx.r11.s64 = ctx.r11.s64 + 20384;
 	// lvx128 v0,r0,r11
 	ea = (ctx.r11.u32) & ~0xF;
-	simde_mm_store_si128((simde__m128i*)ctx.v0.u8, simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR(ea)), simde_mm_load_si128((simde__m128i*)VectorMaskL)));
+	simde_mm_store_si128((simde__m128i*)ctx.v0.u8, simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR(ea)), simde_mm_load_si128((simde__m128i*)kVectorMaskL)));
 	// lis r11,-32254
 	ctx.r11.s64 = -2113798144;
 	// addi r11,r11,20544
 	ctx.r11.s64 = ctx.r11.s64 + 20544;
 	// lvx128 v13,r0,r11
 	ea = (ctx.r11.u32) & ~0xF;
-	simde_mm_store_si128((simde__m128i*)ctx.v13.u8, simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR(ea)), simde_mm_load_si128((simde__m128i*)VectorMaskL)));
+	simde_mm_store_si128((simde__m128i*)ctx.v13.u8, simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR(ea)), simde_mm_load_si128((simde__m128i*)kVectorMaskL)));
 	// lis r11,-32254
 	ctx.r11.s64 = -2113798144;
 	// addi r11,r11,20288
 	ctx.r11.s64 = ctx.r11.s64 + 20288;
 	// lvx128 v7,r0,r11
 	ea = (ctx.r11.u32) & ~0xF;
-	simde_mm_store_si128((simde__m128i*)ctx.v7.u8, simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR(ea)), simde_mm_load_si128((simde__m128i*)VectorMaskL)));
+	simde_mm_store_si128((simde__m128i*)ctx.v7.u8, simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR(ea)), simde_mm_load_si128((simde__m128i*)kVectorMaskL)));
 	// addi r11,r1,-16
 	ctx.r11.s64 = ctx.r1.s64 + -16;
 	// lvx128 v11,r0,r11
 	ea = (ctx.r11.u32) & ~0xF;
-	simde_mm_store_si128((simde__m128i*)ctx.v11.u8, simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR(ea)), simde_mm_load_si128((simde__m128i*)VectorMaskL)));
+	simde_mm_store_si128((simde__m128i*)ctx.v11.u8, simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR(ea)), simde_mm_load_si128((simde__m128i*)kVectorMaskL)));
 	// lis r11,-32254
 	ctx.r11.s64 = -2113798144;
 	// vperm v0,v11,v11,v0
-	simde_mm_store_si128((simde__m128i*)ctx.v0.u8, rex::ppc::simde_mm_perm_epi8_(simde_mm_load_si128((simde__m128i*)ctx.v11.u8), simde_mm_load_si128((simde__m128i*)ctx.v11.u8), simde_mm_load_si128((simde__m128i*)ctx.v0.u8)));
+	simde_mm_store_si128((simde__m128i*)ctx.v0.u8, rex::ppc::simd::PermuteBytes(simde_mm_load_si128((simde__m128i*)ctx.v11.u8), simde_mm_load_si128((simde__m128i*)ctx.v11.u8), simde_mm_load_si128((simde__m128i*)ctx.v0.u8)));
 	// addi r11,r11,20272
 	ctx.r11.s64 = ctx.r11.s64 + 20272;
 	// vcfux v11,v0,0
-	ctx.fpscr.enableFlushMode();
-	simde_mm_store_ps(ctx.v11.f32, rex::ppc::simde_mm_cvtepu32_ps_(simde_mm_load_si128((simde__m128i*)ctx.v0.u32)));
+	ctx.fpscr.EnableFlushMode();
+	simde_mm_store_ps(ctx.v11.f32, rex::ppc::simd::Convert<f32, u32>(simde_mm_load_si128((simde__m128i*)ctx.v0.u32)));
 	// vspltw v0,v12,3
 	simde_mm_store_si128((simde__m128i*)ctx.v0.u32, simde_mm_shuffle_epi32(simde_mm_load_si128((simde__m128i*)ctx.v12.u32), 0x0));
 	// vmulfp128 v13,v11,v13
 	simde_mm_store_ps(ctx.v13.f32, simde_mm_mul_ps(simde_mm_load_ps(ctx.v11.f32), simde_mm_load_ps(ctx.v13.f32)));
 	// vperm v12,v13,v0,v7
-	simde_mm_store_si128((simde__m128i*)ctx.v12.u8, rex::ppc::simde_mm_perm_epi8_(simde_mm_load_si128((simde__m128i*)ctx.v13.u8), simde_mm_load_si128((simde__m128i*)ctx.v0.u8), simde_mm_load_si128((simde__m128i*)ctx.v7.u8)));
+	simde_mm_store_si128((simde__m128i*)ctx.v12.u8, rex::ppc::simd::PermuteBytes(simde_mm_load_si128((simde__m128i*)ctx.v13.u8), simde_mm_load_si128((simde__m128i*)ctx.v0.u8), simde_mm_load_si128((simde__m128i*)ctx.v7.u8)));
 	// stvx v12,r0,r4
 	ea = (ctx.r4.u32) & ~0xF;
-	simde_mm_store_si128((simde__m128i*)REX_RAW_ADDR(ea), simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*)ctx.v12.u8), simde_mm_load_si128((simde__m128i*)VectorMaskL)));
+	simde_mm_store_si128((simde__m128i*)REX_RAW_ADDR(ea), simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*)ctx.v12.u8), simde_mm_load_si128((simde__m128i*)kVectorMaskL)));
 	// lvx128 v7,r0,r11
 	ea = (ctx.r11.u32) & ~0xF;
-	simde_mm_store_si128((simde__m128i*)ctx.v7.u8, simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR(ea)), simde_mm_load_si128((simde__m128i*)VectorMaskL)));
+	simde_mm_store_si128((simde__m128i*)ctx.v7.u8, simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR(ea)), simde_mm_load_si128((simde__m128i*)kVectorMaskL)));
 	// vperm v0,v13,v0,v7
-	simde_mm_store_si128((simde__m128i*)ctx.v0.u8, rex::ppc::simde_mm_perm_epi8_(simde_mm_load_si128((simde__m128i*)ctx.v13.u8), simde_mm_load_si128((simde__m128i*)ctx.v0.u8), simde_mm_load_si128((simde__m128i*)ctx.v7.u8)));
+	simde_mm_store_si128((simde__m128i*)ctx.v0.u8, rex::ppc::simd::PermuteBytes(simde_mm_load_si128((simde__m128i*)ctx.v13.u8), simde_mm_load_si128((simde__m128i*)ctx.v0.u8), simde_mm_load_si128((simde__m128i*)ctx.v7.u8)));
 	// stvx v0,r0,r10
 	ea = (ctx.r10.u32) & ~0xF;
-	simde_mm_store_si128((simde__m128i*)REX_RAW_ADDR(ea), simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*)ctx.v0.u8), simde_mm_load_si128((simde__m128i*)VectorMaskL)));
+	simde_mm_store_si128((simde__m128i*)REX_RAW_ADDR(ea), simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*)ctx.v0.u8), simde_mm_load_si128((simde__m128i*)kVectorMaskL)));
 	// blr 
 	return;
 }
 
-// 0x8290C4D0, 0x18 bytes: *(r3+16)+356 == 0 ? tail call sub_8290C4E8 : return *(r3+4) (held in .rdata 0x8202AB6C)
+// 0x8290C4D0, 0x18 bytes: generated directly in v0.13 codegen (loc_8290C4E8 is inlined in sub_8290C4D0)
 REX_FUNC(rp_sub_8290C4D0) {
 	REX_FUNC_PROLOGUE();
 	Entered(16, "sub_8290C4D0", ctx);
-	// lwz r11,16(r3)
-	ctx.r11.u64 = REX_LOAD_U32(ctx.r3.u32 + 16);
-	// lbz r11,356(r11)
-	ctx.r11.u64 = REX_LOAD_U8(ctx.r11.u32 + 356);
-	// cmplwi r11,0
-	ctx.cr0.compare<uint32_t>(ctx.r11.u32, 0, ctx.xer);
-	// beq 0x8290c4e8
-	if (ctx.cr0.eq) {
-		sub_8290C4E8(ctx, base);
-		return;
-	}
-	// lwz r3,4(r3)
-	ctx.r3.u64 = REX_LOAD_U32(ctx.r3.u32 + 4);
-	// blr 
+	sub_8290C4D0(ctx, base);
 	return;
 }
 
-// 0x8299E8B0, 0x10 bytes: r5 low byte != 0 ? tail call sub_8299E8C0 : r5 = r6, tail call sub_8299E828 (rp5a's FATAL; rp_gap since rp5b)
+// 0x8299E8B0, 0x10 bytes: generated directly in v0.13 codegen (loc_8299E8C0 is inlined in sub_8299E8B0)
 REX_FUNC(rp_sub_8299E8B0) {
 	REX_FUNC_PROLOGUE();
 	Entered(17, "sub_8299E8B0", ctx);
-	// clrlwi. r11,r5,24
-	ctx.r11.u64 = ctx.r5.u32 & 0xFF;
-	ctx.cr0.compare<int32_t>(ctx.r11.s32, 0, ctx.xer);
-	// bne 0x8299e8c0
-	if (!ctx.cr0.eq) {
-		sub_8299E8C0(ctx, base);
-		return;
-	}
-	// mr r5,r6
-	ctx.r5.u64 = ctx.r6.u64;
-	// b 0x8299e828
-	sub_8299E828(ctx, base);
+	sub_8299E8B0(ctx, base);
 	return;
 }
 
@@ -449,8 +414,15 @@ static_assert(SameAddresses(), "rp_gap.cpp's table and rp_gap_list.h must hold t
 namespace doa4::rp::live {
 
 void RegisterGap() {
-  auto* ks = rex::system::kernel_state();
-  auto* dispatcher = ks ? ks->function_dispatcher() : nullptr;
+  rex::kernel::FunctionDispatcher* dispatcher = nullptr;
+  if (auto* rt = doa4::sdk::Runtime(); rt && rt->IsLoaded()) {
+    if (auto exe = rt->GetModuleRegistry().GetExecutable()) {
+      if (auto mod = rt->GetObjectTable().Get<rex::kernel::ModuleObject>(*exe);
+          mod && mod->processor_module) {
+        dispatcher = mod->processor_module->GetFunctionDispatcher();
+      }
+    }
+  }
   if (!dispatcher) {
     REXLOG_INFO("[doa4][RP] functions not registered: no dispatcher ({} listed)", kGapCount);
     return;

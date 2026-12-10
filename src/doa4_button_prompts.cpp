@@ -271,6 +271,7 @@ enum IconId {
   kPsColourCross, kPsColourCircle, kPsColourSquare, kPsColourTriangle,
   kPsL1, kPsR1, kPsL2, kPsR2,
   kSwitchA, kSwitchB, kSwitchX, kSwitchY, kSwitchL, kSwitchR, kSwitchZl, kSwitchZr,
+  kSteamA, kSteamB, kSteamX, kSteamY, kSteamL1, kSteamR1, kSteamL2, kSteamR2,
   kIconCount
 };
 static_assert(std::size(kIconData) == kIconCount, "the .inc and IconId disagree: run tools/make_button_prompt_icons.py");
@@ -364,8 +365,9 @@ void Place(Canvas* c, const Icon& icon, const std::array<float, 4>& fit, const s
 }
 
 // The icon of the Xbox button `button` (A, B, X, Y) in `style`: PlayStation by place (A cross, B circle, X square,
-// Y triangle), Switch by place too (A's place has the Switch B, and so on).
+// Y triangle), Switch by place too (A's place has the Switch B, and so on); Steam's letters are the Xbox ones.
 IconId ButtonIcon(Style style, int button) {
+  if (style == Style::kSteam) return IconId(kSteamA + button);
   if (style == Style::kSwitch) {
     constexpr IconId kSwitch[4] = {kSwitchB, kSwitchA, kSwitchY, kSwitchX};
     return kSwitch[button];
@@ -377,6 +379,8 @@ IconId ButtonIcon(Style style, int button) {
 IconId PlateIcon(Style style, int plate) {
   constexpr IconId kPs[4] = {kPsL1, kPsR1, kPsL2, kPsR2};
   constexpr IconId kSwitch[4] = {kSwitchL, kSwitchR, kSwitchZl, kSwitchZr};
+  constexpr IconId kSteam[4] = {kSteamL1, kSteamR1, kSteamL2, kSteamR2};
+  if (style == Style::kSteam) return kSteam[plate];
   return style == Style::kSwitch ? kSwitch[plate] : kPs[plate];
 }
 
@@ -510,7 +514,7 @@ void Requantize(Indexed* img, const std::vector<Rgba>& want) {
   for (int i = 0; i < 256; ++i) {
     if (!count[i]) free_entries.push_back(i);
   }
-  const std::vector<Rgba> added = MedianCut(fresh, std::min(room, free_entries.size()));
+  const std::vector<Rgba> added = MedianCut(fresh, std::min(fresh.size(), free_entries.size()));
   for (size_t k = 0; k < added.size(); ++k) img->palette[free_entries[k]] = added[k];
   std::vector<int> choices = used;
   for (size_t k = 0; k < added.size(); ++k) choices.push_back(free_entries[k]);
@@ -542,6 +546,50 @@ constexpr int kCellW = 42, kCellH = 34;
 constexpr int kLetterCell[4][2] = {{0, 0}, {1, 0}, {2, 0}, {1, 1}};
 
 void ClearCell(Canvas* c, int col, int row) { ClearBox(c, col * kCellW, row * kCellH, kCellW, kCellH); }
+
+// Measures one of texture 4's glossy blank balls without stamping a letter/symbol onto it, so the Command List's
+// default F/P/K notation draws cleanly over it. For DualShock 4 colours, recolours the ball to DS4 hues; DualSense
+// white, Switch and Steam keep the game's retail green/red/blue/yellow balls. Records the ball's box relative to its
+// cell in *rel_box so textures 6/8/10 align their controller-button icons 1:1 over the ball.
+std::string RestyleBlankBall(Canvas* c, int x0, int y0, int w, int h, Style style, int button,
+                             std::array<int, 4>* rel_box) {
+  const std::array<int, 4> box = ArtBox(*c, x0, y0, w, h);
+  if (box[2] - box[0] < 8 || box[3] - box[1] < 8) return std::string(kButtonName[button]) + " is not where it was measured";
+  *rel_box = {box[0] - x0, box[1] - y0, box[2] - x0, box[3] - y0};
+  if (style != Style::kPlayStation) return {};
+  for (int y = y0; y < y0 + h; ++y) {
+    for (int x = x0; x < x0 + w; ++x) {
+      Px& dst = c->at(x, y);
+      if (dst.a <= 0) continue;
+      dst = ToPx(Rehue(ToRgba(dst), kPsColour[button]));
+    }
+  }
+  return {};
+}
+
+// Draws `icon` fitted into `rel_box` inside cell `(ox, oy)`, over an interior backing disc that fills Kenney's
+// transparent symbol cutout cleanly without bleeding past the icon's outer rim.
+std::string PlaceBackedIcon(Canvas* c, int ox, int oy, const std::array<int, 4>& rel_box, IconId id, const Px& backing,
+                            std::string_view what) {
+  std::string why;
+  const std::optional<Icon> icon = Unpack(id, &why);
+  if (!icon) return why;
+  const std::array<float, 4> fit{float(ox + rel_box[0]), float(oy + rel_box[1]), float(ox + rel_box[2]),
+                                 float(oy + rel_box[3])};
+  const float cx = (fit[0] + fit[2]) * 0.5f, cy = (fit[1] + fit[3]) * 0.5f;
+  const float rad = 0.44f * std::min(fit[2] - fit[0], fit[3] - fit[1]);
+  for (int y = oy; y < oy + kCellH; ++y) {
+    for (int x = ox; x < ox + kCellW; ++x) {
+      const float d = std::hypot(float(x) + 0.5f - cx, float(y) + 0.5f - cy);
+      if (d < rad) {
+        Over(&c->at(x, y), backing, std::min(1.0f, rad - d));
+      }
+    }
+  }
+  Place(c, *icon, fit, {ox, oy, ox + kCellW, oy + kCellH});
+  (void)what;
+  return {};
+}
 
 // An overlay as the original of another overlay; keeps it alive (as doa4_suits_labels.cpp has it).
 class OverlayAsSource final : public afs::Source {
@@ -611,15 +659,17 @@ std::string RestyleCmdlst(std::vector<uint8_t>* xpr, Style style) {
   std::vector<uint8_t> b = *xpr;
   std::string why;
 
-  // Texture 4: the balls and the plates become the icons.
+  // Texture 4: the balls stay symbol-free (recoloured for the style so default F/P/K notation draws cleanly over them);
+  // the shoulder plates become the controller's plates.
   auto art = ReadIndexed(b, 4, 128, 128, &why);
   if (!art) return why;
+  std::array<std::array<int, 4>, 4> ball_box{};
   {
     Canvas c = Decode(*art);
     constexpr int kBall[4][2] = {{0, 0}, {42, 0}, {84, 0}, {0, 34}};     // A, B, X, Y
     constexpr int kPlate[4][2] = {{84, 34}, {42, 34}, {42, 68}, {0, 68}};  // LB, RB, LT, RT
     for (int k = 0; k < 4; ++k) {
-      if (std::string w = Replace(&c, kBall[k][0], kBall[k][1], kCellW, kCellH, ButtonIcon(style, k), kButtonName[k]);
+      if (std::string w = RestyleBlankBall(&c, kBall[k][0], kBall[k][1], kCellW, kCellH, style, k, &ball_box[k]);
           !w.empty()) {
         return "texture 4: " + w;
       }
@@ -631,43 +681,51 @@ std::string RestyleCmdlst(std::vector<uint8_t>* xpr, Style style) {
     Requantize(&*art, ToRgbaAll(c));
   }
 
-  // Textures 6, 8 and 10: the letters the game draws over the balls go (the icons carry their own symbols); the
-  // chevrons of 8 and 10 stay, taken from texture 10's bare chevron cells.
+  // Textures 6, 8 and 10: the A/B/X/Y cells (used only in Controller Button display mode, leaving F/P/K untouched)
+  // receive the controller button icons aligned to texture 4's balls, with the chevrons of 8 and 10 composited on top.
   std::optional<Indexed> letters[3];
   for (int k = 0; k < 3; ++k) {
     letters[k] = ReadIndexed(b, 6 + 2 * uint32_t(k), 128, 128, &why);
     if (!letters[k]) return why;
   }
   const Canvas chevrons = Decode(*letters[2]);  // one chevron at (42,68), two at (84,68)
+  const Px backing = style == Style::kPlayStation ? Px{1.0f, 1.0f, 1.0f, 1.0f} : Px{0.12f, 0.12f, 0.12f, 1.0f};
   for (int k = 0; k < 3; ++k) {
     Canvas c = Decode(*letters[k]);
     for (int button = 0; button < 4; ++button) {
       const int col = kLetterCell[button][0], row = kLetterCell[button][1];
-      if (ArtBox(c, col * kCellW, row * kCellH, kCellW, kCellH)[2] <= col * kCellW) {
+      const int ox = col * kCellW, oy = row * kCellH;
+      if (ArtBox(c, ox, oy, kCellW, kCellH)[2] <= ox) {
         return "texture " + std::to_string(6 + 2 * k) + " has no letter where " + kButtonName[button] + "'s was measured";
       }
       ClearCell(&c, col, row);
+      if (std::string w = PlaceBackedIcon(&c, ox, oy, ball_box[button], ButtonIcon(style, button), backing,
+                                          kButtonName[button]);
+          !w.empty()) {
+        return "texture " + std::to_string(6 + 2 * k) + ": " + w;
+      }
       if (k == 0) continue;
       const int from_x = k * kCellW, from_y = 2 * kCellH;
       for (int y = 0; y < kCellH; ++y) {
         for (int x = 0; x < kCellW; ++x) {
-          c.at(col * kCellW + x, row * kCellH + y) = chevrons.at(from_x + x, from_y + y);
+          Over(&c.at(ox + x, oy + y), chevrons.at(from_x + x, from_y + y), 1.0f);
         }
       }
     }
     Requantize(&*letters[k], ToRgbaAll(c));
   }
 
-  // Textures 24 and 26: the dots, recoloured (palette only).
+  // Textures 24 and 26: the dots (palette only). DualShock 4 recolours them to DS4 hues; DualSense white, Switch and
+  // Steam keep the game's retail green/red/blue/yellow dots to match their retail-coloured balls above.
   std::optional<Indexed> dots[2];
   for (int k = 0; k < 2; ++k) {
     dots[k] = ReadIndexed(b, 24 + 2 * uint32_t(k), 64, 64, &why);
     if (!dots[k]) return why;
+    if (style != Style::kPlayStation) continue;
     for (Rgba& e : dots[k]->palette) {
       const int button = ButtonOfHue(e);
       if (button < 0) continue;
-      // DualSense and Switch: white like their buttons (each dot's own lightness, no colour).
-      e = Rehue(e, style == Style::kPlayStation ? kPsColour[button] : Rgba{255, 255, 255, 255});
+      e = Rehue(e, kPsColour[button]);
     }
   }
 

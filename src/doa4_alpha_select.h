@@ -45,12 +45,17 @@ inline constexpr uint32_t kViewport = kRenderer + 4;  // be32 x, y, width, heigh
 inline constexpr uint32_t kViewportBytes = 24;
 inline constexpr uint32_t kDevice = kRenderer + 60;  // be32: the D3D device
 inline constexpr uint32_t kGate = kRenderer + 1312;  // be32: her effect pass runs only while it is not 0
-inline constexpr uint32_t kPlayers = 0x83033B40;     // one record per player (sub_8245D598: 0x83033B40 + player * 156)
+inline constexpr uint32_t kPlayers = 0x83033B40;     // one record per player 0-1 (sub_8245D598: 0x83033B40 + player * 156)
 inline constexpr uint32_t kPlayerSize = 156;
 inline constexpr uint32_t kVisibleOffset = 32;    // u8: the player is shown
 inline constexpr uint32_t kCharacterOffset = 1;   // u8: the charId
+inline constexpr uint32_t kTagOdd = 0x830BC6C0;   // Tag partner record for odd views (view 3 / P4)
+inline constexpr uint32_t kTagEven = 0x830BCEB0;  // Tag partner record for even views (view 2 / P2)
+inline constexpr uint32_t kTagShownOffset = 4;      // u8: the tag partner is shown (sub_8245D598, sub_82354C38)
+inline constexpr uint32_t kTagCharacterOffset = 6;  // u8: the tag partner's charId (sub_8245D598, sub_8241EA78)
+inline constexpr uint32_t kTagHiddenOffset = 85;    // u8: hidden when non-zero (sub_8234F9A8, sub_82354C38)
 inline constexpr uint8_t kAlphaCharacter = 16;
-inline constexpr uint32_t kPanels = 2;  // views 0 and 1: player 1's and player 2's panel (a Tag select's views 2 and 3 are not drawn)
+inline constexpr uint32_t kPanels = 4;  // views 0..3: main panels (0, 1) and Tag partner panels (2 = P2, 3 = P4)
 // Return addresses: sub_8252B020's call of sub_82783BA8 (the flush of one view), sub_824F4878's call of sub_824F4E90 (made
 // while the frame's opening viewport, the whole screen, is the current one) and sub_8245ACF0's call of sub_8231A3D8.
 inline constexpr uint32_t kFlushReturn = 0x8252B15C;
@@ -104,9 +109,15 @@ Call ReadCall(const Mem& mem, uint32_t view) {
   Call c;
   c.view = view;
   if (view >= kPanels) return c;
-  const uint32_t player = kPlayers + view * kPlayerSize;
-  c.visible = mem(player + kVisibleOffset);
-  c.character = mem(player + kCharacterOffset);
+  if (view < 2) {
+    const uint32_t player = kPlayers + view * kPlayerSize;
+    c.visible = mem(player + kVisibleOffset);
+    c.character = mem(player + kCharacterOffset);
+  } else {
+    const uint32_t tag = (view & 1) == 1 ? kTagOdd : kTagEven;
+    c.visible = (mem(tag + kTagShownOffset) != 0 && mem(tag + kTagHiddenOffset) == 0) ? 1 : 0;
+    c.character = mem(tag + kTagCharacterOffset);
+  }
   c.gate = detail::Be32(mem, kGate);
   c.panel = {int32_t(detail::Be32(mem, kViewport)), int32_t(detail::Be32(mem, kViewport + 4)),
              int32_t(detail::Be32(mem, kViewport + 8)), int32_t(detail::Be32(mem, kViewport + 12))};

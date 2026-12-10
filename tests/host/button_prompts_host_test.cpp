@@ -155,6 +155,9 @@ Expected ExpectedIcons(Style style) {
                "playstation_button_triangle"},
               {"playstation_trigger_l1_alternative", "playstation_trigger_r1_alternative",
                "playstation_trigger_l2_alternative", "playstation_trigger_r2_alternative"}};
+    case Style::kSteam:  // Steam Controller: the Xbox letters in the Xbox places
+      return {{"steamdeck_button_a", "steamdeck_button_b", "steamdeck_button_x", "steamdeck_button_y"},
+              {"steamdeck_button_l1", "steamdeck_button_r1", "steamdeck_button_l2", "steamdeck_button_r2"}};
     default:  // Switch: the button in the same place on a Switch pad
       return {{"switch_button_b", "switch_button_a", "switch_button_y", "switch_button_x"},
               {"switch_button_l", "switch_button_r", "switch_button_zl", "switch_button_zr"}};
@@ -185,6 +188,34 @@ int NearestIcon(const char* const (&names)[4], const std::vector<uint8_t>& was, 
     if (drawn.size() != now.size()) return -1;
     uint64_t d = 0;
     for (size_t i = 0; i < drawn.size(); ++i) d += uint64_t((int(drawn[i]) - now[i]) * (int(drawn[i]) - now[i]));
+    if (d < best_d) best_d = d, best = k;
+  }
+  return best;
+}
+
+// Same as NearestIcon, compositing each candidate icon over an interior backing colour (how RestyleCmdlst draws
+// controller icons into textures 6, 8 and 10 so Kenney's transparent symbol cutouts stay legible).
+int NearestBackedIcon(const char* const (&names)[4], const std::vector<uint8_t>& was, const std::vector<uint8_t>& now,
+                      int w, int h, Rgba backing) {
+  int best = -1;
+  uint64_t best_d = UINT64_MAX;
+  for (int k = 0; k < 4; ++k) {
+    const std::vector<uint8_t> drawn = DrawIconInCell(names[k], was, w, h);
+    if (drawn.size() != now.size()) return -1;
+    uint64_t d = 0;
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        const size_t i = (size_t(y) * size_t(w) + size_t(x)) * 4;
+        const bool in_back = InDisc(x, y, 21.0f, 17.0f, 13.0f);
+        const float sa = drawn[i + 3] / 255.0f;
+        const int br = in_back ? int(std::lround(drawn[i] * sa + backing.r * (1.0f - sa))) : int(drawn[i]);
+        const int bg = in_back ? int(std::lround(drawn[i + 1] * sa + backing.g * (1.0f - sa))) : int(drawn[i + 1]);
+        const int bb = in_back ? int(std::lround(drawn[i + 2] * sa + backing.b * (1.0f - sa))) : int(drawn[i + 2]);
+        const int ba = in_back ? 255 : int(drawn[i + 3]);
+        const int dr = br - now[i], dg = bg - now[i + 1], db = bb - now[i + 2], da = ba - now[i + 3];
+        d += uint64_t(dr * dr + dg * dg + db * db + da * da);
+      }
+    }
     if (d < best_d) best_d = d, best = k;
   }
   return best;
@@ -311,6 +342,7 @@ void TestSettings() {
   CHECK(FromSetting("playstation") == Style::kPlayStation);
   CHECK(FromSetting("playstation_white") == Style::kPlayStationWhite);
   CHECK(FromSetting("switch") == Style::kSwitch);
+  CHECK(FromSetting("steam") == Style::kSteam);
   CHECK(FromSetting("") == Style::kXbox);
   CHECK(FromSetting("PlayStation") == Style::kXbox);
   for (const Choice& c : kChoices) CHECK(&ChoiceOf(c.style) == &c);
@@ -327,7 +359,7 @@ void TestBase() {
     CHECK(RestyleBase(&f, Style::kXbox).empty());
     CHECK(f == orig.file);
   }
-  for (const Style style : {Style::kPlayStation, Style::kPlayStationWhite, Style::kSwitch}) {
+  for (const Style style : {Style::kPlayStation, Style::kPlayStationWhite, Style::kSwitch, Style::kSteam}) {
     std::vector<uint8_t> f = orig.file;
     const std::string why = RestyleBase(&f, style);
     CHECK(why.empty());
@@ -393,10 +425,11 @@ void TestBase() {
       CHECK(NearestIcon(want.plates, read13(orig.file), read13(f), 80, 51) == k);
     }
   }
-  // The PlayStation styles differ only in colour; Switch differs from both.
-  std::vector<uint8_t> ps = orig.file, white = orig.file, sw = orig.file;
+  // The PlayStation styles differ only in colour; Switch and Steam differ from both and from each other.
+  std::vector<uint8_t> ps = orig.file, white = orig.file, sw = orig.file, steam = orig.file;
   RestyleBase(&ps, Style::kPlayStation), RestyleBase(&white, Style::kPlayStationWhite), RestyleBase(&sw, Style::kSwitch);
-  CHECK(ps != white && ps != sw && white != sw);
+  RestyleBase(&steam, Style::kSteam);
+  CHECK(ps != white && ps != sw && white != sw && steam != ps && steam != white && steam != sw);
 
   // A texture not as measured: the file stays as it was, and the reason names it.
   {
@@ -432,29 +465,36 @@ void TestCmdlst() {
     CHECK(RestyleCmdlst(&f, Style::kXbox).empty());
     CHECK(f == orig.file);
   }
-  for (const Style style : {Style::kPlayStation, Style::kPlayStationWhite, Style::kSwitch}) {
+  for (const Style style : {Style::kPlayStation, Style::kPlayStationWhite, Style::kSwitch, Style::kSteam}) {
     std::vector<uint8_t> f = orig.file;
     const std::string why = RestyleCmdlst(&f, style);
     CHECK(why.empty());
     if (!why.empty()) std::printf("  %s\n", why.c_str());
     CHECK(f.size() == orig.file.size());
-    // Texture 4: each ball's top in its new colour; the stick as it was.
+    // Texture 4: each ball stays symbol-free (recoloured to DS4 hues for PlayStation DS4, or kept at retail Xbox
+    // colours for DualSense, Switch and Steam so F/P/K draws cleanly over them); the stick stays as it was.
     constexpr int kBall[4][2] = {{0, 0}, {42, 0}, {84, 0}, {0, 34}};
     for (int button = 0; button < 4; ++button) {
       const Rgba top = ReadIndexed(f, orig.at[4], orig.at[5], 128, kBall[button][0] + 21, kBall[button][1] + 5);
+      const Rgba mid = ReadIndexed(f, orig.at[4], orig.at[5], 128, kBall[button][0] + 21, kBall[button][1] + 17);
       CHECK(top.a == 255);
-      CHECK(Near(top, style == Style::kPlayStation ? kKenney[button] : kWhite, 12));
+      CHECK(mid.a == 255);
+      CHECK(Near(top, mid, 6));  // symbol-free uniform disc (no cutout letter in the centre)
+      if (style == Style::kPlayStation) {
+        CHECK(std::abs(Hue(top) - Hue(kKenney[button])) < 8 || std::abs(Hue(top) - Hue(kKenney[button])) > 352);
+      } else {
+        CHECK(top == kXboxColour[button]);  // retail coloured balls kept intact
+      }
     }
     CHECK(ReadIndexed(f, orig.at[4], orig.at[5], 128, 105, 85) == kBlack);
-    // Each ball and shoulder plate of texture 4 shows its own icon (after the palette is rebuilt: the nearest drawing).
+    // Each shoulder plate of texture 4 shows its own icon (and stays inside the old plate's box).
+    const Expected want = ExpectedIcons(style);
     {
       constexpr int kPlate[4][2] = {{84, 34}, {42, 34}, {42, 68}, {0, 68}};  // LB, RB, LT, RT
-      const Expected want = ExpectedIcons(style);
       const auto cell = [&](const std::vector<uint8_t>& file, const int (&at)[2]) {
         return CellOf(at[0], at[1], kCellW, kCellH, [&](int x, int y) { return ReadIndexed(file, orig.at[4], orig.at[5], 128, x, y); });
       };
       for (int k = 0; k < 4; ++k) {
-        CHECK(NearestIcon(want.balls, cell(orig.file, kBall[k]), cell(f, kBall[k]), kCellW, kCellH) == k);
         CHECK(NearestIcon(want.plates, cell(orig.file, kPlate[k]), cell(f, kPlate[k]), kCellW, kCellH) == k);
         // nothing drawn outside the old plate's box
         for (int y = kPlate[k][1]; y < kPlate[k][1] + kCellH; ++y) {
@@ -475,24 +515,42 @@ void TestCmdlst() {
         }
       }
     }
-    // Textures 6, 8, 10: the letter cells hold no white; 8 and 10 keep their chevrons (texture 10's bare ones); the
-    // other cells (F, P, K...) are as they were.
+    // Textures 6, 8, 10: the A/B/X/Y cells carry the backed controller icons (with chevrons composited on top in 8 and
+    // 10); F, P and K cells are untouched.
+    const Rgba backing = style == Style::kPlayStation ? kWhite : Rgba{31, 31, 31, 255};
     for (int k = 0; k < 3; ++k) {
       const size_t t = orig.at[6 + 2 * size_t(k)], p = orig.at[7 + 2 * size_t(k)];
       for (int button = 0; button < 4; ++button) {
         const int ox = kLetterCell[button][0] * kCellW, oy = kLetterCell[button][1] * kCellH;
-        int white = 0, chevron = 0;
+        // Icon ring colour (in texture 6, no chevron overlaps y = 5; in 8/10 the chevron is at the top).
+        if (k == 0) {
+          const Rgba ring = ReadIndexed(f, t, p, 128, ox + 21, oy + 5);
+          CHECK(ring.a == 255);
+          CHECK(Near(ring, style == Style::kPlayStation ? kKenney[button] : kWhite, 12));
+          const auto ball_was = CellOf(kBall[button][0], kBall[button][1], kCellW, kCellH,
+                                       [&](int x, int y) { return ReadIndexed(orig.file, orig.at[4], orig.at[5], 128, x, y); });
+          const auto icon_now = CellOf(ox, oy, kCellW, kCellH,
+                                       [&](int x, int y) { return ReadIndexed(f, t, p, 128, x, y); });
+          CHECK(NearestBackedIcon(want.balls, ball_was, icon_now, kCellW, kCellH, backing) == button);
+        } else {
+          int chevron = 0;
+          for (int y = oy; y < oy + 4 * k; ++y) {
+            for (int x = ox + 10; x < ox + 32; ++x) {
+              const Rgba c = ReadIndexed(f, t, p, 128, x, y);
+              if (c.a == 255 && Near(c, kBlack, 8)) ++chevron;
+            }
+          }
+          CHECK(chevron > 40 * k);
+        }
+        // Nothing drawn outside the ball's box except the top chevrons (k > 0).
         for (int y = oy; y < oy + kCellH; ++y) {
           for (int x = ox; x < ox + kCellW; ++x) {
-            const Rgba c = ReadIndexed(f, t, p, 128, x, y);
-            if (c.a && Near(c, kWhite, 8)) ++white;
-            if (c.a && Near(c, kBlack, 8)) ++chevron;
-            const Rgba want = k == 0 ? Rgba{} : ReadIndexed(orig.file, orig.at[10], orig.at[11], 128, k * kCellW + x - ox, 2 * kCellH + y - oy);
-            CHECK(c == want);
+            const bool in_chev = k > 0 && (y - oy) < 4 * k && (x - ox) >= 10 && (x - ox) < 32;
+            if (!in_chev && !InDisc(x, y, ox + 21.0f, oy + 17.0f, 15 * 1.5f)) {
+              CHECK(ReadIndexed(f, t, p, 128, x, y).a == 0);
+            }
           }
         }
-        CHECK(white == 0);
-        CHECK((chevron > 0) == (k > 0));
       }
       // F (column 0, row 1) untouched.
       for (int y = kCellH; y < 2 * kCellH; ++y) {
@@ -508,7 +566,9 @@ void TestCmdlst() {
     CHECK(black_dot == kBlack);
     CHECK(white_dot == kWhite);
     if (style != Style::kPlayStation) {
-      for (const Rgba& d : {green_dot, red_dot, blue_dot}) CHECK(d.r == d.g && d.g == d.b && d.r > 150);  // white-grey
+      CHECK(green_dot == kGreen);
+      CHECK(red_dot == kRed);
+      CHECK(blue_dot == kBlue);
     } else {
       CHECK(std::abs(Hue(green_dot) - Hue(kKenney[0])) < 6);
       CHECK(Hue(red_dot) < 6 || Hue(red_dot) > 354);
@@ -531,7 +591,7 @@ void TestOverlay() {
     CHECK(BuildOverlayFrom(spr, Style::kXbox, &notes, &error) == nullptr);
     CHECK(error.empty());
   }
-  for (const Style style : {Style::kPlayStation, Style::kPlayStationWhite, Style::kSwitch}) {
+  for (const Style style : {Style::kPlayStation, Style::kPlayStationWhite, Style::kSwitch, Style::kSteam}) {
     std::vector<std::string> notes;
     std::string error;
     const auto over = BuildOverlayFrom(spr, style, &notes, &error);
@@ -593,7 +653,7 @@ void TestReal() {
     std::printf("real files: SKIPPED (DOA4_BUTTON_PROMPTS_REAL unset)\n");
     return;
   }
-  for (const Style style : {Style::kPlayStation, Style::kPlayStationWhite, Style::kSwitch}) {
+  for (const Style style : {Style::kPlayStation, Style::kPlayStationWhite, Style::kSwitch, Style::kSteam}) {
     std::vector<std::string> notes;
     std::string error;
     const auto over = BuildOverlay(std::filesystem::path(dir), nullptr, style, &notes, &error);

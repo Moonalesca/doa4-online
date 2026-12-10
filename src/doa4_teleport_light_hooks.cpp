@@ -23,11 +23,10 @@
 #include <set>
 #include <string>
 
-#include <rex/hook.h>
-#include <rex/logging.h>
-#include <rex/memory/utils.h>
+#include <rex/logging/log_category.h>
+#include <rex/memory.h>
 #include <rex/ppc/context.h>
-#include <rex/system/xmemory.h>
+#include <rex/ppc/hook.h>
 
 #include "doa4_alpha_colours.h"
 #include "doa4_colour_costumes.h"

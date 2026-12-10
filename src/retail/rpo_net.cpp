@@ -128,8 +128,8 @@ bool Owns(std::string_view name) {
          name == "NetDll_XNetInAddrToXnAddr";
 }
 
-Address AnswerAddress(Route route, rex::kernel::xam::LiveEndpoint) {
-  if (route == Route::kBind) return Address{Kind::kUse, rex::kernel::xam::LiveEndpoint{kLoopback, 0}};
+Address AnswerAddress(Route route, rex::xam::LiveEndpoint) {
+  if (route == Route::kBind) return Address{Kind::kUse, rex::xam::LiveEndpoint{kLoopback, 0}};
   return Address{};
 }
 

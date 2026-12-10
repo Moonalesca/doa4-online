@@ -389,4 +389,19 @@ inline constexpr uint32_t kLoadSlotPrevious = 32;
 // body is bound. Otherwise nothing is written. Not gated on a session or on installed outfits: the condition is the cause itself.
 bool ForceFullReload(const GuestBytes& guest, uint32_t slot);
 
+// Guard for sub_823FE150(slot): returns false if running the loader tick would index past the 25-entry
+// character table (charId >= kCharCount && charId != 0xFE) or dereference a NULL/OOB psVar20 in state 0
+// (including charId == 0xFE in state 0). Idle slots (status == 0xFF) always return true.
+inline bool LoaderSlotSafe(const GuestBytes& guest, uint32_t slot) {
+  if (slot >= kLoadSlotCount) return false;
+  const uint32_t row = kLoadSlots + slot * kLoadSlotBytes;
+  const uint8_t status = guest.Read(row + 0);
+  if (status == 0xFFu) return true;
+  const uint8_t char_id = guest.Read(row + 3);
+  if (char_id == 0xFEu) return status != 0u;
+  if (char_id >= kCharCount) return false;
+  if (status == 0u && guest.ReadBe32(kModelTable + 8u * char_id + 4u) == 0u) return false;
+  return true;
+}
+
 }  // namespace doa4::costumes

@@ -50,8 +50,8 @@ void Wrapped(const ImVec4* color, const std::string& text) {
 
 }  // namespace
 
-SetupDialog::SetupDialog(rex::ui::ImGuiDrawer* drawer, SetupHost host)
-    : rex::ui::ImGuiDialog(drawer),
+SetupDialog::SetupDialog(rex::ui::IUISystem* ui, SetupHost host)
+    : doa4::ui::ImGuiDialog(ui),
       host_(std::move(host)),
       flow_(MakeEffects()),
       test_(setup::ParseTestScript(std::getenv("DOA4_SETUP_TEST"))) {
@@ -126,6 +126,7 @@ setup::Effects SetupDialog::MakeEffects() {
     game_folder_ = folder;
     if (host_.done) save_error_ = host_.done(folder);
   };
+  fx.default_extract_dir = host_.default_extract_dir;
   return fx;
 }
 
@@ -347,6 +348,9 @@ void SetupDialog::OnDraw(ImGuiIO& io) {
     switch (flow_.stage()) {
       case Stage::kChoose:
         if (ImGui::Button("Choose disc image (.iso)...")) host_.defer([this] { flow_.ChooseImage(); });
+        ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("or");
         ImGui::SameLine();
         if (ImGui::Button("Choose extracted folder...")) host_.defer([this] { flow_.ChooseFolder(); });
         if (section) {

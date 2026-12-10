@@ -1,5 +1,5 @@
-// Button prompts: the game's Xbox button pictures replaced by PlayStation or Nintendo Switch buttons (Esc menu > Controls >
-// Button prompts; applies at the next start).
+// Button prompts: the game's Xbox button pictures replaced by PlayStation, Nintendo Switch or Steam Controller buttons
+// (Esc menu > Controls > Button prompts; applies at the next start).
 //
 // What the game draws (measured 2026-12-05 on the retail files, sprite tables read from default.xex at 0x82C77D08):
 // - spBase.xpr (spr.afs entry 1, sprite sheet 0): image 12 (256x64, 8888) holds A, B, X and Y as 46x46 balls at
@@ -12,7 +12,7 @@
 //   26, 64x64) are the small green/red and blue/yellow dots in three pressed states.
 //
 // What this does: the chosen style is composed once at start-up from the player's own copies of those two files and the
-// PlayStation and Switch icons of Kenney's "Input Prompts" (CC0, assets/button_prompts, packed into
+// PlayStation, Switch and Steam Deck icons of Kenney's "Input Prompts" (CC0, assets/button_prompts, packed into
 // doa4_button_prompt_icons.inc by tools/make_button_prompt_icons.py), and spr.afs is served with entries 1 and 42
 // replaced (afs::Overlay; nothing is written to disk). Each ball and plate is measured where the game has it, cleared and
 // given the icon, fitted into the same box; sizes, formats and layout stay the game's, so every sprite record still
@@ -21,9 +21,14 @@
 //   ones (DualSense); L1, R1, L2, R2 for the plates.
 // - Nintendo Switch: the button in the same place on a Switch pad (A shows B, B shows A, X shows Y, Y shows X); L, R,
 //   ZL, ZR for the plates.
-// The Command List's letters over the balls are cleared (its chevrons stay) and its dots are recoloured to match (the
-// DualShock 4 icon colours, or white for DualSense and Switch). The controller pictures of the Button
-// Config screen (spOptkey.xpr) stay the Xbox pad.
+// - Steam Controller (the 2026 one, which has the Steam Deck's buttons): A, B, X, Y in the Xbox places, as white discs
+//   (Kenney's Steam Deck icons); L1, R1, L2, R2 for the plates, as Valve names them on the Deck and this controller.
+// In the Command List, texture 4's balls stay symbol-free (recoloured to DualShock 4 colours for PlayStation DS4, or
+// kept at the game's retail green/red/blue/yellow colours for DualSense, Switch and Steam) so the game's default F/P/K
+// notation draws cleanly over them without showing controller letters underneath; textures 6, 8 and 10's A/B/X/Y cells
+// carry the controller button icons (with solid backing behind each icon's cutout and the chevrons composited on top)
+// for Controller Button notation, and textures 24/26's dots match (DS4 colours for DS4, retail colours otherwise). The
+// controller pictures of the Button Config screen (spOptkey.xpr) stay the Xbox pad.
 //
 // Only pictures change: no sprite record, no table in .data, nothing the netplay check hashes (the textures sit in the
 // game's own allocations, outside .data), so two players may use different prompts in one session.
@@ -43,18 +48,19 @@
 
 namespace doa4::prompts {
 
-enum class Style : uint8_t { kXbox, kPlayStation, kPlayStationWhite, kSwitch };
+enum class Style : uint8_t { kXbox, kPlayStation, kPlayStationWhite, kSwitch, kSteam };
 
 struct Choice {
   Style style;
   const char* value;  // the doa4_button_prompts setting
   const char* label;  // the Esc menu's dropdown
 };
-inline constexpr std::array<Choice, 4> kChoices{{
+inline constexpr std::array<Choice, 5> kChoices{{
     {Style::kXbox, "xbox", "Xbox (the game's own)"},
     {Style::kPlayStation, "playstation", "PlayStation (DualShock 4 colours)"},
     {Style::kPlayStationWhite, "playstation_white", "PlayStation (DualSense white)"},
     {Style::kSwitch, "switch", "Nintendo Switch"},
+    {Style::kSteam, "steam", "Steam Controller"},
 }};
 
 // The style a setting names; anything else (an empty or misspelt value) is the game's own Xbox prompts.

@@ -22,30 +22,27 @@
 #include <string>
 #include <string_view>
 
-#include <rex/input/input.h>
-#include <rex/ui/imgui_dialog.h>
-#include <rex/ui/window_listener.h>
+#include <rex/hid/pad.h>
+#include <rex/netplay/hid_control.h>
+#include <rex/ui/ui_event.h>
+#include <rex/ui/ui_system.h>
+#include <rex/utility.h>
 
 #include "doa4_display.h"
 #include "doa4_doa2u_import_flow.h"
 #include "doa4_extras.h"
+#include "doa4_freecam_binds.h"
 #include "doa4_guest.h"
 #include "doa4_hotkeys.h"
 #include "doa4_online_tab.h"
 #include "doa4_online_view.h"
 #include "doa4_pad_menu.h"
 #include "doa4_photo_service.h"
+#include "doa4_sdk.h"
 #include "doa4_suits_import_flow.h"
 #include "doa4_suits_bust.h"
 #include "doa4_tweaks.h"
 
-namespace rex::input {
-class InputSystem;
-}
-namespace rex::ui {
-class ImGuiDrawer;
-class Window;
-}  // namespace rex::ui
 struct ImFontAtlas;
 typedef unsigned int ImGuiID;  // imgui.h's own typedef, repeated (identical): this header only declares ImGui's types
 
@@ -66,7 +63,6 @@ inline constexpr bool kExclusiveFullscreenSupported = false;
 #endif
 
 struct MenuHost {
-  rex::ui::Window* window = nullptr;
   void* dialog_owner = nullptr;  // the owner of the dialogs the menu opens: the HWND, or the SDL_Window outside Windows
   std::filesystem::path config_path;  // <exe dir>/dead_or_alive_4.toml
   int running_scale = 1;              // resolution_scale the game started with
@@ -81,8 +77,10 @@ struct MenuHost {
   // app like saved_scale; changed only after a successful save).
   std::string running_speakers = "auto";
   std::string* saved_speakers = nullptr;
-  // The runtime's input system, or null (before the runtime exists).
-  std::function<rex::input::InputSystem*()> input;
+  // Optional HID title control override; when unset, MenuDialog queries REX_INTERFACE(rex::netplay::IHidTitleControl).
+  std::function<rex::netplay::IHidTitleControl*()> hid;
+  // Optional close/quit request callback; when unset, MenuDialog calls rex::app::RequestShutdown(0).
+  std::function<void()> request_close;
   // Called by SetAndSave after it wrote `key = value_literal` to config_path (Task 2b): the app keeps the player's own
   // controller saves so a netplay session's config restore (CheckConfigUnchanged) puts them back. May be empty.
   std::function<void(std::string_view key, std::string_view value_literal)> note_saved;
@@ -156,6 +154,8 @@ struct MenuHost {
   // its saves from.
   std::filesystem::path backup_root;
   ExtrasState* extras = nullptr;   // owned by the app: survives closing the menu
+  // Game tab: toggles the local-only live hitbox/hurtbox overlay (host-only, works online too).
+  std::function<void(bool)> set_hitboxes;
   // The Output size row's exclusive mode list (Task 10 review I1): owned by the app, so a list made while exclusive
   // fullscreen was off serves the openings made while it is on. Null: the menu keeps its own, per opening.
   display::ExclusiveModesCache* exclusive_modes = nullptr;
@@ -171,24 +171,25 @@ struct MenuHost {
   // Game tab: the folder the game started from, whether --game_data_root
   // chose it, and the action that closes the menu and opens the setup screen
   // to choose another (used from the next start).
+  std::filesystem::path exe_dir;
   std::filesystem::path game_files;
   bool game_files_from_command_line = false;
-  std::filesystem::path user_data;  // saves and the shader cache (shown only)
+  std::filesystem::path user_data;  // saves and the shader cache
   std::function<void()> change_game_files;
+  bool can_move_portable = false;
+  std::function<std::string()> move_portable;
   // Hotkeys Task 8 (Refs #6): the pad slot (0-3) whose Guide button opened the menu (the keyboard's Guide key gives
   // mnk_user_index), or nothing when Escape or a test hook opened it. That pad drives the menu (A2), the first control
   // of the current tab gets the highlight (A4) and the Controls tab's "Player" starts on it (A5).
   std::optional<int> opened_by_pad;
 };
 
-class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListener {
+class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListener {
  public:
-  // Input listener z-order: above the ImGui drawer (64), so a key or click
-  // that answers "press a key" never reaches ImGui, the binds or the game.
-  static constexpr size_t kInputZOrder = 65;
-
-  MenuDialog(rex::ui::ImGuiDrawer* drawer, MenuHost host);
+  MenuDialog(rex::ui::IUISystem* ui, MenuHost host);
   ~MenuDialog() override;
+
+  bool WantsExclusiveInput() const override { return true; }
 
   // Logs the Online tab's state and the session locks if they changed (the same call OnDraw makes every frame). The
   // app calls it from a timer when DOA4_MENU_OPEN=1: a minimized window never paints, so OnDraw alone would not log.
@@ -210,12 +211,13 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
 
  protected:
   void OnDraw(ImGuiIO& io) override;
-  void OnKeyDown(rex::ui::KeyEvent& e) override;
-  void OnMouseDown(rex::ui::MouseEvent& e) override;
+  void OnUIEvent(const rex::ui::UIEvent& event) override;
+  void OnInputEvent(rex::InputEvent& event) override;
 
  private:
-  // kKey: a Keyboard row listens; kHotkey: a Hotkeys row (listen_row_ is its hotkeys::kHotkeys index).
-  enum class Listen { kNone, kPad, kKey, kHotkey };
+  // kKey: a Keyboard row listens; kHotkey: a Hotkeys row (listen_row_ is its hotkeys::kHotkeys index);
+  // kFreeCamPad / kFreeCamKey: a Free Camera controller or keyboard binding row listens.
+  enum class Listen { kNone, kPad, kKey, kHotkey, kFreeCamPad, kFreeCamKey };
 
   void DrawVideoSettings();
   // The widest row any tab draws without wrapping (the window's minimum width; display::MenuWindowWidth).
@@ -236,6 +238,7 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   void DrawLanguageSettings();
   // The Game tab's "Skip the intro at start-up" box (doa4_skip_intro, read at the next start; doa4_intro_skip.h).
   void DrawIntroSettings();
+  void DrawAspectSettings();
   void DrawDiscordSettings();
   // The box's change (and the test action "skip_intro B"): saved, then set; near a session only set, as Show FPS does.
   void SetSkipIntro(bool on);
@@ -245,6 +248,7 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   void DrawPadSection();
   void DrawButtonPromptsSection();
   void DrawKeyboardSection();
+  void DrawFreeCameraSection();
   // The Controls tab's last section (Hotkeys Task 5, spec Part 1): one row per hotkeys::kHotkeys entry, its key button
   // (a click listens), Clear (not on the menu row), then Reset hotkeys.
   void DrawHotkeysSection();
@@ -265,6 +269,7 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   // menu (OnShutdown), so a call that passes this check still has its flow.
   std::function<void(std::function<void()>)> GuardedDefer();
   void DrawGameTab();
+  void DrawPlayerNameSettings();
   bool SessionLocked() const;
   bool Locked(online_view::Control control) const;  // LockedInSession(control, SessionLocked())
   // Logs the Online tab's state and the locks once per change (every frame the menu draws, whichever tab is shown).
@@ -282,9 +287,14 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   // Saves both keys in one write (SaveTomlKeys); only on success calls SetBustSetting. A failed save goes to status_
   // and sets nothing.
   void SaveBustSetting(suits::bust::AgeSetting s);
-  void StartPadListen(size_t row, const rex::input::X_INPUT_GAMEPAD* pad);
-  void PollPadListen(const rex::input::X_INPUT_GAMEPAD& pad);
+  void StartPadListen(size_t row, const rex::hid::PadState* pad);
+  void PollPadListen(const rex::hid::PadState& pad);
   void AssignPad(size_t target, size_t source);
+  void StartFreeCamPadListen(size_t row, const rex::hid::PadState* pad);
+  void PollFreeCamPadListen(const rex::hid::PadState& pad);
+  void SaveFreeCamPadBinds(const freecam::PadBindTable& binds);
+  void SaveFreeCamKeyBinds(const freecam::KeyBindTable& binds);
+  rex::netplay::IHidTitleControl* HidControl() const;
   // Applies an outcome of hotkeys::Assign / ResetHotkeys / ResetKeyboard (the Keyboard and Hotkeys rows' one route): a
   // refusal goes to status_; else each change through SetAndSave in the order given, then a non-empty
   // hotkeys::ResetNote goes to status_ (a failed save's text instead, when one failed).
@@ -318,6 +328,7 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   void ApplyPendingFocus(pad_menu::Spot spot);
 
   MenuHost host_;
+  rex::ScopeGuard event_listener_guard_;
   // Hotkeys Task 8 (pad driving; UI thread). The menu's tabs: Game, Controls, Photo, Extras, Online.
   static constexpr int kTabCount = 5;
   std::optional<int> drive_slot_;                  // the pad that drives this opening (A2), once known
@@ -359,13 +370,18 @@ class MenuDialog : public rex::ui::ImGuiDialog, public rex::ui::WindowInputListe
   // listing is tried again at the next opening, not on every frame).
   bool exclusive_modes_attempted_ = false;
   std::string status_;     // last error, shown in red
+  char local_name_[16] = {};
+  bool local_name_seeded_ = false;
+  std::string local_name_note_;
+  bool local_name_ok_ = true;
   OnlineTab online_tab_;
   std::string logged_tab_line_;  // the last "[doa4][NET] tab: ..." line written
   bool logged_locks_ = false;    // the "menu: locked in session" line was written
   std::optional<bool> drawn_large_;  // the font of the last frame drawn (true: the fullscreen one); none before the first
-  // The right-edge clamp (display::MenuWindowXAfterWiden): the window's position and width as ImGui reported them, and
-  // the width the menu asked for, on the last recorded frame; none until this opening's second drawn frame (OnDraw).
-  std::optional<float> last_x_, last_y_, last_w_, last_min_w_;
+  // The right/bottom-edge clamps (MenuWindowXAfterWiden / MenuWindowYAfterGrow): the window's position and size as ImGui
+  // reported them, and the width the menu asked for, on the last recorded frame; none until frame 2 (OnDraw).
+  std::optional<float> last_x_, last_y_, last_w_, last_h_, last_min_w_;
+  std::optional<float> pending_y_;  // vertical shift applied on the next frame after an auto-resize grew past display_h
   int frames_drawn_ = 0;  // frames drawn inside Begin in this opening (the dialog is per opening)
   std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);  // GuardedDefer's token; cleared by ~MenuDialog
 };

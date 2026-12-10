@@ -998,6 +998,50 @@ static void TestNeverAppliedCostumeOffWritesNothing() {
   }
 }
 
+// Issue #48: if guest memory holds shifted/non-Rev-1 costume tables (e.g. from a wrong disc revision), CaptureOriginals
+// must refuse the costume tweak without dereferencing out-of-image pointers such as 0x0000EA00 or 0x3D4CCCCD.
+static void TestBadCostumePointersDoNotFault() {
+  std::map<uint32_t, uint8_t> bytes;
+  const auto set_be32 = [&](uint32_t a, uint32_t v) {
+    for (int i = 0; i < 4; ++i) bytes[a + uint32_t(i)] = uint8_t(v >> (24 - 8 * i));
+  };
+  // Reproduce issue #48's exact Helena (charId 0x07) table bytes: len=0, max=51, list=0x00001e00, variants=0x0000EA00;
+  // plus Kokoro (0x0A) with an out-of-image list pointer 0x3D4CCCCD and valid-looking counts (len=5, max=5).
+  bytes[kCostumeLength + 0x07] = 0;
+  bytes[kCostumeMax + 0x07] = 51;
+  set_be32(kCostumeList + 4 * 0x07, 0x00001e00u);
+  set_be32(kCostumeVariants + 4 * 0x07, 0x0000ea00u);
+
+  bytes[kCostumeLength + 0x0A] = 5;
+  bytes[kCostumeMax + 0x0A] = 5;
+  set_be32(kCostumeList + 4 * 0x0A, 0x3d4ccccdu);
+  set_be32(kCostumeVariants + 4 * 0x0A, 0x82c34838u);
+
+  int out_of_image_reads = 0;
+  int allocs = 0;
+  doa4::GuestBytes guest{
+      [&](uint32_t a) -> uint8_t {
+        if (a < 0x82000000u || a >= 0x83600000u) {
+          ++out_of_image_reads;
+          return 0;
+        }
+        const auto it = bytes.find(a);
+        return it == bytes.end() ? uint8_t(0) : it->second;
+      },
+      [&](uint32_t a, uint8_t v) { bytes[a] = v; },
+  };
+  const AllocFn alloc = [&](uint32_t) -> uint32_t {
+    ++allocs;
+    return 0x30000000u + uint32_t(allocs) * 0x100u;
+  };
+  TweakPatcher patcher;
+  patcher.CaptureOriginals(guest, alloc);
+  CHECK(patcher.captured());
+  CHECK(out_of_image_reads == 0);
+  CHECK(!patcher.Apply(guest, kHelenaOpera, true, [](uint32_t, uint32_t, bool) { return true; }).empty());
+  CHECK(!patcher.Apply(guest, kKokoroKimonos, true, [](uint32_t, uint32_t, bool) { return true; }).empty());
+}
+
 static void RunPatchTests() {
   TestListsMatchThePatchFile();
   TestReadOnlyRanges();
@@ -1011,6 +1055,7 @@ static void RunPatchTests() {
   TestOffNeedsOriginals();
   TestCaptureOnlyOnce();
   TestNeverAppliedOffWritesNothing();
+  TestBadCostumePointersDoNotFault();
 }
 
 int main() {

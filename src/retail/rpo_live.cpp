@@ -3,6 +3,7 @@
 #include "rpo_live.h"
 
 #include <cstdio>
+#include <deque>
 #include <fstream>
 #include <iterator>
 #include <memory>
@@ -83,7 +84,39 @@ struct Process {
   std::mutex catalog_mu;
   std::shared_ptr<const catalog::LocalIndex> local_catalog_index;
   std::vector<uint8_t> local_catalog_bytes;
+  // Server promos: active cash multiplier and one-time promos from PROMOS replies (leaf mutex).
+  std::mutex promos_mu;
+  promos::PromoState promos;
+  // Server-authoritative economy state from ECONOMY_STATE replies/pushes (leaf mutex).
+  std::mutex economy_mu;
+  std::optional<economy::State> economy;
+  uint64_t economy_revision = 0;
+  uint64_t hydrated_revision = 0;
+  uint32_t hydrated_epoch = 0;
+  bool migration_in_flight = false;
+  // Pending MATCH_SETTLED pushes (leaf mutex; bounded at Client::kMaxPushes).
+  std::mutex match_settled_mu;
+  std::deque<wire::MatchSettled> match_settled;
 };
+
+void ResetEconomyAndMatchState(Process& p) {
+  {
+    std::lock_guard<std::mutex> l(p.promos_mu);
+    p.promos.Reset();
+  }
+  {
+    std::lock_guard<std::mutex> l(p.economy_mu);
+    p.economy.reset();
+    p.economy_revision = 0;
+    p.hydrated_revision = 0;
+    p.hydrated_epoch = 0;
+    p.migration_in_flight = false;
+  }
+  {
+    std::lock_guard<std::mutex> l(p.match_settled_mu);
+    p.match_settled.clear();
+  }
+}
 
 // Fix round 1 (R158, F1), fix round 2 (R163, N1/N2): the unsent file as the client's outbox, keeping Boards' pending
 // counts equal to the records in it. The rule: every record in the outbox is pending exactly once, from the moment it is
@@ -369,6 +402,7 @@ bool CutLog(const std::filesystem::path& file, uintmax_t keep, std::string* why)
 
 StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_data, Log log) {
   Process& p = P();
+  ResetEconomyAndMatchState(p);
   p.log = log;  // Task 14: the rooms' lines (read only after `start` is stored below)
   const auto say = [&log](const std::string& line) {
     if (log) log(line);
@@ -415,6 +449,40 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
     std::lock_guard<std::mutex> l(p.catalog_mu);
     config.initial_catalog = p.local_catalog_bytes;
   }
+  config.on_promos = [](const wire::Promos& msg) {
+    Process& proc = P();
+    std::lock_guard<std::mutex> l(proc.promos_mu);
+    proc.promos.ApplyServerPromos(msg);
+  };
+  config.on_economy_state = [log](const wire::EconomyState& wire_st) {
+    std::optional<economy::State> parsed = economy::FromWire(wire_st);
+    if (!parsed) {
+      if (log) log("economy: invalid ECONOMY_STATE ignored");
+      return;
+    }
+    Process& proc = P();
+    std::lock_guard<std::mutex> l(proc.economy_mu);
+    proc.economy = std::move(*parsed);
+    ++proc.economy_revision;
+    proc.migration_in_flight = false;
+  };
+  config.on_match_settled = [](const wire::MatchSettled& ms) {
+    Process& proc = P();
+    {
+      std::lock_guard<std::mutex> l(proc.economy_mu);
+      if (proc.economy && proc.economy->loaded) {
+        if (ms.track == 0u) {
+          proc.economy->gp_0e = ms.new_gp;
+        } else if (ms.track == 1u) {
+          proc.economy->gp_0f = ms.new_gp;
+        }
+        proc.economy->zack_cash = std::min<uint64_t>(ms.new_cash, economy::kMaxZackCash);
+      }
+    }
+    std::lock_guard<std::mutex> l(proc.match_settled_mu);
+    proc.match_settled.push_back(ms);
+    if (proc.match_settled.size() > Client::kMaxPushes) proc.match_settled.pop_front();
+  };
   // Task 16a (R126): the unsent stats writes, loaded BEFORE the client's thread exists; the client sends them first
   if (!p.unsent) p.unsent = new Unsent(UnsentFile(user_data), log);
   const size_t kept = p.unsent->Load();
@@ -642,6 +710,7 @@ void ResetForTest() {
     p.local_catalog_index.reset();
     p.local_catalog_bytes.clear();
   }
+  ResetEconomyAndMatchState(p);
   p.log = nullptr;
   p.notices_asked.store(0);
   p.notices_taken.store(0);
@@ -1675,9 +1744,15 @@ std::vector<RoomPing> RoomPings() {
     RoomPing p;
     p.number = m.number;
     p.name = m.name;
-    if (seam.member_ping) p.ms = seam.member_ping(m.number);
-    else if (k) p.ms = k->PingMs(m.number);
+    if (seam.member_ping) {
+      p.ms = seam.member_ping(m.number);
+      p.delay_ms = p.ms;
+    } else if (k) {
+      p.ms = k->PingMs(m.number);
+      p.delay_ms = k->DelayRttMs(m.number);
+    }
     if (p.ms) p.ms = std::min(*p.ms, kMaxPingMs);
+    if (p.delay_ms) p.delay_ms = std::min(*p.delay_ms, kMaxPingMs);
     out.push_back(std::move(p));
   }
   return out;
@@ -1972,16 +2047,34 @@ WriteOutcome StatsWrite(uint64_t xuid, const std::vector<std::pair<uint32_t, rp:
     return {WriteFate::kOtherXuid, "another player"};
   }
   const uint32_t left_before = p.views.counters().left_out;
-  const wire::StatsWrite w = p.views.Apply(xuid, views);
+  wire::StatsWrite w = p.views.Apply(xuid, views);
   for (const auto& v : views) p.boards.MarkStale(v.first);  // Task 16b (R149): an own write makes its views' pages stale
   const uint32_t left = p.views.counters().left_out - left_before;
   if (left != 0) {
     StatsSay("stats: " + std::to_string(left) + (left == 1 ? " property" : " properties") + " left out (no wire form)");
   }
+  // Task 7: strip GP property 0x2018 on leaderboard views 0x0E/0x0F before queueing STATS_WRITE so unsent_stats.bin
+  // never holds redundant GP writes that server/internal/store/store.go ignores.
+  for (auto vit = w.views.begin(); vit != w.views.end();) {
+    if (vit->view_id == 0x0Eu || vit->view_id == 0x0Fu) {
+      vit->props.erase(
+          std::remove_if(vit->props.begin(), vit->props.end(),
+                         [](const wire::Prop& prop) { return prop.prop_id == 0x2018u; }),
+          vit->props.end());
+    }
+    if (vit->props.empty()) {
+      vit = w.views.erase(vit);
+    } else {
+      ++vit;
+    }
+  }
   if (!Online()) {
     CountStats(&StatsCounters::offline_not_sent);
     StatsSay("stats: write not sent (offline start)");
     return {WriteFate::kOfflineStart, "offline start"};
+  }
+  if (w.views.empty()) {
+    return {};
   }
   // fix round 1 (F1): pending BEFORE the hand-over (its ACK may reach the outbox before QueueStatsWrite returns)
   for (const wire::View& v : w.views) p.boards.WriteQueued(v.view_id);
@@ -2251,5 +2344,197 @@ BoardCounters BoardCount() {
 stats::BoardsCounters BoardsCacheCount() { return P().boards.counters(); }
 
 uint32_t BoardsPendingWrites(uint32_t view) { return P().boards.PendingWrites(view); }
+
+uint16_t ZackCashPct() {
+  if (!Online()) return wire::kMinZackCashPct;
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.promos_mu);
+  return p.promos.zack_cash_pct();
+}
+
+std::optional<wire::PromoItem> NextPendingPromoPopup() {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.promos_mu);
+  return p.promos.NextPendingPopup();
+}
+
+void CompletePromoPopup(const std::string& id) {
+  Process& p = P();
+  {
+    std::lock_guard<std::mutex> l(p.promos_mu);
+    p.promos.MarkPopupClaimed(id);
+  }
+  Client* c = Started() ? p.client : nullptr;
+  if (c) c->ClaimPromo(id, wire::kPromoStagePopup);
+}
+
+promos::ShopDecision DecideShopPromo(uint32_t owned_lobby_mask) {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.promos_mu);
+  return p.promos.DecideShopAction(owned_lobby_mask);
+}
+
+void CompletePromoLobby(std::string_view promo_id, uint8_t lobby_id) {
+  Process& p = P();
+  {
+    std::lock_guard<std::mutex> l(p.promos_mu);
+    p.promos.MarkLobbyClaimed(std::string(promo_id));
+  }
+  Client* c = Started() ? p.client : nullptr;
+  if (c) c->ClaimPromo(promo_id, wire::kPromoStageLobby, lobby_id);
+}
+
+bool SyncCompletePromoLobby(std::string_view promo_id, uint8_t picked_lobby_id) {
+  if (!Online()) return false;
+  Process& p = P();
+  Client* c = p.client;
+  if (!c) return false;
+  if (!c->SyncPromoClaim(promo_id, wire::kPromoStageLobby, picked_lobby_id)) return false;
+  {
+    std::lock_guard<std::mutex> l(p.promos_mu);
+    p.promos.MarkLobbyClaimed(std::string(promo_id));
+  }
+  return true;
+}
+
+std::optional<economy::State> CurrentEconomy() {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.economy_mu);
+  return p.economy;
+}
+
+std::optional<EconomySnapshot> CurrentEconomySnapshot() {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.economy_mu);
+  if (!p.economy) return std::nullopt;
+  return EconomySnapshot{*p.economy, p.economy_revision};
+}
+
+bool NeedsEconomyHydration() {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.economy_mu);
+  if (!p.economy || !p.economy->loaded) return false;
+  if (p.economy->migration_eligible && !p.economy->migrated) return false;
+  return (p.hydrated_revision != p.economy_revision) || (p.hydrated_epoch != p.economy->reset_epoch) ||
+         !p.economy->hydrated_once;
+}
+
+void MarkEconomyHydrated(uint32_t epoch) {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.economy_mu);
+  p.hydrated_revision = p.economy_revision;
+  p.hydrated_epoch = epoch;
+  if (p.economy) p.economy->hydrated_once = true;
+}
+
+bool MarkEconomyHydratedRevision(uint32_t epoch, uint64_t revision) {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.economy_mu);
+  if (!p.economy || p.economy_revision != revision) return false;
+  p.hydrated_revision = revision;
+  p.hydrated_epoch = epoch;
+  p.economy->hydrated_once = true;
+  return true;
+}
+
+bool NeedsEconomyMigration() {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.economy_mu);
+  return p.economy && p.economy->loaded && p.economy->migration_eligible && !p.economy->migrated &&
+         !p.migration_in_flight;
+}
+
+bool IsEconomyMigrationPending() {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.economy_mu);
+  return p.economy && p.economy->loaded && p.economy->migration_eligible && !p.economy->migrated;
+}
+
+bool SubmitEconomyMigration(const wire::EconomyMigrate& msg) {
+  if (!Online()) return false;
+  Process& p = P();
+  Client* c = p.client;
+  if (!c) return false;
+  {
+    std::lock_guard<std::mutex> l(p.economy_mu);
+    if (!p.economy || !p.economy->loaded || !p.economy->migration_eligible || p.economy->migrated ||
+        p.migration_in_flight) {
+      return false;
+    }
+    p.migration_in_flight = true;
+  }
+  if (!c->SendEconomyMigrate(msg)) {
+    std::lock_guard<std::mutex> l(p.economy_mu);
+    p.migration_in_flight = false;
+    return false;
+  }
+  return true;
+}
+
+std::optional<economy::State> SyncEconomyBuy(const wire::EconomyBuy& msg) {
+  if (!Online()) return std::nullopt;
+  Process& p = P();
+  Client* c = p.client;
+  if (!c) return std::nullopt;
+  const std::optional<wire::EconomyState> res = c->SyncEconomyBuy(msg);
+  if (!res) return std::nullopt;
+  return economy::FromWire(*res);
+}
+
+std::optional<economy::State> SyncEconomyMilestone(const wire::EconomyMilestone& msg) {
+  if (!Online()) return std::nullopt;
+  Process& p = P();
+  Client* c = p.client;
+  if (!c) return std::nullopt;
+  const std::optional<wire::EconomyState> res = c->SyncEconomyMilestone(msg);
+  if (!res) return std::nullopt;
+  return economy::FromWire(*res);
+}
+
+bool SendEconomyEquip(const wire::EconomyEquip& msg) {
+  if (!Online()) return false;
+  Process& p = P();
+  if (!p.client || !p.client->SendEconomyEquip(msg)) return false;
+  if (auto decoded = economy::DecompressBlobExact(msg.equip_z, economy::kEquipSize)) {
+    std::lock_guard<std::mutex> l(p.economy_mu);
+    if (p.economy && p.economy->loaded) {
+      p.economy->equip = std::move(*decoded);
+    }
+  }
+  return true;
+}
+
+bool SendMatchStart(const wire::MatchStart& msg) {
+  if (!Online()) return false;
+  Process& p = P();
+  return p.client && p.client->SendMatchStart(msg);
+}
+
+bool SendMatchResult(const wire::MatchResult& msg) {
+  if (!Online()) return false;
+  Process& p = P();
+  return p.client && p.client->SendMatchResult(msg);
+}
+
+bool SendRoomBonusClaim(const wire::RoomBonusClaim& msg) {
+  if (!Online()) return false;
+  Process& p = P();
+  return p.client && p.client->SendRoomBonusClaim(msg);
+}
+
+std::optional<wire::MatchSettled> TakePendingMatchSettled() {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.match_settled_mu);
+  if (p.match_settled.empty()) return std::nullopt;
+  wire::MatchSettled out = p.match_settled.front();
+  p.match_settled.pop_front();
+  return out;
+}
+
+std::optional<std::array<uint8_t, 8>> CurrentRoomSid() {
+  const uint64_t sid = CurrentSid();
+  if (sid == 0) return std::nullopt;
+  return SidBytes(sid);
+}
 
 }  // namespace doa4::rpo::live

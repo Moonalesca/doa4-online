@@ -61,7 +61,12 @@ WINDOW_FRAMES = 3600  # 60 s of random fighting at 60 fps; the script quits at f
 FIGHT_ROUND = 2  # src/net/np_digest.h kFightState: 2 = a round being fought (the trace's fight_state column)
 BUSY_IMAGES = ("dead_or_alive_4.exe", "deadlock.exe", "RocketLeague.exe")
 SAMPLE_S = 10
-SNAPSHOT_FILES = ("dead_or_alive_4.exe", "rexruntime.dll", "TracyClient.dll")
+SNAPSHOT_FILES = (
+    "dead_or_alive_4.exe", "SDL3.dll", "TracyClient.dll", "rexapp.dll", "rexapu-sdl3.dll", "rexapu.dll",
+    "rexbase.dll", "rexfilesystem.dll", "rexgpu-xenos-d3d12.dll", "rexgpu-xenos-null.dll",
+    "rexgpu-xenos-vulkan.dll", "rexgpu.dll", "rexhid-sdl3.dll", "rexhid-xinput.dll", "rexhid.dll",
+    "rexkernel.dll", "rexppc.dll", "rexui-sdl3.dll", "rexui.dll", "rexxam.dll", "rexxbdm.dll",
+)
 # The toml keys of each display mode (the game's own settings file beside the exe). None: not available yet. Exclusive is
 # a sub-mode of fullscreen (sdk window.cpp: fullscreen_exclusive applies only while fullscreen), so it writes both.
 MODE_KEYS = {"windowed": {"fullscreen": "false"}, "borderless": {"fullscreen": "true"},
@@ -971,7 +976,7 @@ def main(argv=None):
     r.add_argument("--mode", required=True, choices=list(MODE_KEYS))
     r.add_argument("--kind", required=True, choices=["plain", "offline", "pair"])
     r.add_argument("--seconds", type=float, default=300, help="plain: how long the game runs before the driver ends it")
-    r.add_argument("--bin", required=True, help="the snapshot folder (np_bin/<tag>: exe, rexruntime.dll, TracyClient.dll)")
+    r.add_argument("--bin", required=True, help="the snapshot folder (np_bin/<tag>: exe and runtime DLLs)")
     r.add_argument("--out", required=True)
     r.add_argument("--repeats", type=int, default=3)
     r.add_argument("--first", type=int, default=1, help="the first repeat's number (a re-run continues the count)")

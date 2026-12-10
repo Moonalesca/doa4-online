@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"d4ro/internal/economy"
+	"d4ro/internal/matches"
+	"d4ro/internal/stats"
 	"d4ro/internal/wire"
 )
 
@@ -772,5 +776,1239 @@ func TestKnownAndPlayers(t *testing.T) {
 	}
 	if got := s.Players(); got != 1 {
 		t.Errorf("reopened: Players = %d, want 1", got)
+	}
+}
+
+func TestClaimedPromosLegacyFileLoadsCleanly(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("testdata", "task3_players.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(src, []byte("claimed_promos")) {
+		t.Fatalf("fixture already holds claimed_promos")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "players.json"), src, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := mustOpen(t, dir)
+	defer s.Close()
+
+	got, err := s.ClaimedPromos(1)
+	if err != nil {
+		t.Fatalf("ClaimedPromos(1): %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("ClaimedPromos(1) = %v, want empty", got)
+	}
+}
+
+func TestClaimPromoPersistsAcrossReopen(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	p := signIn(t, s, kA, "KASUMI")
+
+	// Empty claimed_promos is omitted from players.json.
+	rec := readFile(t, dir)["players"].(map[string]any)["1"].(map[string]any)
+	if _, has := rec["claimed_promos"]; has {
+		t.Errorf("record without claims wrote \"claimed_promos\": %v", rec)
+	}
+
+	if err := s.ClaimPromo(p.Number, "holiday-2026:popup"); err != nil {
+		t.Fatalf("ClaimPromo: %v", err)
+	}
+	got, err := s.ClaimedPromos(p.Number)
+	if err != nil {
+		t.Fatalf("ClaimedPromos: %v", err)
+	}
+	want := []string{"holiday-2026:popup"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ClaimedPromos = %v, want %v", got, want)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rec = readFile(t, dir)["players"].(map[string]any)["1"].(map[string]any)
+	b, _ := json.Marshal(rec["claimed_promos"])
+	if string(b) != `["holiday-2026:popup"]` {
+		t.Errorf("players.json claimed_promos = %s, want [\"holiday-2026:popup\"]", b)
+	}
+
+	s = mustOpen(t, dir)
+	defer s.Close()
+	got, err = s.ClaimedPromos(p.Number)
+	if err != nil {
+		t.Fatalf("ClaimedPromos after reopen: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ClaimedPromos after reopen = %v, want %v", got, want)
+	}
+}
+
+func TestClaimPromoIdempotentAndNoDiskWrite(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	defer s.Close()
+	p := signIn(t, s, kA, "KASUMI")
+
+	if err := s.ClaimPromo(p.Number, "holiday-2026:popup"); err != nil {
+		t.Fatalf("first ClaimPromo: %v", err)
+	}
+
+	// Block any disk write by occupying players.json.tmp with a directory and
+	// counting syncDir calls.
+	tmp := filepath.Join(dir, "players.json.tmp")
+	if err := os.Mkdir(tmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(tmp)
+	syncCalls := 0
+	s.syncDir = func(string) error { syncCalls++; return nil }
+
+	if err := s.ClaimPromo(p.Number, "holiday-2026:popup"); err != nil {
+		t.Fatalf("duplicate ClaimPromo returned error: %v", err)
+	}
+	if syncCalls != 0 {
+		t.Errorf("duplicate ClaimPromo wrote to disk (%d sync calls)", syncCalls)
+	}
+	got, err := s.ClaimedPromos(p.Number)
+	if err != nil {
+		t.Fatalf("ClaimedPromos: %v", err)
+	}
+	want := []string{"holiday-2026:popup"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ClaimedPromos = %v, want %v", got, want)
+	}
+}
+
+func TestClaimedPromosReturnsDefensiveCopy(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	defer s.Close()
+	p := signIn(t, s, kA, "KASUMI")
+
+	if err := s.ClaimPromo(p.Number, "holiday-2026:popup"); err != nil {
+		t.Fatalf("ClaimPromo: %v", err)
+	}
+	got, err := s.ClaimedPromos(p.Number)
+	if err != nil {
+		t.Fatalf("ClaimedPromos: %v", err)
+	}
+	got[0] = "mutated"
+	_ = append(got, "extra")
+
+	got2, err := s.ClaimedPromos(p.Number)
+	if err != nil {
+		t.Fatalf("ClaimedPromos second call: %v", err)
+	}
+	want := []string{"holiday-2026:popup"}
+	if !reflect.DeepEqual(got2, want) {
+		t.Errorf("store state mutated through returned slice: got %v, want %v", got2, want)
+	}
+}
+
+func TestClaimedPromosAndClaimPromoErrors(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	p := signIn(t, s, kA, "KASUMI")
+
+	if _, err := s.ClaimedPromos(999); !errors.Is(err, ErrNotFound) {
+		t.Errorf("ClaimedPromos(999) = %v, want ErrNotFound", err)
+	}
+	if err := s.ClaimPromo(999, "holiday-2026:popup"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("ClaimPromo(999, key) = %v, want ErrNotFound", err)
+	}
+	if err := s.ClaimPromo(p.Number, ""); !errors.Is(err, ErrPromoKey) {
+		t.Errorf("ClaimPromo(p, \"\") = %v, want ErrPromoKey", err)
+	}
+
+	// Failed save rolls back in-memory state.
+	tmp := filepath.Join(dir, "players.json.tmp")
+	if err := os.Mkdir(tmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClaimPromo(p.Number, "rollback-me"); err == nil {
+		t.Fatalf("ClaimPromo saved through a directory")
+	}
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.ClaimedPromos(p.Number); err != nil || len(got) != 0 {
+		t.Errorf("after failed save ClaimedPromos = (%v, %v), want empty", got, err)
+	}
+
+	// Closed store returns ErrClosed.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ClaimedPromos(p.Number); !errors.Is(err, ErrClosed) {
+		t.Errorf("ClaimedPromos after Close = %v, want ErrClosed", err)
+	}
+	if err := s.ClaimPromo(p.Number, "holiday-2026:popup"); !errors.Is(err, ErrClosed) {
+		t.Errorf("ClaimPromo after Close = %v, want ErrClosed", err)
+	}
+}
+
+func TestBoardExclusionsAndBlockedNames(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	defer s.Close()
+
+	p1 := signIn(t, s, kA, "Tears")
+	p2 := signIn(t, s, kB, "MoistHoleFaggot")
+	p3 := signIn(t, s, kC, "KASUMI")
+	p4 := signIn(t, s, kD, "HAYATE")
+
+	writeRating := func(p Player, wid byte, rating int64) {
+		t.Helper()
+		w := wire.StatsWrite{
+			WriteId: [16]byte{wid},
+			Xuid:    p.Xuid,
+			Views:   []wire.View{{ViewId: 16, Props: []wire.Prop{i64Prop(3, 0, rating)}}},
+		}
+		if st, err := s.ApplyWrite(p.Number, w); st != 0 || err != nil {
+			t.Fatalf("ApplyWrite(%s): (%d, %v)", p.Name, st, err)
+		}
+	}
+	writeRating(p1, 1, 9999)
+	writeRating(p2, 2, 5000)
+	writeRating(p3, 3, 2000)
+	writeRating(p4, 4, 1000)
+
+	// Blocked names are automatically omitted from Board even with no explicit exclusions.
+	page, err := s.Board(16, 3, 0, 1, 0, 10)
+	if err != nil {
+		t.Fatalf("Board: %v", err)
+	}
+	if page.Total != 3 || len(page.Rows) != 3 {
+		t.Fatalf("auto-filter blocked name: total=%d rows=%d, want 3", page.Total, len(page.Rows))
+	}
+	if page.Rows[0].Name != "Tears" || page.Rows[1].Name != "KASUMI" || page.Rows[2].Name != "HAYATE" {
+		t.Fatalf("auto-filter order = %+v", page.Rows)
+	}
+
+	// Excluding by name (case-insensitive) removes Tears and keeps ranks contiguous.
+	s.SetBoardExclusions(nil, []string{"tears"})
+	page, err = s.Board(16, 3, 0, 1, 0, 10)
+	if err != nil {
+		t.Fatalf("Board after name exclusion: %v", err)
+	}
+	if page.Total != 2 || len(page.Rows) != 2 ||
+		page.Rows[0].Rank != 1 || page.Rows[0].Name != "KASUMI" ||
+		page.Rows[1].Rank != 2 || page.Rows[1].Name != "HAYATE" {
+		t.Fatalf("after name exclusion: total=%d rows=%+v", page.Total, page.Rows)
+	}
+	// Mode 1 (around own xuid) for an excluded player returns empty rows with total=2.
+	ownPage, err := s.Board(16, 3, 1, 0, p1.Xuid, 10)
+	if err != nil {
+		t.Fatalf("Board mode 1 excluded: %v", err)
+	}
+	if ownPage.Total != 2 || len(ownPage.Rows) != 0 {
+		t.Errorf("mode 1 for excluded player = total %d rows %d, want total 2 rows 0", ownPage.Total, len(ownPage.Rows))
+	}
+
+	// Excluding by player number survives a gamertag rename.
+	s.SetBoardExclusions([]uint32{p1.Number}, nil)
+	signIn(t, s, kA, "RenamedTears")
+	page, err = s.Board(16, 3, 0, 1, 0, 10)
+	if err != nil {
+		t.Fatalf("Board after number exclusion + rename: %v", err)
+	}
+	if page.Total != 2 || len(page.Rows) != 2 || page.Rows[0].Name != "KASUMI" || page.Rows[1].Name != "HAYATE" {
+		t.Fatalf("after number exclusion + rename: total=%d rows=%+v", page.Total, page.Rows)
+	}
+}
+
+func mustCompress(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	z, err := economy.Compress(raw)
+	if err != nil {
+		t.Fatalf("economy.Compress: %v", err)
+	}
+	return z
+}
+
+func mustDecompress(t *testing.T, z []byte, wantLen int) []byte {
+	t.Helper()
+	raw, err := economy.DecompressExact(z, wantLen)
+	if err != nil {
+		t.Fatalf("economy.DecompressExact(%d): %v", wantLen, err)
+	}
+	return raw
+}
+
+func TestSignInNewPlayerInitializesMigratedEconomy(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	defer s.Close()
+
+	p := signIn(t, s, kA, "KASUMI")
+	st, err := s.GetEconomy(p.Number)
+	if err != nil {
+		t.Fatalf("GetEconomy: %v", err)
+	}
+	if st.Flags&wire.EconomyFlagMigrated == 0 {
+		t.Errorf("Flags = %#02x, want EconomyFlagMigrated set", st.Flags)
+	}
+	if st.Flags&wire.EconomyFlagMigrationEligible != 0 {
+		t.Errorf("Flags = %#02x, want EconomyFlagMigrationEligible unset for brand-new player", st.Flags)
+	}
+	if st.Flags&wire.EconomyFlagForceClearNewBadges != 0 {
+		t.Errorf("Flags = %#02x, want ForceClearNewBadges unset", st.Flags)
+	}
+	if st.ZackCash != economy.DefaultNewCash {
+		t.Errorf("ZackCash = %d, want %d", st.ZackCash, economy.DefaultNewCash)
+	}
+	if st.Gp0e != 10000 || st.Gp0f != 10000 {
+		t.Errorf("GP = (%d, %d), want (10000, 10000)", st.Gp0e, st.Gp0f)
+	}
+	if st.PlaytimeSec != 0 || st.MilestoneSec != 0 || st.ResetEpoch != 0 {
+		t.Errorf("counters = (%d, %d, %d), want all 0", st.PlaytimeSec, st.MilestoneSec, st.ResetEpoch)
+	}
+	if got := mustDecompress(t, st.OwnedZ, economy.OwnedSize); !bytes.Equal(got, economy.DefaultOwned()) {
+		t.Errorf("OwnedZ did not decompress to DefaultOwned()")
+	}
+	if got := mustDecompress(t, st.EquipZ, economy.EquipSize); !bytes.Equal(got, economy.DefaultEquip()) {
+		t.Errorf("EquipZ did not decompress to DefaultEquip()")
+	}
+
+	// Persists across reopen with JSON fields matching Spec 5.2.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rec := readFile(t, dir)["players"].(map[string]any)["1"].(map[string]any)
+	econ, ok := rec["economy"].(map[string]any)
+	if !ok {
+		t.Fatalf("players.json missing economy object: %v", rec)
+	}
+	if econ["migrated"] != true || econ["zack_cash"] != json.Number("10000") {
+		t.Errorf("persisted economy = %v, want migrated=true, zack_cash=10000", econ)
+	}
+
+	s2 := mustOpen(t, dir)
+	defer s2.Close()
+	st2, err := s2.GetEconomy(p.Number)
+	if err != nil {
+		t.Fatalf("GetEconomy after reopen: %v", err)
+	}
+	if !reflect.DeepEqual(st2, st) {
+		t.Errorf("GetEconomy after reopen = %+v, want %+v", st2, st)
+	}
+}
+
+func TestPreRolloutPlayerMigrationAndCap(t *testing.T) {
+	dir := t.TempDir()
+	// Legacy players.json with no "economy" field, 10 wins in view 0x0C prop 0x2009,
+	// and 24000 GP in view 0x0F prop 0x2018.
+	var winsRaw [8]byte
+	binary.LittleEndian.PutUint64(winsRaw[:], 10)
+	var gpRaw [8]byte
+	binary.LittleEndian.PutUint64(gpRaw[:], 24000)
+
+	writeJSON(t, filepath.Join(dir, "players.json"), map[string]any{
+		"last_number": 1,
+		"keys":        map[string]any{hexOf(kA): 1},
+		"players": map[string]any{
+			"1": map[string]any{
+				"number": 1,
+				"xuid":   XuidBase + 1,
+				"name":   "LEGACY",
+				"stats": map[string]any{
+					"12": map[string]any{
+						"8201": map[string]any{"type": 2, "raw": hex.EncodeToString(winsRaw[:])},
+					},
+					"15": map[string]any{
+						"8216": map[string]any{"type": 2, "raw": hex.EncodeToString(gpRaw[:])},
+					},
+				},
+			},
+		},
+	})
+
+	s := mustOpen(t, dir)
+	defer s.Close()
+
+	// Re-signing in known legacy player must not initialize Economy prematurely.
+	signIn(t, s, kA, "LEGACY")
+
+	pre, err := s.GetEconomy(1)
+	if err != nil {
+		t.Fatalf("GetEconomy pre-migration: %v", err)
+	}
+	if pre.Flags != wire.EconomyFlagMigrationEligible {
+		t.Errorf("pre.Flags = %#02x, want EconomyFlagMigrationEligible", pre.Flags)
+	}
+	if pre.Gp0e != 10000 || pre.Gp0f != 24000 {
+		t.Errorf("pre GP = (%d, %d), want (10000, 24000)", pre.Gp0e, pre.Gp0f)
+	}
+
+	customOwned := economy.DefaultOwned()
+	customOwned[0x0100] = 0x55
+	customOwned, err = economy.GrantLobbyBit(customOwned, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	customEquip := economy.DefaultEquip()
+	binary.BigEndian.PutUint16(customEquip[0:2], 0x0007)
+
+	// Invalid compressed payload must be refused without consuming migration eligibility.
+	if _, status, err := s.MigrateEconomy(1, wire.EconomyMigrate{
+		ZackCash: 5000,
+		OwnedZ:   []byte("not-zlib"),
+		EquipZ:   mustCompress(t, customEquip),
+	}); err != nil || status != stats.StatusRefused {
+		t.Fatalf("bad MigrateEconomy = (%d, %v), want (StatusRefused, nil)", status, err)
+	}
+
+	mig := wire.EconomyMigrate{
+		ZackCash:     999999,
+		PlaytimeSec:  999999,
+		MilestoneSec: 250000,
+		OwnedZ:       mustCompress(t, customOwned),
+		EquipZ:       mustCompress(t, customEquip),
+	}
+	got, status, err := s.MigrateEconomy(1, mig)
+	if err != nil || status != stats.StatusDone {
+		t.Fatalf("MigrateEconomy = (%d, %v), want (StatusDone, nil)", status, err)
+	}
+	// Cap for 10 wins = 25000 + 10*2000 = 45000; playtime capped at 180000; milestone clamped to playtime.
+	if got.Flags != wire.EconomyFlagMigrated {
+		t.Errorf("post.Flags = %#02x, want EconomyFlagMigrated", got.Flags)
+	}
+	if got.ZackCash != 45000 {
+		t.Errorf("post.ZackCash = %d, want 45000", got.ZackCash)
+	}
+	if got.PlaytimeSec != 180000 || got.MilestoneSec != 180000 {
+		t.Errorf("post playtime/milestone = (%d, %d), want (180000, 180000)", got.PlaytimeSec, got.MilestoneSec)
+	}
+	if got.Gp0f != 24000 {
+		t.Errorf("post.Gp0f = %d, want 24000", got.Gp0f)
+	}
+	if !bytes.Equal(mustDecompress(t, got.OwnedZ, economy.OwnedSize), customOwned) {
+		t.Errorf("post.OwnedZ mismatch")
+	}
+	if !bytes.Equal(mustDecompress(t, got.EquipZ, economy.EquipSize), customEquip) {
+		t.Errorf("post.EquipZ mismatch")
+	}
+
+	// Second migration attempt returns StatusAlready without modifying state.
+	got2, status2, err := s.MigrateEconomy(1, wire.EconomyMigrate{
+		ZackCash: 1,
+		OwnedZ:   mustCompress(t, economy.DefaultOwned()),
+		EquipZ:   mustCompress(t, economy.DefaultEquip()),
+	})
+	if err != nil || status2 != stats.StatusAlready {
+		t.Fatalf("second MigrateEconomy = (%d, %v), want (StatusAlready, nil)", status2, err)
+	}
+	if got2.ZackCash != 45000 {
+		t.Errorf("second MigrateEconomy altered cash to %d", got2.ZackCash)
+	}
+
+	// Reopen preserves migrated state and clears migration_eligible.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s2 := mustOpen(t, dir)
+	defer s2.Close()
+	afterReopen, err := s2.GetEconomy(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterReopen.Flags != wire.EconomyFlagMigrated || afterReopen.ZackCash != 45000 {
+		t.Errorf("after reopen GetEconomy = %+v, want migrated cash 45000", afterReopen)
+	}
+}
+
+func TestApplyWriteStrips0x2018OnViews0EAnd0F(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	defer s.Close()
+	p := signIn(t, s, kA, "KASUMI")
+
+	// Seed legitimate GP on 0x0F via AdminResetPlayer to verify it remains untouched.
+	gpInit := int64(12345)
+	if _, err := s.AdminResetPlayer(AdminResetOpts{Number: p.Number, SetGP: &gpInit}); err != nil {
+		t.Fatalf("AdminResetPlayer seed GP: %v", err)
+	}
+
+	// Case 1: mixed write containing 0x0F (0x2018=200000, 0x0005=14), 0x0E (0x2018=300000),
+	// 0x0C (0x2009=1), and 0x10 (0x2018=777, NOT stripped because view != 0x0E/0x0F).
+	w1 := wire.StatsWrite{
+		WriteId: [16]byte{0x11},
+		Xuid:    p.Xuid,
+		Views: []wire.View{
+			{ViewId: 0x0F, Props: []wire.Prop{i64Prop(0x2018, 0, 200000), i64Prop(0x0005, 0, 14)}},
+			{ViewId: 0x0E, Props: []wire.Prop{i64Prop(0x2018, 0, 300000)}},
+			{ViewId: 0x0C, Props: []wire.Prop{i64Prop(0x2009, 1, 1)}},
+			{ViewId: 0x10, Props: []wire.Prop{i64Prop(0x2018, 0, 777)}},
+		},
+	}
+	if st, err := s.ApplyWrite(p.Number, w1); st != stats.StatusDone || err != nil {
+		t.Fatalf("ApplyWrite w1 = (%d, %v), want (StatusDone, nil)", st, err)
+	}
+
+	vs, err := s.AllViews(p.Xuid)
+	if err != nil {
+		t.Fatalf("AllViews: %v", err)
+	}
+	want := []wire.View{
+		{ViewId: 0x0C, Props: []wire.Prop{i64Prop(0x2009, 0, 1)}},
+		{ViewId: 0x0F, Props: []wire.Prop{i64Prop(0x0005, 0, 14), i64Prop(0x2018, 0, 12345)}},
+		{ViewId: 0x10, Props: []wire.Prop{i64Prop(0x2018, 0, 777)}},
+	}
+	if !reflect.DeepEqual(vs, want) {
+		t.Errorf("AllViews after stripped write =\n got  %+v\n want %+v", vs, want)
+	}
+
+	// Case 2: write whose ONLY props are 0x2018 on 0x0E and 0x0F still drains write_id cleanly.
+	w2 := wire.StatsWrite{
+		WriteId: [16]byte{0x22},
+		Xuid:    p.Xuid,
+		Views: []wire.View{
+			{ViewId: 0x0E, Props: []wire.Prop{i64Prop(0x2018, 0, 999999)}},
+			{ViewId: 0x0F, Props: []wire.Prop{i64Prop(0x2018, 0, 999999)}},
+		},
+	}
+	if st, err := s.ApplyWrite(p.Number, w2); st != stats.StatusDone || err != nil {
+		t.Fatalf("ApplyWrite w2 = (%d, %v), want (StatusDone, nil)", st, err)
+	}
+	if st, err := s.ApplyWrite(p.Number, w2); st != stats.StatusAlready || err != nil {
+		t.Fatalf("repeat ApplyWrite w2 = (%d, %v), want (StatusAlready, nil)", st, err)
+	}
+	ec, err := s.GetEconomy(p.Number)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ec.Gp0e != 10000 || ec.Gp0f != 12345 {
+		t.Errorf("GP after stripped writes = (%d, %d), want (10000, 12345)", ec.Gp0e, ec.Gp0f)
+	}
+}
+
+func TestApplyMatchSettlementUpdatesGPStreakAndCash(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	defer s.Close()
+
+	p1 := signIn(t, s, kA, "KASUMI")
+	p2 := signIn(t, s, kB, "HAYATE")
+
+	// Initial MatchSnapshot defaults to 10000 GP, 0 streak.
+	snap1 := s.MatchSnapshot(p1.Xuid, 1)
+	if snap1 != (matches.PlayerSnapshot{Xuid: p1.Xuid, Gp: 10000, Streak: 0}) {
+		t.Fatalf("initial MatchSnapshot = %+v", snap1)
+	}
+
+	sid := [8]byte{1, 2, 3, 4, 5, 6, 7, 8}
+	settlement := matches.Settlement{
+		Sid:      sid,
+		MatchSeq: 42,
+		Track:    1,
+		Status:   wire.MatchStatusSettled,
+		Changes: []matches.PlayerChange{
+			{Xuid: p1.Xuid, OldGP: 10000, NewGP: 10150, GpDelta: 150, NewStreak: 1, Won: true, MatchSeq: 7},
+			{Xuid: p2.Xuid, OldGP: 10000, NewGP: 9850, GpDelta: -150, NewStreak: 0, Won: false, MatchSeq: 19},
+		},
+	}
+
+	// zackCashPct=200 -> winner cash delta = 150*200/100 = 300; new cash = 10000 + 300 = 10300.
+	pushes, err := s.ApplyMatchSettlement(settlement, 200)
+	if err != nil {
+		t.Fatalf("ApplyMatchSettlement: %v", err)
+	}
+	wantPushes := []SettledPush{
+		{
+			Number: p1.Number,
+			Xuid:   p1.Xuid,
+			Msg: wire.MatchSettled{
+				Sid: sid, MatchSeq: 7, Track: 1, Status: wire.MatchStatusSettled,
+				NewGp: 10150, GpDelta: 150, NewCash: 10300, CashDelta: 300,
+			},
+		},
+		{
+			Number: p2.Number,
+			Xuid:   p2.Xuid,
+			Msg: wire.MatchSettled{
+				Sid: sid, MatchSeq: 19, Track: 1, Status: wire.MatchStatusSettled,
+				NewGp: 9850, GpDelta: -150, NewCash: 10000, CashDelta: 0,
+			},
+		},
+	}
+	if !reflect.DeepEqual(pushes, wantPushes) {
+		t.Fatalf("pushes =\n got  %+v\n want %+v", pushes, wantPushes)
+	}
+
+	// MatchSnapshot and Board reflect updated GP & streak; track 0x0E remains untouched.
+	if got := s.MatchSnapshot(p1.Xuid, 1); got != (matches.PlayerSnapshot{Xuid: p1.Xuid, Gp: 10150, Streak: 1}) {
+		t.Errorf("post-match p1 snapshot = %+v", got)
+	}
+	if got := s.MatchSnapshot(p1.Xuid, 0); got != (matches.PlayerSnapshot{Xuid: p1.Xuid, Gp: 10000, Streak: 0}) {
+		t.Errorf("post-match p1 track 0 snapshot = %+v", got)
+	}
+	board, err := s.Board(0x0F, 0x2018, stats.ModeFromRank, 1, p1.Xuid, 10)
+	if err != nil {
+		t.Fatalf("Board(0x0F, 0x2018): %v", err)
+	}
+	if board.Total != 2 || len(board.Rows) != 2 || board.Rows[0].Xuid != p1.Xuid || board.Rows[1].Xuid != p2.Xuid {
+		t.Errorf("Board = %+v, want p1 rank 1 and p2 rank 2", board)
+	}
+
+	// Room bonus settlement uses MatchSeq=0 and respects cash clamping at MaxZackCash.
+	maxCash := uint64(economy.MaxZackCash - 100)
+	if _, err := s.AdminResetPlayer(AdminResetOpts{Number: p1.Number, SetCash: &maxCash}); err != nil {
+		t.Fatal(err)
+	}
+	bonus := matches.Settlement{
+		Sid:      sid,
+		MatchSeq: 0,
+		Track:    0,
+		Status:   wire.MatchStatusSettled,
+		Changes: []matches.PlayerChange{
+			{Xuid: p1.Xuid, OldGP: 10000, NewGP: 10500, GpDelta: 500, NewStreak: 0, Won: true, MatchSeq: 0},
+		},
+	}
+	bPushes, err := s.ApplyMatchSettlement(bonus, 150)
+	if err != nil {
+		t.Fatalf("ApplyMatchSettlement bonus: %v", err)
+	}
+	if len(bPushes) != 1 || bPushes[0].Msg.MatchSeq != 0 || bPushes[0].Msg.Track != 0 ||
+		bPushes[0].Msg.NewCash != economy.MaxZackCash || bPushes[0].Msg.CashDelta != 100 {
+		t.Errorf("bonus push = %+v, want MatchSeq=0 Track=0 NewCash=%d CashDelta=100", bPushes, economy.MaxZackCash)
+	}
+
+	// Failed save rolls back ALL participants atomically.
+	tmp := filepath.Join(dir, "players.json.tmp")
+	if err := os.Mkdir(tmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ApplyMatchSettlement(matches.Settlement{
+		Sid: sid, MatchSeq: 43, Track: 1, Status: wire.MatchStatusSettled,
+		Changes: []matches.PlayerChange{
+			{Xuid: p1.Xuid, OldGP: 10150, NewGP: 10250, GpDelta: 100, NewStreak: 2, Won: true, MatchSeq: 8},
+			{Xuid: p2.Xuid, OldGP: 9850, NewGP: 9750, GpDelta: -100, NewStreak: 0, Won: false, MatchSeq: 20},
+		},
+	}, 100); err == nil {
+		t.Fatalf("ApplyMatchSettlement succeeded through directory tmp")
+	}
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.MatchSnapshot(p1.Xuid, 1); got.Gp != 10150 || got.Streak != 1 {
+		t.Errorf("p1 after failed save = %+v, want GP 10150 streak 1", got)
+	}
+	if got := s.MatchSnapshot(p2.Xuid, 1); got.Gp != 9850 {
+		t.Errorf("p2 after failed save = %+v, want GP 9850", got)
+	}
+	ec1, _ := s.GetEconomy(p1.Number)
+	if ec1.ZackCash != economy.MaxZackCash || ec1.Gp0e != 10500 || ec1.Gp0f != 10150 {
+		t.Errorf("ec1 after rollback check = %+v", ec1)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sReopen := mustOpen(t, dir)
+	defer sReopen.Close()
+	ec1Reopen, err := sReopen.GetEconomy(p1.Number)
+	if err != nil || !reflect.DeepEqual(ec1Reopen, ec1) {
+		t.Errorf("ec1 after reopen = (%+v, %v), want %+v", ec1Reopen, err, ec1)
+	}
+}
+
+func TestClaimPromoWithEconomy(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	defer s.Close()
+	p := signIn(t, s, kA, "KASUMI")
+
+	// Stage 1 popup cash claim (+10000 cash -> 20000 total).
+	st, newlyClaimed, err := s.ClaimPromoWithEconomy(p.Number, "holiday-2026:popup", 10000, 0)
+	if err != nil || !newlyClaimed {
+		t.Fatalf("popup ClaimPromoWithEconomy = (%v, %v), want newlyClaimed=true, err=nil", newlyClaimed, err)
+	}
+	if st.ZackCash != 20000 {
+		t.Errorf("ZackCash after popup claim = %d, want 20000", st.ZackCash)
+	}
+
+	// Stage 2 lobby claim sets Winter Wonderland bit 8.
+	st, newlyClaimed, err = s.ClaimPromoWithEconomy(p.Number, "holiday-2026:lobby", 0, 8)
+	if err != nil || !newlyClaimed {
+		t.Fatalf("lobby ClaimPromoWithEconomy = (%v, %v), want newlyClaimed=true, err=nil", newlyClaimed, err)
+	}
+	mask, err := s.OwnedLobbiesMask(p.Number)
+	if err != nil {
+		t.Fatalf("OwnedLobbiesMask: %v", err)
+	}
+	if mask != 1<<8 {
+		t.Errorf("OwnedLobbiesMask = %#x, want %#x", mask, uint32(1<<8))
+	}
+	owned := mustDecompress(t, st.OwnedZ, economy.OwnedSize)
+	if gotMask, err := economy.LobbyMask(owned); err != nil || gotMask != 1<<8 {
+		t.Errorf("returned OwnedZ LobbyMask = (%#x, %v), want %#x", gotMask, err, uint32(1<<8))
+	}
+
+	// Repeat claim is idempotent and does not write to disk or double-credit.
+	tmp := filepath.Join(dir, "players.json.tmp")
+	if err := os.Mkdir(tmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	st2, newlyClaimed2, err := s.ClaimPromoWithEconomy(p.Number, "holiday-2026:popup", 10000, 0)
+	if err != nil || newlyClaimed2 {
+		t.Fatalf("repeat ClaimPromoWithEconomy = (%v, %v), want (false, nil)", newlyClaimed2, err)
+	}
+	if st2.ZackCash != 20000 {
+		t.Errorf("repeat claim altered ZackCash to %d", st2.ZackCash)
+	}
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+
+	claimed, err := s.ClaimedPromos(p.Number)
+	if err != nil || !reflect.DeepEqual(claimed, []string{"holiday-2026:popup", "holiday-2026:lobby"}) {
+		t.Errorf("ClaimedPromos = (%v, %v)", claimed, err)
+	}
+}
+
+func TestAdminResetPlayerWipesShopAndBlocksActivePromos(t *testing.T) {
+	dir := t.TempDir()
+	// Seed player #431 with 164078 GP on 0x0F, 15000 GP on 0x0E, 500000 cash, win streaks,
+	// unlocked lobbies/items, and an earlier claimed promo.
+	owned := economy.DefaultOwned()
+	owned, _ = economy.GrantLobbyBit(owned, 8)
+	owned[0x0100] = 0xFF
+	equip := economy.DefaultEquip()
+	binary.BigEndian.PutUint16(equip[0:2], 0x0003)
+
+	var gp0eRaw, gp0fRaw [8]byte
+	binary.LittleEndian.PutUint64(gp0eRaw[:], 15000)
+	binary.LittleEndian.PutUint64(gp0fRaw[:], 164078)
+
+	writeJSON(t, filepath.Join(dir, "players.json"), map[string]any{
+		"last_number": 431,
+		"keys":        map[string]any{hexOf(kA): 431},
+		"players": map[string]any{
+			"431": map[string]any{
+				"number":         431,
+				"xuid":           XuidBase + 431,
+				"name":           "Tears",
+				"claimed_promos": []string{"launch-2025:popup", "holiday-2026:popup"},
+				"stats": map[string]any{
+					"14": map[string]any{
+						"8216": map[string]any{"type": 2, "raw": hex.EncodeToString(gp0eRaw[:])},
+					},
+					"15": map[string]any{
+						"8216": map[string]any{"type": 2, "raw": hex.EncodeToString(gp0fRaw[:])},
+						"5":    map[string]any{"type": 1, "raw": "0300000000000000"},
+					},
+				},
+				"economy": map[string]any{
+					"migrated":      true,
+					"reset_epoch":   0,
+					"zack_cash":     500000,
+					"playtime_sec":  72000,
+					"milestone_sec": 36000,
+					"win_streak_0e": 4,
+					"win_streak_0f": 9,
+					"owned_z":       base64.StdEncoding.EncodeToString(mustCompress(t, owned)),
+					"equip_z":       base64.StdEncoding.EncodeToString(mustCompress(t, equip)),
+				},
+			},
+		},
+	})
+
+	s := mustOpen(t, dir)
+	defer s.Close()
+
+	gpReset := int64(10000)
+	cashReset := uint64(0)
+	res, err := s.AdminResetPlayer(AdminResetOpts{
+		Number:               431,
+		SetGP:                &gpReset,
+		SetCash:              &cashReset,
+		WipeShop:             true,
+		ActivePromoClaimKeys: []string{"holiday-2026:popup", "holiday-2026:lobby"},
+	})
+	if err != nil {
+		t.Fatalf("AdminResetPlayer: %v", err)
+	}
+	if res.Gp0f != 10000 || res.Gp0e != 10000 {
+		t.Errorf("InspectResult GP = (%d, %d), want (10000, 10000)", res.Gp0e, res.Gp0f)
+	}
+	if res.ZackCash != 0 || !res.Migrated || res.ResetEpoch != 1 || !res.ForceClearNewBadges {
+		t.Errorf("InspectResult economy = %+v", res)
+	}
+	if res.PlaytimeSec != 0 || res.MilestoneSec != 0 || res.WinStreak0e != 0 || res.WinStreak0f != 0 || res.OwnedLobbiesMask != 0 {
+		t.Errorf("InspectResult counters = %+v, want all zero", res)
+	}
+	wantPromos := []string{"launch-2025:popup", "holiday-2026:popup", "holiday-2026:lobby"}
+	if !reflect.DeepEqual(res.ClaimedPromos, wantPromos) {
+		t.Errorf("ClaimedPromos = %v, want %v", res.ClaimedPromos, wantPromos)
+	}
+
+	// InspectPlayer matches and economy state carries default blobs + ForceClearNewBadges.
+	insp, err := s.InspectPlayer(431)
+	if err != nil {
+		t.Fatalf("InspectPlayer: %v", err)
+	}
+	if !reflect.DeepEqual(insp, res) {
+		t.Errorf("InspectPlayer = %+v, want %+v", insp, res)
+	}
+	ec, err := s.GetEconomy(431)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFlags := uint8(wire.EconomyFlagMigrated | wire.EconomyFlagForceClearNewBadges)
+	if ec.Flags != wantFlags || ec.ResetEpoch != 1 {
+		t.Errorf("GetEconomy flags/epoch = (%#02x, %d), want (%#02x, 1)", ec.Flags, ec.ResetEpoch, wantFlags)
+	}
+	if !bytes.Equal(mustDecompress(t, ec.OwnedZ, economy.OwnedSize), economy.DefaultOwned()) {
+		t.Errorf("reset OwnedZ did not revert to DefaultOwned()")
+	}
+	if !bytes.Equal(mustDecompress(t, ec.EquipZ, economy.EquipSize), economy.DefaultEquip()) {
+		t.Errorf("reset EquipZ did not revert to DefaultEquip()")
+	}
+
+	// Unrelated stats on view 0x0F (prop 5) are preserved.
+	views, err := s.ReadViews(XuidBase+431, []uint32{0x0F})
+	if err != nil || len(views) != 1 || len(views[0].Props) != 2 {
+		t.Errorf("ReadViews(0x0F) = (%+v, %v), want prop 5 + prop 0x2018", views, err)
+	}
+
+	// Performing a subsequent economy action clears ForceClearNewBadges while keeping ResetEpoch monotonic.
+	starterOwned, err := economy.GrantLobbyBit(economy.DefaultOwned(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterBuy, stBuy, err := s.ApplyBuy(431, wire.EconomyBuy{Cost: 0, IsFreeStarter: 1, OwnedZ: mustCompress(t, starterOwned)})
+	if err != nil || stBuy != stats.StatusDone {
+		t.Fatalf("ApplyBuy starter after reset = (%d, %v)", stBuy, err)
+	}
+	if afterBuy.Flags != wire.EconomyFlagMigrated || afterBuy.ResetEpoch != 1 {
+		t.Errorf("after starter buy flags/epoch = (%#02x, %d), want (%#02x, 1)", afterBuy.Flags, afterBuy.ResetEpoch, wire.EconomyFlagMigrated)
+	}
+
+	// Reopening players.json verifies all reset fields pass validate(&d).
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sReopen := mustOpen(t, dir)
+	defer sReopen.Close()
+	inspReopen, err := sReopen.InspectPlayer(431)
+	if err != nil || inspReopen.ResetEpoch != 1 || inspReopen.OwnedLobbiesMask != 1<<1 || !reflect.DeepEqual(inspReopen.ClaimedPromos, wantPromos) {
+		t.Errorf("InspectPlayer after reopen = (%+v, %v)", inspReopen, err)
+	}
+}
+
+func TestEconomyBuyMilestoneEquipAndPlaytime(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	defer s.Close()
+	p := signIn(t, s, kA, "KASUMI")
+
+	// Buy normal item (-4000 cash -> 6000 left).
+	owned1 := economy.DefaultOwned()
+	owned1[0x0100] |= 0x03
+	st, status, err := s.ApplyBuy(p.Number, wire.EconomyBuy{
+		Cost:   4000,
+		OwnedZ: mustCompress(t, owned1),
+	})
+	if err != nil || status != stats.StatusDone || st.ZackCash != 6000 {
+		t.Fatalf("ApplyBuy normal = (%+v, %d, %v), want cash 6000", st, status, err)
+	}
+
+	// Overspend is refused and leaves balance/owned intact.
+	ownedBad := append([]byte(nil), owned1...)
+	ownedBad[0x0100] |= 0x04
+	if _, status, err := s.ApplyBuy(p.Number, wire.EconomyBuy{
+		Cost:   6001,
+		OwnedZ: mustCompress(t, ownedBad),
+	}); err != nil || status != stats.StatusRefused {
+		t.Fatalf("ApplyBuy overspend = (%d, %v), want StatusRefused", status, err)
+	}
+
+	// Playtime accumulation and milestone claim.
+	if err := s.AddPlaytime(p.Number, 4000); err != nil {
+		t.Fatalf("AddPlaytime: %v", err)
+	}
+	ownedMs := append([]byte(nil), owned1...)
+	ownedMs[0x0200] |= 0x01
+	thresholds := []uint64{3600, 10800}
+	st, status, err = s.ApplyMilestone(p.Number, wire.EconomyMilestone{OwnedZ: mustCompress(t, ownedMs)}, thresholds)
+	if err != nil || status != stats.StatusDone || st.MilestoneSec != 3600 || st.PlaytimeSec != 4000 {
+		t.Fatalf("ApplyMilestone = (%+v, %d, %v)", st, status, err)
+	}
+	// Repeat milestone before crossing 10800 is refused.
+	if _, status, err := s.ApplyMilestone(p.Number, wire.EconomyMilestone{OwnedZ: mustCompress(t, ownedMs)}, thresholds); err != nil || status != stats.StatusRefused {
+		t.Fatalf("repeat ApplyMilestone = (%d, %v), want StatusRefused", status, err)
+	}
+
+	// UpdateEquip persists custom equip blob and rejects bad zlib.
+	customEquip := economy.DefaultEquip()
+	binary.BigEndian.PutUint16(customEquip[0:2], 0x0012)
+	if status, err := s.UpdateEquip(p.Number, mustCompress(t, customEquip)); err != nil || status != stats.StatusDone {
+		t.Fatalf("UpdateEquip = (%d, %v), want StatusDone", status, err)
+	}
+	if status, err := s.UpdateEquip(p.Number, []byte("bad")); err != nil || status != stats.StatusRefused {
+		t.Fatalf("bad UpdateEquip = (%d, %v), want StatusRefused", status, err)
+	}
+	ec, err := s.GetEconomy(p.Number)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(mustDecompress(t, ec.EquipZ, economy.EquipSize), customEquip) {
+		t.Errorf("EquipZ not updated")
+	}
+
+	// Rollback on failed save for ApplyBuy / UpdateEquip / AddPlaytime.
+	ownedRollback := append([]byte(nil), ownedMs...)
+	ownedRollback[0x0100] |= 0x04
+	equipRollback := economy.DefaultEquip()
+	binary.BigEndian.PutUint16(equipRollback[0:2], 0x0015)
+
+	tmp := filepath.Join(dir, "players.json.tmp")
+	if err := os.Mkdir(tmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ApplyBuy(p.Number, wire.EconomyBuy{Cost: 1000, OwnedZ: mustCompress(t, ownedRollback)}); err == nil {
+		t.Fatal("ApplyBuy succeeded through dir tmp")
+	}
+	if _, err := s.UpdateEquip(p.Number, mustCompress(t, equipRollback)); err == nil {
+		t.Fatal("UpdateEquip succeeded through dir tmp")
+	}
+	if err := s.AddPlaytime(p.Number, 500); err == nil {
+		t.Fatal("AddPlaytime succeeded through dir tmp")
+	}
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+	ecAfter, _ := s.GetEconomy(p.Number)
+	if ecAfter.ZackCash != 6000 || ecAfter.PlaytimeSec != 4000 {
+		t.Errorf("state changed after failed save: %+v", ecAfter)
+	}
+	if !bytes.Equal(mustDecompress(t, ecAfter.EquipZ, economy.EquipSize), customEquip) {
+		t.Errorf("EquipZ mutated after failed save")
+	}
+}
+
+func TestEdgeCasesPreRolloutClosedAndRollback(t *testing.T) {
+	dir := t.TempDir()
+	writeJSON(t, filepath.Join(dir, "players.json"), map[string]any{
+		"last_number": 2,
+		"keys":        map[string]any{hexOf(kA): 1, hexOf(kB): 2},
+		"players": map[string]any{
+			"1": map[string]any{"number": 1, "xuid": XuidBase + 1, "name": "PRE1"},
+			"2": map[string]any{"number": 2, "xuid": XuidBase + 2, "name": "PRE2"},
+		},
+	})
+	s := mustOpen(t, dir)
+
+	// Pre-rollout player: MatchSettlement updates GP while preserving MigrationEligible and cash=0.
+	pushes, err := s.ApplyMatchSettlement(matches.Settlement{
+		Sid: [8]byte{9}, MatchSeq: 5, Track: 1, Status: wire.MatchStatusSettled,
+		Changes: []matches.PlayerChange{
+			{Xuid: XuidBase + 1, OldGP: 10000, NewGP: 10100, GpDelta: 100, NewStreak: 1, Won: true},
+			{Xuid: XuidBase + 2, OldGP: 10000, NewGP: 9900, GpDelta: -100, NewStreak: 0, Won: false},
+		},
+	}, 200)
+	if err != nil {
+		t.Fatalf("ApplyMatchSettlement pre-rollout: %v", err)
+	}
+	if pushes[0].Msg.NewGp != 10100 || pushes[0].Msg.NewCash != 0 || pushes[0].Msg.CashDelta != 0 || pushes[0].Msg.MatchSeq != 5 {
+		t.Errorf("pre-rollout push = %+v", pushes[0])
+	}
+	ec1, err := s.GetEconomy(1)
+	if err != nil || ec1.Flags != wire.EconomyFlagMigrationEligible || ec1.Gp0f != 10100 {
+		t.Errorf("GetEconomy pre-rollout after match = (%+v, %v)", ec1, err)
+	}
+
+	// Pre-rollout ClaimPromoWithEconomy refuses cash/lobby grant with ErrEconomyNotReady without marking claimed.
+	if _, _, err := s.ClaimPromoWithEconomy(1, "holiday-2026:popup", 10000, 0); !errors.Is(err, ErrEconomyNotReady) {
+		t.Errorf("ClaimPromoWithEconomy on nil economy = %v, want ErrEconomyNotReady", err)
+	}
+	if claimed, _ := s.ClaimedPromos(1); len(claimed) != 0 {
+		t.Errorf("ClaimedPromos mutated on ErrEconomyNotReady: %v", claimed)
+	}
+
+	// AdminResetPlayer -gp only on pre-rollout player keeps MigrationEligible and does not create 0x0E.
+	gp10k := int64(10000)
+	insp, err := s.AdminResetPlayer(AdminResetOpts{Number: 1, SetGP: &gp10k})
+	if err != nil {
+		t.Fatalf("AdminResetPlayer gp-only: %v", err)
+	}
+	if insp.HasEconomy || insp.Gp0f != 10000 || insp.Gp0e != 10000 {
+		t.Errorf("InspectResult gp-only = %+v", insp)
+	}
+
+	// ClaimPromoWithEconomy rollback on save failure reverts both ClaimedPromos and cash/lobby.
+	if _, status, err := s.MigrateEconomy(1, wire.EconomyMigrate{
+		ZackCash: 5000,
+		OwnedZ:   mustCompress(t, economy.DefaultOwned()),
+		EquipZ:   mustCompress(t, economy.DefaultEquip()),
+	}); err != nil || status != stats.StatusDone {
+		t.Fatalf("MigrateEconomy: (%d, %v)", status, err)
+	}
+	tmp := filepath.Join(dir, "players.json.tmp")
+	if err := os.Mkdir(tmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ClaimPromoWithEconomy(1, "rollback:promo", 10000, 8); err == nil {
+		t.Fatal("ClaimPromoWithEconomy succeeded through dir tmp")
+	}
+	if _, err := s.AdminResetPlayer(AdminResetOpts{Number: 1, SetGP: &gp10k, WipeShop: true, ActivePromoClaimKeys: []string{"k"}}); err == nil {
+		t.Fatal("AdminResetPlayer succeeded through dir tmp")
+	}
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+	if claimed, _ := s.ClaimedPromos(1); len(claimed) != 0 {
+		t.Errorf("ClaimedPromos changed on rollback: %v", claimed)
+	}
+	if mask, _ := s.OwnedLobbiesMask(1); mask != 0 {
+		t.Errorf("OwnedLobbiesMask changed on rollback: %#x", mask)
+	}
+	if ec, _ := s.GetEconomy(1); ec.ZackCash != 5000 || ec.ResetEpoch != 0 {
+		t.Errorf("Economy changed on rollback: %+v", ec)
+	}
+
+	// Closed store errors on all new methods.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetEconomy(1); !errors.Is(err, ErrClosed) {
+		t.Errorf("GetEconomy after Close = %v", err)
+	}
+	if _, _, err := s.MigrateEconomy(1, wire.EconomyMigrate{}); !errors.Is(err, ErrClosed) {
+		t.Errorf("MigrateEconomy after Close = %v", err)
+	}
+	if _, err := s.ApplyMatchSettlement(matches.Settlement{}, 100); !errors.Is(err, ErrClosed) {
+		t.Errorf("ApplyMatchSettlement after Close = %v", err)
+	}
+	if _, _, err := s.ApplyBuy(1, wire.EconomyBuy{}); !errors.Is(err, ErrClosed) {
+		t.Errorf("ApplyBuy after Close = %v", err)
+	}
+	if _, _, err := s.ApplyMilestone(1, wire.EconomyMilestone{}, nil); !errors.Is(err, ErrClosed) {
+		t.Errorf("ApplyMilestone after Close = %v", err)
+	}
+	if _, err := s.UpdateEquip(1, nil); !errors.Is(err, ErrClosed) {
+		t.Errorf("UpdateEquip after Close = %v", err)
+	}
+	if err := s.AddPlaytime(1, 10); !errors.Is(err, ErrClosed) {
+		t.Errorf("AddPlaytime after Close = %v", err)
+	}
+	if _, err := s.OwnedLobbiesMask(1); !errors.Is(err, ErrClosed) {
+		t.Errorf("OwnedLobbiesMask after Close = %v", err)
+	}
+	if _, _, err := s.ClaimPromoWithEconomy(1, "k", 0, 0); !errors.Is(err, ErrClosed) {
+		t.Errorf("ClaimPromoWithEconomy after Close = %v", err)
+	}
+	if _, err := s.AdminResetPlayer(AdminResetOpts{Number: 1}); !errors.Is(err, ErrClosed) {
+		t.Errorf("AdminResetPlayer after Close = %v", err)
+	}
+	if _, err := s.InspectPlayer(1); !errors.Is(err, ErrClosed) {
+		t.Errorf("InspectPlayer after Close = %v", err)
+	}
+}
+
+func TestOpenRejectsCorruptEconomyRecords(t *testing.T) {
+	validOwned := base64.StdEncoding.EncodeToString(mustCompress(t, economy.DefaultOwned()))
+	validEquip := base64.StdEncoding.EncodeToString(mustCompress(t, economy.DefaultEquip()))
+	bomb := base64.StdEncoding.EncodeToString(mustCompress(t, make([]byte, 1<<20)))
+	shortOwned := base64.StdEncoding.EncodeToString(mustCompress(t, make([]byte, economy.OwnedSize-1)))
+
+	cases := []struct {
+		name   string
+		econ   string
+		needle string
+	}{
+		{"cash above max", fmt.Sprintf(`{"migrated":true,"zack_cash":%d,"owned_z":%q,"equip_z":%q}`, economy.MaxZackCash+1, validOwned, validEquip), "zack_cash"},
+		{"owned_z bad base64", fmt.Sprintf(`{"migrated":true,"zack_cash":0,"owned_z":"!!!","equip_z":%q}`, validEquip), "owned_z"},
+		{"owned_z bomb", fmt.Sprintf(`{"migrated":true,"zack_cash":0,"owned_z":%q,"equip_z":%q}`, bomb, validEquip), "owned_z"},
+		{"owned_z wrong len", fmt.Sprintf(`{"migrated":true,"zack_cash":0,"owned_z":%q,"equip_z":%q}`, shortOwned, validEquip), "owned_z"},
+		{"equip_z bad zlib", fmt.Sprintf(`{"migrated":true,"zack_cash":0,"owned_z":%q,"equip_z":"AAAA"}`, validOwned), "equip_z"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "players.json")
+			content := rec1(`"economy":` + tc.econ)
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			s, err := Open(dir, fixedNow)
+			if err == nil {
+				s.Close()
+				t.Fatalf("Open accepted corrupt economy %s", tc.name)
+			}
+			if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), tc.needle) {
+				t.Errorf("Open error = %v, want ErrCorrupt naming %q", err, tc.needle)
+			}
+		})
+	}
+}
+
+func TestApplyMigrationBlocks(t *testing.T) {
+	dir := t.TempDir()
+	// Seed two pre-rollout players with no "economy" field (matching pre-0.4.24 players.json).
+	path := filepath.Join(dir, "players.json")
+	seed := `{
+  "last_number": 2,
+  "keys": {
+    "` + hex.EncodeToString(kA[:]) + `": 1,
+    "` + hex.EncodeToString(kB[:]) + `": 2
+  },
+  "players": {
+    "1": {
+      "number": 1,
+      "xuid": 2533274790395905,
+      "name": "Tears",
+      "stats": {
+        "14": {"8216": {"type": 2, "raw": "92b6020000000000"}},
+        "15": {"8216": {"type": 2, "raw": "92b6020000000000"}}
+      }
+    },
+    "2": {
+      "number": 2,
+      "xuid": 2533274790395906,
+      "name": "KASUMI",
+      "stats": {
+        "15": {"8216": {"type": 2, "raw": "50c3000000000000"}}
+      }
+    }
+  }
+}`
+	if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s := mustOpen(t, dir)
+	defer s.Close()
+
+	// Blocking player 1 (and unknown player 999) initializes only player 1 with 0 cash,
+	// default shop/equip, DefaultGP (10,000), reset_epoch=1, force_clear_new_badges=true,
+	// and claims active promos.
+	if err := s.ApplyMigrationBlocks([]uint32{1, 999, 1}, []string{"holiday-2026:popup", "holiday-2026:lobby"}); err != nil {
+		t.Fatalf("ApplyMigrationBlocks: %v", err)
+	}
+
+	st1, err := s.GetEconomy(1)
+	if err != nil {
+		t.Fatalf("GetEconomy(1): %v", err)
+	}
+	wantFlags := wire.EconomyFlagMigrated | wire.EconomyFlagForceClearNewBadges
+	if st1.Flags != wantFlags || st1.ResetEpoch != 1 || st1.ZackCash != 0 || st1.PlaytimeSec != 0 || st1.MilestoneSec != 0 ||
+		st1.Gp0e != DefaultGP || st1.Gp0f != DefaultGP {
+		t.Fatalf("blocked player 1 state = %+v, want flags=%#x epoch=1 cash=0 gp=%d", st1, wantFlags, DefaultGP)
+	}
+	owned1, err := economy.DecompressExact(st1.OwnedZ, economy.OwnedSize)
+	if err != nil || !bytes.Equal(owned1, economy.DefaultOwned()) {
+		t.Fatalf("blocked player 1 owned != DefaultOwned (err=%v)", err)
+	}
+	equip1, err := economy.DecompressExact(st1.EquipZ, economy.EquipSize)
+	if err != nil || !bytes.Equal(equip1, economy.DefaultEquip()) {
+		t.Fatalf("blocked player 1 equip != DefaultEquip (err=%v)", err)
+	}
+	claimed1, err := s.ClaimedPromos(1)
+	if err != nil || len(claimed1) != 2 || claimed1[0] != "holiday-2026:popup" || claimed1[1] != "holiday-2026:lobby" {
+		t.Fatalf("blocked player 1 claimed_promos = %v (err=%v)", claimed1, err)
+	}
+
+	// Attempting to migrate player 1's local save is rejected as already migrated and keeps cash=0.
+	cheatedOwned := economy.DefaultOwned()
+	cheatedOwned[0x10] = 0xFF
+	stMig, status, err := s.MigrateEconomy(1, wire.EconomyMigrate{
+		ZackCash:    999_999,
+		PlaytimeSec: 50000,
+		OwnedZ:      mustCompress(t, cheatedOwned),
+		EquipZ:      mustCompress(t, economy.DefaultEquip()),
+	})
+	if err != nil || status != stats.StatusAlready || stMig.ZackCash != 0 {
+		t.Fatalf("MigrateEconomy(1) = (%+v, status=%d, err=%v), want StatusAlready & cash=0", stMig, status, err)
+	}
+
+	// Player 2 (not blocked) remains eligible to migrate normally.
+	st2, err := s.GetEconomy(2)
+	if err != nil || st2.Flags != wire.EconomyFlagMigrationEligible {
+		t.Fatalf("unblocked player 2 state = (%+v, %v), want MigrationEligible", st2, err)
+	}
+
+	// Legitimate post-rollout cash and GP earned by player 1 are NOT re-wiped on a subsequent startup.
+	earned := uint64(4200)
+	earnedGP := int64(14500)
+	if _, err := s.AdminResetPlayer(AdminResetOpts{Number: 1, SetCash: &earned, SetGP: &earnedGP}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyMigrationBlocks([]uint32{1}, []string{"later-promo:popup"}); err != nil {
+		t.Fatalf("second ApplyMigrationBlocks: %v", err)
+	}
+	if st1After, err := s.GetEconomy(1); err != nil || st1After.ZackCash != 4200 || st1After.Gp0f != 14500 || st1After.ResetEpoch != 1 {
+		t.Fatalf("re-running ApplyMigrationBlocks altered migrated player: %+v (%v)", st1After, err)
+	}
+	if claimedAfter, _ := s.ClaimedPromos(1); len(claimedAfter) != 2 {
+		t.Fatalf("re-running ApplyMigrationBlocks added promos to already-migrated player: %v", claimedAfter)
+	}
+
+	// Reopening from disk preserves player 1's blocked/migrated state.
+	s.Close()
+	if err := s.ApplyMigrationBlocks([]uint32{2}, nil); !errors.Is(err, ErrClosed) {
+		t.Fatalf("ApplyMigrationBlocks after Close = %v, want ErrClosed", err)
+	}
+	s2 := mustOpen(t, dir)
+	defer s2.Close()
+
+	// Save failure rolls back in-memory state cleanly.
+	tmp := filepath.Join(dir, tmpName)
+	if err := os.Mkdir(tmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.ApplyMigrationBlocks([]uint32{2}, []string{"p:popup"}); err == nil {
+		t.Fatal("ApplyMigrationBlocks succeeded through dir tmp")
+	}
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+	if st2After, err := s2.GetEconomy(2); err != nil || st2After.Flags != wire.EconomyFlagMigrationEligible || st2After.Gp0f != 50000 {
+		t.Fatalf("player 2 state changed after rollback: %+v (%v)", st2After, err)
+	}
+	if claimed2, _ := s2.ClaimedPromos(2); len(claimed2) != 0 {
+		t.Fatalf("player 2 claimed_promos changed after rollback: %v", claimed2)
+	}
+}
+
+func TestCashBonusExclusions(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	defer s.Close()
+
+	p1 := signIn(t, s, kA, "Tears")
+	p2 := signIn(t, s, kB, "KASUMI")
+
+	s.SetCashBonusExclusions([]uint32{p1.Number})
+	if !s.CashBonusExcluded(p1.Number) || s.CashBonusExcluded(p2.Number) {
+		t.Fatalf("CashBonusExcluded = (p1=%v, p2=%v), want (true, false)", s.CashBonusExcluded(p1.Number), s.CashBonusExcluded(p2.Number))
+	}
+
+	// Both players gain +1000 GP under a 200% (2x) cash promo:
+	// excluded p1 gets 1x (+1000 cash), non-excluded p2 gets 2x (+2000 cash).
+	pushes, err := s.ApplyMatchSettlement(matches.Settlement{
+		Sid:      [8]byte{1},
+		MatchSeq: 1,
+		Track:    1,
+		Status:   wire.MatchStatusSettled,
+		Changes: []matches.PlayerChange{
+			{Xuid: p1.Xuid, OldGP: DefaultGP, NewGP: DefaultGP + 1000, GpDelta: 1000, NewStreak: 1, Won: true, MatchSeq: 1},
+			{Xuid: p2.Xuid, OldGP: DefaultGP, NewGP: DefaultGP + 1000, GpDelta: 1000, NewStreak: 1, Won: true, MatchSeq: 1},
+		},
+	}, 200)
+	if err != nil {
+		t.Fatalf("ApplyMatchSettlement: %v", err)
+	}
+	if len(pushes) != 2 {
+		t.Fatalf("len(pushes) = %d, want 2", len(pushes))
+	}
+	if pushes[0].Msg.CashDelta != 1000 || pushes[0].Msg.NewCash != economy.DefaultNewCash+1000 {
+		t.Errorf("excluded player 1 cash push = %+v, want CashDelta=1000 NewCash=%d", pushes[0].Msg, economy.DefaultNewCash+1000)
+	}
+	if pushes[1].Msg.CashDelta != 2000 || pushes[1].Msg.NewCash != economy.DefaultNewCash+2000 {
+		t.Errorf("non-excluded player 2 cash push = %+v, want CashDelta=2000 NewCash=%d", pushes[1].Msg, economy.DefaultNewCash+2000)
 	}
 }

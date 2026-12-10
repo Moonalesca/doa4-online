@@ -14,6 +14,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import traceback
@@ -39,9 +40,32 @@ REPO = os.path.normpath(os.path.join(HERE, "..", ".."))
 TOOLS = os.path.join(REPO, "tools")
 HOST = os.path.join(REPO, "tests", "host")
 STAGE = os.path.join(TOOLS, "release_stage.py")
+STAGE_LINUX = os.path.join(TOOLS, "release_stage_linux.py")
 SECTION = os.path.join(TOOLS, "changelog_section.py")
 RUN_HOST = os.path.join(TOOLS, "run_host_tests.py")
-GAME_FILES = ["dead_or_alive_4.exe", "rexruntime.dll", "TracyClient.dll"]
+GAME_FILES = [
+    "dead_or_alive_4.exe",
+    "SDL3.dll",
+    "TracyClient.dll",
+    "rexapp.dll",
+    "rexapu-sdl3.dll",
+    "rexapu.dll",
+    "rexbase.dll",
+    "rexfilesystem.dll",
+    "rexgpu-xenos-d3d12.dll",
+    "rexgpu-xenos-null.dll",
+    "rexgpu-xenos-vulkan.dll",
+    "rexgpu.dll",
+    "rexhid-sdl3.dll",
+    "rexhid-xinput.dll",
+    "rexhid.dll",
+    "rexkernel.dll",
+    "rexppc.dll",
+    "rexui-sdl3.dll",
+    "rexui.dll",
+    "rexxam.dll",
+    "rexxbdm.dll",
+]
 PORT = "0123456789abcdef0123456789abcdef01234567"
 SDK = "b643ea14b38f8475382840a5eb360b0d4090ae5e"
 TAG = "alpha-v0.3.0"
@@ -113,11 +137,14 @@ def stage_release_marker():
 # hashes one file for every name, gives a different line. The exe is the release build's (release plan Task 2: it ends
 # with release_stage.RELEASE_MARKER, after the same first 300,001 bytes as before), so it stages.
 def contents():
-    return {
+    out = {
         "dead_or_alive_4.exe": bytes((i * 7 + (i >> 8) * 13) % 256 for i in range(300_001)) + (stage_release_marker() or b""),
-        "rexruntime.dll": b"rexruntime stand-in\n" * 50,
         "TracyClient.dll": b"",
     }
+    for idx, name in enumerate(GAME_FILES):
+        if name not in out:
+            out[name] = f"{name} stand-in {idx}\n".encode("ascii") * (10 + idx)
+    return {name: out[name] for name in GAME_FILES}
 
 
 def make_build(root, skip=None, decoys=True):
@@ -168,33 +195,43 @@ def test_stage_exact_set(root):
     build = make_build(root)
     code, text, out = stage(root, build)
     check(code == 0, f"stage: exit {code}\n{text}")
-    want = sorted(GAME_FILES + ["SHA256SUMS.txt", NOTICES, ZIP, "DOA4-launcher.zip"])
+    outer_sums_name = "SHA256SUMS-windows.txt"
+    bridge = bool(getattr(load("release_stage"), "BRIDGE_LOOSE_ASSETS", False))
+    want = sorted([ZIP, outer_sums_name, "DOA4-launcher.zip"] + (GAME_FILES + ["SHA256SUMS.txt", NOTICES] if bridge else []))
     check(staged_names(out) == want, f"stage: the staging set is exactly {want}: {staged_names(out)}")
-    for name, data in contents().items():
-        p = os.path.join(out, name)
-        check(os.path.isfile(p) and read(p) == data, f"stage: {name} is a byte copy of the build's")
-    # SHA256SUMS: one line per game file, '<lower hex>  <name>', in the order exe, rexruntime, Tracy; the oracle is hashlib
-    want_sums = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in contents().items())
-    sums = read(os.path.join(out, "SHA256SUMS.txt")) if os.path.isfile(os.path.join(out, "SHA256SUMS.txt")) else b""
-    check(sums == want_sums.encode("ascii"), f"stage: SHA256SUMS.txt is hashlib's three lines\n{sums!r}\nwant\n{want_sums!r}")
-    check(sums.count(b"\n") == 3 and b"\r" not in sums, f"stage: SHA256SUMS.txt has exactly three LF lines (no line for the zips): {sums!r}")
-    # the zip: the three, SHA256SUMS.txt, the notices, README-netplay.txt and recomplauncher.json, nothing else; each
-    # member equal to the staged file
+    # Outer SHA256SUMS-windows.txt: one LF line hashing the zip
     zp = os.path.join(out, ZIP)
+    outer_sums = read(os.path.join(out, outer_sums_name)) if os.path.isfile(os.path.join(out, outer_sums_name)) else b""
+    want_outer = f"{hashlib.sha256(read(zp)).hexdigest()}  {ZIP}\n".encode("ascii") if os.path.isfile(zp) else b""
+    check(outer_sums == want_outer and outer_sums.count(b"\n") == 1 and b"\r" not in outer_sums,
+          f"stage: {outer_sums_name} hashes {ZIP}\n{outer_sums!r}\nwant\n{want_outer!r}")
+    # the zip: all GAME_FILES, inner SHA256SUMS.txt, the notices, README-netplay.txt and recomplauncher.json, nothing else
     members = {}
     if os.path.isfile(zp):
         with zipfile.ZipFile(zp) as z:
             members = {i.filename: z.read(i) for i in z.infolist()}
     want_members = sorted(GAME_FILES + ["SHA256SUMS.txt", NOTICES, "README-netplay.txt", RL_JSON])
     check(sorted(members) == want_members, f"stage: zip members exactly {want_members}: {sorted(members)}")
-    for name in GAME_FILES + ["SHA256SUMS.txt"]:
-        p = os.path.join(out, name)
-        check(name in members and os.path.isfile(p) and members[name] == read(p), f"stage: zip member {name} equals the staged file")
-    # R4-2: the BSD notice duty: THIRD_PARTY_NOTICES.md (the repository's own file) is staged and is in the zip, byte for byte
+    for name, data in contents().items():
+        check(name in members and members[name] == data, f"stage: zip member {name} is a byte copy of the build's")
+        if bridge:
+            p = os.path.join(out, name)
+            check(os.path.isfile(p) and read(p) == data, f"stage (bridge): loose {name} equals the build's")
+    # Inner SHA256SUMS.txt: one line per game file, '<lower hex>  <name>', LF, in GAME_FILES order
+    want_sums = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in contents().items())
+    sums = members.get("SHA256SUMS.txt", b"")
+    check(sums == want_sums.encode("ascii"), f"stage: inner SHA256SUMS.txt matches hashlib\n{sums!r}\nwant\n{want_sums!r}")
+    check(sums.count(b"\n") == len(GAME_FILES) and b"\r" not in sums, f"stage: inner SHA256SUMS.txt has exactly {len(GAME_FILES)} LF lines: {sums!r}")
+    if bridge:
+        loose_sums = read(os.path.join(out, "SHA256SUMS.txt")) if os.path.isfile(os.path.join(out, "SHA256SUMS.txt")) else b""
+        check(loose_sums == sums, "stage (bridge): loose SHA256SUMS.txt matches inner SHA256SUMS.txt")
+    # R4-2: the BSD notice duty: THIRD_PARTY_NOTICES.md (the repository's own file) is in the zip, byte for byte
     notices = read(os.path.join(REPO, NOTICES))
     check(len(notices) > 100, f"stage: the repository's {NOTICES} is a real file ({len(notices)} bytes)")
-    check(os.path.isfile(os.path.join(out, NOTICES)) and read(os.path.join(out, NOTICES)) == notices, f"stage: staged {NOTICES} is the repository's file")
     check(members.get(NOTICES) == notices, f"stage: zip member {NOTICES} is the repository's file")
+    if bridge:
+        check(os.path.isfile(os.path.join(out, NOTICES)) and read(os.path.join(out, NOTICES)) == notices,
+              f"stage (bridge): loose {NOTICES} is the repository's file")
     # the notices of the ported code (P3D-12): numpy (BSD-3), CPython (PSF-2.0) and the libm of Plan 2 (musl), each by name
     for needle in ("numpy", "Python Software Foundation", "musl"):
         check(needle in notices.decode("utf-8", "replace"), f"stage: {NOTICES} names {needle!r}")
@@ -216,14 +253,15 @@ def test_stage_exact_set(root):
     for needle in ("Thirty-one", "Twenty-nine", "## 0."):
         check(needle not in readme, f"stage: README-netplay.txt has no {needle!r} (another version's section)\n{readme}")
     check(b"\r\n" in raw and b"\n" not in raw.replace(b"\r\n", b""), f"stage: README-netplay.txt has CRLF line ends only\n{raw!r}")
-    lp =os.path.join(out, "DOA4-launcher.zip")
+    lp = os.path.join(out, "DOA4-launcher.zip")
     check(os.path.isfile(lp) and read(lp) == b"PK launcher stand-in", "stage: DOA4-launcher.zip is a copy of --launcher-zip")
 
 
 def test_stage_without_launcher(root):
     build = make_build(root, decoys=False)
     code, text, out = stage(root, build, launcher=False)
-    want = sorted(GAME_FILES + ["SHA256SUMS.txt", NOTICES, ZIP])
+    bridge = bool(getattr(load("release_stage"), "BRIDGE_LOOSE_ASSETS", False))
+    want = sorted([ZIP, "SHA256SUMS-windows.txt"] + (GAME_FILES + ["SHA256SUMS.txt", NOTICES] if bridge else []))
     check(code == 0 and staged_names(out) == want, f"stage without --launcher-zip: exit {code}, {staged_names(out)}\n{text}")
 
 
@@ -261,9 +299,9 @@ def test_stage_extra_file_refused(root):
     check(code == 1 and "notes.txt" in text and "not one of the release files" in text,
           f"stage --extra notes.txt: refused by the list rule: exit {code}\n{text}")
     check(staged_names(out) == [], f"stage --extra notes.txt: nothing staged: {staged_names(out)}")
-    code, text, out = stage(root, build, "--extra", "rexruntime.dll", out_name="out_dup")
-    check(code == 1 and "rexruntime.dll" in text and "twice" in text, f"stage --extra rexruntime.dll: refused (named twice): exit {code}\n{text}")
-    check(staged_names(out) == [], f"stage --extra rexruntime.dll: nothing staged: {staged_names(out)}")
+    code, text, out = stage(root, build, "--extra", "rexapp.dll", out_name="out_dup")
+    check(code == 1 and "rexapp.dll" in text and "twice" in text, f"stage --extra rexapp.dll: refused (named twice): exit {code}\n{text}")
+    check(staged_names(out) == [], f"stage --extra rexapp.dll: nothing staged: {staged_names(out)}")
 
 
 # ---- real online Task 22 (R282, R283): the two-PC test build's marker -----------------------------------------------
@@ -412,7 +450,8 @@ def test_stage_refuses_a_test_build_exe(root):
     build = make_build(sub)
     write(os.path.join(build, EXE), with_release(exe_with(marker[:-1], 5000, size)))
     code, text, out = stage(sub, build)
-    check(code == 0 and EXE in staged_names(out), f"stage, an exe with the marker less one byte: staged: exit {code}\n{text}")
+    check(code == 0 and ZIP in staged_names(out) and EXE in zip_members(out),
+          f"stage, an exe with the marker less one byte: staged: exit {code}\n{text}")
 
 
 def release_refused(code, text, out):
@@ -447,7 +486,8 @@ def test_stage_requires_the_release_marker(root):
     build = make_build(sub)
     write(os.path.join(build, EXE), exe_with(rel, (1 << 20) - 10, size))
     code, text, out = stage(sub, build)
-    check(code == 0 and EXE in staged_names(out), f"stage, the release marker across 1 MiB: staged: exit {code}\n{text}")
+    check(code == 0 and ZIP in staged_names(out) and EXE in zip_members(out),
+          f"stage, the release marker across 1 MiB: staged: exit {code}\n{text}")
     # (the --doa2u row of the release-0.3.9 line went with the option: since the importer download plan release_stage
     # stages no doa2u/ tree, so the exe check above covers every release)
 
@@ -3099,9 +3139,12 @@ def test_stage_no_doa2u_option(root):
         check(code == 2 and args[0] in text and staged_names(out) == [],
               f"stage {args[0]}: an unknown option (exit 2), nothing staged: exit {code}\n{text}")
     code, text, out = stage(root, build, launcher=False, out_name="plain")
-    sums = read(os.path.join(out, "SHA256SUMS.txt")) if os.path.isfile(os.path.join(out, "SHA256SUMS.txt")) else b""
-    check(code == 0 and sums.count(b"\n") == 3 and len(sums.split(b"\n")) == 4,
-          f"stage: SHA256SUMS.txt has exactly three lines: exit {code}\n{sums!r}")
+    sums = zip_members(out).get("SHA256SUMS.txt", b"")
+    bridge = bool(getattr(load("release_stage"), "BRIDGE_LOOSE_ASSETS", False))
+    want_plain = sorted([ZIP, "SHA256SUMS-windows.txt"] + (GAME_FILES + ["SHA256SUMS.txt", NOTICES] if bridge else []))
+    check(code == 0 and staged_names(out) == want_plain
+          and sums.count(b"\n") == len(GAME_FILES) and len(sums.split(b"\n")) == len(GAME_FILES) + 1,
+          f"stage: inner SHA256SUMS.txt has exactly {len(GAME_FILES)} lines and staging matches expected set: exit {code}\n{sums!r}")
 
 
 def test_asset_gate_all_options(root):
@@ -3240,13 +3283,18 @@ def test_stage_recomplauncher_json(root):
         check(doc.get("saves") == want_saves, f"stage: {RL_JSON} saves is exactly {want_saves}: {doc.get('saves')!r}")
         program = (doc.get("start") or {}).get("program") or [None]
         check(program[0] in GAME_FILES, f"stage: {RL_JSON} start.program[0] {program[0]!r} is one of {GAME_FILES}")
-    # every name our own updater fetches (updater::kFiles) and SHA256SUMS.txt stay loose staged files
+    # Windows release staging always stages the zip + SHA256SUMS-windows.txt (and loose bridge files while
+    # BRIDGE_LOOSE_ASSETS is True for 0.4.25); every name updater::kFiles expects and inner SHA256SUMS.txt live in the zip.
     header = read(os.path.join(REPO, "src", "doa4_updater.h")).decode("utf-8")
     m = re.search(r"kFiles\[\]\s*=\s*\{([^}]*)\}", header)
     kfiles = re.findall(r'"([^"]+)"', m.group(1)) if m else []
-    check(sorted(kfiles) == sorted(GAME_FILES), f"stage: updater::kFiles is the three game files: {kfiles}")
+    check(sorted(kfiles) == sorted(GAME_FILES), f"stage: updater::kFiles matches GAME_FILES: {kfiles}")
+    bridge = bool(getattr(load("release_stage"), "BRIDGE_LOOSE_ASSETS", False))
+    want_staged = sorted([ZIP, "SHA256SUMS-windows.txt"] + (GAME_FILES + ["SHA256SUMS.txt", NOTICES] if bridge else []))
+    check(staged_names(out) == want_staged,
+          f"stage: staging matches expected set (bridge={bridge}): {staged_names(out)}")
     for name in kfiles + ["SHA256SUMS.txt"]:
-        check(os.path.isfile(os.path.join(out, name)), f"stage: {name} is a loose staged file: {staged_names(out)}")
+        check(name in members, f"stage: {name} is inside {ZIP}: {sorted(members)}")
 
 
 def test_stage_never_ships_the_toml(root):
@@ -3258,7 +3306,7 @@ def test_stage_never_ships_the_toml(root):
     code, text, out = stage(root, build)
     check(code == 0, f"stage with a toml in the build folder: exit {code}\n{text}")
     members = zip_members(out)
-    check(len(members) == 7, f"stage with a toml: the zip was read ({len(members)} members)")
+    check(len(members) == len(GAME_FILES) + 4, f"stage with a toml: the zip was read ({len(members)} members)")
     staged = [os.path.join(d, f) for d, _, fs in os.walk(out) for f in fs] if os.path.isdir(out) else []
     for name in list(members) + staged:
         base = name.replace("\\", "/").rsplit("/", 1)[-1]
@@ -4281,28 +4329,28 @@ def test_pgo_docs(root):
     check("PGO.md" in s6, "docs/BUILDING.md section 6 links docs/PGO.md")
 
 
-GOOD_LOG = "12:00:00.1 quit at frame 4000: quit frame\n12:00:00.2 pgo dump: exe 0, rexruntime.dll 0\n"
+GOOD_LOG = "12:00:00.1 quit at frame 4000: quit frame\n12:00:00.2 pgo dump: exe 0, dlls 12/12\n"
 
 
 def test_pgo_recipe_run_judge(root):
     rc = load("pgo_recipe")
     judge = rc.judge_run
-    ok, why = judge(0, "status ok\nexit 0 after 74 s\n", GOOD_LOG, 2)
+    ok, why = judge(0, "status ok\nexit 0 after 74 s\n", GOOD_LOG, 13)
     check(ok is True, f"run judge: a good run is good: {why}")
-    ok, why = judge(0, "status ok\r\nexit 0\r\n", GOOD_LOG.replace("\n", "\r\n"), 2)
+    ok, why = judge(0, "status ok\r\nexit 0\r\n", GOOD_LOG.replace("\n", "\r\n"), 13)
     check(ok is True, f"run judge: CRLF files read the same: {why}")
-    bad = [((1, "status ok\n", GOOD_LOG, 2), "exit"),
-           ((0, "status failed\n", GOOD_LOG, 2), "status"),
-           ((0, "note\nstatus ok\n", GOOD_LOG, 2), "status"),
-           ((0, None, GOOD_LOG, 2), "status"),
-           ((0, "status ok\n", GOOD_LOG.replace("rexruntime.dll 0", "rexruntime.dll -101"), 2), "dump"),
-           ((0, "status ok\n", GOOD_LOG.replace("rexruntime.dll 0", "rexruntime.dll -100"), 2), "dump"),
-           ((0, "status ok\n", GOOD_LOG.replace("exe 0,", "exe 3,"), 2), "dump"),
-           ((0, "status ok\n", GOOD_LOG.replace("rexruntime.dll 0", "rexruntime.dll 01"), 2), "dump"),
-           ((0, "status ok\n", "12:00:00.1 quit at frame 4000: quit frame\n", 2), "dump"),
-           ((0, "status ok\n", None, 2), "dump"),
-           ((0, "status ok\n", GOOD_LOG, 1), "profraw"),
-           ((0, "status ok\n", GOOD_LOG, 3), "profraw"),
+    bad = [((1, "status ok\n", GOOD_LOG, 13), "exit"),
+           ((0, "status failed\n", GOOD_LOG, 13), "status"),
+           ((0, "note\nstatus ok\n", GOOD_LOG, 13), "status"),
+           ((0, None, GOOD_LOG, 13), "status"),
+           ((0, "status ok\n", GOOD_LOG.replace("dlls 12/12", "dlls 11/12 (failed: rexapp.dll=-1)"), 13), "dump"),
+           ((0, "status ok\n", GOOD_LOG.replace("dlls 12/12", "dlls 0/0"), 1), "dump"),
+           ((0, "status ok\n", GOOD_LOG.replace("exe 0,", "exe 3,"), 13), "dump"),
+           ((0, "status ok\n", GOOD_LOG.replace("dlls 12/12", "dlls 12/12 extra"), 13), "dump"),
+           ((0, "status ok\n", "12:00:00.1 quit at frame 4000: quit frame\n", 13), "dump"),
+           ((0, "status ok\n", None, 13), "dump"),
+           ((0, "status ok\n", GOOD_LOG, 12), "profraw"),
+           ((0, "status ok\n", GOOD_LOG, 14), "profraw"),
            ((0, "status ok\n", GOOD_LOG, 0), "profraw")]
     for args, token in bad:
         ok, why = judge(*args)
@@ -4492,8 +4540,7 @@ POSIX_MANIFEST = os.path.join(HOST, "posix_manifest.txt")
 LINUX_WORKFLOW = os.path.join(REPO, ".github", "workflows", "linux-build.yml")
 BACKSLASH = chr(92)
 LEFT_OUT_STARTS = ("windows header: ", "needs the SDK: ", "needs game files: ", "other: ")
-UPDATER_REFUSAL_FLAGS = ["-D_GLIBCXX_ASSERTIONS", "-D_CRT_SECURE_NO_WARNINGS", "-DDOA4_UPDATER_HOST_TEST", "-pthread", "-I",
-                         "{SDK}/thirdparty"]  # the first 3 are the .bat's translated defines; the rest the POSIX-only flags
+UPDATER_REFUSAL_FLAGS = ["-D_GLIBCXX_ASSERTIONS", "-D_CRT_SECURE_NO_WARNINGS", "-DDOA4_UPDATER_HOST_TEST", "-pthread"]  # the first 3 are the .bat's translated defines; the rest the POSIX-only flags
 
 
 def rel_repo(path):
@@ -4646,7 +4693,6 @@ def include_dirs_of(flags):
     return [flags[i + 1] for i, f in enumerate(flags[:-1]) if f == "-I" and "{SDK}" not in flags[i + 1]]
 
 
-PICOSHA2 = ("src/doa4_updater.cpp", 16, "picosha2/picosha2.h")
 # The runner's WINDOWS_HEADERS, written out here: a name dropped from or added to the constant fails a check below.
 WINDOWS_HEADERS_PIN = ("windows.h", "winsock2.h", "ws2tcpip.h", "winhttp.h", "bcrypt.h", "iphlpapi.h", "intrin.h", "process.h",
                        "psapi.h", "shlobj.h", "shellapi.h", "shobjidl.h", "knownfolders.h", "objbase.h", "wincodec.h",
@@ -4680,8 +4726,7 @@ def left_out_reason(name, rp):
         return "needs the SDK: " + ", ".join(dict.fromkeys(what))
     if pf["fp"]:
         return f"other: floating-point build options ({' '.join(pf['fp'])})"
-    unresolved = [u for p in paths for u in rp.unresolved_includes(p, REPO, dirs)
-                  if not (name == "updater_refusal" and u == PICOSHA2)]
+    unresolved = [u for p in paths for u in rp.unresolved_includes(p, REPO, dirs)]
     if unresolved:
         return "other: an include that is in no repo folder (%s:%d %s)" % unresolved[0]
     if pf["unknown"]:
@@ -4719,11 +4764,10 @@ def test_posix_manifest_covers_every_runner(root):
 
 
 POSIX_SDK_MANIFEST = os.path.join(HOST, "posix_sdk_manifest.txt")
-# The SDK's tests/host/run_<name>_test.bat files at 2b29d604 (the SDK the 0.3.9 line pins), written out from
-# `git ls-tree --name-only 2b29d604 tests/host/`: the SDK list names each once. The Linux job compares the list with the
-# SDK checkout itself (--check-names --repo); this copy is what the suite can see without an SDK.
-SDK_HOST_RUNNERS = ("blend_factor_select", "box_input", "keybinds", "output_gain", "output_speed", "pad_refresher",
-                    "pad_remap", "pad_vibration", "speakers", "submit_snapshot", "unlocked", "xma_loop_data", "xma_loop_seam")
+# The SDK's tests/host/run_<name>_test.bat files on ReXGlue v0.13.0 (`rx013-040-sdk`): the SDK list names each once.
+# The Linux job compares the list with the SDK checkout itself (--check-names --repo); this copy is what the suite can
+# see without an SDK.
+SDK_HOST_RUNNERS = ("submit_snapshot", "unlocked")
 
 
 def test_linux_sdk_list(root):
@@ -4749,13 +4793,13 @@ def test_linux_sdk_list(root):
     raw = read(POSIX_SDK_MANIFEST) if os.path.isfile(POSIX_SDK_MANIFEST) else b""
     runs, left, errors = rp.parse_manifest(raw.decode("utf-8"))
     check(bool(raw) and not errors and b"\r" not in raw, f"sdk list: posix_sdk_manifest.txt is there, LF only, parses with no error: {errors}")
-    want_run = [("submit_snapshot", ["tests/host/submit_snapshot_host_test.cpp", "src/graphics/submit_snapshot.cpp"],
-                 ["-I", "include", "-pthread"]),
+    want_run = [("submit_snapshot", ["tests/host/submit_snapshot_host_test.cpp", "src/gpu/submit_snapshot.cpp"],
+                 ["-I", "include", "-DREX_SUBMIT_SNAPSHOT_HOST_TEST", "-pthread"]),
                 ("unlocked", ["tests/host/unlocked_host_test.cpp"], ["-I", "include", "-ffp-contract=off"])]
     check(runs == want_run, f"sdk list: run lines match submit_snapshot and unlocked: {runs}")
     want_left = [(n, "not on the Linux list yet") for n in SDK_HOST_RUNNERS if n not in ("submit_snapshot", "unlocked")]
-    check(len(left) == 11 and sorted(left) == want_left,
-          f"sdk list: 11 left-out lines, one for each other SDK runner, reason 'not on the Linux list yet': {left}")
+    check(len(left) == len(want_left) and sorted(left) == want_left,
+          f"sdk list: left-out lines match other SDK runners: {left}")
 
 
 def test_posix_manifest_parser(root):
@@ -4949,8 +4993,8 @@ def test_posix_manifest_windows_reach(root):
         check(bat["shape"] in ("a", "b") and sources == bat["sources"] and flags == want and not bat["outside"],
               f"reach: run line {name} names its .bat's sources and translated flags: shape {bat['shape']}, "
               f"{sources} / {bat['sources']}, {flags} / {want}, outside {bat['outside']}")
-    check(unresolved == {("src/doa4_updater.cpp", 16, "picosha2/picosha2.h")},
-          f"reach: the run lines' one unresolved quoted include is picosha2 (it lives in the SDK): {sorted(unresolved)}")
+    check(unresolved == set(),
+          f"reach: the run lines have no unresolved quoted include: {sorted(unresolved)}")
     for name, reason in left:
         path = os.path.join(HOST, f"run_{name}_test.bat")
         bat = read_runner_bat(path) if os.path.isfile(path) else {"shape": None, "sources": []}
@@ -5469,17 +5513,17 @@ def test_linux_workflow(root):
           f"linux workflow: the 'SDK host tests' step runs in doa4-recomp and its run survives the tee (set -o pipefail before it)")
     check(len(sdk_named) == 1 and "continue-on-error" not in sdk_step and re.search(r"(?m)^\s*if:", sdk_step) is None,
           f"linux workflow: the 'SDK host tests' step can fail the job: no continue-on-error and no if: key: {sdk_named}")
-    # the "SDK thread test" step: the SDK's thread_unit_tests, configured with the tests on and the -march pair of the
-    # game's configure (the SDK does not compile without SSSE3), built, found once and run, all through the tee
+    # the "SDK thread test" step: the SDK's unit_tests ([kernel][threads]), configured with the tests on and the -march
+    # pair of the game's configure (the SDK does not compile without SSSE3), built, found once and run, all through tee
     thr = [s for s in steps if s.split("\n")[0].strip() == "name: SDK thread test"]
     thr_step = thr[0] if len(thr) == 1 else ""
     thr_code = "\n".join(l for l in thr_step.split("\n") if not l.strip().startswith("#"))
     thr_words = thr_code.split()
     check(len(thr) == 1 and "-DREXGLUE_BUILD_TESTS=ON" in thr_words and "--target" in thr_words
-          and "thread_unit_tests" in thr_words[thr_words.index("--target") + 1:][:1]
+          and "unit_tests" in thr_words[thr_words.index("--target") + 1:][:1]
           and '"-DCMAKE_C_FLAGS=-march=x86-64-v2"' in thr_words and '"-DCMAKE_CXX_FLAGS=-march=x86-64-v2"' in thr_words,
           f"linux workflow: one step 'SDK thread test' with -DREXGLUE_BUILD_TESTS=ON, the -march=x86-64-v2 pair for C and "
-          f"C++ and --target thread_unit_tests: {len(thr)} steps, {thr_step!r}")
+          f"C++ and --target unit_tests: {len(thr)} steps, {thr_step!r}")
     check("| tee thread_tests.log" in thr_code and "set -o pipefail" in thr_code.split("| tee thread_tests.log")[0]
           and re.search(r"(?m)^        working-directory: doa4-recomp$", thr_step) is not None,
           f"linux workflow: the 'SDK thread test' step runs in doa4-recomp and its output goes through | tee "
@@ -5492,13 +5536,13 @@ def test_linux_workflow(root):
         """The index of the one 'SDK thread test' line that matches pattern in full, else -1 (none, or more than one)."""
         hits = [i for i, l in enumerate(thr_script) if re.fullmatch(pattern, l)]
         return hits[0] if len(hits) == 1 else -1
-    thr_find = thr_at(r'mapfile -t bins < <\(find "\$GITHUB_WORKSPACE/sdk-tests" -type f -name thread_unit_tests -perm -u\+x\)')
+    thr_find = thr_at(r'mapfile -t bins < <\(find "\$GITHUB_WORKSPACE/sdk-tests" -type f -name unit_tests -perm -u\+x\)')
     thr_n = thr_at(r'n=\$\{#bins\[@\]\}')
     thr_one = thr_at(r'if \[ "\$n" -ne 1 \]; then (.*; )?exit 1; fi')
-    thr_run = thr_at(r'"\$\{bins\[0\]\}"')
+    thr_run = thr_at(r'"\$\{bins\[0\]\}" "\[kernel\]\[threads\]"')
     check(0 < thr_find < thr_n < thr_one < thr_run,
-          f"linux workflow: the 'SDK thread test' step finds thread_unit_tests under sdk-tests, fails unless exactly one is "
-          f"found, then runs it: lines {thr_find}, {thr_n}, {thr_one}, {thr_run}")
+          f"linux workflow: the 'SDK thread test' step finds unit_tests under sdk-tests, fails unless exactly one is "
+          f"found, then runs [kernel][threads]: lines {thr_find}, {thr_n}, {thr_one}, {thr_run}")
     ups = [s for s in steps if "actions/upload-artifact" in s]
     up = upload_paths(ups[0]) if len(ups) == 1 else None
     check(up is not None and "doa4-recomp/host_tests_sdk.log" in up and "doa4-recomp/thread_tests.log" in up,
@@ -5555,8 +5599,8 @@ def test_linux_workflow(root):
     check(0 < bin_at < ldd_at < print_at < nf_at,
           f"linux workflow: the 'Runtime libraries' step runs ldd on the binary, prints its output and fails on a "
           f"'not found' line: lines {ldd_at}, {print_at}, {nf_at}")
-    dir_at = at(r'if \[ ! -e "\$\(dirname "\$bin"\)/librexruntime\.so" \]; then (.*; )?exit 1; fi')
-    check(0 < bin_at < dir_at, f"linux workflow: the 'Runtime libraries' step fails when librexruntime.so is not in the "
+    dir_at = at(r'if \[ ! -e "\$\(dirname "\$bin"\)/librexapp\.so" \]; then (.*; )?exit 1; fi')
+    check(0 < bin_at < dir_at, f"linux workflow: the 'Runtime libraries' step fails when librexapp.so is not in the "
           f"binary's own folder: line {dir_at}")
     check(bool(script) and not any(re.search(r"\|\|\s*true\b|\bexit 0\b|^set \+e", l) for l in script),
           f"linux workflow: the 'Runtime libraries' script swallows no failure (no '|| true', 'exit 0' or 'set +e'): {script}")
@@ -5573,7 +5617,7 @@ def test_linux_workflow(root):
                  ('libs=$(ldd "$bin" 2>&1) || { echo "$libs"; echo "ldd failed on $bin"; exit 1; }',),
                  ('echo "$libs"',),
                  ("if grep -q 'not found' <<< \"$libs\"; then echo \"a shared library of $bin is not found\"; exit 1; fi",),
-                 ('if [ ! -e "$(dirname "$bin")/librexruntime.so" ]; then echo "librexruntime.so is not in $(dirname "$bin")"; '
+                 ('if [ ! -e "$(dirname "$bin")/librexapp.so" ]; then echo "librexapp.so is not in $(dirname "$bin")"; '
                   'exit 1; fi',))
     rt_seen = [sum(1 for l in script if l in alts) for alts in rt_pinned]
     rt_free = [l for l in script if not any(l in alts for alts in rt_pinned)]
@@ -5641,6 +5685,176 @@ def test_extra_block_wiring(root):
     for name, landed, mutant_problems in results:
         check(landed and bool(mutant_problems), f"extra block wiring mutant {name!r}: landed {landed}, "
                                                 f"caught {bool(mutant_problems)}")
+
+
+def make_linux_build(build_dir, marker="release"):
+    """Synthetic Linux build dir with dead_or_alive_4 and representative runtime .so files."""
+    os.makedirs(build_dir, exist_ok=True)
+    rel_marker = stage_release_marker() or b"DOA4_RPO_RELEASE"
+    test_marker = getattr(load("release_stage"), "TEST_BUILD_MARKER", b"DOA4_RPO_TEST_BUILD")
+    if marker == "release":
+        exe_bytes = b"\x7fELF" + b"x" * 1024 + rel_marker + b"y" * 1024
+    elif marker == "test":
+        exe_bytes = b"\x7fELF" + b"x" * 1024 + test_marker + b"y" * 1024
+    else:
+        exe_bytes = b"\x7fELF" + b"x" * 1024
+    write(os.path.join(build_dir, "dead_or_alive_4"), exe_bytes)
+    for lib in ("librexapp.so", "librexbase.so", "librexkernel.so", "libSDL3.so.0.2.0", "libTracyClient.so"):
+        write(os.path.join(build_dir, lib), b"\x7fELF" + lib.encode("ascii"))
+    # Create intra-dir SONAME symlink when OS allows (Linux or Windows Developer Mode)
+    can_symlink = False
+    try:
+        os.symlink("libSDL3.so.0.2.0", os.path.join(build_dir, "libSDL3.so.0"))
+        can_symlink = True
+    except OSError:
+        pass
+    return can_symlink
+
+
+def test_linux_stage_exact_set_and_tarball(root):
+    build = os.path.join(root, "build")
+    out = os.path.join(root, "staging-linux")
+    changelog = os.path.join(root, "CHANGELOG.md")
+    write(changelog, b"## 0.3.0 (2026-12-06)\n\n- Linux release support.\n")
+    can_symlink = make_linux_build(build, marker="release")
+    code, text = run(STAGE_LINUX, "--build", build, "--out", out, "--tag", TAG,
+                     "--port-commit", PORT, "--sdk-commit", SDK, "--changelog", changelog)
+    check(code == 0, f"linux stage: exit {code}\n{text}")
+    tar_name = f"DOA4-{TAG}-Linux-x64.tar.gz"
+    sums_name = "SHA256SUMS-linux.txt"
+    got_files = sorted(os.listdir(out)) if os.path.isdir(out) else []
+    check(got_files == sorted([tar_name, sums_name]),
+          f"linux stage: staging holds only tarball and SHA256SUMS-linux.txt (no Windows asset collisions): {got_files}")
+    if code != 0:
+        return
+    tar_path = os.path.join(out, tar_name)
+    tar_sha = hashlib.sha256(read(tar_path)).hexdigest()
+    sums_text = read(os.path.join(out, sums_name)).decode("ascii")
+    check(sums_text == f"{tar_sha}  {tar_name}\n",
+          f"linux stage: SHA256SUMS-linux.txt hashes the tarball: {sums_text!r}")
+    with tarfile.open(tar_path, "r:gz") as tf:
+        members = {m.name: m for m in tf.getmembers()}
+        want_regular = ["dead_or_alive_4", "libSDL3.so.0.2.0", "libTracyClient.so", "librexapp.so", "librexbase.so", "librexkernel.so"]
+        for name in want_regular + ["SHA256SUMS.txt", "THIRD_PARTY_NOTICES.md", "README-netplay.txt"]:
+            check(name in members, f"linux tarball: contains {name}")
+        if "dead_or_alive_4" in members:
+            check((members["dead_or_alive_4"].mode & 0o777) == 0o755,
+                  f"linux tarball: dead_or_alive_4 mode 0755: {oct(members['dead_or_alive_4'].mode)}")
+        if can_symlink:
+            check("libSDL3.so.0" in members and members["libSDL3.so.0"].issym()
+                  and members["libSDL3.so.0"].linkname == "libSDL3.so.0.2.0",
+                  f"linux tarball: preserves intra-dir SONAME symlink: {members.get('libSDL3.so.0')}")
+        inner_sums = tf.extractfile("SHA256SUMS.txt").read().decode("ascii")
+        expected_inner = "".join(
+            f"{hashlib.sha256(read(os.path.join(build, n))).hexdigest()}  {n}\n"
+            for n in ["dead_or_alive_4"] + sorted(want_regular[1:], key=lambda s: (s.lower(), s))
+        )
+        check(inner_sums == expected_inner, f"linux tarball: inner SHA256SUMS.txt matches binary + regular .so files:\n{inner_sums!r}\nvs\n{expected_inner!r}")
+        readme = tf.extractfile("README-netplay.txt").read().decode("utf-8")
+        check("Linux release support." in readme and "./dead_or_alive_4" in readme and TAG in readme,
+              f"linux tarball: README-netplay.txt has changelog + Linux run instructions")
+
+
+def test_linux_stage_refusals(root):
+    changelog = os.path.join(root, "CHANGELOG.md")
+    write(changelog, b"## 0.3.0 (2026-12-06)\n\n- Notes.\n")
+    # 1. Refuses TEST_BUILD_MARKER
+    b_test = os.path.join(root, "b_test")
+    make_linux_build(b_test, marker="test")
+    code, text = run(STAGE_LINUX, "--build", b_test, "--out", os.path.join(root, "o_test"),
+                     "--tag", TAG, "--port-commit", PORT, "--sdk-commit", SDK, "--changelog", changelog)
+    check(code == 1 and "DOA4_RPO_TEST_BUILD" in text, f"linux stage: refuses TEST_BUILD_MARKER: {code} {text}")
+    # 2. Refuses missing RELEASE_MARKER
+    b_dev = os.path.join(root, "b_dev")
+    make_linux_build(b_dev, marker="none")
+    code, text = run(STAGE_LINUX, "--build", b_dev, "--out", os.path.join(root, "o_dev"),
+                     "--tag", TAG, "--port-commit", PORT, "--sdk-commit", SDK, "--changelog", changelog)
+    check(code == 1 and "DOA4_RPO_RELEASE" in text, f"linux stage: refuses missing RELEASE_MARKER: {code} {text}")
+    # 3. Refuses missing librexapp.so
+    b_nolib = os.path.join(root, "b_nolib")
+    make_linux_build(b_nolib, marker="release")
+    os.remove(os.path.join(b_nolib, "librexapp.so"))
+    code, text = run(STAGE_LINUX, "--build", b_nolib, "--out", os.path.join(root, "o_nolib"),
+                     "--tag", TAG, "--port-commit", PORT, "--sdk-commit", SDK, "--changelog", changelog)
+    check(code == 1 and "librexapp.so" in text, f"linux stage: refuses missing librexapp.so: {code} {text}")
+    # 4. Refuses game data via --extra
+    b_ok = os.path.join(root, "b_ok")
+    make_linux_build(b_ok, marker="release")
+    write(os.path.join(b_ok, "default.xex"), b"xex")
+    code, text = run(STAGE_LINUX, "--build", b_ok, "--out", os.path.join(root, "o_xex"),
+                     "--tag", TAG, "--port-commit", PORT, "--sdk-commit", SDK, "--changelog", changelog,
+                     "--extra", "default.xex")
+    check(code == 1 and "game data" in text, f"linux stage: refuses game data: {code} {text}")
+    # 5. Refuses non-empty staging dir
+    o_used = os.path.join(root, "o_used")
+    write(os.path.join(o_used, "leftover"), b"x")
+    code, text = run(STAGE_LINUX, "--build", b_ok, "--out", o_used,
+                     "--tag", TAG, "--port-commit", PORT, "--sdk-commit", SDK, "--changelog", changelog)
+    check(code == 1 and "not empty" in text, f"linux stage: refuses non-empty staging dir: {code} {text}")
+    # 6. Symlink target validation (escaping, broken, subdirectory, or non-runtime-lib targets refused)
+    mod = load("release_stage_linux")
+    try:
+        mod.validate_symlink_target(b_ok, "libSDL3.so.0", "../escape.so")
+        check(False, "linux stage: escaping symlink must be refused")
+    except mod.Refused as e:
+        check("outside" in str(e) or "escapes" in str(e), f"linux stage: escaping symlink reason: {e}")
+    try:
+        mod.validate_symlink_target(b_ok, "libSDL3.so.0", "libmissing.so.9")
+        check(False, "linux stage: broken symlink must be refused")
+    except mod.Refused as e:
+        check("missing" in str(e) or "broken" in str(e), f"linux stage: broken symlink reason: {e}")
+    write(os.path.join(b_ok, "sub", "libSDL3.so.0.2.0"), b"\x7fELF")
+    try:
+        mod.validate_symlink_target(b_ok, "libSDL3.so.0", "sub/libSDL3.so.0.2.0")
+        check(False, "linux stage: subdirectory symlink target must be refused")
+    except mod.Refused as e:
+        check("same folder" in str(e) or "subdirectory" in str(e), f"linux stage: subdir symlink reason: {e}")
+    write(os.path.join(b_ok, "libother.so.1"), b"\x7fELF")
+    try:
+        mod.validate_symlink_target(b_ok, "librexfoo.so", "libother.so.1")
+        check(False, "linux stage: symlink to non-runtime lib must be refused")
+    except mod.Refused as e:
+        check("runtime library" in str(e) or "not bundled" in str(e), f"linux stage: non-runtime symlink reason: {e}")
+    check(mod.is_runtime_lib("libc++.so.1") and mod.is_runtime_lib("libc++abi.so.1"),
+          "linux stage: recognizes bundled libc++.so.1 and libc++abi.so.1")
+
+
+def test_netplay_release_linux_job(root):
+    t = workflow_text()
+    check("workflow_dispatch" not in t, "netplay-release: keeps strict PUBLISH RULE (no workflow_dispatch)")
+    # Windows build job passes cross-play release commit defines
+    win_cm = [l for l in configure_step(t) if l.startswith("cmake --preset win-amd64-release")]
+    check(len(win_cm) == 1
+          and "-DDOA4_RELEASE_PORT_COMMIT=" in win_cm[0]
+          and "-DDOA4_RELEASE_SDK_COMMIT=" in win_cm[0],
+          f"netplay-release: Windows configure passes DOA4_RELEASE_PORT_COMMIT and DOA4_RELEASE_SDK_COMMIT: {win_cm}")
+    # Linux build job exists on ubuntu-22.04 with release defines, ABI check, and Linux staging
+    m_linux = re.search(r"(?ms)^  build-linux:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", t)
+    check(m_linux is not None, "netplay-release: has build-linux job")
+    lj = m_linux.group(1) if m_linux else ""
+    check("runs-on: ubuntu-22.04" in lj, "netplay-release build-linux: runs on ubuntu-22.04")
+    check("glslc" not in lj, "netplay-release build-linux: does not install Ubuntu-24.04-only glslc on 22.04")
+    check("libc++-23-dev" in lj and "libc++abi-23-dev" in lj and "-stdlib=libc++" in lj,
+          "netplay-release build-linux: uses Clang 23 libc++ (supports C++23 <format> with zero GLIBCXX dep)")
+    check("-DREXGLUE_ENABLE_TRACY=OFF" in lj,
+          "netplay-release build-linux: disables Tracy in Release so POST_BUILD does not require libTracyClient.so")
+    check("cmake --preset linux-amd64-release" in lj
+          and "-DDOA4_RPO_RELEASE=ON" in lj
+          and "-DDOA4_RELEASE_PORT_COMMIT=" in lj
+          and "-DDOA4_RELEASE_SDK_COMMIT=" in lj
+          and "-march=x86-64-v2" in lj,
+          "netplay-release build-linux: configures linux-amd64-release with RPO release, commits, and x86-64-v2")
+    check("readelf" in lj and "--version-info" in lj and "2.35" in lj and "3.4.30" in lj,
+          "netplay-release build-linux: checks GLIBC <= 2.35 and GLIBCXX <= 3.4.30")
+    check('["ldd", t]' in lj,
+          "netplay-release build-linux: runs ldd across dead_or_alive_4 and all bundled .so modules")
+    check("tools/release_stage_linux.py" in lj and "release-staging-linux" in lj,
+          "netplay-release build-linux: stages with release_stage_linux.py and uploads release-staging-linux")
+    # publish job waits for build-linux and uploads both Windows and Linux staged assets
+    m_pub = re.search(r"(?ms)^  publish:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", t)
+    pj = m_pub.group(1) if m_pub else ""
+    check("build-linux" in pj and "release-staging-linux" in pj and "staging-linux" in pj,
+          "netplay-release publish: needs build-linux, downloads release-staging-linux, and uploads staging-linux")
 
 
 def main():

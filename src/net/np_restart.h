@@ -75,6 +75,11 @@ struct RelaunchPlan {
 RelaunchPlan PlanRelaunch(const std::wstring& command_line, unsigned long parent_pid, const std::filesystem::path* handoff,
                           bool after_session, bool parent_use_show, unsigned short parent_show);
 
+// On Linux, renaming the running executable to <name>.old or <name>.dev during an in-game update causes
+// /proc/self/exe to point to the renamed backup (or append " (deleted)" if unlinked). Strips those suffixes when the
+// unsuffixed sibling exists as a regular file, so "Restart game" launches the newly installed binary.
+std::filesystem::path ResolveRelaunchExe(const std::filesystem::path& exe);
+
 // Starts this exe again with the same command line, as PlanRelaunch says (like MenuDialog::Restart, doa4_menu.cpp:
 // 677-700). The caller then quits. False (and *error) when the process could not be created.
 bool Relaunch(const std::filesystem::path* handoff, bool after_session, std::string* error);

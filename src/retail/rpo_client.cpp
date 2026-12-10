@@ -232,7 +232,8 @@ uint32_t Le32(const uint8_t* p) {
 
 bool IsReplyType(uint8_t t) {
   return t == wire::kTypeAck || t == wire::kTypeRoomCreated || t == wire::kTypeRoomList ||
-         t == wire::kTypeRoomJoined || t == wire::kTypeStats || t == wire::kTypeBoard;
+         t == wire::kTypeRoomJoined || t == wire::kTypeStats || t == wire::kTypeBoard ||
+         t == wire::kTypeEconomyState;
 }
 
 // A server reply's body decodes as its type says (WIRE.md: a malformed message closes the connection).
@@ -244,6 +245,7 @@ bool ReplyDecodes(uint8_t t, std::span<const uint8_t> b) {
     case wire::kTypeRoomJoined: return wire::DecodeRoomJoined(b).has_value();
     case wire::kTypeStats: return wire::DecodeStats(b).has_value();
     case wire::kTypeBoard: return wire::DecodeBoard(b).has_value();
+    case wire::kTypeEconomyState: return wire::DecodeEconomyState(b).has_value();
     default: return false;
   }
 }
@@ -266,12 +268,26 @@ bool RequestDecodes(uint8_t t, std::span<const uint8_t> b, bool post) {
     case wire::kTypeStatsRead: return wire::DecodeStatsRead(b).has_value();
     case wire::kTypeBoardRead: return wire::DecodeBoardRead(b).has_value();
     case wire::kTypeRttReport: return post && wire::DecodeRttReport(b).has_value();
+    case wire::kTypePromoList: return post && wire::DecodePromoList(b).has_value();
+    case wire::kTypePromoClaim: return wire::DecodePromoClaim(b).has_value();
+    case wire::kTypeMatchStart: return wire::DecodeMatchStart(b).has_value();
+    case wire::kTypeMatchResult: return wire::DecodeMatchResult(b).has_value();
+    case wire::kTypeRoomBonusClaim: return wire::DecodeRoomBonusClaim(b).has_value();
+    case wire::kTypeEconomyGet: return wire::DecodeEconomyGet(b).has_value();
+    case wire::kTypeEconomyMigrate: return wire::DecodeEconomyMigrate(b).has_value();
+    case wire::kTypeEconomyBuy: return wire::DecodeEconomyBuy(b).has_value();
+    case wire::kTypeEconomyMilestone: return wire::DecodeEconomyMilestone(b).has_value();
+    case wire::kTypeEconomyEquip: return wire::DecodeEconomyEquip(b).has_value();
     default: return false;
   }
 }
 
-// WIRE.md W1: the types whose body is empty (PING, REPLACED). An empty Encode result is framed only for these.
-bool EmptyBodyType(uint8_t t) { return t == wire::kTypePing || t == wire::kTypeReplaced; }
+// WIRE.md W1: types whose valid body is empty (PING, REPLACED, PROMO_LIST, ECONOMY_GET). An empty Encode result is
+// framed only for these.
+bool EmptyBodyType(uint8_t t) {
+  return t == wire::kTypePing || t == wire::kTypeReplaced || t == wire::kTypePromoList ||
+         t == wire::kTypeEconomyGet;
+}
 
 const char* ResultName(SignIn::Result r) {
   switch (r) {
@@ -449,8 +465,10 @@ void Client::Stop() {
   {
     std::lock_guard<std::mutex> l(mu_);
     stop_ = true;
+    FailWaitingLocked();
   }
   cv_.notify_all();
+  sync_cv_.notify_all();
   if (thread_.joinable()) thread_.join();
   {
     std::lock_guard<std::mutex> l(mu_);
@@ -471,7 +489,7 @@ uint32_t Client::Enqueue(uint8_t type, std::vector<uint8_t> body, bool post) {
   ExpireLocked(now);
   if (!valid) ++counters_.encode_failures;
   if (post) {
-    if (valid && link_ == Link::kUp && !stop_) out_.push_back({0, type, std::move(body)});
+    if (valid && link_ == Link::kUp && !stop_) out_.push_back({0, 0, type, std::move(body)});
     return 0;
   }
   if (tickets_.size() >= kMaxTickets) return 0;
@@ -485,8 +503,49 @@ uint32_t Client::Enqueue(uint8_t type, std::vector<uint8_t> body, bool post) {
     k.ready_at = now;
     return t;
   }
-  out_.push_back({t, type, std::move(body)});
+  out_.push_back({t, 0, type, std::move(body)});
   return t;
+}
+
+bool Client::SendEncodedPost(uint8_t type, std::vector<uint8_t> body) {
+  const bool valid = (EmptyBodyType(type) || !body.empty()) && RequestDecodes(type, body, true);
+  std::lock_guard<std::mutex> l(mu_);
+  if (!valid) {
+    ++counters_.encode_failures;
+    return false;
+  }
+  if (link_ != Link::kUp || stop_) return false;
+  out_.push_back({0, 0, type, std::move(body)});
+  return true;
+}
+
+std::optional<std::shared_ptr<Client::SyncWait>> Client::SyncRoundTrip(uint8_t type, std::vector<uint8_t> body,
+                                                                       std::chrono::milliseconds timeout) {
+  const bool valid = !body.empty() && RequestDecodes(type, body, false);
+  std::unique_lock<std::mutex> l(mu_);
+  if (!valid) {
+    ++counters_.encode_failures;
+    return std::nullopt;
+  }
+  if (link_ != Link::kUp || stop_) return std::nullopt;
+  auto slot = std::make_shared<SyncWait>();
+  slot->type = type;
+  uint32_t sid = next_sync_id_++;
+  while (sid == 0 || sync_waits_.count(sid) != 0) {
+    sid = next_sync_id_++;
+  }
+  if (next_sync_id_ == 0) next_sync_id_ = 1;
+  sync_waits_[sid] = slot;
+  out_.push_back({0, sid, type, std::move(body)});
+  const auto wait_for = std::max(timeout, std::chrono::milliseconds::zero());
+  sync_cv_.wait_until(l, Clock::now() + wait_for, [&] { return slot->done || stop_.load(); });
+  sync_waits_.erase(sid);
+  if (slot->seq != 0) {
+    auto it = seq_to_sync_.find(slot->seq);
+    if (it != seq_to_sync_.end() && it->second == sid) seq_to_sync_.erase(it);
+  }
+  if (!slot->done || !slot->ok) return std::nullopt;
+  return slot;
 }
 
 uint32_t Client::Submit(uint8_t type, std::vector<uint8_t> body) {
@@ -524,8 +583,61 @@ void Client::SetLocalCatalog(std::vector<uint8_t> bytes) {
   local_catalog_ = std::move(bytes);
   has_local_catalog_ = true;
   if (link_ == Link::kUp && !stop_ && !wire_body.empty()) {
-    out_.push_back({0, wire::kTypeCatalogSet, std::move(wire_body)});
+    out_.push_back({0, 0, wire::kTypeCatalogSet, std::move(wire_body)});
   }
+}
+
+void Client::ClaimPromo(std::string_view id, uint8_t stage, uint8_t lobby_id) {
+  std::vector<uint8_t> body = wire::Encode(wire::PromoClaim{std::string(id), stage, lobby_id});
+  if (body.empty()) return;
+  std::lock_guard<std::mutex> l(mu_);
+  for (const auto& p : pending_promo_claims_) {
+    if (p.id == id && p.stage == stage && p.lobby_id == lobby_id) return;
+  }
+  pending_promo_claims_.push_back(PendingPromoClaim{std::string(id), stage, lobby_id, std::move(body), 0, {}});
+}
+
+void Client::SendPromoClaim(std::string_view id, uint8_t stage, uint8_t lobby_id) {
+  ClaimPromo(id, stage, lobby_id);
+}
+
+bool Client::SyncPromoClaim(std::string_view id, uint8_t stage, uint8_t lobby_id, std::chrono::milliseconds timeout) {
+  std::vector<uint8_t> body = wire::Encode(wire::PromoClaim{std::string(id), stage, lobby_id});
+  return SyncRoundTrip(wire::kTypePromoClaim, std::move(body), timeout).has_value();
+}
+
+bool Client::SendMatchStart(const wire::MatchStart& msg) {
+  return SendEncodedPost(wire::kTypeMatchStart, wire::Encode(msg));
+}
+
+bool Client::SendMatchResult(const wire::MatchResult& msg) {
+  return SendEncodedPost(wire::kTypeMatchResult, wire::Encode(msg));
+}
+
+bool Client::SendRoomBonusClaim(const wire::RoomBonusClaim& msg) {
+  return SendEncodedPost(wire::kTypeRoomBonusClaim, wire::Encode(msg));
+}
+
+bool Client::SendEconomyMigrate(const wire::EconomyMigrate& msg) {
+  return SendEncodedPost(wire::kTypeEconomyMigrate, wire::Encode(msg));
+}
+
+bool Client::SendEconomyEquip(const wire::EconomyEquip& msg) {
+  return SendEncodedPost(wire::kTypeEconomyEquip, wire::Encode(msg));
+}
+
+std::optional<wire::EconomyState> Client::SyncEconomyBuy(const wire::EconomyBuy& msg,
+                                                         std::chrono::milliseconds timeout) {
+  auto slot = SyncRoundTrip(wire::kTypeEconomyBuy, wire::Encode(msg), timeout);
+  if (!slot) return std::nullopt;
+  return (*slot)->economy;
+}
+
+std::optional<wire::EconomyState> Client::SyncEconomyMilestone(const wire::EconomyMilestone& msg,
+                                                               std::chrono::milliseconds timeout) {
+  auto slot = SyncRoundTrip(wire::kTypeEconomyMilestone, wire::Encode(msg), timeout);
+  if (!slot) return std::nullopt;
+  return (*slot)->economy;
 }
 
 bool Client::QueueStatsWrite(std::vector<uint8_t> body) {
@@ -705,6 +817,15 @@ bool Client::TakeRoomGone(wire::RoomGone* out) {
   return true;
 }
 
+bool Client::TakeMatchSettled(wire::MatchSettled* out) {
+  if (!out) return false;
+  std::lock_guard<std::mutex> l(mu_);
+  if (match_settled_.empty()) return false;
+  *out = match_settled_.front();
+  match_settled_.pop_front();
+  return true;
+}
+
 Client::Link Client::link() const {
   std::lock_guard<std::mutex> l(mu_);
   return link_;
@@ -779,6 +900,26 @@ void Client::FailWaitingLocked() {
   seq_to_ticket_.clear();
   post_seqs_.clear();
   out_.clear();
+  for (auto& [sid, slot] : sync_waits_) {
+    slot->ok = false;
+    slot->done = true;
+  }
+  sync_waits_.clear();
+  seq_to_sync_.clear();
+  sync_cv_.notify_all();
+  for (auto& p : pending_promo_claims_) {
+    p.inflight_seq = 0;
+    p.due_at = {};
+  }
+}
+
+void Client::QueueAutoRequestsLocked() {
+  if (has_local_catalog_) {
+    std::vector<uint8_t> wire_body = wire::Encode(wire::CatalogSet{local_catalog_});
+    if (!wire_body.empty()) out_.push_back({0, 0, wire::kTypeCatalogSet, std::move(wire_body)});
+  }
+  out_.push_back({0, 0, wire::kTypePromoList, {}});
+  out_.push_back({0, 0, wire::kTypeEconomyGet, {}});
 }
 
 // ---- the client thread ----
@@ -940,8 +1081,47 @@ bool Client::HandleFrame(Conn* c, std::span<const uint8_t> bytes, End* end) {
       return false;
     }
     if (StatsAck(type, body)) return true;  // Task 16a: the stats write in flight (the outbox is called with mu_ free)
+    std::optional<wire::EconomyState> es;
+    if (type == wire::kTypeEconomyState) {
+      es = wire::DecodeEconomyState(body);
+      if (es && cfg_.on_economy_state) cfg_.on_economy_state(*es);  // outside mu_
+      if (es && es->req == 0) return true;  // unsolicited push (e.g. after PROMO_CLAIM)
+    }
     uint32_t req = Le32(body.data());
     std::lock_guard<std::mutex> l(mu_);
+    auto ss = seq_to_sync_.find(req);
+    if (ss != seq_to_sync_.end()) {
+      const uint32_t sid = ss->second;
+      seq_to_sync_.erase(ss);
+      auto sw = sync_waits_.find(sid);
+      if (sw != sync_waits_.end()) {
+        auto& slot = sw->second;
+        if (es && (slot->type == wire::kTypeEconomyBuy || slot->type == wire::kTypeEconomyMilestone)) {
+          slot->economy = std::move(*es);
+          slot->ok = true;
+          slot->done = true;
+        } else if (type == wire::kTypeAck && slot->type == wire::kTypePromoClaim) {
+          slot->ok = (body[4] == 0);
+          slot->done = true;
+          ++counters_.post_replies;
+          if (body[4] != 0) ++counters_.post_nonzero;
+        } else if (type == wire::kTypeAck &&
+                   (slot->type == wire::kTypeEconomyBuy || slot->type == wire::kTypeEconomyMilestone)) {
+          slot->ok = false;
+          slot->done = true;
+          ++counters_.post_replies;
+          if (body[4] != 0) ++counters_.post_nonzero;
+        } else {
+          slot->ok = false;
+          slot->done = true;
+          ++counters_.late_replies;
+        }
+        sync_cv_.notify_all();
+        return true;
+      }
+      ++counters_.late_replies;
+      return true;
+    }
     auto st = seq_to_ticket_.find(req);
     if (st != seq_to_ticket_.end()) {
       auto it = tickets_.find(st->second);
@@ -954,6 +1134,19 @@ bool Client::HandleFrame(Conn* c, std::span<const uint8_t> bytes, End* end) {
         return true;
       }
       ++counters_.late_replies;
+      return true;
+    }
+    auto pc = std::find_if(pending_promo_claims_.begin(), pending_promo_claims_.end(),
+                           [req](const PendingPromoClaim& p) { return p.inflight_seq == req; });
+    if (pc != pending_promo_claims_.end()) {
+      if (type == wire::kTypeAck && (body[4] == 0 || body[4] == 2)) {
+        pending_promo_claims_.erase(pc);
+      } else {
+        pc->inflight_seq = 0;
+        pc->due_at = Clock::now() + std::chrono::milliseconds(cfg_.stats_retry_ms);
+      }
+      ++counters_.post_replies;
+      if (type == wire::kTypeAck && body[4] != 0) ++counters_.post_nonzero;
       return true;
     }
     auto ps = std::find(post_seqs_.begin(), post_seqs_.end(), req);
@@ -1010,6 +1203,30 @@ bool Client::HandleFrame(Conn* c, std::span<const uint8_t> bytes, End* end) {
       if (!wire::DecodeReplaced(body)) return false;
       *end = End::kReplaced;
       return false;
+    case wire::kTypePromos: {
+      auto p = wire::DecodePromos(body);
+      if (!p) {
+        Say("malformed PROMOS from the server: connection closed");
+        return false;
+      }
+      if (cfg_.on_promos) cfg_.on_promos(*p);
+      return true;
+    }
+    case wire::kTypeMatchSettled: {
+      auto ms = wire::DecodeMatchSettled(body);
+      if (!ms) {
+        Say("malformed MATCH_SETTLED from the server: connection closed");
+        return false;
+      }
+      if (cfg_.on_match_settled) {
+        cfg_.on_match_settled(*ms);
+      } else {
+        std::lock_guard<std::mutex> l(mu_);
+        match_settled_.push_back(*ms);
+        if (match_settled_.size() > kMaxPushes) match_settled_.pop_front(), ++counters_.push_drops;
+      }
+      return true;
+    }
     default:
       Say("unexpected frame type from the server: connection closed");
       return false;
@@ -1020,6 +1237,39 @@ Client::End Client::Serve(Conn* c) {
   std::vector<uint8_t> frame;
   while (true) {
     if (stop_.load()) return End::kStop;
+    // Durable promo claims: send any un-ACKed claims due now before draining out_ (so on reconnect they go before
+    // PROMO_LIST).
+    struct DueClaim {
+      std::string id;
+      uint8_t stage = 0;
+      uint8_t lobby_id = 0;
+      std::vector<uint8_t> body;
+    };
+    std::vector<DueClaim> due_claims;
+    {
+      const auto now = Clock::now();
+      std::lock_guard<std::mutex> l(mu_);
+      for (const auto& p : pending_promo_claims_) {
+        if (p.inflight_seq == 0 && now >= p.due_at) {
+          due_claims.push_back(DueClaim{p.id, p.stage, p.lobby_id, p.body});
+        }
+      }
+    }
+    for (const auto& dc : due_claims) {
+      const uint32_t seq = c->send_seq + 1;
+      if (!QueueFrame(c, wire::kTypePromoClaim, dc.body)) {
+        std::lock_guard<std::mutex> l(mu_);
+        ++counters_.encode_failures;
+        continue;
+      }
+      std::lock_guard<std::mutex> l(mu_);
+      for (auto& p : pending_promo_claims_) {
+        if (p.id == dc.id && p.stage == dc.stage && p.lobby_id == dc.lobby_id && p.inflight_seq == 0) {
+          p.inflight_seq = seq;
+          break;
+        }
+      }
+    }
     // requests: moved out under the lock, framed outside it, their seqs recorded under it again
     std::deque<Out> batch;
     {
@@ -1032,15 +1282,24 @@ Client::End Client::Serve(Conn* c) {
         std::lock_guard<std::mutex> l(mu_);
         auto it = tickets_.find(o.ticket);
         alive = it != tickets_.end() && it->second.state == TState::kQueued && Clock::now() < it->second.deadline;
+      } else if (o.sync_id != 0) {
+        std::lock_guard<std::mutex> l(mu_);
+        alive = sync_waits_.find(o.sync_id) != sync_waits_.end() && !stop_.load();
       }
-      if (!alive) continue;  // taken, failed or past its limit: never sent late
+      if (!alive) continue;  // taken, timed out, failed or past its limit: never sent late
       uint32_t seq = c->send_seq + 1;
       bool framed = QueueFrame(c, o.type, o.body);
       std::lock_guard<std::mutex> l(mu_);
       auto it = o.ticket != 0 ? tickets_.find(o.ticket) : tickets_.end();  // never recreated if taken meanwhile
+      auto sw = o.sync_id != 0 ? sync_waits_.find(o.sync_id) : sync_waits_.end();
       if (!framed) {
         ++counters_.encode_failures;
         if (it != tickets_.end()) it->second.state = TState::kFailed, it->second.ready_at = Clock::now();
+        if (sw != sync_waits_.end()) {
+          sw->second->ok = false;
+          sw->second->done = true;
+          sync_cv_.notify_all();
+        }
         continue;
       }
       if (o.ticket != 0) {
@@ -1048,6 +1307,10 @@ Client::End Client::Serve(Conn* c) {
         it->second.state = TState::kSent;
         it->second.seq = seq;
         seq_to_ticket_[seq] = o.ticket;
+      } else if (o.sync_id != 0) {
+        if (sw == sync_waits_.end()) continue;
+        sw->second->seq = seq;
+        seq_to_sync_[seq] = o.sync_id;
       } else if (o.type != wire::kTypeRttReport) {
         post_seqs_.push_back(seq);
         if (post_seqs_.size() > kMaxPostSeqs) post_seqs_.pop_front();
@@ -1195,10 +1458,7 @@ void Client::Run() {
         first_number_ = r.number;
         udp_ticket_ = r.udp_ticket;
         last_refuse_ = {};  // R74: cleared at each accepted WELCOME
-        if (has_local_catalog_) {
-          std::vector<uint8_t> wire_body = wire::Encode(wire::CatalogSet{local_catalog_});
-          if (!wire_body.empty()) out_.push_back({0, wire::kTypeCatalogSet, std::move(wire_body)});
-        }
+        QueueAutoRequestsLocked();
       }
     }
   }
@@ -1265,10 +1525,7 @@ void Client::Run() {
           ++signins_;
           udp_ticket_ = s.udp_ticket;
           last_refuse_ = {};  // R74: a refusal shows only while it is current
-          if (has_local_catalog_) {
-            std::vector<uint8_t> wire_body = wire::Encode(wire::CatalogSet{local_catalog_});
-            if (!wire_body.empty()) out_.push_back({0, wire::kTypeCatalogSet, std::move(wire_body)});
-          }
+          QueueAutoRequestsLocked();
         } else {
           ++counters_.errors;
         }

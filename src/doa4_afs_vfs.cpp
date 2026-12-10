@@ -3,56 +3,46 @@
 
 #include "doa4_afs_vfs.h"
 
-#include <algorithm>
-#include <mutex>
-#include <set>
-#include <span>
+#include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
-#include <rex/filesystem/entry.h>
-#include <rex/filesystem/file.h>
-#include <rex/logging.h>
-#include <rex/system/xtypes.h>
+#include <rex/filesystem/file_stat.h>
+#include <rex/filesystem/file_system.h>
+#include <rex/logging/log_category.h>
+#include <rex/module.h>
+#include <rex/netplay/file_overlay.h>
 
 namespace doa4::afs {
 
 namespace {
 
-using rex::X_STATUS;  // the X_STATUS_* codes are macros that cast to the unqualified name
-using rex::filesystem::Entry;
-using rex::filesystem::File;
-
-class OverlayEntry final : public Entry {
+class AfsOverlaySource final : public rex::netplay::IFileOverlaySource {
  public:
-  OverlayEntry(Entry* original, std::shared_ptr<const Overlay> overlay, std::string archive,
-               std::map<uint32_t, std::string> labels)
-      : Entry(original->device(), original->parent(), original->path()),
-        overlay_(std::move(overlay)),
+  AfsOverlaySource(std::shared_ptr<const Overlay> overlay, std::string archive, std::string via,
+                   std::map<uint32_t, std::string> labels)
+      : overlay_(std::move(overlay)),
         archive_(std::move(archive)),
-        labels_(std::move(labels)) {
-    attributes_ = original->attributes();
-    size_ = size_t(overlay_->size());
-    const size_t sector = std::max<size_t>(1, device_->bytes_per_sector());
-    allocation_size_ = (size_ + sector - 1) / sector * sector;
-    create_timestamp_ = original->create_timestamp();
-    access_timestamp_ = original->access_timestamp();
-    write_timestamp_ = original->write_timestamp();
-    via_ = device_->mount_path();
+        via_(std::move(via)),
+        labels_(std::move(labels)) {}
+
+  u64 Size() const override { return overlay_->size(); }
+
+  bool Read(u64 offset, u8* dst, size_t count) const override {
+    if (!overlay_->Read(offset, dst, count)) {
+      REXLOG_ERROR("[doa4][AFS] read failed at {:#x} (+{:#x})", offset, count);
+      return false;
+    }
+    return true;
   }
-
-  X_STATUS Open(uint32_t desired_access, File** out_file) override;
-
-  // The replaced original lives as long as this entry (nothing may be left pointing at freed
-  // memory; the VFS owns this entry and destroys it with the device).
-  void Keep(std::unique_ptr<Entry> original) { original_ = std::move(original); }
-  const Overlay& overlay() const { return *overlay_; }
 
   // Logs the first read of each replaced or appended entry: evidence the game loaded those bytes
   // (an appended one by its archive entry number, "read: appended ..."; FirstReadText). There is
-  // one OverlayEntry per device and archive, so this is once per (device, archive, entry), and
-  // the line ends with the device the VFS opened (" via \Device\Cdrom0"), so a read through each
-  // device tree shows.
-  void NoteRead(uint64_t offset) {
+  // one AfsOverlaySource per device and archive, so this is once per (device, archive, entry), and
+  // the line ends with the device the VFS opened (" via \Device\Harddisk0\Partition1"), so a read
+  // through each device tree shows.
+  void NoteRead(u64 offset) override {
     const std::optional<FirstRead> read = first_reads_.Note(*overlay_, offset);
     if (!read) return;
     REXLOG_INFO("[doa4][AFS] {} entry {} read: {} via {}", archive_, read->entry,
@@ -62,77 +52,67 @@ class OverlayEntry final : public Entry {
  private:
   std::shared_ptr<const Overlay> overlay_;
   std::string archive_;
-  std::string via_;  // the device's mount path, e.g. \Device\Cdrom0
+  std::string via_;  // the device's mount path, e.g. \Device\Harddisk0\Partition1
   std::map<uint32_t, std::string> labels_;
-  std::unique_ptr<Entry> original_;
   FirstReads first_reads_;
 };
 
-class OverlayFile final : public File {
- public:
-  OverlayFile(uint32_t access, OverlayEntry* entry) : File(access, entry), overlay_entry_(entry) {}
-  void Destroy() override { delete this; }
-
-  X_STATUS ReadSync(std::span<uint8_t> buffer, size_t byte_offset, size_t* out_bytes_read) override {
-    const Overlay& o = overlay_entry_->overlay();
-    if (byte_offset >= o.size()) return X_STATUS_END_OF_FILE;
-    const size_t n = size_t(std::min<uint64_t>(buffer.size(), o.size() - byte_offset));
-    if (!o.Read(byte_offset, buffer.data(), n)) {
-      REXLOG_ERROR("[doa4][AFS] read failed at {:#x} (+{:#x})", byte_offset, n);
-      return X_STATUS_UNSUCCESSFUL;
-    }
-    overlay_entry_->NoteRead(byte_offset);
-    *out_bytes_read = n;
-    return X_STATUS_SUCCESS;
-  }
-
-  X_STATUS WriteSync(std::span<const uint8_t>, size_t, size_t*) override { return X_STATUS_ACCESS_DENIED; }
-
- private:
-  OverlayEntry* overlay_entry_;
-};
-
-X_STATUS OverlayEntry::Open(uint32_t desired_access, File** out_file) {
-  *out_file = new OverlayFile(desired_access, this);
-  return X_STATUS_SUCCESS;
-}
-
 }  // namespace
 
-std::string InstallOverlays(rex::filesystem::VirtualFileSystem& vfs,
+std::string InstallOverlays(rex::filesystem::IFileSystem& vfs,
                             const std::map<std::string, std::shared_ptr<const Overlay>>& overlays,
                             const std::map<std::string, std::map<uint32_t, std::string>>& labels) {
-  static constexpr const char* kDevices[] = {"\\Device\\Cdrom0", "\\Device\\Harddisk0\\Partition1"};
+  auto* file_overlay = REX_INTERFACE(rex::netplay::IFileOverlay);
+  if (!file_overlay) {
+    return "IFileOverlay interface is not available";
+  }
+
+  static constexpr const char* kCandidateDevices[] = {"\\Device\\Cdrom0",
+                                                      "\\Device\\Harddisk0\\Partition1"};
+  std::vector<const char*> active_devices;
+  for (const char* device : kCandidateDevices) {
+    if (vfs.Stat(device)) {
+      active_devices.push_back(device);
+    }
+  }
+  if (active_devices.empty()) {
+    return "no game device mounted";
+  }
+
   struct Target {
-    Entry* original;
+    std::string path;
+    std::string absolute_path;
+    std::string device;
     std::string archive;
     std::shared_ptr<const Overlay> overlay;
   };
   std::vector<Target> targets;
-  for (const char* device : kDevices) {
+  for (const char* device : active_devices) {
     for (const auto& [name, overlay] : overlays) {
       const std::string path = std::string(device) + "\\" + name;
-      Entry* e = vfs.ResolvePath(path);
-      if (!e || !e->parent() || (e->attributes() & rex::filesystem::kFileAttributeDirectory)) {
+      auto stat = vfs.Stat(path);
+      if (!stat || rex::filesystem::HasFlags(stat->attributes,
+                                             rex::filesystem::FileAttributes::kDirectory)) {
         return "cannot find " + path;
       }
-      if (e->size() != overlay->original_size()) {
-        return path + " is " + std::to_string(e->size()) + " bytes, the game folder's " + name +
+      if (stat->size != overlay->original_size()) {
+        return path + " is " + std::to_string(stat->size) + " bytes, the game folder's " + name +
                " is " + std::to_string(overlay->original_size());
       }
-      targets.push_back({e, name, overlay});
+      targets.push_back({path, stat->absolute_path, device, name, overlay});
     }
   }
   for (const Target& t : targets) {
-    Entry* parent = t.original->parent();
     const auto it = labels.find(t.archive);
-    auto entry = std::make_unique<OverlayEntry>(
-        t.original, t.overlay, t.archive,
+    auto source = std::make_shared<AfsOverlaySource>(
+        t.overlay, t.archive, t.device,
         it == labels.end() ? std::map<uint32_t, std::string>() : it->second);
-    OverlayEntry* raw = entry.get();
-    raw->Keep(parent->ReplaceChild(std::move(entry)));
+    if (auto res = file_overlay->ReplaceFile(vfs, t.path, std::move(source)); !res) {
+      return "cannot replace " + t.path + ": " + res.error().message;
+    }
     REXLOG_INFO("[doa4][AFS] {} serves the combined {} ({:#x} bytes, original {:#x})",
-                t.original->absolute_path(), t.archive, t.overlay->size(), t.overlay->original_size());
+                t.absolute_path.empty() ? t.path : t.absolute_path, t.archive, t.overlay->size(),
+                t.overlay->original_size());
   }
   return {};
 }
