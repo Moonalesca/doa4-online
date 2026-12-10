@@ -535,8 +535,10 @@ func TestServeEveryRequestType(t *testing.T) {
 	b.sentinel("after DELETE")
 }
 
-// ROOM_DELETE by the host sends ROOM_GONE (reason 2) to the other members.
-func TestDeleteSendsRoomGone(t *testing.T) {
+// ROOM_DELETE by the host of a multi-player room keeps the room alive in
+// hostAbsent state and sends updated MEMBERS (Host=false) to remaining members
+// instead of ROOM_GONE.
+func TestDeleteTransitionsMultiPlayerRoomToHostAbsent(t *testing.T) {
 	se := newServeEnv(t, nil)
 	a := se.signIn("KASUMI", 0x10, signOpt{})
 	b := se.signIn("HAYATE", 0x20, signOpt{})
@@ -547,10 +549,11 @@ func TestDeleteSendsRoomGone(t *testing.T) {
 	if st := ack(t, a.next(), seq); st != 0 {
 		t.Fatalf("DELETE status %d", st)
 	}
-	g, err := wire.UnmarshalRoomGone(b.expect(wire.TypeRoomGone).Body)
-	if err != nil || g.Sid != sidA || g.Reason != rooms.ReasonDeleted {
-		t.Fatalf("ROOM_GONE %+v %v", g, err)
+	m := members(t, b.next())
+	if m.Sid != sidA || len(m.Members) != 1 || m.Members[0].Number != b.w.Number || m.Members[0].Flags != 0 {
+		t.Fatalf("B MEMBERS after host delete = %+v, want [B] with flags=0", m)
 	}
+	b.sentinel("no ROOM_GONE after host departure")
 }
 
 // A STATS_WRITE naming the opponent's xuid is refused whole (status 2) even
@@ -951,7 +954,7 @@ func TestVersionRulesAndEndpointResend(t *testing.T) {
 	a.sentinel("same Version after the re-send")
 
 	// A removal at 12 for both members; a snapshot at 11 is then older.
-	se.srv.onGone([]rooms.Gone{{Number: a.w.Number, Sid: sid, Reason: 1, Version: 12}, {Number: b.w.Number, Sid: sid, Reason: 1, Version: 12}})
+	se.srv.onGone([]rooms.Gone{{Number: a.w.Number, Sid: sid, Reason: 1, Version: 12}, {Number: b.w.Number, Sid: sid, Reason: 1, Version: 12}}, false)
 	a.expect(wire.TypeRoomGone)
 	b.expect(wire.TypeRoomGone)
 	se.srv.onSnapshot(mk(11, 2))
@@ -960,18 +963,23 @@ func TestVersionRulesAndEndpointResend(t *testing.T) {
 	a.sentinel("EndpointChanged after the removal")
 	b.sentinel("EndpointChanged after the removal")
 
-	// The host deletes the table's room: its removal (table Version 3) is older
+	// The host deletes the table's room: its snapshot/removal (table Version 3) is older
 	// than the 12 already sent, so B is not told again.
 	seq := a.send(wire.TypeRoomDelete, wire.RoomDelete{Sid: sid}.Marshal())
 	if st := ack(t, a.next(), seq); st != 0 {
 		t.Fatalf("delete: status %d", st)
 	}
 	b.sentinel("a removal older than the one sent")
+	// B also deletes its remaining hostAbsent room so B is free to join sidA below.
+	seq = b.send(wire.TypeRoomDelete, wire.RoomDelete{Sid: sid}.Marshal())
+	if st := ack(t, b.next(), seq); st != 0 {
+		t.Fatalf("B delete: status %d", st)
+	}
 
-	// R26 through a real join: A's new room is at table Version 4; a removal at
-	// Version 100 already sent for that sid makes B's Join (Version 5) a 3.
+	// R26 through a real join: A's new room is at table Version 5; a removal at
+	// Version 100 already sent for that sid makes B's Join (Version 6) a 3.
 	tok := a.create(sidA)
-	se.srv.onGone([]rooms.Gone{{Number: 0, Sid: sidA, Reason: 1, Version: 100}})
+	se.srv.onGone([]rooms.Gone{{Number: 0, Sid: sidA, Reason: 1, Version: 100}}, false)
 	rj := b.join(sidA)
 	if rj.Status != rooms.StatusNoRoom || rj.Token != ([16]byte{}) {
 		t.Fatalf("join overtaken by a removal: %+v, want status 3 and a zero token (token was %x)", rj, tok)
@@ -1018,10 +1026,14 @@ func TestIdlePingThenClose(t *testing.T) {
 	}
 }
 
-// A room without a heartbeat for 15 s is removed by the server's expiry tick
-// and every member gets ROOM_GONE reason 1; at 14 s nothing happens.
+// A multi-player room without a host heartbeat for 15 s evicts only the host
+// (sending ROOM_GONE reason 1 to the host and MEMBERS flags=0 to remaining
+// members); at MigrationExpiry the unclaimed room expires with ReasonDeleted.
 func TestExpirySendsRoomGone(t *testing.T) {
-	se := newServeEnv(t, func(c *ServeConfig) { c.Rooms.Expiry = 15 * time.Second })
+	se := newServeEnv(t, func(c *ServeConfig) {
+		c.Rooms.Expiry = 15 * time.Second
+		c.Rooms.MigrationExpiry = 30 * time.Second
+	})
 	a := se.signIn("KASUMI", 0x10, signOpt{})
 	b := se.signIn("HAYATE", 0x20, signOpt{})
 	a.create(sidA)
@@ -1030,11 +1042,19 @@ func TestExpirySendsRoomGone(t *testing.T) {
 	se.advance(14 * time.Second)
 	a.sentinel("at 14 s")
 	se.advance(time.Second)
-	for _, c := range []*sclient{a, b} {
-		g, err := wire.UnmarshalRoomGone(c.expect(wire.TypeRoomGone).Body)
-		if err != nil || g.Sid != sidA || g.Reason != rooms.ReasonExpired {
-			t.Fatalf("ROOM_GONE %+v %v", g, err)
-		}
+	g, err := wire.UnmarshalRoomGone(a.expect(wire.TypeRoomGone).Body)
+	if err != nil || g.Sid != sidA || g.Reason != rooms.ReasonExpired {
+		t.Fatalf("evicted host ROOM_GONE %+v %v", g, err)
+	}
+	m := members(t, b.next())
+	if m.Sid != sidA || len(m.Members) != 1 || m.Members[0].Number != b.w.Number || m.Members[0].Flags != 0 {
+		t.Fatalf("remaining member MEMBERS after host expiry = %+v", m)
+	}
+	b.sentinel("B stays in room before MigrationExpiry")
+	se.advance(30 * time.Second)
+	g2, err := wire.UnmarshalRoomGone(b.expect(wire.TypeRoomGone).Body)
+	if err != nil || g2.Sid != sidA || g2.Reason != rooms.ReasonDeleted {
+		t.Fatalf("unclaimed MigrationExpiry ROOM_GONE %+v %v", g2, err)
 	}
 }
 
@@ -2369,14 +2389,20 @@ func TestCatalogHostRoomSurvivalAndExpiryClear(t *testing.T) {
 		t.Fatalf("B ROOM_JOINED %+v %v", rj, err)
 	}
 
-	// Advance to Expiry (total 15s): room expires, B gets ROOM_GONE, host A's catalog clears.
+	// Advance to Expiry (total 15s): silent host A is evicted (catalog cleared),
+	// B gets MEMBERS([B], flags=0) and stays in hostAbsent room until B leaves.
 	se.advance(9 * time.Second)
-	g, err := wire.UnmarshalRoomGone(b.expect(wire.TypeRoomGone).Body)
-	if err != nil || g.Sid != sidA || g.Reason != rooms.ReasonExpired {
-		t.Fatalf("B ROOM_GONE %+v %v", g, err)
+	m := members(t, b.next())
+	if m.Sid != sidA || len(m.Members) != 1 || m.Members[0].Number != b.w.Number || m.Members[0].Flags != 0 {
+		t.Fatalf("B MEMBERS after host A expiry %+v", m)
 	}
 	if se.hasCatalog(a.w.Number) {
-		t.Fatalf("host A catalog was not cleared after room expired while disconnected")
+		t.Fatalf("host A catalog was not cleared after host A was evicted while disconnected")
+	}
+	// B leaves the hostAbsent room so B can join A's new room sidB below.
+	lvSeq := b.send(wire.TypeRoomLeave, wire.RoomLeave{Sid: sidA}.Marshal())
+	if st := ack(t, b.next(), lvSeq); st != rooms.StatusDone {
+		t.Fatalf("B ROOM_LEAVE status %d", st)
 	}
 
 	// Behavioral confirmation: A reconnects without CATALOG_SET, creates new room,
@@ -2465,8 +2491,10 @@ func TestCatalogMaxSizeReplacedAndHostDeletePrunesJoiner(t *testing.T) {
 	if st := ack(t, h.next(), delSeq); st != rooms.StatusDone {
 		t.Fatalf("host ROOM_DELETE status %d", st)
 	}
+	// sidA is now hostAbsent with j2 still in JoinerGrace; once JoinerGrace expires, j2 is dropped and its catalog clears.
+	se.advance(DefaultJoinerGrace)
 	if se.hasCatalog(j.w.Number) {
-		t.Fatalf("disconnected joiner catalog was not cleared when host deleted room")
+		t.Fatalf("disconnected joiner catalog was not cleared after JoinerGrace dropped last hostAbsent member")
 	}
 
 	// Client-sent MEMBER_CATALOG (53) is rejected as a bad frame and closes the connection.
@@ -2506,13 +2534,13 @@ func TestCatalogStaleGoneAndLivePushLeaveRace(t *testing.T) {
 	if !se.hasCatalog(a.w.Number) {
 		t.Fatalf("A catalog cleared before rooms.Expire ran")
 	}
-	gone := se.srv.rooms.Expire()
-	if len(gone) != 1 || gone[0].Number != a.w.Number {
-		t.Fatalf("Expire() = %+v, want single Gone for host A", gone)
+	expRes := se.srv.rooms.Expire()
+	if len(expRes.Gone) != 1 || expRes.Gone[0].Number != a.w.Number {
+		t.Fatalf("Expire() = %+v, want single Gone for host A", expRes)
 	}
 	// C immediately re-creates sidA at a higher table Version before onGone(gone).
 	c.create(sidA)
-	se.srv.onGone(gone)
+	se.srv.onGone(expRes.Gone, true)
 	if n := se.log.get("gone_stale_dropped"); n != 1 {
 		t.Fatalf("gone_stale_dropped = %d, want 1", n)
 	}
@@ -2941,13 +2969,13 @@ func TestMatchAttestationAndForfeitEndToEnd(t *testing.T) {
 	if st := ack(t, b.next(), seq); st != StatusOk {
 		t.Fatalf("B MATCH_START sidB failed")
 	}
-	// Host A rage-quits with ROOM_DELETE.
+	// Host A rage-quits with ROOM_DELETE -> sidB stays alive in hostAbsent for B while A's departure arms forfeit.
 	seq = a.send(wire.TypeRoomDelete, wire.RoomDelete{Sid: sidB}.Marshal())
 	if st := ack(t, a.next(), seq); st != StatusOk {
 		t.Fatalf("A ROOM_DELETE sidB failed")
 	}
-	if g, err := wire.UnmarshalRoomGone(b.expect(wire.TypeRoomGone).Body); err != nil || g.Sid != sidB || g.Reason != rooms.ReasonDeleted {
-		t.Fatalf("B ROOM_GONE = (%+v, %v)", g, err)
+	if m := members(t, b.next()); m.Sid != sidB || len(m.Members) != 1 || m.Members[0].Number != b.w.Number || m.Members[0].Flags != 0 {
+		t.Fatalf("B MEMBERS after host rage-quit = %+v", m)
 	}
 	se.advance(2 * time.Second)
 	// Joiner B reports forfeit_by_other -> settles immediately against departed host A!
@@ -2967,6 +2995,11 @@ func TestMatchAttestationAndForfeitEndToEnd(t *testing.T) {
 	inspA, err := se.st.InspectPlayer(a.w.Number)
 	if err != nil || inspA.Gp0f != 9692 || inspA.WinStreak0f != 0 {
 		t.Fatalf("store A after forfeit = (%+v, %v)", inspA, err)
+	}
+	// B leaves hostAbsent sidB before joining sidC below.
+	seq = b.send(wire.TypeRoomLeave, wire.RoomLeave{Sid: sidB}.Marshal())
+	if st := ack(t, b.next(), seq); st != StatusOk {
+		t.Fatalf("B ROOM_LEAVE sidB failed")
 	}
 
 	// 3. Host TCP disconnect immediately marks OnMemberLeft + 15s expireTick settles forfeit + Tournament ROOM_BONUS_CLAIM.
@@ -3387,6 +3420,243 @@ func TestPromoListClampsCashPctForExcludedPlayer(t *testing.T) {
 	pb, err := wire.UnmarshalPromos(b.expect(wire.TypePromos).Body)
 	if err != nil || pb.ZackCashPct != 200 {
 		t.Fatalf("normal player PROMO_LIST = (%+v, %v), want ZackCashPct=200", pb, err)
+	}
+}
+
+func TestRoomClaimCleanHostDepartureAndRefusalCounters(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) {
+		c.Rooms.Cap = 4
+		c.Rooms.MaxPerAddr = 1
+	})
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+	c := se.signIn("AYANE", 0x30, signOpt{})
+	d := se.signIn("HITOMI", 0x40, signOpt{})
+
+	tok := a.create(sidA)
+	b.join(sidA)
+	members(t, a.next())
+	c.join(sidA)
+	members(t, a.next())
+	members(t, b.next())
+
+	// Claim while host A is still live -> StatusRefused + room_claim_refused_has_host.
+	seq := b.send(wire.TypeRoomClaim, wire.RoomClaim{Sid: sidA, PublicSlots: 4, Record: []byte("recB")}.Marshal())
+	if rc, err := wire.UnmarshalRoomCreated(b.expect(wire.TypeRoomCreated).Body); err != nil || rc.Req != seq || rc.Status != rooms.StatusRefused || rc.Token != ([16]byte{}) {
+		t.Fatalf("claim while hosted = (%+v, %v)", rc, err)
+	}
+	if se.log.get("room_claim_refused_has_host") != 1 {
+		t.Fatalf("room_claim_refused_has_host = %d, want 1", se.log.get("room_claim_refused_has_host"))
+	}
+	// Claim by non-member D -> StatusNoRoom + room_claim_refused_no_room.
+	seq = d.send(wire.TypeRoomClaim, wire.RoomClaim{Sid: sidA, PublicSlots: 4}.Marshal())
+	if rc, err := wire.UnmarshalRoomCreated(d.expect(wire.TypeRoomCreated).Body); err != nil || rc.Req != seq || rc.Status != rooms.StatusNoRoom {
+		t.Fatalf("claim non-member = (%+v, %v)", rc, err)
+	}
+	if se.log.get("room_claim_refused_no_room") != 1 {
+		t.Fatalf("room_claim_refused_no_room = %d, want 1", se.log.get("room_claim_refused_no_room"))
+	}
+
+	// Host A deletes room -> B and C stay in sidA (hostAbsent), receive MEMBERS flags=0, no ROOM_GONE.
+	seq = a.send(wire.TypeRoomDelete, wire.RoomDelete{Sid: sidA}.Marshal())
+	if st := ack(t, a.next(), seq); st != StatusOk {
+		t.Fatalf("A delete status %d", st)
+	}
+	mb := members(t, b.next())
+	mc := members(t, c.next())
+	if len(mb.Members) != 2 || mb.Members[0].Flags != 0 || mb.Members[1].Flags != 0 || len(mc.Members) != 2 {
+		t.Fatalf("hostAbsent MEMBERS B=%+v C=%+v", mb, mc)
+	}
+
+	// B claims sidA: B MUST receive MEMBERS (B host=1) strictly before ROOM_CREATED(0, same tok).
+	seq = b.send(wire.TypeRoomClaim, wire.RoomClaim{Sid: sidA, PublicSlots: 4, PrivateSlots: 0, Record: []byte("recB"), Qos: []byte("qosB")}.Marshal())
+	f1 := b.next()
+	if f1.Type != wire.TypeMembers {
+		t.Fatalf("B first frame after ROOM_CLAIM = type %d, want MEMBERS", f1.Type)
+	}
+	mb2 := members(t, f1)
+	if mb2.Sid != sidA || mb2.Token != tok || len(mb2.Members) != 2 || mb2.Members[0].Number != b.w.Number || mb2.Members[0].Flags != 1 || mb2.Members[1].Number != c.w.Number || mb2.Members[1].Flags != 0 {
+		t.Fatalf("B post-claim MEMBERS = %+v", mb2)
+	}
+	f2 := b.next()
+	rc, err := wire.UnmarshalRoomCreated(f2.Body)
+	if f2.Type != wire.TypeRoomCreated || err != nil || rc.Req != seq || rc.Status != rooms.StatusDone || rc.Token != tok {
+		t.Fatalf("B ROOM_CREATED = (type=%d %+v %v)", f2.Type, rc, err)
+	}
+	mc2 := members(t, c.next())
+	if mc2.Members[0].Number != b.w.Number || mc2.Members[0].Flags != 1 {
+		t.Fatalf("C post-claim MEMBERS = %+v", mc2)
+	}
+	if se.log.get("room_claims") != 1 {
+		t.Fatalf("room_claims = %d, want 1", se.log.get("room_claims"))
+	}
+
+	// D searches -> sees sidA hosted by B with recB/qosB.
+	seq = d.send(wire.TypeRoomSearch, wire.RoomSearch{Max: 10}.Marshal())
+	rl, err := wire.UnmarshalRoomList(d.expect(wire.TypeRoomList).Body)
+	if err != nil || rl.Req != seq || len(rl.Rooms) != 1 || rl.Rooms[0].Sid != sidA || rl.Rooms[0].HostNumber != b.w.Number || string(rl.Rooms[0].Record) != "recB" || string(rl.Rooms[0].Qos) != "qosB" {
+		t.Fatalf("D ROOM_LIST after claim = (%+v, %v)", rl, err)
+	}
+}
+
+func TestHostLeaveMidMatchPreservesSpectatedFightAndSettles(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) { c.Rooms.Cap = 4 })
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+	c := se.signIn("AYANE", 0x30, signOpt{})
+
+	a.create(sidA)
+	b.join(sidA)
+	members(t, a.next())
+	c.join(sidA)
+	members(t, a.next())
+	members(t, b.next())
+
+	// B and C start a ranked match while host A spectates.
+	ms := wire.MatchStart{Sid: sidA, MatchSeq: 1, Track: 1, Mode: matches.ModeSingle, Rounds: 2, TeamA: []uint64{b.w.Xuid}, TeamB: []uint64{c.w.Xuid}}
+	seq := b.send(wire.TypeMatchStart, ms.Marshal())
+	if st := ack(t, b.next(), seq); st != StatusOk {
+		t.Fatalf("B MATCH_START %d", st)
+	}
+	seq = c.send(wire.TypeMatchStart, ms.Marshal())
+	if st := ack(t, c.next(), seq); st != StatusOk {
+		t.Fatalf("C MATCH_START %d", st)
+	}
+
+	// Host A leaves mid-fight; advance 45s (> 30s roomDeletedRetention) to prove match is NOT aborted!
+	seq = a.send(wire.TypeRoomDelete, wire.RoomDelete{Sid: sidA}.Marshal())
+	if st := ack(t, a.next(), seq); st != StatusOk {
+		t.Fatalf("A delete %d", st)
+	}
+	members(t, b.next())
+	members(t, c.next())
+	se.advance(45 * time.Second)
+
+	// B and C finish the fight and settle GP normally.
+	mr := wire.MatchResult{Sid: sidA, MatchSeq: 1, Outcome: wire.MatchOutcomeTeamAWin}
+	seq = b.send(wire.TypeMatchResult, mr.Marshal())
+	if st := ack(t, b.next(), seq); st != StatusOk {
+		t.Fatalf("B MATCH_RESULT %d", st)
+	}
+	seq = c.send(wire.TypeMatchResult, mr.Marshal())
+	if st := ack(t, c.next(), seq); st != StatusOk {
+		t.Fatalf("C MATCH_RESULT %d", st)
+	}
+	sb, err := wire.UnmarshalMatchSettled(b.expect(wire.TypeMatchSettled).Body)
+	if err != nil || sb.Status != wire.MatchStatusSettled || sb.GpDelta <= 0 {
+		t.Fatalf("B MATCH_SETTLED = (%+v, %v)", sb, err)
+	}
+	sc, err := wire.UnmarshalMatchSettled(c.expect(wire.TypeMatchSettled).Body)
+	if err != nil || sc.Status != wire.MatchStatusSettled || sc.GpDelta >= 0 {
+		t.Fatalf("C MATCH_SETTLED = (%+v, %v)", sc, err)
+	}
+
+	// Back in lobby, B claims host and stays together with C.
+	seq = b.send(wire.TypeRoomClaim, wire.RoomClaim{Sid: sidA, PublicSlots: 4, Record: []byte("recB")}.Marshal())
+	members(t, b.next())
+	if rc, err := wire.UnmarshalRoomCreated(b.expect(wire.TypeRoomCreated).Body); err != nil || rc.Req != seq || rc.Status != rooms.StatusDone {
+		t.Fatalf("B ROOM_CLAIM after fight = (%+v, %v)", rc, err)
+	}
+	members(t, c.next())
+}
+
+// Review Focus #1: if an evicted host rejoins sid before onEvictedHosts runs,
+// onEvictedHosts must NOT send a stale ROOM_GONE or clear its sentCatalogs.
+func TestExpireEvictedHostStaleRejoinGuard(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) {
+		c.Rooms.Cap = 4
+		c.Rooms.Expiry = 15 * time.Second
+		c.Tcp.ExpireEvery = 24 * time.Hour
+	})
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+	a.create(sidA)
+	b.join(sidA)
+	members(t, a.next())
+
+	se.advance(15 * time.Second)
+	res := se.srv.rooms.Expire()
+	if len(res.EvictedHosts) != 1 || res.EvictedHosts[0].Number != a.w.Number {
+		t.Fatalf("Expire() = %+v, want evicted host A", res)
+	}
+	members(t, b.next()) // hostAbsent snapshot
+
+	// Before onEvictedHosts runs, B claims sidA and A rejoins sidA!
+	seq := b.send(wire.TypeRoomClaim, wire.RoomClaim{Sid: sidA, PublicSlots: 4, Record: []byte("recB")}.Marshal())
+	members(t, b.next())
+	if rc, err := wire.UnmarshalRoomCreated(b.expect(wire.TypeRoomCreated).Body); err != nil || rc.Req != seq || rc.Status != rooms.StatusDone {
+		t.Fatalf("B claim = (%+v, %v)", rc, err)
+	}
+	a.join(sidA)
+	members(t, b.next())
+
+	// Now run onEvictedHosts with the stale eviction -> A must NOT get ROOM_GONE.
+	se.srv.onEvictedHosts(res.EvictedHosts)
+	a.sentinel("rejoined former host must not receive stale ROOM_GONE")
+}
+
+// Review Focus #5: stale Gone in onGone must NOT call matches.OnRoomRemoved on
+// a recreated room, while genuine Expire() ReasonDeleted removal of an unclaimed
+// hostAbsent room MUST call matches.OnRoomRemoved.
+func TestOnGoneStaleRemovalAndUnclaimedMigrationExpiryMatches(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) {
+		c.Rooms.Cap = 4
+		c.Rooms.Expiry = 15 * time.Second
+		c.Rooms.MigrationExpiry = 20 * time.Second
+		c.Tcp.ExpireEvery = 24 * time.Hour
+	})
+	a := se.signIn("KASUMI", 0x10, signOpt{})
+	b := se.signIn("HAYATE", 0x20, signOpt{})
+	c := se.signIn("AYANE", 0x30, signOpt{})
+
+	// 1. Stale Gone overtaken by recreated room must not abort C+B's active match.
+	a.create(sidA)
+	se.advance(15 * time.Second)
+	staleExp := se.srv.rooms.Expire()
+	c.create(sidA)
+	b.join(sidA)
+	members(t, c.next())
+	ms := wire.MatchStart{Sid: sidA, MatchSeq: 1, Track: 1, Mode: matches.ModeSingle, Rounds: 2, TeamA: []uint64{c.w.Xuid}, TeamB: []uint64{b.w.Xuid}}
+	seq := c.send(wire.TypeMatchStart, ms.Marshal())
+	ack(t, c.next(), seq)
+	seq = b.send(wire.TypeMatchStart, ms.Marshal())
+	ack(t, b.next(), seq)
+	se.srv.onGone(staleExp.Gone, true)
+	se.advance(35 * time.Second)
+	// Match still alive (not aborted by stale Gone):
+	mr := wire.MatchResult{Sid: sidA, MatchSeq: 1, Outcome: wire.MatchOutcomeTeamAWin}
+	seq = c.send(wire.TypeMatchResult, mr.Marshal())
+	ack(t, c.next(), seq)
+	seq = b.send(wire.TypeMatchResult, mr.Marshal())
+	ack(t, b.next(), seq)
+	if sb, err := wire.UnmarshalMatchSettled(c.expect(wire.TypeMatchSettled).Body); err != nil || sb.Status != wire.MatchStatusSettled {
+		t.Fatalf("match aborted by stale Gone: (%+v, %v)", sb, err)
+	}
+	b.expect(wire.TypeMatchSettled)
+
+	// 2. Genuine MigrationExpiry (ReasonDeleted from Expire) DOES call matches.OnRoomRemoved.
+	ms2 := wire.MatchStart{Sid: sidA, MatchSeq: 2, Track: 1, Mode: matches.ModeSingle, Rounds: 2, TeamA: []uint64{c.w.Xuid}, TeamB: []uint64{b.w.Xuid}}
+	seq = c.send(wire.TypeMatchStart, ms2.Marshal())
+	ack(t, c.next(), seq)
+	seq = b.send(wire.TypeMatchStart, ms2.Marshal())
+	ack(t, b.next(), seq)
+	seq = c.send(wire.TypeRoomDelete, wire.RoomDelete{Sid: sidA}.Marshal())
+	ack(t, c.next(), seq)
+	members(t, b.next())
+	se.advance(20 * time.Second) // reaches MigrationExpiry
+	fin := se.srv.rooms.Expire()
+	if len(fin.Gone) != 1 || fin.Gone[0].Reason != rooms.ReasonDeleted {
+		t.Fatalf("MigrationExpiry Expire = %+v", fin)
+	}
+	se.srv.onGone(fin.Gone, true)
+	b.expect(wire.TypeRoomGone)
+	// Advance 31s past roomDeletedRetention and run Tick: match must be aborted/settled (removed from table).
+	se.advance(31 * time.Second)
+	_ = se.srv.matches.Tick(se.srv.now())
+	// Submitting a result now must be refused (ErrMatchNotFound -> StatusInvalid).
+	seq = b.send(wire.TypeMatchResult, wire.MatchResult{Sid: sidA, MatchSeq: 2, Outcome: wire.MatchOutcomeTeamBWin}.Marshal())
+	if st := ack(t, b.next(), seq); st != StatusInvalid {
+		t.Fatalf("MATCH_RESULT after MigrationExpiry retention = %d, want StatusInvalid (%d)", st, StatusInvalid)
 	}
 }
 
