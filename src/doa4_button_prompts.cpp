@@ -603,6 +603,32 @@ class OverlayAsSource final : public afs::Source {
 };
 
 std::atomic<uint8_t> g_running{uint8_t(Style::kXbox)};
+std::atomic<bool> g_running_auto{false};
+
+bool IsSteamHardware(uint16_t vendor, uint16_t product) {
+  // Valve Steam Controller / Steam Deck hardware (excluding 0x11FF, Steam Virtual Gamepad, which wraps any controller).
+  if (vendor == 0x28DEu) {
+    switch (product) {
+      case 0x1101u:  // Legacy Steam Controller (Chell)
+      case 0x1102u:  // Wired Steam Controller
+      case 0x1105u:  // Bluetooth Steam Controller
+      case 0x1106u:  // Bluetooth Steam Controller
+      case 0x1142u:  // Wireless Steam Controller dongle
+      case 0x1201u:  // Wired Steam Controller V2
+      case 0x1202u:  // Bluetooth Steam Controller V2
+      case 0x1205u:  // Steam Deck built-in controller
+      case 0x1302u:  // Steam Controller (Triton)
+      case 0x1303u:  // Steam Controller (Triton BLE)
+      case 0x1304u:  // Steam Controller Proteus dongle
+      case 0x1305u:  // Steam Controller Nereid dongle
+        return true;
+      default:
+        return false;
+    }
+  }
+  // HORI Wireless Horipad for Steam (USB / Bluetooth).
+  return vendor == 0x0F0Du && (product == 0x01ABu || product == 0x0196u);
+}
 
 }  // namespace
 
@@ -618,6 +644,59 @@ const Choice& ChoiceOf(Style style) {
     if (c.style == style) return c;
   }
   return kChoices[0];
+}
+
+Setting SettingFromValue(std::string_view value) {
+  for (const SettingChoice& c : kSettingChoices) {
+    if (value == c.value) return c.setting;
+  }
+  return Setting::kAuto;
+}
+
+const SettingChoice& SettingChoiceOf(Setting setting) {
+  for (const SettingChoice& c : kSettingChoices) {
+    if (c.setting == setting) return c;
+  }
+  return kSettingChoices[0];
+}
+
+std::optional<Style> ManualStyle(Setting setting) {
+  switch (setting) {
+    case Setting::kAuto: return std::nullopt;
+    case Setting::kXbox: return Style::kXbox;
+    case Setting::kPlayStation: return Style::kPlayStation;
+    case Setting::kPlayStationWhite: return Style::kPlayStationWhite;
+    case Setting::kSwitch: return Style::kSwitch;
+    case Setting::kSteam: return Style::kSteam;
+  }
+  return std::nullopt;
+}
+
+Style StyleForPad(PadFamily family, uint16_t vendor, uint16_t product) {
+  if (IsSteamHardware(vendor, product)) return Style::kSteam;
+  switch (family) {
+    case PadFamily::kPS3:
+    case PadFamily::kPS4:
+      return Style::kPlayStation;
+    case PadFamily::kPS5:
+      return Style::kPlayStationWhite;
+    case PadFamily::kSwitchPro:
+    case PadFamily::kSwitchJoyCon:
+      return Style::kSwitch;
+    case PadFamily::kX360:
+    case PadFamily::kXOne:
+    case PadFamily::kStandard:
+    case PadFamily::kUnknown:
+      return Style::kXbox;
+  }
+  return Style::kXbox;
+}
+
+bool NeedsRestart(Setting saved, Style running, bool running_auto) {
+  if (const std::optional<Style> manual = ManualStyle(saved)) {
+    return *manual != running;
+  }
+  return !running_auto;
 }
 
 std::string RestyleBase(std::vector<uint8_t>* xpr, Style style) {
@@ -805,7 +884,11 @@ std::vector<uint8_t> DrawIconInCell(std::string_view icon, const std::vector<uin
   return out;
 }
 
-void SetRunning(Style style) { g_running.store(uint8_t(style)); }
+void SetRunning(Style style, bool auto_detected) {
+  g_running.store(uint8_t(style));
+  g_running_auto.store(auto_detected);
+}
 Style Running() { return Style(g_running.load()); }
+bool RunningAuto() { return g_running_auto.load(); }
 
 }  // namespace doa4::prompts

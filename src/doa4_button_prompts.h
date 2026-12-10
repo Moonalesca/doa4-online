@@ -40,6 +40,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -50,10 +51,27 @@ namespace doa4::prompts {
 
 enum class Style : uint8_t { kXbox, kPlayStation, kPlayStationWhite, kSwitch, kSteam };
 
+// The user's saved preference in doa4_button_prompts: kAuto detects the connected gamepad at start-up; any other value
+// locks that prompt style and stops auto-swapping on start-up.
+enum class Setting : uint8_t { kAuto, kXbox, kPlayStation, kPlayStationWhite, kSwitch, kSteam };
+
+// Mirrors rex::hid::PadType without including rex headers so host tests build this module directly.
+enum class PadFamily : uint8_t {
+  kUnknown,
+  kStandard,
+  kX360,
+  kXOne,
+  kPS3,
+  kPS4,
+  kPS5,
+  kSwitchPro,
+  kSwitchJoyCon,
+};
+
 struct Choice {
   Style style;
-  const char* value;  // the doa4_button_prompts setting
-  const char* label;  // the Esc menu's dropdown
+  const char* value;  // the concrete style name
+  const char* label;  // display name
 };
 inline constexpr std::array<Choice, 5> kChoices{{
     {Style::kXbox, "xbox", "Xbox (the game's own)"},
@@ -63,9 +81,33 @@ inline constexpr std::array<Choice, 5> kChoices{{
     {Style::kSteam, "steam", "Steam Controller"},
 }};
 
-// The style a setting names; anything else (an empty or misspelt value) is the game's own Xbox prompts.
+struct SettingChoice {
+  Setting setting;
+  const char* value;  // the doa4_button_prompts cvar value
+  const char* label;  // the Esc menu's dropdown label
+};
+inline constexpr std::array<SettingChoice, 6> kSettingChoices{{
+    {Setting::kAuto, "auto", "Auto (detect controller)"},
+    {Setting::kXbox, "xbox", "Xbox (the game's own)"},
+    {Setting::kPlayStation, "playstation", "PlayStation (DualShock 4 colours)"},
+    {Setting::kPlayStationWhite, "playstation_white", "PlayStation (DualSense white)"},
+    {Setting::kSwitch, "switch", "Nintendo Switch"},
+    {Setting::kSteam, "steam", "Steam Controller"},
+}};
+
+// The style a concrete setting names; anything else (including "auto", empty or misspelt) returns kXbox.
 Style FromSetting(std::string_view value);
 const Choice& ChoiceOf(Style style);
+
+// The saved preference a setting names; "auto", empty or unknown values resolve to Setting::kAuto.
+Setting SettingFromValue(std::string_view value);
+const SettingChoice& SettingChoiceOf(Setting setting);
+// Returns the concrete Style for a manual setting, or nullopt for Setting::kAuto.
+std::optional<Style> ManualStyle(Setting setting);
+// Maps a connected physical gamepad (family + USB vendor/product IDs) to the matching prompt style.
+Style StyleForPad(PadFamily family, uint16_t vendor, uint16_t product);
+// True when the Esc menu should offer a restart to apply `saved`.
+bool NeedsRestart(Setting saved, Style running, bool running_auto);
 
 inline constexpr const char* kSprArchive = "spr.afs";
 inline constexpr uint32_t kSprBase = 1;     // spBase.xpr
@@ -94,9 +136,10 @@ std::shared_ptr<const afs::Overlay> BuildOverlayFrom(std::shared_ptr<const afs::
 // Empty when no icon has that name, the cell is not w x h, or it holds no art.
 std::vector<uint8_t> DrawIconInCell(std::string_view icon, const std::vector<uint8_t>& cell_rgba, int w, int h);
 
-// The style this process started with: set once by the app at start-up, read by the Esc menu, which offers a restart
-// while the saved setting differs. kXbox until set.
-void SetRunning(Style style);
+// The style this process started with (and whether it was chosen via Auto at start-up): set once by the app at
+// start-up, read by the Esc menu. kXbox / false until set.
+void SetRunning(Style style, bool auto_detected = false);
 Style Running();
+bool RunningAuto();
 
 }  // namespace doa4::prompts

@@ -1485,13 +1485,53 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                 doa4::title_word::kSprLogoN, doa4::title_word::kSprLogoW, title_word_line_.substr(0, title_word_line_.size() - 1));
   }
 
+  static doa4::prompts::PadFamily ToPromptPadFamily(rex::hid::PadType type) {
+    switch (type) {
+      case rex::hid::PadType::kStandard: return doa4::prompts::PadFamily::kStandard;
+      case rex::hid::PadType::kX360: return doa4::prompts::PadFamily::kX360;
+      case rex::hid::PadType::kXOne: return doa4::prompts::PadFamily::kXOne;
+      case rex::hid::PadType::kPS3: return doa4::prompts::PadFamily::kPS3;
+      case rex::hid::PadType::kPS4: return doa4::prompts::PadFamily::kPS4;
+      case rex::hid::PadType::kPS5: return doa4::prompts::PadFamily::kPS5;
+      case rex::hid::PadType::kSwitchPro: return doa4::prompts::PadFamily::kSwitchPro;
+      case rex::hid::PadType::kSwitchJoyCon: return doa4::prompts::PadFamily::kSwitchJoyCon;
+      case rex::hid::PadType::kUnknown:
+      default:
+        return doa4::prompts::PadFamily::kUnknown;
+    }
+  }
+
   // The button prompts (doa4_button_prompts.h; Esc menu > Controls): spBase.xpr and spCmdlst.xpr redrawn in the saved
-  // style and served through spr.afs, on top of the title word's spr.afs when that is in place. Read once here; the menu
-  // offers a restart while the saved setting differs. Anything that fails leaves the game's own Xbox buttons and says why.
+  // style (or auto-detected from the connected controller when set to "auto") and served through spr.afs, on top of the
+  // title word's spr.afs when that is in place. Read once here; picking a manual style in the menu stops auto-swapping
+  // on future starts and offers a restart when it differs from the running style. Anything that fails leaves the game's
+  // own Xbox buttons and says why.
   void SetUpButtonPrompts(rex::kernel::TitleRuntime& title) {
-    const doa4::prompts::Style style =
-        doa4::prompts::FromSetting(rex::cvar::Query<std::string>("doa4_button_prompts"));
-    doa4::prompts::SetRunning(style);
+    const doa4::prompts::Setting setting =
+        doa4::prompts::SettingFromValue(rex::cvar::Query<std::string>("doa4_button_prompts"));
+    bool auto_mode = false;
+    doa4::prompts::Style style = doa4::prompts::Style::kXbox;
+    if (const std::optional<doa4::prompts::Style> manual = doa4::prompts::ManualStyle(setting)) {
+      style = *manual;
+    } else {
+      auto_mode = true;
+      bool found = false;
+      if (rex::hid::IInputSystem* input = Input()) {
+        for (uint32_t slot = 0; slot < rex::hid::IInputSystem::kMaxUsers; ++slot) {
+          if (const auto info = input->GetPadInfo(slot)) {
+            style = doa4::prompts::StyleForPad(ToPromptPadFamily(info->type), info->vendor, info->product);
+            REXLOG_INFO("[doa4][PROMPTS] auto-detected controller in slot {} (type={}, vid=0x{:04x}, pid=0x{:04x}) -> {}",
+                        slot + 1, int(info->type), info->vendor, info->product, doa4::prompts::ChoiceOf(style).value);
+            found = true;
+            break;
+          }
+        }
+      }
+      if (!found) {
+        REXLOG_INFO("[doa4][PROMPTS] auto: no controller connected at start-up -> xbox");
+      }
+    }
+    doa4::prompts::SetRunning(style, auto_mode);
     if (style == doa4::prompts::Style::kXbox) return;
     const char* value = doa4::prompts::ChoiceOf(style).value;
     const std::filesystem::path game_root = std::filesystem::absolute(title.GetTitlePaths().game_root.Get());
@@ -1510,7 +1550,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       error = "nothing could be redrawn";
     }
     if (!error.empty()) {
-      doa4::prompts::SetRunning(doa4::prompts::Style::kXbox);
+      doa4::prompts::SetRunning(doa4::prompts::Style::kXbox, auto_mode);
       REXLOG_WARN("[doa4][PROMPTS] {} button prompts not installed: {}; the game's own Xbox buttons", value, error);
       return;
     }

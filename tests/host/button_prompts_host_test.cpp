@@ -343,13 +343,61 @@ void TestSettings() {
   CHECK(FromSetting("playstation_white") == Style::kPlayStationWhite);
   CHECK(FromSetting("switch") == Style::kSwitch);
   CHECK(FromSetting("steam") == Style::kSteam);
+  CHECK(FromSetting("auto") == Style::kXbox);
   CHECK(FromSetting("") == Style::kXbox);
   CHECK(FromSetting("PlayStation") == Style::kXbox);
   for (const Choice& c : kChoices) CHECK(&ChoiceOf(c.style) == &c);
+
+  CHECK(SettingFromValue("auto") == Setting::kAuto);
+  CHECK(SettingFromValue("") == Setting::kAuto);
+  CHECK(SettingFromValue("PlayStation") == Setting::kAuto);
+  CHECK(SettingFromValue("xbox") == Setting::kXbox);
+  CHECK(SettingFromValue("playstation") == Setting::kPlayStation);
+  CHECK(SettingFromValue("playstation_white") == Setting::kPlayStationWhite);
+  CHECK(SettingFromValue("switch") == Setting::kSwitch);
+  CHECK(SettingFromValue("steam") == Setting::kSteam);
+  for (const SettingChoice& c : kSettingChoices) CHECK(&SettingChoiceOf(c.setting) == &c);
+  CHECK(!ManualStyle(Setting::kAuto).has_value());
+  CHECK(ManualStyle(Setting::kXbox) == Style::kXbox);
+  CHECK(ManualStyle(Setting::kPlayStation) == Style::kPlayStation);
+  CHECK(ManualStyle(Setting::kPlayStationWhite) == Style::kPlayStationWhite);
+  CHECK(ManualStyle(Setting::kSwitch) == Style::kSwitch);
+  CHECK(ManualStyle(Setting::kSteam) == Style::kSteam);
+
+  // Controller auto-detection mapping.
+  CHECK(StyleForPad(PadFamily::kUnknown, 0, 0) == Style::kXbox);
+  CHECK(StyleForPad(PadFamily::kStandard, 0, 0) == Style::kXbox);
+  CHECK(StyleForPad(PadFamily::kX360, 0x045E, 0x028E) == Style::kXbox);
+  CHECK(StyleForPad(PadFamily::kXOne, 0x045E, 0x02EA) == Style::kXbox);
+  CHECK(StyleForPad(PadFamily::kPS3, 0x054C, 0x0268) == Style::kPlayStation);
+  CHECK(StyleForPad(PadFamily::kPS4, 0x054C, 0x09CC) == Style::kPlayStation);
+  CHECK(StyleForPad(PadFamily::kPS5, 0x054C, 0x0CE6) == Style::kPlayStationWhite);
+  CHECK(StyleForPad(PadFamily::kSwitchPro, 0x057E, 0x2009) == Style::kSwitch);
+  CHECK(StyleForPad(PadFamily::kSwitchJoyCon, 0x057E, 0x2006) == Style::kSwitch);
+  // Valve Steam Deck / Steam Controller hardware overrides standard/Xbox family; Steam Virtual Gamepad (0x11FF) does not.
+  CHECK(StyleForPad(PadFamily::kStandard, 0x28DE, 0x1205) == Style::kSteam);  // Steam Deck
+  CHECK(StyleForPad(PadFamily::kX360, 0x28DE, 0x1142) == Style::kSteam);      // Steam Controller wireless
+  CHECK(StyleForPad(PadFamily::kStandard, 0x28DE, 0x1302) == Style::kSteam);  // Steam Controller Triton (2026)
+  CHECK(StyleForPad(PadFamily::kStandard, 0x0F0D, 0x01AB) == Style::kSteam);  // HORI Steam Controller
+  CHECK(StyleForPad(PadFamily::kX360, 0x28DE, 0x11FF) == Style::kXbox);       // Steam Virtual Gamepad (not Steam hw)
+
+  // Restart prompt rules for Auto vs manual lock.
+  CHECK(!NeedsRestart(Setting::kAuto, Style::kSwitch, true));
+  CHECK(!NeedsRestart(Setting::kAuto, Style::kXbox, true));
+  CHECK(NeedsRestart(Setting::kAuto, Style::kXbox, false));
+  CHECK(!NeedsRestart(Setting::kSwitch, Style::kSwitch, true));       // locking already-active auto style
+  CHECK(NeedsRestart(Setting::kPlayStation, Style::kSwitch, true));   // switching away from auto style
+  CHECK(!NeedsRestart(Setting::kXbox, Style::kXbox, false));
+  CHECK(NeedsRestart(Setting::kSteam, Style::kXbox, false));
+
   CHECK(Running() == Style::kXbox);
-  SetRunning(Style::kSwitch);
+  CHECK(!RunningAuto());
+  SetRunning(Style::kSwitch, true);
   CHECK(Running() == Style::kSwitch);
-  SetRunning(Style::kXbox);
+  CHECK(RunningAuto());
+  SetRunning(Style::kXbox, false);
+  CHECK(Running() == Style::kXbox);
+  CHECK(!RunningAuto());
 }
 
 void TestBase() {

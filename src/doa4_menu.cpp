@@ -999,6 +999,7 @@ float MenuDialog::WidestRow() {
   w.push_back(display::MenuPx(kButtonPromptsComboWidth, ImGui::GetFontSize()));
   w.push_back(text(kButtonPromptsNote));
   for (const prompts::Choice& c : prompts::kChoices) {
+    w.push_back(text(fmt::format("Auto-detected: {}.", c.label)));
     w.push_back(text(fmt::format("Applies after a restart. Now showing: {}.", c.label)));
   }
   w.push_back(toggles(std::array<std::string, 4>{"Player 1", "Player 2", "Player 3", "Player 4"}));
@@ -1395,14 +1396,15 @@ void MenuDialog::DrawControlsTab() {
 }
 
 // The button prompts (doa4_button_prompts.h): read once at start-up, so a pick is saved for the next start and the
-// running game keeps its pictures. Host-only (only pictures change; netplay never hashes them), so the choice is saved in
-// a session too, as the render scale is; only the restart is locked there.
+// running game keeps its pictures. Picking a specific style stops auto-swapping on future starts; picking Auto
+// re-enables start-up controller detection. Host-only (only pictures change; netplay never hashes them), so the choice
+// is saved in a session too, as the render scale is; only the restart is locked there.
 void MenuDialog::DrawButtonPromptsSection() {
-  const prompts::Style saved = prompts::FromSetting(rex::cvar::Query<std::string>("doa4_button_prompts"));
+  const prompts::Setting saved = prompts::SettingFromValue(rex::cvar::Query<std::string>("doa4_button_prompts"));
   ImGui::SetNextItemWidth(display::MenuPx(kButtonPromptsComboWidth, ImGui::GetFontSize()));
-  if (ImGui::BeginCombo("##button_prompts", prompts::ChoiceOf(saved).label)) {
-    for (const prompts::Choice& choice : prompts::kChoices) {
-      const bool selected = choice.style == saved;
+  if (ImGui::BeginCombo("##button_prompts", prompts::SettingChoiceOf(saved).label)) {
+    for (const prompts::SettingChoice& choice : prompts::kSettingChoices) {
+      const bool selected = choice.setting == saved;
       if (ImGui::Selectable(choice.label, selected) && !selected) {
         SaveThenSet("doa4_button_prompts", choice.value, true);
       }
@@ -1411,7 +1413,10 @@ void MenuDialog::DrawButtonPromptsSection() {
     ImGui::EndCombo();
   }
   ImGui::TextDisabled("%s", kButtonPromptsNote);
-  if (saved != prompts::Running()) {
+  if (saved == prompts::Setting::kAuto && prompts::RunningAuto()) {
+    ImGui::TextDisabled("Auto-detected: %s.", prompts::ChoiceOf(prompts::Running()).label);
+  }
+  if (prompts::NeedsRestart(saved, prompts::Running(), prompts::RunningAuto())) {
     ImGui::TextColored(kNoteColor, "Applies after a restart. Now showing: %s.", prompts::ChoiceOf(prompts::Running()).label);
     ImGui::BeginDisabled(Locked(online_view::Control::kVideoRestart));
     if (ImGui::Button("Restart now##prompts")) {
