@@ -108,6 +108,11 @@ static const MessageVector kMessageVectors[] = {
         "0c00a1a2a3a4a5a6a7a8a9aaabac",
         "{\"catalog\":\"a1a2a3a4a5a6a7a8a9aaabac\"}",
         ""},
+    {"room_claim", "tcp", 22,
+        "22232425262728290402180015161718191a1b1c1d1e1f202122232425262728292a2b2c0800e1e2e3e4e5e6e7e8",
+        "{\"sid\":\"2223242526272829\",\"public_slots\":4,\"private_slots\":2,\"record\":\"15161718191a1b1c1d1e1f202"
+        "122232425262728292a2b2c\",\"qos\":\"e1e2e3e4e5e6e7e8\"}",
+        ""},
     {"stats_write", "tcp", 30,
         "12131415161718191a1b1c1d1e1f202102cdab0000000900024433221102020101031011121314151617040300022021"
         "222324252627ccbbaa9900",

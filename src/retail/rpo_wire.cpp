@@ -659,6 +659,25 @@ std::optional<CatalogSet> DecodeCatalogSet(std::span<const uint8_t> b) {
   return DecodeWith<CatalogSet>(b, [](Reader& r, CatalogSet& m) { m.catalog = r.blob16(kMaxCatalog); });
 }
 
+Bytes Encode(const RoomClaim& m) {
+  Writer w;
+  w.raw(m.sid);
+  w.u8(m.public_slots);
+  w.u8(m.private_slots);
+  w.blob16(m.record, kMaxRecord);
+  w.blob16(m.qos, kMaxQos);
+  return w.done();
+}
+std::optional<RoomClaim> DecodeRoomClaim(std::span<const uint8_t> b) {
+  return DecodeWith<RoomClaim>(b, [](Reader& r, RoomClaim& m) {
+    r.fixed(&m.sid);
+    m.public_slots = r.u8();
+    m.private_slots = r.u8();
+    m.record = r.blob16(kMaxRecord);
+    m.qos = r.blob16(kMaxQos);
+  });
+}
+
 Bytes Encode(const StatsWrite& m) {
   Writer w;
   w.raw(m.write_id);

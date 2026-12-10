@@ -2446,6 +2446,40 @@ void PromoClaimLobbyAndSync() {
   p.client.Stop();
 }
 
+void RoomClaimSubmitAndBadBody() {
+  Pair p;
+  CHECK(p.Up());
+  p.fake.set_handler([](const doa4::rpo::fake::Received& r) -> std::vector<doa4::rpo::fake::Reply> {
+    if (r.type == wire::kTypeRoomClaim && wire::DecodeRoomClaim(r.body).has_value()) {
+      wire::RoomCreated rc;
+      rc.req = r.seq;
+      rc.status = 0;
+      rc.token.fill(0x5A);
+      return {{wire::kTypeRoomCreated, wire::Encode(rc)}};
+    }
+    return {};
+  });
+  wire::RoomClaim claim;
+  claim.sid = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+  claim.public_slots = 4;
+  claim.private_slots = 0;
+  const uint32_t t = p.client.Submit(wire::kTypeRoomClaim, wire::Encode(claim));
+  CHECK(t != 0);
+  CHECK(WaitFor([&] { return p.client.Ready(t); }, 1500));
+  uint8_t ty = 0;
+  std::vector<uint8_t> resp;
+  CHECK(p.client.Take(t, &ty, &resp) == Client::Poll::kReply);
+  CHECK(ty == wire::kTypeRoomCreated);
+  const auto rc = wire::DecodeRoomCreated(resp);
+  CHECK(rc && rc->status == 0 && rc->token[0] == 0x5A);
+  // Empty body for ROOM_CLAIM must be rejected by RequestDecodes.
+  const uint32_t bad = p.client.Submit(wire::kTypeRoomClaim, {});
+  CHECK(bad != 0 && p.client.Ready(bad));
+  CHECK(p.client.Take(bad, &ty, &resp) == Client::Poll::kFailed);
+  CHECK(p.client.counters().encode_failures >= 1);
+  p.client.Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -2520,6 +2554,7 @@ int main() {
   SyncEconomyBuyAndMilestone();
   MatchAttestationAndSettled();
   PromoClaimLobbyAndSync();
+  RoomClaimSubmitAndBadBody();
   std::printf("note: run took %lld ms\n", MsSince(t0));
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

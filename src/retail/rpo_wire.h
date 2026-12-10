@@ -76,7 +76,7 @@ inline constexpr uint8_t kTypeHello = 1, kTypeChallenge = 2, kTypeRefuse = 3, kT
                          kTypeAck = 9, kTypeRoomCreate = 10, kTypeRoomCreated = 11, kTypeRoomSearch = 12,
                          kTypeRoomList = 13, kTypeRoomJoin = 14, kTypeRoomJoined = 15, kTypeRoomLeave = 16,
                          kTypeRoomDelete = 17, kTypeRoomStart = 18, kTypeRoomEnd = 19, kTypeRoomHeartbeat = 20,
-                         kTypeCatalogSet = 21, kTypeStatsWrite = 30, kTypeStatsRead = 31, kTypeStats = 32,
+                         kTypeCatalogSet = 21, kTypeRoomClaim = 22, kTypeStatsWrite = 30, kTypeStatsRead = 31, kTypeStats = 32,
                          kTypeBoardRead = 33, kTypeBoard = 34, kTypeRttReport = 40, kTypePing = 41, kTypePong = 42,
                          kTypeMembers = 50, kTypeRoomGone = 51, kTypeReplaced = 52, kTypeMemberCatalog = 53,
                          kTypePromoList = 60, kTypePromos = 61, kTypePromoClaim = 62,
@@ -232,6 +232,13 @@ struct RoomHeartbeat {  // 20
 struct CatalogSet {  // 21
   Bytes catalog;  // blob16(32768)
   bool operator==(const CatalogSet&) const = default;
+};
+struct RoomClaim {  // 22
+  Sid sid{};
+  uint8_t public_slots = 0;
+  uint8_t private_slots = 0;
+  Bytes record;  // blob16(8192)
+  Bytes qos;     // blob16(4096)
 };
 struct StatsWrite {  // 30
   std::array<uint8_t, 16> write_id{};
@@ -446,6 +453,7 @@ Bytes Encode(const RoomStart&);
 Bytes Encode(const RoomEnd&);
 Bytes Encode(const RoomHeartbeat&);
 Bytes Encode(const CatalogSet&);
+Bytes Encode(const RoomClaim&);
 Bytes Encode(const StatsWrite&);
 Bytes Encode(const StatsRead&);
 Bytes Encode(const Stats&);
@@ -499,6 +507,7 @@ std::optional<RoomStart> DecodeRoomStart(std::span<const uint8_t>);
 std::optional<RoomEnd> DecodeRoomEnd(std::span<const uint8_t>);
 std::optional<RoomHeartbeat> DecodeRoomHeartbeat(std::span<const uint8_t>);
 std::optional<CatalogSet> DecodeCatalogSet(std::span<const uint8_t>);
+std::optional<RoomClaim> DecodeRoomClaim(std::span<const uint8_t>);
 std::optional<StatsWrite> DecodeStatsWrite(std::span<const uint8_t>);
 std::optional<StatsRead> DecodeStatsRead(std::span<const uint8_t>);
 std::optional<Stats> DecodeStats(std::span<const uint8_t>);

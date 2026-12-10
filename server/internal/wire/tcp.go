@@ -25,6 +25,7 @@ const (
 	TypeRoomEnd       uint8 = 19
 	TypeRoomHeartbeat uint8 = 20
 	TypeCatalogSet    uint8 = 21
+	TypeRoomClaim     uint8 = 22
 	TypeStatsWrite    uint8 = 30
 	TypeStatsRead     uint8 = 31
 	TypeStats         uint8 = 32
@@ -665,6 +666,37 @@ func (m CatalogSet) Marshal() []byte { return encodeStrict(m) }
 func UnmarshalCatalogSet(b []byte) (CatalogSet, error) {
 	return decodeWith(b, func(r *rd) (m CatalogSet) {
 		m.Catalog = r.blob16("catalog", MaxCatalog)
+		return
+	})
+}
+
+// RoomClaim is ROOM_CLAIM (type 22): claim host ownership of an existing
+// host-absent room in place, keeping its sid and token.
+type RoomClaim struct {
+	Sid          [8]byte `wire:"sid"`
+	PublicSlots  uint8   `wire:"public_slots"`
+	PrivateSlots uint8   `wire:"private_slots"`
+	Record       []byte  `wire:"record"`
+	Qos          []byte  `wire:"qos"`
+}
+
+func (m RoomClaim) encode(w *wr) {
+	w.raw(m.Sid[:])
+	w.u8(m.PublicSlots)
+	w.u8(m.PrivateSlots)
+	w.blob16("record", m.Record, MaxRecord)
+	w.blob16("qos", m.Qos, MaxQos)
+}
+
+func (m RoomClaim) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalRoomClaim(b []byte) (RoomClaim, error) {
+	return decodeWith(b, func(r *rd) (m RoomClaim) {
+		r.fixed(m.Sid[:])
+		m.PublicSlots = r.u8()
+		m.PrivateSlots = r.u8()
+		m.Record = r.blob16("record", MaxRecord)
+		m.Qos = r.blob16("qos", MaxQos)
 		return
 	})
 }
