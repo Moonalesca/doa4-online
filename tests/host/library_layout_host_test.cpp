@@ -1036,6 +1036,32 @@ static void TestDoa2uSourceBeforeSuits() {
   CHECK(m.YieldingKeys().empty());
 }
 
+// Order and yielding with both doa2u and doa3 outfits (DOA3 Task 6, Review Focus #5):
+// per character: colour slots -> doa2u -> doa3 -> loaded (DOAX2 swimsuits / Format 1) -> other Format 2 outfits;
+// YieldingKeys() includes both doa2u/* and doa3/* outfits (and excludes other/* and Format 1 costumes).
+static void TestOrderAndYieldingDoa2uBeforeDoa3BeforeSuits() {
+  std::printf("group: order_and_yielding_doa2u_before_doa3_before_suits\n");
+  CHECK(lib::IsDoa3Source("doa3"));
+  CHECK(!lib::IsDoa3Source("doa2u") && !lib::IsDoa3Source("doa3_extra") && !lib::IsDoa3Source("DOA3") &&
+        !lib::IsDoa3Source("Doa3") && !lib::IsDoa3Source("xdoa3") && !lib::IsDoa3Source(""));
+  const std::vector<Checked> loaded = {Hold(HeadIdx(5, 0, "suit", "doax2_suits", 850)),
+                                       Hold(Own(5, "a1", "aaa", 860)),
+                                       Hold(Own(5, "f3", "doa3", 870))};
+  const std::vector<lib::CheckedOutfit> outfits = {
+      HoldOutfit(5, "OX", "other", {Pair("ox", 950)}, {NoneRow()}),
+      HoldOutfit(5, "O3A", "doa3", {Pair("o3a", 960)}, {NoneRow()}),
+      HoldOutfit(5, "O3E", "doa3_extra", {Pair("o3e", 970)}, {NoneRow()}),
+      HoldOutfit(5, "O2", "doa2u", {Pair("o2", 980)}, {NoneRow()}),
+      HoldOutfit(5, "O3B", "doa3", {Pair("o3b", 990)}, {NoneRow()}),
+      HoldOutfit(1, "O1_3", "doa3", {Pair("o1_3", 995)}, {NoneRow()})};
+  const Layout l = lib::Order({Slot(Colour(5, "colour c", 795), -1, 705)}, loaded, outfits);
+  CHECK(Joined(Labels(l)) == "[O1_3][colour c][O2][O3A][O3B][suit][a1][f3][OX][O3E]");
+  CHECK(l.refused.empty());
+  CHECK(l.first == (std::vector<uint32_t>{1640, 1642, 1646, 1648, 1650, 1652, 1656, 1660, 1664, 1666}));
+  CHECK(l.NumberCount() == 28);
+  CHECK(l.YieldingKeys() == (std::set<std::string>{"doa2u/O2", "doa3/O1_3", "doa3/O3A", "doa3/O3B"}));
+}
+
 static File Fn(const char* name, uint32_t n) { return File{name, 64, Sha(n)}; }
 
 // Three doa2u outfits of character 3: A (body 0 and a `body default`, so one model named twice; the shared part pp), B
@@ -1419,6 +1445,7 @@ static void TestNoPartRowsOwnBodyNumbers() {
 }
 
 int main() {
+  TestOrderAndYieldingDoa2uBeforeDoa3BeforeSuits();
   TestNoPartRowsOwnBodyNumbers();
   TestRetailRowOnEmptyHeadListNoPart();
   TestDoa2uSourceBeforeSuits();

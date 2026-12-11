@@ -345,6 +345,8 @@ static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_imp
                                               "doa4_doa2u_import_pending", "doa4_doa2u_source",
                                               // portable folder migration: local start-up prompt and merge flag, never sent
                                               "doa4_portable_prompt_done", "doa4_portable_merge_pending",
+                                              // DOA3 one-pick (Task 9): the import's own start-up state, never sent
+                                              "doa4_doa3_import_pending", "doa4_doa3_source",
                                               // never sent: a lobby-only setting; a match process ignores it
                                               "doa4_vanilla_only",
                                               // never sent: the button pictures of this PC (doa4_button_prompts.h)
@@ -3152,7 +3154,8 @@ static void TestSdkNames(const std::string& sdk_src, const std::string& port_src
     static const std::set<std::string> kGuarded = {"DOA4_SUITS_NATIVE_CLOTH_BUDGET", "DOA4_SUITS_NO_FUR_GUARD", "DOA4_SUITS_SCENE",
                                                    "DOA4_SUITS_BUST_FLIP_S", "DOA4_SUITS_IMPORT_TEST",
                                                    "DOA4_BUST_AGE_MAX",  // the retail strongest ratio: the poses it writes are guest state
-                                                   "DOA4_TEST_DOA2U_IMPORT"};  // one-pick Task 5b: starts an import (writes N and M)
+                                                   "DOA4_TEST_DOA2U_IMPORT",  // one-pick Task 5b: starts an import (writes N and M)
+                                                   "DOA4_TEST_DOA3_IMPORT"};  // DOA3 Task 9: starts an import (writes N and M)
     static const std::set<std::string> kHarmless = {"DOA4_SUITS_COUNT_TRACE", "DOA4_SUITS_LABEL_TRACE", "DOA4_SUITS_TATAMI_TRACE",
                                                     "DOA4_SUITS_COMPLETE_TRACE", "DOA4_SUITS_PIN_TRACE", "DOA4_SUITS_CLOTH_TRACE",
                                                     "DOA4_SUITS_PHOTOS"};
@@ -3167,7 +3170,7 @@ static void TestSdkNames(const std::string& sdk_src, const std::string& port_src
       std::ifstream in(it->path(), std::ios::binary);
       const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
       const auto collect = [&](const std::string& call, std::set<std::string>* into) {
-        for (const char* prefix : {"DOA4_SUITS_", "DOA4_BUST_", "DOA4_TEST_DOA2U_"}) {
+        for (const char* prefix : {"DOA4_SUITS_", "DOA4_BUST_", "DOA4_TEST_DOA2U_", "DOA4_TEST_DOA3_"}) {
           const std::string key = call + "(\"" + prefix;
           for (size_t at = text.find(key); at != std::string::npos; at = text.find(key, at + 1)) {
             const size_t name = at + call.size() + 2;

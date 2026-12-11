@@ -4,6 +4,7 @@
 #include <cstdio>
 
 #include "doa4_doa2u_import_flow.h"  // kBusyText and kUnsupportedLine only (the view links no flow code)
+#include "doa4_doa3_import_flow.h"  // kBusyText and kUnsupportedLine only (the view links no flow code)
 #include "doa4_launcher.h"  // kUpdatesText (header only)
 #include "doa4_updater.h"  // kOnlineText only (the view links no updater code)
 #include "net/np_rules.h"
@@ -179,13 +180,14 @@ View Describe(const In& in) {
   // Release plan Task 3 (D3): and inside a DOA ONLINE room, whose note (the user's wording) is first in the order.
   v.suits_import_enabled = !open;
   v.join_host_enabled = !in.update_busy && !in.restart_pending && !in.suits_import_busy && !in.suits_restart_pending &&
-                        !in.doa2u_import_busy && !in.retail_room;
+                        !in.doa2u_import_busy && !in.doa3_import_busy && !in.retail_room;
   v.join_host_note = in.retail_room                ? kRetailRoomText
                      : in.restart_pending          ? updater::kRestartText
                      : in.suits_restart_pending    ? kSuitsRestartText
                      : in.update_busy              ? updater::kBusyText
                      : in.suits_import_busy        ? kSuitsBusyText
                      : in.doa2u_import_busy        ? doa2u_import::kBusyText.data()
+                     : in.doa3_import_busy         ? doa3_import::kBusyText.data()
                                                    : "";
   v.join_host_note_wraps = in.retail_room;  // fix round 1 (T3-R3): the room's note is drawn wrapped, not measured
 
@@ -254,17 +256,26 @@ bool ClosesLobbyForRoom(bool retail_room, np::online::State state, bool in_sessi
 bool NeedsBuildId(bool tab_shown, bool lobby_open, bool in_session) { return tab_shown || lobby_open || in_session; }
 
 bool RefuseRelaunch(bool doa2u_import_busy, std::string_view action, std::string* status,
-                    const std::function<void(const std::string&)>& log) {
-  if (!doa2u_import_busy) return false;
-  if (status) *status = std::string(doa2u_import::kBusyText);
-  if (log) log("[doa4][DOA2U-IMPORT] refused " + std::string(action) + ": the import is busy");
-  return true;
+                    const std::function<void(const std::string&)>& log, bool doa3_import_busy) {
+  if (doa2u_import_busy) {
+    if (status) *status = std::string(doa2u_import::kBusyText);
+    if (log) log("[doa4][DOA2U-IMPORT] refused " + std::string(action) + ": the import is busy");
+    return true;
+  }
+  if (doa3_import_busy) {
+    if (status) *status = std::string(doa3_import::kBusyText);
+    if (log) log("[doa4][DOA3-IMPORT] refused " + std::string(action) + ": the import is busy");
+    return true;
+  }
+  return false;
 }
 
-std::vector<const char*> QuitConfirmLines(bool session_locked, bool doa2u_import_busy, bool suits_import_busy) {
+std::vector<const char*> QuitConfirmLines(bool session_locked, bool doa2u_import_busy, bool suits_import_busy,
+                                          bool doa3_import_busy) {
   std::vector<const char*> lines;
   if (session_locked) lines.push_back(kQuitSessionLine);
   if (doa2u_import_busy) lines.push_back(kQuitDoa2uImportLine);
+  if (doa3_import_busy) lines.push_back(kQuitDoa3ImportLine);
   if (suits_import_busy) lines.push_back(kQuitSuitsImportLine);
   return lines;
 }
@@ -273,11 +284,30 @@ std::string Doa2uImportDisabledWhy(const Doa2uImportGate& g) {
   if (!g.flow) return "no import in this build";
   if (!g.windows) return std::string(doa2u_import::kUnsupportedLine);
   if (g.busy) return std::string(doa2u_import::kBusyText);
+  if (g.doa3_import_busy) return std::string(doa3_import::kBusyText);
   if (g.vanilla) return kDoa2uVanillaText;
   if (g.session_locked) return kLockedText;
   if (g.online && !Describe(*g.online).suits_import_enabled) return "online play is on: disconnect first";
   if (!g.lobby) return kDoa2uNotLobbyText;  // StartAllowed's rule (the view links no flow code)
   return {};
+}
+
+std::string Doa3ImportDisabledWhy(const Doa3ImportGate& g) {
+  if (!g.flow) return "no import in this build";
+  if (!g.windows) return std::string(doa3_import::kUnsupportedLine);
+  if (g.busy) return std::string(doa3_import::kBusyText);
+  if (g.doa2u_import_busy) return std::string(doa2u_import::kBusyText);
+  if (g.vanilla) return kDoa2uVanillaText;
+  if (g.session_locked) return kLockedText;
+  if (g.online && !Describe(*g.online).suits_import_enabled) return "online play is on: disconnect first";
+  if (!g.lobby) return kDoa2uNotLobbyText;  // StartAllowed's rule (the view links no flow code)
+  return {};
+}
+
+StartupOffer PickStartupImportOffer(bool doa2u_due, bool doa3_due) {
+  if (doa2u_due) return StartupOffer::kDoa2u;
+  if (doa3_due) return StartupOffer::kDoa3;
+  return StartupOffer::kNone;
 }
 
 bool LockedInSession(Control, bool in_session) { return in_session; }

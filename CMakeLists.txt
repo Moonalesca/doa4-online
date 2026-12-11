@@ -153,6 +153,11 @@ src/doa4_texture_guard_hooks.cpp
     # Its screen logic and ImGui view (one-pick plan Task 5a, doa4_doa2u_import_flow.cpp, doa4_doa2u_import_view.cpp).
     src/doa4_doa2u_import_flow.cpp
     src/doa4_doa2u_import_view.cpp
+    # The DOA3 one-pick import: disc extract, swap at start, screen logic, and ImGui view.
+    src/doa4_doa3_import_disc.cpp
+    src/doa4_doa3_import_swap.cpp
+    src/doa4_doa3_import_flow.cpp
+    src/doa4_doa3_import_view.cpp
     # The importer downloaded on demand (importer download plan Tasks 1-4): the step, the unpack (miniz, doa4_miniz
     # below) and the game's pin and deps.
     src/doa4_doa2u_importer_get.cpp

@@ -2,6 +2,9 @@
 
 ## 0.4.28 (Unreleased)
 
+### Added
+- **DOA3 Costume Importer (`doa3-costumes`):** Added full 95-model Dead or Alive 3 costume importer (disc/folder/XISO extraction, Format 2 library builder, Esc -> Extras UI with mutual exclusion and startup swap, plus hair/eye/specular/portrait fixes).
+
 ### Improved
 - **Non-blocking UI overlay presentation (`rexglue-sdk` `5599169c`, `d45e9083`):** Double-buffers ImGui overlay draw lists on the UI thread so the present thread no longer blocks in `RunSynchronous` when F7, Esc menu, or other overlays are visible, cutting overlay-open present wait by ~84% (`47-52 -> 7-9 us` median, `86-140 -> 12-19 us` p99) and preventing frame freezes during window drag/resize (`DOA4_ASYNC_OVERLAY=0` to disable).
 - **Direct GekkoNet transport path (`DOA4_DIRECT_NET=0` to disable):** Sends and drains non-blocking GekkoNet UDP packets directly on the game thread when the network simulator is off and reuses scratch packet buffers, cutting one-way transport latency by ~49-58% (`19.5-21.2 -> 10.3-10.5 us` median, `65-69 -> 29-33 us` p99) and transport heap allocations per packet by ~98% (`5.07 -> 0.10`).

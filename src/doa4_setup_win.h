@@ -9,7 +9,7 @@
 
 namespace doa4::setup {
 
-// Windows file dialog for a disc image (*.iso first, any file allowed),
+// Windows file dialog for a disc image (*.iso; *.xiso first, any file allowed),
 // starting in `start` when it is a folder. nullopt when cancelled or on error.
 std::optional<std::filesystem::path> PickIsoFile(
     void* owner_hwnd,

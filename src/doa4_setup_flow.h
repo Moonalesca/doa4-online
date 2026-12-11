@@ -108,19 +108,25 @@ class Flow {
 // DOAX2 part, so "doax2=skip" alone is a valid script for the start-up offer.
 // "doa2u=again" or "doa2u=skip" (one-pick Task 5b fix 1) presses one of the DOA2U start-up offer's two buttons; any other
 // doa2u= value is malformed.
+// "doa3=again" or "doa3=skip" presses one of the DOA3 start-up offer's two buttons; any other doa3= value is malformed.
 struct TestScript {
   std::optional<std::filesystem::path> folder, iso, target;
   std::optional<std::filesystem::path> doax2;  // "doax2=<path>"
   bool doax2_skip = false;                     // "doax2=skip"
   enum class Doa2u : uint8_t { kNone, kAgain, kSkip } doa2u = Doa2u::kNone;  // "doa2u=again|skip"
+  enum class Doa3 : uint8_t { kNone, kAgain, kSkip } doa3 = Doa3::kNone;     // "doa3=again|skip"
   bool active() const { return folder.has_value() || (iso.has_value() && target.has_value()); }
   bool doax2_active() const { return doax2.has_value() || doax2_skip; }
   bool doa2u_active() const { return doa2u != Doa2u::kNone; }
+  bool doa3_active() const { return doa3 != Doa3::kNone; }
 };
 TestScript ParseTestScript(const char* value);
 // The DOA2U offer's scripted press, as SetupDialog::FinishDoa2uOffer(skip) takes it: nullopt = no doa2u= step (the offer
 // waits); false = "Import the DOA2U costumes again"; true = "Start without DOA2U costumes".
 std::optional<bool> Doa2uOfferPress(const TestScript& script);
+// The DOA3 offer's scripted press, as SetupDialog::FinishDoa3Offer(skip) takes it: nullopt = no doa3= step (the offer
+// waits); false = "Import the DOA3 costumes again"; true = "Start without DOA3 costumes".
+std::optional<bool> Doa3OfferPress(const TestScript& script);
 
 // "7.5 GB" (GiB, one decimal).
 std::string FormatGB(uint64_t bytes);
