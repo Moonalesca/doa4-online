@@ -894,10 +894,20 @@ def _deduplicate_runtime_accessories(build, out, spec):
 
 
 def _wrap_import_package_module():
-    """Wrap `doa2u_import_package.compile_package` to enforce `ReadPackage` D2ACC1 uniqueness."""
+    """Wrap `doa2u_import_package.compile_package` to enforce `ReadPackage` D2ACC1/D2PHYS1 uniqueness."""
     pkg_mod = importlib.import_module("doa2u_import_package")
     if getattr(pkg_mod, "_doa3_wrapped", False):
         return pkg_mod
+    spec_imp = importlib.util.find_spec("doa2u_import_package")
+    if spec_imp is not None and spec_imp.loader is not None and hasattr(spec_imp.loader, "get_source"):
+        src = spec_imp.loader.get_source("doa2u_import_package")
+        old_line = "        rules.append((c.source_offset,signature))"
+        if old_line in src:
+            patched_src = src.replace(
+                old_line,
+                "        if (c.source_offset,signature) not in rules:rules.append((c.source_offset,signature))",
+            )
+            exec(compile(patched_src, "doa2u_import_package.py", "exec", dont_inherit=True), pkg_mod.__dict__)
     orig_compile = pkg_mod.compile_package
 
     def compile_package_doa3(build, spec):
@@ -1324,6 +1334,21 @@ def _wrap_chain_bindings_module():
             patched_src = src.replace("elif kind>=0:", "elif kind>=0 or kind==-3:").replace(
                 "elif kind >= 0:", "elif kind >= 0 or kind == -3:"
             )
+            # Also mark secondary direct Tag-1 chain bindings (e.g. translucent hair shells) as dynamic.
+            _alt_hook = (
+                "            row.update(object=oi,bone=chain.bone,"
+                "binding='direct' if kind==-2 else 'anchored' if kind==-1 else 'rigid')"
+            )
+            if _alt_hook in patched_src:
+                patched_src = patched_src.replace(
+                    _alt_hook,
+                    "            for _ab in bindings(cat,chain)[1:]:\n"
+                    "                _ak,_aoi=struct.unpack_from('<hH',cat.data,_ab[0])\n"
+                    "                if _ak in (-2,-1):\n"
+                    "                    dynamic.add(_aoi)\n"
+                    "                    if _ak==-1:extras[_aoi]=chain.bone\n"
+                    + _alt_hook,
+                )
             layout_mod = importlib.import_module("doa2u_layout")
             if not getattr(layout_mod, "_doa3_wrapped", False):
                 exec(compile(patched_src, "doa2u_layout.py", "exec", dont_inherit=True), layout_mod.__dict__)
@@ -1384,11 +1409,31 @@ def _wrap_chain_writer_module():
             and (e["tag"] != 5 or include_soft)
             and (e["tag"] != 250 or include_copies)
         ]
-        block = bytearray((len(entries) + 1) * 8)
+        expanded = []
+        for e in entries:
+            if e["tag"] == 1:
+                c = Chain.read(cat, e["offset"])
+                if c.mode not in (1, 3, 4):
+                    raise ValueError(f"Unsupported chain mode {c.mode}")
+                all_bindings = bindings(cat, c)
+                extra_bindings = []
+                omitted = False
+                for ab in all_bindings[1:]:
+                    atag, aoi = struct.unpack_from("<hH", cat.data, ab[0])
+                    if atag in (-2, -1) and c.mode in (1, 3) and aoi in ids:
+                        extra_bindings.append(ab)
+                    else:
+                        omitted = True
+                expanded.append((e, (c, all_bindings[0], omitted)))
+                for ab in extra_bindings:
+                    expanded.append((e, (c, ab, False)))
+            else:
+                expanded.append((e, None))
+        block = bytearray((len(expanded) + 1) * 8)
         block[-8] = 255
         rows = []
         bases = {i: np.eye(3) for i in range(256)}
-        for index, e in enumerate(entries):
+        for index, (e, chain_item) in enumerate(expanded):
             tag_id = e["tag"]
             if tag_id == 2:
                 append_grid = importlib.import_module("doa2u_grid_writer").append_grid
@@ -1444,10 +1489,7 @@ def _wrap_chain_writer_module():
                 row = append_accessory(block, cat, tag_id, e["offset"], ids)
                 at = row["record_offset"]
             else:
-                c = Chain.read(cat, e["offset"])
-                if c.mode not in (1, 3, 4):
-                    raise ValueError(f"Unsupported chain mode {c.mode}")
-                binding = bindings(cat, c)[0]
+                c, binding, omitted_alt = chain_item
                 tag, oi = struct.unpack_from("<hH", cat.data, binding[0])
                 raw = cat.data[c.source_offset:c.source_offset + 0x64]
                 record = bytearray(raw[:4] + b"".join(raw[p:p + 4][::-1] for p in range(4, 0x64, 4)))
@@ -1517,7 +1559,7 @@ def _wrap_chain_writer_module():
                     binding=mode,
                     destinations=count,
                     collider_bones=[v["bone"] for v in colliders],
-                    omitted_alternate=len(bindings(cat, c)) > 1,
+                    omitted_alternate=omitted_alt,
                 )
                 if mode == "rigid":
                     row["rigid_objects"] = objects

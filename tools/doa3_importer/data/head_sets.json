@@ -21,7 +21,10 @@
      10,
      11,
      12,
-     13
+     13,
+     14,
+     15,
+     16
     ],
     "outfits": [
      1,
@@ -31,12 +34,12 @@
      "lei00",
      "lei06"
     ],
-    "cat_size": 821572,
-    "tpr_size": 2748416
+    "cat_size": 823316,
+    "tpr_size": 2760704
    },
    {
-    "h": 0,
-    "variant": 1,
+    "h": 1,
+    "variant": null,
     "source": "lei01",
     "objects": [
      1,
@@ -51,7 +54,10 @@
      10,
      11,
      12,
-     13
+     13,
+     14,
+     15,
+     16
     ],
     "outfits": [
      2,
@@ -63,11 +69,11 @@
      "lei02",
      "lei03"
     ],
-    "cat_size": 821572,
-    "tpr_size": 2748416
+    "cat_size": 823316,
+    "tpr_size": 2760704
    },
    {
-    "h": 1,
+    "h": 2,
     "variant": null,
     "source": "lei04",
     "objects": [
@@ -84,7 +90,11 @@
      2,
      3,
      4,
-     5
+     5,
+     6,
+     7,
+     8,
+     9
     ],
     "outfits": [
      5
@@ -92,11 +102,11 @@
     "recipes": [
      "lei04"
     ],
-    "cat_size": 810436,
-    "tpr_size": 2723840
+    "cat_size": 813604,
+    "tpr_size": 2740224
    },
    {
-    "h": 2,
+    "h": 3,
     "variant": null,
     "source": "lei05",
     "objects": [
@@ -112,7 +122,12 @@
      2,
      3,
      4,
-     5
+     5,
+     6,
+     7,
+     8,
+     9,
+     10
     ],
     "outfits": [
      6
@@ -120,8 +135,8 @@
     "recipes": [
      "lei05"
     ],
-    "cat_size": 805876,
-    "tpr_size": 2445312
+    "cat_size": 813364,
+    "tpr_size": 2523136
    }
   ]
  },
@@ -134,11 +149,11 @@
     "underwear": [
      {
       "body": "lei00",
-      "cat_size": 821572,
+      "cat_size": 823316,
       "recipes": [
        "lei00"
       ],
-      "tpr_size": 2748416
+      "tpr_size": 2760704
      }
     ],
     "verdict": "SHARED"
@@ -150,11 +165,11 @@
     "underwear": [
      {
       "body": "lei01",
-      "cat_size": 821572,
+      "cat_size": 823316,
       "recipes": [
        "lei01"
       ],
-      "tpr_size": 2748416
+      "tpr_size": 2760704
      }
     ],
     "verdict": "SHARED"
@@ -166,11 +181,11 @@
     "underwear": [
      {
       "body": "lei02",
-      "cat_size": 821572,
+      "cat_size": 823316,
       "recipes": [
        "lei02"
       ],
-      "tpr_size": 2748416
+      "tpr_size": 2760704
      }
     ],
     "verdict": "SHARED"
@@ -182,11 +197,11 @@
     "underwear": [
      {
       "body": "lei03",
-      "cat_size": 821572,
+      "cat_size": 823316,
       "recipes": [
        "lei03"
       ],
-      "tpr_size": 2748416
+      "tpr_size": 2760704
      }
     ],
     "verdict": "SHARED"
@@ -198,11 +213,11 @@
     "underwear": [
      {
       "body": "lei04",
-      "cat_size": 810436,
+      "cat_size": 813604,
       "recipes": [
        "lei04"
       ],
-      "tpr_size": 2723840
+      "tpr_size": 2740224
      }
     ],
     "verdict": "SHARED"
@@ -214,11 +229,11 @@
     "underwear": [
      {
       "body": "lei05",
-      "cat_size": 805876,
+      "cat_size": 813364,
       "recipes": [
        "lei05"
       ],
-      "tpr_size": 2445312
+      "tpr_size": 2523136
      }
     ],
     "verdict": "SHARED"
@@ -230,11 +245,11 @@
     "underwear": [
      {
       "body": "lei06",
-      "cat_size": 868308,
+      "cat_size": 870036,
       "recipes": [
        "lei06"
       ],
-      "tpr_size": 3375104
+      "tpr_size": 3387392
      }
     ],
     "verdict": "SHARED"
@@ -245,9 +260,9 @@
   "lei00": {
    "character": 12,
    "cos": 1,
-   "cat_sha256": "906746ed439b8a4ca302e6a0b5c94911639a9815f0753b86c6b98eded441be9b",
-   "cat_size": 821572,
-   "tpr_size": 2748416,
+   "cat_sha256": "93d1437836f5cdea458419c5500cf523cf6483e073f5a4fd9545a331a0726d0a",
+   "cat_size": 823316,
+   "tpr_size": 2760704,
    "candidates": {
     "objects": [
      1,
@@ -263,7 +278,10 @@
      10,
      11,
      12,
-     13
+     13,
+     14,
+     15,
+     16
     ]
    },
    "hairstyle": 0,
@@ -284,7 +302,10 @@
       10,
       11,
       12,
-      13
+      13,
+      14,
+      15,
+      16
      ]
     },
     "OUTFIT": {
@@ -298,9 +319,9 @@
   "lei01": {
    "character": 12,
    "cos": 2,
-   "cat_sha256": "7d67fc83f18dafb0fc0f39dd59baa51d0c7d71aad0133f2e0e2f5de755778556",
-   "cat_size": 821572,
-   "tpr_size": 2748416,
+   "cat_sha256": "e1fe2e7af19fb90e04eacfba65105fa885cd70ad13f592008790c352194f2b9b",
+   "cat_size": 823316,
+   "tpr_size": 2760704,
    "candidates": {
     "objects": [
      1,
@@ -316,11 +337,14 @@
      10,
      11,
      12,
-     13
+     13,
+     14,
+     15,
+     16
     ]
    },
-   "hairstyle": 0,
-   "variant": 1,
+   "hairstyle": 1,
+   "variant": null,
    "verdict": "SHARED",
    "classes": {
     "HEAD SET": {
@@ -337,7 +361,10 @@
       10,
       11,
       12,
-      13
+      13,
+      14,
+      15,
+      16
      ]
     },
     "OUTFIT": {
@@ -351,9 +378,9 @@
   "lei02": {
    "character": 12,
    "cos": 3,
-   "cat_sha256": "1655ed545278ef62a3ed039b422d72a42bfeea57ba2eb5a0dedb1ffd019d3994",
-   "cat_size": 821572,
-   "tpr_size": 2748416,
+   "cat_sha256": "7570a010f8a95f307351dec6152ab37369be3816ce0b9146d235eb51d9182634",
+   "cat_size": 823316,
+   "tpr_size": 2760704,
    "candidates": {
     "objects": [
      1,
@@ -369,11 +396,14 @@
      10,
      11,
      12,
-     13
+     13,
+     14,
+     15,
+     16
     ]
    },
-   "hairstyle": 0,
-   "variant": 1,
+   "hairstyle": 1,
+   "variant": null,
    "verdict": "SHARED",
    "classes": {
     "HEAD SET": {
@@ -390,7 +420,10 @@
       10,
       11,
       12,
-      13
+      13,
+      14,
+      15,
+      16
      ]
     },
     "OUTFIT": {
@@ -404,9 +437,9 @@
   "lei03": {
    "character": 12,
    "cos": 4,
-   "cat_sha256": "a4addf2dabc0ca699aacbea6896e97af37c060d803033b5662589b8b26242314",
-   "cat_size": 821572,
-   "tpr_size": 2748416,
+   "cat_sha256": "10dbfd53c5b497624ae5d283412c60f5b1b89db73117a8ee3564ca1c0429abfa",
+   "cat_size": 823316,
+   "tpr_size": 2760704,
    "candidates": {
     "objects": [
      1,
@@ -422,11 +455,14 @@
      10,
      11,
      12,
-     13
+     13,
+     14,
+     15,
+     16
     ]
    },
-   "hairstyle": 0,
-   "variant": 1,
+   "hairstyle": 1,
+   "variant": null,
    "verdict": "SHARED",
    "classes": {
     "HEAD SET": {
@@ -443,7 +479,10 @@
       10,
       11,
       12,
-      13
+      13,
+      14,
+      15,
+      16
      ]
     },
     "OUTFIT": {
@@ -457,9 +496,9 @@
   "lei04": {
    "character": 12,
    "cos": 5,
-   "cat_sha256": "df31c2ef857a04e62c3590786ed74e66f07517cdbe6504194f3f25cfaf2803bd",
-   "cat_size": 810436,
-   "tpr_size": 2723840,
+   "cat_sha256": "17a24b69df74ef33e90801c094a08685b3929b5194b299f1273fe1ea9f06d1ba",
+   "cat_size": 813604,
+   "tpr_size": 2740224,
    "candidates": {
     "objects": [
      1,
@@ -476,10 +515,14 @@
      2,
      3,
      4,
-     5
+     5,
+     6,
+     7,
+     8,
+     9
     ]
    },
-   "hairstyle": 1,
+   "hairstyle": 2,
    "variant": null,
    "verdict": "SHARED",
    "classes": {
@@ -498,7 +541,11 @@
       2,
       3,
       4,
-      5
+      5,
+      6,
+      7,
+      8,
+      9
      ]
     },
     "OUTFIT": {
@@ -512,9 +559,9 @@
   "lei05": {
    "character": 12,
    "cos": 6,
-   "cat_sha256": "d0425d7a2b6e8f3e9caef0e8681ecdd469980f2f70e423ee62e35ddf3621d805",
-   "cat_size": 805876,
-   "tpr_size": 2445312,
+   "cat_sha256": "354c1fbd4464bf7c68823a8cfd2c9393b8f87ce07ef4fb410097a4c48bcb0638",
+   "cat_size": 813364,
+   "tpr_size": 2523136,
    "candidates": {
     "objects": [
      1,
@@ -530,10 +577,15 @@
      2,
      3,
      4,
-     5
+     5,
+     6,
+     7,
+     8,
+     9,
+     10
     ]
    },
-   "hairstyle": 2,
+   "hairstyle": 3,
    "variant": null,
    "verdict": "SHARED",
    "classes": {
@@ -551,7 +603,12 @@
       2,
       3,
       4,
-      5
+      5,
+      6,
+      7,
+      8,
+      9,
+      10
      ]
     },
     "OUTFIT": {
@@ -565,9 +622,9 @@
   "lei06": {
    "character": 12,
    "cos": 7,
-   "cat_sha256": "729a9f3fa0de8a8381c6c2fab842939e23016259853a2311566af0320ce2a413",
-   "cat_size": 868308,
-   "tpr_size": 3375104,
+   "cat_sha256": "35ac1393bb0f2e2a20f2fca1b0983d298dafe27e92fb2beacc5cdd0b1422b9d4",
+   "cat_size": 870036,
+   "tpr_size": 3387392,
    "candidates": {
     "objects": [
      1,
@@ -583,7 +640,10 @@
      2,
      3,
      4,
-     5
+     5,
+     6,
+     7,
+     8
     ]
    },
    "hairstyle": 0,
@@ -604,7 +664,10 @@
       2,
       3,
       4,
-      5
+      5,
+      6,
+      7,
+      8
      ]
     },
     "OUTFIT": {
