@@ -95,8 +95,10 @@
 // once per member per room the line "path <n> relay (blocked)"); else it is taken only with a room (else drop_no_room),
 // the room's token (drop_token), our number as `to` (drop_to), `from` a member that is not our own number (drop_from;
 // a self-echo through a hairpin is dropped), `from`'s MEMBERS endpoint usable on our side (direct_drop_unusable), the
-// datagram's source equal to that endpoint (direct_drop_source) and a payload that fits its channel (drop_payload). A
-// DIRECT is never held. chan 0 is delivered whatever our own path to that member is (F8).
+// datagram's source equal to `from`'s active direct endpoint (or, while on kRelay, a well-formed chan 1 probe from
+// another non-zero port on `from`'s MEMBERS IP, which learns that peer port for symmetric-NAT peers, forgets prior
+// direct probes/RTT and re-anchors the fast phase; anything else is direct_drop_source) and a payload that fits its
+// channel (drop_payload). A DIRECT is never held. chan 0 is delivered whatever our own path to that member is (F8).
 // A chan 0 payload that passed those tests, RELAY (a held one released by SetRoom too) or DIRECT, enters the inbound
 // ring by one rule (match-wait Task 4, D5), under the ring's lock taken once per datagram: not a bundle (IsBundle
 // false): as before, and an input (ParseInput) is noted in the arrival table after it entered the ring. A bundle that
@@ -115,8 +117,8 @@
 // sequence after each wake (a stale event: it waits again for the rest); false at the deadline, at once for a timeout
 // <= 0, before Start and after Stop.
 //
-// Path log lines (numbers only, never an endpoint): "path <n> direct (3 answers)", "path <n> relay (no direct answer
-// for 1500 ms)", "path <n> relay (new endpoint)", "path <n> relay (blocked)"; every kPingLineEveryMs while in a room,
+// Path log lines (numbers only, never an endpoint): "path <n> direct (3 answers)", "path <n> direct port learned",
+// "path <n> relay (no direct answer for 1500 ms)", "path <n> relay (new endpoint)", "path <n> relay (blocked)"; every kPingLineEveryMs while in a room,
 // per member, "ping <n> relay <ms|none> direct <ms|none> using <relay|direct>" followed by "totals <n>: switches S
 // fall-backs F probes P answers A sent D received R" (the room-end line's counters so far, P6-R33: a game closed
 // inside a room writes no room-end line); and when a member's state is dropped (a

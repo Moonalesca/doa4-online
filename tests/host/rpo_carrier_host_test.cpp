@@ -3272,6 +3272,104 @@ void SpectatorStaggeredResend() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Symmetric-NAT peer port learning:
+// (1) Peer B's MEMBERS entry on A has B's IP with a different port (decoy), simulating B behind symmetric NAT whose
+//     port toward the server differs from its port toward A. B's direct probes from b.Ep() teach A B's actual peer
+//     port, both switch to DIRECT, and game datagrams cross directly both ways.
+// (2) A repeated SetRoom keeping B's same MEMBERS entry (e.g. another player joins) preserves the learned port and
+//     kDirect; a genuinely changed MEMBERS entry still falls back to kRelay.
+// (3) Non-probes / bad-payload probes while on kRelay, and any probe from another port while already kDirect, are
+//     dropped as direct_drop_source without disturbing the active endpoint.
+void SymmetricNatPeerPortLearned() {
+  Lines la, lb;
+  {
+    Rig a, b;
+    Fake decoy, other, moved;
+    CHECK(decoy.u.Open() && other.u.Open() && moved.u.Open() && a.Up(true, false, &la, kMe) && b.Up(true, false, &lb, kB));
+    const uint16_t a_port = a.car.port(), b_port = b.car.port();
+    const wire::Token tok = Tok(0xA7);
+    const uint32_t t0 = 1800000;
+    const auto both = [&](uint32_t t) { SetBoth(a, b, t); };
+    both(t0);
+    // A sees B at decoy's port (server-observed port); B sees A at A's real port.
+    a.car.SetRoom(RoomEp(tok, {{kMe, a.Ep()}, {kB, decoy.u.Ep()}}));
+    b.car.SetRoom(RoomEp(tok, {{kMe, a.Ep()}, {kB, b.Ep()}}));
+    for (uint32_t k = 0; k < 3; ++k) {
+      both(t0 + 250 * k);
+      CHECK(W([&] { return a.car.counters().direct_answers >= k + 1 && b.car.counters().direct_answers >= k + 1; }));
+    }
+    CHECK(a.car.counters().switches == 1 && b.car.counters().switches == 1);
+    CHECK(a.car.counters().direct_drop_source == 0);
+    CHECK(W([&] {
+      return Count(&la, "carrier: path 8194 direct port learned") == 1 &&
+             Count(&la, "carrier: path 8194 direct (3 answers)") == 1 &&
+             Count(&lb, "carrier: path 4097 direct (3 answers)") == 1;
+    }));
+    // Direct game datagrams flow both ways on the learned port, never to decoy.
+    Bytes d;
+    uint32_t from = 0;
+    CHECK(a.car.SendFromGame(kB, Bytes{0x5A, 0xA5}));
+    CHECK(W([&] { return b.car.RecvForGame(&d, &from); }) && from == kMe && d == (Bytes{0x5A, 0xA5}));
+    CHECK(b.car.SendFromGame(kMe, Bytes{0xC3, 0x3C}));
+    CHECK(W([&] { return a.car.RecvForGame(&d, &from); }) && from == kB && d == (Bytes{0xC3, 0x3C}));
+    CHECK(decoy.Drain(wire::kKindDirect, 40, [](const Bytes& x) { return DChan(x, 0); }) == 0);
+    // Repeated SetRoom with the same MEMBERS endpoint for B (player 99 joins) keeps kDirect and the learned port.
+    a.car.SetRoom(RoomEp(tok, {{kMe, a.Ep()}, {kB, decoy.u.Ep()}, {99, other.u.Ep()}}));
+    both(t0 + 600);
+    CHECK(a.car.counters().fall_backs == 0 && a.car.counters().switches == 1);
+    CHECK(a.car.SendFromGame(kB, Bytes{0x77}));
+    CHECK(W([&] { return b.car.RecvForGame(&d, &from); }) && from == kMe && d == (Bytes{0x77}));
+    CHECK(decoy.Drain(wire::kKindDirect, 40, [](const Bytes& x) { return DChan(x, 0); }) == 0);
+    // A genuinely new MEMBERS endpoint for B still falls back to kRelay.
+    a.car.SetRoom(RoomEp(tok, {{kMe, a.Ep()}, {kB, moved.u.Ep()}}));
+    a.Set(t0 + 650);
+    CHECK(W([&] { return Count(&la, "carrier: path 8194 relay (new endpoint)") == 1; }));
+    CHECK(a.car.counters().fall_backs == 1);
+    CHECK(a.car.SendFromGame(kB, Bytes{0x88}));
+    CHECK(a.fake.Take(wire::kKindRelay, [](const Bytes& x) {
+      auto m = wire::DecodeRelay(x);
+      return m && m->chan == 0 && m->to == kB && m->payload == Bytes{0x88};
+    }).has_value());
+    a.car.Stop();
+    b.car.Stop();
+    // Privacy check: no address or peer/decoy/server port ever appears in la.
+    const std::regex dotted(R"((^|[^0-9])[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}([^0-9]|$))");
+    const std::vector<uint16_t> forbidden = {b_port, decoy.u.port, other.u.port, moved.u.port, a.fake.u.port};
+    for (const auto& l : la.All()) {
+      CHECK(!std::regex_search(l, dotted));
+      for (uint16_t p : forbidden) CHECK(!std::regex_search(l, std::regex("(^|[^0-9])" + std::to_string(p) + "([^0-9]|$)")));
+    }
+    (void)a_port;
+  }
+  {
+    // Non-probes and bad-payload probes on kRelay, and probes from another port while kDirect, are dropped.
+    Rig r;
+    Fake peer, rogue;
+    CHECK(peer.u.Open() && rogue.u.Open() && r.Up(true, false));
+    const wire::Token tok = Tok(0xA8);
+    const uint32_t t0 = 1900000;
+    r.Set(t0);
+    r.car.SetRoom(RoomEp(tok, {{kMe, r.Ep()}, {2, peer.u.Ep()}}));
+    const auto expect_drop_source = [&](const Bytes& pkt) {
+      const uint32_t before = r.car.counters().direct_drop_source;
+      rogue.u.Send(r.car.port(), pkt);
+      CHECK(W([&] { return r.car.counters().direct_drop_source == before + 1; }));
+    };
+    expect_drop_source(DirectB(tok, 2, kMe, 0, {1, 2}));            // kChanGame from other port
+    expect_drop_source(DirectB(tok, 2, kMe, 2, Bytes(8, 0x01)));    // kChanAnswer from other port
+    expect_drop_source(DirectB(tok, 2, kMe, 1, Bytes(7, 0x01)));    // malformed kChanProbe (7 bytes)
+    // Bring peer to kDirect; a valid 8-byte kChanProbe from rogue must NOT hijack the direct endpoint.
+    CHECK(ToDirect(r, peer, tok, 2, t0));
+    expect_drop_source(DirectB(tok, 2, kMe, 1, Bytes(8, 0x02)));
+    CHECK(rogue.Drain(wire::kKindDirect, 40, [](const Bytes& x) { return DChan(x, 2); }) == 0);
+    CHECK(r.car.counters().fall_backs == 0 && r.car.counters().switches == 1);
+    CHECK(r.car.SendFromGame(2, Bytes{0x99}));
+    CHECK(peer.Take(wire::kKindDirect, [](const Bytes& x) { return DChan(x, 0); }).has_value());
+    r.car.Stop();
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // The log names no address and no port (item 7, design rule): a dot-separated address and the fake's ports never
 // appear in any carrier line of the whole run. The needles are first shown to match a line that has them (T4.2).
 void LogHasNoAddress(const std::vector<uint16_t>& ports) {
@@ -3379,6 +3477,7 @@ int main() {
   RecvInputKeepsTable();
   HistoryKeepsNewestAfterResend();
   SpectatorStaggeredResend();
+  SymmetricNatPeerPortLearned();
   // a session whose fake port is known, for the grep (the HELLO_OK port 54321 is in every Rig's answers)
   std::vector<uint16_t> ports = {54321};
   {

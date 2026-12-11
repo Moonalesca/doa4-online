@@ -94,14 +94,16 @@ struct Carrier::Impl {
 
   // One room member (Task 24b, F9), under mu.
   struct Member {
-    Endpoint ep{};  // its MEMBERS endpoint (never formatted)
+    Endpoint server_ep{};  // its MEMBERS endpoint from the server (never formatted)
+    Endpoint ep{};         // active direct endpoint: server_ep, or a learned peer port on server_ep.ip (never formatted)
     PathState path;
     SendCap cap{kDirectCapPerMember, kDirectCapWindowMs};
     std::deque<std::pair<uint32_t, uint32_t>> probe_ids;  // (id, send time) of the last kDirectProbeIds direct probes
     RttWindow relay_rtt, direct_rtt;
     bool now_ever = false;  // rule 3b: the last now passed to this member's PathState / cap
     uint32_t last_now = 0;
-    bool blocked_logged = false;  // "path <n> relay (blocked)" written in this room
+    bool blocked_logged = false;       // "path <n> relay (blocked)" written in this room
+    bool port_learned_logged = false;  // "path <n> direct port learned" written for the current server_ep
     uint32_t probes = 0, answers = 0, sent = 0, received = 0;  // for the room-end line
   };
 
@@ -534,8 +536,24 @@ void Carrier::Impl::DirectLocked(const Endpoint& from, std::span<const uint8_t> 
     return;
   }
   if (!(from == m.ep)) {
-    ++c.direct_drop_source;
-    return;
+    // Symmetric-NAT peer port learning: while on kRelay, an authenticated direct probe from another non-zero port on
+    // the member's server-reported IP updates the active direct endpoint so our answer and probes hit their NAT
+    // pinhole. Never runs while already kDirect, for non-probes, for invalid payloads, or for a different IP.
+    const bool can_learn_port = m.path.Current() == Path::kRelay && x->chan == kChanProbe && x->PayloadFits() &&
+                                from.ip == m.server_ep.ip && from.port != 0;
+    if (!can_learn_port) {
+      ++c.direct_drop_source;
+      return;
+    }
+    MemberNow(m, now);
+    m.direct_rtt = RttWindow{};
+    m.probe_ids.clear();
+    m.path.OnIntroduced(from, true, now);
+    m.ep = from;
+    if (!m.port_learned_logged) {
+      m.port_learned_logged = true;
+      lines->push_back("path " + std::to_string(x->from) + " direct port learned");
+    }
   }
   if (!x->PayloadFits()) {
     ++c.drop_payload;
@@ -994,14 +1012,23 @@ void Carrier::SetRoom(const wire::Members& members) {
       auto [it, fresh] = m.members.try_emplace(n);
       Impl::Member& mm = it->second;
       const bool usable = EndpointUsable(ep, m.cfg.allow_private);
-      if (!fresh && (!(ep == mm.ep) || usable != mm.path.EndpointUsable())) {
+      if (!fresh && ep == mm.server_ep && usable == mm.path.EndpointUsable()) {
+        continue;  // same MEMBERS endpoint again: keep active path and any learned peer port
+      }
+      if (!fresh && ep == mm.ep && usable == mm.path.EndpointUsable()) {
+        mm.server_ep = ep;  // server caught up to the learned peer port: keep active path and RTT
+        continue;
+      }
+      if (!fresh) {
         mm.direct_rtt = RttWindow{};  // F9: a changed endpoint forgets the direct path's round trips and probes
         mm.probe_ids.clear();
       }
       const bool was_direct = mm.path.Current() == Path::kDirect;
       Impl::MemberNow(mm, now);
-      mm.path.OnIntroduced(ep, usable, now);  // the same endpoint again changes nothing (24a)
+      mm.path.OnIntroduced(ep, usable, now);
+      mm.server_ep = ep;
       mm.ep = ep;
+      mm.port_learned_logged = false;
       if (was_direct && mm.path.Current() == Path::kRelay) {
         ++m.c.fall_backs;
         m.pending_lines.push_back("path " + std::to_string(n) + " relay (new endpoint)");

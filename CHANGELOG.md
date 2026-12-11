@@ -3,6 +3,7 @@
 ## 0.4.27 (2026-12-10)
 
 ### Improved
+- **DOA ONLINE P2P against symmetric-NAT peers:** The room carrier now learns a peer's observed source port when an authenticated direct probe arrives from a different port on that member's server-reported IP while on relay (preserving the learned port across room roster updates and leaving active direct paths untouched), enabling direct P2P instead of relay when symmetric-NAT / tethered players match against open, full-cone, or port-forwarded peers.
 - **GPU upload hoisting by segment (`rexglue-sdk` `bbbee9d1`):** Batches mid-frame shared-memory GPU copies into 4–5 hazard-tracked segment starts per frame while preserving request-time CPU captures, cutting steady-state GPU frame time by 41–62% (`tag_b` 2.45 → 0.94 ms, `single_savanna` 1.65 → 0.97 ms) without stale-hair artefacts.
 - **GPU-thread CPU overhead (`rexglue-sdk` `962db0de`, `a2d7a9a5`):** Batched 2-frame watch-ahead page protection with a lockless no-upload fast path, added a kernel-watched guest `IM_LOAD` shader cache, per-fetch texture-key caching, and bulk plain-register copies — reducing GPU-thread CPU cycles by ~21% on top of upload hoisting (~30–33% cumulative).
 
