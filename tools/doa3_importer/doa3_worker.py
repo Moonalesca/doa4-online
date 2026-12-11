@@ -63,13 +63,30 @@ _NEAR_ONE_OPACITY = 0.999
 _ASSET_EYE_LOCAL_OFFSETS = {
     "bas01": (0.0, -0.0215, 0.0),
 }
-# Per-asset hair chain collider / physics polish for DOA3 Hitomi costumes whose front long hair strands
-# (`bone=1, count>=9`) clip into the chest/collar (`kor07` prototype `zmax=0.083, gravity=0`; `kor09`
-# blue jacket shoulder/collar; `kor10` orange jacket high white collar tip at `Y=0.303..0.325`).
+# Per-asset hair chain collider / physics polish for DOA3 Hitomi costumes:
+# - Front/side-front long strands (`bone=1, count>=9`) have up to 3.2 cm inward mesh-ribbon thickness
+#   behind the chain centerline; expanding the chest/collar `bone=0, shape=1` box to `ymax=0.335, zmax=0.165`
+#   gives 0.00 cm penetration on both primary and `+0x60` alternate hair shells (`kor07` also restores
+#   standard gravity/rest from its `gravity=0` prototype).
+# - Back/side-back jacket strands (`bone=1, count==6`) on `kor09` (broken `ymin=+0.181, ymax=0.285, zmin=-0.100`
+#   clipping through the blue jacket shoulders and `-0.164` hood) and `kor10` (high collar/shoulders).
+_HITOMI_FRONT_BOX = dict(xmin=-0.255, xmax=0.255, ymax=0.335, zmin=-0.200, zmax=0.165)
 _ASSET_HAIR_COLLIDER_POLISH = {
-    "kor07": dict(xmin=-0.255, xmax=0.255, ymax=0.320, zmin=-0.200, zmax=0.142, fix_gravity_rest=True),
-    "kor09": dict(xmin=-0.255, xmax=0.255, ymax=0.320, zmin=-0.200, zmax=0.142, fix_gravity_rest=False),
-    "kor10": dict(xmin=-0.255, xmax=0.255, ymax=0.330, zmin=-0.200, zmax=0.142, fix_gravity_rest=False),
+    "kor02": dict(**_HITOMI_FRONT_BOX, fix_gravity_rest=False),
+    "kor04": dict(**_HITOMI_FRONT_BOX, fix_gravity_rest=False),
+    "kor05": dict(**_HITOMI_FRONT_BOX, fix_gravity_rest=False),
+    "kor07": dict(**_HITOMI_FRONT_BOX, fix_gravity_rest=True),
+    "kor09": dict(
+        **_HITOMI_FRONT_BOX,
+        fix_gravity_rest=False,
+        back=dict(xmin=-0.255, xmax=0.255, ymin=-0.069, ymax=0.335, zmin=-0.185, zmax=0.110),
+    ),
+    "kor10": dict(
+        **_HITOMI_FRONT_BOX,
+        fix_gravity_rest=False,
+        back=dict(xmin=-0.255, xmax=0.255, ymin=-0.069, ymax=0.335, zmin=-0.155, zmax=0.110),
+    ),
+    "kor11": dict(**_HITOMI_FRONT_BOX, fix_gravity_rest=False),
 }
 
 
@@ -1941,13 +1958,14 @@ def _apply_asset_eye_offset(xb, xpr, cat, asset):
 
 
 def _apply_asset_hair_collider_polish(cb, cat, asset):
-    """Expand chest/collar `bone=0, shape=1` colliders (and fix `kor07` prototype gravity/rest) on Hitomi long hair."""
+    """Expand chest/collar/shoulder `bone=0, shape=1` colliders (and fix `kor07` prototype gravity/rest) on Hitomi hair."""
     cfg = _ASSET_HAIR_COLLIDER_POLISH.get((asset or "").lower())
     if cfg is None:
         return
     from doa2u_chain_writer import Chain, collision_records
 
     seen_ptrs = set()
+    back_cfg = cfg.get("back")
     for e in cat.directory:
         if e["tag"] != 1:
             continue
@@ -1955,28 +1973,36 @@ def _apply_asset_hair_collider_polish(cb, cat, asset):
         if o + 0x64 > len(cb) or cb[o + 3] == 0:
             continue
         ch = Chain.read(cat, o)
-        if ch.bone != 1 or ch.count < 9:
+        if ch.bone != 1:
             continue
-        if cfg.get("fix_gravity_rest"):
-            # Match DOA2U `kor07` / standard DOA3 Hitomi long-strand physics (`gravity=0.007`,
-            # `rest=(+-0.003, -0.036, -0.001)`, `rest_decay=0.4/0.6`, `alignment=0.0`).
-            sx = -0.003 if ch.anchor[0] >= 0.0 else 0.003
-            is_front_right = ch.anchor[0] < 0.0 and ch.anchor[2] > 0.05
-            struct.pack_into("<f", cb, o + 0x08, 0.007)
-            struct.pack_into("<3f", cb, o + 0x24, sx, -0.036, -0.001)
-            struct.pack_into("<f", cb, o + 0x34, 0.6 if is_front_right else 0.4)
-            struct.pack_into("<f", cb, o + 0x38, 0.0)
+        if ch.count >= 9:
+            box_cfg = cfg
+            if cfg.get("fix_gravity_rest"):
+                # Match DOA2U `kor07` / standard DOA3 Hitomi long-strand physics (`gravity=0.007`,
+                # `rest=(+-0.003, -0.036, -0.001)`, `rest_decay=0.4/0.6`, `alignment=0.0`).
+                sx = -0.003 if ch.anchor[0] >= 0.0 else 0.003
+                is_front_right = ch.anchor[0] < 0.0 and ch.anchor[2] > 0.05
+                struct.pack_into("<f", cb, o + 0x08, 0.007)
+                struct.pack_into("<3f", cb, o + 0x24, sx, -0.036, -0.001)
+                struct.pack_into("<f", cb, o + 0x34, 0.6 if is_front_right else 0.4)
+                struct.pack_into("<f", cb, o + 0x38, 0.0)
+        elif ch.count == 6 and back_cfg is not None:
+            box_cfg = back_cfg
+        else:
+            continue
         ptr = ch.pointers[0]
         if ptr and ptr not in seen_ptrs:
             seen_ptrs.add(ptr)
             for col in collision_records(cat, ptr):
                 if col["bone"] == 0 and col["shape"] == 1:
                     v = list(col["values"])
-                    v[0] = min(v[0], cfg["xmin"])
-                    v[1] = max(v[1], cfg["xmax"])
-                    v[3] = max(v[3], cfg["ymax"])
-                    v[4] = min(v[4], cfg["zmin"])
-                    v[5] = max(v[5], cfg["zmax"])
+                    v[0] = min(v[0], box_cfg["xmin"])
+                    v[1] = max(v[1], box_cfg["xmax"])
+                    if "ymin" in box_cfg:
+                        v[2] = min(v[2], box_cfg["ymin"])
+                    v[3] = max(v[3], box_cfg["ymax"])
+                    v[4] = min(v[4], box_cfg["zmin"])
+                    v[5] = max(v[5], box_cfg["zmax"])
                     struct.pack_into("<6f", cb, col["offset"] + 4, *v)
 
 
