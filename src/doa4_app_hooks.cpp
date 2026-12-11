@@ -22,6 +22,7 @@
 #include "doa4_intro_skip.h"
 #include "doa4_online_item_block.h"
 #include "doa4_sdk.h"
+#include "doa4_thread_init.h"
 #include "doa4_title_word.h"
 #include "doa4_update_notice.h"
 #include "generated/default/dead_or_alive_4_funcs.h"
@@ -1246,4 +1247,27 @@ REX_HOOK_RAW(sub_82348D20) {
 
   ctx = saved_ctx;
   ctx.fpscr.SetCSR(saved_csr);
+}
+
+// ===========================================================================
+// Guest thread entry register sanitization (0x834C2020 start-up desync fix).
+//
+// SDK ThreadState aggregate-initializes PPCContext, which only zeroes byte 0
+// of each PPCRegister union (i8 s8), leaving bytes 1..7 with stale host heap
+// memory. Zero all uninitialized 64-bit GPRs/FPRs/ctr/reserved on entry to
+// the main thread (xstart, 0x827929B0) and XAPI worker threads (sub_82797768).
+// ===========================================================================
+extern "C" {
+REX_EXTERN(__imp__xstart);
+REX_EXTERN(__imp__sub_82797768);
+}
+
+REX_HOOK_RAW(xstart) {
+  doa4::ZeroUninitializedThreadRegisters(ctx, /*keep_args=*/1);
+  __imp__xstart(ctx, base);
+}
+
+REX_HOOK_RAW(sub_82797768) {
+  doa4::ZeroUninitializedThreadRegisters(ctx, /*keep_args=*/2);
+  __imp__sub_82797768(ctx, base);
 }

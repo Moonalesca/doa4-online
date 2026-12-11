@@ -132,6 +132,7 @@ suits_import_flow | tests/host/suits_import_flow_host_test.cpp src/doa4_suits_im
 suits_manifest | tests/host/suits_manifest_host_test.cpp src/doa4_suits_manifest.cpp |
 ta_tag_all | tests/host/ta_tag_all_host_test.cpp src/doa4_ta_tag_all.cpp | -D_GLIBCXX_ASSERTIONS
 texture_guard | tests/host/texture_guard_host_test.cpp |
+thread_init | tests/host/thread_init_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 title_word | tests/host/title_word_host_test.cpp src/doa4_title_word.cpp src/doa4_afs_overlay.cpp |
 tweaks | tests/host/tweaks_host_test.cpp src/doa4_tweaks.cpp src/doa4_costumes.cpp src/doa4_file_rows.cpp src/doa4_suits_manifest.cpp |
 ultrawide | tests/host/ultrawide_host_test.cpp |
