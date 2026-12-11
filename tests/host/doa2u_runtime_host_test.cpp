@@ -784,6 +784,8 @@ DOA2U_TEST_IMP(sub_825249A0)  // Task 8's reset hooks (no case drives them eithe
 DOA2U_TEST_IMP(sub_82524D78)
 DOA2U_TEST_IMP(sub_82354DB0)  // DOA2U fix 4's draw window: APPLY runs before this body
 DOA2U_TEST_IMP(sub_824F4878)  // and RESTORE after this one (cases neck_*)
+DOA2U_TEST_IMP(sub_82474818)  // DOA2U/DOA3 reflection VS hook (shader type 2 -> reflection VS mode 1)
+DOA2U_TEST_IMP(sub_82354160)  // DOA2U/DOA3 pass stream redirect hook (glass/water/shadow)
 // Task 9: the eye writer's stand-in (one __imp__ symbol). It Notes and clobbers r3-r5 like the others; with
 // g_eye_writer set it first writes both eye slots from scratch as the game does (EyeWriterStandIn below).
 extern "C" REX_FUNC(__imp__sub_8241D7F0) {

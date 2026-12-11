@@ -58,6 +58,38 @@ struct SourcePortraitScope {
     if (source_portrait_after_hook) source_portrait_after_hook(context, base);
   }
 };
+// DOA4 Online (DOA2U/DOA3 shadows & reflections):
+// - sub_82474818 (SetReflectEnvironmentForCharCallback): imported submeshes carry shader type 2, which native
+//   sub_82474818 rejects (binding NULL VS). Returning a stack proxy with shader type 1 binds reflection VS 0x821C9C60
+//   (*(0x831A62B4)), whose 7 interpolators and 32-byte fetch match PS var 2 and all D2MAT1 pixel shaders.
+// - sub_82354160 (gfx_RunMaterialCommandSet): redirects missing Section 2/3 reflection streams (all DOA2U and
+//   pre-fix DOA3 .cats) and extruded OG Xbox stencil-prism Section 4 streams (pre-fix DOA3 buf[4]) to valid meshes.
+using SourceReflectShaderHook = uint32_t (*)(PPCContext&, uint8_t*, uint32_t);
+inline SourceReflectShaderHook source_reflect_shader_hook = nullptr;
+struct SourcePassStreamState {
+  uint32_t saved_r1 = 0;
+  bool pushed_stack = false;
+  uint32_t count = 0;
+  uint32_t addrs[2] = {};
+  uint32_t saved_ptrs[2] = {};
+};
+using SourcePassStreamBeginHook = SourcePassStreamState (*)(PPCContext&, uint8_t*, uint32_t, uint32_t);
+using SourcePassStreamEndHook = void (*)(PPCContext&, uint8_t*, const SourcePassStreamState&);
+inline SourcePassStreamBeginHook source_pass_stream_begin_hook = nullptr;
+inline SourcePassStreamEndHook source_pass_stream_end_hook = nullptr;
+struct SourcePassStreamScope {
+  PPCContext& context;
+  uint8_t* base;
+  SourcePassStreamState state{};
+  SourcePassStreamScope(PPCContext& c, uint8_t* b, uint32_t slot, uint32_t pass_set)
+      : context(c),
+        base(b),
+        state(source_pass_stream_begin_hook ? source_pass_stream_begin_hook(c, b, slot, pass_set)
+                                            : SourcePassStreamState{}) {}
+  ~SourcePassStreamScope() {
+    if (source_pass_stream_end_hook) source_pass_stream_end_hook(context, base, state);
+  }
+};
 struct SourceMaterialScope {
   PPCContext& context;uint8_t* base;uint32_t submesh;
   int exception_depth=std::uncaught_exceptions();

@@ -63,6 +63,8 @@ struct Instance {
   bool wings_ready=false;
   d2::ArmRollFrame arm_roll_frame;
   uint32_t arm_roll_frame_number=UINT32_MAX;
+  uint32_t sec4_checked_ptr=0;
+  uint8_t sec4_kind=0;  // 0=unchecked, 1=valid_proxy, 2=extruded_prism, 3=empty
 };
 struct Package {
   std::vector<std::string> names;  // every PackageFiles entry that named this model with these role files
@@ -101,6 +103,7 @@ uint64_t grid_writes=0,grid_failures=0;
 uint64_t accessory_draws=0,accessory_failures=0;
 uint64_t material_bindings=0,material_failures=0;
 uint64_t shadow_declaration_bindings=0;
+uint64_t reflect_shader_bindings=0,pass_stream_redirects=0;
 uint64_t eye_corrections=0,eye_failures=0;  // DOA4 Online, Task 9 (under registry_mutex)
 // DOA2U fix 4 (Task 4, plan P4-P6): the neck draw window. One Window per player, used only under its neck mutex. APPLY
 // and RESTORE take the four neck mutexes together, before registry_mutex (neck outer, registry inner); draw() reads one
@@ -332,6 +335,184 @@ void material(PPCContext& ctx,uint8_t* base,uint32_t submesh){
     ctx.r3.u64=shaders;ctx.r4.u64=shader;sub_827687A8(ctx,base);
     {std::lock_guard lock(registry_mutex);++material_bindings;}
   }catch(const std::exception& e){std::lock_guard lock(registry_mutex);++material_failures;if(material_failures<=3)REXLOG_ERROR("DOA2U material rejected: {}",e.what());}
+}
+uint32_t reflect_shader(PPCContext& ctx,uint8_t* base,uint32_t submesh){
+  const uint32_t saved_r1=ctx.r1.u32;
+  try{
+    if(!submesh)return 0;
+    bool owned=false;
+    {std::lock_guard lock(registry_mutex);for(const auto& [model,instance]:registry){
+      if(!instance->ready || REX_LOAD_U32(model)!=instance->resource || submesh<instance->resource || submesh-instance->resource>=instance->package->bytes)continue;
+      owned=true;break;
+    }}
+    if(!owned || REX_LOAD_U32(submesh+48)!=2u)return 0;
+    const uint32_t new_r1=saved_r1-0x80u;
+    ctx.r1.u64=new_r1;
+    DOA4_RB_ANNOUNCE(REX_RAW_ADDR(new_r1),0x80u);
+    REX_STORE_U32(new_r1,saved_r1);
+    const uint32_t proxy=new_r1+0x40u;
+    std::memset(REX_RAW_ADDR(proxy),0,64);
+    REX_STORE_U32(proxy+48,1u);
+    std::lock_guard lock(registry_mutex);
+    if(++reflect_shader_bindings==1)REXLOG_INFO("DOA2U reflection VS maps shader type 2 -> reflection VS mode 1 (0x821C9C60)");
+    return proxy;
+  }catch(...){ctx.r1.u64=saved_r1;return 0;}
+}
+uint8_t classify_sec4_stream(uint8_t* base,uint32_t model,const Instance& instance,uint32_t sec4_ptr){
+  if(!sec4_ptr)return 3;
+  // Find the first 0x90 [bone, obj] bind in Section 4 before any section marker or terminator.
+  uint32_t cursor=sec4_ptr,obj=UINT32_MAX;
+  for(uint32_t step=0;step<128;++step){
+    const uint8_t op=REX_LOAD_U8(cursor);
+    if(op==0 || op<=4)break;
+    const uint32_t len=(op>>6)+1u;
+    if(op==0x90){obj=REX_LOAD_U8(cursor+2);break;}
+    cursor+=len;
+  }
+  if(obj==UINT32_MAX)return 3;
+  const uint32_t resource=instance.resource,bytes=instance.package->bytes;
+  if(REX_LOAD_U32(model)!=resource || bytes<64)return 1;
+  const uint32_t user_off=REX_LOAD_U32(resource+36);
+  if(user_off>=bytes || bytes-user_off<48)return 1;
+  const uint32_t user=resource+user_off;
+  if(obj>=REX_LOAD_U32(user+32))return 1;
+  const uint32_t geo_tbl=REX_LOAD_U32(user+44);
+  if(geo_tbl<resource || uint64_t(geo_tbl)-resource+uint64_t(obj+1)*4>bytes)return 1;
+  const uint32_t geo=REX_LOAD_U32(geo_tbl+obj*4);
+  if(geo<resource || uint64_t(geo)-resource+44>bytes)return 1;
+  const uint32_t decls=REX_LOAD_U32(geo+40);
+  if(decls<resource || uint64_t(decls)-resource+36>bytes || REX_LOAD_U32(decls+20)==0)return 1;
+  const uint32_t decl_tbl=REX_LOAD_U32(decls+32);
+  if(decl_tbl<resource || uint64_t(decl_tbl)-resource+4>bytes)return 1;
+  const uint32_t decl=REX_LOAD_U32(decl_tbl);
+  if(decl<resource || uint64_t(decl)-resource+24>bytes)return 1;
+  const uint32_t stream=REX_LOAD_U32(decl),vcount=REX_LOAD_U32(decl+20);
+  if(stream<resource || uint64_t(stream)-resource+12>bytes || vcount==0 || vcount>65536)return 1;
+  if(REX_LOAD_U32(stream+4)!=32u)return 1;
+  const uint32_t vbuf=REX_LOAD_U32(stream+8);
+  if(vbuf<resource || uint64_t(vbuf)-resource+20>bytes)return 1;
+  const uint32_t ptr=REX_LOAD_U32(vbuf+12)&~3u;
+  const uint32_t extent=REX_LOAD_U32(vbuf+16)&0x3fffffcu;
+  if(!ptr || extent<vcount*32u)return 1;
+  float min_x=1e9f,max_x=-1e9f,min_y=1e9f,max_y=-1e9f,min_z=1e9f,max_z=-1e9f,max_uv=0.0f;
+  for(uint32_t i=0;i<vcount;++i){
+    const float x=std::bit_cast<float>(REX_LOAD_U32(ptr+i*32u+0));
+    const float y=std::bit_cast<float>(REX_LOAD_U32(ptr+i*32u+4));
+    const float z=std::bit_cast<float>(REX_LOAD_U32(ptr+i*32u+8));
+    const float u=std::bit_cast<float>(REX_LOAD_U32(ptr+i*32u+24));
+    const float v=std::bit_cast<float>(REX_LOAD_U32(ptr+i*32u+28));
+    if(x<min_x)min_x=x; if(x>max_x)max_x=x;
+    if(y<min_y)min_y=y; if(y>max_y)max_y=y;
+    if(z<min_z)min_z=z; if(z>max_z)max_z=z;
+    const float au=std::fabs(u),av=std::fabs(v);
+    if(au>max_uv)max_uv=au; if(av>max_uv)max_uv=av;
+  }
+  const float max_ext=std::max({max_x-min_x,max_y-min_y,max_z-min_z});
+  // Legacy DOA3 op1[4] OG Xbox stencil shadow-volume prisms have UV=(0,0) and >=1.0m extrusion along one axis.
+  // Verified 99/99 on legacy DOA3 .cats, 0/192 false positives on DOA2U Sec 4, 0/91 on DOA3 buf[7].
+  return (max_uv<1e-4f && max_ext>=0.95f)?2:1;
+}
+bool sec0_has_bind(uint8_t* base,uint32_t sec0_ptr){
+  if(!sec0_ptr)return false;
+  uint32_t cursor=sec0_ptr;
+  for(uint32_t step=0;step<128;++step){
+    const uint8_t op=REX_LOAD_U8(cursor);
+    if(op==0 || op<=4)break;
+    if(op==0x90)return true;
+    cursor+=(op>>6)+1u;
+  }
+  return false;
+}
+SourcePassStreamState pass_stream_begin(PPCContext& ctx,uint8_t* base,uint32_t slot,uint32_t pass_set){
+  SourcePassStreamState state{};
+  if(slot>=4 || (pass_set!=2 && pass_set!=3 && pass_set!=4))return state;
+  try{
+    constexpr uint32_t kRecBase=0x8302B940u,kRecStride=0x3Cu;
+    constexpr uint32_t kHolders[2]={0x830B5340u,0x830B5350u};
+    for(uint32_t half=0;half<2;++half){
+      const uint32_t holder=REX_LOAD_U32(kHolders[half]+slot*4u);
+      if(!holder)continue;
+      const uint32_t model=REX_LOAD_U32(holder);
+      std::shared_ptr<Instance> instance;
+      {std::lock_guard lock(registry_mutex);
+        const auto found=registry.find(model);
+        if(found==registry.end() || !found->second->ready || REX_LOAD_U32(model)!=found->second->resource)continue;
+        instance=found->second;
+      }
+      const uint32_t rec=kRecBase+(slot*2u+half)*kRecStride;
+      const uint32_t sec0_ptr=REX_LOAD_U32(rec+0x18u);
+      const uint32_t cur_ptr=REX_LOAD_U32(rec+0x18u+pass_set*4u);
+      const uint32_t sec4_ptr=REX_LOAD_U32(rec+0x28u);
+      uint8_t kind=0;
+      {std::lock_guard lock(registry_mutex);
+        if(instance->sec4_kind!=0 && instance->sec4_checked_ptr==sec4_ptr)kind=instance->sec4_kind;
+      }
+      if(kind==0){
+        kind=classify_sec4_stream(base,model,*instance,sec4_ptr);
+        std::lock_guard lock(registry_mutex);
+        instance->sec4_checked_ptr=sec4_ptr;
+        instance->sec4_kind=kind;
+      }
+      uint32_t replacement=0;
+      if(pass_set==2 || pass_set==3){
+        // Already has a native Section 2/3 stream (e.g. re-imported DOA3 with buf[7] Sec 2): keep it.
+        if(cur_ptr)continue;
+        if(kind==1 && sec4_ptr){
+          replacement=sec4_ptr;  // DOA2U (and any Sec4-only valid proxy): reflect clean 15-bone textured Sec 4.
+        }else if(sec0_has_bind(base,sec0_ptr)){
+          replacement=sec0_ptr;  // Legacy DOA3 (buf[4] prisms) or missing Sec 4 (bas01/kas10/hel09/tin11): reflect Sec 0.
+        }
+      }else{  // pass_set == 4 (shadow map)
+        if(kind==1)continue;  // Valid Sec 4 proxy (DOA2U or re-imported DOA3 buf[7]): keep native Sec 4.
+        if(!sec0_has_bind(base,sec0_ptr))continue;
+        if(kind==3){
+          replacement=sec0_ptr;  // Missing Sec 4 (bas01/kas10/hel09/tin11): shadow from Sec 0 (no 0x04 marker to fall through).
+        }else{
+          // Legacy DOA3 buf[4] extruded prisms: sub_823540E0 treats byte 0x04 as CONTINUE, so copy only Section 0's
+          // 0x90 binds onto a guest stack scratch buffer terminated with 0x00 to guarantee buf[4] prisms never draw.
+          if(!state.pushed_stack){
+            state.saved_r1=ctx.r1.u32;
+            ctx.r1.u64=uint64_t(state.saved_r1-0x280u);
+            DOA4_RB_ANNOUNCE(REX_RAW_ADDR(ctx.r1.u32),0x280u);
+            REX_STORE_U32(ctx.r1.u32,state.saved_r1);
+            state.pushed_stack=true;
+          }
+          const uint32_t dst_base=ctx.r1.u32+(half==0?0x40u:0x160u);
+          uint32_t src=sec0_ptr,dst=dst_base;
+          constexpr uint32_t kMaxBytes=0x118u;
+          while(dst-dst_base+4u<kMaxBytes){
+            const uint8_t op=REX_LOAD_U8(src);
+            if(op==0 || op<=4)break;
+            const uint32_t len=(op>>6)+1u;
+            if(op==0x90){
+              REX_STORE_U8(dst+0,op);
+              REX_STORE_U8(dst+1,REX_LOAD_U8(src+1));
+              REX_STORE_U8(dst+2,REX_LOAD_U8(src+2));
+              dst+=3u;
+            }
+            src+=len;
+          }
+          REX_STORE_U8(dst,0);
+          replacement=dst_base;
+        }
+      }
+      if(replacement){
+        const uint32_t addr=rec+0x18u+pass_set*4u;
+        state.addrs[state.count]=addr;
+        state.saved_ptrs[state.count]=cur_ptr;
+        ++state.count;
+        REX_STORE_U32(addr,replacement);
+        std::lock_guard lock(registry_mutex);
+        if(++pass_stream_redirects==1)
+          REXLOG_INFO("DOA2U/DOA3 pass stream redirect active (slot={} half={} pass={} sec4_kind={})",slot,half,pass_set,int(kind));
+      }
+    }
+  }catch(...){}
+  return state;
+}
+void pass_stream_end(PPCContext& ctx,uint8_t* base,const SourcePassStreamState& state){
+  for(uint32_t i=0;i<state.count;++i)REX_STORE_U32(state.addrs[i],state.saved_ptrs[i]);
+  if(state.pushed_stack)ctx.r1.u64=state.saved_r1;
 }
 bool effect(PPCContext& ctx,uint8_t* base,uint32_t descriptor,uint32_t kind){
  try{
@@ -1462,6 +1643,8 @@ InstallResult InstallPackages(const std::vector<PackageFiles>& entries) {
     source_neck_apply_hook=neck_apply;source_neck_restore_hook=neck_restore;  // DOA2U fix 4 (R7), before `active`
     source_portrait_before_hook=portrait_before;source_portrait_after_hook=portrait_after;  // DOA2U fix 5 (P9)
     source_portrait_loop_end_hook=portrait_loop_end;  // DOA2U fix 5 (P15)
+    source_reflect_shader_hook=reflect_shader;
+    source_pass_stream_begin_hook=pass_stream_begin;source_pass_stream_end_hook=pass_stream_end;
     active.store(true,std::memory_order_release);  // after every hook: a wrapper that sees it sees them
     result.loaded=int(accepted.size());
   } catch(const std::exception& e) {
@@ -1496,5 +1679,6 @@ void ReportDoa2uSurface() {
   REXLOG_INFO("DOA2U accessory summary: draws={} failures={}",accessory_draws,accessory_failures);
   REXLOG_INFO("DOA2U material summary: bindings={} failures={}",material_bindings,material_failures);
   REXLOG_INFO("DOA2U shadow declaration summary: bindings={}",shadow_declaration_bindings);
+  REXLOG_INFO("DOA2U reflection/pass summary: reflect_vs_bindings={} pass_stream_redirects={}",reflect_shader_bindings,pass_stream_redirects);
 }
 }  // namespace doa4

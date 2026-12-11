@@ -161,6 +161,33 @@ REX_HOOK_RAW(sub_8252B020) {
   __imp__sub_8252B020(ctx, base);
 }
 
+// DOA4 Online (DOA2U/DOA3 shadows & reflections): planar/glass reflection vertex shader (sub_82474818).
+// Imported DOA2U/DOA3 submeshes carry shader type 2; native sub_82474818 accepts only 1, 12, 32 and otherwise binds
+// NULL VS. For a registered DOA2U/DOA3 submesh of type 2, source_reflect_shader_hook builds a 64-byte stack proxy with
+// +48 = 1 so __imp__sub_82474818 binds reflection VS 0x821C9C60 (*(0x831A62B4)) without mutating .tpr memory.
+REX_HOOK_RAW(sub_82474818) {
+  if (!doa4::doa2u::Active()) return __imp__sub_82474818(ctx, base);
+  const uint32_t saved_r1 = ctx.r1.u32;
+  const uint32_t proxy =
+      doa4::source_reflect_shader_hook ? doa4::source_reflect_shader_hook(ctx, base, ctx.r3.u32) : 0;
+  if (proxy) {
+    ctx.r3.u64 = proxy;
+    __imp__sub_82474818(ctx, base);
+    ctx.r1.u64 = saved_r1;
+    return;
+  }
+  __imp__sub_82474818(ctx, base);
+}
+
+// DOA4 Online (DOA2U/DOA3 shadows & reflections): fighter pass command stream dispatcher (sub_82354160).
+// Redirects missing Set 2 (glass) / Set 3 (water) streams on DOA2U/DOA3 models, and guards Set 4 (shadow) against
+// missing Section 4 (bas01/kas10/hel09/tin11) or legacy DOA3 buf[4] extruded stencil-volume prisms.
+REX_HOOK_RAW(sub_82354160) {
+  if (!doa4::doa2u::Active()) return __imp__sub_82354160(ctx, base);
+  doa4::SourcePassStreamScope pass_stream{ctx, base, ctx.r4.u32, ctx.r5.u32};
+  __imp__sub_82354160(ctx, base);
+}
+
 // ---- the mid-body copies ----------------------------------------------------------------------------------------
 
 // Effect 12 (in its loop).
