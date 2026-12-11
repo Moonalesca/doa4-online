@@ -87,6 +87,7 @@
 #include "doa4_alpha_colours.h"
 #include "doa4_alpha_select.h"
 #include "doa4_move_guard.h"
+#include "doa4_easy_mode.h"
 #include "doa4_jannlee_taunt.h"
 #include "doa4_teleport_light.h"
 #include "doa4_net_overlay.h"
@@ -4871,6 +4872,23 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       const uint32_t block = memory->SystemHeapAlloc(doa4::move_guard::kEmptyBlockSize);
       if (block) doa4::move_guard::FillEmptyRecord(block, [this](uint32_t a, uint8_t v) { guest_.Write(a, v); });
       doa4::move_guard::Install(block);
+    }
+    {  // Offline Easy Mode: lobby processes only (never match/replay sessions).
+      if (kind_ == doa4::colour_costumes::ProcessKind::kLobby) {
+        const uint32_t buf = memory->SystemHeapAlloc(doa4::easy_mode::kGuestBufferSize);
+        if (!buf) {
+          REXLOG_ERROR("[doa4][EASY] SystemHeapAlloc({}) failed; offline Easy mode skipped",
+                       doa4::easy_mode::kGuestBufferSize);
+        } else {
+          const std::string err = doa4::easy_mode::Install(guest_, buf);
+          if (err.empty()) {
+            REXLOG_INFO("[doa4][EASY] offline Easy mode installed (AI table at {:#010x})", buf);
+          } else {
+            memory->SystemHeapFree(buf);
+            REXLOG_ERROR("[doa4][EASY] offline Easy mode install failed: {}", err);
+          }
+        }
+      }
     }
     {  // Base-kit restoration of Jann Lee's CPU-only taunt (move 0x131) as Taunt 3 on 88 F+P+K / 8a.
       const uint32_t buf = memory->SystemHeapAlloc(doa4::jannlee_taunt::kGuestBufferSize);
