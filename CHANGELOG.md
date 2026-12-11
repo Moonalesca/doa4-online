@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.28 (Unreleased)
+
+### Improved
+
 ## 0.4.27 (2026-12-11)
 
 ### Added
