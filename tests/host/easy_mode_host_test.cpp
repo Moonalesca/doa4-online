@@ -10,10 +10,12 @@
 
 namespace {
 
+int g_checks = 0;
 int g_failures = 0;
 
 #define CHECK(cond)                                                                      \
   do {                                                                                   \
+    ++g_checks;                                                                          \
     if (!(cond)) {                                                                       \
       std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);               \
       ++g_failures;                                                                      \
@@ -477,9 +479,9 @@ int main() {
   TestRecordEasyClearFlag();
   TestScopedUnlockBypass();
   if (g_failures == 0) {
-    std::printf("easy_mode_host_test: ALL PASSED\n");
+    std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;
   }
-  std::fprintf(stderr, "easy_mode_host_test: %d FAILURE(S)\n", g_failures);
+  std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
   return 1;
 }

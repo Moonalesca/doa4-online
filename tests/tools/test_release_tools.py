@@ -4767,7 +4767,7 @@ POSIX_SDK_MANIFEST = os.path.join(HOST, "posix_sdk_manifest.txt")
 # The SDK's tests/host/run_<name>_test.bat files on ReXGlue v0.13.0 (`rx013-040-sdk`): the SDK list names each once.
 # The Linux job compares the list with the SDK checkout itself (--check-names --repo); this copy is what the suite can
 # see without an SDK.
-SDK_HOST_RUNNERS = ("submit_snapshot", "unlocked")
+SDK_HOST_RUNNERS = ("submit_snapshot", "unlocked", "upload_segment")
 
 
 def test_linux_sdk_list(root):
@@ -4795,9 +4795,10 @@ def test_linux_sdk_list(root):
     check(bool(raw) and not errors and b"\r" not in raw, f"sdk list: posix_sdk_manifest.txt is there, LF only, parses with no error: {errors}")
     want_run = [("submit_snapshot", ["tests/host/submit_snapshot_host_test.cpp", "src/gpu/submit_snapshot.cpp"],
                  ["-I", "include", "-DREX_SUBMIT_SNAPSHOT_HOST_TEST", "-pthread"]),
-                ("unlocked", ["tests/host/unlocked_host_test.cpp"], ["-I", "include", "-ffp-contract=off"])]
-    check(runs == want_run, f"sdk list: run lines match submit_snapshot and unlocked: {runs}")
-    want_left = [(n, "not on the Linux list yet") for n in SDK_HOST_RUNNERS if n not in ("submit_snapshot", "unlocked")]
+                ("unlocked", ["tests/host/unlocked_host_test.cpp"], ["-I", "include", "-ffp-contract=off"]),
+                ("upload_segment", ["tests/host/upload_segment_host_test.cpp"], ["-I", "include", "-I", "src"])]
+    check(runs == want_run, f"sdk list: run lines match submit_snapshot, unlocked and upload_segment: {runs}")
+    want_left = [(n, "not on the Linux list yet") for n in SDK_HOST_RUNNERS if n not in ("submit_snapshot", "unlocked", "upload_segment")]
     check(len(left) == len(want_left) and sorted(left) == want_left,
           f"sdk list: left-out lines match other SDK runners: {left}")
 
