@@ -163,6 +163,27 @@ def _patch_tree(source_text, filename="doa2u_body_writer.py"):
     return tree
 
 
+def _patch_reflection_tree(tree, filename="doa2u_body_writer.py"):
+    """Emit Section 2 (0x02) reflection commands right before Section 4 (0x04) in `doa2u_body_writer.py`."""
+    mains = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == _PIVOT_FUNCTION]
+    if len(mains) != 1:
+        raise PivotRefused(f"{filename}: found {len(mains)} top-level 'def {_PIVOT_FUNCTION}', expected 1")
+    patched = 0
+    for node in ast.walk(mains[0]):
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "shadows":
+            if (len(node.body) == 2
+                    and ast.unparse(node.body[0]) == "commands.append(4)"
+                    and isinstance(node.body[1], ast.For)):
+                sec2_marker = ast.parse("commands.append(2)").body[0]
+                sec2_loop = copy.deepcopy(node.body[1])
+                node.body = [sec2_marker, sec2_loop, *node.body]
+                patched += 1
+    if patched != 1:
+        raise PivotRefused(f"{filename}: found {patched} 'if shadows:' blocks, expected 1")
+    ast.fix_missing_locations(tree)
+    return tree
+
+
 def patch_source(source_text, filename="doa2u_body_writer.py"):
     """Return compiled `doa2u_body_writer` code with eye-bone vertex shift removed inside top-level `def main`."""
     tree = _patch_tree(source_text, filename)
@@ -673,7 +694,7 @@ class _CatAdapter:
         self.joints = norm_joints
 
         # Exclude DOA3-only tags (4=VariableCloth, 11=no-op), disabled mode-0 Tag-1 chains,
-        # external-table Tag-3 records (`raw_obj & 0xF000 != 0`), and Tag-250 copies targeting undrawn op1[7] LOD meshes.
+        # external-table Tag-3 records (`raw_obj & 0xF000 != 0`), and Tag-250 copies targeting op1[7] proxy meshes.
         raw_data = self.data
         primary_objs = {
             o
@@ -2845,15 +2866,15 @@ def _run_body_writer_patched(remaining, pivot):
     if loader is None or not hasattr(loader, "get_source"):
         raise RuntimeError("Could not locate doa2u_body_writer source in engine.zip")
     source_text = loader.get_source("doa2u_body_writer")
+    try:
+        tree = _patch_tree(source_text, "doa2u_body_writer.py") if pivot else ast.parse(source_text, "doa2u_body_writer.py")
+        tree = _patch_reflection_tree(tree, "doa2u_body_writer.py")
+        code = compile(tree, "doa2u_body_writer.py", "exec", dont_inherit=True)
+    except PivotRefused as exc:
+        sys.stderr.write(f"{exc}\n")
+        sys.exit(REFUSED_EXIT)
     if pivot:
-        try:
-            code = patch_source(source_text, "doa2u_body_writer.py")
-        except PivotRefused as exc:
-            sys.stderr.write(f"{exc}\n")
-            sys.exit(REFUSED_EXIT)
         print("pivot: shift removed on eyes (17, 21) via AST patch", flush=True)
-    else:
-        code = compile(source_text, "doa2u_body_writer.py", "exec", dont_inherit=True)
     mod = importlib.util.module_from_spec(importlib.machinery.ModuleSpec("doa2u_body_writer", loader=None))
     mod.__file__ = "doa2u_body_writer.py"
     sys.modules["doa2u_body_writer"] = mod

@@ -560,7 +560,7 @@ class Doa3FormatsTests(unittest.TestCase):
         self.assertEqual(ord_map[21], 16)
         self.assertEqual(ord_map[24], 17)
         self.assertEqual(ord_map[25], 18)
-        self.assertEqual(shd_map, {0: 19, 1: 20})  # slot 2 was 0xE0 -> 0xFF skipped
+        self.assertEqual(shd_map, {0: 21})  # op1 buffer 7 (low-poly 3D proxy), not buffer 4 (stencil prism)
 
         # Setup op 3 material override rule
         self.assertEqual(len(cat.material_rules), 1)

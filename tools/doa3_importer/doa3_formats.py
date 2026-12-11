@@ -610,9 +610,11 @@ class Doa3Cat:
         if ordinary_pairs:
             self.banks.append(dict(opcode=1, pairs=ordinary_pairs))
 
+        # DOA3 op1 buffer 4 holds 1-meter extruded OG Xbox stencil shadow-volume prisms (z in [-1, 0], UV=(0,0));
+        # op1 buffer 7 holds the genuine 15-bone textured low-poly 3D body proxy (matching DOA2U opcode=9 & DOA4 Sec 2/4).
         shadow_pairs = [
             dict(kind=1, selector=bone, object=obj)
-            for bone, obj in enumerate(bufs[4])
+            for bone, obj in enumerate(bufs[7])
             if 0 <= obj < 0xF0
         ]
         if shadow_pairs:
