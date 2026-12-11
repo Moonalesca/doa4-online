@@ -226,10 +226,10 @@ constexpr std::array<const char*, 2> kAntiAliasingNote = {
     "The game uses 2x MSAA; FXAA Extreme suits it best. FXAA also softens", "text a little."};
 constexpr std::array<const char*, 2> kTextureFilteringNote = {
     "Applies to textures as the game draws them; you may see it after the", "next screen loads."};
-constexpr const char* kGpuUploadsLabel = "Batch GPU uploads (for slower graphics cards)";
+constexpr const char* kGpuUploadsLabel = "Batch GPU uploads (recommended)";
 constexpr std::array<const char*, 3> kGpuUploadsNote = {
-    "May raise the frame rate when the graphics card is the limit. Side effect:",
-    "hair and other moving parts can be drawn one frame late now and then.",
+    "Batches GPU memory uploads each frame for smoother frame pacing and lower",
+    "GPU overhead. Turn off if you notice glitches on hair or moving parts.",
     "In an online session the host's choice is used."};
 constexpr std::array<const char*, 2> kSpeakersNote = {
     "Automatic follows Windows: 5.1 when the speakers are set to 5.1 or more,",
