@@ -227,10 +227,11 @@ constexpr std::array<const char*, 2> kAntiAliasingNote = {
 constexpr std::array<const char*, 2> kTextureFilteringNote = {
     "Applies to textures as the game draws them; you may see it after the", "next screen loads."};
 constexpr const char* kGpuUploadsLabel = "Batch GPU uploads (recommended)";
-constexpr std::array<const char*, 3> kGpuUploadsNote = {
+constexpr std::array<const char*, 4> kGpuUploadsNote = {
     "Batches GPU memory uploads each frame for smoother frame pacing and lower",
     "GPU overhead. Turn off if you notice glitches on hair or moving parts.",
-    "In an online session the host's choice is used."};
+    "Follows your own setting in DOA Online lobbies; Private Match 1v1 uses",
+    "the host's choice."};
 constexpr std::array<const char*, 2> kSpeakersNote = {
     "Automatic follows Windows: 5.1 when the speakers are set to 5.1 or more,",
     "stereo otherwise. 5.1 surround always sends six channels."};
