@@ -54,11 +54,22 @@ _PIVOT_TARGET = "verts[:, :3]"
 _PIVOT_VALUE = "delta"
 REFUSED_EXIT = 3
 _DOA3_SPECULAR_SCALE = 0.5
+_DOA3_CHROME_SPEC_FLOOR = 0.35
+_DOA3_CHROME_SPEC_TARGET = 8.99
+_DOA3_CHROME_POWER_MIN = 50.0
 _NEAR_ONE_OPACITY = 0.999
 # Unfinished/cut DOA3 costumes whose head mesh is offset from the character's shared eye bone (`dim[15..16]`):
 # `bas01` head (`obj=2`) was authored 2.15 cm lower in Y than `bas00/02/03/04` (`nose Y=0.1645` vs `0.1860`).
 _ASSET_EYE_LOCAL_OFFSETS = {
     "bas01": (0.0, -0.0215, 0.0),
+}
+# Per-asset hair chain collider / physics polish for DOA3 Hitomi costumes whose front long hair strands
+# (`bone=1, count>=9`) clip into the chest/collar (`kor07` prototype `zmax=0.083, gravity=0`; `kor09`
+# blue jacket shoulder/collar; `kor10` orange jacket high white collar tip at `Y=0.303..0.325`).
+_ASSET_HAIR_COLLIDER_POLISH = {
+    "kor07": dict(xmin=-0.255, xmax=0.255, ymax=0.320, zmin=-0.200, zmax=0.142, fix_gravity_rest=True),
+    "kor09": dict(xmin=-0.255, xmax=0.255, ymax=0.320, zmin=-0.200, zmax=0.142, fix_gravity_rest=False),
+    "kor10": dict(xmin=-0.255, xmax=0.255, ymax=0.330, zmin=-0.200, zmax=0.142, fix_gravity_rest=False),
 }
 
 
@@ -1812,11 +1823,26 @@ def _normalize_doa3_material_colors(
                 if cols[i] > 1.0:
                     cols[i] = 1.0
                     changed = True
-            if not is_eye and specular_scale != 1.0:
-                for i in (8, 9, 10):
-                    if cols[i] != 0.0:
-                        cols[i] = float(cols[i] * specular_scale)
+            if not is_eye:
+                tflags = getattr(mat, "texture_flags", None)
+                is_stage0_envmap = bool(tflags and ((tflags[0][1] >> 24) & 0xFF) != 0)
+                if is_stage0_envmap:
+                    # DOA3 stage-0 `coordgen != 0` materials use fixed-function sphere-mapped chrome envmaps
+                    # (`zac02` alien suit authored `spec=0.01..0.32, pow=20..30`). Skip the 0.5x specular
+                    # halving and boost near-zero-specular chrome into DOA4's metallic Phong range
+                    # (matching DOA2U `zac02`: `spec=8.99, pow=50.0`).
+                    if cols[16] > 0.0 and max(cols[8], cols[9], cols[10]) < _DOA3_CHROME_SPEC_FLOOR:
+                        cols[8] = _DOA3_CHROME_SPEC_TARGET
+                        cols[9] = _DOA3_CHROME_SPEC_TARGET
+                        cols[10] = _DOA3_CHROME_SPEC_TARGET
+                        if cols[16] < _DOA3_CHROME_POWER_MIN:
+                            cols[16] = _DOA3_CHROME_POWER_MIN
                         changed = True
+                elif specular_scale != 1.0:
+                    for i in (8, 9, 10):
+                        if cols[i] != 0.0:
+                            cols[i] = float(cols[i] * specular_scale)
+                            changed = True
             if changed:
                 struct.pack_into("<17f", xb, mat.offset + 0x24, *cols)
 
@@ -1855,6 +1881,141 @@ def _apply_asset_eye_offset(xb, xpr, cat, asset):
             struct.pack_into("<3f", xb, at, x + dx, y + dy, z + dz)
 
 
+def _apply_asset_hair_collider_polish(cb, cat, asset):
+    """Expand chest/collar `bone=0, shape=1` colliders (and fix `kor07` prototype gravity/rest) on Hitomi long hair."""
+    cfg = _ASSET_HAIR_COLLIDER_POLISH.get((asset or "").lower())
+    if cfg is None:
+        return
+    from doa2u_chain_writer import Chain, collision_records
+
+    seen_ptrs = set()
+    for e in cat.directory:
+        if e["tag"] != 1:
+            continue
+        o = e["offset"]
+        if o + 0x64 > len(cb) or cb[o + 3] == 0:
+            continue
+        ch = Chain.read(cat, o)
+        if ch.bone != 1 or ch.count < 9:
+            continue
+        if cfg.get("fix_gravity_rest"):
+            # Match DOA2U `kor07` / standard DOA3 Hitomi long-strand physics (`gravity=0.007`,
+            # `rest=(+-0.003, -0.036, -0.001)`, `rest_decay=0.4/0.6`, `alignment=0.0`).
+            sx = -0.003 if ch.anchor[0] >= 0.0 else 0.003
+            is_front_right = ch.anchor[0] < 0.0 and ch.anchor[2] > 0.05
+            struct.pack_into("<f", cb, o + 0x08, 0.007)
+            struct.pack_into("<3f", cb, o + 0x24, sx, -0.036, -0.001)
+            struct.pack_into("<f", cb, o + 0x34, 0.6 if is_front_right else 0.4)
+            struct.pack_into("<f", cb, o + 0x38, 0.0)
+        ptr = ch.pointers[0]
+        if ptr and ptr not in seen_ptrs:
+            seen_ptrs.add(ptr)
+            for col in collision_records(cat, ptr):
+                if col["bone"] == 0 and col["shape"] == 1:
+                    v = list(col["values"])
+                    v[0] = min(v[0], cfg["xmin"])
+                    v[1] = max(v[1], cfg["xmax"])
+                    v[3] = max(v[3], cfg["ymax"])
+                    v[4] = min(v[4], cfg["zmin"])
+                    v[5] = max(v[5], cfg["zmax"])
+                    struct.pack_into("<6f", cb, col["offset"] + 4, *v)
+
+
+def _materialize_bone2_seam_copies(xb, cb, xpr, cat):
+    """Materialize DOA3 `flags & 0x20` (`bone2` copied-seam) tables into explicit `weight == 16` spline groups.
+
+    Must run AFTER `xb` object vertices have been rotated into DOA4 bone-local space so copied `(pos, nrm)`
+    are already in canonical `bone2`-local coordinates. Prepends `weight == 16` ahead of existing `< 16`
+    groups because `deformation.joint_groups()` initializes `last = 16` and only updates `last` when
+    `weight < 16`.
+    """
+    for j in cat.joints:
+        if not (j["flags"] & 0x20):
+            continue
+        c32_rel = struct.unpack_from("<I", cb, j["offset"] + 16)[0]
+        if not c32_rel:
+            continue
+        q = cat.joint + c32_rel
+        src_obj = struct.unpack_from("<I", cb, q)[0]
+        q += 4
+        if not (0 <= src_obj < len(xpr.objects)) or not xpr.objects[src_obj].streams:
+            continue
+        src_stream = next(s for s in xpr.objects[src_obj].streams if s.slot == 0)
+        dst_stream = next(s for s in xpr.objects[j["object"]].streams if s.slot == 0)
+
+        c32_recs = []
+        while True:
+            off_v = struct.unpack_from("<I", cb, q)[0]
+            q += 4
+            if off_v == 0xFFFFFFFF:
+                break
+            pos_only = bool(off_v & 1)
+            src_byte = off_v & ~1
+            targets = []
+            while True:
+                t = struct.unpack_from("<I", cb, q)[0]
+                q += 4
+                if t == 0xFFFFFFFF:
+                    break
+                targets.append(t)
+            if not targets:
+                continue
+            p = struct.unpack_from("<3f", xb, src_stream.vertex_offset + src_byte)
+            if pos_only:
+                n = struct.unpack_from("<3f", xb, dst_stream.vertex_offset + targets[0] + 12)
+            else:
+                n = struct.unpack_from("<3f", xb, src_stream.vertex_offset + src_byte + 12)
+            c32_recs.append((targets, p, n))
+        if not c32_recs:
+            continue
+
+        p_cur = j["pattern"]
+        first_w = struct.unpack_from("<I", cb, p_cur)[0]
+        if first_w == 16:
+            continue
+        n_existing_recs = 0
+        while True:
+            w = struct.unpack_from("<I", cb, p_cur)[0]
+            p_cur += 4
+            if not w:
+                break
+            while True:
+                if struct.unpack_from("<I", cb, p_cur)[0] == 0xFFFFFFFF:
+                    p_cur += 4
+                    break
+                while struct.unpack_from("<I", cb, p_cur)[0] != 0xFFFFFFFF:
+                    p_cur += 4
+                p_cur += 4
+                n_existing_recs += 1
+        pat_end = p_cur
+
+        existing_hdr = bytes(cb[j["vertices"]:j["vertices"] + 160])
+        existing_recs = bytes(cb[j["vertices"] + 160:j["vertices"] + 160 + n_existing_recs * 32])
+        existing_pat = bytes(cb[j["pattern"]:pat_end])
+
+        if len(cb) & 15:
+            cb.extend(bytes(16 - (len(cb) & 15)))
+        new_verts_off = len(cb)
+        cb.extend(existing_hdr)
+        for _, p, n in c32_recs:
+            cb.extend(struct.pack("<3fI3fI", p[0], p[1], p[2], 0, n[0], n[1], n[2], 0))
+        cb.extend(existing_recs)
+
+        if len(cb) & 15:
+            cb.extend(bytes(16 - (len(cb) & 15)))
+        new_pat_off = len(cb)
+        cb.extend(struct.pack("<I", 16))
+        for targets, _, _ in c32_recs:
+            cb.extend(struct.pack(f"<{len(targets)}I", *targets))
+            cb.extend(struct.pack("<I", 0xFFFFFFFF))
+        cb.extend(struct.pack("<I", 0xFFFFFFFF))
+        cb.extend(existing_pat)
+
+        struct.pack_into("<2I", cb, j["offset"], new_pat_off - cat.joint, new_verts_off - cat.joint)
+        cb[j["offset"] + 11] &= ~0x20
+        struct.pack_into("<I", cb, j["offset"] + 16, 0)
+
+
 def _canonicalize_pair_bytes(xpr_bytes, cat_bytes, pose_mats=None, asset=None):
     """Return `(xpr_canon_bytes, cat_canon_bytes)` normalized to DOA4 bone axes & record tags."""
     import numpy as np
@@ -1878,6 +2039,7 @@ def _canonicalize_pair_bytes(xpr_bytes, cat_bytes, pose_mats=None, asset=None):
     _normalize_doa3_material_colors(xb, xpr, cat)
     _normalize_tag1_extra_frame_bone(cb, cat)
     _apply_asset_eye_offset(xb, xpr, cat, asset)
+    _apply_asset_hair_collider_polish(cb, cat, asset)
 
     obj_bone = {}
     for bank in cat.banks:
@@ -1953,6 +2115,8 @@ def _canonicalize_pair_bytes(xpr_bytes, cat_bytes, pose_mats=None, asset=None):
                     struct.pack_into("<3f", cb, at, float(pv[0]), float(pv[1]), float(pv[2]))
                     struct.pack_into("<3f", cb, at + 16, float(nv[0]), float(nv[1]), float(nv[2]))
             rec_off += len(recs) * 32
+
+    _materialize_bone2_seam_copies(xb, cb, xpr, cat)
 
     seen_ptrs = set()
     for e in cat.directory:

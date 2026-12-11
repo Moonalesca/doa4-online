@@ -423,10 +423,10 @@ void eyes(PPCContext& ctx,uint8_t* base,uint32_t player,uint32_t slot) {
     const bool eyes0=part[0] && part[0]->eyes, eyes1=part[1] && part[1]->eyes;
 #ifdef DOA4_DOA2U_EYE_COUNTERS
     if(!eyes0 && !eyes1){count.path=part[0] || part[1]?EyePath::noeyes:EyePath::nohold;return;}
-    if(eyes0 && eyes1){eye_failure("both parts of player "+std::to_string(player)+" have eyes");count.path=EyePath::both;return;}
+    if(eyes0 && eyes1 && *part[0]->eyes!=*part[1]->eyes){eye_failure("both parts of player "+std::to_string(player)+" have eyes");count.path=EyePath::both;return;}
 #else
     if(!eyes0 && !eyes1)return;
-    if(eyes0 && eyes1){eye_failure("both parts of player "+std::to_string(player)+" have eyes");return;}
+    if(eyes0 && eyes1 && *part[0]->eyes!=*part[1]->eyes){eye_failure("both parts of player "+std::to_string(player)+" have eyes");return;}
 #endif
     const e::Pivots& pivots=*(eyes0?part[0]:part[1])->eyes;
     require(player<e::kPlayers,"eye player outside 0..3");

@@ -38,8 +38,14 @@ morph_pattern = _doa2u_split.morph_pattern
 eyes_file = _doa2u_split.eyes_file
 neck_file = _doa2u_split.neck_file
 write_plan = _doa2u_split.write_plan
-editor_sources = _doa2u_split.editor_sources
 check_layer_cuts = _doa2u_split.check_layer_cuts
+
+
+def editor_sources(table):
+    """Return recipe stems needing editor-route conversion, excluding DOA3 `PIVOT_CHARACTERS`."""
+    all_srcs = _doa2u_split.editor_sources(table)
+    recipes = table.get("recipes", {})
+    return sorted(s for s in all_srcs if recipes.get(s, {}).get("character") not in PIVOT_CHARACTERS)
 
 
 def _load_json(path):
@@ -141,6 +147,68 @@ class _Planner(_doa2u_split._Planner):
             except ValueError as e:
                 self.note(None, None, "neck", "%s; no neck file: its head is drawn at DOA4's height" % e)
 
+    def shared(self):
+        c = str(self.c)
+        part_route = self.body_route
+        rows_by_h, fitted, failed_base = {}, [], set()
+        for e in sorted(self.t["hairstyles"].get(c, []),
+                        key=lambda e: (e["h"], e["variant"] is not None, e["variant"] or 0)):
+            pid = "h%d" % e["h"] if e["variant"] is None else "h%dv%d" % (e["h"], e["variant"])
+            if e["variant"] is not None and e["h"] in failed_base:
+                self.note(None, e["source"], "row", "fitted variant %s left out with its base row h%d" % (pid, e["h"]))
+                continue
+            part, why = self.add_part(pid, e["h"], e["variant"], "hair", e["source"], part_route, e["objects"], e["rows"])
+            if part is None:
+                if e["variant"] is None:
+                    failed_base.add(e["h"])
+                    self.note(None, e["source"], "row", "row h%d left out of every outfit: %s" % (e["h"], why))
+                else:
+                    self.note(None, e["source"], "row", "row h%d left out of outfits %s (no base fallback): %s"
+                              % (e["h"], e["outfits"], why))
+                    fitted.append((e, None))
+                continue
+            if e["variant"] is None:
+                rows_by_h[e["h"]] = part["id"]
+            else:
+                fitted.append((e, part["id"]))
+        survivors = bool(self.plan["parts"])
+        if not survivors:
+            self.note(None, None, "character", "no hairstyle part survived: every outfit is one costume")
+        for cos in sorted(int(o) for o in self.t["outfits"][c]):
+            info = self.t["outfits"][c][str(cos)]
+            slots = {int(s): a for s, a in info["slots"].items()}
+            v0 = slots[min(slots)]
+            bad = [(a, self.apply(a, self.body_route)) for a in sorted(set(slots.values()))]
+            bad = [(a, why) for a, why in bad if why is not None]
+            if bad:
+                self.one_costume(cos, v0, "; ".join(why for _, why in bad), recipe=bad[0][0])
+                continue
+            if not survivors:
+                self.one_costume(cos, v0, "no hairstyle part survived")
+                continue
+            groups = sorted(info["underwear"], key=lambda g: min(s for s, a in slots.items() if a in g["recipes"]))
+            if cos in self.marked:
+                bodies = [self.whole(g["body"]) for g in groups]
+                self.plan["outfits"].append({"cos": cos, "U": len(bodies), "parts": ["none"], "bodies": bodies,
+                                             "fallback": "no hairstyle choice"})
+                continue
+            parts = []
+            own_h = self.t.get("recipes", {}).get(v0, {}).get("hairstyle")
+            h_order = ([own_h] if own_h in rows_by_h else []) + [h for h in sorted(rows_by_h) if h != own_h]
+            for h in h_order:
+                fit = [pid for e, pid in fitted if e["h"] == h and cos in e["outfits"]]
+                if fit:
+                    if fit[0] is not None:
+                        parts.append(fit[0])
+                else:
+                    parts.append(rows_by_h[h])
+            bodies = []
+            for g in groups:
+                objs, rws = _doa2u_split._head_set(self.t["recipes"].get(g["body"]))
+                body = self.cut_body(g["body"], objs, rws, keep_records=BODY_RECORDS)
+                bodies.append(body)
+            self.plan["outfits"].append({"cos": cos, "U": len(bodies), "parts": parts, "bodies": bodies, "fallback": None})
+
 
 def plan_whole(character, recipes, pivots=None, *, out_dir, layer_cuts=None, neck_row=None):
     """Plan one character as whole outfits (preserving Tag-0 knock-off records and all runtime `.bin` roles)."""
@@ -155,8 +223,8 @@ def plan_whole(character, recipes, pivots=None, *, out_dir, layer_cuts=None, nec
 def plan_character(table, character, recipes, marks, pivots=None, *, out_dir, layer_cuts=None, neck_row=None):
     """Plan one character according to `head_sets` (`table`), delegating split/Leon/whole planning."""
     planner = _Planner(table, character, recipes, marks, pivots, out_dir, layer_cuts, neck_row)
-    if str(character) in table.get("outfits", {}):
-        return planner.outfits()
-    if any(e.get("character") == character for e in table.get("recipes", {}).values()):
-        return planner.leon()
+    if str(character) in table.get("outfits", {}) or any(
+        e.get("character") == character for e in table.get("recipes", {}).values()
+    ):
+        return planner.run()
     return planner.whole_outfits()

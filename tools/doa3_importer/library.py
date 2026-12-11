@@ -101,7 +101,8 @@ def build(plans, out_dir, *, row_names=None, splits=None, limits=None) -> dict:
         except (OSError, ValueError) as exc:
             raise ImportRefused(row_path, f"could not read row names ({exc})") from exc
     try:
-        res = _doa2u_library.build(plans, out_dir, row_names=row_names, splits=splits, limits=limits)
+        res = _doa2u_library.build(plans, out_dir, row_names=row_names, splits=splits, limits=limits,
+                                   allow_part_eyes=True)
         manifest_path = os.path.join(out_dir, "manifest.txt")
         if os.path.isfile(manifest_path):
             condense_kasumi_whole_rows(manifest_path)

@@ -66,7 +66,7 @@ def _hex(v):
 
 
 # --------------------------------------------------------------------------------------- plan defects and names
-def _layout(plans, row_names, row_source):
+def _layout(plans, row_names, row_source, *, allow_part_eyes=False):
     """Every plan defect, raised before out_dir exists, and the library names: {'names': {normalised source path:
     library name}, 'sources': {name: source path}, 'records': {name: (size, sha1) the plan recorded}, 'owner': {name:
     plan path}, 'role_files': set of role and eyes file names, 'rows': {(character, part id): row name}}."""
@@ -145,7 +145,7 @@ def _layout(plans, row_names, row_source):
             if stem is None:   # plan_character's fallback (iii) leaves a `body default` cut's package in the plan
                 orphans.append(tpr)
                 continue
-            if "eyes" in roles and _norm(tpr) in part_tprs:
+            if not allow_part_eyes and "eyes" in roles and _norm(tpr) in part_tprs:
                 raise ImportRefused(pp, "part %s: its package carries an eyes role (deferred M4 of Task 12b)"
                                     % part_tprs[_norm(tpr)])
             # eyes and neck (fix 4) are one file per character, shared by its bodies: <prefix>-<role>.bin. A part's
@@ -497,7 +497,7 @@ def _orphan_roles(plans, orphans):
     return out
 
 
-def build(plans, out_dir, *, row_names=None, splits=None, limits=None) -> dict:
+def build(plans, out_dir, *, row_names=None, splits=None, limits=None, allow_part_eyes=False) -> dict:
     """Write the library folder `out_dir` (it must not exist) from `plans` (plan dicts as plan.json holds them) and
     check it. row_names: {character: {key: ROW_NAME}} (default data/row_names.json); splits: {character: {"tpr",
     "cat"}} (default census.SPLITS); limits: {"whole_tpr", "whole_cat", "entry"} (default LIMITS). Returns the report:
@@ -517,7 +517,7 @@ def build(plans, out_dir, *, row_names=None, splits=None, limits=None) -> dict:
     splits = census.SPLITS if splits is None else splits
     limits = LIMITS if limits is None else limits
     plans = sorted(plans, key=lambda p: p["character"])
-    layout = _layout(plans, row_names, row_source)
+    layout = _layout(plans, row_names, row_source, allow_part_eyes=allow_part_eyes)
     hashes = _hash_sources(layout)
     parts, candidates = _expect(plans, layout, hashes)
     refused = _refusals(candidates, _reader(lambda name: layout["sources"][name]), splits, limits)
