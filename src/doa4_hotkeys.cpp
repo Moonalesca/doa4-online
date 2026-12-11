@@ -98,6 +98,71 @@ void Flatten(const toml::table& table, const std::string& prefix, const Visit& v
   }
 }
 
+std::string_view TrimAscii(std::string_view s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
+    s.remove_prefix(1);
+  }
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
+    s.remove_suffix(1);
+  }
+  return s;
+}
+
+std::vector<std::string_view> SplitKeyList(std::string_view text) {
+  std::vector<std::string_view> out;
+  size_t pos = 0;
+  while (pos <= text.size()) {
+    const size_t comma = text.find(',', pos);
+    const bool last = comma == std::string_view::npos;
+    const std::string_view item = TrimAscii(text.substr(pos, last ? std::string_view::npos : comma - pos));
+    pos = last ? text.size() + 1 : comma + 1;
+    if (!item.empty()) out.push_back(item);
+  }
+  return out;
+}
+
+std::string JoinKeyList(const std::vector<std::string_view>& items) {
+  std::string out;
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (i) out += ',';
+    out.append(items[i]);
+  }
+  return out;
+}
+
+bool ListContainsKey(const Tables& t, std::string_view list, std::string_view key) {
+  if (key.empty()) return false;
+  for (std::string_view item : SplitKeyList(list)) {
+    if (Same(t, item, key)) return true;
+  }
+  return false;
+}
+
+std::string RemoveFromKeyList(const Tables& t, std::string_view list, std::string_view key, bool* removed) {
+  std::vector<std::string_view> kept;
+  bool hit = false;
+  for (std::string_view item : SplitKeyList(list)) {
+    if (Same(t, item, key)) {
+      hit = true;
+    } else {
+      kept.push_back(item);
+    }
+  }
+  if (removed) *removed = hit;
+  return JoinKeyList(kept);
+}
+
+// A hotkey row holds one non-mouse key name. When swapping with a Keyboard row that held a comma-separated list
+// (e.g. the SDK's "Semicolon,Space"), pass the first usable single key to the hotkey row.
+std::string FirstHotkeyKey(std::string_view previous) {
+  const std::vector<std::string_view> items = SplitKeyList(previous);
+  if (items.size() <= 1) return std::string(previous);
+  for (std::string_view item : items) {
+    if (!IsMouseKey(item)) return std::string(item);
+  }
+  return {};
+}
+
 }  // namespace
 
 Outcome Assign(const Tables& t, RowRef target, std::string_view key) {
@@ -113,13 +178,33 @@ Outcome Assign(const Tables& t, RowRef target, std::string_view key) {
   const std::string previous = KeyOf(t, target);
   // 3. Nothing to do.
   if (Same(t, previous, key)) return o;
-  // 4. A key held elsewhere swaps, across both tables. Clear swaps nothing.
+  // 4. A key held elsewhere swaps, across both tables (or is stripped from a multi-key Keyboard list so the
+  //    other key(s) in that list stay intact). Clear swaps nothing.
   if (!key.empty()) {
     for (const RowRef& other : AllRows(t)) {
-      if (other == target || !Same(t, KeyOf(t, other), key)) continue;
-      std::string gets = previous;
+      if (other == target) continue;
+      const std::string& held = KeyOf(t, other);
+      if (other.table == Table::kKeyboard) {
+        const std::vector<std::string_view> items = SplitKeyList(held);
+        if (items.size() > 1) {
+          bool removed = false;
+          std::string remaining = RemoveFromKeyList(t, held, key, &removed);
+          if (!removed) continue;
+          if (!remaining.empty()) {
+            o.changes.push_back({other, std::move(remaining)});
+            continue;
+          }
+          // Every entry in the list matched `key`: fall through to swap with `previous`.
+        } else if (!Same(t, held, key)) {
+          continue;
+        }
+        o.changes.push_back({other, previous});
+        continue;
+      }
+      if (!Same(t, held, key)) continue;
+      std::string gets = FirstHotkeyKey(previous);
       bool cleared = false;
-      if (other.table == Table::kHotkeys && IsMouseKey(gets)) {
+      if (IsMouseKey(gets)) {
         gets.clear();
         cleared = true;
       }
@@ -141,16 +226,20 @@ Outcome ResetHotkeys(const Tables& t) {
   for (size_t i = 0; i < n; ++i) {
     if (t.hotkey_keys[i] != kHotkeys[i].default_key) o.changes.push_back({{Table::kHotkeys, i}, kHotkeys[i].default_key});
   }
-  // A Keyboard row holding a restored key gets (none).
+  // A Keyboard row holding a restored key drops that key (or gets (none) if it was the only key).
   for (size_t k = 0; k < t.keyboard_keys.size(); ++k) {
     const std::string& held = t.keyboard_keys[k];
     if (held.empty()) continue;
+    std::string remaining = held;
+    bool changed = false;
     for (size_t i = 0; i < n; ++i) {
-      if (Same(t, held, kHotkeys[i].default_key)) {
-        o.changes.push_back({{Table::kKeyboard, k}, ""});
-        o.cleared.push_back({Table::kKeyboard, k});
-        break;
-      }
+      bool removed = false;
+      remaining = RemoveFromKeyList(t, remaining, kHotkeys[i].default_key, &removed);
+      if (removed) changed = true;
+    }
+    if (changed) {
+      o.changes.push_back({{Table::kKeyboard, k}, remaining});
+      if (remaining.empty()) o.cleared.push_back({Table::kKeyboard, k});
     }
   }
   SortChanges(&o.changes);
@@ -166,10 +255,15 @@ Outcome ResetKeyboard(const Tables& t, const std::vector<std::string>& keyboard_
     const std::string& restored = keyboard_defaults[k];
     std::string gets = restored;
     if (!restored.empty()) {
-      // The menu row keeps its key: this Keyboard row gets (none) instead.
-      if (h > kMenu && Same(t, t.hotkey_keys[kMenu], restored)) gets.clear();
+      // The menu row keeps its key: drop it from this Keyboard row (leaving (none) if it was the only key).
+      if (h > kMenu && !t.hotkey_keys[kMenu].empty()) {
+        bool removed = false;
+        gets = RemoveFromKeyList(t, gets, t.hotkey_keys[kMenu], &removed);
+      }
       for (size_t i = 0; i < h; ++i) {
-        if (i != kMenu && !t.hotkey_keys[i].empty() && Same(t, t.hotkey_keys[i], restored)) hotkey_cleared[i] = true;
+        if (i != kMenu && !t.hotkey_keys[i].empty() && ListContainsKey(t, gets, t.hotkey_keys[i])) {
+          hotkey_cleared[i] = true;
+        }
       }
     }
     if (t.keyboard_keys[k] != gets) {

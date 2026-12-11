@@ -379,8 +379,23 @@ const char* RowCvar(const hotkeys::RowRef& r) {
 }
 
 // HK19, the Tables' same_key: one key when both names parse to one key (the SDK's "NumpadEnter" is "Return"); when
-// either is no key name, only the same text.
+// either is no key name, only the same text. Generic modifier names ("Shift", "Control", "Alt") also overlap their
+// left/right counterparts ("LShift"/"RShift", etc.) while left and right remain distinct from each other.
 bool SameKeyName(std::string_view a, std::string_view b) {
+  const rex::VirtualKey va = rex::ParseVirtualKey(a);
+  const rex::VirtualKey vb = rex::ParseVirtualKey(b);
+  if (va != rex::VirtualKey::kNone && vb != rex::VirtualKey::kNone) {
+    if (va == vb) return true;
+    auto generic_matches = [](rex::VirtualKey generic, rex::VirtualKey side) {
+      return (generic == rex::VirtualKey::kShift &&
+              (side == rex::VirtualKey::kLShift || side == rex::VirtualKey::kRShift)) ||
+             (generic == rex::VirtualKey::kControl &&
+              (side == rex::VirtualKey::kLControl || side == rex::VirtualKey::kRControl)) ||
+             (generic == rex::VirtualKey::kMenu &&
+              (side == rex::VirtualKey::kLMenu || side == rex::VirtualKey::kRMenu));
+    };
+    return generic_matches(va, vb) || generic_matches(vb, va);
+  }
   return hotkeys::SameKey(a, b, [](std::string_view name) -> std::optional<int> {
     const rex::VirtualKey vk = rex::ParseVirtualKey(name);
     if (vk == rex::VirtualKey::kNone) return std::nullopt;
@@ -2987,6 +3002,12 @@ void MenuDialog::OnInputEvent(rex::InputEvent& e) {
     if (name.empty()) return;  // a key the SDK cannot name: keep listening
     const hotkeys::Table table = listen_ == Listen::kKey ? hotkeys::Table::kKeyboard : hotkeys::Table::kHotkeys;
     listen_ = Listen::kNone;
+    if (table == hotkeys::Table::kKeyboard) {
+      if (auto parsed = rex::ParseInputSource(name); !parsed) {
+        status_ = fmt::format("Cannot bind {}: {}.", name, parsed.error().message);
+        return;
+      }
+    }
     ApplyOutcome(hotkeys::Assign(CurrentTables(), {table, listen_row_}, name));
     return;
   }

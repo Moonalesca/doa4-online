@@ -740,6 +740,42 @@ static void parse_test_menu_save_b2() {
   }
 }
 
+// Issue #56: SDK 0.13 Keyboard defaults include comma-separated pairs (e.g. "Z,Tab", "Semicolon,Space").
+// Assigning a key held in another Keyboard row's comma-separated list strips it from that list so no key fires twice.
+static void multi_key_list_conflicts_issue56() {
+  Group("multi_key_list_conflicts_issue56");
+  Tables t = Defaults();
+  t.keyboard_keys[kA] = "Semicolon,Space";
+  t.keyboard_keys[kBack] = "Z,Tab";
+
+  // Assigning A -> Z strips Z from Back ("Z,Tab" -> "Tab") and gives A "Z".
+  Expect("A->Z strips Back", Assign(t, K(kA), "Z"), {{K(kBack), "Tab"}, {K(kA), "Z"}}, "", {});
+
+  // Assigning A -> Space (which A already contains in its pair) replaces A with single "Space".
+  Expect("A->Space narrows A", Assign(t, K(kA), "Space"), {{K(kA), "Space"}}, "", {});
+
+  // Assigning A -> F12 (held by Photo hotkey) gives Photo the first usable single key from A's pair ("Semicolon").
+  Expect("A->F12 hands hotkey first key", Assign(t, K(kA), "F12"),
+         {{H(kPhoto), "Semicolon"}, {K(kA), "F12"}}, "", {});
+
+  // ResetHotkeys strips colliding default hotkey keys out of a multi-key Keyboard row without clearing the rest.
+  Tables t2 = Defaults();
+  t2.keyboard_keys[kBack] = "F12,Tab";
+  t2.hotkey_keys[kPhoto] = "F2";
+  Expect("ResetHotkeys strips F12 from Back", ResetHotkeys(t2),
+         {{K(kBack), "Tab"}, {H(kPhoto), "F12"}}, "", {});
+
+  // ResetKeyboard spares the menu key inside a multi-key default and clears non-menu hotkeys colliding with either key.
+  Tables t3 = Defaults();
+  t3.hotkey_keys[kMenu] = "Z";
+  t3.hotkey_keys[kPhoto] = "Tab";
+  std::vector<std::string> defs = kKeyDefaults;
+  defs[kBack] = "Z,Tab";
+  t3.keyboard_keys[kBack] = "RShift";
+  Expect("ResetKeyboard strips menu key and clears colliding hotkey", ResetKeyboard(t3, defs),
+         {{K(kBack), "Tab"}, {H(kPhoto), ""}}, "", {H(kPhoto)});
+}
+
 int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "-v") == 0) g_verbose = true;
@@ -772,6 +808,7 @@ int main(int argc, char** argv) {
   apply_all_or_undo_m4();
   parse_test_hotkey_hk49();
   parse_test_menu_save_b2();
+  multi_key_list_conflicts_issue56();
   if (g_failures) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;
