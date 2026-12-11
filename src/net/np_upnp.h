@@ -28,6 +28,7 @@
 
 namespace doa4::np::upnp {
 using Methods = portmap::Methods;  // which ways MapAsync may open the port (portmap::MethodsFor)
+enum class Slot : uint8_t { kLobby = 0, kRetail = 1 };
 enum class Method : uint8_t { kNone, kUpnp, kPcp, kNatPmp };
 enum class State : uint8_t { kIdle, kWorking, kOk, kFailed };
 struct Result {
@@ -50,13 +51,14 @@ constexpr uint32_t RenewDelayMs(uint32_t lease_s) {
   return lease_s == 0 ? 0u : uint32_t((uint64_t(lease_s) * 1000u + 1u) / 2u);
 }
 
-// Lease kLeaseSeconds; a mapping of ANOTHER port held by this process (or of the same port held by PCP / NAT-PMP) is
-// removed first. methods.upnp false = UPnP not asked (the test switch DOA4_NP_PORTMAP); methods.pcp / natpmp = the
-// second step may run.
-void MapAsync(uint16_t port, Methods methods);
-Result Get();
-void Unmap();                  // background
-void Shutdown(uint32_t max_ms);  // at exit: unmap, waiting at most max_ms (2000: the shutdown watchdog is 5 s)
+// Lease kLeaseSeconds; each Slot (kLobby for Private Lobby, kRetail for DOA ONLINE) tracks its own mapping, lease and
+// Result on the shared background worker. Within a slot, a mapping of ANOTHER port (or of the same port held by
+// PCP / NAT-PMP) is removed first. methods.upnp false = UPnP not asked (the test switch DOA4_NP_PORTMAP);
+// methods.pcp / natpmp = the second step may run.
+void MapAsync(uint16_t port, Methods methods, Slot slot = Slot::kLobby);
+Result Get(Slot slot = Slot::kLobby);
+void Unmap(Slot slot = Slot::kLobby);  // background
+void Shutdown(uint32_t max_ms);        // at exit: unmap every active slot, waiting at most max_ms (2000: watchdog 5 s)
 
 // ---- the router and gateway seams (host tests) ----
 namespace detail {

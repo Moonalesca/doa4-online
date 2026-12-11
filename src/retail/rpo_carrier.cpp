@@ -104,6 +104,7 @@ struct Carrier::Impl {
     uint32_t last_now = 0;
     bool blocked_logged = false;       // "path <n> relay (blocked)" written in this room
     bool port_learned_logged = false;  // "path <n> direct port learned" written for the current server_ep
+    bool diff_ip_logged = false;       // "path <n> direct probe from different ip" written for the current server_ep
     uint32_t probes = 0, answers = 0, sent = 0, received = 0;  // for the room-end line
   };
 
@@ -542,6 +543,11 @@ void Carrier::Impl::DirectLocked(const Endpoint& from, std::span<const uint8_t> 
     const bool can_learn_port = m.path.Current() == Path::kRelay && x->chan == kChanProbe && x->PayloadFits() &&
                                 from.ip == m.server_ep.ip && from.port != 0;
     if (!can_learn_port) {
+      if (m.path.Current() == Path::kRelay && x->chan == kChanProbe && x->PayloadFits() &&
+          from.ip != m.server_ep.ip && !m.diff_ip_logged) {
+        m.diff_ip_logged = true;
+        lines->push_back("path " + std::to_string(x->from) + " direct probe from different ip");
+      }
       ++c.direct_drop_source;
       return;
     }
@@ -1029,6 +1035,7 @@ void Carrier::SetRoom(const wire::Members& members) {
       mm.server_ep = ep;
       mm.ep = ep;
       mm.port_learned_logged = false;
+      mm.diff_ip_logged = false;
       if (was_direct && mm.path.Current() == Path::kRelay) {
         ++m.c.fall_backs;
         m.pending_lines.push_back("path " + std::to_string(n) + " relay (new endpoint)");

@@ -118,7 +118,8 @@
 // <= 0, before Start and after Stop.
 //
 // Path log lines (numbers only, never an endpoint): "path <n> direct (3 answers)", "path <n> direct port learned",
-// "path <n> relay (no direct answer for 1500 ms)", "path <n> relay (new endpoint)", "path <n> relay (blocked)"; every kPingLineEveryMs while in a room,
+// "path <n> direct probe from different ip", "path <n> relay (no direct answer for 1500 ms)",
+// "path <n> relay (new endpoint)", "path <n> relay (blocked)"; every kPingLineEveryMs while in a room,
 // per member, "ping <n> relay <ms|none> direct <ms|none> using <relay|direct>" followed by "totals <n>: switches S
 // fall-backs F probes P answers A sent D received R" (the room-end line's counters so far, P6-R33: a game closed
 // inside a room writes no room-end line); and when a member's state is dropped (a

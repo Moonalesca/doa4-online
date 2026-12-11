@@ -56,6 +56,7 @@ struct Process {
   Carrier* carrier = nullptr;
   std::optional<uint16_t> carrier_port_for_test;  // SetCarrierPortForTest; never set in the game
   bool carrier_fail_for_test = false;             // SetCarrierFailForTest; never set in the game
+  bool carrier_loopback = false;                  // server IP is 127.x: never ask the router to map a loopback test port
   uint32_t carrier_signins = 0;                   // Client::signins() read before the carrier's ticket (F4)
   Log log;  // Task 14: the start's log sink (rpo.log), kept for the rooms' lines; written before `start`
   std::optional<std::array<uint32_t, 4>> reconnect_for_test;  // SetReconnectForTest; never set in the game
@@ -580,6 +581,7 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
         }
         if (sink) sink(from, payload);
       };
+      p.carrier_loopback = ip[0] == 127;
       if (!p.carrier) p.carrier = new Carrier;
       p.carrier->Start(c, log);
     }
@@ -683,6 +685,11 @@ void SetCarrierFailForTest(bool fail) { P().carrier_fail_for_test = fail; }
 
 bool CarrierRunning() { return Started() && P().carrier && P().carrier->Running(); }
 
+uint16_t CarrierPublicPort() {
+  if (!CarrierRunning() || P().carrier_loopback) return 0;
+  return P().carrier->port();
+}
+
 uint32_t CarrierSigninsAtStart() { return Started() ? P().carrier_signins : 0; }
 
 void ResetForTest() {
@@ -707,6 +714,7 @@ void ResetForTest() {
     p.stats_count = {};
   }
   p.start.store(-1, std::memory_order_release);
+  p.carrier_loopback = false;
   p.carrier_signins = 0;
   p.report = {};
   p.online = false;

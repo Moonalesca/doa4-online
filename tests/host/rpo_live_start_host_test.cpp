@@ -497,6 +497,7 @@ static void Starts(const fs::path& root) {
     CHECK(WaitUntil([&] { return fake.udp_count(doa4::rpo::wire::kKindPing) >= 1; }, 500));
     // F4: the sign-in count the carrier's ticket belongs to (read before the ticket) is the client's at start
     CHECK(live::CarrierRunning());
+    CHECK(live::CarrierPublicPort() == 0);  // 127.0.0.1 loopback server: never asks the router to map a test port
     CHECK(live::ProcessClient() && live::CarrierSigninsAtStart() == live::ProcessClient()->signins() &&
           live::CarrierSigninsAtStart() == 1u);
     CHECK(live::ProcessClient() && live::ProcessClient()->link() == Client::Link::kUp);
@@ -688,7 +689,7 @@ static void NoTables(const fs::path& root) {
   const std::string text = "DOA ONLINE is offline: costume tables could not be read.";
   CHECK(r == (StartReport{Start::kOffline, text}));
   CHECK(live::Started() == std::optional<Start>(Start::kOffline) && !live::Online() && live::Report() == r);
-  CHECK(live::ProcessClient() == nullptr && !live::CarrierRunning());
+  CHECK(live::ProcessClient() == nullptr && !live::CarrierRunning() && live::CarrierPublicPort() == 0);
   CHECK(live::Number() == 0 && live::Xuid() == live::kNeverSignedInXuid && live::Name().empty());
   CHECK(live::TabLine() == text);
   CHECK(Has(log.Take(), "start: offline: " + text));

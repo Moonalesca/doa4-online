@@ -117,7 +117,7 @@ static bool SameMethods(bool upnp, bool pcp, bool natpmp) {
   return g_upnp_methods.upnp == upnp && g_upnp_methods.pcp == pcp && g_upnp_methods.natpmp == natpmp;
 }
 namespace doa4::np::upnp {
-void MapAsync(uint16_t port, Methods methods) {
+void MapAsync(uint16_t port, Methods methods, Slot) {
   {
     std::lock_guard<std::mutex> lock(g_upnp_mu);
     g_upnp_methods = methods;
@@ -125,12 +125,12 @@ void MapAsync(uint16_t port, Methods methods) {
   g_upnp_port = port;
   ++g_upnp_map;
 }
-Result Get() {
+Result Get(Slot) {
   ++g_upnp_get;
   std::lock_guard<std::mutex> lock(g_upnp_mu);
   return g_upnp_result;
 }
-void Unmap() { ++g_upnp_unmap; }
+void Unmap(Slot) { ++g_upnp_unmap; }
 void Shutdown(uint32_t) { ++g_upnp_shutdown; }
 }  // namespace doa4::np::upnp
 

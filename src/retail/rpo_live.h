@@ -244,6 +244,8 @@ void ResetForTest();
 // create/join otherwise). CarrierSigninsAtStart = Client::signins() as read just BEFORE the carrier's ticket (F4): Task
 // 14's OnFrame calls SetTicket when signins() rises above it. Both false / 0 before a start.
 bool CarrierRunning();
+// The bound UDP port of a running non-loopback carrier (0 when not running or when connected to a 127.x test server).
+uint16_t CarrierPublicPort();
 uint32_t CarrierSigninsAtStart();
 
 // TEST SEAM (Task 13 F7(d)): later online starts give the carrier a server port of 0, so Carrier::Start fails (its one

@@ -3367,6 +3367,28 @@ void SymmetricNatPeerPortLearned() {
     CHECK(peer.Take(wire::kKindDirect, [](const Bytes& x) { return DChan(x, 0); }).has_value());
     r.car.Stop();
   }
+  {
+    // A valid direct probe on kRelay from a different IP than server_ep.ip is dropped as direct_drop_source and logs
+    // "path <n> direct probe from different ip" once (privacy: no IP or port in the log).
+    Lines lr;
+    Rig r;
+    Fake rogue;
+    CHECK(rogue.u.Open() && r.Up(true, false, &lr, kMe));
+    const wire::Token tok = Tok(0xA9);
+    const uint32_t t0 = 1950000;
+    r.Set(t0);
+    const Endpoint other_ip{{127, 0, 0, 2}, rogue.u.port};
+    r.car.SetRoom(RoomEp(tok, {{kMe, r.Ep()}, {2, other_ip}}));
+    const Bytes probe = DirectB(tok, 2, kMe, 1, Bytes(8, 0x05));
+    rogue.u.Send(r.car.port(), probe);
+    rogue.u.Send(r.car.port(), probe);
+    CHECK(W([&] { return r.car.counters().direct_drop_source == 2; }));
+    CHECK(W([&] { return Count(&lr, "carrier: path 2 direct probe from different ip") == 1; }));
+    CHECK(rogue.Drain(wire::kKindDirect, 40, [](const Bytes& x) { return DChan(x, 2); }) == 0);
+    const std::regex dotted(R"((^|[^0-9])[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}([^0-9]|$))");
+    for (const auto& l : lr.All()) CHECK(!std::regex_search(l, dotted));
+    r.car.Stop();
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------

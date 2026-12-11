@@ -1142,6 +1142,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     SetUpSuits(title);
     doa4_file_readers_log("start-up");
     doa4::rp::OnlineStart(UserData(), session_.has_value());
+    StartRetailUpnp();
     StartThreadSnapshotter();
     StartTestLobbyWatch();
     {
@@ -1211,10 +1212,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     lobby_watch_stop_.store(true, std::memory_order_release);
     if (lobby_watch_.joinable()) lobby_watch_.join();
     doa4::rpo::live::SetRoomStartedHook({});
-    if (lobby_) {
-      lobby_->Stop();
-      if (NetConfig().upnp) doa4::np::upnp::Shutdown(2000);
-    }
+    if (lobby_) lobby_->Stop();
+    if ((lobby_ && NetConfig().upnp) || rpo_upnp_started_) doa4::np::upnp::Shutdown(2000);
     event_listener_guard_.Reset();
     net_closing_.store(true, std::memory_order_release);
     photo_closing_.store(true, std::memory_order_release);
@@ -2569,6 +2568,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     SaveAgeChoice();
     PollUpdateNotice();
     PollOnlineNotice();
+    PollRetailUpnp();
     if (photo_notice_) photo_notice_->CheckExpiry();
     // match-box Task 2 (MB-T2d): before PaintOverlayDuringHold, so the hold watch sees the new content on this tick
     const bool ready_now = doa4::rpo::ready::PublishedHud(ReadyNowMs()).mode != doa4::rpo::ready::HudMode::kNone;
@@ -2613,6 +2613,46 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     } else if (online_notice_up_ && !(net_overlay_ && net_overlay_->TimedUp())) {
       online_notice_up_ = false;
       UpdateNetOverlay();
+    }
+  }
+
+  // DOA ONLINE router port mapping (UPnP / PCP / NAT-PMP on Slot::kRetail): opens the room carrier's UDP port (default
+  // 7240) so symmetric-NAT / tethered peers can reach this host's direct port-learning path even behind port-restricted
+  // home routers. Runs asynchronously on np_upnp's shared worker independently of Private Lobby's Slot::kLobby mapping.
+  void StartRetailUpnp() {
+    if (session_) return;
+    const uint16_t port = doa4::rpo::live::CarrierPublicPort();
+    if (port == 0) return;
+    const doa4::np::net::Config nc = NetConfig();
+    if (!nc.upnp) {
+      REXLOG_INFO("[doa4][RPO] router: UPnP/PCP/NAT-PMP off (netplay_upnp=false)");
+      return;
+    }
+    doa4::np::upnp::MapAsync(port, doa4::np::portmap::MethodsFor(true, nc.portmap), doa4::np::upnp::Slot::kRetail);
+    rpo_upnp_started_ = true;
+    rpo_upnp_port_ = port;
+    REXLOG_INFO("[doa4][RPO] router: asking router to open UDP {} (UPnP / PCP / NAT-PMP)", port);
+  }
+
+  void PollRetailUpnp() {
+    if (!rpo_upnp_started_) return;
+    const uint64_t now = ReadyNowMs();
+    if (rpo_upnp_next_poll_ms_ != 0 && now < rpo_upnp_next_poll_ms_) return;
+    rpo_upnp_next_poll_ms_ = now + 1000;
+    const doa4::np::upnp::Result r = doa4::np::upnp::Get(doa4::np::upnp::Slot::kRetail);
+    if (r.lost != rpo_upnp_lost_seen_) {
+      rpo_upnp_lost_seen_ = r.lost;
+      REXLOG_INFO("[doa4][RPO] router: {}", r.message);
+      doa4::rp::LogLine("rpo router: " + r.message);
+    }
+    if (r.state == doa4::np::upnp::State::kOk || r.state == doa4::np::upnp::State::kFailed) {
+      const RetailUpnpSeen seen{r.state, r.method, r.external_port, r.behind_router};
+      if (!rpo_upnp_logged_ || seen != rpo_upnp_seen_) {
+        rpo_upnp_logged_ = true;
+        rpo_upnp_seen_ = seen;
+        REXLOG_INFO("[doa4][RPO] router: {}", r.message);
+        doa4::rp::LogLine("rpo router: " + r.message);
+      }
     }
   }
 
@@ -3719,6 +3759,19 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   int update_title_lines_ = 0;
   bool update_notice_shown_ = false;
   bool online_notice_up_ = false;
+  bool rpo_upnp_started_ = false;
+  bool rpo_upnp_logged_ = false;
+  uint16_t rpo_upnp_port_ = 0;
+  uint32_t rpo_upnp_lost_seen_ = 0;
+  uint64_t rpo_upnp_next_poll_ms_ = 0;
+  struct RetailUpnpSeen {
+    doa4::np::upnp::State state = doa4::np::upnp::State::kIdle;
+    doa4::np::upnp::Method method = doa4::np::upnp::Method::kNone;
+    uint16_t external_port = 0;
+    bool behind_router = false;
+    bool operator==(const RetailUpnpSeen&) const = default;
+  };
+  RetailUpnpSeen rpo_upnp_seen_;
 
   ManagedDialog<doa4::SetupDialog> setup_;
   ManagedDialog<doa4::PortableDialog> portable_dialog_;
