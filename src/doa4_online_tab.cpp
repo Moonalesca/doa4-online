@@ -144,7 +144,7 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
   }
 
   if (view.show_join || view.show_host) {
-    ImGui::SeparatorText("Play with a friend");
+    ImGui::SeparatorText("Private Match 1v1 Netplay");
     ImGui::SetNextItemWidth(display::MenuPx(kCodeFieldWidth, ImGui::GetFontSize()));
     ImGui::InputText("##join_code", join_, sizeof join_, ImGuiInputTextFlags_CallbackCharFilter, DropCodeSpace);
     ImGui::SameLine();
