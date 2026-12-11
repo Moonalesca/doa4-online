@@ -150,6 +150,7 @@ unlocks | tests/host/unlocks_host_test.cpp src/doa4_unlocks.cpp |
 update_notice | tests/host/update_notice_host_test.cpp src/doa4_update_notice.cpp src/net/np_rules.cpp src/net/np_wire.cpp | -D_GLIBCXX_ASSERTIONS
 updater_refusal | tests/host/updater_refusal_host_test.cpp src/doa4_updater.cpp src/doa4_sha256.cpp src/net/np_rules.cpp src/net/np_wire.cpp | -D_GLIBCXX_ASSERTIONS -D_CRT_SECURE_NO_WARNINGS -DDOA4_UPDATER_HOST_TEST -pthread
 vanilla | tests/host/vanilla_host_test.cpp | -D_GLIBCXX_ASSERTIONS
+worker_fast | tests/host/worker_fast_host_test.cpp | -march=x86-64-v2 -mno-fma -ffp-contract=off -fno-fast-math -fno-math-errno
 
 !colour_costumes | windows header: tests/host/colour_costumes_host_test.cpp:57 windows.h
 !colourgen | other: multi-step build (6 compile lines)
