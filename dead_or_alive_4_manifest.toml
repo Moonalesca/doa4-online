@@ -11,3 +11,11 @@ hook_sources = ["src"]
 file_path = "../xex/DOA4/default.xex"
 out_directory_path = "generated/default"
 includes = ["hints.toml"]
+# Registers each generated function keeps to itself. Safe because no function of this game reads one of them before it
+# writes it, or after a call without writing it again, in the generated code or in src (the dataflow audit of U16).
+# Never non_volatile_as_local (fiber swaps and FIX 7 save and load r14 to r31 through ctx) and never skip_lr (hooks read
+# ctx.lr). A hook in src cannot see these four registers of the code that calls it, nor hand one back.
+ctr_as_local = true
+cr_as_local = true
+xer_as_local = true
+reserved_as_local = true

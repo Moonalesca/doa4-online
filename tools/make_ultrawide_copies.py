@@ -1,5 +1,5 @@
 """Writes src/doa4_ultrawide_copies.cpp: the game functions the Xenia ultrawide and story-ending patches change, copied
-from generated/default verbatim, with the patch's behaviour added as whole lines that end in a marker comment
+from generated/default verbatim (registers that code keeps in locals are put back in ctx, tools/generated_bodies.py), with the patch's behaviour added as whole lines that end in a marker comment
 (`// ultrawide` or `// story_skip`). No generated line is changed or removed, so removing the marked lines gives the
 generated body back exactly (tests/tools/test_ultrawide_copies.py checks that, and that this script's output is the file).
 
@@ -13,6 +13,9 @@ import glob
 import os
 import re
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the script's folder off the path
+from generated_bodies import fold_register_locals  # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 GENERATED = os.path.join(ROOT, "generated", "default")
@@ -311,7 +314,7 @@ def generated_body(func):
             while lines[i] != "}":
                 out.append(lines[i])
                 i += 1
-            return out
+            return fold_register_locals(out)
     raise SystemExit(f"sub_{func}: not in generated/default")
 
 

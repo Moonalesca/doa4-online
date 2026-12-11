@@ -13,9 +13,13 @@ Run: python tests/tools/test_stage_tiers_copies.py
 import glob
 import os
 import re
+import sys
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+from generated_bodies import fold_register_locals  # noqa: E402
+
 SRC = os.path.join(ROOT, "src")
 GENERATED = os.path.join(ROOT, "generated", "default")
 COPIES = os.path.join(SRC, "doa4_stage_tiers_copies.cpp")
@@ -49,7 +53,7 @@ def load_generated_bodies(names):
             if fn in names:
                 start = m.start()
                 nxt = txt.find("\nDEFINE_REX_FUNC(", start + 10)
-                bodies[fn] = (txt[start:nxt] if nxt != -1 else txt[start:]).rstrip().splitlines()
+                bodies[fn] = fold_register_locals((txt[start:nxt] if nxt != -1 else txt[start:]).rstrip().splitlines())
     return bodies
 
 

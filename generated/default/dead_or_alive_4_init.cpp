@@ -16,11 +16,11 @@ const rex::ppc::PPCImage kPPCImageConfig = {
 
     .codegen_flags = {
         .skip_lr = false,
-        .ctr_as_local = false,
-        .xer_as_local = false,
-        .reserved_as_local = false,
+        .ctr_as_local = true,
+        .xer_as_local = true,
+        .reserved_as_local = true,
         .skip_msr = false,
-        .cr_as_local = false,
+        .cr_as_local = true,
         .non_argument_as_local = false,
         .non_volatile_as_local = false,
     },
