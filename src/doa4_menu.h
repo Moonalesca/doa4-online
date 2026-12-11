@@ -185,6 +185,7 @@ struct MenuHost {
   std::filesystem::path game_files;
   bool game_files_from_command_line = false;
   std::filesystem::path user_data;  // saves and the shader cache
+  bool user_data_from_command_line = false;
   std::function<void()> change_game_files;
   bool can_move_portable = false;
   std::function<std::string()> move_portable;

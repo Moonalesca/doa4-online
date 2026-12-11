@@ -2554,18 +2554,6 @@ void MenuDialog::DrawGameTab() {
   // Each section has its own ID scope: the video and speakers parts both have a "Restart now" button, and both show when a
   // render scale and a speakers choice are pending (ImGui's ID-conflict highlight). Wrapping at the call keeps every return
   // path of a section balanced.
-  if (ImGui::CollapsingHeader("Video", ImGuiTreeNodeFlags_DefaultOpen)) {
-    ImGui::PushID("video");
-    DrawVideoSettings();
-    ImGui::PopID();
-    ImGui::Spacing();
-  }
-  if (ImGui::CollapsingHeader("Audio", ImGuiTreeNodeFlags_DefaultOpen)) {
-    ImGui::PushID("speakers");
-    DrawSpeakerSettings();
-    ImGui::PopID();
-    ImGui::Spacing();
-  }
   if (ImGui::CollapsingHeader("General", ImGuiTreeNodeFlags_DefaultOpen)) {
     ImGui::SeparatorText("Language");
     ImGui::PushID("language");
@@ -2585,6 +2573,18 @@ void MenuDialog::DrawGameTab() {
       DrawPlayerNameSettings();
       ImGui::PopID();
     }
+    ImGui::Spacing();
+  }
+  if (ImGui::CollapsingHeader("Audio", ImGuiTreeNodeFlags_DefaultOpen)) {
+    ImGui::PushID("speakers");
+    DrawSpeakerSettings();
+    ImGui::PopID();
+    ImGui::Spacing();
+  }
+  if (ImGui::CollapsingHeader("Video", ImGuiTreeNodeFlags_DefaultOpen)) {
+    ImGui::PushID("video");
+    DrawVideoSettings();
+    ImGui::PopID();
     ImGui::Spacing();
   }
   if (ImGui::CollapsingHeader("Files & Saves", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -2623,7 +2623,46 @@ void MenuDialog::DrawGameTab() {
     }
     ImGui::TextDisabled("%s", kGameFilesNote);
     ImGui::SeparatorText("Saves");
+    const std::filesystem::path raw_saved_ud = PathFromUtf8(rex::cvar::Query<std::string>("doa4_user_data"));
+    const std::filesystem::path resolved_saved_ud = portable::ResolveSavedPath(host_.exe_dir, raw_saved_ud);
+    const std::filesystem::path normalized_ud_now =
+        host_.user_data.empty() ? host_.user_data : host_.user_data.lexically_normal();
+    const std::filesystem::path normalized_ud_saved =
+        resolved_saved_ud.empty() ? resolved_saved_ud : resolved_saved_ud.lexically_normal();
+    const bool ud_pending = !host_.user_data_from_command_line && !normalized_ud_saved.empty() &&
+                            normalized_ud_saved != normalized_ud_now;
+    const bool session_locked = Locked(online_view::Control::kGameChange);
+    const bool doa2u_busy = host_.doa2u_import && host_.doa2u_import->busy();
+    const bool doa3_busy = host_.doa3_import && host_.doa3_import->busy();
+    const bool suits_busy = host_.suits_import && host_.suits_import->busy();
+    const bool saves_change_disabled =
+        host_.user_data_from_command_line || session_locked || doa2u_busy || doa3_busy || suits_busy;
     ImGui::TextWrapped("%s", Utf8(host_.user_data).c_str());
+    if (host_.user_data_from_command_line) {
+      ImGui::TextWrapped("%s", "Chosen on the command line (--user_data_root).");
+    } else if (ud_pending) {
+      ImGui::TextWrapped("Next start: %s", Utf8(normalized_ud_saved).c_str());
+    }
+    ImGui::BeginDisabled(saves_change_disabled);
+    if (ImGui::Button("Change...##saves")) {
+      const auto log_fn = [](const std::string& line) { REXLOG_INFO("{}", line); };
+      if (!online_view::Refuse(online_view::Control::kGameChange, SessionLocked(), "change save folder", &status_,
+                               log_fn) &&
+          !online_view::RefuseRelaunch(doa2u_busy, "change save folder", &status_, log_fn, doa3_busy) &&
+          !suits_busy) {
+        void* hwnd = host_.dialog_owner;
+        const std::filesystem::path start_dir = ud_pending ? normalized_ud_saved : host_.user_data;
+        host_.defer([this, hwnd, start_dir] {
+          if (std::optional<std::filesystem::path> chosen =
+                  photo::PickFolder(hwnd, start_dir, L"Dead or Alive 4 - choose the save data folder")) {
+            const std::string text = portable::FormatSavedPath(host_.exe_dir, *chosen);
+            SaveThenSet("doa4_user_data", text, true);
+          }
+        });
+      }
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
     ImGui::BeginDisabled(host_.user_data.empty());
     if (ImGui::Button("Open folder##saves")) {
       host_.defer([close = host_.close_menu, dir = host_.user_data] {
@@ -2632,11 +2671,16 @@ void MenuDialog::DrawGameTab() {
       });
     }
     ImGui::EndDisabled();
+    if (ud_pending) {
+      ImGui::SameLine();
+      ImGui::BeginDisabled(session_locked || doa2u_busy || doa3_busy || suits_busy);
+      if (ImGui::Button("Restart now##saves")) {
+        Restart(online_view::Control::kUpdateRestart);
+      }
+      ImGui::EndDisabled();
+    }
+    ImGui::TextDisabled("%s", "Takes effect on next start. Existing save files are not moved.");
     if (host_.can_move_portable && host_.move_portable) {
-      const bool session_locked = Locked(online_view::Control::kGameChange);
-      const bool doa2u_busy = host_.doa2u_import && host_.doa2u_import->busy();
-      const bool doa3_busy = host_.doa3_import && host_.doa3_import->busy();
-      const bool suits_busy = host_.suits_import && host_.suits_import->busy();
       const bool move_disabled = session_locked || doa2u_busy || doa3_busy || suits_busy;
       ImGui::Spacing();
       ImGui::BeginDisabled(move_disabled);

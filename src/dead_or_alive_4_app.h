@@ -3323,6 +3323,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     host.game_files = game_files_;
     host.game_files_from_command_line = game_files_from_command_line_;
     host.user_data = UserData();
+    host.user_data_from_command_line = (user_data_source_ == doa4::gamefiles::UserDataSource::kCommandLine);
     host.change_game_files = [this] { ChangeGameFiles(); };
     {
       doa4::portable::MergePlanInputs pin;

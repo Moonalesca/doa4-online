@@ -1,7 +1,7 @@
 // Pure per-character Costume Set Filter module (no Windows or SDK/rex headers).
 //
 // Lets players press Left/Right on character costume select (state 2) to filter a character's
-// costume list by source set: ALL -> DOA4 -> DOA2U -> DOA3 -> DOAX2 -> ALL (only showing sets
+// costume list by source set: ALL -> DOA2U -> DOA3 -> DOA4 -> DOAX2 -> ALL (only showing sets
 // that actually have costumes for that character, and hiding the filter entirely when a character
 // has only one set). While filtered, Up/Down and the appended RANDOM costume slot operate strictly
 // within the active set while guest memory (struct[112 + charId] and struct+44) always holds the
@@ -56,7 +56,7 @@ struct Catalog {
   bool HasMultipleCategories(int character, uint32_t actual_count) const;
 
   // Ordered cycle of categories for `character` within `[0, actual_count)`:
-  // [kAll, kDoa4?, kDoa2u?, kDoa3?, kDoax2?] when HasMultipleCategories is true, else [kAll].
+  // [kAll, kDoa2u?, kDoa3?, kDoa4?, kDoax2?] when HasMultipleCategories is true, else [kAll].
   std::vector<Category> AvailableCategories(int character, uint32_t actual_count) const;
 
   // Sorted real costume indices in `[0, actual_count)` belonging to `category` (or all of
@@ -83,12 +83,15 @@ struct Catalog {
   Category StepCategory(int character, uint32_t actual_count, Category current, int delta) const;
 
   // Chooses the real guest costume index to highlight immediately after switching to `target`:
-  // - If `current_real` is a real costume (not RANDOM) that already belongs to `target`, keeps it.
+  // - If `remembered_real` is set (the player's last cursor in `target` on this character) and is
+  //   still valid in `target` (either RANDOM, or a non-duplicate costume in `target`), restores it.
+  // - Else if `current_real` is a real costume (not RANDOM) that already belongs to `target`, keeps it.
   // - Otherwise chooses the first costume in `target` (skipping duplicates if `is_duplicate` is
   //   provided and a non-duplicate exists).
   uint32_t LandingCostumeForCategory(int character, uint32_t actual_count, uint32_t unfiltered_list_count,
                                      Category target, bool random_slot_enabled, uint32_t current_real,
-                                     const std::function<bool(uint8_t)>& is_duplicate = {}) const;
+                                     const std::function<bool(uint8_t)>& is_duplicate = {},
+                                     std::optional<uint32_t> remembered_real = std::nullopt) const;
 
   // Steps Up (-1) or Down (+1) inside a filtered category's list (+ RANDOM row when enabled),
   // wrapping both ways and skipping duplicate real costumes when `is_duplicate` is provided
@@ -115,6 +118,7 @@ bool AnyFilteredCharacters();
 struct PlayerState {
   Category category = Category::kAll;
   int character = -1;
+  std::array<std::optional<uint32_t>, kCategoryCount> saved_cursor{};
 };
 using Players = std::array<PlayerState, kPlayers>;
 

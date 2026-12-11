@@ -99,14 +99,14 @@ void TestCatalogCategoriesAndOrder() {
   const Catalog cat = BuildSampleCatalog();
   CHECK(cat.any_multi_category);
 
-  // Kasumi: ALL -> DOA4 -> DOA2U -> DOA3 -> DOAX2
+  // Kasumi: ALL -> DOA2U -> DOA3 -> DOA4 -> DOAX2
   CHECK(cat.HasMultipleCategories(5, 15));
   const auto k_avail = cat.AvailableCategories(5, 15);
   CHECK(k_avail.size() == 5);
   CHECK(k_avail[0] == Category::kAll);
-  CHECK(k_avail[1] == Category::kDoa4);
-  CHECK(k_avail[2] == Category::kDoa2u);
-  CHECK(k_avail[3] == Category::kDoa3);
+  CHECK(k_avail[1] == Category::kDoa2u);
+  CHECK(k_avail[2] == Category::kDoa3);
+  CHECK(k_avail[3] == Category::kDoa4);
   CHECK(k_avail[4] == Category::kDoax2);
 
   // Lei Fang: ALL -> DOA4 -> DOAX2 (no DOA2U / DOA3)
@@ -130,19 +130,19 @@ void TestCatalogCategoriesAndOrder() {
 void TestCategorySteppingAndWrap() {
   const Catalog cat = BuildSampleCatalog();
 
-  // Right wrap on Kasumi: ALL -> DOA4 -> DOA2U -> DOA3 -> DOAX2 -> ALL
+  // Right wrap on Kasumi: ALL -> DOA2U -> DOA3 -> DOA4 -> DOAX2 -> ALL
   Category c = Category::kAll;
-  c = cat.StepCategory(5, 15, c, +1); CHECK(c == Category::kDoa4);
   c = cat.StepCategory(5, 15, c, +1); CHECK(c == Category::kDoa2u);
   c = cat.StepCategory(5, 15, c, +1); CHECK(c == Category::kDoa3);
+  c = cat.StepCategory(5, 15, c, +1); CHECK(c == Category::kDoa4);
   c = cat.StepCategory(5, 15, c, +1); CHECK(c == Category::kDoax2);
   c = cat.StepCategory(5, 15, c, +1); CHECK(c == Category::kAll);
 
-  // Left wrap on Kasumi: ALL -> DOAX2 -> DOA3 -> DOA2U -> DOA4 -> ALL
+  // Left wrap on Kasumi: ALL -> DOAX2 -> DOA4 -> DOA3 -> DOA2U -> ALL
   c = cat.StepCategory(5, 15, c, -1); CHECK(c == Category::kDoax2);
+  c = cat.StepCategory(5, 15, c, -1); CHECK(c == Category::kDoa4);
   c = cat.StepCategory(5, 15, c, -1); CHECK(c == Category::kDoa3);
   c = cat.StepCategory(5, 15, c, -1); CHECK(c == Category::kDoa2u);
-  c = cat.StepCategory(5, 15, c, -1); CHECK(c == Category::kDoa4);
   c = cat.StepCategory(5, 15, c, -1); CHECK(c == Category::kAll);
 
   // Single-category character always stays on ALL
@@ -182,6 +182,13 @@ void TestFilteredMappingAndNavigation() {
   // Duplicate avoidance on landing: if 8 is taken, land on 9
   CHECK(cat.LandingCostumeForCategory(5, actual, unfiltered_list, Category::kDoa2u, true, 0,
                                       [](uint8_t c) { return c == 8; }) == 9);
+  // Per-category cursor memory: returning to DOA2U restores remembered costume (9) instead of resetting to 8
+  CHECK(cat.LandingCostumeForCategory(5, actual, unfiltered_list, Category::kDoa2u, true, 10, {}, 9u) == 9);
+  // Remembered RANDOM cursor is restored too
+  CHECK(cat.LandingCostumeForCategory(5, actual, unfiltered_list, Category::kDoa2u, true, 10, {}, 15u) == 15);
+  // If remembered costume is now taken as duplicate, falls back to first non-duplicate (8)
+  CHECK(cat.LandingCostumeForCategory(5, actual, unfiltered_list, Category::kDoa2u, true, 10,
+                                      [](uint8_t c) { return c == 9; }, 9u) == 8);
 
   // Up/Down stepping inside DOA2U (8, 9, RANDOM=15):
   uint32_t cur = 8;
@@ -208,17 +215,22 @@ void TestPlayerResetAndCharacterSync() {
   Players players{};
   SyncCharacter(players, 0, 5);
   players[0].category = Category::kDoa2u;
-  SyncCharacter(players, 0, 5);  // same character keeps active category
+  players[0].saved_cursor[size_t(Category::kDoa2u)] = 9u;
+  SyncCharacter(players, 0, 5);  // same character keeps active category & saved cursors
   CHECK(players[0].category == Category::kDoa2u);
+  CHECK(players[0].saved_cursor[size_t(Category::kDoa2u)] == 9u);
 
-  SyncCharacter(players, 0, 12);  // switching characters resets to ALL
+  SyncCharacter(players, 0, 12);  // switching characters resets to ALL & clears saved cursors
   CHECK(players[0].category == Category::kAll);
   CHECK(players[0].character == 12);
+  CHECK(!players[0].saved_cursor[size_t(Category::kDoa2u)].has_value());
 
   players[0].category = Category::kDoax2;
+  players[0].saved_cursor[size_t(Category::kDoax2)] = 13u;
   ResetPlayer(players, 0);
   CHECK(players[0].category == Category::kAll);
   CHECK(players[0].character == -1);
+  CHECK(!players[0].saved_cursor[size_t(Category::kDoax2)].has_value());
 }
 
 void TestScopedRandomCostume() {

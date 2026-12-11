@@ -369,10 +369,12 @@ REX_HOOK_RAW(sub_82525200) {
           cf::PlayerState& ps = cf::LivePlayers()[size_t(player)];
           const cf::Category next_cat = catalog.StepCategory(int(character), actual_count, ps.category, horiz);
           if (next_cat != ps.category) {
-            ps.category = next_cat;
             const uint32_t cur_real = base[s + sel::kCursorCostumeOffset + character];
+            ps.saved_cursor[size_t(ps.category)] = cur_real;
+            ps.category = next_cat;
             const uint32_t new_real = catalog.LandingCostumeForCategory(
-                int(character), actual_count, unfiltered_list_count, next_cat, random_enabled, cur_real, is_dup);
+                int(character), actual_count, unfiltered_list_count, next_cat, random_enabled, cur_real, is_dup,
+                ps.saved_cursor[size_t(next_cat)]);
             apply_costume_and_preview(new_real);
             return;
           }

@@ -106,9 +106,9 @@ std::vector<Category> Catalog::AvailableCategories(int character, uint32_t actua
   if (distinct < 2) return out;
 
   static constexpr std::array<Category, 4> kOrder = {
-      Category::kDoa4,
       Category::kDoa2u,
       Category::kDoa3,
+      Category::kDoa4,
       Category::kDoax2,
   };
   for (Category c : kOrder) {
@@ -182,9 +182,23 @@ Category Catalog::StepCategory(int character, uint32_t actual_count, Category cu
 
 uint32_t Catalog::LandingCostumeForCategory(int character, uint32_t actual_count, uint32_t unfiltered_list_count,
                                             Category target, bool random_slot_enabled, uint32_t current_real,
-                                            const std::function<bool(uint8_t)>& is_duplicate) const {
+                                            const std::function<bool(uint8_t)>& is_duplicate,
+                                            std::optional<uint32_t> remembered_real) const {
   const std::vector<uint8_t> list = FilteredCostumes(character, actual_count, target);
   if (list.empty()) return 0u;
+
+  if (remembered_real.has_value()) {
+    const uint32_t rem = *remembered_real;
+    if (IsRandomCursorLocal(rem, unfiltered_list_count, random_slot_enabled)) {
+      return rem;
+    }
+    for (uint8_t cos : list) {
+      if (uint32_t(cos) == rem) {
+        if (!is_duplicate || !is_duplicate(cos)) return rem;
+        break;
+      }
+    }
+  }
 
   const bool on_random = IsRandomCursorLocal(current_real, unfiltered_list_count, random_slot_enabled);
   if (!on_random) {
@@ -305,6 +319,7 @@ void SyncCharacter(Players& players, int player, int character) {
   if (p.character != character) {
     p.character = character;
     p.category = Category::kAll;
+    p.saved_cursor.fill(std::nullopt);
   }
 }
 
