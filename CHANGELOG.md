@@ -11,6 +11,9 @@
 - **Direct GekkoNet transport path (`DOA4_DIRECT_NET=0` to disable):** Sends and drains non-blocking GekkoNet UDP packets directly on the game thread when the network simulator is off and reuses scratch packet buffers, cutting one-way transport latency by ~49-58% (`19.5-21.2 -> 10.3-10.5 us` median, `65-69 -> 29-33 us` p99) and transport heap allocations per packet by ~98% (`5.07 -> 0.10`).
 - **Bit-exact native cloth-collision kernels (`DOA4_NATIVE_CLOTH=0` to disable):** Replaced the five hottest cloth-collision guest functions (`0x8235D4A0`, `0x82364700`, `0x82361E58`, `0x82366CC0`, `0x82358698`) with bit-exact native C++ implementations verified byte-for-byte across 211 million real calls and all 7 scripted fights (51,609 frames, 0 mismatches), cutting worker CPU cycles by 19.9-29.0% and total process CPU by 7.3-9.6%.
 
+### Fixed
+- **Intermittent online start-up desync (`0x834C2020` / `stage_HazardBodyPoolT30`):** Zeroed all non-preserved 64-bit guest thread registers (`r0-r31`, `ctr`, `reserved`, `f0-f31`) at `xstart` and `XapiThreadStartup` so uninitialized upper bytes of `PPCRegister` (host heap garbage left by `union Register` aggregate zero-init) can no longer spill through the CRT stack into `.data` and desync online matches (`0/31` dirty boots vs `2/30` baseline).
+
 ## 0.4.27 (2026-12-11)
 
 ### Added
