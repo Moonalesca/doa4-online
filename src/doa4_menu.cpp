@@ -1977,7 +1977,7 @@ void MenuDialog::DrawDoa2uImport() {
   doa2u_import::DrawHooks hooks;
   hooks.defer = GuardedDefer();
   hooks.start_import = [this] { StartDoa2uImport(); };
-  hooks.import_label = "Import DOA2U costumes...";
+  hooks.import_label = "Import DOA2U (NTSC) costumes...";
   hooks.restart = [this] { Restart(online_view::Control::kUpdateRestart); };  // the session lock applies as for the update's
   hooks.enabled = Doa2uImportEnabled(&hooks.disabled_text);
   if (!info.swap_problem.empty()) hooks.notes.push_back(info.swap_problem);
@@ -2032,7 +2032,7 @@ void MenuDialog::DrawDoa3Import() {
   doa3_import::DrawHooks hooks;
   hooks.defer = GuardedDefer();
   hooks.start_import = [this] { StartDoa3Import(); };
-  hooks.import_label = "Import DOA3 costumes...";
+  hooks.import_label = "Import DOA3 (Japan) costumes...";
   hooks.restart = [this] { Restart(online_view::Control::kUpdateRestart); };  // the session lock applies as for the update's
   hooks.enabled = Doa3ImportEnabled(&hooks.disabled_text);
   if (!info.swap_problem.empty()) hooks.notes.push_back(info.swap_problem);

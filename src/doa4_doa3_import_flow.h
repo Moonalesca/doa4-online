@@ -43,7 +43,7 @@ using doa2u_import::SteadySeconds;
 
 // ---- Fixed copy -----------------------------------------------------------------------------------------------------
 inline constexpr std::string_view kSectionTitle =
-    "DOA3 costumes (optional): needs your own copy of Dead or Alive 3";
+    "DOA3 (Japan) costumes (optional): needs your own copy of Dead or Alive 3 (Japan)";
 inline constexpr std::string_view kReadyLine =
     "The DOA3 costumes are ready. They are put in place when the game next starts.";
 inline constexpr std::string_view kRestartLine = "Restart the game to use them.";

@@ -474,7 +474,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (doa2u_flow_) return doa2u_flow_.get();
     doa4::doa2u_import::Effects fx;
     fx.pick_iso = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
-      return doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive 2 Ultimate disc image");
+      return doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive 2 Ultimate (NTSC) disc image");
     };
     fx.pick_folder = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
       return doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the DOA2U folder");
@@ -608,7 +608,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (doa3_flow_) return doa3_flow_.get();
     doa4::doa3_import::Effects fx;
     fx.pick_iso = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
-      return doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive 3 disc image");
+      return doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive 3 (Japan) disc image");
     };
     fx.pick_folder = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
       return doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the DOA3 folder");

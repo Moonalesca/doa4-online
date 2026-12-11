@@ -406,7 +406,7 @@ static fs::path LogOf(const Env& e) { return e.ud / "costumes_work" / "doa3-impo
 
 static void TestTexts() {
   g_row = "texts";
-  CHECK(kSectionTitle == "DOA3 costumes (optional): needs your own copy of Dead or Alive 3");
+  CHECK(kSectionTitle == "DOA3 (Japan) costumes (optional): needs your own copy of Dead or Alive 3 (Japan)");
   CHECK(kReadyLine == "The DOA3 costumes are ready. They are put in place when the game next starts.");
   CHECK(kRestartLine == "Restart the game to use them.");
   CHECK(kCancelledLine == "Import cancelled. Nothing was changed.");

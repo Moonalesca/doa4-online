@@ -450,7 +450,7 @@ static fs::path LogOf(const Env& e) { return e.ud / "costumes_work" / "doa2u-imp
 // constraints.md "Exact player texts", copied here as literals (the rows below compare against the constants).
 static void TestTexts() {
   g_row = "texts";
-  CHECK(kSectionTitle == "DOA2U costumes (optional): needs your own copy of Dead or Alive 2 Ultimate");
+  CHECK(kSectionTitle == "DOA2U (NTSC) costumes (optional): needs your own NTSC copy of Dead or Alive 2 Ultimate");
   CHECK(kReadyLine == "The DOA2U costumes are ready. They are put in place when the game next starts.");
   CHECK(kRestartLine == "Restart the game to use them.");
   CHECK(kCancelledLine == "Import cancelled. Nothing was changed.");
