@@ -2075,6 +2075,333 @@ def _materialize_bone2_seam_copies(xb, cb, xpr, cat):
         struct.pack_into("<I", cb, j["offset"] + 16, 0)
 
 
+
+def _dxt1_rgb565_to_rgb888(c565):
+    """Expand uint16 RGB565 array to float32 `(..., 3)` in `[0, 255]` matching Xbox DXT1 decode."""
+    import numpy as np
+
+    r = ((c565 >> 11) & 31).astype(np.int32)
+    g = ((c565 >> 5) & 63).astype(np.int32)
+    b = (c565 & 31).astype(np.int32)
+    r8 = (r << 3) | (r >> 2)
+    g8 = (g << 2) | (g >> 4)
+    b8 = (b << 3) | (b >> 2)
+    return np.stack([r8, g8, b8], axis=-1).astype(np.float32)
+
+
+def _dxt1_rgb888_to_rgb565(rgb):
+    """Quantize `(..., 3)` float32 RGB in `[0, 255]` to uint16 RGB565."""
+    import numpy as np
+
+    r = np.clip(np.round(rgb[..., 0] * (31.0 / 255.0)), 0, 31).astype(np.uint16)
+    g = np.clip(np.round(rgb[..., 1] * (63.0 / 255.0)), 0, 63).astype(np.uint16)
+    b = np.clip(np.round(rgb[..., 2] * (31.0 / 255.0)), 0, 31).astype(np.uint16)
+    return (r << 11) | (g << 5) | b
+
+
+def _decode_dxt1_rgba(raw, width, height):
+    """Decode opaque/1-bit-alpha DXT1 bytes into a `(height, width, 4)` uint8 RGBA NumPy array."""
+    import numpy as np
+
+    bw = (width + 3) // 4
+    bh = (height + 3) // 4
+    dt = np.dtype([("c0", "<u2"), ("c1", "<u2"), ("bits", "<u4")])
+    blks = np.frombuffer(raw, dtype=dt, count=bw * bh)
+    c0 = blks["c0"]
+    c1 = blks["c1"]
+    bits = blks["bits"]
+
+    p0 = _dxt1_rgb565_to_rgb888(c0)
+    p1 = _dxt1_rgb565_to_rgb888(c1)
+    opaque = (c0 > c1)[:, None]
+    p2 = np.where(opaque, np.floor((2.0 * p0 + p1 + 1.0) / 3.0), np.floor((p0 + p1) * 0.5))
+    p3 = np.where(opaque, np.floor((p0 + 2.0 * p1 + 1.0) / 3.0), 0.0)
+    a3 = np.where(c0 > c1, np.float32(255.0), np.float32(0.0))
+
+    pal = np.empty((bw * bh, 4, 4), dtype=np.uint8)
+    pal[:, 0, :3] = p0.astype(np.uint8)
+    pal[:, 1, :3] = p1.astype(np.uint8)
+    pal[:, 2, :3] = p2.astype(np.uint8)
+    pal[:, 3, :3] = p3.astype(np.uint8)
+    pal[:, 0:3, 3] = 255
+    pal[:, 3, 3] = a3.astype(np.uint8)
+
+    shifts = (np.arange(16, dtype=np.uint32) * 2)[None, :]
+    idx = (bits[:, None] >> shifts) & np.uint32(3)
+    pixels = pal[np.arange(bw * bh)[:, None], idx]
+    img = pixels.reshape(bh, bw, 4, 4, 4).transpose(0, 2, 1, 3, 4).reshape(bh * 4, bw * 4, 4)
+    return img[:height, :width].copy()
+
+
+def _encode_dxt1_blocks(blocks_rgb):
+    """Deterministically encode `(N, 16, 3)` float32 RGB blocks in `[0, 255]` to opaque 4-color DXT1."""
+    import numpy as np
+
+    n = blocks_rgb.shape[0]
+    if n == 0:
+        return b""
+
+    mean = blocks_rgb.mean(axis=1, keepdims=True)
+    centered = blocks_rgb - mean
+    axis = blocks_rgb.max(axis=1) - blocks_rgb.min(axis=1)
+    norm = np.linalg.norm(axis, axis=1, keepdims=True)
+    cov = np.einsum("npi,npj->nij", centered, centered)
+    v = np.where(norm > 1e-4, axis / np.maximum(norm, 1e-4), np.array([[1.0, 1.0, 1.0]], dtype=np.float32))
+    for _ in range(4):
+        v_next = np.einsum("nij,nj->ni", cov, v)
+        vn = np.linalg.norm(v_next, axis=1, keepdims=True)
+        v = np.where(vn > 1e-6, v_next / np.maximum(vn, 1e-6), v)
+
+    proj = np.einsum("npi,ni->np", centered, v)
+    idx_n = np.arange(n)
+    ep0 = blocks_rgb[idx_n, np.argmax(proj, axis=1)].copy()
+    ep1 = blocks_rgb[idx_n, np.argmin(proj, axis=1)].copy()
+    inset = (ep0 - ep1) * (1.0 / 16.0)
+    ep0 = np.clip(ep0 - inset, 0.0, 255.0)
+    ep1 = np.clip(ep1 + inset, 0.0, 255.0)
+
+    weights = np.array([1.0, 0.0, 2.0 / 3.0, 1.0 / 3.0], dtype=np.float32)
+    for _ in range(3):
+        c0_16 = _dxt1_rgb888_to_rgb565(ep0)
+        c1_16 = _dxt1_rgb888_to_rgb565(ep1)
+        swap = c0_16 < c1_16
+        c0_16, c1_16 = np.where(swap, c1_16, c0_16), np.where(swap, c0_16, c1_16)
+        p0 = _dxt1_rgb565_to_rgb888(c0_16)
+        p1 = _dxt1_rgb565_to_rgb888(c1_16)
+        pal = np.stack([p0, p1, (2.0 * p0 + p1) / 3.0, (p0 + 2.0 * p1) / 3.0], axis=1)
+        diff = blocks_rgb[:, :, None, :] - pal[:, None, :, :]
+        best = np.argmin((diff * diff).sum(axis=-1), axis=-1)
+
+        a = weights[best]
+        b = 1.0 - a
+        aa = (a * a).sum(axis=1)
+        bb = (b * b).sum(axis=1)
+        ab = (a * b).sum(axis=1)
+        det = aa * bb - ab * ab
+        ax = np.einsum("np,npc->nc", a, blocks_rgb)
+        bx = np.einsum("np,npc->nc", b, blocks_rgb)
+        valid = det > 1e-4
+        det_safe = np.where(valid, det, 1.0)[:, None]
+        ep0 = np.where(valid[:, None], np.clip((bb[:, None] * ax - ab[:, None] * bx) / det_safe, 0.0, 255.0), ep0)
+        ep1 = np.where(valid[:, None], np.clip((aa[:, None] * bx - ab[:, None] * ax) / det_safe, 0.0, 255.0), ep1)
+
+    c0_16 = _dxt1_rgb888_to_rgb565(ep0)
+    c1_16 = _dxt1_rgb888_to_rgb565(ep1)
+    swap = c0_16 < c1_16
+    c0_16, c1_16 = np.where(swap, c1_16, c0_16), np.where(swap, c0_16, c1_16)
+    eq = c0_16 == c1_16
+    p0 = _dxt1_rgb565_to_rgb888(c0_16)
+    p1 = _dxt1_rgb565_to_rgb888(c1_16)
+    pal = np.stack([p0, p1, (2.0 * p0 + p1) / 3.0, (p0 + 2.0 * p1) / 3.0], axis=1)
+    diff = blocks_rgb[:, :, None, :] - pal[:, None, :, :]
+    best = np.argmin((diff * diff).sum(axis=-1), axis=-1).astype(np.uint32)
+    best = np.where(eq[:, None], np.uint32(0), best)
+
+    shifts = (np.arange(16, dtype=np.uint32) * 2)[None, :]
+    bits = np.bitwise_or.reduce(best << shifts, axis=1)
+    out = np.empty((n,), dtype=np.dtype([("c0", "<u2"), ("c1", "<u2"), ("bits", "<u4")]))
+    out["c0"] = c0_16
+    out["c1"] = c1_16
+    out["bits"] = bits
+    return out.tobytes()
+
+
+def _encode_dxt1_level(rgba_u8, orig_dxt1_bytes=None, touched_mask=None):
+    """Encode one RGBA mip level to DXT1, preserving untouched 4x4 blocks verbatim when supplied."""
+    import numpy as np
+
+    h, w = rgba_u8.shape[:2]
+    bw, bh = (w + 3) // 4, (h + 3) // 4
+    pw, ph = bw * 4, bh * 4
+    rgb = np.zeros((ph, pw, 3), dtype=np.float32)
+    rgb[:h, :w] = rgba_u8[:, :, :3]
+    if pw > w:
+        rgb[:h, w:] = rgb[:h, w - 1:w]
+    if ph > h:
+        rgb[h:, :] = rgb[h - 1:h, :]
+    blocks = rgb.reshape(bh, 4, bw, 4, 3).transpose(0, 2, 1, 3, 4).reshape(bh * bw, 16, 3)
+
+    if orig_dxt1_bytes is None or touched_mask is None:
+        return _encode_dxt1_blocks(blocks)
+
+    tmask = np.zeros((ph, pw), dtype=bool)
+    tmask[:h, :w] = touched_mask
+    blk_touched = tmask.reshape(bh, 4, bw, 4).any(axis=(1, 3)).reshape(bh * bw)
+    if blk_touched.all():
+        return _encode_dxt1_blocks(blocks)
+    out = bytearray(orig_dxt1_bytes)
+    dirty_idx = np.nonzero(blk_touched)[0]
+    if len(dirty_idx) > 0:
+        encoded = _encode_dxt1_blocks(blocks[dirty_idx])
+        for k, bi in enumerate(dirty_idx):
+            out[bi * 8:bi * 8 + 8] = encoded[k * 8:k * 8 + 8]
+    return bytes(out)
+
+
+def _write_dxt1_with_mipmaps(xb, tex, rgba_u8, touched_mask):
+    """Write modified level-0 RGBA and cleanly regenerated mipmaps back into `xb` at `tex.data_offset`."""
+    import numpy as np
+
+    at = tex.data_offset
+    w, h = tex.width, tex.height
+    try:
+        from PIL import Image
+    except ImportError:
+        Image = None
+
+    for level in range(tex.mipmaps):
+        lw, lh = max(1, w >> level), max(1, h >> level)
+        byte_len = ((lw + 3) // 4) * ((lh + 3) // 4) * 8
+        if level == 0:
+            orig_bytes = bytes(xb[at:at + byte_len])
+            enc = _encode_dxt1_level(rgba_u8, orig_dxt1_bytes=orig_bytes, touched_mask=touched_mask)
+        else:
+            if Image is not None:
+                resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+                mip_arr = np.asarray(Image.fromarray(rgba_u8, "RGBA").resize((lw, lh), resample), dtype=np.uint8)
+            else:
+                step_y = max(1, h // lh)
+                step_x = max(1, w // lw)
+                mip_arr = (
+                    rgba_u8[:lh * step_y, :lw * step_x]
+                    .reshape(lh, step_y, lw, step_x, 4)
+                    .mean(axis=(1, 3))
+                    .round()
+                    .astype(np.uint8)
+                )
+            enc = _encode_dxt1_level(mip_arr)
+        xb[at:at + byte_len] = enc
+        at += byte_len
+
+
+def _apply_kas10_modesty_texture(xb, xpr):
+    """Paint deterministic matte warm beige pasties and panties onto DOA3 `kas10` torso textures.
+
+    DOA3 `kas10` maps the torso (`obj[1]` chest, `obj[41]` waist, `obj[6]` pelvis, `obj[24]` neck)
+    onto two 128x256 DXT1 textures: `tex[23]` (front) and `tex[22]` (back).
+    - Pasties center on the exact 15-valence nipple poles (`vi=44` at `(22.8, 76.4)` and `vi=4` at
+      `(104.2, 77.4)` on `tex[23]`).
+    - Panties wrap seamlessly across the front/back hip side seams (`y=178.0` waistband, `y=197.0`
+      outer leg opening) and crotch gusset (`y=254..255`).
+    """
+    import numpy as np
+
+    if len(xpr.textures) <= 23:
+        return
+    tex_back = xpr.textures[22]
+    tex_front = xpr.textures[23]
+    for tex in (tex_front, tex_back):
+        if tex.format != 0x0C or tex.width != 128 or tex.height != 256:
+            return
+
+    def _smoothstep(edge0, edge1, x):
+        t = np.clip((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
+
+    h, w = 256, 128
+    xs = np.arange(w, dtype=np.float32) + 0.5
+    ys = np.arange(h, dtype=np.float32) + 0.5
+    gx, gy = np.meshgrid(xs, ys)
+
+    base_beige = np.array([216.0, 184.0, 148.0], dtype=np.float32)   # #D8B894 matte warm beige
+    hem_beige = np.array([188.0, 154.0, 118.0], dtype=np.float32)    # #BC9A76 elastic hem
+    stitch_beige = np.array([164.0, 130.0, 96.0], dtype=np.float32)  # #A48260 subtle edge shadow
+    grain = (((np.floor(gx).astype(np.int32) + np.floor(gy).astype(np.int32)) & 1) * 2 - 1).astype(np.float32) * 1.2
+
+    def _shaded_fabric(orig_rgba, base_col):
+        rgb = orig_rgba[:, :, :3].astype(np.float32)
+        luma = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
+        shade = 0.65 + 0.35 * np.clip(luma / 200.0, 0.78, 1.08)
+        return np.clip(base_col[None, None, :] * shade[:, :, None] + grain[:, :, None], 0.0, 255.0)
+
+    # 1. Front torso (`tex[23]`): matte beige pasties + front panties
+    f_size = (w // 4) * (h // 4) * 8
+    f_orig = _decode_dxt1_rgba(bytes(xb[tex_front.data_offset:tex_front.data_offset + f_size]), w, h)
+    f_out = f_orig.astype(np.float32)
+    f_base = _shaded_fabric(f_orig, base_beige)
+    f_hem = _shaded_fabric(f_orig, hem_beige)
+    f_st = _shaded_fabric(f_orig, stitch_beige)
+
+    pastie_alpha = np.zeros((h, w), dtype=np.float32)
+    pastie_rim = np.zeros((h, w), dtype=np.float32)
+    for cx, cy, rx, ry in (
+        (23.1, 77.2, 11.0, 11.4),
+        (103.9, 78.2, 11.0, 11.4),
+    ):
+        r = np.hypot((gx - cx) / rx, (gy - cy) / ry)
+        a = 1.0 - _smoothstep(0.92, 1.03, r)
+        rim = _smoothstep(0.77, 0.94, r) * a
+        pastie_alpha = np.maximum(pastie_alpha, a)
+        pastie_rim = np.maximum(pastie_rim, rim)
+
+    pastie_col = f_base * (1.0 - 0.55 * pastie_rim[:, :, None]) + f_hem * (0.55 * pastie_rim[:, :, None])
+    f_out[:, :, :3] = f_out[:, :, :3] * (1.0 - pastie_alpha[:, :, None]) + pastie_col * pastie_alpha[:, :, None]
+
+    dx_f = np.abs(gx - 64.0)
+    t_hip_f = np.clip(dx_f / 56.0, 0.0, 1.0)
+    y_waist_f = 185.5 - 7.5 * (0.5 - 0.5 * np.cos(math.pi * t_hip_f))
+
+    front_leg_x = np.array([0.0, 7.5, 11.0, 16.0, 22.0, 29.0, 37.0, 46.0, 55.0, 62.0, 64.0], dtype=np.float32)
+    front_leg_y = np.array([258.0, 256.5, 248.5, 235.5, 221.5, 209.0, 202.0, 198.8, 197.4, 197.0, 196.8], dtype=np.float32)
+    y_bot_f = np.interp(dx_f, front_leg_x, front_leg_y)
+    slope_f = np.interp(dx_f, front_leg_x, np.gradient(front_leg_y, front_leg_x))
+    inv_norm_f = 1.0 / np.sqrt(1.0 + slope_f * slope_f)
+
+    d_waist_f = gy - y_waist_f
+    d_bot_f = (y_bot_f - gy) * inv_norm_f
+    fp_alpha = _smoothstep(-0.75, 0.75, d_waist_f) * _smoothstep(-0.75, 0.75, d_bot_f)
+
+    fp_waist_trim = (1.0 - _smoothstep(2.5, 3.7, d_waist_f)) * fp_alpha
+    fp_waist_line = np.exp(-0.5 * ((d_waist_f - 3.2) / 0.65) ** 2) * fp_alpha
+    not_crotch_f = _smoothstep(7.0, 13.0, dx_f)
+    fp_leg_trim = (1.0 - _smoothstep(2.3, 3.5, d_bot_f)) * fp_alpha * not_crotch_f
+    fp_leg_line = np.exp(-0.5 * ((d_bot_f - 3.0) / 0.65) ** 2) * fp_alpha * not_crotch_f
+
+    fp_trim = np.maximum(fp_waist_trim, fp_leg_trim)
+    fp_line = np.maximum(fp_waist_line, fp_leg_line)
+    fp_col = f_base * (1.0 - fp_trim[:, :, None]) + f_hem * fp_trim[:, :, None]
+    fp_col = fp_col * (1.0 - 0.55 * fp_line[:, :, None]) + f_st * (0.55 * fp_line[:, :, None])
+    f_out[:, :, :3] = f_out[:, :, :3] * (1.0 - fp_alpha[:, :, None]) + fp_col * fp_alpha[:, :, None]
+    f_mask = (pastie_alpha > 0.005) | (fp_alpha > 0.005)
+    _write_dxt1_with_mipmaps(xb, tex_front, np.clip(np.round(f_out), 0, 255).astype(np.uint8), f_mask)
+
+    # 2. Back torso (`tex[22]`): matching back panties seamlessly aligned at hip side seams & crotch
+    b_size = (w // 4) * (h // 4) * 8
+    b_orig = _decode_dxt1_rgba(bytes(xb[tex_back.data_offset:tex_back.data_offset + b_size]), w, h)
+    b_out = b_orig.astype(np.float32)
+    b_base = _shaded_fabric(b_orig, base_beige)
+    b_hem = _shaded_fabric(b_orig, hem_beige)
+    b_st = _shaded_fabric(b_orig, stitch_beige)
+
+    dx_b = np.abs(gx - 64.0)
+    t_hip_b = np.clip(dx_b / 56.0, 0.0, 1.0)
+    y_waist_b = 180.5 - 2.5 * (0.5 - 0.5 * np.cos(math.pi * t_hip_b))
+
+    back_leg_x = np.array([0.0, 14.0, 22.0, 32.0, 44.0, 54.0, 62.0, 64.0], dtype=np.float32)
+    back_leg_y = np.array([258.0, 257.0, 251.5, 243.0, 230.0, 214.0, 197.0, 196.5], dtype=np.float32)
+    y_bot_b = np.interp(dx_b, back_leg_x, back_leg_y)
+    slope_b = np.interp(dx_b, back_leg_x, np.gradient(back_leg_y, back_leg_x))
+    inv_norm_b = 1.0 / np.sqrt(1.0 + slope_b * slope_b)
+
+    d_waist_b = gy - y_waist_b
+    d_bot_b = (y_bot_b - gy) * inv_norm_b
+    bp_alpha = _smoothstep(-0.75, 0.75, d_waist_b) * _smoothstep(-0.75, 0.75, d_bot_b)
+
+    bp_waist_trim = (1.0 - _smoothstep(2.6, 3.8, d_waist_b)) * bp_alpha
+    bp_waist_line = np.exp(-0.5 * ((d_waist_b - 3.3) / 0.65) ** 2) * bp_alpha
+    not_crotch_b = _smoothstep(12.0, 20.0, dx_b)
+    bp_leg_trim = (1.0 - _smoothstep(2.4, 3.6, d_bot_b)) * bp_alpha * not_crotch_b
+    bp_leg_line = np.exp(-0.5 * ((d_bot_b - 3.1) / 0.65) ** 2) * bp_alpha * not_crotch_b
+
+    bp_trim = np.maximum(bp_waist_trim, bp_leg_trim)
+    bp_line = np.maximum(bp_waist_line, bp_leg_line)
+    bp_col = b_base * (1.0 - bp_trim[:, :, None]) + b_hem * bp_trim[:, :, None]
+    bp_col = bp_col * (1.0 - 0.55 * bp_line[:, :, None]) + b_st * (0.55 * bp_line[:, :, None])
+    b_out[:, :, :3] = b_out[:, :, :3] * (1.0 - bp_alpha[:, :, None]) + bp_col * bp_alpha[:, :, None]
+    b_mask = bp_alpha > 0.005
+    _write_dxt1_with_mipmaps(xb, tex_back, np.clip(np.round(b_out), 0, 255).astype(np.uint8), b_mask)
+
+
 def _canonicalize_pair_bytes(xpr_bytes, cat_bytes, pose_mats=None, asset=None):
     """Return `(xpr_canon_bytes, cat_canon_bytes)` normalized to DOA4 bone axes & record tags."""
     import numpy as np
@@ -2099,6 +2426,8 @@ def _canonicalize_pair_bytes(xpr_bytes, cat_bytes, pose_mats=None, asset=None):
     _normalize_tag1_extra_frame_bone(cb, cat)
     _apply_asset_eye_offset(xb, xpr, cat, asset)
     _apply_asset_hair_collider_polish(cb, cat, asset)
+    if (asset or "").lower() == "kas10":
+        _apply_kas10_modesty_texture(xb, xpr)
 
     obj_bone = {}
     for bank in cat.banks:
