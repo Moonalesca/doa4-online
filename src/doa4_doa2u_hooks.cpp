@@ -125,6 +125,16 @@ REX_HOOK_RAW(sub_8241D7F0) {
   if (doa4::source_eyes_hook) doa4::source_eyes_hook(ctx, base, player, slot);
 }
 
+// DOA4 Online's own (DOA2U/DOA3 eye morph fix): model_InitFighterModelFromLoadedSlot(r3 = slot) finishes binding
+// MPV channels (including eye channel 2) after APA[1] was bound by sub_82355340. At exit, sanitize any legacy
+// DOA2U/DOA3 APA[1] entry with req >= 100 that maps to a blink/wink pose back to neutral pose 0.
+REX_HOOK_RAW(sub_823550C8) {
+  if (!doa4::doa2u::Active()) return __imp__sub_823550C8(ctx, base);
+  const uint32_t slot = ctx.r3.u32;
+  __imp__sub_823550C8(ctx, base);
+  if (doa4::source_model_init_hook) doa4::source_model_init_hook(ctx, base, slot);
+}
+
 // DOA4 Online's own (DOA2U fix 4, plan P4 shape B; not the patch's): the neck draw window. APPLY runs before the
 // generated body of sub_82354DB0 (the frame renderer's call after the fight task, before each owner's bone copy and the
 // main draws; sub_82566430 runs before APPLY and its indirect calls are not traced), so the main draws see a

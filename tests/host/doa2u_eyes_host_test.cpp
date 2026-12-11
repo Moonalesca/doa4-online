@@ -297,6 +297,79 @@ void CaseEyesFileParseRefusals() {
   }
 }
 
+void CaseSanitizeEyeMorphApa() {
+  // Synthetic face eye-morph channel matching DOA2U Kasumi's geometry:
+  // 6 vertices: 2 left upper lid (x > 0), 2 right upper lid (x < 0), 2 inner brows.
+  // Poses:
+  //   0: neutral open
+  //   1: blink (both upper lids drop -24 mm)
+  //   2: DOA2U Kasumi req 101 bug (both upper lids drop -24 mm + brows +9.6 mm)
+  //   3: open worried brows (lids 0 mm, brows +9.6 mm)
+  //   4: open angry brows (lids -2.5 mm = ~10% of blink, brows -2.2 mm)
+  //   5: one-eye wink (left lid drops -24 mm, right lid 0 mm)
+  constexpr uint32_t kPoses = 6, kRecs = 6;
+  const std::array<eyes::Vec3, kRecs> base = {{
+      {0.030f, 0.120f, 0.080f},   // left lid 0
+      {0.025f, 0.120f, 0.080f},   // left lid 1
+      {-0.030f, 0.120f, 0.080f},  // right lid 0
+      {-0.025f, 0.120f, 0.080f},  // right lid 1
+      {0.015f, 0.138f, 0.082f},   // left brow
+      {-0.015f, 0.138f, 0.082f},  // right brow
+  }};
+  std::vector<eyes::Vec3> poses(kPoses * kRecs);
+  auto put = [&](uint32_t p, float dl, float dr, float db) {
+    for (uint32_t r = 0; r < kRecs; ++r) poses[p * kRecs + r] = base[r];
+    poses[p * kRecs + 0][1] += dl;
+    poses[p * kRecs + 1][1] += dl;
+    poses[p * kRecs + 2][1] += dr;
+    poses[p * kRecs + 3][1] += dr;
+    poses[p * kRecs + 4][1] += db;
+    poses[p * kRecs + 5][1] += db;
+  };
+  put(0, 0.0f, 0.0f, 0.0f);
+  put(1, -0.024f, -0.024f, 0.0f);
+  put(2, -0.024f, -0.024f, +0.0096f);
+  put(3, 0.0f, 0.0f, +0.0096f);
+  put(4, -0.0025f, -0.0025f, -0.0022f);
+  put(5, -0.024f, 0.0f, 0.0f);
+
+  // Case 1: DOA2U Kasumi / Ayane pattern (101 -> closed, 102 -> open, 103 -> open, 2 -> wink, 1 -> blink)
+  std::vector<eyes::EyeMorphEntry> apa = {
+      {0, 0}, {1, 1}, {2, 5}, {101, 2}, {102, 3}, {103, 4},
+  };
+  const auto res = eyes::SanitizeEyeMorphApa(apa, kPoses, kRecs, poses);
+  CHECK(res.sanitized == 1);
+  CHECK(res.max_lid_ratio > 0.99f && res.max_lid_ratio < 1.01f);
+  CHECK(apa[0].pose == 0);  // neutral preserved
+  CHECK(apa[1].pose == 1);  // blink preserved
+  CHECK(apa[2].pose == 5);  // wink (req 2 < 100) preserved
+  CHECK(apa[3].pose == 0);  // req 101 closed-eye rewritten to neutral 0
+  CHECK(apa[4].pose == 3);  // req 102 open worried preserved
+  CHECK(apa[5].pose == 4);  // req 103 open angry (~10% lid) preserved
+
+  // Idempotent on second call
+  const auto res2 = eyes::SanitizeEyeMorphApa(apa, kPoses, kRecs, poses);
+  CHECK(res2.sanitized == 0);
+
+  // Case 2: DOA3 Tina pattern (req 102 mapped to one-eye wink pose 5)
+  std::vector<eyes::EyeMorphEntry> tina = {{0, 0}, {1, 1}, {2, 1}, {102, 5}};
+  const auto res_tina = eyes::SanitizeEyeMorphApa(tina, kPoses, kRecs, poses);
+  CHECK(res_tina.sanitized == 1);
+  CHECK(tina[1].pose == 1);  // blink preserved
+  CHECK(tina[2].pose == 1);  // req 2 preserved
+  CHECK(tina[3].pose == 0);  // req 102 wink rewritten to 0
+
+  // Case 3: No blink entry -> untouched
+  std::vector<eyes::EyeMorphEntry> no_blink = {{0, 0}, {101, 2}};
+  CHECK(eyes::SanitizeEyeMorphApa(no_blink, kPoses, kRecs, poses).sanitized == 0);
+  CHECK(no_blink[1].pose == 2);
+
+  // Case 4: Size mismatch -> untouched
+  std::vector<eyes::EyeMorphEntry> bad = {{0, 0}, {1, 1}, {101, 2}};
+  CHECK(eyes::SanitizeEyeMorphApa(bad, kPoses, kRecs, std::span<const eyes::Vec3>(poses.data(), 2)).sanitized == 0);
+  CHECK(bad[2].pose == 2);
+}
+
 struct Case {
   const char* name;
   void (*run)();
@@ -308,6 +381,7 @@ const Case kCases[] = {
     {"rows_0_to_2_unchanged", CaseRows0To2Unchanged},
     {"zero_delta_bytes_equal", CaseZeroDeltaBytesEqual},
     {"eyes_file_parse_refusals", CaseEyesFileParseRefusals},
+    {"sanitize_eye_morph_apa", CaseSanitizeEyeMorphApa},
 };
 
 }  // namespace

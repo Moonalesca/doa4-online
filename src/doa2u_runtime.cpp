@@ -105,6 +105,7 @@ uint64_t material_bindings=0,material_failures=0;
 uint64_t shadow_declaration_bindings=0;
 uint64_t reflect_shader_bindings=0,pass_stream_redirects=0;
 uint64_t eye_corrections=0,eye_failures=0;  // DOA4 Online, Task 9 (under registry_mutex)
+uint64_t eye_morph_sanitizations=0;         // DOA4 Online: DOA2U/DOA3 APA[1] closed-eye req>=100 rewrites
 // DOA2U fix 4 (Task 4, plan P4-P6): the neck draw window. One Window per player, used only under its neck mutex. APPLY
 // and RESTORE take the four neck mutexes together, before registry_mutex (neck outer, registry inner); draw() reads one
 // player's window under that player's neck mutex alone, holding no other lock, and releases it before any
@@ -629,6 +630,84 @@ void eyes(PPCContext& ctx,uint8_t* base,uint32_t player,uint32_t slot) {
 #endif
   }catch(const std::exception& ex){eye_failure(ex.what());}
   catch(...){eye_failure("unknown error");}
+}
+// DOA4 Online (DOA2U/DOA3 eye morph fix): runs at the exit of model_InitFighterModelFromLoadedSlot(slot) after both
+// APA[1] (sub_82355340) and MPV channel 2 (sub_823745A8/sub_82374708) are relocated and bound. Inspects only
+// registered DOA2U/DOA3 head models (identified via the head holder stored in the eye binding record at +8); retail
+// models are untouched. Any APA[1] entry with req >= 100 whose pose closes either upper eyelid by >= 45% of the blink
+// pose (req == 1) is rewritten in guest memory to neutral pose 0.
+void model_init(PPCContext& ctx,uint8_t* base,uint32_t slot) {
+  (void)ctx;
+  namespace e=doa2u_eyes;
+  try {
+    if(slot>=e::kEyeOwners)return;
+    const uint32_t binding=e::kEyeMorphBindingBase+slot*e::kEyeMorphSlotStride;
+    const uint32_t mpp=REX_LOAD_U32(binding);
+    const uint32_t holder=REX_LOAD_U32(binding+8);
+    if(mpp<0x10000u || holder<0x10000u)return;
+    const uint32_t model=REX_LOAD_U32(holder);
+    {
+      std::lock_guard lock(registry_mutex);
+      const auto found=registry.find(model);
+      if(found==registry.end() || !found->second->ready || REX_LOAD_U32(model)!=found->second->resource)return;
+    }
+    if(REX_LOAD_U32(mpp)!=e::kMppMagic || REX_LOAD_U32(mpp+8)!=1u)return;
+    const uint32_t kind=REX_LOAD_U32(mpp+16);
+    if(kind!=0u && kind!=2u)return;
+    const uint32_t stride=(kind==2u)?24u:12u;
+    const uint32_t nposes=REX_LOAD_U32(mpp+20);
+    const uint32_t map_ptr=REX_LOAD_U32(mpp+24);
+    if(nposes<2u || nposes>e::kMaxEyeMorphPoses || map_ptr<0x10000u)return;
+    const uint32_t apa_base=e::kEyeMorphApaPtrBase+slot*e::kEyeMorphSlotStride;
+    const uint32_t apa_ptr=REX_LOAD_U32(apa_base);
+    const uint32_t apa_count=REX_LOAD_U32(apa_base+4);
+    if(apa_ptr<0x10000u || apa_count<2u || apa_count>e::kMaxEyeMorphApaEntries)return;
+    std::vector<e::EyeMorphEntry> apa(apa_count);
+    bool has_blink=false,has_candidate=false;
+    for(uint32_t j=0;j<apa_count;++j) {
+      apa[j].req=int8_t(REX_LOAD_U8(apa_ptr+j*2u));
+      apa[j].pose=int8_t(REX_LOAD_U8(apa_ptr+j*2u+1u));
+      if(apa[j].req==1 && apa[j].pose>0 && uint32_t(apa[j].pose)<nposes)has_blink=true;
+      if(apa[j].req>=100 && apa[j].pose>0 && uint32_t(apa[j].pose)<nposes)has_candidate=true;
+    }
+    if(!has_blink || !has_candidate)return;
+    uint32_t src=0,entries=0;
+    bool terminated=false;
+    for(uint32_t i=0;i<=e::kMaxEyeMorphRecords;++i) {
+      const uint32_t w=REX_LOAD_U32(map_ptr+i*4u);
+      if(w==0xFFFFFFFFu){terminated=true;break;}
+      if(w&0x80000000u)++src;
+      ++entries;
+    }
+    if(!terminated || entries==0u)return;
+    const uint32_t nrec=src+1u;
+    if(nrec>e::kMaxEyeMorphRecords)return;
+    std::vector<e::Vec3> poses(size_t(nposes)*nrec);
+    for(uint32_t p=0;p<nposes;++p) {
+      const uint32_t pose_ptr=REX_LOAD_U32(mpp+28u+p*4u);
+      if(pose_ptr<0x10000u)return;
+      for(uint32_t r=0;r<nrec;++r) {
+        const uint32_t at=pose_ptr+r*stride;
+        e::Vec3 v;
+        for(uint32_t k=0;k<3;++k)v[k]=std::bit_cast<float>(REX_LOAD_U32(at+k*4u));
+        if(!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2]))return;
+        poses[size_t(p)*nrec+r]=v;
+      }
+    }
+    std::vector<int8_t> before(apa_count);
+    for(uint32_t j=0;j<apa_count;++j)before[j]=apa[j].pose;
+    const auto res=e::SanitizeEyeMorphApa(apa,nposes,nrec,poses);
+    if(res.sanitized==0u)return;
+    for(uint32_t j=0;j<apa_count;++j) {
+      if(apa[j].pose==before[j])continue;
+      REX_STORE_U8(apa_ptr+j*2u+1u,uint8_t(apa[j].pose));
+      uint64_t total=0;
+      {std::lock_guard lock(registry_mutex);total=++eye_morph_sanitizations;}
+      if(total<=16)
+        REXLOG_INFO("DOA2U/DOA3 eye morph sanitized: slot={} req={} pose={} -> {} (max_lid_ratio={:.2f})",
+                    slot,int(apa[j].req),int(before[j]),int(apa[j].pose),res.max_lid_ratio);
+    }
+  }catch(...){}
 }
 // DOA2U fix 4 (plan P3-P6, shape B; Task 4 rulings R4-R7): the neck draw window. neck_apply runs before the generated
 // body of sub_82354DB0 (once per frame, main thread): for each slot s 0..3 whose owner names a player p 0..3 and whose
@@ -1640,6 +1719,7 @@ InstallResult InstallPackages(const std::vector<PackageFiles>& entries) {
     source_material_hook=material;
     source_effect_hook=effect;
     source_eyes_hook=eyes;  // DOA4 Online, Task 9: set with the others, before `active`
+    source_model_init_hook=model_init;  // DOA4 Online: DOA2U/DOA3 eye morph APA[1] sanitization, before `active`
     source_neck_apply_hook=neck_apply;source_neck_restore_hook=neck_restore;  // DOA2U fix 4 (R7), before `active`
     source_portrait_before_hook=portrait_before;source_portrait_after_hook=portrait_after;  // DOA2U fix 5 (P9)
     source_portrait_loop_end_hook=portrait_loop_end;  // DOA2U fix 5 (P15)
@@ -1680,5 +1760,6 @@ void ReportDoa2uSurface() {
   REXLOG_INFO("DOA2U material summary: bindings={} failures={}",material_bindings,material_failures);
   REXLOG_INFO("DOA2U shadow declaration summary: bindings={}",shadow_declaration_bindings);
   REXLOG_INFO("DOA2U reflection/pass summary: reflect_vs_bindings={} pass_stream_redirects={}",reflect_shader_bindings,pass_stream_redirects);
+  REXLOG_INFO("DOA2U eye morph summary: sanitized={}",eye_morph_sanitizations);
 }
 }  // namespace doa4

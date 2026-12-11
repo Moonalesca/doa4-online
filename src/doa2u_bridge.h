@@ -31,6 +31,10 @@ inline SourceEffectHook source_effect_hook = nullptr;
 // and the slot (r5) read at its entry. Set by doa2u::InstallPackages with the others.
 using SourceEyesHook = void (*)(PPCContext&, uint8_t*, uint32_t, uint32_t);
 inline SourceEyesHook source_eyes_hook = nullptr;
+// DOA4 Online's own (DOA2U/DOA3 eye morph fix): model_InitFighterModelFromLoadedSlot (sub_823550C8) exit, with the
+// fighter model slot (r3) read at its entry. Sanitizes legacy DOA2U/DOA3 APA[1] closed-eye mappings on req >= 100.
+using SourceModelInitHook = void (*)(PPCContext&, uint8_t*, uint32_t);
+inline SourceModelInitHook source_model_init_hook = nullptr;
 // DOA4 Online's own (DOA2U fix 4), not the patch's: the draw window. APPLY runs before the generated body of
 // sub_82354DB0, RESTORE after the generated body of sub_824F4878 (once per frame, main thread; plan P4 shape B).
 // Set by doa2u::InstallPackages with the others.

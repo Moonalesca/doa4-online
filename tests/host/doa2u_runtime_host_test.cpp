@@ -786,6 +786,7 @@ DOA2U_TEST_IMP(sub_82354DB0)  // DOA2U fix 4's draw window: APPLY runs before th
 DOA2U_TEST_IMP(sub_824F4878)  // and RESTORE after this one (cases neck_*)
 DOA2U_TEST_IMP(sub_82474818)  // DOA2U/DOA3 reflection VS hook (shader type 2 -> reflection VS mode 1)
 DOA2U_TEST_IMP(sub_82354160)  // DOA2U/DOA3 pass stream redirect hook (glass/water/shadow)
+DOA2U_TEST_IMP(sub_823550C8)  // DOA2U/DOA3 eye morph APA[1] sanitization hook (model init)
 // Task 9: the eye writer's stand-in (one __imp__ symbol). It Notes and clobbers r3-r5 like the others; with
 // g_eye_writer set it first writes both eye slots from scratch as the game does (EyeWriterStandIn below).
 extern "C" REX_FUNC(__imp__sub_8241D7F0) {
@@ -5751,6 +5752,87 @@ void TestDoa3VsDoa2uNeckPortraitContrast() {
   if (g_failures) DumpLog();
 }
 
+void CaseModelInitSanitizesDoa2uEyeMorphsOnly() {
+  // End-to-end check through the sub_823550C8 wrapper: a registered DOA2U/DOA3 head model whose APA[1] maps
+  // req 101 to a closed-eye pose has req 101 rewritten to pose 0, while blink (1), wink (2), open (102), and an
+  // unregistered retail DOA4 model (even with a closed-eye req >= 100 like retail Helena 108) are untouched.
+  Scratch s("eye_morph_init");
+  const Hash h = BuildResource();
+  bool threw = false;
+  const auto r = InstallNoThrow({EyePackage(s, "kas00", h, nullptr)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Bind(kModel);
+
+  uint8_t* base = Guest();
+  constexpr uint32_t kHolderHead = 0x00140000u;
+  constexpr uint32_t kRetailModel = 0x00140020u;
+  constexpr uint32_t kRetailHolder = 0x00140040u;
+  constexpr uint32_t kMpp = 0x00140100u;
+  constexpr uint32_t kMap = 0x00140200u;
+  constexpr uint32_t kPoseBase = 0x00141000u;
+  constexpr uint32_t kApaDoa2u = 0x00142000u;
+  constexpr uint32_t kApaRetail = 0x00142100u;
+  Put32(kHolderHead, kModel);
+  Put32(kRetailModel, 0x00150000u);
+  Put32(kRetailHolder, kRetailModel);
+
+  Put32(kMpp + 0, eyes::kMppMagic);
+  Put32(kMpp + 8, 1u);   // relocated
+  Put32(kMpp + 16, 0u);  // kind 0 (stride 12)
+  Put32(kMpp + 20, 4u);  // 4 poses: 0=open, 1=blink, 2=closed(101), 3=open(102)
+  Put32(kMpp + 24, kMap);
+  for (uint32_t p = 0; p < 4; ++p) Put32(kMpp + 28 + p * 4, kPoseBase + p * 64);
+  for (uint32_t ri = 0; ri < 4; ++ri) Put32(kMap + ri * 4, (ri * 32u) | (ri ? 0x80000000u : 0u));
+  Put32(kMap + 16, 0xFFFFFFFFu);
+
+  const float xs[4] = {0.03f, 0.025f, -0.03f, -0.025f};
+  const float dys[4] = {0.0f, -0.024f, -0.024f, -0.001f};
+  for (uint32_t p = 0; p < 4; ++p) {
+    for (uint32_t ri = 0; ri < 4; ++ri) {
+      const uint32_t at = kPoseBase + p * 64 + ri * 12;
+      PutF(at + 0, xs[ri]);
+      PutF(at + 4, 0.12f + dys[p]);
+      PutF(at + 8, 0.08f);
+    }
+  }
+  const int8_t pairs[10] = {0, 0, 1, 1, 2, 1, 101, 2, 102, 3};
+  for (uint32_t i = 0; i < 10; ++i) {
+    base[kApaDoa2u + i] = uint8_t(pairs[i]);
+    base[kApaRetail + i] = uint8_t(pairs[i]);
+  }
+
+  // Slot 0: registered DOA2U head -> req 101 (pose 2) sanitized to 0; blink(1), wink(2), open(102) kept.
+  Put32(eyes::kEyeMorphBindingBase + 0, kMpp);
+  Put32(eyes::kEyeMorphBindingBase + 8, kHolderHead);
+  Put32(eyes::kEyeMorphApaPtrBase + 0, kApaDoa2u);
+  Put32(eyes::kEyeMorphApaPtrBase + 4, 5u);
+  {
+    PPCContext ctx{};
+    ctx.r3.u64 = 0;
+    sub_823550C8(ctx, base);
+  }
+  CHECK(int8_t(base[kApaDoa2u + 1]) == 0);
+  CHECK(int8_t(base[kApaDoa2u + 3]) == 1);
+  CHECK(int8_t(base[kApaDoa2u + 5]) == 1);
+  CHECK(int8_t(base[kApaDoa2u + 7]) == 0);  // req 101 sanitized!
+  CHECK(int8_t(base[kApaDoa2u + 9]) == 3);  // req 102 open-eyed preserved!
+  CHECK(CountLines("DOA2U/DOA3 eye morph sanitized:") == 1);
+
+  // Slot 1: unregistered retail model -> completely untouched.
+  Put32(eyes::kEyeMorphBindingBase + eyes::kEyeMorphSlotStride + 0, kMpp);
+  Put32(eyes::kEyeMorphBindingBase + eyes::kEyeMorphSlotStride + 8, kRetailHolder);
+  Put32(eyes::kEyeMorphApaPtrBase + eyes::kEyeMorphSlotStride + 0, kApaRetail);
+  Put32(eyes::kEyeMorphApaPtrBase + eyes::kEyeMorphSlotStride + 4, 5u);
+  {
+    PPCContext ctx{};
+    ctx.r3.u64 = 1;
+    sub_823550C8(ctx, base);
+  }
+  CHECK(int8_t(base[kApaRetail + 7]) == 2);  // retail untouched!
+  CHECK(CountLines("DOA2U/DOA3 eye morph sanitized:") == 1);
+  if (g_failures) DumpLog();
+}
+
 struct Case {
   const char* name;
   void (*run)();
@@ -5921,6 +6003,7 @@ const Case kCases[] = {
     {"runtime_cap_1024_refuses_1025th", TestRuntimeCap1024Refuses1025th},
     {"doa3_neck_package_moves_head_zero_portrait", TestDoa3NeckPackageMovesHeadWithZeroPortraitRaise},
     {"doa3_vs_doa2u_neck_portrait_contrast", TestDoa3VsDoa2uNeckPortraitContrast},
+    {"model_init_sanitizes_doa2u_eye_morphs_only", CaseModelInitSanitizesDoa2uEyeMorphsOnly},
 };
 
 int RunCase(const std::string& name) {
