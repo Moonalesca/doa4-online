@@ -44,6 +44,8 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <string_view>
@@ -52,17 +54,23 @@
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
 
+#include "doa4_costume_filter.h"
 #include "doa4_costumes.h"
 #include "doa4_doa2u_select.h"
 #include "doa4_guest.h"
+#include "doa4_random_costume_slot.h"
 #include "doa4_select_window.h"
 #include "doa4_suits_labels.h"
+#include "doa4_ultrawide.h"
 #include "net/np_session.h"
 #include "generated/default/dead_or_alive_4_funcs.h"
+
+extern "C" bool doa4_costume_filter_slot_allowed(const uint8_t* base, int player);
 
 namespace {
 namespace sw = doa4::select_window;
 namespace sel = doa4::doa2u_select;
+namespace cf = doa4::costume_filter;
 
 constexpr uint32_t kPosition = 0x8309A2A8;  // the position block: +0 x, +4 y, +24 / +28 its scale (r30 of the body)
 constexpr uint32_t kScaleOn = 0x8204FE70;   // 1.0: the highlighted row's scale (f31 of the body)
@@ -70,6 +78,7 @@ constexpr uint32_t kScaleOff = 0x82050424;  // 0.8: every other row's (f30 of th
 
 std::array<std::atomic<uint32_t>, doa4::costumes::kCountCopyPlayers> g_previous{};
 std::array<std::atomic<uint32_t>, doa4::costumes::kCountCopyPlayers> g_list_previous{};
+std::array<std::atomic<uint32_t>, doa4::costumes::kCountCopyPlayers> g_filter_previous{};
 
 struct Window {
   sw::Mode mode = sw::Mode::kGameIds;
@@ -77,8 +86,9 @@ struct Window {
   uint32_t first = 0, end = 0;
   uint32_t count = 0;      // full costume list count (r25) for IsRandomRow
   bool random_slot = false;
-  bool list = false;       // the rows are the DOA2U second list's
-  uint32_t highlight = 0;  // with `list`: the row drawn at alpha 255 / scale 1.0
+  bool list = false;                // the rows are the DOA2U second list's
+  bool override_highlight = false;  // filtered costume list: highlight uses window.highlight
+  uint32_t highlight = 0;           // with `list` or `override_highlight`: the row drawn at alpha 255 / scale 1.0
 };
 
 // The rows of the open DOA2U list of select struct `select` (R > 1), or 0 when none is open.
@@ -108,6 +118,76 @@ void StoreFloat(uint8_t* base, uint32_t address, float value) {
   rex::memory::store_and_swap<uint32_t>(base + address, bits);
 }
 
+void PublishLiveBadge(PPCContext& __restrict ctx, uint8_t* base, uint32_t select, int player_idx, bool visible,
+                      cf::Category cat) {
+  if (player_idx < 0 || player_idx >= cf::kPlayers) return;
+  if (!visible) {
+    cf::HideOverlayBadge(player_idx);
+    return;
+  }
+  const PPCContext saved = ctx;
+  const unsigned csr = _mm_getcsr();
+  ctx.r3.u64 = select;
+  sub_825261B8(ctx, base);
+  const uint32_t panel = ctx.r3.u32;
+  ctx = saved;
+  _mm_setcsr(csr);
+  if (panel >= 4u) {
+    cf::HideOverlayBadge(player_idx);
+    return;
+  }
+
+  constexpr uint32_t kPanelRectsBase = 0x82E762CCu;  // 0x82E762B0 + 28, stride 36
+  constexpr uint32_t kPanelStride = 36u;
+  const uint32_t rect_addr = kPanelRectsBase + panel * kPanelStride;
+  float rx = LoadFloat(base, rect_addr + 0u);
+  const float ry = LoadFloat(base, rect_addr + 4u);
+  float rw = LoadFloat(base, rect_addr + 8u);
+  const float rh = LoadFloat(base, rect_addr + 12u);
+
+  float uw_scale = 1.0f;
+  if (doa4::ultrawide::Active()) {
+    const doa4::ultrawide::Constants& uw = doa4::ultrawide::Values();
+    uw_scale = std::bit_cast<float>(uw.scale);
+    const float one_minus = std::bit_cast<float>(uw.one_minus);
+    const float half_x = LoadFloat(base, 0x8357C188u);
+    rx = rx * uw_scale + half_x * one_minus;
+    rw = rw * uw_scale;
+  }
+
+  // Exact D3DVIEWPORT9 framebuffer transform from sub_8252AD08.
+  const float a = LoadFloat(base, 0x82172830u);
+  const float b = LoadFloat(base, 0x821B7318u);
+  const float c = LoadFloat(base, 0x8205045Cu);
+  const float vx = (rx * a + b) * c;
+  const float vy = (ry * a + b) * c;
+  const float vw = (rw * a + b) * c;
+  const float vh = (rh * a + b) * c;
+
+  const uint32_t raw_fb_w = rex::memory::load_and_swap<uint32_t>(base + 0x8357D0D0u);
+  const uint32_t raw_fb_h = rex::memory::load_and_swap<uint32_t>(base + 0x8357D0D4u);
+  const float fb_w = raw_fb_w > 0u ? float(raw_fb_w) : 1280.0f;
+  const float fb_h = raw_fb_h > 0u ? float(raw_fb_h) : 720.0f;
+
+  const float raw_fade = LoadFloat(base, ctx.r31.u32 + 16u);
+  const float fade_alpha = raw_fade > 0.0f ? (raw_fade < 1.0f ? raw_fade : 1.0f) : 0.0f;
+
+  using namespace std::chrono;
+  cf::OverlayBadge badge{};
+  badge.visible = true;
+  badge.category = cat;
+  badge.vx = vx;
+  badge.vy = vy;
+  badge.vw = vw;
+  badge.vh = vh;
+  badge.fb_w = fb_w;
+  badge.fb_h = fb_h;
+  badge.uw_scale = uw_scale;
+  badge.fade_alpha = fade_alpha;
+  badge.updated_ms = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+  cf::PublishOverlayBadge(player_idx, badge);
+}
+
 // The window's first costume, at the loop's start: the select struct is r24, the count r25 (both set by then).
 uint32_t Begin(PPCContext& __restrict ctx, uint8_t* base, Window& window) {
   const uint32_t select = ctx.r24.u32;
@@ -115,9 +195,45 @@ uint32_t Begin(PPCContext& __restrict ctx, uint8_t* base, Window& window) {
   const uint32_t cursor = rex::memory::load_and_swap<uint32_t>(base + select + 44);
   const uint32_t count = ctx.r25.u32;
   const bool known = player < g_previous.size();
+  const bool random_slot = !doa4::np::Online();
   uint32_t list_cursor = 0;
   const uint32_t rows = OpenListRows(base, select, list_cursor);
   const bool open = rows > 0;
+
+  const int player_idx = sel::PlayerIndex(select);
+  const uint32_t character = rex::memory::load<uint8_t>(base + select + sel::kCharacterOffset);
+  const uint32_t actual_count =
+      random_slot ? doa4::random_costume_slot::ActualCountFromList(count) : count;
+  const bool can_filter = player_idx >= 0 && !open && cf::AnyFilteredCharacters() &&
+                          character < doa4::costumes::kCharCount &&
+                          doa4_costume_filter_slot_allowed(base, player_idx) &&
+                          cf::LiveCatalog().HasMultipleCategories(int(character), actual_count);
+  if (can_filter) {
+    cf::SyncCharacter(cf::LivePlayers(), player_idx, int(character));
+    const cf::Category cat = cf::LivePlayers()[size_t(player_idx)].category;
+    const bool in_state2 = rex::memory::load_and_swap<uint32_t>(base + select + 0u) == 2u;
+    PublishLiveBadge(ctx, base, select, player_idx, in_state2, cat);
+    if (cat != cf::Category::kAll) {
+      const uint32_t filtered_count =
+          cf::LiveCatalog().FilteredListCount(int(character), actual_count, cat, random_slot);
+      const uint32_t filtered_cursor =
+          cf::LiveCatalog().RealToFilteredRow(int(character), actual_count, count, cat, random_slot, cursor);
+      const uint32_t prev_f = known ? g_filter_previous[player].load(std::memory_order_relaxed) : 0u;
+      const sw::ListView view = sw::ListWindow(false, 0, 0, 0, filtered_cursor, filtered_count, prev_f);
+      window.first = view.first;
+      window.end = view.end;
+      window.count = filtered_count;
+      window.random_slot = random_slot;
+      window.list = false;
+      window.override_highlight = true;
+      window.highlight = view.highlight;
+      if (known) g_filter_previous[player].store(view.costume_previous, std::memory_order_relaxed);
+      return window.first;
+    }
+  } else if (player_idx >= 0) {
+    cf::HideOverlayBadge(player_idx);
+  }
+
   // Only the previous_first of the rows drawn is read and stored (ListWindow keeps the other one as it was).
   const uint32_t previous = (known && !open) ? g_previous[player].load(std::memory_order_relaxed) : 0;
   const uint32_t list_previous = (known && open) ? g_list_previous[player].load(std::memory_order_relaxed) : 0;
@@ -125,8 +241,9 @@ uint32_t Begin(PPCContext& __restrict ctx, uint8_t* base, Window& window) {
   window.first = view.first;
   window.end = view.end;
   window.count = count;
-  window.random_slot = !doa4::np::Online();
+  window.random_slot = random_slot;
   window.list = view.row_is_list;
+  window.override_highlight = false;
   window.highlight = view.highlight;
   if (known && open) g_list_previous[player].store(view.list_previous, std::memory_order_relaxed);
   if (known && !open) g_previous[player].store(view.costume_previous, std::memory_order_relaxed);
@@ -258,7 +375,7 @@ void DrawRandomText(PPCContext& __restrict ctx, uint8_t* base, uint32_t draw, co
 void DrawRow(PPCContext& __restrict ctx, uint8_t* base, const Window& window) {
   const uint32_t costume = ctx.r31.u32;
   const uint32_t draw = ctx.r3.u32;
-  if (window.list) {  // the list's highlight in place of the copy's (struct +44) one
+  if (window.list || window.override_highlight) {  // the list's or filtered view's highlight in place of struct +44
     const bool on = costume == window.highlight;
     const float scale = LoadFloat(base, on ? kScaleOn : kScaleOff);
     StoreFloat(base, draw + 24, scale);

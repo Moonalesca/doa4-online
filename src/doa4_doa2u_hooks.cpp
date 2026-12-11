@@ -37,9 +37,11 @@
 
 #include "doa2u_bridge.h"
 #include "doa2u_runtime.h"
+#include "doa4_costume_filter.h"
 #include "doa4_doa2u_copies.h"
 #include "doa4_doa2u_select.h"
 #include "doa4_doa2u_swap_lock.h"
+#include "doa4_random_costume_slot.h"
 #include "generated/default/dead_or_alive_4_funcs.h"
 
 // doa4_suits_hooks.cpp (real online): the commit's parity line and shared-select remote variant preservation; outside
@@ -56,6 +58,9 @@ extern "C" bool doa4_random_costume_prepare_commit(PPCContext& ctx, uint8_t* bas
                                                    bool* out_is_mode3);
 extern "C" void doa4_random_costume_finish_commit(uint8_t* base, uint32_t select_struct, int character, uint8_t team,
                                                   uint8_t idx, uint8_t button, uint8_t list_count, bool is_mode3);
+extern "C" bool doa4_costume_filter_slot_allowed(const uint8_t* base, int player);
+extern "C" uint32_t doa4_costume_filter_list_count(const uint8_t* base, uint32_t select_struct, int character);
+extern "C" bool doa4_costume_filter_random_enabled();
 
 namespace swap_lock = doa4::doa2u_swap_lock;
 
@@ -263,10 +268,18 @@ REX_HOOK_RAW(sub_82783700) {
 namespace {
 
 namespace sel = doa4::doa2u_select;
+namespace cf = doa4::costume_filter;
 
 uint32_t SelectBe32(const uint8_t* base, uint32_t address) {
   return (uint32_t(base[address]) << 24) | (uint32_t(base[address + 1]) << 16) | (uint32_t(base[address + 2]) << 8) |
          uint32_t(base[address + 3]);
+}
+
+void SelectWriteBe32(uint8_t* base, uint32_t address, uint32_t value) {
+  base[address + 0] = uint8_t((value >> 24) & 0xFFu);
+  base[address + 1] = uint8_t((value >> 16) & 0xFFu);
+  base[address + 2] = uint8_t((value >> 8) & 0xFFu);
+  base[address + 3] = uint8_t(value & 0xFFu);
 }
 
 doa4::GuestBytes SelectGuest(uint8_t* base) {
@@ -296,10 +309,102 @@ Cursor CursorOf(uint8_t* base, uint32_t s, int player) {
 // R > 1 (and no direction step in that frame, the original's order) opens the list, plays the confirm sound and redraws
 // the preview instead of committing (sub_82526CF0(struct, 0) as the cursor branch, .19:35794-35800).
 REX_HOOK_RAW(sub_82525200) {
-  if (!sel::AnyOutfitsOrRemote()) return __imp__sub_82525200(ctx, base);
+  const bool doa2u_active = sel::AnyOutfitsOrRemote();
+  const bool filter_active = cf::AnyFilteredCharacters();
+  if (!doa2u_active && !filter_active) return __imp__sub_82525200(ctx, base);
   const uint32_t s = ctx.r5.u32;
+  const int player = sel::PlayerIndex(s);
+  const uint64_t r3 = ctx.r3.u64, r4 = ctx.r4.u64, r5 = ctx.r5.u64;
+
+  // Costume Set Filter (Left/Right set switching + Up/Down filtered navigation) when the DOA2U 2nd list is closed.
+  if (filter_active && player >= 0 && !sel::LivePlayers()[size_t(player)].open &&
+      doa4_costume_filter_slot_allowed(base, player)) {
+    const uint32_t character = base[s + sel::kCharacterOffset];
+    if (character < doa4::costumes::kCharCount) {
+      cf::SyncCharacter(cf::LivePlayers(), player, int(character));
+      const uint32_t unfiltered_list_count = doa4_costume_filter_list_count(base, s, int(character));
+      const bool random_enabled = doa4_costume_filter_random_enabled();
+      const uint32_t actual_count =
+          random_enabled ? doa4::random_costume_slot::ActualCountFromList(unfiltered_list_count)
+                         : unfiltered_list_count;
+      const cf::Catalog& catalog = cf::LiveCatalog();
+      if (catalog.HasMultipleCategories(int(character), actual_count)) {
+        const uint64_t saved_lr = ctx.lr;
+        const auto restore_regs = [&] {
+          ctx.r3.u64 = r3;
+          ctx.r4.u64 = r4;
+          ctx.r5.u64 = r5;
+          ctx.lr = saved_lr;
+        };
+        const auto is_dup = [&](uint8_t candidate) -> bool {
+          ctx.r3.u64 = s;
+          ctx.r4.u64 = candidate;
+          sub_825267D0(ctx, base);
+          const bool dup = ctx.r3.u32 != 0;
+          restore_regs();
+          return dup;
+        };
+        const auto apply_costume_and_preview = [&](uint32_t new_real) {
+          base[s + sel::kCursorCostumeOffset + character] = uint8_t(new_real);
+          SelectWriteBe32(base, s + 44u, new_real);
+          SelectWriteBe32(base, s + 20u, 0u);
+          const uint32_t gain_bits = SelectBe32(base, sel::kSoundGain);
+          float gain = 0.0f;
+          std::memcpy(&gain, &gain_bits, sizeof gain);
+          ctx.r3.u64 = sel::kMoveSound;
+          ctx.f1.f64 = double(gain);
+          sub_82543010(ctx, base);
+          ctx.r3.u64 = s;
+          ctx.r4.u64 = 0;
+          sub_82526CF0(ctx, base);
+          restore_regs();
+        };
+
+        // 1) Left / Right cycles costume sets (sub_825372E0: -1 Left, +1 Right, 0 none).
+        ctx.r3.u64 = SelectBe32(base, s + sel::kPadPointerOffset);
+        sub_825372E0(ctx, base);
+        const int horiz = int(ctx.r3.s8);
+        restore_regs();
+        if (horiz != 0) {
+          cf::PlayerState& ps = cf::LivePlayers()[size_t(player)];
+          const cf::Category next_cat = catalog.StepCategory(int(character), actual_count, ps.category, horiz);
+          if (next_cat != ps.category) {
+            ps.category = next_cat;
+            const uint32_t cur_real = base[s + sel::kCursorCostumeOffset + character];
+            const uint32_t new_real = catalog.LandingCostumeForCategory(
+                int(character), actual_count, unfiltered_list_count, next_cat, random_enabled, cur_real, is_dup);
+            apply_costume_and_preview(new_real);
+            return;
+          }
+        }
+
+        // 2) While on a filtered set (not ALL), Up / Down navigates strictly within that set + its RANDOM slot.
+        const cf::Category active_cat = cf::LivePlayers()[size_t(player)].category;
+        if (active_cat != cf::Category::kAll) {
+          ctx.r3.u64 = SelectBe32(base, s + sel::kPadPointerOffset);
+          sub_82537270(ctx, base);
+          const int vert = int(ctx.r3.s8);
+          restore_regs();
+          if (vert != 0) {
+            const uint32_t cur_real = base[s + sel::kCursorCostumeOffset + character];
+            const uint32_t new_real = catalog.StepFilteredCostume(
+                int(character), actual_count, unfiltered_list_count, active_cat, random_enabled, cur_real, vert,
+                is_dup);
+            apply_costume_and_preview(new_real);
+            return;
+          }
+        }
+      } else {
+        cf::LivePlayers()[size_t(player)].category = cf::Category::kAll;
+      }
+    } else {
+      cf::ResetPlayer(cf::LivePlayers(), player);
+    }
+  }
+
+  if (!doa2u_active) return __imp__sub_82525200(ctx, base);
   sel::SelectFrame frame;
-  frame.player = sel::PlayerIndex(s);
+  frame.player = player;
   std::optional<sel::Dims> cursor_dims;
   if (frame.player >= 0 && !sel::LivePlayers()[size_t(frame.player)].open) {
     const Cursor cursor = CursorOf(base, s, frame.player);
@@ -311,7 +416,6 @@ REX_HOOK_RAW(sub_82525200) {
       frame.pressed = SelectBe32(base, sel::kPadRecords + sel::kPadStride * pad + sel::kPressedOffset);
     }
   }
-  const uint64_t r3 = ctx.r3.u64, r4 = ctx.r4.u64, r5 = ctx.r5.u64;
   const sel::SelectStep result = sel::OnSelect(
       sel::LivePlayers(), frame,
       [&] {  // sub_82537270(word at struct+24): non-zero = a direction step (writes only its own stack frame)
@@ -389,8 +493,11 @@ REX_HOOK_RAW(sub_82525200) {
 // A second, partial reset only: sub_82521478 skips this loop on offline re-entries of other kinds (r15 = 0,
 // .19:~27040-27060). The guarantee is sub_82524D78's reset below (state 1 is the only way into state 2).
 REX_HOOK_RAW(sub_825249A0) {
-  if (!sel::AnyOutfitsOrRemote()) return __imp__sub_825249A0(ctx, base);
-  sel::ResetPlayer(sel::LivePlayers(), sel::PlayerIndex(ctx.r4.u32));
+  if (!sel::AnyOutfitsOrRemote() && !cf::AnyFilteredCharacters()) return __imp__sub_825249A0(ctx, base);
+  const int player = sel::PlayerIndex(ctx.r4.u32);
+  sel::ResetPlayer(sel::LivePlayers(), player);
+  cf::ResetPlayer(cf::LivePlayers(), player);
+  cf::HideOverlayBadge(player);
   __imp__sub_825249A0(ctx, base);
 }
 
@@ -398,8 +505,11 @@ REX_HOOK_RAW(sub_825249A0) {
 // tag partner's pick come back here, so that player's list state is reset. This is the guarantee: sub_82524D78 is the
 // only writer of state 2 (.19:35568), so no list opens without passing this reset; sub_825249A0's is a second, partial one.
 REX_HOOK_RAW(sub_82524D78) {
-  if (!sel::AnyOutfitsOrRemote()) return __imp__sub_82524D78(ctx, base);
-  sel::ResetPlayer(sel::LivePlayers(), sel::PlayerIndex(ctx.r5.u32));
+  if (!sel::AnyOutfitsOrRemote() && !cf::AnyFilteredCharacters()) return __imp__sub_82524D78(ctx, base);
+  const int player = sel::PlayerIndex(ctx.r5.u32);
+  sel::ResetPlayer(sel::LivePlayers(), player);
+  cf::ResetPlayer(cf::LivePlayers(), player);
+  cf::HideOverlayBadge(player);
   __imp__sub_82524D78(ctx, base);
 }
 
@@ -414,6 +524,7 @@ REX_HOOK_RAW(sub_82525848) {
   const uint32_t lr = uint32_t(ctx.lr);
   const int orig_r5 = int(ctx.r5.s32);
   doa4_rpo_commit_line(base, player);
+  if (player >= 0) cf::HideOverlayBadge(player);
   int character = -1, costume = -1;
   if (player >= 0) {
     if (sel::AnyOutfitsOrRemote()) {

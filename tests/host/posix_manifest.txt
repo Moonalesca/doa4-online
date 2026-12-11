@@ -44,6 +44,7 @@ archive_grow | tests/host/archive_grow_host_test.cpp src/doa4_archive_grow.cpp |
 backup | tests/host/backup_host_test.cpp src/doa4_backup.cpp |
 button_prompts | tests/host/button_prompts_host_test.cpp src/doa4_button_prompts.cpp src/doa4_afs_overlay.cpp |
 cloth_fast | tests/host/cloth_fast_host_test.cpp | -march=x86-64-v2 -mno-fma -ffp-contract=off -fno-fast-math -fno-math-errno
+costume_filter | tests/host/costume_filter_host_test.cpp src/doa4_costume_filter.cpp src/doa4_library_layout.cpp src/doa4_library.cpp src/doa4_suits.cpp src/doa4_afs_overlay.cpp src/doa4_costumes.cpp src/doa4_file_rows.cpp src/doa4_suits_manifest.cpp src/doa4_tweaks.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp src/doa4_random_costume_slot.cpp | -D_GLIBCXX_ASSERTIONS
 costumes | tests/host/costumes_host_test.cpp src/doa4_costumes.cpp src/doa4_file_rows.cpp src/doa4_suits_manifest.cpp src/doa4_tweaks.cpp |
 cpu_info | tests/host/cpu_info_host_test.cpp |
 discord | tests/host/discord_host_test.cpp src/doa4_discord_proto.cpp |

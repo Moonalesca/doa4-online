@@ -86,6 +86,9 @@ struct RollInput {
   uint8_t retail_max = 0;
   uint8_t underwear_button = 0;
   std::optional<uint8_t> avoid_costume;
+  // Optional subset of real costume indices (used when a Costume Set Filter category other than ALL is active).
+  // Empty = roll uniformly from [0, min(actual_count, kMaxRealCostumes)).
+  std::vector<uint8_t> allowed_costumes;
 };
 
 struct CostumeMeta {
@@ -124,6 +127,7 @@ struct SlotOwnerInfo {
   uint32_t actual_count = 0;
   uint8_t retail_max = 0;
   std::function<CostumeMeta(uint8_t)> lookup_meta;
+  std::vector<uint8_t> allowed_costumes;
 };
 
 // Pure committed-slot resolver for sub_82523120 (initial match start + offline Versus Fight Again rematches +

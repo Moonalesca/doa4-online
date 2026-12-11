@@ -776,6 +776,9 @@ extern "C" bool doa4_random_costume_prepare_commit(PPCContext&, uint8_t*, uint32
   return false;
 }
 extern "C" void doa4_random_costume_finish_commit(uint8_t*, uint32_t, int, uint8_t, uint8_t, uint8_t, uint8_t, bool) {}
+extern "C" bool doa4_costume_filter_slot_allowed(const uint8_t*, int) { return false; }
+extern "C" uint32_t doa4_costume_filter_list_count(const uint8_t*, uint32_t, int) { return 0; }
+extern "C" bool doa4_costume_filter_random_enabled() { return false; }
 DOA2U_TEST_IMP(sub_82526B78)
 DOA2U_TEST_IMP(sub_825249A0)  // Task 8's reset hooks (no case drives them either)
 DOA2U_TEST_IMP(sub_82524D78)
@@ -801,7 +804,9 @@ extern "C" REX_FUNC(__imp__sub_823391D0) {
   ctx.r5.u64 = kClobber + 5;
 }
 extern "C" REX_FUNC(sub_82526CF0) { (void)base; Note("guest sub_82526CF0", ctx.r3.u32); }
+extern "C" REX_FUNC(sub_825267D0) { (void)base; Note("guest sub_825267D0", ctx.r3.u32); ctx.r3.u64 = 0; }
 extern "C" REX_FUNC(sub_82537270) { (void)base; Note("guest sub_82537270", ctx.r3.u32); }
+extern "C" REX_FUNC(sub_825372E0) { (void)base; Note("guest sub_825372E0", ctx.r3.u32); ctx.r3.u64 = 0; }
 extern "C" REX_FUNC(sub_82543010) { (void)base; Note("guest sub_82543010", ctx.r3.u32); }
 
 namespace {

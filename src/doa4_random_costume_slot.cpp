@@ -176,12 +176,21 @@ RetailHairstyles RetailHairstyleVariants(uint8_t character, uint8_t costume, uin
 
 RollResult RollRandomCostumeAndVariant(const RollInput& in, const std::function<CostumeMeta(uint8_t)>& lookup_meta,
                                        const std::function<uint32_t()>& draw31) {
-  if (in.actual_count == 0) return RollResult{0, 0};
-  const uint32_t pool = std::min(in.actual_count, kMaxRealCostumes);
-
-  uint8_t costume = static_cast<uint8_t>(random_costume::UniformBelow(pool, draw31));
-  if (in.avoid_costume && *in.avoid_costume == costume && pool > 1) {
-    costume = static_cast<uint8_t>((uint32_t(costume) + 1u) % pool);
+  uint8_t costume = 0;
+  if (!in.allowed_costumes.empty()) {
+    const uint32_t pool = static_cast<uint32_t>(std::min<size_t>(in.allowed_costumes.size(), kMaxRealCostumes));
+    uint32_t pick = random_costume::UniformBelow(pool, draw31);
+    costume = in.allowed_costumes[pick];
+    if (in.avoid_costume && *in.avoid_costume == costume && pool > 1u) {
+      costume = in.allowed_costumes[(pick + 1u) % pool];
+    }
+  } else {
+    if (in.actual_count == 0) return RollResult{0, 0};
+    const uint32_t pool = std::min(in.actual_count, kMaxRealCostumes);
+    costume = static_cast<uint8_t>(random_costume::UniformBelow(pool, draw31));
+    if (in.avoid_costume && *in.avoid_costume == costume && pool > 1) {
+      costume = static_cast<uint8_t>((uint32_t(costume) + 1u) % pool);
+    }
   }
 
   const CostumeMeta meta = lookup_meta ? lookup_meta(costume) : CostumeMeta{};
@@ -254,6 +263,7 @@ std::vector<ResolvedRandomSlot> ResolveCommittedRandomSlots(
     in.retail_max = info.retail_max;
     in.underwear_button = s.variant;
     in.avoid_costume = avoid;
+    in.allowed_costumes = info.allowed_costumes;
     const RollResult rolled = RollRandomCostumeAndVariant(in, info.lookup_meta, draw31);
     taken.push_back({s.team, s.character, rolled.costume});
     out.push_back({s.team, s.idx, s.variant, rolled.costume, rolled.variant});

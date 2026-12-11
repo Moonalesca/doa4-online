@@ -1,0 +1,173 @@
+// Pure per-character Costume Set Filter module (no Windows or SDK/rex headers).
+//
+// Lets players press Left/Right on character costume select (state 2) to filter a character's
+// costume list by source set: ALL -> DOA4 -> DOA2U -> DOA3 -> DOAX2 -> ALL (only showing sets
+// that actually have costumes for that character, and hiding the filter entirely when a character
+// has only one set). While filtered, Up/Down and the appended RANDOM costume slot operate strictly
+// within the active set while guest memory (struct[112 + charId] and struct+44) always holds the
+// real underlying guest costume index (or real RANDOM cursor index).
+
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <span>
+#include <vector>
+
+#include "doa4_costumes.h"
+#include "doa4_library_layout.h"
+
+namespace doa4::costume_filter {
+
+inline constexpr int kCharCount = int(costumes::kCharCount);  // 25
+inline constexpr int kPlayers = 4;
+inline constexpr size_t kTeamCount = 2;
+inline constexpr size_t kTeamMaxSlots = 15;
+
+enum class Category : uint8_t {
+  kAll = 0,
+  kDoa4 = 1,
+  kDoa2u = 2,
+  kDoa3 = 3,
+  kDoax2 = 4,
+};
+
+inline constexpr size_t kCategoryCount = 5;
+
+const char* CategoryLabel(Category category);
+
+// Classifies an installed library entry into its costume set category.
+// Colour slots (empty source) belong to DOA4; doa2u -> DOA2U; doa3 -> DOA3; all other loaded
+// swimsuits/library costumes -> DOAX2.
+Category CategoryForEntry(const library::Entry& entry);
+
+// Per-character ownership table mapping each real costume index to its source Category.
+// Costumes below retail_max (or out of range) default to Category::kDoa4.
+struct Catalog {
+  std::array<std::vector<Category>, kCharCount> owners{};
+  bool any_multi_category = false;
+
+  // Returns the category owning real costume index `costume` for `character`.
+  Category OwnerOf(int character, uint32_t costume) const;
+
+  // True when `character` has at least two distinct non-ALL categories within `[0, actual_count)`.
+  bool HasMultipleCategories(int character, uint32_t actual_count) const;
+
+  // Ordered cycle of categories for `character` within `[0, actual_count)`:
+  // [kAll, kDoa4?, kDoa2u?, kDoa3?, kDoax2?] when HasMultipleCategories is true, else [kAll].
+  std::vector<Category> AvailableCategories(int character, uint32_t actual_count) const;
+
+  // Sorted real costume indices in `[0, actual_count)` belonging to `category` (or all of
+  // `0 .. actual_count - 1` for kAll).
+  std::vector<uint8_t> FilteredCostumes(int character, uint32_t actual_count, Category category) const;
+
+  // Total rows in the filtered list (real costumes in `category`, plus 1 for RANDOM when enabled
+  // and the category has at least 1 real costume).
+  uint32_t FilteredListCount(int character, uint32_t actual_count, Category category,
+                             bool random_slot_enabled) const;
+
+  // Maps a real guest cursor (`struct+44`) into a filtered row index `[0, filtered_list_count)`.
+  // When `cursor` is the real RANDOM cursor (`unfiltered_list_count - 1` with random_slot_enabled),
+  // maps to the filtered RANDOM row (`filtered_costumes.size()`). Falls back to 0 if not found.
+  uint32_t RealToFilteredRow(int character, uint32_t actual_count, uint32_t unfiltered_list_count,
+                             Category category, bool random_slot_enabled, uint32_t real_cursor) const;
+
+  // Maps a filtered row index `[0, filtered_list_count)` back to the real guest costume index
+  // (or `unfiltered_list_count - 1` for the RANDOM row).
+  uint32_t FilteredRowToReal(int character, uint32_t actual_count, uint32_t unfiltered_list_count,
+                             Category category, bool random_slot_enabled, uint32_t filtered_row) const;
+
+  // Cycles `current` by `delta` (-1 Left, +1 Right) through AvailableCategories, wrapping both ways.
+  Category StepCategory(int character, uint32_t actual_count, Category current, int delta) const;
+
+  // Chooses the real guest costume index to highlight immediately after switching to `target`:
+  // - If `current_real` is a real costume (not RANDOM) that already belongs to `target`, keeps it.
+  // - Otherwise chooses the first costume in `target` (skipping duplicates if `is_duplicate` is
+  //   provided and a non-duplicate exists).
+  uint32_t LandingCostumeForCategory(int character, uint32_t actual_count, uint32_t unfiltered_list_count,
+                                     Category target, bool random_slot_enabled, uint32_t current_real,
+                                     const std::function<bool(uint8_t)>& is_duplicate = {}) const;
+
+  // Steps Up (-1) or Down (+1) inside a filtered category's list (+ RANDOM row when enabled),
+  // wrapping both ways and skipping duplicate real costumes when `is_duplicate` is provided
+  // (the RANDOM row is never treated as a duplicate). Returns the new real guest costume index.
+  uint32_t StepFilteredCostume(int character, uint32_t actual_count, uint32_t unfiltered_list_count,
+                               Category category, bool random_slot_enabled, uint32_t current_real, int step,
+                               const std::function<bool(uint8_t)>& is_duplicate = {}) const;
+};
+
+// Builds a Catalog from startup Apply results (InstallLobbyCostumes).
+// `max_before[c]` is the retail DOA4 costume count for character c before library rows were applied.
+Catalog BuildCatalogFromApply(const std::array<uint32_t, costumes::kCharCount>& max_before,
+                              std::span<const costumes::Applied> applied,
+                              std::span<const size_t> applied_rows,
+                              std::span<const library::Entry> list);
+
+// Startup catalog registry (written once during InstallLobbyCostumes, read-only afterwards).
+void SetCatalog(Catalog catalog);
+void ClearCatalog();
+const Catalog& LiveCatalog();
+bool AnyFilteredCharacters();
+
+// ---- Per-player active filter state (main/guest thread) ----
+struct PlayerState {
+  Category category = Category::kAll;
+  int character = -1;
+};
+using Players = std::array<PlayerState, kPlayers>;
+
+Players& LivePlayers();
+void ResetPlayer(Players& players, int player);
+void ResetAllPlayers(Players& players);
+
+// Keeps `players[player]` aligned with `character`: if the player switched to a different
+// character (or was unset), resets their active category to Category::kAll.
+void SyncCharacter(Players& players, int player, int character);
+
+// ---- Committed RANDOM slot filter tracking (for sub_82523120 & Fight Again rematches) ----
+void RecordCommittedRandomCategory(uint8_t team, uint8_t idx, Category category);
+Category CommittedRandomCategory(uint8_t team, uint8_t idx);
+void ClearCommittedRandomCategories();
+
+// ---- Live overlay badge snapshot & pure coordinate mapping ----
+struct OverlayBadge {
+  bool visible = false;
+  Category category = Category::kAll;
+  // Exact portrait box in framebuffer pixels (already ultrawide-narrowed if active).
+  float vx = 0.0f;
+  float vy = 0.0f;
+  float vw = 0.0f;
+  float vh = 0.0f;
+  float fb_w = 1280.0f;
+  float fb_h = 720.0f;
+  float uw_scale = 1.0f;  // 1.0 (16:9), 0.75 (21:9), 0.5 (32:9)
+  float fade_alpha = 1.0f;
+  int64_t updated_ms = 0;
+};
+
+struct BadgeRect {
+  float box_x = 0.0f;
+  float box_y = 0.0f;
+  float box_w = 0.0f;
+  float box_h = 0.0f;
+  float arrow_size = 0.0f;
+  float arrow_gap = 0.0f;
+  float font_size = 0.0f;
+  float ui_scale_x = 1.0f;
+  float ui_scale_y = 1.0f;
+  bool valid = false;
+};
+
+// Maps a portrait box from framebuffer pixels into the presented viewport and computes the
+// top-right metallic badge rectangle (just inside the portrait frame, opposite PLAYER 1).
+BadgeRect ComputeBadgeRect(const OverlayBadge& badge, float vp_x, float vp_y, float vp_w, float vp_h);
+
+void PublishOverlayBadge(int player, const OverlayBadge& badge);
+void HideOverlayBadge(int player);
+void HideAllOverlayBadges();
+std::array<OverlayBadge, kPlayers> SnapshotOverlayBadges();
+void SetOverlayVisibilityCallback(std::function<void(bool)> callback);
+
+}  // namespace doa4::costume_filter

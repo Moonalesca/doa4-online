@@ -71,6 +71,8 @@
 #include "doa4_button_prompts.h"
 #include "doa4_config.h"
 #include "doa4_cpu_info.h"
+#include "doa4_costume_filter.h"
+#include "doa4_costume_filter_overlay.h"
 #include "doa4_diag_overlay.h"
 #include "doa4_hitbox_overlay.h"
 #include "doa4_discord.h"
@@ -1218,6 +1220,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     EndDoa3Import();
     diag_overlay_.Reset();
     hitbox_overlay_.Reset();
+    doa4::costume_filter::SetOverlayVisibilityCallback(nullptr);
+    costume_filter_overlay_.Reset();
     doa4::freecam::runtime::Shutdown();
     freecam_overlay_.Reset();
     {
@@ -3463,6 +3467,18 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
   }
 
+  void SetCostumeFilterOverlay(bool enabled) {
+    if (!enabled) {
+      costume_filter_overlay_.Reset();
+      return;
+    }
+    if (!guest_ready_ || !HasUIWindow()) return;
+    if (!costume_filter_overlay_) {
+      rex::ui::IUISystem* ui = FindUI();
+      costume_filter_overlay_.Attach(ui, std::make_unique<doa4::CostumeFilterOverlayDialog>(ui));
+    }
+  }
+
   void SetHitboxOverlay(bool enabled) {
     if (!enabled) {
       if (hitbox_overlay_) {
@@ -3631,6 +3647,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   bool game_files_from_command_line_ = false;
   ManagedDialog<doa4::DiagOverlayDialog> diag_overlay_;
   ManagedDialog<doa4::HitboxOverlayDialog> hitbox_overlay_;
+  ManagedDialog<doa4::CostumeFilterOverlayDialog> costume_filter_overlay_;
   ManagedDialog<doa4::FreeCamOverlayDialog> freecam_overlay_;
   bool freecam_was_active_ = false;
   bool freecam_rmb_down_ = false;
@@ -4660,6 +4677,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     force_models.fill(255);
     doa4::doa2u_select::ClearOutfits();  // DOA2U Task 7: filled below from this call's Apply only
     doa4::random_costume_slot::ClearLocalPolicies();
+    doa4::costume_filter::ClearCatalog();
     if (!extras.empty()) {
       const doa4::costumes::ApplyResult applied = doa4::costumes::ApplyExcept(
           guest_, alloc, extras, split_refused, doa4::costumes::kMaxCostumesLimit, /*bounded_records=*/true,
@@ -4682,6 +4700,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       // keyed by their first model (doa4_doa2u_select.h). Compiled first by Task 7's build; no host test runs this line.
       for (const auto& [character, dims] : doa4::doa2u_select::DimsFromApply(applied.applied, applied_rows, layout.list))
         doa4::doa2u_select::SetOutfits(character, dims);
+      if (!vanilla) {
+        doa4::costume_filter::SetCatalog(doa4::costume_filter::BuildCatalogFromApply(
+            max_before, applied.applied, applied_rows, layout.list));
+        if (doa4::costume_filter::AnyFilteredCharacters()) {
+          doa4::costume_filter::SetOverlayVisibilityCallback([this](bool want) {
+            PostToUI([this, want] { SetCostumeFilterOverlay(want); });
+          });
+        }
+      }
       {
         std::map<int, std::vector<std::pair<int, doa4::random_costume_slot::PartsPolicy>>> policies_by_char;
         for (size_t j = 0; j < applied.applied.size() && j < applied_rows.size(); ++j) {

@@ -1,0 +1,353 @@
+// Host test for the Costume Set Filter core module (src/doa4_costume_filter.h/.cpp)
+// and scoped RANDOM costume integration (src/doa4_random_costume_slot.h/.cpp).
+
+#include <cmath>
+#include <cstdio>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "../../src/doa4_costume_filter.h"
+#include "../../src/doa4_random_costume_slot.h"
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+void Check(bool cond, const char* expr, int line) {
+  ++g_checks;
+  if (!cond) {
+    ++g_failures;
+    std::fprintf(stderr, "FAIL line %d: %s\n", line, expr);
+  }
+}
+
+#define CHECK(x) Check((x), #x, __LINE__)
+
+using namespace doa4::costume_filter;
+namespace rcs = doa4::random_costume_slot;
+
+doa4::library::Entry MakeEntry(int ch, const char* source, const char* label) {
+  doa4::library::Entry e;
+  e.costume.character = ch;
+  e.costume.source = source;
+  e.costume.label = label;
+  return e;
+}
+
+doa4::costumes::Applied MakeApplied(uint32_t ch, uint32_t cos, uint32_t model, bool replaced = false) {
+  doa4::costumes::Applied a;
+  a.character = ch;
+  a.costume = cos;
+  a.model = model;
+  a.replaced = replaced;
+  return a;
+}
+
+Catalog BuildSampleCatalog() {
+  std::array<uint32_t, doa4::costumes::kCharCount> max_before{};
+  max_before[5] = 7;   // Kasumi: 7 retail DOA4 costumes (0..6)
+  max_before[12] = 7;  // Lei Fang: 7 retail DOA4 costumes (0..6)
+  max_before[1] = 4;   // Hayabusa: 4 retail DOA4 costumes (0..3), no imports
+
+  std::vector<doa4::library::Entry> list;
+  std::vector<doa4::costumes::Applied> applied;
+  std::vector<size_t> applied_rows;
+
+  auto add = [&](int ch, const char* src, const char* lbl, uint32_t cos, uint32_t model, bool replaced = false) {
+    applied_rows.push_back(list.size());
+    list.push_back(MakeEntry(ch, src, lbl));
+    applied.push_back(MakeApplied(uint32_t(ch), cos, model, replaced));
+  };
+
+  // Kasumi (5): 1 colour slot (7), 2 DOA2U (8, 9), 2 DOA3 (10, 11), 3 DOAX2 (12, 13, 14)
+  add(5, "", "kas_colour", 7, 40);
+  add(5, "doa2u", "kas01", 8, 41);
+  add(5, "doa2u", "kas02", 9, 42);
+  add(5, "doa3", "kas3_01", 10, 43);
+  add(5, "doa3", "kas3_02", 11, 44);
+  add(5, "doax2", "venus_01", 12, 45);
+  add(5, "doax2", "venus_02", 13, 46);
+  add(5, "swimsuits", "extra_01", 14, 47);
+
+  // Lei Fang (12): DOA4 (0..6) + DOAX2 only (7, 8)
+  add(12, "doax2", "lei_suit1", 7, 50);
+  add(12, "doax2", "lei_suit2", 8, 51);
+
+  // Hayabusa (1): colour slot only (4) -> still DOA4 only!
+  add(1, "", "ryu_colour", 4, 60);
+
+  return BuildCatalogFromApply(max_before, applied, applied_rows, list);
+}
+
+void TestCategoryLabelsAndClassification() {
+  CHECK(std::string(CategoryLabel(Category::kAll)) == "ALL");
+  CHECK(std::string(CategoryLabel(Category::kDoa4)) == "DOA4");
+  CHECK(std::string(CategoryLabel(Category::kDoa2u)) == "DOA2U");
+  CHECK(std::string(CategoryLabel(Category::kDoa3)) == "DOA3");
+  CHECK(std::string(CategoryLabel(Category::kDoax2)) == "DOAX2");
+
+  CHECK(CategoryForEntry(MakeEntry(5, "", "col")) == Category::kDoa4);
+  CHECK(CategoryForEntry(MakeEntry(5, "doa2u", "kas01")) == Category::kDoa2u);
+  CHECK(CategoryForEntry(MakeEntry(5, "doa3", "kas01")) == Category::kDoa3);
+  CHECK(CategoryForEntry(MakeEntry(5, "doax2", "suit")) == Category::kDoax2);
+  CHECK(CategoryForEntry(MakeEntry(5, "custom", "pack")) == Category::kDoax2);
+}
+
+void TestCatalogCategoriesAndOrder() {
+  const Catalog cat = BuildSampleCatalog();
+  CHECK(cat.any_multi_category);
+
+  // Kasumi: ALL -> DOA4 -> DOA2U -> DOA3 -> DOAX2
+  CHECK(cat.HasMultipleCategories(5, 15));
+  const auto k_avail = cat.AvailableCategories(5, 15);
+  CHECK(k_avail.size() == 5);
+  CHECK(k_avail[0] == Category::kAll);
+  CHECK(k_avail[1] == Category::kDoa4);
+  CHECK(k_avail[2] == Category::kDoa2u);
+  CHECK(k_avail[3] == Category::kDoa3);
+  CHECK(k_avail[4] == Category::kDoax2);
+
+  // Lei Fang: ALL -> DOA4 -> DOAX2 (no DOA2U / DOA3)
+  CHECK(cat.HasMultipleCategories(12, 9));
+  const auto l_avail = cat.AvailableCategories(12, 9);
+  CHECK(l_avail.size() == 3);
+  CHECK(l_avail[0] == Category::kAll);
+  CHECK(l_avail[1] == Category::kDoa4);
+  CHECK(l_avail[2] == Category::kDoax2);
+
+  // Hayabusa: DOA4 + colour slot only -> single category -> filter hidden!
+  CHECK(!cat.HasMultipleCategories(1, 5));
+  const auto h_avail = cat.AvailableCategories(1, 5);
+  CHECK(h_avail.size() == 1);
+  CHECK(h_avail[0] == Category::kAll);
+
+  // Kasumi with actual_count = 8 (only DOA4 + colour slot unlocked): single category
+  CHECK(!cat.HasMultipleCategories(5, 8));
+}
+
+void TestCategorySteppingAndWrap() {
+  const Catalog cat = BuildSampleCatalog();
+
+  // Right wrap on Kasumi: ALL -> DOA4 -> DOA2U -> DOA3 -> DOAX2 -> ALL
+  Category c = Category::kAll;
+  c = cat.StepCategory(5, 15, c, +1); CHECK(c == Category::kDoa4);
+  c = cat.StepCategory(5, 15, c, +1); CHECK(c == Category::kDoa2u);
+  c = cat.StepCategory(5, 15, c, +1); CHECK(c == Category::kDoa3);
+  c = cat.StepCategory(5, 15, c, +1); CHECK(c == Category::kDoax2);
+  c = cat.StepCategory(5, 15, c, +1); CHECK(c == Category::kAll);
+
+  // Left wrap on Kasumi: ALL -> DOAX2 -> DOA3 -> DOA2U -> DOA4 -> ALL
+  c = cat.StepCategory(5, 15, c, -1); CHECK(c == Category::kDoax2);
+  c = cat.StepCategory(5, 15, c, -1); CHECK(c == Category::kDoa3);
+  c = cat.StepCategory(5, 15, c, -1); CHECK(c == Category::kDoa2u);
+  c = cat.StepCategory(5, 15, c, -1); CHECK(c == Category::kDoa4);
+  c = cat.StepCategory(5, 15, c, -1); CHECK(c == Category::kAll);
+
+  // Single-category character always stays on ALL
+  CHECK(cat.StepCategory(1, 5, Category::kAll, +1) == Category::kAll);
+  CHECK(cat.StepCategory(1, 5, Category::kAll, -1) == Category::kAll);
+}
+
+void TestFilteredMappingAndNavigation() {
+  const Catalog cat = BuildSampleCatalog();
+  const uint32_t actual = 15;
+  const uint32_t unfiltered_list = 16;  // 0..14 real + 15 RANDOM
+
+  // DOA4 has 0..7 (8 costumes), DOA2U has 8..9 (2), DOA3 has 10..11 (2), DOAX2 has 12..14 (3)
+  CHECK(cat.FilteredCostumes(5, actual, Category::kDoa4).size() == 8);
+  CHECK(cat.FilteredCostumes(5, actual, Category::kDoa2u) == (std::vector<uint8_t>{8, 9}));
+  CHECK(cat.FilteredCostumes(5, actual, Category::kDoa3) == (std::vector<uint8_t>{10, 11}));
+  CHECK(cat.FilteredCostumes(5, actual, Category::kDoax2) == (std::vector<uint8_t>{12, 13, 14}));
+
+  CHECK(cat.FilteredListCount(5, actual, Category::kDoa2u, true) == 3);   // COS. 1, COS. 2, RANDOM
+  CHECK(cat.FilteredListCount(5, actual, Category::kDoa2u, false) == 2);  // COS. 1, COS. 2
+
+  // Real <-> Filtered mapping including RANDOM row
+  CHECK(cat.RealToFilteredRow(5, actual, unfiltered_list, Category::kDoa2u, true, 8) == 0);
+  CHECK(cat.RealToFilteredRow(5, actual, unfiltered_list, Category::kDoa2u, true, 9) == 1);
+  CHECK(cat.RealToFilteredRow(5, actual, unfiltered_list, Category::kDoa2u, true, 15) == 2);
+  CHECK(cat.FilteredRowToReal(5, actual, unfiltered_list, Category::kDoa2u, true, 0) == 8);
+  CHECK(cat.FilteredRowToReal(5, actual, unfiltered_list, Category::kDoa2u, true, 1) == 9);
+  CHECK(cat.FilteredRowToReal(5, actual, unfiltered_list, Category::kDoa2u, true, 2) == 15);
+
+  // LandingCostumeForCategory:
+  // On COS 1 (0, DOA4) -> switch to DOA4 keeps 0; switch to DOA2U jumps to 8; switch from 8 to ALL keeps 8
+  CHECK(cat.LandingCostumeForCategory(5, actual, unfiltered_list, Category::kDoa4, true, 0) == 0);
+  CHECK(cat.LandingCostumeForCategory(5, actual, unfiltered_list, Category::kDoa2u, true, 0) == 8);
+  CHECK(cat.LandingCostumeForCategory(5, actual, unfiltered_list, Category::kAll, true, 8) == 8);
+  // On RANDOM (15) -> switch to DOAX2 jumps to 12 (first DOAX2 costume)
+  CHECK(cat.LandingCostumeForCategory(5, actual, unfiltered_list, Category::kDoax2, true, 15) == 12);
+  // Duplicate avoidance on landing: if 8 is taken, land on 9
+  CHECK(cat.LandingCostumeForCategory(5, actual, unfiltered_list, Category::kDoa2u, true, 0,
+                                      [](uint8_t c) { return c == 8; }) == 9);
+
+  // Up/Down stepping inside DOA2U (8, 9, RANDOM=15):
+  uint32_t cur = 8;
+  cur = cat.StepFilteredCostume(5, actual, unfiltered_list, Category::kDoa2u, true, cur, +1);
+  CHECK(cur == 9);
+  cur = cat.StepFilteredCostume(5, actual, unfiltered_list, Category::kDoa2u, true, cur, +1);
+  CHECK(cur == 15);  // RANDOM
+  cur = cat.StepFilteredCostume(5, actual, unfiltered_list, Category::kDoa2u, true, cur, +1);
+  CHECK(cur == 8);   // wraps back to COS. 1 of DOA2U
+  cur = cat.StepFilteredCostume(5, actual, unfiltered_list, Category::kDoa2u, true, cur, -1);
+  CHECK(cur == 15);  // Up wraps to RANDOM
+
+  // Duplicate skipping while stepping inside DOAX2 (12, 13, 14, RANDOM=15), with 13 taken:
+  cur = 12;
+  cur = cat.StepFilteredCostume(5, actual, unfiltered_list, Category::kDoax2, true, cur, +1,
+                                [](uint8_t c) { return c == 13; });
+  CHECK(cur == 14);
+  cur = cat.StepFilteredCostume(5, actual, unfiltered_list, Category::kDoax2, true, cur, +1,
+                                [](uint8_t c) { return c == 13; });
+  CHECK(cur == 15);  // RANDOM is never skipped
+}
+
+void TestPlayerResetAndCharacterSync() {
+  Players players{};
+  SyncCharacter(players, 0, 5);
+  players[0].category = Category::kDoa2u;
+  SyncCharacter(players, 0, 5);  // same character keeps active category
+  CHECK(players[0].category == Category::kDoa2u);
+
+  SyncCharacter(players, 0, 12);  // switching characters resets to ALL
+  CHECK(players[0].category == Category::kAll);
+  CHECK(players[0].character == 12);
+
+  players[0].category = Category::kDoax2;
+  ResetPlayer(players, 0);
+  CHECK(players[0].category == Category::kAll);
+  CHECK(players[0].character == -1);
+}
+
+void TestScopedRandomCostume() {
+  const Catalog cat = BuildSampleCatalog();
+  const std::vector<uint8_t> doa3_pool = cat.FilteredCostumes(5, 15, Category::kDoa3);  // {10, 11}
+  CHECK(doa3_pool == (std::vector<uint8_t>{10, 11}));
+
+  uint32_t state = 0x12345u;
+  auto draw31 = [&]() -> uint32_t {
+    state = state * 1103515245u + 12345u;
+    return (state >> 1) & 0x7FFFFFFFu;
+  };
+
+  std::set<uint8_t> seen;
+  for (int i = 0; i < 64; ++i) {
+    rcs::RollInput in;
+    in.character = 5;
+    in.actual_count = 15;
+    in.retail_max = 7;
+    in.underwear_button = 1;
+    in.allowed_costumes = doa3_pool;
+    const rcs::RollResult r = rcs::RollRandomCostumeAndVariant(
+        in,
+        [](uint8_t) -> rcs::CostumeMeta {
+          return {rcs::PartsPolicy{rcs::PartsKind::kHairstyle, 3, 2, 0}, 1};
+        },
+        draw31);
+    CHECK(r.costume == 10 || r.costume == 11);
+    CHECK((r.variant % 2u) == 1u);  // underwear button 1 honored
+    CHECK(r.variant < 6u);          // row in 0..2, u=1
+    seen.insert(r.costume);
+  }
+  CHECK(seen.size() == 2);
+
+  // Mirror-match avoidance stays inside allowed_costumes
+  rcs::RollInput avoid_in;
+  avoid_in.character = 5;
+  avoid_in.actual_count = 15;
+  avoid_in.retail_max = 7;
+  avoid_in.avoid_costume = 10;
+  avoid_in.allowed_costumes = doa3_pool;
+  const rcs::RollResult r_avoid = rcs::RollRandomCostumeAndVariant(
+      avoid_in, [](uint8_t) { return rcs::CostumeMeta{}; }, []() -> uint32_t { return 0; });
+  CHECK(r_avoid.costume == 11);
+
+  // ResolveCommittedRandomSlots with scoped pool on team 0 and unscoped (ALL) on team 1
+  const std::vector<rcs::CommittedSlot> slots = {
+      {0, 0, 5, rcs::kRandomCostumeSentinel, 0},
+      {1, 0, 5, rcs::kRandomCostumeSentinel, 0},
+  };
+  const auto resolved = rcs::ResolveCommittedRandomSlots(
+      slots,
+      [&](const rcs::CommittedSlot& s) -> rcs::SlotOwnerInfo {
+        rcs::SlotOwnerInfo info;
+        info.actual_count = 15;
+        info.retail_max = 7;
+        if (s.team == 0) info.allowed_costumes = cat.FilteredCostumes(5, 15, Category::kDoax2);  // {12, 13, 14}
+        return info;
+      },
+      draw31);
+  CHECK(resolved.size() == 2);
+  CHECK(resolved[0].rolled_costume >= 12 && resolved[0].rolled_costume <= 14);
+  CHECK(resolved[1].rolled_costume < 15);
+}
+
+void TestOverlayBadgeLayoutAndVisibility() {
+  int cb_calls = 0;
+  bool last_want = false;
+  SetOverlayVisibilityCallback([&](bool want) {
+    ++cb_calls;
+    last_want = want;
+  });
+
+  // 16:9 P1 portrait box (left side) and P2 portrait box (right side)
+  OverlayBadge b1{};
+  b1.visible = true;
+  b1.category = Category::kDoa2u;
+  b1.vx = 60.0f; b1.vy = 80.0f; b1.vw = 520.0f; b1.vh = 400.0f;
+  b1.fb_w = 1280.0f; b1.fb_h = 720.0f; b1.uw_scale = 1.0f;
+  PublishOverlayBadge(0, b1);
+  CHECK(cb_calls == 1 && last_want);
+
+  const BadgeRect r16 = ComputeBadgeRect(b1, 0.0f, 0.0f, 1920.0f, 1080.0f);
+  CHECK(r16.valid);
+  // Right edge of badge must sit inside portrait right edge (580 * 1.5 = 870) and to the right of portrait center
+  const float p1_left_16 = 60.0f * 1.5f;
+  const float p1_right_16 = (60.0f + 520.0f) * 1.5f;
+  CHECK(r16.box_x > (p1_left_16 + p1_right_16) * 0.5f);
+  CHECK(r16.box_x + r16.box_w + r16.arrow_gap + r16.arrow_size <= p1_right_16 + 1.0f);
+
+  // 21:9 ultrawide (2560x1080, uw_scale = 0.75, portrait narrowed: vx = 60*0.75 + 160 = 205, vw = 520*0.75 = 390)
+  OverlayBadge b21 = b1;
+  b21.vx = 60.0f * 0.75f + 160.0f;
+  b21.vw = 520.0f * 0.75f;
+  b21.uw_scale = 0.75f;
+  const BadgeRect r21 = ComputeBadgeRect(b21, 0.0f, 0.0f, 2560.0f, 1080.0f);
+  CHECK(r21.valid);
+  // Same physical pixel dimensions as 1920x1080!
+  CHECK(std::fabs(r21.box_w - r16.box_w) < 0.5f);
+  CHECK(std::fabs(r21.box_h - r16.box_h) < 0.5f);
+  CHECK(std::fabs(r21.box_x - (r16.box_x + 320.0f)) < 0.5f);
+
+  // 32:9 ultrawide (3840x1080, uw_scale = 0.5, portrait narrowed: vx = 60*0.5 + 320 = 350, vw = 520*0.5 = 260)
+  OverlayBadge b32 = b1;
+  b32.vx = 60.0f * 0.5f + 320.0f;
+  b32.vw = 520.0f * 0.5f;
+  b32.uw_scale = 0.5f;
+  const BadgeRect r32 = ComputeBadgeRect(b32, 0.0f, 0.0f, 3840.0f, 1080.0f);
+  CHECK(r32.valid);
+  CHECK(std::fabs(r32.box_w - r16.box_w) < 0.5f);
+  CHECK(std::fabs(r32.box_x - (r16.box_x + 960.0f)) < 0.5f);
+
+  // Hiding player 0 triggers visibility callback false
+  HideOverlayBadge(0);
+  CHECK(cb_calls == 2 && !last_want);
+  SetOverlayVisibilityCallback(nullptr);
+}
+
+}  // namespace
+
+int main() {
+  TestCategoryLabelsAndClassification();
+  TestCatalogCategoriesAndOrder();
+  TestCategorySteppingAndWrap();
+  TestFilteredMappingAndNavigation();
+  TestPlayerResetAndCharacterSync();
+  TestScopedRandomCostume();
+  TestOverlayBadgeLayoutAndVisibility();
+
+  std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}
