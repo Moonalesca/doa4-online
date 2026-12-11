@@ -47,6 +47,18 @@
 - **DOA ONLINE host migration (rooms no longer disband when host leaves or drops):** Kept multi-player rooms alive across both clean host departures and host timeouts/crashes while preserving UDP direct/relay connections, custom costume catalogs, and in-progress spectated matches. The game's promoted host now claims the existing room in place via `ROOM_CLAIM` (with retry handling and clean fallback) so remaining players stay together in the lobby instead of being booted back to the avatar screen.
 - **Asleep-monitor / headless CPU spin (`rexglue-sdk` `483e206f`):** Paced `DXGI UI Tick` when `WaitForVBlank` returns immediately while displays are asleep or headless, cutting UI-tick thread CPU by 99.8% (saving a full CPU core) while preserving normal vblank waits on awake monitors.
 
+### Performance Benchmark (0.4.26 -> 0.4.27)
+Headless, muted interleaved A/B benchmark of the shipped Windows x64 releases (`2` pairs per script, `DOA4_RP=off`, `DOA4_GX=timing`, steady-state mean):
+
+| Script | GPU Frame Time | GPU Upload | GPU Thread CPU | Process CPU | Worker Threads |
+|---|---:|---:|---:|---:|---:|
+| **`tag_b`** | `2.49 -> 0.94 ms` (**-62.4%**) | `1.39 -> 0.10 ms` (**-92.5%**) | `2.84 -> 2.21 ms` (**-22.0%**) | `11.40 -> 9.49 ms` (**-16.8%**) | `-17.9%` cycles |
+| **`single_savanna`** | `1.59 -> 0.93 ms` (**-41.9%**) | `0.59 -> 0.06 ms` (**-89.1%**) | `2.82 -> 2.15 ms` (**-23.7%**) | `9.61 -> 7.59 ms` (**-21.0%**) | `-19.2%` cycles |
+| **`single_playground`** | `3.92 -> 1.16 ms` (**-70.3%**) | `2.12 -> 0.17 ms` (**-92.0%**) | `3.90 -> 2.99 ms` (**-23.3%**) | `13.10 -> 10.51 ms` (**-19.8%**) | `-26.4%` cycles |
+
+- **Binary & package size:** `dead_or_alive_4.exe` `48.22 -> 44.12 MB` (**-8.5%**); Windows release `.zip` `24.36 -> 23.44 MB` (**-3.8%**).
+- **Determinism:** 100% bit-identical `game_obj` and `netmatch` digests across all 22,545 measured frames (`tag_b`: 7,739; `single_savanna`: 7,573; `single_playground`: 7,233; 0 mismatches).
+
 ## 0.4.26 (2026-12-10)
 
 ### Added
