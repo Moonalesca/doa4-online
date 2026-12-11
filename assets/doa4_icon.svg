@@ -1,0 +1,75 @@
+<svg viewBox="0 0 256 256" width="256" height="256" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="44%" r="65%">
+      <stop offset="0%" stop-color="#164e63"/>
+      <stop offset="48%" stop-color="#0b192c"/>
+      <stop offset="100%" stop-color="#030712"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="25%" stop-color="#94a3b8"/>
+      <stop offset="50%" stop-color="#1e293b"/>
+      <stop offset="75%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#f8fafc"/>
+    </linearGradient>
+    <linearGradient id="metalTop" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="42%" stop-color="#e0f2fe"/>
+      <stop offset="48%" stop-color="#475569"/>
+      <stop offset="53%" stop-color="#cbd5e1"/>
+      <stop offset="84%" stop-color="#f8fafc"/>
+      <stop offset="100%" stop-color="#94a3b8"/>
+    </linearGradient>
+    <linearGradient id="darkCore" x1="0" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#25547a"/>
+      <stop offset="45%" stop-color="#0c1d33"/>
+      <stop offset="100%" stop-color="#163b5c"/>
+    </linearGradient>
+    <linearGradient id="flare" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0"/>
+      <stop offset="45%" stop-color="#7dd3fc" stop-opacity="0.85"/>
+      <stop offset="50%" stop-color="#ffffff" stop-opacity="1"/>
+      <stop offset="55%" stop-color="#38bdf8" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#0284c7" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="clip">
+      <polygon points="56,12 200,12 244,56 244,200 200,244 56,244 12,200 12,56"/>
+    </clipPath>
+    <clipPath id="coreClip">
+      <path fill-rule="evenodd" d="M158 54 L181 54 L158 155 L200 155 L196 168 L153 168 L143 204 L128 204 L138 168 L56 168 L60 155 L142 54 Z M148 76 L83 151 L133 151 Z"/>
+    </clipPath>
+    <filter id="sh" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="7" stdDeviation="6" flood-color="#000000" flood-opacity="0.7"/>
+    </filter>
+  </defs>
+
+  <g clip-path="url(#clip)">
+    <rect width="256" height="256" fill="url(#bg)"/>
+    <rect x="0" y="96" width="256" height="58" fill="#38bdf8" opacity="0.06"/>
+    <polygon points="8,196 226,22 248,44 30,218" fill="url(#flare)" opacity="0.28"/>
+    <line x1="16" y1="208" x2="236" y2="34" stroke="url(#flare)" stroke-width="5"/>
+
+    <g filter="url(#sh)">
+      <!-- Extruded electric-blue 3D edge -->
+      <path d="M161 40 L200 40 L175 144 L218 144 L208 182 L166 182 L156 220 L114 220 L124 182 L38 182 L47 146 L136 40 Z"
+            transform="translate(4, 5)" fill="#0284c7" opacity="0.8"/>
+      <!-- Outer liquid-chrome bevel -->
+      <path d="M159 38 L198 38 L173 142 L216 142 L206 180 L164 180 L154 218 L112 218 L122 180 L36 180 L45 144 L134 38 Z"
+            fill="url(#metalTop)"/>
+      <!-- Recessed dark-steel inner plate (compound evenodd path so inner chrome bevel is perfectly flush) -->
+      <g clip-path="url(#coreClip)">
+        <rect x="36" y="38" width="184" height="184" fill="url(#darkCore)"/>
+        <path d="M142 54 L164 54 L108 168 L56 168 L60 155 Z" fill="#7dd3fc" opacity="0.22"/>
+      </g>
+      <!-- Clean inner triangle cutout (inset cleanly inside the inner chrome bevel) -->
+      <polygon points="139,94 97,143 128,143" fill="#071324"/>
+      <!-- Specular 4-point star glint at upper apex -->
+      <path d="M140 24 L144 37 L158 41 L144 45 L140 58 L136 45 L122 41 L136 37 Z" fill="#ffffff" opacity="0.95"/>
+    </g>
+  </g>
+
+  <polygon points="56,12 200,12 244,56 244,200 200,244 56,244 12,200 12,56"
+           fill="none" stroke="url(#rim)" stroke-width="10"/>
+  <polygon points="62,23 194,23 233,62 233,194 194,233 62,233 23,194 23,62"
+           fill="none" stroke="#7dd3fc" stroke-opacity="0.3" stroke-width="2"/>
+</svg>
