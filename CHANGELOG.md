@@ -3,6 +3,7 @@
 ## 0.4.28 (Unreleased)
 
 ### Improved
+- **Non-blocking UI overlay presentation (`rexglue-sdk` `5599169c`, `d45e9083`):** Double-buffers ImGui overlay draw lists on the UI thread so the present thread no longer blocks in `RunSynchronous` when F7, Esc menu, or other overlays are visible, cutting overlay-open present wait by ~84% (`47-52 -> 7-9 us` median, `86-140 -> 12-19 us` p99) and preventing frame freezes during window drag/resize (`DOA4_ASYNC_OVERLAY=0` to disable).
 
 ## 0.4.27 (2026-12-11)
 
