@@ -3938,6 +3938,248 @@ static void SlimOracleBody(const std::string& manifest, bool timed, int* lines_r
   CHECKF(median <= kOracleTimeBarMs, "start-up median %.3f ms is over %.0f ms", median, kOracleTimeBarMs);
 }
 
+// CopyMode::kSlimV2 (Level::kX043): global spatial cell averaging welds vertices across keys while preserving each
+// key's own payload, keeps covered (layer 1) vs outer (layer 0) layers separate, matches ChooseHGlobal count, and
+// produces bit-identical deterministic output through AddCopies / SlimCopies.
+static void TestSlimV2() {
+  // 1. MergeGlobal: two triangles on different keys share a seam cell (layer 0); both must receive the exact same
+  //    globally averaged position while keeping their own first-member payload, and a layer-1 vertex in the same
+  //    spatial cell must stay separate.
+  const std::vector<sl::Tri> tris = {
+      sl::Tri{0, {0, 1, 2}, {{{0.01, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}}}, {10, 11, 12}},
+      sl::Tri{1, {3, 4, 5}, {{{0.03, 0.0, 0.0}, {-1.0, 0.0, 0.0}, {0.0, -1.0, 0.0}}}, {20, 21, 22}},
+      sl::Tri{2, {6, 7, 8}, {{{0.02, 0.0, 0.0}, {0.0, 2.0, 0.0}, {2.0, 0.0, 0.0}}}, {30, 31, 32}},
+  };
+  const std::vector<std::array<uint8_t, 3>> layers = {{0, 0, 0}, {0, 0, 0}, {1, 0, 0}};
+  const auto org = sl::Origin(tris);
+  const sl::Merged mg = sl::MergeGlobal(tris, layers, 0.1, org);
+  CHECK(mg.size() == 3);
+  if (mg.size() == 3) {
+    // Key 0 and Key 1 share cell (0, 0, 0, layer=0): mean of 0.01 and 0.03 = 0.02, exact same position, distinct payloads.
+    CHECK(mg[0].pos[0] == mg[1].pos[0]);
+    CHECK(std::fabs(mg[0].pos[0][0] - 0.02) < 1e-12);
+    CHECK(mg[0].payload[0] == 10 && mg[1].payload[0] == 20);
+    // Key 2 corner 0 is in layer 1: separate cell with its own position (0.02) and payload 30, and does not shift
+    // layer 0's average if we perturb layer 1.
+    CHECK(mg[2].payload[0] == 30);
+  }
+  // Perturb layer-1 vertex: must not change layer-0 seam position.
+  std::vector<sl::Tri> tris2 = tris;
+  tris2[2].pos[0][0] = 0.04;
+  const sl::Merged mg2 = sl::MergeGlobal(tris2, layers, 0.1, sl::Origin(tris2));
+  CHECK(mg2.size() == 3 && mg2[0].pos[0] == mg[0].pos[0] && mg2[1].pos[0] == mg[1].pos[0]);
+  CHECK(std::fabs(mg2[2].pos[0][0] - 0.04) < 1e-12);
+
+  // 2. ChooseHGlobal: returned count <= target and matches MergeGlobal at chosen h.
+  const sl::Chosen ch = sl::ChooseHGlobal(tris, layers, 9);
+  CHECK(sl::Count(ch.merged) <= 9);
+  CHECK(sl::Count(ch.merged) == sl::Count(sl::MergeGlobal(tris, layers, ch.h, org)));
+
+  // 3. AddCopies(..., CopyMode::kSlimV2) on AddBase + determinism (two runs bit-identical, valid TPR/CAT).
+  const add::Files f = add::FilesOf(add::AddCase{"v2_base", add::AddBase(), 30});
+  sl::Result r1, r2;
+  std::string err1, err2;
+  CHECK(sl::SlimCopies("v2_base", f.tpr, f.cat, f.ref_tpr, f.ref_cat, sl::CopyMode::kSlimV2, &r1, &err1));
+  CHECK(sl::SlimCopies("v2_base", f.tpr, f.cat, f.ref_tpr, f.ref_cat, sl::CopyMode::kSlimV2, &r2, &err2));
+  CHECK(r1.tpr == r2.tpr && r1.cat == r2.cat);
+  // kSlim output is unaffected (distinct from kSlimV2 or valid independent build).
+  sl::Result r_slim;
+  std::string err_s;
+  CHECK(sl::SlimCopies("v2_base", f.tpr, f.cat, f.ref_tpr, f.ref_cat, sl::CopyMode::kSlim, &r_slim, &err_s));
+  CHECK(!r1.tpr.empty() && !r_slim.tpr.empty());
+
+  // 4. Regression test for ScanKindV2 bone ownership, copy-tree adjacency, and bounded joint cap:
+  //    Main skeleton mirrors DOA4's quirk where shin (0x9007) is parented to hips (0x9002), while the copy group
+  //    (0x02 / 0x04) has the clean anatomical chain hips (0x9002) -> thigh (0x9006) -> shin (0x9007).
+  {
+    scan::Scene sc;
+    sc.suit_nodes = {{0, -1, 0.0, 0.0, 0.0},       // 0x9002 hips
+                     {1, 0, 0.08, -0.02, 0.0},     // 0x9006 thigh
+                     {2, 0, 0.08, -0.42, 0.0}};    // 0x9007 shin (parent=hips in main model!)
+    sc.main = {{0x9002, 0}, {0x9006, 1}, {0x9007, 2}};
+    sc.ref_main = sc.main;
+    sc.ref_nodes = sc.suit_nodes;
+    // Group 0x02 copy nodes (old ids 20..22 -> new ids 3..5): clean chain 20 -> 21 -> 22.
+    sc.ref_nodes.push_back({20, -1, 0.0, 0.0, 0.0});
+    sc.ref_nodes.push_back({21, 20, 0.08, -0.02, 0.0});
+    sc.ref_nodes.push_back({22, 21, 0.0, -0.40, 0.0});
+    // Group 0x04 copy nodes (old ids 30..32 -> new ids 6..8): clean chain 30 -> 31 -> 32.
+    sc.ref_nodes.push_back({30, -1, 0.0, 0.0, 0.0});
+    sc.ref_nodes.push_back({31, 30, 0.08, -0.02, 0.0});
+    sc.ref_nodes.push_back({32, 31, 0.0, -0.40, 0.0});
+    sc.g2 = {{0x9002, 20}, {0x9006, 21}, {0x9007, 22}};
+    sc.g4 = {{0x9002, 30}, {0x9006, 31}, {0x9007, 32}};
+
+    using MS = synth::MeshSpec;
+    // Obj 0 (hips): one dummy pelvis tri well above hip joint.
+    sc.objs.push_back({{},
+                       {{{scan::V({0.0, 0.10, 0.0}), scan::V({0.02, 0.10, 0.0}), scan::V({0.0, 0.12, 0.0})},
+                         {0, 1, 2}}},
+                       {MS{.decl = 0, .istart = 0, .icount = 3, .tex = 1}}});
+    // Obj 1 (thigh, local origin (0.08, -0.02, 0)): palette [1 (thigh), 0 (hips)].
+    //   Tri A (v0..2): mid-thigh at world y=-0.25..-0.28 with 90% thigh / 10% hips -> MUST go ONLY to thigh (new id 4).
+    //   Tri B (v3..5): hip-seam straddler (v3 60% hips, v4/v5 60% thigh) -> MUST go to BOTH hips (3) and thigh (4).
+    //   Tri C (v6..8): long thigh tri, v6 at world y=-0.04 (2cm from hip joint), v7/v8 at y=-0.14 (12cm away),
+    //                  all 100% thigh -> MUST stay ONLY on thigh (4), NOT leak onto hips (3).
+    sc.objs.push_back(
+        {{1, 0},
+         {{{scan::V({0.0, -0.23, 0.0}, {0.90, 0.10, 0, 0}), scan::V({0.02, -0.23, 0.0}, {0.90, 0.10, 0, 0}),
+            scan::V({0.0, -0.26, 0.0}, {0.90, 0.10, 0, 0}),
+            scan::V({0.0, -0.08, 0.0}, {0.40, 0.60, 0, 0}), scan::V({0.02, -0.10, 0.0}, {0.60, 0.40, 0, 0}),
+            scan::V({0.0, -0.10, 0.0}, {0.60, 0.40, 0, 0}),
+            scan::V({0.0, -0.02, 0.0}, {1.0, 0.0, 0, 0}), scan::V({0.02, -0.12, 0.0}, {1.0, 0.0, 0, 0}),
+            scan::V({0.0, -0.12, 0.0}, {1.0, 0.0, 0, 0})},
+           {0, 1, 2, 0xFFFF, 3, 4, 5, 0xFFFF, 6, 7, 8}}},
+         {MS{.decl = 0, .istart = 0, .icount = 11, .tex = 1}}});
+    // Obj 2 (shin, local origin (0.08, -0.42, 0)): unskinned (100% shin).
+    //   Tri D (v0..2): right below knee joint (world y=-0.425..-0.440, centroid 1.3cm from knee, all corners < 3cm)
+    //                  -> MUST bridge onto thigh (4), and MUST NOT bridge onto hips (3)!
+    sc.objs.push_back({{},
+                       {{{scan::V({0.0, -0.005, 0.0}), scan::V({0.015, -0.005, 0.0}), scan::V({0.0, -0.020, 0.0})},
+                         {0, 1, 2}}},
+                       {MS{.decl = 0, .istart = 0, .icount = 3, .tex = 1}}});
+
+    const scan::ScanCase c{"v2_hips_leak", sc};
+    const scan::Loaded ld = scan::Load(c.name, scan::BuildCase(c));
+    sl::BindGuard(ld.suit, ld.ref);
+    const sl::Layout lay = sl::MakeLayout(ld.suit, ld.ref);
+    const sl::ScanV2 v2 = sl::ScanKindV2(ld.suit, ld.ref, lay, 2);
+
+    const int64_t hips_nd = lay.g2.node_of_code.at(0x9002);
+    const int64_t thigh_nd = lay.g2.node_of_code.at(0x9006);
+    const int64_t shin_nd = lay.g2.node_of_code.at(0x9007);
+
+    auto nodes_of_tri = [&](uint32_t oid, uint16_t v0) {
+      std::set<int64_t> out;
+      for (const sl::Tri& tr : v2.scan.tris) {
+        const auto& s0 = v2.scan.vid_src[tr.vid[0]];
+        if (s0[0] == oid && s0[2] == v0) out.insert(v2.scan.keys[tr.key].node);
+      }
+      return out;
+    };
+    const auto tri_a = nodes_of_tri(1, 0);  // mid-thigh 90/10
+    const auto tri_b = nodes_of_tri(1, 3);  // hip seam straddler
+    const auto tri_c = nodes_of_tri(1, 6);  // long thigh tri
+    const auto tri_d = nodes_of_tri(2, 0);  // knee-adjacent shin tri
+
+    CHECKF(tri_a == std::set<int64_t>{thigh_nd}, "mid-thigh 90/10 tri leaked to %zu nodes", tri_a.size());
+    CHECKF(tri_b == (std::set<int64_t>{hips_nd, thigh_nd}), "hip seam straddler got %zu nodes", tri_b.size());
+    CHECKF(tri_c == std::set<int64_t>{thigh_nd}, "long thigh tri leaked to %zu nodes", tri_c.size());
+    CHECKF(tri_d == (std::set<int64_t>{thigh_nd, shin_nd}), "knee shin tri got %zu nodes (hips=%zu, thigh=%zu, shin=%zu)",
+           tri_d.size(), tri_d.count(hips_nd), tri_d.count(thigh_nd), tri_d.count(shin_nd));
+  }
+}
+
+// Regression tests for the three extras-costume ScanKindV2 hardening rules (hel03, hak03, hak08, cri05):
+// (1) EyeballObjects: symmetric unmapped leaf eyeball pair parented to 0x9000 above 0x9101 is skipped, while normal
+//     chest / non-eyeball unmapped leaves stay.
+// (2) Unmapped upper-arm pivot inheritance + 0x9120 forearm fallback + generalized Rule T1 (hak03/hak08 kimono arm):
+//     shoulder/forearm/elbow meshes resolve to 0x9008/0x9004 instead of falling through to 0x9000 (chest).
+// (3) Duplicate-0x9000 lower cloth skirt redirect (hak03/hak08 obj 5): secondary unskinned 0x9000 cloth skirt below
+//     hips moves to 0x9002 (hips) while primary 0x9000 chest stays on 0x9000.
+static void TestSlimV2ExtrasHardening() {
+  scan::Scene sc;
+  // Suit nodes (ids 0..11):
+  //  0: hips 0x9002 (0, 0, 0)
+  //  1: primary chest 0x9000 (0, 0.185, 0) -> parent -1 (depth 0, wins ChannelMap)
+  //  2: neck 0x9101 (0, 0.486, 0) -> parent 1
+  //  3: right eyeball (unmapped leaf, parent 1, (0.029, 0.59, 0.05))
+  //  4: left eyeball  (unmapped leaf, parent 1, (-0.029, 0.59, 0.05))
+  //  5: unmapped chest brooch (asymmetric leaf below neck, parent 1, (0.04, 0.35, 0.10)) -> MUST stay on chest!
+  //  6: unmapped upper-arm pivot (parent 1, (0.124, 0.406, -0.019)) -> child 7 (0x9008) at exact same world pos
+  //  7: kimono sleeve 0x9008 (parent 6, local (0, 0, 0))
+  //  8: sleeve cuff 0x9004 (parent 7, local (0.247, 0, 0) -> world (0.371, 0.406, -0.019))
+  //  9: forearm skin 0x9120 (parent 6, local (0.247, 0, 0), pal=[10 (hand), 6 (pivot)]) -> generalized T1!
+  // 10: hand 0x9005 (parent 9, local (0.247, 0, 0) -> world (0.618, 0.406, -0.019))
+  // 11: duplicate-0x9000 kimono cloth skirt (parent 1, depth 1, local (0, 0, 0), verts Y = -0.60..+0.15) -> hips!
+  sc.suit_nodes = {
+      {0, -1, 0.0, 0.0, 0.0},
+      {1, -1, 0.0, 0.185, 0.0},
+      {2, 1, 0.0, 0.301, 0.0},
+      {3, 1, 0.029, 0.405, 0.05},
+      {4, 1, -0.029, 0.405, 0.05},
+      {5, 1, 0.04, 0.165, 0.10},
+      {6, 1, 0.124, 0.221, -0.019},
+      {7, 6, 0.0, 0.0, 0.0},
+      {8, 7, 0.247, 0.0, 0.0},
+      {9, 6, 0.247, 0.0, 0.0},
+      {10, 9, 0.247, 0.0, 0.0},
+      {11, 1, 0.0, 0.0, 0.0},
+  };
+  sc.main = {{0x9002, 0}, {0x9000, 1}, {0x9101, 2}, {0x9008, 7}, {0x9004, 8}, {0x9120, 9}, {0x9005, 10}, {0x9000, 11}};
+  sc.ref_main = sc.main;
+  sc.ref_nodes = sc.suit_nodes;
+  // Group 0x02 copy nodes (old ids 20..24): hips(20) -> chest(21) -> uarm(22) -> farm(23) -> hand(24)
+  sc.ref_nodes.push_back({20, -1, 0.0, 0.0, 0.0});
+  sc.ref_nodes.push_back({21, 20, 0.0, 0.185, 0.0});
+  sc.ref_nodes.push_back({22, 21, 0.124, 0.221, -0.019});
+  sc.ref_nodes.push_back({23, 22, 0.247, 0.0, 0.0});
+  sc.ref_nodes.push_back({24, 23, 0.247, 0.0, 0.0});
+  // Group 0x04 copy nodes (old ids 30..34)
+  sc.ref_nodes.push_back({30, -1, 0.0, 0.0, 0.0});
+  sc.ref_nodes.push_back({31, 30, 0.0, 0.185, 0.0});
+  sc.ref_nodes.push_back({32, 31, 0.124, 0.221, -0.019});
+  sc.ref_nodes.push_back({33, 32, 0.247, 0.0, 0.0});
+  sc.ref_nodes.push_back({34, 33, 0.247, 0.0, 0.0});
+  sc.g2 = {{0x9002, 20}, {0x9000, 21}, {0x9008, 22}, {0x9004, 23}, {0x9005, 24}};
+  sc.g4 = {{0x9002, 30}, {0x9000, 31}, {0x9008, 32}, {0x9004, 33}, {0x9005, 34}};
+
+  using MS = synth::MeshSpec;
+  const auto tri_obj = [](std::array<double, 3> a, std::array<double, 3> b, std::array<double, 3> c, uint32_t tex,
+                          std::vector<uint16_t> pal = {}, std::array<double, 4> w = {1, 0, 0, 0}) {
+    return scan::ObjDef{std::move(pal), {{{scan::V(a, w), scan::V(b, w), scan::V(c, w)}, {0, 1, 2}}},
+                        {MS{.decl = 0, .istart = 0, .icount = 3, .tex = tex}}};
+  };
+  sc.objs.push_back(tri_obj({0.0, -0.05, 0.0}, {0.03, -0.05, 0.0}, {0.0, -0.02, 0.0}, 1));           // 0: hips
+  sc.objs.push_back(tri_obj({0.0, 0.12, 0.0}, {0.03, 0.12, 0.0}, {0.0, 0.15, 0.0}, 1));              // 1: primary chest
+  sc.objs.push_back(tri_obj({0.0, 0.0, 0.0}, {0.02, 0.0, 0.0}, {0.0, 0.02, 0.0}, 1));                // 2: neck
+  sc.objs.push_back(tri_obj({0.0, 0.0, 0.0}, {0.01, 0.0, 0.0}, {0.0, 0.01, 0.0}, 2));                // 3: right eyeball
+  sc.objs.push_back(tri_obj({0.0, 0.0, 0.0}, {0.01, 0.0, 0.0}, {0.0, 0.01, 0.0}, 2));                // 4: left eyeball
+  sc.objs.push_back(tri_obj({0.0, 0.0, 0.0}, {0.02, 0.0, 0.0}, {0.0, 0.02, 0.0}, 3));                // 5: chest brooch
+  sc.objs.push_back(tri_obj({0.10, 0.0, 0.0}, {0.12, 0.0, 0.0}, {0.10, 0.02, 0.0}, 4));              // 6: arm pivot mesh
+  sc.objs.push_back(tri_obj({0.08, -0.10, 0.0}, {0.10, -0.10, 0.0}, {0.08, -0.08, 0.0}, 5));         // 7: sleeve 0x9008
+  sc.objs.push_back(tri_obj({0.10, 0.0, 0.0}, {0.12, 0.0, 0.0}, {0.10, 0.02, 0.0}, 6));              // 8: cuff 0x9004
+  // 9: forearm 0x9120 with pal=[10 (hand), 6 (unmapped pivot)] and weights {0.1, 0.9}: under generalized Rule T1,
+  //    slots become [9 (self=0x9120), 10 (hand), 6 (pivot)], so weight[0]=0.1 is slot 0 (self=0x9120), weight[1]=0.9 is
+  //    slot 1 (hand)... wait: pass weights {0.9, 0.1} so dominant bone is slot 0 (self=0x9120 -> 0x9004)!
+  sc.objs.push_back(tri_obj({0.10, 0.0, 0.0}, {0.12, 0.0, 0.0}, {0.10, 0.02, 0.0}, 7, {10, 6}, {0.9, 0.1, 0, 0}));
+  sc.objs.push_back(tri_obj({0.08, 0.0, 0.0}, {0.10, 0.0, 0.0}, {0.08, 0.02, 0.0}, 8));              // 10: hand 0x9005
+  // 11: duplicate-0x9000 cloth skirt (local origin y=0.185, verts local y=-0.785..-0.035 -> world y=-0.60..+0.15)
+  sc.objs.push_back(tri_obj({-0.10, -0.785, 0.0}, {0.10, -0.785, 0.0}, {0.0, -0.035, 0.0}, 9));
+
+  const scan::ScanCase c{"v2_extras_hardening", sc};
+  const scan::Loaded ld = scan::Load(c.name, scan::BuildCase(c));
+  sl::BindGuard(ld.suit, ld.ref);
+  const sl::Layout lay = sl::MakeLayout(ld.suit, ld.ref);
+
+  for (int kind : {2, 4}) {
+    const sl::ScanV2 v2 = sl::ScanKindV2(ld.suit, ld.ref, lay, kind);
+    const auto& noc = lay.Of(kind).node_of_code;
+    const int64_t hips_nd = noc.at(0x9002);
+    const int64_t chest_nd = noc.at(0x9000);
+    const int64_t uarm_nd = noc.at(0x9008);
+    const int64_t farm_nd = noc.at(0x9004);
+    auto nodes_of_obj = [&](uint32_t oid) {
+      std::set<int64_t> out;
+      for (const sl::Tri& tr : v2.scan.tris) {
+        if (v2.scan.vid_src[tr.vid[0]][0] == oid) out.insert(v2.scan.keys[tr.key].node);
+      }
+      return out;
+    };
+    // (1) Eyeballs 3 & 4 omitted; brooch 5 and primary chest 1 remain on chest.
+    CHECKF(nodes_of_obj(3).empty() && nodes_of_obj(4).empty(), "kind %d: eyeballs not skipped", kind);
+    CHECKF(nodes_of_obj(5) == std::set<int64_t>{chest_nd}, "kind %d: brooch wrong node", kind);
+    CHECKF(nodes_of_obj(1) == std::set<int64_t>{chest_nd}, "kind %d: primary chest wrong node", kind);
+    // (2) Unmapped arm pivot 6 -> upper arm (0x9008); forearm 9 (0x9120 with pal=[hand, pivot]) -> forearm (0x9004).
+    CHECKF(nodes_of_obj(6) == std::set<int64_t>{uarm_nd}, "kind %d: unmapped pivot leaked (%zu nodes)", kind,
+           nodes_of_obj(6).size());
+    CHECKF(nodes_of_obj(9) == std::set<int64_t>{farm_nd}, "kind %d: 0x9120 forearm leaked (%zu nodes)", kind,
+           nodes_of_obj(9).size());
+    // (3) Duplicate-0x9000 cloth skirt 11 -> hips (0x9002), NOT chest (0x9000).
+    CHECKF(nodes_of_obj(11) == std::set<int64_t>{hips_nd}, "kind %d: dup-0x9000 skirt wrong node", kind);
+  }
+}
+
 // Not through RunGroup: unset, the group prints only its SKIPPED line and counts nothing.
 static void RunSlimOracle() {
   const std::optional<std::string> manifest = OracleVar("DOA4_SLIM_ORACLE");
@@ -4037,6 +4279,8 @@ int main(int argc, char** argv) {
   RunGroup(TestAddRefusals, "add_refusals");
   RunGroup(TestAddRows, "add_rows");
   RunGroup(TestMalformedSweep, "malformed_sweep");
+  RunGroup(TestSlimV2, "slim_v2");
+  RunGroup(TestSlimV2ExtrasHardening, "slim_v2_extras_hardening");
   RunSlimOracle();
   if (g_failures) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);

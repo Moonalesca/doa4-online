@@ -31,7 +31,7 @@ constexpr Costume kCostumes[] = {
      "de0335bd97423465f078421bab0f489642e195ed", 0xCB0000, 0x300000},
     // Issue #24: Christie's cutscene costume (chrthree.afs 64/65). Its object 0 has a decl with no normal; the slim
     // core derives one there (doa4_suitconv_slimscan.cpp DerivedNormals). Limits: vcr's budgets (Christie's
-    // swimsuits, doa4_suitconv_recipe.cpp), well above the 9564160 / 701168 bytes the build gives.
+    // swimsuits, doa4_suitconv_recipe.cpp), well above the 9637888 / 701168 bytes the kSlimV2 build gives.
     {"doa4_christie_costume", "cri05 (extras copy)", "cri05", 64, 65, "2ace7baf8e32b586feceb7ab81a6ce24f20fb135",
      "eb5293220a90c3178c228caf67187432348089e8", 0xC40000, 0x200000, true},
 };
@@ -80,7 +80,7 @@ bool BuildOne(const Costume& c, const ReadEntry& read_entry, suitconv::slim::Res
   std::string error;
   bool ok = false;
   try {
-    ok = suitconv::slim::SlimCopies(c.name, tpr, cat, tpr, cat, suitconv::slim::CopyMode::kSlim, &built, &error);
+    ok = suitconv::slim::SlimCopies(c.name, tpr, cat, tpr, cat, suitconv::slim::CopyMode::kSlimV2, &built, &error);
   } catch (const std::exception& e) {  // SlimCopies promises not to throw; this is the game's start-up (Task 6 M7)
     ok = false;
     error = std::string("unexpected error: ") + e.what();

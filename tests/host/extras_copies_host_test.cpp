@@ -387,7 +387,7 @@ struct Direct {
 };
 static Direct DirectSlim(const char* name, const Bytes& tpr, const Bytes& cat) {
   Direct d;
-  d.ok = sl::SlimCopies(name, tpr, cat, tpr, cat, sl::CopyMode::kSlim, &d.out, &d.error);
+  d.ok = sl::SlimCopies(name, tpr, cat, tpr, cat, sl::CopyMode::kSlimV2, &d.out, &d.error);
   return d;
 }
 
@@ -533,13 +533,24 @@ static void TestCostumesTable() {
 static void TestFixtureAnchor() {
   // the own SHA-1 against a FIPS 180-4 vector ("abc"), so the test tables' hashes are right
   CHECK(Sha1(Bytes{'a', 'b', 'c'}) == "a9993e364706816aba3e25717850c26c9cd0d89d");
-  // the fixture anchor: variant 0 is the slim test's "self" case (Python row "self/slim"); variants differ
+  // the fixture anchor: variant 0 is the slim test's "self" case; kSlim stays pinned to Python row "self/slim",
+  // and kSlimV2 (what Build uses) is pinned alongside it; variants differ
+  {
+    sl::Result r_slim;
+    std::string err_slim;
+    const bool ok_slim =
+        sl::SlimCopies("hel03", fx::Variant(0).tpr, fx::Variant(0).cat, fx::Variant(0).tpr, fx::Variant(0).cat,
+                       sl::CopyMode::kSlim, &r_slim, &err_slim);
+    CHECKF(ok_slim && Sha1(r_slim.tpr) == "827d0705f45a2d189b8f882384a91a4e78739236" && r_slim.tpr.size() == 135168 &&
+               Sha1(r_slim.cat) == "9ebc22d3e9be63981f5bbbfea39ef001a51cd270" && r_slim.cat.size() == 224,
+           "variant 0 kSlim: tpr %s:%zu", Sha1(r_slim.tpr).c_str(), r_slim.tpr.size());
+  }
   const auto& d = Directs();
   CHECK(d.size() == 3 && d[0].ok && d[1].ok && d[2].ok);
   if (d.size() == 3) {
-    CHECKF(Sha1(d[0].out.tpr) == "827d0705f45a2d189b8f882384a91a4e78739236" && d[0].out.tpr.size() == 135168 &&
+    CHECKF(Sha1(d[0].out.tpr) == "f1df716e30be5ed32e3a0affc9e3a7731fa9b7eb" && d[0].out.tpr.size() == 139264 &&
                Sha1(d[0].out.cat) == "9ebc22d3e9be63981f5bbbfea39ef001a51cd270" && d[0].out.cat.size() == 224,
-           "variant 0 slim: tpr %s:%zu", Sha1(d[0].out.tpr).c_str(), d[0].out.tpr.size());
+           "variant 0 kSlimV2: tpr %s:%zu", Sha1(d[0].out.tpr).c_str(), d[0].out.tpr.size());
     CHECK(d[0].out.tpr != d[1].out.tpr && d[1].out.tpr != d[2].out.tpr && d[0].out.tpr != d[2].out.tpr);
     // the build changes the tpr (so a replacement holding the retail bytes is told apart)
     CHECK(d[0].out.tpr != fx::Variant(0).tpr && d[1].out.tpr != fx::Variant(1).tpr);
@@ -1247,12 +1258,12 @@ static void RunRealArchive() {
     const char* cat_retail;
     size_t cat_size;
   };
-  // g0_sha1.txt's "built" lines (the Python tool's output) and the retail cat files
+  // CopyMode::kSlimV2 built .tpr pins and the retail .cat files
   const Want want[3] = {
-      {"hel03", 16, 17, "00ecdbd3b76ae88d8dd3877248554141f00fe28b", 3198976, "6a7135bff35e25da97a47b77f83d7f26ddcc9a54", 682928},
-      {"hak03", 46, 47, "c7a9bfa560209c332c35147517445f4006fac0c9", 7806976, "6b91dc27df6b8190b92cbed6c08a822b1e0300b2",
+      {"hel03", 16, 17, "4b51a63cbb3b33bcde84130d9d5ef6b15b20fb9d", 3342336, "6a7135bff35e25da97a47b77f83d7f26ddcc9a54", 682928},
+      {"hak03", 46, 47, "7a23001d988db01170a8df3b99767e9ab5262fc9", 7950336, "6b91dc27df6b8190b92cbed6c08a822b1e0300b2",
        1722896},
-      {"hak08", 56, 57, "f37f2837f76a738b4b1de3ddf6010b39bf4a9d7c", 7819264, "de0335bd97423465f078421bab0f489642e195ed",
+      {"hak08", 56, 57, "2a97fa755bdc268fb0633349c7d3ac5668271603", 7962624, "de0335bd97423465f078421bab0f489642e195ed",
        1722768}};
   std::map<uint32_t, const afs::Replacement*> by_entry;
   for (const auto& r : b.chrtwo) by_entry[r.entry] = &r;
