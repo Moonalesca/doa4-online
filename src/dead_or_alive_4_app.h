@@ -176,6 +176,7 @@ inline bool CachedMnkMode() {
 extern "C" void doa4_arm_shutdown_watchdog();                                 // doa4_app_hooks.cpp
 extern "C" void doa4_wait_for_previous_instance();                            // doa4_app_hooks.cpp
 extern "C" void doa4_idle_waits_attach(rex::gpu::IXenosTitleControl* cp);     // doa4_idle_waits.cpp
+extern "C" void doa4_cloth_native_log();                                      // doa4_cloth_native_hooks.cpp
 extern "C" void doa4_file_readers_log(const char* when);                      // doa4_file_readers.cpp
 extern "C" void doa4_set_fiber_beat_enabled(bool on);                         // doa4_debug_hooks.cpp
 
@@ -998,6 +999,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     {
       auto* xenos = REX_INTERFACE(rex::gpu::IXenosTitleControl);
       doa4_idle_waits_attach(xenos);
+      doa4_cloth_native_log();
       if (rex::cvar::HasNonDefaultValue("readback_resolve")) {
         doa4::photo::InstallReadbackCommandProcessor(nullptr, false);
         REXLOG_INFO("[doa4][GPU] readback_resolve={} (user override; on-demand toggle off)",

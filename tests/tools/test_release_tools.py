@@ -5858,6 +5858,27 @@ def test_netplay_release_linux_job(root):
           "netplay-release publish: needs build-linux, downloads release-staging-linux, and uploads staging-linux")
 
 
+def test_cloth_fast_reference(root):
+    # cloth_fast_host_test.cpp compares src/doa4_cloth_native.h with a copy of the recompiled functions it replaces: the
+    # copy must be what generated/ holds now, or the test proves nothing about the game.
+    maker = os.path.join(HOST, "make_cloth_fast_reference.py")
+    p = subprocess.run([sys.executable, "-I", maker, "--check"], capture_output=True, text=True)
+    check(p.returncode == 0, f"cloth_fast: the reference text matches generated/default: {p.stdout}{p.stderr}")
+    # a maker whose --check cannot fail would pass here for ever: one changed operation in a copy of the tree's layout
+    host = os.path.join(root, "tests", "host")
+    os.makedirs(host)
+    shutil.copy(maker, host)
+    shutil.copytree(os.path.join(REPO, "generated", "default"), os.path.join(root, "generated", "default"),
+                    ignore=lambda d, names: [n for n in names if "_recomp." not in n])
+    inc = read(os.path.join(HOST, "cloth_fast_reference.inc"))
+    bad = inc.replace(b"simde_mm_min_ps", b"simde_mm_max_ps", 1)
+    check(bad != inc, "cloth_fast: the changed copy differs")
+    with open(os.path.join(host, "cloth_fast_reference.inc"), "wb") as f:
+        f.write(bad)
+    p = subprocess.run([sys.executable, "-I", os.path.join(host, os.path.basename(maker)), "--check"], capture_output=True, text=True)
+    check(p.returncode == 1 and "is not what" in p.stderr, f"cloth_fast: a stale reference is refused: {p.returncode} {p.stderr}")
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     # RELEASE_TOOLS_ONLY=<prefix>[,<prefix>...] runs only the tests whose names start with one of them (mutation
