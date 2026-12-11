@@ -45,6 +45,7 @@ SECTION = os.path.join(TOOLS, "changelog_section.py")
 RUN_HOST = os.path.join(TOOLS, "run_host_tests.py")
 GAME_FILES = [
     "dead_or_alive_4.exe",
+    "dead_or_alive_4_rb.exe",
     "SDL3.dll",
     "TracyClient.dll",
     "rexapp.dll",
@@ -139,6 +140,7 @@ def stage_release_marker():
 def contents():
     out = {
         "dead_or_alive_4.exe": bytes((i * 7 + (i >> 8) * 13) % 256 for i in range(300_001)) + (stage_release_marker() or b""),
+        "dead_or_alive_4_rb.exe": bytes((i * 11 + (i >> 8) * 17) % 256 for i in range(300_001)) + (stage_release_marker() or b""),
         "TracyClient.dll": b"",
     }
     for idx, name in enumerate(GAME_FILES):
@@ -676,7 +678,8 @@ def netplay_version():
     return found[0] if len(found) == 1 else None
 
 
-GUARD_BLOCKS = {"test": "rpo test build", "release": "rpo release build", "doa2u": "doa2u fix 4 test-build options"}
+GUARD_BLOCKS = {"test": "rpo test build", "release": "rpo release build", "doa2u": "doa2u fix 4 test-build options",
+                "rollback": "rollback target guard"}
 
 
 def cmake_guard_run(root, n, block, folder, *defs):
@@ -857,6 +860,28 @@ def test_doa2u_portrait_test_cmake_guard(root):
           f"CMake guard: DOA4_DOA2U_PORTRAIT_TEST=ON with DOA4_RPO_RELEASE=ON: refused, no define: exit {code}\n{out}")
 
 
+def test_rollback_target_cmake_guard(root):
+    import json
+    text = read(os.path.join(REPO, "CMakeLists.txt")).decode("utf-8").replace("\r\n", "\n")
+    opts = re.findall(r'^\s*option\(\s*DOA4_ROLLBACK_TARGET\s+"[^"]*"\s+(\w+)\s*\)', text, re.M)
+    check(opts == ["OFF"], f"CMakeLists.txt: one option DOA4_ROLLBACK_TARGET, default OFF: {opts}")
+    presets = json.loads(read(os.path.join(REPO, "CMakePresets.json")).decode("utf-8"))
+    conf = {p["name"]: p for p in presets["configurePresets"]}
+    check(RPO_PRESET in conf and "win-amd64-release" in conf, f"CMakePresets.json: the presets are read: {sorted(conf)}")
+    holders = sorted(n for n in conf if "DOA4_ROLLBACK_TARGET" in conf[n].get("cacheVariables", {}))
+    check(holders == [], f"CMakePresets.json: no configure preset sets DOA4_ROLLBACK_TARGET: {holders}")
+    folder = "C:/w/out/build/win-amd64-release"
+    for i, defs in enumerate(([], ["DOA4_ROLLBACK_TARGET=OFF"], ["DOA4_ROLLBACK_TARGET=ON"])):
+        code, out = cmake_guard_run(root, 60 + i, "rollback", folder, *defs)
+        check(code == 0, f"CMake guard: DOA4_ROLLBACK_TARGET {defs or 'unset'} on dev tag: ok: exit {code}\n{out}")
+    code, out = cmake_guard_run(root, 63, "rollback", folder, "DOA4_ROLLBACK_TARGET=ON", "DOA4_RPO_RELEASE=ON")
+    check(code == 0,
+          f"CMake guard: DOA4_ROLLBACK_TARGET=ON with DOA4_RPO_RELEASE=ON: allowed (Option A): exit {code}\n{out}")
+    code, out = cmake_guard_run(root, 64, "rollback", folder, "DOA4_ROLLBACK_TARGET=ON", "DOA4_RELEASE_TAG=alpha-v0.3.9")
+    check(code == 0,
+          f"CMake guard: DOA4_ROLLBACK_TARGET=ON with release tag: allowed (Option A): exit {code}\n{out}")
+
+
 def test_np_build_rpo_test_verbs(root):
     check(os.name == "nt", "np_build.bat verbs: needs Windows cmd (CI is Windows); never skipped")
     if os.name != "nt":
@@ -929,6 +954,12 @@ def test_np_build_rpo_test_verbs(root):
           f"np_build.bat configure with the release verb's NP_* inherited from the caller: still the shared set: {inh_r}\n{out_ir}")
     b_rel, out_br = calls_of(22, "build-rpo-release x1")
     check(bool(b_rel) and b_rel[0] == ["--build", "--preset", REL_PRESET], f"np_build.bat build-rpo-release: {b_rel}\n{out_br}")
+    # rollback target guard: DOA4_ROLLBACK_TARGET=1 is refused with configure-rpo-release and build-rpo-release
+    for n, verb in ((23, "configure-rpo-release"), (24, "build-rpo-release")):
+        got, out = calls_of(n, verb, {"DOA4_ROLLBACK_TARGET": "1"})
+        rc = re.search(r"np_build_rc=(-?\d+)", out)
+        check(got is None and "DOA4_ROLLBACK_TARGET=1 is not allowed" in out and rc is not None and rc.group(1) != "0",
+              f"np_build.bat {verb} with DOA4_ROLLBACK_TARGET=1: refused before cmake: calls {got}, rc {rc and rc.group(1)}\n{out}")
     # review M6: any other verb (a typo of a known one, another case, none at all) is refused before cmake, never built
     for n, verb in enumerate(("configure-rpo", "biuld", "Configure", "build-rpo", "configure-rpo-test-x", "",
                               "configure-rpo-release-x", "build-rpo-releas"), 7):
@@ -5714,6 +5745,7 @@ def make_linux_build(build_dir, marker="release"):
     else:
         exe_bytes = b"\x7fELF" + b"x" * 1024
     write(os.path.join(build_dir, "dead_or_alive_4"), exe_bytes)
+    write(os.path.join(build_dir, "dead_or_alive_4_rb"), exe_bytes)
     for lib in ("librexapp.so", "librexbase.so", "librexkernel.so", "libSDL3.so.0.2.0", "libTracyClient.so"):
         write(os.path.join(build_dir, lib), b"\x7fELF" + lib.encode("ascii"))
     # Create intra-dir SONAME symlink when OS allows (Linux or Windows Developer Mode)
@@ -5749,12 +5781,13 @@ def test_linux_stage_exact_set_and_tarball(root):
           f"linux stage: SHA256SUMS-linux.txt hashes the tarball: {sums_text!r}")
     with tarfile.open(tar_path, "r:gz") as tf:
         members = {m.name: m for m in tf.getmembers()}
-        want_regular = ["dead_or_alive_4", "libSDL3.so.0.2.0", "libTracyClient.so", "librexapp.so", "librexbase.so", "librexkernel.so"]
+        want_regular = ["dead_or_alive_4", "dead_or_alive_4_rb", "libSDL3.so.0.2.0", "libTracyClient.so", "librexapp.so", "librexbase.so", "librexkernel.so"]
         for name in want_regular + ["SHA256SUMS.txt", "THIRD_PARTY_NOTICES.md", "README-netplay.txt"]:
             check(name in members, f"linux tarball: contains {name}")
-        if "dead_or_alive_4" in members:
-            check((members["dead_or_alive_4"].mode & 0o777) == 0o755,
-                  f"linux tarball: dead_or_alive_4 mode 0755: {oct(members['dead_or_alive_4'].mode)}")
+        for bname in ("dead_or_alive_4", "dead_or_alive_4_rb"):
+            if bname in members:
+                check((members[bname].mode & 0o777) == 0o755,
+                      f"linux tarball: {bname} mode 0755: {oct(members[bname].mode)}")
         if can_symlink:
             check("libSDL3.so.0" in members and members["libSDL3.so.0"].issym()
                   and members["libSDL3.so.0"].linkname == "libSDL3.so.0.2.0",
@@ -5762,7 +5795,7 @@ def test_linux_stage_exact_set_and_tarball(root):
         inner_sums = tf.extractfile("SHA256SUMS.txt").read().decode("ascii")
         expected_inner = "".join(
             f"{hashlib.sha256(read(os.path.join(build, n))).hexdigest()}  {n}\n"
-            for n in ["dead_or_alive_4"] + sorted(want_regular[1:], key=lambda s: (s.lower(), s))
+            for n in ["dead_or_alive_4", "dead_or_alive_4_rb"] + sorted(want_regular[2:], key=lambda s: (s.lower(), s))
         )
         check(inner_sums == expected_inner, f"linux tarball: inner SHA256SUMS.txt matches binary + regular .so files:\n{inner_sums!r}\nvs\n{expected_inner!r}")
         readme = tf.extractfile("README-netplay.txt").read().decode("utf-8")

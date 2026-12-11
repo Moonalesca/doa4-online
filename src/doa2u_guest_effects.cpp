@@ -1,6 +1,7 @@
 // Third-party code: DOA2U import patch (2026-11-04), used in DOA4 Online with its authors' permission; see THIRD_PARTY_NOTICES.md.
 #include "doa2u_guest_effects.h"
 #include "generated/default/dead_or_alive_4_funcs.h"
+#include "rollback/rb_announce.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -31,7 +32,9 @@ M billboard(uint8_t* base){
 void draw(PPCContext& ctx,uint8_t* base,uint32_t owner,uint32_t part,uint32_t object,const M& orientation,const V& position,float scale,float alpha){
  auto m=orientation;for(unsigned k=0;k<12;++k)m[k]*=scale;for(unsigned k=0;k<3;++k)m[k+12]=position[k];m[15]=1;
  for(unsigned k=0;k<16;++k)put(base,0x8319F2C0+k*4,m[k]);
- const auto saved=ctx;ctx.r1.u64-=256;REX_STORE_U32(ctx.r1.u32,saved.r1.u32);std::memcpy(base+ctx.r1.u32+80,base+0x8319F2F0,16);
+ const auto saved=ctx;ctx.r1.u64-=256;REX_STORE_U32(ctx.r1.u32,saved.r1.u32);
+ DOA4_RB_ANNOUNCE(base+ctx.r1.u32+80,16);
+ std::memcpy(base+ctx.r1.u32+80,base+0x8319F2F0,16);
  REX_STORE_U32(ctx.r1.u32+108,REX_LOAD_U32(owner+0x3872c));REX_STORE_U32(ctx.r1.u32+116,REX_LOAD_U8(owner+0x38740));
  ctx.r3.u64=REX_LOAD_U32(owner+0x38708+part*4);ctx.r4.u64=object;ctx.f1.f64=alpha;
  ctx.r5.u64=REX_LOAD_U64(0x8319F2C0);ctx.r6.u64=REX_LOAD_U64(0x8319F2C8);ctx.r7.u64=REX_LOAD_U64(0x8319F2D0);ctx.r8.u64=REX_LOAD_U64(0x8319F2D8);ctx.r9.u64=REX_LOAD_U64(0x8319F2E0);ctx.r10.u64=REX_LOAD_U64(0x8319F2E8);
@@ -94,7 +97,7 @@ void particles(PPCContext& ctx,uint8_t* base,uint32_t d,uint32_t owner,uint32_t 
 }
 void EvaluateSourceEffect(PPCContext& ctx,uint8_t* base,uint32_t descriptor,uint32_t kind){
  const auto saved=ctx;const auto host=ctx.fpscr.GetCSR();std::array<uint8_t,64> old;std::memcpy(old.data(),base+0x8319F2C0,64);
- struct Restore{PPCContext& c;PPCContext saved;uint32_t host;uint8_t* base;std::array<uint8_t,64>& m;~Restore(){c=saved;c.fpscr.SetCSR(host);std::memcpy(base+0x8319F2C0,m.data(),64);}} restore{ctx,saved,host,base,old};
+ struct Restore{PPCContext& c;PPCContext saved;uint32_t host;uint8_t* base;std::array<uint8_t,64>& m;~Restore(){c=saved;c.fpscr.SetCSR(host);DOA4_RB_ANNOUNCE(base+0x8319F2C0,64);std::memcpy(base+0x8319F2C0,m.data(),64);}} restore{ctx,saved,host,base,old};
  const auto owner=REX_LOAD_U32(descriptor+72),part=REX_LOAD_U32(descriptor+76);require(owner&&part<2,"effect ownership");
  if(kind==9)trail(ctx,base,descriptor,owner,part);else if(kind==12)particles(ctx,base,descriptor,owner,part);else throw std::runtime_error("effect family");
 }

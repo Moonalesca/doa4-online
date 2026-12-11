@@ -23,6 +23,8 @@ import changelog_section  # noqa: E402
 import release_stage  # noqa: E402
 
 BINARY = "dead_or_alive_4"
+RB_BINARY = "dead_or_alive_4_rb"
+BINARIES = (BINARY, RB_BINARY)
 REQUIRED_LIB = "librexapp.so"
 LIB_PREFIXES = ("librex", "libSDL3", "libTracyClient", "libc++", "libunwind")
 INNER_SUMS = "SHA256SUMS.txt"
@@ -121,16 +123,17 @@ def check_args(a):
         problem = release_stage.name_problem(a.extra)
         if problem:
             raise Refused(problem)
-        if a.extra != BINARY and not is_runtime_lib(a.extra):
+        if a.extra not in BINARIES and not is_runtime_lib(a.extra):
             raise Refused(f"{a.extra}: not an allowed Linux release file")
-    bin_path = os.path.join(a.build, BINARY)
-    if not os.path.isfile(bin_path) or os.path.islink(bin_path):
-        raise Refused(f"{BINARY}: missing in {a.build}")
-    if release_stage.holds_marker(bin_path, release_stage.TEST_BUILD_MARKER):
-        raise Refused(f"{BINARY}: the two-PC test build (it holds the DOA4_RPO_TEST_BUILD marker): a release never carries it")
-    if not release_stage.holds_marker(bin_path, release_stage.RELEASE_MARKER):
-        raise Refused(f"{BINARY}: not the release build (it lacks the DOA4_RPO_RELEASE marker, src/retail/rpo_config.h "
-                      "kReleaseMarker): a release carries only the binary configured with -DDOA4_RPO_RELEASE=ON")
+    for bin_name in BINARIES:
+        bin_path = os.path.join(a.build, bin_name)
+        if not os.path.isfile(bin_path) or os.path.islink(bin_path):
+            raise Refused(f"{bin_name}: missing in {a.build}")
+        if release_stage.holds_marker(bin_path, release_stage.TEST_BUILD_MARKER):
+            raise Refused(f"{bin_name}: the two-PC test build (it holds the DOA4_RPO_TEST_BUILD marker): a release never carries it")
+        if not release_stage.holds_marker(bin_path, release_stage.RELEASE_MARKER):
+            raise Refused(f"{bin_name}: not the release build (it lacks the DOA4_RPO_RELEASE marker, src/retail/rpo_config.h "
+                          "kReleaseMarker): a release carries only the binary configured with -DDOA4_RPO_RELEASE=ON")
     a.libs = discover_runtime_libs(a.build)
     lib_names = {name for name, _, _ in a.libs}
     if REQUIRED_LIB not in lib_names:
@@ -157,16 +160,16 @@ def _add_file(tf, src_path, arcname, mode):
 
 def stage(a):
     os.makedirs(a.out, exist_ok=True)
-    bin_path = os.path.join(a.build, BINARY)
     regular_libs = [name for name, is_sym, _ in a.libs if not is_sym]
     inner_sums = "".join(
         f"{release_stage.sha256(os.path.join(a.build, name))}  {name}\n"
-        for name in [BINARY] + regular_libs
+        for name in list(BINARIES) + regular_libs
     )
     tar_name = f"DOA4-{a.tag}-Linux-x64.tar.gz"
     tar_path = os.path.join(a.out, tar_name)
     with tarfile.open(tar_path, "w:gz") as tf:
-        _add_file(tf, bin_path, BINARY, mode=0o755)
+        for bin_name in BINARIES:
+            _add_file(tf, os.path.join(a.build, bin_name), bin_name, mode=0o755)
         for name, is_sym, target in a.libs:
             if is_sym:
                 ti = tarfile.TarInfo(name=name)

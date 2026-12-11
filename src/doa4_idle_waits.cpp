@@ -31,6 +31,7 @@
 
 #include "doa4_idle_wait.h"
 #include "doa4_sdk.h"
+#include "rollback/rb_wait.h"
 
 REX_EXTERN(__imp__sub_8275A0B8);
 REX_EXTERN(__imp__sub_827598B0);
@@ -180,7 +181,11 @@ REX_HOOK_RAW(sub_82761AB8) {
   if (!cp) return;
   if (ctx.r3.u32 != 0 && wait->PassShouldSleep()) {  // r3 == 0 ends the guest's loop: no sleep then
     const auto t0 = std::chrono::steady_clock::now();
-    const bool moved = cp->WaitForGuestWriteProgress(t_seen, static_cast<uint32_t>(iw::kFenceSleepLimit.count()));
+    bool moved;
+    {
+      DOA4_RB_WAIT(4);  // rollback exe: a counted wait (T14 site 4), the sleep only
+      moved = cp->WaitForGuestWriteProgress(t_seen, static_cast<uint32_t>(iw::kFenceSleepLimit.count()));
+    }
     wait->Slept(moved);
     if (!moved) {  // the real length of a limit sleep: the limit is a timeout at the process's timer resolution (review M3)
       const uint64_t us = uint64_t(
@@ -208,12 +213,17 @@ REX_HOOK_RAW(sub_823FC650) {
 }
 
 extern "C" void doa4_loader_idle_wait(uint8_t* base) {
+  // Rollback exe: a counted wait (T14 site 6, ledger R182). The scope is declared before the lock, so its leave (where
+  // a cut gate holds the thread, T14 fix 1, ledger R190) runs after lk's unlock and never with g_loader_mu held. Inside
+  // it beyond the sleep: the lock, the `seen` read, the predicate (two guest loads, no store) and Slept (a loader-thread
+  // host counter): host only, no guest store, no guest call.
+  DOA4_RB_WAIT(6);
   std::unique_lock lk(g_loader_mu);
   const uint64_t seen = g_loader_kicks;
   // The slot peek closes the window between the guest's check (under its critical section) and this lock: an enqueue in
   // it is seen here even though its kick was counted before `seen` was read.
-  const bool woken = g_loader_cv.wait_for(lk, iw::kLoaderSleepLimit,
-                                          [&] { return g_loader_kicks != seen || QueuedAtIndex(base); });
+  const bool woken =
+      g_loader_cv.wait_for(lk, iw::kLoaderSleepLimit, [&] { return g_loader_kicks != seen || QueuedAtIndex(base); });
   g_loader_wake.Slept(woken);
 }
 

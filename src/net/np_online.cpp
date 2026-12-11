@@ -447,8 +447,15 @@ struct Lobby::Impl {
     if (!delay_auto) return delay_manual;
     return AutoDelay();
   }
-  // What Auto picks for the measured ping (8 before the first Pong); Status::delay_auto_pick, whatever delay_auto says.
-  int AutoDelay() const { return rules::DelayFromRtt(rtt_n ? int(std::lround(rtt)) : -1); }
+  // What Auto picks for the measured ping (8 before the first Pong in lockstep; 2 in rollback);
+  // Status::delay_auto_pick, whatever delay_auto says.
+  int AutoDelay() const {
+    const int ms = rtt_n ? int(std::lround(rtt)) : -1;
+    if (p.rollback_supported && p.rollback_window && p.rollback_window() > 0) {
+      return rules::RollbackDelayFromRtt(ms);
+    }
+    return rules::DelayFromRtt(ms);
+  }
   void Drop(wire::Drop why) { ++drops[size_t(why)]; }
   // The answer to our LAN call (DOA2U): a private address on a 7200-7215 port, with the LAN broadcast on.
   bool LanAnswer(const rules::Endpoint& from) const {
@@ -1354,6 +1361,9 @@ void Lobby::Impl::StartSessionNow(uint32_t now) {
   h.worker_order = handoff::WorkerOrderFromText(order_text);
   if (order_text != "lanes" && order_text != "serial")
     Log("[doa4][NET] netplay_worker_order '" + Sanitize(order_text, 64) + "' is not lanes or serial: lanes");
+  h.rollback_window = p.rollback_supported && p.rollback_window
+                          ? std::min<uint8_t>(p.rollback_window(), handoff::kMaxRollbackWindow)
+                          : uint8_t(0);
   h.guest_settings = guest;
   h.files = std::move(files);
   const std::vector<uint8_t> bytes = handoff::Pack(h);
@@ -1373,7 +1383,8 @@ void Lobby::Impl::StartSessionNow(uint32_t now) {
   boot_t0 = now;
   state = State::kStarting;
   Log("[doa4][NET] session start sent: " + std::to_string(bytes.size()) + " bytes, " + std::to_string(boot.files.size()) +
-      " save files, delay " + std::to_string(boot.delay) + ", swimsuits " + rules::SuitSessionName(boot.suit_state));
+      " save files, delay " + std::to_string(boot.delay) + ", swimsuits " + rules::SuitSessionName(boot.suit_state) +
+      ", rollback " + std::to_string(boot.rollback_window));
   SetEvent("Starting the online session (" + std::to_string(boot.files.size()) + " save files): both games restart...");
 }
 
@@ -1435,6 +1446,12 @@ void Lobby::Impl::OnBootMessage(const std::vector<uint8_t>& msg, uint8_t type) {
     Log(std::string("[doa4][NET] session start refused: ") + kRetailRoomText);
     Answer(h.session_token, false, kRetailRoomText);
     SetEvent(kRetailRoomText);
+    return;
+  }
+  if (h.rollback_window > 0 && !p.rollback_supported) {  // M3: plain build refuses rollback sessions cleanly
+    Log(std::string("[doa4][NET] session start refused: ") + kRollbackUnsupportedText);
+    Answer(h.session_token, false, kRollbackUnsupportedText);
+    SetEvent(kRollbackUnsupportedText);
     return;
   }
   h.role = handoff::Role::kJoiner;

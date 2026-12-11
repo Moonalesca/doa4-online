@@ -64,6 +64,7 @@
 #include "doa4_guest.h"
 #include "doa4_tweaks.h"
 #include "net/np_session.h"
+#include "rollback/rb_announce.h"
 
 extern "C" {
 REX_EXTERN(__imp__sub_82A3DCB0);
@@ -101,6 +102,7 @@ struct GuestMem {
 
 uint32_t Get32(const uint8_t* base, uint32_t a) { return rex::memory::load_and_swap<uint32_t>(base + a); }
 void Put32(uint8_t* base, uint32_t a, uint32_t v) {
+  DOA4_RB_ANNOUNCE(base + a, 4);
   base[a] = uint8_t(v >> 24), base[a + 1] = uint8_t(v >> 16), base[a + 2] = uint8_t(v >> 8), base[a + 3] = uint8_t(v);
 }
 void GetFloats(const uint8_t* base, uint32_t a, float* out, uint32_t n) {
@@ -159,6 +161,7 @@ void SetProjection(PPCContext& ctx, uint8_t* base) {
   ctx.r8.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 24);
   ctx.r9.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 32);
   ctx.r10.u64 = rex::memory::load_and_swap<uint64_t>(base + as::kProjection + 40);
+  DOA4_RB_ANNOUNCE(base + frame.sp + 80, 16);
   std::memcpy(base + frame.sp + 80, base + as::kProjection + 48, 16);
   __imp__sub_8276A6F0(ctx, base);
 }
@@ -255,7 +258,7 @@ void RunPass(PPCContext& ctx, uint8_t* base, const as::Call& call) {
   // previewed costume goes in around them (doa4_alpha_colours.h; the hook on sub_8245C270 does not see this __imp__ call),
   // the panel's player being the view; nothing is written without the colour slots installed or for a model with no row.
   const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; },
-                               [base](uint32_t address, uint8_t value) { base[address] = value; }};
+                               [base](uint32_t address, uint8_t value) { DOA4_RB_ANNOUNCE(base + address, 1); base[address] = value; }};
   const doa4::alpha_colours::Saved colour = doa4::alpha_colours::BeginFighterDraw(guest, call.view);
   if (doa4::alpha_colours::Installed()) doa4::alpha_colours::NoteFighterRow(call.view, colour);
   t_in_pass = true;
@@ -272,9 +275,12 @@ void RunPass(PPCContext& ctx, uint8_t* base, const as::Call& call) {
 
   // Everything back: scissor, viewport, the camera's matrices and the store's projection, the gate.
   SetScissor(ctx, base, device, scissor_on, scissor_rect);
+  DOA4_RB_ANNOUNCE(base + as::kViewport, sizeof(viewport));
   std::memcpy(base + as::kViewport, viewport, sizeof(viewport));
   SetViewport(ctx, base, device);
+  DOA4_RB_ANNOUNCE(base + as::kProjection, 64);
   std::memcpy(base + as::kProjection, projection, 64);
+  DOA4_RB_ANNOUNCE(base + as::kViewProjection, 64);
   std::memcpy(base + as::kViewProjection, view_projection, 64);
   SetProjection(ctx, base);
   Put32(base, as::kGate, call.gate);
@@ -294,7 +300,7 @@ void RunPass(PPCContext& ctx, uint8_t* base, const as::Call& call) {
 struct GuestRW {
   uint8_t* base;
   uint8_t operator()(uint32_t address) const { return base[address]; }
-  void Put8(uint32_t address, uint8_t value) const { base[address] = value; }
+  void Put8(uint32_t address, uint8_t value) const { DOA4_RB_ANNOUNCE(base + address, 1); base[address] = value; }
 };
 struct GuestOk {  // every guest pointer the aura code follows is checked first
   const uint8_t* base;
@@ -379,7 +385,7 @@ void Enable(bool on) { g_enabled.store(on, std::memory_order_release); }
 REX_HOOK_RAW(sub_82A3DCB0) {
   __imp__sub_82A3DCB0(ctx, base);
   const doa4::GuestBytes guest{[base](uint32_t address) { return base[address]; },
-                               [base](uint32_t address, uint8_t value) { base[address] = value; }};
+                               [base](uint32_t address, uint8_t value) { DOA4_RB_ANNOUNCE(base + address, 1); base[address] = value; }};
   const size_t written = doa4::tweaks::FillAlpha152RandomCell(guest, g_enabled.load(std::memory_order_acquire));
   if (written != 0) {
     REXLOG_INFO("[doa4][ALPHA152] the 24th select cell: Random's record written after the game's boot copy ({} bytes at "

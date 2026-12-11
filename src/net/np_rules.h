@@ -195,6 +195,59 @@ inline constexpr int kManualDelayMax = 8;
 // 1545-1562; controller ruling F5): 0 below 1.0, else min(1000, lround(frames_ahead * 16667 / 60)) - that frame
 // count spread over 60 frames
 int PacerExtraUs(float frames_ahead);
+// Frame-period floor pacer for rollback sessions:
+// Measuring elapsed wall time since the previous frame completed prevents both the 8-chunk audio queue and
+// post-Alt+Tab catch-up bursts from running frames faster than 60 fps and swallowing pacer sleeps.
+//  - Below kRbPacerMinAhead (0.5 frames ahead, and in menus as an anti-burst floor): kRbFrameFloorUs (15,500 us,
+//    ~64.5 fps) so 60 / 59.94 Hz VSync never misses a vblank while still capping fast-forward catch-up bursts.
+//  - At >= 0.5 frames ahead during active fights: kRbFrameUs (16,667 us) + min(2000, lround(frames_ahead * 500)),
+//    smoothly pacing at 59.1..53.6 fps until frames_ahead settles back below 0.5 (works with vsync on or off).
+inline constexpr int kRbFrameUs = 16667;
+inline constexpr int kRbFrameFloorUs = 15500;
+inline constexpr int kRbPacerMaxExtraUs = 2000;
+inline constexpr float kRbPacerMinAhead = 0.5f;
+int RbTargetFrameUs(float frames_ahead);
+// Rollback-mode dynamic input delay outside active fights: rollback sessions switch to lockstep (window 0) in menus,
+// character select, and victory screens, where a low fight delay (e.g. 1 frame at 120 ms RTT) would throttle menus to
+// ~30 fps. Outside fights (and once all fight frames are confirmed), raise local delay to RTT-safe lockstep delay
+// [base_delay, 8] with 1-frame downward hysteresis in *cur_menu_delay; drop immediately back to base_delay in fights.
+uint8_t RollbackMenuDelay(uint8_t base_delay, bool fight_or_unconfirmed, float ping_ms, uint8_t* cur_menu_delay);
+
+// Rollback-mode Auto input delay from measured ping (RTT ms): accounts for ~15 ms lobby-to-fight RTT rise so both
+// fast and slower/Proton peers hold a locked 60 fps while still saving 1-3 frames vs lockstep
+// (1f <=65 ms, 2f <=100 ms, 3f <=155 ms, 4f <=210 ms, 5f >210 ms; 2f when unmeasured).
+int RollbackDelayFromRtt(int rtt_ms);
+
+// True when a rollback session should predict/roll back: in an active fight round (fight_state == 2) AND past the
+// pre-fight CRI loading / intro phase (fight_phase >= 2; phase 1 still streams stage/character assets via CRI).
+inline constexpr uint8_t kRbFightRoundState = 2;
+inline constexpr uint8_t kRbFightPhaseActiveMin = 2;
+bool RollbackFightActive(uint8_t fight_state, uint8_t fight_phase);
+
+// Mid-fight CRI async file-load state (sub_82401CD8 / sub_82402600 / sub_824026E8):
+//   0x830B5378  u8    async file queue busy flag (non-zero while a request is active)
+//   0x830B537D  u8    async file queue slot 0 state (0xFF empty, 0xFE queued before open, 0 reading)
+//   0x830B679C  be32  single async reader slot's open CRI ADXF handle pointer (0x835978A0.. or 0)
+// CRI ADXF/ADXSTM/cvFs globals (0x835978A0+) live outside the savestate range, so mid-fight tier streaming
+// (e.g. Temple stairs files 610/611) must run in lockstep and unwind any handle opened on a speculative frame.
+inline constexpr uint32_t kAsyncFileQueueBusyAddr = 0x830B5378u;
+inline constexpr uint32_t kAsyncFileSlot0StateAddr = 0x830B537Du;
+inline constexpr uint32_t kAsyncReaderHandleAddr = 0x830B679Cu;
+inline constexpr uint8_t kAsyncFileSlotEmpty = 0xFFu;
+bool RollbackAsyncLoadActive(uint8_t queue_busy, uint8_t slot0_state, uint32_t adxf_handle, bool loader_pending);
+bool RollbackPredictionAllowed(uint8_t fight_state, uint8_t fight_phase, bool async_load_active);
+bool ShouldCloseSpeculativeAdxf(uint32_t pre_load_adxf, uint32_t post_load_adxf);
+bool ShouldStepAdxfDuringHold(bool cri_ready, uint32_t adxf_handle);
+
+// Normalizes analog pad axes before GekkoNet input comparison in rollback sessions using DOA4's exact Ghidra-verified
+// deadzones (pad_mgr +0xD12..+0xD16: left thumb 7849, right thumb 8689, trigger 30) so resting stick drift never
+// triggers false rollbacks. When snap_sticks is true (active fight), snaps outside-deadzone sticks to DOA4's exact
+// 8-way octant (FUN_827755e8 tan(22.5 deg) / tan(67.5 deg) boundaries) and triggers >30 to 255.
+inline constexpr int16_t kPadLeftThumbDeadzone = 7849;
+inline constexpr int16_t kPadRightThumbDeadzone = 8689;
+inline constexpr uint8_t kPadTriggerThreshold = 30;
+void NormalizeRollbackPadAxes(uint8_t* lt, uint8_t* rt, int16_t* lx, int16_t* ly, int16_t* rx, int16_t* ry,
+                              bool snap_sticks);
 
 // ---- Release channel (DOA2U release_channel.c) ----
 // A tag is "<channel>-v<a.b.c>"; each number has at most 9 digits.

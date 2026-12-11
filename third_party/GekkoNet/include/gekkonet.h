@@ -216,6 +216,16 @@ GEKKONET_API void gekko_set_local_delay(GekkoSession* session, int player, unsig
 // on the next one, which hides local input delay.
 GEKKONET_API void gekko_set_runahead(GekkoSession* session, unsigned char runahead);
 
+// sets the active remote input prediction window (clamped to config.input_prediction_window)
+// without changing the session's configured max window or state storage capacity.
+GEKKONET_API void gekko_set_remote_prediction_window(GekkoSession* session, unsigned char window);
+
+// returns the last sequentially received input frame from the given remote player handle, or -1 if none.
+GEKKONET_API int gekko_remote_received_frame(GekkoSession* session, int player);
+
+// returns true if a received remote input marked a predicted frame incorrect and the next update will roll back.
+GEKKONET_API bool gekko_rollback_pending(GekkoSession* session);
+
 // hands the input of a local player to the session, once per player per frame.
 GEKKONET_API void gekko_add_local_input(GekkoSession* session, int player, void* input);
 

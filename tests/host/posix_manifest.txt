@@ -105,6 +105,15 @@ portable | tests/host/portable_host_test.cpp src/doa4_portable.cpp src/doa4_game
 quick_picker | tests/host/quick_picker_host_test.cpp src/doa4_quick_picker.cpp src/doa4_doa2u_select.cpp src/doa4_select_window.cpp src/doa4_suits_labels.cpp src/doa4_afs_overlay.cpp src/retail/rpo_costume_gate.cpp src/retail/rpo_catalog.cpp src/doa4_random_costume_slot.cpp | -D_GLIBCXX_ASSERTIONS
 random_costume | tests/host/random_costume_host_test.cpp |
 random_costume_slot | tests/host/random_costume_slot_host_test.cpp src/doa4_random_costume_slot.cpp src/retail/rpo_catalog.cpp | -D_GLIBCXX_ASSERTIONS
+rb_bracket | tests/host/rb_bracket_host_test.cpp src/rollback/rb_bracket.cpp src/rollback/rb_spans.cpp | -D_GLIBCXX_ASSERTIONS
+rb_chain | tests/host/rb_chain_host_test.cpp src/rollback/rb_chain.cpp | -D_GLIBCXX_ASSERTIONS
+rb_host_ring | tests/host/rb_host_ring_host_test.cpp src/rollback/rb_host_ring.cpp | -D_GLIBCXX_ASSERTIONS -I src
+rb_sfx | tests/host/rb_sfx_host_test.cpp src/rollback/rb_sfx.cpp | -D_GLIBCXX_ASSERTIONS -I src
+rb_list | tests/host/rb_list_host_test.cpp src/rollback/rb_list.cpp src/rollback/rb_spans.cpp src/rollback/rb_bracket.cpp src/rollback/rb_owner.cpp | -D_GLIBCXX_ASSERTIONS
+rb_main | tests/host/rb_main_host_test.cpp tests/host/rb_main_host_test_rb.cpp |
+rb_owner | tests/host/rb_owner_host_test.cpp src/rollback/rb_owner.cpp | -D_GLIBCXX_ASSERTIONS
+rb_owner_table | tests/host/rb_owner_table_host_test.cpp src/rollback/rb_owner_table.cpp | -D_GLIBCXX_ASSERTIONS
+rb_spans | tests/host/rb_spans_host_test.cpp src/rollback/rb_spans.cpp | -D_GLIBCXX_ASSERTIONS
 rp_answers | tests/host/rp_answers_host_test.cpp src/retail/rp_answers.cpp | -D_GLIBCXX_ASSERTIONS
 rp_async | tests/host/rp_async_host_test.cpp src/retail/rp_async.cpp | -D_GLIBCXX_ASSERTIONS
 rp_board_ui | tests/host/rp_board_ui_host_test.cpp | -D_GLIBCXX_ASSERTIONS
@@ -167,6 +176,15 @@ vanilla | tests/host/vanilla_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 !photo_service | windows header: src/doa4_photo_win.cpp:11 windows.h
 !photo_win | windows header: src/doa4_photo_win.cpp:11 windows.h
 !present_choice | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\src
+!rb_driver | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
+!rb_fiber | windows header: tests/host/rb_fiber_host_test.cpp:46 windows.h
+!rb_judge | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\xxHash
+!rb_judge_point | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\xxHash
+!rb_judge_walk | windows header: tests/host/rb_judge_walk_host_test.cpp:20 windows.h
+!rb_list_log | other: multi-step build (2 compile lines)
+!rb_park | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
+!rb_rewind | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
+!rb_rung2 | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
 !rp_hash | windows header: tests/host/rp_hash_host_test.cpp:21 windows.h
 !rp_meet | windows header: tests/host/rp_meet_host_test.cpp:43 share.h
 !rp_rules | windows header: tests/host/rp_rules_host_test.cpp:19 winsock2.h

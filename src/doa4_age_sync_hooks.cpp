@@ -19,6 +19,7 @@
 
 #include "doa4_guest.h"
 #include "net/np_session.h"
+#include "rollback/rb_announce.h"
 
 REXCVAR_DECLARE(bool, doa4_bust_age_on);
 REXCVAR_DECLARE(int32_t, doa4_bust_age);
@@ -31,7 +32,7 @@ namespace doa4::age_sync {
 namespace {
 
 GuestBytes Guest(uint8_t* base) {
-  return GuestBytes{[base](uint32_t a) { return base[a]; }, [base](uint32_t a, uint8_t v) { base[a] = v; }};
+  return GuestBytes{[base](uint32_t a) { return base[a]; }, [base](uint32_t a, uint8_t v) { DOA4_RB_ANNOUNCE(base + a, 1); base[a] = v; }};
 }
 
 bool SessionActive() {

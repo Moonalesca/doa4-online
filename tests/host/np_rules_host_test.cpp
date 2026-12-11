@@ -1375,6 +1375,57 @@ static void TestDelayPacer() {
   CHECK(rules::PacerExtraUs(std::numeric_limits<float>::max()) == 1000);
   CHECK(rules::PacerExtraUs(-std::numeric_limits<float>::infinity()) == 0);
   CHECK(rules::PacerExtraUs(std::numeric_limits<float>::quiet_NaN()) == 0);
+
+  Group("RbTargetFrameUs: rollback frame-period target (15500 us floor below 0.5, 16667 + min(2000, fa*500) at >= 0.5)");
+  CHECK(rules::kRbFrameUs == 16667);
+  CHECK(rules::kRbFrameFloorUs == 15500);
+  CHECK(rules::kRbPacerMaxExtraUs == 2000);
+  CHECK(rules::kRbPacerMinAhead == 0.5f);
+  CHECK(rules::RbTargetFrameUs(0.49f) == 15500);
+  CHECK(rules::RbTargetFrameUs(0.0f) == 15500);
+  CHECK(rules::RbTargetFrameUs(-2.0f) == 15500);
+  CHECK(rules::RbTargetFrameUs(std::numeric_limits<float>::quiet_NaN()) == 15500);
+  CHECK(rules::RbTargetFrameUs(-std::numeric_limits<float>::infinity()) == 15500);
+  CHECK(rules::RbTargetFrameUs(0.5f) == 16917);
+  CHECK(rules::RbTargetFrameUs(0.8f) == 17067);
+  CHECK(rules::RbTargetFrameUs(1.0f) == 17167);
+  CHECK(rules::RbTargetFrameUs(2.0f) == 17667);
+  CHECK(rules::RbTargetFrameUs(3.0f) == 18167);
+  CHECK(rules::RbTargetFrameUs(4.0f) == 18667);
+  CHECK(rules::RbTargetFrameUs(8.0f) == 18667);
+  CHECK(rules::RbTargetFrameUs(std::numeric_limits<float>::infinity()) == 18667);
+
+  Group("RollbackMenuDelay: RTT-safe lockstep delay outside fights with downward hysteresis, base_delay in fights");
+  {
+    uint8_t cur = 0;
+    // Unmeasured ping keeps base_delay
+    CHECK(rules::RollbackMenuDelay(1, false, 0.0f, &cur) == 1 && cur == 0);
+    CHECK(rules::RollbackMenuDelay(1, false, -5.0f, &cur) == 1 && cur == 0);
+    CHECK(rules::RollbackMenuDelay(1, false, std::numeric_limits<float>::quiet_NaN(), &cur) == 1 && cur == 0);
+    // 120 ms ping outside fight -> DelayFromRtt(120) = 4
+    CHECK(rules::RollbackMenuDelay(1, false, 120.0f, &cur) == 4 && cur == 4);
+    // Mild dip to 100 ms (DelayFromRtt = 3): 1-frame hysteresis holds 4 (no flapping)
+    CHECK(rules::RollbackMenuDelay(1, false, 100.0f, &cur) == 4 && cur == 4);
+    // Larger drop to 55 ms (DelayFromRtt = 2): 2 + 1 < 4 steps down to 2
+    CHECK(rules::RollbackMenuDelay(1, false, 55.0f, &cur) == 2 && cur == 2);
+    // Spike up to 150 ms (DelayFromRtt = 5): steps up immediately
+    CHECK(rules::RollbackMenuDelay(1, false, 150.0f, &cur) == 5 && cur == 5);
+    // Transient NaN / 0 ping preserves cur_menu_delay
+    CHECK(rules::RollbackMenuDelay(1, false, 0.0f, &cur) == 5 && cur == 5);
+    // Fight entry drops immediately to base_delay and clears cur
+    CHECK(rules::RollbackMenuDelay(1, true, 150.0f, &cur) == 1 && cur == 0);
+    // Fight exit re-initializes directly from current ping
+    CHECK(rules::RollbackMenuDelay(1, false, 120.0f, &cur) == 4 && cur == 4);
+    // Never drops below base_delay
+    cur = 0;
+    CHECK(rules::RollbackMenuDelay(5, false, 60.0f, &cur) == 5 && cur == 5);
+    // High ping capped at 8
+    cur = 0;
+    CHECK(rules::RollbackMenuDelay(1, false, 400.0f, &cur) == 8 && cur == 8);
+    // base_delay == 0 edge case initializes cleanly
+    cur = 0;
+    CHECK(rules::RollbackMenuDelay(0, false, 120.0f, &cur) == 4 && cur == 4);
+  }
 }
 
 // =====================================================================================================
@@ -2049,6 +2100,98 @@ static void TestSuitSession() {
   }
 }
 
+static void TestRollbackHelpers() {
+  Group("RollbackDelayFromRtt: RTT breakpoints and unmeasured default");
+  CHECK(rules::RollbackDelayFromRtt(-1) == 2);
+  CHECK(rules::RollbackDelayFromRtt(0) == 1);
+  CHECK(rules::RollbackDelayFromRtt(65) == 1);
+  CHECK(rules::RollbackDelayFromRtt(66) == 2);
+  CHECK(rules::RollbackDelayFromRtt(100) == 2);
+  CHECK(rules::RollbackDelayFromRtt(101) == 3);
+  CHECK(rules::RollbackDelayFromRtt(112) == 3);
+  CHECK(rules::RollbackDelayFromRtt(155) == 3);
+  CHECK(rules::RollbackDelayFromRtt(156) == 4);
+  CHECK(rules::RollbackDelayFromRtt(210) == 4);
+  CHECK(rules::RollbackDelayFromRtt(211) == 5);
+  CHECK(rules::RollbackDelayFromRtt(400) == 5);
+
+  Group("RollbackFightActive: requires fight_state==2 AND fight_phase>=2 (excludes phase 1 loading/intro)");
+  CHECK(!rules::RollbackFightActive(0, 2));
+  CHECK(!rules::RollbackFightActive(1, 2));
+  CHECK(!rules::RollbackFightActive(2, 0));
+  CHECK(!rules::RollbackFightActive(2, 1));
+  CHECK(rules::RollbackFightActive(2, 2));
+  CHECK(rules::RollbackFightActive(2, 3));
+  CHECK(rules::RollbackFightActive(2, 4));
+  CHECK(rules::RollbackFightActive(2, 6));
+  CHECK(!rules::RollbackFightActive(3, 2));
+
+  Group("RollbackAsyncLoadActive: flags any active/queued file read, CRI ADXF handle, or loader job");
+  CHECK(rules::kAsyncFileQueueBusyAddr == 0x830B5378u);
+  CHECK(rules::kAsyncFileSlot0StateAddr == 0x830B537Du);
+  CHECK(rules::kAsyncReaderHandleAddr == 0x830B679Cu);
+  CHECK(rules::kAsyncFileSlotEmpty == 0xFFu);
+  CHECK(!rules::RollbackAsyncLoadActive(0, 0xFFu, 0u, false));
+  CHECK(rules::RollbackAsyncLoadActive(1, 0xFFu, 0u, false));
+  CHECK(rules::RollbackAsyncLoadActive(0, 0xFEu, 0u, false));          // queued before sub_82402600 opens handle
+  CHECK(rules::RollbackAsyncLoadActive(0, 0x00u, 0u, false));          // active slot 0 read
+  CHECK(rules::RollbackAsyncLoadActive(0, 0xFFu, 0x835978A0u, false)); // open CRI ADXF handle
+  CHECK(rules::RollbackAsyncLoadActive(0, 0xFFu, 0u, true));           // pending loader ring job
+
+  Group("RollbackPredictionAllowed: drops to lockstep during mid-fight async stage/asset loads");
+  CHECK(rules::RollbackPredictionAllowed(2, 2, false));
+  CHECK(rules::RollbackPredictionAllowed(2, 3, false));
+  CHECK(!rules::RollbackPredictionAllowed(2, 2, true));  // Temple stairs mid-fight tier stream
+  CHECK(!rules::RollbackPredictionAllowed(2, 3, true));
+  CHECK(!rules::RollbackPredictionAllowed(2, 1, false)); // pre-fight phase 1 still blocked
+  CHECK(!rules::RollbackPredictionAllowed(3, 2, false)); // post-round still blocked
+  CHECK(!rules::RollbackPredictionAllowed(0, 2, false));
+
+  Group("ShouldCloseSpeculativeAdxf: closes CRI handle only when opened after target_np");
+  CHECK(!rules::ShouldCloseSpeculativeAdxf(0u, 0u));
+  CHECK(rules::ShouldCloseSpeculativeAdxf(0x835978A0u, 0u));
+  CHECK(!rules::ShouldCloseSpeculativeAdxf(0x835978A0u, 0x835978A0u));
+  CHECK(!rules::ShouldCloseSpeculativeAdxf(0u, 0x835978A0u));
+
+  Group("ShouldStepAdxfDuringHold: steps ADXF group 4 under RerunHold only when CRI ready and handle open");
+  CHECK(!rules::ShouldStepAdxfDuringHold(false, 0u));
+  CHECK(!rules::ShouldStepAdxfDuringHold(false, 0x835978A0u));
+  CHECK(!rules::ShouldStepAdxfDuringHold(true, 0u));
+  CHECK(rules::ShouldStepAdxfDuringHold(true, 0x835978A0u));
+
+  Group("NormalizeRollbackPadAxes: deadzone zeroes resting stick/trigger drift");
+  {
+    uint8_t lt = 30, rt = 12;
+    int16_t lx = 836, ly = 1954, rx = -643, ry = 1156;
+    rules::NormalizeRollbackPadAxes(&lt, &rt, &lx, &ly, &rx, &ry, false);
+    CHECK(lt == 0 && rt == 0 && lx == 0 && ly == 0 && rx == 0 && ry == 0);
+  }
+  {
+    // Exact boundary: inside deadzone zeroes; 1 past deadzone is kept in menu mode
+    uint8_t lt = 31, rt = 30;
+    int16_t lx = 7850, ly = 0, rx = 0, ry = -8690;
+    rules::NormalizeRollbackPadAxes(&lt, &rt, &lx, &ly, &rx, &ry, false);
+    CHECK(lt == 31 && rt == 0 && lx == 7850 && ly == 0 && rx == 0 && ry == -8690);
+  }
+  Group("NormalizeRollbackPadAxes: fight mode snaps outside-deadzone sticks to DOA4 8-way octants and triggers to 255");
+  {
+    uint8_t lt = 31, rt = 200;
+    int16_t lx = 28000, ly = 2000, rx = -20000, ry = 19500;  // right cardinal + up-left diagonal
+    rules::NormalizeRollbackPadAxes(&lt, &rt, &lx, &ly, &rx, &ry, true);
+    CHECK(lt == 255 && rt == 255);
+    CHECK(lx == 32767 && ly == 0);
+    CHECK(rx == -23170 && ry == 23170);
+  }
+  {
+    // Down-right diagonal and pure down cardinal
+    uint8_t lt = 0, rt = 0;
+    int16_t lx = 18000, ly = -19000, rx = 1000, ry = -25000;
+    rules::NormalizeRollbackPadAxes(&lt, &rt, &lx, &ly, &rx, &ry, true);
+    CHECK(lx == 23170 && ly == -23170);
+    CHECK(rx == 0 && ry == -32767);
+  }
+}
+
 int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i)
     if (std::strcmp(argv[i], "-v") == 0) g_verbose = true;
@@ -2060,6 +2203,7 @@ int main(int argc, char** argv) {
   TestConnectCases();
   TestNeighbours();
   TestDelayPacer();
+  TestRollbackHelpers();
   TestVersions();
   TestPickRelease();
   TestAdvice();

@@ -69,6 +69,10 @@
 #include "net/np_session.h"
 #include "doa4_unlocks.h"
 #include "doa4_ultrawide.h"
+#if defined(DOA4_ROLLBACK)
+// T15g fix 2 G2: the menu's guest writers (UnlockWithBackup, WipeWithBackup, the patcher's Apply) mark the window changed
+#include "rollback/rb_changed.h"
+#endif
 
 namespace doa4 {
 
@@ -1798,6 +1802,12 @@ void MenuDialog::DrawExtrasTab() {
         std::string error;
         if (UnlockWithBackup(*host_.guest, *profile, row.what, host_.save_dir, host_.backup_root,
                              BackupStamp(), host_.extras, &error)) {
+#if defined(DOA4_ROLLBACK)
+          // T15g fix 2 G2: a UI-thread guest write at a wall-clock moment (ApplyUnlock): the window is marked changed,
+          // after the write, as SyncCostumeCounts does (T15g fix 1 F4). A false return wrote nothing (it returns before
+          // ApplyUnlock, doa4_extras.cpp). A write racing an in-flight Load is not prevented (F4's cost).
+          doa4::rb::NoteWindowChanged();
+#endif
           status_.clear();
           REXLOG_INFO("[doa4][EXTRAS] {}: {}", row.label, host_.extras->last_change);
         } else {
@@ -2114,6 +2124,11 @@ void MenuDialog::WipeNow(uint32_t profile) {
     REXLOG_ERROR("[doa4][EXTRAS] wipe unlocks: {}", error);
     return;
   }
+#if defined(DOA4_ROLLBACK)
+  // T15g fix 2 G2: as the unlock's (WipeUnlocks wrote; a true "nothing to wipe" wrote nothing and is marked anyway,
+  // cautious). A false return wrote nothing (it returns before WipeUnlocks, doa4_extras.cpp).
+  doa4::rb::NoteWindowChanged();
+#endif
   status_.clear();
   REXLOG_INFO("[doa4][EXTRAS] wipe unlocks: {}", host_.extras->last_change);
 }
@@ -2823,6 +2838,12 @@ bool MenuDialog::SetTweak(size_t index, bool on) {
     return true;
   }
   std::string apply_error = host_.patcher->Apply(*host_.guest, index, on, host_.protect);
+#if defined(DOA4_ROLLBACK)
+  // T15g fix 2 G2: as the unlock's, on every return: an empty error wrote the patch, and one failure wrote it too
+  // ("wrote, but could not make ... read-only again", doa4_tweaks.cpp TweakPatcher::Apply); the other failures return
+  // before any write and are marked anyway (cautious: no reading of the error text).
+  doa4::rb::NoteWindowChanged();
+#endif
   if (!apply_error.empty()) {
     status_ = fmt::format("{}: {}", tweak.label, apply_error);
   } else if (!tweak.additions.empty() && host_.on_extra_costume_toggled) {

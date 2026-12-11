@@ -23,6 +23,12 @@ namespace Gekko {
 
         void SetRunahead(u8 runahead) override;
 
+        void SetRemotePredictionWindow(u8 window) override;
+
+        i32 RemoteReceivedFrame(i32 player) override;
+
+        bool HasPendingRollback() override { return RollbackPending(); }
+
         void SetNetAdapter(GekkoNetAdapter* adapter) override;
 
         i32 AddActor(GekkoPlayerType type, GekkoNetAddress* addr) override;

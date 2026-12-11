@@ -12,7 +12,7 @@ set "PATH=%DOA4_LLVM_BIN%;%PATH%"
 set "OUT=%TEMP%\doa4_rpo_net_test"
 if not exist "%OUT%" mkdir "%OUT%"
 if exist "%OUT%\rpo_net_host_test.exe" del "%OUT%\rpo_net_host_test.exe"
-clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 /I"%REXSDK_DIR%\include" "%~dp0rpo_net_host_test.cpp" "%~dp0..\..\src\retail\rpo_net.cpp" "%~dp0..\..\src\retail\rpo_addr.cpp" "%~dp0..\..\src\retail\rp_rules.cpp" /Fo"%OUT%\\" /Fe"%OUT%\rpo_net_host_test.exe"
+clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 /I"%~dp0..\..\src" /I"%REXSDK_DIR%\include" "%~dp0rpo_net_host_test.cpp" "%~dp0..\..\src\retail\rpo_net.cpp" "%~dp0..\..\src\retail\rpo_addr.cpp" "%~dp0..\..\src\retail\rp_rules.cpp" /Fo"%OUT%\\" /Fe"%OUT%\rpo_net_host_test.exe"
 if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1

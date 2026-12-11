@@ -35,6 +35,8 @@ std::string StatsLabel() {
 }
 constexpr const char* kNoticeLabel = "Tell me about new versions at start-up";
 constexpr const char* kReleaseNotesLabel = "Read release notes";
+constexpr const char* kRollbackEnableLabel = "Enable rollback netcode";
+constexpr const char* kRollbackWindowLabel = "Max rollback";
 // Real online Task 17 (R171): the player name field's texts.
 constexpr const char* kNameLabel = "Gamertag";
 // Two lines, so neither becomes the tab's widest row (ruling T4-R9); both are measured in WidestRow.
@@ -263,6 +265,39 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
     }
   }
 
+  if (view.show_rollback) {
+    ImGui::SeparatorText("Rollback netcode");
+    ImGui::BeginDisabled(!view.rollback_enabled);
+    bool rb_on = rex::cvar::Query<bool>("netplay_rollback");
+    if (ImGui::Checkbox(kRollbackEnableLabel, &rb_on)) {
+      save_then_set("netplay_rollback", rb_on ? "true" : "false", false);
+    }
+    int rb_win = std::clamp(rex::cvar::Query<int32_t>("netplay_rollback_window"), 1,
+                            int(np::handoff::kMaxRollbackWindow));
+    ImGui::BeginDisabled(!rb_on);
+    ImGui::SetNextItemWidth(display::MenuPx(kCodeFieldWidth, ImGui::GetFontSize()));
+    if (ImGui::SliderInt(kRollbackWindowLabel, &rb_win, 1, int(np::handoff::kMaxRollbackWindow),
+                         rb_win == 1 ? "%d frame" : "%d frames", ImGuiSliderFlags_AlwaysClamp)) {
+      save_then_set("netplay_rollback_window", std::to_string(rb_win), false);
+    }
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    if (in.in_session) {
+      if (in.rollback_window > 0) {
+        ImGui::TextWrapped("Menus stay lockstep; this session rolls back up to %u %s.", unsigned(in.rollback_window),
+                           in.rollback_window == 1 ? "frame" : "frames");
+      } else {
+        ImGui::TextWrapped("Rollback is off for this session (lockstep).");
+      }
+    } else if (!rb_on) {
+      ImGui::TextWrapped("Rollback is off; fights run in lockstep.");
+    } else {
+      ImGui::TextWrapped("Menus stay lockstep; fights roll back up to %d %s.", rb_win, rb_win == 1 ? "frame" : "frames");
+    }
+    ImGui::PopStyleColor();
+  }
+
   bool show = rex::cvar::Query<bool>("netplay_match_box");
   if (ImGui::Checkbox((StatsLabel() + "###net_stats").c_str(), &show)) {
     // In a session nothing is written to the config (it is restored at the session's end): the setting only changes in
@@ -369,6 +404,11 @@ float OnlineTab::WidestRow(const online_view::In& in, const online_view::View& v
   }
   // server limits Task 12: the "Restart now" button while Draw draws it (kRoomNowText is the wrapped rpo_line)
   if (rpo::live::RestartOffer()) w.push_back(button(rpo::live::kRestartNowLabel));
+  if (view.show_rollback) {
+    w.push_back(toggle(kRollbackEnableLabel));
+    w.push_back(display::MenuPx(kCodeFieldWidth, ImGui::GetFontSize()) + st.ItemInnerSpacing.x +
+                text(kRollbackWindowLabel));
+  }
   return *std::max_element(w.begin(), w.end());
 }
 

@@ -45,9 +45,16 @@
 #include "generated/default/dead_or_alive_4_funcs.h"
 
 #include "../doa4_intro_skip.h"
+#include "np_det.h"
 #include "np_det_internal.h"
+#include "np_rules.h"
 #include "np_session.h"
 #include "np_slow_fps.h"
+#include "rollback/rb_announce.h"
+#include "rollback/rb_wait.h"
+#if defined(DOA4_ROLLBACK)
+#include "np_rollback_glue.h"  // T18b: rung 2's audio units, slow-motion refusals and SDK audio values
+#endif
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -65,6 +72,7 @@ REX_EXTERN(__imp__sub_8242A3A8);
 REX_EXTERN(__imp__sub_8242A0F0);
 REX_EXTERN(__imp__sub_8277EFC8);
 REX_EXTERN(__imp__sub_829BC7F0);
+REX_EXTERN(__imp__sub_829BCD60);
 REX_EXTERN(__imp__sub_829BF498);
 REX_EXTERN(__imp__sub_829C9958);
 REX_EXTERN(__imp__sub_8296DFE8);
@@ -348,15 +356,55 @@ void CriPass(PPCContext& ctx, uint8_t* base) {
   Count(kPrCriPasses);
   const PPCContext saved = ctx;  // a call inside a hook: every register as it was
   const unsigned csr = _mm_getcsr();
+#if defined(DOA4_ROLLBACK)
+  // Keep CRI server QPC/tick/filetime reads from perturbing the main thread's virtual clock, so
+  // live passes (CriPass runs) and RerunHold re-sim passes (CriPass skipped) produce identical
+  // timestamps on the main thread (D3D ring 1 0x8357A158, pad_mgr, CPU frame timing).
+  const doa4::np::ThreadClock saved_clock = SaveCurrentThreadClock();
+#endif
   t_on_main_pass = true;
   for (uint32_t group : {2u, 6u, 4u}) {
     ctx.r3.u64 = group;
     __imp__sub_829BF498(ctx, base);
   }
   t_on_main_pass = false;
+#if defined(DOA4_ROLLBACK)
+  RestoreCurrentThreadClock(saved_clock);
+#endif
   ctx = saved;
   _mm_setcsr(csr);  // the cached flush mode in ctx must match the hardware again
 }
+
+#if defined(DOA4_ROLLBACK)
+// Steps only ADXF_ExecServer (CRI group 4's sole callback sub_829BCF30 -> sub_829BCD60) during RerunHold when
+// a CRI ADXF handle is open (e.g. re-opened on a re-simulated frame after a rollback). Leaves audio/BGM groups
+// (2 and 6) untouched and preserves registers, MXCSR, virtual clock, and dead guest stack bytes.
+void AdxfServerPass(PPCContext& ctx, uint8_t* base) {
+  const PPCContext saved = ctx;
+  const unsigned csr = _mm_getcsr();
+  const doa4::np::ThreadClock saved_clock = SaveCurrentThreadClock();
+  uint8_t stack_below[4096];
+  uint8_t stack_params[32];
+  const uint32_t sp = ctx.r1.u32;
+  const bool save_stack = sp >= 0x70004000u && sp < 0x80000000u;
+  if (save_stack) {
+    std::memcpy(stack_below, base + sp - sizeof(stack_below), sizeof(stack_below));
+    std::memcpy(stack_params, base + sp + 20, sizeof(stack_params));
+  }
+  t_on_main_pass = true;
+  __imp__sub_829BCD60(ctx, base);
+  t_on_main_pass = false;
+  if (save_stack) {
+    DOA4_RB_ANNOUNCE(base + sp - sizeof(stack_below), sizeof(stack_below));
+    std::memcpy(base + sp - sizeof(stack_below), stack_below, sizeof(stack_below));
+    DOA4_RB_ANNOUNCE(base + sp + 20, sizeof(stack_params));
+    std::memcpy(base + sp + 20, stack_params, sizeof(stack_params));
+  }
+  RestoreCurrentThreadClock(saved_clock);
+  ctx = saved;
+  _mm_setcsr(csr);
+}
+#endif
 
 // Hunt instrument (DOA4_NP_WATCH=<hex address>,<hex length>): logs which step
 // of the frame boundary changes the watched bytes (none should: the boundary
@@ -390,6 +438,14 @@ Watch g_watch;
 
 void MiddlewareThreadCreated(uint32_t start) {
   if (start == kCriThreadB) g_cri_created.store(true, std::memory_order_release);
+}
+
+bool AsyncLoadActive(const uint8_t* base) {
+  if (base == nullptr) return false;
+  const uint8_t queue_busy = base[rules::kAsyncFileQueueBusyAddr];
+  const uint8_t slot0_state = base[rules::kAsyncFileSlot0StateAddr];
+  const uint32_t adxf_handle = rex::memory::load_and_swap<uint32_t>(base + rules::kAsyncReaderHandleAddr);
+  return rules::RollbackAsyncLoadActive(queue_busy, slot0_state, adxf_handle, LoaderPending(base));
 }
 
 void MiddlewareStart() {
@@ -436,6 +492,19 @@ void MiddlewareStart() {
   if (On(kAudio)) rex_audio_lockstep(1);
 }
 
+#if defined(DOA4_ROLLBACK)
+// T18b (G4-R4, G4-R5, G4-T; ledger R404): rung 2's audio units (read for the snapshot line; since T19 Step 6a not put
+// back: ledger R429, R430 (2)), the slow-motion values it refuses on (0 at every cut), and the SDK's lockstep values
+// through its rollback export. Main thread (the cut).
+doa4::rb::rewind::UnitsSnap UnitsGet() { return doa4::rb::rewind::UnitsSnap{g_audio_units, g_audio_units_init}; }
+uint32_t ExtraVblanks() { return g_extra_vblanks; }
+uint32_t LimiterPending() { return g_limiter_pending; }
+bool AudioGet(doa4::rb::rewind::AudioSnap* out) {
+  if (out == nullptr) return false;
+  return rex_audio_lockstep_get(&out->done, &out->budget, &out->lock_base);
+}
+
+#endif
 // The loader gate's waiter (the sub_8277EFC8 hook, g_loader_cv.wait_for with the predicate
 // g_loader_open || Stopped()) is woken here. Taking the mutex first closes the window in which a job
 // has tested the predicate (false) but not yet blocked: it holds g_loader_mu until it blocks, so the
@@ -482,6 +551,13 @@ void MiddlewareFrame(uint32_t frame, PPCContext& ctx, uint8_t* base) {
   g_boundary_times.loader_ms = ms_since(t);
   g_watch.Check(base, frame, "in the loader boundary");
   g_spin_lrs.clear();
+#if defined(DOA4_ROLLBACK)
+  // T19 Step 6a (ledger R429 (b1), (b2), R430 (2)): rung 2's re-run hold. Armed by the load (RunLoad's arm_hold), it
+  // holds the re-run's boundaries F + 1 .. F + 8: no CRI boundary pass (its count still taken, so np's counters rows
+  // equal the first pass's) and no audio grant (the engine and the CRI server did not go back with the load). Never
+  // armed in the first pass: Boundary is then {false, false} and this boundary runs as in the plain exe.
+  const doa4::rb::rewind::HoldStep held = doa4::rb::rewind::TheHold().Boundary(frame);
+#endif
   if (On(kCri)) {
     if (frame % 600 == 599 && g_spin_steps_window) {
       LogLine(fmt::format("cri: {} spin steps in the last 600 frames (most in one frame {})",
@@ -491,14 +567,52 @@ void MiddlewareFrame(uint32_t frame, PPCContext& ctx, uint8_t* base) {
     g_spin_steps_frame = 0;
     WaitCriReady(frame);  // thread B was created by the game at a fixed point: the first pass waits for it
     t = Clk::now();
+#if defined(DOA4_ROLLBACK)
+    if (held.hold) {
+      if (g_cri_ready.load(std::memory_order_acquire)) {  // CriPass's own test and count; no full pass
+        Count(kPrCriPasses);
+        doa4::rb::rewind::TheHold().NoteCri();
+        const uint32_t adxf_handle = rex::memory::load_and_swap<uint32_t>(base + rules::kAsyncReaderHandleAddr);
+        if (rules::ShouldStepAdxfDuringHold(true, adxf_handle)) {
+          AdxfServerPass(ctx, base);
+        }
+      }
+    } else {
+      CriPass(ctx, base);
+    }
+#else
     CriPass(ctx, base);
+#endif
     g_boundary_times.cri_ms = ms_since(t);
   }
   g_watch.Check(base, frame, "in the CRI pass");
   t = Clk::now();
+#if defined(DOA4_ROLLBACK)
+  if (held.hold) {
+    if (On(kAudio)) {  // AudioStep's own reset of the frame's slow-motion count; no units, no rex_audio_advance
+      g_extra_vblanks = 0;
+      doa4::rb::rewind::TheHold().NoteAudio();
+    }
+  } else if (On(kAudio)) {
+    AudioStep(frame, base);
+  }
+#else
   if (On(kAudio)) AudioStep(frame, base);
+#endif
   g_boundary_times.audio_ms = ms_since(t);
   g_watch.Check(base, frame, "in the audio step");
+#if defined(DOA4_ROLLBACK)
+  if (held.finished) {  // the re-run's F + 8 (or it left the window): the hold ends, its one line (verbose only)
+    const doa4::rb::rewind::HoldCounts c = doa4::rb::rewind::TheHold().Finish();
+    static const bool verbose = []() {
+      const char* e = std::getenv("DOA4_RB_VERBOSE_LOG");
+      return e != nullptr && e[0] == '1';
+    }();
+    if (verbose) {
+      REXLOG_INFO("[rb] rung2 hold: boundaries={} cri={} audio={} limiter={}", c.boundaries, c.cri, c.audio, c.limiter);
+    }
+  }
+#endif
   // Last: after the audio step's grant and its wait, with no lock of this file held (the loader's and CRI's locks were
   // released inside their steps), outside any guest wake pass. Off unless DOA4_NP_TEST_SLOW_FPS is set.
   SlowFpsFrame(frame, g_boundary_times);
@@ -614,13 +728,35 @@ REX_HOOK_RAW(sub_824F0C60) {
       std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(g_test_slow_extra_ms));
     }
     if (g_limiter_pending) {
+#if defined(DOA4_ROLLBACK)
+      // T19 Step 6a (ledger R430 (2)): while rung 2's re-run hold is armed (from the load to the re-run's F + 8
+      // boundary) the slow-motion grant is held too: pending dropped, nothing granted, the held grant counted.
+      if (doa4::rb::rewind::TheHold().Armed()) {
+        g_limiter_pending = 0;
+        doa4::rb::rewind::TheHold().NoteLimiter();
+      } else {
+        g_extra_vblanks += g_limiter_pending;
+        rex_audio_advance(AudioUnitsToCallbacks(g_limiter_pending), 0);
+        g_limiter_pending = 0;
+        g_limiter_granted = true;
+      }
+#else
       g_extra_vblanks += g_limiter_pending;
       rex_audio_advance(AudioUnitsToCallbacks(g_limiter_pending), 0);
       g_limiter_pending = 0;
       g_limiter_granted = true;
+#endif
     }
     __imp__sub_824F0C60(ctx, base);
     if (!g_sched_off) {
+#if defined(DOA4_ROLLBACK)
+      if (doa4::rb::rewind::TheHold().Armed()) {
+        // Rollback re-simulation: release slow-motion poll immediately without advancing real-time pacing state.
+        g_limiter_start = ctx.r3.u32;
+        g_limiter_sched = true;
+        return;
+      }
+#endif
       const uint32_t f = Frame();
       const auto step = std::chrono::duration_cast<SteadyClock::duration>(
           std::chrono::duration<double, std::milli>(kVblankMs * std::min(g_limiter_n, kMaxExtraVblanks + 1)));
@@ -645,7 +781,11 @@ REX_HOOK_RAW(sub_824F0C60) {
     // The loop compares the read against start + the request word, which it re-reads every pass: from the schedule
     // point on, report a value that reaches the word as it is NOW (so a request raised mid-loop cannot hold it).
     const auto now = SteadyClock::now();
-    if (now >= g_sched_point) {
+    bool ready = now >= g_sched_point;
+#if defined(DOA4_ROLLBACK)
+    if (doa4::rb::rewind::TheHold().Armed()) ready = true;
+#endif
+    if (ready) {
       const uint32_t word = rex::memory::load_and_swap<uint32_t>(base + kExtraVblanksWord);
       ctx.r3.u64 = uint64_t(uint32_t(g_limiter_start + std::max(word, g_limiter_n)));
     } else {
@@ -748,8 +888,14 @@ REX_HOOK_RAW(sub_8277EFC8) {
     return;
   }
   {
+    // Rollback exe: a counted wait (T14 site 5). The scope is declared before the lock, so its leave (where a cut gate
+    // holds the thread, T14 fix 1, ledger R190) runs after lk's unlock at this block's end, never with g_loader_mu
+    // held. Inside it beyond the gate: the lock, the predicate, Count, LogLine, the busy and job counts: host only.
+    DOA4_RB_WAIT(5);
     std::unique_lock lk(g_loader_mu);
-    if (!g_loader_cv.wait_for(lk, std::chrono::milliseconds(500), [] { return g_loader_open || Stopped(); })) {
+    const bool opened =
+        g_loader_cv.wait_for(lk, std::chrono::milliseconds(500), [] { return g_loader_open || Stopped(); });
+    if (!opened) {
       // The main thread did not reach a boundary in time (it may be waiting for
       // this job inside a frame): run anyway, and say so.
       Count(kFbLoaderOutside);

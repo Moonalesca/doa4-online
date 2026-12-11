@@ -49,6 +49,9 @@ struct In {
   // Release plan 3, item 6: the other room members' pings (live::RoomPings), filled by the app only while the Online tab
   // draws. Read when retail_room.
   std::vector<RoomPing> room_pings;
+  // M3: rollback netcode UI & status (true on DOA4_ROLLBACK builds; rollback_window > 0 in an active rollback session).
+  bool rollback_supported = false;
+  uint8_t rollback_window = 0;
 };
 
 struct View {
@@ -70,6 +73,7 @@ struct View {
   bool show_join = false, show_host = false, show_code = false, show_reach_out = false, show_start = false,
        show_leave = false, show_disconnect = false;
   bool start_enabled = false, delay_enabled = false;  // delay locked while starting / in a session
+  bool show_rollback = false, rollback_enabled = false;  // M3: rollback controls (rollback build only; locked in session)
   // Auto delay pick: "For this ping (<ping>), Auto picks N frame(s)." with N = Status::delay_auto_pick (never
   // Status::delay) and the ping as the status line writes it. Read by the host's Online tab under the input delay; set
   // only for the host, lobby Connected, outside a session, once ping_samples > 0; else empty.
@@ -253,6 +257,8 @@ struct MatchBoxIn {
   uint8_t fight_state = 0;          // np::LastFightState
   int delay = 0;                    // session: LastTiming().delay; room: BoxMatch::delay
   std::optional<uint32_t> ping_ms;  // session: SessionPing(LastTiming().ping_ms); room: BoxPing
+  uint8_t rollback_window = 0;      // M3: 0 = lockstep (unchanged), 1..8 = active rollback window
+  uint8_t rollback_depth = 0;       // M3: recent max rollback depth (frames)
 };
 struct MatchBox {
   bool overlay = false;  // the overlay must exist
@@ -269,7 +275,7 @@ std::string MatchBoxDrawn(const std::string& text, bool banner_up, bool timed_up
 // delay and has_ping are compared only while the box's text is shown; while hidden only the shown flag is compared, and
 // a hidden call stores delay 0 and has_ping false in `last` (amendment A1). A change of the ping's value alone
 // (42 -> 43) is not a change. The first call with the box hidden gives "" (no line at start).
-struct MatchBoxLog { bool shown = false, has_ping = false; int delay = 0; };
+struct MatchBoxLog { bool shown = false, has_ping = false; int delay = 0; uint8_t rollback_window = 0; };
 std::string MatchBoxLogLine(const MatchBoxIn& in, const MatchBox& box, MatchBoxLog* last);
 // "Last line the tab logs once per change": "[doa4][NET] tab: <state> start=<0|1> leave=<0|1> join_host=<0|1>", then,
 // when the view has a Router line, " router=<rules::RouterName of the lobby's router>" (a word, never an address), and,

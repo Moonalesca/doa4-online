@@ -62,6 +62,9 @@ MatchBox DescribeMatchBox(const MatchBoxIn& in) {
   if (!box.overlay || (in.fight_state != 2 && in.fight_state != 3) || in.delay < 1) return box;
   const std::string delay = "Delay " + std::to_string(in.delay) + (in.delay == 1 ? " frame" : " frames");
   box.text = in.ping_ms ? "Ping " + std::to_string(*in.ping_ms) + " ms   " + delay : delay;
+  if (in.rollback_window > 0) {
+    box.text += "   Rollback " + std::to_string(in.rollback_depth) + "/" + std::to_string(in.rollback_window) + "f";
+  }
   return box;
 }
 
@@ -76,14 +79,18 @@ std::string MatchBoxLogLine(const MatchBoxIn& in, const MatchBox& box, MatchBoxL
   if (now.shown) {
     now.has_ping = in.ping_ms.has_value();
     now.delay = in.delay;
+    now.rollback_window = in.rollback_window;
   }
-  const bool changed = now.shown ? (!last->shown || last->delay != now.delay || last->has_ping != now.has_ping)
-                                 : last->shown;
+  const bool changed = now.shown
+                           ? (!last->shown || last->delay != now.delay || last->has_ping != now.has_ping ||
+                              last->rollback_window != now.rollback_window)
+                           : last->shown;
   *last = now;
   if (!changed) return {};
   if (!now.shown) return "[doa4][NET] match box: hidden";
   return "[doa4][NET] match box: shown delay=" + std::to_string(now.delay) +
-         " ping=" + (in.ping_ms ? std::to_string(*in.ping_ms) : std::string("none"));
+         " ping=" + (in.ping_ms ? std::to_string(*in.ping_ms) : std::string("none")) +
+         (now.rollback_window > 0 ? " rb=" + std::to_string(now.rollback_window) : std::string());
 }
 
 View Describe(const In& in) {
@@ -97,7 +104,8 @@ View Describe(const In& in) {
 
   if (session) {
     v.status_line = std::string("In an online session as the ") + (st.is_host ? "host" : "joiner") + " - delay " +
-                    DelayText(in.delay) + ", ping " + PingText(in.ping_ms);
+                    DelayText(in.delay) + ", ping " + PingText(in.ping_ms) +
+                    (in.rollback_window > 0 ? ", rollback " + std::to_string(in.rollback_window) + "f" : std::string());
     v.suits_line = st.suits_text;
     v.show_leave = true;
     v.display_note = kDisplayNote;
@@ -153,6 +161,8 @@ View Describe(const In& in) {
   }
 
   v.delay_enabled = !SessionLocks(in);  // locked while starting and in a session (one notion, fix round M2)
+  v.show_rollback = in.rollback_supported;
+  v.rollback_enabled = in.rollback_supported && !SessionLocks(in);
 
   // Check for Updates (plan 1b Task 4): only offline. The swap renames this exe, and a restart into a session relaunches
   // that path (DOA2U's reason, doa2u_ui.cpp 435-437); `open` is true in every lobby state but Offline and in a session.

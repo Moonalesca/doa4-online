@@ -32,6 +32,10 @@
 
 #include "doa4_guest.h"
 #include "net/np_session.h"
+#include "rollback/rb_announce.h"
+#if defined(DOA4_ROLLBACK)
+#include "rollback/rb_changed.h"
+#endif
 
 extern "C" {
 REX_EXTERN(__imp__sub_82305BA8);
@@ -42,7 +46,7 @@ namespace doa4::language {
 namespace {
 
 GuestBytes Guest(uint8_t* base) {
-  return GuestBytes{[base](uint32_t a) { return base[a]; }, [base](uint32_t a, uint8_t v) { base[a] = v; }};
+  return GuestBytes{[base](uint32_t a) { return base[a]; }, [base](uint32_t a, uint8_t v) { DOA4_RB_ANNOUNCE(base + a, 1); base[a] = v; }};
 }
 
 std::string Shown(const std::optional<uint8_t>& v) { return v ? std::to_string(*v) : std::string("game"); }
@@ -110,6 +114,11 @@ void OnFrame(uint8_t* base) {
   CheckBoot(base);  // first: a live request on the same frame must not read as an overwrite of the boot values
   if (!LiveRequestPending()) return;  // the idle case: one atomic load
   if (const std::optional<uint8_t> live = ApplyLiveRequest(Guest(base), SessionActive())) {
+#if defined(DOA4_ROLLBACK)
+    // T15f (R245 Minor 1, ledger R256): the live text's guest writes land at a wall-clock-chosen frame: marked after
+    // them, as the other off-cut writers (rb_changed.h), so no load crosses the change.
+    doa4::rb::NoteWindowChanged();
+#endif
     REXLOG_INFO("[doa4][LANG] live text {} (Esc menu)", *live);
   }
 }

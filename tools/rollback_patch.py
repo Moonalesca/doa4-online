@@ -1,0 +1,702 @@
+"""Writes the store-checked copy of the generated recompiled code for the rollback target (rollback savestate core,
+Stage 3, T10a; ledger R94; plan rulings R-2, R-3, R-4).
+
+  py -3 -I tools/rollback_patch.py <generated dir> <out dir>
+
+Reads the 90 files of <generated dir> (86 dead_or_alive_4_recomp.<n>.cpp, dead_or_alive_4_init.h,
+dead_or_alive_4_init.cpp, dead_or_alive_4_register.cpp, sources.cmake) and writes into <out dir> a copy in which every
+guest store of the recompiled code is preceded by the store-map test ("scratch mode 1": every store tested, stack
+stores included):
+  - each raw store line of the recomp files (stvx, dcbz, dcbzl, stwcx, stdcx; classed by its whole line form after one
+    leading TAB) gets REX_STORE_CHECK_ALIGNED(ea, <N>); right after its TAB; nothing else in those files changes;
+  - in dead_or_alive_4_init.h the four scalar store macros and the four MMIO store macros are replaced by checked
+    forms, with the test functions and the declaration of rex_savestate_miss (the SDK's, savestate.h) before them;
+  - the other three files are copied byte for byte.
+The store test's form is carried from tarball/doa4-recomp (runtime/ppc_overrides.h, GPL-3.0).
+
+Text inside a /* */ comment, a // comment (with its backslash continuations), a string or a character literal is never
+a site and never counted: each file is first masked (those bytes become spaces, line breaks kept) and every count and
+line class is taken on the masked text.
+
+Everything is counted against fixed expectations (EXPECT) and built in memory and asserted before anything is written;
+each file is then written to a sibling temp file in <out dir> and renamed over its target, and a file whose bytes
+already equal the target's is not rewritten. Last, on success only, <out dir>/rollback_patch.stamp gets the counts line.
+Exit 0 with a last line "patch ok: <counts>", or exit 2 with "patch REFUSED: <why>"; exit 1 is an unexpected exception.
+ROLLBACK_PATCH_EXPECT=<json file> replaces EXPECT (tests only; the first line printed then names it).
+"""
+import json
+import os
+import re
+import sys
+
+LF = bytes([10])
+CR = bytes([13])
+TAB = bytes([9])
+CRLF = CR + LF
+STAMP = "rollback_patch.stamp"
+TMP_SUFFIX = ".rbp-tmp"
+HEADER = "dead_or_alive_4_pch.h"
+OTHERS = ["dead_or_alive_4_init.h", "dead_or_alive_4_init.cpp", "dead_or_alive_4_register.cpp", "sources.cmake"]
+FUNCS_HEADER = "dead_or_alive_4_funcs.h"
+FUNCS_RE = re.compile(r"^dead_or_alive_4_funcs\.(0|[1-9][0-9]*)\.h$")
+IGNORED_META = {"codegen.build.stamp", "codegen.mmio.json", "codegen.partition.json", "codegen.stamp"}
+RECOMP = re.compile(r"^dead_or_alive_4_recomp\.(0|[1-9][0-9]*)\.cpp$")
+
+# The census of the ReXGlue v0.13.0 base (wt-rbk-rx13). Row names are the ones refusals print.
+EXPECT = {
+    "recomp files": 168,
+    "REX_STORE_U8(": 14094, "REX_STORE_U16(": 7682, "REX_STORE_U32(": 115465, "REX_STORE_U64(": 9029,
+    "REX_STACK_STORE_U8(": 4995, "REX_STACK_STORE_U16(": 2582, "REX_STACK_STORE_U32(": 121081, "REX_STACK_STORE_U64(": 16006,
+    "REX_MM_STORE_U8(": 0, "REX_MM_STORE_U16(": 0, "REX_MM_STORE_U32(": 2, "REX_MM_STORE_U64(": 0,
+    "REX_STORE_CHECK_ALIGNED(": 0, "REX_STORE_STACK_U": 0,
+    "REX_RAW_ADDR( lines": 103939,
+    "store stvx": 32697, "store dcbz": 0, "store dcbzl": 71, "store stwcx": 63, "store stdcx": 4,
+    "store stvlx": 221, "store stvrx": 53, "store stvp": 11,
+    "load vector": 70768, "load reserved u32": 49, "load reserved u64": 2,
+}
+SCALAR_ROWS = [
+    "REX_STORE_U8(", "REX_STORE_U16(", "REX_STORE_U32(", "REX_STORE_U64(",
+    "REX_STACK_STORE_U8(", "REX_STACK_STORE_U16(", "REX_STACK_STORE_U32(", "REX_STACK_STORE_U64(",
+    "REX_MM_STORE_U8(", "REX_MM_STORE_U16(", "REX_MM_STORE_U32(", "REX_MM_STORE_U64(",
+    "REX_STORE_CHECK_ALIGNED(", "REX_STORE_STACK_U",
+]
+NOT_IDENT = rb"(?<![A-Za-z0-9_])"
+ROW_RE = {r: re.compile(NOT_IDENT + re.escape(r.encode())) for r in SCALAR_ROWS}
+RAW_RE = re.compile(NOT_IDENT + re.escape(b"REX_RAW_ADDR("))
+
+# Every line holding REX_RAW_ADDR( is one of these, by its text after exactly one leading TAB:
+# (class name, prefix, inserted check bytes or None, expected REX_RAW_ADDR( uses on the line).
+CLASSES = [
+    ("store stvx", b"simde_mm_store_si128((simde__m128i*)REX_RAW_ADDR(ea), ",
+     b"REX_STORE_CHECK_ALIGNED(ea, 16); ", 1),
+    ("store dcbz", b"memset((void*)REX_RAW_ADDR(ea), 0, 32);",
+     b"REX_STORE_CHECK_ALIGNED(ea, 32); ", 1),
+    ("store dcbzl", b"memset((void*)REX_RAW_ADDR(ea), 0, 128);",
+     b"REX_STORE_CHECK_ALIGNED(ea, 128); ", 1),
+    ("store stwcx", b"cr0.eq = reinterpret_cast<std::atomic<u32>*>(REX_RAW_ADDR(ea))->compare_exchange_strong(",
+     b"REX_STORE_CHECK_ALIGNED(ea, 4); ", 1),
+    ("store stdcx", b"cr0.eq = reinterpret_cast<std::atomic<u64>*>(REX_RAW_ADDR(ea))->compare_exchange_strong(",
+     b"REX_STORE_CHECK_ALIGNED(ea, 8); ", 1),
+    ("store stvlx", b"rex::ppc::simd::StoreVectorLeft(REX_RAW_ADDR(ea), ",
+     b"REX_STORE_CHECK_ALIGNED(ea, 16); ", 1),
+    ("store stvrx", b"rex::ppc::simd::StoreVectorRight(REX_RAW_ADDR(ea & ~0xF), ",
+     b"REX_STORE_CHECK_ALIGNED(ea & ~0xF, 16); ", 1),
+    ("store stvp", b"rex::ppc::simd::StoreVectorPair(REX_RAW_ADDR(ea), ea, REX_RAW_ADDR(temp.u32 & ~0xF), ",
+     b"REX_STORE_CHECK_ALIGNED(ea, 16); REX_STORE_CHECK_ALIGNED(temp.u32 & ~0xF, 16); ", 2),
+    ("load vector", b"simde_mm_store_si128((simde__m128i*)ctx.v", None, 1),
+    ("load reserved u32", b"reserved.u32 = *(u32*)REX_RAW_ADDR(ea);", None, 1),
+    ("load reserved u64", b"reserved.u64 = *(u64*)REX_RAW_ADDR(ea);", None, 1),
+]
+INSERT = {k: ins for k, _, ins, _ in CLASSES if ins}
+PREFIX = {k: p for k, p, _, _ in CLASSES}
+USES = {k: u for k, _, _, u in CLASSES}
+
+# Comments, strings and character literals; the last three alternatives match only an unterminated one.
+TOKEN = re.compile(
+    rb"/\*.*?\*/"
+    rb"|//(?:\\\r?\n|[^\n])*"
+    rb'|"(?:\\(?:\r?\n|.)|[^"\\\r\n])*"'
+    rb"|'(?:\\(?:\r?\n|.)|[^'\\\r\n])*'"
+    rb"|/\*|\"|'",
+    re.S)
+MASK = bytes(b if b in (10, 13) else 32 for b in range(256))
+
+# ---- the header: anchors (the input's text) and their checked replacements (the scratch header's mode 1 forms)
+
+
+def macro(lines, width=None):
+    """A multi-line macro: every line but the last ends in a backslash, padded to width or after one space."""
+    out = []
+    for n, x in enumerate(lines):
+        if n == len(lines) - 1:
+            out.append(x)
+        elif width:
+            out.append(x.ljust(width) + chr(92))
+        else:
+            out.append(x + " " + chr(92))
+    return out
+
+
+ANCHOR_SCALAR = [
+    "#define REX_STORE_U8(x, y) \\",
+    "  (*reinterpret_cast<volatile u8*>(base + static_cast<u32>(x) + REX_PHYS_HOST_OFFSET(x)) = (y))",
+    "#define REX_STORE_U16(x, y) \\",
+    "  (*reinterpret_cast<volatile u16*>(base + static_cast<u32>(x) + REX_PHYS_HOST_OFFSET(x)) = __builtin_bswap16(y))",
+    "#define REX_STORE_U32(x, y) \\",
+    "  (*reinterpret_cast<volatile u32*>(base + static_cast<u32>(x) + REX_PHYS_HOST_OFFSET(x)) = __builtin_bswap32(y))",
+    "#define REX_STORE_U64(x, y) \\",
+    "  (*reinterpret_cast<volatile u64*>(base + static_cast<u32>(x) + REX_PHYS_HOST_OFFSET(x)) = __builtin_bswap64(y))",
+]
+ANCHOR_STACK = [
+    "#define REX_STACK_STORE_U8(x, y) (*reinterpret_cast<volatile u8*>(REX_STACK_ADDR(x)) = (y))",
+    "#define REX_STACK_STORE_U16(x, y) (*reinterpret_cast<volatile u16*>(REX_STACK_ADDR(x)) = __builtin_bswap16(y))",
+    "#define REX_STACK_STORE_U32(x, y) (*reinterpret_cast<volatile u32*>(REX_STACK_ADDR(x)) = __builtin_bswap32(y))",
+    "#define REX_STACK_STORE_U64(x, y) (*reinterpret_cast<volatile u64*>(REX_STACK_ADDR(x)) = __builtin_bswap64(y))",
+]
+_MM_IF = "    if (rex::ppc::IsMMIOBlockAddress(_mmio_addr)) {" + " " * 58 + "\\"
+ANCHOR_MMIO = (
+    [
+        "#define REX_MM_STORE_U8(addr, val)".ljust(104) + "\\",
+        "  do {".ljust(104) + "\\",
+        "    u32 _mmio_addr = (addr);".ljust(104) + "\\",
+        _MM_IF,
+        "      rex::ppc::MMIONarrowStore(_mmio_addr, 1);".ljust(104) + "\\",
+        "    } else {".ljust(104) + "\\",
+        "      *reinterpret_cast<volatile u8*>(base + _mmio_addr + REX_PHYS_HOST_OFFSET(_mmio_addr)) = (val);".ljust(104) + "\\",
+        "    }".ljust(104) + "\\",
+        "  } while (0)",
+        "",
+        "#define REX_MM_STORE_U16(addr, val)".ljust(104) + "\\",
+        "  do {".ljust(104) + "\\",
+        "    u32 _mmio_addr = (addr);".ljust(104) + "\\",
+        _MM_IF,
+        "      rex::ppc::MMIONarrowStore(_mmio_addr, 2);".ljust(104) + "\\",
+        "    } else {".ljust(104) + "\\",
+        "      *reinterpret_cast<volatile u16*>(base + _mmio_addr + REX_PHYS_HOST_OFFSET(_mmio_addr)) =".ljust(104) + "\\",
+        "          __builtin_bswap16(val);".ljust(104) + "\\",
+        "    }".ljust(104) + "\\",
+        "  } while (0)",
+        "",
+        "#define REX_MM_STORE_U32(addr, val)".ljust(104) + "\\",
+        "  do {".ljust(104) + "\\",
+        "    u32 _mmio_addr = (addr);".ljust(104) + "\\",
+        _MM_IF,
+        "      rex::ppc::MMIOStore32(_mmio_addr, static_cast<u32>(val));".ljust(104) + "\\",
+        "    } else {".ljust(104) + "\\",
+        "      *reinterpret_cast<volatile u32*>(base + _mmio_addr + REX_PHYS_HOST_OFFSET(_mmio_addr)) =".ljust(104) + "\\",
+        "          __builtin_bswap32(val);".ljust(104) + "\\",
+        "    }".ljust(104) + "\\",
+        "  } while (0)",
+        "",
+        "#define REX_MM_STORE_U64(addr, val)".ljust(104) + "\\",
+        "  do {".ljust(104) + "\\",
+        "    u32 _mmio_addr = (addr);".ljust(104) + "\\",
+        _MM_IF,
+        "      u64 _mmio_value = static_cast<u64>(val);".ljust(104) + "\\",
+        "      rex::ppc::MMIOStore32(_mmio_addr, static_cast<u32>(_mmio_value >> 32));".ljust(104) + "\\",
+        "      rex::ppc::MMIOStore32(_mmio_addr + 4, static_cast<u32>(_mmio_value));".ljust(104) + "\\",
+        "    } else {".ljust(104) + "\\",
+        "      *reinterpret_cast<volatile u64*>(base + _mmio_addr + REX_PHYS_HOST_OFFSET(_mmio_addr)) =".ljust(104) + "\\",
+        "          __builtin_bswap64(val);".ljust(104) + "\\",
+        "    }".ljust(104) + "\\",
+        "  } while (0)",
+    ]
+)
+
+_MISS1 = 'extern "C" REX_SAVESTATE_API __attribute__((preserve_all, cold, noinline)) void rex_savestate_miss(uint32_t guest_address,'
+_MISS2 = " " * 82 + "uint32_t length);"  # byte for byte savestate.h (82 spaces), so a unit that sees both compiles
+CHECKED_SCALAR = [
+    "// The store map test, in the form of tarball/doa4-recomp (runtime/ppc_overrides.h, GPL-3.0): one byte per 4 KB",
+    "// guest page, 1 MB below the guest base; a set byte calls the miss function. Rollback target only: this block is",
+    "// written by tools/rollback_patch.py; never edit by hand.",
+    "#if defined(__AVX__)",
+    '#error "rollback target: rex_savestate_miss saves only xmm0-xmm5 (preserve_all); build it with -march=x86-64-v2"',
+    "#endif",
+    _MISS1,
+    _MISS2,
+    "static inline __attribute__((always_inline)) void RexStoreCheck(const u8* base, u32 address, u32 size) {",
+    "  const u8* map = base - 0x100000;",
+    "  if (__builtin_expect((map[address >> 12] | map[(address + (size - 1)) >> 12]) != 0, 0))",
+    "    rex_savestate_miss(address, size);",
+    "}",
+    "static inline __attribute__((always_inline)) void RexStoreCheckAligned(const u8* base, u32 address, u32 size) {",
+    "  if (__builtin_expect((base - 0x100000)[address >> 12] != 0, 0))",
+    "    rex_savestate_miss(address, size);",
+    "}",
+    "#define REX_STORE_CHECK(x, n) RexStoreCheck(base, static_cast<u32>(x), (n))",
+    "#define REX_STORE_CHECK_ALIGNED(x, n) RexStoreCheckAligned(base, static_cast<u32>(x), (n))",
+    "#define REX_STORE_U8(x, y) do { const u32 _sa = static_cast<u32>(x); REX_STORE_CHECK_ALIGNED(_sa, 1); *reinterpret_cast<volatile u8*>(base + _sa + REX_PHYS_HOST_OFFSET(_sa)) = (y); } while (0)",
+    "#define REX_STORE_U16(x, y) do { const u32 _sa = static_cast<u32>(x); REX_STORE_CHECK(_sa, 2); *reinterpret_cast<volatile u16*>(base + _sa + REX_PHYS_HOST_OFFSET(_sa)) = __builtin_bswap16(y); } while (0)",
+    "#define REX_STORE_U32(x, y) do { const u32 _sa = static_cast<u32>(x); REX_STORE_CHECK(_sa, 4); *reinterpret_cast<volatile u32*>(base + _sa + REX_PHYS_HOST_OFFSET(_sa)) = __builtin_bswap32(y); } while (0)",
+    "#define REX_STORE_U64(x, y) do { const u32 _sa = static_cast<u32>(x); REX_STORE_CHECK(_sa, 8); *reinterpret_cast<volatile u64*>(base + _sa + REX_PHYS_HOST_OFFSET(_sa)) = __builtin_bswap64(y); } while (0)",
+]
+CHECKED_STACK = [
+    "#define REX_STACK_STORE_U8(x, y) do { const u32 _sa = static_cast<u32>(x); REX_STORE_CHECK_ALIGNED(_sa, 1); *reinterpret_cast<volatile u8*>(REX_STACK_ADDR(_sa)) = (y); } while (0)",
+    "#define REX_STACK_STORE_U16(x, y) do { const u32 _sa = static_cast<u32>(x); REX_STORE_CHECK(_sa, 2); *reinterpret_cast<volatile u16*>(REX_STACK_ADDR(_sa)) = __builtin_bswap16(y); } while (0)",
+    "#define REX_STACK_STORE_U32(x, y) do { const u32 _sa = static_cast<u32>(x); REX_STORE_CHECK(_sa, 4); *reinterpret_cast<volatile u32*>(REX_STACK_ADDR(_sa)) = __builtin_bswap32(y); } while (0)",
+    "#define REX_STACK_STORE_U64(x, y) do { const u32 _sa = static_cast<u32>(x); REX_STORE_CHECK(_sa, 8); *reinterpret_cast<volatile u64*>(REX_STACK_ADDR(_sa)) = __builtin_bswap64(y); } while (0)",
+]
+CHECKED_MMIO = (
+    macro(["#define REX_MM_STORE_U8(addr, val)", "  do {", "    u32 _mmio_addr = (addr);",
+           "    if (rex::ppc::IsMMIOBlockAddress(_mmio_addr)) {",
+           "      rex::ppc::MMIONarrowStore(_mmio_addr, 1);",
+           "    } else {", "      REX_STORE_CHECK_ALIGNED(_mmio_addr, 1);",
+           "      *reinterpret_cast<volatile u8*>(base + _mmio_addr + REX_PHYS_HOST_OFFSET(_mmio_addr)) = (val);",
+           "    }", "  } while (0)"]) + [""]
+    + macro(["#define REX_MM_STORE_U16(addr, val)", "  do {", "    u32 _mmio_addr = (addr);",
+             "    if (rex::ppc::IsMMIOBlockAddress(_mmio_addr)) {",
+             "      rex::ppc::MMIONarrowStore(_mmio_addr, 2);",
+             "    } else {", "      REX_STORE_CHECK(_mmio_addr, 2);",
+             "      *reinterpret_cast<volatile u16*>(base + _mmio_addr + REX_PHYS_HOST_OFFSET(_mmio_addr)) =",
+             "          __builtin_bswap16(val);", "    }", "  } while (0)"]) + [""]
+    + macro(["#define REX_MM_STORE_U32(addr, val)", "  do {", "    u32 _mmio_addr = (addr);",
+             "    if (rex::ppc::IsMMIOBlockAddress(_mmio_addr)) {",
+             "      rex::ppc::MMIOStore32(_mmio_addr, static_cast<u32>(val));",
+             "    } else {", "      REX_STORE_CHECK(_mmio_addr, 4);",
+             "      *reinterpret_cast<volatile u32*>(base + _mmio_addr + REX_PHYS_HOST_OFFSET(_mmio_addr)) =",
+             "          __builtin_bswap32(val);", "    }", "  } while (0)"]) + [""]
+    + macro(["#define REX_MM_STORE_U64(addr, val)", "  do {", "    u32 _mmio_addr = (addr);",
+             "    if (rex::ppc::IsMMIOBlockAddress(_mmio_addr)) {",
+             "      u64 _mmio_value = static_cast<u64>(val);",
+             "      rex::ppc::MMIOStore32(_mmio_addr, static_cast<u32>(_mmio_value >> 32));",
+             "      rex::ppc::MMIOStore32(_mmio_addr + 4, static_cast<u32>(_mmio_value));",
+             "    } else {", "      REX_STORE_CHECK(_mmio_addr, 8);",
+             "      *reinterpret_cast<volatile u64*>(base + _mmio_addr + REX_PHYS_HOST_OFFSET(_mmio_addr)) =",
+             "          __builtin_bswap64(val);", "    }", "  } while (0)"])
+)
+ANCHORS = [
+    ("REX_STORE_U8..U64", ANCHOR_SCALAR, CHECKED_SCALAR),
+    ("REX_STACK_STORE_U8..U64", ANCHOR_STACK, CHECKED_STACK),
+    ("REX_MM_STORE_U8..U64", ANCHOR_MMIO, CHECKED_MMIO),
+]
+
+
+class Refuse(Exception):
+    pass
+
+
+def key(path):
+    return os.path.normcase(os.path.realpath(path))
+
+
+def inside(a, b):
+    """True when path a (resolved, case-folded) lies inside path b."""
+    try:
+        return a != b and os.path.commonpath([a, b]) == b
+    except ValueError:
+        return False
+
+
+def check_paths(gen, out):
+    g, o = key(gen), key(out)
+    if o == g:
+        raise Refuse(f"out dir is the generated dir ({out})")
+    if inside(o, g):
+        raise Refuse(f"out dir is inside the generated dir ({out})")
+    if inside(g, o):
+        raise Refuse(f"generated dir is inside the out dir ({gen})")
+    return g, o
+
+
+def load_expect():
+    path = os.environ.get("ROLLBACK_PATCH_EXPECT")
+    if not path:
+        return dict(EXPECT)
+    print(f"expect override: {path}", flush=True)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            e = json.load(f)
+    except (OSError, ValueError) as err:
+        raise Refuse(f"expect override {path}: cannot be read: {err}")
+    if not isinstance(e, dict) or set(e) != set(EXPECT):
+        got = set(e) if isinstance(e, dict) else set()
+        raise Refuse(f"expect override {path}: rows differ from the tool's: missing {sorted(set(EXPECT) - got)}, "
+                     f"unknown {sorted(got - set(EXPECT))}")
+    for k, v in e.items():
+        if type(v) is not int or v < 0:
+            raise Refuse(f"expect override {path}: row \"{k}\" is not a count: {v!r}")
+    return {k: e[k] for k in EXPECT}
+
+
+def mask(name, data):
+    """data with every comment, string and character literal blanked (line breaks kept); refuses an unterminated one."""
+    parts = []
+    pos = 0
+    for m in TOKEN.finditer(data):
+        t = m.group()
+        if t in (b"/*", b'"', b"'"):
+            line = data.count(LF, 0, m.start()) + 1
+            raise Refuse(f"{name}:{line}: unterminated comment or literal ({t.decode()})")
+        parts.append(data[pos:m.start()])
+        parts.append(t.translate(MASK))
+        pos = m.end()
+    parts.append(data[pos:])
+    out = b"".join(parts)
+    assert len(out) == len(data)
+    return out
+
+
+def read_inputs(gen, expect):
+    if not os.path.isdir(gen):
+        raise Refuse(f"generated dir not found: {gen}")
+    names = sorted(os.listdir(gen))
+    recomp = [n for n in names if RECOMP.match(n)]
+    print(f"recomp files: expected {expect['recomp files']}, found {len(recomp)}")
+    if len(recomp) != expect["recomp files"]:
+        raise Refuse(f"census row \"recomp files\": expected {expect['recomp files']}, found {len(recomp)}")
+    want = [f"dead_or_alive_4_recomp.{i}.cpp" for i in range(expect["recomp files"])]
+    funcs_present = [n for n in names if n == FUNCS_HEADER or FUNCS_RE.match(n)]
+    copy_extra = list(OTHERS)
+    if funcs_present:
+        want_funcs = [FUNCS_HEADER] + [f"dead_or_alive_4_funcs.{i}.h" for i in range(expect["recomp files"])]
+        copy_extra.extend(want_funcs)
+    missing = [n for n in want + [HEADER] + copy_extra if n not in names]
+    if missing:
+        raise Refuse(f"missing input file(s): {missing}")
+    allowed = set(want + [HEADER] + copy_extra) | IGNORED_META
+    extra = [n for n in names if n not in allowed]
+    if extra:
+        raise Refuse(f"unexpected file(s) in the generated dir: {extra}")
+    data = {}
+    for n in want + [HEADER] + copy_extra:
+        p = os.path.join(gen, n)
+        if not os.path.isfile(p):
+            raise Refuse(f"input is not a file: {n}")
+        with open(p, "rb") as f:
+            data[n] = f.read()
+    return want, copy_extra, data
+
+
+def patch_recomp(names, data, expect):
+    """Census and in-memory patch of the recomp files; returns ({name: new bytes}, counts)."""
+    for n in names:
+        d = data[n]
+        n_lf, n_crlf, n_cr = d.count(LF), d.count(CRLF), d.count(CR)
+        if not ((n_lf and n_lf == n_crlf == n_cr) or n_cr == 0):
+            raise Refuse(f"{n}: mixed line endings (LF {n_lf}, CRLF {n_crlf}, CR {n_cr})")
+    found = {k: 0 for k in expect if k != "recomp files"}
+    problems = []
+    new = {}
+    changed = {}  # name -> {line index: class}
+    for n in names:
+        old = data[n]
+        m = mask(n, old)
+        for r in SCALAR_ROWS:
+            found[r] += len(ROW_RE[r].findall(m))
+        mlines = m.split(LF)
+        olines = old.split(LF)
+        marks = {}
+        for i, ml in enumerate(mlines):
+            if b"REX_RAW_ADDR(" not in ml:
+                continue
+            uses = len(RAW_RE.findall(ml))
+            if uses == 0:
+                continue
+            found["REX_RAW_ADDR( lines"] += 1
+            if ml[:1] != TAB or ml[1:2] == TAB:
+                problems.append(f"{n}:{i + 1}: REX_RAW_ADDR( line does not start with exactly one TAB")
+                continue
+            body = ml[1:]
+            hit = [k for k, p, _, _ in CLASSES if body.startswith(p)]
+            if len(hit) != 1:
+                if uses != 1:
+                    problems.append(f"{n}:{i + 1}: line holds {uses} uses of REX_RAW_ADDR(")
+                else:
+                    problems.append(f"{n}:{i + 1}: REX_RAW_ADDR( line matches {'no class' if not hit else hit}")
+                continue
+            k = hit[0]
+            if uses != USES[k]:
+                problems.append(f"{n}:{i + 1}: line holds {uses} uses of REX_RAW_ADDR( (class {k} expects {USES[k]})")
+                continue
+            found[k] += 1
+            if k in INSERT:
+                olines[i] = olines[i][:1] + INSERT[k] + olines[i][1:]
+                marks[i] = k
+        new[n] = LF.join(olines) if marks else old
+        changed[n] = marks
+    for r in SCALAR_ROWS + ["REX_RAW_ADDR( lines"]:
+        print(f"{r}: expected {expect[r]}, found {found[r]}")
+    for r in SCALAR_ROWS + ["REX_RAW_ADDR( lines"]:
+        if found[r] != expect[r]:
+            raise Refuse(f"census row \"{r}\": expected {expect[r]}, found {found[r]}")
+    if problems:
+        for p in problems[:20]:
+            print(p)
+        raise Refuse(f"{problems[0]} ({len(problems)} such lines)")
+    for k, _, _, _ in CLASSES:
+        print(f"{k}: expected {expect[k]}, found {found[k]}")
+    for k, _, _, _ in CLASSES:
+        if found[k] != expect[k]:
+            raise Refuse(f"census row \"{k}\": expected {expect[k]}, found {found[k]}")
+    verify_recomp(names, data, new, changed, expect)
+    return new, found
+
+
+def verify_recomp(names, data, new, changed, expect):
+    """Rule (c), on the built bytes and before any write."""
+    for ins in INSERT.values():
+        assert CR not in ins and LF not in ins
+    per_class = {k: 0 for k in INSERT}
+    for n in names:
+        a, b = data[n], new[n]
+        if a.count(CR) != b.count(CR) or a.count(LF) != b.count(LF):
+            raise Refuse(f"{n}: line break count changed")
+        la, lb = a.split(LF), b.split(LF)
+        if len(la) != len(lb):
+            raise Refuse(f"{n}: line count changed")
+        diff = [i for i in range(len(la)) if la[i] != lb[i]]
+        if set(diff) != set(changed[n]):
+            raise Refuse(f"{n}: changed lines differ from the patched sites")
+        for i in diff:
+            k = changed[n][i]
+            if lb[i] != la[i][:1] + INSERT[k] + la[i][1:] or lb[i].count(CR) != la[i].count(CR):
+                raise Refuse(f"{n}:{i + 1}: changed line is not the old line with one check after its TAB")
+            per_class[k] += 1
+    # A second count, by bytes: each class's 'TAB check prefix' occurrences grew by exactly the table's number.
+    for k, ins in INSERT.items():
+        pat = TAB + ins + PREFIX[k]
+        grew = sum(new[n].count(pat) - data[n].count(pat) for n in names)
+        if per_class[k] != expect[k] or grew != expect[k]:
+            raise Refuse(f"insertions of class \"{k}\": expected {expect[k]}, made {per_class[k]} (byte count {grew})")
+
+
+def patch_header(data):
+    h = data[HEADER]
+    n_lf, n_crlf, n_cr = h.count(LF), h.count(CRLF), h.count(CR)
+    if n_lf and n_lf == n_crlf == n_cr:
+        eol, eol_name = CRLF, "CRLF"
+    elif n_cr == 0:
+        eol, eol_name = LF, "LF"
+    else:
+        raise Refuse(f"{HEADER}: mixed line endings (LF {n_lf}, CRLF {n_crlf}, CR {n_cr})")
+    m = mask(HEADER, h)
+    spans = []
+    for name, anchor, _ in ANCHORS:
+        a = eol.join(x.encode("ascii") for x in anchor) + eol
+        count = h.count(a)
+        if count != 1:
+            raise Refuse(f"anchor \"{name}\" in {HEADER}: found {count} times, expected once")
+        p = h.find(a)
+        if p > 0 and h[p - 1:p] != LF:
+            raise Refuse(f"anchor \"{name}\" in {HEADER}: does not start a line")
+        if m[p:p + len(a)] != a:
+            raise Refuse(f"anchor \"{name}\" in {HEADER}: lies inside a comment or literal")
+        spans.append((p, p + len(a)))
+    (s1, e1), (s2, e2), (s3, e3) = spans
+    if not (e1 <= s2 and e2 <= s3):
+        raise Refuse(f"{HEADER}: anchors are out of order (expected scalar, stack, then MMIO)")
+    blocks = [eol.join(x.encode("ascii") for x in rep) + eol for _, _, rep in ANCHORS]
+    out = h[:s1] + blocks[0] + h[e1:s2] + blocks[1] + h[e2:s3] + blocks[2] + h[e3:]
+    for b in blocks:
+        assert out.count(b) == 1
+    if b"DOA4_STORE_CHECK" in out:
+        raise Refuse(f"{HEADER}: the copy holds DOA4_STORE_CHECK")
+    if eol == CRLF:
+        assert out.count(LF) == out.count(CRLF) == out.count(CR)
+    else:
+        assert CR not in out
+    assert out.startswith(h[:s1]) and out.endswith(h[e3:])
+    return out, eol_name, h.count(LF), out.count(LF)
+
+
+def check_out_dir(o, targets, gen_key):
+    """Refuses stale state; returns the stale temp files to remove."""
+    for name in list(targets) + [STAMP]:
+        assert os.sep not in name and "/" not in name
+        tmp_dir = key(os.path.dirname(os.path.join(o, name + TMP_SUFFIX)))
+        if tmp_dir != o or tmp_dir == gen_key or inside(tmp_dir, gen_key):
+            raise Refuse(f"temp file for {name} would not land in the out dir")
+    if not os.path.exists(o):
+        return []
+    if not os.path.isdir(o):
+        raise Refuse(f"out dir is not a directory: {o}")
+    allowed = set(targets) | {STAMP}
+    stale, other = [], []
+    for e in sorted(os.listdir(o)):
+        if e in allowed:
+            if not os.path.isfile(os.path.join(o, e)):
+                other.append(e)
+        elif e.endswith(TMP_SUFFIX) and e[:-len(TMP_SUFFIX)] in allowed and os.path.isfile(os.path.join(o, e)):
+            stale.append(e)
+        else:
+            other.append(e)
+    if other:
+        raise Refuse(f"out dir holds other files (stale state): {other}")
+    return stale
+
+
+def write_all(o, targets, counts_line, stale):
+    """The write phase: every read and remove in it refuses on an OSError (no traceback), and no stamp is left."""
+    os.makedirs(o, exist_ok=True)
+    stamp = os.path.join(o, STAMP)
+    if os.path.exists(stamp):
+        try:
+            os.remove(stamp)  # a run that fails from here on leaves no stamp
+        except OSError as err:
+            raise Refuse(f"cannot remove old stamp {STAMP}: {err}")
+    for t in stale:
+        try:
+            os.remove(os.path.join(o, t))
+        except OSError as err:
+            raise Refuse(f"cannot remove stale temp file {t}: {err}")
+        print(f"removed stale temp file from an earlier run: {t}")
+    written = unchanged = 0
+    for name in sorted(targets):
+        p = os.path.join(o, name)
+        existed = os.path.isfile(p)
+        if existed:
+            try:
+                with open(p, "rb") as f:
+                    same = f.read() == targets[name]
+            except OSError as err:
+                raise Refuse(f"cannot read existing target {name}: {err}")
+            if same:
+                unchanged += 1
+                continue
+        write_one(p, targets[name], name, written)
+        written += 1
+        if existed:
+            print(f"rewritten: {name} (the copy in the out dir differed)")
+    write_one(stamp, (counts_line + "\n").encode("ascii"), STAMP, written)
+    return written, unchanged
+
+
+def write_one(p, data, name, written):
+    tmp = p + TMP_SUFFIX
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, p)
+    except OSError as err:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise Refuse(f"write failed at {name}: {err}; {written} files written before it; the stamp is not written")
+
+
+def patch_single_src_file(src_path, out_path, exp_raw, exp_stvx):
+    """Patches one CRLF C++ file containing copied recompiled guest code (e.g. src/doa4_doa2u_copies.cpp,
+    src/retail/rp_gap.cpp) into out_path without modifying src_path."""
+    if not os.path.isfile(src_path):
+        raise Refuse(f"input file not found: {src_path}")
+    if key(src_path) == key(out_path):
+        raise Refuse(f"out file is the same file as input ({out_path})")
+    name = os.path.basename(src_path)
+    with open(src_path, "rb") as f:
+        old = f.read()
+    if not (old.count(LF) == old.count(CRLF) == old.count(CR)):
+        raise Refuse(f"{name}: not all CRLF (LF {old.count(LF)}, CRLF {old.count(CRLF)}, CR {old.count(CR)})")
+    m = mask(name, old)
+    already = len(ROW_RE["REX_STORE_CHECK_ALIGNED("].findall(m))
+    if already != 0:
+        raise Refuse(f'{name}: census row "REX_STORE_CHECK_ALIGNED(": expected 0, found {already}')
+    mlines = m.split(LF)
+    olines = old.split(LF)
+    found_raw = 0
+    found_cls = {k: 0 for k, _, _, _ in CLASSES}
+    problems = []
+    marks = {}
+    for i, ml in enumerate(mlines):
+        if b"REX_RAW_ADDR(" not in ml:
+            continue
+        uses = len(RAW_RE.findall(ml))
+        if uses == 0:
+            continue
+        found_raw += 1
+        if ml[:1] == TAB and ml[1:2] != TAB:
+            body = ml[1:]
+            tab_indented = True
+        elif ml[:2] == b"  " and ml[2:3] != b" ":
+            body = ml[2:]
+            tab_indented = False
+        else:
+            problems.append(f"{name}:{i + 1}: REX_RAW_ADDR( line does not start with exactly one TAB")
+            continue
+        hit = [k for k, p, _, _ in CLASSES if body.startswith(p)]
+        if len(hit) != 1:
+            if uses != 1:
+                problems.append(f"{name}:{i + 1}: line holds {uses} uses of REX_RAW_ADDR(")
+            else:
+                problems.append(f"{name}:{i + 1}: REX_RAW_ADDR( line matches {'no class' if not hit else hit}")
+            continue
+        k = hit[0]
+        if not tab_indented and k in INSERT:
+            problems.append(f"{name}:{i + 1}: REX_RAW_ADDR( store line does not start with exactly one TAB")
+            continue
+        if uses != USES[k]:
+            problems.append(f"{name}:{i + 1}: line holds {uses} uses of REX_RAW_ADDR( (class {k} expects {USES[k]})")
+            continue
+        found_cls[k] += 1
+        if k in INSERT:
+            olines[i] = olines[i][:1] + INSERT[k] + olines[i][1:]
+            marks[i] = k
+    if problems:
+        for p in problems[:20]:
+            print(p)
+        raise Refuse(f"{problems[0]} ({len(problems)} such lines)")
+    if found_raw != exp_raw:
+        raise Refuse(f'{name}: census row "REX_RAW_ADDR( lines": expected {exp_raw}, found {found_raw}')
+    if found_cls["store stvx"] != exp_stvx:
+        raise Refuse(f'{name}: census row "store stvx": expected {exp_stvx}, found {found_cls["store stvx"]}')
+    new_bytes = LF.join(olines) if marks else old
+    if old.count(CR) != new_bytes.count(CR) or old.count(LF) != new_bytes.count(LF):
+        raise Refuse(f"{name}: line break count changed")
+    la, lb = old.split(LF), new_bytes.split(LF)
+    if len(la) != len(lb):
+        raise Refuse(f"{name}: line count changed")
+    for i, k in marks.items():
+        if lb[i] != la[i][:1] + INSERT[k] + la[i][1:]:
+            raise Refuse(f"{name}:{i + 1}: changed line is not the old line with one check after its TAB")
+    out_dir = os.path.dirname(os.path.abspath(out_path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    if key(src_path) == key(out_path):
+        raise Refuse(f"out file is the same file as input ({out_path})")
+    written = 0
+    if os.path.isfile(out_path):
+        try:
+            with open(out_path, "rb") as f:
+                same = f.read() == new_bytes
+        except OSError as err:
+            raise Refuse(f"cannot read existing target {out_path}: {err}")
+        if not same:
+            write_one(out_path, new_bytes, name, 0)
+            written = 1
+    else:
+        write_one(out_path, new_bytes, name, 0)
+        written = 1
+    print(f"patch src ok: {name}; raw {found_raw}; store stvx {found_cls['store stvx']}; written {written}")
+
+
+def run(argv):
+    if len(argv) >= 2 and argv[1] == "--src-file":
+        if len(argv) != 6:
+            raise Refuse("usage: rollback_patch.py --src-file <in cpp> <out cpp> <expected raw> <expected stvx>")
+        try:
+            exp_raw = int(argv[4])
+            exp_stvx = int(argv[5])
+        except ValueError:
+            raise Refuse(f"non-integer expected counts: {argv[4]!r}, {argv[5]!r}")
+        if exp_raw < 0 or exp_stvx < 0:
+            raise Refuse(f"negative expected counts: {exp_raw}, {exp_stvx}")
+        patch_single_src_file(argv[2], argv[3], exp_raw, exp_stvx)
+        return
+    expect = load_expect()
+    if len(argv) != 3:
+        raise Refuse("usage: rollback_patch.py <generated dir> <out dir>")
+    gen, out = argv[1], argv[2]
+    gen_key, out_key = check_paths(gen, out)
+    names, copy_extra, data = read_inputs(gen, expect)
+    new, found = patch_recomp(names, data, expect)
+    header, eol_name, h_old, h_new = patch_header(data)
+    targets = dict(new)
+    targets[HEADER] = header
+    for n in copy_extra:
+        targets[n] = data[n]
+    assert len(targets) == expect["recomp files"] + 1 + len(copy_extra)
+    stores = sum(found[k] for k in INSERT)
+    loads = sum(found[k] for k, _, ins, _ in CLASSES if not ins)
+    counts_line = (f"files {len(targets)}; " + "; ".join(f"{k} {found[k]}" for k in EXPECT if k != "recomp files")
+                   + f"; stores {stores}; loads {loads}; header {eol_name} {h_old} -> {h_new} lines")
+    stale = check_out_dir(out_key, targets, gen_key)
+    os.makedirs(out, exist_ok=True)
+    gen_key, out_key2 = check_paths(gen, out)  # again, now that the out dir exists
+    if out_key2 != out_key:
+        raise Refuse(f"out dir resolved differently once created: {out_key} -> {out_key2}")
+    written, unchanged = write_all(out_key, targets, counts_line, stale)
+    print(f"files written: {written}, unchanged: {unchanged}; stamp written")
+    print(f"patch ok: {counts_line}")
+
+
+def main(argv):
+    try:
+        run(argv)
+    except Refuse as why:
+        print(f"patch REFUSED: {why}", flush=True)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

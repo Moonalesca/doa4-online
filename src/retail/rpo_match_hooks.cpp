@@ -69,6 +69,7 @@
 #include "rpo_live.h"
 #include "rpo_match.h"
 #include "rpo_match_hooks.h"
+#include "rollback/rb_announce.h"
 
 // The game's recvfrom thunk and its datagram handler, by their public names, so a hook on either still runs (none is
 // hooked today). Called by MwTake as the game's own receive loop calls them (sub_82449EA8, generated/default/
@@ -732,6 +733,7 @@ void OnFightMainMtReseeded(uint8_t* base) {
   bool locked = false;
   if (ShouldResyncSceneGenerator(in_room, custom_sync)) {
     const uint32_t netmatch_frame = MwLoad32(base, kMwNetmatch + kNmTick);
+    DOA4_RB_ANNOUNCE(base + doa4::np::kSceneMt, doa4::np::kMtBytes);
     if (doa4::np::ResyncSceneGenerator(base + doa4::np::kMainMt, netmatch_frame, base + doa4::np::kSceneMt)) {
       resynced = true;
     } else {

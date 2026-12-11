@@ -1,6 +1,7 @@
 // Third-party code: DOA2U import patch (2026-11-04), used in DOA4 Online with its authors' permission; see THIRD_PARTY_NOTICES.md.
 #include "generated/default/dead_or_alive_4_funcs.h"
 #include "doa2u_runtime.h"
+#include "rollback/rb_announce.h"
 #include "doa2u_bridge.h"
 #include "doa2u_surface.h"
 #include "doa2u_arm_roll.h"
@@ -1168,6 +1169,7 @@ void draw(PPCContext& ctx,uint8_t* base,uint32_t target,uint32_t composed) {
     }
     // This private guest stack frame survives all nested acquire/complete calls.
     ctx.r1.u64-=0x800; table=ctx.r1.u32+0x100;
+    DOA4_RB_ANNOUNCE(REX_RAW_ADDR(table),0x100);
     std::memset(REX_RAW_ADDR(table),0,0x100);
     ctx.r3.u64=table; ctx.r4.u64=holder; ctx.r5.u64=target;ctx.r6.u64=0x83301930;ctx.r7.u64=1;
     sub_82377B18(ctx,base); acquired=ctx.r3.u32>0;
@@ -1175,6 +1177,7 @@ void draw(PPCContext& ctx,uint8_t* base,uint32_t target,uint32_t composed) {
     const auto pointer=REX_LOAD_U32(table+4),extent=REX_LOAD_U32(table+8),stride=REX_LOAD_U32(table+12);
     require(pointer && stride==32 && extent==found->vertices*32 && REX_LOAD_U32(table+16)==0,
             "live stream violates source output contract");
+    DOA4_RB_ANNOUNCE(REX_RAW_ADDR(pointer),extent);
     d2::WriteVertices({REX_RAW_ADDR(pointer),extent},stride,0,12,values);
     uint64_t calls;
     {

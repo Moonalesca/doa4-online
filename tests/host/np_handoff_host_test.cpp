@@ -364,7 +364,9 @@ static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_imp
                                               "rpo_match_wait_ms", "rpo_match_repeats", "rpo_match_scope",
                                               // lockstep port B3: the host's worker order; the hand-off carries its result as the
                                               // typed byte worker_order, never the key's text
-                                              "netplay_worker_order"};
+                                              "netplay_worker_order",
+                                              // rollback M3: host-only rollback settings; carried as Handoff::rollback_window (v5)
+                                              "netplay_rollback", "netplay_rollback_window"};
 // the trust class: carried settings whose non-default value weakens a boundary of the PC that applies it
 struct Trusted {
   const char* name;
@@ -467,7 +469,7 @@ struct RawFile {
 };
 struct Raw {
   std::string magic = "D4HO";
-  uint16_t version = 4;
+  uint16_t version = 5;
   uint64_t build = 0x1122334455667788ull;
   std::string release = "netplay-v1.0.3";
   std::optional<uint16_t> release_len;
@@ -479,8 +481,9 @@ struct Raw {
   uint32_t token = 0xCAFEF00Du;
   uint64_t seed = 0x0102030405060708ull;
   uint8_t suit_state = 2;
-  uint8_t suit_holders = 1;  // kMixed, only the host
-  uint8_t worker_order = 1;  // serial (version 4): not the default 0, so a writer that drops the field is seen
+  uint8_t suit_holders = 1;     // kMixed, only the host
+  uint8_t worker_order = 1;     // serial (version 4): not the default 0, so a writer that drops the field is seen
+  uint8_t rollback_window = 6;  // version 5: non-zero, so a writer that drops the field is seen
   std::string guest = GoodText();
   std::optional<uint32_t> guest_len;
   std::optional<uint32_t> count;
@@ -507,6 +510,7 @@ static Bytes Encode(const Raw& r) {
   PutLe(&b, r.suit_state, 1);
   PutLe(&b, r.suit_holders, 1);
   PutLe(&b, r.worker_order, 1);
+  PutLe(&b, r.rollback_window, 1);
   PutLe(&b, r.guest_len ? *r.guest_len : r.guest.size(), 4);
   PutText(&b, r.guest);
   PutLe(&b, r.count ? *r.count : r.files.size(), 4);
@@ -524,9 +528,9 @@ static Raw RawOf(std::vector<RawFile> files) {
   return r;
 }
 
-// The packed size by the documented layout: 49 fixed bytes + release + guest + per file (2 + name + 4 + data).
+// The packed size by the documented layout: 50 fixed bytes + release + guest + per file (2 + name + 4 + data).
 static size_t ExpectedSize(const ho::Handoff& h) {
-  size_t n = 49 + h.release.size() + h.guest_settings.size();
+  size_t n = 50 + h.release.size() + h.guest_settings.size();
   for (const ho::File& f : h.files) n += 2 + f.name.size() + 4 + f.data.size();
   return n;
 }
@@ -560,6 +564,7 @@ static void CheckSame(const ho::Handoff& a, const ho::Handoff& b) {
   CHECK(a.suit_state == b.suit_state);
   CHECK(a.suit_holders == b.suit_holders);
   CHECK(a.worker_order == b.worker_order);
+  CHECK(a.rollback_window == b.rollback_window);
   CHECK(a.guest_settings == b.guest_settings);
   CHECK(a.files.size() == b.files.size());
   for (size_t i = 0; i < a.files.size() && i < b.files.size(); ++i) {
@@ -570,8 +575,8 @@ static void CheckSame(const ho::Handoff& a, const ho::Handoff& b) {
 
 static bool IsEmpty(const ho::Handoff& h) {
   return h.build == 0 && h.release.empty() && h.role == ho::Role::kHost && h.delay == 2 && h.local_port == 0 &&
-         h.peer == rules::Endpoint{} && h.session_token == 0 && h.seed == 0 && h.worker_order == 0 && h.guest_settings.empty() &&
-         h.files.empty();
+         h.peer == rules::Endpoint{} && h.session_token == 0 && h.seed == 0 && h.worker_order == 0 &&
+         h.rollback_window == 0 && h.guest_settings.empty() && h.files.empty();
 }
 
 // A hand-off that is not empty in any field (and small, so a loop can build one per call): Unpack must leave
@@ -595,15 +600,16 @@ static std::string UnpackRefusal(const Bytes& b) {
 // The layout, round trips, truncation
 // =====================================================================================================
 
-// Hand-derived from the documented layout (np_handoff.h), not by running Pack: "D4HO", u16 version 4, u64 build,
+// Hand-derived from the documented layout (np_handoff.h), not by running Pack: "D4HO", u16 version 5, u64 build,
 // text release "v1", u8 role 1, u8 delay 3, u16 local port 7201 (0x1C21), peer 203.0.113.7, u16 peer port 7200
 // (0x1C20), u32 token 0xCAFEF00D, u64 seed, u8 suit_state 2 (kMixed), u8 suit_holders 1 (the host), u8 worker_order 1 (serial),
+// u8 rollback_window 6,
 // u32 guest length + the settings text (GoodText: every carried name once,
 // built from the pinned list), u32 file count 1, then the file: u16 name length 27 (26-byte prefix + "x"), the name,
-// u32 data length 3, 09 08 07. 87 bytes plus the text.
+// u32 data length 3, 09 08 07. 88 bytes plus the text.
 static Bytes Golden() {
   Bytes g = {0x44, 0x34, 0x48, 0x4F,                                                  // "D4HO"
-             0x04, 0x00,                                                              // version 4
+             0x05, 0x00,                                                              // version 5
              0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,                          // build
              0x02, 0x00, 0x76, 0x31,                                                  // "v1"
              0x01, 0x03,                                                              // role joiner, delay 3
@@ -615,6 +621,7 @@ static Bytes Golden() {
              0x02,                                                                    // suit_state kMixed
              0x01,                                                                    // suit_holders: the host
              0x01,                                                                    // worker_order: serial
+             0x06,                                                                    // rollback_window: 6
              };
   const std::string text = GoodText();  // u32 length, then the text
   for (int k = 0; k < 4; ++k) g.push_back(uint8_t(text.size() >> (8 * k)));
@@ -641,6 +648,7 @@ static ho::Handoff GoldenHandoff() {
   h.suit_state = rules::SuitSession::kMixed;
   h.suit_holders = 1;
   h.worker_order = 1;
+  h.rollback_window = 6;
   h.guest_settings = GoodText();
   h.files.push_back({kPre + "x", {9, 8, 7}});
   return h;
@@ -730,7 +738,7 @@ static void TestSuitState() {
 static void TestLayout() {
   Group("layout: Pack writes the documented bytes (little-endian, in the documented order)");
   const Bytes golden = Golden();
-  CHECK(golden.size() == 87 + GoodText().size());
+  CHECK(golden.size() == 88 + GoodText().size());
   CHECK(ho::Pack(GoldenHandoff()) == golden);
   CHECK(Encode([] {
           Raw r;
@@ -789,29 +797,34 @@ static void TestLayout() {
     h = base;
     h.seed ^= 0x0100000000000000ull;
     differs_only_at(h, 32, 40);
-    h = base;  // lockstep port B3: suit state 40, suit holders 41, worker order 42, then the guest length
+    h = base;  // lockstep port B3: suit state 40, suit holders 41, worker order 42, rollback window 43, then guest length
     h.worker_order = 0;
     differs_only_at(h, 42, 43);
+    h = base;
+    h.rollback_window = 0;
+    differs_only_at(h, 43, 44);
   }
 
-  Group("layout (B3): version 4, 49 fixed bytes, the worker order byte right after the suit holders");
+  Group("layout (M3): version 5, 50 fixed bytes, rollback_window right after worker_order");
   {
     ho::Handoff h = GoldenHandoff();
-    h.suit_holders = 3;  // two different values in the two neighbouring bytes, so a swap of the two is seen
+    h.suit_holders = 3;  // two different values in the neighbouring bytes, so a swap is seen
     h.worker_order = 1;
+    h.rollback_window = 7;
     const Bytes b = ho::Pack(h);
-    CHECK(b.size() > 44);
-    if (b.size() > 44) {
-      CHECK(b[4] == 0x04 && b[5] == 0x00);  // u16 version 4
+    CHECK(b.size() > 45);
+    if (b.size() > 45) {
+      CHECK(b[4] == 0x05 && b[5] == 0x00);  // u16 version 5
       CHECK(b[40] == 0x02);                 // suit state kMixed
       CHECK(b[41] == 0x03);                 // suit holders 3
       CHECK(b[42] == 0x01);                 // worker order 1 (serial)
-      const size_t guest = size_t(b[43]) | size_t(b[44]) << 8;  // the guest length follows at 43 (low 16 bits; GoodText < 64 KB)
+      CHECK(b[43] == 0x07);                 // rollback_window 7
+      const size_t guest = size_t(b[44]) | size_t(b[45]) << 8;  // guest length follows at 44 (low 16 bits; GoodText < 64 KB)
       CHECK(guest == h.guest_settings.size());
     }
     size_t variable = h.release.size() + h.guest_settings.size();
     for (const ho::File& f : h.files) variable += 2 + f.name.size() + 4 + f.data.size();
-    CHECK(b.size() == 49 + variable);  // the fixed part: 4+2+8+2+1+1+2+4+2+4+8+1+1+1+4+4
+    CHECK(b.size() == 50 + variable);  // fixed part: 4+2+8+2+1+1+2+4+2+4+8+1+1+1+1+4+4
   }
 }
 
@@ -1197,6 +1210,27 @@ static void TestFieldLimits() {
       CHECK(out.worker_order == 0 && out.suit_holders == 3);  // the patch reached the worker order byte and nothing else
     }
   }
+  Group("limit (M3): rollback_window 0..8 accepted, 9 and 255 refused by Pack and by Unpack");
+  {
+    CHECK(ho::kMaxRollbackWindow == 8);
+    for (const int v : {0, 1, 4, 8, 9, 255}) {
+      g_ctx = "rollback_window " + std::to_string(v);
+      ho::Handoff h = Full();
+      h.rollback_window = uint8_t(v);
+      CHECK(ho::Pack(h).empty() == (v > 8));
+      Raw r;
+      r.rollback_window = uint8_t(v);
+      ho::Handoff out = Dirty();
+      const std::string why = ho::Unpack(S(Encode(r)), &out);
+      if (v <= 8) {
+        CHECK(why.empty() && out.rollback_window == v);
+      } else {
+        CHECK(why == "a bad rollback window");
+        CHECK(IsEmpty(out));
+      }
+    }
+    g_ctx.clear();
+  }
 }
 
 // Lockstep port B3: the host's netplay_worker_order text as the hand-off's byte. Exact: the likeliest wrong versions are a
@@ -1230,7 +1264,7 @@ static void TestHeaderRefusals() {
       b[size_t(pos)] ^= 0xFF;
       CHECK(UnpackRefusal(b) == "not a session hand-off");
     }
-    for (unsigned v : {0u, 1u, 2u, 3u, 5u, 0x0300u, 0x0400u, 0xFFFFu}) {  // B3: version 3 (before the worker order) is refused
+    for (unsigned v : {0u, 1u, 2u, 3u, 4u, 6u, 0x0400u, 0x0500u, 0xFFFFu}) {  // M3: version 4 (before rollback_window) is refused
       Raw m;
       m.version = uint16_t(v);
       g_ctx = "version " + std::to_string(v);

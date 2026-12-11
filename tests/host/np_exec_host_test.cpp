@@ -1225,6 +1225,321 @@ static void TestRealHandshakeLoss() {
               finished ? sum_ms / finished : 0, max_ms);
 }
 
+// ---- Task 4 (M2): GekkoNet rollback helpers & input.cpp fixes -------------------------------------------------------
+static void TestGekkoRollbackApi() {
+  std::printf("-- TestGekkoRollbackApi\n");
+  struct RbPair {
+    gekko::Session s[2];
+    std::deque<Bytes> q[2];
+    bool started[2] = {false, false};
+    void Create(uint8_t pred_window, uint8_t delay) {
+      for (int i = 0; i < 2; ++i) {
+        gekko::Config cfg;
+        cfg.num_players = 2;
+        cfg.local_slot = i;
+        cfg.delay = delay;
+        cfg.prediction_window = pred_window;
+        CHECK(s[i].Create(
+            cfg,
+            [this, i](std::span<const uint8_t> p) { q[1 - i].emplace_back(p.begin(), p.end()); },
+            [this, i](Bytes* out) {
+              if (q[i].empty()) return false;
+              *out = std::move(q[i].front());
+              q[i].pop_front();
+              return true;
+            }));
+      }
+    }
+    void DrainStarted(int i) {
+      for (const auto& ev : s[i].TakeSessionEvents()) {
+        if (ev.kind == gekko::SessionEvent::kStarted) started[i] = true;
+      }
+    }
+    bool Handshake() {
+      for (int t = 0; t < 200 && !(started[0] && started[1]); ++t) {
+        s[0].Update();
+        DrainStarted(0);
+        s[1].Update();
+        DrainStarted(1);
+        if (!(started[0] && started[1])) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      return started[0] && started[1];
+    }
+  };
+
+  // 1. Menu lockstep at frame 0 (prediction_window=8, initial active window=0):
+  //    handshake completes, Peer A stalls on frame 0 until Peer B sends frame 0, 0 predictions, 0 kLoad.
+  {
+    RbPair p;
+    p.Create(/*pred_window=*/8, /*delay=*/0);
+    CHECK(p.s[0].remote_received_frame() == -1 && p.s[1].remote_received_frame() == -1);
+    CHECK(p.Handshake());
+    Pad pa{};
+    pa.buttons = kA;
+    p.s[0].AddLocalInput(pa);
+    bool a_adv = false, a_load = false;
+    for (int t = 0; t < 5; ++t) {
+      for (const auto& e : p.s[0].Update()) {
+        if (e.kind == exec::Event::kAdvance) a_adv = true;
+        if (e.kind == exec::Event::kLoad) a_load = true;
+      }
+    }
+    CHECK(!a_adv && !a_load);  // stalled in lockstep (active window 0)
+    Pad pb{};
+    pb.buttons = kB;
+    p.s[1].AddLocalInput(pb);
+    p.s[1].Update();  // sends Peer B frame 0
+    for (const auto& e : p.s[0].Update()) {
+      if (e.kind == exec::Event::kAdvance) a_adv = true;
+      if (e.kind == exec::Event::kLoad) a_load = true;
+    }
+    CHECK(a_adv && !a_load);
+    CHECK(p.s[0].remote_received_frame() == 0);
+  }
+
+  // 2. Window = 1 predicts 1 frame and rolls back when Peer B's different input arrives (input.cpp:244 fix).
+  {
+    RbPair p;
+    p.Create(/*pred_window=*/1, /*delay=*/0);
+    CHECK(p.Handshake());
+    // Confirm frame 0 in lockstep so both peers have a baseline input.
+    Pad p0{}, p1{};
+    p0.buttons = kA;
+    p1.buttons = kB;
+    p.s[0].AddLocalInput(p0);
+    p.s[1].AddLocalInput(p1);
+    p.s[0].Update();
+    p.s[1].Update();
+    p.s[0].Update();
+    p.s[1].Update();
+    CHECK(p.s[0].remote_received_frame() == 0 && p.s[1].remote_received_frame() == 0);
+
+    // Raise Peer A active prediction window to 1; advance Peer A frame 1 WITHOUT Peer B sending frame 1.
+    p.s[0].SetPredictionWindow(1);
+    p.s[0].AddLocalInput(p0);
+    auto ev1 = p.s[0].Update();
+    bool saw_adv1 = false;
+    for (const auto& e : ev1) {
+      if (e.kind == exec::Event::kAdvance && e.frame == 1 && !e.rolling_back) saw_adv1 = true;
+    }
+    CHECK(saw_adv1);
+
+    // Now Peer B sends DIFFERENT button (kX) for frame 1.
+    Pad p1_diff{};
+    p1_diff.buttons = kX;
+    p.s[1].AddLocalInput(p1_diff);
+    p.s[1].Update();
+
+    // Peer A receives frame 1 -> must emit kLoad(0) + kAdvance(1, rolling_back=true)!
+    p.s[0].AddLocalInput(p0);  // frame 2 local
+    auto ev2 = p.s[0].Update();
+    bool saw_load0 = false, saw_rb1 = false;
+    for (const auto& e : ev2) {
+      if (e.kind == exec::Event::kLoad && e.frame == 0) saw_load0 = true;
+      if (e.kind == exec::Event::kAdvance && e.frame == 1 && e.rolling_back) saw_rb1 = true;
+    }
+    CHECK(saw_load0 && saw_rb1);
+    CHECK(p.s[0].remote_received_frame() == 1);
+  }
+
+  // 3. Pending prediction caught after lowering active window to 0 (round exit; input.cpp:68 fix),
+  //    and does NOT predict the next frame.
+  {
+    RbPair p;
+    p.Create(/*pred_window=*/8, /*delay=*/0);
+    CHECK(p.Handshake());
+    Pad p0{}, p1{};
+    p0.buttons = kA;
+    p1.buttons = kB;
+    p.s[0].AddLocalInput(p0);
+    p.s[1].AddLocalInput(p1);
+    p.s[0].Update();
+    p.s[1].Update();
+    p.s[0].Update();
+    p.s[1].Update();
+    CHECK(p.s[0].remote_received_frame() == 0);
+
+    // Predict frame 1 at active window 8.
+    p.s[0].SetPredictionWindow(8);
+    p.s[0].AddLocalInput(p0);
+    bool pred1 = false;
+    for (const auto& e : p.s[0].Update()) {
+      if (e.kind == exec::Event::kAdvance && e.frame == 1) pred1 = true;
+    }
+    CHECK(pred1);
+
+    // Lower active window to 0 BEFORE Peer B's frame 1 arrives (simulating round exit).
+    p.s[0].SetPredictionWindow(0);
+    // Peer A tries frame 2 before Peer B sends anything: must NOT predict frame 2!
+    p.s[0].AddLocalInput(p0);
+    bool pred2 = false;
+    for (const auto& e : p.s[0].Update()) {
+      if (e.kind == exec::Event::kAdvance && e.frame == 2) pred2 = true;
+    }
+    CHECK(!pred2);
+
+    // Now Peer B sends DIFFERENT button (kY) for frame 1.
+    Pad p1_diff{};
+    p1_diff.buttons = kY;
+    p.s[1].AddLocalInput(p1_diff);
+    p.s[1].Update();
+
+    // Peer A receives frame 1 while active window is 0: MUST STILL emit kLoad(0) + kAdvance(1, rb=true),
+    // and MUST NOT advance frame 2 (since Peer B hasn't sent frame 2)!
+    auto ev = p.s[0].Update();
+    bool saw_load0 = false, saw_rb1 = false, saw_adv2 = false;
+    for (const auto& e : ev) {
+      if (e.kind == exec::Event::kLoad && e.frame == 0) saw_load0 = true;
+      if (e.kind == exec::Event::kAdvance && e.frame == 1 && e.rolling_back) saw_rb1 = true;
+      if (e.kind == exec::Event::kAdvance && e.frame == 2) saw_adv2 = true;
+    }
+    CHECK(saw_load0 && saw_rb1 && !saw_adv2);
+    CHECK(p.s[0].remote_received_frame() == 1);
+  }
+
+  // 4. remote_received_frame() advances monotonically as remote inputs arrive.
+  {
+    RbPair p;
+    p.Create(/*pred_window=*/4, /*delay=*/0);
+    CHECK(p.Handshake());
+    int32_t prev = p.s[0].remote_received_frame();
+    CHECK(prev == -1);
+    for (int f = 0; f < 5; ++f) {
+      Pad pad{};
+      pad.buttons = uint16_t(f + 1);
+      p.s[0].AddLocalInput(pad);
+      p.s[1].AddLocalInput(pad);
+      p.s[0].Update();
+      p.s[1].Update();
+      p.s[0].Update();
+      p.s[1].Update();
+      const int32_t now = p.s[0].remote_received_frame();
+      CHECK(now == f && now > prev);
+      prev = now;
+    }
+  }
+}
+
+// ---- Task 5 (M2): Rollback-capable np_exec::Executor ---------------------------------------------------------------
+static void TestExecutorRollback() {
+  std::printf("-- TestExecutorRollback\n");
+  auto make_adv = [](int32_t frame, uint16_t b0, uint16_t b1, bool rb) {
+    exec::Event e;
+    e.kind = exec::Event::kAdvance;
+    e.frame = frame;
+    e.rolling_back = rb;
+    e.inputs.resize(2 * exec::kPlayerInputBytes);
+    Pad p0{}, p1{};
+    p0.buttons = b0;
+    p1.buttons = b1;
+    exec::EncodePlayerInput(p0, e.inputs.data());
+    exec::EncodePlayerInput(p1, e.inputs.data() + exec::kPlayerInputBytes);
+    return e;
+  };
+  struct SaveSlot {
+    uint32_t cs = 0;
+    uint32_t len = 0;
+    uint8_t state[8] = {};
+  };
+  auto make_save = [](int32_t frame, SaveSlot* slot) {
+    exec::Event e;
+    e.kind = exec::Event::kSave;
+    e.frame = frame;
+    e.checksum = &slot->cs;
+    e.state_len = &slot->len;
+    e.state = slot->state;
+    return e;
+  };
+  auto make_load = [](int32_t frame) {
+    exec::Event e;
+    e.kind = exec::Event::kLoad;
+    e.frame = frame;
+    return e;
+  };
+
+  // 1. Default lockstep Executor (allow_rollback=false) STILL refuses kLoad with "load in lockstep".
+  {
+    exec::Executor ex(2, nullptr);
+    std::vector<exec::Event> ev = {make_load(0), make_adv(1, kA, kB, true)};
+    exec::Step st = ex.Run(ev, 0);
+    CHECK(st.end == exec::End::kInternal && st.why == "load in lockstep");
+  }
+
+  // 2. Rollback batch [kLoad(9), kAdv(10,rb), kSave(10), kAdv(11,rb), kSave(11), kAdv(12,false), kSave(12)]
+  //    and deferred FillPendingSave per frame without clobbering neighboring save slots.
+  {
+    std::vector<std::pair<int32_t, FrameInput>> tapped;
+    exec::Executor ex(2, [&](int32_t f, const FrameInput& in) { tapped.emplace_back(f, in); }, /*allow_rollback=*/true);
+    // Advance frames 0..11 normally first so next_ == 12.
+    SaveSlot dummy[12];
+    for (int f = 0; f < 12; ++f) {
+      std::vector<exec::Event> ev = {make_adv(f, kA, 0, false), make_save(f, &dummy[f])};
+      exec::Step st = ex.Run(ev, uint32_t(0x1000 + f));
+      CHECK(st.end == exec::End::kNone && st.advanced && st.advances.size() == 1 && !st.loaded);
+    }
+    CHECK(ex.next_frame() == 12);
+    CHECK(tapped.empty());  // rollback mode taps only via FlushConfirmed
+
+    SaveSlot s10{}, s11{}, s12{};
+    std::vector<exec::Event> batch = {
+        make_load(9),
+        make_adv(10, kA, kX, true),
+        make_save(10, &s10),
+        make_adv(11, kA, kY, true),
+        make_save(11, &s11),
+        make_adv(12, kB, kY, false),
+        make_save(12, &s12),
+    };
+    exec::Step st = ex.Run(batch, 0x9999u);
+    CHECK(st.end == exec::End::kNone);
+    CHECK(st.loaded && st.load_frame == 9);
+    CHECK(st.advances.size() == 3);
+    CHECK(st.advances[0].frame == 10 && st.advances[0].rolling_back && st.advances[0].input.pad[1].buttons == kX);
+    CHECK(st.advances[1].frame == 11 && st.advances[1].rolling_back && st.advances[1].input.pad[1].buttons == kY);
+    CHECK(st.advances[2].frame == 12 && !st.advances[2].rolling_back && st.advances[2].input.pad[0].buttons == kB);
+    CHECK(ex.next_frame() == 13);
+
+    CHECK(ex.FillPendingSave(10, 0xAAAA1010u));
+    CHECK(s10.cs == 0xAAAA1010u && s10.len == 8 && s11.cs == 0 && s12.cs == 0);
+    CHECK(ex.FillPendingSave(11, 0xBBBB1111u));
+    CHECK(s10.cs == 0xAAAA1010u && s11.cs == 0xBBBB1111u && s11.len == 8 && s12.cs == 0);
+    CHECK(ex.FillPendingSave(12, 0xCCCC1212u));
+    CHECK(s10.cs == 0xAAAA1010u && s11.cs == 0xBBBB1111u && s12.cs == 0xCCCC1212u && s12.len == 8);
+    CHECK(!ex.FillPendingSave(12, 0xDDDDu));  // already filled & removed
+  }
+
+  // 3. Confirmed tap deduplication across rollback: advance 0..5, rollback to 2 with changed inputs for 3..5,
+  //    FlushConfirmed(4) fires strictly once for 0, 1, 2, 3', 4' with corrected inputs for 3, 4.
+  {
+    std::vector<std::pair<int32_t, FrameInput>> tapped;
+    exec::Executor ex(2, [&](int32_t f, const FrameInput& in) { tapped.emplace_back(f, in); }, /*allow_rollback=*/true);
+    for (int f = 0; f <= 5; ++f) {
+      std::vector<exec::Event> ev = {make_adv(f, kA, uint16_t(0x0010 + f), false)};
+      CHECK(ex.Run(ev, 0).end == exec::End::kNone);
+    }
+    std::vector<exec::Event> rb = {
+        make_load(2),
+        make_adv(3, kA, kX, true),
+        make_adv(4, kA, kY, true),
+        make_adv(5, kA, kB, false),
+    };
+    CHECK(ex.Run(rb, 0).end == exec::End::kNone);
+    ex.FlushConfirmed(4);
+    CHECK(tapped.size() == 5);
+    if (tapped.size() == 5) {
+      for (int i = 0; i < 5; ++i) CHECK(tapped[i].first == i);
+      CHECK(tapped[2].second.pad[1].buttons == 0x0012);
+      CHECK(tapped[3].second.pad[1].buttons == kX);
+      CHECK(tapped[4].second.pad[1].buttons == kY);
+    }
+    // Flushing 4 again is a no-op; flushing 5 emits only frame 5.
+    ex.FlushConfirmed(4);
+    CHECK(tapped.size() == 5);
+    ex.FlushConfirmed(5);
+    CHECK(tapped.size() == 6 && tapped[5].first == 5 && tapped[5].second.pad[1].buttons == kB);
+  }
+}
+
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);  // a run ended by a watchdog or a crash still shows how far it got
   for (int i = 1; i < argc; ++i)
@@ -1249,6 +1564,8 @@ int main(int argc, char** argv) {
   TestRealDeadLink();
   TestRealDuplicatingLink();
   TestRealHandshakeLoss();
+  TestGekkoRollbackApi();
+  TestExecutorRollback();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }
