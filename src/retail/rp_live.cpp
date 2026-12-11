@@ -891,9 +891,9 @@ std::optional<uint32_t> StatsEnum(std::span<const uint32_t> args) {
                 if (ask.key) hold->key = *ask.key;
                 hold->began_ms = rpo::live::BoardNow();  // ONE CLOCK (rpo_live.h BoardNow)
                 hold->ready = !(rpo::board_hold::InAllowList(r, *rep.views) && ask.key && !page);
-                // M1 U16b-1 (R358, G1): a vote-totals board (no server tally) fails at the first frame step with its
-                // own mark kind (Decide's row 0); the block stays the own-row block (never 0 rows, rp_enum.h).
-                hold->no_world = rpo::board_hold::HasVoteTotalView(*rep.views);
+                // World-aggregate views 0x12-0x15 (Popularity / Strength) are fetched from the server like other
+                // boards; an older server returning an empty page falls back to FailKind::kNoWorld in Decide.
+                hold->no_world = false;
                 hold_ref = std::move(e);
               }
               std::memcpy(Host(block), block_bytes.data(), block_bytes.size());  // == size bytes
@@ -2820,7 +2820,7 @@ void BoardStep() {
           lines.push_back(fmt::format("boards: block @{} kept for the process (its hold completed)", Hex8(results)));
         }
         // for BoardFailedTake, with the hold's kind (M1 U16b-1, R358): a fixed list, no allocation
-        if (path == Path::kFail) MarkBoardFailed(s, ov, rpo::board_hold::FailKindOf(*h));
+        if (path == Path::kFail) MarkBoardFailed(s, ov, rpo::board_hold::FailKindOf(*h, why));
         switch (path) {  // the guest writes and the completion
           case Path::kNoWrite:
             break;

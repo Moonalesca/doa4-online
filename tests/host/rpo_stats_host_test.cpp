@@ -424,13 +424,14 @@ void AskMap() {
   CHECK(!a.key && a.reason == "specs not 1");
   for (const uint32_t v : {0x12u, 0x13u, 0x14u, 0x15u}) {
     a = rs::AskFor(1, 1, 10, One(v));
-    CHECK(!a.key && a.reason == "vote totals");
+    CHECK(SameKey(a.key, Key(v, 0, 1, 0, 10)));
+    CHECK(rs::RatingPropOf(v) == std::optional<uint16_t>(0x2047u));
   }
-  CHECK(rs::AskFor(1, 1, 10, One(0x16)).key.has_value());  // 0x16 (next to the vote totals) is fetched
+  CHECK(rs::AskFor(1, 1, 10, One(0x16)).key.has_value());
   CHECK(rs::AskFor(1, 1, 10, One(0x11)).key.has_value());
   a = rs::AskFor(1, 1, 10, One(0x23));
   CHECK(!a.key && a.reason == "no rating column");
-  // the order: by rating before specs, specs before vote totals
+  // the order: by rating before specs, specs before no rating column
   CHECK(rs::AskFor(3, x, 10, {}).reason == "by rating");
   CHECK(rs::AskFor(1, 1, 10, {ps16::View{0x12, {1}}, ps16::View{0x12, {1}}}).reason == "specs not 1");
 }
@@ -650,9 +651,9 @@ void SentAtKept() {
 // brief's literals, checked equal to board_hold::kBoardViews. Wrong versions: a view with no rating column in the list
 // (no key: never prefetched), the list shorter.
 void PrefetchKeys() {
-  constexpr std::array<uint32_t, 25> kViews = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0C,
-                                               0x0D, 0x0F, 0x10, 0x11, 0x1B, 0x1C, 0x1D, 0x20, 0x21, 0x22, 0x30,
-                                               0x31, 0x32, 0x33};
+  constexpr std::array<uint32_t, 29> kViews = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A,
+                                               0x0C, 0x0D, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x1B,
+                                               0x1C, 0x1D, 0x20, 0x21, 0x22, 0x30, 0x31, 0x32, 0x33};
   CHECK(doa4::rpo::board_hold::kBoardViews == kViews);
   for (const uint32_t v : kViews) {
     const rs::BoardAsk a = rs::AskFor(0, kOwn, 10, One(v));

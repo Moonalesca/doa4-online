@@ -286,9 +286,9 @@ std::vector<View> One(uint32_t view) { return {View{view, {1, 2}}}; }
 // under test, 0x12 (vote totals) or 0x16 (no board screen) let in, rows < 10, type 3 let in, two specs let in.
 void AllowList() {
   g_test = "AllowList";
-  constexpr std::array<uint32_t, 25> kViews = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0C,
-                                               0x0D, 0x0F, 0x10, 0x11, 0x1B, 0x1C, 0x1D, 0x20, 0x21, 0x22, 0x30,
-                                               0x31, 0x32, 0x33};
+  constexpr std::array<uint32_t, 29> kViews = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A,
+                                               0x0C, 0x0D, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x1B,
+                                               0x1C, 0x1D, 0x20, 0x21, 0x22, 0x30, 0x31, 0x32, 0x33};
   CHECK(bh::kBoardViews == kViews);
   for (const uint32_t v : kViews) {
     if (!bh::InAllowList(Req(1, 10, 1), One(v))) std::printf("  view 0x%X refused\n", v);
@@ -296,7 +296,7 @@ void AllowList() {
   }
   CHECK(bh::InAllowList(Req(0, 10, 1), One(0x0F)) && bh::InAllowList(Req(2, 10, 1), One(0x0F)));
   CHECK(bh::InAllowList(Req(0, 1, 1), One(0x0F)));
-  for (const uint32_t v : {0x0Bu, 0x0Eu, 0x12u, 0x16u, 0x1Au, 0x1Eu, 0x23u}) CHECK(!bh::InAllowList(Req(1, 10, 1), One(v)));
+  for (const uint32_t v : {0x0Bu, 0x0Eu, 0x16u, 0x1Au, 0x1Eu, 0x23u}) CHECK(!bh::InAllowList(Req(1, 10, 1), One(v)));
   CHECK(!bh::InAllowList(Req(1, 11, 1), One(0x0F)));
   CHECK(!bh::InAllowList(Req(3, 10, 1), One(0x0F)));
   CHECK(!bh::InAllowList(Req(1, 10, 2), {View{0x0F, {1}}, View{0x04, {1}}}));
@@ -742,6 +742,39 @@ void FailKindOfHold() {
   CHECK(bh::FailKindOf(h) == bf::FailKind::kNoWorld);
   h.no_world = false;
   CHECK(bh::FailKindOf(h) == bf::FailKind::kDownload);
+  CHECK(bh::FailKindOf(h, "no world rankings") == bf::FailKind::kNoWorld);
+  CHECK(bh::FailKindOf(h, "dropped") == bf::FailKind::kDownload);
+}
+
+// World-aggregate views 0x12-0x15: a fresh non-empty page is served (live server), whereas an empty fresh page
+// (total=0, rows=[] from an older server) fails with "no world rankings" (FailKind::kNoWorld) instead of kServeOwnRow,
+// preventing DOA4's rank_ListScreenUpdate dwRank!=1 retry loop; a network drop still fails with kDownload.
+void EmptyVoteTotalFailsNoWorld() {
+  g_test = "EmptyVoteTotalFailsNoWorld";
+  namespace bf = doa4::rp::board_fail;
+  for (const uint32_t v : {0x12u, 0x13u, 0x14u, 0x15u}) {
+    bh::Hold h = HoldOf(Key(v, 1, 0, kOwn, 10));
+    h.views = One(v);
+    h.no_world = false;
+    // Live server: rank-1 aggregate row -> kServe
+    wire::BoardPage live_page = PageOf(1, 1);
+    live_page.view_id = v;
+    live_page.rating_prop = 0x2047;
+    bh::BoardState live = State(Fate::kNone, std::nullopt, live_page);
+    CHECK(Is(bh::Decide(h, kBegan + 50, live), Vd::kServe));
+    // Older server: empty page (total=0, rows=[]) -> kFail "no world rankings" -> kNoWorld
+    wire::BoardPage old_page = PageOf(0, 0);
+    old_page.view_id = v;
+    old_page.rating_prop = 0x2047;
+    bh::BoardState old = State(Fate::kNone, std::nullopt, old_page);
+    const bh::Decision d = bh::Decide(h, kBegan + 50, old);
+    CHECK(Is(d, Vd::kFail, "no world rankings"));
+    CHECK(bh::FailKindOf(h, d.why) == bf::FailKind::kNoWorld);
+    // Network drop -> kFail "dropped" -> kDownload
+    const bh::Decision drop = bh::Decide(h, kBegan + 50, State(Fate::kFailed));
+    CHECK(Is(drop, Vd::kFail, "dropped"));
+    CHECK(bh::FailKindOf(h, drop.why) == bf::FailKind::kDownload);
+  }
 }
 
 }  // namespace
@@ -786,6 +819,7 @@ int main() {
   HasVoteTotalViewSet();
   MixedViewsNoWorld();
   FailKindOfHold();
+  EmptyVoteTotalFailsNoWorld();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;

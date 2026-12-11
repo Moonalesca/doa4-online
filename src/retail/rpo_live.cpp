@@ -129,6 +129,16 @@ void ResetEconomyAndMatchState(Process& p) {
 // that left (the acked one, and any an adoption dropped) are WriteAcked and the ones that appeared are WriteQueued. So a
 // record never counted (adopted and acked in one call) is never WriteAcked. A record that does not decode counts nothing
 // either way. Called on the client thread only (rpo_client.h), with the client's mutex free; Boards' leaf mutex only.
+std::optional<uint32_t> AggregateViewForSource(uint32_t view) {
+  switch (view) {
+    case 0x18u: return 0x12u;
+    case 0x16u: return 0x13u;
+    case 0x17u: return 0x14u;
+    case 0x19u: return 0x15u;
+    default: return std::nullopt;
+  }
+}
+
 class WatchedOutbox : public StatsOutbox {
  public:
   WatchedOutbox(StatsOutbox* inner, stats::Boards* boards) : inner_(inner), boards_(boards) {}
@@ -170,6 +180,9 @@ class WatchedOutbox : public StatsOutbox {
         boards_->WriteQueued(v.view_id);
       } else {
         boards_->WriteAcked(v.view_id);
+        if (const std::optional<uint32_t> agg = AggregateViewForSource(v.view_id)) {
+          boards_->MarkStale(*agg);
+        }
       }
     }
   }
@@ -2412,7 +2425,12 @@ WriteOutcome StatsWrite(uint64_t xuid, const std::vector<std::pair<uint32_t, rp:
   }
   const uint32_t left_before = p.views.counters().left_out;
   wire::StatsWrite w = p.views.Apply(xuid, views);
-  for (const auto& v : views) p.boards.MarkStale(v.first);  // Task 16b (R149): an own write makes its views' pages stale
+  for (const auto& v : views) {
+    p.boards.MarkStale(v.first);  // Task 16b (R149): an own write makes its views' pages stale
+    if (const std::optional<uint32_t> agg = AggregateViewForSource(v.first)) {
+      p.boards.MarkStale(*agg);
+    }
+  }
   const uint32_t left = p.views.counters().left_out - left_before;
   if (left != 0) {
     StatsSay("stats: " + std::to_string(left) + (left == 1 ? " property" : " properties") + " left out (no wire form)");

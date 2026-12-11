@@ -670,7 +670,7 @@ StatsCounters StatsCount();
 // count reaches 0, so OnFrame step 9 (c) sends it at the first frame after the write's ACK.
 uint32_t BoardsPendingWrites(uint32_t view);
 inline constexpr size_t kMaxBoardFetches = 2;
-inline constexpr std::array<uint32_t, 25> kPrefetchViews = board_hold::kBoardViews;  // M1 B3, R314 + TA Tag All Stages
+inline constexpr std::array<uint32_t, 29> kPrefetchViews = board_hold::kBoardViews;  // M1 B3, R314 + TA Tag All Stages + Popularity/Strength
 std::optional<wire::BoardPage> BoardFor(uint32_t type, uint64_t pivot, uint32_t rows,
                                         const std::vector<rp::stats::View>& views);
 struct BoardCounters {

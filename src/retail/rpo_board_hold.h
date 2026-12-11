@@ -50,6 +50,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -61,11 +62,11 @@
 
 namespace doa4::rpo::board_hold {
 
-// The board views (M1 B3, R314, G5): retail 0x01-0x0A, 0x0C, 0x0D, 0x0F-0x11, 0x1B-0x1D, 0x20-0x22 + Time Attack Tag
-// All Stages 0x30-0x33.
-inline constexpr std::array<uint32_t, 25> kBoardViews = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0C,
-                                                         0x0D, 0x0F, 0x10, 0x11, 0x1B, 0x1C, 0x1D, 0x20, 0x21, 0x22, 0x30,
-                                                         0x31, 0x32, 0x33};
+// The board views (M1 B3, R314, G5): retail 0x01-0x0A, 0x0C, 0x0D, 0x0F-0x15 (including WORLD RANKING Popularity /
+// Strength aggregate views 0x12-0x15), 0x1B-0x1D, 0x20-0x22 + Time Attack Tag All Stages 0x30-0x33.
+inline constexpr std::array<uint32_t, 29> kBoardViews = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A,
+                                                         0x0C, 0x0D, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x1B,
+                                                         0x1C, 0x1D, 0x20, 0x21, 0x22, 0x30, 0x31, 0x32, 0x33};
 inline constexpr uint32_t kHoldSendMs = 10000;  // G3: from the send
 inline constexpr uint32_t kHoldMaxMs = 30000;   // the cap from the create, whatever the send waits for
 inline constexpr size_t kMaxHolds = 8;
@@ -119,6 +120,17 @@ inline uint32_t AgeMs(uint32_t now_ms, uint32_t stamp_ms) {
   return age < 0 ? 0u : uint32_t(age);
 }
 
+// M1 U16b-1 (R358, G1): true iff any of the create's views is a world-aggregate character-stats view
+// (stats::kVoteTotalViews 0x12-0x15: WORLD RANKING > Popularity / Strength).
+inline bool HasVoteTotalView(const std::vector<rp::stats::View>& views) {
+  for (const rp::stats::View& view : views) {
+    for (const uint32_t v : stats::kVoteTotalViews) {
+      if (v == view.id) return true;
+    }
+  }
+  return false;
+}
+
 inline Decision Decide(const Hold& hold, uint32_t now_ms, const BoardState& s) {
   if (hold.no_world) return {Verdict::kFail, "no world rankings"};  // row 0 (M1 U16b-1, R358)
   if (hold.ready) return {Verdict::kServeBuilt, ""};
@@ -127,6 +139,10 @@ inline Decision Decide(const Hold& hold, uint32_t now_ms, const BoardState& s) {
   if (s.fresh) {
     if (!s.fresh->rows.empty()) return {Verdict::kServe, ""};
     if (s.fresh->total > 0 && hold.key.mode == stats::kModeAround) return {Verdict::kWantTop, ""};
+    // Graceful fallback against older servers that do not aggregate 0x12-0x15 (and therefore return Total=0, Rows=[]):
+    // never serve an own-row (rank 0) for 0x12-0x15, because DOA4's rank_ListScreenUpdate retries lbread_Page(0) in a
+    // loop whenever pRows[0].dwRank != 1. Fail with "no world rankings" (FailKind::kNoWorld) instead.
+    if (HasVoteTotalView(hold.views)) return {Verdict::kFail, "no world rankings"};
     return {Verdict::kServeOwnRow, ""};
   }
   if (s.fate == stats::FetchFate::kFailed) return {Verdict::kFail, "dropped"};
@@ -138,19 +154,11 @@ inline Decision Decide(const Hold& hold, uint32_t now_ms, const BoardState& s) {
   return {Verdict::kWait, ""};
 }
 
-// M1 U16b-1 (R358, G1): true iff any of the create's views is a vote-totals view (stats::kVoteTotalViews, one list).
-inline bool HasVoteTotalView(const std::vector<rp::stats::View>& views) {
-  for (const rp::stats::View& view : views) {
-    for (const uint32_t v : stats::kVoteTotalViews) {
-      if (v == view.id) return true;
-    }
-  }
-  return false;
-}
-
-// The mark kind a failed hold's completion carries (rp_board_fail.h): kNoWorld for a no_world hold, else kDownload.
-inline rp::board_fail::FailKind FailKindOf(const Hold& hold) {
-  return hold.no_world ? rp::board_fail::FailKind::kNoWorld : rp::board_fail::FailKind::kDownload;
+// The mark kind a failed hold's completion carries (rp_board_fail.h): kNoWorld for a no_world hold or an empty
+// world-aggregate fallback ("no world rankings"), else kDownload.
+inline rp::board_fail::FailKind FailKindOf(const Hold& hold, std::string_view why = "") {
+  return (hold.no_world || why == "no world rankings") ? rp::board_fail::FailKind::kNoWorld
+                                                       : rp::board_fail::FailKind::kDownload;
 }
 
 inline bool InAllowList(const rp::stats_enum::Request& request, const std::vector<rp::stats::View>& views) {
