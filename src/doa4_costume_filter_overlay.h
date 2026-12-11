@@ -9,7 +9,13 @@
 
 #include "doa4_sdk.h"
 
+struct ImFontAtlas;
+
 namespace doa4 {
+
+// Registers a crisp bold sans-serif font (Arial Bold / Segoe UI Bold / Liberation Sans Bold)
+// in the shared ImGui font atlas so the Costume Set Filter badge matches DOA4's PLAYER 1 plate.
+void AddCostumeBadgeFont(ImFontAtlas* atlas);
 
 class CostumeFilterOverlayDialog : public doa4::ui::ImGuiDialog {
  public:

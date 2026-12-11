@@ -2648,6 +2648,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (!HasUIWindow()) return;
     rex::ui::IUISystem* ui = FindUI();
     doa4::AddMenuFont(&ui->GetFonts());
+    doa4::AddCostumeBadgeFont(&ui->GetFonts());
 
     // Free F7 from the SDK's default achievements overlay bind so F7 belongs to DOA4's FPS counter.
     if (rex::cvar::Query<std::string>("ui.bind.achievements") == "F7") {

@@ -9,6 +9,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <system_error>
 
 #include "doa4_costume_filter.h"
 #include "doa4_hitboxes.h"
@@ -19,6 +22,7 @@ namespace doa4 {
 namespace {
 
 constexpr int64_t kStaleBadgeMs = 150;
+ImFont* g_badge_font = nullptr;  // Set once at startup via AddCostumeBadgeFont.
 
 int64_t NowMs() {
   using namespace std::chrono;
@@ -28,6 +32,37 @@ int64_t NowMs() {
 ImU32 ColWithAlpha(uint8_t r, uint8_t g, uint8_t b, float a) {
   const int ai = std::clamp(int(std::lround(a * 255.0f)), 0, 255);
   return IM_COL32(r, g, b, ai);
+}
+
+ImU32 LerpColWithAlpha(uint8_t r0, uint8_t g0, uint8_t b0, uint8_t r1, uint8_t g1, uint8_t b1, float t, float a) {
+  const float u = std::clamp(t, 0.0f, 1.0f);
+  const auto lerp_u8 = [u](uint8_t c0, uint8_t c1) -> uint8_t {
+    return uint8_t(std::clamp(int(std::lround(float(c0) + (float(c1) - float(c0)) * u)), 0, 255));
+  };
+  return ColWithAlpha(lerp_u8(r0, r1), lerp_u8(g0, g1), lerp_u8(b0, b1), a);
+}
+
+float MeasureTrackedTextWidth(ImFont* font, float font_size, const char* text, float tracking) {
+  const size_t len = std::strlen(text);
+  if (len == 0) return 0.0f;
+  float width = 0.0f;
+  for (size_t i = 0; i < len; ++i) {
+    char ch[2] = {text[i], '\0'};
+    width += font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, ch, ch + 1).x;
+    if (i + 1 < len) width += tracking;
+  }
+  return width;
+}
+
+void DrawTrackedText(ImDrawList* draw, ImFont* font, float font_size, float x, float y, float tracking, ImU32 col,
+                     const char* text) {
+  const size_t len = std::strlen(text);
+  float cx = x;
+  for (size_t i = 0; i < len; ++i) {
+    char ch[2] = {text[i], '\0'};
+    draw->AddText(font, font_size, ImVec2(cx, y), col, ch, ch + 1);
+    cx += font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, ch, ch + 1).x + tracking;
+  }
 }
 
 void DrawMetallicBadge(ImDrawList* draw, const costume_filter::BadgeRect& rect, const char* label,
@@ -64,17 +99,42 @@ void DrawMetallicBadge(ImDrawList* draw, const costume_filter::BadgeRect& rect, 
   draw->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), ColWithAlpha(24, 28, 36, 0.96f * fade_alpha), 0.0f, 0,
                 border);
 
-  // Bold dark label centered inside the metallic plate.
-  ImFont* font = ImGui::GetFont();
-  const float font_size = rect.font_size;
-  const ImVec2 text_sz = font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, label);
-  const float tx = x0 + (x1 - x0 - text_sz.x) * 0.5f;
-  const float ty = y0 + (y1 - y0 - text_sz.y) * 0.5f;
-  const ImU32 text_hi = ColWithAlpha(255, 255, 255, 0.45f * fade_alpha);
-  const ImU32 text_col = ColWithAlpha(20, 24, 30, 0.98f * fade_alpha);
-  draw->AddText(font, font_size, ImVec2(tx, ty + 1.0f), text_hi, label);
-  draw->AddText(font, font_size, ImVec2(tx, ty), text_col, label);
-  draw->AddText(font, font_size, ImVec2(tx + 0.65f, ty), text_col, label);
+  // Bold geometric sans-serif label centered inside the metallic plate, styled after DOA4's PLAYER 1 plate:
+  // slightly expanded uppercase tracking and a top-to-bottom charcoal-to-steel metallic gradient.
+  ImFont* font = g_badge_font ? g_badge_font : ImGui::GetFont();
+  const bool has_bold_font = (g_badge_font != nullptr);
+  const float font_size = rect.font_size * (has_bold_font ? 1.12f : 1.0f);
+  const float tracking = has_bold_font ? (font_size * 0.055f) : 0.0f;
+  const float text_w = MeasureTrackedTextWidth(font, font_size, label, tracking);
+  const float text_h = font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, label).y;
+  const float tx = x0 + (x1 - x0 - text_w) * 0.5f;
+  const float ty = y0 + (y1 - y0 - text_h) * 0.5f;
+
+  // Subtle bright lower-edge emboss highlight against the silver-white plate.
+  const ImU32 text_hi = ColWithAlpha(255, 255, 255, 0.55f * fade_alpha);
+  DrawTrackedText(draw, font, font_size, tx, ty + 1.0f, tracking, text_hi, label);
+
+  // Main pass with per-vertex vertical metallic gradient (dark charcoal top -> lighter steel gray bottom).
+  const int vtx_begin = draw->VtxBuffer.Size;
+  const ImU32 base_col = ColWithAlpha(20, 22, 26, 0.98f * fade_alpha);
+  DrawTrackedText(draw, font, font_size, tx, ty, tracking, base_col, label);
+  if (!has_bold_font) {
+    DrawTrackedText(draw, font, font_size, tx + 0.65f, ty, tracking, base_col, label);
+  }
+  const int vtx_end = draw->VtxBuffer.Size;
+  if (vtx_end > vtx_begin) {
+    float min_y = draw->VtxBuffer[vtx_begin].pos.y;
+    float max_y = min_y;
+    for (int i = vtx_begin + 1; i < vtx_end; ++i) {
+      min_y = std::min(min_y, draw->VtxBuffer[i].pos.y);
+      max_y = std::max(max_y, draw->VtxBuffer[i].pos.y);
+    }
+    const float span_y = std::max(1.0f, max_y - min_y);
+    for (int i = vtx_begin; i < vtx_end; ++i) {
+      const float t = (draw->VtxBuffer[i].pos.y - min_y) / span_y;
+      draw->VtxBuffer[i].col = LerpColWithAlpha(16, 16, 20, 92, 96, 102, t, 0.98f * fade_alpha);
+    }
+  }
 
   // Small blinking left and right arrows (◀ / ▶) flanking the box.
   const float cy = (y0 + y1) * 0.5f;
@@ -102,6 +162,36 @@ void DrawMetallicBadge(ImDrawList* draw, const costume_filter::BadgeRect& rect, 
 }
 
 }  // namespace
+
+void AddCostumeBadgeFont(ImFontAtlas* atlas) {
+  if (!atlas) return;
+  static constexpr ImWchar kBadgeRanges[] = {0x0020, 0x007E, 0};
+  static constexpr const char* kCandidates[] = {
+#if defined(_WIN32)
+      "C:\\Windows\\Fonts\\arialbd.ttf",
+      "C:\\Windows\\Fonts\\segoeuib.ttf",
+      "C:\\Windows\\Fonts\\calibrib.ttf",
+#else
+      "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+      "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+      "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+#endif
+  };
+  std::error_code ec;
+  for (const char* path : kCandidates) {
+    if (!std::filesystem::exists(path, ec)) continue;
+    ImFontConfig cfg;
+    cfg.OversampleH = 2;
+    cfg.OversampleV = 2;
+    cfg.PixelSnapH = false;
+    g_badge_font = atlas->AddFontFromFileTTF(path, 48.0f, &cfg, kBadgeRanges);
+    if (g_badge_font) {
+      REXLOG_INFO("[doa4][costume-filter] badge font: {}", path);
+      return;
+    }
+  }
+  REXLOG_INFO("[doa4][costume-filter] badge font: default fallback");
+}
 
 CostumeFilterOverlayDialog::CostumeFilterOverlayDialog(rex::ui::IUISystem* ui)
     : doa4::ui::ImGuiDialog(ui) {}
