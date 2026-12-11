@@ -894,20 +894,10 @@ def _deduplicate_runtime_accessories(build, out, spec):
 
 
 def _wrap_import_package_module():
-    """Wrap `doa2u_import_package.compile_package` to enforce `ReadPackage` D2ACC1/D2PHYS1 uniqueness."""
+    """Wrap `doa2u_import_package.compile_package` to enforce `ReadPackage` D2ACC1 uniqueness."""
     pkg_mod = importlib.import_module("doa2u_import_package")
     if getattr(pkg_mod, "_doa3_wrapped", False):
         return pkg_mod
-    spec_imp = importlib.util.find_spec("doa2u_import_package")
-    if spec_imp is not None and spec_imp.loader is not None and hasattr(spec_imp.loader, "get_source"):
-        src = spec_imp.loader.get_source("doa2u_import_package")
-        old_line = "        rules.append((c.source_offset,signature))"
-        if old_line in src:
-            patched_src = src.replace(
-                old_line,
-                "        if (c.source_offset,signature) not in rules:rules.append((c.source_offset,signature))",
-            )
-            exec(compile(patched_src, "doa2u_import_package.py", "exec", dont_inherit=True), pkg_mod.__dict__)
     orig_compile = pkg_mod.compile_package
 
     def compile_package_doa3(build, spec):
@@ -1409,31 +1399,11 @@ def _wrap_chain_writer_module():
             and (e["tag"] != 5 or include_soft)
             and (e["tag"] != 250 or include_copies)
         ]
-        expanded = []
-        for e in entries:
-            if e["tag"] == 1:
-                c = Chain.read(cat, e["offset"])
-                if c.mode not in (1, 3, 4):
-                    raise ValueError(f"Unsupported chain mode {c.mode}")
-                all_bindings = bindings(cat, c)
-                extra_bindings = []
-                omitted = False
-                for ab in all_bindings[1:]:
-                    atag, aoi = struct.unpack_from("<hH", cat.data, ab[0])
-                    if atag in (-2, -1) and c.mode in (1, 3) and aoi in ids:
-                        extra_bindings.append(ab)
-                    else:
-                        omitted = True
-                expanded.append((e, (c, all_bindings[0], omitted)))
-                for ab in extra_bindings:
-                    expanded.append((e, (c, ab, False)))
-            else:
-                expanded.append((e, None))
-        block = bytearray((len(expanded) + 1) * 8)
+        block = bytearray((len(entries) + 1) * 8)
         block[-8] = 255
         rows = []
         bases = {i: np.eye(3) for i in range(256)}
-        for index, (e, chain_item) in enumerate(expanded):
+        for index, e in enumerate(entries):
             tag_id = e["tag"]
             if tag_id == 2:
                 append_grid = importlib.import_module("doa2u_grid_writer").append_grid
@@ -1489,7 +1459,11 @@ def _wrap_chain_writer_module():
                 row = append_accessory(block, cat, tag_id, e["offset"], ids)
                 at = row["record_offset"]
             else:
-                c, binding, omitted_alt = chain_item
+                c = Chain.read(cat, e["offset"])
+                if c.mode not in (1, 3, 4):
+                    raise ValueError(f"Unsupported chain mode {c.mode}")
+                all_bindings = bindings(cat, c)
+                binding = all_bindings[0]
                 tag, oi = struct.unpack_from("<hH", cat.data, binding[0])
                 raw = cat.data[c.source_offset:c.source_offset + 0x64]
                 record = bytearray(raw[:4] + b"".join(raw[p:p + 4][::-1] for p in range(4, 0x64, 4)))
@@ -1549,6 +1523,45 @@ def _wrap_chain_writer_module():
                     data += bytes((col["bone"], col["shape"], *col["reserved"])) + struct.pack(">6f", *collider_values(col, bases))
                 data += bytes((0, 255, 0, 0))
                 put(block, at + 0x48, append(block, data))
+                # Write DOA4 Tag-1 alternate binding block at record +0x60 (matches DOA2U alt_worker.py Fix 2b).
+                alt_block_at = None
+                alt_oi = None
+                omitted_alt = False
+                if len(all_bindings) == 2 and all_bindings[1][0] is not None:
+                    ab = all_bindings[1]
+                    atag, aoi = struct.unpack_from("<hH", cat.data, ab[0])
+                    if atag in (-2, -1) and c.mode in (1, 3) and aoi in ids:
+                        alt_groups, alt_dests, _ = mapped_destinations(cat, c, ab)
+                        alt_pat_at = append(block, struct.pack(">hH", atag, ids[aoi]))
+                        alt_offs = b"".join(
+                            b"".join(struct.pack(">4f", *v, 0.0) for v in group) + struct.pack(">4f", 999.0, 0.0, 0.0, 0.0)
+                            for group in alt_groups
+                        )
+                        alt_offs_at = append(block, alt_offs)
+                        alt_map = []
+                        for run in alt_dests:
+                            if not run:
+                                alt_map.append(0xFFFFFFFF)
+                            else:
+                                alt_map.extend(v | int(i < len(run) - 1) for i, v in enumerate(run))
+                        alt_map_at = append(block, struct.pack(">" + str(len(alt_map)) + "I", *alt_map))
+                        alt_norm_at = 0
+                        if ab[4]:
+                            normal_mod = importlib.import_module("doa2u_normal_writer")
+                            prog = importlib.import_module("mesh_normals").NormalProgram.read(cat, ab[4])
+                            retained = {s[0] for s in prog.seeds}
+                            if prog.positions and prog.positions[0] == 0:
+                                retained.add(0)
+                            alt_norm_at = normal_mod.normal_program(
+                                block, cat, ab[4], np.eye(3), retained_positions=retained
+                            )
+                        alt_block_at = append(block, struct.pack(">5I", alt_pat_at, alt_offs_at, alt_map_at, 0, alt_norm_at))
+                        put(block, at + 0x60, alt_block_at)
+                        alt_oi = aoi
+                    else:
+                        omitted_alt = True
+                elif len(all_bindings) > 1:
+                    omitted_alt = True
                 row = dict(
                     kind=1,
                     source_offset=c.source_offset,
@@ -1561,6 +1574,10 @@ def _wrap_chain_writer_module():
                     collider_bones=[v["bone"] for v in colliders],
                     omitted_alternate=omitted_alt,
                 )
+                if alt_block_at is not None:
+                    row["alternate_object"] = alt_oi
+                    row["alternate_target_object"] = ids[alt_oi]
+                    row["alternate_block_offset"] = alt_block_at
                 if mode == "rigid":
                     row["rigid_objects"] = objects
                     row["dormant_direct_payloads"] = [p for p in binding[1:] if p]
