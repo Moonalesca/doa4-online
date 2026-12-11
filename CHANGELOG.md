@@ -4,7 +4,8 @@
 
 ### Added
 - **DOA3 Costume Importer (`doa3-costumes`):** Added full 95-model Dead or Alive 3 costume importer (disc/folder/XISO extraction, Format 2 library builder, Esc -> Extras UI with mutual exclusion and startup swap, plus hair/eye/specular/portrait fixes).
-- **DOA ONLINE World Ranking — Strength & Popularity leaderboards (views `0x12`-`0x15`):** Re-enabled World, Japan/Asia, North America, and Europe character Popularity and Strength leaderboards by aggregating players' per-match character play/win tallies (`0x16`-`0x19`) on the server with a Windows FILETIME "Last Updated" timestamp and graceful fallback against older servers.
+- **DOA ONLINE World Ranking - Strength & Popularity leaderboards (views `0x12`-`0x15`):** Re-enabled World, Japan/Asia, North America, and Europe character Popularity and Strength leaderboards by aggregating players' per-match character play/win tallies (`0x16`-`0x19`) on the server with a Windows FILETIME "Last Updated" timestamp and graceful fallback against older servers.
+- **Character select Costume Set Filter & scoped Random:** Added a metallic `PLAYER 1`-style badge with blinking Left/Right arrows in the top-right of each active portrait box (`ALL` -> `DOA4` -> `DOA2U` -> `DOA3` -> `DOAX2`, skipping unimported sets and starting on `ALL` each pick) that filters the costume list and scopes the Random (last COS) slot to the active set across offline, Tag, online, and ultrawide modes.
 
 ### Improved
 - **Non-blocking UI overlay presentation (`rexglue-sdk` `5599169c`, `d45e9083`):** Double-buffers ImGui overlay draw lists on the UI thread so the present thread no longer blocks in `RunSynchronous` when F7, Esc menu, or other overlays are visible, cutting overlay-open present wait by ~84% (`47-52 -> 7-9 us` median, `86-140 -> 12-19 us` p99) and preventing frame freezes during window drag/resize (`DOA4_ASYNC_OVERLAY=0` to disable).
