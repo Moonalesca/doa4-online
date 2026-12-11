@@ -63,9 +63,10 @@ static void TestTextureFiltering() {
 }
 
 static void TestRenderScales() {
-  CHECK(kRenderScales.size() == 4);
+  CHECK(kRenderScales.size() == 5);
   CHECK(std::string(kRenderScales[1]).find("2560x1440") != std::string::npos);
   CHECK(std::string(kRenderScales[3]).find("5120x2880") != std::string::npos);
+  CHECK(std::string(kRenderScales[4]).find("6400x3600") != std::string::npos);
 }
 
 static void TestFrameRatesAndUnlockedGate() {
