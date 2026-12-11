@@ -83,23 +83,24 @@ struct PackageRef {
   std::vector<std::pair<std::string, File>> roles;
 };
 
-// A `part` line: a head part of one character, shared by every outfit of its source that names it.
+// A `part` (or `whole`) line: a head part or whole-model variant of one character, shared by every outfit of its source that names it.
 struct Part {
   int character = 0;
   std::string id;
   FilePair files;
   std::string row_name;  // 1-24 of A-Z 0-9 _ ('_' is drawn as a space)
   PackageRef package;    // model = files.tpr
+  bool whole = false;    // true for `whole` lines: row supplies a full body+head model with no separate part
 };
 
 // One entry of an outfit's parts list (one row of its second list).
 struct PartRef {
-  enum class Kind : uint8_t { kPart, kNone, kRetail };
+  enum class Kind : uint8_t { kPart, kNone, kRetail, kWhole };
   Kind kind = Kind::kNone;
-  std::string id;        // kPart: the part's id; else empty
+  std::string id;        // kPart/kWhole: the part's id; else empty
   uint8_t retail = 0;    // kRetail: n of retail:<n>, an index into RetailHeads(character) as format 1's head
-  FilePair files;        // kPart: the part's files; else empty
-  std::string row_name;  // kPart: the part's; kNone: NO_GLASSES for kLeon, else ORIGINAL; kRetail: empty (Task 8)
+  FilePair files;        // kPart/kWhole: the part's files; else empty
+  std::string row_name;  // kPart/kWhole: the part's; kNone: NO_GLASSES for kLeon, else ORIGINAL; kRetail: empty (Task 8)
 };
 
 struct Outfit {

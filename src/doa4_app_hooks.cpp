@@ -1387,6 +1387,7 @@ REX_HOOK_RAW(sub_82348D20) {
 extern "C" {
 REX_EXTERN(__imp__xstart);
 REX_EXTERN(__imp__sub_82797768);
+REX_EXTERN(__imp__sub_823EAE20);
 }
 
 REX_HOOK_RAW(xstart) {
@@ -1397,4 +1398,29 @@ REX_HOOK_RAW(xstart) {
 REX_HOOK_RAW(sub_82797768) {
   doa4::ZeroUninitializedThreadRegisters(ctx, /*keep_args=*/2);
   __imp__sub_82797768(ctx, base);
+}
+
+// ===========================================================================
+// DOA Online Avatar Lobby TV 60 fps hook (sub_823EAE20, fight_ResetOnlineStateRecord).
+//
+// The retail spectator stream (0x833F9F14) already runs at 60 fps, but retail
+// time-slices the local offscreen fight-to-TV capture across 2+ frames
+// (0x82E7621C = 3, plus optional idle skip 0x82E76240). Switching to DOA4's
+// built-in single-frame capture phase (0x82E7621C = 1, 0x82E76240 = 0) renders
+// the lobby TV at a full 60 fps. Purely local/visual; zero online desync risk.
+// ===========================================================================
+REX_HOOK_RAW(sub_823EAE20) {
+  __imp__sub_823EAE20(ctx, base);
+#if !defined(DOA4_ROLLBACK)
+  constexpr uint32_t kSpectatorModeAddr = 0x830318FBu;
+  constexpr uint32_t kTvStateAddr = 0x82E76218u;
+  constexpr uint32_t kTvPhaseAddr = 0x82E7621Cu;
+  constexpr uint32_t kTvIdleSkipAddr = 0x82E76240u;
+  if (base[kSpectatorModeAddr] == 2u &&
+      rex::memory::load_and_swap<uint32_t>(base + kTvStateAddr) == 2u &&
+      rex::memory::load_and_swap<uint32_t>(base + kTvPhaseAddr) == 3u) {
+    rex::memory::store_and_swap<uint32_t>(base + kTvPhaseAddr, 1u);
+    rex::memory::store_and_swap<uint32_t>(base + kTvIdleSkipAddr, 0u);
+  }
+#endif
 }

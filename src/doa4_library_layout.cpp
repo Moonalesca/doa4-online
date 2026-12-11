@@ -39,8 +39,8 @@ bool Mixed(const Outfit& o) {
   if (o.parts.size() < 2) return false;
   bool part = false, none = false;
   for (const PartRef& p : o.parts) {
-    part = part || p.kind != PartRef::Kind::kNone;
-    none = none || p.kind != PartRef::Kind::kPart;
+    part = part || (p.kind == PartRef::Kind::kPart || p.kind == PartRef::Kind::kRetail);
+    none = none || (p.kind == PartRef::Kind::kNone || p.kind == PartRef::Kind::kWhole || p.kind == PartRef::Kind::kRetail);
   }
   return part && none;
 }
@@ -137,6 +137,10 @@ std::vector<costumes::Extra> Layout::TableRows(const std::function<std::vector<H
       const size_t u_count = e.body_numbers.size();
       for (size_t v = 0; v < u_count * o.parts.size(); ++v) {
         const size_t u = v % u_count, r = v / u_count;  // v = r * U + u (R2 Q1)
+        if (o.parts[r].kind == PartRef::Kind::kWhole && r < e.row_numbers.size()) {
+          x.records.push_back({e.row_numbers[r].first, e.row_numbers[r].second, kNone, kNone});
+          continue;
+        }
         HeadPair part{kNone, kNone};
         if (o.parts[r].kind == PartRef::Kind::kPart && r < e.row_numbers.size()) {
           part = e.row_numbers[r];
@@ -254,7 +258,9 @@ Layout Order(const std::vector<Entry>& builtin, const std::vector<Checked>& load
       if (body_from[u] < 0) needed += mixed ? 4 : 2;
     }
     for (const PartRef& p : o.parts) {
-      if (p.kind == PartRef::Kind::kPart && !part_numbers.count(PartKey(o, p))) needed += 2;
+      if ((p.kind == PartRef::Kind::kPart || p.kind == PartRef::Kind::kWhole) && !part_numbers.count(PartKey(o, p))) {
+        needed += 2;
+      }
     }
     if (next() + needed - 1 > kLastNumber) {
       out.refused.push_back(name + ": no file number left");
@@ -277,7 +283,7 @@ Layout Order(const std::vector<Entry>& builtin, const std::vector<Checked>& load
     }
     for (size_t r = 0; r < o.parts.size(); ++r) {
       const PartRef& p = o.parts[r];
-      if (p.kind != PartRef::Kind::kPart) {
+      if (p.kind != PartRef::Kind::kPart && p.kind != PartRef::Kind::kWhole) {
         e.row_numbers.push_back({kNone, kNone});
         continue;
       }
@@ -459,6 +465,11 @@ std::vector<costumes::SplitRecord> Layout::SplitRecords(const std::vector<costum
       for (const FilePair& b : o.bodies) r.bodies.push_back({file(b.tpr), file(b.cat)});
       const size_t u_count = std::max<size_t>(o.bodies.size(), 1);
       for (size_t row = 0; row < o.parts.size(); ++row) {
+        if (o.parts[row].kind == PartRef::Kind::kWhole) {
+          r.bodies.push_back({file(o.parts[row].files.tpr), file(o.parts[row].files.cat)});
+          r.without_part = true;
+          continue;
+        }
         const size_t v = row * u_count;  // the row's first record (v = r * U + u)
         const bool part = v < x.records.size() && has_part(x.records[v].part_tpr, x.records[v].part_cat);
         if (!part) {

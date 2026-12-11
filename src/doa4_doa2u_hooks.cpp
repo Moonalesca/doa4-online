@@ -504,13 +504,13 @@ REX_HOOK_RAW(sub_825249A0) {
 }
 
 // sub_82524D78(r4 = context, r5 = select struct): state 1, character select (Task 8, ruling Q8.3): B, un-ready and the
-// tag partner's pick come back here, so that player's list state is reset. This is the guarantee: sub_82524D78 is the
-// only writer of state 2 (.19:35568), so no list opens without passing this reset; sub_825249A0's is a second, partial one.
+// tag partner's pick come back here, so that player's open 2nd list is reset and the filter badge hides.
+// Keep cf::LivePlayers() across state 1 so pressing B -> A on the same character restores the last costume set & cursor;
+// sub_825249A0 resets on fresh select screen entry and SyncCharacter resets when picking a different character.
 REX_HOOK_RAW(sub_82524D78) {
   if (!sel::AnyOutfitsOrRemote() && !cf::AnyFilteredCharacters()) return __imp__sub_82524D78(ctx, base);
   const int player = sel::PlayerIndex(ctx.r5.u32);
   sel::ResetPlayer(sel::LivePlayers(), player);
-  cf::ResetPlayer(cf::LivePlayers(), player);
   cf::HideOverlayBadge(player);
   __imp__sub_82524D78(ctx, base);
 }
