@@ -125,19 +125,26 @@ const char* DropName(Drop d) {
 }
 
 std::vector<uint8_t> Encode(Type type, uint32_t token, std::span<const uint8_t> body) {
-  const uint8_t t = uint8_t(type);
-  if (t < 1 || t > kLastType) return {};
   if (body.size() > kMaxDatagram - kHeaderBytes) return {};
-  std::vector<uint8_t> out;
-  out.reserve(kHeaderBytes + body.size());
-  Writer w(&out);
-  w.U32(kMagic);
-  w.U8(kProto);
-  w.U8(t);
-  w.U16(uint16_t(body.size()));
-  w.U32(token);
-  w.Bytes(body);
+  std::vector<uint8_t> out(kHeaderBytes + body.size());
+  if (EncodeTo(type, token, body, out) == 0) return {};
   return out;
+}
+
+size_t EncodeTo(Type type, uint32_t token, std::span<const uint8_t> body, std::span<uint8_t> out) {
+  const uint8_t t = uint8_t(type);
+  if (t < 1 || t > kLastType) return 0;
+  if (body.size() > kMaxDatagram - kHeaderBytes || out.size() < kHeaderBytes + body.size()) return 0;
+  auto le = [&out](size_t at, uint32_t v, size_t bytes) {
+    for (size_t i = 0; i < bytes; ++i) out[at + i] = uint8_t(v >> (8 * i));
+  };
+  le(0, kMagic, 4);
+  out[4] = kProto;
+  out[5] = t;
+  le(6, uint32_t(body.size()), 2);
+  le(8, token, 4);
+  std::copy(body.begin(), body.end(), out.begin() + kHeaderBytes);
+  return kHeaderBytes + body.size();
 }
 
 Drop Decode(std::span<const uint8_t> datagram, Packet* out) {

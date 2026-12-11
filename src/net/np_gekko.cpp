@@ -4,9 +4,11 @@
 #include <climits>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <utility>
 
 #include "gekkonet.h"
+#include "np_direct.h"
 
 namespace doa4::np::gekko {
 
@@ -37,6 +39,15 @@ constexpr auto kSyncResponseGap = std::chrono::milliseconds(200);  // = NetStats
 constexpr uint8_t kGekkoInputs = 1;
 constexpr size_t kInputsHeadBytes = 17;
 
+// One received packet as GekkoNet takes it. GekkoNet copies a result and frees it inside the call that asked for it
+// (backend.cpp HandleData: :150 NetAddress copies the address, :153 the payload, :165-167 the three frees), so nothing of
+// a slot is read after that and the next AdapterReceive may reuse it: no malloc per packet.
+struct ReceiveSlot {
+  GekkoNetResult result{};
+  uint8_t addr = 0;
+  std::vector<uint8_t> data;
+};
+
 struct SessionImpl {
   GekkoSession* s = nullptr;
   GekkoNetAdapter adapter{};
@@ -47,6 +58,8 @@ struct SessionImpl {
   uint32_t added = 0;
   uint8_t peer_addr = 1;  // the one peer's address as GekkoNet sees it; the transport never reads it
   std::vector<GekkoNetResult*> results;
+  bool reuse = true;  // results live in `slots` (off with DOA4_DIRECT_NET=0: a malloc for each, as before U8)
+  std::vector<std::unique_ptr<ReceiveSlot>> slots;  // at most kMaxReceivePerUpdate, made when first needed
   std::vector<SessionEvent> events;
   bool started = false;                                // this side has seen GekkoSessionStarted
   bool sync_response_passed = false;                   // a SyncResponse was passed after kStarted ...
@@ -72,8 +85,8 @@ void AdapterSend(GekkoNetAddress*, const char* data, int length) {
   c->send(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(data), size_t(length)));
 }
 
-// GekkoNet frees addr.data, data and the result itself with free_data (three calls per result), so all three come
-// from malloc here. GekkoNet asks once per update (game_session.cpp:177, 666), so the read cap is per Update: a flood
+// GekkoNet frees addr.data, data and the result itself with free_data (three calls per result): AdapterFree ignores
+// them when they are a ReceiveSlot's, and with the reuse off all three come from malloc. GekkoNet asks once per update (game_session.cpp:177, 666), so the read cap is per Update: a flood
 // cannot hold the game thread, and what is left stays in the transport's ring for the next Update.
 GekkoNetResult** AdapterReceive(int* length) {
   SessionImpl* c = g_current;
@@ -81,9 +94,16 @@ GekkoNetResult** AdapterReceive(int* length) {
   if (!c) return nullptr;
   c->results.clear();
   if (c->receive) {
-    std::vector<uint8_t> buf;
+    std::vector<uint8_t> own;
+    // The buffer the next payload is received into: the next free slot's, so that a payload is not copied again.
+    auto buffer = [&]() -> std::vector<uint8_t>& {
+      if (!c->reuse) return own;
+      if (c->results.size() == c->slots.size()) c->slots.push_back(std::make_unique<ReceiveSlot>());
+      return c->slots[c->results.size()]->data;
+    };
     // The cap is tested BEFORE Receive is called: a 257th call would take a payload out of the ring and lose it.
-    for (int reads = 0; reads < kMaxReceivePerUpdate && c->receive(&buf); ++reads) {
+    for (int reads = 0; reads < kMaxReceivePerUpdate && c->receive(&buffer()); ++reads) {
+      std::vector<uint8_t>& buf = buffer();
       // GekkoNet refuses an empty buffer by itself (backend.cpp:155-158: the deserialise fails and a line is printed;
       // the buffers are freed at :165-167), so this skip changes nothing it could observe; it only avoids building a
       // result for nothing. Not tested for that reason.
@@ -111,6 +131,16 @@ GekkoNetResult** AdapterReceive(int* length) {
           if (last > c->last_remote_input && last <= INT32_MAX) c->last_remote_input = int32_t(last);
         }
       }
+      if (c->reuse) {
+        ReceiveSlot& slot = *c->slots[c->results.size()];
+        slot.addr = c->peer_addr;
+        slot.result.addr.data = &slot.addr;
+        slot.result.addr.size = 1;
+        slot.result.data = slot.data.data();
+        slot.result.data_len = unsigned(slot.data.size());
+        c->results.push_back(&slot.result);
+        continue;
+      }
       auto* r = static_cast<GekkoNetResult*>(std::malloc(sizeof(GekkoNetResult)));
       r->addr.size = 1;
       r->addr.data = std::malloc(1);
@@ -126,7 +156,10 @@ GekkoNetResult** AdapterReceive(int* length) {
   return c->results.data();
 }
 
-void AdapterFree(void* p) { std::free(p); }
+void AdapterFree(void* p) {
+  if (g_current && g_current->reuse) return;  // a ReceiveSlot's: the slots are the session's
+  std::free(p);
+}
 }  // namespace
 
 Session::Session() : impl_(new SessionImpl) {}
@@ -141,6 +174,7 @@ bool Session::Create(const Config& config, Send send, Receive receive) {
   im = SessionImpl();
   im.send = std::move(send);
   im.receive = std::move(receive);
+  im.reuse = net::DirectNetEnabled();
   im.adapter = GekkoNetAdapter{AdapterSend, AdapterReceive, AdapterFree};
   Scope scope(&im);
   if (!gekko_create(&im.s, GekkoGameSession)) return false;

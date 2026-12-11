@@ -36,6 +36,7 @@
 #include <thread>
 #include <utility>
 
+#include "np_direct.h"
 #include "np_spsc.h"
 
 #if defined(_WIN32) && !defined(SIO_UDP_CONNRESET)
@@ -156,6 +157,9 @@ constexpr uint32_t kStunRetryMs = 500;     // DOA2U STUN_RETRY_MS
 constexpr int kRecvBuffer = 2048;          // > wire::kMaxDatagram, so a 1,401-byte datagram reaches wire::Decode
 constexpr int kSocketBuffer = 1 << 20;     // SO_RCVBUF / SO_SNDBUF: a burst of a full ring fits
 constexpr int kMaxReceivesPerLoop = 4096;  // the loop still ticks under a flood
+constexpr int kMaxDirectSkips = 64;        // datagrams one PopGekko may read without finding a payload, then it gives up
+constexpr size_t kMaxDeferred = 256;       // datagrams read by the game thread and waiting for the I/O thread
+constexpr int kDirectSpins = 50;           // tries (with a yield) for recv_mu on the game thread: tens of us at most
 
 // The STUN servers are resolved on a helper thread (DOA2U stun_resolve_thread): a DNS lookup can take seconds and must
 // not hold the I/O thread or Stop. The thread is detached; this shared state outlives whichever side ends first.
@@ -209,7 +213,7 @@ struct Transport::Impl {
 
   SOCKET sock = INVALID_SOCKET;
 #if defined(_WIN32)
-  WSAEVENT sock_event = WSA_INVALID_EVENT;
+  HANDLE sock_event = nullptr;  // manual-reset, made with the Transport: gekko_readable() outlives the socket
   HANDLE wake = nullptr;     // auto-reset: PushGekko (a packet to send) and Stop
   HANDLE arrived = nullptr;  // auto-reset: gekko_arrived()
   HANDLE timer = nullptr;    // high-resolution waitable timer: the next 5 ms tick or held datagram (nullptr: 5 ms timeout)
@@ -233,7 +237,16 @@ struct Transport::Impl {
   rules::Endpoint peer;
   uint32_t token = 0;
 
-  mutable std::mutex stats_mu;  // the I/O thread writes, any thread reads
+  // Direct GekkoNet I/O (np_transport.h, top). `direct` is set before the I/O thread starts and never changes.
+  bool direct = false;
+  std::mutex direct_mu;                  // the game thread's direct calls, and Start / Stop opening and closing them
+  std::atomic<bool> direct_open{false};  // the socket may be used directly: read again under direct_mu before each use
+  std::atomic<uint32_t> direct_sent{0}, direct_received{0};
+  std::vector<uint8_t> direct_buf;       // the game thread's receive buffer (under direct_mu)
+  std::mutex recv_mu;                    // recvfrom and where the datagram goes (only when `direct`)
+  std::deque<std::pair<rules::Endpoint, std::vector<uint8_t>>> deferred;  // game thread -> I/O thread, under recv_mu
+
+  mutable std::mutex stats_mu;  // the I/O thread and the game thread's direct calls write, any thread reads
   Stats st;
   std::atomic<uint32_t> queue_full{0}, wrong_thread{0};
 
@@ -319,6 +332,12 @@ struct Transport::Impl {
     }
   }
 
+  enum class Recv : uint8_t { kGot, kSkip, kNone };  // a datagram; one refused or an ICMP report; nothing queued
+  Recv ReceiveOne(std::vector<uint8_t>& buf, rules::Endpoint* from, size_t* n);
+  bool AcceptGekko(const rules::Endpoint& from, const wire::Packet& pk);
+  bool DirectSend(std::span<const uint8_t> payload);
+  bool DirectReceive(std::vector<uint8_t>* payload);
+
   void Run();
   void WaitForWork();
   void ReceiveAll(std::vector<uint8_t>& buf);
@@ -342,6 +361,7 @@ struct Transport::Impl {
 void Transport::Impl::Run() {
   io_tid = GetCurrentThreadId();
   Log("[doa4][NET] transport started on port " + std::to_string(port.load()));
+  Log(std::string("[doa4][NET] direct GekkoNet I/O on the game thread: ") + (direct ? "on" : "off"));
   if (config.wifi_streaming) WifiOn();
   std::vector<uint8_t> buf(kRecvBuffer);
   next_tick_us = NowUs();
@@ -378,7 +398,7 @@ void Transport::Impl::WaitForWork() {
   }
   WaitForMultipleObjects(n_waits, waits, FALSE, timeout);
   if (stop.load()) return;
-  WSAResetEvent(sock_event);  // before the drain: a datagram arriving during it sets the event again
+  ResetEvent(sock_event);  // before the drain: a datagram arriving during it sets the event again
 }
 #else
 // ppoll's timeout is in nanoseconds on Linux's high-resolution timers, so no separate timer is needed for the 5 ms tick
@@ -442,36 +462,75 @@ void Transport::Impl::WifiOn() { Log("[doa4][NET] Wi-Fi media streaming mode is 
 void Transport::Impl::WifiOff() {}
 #endif
 
+// One recvfrom on the non-blocking socket: the I/O thread, or (direct) whichever thread holds recv_mu.
+Transport::Impl::Recv Transport::Impl::ReceiveOne(std::vector<uint8_t>& buf, rules::Endpoint* from, size_t* size) {
+  sockaddr_in a{};
+#if defined(_WIN32)
+  int fl = sizeof a;
+  const int n = recvfrom(sock, reinterpret_cast<char*>(buf.data()), int(buf.size()), 0, reinterpret_cast<sockaddr*>(&a), &fl);
+  if (n == SOCKET_ERROR) {
+    const int e = WSAGetLastError();
+    if (e == WSAEMSGSIZE) {  // longer than the buffer (and so than kMaxDatagram): cut by the stack, refused here
+      CountDrop(wire::Drop::kTooLarge);
+      return Recv::kSkip;
+    }
+    if (e == WSAECONNRESET || e == WSAENETRESET) return Recv::kSkip;  // an ICMP report; SIO_UDP_CONNRESET keeps them rare
+    return Recv::kNone;                                               // WSAEWOULDBLOCK: nothing more queued
+  }
+#else
+  socklen_t fl = sizeof a;
+  // MSG_TRUNC: n is the datagram's real length, so one longer than the buffer is seen (Winsock's WSAEMSGSIZE)
+  const ssize_t n = recvfrom(sock, buf.data(), buf.size(), MSG_TRUNC | MSG_DONTWAIT, reinterpret_cast<sockaddr*>(&a), &fl);
+  if (n < 0) {
+    if (errno == ECONNREFUSED || errno == EINTR) return Recv::kSkip;  // an ICMP report on the socket, or a signal
+    return Recv::kNone;                                               // EAGAIN / EWOULDBLOCK: nothing more queued
+  }
+  if (size_t(n) > buf.size()) {
+    CountDrop(wire::Drop::kTooLarge);
+    return Recv::kSkip;
+  }
+#endif
+  *from = EndpointOf(a);
+  *size = size_t(n);
+  return Recv::kGot;
+}
+
 void Transport::Impl::ReceiveAll(std::vector<uint8_t>& buf) {
   bool arrived_any = false;
   for (int i = 0; i < kMaxReceivesPerLoop; ++i) {
-    sockaddr_in from{};
-#if defined(_WIN32)
-    int fl = sizeof from;
-    const int n = recvfrom(sock, reinterpret_cast<char*>(buf.data()), int(buf.size()), 0, reinterpret_cast<sockaddr*>(&from), &fl);
-    if (n == SOCKET_ERROR) {
-      const int e = WSAGetLastError();
-      if (e == WSAEMSGSIZE) {  // longer than the buffer (and so than kMaxDatagram): cut by the stack, refused here
-        CountDrop(wire::Drop::kTooLarge);
-        continue;
-      }
-      if (e == WSAECONNRESET || e == WSAENETRESET) continue;  // an ICMP report; SIO_UDP_CONNRESET keeps them rare
-      break;                                                  // WSAEWOULDBLOCK: nothing more queued
-    }
-#else
-    socklen_t fl = sizeof from;
-    // MSG_TRUNC: n is the datagram's real length, so one longer than the buffer is seen (Winsock's WSAEMSGSIZE)
-    const ssize_t n = recvfrom(sock, buf.data(), buf.size(), MSG_TRUNC, reinterpret_cast<sockaddr*>(&from), &fl);
-    if (n < 0) {
-      if (errno == ECONNREFUSED || errno == EINTR) continue;  // an ICMP report on the socket, or a signal
-      break;                                                  // EAGAIN: nothing more queued
-    }
-    if (size_t(n) > buf.size()) {
-      CountDrop(wire::Drop::kTooLarge);
+    rules::Endpoint from;
+    size_t n = 0;
+    if (!direct) {
+      const Recv r = ReceiveOne(buf, &from, &n);
+      if (r == Recv::kNone) break;
+      if (r == Recv::kGot) Handle(from, std::span<const uint8_t>(buf.data(), n), &arrived_any);
       continue;
     }
-#endif
-    Handle(EndpointOf(from), std::span<const uint8_t>(buf.data(), size_t(n)), &arrived_any);
+    // Direct: the game thread may be reading too. What it read for this thread came off the socket first, so it goes
+    // first. A kGekko payload reaches the ring before the lock is released; the rest is handled without the lock.
+    std::unique_lock<std::mutex> lock(recv_mu);
+    if (!deferred.empty()) {
+      const auto d = std::move(deferred.front());
+      deferred.pop_front();
+      lock.unlock();
+      Handle(d.first, d.second, &arrived_any);
+      continue;
+    }
+    const Recv r = ReceiveOne(buf, &from, &n);
+    if (r == Recv::kNone) break;
+    if (r == Recv::kSkip) continue;
+    const std::span<const uint8_t> d(buf.data(), n);
+    wire::Packet pk;
+    if (wire::Decode(d, &pk) == wire::Drop::kNone && pk.type == wire::Type::kGekko) {
+      if (!AcceptGekko(from, pk)) continue;
+      if (in.Emplace([&pk](std::vector<uint8_t>& slot) { slot.assign(pk.body.begin(), pk.body.end()); }))
+        arrived_any = true;
+      else
+        ++queue_full;
+      continue;
+    }
+    lock.unlock();
+    Handle(from, d, &arrived_any);
   }
   if (arrived_any) SignalEvent(arrived);
 }
@@ -496,6 +555,16 @@ void Transport::Impl::Handle(const rules::Endpoint& from, std::span<const uint8_
     if (owner->on_packet) owner->on_packet(from, pk);
     return;
   }
+  if (!AcceptGekko(from, pk)) return;
+  if (!in.Push(std::vector<uint8_t>(pk.body.begin(), pk.body.end()))) {
+    ++queue_full;
+    return;
+  }
+  *arrived_any = true;
+}
+
+// The kGekko filter, the same for both readers: from the peer, with its token; a refusal is counted here.
+bool Transport::Impl::AcceptGekko(const rules::Endpoint& from, const wire::Packet& pk) {
   bool has, source_ok, token_ok;
   {
     std::lock_guard<std::mutex> lock(peer_mu);
@@ -506,31 +575,99 @@ void Transport::Impl::Handle(const rules::Endpoint& from, std::span<const uint8_
   if (!has) {  // carry 2h: before SetPeer (session start), counted apart from the drops
     std::lock_guard<std::mutex> lock(stats_mu);
     ++st.gekko_early;
-    return;
+    return false;
   }
   if (!source_ok) {
     CountDrop(wire::Drop::kSource);
-    return;
+    return false;
   }
   if (!token_ok) {
     CountDrop(wire::Drop::kToken);
-    return;
+    return false;
   }
-  if (!in.Push(std::vector<uint8_t>(pk.body.begin(), pk.body.end()))) {
-    ++queue_full;
-    return;
+  return true;
+}
+
+// ---- direct GekkoNet I/O, game thread (np_transport.h, top) ----
+
+// True when the payload was dealt with here (sent, or discarded as the I/O thread discards); false: use the ring.
+bool Transport::Impl::DirectSend(std::span<const uint8_t> payload) {
+  if (!direct_open.load(std::memory_order_acquire)) return false;
+  std::lock_guard<std::mutex> open(direct_mu);
+  if (!direct_open.load(std::memory_order_relaxed)) return false;
+  bool has;
+  rules::Endpoint to;
+  uint32_t tok;
+  {
+    std::lock_guard<std::mutex> lock(peer_mu);
+    has = has_peer;
+    to = peer;
+    tok = token;
   }
-  *arrived_any = true;
+  if (!has) return true;  // no peer: discarded
+  std::array<uint8_t, wire::kMaxDatagram> d;
+  const size_t n = wire::EncodeTo(wire::Type::kGekko, tok, payload, d);
+  if (n == 0) return true;  // too long for one datagram: discarded
+  // A refusal (a full send buffer) is a lost datagram, as RawSend's on the I/O thread: GekkoNet sends again.
+  const sockaddr_in a = SockOf(to);
+  sendto(sock, reinterpret_cast<const char*>(d.data()), int(n), 0, reinterpret_cast<const sockaddr*>(&a), sizeof a);
+  direct_sent.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
+// Called with the inbound ring seen empty. False: nothing for the game thread now.
+bool Transport::Impl::DirectReceive(std::vector<uint8_t>* payload) {
+  if (!direct_open.load(std::memory_order_acquire)) return false;
+  std::lock_guard<std::mutex> open(direct_mu);
+  if (!direct_open.load(std::memory_order_relaxed)) return false;
+  std::unique_lock<std::mutex> lock(recv_mu, std::defer_lock);
+  // The I/O thread holds it for one datagram. Still taken after the spin: that thread has the next datagram in hand,
+  // and gekko_arrived follows.
+  for (int i = 0; !lock.try_lock(); ++i) {
+    if (i == kDirectSpins) return false;
+    std::this_thread::yield();
+  }
+  if (in.PopSwap(payload)) return true;  // what the I/O thread read before this lock came first
+#if defined(_WIN32)
+  // Before the reads, as the I/O thread does: what arrives from here on sets it again, and so does a recvfrom that
+  // leaves datagrams queued (WSAEventSelect: FD_READ is level-triggered, re-enabled by recvfrom). The I/O thread is
+  // either already released by the event or finds the socket empty.
+  ResetEvent(sock_event);
+#endif
+  bool handed_over = false, got = false;
+  for (int i = 0; i < kMaxDirectSkips && deferred.size() < kMaxDeferred; ++i) {
+    rules::Endpoint from;
+    size_t n = 0;
+    const Recv r = ReceiveOne(direct_buf, &from, &n);
+    if (r == Recv::kNone) break;
+    if (r == Recv::kSkip) continue;
+    const std::span<const uint8_t> d(direct_buf.data(), n);
+    wire::Packet pk;
+    if (wire::Decode(d, &pk) != wire::Drop::kNone || pk.type != wire::Type::kGekko) {
+      deferred.emplace_back(from, std::vector<uint8_t>(d.begin(), d.end()));  // the I/O thread's, unread here
+      handed_over = true;
+      continue;
+    }
+    if (!AcceptGekko(from, pk)) continue;
+    payload->assign(pk.body.begin(), pk.body.end());
+    direct_received.fetch_add(1, std::memory_order_relaxed);
+    got = true;
+    break;
+  }
+  lock.unlock();
+  if (handed_over) SignalEvent(wake);
+  return got;
 }
 
 void Transport::Impl::DrainOutbound() {
   {  // the carrier's queue first, peer or no peer (it never depends on the kGekko peer)
-    std::deque<std::pair<rules::Endpoint, std::vector<uint8_t>>> q;
-    {
-      std::lock_guard<std::mutex> lock(carrier_mu);
+    std::unique_lock<std::mutex> lock(carrier_mu);
+    if (!carrier_out.empty()) {  // asked first: the MSVC library's empty deque allocates, and this runs on every wake-up
+      std::deque<std::pair<rules::Endpoint, std::vector<uint8_t>>> q;
       q.swap(carrier_out);
+      lock.unlock();
+      for (auto& [to, bytes] : q) SendOut(SockOf(to), std::move(bytes));
     }
-    for (auto& [to, bytes] : q) SendOut(SockOf(to), std::move(bytes));
   }
   bool has;
   rules::Endpoint to;
@@ -543,7 +680,9 @@ void Transport::Impl::DrainOutbound() {
   }
   const sockaddr_in addr = SockOf(to);
   std::vector<uint8_t> p;
-  while (out.Pop(&p)) {
+  // At most one ringful per loop: a game thread that pushes without a pause (Stop has just closed the direct route) must
+  // not hold this thread here. What is left was signalled on `wake`, so the next loop comes at once.
+  for (size_t i = 0; i < kGekkoQueue && out.Pop(&p); ++i) {
     if (!has) continue;  // no peer: discarded
     std::vector<uint8_t> d = wire::Encode(wire::Type::kGekko, tok, p);
     if (d.empty()) continue;  // too long for one datagram: discarded
@@ -652,10 +791,6 @@ void Transport::Impl::Close() {
     sock = INVALID_SOCKET;
   }
 #if defined(_WIN32)
-  if (sock_event != WSA_INVALID_EVENT) {
-    WSACloseEvent(sock_event);
-    sock_event = WSA_INVALID_EVENT;
-  }
   if (timer) {
     CloseHandle(timer);
     timer = nullptr;
@@ -675,6 +810,7 @@ Transport::Transport() : impl_(std::make_unique<Impl>()) {
 #if defined(_WIN32)
   impl_->wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   impl_->arrived = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  impl_->sock_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);  // what WSACreateEvent makes
 #else
   impl_->wake = posix::CreateEvent();
   impl_->arrived = posix::CreateEvent();
@@ -686,6 +822,7 @@ Transport::~Transport() {
 #if defined(_WIN32)
   if (impl_->wake) CloseHandle(impl_->wake);
   if (impl_->arrived) CloseHandle(impl_->arrived);
+  if (impl_->sock_event) CloseHandle(impl_->sock_event);
 #else
   if (impl_->wake >= 0) close(impl_->wake);
   if (impl_->arrived >= 0) close(impl_->arrived);
@@ -704,7 +841,7 @@ bool Transport::Start(const Config& config, Log log, std::string* error) {
     return false;
   }
 #if defined(_WIN32)
-  if (!m.wake || !m.arrived) return fail("could not create the transport's events");
+  if (!m.wake || !m.arrived || !m.sock_event) return fail("could not create the transport's events");
 #else
   if (m.wake < 0 || m.arrived < 0) return fail("could not create the transport's events");
 #endif
@@ -719,6 +856,9 @@ bool Transport::Start(const Config& config, Log log, std::string* error) {
     if (!sim::Parse(config.sim, &m.sim)) return fail("bad DOA4_NP_SIM \"" + config.sim + "\" (expected delay_ms,jitter_ms,loss_pct)");
     m.sim_on = true;
   }
+  // The simulator's draws and the drop list's indices belong to the I/O thread: with either, everything goes its way.
+  m.direct = config.direct && DirectNetEnabled() && !m.sim_on && config.sim_drop.empty();
+  m.direct_buf.resize(kRecvBuffer);
 #if defined(_WIN32)
   WSADATA w;
   if (WSAStartup(MAKEWORD(2, 2), &w) != 0) return fail("WSAStartup failed");
@@ -785,8 +925,7 @@ bool Transport::Start(const Config& config, Log log, std::string* error) {
     setsockopt(m.sock, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&on), sizeof on);
   }
 #if defined(_WIN32)
-  m.sock_event = WSACreateEvent();
-  if (m.sock_event == WSA_INVALID_EVENT || WSAEventSelect(m.sock, m.sock_event, FD_READ) != 0)  // also makes it non-blocking
+  if (WSAEventSelect(m.sock, m.sock_event, FD_READ) != 0)  // also makes it non-blocking
     return fail("WSAEventSelect failed (WSA error " + std::to_string(WSAGetLastError()) + ")");
 #else
   if (fcntl(m.sock, F_SETFL, fcntl(m.sock, F_GETFL) | O_NONBLOCK) != 0)
@@ -818,12 +957,20 @@ bool Transport::Start(const Config& config, Log log, std::string* error) {
     return fail("could not start the transport thread");
   }
   m.started = m.running = true;
+  if (m.direct) {
+    std::lock_guard<std::mutex> lock(m.direct_mu);
+    m.direct_open = true;
+  }
   return true;
 }
 
 void Transport::Stop() {
   Impl& m = *impl_;
   if (!m.running) return;
+  // The flag first, without the lock: a game thread calling without a pause would otherwise take the (unfair) lock again
+  // and again before this thread gets it. Then the lock, once: a direct call in progress has ended when it is taken.
+  m.direct_open = false;
+  { std::lock_guard<std::mutex> lock(m.direct_mu); }
   m.stop = true;
   SignalEvent(m.wake);
   if (m.thread.joinable()) m.thread.join();
@@ -872,8 +1019,13 @@ void Transport::ClearPeer() {
   impl_->has_peer = false;
 }
 
+bool Transport::PushGekko(std::span<const uint8_t> payload) {
+  return impl_->DirectSend(payload) || PushGekko(std::vector<uint8_t>(payload.begin(), payload.end()));
+}
+
 bool Transport::PushGekko(std::vector<uint8_t> payload) {
   Impl& m = *impl_;
+  if (m.DirectSend(payload)) return true;
   if (!m.out.Push(std::move(payload))) {
     ++m.queue_full;
     return false;
@@ -900,12 +1052,21 @@ bool Transport::PushCarrier(const rules::Endpoint& to, std::vector<uint8_t> data
   return true;
 }
 
-bool Transport::PopGekko(std::vector<uint8_t>* payload) { return impl_->in.Pop(payload); }
+bool Transport::PopGekko(std::vector<uint8_t>* payload) {
+  Impl& m = *impl_;
+  if (!m.direct) return m.in.Pop(payload);
+  return m.in.PopSwap(payload) || m.DirectReceive(payload);
+}
 
 #if defined(_WIN32)
 void* Transport::gekko_arrived() const { return impl_->arrived; }
+void* Transport::gekko_readable() const { return impl_->direct_open.load() ? impl_->sock_event : nullptr; }
 #else
 int Transport::gekko_arrived() const { return impl_->arrived; }
+int Transport::gekko_readable() const {
+  std::lock_guard<std::mutex> lock(impl_->direct_mu);  // Stop closes the socket after it clears direct_open
+  return impl_->direct_open.load() ? impl_->sock : -1;
+}
 #endif
 
 Stats Transport::stats() const {
@@ -917,6 +1078,8 @@ Stats Transport::stats() const {
   s.queue_full = impl_->queue_full.load();
   s.wrong_thread = impl_->wrong_thread.load();
   s.carrier_refused = impl_->carrier_refused.load();
+  s.direct_sent = impl_->direct_sent.load();
+  s.direct_received = impl_->direct_received.load();
   return s;
 }
 

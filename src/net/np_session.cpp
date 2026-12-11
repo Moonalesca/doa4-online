@@ -1216,7 +1216,8 @@ void LogNetStats(State& s, const std::string& when) {
     line += " transport discards " + std::to_string(dropped) + (reasons.empty() ? "" : " (by reason" + reasons + ")") +
             ", queue_full " + std::to_string(ts.queue_full) + ", wrong_thread " + std::to_string(ts.wrong_thread) +
             ", gekko_early " + std::to_string(ts.gekko_early) + ", sim dropped " + std::to_string(ts.sim_dropped) +
-            " delayed " + std::to_string(ts.sim_delayed) + " drop hits " + std::to_string(ts.sim_drop_hits);
+            " delayed " + std::to_string(ts.sim_delayed) + " drop hits " + std::to_string(ts.sim_drop_hits) +
+            ", direct sent " + std::to_string(ts.direct_sent) + " received " + std::to_string(ts.direct_received);
   }
   if (s.gk) line += ", sync responses dropped " + std::to_string(s.gk->sync_responses_dropped());
   Log(line);
@@ -1372,7 +1373,7 @@ bool CreateLive(State& s) {
         }
         st.last_tx_us = now;
         NotePacket(st, true, uint32_t(payload.size()), payload.data());
-        t->PushGekko(std::vector<uint8_t>(payload.begin(), payload.end()));
+        t->PushGekko(payload);
       },
       [t](std::vector<uint8_t>* payload) {
         if (!t->PopGekko(payload)) return false;
@@ -1400,14 +1401,15 @@ bool CreateLive(State& s) {
   clock.now_us = [] { return uint64_t(Now(S())); };
 #if defined(_WIN32)
   HANDLE arrived = t->gekko_arrived();
-  clock.wait_packet = [arrived](uint32_t max_ms) {
+  clock.wait_packet = [t, arrived](uint32_t max_ms) {
     State& st = S();
     LARGE_INTEGER due;
     due.QuadPart = -int64_t(max_ms) * 10000;
     SetWaitableTimer(st.timer, &due, 0, nullptr, nullptr, FALSE);
-    HANDLE hs[2] = {arrived, st.timer};
+    // With direct GekkoNet I/O the socket itself ends the wait (np_transport.h gekko_readable), not only the I/O thread.
+    HANDLE hs[3] = {arrived, st.timer, t->gekko_readable()};
     if (arrived) {
-      WaitForMultipleObjects(2, hs, FALSE, max_ms + 100);
+      WaitForMultipleObjects(hs[2] ? 3 : 2, hs, FALSE, max_ms + 100);
     } else {
       WaitForSingleObject(st.timer, max_ms + 100);
     }
@@ -1423,10 +1425,11 @@ bool CreateLive(State& s) {
 #else
   // Linux sleeps and poll timeouts run on high-resolution timers, so no timer object is needed.
   const int arrived = t->gekko_arrived();
-  clock.wait_packet = [arrived](uint32_t max_ms) {
+  clock.wait_packet = [t, arrived](uint32_t max_ms) {
     const timespec timeout{time_t(max_ms / 1000), long(max_ms % 1000) * 1000000};
-    pollfd w{arrived, POLLIN, 0};
-    if (ppoll(&w, 1, &timeout, nullptr) > 0) posix::Consume(arrived);  // auto-reset, as the Windows wait
+    // The socket beside the event, as the Windows wait (gekko_readable: -1 = off, which ppoll skips).
+    pollfd w[2] = {{arrived, POLLIN, 0}, {t->gekko_readable(), POLLIN, 0}};
+    if (ppoll(w, 2, &timeout, nullptr) > 0 && (w[0].revents & POLLIN)) posix::Consume(arrived);  // auto-reset
   };
   clock.sleep_precise = [](uint32_t us) {
     const timespec duration{time_t(us / 1000000), long(us % 1000000) * 1000};

@@ -1,10 +1,24 @@
 // src/net/np_transport.h - one UDP socket and the thread that owns it (spec 3.1, 5). Winsock; no SDK.
 //
-// Threads and ownership: the socket, the STUN state, the simulator and every on_packet / on_tick call belong to the
-// I/O thread that Start creates. PushGekko is called only by the game thread (the one producer of the outbound ring)
-// and drained only by the I/O thread; PopGekko the reverse (the I/O thread produces, the game thread consumes). The
-// game-thread side makes no system call except SetEvent (PushGekko wakes the I/O thread so the packet leaves at once).
-// SetPeer / ClearPeer / stats() may be called from any thread: they work under a mutex and make no socket call.
+// Threads and ownership: the STUN state, the simulator and every on_packet / on_tick call belong to the I/O thread that
+// Start creates. PushGekko and PopGekko are called only by the game thread. SetPeer / ClearPeer / stats() may be called
+// from any thread: they work under a mutex and make no socket call.
+//
+// Direct GekkoNet I/O (hot paths U8 / N3; on unless DOA4_DIRECT_NET=0, Config::direct is false or a simulator switch is
+// set; np_direct.h). A kGekko payload then needs no thread hop: PushGekko calls sendto itself, and PopGekko, once the
+// inbound ring is empty, reads the socket itself. The I/O thread goes on receiving as before, so a game thread that is
+// busy elsewhere loses nothing to a full socket buffer. The wire bytes and the filter are the same on both routes.
+//   - recv_mu (one datagram at a time) covers recvfrom AND where the payload goes, so the two readers cannot reorder
+//     payloads: the game thread empties the ring under it before it reads the socket. It never blocks on recv_mu: a
+//     bounded spin, then it leaves the datagram to the I/O thread, which signals gekko_arrived.
+//   - a datagram that is not a well-formed kGekko packet (lobby, STUN, carrier, garbage) is never handled on the game
+//     thread: it is handed to the I/O thread (Impl::deferred), in order. A full hand-over queue stops the game thread's
+//     reading; nothing is dropped for it.
+//   - direct_mu (game thread and Stop only, never the I/O thread) keeps the socket open under a direct call. Before
+//     Start has finished and after Stop, both calls use only the rings, as with the switch off.
+//   Lock order: direct_mu, recv_mu, then peer_mu or stats_mu. No callback and no log call runs under any of them.
+// Off: the game-thread side makes no system call except SetEvent (PushGekko wakes the I/O thread, which sends), the
+// outbound ring's producer is the game thread and its consumer the I/O thread, the inbound ring the reverse.
 //
 // Receive path (I/O thread, every datagram): an answer to this socket's current STUN request (rules::StunMapped) from
 // one of the STUN servers is consumed; anything else goes through wire::Decode, and a refusal is counted in
@@ -64,6 +78,8 @@ struct Config {
   // byte for byte). False (the room carrier, real online M1, ruling R93): the line keeps the server count and the NAT
   // class and says ", mapped address not logged" in place of the address (", no mapped address" when there is none).
   bool log_mapped = true;
+  // Direct GekkoNet I/O on the game thread (top of this file). False turns it off like DOA4_DIRECT_NET=0 does.
+  bool direct = true;
 };
 
 struct Stats {
@@ -84,6 +100,8 @@ struct Stats {
   // PushCarrier refusals (real online M1, Task 13): the carrier queue held kCarrierQueue datagrams, or the datagram was
   // empty or longer than wire::kMaxDatagram. 0 in the released netplay (it never calls PushCarrier).
   uint32_t carrier_refused = 0;
+  // Direct GekkoNet I/O: kGekko datagrams the game thread sent and received itself; both 0 when it is off.
+  uint32_t direct_sent = 0, direct_received = 0;
 };
 
 // The network simulator (DOA4_NP_SIM, a test switch). It sits on the I/O thread's send path: every datagram the
@@ -156,15 +174,24 @@ class Transport {
   void SetPeer(const rules::Endpoint& peer, uint32_t token);
   void ClearPeer();
 
-  // ---- game thread side (lock-free, no syscall except SetEvent/WaitForSingleObject) ----
-  // Wrapped as kGekko with the peer's token by the I/O thread. False when the outbound ring is full (queue_full).
-  // A payload the I/O thread drains while no peer is set, or one too long for a datagram, is discarded.
+  // ---- game thread side ----
+  // Wrapped as kGekko with the peer's token and sent (direct), or queued for the I/O thread to send. False when the
+  // outbound ring is full (queue_full; never when direct). A payload sent (direct) or drained by the I/O thread while
+  // no peer is set, or one too long for a datagram, is discarded.
   bool PushGekko(std::vector<uint8_t> payload);
+  bool PushGekko(std::span<const uint8_t> payload);  // allocates nothing when direct
+  // The next payload from the peer, in the order the datagrams were read. *payload's storage is reused.
   bool PopGekko(std::vector<uint8_t>* payload);
 #if defined(_WIN32)
-  void* gekko_arrived() const;                   // HANDLE of an auto-reset event, set when PopGekko has data
+  void* gekko_arrived() const;                   // HANDLE of an auto-reset event, set when the inbound ring has data
+  // A second thing to wait on beside gekko_arrived: set while the socket has a datagram PopGekko could read itself, so
+  // the waiting game thread is woken by the network, not by the I/O thread. A manual-reset event that PopGekko and the
+  // I/O thread reset: never reset it, and call PopGekko after the wait. nullptr when direct I/O is off. A wake-up with
+  // nothing for PopGekko is normal. The handle stays valid as long as the Transport; ask again for every wait.
+  void* gekko_readable() const;
 #else
-  int gekko_arrived() const;                     // eventfd, readable when PopGekko has data (posix::Consume resets it)
+  int gekko_arrived() const;                     // eventfd, readable when the inbound ring has data (posix::Consume resets it)
+  int gekko_readable() const;                    // the socket, to poll beside gekko_arrived (never read it); -1 when off
 #endif
 
   Stats stats() const;  // any thread (atomics / a snapshot under a mutex)
