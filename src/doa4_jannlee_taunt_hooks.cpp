@@ -9,6 +9,7 @@
 
 #include "doa4_jannlee_taunt.h"
 #include "generated/default/dead_or_alive_4_funcs.h"
+#include "rollback/rb_announce.h"
 
 extern "C" {
 REX_EXTERN(__imp__sub_823FB900);
@@ -23,7 +24,7 @@ REX_HOOK_RAW(sub_823FB900) {
   const uint32_t pack_addr = ctx.r3.u32;
   doa4::GuestBytes guest;
   guest.read = [base](uint32_t addr) { return base[addr]; };
-  guest.write = [base](uint32_t addr, uint8_t value) { base[addr] = value; };
+  guest.write = [base](uint32_t addr, uint8_t value) { DOA4_RB_ANNOUNCE(base + addr, 1); base[addr] = value; };
 
   const bool is_janlee =
       doa4::jannlee_taunt::GlobalPatcher().ready() &&

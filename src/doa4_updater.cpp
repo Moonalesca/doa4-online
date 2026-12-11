@@ -775,7 +775,7 @@ bool ValidLinuxUpdateFileName(std::string_view name) {
       return false;
   }
   if (name.find("..") != std::string_view::npos) return false;
-  if (name == "dead_or_alive_4") return true;
+  if (name == "dead_or_alive_4" || name == "dead_or_alive_4_rb") return true;
   if (name.find(".so") == std::string_view::npos) return false;
   for (std::string_view prefix : {"librex", "libSDL3", "libTracyClient", "libc++", "libunwind"}) {
     if (name.size() >= prefix.size() && name.compare(0, prefix.size(), prefix) == 0) return true;
@@ -998,6 +998,10 @@ std::string VerifyAndSwap(const fs::path& dir, const fs::path& staging, std::str
 #if !defined(_WIN32)
   if (platform == Platform::kLinux) {
     chmod((staging / "dead_or_alive_4").c_str(), 0755);
+    std::error_code rb_ec;
+    if (fs::is_regular_file(staging / "dead_or_alive_4_rb", rb_ec)) {
+      chmod((staging / "dead_or_alive_4_rb").c_str(), 0755);
+    }
   }
 #endif
   // On Linux, also swap valid intra-dir .so SONAME symlinks (e.g. libSDL3.so -> libSDL3.so.0 -> libSDL3.so.0.2.0)
@@ -1013,7 +1017,7 @@ std::string VerifyAndSwap(const fs::path& dir, const fs::path& staging, std::str
         const fs::path target = fs::read_symlink(staging / cur, st_ec);
         if (st_ec || target.is_absolute() || target.has_parent_path()) return false;
         const std::string next = target.filename().string();
-        if (next == "dead_or_alive_4" || !ValidLinuxUpdateFileName(next)) return false;
+        if (next == "dead_or_alive_4" || next == "dead_or_alive_4_rb" || !ValidLinuxUpdateFileName(next)) return false;
         if (manifest_names.count(next) > 0) return true;
         const fs::file_status st = fs::symlink_status(staging / next, st_ec);
         if (st_ec || !fs::is_symlink(st)) return false;
@@ -1027,7 +1031,9 @@ std::string VerifyAndSwap(const fs::path& dir, const fs::path& staging, std::str
       std::error_code st_ec;
       if (!fs::is_symlink(fs::symlink_status(it->path(), st_ec)) || st_ec) continue;
       const std::string name = it->path().filename().string();
-      if (name == "dead_or_alive_4" || manifest_names.count(name) > 0 || !ValidLinuxUpdateFileName(name)) continue;
+      if (name == "dead_or_alive_4" || name == "dead_or_alive_4_rb" || manifest_names.count(name) > 0 ||
+          !ValidLinuxUpdateFileName(name))
+        continue;
       if (!resolves_to_verified_lib(name)) continue;
       symlinks.push_back(name);
     }

@@ -646,11 +646,26 @@ uint64_t ComputeBuildId(std::string* unreadable) {
     return id;
   }
 #endif
-  const std::filesystem::path exe = rex::platform::GetExecutablePath();
+  std::filesystem::path exe = rex::platform::GetExecutablePath();
   const std::filesystem::path dir = exe.parent_path();
+#if defined(DOA4_ROLLBACK)
+  // Option A dev builds: when dead_or_alive_4_rb(.exe) runs beside dead_or_alive_4(.exe), hash the sibling normal
+  // exe so both binaries share one build ID across the lobby -> rollback session handoff (release builds already
+  // share ReleaseBuildIdentityKey above).
+  {
+    const std::filesystem::path sibling = restart::SiblingNormalExe(exe);
+    std::error_code sib_ec;
+    if (!sibling.empty() && std::filesystem::is_regular_file(sibling, sib_ec)) {
+      exe = sibling;
+    }
+  }
+#endif
   std::vector<std::filesystem::path> files;
 #if defined(_WIN32)
-  for (int i = 1; i < doa4::updater::kFileCount; ++i) files.push_back(dir / doa4::updater::kFiles[i]);
+  for (int i = 1; i < doa4::updater::kFileCount; ++i) {
+    if (std::string_view(doa4::updater::kFiles[i]) == "dead_or_alive_4_rb.exe") continue;
+    files.push_back(dir / doa4::updater::kFiles[i]);
+  }
 #else
   std::error_code ec;
   std::filesystem::directory_iterator it(dir, ec);

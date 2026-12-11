@@ -31,7 +31,8 @@ namespace doa4::updater {
 // SHA256SUMS.txt first and installs every validated .exe/.dll listed in it, so future SDK module additions or renames
 // update cleanly without changing the updater.
 inline constexpr const char* kFiles[] = {
-    "dead_or_alive_4.exe",     "SDL3.dll",
+    "dead_or_alive_4.exe",     "dead_or_alive_4_rb.exe",
+    "SDL3.dll",
     "TracyClient.dll",         "rexapp.dll",
     "rexapu-sdl3.dll",         "rexapu.dll",
     "rexbase.dll",             "rexfilesystem.dll",
@@ -43,7 +44,7 @@ inline constexpr const char* kFiles[] = {
     "rexui.dll",               "rexxam.dll",
     "rexxbdm.dll",
 };
-inline constexpr int kFileCount = 21;
+inline constexpr int kFileCount = 22;
 inline constexpr const char* kRequiredAssets[] = {"dead_or_alive_4.exe", "rexapp.dll", "SHA256SUMS.txt"};
 inline constexpr size_t kMaxManifestFiles = 128;
 inline constexpr const char* kSumsName = "SHA256SUMS.txt";

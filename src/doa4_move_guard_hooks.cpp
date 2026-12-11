@@ -19,6 +19,7 @@
 #include <rex/ppc/hook.h>
 
 #include "doa4_move_guard.h"
+#include "rollback/rb_announce.h"
 #include "net/np_session.h"
 
 extern "C" {
@@ -153,7 +154,7 @@ REX_HOOK_RAW(sub_82322120) {
 REX_HOOK_RAW(sub_8250A7B0) {
   const uint32_t side = ctx.r3.u32;
   if (On() && mg::ClearStaleStageTransitionForTagEntry(
-                  GuestMem{base}, [base](uint32_t a, uint8_t v) { base[a] = v; }, side)) {
+                  GuestMem{base}, [base](uint32_t a, uint8_t v) { DOA4_RB_ANNOUNCE(base + a, 1); base[a] = v; }, side)) {
     static std::atomic<uint32_t> tag_lines{0};
     if (tag_lines.fetch_add(1, std::memory_order_relaxed) < kDetailLines) {
       REXLOG_WARN("[doa4][MOVEGUARD] tag-entry: cleared stale stage-transition state for side {} (caller {:#010x})",

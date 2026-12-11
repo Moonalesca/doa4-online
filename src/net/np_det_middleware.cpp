@@ -780,7 +780,8 @@ REX_HOOK_RAW(sub_824F0C60) {
   if (lr == kLimiterPollLr && g_limiter_sched && IsMainThread()) {
     // The loop compares the read against start + the request word, which it re-reads every pass: from the schedule
     // point on, report a value that reaches the word as it is NOW (so a request raised mid-loop cannot hold it).
-    bool ready = SteadyClock::now() >= g_sched_point;
+    const auto now = SteadyClock::now();
+    bool ready = now >= g_sched_point;
 #if defined(DOA4_ROLLBACK)
     if (doa4::rb::rewind::TheHold().Armed()) ready = true;
 #endif

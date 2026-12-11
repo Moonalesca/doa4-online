@@ -73,9 +73,9 @@ CLASSES = [
      b"REX_STORE_CHECK_ALIGNED(ea, 32); ", 1),
     ("store dcbzl", b"memset((void*)REX_RAW_ADDR(ea), 0, 128);",
      b"REX_STORE_CHECK_ALIGNED(ea, 128); ", 1),
-    ("store stwcx", b"ctx.cr0.eq = reinterpret_cast<std::atomic<u32>*>(REX_RAW_ADDR(ea))->compare_exchange_strong(",
+    ("store stwcx", b"cr0.eq = reinterpret_cast<std::atomic<u32>*>(REX_RAW_ADDR(ea))->compare_exchange_strong(",
      b"REX_STORE_CHECK_ALIGNED(ea, 4); ", 1),
-    ("store stdcx", b"ctx.cr0.eq = reinterpret_cast<std::atomic<u64>*>(REX_RAW_ADDR(ea))->compare_exchange_strong(",
+    ("store stdcx", b"cr0.eq = reinterpret_cast<std::atomic<u64>*>(REX_RAW_ADDR(ea))->compare_exchange_strong(",
      b"REX_STORE_CHECK_ALIGNED(ea, 8); ", 1),
     ("store stvlx", b"rex::ppc::simd::StoreVectorLeft(REX_RAW_ADDR(ea), ",
      b"REX_STORE_CHECK_ALIGNED(ea, 16); ", 1),
@@ -84,8 +84,8 @@ CLASSES = [
     ("store stvp", b"rex::ppc::simd::StoreVectorPair(REX_RAW_ADDR(ea), ea, REX_RAW_ADDR(temp.u32 & ~0xF), ",
      b"REX_STORE_CHECK_ALIGNED(ea, 16); REX_STORE_CHECK_ALIGNED(temp.u32 & ~0xF, 16); ", 2),
     ("load vector", b"simde_mm_store_si128((simde__m128i*)ctx.v", None, 1),
-    ("load reserved u32", b"ctx.reserved.u32 = *(u32*)REX_RAW_ADDR(ea);", None, 1),
-    ("load reserved u64", b"ctx.reserved.u64 = *(u64*)REX_RAW_ADDR(ea);", None, 1),
+    ("load reserved u32", b"reserved.u32 = *(u32*)REX_RAW_ADDR(ea);", None, 1),
+    ("load reserved u64", b"reserved.u64 = *(u64*)REX_RAW_ADDR(ea);", None, 1),
 ]
 INSERT = {k: ins for k, _, ins, _ in CLASSES if ins}
 PREFIX = {k: p for k, p, _, _ in CLASSES}
@@ -584,10 +584,15 @@ def patch_single_src_file(src_path, out_path, exp_raw, exp_stvx):
         if uses == 0:
             continue
         found_raw += 1
-        if ml[:1] != TAB or ml[1:2] == TAB:
+        if ml[:1] == TAB and ml[1:2] != TAB:
+            body = ml[1:]
+            tab_indented = True
+        elif ml[:2] == b"  " and ml[2:3] != b" ":
+            body = ml[2:]
+            tab_indented = False
+        else:
             problems.append(f"{name}:{i + 1}: REX_RAW_ADDR( line does not start with exactly one TAB")
             continue
-        body = ml[1:]
         hit = [k for k, p, _, _ in CLASSES if body.startswith(p)]
         if len(hit) != 1:
             if uses != 1:
@@ -596,6 +601,9 @@ def patch_single_src_file(src_path, out_path, exp_raw, exp_stvx):
                 problems.append(f"{name}:{i + 1}: REX_RAW_ADDR( line matches {'no class' if not hit else hit}")
             continue
         k = hit[0]
+        if not tab_indented and k in INSERT:
+            problems.append(f"{name}:{i + 1}: REX_RAW_ADDR( store line does not start with exactly one TAB")
+            continue
         if uses != USES[k]:
             problems.append(f"{name}:{i + 1}: line holds {uses} uses of REX_RAW_ADDR( (class {k} expects {USES[k]})")
             continue

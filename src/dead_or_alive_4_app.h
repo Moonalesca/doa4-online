@@ -1962,13 +1962,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
           [](const std::string& name) { return rex::cvar::Query<std::string>(name); });
     };
     p.worker_order = [] { return rex::cvar::Query<std::string>("netplay_worker_order"); };
-#if defined(DOA4_ROLLBACK)
-    p.rollback_supported = true;
-    p.rollback_window = [] { return ResolveHostRollbackWindow(); };
-#else
-    p.rollback_supported = false;
-    p.rollback_window = [] { return uint8_t(0); };
-#endif
+    p.rollback_supported = RollbackAvailable();
+    p.rollback_window = [avail = p.rollback_supported] {
+      return avail ? ResolveHostRollbackWindow() : uint8_t(0);
+    };
     const std::filesystem::path real = user_data_;
     p.save_files = [real](std::string* error) {
       std::vector<doa4::np::handoff::File> files = SaveFilesOf(real, error);
@@ -2309,7 +2306,16 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     });
   }
 
+  // Option A: rollback is available when already running the rollback exe or when sibling dead_or_alive_4_rb(.exe)
+  // exists beside the running normal exe.
+  static bool RollbackAvailable() {
 #if defined(DOA4_ROLLBACK)
+    return true;
+#else
+    return doa4::np::restart::HasSiblingRollbackExe();
+#endif
+  }
+
   // M3: resolve host's rollback window (0..8) once when building the v5 hand-off.
   // Env overrides (DOA4_RB_ONLINE=0 -> 0; DOA4_RB_ONLINE=1 -> DOA4_RB_WINDOW default 8) win over cvars so existing
   // loopback harnesses work unchanged; otherwise follow Online tab cvars (netplay_rollback / netplay_rollback_window).
@@ -2345,7 +2351,6 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                                  int32_t(doa4::np::handoff::kMaxRollbackWindow));
     return uint8_t(w);
   }
-#endif
 
   // The Online tab (Task 14) or the first np_ctl.on: the lobby, created once.
   void EnsureLobby() {
@@ -2391,9 +2396,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       in.lobby_open = true;
     }
     in.in_session = InOnlineSession();
-#if defined(DOA4_ROLLBACK)
-    in.rollback_supported = true;
-#endif
+    in.rollback_supported = RollbackAvailable();
     if (in.in_session) {
       const doa4::np::NetTiming t = doa4::np::LastTiming();
       in.frame = t.frame;

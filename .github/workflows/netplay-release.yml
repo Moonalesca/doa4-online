@@ -130,13 +130,13 @@ jobs:
           for /f "usebackq tokens=1,* delims==" %%a in ("netplay_sdk.txt") do if "%%a"=="commit" set "SDK_COMMIT=%%b"
           if not defined SDK_COMMIT echo netplay_sdk.txt: commit is empty
           if not defined SDK_COMMIT exit /b 1
-          cmake --preset win-amd64-release -DREXSDK_DIR=%GITHUB_WORKSPACE:\=/%/rexglue-sdk -DREXGLUE_SKIP_CODEGEN=ON "-DCMAKE_C_FLAGS=-march=x86-64-v2%PGO_USE%" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2%PGO_USE%" -DDOA4_RELEASE_TAG=${{ needs.preflight.outputs.tag }} -DDOA4_RELEASE_REPO=${{ github.repository }} -DDOA4_RELEASE_CHANNEL=alpha -DDOA4_RPO_RELEASE=ON -DDOA4_RELEASE_PORT_COMMIT=%GITHUB_SHA% -DDOA4_RELEASE_SDK_COMMIT=%SDK_COMMIT%
+          cmake --preset win-amd64-release -DREXSDK_DIR=%GITHUB_WORKSPACE:\=/%/rexglue-sdk -DREXGLUE_SKIP_CODEGEN=ON "-DCMAKE_C_FLAGS=-march=x86-64-v2%PGO_USE%" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2%PGO_USE%" -DDOA4_RELEASE_TAG=${{ needs.preflight.outputs.tag }} -DDOA4_RELEASE_REPO=${{ github.repository }} -DDOA4_RELEASE_CHANNEL=alpha -DDOA4_RPO_RELEASE=ON -DDOA4_ROLLBACK_TARGET=ON -DDOA4_RELEASE_PORT_COMMIT=%GITHUB_SHA% -DDOA4_RELEASE_SDK_COMMIT=%SDK_COMMIT%
           if errorlevel 1 exit /b 1
-          rem Build the modular SDK runtime DLLs (small translation units) across all 4 cores first, then the game executable at -j 2
+          rem Build the modular SDK runtime DLLs (small translation units) across all 4 cores first, then the game executables at -j 2
           rem so the largest generated/*.cpp files stay within memory, skipping unused rexglue.exe / SDL3_test targets.
           cmake --build --preset win-amd64-release --target rexbase rexppc rexkernel rexapp rexfilesystem rexapu rexhid rexui rexgpu rexxam rexxbdm rexgpu-xenos-null rexgpu-xenos-vulkan rexgpu-xenos-d3d12 rexapu-sdl3 rexhid-sdl3 rexui-sdl3 rexhid-xinput -- -j 4
           if errorlevel 1 exit /b 1
-          cmake --build --preset win-amd64-release --target dead_or_alive_4 -- -j 2
+          cmake --build --preset win-amd64-release --target dead_or_alive_4 dead_or_alive_4_rb -- -j 2
           if errorlevel 1 exit /b 1
       - name: Stage
         shell: pwsh
@@ -213,12 +213,13 @@ jobs:
             -DDOA4_RELEASE_REPO=${{ github.repository }} \
             -DDOA4_RELEASE_CHANNEL=alpha \
             -DDOA4_RPO_RELEASE=ON \
+            -DDOA4_ROLLBACK_TARGET=ON \
             -DDOA4_RELEASE_PORT_COMMIT="$GITHUB_SHA" \
             -DDOA4_RELEASE_SDK_COMMIT="$commit"
           cmake --build --preset linux-amd64-release --target \
             rexbase rexppc rexkernel rexapp rexfilesystem rexapu rexhid rexui rexgpu rexxam rexxbdm \
             rexgpu-xenos-null rexgpu-xenos-vulkan rexapu-sdl3 rexhid-sdl3 rexui-sdl3 -- -j 4
-          cmake --build --preset linux-amd64-release --target dead_or_alive_4 -- -j 2
+          cmake --build --preset linux-amd64-release --target dead_or_alive_4 dead_or_alive_4_rb -- -j 2
           # Bundle libc++ / libc++abi beside dead_or_alive_4 (resolved via $ORIGIN RPATH, isolated from host libstdc++)
           build="out/build/linux-amd64-release"
           for lib in libc++.so.1 libc++abi.so.1; do
@@ -233,14 +234,16 @@ jobs:
           set -euo pipefail
           build="out/build/linux-amd64-release"
           bin="$build/dead_or_alive_4"
+          rb_bin="$build/dead_or_alive_4_rb"
           if [ ! -x "$bin" ]; then echo "missing $bin"; exit 1; fi
+          if [ ! -x "$rb_bin" ]; then echo "missing $rb_bin"; exit 1; fi
           if [ ! -e "$build/librexapp.so" ]; then echo "missing $build/librexapp.so"; exit 1; fi
-          # Verify ldd across dead_or_alive_4 and all bundled .so modules (including dlopen'd providers)
+          # Verify ldd across dead_or_alive_4, dead_or_alive_4_rb and all bundled .so modules (including dlopen'd providers)
           # and enforce Ubuntu 22.04 ABI floor: GLIBC <= 2.35 and GLIBCXX <= 3.4.30
           python3 - <<'PY'
           import glob, os, re, subprocess, sys
           build = "out/build/linux-amd64-release"
-          targets = [os.path.join(build, "dead_or_alive_4")]
+          targets = [os.path.join(build, "dead_or_alive_4"), os.path.join(build, "dead_or_alive_4_rb")]
           for pat in ("librex*.so*", "libSDL3.so*", "libTracyClient.so*", "libc++.so*", "libc++abi.so*"):
               for p in sorted(glob.glob(os.path.join(build, pat))):
                   if os.path.isfile(p) and not os.path.islink(p):

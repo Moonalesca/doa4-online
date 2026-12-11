@@ -49,11 +49,16 @@ enum Function : uint32_t { kCylinderHit, kSphereSweep, kEllipsoidOverlap, kCylin
 constexpr uint32_t kAllBits = (1u << kFunctions) - 1;
 
 uint32_t ReadMask() {
+#if defined(DOA4_ROLLBACK)
+  // Rollback exe: fall back to the store-checked recompiled cloth functions so every guest RAM store is dirty-tracked.
+  return 0;
+#else
   const char* text = std::getenv("DOA4_NATIVE_CLOTH");
   if (!text || !*text) return kAllBits;
   const std::string_view v(text);
   if (v.starts_with("0x") || v.starts_with("0X")) return static_cast<uint32_t>(std::strtoul(text, nullptr, 16)) & kAllBits;
   return v == "0" ? 0 : kAllBits;
+#endif
 }
 bool ReadVerify() {
   const char* text = std::getenv("DOA4_NATIVE_CLOTH_VERIFY");

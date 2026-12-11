@@ -255,12 +255,103 @@ fs::path ResolveRelaunchExe(const fs::path& exe) {
   return fs::is_regular_file(candidate, ec) ? candidate : exe;
 }
 
+namespace {
+
+bool HasExeExtension(const fs::path& p) {
+  std::string ext = Text(p.extension());
+  for (char& c : ext) {
+    if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+  }
+  return ext == ".exe";
+}
+
+fs::path CurrentExePath() {
 #if defined(_WIN32)
-bool Relaunch(const fs::path* handoff, bool after_session, std::string* error) {
   wchar_t exe[MAX_PATH];
   const DWORD length = GetModuleFileNameW(nullptr, exe, MAX_PATH);
-  if (length == 0 || length == MAX_PATH) {
+  if (length == 0 || length == MAX_PATH) return {};
+  return fs::path(exe);
+#else
+  std::error_code ec;
+  return ResolveRelaunchExe(fs::read_symlink("/proc/self/exe", ec));
+#endif
+}
+
+bool HandoffWantsRollback(const fs::path* handoff, bool after_session) {
+  if (!handoff || after_session) return false;
+  std::ifstream in(*handoff, std::ios::binary);
+  if (!in) return false;
+  std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  handoff::Handoff h;
+  if (!handoff::Unpack(bytes, &h).empty()) return false;
+  return h.rollback_window > 0;
+}
+
+}  // namespace
+
+fs::path SiblingRollbackExe(const fs::path& current_exe) {
+  if (current_exe.empty()) return {};
+  return current_exe.parent_path() / (HasExeExtension(current_exe) ? "dead_or_alive_4_rb.exe" : "dead_or_alive_4_rb");
+}
+
+fs::path SiblingNormalExe(const fs::path& current_exe) {
+  if (current_exe.empty()) return {};
+  return current_exe.parent_path() / (HasExeExtension(current_exe) ? "dead_or_alive_4.exe" : "dead_or_alive_4");
+}
+
+bool HasSiblingRollbackExe() {
+  const fs::path cur = CurrentExePath();
+  if (cur.empty()) return false;
+  std::error_code ec;
+  return fs::is_regular_file(SiblingRollbackExe(cur), ec);
+}
+
+TargetExeResult SelectRelaunchExe(const fs::path& current_exe,
+                                  bool running_rollback_exe,
+                                  bool want_rollback_exe,
+                                  bool sibling_rollback_exists,
+                                  bool sibling_normal_exists) {
+  if (current_exe.empty()) {
+    return {{}, "cannot find the game's executable"};
+  }
+  if (want_rollback_exe) {
+    if (running_rollback_exe) {
+      return {current_exe, {}};
+    }
+    const fs::path rb_exe = SiblingRollbackExe(current_exe);
+    if (sibling_rollback_exists) {
+      return {rb_exe, {}};
+    }
+    return {{},
+            "Cannot start rollback session: sibling rollback executable (" + Text(rb_exe.filename()) +
+                ") not found beside the game."};
+  }
+  if (running_rollback_exe && sibling_normal_exists) {
+    return {SiblingNormalExe(current_exe), {}};
+  }
+  return {current_exe, {}};
+}
+
+#if defined(_WIN32)
+bool Relaunch(const fs::path* handoff, bool after_session, std::string* error) {
+  const fs::path current_exe = CurrentExePath();
+  if (current_exe.empty()) {
     *error = "cannot find the game's executable";
+    return false;
+  }
+#if defined(DOA4_ROLLBACK)
+  constexpr bool kRunningRollback = true;
+#else
+  constexpr bool kRunningRollback = false;
+#endif
+  const bool want_rollback = HandoffWantsRollback(handoff, after_session);
+  std::error_code ec;
+  const bool sibling_rb_exists = fs::is_regular_file(SiblingRollbackExe(current_exe), ec);
+  const bool sibling_normal_exists = fs::is_regular_file(SiblingNormalExe(current_exe), ec);
+  const TargetExeResult target =
+      SelectRelaunchExe(current_exe, kRunningRollback, want_rollback, sibling_rb_exists, sibling_normal_exists);
+  if (!target.error.empty()) {
+    *error = target.error;
     return false;
   }
   STARTUPINFOW parent{};
@@ -286,8 +377,9 @@ bool Relaunch(const fs::path* handoff, bool after_session, std::string* error) {
   }
   PROCESS_INFORMATION pi{};
   std::wstring command_line = plan.command_line;
+  const std::wstring target_w = target.path.wstring();
   const BOOL created =
-      CreateProcessW(exe, command_line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
+      CreateProcessW(target_w.c_str(), command_line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
   const DWORD e = GetLastError();
   for (size_t i = 0; i < saved.size(); ++i) {
     SetEnvironmentVariableW(saved[i].first.c_str(), had[i] ? saved[i].second.c_str() : nullptr);
@@ -338,13 +430,29 @@ std::vector<char*> PointerList(std::vector<std::string>& strings) {
 }  // namespace
 
 bool Relaunch(const fs::path* handoff, bool after_session, std::string* error) {
-  std::error_code ec;
-  const std::string exe = ResolveRelaunchExe(fs::read_symlink("/proc/self/exe", ec)).string();
+  const fs::path current_exe = CurrentExePath();
   std::vector<std::string> args = OwnArguments();
-  if (exe.empty() || args.empty()) {
+  if (current_exe.empty() || args.empty()) {
     *error = "cannot find the game's executable";
     return false;
   }
+#if defined(DOA4_ROLLBACK)
+  constexpr bool kRunningRollback = true;
+#else
+  constexpr bool kRunningRollback = false;
+#endif
+  const bool want_rollback = HandoffWantsRollback(handoff, after_session);
+  std::error_code ec;
+  const bool sibling_rb_exists = fs::is_regular_file(SiblingRollbackExe(current_exe), ec);
+  const bool sibling_normal_exists = fs::is_regular_file(SiblingNormalExe(current_exe), ec);
+  const TargetExeResult target =
+      SelectRelaunchExe(current_exe, kRunningRollback, want_rollback, sibling_rb_exists, sibling_normal_exists);
+  if (!target.error.empty()) {
+    *error = target.error;
+    return false;
+  }
+  const std::string exe = target.path.string();
+  args[0] = exe;
   // The command line and window state of the plan are Windows things; the child gets this process's arguments.
   const RelaunchPlan plan = PlanRelaunch(std::wstring(), static_cast<unsigned long>(getpid()), handoff, after_session,
                                          false, 0);

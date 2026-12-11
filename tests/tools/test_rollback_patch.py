@@ -52,9 +52,9 @@ STORES = [
      "REX_STORE_CHECK_ALIGNED(ea, 32); "),
     ("store dcbzl", "memset((void*)REX_RAW_ADDR(ea), 0, 128);",
      "REX_STORE_CHECK_ALIGNED(ea, 128); "),
-    ("store stwcx", "ctx.cr0.eq = reinterpret_cast<std::atomic<u32>*>(REX_RAW_ADDR(ea))->compare_exchange_strong(ctx.reserved.u32, __builtin_bswap32(ctx.r3.u32));",
+    ("store stwcx", "cr0.eq = reinterpret_cast<std::atomic<u32>*>(REX_RAW_ADDR(ea))->compare_exchange_strong(reserved.u32, __builtin_bswap32(ctx.r3.u32));",
      "REX_STORE_CHECK_ALIGNED(ea, 4); "),
-    ("store stdcx", "ctx.cr0.eq = reinterpret_cast<std::atomic<u64>*>(REX_RAW_ADDR(ea))->compare_exchange_strong(ctx.reserved.u64, __builtin_bswap64(ctx.r3.u64));",
+    ("store stdcx", "cr0.eq = reinterpret_cast<std::atomic<u64>*>(REX_RAW_ADDR(ea))->compare_exchange_strong(reserved.u64, __builtin_bswap64(ctx.r3.u64));",
      "REX_STORE_CHECK_ALIGNED(ea, 8); "),
     ("store stvlx", "rex::ppc::simd::StoreVectorLeft(REX_RAW_ADDR(ea), ea, simde_mm_load_si128((simde__m128i*)ctx.v13.u8));",
      "REX_STORE_CHECK_ALIGNED(ea, 16); "),
@@ -65,8 +65,8 @@ STORES = [
 ]
 LOADS = [
     ("load vector", "simde_mm_store_si128((simde__m128i*)ctx.v0.u8, simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR(ea)), VECTOR_MASK_BE));"),
-    ("load reserved u32", "ctx.reserved.u32 = *(u32*)REX_RAW_ADDR(ea);"),
-    ("load reserved u64", "ctx.reserved.u64 = *(u64*)REX_RAW_ADDR(ea);"),
+    ("load reserved u32", "reserved.u32 = *(u32*)REX_RAW_ADDR(ea);"),
+    ("load reserved u64", "reserved.u64 = *(u64*)REX_RAW_ADDR(ea);"),
 ]
 FORM = {k: (t, c) for k, t, c in STORES}
 FORM.update({k: (t, None) for k, t in LOADS})

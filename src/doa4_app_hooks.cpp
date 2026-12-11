@@ -1242,6 +1242,10 @@ inline void TransformPointRowMajor(const float m[16], float x, float y, float z,
 }  // namespace
 
 REX_HOOK_RAW(sub_82348D20) {
+#if defined(DOA4_ROLLBACK)
+  __imp__sub_82348D20(ctx, base);
+  return;
+#else
   if (doa4::np::Active()) {
     __imp__sub_82348D20(ctx, base);
     return;
@@ -1369,6 +1373,7 @@ REX_HOOK_RAW(sub_82348D20) {
 
   ctx = saved_ctx;
   ctx.fpscr.SetCSR(saved_csr);
+#endif
 }
 
 // ===========================================================================

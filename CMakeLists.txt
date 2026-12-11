@@ -557,16 +557,8 @@ set_source_files_properties(${DOA4_COLOURGEN_SOURCES} PROPERTIES
 # option added to the plain targets above is added here too.
 # ---- rollback target guard (begin) ----
 option(DOA4_ROLLBACK_TARGET "Also build dead_or_alive_4_rb, the rollback exe (patched copy of generated/default)" OFF)
-if(DOA4_ROLLBACK_TARGET)
-    if(DOA4_RPO_RELEASE)
-        message(FATAL_ERROR "DOA4_ROLLBACK_TARGET=ON with DOA4_RPO_RELEASE=ON: a release build never carries "
-            "the rollback target")
-    endif()
-    if(NOT DOA4_RELEASE_TAG STREQUAL "dev")
-        message(FATAL_ERROR "DOA4_ROLLBACK_TARGET=ON with DOA4_RELEASE_TAG=${DOA4_RELEASE_TAG}: a release never "
-            "carries the rollback target")
-    endif()
-endif()
+# Option A: DOA4_ROLLBACK_TARGET=ON is allowed alongside DOA4_RPO_RELEASE=ON and DOA4_RELEASE_TAG so release builds
+# bundle sibling dead_or_alive_4_rb(.exe) beside dead_or_alive_4(.exe) for zero-overhead auto-handoff.
 # ---- rollback target guard (end) ----
 if(DOA4_ROLLBACK_TARGET)
     # Python runs the patch tool at build time only; 3.8 for os.path.realpath resolving junctions (T10a review m7).
@@ -624,12 +616,23 @@ if(DOA4_ROLLBACK_TARGET)
     add_dependencies(dead_or_alive_4_rb_patch dead_or_alive_4_codegen)
 
     # Copied recompiled guest code living under src/ (doa4_doa2u_copies.cpp: 128 raw lines / 38 stvx;
-    # retail/rp_gap.cpp: 8 raw lines / 2 stvx): patch copies into rollback_gen/src/ at build time so the src/ originals
-    # stay byte-identical (test_doa2u_copies.py) while dead_or_alive_4_rb store-checks every vector store.
-    set(DOA4_RB_PATCHED_SRC_PLAIN src/doa4_doa2u_copies.cpp src/retail/rp_gap.cpp)
+    # retail/rp_gap.cpp: 8 raw lines / 2 stvx; doa4_stage_tiers_copies.cpp: 364 raw lines / 168 stvx;
+    # doa4_ultrawide_copies.cpp: 139 raw lines / 52 stvx): patch copies into rollback_gen/src/ at build time so the
+    # src/ originals stay byte-identical while dead_or_alive_4_rb store-checks every vector store.
+    set(DOA4_RB_PATCHED_SRC_PLAIN
+        src/doa4_doa2u_copies.cpp
+        src/retail/rp_gap.cpp
+        src/doa4_stage_tiers_copies.cpp
+        src/doa4_ultrawide_copies.cpp)
     set(DOA4_RB_PATCHED_DOA2U ${DOA4_RB_GEN_ROOT}/src/doa4_doa2u_copies.cpp)
     set(DOA4_RB_PATCHED_RPGAP ${DOA4_RB_GEN_ROOT}/src/retail/rp_gap.cpp)
-    set(DOA4_RB_PATCHED_SRC_OUT ${DOA4_RB_PATCHED_DOA2U} ${DOA4_RB_PATCHED_RPGAP})
+    set(DOA4_RB_PATCHED_STAGETIERS ${DOA4_RB_GEN_ROOT}/src/doa4_stage_tiers_copies.cpp)
+    set(DOA4_RB_PATCHED_ULTRAWIDE ${DOA4_RB_GEN_ROOT}/src/doa4_ultrawide_copies.cpp)
+    set(DOA4_RB_PATCHED_SRC_OUT
+        ${DOA4_RB_PATCHED_DOA2U}
+        ${DOA4_RB_PATCHED_RPGAP}
+        ${DOA4_RB_PATCHED_STAGETIERS}
+        ${DOA4_RB_PATCHED_ULTRAWIDE})
     add_custom_command(
         OUTPUT ${DOA4_RB_PATCHED_DOA2U}
         COMMAND ${Python3_EXECUTABLE} -I ${DOA4_RB_PATCH_TOOL} --src-file
@@ -644,11 +647,27 @@ if(DOA4_ROLLBACK_TARGET)
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/retail/rp_gap.cpp ${DOA4_RB_PATCH_TOOL}
         COMMENT "rollback: patching src/retail/rp_gap.cpp into ${DOA4_RB_PATCHED_RPGAP}"
         VERBATIM)
+    add_custom_command(
+        OUTPUT ${DOA4_RB_PATCHED_STAGETIERS}
+        COMMAND ${Python3_EXECUTABLE} -I ${DOA4_RB_PATCH_TOOL} --src-file
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/doa4_stage_tiers_copies.cpp ${DOA4_RB_PATCHED_STAGETIERS} 364 168
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/doa4_stage_tiers_copies.cpp ${DOA4_RB_PATCH_TOOL}
+        COMMENT "rollback: patching src/doa4_stage_tiers_copies.cpp into ${DOA4_RB_PATCHED_STAGETIERS}"
+        VERBATIM)
+    add_custom_command(
+        OUTPUT ${DOA4_RB_PATCHED_ULTRAWIDE}
+        COMMAND ${Python3_EXECUTABLE} -I ${DOA4_RB_PATCH_TOOL} --src-file
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/doa4_ultrawide_copies.cpp ${DOA4_RB_PATCHED_ULTRAWIDE} 139 52
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/doa4_ultrawide_copies.cpp ${DOA4_RB_PATCH_TOOL}
+        COMMENT "rollback: patching src/doa4_ultrawide_copies.cpp into ${DOA4_RB_PATCHED_ULTRAWIDE}"
+        VERBATIM)
     set_source_files_properties(${DOA4_RB_PATCHED_RPGAP} PROPERTIES
         INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src/retail")
     set(DEADORALIVE4_RB_SOURCES "")
     set(_rb_sub_doa2u 0)
     set(_rb_sub_rpgap 0)
+    set(_rb_sub_stagetiers 0)
+    set(_rb_sub_ultrawide 0)
     foreach(_rb_s IN LISTS DEADORALIVE4_HOST_SOURCES)
         if(_rb_s STREQUAL "src/doa4_doa2u_copies.cpp")
             list(APPEND DEADORALIVE4_RB_SOURCES ${DOA4_RB_PATCHED_DOA2U})
@@ -656,12 +675,18 @@ if(DOA4_ROLLBACK_TARGET)
         elseif(_rb_s STREQUAL "src/retail/rp_gap.cpp")
             list(APPEND DEADORALIVE4_RB_SOURCES ${DOA4_RB_PATCHED_RPGAP})
             set(_rb_sub_rpgap 1)
+        elseif(_rb_s STREQUAL "src/doa4_stage_tiers_copies.cpp")
+            list(APPEND DEADORALIVE4_RB_SOURCES ${DOA4_RB_PATCHED_STAGETIERS})
+            set(_rb_sub_stagetiers 1)
+        elseif(_rb_s STREQUAL "src/doa4_ultrawide_copies.cpp")
+            list(APPEND DEADORALIVE4_RB_SOURCES ${DOA4_RB_PATCHED_ULTRAWIDE})
+            set(_rb_sub_ultrawide 1)
         else()
             list(APPEND DEADORALIVE4_RB_SOURCES ${_rb_s})
         endif()
     endforeach()
-    if(NOT _rb_sub_doa2u OR NOT _rb_sub_rpgap)
-        message(FATAL_ERROR "rollback target: failed to substitute patched src copies (doa2u=${_rb_sub_doa2u}, rp_gap=${_rb_sub_rpgap})")
+    if(NOT _rb_sub_doa2u OR NOT _rb_sub_rpgap OR NOT _rb_sub_stagetiers OR NOT _rb_sub_ultrawide)
+        message(FATAL_ERROR "rollback target: failed to substitute patched src copies (doa2u=${_rb_sub_doa2u}, rp_gap=${_rb_sub_rpgap}, stage_tiers=${_rb_sub_stagetiers}, ultrawide=${_rb_sub_ultrawide})")
     endif()
 
     # 1. Patched recompiled OBJECT library (mirrors dead_or_alive_4_recompiled).
@@ -725,15 +750,14 @@ if(DOA4_ROLLBACK_TARGET)
         src/rollback/rb_host_ring.cpp
         src/rollback/rb_sfx.cpp)
 
-    # 3. Rollback executable (mirrors dead_or_alive_4, output into ${CMAKE_BINARY_DIR}/rollback/dead_or_alive_4.exe).
+    # 3. Rollback executable (Option A: sibling dead_or_alive_4_rb(.exe) beside dead_or_alive_4(.exe)).
     if(WIN32)
         add_executable(dead_or_alive_4_rb WIN32 src/main.cpp src/dead_or_alive_4.rc)
     else()
         add_executable(dead_or_alive_4_rb src/main.cpp)
     endif()
     set_target_properties(dead_or_alive_4_rb PROPERTIES
-        OUTPUT_NAME dead_or_alive_4
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/rollback)
+        OUTPUT_NAME dead_or_alive_4_rb)
     add_dependencies(dead_or_alive_4_rb dead_or_alive_4_rb_patch)
     target_include_directories(dead_or_alive_4_rb BEFORE PRIVATE ${DOA4_RB_GEN_ROOT} ${DOA4_RB_GEN_DIR})
     target_include_directories(dead_or_alive_4_rb PRIVATE
@@ -756,8 +780,15 @@ if(DOA4_ROLLBACK_TARGET)
             DOA4_RELEASE_TAG="${DOA4_RELEASE_TAG}"
             DOA4_RELEASE_REPO="${DOA4_RELEASE_REPO}"
             DOA4_RELEASE_CHANNEL="${DOA4_RELEASE_CHANNEL}"
+            DOA4_RELEASE_PORT_COMMIT="${DOA4_RELEASE_PORT_COMMIT}"
+            DOA4_RELEASE_SDK_COMMIT="${DOA4_RELEASE_SDK_COMMIT}"
             DOA4_ROLLBACK
             REX_SAVESTATE_ANNOUNCE)
+        if(DOA4_RPO_RELEASE)
+            target_compile_definitions(${_doa4_rb_t} PRIVATE
+                DOA4_RPO_RELEASE
+                DOA4_RPO_BUILD_ID="${DOA4_NETPLAY_VERSION}")
+        endif()
         if(DOA4_RPO_TEST_BUILD)
             target_compile_definitions(${_doa4_rb_t} PRIVATE DOA4_RPO_TEST_BUILD)
         endif()

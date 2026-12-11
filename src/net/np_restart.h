@@ -80,8 +80,28 @@ RelaunchPlan PlanRelaunch(const std::wstring& command_line, unsigned long parent
 // unsuffixed sibling exists as a regular file, so "Restart game" launches the newly installed binary.
 std::filesystem::path ResolveRelaunchExe(const std::filesystem::path& exe);
 
-// Starts this exe again with the same command line, as PlanRelaunch says (like MenuDialog::Restart, doa4_menu.cpp:
-// 677-700). The caller then quits. False (and *error) when the process could not be created.
+// Option A rollback auto-handoff: sibling executable path helpers and pure target-exe selection.
+// On Windows (or any path with a .exe extension), the sibling pair is dead_or_alive_4.exe <-> dead_or_alive_4_rb.exe;
+// on POSIX, dead_or_alive_4 <-> dead_or_alive_4_rb.
+std::filesystem::path SiblingRollbackExe(const std::filesystem::path& current_exe);
+std::filesystem::path SiblingNormalExe(const std::filesystem::path& current_exe);
+bool HasSiblingRollbackExe();
+
+struct TargetExeResult {
+  std::filesystem::path path;
+  std::string error;  // non-empty: refuse relaunch cleanly
+};
+TargetExeResult SelectRelaunchExe(const std::filesystem::path& current_exe,
+                                  bool running_rollback_exe,
+                                  bool want_rollback_exe,
+                                  bool sibling_rollback_exists,
+                                  bool sibling_normal_exists);
+
+// Starts the target exe with the same command line, as PlanRelaunch says (like MenuDialog::Restart, doa4_menu.cpp:
+// 677-700). When handoff carries rollback_window > 0, launches sibling dead_or_alive_4_rb(.exe); when returning from
+// a session or launching a non-rollback session while running the rollback exe, launches sibling dead_or_alive_4(.exe)
+// if present. The caller then quits. False (and *error) when the process could not be created or the rollback sibling
+// is missing.
 bool Relaunch(const std::filesystem::path* handoff, bool after_session, std::string* error);
 
 }  // namespace doa4::np::restart
