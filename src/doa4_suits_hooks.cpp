@@ -2392,10 +2392,21 @@ REX_HOOK_RAW(sub_82526B78) {
     } else if (lr == 0x825267ACu) {
       preview_struct = ctx.r31.u32;
     }
-    const bool on_random_row = preview_struct != 0 && sel::PlayerIndex(preview_struct) >= 0 &&
-                               rcs::IsRandomCursor(cos_in, SelectStructListCount(base, preview_struct, c_in));
+    const int preview_player = preview_struct != 0 ? sel::PlayerIndex(preview_struct) : -1;
+    const uint32_t list_count = preview_player >= 0 ? SelectStructListCount(base, preview_struct, c_in) : 0u;
+    const bool on_random_row = preview_player >= 0 && rcs::IsRandomCursor(cos_in, list_count);
     if (on_random_row || cos_in == rcs::kRandomCostumeSentinel) {
-      ctx.r4.u64 = 0;
+      uint32_t preview_cos = 0u;
+      if (preview_player >= 0 && doa4::costume_filter::AnyFilteredCharacters() &&
+          doa4_costume_filter_slot_allowed(base, preview_player)) {
+        const auto active_cat = doa4::costume_filter::LivePlayers()[size_t(preview_player)].category;
+        if (active_cat != doa4::costume_filter::Category::kAll) {
+          const uint32_t actual = rcs::ActualCountFromList(list_count);
+          const auto filtered = doa4::costume_filter::LiveCatalog().FilteredCostumes(int(c_in), actual, active_cat);
+          if (!filtered.empty()) preview_cos = filtered[0];
+        }
+      }
+      ctx.r4.u64 = preview_cos;
       ctx.r5.u64 = 0;
     }
   }
