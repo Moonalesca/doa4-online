@@ -2012,3 +2012,141 @@ func TestCashBonusExclusions(t *testing.T) {
 		t.Errorf("non-excluded player 2 cash push = %+v, want CashDelta=2000 NewCash=%d", pushes[1].Msg, economy.DefaultNewCash+2000)
 	}
 }
+
+func TestBoardAggregateWorldRankings(t *testing.T) {
+	dir := t.TempDir()
+	fixedNow := time.Date(2026, 12, 11, 15, 30, 0, 0, time.UTC)
+	s, err := Open(dir, func() time.Time { return fixedNow })
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+
+	wantFT := fixedNow.Unix()*10_000_000 + fileTimeEpochOffset
+
+	propOf := func(props []wire.Prop, pid uint16) (int64, bool) {
+		for _, p := range props {
+			if p.PropId == pid && p.Type == stats.Int64 {
+				return int64(binary.LittleEndian.Uint64(p.Raw[:])), true
+			}
+		}
+		return 0, false
+	}
+
+	// Empty store: still returns Total=1, Rank=1, all 46 character columns 0, and rating=FILETIME.
+	emptyPage, err := s.Board(0x12, 0x2047, stats.ModeAround, 0, XuidBase+1, 10)
+	if err != nil {
+		t.Fatalf("Board empty 0x12: %v", err)
+	}
+	if emptyPage.ViewId != 0x12 || emptyPage.RatingProp != 0x2047 || emptyPage.Total != 1 || len(emptyPage.Rows) != 1 {
+		t.Fatalf("empty 0x12 page = %+v, want Total=1 len(Rows)=1", emptyPage)
+	}
+	if emptyPage.Rows[0].Rank != 1 || len(emptyPage.Rows[0].Props) != 47 {
+		t.Fatalf("empty 0x12 row = rank %d props %d, want rank 1 props 47", emptyPage.Rows[0].Rank, len(emptyPage.Rows[0].Props))
+	}
+	if gotFT, ok := propOf(emptyPage.Rows[0].Props, 0x2047); !ok || gotFT != wantFT {
+		t.Fatalf("empty 0x12 FILETIME = (%d, %v), want (%d, true)", gotFT, ok, wantFT)
+	}
+	if v, ok := propOf(emptyPage.Rows[0].Props, 0x2019); !ok || v != 0 {
+		t.Fatalf("empty 0x12 prop 0x2019 = (%d, %v), want (0, true)", v, ok)
+	}
+
+	// Sign in three players: p1 (active), p2 (active), p3 (hidden from boards).
+	p1 := signIn(t, s, kA, "KASUMI")
+	p2 := signIn(t, s, kB, "RYU")
+	p3 := signIn(t, s, kC, "HIDDEN")
+	s.SetBoardExclusions([]uint32{p3.Number}, nil)
+
+	i64Prop := func(pid uint16, op uint8, v int64) wire.Prop {
+		var raw [8]byte
+		binary.LittleEndian.PutUint64(raw[:], uint64(v))
+		return wire.Prop{PropId: pid, Op: op, Type: stats.Int64, Raw: raw}
+	}
+
+	// Write per-player character stats to all 4 source views (0x18 World, 0x16 JP, 0x17 NA, 0x19 EU).
+	// Include 0x2047 (player XUID) as the retail game does, to verify it is NOT summed.
+	write := func(num uint32, xuid uint64, id byte, views ...wire.View) {
+		t.Helper()
+		var wid [16]byte
+		wid[0] = id
+		st, err := s.ApplyWrite(num, wire.StatsWrite{WriteId: wid, Xuid: xuid, Views: views})
+		if err != nil || st != stats.StatusDone {
+			t.Fatalf("ApplyWrite(%d): status=%d err=%v", num, st, err)
+		}
+	}
+	write(p1.Number, p1.Xuid, 1,
+		wire.View{ViewId: 0x18, Props: []wire.Prop{
+			i64Prop(0x2019, stats.OpSum, 10),
+			i64Prop(0x201A, stats.OpSum, 7),
+			i64Prop(0x2046, stats.OpSum, 3),
+			i64Prop(0x2047, stats.OpSet, int64(p1.Xuid)),
+		}},
+		wire.View{ViewId: 0x17, Props: []wire.Prop{
+			i64Prop(0x2019, stats.OpSum, 10),
+			i64Prop(0x201A, stats.OpSum, 7),
+			i64Prop(0x2047, stats.OpSet, int64(p1.Xuid)),
+		}},
+	)
+	write(p2.Number, p2.Xuid, 2,
+		wire.View{ViewId: 0x18, Props: []wire.Prop{
+			i64Prop(0x2019, stats.OpSum, 5),
+			i64Prop(0x201A, stats.OpSum, 2),
+			i64Prop(0x2047, stats.OpSet, int64(p2.Xuid)),
+		}},
+		wire.View{ViewId: 0x16, Props: []wire.Prop{
+			i64Prop(0x2019, stats.OpSum, 4),
+			i64Prop(0x2047, stats.OpSet, int64(p2.Xuid)),
+		}},
+		wire.View{ViewId: 0x19, Props: []wire.Prop{
+			i64Prop(0x2046, stats.OpSum, 9),
+			i64Prop(0x2047, stats.OpSet, int64(p2.Xuid)),
+		}},
+	)
+	// Hidden player p3 writes huge numbers that must be excluded.
+	write(p3.Number, p3.Xuid, 3,
+		wire.View{ViewId: 0x18, Props: []wire.Prop{
+			i64Prop(0x2019, stats.OpSum, 99999),
+			i64Prop(0x2047, stats.OpSet, int64(p3.Xuid)),
+		}},
+	)
+
+	// Verify all 4 aggregate mappings: 0x12<-0x18, 0x13<-0x16, 0x14<-0x17, 0x15<-0x19.
+	cases := []struct {
+		view uint32
+		mode uint8
+		rank uint32
+		want map[uint16]int64
+	}{
+		{0x12, stats.ModeAround, 0, map[uint16]int64{0x2019: 15, 0x201A: 9, 0x2046: 3, 0x2047: wantFT}},
+		{0x12, stats.ModeFromRank, 1, map[uint16]int64{0x2019: 15, 0x201A: 9, 0x2046: 3, 0x2047: wantFT}},
+		{0x13, stats.ModeFromRank, 0, map[uint16]int64{0x2019: 4, 0x201A: 0, 0x2047: wantFT}},
+		{0x14, stats.ModeAround, 0, map[uint16]int64{0x2019: 10, 0x201A: 7, 0x2047: wantFT}},
+		{0x15, stats.ModeAround, 0, map[uint16]int64{0x2046: 9, 0x2019: 0, 0x2047: wantFT}},
+	}
+	for _, tc := range cases {
+		pg, err := s.Board(tc.view, 0x2047, tc.mode, tc.rank, p1.Xuid, 10)
+		if err != nil {
+			t.Fatalf("Board(0x%02x): %v", tc.view, err)
+		}
+		if pg.Total != 1 || len(pg.Rows) != 1 || pg.Rows[0].Rank != 1 {
+			t.Fatalf("Board(0x%02x) = Total %d Rows %d", tc.view, pg.Total, len(pg.Rows))
+		}
+		for pid, want := range tc.want {
+			if got, ok := propOf(pg.Rows[0].Props, pid); !ok || got != want {
+				t.Errorf("Board(0x%02x) prop 0x%04x = (%d, %v), want (%d, true)", tc.view, pid, got, ok, want)
+			}
+		}
+	}
+
+	// Past end (startRank > 1) and invalid rows/mode return Total=1 with empty rows.
+	if pg, err := s.Board(0x12, 0x2047, stats.ModeFromRank, 2, 0, 10); err != nil || pg.Total != 1 || len(pg.Rows) != 0 {
+		t.Errorf("startRank 2 = (%+v, %v), want Total=1 empty rows", pg, err)
+	}
+	if pg, err := s.Board(0x12, 0x2047, stats.ModeFromRank, 1, 0, 0); err != nil || pg.Total != 1 || len(pg.Rows) != 0 {
+		t.Errorf("rows 0 = (%+v, %v), want Total=1 empty rows", pg, err)
+	}
+	// Wrong rating prop does not aggregate.
+	if pg, err := s.Board(0x12, 0x2018, stats.ModeFromRank, 1, 0, 10); err != nil || pg.Total != 0 || len(pg.Rows) != 0 {
+		t.Errorf("wrong rating = (%+v, %v), want Total=0 empty rows", pg, err)
+	}
+}

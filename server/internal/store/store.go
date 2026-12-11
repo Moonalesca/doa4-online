@@ -829,6 +829,88 @@ func (s *Store) AllViews(xuid uint64) ([]wire.View, error) {
 	return out, nil
 }
 
+// World character-statistics aggregate views (WORLD RANKING > Popularity / Strength).
+// Retail DOA4 writes per-player character play/win deltas to views 0x16-0x19 (summed
+// per player in players.json) and reads the world/regional totals from views 0x12-0x15
+// (originally published by ui_OnlineIdleScreen_StatsTaskStep):
+//   0x12 <- 0x18 (World / all regions)
+//   0x13 <- 0x16 (Japan / Asia)
+//   0x14 <- 0x17 (North America)
+//   0x15 <- 0x19 (Europe)
+// Columns 0x2019..0x2046 are the 46 int64 character play/win counters; rating prop
+// 0x2047 carries the 64-bit Windows FILETIME ("Last Updated") of the aggregation.
+const (
+	aggregateFirstProp  uint16 = 0x2019
+	aggregateLastProp   uint16 = 0x2046
+	aggregateRatingProp uint16 = 0x2047
+	fileTimeEpochOffset int64  = 116444736000000000 // 100ns ticks from 1601-01-01 to 1970-01-01
+)
+
+var aggregateSourceView = map[uint32]uint32{
+	0x12: 0x18,
+	0x13: 0x16,
+	0x14: 0x17,
+	0x15: 0x19,
+}
+
+func (s *Store) aggregateBoard(view, srcView uint32, rating uint16, mode uint8, startRank uint32, rows int) wire.BoardPage {
+	page := wire.BoardPage{ViewId: view, RatingProp: rating, Total: 1}
+	if rows < 1 || rows > wire.MaxBoardRows {
+		return page
+	}
+	switch mode {
+	case stats.ModeFromRank:
+		if startRank > 1 {
+			return page
+		}
+	case stats.ModeAround:
+	default:
+		return page
+	}
+	var totals [aggregateLastProp - aggregateFirstProp + 1]int64
+	for _, r := range s.data.Players {
+		if s.boardHidden(r) {
+			continue
+		}
+		src := r.Stats[srcView]
+		if len(src) == 0 {
+			continue
+		}
+		for pid, p := range src {
+			if pid < aggregateFirstProp || pid > aggregateLastProp || p.Type != stats.Int64 {
+				continue
+			}
+			v := int64(binary.LittleEndian.Uint64(p.Raw[:]))
+			if v <= 0 {
+				continue
+			}
+			idx := pid - aggregateFirstProp
+			if totals[idx] > math.MaxInt64-v {
+				totals[idx] = math.MaxInt64
+			} else {
+				totals[idx] += v
+			}
+		}
+	}
+	aggProps := make(map[uint16]stats.Prop, int(aggregateLastProp-aggregateFirstProp+2))
+	for pid := aggregateFirstProp; pid <= aggregateLastProp; pid++ {
+		var p stats.Prop
+		p.Type = stats.Int64
+		binary.LittleEndian.PutUint64(p.Raw[:], uint64(totals[pid-aggregateFirstProp]))
+		aggProps[pid] = p
+	}
+	now := s.now().UTC()
+	ft := now.Unix()*10_000_000 + int64(now.Nanosecond()/100) + fileTimeEpochOffset
+	var rp stats.Prop
+	rp.Type = stats.Int64
+	binary.LittleEndian.PutUint64(rp.Raw[:], uint64(ft))
+	aggProps[aggregateRatingProp] = rp
+
+	v := stats.WireView(view, aggProps)
+	page.Rows = []wire.BoardRow{{Rank: 1, Xuid: 0, Name: "", Props: v.Props}}
+	return page
+}
+
 // Board answers a BOARD_READ. The board of (view, rating) holds every player
 // whose view holds the rating prop, ordered by stats.SortBoard (rating
 // descending, ties by the lower number); rank starts at 1 and total counts
@@ -837,11 +919,17 @@ func (s *Store) AllViews(xuid uint64) ([]wire.View, error) {
 // whole view. rows outside 1 to 10, another mode, a start past the end or a
 // player not on the board give a page with no rows. A closed store answers
 // ErrClosed, never a page a game would cache (ledger R31).
+// For aggregate views 0x12-0x15 with rating 0x2047, Board returns a single
+// virtual rank-1 row summing the corresponding per-player source view
+// (0x18/0x16/0x17/0x19) across all non-hidden players.
 func (s *Store) Board(view uint32, rating uint16, mode uint8, startRank uint32, xuid uint64, rows int) (wire.BoardPage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return wire.BoardPage{}, ErrClosed
+	}
+	if srcView, ok := aggregateSourceView[view]; ok && rating == aggregateRatingProp {
+		return s.aggregateBoard(view, srcView, rating, mode, startRank, rows), nil
 	}
 	page := wire.BoardPage{ViewId: view, RatingProp: rating}
 	var es []stats.Entry
