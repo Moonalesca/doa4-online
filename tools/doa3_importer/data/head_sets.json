@@ -38,8 +38,8 @@
      1,
      2,
      3,
-     5,
-     6
+     4,
+     5
     ],
     "recipes": [
      "kas00",
@@ -81,7 +81,7 @@
      16
     ],
     "outfits": [
-     4
+     6
     ],
     "recipes": [
      "kas10"
@@ -544,22 +544,6 @@
    },
    "4": {
     "slots": {
-     "0": "kas10"
-    },
-    "underwear": [
-     {
-      "body": "kas10",
-      "cat_size": 808260,
-      "recipes": [
-       "kas10"
-      ],
-      "tpr_size": 1966080
-     }
-    ],
-    "verdict": "SHARED"
-   },
-   "5": {
-    "slots": {
      "0": "kas11"
     },
     "underwear": [
@@ -574,7 +558,7 @@
     ],
     "verdict": "SHARED"
    },
-   "6": {
+   "5": {
     "slots": {
      "0": "kas14"
     },
@@ -586,6 +570,22 @@
        "kas14"
       ],
       "tpr_size": 2547712
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "6": {
+    "slots": {
+     "0": "kas10"
+    },
+    "underwear": [
+     {
+      "body": "kas10",
+      "cat_size": 808260,
+      "recipes": [
+       "kas10"
+      ],
+      "tpr_size": 1966080
      }
     ],
     "verdict": "SHARED"
@@ -934,7 +934,7 @@
   },
   "kas10": {
    "character": 5,
-   "cos": 4,
+   "cos": 6,
    "cat_sha256": "bea0b4ac95bdd04336959f2570ac59607e66228459eb4c30fcfb85aa3821cf03",
    "cat_size": 808260,
    "tpr_size": 1966080,
@@ -1007,7 +1007,7 @@
   },
   "kas11": {
    "character": 5,
-   "cos": 5,
+   "cos": 4,
    "cat_sha256": "0e908ac7f98a1277c916b5f8f1f0b740d3be40719f75127bff6a642413120f93",
    "cat_size": 840180,
    "tpr_size": 2547712,
@@ -1082,7 +1082,7 @@
   },
   "kas14": {
    "character": 5,
-   "cos": 6,
+   "cos": 5,
    "cat_sha256": "2bd2ab8c96ef8ebb8b8fe0dcfb4974f04d2d347892310313999c4efcb7b9f0b2",
    "cat_size": 840308,
    "tpr_size": 2547712,
@@ -1340,7 +1340,7 @@
   },
   "kas13": {
    "character": 5,
-   "cos": 5,
+   "cos": 4,
    "cat_sha256": "d7ba5b100f1f657a8f29aa3ce899a13c0758f1f1e07d7b151c91886a8cdc72ce",
    "cat_size": 836820,
    "tpr_size": 2527232,
@@ -1620,7 +1620,7 @@
   },
   "kas12": {
    "character": 5,
-   "cos": 5,
+   "cos": 4,
    "cat_sha256": "33d9b6c22b283944c75c35778f5ec416fcf92ded6d80f00ec16cd781af8fba94",
    "cat_size": 835860,
    "tpr_size": 2469888,
