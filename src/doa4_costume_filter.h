@@ -79,6 +79,12 @@ struct Catalog {
   uint32_t FilteredRowToReal(int character, uint32_t actual_count, uint32_t unfiltered_list_count,
                              Category category, bool random_slot_enabled, uint32_t filtered_row) const;
 
+  // True when `real_cursor` is valid inside `category`: either `real_cursor` is the RANDOM cursor
+  // (when `random_slot_enabled`), or `real_cursor < actual_count` and (`category == Category::kAll`
+  // or `OwnerOf(character, real_cursor) == category`).
+  bool CursorBelongsToCategory(int character, uint32_t actual_count, uint32_t unfiltered_list_count,
+                               Category category, bool random_slot_enabled, uint32_t real_cursor) const;
+
   // Cycles `current` by `delta` (-1 Left, +1 Right) through AvailableCategories, wrapping both ways.
   Category StepCategory(int character, uint32_t actual_count, Category current, int delta) const;
 
@@ -129,6 +135,23 @@ void ResetAllPlayers(Players& players);
 // Keeps `players[player]` aligned with `character`: if the player switched to a different
 // character (or was unset), resets their active category to Category::kAll.
 void SyncCharacter(Players& players, int player, int character);
+
+// ---- Guest select struct cursor synchronization (mirrors sub_825265E0 / sub_82525200) ----
+// DOA4 stores the cursor costume in three places on each 140-byte select struct:
+//   +44  (be32): displayed cursor word
+//   +52  (u8[15]): per-slot costume array read by sub_82525C70 when cancelling a selection with B
+//   +112 (u8[25]): per-character last cursor costume
+inline constexpr uint32_t kSelectTimerOffset = 20u;
+inline constexpr uint32_t kSelectSlotIndexOffset = 32u;
+inline constexpr uint32_t kSelectCursorWordOffset = 44u;
+inline constexpr uint32_t kSelectSlotCostumesOffset = 52u;
+inline constexpr uint32_t kSelectCharCostumesOffset = 112u;
+inline constexpr uint32_t kSelectStructSize = 140u;
+
+// Writes `new_real` into `select_struct[112 + character]`, `select_struct[52 + min(slot_idx, 14)]`,
+// and `select_struct + 44` (be32), and zeroes `select_struct + 20` (be32) when `reset_timer` is true.
+void WriteSelectStructCostume(uint8_t* select_struct, int character, uint32_t new_real,
+                              bool reset_timer = true);
 
 // ---- Committed RANDOM slot filter tracking (for sub_82523120 & Fight Again rematches) ----
 void RecordCommittedRandomCategory(uint8_t team, uint8_t idx, Category category);

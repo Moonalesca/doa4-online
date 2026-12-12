@@ -312,13 +312,6 @@ uint32_t SelectBe32(const uint8_t* base, uint32_t address) {
          uint32_t(base[address + 3]);
 }
 
-void SelectWriteBe32(uint8_t* base, uint32_t address, uint32_t value) {
-  base[address + 0] = uint8_t((value >> 24) & 0xFFu);
-  base[address + 1] = uint8_t((value >> 16) & 0xFFu);
-  base[address + 2] = uint8_t((value >> 8) & 0xFFu);
-  base[address + 3] = uint8_t(value & 0xFFu);
-}
-
 doa4::GuestBytes SelectGuest(uint8_t* base) {
   return doa4::GuestBytes{[base](uint32_t address) { return base[address]; }, {}};
 }
@@ -367,10 +360,12 @@ REX_HOOK_RAW(sub_82525200) {
       const cf::Catalog& catalog = cf::LiveCatalog();
       if (catalog.HasMultipleCategories(int(character), actual_count)) {
         const uint64_t saved_lr = ctx.lr;
+        const uint64_t saved_r31 = ctx.r31.u64;
         const auto restore_regs = [&] {
           ctx.r3.u64 = r3;
           ctx.r4.u64 = r4;
           ctx.r5.u64 = r5;
+          ctx.r31.u64 = saved_r31;
           ctx.lr = saved_lr;
         };
         const auto is_dup = [&](uint8_t candidate) -> bool {
@@ -381,21 +376,62 @@ REX_HOOK_RAW(sub_82525200) {
           restore_regs();
           return dup;
         };
-        const auto apply_costume_and_preview = [&](uint32_t new_real) {
-          base[s + sel::kCursorCostumeOffset + character] = uint8_t(new_real);
-          SelectWriteBe32(base, s + 44u, new_real);
-          SelectWriteBe32(base, s + 20u, 0u);
-          const uint32_t gain_bits = SelectBe32(base, sel::kSoundGain);
-          float gain = 0.0f;
-          std::memcpy(&gain, &gain_bits, sizeof gain);
-          ctx.r3.u64 = sel::kMoveSound;
-          ctx.f1.f64 = double(gain);
-          sub_82543010(ctx, base);
+        const auto sync_team_preview_slot = [&](uint32_t new_real) {
+          // Match sub_825265E0's tail: keep the team preview/roster table synced via sub_82521230.
+          ctx.r3.u64 = s;
+          sub_825261B8(ctx, base);
+          const uint32_t team = ctx.r3.u32 & 1u;
+          ctx.r3.u64 = s;
+          sub_82526430(ctx, base);
+          const uint32_t idx = ctx.r3.u32;
+          ctx.r3.u64 = character;
+          ctx.r4.u64 = new_real;
+          ctx.r5.u64 = 0;
+          ctx.r31.u64 = s;
+          ctx.lr = 0x825267ACu;  // sub_825265E0's lookup call site (handles RANDOM preview & online remote gate)
+          sub_82526B78(ctx, base);
+          const uint32_t model = ctx.r3.u32;
+          ctx.r3.u64 = team;
+          ctx.r4.u64 = idx;
+          ctx.r5.u64 = character;
+          ctx.r6.u64 = model;
+          sub_82521230(ctx, base);
+          restore_regs();
+        };
+        const auto apply_costume_and_preview = [&](uint32_t new_real, bool play_sound) {
+          cf::WriteSelectStructCostume(base + s, int(character), new_real, /*reset_timer=*/play_sound);
+          sync_team_preview_slot(new_real);
+          if (play_sound) {
+            const uint32_t gain_bits = SelectBe32(base, sel::kSoundGain);
+            float gain = 0.0f;
+            std::memcpy(&gain, &gain_bits, sizeof gain);
+            ctx.r3.u64 = sel::kMoveSound;
+            ctx.f1.f64 = double(gain);
+            sub_82543010(ctx, base);
+          }
           ctx.r3.u64 = s;
           ctx.r4.u64 = 0;
           sub_82526CF0(ctx, base);
           restore_regs();
         };
+
+        // 0) Invariant guard: while on a filtered set, ensure the guest cursor belongs to that set (or is RANDOM).
+        //    Protects against out-of-band cursor mutations (e.g., sub_825265E0 duplicate-bumping across a set
+        //    boundary in state 1) so the drawn filtered row and committed guest costume can never disagree.
+        {
+          cf::PlayerState& ps = cf::LivePlayers()[size_t(player)];
+          if (ps.category != cf::Category::kAll) {
+            const uint32_t cur_real = base[s + sel::kCursorCostumeOffset + character];
+            if (!catalog.CursorBelongsToCategory(int(character), actual_count, unfiltered_list_count, ps.category,
+                                                 random_enabled, cur_real)) {
+              const uint32_t repaired = catalog.LandingCostumeForCategory(
+                  int(character), actual_count, unfiltered_list_count, ps.category, random_enabled, cur_real, is_dup,
+                  ps.saved_cursor[size_t(ps.category)]);
+              ps.saved_cursor[size_t(ps.category)] = repaired;
+              apply_costume_and_preview(repaired, /*play_sound=*/false);
+            }
+          }
+        }
 
         // 1) Left / Right cycles costume sets (sub_825372E0: -1 Left, +1 Right, 0 none).
         ctx.r3.u64 = SelectBe32(base, s + sel::kPadPointerOffset);
@@ -412,13 +448,15 @@ REX_HOOK_RAW(sub_82525200) {
             const uint32_t new_real = catalog.LandingCostumeForCategory(
                 int(character), actual_count, unfiltered_list_count, next_cat, random_enabled, cur_real, is_dup,
                 ps.saved_cursor[size_t(next_cat)]);
-            apply_costume_and_preview(new_real);
+            ps.saved_cursor[size_t(next_cat)] = new_real;
+            apply_costume_and_preview(new_real, /*play_sound=*/true);
             return;
           }
         }
 
         // 2) While on a filtered set (not ALL), Up / Down navigates strictly within that set + its RANDOM slot.
-        const cf::Category active_cat = cf::LivePlayers()[size_t(player)].category;
+        cf::PlayerState& ps = cf::LivePlayers()[size_t(player)];
+        const cf::Category active_cat = ps.category;
         if (active_cat != cf::Category::kAll) {
           ctx.r3.u64 = SelectBe32(base, s + sel::kPadPointerOffset);
           sub_82537270(ctx, base);
@@ -429,7 +467,8 @@ REX_HOOK_RAW(sub_82525200) {
             const uint32_t new_real = catalog.StepFilteredCostume(
                 int(character), actual_count, unfiltered_list_count, active_cat, random_enabled, cur_real, vert,
                 is_dup);
-            apply_costume_and_preview(new_real);
+            ps.saved_cursor[size_t(active_cat)] = new_real;
+            apply_costume_and_preview(new_real, /*play_sound=*/true);
             return;
           }
         }

@@ -808,6 +808,10 @@ extern "C" REX_FUNC(__imp__sub_823391D0) {
 }
 extern "C" REX_FUNC(sub_82526CF0) { (void)base; Note("guest sub_82526CF0", ctx.r3.u32); }
 extern "C" REX_FUNC(sub_825267D0) { (void)base; Note("guest sub_825267D0", ctx.r3.u32); ctx.r3.u64 = 0; }
+extern "C" REX_FUNC(sub_825261B8) { (void)base; Note("guest sub_825261B8", ctx.r3.u32); ctx.r3.u64 = 0; }
+extern "C" REX_FUNC(sub_82526430) { (void)base; Note("guest sub_82526430", ctx.r3.u32); ctx.r3.u64 = 0; }
+extern "C" REX_FUNC(sub_82526B78) { (void)base; Note("guest sub_82526B78", ctx.r3.u32); ctx.r3.u64 = 0; }
+extern "C" REX_FUNC(sub_82521230) { (void)base; Note("guest sub_82521230", ctx.r3.u32); }
 extern "C" REX_FUNC(sub_82537270) { (void)base; Note("guest sub_82537270", ctx.r3.u32); }
 extern "C" REX_FUNC(sub_825372E0) { (void)base; Note("guest sub_825372E0", ctx.r3.u32); ctx.r3.u64 = 0; }
 extern "C" REX_FUNC(sub_82543010) { (void)base; Note("guest sub_82543010", ctx.r3.u32); }

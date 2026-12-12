@@ -349,6 +349,91 @@ void TestOverlayBadgeLayoutAndVisibility() {
   SetOverlayVisibilityCallback(nullptr);
 }
 
+void WriteBe32(uint8_t* p, uint32_t v) {
+  p[0] = uint8_t((v >> 24) & 0xFFu);
+  p[1] = uint8_t((v >> 16) & 0xFFu);
+  p[2] = uint8_t((v >> 8) & 0xFFu);
+  p[3] = uint8_t(v & 0xFFu);
+}
+
+uint32_t ReadBe32(const uint8_t* p) {
+  return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+}
+
+void TestSelectStructWriteAndCancelRestore() {
+  const Catalog cat = BuildSampleCatalog();
+  std::array<uint8_t, kSelectStructSize> s{};
+  WriteBe32(s.data() + kSelectTimerOffset, 0x12345678u);
+  WriteBe32(s.data() + kSelectSlotIndexOffset, 0u);
+  WriteBe32(s.data() + kSelectCursorWordOffset, 0u);
+  s[kSelectSlotCostumesOffset + 0u] = 0u;
+  s[kSelectCharCostumesOffset + 5u] = 0u;
+
+  // Player filters to DOA3 and lands on Kasumi's DOA3 COS. 1 (real index 10).
+  WriteSelectStructCostume(s.data(), 5, 10u);
+  CHECK(s[kSelectCharCostumesOffset + 5u] == 10u);
+  CHECK(s[kSelectSlotCostumesOffset + 0u] == 10u);
+  CHECK(ReadBe32(s.data() + kSelectCursorWordOffset) == 10u);
+  CHECK(ReadBe32(s.data() + kSelectTimerOffset) == 0u);
+
+  // Confirm increments slot_idx (0 -> 1); pressing B (sub_82525C70) decrements slot_idx (1 -> 0)
+  // and copies struct[52 + slot_idx] back into struct[112 + character].
+  WriteBe32(s.data() + kSelectSlotIndexOffset, 1u);
+  const uint32_t cancelled_slot = ReadBe32(s.data() + kSelectSlotIndexOffset) - 1u;
+  WriteBe32(s.data() + kSelectSlotIndexOffset, cancelled_slot);
+  const uint8_t restored = s[kSelectSlotCostumesOffset + cancelled_slot];
+  s[kSelectCharCostumesOffset + 5u] = restored;
+  CHECK(restored == 10u);
+  CHECK(s[kSelectCharCostumesOffset + 5u] == 10u);
+  CHECK(cat.CursorBelongsToCategory(5, 15u, 16u, Category::kDoa3, true, restored));
+
+  // Tag mode slot 1 preserves slot 0's saved costume and writes slot 1 independently.
+  WriteBe32(s.data() + kSelectSlotIndexOffset, 1u);
+  WriteBe32(s.data() + kSelectTimerOffset, 0x00000042u);
+  WriteSelectStructCostume(s.data(), 12, 8u, /*reset_timer=*/false);
+  CHECK(s[kSelectSlotCostumesOffset + 0u] == 10u);
+  CHECK(s[kSelectSlotCostumesOffset + 1u] == 8u);
+  CHECK(s[kSelectCharCostumesOffset + 12u] == 8u);
+  CHECK(ReadBe32(s.data() + kSelectCursorWordOffset) == 8u);
+  CHECK(ReadBe32(s.data() + kSelectTimerOffset) == 0x00000042u);
+
+  // Out-of-range slot_idx (>= 15) clamps to 14, matching sub_825265E0.
+  WriteBe32(s.data() + kSelectSlotIndexOffset, 19u);
+  WriteSelectStructCostume(s.data(), 5, 15u);  // RANDOM cursor
+  CHECK(s[kSelectSlotCostumesOffset + 14u] == 15u);
+  CHECK(s[kSelectCharCostumesOffset + 5u] == 15u);
+  CHECK(ReadBe32(s.data() + kSelectCursorWordOffset) == 15u);
+}
+
+void TestCursorBelongsToCategoryAndDesyncRecovery() {
+  const Catalog cat = BuildSampleCatalog();
+  const uint32_t actual = 15u;
+  const uint32_t unfiltered = 16u;
+
+  // ALL accepts any real costume and RANDOM (when enabled).
+  CHECK(cat.CursorBelongsToCategory(5, actual, unfiltered, Category::kAll, true, 0u));
+  CHECK(cat.CursorBelongsToCategory(5, actual, unfiltered, Category::kAll, true, 15u));
+  CHECK(!cat.CursorBelongsToCategory(5, actual, actual, Category::kAll, false, 15u));
+
+  // DOA3 for Kasumi owns {10, 11} plus RANDOM=15 when random_slot_enabled.
+  CHECK(cat.CursorBelongsToCategory(5, actual, unfiltered, Category::kDoa3, true, 10u));
+  CHECK(cat.CursorBelongsToCategory(5, actual, unfiltered, Category::kDoa3, true, 11u));
+  CHECK(cat.CursorBelongsToCategory(5, actual, unfiltered, Category::kDoa3, true, 15u));
+  CHECK(!cat.CursorBelongsToCategory(5, actual, actual, Category::kDoa3, false, 15u));
+  CHECK(!cat.CursorBelongsToCategory(5, actual, unfiltered, Category::kDoa3, true, 0u));
+  CHECK(!cat.CursorBelongsToCategory(5, actual, unfiltered, Category::kDoa3, true, 8u));
+  CHECK(!cat.CursorBelongsToCategory(5, actual, unfiltered, Category::kDoa3, true, 12u));
+
+  // Duplicate bump out of DOA3 (11 -> 12 into DOAX2 because opponent took 11):
+  // CursorBelongsToCategory detects the desync and LandingCostumeForCategory recovers inside DOA3 (10).
+  const uint32_t bumped = 12u;
+  CHECK(!cat.CursorBelongsToCategory(5, actual, unfiltered, Category::kDoa3, true, bumped));
+  const uint32_t recovered = cat.LandingCostumeForCategory(
+      5, actual, unfiltered, Category::kDoa3, true, bumped, [](uint8_t c) { return c == 11u; }, 11u);
+  CHECK(recovered == 10u);
+  CHECK(cat.CursorBelongsToCategory(5, actual, unfiltered, Category::kDoa3, true, recovered));
+}
+
 }  // namespace
 
 int main() {
@@ -359,6 +444,8 @@ int main() {
   TestPlayerResetAndCharacterSync();
   TestScopedRandomCostume();
   TestOverlayBadgeLayoutAndVisibility();
+  TestSelectStructWriteAndCancelRestore();
+  TestCursorBelongsToCategoryAndDesyncRecovery();
 
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

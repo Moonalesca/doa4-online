@@ -161,6 +161,17 @@ uint32_t Catalog::FilteredRowToReal(int character, uint32_t actual_count, uint32
   return uint32_t(list[0]);
 }
 
+bool Catalog::CursorBelongsToCategory(int character, uint32_t actual_count, uint32_t unfiltered_list_count,
+                                      Category category, bool random_slot_enabled, uint32_t real_cursor) const {
+  if (character < 0 || character >= kCharCount || actual_count == 0u) return false;
+  if (IsRandomCursorLocal(real_cursor, unfiltered_list_count, random_slot_enabled)) {
+    return !FilteredCostumes(character, actual_count, category).empty();
+  }
+  const uint32_t limit = std::min<uint32_t>(actual_count, 254u);
+  if (real_cursor >= limit) return false;
+  return category == Category::kAll || OwnerOf(character, real_cursor) == category;
+}
+
 Category Catalog::StepCategory(int character, uint32_t actual_count, Category current, int delta) const {
   const std::vector<Category> avail = AvailableCategories(character, actual_count);
   if (avail.size() <= 1u) return Category::kAll;
@@ -320,6 +331,27 @@ void SyncCharacter(Players& players, int player, int character) {
     p.character = character;
     p.category = Category::kAll;
     p.saved_cursor.fill(std::nullopt);
+  }
+}
+
+void WriteSelectStructCostume(uint8_t* select_struct, int character, uint32_t new_real, bool reset_timer) {
+  if (!select_struct || character < 0 || character >= kCharCount) return;
+  select_struct[kSelectCharCostumesOffset + uint32_t(character)] = static_cast<uint8_t>(new_real);
+  const uint32_t raw_slot = (uint32_t(select_struct[kSelectSlotIndexOffset + 0u]) << 24) |
+                            (uint32_t(select_struct[kSelectSlotIndexOffset + 1u]) << 16) |
+                            (uint32_t(select_struct[kSelectSlotIndexOffset + 2u]) << 8) |
+                            uint32_t(select_struct[kSelectSlotIndexOffset + 3u]);
+  const uint32_t clamped_slot = raw_slot < kTeamMaxSlots ? raw_slot : uint32_t(kTeamMaxSlots - 1u);
+  select_struct[kSelectSlotCostumesOffset + clamped_slot] = static_cast<uint8_t>(new_real);
+  select_struct[kSelectCursorWordOffset + 0u] = static_cast<uint8_t>((new_real >> 24) & 0xFFu);
+  select_struct[kSelectCursorWordOffset + 1u] = static_cast<uint8_t>((new_real >> 16) & 0xFFu);
+  select_struct[kSelectCursorWordOffset + 2u] = static_cast<uint8_t>((new_real >> 8) & 0xFFu);
+  select_struct[kSelectCursorWordOffset + 3u] = static_cast<uint8_t>(new_real & 0xFFu);
+  if (reset_timer) {
+    select_struct[kSelectTimerOffset + 0u] = 0u;
+    select_struct[kSelectTimerOffset + 1u] = 0u;
+    select_struct[kSelectTimerOffset + 2u] = 0u;
+    select_struct[kSelectTimerOffset + 3u] = 0u;
   }
 }
 
