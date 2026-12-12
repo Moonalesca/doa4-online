@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.31 (2026-12-12)
+
+### Fixed
+- **DOA ONLINE host migration self-disconnect / cascading lobby collapse:** Suppressed DOA4's same-frame `XSessionLeaveRemote(self)` (`0x000B0013`) on the old joined session handle while an in-place `ROOM_CLAIM` is in flight for that room (in both `rp_live` and `rpo_live::Report`), preventing promoting peers from posting `ROOM_LEAVE`, clearing their own room/carrier/gate state before `ROOM_CREATED` arrives, and triggering a self-delete cascade across the lobby.
+- **Character Select costume-filter B-cancel desync:** Synced `select_struct[52 + slot]` on filtered costume cursor moves so backing out with B and re-entering Character Select no longer desyncs the selected costume index.
+
+### Improved
+- **Profile-Guided Optimization (PGO):** Refreshed the LLVM 23.1.4 PGO profile (`pgo/doa4.profdata`) for `0.4.31`.
+
 ## 0.4.30 (2026-12-11)
 
 ### Fixed
