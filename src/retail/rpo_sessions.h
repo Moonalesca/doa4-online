@@ -92,6 +92,8 @@ class Table {  // not thread-safe: the caller holds its own lock
   // True when an active joined ROOM entry (room && !host && !left) exists for `sid` on an object other than
   // `exclude_object`.
   bool HasActiveJoined(uint32_t exclude_object, uint64_t sid) const;
+  // Returns the sid of `object` when it is an active joined ROOM entry (room && !host && !left), else std::nullopt.
+  std::optional<uint64_t> ActiveJoinedSid(uint32_t object) const;
   // Like LeaveJoinedBefore, except active joined entries matching `keep_sid` stay untouched for an in-place claim.
   std::vector<uint64_t> LeaveJoinedExcept(uint32_t object, uint64_t keep_sid);
   // Marks every active joined ROOM entry (excluding `exclude_object`) matching `sid` as left (sid 0 is a no-op).

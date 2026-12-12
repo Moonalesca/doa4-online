@@ -3034,6 +3034,156 @@ static void ClaimAbandonUndeliveredAndEvictedAck6() {
   }
 }
 
+// Regression test for DOA4 host migration self-disconnect:
+// During promotion, DOA4 queues XSessionLeaveRemote(self) on the old joined handle in the same frame as
+// XSessionCreate(HOST). While ROOM_CLAIM for kRoomSid is held (in kClaiming or kWaitRetry), ClaimingSid(kRoomSid)
+// must be true and live::Report(kTypeRoomLeave, kRoomSid) must NOT post ROOM_LEAVE, must NOT clear the room/gate/
+// catalog/carrier, and must allow the in-flight/retrying ROOM_CLAIM to complete successfully.
+// Explicit kTypeRoomDelete must still tear down the room, and after Abandon/Finish, ClaimingSid becomes false and
+// normal leaves work again.
+static void ClaimIgnoresLeaveWhileInFlight() {
+  namespace cat = doa4::rpo::catalog;
+  // 1. Leave during kClaiming and kWaitRetry is suppressed; claim completes cleanly.
+  {
+    FakeServer fake({});
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake));
+
+    const uint32_t peer_c = 0x0A0B0D;
+    const cat::Catalog peer_cat = MakeSimpleCatalog(0, 8, 8, 2, 3, 0xCC);
+    At(1000);
+    const uint32_t jt = live::BeginJoin(kRoomSid);
+    CHECK(jt != 0 && WaitUntil([&] { return live::Ready(jt); }, 500));
+    CHECK(live::FinishJoin(jt) == 0 && !live::Hosting() && live::CurrentSid() == kRoomSid && gate::InRoom());
+    CHECK(!live::ClaimingSid(kRoomSid));
+    CHECK(!live::ClaimingSid(0));
+
+    wire::Members absent;
+    absent.sid = live::SidBytes(kRoomSid);
+    absent.token = Tok77();
+    absent.members = {M(0x010203, "ME", 0), M(peer_c, "PEER", 0)};
+    fake.PushMemberCatalog(wire::MemberCatalog{live::SidBytes(kRoomSid), peer_c, cat::Encode(peer_cat)});
+    fake.PushMembers(absent);
+    CHECK(WaitUntil([&] {
+      Frame(1005);
+      const auto m = live::CurrentMembers();
+      return m && m->members.size() == 2 && live::MemberCatalogCopy(peer_c).has_value();
+    }, 500));
+
+    std::atomic<int> claim_n{0};
+    std::atomic<uint32_t> held_seq{0};
+    fake.set_handler([&](const doa4::rpo::fake::Received& r) -> std::vector<doa4::rpo::fake::Reply> {
+      if (r.type == wire::kTypeRoomClaim) {
+        const int n = ++claim_n;
+        if (n == 1) {
+          held_seq.store(r.seq);
+          return {};  // hold attempt #1 so leave arrives while in kClaiming
+        }
+        wire::Members promoted;
+        promoted.sid = live::SidBytes(kRoomSid);
+        promoted.token = Tok77();
+        promoted.members = {M(0x010203, "ME", 1), M(peer_c, "PEER", 0)};
+        return {{wire::kTypeMembers, wire::Encode(promoted)},
+                {wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{r.seq, 0, Tok77()})}};
+      }
+      return {};
+    });
+
+    At(1020);
+    const live::CreateCall call =
+        live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x7171, 0x8181, kRoomSid);
+    CHECK(call.ticket != 0);
+    CHECK(WaitUntil([&] { return held_seq.load() != 0; }, 500));
+    CHECK(live::ClaimingSid(kRoomSid));
+    CHECK(!live::ClaimingSid(0x8099999999999999ull));
+
+    // Leave arrives in the same frame while ROOM_CLAIM attempt #1 is in flight (kClaiming).
+    g_log.Take();
+    live::Report(wire::kTypeRoomLeave, kRoomSid);
+    CHECK(live::CurrentSid() == kRoomSid && !live::Hosting() && gate::InRoom());
+    CHECK(live::MemberCatalogCopy(peer_c).has_value() && *live::MemberCatalogCopy(peer_c) == peer_cat);
+    const auto lines1 = g_log.Take();
+    CHECK(AnyHolds(lines1, "rooms: leave ignored while claiming "));
+    CHECK(!AnyHolds(lines1, "gate: retail only off"));
+
+    // Reply attempt #1 with StatusRefused(2) -> transitions to kWaitRetry.
+    fake.SendFrame(wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{held_seq.load(), 2, {}}));
+    CHECK(WaitUntil([&] {
+      Frame(1040);
+      return !live::Ready(call.ticket);
+    }, 500));
+    QuietMs(30);
+    Frame(1050);
+    CHECK(live::ClaimingSid(kRoomSid));
+
+    // Leave arriving during kWaitRetry is also suppressed.
+    g_log.Take();
+    live::Report(wire::kTypeRoomLeave, kRoomSid);
+    CHECK(live::CurrentSid() == kRoomSid && gate::InRoom());
+    CHECK(AnyHolds(g_log.Take(), "rooms: leave ignored while claiming "));
+
+    // After kClaimRetryMs (150ms), attempt #2 fires and succeeds!
+    CHECK(WaitUntil([&] {
+      Frame(1250);
+      return live::Ready(call.ticket);
+    }, 500));
+    CHECK(claim_n.load() == 2);
+    CHECK(fake.count_type(wire::kTypeRoomLeave) == 0);
+    CHECK(live::FinishGameCreate(call.ticket) == 0);
+    CHECK(!live::ClaimingSid(kRoomSid));
+    CHECK(live::Hosting() && live::CurrentSid() == kRoomSid && gate::InRoom());
+    CHECK(live::MemberCatalogCopy(peer_c).has_value() && *live::MemberCatalogCopy(peer_c) == peer_cat);
+    live::ResetForTest();
+  }
+  // 2. Explicit ROOM_DELETE is NOT suppressed during a held claim; after Abandon, normal ROOM_LEAVE works again.
+  {
+    FakeServer fake({});
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake));
+
+    At(1000);
+    const uint32_t jt = live::BeginJoin(kRoomSid);
+    CHECK(jt != 0 && WaitUntil([&] { return live::Ready(jt); }, 500));
+    CHECK(live::FinishJoin(jt) == 0 && gate::InRoom());
+
+    fake.set_handler([](const doa4::rpo::fake::Received& r) -> std::vector<doa4::rpo::fake::Reply> {
+      if (r.type == wire::kTypeRoomClaim) return {};  // hold reply
+      if (r.type == wire::kTypeRoomJoin) {
+        return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, 0, Tok77()})}};
+      }
+      return {};
+    });
+
+    At(1020);
+    const live::CreateCall c1 =
+        live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x7272, 0x8282, kRoomSid);
+    CHECK(c1.ticket != 0 && live::ClaimingSid(kRoomSid));
+    // Abandon clears ClaimingSid -> subsequent leave proceeds normally.
+    live::Abandon(c1.ticket);
+    CHECK(!live::ClaimingSid(kRoomSid));
+    live::Report(wire::kTypeRoomLeave, kRoomSid);
+    CHECK(WaitUntil([&] { return fake.count_type(wire::kTypeRoomLeave) == 1; }, 500));
+    CHECK(live::CurrentSid() == 0 && !gate::InRoom());
+
+    // Re-join, start another held claim, and send explicit ROOM_DELETE -> must NOT be suppressed.
+    At(1100);
+    const uint32_t jt2 = live::BeginJoin(kRoomSid);
+    CHECK(jt2 != 0 && WaitUntil([&] { return live::Ready(jt2); }, 500));
+    CHECK(live::FinishJoin(jt2) == 0 && gate::InRoom());
+    At(1120);
+    const live::CreateCall c2 =
+        live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x7373, 0x8383, kRoomSid);
+    CHECK(c2.ticket != 0 && live::ClaimingSid(kRoomSid));
+    live::Report(wire::kTypeRoomDelete, kRoomSid);
+    CHECK(WaitUntil([&] { return fake.count_type(wire::kTypeRoomDelete) == 1; }, 500));
+    CHECK(live::CurrentSid() == 0 && !gate::InRoom());
+    live::Abandon(c2.ticket);
+    live::ResetForTest();
+  }
+}
+
 int main() {
   InitialValues();
   Pure();
@@ -3099,6 +3249,7 @@ int main() {
   ClaimFallbackOnNoRoomAndTimeout();
   ClaimFallbackAbortsIfSidMoved();
   ClaimAbandonUndeliveredAndEvictedAck6();
+  ClaimIgnoresLeaveWhileInFlight();
 
   live::SetRoomStartedHook({});
   live::SetClockForTest({});

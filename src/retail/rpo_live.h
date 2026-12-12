@@ -415,6 +415,8 @@ void SetMatchBlock(const uint8_t* netmatch);
 uint32_t NonmemberInputs();
 bool MatchGuardOn();
 bool Hosting();
+// True while a held ROOM_CLAIM originating from `sid` is still in flight (kClaiming, kWaitRetry, or kFallback).
+bool ClaimingSid(uint64_t sid);
 // Release plan Task 3 (DV4; rulings T3-R1, S2): the hook runs once each time the current sid moves from 0 to non-zero,
 // at BeginCreate and BeginJoin (a pending room counts as a room, the definition the Online tab's retail_room uses:
 // CurrentSid() != 0); not for a Begin while another non-zero sid is current, nor for a second Begin of the current sid;

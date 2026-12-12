@@ -357,6 +357,23 @@ void HasActiveJoinedCases() {
   CHECK(!t.HasActiveJoined(kO2, kS1));
 }
 
+void ActiveJoinedSidCases() {
+  Group("ActiveJoinedSidCases");
+  Table t;
+  CHECK(!t.ActiveJoinedSid(0).has_value());
+  CHECK(!t.ActiveJoinedSid(kO1).has_value());
+  t.PutRoom(kO1, kS1, false, kT1);
+  CHECK(t.ActiveJoinedSid(kO1) == std::optional<uint64_t>{kS1});
+  CHECK(!t.ActiveJoinedSid(kO2).has_value());
+  t.PutRoom(kO2, kS2, true, kT2);  // hosted: not joined
+  CHECK(!t.ActiveJoinedSid(kO2).has_value());
+  t.PutLocal(kO3);                 // local: not a room
+  CHECK(!t.ActiveJoinedSid(kO3).has_value());
+  // Once left, ActiveJoinedSid returns nullopt.
+  CHECK(Is(t.Report(kO1, Kind::kLeave), What::kPost, kS1));
+  CHECK(!t.ActiveJoinedSid(kO1).has_value());
+}
+
 void LeaveJoinedExceptCases() {
   Group("LeaveJoinedExceptCases");
   Table t;
@@ -430,6 +447,7 @@ int main() {
   ClassifyLeaveCases();
   ReadLeaveXuidsCases();
   HasActiveJoinedCases();
+  ActiveJoinedSidCases();
   LeaveJoinedExceptCases();
   FinishHostCreateClaimAndFallback();
   if (g_failures == 0) {

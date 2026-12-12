@@ -47,6 +47,14 @@ bool Table::HasActiveJoined(uint32_t exclude_object, uint64_t sid) const {
   return false;
 }
 
+std::optional<uint64_t> Table::ActiveJoinedSid(uint32_t object) const {
+  const auto it = entries_.find(object);
+  if (it == entries_.end()) return std::nullopt;
+  const Entry& e = it->second;
+  if (!e.room || e.host || e.left) return std::nullopt;
+  return e.sid;
+}
+
 std::vector<uint64_t> Table::LeaveJoinedExcept(uint32_t object, uint64_t keep_sid) {
   std::vector<uint64_t> sids;
   for (auto& [key, e] : entries_) {

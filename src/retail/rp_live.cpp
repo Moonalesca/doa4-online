@@ -1663,6 +1663,11 @@ bool SessionsHasActiveJoined(uint32_t exclude_object, uint64_t sid) {
   std::lock_guard<std::mutex> lock(s.sessions_mu);
   return s.sessions.HasActiveJoined(exclude_object, sid);
 }
+std::optional<uint64_t> SessionsActiveJoinedSid(uint32_t object) {
+  State& s = St();
+  std::lock_guard<std::mutex> lock(s.sessions_mu);
+  return s.sessions.ActiveJoinedSid(object);
+}
 std::vector<uint64_t> SessionsLeaveJoinedExcept(uint32_t object, uint64_t keep_sid) {
   State& s = St();
   std::lock_guard<std::mutex> lock(s.sessions_mu);
@@ -2036,7 +2041,18 @@ std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer
         }
         rp::LogLine(fmt::format("stand-in session: leave obj=@{} who={} self={} xuids=[{}]", Hex8(object),
                                 rpo::sessions::LeaveWhoName(who), Hex16(self_xuid), xuid_list));
-        if (who == rpo::sessions::LeaveWho::kRemote) skip_report = true;
+        if (who == rpo::sessions::LeaveWho::kRemote) {
+          skip_report = true;
+        } else if (const std::optional<uint64_t> joined_sid = SessionsActiveJoinedSid(object);
+                   joined_sid && rpo::live::ClaimingSid(*joined_sid)) {
+          // Host migration: DOA4 queues XSessionLeaveRemote(self) on the old joined handle in the same frame as
+          // XSessionCreate(HOST). Suppress it without marking the old entry left so that if the claim is cancelled
+          // before finishing, XSessionDelete(old_obj) still cleans up the room; on claim/fallback completion
+          // SessionsFinishHostCreate marks the old entry left.
+          skip_report = true;
+          rp::LogLine(fmt::format("stand-in session: leave obj=@{} suppressed (claim in flight for {})", Hex8(object),
+                                  session::IdText(*joined_sid)));
+        }
       }
       if (!skip_report) {
         const rpo::sessions::Route route = SessionsReport(object, kind);

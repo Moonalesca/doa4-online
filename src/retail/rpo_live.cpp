@@ -982,6 +982,15 @@ std::string HeldLine(const Held& h, uint32_t now) {
          std::to_string(h.max_gap);
 }
 
+// True when any held ROOM_CLAIM originated from `sid` (covers kClaiming, kWaitRetry, and kFallback). Under mu.
+bool HasHeldClaimLocked(const Rooms& r, uint64_t sid) {
+  if (sid == 0) return false;
+  for (const auto& [t, h] : r.held) {
+    if (h.type == wire::kTypeRoomClaim && h.claim_orig_sid == sid) return true;
+  }
+  return false;
+}
+
 // The current sid ends (a failed Finish, an Abandon, a leave or a delete). Under mu.
 void EndRoomLocked(Rooms& r, uint64_t sid) {
   if (sid == 0 || r.sid != sid) return;
@@ -1669,29 +1678,39 @@ void Report(uint8_t type, uint64_t sid) {
     case wire::kTypeRoomEnd: body = wire::Encode(wire::RoomEnd{b}); break;
     default: return;
   }
+  if (type != wire::kTypeRoomLeave && type != wire::kTypeRoomDelete) {
+    c->Post(type, std::move(body));
+    return;
+  }
   const uint32_t now = Now();
-  c->Post(type, std::move(body));
-  if (type != wire::kTypeRoomLeave && type != wire::kTypeRoomDelete) return;
   Rooms& r = RM();
   std::vector<std::string> lines;
   {
     std::lock_guard<std::mutex> l(r.mu);
-    // R105: the game's leave (0x000B0013) is the HOST's when a member leaves; the host goes on hosting: nothing
-    // changes here (the server answers it 0 and changes nothing, R22a; its next MEMBERS updates the room), and it is
-    // not re-posted (R106)
-    if (type == wire::kTypeRoomLeave && r.hosting && r.sid == sid) return;
-    r.last_end = Rooms::EndReport{type, sid, now};  // R106: re-posted once at the next sign-in rise
-    if (r.sid == sid) {
-      EndRoomLocked(r, sid);
-      // Task 21: the game left or deleted its room (a host's report of a member leaving returned above): retail-only
-      // ends
-      GateOffLocked(r, type == wire::kTypeRoomLeave ? "leave" : "delete", sid, lines);
-      if (Carrier* k = TheCarrier()) k->ClearRoom();
-    } else if (r.gate_sid == sid && !(type == wire::kTypeRoomLeave && r.gate_host)) {
-      // Task 26 I1 (P6-R28, P6-R32): the room that turned the gate on ends although a create or join of another sid
-      // has moved the current sid since (and failed, or is still held): retail-only ends with it. No room bookkeeping
-      // (that sid is not the current one). A leave while the remembered kind is host is R105's member leaving: kept
-      GateOffLocked(r, type == wire::kTypeRoomLeave ? "leave" : "delete", sid, lines);
+    // Host migration: DOA4 queues XSessionLeaveRemote(self) on the old joined handle in the same frame as
+    // XSessionCreate(HOST). Ignore that leave while ROOM_CLAIM for `sid` is held so we neither post ROOM_LEAVE
+    // nor tear down the room, carrier, or costume gate out from under our own claim.
+    if (type == wire::kTypeRoomLeave && HasHeldClaimLocked(r, sid)) {
+      lines.push_back("rooms: leave ignored while claiming " + SidHex(sid));
+    } else {
+      c->Post(type, std::move(body));
+      // R105: the game's leave (0x000B0013) is the HOST's when a member leaves; the host goes on hosting: nothing
+      // changes here (the server answers it 0 and changes nothing, R22a; its next MEMBERS updates the room), and it is
+      // not re-posted (R106)
+      if (type == wire::kTypeRoomLeave && r.hosting && r.sid == sid) return;
+      r.last_end = Rooms::EndReport{type, sid, now};  // R106: re-posted once at the next sign-in rise
+      if (r.sid == sid) {
+        EndRoomLocked(r, sid);
+        // Task 21: the game left or deleted its room (a host's report of a member leaving returned above): retail-only
+        // ends
+        GateOffLocked(r, type == wire::kTypeRoomLeave ? "leave" : "delete", sid, lines);
+        if (Carrier* k = TheCarrier()) k->ClearRoom();
+      } else if (r.gate_sid == sid && !(type == wire::kTypeRoomLeave && r.gate_host)) {
+        // Task 26 I1 (P6-R28, P6-R32): the room that turned the gate on ends although a create or join of another sid
+        // has moved the current sid since (and failed, or is still held): retail-only ends with it. No room bookkeeping
+        // (that sid is not the current one). A leave while the remembered kind is host is R105's member leaving: kept
+        GateOffLocked(r, type == wire::kTypeRoomLeave ? "leave" : "delete", sid, lines);
+      }
     }
   }
   Say(lines);
@@ -2074,6 +2093,12 @@ bool Hosting() {
   Rooms& r = RM();
   std::lock_guard<std::mutex> l(r.mu);
   return r.hosting;
+}
+
+bool ClaimingSid(uint64_t sid) {
+  Rooms& r = RM();
+  std::lock_guard<std::mutex> l(r.mu);
+  return HasHeldClaimLocked(r, sid);
 }
 
 std::optional<wire::Members> CurrentMembers() {
