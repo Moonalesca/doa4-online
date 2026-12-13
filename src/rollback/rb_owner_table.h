@@ -64,10 +64,11 @@ const std::vector<Entry>& AuditedRollbackEntries();
 std::vector<std::pair<uint32_t, uint32_t>> AuditedRollbackRanges();
 
 // Zeroes the host-wall-clock-dependent D3D Fence word (+0x04) of any static Xbox 360 D3DResource embedded in a
-// rollback sweep block (big-endian signature: Common = (type << 16) | 1 with type in 1..4 [VB/IB/Texture/Surface],
-// Fence != 0, ReadFence == 0xFFFF0000, and either Identifier == 0xFFFF0000 or, for D3DVertexBuffer (type 1, sizeof
-// 0x14), a valid GPUVERTEX_FETCH_CONSTANT dword[0] with low 2 bits == 3 and non-zero upper address bits). Copies raw
-// into *scratch lazily on the first modification; returns true iff *scratch holds the canonicalized bytes.
+// rollback sweep block (big-endian signature: Common = flags | (type << 16) | 1 with type in 1..4
+// [VB/IB/Texture/Surface] and optional D3DCOMMON_CPU_CACHED_MEMORY / D3DCOMMON_D3DCREATED flags in bits 30..31,
+// Fence != 0, ReadFence == 0xFFFF0000, and either Identifier == 0xFFFF0000, a valid D3DVertexBuffer (type 1)
+// GPUVERTEX_FETCH_CONSTANT dword[0] at +0x0C, or an aligned non-zero D3DIndexBuffer (type 2) Address at +0x0C). Copies
+// raw into *scratch lazily on the first modification; returns true iff *scratch holds the canonicalized bytes.
 bool ZeroStaticD3dResourceFences(const uint8_t* raw, size_t len, std::vector<uint8_t>* scratch, bool in_scratch);
 
 // Audited direct-caller .data slots (sorted ascending) that store process-heap D3DSurface* pointers returned by

@@ -197,13 +197,21 @@ bool ZeroStaticD3dResourceFences(const uint8_t* raw, size_t len, std::vector<uin
   for (size_t off = 4; off + 12 <= len; off += 4) {
     if (rd32(p, off + 4) != 0xFFFF0000u) continue;
     const uint32_t common = rd32(p, off - 4);
-    const uint32_t rtype = common >> 16;
+    // Allow D3DCOMMON_CPU_CACHED_MEMORY (0x40000000, e.g. Alpha-152 static 32x32 D3DTextures at
+    // 0x830C5D18..0x830C6037) and D3DCOMMON_D3DCREATED (0x80000000), while rejecting arbitrary
+    // non-flag bits in 0x3FF00000.
+    if ((common & 0x3FF00000u) != 0u) continue;
+    const uint32_t rtype = (common >> 16) & 0xFu;
     if (rtype < 1 || rtype > 4 || (common & 0xFFFFu) != 1u) continue;
     const uint32_t word_c = rd32(p, off + 8);
     if (word_c != 0xFFFF0000u) {
       // Xbox 360 D3DVertexBuffer (type 1, 20 bytes) stores GPUVERTEX_FETCH_CONSTANT dword[0] at +0x0C
       // (low 2 bits == 3 = GPUCONSTANTTYPE_VERTEX, non-zero physical address in upper 16 bits; e.g. 0x83457870).
-      if (rtype != 1u || (word_c & 3u) != 3u || (word_c & 0xFFFF0000u) == 0u) continue;
+      // Xbox 360 D3DIndexBuffer (type 2, 20 bytes) stores an aligned non-zero buffer Address at +0x0C
+      // (even address with non-zero upper 16 bits; e.g. Savannah Safari 0x8351686C..0x83516A04).
+      const bool valid_vb = (rtype == 1u) && (word_c & 3u) == 3u && (word_c & 0xFFFF0000u) != 0u;
+      const bool valid_ib = (rtype == 2u) && (word_c & 1u) == 0u && (word_c & 0xFFFF0000u) != 0u;
+      if (!valid_vb && !valid_ib) continue;
     }
     if (rd32(p, off) == 0u) continue;
     if (!in_scratch) {

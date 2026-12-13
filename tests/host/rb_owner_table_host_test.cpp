@@ -257,6 +257,28 @@ void TestZeroStaticD3dResourceFences() {
         vb_ok && get_be32(scratch, 4) == 0u && get_be32(scratch, 24) == 0u &&
         get_be32(scratch, 12) == 0xF7341003u && get_be32(scratch, 32) == 0xF7346003u &&
         get_be32(scratch, 44) == 0x01AB0003u && get_be32(scratch, 60) == 0x00001111u && get_be32(scratch, 76) == 0x00002222u);
+
+  // Xbox 360 static D3DIndexBuffer (type 2, 20 bytes) stores aligned buffer Address at +0x0C and Size at +0x10
+  // (e.g. Safari 0x8351686C: 00020001 0000D973 FFFF0000 F7398000 00000BB8).
+  // Xbox 360 static CPU-cached D3DTexture (Alpha-152 0x830C5D18..0x830C6037) sets D3DCOMMON_CPU_CACHED_MEMORY
+  // (0x40000000) in Common (0x40030001).
+  std::vector<uint8_t> ext_buf(140, 0x00);
+  put_be32(ext_buf, 0, 0x00020001u);   put_be32(ext_buf, 4, 0x0000D973u);   put_be32(ext_buf, 8, 0xFFFF0000u);   put_be32(ext_buf, 12, 0xF7398000u); put_be32(ext_buf, 16, 0x00000BB8u);
+  put_be32(ext_buf, 20, 0x40030001u);  put_be32(ext_buf, 24, 0x000025F7u);  put_be32(ext_buf, 28, 0xFFFF0000u);  put_be32(ext_buf, 32, 0xFFFF0000u);
+  put_be32(ext_buf, 40, 0x80030001u);  put_be32(ext_buf, 44, 0x00002601u);  put_be32(ext_buf, 48, 0xFFFF0000u);  put_be32(ext_buf, 52, 0xFFFF0000u);
+  put_be32(ext_buf, 60, 0xC0030001u);  put_be32(ext_buf, 64, 0x00002603u);  put_be32(ext_buf, 68, 0xFFFF0000u);  put_be32(ext_buf, 72, 0xFFFF0000u);
+  // Non-matching: IB with odd address, IB with upper16 == 0, invalid flag bits in 0x3FF00000.
+  put_be32(ext_buf, 80, 0x00020001u);  put_be32(ext_buf, 84, 0x00003333u);  put_be32(ext_buf, 88, 0xFFFF0000u);  put_be32(ext_buf, 92, 0xF7398001u);
+  put_be32(ext_buf, 100, 0x00020001u); put_be32(ext_buf, 104, 0x00004444u); put_be32(ext_buf, 108, 0xFFFF0000u); put_be32(ext_buf, 112, 0x00008000u);
+  put_be32(ext_buf, 120, 0x00130001u); put_be32(ext_buf, 124, 0x00005555u); put_be32(ext_buf, 128, 0xFFFF0000u); put_be32(ext_buf, 132, 0xFFFF0000u);
+  scratch.clear();
+  const bool ext_ok = doa4::rb::owner::ZeroStaticD3dResourceFences(ext_buf.data(), ext_buf.size(), &scratch, false);
+  Check("ZeroStaticD3dResourceFences: zeroes D3DIndexBuffer (Safari) and CPU-cached D3DTexture (Alpha-152) fences without false positives",
+        ext_ok && get_be32(scratch, 4) == 0u && get_be32(scratch, 24) == 0u &&
+        get_be32(scratch, 44) == 0u && get_be32(scratch, 64) == 0u &&
+        get_be32(scratch, 12) == 0xF7398000u && get_be32(scratch, 20) == 0x40030001u &&
+        get_be32(scratch, 84) == 0x00003333u && get_be32(scratch, 104) == 0x00004444u &&
+        get_be32(scratch, 124) == 0x00005555u);
 }
 
 void TestCanonicalizeTrackedD3dSlots() {
