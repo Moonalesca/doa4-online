@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.32 (2026-12-12)
+
+### Fixed
+- **Rollback desync on Savannah Safari (`0x18`) & Alpha-152 immediate desync:** Updated `ZeroStaticD3dResourceFences` (`rb_owner_table.cpp`) to recognize static `D3DIndexBuffer` headers (Savannah Safari `0x8351686C..0x83516A04`) and `D3DCOMMON_CPU_CACHED_MEMORY` (`0x40030001`) `D3DTexture` headers (Alpha-152 `0x830C5D18..0x830C6037`) so local GPU fence numbers no longer leak into rollback sweep hashes.
+- **Movie black / green / flashing green-black screen (issue #60 & boot Team Ninja logo):** Fixed three SDK physical write-watch / `SharedMemory` coherence bugs (`sdk-041` `df168001`): preserved host `PAGE_READONLY` on hard-watched pages during `PAGE_READONLY | PAGE_WRITECOMBINE` (`0x402`) protects, invalidated promoted soft-watched pages before `RequestRangesForConversion` texture uploads, and forced `SharedMemory` invalidation on `PhysicalHeap::Release`/`Decommit` and unwatched read-only-to-writable transitions.
+
 ## 0.4.31 (2026-12-12)
 
 ### Fixed
