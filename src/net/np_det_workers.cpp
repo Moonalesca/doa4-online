@@ -59,6 +59,7 @@
 
 #include "generated/default/dead_or_alive_4_funcs.h"
 
+#include "../doa4_heliport_danger_hooks.h"
 #include "../retail/rpo_costume_gate.h"
 #include "np_det.h"
 #include "np_det_internal.h"
@@ -421,6 +422,7 @@ void WorkersStop() {
     g_cv.notify_all();  // waiters see Stopped() and run free
     g_rpo_workers.Stop();
   }
+  doa4::heliport_danger::hooks::OnWorkersStop();
   // mode 4's waiters too; then the last lanes:, vsm: and cpu: lines (Mode() answers 0 once stopped: the decided mode is read)
   eng::Stop(g_mode.load(std::memory_order_relaxed));
 }
@@ -565,6 +567,9 @@ REX_HOOK_RAW(sub_82792140) {
     }
   }
   if (rpo_main && lr == 0x824F491Cu) g_rpo_workers.MainReachedMid();
+  if (lr == 0x824F491Cu && IsMainThread()) {
+    doa4::heliport_danger::hooks::OnMidEvent(base);
+  }
   __imp__sub_82792140(ctx, base);
   if (lr == 0x824F491Cu && IsMainThread()) g_stage_window = true;  // issue #10: the stage update waits from here to the join
   if (rpo_main) {

@@ -14,6 +14,7 @@
 
 #include "generated/default/dead_or_alive_4_funcs.h"
 
+#include "doa4_heliport_danger_hooks.h"
 #include "doa4_sdk.h"
 #include "doa4_stage_tiers.h"
 #include "doa4_stage_tiers_copies.h"
@@ -653,7 +654,17 @@ DOA4_STORY_COPY_HOOK(sub_82606F18, st::kStageHeliportNormal)
 DOA4_STORY_COPY_HOOK(sub_825F4410, st::kStageHeliportNormal)
 DOA4_STORY_COPY_HOOK(sub_825FDBA8, st::kStageHeliportNormal)
 DOA4_STORY_COPY_HOOK(sub_825FF0A8, st::kStageHeliportNormal)
-DOA4_STORY_COPY_HOOK(sub_825FFB30, st::kStageHeliportNormal)
+
+REX_HOOK_RAW(sub_825FFB30) {
+  const uint32_t pass = ctx.r4.u32;
+  if (const auto spoof = ActiveStorySpoof(base, st::kStageHeliportNormal)) {
+    doa4::stage_tiers_copy::CopyOf_sub_825FFB30(ctx, base, *spoof);
+  } else {
+    __imp__sub_825FFB30(ctx, base);
+  }
+  doa4::heliport_danger::hooks::OnWorkerPassDone(pass);
+}
+
 DOA4_STORY_COPY_HOOK(sub_82600288, st::kStageHeliportNormal)
 DOA4_STORY_COPY_HOOK(sub_82604538, st::kStageHeliportNormal)
 DOA4_STORY_COPY_HOOK(sub_826051C0, st::kStageHeliportNormal)
