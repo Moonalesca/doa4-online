@@ -28,6 +28,7 @@
 // R414, S5 Q4): a guest fiber made inside F+1..F+8 gets a new host fiber on the re-run, so the host table's hash can
 // differ with the guest state right; T19 reads block_differ knowing it.
 
+#include "doa4_alpha_colours.h"
 #include "rollback/rb_rung2_glue.h"
 
 #include "rollback/rb_driver.h"
@@ -125,6 +126,7 @@ class Rung2Hook final : public JudgeHook {
   static bool OpRewind(void* c) { return ::doa4::np::RewindForLoad(H(c)->cfg_.F); }
   static const char* OpClocks(void* c);
   static bool OpCounters(void* c) {
+    ::doa4::alpha_colours::RestoreTrailState(H(c)->alpha_trail_);
     return ::doa4::np::det::CountersSet(H(c)->counters_.values.data(), ::doa4::np::det::kGlueCounterCount);
   }
   // T19 Step 6a (ledger R430 (2)): the re-run hold, in place of the audio units' and the SDK values' restore.
@@ -156,6 +158,7 @@ class Rung2Hook final : public JudgeHook {
   // F's snapshot (taken at F's cut, threads parked).
   rewind::ClockSnapshot clocks_;
   ::doa4::np::det::GlueCounters counters_;
+  ::doa4::alpha_colours::TrailArray alpha_trail_{};
   rewind::UnitsSnap units_;
   rewind::AudioSnap audio_;
   uint32_t device_ = 0;
@@ -353,6 +356,7 @@ void Rung2Hook::Snapshot(uint32_t n, Driver& d) {
   const uint32_t limiter = ::doa4::np::det::LimiterPending();
   const uint32_t frames = ::doa4::np::ReplayFrames();
   const bool device_ok = ReadBe32(judge::kD3dDevicePtr, &device_);
+  alpha_trail_ = ::doa4::alpha_colours::SnapshotTrailState();
   const bool decl_ok =
       device_ok && rung2::DeviceInRange(device_) && ReadBytes(device_ + rung2::kDeclOffset, decl_, sizeof decl_);
   const bool d3d_ok = ReadBytes(rung2::kD3dPresentCount, d3d_, 4) && ReadBytes(rung2::kD3dRing1Index, d3d_ + 4, 8) &&

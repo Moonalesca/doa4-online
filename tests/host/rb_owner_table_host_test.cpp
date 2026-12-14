@@ -338,6 +338,52 @@ void TestCanonicalizeTrackedD3dSlots() {
         d_mod && get_be32(dyn_scratch, 0x6460) == 0xC2000008u &&
         get_be32(dyn_scratch, 0x6464) == 0x12345678u && get_be32(dyn_scratch, 0x6468) == 0u);
 
+  // Seaside Market Beach (stage 0x16) block 0x82F50000: sub_82714890 -> gfx_RenderTargetObj_SetDesc -> sub_82459F48
+  // stores a process-heap D3DSurface* at 0x82F527A0 (and sibling gfx_RenderTargetObj slots 0x82F527C8, 0x82F527E8,
+  // 0x82F52DC4). Host (0x4074FF80) and Joiner (0x400FE440) MUST canonicalize identically without touching nearby words.
+  std::vector<uint8_t> sea_host(0x10000, 0x00);
+  std::vector<uint8_t> sea_join(0x10000, 0x00);
+  put_be32(sea_host, 0x279C, 0x4074FF80u);  // non-slot word right before 0x82F527A0 (must stay intact)
+  put_be32(sea_join, 0x279C, 0x4074FF80u);
+  put_be32(sea_host, 0x27A0, 0x4074FF80u);
+  put_be32(sea_join, 0x27A0, 0x400FE440u);
+  put_be32(sea_host, 0x27C8, 0x4074FF80u);
+  put_be32(sea_join, 0x27C8, 0x400FE440u);
+  put_be32(sea_host, 0x27E8, 0x4075B9B0u);
+  put_be32(sea_join, 0x27E8, 0x40740BE0u);
+  put_be32(sea_host, 0x2DC4, 0x4075B9B0u);
+  put_be32(sea_join, 0x2DC4, 0x40740BE0u);
+  const std::vector<std::pair<uint32_t, uint32_t>> sea_hmap = {
+      {0x4074FF80u, 0xD1000004u}, {0x4075B9B0u, 0xD2000008u}};
+  const std::vector<std::pair<uint32_t, uint32_t>> sea_jmap = {
+      {0x400FE440u, 0xD1000004u}, {0x40740BE0u, 0xD2000008u}};
+  std::vector<uint8_t> sh_scratch, sj_scratch;
+  const bool sh_mod = doa4::rb::owner::CanonicalizeTrackedD3dSlots(0x82F50000u, sea_host.data(), sea_host.size(),
+                                                                   sea_hmap, {}, &sh_scratch, false);
+  const bool sj_mod = doa4::rb::owner::CanonicalizeTrackedD3dSlots(0x82F50000u, sea_join.data(), sea_join.size(),
+                                                                   sea_jmap, {}, &sj_scratch, false);
+  Check("CanonicalizeTrackedD3dSlots: Seaside Market 0x82F527A0 and sibling gfx_RenderTargetObj slots canonicalize identically",
+        sh_mod && sj_mod && sh_scratch == sj_scratch &&
+        get_be32(sh_scratch, 0x27A0) == 0xD1000004u && get_be32(sh_scratch, 0x27C8) == 0xD1000004u &&
+        get_be32(sh_scratch, 0x27E8) == 0xD2000008u && get_be32(sh_scratch, 0x2DC4) == 0xD2000008u &&
+        get_be32(sh_scratch, 0x279C) == 0x4074FF80u);
+
+  // Also verify 0x82E6EC2C / 0x82E6EC44 (sub_8245A2B0 -> gfx_RenderTargetObj_SetDescWithSecond).
+  std::vector<uint8_t> e6_host(0x10000, 0x00);
+  std::vector<uint8_t> e6_join(0x10000, 0x00);
+  put_be32(e6_host, 0xEC2C, 0x4074FF80u);
+  put_be32(e6_host, 0xEC44, 0x4075B9B0u);
+  put_be32(e6_join, 0xEC2C, 0x400FE440u);
+  put_be32(e6_join, 0xEC44, 0x40740BE0u);
+  std::vector<uint8_t> e6h_scratch, e6j_scratch;
+  const bool e6h_mod = doa4::rb::owner::CanonicalizeTrackedD3dSlots(0x82E60000u, e6_host.data(), e6_host.size(),
+                                                                    sea_hmap, {}, &e6h_scratch, false);
+  const bool e6j_mod = doa4::rb::owner::CanonicalizeTrackedD3dSlots(0x82E60000u, e6_join.data(), e6_join.size(),
+                                                                    sea_jmap, {}, &e6j_scratch, false);
+  Check("CanonicalizeTrackedD3dSlots: sub_8245A2B0 0x82E6EC2C/44 slots canonicalize identically",
+        e6h_mod && e6j_mod && e6h_scratch == e6j_scratch &&
+        get_be32(e6h_scratch, 0xEC2C) == 0xD1000004u && get_be32(e6h_scratch, 0xEC44) == 0xD2000008u);
+
   // No matching pointers -> lazy copy skipped (scratch stays empty).
   std::vector<uint8_t> zero_blk(0x10000, 0x00);
   std::vector<uint8_t> empty_scratch;

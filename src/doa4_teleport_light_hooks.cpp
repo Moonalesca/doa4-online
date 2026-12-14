@@ -53,7 +53,9 @@ doa4::GuestBytes Guest(uint8_t* base) {
       [base](uint32_t a, uint32_t v) { rex::memory::store_and_swap<uint32_t>(rex::memory::GuestPtr(base, a), v); }};
 }
 
-tl::SetStore g_store;
+// Deterministic per-recipe block indices: in mixed-colour Alpha-152 mirrors under rollback, a speculative teleport on
+// one peer must not shift the other colour's light-set descriptor VA stored in guest FxNodeObjects.
+tl::SetStore g_store{/*deterministic_per_recipe=*/true};
 tl::RefusalLatch g_latch;
 ac::HookSite g_light_site;
 

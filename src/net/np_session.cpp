@@ -137,6 +137,8 @@ REX_EXTERN(__imp__sub_82751AF0);  // D3DDevice_CreateVertexShader(r3 = bytecode)
 REX_EXTERN(__imp__sub_827517E8);  // D3DDevice_CreatePixelShader(r3 = bytecode) -> r3 = process-heap ptr
 REX_EXTERN(__imp__sub_823074E0);  // D3DDevice_CreateVertexDeclaration(r3 = dev, r4 = elems, r5 = out_ptr) -> hr
 REX_EXTERN(__imp__sub_823B8A70);  // CreateRenderTarget/CreateDepthStencilSurface wrapper(r10 = out_ptr) -> hr
+REX_EXTERN(__imp__sub_82459F48);  // gfx_RenderTargetObj_Create(r3 = obj) -> stores D3DSurface* at obj + 0x18
+REX_EXTERN(__imp__sub_8245A0B0);  // gfx_RenderTargetObj_CreateAndTally(r3 = obj) -> stores D3DSurface* at obj + 0x30
 REX_EXTERN(__imp__sub_8274E6B0);  // D3DDevice_CreateRenderTarget/CreateDepthStencilSurface -> r3 = process-heap D3DSurface*
 REX_EXTERN(__imp__sub_82543A40);  // One-shot SFX funnel(r3 = sound_id, r4 = params) -> r3 = handle or -1
 REX_EXTERN(__imp__sub_8277B888);  // Voice pool stop(r3 = voice_pool, r4 = min_id, r5 = max_id, r6 = 5)
@@ -3844,6 +3846,21 @@ REX_HOOK_RAW(sub_823B8A70) {
   const uint32_t out_va = ctx.r10.u32;
   __imp__sub_823B8A70(ctx, base);
   if (ctx.r3.u32 == 0 && out_va != 0) doa4::np::NoteRbD3dSlot(out_va);
+}
+
+// Render-target object creation helpers (sub_82459F48 -> obj+0x18, sub_8245A0B0 -> obj+0x30): call sub_8274E6B0
+// directly without going through sub_823B8A70 (e.g. Seaside Market Beach sub_82714890 -> 0x82F527A0, stage effect
+// sub_827160F8 -> 0x82F527C8/E8, offscreen blit sub_8276FD78 -> 0x82F52DC4). Record any .data slot dynamically.
+REX_HOOK_RAW(sub_82459F48) {
+  const uint32_t obj_va = ctx.r3.u32;
+  __imp__sub_82459F48(ctx, base);
+  if (obj_va != 0) doa4::np::NoteRbD3dSlot(obj_va + 0x18u);
+}
+
+REX_HOOK_RAW(sub_8245A0B0) {
+  const uint32_t obj_va = ctx.r3.u32;
+  __imp__sub_8245A0B0(ctx, base);
+  if (obj_va != 0) doa4::np::NoteRbD3dSlot(obj_va + 0x30u);
 }
 
 // D3DDevice_CreateRenderTarget / CreateDepthStencilSurface funnel (wrapped by sub_823B8A70, called lazily on stage

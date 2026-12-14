@@ -32,6 +32,11 @@ doa4::rb::HostSnap MakeSnap(uint32_t save_frame, int64_t np_frame, uint32_t tag)
   s.decl[0] = uint8_t(tag & 0xFFu);
   s.d3d[0] = uint8_t((tag + 7) & 0xFFu);
   s.d3d_ring1_slots[0] = uint8_t((tag + 13) & 0xFFu);
+  s.alpha_trail[0].valid = (tag & 1u) != 0;
+  s.alpha_trail[0].w[0] = 0u;
+  s.alpha_trail[0].w[1] = tag * 2u;
+  s.alpha_trail[0].w[2] = 0xFu;
+  s.alpha_trail[0].w[3] = 3u;
   return s;
 }
 
@@ -80,7 +85,8 @@ void TestPruneAfterAndConsecutiveRollbacks() {
   ring.PruneAfter(103);
   Check(ring.Size() == 4, "consecutive: after second PruneAfter(103) size == 4");
   const auto* s103 = ring.FindByNp(103);
-  Check(s103 != nullptr && s103->counters[0] == 2003 && s103->seeds.size() == 2 && s103->seeds[0].second == 2003,
+  Check(s103 != nullptr && s103->counters[0] == 2003 && s103->seeds.size() == 2 && s103->seeds[0].second == 2003 &&
+            s103->alpha_trail[0].valid && s103->alpha_trail[0].w[1] == 4006u && s103->alpha_trail[0].w[2] == 0xFu,
         "consecutive: 103 re-simulated snap preserved after second prune");
   Check(ring.FindByNp(104) == nullptr && ring.FindByNp(105) == nullptr,
         "consecutive: 104..105 pruned");

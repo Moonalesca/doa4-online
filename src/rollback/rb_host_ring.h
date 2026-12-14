@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "doa4_alpha_trail_state.h"
 #include "doa4_pause_reset.h"
 #include "rollback/rb_rewind.h"
 
@@ -29,6 +30,7 @@ struct HostSnap {
   std::array<uint32_t, kHostSnapCounters> counters{};
   std::vector<std::pair<uint32_t, uint32_t>> seeds;
   doa4::pause_reset::Pads pause_reset;
+  doa4::alpha_colours::TrailArray alpha_trail{};
   uint32_t device = 0;
   uint8_t decl[4] = {};
   uint8_t d3d[20] = {};

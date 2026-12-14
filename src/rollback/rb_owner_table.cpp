@@ -231,10 +231,14 @@ const std::vector<uint32_t>& StaticRbD3dSurfaceSlots() {
   // Direct callers of sub_8274E6B0 that store process-heap D3DSurface* pointers in .data outside the renderer scan
   // ranges (0x830C0000, 0x8315B000..0x8318FFFF, 0x8319F4C0..0x831AFFFF). Must remain strictly sorted ascending.
   static const std::vector<uint32_t> kSlots = {
+      0x82E6EC2Cu, 0x82E6EC44u,  // sub_8245A2B0 -> gfx_RenderTargetObj_SetDescWithSecond (0x82E6EC14 +0x18, +0x30)
       0x82E6ECA8u, 0x82E6ECACu,  // sub_824601B0 (+0x18, +0x1C)
       0x82E6EE28u, 0x82E6EE2Cu,  // sub_82473CF8 (+0x18, +0x1C)
       0x82E6EEA0u, 0x82E6EEA4u,  // sub_824759C8 (+0x10, +0x14)
       0x82E76248u, 0x82E7624Cu,  // sub_824F4CE8 (+0x30, +0x34)
+      0x82F527A0u,               // sub_82714890 -> gfx_RenderTargetObj_SetDesc (0x82F52788 +0x18; Seaside Market Beach)
+      0x82F527C8u, 0x82F527E8u,  // sub_827160F8 -> gfx_RenderTargetObj_SetDesc (0x82F527B0/+0x18, 0x82F527D0/+0x18)
+      0x82F52DC4u,               // sub_8276FD78 / sub_8276FE60 -> gfx_RenderTargetObj_SetDesc (0x82F52DAC +0x18)
       0x8342DA48u, 0x8342DA4Cu,  // sub_8258EBE0 Stage 0x0C slot 0 (0x83421E70 + 0xBBD8 / +0xBBDC)
       0x83439878u, 0x8343987Cu,  // sub_8258EBE0 Stage 0x0C slot 1 (0x8342DCA0 + 0xBBD8 / +0xBBDC)
   };

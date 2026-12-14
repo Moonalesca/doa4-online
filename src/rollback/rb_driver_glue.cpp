@@ -19,6 +19,7 @@
 // R408): rung 2's install (DOA4_RB_RUNG2* parsed once before ReadConfig's lines; on and not refused, it refuses the
 // smoke and the judge, and with the driver on its hook takes the judge slot), FinishRung2 after FinishJudge.
 
+#include "doa4_alpha_colours.h"
 #include "rollback/rb_announce.h"
 #include "rollback/rb_driver.h"
 #include "rollback/rb_changed.h"
@@ -181,6 +182,7 @@ void CaptureHostSnap(uint32_t save_frame, int64_t np_frame) {
   }
   snap.seeds = doa4::np::det::SeedsGet();
   snap.pause_reset = doa4::np::PauseResetGet();
+  snap.alpha_trail = doa4::alpha_colours::SnapshotTrailState();
   uint32_t device = 0;
   if (!SaveViewCommitted(judge::kD3dDevicePtr, 4) || !SaveViewReadBe32(judge::kD3dDevicePtr, &device)) {
     snap.invalid_why = "device unreadable";
@@ -525,6 +527,7 @@ RbLoad LoadNpFrame(::PPCContext& ctx, uint8_t* base, uint32_t target_np, uint32_
     if (!doa4::np::det::CountersSet(s.counters.data(), doa4::np::det::kGlueCounterCount)) return false;
     doa4::np::det::SeedsSet(s.seeds);
     doa4::np::PauseResetSet(s.pause_reset);
+    doa4::alpha_colours::RestoreTrailState(s.alpha_trail);
     rewind::TheHold().Arm(a->target_np, a->current_np);
     if (!SaveViewWriteChecked(s.device + rung2::kDeclOffset, s.decl, 4)) return false;
     if (!SaveViewWriteChecked(rung2::kD3dPresentCount, s.d3d, 4) ||
