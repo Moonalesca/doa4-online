@@ -941,6 +941,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     (void)settings.SetText(rex::SettingLayer::kTitle, "gpu.xenos.draw_resolution_scale_threshold",
                            "320");
     (void)settings.SetText(rex::SettingLayer::kTitle, "gpu.xenos.gpu_upload_prefetch", "true");
+    // Restore 0.3.8 default: snapshots learned dynamic VBs at VdSwap and excludes them from
+    // PrefetchFrameUploads so CPU workers cannot race GPU tile draws (e.g. Experimental Playground).
+    (void)settings.SetText(rex::SettingLayer::kTitle, "gpu.xenos.gpu_submit_snapshot", "true");
 
     // Resolve the player's base user_data_ folder (CLI --user_data_root/--app.user_root, else doa4_user_data, else
     // portable <exe_dir>/user or legacy fallback) BEFORE kInitOnly freezes app.user_root and app.cache_root.
