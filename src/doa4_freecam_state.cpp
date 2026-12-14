@@ -42,11 +42,12 @@ bool SceneAllowsFreeCam(const SceneSnapshot& s) {
   return s.scene_state == kSceneFight || s.scene_state == kSceneReplay || s.replay_flag != 0u;
 }
 
-bool SessionState::TryEnter(const SceneSnapshot& s, bool feature_enabled, int pad_slot, InputDevice dev) {
+bool SessionState::TryEnter(const SceneSnapshot& s, bool feature_enabled, int pad_slot, InputDevice dev,
+                            bool pause_on_enter) {
   if (!feature_enabled || !SceneAllowsFreeCam(s)) return false;
   active_ = true;
   exit_requested_ = false;
-  paused_ = false;
+  paused_ = pause_on_enter;
   step_pending_ = false;
   speed_ = SpeedTier::kNormal;
   hud_visible_ = true;

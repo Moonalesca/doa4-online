@@ -292,6 +292,54 @@ void TestPausedStepAt2xDoesNotDoubleStep() {
   CHECK(a.double_step);
 }
 
+void TestPauseOnEnter() {
+  SessionState st;
+  const SceneSnapshot fight = OfflineFight();
+
+  // Entering with pause_on_enter = true starts paused and freezes immediately on the first frame.
+  CHECK(st.TryEnter(fight, /*feature_enabled=*/true, 0, InputDevice::kKeyboard, /*pause_on_enter=*/true));
+  CHECK(st.active());
+  CHECK(st.paused());
+  FrameActions a = st.StepFrame(fight, true, 0, 1.0f);
+  CHECK(a.active);
+  CHECK(a.write_pause && a.pause_value == 1);
+  CHECK(a.freeze_timers);
+
+  // Subsequent frame while paused does not redundantly rewrite pause=1.
+  a = st.StepFrame(fight, true, 1, 1.0f);
+  CHECK(a.active);
+  CHECK(!a.write_pause);
+  CHECK(a.freeze_timers);
+
+  // Single-frame step works immediately from the auto-paused entry state.
+  st.RequestStepFrame();
+  a = st.StepFrame(fight, true, 1, 1.0f);
+  CHECK(a.active);
+  CHECK(a.write_pause && a.pause_value == 0);
+  CHECK(!a.freeze_timers);
+  a = st.StepFrame(fight, true, 0, 1.0f);
+  CHECK(a.active);
+  CHECK(a.write_pause && a.pause_value == 1);
+  CHECK(a.freeze_timers);
+
+  // Exiting while auto-paused cleanly unpauses the match.
+  st.RequestExit();
+  a = st.StepFrame(fight, true, 1, 1.0f);
+  CHECK(!a.active);
+  CHECK(a.exited_now);
+  CHECK(a.write_pause && a.pause_value == 0);
+  CHECK(!a.freeze_timers);
+
+  // Re-entering with pause_on_enter = false starts live (unpaused).
+  CHECK(st.TryEnter(fight, /*feature_enabled=*/true, 0, InputDevice::kController, /*pause_on_enter=*/false));
+  CHECK(st.active());
+  CHECK(!st.paused());
+  a = st.StepFrame(fight, true, 0, 1.0f);
+  CHECK(a.active);
+  CHECK(!a.write_pause);
+  CHECK(!a.freeze_timers);
+}
+
 }  // namespace
 
 int main() {
@@ -302,6 +350,7 @@ int main() {
   TestSceneExitAndOnlineForceRestore();
   TestMenuSuspendPreservesShotAndDisableRestores();
   TestPausedStepAt2xDoesNotDoubleStep();
+  TestPauseOnEnter();
   if (g_failures != 0) {
     std::fprintf(stderr, "FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

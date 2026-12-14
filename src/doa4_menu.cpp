@@ -1585,6 +1585,16 @@ void MenuDialog::DrawFreeCameraSection() {
     ImGui::TextDisabled("(disabled during online sessions)");
   }
 
+  bool pause_on_enter = rex::cvar::Query<bool>("doa4_freecam_pause_on_enter");
+  ImGui::BeginDisabled(online_locked);
+  if (ImGui::Checkbox("Pause match on Free Camera activation", &pause_on_enter)) {
+    if (SetPresentationSetting("doa4_freecam_pause_on_enter", pause_on_enter ? "true" : "false", false)) {
+      freecam::runtime::ReloadSettingsFromCvars();
+      REXLOG_INFO("[doa4][FREECAM] doa4_freecam_pause_on_enter = {}", pause_on_enter);
+    }
+  }
+  ImGui::EndDisabled();
+
   // Look sensitivity slider (live-updating while dragging, persisted on release).
   ImGui::PushID("freecam_look_sens");
   int look_sens = rex::cvar::Query<int32_t>("doa4_freecam_look_sens");

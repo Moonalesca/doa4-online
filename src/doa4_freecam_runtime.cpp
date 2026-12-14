@@ -74,6 +74,7 @@ struct RuntimeState {
   PadBindTable pad_binds = DefaultPadBinds();
   KeyBindTable key_binds = DefaultKeyBinds();
   bool feature_enabled = true;
+  bool pause_on_enter = false;
   bool session_locked = false;
   float look_sensitivity = 1.0f;
 
@@ -199,7 +200,7 @@ bool TryToggleLocked(int slot, InputDevice dev) {
     return false;
   }
   if (!g_rt.feature_enabled) return false;
-  if (!g_rt.session.TryEnter(g_rt.last_scene, g_rt.feature_enabled, slot, dev)) {
+  if (!g_rt.session.TryEnter(g_rt.last_scene, g_rt.feature_enabled, slot, dev, g_rt.pause_on_enter)) {
     REXLOG_INFO("[doa4][FREECAM] toggle ignored (scene={} replay={} online={} np={} locked={} views={})",
                 g_rt.last_scene.scene_state, g_rt.last_scene.replay_flag, g_rt.last_scene.retail_online,
                 g_rt.last_scene.np_active, g_rt.last_scene.session_locked, g_rt.last_scene.any_view_active);
@@ -210,9 +211,10 @@ bool TryToggleLocked(int slot, InputDevice dev) {
   g_rt.has_step_time = false;
   ClearHeldInputsLocked();
   g_driving_slot.store(g_rt.session.pad_slot(), std::memory_order_release);
+  g_freeze_timers.store(g_rt.session.paused(), std::memory_order_release);
   g_active.store(true, std::memory_order_release);
-  REXLOG_INFO("[doa4][FREECAM] entered (slot={}, device={})", g_rt.session.pad_slot(),
-              dev == InputDevice::kController ? "pad" : "kbd");
+  REXLOG_INFO("[doa4][FREECAM] entered (slot={}, device={}, paused={})", g_rt.session.pad_slot(),
+              dev == InputDevice::kController ? "pad" : "kbd", g_rt.session.paused());
   return true;
 }
 
@@ -250,11 +252,13 @@ void SetMenuSuspended(bool suspended) {
 
 void ReloadSettingsFromCvars() {
   const bool enabled = rex::cvar::Query<bool>("doa4_freecam_enabled");
+  const bool pause_on_enter = rex::cvar::Query<bool>("doa4_freecam_pause_on_enter");
   const int32_t sens_pct = rex::cvar::Query<int32_t>("doa4_freecam_look_sens");
   const std::string pad_str = rex::cvar::Query<std::string>("doa4_freecam_pad_binds");
   const std::string key_str = rex::cvar::Query<std::string>("doa4_freecam_key_binds");
   std::lock_guard<std::mutex> lk(g_rt.mu);
   g_rt.feature_enabled = enabled;
+  g_rt.pause_on_enter = pause_on_enter;
   g_rt.look_sensitivity = std::clamp(float(sens_pct) / 100.0f, kLookSensMin, kLookSensMax);
   g_rt.pad_binds = ParsePadBinds(pad_str);
   g_rt.key_binds = ParseKeyBinds(key_str);

@@ -48,7 +48,8 @@ struct FrameActions {
 
 class SessionState {
  public:
-  bool TryEnter(const SceneSnapshot& s, bool feature_enabled, int pad_slot, InputDevice dev);
+  bool TryEnter(const SceneSnapshot& s, bool feature_enabled, int pad_slot, InputDevice dev,
+                bool pause_on_enter = false);
   void RequestExit();
   void TogglePause();
   void RequestStepFrame();
