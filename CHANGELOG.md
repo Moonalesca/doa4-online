@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.33 (2026-12-14)
+
+### Added
+- **Free Camera auto-pause toggle (issue #61):** Added a **"Pause match on Free Camera activation"** checkbox in **Esc -> Controls -> Free Camera** (`doa4_freecam_pause_on_enter`, default `false`, saved to `dead_or_alive_4.toml`). When enabled, entering Free Camera immediately pauses the match or replay and freezes round/transition timers while still allowing single-frame stepping, manual resume, and automatic unpause on exit.
+
+### Fixed
+- **Rollback desync on Seaside Market Beach (`0x16`) & Alpha-152 attacks:**
+  - Hooked `gfx_RenderTargetObj_Create` (`sub_82459F48`) and `gfx_RenderTargetObj_CreateAndTally` (`sub_8245A0B0`) and expanded `StaticRbD3dSurfaceSlots` (`rb_owner_table.cpp`) to canonicalize `D3DSurface*` slots created directly via `sub_8274E6B0` (including Seaside Market Beach's `0x82F527A0` and sibling render-target slots).
+  - Snapshotted and restored Alpha-152's host trail ring state (`g_trail`) inside `rb_host_ring`, and made `doa4::teleport_light::SetStore` assign deterministic per-recipe block indices so Alpha-152 spinning cartwheel, teleport, and trail attacks no longer diverge across rollback or host/peer execution.
+- **DOA ONLINE ~10-second lobby pause on player leave / host migration:** Reconciled authoritative server roster departures (`live::CurrentMembers()`) directly into DOA4's guest lobby roster (`0x833F81D0`) and host-migration `0x0C`/`0x0D` wait-list (`session_obj + 4104`), immediately pruned departed members during migration probes, and refreshed guest cached host `in_addr`/`XNADDR` and heartbeat silence counters on same-SID `ROOM_CLAIM` (`0x0C`) migration probes.
+- **Tritower Heliport (`0x25`) electric-rope dangerzone SFX:** Fixed missing/misfired electric-rope dangerzone sound effects (`hel_danger`) when an opponent is hit into the electrified ropes on Tritower Heliport.
+- **Savannah Safari giraffe vertical seam & stage-wide mirrored-normal seams:** Added an in-place big-endian `HEND3N` normal seam welder on stage `XPR2` loads (`sub_8277E648`) that averages unwelded mirrored `X = 0` centerline normals on curved stage meshes while preserving thin double-sided sheets (`|n_a + n_b| < 0.4`) and UV boundaries — fixing the vertical lighting crease on Safari animals (giraffe, zebra, bird, baby gazelle, elephant, wildebeest), Experimental Playground dinosaurs, Tritower Heliport helicopters, and symmetrical stage props across all affected stages without mutating disk assets or simulation state.
+- **Experimental Playground water flickering & story-ending green-screen coherence (`sdk-041` `36e822db`):** Restored DOA4's `gpu.xenos.gpu_submit_snapshot = "true"` title default in `dead_or_alive_4_app.h` (preventing CPU workers and `PrefetchFrameUploads` from racing GPU tile draws on dynamic vertex buffers) and bumped `netplay_sdk.txt` to `36e822db` (bringing in `6f698a40` to exclude GPU-written resolved surfaces such as 256×256 water/reflection targets from upload prefetch and `36e822db` to force-invalidate GPU cache on host `TranslatePhysical` writes).
+
 ## 0.4.32 (2026-12-12)
 
 ### Fixed
