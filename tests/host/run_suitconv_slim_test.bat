@@ -36,9 +36,11 @@ type nul > "%LOG%"
 for %%f in (num tpr core slimread slimgrid slimscan slimwrite) do (
   clang-cl %CXXFLAGS% /c "%SRC%\doa4_suitconv_%%f.cpp" /Fo"%OUT%\obj\doa4_suitconv_%%f.obj" >> "%LOG%" 2>&1 || goto failed
 )
+clang-cl %CXXFLAGS% /c "%SRC%\doa4_model_copies.cpp" /Fo"%OUT%\testobj\doa4_model_copies.obj" >> "%LOG%" 2>&1 || goto failed
+clang-cl %CXXFLAGS% /c "%SRC%\doa4_afs_overlay.cpp" /Fo"%OUT%\testobj\doa4_afs_overlay.obj" >> "%LOG%" 2>&1 || goto failed
 clang-cl %CXXFLAGS% /c "%~dp0suitconv_slim_host_test.cpp" /Fo"%OUT%\testobj\suitconv_slim_host_test.obj" >> "%LOG%" 2>&1
 if errorlevel 1 goto failed
-clang-cl /nologo "%OUT%\testobj\suitconv_slim_host_test.obj" "%OUT%\obj\doa4_suitconv_num.obj" "%OUT%\obj\doa4_suitconv_tpr.obj" "%OUT%\obj\doa4_suitconv_core.obj" "%OUT%\obj\doa4_suitconv_slimread.obj" "%OUT%\obj\doa4_suitconv_slimgrid.obj" "%OUT%\obj\doa4_suitconv_slimscan.obj" "%OUT%\obj\doa4_suitconv_slimwrite.obj" /Fe"%OUT%\suitconv_slim_host_test.exe" >> "%LOG%" 2>&1
+clang-cl /nologo "%OUT%\testobj\suitconv_slim_host_test.obj" "%OUT%\testobj\doa4_model_copies.obj" "%OUT%\testobj\doa4_afs_overlay.obj" "%OUT%\obj\doa4_suitconv_num.obj" "%OUT%\obj\doa4_suitconv_tpr.obj" "%OUT%\obj\doa4_suitconv_core.obj" "%OUT%\obj\doa4_suitconv_slimread.obj" "%OUT%\obj\doa4_suitconv_slimgrid.obj" "%OUT%\obj\doa4_suitconv_slimscan.obj" "%OUT%\obj\doa4_suitconv_slimwrite.obj" /Fe"%OUT%\suitconv_slim_host_test.exe" >> "%LOG%" 2>&1
 if errorlevel 1 goto failed
 rem The FP scan of every converter object comes first: any FMA instruction or C runtime math call (or a scan that
 rem cannot run) fails the runner with the default summary shape, as one failed check, and the test does not run.

@@ -1251,6 +1251,28 @@ void CaseBoundLoggedOncePerPackage() {
   if (g_failures) DumpLog();
 }
 
+// DOA4 Online (water reflections, doa4_model_copies.h): a model served with bytes changed in place still binds once the
+// app has named the changed bytes (AddServedEdits); a change it did not name does not bind.
+void CaseServedEditsStillBind() {
+  Scratch s("served");
+  const Hash h = BuildResource();
+  doa4::doa2u::PackageFiles p{.name = "pkgE", .surface = s.Write("p/s.bin", LiveSurface(h))};
+  uint8_t* base = Guest();
+  const uint8_t was = base[kResource + 100];
+  doa4::doa2u::AddServedEdits(kModelBytes, {{100, {was}}});
+  bool threw;
+  const auto r = InstallNoThrow({p}, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1);
+  base[kResource + 100] = uint8_t(was ^ 1);  // the served byte
+  Bind(kModel);
+  CHECK(CountLines("DOA2U surface bound: model=00200000") == 1);
+  base[kResource + 101] = uint8_t(base[kResource + 101] ^ 1);  // a byte no edit names
+  Bind(kModel2);
+  CHECK(CountLines("DOA2U surface bound: model=") == 1);
+  if (g_failures) DumpLog();
+}
+
 void CaseCapturesOffWithoutSwitch() {
   Scratch s("capoff");
   const fs::path logs = s.root / "logs";
@@ -5613,6 +5635,7 @@ const Case kCases[] = {
     {"second_install_refused", CaseSecondInstallRefused},
     {"accessory_angles_not_written", CaseAccessoryAnglesNotWritten},
     {"bound_logged_once_per_package", CaseBoundLoggedOncePerPackage},
+    {"served_edits_still_bind", CaseServedEditsStillBind},
     {"captures_off_without_switch", CaseCapturesOffWithoutSwitch},
     {"captures_on_with_switch", CaseCapturesOnWithSwitch},
     {"shader_derived_from_image", CaseShaderDerivedFromImage},

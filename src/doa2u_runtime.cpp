@@ -79,6 +79,9 @@ struct Package {
   std::optional<doa2u_neck::Row> neck;  // DOA2U fix 4: the `neck` role (D2NECK1), when the entry has one
 };
 std::vector<std::shared_ptr<Package>> packages;
+// DOA4 Online: models served with bytes changed (doa2u::AddServedEdits), filled at start-up before any binding.
+struct ServedEdits { uint64_t size; std::vector<std::pair<uint64_t,std::vector<uint8_t>>> original; };
+std::vector<ServedEdits> served_edits;
 std::mutex registry_mutex;
 std::map<uint32_t,std::shared_ptr<Instance>> registry;
 uint32_t next_generation=0;
@@ -147,7 +150,22 @@ void binding(PPCContext& ctx,uint8_t* base,uint32_t object,uint32_t resource,boo
       const uint64_t size=uint64_t(REX_LOAD_U32(resource+4))+12+REX_LOAD_U32(resource+8);
       if(std::none_of(packages.begin(),packages.end(),[&](const auto& p){return size==p->bytes;})) return;
       const auto actual=Sha256(std::span<const uint8_t>(REX_RAW_ADDR(resource),size_t(size)));
-      const auto selected=std::find_if(packages.begin(),packages.end(),[&](const auto& p){return size==p->bytes && actual==p->hash;});
+      auto selected=std::find_if(packages.begin(),packages.end(),[&](const auto& p){return size==p->bytes && actual==p->hash;});
+      // DOA4 Online: a model served with its copies' decl words changed (doa4_model_copies) hashes as its file once the
+      // file's bytes are put back.
+      for(const auto& edits:served_edits) {
+        if(selected!=packages.end()) break;
+        if(edits.size!=size) continue;
+        std::vector<uint8_t> file(REX_RAW_ADDR(resource),REX_RAW_ADDR(resource)+size_t(size));
+        bool fits=true;
+        for(const auto& [at,was]:edits.original) {
+          if(at>file.size() || was.size()>file.size()-at){fits=false;break;}
+          std::copy(was.begin(),was.end(),file.begin()+ptrdiff_t(at));
+        }
+        if(!fits) continue;
+        const auto restored=Sha256(std::span<const uint8_t>(file));
+        selected=std::find_if(packages.begin(),packages.end(),[&](const auto& p){return size==p->bytes && restored==p->hash;});
+      }
       if(selected==packages.end()) return;
       auto instance=std::make_shared<Instance>(); instance->resource=resource;
       instance->package=*selected;
@@ -1349,6 +1367,9 @@ std::string joined(const std::vector<std::string>& names) {
 namespace doa2u {
 void SetCaptureLogsFolder(const std::filesystem::path& logs) { capture_logs=logs; }
 bool Active() { return active.load(std::memory_order_acquire); }
+void AddServedEdits(uint64_t size,std::vector<std::pair<uint64_t,std::vector<uint8_t>>> original) {
+  if(!original.empty()) served_edits.push_back(ServedEdits{size,std::move(original)});
+}
 
 InstallResult InstallPackages(const std::vector<PackageFiles>& entries) {
   InstallResult result;

@@ -27,6 +27,7 @@
 // prints the scan's time and AddCopies' (slim mode) on a synthetic suit of about 25000 triangles. Last line:
 // "PASSED: N checks, 0 failures" or "FAILED: ...".
 
+#include "../../src/doa4_model_copies.h"
 #include "../../src/doa4_suitconv_slim.h"
 #include "slim_synth.h"
 
@@ -3320,6 +3321,117 @@ static void TestRetailDeclFlags() {
   CHECK(!sl::RetailDeclFlags(nullptr, &why));
 }
 
+// Water reflections for imported models (doa4_model_copies, served at start-up): on a built suit Plan changes the same
+// words RetailDeclFlags does and keeps the cat; on the DOA2U shape (the shadow group lists textured copies, no 0x02
+// group) it adds a 0x02 group listing the same copies, moves no other byte of the cat, and leaves word 6 of those
+// shared copies alone. EditedSource serves the edits for any read window. Refusals change nothing.
+static void TestModelCopies() {
+  namespace mc = doa4::model_copies;
+  using MS = doa4::afs::MemorySource;
+  const auto served = [](const Bytes& tpr, const std::vector<mc::ByteEdit>& edits, uint64_t at, size_t n) {
+    mc::EditedSource es(std::make_shared<MS>(tpr), edits);
+    Bytes out(n);
+    return es.Read(at, out.data(), n) ? out : Bytes{};
+  };
+  const auto map_of = [](const Bytes& cat) {
+    uint32_t t2 = 0;
+    for (const auto& [t, v] : tp::CatDir(cat))
+      if (t == 2) t2 = v;
+    return tp::ParseT2(cat, t2).first;
+  };
+  const auto is = [](const sl::MapGroup& g, uint8_t v) { return g.kind == sl::MapGroup::Kind::kMarker && g.value == v; };
+  int built = 0, doa2u = 0;
+  for (const char* name : {"base", "keys60", "dense", "vorder", "frames", "map_i1", "g4_first", "self"}) {
+    const add::AddCase* c = add::FindAdd(name);
+    if (!c) continue;
+    const add::Files f = add::FilesOf(*c);
+    sl::Result core;
+    std::string err;
+    if (!sl::SlimCopies(name, f.tpr, f.cat, f.ref_tpr, f.ref_cat, CopyMode::kSlim, &core, &err)) continue;
+    ++built;
+    // (a) a built suit
+    mc::Fix fix;
+    CHECKF(mc::Plan(MS(core.tpr), MS(core.cat), &fix, &err), "%s: plan (%s)", name, err.c_str());
+    CHECKF(fix.cat.empty() && !fix.reflection_added, "%s: cat kept", name);
+    sl::Result flagged = core;
+    CHECKF(sl::RetailDeclFlags(&flagged, &err), "%s: flags", name);
+    CHECKF(served(core.tpr, fix.tpr, 0, core.tpr.size()) == flagged.tpr, "%s: same words as RetailDeclFlags", name);
+    CHECKF((fix.copies_flagged > 0) == (flagged.tpr != core.tpr), "%s: copies_flagged", name);
+    for (uint64_t at : {uint64_t(0), uint64_t(1), uint64_t(core.tpr.size() / 3)}) {
+      const size_t n = size_t(std::min<uint64_t>(core.tpr.size() - at, 4099));
+      CHECKF(served(core.tpr, fix.tpr, at, n) == Bytes(flagged.tpr.begin() + int64_t(at), flagged.tpr.begin() + int64_t(at + n)),
+             "%s: window at %llu", name, static_cast<unsigned long long>(at));
+    }
+    mc::Fix again;
+    CHECKF(mc::Plan(MS(flagged.tpr), MS(core.cat), &again, &err) && again.Empty(), "%s: second pass", name);
+    // (b) the DOA2U shape: one 0x04 group naming the reflection copies, no 0x02 group
+    const auto groups = map_of(core.cat);
+    const auto g2 = std::find_if(groups.begin(), groups.end(), [&](const auto& g) { return is(g, 2); });
+    if (g2 == groups.end()) continue;
+    std::vector<sl::MapGroup> shaped;
+    for (const auto& g : groups)
+      if (!is(g, 2) && !is(g, 4)) shaped.push_back(g);
+    sl::MapGroup g4 = *g2;
+    g4.value = 4;
+    shaped.push_back(g4);
+    Bytes cat2;
+    try {
+      cat2 = sl::CatWithMap(core.cat, shaped);
+    } catch (const std::exception& e) {
+      CHECKF(false, "%s: shaped cat (%s)", name, e.what());
+      continue;
+    }
+    ++doa2u;
+    mc::Fix d;
+    CHECKF(mc::Plan(MS(core.tpr), MS(cat2), &d, &err), "%s: doa2u plan (%s)", name, err.c_str());
+    CHECKF(d.reflection_added && !d.cat.empty() && d.cat.size() > cat2.size() && d.cat.size() % 16 == 0, "%s: group added", name);
+    if (d.cat.empty()) continue;
+    const auto got = map_of(d.cat);
+    CHECKF(got.size() == shaped.size() + 1 && is(got.back(), 2) && got.back().items == g2->items, "%s: 0x02 group", name);
+    for (size_t i = 0; i < shaped.size() && i < got.size(); ++i)
+      CHECKF(got[i].kind == shaped[i].kind && got[i].value == shaped[i].value && got[i].items == shaped[i].items,
+             "%s: group %zu kept", name, i);
+    std::set<size_t> dir_words;  // the type-2 entries' value words: the only cat bytes that may change
+    for (uint64_t q = (uint64_t(cat2[4]) << 24) | (uint64_t(cat2[5]) << 16) | (uint64_t(cat2[6]) << 8) | cat2[7];
+         q + 8 <= cat2.size() && cat2[size_t(q)] != 0; q += 8)
+      if (cat2[size_t(q) + 2] == 2)
+        for (size_t k = 4; k < 8; ++k) dir_words.insert(size_t(q) + k);
+    bool kept = true;
+    for (size_t i = 0; i < cat2.size(); ++i)
+      if (d.cat[i] != cat2[i] && !dir_words.count(i)) kept = false;
+    CHECKF(kept && !dir_words.empty(), "%s: no other cat byte moved", name);
+    // the words: 8 by the rule, 6 kept (each copy is now in both groups)
+    const Bytes t = served(core.tpr, d.tpr, 0, core.tpr.size());
+    const auto geo0 = tp::ParseMdlGeo(tp::Xpr::Parse(core.tpr).res[1].blob);
+    const auto geo = tp::ParseMdlGeo(tp::Xpr::Parse(t).res[1].blob);
+    const auto main_flag = [&](uint32_t code) {
+      for (const auto& [cd, id] : got[0].items)
+        if (cd == code)
+          for (const auto& dc : geo0.at(id).decls)
+            if (dc.head[8] == 1) return true;
+      return false;
+    };
+    for (const auto& [code, id] : g2->items)
+      for (size_t k = 0; k < geo.at(id).decls.size(); ++k) {
+        CHECKF(geo[id].decls[k].head[8] == (main_flag(code) ? 1u : 0u), "%s: doa2u copy %u word 8", name, unsigned(id));
+        CHECKF(geo[id].decls[k].head[6] == geo0[id].decls[k].head[6], "%s: doa2u copy %u word 6 kept", name, unsigned(id));
+      }
+    mc::Fix twice;
+    CHECKF(mc::Plan(MS(t), MS(d.cat), &twice, &err) && twice.Empty(), "%s: doa2u second pass", name);
+  }
+  CHECKF(built >= 6 && doa2u >= 6, "%d built, %d doa2u-shaped", built, doa2u);
+  // refusals: false, a reason, an empty fix
+  const add::AddCase* c = add::FindAdd("base");
+  const Bytes tpr = c ? add::FilesOf(*c).tpr : Bytes{};
+  const Bytes junk{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17};
+  for (const auto& [t, k] : {std::pair<Bytes, Bytes>{junk, junk}, {tpr, junk}, {junk, tpr}}) {
+    mc::Fix fx;
+    fx.copies_flagged = 7;
+    std::string why;
+    CHECK(!mc::Plan(MS(t), MS(k), &fx, &why) && !why.empty() && fx.Empty() && fx.copies_flagged == 0);
+  }
+}
+
 // Malformed input through the public entry (final fix wave F5): the synthetic "base" add case's files, each of the
 // four truncated at a spread of lengths and each header word of the suit's tpr and cat (and of the reference's tpr)
 // flipped, in both modes. Per call: no crash, and either a build (*out replaced) or a refusal that leaves *out as it
@@ -3769,6 +3881,7 @@ int main(int argc, char** argv) {
   if (argc == 2 && std::strcmp(argv[1], "--bench") == 0) return Bench();
   RunGroup(TestSynthRoundTrip, "synth_round_trip");
   RunGroup(TestRetailDeclFlags, "retail_decl_flags");
+  RunGroup(TestModelCopies, "model_copies");
   RunGroup(TestStripRemovesCopies, "strip_removes_copies");
   RunGroup(TestStripNotTrailing, "strip_not_trailing_in_list_order");
   RunGroup(TestStripRefusals, "strip_refusals");

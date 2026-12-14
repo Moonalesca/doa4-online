@@ -41,8 +41,12 @@
     texture they don't have, and every copy dropped a per-body-part setting its costume part carries). This is the likely
     reason neither fighter showed a reflection on the two stages whose water the fighters stand in. The extras costumes are
     rebuilt at start-up by themselves; **import the swimsuits again** (the "built by an older importer" note shows).
-    Not yet tested in the game. DOA2U outfits have no reflection copies at all yet, so a fight with one there may still
-    lose its reflections.
+    Not yet tested in the game.
+  - **DOA2U outfits and other library costumes on those stages:** a converted DOA2U outfit had shadow copies but no
+    reflection group, and its copies carried the same wrong per-body-part setting. At start-up every library model is
+    now served with a reflection group (its textured shadow copies, listed again) and the retail settings; the files in
+    your costume folders never change, and the DOA2U physics still find their model. The log says how many models were
+    changed ("reflection copies: ..."). Not yet tested in the game.
   - Not yet fixed: the swimsuits' missing physics.
 
 ## 0.4.0 (2026-12-05)
