@@ -3646,6 +3646,110 @@ int main() {
     CHECK(tr.ShouldDropLateRewind(5u, 9u, 1u, 0u, 4u, 9u, 0u));
     CHECK(tr.ShouldDropLateRewind(5u, 9u, 1u, 0u, 4u, 9u, 0xFFFFFFFFu));
   }
+  {  // Lobby leave / host-migration fixes: ShouldUpdateMigratedHostAddr
+    auto make_0c = [](uint8_t members, uint64_t sid) {
+      const size_t len = 58u + size_t(members) * 62u;
+      std::vector<uint8_t> pkt(len, 0u);
+      const uint16_t body = static_cast<uint16_t>(len - 2u);
+      pkt[0] = static_cast<uint8_t>(body >> 8);
+      pkt[1] = static_cast<uint8_t>(body & 0xFFu);
+      pkt[2] = 12u;
+      for (int i = 0; i < 8; ++i) pkt[29u + i] = static_cast<uint8_t>(sid >> (56 - i * 8));
+      pkt[53] = members;
+      return pkt;
+    };
+    const uint64_t kSid = 0x8011223344556677ull;
+    const uint32_t kNewHostAddr = 0x0A000002u;
+    const auto p = make_0c(2u, kSid);
+    // Same-SID 0x0C on guest in lobby (state 2) or match (state 139): must update host in_addr.
+    CHECK(mt::ShouldUpdateMigratedHostAddr(p, kNewHostAddr, kSid, 0u, 1u, 0u, 2u));
+    CHECK(mt::ShouldUpdateMigratedHostAddr(p, kNewHostAddr, kSid, 0u, 1u, 0u, 139u));
+    // Different SID: retail's sub_824480D8 -> sub_824486C8 handles it normally.
+    CHECK(!mt::ShouldUpdateMigratedHostAddr(p, kNewHostAddr, kSid + 1u, 0u, 1u, 0u, 2u));
+    // Host, not in session, non-zero substate, wrong session state, or zero addr: must NOT update.
+    CHECK(!mt::ShouldUpdateMigratedHostAddr(p, kNewHostAddr, kSid, 1u, 1u, 0u, 2u));
+    CHECK(!mt::ShouldUpdateMigratedHostAddr(p, kNewHostAddr, kSid, 0u, 0u, 0u, 2u));
+    CHECK(!mt::ShouldUpdateMigratedHostAddr(p, kNewHostAddr, kSid, 0u, 1u, 1u, 2u));
+    CHECK(!mt::ShouldUpdateMigratedHostAddr(p, kNewHostAddr, kSid, 0u, 1u, 0u, 72u));
+    CHECK(!mt::ShouldUpdateMigratedHostAddr(p, 0u, kSid, 0u, 1u, 0u, 2u));
+    // Wrong packet type or bad length: rejected.
+    auto bad_type = p;
+    bad_type[2] = 10u;
+    CHECK(!mt::ShouldUpdateMigratedHostAddr(bad_type, kNewHostAddr, kSid, 0u, 1u, 0u, 2u));
+    auto short_pkt = p;
+    short_pkt.pop_back();
+    CHECK(!mt::ShouldUpdateMigratedHostAddr(short_pkt, kNewHostAddr, kSid, 0u, 1u, 0u, 2u));
+  }
+  {  // Lobby leave / host-migration fixes: MemberDepartureTracker
+    const std::array<uint8_t, 16> tok1 = {1, 2, 3};
+    const std::array<uint8_t, 16> tok2 = {4, 5, 6};
+    const uint64_t p1 = 0x0009000000000001ull;
+    const uint64_t p2 = 0x0009000000000002ull;
+    const uint64_t p3 = 0x0009000000000003ull;
+    const uint64_t p4 = 0x0009000000000004ull;
+
+    mt::MemberDepartureTracker tr;
+    // Initial 3-player room: everyone present -> no evictions.
+    const uint64_t srv3[] = {p1, p2, p3};
+    const uint64_t ros3[] = {p1, p2, p3};
+    auto r = tr.Tick(1000u, tok1, srv3, p1, true, ros3, {});
+    CHECK(r.evict_roster.empty() && r.prune_waitlist.empty());
+
+    // Host sees p3 leave MEMBERS while p3 is still stuck in DOA4 roster (0x06 dropped):
+    // Before 500ms grace -> waits for normal UDP 0x06; at 500ms -> evicts p3.
+    const uint64_t srv2[] = {p1, p2};
+    r = tr.Tick(1100u, tok1, srv2, p1, true, ros3, {});
+    CHECK(r.evict_roster.empty());
+    r = tr.Tick(1599u, tok1, srv2, p1, true, ros3, {});
+    CHECK(r.evict_roster.empty());
+    r = tr.Tick(1600u, tok1, srv2, p1, true, ros3, {});
+    CHECK(r.evict_roster.size() == 1u && r.evict_roster[0] == p3);
+
+    // Newly joining p4 whose UDP packet beats TCP MEMBERS (never seen in MEMBERS):
+    // Survives past 500ms (uses 2000ms unseen grace), cancelled once MEMBERS catches up.
+    const uint64_t ros_join[] = {p1, p2, p4};
+    r = tr.Tick(2000u, tok1, srv2, p1, true, ros_join, {});
+    CHECK(r.evict_roster.empty());
+    r = tr.Tick(3500u, tok1, srv2, p1, true, ros_join, {});
+    CHECK(r.evict_roster.empty());
+    const uint64_t srv_joined[] = {p1, p2, p4};
+    r = tr.Tick(3600u, tok1, srv_joined, p1, true, ros_join, {});
+    CHECK(r.evict_roster.empty());
+
+    // Wait-list entry already absent from DOA4 roster is pruned IMMEDIATELY (0ms).
+    const uint64_t wl_stale[] = {p3, p2};
+    r = tr.Tick(3700u, tok1, srv_joined, p1, true, ros_join, wl_stale);
+    CHECK(r.evict_roster.empty());
+    CHECK(r.prune_waitlist.size() == 1u && r.prune_waitlist[0] == p3);
+
+    // Guest observing non-host p3 leave uses longer guest grace (1500ms) so host 0x0A arrives first;
+    // guest observing slot 0 (host p1) leave uses fast host grace (500ms).
+    mt::MemberDepartureTracker gtr;
+    r = gtr.Tick(1000u, tok1, srv3, p2, false, ros3, {});
+    CHECK(r.evict_roster.empty());
+    const uint64_t srv_no_p3[] = {p1, p2};
+    r = gtr.Tick(1100u, tok1, srv_no_p3, p2, false, ros3, {});
+    CHECK(r.evict_roster.empty());
+    r = gtr.Tick(2599u, tok1, srv_no_p3, p2, false, ros3, {});
+    CHECK(r.evict_roster.empty());
+    r = gtr.Tick(2600u, tok1, srv_no_p3, p2, false, ros3, {});
+    CHECK(r.evict_roster.size() == 1u && r.evict_roster[0] == p3);
+
+    mt::MemberDepartureTracker gtr_host_gone;
+    r = gtr_host_gone.Tick(1000u, tok1, srv3, p2, false, ros3, {});
+    const uint64_t srv_no_p1[] = {p2, p3};
+    r = gtr_host_gone.Tick(1100u, tok1, srv_no_p1, p2, false, ros3, {});
+    CHECK(r.evict_roster.empty());
+    r = gtr_host_gone.Tick(1600u, tok1, srv_no_p1, p2, false, ros3, {});
+    CHECK(r.evict_roster.size() == 1u && r.evict_roster[0] == p1);
+
+    // Token change resets seen/pending history; local_xuid is never evicted even if absent from MEMBERS.
+    const uint64_t srv_other[] = {p2};
+    r = gtr_host_gone.Tick(1700u, tok2, srv_other, p1, true, ros3, {});
+    CHECK(r.evict_roster.empty());
+    r = gtr_host_gone.Tick(4000u, tok2, srv_other, p1, true, ros3, {});
+    CHECK(r.evict_roster.size() == 1u && r.evict_roster[0] == p3);  // p1 (local) never evicted, p2 present
+  }
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

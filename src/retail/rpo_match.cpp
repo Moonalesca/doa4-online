@@ -777,4 +777,96 @@ bool SpectatorPlayTracker::ShouldDropLateRewind(uint32_t state, uint32_t stream_
   return static_cast<int32_t>(pkt_seq - max_played_) <= 0;
 }
 
+bool ShouldUpdateMigratedHostAddr(std::span<const uint8_t> pkt, uint32_t from_in_addr, uint64_t current_sid_be,
+                                  uint32_t is_host, uint32_t in_session, uint32_t substate, uint32_t session_state) {
+  if (from_in_addr == 0u || pkt.size() < 58u) return false;
+  if (pkt[2] != 12u) return false;
+  const uint64_t hdr_len = ReadBE(pkt, 0, 2) + ReadBE(pkt, 11, 2) + 2u;
+  if (hdr_len != pkt.size()) return false;
+  const size_t expected_len = static_cast<size_t>(pkt[53]) * 62u + 58u;
+  if (expected_len != pkt.size()) return false;
+  if (is_host != 0u || in_session == 0u || substate != 0u) return false;
+  if (session_state != 2u && session_state != 139u) return false;
+  return ReadBE(pkt, 29, 8) == current_sid_be;
+}
+
+void MemberDepartureTracker::Reset() {
+  active_ = false;
+  token_.fill(0);
+  seen_xuids_.clear();
+  pending_.clear();
+}
+
+DepartureReconcile MemberDepartureTracker::Tick(uint64_t now_ms, const std::array<uint8_t, 16>& token,
+                                                std::span<const uint64_t> server_member_xuids, uint64_t local_xuid,
+                                                bool is_host, std::span<const uint64_t> roster_xuids,
+                                                std::span<const uint64_t> waitlist_xuids) {
+  DepartureReconcile out;
+  if (server_member_xuids.empty()) {
+    Reset();
+    return out;
+  }
+  if (!active_ || token_ != token) {
+    Reset();
+    active_ = true;
+    token_ = token;
+  }
+
+  const auto contains = [](std::span<const uint64_t> s, uint64_t x) {
+    return std::find(s.begin(), s.end(), x) != s.end();
+  };
+
+  for (const uint64_t x : server_member_xuids) {
+    if (x == 0u) continue;
+    if (std::find(seen_xuids_.begin(), seen_xuids_.end(), x) == seen_xuids_.end()) {
+      seen_xuids_.push_back(x);
+    }
+  }
+
+  // Drop pending entries that returned to server MEMBERS or are no longer in DOA4's roster/wait-list.
+  pending_.erase(
+      std::remove_if(pending_.begin(), pending_.end(),
+                     [&](const Pending& p) {
+                       return contains(server_member_xuids, p.xuid) ||
+                              (!contains(roster_xuids, p.xuid) && !contains(waitlist_xuids, p.xuid));
+                     }),
+      pending_.end());
+
+  const uint64_t slot0_xuid = roster_xuids.empty() ? 0u : roster_xuids[0];
+
+  const auto check_absent = [&](uint64_t xuid) -> bool {
+    if (xuid == 0u || xuid == local_xuid) return false;
+    if (contains(server_member_xuids, xuid)) return false;
+    auto it = std::find_if(pending_.begin(), pending_.end(), [xuid](const Pending& p) { return p.xuid == xuid; });
+    if (it == pending_.end()) {
+      const bool seen = std::find(seen_xuids_.begin(), seen_xuids_.end(), xuid) != seen_xuids_.end();
+      pending_.push_back(Pending{xuid, now_ms, seen});
+      return false;
+    }
+    const uint64_t grace =
+        !it->was_seen ? kDepartUnseenGraceMs
+                      : ((is_host || xuid == slot0_xuid) ? kDepartSeenHostGraceMs : kDepartSeenGuestGraceMs);
+    return now_ms >= it->first_absent_ms && (now_ms - it->first_absent_ms) >= grace;
+  };
+
+  for (const uint64_t x : roster_xuids) {
+    if (check_absent(x)) {
+      if (std::find(out.evict_roster.begin(), out.evict_roster.end(), x) == out.evict_roster.end()) {
+        out.evict_roster.push_back(x);
+      }
+    }
+  }
+
+  for (const uint64_t x : waitlist_xuids) {
+    if (x == 0u || x == local_xuid) continue;
+    // Any wait-list entry already absent from DOA4's roster can never reply 0x0D: prune immediately.
+    const bool prune = !contains(roster_xuids, x) || check_absent(x);
+    if (prune && std::find(out.prune_waitlist.begin(), out.prune_waitlist.end(), x) == out.prune_waitlist.end()) {
+      out.prune_waitlist.push_back(x);
+    }
+  }
+
+  return out;
+}
+
 }  // namespace doa4::rpo::match

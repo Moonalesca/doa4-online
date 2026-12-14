@@ -50,6 +50,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
+#include <vector>
 
 #include "../doa4_freecam_runtime.h"
 #include <mutex>
@@ -64,6 +66,7 @@
 
 #include "../net/np_digest.h"
 #include "rp_hash.h"
+#include "rpo_addr.h"
 #include "rpo_carrier.h"
 #include "rpo_costume_gate.h"
 #include "rpo_live.h"
@@ -79,7 +82,12 @@ REX_EXTERN(sub_8242BD10);
 REX_EXTERN(__imp__sub_8242BD10);
 REX_EXTERN(sub_824060A8);
 REX_EXTERN(sub_8242D1B0);
+REX_EXTERN(__imp__sub_8242D1B0);
+REX_EXTERN(sub_8242EF30);
+REX_EXTERN(__imp__sub_8242CCD0);
+REX_EXTERN(__imp__sub_82447020);
 REX_EXTERN(sub_82449BC8);
+REX_EXTERN(sub_8244B248);
 REX_EXTERN(__imp__sub_8242F558);
 REX_EXTERN(__imp__sub_82434D48);
 REX_EXTERN(__imp__sub_824F59B0);
@@ -139,6 +147,10 @@ mt::SceneGenTracker g_scene_gen;
 // Spectator smoothness: per-stream playback high-water tracker (guarded by g_spec_mu; never held across guest calls).
 std::mutex g_spec_mu;
 mt::SpectatorPlayTracker g_spec_tracker;
+
+// Online lobby departure reconciliation (guarded by g_depart_mu; never held across guest calls).
+std::mutex g_depart_mu;
+mt::MemberDepartureTracker g_depart_tracker;
 
 // Send-before-wait state used inside sub_8242F6E0 (guarded by g_step_mu for pure state reads/writes only, never held
 // across WaitForOthers or guest calls).
@@ -379,6 +391,158 @@ REX_HOOK_RAW(sub_8242BD10) {
     }
   }
   __imp__sub_8242BD10(ctx, base);
+}
+
+// Same-SID ROOM_CLAIM host migration fix (sub_8242CCD0, recomp.137.cpp:4358):
+// When a surviving guest receives 0x0C with new_sid == old_sid, retail replies 0x0D and returns early without calling
+// sub_824480D8 -> sub_824486C8, leaving *(mgr + 104) (session_obj + 80, cached host in_addr) pointed at the departed
+// old host. Update *(mgr + 104), XSESSION_INFO.hostAddress (mgr + 40..75), and reset heartbeat counters so future
+// 0x06 clean-leave packets and 0x08 roster ACKs reach the new host.
+REX_HOOK_RAW(sub_8242CCD0) {
+  const uint32_t pkt = ctx.r3.u32;
+  const uint32_t from_in_addr = ctx.r4.u32;
+  const uint32_t len = ctx.r5.u32;
+  bool update_host_addr = false;
+  uint32_t mgr = 0;
+  uint32_t host_num = 0;
+  if (live::Online() && pkt != 0 && len >= 58u && len <= 1210u) {
+    mgr = MwLoad32(base, 0x82E6EC10u);
+    if (mgr != 0) {
+      if (const auto num = doa4::rpo::NumberOfGameAddress(from_in_addr)) {
+        if (mt::ShouldUpdateMigratedHostAddr(std::span<const uint8_t>(base + pkt, len), from_in_addr,
+                                             MwLoad64(base, mgr + 32u), MwLoad32(base, mgr + 468u),
+                                             MwLoad32(base, mgr + 472u), MwLoad32(base, mgr + 100u),
+                                             MwLoad32(base, mgr + 96u))) {
+          update_host_addr = true;
+          host_num = *num;
+        }
+      }
+    }
+  }
+  __imp__sub_8242CCD0(ctx, base);
+  if (update_host_addr) {
+    const uint32_t old_addr = MwLoad32(base, mgr + 104u);
+    MwStore32(base, mgr + 104u, from_in_addr);
+    const std::array<uint8_t, 36> xn = doa4::rpo::XnAddrOf(host_num);
+    std::memcpy(base + mgr + 40u, xn.data(), xn.size());
+    // Match sub_824486C8 (recomp.157.cpp:4199-4215): reset member heartbeat silence/error counters on host handoff.
+    const uint32_t count = std::min<uint32_t>(MwLoad32(base, 0x833F9A90u), 16u);
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t entry = 0x833F81D0u + i * 396u;
+      MwStore32(base, entry + 384u, 0u);
+      MwStore32(base, entry + 388u, 0u);
+      MwStore32(base, entry + 392u, 0u);
+    }
+    if (old_addr != from_in_addr) {
+      REXLOG_INFO("[doa4][RPO] same-SID 0x0C migration: updated guest host in_addr {:#010x} -> {:#010x} (player {})",
+                  old_addr, from_in_addr, host_num);
+    }
+  }
+}
+
+// Keep host-migration 0x0C/0x0D wait-list in sync when a member is removed from 0x833F81D0 (sub_8242D1B0):
+// Retail never removes departed peers from session_obj + 4104, forcing sub_82446588 to stall the lobby for 10s.
+REX_HOOK_RAW(sub_8242D1B0) {
+  const uint64_t removed_xuid = ctx.r4.u64;
+  __imp__sub_8242D1B0(ctx, base);
+  if (live::Online() && removed_xuid != 0u) {
+    const uint32_t mgr = MwLoad32(base, 0x82E6EC10u);
+    if (mgr != 0 && MwLoad32(base, mgr + 4264u) == 6u) {
+      const PPCContext saved = ctx;
+      const uint32_t host_csr = ctx.fpscr.GetCSR();
+      ctx.r3.u64 = removed_xuid;
+      sub_8244B248(ctx, base);
+      ctx = saved;
+      ctx.fpscr.SetCSR(host_csr);
+    }
+  }
+}
+
+// Reconcile authoritative server MEMBERS departures into DOA4's roster (0x833F81D0) and migration wait-list before
+// sub_82447020 ticks the lobby (sub_8243C2C8) and host-migration probe state (sub_82446588).
+REX_HOOK_RAW(sub_82447020) {
+  const uint32_t session_obj = ctx.r3.u32;
+  if (!live::InRoom()) {
+    std::lock_guard<std::mutex> lk(g_depart_mu);
+    g_depart_tracker.Reset();
+    __imp__sub_82447020(ctx, base);
+    return;
+  }
+  if (session_obj != 0) {
+    const uint32_t mgr = MwLoad32(base, 0x82E6EC10u);
+    if (mgr != 0 && session_obj == mgr + 24u && MwLoad32(base, session_obj + 448u) != 0 &&
+        MwLoad32(base, mgr + 16u) != 16u) {
+      const std::optional<doa4::rpo::wire::Members> members = live::CurrentMembers();
+      if (!members || members->members.empty()) {
+        std::lock_guard<std::mutex> lk(g_depart_mu);
+        g_depart_tracker.Reset();
+      } else {
+        const uint64_t local_xuid = MwLocalId(base);
+        if (local_xuid != 0u) {
+          std::vector<uint64_t> server_xuids;
+          server_xuids.reserve(members->members.size());
+          for (const auto& m : members->members) {
+            if (doa4::rpo::ValidNumber(m.number)) server_xuids.push_back(doa4::rpo::XuidOf(m.number));
+          }
+          const uint32_t rcount = std::min<uint32_t>(MwLoad32(base, 0x833F9A90u), 16u);
+          std::vector<uint64_t> roster_xuids;
+          roster_xuids.reserve(rcount);
+          for (uint32_t i = 0; i < rcount; ++i) {
+            roster_xuids.push_back(MwLoad64(base, 0x833F81D0u + i * 396u + 18u));
+          }
+          const uint32_t mig_state = MwLoad32(base, session_obj + 4240u);
+          std::vector<uint64_t> waitlist_xuids;
+          if (mig_state == 6u) {
+            const uint32_t wcount = std::min<uint32_t>(MwLoad32(base, session_obj + 4224u), 15u);
+            waitlist_xuids.reserve(wcount);
+            for (uint32_t i = 0; i < wcount; ++i) {
+              waitlist_xuids.push_back(MwLoad64(base, session_obj + 4104u + i * 8u));
+            }
+          }
+          const bool is_host =
+              MwLoad32(base, session_obj + 444u) != 0 && !roster_xuids.empty() && roster_xuids[0] == local_xuid;
+          const uint64_t now_ms = static_cast<uint64_t>(MwNowUs() / 1000);
+          mt::DepartureReconcile res;
+          {
+            std::lock_guard<std::mutex> lk(g_depart_mu);
+            res = g_depart_tracker.Tick(now_ms, members->token, server_xuids, local_xuid, is_host, roster_xuids,
+                                        waitlist_xuids);
+          }
+          if (!res.evict_roster.empty() || !res.prune_waitlist.empty()) {
+            const PPCContext saved = ctx;
+            const uint32_t host_csr = ctx.fpscr.GetCSR();
+            for (const uint64_t xuid : res.evict_roster) {
+              REXLOG_INFO("[doa4][RPO] member {:#018x} absent from server MEMBERS: evicting from DOA4 roster (host={})",
+                          xuid, is_host ? 1 : 0);
+              ctx.r3.u64 = 0x833F81D0u;
+              ctx.r4.u64 = xuid;
+              sub_8242D1B0(ctx, base);
+            }
+            if (!res.evict_roster.empty()) {
+              if (is_host) {
+                ctx.r3.u64 = 0x833F81D0u;
+                sub_8242EF30(ctx, base);
+              } else {
+                ctx.r3.u64 = session_obj;
+                sub_82449BC8(ctx, base);
+              }
+            }
+            for (const uint64_t xuid : res.prune_waitlist) {
+              if (std::find(res.evict_roster.begin(), res.evict_roster.end(), xuid) != res.evict_roster.end()) {
+                continue;
+              }
+              REXLOG_INFO("[doa4][RPO] pruning departed member {:#018x} from host-migration wait-list", xuid);
+              ctx.r3.u64 = xuid;
+              sub_8244B248(ctx, base);
+            }
+            ctx = saved;
+            ctx.fpscr.SetCSR(host_csr);
+          }
+        }
+      }
+    }
+  }
+  __imp__sub_82447020(ctx, base);
 }
 
 // Fast-path 60 Hz XUserMuteListQuery (sub_82965258) in Retail DOA ONLINE: mute list is always empty, avoiding

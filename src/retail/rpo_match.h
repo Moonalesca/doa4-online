@@ -45,6 +45,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -757,6 +758,49 @@ class SpectatorPlayTracker {
   bool has_played_ = false;
   uint32_t stream_key_ = 0;
   uint32_t max_played_ = 0;
+};
+
+// 7. Online lobby leave / host-migration stall fixes (sub_8242CCD0, sub_8242D1B0, sub_82447020):
+//    - Same-SID ROOM_CLAIM host migration: sub_8242CCD0 compares pkt+29 (new_sid) with *(mgr+32) (old_sid); when equal
+//      it replies 0x0D and returns early without calling sub_824480D8 -> sub_824486C8, leaving *(mgr+104) (session_obj+80,
+//      cached host in_addr) pointing at the departed old host. Future 0x06 leaves and 0x08 roster ACKs are then sent to
+//      the dead old host and silently dropped.
+//    - UDP/TCP clean-leave race & unclean disconnects: when 0x06/0x0A/0x0B is lost, server MEMBERS already removed the
+//      departed player from the room while DOA4's roster (0x833F81D0) and host-migration wait-list (session_obj+4104)
+//      still hold them, blocking reliable lobby-state ACKs (sub_824373B8) for up to 20s and stalling sub_82446588 for 10s.
+inline constexpr uint64_t kDepartSeenHostGraceMs = 500u;     // host (or guest observing slot 0 leave) after MEMBERS drop
+inline constexpr uint64_t kDepartSeenGuestGraceMs = 1500u;   // guest observing non-host leave (lets host 0x0A arrive first)
+inline constexpr uint64_t kDepartUnseenGraceMs = 2000u;      // peer never seen in MEMBERS (lets joiner TCP MEMBERS catch up)
+
+// True when `pkt` is a valid DOA4 0x0C migration probe accepted by retail guest sub_8242CCD0 that takes the
+// memcmp(new_sid, old_sid) == 0 early-return path and therefore skips updating *(mgr + 104).
+bool ShouldUpdateMigratedHostAddr(std::span<const uint8_t> pkt, uint32_t from_in_addr, uint64_t current_sid_be,
+                                  uint32_t is_host, uint32_t in_session, uint32_t substate, uint32_t session_state);
+
+struct DepartureReconcile {
+  std::vector<uint64_t> evict_roster;
+  std::vector<uint64_t> prune_waitlist;
+};
+
+// Reconciles DOA4's local roster (0x833F81D0) and migration 0x0C/0x0D wait-list against authoritative server MEMBERS.
+// Pure and deterministic: callers pass steady-clock milliseconds and current snapshots each frame.
+class MemberDepartureTracker {
+ public:
+  void Reset();
+  DepartureReconcile Tick(uint64_t now_ms, const std::array<uint8_t, 16>& token,
+                          std::span<const uint64_t> server_member_xuids, uint64_t local_xuid, bool is_host,
+                          std::span<const uint64_t> roster_xuids, std::span<const uint64_t> waitlist_xuids);
+
+ private:
+  struct Pending {
+    uint64_t xuid = 0;
+    uint64_t first_absent_ms = 0;
+    bool was_seen = false;
+  };
+  bool active_ = false;
+  std::array<uint8_t, 16> token_{};
+  std::vector<uint64_t> seen_xuids_;
+  std::vector<Pending> pending_;
 };
 
 }  // namespace doa4::rpo::match
