@@ -1,6 +1,7 @@
 // Host unit test for src/doa4_stage_seam_weld.{h,cpp} (mirrored X=0 HEND3N normal seam weld).
 // Pure C++ (no SDK). Runs synthetic tests plus optional read-only verification on retail stg.afs stages.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -381,6 +382,6 @@ int main() {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;
   }
-  std::fprintf(stderr, "FAILED: %d/%d checks failed\n", g_failures, g_checks);
+  std::fprintf(stderr, "FAILED: %d checks, %d failures\n", g_checks, g_failures);
   return 1;
 }

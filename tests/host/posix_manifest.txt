@@ -69,6 +69,7 @@ freecam | tests/host/freecam_host_test.cpp src/doa4_freecam.cpp | -D_GLIBCXX_ASS
 freecam_binds | tests/host/freecam_binds_host_test.cpp src/doa4_freecam_binds.cpp src/doa4_freecam_state.cpp | -D_GLIBCXX_ASSERTIONS
 freecam_state | tests/host/freecam_state_host_test.cpp src/doa4_freecam_state.cpp | -D_GLIBCXX_ASSERTIONS
 graphics | tests/host/graphics_host_test.cpp src/doa4_graphics.cpp |
+heliport_danger | tests/host/heliport_danger_host_test.cpp | -D_GLIBCXX_ASSERTIONS -pthread
 hitboxes | tests/host/hitboxes_host_test.cpp src/doa4_hitboxes.cpp |
 idle_wait | tests/host/idle_wait_host_test.cpp |
 intro_skip | tests/host/intro_skip_host_test.cpp src/doa4_intro_skip.cpp |
@@ -137,6 +138,7 @@ rpo_ready | tests/host/rpo_ready_host_test.cpp src/retail/rpo_ready.cpp | -D_GLI
 select_window | tests/host/select_window_host_test.cpp src/doa4_select_window.cpp src/doa4_suits_labels.cpp src/doa4_afs_overlay.cpp | -D_GLIBCXX_ASSERTIONS
 setup_flow | tests/host/setup_flow_host_test.cpp src/doa4_setup_flow.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp |
 stage11_headlight | tests/host/stage11_headlight_host_test.cpp |
+stage_seam_weld | tests/host/stage_seam_weld_host_test.cpp src/doa4_stage_seam_weld.cpp | -D_GLIBCXX_ASSERTIONS -fsanitize=undefined -fsanitize-trap=undefined
 stage_tiers | tests/host/stage_tiers_host_test.cpp src/doa4_stage_tiers.cpp | -D_GLIBCXX_ASSERTIONS
 suitconv_fixes_posix | tests/host/suitconv_fixes_posix_test.cpp src/doa4_suitconv_num.cpp src/doa4_suitconv_sort.cpp src/doa4_suitconv_tpr.cpp src/doa4_suitconv_recipe.cpp src/doa4_suitconv_inputs.cpp src/doa4_suitconv_core.cpp src/doa4_suitconv_trace.cpp src/doa4_suitconv_catx.cpp src/doa4_suitconv_bust.cpp src/doa4_suitconv_waist.cpp src/doa4_suitconv_hands.cpp src/doa4_suitconv_cloth.cpp src/doa4_suitconv_gencloth.cpp src/doa4_suitconv_wrist.cpp src/doa4_suitconv_neck.cpp src/doa4_suitconv_chains.cpp src/doa4_suitconv_hair.cpp src/doa4_suitconv.cpp src/doa4_afs_overlay.cpp src/doa4_xdvdfs.cpp src/doa4_gamefiles.cpp | -march=x86-64-v2 -mno-fma -ffp-contract=off -fno-fast-math -fno-math-errno
 suits_bust | tests/host/suits_bust_test.cpp | -I src
