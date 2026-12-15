@@ -69,6 +69,16 @@ class ModeSelectCopies(unittest.TestCase):
             rest = [line for line in ours if not line.endswith(MARKER)]
             self.assertEqual(rest, generated_body(name), f"{name}: differs from the generated body")
 
+    def test_the_init_hook_runs_the_copy(self):
+        # sub_8252DAB8 has one hook, doa4_ta_tag_all_hooks.cpp's; it must call the copy in place of the original, or
+        # QUIT GAME and PC SETTINGS leave MODE SELECT without a build error.
+        with open(os.path.join(ROOT, "src", "doa4_ta_tag_all_hooks.cpp"), encoding="utf-8") as f:
+            text = f.read()
+        hook = re.search(r"REX_HOOK_RAW\(sub_8252DAB8\) \{(.*?)\n\}", text, re.S)
+        self.assertIsNotNone(hook, "doa4_ta_tag_all_hooks.cpp has no sub_8252DAB8 hook")
+        self.assertIn("doa4_mode_select_init(ctx, base);", hook.group(1))
+        self.assertNotIn("__imp__sub_8252DAB8", hook.group(1))
+
     def test_file_is_the_script_output(self):
         result = subprocess.run([sys.executable, "-I", SCRIPT, "--check"], cwd=ROOT)
         self.assertEqual(result.returncode, 0, "src/doa4_mode_select_copies.cpp is not what the script writes")
