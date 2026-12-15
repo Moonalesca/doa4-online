@@ -1,9 +1,9 @@
 // Diagnostic ImGui overlay for DOA4. Combines:
 //   * Fiber scheduler snapshot from the [doa4][Prof] 1Hz sampler in
 //     doa4_debug_hooks.cpp (via doa4_get_profile_snapshot).
-//   * SDK perf counters (rex::perf) which are flipped per-frame by the
-//     profiler; we accumulate snapshot deltas in OnDraw to compute per-second
-//     rates with proper wall-clock timing.
+//   * GPU timing stats via REX_INTERFACE(rex::gpu::IXenosTitleControl) and
+//     ImGui framerate/frame time.
+//   * Audio output queue stats via REX_INTERFACE(rex::netplay::IAudioTitleControl).
 //
 // Pure consumer — no game-side behavior changes.
 
@@ -11,10 +11,12 @@
 
 #include <imgui.h>
 
-#include <chrono>
 #include <cinttypes>
+#include <cstdio>
 
-#include <rex/perf/counter.h>
+#include <rex/gpu/xenos_title_control.h>
+#include <rex/netplay/audio_control.h>
+#include <rex/pace_stats.h>
 
 #include "net/np_session.h"
 
@@ -37,70 +39,45 @@ void doa4_get_profile_snapshot(Doa4ProfileSnapshot* out);
 
 namespace doa4 {
 
-namespace {
-
-using clock = std::chrono::steady_clock;
-
-// Wall-clock window state for SDK perf-counter rate computation.
-// Snapshots are per-frame and zeroed by ResetFrameCounters(); we sum them
-// here and divide by elapsed wall time once per second.
-struct RateWindow {
-  clock::time_point start = clock::now();
-  long long accum_draws = 0;
-  long long accum_xma = 0;
-  long long accum_dispatch = 0;
-  long long accum_irq = 0;
-  long long accum_verts = 0;
-  long long accum_stalls = 0;
-};
-
-RateWindow g_win;
-
-}  // namespace
-
-DiagOverlayDialog::DiagOverlayDialog(rex::ui::ImGuiDrawer* drawer)
-    : rex::ui::ImGuiDialog(drawer) {}
+DiagOverlayDialog::DiagOverlayDialog(rex::ui::IUISystem* ui)
+    : doa4::ui::ImGuiDialog(ui) {}
 
 void DiagOverlayDialog::OnDraw(ImGuiIO& io) {
-  (void)io;
-
   // ---- Fiber sampler snapshot (already 1 Hz, just read) ----
   Doa4ProfileSnapshot s{};
   doa4_get_profile_snapshot(&s);
 
+  // ---- GPU timing stats (IXenosTitleControl) ----
+  rex::pace_stats::GpuTimingStats gpu{};
+  bool has_gpu = false;
+  if (auto* xenos = REX_INTERFACE(rex::gpu::IXenosTitleControl)) {
+    has_gpu = xenos->GetGpuTimingStats(&gpu);
+  }
+
+  // ---- Audio output stats (IAudioTitleControl) ----
+  uint64_t silence_fills = 0;
+  uint32_t queue_depth = 0;
+  float prod_rate = 1.0f;
+  rex::netplay::AudioOutputInfo audio_info{};
+  bool has_audio = false;
+  if (auto* audio = REX_INTERFACE(rex::netplay::IAudioTitleControl)) {
+    has_audio = true;
+    audio->GetOutputStats(&silence_fills, &queue_depth);
+    prod_rate = audio->GetProductionRate();
+    audio_info = audio->GetOutputInfo();
+  }
+
   if (s.total_swaps != last_seen_total_) {
     last_seen_total_ = s.total_swaps;
     swaps_history_[history_idx_] = static_cast<float>(s.swaps_per_sec);
-    draws_history_[history_idx_] = rate_draws_;
-    xma_history_[history_idx_]   = rate_xma_;
+    gpu_ms_history_[history_idx_] = has_gpu ? static_cast<float>(gpu.gpu_frame_ms) : 0.0f;
+    audio_depth_history_[history_idx_] = static_cast<float>(queue_depth);
     history_idx_ = (history_idx_ + 1) % kHistory;
-  }
-
-  // ---- Accumulate per-frame SDK snapshots into a 1s window ----
-  using namespace rex::perf;
-  g_win.accum_draws    += GetSnapshotCounter(CounterId::kDrawCalls);
-  g_win.accum_xma      += GetSnapshotCounter(CounterId::kXmaFramesDecoded);
-  g_win.accum_dispatch += GetSnapshotCounter(CounterId::kFunctionsDispatched);
-  g_win.accum_irq      += GetSnapshotCounter(CounterId::kInterruptDispatches);
-  g_win.accum_verts    += GetSnapshotCounter(CounterId::kVerticesProcessed);
-  g_win.accum_stalls   += GetSnapshotCounter(CounterId::kCommandBufferStalls);
-
-  auto now = clock::now();
-  auto elapsed_ms =
-      std::chrono::duration_cast<std::chrono::milliseconds>(now - g_win.start).count();
-  if (elapsed_ms >= 1000) {
-    double secs = elapsed_ms / 1000.0;
-    rate_draws_    = static_cast<float>(g_win.accum_draws    / secs);
-    rate_xma_      = static_cast<float>(g_win.accum_xma      / secs);
-    rate_dispatch_ = static_cast<float>(g_win.accum_dispatch / secs);
-    rate_irq_      = static_cast<float>(g_win.accum_irq      / secs);
-    g_win = RateWindow{};
-    g_win.start = now;
   }
 
   // ---- Draw window ----
   ImGui::SetNextWindowPos(ImVec2(10, 300), ImGuiCond_FirstUseEver);
-  ImGui::SetNextWindowSize(ImVec2(340, 400), ImGuiCond_FirstUseEver);
+  ImGui::SetNextWindowSize(ImVec2(340, 420), ImGuiCond_FirstUseEver);
   ImGui::SetNextWindowBgAlpha(0.6f);
   if (ImGui::Begin("DOA4 Diagnostics##doa4diag", nullptr,
                    ImGuiWindowFlags_NoCollapse)) {
@@ -125,48 +102,49 @@ void DiagOverlayDialog::OnDraw(ImGuiIO& io) {
     }
 
     if (ImGui::CollapsingHeader("GPU", ImGuiTreeNodeFlags_DefaultOpen)) {
-      ImGui::Text("Draws/sec  : %.0f", rate_draws_);
-      ImGui::Text("Stalls (1s): %lld", static_cast<long long>(g_win.accum_stalls));
-      ImGui::Text("Verts/sec  : %.0f",
-                  elapsed_ms ? (g_win.accum_verts * 1000.0 / elapsed_ms) : 0.0);
+      const float fps = io.Framerate;
+      const float frame_ms = fps > 0.0f ? (1000.0f / fps) : 0.0f;
+      ImGui::Text("Host FPS     : %.1f (%.2f ms)", fps, frame_ms);
+      if (has_gpu) {
+        if (gpu.gpu_timestamps_valid) {
+          ImGui::Text("GPU frame    : %.2f ms (draw %.2f, resolve %.2f)",
+                      gpu.gpu_frame_ms, gpu.gpu_draw_ms, gpu.gpu_resolve_ms);
+          ImGui::Text("GPU zones    : rt %.2f, tex %.2f, up %.2f, swap %.2f",
+                      gpu.gpu_rt_ms, gpu.gpu_tex_ms, gpu.gpu_upload_ms, gpu.gpu_swap_ms);
+        } else {
+          ImGui::Text("GPU frame    : n/a");
+        }
+        ImGui::Text("GPU CPU ms   : %.2f ms/frame", gpu.gpu_thread_cpu_ms);
+        ImGui::Text("Submissions  : %" PRIu64 " (window %" PRIu64 ")",
+                    gpu.command_submissions, gpu.window_submissions);
+        ImGui::Text("Swaps/Present: %" PRIu64 " / %" PRIu64,
+                    gpu.guest_swap_count, gpu.host_present_count);
+        ImGui::Text("Uploads      : %" PRIu64 " (%.1f MB, prefetch %" PRIu64 ")",
+                    gpu.upload_calls, gpu.upload_bytes / (1024.0 * 1024.0), gpu.prefetch_pages);
+      } else {
+        ImGui::TextDisabled("GPU stats unavailable");
+      }
       char overlay[32];
-      std::snprintf(overlay, sizeof(overlay), "%.0f /s", rate_draws_);
-      ImGui::PlotLines("##drawHist", draws_history_, kHistory, history_idx_,
+      std::snprintf(overlay, sizeof(overlay), "%.2f ms", has_gpu ? gpu.gpu_frame_ms : 0.0);
+      ImGui::PlotLines("##gpuHist", gpu_ms_history_, kHistory, history_idx_,
                        overlay, 0.0f, 0.0f, ImVec2(320, 50));
     }
 
     if (ImGui::CollapsingHeader("Audio", ImGuiTreeNodeFlags_DefaultOpen)) {
-      ImGui::Text("XMA frames/sec : %.0f", rate_xma_);
-      ImGui::Text("Buffer queue   : %lld",
-                  static_cast<long long>(GetSnapshotCounter(CounterId::kBufferQueueDepth)));
-      ImGui::Text("Frame latency  : %.2f ms",
-                  GetSnapshotCounter(CounterId::kAudioFrameLatencyUs) / 1000.0);
+      if (has_audio) {
+        ImGui::Text("Buffer queue   : %u frames", queue_depth);
+        ImGui::Text("Silence fills  : %" PRIu64, silence_fills);
+        ImGui::Text("Prod rate      : %.3f", prod_rate);
+        ImGui::Text("Channels       : %u stream / %u device",
+                    static_cast<unsigned>(audio_info.stream_channels),
+                    static_cast<unsigned>(audio_info.device_channels));
+      } else {
+        ImGui::TextDisabled("Audio stats unavailable");
+      }
       char overlay[32];
-      std::snprintf(overlay, sizeof(overlay), "%.0f /s", rate_xma_);
-      ImGui::PlotLines("##xmaHist", xma_history_, kHistory, history_idx_,
+      std::snprintf(overlay, sizeof(overlay), "%u q", queue_depth);
+      ImGui::PlotLines("##audioHist", audio_depth_history_, kHistory, history_idx_,
                        overlay, 0.0f, 0.0f, ImVec2(320, 50));
-    }
-
-    if (ImGui::CollapsingHeader("Dispatch / Threading")) {
-      ImGui::Text("Functions dispatched/sec : %.0f", rate_dispatch_);
-      ImGui::Text("Interrupt dispatches/sec : %.0f", rate_irq_);
-      ImGui::Text("Active threads : %lld",
-                  static_cast<long long>(GetSnapshotCounter(CounterId::kActiveThreads)));
-      ImGui::Text("APC queue      : %lld",
-                  static_cast<long long>(GetSnapshotCounter(CounterId::kApcQueueDepth)));
-      ImGui::Text("CS contentions : %lld",
-                  static_cast<long long>(GetSnapshotCounter(CounterId::kCriticalRegionContentions)));
-    }
-
-    if (ImGui::CollapsingHeader("Caches")) {
-      auto tex_h = GetSnapshotCounter(CounterId::kTextureCacheHits);
-      auto tex_m = GetSnapshotCounter(CounterId::kTextureCacheMisses);
-      auto pip_h = GetSnapshotCounter(CounterId::kPipelineCacheHits);
-      auto pip_m = GetSnapshotCounter(CounterId::kPipelineCacheMisses);
-      ImGui::Text("Texture  hit/total : %lld / %lld", (long long)tex_h,
-                  (long long)(tex_h + tex_m));
-      ImGui::Text("Pipeline hit/total : %lld / %lld", (long long)pip_h,
-                  (long long)(pip_h + pip_m));
     }
 
     // Online session timings (the frame hook's buckets of the last frame; Task 14). Offline: no section.

@@ -1,0 +1,102 @@
+// Pure guards for DOA4's XACT voice bank, wavebank teardown, Avatar TV stage audio, and reverb DSP.
+// Header-only, no SDK dependencies; host-tested by tests/host/audio_guard_host_test.cpp.
+//
+// Fixes five root causes of persistent audio loss during Avatar TV spectating (Savannah Safari 0x18
+// and all other stages):
+//  1. snd_AllocVoiceNodesForSource (0x8277A998) only checked `rc != -1` after snd_InitVoiceNodeFromRequest
+//     (0x8277AAD8), even though 0x8277AAD8 frees the node and returns 0x80004005 (E_FAIL) on unloaded
+//     soundbanks or unprepared wavebanks — linking a freed SndVoiceNode into voiceBank->listHead and
+//     writing into freed memory in the reverb-node branch.
+//  2. snd_DestroyWaveBank (0x82541B80) nulled node->cue on state==2 (pending-start) nodes without marking
+//     handle=-1, leaking 0x220-byte slots permanently out of the fixed 0x11000-byte arena (0x82F52E84).
+//  3. Stereo 3D emitters with spread == 0.0f (Safari E[367,370], Experimental Playground E[18], Gambler's
+//     Paradise E[195,202], D.W.A. Coliseum E[328], Tritower Heliport E[481,483,490,495,500]) caused
+//     1.0f / 0.0f = +INF inside snd_UpdateVoices3DAndVolume (0x827723A0).
+//  4. fight_ApplyRecordHeader (0x823EB380) skipped stopping stage cues on phase-1 transitions when
+//     DAT_830335e8 != 0 (Avatar TV), letting looping stage ambient/herd cues accumulate across matches.
+//  5. stage_LoadObjectForCurrentSlot (0x82566E80) skipped snd_SetStageDspEffect when DAT_830335e8 != 0,
+//     leaving reverbMix stuck ON after reverb stages (0x0C/0x0D/0x13/0x1C), while audiodsp_ProcessReverbBlock
+//     (0x8296C020) can permanently latch NaN (which StreamGuard silently zeroes forever).
+#pragma once
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+namespace doa4::audio_guard {
+
+inline constexpr float kMinStereoSpread = 1e-3f;
+inline constexpr uint32_t kVoiceStatePendingStart = 2u;
+inline constexpr uint32_t kVoiceHandleInvalid = 0xFFFFFFFFu;
+inline constexpr uint32_t kVoiceInitFailedHr = 0x80004005u;  // E_FAIL
+inline constexpr uint32_t kStageCueFilterMin = 0x30000000u;
+inline constexpr uint32_t kStageCueFilterMax = 0x3FFFFFFFu;
+inline constexpr uint32_t kStageCueStopMode = 6u;
+
+// True when snd_InitVoiceNodeFromRequest (0x8277AAD8) returned a valid voice handle.
+// sub_8277AAD8 returns a wrapping 32-bit handle counter (skipping -1) on success, and only
+// returns -1 (0xFFFFFFFF) or E_FAIL (0x80004005) on failure. Checking those exact sentinels
+// avoids falsely rejecting valid handles once the counter wraps past 0x7FFFFFFF.
+constexpr bool VoiceInitSucceeded(uint32_t hr) {
+  return hr != kVoiceHandleInvalid && hr != kVoiceInitFailedHr;
+}
+
+// Clamps stereo 3D emitter spread away from 0 / non-finite values so 1.0f / spread never produces +INF.
+inline float SanitizeStereoSpread(uint32_t is_stereo_3d, float spread) {
+  if (is_stereo_3d == 0u) return spread;
+  if (!std::isfinite(spread) || spread <= kMinStereoSpread) return kMinStereoSpread;
+  return spread;
+}
+
+// Pending-start voice nodes (state == 2) whose wavebank is being destroyed never registered an XACT
+// stop notification; marking handle = -1 lets snd_ReapStoppedVoices / snd_ReapFinishedVoices reclaim them.
+constexpr bool ShouldMarkPendingVoiceForReap(uint32_t node_wave_bank, uint32_t destroyed_wave_bank,
+                                             uint32_t node_state) {
+  return destroyed_wave_bank != 0u && node_wave_bank == destroyed_wave_bank &&
+         node_state == kVoiceStatePendingStart;
+}
+
+// In Avatar TV spectating (avatar_tv_flag != 0), stop stage cues on phase-1 transitions just like normal fights.
+constexpr bool ShouldStopAvatarTvStageVoices(uint8_t received_phase, uint8_t prev_phase,
+                                             uint32_t avatar_tv_flag) {
+  return received_phase == 1u && prev_phase != 1u && avatar_tv_flag != 0u;
+}
+
+// Disable stale stage reverb DSP inherited from a prior non-TV stage when loading a stage on Avatar TV.
+constexpr bool ShouldResetStaleAvatarTvReverb(uint32_t avatar_tv_flag, uint32_t stage_dsp_state) {
+  return avatar_tv_flag != 0u && stage_dsp_state != 0u;
+}
+
+// Checks all 5 big-endian float output buffers written by audiodsp_ProcessReverbBlock (0x8296C020).
+// If any sample is NaN/Inf, zeroes all 5 valid output buffers and returns true.
+inline bool SanitizeBigEndianReverbBuffers(uint8_t* base, const uint32_t out_ptrs[5],
+                                           uint32_t sample_count, uint64_t guest_limit) {
+  if (!base || sample_count == 0u) return false;
+  const uint64_t byte_len = uint64_t(sample_count) * 4u;
+  bool bad = false;
+  for (int ch = 0; ch < 5 && !bad; ++ch) {
+    const uint32_t ptr = out_ptrs[ch];
+    if (ptr == 0u || uint64_t(ptr) + byte_len > guest_limit) continue;
+    const uint8_t* p = base + ptr;
+    for (uint32_t i = 0; i < sample_count; ++i) {
+      const uint32_t bits = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) |
+                            (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+      // IEEE-754 single-precision NaN or Inf: exponent bits [30:23] == 0xFF.
+      if ((bits & 0x7F800000u) == 0x7F800000u) {
+        bad = true;
+        break;
+      }
+      p += 4;
+    }
+  }
+  if (!bad) return false;
+  for (int ch = 0; ch < 5; ++ch) {
+    const uint32_t ptr = out_ptrs[ch];
+    if (ptr == 0u || uint64_t(ptr) + byte_len > guest_limit) continue;
+    std::memset(base + ptr, 0, size_t(byte_len));
+  }
+  return true;
+}
+
+}  // namespace doa4::audio_guard

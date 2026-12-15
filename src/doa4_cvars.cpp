@@ -1,6 +1,6 @@
 // Cvars the port defines. The Escape menu saves them to dead_or_alive_4.toml.
 
-#include <rex/cvar.h>
+#include "doa4_sdk.h"
 
 // Extras tab, first row: vanilla mode (doa4_vanilla.h). Latched once at start-up in a lobby process; a match process ignores
 // it. In a lobby it leaves out the colour and swimsuit rows and refuses the import; tweaks and Age follow their own boxes.
@@ -35,20 +35,42 @@ REXCVAR_DEFINE_BOOL(doa4_skippable_endings, false, "DOA4", "Story endings can be
 // Game tab and F7: frames per second over the game. Host-only: not carried to the other player.
 REXCVAR_DEFINE_BOOL(doa4_show_fps, false, "DOA4", "Show frames per second over the game");
 
+// Game tab and F10: live hitboxes (red) and hurtboxes (yellow) during matches. Host-only: not carried to the other player.
+REXCVAR_DEFINE_BOOL(doa4_show_hitboxes, false, "DOA4",
+                    "Show live hitboxes (red) and hurtboxes (yellow) during matches (local overlay only)");
+
+// Controls tab: Free Camera mode enable toggle, pause-on-activation toggle, look sensitivity, and remappable controller/keyboard binds. Host-only: never carried.
+REXCVAR_DEFINE_BOOL(doa4_freecam_enabled, true, "DOA4",
+                    "Enable Free Camera mode keybinds (offline only; disabled during online play)");
+REXCVAR_DEFINE_BOOL(doa4_freecam_pause_on_enter, false, "DOA4",
+                    "Automatically pause the match when Free Camera mode is activated");
+REXCVAR_DEFINE_INT32(doa4_freecam_look_sens, 100, "DOA4",
+                     "Free Camera look sensitivity percentage (25-300; 100 = default)")
+    .range(25, 300);
+REXCVAR_DEFINE_STRING(doa4_freecam_pad_binds, "", "DOA4",
+                      "Free Camera controller binding overrides (action=button,...; empty = defaults)");
+REXCVAR_DEFINE_STRING(doa4_freecam_key_binds, "", "DOA4",
+                      "Free Camera keyboard binding overrides (action=key,...; empty = defaults)");
+
 // Issue #4 (CPU heat): the loader and GPU fence waits sleep instead of spinning a core each (doa4_idle_waits.cpp). Read once
 // at start-up; not in the menu (a fallback and the A/B switch). Host-only: not carried to the other player (it changes no
 // guest state, only the host time between the guest's own checks).
 REXCVAR_DEFINE_BOOL(doa4_idle_waits, true, "DOA4", "Let the game's loader and GPU waits sleep instead of spinning (lower CPU use)");
+REXCVAR_DEFINE_BOOL(doa4_low_latency_sync, false, "DOA4",
+                    "Wait directly on the current frame GPU fence in D3DDevice_Swap (-1 frame input lag at 60 fps; auto-disabled above 60 fps)");
+REXCVAR_DEFINE_BOOL(doa4_disable_native_msaa, false, "DOA4",
+                    "Disable 2x native MSAA to use single-tile 1x rendering (~50% fewer 3D scene draws/resolves; recommended with resolution scale >= 2)");
 
 // Game tab: skip the boot intro (doa4_intro_skip.h), read once at start-up: the game starts at the title screen. Host-only: not
 // carried to the other player (a session skips every movie on both PCs anyway).
 REXCVAR_DEFINE_BOOL(doa4_skip_intro, false, "DOA4", "Skip the intro at start-up: start at the title screen");
 
-// Controls tab: the button prompts (doa4_button_prompts.h): xbox, playstation, playstation_white, switch or steam; read once at
-// start-up (the pictures are composed into spr.afs before the game runs). Host-only: not carried to the other player (it
-// changes only pictures, outside what the netplay check hashes).
-REXCVAR_DEFINE_STRING(doa4_button_prompts, "xbox", "DOA4",
-                      "Button prompts: xbox, playstation, playstation_white, switch or steam (applies at the next start)");
+// Controls tab: the button prompts (doa4_button_prompts.h): auto (detect connected gamepad at start-up), xbox,
+// playstation, playstation_white, switch or steam; read once at start-up (the pictures are composed into spr.afs before
+// the game runs). Host-only: not carried to the other player (it changes only pictures, outside what the netplay check
+// hashes).
+REXCVAR_DEFINE_STRING(doa4_button_prompts, "auto", "DOA4",
+                      "Button prompts: auto, xbox, playstation, playstation_white, switch or steam (applies at the next start)");
 
 // Game tab and the fullscreen hotkey: the fullscreen mode last picked or left (doa4_display.h StepScreenMode). Host-only:
 // not carried to the other player (a window setting of this PC); saved through SetPresentationSetting, quoted (memory only
@@ -82,16 +104,31 @@ REXCVAR_DEFINE_BOOL(doa4_doa2u_import_pending, false, "DOA4",
 REXCVAR_DEFINE_STRING(doa4_doa2u_source, "", "DOA4",
                       "The DOA2U folder or disc image the last DOA2U costume import used");
 
+// DOA3 costume import (doa4_doa3_import_flow.h): set when an import starts, cleared when it ends ready; while set, the
+// next start offers the import again. The source is the last DOA3 folder or disc image picked, so the offer can run it
+// again without a new pick.
+REXCVAR_DEFINE_BOOL(doa4_doa3_import_pending, false, "DOA4",
+                    "A DOA3 costume import was started and has not finished; the next start offers it again");
+REXCVAR_DEFINE_STRING(doa4_doa3_source, "", "DOA4",
+                      "The DOA3 folder or disc image the last DOA3 costume import used");
+
 // Colour costumes (doa4_colour_costumes.h): the folder holding manifest.txt and the colour files. Empty: <user
 // data>/colour_costumes, where a lobby start makes the files this PC lacks; a folder named here is read as it is, in
 // every process, and nothing is made in it.
 REXCVAR_DEFINE_STRING(doa4_colour_costumes_dir, "", "DOA4",
                       "Folder holding the colour costume files (empty: the user data folder's colour_costumes)");
 
-// The save and shader-cache folder (doa4_gamefiles.h ChooseUserData); the
-// command line's --user_data_root overrides it. Empty: Documents\dead_or_alive_4.
+// The save and shader-cache folder (doa4_portable.h ResolveUserData); the
+// command line's --user_data_root overrides it. Empty: portable <exe_dir>/user
+// (or the legacy OS user-data folder while migrating or when <exe_dir> is read-only).
 REXCVAR_DEFINE_STRING(doa4_user_data, "", "DOA4",
-                      "Folder for saves and the shader cache (empty: Documents/dead_or_alive_4)");
+                      "Folder for saves and the shader cache (empty: portable <exe_dir>/user)");
+
+// Portable folder migration (doa4_portable.h, doa4_portable_dialog.h). Host-only: never carried.
+REXCVAR_DEFINE_BOOL(doa4_portable_prompt_done, false, "DOA4",
+                    "Whether the startup prompt to move legacy folders into the portable game folder has been handled");
+REXCVAR_DEFINE_BOOL(doa4_portable_merge_pending, false, "DOA4",
+                    "One-shot flag set by the Esc menu to open the portable folder merge screen on next start");
 
 // Photo tab: full-quality photos (doa4_photo_service.h).
 REXCVAR_DEFINE_STRING(doa4_photo_format, "png_monitor", "DOA4",
@@ -121,6 +158,13 @@ REXCVAR_DEFINE_STRING(netplay_worker_order, "lanes", "DOA4",
 REXCVAR_DEFINE_BOOL(netplay_match_box, true, "DOA4", "Online play: show ping and input delay during matches");
 REXCVAR_DEFINE_BOOL(netplay_upnp, true, "DOA4",
                     "Online play: open the port on the router (UPnP, then PCP / NAT-PMP) when hosting");
+// Rollback netcode (M3; rollback build only in Online tab). Host-only: resolved into np_handoff v5 rollback_window at Start;
+// not carried in guest_settings (np_handoff's census lists both as not carried).
+REXCVAR_DEFINE_BOOL(netplay_rollback, true, "DOA4",
+                    "Online play (host): use rollback netcode during fights (rollback build only)");
+REXCVAR_DEFINE_INT32(netplay_rollback_window, 8, "DOA4",
+                     "Online play (host): maximum rollback frames during fights (1-8)")
+    .range(1, 8);
 // DOA ONLINE room matches (match-wait plan Task 5; rpo_match_hooks.cpp reads them every frame and clamps them again).
 // Dev tuning, not for players: no menu entry. Host-only: not carried (np_handoff's census lists them as not carried).
 REXCVAR_DEFINE_INT32(rpo_match_wait_ms, 16, "DOA4",
@@ -152,3 +196,10 @@ REXCVAR_DEFINE_INT32(doa4_bust_age, 0, "DOA4",
 // and carried (np_handoff kPortSettings) so a recording or hand-off that holds its line still applies.
 REXCVAR_DEFINE_BOOL(doa4_suits_full_bust, false, "DOA4",
                     "Old setting from 0.3.7, no longer read (kept so old recordings and hand-offs still apply)");
+// Offline local player name override (Esc -> Game -> Player name): replaces SDK default "User" when DOA ONLINE is off.
+// Host-only, never carried into a P2P netplay session.
+REXCVAR_DEFINE_STRING(doa4_player_name, "", "DOA4",
+                      "Offline player name for local profile and leaderboards (1-15 chars; empty uses User)");
+// Game tab, Audio: mute only the in-game music (BGM) track (doa4_music_mute.h). Host-only, live online and offline.
+REXCVAR_DEFINE_BOOL(doa4_mute_music, false, "DOA4",
+                    "Mute only the in-game music (BGM) track while keeping SFX and voices audible");

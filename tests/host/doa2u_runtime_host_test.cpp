@@ -770,11 +770,23 @@ DOA2U_TEST_IMP(sub_82525848)
 extern "C" void doa4_rpo_commit_line(uint8_t*, int) {}  // doa4_suits_hooks.cpp's log line, not linked here
 extern "C" bool doa4_rpo_remote_commit_slot(PPCContext&, uint8_t*, uint32_t, int, uint8_t*, uint8_t*) { return false; }
 extern "C" void doa4_rpo_preserve_remote_variant(uint8_t*, int, int, int, uint8_t, uint8_t, int) {}
+extern "C" bool doa4_random_costume_is_cursor(const uint8_t*, uint32_t, int, int) { return false; }
+extern "C" bool doa4_random_costume_prepare_commit(PPCContext&, uint8_t*, uint32_t, int, int, int, uint32_t, int,
+                                                   uint8_t*, uint8_t*, uint8_t*, uint8_t*, bool*) {
+  return false;
+}
+extern "C" void doa4_random_costume_finish_commit(uint8_t*, uint32_t, int, uint8_t, uint8_t, uint8_t, uint8_t, bool) {}
+extern "C" bool doa4_costume_filter_slot_allowed(const uint8_t*, int) { return false; }
+extern "C" uint32_t doa4_costume_filter_list_count(const uint8_t*, uint32_t, int) { return 0; }
+extern "C" bool doa4_costume_filter_random_enabled() { return false; }
 DOA2U_TEST_IMP(sub_82526B78)
 DOA2U_TEST_IMP(sub_825249A0)  // Task 8's reset hooks (no case drives them either)
 DOA2U_TEST_IMP(sub_82524D78)
 DOA2U_TEST_IMP(sub_82354DB0)  // DOA2U fix 4's draw window: APPLY runs before this body
 DOA2U_TEST_IMP(sub_824F4878)  // and RESTORE after this one (cases neck_*)
+DOA2U_TEST_IMP(sub_82474818)  // DOA2U/DOA3 reflection VS hook (shader type 2 -> reflection VS mode 1)
+DOA2U_TEST_IMP(sub_82354160)  // DOA2U/DOA3 pass stream redirect hook (glass/water/shadow)
+DOA2U_TEST_IMP(sub_823550C8)  // DOA2U/DOA3 eye morph APA[1] sanitization hook (model init)
 // Task 9: the eye writer's stand-in (one __imp__ symbol). It Notes and clobbers r3-r5 like the others; with
 // g_eye_writer set it first writes both eye slots from scratch as the game does (EyeWriterStandIn below).
 extern "C" REX_FUNC(__imp__sub_8241D7F0) {
@@ -795,7 +807,13 @@ extern "C" REX_FUNC(__imp__sub_823391D0) {
   ctx.r5.u64 = kClobber + 5;
 }
 extern "C" REX_FUNC(sub_82526CF0) { (void)base; Note("guest sub_82526CF0", ctx.r3.u32); }
+extern "C" REX_FUNC(sub_825267D0) { (void)base; Note("guest sub_825267D0", ctx.r3.u32); ctx.r3.u64 = 0; }
+extern "C" REX_FUNC(sub_825261B8) { (void)base; Note("guest sub_825261B8", ctx.r3.u32); ctx.r3.u64 = 0; }
+extern "C" REX_FUNC(sub_82526430) { (void)base; Note("guest sub_82526430", ctx.r3.u32); ctx.r3.u64 = 0; }
+extern "C" REX_FUNC(sub_82526B78) { (void)base; Note("guest sub_82526B78", ctx.r3.u32); ctx.r3.u64 = 0; }
+extern "C" REX_FUNC(sub_82521230) { (void)base; Note("guest sub_82521230", ctx.r3.u32); }
 extern "C" REX_FUNC(sub_82537270) { (void)base; Note("guest sub_82537270", ctx.r3.u32); }
+extern "C" REX_FUNC(sub_825372E0) { (void)base; Note("guest sub_825372E0", ctx.r3.u32); ctx.r3.u64 = 0; }
 extern "C" REX_FUNC(sub_82543010) { (void)base; Note("guest sub_82543010", ctx.r3.u32); }
 
 namespace {
@@ -937,7 +955,7 @@ extern "C" REX_FUNC(sub_823538E0) {
     for (auto& w : d) w = 3 * w + 1;  // differs after one call and after two (~ twice is the value again)
     PutFillGlobals(d);
     for (auto* r : ContextRegisters(ctx)) r->u64 = ~r->u64;
-    for (auto* f : ContextFields(ctx)) f->set_raw(~f->raw());
+    for (auto* f : ContextFields(ctx)) f->SetRaw(~f->GetRaw());
     ctx.lr = ~ctx.lr;
     ctx.fpscr.csr = ~ctx.fpscr.csr;
     _mm_setcsr(kFillHostCsr);
@@ -1248,28 +1266,6 @@ void CaseBoundLoggedOncePerPackage() {
   Bind(kModel2);
   CHECK(CountLines("DOA2U surface bound: model=") == 2);  // both binds matched (so "once" is not vacuous)
   CHECK(CountExact("INFO [doa4][DOA2U] bound pkgB") == 1);
-  if (g_failures) DumpLog();
-}
-
-// DOA4 Online (water reflections, doa4_model_copies.h): a model served with bytes changed in place still binds once the
-// app has named the changed bytes (AddServedEdits); a change it did not name does not bind.
-void CaseServedEditsStillBind() {
-  Scratch s("served");
-  const Hash h = BuildResource();
-  doa4::doa2u::PackageFiles p{.name = "pkgE", .surface = s.Write("p/s.bin", LiveSurface(h))};
-  uint8_t* base = Guest();
-  const uint8_t was = base[kResource + 100];
-  doa4::doa2u::AddServedEdits(kModelBytes, {{100, {was}}});
-  bool threw;
-  const auto r = InstallNoThrow({p}, &threw);
-  CHECK(!threw);
-  CHECK(r.loaded == 1);
-  base[kResource + 100] = uint8_t(was ^ 1);  // the served byte
-  Bind(kModel);
-  CHECK(CountLines("DOA2U surface bound: model=00200000") == 1);
-  base[kResource + 101] = uint8_t(base[kResource + 101] ^ 1);  // a byte no edit names
-  Bind(kModel2);
-  CHECK(CountLines("DOA2U surface bound: model=") == 1);
   if (g_failures) DumpLog();
 }
 
@@ -3420,7 +3416,7 @@ void CaseNeckFillRestoresGlobalsAndContext() {
   ctx.lr = 0x82345678;
   ctx.fpscr.csr = 0x1FA0;
   uint32_t field = 0;
-  for (auto* f : ContextFields(ctx)) f->set_raw(++field);
+  for (auto* f : ContextFields(ctx)) f->SetRaw(++field);
   PPCContext before = ctx;
   g_fill.record = g_fill.clobber = true;
   g_events.clear();
@@ -3438,7 +3434,7 @@ void CaseNeckFillRestoresGlobalsAndContext() {
   const auto now = ContextRegisters(ctx), then = ContextRegisters(before);
   for (size_t i = 0; i < now.size(); ++i) CHECK(now[i]->u64 == then[i]->u64);
   const auto now_fields = ContextFields(ctx), then_fields = ContextFields(before);
-  for (size_t i = 0; i < now_fields.size(); ++i) CHECK(now_fields[i]->raw() == then_fields[i]->raw());
+  for (size_t i = 0; i < now_fields.size(); ++i) CHECK(now_fields[i]->GetRaw() == then_fields[i]->GetRaw());
   CHECK(ctx.lr == before.lr);
   CHECK(ctx.fpscr.csr == before.fpscr.csr);
   if (g_failures) DumpLog();
@@ -4696,11 +4692,12 @@ void CaseSwapLockHookWiring() {
   if (g_failures) DumpLog();
 }
 
-// No package: the generated body alone, no stripe taken, nothing counted.
+// No DOA2U package: vanilla DOA4 costumes still populate chain+100 (82338538/82346888), so swap_lock still protects
+// sub_823391D0's body on the owners' stripes and counts the call.
 void CaseSwapLockHookInactive() {
   CHECK(!doa4::doa2u::Active());
   BuildSwapChains();
-  ArmProbe({}, {14, 5});
+  ArmProbe({14, 5}, {});
   const sl::Counts before = sl::Snapshot();
   const auto e = Drive(sub_823391D0, kSwapChains, 2, 0x5005);
   const sl::Counts after = sl::Snapshot();
@@ -4709,7 +4706,9 @@ void CaseSwapLockHookInactive() {
   CHECK(Is(e, {{"imp sub_823391D0", kSwapChains}}));
   CHECK(g_probe.calls == 1);
   CHECK(g_probe.ok);
-  CHECK(CountsEqual(before, after));
+  CHECK(after.calls - before.calls == 1);
+  CHECK(after.checked - before.checked == 1);
+  CHECK(after.stuck - before.stuck == 1);
 }
 
 // Counts outside 1..256: the body alone, no stripe, nothing counted; count 256 (the edge) is locked and counted.
@@ -5037,9 +5036,19 @@ double FieldOf(const std::string& line, const std::string& name) {
   }
 }
 
+// DOA2U portrait fixture helper (DOA3 Task 6): same as NeckSetupA, with "doa2u/" prefix so IsDoa2uNames passes.
+NeckFx PortraitSetupA(const Scratch& s) {
+  InstallNeck({NeckEntry(s, "doa2u/neckA", BuildResource(), &kRowA)});
+  Bind(kModel);
+  const NeckFx fx = NeckGuest(0, 0, 0, kRowA.character);
+  NeckOwner(0, 0, kHolder, kModel);
+  CheckNeckFixture(fx, kRowA.v);
+  return fx;
+}
+
 // (portrait_d) Retail and neck-less (both builds): slot 0 = player 0 with the neck package (fix 4 moves it), slot 1 =
 // player 1 with a registered DOA2U package without a neck role, slot 2 = player 2 retail (never bound); all three in the
-// box. No override, so the compiled table answers player 0 (character 8, key -1: "neckA") its row r (non-zero, checked
+// box. No override, so the compiled table answers player 0 (character 8, key -1: "doa2u/neckA") its row r (non-zero, checked
 // first): panel 0's camera 0 is lowered by r inside each of the 600 box draws; the body reaches the loop end
 // (loop_end), where every word goes back bit-exact and the re-copy runs twice (sub_8231D750, sub_8231DCD8) seeing every
 // word back. Fix 4's counters on this fixture are its own (calls 600, corrections 600: slots 1 and 2 are not neck
@@ -5048,7 +5057,7 @@ void CasePortraitRetailAndNeckless() {
   const float r = portrait::RaiseFor(portrait::kRows, kRowA.character, -1);
   CHECK(r != 0.0f);
   Scratch s("portrait_d");
-  InstallNeck({NeckEntry(s, "neckA", BuildResource(), &kRowA), NeckEntry(s, "plain", BuildResource2(), nullptr)});
+  InstallNeck({NeckEntry(s, "doa2u/neckA", BuildResource(), &kRowA), NeckEntry(s, "plain", BuildResource2(), nullptr)});
   BindTo(kModel, kResource);
   BindTo(kModelB, kResource2);
   NeckGuest(0, 0, 0, kRowA.character);
@@ -5088,7 +5097,7 @@ void CasePortraitNotInBox() {
   SetPortraitEnv("8=0.05");
 #endif
   Scratch s("portrait_c");
-  NeckSetupA(s);
+  PortraitSetupA(s);
   FillCameras();
   BoxPanel(0, 1, true);
   BoxGate(0);
@@ -5135,13 +5144,13 @@ void CasePortraitMixAndConflict() {
 
 // (portrait_zero_row, Task 5; all builds, no env) The compiled table has no row for the neck package's character: (a)'s
 // fixture with the neck row's and the slot's character 10 (no DOA2U costumes, so no compiled row; checked first), key -1
-// (KeyFromNames of "neckA"), panel 0 (camera 1) enabled, box gate on. Fix 4 still moves the head (corrections 600);
+// (KeyFromNames of "doa2u/neckA"), panel 0 (camera 1) enabled, box gate on. Fix 4 still moves the head (corrections 600);
 // r = 0, so zero_row 600: nothing moves inside the body, and with the loop end reached no re-copy runs.
 void CasePortraitZeroRow() {
   const NeckRowSpec row10 = {10, kRowA.v};
   CHECK(portrait::RaiseFor(portrait::kRows, uint8_t(row10.character), -1) == 0.0f);
   Scratch s("portrait_zero_row");
-  InstallNeck({NeckEntry(s, "neckA", BuildResource(), &row10)});
+  InstallNeck({NeckEntry(s, "doa2u/neckA", BuildResource(), &row10)});
   Bind(kModel);
   const NeckFx fx = NeckGuest(0, 0, 0, row10.character);
   NeckOwner(0, 0, kHolder, kModel);
@@ -5163,11 +5172,11 @@ void CasePortraitZeroRow() {
   if (g_failures) DumpLog();
 }
 
-// Review N-3 cases (Task 5; all builds, no env): (b)'s panels (0: camera 1, player 0 with "neckA"; 1: camera 2, no owner)
+// Review N-3 cases (Task 5; all builds, no env): (b)'s panels (0: camera 1, player 0 with "doa2u/neckA"; 1: camera 2, no owner)
 // with the compiled r for character 8 (non-zero, checked first). G and G2 are game values no fixture word holds.
 constexpr float kGameEyeY = 7.25f, kGameEyeX = -3.5f;
 Bytes PortraitN3Setup(const Scratch& s) {
-  NeckSetupA(s);
+  PortraitSetupA(s);
   FillCameras();
   BoxPanel(0, 1, true);
   BoxPanel(1, 2, true);
@@ -5272,7 +5281,7 @@ void CasePortraitDefaultIgnoresEnv() {
   CHECK(r != 0.05f);
   SetPortraitEnv("8=0.05");
   Scratch s("portrait_env");
-  NeckSetupA(s);
+  PortraitSetupA(s);
   FillCameras();
   BoxPanel(0, 1, true);
   BoxGate(1);
@@ -5342,9 +5351,9 @@ void CasePortraitApplied() {
   if (g_failures) DumpLog();
 }
 
-// Fix round 1 (P15) cases. Setup: (b)'s panels and override with package neckA (character 8, override "8=0.05").
+// Fix round 1 (P15) cases. Setup: (b)'s panels and override with package doa2u/neckA (character 8, override "8=0.05").
 Bytes PortraitMovedSetup(const Scratch& s) {
-  NeckSetupA(s);
+  PortraitSetupA(s);
   FillCameras();
   BoxPanel(0, 1, true);
   BoxPanel(1, 2, true);
@@ -5429,7 +5438,7 @@ void CasePortraitLoopEndOtherLr() {
 void CasePortraitStale() {
   SetPortraitEnv("8=0.05");
   Scratch s("portrait_a");
-  NeckSetupA(s);
+  PortraitSetupA(s);
   FillCameras();
   BoxPanel(0, 1, true);
   BoxGate(1);
@@ -5452,7 +5461,7 @@ void CasePortraitStale() {
 void CasePortraitSharedCamera() {
   SetPortraitEnv("8=0.05");
   Scratch s("portrait_e");
-  NeckSetupA(s);
+  PortraitSetupA(s);
   FillCameras();
   BoxPanel(0, 1, true);
   BoxPanel(1, 1, true);
@@ -5475,7 +5484,7 @@ void CasePortraitSharedCamera() {
 void CasePortraitBadCamera() {
   SetPortraitEnv("8=0.05");
   Scratch s("portrait_bad_c");
-  NeckSetupA(s);
+  PortraitSetupA(s);
   FillCameras();
   BoxPanel(0, 5, true);
   BoxGate(1);
@@ -5502,7 +5511,7 @@ void CasePortraitBadCamera() {
 void CasePortraitNoLockInsideBody() {
   SetPortraitEnv("8=0.05");
   Scratch s("portrait_g");
-  NeckSetupA(s);
+  PortraitSetupA(s);
   FillCameras();
   BoxPanel(0, 1, true);
   BoxGate(1);
@@ -5548,7 +5557,7 @@ void CasePortraitOverrideRefused() {
   CHECK(r != 0.0f);
   SetPortraitEnv("8=0.5");
   Scratch s("portrait_refused");
-  NeckSetupA(s);
+  PortraitSetupA(s);
   FillCameras();
   BoxPanel(0, 1, true);
   BoxGate(1);
@@ -5577,7 +5586,7 @@ void CasePortraitOverrideRefused() {
 void CasePortraitInstrument() {
   SetPortraitEnv("8=0.05");
   Scratch s("portrait_h");
-  const NeckFx fx = NeckSetupA(s);
+  const NeckFx fx = PortraitSetupA(s);
   FillCameras();
   BoxPanel(0, 1, true);
   BoxPanel(1, 2, true);
@@ -5621,6 +5630,313 @@ void CasePortraitInstrument() {
 }
 #endif
 
+// ---- DOA3 Task 6: 1024 package cap & DOA3 portrait collision guard ----
+
+Hash UniquePackageHash(uint32_t i) {
+  Hash h = FixedHash(0xA5);
+  h[0] = uint8_t(i & 0xFF);
+  h[1] = uint8_t((i >> 8) & 0xFF);
+  h[2] = uint8_t((i >> 16) & 0xFF);
+  h[3] = uint8_t((i >> 24) & 0xFF);
+  return h;
+}
+
+void TestRuntimeAcceptsOver512Packages() {
+  Scratch s("cap_520");
+  std::vector<doa4::doa2u::PackageFiles> pkgs;
+  pkgs.reserve(520);
+  for (uint32_t i = 0; i < 520; ++i) {
+    doa4::doa2u::PackageFiles f;
+    f.name = "pkg_" + std::to_string(i);
+    f.surface = s.Write("p" + std::to_string(i) + "/s.bin", LiveSurface(UniquePackageHash(i), {1}, 1));
+    pkgs.push_back(std::move(f));
+  }
+  bool threw = false;
+  const auto r = InstallNoThrow(pkgs, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 520);
+  CHECK(r.refused.empty());
+  if (g_failures) DumpLog();
+}
+
+void TestRuntimeCap1024Refuses1025th() {
+  Scratch s("cap_1025");
+  std::vector<doa4::doa2u::PackageFiles> pkgs;
+  pkgs.reserve(1025);
+  for (uint32_t i = 0; i < 1025; ++i) {
+    doa4::doa2u::PackageFiles f;
+    f.name = "pkg_" + std::to_string(i);
+    f.surface = s.Write("p" + std::to_string(i) + "/s.bin", LiveSurface(UniquePackageHash(i), {1}, 1));
+    pkgs.push_back(std::move(f));
+  }
+  bool threw = false;
+  const auto r = InstallNoThrow(pkgs, &threw);
+  CHECK(!threw);
+  CHECK(r.loaded == 1024);
+  CHECK(r.refused.size() == 1);
+  CHECK(RefusedWith(r, "pkg_1024", "too many source packages"));
+  if (g_failures) DumpLog();
+}
+
+void TestDoa3NeckPackageMovesHeadWithZeroPortraitRaise() {
+  // d40b2164 aligned DOA3 portraits via portrait::kDoa3Rows (Bass = char 9 raises by kDoa3Rows).
+  const float r_bass = portrait::RaiseFor(portrait::kDoa3Rows, 9, 0);
+  CHECK(r_bass != 0.0f);
+  const NeckRowSpec bass_row = {9, kRowA.v};
+  Scratch s("doa3_portrait_guard");
+  InstallNeck({NeckEntry(s, "doa3/bas00 bas00-pv.tpr", BuildResource(), &bass_row)});
+  Bind(kModel);
+  const NeckFx fx = NeckGuest(0, 0, 0, 9);
+  NeckOwner(0, 0, kHolder, kModel);
+  CheckNeckFixture(fx, bass_row.v);
+  FillCameras();
+  BoxPanel(0, 1, true);
+  BoxGate(1);
+  SetFrame(100);
+  const Bytes cam_before = Cameras();
+  const Bytes cam_want = Lowered(cam_before, 1, r_bass);
+  CHECK(cam_want != cam_before);
+  const Bytes pal_before = Palettes();
+  const neck::Words9 moved_words = neck::Moved(fx.pristine, fx.chest, bass_row.v, fx.h4);
+  const Bytes pal_moved = WithWords(pal_before, 0, moved_words);
+  CHECK(pal_moved != pal_before);
+  g_box = {};
+  g_box.loop_end = true;
+  NeckApply();
+  CHECK(Palettes() == pal_moved);
+  BoxDraw();
+  CHECK(AllInside(cam_want));
+  CHECK(!g_box.recopy.empty());
+  CHECK(Cameras() == cam_before);
+  NeckRestore();
+  CHECK(Palettes() == pal_before);
+  PortraitFrames(599, true);
+  CheckNeckProgress({.corrections = 600});
+  CheckPortraitProgress({.raised = 600});
+  if (g_failures) DumpLog();
+}
+
+void TestDoa3VsDoa2uNeckPortraitContrast() {
+  // Hayate (character 11) is in kDoa3Rows (DOA3-only neck raise) and absent from DOA2U kRows,
+  // verifying that doa3/* and doa2u/* dispatch to their respective tables.
+  const float r_hayate_doa3 = portrait::RaiseFor(portrait::kDoa3Rows, 11, 0);
+  const float r_hayate_doa2u = portrait::RaiseFor(portrait::kRows, 11, 0);
+  CHECK(r_hayate_doa3 != 0.0f);
+  CHECK(r_hayate_doa2u == 0.0f);
+  const NeckRowSpec hyt_a = {11, kRowA.v};
+  const NeckRowSpec hyt_b = {11, kRowB.v};
+  Scratch s("doa3_vs_doa2u_portrait");
+  InstallNeck({NeckEntry(s, "doa3/hyt00 hyt00-pv.tpr", BuildResource(), &hyt_a),
+               NeckEntry(s, "doa2u/hyt00 hyt00-pv.tpr", BuildResource2(), &hyt_b)});
+  BindTo(kModel, kResource);
+  BindTo(kModelB, kResource2);
+  const NeckFx fx0 = NeckGuest(0, 0, 0, 11);
+  const NeckFx fx1 = NeckGuest(1, 1, 1, 11);
+  NeckOwner(0, 0, kHolder, kModel);
+  NeckOwner(1, 1, kHolder2, kModelB);
+  CheckNeckFixture(fx0, hyt_a.v);
+  CheckNeckFixture(fx1, hyt_b.v);
+  FillCameras();
+  BoxPanel(0, 0, true);
+  BoxPanel(1, 1, true);
+  BoxGate(1);
+  SetFrame(100);
+  const Bytes cam_before = Cameras();
+  const Bytes cam_want = Lowered(cam_before, 0, r_hayate_doa3);
+  CHECK(cam_want != cam_before);
+  const Bytes pal_before = Palettes();
+  const neck::Words9 w0 = neck::Moved(fx0.pristine, fx0.chest, hyt_a.v, fx0.h4);
+  const neck::Words9 w1 = neck::Moved(fx1.pristine, fx1.chest, hyt_b.v, fx1.h4);
+  const Bytes pal_moved = WithWords(WithWords(pal_before, 0, w0), 1, w1);
+  g_box = {};
+  g_box.loop_end = true;
+  NeckApply();
+  CHECK(Palettes() == pal_moved);
+  BoxDraw();
+  CHECK(AllInside(cam_want));
+  CHECK(Cameras() == cam_before);
+  NeckRestore();
+  CHECK(Palettes() == pal_before);
+  PortraitFrames(299, true);
+  CheckNeckProgress({.corrections = 600});
+  CheckPortraitProgress({.raised = 300, .zero_row = 300});
+  if (g_failures) DumpLog();
+}
+
+// Stale higher slot sharing player p (e.g. slot 3 left with owner.player == 1 after a Tag match) must never overwrite
+// the active slot's portraits[p].character/key or suppress/corrupt the active slot's portrait camera raise.
+void CasePortraitStaleOwnerDoesNotClobber() {
+  const float r_leon = portrait::RaiseFor(portrait::kRows, 8, 0);
+  const float r_zack = portrait::RaiseFor(portrait::kRows, 0, 0);
+  CHECK(r_leon != 0.0f && r_zack != 0.0f && r_leon != r_zack);
+  Scratch s("portrait_stale_owner");
+  InstallNeck({NeckEntry(s, "doa2u/leo00 leo00-pv.tpr", BuildResource(), &kRowA)});
+  Bind(kModel);
+  const NeckFx fx = NeckGuest(1, 1, 1, 8);
+  // Stale slot 3 left behind with player byte 1, non-null retail holder, and a non-neck character (Kasumi = 5).
+  SetNeckSlot(3, 2, 5);
+  Put32(kModel2, kResource);  // unregistered retail model
+  NeckOwner(3, 1, kNeckHolder3, kModel2);
+  // Active slot 1 is shown for player 1 (Leon = 8).
+  NeckOwner(1, 1, kHolder, kModel);
+  CheckNeckFixture(fx, kRowA.v);
+  CheckShown(1, 1);
+  FillCameras();
+  BoxPanel(0, 1, false);
+  BoxPanel(1, 2, true);
+  BoxGate(1);
+  SetFrame(100);
+  const Bytes before = Cameras(), want = Lowered(before, 2, r_leon);
+  CHECK(want != before);
+  g_box = {};
+  g_box.loop_end = true;
+  PortraitFrames(300, true);
+  CHECK(g_box.calls == 300);
+  CHECK(AllInside(want));
+  CHECK(Cameras() == before);
+  // Now put another neck character (Zack = 0) in stale slot 3: player 1 must still receive Leon's raise, not Zack's.
+  SetNeckSlot(3, 2, 0);
+  g_box = {};
+  g_box.loop_end = true;
+  PortraitFrames(300, true);
+  CHECK(g_box.calls == 300);
+  CHECK(AllInside(want));
+  CHECK(Cameras() == before);
+  CheckNeckProgress({.corrections = 600});
+  CheckPortraitProgress({.raised = 600});
+  if (g_failures) DumpLog();
+}
+
+// Neck-less DOA3 package with an explicit kDoa3Rows entry (Lei Fang = char 12) raises in the select box and is untouched
+// outside the box, while a DOA2U Lei Fang package (no row in kRows) stays unraised (skipped_unkeyed).
+void CasePortraitNecklessDoa3Raise() {
+  const float r_lei_doa3 = portrait::RaiseFor(portrait::kDoa3Rows, 12, 0);
+  const float r_lei_doa2u = portrait::RaiseFor(portrait::kRows, 12, 0);
+  CHECK(r_lei_doa3 != 0.0f && r_lei_doa2u == 0.0f);
+  Scratch s("portrait_neckless_doa3");
+  InstallNeck({NeckEntry(s, "doa3/lei00 lei00-pv.tpr", BuildResource(), nullptr),
+               NeckEntry(s, "doa2u/lei00 lei00-ed.tpr", BuildResource2(), nullptr)});
+  BindTo(kModel, kResource);
+  BindTo(kModelB, kResource2);
+  NeckGuest(0, 0, 0, 12);
+  NeckGuest(1, 1, 1, 12);
+  NeckOwner(0, 0, kHolder, kModel);
+  NeckOwner(1, 1, kHolder2, kModelB);
+  FillCameras();
+  BoxPanel(0, 1, true);
+  BoxPanel(1, 2, true);
+  BoxGate(1);
+  SetFrame(100);
+  const Bytes before = Cameras(), want = Lowered(before, 1, r_lei_doa3);
+  CHECK(want != before);
+  g_box = {};
+  g_box.loop_end = true;
+  PortraitFrames(10, true);
+  CHECK(g_box.calls == 10);
+  CHECK(AllInside(want));
+  CHECK(Cameras() == before);
+  // Outside the box: camera untouched.
+  BoxGate(0);
+  g_box = {};
+  g_box.loop_end = true;
+  PortraitFrames(10, true);
+  CHECK(g_box.calls == 10);
+  CHECK(AllInside(before));
+  CHECK(Cameras() == before);
+  // Mixed retail part 1 on slot 0: must not raise even in the box.
+  BoxGate(1);
+  Put32(kModel2, kResource);  // unregistered retail part 1
+  NeckOwner(0, 0, kHolder, kModel, kNeckHolder3, kModel2);
+  g_box = {};
+  g_box.loop_end = true;
+  PortraitFrames(10, true);
+  CHECK(g_box.calls == 10);
+  CHECK(AllInside(before));
+  CHECK(Cameras() == before);
+  if (g_failures) DumpLog();
+}
+
+void CaseModelInitSanitizesDoa2uEyeMorphsOnly() {
+  // End-to-end check through the sub_823550C8 wrapper: a registered DOA2U/DOA3 head model whose APA[1] maps
+  // req 101 to a closed-eye pose has req 101 rewritten to pose 0, while blink (1), wink (2), open (102), and an
+  // unregistered retail DOA4 model (even with a closed-eye req >= 100 like retail Helena 108) are untouched.
+  Scratch s("eye_morph_init");
+  const Hash h = BuildResource();
+  bool threw = false;
+  const auto r = InstallNoThrow({EyePackage(s, "kas00", h, nullptr)}, &threw);
+  CHECK(!threw && r.loaded == 1);
+  Bind(kModel);
+
+  uint8_t* base = Guest();
+  constexpr uint32_t kHolderHead = 0x00140000u;
+  constexpr uint32_t kRetailModel = 0x00140020u;
+  constexpr uint32_t kRetailHolder = 0x00140040u;
+  constexpr uint32_t kMpp = 0x00140100u;
+  constexpr uint32_t kMap = 0x00140200u;
+  constexpr uint32_t kPoseBase = 0x00141000u;
+  constexpr uint32_t kApaDoa2u = 0x00142000u;
+  constexpr uint32_t kApaRetail = 0x00142100u;
+  Put32(kHolderHead, kModel);
+  Put32(kRetailModel, 0x00150000u);
+  Put32(kRetailHolder, kRetailModel);
+
+  Put32(kMpp + 0, eyes::kMppMagic);
+  Put32(kMpp + 8, 1u);   // relocated
+  Put32(kMpp + 16, 0u);  // kind 0 (stride 12)
+  Put32(kMpp + 20, 4u);  // 4 poses: 0=open, 1=blink, 2=closed(101), 3=open(102)
+  Put32(kMpp + 24, kMap);
+  for (uint32_t p = 0; p < 4; ++p) Put32(kMpp + 28 + p * 4, kPoseBase + p * 64);
+  for (uint32_t ri = 0; ri < 4; ++ri) Put32(kMap + ri * 4, (ri * 32u) | (ri ? 0x80000000u : 0u));
+  Put32(kMap + 16, 0xFFFFFFFFu);
+
+  const float xs[4] = {0.03f, 0.025f, -0.03f, -0.025f};
+  const float dys[4] = {0.0f, -0.024f, -0.024f, -0.001f};
+  for (uint32_t p = 0; p < 4; ++p) {
+    for (uint32_t ri = 0; ri < 4; ++ri) {
+      const uint32_t at = kPoseBase + p * 64 + ri * 12;
+      PutF(at + 0, xs[ri]);
+      PutF(at + 4, 0.12f + dys[p]);
+      PutF(at + 8, 0.08f);
+    }
+  }
+  const int8_t pairs[10] = {0, 0, 1, 1, 2, 1, 101, 2, 102, 3};
+  for (uint32_t i = 0; i < 10; ++i) {
+    base[kApaDoa2u + i] = uint8_t(pairs[i]);
+    base[kApaRetail + i] = uint8_t(pairs[i]);
+  }
+
+  // Slot 0: registered DOA2U head -> req 101 (pose 2) sanitized to 0; blink(1), wink(2), open(102) kept.
+  Put32(eyes::kEyeMorphBindingBase + 0, kMpp);
+  Put32(eyes::kEyeMorphBindingBase + 8, kHolderHead);
+  Put32(eyes::kEyeMorphApaPtrBase + 0, kApaDoa2u);
+  Put32(eyes::kEyeMorphApaPtrBase + 4, 5u);
+  {
+    PPCContext ctx{};
+    ctx.r3.u64 = 0;
+    sub_823550C8(ctx, base);
+  }
+  CHECK(int8_t(base[kApaDoa2u + 1]) == 0);
+  CHECK(int8_t(base[kApaDoa2u + 3]) == 1);
+  CHECK(int8_t(base[kApaDoa2u + 5]) == 1);
+  CHECK(int8_t(base[kApaDoa2u + 7]) == 0);  // req 101 sanitized!
+  CHECK(int8_t(base[kApaDoa2u + 9]) == 3);  // req 102 open-eyed preserved!
+  CHECK(CountLines("DOA2U/DOA3 eye morph sanitized:") == 1);
+
+  // Slot 1: unregistered retail model -> completely untouched.
+  Put32(eyes::kEyeMorphBindingBase + eyes::kEyeMorphSlotStride + 0, kMpp);
+  Put32(eyes::kEyeMorphBindingBase + eyes::kEyeMorphSlotStride + 8, kRetailHolder);
+  Put32(eyes::kEyeMorphApaPtrBase + eyes::kEyeMorphSlotStride + 0, kApaRetail);
+  Put32(eyes::kEyeMorphApaPtrBase + eyes::kEyeMorphSlotStride + 4, 5u);
+  {
+    PPCContext ctx{};
+    ctx.r3.u64 = 1;
+    sub_823550C8(ctx, base);
+  }
+  CHECK(int8_t(base[kApaRetail + 7]) == 2);  // retail untouched!
+  CHECK(CountLines("DOA2U/DOA3 eye morph sanitized:") == 1);
+  if (g_failures) DumpLog();
+}
+
 struct Case {
   const char* name;
   void (*run)();
@@ -5635,7 +5951,6 @@ const Case kCases[] = {
     {"second_install_refused", CaseSecondInstallRefused},
     {"accessory_angles_not_written", CaseAccessoryAnglesNotWritten},
     {"bound_logged_once_per_package", CaseBoundLoggedOncePerPackage},
-    {"served_edits_still_bind", CaseServedEditsStillBind},
     {"captures_off_without_switch", CaseCapturesOffWithoutSwitch},
     {"captures_on_with_switch", CaseCapturesOnWithSwitch},
     {"shader_derived_from_image", CaseShaderDerivedFromImage},
@@ -5788,6 +6103,13 @@ const Case kCases[] = {
     {"portrait_throw_restored", CasePortraitThrowRestored},
     {"portrait_loop_end_other_lr", CasePortraitLoopEndOtherLr},
 #endif
+    {"runtime_accepts_over_512_packages", TestRuntimeAcceptsOver512Packages},
+    {"runtime_cap_1024_refuses_1025th", TestRuntimeCap1024Refuses1025th},
+    {"doa3_neck_package_moves_head_zero_portrait", TestDoa3NeckPackageMovesHeadWithZeroPortraitRaise},
+    {"doa3_vs_doa2u_neck_portrait_contrast", TestDoa3VsDoa2uNeckPortraitContrast},
+    {"portrait_stale_owner_does_not_clobber", CasePortraitStaleOwnerDoesNotClobber},
+    {"portrait_neckless_doa3_raise", CasePortraitNecklessDoa3Raise},
+    {"model_init_sanitizes_doa2u_eye_morphs_only", CaseModelInitSanitizesDoa2uEyeMorphsOnly},
 };
 
 int RunCase(const std::string& name) {

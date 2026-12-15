@@ -13,11 +13,10 @@
 #include <atomic>
 #include <cstdint>
 
-#include <rex/cvar.h>
-#include <rex/graphics/command_processor.h>
-#include <rex/hook.h>
+#include <rex/gpu/xenos_title_control.h>
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
+#include <rex/ppc/hook.h>
 
 #include "generated/default/dead_or_alive_4_init.h"
 
@@ -26,11 +25,12 @@
 #include "doa4_photo.h"
 #include "doa4_photo_hook.h"
 #include "doa4_photo_watch.h"
+#include "doa4_sdk.h"
 #include "net/np_det.h"
 
 namespace {
 std::atomic<doa4::photo::SnapshotWatcher*> g_watcher{nullptr};
-std::atomic<rex::graphics::CommandProcessor*> g_readback_cp{nullptr};
+std::atomic<rex::gpu::IXenosTitleControl*> g_readback_cp{nullptr};
 std::atomic<bool> g_readback_active{false};
 }  // namespace
 
@@ -38,16 +38,14 @@ namespace doa4::photo {
 void InstallSnapshotWatcher(SnapshotWatcher* watcher) {
   g_watcher.store(watcher, std::memory_order_release);
 }
-void InstallReadbackCommandProcessor(rex::graphics::CommandProcessor* cp, bool enabled) {
+void InstallReadbackCommandProcessor(rex::gpu::IXenosTitleControl* cp, bool enabled) {
   g_readback_cp.store(enabled ? cp : nullptr, std::memory_order_release);
   if (!enabled || !cp) g_readback_active.store(false, std::memory_order_relaxed);
 }
 }  // namespace doa4::photo
 
-extern "C" {
 REX_EXTERN(__imp__sub_8275AEE0);
 REX_EXTERN(__imp__sub_823078C8);
-}
 
 REX_HOOK_RAW(sub_8275AEE0) {
   if (doa4::lagtrace::On()) doa4::lagtrace::OnSwapCall();  // the latency trace (doa4_lagtrace.h): the guest swap
@@ -56,13 +54,12 @@ REX_HOOK_RAW(sub_8275AEE0) {
   const uint32_t state =
       rex::memory::load_and_swap<uint32_t>(base + doa4::photo::kSnapshotStateAddress);
   // Enable readback_resolve="some" only while the game's snapshot capture is active (state != 0),
-  // posted onto the GPU command processor thread so the string cvar is never mutated cross-thread.
+  // applied on the GPU command processor thread without mutating settings cross-thread.
   if (auto* cp = g_readback_cp.load(std::memory_order_acquire)) {
     const bool want = state != 0;
     if (want != g_readback_active.load(std::memory_order_relaxed) &&
         g_readback_active.exchange(want, std::memory_order_acq_rel) != want) {
-      const char* mode = want ? "some" : "none";
-      cp->CallInThread([mode] { rex::cvar::SetFlagByName("readback_resolve", mode); });
+      cp->SetReadbackResolve(want ? "some" : "none");
     }
   }
   __imp__sub_8275AEE0(ctx, base);

@@ -465,7 +465,7 @@ func TestRefuseBuild(t *testing.T) {
 }
 
 func TestRefuseProto(t *testing.T) {
-	for _, proto := range []uint16{0, 1, 3} { // old proto 1 and both sides of the one served value (2)
+	for _, proto := range []uint16{0, 1, 2, 4} { // old protos (1, 2) and both sides of the one served value (3)
 		e := newEnv(t)
 		conn, _, res := e.start()
 		c := newClient(t, conn, 0x30)
@@ -476,6 +476,31 @@ func TestRefuseProto(t *testing.T) {
 		}
 		wantFailed(t, res)
 	}
+}
+
+func TestRetiredBuildGetsRefuseTextEvenOnOldProto(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Builds = append(e.cfg.Builds, Build{Id: "0.4.23", RefuseText: "Please update to 0.4.24"})
+
+	conn, _, res := e.start()
+	c := newClient(t, conn, 0x30)
+	c.sendHello(2, "0.4.23")
+	r := c.readRefuse(1)
+	if r.Code != RefuseBuild || r.Text != "Please update to 0.4.24" {
+		t.Fatalf("retired build on proto 2: REFUSE (%d, %q), want (%d, %q)", r.Code, r.Text, RefuseBuild, "Please update to 0.4.24")
+	}
+	wantFailed(t, res)
+	wantNoPlayer(t, e)
+
+	// Unknown build on mismatched proto still falls through to RefuseProto.
+	conn2, _, res2 := e.start()
+	c2 := newClient(t, conn2, 0x31)
+	c2.sendHello(2, "unknown-build")
+	r2 := c2.readRefuse(1)
+	if r2.Code != RefuseProto {
+		t.Fatalf("unknown build on proto 2: REFUSE code %d, want %d (RefuseProto)", r2.Code, RefuseProto)
+	}
+	wantFailed(t, res2)
 }
 
 // A build id of exactly 32 bytes (WIRE.md str32) is served when configured.

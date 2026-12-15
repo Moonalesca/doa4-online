@@ -16,10 +16,13 @@ import (
 	"time"
 	"unicode"
 
+	"d4ro/internal/admin"
 	"d4ro/internal/limits"
+	"d4ro/internal/promos"
 	"d4ro/internal/reqside"
 	"d4ro/internal/store"
 	"d4ro/internal/udpside"
+	"d4ro/internal/wire"
 )
 
 // snake is the snake_case of a Go field name (TcpReqRate -> tcp_req_rate).
@@ -63,7 +66,8 @@ func TestDefaultsAreW4(t *testing.T) {
 		UdpHelloRate: 10, UdpHelloBurst: 10, UdpRelayRate: 240, UdpRelayBurst: 480, UdpForgetS: 45, UdpMaxHelloSources: 65536,
 		HandshakeS: 5, MaxPlayers: 100000, RelayBytesPerPlayerDay: 4000000000,
 		NewPlayersPerAddrBurst: 5, NewPlayersPerAddrPerH: 6, NewPlayersBurst: 1000, NewPlayersPerH: 1000,
-		HeartbeatS: 5, DebugDelayMs: 0,
+		HeartbeatS: 5, DebugDelayMs: 0, ZackCashBasePct: 100,
+		AdminSocket: "", MilestoneThresholdsSec: nil,
 	}
 	if !reflect.DeepEqual(d, want) {
 		t.Fatalf("Defaults() = %+v\nwant       %+v", d, want)
@@ -113,6 +117,11 @@ func TestSettingsReachComponents(t *testing.T) {
 	if _, err := Keygen(dir); err != nil {
 		t.Fatal(err)
 	}
+	sockDir, err := os.MkdirTemp("", "d4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(sockDir) })
 	st := Settings{
 		ListenTcp: "127.0.0.1:0", ListenUdp: "127.0.0.1:0", DataDir: filepath.Join(dir, "data"), KeyFile: filepath.Join(dir, "server.key"),
 		Builds:  []Build{{Id: "m1-a"}, {Id: "m1-old", RefuseText: "Update."}},
@@ -122,7 +131,20 @@ func TestSettingsReachComponents(t *testing.T) {
 		UdpHelloRate: 11, UdpHelloBurst: 12, UdpRelayRate: 241, UdpRelayBurst: 481, UdpForgetS: 46, UdpMaxHelloSources: 65537,
 		HandshakeS: 6, MaxPlayers: 100001, RelayBytesPerPlayerDay: 4000000001,
 		NewPlayersPerAddrBurst: 13, NewPlayersPerAddrPerH: 14, NewPlayersBurst: 1003, NewPlayersPerH: 1004,
-		HeartbeatS: 7,
+		HeartbeatS:      7,
+		ZackCashBasePct: 150,
+		CashEvents: []promos.CashEvent{
+			{Id: "ev1", StartsAt: "2026-12-01T00:00:00Z", EndsAt: "2026-12-02T00:00:00Z", ZackCashPct: 200},
+		},
+		Promos: []promos.Promo{
+			{Id: "p1", StartsAt: "2026-12-01T00:00:00Z", EndsAt: "2026-12-02T00:00:00Z", ZackCash: 1000, PopupText: "hi"},
+		},
+		BoardExcludedPlayers:     []uint32{42},
+		BoardExcludedNames:       []string{"Tears"},
+		MigrationBlockedPlayers:  []uint32{42},
+		CashBonusExcludedPlayers: []uint32{42},
+		AdminSocket:              filepath.Join(sockDir, "a.sock"),
+		MilestoneThresholdsSec:   []uint64{3600, 7200},
 	}
 	if got := UdpLimits(st); got != (udpside.Limits{HelloRate: 11, HelloBurst: 12, RelayRate: 241, RelayBurst: 481,
 		ForgetAfter: 46 * time.Second, MaxHelloSources: 65537, RelayBytesPerPlayerDay: 4000000001}) {
@@ -158,6 +180,36 @@ func TestSettingsReachComponents(t *testing.T) {
 	}
 	if n := r.st.MaxPlayers(); n != 100001 {
 		t.Errorf("store player limit %d", n)
+	}
+	if pe := r.Server().Promos(); pe == nil || pe.EffectiveCashPct(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)) != 200 ||
+		pe.EffectiveCashPct(time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)) != 150 {
+		t.Errorf("promos engine in use = %v, want base=150 and ev1=200", pe)
+	}
+	// Board exclusions reached the store (Tears has a rating on view 16, yet is omitted from Board).
+	tp, err := r.st.SignIn([32]byte{1}, "Tears")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw [8]byte
+	raw[0] = 100
+	if st, err := r.st.ApplyWrite(tp.Number, wire.StatsWrite{
+		WriteId: [16]byte{1},
+		Xuid:    tp.Xuid,
+		Views:   []wire.View{{ViewId: 16, Props: []wire.Prop{{PropId: 3, Type: 2, Op: 0, Raw: raw}}}},
+	}); st != 0 || err != nil {
+		t.Fatalf("ApplyWrite(Tears): (%d, %v)", st, err)
+	}
+	if page, err := r.st.Board(16, 3, 0, 1, 0, 10); err != nil || page.Total != 0 {
+		t.Errorf("board exclusions did not reach store: page=%+v err=%v", page, err)
+	}
+	if !r.st.CashBonusExcluded(42) || r.st.CashBonusExcluded(43) {
+		t.Errorf("cash bonus exclusions did not reach store: 42=%v 43=%v", r.st.CashBonusExcluded(42), r.st.CashBonusExcluded(43))
+	}
+	if _, err := os.Stat(st.AdminSocket); err != nil {
+		t.Errorf("admin socket not created at %s: %v", st.AdminSocket, err)
+	}
+	if got := r.Server().MilestoneThresholds(); !reflect.DeepEqual(got, []uint64{3600, 7200}) {
+		t.Errorf("milestone thresholds in use = %v, want [3600 7200]", got)
 	}
 }
 
@@ -248,7 +300,7 @@ func TestShownAddr(t *testing.T) {
 
 func TestVersionLine(t *testing.T) {
 	var out, errb bytes.Buffer
-	if code := Main([]string{"-version"}, &out, &errb); code != 0 || out.String() != "d4ro-server m1-2 proto 2\n" {
+	if code := Main([]string{"-version"}, &out, &errb); code != 0 || out.String() != "d4ro-server m1-3 proto 3\n" {
 		t.Fatalf("-version: exit %d out %q", code, out.String())
 	}
 }
@@ -425,5 +477,221 @@ func TestKeygen(t *testing.T) {
 	}
 	if again, _ := os.ReadFile(filepath.Join(dir, "server.key")); !bytes.Equal(again, seed) {
 		t.Fatalf("the second keygen changed the key")
+	}
+}
+
+func TestLoadSettingsPromosAndValidation(t *testing.T) {
+	goodJSON := `{
+		"zack_cash_base_pct": 150,
+		"cash_events": [
+			{"id": "x2-weekend", "starts_at": "2026-12-12T00:00:00Z", "ends_at": "2026-12-14T00:00:00Z", "zack_cash_pct": 200}
+		],
+		"promos": [
+			{
+				"id": "holiday-2026",
+				"starts_at": "2026-12-01T00:00:00Z",
+				"ends_at": "2027-01-08T00:00:00Z",
+				"zack_cash": 10000,
+				"lobby_id": 7,
+				"lobby_fallback_pick": true,
+				"popup_text": "Happy Holidays!",
+				"nikki_grant_text": "Free lobby!",
+				"nikki_pick_text": "Pick one!"
+			}
+		]
+	}`
+	st, err := LoadSettings(writeSettings(t, goodJSON))
+	if err != nil {
+		t.Fatalf("LoadSettings(good promo JSON): %v", err)
+	}
+	if st.ZackCashBasePct != 150 || len(st.CashEvents) != 1 || st.CashEvents[0].Id != "x2-weekend" ||
+		len(st.Promos) != 1 || st.Promos[0].Id != "holiday-2026" || st.Promos[0].ZackCash != 10000 ||
+		st.Promos[0].LobbyId != 7 || !st.Promos[0].LobbyFallbackPick {
+		t.Fatalf("parsed settings = %+v", st)
+	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"base pct below 100", `{"zack_cash_base_pct": 50}`},
+		{"base pct above 1000", `{"zack_cash_base_pct": 1001}`},
+		{"cash event bad window", `{"cash_events": [{"id": "ev", "starts_at": "2026-12-02T00:00:00Z", "ends_at": "2026-12-01T00:00:00Z", "zack_cash_pct": 200}]}`},
+		{"cash event bad pct", `{"cash_events": [{"id": "ev", "starts_at": "2026-12-01T00:00:00Z", "ends_at": "2026-12-02T00:00:00Z", "zack_cash_pct": 50}]}`},
+		{"promo invalid lobby_id", `{"promos": [{"id": "p1", "starts_at": "2026-12-01T00:00:00Z", "ends_at": "2026-12-02T00:00:00Z", "lobby_id": 11}]}`},
+		{"promo duplicate id", `{"promos": [{"id": "dup", "starts_at": "2026-12-01T00:00:00Z", "ends_at": "2026-12-02T00:00:00Z"}, {"id": "dup", "starts_at": "2026-12-03T00:00:00Z", "ends_at": "2026-12-04T00:00:00Z"}]}`},
+		{"board excluded player 0", `{"board_excluded_players": [0]}`},
+		{"board excluded player out of range", `{"board_excluded_players": [16777215]}`},
+		{"board excluded empty name", `{"board_excluded_names": ["   "]}`},
+		{"migration blocked player 0", `{"migration_blocked_players": [0]}`},
+		{"migration blocked player out of range", `{"migration_blocked_players": [16777215]}`},
+		{"cash bonus excluded player 0", `{"cash_bonus_excluded_players": [0]}`},
+		{"cash bonus excluded player out of range", `{"cash_bonus_excluded_players": [16777215]}`},
+	} {
+		if _, err := LoadSettings(writeSettings(t, tc.body)); err == nil {
+			t.Errorf("%s: LoadSettings succeeded, want error", tc.name)
+		}
+	}
+
+	// Shipped server/deploy/d4ro.json loads, passes Check(), and carries the Holiday 2026 config.
+	deploy, err := LoadSettings(filepath.Join("..", "..", "deploy", "d4ro.json"))
+	if err != nil {
+		t.Fatalf("LoadSettings(deploy/d4ro.json): %v", err)
+	}
+	if deploy.ZackCashBasePct != 200 {
+		t.Errorf("deploy/d4ro.json zack_cash_base_pct = %d, want 200", deploy.ZackCashBasePct)
+	}
+	if deploy.AdminSocket != "/run/d4ro/admin.sock" {
+		t.Errorf("deploy/d4ro.json admin_socket = %q, want %q", deploy.AdminSocket, "/run/d4ro/admin.sock")
+	}
+	if len(deploy.MilestoneThresholdsSec) != 0 {
+		t.Errorf("deploy/d4ro.json milestone_thresholds_sec = %v, want empty [] in repo", deploy.MilestoneThresholdsSec)
+	}
+	if len(deploy.Promos) != 1 {
+		t.Fatalf("deploy/d4ro.json len(promos) = %d, want 1", len(deploy.Promos))
+	}
+	p := deploy.Promos[0]
+	if p.Id != "holiday-2026" || p.StartsAt != "2026-12-01T00:00:00Z" || p.EndsAt != "2027-01-08T00:00:00Z" ||
+		p.ZackCash != 10000 || p.LobbyId != 8 || !p.LobbyFallbackPick ||
+		p.PopupText == "" || p.NikkiGrantText == "" || p.NikkiPickText == "" {
+		t.Errorf("deploy/d4ro.json holiday-2026 = %+v", p)
+	}
+	if !reflect.DeepEqual(deploy.BoardExcludedPlayers, []uint32{140, 431}) {
+		t.Errorf("deploy/d4ro.json board_excluded_players = %v, want [140 431]", deploy.BoardExcludedPlayers)
+	}
+	if !reflect.DeepEqual(deploy.BoardExcludedNames, []string{"Tears", "MoistHoleFaggot"}) {
+		t.Errorf("deploy/d4ro.json board_excluded_names = %v, want [Tears MoistHoleFaggot]", deploy.BoardExcludedNames)
+	}
+	if !reflect.DeepEqual(deploy.MigrationBlockedPlayers, []uint32{431}) {
+		t.Errorf("deploy/d4ro.json migration_blocked_players = %v, want [431]", deploy.MigrationBlockedPlayers)
+	}
+	if !reflect.DeepEqual(deploy.CashBonusExcludedPlayers, []uint32{431}) {
+		t.Errorf("deploy/d4ro.json cash_bonus_excluded_players = %v, want [431]", deploy.CashBonusExcludedPlayers)
+	}
+}
+
+func TestStartAppliesMigrationBlocks(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Keygen(dir); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Join(dir, "data")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var pub [32]byte
+	copy(pub[:], ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x42}, 32)).Public().(ed25519.PublicKey))
+	seed := `{
+  "last_number": 431,
+  "keys": {
+    "` + hex.EncodeToString(pub[:]) + `": 431
+  },
+  "players": {
+    "431": {
+      "number": 431,
+      "xuid": 2533274790396335,
+      "name": "Tears",
+      "stats": {
+        "15": {"8216": {"type": 2, "raw": "92b6020000000000"}}
+      }
+    }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(dataDir, "players.json"), []byte(seed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	st := Defaults()
+	st.ListenTcp, st.ListenUdp = "127.0.0.1:0", "127.0.0.1:0"
+	st.DataDir, st.KeyFile = dataDir, filepath.Join(dir, "server.key")
+	st.MigrationBlockedPlayers = []uint32{431}
+	st.Promos = []promos.Promo{{
+		Id:        "active-gift",
+		StartsAt:  now.Add(-time.Hour).Format(time.RFC3339),
+		EndsAt:    now.Add(time.Hour).Format(time.RFC3339),
+		ZackCash:  10000,
+		PopupText: "Gift",
+	}}
+
+	var log bytes.Buffer
+	r, err := Start(st, &log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	insp, err := r.st.InspectPlayer(431)
+	if err != nil {
+		t.Fatalf("InspectPlayer(431): %v", err)
+	}
+	if !insp.HasEconomy || !insp.Migrated || insp.ResetEpoch != 1 || !insp.ForceClearNewBadges ||
+		insp.ZackCash != 0 || insp.OwnedLobbiesMask != 0 || insp.Gp0e != store.DefaultGP || insp.Gp0f != store.DefaultGP {
+		t.Fatalf("InspectPlayer(431) = %+v, want wiped zero-cash migrated economy with DefaultGP", insp)
+	}
+	if !reflect.DeepEqual(insp.ClaimedPromos, []string{"active-gift:popup"}) {
+		t.Fatalf("ClaimedPromos(431) = %v, want [active-gift:popup]", insp.ClaimedPromos)
+	}
+}
+
+func TestAdminCLISubcommands(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Keygen(dir); err != nil {
+		t.Fatal(err)
+	}
+	sockDir, err := os.MkdirTemp("", "d4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "a.sock")
+	st := Defaults()
+	st.ListenTcp, st.ListenUdp = "127.0.0.1:0", "127.0.0.1:0"
+	st.DataDir, st.KeyFile = filepath.Join(dir, "data"), filepath.Join(dir, "server.key")
+	st.AdminSocket = sockPath
+
+	var srvLog bytes.Buffer
+	r, err := Start(st, &srvLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	var pub [32]byte
+	copy(pub[:], ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x41}, 32)).Public().(ed25519.PublicKey))
+	pl, err := r.st.SignIn(pub, "TEARS")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errb bytes.Buffer
+	if code := Main([]string{"-admin", sockPath, "inspect-player", "-number", strconv.FormatUint(uint64(pl.Number), 10)}, &out, &errb); code != 0 {
+		t.Fatalf("inspect-player exit %d stderr=%q", code, errb.String())
+	}
+	var insp admin.Response
+	if err := json.Unmarshal(out.Bytes(), &insp); err != nil || !insp.Ok || insp.Player == nil || insp.Player.Number != pl.Number {
+		t.Fatalf("inspect-player output = %q (%v)", out.String(), err)
+	}
+
+	out.Reset()
+	errb.Reset()
+	if code := Main([]string{"-admin", sockPath, "reset-player", "-number", strconv.FormatUint(uint64(pl.Number), 10), "-gp", "10000", "-cash", "0", "-wipe-shop"}, &out, &errb); code != 0 {
+		t.Fatalf("reset-player exit %d stderr=%q", code, errb.String())
+	}
+	var reset admin.Response
+	if err := json.Unmarshal(out.Bytes(), &reset); err != nil || !reset.Ok || reset.Player == nil || reset.Player.ZackCash != 0 || reset.Player.ResetEpoch != 1 {
+		t.Fatalf("reset-player output = %q (%v)", out.String(), err)
+	}
+
+	// Bad CLI usages return exit 2 / 1 cleanly.
+	out.Reset()
+	errb.Reset()
+	if code := Main([]string{"-admin", sockPath, "unknown"}, &out, &errb); code != 2 {
+		t.Fatalf("unknown admin subcommand exit %d, want 2", code)
+	}
+	out.Reset()
+	errb.Reset()
+	if code := Main([]string{"-admin", sockPath, "reset-player", "-number", "1"}, &out, &errb); code != 2 {
+		t.Fatalf("reset-player with no action exit %d, want 2", code)
 	}
 }

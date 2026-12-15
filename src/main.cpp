@@ -1,7 +1,31 @@
 // dead_or_alive_4 - ReXGlue Recompiled Project
 
+#include <cstdlib>
+
 #include "generated/default/dead_or_alive_4_init.h"
 
 #include "dead_or_alive_4_app.h"
 
-REX_DEFINE_APP(dead_or_alive_4, DeadOrAlive4App::Create)
+static int DeadOrAlive4Main(DeadOrAlive4App& app, const rex::CLIArgList& args) {
+#if defined(_WIN32)
+  // Enable CheapPhysicalProtect by default for DOA4 (avoids per-frame VirtualProtect/TLB
+  // shootdowns on dynamic VB locks); callers can still opt out via REX_CHEAP_PHYSICAL_PROTECT=0.
+  char* env = nullptr;
+  size_t len = 0;
+  const bool has_env = (_dupenv_s(&env, &len, "REX_CHEAP_PHYSICAL_PROTECT") == 0) && env != nullptr;
+  std::free(env);
+  if (!has_env) {
+    _putenv_s("REX_CHEAP_PHYSICAL_PROTECT", "1");
+  }
+#endif
+  if (app.Init(args)) {
+    while (app.NeedsSetup() && app.RunFrame()) {
+    }
+    if (!rex::app::IsShutdownRequested() && app.LaunchTitle()) {
+      app.Run();
+    }
+  }
+  return app.Shutdown();
+}
+
+REX_TITLE_APP_MAIN(DeadOrAlive4App, DeadOrAlive4Main)

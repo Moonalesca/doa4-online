@@ -37,7 +37,7 @@ class ComScope {
 
 }  // namespace
 
-std::optional<fs::path> PickIsoFile(void* owner_hwnd, const fs::path& start) {
+std::optional<fs::path> PickIsoFile(void* owner_hwnd, const fs::path& start, const wchar_t* title) {
   ComScope com;
   if (!com.ok()) return std::nullopt;
   ComPtr<IFileOpenDialog> dialog;
@@ -45,13 +45,13 @@ std::optional<fs::path> PickIsoFile(void* owner_hwnd, const fs::path& start) {
                               IID_PPV_ARGS(&dialog)))) {
     return std::nullopt;
   }
-  const COMDLG_FILTERSPEC types[] = {{L"Disc images (*.iso)", L"*.iso"}, {L"All files", L"*.*"}};
+  const COMDLG_FILTERSPEC types[] = {{L"Disc images (*.iso; *.xiso)", L"*.iso;*.xiso"}, {L"All files", L"*.*"}};
   dialog->SetFileTypes(2, types);
   dialog->SetFileTypeIndex(1);
   DWORD options = 0;
   dialog->GetOptions(&options);
   dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST);
-  dialog->SetTitle(L"Choose your Dead or Alive 4 disc image");
+  dialog->SetTitle(title ? title : L"Choose your Dead or Alive 4 disc image");
   std::error_code ec;
   if (!start.empty() && fs::is_directory(start, ec)) {
     ComPtr<IShellItem> folder;

@@ -1,0 +1,2060 @@
+{
+ "format": 2,
+ "core_outfits": 3,
+ "eps": 3e-05,
+ "hairstyles": {
+  "5": [
+   {
+    "h": 0,
+    "variant": null,
+    "source": "kas14",
+    "objects": [
+     1,
+     6,
+     21,
+     33,
+     35
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10,
+     11,
+     12,
+     13,
+     14,
+     15,
+     16
+    ],
+    "outfits": [
+     1,
+     2,
+     3,
+     4,
+     5
+    ],
+    "recipes": [
+     "kas00",
+     "kas01",
+     "kas06",
+     "kas11",
+     "kas14"
+    ],
+    "cat_size": 840308,
+    "tpr_size": 2547712
+   },
+   {
+    "h": 0,
+    "variant": 1,
+    "source": "kas10",
+    "objects": [
+     1,
+     6,
+     20,
+     31
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10,
+     11,
+     12,
+     13,
+     14,
+     15,
+     16
+    ],
+    "outfits": [
+     6
+    ],
+    "recipes": [
+     "kas10"
+    ],
+    "cat_size": 808260,
+    "tpr_size": 1966080
+   },
+   {
+    "h": 1,
+    "variant": null,
+    "source": "kas13",
+    "objects": [
+     1,
+     6,
+     21,
+     33,
+     35
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9
+    ],
+    "outfits": [
+     4,
+     5,
+     6
+    ],
+    "recipes": [
+     "kas13"
+    ],
+    "cat_size": 836820,
+    "tpr_size": 2527232
+   },
+   {
+    "h": 1,
+    "variant": 1,
+    "source": "kas02",
+    "objects": [
+     1,
+     6,
+     19,
+     29,
+     40
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9
+    ],
+    "outfits": [
+     1
+    ],
+    "recipes": [
+     "kas02"
+    ],
+    "cat_size": 1001908,
+    "tpr_size": 2994176
+   },
+   {
+    "h": 1,
+    "variant": 2,
+    "source": "kas04",
+    "objects": [
+     1,
+     6,
+     19,
+     29,
+     40
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9
+    ],
+    "outfits": [
+     2
+    ],
+    "recipes": [
+     "kas04"
+    ],
+    "cat_size": 1004532,
+    "tpr_size": 2965504
+   },
+   {
+    "h": 1,
+    "variant": 3,
+    "source": "kas07",
+    "objects": [
+     1,
+     6,
+     21,
+     33,
+     35
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9
+    ],
+    "outfits": [
+     3
+    ],
+    "recipes": [
+     "kas07"
+    ],
+    "cat_size": 807492,
+    "tpr_size": 2179072
+   },
+   {
+    "h": 2,
+    "variant": null,
+    "source": "kas12",
+    "objects": [
+     1,
+     6,
+     21,
+     33,
+     34,
+     36
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10
+    ],
+    "outfits": [
+     4,
+     5,
+     6
+    ],
+    "recipes": [
+     "kas12"
+    ],
+    "cat_size": 835860,
+    "tpr_size": 2469888
+   },
+   {
+    "h": 2,
+    "variant": 1,
+    "source": "kas03",
+    "objects": [
+     1,
+     6,
+     19,
+     29,
+     31,
+     32,
+     40,
+     42
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10,
+     11,
+     12
+    ],
+    "outfits": [
+     1
+    ],
+    "recipes": [
+     "kas03"
+    ],
+    "cat_size": 1003220,
+    "tpr_size": 2973696
+   },
+   {
+    "h": 2,
+    "variant": 2,
+    "source": "kas05",
+    "objects": [
+     1,
+     6,
+     19,
+     29,
+     31,
+     32,
+     40,
+     42
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10,
+     11,
+     12
+    ],
+    "outfits": [
+     2
+    ],
+    "recipes": [
+     "kas05"
+    ],
+    "cat_size": 1006404,
+    "tpr_size": 2936832
+   },
+   {
+    "h": 2,
+    "variant": 3,
+    "source": "kas08",
+    "objects": [
+     1,
+     6,
+     21,
+     33,
+     34,
+     35,
+     36,
+     38
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10,
+     11,
+     12
+    ],
+    "outfits": [
+     3
+    ],
+    "recipes": [
+     "kas08"
+    ],
+    "cat_size": 808820,
+    "tpr_size": 2158592
+   }
+  ],
+  "12": [
+   {
+    "h": 0,
+    "variant": null,
+    "source": "lei00",
+    "objects": [
+     1,
+     6,
+     21,
+     36,
+     41
+    ],
+    "rows": [
+     0,
+     1,
+     10,
+     11,
+     12,
+     13
+    ],
+    "outfits": [
+     1,
+     7
+    ],
+    "recipes": [
+     "lei00",
+     "lei06"
+    ],
+    "cat_size": 822948,
+    "tpr_size": 2760704
+   },
+   {
+    "h": 1,
+    "variant": null,
+    "source": "lei01",
+    "objects": [
+     1,
+     6,
+     21,
+     36,
+     41
+    ],
+    "rows": [
+     0,
+     1,
+     10,
+     11,
+     12,
+     13
+    ],
+    "outfits": [
+     2,
+     3,
+     4
+    ],
+    "recipes": [
+     "lei01",
+     "lei02",
+     "lei03"
+    ],
+    "cat_size": 822948,
+    "tpr_size": 2760704
+   },
+   {
+    "h": 2,
+    "variant": null,
+    "source": "lei04",
+    "objects": [
+     1,
+     6,
+     21,
+     35,
+     36,
+     40
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5
+    ],
+    "outfits": [
+     5
+    ],
+    "recipes": [
+     "lei04"
+    ],
+    "cat_size": 813124,
+    "tpr_size": 2740224
+   },
+   {
+    "h": 3,
+    "variant": null,
+    "source": "lei05",
+    "objects": [
+     1,
+     6,
+     21,
+     33,
+     35
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5
+    ],
+    "outfits": [
+     6
+    ],
+    "recipes": [
+     "lei05"
+    ],
+    "cat_size": 812564,
+    "tpr_size": 2523136
+   }
+  ]
+ },
+ "outfits": {
+  "5": {
+   "1": {
+    "slots": {
+     "0": "kas00"
+    },
+    "underwear": [
+     {
+      "body": "kas00",
+      "cat_size": 1000996,
+      "recipes": [
+       "kas00"
+      ],
+      "tpr_size": 3043328
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "2": {
+    "slots": {
+     "0": "kas01"
+    },
+    "underwear": [
+     {
+      "body": "kas01",
+      "cat_size": 1007876,
+      "recipes": [
+       "kas01"
+      ],
+      "tpr_size": 2990080
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "3": {
+    "slots": {
+     "0": "kas06"
+    },
+    "underwear": [
+     {
+      "body": "kas06",
+      "cat_size": 810852,
+      "recipes": [
+       "kas06"
+      ],
+      "tpr_size": 2236416
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "4": {
+    "slots": {
+     "0": "kas11"
+    },
+    "underwear": [
+     {
+      "body": "kas11",
+      "cat_size": 840180,
+      "recipes": [
+       "kas11"
+      ],
+      "tpr_size": 2547712
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "5": {
+    "slots": {
+     "0": "kas14"
+    },
+    "underwear": [
+     {
+      "body": "kas14",
+      "cat_size": 840308,
+      "recipes": [
+       "kas14"
+      ],
+      "tpr_size": 2547712
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "6": {
+    "slots": {
+     "0": "kas10"
+    },
+    "underwear": [
+     {
+      "body": "kas10",
+      "cat_size": 808260,
+      "recipes": [
+       "kas10"
+      ],
+      "tpr_size": 1966080
+     }
+    ],
+    "verdict": "SHARED"
+   }
+  },
+  "12": {
+   "1": {
+    "slots": {
+     "0": "lei00"
+    },
+    "underwear": [
+     {
+      "body": "lei00",
+      "cat_size": 822948,
+      "recipes": [
+       "lei00"
+      ],
+      "tpr_size": 2760704
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "2": {
+    "slots": {
+     "0": "lei01"
+    },
+    "underwear": [
+     {
+      "body": "lei01",
+      "cat_size": 822948,
+      "recipes": [
+       "lei01"
+      ],
+      "tpr_size": 2760704
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "3": {
+    "slots": {
+     "0": "lei02"
+    },
+    "underwear": [
+     {
+      "body": "lei02",
+      "cat_size": 822948,
+      "recipes": [
+       "lei02"
+      ],
+      "tpr_size": 2760704
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "4": {
+    "slots": {
+     "0": "lei03"
+    },
+    "underwear": [
+     {
+      "body": "lei03",
+      "cat_size": 822948,
+      "recipes": [
+       "lei03"
+      ],
+      "tpr_size": 2760704
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "5": {
+    "slots": {
+     "0": "lei04"
+    },
+    "underwear": [
+     {
+      "body": "lei04",
+      "cat_size": 813124,
+      "recipes": [
+       "lei04"
+      ],
+      "tpr_size": 2740224
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "6": {
+    "slots": {
+     "0": "lei05"
+    },
+    "underwear": [
+     {
+      "body": "lei05",
+      "cat_size": 812564,
+      "recipes": [
+       "lei05"
+      ],
+      "tpr_size": 2523136
+     }
+    ],
+    "verdict": "SHARED"
+   },
+   "7": {
+    "slots": {
+     "0": "lei06"
+    },
+    "underwear": [
+     {
+      "body": "lei06",
+      "cat_size": 869684,
+      "recipes": [
+       "lei06"
+      ],
+      "tpr_size": 3387392
+     }
+    ],
+    "verdict": "SHARED"
+   }
+  }
+ },
+ "recipes": {
+  "kas00": {
+   "character": 5,
+   "cos": 1,
+   "cat_sha256": "7c617384bb4aae436473a1d76ffa2c4317c184251cfe2fdd0d0e972be5ec2d10",
+   "cat_size": 1000996,
+   "tpr_size": 3043328,
+   "candidates": {
+    "objects": [
+     1,
+     6,
+     15,
+     19,
+     29,
+     40
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10,
+     11,
+     12,
+     13,
+     14,
+     15,
+     16
+    ]
+   },
+   "hairstyle": 0,
+   "variant": null,
+   "verdict": "SHARED",
+   "classes": {
+    "HEAD SET": {
+     "objects": [
+      1,
+      6,
+      19,
+      29,
+      40
+     ],
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16
+     ]
+    },
+    "OUTFIT": {
+     "objects": [
+      15
+     ],
+     "rows": []
+    }
+   }
+  },
+  "kas01": {
+   "character": 5,
+   "cos": 2,
+   "cat_sha256": "b224e0045bb44d45b3334cc131750aeb561d951729a4fc95d1744ebc1214ea75",
+   "cat_size": 1007876,
+   "tpr_size": 2990080,
+   "candidates": {
+    "objects": [
+     1,
+     6,
+     15,
+     19,
+     29,
+     40
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10,
+     11,
+     12,
+     13,
+     14,
+     15,
+     16
+    ]
+   },
+   "hairstyle": 0,
+   "variant": null,
+   "verdict": "SHARED",
+   "classes": {
+    "HEAD SET": {
+     "objects": [
+      1,
+      6,
+      19,
+      29,
+      40
+     ],
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16
+     ]
+    },
+    "OUTFIT": {
+     "objects": [
+      15
+     ],
+     "rows": []
+    }
+   }
+  },
+  "kas06": {
+   "character": 5,
+   "cos": 3,
+   "cat_sha256": "4db9ea81958f3d2ac4c91203d15bb2b08453548157b1400c1060871652ecd04e",
+   "cat_size": 810852,
+   "tpr_size": 2236416,
+   "candidates": {
+    "objects": [
+     1,
+     6,
+     17,
+     21,
+     33,
+     35
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10,
+     11,
+     12,
+     13,
+     14,
+     15,
+     16
+    ]
+   },
+   "hairstyle": 0,
+   "variant": null,
+   "verdict": "SHARED",
+   "classes": {
+    "HEAD SET": {
+     "objects": [
+      1,
+      6,
+      21,
+      33,
+      35
+     ],
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16
+     ]
+    },
+    "OUTFIT": {
+     "objects": [
+      17
+     ],
+     "rows": []
+    }
+   }
+  },
+  "kas10": {
+   "character": 5,
+   "cos": 6,
+   "cat_sha256": "bea0b4ac95bdd04336959f2570ac59607e66228459eb4c30fcfb85aa3821cf03",
+   "cat_size": 808260,
+   "tpr_size": 1966080,
+   "candidates": {
+    "objects": [
+     1,
+     6,
+     16,
+     20,
+     31
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10,
+     11,
+     12,
+     13,
+     14,
+     15,
+     16
+    ]
+   },
+   "hairstyle": 0,
+   "variant": 1,
+   "verdict": "SHARED",
+   "classes": {
+    "HEAD SET": {
+     "objects": [
+      1,
+      6,
+      20,
+      31
+     ],
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16
+     ]
+    },
+    "OUTFIT": {
+     "objects": [
+      16
+     ],
+     "rows": []
+    }
+   }
+  },
+  "kas11": {
+   "character": 5,
+   "cos": 4,
+   "cat_sha256": "0e908ac7f98a1277c916b5f8f1f0b740d3be40719f75127bff6a642413120f93",
+   "cat_size": 840180,
+   "tpr_size": 2547712,
+   "candidates": {
+    "objects": [
+     1,
+     6,
+     17,
+     21,
+     33,
+     35
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10,
+     11,
+     12,
+     13,
+     14,
+     15,
+     16
+    ]
+   },
+   "hairstyle": 0,
+   "variant": null,
+   "verdict": "SHARED",
+   "classes": {
+    "HEAD SET": {
+     "objects": [
+      1,
+      6,
+      21,
+      33,
+      35
+     ],
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16
+     ]
+    },
+    "OUTFIT": {
+     "objects": [
+      17
+     ],
+     "rows": []
+    }
+   }
+  },
+  "kas14": {
+   "character": 5,
+   "cos": 5,
+   "cat_sha256": "2bd2ab8c96ef8ebb8b8fe0dcfb4974f04d2d347892310313999c4efcb7b9f0b2",
+   "cat_size": 840308,
+   "tpr_size": 2547712,
+   "candidates": {
+    "objects": [
+     1,
+     6,
+     17,
+     21,
+     33,
+     35
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10,
+     11,
+     12,
+     13,
+     14,
+     15,
+     16
+    ]
+   },
+   "hairstyle": 0,
+   "variant": null,
+   "verdict": "SHARED",
+   "classes": {
+    "HEAD SET": {
+     "objects": [
+      1,
+      6,
+      21,
+      33,
+      35
+     ],
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16
+     ]
+    },
+    "OUTFIT": {
+     "objects": [
+      17
+     ],
+     "rows": []
+    }
+   }
+  },
+  "kas02": {
+   "character": 5,
+   "cos": 1,
+   "cat_sha256": "984b579b810452458de1e61951e625be568d8a71397efca2e1972a86c0edb1d0",
+   "cat_size": 1001908,
+   "tpr_size": 2994176,
+   "candidates": {
+    "objects": [
+     1,
+     6,
+     15,
+     19,
+     29,
+     40
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9
+    ]
+   },
+   "hairstyle": 1,
+   "variant": 1,
+   "verdict": "SHARED",
+   "classes": {
+    "HEAD SET": {
+     "objects": [
+      1,
+      6,
+      19,
+      29,
+      40
+     ],
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ]
+    },
+    "OUTFIT": {
+     "objects": [
+      15
+     ],
+     "rows": []
+    }
+   }
+  },
+  "kas04": {
+   "character": 5,
+   "cos": 2,
+   "cat_sha256": "1fba071ad0a5225d367a4b5683198258812d291c4e1fe028266414859343cfbb",
+   "cat_size": 1004532,
+   "tpr_size": 2965504,
+   "candidates": {
+    "objects": [
+     1,
+     6,
+     15,
+     19,
+     29,
+     40
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9
+    ]
+   },
+   "hairstyle": 1,
+   "variant": 2,
+   "verdict": "SHARED",
+   "classes": {
+    "HEAD SET": {
+     "objects": [
+      1,
+      6,
+      19,
+      29,
+      40
+     ],
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ]
+    },
+    "OUTFIT": {
+     "objects": [
+      15
+     ],
+     "rows": []
+    }
+   }
+  },
+  "kas07": {
+   "character": 5,
+   "cos": 3,
+   "cat_sha256": "c5d87ddf8dd41a70151bf0d1481ec7fd5e6c9f12dc12fd01733eaf1dfe0302c4",
+   "cat_size": 807492,
+   "tpr_size": 2179072,
+   "candidates": {
+    "objects": [
+     1,
+     6,
+     17,
+     21,
+     33,
+     35
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9
+    ]
+   },
+   "hairstyle": 1,
+   "variant": 3,
+   "verdict": "SHARED",
+   "classes": {
+    "HEAD SET": {
+     "objects": [
+      1,
+      6,
+      21,
+      33,
+      35
+     ],
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ]
+    },
+    "OUTFIT": {
+     "objects": [
+      17
+     ],
+     "rows": []
+    }
+   }
+  },
+  "kas13": {
+   "character": 5,
+   "cos": 4,
+   "cat_sha256": "d7ba5b100f1f657a8f29aa3ce899a13c0758f1f1e07d7b151c91886a8cdc72ce",
+   "cat_size": 836820,
+   "tpr_size": 2527232,
+   "candidates": {
+    "objects": [
+     1,
+     6,
+     17,
+     21,
+     33,
+     35
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9
+    ]
+   },
+   "hairstyle": 1,
+   "variant": null,
+   "verdict": "SHARED",
+   "classes": {
+    "HEAD SET": {
+     "objects": [
+      1,
+      6,
+      21,
+      33,
+      35
+     ],
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ]
+    },
+    "OUTFIT": {
+     "objects": [
+      17
+     ],
+     "rows": []
+    }
+   }
+  },
+  "kas03": {
+   "character": 5,
+   "cos": 1,
+   "cat_sha256": "2b51ad8d609fffad615f712388cee3ca92171d72e04bb1de5c96743cf1d021e6",
+   "cat_size": 1003220,
+   "tpr_size": 2973696,
+   "candidates": {
+    "objects": [
+     1,
+     6,
+     15,
+     19,
+     29,
+     31,
+     32,
+     40,
+     42
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10,
+     11,
+     12
+    ]
+   },
+   "hairstyle": 2,
+   "variant": 1,
+   "verdict": "SHARED",
+   "classes": {
+    "HEAD SET": {
+     "objects": [
+      1,
+      6,
+      19,
+      29,
+      31,
+      32,
+      40,
+      42
+     ],
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12
+     ]
+    },
+    "OUTFIT": {
+     "objects": [
+      15
+     ],
+     "rows": []
+    }
+   }
+  },
+  "kas05": {
+   "character": 5,
+   "cos": 2,
+   "cat_sha256": "99981bced3d650ab3a45428642fd77b2cff2b6667e60eba6898c1b99ad504d06",
+   "cat_size": 1006404,
+   "tpr_size": 2936832,
+   "candidates": {
+    "objects": [
+     1,
+     6,
+     15,
+     19,
+     29,
+     31,
+     32,
+     40,
+     42
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10,
+     11,
+     12
+    ]
+   },
+   "hairstyle": 2,
+   "variant": 2,
+   "verdict": "SHARED",
+   "classes": {
+    "HEAD SET": {
+     "objects": [
+      1,
+      6,
+      19,
+      29,
+      31,
+      32,
+      40,
+      42
+     ],
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12
+     ]
+    },
+    "OUTFIT": {
+     "objects": [
+      15
+     ],
+     "rows": []
+    }
+   }
+  },
+  "kas08": {
+   "character": 5,
+   "cos": 3,
+   "cat_sha256": "d9055d97ac264a6bba548e3431a8b86af70121affa414fb3f5aa21ff8a7a3358",
+   "cat_size": 808820,
+   "tpr_size": 2158592,
+   "candidates": {
+    "objects": [
+     1,
+     6,
+     17,
+     21,
+     33,
+     34,
+     35,
+     36,
+     38
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10,
+     11,
+     12
+    ]
+   },
+   "hairstyle": 2,
+   "variant": 3,
+   "verdict": "SHARED",
+   "classes": {
+    "HEAD SET": {
+     "objects": [
+      1,
+      6,
+      21,
+      33,
+      34,
+      35,
+      36,
+      38
+     ],
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12
+     ]
+    },
+    "OUTFIT": {
+     "objects": [
+      17
+     ],
+     "rows": []
+    }
+   }
+  },
+  "kas12": {
+   "character": 5,
+   "cos": 4,
+   "cat_sha256": "33d9b6c22b283944c75c35778f5ec416fcf92ded6d80f00ec16cd781af8fba94",
+   "cat_size": 835860,
+   "tpr_size": 2469888,
+   "candidates": {
+    "objects": [
+     1,
+     6,
+     17,
+     21,
+     33,
+     34,
+     36
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10
+    ]
+   },
+   "hairstyle": 2,
+   "variant": null,
+   "verdict": "SHARED",
+   "classes": {
+    "HEAD SET": {
+     "objects": [
+      1,
+      6,
+      21,
+      33,
+      34,
+      36
+     ],
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10
+     ]
+    },
+    "OUTFIT": {
+     "objects": [
+      17
+     ],
+     "rows": []
+    }
+   }
+  },
+  "lei00": {
+   "character": 12,
+   "cos": 1,
+   "cat_sha256": "129fad6684221b1965941095e1ca5c095e95ce0a5240d6a92a8e0d152b924984",
+   "cat_size": 822948,
+   "tpr_size": 2760704,
+   "candidates": {
+    "objects": [
+     1,
+     6,
+     17,
+     21,
+     36,
+     41
+    ],
+    "rows": [
+     0,
+     1,
+     10,
+     11,
+     12,
+     13
+    ]
+   },
+   "hairstyle": 0,
+   "variant": null,
+   "verdict": "SHARED",
+   "classes": {
+    "HEAD SET": {
+     "objects": [
+      1,
+      6,
+      21,
+      36,
+      41
+     ],
+     "rows": [
+      0,
+      1,
+      10,
+      11,
+      12,
+      13
+     ]
+    },
+    "OUTFIT": {
+     "objects": [
+      17
+     ],
+     "rows": []
+    }
+   }
+  },
+  "lei01": {
+   "character": 12,
+   "cos": 2,
+   "cat_sha256": "e32b8238fd57024d532c39d254322030902b74419051e24167e947684b5c8cac",
+   "cat_size": 822948,
+   "tpr_size": 2760704,
+   "candidates": {
+    "objects": [
+     1,
+     6,
+     17,
+     21,
+     36,
+     41
+    ],
+    "rows": [
+     0,
+     1,
+     10,
+     11,
+     12,
+     13
+    ]
+   },
+   "hairstyle": 1,
+   "variant": null,
+   "verdict": "SHARED",
+   "classes": {
+    "HEAD SET": {
+     "objects": [
+      1,
+      6,
+      21,
+      36,
+      41
+     ],
+     "rows": [
+      0,
+      1,
+      10,
+      11,
+      12,
+      13
+     ]
+    },
+    "OUTFIT": {
+     "objects": [
+      17
+     ],
+     "rows": []
+    }
+   }
+  },
+  "lei02": {
+   "character": 12,
+   "cos": 3,
+   "cat_sha256": "d73251784a9391c52d46d188b3167f8ff0e120ca71d489d29958005799f3db5b",
+   "cat_size": 822948,
+   "tpr_size": 2760704,
+   "candidates": {
+    "objects": [
+     1,
+     6,
+     17,
+     21,
+     36,
+     41
+    ],
+    "rows": [
+     0,
+     1,
+     10,
+     11,
+     12,
+     13
+    ]
+   },
+   "hairstyle": 1,
+   "variant": null,
+   "verdict": "SHARED",
+   "classes": {
+    "HEAD SET": {
+     "objects": [
+      1,
+      6,
+      21,
+      36,
+      41
+     ],
+     "rows": [
+      0,
+      1,
+      10,
+      11,
+      12,
+      13
+     ]
+    },
+    "OUTFIT": {
+     "objects": [
+      17
+     ],
+     "rows": []
+    }
+   }
+  },
+  "lei03": {
+   "character": 12,
+   "cos": 4,
+   "cat_sha256": "764aee69ea83483ad57768f4254fe66d1588cf956d9b6d70a8ba41fc286ac54d",
+   "cat_size": 822948,
+   "tpr_size": 2760704,
+   "candidates": {
+    "objects": [
+     1,
+     6,
+     17,
+     21,
+     36,
+     41
+    ],
+    "rows": [
+     0,
+     1,
+     10,
+     11,
+     12,
+     13
+    ]
+   },
+   "hairstyle": 1,
+   "variant": null,
+   "verdict": "SHARED",
+   "classes": {
+    "HEAD SET": {
+     "objects": [
+      1,
+      6,
+      21,
+      36,
+      41
+     ],
+     "rows": [
+      0,
+      1,
+      10,
+      11,
+      12,
+      13
+     ]
+    },
+    "OUTFIT": {
+     "objects": [
+      17
+     ],
+     "rows": []
+    }
+   }
+  },
+  "lei04": {
+   "character": 12,
+   "cos": 5,
+   "cat_sha256": "59889d33167628f2850321fe1a9c2d6d62f7a2e75e3c9dbc4f40c919f5d88f96",
+   "cat_size": 813124,
+   "tpr_size": 2740224,
+   "candidates": {
+    "objects": [
+     1,
+     6,
+     17,
+     21,
+     35,
+     36,
+     40
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   },
+   "hairstyle": 2,
+   "variant": null,
+   "verdict": "SHARED",
+   "classes": {
+    "HEAD SET": {
+     "objects": [
+      1,
+      6,
+      21,
+      35,
+      36,
+      40
+     ],
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5
+     ]
+    },
+    "OUTFIT": {
+     "objects": [
+      17
+     ],
+     "rows": []
+    }
+   }
+  },
+  "lei05": {
+   "character": 12,
+   "cos": 6,
+   "cat_sha256": "cb160e5f705ab9bff284014064d9252d893f52cb55b8f5589d64b9cf58a67433",
+   "cat_size": 812564,
+   "tpr_size": 2523136,
+   "candidates": {
+    "objects": [
+     1,
+     6,
+     17,
+     21,
+     33,
+     35
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   },
+   "hairstyle": 3,
+   "variant": null,
+   "verdict": "SHARED",
+   "classes": {
+    "HEAD SET": {
+     "objects": [
+      1,
+      6,
+      21,
+      33,
+      35
+     ],
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5
+     ]
+    },
+    "OUTFIT": {
+     "objects": [
+      17
+     ],
+     "rows": []
+    }
+   }
+  },
+  "lei06": {
+   "character": 12,
+   "cos": 7,
+   "cat_sha256": "084d6dd15e332cbd21490f781e1ea7ea7098081b5306c950bdc917a24d07cd0b",
+   "cat_size": 869684,
+   "tpr_size": 3387392,
+   "candidates": {
+    "objects": [
+     1,
+     6,
+     17,
+     21,
+     35,
+     39
+    ],
+    "rows": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5
+    ]
+   },
+   "hairstyle": 0,
+   "variant": null,
+   "verdict": "SHARED",
+   "classes": {
+    "HEAD SET": {
+     "objects": [
+      1,
+      6,
+      21,
+      35,
+      39
+     ],
+     "rows": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5
+     ]
+    },
+    "OUTFIT": {
+     "objects": [
+      17
+     ],
+     "rows": []
+    }
+   }
+  }
+ }
+}

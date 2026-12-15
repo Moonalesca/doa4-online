@@ -148,16 +148,16 @@ void CaseOtherCharacterNeverAnswers() {
 // The override string the Task 4 confirm runs used, verbatim from np_runs/d2u2lk/fix5/T4/override.txt (its one line
 // without the LF; np_runs/d2u2lk/fix5/T5/koverride_check.py compares these bytes with the file's). The compiled rows must
 // be exactly these rows, in this order, bit for bit.
-constexpr std::string_view kOverride = "0=0.00741,2=0.00149,3=0.04809,4=0.00830,6=0.03600,8=0.02272,9=0.03711,24=0.04276";
+constexpr std::string_view kOverride = "0=0.00741,2=0.00431,3=0.04809,4=0.00830,6=0.03600,8=0.02272,9=0.03711,24=0.04276";
 
-// The Task 4 table (T5 brief "The table"): charId and r of each of the eight character rows, written here as literals,
+// The compiled table: charId and r of each of the eight DOA2U character rows, written here as literals,
 // never read from the code under test; the seven neck-less characters with DOA2U costumes (no row, ruling P41) and
 // charId 10 (no DOA2U costumes) have none.
 struct ExpectedRow {
   uint8_t character;
   float raise_m;
 };
-constexpr ExpectedRow kExpectedRows[] = {{0, 0.00741f}, {2, 0.00149f}, {3, 0.04809f}, {4, 0.00830f},
+constexpr ExpectedRow kExpectedRows[] = {{0, 0.00741f}, {2, 0.00431f}, {3, 0.04809f}, {4, 0.00830f},
                                          {6, 0.03600f}, {8, 0.02272f}, {9, 0.03711f}, {24, 0.04276f}};
 constexpr uint8_t kNoRowCharacters[] = {1, 5, 7, 12, 13, 17, 21, 10};
 
@@ -498,6 +498,69 @@ void CaseBoxEyeRow() {
   CHECK(!e.ndc_y && !e.eye_px && !e.px_per_m && !e.depth);
 }
 
+// ---- DOA3 Task 6: portrait collision guard (IsDoa2uNames) ----
+
+void TestDoa3NeckPackageGetsZeroPortraitRaise() {
+  g_case = "doa3_neck_package_gets_zero_portrait_raise";
+  const std::vector<std::string> doa2u_one = {"doa2u/bas00 bas00-pv.tpr"};
+  const std::vector<std::string> doa2u_two = {"doa2u/bas00 bas00-pv.tpr", "doa2u/bas01 bas00-pv.tpr"};
+  const std::vector<std::string> doa3_one = {"doa3/bas00 bas00-pv.tpr"};
+  const std::vector<std::string> mixed = {"doa2u/bas00 bas00-pv.tpr", "doa3/bas00 bas00-pv.tpr"};
+  const std::vector<std::string> empty;
+  const std::vector<std::string> bare = {"bas00-pv.tpr"};
+  const std::vector<std::string> prefix_only = {"doa2u_old/bas00 bas00-pv.tpr"};
+  const std::vector<std::string> no_slash = {"doa2u"};
+  CHECK(P::IsDoa2uNames(doa2u_one));
+  CHECK(P::IsDoa2uNames(doa2u_two));
+  CHECK(!P::IsDoa2uNames(doa3_one));
+  CHECK(!P::IsDoa2uNames(mixed));
+  CHECK(!P::IsDoa2uNames(empty));
+  CHECK(!P::IsDoa2uNames(bare));
+  CHECK(!P::IsDoa2uNames(prefix_only));
+  CHECK(!P::IsDoa2uNames(no_slash));
+  // Precondition: Bass (char 9) has a non-zero row in kRows, which DOA3 packages must not inherit via IsDoa2uNames.
+  CHECK(P::RaiseFor(P::kRows, 9, 0) != 0.0f);
+}
+
+void TestDoa3PortraitTableAndNames() {
+  g_case = "doa3_portrait_table_and_names";
+  const std::vector<std::string> doa3_one = {"doa3/kte00 kte00-pv.tpr"};
+  const std::vector<std::string> doa3_two = {"doa3/kte00 kte00-pv.tpr", "doa3/kte01 kte01-pv.tpr"};
+  const std::vector<std::string> doa2u_one = {"doa2u/ein00 ein00-pv.tpr"};
+  const std::vector<std::string> mixed = {"doa2u/ein00 ein00-pv.tpr", "doa3/kte00 kte00-pv.tpr"};
+  const std::vector<std::string> empty;
+  const std::vector<std::string> prefix_only = {"doa3_old/kte00 kte00-pv.tpr"};
+  const std::vector<std::string> no_slash = {"doa3"};
+  CHECK(P::IsDoa3Names(doa3_one));
+  CHECK(P::IsDoa3Names(doa3_two));
+  CHECK(!P::IsDoa3Names(doa2u_one));
+  CHECK(!P::IsDoa3Names(mixed));
+  CHECK(!P::IsDoa3Names(empty));
+  CHECK(!P::IsDoa3Names(prefix_only));
+  CHECK(!P::IsDoa3Names(no_slash));
+  CHECK(P::kDoa3Rows.size() == 12);
+  for (const P::Row& r : P::kDoa3Rows) {
+    CHECK(r.character <= 24);
+    CHECK(r.key == -1 || (0 <= r.key && r.key <= 99));
+    CHECK(std::isfinite(r.raise_m));
+    CHECK(!(std::fabs(r.raise_m) > 0.20f));
+    CHECK(r.raise_m != 0.0f);
+  }
+  // Measured DOA3 raises: Ein (3), Jann Lee (2), Bass default (9,0) vs bas01 (9,1), Hayate (11), Lei Fang (12),
+  // Brad Wong (19); neck-less characters without offsets (5, 13, 20, 21) get 0.
+  CHECK(Is(P::RaiseFor(P::kDoa3Rows, 2, 0), 0.00431f));
+  CHECK(Is(P::RaiseFor(P::kDoa3Rows, 3, 0), 0.04809f));
+  CHECK(Is(P::RaiseFor(P::kDoa3Rows, 9, 0), 0.03711f));
+  CHECK(Is(P::RaiseFor(P::kDoa3Rows, 9, 1), 0.05168f));
+  CHECK(Is(P::RaiseFor(P::kDoa3Rows, 11, 0), 0.02136f));
+  CHECK(Is(P::RaiseFor(P::kDoa3Rows, 12, 0), -0.00239f));
+  CHECK(Is(P::RaiseFor(P::kDoa3Rows, 19, 0), 0.00493f));
+  CHECK(Is(P::RaiseFor(P::kDoa3Rows, 5, 0), 0.0f));
+  CHECK(Is(P::RaiseFor(P::kDoa3Rows, 13, 0), 0.0f));
+  CHECK(Is(P::RaiseFor(P::kDoa3Rows, 20, 0), 0.0f));
+  CHECK(Is(P::RaiseFor(P::kDoa3Rows, 21, 0), 0.0f));
+}
+
 struct Case {
   const char* name;
   void (*run)();
@@ -528,6 +591,8 @@ const Case kCases[] = {
     {"key_from_name", CaseKeyFromName},
     {"key_from_names", CaseKeyFromNames},
     {"box_eye_row", CaseBoxEyeRow},
+    {"doa3_neck_package_gets_zero_portrait_raise", TestDoa3NeckPackageGetsZeroPortraitRaise},
+    {"doa3_portrait_table_and_names", TestDoa3PortraitTableAndNames},
 };
 
 }  // namespace

@@ -6,7 +6,7 @@
 // Contract (a hypothesis about server/internal/reqside/handshake.go and serve.go; differences are named):
 // - Handshake as handshake.go: HELLO (zero mac, client seq 1) -> CHALLENGE (zero mac, server seq 1, signed with
 //   the server seed over "D4RO-srv-v1" + HELLO body + eph + nonce) -> SIGNIN (key K, client seq 2) -> WELCOME (K,
-//   server seq 2). A HELLO whose proto is not wire::kProto (2) gets REFUSE 5 (as Go). A bad SIGNIN signature gets REFUSE 4 (as Go).
+//   server seq 2). A HELLO whose proto is not wire::kProto (3) gets REFUSE 5 (as Go). A bad SIGNIN signature gets REFUSE 4 (as Go).
 //   REFUSE always carries the zero mac and the next seq of its direction (ledger R11).
 //   DIFFERENT from Go: any build id is served (Go: REFUSE 1 for one not in its settings); the name is not checked
 //   (Go: REFUSE 2 for a refused name) unless refuse_signin_code is set; no 5 s handshake limit; one connection at a
@@ -94,6 +94,11 @@ class FakeServer {
     // Release plan 3, item 6 (additive, off = every earlier test's bytes): a RELAY chan 1 (a round-trip probe) is answered
     // like the member it names would (RELAY chan 2 from it, the payload echoed)
     bool echo_relay_probes = false;
+    // Server promos (additive; default zack_cash_pct = 100, empty items so all earlier tests stay green)
+    wire::Promos promos;
+    // Task 7: server-authoritative economy state (default loaded & migrated, valid minimal zlib blobs)
+    wire::EconomyState economy_state = DefaultEconomyState();
+    bool promo_claim_pushes_economy = false;
   };
   using Handler = std::function<std::vector<Reply>(const Received&)>;
 
@@ -107,20 +112,35 @@ class FakeServer {
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
     wsa_ = true;
     // Task 13 (additive): a UDP socket on the SAME port as the TCP listener (WIRE.md W2: the room side shares the
-    // request side's port), both on 127.0.0.1; on a clash of the UDP bind the pair is tried again on a new port.
-    for (int attempt = 0; attempt < 20; ++attempt) {
+    // request side's port), both on 127.0.0.1; on a clash of the UDP bind (including Windows UDP excluded port blocks)
+    // retry with strided candidates across the dynamic port range.
+    for (int attempt = 0; attempt < 64; ++attempt) {
       ls_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
       if (ls_ == INVALID_SOCKET) return false;
       sockaddr_in a{};
       a.sin_family = AF_INET;
       a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);  // 127.0.0.1 only, never all interfaces
-      a.sin_port = 0;
-      if (bind(ls_, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 || listen(ls_, 8) != 0) return false;
+      if (attempt < 4) {
+        a.sin_port = 0;
+      } else {
+        const uint32_t seed = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(this) >> 4);
+        a.sin_port = htons(static_cast<uint16_t>(49152u + ((seed + static_cast<uint32_t>(attempt) * 137u) % 16000u)));
+      }
+      if (bind(ls_, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 || listen(ls_, 8) != 0) {
+        closesocket(ls_), ls_ = INVALID_SOCKET;
+        continue;
+      }
       int len = sizeof a;
-      if (getsockname(ls_, reinterpret_cast<sockaddr*>(&a), &len) != 0) return false;
+      if (getsockname(ls_, reinterpret_cast<sockaddr*>(&a), &len) != 0) {
+        closesocket(ls_), ls_ = INVALID_SOCKET;
+        continue;
+      }
       port_ = ntohs(a.sin_port);
       us_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-      if (us_ == INVALID_SOCKET) return false;
+      if (us_ == INVALID_SOCKET) {
+        closesocket(ls_), ls_ = INVALID_SOCKET;
+        return false;
+      }
       if (bind(us_, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0) break;
       closesocket(us_), us_ = INVALID_SOCKET;
       closesocket(ls_), ls_ = INVALID_SOCKET;
@@ -225,6 +245,80 @@ class FakeServer {
     std::lock_guard<std::mutex> l(mu_);
     o_.refuse_text = std::move(t);
   }
+  static wire::EconomyState DefaultEconomyState() {
+    static constexpr uint8_t kOwnedZ[] = {
+        0x78, 0x9c, 0xed, 0xda, 0xb1, 0x0d, 0x00, 0x30, 0x0c, 0xc3, 0x30, 0x17, 0xe8, 0xe1, 0x39, 0x3d,
+        0xe8, 0x0d, 0x1e, 0xba, 0x90, 0xbb, 0x3e, 0xd0, 0x4d, 0x4e, 0x3a, 0x53, 0xf6, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0xfe, 0x7a, 0xf3, 0xc0, 0x02, 0xc3, 0x09, 0x00, 0x87};
+    static constexpr uint8_t kEquipZ[] = {
+        0x78, 0x9c, 0xc5, 0xd6, 0x53, 0x13, 0x10, 0x08, 0x00, 0x04, 0xe0, 0xdc, 0xe5, 0xba, 0x6c, 0xdb,
+        0xb6, 0x6d, 0xe3, 0xb2, 0x6d, 0xdb, 0xb6, 0x7d, 0x17, 0xee, 0xb2, 0xeb, 0xb2, 0x6d, 0xdb, 0xb6,
+        0x6d, 0x4c, 0x6f, 0x5f, 0xbf, 0xa0, 0x9d, 0xd9, 0x99, 0xef, 0x79, 0x9f, 0x36, 0x40, 0x8c, 0x00,
+        0xbf, 0x24, 0x20, 0x0e, 0x84, 0x03, 0xe3, 0x20, 0x38, 0x28, 0x0e, 0x86, 0x83, 0xe3, 0x3f, 0x70,
+        0x08, 0x1c, 0x12, 0x87, 0xc2, 0xa1, 0x71, 0x18, 0x1c, 0x16, 0x87, 0xc3, 0xe1, 0x71, 0x04, 0xfc,
+        0x27, 0x8e, 0x88, 0x23, 0xe1, 0xc8, 0x38, 0x0a, 0x8e, 0x8a, 0xa3, 0xe1, 0xe8, 0xd8, 0xe9, 0x62,
+        0xe2, 0x58, 0x38, 0x36, 0x8e, 0x83, 0xe3, 0xe2, 0x78, 0x38, 0x3e, 0x4e, 0x80, 0x13, 0xe2, 0x44,
+        0x38, 0x31, 0x4e, 0x82, 0x93, 0xe2, 0x64, 0x38, 0x39, 0x4e, 0x81, 0x53, 0xe2, 0x54, 0x38, 0x35,
+        0x4e, 0x83, 0xd3, 0xe2, 0x74, 0x38, 0x3d, 0xce, 0x80, 0x33, 0xe2, 0x4c, 0x38, 0x33, 0xce, 0x82,
+        0xb3, 0xe2, 0x6c, 0x38, 0x3b, 0xce, 0x81, 0x73, 0xe2, 0x5c, 0x38, 0x37, 0xce, 0x83, 0xf3, 0xe2,
+        0x7c, 0x38, 0x3f, 0x2e, 0x80, 0x0b, 0xe2, 0x42, 0xb8, 0x30, 0x2e, 0x82, 0x8b, 0xe2, 0x62, 0xb8,
+        0x38, 0x2e, 0x81, 0x4b, 0xe2, 0x52, 0xb8, 0x34, 0x2e, 0x83, 0xcb, 0xe2, 0x72, 0xb8, 0x3c, 0xae,
+        0x80, 0x2b, 0xe2, 0x4a, 0xb8, 0x32, 0xae, 0x82, 0xab, 0xe2, 0x6a, 0xf8, 0x2f, 0x5c, 0x1d, 0xd7,
+        0xc0, 0x35, 0x71, 0x2d, 0x5c, 0x1b, 0xd7, 0xc1, 0x75, 0x71, 0x3d, 0x5c, 0x1f, 0x37, 0xc0, 0x0d,
+        0x71, 0x23, 0xdc, 0x18, 0x37, 0xc1, 0x4d, 0x71, 0x33, 0xdc, 0x1c, 0xb7, 0xc0, 0x2d, 0x71, 0x2b,
+        0xdc, 0x1a, 0xb7, 0xc1, 0x6d, 0x71, 0x3b, 0xdc, 0x1e, 0x77, 0xc0, 0x1d, 0x71, 0x27, 0xdc, 0x19,
+        0x77, 0xc1, 0x5d, 0x71, 0x37, 0xdc, 0x1d, 0xf7, 0xc0, 0x3d, 0x71, 0x2f, 0xdc, 0x1b, 0xf7, 0xc1,
+        0x7d, 0x71, 0x3f, 0xdc, 0x1f, 0x0f, 0xc0, 0x03, 0xf1, 0x20, 0x3c, 0x18, 0x0f, 0xc1, 0x43, 0xf1,
+        0x30, 0x3c, 0x1c, 0x8f, 0xc0, 0x23, 0xf1, 0x28, 0x3c, 0x1a, 0x8f, 0xc1, 0x63, 0xf1, 0x38, 0x3c,
+        0x1e, 0x4f, 0xc0, 0x13, 0xf1, 0x24, 0x3c, 0x19, 0x4f, 0xc1, 0x53, 0xf1, 0x34, 0x3c, 0x1d, 0xcf,
+        0xc0, 0x33, 0xf1, 0xdf, 0xf8, 0x1f, 0x3c, 0x0b, 0xcf, 0xc6, 0x73, 0xf0, 0x5c, 0xfc, 0x2f, 0xfe,
+        0x0f, 0xcf, 0xc3, 0xf3, 0xf1, 0x02, 0xbc, 0x10, 0x2f, 0xc2, 0x8b, 0xf1, 0x12, 0xbc, 0x14, 0x2f,
+        0xc3, 0xcb, 0xf1, 0x0a, 0xbc, 0x12, 0xaf, 0xc2, 0xab, 0xf1, 0x1a, 0xfc, 0x3f, 0x5e, 0x8b, 0xd7,
+        0xe1, 0xf5, 0x78, 0x03, 0xde, 0x88, 0x37, 0xe1, 0xcd, 0x78, 0x0b, 0xde, 0x8a, 0xb7, 0xe1, 0xed,
+        0x78, 0x07, 0xde, 0x89, 0x77, 0xe1, 0xdd, 0x78, 0x0f, 0xde, 0x8b, 0xf7, 0xe1, 0xfd, 0xf8, 0x00,
+        0x3e, 0x88, 0x0f, 0xe1, 0xc3, 0xf8, 0x08, 0x3e, 0x8a, 0x8f, 0xe1, 0xe3, 0xf8, 0x04, 0x3e, 0x89,
+        0x4f, 0xe1, 0xd3, 0xf8, 0x0c, 0x3e, 0x8b, 0xcf, 0xe1, 0xf3, 0xf8, 0x02, 0xbe, 0x88, 0x2f, 0xe1,
+        0xcb, 0xf8, 0x0a, 0xbe, 0x8a, 0xaf, 0xe1, 0xeb, 0xf8, 0x06, 0xbe, 0x89, 0x6f, 0xe1, 0xdb, 0xf8,
+        0x0e, 0xbe, 0x8b, 0xef, 0xe1, 0xfb, 0xf8, 0x01, 0x7e, 0x88, 0x1f, 0xe1, 0xc7, 0xf8, 0x09, 0x7e,
+        0x8a, 0x9f, 0xe1, 0xe7, 0xf8, 0x05, 0x7e, 0x89, 0x5f, 0xe1, 0xd7, 0xf8, 0x0d, 0x7e, 0x8b, 0xdf,
+        0xe1, 0xf7, 0xf8, 0x03, 0xfe, 0x88, 0x3f, 0xe1, 0xcf, 0xf8, 0x0b, 0xfe, 0x8a, 0xbf, 0x61, 0xf3,
+        0xf3, 0x93, 0x7f, 0xff, 0xfe, 0x7b, 0xfa, 0x03, 0x0c, 0x63, 0xba, 0x69};
+    wire::EconomyState st;
+    st.flags = wire::kEconomyFlagMigrated;
+    st.gp_0e = 10000;
+    st.gp_0f = 10000;
+    st.zack_cash = 10000;
+    st.owned_z.assign(kOwnedZ, kOwnedZ + sizeof(kOwnedZ));
+    st.equip_z.assign(kEquipZ, kEquipZ + sizeof(kEquipZ));
+    return st;
+  }
+
+  void set_promos(wire::Promos p) {
+    std::lock_guard<std::mutex> l(mu_);
+    o_.promos = std::move(p);
+  }
+  void set_economy_state(wire::EconomyState st) {
+    std::lock_guard<std::mutex> l(mu_);
+    o_.economy_state = std::move(st);
+  }
+  wire::EconomyState economy_state() const {
+    std::lock_guard<std::mutex> l(mu_);
+    return o_.economy_state;
+  }
+  void set_promo_claim_pushes_economy(bool on) {
+    std::lock_guard<std::mutex> l(mu_);
+    o_.promo_claim_pushes_economy = on;
+  }
+  std::vector<wire::PromoClaim> promo_claims() const {
+    std::lock_guard<std::mutex> l(mu_);
+    std::vector<wire::PromoClaim> out;
+    for (const auto& r : got_) {
+      if (r.type == wire::kTypePromoClaim) {
+        if (auto c = wire::DecodePromoClaim(r.body)) out.push_back(std::move(*c));
+      }
+    }
+    return out;
+  }
 
   // ---- Task 14 (additive, PR-G3): room scripting, any thread. Only the default answer path (no handler set) reads
   // it, and with nothing scripted that path is DefaultReply as before. The statuses a test scripts are the Go server's:
@@ -270,6 +364,12 @@ class FakeServer {
   void PushMemberCatalog(const wire::MemberCatalog& mc) { SendFrame(wire::kTypeMemberCatalog, wire::Encode(mc)); }
   void PushRoomGone(const wire::Sid& sid, uint8_t reason) {
     SendFrame(wire::kTypeRoomGone, wire::Encode(wire::RoomGone{sid, reason}));
+  }
+  void PushEconomyState(const wire::EconomyState& st) {
+    SendFrame(wire::kTypeEconomyState, wire::Encode(st));
+  }
+  void PushMatchSettled(const wire::MatchSettled& ms) {
+    SendFrame(wire::kTypeMatchSettled, wire::Encode(ms));
   }
   // M1 session identity round (R298, additive; default off, so every earlier test is unchanged): the server's in-room
   // rule (server/internal/rooms/rooms.go:196, :216-220, cause "in_room"). When on, the default answer path remembers
@@ -321,7 +421,21 @@ class FakeServer {
       case wire::kTypeRoomEnd:
       case wire::kTypeRoomHeartbeat:
       case wire::kTypeCatalogSet:
-      case wire::kTypeStatsWrite: return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 0})}};
+      case wire::kTypeStatsWrite:
+      case wire::kTypePromoClaim:
+      case wire::kTypeMatchStart:
+      case wire::kTypeMatchResult:
+      case wire::kTypeRoomBonusClaim:
+      case wire::kTypeEconomyEquip: return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 0})}};
+      case wire::kTypeEconomyGet:
+      case wire::kTypeEconomyMigrate:
+      case wire::kTypeEconomyBuy:
+      case wire::kTypeEconomyMilestone: {
+        wire::EconomyState st = DefaultEconomyState();
+        st.req = r.seq;
+        return {{wire::kTypeEconomyState, wire::Encode(st)}};
+      }
+      case wire::kTypePromoList: return {{wire::kTypePromos, wire::Encode(wire::Promos{})}};
       case wire::kTypeStatsRead: return {{wire::kTypeStats, wire::Encode(wire::Stats{r.seq, {}})}};
       case wire::kTypeBoardRead: {
         wire::Board b;
@@ -687,7 +801,90 @@ class FakeServer {
         }
       }
     }
-    if (!step) return DefaultReply(r);
+    if (!step) {
+      if (r.type == wire::kTypePromoList) {
+        wire::Promos p;
+        {
+          std::lock_guard<std::mutex> l(mu_);
+          p = o_.promos;
+        }
+        return {{wire::kTypePromos, wire::Encode(p)}};
+      }
+      if (r.type == wire::kTypePromoClaim) {
+        auto c = wire::DecodePromoClaim(r.body);
+        if (!c) return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 2})}};
+        bool push = false;
+        wire::EconomyState push_st;
+        {
+          std::lock_guard<std::mutex> l(mu_);
+          push = o_.promo_claim_pushes_economy;
+          if (push) {
+            push_st = o_.economy_state;
+            push_st.req = 0;
+          }
+        }
+        std::vector<Reply> out = {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 0})}};
+        if (push) out.push_back({wire::kTypeEconomyState, wire::Encode(push_st)});
+        return out;
+      }
+      if (r.type == wire::kTypeEconomyGet) {
+        wire::EconomyState st;
+        {
+          std::lock_guard<std::mutex> l(mu_);
+          st = o_.economy_state;
+        }
+        st.req = r.seq;
+        return {{wire::kTypeEconomyState, wire::Encode(st)}};
+      }
+      if (r.type == wire::kTypeEconomyMigrate) {
+        auto m = wire::DecodeEconomyMigrate(r.body);
+        if (!m) return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 2})}};
+        std::lock_guard<std::mutex> l(mu_);
+        if ((o_.economy_state.flags & wire::kEconomyFlagMigrated) != 0u) {
+          return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 1})}};
+        }
+        o_.economy_state.flags = static_cast<uint8_t>((o_.economy_state.flags & ~wire::kEconomyFlagMigrationEligible) |
+                                                      wire::kEconomyFlagMigrated);
+        o_.economy_state.zack_cash = m->zack_cash;
+        o_.economy_state.playtime_sec = m->playtime_sec;
+        o_.economy_state.milestone_sec = m->milestone_sec;
+        o_.economy_state.owned_z = m->owned_z;
+        o_.economy_state.equip_z = m->equip_z;
+        wire::EconomyState st = o_.economy_state;
+        st.req = r.seq;
+        return {{wire::kTypeEconomyState, wire::Encode(st)}};
+      }
+      if (r.type == wire::kTypeEconomyBuy) {
+        auto b = wire::DecodeEconomyBuy(r.body);
+        if (!b) return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 2})}};
+        std::lock_guard<std::mutex> l(mu_);
+        if (b->is_free_starter == 0 && o_.economy_state.zack_cash < b->cost) {
+          return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 2})}};
+        }
+        if (b->is_free_starter == 0) o_.economy_state.zack_cash -= b->cost;
+        o_.economy_state.owned_z = b->owned_z;
+        wire::EconomyState st = o_.economy_state;
+        st.req = r.seq;
+        return {{wire::kTypeEconomyState, wire::Encode(st)}};
+      }
+      if (r.type == wire::kTypeEconomyMilestone) {
+        auto m = wire::DecodeEconomyMilestone(r.body);
+        if (!m) return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 2})}};
+        std::lock_guard<std::mutex> l(mu_);
+        o_.economy_state.owned_z = m->owned_z;
+        wire::EconomyState st = o_.economy_state;
+        st.req = r.seq;
+        return {{wire::kTypeEconomyState, wire::Encode(st)}};
+      }
+      if (r.type == wire::kTypeEconomyEquip) {
+        auto e = wire::DecodeEconomyEquip(r.body);
+        if (!e) return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 2})}};
+        std::lock_guard<std::mutex> l(mu_);
+        o_.economy_state.equip_z = e->equip_z;
+        return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 0})}};
+      }
+      return DefaultReply(r);
+    }
     if (step->ack) return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, step->status})}};
     wire::Token tok{};
     tok[0] = 0x77;

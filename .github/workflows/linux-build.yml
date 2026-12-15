@@ -61,7 +61,7 @@ jobs:
           wget https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
           sudo ./llvm.sh 23
-          sudo apt-get install -y clang-23
+          sudo apt-get install -y clang-23 lld-23
           # cmake, ninja-build: the game's preset (CMakePresets.json:23, generator Ninja; CMakeLists.txt:5, CMake 3.25)
           # build-essential, git, curl, unzip, autoconf: rexglue-sdk .github/workflows/_build-platform.yaml:71
           sudo apt-get install -y cmake ninja-build build-essential git curl unzip autoconf
@@ -97,10 +97,10 @@ jobs:
           # the SDK is built by the game's own configure: generated/rexglue.cmake:10-11 adds REXSDK_DIR as a subdirectory
           # -march=x86-64-v2 for C and C++: the Windows job passes the same pair (netplay-release.yml:102) and
           # CMakeLists.txt:173 takes the flag from CMAKE_CXX_FLAGS; the game's linux-base preset sets no flags
-          cmake --preset linux-amd64-release -DCMAKE_C_COMPILER=clang-23 -DCMAKE_CXX_COMPILER=clang++-23 "-DCMAKE_C_FLAGS=-march=x86-64-v2" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2" -DREXSDK_DIR=$GITHUB_WORKSPACE/rexglue-sdk 2>&1 | tee configure.log
+          cmake --preset linux-amd64-release -DCMAKE_C_COMPILER=clang-23 -DCMAKE_CXX_COMPILER=clang++-23 "-DCMAKE_C_FLAGS=-march=x86-64-v2" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2" -DREXSDK_DIR=$GITHUB_WORKSPACE/rexglue-sdk -DREXGLUE_SKIP_CODEGEN=ON 2>&1 | tee configure.log
           # -j 2: the recompiled game's largest files take several GB each to compile; the Windows job builds two at a
           # time beside a 16 GB page file. "Runner size" above prints this runner's memory, for a later round to raise it.
-          cmake --build --preset linux-amd64-release -- -j 2 2>&1 | tee build.log
+          cmake --build --preset linux-amd64-release --target dead_or_alive_4 -- -j 2 2>&1 | tee build.log
       - name: Objects built
         working-directory: doa4-recomp
         run: |
@@ -124,7 +124,7 @@ jobs:
           libs=$(ldd "$bin" 2>&1) || { echo "$libs"; echo "ldd failed on $bin"; exit 1; }
           echo "$libs"
           if grep -q 'not found' <<< "$libs"; then echo "a shared library of $bin is not found"; exit 1; fi
-          if [ ! -e "$(dirname "$bin")/librexruntime.so" ]; then echo "librexruntime.so is not in $(dirname "$bin")"; exit 1; fi
+          if [ ! -e "$(dirname "$bin")/librexapp.so" ]; then echo "librexapp.so is not in $(dirname "$bin")"; exit 1; fi
       - name: Host tests
         working-directory: doa4-recomp
         run: |
@@ -141,23 +141,21 @@ jobs:
           python3 -I tools/run_host_tests_posix.py --repo "$GITHUB_WORKSPACE/rexglue-sdk" --manifest tests/host/posix_sdk_manifest.txt --cxx clang++-23 2>&1 | tee host_tests_sdk.log
       - name: SDK thread test
         working-directory: doa4-recomp
-        # the SDK's thread Suspend/Resume test (tests/unit, target thread_unit_tests), configured on its own with the SDK's
-        # tests switched on and built into sdk-tests, beside the game's build; the -march pair is the game's configure's
-        # above (the SDK does not compile without SSSE3). The binary is found by name, and the step fails unless exactly
-        # one is found. It needs an SDK pin that has thread_unit_tests: the commit the step "SDK at the pinned commit"
-        # checks out does not have it until the SDK branch that adds it is pushed and the pin moved to it, which is owed
-        # later; until then this step is red.
+        # the SDK's thread Suspend/Resume tests (tests/unit/kernel/threads_test.cpp, Catch2 tag [kernel][threads] in
+        # target unit_tests), configured on its own with the SDK's tests switched on and built into sdk-tests, beside
+        # the game's build; the -march pair is the game's configure's above (the SDK does not compile without SSSE3).
+        # The binary is found by name, and the step fails unless exactly one is found.
         run: |
           set -o pipefail
           {
             cmake -S "$GITHUB_WORKSPACE/rexglue-sdk" -B "$GITHUB_WORKSPACE/sdk-tests" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-23 -DCMAKE_CXX_COMPILER=clang++-23 -DREXGLUE_BUILD_TESTS=ON "-DCMAKE_C_FLAGS=-march=x86-64-v2" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2"
-            cmake --build "$GITHUB_WORKSPACE/sdk-tests" --target thread_unit_tests -- -j 2
-            mapfile -t bins < <(find "$GITHUB_WORKSPACE/sdk-tests" -type f -name thread_unit_tests -perm -u+x)
+            cmake --build "$GITHUB_WORKSPACE/sdk-tests" --target unit_tests -- -j 2
+            mapfile -t bins < <(find "$GITHUB_WORKSPACE/sdk-tests" -type f -name unit_tests -perm -u+x)
             n=${#bins[@]}
             echo "thread test binaries found: $n"
             printf '%s\n' "${bins[@]}"
-            if [ "$n" -ne 1 ]; then echo "want exactly one thread_unit_tests binary"; exit 1; fi
-            "${bins[0]}"
+            if [ "$n" -ne 1 ]; then echo "want exactly one unit_tests binary"; exit 1; fi
+            "${bins[0]}" "[kernel][threads]"
           } 2>&1 | tee thread_tests.log
       - name: Upload logs
         if: always()

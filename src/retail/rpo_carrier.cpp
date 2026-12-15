@@ -94,14 +94,17 @@ struct Carrier::Impl {
 
   // One room member (Task 24b, F9), under mu.
   struct Member {
-    Endpoint ep{};  // its MEMBERS endpoint (never formatted)
+    Endpoint server_ep{};  // its MEMBERS endpoint from the server (never formatted)
+    Endpoint ep{};         // active direct endpoint: server_ep, or a learned peer port on server_ep.ip (never formatted)
     PathState path;
     SendCap cap{kDirectCapPerMember, kDirectCapWindowMs};
     std::deque<std::pair<uint32_t, uint32_t>> probe_ids;  // (id, send time) of the last kDirectProbeIds direct probes
     RttWindow relay_rtt, direct_rtt;
     bool now_ever = false;  // rule 3b: the last now passed to this member's PathState / cap
     uint32_t last_now = 0;
-    bool blocked_logged = false;  // "path <n> relay (blocked)" written in this room
+    bool blocked_logged = false;       // "path <n> relay (blocked)" written in this room
+    bool port_learned_logged = false;  // "path <n> direct port learned" written for the current server_ep
+    bool diff_ip_logged = false;       // "path <n> direct probe from different ip" written for the current server_ep
     uint32_t probes = 0, answers = 0, sent = 0, received = 0;  // for the room-end line
   };
 
@@ -156,6 +159,29 @@ struct Carrier::Impl {
     std::vector<Bytes> inputs;
   };
   std::map<uint32_t, SendHistory> histories;
+  // Spectator smoothness: staggered plain 0x29D resends (25 ms after primary, wire-compatible with 0.4.23/0.4.24).
+  static constexpr uint32_t kSpectatorResendDelayMs = 25u;
+  static constexpr size_t kMaxSpectatorResends = 64u;
+  static constexpr size_t kSpectatorDedupeWindow = 8u;
+  struct PendingSpectatorResend {
+    uint32_t due_ms = 0;
+    uint32_t to_number = 0;
+    Bytes payload;
+  };
+  struct SpectatorDedupe {
+    std::deque<std::pair<uint32_t, uint32_t>> recent;  // (stream_key, block_seq)
+    bool NoteIfNew(uint32_t stream_key, uint32_t block_seq) {
+      const std::pair<uint32_t, uint32_t> key{stream_key, block_seq};
+      for (const auto& entry : recent) {
+        if (entry == key) return false;
+      }
+      recent.push_back(key);
+      if (recent.size() > kSpectatorDedupeWindow) recent.pop_front();
+      return true;
+    }
+  };
+  std::deque<PendingSpectatorResend> spec_resends;
+  std::map<uint32_t, SpectatorDedupe> spec_dedupe;
   uint32_t bad_logged_at = 0;  // D14: when the last "bundle refused from <n>" line was queued
   bool bad_ever_logged = false;
 
@@ -511,8 +537,29 @@ void Carrier::Impl::DirectLocked(const Endpoint& from, std::span<const uint8_t> 
     return;
   }
   if (!(from == m.ep)) {
-    ++c.direct_drop_source;
-    return;
+    // Symmetric-NAT peer port learning: while on kRelay, an authenticated direct probe from another non-zero port on
+    // the member's server-reported IP updates the active direct endpoint so our answer and probes hit their NAT
+    // pinhole. Never runs while already kDirect, for non-probes, for invalid payloads, or for a different IP.
+    const bool can_learn_port = m.path.Current() == Path::kRelay && x->chan == kChanProbe && x->PayloadFits() &&
+                                from.ip == m.server_ep.ip && from.port != 0;
+    if (!can_learn_port) {
+      if (m.path.Current() == Path::kRelay && x->chan == kChanProbe && x->PayloadFits() &&
+          from.ip != m.server_ep.ip && !m.diff_ip_logged) {
+        m.diff_ip_logged = true;
+        lines->push_back("path " + std::to_string(x->from) + " direct probe from different ip");
+      }
+      ++c.direct_drop_source;
+      return;
+    }
+    MemberNow(m, now);
+    m.direct_rtt = RttWindow{};
+    m.probe_ids.clear();
+    m.path.OnIntroduced(from, true, now);
+    m.ep = from;
+    if (!m.port_learned_logged) {
+      m.port_learned_logged = true;
+      lines->push_back("path " + std::to_string(x->from) + " direct port learned");
+    }
   }
   if (!x->PayloadFits()) {
     ++c.drop_payload;
@@ -786,6 +833,24 @@ void Carrier::Impl::OnTick() {
         auto after = std::next(first);
         walk_from = refused_any ? refused_first : (after == members.end() ? members.begin() : after)->first;
       }
+      while (!spec_resends.empty() && static_cast<int32_t>(now - spec_resends.front().due_ms) >= 0) {
+        PendingSpectatorResend r = std::move(spec_resends.front());
+        spec_resends.pop_front();
+        auto it = members.find(r.to_number);
+        if (it == members.end()) continue;
+        const bool direct = it->second.path.Current() == Path::kDirect;
+        Bytes wire_bytes = direct ? DirectBytes(r.to_number, kChanGame, std::move(r.payload))
+                                  : RelayBytes(r.to_number, kChanGame, std::move(r.payload));
+        if (wire_bytes.empty()) continue;
+        s.push_back({direct ? it->second.ep : cfg.server, std::move(wire_bytes)});
+        if (direct) {
+          ++c.direct_sent;
+          ++it->second.sent;
+        } else {
+          ++c.relays_queued;
+        }
+        ++c.spectator_resends;
+      }
     }
     if (room && uint32_t(now - ping_line_at) >= kPingLineEveryMs) {  // F13: both medians per member every 10 s
       for (const auto& [n, m] : members) {
@@ -882,6 +947,8 @@ void Carrier::Stop() {
   {
     std::lock_guard<std::mutex> l(m.mu);
     m.histories.clear();
+    m.spec_resends.clear();
+    m.spec_dedupe.clear();
   }
   {
     std::lock_guard<std::mutex> l(m.in_mu);
@@ -923,6 +990,8 @@ void Carrier::SetRoom(const wire::Members& members) {
       if (mb.number != m.cfg.number) next[mb.number] = Endpoint{mb.ip, mb.port};
     if (!same) {
       m.histories.clear();  // D6: another token, or no room: the send histories and the arrival table start empty
+      m.spec_resends.clear();
+      m.spec_dedupe.clear();
       {
         std::lock_guard<std::mutex> l2(m.in_mu);  // mu -> in_mu
         m.table.Clear();
@@ -936,6 +1005,7 @@ void Carrier::SetRoom(const wire::Members& members) {
       for (auto it = m.members.begin(); it != m.members.end();) {
         if (next.count(it->first) == 0) {
           Impl::EndLine(it->first, it->second, &m.pending_lines);
+          m.spec_dedupe.erase(it->first);
           it = m.members.erase(it);
         } else {
           ++it;
@@ -948,14 +1018,24 @@ void Carrier::SetRoom(const wire::Members& members) {
       auto [it, fresh] = m.members.try_emplace(n);
       Impl::Member& mm = it->second;
       const bool usable = EndpointUsable(ep, m.cfg.allow_private);
-      if (!fresh && (!(ep == mm.ep) || usable != mm.path.EndpointUsable())) {
+      if (!fresh && ep == mm.server_ep && usable == mm.path.EndpointUsable()) {
+        continue;  // same MEMBERS endpoint again: keep active path and any learned peer port
+      }
+      if (!fresh && ep == mm.ep && usable == mm.path.EndpointUsable()) {
+        mm.server_ep = ep;  // server caught up to the learned peer port: keep active path and RTT
+        continue;
+      }
+      if (!fresh) {
         mm.direct_rtt = RttWindow{};  // F9: a changed endpoint forgets the direct path's round trips and probes
         mm.probe_ids.clear();
       }
       const bool was_direct = mm.path.Current() == Path::kDirect;
       Impl::MemberNow(mm, now);
-      mm.path.OnIntroduced(ep, usable, now);  // the same endpoint again changes nothing (24a)
+      mm.path.OnIntroduced(ep, usable, now);
+      mm.server_ep = ep;
       mm.ep = ep;
+      mm.port_learned_logged = false;
+      mm.diff_ip_logged = false;
       if (was_direct && mm.path.Current() == Path::kRelay) {
         ++m.c.fall_backs;
         m.pending_lines.push_back("path " + std::to_string(n) + " relay (new endpoint)");
@@ -988,6 +1068,8 @@ void Carrier::ClearRoom() {
   m.room = false;
   m.token = {};
   m.histories.clear();  // D6
+  m.spec_resends.clear();
+  m.spec_dedupe.clear();
   {
     std::lock_guard<std::mutex> l2(m.in_mu);  // mu -> in_mu
     m.table.Clear();
@@ -1007,6 +1089,7 @@ bool Carrier::SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram
   constexpr int kMaxK = int(match::kMaxRepeats);
   const int k = m.cfg.repeats ? std::clamp(m.cfg.repeats(), 0, kMaxK) : kMaxK;
   const auto info = match::ParseInput(datagram);
+  const auto spec = info ? std::nullopt : match::ParseSpectatorBlock(datagram);
   Impl::Out o;
   bool direct = false;
   {
@@ -1052,6 +1135,11 @@ bool Carrier::SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram
     o = direct ? Impl::Out{it->second.ep, m.DirectBytes(to_number, kChanGame, payload)}
                : Impl::Out{m.cfg.server, m.RelayBytes(to_number, kChanGame, payload)};
     if (o.bytes.empty()) return true;  // 0 or over 1210 bytes: not a game datagram of WIRE.md W2; nothing sent
+    if (spec && k > 0 && m.spec_dedupe[to_number].NoteIfNew(spec->stream_key, spec->block_seq)) {
+      if (m.spec_resends.size() >= Impl::kMaxSpectatorResends) m.spec_resends.pop_front();
+      m.spec_resends.push_back(
+          {m.Now() + Impl::kSpectatorResendDelayMs, to_number, Bytes(datagram.begin(), datagram.end())});
+    }
   }
   {
     std::lock_guard<std::mutex> l(m.out_mu);
@@ -1114,6 +1202,14 @@ std::optional<uint32_t> Carrier::PingMs(uint32_t number, Path path) const {
   if (it == impl_->members.end()) return std::nullopt;
   const Impl::Member& m = it->second;
   return (path == Path::kDirect ? m.direct_rtt : m.relay_rtt).Median(PingTable::kMinAnswers);
+}
+
+std::optional<uint32_t> Carrier::DelayRttMs(uint32_t number) const {
+  std::lock_guard<std::mutex> l(impl_->mu);
+  auto it = impl_->members.find(number);
+  if (it == impl_->members.end()) return std::nullopt;
+  const Impl::Member& m = it->second;
+  return (m.path.Current() == Path::kDirect ? m.direct_rtt : m.relay_rtt).P90(PingTable::kMinAnswers);
 }
 
 std::optional<uint32_t> Carrier::ServerRttMs() const {

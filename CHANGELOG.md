@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## Unreleased (fork)
 
 ### Added
 - **PC SETTINGS in OPTIONS and QUIT GAME on the main menu:** The game's OPTIONS screen gets a **PC SETTINGS** row
@@ -9,52 +9,278 @@
   **QUIT GAME** item between DOA ONLINE and STORY, with its own label, picture and help line in every game language; it
   asks with the game's own Yes / No prompt before it closes the game, and does nothing during an online match or a
   replay. Adapted from the PC Settings and Quit options in [NoRain211/doa2u-re](https://github.com/NoRain211/doa2u-re).
+  Its Button Prompts row offers Auto too.
 - **Back closes the Esc menu:** a controller's Back button (View, Share / Create, Minus) closes the Esc menu.
-- **Earn extra and imported costumes:** A new box in the Esc menu's Extras tab (Extra costumes). When it's on, the DOAX2 swimsuits, the DOA2U outfits and the extra Helena, Kokoro and Christie costumes unlock one at a time, in list order, by clearing Story Mode or earning Time Attack awards with that character, as the game's own costumes do. Alpha-152's and Spartan-458's colour costumes stay as they were. Turning on an extra costume then no longer unlocks all of that character's costumes or Helena herself. Online matches are unchanged.
-- **Ultrawide (21:9 and 32:9):** Esc menu > Game > **Aspect ratio**. Widens the 3D view, switches sphere culling off and
-  stretches the picture over the whole screen, while the HUD and menus stay 16:9 in the centre (fades and cutscene
-  transitions stay full width; character-select portraits, reflections and Alpha-152's outline follow the new ratio).
-  Applies after a restart. Online matches always run at 16:9. Port of the Xenia "Ultrawide (All-in-One)" patches.
-- **Skippable story endings:** Esc menu > Game > Start-up > **Story endings can be skipped the first time**. Port of the
-  Xenia "Skippable Story Endings on First Playthrough" patch.
-- **PlayStation and Nintendo Switch button prompts.** Esc menu > **Controls** > **Button prompts** swaps the game's Xbox
-  buttons (in menus, tutorials and the Command List) for PlayStation buttons in DualShock 4 colours, PlayStation buttons
-  in DualSense white, or Nintendo Switch buttons (by position: the bottom button shows B, the right one A). Applies after
-  a restart. The Button Config screen's controller picture stays the Xbox pad. Icons: Kenney's "Input Prompts" (CC0).
-- **Steam Controller button prompts.** A **Steam Controller** choice in the same drop-down, for the 2026 Steam
-  Controller: white A, B, X and Y buttons in the Xbox places and L1, R1, L2, R2 for the shoulders, as the controller
-  (and the Steam Deck) labels them. Icons: Kenney's Steam Deck "Input Prompts" (CC0).
+- **Earn extra and imported costumes:** A new box in the Esc menu's Extras tab (Extra costumes). When it's on, the DOAX2 swimsuits, the DOA2U and DOA3 outfits and the extra Helena, Kokoro and Christie costumes unlock one at a time, in list order, by clearing Story Mode or earning Time Attack awards with that character, as the game's own costumes do. Alpha-152's and Spartan-458's colour costumes stay as they were. Turning on an extra costume then no longer unlocks all of that character's costumes or Helena herself. Online matches are unchanged.
+
+### Changed
+- **Command List dots:** the DualSense white, Switch and Steam prompt styles draw the Command List's small dots white.
 
 ### Fixed
-- **Reflections and shadows of extra costumes and DOAX2 swimsuits** ([issue #24](https://github.com/dwreckgg/doa4-online/issues/24)):
-  - **Christie's cutscene costume** (Esc menu > Extras) now gets proper reflection and shadow copies at start-up, as
-    Helena's opera dress and Kokoro's kimonos have since 0.3.8. Its builder used to stop on a part of the model that has
-    no normals; it now works them out from the triangles. Restart after ticking the box (the Extras tab's note and
-    "Restart now" button now cover Christie's box too).
-  - **DOAX2 swimsuits** now get reflection and shadow copies when they are imported, built from the girl's own DOA4
-    model, so they no longer show a stand-in body (or nothing) in water and glass and they cast a proper shadow.
-    **Import the swimsuits again** to get them: imports made before this show the "built by an older importer" note.
-    A suit whose copies cannot be built is still imported, without them, and the import log names it ("reflection and
-    shadow copies not built").
-  - **Kyoto in Bloom and dinosaur stage water:** the reflection and shadow copies built for the extras costumes and the
-    DOAX2 swimsuits now set two model settings the way every retail costume does (the shadow copies said they had a
-    texture they don't have, and every copy dropped a per-body-part setting its costume part carries). This is the likely
-    reason neither fighter showed a reflection on the two stages whose water the fighters stand in. The extras costumes are
-    rebuilt at start-up by themselves; **import the swimsuits again** (the "built by an older importer" note shows).
-    Not yet tested in the game.
-  - **Library costumes on those stages:** library costumes of the swimsuit kind are served with the retail settings at
-    start-up; the files in your costume folders never change. The log line "reflection copies: ..." gives the models read,
-    the DOA2U outfits' models served as imported and the copies whose settings were set. Not yet tested in the game. DOA2U outfits are served exactly as imported, so their water reflections
-    are still missing: changing their model settings broke their shadow into flickering wedges, and adding a reflection
-    group without that change froze the game at a black screen on boot.
-  - Not yet fixed: the swimsuits' missing physics.
+- **DOAX2 swimsuit reflections and shadows** ([issue #24](https://github.com/dwreckgg/doa4-online/issues/24)): the
+  swimsuits get reflection and shadow copies when they are imported, built from the girl's own DOA4 model. **Import the
+  swimsuits again** to get them: imports made before this show the "built by an older importer" note.
+- **Kyoto in Bloom water reflections:** now handled by upstream's fix (the stage's character-pair reflection throttle is
+  lifted, and DOA2U and DOA3 outfits get their reflections and shadows at run time). The fork's earlier model-copy
+  rewrite at start-up (the one behind the flickering shadow and the boot freeze) is removed.
+- Not yet fixed: the swimsuits' missing physics.
+
+
+## 0.4.34 (2026-12-14)
+
+### Fixed
+- **Free Camera pause while airborne & during Story Mode cutscenes:**
+  - Transiently holds DOA4's native pause fiber slots (`{2, 3, 5, 6, 7, 8, 9, 10}`, plus slot `1` in attract/demo mode) around `frame_RunFiberTaskTable` (`sub_824F31E8`) without mutating DOA4's hold-priority table (`0x830B8CC0`), freezing falling/airborne fighters and cutscene script progression in place while keeping the camera fiber responsive.
+  - Pauses and cleanly restores XACT SFX/Music categories (`Voice`, `Stage`, `Fight`, and `Music` in cutscenes) while respecting DOA4's native pause menu, compensates BGM stream elapsed time in `snd_GetElapsedTimeOfActiveSource` (`sub_82778868`) so unpausing cutscenes never jumps ahead or skips lines, and freezes subtitle tweens/timers in `ui_StepSubtitleTweenAndDraw` (`sub_823C5BC8`).
+  - **Cutscene frame-step crash on Kasumi's Waterfall Bridge (Hayate teleport):** Suppressed paused-frame emitter spawns in `fx_SpawnEmitterC` (`sub_8237C4D0`), `fx_CreateRotatingEmitterNodeA` (`sub_8237CAE8`), and `fx_StepFighterSlotEffects` (`sub_82378CB8`) while `fx_UpdateEffectNodeLists` is paused, preventing Stage `0x1A` scene 24 frame 2211 (which omits DOA4's `DAT_83101f3b == 0` check) and persistent fighter effects from piling up in `liveNodes` and overflowing `g_gfx_FrameArena` (`std::bad_alloc`).
+- **Avatar Lobby TV audio disconnect on Savannah Safari (`0x18`) and all stages (`sdk-041` `ee0ba24d`):**
+  - Reimplemented `snd_AllocVoice` (`sub_8277A998`) and `snd_DestroyWaveBankVoices` (`sub_8277B140`) in `doa4_audio_guard_hooks.cpp` so failed voice allocations (`0x80004005`) never leave dangling nodes or corrupt the `voiceCount` cap, clamped invalid zero/negative 3D spread (`sub_82541F00`), stopped stale stage-cue range `0x30000000-0x3FFFFFFF` on spectate round transitions (`sub_823EB380`), and detected/reset poisoned `AudioDspReverb` NaN/Inf state (`sub_8296C020`) alongside SDK-level XMA/APU non-finite output sanitization (`ee0ba24d`).
+- **Match Search / Lobby connection speed indicator accuracy:**
+  - Periodically reports each peer's actual measured RTT to the DOA4 Online server (`RTT_REPORT`) even before entering a lobby, clamps sub-millisecond loopback RTT to `1 ms` instead of `0`, maintains a recent-RTT cache across lobby transitions, and live-updates active `XNQOS` probe result blocks (`LiveQosTracker`) inside `live_qos_mu` as fresher direct/relay/server-sum RTT measurements arrive.
+- **High CPU usage in Zack's Shop and Avatar Customize menu (`sdk-041` `ee0ba24d`):**
+  - Added a `SharedMemory::MakeTilesResident` fast path in `rexglue-sdk` (`ee0ba24d`) that skips redundant `WatchPhysicalWrites` (`VirtualProtect`) syscalls on per-frame render-target resolves whose pages are already valid, GPU-written, and hard-watched, cutting repeated kernel page-protection churn in Zack's Shop and Avatar Customize menus.
+
+### Improved
+- **Profile-Guided Optimization (PGO):** Refreshed the LLVM 23.1.4 PGO profile (`pgo/doa4.profdata`) for `0.4.34`.
+
+## 0.4.33 (2026-12-14)
+
+### Added
+- **Free Camera auto-pause toggle (issue #61):** Added a **"Pause match on Free Camera activation"** checkbox in **Esc -> Controls -> Free Camera** (`doa4_freecam_pause_on_enter`, default `false`, saved to `dead_or_alive_4.toml`). When enabled, entering Free Camera immediately pauses the match or replay and freezes round/transition timers while still allowing single-frame stepping, manual resume, and automatic unpause on exit.
+
+### Fixed
+- **Rollback desync on Seaside Market Beach (`0x16`) & Alpha-152 attacks:**
+  - Hooked `gfx_RenderTargetObj_Create` (`sub_82459F48`) and `gfx_RenderTargetObj_CreateAndTally` (`sub_8245A0B0`) and expanded `StaticRbD3dSurfaceSlots` (`rb_owner_table.cpp`) to canonicalize `D3DSurface*` slots created directly via `sub_8274E6B0` (including Seaside Market Beach's `0x82F527A0` and sibling render-target slots).
+  - Snapshotted and restored Alpha-152's host trail ring state (`g_trail`) inside `rb_host_ring`, and made `doa4::teleport_light::SetStore` assign deterministic per-recipe block indices so Alpha-152 spinning cartwheel, teleport, and trail attacks no longer diverge across rollback or host/peer execution.
+- **DOA ONLINE ~10-second lobby pause on player leave / host migration:** Reconciled authoritative server roster departures (`live::CurrentMembers()`) directly into DOA4's guest lobby roster (`0x833F81D0`) and host-migration `0x0C`/`0x0D` wait-list (`session_obj + 4104`), immediately pruned departed members during migration probes, and refreshed guest cached host `in_addr`/`XNADDR` and heartbeat silence counters on same-SID `ROOM_CLAIM` (`0x0C`) migration probes.
+- **Tritower Heliport (`0x25`) electric-rope dangerzone SFX:** Fixed missing/misfired electric-rope dangerzone sound effects (`hel_danger`) when an opponent is hit into the electrified ropes on Tritower Heliport.
+- **Savannah Safari giraffe vertical seam & stage-wide mirrored-normal seams:** Added an in-place big-endian `HEND3N` normal seam welder on stage `XPR2` loads (`sub_8277E648`) that averages unwelded mirrored `X = 0` centerline normals on curved stage meshes while preserving thin double-sided sheets (`|n_a + n_b| < 0.4`) and UV boundaries -- fixing the vertical lighting crease on Safari animals (giraffe, zebra, bird, baby gazelle, elephant, wildebeest), Experimental Playground dinosaurs, Tritower Heliport helicopters, and symmetrical stage props across all affected stages without mutating disk assets or simulation state.
+- **Experimental Playground water flickering & story-ending green-screen coherence (`sdk-041` `36e822db`):** Restored DOA4's `gpu.xenos.gpu_submit_snapshot = "true"` title default in `dead_or_alive_4_app.h` (preventing CPU workers and `PrefetchFrameUploads` from racing GPU tile draws on dynamic vertex buffers) and bumped `netplay_sdk.txt` to `36e822db` (bringing in `6f698a40` to exclude GPU-written resolved surfaces such as 256x256 water/reflection targets from upload prefetch and `36e822db` to force-invalidate GPU cache on host `TranslatePhysical` writes).
+
+## 0.4.32 (2026-12-12)
+
+### Fixed
+- **Rollback desync on Savannah Safari (`0x18`) & Alpha-152 immediate desync:** Updated `ZeroStaticD3dResourceFences` (`rb_owner_table.cpp`) to recognize static `D3DIndexBuffer` headers (Savannah Safari `0x8351686C..0x83516A04`) and `D3DCOMMON_CPU_CACHED_MEMORY` (`0x40030001`) `D3DTexture` headers (Alpha-152 `0x830C5D18..0x830C6037`) so local GPU fence numbers no longer leak into rollback sweep hashes.
+- **Movie black / green / flashing green-black screen (issue #60 & boot Team Ninja logo):** Fixed three SDK physical write-watch / `SharedMemory` coherence bugs (`sdk-041` `df168001`): preserved host `PAGE_READONLY` on hard-watched pages during `PAGE_READONLY | PAGE_WRITECOMBINE` (`0x402`) protects, invalidated promoted soft-watched pages before `RequestRangesForConversion` texture uploads, and forced `SharedMemory` invalidation on `PhysicalHeap::Release`/`Decommit` and unwatched read-only-to-writable transitions.
+
+## 0.4.31 (2026-12-12)
+
+### Fixed
+- **DOA ONLINE host migration self-disconnect / cascading lobby collapse:** Suppressed DOA4's same-frame `XSessionLeaveRemote(self)` (`0x000B0013`) on the old joined session handle while an in-place `ROOM_CLAIM` is in flight for that room (in both `rp_live` and `rpo_live::Report`), preventing promoting peers from posting `ROOM_LEAVE`, clearing their own room/carrier/gate state before `ROOM_CREATED` arrives, and triggering a self-delete cascade across the lobby.
+- **Character Select costume-filter B-cancel desync:** Synced `select_struct[52 + slot]` on filtered costume cursor moves so backing out with B and re-entering Character Select no longer desyncs the selected costume index.
+
+### Improved
+- **Profile-Guided Optimization (PGO):** Refreshed the LLVM 23.1.4 PGO profile (`pgo/doa4.profdata`) for `0.4.31`.
+
+## 0.4.30 (2026-12-11)
+
+### Fixed
+- **60 fps Avatar Lobby TVs black screen / DOA2U freeze:** Replaced retail's unused double-`BeginTiling` TV path with a single-frame TV pass (`sub_824F4E90` hook) that commits and captures the lobby TV in one frame before starting the lobby tile pass, restoring 60 fps Avatar Lobby TV video without discarding draw commands or hanging when a DOA2U fight starts.
+- **Gambler's Paradise (Vegas Casino) car bobbing corruption in Tag mode:** Guarded `sub_825BF2A0`'s 2-slot car headlight record array (`0x82BDFAB0`) for Tag fighter slots 2-3 by redirecting them onto a shadow scratch buffer so they no longer overwrite the adjacent 50-float car vertical bobbing curve (`0x82BDFB18`) when playing Stage 0x11 in Tag mode.
+- **Character Select portrait eye-level alignment (DOA2U & DOA3 costumes):**
+  - Fixed stale Tag-battle slots (`2`/`3`) clobbering the active player's portrait character/key in `neck_apply`, which caused Leon, Gen Fu, Ein, and Ryu to drop their DOA2U/DOA3 portrait raises after playing Tag mode.
+  - Added and recalibrated DOA2U/DOA3 select-box portrait raises across the roster: **Brad Wong** (DOA3), **Hayate** (DOA3), **Lei Fang** (neck-less DOA3 support), **Jann Lee** (DOA2U & DOA3 visual eye alignment), and **Bass** (`doa3/bas01` bare-eyed outlier).
+
+## 0.4.29 (2026-12-11)
+
+### Fixed
+- **DOA3 Costume Importer crash (`TypeError: unsupported operand type(s) for -: 'list' and 'set'`):** Fixed `doa3_importer/split.py`'s `editor_sources()` returning a `list` instead of a `set`, restoring full 91-costume DOA3 (Japan) imports out of the box, and rebuilt the shared DOA2U/DOA3 importer bundle (`doa2u_importer_pin.txt`).
+- **Windows Control Flow Guard (CFG) fast-fail diagnostic (issue #57):** Fail fast with a clear instructions message in both the in-game import runner and the DOA2U/DOA3 importers when Windows CFG is enabled for the bundled `python.exe` (which otherwise crashes Unicorn with `0xC0000409`).
+
+## 0.4.28 (2026-12-11)
+
+### Added
+- **DOA3 Costume Importer (`Dead or Alive 3 (Japan)`):** Added full 91-costume Dead or Alive 3 costume importer (disc/folder/XISO extraction, Format 2 library builder, Esc -> Extras UI with mutual exclusion and startup swap), including 2nd-level hairstyle menus for Kasumi and Lei Fang, Zack COS. 3 chrome specular, Hitomi hair colliders, `kas10` matte beige pasties/panties, copied-seam elbow/knee joint fixes (`flags & 0x20`), `+0x60` secondary hair-layer bindings, and genuine 15-bone `buf[7]` Section 2/4 reflection and shadow proxies.
+- **Private Match 1v1 Rollback Netplay (Early Experimental Playtest, Windows):** Rollback netcode is available for playtesting ONLY in Private Match 1v1 Netplay (formerly "Play with a friend"), with automatic handoff to sibling `dead_or_alive_4_rb.exe` when Rollback is enabled and automatic return to `dead_or_alive_4.exe` afterward (zero overhead on standard play). It is still in an early experimental build and is not ready to push live into DOA ONLINE lobbies yet -- players should expect desyncs, bugs, and crashes while playtesting rollback in its current state. You can help expedite the playtest period by playing with friends and posting crash/bug logs on GitHub Issues or the official project Discord.
+- **Character Select Costume Set Filter & Cursor Memory:** Added a metallic `PLAYER 1`-style badge with blinking Left/Right arrows in the top-right of each active portrait box (`ALL` -> `DOA2U` -> `DOA3` -> `DOA4` -> `DOAX2`, skipping unimported sets) that filters the costume list, remembers per-category cursor positions (including backing out with B and re-entering with A), scopes the Random (last COS) slot to the active set, and previews COS. 1 of the active set when hovering RANDOM.
+- **DOA ONLINE World Ranking - Strength & Popularity leaderboards (views `0x12`-`0x15`):** Re-enabled World, Japan/Asia, North America, and Europe character Popularity and Strength leaderboards by aggregating players' per-match character play/win tallies (`0x16`-`0x19`) on the server with a Windows FILETIME "Last Updated" timestamp and graceful fallback against older servers.
+- **`x5 (6400x3600, supersampling)` render scale:** Added a `x5` render scale option in Esc -> Game -> Video.
+- **Savedata folder picker & Game tab layout:** Reordered Esc -> Game to General -> Audio -> Video -> Files & Saves, and added a savedata folder **Change...** / **Restart now** option.
+
+### Improved
+- **60 fps Avatar Lobby TVs:** Hooked `sub_823EAE20` to use DOA4's single-frame TV capture phase so spectated matches on Avatar Lobby TVs play smoothly at 60 fps.
+- **Batch GPU uploads enabled by default:** Enabled `gpu.xenos.gpu_upload_prefetch` by default for new players and updated the Esc menu hint to note that DOA ONLINE lobbies follow your own local setting while Private Match 1v1 uses the host's choice.
+- **DOA ONLINE automatic router port mapping (UPnP / PCP / NAT-PMP):** Extended `np_upnp` with an independent `Slot::kRetail` mapping slot on the shared background worker and wired DOA ONLINE startup/shutdown to automatically map the room carrier's UDP port (default `7240`, respecting `netplay_upnp`, skipping loopback test servers, and unmapping cleanly on exit without conflicting with Private Lobby's `Slot::kLobby` port). Lets home-router peers behind port-restricted NAT accept direct probes from symmetric-NAT / tethered players so `0.4.27`'s peer port learning establishes direct P2P instead of falling back to relay, and logs a privacy-safe diagnostic (`path <n> direct probe from different ip`) if a peer's carrier uses a multi-IP CGNAT pool.
+- **Non-blocking UI overlay presentation (`rexglue-sdk` `5599169c`, `d45e9083`):** Double-buffers ImGui overlay draw lists on the UI thread so the present thread no longer blocks in `RunSynchronous` when F7, Esc menu, or other overlays are visible, cutting overlay-open present wait by ~84% (`47-52 -> 7-9 us` median, `86-140 -> 12-19 us` p99) and preventing frame freezes during window drag/resize (`DOA4_ASYNC_OVERLAY=0` to disable).
+- **Direct GekkoNet transport path (`DOA4_DIRECT_NET=0` to disable):** Sends and drains non-blocking GekkoNet UDP packets directly on the game thread when the network simulator is off and reuses scratch packet buffers, cutting one-way transport latency by ~49-58% (`19.5-21.2 -> 10.3-10.5 us` median, `65-69 -> 29-33 us` p99) and transport heap allocations per packet by ~98% (`5.07 -> 0.10`).
+- **Bit-exact native cloth-collision kernels (`DOA4_NATIVE_CLOTH=0` to disable):** Replaced the five hottest cloth-collision guest functions (`0x8235D4A0`, `0x82364700`, `0x82361E58`, `0x82366CC0`, `0x82358698`) with bit-exact native C++ implementations verified byte-for-byte across 211 million real calls and all 7 scripted fights (51,609 frames, 0 mismatches), cutting worker CPU cycles by 19.9-29.0% and total process CPU by 7.3-9.6%.
+- **Bit-exact native morph-target vertex blending (`sub_82375330`):** Replaced the hot morph-target blending loop with bit-exact native C++ (verified across 7 scripted fights / 51,609 frames, 0 mismatches), cutting worker CPU cycles by 7.1-13.4%, total process CPU by 3.1-5.4%, and worker wait p99 by 16.7-28.6%.
+- **Profile-Guided Optimization (PGO):** Refreshed the LLVM 23.1.4 PGO profile (`pgo/doa4.profdata`) for `0.4.28`.
+
+### Fixed
+- **DOA3 and DOA2U shadows, glass reflections, and water reflections:** Mapped DOA2U/DOA3 `shader_type == 2` submeshes to reflection VS mode 1 (`0x821C9C60`) in `sub_82474818` and redirected missing Section 2/3 reflection streams and legacy DOA3 extruded stencil-prism Section 4 meshes in `sub_82354160`, restoring proper cast shadows, glass reflections, and water reflections across all existing DOA3 and DOA2U costumes with zero re-import.
+- **Extras costume reflections and shadows (Kokoro kimonos `hak03`/`hak08`, Helena opera dress `hel03`, Christie cutscene costume `cri05`):** Added Christie `cri05` reflection/shadow copies (`chrthree.afs` 64/65) and slim copy hardening (special thanks to **Moonalesca (Moon)** for PR #31), upgraded all four Extras costumes to `kSlimV2` (`4000/2500` targets with global seam welding, joint overlap, and covered-skin tuck), removed floating torso-welded eyeballs, fixed Kokoro's disembodied T-pose forearms, and rigged Kokoro's outer kimono skirt to hips (`0x9002`).
+- **Kyoto in Bloom (Day & Night) water reflections:** Lifted retail DOA4's 5-character framerate throttle inside `sub_82616768` / `sub_82629398` (restoring exact guest bytes on return) so all matchups render full canal water reflections.
+- **DOA2U and DOA3 Story Mode / facial expression closed-eye bug:** Sanitizes legacy DOA2U/DOA3 `APA[1]` `req >= 100` eye expression mappings that closed upper eyelids (`>= 45%` of blink, affecting 53 heads across Kasumi, Ayane, Ein, Hayate, and Tina) back to neutral open eyes at model load while preserving normal blinks, winks, and open-eyed expressions.
+- **Keyboard control bindings (issue #56):** Handled multi-key defaults, validated keyboard binds, and allowed binding standalone left/right modifier keys and NumpadPeriod (`rexglue-sdk` `e9133f30`).
+- **Intermittent online start-up desync (`0x834C2020` / `stage_HazardBodyPoolT30`):** Zeroed all non-preserved 64-bit guest thread registers (`r0-r31`, `ctr`, `reserved`, `f0-f31`) at `xstart` and `XapiThreadStartup` so uninitialized upper bytes of `PPCRegister` (host heap garbage left by `union Register` aggregate zero-init) can no longer spill through the CRT stack into `.data` and desync online matches (`0/31` dirty boots vs `2/30` baseline).
+
+## 0.4.27 (2026-12-11)
+
+### Added
+- **Offline Easy difficulty:** Enabled DOA4's Easy difficulty across all five offline Game Settings screens (Story, Time Attack, Survival, Team Battle, Versus) in all 8 languages, backed by a dedicated beginner-friendly AI behavior table and gentler per-mode difficulty curves while supporting Story and Time Attack character/costume unlocks (Normal, Hard, Very Hard, and online play are unchanged).
+- **Original Chrome Blade app icon:** Replaced the application icon with an original vector Chrome Blade emblem (`assets/doa4.ico` / `assets/doa4_icon_512.png`).
+
+### Improved
+- **DOA ONLINE P2P against symmetric-NAT peers:** The room carrier now learns a peer's observed source port when an authenticated direct probe arrives from a different port on that member's server-reported IP while on relay (preserving the learned port across room roster updates and leaving active direct paths untouched), enabling direct P2P instead of relay when symmetric-NAT / tethered players match against open, full-cone, or port-forwarded peers.
+- **GPU upload hoisting by segment (`rexglue-sdk` `bbbee9d1`):** Batches mid-frame shared-memory GPU copies into 4-5 hazard-tracked segment starts per frame while preserving request-time CPU captures, cutting steady-state GPU frame time by 41-62% (`tag_b` 2.45 -> 0.94 ms, `single_savanna` 1.65 -> 0.97 ms) without stale-hair artefacts.
+- **GPU-thread CPU overhead (`rexglue-sdk` `962db0de`, `a2d7a9a5`):** Batched 2-frame watch-ahead page protection with a lockless no-upload fast path, added a kernel-watched guest `IM_LOAD` shader cache, per-fetch texture-key caching, and bulk plain-register copies - reducing GPU-thread CPU cycles by ~21% on top of upload hoisting (~30-33% cumulative).
+- **Soft physical write-watch & `PageEntry` Windows ABI fix (`rexglue-sdk` `aa336705`, `4b3d4865`, `dfe27dd7`):** Fixed a 64-bit bitfield overflow in `PageEntry` that dropped cheap-protect's host-writable mark on Windows/Proton, enabled cheap-protect by default, and ported `soft_physical_watch` - cutting title `VirtualProtect` calls by 96.6-99.6% and worker CPU cycles by 4-8% (with projected ~2.6-2.7 ms/frame savings on Proton heavy stages).
+- **Direct GPU-thread Present (`rexglue-sdk` `36f1b61d`..`210e5889`):** Presents directly from the command-processor thread when no visible overlay is drawing (ignoring invisible registered dialogs such as the idle achievement toast), cutting `swap -> Present` hand-off by ~0.10 ms (hand-offs >0.5 ms down 92%: 117 -> 9) for ~1.2 ms lower offline pad-to-Present latency vs `0.3.10` (`19.16 / 19.89 / 20.47 ms`).
+- **Recompiler register-local codegen (`ctr`/`cr`/`xer`/`reserved_as_local`):** Regenerated all 23,755 guest functions after auditing every hook and register read, cutting worker CPU cycles by 12-18%, main-thread CPU cycles by 6-12%, and executable size by 8.2% (`48.68 -> 44.69 MB`) with 0 digest mismatches across all 7 scripted fights.
+- **Profile-Guided Optimization (PGO):** Refreshed the LLVM 23.1.4 PGO profile (`pgo/doa4.profdata`) for `0.4.27` (on top of the new codegen, SDK optimizations, Easy mode, and app icon), cutting process CPU time by 4.3-8.5%, GPU-thread CPU time by 8.0-13.3%, and executable size by a further 1.4% (`44.70 -> 44.05 MB`) with 0 digest mismatches and clean D3D12 debug-layer validation.
+
+### Fixed
+- **DOA ONLINE host migration (rooms no longer disband when host leaves or drops):** Kept multi-player rooms alive across both clean host departures and host timeouts/crashes while preserving UDP direct/relay connections, custom costume catalogs, and in-progress spectated matches. The game's promoted host now claims the existing room in place via `ROOM_CLAIM` (with retry handling and clean fallback) so remaining players stay together in the lobby instead of being booted back to the avatar screen.
+- **Asleep-monitor / headless CPU spin (`rexglue-sdk` `483e206f`):** Paced `DXGI UI Tick` when `WaitForVBlank` returns immediately while displays are asleep or headless, cutting UI-tick thread CPU by 99.8% (saving a full CPU core) while preserving normal vblank waits on awake monitors.
+
+### Performance Benchmark (0.4.26 -> 0.4.27)
+Headless, muted interleaved A/B benchmark of the shipped Windows x64 releases (`2` pairs per script, `DOA4_RP=off`, `DOA4_GX=timing`, steady-state mean):
+
+| Script | GPU Frame Time | GPU Upload | GPU Thread CPU | Process CPU | Worker Threads |
+|---|---:|---:|---:|---:|---:|
+| **`tag_b`** | `2.49 -> 0.94 ms` (**-62.4%**) | `1.39 -> 0.10 ms` (**-92.5%**) | `2.84 -> 2.21 ms` (**-22.0%**) | `11.40 -> 9.49 ms` (**-16.8%**) | `-17.9%` cycles |
+| **`single_savanna`** | `1.59 -> 0.93 ms` (**-41.9%**) | `0.59 -> 0.06 ms` (**-89.1%**) | `2.82 -> 2.15 ms` (**-23.7%**) | `9.61 -> 7.59 ms` (**-21.0%**) | `-19.2%` cycles |
+| **`single_playground`** | `3.92 -> 1.16 ms` (**-70.3%**) | `2.12 -> 0.17 ms` (**-92.0%**) | `3.90 -> 2.99 ms` (**-23.3%**) | `13.10 -> 10.51 ms` (**-19.8%**) | `-26.4%` cycles |
+
+- **Binary & package size:** `dead_or_alive_4.exe` `48.22 -> 44.12 MB` (**-8.5%**); Windows release `.zip` `24.36 -> 23.44 MB` (**-3.8%**).
+- **Determinism:** 100% bit-identical `game_obj` and `netmatch` digests across all 22,545 measured frames (`tag_b`: 7,739; `single_savanna`: 7,573; `single_playground`: 7,233; 0 mismatches).
+
+## 0.4.26 (2026-12-10)
+
+### Added
+- **Ultrawide (`21:9` / `32:9`) & skippable story endings (PR #33, Moonalesca):** Added `21:9` and `32:9` aspect ratio options in Esc -> Game (with live hitbox viewport alignment and edge-to-edge HUD backdrop gradients) and a live **Skip story endings on first playthrough** toggle.
+- **PlayStation, Nintendo Switch, and Steam Controller button prompts (PR #34 & PR #38, Moonalesca):** Added **PlayStation (DualShock 4 colours)**, **PlayStation (DualSense white)**, **Nintendo Switch**, and **Steam Controller** prompt styles in Esc -> Controls via an in-memory `spr.afs` overlay. Prompts automatically match your connected controller at startup until you choose a style manually, and Sparring Command List `F`/`P`/`K` balls stay cleanly separated from controller icons with retail colour coding.
+- **Mute BGM toggle:** Added a **Mute BGM** toggle beside Volume in Esc -> Game that mutes background music only while leaving SFX and character voices intact.
+- **Two-way Age sync:** Synced the Esc -> Extras **Age** slider (`1-99`) with the in-game Options **Age** setting (`13-99`) so both always stay aligned.
+- **Collapsible Esc menu sections & Star on GitHub button:** Added collapsible groups across the Game, Controls, and Extras tabs with automatic window resizing on expand, plus a non-intrusive **Star on GitHub** button in the Esc menu footer.
+
+### Fixed
+- **3P/4P online Tag Battle spectator crash:** Guarded the Tag partner-change check (`sub_82305728`) and pad-to-action translator (`sub_822F0098`) against unassigned spectator pad-config IDs (`0xFF`) so pressing buttons while spectating a 3-player or 4-player online Tag match no longer crashes the game.
+- **Free Camera pause timer & Battle Viewer replay pause:** Freezing gameplay in Free Camera now also freezes the match round timer, round-transition countdowns, and Battle Viewer replay playback (while keeping `+1` frame step working in sync).
+
+### Improved
+- **Profile-Guided Optimization (PGO):** Refreshed the LLVM 23.1.4 PGO profile (`pgo/doa4.profdata`) for `0.4.26`.
+
+### Credits
+- Special thanks to **Moonalesca (Moon)** for PR #33 (ultrawide & skippable story endings), PR #34 (PlayStation & Nintendo Switch button prompts), and PR #38 (Steam Controller button prompts)!
+
+## 0.4.25 (2026-12-09)
+
+### Added
+- **Jann Lee Taunt 3 (`88 F+P+K` / `8a`):** Restored Jann Lee's retail CPU-only taunt (move `0x131`) to his base kit as **Taunt 3**, added to his Command List and Command Training without replacing any existing taunts.
+- **Time Attack (Tag) - All Stages:** Native DOA4 stage-pool prompt for Tag Time Attack with all 16 stages, dedicated World Ranking views (`Y` toggle), and a separate offline local PB leaderboard in Records.
+- **Selectable lower-tier & Story stage variants:** Press Up/Down on Stage Select to pick lower tiers of multi-tier stages (with preview camera orbits and tier badges) as well as Story burning variants for DOATEC Great Hall and Tritower Heliport (including Random Select support).
+- **Portable default layout & zip-based Windows updater:** Defaults saves and game files beside the executable with a first-launch merge prompt for legacy folders, and switches Windows in-game updates to zip-based staging.
+- **Linux in-game Check for Updates & self-updater:** Native Linux release downloads, tar extraction, and rollback-safe executable/symlink swaps.
+- **Editable offline local player name (`doa4_player_name`):** Customize your local offline display name in the menu.
+
+### Fixed
+- **DOA ONLINE spectator smoothness under packet loss:** Added staggered spectator resends, ring-stall skip recovery, and late-rewind guards.
+- **Alpha-152 Tag character select:** Fixed P2 and P4 preview rendering when selecting Alpha-152 in Tag Battle.
+
+### Improved
+- **Profile-Guided Optimization (PGO):** Refreshed the LLVM 23.1.4 PGO profile (`pgo/doa4.profdata`) for `0.4.25`.
+
+## 0.4.24 (2026-12-08)
+
+### Holiday Event
+- **10,000 bonus Zack Cash:** Sign in to DOA ONLINE during the Holiday Event (active through January 8, 2027) to receive a **10,000 Zack Cash** holiday gift.
+- **Free Winter Wonderland lobby:** Claim the **Winter Wonderland** lobby for free at Zack's Shop (if you already own Winter Wonderland, Nikki lets you pick another lobby of your choice instead).
+- **2x Zack Cash rewards from online play:** Earn **2x (200%) Zack Cash** rewards from DOA ONLINE matches and room play.
+
+### Added
+- **Free-roam camera mode (`F1` or `L3 + R3`, Esc -> Controls -> Free Camera):** Offline-only 3D fly camera with full noclip through walls, floors, and stage transitions (such as flying down to the lower Temple tier), native pause (`Start` / `P`), +1 frame step (`Y` / `.`), `0.25x` / `0.50x` / `1x` / `2x` speed tiers (`D-Pad Left/Right` or `-` / `=`), `4x` speed boost (`A` / `Shift`), full-quality photo capture (`X` / `F12`), clean-view 2D HUD toggle (`L3` / `U`), toggleable on-screen controls HUD (`B` / `H`), adjustable look sensitivity slider, and remappable controller/keyboard bindings in the Controls tab. Strictly disabled during online play.
+- **Jitter-aware DOA ONLINE room Auto delay (`1-10` frames):** Uses 25-sample p90 RTT tracking for room Auto delay selection (extended up to 10 frames), previews jitter-aware Auto delay in the UI, and removes the match-box border for a cleaner HUD.
+
+### Fixed
+- **Deterministic worker lanes in DOA ONLINE rooms:** Runs deterministic worker-lane scheduling during online room matches to prevent multi-thread divergence.
+- **Tag spectator stage-tier and hazard sync:** Syncs stage tier and hazards in the Tag spectator relay trailer so spectators stay aligned across multi-tier transitions.
+- **Setup `--game_data_root` override & costume pointer guard (issue #48):** Overrides `--game_data_root` at runtime, rejects all non-`kOk` game-files verdicts cleanly, and guards costume table pointers.
+
+### Improved
+- **Profile-Guided Optimization (PGO):** Refreshed the LLVM 23.1.4 PGO profile (`pgo/doa4.profdata`) for `0.4.24`.
+
+## 0.4.23 (2026-12-07)
+
+### Added
+- **Live hitbox / hurtbox overlay (`F10` or Esc -> Game tab):** Toggleable local-only overlay that draws live 3D hurtboxes (yellow) and active hitboxes (red) during matches, automatically hiding on menus and pause screens. Strictly read-only on guest memory and host-only so other players in online matches or lobbies never see it.
+
+### Fixed
+- **Missing or low-volume character voices and music in XMA1 streams:** Fixed ReXGlue's XMA1 decoder (`XmaContext`) handling of 15-bit frame headers split across 2 KB packet boundaries so voice and music packets are no longer dropped mid-session.
+- **Avatar Lobby chat & lobby name keyboard prompt:** Fixed `XamInputGetKeystrokeEx` to return `X_ERROR_DEVICE_NOT_CONNECTED` for keyboard-only queries when keyboard passthrough is disabled, restoring the `XamShowKeyboardUI` prompt when holding X in Avatar Lobby or entering a lobby name.
+- **Bloom grid artifacts at high resolution scaling (issue #45):** Ported Xenia Canary's `draw_resolution_scale_threshold` for host render targets (D3D12 and Vulkan) and defaulted it to `320` for DOA4 so low-resolution bloom passes render cleanly at native scale without grid artifacts.
+- **Tag-in softlock on multi-tier stages (`All stages in Tag battle`):** Cleared stale stage-fall and stage-transition state (`0x83033B94`, `0x831019EC`, `0x831019F1`, `0x83101660`) for the entering side in `sub_8250A7B0` so incoming tag partners no longer freeze mid-entry with the round timer and pause menu locked on non-Tag stages such as DOATEC Great Hall.
+- **Randomly dropped hit SFX, pain voices, and announcer lines:** Fixed ReXGlue's `ObjectTable::ResolveObject` to validate a sentinel in `X_DISPATCH_HEADER::wait_list_flink` for guest-owned kernel objects, so inline `X_KEVENT` stop-notification structs reused by XACT no longer inherit a stale signaled state from a finished cue and destroy new voices 0 ms after starting.
+
+## 0.4.22 (2026-12-06)
+
+### Added
+- **Ready-to-download Linux x86-64 release (`DOA4-alpha-v0.4.22-Linux-x64.tar.gz`) with Windows-Linux cross-play:** Every release now ships a portable Linux x86-64 archive built on Ubuntu 22.04 (compatible with Ubuntu 22.04+, Debian 12+, SteamOS / Steam Deck, Fedora, and Arch) alongside the Windows zip, with bundled runtime libraries and full cross-play with Windows in both DOA ONLINE and Direct Netplay.
+
+### Fixed
+- **Lobby costume list overflow (PR #37, Moonalesca):** Reduced the windowed costume list from 15 rows to 13 rows so it stays cleanly inside the character preview frame.
+- **Clang 18 `select_window` range check (PR #35, Moonalesca):** `GameId` now reads from a lookup table so Clang 18 cannot fold the bounds check into the index calculation.
+- **Game files verification & startup crash guard (issue #39):** Verify `default.xex` SHA-1 when launched with `--game_data_root` and guard `CaptureRetailCostumeMax` pointers.
+- **Setup screen clarity (issue #41):** Added "or" between the ISO and folder source buttons and passed per-game ISO dialog titles.
+- **Linux updater SHA-256 build:** Replaced the removed `picosha2` header with the built-in portable SHA-256 implementation so Linux builds compile cleanly.
+
+### Credits
+- Special thanks to **Moonalesca (Moon)** for PR #35 and PR #37!
+
+## 0.4.21 (2026-12-06)
+
+### Fixed
+- **Post-match D3D12 device-lost crash on stale texture descriptors:** Added a `D3DDevice_SetTexture` descriptor guard (`[doa4][TEXGUARD]`) that rejects stale or overwritten `D3DTexture` pointers before bind-count mutation or GPU submission, and hardened ReXGlue's `TextureCache` to reject invalid 1D/3D/Cube fetch constant flags, 0-byte-per-block formats, and textures whose base or mip footprint exceeds the 512 MB Xbox 360 physical address space.
+
+## 0.4.2 (2026-12-06)
+
+> **Updating from 0.4.0 or earlier:** Players still on `0.4.0` or older must manually download `DOA4-alpha-v0.4.2-Windows-x64.zip` from GitHub Releases and extract it over their existing game folder (the old `rexruntime.dll` can be deleted). Players already on `0.4.1` can update automatically via **Check for Updates** in the Online tab.
+
+### Fixed
+- **VSync off, 120/240 FPS unlocked frame rate, and intro movie / attract scenes:** Split host presentation VSync (`gpu.present_vsync`, default off) from the Xbox 360 60 Hz guest vblank clock (`gpu.vsync`, default on) and updated the `present_vsync` setting alias. Unchecking VSync in the Esc menu (or enabling 120/240 FPS / Unlocked) no longer uncaps the guest simulation clock to 200-600+ FPS, fixing runaway game speed, broken 120+ FPS prediction, and broken opening movie / intro attract scenes.
+- **DXGI waitable swapchain scope:** Enabled `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` (`SetMaximumFrameLatency(1)`) only when host VSync is active at 60 FPS, keeping immediate tearing presentation clean at 120/240 FPS and VSync-off.
+
+### Improved
+- **Profile-Guided Optimization (PGO):** Added a fresh LLVM 23.1.4 PGO profile (`pgo/doa4.profdata`) trained on ReXGlue v0.13.0 for `0.4.2`.
+
+### Notes
+- **Extended FPS (120 / 240 / Unlocked) & render scale:** Some high render/resolution scale combinations (such as 4x) intentionally stand down to 60 FPS by design whenever the GPU does not have enough headroom inside the 16.67 ms 60 Hz budget, protecting game speed. Use 1x-3x resolution scale for 120/240 FPS in fights (menus stay at 60 FPS by design).
+
+## 0.4.1 (2026-12-05)
+
+### New
+- **ReXGlue v0.13.0 runtime upgrade & codegen optimizations:** Upgraded from ReXGlue v0.8.0 to ReXGlue v0.13.0 with modular runtime DLLs, manifest-driven in-app updater (`SHA256SUMS.txt`), `dirty_blocks_` frame-end GPU optimization, ported `gpu_submit_snapshot`, and regenerated PowerPC codegen that removes over 3,000 redundant FP flush-mode toggles from prologue/epilogue loads and stores.
+- **5.8x faster DOA2U costume importer (`DOA2U-importer-0d0bec27f184.zip`):** Vectorized NumPy texture decoding, persistent conversion worker pool, in-process AFS extraction, skeleton/machine caching, and faster neutral-fit refinement cut full cold imports (255 costumes) from **9m 42s to 1m 40s** (-82.8%) and warm re-imports from **~26s to 6.4s** (-75.5%) with 100% byte-identical output.
+- **Per-character `RANDOM` costume slot:** Every character's costume list (main select and in-room `< RANDOM >` quick picker) now ends with a `RANDOM` option that rolls from all unlocked and installed costumes (including retail and DOA2U hairstyles, preserving Leon's original DOA2U glasses on `leo03`/`leo04`/`leo06` and respecting DOA2U underwear confirm buttons), stays spoiler-free until match load, and re-rolls automatically on offline Versus **Fight Again** rematches.
+
+### Fixed & Improved
+- **Lower frame latency & GPU/CPU overhead:** Added DXGI waitable swapchain (`SetMaximumFrameLatency(1)`), persistent fence event for unlocked FPS, Windows `REX_CHEAP_PHYSICAL_PROTECT=1` default (opt out with `0`), command processor `WAIT_REG_MEM`/`NOP`/`MEM_WRITE` fast paths, presenter frame-time clamping, trimmed guest/middleware idle waits, and native soft-body collision optimization. Also added opt-in `doa4_low_latency_sync` and `doa4_disable_native_msaa` cvars.
+- **XMA audio fixes:** Fixed XMA loop end offset, input buffer wrap handling, sub-packet bit-offset clamping, lockstep ring buffering, and removed XMA lock/unlock log spam.
+- **DOA ONLINE & costume/move-guard hardening:** Fixed online match input/delay hooks (`sub_8242F558`), spectator XZ convergence, command buffer pre-reserve, unconditional DOA2U `swap_lock` protection + chain bounds, move-guard validation, and costume slot edge cases.
+
+### Performance Benchmark (`0.4.1` vs `0.4.0`)
+Measured head-to-head on a quiet PC (`single.txt` 6,994-frame scripted fight, 2x render scale, warm shader caches, 2 repeats each, `0.4.1` non-PGO vs shipped `0.4.0` PGO):
+- **GPU frame time (2x VSync On):** `6.99 ms` -> **`2.54 ms`** (**-63.7%**; draw `-36.4%`, resolve `-96.1%`)
+- **GPU thread CPU:** `3.14 ms/f` -> **`2.46 ms/f`** (**-21.6%**) with **-23.1%** fewer GPU submissions per 600 frames
+- **Total CPU time:** `92.84 s` -> **`71.76 s`** (**-22.7%**, `-10.3%` main-thread fight cycles)
+- **Peak RAM (RSS):** `1,020 MB` -> **`862 MB`** (**-15.5%**, -159 MB; `-19.4%` / -207 MB with VSync Off)
 
 ## 0.4.0 (2026-12-05)
 
 ### New
+- **Unlocked frame rate (120 / 240 FPS):** Added a **Frame rate** option in the Esc menu's **Graphics** tab (with live predicted presentation, 4-bone skinning and shadow prediction, adaptive `BudgetGuard`, and an `F7` presented FPS readout). Works in offline play and DOA4 Online PC netplay sessions (available up to 3x resolution scale; 4x cleanly stands down to 60 FPS).
 - **Custom costumes in DOA ONLINE rooms:** Colour costumes, DOAX2 swimsuits, DOA2U outfits (including hairstyles, underwear variants, and accessories), and unlocked Extras costumes now work across all DOA ONLINE room modes (Single, Survival, Team, Tournament, Tag, Spectators, and the in-room quick Change Character picker).
 - **Per-player costume catalog sync (`kProto = 2`):** Players exchange compact costume catalogs over the server before room membership updates, so anyone who owns the same custom costume renders it regardless of install order while players without it seamlessly see COS. 1 without dummy slots or desyncs.
 - **Mixed-match scene RNG synchronization:** When any active fighter wears a non-retail costume in a DOA ONLINE room, the scene generator is deterministically resynchronized on every fight step while retail-only matches remain byte-identical.
+- **Post-match fighter ready-up / back-out confirmation in DOA ONLINE rooms:** Both fighters now confirm ready-up (or back out) between matches with a 15-second countdown and HUD icons so AFK players no longer stall the room.
+- **Spectator camera icon toggle:** Press the controller **Back** button while spectating in a DOA ONLINE room to toggle the spectator camera icon.
+
+### Fixed
+- **DOA ONLINE avatar lobby chat:** Implemented `XUserMuteListQuery` (`XLIVEBASE 0x0005800E`), fixing typing/sending and receiving chat messages in DOA ONLINE avatar lobbies.
+- **DOA2U costume importer crash with system Python 3.12 installed (#30):** Isolated all conversion worker and step subprocesses (`-X utf8 -E -s -B`) so a system Python 3.12 installation's Windows Registry `PythonPath` can no longer break the bundled Python's `ctypes`/`numpy` import (`DOA2U-importer-49481d58de5b.zip`).
+- **Remote player leave / lobby disconnect bug in DOA ONLINE rooms:** Players no longer get kicked out of their own room or crash the lobby when another member leaves.
+- **Server display name filter:** Tightened server-side name filtering against slurs, lookalike characters, and bypasses.
 
 ## 0.3.10 (2026-12-04)
 

@@ -83,6 +83,8 @@ import time
 from . import (DATA_DIR, LOCKED, NO_SPACE, NO_WRITE, OTHER, READ_ERROR, ImportRefused, convert, library, load_data, reuse,
                sources, split, templates)
 
+_DEFAULT_CONVERT = convert.convert
+
 GAME_IMAGE = "dead_or_alive_4.exe"          # release_stage.py:34; tasklist's image name
 POSIX_NAME = "dead_or_alive_4"              # CMakeLists.txt:133-135 (native Linux); Wine's comm cuts the .exe too
 CHECK_TIMEOUT = 30
@@ -91,6 +93,12 @@ DEFAULT_EXPECTED = os.path.join(DATA_DIR, "expected_outputs.json")
 CANNOT_TELL = "cannot tell whether DOA4 is running"
 CLOSE_FIRST = "close DOA4 first"
 HELD = "DOA4 or another program has a file in it open"
+_PROCESS_CFG_POLICY = 7  # ProcessControlFlowGuardPolicy (winnt.h)
+CFG_REFUSAL = (
+    "Windows Control Flow Guard (CFG) is enabled for this Python process, which conflicts with the importer's "
+    "emulator (0xC0000409); turn CFG off for this python.exe in Windows Security "
+    "(Exploit protection -> Program settings)"
+)
 XBE_ERRORS = (ValueError, struct.error, IndexError)
 RENAME_CHECK = re.compile(r"doa2u\.rename-check-(\d{8}-\d{6})(?:-(\d+))?\Z")
 GUARDS = {"nt": "the DOA4 process check (tasklist) and the rename round trip of costumes/doa2u (any open handle "
@@ -156,6 +164,31 @@ def default_game_running(system=None) -> bool:
     if p.returncode != 0:
         raise ImportRefused(CANNOT_TELL, "exit %d" % p.returncode)
     return any(needle in line for line in (p.stdout or "").lower().splitlines())
+
+
+def default_cfg_enabled(system=None) -> bool:
+    """True when Windows Control Flow Guard (CFG) is active on the current process (issue #57).
+    Unicorn's non-unwinding setjmp/longjmp fast-fails with 0xC0000409 when CFG is forced on."""
+    if (os.name if system is None else system) != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.GetProcessMitigationPolicy.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t
+        ]
+        k32.GetProcessMitigationPolicy.restype = wintypes.BOOL
+        flags = wintypes.DWORD(0)
+        if not k32.GetProcessMitigationPolicy(
+            k32.GetCurrentProcess(), _PROCESS_CFG_POLICY, ctypes.byref(flags), ctypes.sizeof(flags)
+        ):
+            return False
+        return bool(flags.value & 1)
+    except (AttributeError, OSError):
+        return False
 
 
 # --------------------------------------------------------------------------------------------- file system seams
@@ -313,6 +346,10 @@ class _Run:
         if self.game_running():
             raise ImportRefused(CLOSE_FIRST, "%s is running" % GAME_IMAGE)
 
+    def cfg_check(self):
+        if default_cfg_enabled():
+            raise ImportRefused(sys.executable, CFG_REFUSAL)
+
     # 3
     def leftovers(self):
         for path, want in ((self.N, "folder"), (self.C, "folder"), (self.M, "file")):
@@ -468,12 +505,22 @@ class _Run:
             context = self.reuse_context()
             if context is not None:
                 extra["reuse"] = context
-        for route, chosen in (("editor", editor), ("pivot", pivot)):
-            self.say("converting %d recipes (%s route) into %s" % (len(chosen), route, os.path.join(self.cache, route)))
-            self.reports[route] = self.convert_fn(
-                chosen, engine_dir=self.engine, cache_dir=os.path.join(self.cache, route), game_dir=self.game,
-                doa2u_dir=self.doa2u, source_executable=self.xbe, expected=self.expected, left_out=left_out,
-                route=route, alternate_assets=alternates, solid_assets=solids, **extra)
+        if self.convert_fn is _DEFAULT_CONVERT and self.convert_fn is convert.convert:
+            for route, chosen in (("editor", editor), ("pivot", pivot)):
+                self.say("converting %d recipes (%s route) into %s"
+                         % (len(chosen), route, os.path.join(self.cache, route)))
+            self.reports = convert.convert_routes(
+                {"editor": editor, "pivot": pivot}, engine_dir=self.engine, cache_root=self.cache,
+                game_dir=self.game, doa2u_dir=self.doa2u, source_executable=self.xbe, expected=self.expected,
+                left_out=left_out, alternate_assets=alternates, solid_assets=solids, **extra)
+        else:
+            for route, chosen in (("editor", editor), ("pivot", pivot)):
+                self.say("converting %d recipes (%s route) into %s"
+                         % (len(chosen), route, os.path.join(self.cache, route)))
+                self.reports[route] = self.convert_fn(
+                    chosen, engine_dir=self.engine, cache_dir=os.path.join(self.cache, route), game_dir=self.game,
+                    doa2u_dir=self.doa2u, source_executable=self.xbe, expected=self.expected, left_out=left_out,
+                    route=route, alternate_assets=alternates, solid_assets=solids, **extra)
 
     def reuse_context(self):
         """One-pick Task 2 (R1, R2), --from-game only: the key inputs, read once for the run and shared by both convert
@@ -648,6 +695,8 @@ class _Run:
             raise ImportRefused(self.ud, "the import stopped while %s (%s)" % (self.step, e)) from e
 
     def locked_steps(self):
+        self.step = "checking Windows Control Flow Guard (CFG)"
+        self.cfg_check()
         self.step = "handling the leftover states"
         self.leftovers()
         if self.from_game:

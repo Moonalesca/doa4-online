@@ -61,7 +61,7 @@ int main(int argc, char** argv) {
   CHECK(ReadAll(paths[1], header));
   CHECK(ReadAll(paths[2], census));
 
-  // The registered starts: every row "{ 0xADDR, name }," of init.cpp's PPCFuncMappings.
+  // The registered starts: every row "{ 0xADDR, name }," of init.cpp's kPPCFuncMappings.
   std::set<uint32_t> starts;
   {
     std::istringstream in(init);
@@ -72,11 +72,22 @@ int main(int argc, char** argv) {
       starts.insert(uint32_t(std::stoul(line.substr(at + 2, 10), nullptr, 16)));
     }
   }
-  CHECK(starts.size() == 23909u);  // the parse is not vacuous: the tree's row count (round 5 census)
+  CHECK(starts.size() == 23981u);  // v0.13.0 codegen (with GapFill): 23981 registered starts
   CHECK(starts.count(0x824B1E30u) == 1 && starts.count(0x824B1E60u) == 1);  // two known neighbours of a member
 
-  const uint64_t base = Define(header, "REX_CODE_BASE");
-  const uint64_t size = Define(header, "REX_CODE_SIZE");
+  // In v0.13.0, dead_or_alive_4_init.h includes dead_or_alive_4_pch.h which defines REX_CODE_BASE/SIZE.
+  uint64_t base = Define(header, "REX_CODE_BASE");
+  uint64_t size = Define(header, "REX_CODE_SIZE");
+  if (base == 0 || size == 0) {
+    std::string pch_path = paths[1];
+    const size_t slash = pch_path.find_last_of("/\\");
+    pch_path = (slash == std::string::npos ? std::string() : pch_path.substr(0, slash + 1)) + "dead_or_alive_4_pch.h";
+    std::string pch;
+    if (ReadAll(pch_path.c_str(), pch)) {
+      base = Define(pch, "REX_CODE_BASE");
+      size = Define(pch, "REX_CODE_SIZE");
+    }
+  }
   CHECK(base == 0x822F0000u && size == 0x874944u);
 
   // The census rows: "0xADDR 0xSIZE registered|left-out", '#' lines are comments.
@@ -104,11 +115,11 @@ int main(int argc, char** argv) {
 
   // Sorted, no address twice.
   for (size_t i = 1; i < kGapAddresses.size(); ++i) CHECK(kGapAddresses[i - 1] < kGapAddresses[i]);
-  // In the code section, 4-aligned, not a registered start, not a census row left out.
+  // In the code section, 4-aligned, covered by v0.13.0 GapFill (RegisterGap skips already-registered entries), not left out.
   for (uint32_t a : kGapAddresses) {
     CHECK(a >= base && a < base + size);
     CHECK((a & 3u) == 0);
-    CHECK(starts.count(a) == 0);
+    CHECK(starts.count(a) == 1);
     CHECK(left_out.count(a) == 0);
   }
   // Equal to the census's registered rows, in order.

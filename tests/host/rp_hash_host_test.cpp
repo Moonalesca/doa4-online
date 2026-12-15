@@ -1526,6 +1526,14 @@ void TestOnline() {
   h::Start(s_online, "", log, {}, true, ud);
   CHECK(logs == Lines({"[doa4][RP] fight hash: retail on session off"}));
   CHECK(fs::exists(file) && ReadAll(file).empty());
+  const fs::path prev_file = ud / "online" / "rp_fight_hash.prev.txt";
+  CHECK(fs::exists(prev_file) && ReadAll(prev_file) == "stale\nh 1 1 0 0 0 0\n");
+  // Relaunching while rp_fight_hash.txt is still empty (0 bytes) must NOT clobber rp_fight_hash.prev.txt.
+  h::StopForTest();
+  logs.clear();
+  h::Start(s_online, "", log, {}, true, ud);
+  CHECK(fs::exists(file) && ReadAll(file).empty());
+  CHECK(fs::exists(prev_file) && ReadAll(prev_file) == "stale\nh 1 1 0 0 0 0\n");
   if (uint8_t* base = GuestSpace()) h::OnReseed(kGen, 1, kFight, base);
   const std::string written = ReadAll(file);
   CHECK(written.rfind("regions ", 0) == 0 && written.find("\nh 1 ") != std::string::npos);

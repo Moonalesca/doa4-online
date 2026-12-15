@@ -12,7 +12,7 @@
 namespace doa4::np::gekko {
 // Receive is called at most this many times per Update (Task 7, carry 3a); the rest stay queued for the next Update.
 inline constexpr int kMaxReceivePerUpdate = 256;
-struct Config { int num_players = 2; int local_slot = 0; uint8_t delay = 2; };
+struct Config { int num_players = 2; int local_slot = 0; uint8_t delay = 2; uint8_t prediction_window = 0; };
 struct SessionEvent { enum Kind : uint8_t { kStarted, kDesync, kDisconnected } kind; int32_t frame = 0; uint32_t local = 0, remote = 0; };
 struct NetStats { float ping_ms = 0, jitter_ms = 0, kb_sent = 0, kb_received = 0; };
 
@@ -38,6 +38,17 @@ class Session {
   // link that loses a payload this runs ahead of GekkoNet until the gap is resent. Only well-formed Inputs payloads
   // are read, but UNAUTHENTICATED (read before GekkoNet checks the magic): display and diagnostics only.
   int32_t last_remote_input_frame() const;
+  // Active per-frame prediction window (clamped to Config::prediction_window). Starts at 0 when prediction_window > 0
+  // so menus/loading run in exact lockstep until the caller raises it during active fights.
+  void SetPredictionWindow(uint8_t window);
+  // Dynamically update local input delay (clamped to 0..8). Used in rollback mode to raise delay to RTT-safe lockstep
+  // outside fights and restore the configured fight delay on fight entry.
+  void SetLocalDelay(uint8_t delay);
+  uint8_t local_delay() const;
+  // Last sequentially received frame GekkoNet has filed from the remote peer, or -1 before the first.
+  int32_t remote_received_frame() const;
+  // True when Poll() filed a mispredicted remote input whose rollback has not yet been emitted by Update().
+  bool rollback_pending() const;
   std::vector<exec::Event> Update();               // one gekko_update_session, converted
   std::vector<SessionEvent> TakeSessionEvents();   // since the last call
   // One gekko_network_poll: receives, and sends what GekkoNet has queued, without advancing (no game event). GekkoNet

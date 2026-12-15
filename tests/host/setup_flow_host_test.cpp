@@ -113,6 +113,35 @@ static void TestImageHappyPath() {
   CHECK(flow.progress().done == 7 * kGB / 2 && flow.progress().total == 7 * kGB);
 }
 
+static void TestDefaultExtractDir() {
+  // Non-empty default_extract_dir overrides <iso_dir>/DOA4.
+  {
+    Fake f;
+    f.isos = {fs::path("/isos/doa4.iso")};
+    Effects fx = f.Make();
+    fx.default_extract_dir = fs::path("/games/DOA4/game");
+    Flow flow(std::move(fx));
+    flow.ChooseImage();
+    CHECK(flow.stage() == Stage::kTarget);
+    CHECK(flow.target() == fs::path("/games/DOA4/game"));
+    CHECK(flow.CanExtract());
+    flow.Extract();
+    CHECK(flow.stage() == Stage::kFinished);
+    CHECK(f.done == std::vector<fs::path>{fs::path("/games/DOA4/game")});
+  }
+  // Empty default_extract_dir falls back to iso.parent_path() / "DOA4".
+  {
+    Fake f;
+    f.isos = {fs::path("/isos/doa4.iso")};
+    Effects fx = f.Make();
+    CHECK(fx.default_extract_dir.empty());
+    Flow flow(std::move(fx));
+    flow.ChooseImage();
+    CHECK(flow.stage() == Stage::kTarget);
+    CHECK(flow.target() == fs::path("/isos/DOA4"));
+  }
+}
+
 static void TestImageRefusals() {
   const fs::path iso = "D:/isos/x.iso";
   for (const auto& [verdict, needle] : std::vector<std::pair<Verdict, std::string>>{
@@ -412,8 +441,36 @@ static void TestScriptDoa2u() {
   }
 }
 
+static void TestScriptDoa3() {
+  using D = TestScript::Doa3;
+  TestScript t = ParseTestScript("doa3=again");
+  CHECK(t.doa3 == D::kAgain && t.doa3_active() && !t.active() && !t.doax2_active() && !t.doa2u_active());
+  CHECK(Doa3OfferPress(t) == std::optional<bool>(false));
+  t = ParseTestScript("doa3=skip");
+  CHECK(t.doa3 == D::kSkip && t.doa3_active() && !t.active() && !t.doax2_active() && !t.doa2u_active());
+  CHECK(Doa3OfferPress(t) == std::optional<bool>(true));
+  // beside the other parts, in any order
+  t = ParseTestScript("folder=C:/a|doax2=skip|doa2u=skip|doa3=again");
+  CHECK(t.active() && t.doax2_skip && t.doa2u == TestScript::Doa2u::kSkip && t.doa3 == D::kAgain);
+  CHECK(Doa3OfferPress(t) == std::optional<bool>(false));
+  t = ParseTestScript("doa3=skip|doax2=C:/b");
+  CHECK(t.doa3 == D::kSkip && t.doax2 == fs::path("C:/b"));
+  // no step: the offer waits
+  t = ParseTestScript("doax2=skip");
+  CHECK(t.doa3 == D::kNone && !t.doa3_active());
+  CHECK(!Doa3OfferPress(t).has_value());
+  CHECK(!Doa3OfferPress(ParseTestScript(nullptr)).has_value());
+  // only the two exact words: anything else is malformed (nothing set at all)
+  for (const char* bad : {"doa3=Again", "doa3=yes", "doa3=C:/doa3", "doa3=", "folder=C:/a|doa3=no"}) {
+    t = ParseTestScript(bad);
+    CHECK(t.doa3 == D::kNone && !t.active() && !t.doax2_active() && !t.doa2u_active());
+    CHECK(!Doa3OfferPress(t).has_value());
+  }
+}
+
 int main() {
   TestImageHappyPath();
+  TestDefaultExtractDir();
   TestImageRefusals();
   TestDialogCancelChangesNothing();
   TestFolderPath();
@@ -427,6 +484,7 @@ int main() {
   TestParseTestScript();
   TestScriptDoax2();
   TestScriptDoa2u();
+  TestScriptDoa3();
   if (g_failures) {
     std::printf("%d check(s) failed\n", g_failures);
     return 1;

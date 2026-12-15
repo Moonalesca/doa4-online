@@ -684,6 +684,24 @@ void SeedSeries::Reset() {
   seeded_.clear();
 }
 
+std::vector<std::pair<uint32_t, uint32_t>> SeedSeries::Snapshot() const {
+  std::vector<std::pair<uint32_t, uint32_t>> out;
+  {
+    std::lock_guard lk(mu_);
+    out.reserve(seeded_.size());
+    for (const auto& kv : seeded_) out.emplace_back(kv.first, kv.second);
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+void SeedSeries::Restore(const std::vector<std::pair<uint32_t, uint32_t>>& snap) {
+  std::lock_guard lk(mu_);
+  seeded_.clear();
+  seeded_.reserve(snap.size());
+  for (const auto& kv : snap) seeded_[kv.first] = kv.second;
+}
+
 uint32_t KeepAliveLr(KeepAliveFn fn) {
   // sub_8275BD18: "bl 0x8275ad70" at 0x8275BD98, "bl 0x8275aee0" at 0x8275BDA8 (the timeout branch)
   return fn == KeepAliveFn::kAd70 ? 0x8275BD9C : 0x8275BDAC;

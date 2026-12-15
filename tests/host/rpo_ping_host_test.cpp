@@ -82,7 +82,55 @@ int main() {
     CHECK(!RttReportDue(Opt(50), 0xFFFFFF00u, 50, 0x00000100u));  // 512 ms across the wrap
     CHECK(RttReportDue(Opt(50), 0xFFFFFF00u, 50, 0x00000100u + 10000u));
     CHECK(kRttReportEveryMs == 10000 && kRttReportChangeMs == 20 && RttWindow::kKeep == 9 &&
-          PingTable::kMinAnswers == 3);
+          RttWindow::kJitterKeep == 25 && PingTable::kMinAnswers == 3);
+  }
+  {  // RttWindow::P90 & PingTable::P90 (25-sample jitter window). Wrong versions: using kKeep (9) instead of 25;
+     // returning max on a single outlier during ramp-up; ignoring min_count; not forgetting in PingTable::Forget.
+    RttWindow w;
+    CHECK(w.P90(1) == std::nullopt && w.jitter_size() == 0);
+    w.Add(40);
+    CHECK(w.P90(1) == Opt(40) && w.P90(2) == std::nullopt && w.jitter_size() == 1);
+    w.Add(500);
+    CHECK(w.P90(1) == Opt(40) && w.P90(3) == std::nullopt);  // n=2: lower value, single outlier ignored
+    w.Add(40);
+    CHECK(w.P90(3) == Opt(40));  // n=3: 40, 40, 500 -> index min(2, 1) = 1 -> 40 (ramp-up outlier immunity)
+
+    // Stable wired link (25 samples in 220..222): P90 stays within 1-2 ms of median
+    RttWindow wired;
+    for (int i = 0; i < 25; ++i) wired.Add(220u + static_cast<uint32_t>(i % 3));
+    CHECK(wired.size() == 9 && wired.jitter_size() == 25);
+    CHECK(wired.Median(3) == Opt(221) && wired.P90(3) == Opt(222));
+
+    // Jittery Wi-Fi link (22 x 220 ms, 3 x 260 ms spikes): median hides it, P90 catches it
+    RttWindow wifi;
+    for (int i = 0; i < 22; ++i) wifi.Add(220);
+    for (int i = 0; i < 3; ++i) wifi.Add(260);
+    CHECK(wifi.size() == 9 && wifi.jitter_size() == 25);
+    CHECK(wifi.Median(3) == Opt(220) && wifi.P90(3) == Opt(260));
+
+    // Outlier immunity on full 25-sample window (23 x 220, 2 x 400): index 22 is 3rd-highest -> 220
+    RttWindow outlier;
+    for (int i = 0; i < 23; ++i) outlier.Add(220);
+    outlier.Add(400);
+    outlier.Add(400);
+    CHECK(outlier.jitter_size() == 25 && outlier.P90(3) == Opt(220));
+
+    // Sliding eviction past 25: 25 clean samples evict earlier 300 spikes
+    RttWindow evict;
+    for (int i = 0; i < 5; ++i) evict.Add(300);
+    for (int i = 0; i < 25; ++i) evict.Add(220);
+    CHECK(evict.jitter_size() == 25 && evict.P90(3) == Opt(220));
+
+    // PingTable::P90 respects kMinAnswers (3) and Forget
+    PingTable pt;
+    pt.Add(7, 220);
+    pt.Add(7, 220);
+    CHECK(pt.P90(7) == std::nullopt);
+    for (int i = 0; i < 20; ++i) pt.Add(7, 220);
+    for (int i = 0; i < 3; ++i) pt.Add(7, 260);
+    CHECK(pt.Median(7) == Opt(220) && pt.P90(7) == Opt(260));
+    pt.Forget(7);
+    CHECK(pt.P90(7) == std::nullopt);
   }
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

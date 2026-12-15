@@ -3,6 +3,7 @@
 #include "rpo_live.h"
 
 #include <cstdio>
+#include <deque>
 #include <fstream>
 #include <iterator>
 #include <memory>
@@ -55,6 +56,7 @@ struct Process {
   Carrier* carrier = nullptr;
   std::optional<uint16_t> carrier_port_for_test;  // SetCarrierPortForTest; never set in the game
   bool carrier_fail_for_test = false;             // SetCarrierFailForTest; never set in the game
+  bool carrier_loopback = false;                  // server IP is 127.x: never ask the router to map a loopback test port
   uint32_t carrier_signins = 0;                   // Client::signins() read before the carrier's ticket (F4)
   Log log;  // Task 14: the start's log sink (rpo.log), kept for the rooms' lines; written before `start`
   std::optional<std::array<uint32_t, 4>> reconnect_for_test;  // SetReconnectForTest; never set in the game
@@ -83,7 +85,39 @@ struct Process {
   std::mutex catalog_mu;
   std::shared_ptr<const catalog::LocalIndex> local_catalog_index;
   std::vector<uint8_t> local_catalog_bytes;
+  // Server promos: active cash multiplier and one-time promos from PROMOS replies (leaf mutex).
+  std::mutex promos_mu;
+  promos::PromoState promos;
+  // Server-authoritative economy state from ECONOMY_STATE replies/pushes (leaf mutex).
+  std::mutex economy_mu;
+  std::optional<economy::State> economy;
+  uint64_t economy_revision = 0;
+  uint64_t hydrated_revision = 0;
+  uint32_t hydrated_epoch = 0;
+  bool migration_in_flight = false;
+  // Pending MATCH_SETTLED pushes (leaf mutex; bounded at Client::kMaxPushes).
+  std::mutex match_settled_mu;
+  std::deque<wire::MatchSettled> match_settled;
 };
+
+void ResetEconomyAndMatchState(Process& p) {
+  {
+    std::lock_guard<std::mutex> l(p.promos_mu);
+    p.promos.Reset();
+  }
+  {
+    std::lock_guard<std::mutex> l(p.economy_mu);
+    p.economy.reset();
+    p.economy_revision = 0;
+    p.hydrated_revision = 0;
+    p.hydrated_epoch = 0;
+    p.migration_in_flight = false;
+  }
+  {
+    std::lock_guard<std::mutex> l(p.match_settled_mu);
+    p.match_settled.clear();
+  }
+}
 
 // Fix round 1 (R158, F1), fix round 2 (R163, N1/N2): the unsent file as the client's outbox, keeping Boards' pending
 // counts equal to the records in it. The rule: every record in the outbox is pending exactly once, from the moment it is
@@ -96,6 +130,16 @@ struct Process {
 // that left (the acked one, and any an adoption dropped) are WriteAcked and the ones that appeared are WriteQueued. So a
 // record never counted (adopted and acked in one call) is never WriteAcked. A record that does not decode counts nothing
 // either way. Called on the client thread only (rpo_client.h), with the client's mutex free; Boards' leaf mutex only.
+std::optional<uint32_t> AggregateViewForSource(uint32_t view) {
+  switch (view) {
+    case 0x18u: return 0x12u;
+    case 0x16u: return 0x13u;
+    case 0x17u: return 0x14u;
+    case 0x19u: return 0x15u;
+    default: return std::nullopt;
+  }
+}
+
 class WatchedOutbox : public StatsOutbox {
  public:
   WatchedOutbox(StatsOutbox* inner, stats::Boards* boards) : inner_(inner), boards_(boards) {}
@@ -137,6 +181,9 @@ class WatchedOutbox : public StatsOutbox {
         boards_->WriteQueued(v.view_id);
       } else {
         boards_->WriteAcked(v.view_id);
+        if (const std::optional<uint32_t> agg = AggregateViewForSource(v.view_id)) {
+          boards_->MarkStale(*agg);
+        }
       }
     }
   }
@@ -369,6 +416,7 @@ bool CutLog(const std::filesystem::path& file, uintmax_t keep, std::string* why)
 
 StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_data, Log log) {
   Process& p = P();
+  ResetEconomyAndMatchState(p);
   p.log = log;  // Task 14: the rooms' lines (read only after `start` is stored below)
   const auto say = [&log](const std::string& line) {
     if (log) log(line);
@@ -415,6 +463,40 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
     std::lock_guard<std::mutex> l(p.catalog_mu);
     config.initial_catalog = p.local_catalog_bytes;
   }
+  config.on_promos = [](const wire::Promos& msg) {
+    Process& proc = P();
+    std::lock_guard<std::mutex> l(proc.promos_mu);
+    proc.promos.ApplyServerPromos(msg);
+  };
+  config.on_economy_state = [log](const wire::EconomyState& wire_st) {
+    std::optional<economy::State> parsed = economy::FromWire(wire_st);
+    if (!parsed) {
+      if (log) log("economy: invalid ECONOMY_STATE ignored");
+      return;
+    }
+    Process& proc = P();
+    std::lock_guard<std::mutex> l(proc.economy_mu);
+    proc.economy = std::move(*parsed);
+    ++proc.economy_revision;
+    proc.migration_in_flight = false;
+  };
+  config.on_match_settled = [](const wire::MatchSettled& ms) {
+    Process& proc = P();
+    {
+      std::lock_guard<std::mutex> l(proc.economy_mu);
+      if (proc.economy && proc.economy->loaded) {
+        if (ms.track == 0u) {
+          proc.economy->gp_0e = ms.new_gp;
+        } else if (ms.track == 1u) {
+          proc.economy->gp_0f = ms.new_gp;
+        }
+        proc.economy->zack_cash = std::min<uint64_t>(ms.new_cash, economy::kMaxZackCash);
+      }
+    }
+    std::lock_guard<std::mutex> l(proc.match_settled_mu);
+    proc.match_settled.push_back(ms);
+    if (proc.match_settled.size() > Client::kMaxPushes) proc.match_settled.pop_front();
+  };
   // Task 16a (R126): the unsent stats writes, loaded BEFORE the client's thread exists; the client sends them first
   if (!p.unsent) p.unsent = new Unsent(UnsentFile(user_data), log);
   const size_t kept = p.unsent->Load();
@@ -499,6 +581,7 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
         }
         if (sink) sink(from, payload);
       };
+      p.carrier_loopback = ip[0] == 127;
       if (!p.carrier) p.carrier = new Carrier;
       p.carrier->Start(c, log);
     }
@@ -602,6 +685,11 @@ void SetCarrierFailForTest(bool fail) { P().carrier_fail_for_test = fail; }
 
 bool CarrierRunning() { return Started() && P().carrier && P().carrier->Running(); }
 
+uint16_t CarrierPublicPort() {
+  if (!CarrierRunning() || P().carrier_loopback) return 0;
+  return P().carrier->port();
+}
+
 uint32_t CarrierSigninsAtStart() { return Started() ? P().carrier_signins : 0; }
 
 void ResetForTest() {
@@ -626,6 +714,7 @@ void ResetForTest() {
     p.stats_count = {};
   }
   p.start.store(-1, std::memory_order_release);
+  p.carrier_loopback = false;
   p.carrier_signins = 0;
   p.report = {};
   p.online = false;
@@ -642,6 +731,7 @@ void ResetForTest() {
     p.local_catalog_index.reset();
     p.local_catalog_bytes.clear();
   }
+  ResetEconomyAndMatchState(p);
   p.log = nullptr;
   p.notices_asked.store(0);
   p.notices_taken.store(0);
@@ -670,6 +760,7 @@ namespace {
 const char* TypeName(uint8_t type) {
   switch (type) {
     case wire::kTypeRoomCreate: return "create";
+    case wire::kTypeRoomClaim: return "claim";
     case wire::kTypeRoomSearch: return "search";
     case wire::kTypeRoomJoin: return "join";
     default: return "?";
@@ -740,18 +831,31 @@ std::optional<uint8_t> ReportTypeFor(uint32_t message) {
 namespace {
 
 struct Held {
+  enum class ClaimStage { kNone, kClaiming, kWaitRetry, kFallback };
   uint8_t type = 0;  // the request's wire type
   uint32_t call_ms = 0;
+  uint32_t sub_call_ms = 0;  // timestamp of the latest submitted wire ticket (used by Step 7 expiry)
   uint32_t max_gap = 0;
-  uint64_t sid = 0;  // create, join
-  // a create's room, kept for the heartbeat's re-create
+  uint64_t sid = 0;  // create, claim (updated to fallback_sid on fallback), join
+  // a create/claim's room, kept for the heartbeat's re-create and fallback
   rp::meet::Record record;
   std::vector<uint8_t> qos;
   uint8_t pub = 0, priv = 0;
   // BeginGameCreate
   bool game_create = false, host = false;
   uint64_t nonce = 0;
-  // abandoned: past kExpireMs from call_ms (a reply then is expired)
+  // ROOM_CLAIM state machine
+  uint64_t claim_orig_sid = 0;
+  uint64_t fallback_sid = 0;
+  uint32_t sub_ticket = 0;  // non-zero iff currently live and untaken in Client
+  uint32_t retry_at = 0;
+  uint64_t last_attempt_members_gen = 0;
+  ClaimStage claim_stage = ClaimStage::kNone;
+  bool claim_done = false;
+  bool left_previous = false;
+  uint32_t claim_result = kRefusedResult;
+  wire::Token claim_token{};
+  // abandoned: past kExpireMs from sub_call_ms (a reply then is expired)
   bool expired = false;
 };
 
@@ -759,6 +863,31 @@ struct Background {  // a heartbeat's or a re-join's ticket, Taken at every OnFr
   uint8_t type = 0;
   uint64_t sid = 0;
 };
+
+// Strict leaf mutex for multi-step ROOM_CLAIM readiness (R83(d): Ready() runs under State::mu and never takes
+// Rooms::mu; lock order is State::mu -> claim_gate_mu and Rooms::mu -> claim_gate_mu; nothing is called under it).
+struct ClaimGate {
+  std::mutex mu;
+  std::map<uint32_t, bool> ready;
+};
+ClaimGate& CG() {
+  static ClaimGate* g = new ClaimGate;
+  return *g;
+}
+void SetClaimReady(uint32_t ticket, bool val) {
+  std::lock_guard<std::mutex> l(CG().mu);
+  CG().ready[ticket] = val;
+}
+void EraseClaimReady(uint32_t ticket) {
+  std::lock_guard<std::mutex> l(CG().mu);
+  CG().ready.erase(ticket);
+}
+bool HasHost(const wire::Members& m) {
+  for (const wire::Member& x : m.members) {
+    if ((x.flags & 1u) != 0) return true;
+  }
+  return false;
+}
 
 struct Rooms {
   // guards everything below. Held across the client's and the carrier's short-locked calls (Submit, Post, Take,
@@ -775,10 +904,16 @@ struct Rooms {
   bool rejoin = false, rejoin_now = false;
   uint32_t rejoin_last = 0, rejoin_ticket = 0;
   std::optional<wire::Members> members;  // the current sid's latest MEMBERS, names sanitised
+  uint64_t members_gen = 0;              // incremented on each accepted MEMBERS push for r.sid
   bool signins_known = false;
   uint32_t signins_seen = 0;
   std::optional<uint32_t> rtt_sent;
   uint32_t rtt_sent_ms = 0;
+  struct RecentRtt {
+    uint32_t ms = 0;
+    uint32_t seen_ms = 0;
+  };
+  std::map<uint32_t, RecentRtt> recent_rtt;
   std::optional<uint32_t> last_frame;
   std::map<uint64_t, ListedRoom> listed;
   RoomCounters counters;
@@ -850,6 +985,15 @@ void Say(const std::vector<std::string>& lines) {
 std::string HeldLine(const Held& h, uint32_t now) {
   return std::string("rooms: held ") + TypeName(h.type) + " " + std::to_string(Since(now, h.call_ms)) + " max gap " +
          std::to_string(h.max_gap);
+}
+
+// True when any held ROOM_CLAIM originated from `sid` (covers kClaiming, kWaitRetry, and kFallback). Under mu.
+bool HasHeldClaimLocked(const Rooms& r, uint64_t sid) {
+  if (sid == 0) return false;
+  for (const auto& [t, h] : r.held) {
+    if (h.type == wire::kTypeRoomClaim && h.claim_orig_sid == sid) return true;
+  }
+  return false;
 }
 
 // The current sid ends (a failed Finish, an Abandon, a leave or a delete). Under mu.
@@ -931,6 +1075,7 @@ void DrainPushesLocked(Rooms& r, Client& c, std::vector<std::string>& lines) {
     }
     r.token = m.token;
     r.members = m;
+    ++r.members_gen;
     accepted_members = true;
     for (const wire::Member& x : m.members) seen_members.insert(x.number);
     if (Carrier* k = TheCarrier()) k->SetRoom(m);
@@ -1025,10 +1170,12 @@ void ResetRoomsForTest() {
   r.rejoin = r.rejoin_now = false;
   r.rejoin_last = r.rejoin_ticket = 0;
   r.members.reset();
+  r.members_gen = 0;
   r.signins_known = false;
   r.signins_seen = 0;
   r.rtt_sent.reset();
   r.rtt_sent_ms = 0;
+  r.recent_rtt.clear();
   r.last_frame.reset();
   r.listed.clear();
   r.counters = {};
@@ -1040,6 +1187,10 @@ void ResetRoomsForTest() {
   r.gate_host = false;
   r.member_catalogs.clear();
   r.bad_catalog_logged.clear();
+  {
+    std::lock_guard<std::mutex> gl(CG().mu);
+    CG().ready.clear();
+  }
 }
 
 void SetClockForTest(std::function<uint32_t()> now_ms) {
@@ -1074,6 +1225,7 @@ uint32_t BeginCreate(uint64_t sid, const rp::meet::Record& record, std::span<con
     Held h;
     h.type = wire::kTypeRoomCreate;
     h.call_ms = now;
+    h.sub_call_ms = now;
     h.sid = sid;
     h.record = record;
     h.qos = m.qos;
@@ -1094,6 +1246,46 @@ uint32_t BeginCreate(uint64_t sid, const rp::meet::Record& record, std::span<con
   return t;
 }
 
+uint32_t BeginClaim(uint64_t sid, uint64_t fallback_sid, const rp::meet::Record& record, std::span<const uint8_t> qos,
+                    uint8_t pub, uint8_t priv) {
+  Client* c = TheClient();
+  if (!c || !CarrierRunning() || sid == 0 || fallback_sid == 0) return 0;
+  wire::RoomClaim m;
+  m.sid = SidBytes(sid);
+  m.public_slots = pub;
+  m.private_slots = priv;
+  m.record = wire::EncodeRecord(record);
+  m.qos.assign(qos.begin(), qos.end());
+  if (m.record.empty()) return 0;
+  const std::vector<uint8_t> body = wire::Encode(m);
+  if (body.empty()) return 0;
+  const uint32_t now = Now();
+  const uint32_t t = c->Submit(wire::kTypeRoomClaim, body);
+  if (t == 0) return 0;
+  Rooms& r = RM();
+  {
+    std::lock_guard<std::mutex> l(r.mu);
+    Held h;
+    h.type = wire::kTypeRoomClaim;
+    h.call_ms = now;
+    h.sub_call_ms = now;
+    h.sid = sid;
+    h.claim_orig_sid = sid;
+    h.fallback_sid = fallback_sid;
+    h.sub_ticket = t;
+    h.last_attempt_members_gen = r.members_gen;
+    h.claim_stage = Held::ClaimStage::kClaiming;
+    h.record = record;
+    h.qos = m.qos;
+    h.pub = pub;
+    h.priv = priv;
+    r.held[t] = std::move(h);
+    ++r.counters.claims;
+    SetClaimReady(t, false);
+  }
+  return t;
+}
+
 uint32_t BeginSearch() {
   Client* c = TheClient();
   if (!c) return 0;
@@ -1106,6 +1298,7 @@ uint32_t BeginSearch() {
   Held h;
   h.type = wire::kTypeRoomSearch;
   h.call_ms = now;
+  h.sub_call_ms = now;
   r.held[t] = std::move(h);
   return t;
 }
@@ -1124,6 +1317,7 @@ uint32_t BeginJoin(uint64_t sid) {
     Held h;
     h.type = wire::kTypeRoomJoin;
     h.call_ms = now;
+    h.sub_call_ms = now;
     h.sid = sid;
     r.held[t] = std::move(h);
     if (r.sid != sid) {
@@ -1148,6 +1342,10 @@ uint32_t HeldUntil(uint32_t ticket) {
 }
 
 bool Ready(uint32_t ticket) {
+  {
+    std::lock_guard<std::mutex> gl(CG().mu);
+    if (const auto it = CG().ready.find(ticket); it != CG().ready.end()) return it->second;
+  }
   const Client* c = Online() ? P().client : nullptr;  // R83(d): the client's state only, never the rooms mutex
   return c != nullptr && c->Ready(ticket);
 }
@@ -1189,6 +1387,71 @@ uint32_t FinishCreate(uint32_t ticket) {
         if (m && m->status == 0) c->Post(wire::kTypeRoomDelete, wire::Encode(wire::RoomDelete{SidBytes(h.sid)}));
         EndRoomLocked(r, h.sid);
       }
+    }
+  }
+  Say(lines);
+  return result;
+}
+
+uint32_t FinishClaim(uint32_t ticket) {
+  Client* c = TheClient();
+  Rooms& r = RM();
+  const uint32_t now = Now();
+  std::vector<std::string> lines;
+  uint32_t result = kRefusedResult;
+  {
+    std::lock_guard<std::mutex> l(r.mu);
+    const auto it = r.held.find(ticket);
+    if (it == r.held.end() || it->second.type != wire::kTypeRoomClaim || !c) {
+      EraseClaimReady(ticket);
+      return kRefusedResult;
+    }
+    Held h = std::move(it->second);
+    r.held.erase(it);
+    EraseClaimReady(ticket);
+    lines.push_back(HeldLine(h, now));
+    // One final poll in case a reply arrived between the last OnFrame and FinishClaim.
+    if (!h.claim_done && h.sub_ticket != 0) {
+      uint8_t type = 0;
+      std::vector<uint8_t> body;
+      const Client::Poll p = TakeReply(*c, h.sub_ticket, &type, &body);
+      if (p != Client::Poll::kWaiting) {
+        h.sub_ticket = 0;
+        const std::optional<wire::RoomCreated> m =
+            p == Client::Poll::kReply && type == wire::kTypeRoomCreated ? wire::DecodeRoomCreated(body) : std::nullopt;
+        if (m && m->status == 0) {
+          h.claim_done = true;
+          h.claim_result = 0;
+          h.claim_token = m->token;
+        } else {
+          h.claim_done = true;
+          h.claim_result = kRefusedResult;
+        }
+      }
+    }
+    if (!h.claim_done) {
+      if (h.claim_stage == Held::ClaimStage::kFallback) EndRoomLocked(r, h.sid);
+      if (h.sub_ticket != 0) r.abandoned[h.sub_ticket] = std::move(h);
+    } else if (h.claim_result == 0 && r.sid == h.sid) {
+      const bool fallback = h.claim_stage == Held::ClaimStage::kFallback;
+      r.hosting = true;
+      r.member = false;
+      r.rejoin = r.rejoin_now = false;
+      r.token = h.claim_token;
+      r.last_heartbeat = now;
+      r.last_success = Rooms::Success{ticket, fallback ? wire::kTypeRoomCreate : wire::kTypeRoomClaim, h.sid};
+      r.room = std::move(h);
+      r.qos_sent = r.room.qos;
+      r.joined.reset();
+      DrainPushesLocked(r, *c, lines);
+      result = 0;
+      GateOnLocked(r, fallback ? "create ok" : "claim ok", r.sid, true, lines);
+    } else {
+      if (h.claim_result == 0) {
+        c->Post(wire::kTypeRoomDelete, wire::Encode(wire::RoomDelete{SidBytes(h.sid)}));
+        if (r.gate_sid == h.sid) GateOffLocked(r, "stale claim", h.sid, lines);
+      }
+      if (h.claim_stage == Held::ClaimStage::kFallback) EndRoomLocked(r, h.sid);
     }
   }
   Say(lines);
@@ -1311,31 +1574,63 @@ uint32_t FinishJoin(uint32_t ticket) {
 }
 
 void Abandon(uint32_t ticket) {
+  Client* c = TheClient();
   Rooms& r = RM();
   const uint32_t now = Now();
   std::vector<std::string> lines;
   {
     std::lock_guard<std::mutex> l(r.mu);
     const auto it = r.held.find(ticket);
-    if (it == r.held.end()) return;
+    if (it == r.held.end()) {
+      EraseClaimReady(ticket);
+      return;
+    }
     Held h = std::move(it->second);
     r.held.erase(it);
     lines.push_back(HeldLine(h, now) + " (abandoned)");
-    AbandonLocked(r, ticket, std::move(h));
+    if (h.type == wire::kTypeRoomClaim) {
+      EraseClaimReady(ticket);
+      if (h.claim_done && h.claim_result == 0) {
+        if (c) c->Post(wire::kTypeRoomDelete, wire::Encode(wire::RoomDelete{SidBytes(h.sid)}));
+        ++r.counters.late_deleted;
+        lines.push_back("rooms: abandoned claim answered with a delete");
+        if (r.sid == h.sid) {
+          EndRoomLocked(r, h.sid);
+          GateOffLocked(r, "abandoned claim", h.sid, lines);
+          if (Carrier* k = TheCarrier()) k->ClearRoom();
+        } else if (r.gate_sid == h.sid) {
+          GateOffLocked(r, "abandoned claim", h.sid, lines);
+        }
+      } else {
+        if (h.claim_stage == Held::ClaimStage::kFallback) EndRoomLocked(r, h.sid);
+        if (!h.claim_done && h.sub_ticket != 0) r.abandoned[h.sub_ticket] = std::move(h);
+      }
+    } else {
+      AbandonLocked(r, ticket, std::move(h));
+    }
   }
   Say(lines);
 }
 
 CreateCall BeginGameCreate(const rp::session::CreateRequest& create, std::optional<uint64_t> joined,
-                           const rp::session::Settings& settings, uint64_t random_id, uint64_t nonce) {
+                           const rp::session::Settings& settings, uint64_t random_id, uint64_t nonce,
+                           std::optional<uint64_t> claim_sid) {
   CreateCall call;
   if (rp::session::Hosts(create.flags)) {
     call.host = true;
-    call.sid = rp::session::SessionId(random_id);
     call.nonce = nonce;
+    const uint64_t fresh_sid = rp::session::SessionId(random_id);
     const rp::meet::Record record = rp::session::SessionRecord(int(Number()), create, nonce, settings);
-    call.ticket = BeginCreate(call.sid, record, {}, uint8_t(std::min<uint32_t>(create.public_slots, 255)),
-                              uint8_t(std::min<uint32_t>(create.private_slots, 255)));
+    const uint8_t pub = uint8_t(std::min<uint32_t>(create.public_slots, 255));
+    const uint8_t priv = uint8_t(std::min<uint32_t>(create.private_slots, 255));
+    if (claim_sid && *claim_sid != 0) {
+      call.sid = *claim_sid;
+      call.claim_orig_sid = *claim_sid;
+      call.ticket = BeginClaim(*claim_sid, fresh_sid, record, {}, pub, priv);
+    } else {
+      call.sid = fresh_sid;
+      call.ticket = BeginCreate(call.sid, record, {}, pub, priv);
+    }
   } else {
     if (!joined || *joined == 0) return call;
     call.sid = *joined;
@@ -1358,13 +1653,23 @@ std::optional<CreateCall> GameCreate(uint32_t ticket) {
   std::lock_guard<std::mutex> l(r.mu);
   const auto it = r.held.find(ticket);
   if (it == r.held.end() || !it->second.game_create) return std::nullopt;
-  return CreateCall{ticket, it->second.host, it->second.sid, it->second.nonce};
+  return CreateCall{ticket, it->second.host, it->second.sid, it->second.nonce,
+                    it->second.claim_orig_sid, it->second.left_previous};
 }
 
 uint32_t FinishGameCreate(uint32_t ticket) {
-  const std::optional<CreateCall> call = GameCreate(ticket);
-  if (!call) return kRefusedResult;
-  return call->host ? FinishCreate(ticket) : FinishJoin(ticket);
+  uint8_t type = 0;
+  bool host = false;
+  {
+    Rooms& r = RM();
+    std::lock_guard<std::mutex> l(r.mu);
+    const auto it = r.held.find(ticket);
+    if (it == r.held.end() || !it->second.game_create) return kRefusedResult;
+    type = it->second.type;
+    host = it->second.host;
+  }
+  if (type == wire::kTypeRoomClaim) return FinishClaim(ticket);
+  return host ? FinishCreate(ticket) : FinishJoin(ticket);
 }
 
 void Report(uint8_t type, uint64_t sid) {
@@ -1379,29 +1684,39 @@ void Report(uint8_t type, uint64_t sid) {
     case wire::kTypeRoomEnd: body = wire::Encode(wire::RoomEnd{b}); break;
     default: return;
   }
+  if (type != wire::kTypeRoomLeave && type != wire::kTypeRoomDelete) {
+    c->Post(type, std::move(body));
+    return;
+  }
   const uint32_t now = Now();
-  c->Post(type, std::move(body));
-  if (type != wire::kTypeRoomLeave && type != wire::kTypeRoomDelete) return;
   Rooms& r = RM();
   std::vector<std::string> lines;
   {
     std::lock_guard<std::mutex> l(r.mu);
-    // R105: the game's leave (0x000B0013) is the HOST's when a member leaves; the host goes on hosting: nothing
-    // changes here (the server answers it 0 and changes nothing, R22a; its next MEMBERS updates the room), and it is
-    // not re-posted (R106)
-    if (type == wire::kTypeRoomLeave && r.hosting && r.sid == sid) return;
-    r.last_end = Rooms::EndReport{type, sid, now};  // R106: re-posted once at the next sign-in rise
-    if (r.sid == sid) {
-      EndRoomLocked(r, sid);
-      // Task 21: the game left or deleted its room (a host's report of a member leaving returned above): retail-only
-      // ends
-      GateOffLocked(r, type == wire::kTypeRoomLeave ? "leave" : "delete", sid, lines);
-      if (Carrier* k = TheCarrier()) k->ClearRoom();
-    } else if (r.gate_sid == sid && !(type == wire::kTypeRoomLeave && r.gate_host)) {
-      // Task 26 I1 (P6-R28, P6-R32): the room that turned the gate on ends although a create or join of another sid
-      // has moved the current sid since (and failed, or is still held): retail-only ends with it. No room bookkeeping
-      // (that sid is not the current one). A leave while the remembered kind is host is R105's member leaving: kept
-      GateOffLocked(r, type == wire::kTypeRoomLeave ? "leave" : "delete", sid, lines);
+    // Host migration: DOA4 queues XSessionLeaveRemote(self) on the old joined handle in the same frame as
+    // XSessionCreate(HOST). Ignore that leave while ROOM_CLAIM for `sid` is held so we neither post ROOM_LEAVE
+    // nor tear down the room, carrier, or costume gate out from under our own claim.
+    if (type == wire::kTypeRoomLeave && HasHeldClaimLocked(r, sid)) {
+      lines.push_back("rooms: leave ignored while claiming " + SidHex(sid));
+    } else {
+      c->Post(type, std::move(body));
+      // R105: the game's leave (0x000B0013) is the HOST's when a member leaves; the host goes on hosting: nothing
+      // changes here (the server answers it 0 and changes nothing, R22a; its next MEMBERS updates the room), and it is
+      // not re-posted (R106)
+      if (type == wire::kTypeRoomLeave && r.hosting && r.sid == sid) return;
+      r.last_end = Rooms::EndReport{type, sid, now};  // R106: re-posted once at the next sign-in rise
+      if (r.sid == sid) {
+        EndRoomLocked(r, sid);
+        // Task 21: the game left or deleted its room (a host's report of a member leaving returned above): retail-only
+        // ends
+        GateOffLocked(r, type == wire::kTypeRoomLeave ? "leave" : "delete", sid, lines);
+        if (Carrier* k = TheCarrier()) k->ClearRoom();
+      } else if (r.gate_sid == sid && !(type == wire::kTypeRoomLeave && r.gate_host)) {
+        // Task 26 I1 (P6-R28, P6-R32): the room that turned the gate on ends although a create or join of another sid
+        // has moved the current sid since (and failed, or is still held): retail-only ends with it. No room bookkeeping
+        // (that sid is not the current one). A leave while the remembered kind is host is R105's member leaving: kept
+        GateOffLocked(r, type == wire::kTypeRoomLeave ? "leave" : "delete", sid, lines);
+      }
     }
   }
   Say(lines);
@@ -1416,9 +1731,10 @@ void UndeliveredCreate(uint32_t ticket) {
     if (!c || !r.last_success || r.last_success->ticket != ticket) return;
     const Rooms::Success s = *r.last_success;
     r.last_success.reset();
-    if (s.type == wire::kTypeRoomCreate) {
+    if (s.type == wire::kTypeRoomCreate || s.type == wire::kTypeRoomClaim) {
       c->Post(wire::kTypeRoomDelete, wire::Encode(wire::RoomDelete{SidBytes(s.sid)}));
-      lines.push_back("rooms: create not delivered to the game: deleted");
+      lines.push_back(s.type == wire::kTypeRoomClaim ? "rooms: claim not delivered to the game: deleted"
+                                                     : "rooms: create not delivered to the game: deleted");
     } else {
       c->Post(wire::kTypeRoomLeave, wire::Encode(wire::RoomLeave{SidBytes(s.sid)}));
       lines.push_back("rooms: join not delivered to the game: left");
@@ -1429,7 +1745,10 @@ void UndeliveredCreate(uint32_t ticket) {
       if (Carrier* k = TheCarrier()) k->ClearRoom();
     }
     // Task 21 fix round 1 (R259): the latest success, which turned the gate on, never put the game in a room
-    GateOffLocked(r, s.type == wire::kTypeRoomCreate ? "undelivered create" : "undelivered join", s.sid, lines);
+    const char* cause = s.type == wire::kTypeRoomClaim ? "undelivered claim"
+                        : s.type == wire::kTypeRoomCreate ? "undelivered create"
+                                                          : "undelivered join";
+    GateOffLocked(r, cause, s.sid, lines);
   }
   Say(lines);
 }
@@ -1439,6 +1758,7 @@ void OnFrame(uint32_t now) {
   if (!c) return;
   Rooms& r = RM();
   std::vector<std::string> lines;
+  bool fire_room_started = false;
   {
     std::lock_guard<std::mutex> l(r.mu);
     // 1. the gaps of the held requests
@@ -1455,6 +1775,7 @@ void OnFrame(uint32_t now) {
     const uint32_t signins = c->signins();
     if (int32_t(signins - r.signins_seen) > 0) {
       r.signins_seen = signins;
+      r.rtt_sent.reset();  // re-report host RTT promptly after reconnect / server restart
       if (Carrier* k = TheCarrier()) {
         k->SetTicket(c->udp_ticket());
         ++r.counters.set_tickets;
@@ -1482,6 +1803,152 @@ void OnFrame(uint32_t now) {
     }
     // 3, 4. the pushes
     DrainPushesLocked(r, *c, lines);
+    // 4.5. advance held ROOM_CLAIM state machines (retry on race / fallback to fresh create)
+    const auto submit_claim = [&](Held& h) -> uint32_t {
+      wire::RoomClaim cm;
+      cm.sid = SidBytes(h.sid);
+      cm.public_slots = h.pub;
+      cm.private_slots = h.priv;
+      cm.record = wire::EncodeRecord(h.record);
+      cm.qos = h.qos;
+      if (cm.record.empty()) return 0;
+      const std::vector<uint8_t> body = wire::Encode(cm);
+      if (body.empty()) return 0;
+      return c->Submit(wire::kTypeRoomClaim, body);
+    };
+    const auto transition_to_fallback = [&](uint32_t outer_ticket, Held& h, bool post_leave) {
+      if (r.sid != 0 && !(r.sid == h.sid && r.member)) {
+        h.claim_result = kRefusedResult;
+        h.claim_done = true;
+        SetClaimReady(outer_ticket, true);
+        return;
+      }
+      if (r.sid == h.sid && r.member) {
+        if (post_leave) {
+          c->Post(wire::kTypeRoomLeave, wire::Encode(wire::RoomLeave{SidBytes(h.sid)}));
+          r.last_end = Rooms::EndReport{wire::kTypeRoomLeave, h.sid, now};
+        }
+        EndRoomLocked(r, h.sid);
+        GateOffLocked(r, "claim fallback", h.sid, lines);
+        if (Carrier* k = TheCarrier()) k->ClearRoom();
+      }
+      h.left_previous = true;
+      h.sid = h.fallback_sid;
+      h.claim_stage = Held::ClaimStage::kFallback;
+      ++r.counters.claim_fallbacks;
+      wire::RoomCreate rc;
+      rc.sid = SidBytes(h.fallback_sid);
+      rc.public_slots = h.pub;
+      rc.private_slots = h.priv;
+      rc.record = wire::EncodeRecord(h.record);
+      rc.qos = h.qos;
+      const std::vector<uint8_t> body = rc.record.empty() ? std::vector<uint8_t>{} : wire::Encode(rc);
+      const uint32_t sub = body.empty() ? 0 : c->Submit(wire::kTypeRoomCreate, body);
+      if (sub == 0) {
+        h.claim_result = kRefusedResult;
+        h.claim_done = true;
+        SetClaimReady(outer_ticket, true);
+        return;
+      }
+      h.sub_ticket = sub;
+      h.sub_call_ms = now;
+      fire_room_started = fire_room_started || (r.sid == 0 && h.fallback_sid != 0);
+      r.sid = h.fallback_sid;
+      r.hosting = r.member = false;
+      r.rejoin = r.rejoin_now = false;
+      lines.push_back("rooms: claim refused: falling back to fresh create");
+    };
+    bool claim_active_for_sid = false;
+    for (auto& [outer_ticket, h] : r.held) {
+      if (h.type != wire::kTypeRoomClaim) continue;
+      if (!h.claim_done) {
+        if (h.claim_stage == Held::ClaimStage::kClaiming) {
+          if (h.sub_ticket != 0) {
+            uint8_t type = 0;
+            std::vector<uint8_t> body;
+            const Client::Poll p = TakeReply(*c, h.sub_ticket, &type, &body);
+            if (p != Client::Poll::kWaiting) {
+              h.sub_ticket = 0;
+              const std::optional<wire::RoomCreated> m =
+                  p == Client::Poll::kReply && type == wire::kTypeRoomCreated ? wire::DecodeRoomCreated(body)
+                                                                              : std::nullopt;
+              const std::optional<wire::Ack> ak =
+                  p == Client::Poll::kReply && type == wire::kTypeAck ? wire::DecodeAck(body) : std::nullopt;
+              if (m && m->status == 0) {
+                h.claim_token = m->token;
+                h.claim_result = 0;
+                h.claim_done = true;
+                SetClaimReady(outer_ticket, true);
+              } else {
+                const bool retryable = (m && m->status == 2) || (ak && ak->status == 7) || p == Client::Poll::kFailed;
+                if (retryable && Since(now, h.call_ms) < kClaimRetryWindowMs && r.sid == h.sid && r.member) {
+                  const bool fresh_hostless =
+                      r.members_gen != h.last_attempt_members_gen && r.members && !HasHost(*r.members);
+                  if (fresh_hostless) {
+                    const uint32_t next_sub = submit_claim(h);
+                    if (next_sub != 0) {
+                      h.sub_ticket = next_sub;
+                      h.sub_call_ms = now;
+                      h.last_attempt_members_gen = r.members_gen;
+                      ++r.counters.claim_retries;
+                    } else {
+                      h.claim_stage = Held::ClaimStage::kWaitRetry;
+                      h.retry_at = now + kClaimRetryMs;
+                    }
+                  } else {
+                    h.claim_stage = Held::ClaimStage::kWaitRetry;
+                    h.retry_at = now + kClaimRetryMs;
+                  }
+                } else {
+                  transition_to_fallback(outer_ticket, h, !(m && m->status == 3));
+                }
+              }
+            }
+          }
+        } else if (h.claim_stage == Held::ClaimStage::kWaitRetry) {
+          if (r.sid != h.sid || !r.member) {
+            transition_to_fallback(outer_ticket, h, false);
+          } else if (Since(now, h.call_ms) >= kClaimRetryWindowMs) {
+            transition_to_fallback(outer_ticket, h, true);
+          } else if (Reached(now, h.retry_at) ||
+                     (r.members_gen != h.last_attempt_members_gen && r.members && !HasHost(*r.members))) {
+            const uint32_t next_sub = submit_claim(h);
+            if (next_sub == 0) {
+              h.retry_at = now + kClaimRetryMs;
+            } else {
+              h.sub_ticket = next_sub;
+              h.sub_call_ms = now;
+              h.last_attempt_members_gen = r.members_gen;
+              h.claim_stage = Held::ClaimStage::kClaiming;
+              ++r.counters.claim_retries;
+            }
+          }
+        } else if (h.claim_stage == Held::ClaimStage::kFallback) {
+          if (h.sub_ticket != 0) {
+            uint8_t type = 0;
+            std::vector<uint8_t> body;
+            const Client::Poll p = TakeReply(*c, h.sub_ticket, &type, &body);
+            if (p != Client::Poll::kWaiting) {
+              h.sub_ticket = 0;
+              const std::optional<wire::RoomCreated> m =
+                  p == Client::Poll::kReply && type == wire::kTypeRoomCreated ? wire::DecodeRoomCreated(body)
+                                                                              : std::nullopt;
+              if (m && m->status == 0) {
+                h.claim_token = m->token;
+                h.claim_result = 0;
+              } else {
+                h.claim_result = kRefusedResult;
+              }
+              h.claim_done = true;
+              SetClaimReady(outer_ticket, true);
+            }
+          }
+        }
+      }
+      if ((!h.claim_done || h.claim_result == 0) && h.claim_stage != Held::ClaimStage::kFallback && h.sid == r.sid) {
+        claim_active_for_sid = true;
+      }
+    }
     // 5. the heartbeat, with the hosted room's QoS data (Task 15: at once when the kept data changed since the last sent)
     if (r.hosting && r.sid != 0 && (Reached(now, r.last_heartbeat + kHeartbeatMs) || r.room.qos != r.qos_sent)) {
       wire::RoomHeartbeat hb;
@@ -1494,8 +1961,9 @@ void OnFrame(uint32_t now) {
       r.qos_sent = r.room.qos;  // a failed Submit is retried by the next cadence heartbeat, which carries it again
       ++r.counters.heartbeats;
     }
-    // 6. the re-join
-    if (r.rejoin && r.rejoin_ticket == 0 && r.sid != 0 && (r.rejoin_now || Reached(now, r.rejoin_last + kRejoinMs))) {
+    // 6. the re-join (suppressed while claiming the current room)
+    if (!claim_active_for_sid && r.rejoin && r.rejoin_ticket == 0 && r.sid != 0 &&
+        (r.rejoin_now || Reached(now, r.rejoin_last + kRejoinMs))) {
       const uint32_t t = c->Submit(wire::kTypeRoomJoin, wire::Encode(wire::RoomJoin{SidBytes(r.sid)}));
       if (t != 0) {
         r.background[t] = Background{wire::kTypeRoomJoin, r.sid};
@@ -1547,7 +2015,7 @@ void OnFrame(uint32_t now) {
     // 7. the abandoned tickets
     for (auto it = r.abandoned.begin(); it != r.abandoned.end();) {
       Held& h = it->second;
-      if (Reached(now, h.call_ms + kExpireMs)) h.expired = true;
+      if (Reached(now, h.sub_call_ms + kExpireMs)) h.expired = true;
       uint8_t type = 0;
       std::vector<uint8_t> body;
       const Client::Poll p = TakeReply(*c, it->first, &type, &body);
@@ -1559,9 +2027,10 @@ void OnFrame(uint32_t now) {
         if (h.expired) {
           ++r.counters.expired;
         } else {
-          const std::optional<wire::RoomCreated> m = h.type == wire::kTypeRoomCreate && type == wire::kTypeRoomCreated
-                                                         ? wire::DecodeRoomCreated(body)
-                                                         : std::nullopt;
+          const std::optional<wire::RoomCreated> m =
+              (h.type == wire::kTypeRoomCreate || h.type == wire::kTypeRoomClaim) && type == wire::kTypeRoomCreated
+                  ? wire::DecodeRoomCreated(body)
+                  : std::nullopt;
           // R104: a late successful ROOM_JOINED is answered with a ROOM_LEAVE, the mirror of the late create's delete
           // (else the server keeps a ghost member for the room's whole life, R25)
           const std::optional<wire::RoomJoined> j = h.type == wire::kTypeRoomJoin && type == wire::kTypeRoomJoined
@@ -1570,7 +2039,17 @@ void OnFrame(uint32_t now) {
           if (m && m->status == 0) {
             c->Post(wire::kTypeRoomDelete, wire::Encode(wire::RoomDelete{SidBytes(h.sid)}));
             ++r.counters.late_deleted;
-            lines.push_back("rooms: late create answered with a delete");
+            lines.push_back(h.type == wire::kTypeRoomClaim ? "rooms: late claim answered with a delete"
+                                                           : "rooms: late create answered with a delete");
+            if (h.type == wire::kTypeRoomClaim) {
+              if (r.sid == h.sid) {
+                EndRoomLocked(r, h.sid);
+                GateOffLocked(r, "late claim", h.sid, lines);
+                if (Carrier* k = TheCarrier()) k->ClearRoom();
+              } else if (r.gate_sid == h.sid) {
+                GateOffLocked(r, "late claim", h.sid, lines);
+              }
+            }
           } else if (j && j->status == 0) {
             c->Post(wire::kTypeRoomLeave, wire::Encode(wire::RoomLeave{SidBytes(h.sid)}));
             ++r.counters.late_left;
@@ -1582,16 +2061,52 @@ void OnFrame(uint32_t now) {
       }
       it = r.abandoned.erase(it);
     }
-    // 8. RTT_REPORT (PR-13b)
-    if (Carrier* k = TheCarrier()) {
-      if (const std::optional<uint32_t> v = k->ServerRttMs(); v && RttReportDue(r.rtt_sent, r.rtt_sent_ms, *v, now)) {
-        c->Post(wire::kTypeRttReport, wire::Encode(wire::RttReport{uint16_t(std::min<uint32_t>(*v, 65535))}));
-        r.rtt_sent = *v;
-        r.rtt_sent_ms = now;
-        ++r.counters.rtt_reports;
+    // 8. RTT_REPORT (PR-13b) — clamp sub-ms to >= 1 so searchers never classify 0 as "host-rtt-0" (150 ms),
+    // and only advance rtt_sent when the link is up and SendRttReport actually enqueued.
+    if (c->link() == Client::Link::kUp) {
+      if (Carrier* k = TheCarrier()) {
+        if (const std::optional<uint32_t> v = k->ServerRttMs()) {
+          const uint32_t clamped = std::clamp<uint32_t>(*v, 1u, 65535u);
+          if (RttReportDue(r.rtt_sent, r.rtt_sent_ms, clamped, now) &&
+              c->SendRttReport(wire::RttReport{uint16_t(clamped)})) {
+            r.rtt_sent = clamped;
+            r.rtt_sent_ms = now;
+            ++r.counters.rtt_reports;
+          }
+        }
       }
     }
   }
+  // 8.5. Remember measured RTTs of current room members for subsequent match searches (bounded cache).
+  if (const std::optional<wire::Members> members = CurrentMembers()) {
+    const uint32_t self = Number();
+    std::vector<std::pair<uint32_t, uint32_t>> samples;
+    for (const wire::Member& m : members->members) {
+      if (m.number == 0u || m.number == self) continue;
+      if (const std::optional<uint32_t> ms = LivePingFor(m.number)) {
+        samples.emplace_back(m.number, *ms);
+      }
+    }
+    if (!samples.empty()) {
+      std::lock_guard<std::mutex> l(r.mu);
+      for (const auto& [num, ms] : samples) {
+        r.recent_rtt[num] = Rooms::RecentRtt{ms, now};
+      }
+      while (r.recent_rtt.size() > kRecentPeerRttCap) {
+        auto oldest = r.recent_rtt.begin();
+        uint32_t max_age = Since(now, oldest->second.seen_ms);
+        for (auto it = std::next(oldest); it != r.recent_rtt.end(); ++it) {
+          const uint32_t age = Since(now, it->second.seen_ms);
+          if (age > max_age) {
+            max_age = age;
+            oldest = it;
+          }
+        }
+        r.recent_rtt.erase(oldest);
+      }
+    }
+  }
+  if (fire_room_started) RunRoomStartedHook();
   Say(lines);
   BoardsFrame(*c, now);  // 9. Task 16b: the boards' fetch, outside the rooms mutex
 }
@@ -1620,6 +2135,12 @@ bool Hosting() {
   Rooms& r = RM();
   std::lock_guard<std::mutex> l(r.mu);
   return r.hosting;
+}
+
+bool ClaimingSid(uint64_t sid) {
+  Rooms& r = RM();
+  std::lock_guard<std::mutex> l(r.mu);
+  return HasHeldClaimLocked(r, sid);
 }
 
 std::optional<wire::Members> CurrentMembers() {
@@ -1675,9 +2196,15 @@ std::vector<RoomPing> RoomPings() {
     RoomPing p;
     p.number = m.number;
     p.name = m.name;
-    if (seam.member_ping) p.ms = seam.member_ping(m.number);
-    else if (k) p.ms = k->PingMs(m.number);
+    if (seam.member_ping) {
+      p.ms = seam.member_ping(m.number);
+      p.delay_ms = p.ms;
+    } else if (k) {
+      p.ms = k->PingMs(m.number);
+      p.delay_ms = k->DelayRttMs(m.number);
+    }
     if (p.ms) p.ms = std::min(*p.ms, kMaxPingMs);
+    if (p.delay_ms) p.delay_ms = std::min(*p.delay_ms, kMaxPingMs);
     out.push_back(std::move(p));
   }
   return out;
@@ -1686,9 +2213,27 @@ std::vector<RoomPing> RoomPings() {
 const char* SourceText(PingAnswer::Source source) {
   switch (source) {
     case PingAnswer::Source::kMeasured: return "measured";
+    case PingAnswer::Source::kRecent: return "recent";
     case PingAnswer::Source::kServerSum: return "sum";
     default: return "fixed";
   }
+}
+
+std::optional<uint32_t> LivePingFor(uint32_t number) {
+  if (number == 0u || number == Number()) return std::nullopt;
+  PingSeam seam;
+  {
+    std::lock_guard<std::mutex> l(PingSeamMu());
+    seam = ThePingSeam();
+  }
+  std::optional<uint32_t> measured;
+  if (seam.member_ping || seam.server_rtt) {
+    if (seam.member_ping) measured = seam.member_ping(number);
+  } else if (Carrier* k = TheCarrier()) {
+    measured = k->PingMs(number);
+  }
+  if (!measured) return std::nullopt;
+  return std::min(*measured, kMaxPingMs);
 }
 
 PingAnswer PingFor(std::span<const uint8_t, 36> xnaddr) {
@@ -1700,6 +2245,8 @@ PingAnswer PingFor(std::span<const uint8_t, 36> xnaddr) {
   if (number && *number != Number()) {
     // the first listing naming the number: the joined room's copy, then the latest ROOM_LIST (rooms mutex: a copy only)
     std::optional<uint16_t> host_rtt;
+    std::optional<uint32_t> recent_measured;
+    const uint32_t now = Now();
     {
       Rooms& r = RM();
       std::lock_guard<std::mutex> l(r.mu);
@@ -1711,6 +2258,11 @@ PingAnswer PingFor(std::span<const uint8_t, 36> xnaddr) {
             host_rtt = room.host_rtt_ms;
             break;
           }
+        }
+      }
+      if (const auto it = r.recent_rtt.find(*number); it != r.recent_rtt.end()) {
+        if (Since(now, it->second.seen_ms) <= kRecentPeerRttTtlMs) {
+          recent_measured = it->second.ms;
         }
       }
     }
@@ -1729,6 +2281,8 @@ PingAnswer PingFor(std::span<const uint8_t, 36> xnaddr) {
     }
     if (measured) {
       a = PingAnswer{std::min(*measured, kMaxPingMs), PingAnswer::Source::kMeasured};
+    } else if (recent_measured) {
+      a = PingAnswer{std::min(*recent_measured, kMaxPingMs), PingAnswer::Source::kRecent};
     } else if (own && host_rtt && *host_rtt != 0) {  // R21: host_rtt_ms 0 = the host never reported: none
       a = PingAnswer{uint32_t(std::min<uint64_t>(uint64_t(*own) + *host_rtt, kMaxPingMs)),
                      PingAnswer::Source::kServerSum};
@@ -1972,16 +2526,39 @@ WriteOutcome StatsWrite(uint64_t xuid, const std::vector<std::pair<uint32_t, rp:
     return {WriteFate::kOtherXuid, "another player"};
   }
   const uint32_t left_before = p.views.counters().left_out;
-  const wire::StatsWrite w = p.views.Apply(xuid, views);
-  for (const auto& v : views) p.boards.MarkStale(v.first);  // Task 16b (R149): an own write makes its views' pages stale
+  wire::StatsWrite w = p.views.Apply(xuid, views);
+  for (const auto& v : views) {
+    p.boards.MarkStale(v.first);  // Task 16b (R149): an own write makes its views' pages stale
+    if (const std::optional<uint32_t> agg = AggregateViewForSource(v.first)) {
+      p.boards.MarkStale(*agg);
+    }
+  }
   const uint32_t left = p.views.counters().left_out - left_before;
   if (left != 0) {
     StatsSay("stats: " + std::to_string(left) + (left == 1 ? " property" : " properties") + " left out (no wire form)");
+  }
+  // Task 7: strip GP property 0x2018 on leaderboard views 0x0E/0x0F before queueing STATS_WRITE so unsent_stats.bin
+  // never holds redundant GP writes that server/internal/store/store.go ignores.
+  for (auto vit = w.views.begin(); vit != w.views.end();) {
+    if (vit->view_id == 0x0Eu || vit->view_id == 0x0Fu) {
+      vit->props.erase(
+          std::remove_if(vit->props.begin(), vit->props.end(),
+                         [](const wire::Prop& prop) { return prop.prop_id == 0x2018u; }),
+          vit->props.end());
+    }
+    if (vit->props.empty()) {
+      vit = w.views.erase(vit);
+    } else {
+      ++vit;
+    }
   }
   if (!Online()) {
     CountStats(&StatsCounters::offline_not_sent);
     StatsSay("stats: write not sent (offline start)");
     return {WriteFate::kOfflineStart, "offline start"};
+  }
+  if (w.views.empty()) {
+    return {};
   }
   // fix round 1 (F1): pending BEFORE the hand-over (its ACK may reach the outbox before QueueStatsWrite returns)
   for (const wire::View& v : w.views) p.boards.WriteQueued(v.view_id);
@@ -2251,5 +2828,197 @@ BoardCounters BoardCount() {
 stats::BoardsCounters BoardsCacheCount() { return P().boards.counters(); }
 
 uint32_t BoardsPendingWrites(uint32_t view) { return P().boards.PendingWrites(view); }
+
+uint16_t ZackCashPct() {
+  if (!Online()) return wire::kMinZackCashPct;
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.promos_mu);
+  return p.promos.zack_cash_pct();
+}
+
+std::optional<wire::PromoItem> NextPendingPromoPopup() {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.promos_mu);
+  return p.promos.NextPendingPopup();
+}
+
+void CompletePromoPopup(const std::string& id) {
+  Process& p = P();
+  {
+    std::lock_guard<std::mutex> l(p.promos_mu);
+    p.promos.MarkPopupClaimed(id);
+  }
+  Client* c = Started() ? p.client : nullptr;
+  if (c) c->ClaimPromo(id, wire::kPromoStagePopup);
+}
+
+promos::ShopDecision DecideShopPromo(uint32_t owned_lobby_mask) {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.promos_mu);
+  return p.promos.DecideShopAction(owned_lobby_mask);
+}
+
+void CompletePromoLobby(std::string_view promo_id, uint8_t lobby_id) {
+  Process& p = P();
+  {
+    std::lock_guard<std::mutex> l(p.promos_mu);
+    p.promos.MarkLobbyClaimed(std::string(promo_id));
+  }
+  Client* c = Started() ? p.client : nullptr;
+  if (c) c->ClaimPromo(promo_id, wire::kPromoStageLobby, lobby_id);
+}
+
+bool SyncCompletePromoLobby(std::string_view promo_id, uint8_t picked_lobby_id) {
+  if (!Online()) return false;
+  Process& p = P();
+  Client* c = p.client;
+  if (!c) return false;
+  if (!c->SyncPromoClaim(promo_id, wire::kPromoStageLobby, picked_lobby_id)) return false;
+  {
+    std::lock_guard<std::mutex> l(p.promos_mu);
+    p.promos.MarkLobbyClaimed(std::string(promo_id));
+  }
+  return true;
+}
+
+std::optional<economy::State> CurrentEconomy() {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.economy_mu);
+  return p.economy;
+}
+
+std::optional<EconomySnapshot> CurrentEconomySnapshot() {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.economy_mu);
+  if (!p.economy) return std::nullopt;
+  return EconomySnapshot{*p.economy, p.economy_revision};
+}
+
+bool NeedsEconomyHydration() {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.economy_mu);
+  if (!p.economy || !p.economy->loaded) return false;
+  if (p.economy->migration_eligible && !p.economy->migrated) return false;
+  return (p.hydrated_revision != p.economy_revision) || (p.hydrated_epoch != p.economy->reset_epoch) ||
+         !p.economy->hydrated_once;
+}
+
+void MarkEconomyHydrated(uint32_t epoch) {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.economy_mu);
+  p.hydrated_revision = p.economy_revision;
+  p.hydrated_epoch = epoch;
+  if (p.economy) p.economy->hydrated_once = true;
+}
+
+bool MarkEconomyHydratedRevision(uint32_t epoch, uint64_t revision) {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.economy_mu);
+  if (!p.economy || p.economy_revision != revision) return false;
+  p.hydrated_revision = revision;
+  p.hydrated_epoch = epoch;
+  p.economy->hydrated_once = true;
+  return true;
+}
+
+bool NeedsEconomyMigration() {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.economy_mu);
+  return p.economy && p.economy->loaded && p.economy->migration_eligible && !p.economy->migrated &&
+         !p.migration_in_flight;
+}
+
+bool IsEconomyMigrationPending() {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.economy_mu);
+  return p.economy && p.economy->loaded && p.economy->migration_eligible && !p.economy->migrated;
+}
+
+bool SubmitEconomyMigration(const wire::EconomyMigrate& msg) {
+  if (!Online()) return false;
+  Process& p = P();
+  Client* c = p.client;
+  if (!c) return false;
+  {
+    std::lock_guard<std::mutex> l(p.economy_mu);
+    if (!p.economy || !p.economy->loaded || !p.economy->migration_eligible || p.economy->migrated ||
+        p.migration_in_flight) {
+      return false;
+    }
+    p.migration_in_flight = true;
+  }
+  if (!c->SendEconomyMigrate(msg)) {
+    std::lock_guard<std::mutex> l(p.economy_mu);
+    p.migration_in_flight = false;
+    return false;
+  }
+  return true;
+}
+
+std::optional<economy::State> SyncEconomyBuy(const wire::EconomyBuy& msg) {
+  if (!Online()) return std::nullopt;
+  Process& p = P();
+  Client* c = p.client;
+  if (!c) return std::nullopt;
+  const std::optional<wire::EconomyState> res = c->SyncEconomyBuy(msg);
+  if (!res) return std::nullopt;
+  return economy::FromWire(*res);
+}
+
+std::optional<economy::State> SyncEconomyMilestone(const wire::EconomyMilestone& msg) {
+  if (!Online()) return std::nullopt;
+  Process& p = P();
+  Client* c = p.client;
+  if (!c) return std::nullopt;
+  const std::optional<wire::EconomyState> res = c->SyncEconomyMilestone(msg);
+  if (!res) return std::nullopt;
+  return economy::FromWire(*res);
+}
+
+bool SendEconomyEquip(const wire::EconomyEquip& msg) {
+  if (!Online()) return false;
+  Process& p = P();
+  if (!p.client || !p.client->SendEconomyEquip(msg)) return false;
+  if (auto decoded = economy::DecompressBlobExact(msg.equip_z, economy::kEquipSize)) {
+    std::lock_guard<std::mutex> l(p.economy_mu);
+    if (p.economy && p.economy->loaded) {
+      p.economy->equip = std::move(*decoded);
+    }
+  }
+  return true;
+}
+
+bool SendMatchStart(const wire::MatchStart& msg) {
+  if (!Online()) return false;
+  Process& p = P();
+  return p.client && p.client->SendMatchStart(msg);
+}
+
+bool SendMatchResult(const wire::MatchResult& msg) {
+  if (!Online()) return false;
+  Process& p = P();
+  return p.client && p.client->SendMatchResult(msg);
+}
+
+bool SendRoomBonusClaim(const wire::RoomBonusClaim& msg) {
+  if (!Online()) return false;
+  Process& p = P();
+  return p.client && p.client->SendRoomBonusClaim(msg);
+}
+
+std::optional<wire::MatchSettled> TakePendingMatchSettled() {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.match_settled_mu);
+  if (p.match_settled.empty()) return std::nullopt;
+  wire::MatchSettled out = p.match_settled.front();
+  p.match_settled.pop_front();
+  return out;
+}
+
+std::optional<std::array<uint8_t, 8>> CurrentRoomSid() {
+  const uint64_t sid = CurrentSid();
+  if (sid == 0) return std::nullopt;
+  return SidBytes(sid);
+}
 
 }  // namespace doa4::rpo::live

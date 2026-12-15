@@ -276,6 +276,104 @@ static void TestNoRestartSwitch() {
   CHECK(!restart::TestNoRestart(false, nullptr));
 }
 
+// Linux post-update restart: /proc/self/exe tracks renames to .old/.dev (and " (deleted)"), so ResolveRelaunchExe
+// resolves back to the newly installed sibling binary when present.
+static void TestResolveRelaunchExe() {
+  const fs::path d = g_root / "relaunch_exe";
+  const fs::path fresh = d / "dead_or_alive_4";
+  WriteFile(fresh, "new binary");
+  CHECK(restart::ResolveRelaunchExe(fresh) == fresh);
+  CHECK(restart::ResolveRelaunchExe(d / "dead_or_alive_4.old") == fresh);
+  CHECK(restart::ResolveRelaunchExe(d / "dead_or_alive_4.dev") == fresh);
+  CHECK(restart::ResolveRelaunchExe(d / "dead_or_alive_4.old (deleted)") == fresh);
+  CHECK(restart::ResolveRelaunchExe(d / "dead_or_alive_4.dev (deleted)") == fresh);
+  CHECK(restart::ResolveRelaunchExe(d / "dead_or_alive_4 (deleted)") == fresh);
+  // Missing sibling or directory sibling: fall back to the original path unchanged.
+  const fs::path orphan = d / "other_bin.old";
+  CHECK(restart::ResolveRelaunchExe(orphan) == orphan);
+  std::error_code ec;
+  fs::create_directories(d / "dir_bin", ec);
+  const fs::path dir_old = d / "dir_bin.old";
+  CHECK(restart::ResolveRelaunchExe(dir_old) == dir_old);
+  CHECK(restart::ResolveRelaunchExe(fs::path{}).empty());
+}
+
+// Option A rollback auto-handoff: dead_or_alive_4(.exe) <-> dead_or_alive_4_rb(.exe).
+static void TestOptionASelectRelaunchExe() {
+  // Sibling naming: Windows (.exe, case-insensitive) and POSIX (no extension).
+  const fs::path win_dir = fs::path("C:/games/doa4");
+  const fs::path win_norm = win_dir / "dead_or_alive_4.exe";
+  const fs::path win_rb = win_dir / "dead_or_alive_4_rb.exe";
+  CHECK(restart::SiblingRollbackExe(win_norm) == win_rb);
+  CHECK(restart::SiblingNormalExe(win_rb) == win_norm);
+  CHECK(restart::SiblingRollbackExe(win_dir / "DEAD_OR_ALIVE_4.EXE") == win_rb);
+  CHECK(restart::SiblingRollbackExe(fs::path{}).empty());
+  CHECK(restart::SiblingNormalExe(fs::path{}).empty());
+
+  const fs::path nix_dir = fs::path("/opt/doa4");
+  const fs::path nix_norm = nix_dir / "dead_or_alive_4";
+  const fs::path nix_rb = nix_dir / "dead_or_alive_4_rb";
+  CHECK(restart::SiblingRollbackExe(nix_norm) == nix_rb);
+  CHECK(restart::SiblingNormalExe(nix_rb) == nix_norm);
+
+  // Normal exe -> rollback session (Host or Joiner): launches sibling rollback exe when present, refuses when absent.
+  {
+    const auto r = restart::SelectRelaunchExe(win_norm, false, true, true, true);
+    CHECK(r.error.empty() && r.path == win_rb);
+  }
+  {
+    const auto r = restart::SelectRelaunchExe(win_norm, false, true, false, true);
+    CHECK(!r.error.empty() && r.path.empty());
+    CHECK(r.error.find("dead_or_alive_4_rb.exe") != std::string::npos);
+  }
+  {
+    const auto r = restart::SelectRelaunchExe(nix_norm, false, true, true, true);
+    CHECK(r.error.empty() && r.path == nix_rb);
+  }
+  {
+    const auto r = restart::SelectRelaunchExe(nix_norm, false, true, false, true);
+    CHECK(!r.error.empty() && r.path.empty());
+    CHECK(r.error.find("dead_or_alive_4_rb") != std::string::npos);
+  }
+
+  // Normal exe -> non-rollback session or normal restart: stays on normal exe.
+  {
+    const auto r = restart::SelectRelaunchExe(win_norm, false, false, true, true);
+    CHECK(r.error.empty() && r.path == win_norm);
+  }
+  {
+    const auto r = restart::SelectRelaunchExe(win_norm, false, false, false, true);
+    CHECK(r.error.empty() && r.path == win_norm);
+  }
+
+  // Rollback exe -> rollback session: stays on current rollback exe (even without sibling check).
+  {
+    const auto r = restart::SelectRelaunchExe(win_rb, true, true, false, true);
+    CHECK(r.error.empty() && r.path == win_rb);
+  }
+
+  // Rollback exe -> non-rollback session or after_session return: returns to sibling normal exe when present,
+  // falls back to current rollback exe if sibling normal exe is absent.
+  {
+    const auto r = restart::SelectRelaunchExe(win_rb, true, false, true, true);
+    CHECK(r.error.empty() && r.path == win_norm);
+  }
+  {
+    const auto r = restart::SelectRelaunchExe(nix_rb, true, false, true, true);
+    CHECK(r.error.empty() && r.path == nix_norm);
+  }
+  {
+    const auto r = restart::SelectRelaunchExe(win_rb, true, false, true, false);
+    CHECK(r.error.empty() && r.path == win_rb);
+  }
+
+  // Empty current exe fails cleanly.
+  {
+    const auto r = restart::SelectRelaunchExe(fs::path{}, false, false, false, false);
+    CHECK(!r.error.empty() && r.path.empty());
+  }
+}
+
 int main() {
 #if defined(_WIN32)
   wchar_t tmp[MAX_PATH];
@@ -292,6 +390,8 @@ int main() {
   TestRelaunchPlan();
   TestRedirectAndNames();
   TestNoRestartSwitch();
+  TestResolveRelaunchExe();
+  TestOptionASelectRelaunchExe();
   // clean up only what this run made: remove junctions as links first (never through them)
   std::string error;
   restart::ClearFolder(g_root, &error);

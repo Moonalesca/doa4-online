@@ -4,7 +4,6 @@
 #include <optional>
 #include <string>
 #include <utility>
-#include <cstdint>
 #include <vector>
 namespace doa4::doa2u {
 // One costume's DOA2U package, its files named by role (the start-up check finds them; the runtime never scans a
@@ -38,10 +37,6 @@ InstallResult InstallAtStartUp(const std::filesystem::path& logs, const std::vec
 // DOA4 Online: true once InstallPackages loaded at least one package (set with the hooks, before any guest code runs;
 // never changed after). The game hooks (doa4_doa2u_hooks.cpp) run the generated body alone while it is false.
 bool Active();
-// DOA4 Online (water reflections, doa4_model_copies.h): a converted model the game is served with some bytes changed
-// in place (its size unchanged). `original` holds, per changed run, its offset and the bytes the file has there. binding()
-// matches such a model to its package by putting those bytes back before it hashes. Call before the game loads a model.
-void AddServedEdits(uint64_t size, std::vector<std::pair<uint64_t, std::vector<uint8_t>>> original);
 }  // namespace doa4::doa2u
 namespace doa4 {
 void ReportDoa2uSurface();

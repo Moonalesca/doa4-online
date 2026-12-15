@@ -52,7 +52,7 @@ namespace doa4::doa2u_import {
 
 // ---- Fixed copy (constraints.md "Exact player texts"; tests pin each) -------------------------------------------------
 inline constexpr std::string_view kSectionTitle =
-    "DOA2U costumes (optional): needs your own copy of Dead or Alive 2 Ultimate";
+    "DOA2U (NTSC) costumes (optional): needs your own NTSC copy of Dead or Alive 2 Ultimate";
 inline constexpr std::string_view kReadyLine =
     "The DOA2U costumes are ready. They are put in place when the game next starts.";
 inline constexpr std::string_view kRestartLine = "Restart the game to use them.";

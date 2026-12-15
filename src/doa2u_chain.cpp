@@ -82,7 +82,7 @@ ChainVector body(const ChainVector& anchor,ChainVector direction,std::span<const
     const auto& capsule=capsules[i];
     if(!i || capsule.bone!=capsules[i-1].bone) {local=point(end,capsule.inverse);changed=false;}
     changed=constrain_point(local,capsule)||changed;
-    if(i+1==capsules.size() || (capsules[i+1].bone!=capsule.bone && changed))end=point(local,capsule.world);
+    if((i+1==capsules.size() || capsules[i+1].bone!=capsule.bone) && changed)end=point(local,capsule.world);
   }
   // Original 4BFE0 does not restore the authored segment length after collision.
   for(size_t i=0;i<3;++i)direction[i]=end[i]-anchor[i];

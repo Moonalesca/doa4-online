@@ -116,8 +116,9 @@ class Wiring:
 
 def problems(text):
     w = Wiring(text)
-    isc = w.one(r"^\s*void InstallSuitsAndColours\(ColourSetup\* colour\) \{", "InstallSuitsAndColours definition")
-    sus = w.one(r"^\s*void SetUpSuits\(\) \{", "SetUpSuits definition")
+    isc = w.one(r"^\s*void InstallSuitsAndColours\(rex::kernel::TitleRuntime& title, ColourSetup\* colour\) \{",
+                "InstallSuitsAndColours definition")
+    sus = w.one(r"^\s*void SetUpSuits\(rex::kernel::TitleRuntime& title\) \{", "SetUpSuits definition")
     lob = w.one(r"^\s*void InstallLobbyCostumes\(", "InstallLobbyCostumes definition")
     if isc is None or sus is None or lob is None:
         return w.problems
