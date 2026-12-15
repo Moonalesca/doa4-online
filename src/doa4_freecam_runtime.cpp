@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 
+#include <rex/chrono.h>
 #include <rex/logging/log_category.h>
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
@@ -24,6 +25,12 @@ REX_EXTERN(__imp__sub_823886D8);
 REX_EXTERN(__imp__sub_8251B2D8);
 REX_EXTERN(__imp__sub_823E8378);
 REX_EXTERN(__imp__sub_823F0118);
+REX_EXTERN(__imp__sub_82778868);
+REX_EXTERN(__imp__sub_823C5BC8);
+REX_EXTERN(__imp__sub_8237C4D0);
+REX_EXTERN(__imp__sub_8237CAE8);
+REX_EXTERN(sub_82986C98);
+REX_EXTERN(sub_82986C70);
 }
 
 namespace doa4::freecam::runtime {
@@ -49,6 +56,38 @@ constexpr uint32_t kReplayFlagAddr = 0x83036A30u;
 constexpr uint32_t kRetailOnlineAddr = 0x8310B784u;
 constexpr uint32_t kTimeScaleAddr = 0x830B8CBCu;
 constexpr uint32_t kHudEnableAddr = 0x8303B574u;
+constexpr uint32_t kPauseMenuActiveAddr = 0x83033A7Bu;
+constexpr uint32_t kStagePauseByteAddr = 0x83101F3Bu;  // stage_BeginFrame copy of 0x82FCCC3F
+
+// Fiber task scheduler table (frame_RunFiberTaskTable 0x824F31E8) and hold-priority table.
+constexpr uint32_t kFiberTaskTableAddr = 0x83100F28u;
+constexpr uint32_t kFiberTaskStride = 0x1Cu;
+constexpr uint32_t kTaskHoldPriorityAddr = 0x830B8CC0u;
+
+// Audio engine & XACT category pause (snd_PauseNamedCategories 0x8276D610 / 0x8277C198).
+constexpr uint32_t kSndEnginePtrAddr = 0x831A7AC8u;
+constexpr uint32_t kSndEngineCuesPausedOff = 0x10u;
+constexpr uint32_t kSndEngineBgmMgrOff = 0x64u;
+constexpr uint32_t kBgmSourcesOff = 0x08u;
+constexpr uint32_t kBgmSourceStride = 0xA0u;
+constexpr uint32_t kBgmSourceInUseOff = 0x08u;
+constexpr uint32_t kBgmSourceFadeKindOff = 0x10u;
+constexpr uint32_t kBgmSourceStartTimeOff = 0x68u;
+constexpr uint32_t kXactGlobalEnginePtrAddr = 0x82F6C838u;
+constexpr uint32_t kXactCatVoiceAddr = 0x822BAF10u;
+constexpr uint32_t kXactCatStageAddr = 0x822BAF18u;
+constexpr uint32_t kXactCatFightAddr = 0x822BAF20u;
+constexpr uint32_t kXactCatMusicAddr = 0x822BAF44u;
+constexpr uint32_t kGuestFlatEnd = 0xFFFFF000u;
+
+// Cutscene subtitle tween & remaining duration (ui_StepSubtitleTweenAndDraw 0x823C5BC8).
+constexpr uint32_t kSubtitleTweenLenBaseAddr = 0x830AABF4u;
+constexpr uint32_t kSubtitleTweenStride = 20u;
+constexpr size_t kSubtitleTweenCount = 7u;
+constexpr uint32_t kSubtitleRemainingAddr = 0x830AB55Cu;
+constexpr uint32_t kSubtitleActiveAddr = 0x830AB560u;
+
+constexpr double kStreamFrameSeconds = 0.016683351;  // snd_GetStreamPositionInFrames 0x82384CF0
 
 constexpr float kRadToDeg = 57.29577951308232f;
 constexpr auto kStepRepeatDelay = std::chrono::milliseconds(400);
@@ -99,6 +138,13 @@ struct RuntimeState {
   uint64_t last_stepped_frame = 0;
   bool has_step_time = false;
   Clock::time_point last_step_time{};
+
+  // Audio pause & cutscene stream-sync compensation (guest thread under mu).
+  bool audio_paused_by_freecam = false;
+  bool music_paused_by_freecam = false;
+  bool was_pause_menu_open = false;
+  uint32_t saved_cues_paused = 0u;
+  StreamClockCompensator stream_clock{};
 };
 
 RuntimeState g_rt;
@@ -115,6 +161,89 @@ float LoadBeF32(const uint8_t* base, uint32_t addr) {
 
 void StoreBeF32(uint8_t* base, uint32_t addr, float v) {
   rex::memory::store_and_swap<float>(base + addr, v);
+}
+
+uint32_t LoadBeU32(const uint8_t* base, uint32_t addr) {
+  return rex::memory::load_and_swap<uint32_t>(base + addr);
+}
+
+void StoreBeU32(uint8_t* base, uint32_t addr, uint32_t v) {
+  rex::memory::store_and_swap<uint32_t>(base + addr, v);
+}
+
+uint64_t LoadBeU64(const uint8_t* base, uint32_t addr) {
+  return rex::memory::load_and_swap<uint64_t>(base + addr);
+}
+
+bool ValidGuestPtr(uint32_t addr) {
+  return addr >= 0x00010000u && addr < kGuestFlatEnd;
+}
+
+void SnapshotActiveBgmSources(const uint8_t* base, uint64_t starts[kBgmSourceSlotCount],
+                              bool active[kBgmSourceSlotCount]) {
+  for (size_t i = 0; i < kBgmSourceSlotCount; ++i) {
+    starts[i] = 0u;
+    active[i] = false;
+  }
+  const uint32_t eng = LoadBeU32(base, kSndEnginePtrAddr);
+  if (!ValidGuestPtr(eng)) return;
+  const uint32_t mgr = LoadBeU32(base, eng + kSndEngineBgmMgrOff);
+  if (!ValidGuestPtr(mgr)) return;
+  for (size_t i = 0; i < kBgmSourceSlotCount; ++i) {
+    const uint32_t src = mgr + kBgmSourcesOff + uint32_t(i) * kBgmSourceStride;
+    if (LoadBeU32(base, src + kBgmSourceInUseOff) == 1u) {
+      active[i] = true;
+      starts[i] = LoadBeU64(base, src + kBgmSourceStartTimeOff);
+    }
+  }
+}
+
+uint32_t GetSndEngineCuesPaused(const uint8_t* base) {
+  const uint32_t eng = LoadBeU32(base, kSndEnginePtrAddr);
+  return ValidGuestPtr(eng) ? LoadBeU32(base, eng + kSndEngineCuesPausedOff) : 0u;
+}
+
+void SetSndEngineCuesPaused(uint8_t* base, uint32_t paused) {
+  const uint32_t eng = LoadBeU32(base, kSndEnginePtrAddr);
+  if (ValidGuestPtr(eng)) {
+    StoreBeU32(base, eng + kSndEngineCuesPausedOff, paused);
+  }
+}
+
+void SetXactCategoryPaused(PPCContext& ctx, uint8_t* base, uint32_t cat_name_addr, bool pause) {
+  if (!ValidGuestPtr(LoadBeU32(base, kXactGlobalEnginePtrAddr))) return;
+  const uint64_t saved_r3 = ctx.r3.u64;
+  const uint64_t saved_r4 = ctx.r4.u64;
+  const uint64_t saved_r5 = ctx.r5.u64;
+  const uint64_t saved_r6 = ctx.r6.u64;
+  const uint64_t saved_r7 = ctx.r7.u64;
+  const uint64_t saved_r8 = ctx.r8.u64;
+  const uint64_t saved_r9 = ctx.r9.u64;
+  const uint64_t saved_r10 = ctx.r10.u64;
+  const uint64_t saved_r11 = ctx.r11.u64;
+  const uint64_t saved_r12 = ctx.r12.u64;
+  const uint64_t saved_lr = ctx.lr;
+
+  ctx.r3.u64 = cat_name_addr;
+  sub_82986C98(ctx, base);
+  const uint16_t cat = ctx.r3.u16;
+  if (cat != 0xFFFFu) {
+    ctx.r3.u64 = cat;
+    ctx.r4.u64 = pause ? 1u : 0u;
+    sub_82986C70(ctx, base);
+  }
+
+  ctx.r3.u64 = saved_r3;
+  ctx.r4.u64 = saved_r4;
+  ctx.r5.u64 = saved_r5;
+  ctx.r6.u64 = saved_r6;
+  ctx.r7.u64 = saved_r7;
+  ctx.r8.u64 = saved_r8;
+  ctx.r9.u64 = saved_r9;
+  ctx.r10.u64 = saved_r10;
+  ctx.r11.u64 = saved_r11;
+  ctx.r12.u64 = saved_r12;
+  ctx.lr = saved_lr;
 }
 
 SceneSnapshot ReadSceneSnapshotLocked(const uint8_t* base, bool session_locked) {
@@ -444,36 +573,208 @@ KeyBindTable GetKeyBinds() {
   return g_rt.key_binds;
 }
 
-void OnFrameHead(uint8_t* base) {
+void OnFrameHead(PPCContext& ctx, uint8_t* base) {
   if (!base) return;
   g_render_frame.fetch_add(1, std::memory_order_relaxed);
 
-  std::lock_guard<std::mutex> lk(g_rt.mu);
-  g_rt.last_scene = ReadSceneSnapshotLocked(base, g_rt.session_locked);
+  bool do_pause_sfx = false;
+  bool do_resume_sfx = false;
+  bool do_pause_music = false;
+  bool do_resume_music = false;
+  uint32_t restore_cues_paused = 0u;
 
-  const uint8_t pause_now = base[kPauseFlagAddr];
-  const float scale_now = LoadBeF32(base, kTimeScaleAddr);
-  const FrameActions act = g_rt.session.StepFrame(g_rt.last_scene, g_rt.feature_enabled, pause_now, scale_now);
+  {
+    std::lock_guard<std::mutex> lk(g_rt.mu);
+    g_rt.last_scene = ReadSceneSnapshotLocked(base, g_rt.session_locked);
 
-  if (act.write_pause) base[kPauseFlagAddr] = act.pause_value;
-  if (act.write_time_scale) StoreBeF32(base, kTimeScaleAddr, act.time_scale);
+    const uint8_t pause_now = base[kPauseFlagAddr];
+    const float scale_now = LoadBeF32(base, kTimeScaleAddr);
+    const FrameActions act = g_rt.session.StepFrame(g_rt.last_scene, g_rt.feature_enabled, pause_now, scale_now);
 
-  if (act.exited_now) {
-    if (g_rt.cam_initialized && g_rt.flown_view != 0u) {
-      StoreBeF32(base, g_rt.flown_view + kCameraRollOffset, g_rt.saved_game_roll);
+    if (act.write_pause) base[kPauseFlagAddr] = act.pause_value;
+    if (act.write_time_scale) StoreBeF32(base, kTimeScaleAddr, act.time_scale);
+
+    if (g_rt.last_scene.replay_flag == 0u && !act.audio_paused) {
+      g_rt.stream_clock.Reset();
     }
-    g_rt.cam_initialized = false;
-    g_rt.flown_view = 0u;
-    g_rt.reset_pending = false;
-    ClearHeldInputsLocked();
-    REXLOG_INFO("[doa4][FREECAM] exited and restored guest state (pause={} scale={:.2f})",
-                base[kPauseFlagAddr], LoadBeF32(base, kTimeScaleAddr));
+
+    const bool pause_menu_open = base[kPauseMenuActiveAddr] != 0u;
+    const bool pause_menu_just_closed = g_rt.was_pause_menu_open && !pause_menu_open;
+    g_rt.was_pause_menu_open = pause_menu_open;
+
+    if (act.audio_paused) {
+      if (!pause_menu_open && (!g_rt.audio_paused_by_freecam || pause_menu_just_closed)) {
+        if (!g_rt.audio_paused_by_freecam) {
+          g_rt.saved_cues_paused = GetSndEngineCuesPaused(base);
+        } else {
+          // Native pause menu just closed and unpaused cues; resume should return to unpaused.
+          g_rt.saved_cues_paused = 0u;
+        }
+        do_pause_sfx = true;
+        g_rt.audio_paused_by_freecam = true;
+      }
+      if (!pause_menu_open && g_rt.last_scene.replay_flag != 0u &&
+          (!g_rt.music_paused_by_freecam || pause_menu_just_closed)) {
+        do_pause_music = true;
+        g_rt.music_paused_by_freecam = true;
+      }
+      // Only compensate cutscene stream elapsed time while Free Cam actually holds Music paused.
+      if (g_rt.music_paused_by_freecam) {
+        if (!g_rt.stream_clock.paused()) {
+          g_rt.stream_clock.OnPauseBegin(rex::Clock::QueryGuestTickCount());
+        } else if (act.step_frame_now) {
+          const uint64_t frame_ticks =
+              static_cast<uint64_t>(double(rex::Clock::GetGuestTickFrequency()) * kStreamFrameSeconds);
+          g_rt.stream_clock.OnStepOneFrame(frame_ticks);
+        }
+      }
+    } else if (g_rt.stream_clock.paused() || g_rt.audio_paused_by_freecam || g_rt.music_paused_by_freecam) {
+      if (g_rt.stream_clock.paused()) {
+        uint64_t starts[kBgmSourceSlotCount]{};
+        bool active[kBgmSourceSlotCount]{};
+        SnapshotActiveBgmSources(base, starts, active);
+        g_rt.stream_clock.OnPauseEnd(rex::Clock::QueryGuestTickCount(), starts, active);
+      }
+      if (g_rt.audio_paused_by_freecam) {
+        do_resume_sfx = !pause_menu_open;
+        restore_cues_paused = g_rt.saved_cues_paused;
+        g_rt.audio_paused_by_freecam = false;
+        g_rt.saved_cues_paused = 0u;
+      }
+      if (g_rt.music_paused_by_freecam) {
+        do_resume_music = !pause_menu_open;
+        g_rt.music_paused_by_freecam = false;
+      }
+    }
+
+    if (act.exited_now) {
+      if (g_rt.cam_initialized && g_rt.flown_view != 0u) {
+        StoreBeF32(base, g_rt.flown_view + kCameraRollOffset, g_rt.saved_game_roll);
+      }
+      g_rt.cam_initialized = false;
+      g_rt.flown_view = 0u;
+      g_rt.reset_pending = false;
+      ClearHeldInputsLocked();
+      REXLOG_INFO("[doa4][FREECAM] exited and restored guest state (pause={} scale={:.2f})",
+                  base[kPauseFlagAddr], LoadBeF32(base, kTimeScaleAddr));
+    }
+
+    g_double_step.store(act.double_step, std::memory_order_release);
+    g_freeze_timers.store(act.freeze_timers, std::memory_order_release);
+    g_hide_game_hud.store(act.hide_game_hud, std::memory_order_release);
+    g_active.store(act.active, std::memory_order_release);
   }
 
-  g_double_step.store(act.double_step, std::memory_order_release);
-  g_freeze_timers.store(act.freeze_timers, std::memory_order_release);
-  g_hide_game_hud.store(act.hide_game_hud, std::memory_order_release);
-  g_active.store(act.active, std::memory_order_release);
+  // Call XACT guest wrappers outside g_rt.mu.
+  if (do_pause_sfx) {
+    SetSndEngineCuesPaused(base, 1u);
+    SetXactCategoryPaused(ctx, base, kXactCatVoiceAddr, true);
+    SetXactCategoryPaused(ctx, base, kXactCatStageAddr, true);
+    SetXactCategoryPaused(ctx, base, kXactCatFightAddr, true);
+  }
+  if (do_pause_music) {
+    SetXactCategoryPaused(ctx, base, kXactCatMusicAddr, true);
+  }
+  if (do_resume_sfx) {
+    SetSndEngineCuesPaused(base, restore_cues_paused);
+    SetXactCategoryPaused(ctx, base, kXactCatVoiceAddr, false);
+    SetXactCategoryPaused(ctx, base, kXactCatStageAddr, false);
+    SetXactCategoryPaused(ctx, base, kXactCatFightAddr, false);
+  }
+  if (do_resume_music) {
+    SetXactCategoryPaused(ctx, base, kXactCatMusicAddr, false);
+  }
+}
+
+FiberPassState BeginFiberSchedulerPass(uint8_t* base) {
+  FiberPassState pass{};
+  if (!base || !g_freeze_timers.load(std::memory_order_acquire)) return pass;
+  const uint32_t target_mask = PauseHoldSlotMask(base[kSceneStateAddr]);
+  uint32_t flags[kFiberTaskSlotCount]{};
+  for (size_t s = 0; s < kFiberTaskSlotCount; ++s) {
+    flags[s] = LoadBeU32(base, kFiberTaskTableAddr + uint32_t(s) * kFiberTaskStride);
+    pass.pre_hold_prio[s] = base[kTaskHoldPriorityAddr + uint32_t(s)];
+  }
+  pass.held_mask = ApplyTransientFiberHold(flags, target_mask);
+  if (pass.held_mask != 0u) {
+    for (size_t s = 0; s < kFiberTaskSlotCount; ++s) {
+      if ((pass.held_mask & (1u << s)) != 0u) {
+        StoreBeU32(base, kFiberTaskTableAddr + uint32_t(s) * kFiberTaskStride, flags[s]);
+      }
+    }
+  }
+  return pass;
+}
+
+void EndFiberSchedulerPass(uint8_t* base, const FiberPassState& pass) {
+  if (!base || pass.held_mask == 0u) return;
+  uint32_t flags[kFiberTaskSlotCount]{};
+  uint8_t post_hold_prio[kFiberTaskSlotCount]{};
+  for (size_t s = 0; s < kFiberTaskSlotCount; ++s) {
+    if ((pass.held_mask & (1u << s)) != 0u) {
+      flags[s] = LoadBeU32(base, kFiberTaskTableAddr + uint32_t(s) * kFiberTaskStride);
+      post_hold_prio[s] = base[kTaskHoldPriorityAddr + uint32_t(s)];
+    } else {
+      post_hold_prio[s] = kFiberHoldPrioNone;
+    }
+  }
+  RestoreTransientFiberHold(flags, pass.pre_hold_prio, post_hold_prio, pass.held_mask);
+  for (size_t s = 0; s < kFiberTaskSlotCount; ++s) {
+    if ((pass.held_mask & (1u << s)) != 0u) {
+      StoreBeU32(base, kFiberTaskTableAddr + uint32_t(s) * kFiberTaskStride, flags[s]);
+    }
+  }
+}
+
+void OnGetElapsedTimeOfActiveSource(PPCContext& ctx, uint8_t* base) {
+  const uint32_t mgr = ctx.r3.u32;
+  __imp__sub_82778868(ctx, base);
+  if (!base || ctx.r3.u64 == 0u || !ValidGuestPtr(mgr)) return;
+
+  // Match sub_82778868's exact fade-kind priority order: 2 (steady), 3 (fading up), 4 (fading down).
+  static constexpr uint32_t kFadeKinds[3] = {2u, 3u, 4u};
+  size_t found_slot = kBgmSourceSlotCount;
+  uint64_t found_start = 0u;
+  for (uint32_t kind : kFadeKinds) {
+    for (size_t i = 0; i < kBgmSourceSlotCount; ++i) {
+      const uint32_t src = mgr + kBgmSourcesOff + uint32_t(i) * kBgmSourceStride;
+      if (LoadBeU32(base, src + kBgmSourceInUseOff) == 1u &&
+          LoadBeU32(base, src + kBgmSourceFadeKindOff) == kind) {
+        found_slot = i;
+        found_start = LoadBeU64(base, src + kBgmSourceStartTimeOff);
+        break;
+      }
+    }
+    if (found_slot < kBgmSourceSlotCount) break;
+  }
+  if (found_slot >= kBgmSourceSlotCount) return;
+
+  const uint64_t now_tb = rex::Clock::QueryGuestTickCount();
+  std::lock_guard<std::mutex> lk(g_rt.mu);
+  ctx.r3.u64 = g_rt.stream_clock.AdjustElapsed(found_slot, found_start, ctx.r3.u64, now_tb);
+}
+
+void OnStepSubtitleTweenAndDraw(PPCContext& ctx, uint8_t* base) {
+  if (!base || !g_freeze_timers.load(std::memory_order_acquire) ||
+      LoadBeU32(base, kSubtitleActiveAddr) == 0u) {
+    __imp__sub_823C5BC8(ctx, base);
+    return;
+  }
+  uint32_t saved_len[kSubtitleTweenCount]{};
+  for (size_t i = 0; i < kSubtitleTweenCount; ++i) {
+    const uint32_t addr = kSubtitleTweenLenBaseAddr + uint32_t(i) * kSubtitleTweenStride;
+    saved_len[i] = LoadBeU32(base, addr);
+    StoreBeU32(base, addr, 0xFFFFFFFFu);
+  }
+  const uint32_t saved_rem = LoadBeU32(base, kSubtitleRemainingAddr);
+  const uint32_t saved_act = LoadBeU32(base, kSubtitleActiveAddr);
+  __imp__sub_823C5BC8(ctx, base);
+  for (size_t i = 0; i < kSubtitleTweenCount; ++i) {
+    const uint32_t addr = kSubtitleTweenLenBaseAddr + uint32_t(i) * kSubtitleTweenStride;
+    StoreBeU32(base, addr, saved_len[i]);
+  }
+  StoreBeU32(base, kSubtitleRemainingAddr, saved_rem);
+  StoreBeU32(base, kSubtitleActiveAddr, saved_act);
 }
 
 bool ShouldDoubleStep() {
@@ -488,6 +789,9 @@ void Shutdown() {
   std::lock_guard<std::mutex> lk(g_rt.mu);
   g_rt.session.RequestExit();
   g_rt.photo_cb = nullptr;
+  g_rt.audio_paused_by_freecam = false;
+  g_rt.music_paused_by_freecam = false;
+  g_rt.stream_clock.Reset();
   g_active.store(false, std::memory_order_release);
   g_double_step.store(false, std::memory_order_release);
   g_freeze_timers.store(false, std::memory_order_release);
@@ -603,6 +907,19 @@ void OnRenderHudFrame(PPCContext& ctx, uint8_t* base) {
   base[kHudEnableAddr] = prev;
 }
 
+bool TrySuppressPausedFxSpawn(PPCContext& ctx, uint8_t* base) {
+  if (!base) return false;
+  if (!ShouldSuppressPausedFxSpawn(ShouldFreezeTimers(), base[kStagePauseByteAddr])) {
+    return false;
+  }
+  const uint32_t out_ref = ctx.r3.u32;
+  if (ValidGuestPtr(out_ref)) {
+    StoreBeU32(base, out_ref + 0u, 0u);
+    StoreBeU32(base, out_ref + 4u, 0u);
+  }
+  return true;
+}
+
 }  // namespace doa4::freecam::runtime
 
 // Hook 1: cam_BuildViewProjectionForSlot (0x8231A4D8, r3 = view_ptr).
@@ -668,4 +985,38 @@ REX_HOOK_RAW(sub_823F0118) {
   rex::memory::store_and_swap<float>(base + kReplayFrameDeltaAddr, saved_dt);
   base[kReplayPlaybackModeAddr] = saved_mode;
   base[kReplayCameraModeAddr] = saved_cam;
+}
+
+// Hook 6: snd_GetElapsedTimeOfActiveSource (0x82778868).
+// Subtracts time spent paused in Free Camera so Story Mode cutscene audio-wait
+// synchronization (snd_GetStreamPositionInFrames -> script_StepFightScript)
+// does not jump ahead and skip the cutscene after unpausing.
+REX_HOOK_RAW(sub_82778868) {
+  doa4::freecam::runtime::OnGetElapsedTimeOfActiveSource(ctx, base);
+}
+
+// Hook 7: ui_StepSubtitleTweenAndDraw (0x823C5BC8).
+// Keeps cutscene subtitles drawn at their exact frozen state while Free Camera
+// is paused instead of letting their tweens and duration timer count down to 0.
+REX_HOOK_RAW(sub_823C5BC8) {
+  doa4::freecam::runtime::OnStepSubtitleTweenAndDraw(ctx, base);
+}
+
+// Hooks 8 & 9: fx_SpawnEmitterC (0x8237C4D0) and fx_CreateRotatingEmitterNodeA (0x8237CAE8).
+// In Stage 0x1A (Kasumi's Waterfall Bridge cutscene, scene 24 frame 2211 Hayate teleport),
+// stageobj_Stage1AStepParticlesAndSpawns (0x825AB130) calls both without checking the stage
+// pause byte DAT_83101f3b == 0 (unlike sibling teleport cutscenes 27/28 in 0x82588438 and
+// 0x826D0D38). While Free Camera stays paused on frame 2211, fx_UpdateEffectNodeLists is
+// paused so 120 emitters/sec pile up in liveNodes until g_gfx_FrameArena overflows and
+// gfx_FrameArenaAlloc (0x827819A0) throws std::bad_alloc (0xE06D7363). Suppressing spawns
+// on paused frames using the functions' native null-outRef contract fixes the crash while
+// preserving the single spawn on the stepped/live frame 2211.
+REX_HOOK_RAW(sub_8237C4D0) {
+  if (doa4::freecam::runtime::TrySuppressPausedFxSpawn(ctx, base)) return;
+  __imp__sub_8237C4D0(ctx, base);
+}
+
+REX_HOOK_RAW(sub_8237CAE8) {
+  if (doa4::freecam::runtime::TrySuppressPausedFxSpawn(ctx, base)) return;
+  __imp__sub_8237CAE8(ctx, base);
 }

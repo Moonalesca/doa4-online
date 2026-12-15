@@ -3,9 +3,65 @@
 // tests/host/freecam_state_host_test.cpp.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace doa4::freecam {
+
+inline constexpr size_t kFiberTaskSlotCount = 24u;
+inline constexpr uint32_t kFiberFlagActive = 0x1u;
+inline constexpr uint32_t kFiberFlagHeld = 0x2u;
+inline constexpr uint8_t kFiberHoldPrioNone = 0xFFu;
+inline constexpr size_t kBgmSourceSlotCount = 3u;
+
+// Bitmask of fiber task table slots (0x83100F28) to transiently hold while Free Camera is paused.
+// Always matches DOA4's native pause list (0x82C65CA0: {2,3,5,6,7,8,9,10} = fight state machine,
+// cutscene script VM, round judgement, AI/stage, fighter step, airborne/fall physics, animation/root
+// motion, hit spheres), plus slot 1 (flow_StepStateMachine) in attract/demo mode (scene_state == 1).
+// Never holds slot 0 (game_SessionMainTask) or slot 11 (cam_UpdateAllViews / Free Camera).
+uint32_t PauseHoldSlotMask(uint8_t scene_state);
+
+// Sets kFiberFlagHeld on active, currently unheld slots in target_mask; returns bitmask of slots held.
+uint32_t ApplyTransientFiberHold(uint32_t flags[kFiberTaskSlotCount], uint32_t target_mask);
+
+// Clears kFiberFlagHeld on slots in held_mask unless the guest newly held the slot during the pass
+// (post_hold_prio[slot] != kFiberHoldPrioNone && post_hold_prio[slot] != pre_hold_prio[slot]) or
+// deactivated the slot. Comparing against pre_hold_prio avoids mistaking a stale non-0xFF priority
+// left on an inactive slot by an earlier fiber_HoldTasks call for a new guest hold.
+void RestoreTransientFiberHold(uint32_t flags[kFiberTaskSlotCount],
+                               const uint8_t pre_hold_prio[kFiberTaskSlotCount],
+                               const uint8_t post_hold_prio[kFiberTaskSlotCount],
+                               uint32_t held_mask);
+
+// Returns true when an unguarded per-frame emitter spawner (such as Stage 0x1A's
+// scene 24 frame 2211 Hayate teleport spawn in sub_825AB130, which omits the
+// DAT_83101f3b == 0 check present in sibling scenes 27/28) must be suppressed
+// because fx_UpdateEffectNodeLists is paused and new nodes would accumulate in
+// liveNodes until g_gfx_FrameArena overflows (std::bad_alloc 0xE06D7363).
+bool ShouldSuppressPausedFxSpawn(bool freeze_timers, uint8_t stage_pause_byte);
+
+// Tracks paused PPC timebase ticks per BGM stream source slot (0..2) so cutscene wait-on-audio
+// synchronization (snd_GetElapsedTimeOfActiveSource, 0x82778868) does not jump ahead after unpausing.
+class StreamClockCompensator {
+ public:
+  void Reset();
+  void OnPauseBegin(uint64_t now_tb);
+  void OnStepOneFrame(uint64_t frame_ticks);
+  void OnPauseEnd(uint64_t now_tb, const uint64_t active_start_times[kBgmSourceSlotCount],
+                  const bool active_mask[kBgmSourceSlotCount]);
+  uint64_t AdjustElapsed(size_t slot, uint64_t start_time, uint64_t raw_elapsed, uint64_t now_tb);
+  bool paused() const { return paused_; }
+
+ private:
+  struct Slot {
+    bool valid = false;
+    uint64_t start_time = 0;
+    uint64_t accumulated = 0;
+  };
+  Slot slots_[kBgmSourceSlotCount]{};
+  bool paused_ = false;
+  uint64_t pause_start_tb_ = 0;
+};
 
 enum class SpeedTier : uint8_t {
   kQuarter = 0,  // 0.25x (via 0x830B8CBC)
@@ -39,6 +95,8 @@ struct FrameActions {
   bool write_pause = false;
   uint8_t pause_value = 0;
   bool freeze_timers = false;
+  bool audio_paused = false;
+  bool step_frame_now = false;
   bool write_time_scale = false;
   float time_scale = 1.0f;
   bool double_step = false;
@@ -78,6 +136,7 @@ class SessionState {
   bool paused_ = false;
   bool step_pending_ = false;
   bool pause_written_ = false;
+  uint8_t saved_guest_pause_ = 0u;
   bool time_scale_modified_ = false;
   SpeedTier speed_ = SpeedTier::kNormal;
   bool hud_visible_ = true;

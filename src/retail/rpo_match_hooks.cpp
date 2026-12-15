@@ -705,7 +705,9 @@ REX_HOOK_RAW(sub_824395E0) {
 // The scheduler: take and wait now happen directly inside sub_8242F6E0 (after pre-sending local T + delay), so the
 // scheduler no longer pays an extra 14.6 KB ReadNetmatch copy every frame.
 REX_HOOK_RAW(sub_824F31E8) {
+  const auto fiber_pass = doa4::freecam::runtime::BeginFiberSchedulerPass(base);
   __imp__sub_824F31E8(ctx, base);
+  doa4::freecam::runtime::EndFiberSchedulerPass(base, fiber_pass);
   if (doa4::freecam::runtime::ShouldDoubleStep()) {
     static std::atomic<bool> s_in_double{false};
     if (!s_in_double.exchange(true, std::memory_order_acq_rel)) {

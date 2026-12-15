@@ -30,6 +30,7 @@
 
 #include "doa4_alpha_colours.h"
 #include "doa4_colour_costumes.h"
+#include "doa4_freecam_runtime.h"
 #include "doa4_guest.h"
 #include "doa4_teleport_light.h"
 #include "rollback/rb_announce.h"  // DOA4_RB_ANNOUNCE (rollback levelling, ledger R216): empty in the plain target
@@ -157,7 +158,11 @@ std::atomic<bool> g_full_said{false};
 }  // namespace
 
 // D5: the fighter of this thread's effect commands, for the call.
+// While Free Camera is paused (fx_UpdateEffectNodeLists skipped), skip spawning
+// fighter effects so persistent (bit-31 / 0x8302F048) emitters cannot pile up in
+// fx_GetEffectManager()->liveNodes and overflow g_gfx_FrameArena.
 REX_HOOK_RAW(sub_82378CB8) {
+  if (doa4::freecam::runtime::ShouldFreezeTimers()) return;
   tl::FighterScope scope(ctx.r3.u32 < 4 ? int(ctx.r3.u32) : -1);
   __imp__sub_82378CB8(ctx, base);
 }

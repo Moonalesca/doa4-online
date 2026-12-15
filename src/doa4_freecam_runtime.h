@@ -13,6 +13,8 @@
 #include "doa4_freecam_binds.h"
 #include "doa4_freecam_state.h"
 
+struct PPCContext;
+
 namespace doa4::freecam::runtime {
 
 struct LiveHudSnapshot {
@@ -47,7 +49,18 @@ PadBindTable GetPadBinds();
 KeyBindTable GetKeyBinds();
 
 // Called from sub_824F4498 (src/net/np_session.cpp) once per rendered frame.
-void OnFrameHead(uint8_t* base);
+void OnFrameHead(PPCContext& ctx, uint8_t* base);
+
+// Snapshot of transient fiber holds applied around __imp__sub_824F31E8.
+struct FiberPassState {
+  uint32_t held_mask = 0u;
+  uint8_t pre_hold_prio[kFiberTaskSlotCount]{};
+};
+
+// Called around __imp__sub_824F31E8 (src/retail/rpo_match_hooks.cpp) to transiently hold
+// fight/cutscene fiber slots while paused without mutating DOA4's hold-priority table.
+FiberPassState BeginFiberSchedulerPass(uint8_t* base);
+void EndFiberSchedulerPass(uint8_t* base, const FiberPassState& pass);
 
 // Called from sub_824F31E8 (src/retail/rpo_match_hooks.cpp) for 2x speed cadence.
 bool ShouldDoubleStep();
