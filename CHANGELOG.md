@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.34 (2026-12-14)
+
+### Fixed
+- **Free Camera pause while airborne & during Story Mode cutscenes:**
+  - Transiently holds DOA4's native pause fiber slots (`{2, 3, 5, 6, 7, 8, 9, 10}`, plus slot `1` in attract/demo mode) around `frame_RunFiberTaskTable` (`sub_824F31E8`) without mutating DOA4's hold-priority table (`0x830B8CC0`), freezing falling/airborne fighters and cutscene script progression in place while keeping the camera fiber responsive.
+  - Pauses and cleanly restores XACT SFX/Music categories (`Voice`, `Stage`, `Fight`, and `Music` in cutscenes) while respecting DOA4's native pause menu, compensates BGM stream elapsed time in `snd_GetElapsedTimeOfActiveSource` (`sub_82778868`) so unpausing cutscenes never jumps ahead or skips lines, and freezes subtitle tweens/timers in `ui_StepSubtitleTweenAndDraw` (`sub_823C5BC8`).
+  - **Cutscene frame-step crash on Kasumi's Waterfall Bridge (Hayate teleport):** Suppressed paused-frame emitter spawns in `fx_SpawnEmitterC` (`sub_8237C4D0`), `fx_CreateRotatingEmitterNodeA` (`sub_8237CAE8`), and `fx_StepFighterSlotEffects` (`sub_82378CB8`) while `fx_UpdateEffectNodeLists` is paused, preventing Stage `0x1A` scene 24 frame 2211 (which omits DOA4's `DAT_83101f3b == 0` check) and persistent fighter effects from piling up in `liveNodes` and overflowing `g_gfx_FrameArena` (`std::bad_alloc`).
+- **Avatar Lobby TV audio disconnect on Savannah Safari (`0x18`) and all stages (`sdk-041` `ee0ba24d`):**
+  - Reimplemented `snd_AllocVoice` (`sub_8277A998`) and `snd_DestroyWaveBankVoices` (`sub_8277B140`) in `doa4_audio_guard_hooks.cpp` so failed voice allocations (`0x80004005`) never leave dangling nodes or corrupt the `voiceCount` cap, clamped invalid zero/negative 3D spread (`sub_82541F00`), stopped stale stage-cue range `0x30000000-0x3FFFFFFF` on spectate round transitions (`sub_823EB380`), and detected/reset poisoned `AudioDspReverb` NaN/Inf state (`sub_8296C020`) alongside SDK-level XMA/APU non-finite output sanitization (`ee0ba24d`).
+- **Match Search / Lobby connection speed indicator accuracy:**
+  - Periodically reports each peer's actual measured RTT to the DOA4 Online server (`RTT_REPORT`) even before entering a lobby, clamps sub-millisecond loopback RTT to `1 ms` instead of `0`, maintains a recent-RTT cache across lobby transitions, and live-updates active `XNQOS` probe result blocks (`LiveQosTracker`) inside `live_qos_mu` as fresher direct/relay/server-sum RTT measurements arrive.
+- **High CPU usage in Zack's Shop and Avatar Customize menu (`sdk-041` `ee0ba24d`):**
+  - Added a `SharedMemory::MakeTilesResident` fast path in `rexglue-sdk` (`ee0ba24d`) that skips redundant `WatchPhysicalWrites` (`VirtualProtect`) syscalls on per-frame render-target resolves whose pages are already valid, GPU-written, and hard-watched, cutting repeated kernel page-protection churn in Zack's Shop and Avatar Customize menus.
+
+### Improved
+- **Profile-Guided Optimization (PGO):** Refreshed the LLVM 23.1.4 PGO profile (`pgo/doa4.profdata`) for `0.4.34`.
+
 ## 0.4.33 (2026-12-14)
 
 ### Added
