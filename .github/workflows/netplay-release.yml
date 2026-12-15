@@ -266,6 +266,20 @@ jobs:
               print("Runtime library / ABI floor check failed:\n" + "\n".join(sorted(set(bad))))
               sys.exit(1)
           print(f"Runtime libraries & ABI floor OK ({len(targets)} binaries/libraries checked: zero missing ldd, GLIBC <= 2.35, GLIBCXX <= 3.4.30)")
+          nm_out = subprocess.check_output(
+              ["nm", "-DC", "--defined-only", os.path.join(build, "librexbase.so")],
+              text=True,
+              errors="replace",
+          )
+          spdlog_exports = []
+          for line in nm_out.splitlines():
+              parts = line.split(None, 2)
+              if len(parts) == 3 and "spdlog::" in parts[2].split("(", 1)[0]:
+                  spdlog_exports.append(parts[2])
+          if spdlog_exports:
+              print("librexbase.so unexpectedly exports spdlog symbols:\n" + "\n".join(spdlog_exports[:30]))
+              sys.exit(1)
+          print("Verified librexbase.so exports 0 spdlog:: symbols")
           PY
       - name: Stage (Linux)
         run: |
