@@ -74,6 +74,12 @@ class ModeSelectCopies(unittest.TestCase):
         # QUIT GAME and PC SETTINGS leave MODE SELECT without a build error.
         with open(os.path.join(ROOT, "src", "doa4_ta_tag_all_hooks.cpp"), encoding="utf-8") as f:
             text = f.read()
+        # exactly one hook in the whole of src (a second one is the linker's duplicate symbol)
+        hooks_in_src = 0
+        for path in glob.glob(os.path.join(ROOT, "src", "**", "*.cpp"), recursive=True):
+            with open(path, encoding="utf-8", errors="replace") as f:
+                hooks_in_src += len(re.findall(r"^REX_HOOK(?:_RAW)?\(sub_8252DAB8\)", f.read(), re.M))
+        self.assertEqual(hooks_in_src, 1, "src must hook sub_8252DAB8 exactly once")
         hook = re.search(r"REX_HOOK_RAW\(sub_8252DAB8\) \{(.*?)\n\}", text, re.S)
         self.assertIsNotNone(hook, "doa4_ta_tag_all_hooks.cpp has no sub_8252DAB8 hook")
         self.assertIn("doa4_mode_select_init(ctx, base);", hook.group(1))
