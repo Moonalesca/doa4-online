@@ -42,12 +42,11 @@
     reason neither fighter showed a reflection on the two stages whose water the fighters stand in. The extras costumes are
     rebuilt at start-up by themselves; **import the swimsuits again** (the "built by an older importer" note shows).
     Not yet tested in the game.
-  - **DOA2U outfits and other library costumes on those stages:** a converted DOA2U outfit had shadow copies but no
-    reflection group. At start-up every library model is now served with a reflection group (its textured shadow
-    copies, listed again), and library costumes of the swimsuit kind get the retail settings too; the files in
-    your costume folders never change, and the DOA2U physics still find their model. The log says how many models were
-    changed ("reflection copies: ..."). Not yet tested in the game. A DOA2U outfit's own model settings are left as
-    imported: changing them broke its shadow into flickering wedges (seen with Helena on the Training stage).
+  - **Library costumes on those stages:** library costumes of the swimsuit kind are served with the retail settings at
+    start-up; the files in your costume folders never change. The log says how many models were changed ("reflection
+    copies: ..."). Not yet tested in the game. DOA2U outfits are served exactly as imported, so their water reflections
+    are still missing: changing their model settings broke their shadow into flickering wedges, and adding a reflection
+    group without that change froze the game at a black screen on boot.
   - Not yet fixed: the swimsuits' missing physics.
 
 ## 0.4.0 (2026-12-05)

@@ -4396,14 +4396,14 @@ class DeadOrAlive4App : public rex::ReXApp {
       loaded = lib::Load(UserData(), heads);
       for (const std::string& s : loaded.skipped) REXLOG_WARN("[doa4][LIBRARY] skipped {}", s);
       {
-        // Kyoto in Bloom / dinosaur stage water reflections (doa4_model_copies.h): each model is served with a
-        // reflection group and the retail copy flags; the files on disk never change. The DOA2U runtime is told which
+        // Kyoto in Bloom / dinosaur stage water reflections (doa4_model_copies.h): built copies are served with the
+        // retail copy flags; DOA2U-kind models are served as imported; the files on disk never change. The DOA2U runtime is told which
         // bytes changed so that it still matches each model to its package.
         doa4::model_copies::Summary copies = doa4::model_copies::FixLoaded(&loaded);
         for (const std::string& s : copies.refused) REXLOG_WARN("[doa4][LIBRARY] reflection copies kept as imported: {}", s);
         for (auto& [size, original] : copies.edited_models) doa4::doa2u::AddServedEdits(size, std::move(original));
-        REXLOG_INFO("[doa4][LIBRARY] reflection copies: {} models read, {} given a reflection group, {} copies' flags set "
-                    "as retail, {} kept as imported", copies.models, copies.reflections_added, copies.flags_fixed,
+        REXLOG_INFO("[doa4][LIBRARY] reflection copies: {} models read, {} DOA2U-kind models served as imported, {} copies' "
+                    "flags set as retail, {} kept as imported", copies.models, copies.kept_textured, copies.flags_fixed,
                     copies.refused.size());
       }
       if (colours.usable && !colour->test_unequal) {

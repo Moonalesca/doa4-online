@@ -33,9 +33,6 @@ Bytes ReadAll(const afs::Source& s, uint64_t at, uint64_t n, const char* what) {
 uint32_t Be32(const Bytes& b, size_t at) {
   return (uint32_t(b[at]) << 24) | (uint32_t(b[at + 1]) << 16) | (uint32_t(b[at + 2]) << 8) | uint32_t(b[at + 3]);
 }
-void PutBe32(Bytes* b, size_t at, uint32_t v) {
-  for (int k = 0; k < 4; ++k) (*b)[at + size_t(k)] = uint8_t(v >> (24 - 8 * k));
-}
 
 // The MdlGeo resource (USER resource 1) of an XPR2 file and its offset in the file. Only the header and that resource
 // are read. Resources 0-3 must be the four USER resources, as in every DOA4 model (RetailDeclFlags asks the same).
@@ -89,7 +86,7 @@ bool IsMarker(const tpr::T2Group& g, uint8_t v) { return g.kind == tpr::T2Group:
 void PlanOrThrow(const afs::Source& tpr_src, const afs::Source& cat_src, Fix* out) {
   if (cat_src.size() > kCatLimit) Refuse("the .cat is larger than 64 MB");
   const Bytes cat = ReadAll(cat_src, 0, cat_src.size(), "the .cat");
-  CatMap map = ReadCatMap(cat);
+  const CatMap map = ReadCatMap(cat);
   const auto [blob, blob_at] = MdlGeo(tpr_src);
   const tpr::ChunkHead h = tpr::ParseChunkHead(blob, 0);
   if (!tpr::MagicIs(h.magic, "MdlGeo")) Refuse("resource 1 is not MdlGeo");
@@ -100,56 +97,24 @@ void PlanOrThrow(const afs::Source& tpr_src, const afs::Source& cat_src, Fix* ou
     return geo[id];
   };
 
-  // 1. The reflection group: the shadow group's copies, when each decl of each has a texture coordinate element.
-  const bool has2 = std::any_of(map.groups.begin() + 1, map.groups.end(), [](const auto& g) { return IsMarker(g, 2); });
+  // A model whose shadow copies are textured (the DOA2U converter's kind) is served exactly as imported. Two changes to
+  // it were tried and both broke the game: setting word 8 of its copies broke its shadow into flickering wedges (the
+  // DOA2U runtime's 32-byte shadow caster binding does not take a dynamic vertex stream outside the model, so the native
+  // 12-byte caster drew them; seen on the Training stage 2026-12-15), and serving its .cat with an added 0x02 group
+  // while keeping the words froze the game at a black screen on boot (2026-12-15).
   const auto g4 = std::find_if(map.groups.begin() + 1, map.groups.end(), [](const auto& g) { return IsMarker(g, 4); });
   const auto has_texcoord = [](const tpr::Decl& d) {
     return std::any_of(d.elems.begin(), d.elems.end(), [](const tpr::DeclElem& e) { return e.a != 0xFF && e.e == kTexcoord; });
   };
-  bool textured_shadows = false;  // any shadow copy with a texture coordinate element: the DOA2U converter's kind
   if (g4 != map.groups.end())
     for (const auto& [code, id] : g4->items)
-      for (const auto& dc : object(id).decls) textured_shadows = textured_shadows || has_texcoord(dc);
-  if (!has2 && g4 != map.groups.end() && !g4->items.empty()) {
-    bool textured = true;
-    for (const auto& [code, id] : g4->items) {
-      const auto& ob = object(id);
-      textured = textured && !ob.decls.empty() && std::all_of(ob.decls.begin(), ob.decls.end(), has_texcoord);
-    }
-    if (textured) {
-      tpr::T2Group g2;
-      g2.kind = tpr::T2Group::Kind::kMarker;
-      g2.value = 2;
-      g2.items = g4->items;
-      // The old map's bytes up to (not including) its end byte, the new group, the end byte; placed at the end of the
-      // file (16-aligned) so that no other offset of the cat moves.
-      Bytes fresh(cat.begin() + map.start, cat.begin() + int64_t(map.end) - 1);
-      const Bytes group = tpr::T2Bytes(g2);
-      fresh.insert(fresh.end(), group.begin(), group.end());
-      fresh.push_back(0);
-      const uint64_t at = (cat.size() + 15) & ~uint64_t(15);
-      if (at > 0xFFFFFFFFull) Refuse("the .cat is too large to grow");
-      Bytes served = cat;
-      served.resize(size_t(at), 0);
-      served.insert(served.end(), fresh.begin(), fresh.end());
-      served.resize((served.size() + 15) & ~size_t(15), 0);
-      for (size_t q : map.dir) PutBe32(&served, q + 4, uint32_t(at));
-      // Read back the way the game's walk reads it: the same groups plus the new one.
-      const CatMap check = ReadCatMap(served);
-      if (check.groups.size() != map.groups.size() + 1 || !IsMarker(check.groups.back(), 2) ||
-          check.groups.back().items != g4->items)
-        Refuse("the rewritten type-2 map does not read back");
-      map.groups.push_back(std::move(g2));
-      out->cat = std::move(served);
-      out->reflection_added = true;
-    }
-  }
+      for (const auto& dc : object(id).decls)
+        if (has_texcoord(dc)) {
+          out->kept_textured = true;
+          return;
+        }
 
-  // 2. The copies' decl words, as every retail costume keeps them (slim::RetailDeclFlags). Never on a model whose
-  // shadow copies are textured (DOA2U): word 8 = 1 gives a copy a dynamic vertex stream outside the model, which the
-  // DOA2U runtime's 32-byte shadow caster binding does not take (doa2u_runtime: stream inside the resource), so the
-  // native 12-byte caster drew those copies and the shadow broke into flickering wedges (seen in the game 2026-12-15).
-  if (textured_shadows) return;
+  // The copies' decl words, as every retail costume keeps them (slim::RetailDeclFlags).
   const auto& main = map.groups[0].items;
   const auto main_flag = [&](uint32_t code) {
     for (const auto& [c, id] : main) {
@@ -257,7 +222,7 @@ Summary FixLoaded(library::Loaded* loaded) {
       if (!Plan(**t, **c, &f, &why)) {
         s.refused.push_back(label + ": " + why);
       } else {
-        s.reflections_added += f.reflection_added ? 1 : 0;
+        s.kept_textured += f.kept_textured ? 1 : 0;
         s.flags_fixed += f.copies_flagged;
         if (!f.tpr.empty()) {
           std::vector<std::pair<uint64_t, Bytes>> was;
@@ -265,7 +230,6 @@ Summary FixLoaded(library::Loaded* loaded) {
           s.edited_models.emplace_back((*t)->size(), std::move(was));
           served[t->get()] = std::make_shared<EditedSource>(*t, std::move(f.tpr));
         }
-        if (!f.cat.empty()) served[c->get()] = std::make_shared<afs::MemorySource>(std::move(f.cat));
       }
     }
     if (const auto it = served.find(t->get()); it != served.end()) *t = it->second;
