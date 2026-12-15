@@ -7,8 +7,9 @@
 //   (0,0), (80,0), (160,0), (0,51) (sprites 194-197 and 200-203). Every screen that puts a button in its text draws these.
 // - spCmdlst.xpr (spr.afs entry 42, sprite sheet 20), the Command List: image 2 (texture 4, 128x128 k_8) holds letterless
 //   green, red, blue and yellow balls and the RB, LB, RT, LT plates in 42x34 cells; images 3, 4 and 5 (textures 6, 8, 10)
-//   hold the white letters drawn over the balls (A, B, X in the top row, Y in the middle of the second row), plain, with one
-//   chevron and with two; the bare chevrons are texture 10's cells (42,68) and (84,68). Images 12 and 13 (textures 24 and
+//   hold the white letters drawn over the balls (A, B, X in the top row, Y in the middle of the second row; F, P and K,
+//   which Training mode's input history and the Command List's F/P/K mode draw over the balls, in the other cells of the
+//   first three rows), plain, with one chevron and with two; the bare chevrons are texture 10's cells (42,68) and (84,68). Images 12 and 13 (textures 24 and
 //   26, 64x64) are the small green/red and blue/yellow dots in three pressed states.
 //
 // What this does: the chosen style is composed once at start-up from the player's own copies of those two files and the
@@ -23,7 +24,9 @@
 //   ZL, ZR for the plates.
 // - Steam Controller (the 2026 one, which has the Steam Deck's buttons): A, B, X, Y in the Xbox places, as white discs
 //   (Kenney's Steam Deck icons); L1, R1, L2, R2 for the plates, as Valve names them on the Deck and this controller.
-// The Command List's letters over the balls are cleared (its chevrons stay) and its dots are recoloured to match (the
+// The Command List's A, B, X, Y letters over the balls are cleared (their chevrons stay); its F, P and K letters (Training
+// mode's input history and the Command List's F/P/K mode) stay, each put on a plain disc of its own (white; dark grey for
+// the DualShock 4 colours) that hides the controller button drawn under it; and its dots are recoloured to match (the
 // DualShock 4 icon colours, or white for DualSense, Switch and Steam). The controller pictures of the Button
 // Config screen (spOptkey.xpr) stay the Xbox pad.
 //
