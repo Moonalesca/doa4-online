@@ -480,8 +480,8 @@ void TestCmdlst() {
         }
       }
     }
-    // Textures 6, 8, 10: the letter cells hold no white; 8 and 10 keep their chevrons (texture 10's bare ones); the
-    // other cells (F, P, K...) are as they were.
+    // Textures 6, 8, 10: the letter cells hold no white; 8 and 10 keep their chevrons (texture 10's bare ones); F, P
+    // and K sit on discs of their own.
     for (int k = 0; k < 3; ++k) {
       const size_t t = orig.at[6 + 2 * size_t(k)], p = orig.at[7 + 2 * size_t(k)];
       for (int button = 0; button < 4; ++button) {
@@ -499,9 +499,26 @@ void TestCmdlst() {
         CHECK(white == 0);
         CHECK((chevron > 0) == (k > 0));
       }
-      // F (column 0, row 1) untouched.
-      for (int y = kCellH; y < 2 * kCellH; ++y) {
-        for (int x = 0; x < kCellW; ++x) CHECK(ReadIndexed(f, t, p, 128, x, y) == ReadIndexed(orig.file, t, p, 128, x, y));
+      // F, P, K (cells (0,1), (2,1), (0,2)): the letter (and chevrons) stay, over an opaque disc the size of the ball
+      // (texture 4's discs: centre (21,17), radius 15) in the style's disc colour; outside the disc, as they were.
+      const Rgba disc = style == Style::kPlayStation ? Rgba{61, 61, 69, 255} : kWhite;
+      for (const auto& cell : {std::array<int, 2>{0, 1}, std::array<int, 2>{2, 1}, std::array<int, 2>{0, 2}}) {
+        const int ox = cell[0] * kCellW, oy = cell[1] * kCellH;
+        for (int y = 0; y < kCellH; ++y) {
+          for (int x = 0; x < kCellW; ++x) {
+            const Rgba was = ReadIndexed(orig.file, t, p, 128, ox + x, oy + y);
+            const Rgba now = ReadIndexed(f, t, p, 128, ox + x, oy + y);
+            const float dx = x + 0.5f - 21, dy = y + 0.5f - 17;
+            const float d = std::sqrt(dx * dx + dy * dy);
+            if (d > 15.5f) {
+              CHECK(now == was);
+            } else if (d < 14 && was.a == 0) {
+              CHECK(Near(now, disc, 8));
+            } else if (d < 14) {
+              CHECK(Near(now, was, 8));  // the letter or a chevron, opaque in the test file
+            }
+          }
+        }
       }
     }
     // Dots: the coloured ones take the new colours (hue), white and black stay.

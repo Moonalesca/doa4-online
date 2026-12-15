@@ -542,10 +542,38 @@ void Requantize(Indexed* img, const std::vector<Rgba>& want) {
 // ---- the Command List's letters ----
 
 constexpr int kCellW = 42, kCellH = 34;
-// The cells of A, B, X and Y in textures 6, 8 and 10 (column, row).
+// The cells of A, B, X and Y in textures 6, 8 and 10 (column, row), which the Command List draws over the balls.
 constexpr int kLetterCell[4][2] = {{0, 0}, {1, 0}, {2, 0}, {1, 1}};
+// The other letter cells: F, P and K, which Training mode's input history (and the Command List's F/P/K mode) draws
+// over the same balls.
+constexpr int kMoveLetterCell[3][2] = {{0, 1}, {2, 1}, {0, 2}};
 
 void ClearCell(Canvas* c, int col, int row) { ClearBox(c, col * kCellW, row * kCellH, kCellW, kCellH); }
+
+// A disc of `colour` filling `box` (x0, y0, x1, y1 relative to the cell at (cx0, cy0)) put under the cell's picture:
+// the picture is drawn over the disc. The disc's edge is smoothed (4x4 samples a pixel).
+void PutUnder(Canvas* c, int cx0, int cy0, const std::array<int, 4>& box, const Px& colour) {
+  if (box[2] <= box[0] || box[3] <= box[1]) return;
+  const float mx = (box[0] + box[2]) / 2.0f, my = (box[1] + box[3]) / 2.0f;
+  const float rx = (box[2] - box[0]) / 2.0f, ry = (box[3] - box[1]) / 2.0f;
+  for (int y = std::max(0, box[1]); y < std::min(kCellH, box[3]); ++y) {
+    for (int x = std::max(0, box[0]); x < std::min(kCellW, box[2]); ++x) {
+      int inside = 0;
+      for (int sy = 0; sy < 4; ++sy) {
+        for (int sx = 0; sx < 4; ++sx) {
+          const float dx = (x + (sx + 0.5f) / 4 - mx) / rx, dy = (y + (sy + 0.5f) / 4 - my) / ry;
+          if (dx * dx + dy * dy <= 1) ++inside;
+        }
+      }
+      if (inside == 0) continue;
+      Px under{};
+      Over(&under, colour, inside / 16.0f);
+      Px& px = c->at(cx0 + x, cy0 + y);
+      Over(&under, px, 1);
+      px = under;
+    }
+  }
+}
 
 // An overlay as the original of another overlay; keeps it alive (as doa4_suits_labels.cpp has it).
 class OverlayAsSource final : public afs::Source {
@@ -618,10 +646,18 @@ std::string RestyleCmdlst(std::vector<uint8_t>* xpr, Style style) {
   // Texture 4: the balls and the plates become the icons.
   auto art = ReadIndexed(b, 4, 128, 128, &why);
   if (!art) return why;
+  // Where a ball sits in its cell (all four balls' boxes together, relative to their cells): F, P and K get a disc there.
+  std::array<int, 4> ball_box{kCellW, kCellH, 0, 0};
   {
     Canvas c = Decode(*art);
     constexpr int kBall[4][2] = {{0, 0}, {42, 0}, {84, 0}, {0, 34}};     // A, B, X, Y
     constexpr int kPlate[4][2] = {{84, 34}, {42, 34}, {42, 68}, {0, 68}};  // LB, RB, LT, RT
+    for (const auto& ball : kBall) {
+      const std::array<int, 4> box = ArtBox(c, ball[0], ball[1], kCellW, kCellH);
+      if (box[2] <= box[0]) continue;  // Replace below says which ball is missing
+      ball_box[0] = std::min(ball_box[0], box[0] - ball[0]), ball_box[1] = std::min(ball_box[1], box[1] - ball[1]);
+      ball_box[2] = std::max(ball_box[2], box[2] - ball[0]), ball_box[3] = std::max(ball_box[3], box[3] - ball[1]);
+    }
     for (int k = 0; k < 4; ++k) {
       if (std::string w = Replace(&c, kBall[k][0], kBall[k][1], kCellW, kCellH, ButtonIcon(style, k), kButtonName[k]);
           !w.empty()) {
@@ -635,14 +671,17 @@ std::string RestyleCmdlst(std::vector<uint8_t>* xpr, Style style) {
     Requantize(&*art, ToRgbaAll(c));
   }
 
-  // Textures 6, 8 and 10: the letters the game draws over the balls go (the icons carry their own symbols); the
-  // chevrons of 8 and 10 stay, taken from texture 10's bare chevron cells.
+  // Textures 6, 8 and 10: the A, B, X and Y letters the game draws over the balls go (the icons carry their own
+  // symbols); the chevrons of 8 and 10 stay, taken from texture 10's bare chevron cells. F, P and K: see below.
   std::optional<Indexed> letters[3];
   for (int k = 0; k < 3; ++k) {
     letters[k] = ReadIndexed(b, 6 + 2 * uint32_t(k), 128, 128, &why);
     if (!letters[k]) return why;
   }
   const Canvas chevrons = Decode(*letters[2]);  // one chevron at (42,68), two at (84,68)
+  // The F/P/K disc: white like the DualSense, Switch and Steam buttons; dark grey for the coloured PlayStation style,
+  // whose discs have four colours (the letters are white).
+  const Px disc = style == Style::kPlayStation ? Px{0.24f, 0.24f, 0.27f, 1} : Px{1, 1, 1, 1};
   for (int k = 0; k < 3; ++k) {
     Canvas c = Decode(*letters[k]);
     for (int button = 0; button < 4; ++button) {
@@ -658,6 +697,14 @@ std::string RestyleCmdlst(std::vector<uint8_t>* xpr, Style style) {
           c.at(col * kCellW + x, row * kCellH + y) = chevrons.at(from_x + x, from_y + y);
         }
       }
+    }
+    // F, P and K stay letters (Training's input history and the Command List's F/P/K mode show them): each is put on a
+    // plain disc of its own, the size of the ball, so the controller button drawn under it does not show through. An
+    // empty cell is left as it is.
+    for (const auto& cell : kMoveLetterCell) {
+      const int x0 = cell[0] * kCellW, y0 = cell[1] * kCellH;
+      if (ArtBox(c, x0, y0, kCellW, kCellH)[2] <= x0) continue;
+      PutUnder(&c, x0, y0, ball_box, disc);
     }
     Requantize(&*letters[k], ToRgbaAll(c));
   }
