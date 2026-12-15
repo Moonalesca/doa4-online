@@ -109,6 +109,7 @@ const char* TestSwitch(const char* name);
 #include "rp_stats.h"
 #include "rp_storage.h"
 #include "rp_verify.h"
+#include "rpo_addr.h"
 #include "rpo_live.h"
 #include "rpo_match_hooks.h"  // match-wait Task 5: OnFrameTop
 #include "rpo_sessions.h"
@@ -203,6 +204,9 @@ struct State {
   // (rpo::live::BoardWantFirst), the kernel's object table (LookupObject), the memory's lock (Mapped) and
   // CompleteOverlappedEx: never mu, never a store or rooms call, never a log write.
   std::mutex overlapped_mu;
+  // Live in-place XNQOS RTT refresh (never taken with mu or overlapped_mu held).
+  std::mutex live_qos_mu;
+  net::LiveQosTracker live_qos;
   // Task 7 round 3b. The meeting store (rp_meet.h): one per process, opened by Install under `on` only, before guest
   // code, on the switch's DOA4_RP_DIR; never destroyed, never replaced, so it is read without a lock. Its methods block
   // on file I/O under the store's own mutex (round 3a: about 20 ms per file another process holds, a put that reads
@@ -609,6 +613,7 @@ std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
     const bool online = g_online.load(std::memory_order_relaxed);
     const bool xn_ok = r->consoles == 0 || (r->xnaddrs != 0 && Readable(r->xnaddrs, 4 * r->consoles));
     std::vector<uint32_t> pings;
+    std::vector<net::LiveQosEntry> tracked_entries;
     std::string pinged;
     for (uint32_t i = 0; i < r->consoles; ++i) {
       std::optional<uint64_t> id;
@@ -624,6 +629,10 @@ std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
         }
         const rpo::live::PingAnswer a = rpo::live::PingFor(xn);
         pings.push_back(a.ms);
+        if (const std::optional<uint32_t> num = rpo::NumberOfXnAddr(xn); num && *num != rpo::live::Number()) {
+          tracked_entries.push_back(net::LiveQosEntry{net::kQosHeaderSize + net::kQosInfoSize * i, *num,
+                                                      uint16_t(std::min<uint32_t>(a.ms, 65535u))});
+        }
         pinged += (i ? "," : "") + std::to_string(a.ms) + " " + rpo::live::SourceText(a.source);
         if (id) data[i] = rpo::live::QosDataFor(*id);
       } else if (id && s.store) {
@@ -655,6 +664,10 @@ std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
     rex::memory::store_and_swap<uint32_t>(Host(r->out), block);
     const uint32_t handed = block;
     block = 0;  // B5: the game's from here (XNetQosRelease)
+    if (online && !tracked_entries.empty()) {
+      std::lock_guard<std::mutex> ql(s.live_qos_mu);
+      s.live_qos.Track(handed, std::move(tracked_entries));
+    }
     std::string event = "none";
     if (r->event != 0) {
       auto ev = (rt && rt->IsLoaded()) ? rt->GetObjectTable().Get<rex::kernel::IGuestEvent>(r->event)
@@ -1026,6 +1039,16 @@ std::optional<uint32_t> NetHook(std::string_view name, std::span<const uint32_t>
   // takes the SDK's path). This hook may call the store with neither State::mu nor State::overlapped_mu held (R92).
   if (name == "NetDll_XNetQosListen" && !s.answers.Skipped("qos_listen") && args.size() >= 6) return QosListen(args);
   if (name == "NetDll_XNetQosLookup" && !s.answers.Skipped("qos_lookup")) return QosLookup(args);
+  if (name == "NetDll_XNetQosRelease" && args.size() >= 2) {
+    std::lock_guard<std::mutex> ql(s.live_qos_mu);
+    s.live_qos.Release(args[1]);
+    return std::nullopt;  // let SDK free the system-heap XNQOS block
+  }
+  if (name == "NetDll_XNetCleanup") {
+    std::lock_guard<std::mutex> ql(s.live_qos_mu);
+    s.live_qos.Clear();
+    return std::nullopt;
+  }
   if (name == "NetDll_XNetXnAddrToInAddr" && !s.answers.Skipped("xnaddr_inaddr")) return XnAddrToInAddr(args);
   // Task 13: the stats enumerator (a synchronous call's hook: the store may be called here, R92)
   if (stats_enum::Takes(name, s.answers)) return StatsEnum(args);
@@ -3249,7 +3272,22 @@ void OnFrame(uint8_t* base) {
   // Task 14 (wiring, compiled by t14a, run first by Task 18): the rooms' frame step (pushes, heartbeat, re-join, late
   // replies, RTT_REPORT), with no lock of the stand-in held, before the held requests are taken below
   const bool online = g_online.load(std::memory_order_relaxed);
-  if (online) rpo::live::OnFrame(async::NowMs());
+  if (online) {
+    rpo::live::OnFrame(async::NowMs());
+    std::lock_guard<std::mutex> ql(s.live_qos_mu);
+    if (!rpo::live::Online()) {
+      s.live_qos.Clear();
+    } else {
+      const std::vector<net::LiveQosUpdate> qos_updates = s.live_qos.CollectUpdates(rpo::live::LivePingFor);
+      for (const net::LiveQosUpdate& u : qos_updates) {
+        if (Mapped(u.guest_addr, 4, rex::memory::PageAccess::kReadWrite)) {
+          DOA4_RB_ANNOUNCE(Host(u.guest_addr), 4);
+          rex::memory::store_and_swap<uint16_t>(Host(u.guest_addr), u.rtt_ms);
+          rex::memory::store_and_swap<uint16_t>(Host(u.guest_addr + 2), u.rtt_ms);
+        }
+      }
+    }
+  }
   // M1 B3 (R314): the board holds' step, right after the rooms' frame step so this frame's Puts are seen, with no lock
   // of the stand-in held (BoardStep takes overlapped_mu itself, never mu)
   if (online && BoardHoldsOn()) BoardStep();

@@ -234,6 +234,7 @@ class Client {
   bool SendRoomBonusClaim(const wire::RoomBonusClaim& msg);
   bool SendEconomyMigrate(const wire::EconomyMigrate& msg);
   bool SendEconomyEquip(const wire::EconomyEquip& msg);
+  bool SendRttReport(const wire::RttReport& msg);
   std::optional<wire::EconomyState> SyncEconomyBuy(
       const wire::EconomyBuy& msg, std::chrono::milliseconds timeout = std::chrono::milliseconds(3000));
   std::optional<wire::EconomyState> SyncEconomyMilestone(

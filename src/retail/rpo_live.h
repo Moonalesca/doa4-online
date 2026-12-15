@@ -535,13 +535,17 @@ std::map<uint64_t, ListedRoom> LastRoomList();  // the kept entries of the lates
 // with XNetQosRelease.
 inline constexpr uint32_t kFixedPingMs = 150;
 inline constexpr uint32_t kMaxPingMs = 65535;
+inline constexpr uint32_t kRecentPeerRttTtlMs = 10u * 60u * 1000u;
+inline constexpr size_t kRecentPeerRttCap = 64u;
 struct PingAnswer {
   uint32_t ms = kFixedPingMs;
-  enum class Source { kMeasured, kServerSum, kFixed } source = Source::kFixed;
+  enum class Source { kMeasured, kRecent, kServerSum, kFixed } source = Source::kFixed;
   bool operator==(const PingAnswer&) const = default;
 };
-const char* SourceText(PingAnswer::Source source);  // "measured", "sum", "fixed"
+const char* SourceText(PingAnswer::Source source);  // "measured", "recent", "sum", "fixed"
 PingAnswer PingFor(std::span<const uint8_t, 36> xnaddr);
+// Silent live measured RTT lookup (from Carrier::PingMs or test seam) for per-frame in-place XNQOS refresh.
+std::optional<uint32_t> LivePingFor(uint32_t number);
 std::optional<std::vector<uint8_t>> QosDataFor(uint64_t sid);
 std::optional<uint64_t> HostedSid();
 bool KeepHostedQos(uint64_t sid, std::span<const uint8_t> data);

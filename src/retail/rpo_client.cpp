@@ -627,6 +627,11 @@ bool Client::SendEconomyEquip(const wire::EconomyEquip& msg) {
   return SendEncodedPost(wire::kTypeEconomyEquip, wire::Encode(msg));
 }
 
+bool Client::SendRttReport(const wire::RttReport& msg) {
+  if (link() != Link::kUp) return false;
+  return SendEncodedPost(wire::kTypeRttReport, wire::Encode(msg));
+}
+
 std::optional<wire::EconomyState> Client::SyncEconomyBuy(const wire::EconomyBuy& msg,
                                                          std::chrono::milliseconds timeout) {
   auto slot = SyncRoundTrip(wire::kTypeEconomyBuy, wire::Encode(msg), timeout);

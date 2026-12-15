@@ -909,6 +909,11 @@ struct Rooms {
   uint32_t signins_seen = 0;
   std::optional<uint32_t> rtt_sent;
   uint32_t rtt_sent_ms = 0;
+  struct RecentRtt {
+    uint32_t ms = 0;
+    uint32_t seen_ms = 0;
+  };
+  std::map<uint32_t, RecentRtt> recent_rtt;
   std::optional<uint32_t> last_frame;
   std::map<uint64_t, ListedRoom> listed;
   RoomCounters counters;
@@ -1170,6 +1175,7 @@ void ResetRoomsForTest() {
   r.signins_seen = 0;
   r.rtt_sent.reset();
   r.rtt_sent_ms = 0;
+  r.recent_rtt.clear();
   r.last_frame.reset();
   r.listed.clear();
   r.counters = {};
@@ -1769,6 +1775,7 @@ void OnFrame(uint32_t now) {
     const uint32_t signins = c->signins();
     if (int32_t(signins - r.signins_seen) > 0) {
       r.signins_seen = signins;
+      r.rtt_sent.reset();  // re-report host RTT promptly after reconnect / server restart
       if (Carrier* k = TheCarrier()) {
         k->SetTicket(c->udp_ticket());
         ++r.counters.set_tickets;
@@ -2054,13 +2061,48 @@ void OnFrame(uint32_t now) {
       }
       it = r.abandoned.erase(it);
     }
-    // 8. RTT_REPORT (PR-13b)
-    if (Carrier* k = TheCarrier()) {
-      if (const std::optional<uint32_t> v = k->ServerRttMs(); v && RttReportDue(r.rtt_sent, r.rtt_sent_ms, *v, now)) {
-        c->Post(wire::kTypeRttReport, wire::Encode(wire::RttReport{uint16_t(std::min<uint32_t>(*v, 65535))}));
-        r.rtt_sent = *v;
-        r.rtt_sent_ms = now;
-        ++r.counters.rtt_reports;
+    // 8. RTT_REPORT (PR-13b) — clamp sub-ms to >= 1 so searchers never classify 0 as "host-rtt-0" (150 ms),
+    // and only advance rtt_sent when the link is up and SendRttReport actually enqueued.
+    if (c->link() == Client::Link::kUp) {
+      if (Carrier* k = TheCarrier()) {
+        if (const std::optional<uint32_t> v = k->ServerRttMs()) {
+          const uint32_t clamped = std::clamp<uint32_t>(*v, 1u, 65535u);
+          if (RttReportDue(r.rtt_sent, r.rtt_sent_ms, clamped, now) &&
+              c->SendRttReport(wire::RttReport{uint16_t(clamped)})) {
+            r.rtt_sent = clamped;
+            r.rtt_sent_ms = now;
+            ++r.counters.rtt_reports;
+          }
+        }
+      }
+    }
+  }
+  // 8.5. Remember measured RTTs of current room members for subsequent match searches (bounded cache).
+  if (const std::optional<wire::Members> members = CurrentMembers()) {
+    const uint32_t self = Number();
+    std::vector<std::pair<uint32_t, uint32_t>> samples;
+    for (const wire::Member& m : members->members) {
+      if (m.number == 0u || m.number == self) continue;
+      if (const std::optional<uint32_t> ms = LivePingFor(m.number)) {
+        samples.emplace_back(m.number, *ms);
+      }
+    }
+    if (!samples.empty()) {
+      std::lock_guard<std::mutex> l(r.mu);
+      for (const auto& [num, ms] : samples) {
+        r.recent_rtt[num] = Rooms::RecentRtt{ms, now};
+      }
+      while (r.recent_rtt.size() > kRecentPeerRttCap) {
+        auto oldest = r.recent_rtt.begin();
+        uint32_t max_age = Since(now, oldest->second.seen_ms);
+        for (auto it = std::next(oldest); it != r.recent_rtt.end(); ++it) {
+          const uint32_t age = Since(now, it->second.seen_ms);
+          if (age > max_age) {
+            max_age = age;
+            oldest = it;
+          }
+        }
+        r.recent_rtt.erase(oldest);
       }
     }
   }
@@ -2171,9 +2213,27 @@ std::vector<RoomPing> RoomPings() {
 const char* SourceText(PingAnswer::Source source) {
   switch (source) {
     case PingAnswer::Source::kMeasured: return "measured";
+    case PingAnswer::Source::kRecent: return "recent";
     case PingAnswer::Source::kServerSum: return "sum";
     default: return "fixed";
   }
+}
+
+std::optional<uint32_t> LivePingFor(uint32_t number) {
+  if (number == 0u || number == Number()) return std::nullopt;
+  PingSeam seam;
+  {
+    std::lock_guard<std::mutex> l(PingSeamMu());
+    seam = ThePingSeam();
+  }
+  std::optional<uint32_t> measured;
+  if (seam.member_ping || seam.server_rtt) {
+    if (seam.member_ping) measured = seam.member_ping(number);
+  } else if (Carrier* k = TheCarrier()) {
+    measured = k->PingMs(number);
+  }
+  if (!measured) return std::nullopt;
+  return std::min(*measured, kMaxPingMs);
 }
 
 PingAnswer PingFor(std::span<const uint8_t, 36> xnaddr) {
@@ -2185,6 +2245,8 @@ PingAnswer PingFor(std::span<const uint8_t, 36> xnaddr) {
   if (number && *number != Number()) {
     // the first listing naming the number: the joined room's copy, then the latest ROOM_LIST (rooms mutex: a copy only)
     std::optional<uint16_t> host_rtt;
+    std::optional<uint32_t> recent_measured;
+    const uint32_t now = Now();
     {
       Rooms& r = RM();
       std::lock_guard<std::mutex> l(r.mu);
@@ -2196,6 +2258,11 @@ PingAnswer PingFor(std::span<const uint8_t, 36> xnaddr) {
             host_rtt = room.host_rtt_ms;
             break;
           }
+        }
+      }
+      if (const auto it = r.recent_rtt.find(*number); it != r.recent_rtt.end()) {
+        if (Since(now, it->second.seen_ms) <= kRecentPeerRttTtlMs) {
+          recent_measured = it->second.ms;
         }
       }
     }
@@ -2214,6 +2281,8 @@ PingAnswer PingFor(std::span<const uint8_t, 36> xnaddr) {
     }
     if (measured) {
       a = PingAnswer{std::min(*measured, kMaxPingMs), PingAnswer::Source::kMeasured};
+    } else if (recent_measured) {
+      a = PingAnswer{std::min(*recent_measured, kMaxPingMs), PingAnswer::Source::kRecent};
     } else if (own && host_rtt && *host_rtt != 0) {  // R21: host_rtt_ms 0 = the host never reported: none
       a = PingAnswer{uint32_t(std::min<uint64_t>(uint64_t(*own) + *host_rtt, kMaxPingMs)),
                      PingAnswer::Source::kServerSum};
