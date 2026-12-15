@@ -493,6 +493,7 @@ extern "C" {
 REX_EXTERN(__imp__sub_8252DAB8);
 }
 
-REX_HOOK_RAW(sub_8252DAB8) {
+// Not a hook of its own: doa4_ta_tag_all_hooks.cpp owns sub_8252DAB8's hook and calls this in place of the original.
+void doa4_mode_select_init(PPCContext& __restrict ctx, uint8_t* base) {
   doa4::mode_select::Installed() ? CopyOf_sub_8252DAB8(ctx, base) : __imp__sub_8252DAB8(ctx, base);
 }
