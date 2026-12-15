@@ -28,6 +28,7 @@ Forked from [parkerallan/doa4-recomp](https://github.com/parkerallan/doa4-recomp
   - [Controller navigation](#controller-navigation)
   - [Hotkeys](#hotkeys)
 - [Updating](#updating)
+  - [Manual update from older versions](#manual-update-from-older-versions)
 - [Saves, settings, photos and logs](#saves-settings-photos-and-logs)
 - [Linux](#linux)
 - [Troubleshooting](#troubleshooting)
@@ -241,8 +242,36 @@ Default keys (all rebindable under **Controls -> Hotkeys**):
 
 - **In-game updater (Windows & Linux):** Open **Esc -> Online** and click **Check for Updates**. The game downloads the latest release archive, verifies its SHA-256 checksums, swaps the files in safely, and prompts you to restart.
 - **Start-up notice:** When a new release is out, the title screen displays `"Update available: ..."` until you press Start (toggleable in **Esc -> Online**).
-- **Manual update:** Download the latest `.zip` (Windows) or `.tar.gz` (Linux) from [Releases](https://github.com/Dwreckgg/doa4-online/releases) and extract it over your existing game folder.
+- **Manual update:** Download the latest `.zip` (Windows) or `.tar.gz` (Linux) from [Releases](https://github.com/Dwreckgg/doa4-online/releases) and extract it over your existing game folder (see [Manual update from older versions](#manual-update-from-older-versions) for step-by-step instructions).
 - **RecompLauncher:** Also supported via [RecompLauncher](https://github.com/elripalda/RecompLauncher) (enable its beta toggle while releases are pre-releases). Note that its save backup targets `Documents\dead_or_alive_4`, not portable `user/` folders.
+
+### Manual update from older versions
+
+If you are running **`alpha-v0.4.24` or older** (or a legacy **`netplay-v1.0.x`** build), **Esc -> Online -> Check for Updates** can no longer update automatically — older loose-file releases have been retired, and current releases ship as `.zip` / `.tar.gz` archives. Do a one-time manual update to get back on the automatic updater:
+
+#### Windows
+
+1. Close DOA4 if it is running.
+2. Go to the [Releases page](https://github.com/Dwreckgg/doa4-online/releases) and download the latest `DOA4-alpha-v...-Windows-x64.zip`.
+3. Extract the `.zip` directly into your existing DOA4 folder and choose **Replace** / **Overwrite** when prompted.
+   - *Optional clean folder:* If you want to clear out older unused `.dll` files, extract the `.zip` into a brand-new folder instead (outside OneDrive) and copy over your existing `dead_or_alive_4.toml` plus `game/` and `user/` folders (if present).
+4. Launch `dead_or_alive_4.exe`.
+
+#### Linux
+
+1. Close DOA4 if it is running.
+2. Go to the [Releases page](https://github.com/Dwreckgg/doa4-online/releases) and download the latest `DOA4-alpha-v...-Linux-x64.tar.gz`.
+3. Extract it over your existing DOA4 folder (keep all bundled `.so` files beside `./dead_or_alive_4`):
+   ```bash
+   tar -xzf DOA4-alpha-v...-Linux-x64.tar.gz -C /path/to/your/doa4-folder
+   ```
+4. Launch `./dead_or_alive_4`.
+
+#### Your saves, settings, and game files
+
+- Overwriting the executable and runtime libraries does **not** touch `dead_or_alive_4.toml`, `game/`, `user/`, or your saves.
+- If your saves are still in `Documents\dead_or_alive_4` (Windows) or `~/.local/share/dead_or_alive_4` (Linux), or your extracted game files are in another folder, the updated build will detect them and offer a one-click prompt on startup to move them into portable `user/` and `game/` folders (see [Saves, settings, photos and logs](#saves-settings-photos-and-logs)).
+- Once updated to a current release, **Esc -> Online -> Check for Updates** will handle all future updates automatically again.
 
 ---
 
