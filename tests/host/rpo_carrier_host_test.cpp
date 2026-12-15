@@ -3424,6 +3424,53 @@ void LogHasNoAddress(const std::vector<uint16_t>& ports) {
   CHECK(port == 0);
 }
 
+void MemberAndServerSilenceMs() {
+  Rig r;
+  const uint32_t t0 = 2000000;
+  r.clock = t0;
+  CHECK(r.Up(true));
+  // Before any server response, ServerSilenceMs is nullopt.
+  CHECK(!r.car.ServerSilenceMs().has_value());
+  CHECK(r.Hello());
+  const wire::Token tok = Tok(0xAB);
+  // After HELLO_OK at t0, server silence is 0 and rises with clock.
+  CHECK(r.car.ServerSilenceMs().has_value() && *r.car.ServerSilenceMs() == 0);
+  // Trigger a fresh PONG at t0 + 1000.
+  r.fake.Drain(wire::kKindPing);
+  r.Set(t0 + 1000);
+  const auto ping = r.fake.Take(wire::kKindPing);
+  const auto pm = ping ? wire::DecodeUdpPing(*ping) : std::nullopt;
+  CHECK(pm.has_value());
+  if (pm) r.To(wire::Encode(wire::UdpPong{pm->t_ms}));
+  CHECK(W([&] { return r.car.counters().pongs >= 1; }));
+  CHECK(r.car.ServerSilenceMs().has_value() && *r.car.ServerSilenceMs() == 0);
+  r.Set(t0 + 4500);
+  CHECK(r.car.ServerSilenceMs().has_value() && *r.car.ServerSilenceMs() == 3500);
+
+  // Member 2 introduced: never heard from yet -> nullopt (prevents evicting fresh joiners).
+  r.car.SetRoom(Room(tok, {kMe, 2}));
+  CHECK(!r.car.MemberSilenceMs(2).has_value());
+
+  // Authenticated RELAY game packet from member 2 stamps last_rx_ms = t0 + 4500.
+  r.To(RelayB(tok, 2, kMe, 0, {1, 2, 3}));
+  CHECK(W([&] { return r.car.counters().delivered == 1; }));
+  CHECK(r.car.MemberSilenceMs(2).has_value() && *r.car.MemberSilenceMs(2) == 0);
+
+  // Advance 6200 ms with no further traffic from 2 -> MemberSilenceMs(2) == 6200.
+  r.Set(t0 + 10700);
+  CHECK(r.car.MemberSilenceMs(2).has_value() && *r.car.MemberSilenceMs(2) == 6200);
+
+  // Authenticated RELAY probe from member 2 resets silence to 0.
+  r.To(RelayB(tok, 2, kMe, 1, Bytes(8, 0x07)));
+  CHECK(W([&] { return r.car.counters().probe_answers_sent >= 1; }));
+  CHECK(r.car.MemberSilenceMs(2).has_value() && *r.car.MemberSilenceMs(2) == 0);
+
+  // ClearRoom clears member silence.
+  r.car.ClearRoom();
+  CHECK(!r.car.MemberSilenceMs(2).has_value());
+  r.car.Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -3498,6 +3545,7 @@ int main() {
   RecvInputEmpty();
   RecvInputKeepsTable();
   HistoryKeepsNewestAfterResend();
+  MemberAndServerSilenceMs();
   SpectatorStaggeredResend();
   SymmetricNatPeerPortLearned();
   // a session whose fake port is known, for the grep (the HELLO_OK port 54321 is in every Rig's answers)

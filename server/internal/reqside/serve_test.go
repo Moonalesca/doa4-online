@@ -805,10 +805,13 @@ func TestStalledWriteClosesConnection(t *testing.T) {
 	a2.sentinel("the newer session after the older one closed")
 }
 
-// R25: a joiner whose connection drops and who signs in again within 30 s
-// keeps its room; one who does not is dropped at 30 s; a REPLACED joiner is
-// dropped at once. The host sees each drop as a MEMBERS of one.
+// R25: a joiner whose connection drops and who signs in again within
+// DefaultJoinerGrace (5 s) keeps its room; one who does not is dropped at 5 s;
+// a REPLACED joiner is dropped at once. The host sees each drop as a MEMBERS of one.
 func TestJoinerGrace(t *testing.T) {
+	if DefaultJoinerGrace != 5*time.Second {
+		t.Fatalf("DefaultJoinerGrace = %v, want 5s", DefaultJoinerGrace)
+	}
 	se := newServeEnv(t, nil)
 	a := se.signIn("KASUMI", 0x10, signOpt{})
 	b := se.signIn("HAYATE", 0x20, signOpt{})
@@ -816,14 +819,14 @@ func TestJoinerGrace(t *testing.T) {
 	b.join(sidA)
 	members(t, a.next())
 
-	// Lost, back within 30 s: still in the room (a ROOM_JOIN answers 5), and
+	// Lost, back within 5 s: still in the room (a ROOM_JOIN answers 5), and
 	// the first loss's timer, firing after the return, drops nobody.
 	b.conn.Close()
 	<-se.ended
-	se.advance(29 * time.Second)
+	se.advance(4 * time.Second)
 	b2 := se.signIn("HAYATE", 0x21, signOpt{player: b.player})
 	if rj := b2.join(sidA); rj.Status != rooms.StatusInRoom {
-		t.Fatalf("back within 30 s: ROOM_JOIN status %d, want 5 (still in the room)", rj.Status)
+		t.Fatalf("back within 5 s: ROOM_JOIN status %d, want 5 (still in the room)", rj.Status)
 	}
 	se.advance(2 * time.Second)
 	a.sentinel("host after the first loss's timer")
@@ -831,20 +834,20 @@ func TestJoinerGrace(t *testing.T) {
 		t.Fatalf("after the first timer: ROOM_JOIN status %d, want 5", rj.Status)
 	}
 
-	// Lost, back after 10 s, lost again 5 s later: the first loss's timer (at
-	// 30 s) finds the player gone again but must not drop it; the grace runs
-	// from the second loss, so the drop comes 30 s after it, not before.
+	// Lost, back after 2 s, lost again 1 s later: the first loss's timer (at
+	// 5 s) finds the player gone again but must not drop it; the grace runs
+	// from the second loss, so the drop comes 5 s after it, not before.
 	b2.conn.Close()
 	<-se.ended
-	se.advance(10 * time.Second)
+	se.advance(2 * time.Second)
 	bx := se.signIn("HAYATE", 0x24, signOpt{player: b.player})
-	se.advance(5 * time.Second)
+	se.advance(1 * time.Second)
 	bx.conn.Close()
 	<-se.ended
-	se.advance(15 * time.Second)
+	se.advance(2 * time.Second)
 	a.sentinel("host when the first loss's timer fires during the second loss")
-	se.advance(15*time.Second - time.Millisecond)
-	a.sentinel("host at 30 s minus 1 ms after the second loss")
+	se.advance(3*time.Second - time.Millisecond)
+	a.sentinel("host at 5 s minus 1 ms after the second loss")
 	se.advance(time.Millisecond)
 	if m := members(t, a.next()); len(m.Members) != 1 {
 		t.Fatalf("host MEMBERS after the drop holds %d, want 1", len(m.Members))
@@ -1950,7 +1953,7 @@ func TestCloseEndsRefusalReplies(t *testing.T) {
 func TestTcpLimitsDefaults(t *testing.T) {
 	got, err := TcpLimits{}.withDefaults()
 	want := TcpLimits{ConnsPerAddr: 32, Conns: 256, ReqRate: 50, ReqBurst: 100, Idle: 60 * time.Second,
-		PingAfter: 20 * time.Second, WriteStall: 10 * time.Second, JoinerGrace: 30 * time.Second, ExpireEvery: time.Second,
+		PingAfter: 20 * time.Second, WriteStall: 10 * time.Second, JoinerGrace: 5 * time.Second, ExpireEvery: time.Second,
 		HandshakesPerAddr: 4, Handshakes: 64, RefuseSlots: 16, RefuseWait: 2 * time.Second}
 	if err != nil || got != want {
 		t.Fatalf("defaults (%+v, %v), want (%+v, nil)", got, err, want)

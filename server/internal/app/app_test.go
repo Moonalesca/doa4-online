@@ -93,7 +93,7 @@ func TestDefaultsAreW4(t *testing.T) {
 	defer r.Close()
 	if got := r.Server().Limits(); got != (reqside.TcpLimits{ConnsPerAddr: 32, Conns: 256, ReqRate: 50, ReqBurst: 100,
 		Idle: 60 * time.Second, PingAfter: 20 * time.Second, WriteStall: reqside.DefaultWriteStall,
-		JoinerGrace: 30 * time.Second, ExpireEvery: time.Second,
+		JoinerGrace: 5 * time.Second, ExpireEvery: time.Second,
 		HandshakesPerAddr: 4, Handshakes: 64, RefuseSlots: 16, RefuseWait: 2 * time.Second}) {
 		t.Errorf("TCP limits in use %+v", got)
 	}
@@ -158,7 +158,7 @@ func TestSettingsReachComponents(t *testing.T) {
 	defer r.Close()
 	if got := r.Server().Limits(); got != (reqside.TcpLimits{ConnsPerAddr: 5, Conns: 257, ReqRate: 51, ReqBurst: 101,
 		Idle: 61 * time.Second, PingAfter: 21 * time.Second, WriteStall: reqside.DefaultWriteStall,
-		JoinerGrace: 30 * time.Second, ExpireEvery: time.Second,
+		JoinerGrace: 5 * time.Second, ExpireEvery: time.Second,
 		HandshakesPerAddr: 9, Handshakes: 67, RefuseSlots: 17, RefuseWait: reqside.DefaultRefuseWait}) {
 		t.Errorf("TCP limits in use %+v", got)
 	}

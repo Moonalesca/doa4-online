@@ -269,6 +269,10 @@ class Carrier {
   std::optional<uint32_t> PingMs(uint32_t number, Path path) const;  // that path's median (logs and tests)
   std::optional<uint32_t> DelayRttMs(uint32_t number) const;      // the p90 RTT of the path in use (room Auto delay)
   std::optional<uint32_t> ServerRttMs() const;
+  // Elapsed ms on the carrier clock since the last authenticated datagram received from member `number` (DIRECT or
+  // RELAY: game, probe, or answer) or from the server (COOKIE, HELLO_OK, or PONG). nullopt before any packet arrives.
+  std::optional<uint32_t> MemberSilenceMs(uint32_t number) const;
+  std::optional<uint32_t> ServerSilenceMs() const;
   CarrierCounters counters() const;
 
   // Match-wait plan Task 4: the arrival table (rpo_match.h ArrivalTable). Any thread; each takes only the inbound

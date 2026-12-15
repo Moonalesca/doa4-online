@@ -3750,6 +3750,35 @@ int main() {
     r = gtr_host_gone.Tick(4000u, tok2, srv_other, p1, true, ros3, {});
     CHECK(r.evict_roster.size() == 1u && r.evict_roster[0] == p3);  // p1 (local) never evicted, p2 present
   }
+  {  // Rage-quit / unclean disconnect dual-silence fast eviction: ShouldEvictSilentPeer
+    // Host evicts any silent peer at >= 360 DOA4 frames (6s) AND >= 6000ms carrier silence,
+    // provided local server link is fresh (< 4000ms).
+    CHECK(!mt::ShouldEvictSilentPeer(true, false, false, 359u, 6000u, 500u));
+    CHECK(!mt::ShouldEvictSilentPeer(true, false, false, 360u, 5999u, 500u));
+    CHECK(mt::ShouldEvictSilentPeer(true, false, false, 360u, 6000u, 500u));
+    CHECK(mt::ShouldEvictSilentPeer(true, false, true, 360u, 6000u, 3999u));
+
+    // Never evict when local link to server is stale or unknown (protects against local Wi-Fi drop).
+    CHECK(!mt::ShouldEvictSilentPeer(true, false, true, 600u, 10000u, std::nullopt));
+    CHECK(!mt::ShouldEvictSilentPeer(true, false, true, 600u, 10000u, 4000u));
+
+    // Never evict a peer whose carrier has never received traffic yet (e.g. brand-new joiner).
+    CHECK(!mt::ShouldEvictSilentPeer(true, false, true, 600u, std::nullopt, 500u));
+
+    // Guest observing silent host (slot 0) uses fast 6.0s threshold (triggers host migration early).
+    CHECK(!mt::ShouldEvictSilentPeer(false, true, false, 359u, 6000u, 500u));
+    CHECK(!mt::ShouldEvictSilentPeer(false, true, false, 360u, 5999u, 500u));
+    CHECK(mt::ShouldEvictSilentPeer(false, true, false, 360u, 6000u, 500u));
+
+    // Guest observing active match opponent uses 7.5s threshold (gives host 1.5s head start to send 0x0A).
+    CHECK(!mt::ShouldEvictSilentPeer(false, false, true, 360u, 6000u, 500u));
+    CHECK(!mt::ShouldEvictSilentPeer(false, false, true, 449u, 7500u, 500u));
+    CHECK(!mt::ShouldEvictSilentPeer(false, false, true, 450u, 7499u, 500u));
+    CHECK(mt::ShouldEvictSilentPeer(false, false, true, 450u, 7500u, 500u));
+
+    // Guest observing non-host, non-opponent spectator never evicts unilaterally.
+    CHECK(!mt::ShouldEvictSilentPeer(false, false, false, 1000u, 15000u, 500u));
+  }
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

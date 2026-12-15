@@ -64,7 +64,7 @@ const (
 	DefaultIdle         = 60 * time.Second
 	DefaultPingAfter    = 20 * time.Second
 	DefaultWriteStall   = 10 * time.Second // ledger R16: one frame write may take this long
-	DefaultJoinerGrace  = 30 * time.Second // ledger R25
+	DefaultJoinerGrace  = 5 * time.Second // ledger R25: covers 1s+2s reconnects without blocking rage-quit eviction
 	DefaultExpireEvery  = time.Second      // how often the room table's Expire runs
 
 	// Handshakes in progress and the answer to a refused connection (design
@@ -109,7 +109,7 @@ type TcpLimits struct {
 	Idle         time.Duration // no frame from the client this long: closed (60 s)
 	PingAfter    time.Duration // no frame from the client this long: the server sends PING (20 s)
 	WriteStall   time.Duration // one frame write longer than this: closed (10 s)
-	JoinerGrace  time.Duration // a lost joiner leaves its room after this without a re-sign-in (30 s)
+	JoinerGrace  time.Duration // a lost joiner leaves its room after this without a re-sign-in (5 s)
 	ExpireEvery  time.Duration // room expiry check interval (1 s)
 
 	// Design 5.2-5.3.

@@ -538,6 +538,70 @@ REX_HOOK_RAW(sub_82447020) {
             ctx = saved;
             ctx.fpscr.SetCSR(host_csr);
           }
+
+          // Dual-silence fast eviction: catches rage-quits / hard disconnects / hung peers before retail's 20s
+          // sub_8242DFE8 timeout even when server MEMBERS has not dropped the peer yet.
+          if (doa4::rpo::Carrier* const carrier = live::MatchCarrier()) {
+            const std::optional<uint32_t> server_silence_ms = carrier->ServerSilenceMs();
+            if (server_silence_ms && *server_silence_ms < mt::kSilentServerFreshMs) {
+              const uint32_t live_rcount = std::min<uint32_t>(MwLoad32(base, 0x833F9A90u), 16u);
+              const bool live_is_host =
+                  MwLoad32(base, session_obj + 444u) != 0 && live_rcount > 0 &&
+                  MwLoad64(base, 0x833F81D0u + 18u) == local_xuid;
+              const mt::NetmatchView nm = mt::ReadNetmatch(base + kMwNetmatch);
+              const bool local_in_match = (nm.state == 3u) && mt::FindLocal(nm, local_xuid).is_member;
+              const uint32_t nm_count = local_in_match ? std::min<uint32_t>(nm.members, 4u) : 0u;
+              struct SilentEvict {
+                uint64_t xuid = 0;
+                uint32_t frames = 0;
+                uint32_t carrier_ms = 0;
+                bool is_opp = false;
+              };
+              std::vector<SilentEvict> evict_silent;
+              for (uint32_t i = 0; i < live_rcount; ++i) {
+                const uint32_t entry = 0x833F81D0u + i * 396u;
+                const uint64_t xuid = MwLoad64(base, entry + 18u);
+                if (xuid == 0u || xuid == local_xuid) continue;
+                const uint32_t frames = MwLoad32(base, entry + 384u);
+                if (frames < mt::kSilentHostFrames) continue;
+                const std::optional<uint32_t> num = doa4::rpo::NumberOfXuid(xuid);
+                if (!num) continue;
+                const std::optional<uint32_t> carrier_ms = carrier->MemberSilenceMs(*num);
+                bool is_opp = false;
+                for (uint32_t m = 0; m < nm_count; ++m) {
+                  if (nm.ids[m] == xuid) {
+                    is_opp = true;
+                    break;
+                  }
+                }
+                if (mt::ShouldEvictSilentPeer(live_is_host, i == 0u, is_opp, frames, carrier_ms, server_silence_ms)) {
+                  evict_silent.push_back(SilentEvict{xuid, frames, *carrier_ms, is_opp});
+                }
+              }
+              if (!evict_silent.empty()) {
+                const PPCContext saved = ctx;
+                const uint32_t host_csr = ctx.fpscr.GetCSR();
+                for (const auto& ev : evict_silent) {
+                  REXLOG_INFO(
+                      "[doa4][RPO] peer {:#018x} silent (doa4={}f, carrier={}ms): evicting from DOA4 roster (host={} "
+                      "opp={})",
+                      ev.xuid, ev.frames, ev.carrier_ms, live_is_host ? 1 : 0, ev.is_opp ? 1 : 0);
+                  ctx.r3.u64 = 0x833F81D0u;
+                  ctx.r4.u64 = ev.xuid;
+                  sub_8242D1B0(ctx, base);
+                }
+                if (live_is_host) {
+                  ctx.r3.u64 = 0x833F81D0u;
+                  sub_8242EF30(ctx, base);
+                } else {
+                  ctx.r3.u64 = session_obj;
+                  sub_82449BC8(ctx, base);
+                }
+                ctx = saved;
+                ctx.fpscr.SetCSR(host_csr);
+              }
+            }
+          }
         }
       }
     }

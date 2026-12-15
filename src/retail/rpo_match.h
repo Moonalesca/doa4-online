@@ -803,4 +803,19 @@ class MemberDepartureTracker {
   std::vector<Pending> pending_;
 };
 
+// 8. Dual-silence fast peer eviction (sub_82447020 / sub_8242DFE8):
+//    Retail DOA4's peer silence timeout (sub_8242DFE8) waits 1200 frames (20s) before the host evicts a peer who
+//    rage-quit or froze without a clean 0x06 leave. Requiring BOTH DOA4 game-thread silence (>= 360f / 6s, > 1.5
+//    keepalive cycles) AND carrier I/O-thread silence (>= 6000ms with zero DIRECT/RELAY game/probe/answer datagrams)
+//    while our own server link is fresh (ServerSilenceMs < 4000ms) evicts dead peers cleanly without false positives
+//    on loading-screen hitches (carrier I/O thread keeps answering probes) or local Wi-Fi drops (server PONG stops).
+inline constexpr uint32_t kSilentServerFreshMs = 4000u;
+inline constexpr uint32_t kSilentHostFrames = 360u;         // 6.0s at 60 Hz (host, or guest observing slot 0)
+inline constexpr uint32_t kSilentHostCarrierMs = 6000u;     // 6.0s (24 missed 250ms carrier probes)
+inline constexpr uint32_t kSilentGuestOppFrames = 450u;     // 7.5s (guest observing active match opponent)
+inline constexpr uint32_t kSilentGuestOppCarrierMs = 7500u;
+
+bool ShouldEvictSilentPeer(bool is_host, bool is_slot0, bool is_match_opponent, uint32_t doa4_silence_frames,
+                           std::optional<uint32_t> carrier_silence_ms, std::optional<uint32_t> server_silence_ms);
+
 }  // namespace doa4::rpo::match

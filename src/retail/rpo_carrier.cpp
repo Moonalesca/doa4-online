@@ -106,6 +106,8 @@ struct Carrier::Impl {
     bool port_learned_logged = false;  // "path <n> direct port learned" written for the current server_ep
     bool diff_ip_logged = false;       // "path <n> direct probe from different ip" written for the current server_ep
     uint32_t probes = 0, answers = 0, sent = 0, received = 0;  // for the room-end line
+    uint32_t last_rx_ms = 0;  // carrier clock when last authenticated datagram arrived from this member
+    bool rx_ever = false;
   };
 
   // ---- the carrier mutex ----
@@ -128,6 +130,8 @@ struct Carrier::Impl {
   bool epoch_ok = false;
   uint32_t ping_at = 0;      // when the last PING left
   bool ping_ever = false;
+  uint32_t last_server_rx_ms = 0;  // carrier clock when last COOKIE / HELLO_OK / PONG arrived from server
+  bool server_rx_ever = false;
   RttWindow server_rtt;
   bool room = false;
   wire::Token token{};
@@ -437,11 +441,20 @@ struct Carrier::Impl {
 
   // A RELAY from a member, to us, with the room's token and a fitting payload. Under mu.
   void AcceptLocked(const wire::Relay& r, uint32_t now, Sends* s) {
+    auto note_rx = [&] {
+      auto it = members.find(r.from);
+      if (it != members.end()) {
+        it->second.last_rx_ms = now;
+        it->second.rx_ever = true;
+      }
+    };
     switch (r.chan) {
       case kChanGame:  // D5 (a held RELAY released by SetRoom comes here too)
+        note_rx();
         DeliverGameLocked(r.from, r.payload, now);
         return;
       case kChanProbe:  // answered on the path it arrived on (F5): RELAY
+        note_rx();
         ToServer(s, RelayBytes(r.from, kChanAnswer, r.payload));
         ++c.probe_answers_sent;
         return;
@@ -450,6 +463,8 @@ struct Carrier::Impl {
         if (rtt > kMaxRttMs) return;
         auto it = members.find(r.from);
         if (it == members.end()) return;
+        it->second.last_rx_ms = now;
+        it->second.rx_ever = true;
         it->second.relay_rtt.Add(rtt);
         ++c.probe_answers;
         return;
@@ -567,6 +582,8 @@ void Carrier::Impl::DirectLocked(const Endpoint& from, std::span<const uint8_t> 
   }
   switch (x->chan) {
     case kChanGame:  // F8: whatever our own path to that member is; D5: the DIRECT counters once, for the primary
+      m.last_rx_ms = now;
+      m.rx_ever = true;
       if (DeliverGameLocked(x->from, x->payload, now)) {
         ++c.direct_received;
         ++m.received;
@@ -574,6 +591,8 @@ void Carrier::Impl::DirectLocked(const Endpoint& from, std::span<const uint8_t> 
       }
       return;
     case kChanProbe:  // answered on the path it arrived on (F5): DIRECT to its MEMBERS endpoint, not capped (F14)
+      m.last_rx_ms = now;
+      m.rx_ever = true;
       s->push_back({m.ep, DirectBytes(x->from, kChanAnswer, x->payload)});
       ++c.probe_answers_sent;
       return;
@@ -586,6 +605,8 @@ void Carrier::Impl::DirectLocked(const Endpoint& from, std::span<const uint8_t> 
       }
       const uint32_t sent_at = p->second;
       m.probe_ids.erase(p);  // an id counts once
+      m.last_rx_ms = now;
+      m.rx_ever = true;
       m.direct_rtt.Add(now - sent_at);  // the stored send time, not the echoed t_ms
       ++c.direct_answers;
       ++m.answers;
@@ -626,6 +647,8 @@ void Carrier::Impl::OnDatagram(const Endpoint& from, std::span<const uint8_t> d)
             return;
           }
           ++c.cookies;
+          last_server_rx_ms = now;
+          server_rx_ever = true;
           cookie = m->cookie;
           epoch_first = counter + 1;  // F3: a new epoch; the next HELLO1 is its first
           epoch_ok = false;           // G1: its HELLO1 is resent every kRetryMs until its HELLO_OK
@@ -655,6 +678,8 @@ void Carrier::Impl::OnDatagram(const Endpoint& from, std::span<const uint8_t> d)
             return;
           }
           ++c.hello_oks;
+          last_server_rx_ms = now;
+          server_rx_ever = true;
           if (hello != Hello::kOk) lines.push_back("registered with the server (hello " + std::to_string(counter) + ")");
           hello = Hello::kOk;
           epoch_ok = true;  // G1: the 10 s keep-alive from here
@@ -672,6 +697,8 @@ void Carrier::Impl::OnDatagram(const Endpoint& from, std::span<const uint8_t> d)
             return;
           }
           ++c.pongs;
+          last_server_rx_ms = now;
+          server_rx_ever = true;
           server_rtt.Add(rtt);
           break;
         }
@@ -1215,6 +1242,20 @@ std::optional<uint32_t> Carrier::DelayRttMs(uint32_t number) const {
 std::optional<uint32_t> Carrier::ServerRttMs() const {
   std::lock_guard<std::mutex> l(impl_->mu);
   return impl_->server_rtt.Median(1);
+}
+
+std::optional<uint32_t> Carrier::MemberSilenceMs(uint32_t number) const {
+  std::lock_guard<std::mutex> l(impl_->mu);
+  if (!impl_->room) return std::nullopt;
+  auto it = impl_->members.find(number);
+  if (it == impl_->members.end() || !it->second.rx_ever) return std::nullopt;
+  return HeldAgeMs(impl_->Now(), it->second.last_rx_ms);
+}
+
+std::optional<uint32_t> Carrier::ServerSilenceMs() const {
+  std::lock_guard<std::mutex> l(impl_->mu);
+  if (!impl_->server_rx_ever) return std::nullopt;
+  return HeldAgeMs(impl_->Now(), impl_->last_server_rx_ms);
 }
 
 CarrierCounters Carrier::counters() const {

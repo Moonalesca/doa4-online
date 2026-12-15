@@ -869,4 +869,17 @@ DepartureReconcile MemberDepartureTracker::Tick(uint64_t now_ms, const std::arra
   return out;
 }
 
+bool ShouldEvictSilentPeer(bool is_host, bool is_slot0, bool is_match_opponent, uint32_t doa4_silence_frames,
+                           std::optional<uint32_t> carrier_silence_ms, std::optional<uint32_t> server_silence_ms) {
+  if (!server_silence_ms || *server_silence_ms >= kSilentServerFreshMs) return false;
+  if (!carrier_silence_ms) return false;
+  if (is_host || is_slot0) {
+    return doa4_silence_frames >= kSilentHostFrames && *carrier_silence_ms >= kSilentHostCarrierMs;
+  }
+  if (is_match_opponent) {
+    return doa4_silence_frames >= kSilentGuestOppFrames && *carrier_silence_ms >= kSilentGuestOppCarrierMs;
+  }
+  return false;
+}
+
 }  // namespace doa4::rpo::match
