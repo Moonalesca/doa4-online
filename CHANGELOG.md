@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.35 (2026-12-15)
+
+### Fixed
+- **Missing lobby music when watching matches on the Avatar Lobby TV:** Replaced the exclusive mode-6 voice stop on `[0x30000000, 0x3FFFFFFF]` in `fight_ApplyRecordHeader` (`sub_823EB380`) with inclusive mode-5 stage/fight cue ranges (`0x0..0x2`, `0x4..0x6`, `0x8`, `0xA..0xE`), preserving lobby BGM (`0x9xxxxxxx`), lobby avatar SFX (`0x7xxxxxxx`), system/UI cues (`0x3xxxxxxx`), and `0xFxxxxxxx` voices across spectated round transitions while still clearing stale looping stage cues.
+- **DOA ONLINE mid-match rage-quit / disconnect stall (~20s -> ~6s):** Lowered the server joiner disconnect grace period (`DefaultJoinerGrace`) from 30s to 5s and added carrier-backed dual-silence fast eviction (`ShouldEvictSilentPeer` in `rpo_match_hooks.cpp`) gated on fresh server UDP PONG heartbeats (`< 4s`), cutting mid-match rage-quit and frozen-peer recovery from DOA4's 20s timeout down to ~6s (host: 6.0s, guest opponent: 7.5s) without risking false kicks on local connection hiccups or host migration.
+- **Linux Vulkan FIFO VSync & MangoHud compatibility (`sdk-041` `90700ffc`):** Switched Vulkan `present_vsync` to `VK_PRESENT_MODE_FIFO_KHR`, hid `spdlog` symbols in `librexbase.so` (verified by CI), and fixed symbol collisions that could crash or stall when running under MangoHud or similar Vulkan layers.
+
+### Improved
+- **Linux Vulkan GPU performance (`sdk-041` `90700ffc`):** Ported GPU watch-ahead, soft write-watches, shader cache improvements, register copies, and upload hoisting to Vulkan, avoided mid-pass upload splits, added texture descriptor set caching, and switched to dynamic UBOs.
+- **Profile-Guided Optimization (PGO):** Refreshed the LLVM 23.1.4 PGO profile (`pgo/doa4.profdata`) for `0.4.35`.
+
 ## 0.4.34 (2026-12-14)
 
 ### Fixed
