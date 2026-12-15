@@ -44,7 +44,8 @@ struct Fix {
 };
 
 // Never throws. false and *why when the model cannot be read (then nothing changes); true otherwise, with an empty Fix
-// when the model already keeps the retail layout.
+// when the model already keeps the retail layout or is of the DOA2U kind (then kept_textured is set and it is served as
+// imported).
 bool Plan(const afs::Source& tpr, const afs::Source& cat, Fix* out, std::string* why);
 
 // A Source that serves `base` with `edits` applied (the size is base's).

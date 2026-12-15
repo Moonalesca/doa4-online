@@ -106,13 +106,14 @@ void PlanOrThrow(const afs::Source& tpr_src, const afs::Source& cat_src, Fix* ou
   const auto has_texcoord = [](const tpr::Decl& d) {
     return std::any_of(d.elems.begin(), d.elems.end(), [](const tpr::DeclElem& e) { return e.a != 0xFF && e.e == kTexcoord; });
   };
+  bool textured = false;
   if (g4 != map.groups.end())
-    for (const auto& [code, id] : g4->items)
-      for (const auto& dc : object(id).decls)
-        if (has_texcoord(dc)) {
-          out->kept_textured = true;
-          return;
-        }
+    for (const auto& [code, id] : g4->items)  // every id checked (object() refuses one out of range) before returning
+      for (const auto& dc : object(id).decls) textured = textured || has_texcoord(dc);
+  if (textured) {
+    out->kept_textured = true;
+    return;
+  }
 
   // The copies' decl words, as every retail costume keeps them (slim::RetailDeclFlags).
   const auto& main = map.groups[0].items;

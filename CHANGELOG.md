@@ -43,8 +43,8 @@
     rebuilt at start-up by themselves; **import the swimsuits again** (the "built by an older importer" note shows).
     Not yet tested in the game.
   - **Library costumes on those stages:** library costumes of the swimsuit kind are served with the retail settings at
-    start-up; the files in your costume folders never change. The log says how many models were changed ("reflection
-    copies: ..."). Not yet tested in the game. DOA2U outfits are served exactly as imported, so their water reflections
+    start-up; the files in your costume folders never change. The log line "reflection copies: ..." gives the models read,
+    the DOA2U outfits' models served as imported and the copies whose settings were set. Not yet tested in the game. DOA2U outfits are served exactly as imported, so their water reflections
     are still missing: changing their model settings broke their shadow into flickering wedges, and adding a reflection
     group without that change froze the game at a black screen on boot.
   - Not yet fixed: the swimsuits' missing physics.
