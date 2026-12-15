@@ -63,8 +63,11 @@ static void TestTheSwitchMovesOnlyTheInterval() {
 
 static void TestVulkanPresentModeChoice() {
   const VulkanPresentModeSupport all{true, true, true};
-  CHECK(ChooseVulkanPresentMode(true, all) == VulkanPresentMode::kMailbox);
+  CHECK(ChooseVulkanPresentMode(true, all) == VulkanPresentMode::kFifo);
   CHECK(ChooseVulkanPresentMode(false, all) == VulkanPresentMode::kImmediate);
+  const VulkanPresentModeSupport mailbox_and_relaxed{false, true, true};
+  CHECK(ChooseVulkanPresentMode(true, mailbox_and_relaxed) == VulkanPresentMode::kFifo);
+  CHECK(ChooseVulkanPresentMode(false, mailbox_and_relaxed) == VulkanPresentMode::kMailbox);
   const VulkanPresentModeSupport fifo_only{false, false, false};
   CHECK(ChooseVulkanPresentMode(true, fifo_only) == VulkanPresentMode::kFifo);
   CHECK(ChooseVulkanPresentMode(false, fifo_only) == VulkanPresentMode::kFifo);
