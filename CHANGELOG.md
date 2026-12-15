@@ -43,10 +43,11 @@
     rebuilt at start-up by themselves; **import the swimsuits again** (the "built by an older importer" note shows).
     Not yet tested in the game.
   - **DOA2U outfits and other library costumes on those stages:** a converted DOA2U outfit had shadow copies but no
-    reflection group, and its copies carried the same wrong per-body-part setting. At start-up every library model is
-    now served with a reflection group (its textured shadow copies, listed again) and the retail settings; the files in
+    reflection group. At start-up every library model is now served with a reflection group (its textured shadow
+    copies, listed again), and library costumes of the swimsuit kind get the retail settings too; the files in
     your costume folders never change, and the DOA2U physics still find their model. The log says how many models were
-    changed ("reflection copies: ..."). Not yet tested in the game.
+    changed ("reflection copies: ..."). Not yet tested in the game. A DOA2U outfit's own model settings are left as
+    imported: changing them broke its shadow into flickering wedges (seen with Helena on the Training stage).
   - Not yet fixed: the swimsuits' missing physics.
 
 ## 0.4.0 (2026-12-05)
