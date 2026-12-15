@@ -281,9 +281,11 @@ REX_HOOK_RAW(sub_82541B80) {
 }
 
 // Hook 3: fight_ApplyRecordHeader (0x823EB380).
-// In Avatar TV spectating (DAT_830335e8 != 0), DOA4 skips stopping stage cues on phase-1 resets.
-// Stop stage cues (0x30000000..0x3FFFFFFF) BEFORE calling __imp__sub_823EB380 (matching native order
-// prior to snd_PlayRoundEventCue) without disturbing lobby BGM/mixer sources.
+// In Avatar TV spectating (DAT_830335e8 != 0), DOA4 skips stopping stage cues on phase-1 resets
+// because its normal mode-6 call on 0x30000000..0x3FFFFFFF is exclusive (stops everything outside
+// 0x3xxxxxxx, which would kill lobby avatar SFX in 0x7xxxxxxx and lobby BGM/ambient in 0x9xxxxxxx).
+// Stop stage/fight cues with inclusive mode-5 ranges BEFORE calling __imp__sub_823EB380 while
+// preserving 0x3xxxxxxx, 0x7xxxxxxx, 0x9xxxxxxx, and 0xFxxxxxxx.
 REX_HOOK_RAW(sub_823EB380) {
   if (base && ValidPtr(ctx.r3.u32)) {
     const uint8_t rec_phase = base[ctx.r3.u32] & 0x7u;
@@ -298,11 +300,13 @@ REX_HOOK_RAW(sub_823EB380) {
         const uint64_t saved_r5 = ctx.r5.u64;
         const uint64_t saved_r6 = ctx.r6.u64;
         const uint64_t saved_lr = ctx.lr;
-        ctx.r3.u64 = voice_bank;
-        ctx.r4.u64 = kStageCueFilterMin;
-        ctx.r5.u64 = kStageCueFilterMax;
-        ctx.r6.u64 = kStageCueStopMode;
-        sub_8277B888(ctx, base);
+        for (const auto& r : kAvatarTvStopRanges) {
+          ctx.r3.u64 = voice_bank;
+          ctx.r4.u64 = r.min_id;
+          ctx.r5.u64 = r.max_id;
+          ctx.r6.u64 = kAvatarTvStopFilterMode;
+          sub_8277B888(ctx, base);
+        }
         ctx.r3.u64 = saved_r3;
         ctx.r4.u64 = saved_r4;
         ctx.r5.u64 = saved_r5;

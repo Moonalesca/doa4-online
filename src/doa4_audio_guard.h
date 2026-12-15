@@ -19,6 +19,7 @@
 //     (0x8296C020) can permanently latch NaN (which StreamGuard silently zeroes forever).
 #pragma once
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -30,9 +31,40 @@ inline constexpr float kMinStereoSpread = 1e-3f;
 inline constexpr uint32_t kVoiceStatePendingStart = 2u;
 inline constexpr uint32_t kVoiceHandleInvalid = 0xFFFFFFFFu;
 inline constexpr uint32_t kVoiceInitFailedHr = 0x80004005u;  // E_FAIL
-inline constexpr uint32_t kStageCueFilterMin = 0x30000000u;
-inline constexpr uint32_t kStageCueFilterMax = 0x3FFFFFFFu;
-inline constexpr uint32_t kStageCueStopMode = 6u;
+
+// snd_FindVoiceByFilter (0x8277B660) filter modes:
+//   mode 5 = inclusive [min_id, max_id]
+//   mode 6 = exclusive (id < min_id || id > max_id)
+// Retail fight_ApplyRecordHeader (0x823EB380) uses mode 6 on [0x30000000, 0x3FFFFFFF] in normal
+// fights to keep 0x3xxxxxxx and stop everything else, but skips it when DAT_830335e8 != 0 because
+// mode 6 would also stop lobby avatar SFX (0x7xxxxxxx) and lobby BGM/ambient (0x9xxxxxxx).
+// For Avatar TV phase-1 resets, stop the exact intersection of retail's non-0x3xxxxxxx cues and
+// snd_StopAllSounds (0x82541DE0)'s lobby-preserving set using inclusive mode 5.
+struct CueFilterRange {
+  uint32_t min_id;
+  uint32_t max_id;
+};
+
+inline constexpr uint32_t kAvatarTvStopFilterMode = 5u;
+inline constexpr std::array<CueFilterRange, 4> kAvatarTvStopRanges = {{
+    {0x00000000u, 0x2FFFFFFFu},
+    {0x40000000u, 0x6FFFFFFFu},
+    {0x80000000u, 0x8FFFFFFFu},
+    {0xA0000000u, 0xEFFFFFFFu},
+}};
+
+constexpr bool VoiceFilterMatches(uint32_t cue_id, uint32_t min_id, uint32_t max_id, uint32_t mode) {
+  if (mode == 5u) return cue_id >= min_id && cue_id <= max_id;
+  if (mode == 6u) return cue_id < min_id || cue_id > max_id;
+  return false;
+}
+
+constexpr bool ShouldAvatarTvPhaseResetStopCue(uint32_t cue_id) {
+  for (const auto& r : kAvatarTvStopRanges) {
+    if (VoiceFilterMatches(cue_id, r.min_id, r.max_id, kAvatarTvStopFilterMode)) return true;
+  }
+  return false;
+}
 
 // True when snd_InitVoiceNodeFromRequest (0x8277AAD8) returned a valid voice handle.
 // sub_8277AAD8 returns a wrapping 32-bit handle counter (skipping -1) on success, and only

@@ -90,6 +90,50 @@ void TestAvatarTvLifecycleDecisions() {
   CHECK(!ShouldResetStaleAvatarTvReverb(0u, 1u));
 }
 
+void TestAvatarTvStopRangesPreserveLobbyAudio() {
+  // sub_8277B660 filter semantics:
+  //   mode 5 = inclusive [min, max]
+  //   mode 6 = exclusive (< min || > max)
+  CHECK(VoiceFilterMatches(0x30000001u, 0x30000000u, 0x3FFFFFFFu, 5u));
+  CHECK(!VoiceFilterMatches(0x90000001u, 0x30000000u, 0x3FFFFFFFu, 5u));
+  CHECK(!VoiceFilterMatches(0x30000001u, 0x30000000u, 0x3FFFFFFFu, 6u));
+  CHECK(VoiceFilterMatches(0x90000001u, 0x30000000u, 0x3FFFFFFFu, 6u));
+
+  // Avatar TV phase-1 reset must use inclusive mode 5 ranges that stop stage/fight cues
+  // while preserving 0x3xxxxxxx, 0x7xxxxxxx (lobby avatars), 0x9xxxxxxx (lobby BGM/ambient),
+  // and 0xFxxxxxxx (matching snd_StopAllSounds 0x82541DE0 + keeping 0x3xxxxxxx).
+  CHECK(kAvatarTvStopFilterMode == 5u);
+
+  // Lobby music & ambient cues (0x90000000..0x9FFFFFFF) MUST NOT be stopped.
+  CHECK(!ShouldAvatarTvPhaseResetStopCue(0x90000000u));
+  CHECK(!ShouldAvatarTvPhaseResetStopCue(0x90010001u));
+  CHECK(!ShouldAvatarTvPhaseResetStopCue(0x9FFFFFFFu));
+
+  // Lobby avatar voices/SFX (0x70000000..0x7FFFFFFF) MUST NOT be stopped.
+  CHECK(!ShouldAvatarTvPhaseResetStopCue(0x70000000u));
+  CHECK(!ShouldAvatarTvPhaseResetStopCue(0x70020005u));
+  CHECK(!ShouldAvatarTvPhaseResetStopCue(0x7FFFFFFFu));
+
+  // Persistent/UI 0x3xxxxxxx and 0xFxxxxxxx cues MUST NOT be stopped.
+  CHECK(!ShouldAvatarTvPhaseResetStopCue(0x30000000u));
+  CHECK(!ShouldAvatarTvPhaseResetStopCue(0x30000123u));
+  CHECK(!ShouldAvatarTvPhaseResetStopCue(0x3FFFFFFFu));
+  CHECK(!ShouldAvatarTvPhaseResetStopCue(0xF0000000u));
+  CHECK(!ShouldAvatarTvPhaseResetStopCue(0xFFFFFFFFu));
+
+  // Fight / stage cues in 0x0..0x2, 0x4..0x6, 0x8, 0xA..0xE MUST be stopped.
+  CHECK(ShouldAvatarTvPhaseResetStopCue(0x00000000u));
+  CHECK(ShouldAvatarTvPhaseResetStopCue(0x10000042u));
+  CHECK(ShouldAvatarTvPhaseResetStopCue(0x2FFFFFFFu));
+  CHECK(ShouldAvatarTvPhaseResetStopCue(0x40000000u));
+  CHECK(ShouldAvatarTvPhaseResetStopCue(0x6FFFFFFFu));
+  CHECK(ShouldAvatarTvPhaseResetStopCue(0x80000000u));
+  CHECK(ShouldAvatarTvPhaseResetStopCue(0x80010018u));
+  CHECK(ShouldAvatarTvPhaseResetStopCue(0x8FFFFFFFu));
+  CHECK(ShouldAvatarTvPhaseResetStopCue(0xA0000000u));
+  CHECK(ShouldAvatarTvPhaseResetStopCue(0xEFFFFFFFu));
+}
+
 void TestReverbBufferSanitizer() {
   std::vector<uint8_t> mem(4096, 0);
   const uint32_t ptrs[5] = {64u, 128u, 192u, 256u, 320u};
@@ -125,6 +169,7 @@ int main() {
   TestStereoSpreadSanitize();
   TestPendingVoiceReapDecision();
   TestAvatarTvLifecycleDecisions();
+  TestAvatarTvStopRangesPreserveLobbyAudio();
   TestReverbBufferSanitizer();
   if (g_failures != 0) {
     std::fprintf(stderr, "FAILED: %d checks, %d failures\n", g_checks, g_failures);
