@@ -58,6 +58,7 @@ struct State {
   uint32_t costume_prev = 0;
   uint32_t list_prev = 0;
   bool from_open_list = false;
+  uint8_t confirm_button = 0;
 };
 
 void Reset(State& s);
@@ -68,6 +69,12 @@ void Reset(State& s);
 // - Non-open characters (Alpha-152, unlisted, or out of range): min(1, max), at least 1 (custom entries ignored).
 uint32_t CostumeCountFor(uint8_t character, const rpo::gate::RetailSelect& s, const rpo::gate::RetailMax& max,
                          const rpo::catalog::Catalog* own_cat);
+
+// Selectable costume count including the appended RANDOM row (delegates to random_costume_slot::ListCountWithRandom).
+uint32_t PickerCountWithRandom(uint32_t actual_count);
+
+// Maps quick-picker pad pressed bits (A=0, X=1, Y=2, Start=3; fallback 0) via doa2u_select::ConfirmButton.
+uint8_t ConfirmButtonFromPressed(uint32_t pressed);
 
 // Uniformly rolls a character from the 23 open retail characters (never Alpha-152), then uniformly rolls a costume
 // from 0..CostumeCountFor(character) - 1 (including local custom costumes). Falls back to {5, 0} if no open characters
@@ -107,10 +114,11 @@ int CostumeDirectionStep(uint32_t held, uint32_t dir_repeat);
 int ListDirectionStep(uint32_t held, uint32_t dir_repeat);
 
 // Single-slot label renderer helpers for sub_8253A160:
-// NeedsCustomLabel is true when the DOA2U second list is open (rows > 1) OR costume >= kNativeSpriteLimit (10).
-// LabelText formats "STYLE <cursor+1>/<rows>" while open, or "COS. <costume+1>" otherwise.
-bool NeedsCustomLabel(uint32_t costume, const State& s, const doa2u_select::Dims* open_dims);
-std::string LabelText(uint32_t costume, const State& s, const doa2u_select::Dims* open_dims);
+// NeedsCustomLabel is true when the DOA2U second list is open (rows > 1), when cursor is on the appended RANDOM row
+// (`list_count >= 2 && costume == list_count - 1`), OR when costume >= kNativeSpriteLimit (10).
+// LabelText formats "STYLE <cursor+1>/<rows>" while open, "RANDOM" on the RANDOM row, or "COS. <costume+1>" otherwise.
+bool NeedsCustomLabel(uint32_t costume, const State& s, const doa2u_select::Dims* open_dims, uint32_t list_count = 0);
+std::string LabelText(uint32_t costume, const State& s, const doa2u_select::Dims* open_dims, uint32_t list_count = 0);
 
 // Computes the initial costume index when entering costume select (state 2 -> 3) for `character` with `count`
 // selectable costumes: starts at `prev_saved_cos` when re-picking the same character and in range, else 0; if

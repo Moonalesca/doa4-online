@@ -139,6 +139,12 @@ std::optional<float> MenuWindowXAfterWiden(float x, float last_w, float last_min
   return std::max(0.0f, display_w - new_min_w);           // right edge on the game window's, left edge never below 0
 }
 
+std::optional<float> MenuWindowYAfterGrow(float y, float last_h, float new_h, float display_h) {
+  if (!(new_h > last_h + 0.5f)) return std::nullopt;  // did not grow (or sub-pixel jitter)
+  if (!(y + new_h > display_h)) return std::nullopt;  // still fits inside display_h
+  return std::max(0.0f, display_h - new_h);           // bottom edge on display_h, top edge never below 0
+}
+
 ScreenStep StepScreenMode(std::optional<ScreenMode> pick, bool fullscreen, bool exclusive_wish, bool live_exclusive,
                           std::string_view last, bool exclusive_supported) {
   const ScreenMode live = !fullscreen      ? ScreenMode::kWindowed

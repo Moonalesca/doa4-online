@@ -309,8 +309,11 @@ class SeedSeries {
  public:
   uint32_t Next(uint64_t session_seed, uint32_t state);  // the seed for `state`'s next seeding
   void Reset();                                          // a new session counts from the start
+  // Sorted (state -> count) snapshot/restore for rollback host state.
+  std::vector<std::pair<uint32_t, uint32_t>> Snapshot() const;
+  void Restore(const std::vector<std::pair<uint32_t, uint32_t>>& snap);
  private:
-  std::mutex mu_;
+  mutable std::mutex mu_;
   std::unordered_map<uint32_t, uint32_t> seeded_;  // MT address -> seedings so far
 };
 

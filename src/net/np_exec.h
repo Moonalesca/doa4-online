@@ -22,6 +22,7 @@ struct Event {  // converted from GekkoNet's game events (np_gekko)
   enum Kind : uint8_t { kLoad, kAdvance, kSave } kind = kAdvance;
   int32_t frame = 0;
   std::vector<uint8_t> inputs;   // kAdvance: num_players * kPlayerInputBytes
+  bool rolling_back = false;     // kAdvance: true when re-simulating after a kLoad
   uint32_t* checksum = nullptr;  // kSave: GekkoNet's slots, written by the NEXT call (deferred save)
   uint32_t* state_len = nullptr;
   uint8_t* state = nullptr;      // 8 bytes: the SaveToken
@@ -30,10 +31,18 @@ struct Event {  // converted from GekkoNet's game events (np_gekko)
 using ConfirmedTap = std::function<void(int32_t frame, const FrameInput& input)>;  // spec 8
 
 enum class End : uint8_t { kNone, kInternal };
-struct Step {
-  bool advanced = false;  // an Advance arrived in this call
+struct AdvanceStep {
   int32_t frame = -1;
-  FrameInput input;       // the record to stage for `frame`
+  FrameInput input;
+  bool rolling_back = false;
+};
+struct Step {
+  bool advanced = false;  // at least one Advance arrived in this call
+  int32_t frame = -1;
+  FrameInput input;       // the record to stage for `frame` (last Advance in batch)
+  bool loaded = false;    // rollback mode: a kLoad preceded the Advances
+  int32_t load_frame = -1;
+  std::vector<AdvanceStep> advances;  // rollback mode: every Advance in order (size 1 in lockstep when advanced)
   End end = End::kNone;
   std::string why;        // for kInternal
 };
@@ -41,7 +50,10 @@ struct Step {
 class Executor {
  public:
   // num_players 2 in phase 1; slots 0..num_players-1 are connected for the whole session (R3).
-  explicit Executor(int num_players, ConfirmedTap tap);
+  // allow_rollback=false keeps strict lockstep rules (kLoad -> "load in lockstep", max 1 Advance per call,
+  // tap fires immediately). allow_rollback=true accepts [optional kSave(-1), optional kLoad, 1..N (kAdv+optional kSave)],
+  // queues pending saves per frame for FillPendingSave, and buffers inputs until FlushConfirmed.
+  explicit Executor(int num_players, ConfirmedTap tap, bool allow_rollback = false);
   // One update's events. `checksum_entering` = the checksum of the state entering the frame about to run,
   // i.e. the state after the last advanced frame; it is written into the pending Save (if any) BEFORE these events
   // are looked at. Callers call Run({}, checksum_entering) BEFORE the first Update of each frame (an empty list
@@ -54,6 +66,12 @@ class Executor {
   // first event of the first call that holds any event, once, before any Advance. A refused list is refused whole:
   // nothing of it is staged or tapped. Once an end is returned every later call returns it.
   Step Run(std::span<const Event> events, uint32_t checksum_entering);
+  // Writes `checksum` into GekkoNet's deferred Save slot for `frame` (if pending) and removes it.
+  // Returns true if a pending Save for `frame` was found and filled.
+  bool FillPendingSave(int32_t frame, uint32_t checksum);
+  // Rollback mode: invokes ConfirmedTap strictly once in ascending frame order for every buffered frame
+  // in (last_confirmed_, up_to_frame]. No-op in lockstep mode (which taps immediately in Run).
+  void FlushConfirmed(int32_t up_to_frame);
   // Lifetime: a pending Save holds the pointers GekkoNet handed out, into the state storage of its session; they are
   // valid only until that session is destroyed (Session::Destroy, or a new Create on the same object), and a Run after
   // that writes freed memory. The owner calls DropPending() BEFORE destroying the session (or destroys the Executor
@@ -72,10 +90,13 @@ class Executor {
   };
   int num_players_;
   ConfirmedTap tap_;
+  bool allow_rollback_ = false;
   int32_t next_ = 0;
+  int32_t last_confirmed_ = -1;
   uint32_t filled_ = 0;
   bool start_save_seen_ = false;
-  Pending pending_;
+  std::vector<Pending> pending_saves_;
+  std::vector<std::pair<int32_t, FrameInput>> unconfirmed_;
   Step ended_;
 };
 

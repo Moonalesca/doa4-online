@@ -1,13 +1,15 @@
-// Host test for the SDK's Present call choice (sdk include/rex/ui/present_choice.h, used by
-// src/ui/d3d12/d3d12_presenter.cpp PaintAndPresentImpl). Built and run by run_present_choice_test.bat.
+// Host test for the SDK's Present call choice (sdk src/gpu/xenos/host/present_policy.h, used by
+// src/gpu/xenos/host/d3d12/d3d12_presenter.cpp and vulkan_presenter.cpp). Built and run by
+// run_present_choice_test.bat.
 //
-// The contract (Task 9b, with Task 9's exclusive fullscreen):
-// - present_vsync off: today's call exactly: sync interval 0, the tearing flag when the swap chain allows tearing and is
-//   not in exclusive fullscreen (the flag is an invalid call in exclusive fullscreen);
-// - present_vsync on: sync interval 1 and never the tearing flag (DXGI_PRESENT_ALLOW_TEARING is valid only with sync
-//   interval 0), in exclusive fullscreen too.
+// The contract on ReXGlue v0.13.0:
+// - vsync off: sync interval 0, allow_tearing when the swap chain supports tearing (VRR / tearing);
+// - vsync on: sync interval 1 and never allow_tearing (DXGI_PRESENT_ALLOW_TEARING is valid only
+//   with sync interval 0);
+// - IsVsyncImplicit tracks sync_interval != 0; IsPaintConnectionVsyncStale detects a vsync flip;
+// - Vulkan present mode selection honors vsync and surface/cvar support flags.
 
-#include <rex/ui/present_choice.h>
+#include "gpu/xenos/host/present_policy.h"
 
 #include <cstdio>
 #include <initializer_list>
@@ -23,50 +25,59 @@ static int g_failures = 0;
     }                                                             \
   } while (0)
 
-using rex::ui::present_choice::Choose;
-using rex::ui::present_choice::PresentChoice;
+using rex::gpu::ChoosePresentSync;
+using rex::gpu::ChooseVulkanPresentMode;
+using rex::gpu::IsPaintConnectionVsyncStale;
+using rex::gpu::IsVsyncImplicit;
+using rex::gpu::PresentSync;
+using rex::gpu::VulkanPresentMode;
+using rex::gpu::VulkanPresentModeSupport;
 
 static void TestVsyncOffIsTodaysCall() {
-  // windowed or borderless, a tearing swap chain: interval 0 with the flag (variable refresh rate and tearing)
-  const PresentChoice a = Choose(false, false, true);
+  const PresentSync a = ChoosePresentSync(false, true);
   CHECK(a.sync_interval == 0 && a.allow_tearing);
-  // a swap chain without tearing: interval 0, no flag
-  const PresentChoice b = Choose(false, false, false);
+  CHECK(!IsVsyncImplicit(a));
+  const PresentSync b = ChoosePresentSync(false, false);
   CHECK(b.sync_interval == 0 && !b.allow_tearing);
-  // exclusive fullscreen: interval 0, never the flag, whatever the swap chain allows
-  for (bool tearing : {false, true}) {
-    const PresentChoice c = Choose(true, false, tearing);
-    CHECK(c.sync_interval == 0);
-    CHECK(!c.allow_tearing);
-  }
+  CHECK(!IsVsyncImplicit(b));
 }
 
 static void TestVsyncOnWaitsWithoutTheFlag() {
-  // every other input: interval 1 and NOT the flag (excluded wrong version: the flag kept from the swap chain's)
-  for (bool exclusive : {false, true}) {
-    for (bool tearing : {false, true}) {
-      const PresentChoice c = Choose(exclusive, true, tearing);
-      CHECK(c.sync_interval == 1);
-      CHECK(!c.allow_tearing);
-    }
+  for (bool tearing : {false, true}) {
+    const PresentSync c = ChoosePresentSync(true, tearing);
+    CHECK(c.sync_interval == 1);
+    CHECK(!c.allow_tearing);
+    CHECK(IsVsyncImplicit(c));
   }
 }
 
 static void TestTheSwitchMovesOnlyTheInterval() {
-  // the one input that tells "vsync drops the flag" from "vsync sets the interval": a tearing swap chain not exclusive
-  const PresentChoice off = Choose(false, false, true), on = Choose(false, true, true);
+  const PresentSync off = ChoosePresentSync(false, true), on = ChoosePresentSync(true, true);
   CHECK(off.sync_interval == 0 && on.sync_interval == 1);
   CHECK(off.allow_tearing && !on.allow_tearing);
-  // in exclusive fullscreen the switch changes only the interval (the flag is off both ways)
-  const PresentChoice ex_off = Choose(true, false, true), ex_on = Choose(true, true, true);
-  CHECK(ex_off.allow_tearing == ex_on.allow_tearing && !ex_on.allow_tearing);
-  CHECK(ex_off.sync_interval == 0 && ex_on.sync_interval == 1);
+  CHECK(!IsPaintConnectionVsyncStale(false, false));
+  CHECK(!IsPaintConnectionVsyncStale(true, true));
+  CHECK(IsPaintConnectionVsyncStale(false, true));
+  CHECK(IsPaintConnectionVsyncStale(true, false));
+}
+
+static void TestVulkanPresentModeChoice() {
+  const VulkanPresentModeSupport all{true, true, true};
+  CHECK(ChooseVulkanPresentMode(true, all) == VulkanPresentMode::kMailbox);
+  CHECK(ChooseVulkanPresentMode(false, all) == VulkanPresentMode::kImmediate);
+  const VulkanPresentModeSupport fifo_only{false, false, false};
+  CHECK(ChooseVulkanPresentMode(true, fifo_only) == VulkanPresentMode::kFifo);
+  CHECK(ChooseVulkanPresentMode(false, fifo_only) == VulkanPresentMode::kFifo);
+  const VulkanPresentModeSupport relaxed_only{false, false, true};
+  CHECK(ChooseVulkanPresentMode(true, relaxed_only) == VulkanPresentMode::kFifo);
+  CHECK(ChooseVulkanPresentMode(false, relaxed_only) == VulkanPresentMode::kFifoRelaxed);
 }
 
 int main() {
   TestVsyncOffIsTodaysCall();
   TestVsyncOnWaitsWithoutTheFlag();
   TestTheSwitchMovesOnlyTheInterval();
+  TestVulkanPresentModeChoice();
   if (g_failures) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

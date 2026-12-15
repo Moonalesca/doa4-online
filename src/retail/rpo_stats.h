@@ -86,9 +86,10 @@ class Views {
 // pivot P -> mode 0 (from rank), start_rank P (clamped to 32 bits, R156), xuid 0; rows = min(game rows,
 // wire::kMaxBoardRows). The ask's rating_prop is RatingPropOf(view): the view's 65534 property (rp_stats.h
 // kTitleColumns) through the id map (WirePropId, THE ID MAP above). No key, with the reason the create's log line names,
-// for (checked in this order): type 3 "by rating" (no wire mode); a specs count other than 1 "specs not 1"; views 0x12 to
-// 0x15 "vote totals" (kVoteTotalViews); a view with no 65534 entry "no rating column"; a rating id outside the map "no
-// wire rating" (no view of the title table has one: the branch guards a table regenerated later).
+// for (checked in this order): type 3 "by rating" (no wire mode); a specs count other than 1 "specs not 1"; a view with
+// no 65534 entry "no rating column"; a rating id outside the map "no wire rating" (no view of the title table has one:
+// the branch guards a table regenerated later). Views 0x12-0x15 (kVoteTotalViews: WORLD RANKING > Popularity / Strength)
+// are fetched like any other board (the server aggregates per-player 0x16-0x19 into a virtual rank-1 world-totals row).
 //
 // THE CACHE (R148; a deviation from plan :403's signatures). Pages by BoardKey {view, mode, start_rank, xuid, rows},
 // equality on all five. Stale(key, now) is true when no page is held for the key, when an own stats write marked it
@@ -150,7 +151,7 @@ inline constexpr uint32_t kBoardFreshMs = 60000;
 inline constexpr size_t kMaxBoardPages = 64;
 inline constexpr size_t kMaxBoardWants = 32;
 inline constexpr uint8_t kModeFromRank = 0, kModeAround = 1;  // BOARD_READ mode (WIRE.md:58)
-// vote totals: no player board, R145
+// world-aggregate character stats views (WORLD RANKING > Popularity / Strength: World, JP, NA, EU)
 inline constexpr std::array<uint32_t, 4> kVoteTotalViews = {0x12, 0x13, 0x14, 0x15};
 
 // The id map alone: the wire prop_id of a game property id, or none outside the map (top bits 4, 6, 8-15, or non-zero

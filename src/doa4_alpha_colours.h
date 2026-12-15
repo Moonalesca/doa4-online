@@ -38,6 +38,7 @@
 #include <string>
 #include <vector>
 
+#include "doa4_alpha_trail_state.h"
 #include "doa4_colour_costumes.h"
 #include "doa4_costumes.h"
 #include "doa4_guest.h"
@@ -190,11 +191,14 @@ inline void EndFighterDraw(const GuestBytes& g, const Saved& s) {
 }
 
 // ---- the trail words per player ----
-
-struct TrailState {
-  bool valid = false;
-  uint32_t w[4]{};
-};
+// TrailState / TrailArray are defined in doa4_alpha_trail_state.h.
+// Process-wide trail storage (draw/main thread only, also snapshotted & restored by rollback cuts while workers are parked).
+inline TrailArray& ProcessTrailState() {
+  static TrailArray state{};
+  return state;
+}
+inline TrailArray SnapshotTrailState() { return ProcessTrailState(); }
+inline void RestoreTrailState(const TrailArray& state) { ProcessTrailState() = state; }
 
 // Whether the call's four words are kept per player: installed, a player 0-3, a slot whose character uses the trail draw
 // (2, 4 or 16), and an Alpha shown.

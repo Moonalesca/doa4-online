@@ -55,28 +55,55 @@ void Block(uint32_t state[8], const uint8_t* p) {
 
 }  // namespace
 
-std::array<uint8_t, 32> Sha256(std::span<const uint8_t> data) {
-  uint32_t state[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-  const size_t whole = data.size() / 64 * 64;
-  for (size_t at = 0; at < whole; at += 64) Block(state, data.data() + at);
-  // The tail: the remaining bytes, 0x80, zeros, and the bit length; one block when the remainder is 55 bytes or
-  // fewer, two otherwise.
+void Sha256Hasher::Update(std::span<const uint8_t> data) {
+  const uint8_t* p = data.data();
+  size_t n = data.size();
+  if (n == 0) return;
+  total_bytes_ += n;
+  if (buffered_ > 0) {
+    const size_t take = (64 - buffered_ < n) ? (64 - buffered_) : n;
+    std::memcpy(buf_ + buffered_, p, take);
+    buffered_ += take;
+    p += take;
+    n -= take;
+    if (buffered_ == 64) {
+      Block(state_, buf_);
+      buffered_ = 0;
+    }
+  }
+  while (n >= 64) {
+    Block(state_, p);
+    p += 64;
+    n -= 64;
+  }
+  if (n > 0) {
+    std::memcpy(buf_, p, n);
+    buffered_ = n;
+  }
+}
+
+std::array<uint8_t, 32> Sha256Hasher::Finish() {
   uint8_t tail[128] = {};
-  const size_t rest = data.size() - whole;
-  if (rest) std::memcpy(tail, data.data() + whole, rest);
-  tail[rest] = 0x80;
-  const size_t blocks = rest < 56 ? 1 : 2;
-  const uint64_t bits = uint64_t(data.size()) * 8;
+  if (buffered_) std::memcpy(tail, buf_, buffered_);
+  tail[buffered_] = 0x80;
+  const size_t blocks = buffered_ < 56 ? 1 : 2;
+  const uint64_t bits = total_bytes_ * 8;
   for (int i = 0; i < 8; ++i) tail[blocks * 64 - 1 - i] = uint8_t(bits >> (8 * i));
-  for (size_t i = 0; i < blocks; ++i) Block(state, tail + 64 * i);
+  for (size_t i = 0; i < blocks; ++i) Block(state_, tail + 64 * i);
   std::array<uint8_t, 32> out{};
   for (int i = 0; i < 8; ++i) {
-    out[4 * i] = uint8_t(state[i] >> 24);
-    out[4 * i + 1] = uint8_t(state[i] >> 16);
-    out[4 * i + 2] = uint8_t(state[i] >> 8);
-    out[4 * i + 3] = uint8_t(state[i]);
+    out[4 * i] = uint8_t(state_[i] >> 24);
+    out[4 * i + 1] = uint8_t(state_[i] >> 16);
+    out[4 * i + 2] = uint8_t(state_[i] >> 8);
+    out[4 * i + 3] = uint8_t(state_[i]);
   }
   return out;
+}
+
+std::array<uint8_t, 32> Sha256(std::span<const uint8_t> data) {
+  Sha256Hasher h;
+  h.Update(data);
+  return h.Finish();
 }
 
 }  // namespace doa4

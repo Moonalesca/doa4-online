@@ -27,6 +27,27 @@ class Spsc {  // N a power of two
     return true;
   }
 
+  // Producer thread only: fill(T&) writes the item into its slot in place. The slot keeps what PopSwap last left in it
+  // (a vector's storage), so a byte ring used with both allocates nothing once its slots have grown. False (fill is
+  // not called) when N items are queued.
+  template <class Fill>
+  bool Emplace(Fill&& fill) {
+    const size_t w = write_.load(std::memory_order_relaxed);
+    if (w - read_.load(std::memory_order_acquire) == N) return false;
+    fill(slots_[w & (N - 1)]);
+    write_.store(w + 1, std::memory_order_release);
+    return true;
+  }
+
+  // Consumer thread only: as Pop, but the caller's old *item goes into the slot, for the producer's Emplace to reuse.
+  bool PopSwap(T* item) {
+    const size_t r = read_.load(std::memory_order_relaxed);
+    if (r == write_.load(std::memory_order_acquire)) return false;
+    std::swap(*item, slots_[r & (N - 1)]);
+    read_.store(r + 1, std::memory_order_release);
+    return true;
+  }
+
   // Consumer thread only. False (and *item left as it was) when nothing is queued.
   bool Pop(T* item) {
     const size_t r = read_.load(std::memory_order_relaxed);

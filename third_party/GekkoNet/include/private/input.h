@@ -40,7 +40,7 @@ namespace Gekko {
 
 		void OverwriteInput(Frame frame, u8* input);
 
-		void SetDelay(u8 delay);
+		void SetDelay(u8 delay, Frame current_frame = GameInput::NULL_FRAME);
 
 		u8 GetDelay();
 		
@@ -81,6 +81,8 @@ namespace Gekko {
         std::unique_ptr<u8[]> _empty_input;
 
 		Frame _last_received_input;
+
+		Frame _last_local_frame;
 
 		Frame _last_predicted_input;
 

@@ -1,9 +1,9 @@
 // Extras copies (extras-copies plan, Task 8): the start-up builder. When the player has switched on Helena's opera
 // dress or Kokoro's kimonos, the game calls Build once at start-up: it reads the three retail costumes out of the
 // player's chrtwo.afs (through a callback), checks each file's SHA-1 against retail, runs the slim core
-// (suitconv::slim::SlimCopies, slim mode, the costume as its own reference) to give it reflection and shadow copies,
-// checks the size limits and returns the replacements for the archive overlay. A costume that cannot be built keeps its
-// stand-in (the retail files) and one log line says why; the other costumes go on.
+// (suitconv::slim::SlimCopies, CopyMode::kSlimV2, the costume as its own reference) to give it reflection and shadow
+// copies, checks the size limits and returns the replacements for the archive overlay. A costume that cannot be built
+// keeps its stand-in (the retail files) and one log line says why; the other costumes go on.
 //
 // Pure apart from ReadEntryFrom (Win32 file reads through afs::FileSource) and the SHA-1 (Windows CNG through
 // gamefiles::Sha1), so the host test (tests/host/extras_copies_host_test.cpp) builds it.

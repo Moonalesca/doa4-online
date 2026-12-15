@@ -6,7 +6,8 @@
 #include <windows.h>
 #include <bcrypt.h>
 #else
-#include "crypto/TinySHA1.hpp"  // the SDK's thirdparty/crypto (Saurav Mohapatra, ISC licence)
+#include <array>
+#include <cstring>
 #endif
 
 #include <algorithm>
@@ -116,18 +117,100 @@ std::string Sha1::HexDigest() {
 }
 #else
 struct Sha1::State {
-  sha1::SHA1 hash;
+  uint32_t h[5] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u};
+  uint64_t total_bytes = 0;
+  uint8_t buf[64] = {};
+  size_t buf_len = 0;
+
+  static uint32_t RotL(uint32_t x, unsigned n) { return (x << n) | (x >> (32u - n)); }
+
+  void ProcessBlock(const uint8_t block[64]) {
+    uint32_t w[80];
+    for (int i = 0; i < 16; ++i) {
+      w[i] = (uint32_t(block[i * 4]) << 24) | (uint32_t(block[i * 4 + 1]) << 16) |
+             (uint32_t(block[i * 4 + 2]) << 8) | uint32_t(block[i * 4 + 3]);
+    }
+    for (int i = 16; i < 80; ++i) w[i] = RotL(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+    for (int i = 0; i < 80; ++i) {
+      uint32_t f, k;
+      if (i < 20) {
+        f = (b & c) | ((~b) & d);
+        k = 0x5A827999u;
+      } else if (i < 40) {
+        f = b ^ c ^ d;
+        k = 0x6ED9EBA1u;
+      } else if (i < 60) {
+        f = (b & c) | (b & d) | (c & d);
+        k = 0x8F1BBCDCu;
+      } else {
+        f = b ^ c ^ d;
+        k = 0xCA62C1D6u;
+      }
+      const uint32_t temp = RotL(a, 5) + f + e + k + w[i];
+      e = d;
+      d = c;
+      c = RotL(b, 30);
+      b = a;
+      a = temp;
+    }
+    h[0] += a;
+    h[1] += b;
+    h[2] += c;
+    h[3] += d;
+    h[4] += e;
+  }
 };
 
 Sha1::Sha1() : state_(std::make_unique<State>()) {}
 
 Sha1::~Sha1() = default;
 
-void Sha1::Update(const void* data, size_t size) { state_->hash.processBytes(data, size); }
+void Sha1::Update(const void* data, size_t size) {
+  const auto* p = static_cast<const uint8_t*>(data);
+  state_->total_bytes += size;
+  if (state_->buf_len > 0) {
+    const size_t take = std::min(size, 64 - state_->buf_len);
+    std::memcpy(state_->buf + state_->buf_len, p, take);
+    state_->buf_len += take;
+    p += take;
+    size -= take;
+    if (state_->buf_len == 64) {
+      state_->ProcessBlock(state_->buf);
+      state_->buf_len = 0;
+    }
+  }
+  while (size >= 64) {
+    state_->ProcessBlock(p);
+    p += 64;
+    size -= 64;
+  }
+  if (size > 0) {
+    std::memcpy(state_->buf, p, size);
+    state_->buf_len = size;
+  }
+}
 
 std::string Sha1::HexDigest() {
-  sha1::SHA1::digest8_t digest;
-  state_->hash.finalize(digest);
+  State copy = *state_;
+  const uint64_t bits = copy.total_bytes * 8u;
+  uint8_t pad = 0x80u;
+  copy.buf[copy.buf_len++] = pad;
+  if (copy.buf_len > 56) {
+    std::memset(copy.buf + copy.buf_len, 0, 64 - copy.buf_len);
+    copy.ProcessBlock(copy.buf);
+    copy.buf_len = 0;
+  }
+  std::memset(copy.buf + copy.buf_len, 0, 56 - copy.buf_len);
+  for (int i = 0; i < 8; ++i) copy.buf[56 + i] = uint8_t((bits >> (56 - i * 8)) & 0xFFu);
+  copy.ProcessBlock(copy.buf);
+  uint8_t digest[20];
+  for (int i = 0; i < 5; ++i) {
+    digest[i * 4] = uint8_t((copy.h[i] >> 24) & 0xFFu);
+    digest[i * 4 + 1] = uint8_t((copy.h[i] >> 16) & 0xFFu);
+    digest[i * 4 + 2] = uint8_t((copy.h[i] >> 8) & 0xFFu);
+    digest[i * 4 + 3] = uint8_t(copy.h[i] & 0xFFu);
+  }
   return Hex(digest, sizeof(digest));
 }
 #endif
@@ -151,7 +234,8 @@ UserDataChoice ChooseUserData(const fs::path& sdk_value, bool from_command_line,
 }
 
 StartChoice ChooseStartPath(const fs::path& command_line, const fs::path& saved,
-                            const std::function<bool(const fs::path&)>& has_xex) {
+                            const std::function<bool(const fs::path&)>& has_xex,
+                            const fs::path& portable_default) {
   StartChoice choice;
   if (!command_line.empty()) {
     if (has_xex(command_line)) {
@@ -169,6 +253,10 @@ StartChoice ChooseStartPath(const fs::path& command_line, const fs::path& saved,
     } else {
       choice.reason = "The game files were not found at " + Utf8(saved) + ".";
     }
+    return choice;
+  }
+  if (!portable_default.empty() && has_xex(portable_default)) {
+    choice.path = portable_default;
   }
   return choice;
 }
@@ -230,6 +318,35 @@ Verdict CheckFolder(const fs::path& dir, std::string_view expected_sha1) {
   const auto digest = Sha1OfFile(dir / kXexName);
   if (!digest) return Verdict::kUnreadable;
   return *digest == expected_sha1 ? Verdict::kOk : Verdict::kWrongVersion;
+}
+
+Verdict VerifyStartChoice(StartChoice* choice,
+                          const std::function<Verdict(const fs::path&)>& check_folder) {
+  if (!choice || choice->path.empty()) return Verdict::kNoXex;
+  const Verdict verdict = check_folder(choice->path);
+  if (verdict == Verdict::kOk) return Verdict::kOk;
+  const std::string bad_path = Utf8(choice->path);
+  choice->path.clear();
+  choice->from_command_line = false;
+  switch (verdict) {
+    case Verdict::kWrongVersion:
+      choice->reason = "The game files in \"" + bad_path + "\" are not " +
+                       std::string(kSupportedDisc) + " (expected default.xex SHA-1 " +
+                       std::string(kSupportedXexSha1) + ").";
+      break;
+    case Verdict::kIncomplete:
+      choice->reason = "The game files in \"" + bad_path +
+                       "\" hold an unfinished extraction (a .part file). Delete the folder and "
+                       "extract the disc image again.";
+      break;
+    case Verdict::kUnreadable:
+      choice->reason = "default.xex in \"" + bad_path + "\" could not be read.";
+      break;
+    default:
+      choice->reason = "The game files were not found at \"" + bad_path + "\".";
+      break;
+  }
+  return verdict;
 }
 
 TargetState InspectTarget(const fs::path& target) {

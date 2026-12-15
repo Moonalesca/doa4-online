@@ -156,6 +156,9 @@ float MenuWindowWidth(float widest_row, float padding_x, float scrollbar, float 
 // fractional minimum on every frame and would read as growth every frame. The anti-goal ("a window that jumps or shrinks
 // under the cursor"): a window the player put past the edge with no growth, or made wider than the minimum, stays put.
 std::optional<float> MenuWindowXAfterWiden(float x, float last_w, float last_min_w, float new_min_w, float display_w);
+// The menu's new top edge after its auto-resized height grew (for example, expanding a collapsed section) and its bottom
+// edge would pass display_h, or nullopt to leave the window where it is. Clamped to >= 0.
+std::optional<float> MenuWindowYAfterGrow(float y, float last_h, float new_h, float display_h);
 
 // The fullscreen step (spec 2026-11-28 hotkeys/fullscreen/pad menu, Part 2 goals 2-4 and 6): the Game tab's display radios
 // and the fullscreen hotkey both choose the next screen mode here, and what doa4_fullscreen_last saves.

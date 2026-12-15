@@ -7,17 +7,15 @@
 // meets it.
 //
 // The include chain of the generated code (generated/default/dead_or_alive_4_recomp.N.cpp):
-//   #include "dead_or_alive_4_init.h"          (generated/default/dead_or_alive_4_init.h:24)
-//     #include <rex/ppc.h>                     (sdk include/rex/ppc.h)
-//       #include <rex/ppc/intrinsics.h>        (simde's sse4.1.h at its line 23, then the next include)
-//         #include <rex/ppc/dot_product.h>     (defines the simde_mm_dp_ps redirect)
-// This file includes <rex/ppc.h>, the same umbrella header, and calls simde_mm_dp_ps in the exact
+//   src/rx12_dot_product.h                     (PCH on dead_or_alive_4_recompiled: defines simde_mm_dp_ps redirect)
+//   #include "dead_or_alive_4_init.h"
+// This file includes src/rx12_dot_product.h and calls simde_mm_dp_ps in the exact
 // shape of sdk src/codegen/builders/vector.cpp (build_vmsum3fp128 / build_vmsum4fp128).
 //
 // Built by run_dot_product_test.bat with the game's CPU level (-march=x86-64-v2 -msse4.1: simde's
 // native SSE4.1 path, where simde_mm_dp_ps is a macro for _mm_dp_ps).
 
-#include <rex/ppc.h>
+#include "../../src/rx12_dot_product.h"
 
 #include <immintrin.h>
 

@@ -112,7 +112,7 @@ bool Gekko::SyncSystem::GetLocalInput(Handle player, std::unique_ptr<u8[]>& inpu
 
 void Gekko::SyncSystem::SetLocalDelay(Handle player, u8 delay)
 {
-	_input_buffers[player].SetDelay(delay);
+	_input_buffers[player].SetDelay(delay, _current_frame);
 }
 
 u8 Gekko::SyncSystem::GetLocalDelay(Handle player)

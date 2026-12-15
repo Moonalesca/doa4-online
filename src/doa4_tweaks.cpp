@@ -71,12 +71,21 @@ uint32_t ReadBe32(const GuestBytes& guest, uint32_t address) {
 // that point the game at them and raise the length and the max. Nothing the game reads changes until the patches apply.
 bool AddCostumePatches(const GuestBytes& guest, const AllocFn& alloc, const CostumeAddition& addition,
                        std::vector<Patch>* patches) {
+  constexpr uint32_t kImageStart = 0x82000000u, kImageEnd = 0x83000000u;
   const uint32_t c = addition.character;
+  const costume_lists::Tables now = costume_lists::Read(guest, c);
+  const uint32_t added = uint32_t(addition.models.size());
+  const bool list_ok =
+      now.length == 0 || (now.list >= kImageStart && uint64_t(now.list) + now.length <= kImageEnd);
+  const bool variants_ok =
+      now.maximum == 0 || (now.variants >= kImageStart && uint64_t(now.variants) + now.maximum <= kImageEnd);
+  if (!list_ok || !variants_ok || now.length + added > kCostumeBlockSize ||
+      now.maximum + added > kCostumeBlockSize) {
+    return false;
+  }
   const uint32_t list_block = alloc(kCostumeBlockSize);
   const uint32_t variants_block = alloc(kCostumeBlockSize);
   if (!list_block || !variants_block) return false;
-  const costume_lists::Tables now = costume_lists::Read(guest, c);
-  const uint32_t added = uint32_t(addition.models.size());
   costume_lists::FillMoved(guest, now, addition.models, list_block, variants_block, kCostumeBlockSize);
   patches->push_back({kCostumeList + 4 * c, Be32Bytes(list_block)});
   patches->push_back({kCostumeVariants + 4 * c, Be32Bytes(variants_block)});

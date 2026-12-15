@@ -2,8 +2,8 @@
 
 #pragma once
 
-namespace rex::graphics {
-class CommandProcessor;
+namespace rex::gpu {
+class IXenosTitleControl;
 }
 
 namespace doa4::photo {
@@ -18,6 +18,6 @@ void InstallSnapshotWatcher(SnapshotWatcher* watcher);
 // readback_resolve="some" onto the GPU command thread only while the game's
 // snapshot capture state (0x831013D8) is non-zero, and restores "none" when it
 // returns to 0. Pass nullptr / false at shutdown before the runtime tears down.
-void InstallReadbackCommandProcessor(rex::graphics::CommandProcessor* cp, bool enabled);
+void InstallReadbackCommandProcessor(rex::gpu::IXenosTitleControl* cp, bool enabled);
 
 }  // namespace doa4::photo

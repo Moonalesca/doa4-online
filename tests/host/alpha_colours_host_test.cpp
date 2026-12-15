@@ -720,6 +720,60 @@ static void TestBodyDraws() {
   CHECK(after == 2);          // excludes: a new counter at every call
 }
 
+// Rollback snapshot/restore of process-global Alpha-152 kick-arc trail state (prevents 0x83020000 desync when
+// Alpha-152 performs her spinning cartwheel attack across a rollback while another fighter overwrites guest trail words).
+static void TestTrailRollbackSnapshotRestore() {
+  std::printf("-- TestTrailRollbackSnapshotRestore\n");
+  Fake f;
+  SetPlayer(f, 0, 0, 1, 16);  // P0 = Alpha-152 (slot 0)
+  SetPlayer(f, 1, 1, 1, 1);   // P1 = non-trail fighter (slot 1)
+  f.Put8(ac::kSlotCharacter + ac::kSlotCharacterStride * 0 + ac::kSlotCharacterOffset, 16);
+  f.Put8(ac::kSlotCharacter + ac::kSlotCharacterStride * 1 + ac::kSlotCharacterOffset, 1);
+
+  // Start clean: reset slot word so process trail state drops any stale entries.
+  f.Put32(ac::kTrailWords[0], ac::kTrailReset);
+  const uint32_t packed_p0 = (0x20u << 8) | (0u << 4) | 0u;
+  ac::TrailBefore(f.g, packed_p0, ac::ProcessTrailState(), true);
+
+  // Frame 100: Alpha starts cartwheel (RingCounter=2, FadeLevel=15, FadeBits=3); P1 then overwrites guest RAM to (1,0,0,0).
+  f.Put32(ac::kTrailWords[0], 0u);
+  f.Put32(ac::kTrailWords[1], 2u);
+  f.Put32(ac::kTrailWords[2], 15u);
+  f.Put32(ac::kTrailWords[3], 3u);
+  ac::TrailAfter(f.g, packed_p0, ac::ProcessTrailState(), true);
+  // P1 draw overwrites guest RAM (non-trail fighter zeroes RingCounter/FadeLevel in retail sub_8234C2B8).
+  f.Put32(ac::kTrailWords[0], 1u);
+  f.Put32(ac::kTrailWords[1], 0u);
+  f.Put32(ac::kTrailWords[2], 0u);
+  f.Put32(ac::kTrailWords[3], 0u);
+
+  // Snapshot host trail state at frame 100 boundary.
+  const ac::TrailArray snap_100 = ac::SnapshotTrailState();
+
+  // Predicted frame 101 & 102 advance P0 trail state to RingCounter=6, FadeLevel=13.
+  for (uint32_t rc : {4u, 6u}) {
+    ac::TrailBefore(f.g, packed_p0, ac::ProcessTrailState(), true);
+    f.Put32(ac::kTrailWords[1], rc);
+    f.Put32(ac::kTrailWords[2], 15u - (rc / 2u - 1u));
+    ac::TrailAfter(f.g, packed_p0, ac::ProcessTrailState(), true);
+  }
+  CHECK(ac::SnapshotTrailState()[0].w[1] == 6u);
+
+  // Rollback to frame 100: guest RAM is restored to (1, 0, 0, 0) AND host trail snapshot is restored.
+  f.Put32(ac::kTrailWords[0], 1u);
+  f.Put32(ac::kTrailWords[1], 0u);
+  f.Put32(ac::kTrailWords[2], 0u);
+  f.Put32(ac::kTrailWords[3], 0u);
+  ac::RestoreTrailState(snap_100);
+
+  // Re-sim frame 101: TrailBefore MUST restore frame 100's (slot=0, RingCounter=2, FadeLevel=15, FadeBits=3), NOT 6!
+  ac::TrailBefore(f.g, packed_p0, ac::ProcessTrailState(), true);
+  CHECK(f.Get32(ac::kTrailWords[0]) == 0u);
+  CHECK(f.Get32(ac::kTrailWords[1]) == 2u);
+  CHECK(f.Get32(ac::kTrailWords[2]) == 15u);
+  CHECK(f.Get32(ac::kTrailWords[3]) == 3u);
+}
+
 int main() {
   TestGlobalNotInstalled();
   TestBeginEndRestores();
@@ -742,6 +796,7 @@ int main() {
   TestThreadNumber();
   TestHookSite();
   TestBodyDraws();
+  TestTrailRollbackSnapshotRestore();
   std::printf("alpha_colours: %d checks run\n", g_checks);
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);

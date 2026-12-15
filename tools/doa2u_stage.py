@@ -1,9 +1,11 @@
 """Builds the release's doa2u/ folder (DOA2U one-pick plan Task 6, OP-SDD11) from the DOA4 Character Editor folder and
 this repository's importer package:
 
-  py -3 -I tools/doa2u_stage.py --editor <editor folder> --out <doa2u folder (new or empty)> [--importer <folder>]
+  py -3 -I tools/doa2u_stage.py --editor <editor folder> --out <doa2u folder (new or empty)>
+      [--importer <folder>] [--doa3-importer <folder>]
 
-<out> then holds what the game reads (src/doa4_doa2u_import_flow.cpp: BuildRequest, PythonExe, BundledVersionFile):
+<out> then holds what the game reads (src/doa4_doa2u_import_flow.cpp: BuildRequest, PythonExe, BundledVersionFile;
+src/doa4_doa3_import_flow.cpp):
   engine/DOA4CharacterEditor.exe, engine/README.txt   byte copies (README.txt carries the editor authors' credits)
   engine/_internal/...                                 the editor's _internal, minus _internal/audio/, minus the nine
                                                        derived templates at _internal/data/<name> (the importer writes
@@ -13,23 +15,29 @@ this repository's importer package:
   importer/doa2u_importer/...                          the files git tracks under tools/doa2u_importer/ (or
                                                        --importer), minus every __pycache__ (OP-SDD39: an untracked or
                                                        ignored file never ships; the stage names those it left out)
+  importer/doa3_importer/...                           the files git tracks under tools/doa3_importer/ (or
+                                                       --doa3-importer), minus every __pycache__ (same rules)
 Nothing else of the editor folder is taken. Refused (exit 1, nothing written): the exe, README.txt or
 _internal/python/python.exe missing; one of the nine template names anywhere but _internal/data/ (it would ship game
-data); a symbolic link or junction anywhere in either source (never followed); an output folder that is not empty;
-an importer folder git cannot list or tracks nothing in.
+data); a game-data filename (*.xex, *.xbe, *.afs, *.sfd, *.dat) in an importer folder; a symbolic link or junction
+anywhere in any source (never followed); an output folder that is not empty; an importer folder git cannot list or
+tracks nothing in.
 The game-bytes check (tools/game_bytes_check.py) then runs over <out>, and tools/doa2u_asset.py zips <out> into the
 importer release file only with that check's passing report.
 """
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IMPORTER = os.path.join(REPO, "tools", "doa2u_importer")
+DOA3_IMPORTER = os.path.join(REPO, "tools", "doa3_importer")
 TEMPLATES_JSON = os.path.join(IMPORTER, "data", "templates.json")
+GAME_DATA = re.compile(r".*\.(xex|xbe|afs|sfd|dat)", re.IGNORECASE)
 EDITOR_EXE = "DOA4CharacterEditor.exe"
 README = "README.txt"
 PYTHON = "_internal/python/python.exe"
@@ -77,14 +85,35 @@ def walk(top):
     return sorted(found)
 
 
-def plan(editor, importer):
+def plan_importer(folder, pkg_name, templates):
+    """[(source path, path under out)] and left-out untracked paths for one importer package."""
+    if is_link(folder):
+        raise Refused(f"{folder}: a symbolic link or junction is never followed")
+    if not os.path.isdir(folder):
+        raise Refused(f"{folder}: the {pkg_name} folder is missing")
+    present = walk(folder)  # also refuses a link anywhere in the importer folder
+    tracked = tracked_files(folder)
+    copies = []
+    for rel in tracked:
+        base = rel.rsplit("/", 1)[-1]
+        if base.lower() in templates:
+            raise Refused(f"importer {pkg_name}/{rel}: a template name in the importer (game data)")
+        if GAME_DATA.fullmatch(base):
+            raise Refused(f"importer {pkg_name}/{rel}: game data (*.xex, *.xbe, *.afs, *.sfd, *.dat) in the importer")
+        path = os.path.join(folder, *rel.split("/"))
+        if is_link(path) or not os.path.isfile(path):
+            raise Refused(f"importer {pkg_name}/{rel}: tracked by git but not a plain file in {folder}")
+        copies.append((path, f"importer/{pkg_name}/" + rel))
+    left_out = [f"{pkg_name}/{r}" for r in sorted(set(present) - set(tracked))]
+    return copies, left_out
+
+
+def plan(editor, importer, doa3_importer=DOA3_IMPORTER):
     """[(source path, path under out)], every refusal checked before anything is written."""
     templates = template_names()
     for rel in (EDITOR_EXE, README, PYTHON):
         if not os.path.isfile(os.path.join(editor, *rel.split("/"))):
             raise Refused(f"{rel}: missing in {editor}")
-    if not os.path.isdir(importer):
-        raise Refused(f"{importer}: the importer folder is missing")
     copies = [(os.path.join(editor, EDITOR_EXE), "engine/" + EDITOR_EXE), (os.path.join(editor, README), "engine/" + README)]
     for rel in walk(os.path.join(editor, "_internal")):
         rel = "_internal/" + rel
@@ -97,16 +126,12 @@ def plan(editor, importer):
             raise Refused(f"{rel}: a template name outside {TEMPLATE_DIR}/ (game data; the importer writes the nine "
                           f"templates there itself)")
         copies.append((os.path.join(editor, *rel.split("/")), "engine/" + rel))
-    present = walk(importer)  # also refuses a link anywhere in the importer folder
-    tracked = tracked_files(importer)
-    for rel in tracked:
-        if rel.rsplit("/", 1)[-1].lower() in templates:
-            raise Refused(f"importer {rel}: a template name in the importer (game data)")
-        path = os.path.join(importer, *rel.split("/"))
-        if is_link(path) or not os.path.isfile(path):
-            raise Refused(f"importer {rel}: tracked by git but not a plain file in {importer}")
-        copies.append((path, "importer/doa2u_importer/" + rel))
-    left_out = sorted(set(present) - set(tracked))
+    imp_copies, left_out = plan_importer(importer, "doa2u_importer", templates)
+    copies.extend(imp_copies)
+    if doa3_importer is not None:
+        d3_copies, d3_left_out = plan_importer(doa3_importer, "doa3_importer", templates)
+        copies.extend(d3_copies)
+        left_out.extend(d3_left_out)
     return copies, left_out
 
 
@@ -134,11 +159,12 @@ def main(argv=None):
     ap.add_argument("--editor", required=True, help="the DOA4 Character Editor folder (DOA4CharacterEditor.exe, _internal)")
     ap.add_argument("--out", required=True, help="the doa2u folder to build (new or empty)")
     ap.add_argument("--importer", default=IMPORTER, help="tests only: replaces tools/doa2u_importer")
+    ap.add_argument("--doa3-importer", default=DOA3_IMPORTER, help="tests only: replaces tools/doa3_importer")
     a = ap.parse_args(argv)
     try:
         if os.path.exists(a.out) and (not os.path.isdir(a.out) or os.listdir(a.out)):
             raise Refused(f"{a.out}: the output folder is not empty")
-        copies, left_out = plan(a.editor, a.importer)
+        copies, left_out = plan(a.editor, a.importer, a.doa3_importer)
     except Refused as e:
         print(f"doa2u_stage: refused: {e}")
         return 1

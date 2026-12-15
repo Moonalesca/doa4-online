@@ -64,4 +64,38 @@ constexpr uint32_t kImageBegin = 0x82000000;
 constexpr uint32_t kImageEnd = 0x83600000;
 constexpr uint32_t kPivotTableBytes = 0x190;     // 25 rows of 16 bytes
 
+// ---- DOA2U/DOA3 eye morph APA[1] sanitization (Story Mode & facial expression fix) ----
+// DOA4 standardizes eye expression requests >= 100 (101 = serious/angry, 102 = frown/narrow, 103 = worried/sad,
+// 104 = surprised, etc.) as open-eyed poses (every retail DOA4 character except Helena's 108 has upper-eyelid closure
+// ratio <= 0.26 relative to blink req 1). Several DOA2U/DOA3 head .cats inherited legacy APA[1] tables that map
+// req 101 (DOA2U/DOA3 Kasumi & Ayane; DOA3 Ein & Hayate) or req 102 (DOA3 Tina) to full-blink or wink poses (eyelid
+// closure ratio 1.00..1.05). When DOA4 requests req 101 at weight 0.40..0.50 (e.g. Story Mode cutscenes), the upper
+// eyelids droop halfway across the irises. Sanitizing any req >= 100 entry whose pose closes either eyelid by >= 45%
+// of the blink pose back to neutral pose 0 preserves blinks (req 1), winks (req 2), and all valid open-eyed morphs.
+constexpr uint32_t kEyeMorphBindingBase = 0x8302BDF4;  // channel 2 (eyes) binding: +0 relocated MPP*, +8 head holder*
+constexpr uint32_t kEyeMorphApaPtrBase = 0x8302BEC0;   // APA[1] table: +0 pair array*, +4 pair count
+constexpr uint32_t kEyeMorphSlotStride = 0x244;
+constexpr uint32_t kMppMagic = 0x4D505000u;            // "MPP\0"
+constexpr uint32_t kMaxEyeMorphPoses = 256;
+constexpr uint32_t kMaxEyeMorphRecords = 65536;
+constexpr uint32_t kMaxEyeMorphApaEntries = 64;
+constexpr float kMinBlinkDropMeters = 0.004f;          // >= 4 mm upper-eyelid drop to classify blink vertices
+constexpr float kClosedLidRatioThreshold = 0.45f;      // real open poses <= 0.14; real closed/wink poses >= 1.00
+
+struct EyeMorphEntry {
+  int8_t req = 0;
+  int8_t pose = 0;
+};
+
+struct EyeMorphSanitizeResult {
+  uint32_t sanitized = 0;
+  float max_lid_ratio = 0.0f;
+};
+
+// Inspects the eye-channel MPP vertex poses (pose_count * record_count positions, indexed as poses[pose * record_count + r])
+// against the blink pose (req == 1 in `apa`) and rewrites any `req >= 100` entry whose left or right upper-eyelid
+// closure ratio is >= kClosedLidRatioThreshold to pose 0 (neutral open eyes). Returns the number of entries rewritten.
+EyeMorphSanitizeResult SanitizeEyeMorphApa(std::span<EyeMorphEntry> apa, uint32_t pose_count, uint32_t record_count,
+                                           std::span<const Vec3> poses);
+
 }  // namespace doa4::doa2u_eyes

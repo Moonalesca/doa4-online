@@ -253,10 +253,6 @@ BoardAsk AskFor(uint32_t type, uint64_t pivot, uint32_t rows, const std::vector<
     return a;
   }
   const uint32_t view = views[0].id;
-  if (std::find(kVoteTotalViews.begin(), kVoteTotalViews.end(), view) != kVoteTotalViews.end()) {
-    a.reason = "vote totals";
-    return a;
-  }
   if (!pstats::FindTitleColumn(view, pstats::kRatingColumn)) {
     a.reason = "no rating column";
     return a;

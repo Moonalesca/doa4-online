@@ -92,6 +92,16 @@ float Session::frames_ahead() const { return frames_ahead_.load(); }
 float Session::ping_ms() const { return ping_ms_.load(); }
 int32_t Session::remote_slack() const { return remote_slack_.load(); }
 
+int32_t Session::effective_end_frame() const {
+  int32_t cap = leave_at_.load();
+  const uint64_t packed = peer_left_.load();
+  if (packed != kNoPeerLeft && wire::LeaveReason(uint8_t(packed >> 32)) != wire::LeaveReason::kDesync) {
+    const int32_t peer = int32_t(uint32_t(packed));
+    if (peer < cap) cap = peer;
+  }
+  return cap;
+}
+
 FrameResult Session::Finish(FrameResult r, End end, int32_t end_frame, std::string why, uint64_t at_us) {
   r.ok = false;
   r.end = end;
@@ -118,7 +128,7 @@ void Session::SendLocalEarly(int32_t f, const Pad& local) {
     if (wire::LeaveReason(uint8_t(packed >> 32)) == wire::LeaveReason::kDesync) return;
     if (f >= int32_t(uint32_t(packed))) return;
   }
-  if (early_sent_frame_ == f) return;
+  if (early_sent_frame_ == f || last_local_added_frame_ >= f) return;
   early_sent_frame_ = f;
   gekko_->AddLocalInput(local);
   gekko_->Poll();
@@ -278,6 +288,263 @@ FrameResult Session::Frame(int32_t f, uint32_t checksum_entering, const Pad& loc
     const uint64_t p0 = clock_.now_us();
     clock_.sleep_precise(uint32_t(extra));
     r.timing.pacer_us = clock_.now_us() - p0;
+  }
+  return r;
+}
+
+FrameResult Session::FrameRollback(int32_t f, uint32_t checksum_entering, const Pad& local, uint8_t active_window) {
+  const std::thread::id me = std::this_thread::get_id();
+  std::thread::id owner{};
+  if (!thread_.compare_exchange_strong(owner, me) && owner != me) {
+    FrameResult wrong;
+    wrong.end = End::kInternal;
+    wrong.end_frame = f;
+    wrong.why = "Frame called from a second thread";
+    return wrong;
+  }
+  if (ended_) return end_result_;
+  FrameResult r;
+  uint64_t t = clock_.now_us();
+  if (closed_) return Finish(r, End::kInternal, f, "session closed", t);
+  if (f == 0 && !frame0_started_) {
+    frame0_started_ = true;
+    frame0_begin_us_ = t;
+  }
+
+  // Immediate reported desync from peer takes precedence over everything.
+  auto check_peer_desync = [&](uint64_t at, FrameResult* out) {
+    const uint64_t packed = peer_left_.load();
+    if (packed != kNoPeerLeft && wire::LeaveReason(uint8_t(packed >> 32)) == wire::LeaveReason::kDesync) {
+      const int32_t peer = int32_t(uint32_t(packed));
+      char why[96];
+      std::snprintf(why, sizeof why, "desync at frame %d (reported by the other player)", int(peer));
+      r.desync_frame = peer;
+      *out = Finish(r, End::kDesync, f, why, at);
+      return true;
+    }
+    return false;
+  };
+  FrameResult out;
+  if (check_peer_desync(t, &out)) return out;
+
+  // Fill the pending Save of f-1 before any Update or drain pump reads it.
+  if (f > 0) {
+    executor_->FillPendingSave(f - 1, checksum_entering);
+  }
+
+  // Helper: check if Leave or PeerLeft has reached frame f; if so, drain remote confirmations up to end_frame - 1
+  // (up to 2 s cap, returning any final rollback on frames < end_frame before ending).
+  auto try_leave_drain = [&](uint64_t at, FrameResult* out_res, bool* did_rollback) -> bool {
+    *did_rollback = false;
+    if (check_peer_desync(at, out_res)) return true;
+    const int32_t leave = leave_at_.load();
+    const uint64_t packed = peer_left_.load();
+    const int32_t peer = int32_t(uint32_t(packed));
+    const bool is_leave = f >= leave && (packed == kNoPeerLeft || leave <= peer);
+    const bool is_peer = !is_leave && packed != kNoPeerLeft && f >= peer;
+    if (!is_leave && !is_peer) return false;
+
+    const int32_t end_frame = is_leave ? leave : peer;
+    constexpr uint64_t kDrainCapMs = 2000;
+    const uint64_t drain_begin = at;
+    uint64_t cur_t = at;
+
+    if (end_frame > 0) {
+      gekko_->SetPredictionWindow(0);
+      bool drained_once = false;
+      while (!drained_once || gekko_->remote_received_frame() < end_frame - 1) {
+        drained_once = true;
+        std::vector<exec::Event> events = gekko_->Update();
+        std::vector<gekko::SessionEvent> session_events = gekko_->TakeSessionEvents();
+        exec::Step st = executor_->Run(events, checksum_entering);
+        cur_t = clock_.now_us();
+        for (const gekko::SessionEvent& e : session_events) {
+          if (e.kind != gekko::SessionEvent::kDesync) continue;
+          char why[96];
+          std::snprintf(why, sizeof why, "desync at frame %d (this side %08X, other side %08X)", int(e.frame),
+                        unsigned(e.local), unsigned(e.remote));
+          gekko_->Poll();
+          r.desync_frame = int32_t(e.frame);
+          *out_res = Finish(r, End::kDesync, f, why, cur_t);
+          return true;
+        }
+        if (st.end != exec::End::kNone) {
+          *out_res = Finish(r, End::kInternal, f, st.why, cur_t);
+          return true;
+        }
+        if (st.loaded) {
+          executor_->FlushConfirmed(std::min(gekko_->remote_received_frame(), end_frame - 1));
+          r.ok = true;
+          r.loaded = true;
+          r.load_frame = st.load_frame;
+          r.advances = std::move(st.advances);
+          r.input = r.advances.empty() ? FrameInput{} : r.advances.front().input;
+          r.holds = holds_;
+          *out_res = std::move(r);
+          *did_rollback = true;
+          return true;
+        }
+        if (gekko_->remote_received_frame() >= end_frame - 1) break;
+        const uint64_t elapsed_ms = (cur_t - drain_begin) / 1000;
+        if (elapsed_ms >= kDrainCapMs) break;
+        const uint64_t slice = std::min<uint64_t>(16, std::max<uint64_t>(1, kDrainCapMs - elapsed_ms));
+        clock_.wait_packet(uint32_t(slice));
+        cur_t = clock_.now_us();
+        if (check_peer_desync(cur_t, out_res)) return true;
+      }
+      executor_->FlushConfirmed(std::min(gekko_->remote_received_frame(), end_frame - 1));
+    }
+
+    if (is_leave) {
+      char why[64];
+      std::snprintf(why, sizeof why, "left at frame %d", int(leave));
+      *out_res = Finish(r, End::kLeft, leave, why, cur_t);
+    } else {
+      char why[96];
+      std::snprintf(why, sizeof why, "the other player left at frame %d (%s)", int(peer),
+                    ReasonText(wire::LeaveReason(uint8_t(packed >> 32))));
+      r.peer_reason = int(uint8_t(packed >> 32));
+      *out_res = Finish(r, End::kPeerLeft, peer, why, cur_t);
+    }
+    return true;
+  };
+
+  bool drain_rb = false;
+  if (try_leave_drain(t, &out, &drain_rb)) return out;
+
+  // Add local input strictly once per frame f (idempotent across SendLocalEarly and rollback-only stall retries).
+  if (early_sent_frame_ == f) {
+    last_local_added_frame_ = std::max(last_local_added_frame_, f);
+  } else if (last_local_added_frame_ < f) {
+    gekko_->AddLocalInput(local);
+    last_local_added_frame_ = f;
+  }
+  early_sent_frame_ = -1;
+
+  gekko_->SetPredictionWindow(active_window);
+
+  bool in_hold = false, reported = false, bannered = false;
+  uint64_t begin = 0, t1 = 0;
+  exec::Step step;
+  for (;;) {
+    std::vector<exec::Event> events = gekko_->Update();
+    std::vector<gekko::SessionEvent> session_events = gekko_->TakeSessionEvents();
+    step = executor_->Run(events, checksum_entering);
+    const int32_t slack = gekko_->last_remote_input_frame() - executor_->next_frame();
+    remote_slack_.store(slack > 0 ? slack : 0);
+    t1 = clock_.now_us();
+    r.timing.net_us += t1 - t;
+    for (const gekko::SessionEvent& e : session_events) {
+      if (e.kind != gekko::SessionEvent::kDesync) continue;
+      char why[96];
+      std::snprintf(why, sizeof why, "desync at frame %d (this side %08X, other side %08X)", int(e.frame),
+                    unsigned(e.local), unsigned(e.remote));
+      gekko_->Poll();
+      r.desync_frame = int32_t(e.frame);
+      return Finish(r, End::kDesync, f, why, t1);
+    }
+    if (step.end != exec::End::kNone) return Finish(r, End::kInternal, f, step.why, t1);
+
+    auto report = [&](uint64_t elapsed) {
+      if (!reported && elapsed >= limits_.hold_report_ms) {
+        reported = true;
+        ++holds_;
+        if (hooks_.on_event) hooks_.on_event(Event::kHoldBegin, f, begin);
+      }
+      if (!bannered && elapsed >= limits_.banner_ms) {
+        bannered = true;
+        banner_.store(true);
+        if (hooks_.on_event) hooks_.on_event(Event::kBannerWaiting, f, t1);
+      }
+    };
+    if (in_hold) report((t1 - begin) / 1000);
+    if (step.loaded || step.advanced) break;
+    if (try_leave_drain(t1, &out, &drain_rb)) {
+      if (drain_rb) {
+        if (reported) {
+          out.hold_us = t1 - begin;
+          if (hooks_.on_event) hooks_.on_event(Event::kHoldEnd, f, t1);
+        }
+        banner_.store(false);
+      }
+      return out;
+    }
+
+    if (!in_hold) {
+      in_hold = true;
+      begin = t1;
+    }
+    const uint64_t elapsed = (t1 - begin) / 1000;
+    report(elapsed);
+    uint64_t end_elapsed = elapsed, end_limit = limits_.end_ms;
+    if (f == 0) {
+      end_elapsed = (t1 - frame0_begin_us_) / 1000;
+      end_limit = limits_.frame0_ms;
+    }
+    if (end_elapsed >= end_limit) {
+      if (f == 0) {
+        char why[96];
+        std::snprintf(why, sizeof why, "the other player did not connect within %u s",
+                      unsigned(limits_.frame0_ms / 1000));
+        return Finish(r, End::kFrame0Timeout, f, why, t1);
+      }
+      char why[96];
+      std::snprintf(why, sizeof why, "no input from the other player for %u s at frame %d",
+                    unsigned(limits_.end_ms / 1000), int(f));
+      return Finish(r, End::kLost, f, why, t1);
+    }
+    uint64_t slice = 16;
+    if (!reported) slice = std::min<uint64_t>(slice, limits_.hold_report_ms - elapsed);
+    if (!bannered) slice = std::min<uint64_t>(slice, limits_.banner_ms - elapsed);
+    slice = std::min<uint64_t>(slice, end_limit - end_elapsed);
+    if (slice < 1) slice = 1;
+    clock_.wait_packet(uint32_t(slice));
+    t = clock_.now_us();
+    r.timing.wait_us += t - t1;
+  }
+
+  if (reported) {
+    r.hold_us = t1 - begin;
+    if (hooks_.on_event) hooks_.on_event(Event::kHoldEnd, f, t1);
+  }
+  banner_.store(false);
+  executor_->FlushConfirmed(std::min(gekko_->remote_received_frame(), f));
+  r.ok = true;
+  r.loaded = step.loaded;
+  r.load_frame = step.load_frame;
+  r.advances = std::move(step.advances);
+  r.input = r.advances.empty() ? step.input : r.advances.front().input;
+  r.holds = holds_;
+  const float fa = hooks_.frames_ahead ? hooks_.frames_ahead() : gekko_->FramesAhead();
+  frames_ahead_.store(fa);
+  ping_ms_.store(hooks_.ping_ms ? hooks_.ping_ms() : gekko_->Stats().ping_ms);
+  const uint64_t done_us = clock_.now_us();
+  if (!r.loaded) {
+    uint32_t want_sleep = 0;
+    if (active_window == 0) {
+      const int extra = rules::PacerExtraUs(fa);
+      if (extra > 0) want_sleep = uint32_t(extra);
+      if (rb_last_frame_us_ != 0 && done_us >= rb_last_frame_us_) {
+        const uint64_t elapsed = done_us - rb_last_frame_us_;
+        if (elapsed < uint64_t(rules::kRbFrameFloorUs)) {
+          want_sleep = std::max(want_sleep, uint32_t(uint64_t(rules::kRbFrameFloorUs) - elapsed));
+        }
+      }
+    } else if (rb_last_frame_us_ != 0 && done_us >= rb_last_frame_us_) {
+      const uint64_t target_us = uint64_t(rules::RbTargetFrameUs(fa));
+      const uint64_t elapsed = done_us - rb_last_frame_us_;
+      if (elapsed < target_us) {
+        want_sleep = uint32_t(target_us - elapsed);
+      }
+    }
+    if (want_sleep > 0) {
+      const uint64_t p0 = clock_.now_us();
+      clock_.sleep_precise(want_sleep);
+      r.timing.pacer_us = clock_.now_us() - p0;
+    }
+  }
+  if (!r.loaded || (!r.advances.empty() && r.advances.back().frame == f)) {
+    rb_last_frame_us_ = clock_.now_us();
   }
   return r;
 }

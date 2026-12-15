@@ -21,6 +21,7 @@ left" (layout :228, :256-258), Apply's limits, and identity duplicates against b
 Stricter than the game: a role or eyes file under 16 bytes is a plan defect (ModelBytes reads model files only), and a
 part on a character with no `splits` entry counts as split {0, 0}.
 """
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -34,6 +35,7 @@ NO_COSTUMES = (22, 23)                         # CheckCharacter, src/doa4_librar
 PLACEHOLDER = bytes([0x77]) * 16               # suits::kPlaceholderSize / kPlaceholderByte (src/doa4_suits.h:37-38)
 ROUTE_TAGS = {"editor": "ed", "pivot": "pv"}
 _PART, _NONE = manifest2.KIND_PART, manifest2.KIND_NONE
+IO_WORKERS = min(8, os.cpu_count() or 1)
 
 
 def _norm(path):
@@ -64,7 +66,7 @@ def _hex(v):
 
 
 # --------------------------------------------------------------------------------------- plan defects and names
-def _layout(plans, row_names, row_source):
+def _layout(plans, row_names, row_source, *, allow_part_eyes=False):
     """Every plan defect, raised before out_dir exists, and the library names: {'names': {normalised source path:
     library name}, 'sources': {name: source path}, 'records': {name: (size, sha1) the plan recorded}, 'owner': {name:
     plan path}, 'role_files': set of role and eyes file names, 'rows': {(character, part id): row name}}."""
@@ -143,7 +145,7 @@ def _layout(plans, row_names, row_source):
             if stem is None:   # plan_character's fallback (iii) leaves a `body default` cut's package in the plan
                 orphans.append(tpr)
                 continue
-            if "eyes" in roles and _norm(tpr) in part_tprs:
+            if not allow_part_eyes and "eyes" in roles and _norm(tpr) in part_tprs:
                 raise ImportRefused(pp, "part %s: its package carries an eyes role (deferred M4 of Task 12b)"
                                     % part_tprs[_norm(tpr)])
             # eyes and neck (fix 4) are one file per character, shared by its bodies: <prefix>-<role>.bin. A part's
@@ -155,11 +157,24 @@ def _layout(plans, row_names, row_source):
                 orphans=orphans)
 
 
+def _parallel_map(fn, items, max_workers=None):
+    """Apply `fn` across `items` in order; run serially when one worker or item, else in a thread pool, raising the
+    earliest failure in `items` order."""
+    items = list(items)
+    workers = IO_WORKERS if max_workers is None else max_workers
+    if workers < 1:
+        raise ValueError("max_workers must be greater than 0")
+    if workers == 1 or len(items) <= 1:
+        return [fn(item) for item in items]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(items))) as pool:
+        futures = [pool.submit(fn, item) for item in items]
+        return [f.result() for f in futures]
+
+
 def _hash_sources(layout):
     """{name: (size, sha1)} of every source file; a missing file, a tpr or cat whose bytes are not the plan's, and a
     role or eyes file under 16 bytes are refused by name (nothing is written yet)."""
-    out = {}
-    for name in sorted(layout["sources"]):
+    def hash_one(name):
         path = layout["sources"][name]
         try:
             data = _read(path)
@@ -172,8 +187,9 @@ def _hash_sources(layout):
                                       "changed after planning" % (got[1], got[0], want[1], want[0]))
         if name in layout["role_files"] and len(data) < len(PLACEHOLDER):
             raise ImportRefused(layout["owner"][name], "%s is shorter than 16 bytes (role file)" % name)
-        out[name] = got
-    return out
+        return name, got
+
+    return dict(_parallel_map(hash_one, sorted(layout["sources"])))
 
 
 # ------------------------------------------------------------------------------------------------- expectation
@@ -421,10 +437,14 @@ def _check(out_dir, plans, layout, hashes, left_out, file_lines, splits, limits)
     if files != file_lines:
         fail("check (b) plan: the parse uses %d files, %d file lines were written" % (files, file_lines))
     expected = _files_of(parts, outfits)
-    for name, f in sorted(_files_of(r.parts, r.outfits).items()):
-        want = expected.get(name)
+
+    def read_digest(item):
+        name, _ = item
         data = _read(os.path.join(out_dir, name))
-        got = (len(data), hashlib.sha1(data).hexdigest())
+        return name, (len(data), hashlib.sha1(data).hexdigest())
+
+    for name, got in _parallel_map(read_digest, sorted(_files_of(r.parts, r.outfits).items())):
+        want = expected.get(name)
         if want is None or got != (want.size, want.sha1):
             fail("check (c) re-read: %s is %d bytes, sha1 %s; the plan and source say %s" % (
                 name, got[0], got[1], "nothing" if want is None else "%d bytes, sha1 %s" % (want.size, want.sha1)))
@@ -477,7 +497,7 @@ def _orphan_roles(plans, orphans):
     return out
 
 
-def build(plans, out_dir, *, row_names=None, splits=None, limits=None) -> dict:
+def build(plans, out_dir, *, row_names=None, splits=None, limits=None, allow_part_eyes=False) -> dict:
     """Write the library folder `out_dir` (it must not exist) from `plans` (plan dicts as plan.json holds them) and
     check it. row_names: {character: {key: ROW_NAME}} (default data/row_names.json); splits: {character: {"tpr",
     "cat"}} (default census.SPLITS); limits: {"whole_tpr", "whole_cat", "entry"} (default LIMITS). Returns the report:
@@ -497,14 +517,24 @@ def build(plans, out_dir, *, row_names=None, splits=None, limits=None) -> dict:
     splits = census.SPLITS if splits is None else splits
     limits = LIMITS if limits is None else limits
     plans = sorted(plans, key=lambda p: p["character"])
-    layout = _layout(plans, row_names, row_source)
+    layout = _layout(plans, row_names, row_source, allow_part_eyes=allow_part_eyes)
     hashes = _hash_sources(layout)
     parts, candidates = _expect(plans, layout, hashes)
     refused = _refusals(candidates, _reader(lambda name: layout["sources"][name]), splits, limits)
     left_out = {(o.character, o.label) for o, _ in refused}
     names, packages = _kept(plans, layout, left_out)
     os.makedirs(out_dir)
-    reread = {name: _copy(layout["sources"][name], os.path.join(out_dir, name)) for name in sorted(names)}
+    sorted_names = sorted(names)
+    reread = {}
+    if sorted_names:
+        # Copy the first file synchronously so an immediate _write_copy refusal fails deterministically without thread races.
+        first = sorted_names[0]
+        reread[first] = _copy(layout["sources"][first], os.path.join(out_dir, first))
+        if len(sorted_names) > 1:
+            reread.update(_parallel_map(
+                lambda name: (name, _copy(layout["sources"][name], os.path.join(out_dir, name))),
+                sorted_names[1:],
+            ))
     lines = _lines(plans, layout, reread, left_out)
     data = ("\n".join(lines) + "\n").encode("ascii")
     why = manifest2.check_cap(len(data))

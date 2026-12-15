@@ -18,9 +18,9 @@
 
 namespace doa4::np::handoff {
 
-// Layout (little-endian): "D4HO", u16 version (4), u64 build, text release, u8 role, u8 delay, u16 local_port,
+// Layout (little-endian): "D4HO", u16 version (5), u64 build, text release, u8 role, u8 delay, u16 local_port,
 // u8 peer ip[4], u16 peer port, u32 session_token, u64 seed, u8 suit_state, u8 suit_holders, u8 worker_order,
-// text guest_settings (u32 length),
+// u8 rollback_window, text guest_settings (u32 length),
 // u32 file count,
 // then per file: text name (u16 length), u32 data length, data. Every length checked before use; the bytes must
 // end exactly where the last file does.
@@ -33,6 +33,7 @@ inline constexpr size_t kMaxNameBytes = 120;
 inline constexpr size_t kMaxNameComponents = 6;         // the brief's "at most 6 components" of a name
 inline constexpr size_t kMaxReleaseBytes = 200;         // the same limit as a release text on the wire (Hello, Welcome)
 inline constexpr size_t kMaxGuestBytes = 16384;         // the guest settings text: about 40 short lines
+inline constexpr uint8_t kMaxRollbackWindow = 8;        // 0 = lockstep; 1..8 = rollback max frames
 static_assert(kMaxPackedBytes <= size_t(wire::kMaxChunks) * wire::kChunkBytes, "a hand-off must fit one reliable message");
 static_assert(kMaxReleaseBytes == wire::kMaxText, "a release text is limited as on the wire");
 
@@ -56,6 +57,10 @@ struct Handoff {
   // 1 serial (mode 3, 0.3.4's order). Set by the host's lobby from its netplay_worker_order key (WorkerOrderFromText); both
   // session processes give it to the determinism layer (np_session.cpp StartOnline), which never reads the key itself.
   uint8_t worker_order = 0;
+  // Rollback window in frames (version 5, M3): 0 = lockstep (default), 1..kMaxRollbackWindow = rollback netcode during fights.
+  // Resolved once by the host lobby from Online tab cvars (or DOA4_RB_ONLINE/DOA4_RB_WINDOW test overrides) so both peers run
+  // the exact same window. Plain builds (!DOA4_ROLLBACK) accept 0 and refuse > 0.
+  uint8_t rollback_window = 0;
   std::string guest_settings;   // CaptureGuestSettings text
   std::vector<File> files;      // the host's save, names under kSavePrefix
 };
@@ -77,8 +82,8 @@ uint8_t WorkerOrderFromText(std::string_view text);
 // files; a file over kMaxFileBytes or a name NameOk refuses; two names that are one file on Windows (equal but for
 // the case of a letter) or a name that is also a folder of another (a/b with a/b/c); a release over
 // kMaxReleaseBytes or guest settings over kMaxGuestBytes; a release that is not printable ASCII (0x20..0x7E); a role
-// that is neither; a delay outside 1..8; a suit state that is none of the three; a worker order other than 0 and 1; a zero
-// session token, local port or peer
+// that is neither; a delay outside 1..8; a suit state that is none of the three; a worker order other than 0 and 1; a
+// rollback window outside 0..kMaxRollbackWindow; a zero session token, local port or peer
 // port; the peer address 0.0.0.0;
 // guest settings text that ApplyGuestSettings would refuse (empty, a malformed line, a missing or unknown name, a
 // trust-class setting off its default: the host fails early); a packed total over kMaxPackedBytes.

@@ -32,9 +32,10 @@ inline constexpr std::array<Choice, 5> kTextureFiltering = {{
     {"16x", "5"},
 }};
 
-// resolution_scale 1-4, read once at start.
-inline constexpr std::array<const char*, 4> kRenderScales = {
-    "x1 (1280x720)", "x2 (2560x1440)", "x3 (3840x2160)", "x4 (5120x2880, supersampling)"};
+// resolution_scale 1-5, read once at start.
+inline constexpr std::array<const char*, 5> kRenderScales = {
+    "x1 (1280x720)", "x2 (2560x1440)", "x3 (3840x2160)", "x4 (5120x2880, supersampling)",
+    "x5 (6400x3600, supersampling)"};
 
 // unlocked_frame_rate (60 / 120 / 240 / 0 = unlocked), read once at start.
 inline constexpr std::array<Choice, 4> kFrameRates = {{

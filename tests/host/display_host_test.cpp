@@ -341,6 +341,19 @@ static void TestMenuWindowXAfterWiden() {
                                                                   //    (IM_TRUNC): no growth, no snap (F1)
 }
 
+static void TestMenuWindowYAfterGrow() {
+  // (y, last_h, new_h, display_h)
+  CHECK(!MenuWindowYAfterGrow(100, 200, 200, 720));                 // no growth
+  CHECK(!MenuWindowYAfterGrow(100, 200, 500, 720));                 // grew, still fits (600 <= 720)
+  CHECK(!MenuWindowYAfterGrow(220, 200, 500, 720));                 // grew to exact bottom edge (720)
+  CHECK(MenuWindowYAfterGrow(300, 200, 500, 720) == 220.0f);        // grew past bottom: shifts up to fit
+  CHECK(MenuWindowYAfterGrow(300, 200, 720, 720) == 0.0f);          // fills display height: top edge 0
+  CHECK(MenuWindowYAfterGrow(300, 200, 800, 720) == 0.0f);          // taller than display: clamped to 0
+  CHECK(!MenuWindowYAfterGrow(600, 200, 200, 720));                 // user dragged past bottom, no growth: leave it
+  CHECK(!MenuWindowYAfterGrow(600, 200, 200.4f, 720));              // sub-pixel jitter: no snap
+  CHECK(!MenuWindowYAfterGrow(300, 500, 200, 720));                 // shrank (collapsed): no move
+}
+
 // ---- The fullscreen step (Part 2 goals 2-4 and 6; the radios' rule, doa4_menu.cpp DrawDisplayRows) ----
 // StepScreenMode(pick, fullscreen, exclusive_wish, live_exclusive, last, exclusive_supported). Every expected value is
 // from the spec's goal sentences and the radios' rule, not from the code: live mode = windowed if !fullscreen, exclusive
@@ -454,6 +467,7 @@ int main() {
   screen_step_exclusive_unsupported_leave();
   screen_step_unknown_last_is_never();
   TestMenuWindowXAfterWiden();
+  TestMenuWindowYAfterGrow();
   TestMenuWidth();
   TestNoticeLayout();
   TestMatchBoxLayout();

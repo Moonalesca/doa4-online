@@ -23,11 +23,11 @@
 #include <string>
 #include <vector>
 
-#include <rex/hook.h>
+#include <rex/ppc/hook.h>
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
 
-#include "generated/default/dead_or_alive_4_init.h"
+#include "generated/default/dead_or_alive_4_funcs.h"
 #include "rpo_addr.h"
 #include "rpo_live.h"
 #include "rpo_ready.h"
@@ -92,47 +92,47 @@ std::string LookupMemberName(uint8_t* base, uint64_t xuid) {
 }
 
 bool PollNativeButton(PPCContext& ctx, uint8_t* base, uint32_t desc_addr, uint32_t pad_slot) {
-  const uint32_t host_csr = ctx.fpscr.getcsr();
+  const uint32_t host_csr = ctx.fpscr.GetCSR();
   PPCContext saved = ctx;
   ctx.r3.u64 = desc_addr;
   ctx.r4.u64 = pad_slot;
   __imp__sub_824A6388(ctx, base);
   const bool pressed = (ctx.r3.u32 & 0xFFu) != 0;
   ctx = saved;
-  ctx.fpscr.setcsr(host_csr);
+  ctx.fpscr.SetCSR(host_csr);
   return pressed;
 }
 
 int CallRole(PPCContext& ctx, uint8_t* base) {
-  const uint32_t host_csr = ctx.fpscr.getcsr();
+  const uint32_t host_csr = ctx.fpscr.GetCSR();
   PPCContext saved = ctx;
   sub_8243C3B0(ctx, base);
   const int role = ctx.r3.s32;
   ctx = saved;
-  ctx.fpscr.setcsr(host_csr);
+  ctx.fpscr.SetCSR(host_csr);
   return role;
 }
 
 uint32_t CallRequiredCount(PPCContext& ctx, uint8_t* base) {
-  const uint32_t host_csr = ctx.fpscr.getcsr();
+  const uint32_t host_csr = ctx.fpscr.GetCSR();
   PPCContext saved = ctx;
   sub_824B10C8(ctx, base);
   const uint32_t min_q = ctx.r3.u32;
   ctx = saved;
-  ctx.fpscr.setcsr(host_csr);
+  ctx.fpscr.SetCSR(host_csr);
   sub_8243D6C8(ctx, base);
   const uint32_t active_fighters = ctx.r3.u32;
   ctx = saved;
-  ctx.fpscr.setcsr(host_csr);
+  ctx.fpscr.SetCSR(host_csr);
   return active_fighters > min_q ? active_fighters : min_q;
 }
 
 void CallNativeLeaveQueue(PPCContext& ctx, uint8_t* base) {
-  const uint32_t host_csr = ctx.fpscr.getcsr();
+  const uint32_t host_csr = ctx.fpscr.GetCSR();
   PPCContext saved = ctx;
   sub_8243D4C0(ctx, base);
   ctx = saved;
-  ctx.fpscr.setcsr(host_csr);
+  ctx.fpscr.SetCSR(host_csr);
 }
 
 }  // namespace

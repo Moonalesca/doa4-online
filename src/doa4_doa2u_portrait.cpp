@@ -21,7 +21,7 @@ constexpr float kMaxRaise = 0.20f; // |r| <= 0.20 m, compared in float
 constexpr std::array<Row, 8> kTable{{
     {0, -1, 0.00741f},  // zac: median of 8 DOA2U costumes at +28 (m_zac, eyes_m_zac.tsv); confirmed v_zac; sheets/look_zac.png
     // tin (1): no row (no neck role; P41)
-    {2, -1, 0.00149f},  // jan: median of 8 DOA2U costumes at +28 (m_jan, eyes_m_jan.tsv); confirmed v_jan; sheets/look_jan.png
+    {2, -1, 0.00431f},  // jan: bone-aligned 0.00149 + 3.5 px visual eye-mesh offset at 1240.4 px/m (DOA2U/DOA3 vs DOA4)
     {3, -1, 0.04809f},  // ein: median of 6 DOA2U costumes at +28 (m_ein, eyes_m_ein.tsv); confirmed v_ein; sheets/look_ein.png
     {4, -1, 0.00830f},  // ryu: median of 9 DOA2U costumes at +28 (m_ryu, eyes_m_ryu.tsv); confirmed v_ryu; sheets/look_ryu.png
     // kas (5): no row (no neck role; P41)
@@ -36,6 +36,25 @@ constexpr std::array<Row, 8> kTable{{
     {24, -1, 0.04276f},  // bay: median of 6 DOA2U costumes at +28 (m_bay, eyes_m_bay.tsv); confirmed v_bay; sheets/look_bay.png
 }};
 // END kTable (table.py --cpp)
+
+// DOA3 select-box portrait raises: the 8 neck characters shared with DOA2U match kTable (with a per-key
+// row for doa3/bas01 whose head mesh sits 16 px lower than the other Bass costumes); Hayate (11) and
+// Brad Wong (19) are DOA3-only neck characters measured across all DOA3 costumes at identical +44f phase;
+// Lei Fang (12) is a neck-less DOA3 character whose DOA3 eye pivot sits 3.1 px above DOA4.
+constexpr std::array<Row, 12> kDoa3Table{{
+    {0, -1, 0.00741f},    // zac
+    {2, -1, 0.00431f},    // jan (matches DOA4 visual eye line across jan00..04)
+    {3, -1, 0.04809f},    // ein (kte)
+    {4, -1, 0.00830f},    // ryu
+    {6, -1, 0.03600f},    // gen
+    {8, -1, 0.02272f},    // leo (bay)
+    {9, 1, 0.05168f},     // bas01 (bare-eyed DOA3 head mesh sits 16 px lower than bas00/02..04 at 1097.9 px/m)
+    {9, -1, 0.03711f},    // bas
+    {11, -1, 0.02136f},   // hyt (nin: median of nin00..03 at +44f)
+    {12, -1, -0.00239f},  // lei (neck-less DOA3: median of lei00..06 at +44f)
+    {19, -1, 0.00493f},   // brad (sui: median of sui00..04 at +44f)
+    {24, -1, 0.04276f},   // bay (sam)
+}};
 
 bool ValidRaise(float r) { return std::isfinite(r) && !(std::fabs(r) > kMaxRaise); }
 
@@ -74,6 +93,7 @@ std::optional<Row> ParseItem(std::string_view item) {
 }  // namespace
 
 const std::span<const Row> kRows{kTable};
+const std::span<const Row> kDoa3Rows{kDoa3Table};
 
 float RaiseFor(std::span<const Row> rows, uint8_t character, int32_t key) {
   if (character > kMaxCharacter) return 0.0f;
@@ -141,6 +161,22 @@ int32_t KeyFromNames(std::span<const std::string> names, bool* conflict) {
       return -1;
     }
   return first;
+}
+
+bool IsDoa2uNames(std::span<const std::string> names) {
+  if (names.empty()) return false;
+  for (const std::string& name : names) {
+    if (!name.starts_with("doa2u/")) return false;
+  }
+  return true;
+}
+
+bool IsDoa3Names(std::span<const std::string> names) {
+  if (names.empty()) return false;
+  for (const std::string& name : names) {
+    if (!name.starts_with("doa3/")) return false;
+  }
+  return true;
 }
 
 EyeRow BoxEyeRow(const Vec3& mid, const Matrix& view, const Matrix& view_proj, float box_y, float box_h) {

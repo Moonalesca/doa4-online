@@ -3,15 +3,14 @@
 
 #pragma once
 
-#include <rex/ui/imgui_dialog.h>
-#include <rex/ui/imgui_drawer.h>
+#include "doa4_sdk.h"
 
 namespace doa4 {
 
-class DiagOverlayDialog : public rex::ui::ImGuiDialog {
+class DiagOverlayDialog : public doa4::ui::ImGuiDialog {
  public:
-  explicit DiagOverlayDialog(rex::ui::ImGuiDrawer* drawer);
-  ~DiagOverlayDialog() = default;
+  explicit DiagOverlayDialog(rex::ui::IUISystem* ui);
+  ~DiagOverlayDialog() override = default;
 
  protected:
   void OnDraw(ImGuiIO& io) override;
@@ -19,16 +18,10 @@ class DiagOverlayDialog : public rex::ui::ImGuiDialog {
  private:
   static constexpr int kHistory = 120;  // ~2 minutes at 1 Hz sample rate
   float swaps_history_[kHistory] = {};
-  float draws_history_[kHistory] = {};
-  float xma_history_[kHistory] = {};
+  float gpu_ms_history_[kHistory] = {};
+  float audio_depth_history_[kHistory] = {};
   int   history_idx_ = 0;
   unsigned long long last_seen_total_ = 0;
-
-  // Per-second rates of SDK perf counters, updated every ~1s in OnDraw.
-  float rate_draws_ = 0;
-  float rate_xma_ = 0;
-  float rate_dispatch_ = 0;
-  float rate_irq_ = 0;
 };
 
 }  // namespace doa4

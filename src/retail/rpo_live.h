@@ -76,6 +76,8 @@
 #include "rpo_identity.h"
 #include "rpo_net.h"
 #include "rpo_board_hold.h"  // M1 B3: kBoardViews (kPrefetchViews)
+#include "rpo_economy.h"     // Server-authoritative economy state and match outcome mapping
+#include "rpo_promos.h"      // Server promos: PromoState, ShopDecision
 #include "rpo_stats.h"  // Task 16b: the boards cache's types
 #include "rpo_wire.h"
 
@@ -242,6 +244,8 @@ void ResetForTest();
 // create/join otherwise). CarrierSigninsAtStart = Client::signins() as read just BEFORE the carrier's ticket (F4): Task
 // 14's OnFrame calls SetTicket when signins() rises above it. Both false / 0 before a start.
 bool CarrierRunning();
+// The bound UDP port of a running non-loopback carrier (0 when not running or when connected to a 127.x test server).
+uint16_t CarrierPublicPort();
 uint32_t CarrierSigninsAtStart();
 
 // TEST SEAM (Task 13 F7(d)): later online starts give the carrier a server port of 0, so Carrier::Start fails (its one
@@ -341,16 +345,21 @@ inline constexpr uint32_t kExpireMs = 8000;  // = ClientConfig::request_limit_ms
 inline constexpr uint32_t kHeartbeatMs = 5000;
 inline constexpr uint32_t kRejoinMs = 5000;
 inline constexpr uint32_t kRepostMs = 30000;  // R106: an end-of-room report this young is posted again after a sign-in
+inline constexpr uint32_t kClaimRetryMs = 150;
+inline constexpr uint32_t kClaimRetryWindowMs = 1500;
 inline constexpr size_t kMaxRooms = 25;  // ROOM_SEARCH max, and the cut of a ROOM_LIST
 inline constexpr uint32_t kRefusedResult = 0x80004005;  // = rp::async::kRefused (X_E_FAIL)
 
 uint32_t BeginCreate(uint64_t sid, const rp::meet::Record& record, std::span<const uint8_t> qos, uint8_t pub,
                      uint8_t priv);
+uint32_t BeginClaim(uint64_t sid, uint64_t fallback_sid, const rp::meet::Record& record, std::span<const uint8_t> qos,
+                    uint8_t pub, uint8_t priv);
 uint32_t BeginSearch();
 uint32_t BeginJoin(uint64_t sid);
 uint32_t HeldUntil(uint32_t ticket);  // the held request's limit (its Begin + kHoldMs); 0 for an unknown ticket
-bool Ready(uint32_t ticket);          // = Client::Ready (false with no client)
+bool Ready(uint32_t ticket);          // = Client::Ready (or claim gate for ROOM_CLAIM; never takes Rooms::mu)
 uint32_t FinishCreate(uint32_t ticket);
+uint32_t FinishClaim(uint32_t ticket);
 // `result` (when given) gets 0 or kRefusedResult: an empty list is also a refusal's answer (deviation: the brief's
 // signature has no result for the search; this out-parameter is additive).
 std::vector<rp::meet::Entry> FinishSearch(uint32_t ticket, uint32_t* result = nullptr);
@@ -369,9 +378,12 @@ struct CreateCall {
   uint32_t ticket = 0;
   bool host = false;
   uint64_t sid = 0, nonce = 0;
+  uint64_t claim_orig_sid = 0;
+  bool left_previous = false;
 };
 CreateCall BeginGameCreate(const rp::session::CreateRequest& create, std::optional<uint64_t> joined,
-                           const rp::session::Settings& settings, uint64_t random_id, uint64_t nonce);
+                           const rp::session::Settings& settings, uint64_t random_id, uint64_t nonce,
+                           std::optional<uint64_t> claim_sid = std::nullopt);
 std::optional<CreateCall> GameCreate(uint32_t ticket);  // a ticket of BeginGameCreate not yet finished
 uint32_t FinishGameCreate(uint32_t ticket);
 
@@ -403,6 +415,8 @@ void SetMatchBlock(const uint8_t* netmatch);
 uint32_t NonmemberInputs();
 bool MatchGuardOn();
 bool Hosting();
+// True while a held ROOM_CLAIM originating from `sid` is still in flight (kClaiming, kWaitRetry, or kFallback).
+bool ClaimingSid(uint64_t sid);
 // Release plan Task 3 (DV4; rulings T3-R1, S2): the hook runs once each time the current sid moves from 0 to non-zero,
 // at BeginCreate and BeginJoin (a pending room counts as a room, the definition the Online tab's retail_room uses:
 // CurrentSid() != 0); not for a Begin while another non-zero sid is current, nor for a second Begin of the current sid;
@@ -469,6 +483,7 @@ struct RoomPing {
   uint32_t number = 0;
   std::string name;  // sanitised (MEMBERS)
   std::optional<uint32_t> ms;
+  std::optional<uint32_t> delay_ms;  // jitter-aware p90 RTT on the path in use (same as ms when seamed)
   bool operator==(const RoomPing&) const = default;
 };
 std::vector<RoomPing> RoomPings();
@@ -520,13 +535,17 @@ std::map<uint64_t, ListedRoom> LastRoomList();  // the kept entries of the lates
 // with XNetQosRelease.
 inline constexpr uint32_t kFixedPingMs = 150;
 inline constexpr uint32_t kMaxPingMs = 65535;
+inline constexpr uint32_t kRecentPeerRttTtlMs = 10u * 60u * 1000u;
+inline constexpr size_t kRecentPeerRttCap = 64u;
 struct PingAnswer {
   uint32_t ms = kFixedPingMs;
-  enum class Source { kMeasured, kServerSum, kFixed } source = Source::kFixed;
+  enum class Source { kMeasured, kRecent, kServerSum, kFixed } source = Source::kFixed;
   bool operator==(const PingAnswer&) const = default;
 };
-const char* SourceText(PingAnswer::Source source);  // "measured", "sum", "fixed"
+const char* SourceText(PingAnswer::Source source);  // "measured", "recent", "sum", "fixed"
 PingAnswer PingFor(std::span<const uint8_t, 36> xnaddr);
+// Silent live measured RTT lookup (from Carrier::PingMs or test seam) for per-frame in-place XNQOS refresh.
+std::optional<uint32_t> LivePingFor(uint32_t number);
 std::optional<std::vector<uint8_t>> QosDataFor(uint64_t sid);
 std::optional<uint64_t> HostedSid();
 bool KeepHostedQos(uint64_t sid, std::span<const uint8_t> data);
@@ -544,6 +563,7 @@ struct RoomCounters {
   uint32_t catalogs_dropped = 0, catalogs_bad = 0;
   uint32_t heartbeats = 0, recreates = 0, rejoins = 0, rtt_reports = 0, set_tickets = 0;
   uint32_t reposts = 0, undelivered = 0;  // R106, R107
+  uint32_t claims = 0, claim_retries = 0, claim_fallbacks = 0;
 };
 RoomCounters Counters();
 
@@ -658,7 +678,7 @@ StatsCounters StatsCount();
 // count reaches 0, so OnFrame step 9 (c) sends it at the first frame after the write's ACK.
 uint32_t BoardsPendingWrites(uint32_t view);
 inline constexpr size_t kMaxBoardFetches = 2;
-inline constexpr std::array<uint32_t, 21> kPrefetchViews = board_hold::kBoardViews;  // M1 B3, R314
+inline constexpr std::array<uint32_t, 29> kPrefetchViews = board_hold::kBoardViews;  // M1 B3, R314 + TA Tag All Stages + Popularity/Strength
 std::optional<wire::BoardPage> BoardFor(uint32_t type, uint64_t pivot, uint32_t rows,
                                         const std::vector<rp::stats::View>& views);
 struct BoardCounters {
@@ -695,5 +715,37 @@ void SetBoardTest(std::string_view value);
 // payloads from the carrier I/O thread.
 bool SendReadyPacket(uint64_t to_xuid, std::span<const uint8_t> bytes);
 void SetReadyPacketSink(std::function<void(uint32_t from, std::span<const uint8_t> payload)> sink);
+
+// Server promos: thread-safe accessors over PromoState populated via ClientConfig::on_promos and reset on
+// ResetForTest() / AtPostSetup(). CompletePromoPopup and CompletePromoLobby mark the stage claimed locally and
+// dispatch ClaimPromo through the live client (outside the promos mutex).
+uint16_t ZackCashPct();
+std::optional<wire::PromoItem> NextPendingPromoPopup();
+void CompletePromoPopup(const std::string& id);
+promos::ShopDecision DecideShopPromo(uint32_t owned_lobby_mask);
+void CompletePromoLobby(std::string_view promo_id, uint8_t lobby_id = 0);
+bool SyncCompletePromoLobby(std::string_view promo_id, uint8_t picked_lobby_id);
+
+// Server-authoritative economy & match attestation (kProto = 3).
+struct EconomySnapshot {
+  economy::State state;
+  uint64_t revision = 0;
+};
+std::optional<economy::State> CurrentEconomy();
+std::optional<EconomySnapshot> CurrentEconomySnapshot();
+bool NeedsEconomyHydration();
+void MarkEconomyHydrated(uint32_t epoch);
+bool MarkEconomyHydratedRevision(uint32_t epoch, uint64_t revision);
+bool NeedsEconomyMigration();
+bool IsEconomyMigrationPending();
+bool SubmitEconomyMigration(const wire::EconomyMigrate& msg);
+std::optional<economy::State> SyncEconomyBuy(const wire::EconomyBuy& msg);
+std::optional<economy::State> SyncEconomyMilestone(const wire::EconomyMilestone& msg);
+bool SendEconomyEquip(const wire::EconomyEquip& msg);
+bool SendMatchStart(const wire::MatchStart& msg);
+bool SendMatchResult(const wire::MatchResult& msg);
+bool SendRoomBonusClaim(const wire::RoomBonusClaim& msg);
+std::optional<wire::MatchSettled> TakePendingMatchSettled();
+std::optional<std::array<uint8_t, 8>> CurrentRoomSid();
 
 }  // namespace doa4::rpo::live

@@ -661,9 +661,16 @@ using doa4::library::Part;
 using doa4::library::PartRef;
 using doa4::library::RecordOf;
 
-// The repository's case folder: the bat compiles this file by its full path, so __FILE__ is absolute.
+// The repository's case folder: works whether __FILE__ is absolute (Windows .bat) or repo-relative (POSIX runner, cwd tests/host).
 static fs::path CaseFolder() {
-  return fs::absolute(fs::path(__FILE__)).parent_path().parent_path() / "data" / "library_manifest_cases";
+  const fs::path file(__FILE__);
+  if (file.is_absolute()) {
+    return file.parent_path().parent_path() / "data" / "library_manifest_cases";
+  }
+  std::error_code ec;
+  const fs::path from_host = fs::path("..") / "data" / "library_manifest_cases";
+  if (fs::is_directory(from_host, ec)) return fs::weakly_canonical(from_host, ec);
+  return fs::weakly_canonical(fs::path("tests") / "data" / "library_manifest_cases", ec);
 }
 
 static std::string ReadAll(const fs::path& path) {

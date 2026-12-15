@@ -188,6 +188,9 @@ struct NetTiming {
   float ping_ms = 0, frames_ahead = 0;
   double net_us = 0, wait_us = 0, pacer_us = 0, hook_us = 0, hash_us = 0;
   uint32_t holds = 0;
+  uint8_t rollback_window = 0;
+  uint8_t rb_recent_depth = 0;
+  uint64_t rb_rollbacks = 0;
 };
 NetTiming LastTiming();  // written by the game thread at the end of each frame hook (copy under its own mutex)
 uint8_t LastFightState();  // base[kFightState] of the last frame step, every process kind; 0 before the first (relaxed)

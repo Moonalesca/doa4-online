@@ -193,6 +193,7 @@ struct LocalAppliedItem {
   uint8_t underwear = 1;
   uint8_t rows = 1;
   std::array<uint8_t, 20> identity{};
+  uint8_t default_row = 0;
 };
 struct LocalExtrasFlags {
   bool helena_opera = false;
