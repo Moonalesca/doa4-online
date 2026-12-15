@@ -387,7 +387,9 @@ struct Direct {
 };
 static Direct DirectSlim(const char* name, const Bytes& tpr, const Bytes& cat) {
   Direct d;
-  d.ok = sl::SlimCopies(name, tpr, cat, tpr, cat, sl::CopyMode::kSlim, &d.out, &d.error);
+  // what Build does: the slim core, then the retail decl flags (Kyoto in Bloom / dinosaur stage water)
+  d.ok = sl::SlimCopies(name, tpr, cat, tpr, cat, sl::CopyMode::kSlim, &d.out, &d.error) &&
+         sl::RetailDeclFlags(&d.out, &d.error);
   return d;
 }
 
@@ -537,9 +539,17 @@ static void TestFixtureAnchor() {
   const auto& d = Directs();
   CHECK(d.size() == 3 && d[0].ok && d[1].ok && d[2].ok);
   if (d.size() == 3) {
-    CHECKF(Sha1(d[0].out.tpr) == "827d0705f45a2d189b8f882384a91a4e78739236" && d[0].out.tpr.size() == 135168 &&
-               Sha1(d[0].out.cat) == "9ebc22d3e9be63981f5bbbfea39ef001a51cd270" && d[0].out.cat.size() == 224,
-           "variant 0 slim: tpr %s:%zu", Sha1(d[0].out.tpr).c_str(), d[0].out.tpr.size());
+    // the slim core alone (before RetailDeclFlags) is the Python row byte for byte
+    sl::Result core;
+    std::string why;
+    const Bytes& t0 = fx::Variant(0).tpr;
+    const Bytes& c0 = fx::Variant(0).cat;
+    CHECK(sl::SlimCopies("hel03", t0, c0, t0, c0, sl::CopyMode::kSlim, &core, &why));
+    CHECKF(Sha1(core.tpr) == "827d0705f45a2d189b8f882384a91a4e78739236" && core.tpr.size() == 135168 &&
+               Sha1(core.cat) == "9ebc22d3e9be63981f5bbbfea39ef001a51cd270" && core.cat.size() == 224,
+           "variant 0 slim: tpr %s:%zu", Sha1(core.tpr).c_str(), core.tpr.size());
+    // RetailDeclFlags changes only the tpr's copy decl words, never the size or the cat
+    CHECK(d[0].out.tpr.size() == core.tpr.size() && d[0].out.cat == core.cat);
     CHECK(d[0].out.tpr != d[1].out.tpr && d[1].out.tpr != d[2].out.tpr && d[0].out.tpr != d[2].out.tpr);
     // the build changes the tpr (so a replacement holding the retail bytes is told apart)
     CHECK(d[0].out.tpr != fx::Variant(0).tpr && d[1].out.tpr != fx::Variant(1).tpr);
@@ -1247,12 +1257,14 @@ static void RunRealArchive() {
     const char* cat_retail;
     size_t cat_size;
   };
-  // g0_sha1.txt's "built" lines (the Python tool's output) and the retail cat files
+  // g0_sha1.txt's "built" lines (the Python tool's output) after slim::RetailDeclFlags (only the copies' decl head words
+  // 6 and 8 differ from the Python tool's; G0's own values were 00ecdbd3..., c7a9bfa5..., f37f2837...), and the retail
+  // cat files (RetailDeclFlags leaves the cat alone)
   const Want want[3] = {
-      {"hel03", 16, 17, "00ecdbd3b76ae88d8dd3877248554141f00fe28b", 3198976, "6a7135bff35e25da97a47b77f83d7f26ddcc9a54", 682928},
-      {"hak03", 46, 47, "c7a9bfa560209c332c35147517445f4006fac0c9", 7806976, "6b91dc27df6b8190b92cbed6c08a822b1e0300b2",
+      {"hel03", 16, 17, "a5320ba404cdf0b0d6707bf30cf20fbe825e013d", 3198976, "6a7135bff35e25da97a47b77f83d7f26ddcc9a54", 682928},
+      {"hak03", 46, 47, "64342d3c9ffcf94518119021b9210219f332628b", 7806976, "6b91dc27df6b8190b92cbed6c08a822b1e0300b2",
        1722896},
-      {"hak08", 56, 57, "f37f2837f76a738b4b1de3ddf6010b39bf4a9d7c", 7819264, "de0335bd97423465f078421bab0f489642e195ed",
+      {"hak08", 56, 57, "f0b834176c88618545ee8967d98a5b80ede6d4c5", 7819264, "de0335bd97423465f078421bab0f489642e195ed",
        1722768}};
   std::map<uint32_t, const afs::Replacement*> by_entry;
   for (const auto& r : b.chrtwo) by_entry[r.entry] = &r;

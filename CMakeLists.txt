@@ -54,6 +54,7 @@ set(DEADORALIVE4_SOURCES
     src/doa4_costumes.cpp
     src/doa4_file_rows.cpp
     src/doa4_library.cpp
+    src/doa4_model_copies.cpp
     src/doa4_library_layout.cpp
     src/doa4_archive_grow.cpp
     src/doa4_file_readers.cpp

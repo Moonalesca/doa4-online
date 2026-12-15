@@ -222,7 +222,7 @@ static void TestRecipeMatchesPicks() {
         s.design);
   }
   CK(n_port == 5 && n_gen == 2 && n_unstick == 3 && n_fit == 3);  // the sets above are all present among the 58
-  CK(kConverterWord == "proto-2c");  // issue #24: the reflection and shadow copies, so proto-2b imports are told to re-import
+  CK(kConverterWord == "proto-2d");  // the copies' retail decl flags (Kyoto / dinosaur water), so proto-2c re-imports
 }
 
 static void TestEntryTablesComplete() {

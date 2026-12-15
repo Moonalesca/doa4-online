@@ -661,4 +661,59 @@ bool SlimCopies(std::string_view name, std::span<const uint8_t> tpr, std::span<c
   return true;
 }
 
+bool RetailDeclFlags(Result* r, std::string* error) {
+  if (!r) {
+    if (error) *error = "no files";
+    return false;
+  }
+  try {
+    tpr::Xpr x = tpr::Xpr::Parse(S(r->tpr));
+    const auto users = x.OfType(MakeFourcc("USER"));
+    if (users.size() != 4 || users[1] != 1) Fail("USER resources not at 0..3");
+    std::vector<tpr::ObjGeo> geo = tpr::ParseMdlGeo(S(x.res[1].blob));
+    std::optional<uint32_t> t2;
+    for (const auto& [t, v] : tpr::CatDir(S(r->cat)))
+      if (t == 2) t2 = v;
+    if (!t2) Fail("the .cat has no type-2 map");
+    const auto groups = tpr::ParseT2(S(r->cat), *t2).first;
+    if (groups.empty()) Fail("the type-2 map is empty");
+    const auto& main = groups[0].items;
+    const auto main_flag = [&](uint32_t code) {
+      for (const auto& [c, id] : main) {  // a code can name more than one main object (Kokoro's kimonos)
+        if (c != code || id >= geo.size()) continue;
+        for (const auto& dc : geo[id].decls)
+          if (dc.head[8] == 1) return true;
+      }
+      return false;
+    };
+    std::map<uint32_t, std::pair<bool, bool>> copies;  // copy object -> (shadow, flag)
+    for (size_t gi = 1; gi < groups.size(); ++gi) {
+      const auto& g = groups[gi];
+      if (g.kind != MapGroup::Kind::kMarker || (g.value != 2 && g.value != 4)) continue;
+      for (const auto& [code, id] : g.items) {
+        if (id >= geo.size()) Fail("a copy names object " + Dec(id) + " of " + Dec(static_cast<int64_t>(geo.size())));
+        auto& e = copies[id];
+        e.first = e.first || g.value == 4;
+        e.second = e.second || main_flag(code);
+      }
+    }
+    // every main-group decl is read above before any copy decl is written below (a copy is never a main object)
+    for (const auto& [id, e] : copies)
+      for (auto& dc : geo[id].decls) {
+        if (e.first) dc.head[6] = 0;
+        dc.head[8] = e.second ? 1u : 0u;
+      }
+    x.res[1].blob = tpr::BuildMdlGeo(geo);
+    r->tpr = x.Build(1);
+    return true;
+  } catch (const std::bad_alloc&) {
+    if (error) *error = "out of memory (std::bad_alloc)";
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+  } catch (...) {
+    if (error) *error = "unexpected non-standard exception";
+  }
+  return false;
+}
+
 }  // namespace doa4::suitconv::slim
