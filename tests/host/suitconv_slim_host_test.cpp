@@ -3322,8 +3322,8 @@ static void TestRetailDeclFlags() {
 }
 
 // Water reflections for imported models (doa4_model_copies, served at start-up): on a built suit Plan changes the same
-// words RetailDeclFlags does and keeps the cat; on the DOA2U shape (the shadow group lists textured copies, no 0x02
-// group) it adds a 0x02 group listing the same copies, moves no other byte of the cat, and changes no model word.
+// words RetailDeclFlags does; on the DOA2U shape (the shadow group lists textured copies, no 0x02 group) it changes
+// nothing.
 // EditedSource serves the edits for any read window. Refusals change nothing.
 static void TestModelCopies() {
   namespace mc = doa4::model_copies;
@@ -3352,7 +3352,7 @@ static void TestModelCopies() {
     // (a) a built suit
     mc::Fix fix;
     CHECKF(mc::Plan(MS(core.tpr), MS(core.cat), &fix, &err), "%s: plan (%s)", name, err.c_str());
-    CHECKF(fix.cat.empty() && !fix.reflection_added, "%s: cat kept", name);
+    CHECKF(!fix.kept_textured, "%s: not the DOA2U kind", name);
     sl::Result flagged = core;
     CHECKF(sl::RetailDeclFlags(&flagged, &err), "%s: flags", name);
     CHECKF(served(core.tpr, fix.tpr, 0, core.tpr.size()) == flagged.tpr, "%s: same words as RetailDeclFlags", name);
@@ -3382,29 +3382,11 @@ static void TestModelCopies() {
       continue;
     }
     ++doa2u;
+    // served exactly as imported (an added 0x02 group froze the game on boot; word 8 broke the shadow)
     mc::Fix d;
+    d.copies_flagged = 3;
     CHECKF(mc::Plan(MS(core.tpr), MS(cat2), &d, &err), "%s: doa2u plan (%s)", name, err.c_str());
-    CHECKF(d.reflection_added && !d.cat.empty() && d.cat.size() > cat2.size() && d.cat.size() % 16 == 0, "%s: group added", name);
-    if (d.cat.empty()) continue;
-    const auto got = map_of(d.cat);
-    CHECKF(got.size() == shaped.size() + 1 && is(got.back(), 2) && got.back().items == g2->items, "%s: 0x02 group", name);
-    for (size_t i = 0; i < shaped.size() && i < got.size(); ++i)
-      CHECKF(got[i].kind == shaped[i].kind && got[i].value == shaped[i].value && got[i].items == shaped[i].items,
-             "%s: group %zu kept", name, i);
-    std::set<size_t> dir_words;  // the type-2 entries' value words: the only cat bytes that may change
-    for (uint64_t q = (uint64_t(cat2[4]) << 24) | (uint64_t(cat2[5]) << 16) | (uint64_t(cat2[6]) << 8) | cat2[7];
-         q + 8 <= cat2.size() && cat2[size_t(q)] != 0; q += 8)
-      if (cat2[size_t(q) + 2] == 2)
-        for (size_t k = 4; k < 8; ++k) dir_words.insert(size_t(q) + k);
-    bool kept = true;
-    for (size_t i = 0; i < cat2.size(); ++i)
-      if (d.cat[i] != cat2[i] && !dir_words.count(i)) kept = false;
-    CHECKF(kept && !dir_words.empty(), "%s: no other cat byte moved", name);
-    // the words: none changed, since the shadow copies are textured (DOA2U's kind: word 8 broke its shadow in the game)
-    CHECKF(d.tpr.empty() && d.copies_flagged == 0, "%s: doa2u model words kept", name);
-    const Bytes t = core.tpr;
-    mc::Fix twice;
-    CHECKF(mc::Plan(MS(t), MS(d.cat), &twice, &err) && twice.Empty(), "%s: doa2u second pass", name);
+    CHECKF(d.Empty() && d.kept_textured && d.copies_flagged == 0, "%s: doa2u model served as imported", name);
   }
   CHECKF(built >= 6 && doa2u >= 6, "%d built, %d doa2u-shaped", built, doa2u);
   // refusals: false, a reason, an empty fix
