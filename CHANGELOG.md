@@ -11,6 +11,9 @@
 - **Linux Vulkan GPU performance (`sdk-041` `90700ffc`):** Ported GPU watch-ahead, soft write-watches, shader cache improvements, register copies, and upload hoisting to Vulkan, avoided mid-pass upload splits, added texture descriptor set caching, and switched to dynamic UBOs.
 - **Profile-Guided Optimization (PGO):** Refreshed the LLVM 23.1.4 PGO profile (`pgo/doa4.profdata`) for `0.4.35`.
 
+### Known Issues
+- **Rollback stair transitions (including DOATEC Great Hall):** Stairs do not function correctly in rollback matches on this build, including on DOATEC Great Hall.
+
 ## 0.4.34 (2026-12-14)
 
 ### Fixed
