@@ -3,7 +3,8 @@
 // Every retail costume's .cat lists two groups of copy objects after its main group: 0x02 (the low-detail copies the
 // stage water reflects) and 0x04 (the shadow copies). A converted DOA2U outfit lists only a 0x04 group, and its copies
 // are textured 32-byte objects, the kind a retail 0x02 group lists. Its copies also break the decl flag every retail
-// costume keeps (slim::RetailDeclFlags: word 8 of a copy's decl head is the flag of the main objects of its code).
+// costume keeps (slim::RetailDeclFlags: word 8 of a copy's decl head is the flag of the main objects of its code);
+// that flag is left alone on them (see below).
 // The likely reason that, with such a costume in the fight, neither fighter's reflection shows on those two stages
 // (issue #24 comments; not yet confirmed in the game).
 //
@@ -12,7 +13,8 @@
 //     coordinate element, a 0x02 group listing the same copies is added (the type-2 map is rewritten at the end of the
 //     file and the directory's type-2 entries point there; nothing else moves);
 //   - the .tpr words to change in place: word 8 of every copy's decl head set from the main objects of its code, and
-//     word 6 set to 0 on a copy that only the 0x04 group lists (as RetailDeclFlags does). Sizes never change.
+//     word 6 set to 0 on a copy that only the 0x04 group lists (as RetailDeclFlags does). Sizes never change. Never
+//     for a model whose shadow copies are textured (DOA2U's kind): there word 8 broke the shadow (doa4_model_copies.cpp).
 // A DOA2U package is matched to its model by the model's SHA-256 (doa2u_runtime binding()); the app gives the runtime
 // the edits (doa2u::AddServedEdits) so it still knows the model.
 #pragma once

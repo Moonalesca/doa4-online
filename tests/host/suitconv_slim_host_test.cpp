@@ -3323,8 +3323,8 @@ static void TestRetailDeclFlags() {
 
 // Water reflections for imported models (doa4_model_copies, served at start-up): on a built suit Plan changes the same
 // words RetailDeclFlags does and keeps the cat; on the DOA2U shape (the shadow group lists textured copies, no 0x02
-// group) it adds a 0x02 group listing the same copies, moves no other byte of the cat, and leaves word 6 of those
-// shared copies alone. EditedSource serves the edits for any read window. Refusals change nothing.
+// group) it adds a 0x02 group listing the same copies, moves no other byte of the cat, and changes no model word.
+// EditedSource serves the edits for any read window. Refusals change nothing.
 static void TestModelCopies() {
   namespace mc = doa4::model_copies;
   using MS = doa4::afs::MemorySource;
@@ -3400,22 +3400,9 @@ static void TestModelCopies() {
     for (size_t i = 0; i < cat2.size(); ++i)
       if (d.cat[i] != cat2[i] && !dir_words.count(i)) kept = false;
     CHECKF(kept && !dir_words.empty(), "%s: no other cat byte moved", name);
-    // the words: 8 by the rule, 6 kept (each copy is now in both groups)
-    const Bytes t = served(core.tpr, d.tpr, 0, core.tpr.size());
-    const auto geo0 = tp::ParseMdlGeo(tp::Xpr::Parse(core.tpr).res[1].blob);
-    const auto geo = tp::ParseMdlGeo(tp::Xpr::Parse(t).res[1].blob);
-    const auto main_flag = [&](uint32_t code) {
-      for (const auto& [cd, id] : got[0].items)
-        if (cd == code)
-          for (const auto& dc : geo0.at(id).decls)
-            if (dc.head[8] == 1) return true;
-      return false;
-    };
-    for (const auto& [code, id] : g2->items)
-      for (size_t k = 0; k < geo.at(id).decls.size(); ++k) {
-        CHECKF(geo[id].decls[k].head[8] == (main_flag(code) ? 1u : 0u), "%s: doa2u copy %u word 8", name, unsigned(id));
-        CHECKF(geo[id].decls[k].head[6] == geo0[id].decls[k].head[6], "%s: doa2u copy %u word 6 kept", name, unsigned(id));
-      }
+    // the words: none changed, since the shadow copies are textured (DOA2U's kind: word 8 broke its shadow in the game)
+    CHECKF(d.tpr.empty() && d.copies_flagged == 0, "%s: doa2u model words kept", name);
+    const Bytes t = core.tpr;
     mc::Fix twice;
     CHECKF(mc::Plan(MS(t), MS(d.cat), &twice, &err) && twice.Empty(), "%s: doa2u second pass", name);
   }

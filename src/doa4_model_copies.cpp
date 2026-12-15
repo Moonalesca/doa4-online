@@ -103,15 +103,18 @@ void PlanOrThrow(const afs::Source& tpr_src, const afs::Source& cat_src, Fix* ou
   // 1. The reflection group: the shadow group's copies, when each decl of each has a texture coordinate element.
   const bool has2 = std::any_of(map.groups.begin() + 1, map.groups.end(), [](const auto& g) { return IsMarker(g, 2); });
   const auto g4 = std::find_if(map.groups.begin() + 1, map.groups.end(), [](const auto& g) { return IsMarker(g, 4); });
+  const auto has_texcoord = [](const tpr::Decl& d) {
+    return std::any_of(d.elems.begin(), d.elems.end(), [](const tpr::DeclElem& e) { return e.a != 0xFF && e.e == kTexcoord; });
+  };
+  bool textured_shadows = false;  // any shadow copy with a texture coordinate element: the DOA2U converter's kind
+  if (g4 != map.groups.end())
+    for (const auto& [code, id] : g4->items)
+      for (const auto& dc : object(id).decls) textured_shadows = textured_shadows || has_texcoord(dc);
   if (!has2 && g4 != map.groups.end() && !g4->items.empty()) {
     bool textured = true;
     for (const auto& [code, id] : g4->items) {
       const auto& ob = object(id);
-      textured = textured && !ob.decls.empty() && std::all_of(ob.decls.begin(), ob.decls.end(), [](const tpr::Decl& d) {
-                   return std::any_of(d.elems.begin(), d.elems.end(), [](const tpr::DeclElem& e) {
-                     return e.a != 0xFF && e.e == kTexcoord;
-                   });
-                 });
+      textured = textured && !ob.decls.empty() && std::all_of(ob.decls.begin(), ob.decls.end(), has_texcoord);
     }
     if (textured) {
       tpr::T2Group g2;
@@ -142,7 +145,11 @@ void PlanOrThrow(const afs::Source& tpr_src, const afs::Source& cat_src, Fix* ou
     }
   }
 
-  // 2. The copies' decl words, as every retail costume keeps them (slim::RetailDeclFlags).
+  // 2. The copies' decl words, as every retail costume keeps them (slim::RetailDeclFlags). Never on a model whose
+  // shadow copies are textured (DOA2U): word 8 = 1 gives a copy a dynamic vertex stream outside the model, which the
+  // DOA2U runtime's 32-byte shadow caster binding does not take (doa2u_runtime: stream inside the resource), so the
+  // native 12-byte caster drew those copies and the shadow broke into flickering wedges (seen in the game 2026-12-15).
+  if (textured_shadows) return;
   const auto& main = map.groups[0].items;
   const auto main_flag = [&](uint32_t code) {
     for (const auto& [c, id] : main) {
