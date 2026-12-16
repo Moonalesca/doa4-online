@@ -85,6 +85,9 @@ RuntimeState& St() {
 std::atomic<bool> g_active{false};
 std::atomic<bool> g_resim_active{false};
 std::atomic<int64_t> g_current_cut_key{-1};
+std::atomic<uint8_t> g_hud_window{0};
+std::atomic<uint8_t> g_hud_recent_depth{0};
+std::atomic<int64_t> g_hud_depth_us{0};
 
 int64_t NowUs() {
   return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -292,6 +295,20 @@ bool TakeSceneDiscontinuity() {
   return d;
 }
 
+HudState HudSnapshot() {
+  HudState h;
+  const bool act = g_active.load(std::memory_order_acquire);
+  const uint8_t win = g_hud_window.load(std::memory_order_acquire);
+  if (!act || win == 0u) return h;
+  h.active = true;
+  h.window = win;
+  const int64_t depth_us = g_hud_depth_us.load(std::memory_order_acquire);
+  if (depth_us > 0 && (NowUs() - depth_us) <= 2000000) {
+    h.recent_depth = g_hud_recent_depth.load(std::memory_order_acquire);
+  }
+  return h;
+}
+
 FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
   if (doa4::np::Online()) return FrameHeadAction::kInactive;
 
@@ -322,6 +339,9 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
     g_active.store(false, std::memory_order_release);
     g_resim_active.store(false, std::memory_order_release);
     g_current_cut_key.store(-1, std::memory_order_release);
+    g_hud_window.store(0, std::memory_order_release);
+    g_hud_recent_depth.store(0, std::memory_order_release);
+    g_hud_depth_us.store(0, std::memory_order_release);
     if (done) REXLOG_INFO("[doa4][RPO] {}", rb_core::SummaryLine(*done));
     return FrameHeadAction::kInactive;
   }
@@ -450,11 +470,20 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
 
       if (!s.eng.RoundFallback()) {
         plan = s.eng.CheckRollback(current_tick);
+        g_hud_window.store(win, std::memory_order_release);
+      } else {
+        g_hud_window.store(0, std::memory_order_release);
+        g_hud_recent_depth.store(0, std::memory_order_release);
       }
     }
   }
 
   g_active.store(active_now, std::memory_order_release);
+  if (!active_now) {
+    g_hud_window.store(0, std::memory_order_release);
+    g_hud_recent_depth.store(0, std::memory_order_release);
+    g_hud_depth_us.store(0, std::memory_order_release);
+  }
   if (finished_summary) {
     uint64_t np_async = 0, np_cut = 0;
     {
@@ -490,6 +519,9 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
         s.eng.NoteLoadTimingUs(ld_us);
         s.eng.BeginResim(*plan);
         s.resim_start_us = NowUs();
+        g_hud_recent_depth.store(static_cast<uint8_t>(std::min<uint32_t>(plan->depth, 255u)),
+                                 std::memory_order_release);
+        g_hud_depth_us.store(s.resim_start_us, std::memory_order_release);
         s.scene_discontinuity = true;
         if (discard_gpu) {
           s.discard_active = true;
@@ -519,6 +551,8 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
                   current_tick, plan->load_cut_tick, plan->depth, why);
       std::lock_guard<std::mutex> lk(s.mu);
       s.eng.NoteLoadRefused();
+      g_hud_window.store(0, std::memory_order_release);
+      g_hud_recent_depth.store(0, std::memory_order_release);
       EndGpuDiscardLocked(s);
     }
   }
@@ -853,6 +887,47 @@ bool OnMatchStepPre(::PPCContext& ctx, uint8_t* base, bool fight, uint32_t pad_b
 
   if (decision == rb_core::StepDecision::kAdvanceReal || decision == rb_core::StepDecision::kAdvancePredicted) {
     InjectTickInputs(base, members, next_tick, inputs);
+    if (out_skip_store_send) *out_skip_store_send = true;
+    return true;
+  }
+
+  if (decision == rb_core::StepDecision::kWaitWindow) {
+    // An earlier predicted tick is still unconfirmed beyond our rollback window even though `next_tick` arrived
+    // out-of-order. Request resend of the missing earlier tick, wait briefly for it to land, and clear remote bits
+    // on `next_tick` so DOA4 stalls cleanly here instead of advancing and evicting the needed savestate cut.
+    bool send_resend = false;
+    uint32_t resend_idx = 0;
+    uint32_t resend_tick = 0;
+    const uint32_t max_rtt = MaxParticipantRttMs(v, local_idx);
+    const int64_t now_us = NowUs();
+    const int64_t cooldown_us = std::max<int64_t>(40000, static_cast<int64_t>(max_rtt) * 500);
+    {
+      std::lock_guard<std::mutex> lk(s.mu);
+      send_resend = s.eng.NeedsProactiveResend(v.tick, /*min_age_ticks=*/1u, now_us, cooldown_us, &resend_idx,
+                                               &resend_tick);
+    }
+    doa4::rpo::Carrier* const carrier = doa4::rpo::live::MatchCarrier();
+    const uint64_t local_id = LocalId(base);
+    if (send_resend && resend_idx < members && local_id != 0 && carrier) {
+      if (const auto dest_num = doa4::rpo::NumberOfXuid(v.ids[resend_idx])) {
+        std::array<uint8_t, 25> req{};
+        PutBe16(req.data() + 0, 23u);
+        req[2] = 9u;
+        PutBe64(req.data() + 3, v.match_id);
+        PutBe16(req.data() + 11, 0u);
+        PutBe64(req.data() + 13, local_id);
+        PutBe32(req.data() + 21, 0x80000000u | resend_tick);
+        carrier->SendFromGame(*dest_num, req);
+      }
+    }
+    if (carrier) {
+      carrier->WaitInput(std::chrono::milliseconds(8));
+      std::lock_guard<std::mutex> lk(s.mu);
+      DrainCarrierInputsLocked(s, v.match_id);
+    }
+    const uint32_t bits_addr = kNetmatch + mt::kNmBits + (next_tick & 0x1Fu);
+    DOA4_RB_ANNOUNCE(base + bits_addr, 1);
+    base[bits_addr] = static_cast<uint8_t>(base[bits_addr] & static_cast<uint8_t>(1u << local_idx));
     if (out_skip_store_send) *out_skip_store_send = true;
     return true;
   }

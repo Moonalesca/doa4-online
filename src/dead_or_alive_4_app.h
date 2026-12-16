@@ -169,6 +169,7 @@
 #include "retail/rpo_live.h"
 #include "retail/rpo_match.h"
 #include "retail/rpo_ready.h"
+#include "retail/rpo_rollback_runtime.h"
 
 REXCVAR_DECLARE(bool, log_noisy);
 REXCVAR_DECLARE(bool, doa4_show_fps);
@@ -2516,6 +2517,11 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                box && doa4::rpo::live::CurrentSid() != 0) {
       in.room_match = true;
       in.delay = int(box->delay);
+      const doa4::rpo::rollback::HudState rb_hud = doa4::rpo::rollback::HudSnapshot();
+      if (rb_hud.active && rb_hud.window > 0) {
+        in.rollback_window = rb_hud.window;
+        in.rollback_depth = rb_hud.recent_depth;
+      }
       if (in.on && (in.fight_state == 2 || in.fight_state == 3)) {
         const std::vector<doa4::rpo::live::RoomPing> pings = doa4::rpo::live::RoomPings();
         in.ping_ms = rm::BoxPing(*box, [&pings](uint64_t id) -> std::optional<uint32_t> {

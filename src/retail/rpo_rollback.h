@@ -40,6 +40,7 @@ enum class StepDecision : uint8_t {
   kAdvanceReal = 0,
   kAdvancePredicted = 1,
   kWaitLockstep = 2,
+  kWaitWindow = 3,
 };
 
 struct RollbackPlan {
@@ -152,6 +153,7 @@ class RollbackEngine {
 
   uint32_t ConfirmedTick() const { return confirmed_tick_; }
   bool HasUnconfirmed(uint32_t current_tick) const { return active_ && current_tick > confirmed_tick_; }
+  bool HasPredictedBefore(uint32_t tick) const;
   uint32_t MinRemoteMaxFrame() const;
 
   // Round-level graceful fallback on savestate load refusal.

@@ -14,6 +14,12 @@ enum class FrameHeadAction : uint8_t {
   kSkipRecordAndRp = 2,  // RPO re-sim or just-loaded rollback frame: skip rp::OnFrame, np::OnFrame, fallback ListFrame
 };
 
+struct HudState {
+  bool active = false;
+  uint8_t window = 0;
+  uint8_t recent_depth = 0;
+};
+
 #if defined(DOA4_ROLLBACK)
 
 bool Enabled();
@@ -22,6 +28,7 @@ bool Active();
 bool ResimActive();
 int64_t CurrentCutKey();
 bool TakeSceneDiscontinuity();
+HudState HudSnapshot();
 
 // Called at the very top of sub_824F4498 (before doa4::rp::OnFrame and doa4::np::OnFrame) when !doa4::np::Online().
 FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base);
@@ -50,6 +57,7 @@ inline bool Active() { return false; }
 inline bool ResimActive() { return false; }
 inline int64_t CurrentCutKey() { return -1; }
 inline bool TakeSceneDiscontinuity() { return false; }
+inline HudState HudSnapshot() { return HudState{}; }
 inline FrameHeadAction OnFrameHead(::PPCContext&, uint8_t*) { return FrameHeadAction::kInactive; }
 inline bool OnType9Receive(uint8_t*, uint32_t, uint32_t) { return false; }
 inline void OnLocalInputStored(uint8_t*) {}

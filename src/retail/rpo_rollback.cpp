@@ -297,6 +297,23 @@ void RollbackEngine::AbortResim() {
   resim_first_frame_ = false;
 }
 
+bool RollbackEngine::HasPredictedBefore(uint32_t tick) const {
+  if (!active_ || member_count_ < 2 || tick <= confirmed_tick_ + 1u) return false;
+  const uint32_t end_t = tick - 1u;
+  const uint32_t start_t =
+      (end_t - confirmed_tick_ > kHistoryTicks) ? (end_t - kHistoryTicks + 1u) : (confirmed_tick_ + 1u);
+  for (uint32_t t = start_t; t <= end_t; ++t) {
+    for (uint32_t i = 0; i < member_count_; ++i) {
+      if (i == local_index_) continue;
+      const Slot& s = participants_[i].ring[t & kHistoryMask];
+      if (s.has_used && s.used_tick == t && s.used_predicted && (!s.has_real || s.real_tick != t)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 StepDecision RollbackEngine::PrepareTickInputs(uint32_t tick, bool allow_predict,
                                                std::array<InputBytes, kMaxParticipants>& out_inputs,
                                                bool* out_used_prediction) {
@@ -313,13 +330,26 @@ StepDecision RollbackEngine::PrepareTickInputs(uint32_t tick, bool allow_predict
     }
   }
 
-  if (!all_real) {
-    if (!allow_predict || window_ == 0) return StepDecision::kWaitLockstep;
-    if (tick > confirmed_tick_ && (tick - confirmed_tick_) > window_) {
+  // Never advance beyond confirmed_tick_ + window_ while an earlier predicted tick is still unconfirmed,
+  // even when `tick` itself already arrived out-of-order (`all_real == true`). Otherwise rollback depth
+  // exceeds `window_` and evicts `confirmed_tick_` from the 20-frame savestate ring.
+  if (!resim_active_ && !round_fallback_ && window_ > 0 && tick > confirmed_tick_ &&
+      (tick - confirmed_tick_) > window_) {
+    if (all_real) {
+      if (HasPredictedBefore(tick)) {
+        ++summary_.window_stalls;
+        ++meter_.window_stalls;
+        return StepDecision::kWaitWindow;
+      }
+    } else if (allow_predict) {
       ++summary_.window_stalls;
       ++meter_.window_stalls;
       return StepDecision::kWaitLockstep;
     }
+  }
+
+  if (!all_real) {
+    if (!allow_predict || window_ == 0) return StepDecision::kWaitLockstep;
   }
 
   bool used_pred = false;

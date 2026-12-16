@@ -402,6 +402,57 @@ void TestProactiveResendRequestAndCooldown() {
   CHECK(req_t == 10u);
 }
 
+void TestOutOfOrderPacketEnforcesWindowCap() {
+  RollbackEngine eng;
+  const uint64_t xuids[kMaxParticipants] = {0x1111u, 0x2222u, 0, 0};
+  eng.SyncMatch(0xAA06u, 3u, 2u, xuids, 0u, /*delay=*/2u, /*window=*/8u);
+  for (uint32_t t = 2; t <= 30; ++t) eng.RecordLocalInput(t, MakeInput(1));
+  for (uint32_t t = 2; t <= 10; ++t) eng.OnRemoteInput(0xAA06u, 0x2222u, t, MakeInput(1));
+  CHECK(eng.ConfirmedTick() == 10u);
+
+  // Tick 11 is dropped, while ticks 12..25 all arrive out-of-order!
+  for (uint32_t t = 12; t <= 25; ++t) eng.OnRemoteInput(0xAA06u, 0x2222u, t, MakeInput(2));
+  CHECK(eng.ConfirmedTick() == 10u);
+
+  std::array<InputBytes, kMaxParticipants> out{};
+  bool pred = false;
+  // Tick 11 is predicted (distance 1 <= 8).
+  CHECK(eng.PrepareTickInputs(11u, true, out, &pred) == StepDecision::kAdvancePredicted);
+  CHECK(pred);
+  CHECK(eng.HasPredictedBefore(12u));
+  // Ticks 12..18 advance with real inputs (distance 2..8 <= 8).
+  for (uint32_t t = 12; t <= 18; ++t) {
+    CHECK(eng.PrepareTickInputs(t, true, out, &pred) == StepDecision::kAdvanceReal);
+    CHECK(!pred);
+  }
+  // Tick 19 has all_real == true, BUT tick 11 is still unconfirmed (19 - 10 = 9 > window 8):
+  // MUST stall with kWaitWindow so rollback depth never exceeds 8 or evicts cut 10 from the 20-frame ring!
+  CHECK(eng.PrepareTickInputs(19u, true, out, &pred) == StepDecision::kWaitWindow);
+  CHECK(eng.Summary().window_stalls == 1u);
+
+  // When tick 11 finally arrives (mispredicted), rollback depth is bounded to 8 (18 - 11 + 1 = 8), never 20 or 33!
+  eng.OnRemoteInput(0xAA06u, 0x2222u, 11u, MakeInput(0x99));
+  CHECK(eng.ConfirmedTick() == 25u);
+  const auto plan = eng.CheckRollback(18u);
+  CHECK(plan.has_value());
+  CHECK(plan->load_cut_tick == 10u);
+  CHECK(plan->depth == 8u);
+
+  // Second check: if tick 11 matches prediction (hit), tick 19 immediately unblocks to kAdvanceReal.
+  RollbackEngine eng2;
+  eng2.SyncMatch(0xAA07u, 3u, 2u, xuids, 0u, /*delay=*/2u, /*window=*/8u);
+  for (uint32_t t = 2; t <= 30; ++t) eng2.RecordLocalInput(t, MakeInput(1));
+  for (uint32_t t = 2; t <= 10; ++t) eng2.OnRemoteInput(0xAA07u, 0x2222u, t, MakeInput(1));
+  for (uint32_t t = 12; t <= 25; ++t) eng2.OnRemoteInput(0xAA07u, 0x2222u, t, MakeInput(1));
+  CHECK(eng2.PrepareTickInputs(11u, true, out, &pred) == StepDecision::kAdvancePredicted);
+  for (uint32_t t = 12; t <= 18; ++t) CHECK(eng2.PrepareTickInputs(t, true, out, &pred) == StepDecision::kAdvanceReal);
+  CHECK(eng2.PrepareTickInputs(19u, true, out, &pred) == StepDecision::kWaitWindow);
+  eng2.OnRemoteInput(0xAA07u, 0x2222u, 11u, MakeInput(1));  // matches prediction!
+  CHECK(!eng2.CheckRollback(18u).has_value());
+  CHECK(!eng2.HasPredictedBefore(19u));
+  CHECK(eng2.PrepareTickInputs(19u, true, out, &pred) == StepDecision::kAdvanceReal);
+}
+
 }  // namespace
 
 int main() {
@@ -414,6 +465,7 @@ int main() {
   TestGetRealInputPreservedAfterRollback();
   TestResimConfirmedCutPruning();
   TestProactiveResendRequestAndCooldown();
+  TestOutOfOrderPacketEnforcesWindowCap();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;
