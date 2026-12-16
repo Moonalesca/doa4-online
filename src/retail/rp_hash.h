@@ -55,6 +55,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -154,6 +155,10 @@ class Writer {
   void FlushBetween();
   // The between record is on: the retail mode (DOA4_RP=on, no DOA4_RP_HASH_SESSION) with DOA4_RP_DIAG=1.
   bool Between() const { return config_.retail && !config_.session && config_.diag; }
+  // Rollback-aware buffering: buffer speculative h / end lines until confirmed_tick, discarding rolled-back rows.
+  void SetRollbackBuffering(bool enabled);
+  void DiscardAfter(uint32_t cut_tick);
+  void FlushConfirmed(uint32_t confirmed_tick);
 
  private:
   struct Regions {
@@ -162,8 +167,24 @@ class Writer {
     uint64_t hash[3];
     uint64_t total;
   };
+  struct PendingH {
+    Regions r;
+    std::string gate_keys;
+    uint8_t mode = 0;
+    uint32_t seed = 0;
+    uint32_t delay = 0;
+  };
+  struct PendingEnd {
+    uint32_t trigger_frame = 0;
+    uint8_t winner = 0;
+    uint16_t life0 = 0;
+    uint16_t life1 = 0;
+    uint16_t timer = 0;
+    uint8_t rounds = 0;
+  };
   // Under the lock: writes an h line (and its raw line) for (match_, frame); false if it was not written.
   bool WriteH(uint32_t frame, const Regions& r, const std::string& keys, std::vector<std::string>* logs);
+  void FlushLocked(uint32_t max_frame, bool flush_all, std::vector<std::string>* logs);
   void Put(const std::string& line);
   // Under the lock: one between line (the header first, once); flushed when `flush_now` or kBetweenFlushLines are held.
   void PutBetween(const std::string& line, bool flush_now);
@@ -186,6 +207,9 @@ class Writer {
   uint32_t fight_steps_ = 0;     // fight-site seedings of kGenerator since the last frame step (retail mode)
   bool between_started_ = false;    // the between record's header is written
   uint32_t between_unflushed_ = 0;  // between lines since the last BetweenFlush
+  bool rollback_buffering_ = false;
+  std::map<uint32_t, PendingH> pending_h_;
+  std::optional<PendingEnd> pending_end_;
 };
 
 inline constexpr uint32_t kBetweenFlushLines = 60;
@@ -253,6 +277,10 @@ void OnFrame(uint8_t* base);
 void FlushBetween();
 // The session's frame hook calls this; no Writer, or not the session mode: out at once, no read.
 void OnSessionFrame(uint32_t session_frame, uint8_t* base);
+// Rollback buffering controls for RPO lobby rollback (no-op if no Writer is active).
+void SetRollbackBuffering(bool enabled);
+void DiscardAfter(uint32_t cut_tick);
+void FlushConfirmed(uint32_t confirmed_tick);
 // Host tests only: undoes Start (no Writer, OnReseed unarmed) and deletes what Start made (the only place it is deleted;
 // the sink's destructor writes the held between lines). No other thread may be in the hash's functions then.
 void StopForTest();

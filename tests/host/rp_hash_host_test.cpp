@@ -1623,6 +1623,67 @@ void TestMaskModel() {
   }
 }
 
+void TestRollbackBuffering() {
+  FakeMemory m;
+  SetFight(m, 10);
+  FakeSink s;
+  h::Writer w(Retail(), &s);
+  w.SetRollbackBuffering(true);
+
+  // Speculative ticks 10, 11, 12 + speculative KO at tick 12 (state -> 3).
+  m.U16(kS0 + h::kLifeOffset, 240);
+  Frame(w, m, 10);
+  m.U16(kS0 + h::kLifeOffset, 200);
+  Frame(w, m, 11);
+  m.U16(kS0 + h::kLifeOffset, 0);
+  Frame(w, m, 12);
+  m.U8(0x830ACF85, 3);
+  w.OnFrame(m);
+
+  // Nothing flushed yet (no speculative h or phantom end written).
+  CHECK(Kind(s, "h").empty());
+  CHECK(Kind(s, "end").empty());
+
+  // Rollback to cut tick 10: discards 11, 12 and cancels phantom KO end!
+  w.DiscardAfter(10);
+  m.U8(0x830ACF85, 2);
+  m.U16(kS0 + h::kLifeOffset, 220);
+  Frame(w, m, 11);  // corrected life = 220
+  m.U16(kS0 + h::kLifeOffset, 180);
+  Frame(w, m, 12);  // no KO on corrected timeline!
+
+  // Flush confirmed up to 11: emits 10 (with mode/seed + delay log once) and 11 (corrected!).
+  w.FlushConfirmed(11);
+  Lines hl = Kind(s, "h");
+  CHECK(hl.size() == 2);
+  if (hl.size() == 2) {
+    CHECK(hl[0].rfind("h 1 10 ", 0) == 0 && hl[0].find(" mode=") != std::string::npos);
+    CHECK(hl[1].rfind("h 1 11 ", 0) == 0 && hl[1].find(" mode=") == std::string::npos);
+  }
+  CHECK(Kind(s, "end").empty());
+  CHECK(s.logs == Lines({"[doa4][RP] delay 6"}));
+
+  // Real KO at tick 13, then match end -> flushes tick 12, 13, end, then match-end with dropped=0.
+  m.U16(kS0 + h::kLifeOffset, 0);
+  Frame(w, m, 13);
+  m.U8(0x830ACF85, 3);
+  w.OnFrame(m);
+  CHECK(Kind(s, "end").empty());  // still unconfirmed (13 > 11)
+  w.FlushConfirmed(13);
+  CHECK(Kind(s, "h").size() == 4);
+  CHECK(Kind(s, "end").size() == 1);
+
+  // One more buffered frame (14) before match-end without explicit FlushConfirmed: match-end flushes it first!
+  m.U8(0x830ACF85, 2);
+  Frame(w, m, 14);
+  EndMatch(w, m);
+  CHECK(Kind(s, "h").size() == 5);
+  Lines me = Kind(s, "match-end");
+  CHECK(me.size() == 1 && Tok(me[0], 7) == "dropped=0");
+  // Verify match-end came AFTER frame 14's h line.
+  CHECK(!s.file.empty() && s.file.back().rfind("match-end ", 0) == 0);
+}
+
 int main(int argc, char** argv) {
   g_tmp = std::filesystem::temp_directory_path() / ("doa4_rp_hash_test_" + std::to_string(_getpid()));
   std::filesystem::remove_all(g_tmp);
@@ -1657,6 +1718,7 @@ int main(int argc, char** argv) {
   TestBetweenClock();
   TestOnline();
   TestMaskModel();
+  TestRollbackBuffering();
   std::error_code ec;
   std::filesystem::remove_all(g_tmp, ec);
   if (g_failures == 0) {
