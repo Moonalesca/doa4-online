@@ -71,6 +71,7 @@
 #include "rpo_costume_gate.h"
 #include "rpo_live.h"
 #include "rpo_match.h"
+#include "rpo_rollback_runtime.h"
 #include "rpo_match_hooks.h"
 #include "rollback/rb_announce.h"
 
@@ -299,6 +300,9 @@ REX_HOOK_RAW(sub_8242F368) {
 REX_HOOK_RAW(sub_8242FA90) {
   const uint32_t pkt = ctx.r4.u32;
   if (g_in_room.load(std::memory_order_relaxed) && pkt != 0) {
+    if (doa4::rpo::rollback::OnType9Receive(base, pkt, ctx.r5.u32)) {
+      return;
+    }
     const uint32_t raw_frame = MwLoad32(base, pkt + 21);
     const uint32_t orig_delay = MwLoad32(base, kMwNetmatch + mt::kNmDelay);
     if ((raw_frame & 0x80000000u) == 0) {
@@ -814,100 +818,108 @@ REX_HOOK_RAW(sub_8242F6E0) {
   const uint32_t mode_word = MwLoad32(base, 0x830C1B70u);
   const bool can_step_advance = (mode_word & 0x80000001u) == 0 && copy_count == 1 && consumed >= 1;
 
-  if (doa4::rpo::Carrier* const carrier = live::MatchCarrier()) {
-    const auto has_input = [carrier, &v](uint64_t sender, uint32_t frame) {
-      return carrier->InputArrived(v.match_id, sender, frame);
-    };
-    cls = mt::ClassifyStep(v, local_id, true, has_input);
+  bool rb_skip_store_send = false;
+  bool rb_is_resim = false;
+  const bool rb_handled = doa4::rpo::rollback::OnMatchStepPre(ctx, base, fight, ctx.r4.u32, ctx.r5.u32,
+                                                              &rb_skip_store_send, &rb_is_resim);
 
-    if (cls == mt::StepClass::kTable) {
-      if (mt::ShouldTake(cls, v, step_in_scope, cap_ms)) {
-        g_taken.fetch_add(uint32_t(MwTake(ctx, base, v.match_id)), std::memory_order_relaxed);
-      }
-    } else if (cls == mt::StepClass::kNeither && can_step_advance && v.end_armed == 0 && v.delay >= 1 &&
-               step_in_scope && cap_ms > 0) {
-      // Send-Before-Wait: transmit local input for next_tick + delay BEFORE waiting for remote next_tick, so our wait
-      // never delays our peer's arrival (matching GekkoNet's (D+1)*16.67 - W_sim one-way budget, saving 1 full frame).
-      bool do_pre_send = false;
-      {
-        std::lock_guard<std::mutex> lk(g_step_mu);
-        do_pre_send = g_pre_send.ShouldPreSend(id_before, next_tick);
-      }
-      if (do_pre_send) {
-        struct Restore {
-          PPCContext& ctx;
-          PPCContext saved;
-          uint32_t host;
-          ~Restore() {
-            ctx = saved;
-            ctx.fpscr.SetCSR(host);
+  if (!rb_handled) {
+    if (doa4::rpo::Carrier* const carrier = live::MatchCarrier()) {
+      const auto has_input = [carrier, &v](uint64_t sender, uint32_t frame) {
+        return carrier->InputArrived(v.match_id, sender, frame);
+      };
+      cls = mt::ClassifyStep(v, local_id, true, has_input);
+
+      if (cls == mt::StepClass::kTable) {
+        if (mt::ShouldTake(cls, v, step_in_scope, cap_ms)) {
+          g_taken.fetch_add(uint32_t(MwTake(ctx, base, v.match_id)), std::memory_order_relaxed);
+        }
+      } else if (cls == mt::StepClass::kNeither && can_step_advance && v.end_armed == 0 && v.delay >= 1 &&
+                 step_in_scope && cap_ms > 0) {
+        // Send-Before-Wait: transmit local input for next_tick + delay BEFORE waiting for remote next_tick, so our wait
+        // never delays our peer's arrival (matching GekkoNet's (D+1)*16.67 - W_sim one-way budget, saving 1 full frame).
+        bool do_pre_send = false;
+        if (!rb_skip_store_send) {
+          std::lock_guard<std::mutex> lk(g_step_mu);
+          do_pre_send = g_pre_send.ShouldPreSend(id_before, next_tick);
+        }
+        if (do_pre_send) {
+          struct Restore {
+            PPCContext& ctx;
+            PPCContext saved;
+            uint32_t host;
+            ~Restore() {
+              ctx = saved;
+              ctx.fpscr.SetCSR(host);
+            }
+          } restore{ctx, ctx, ctx.fpscr.GetCSR()};
+          const uint32_t saved_tick = MwLoad32(base, kMwNetmatch + 64);
+          const uint32_t saved_written = MwLoad32(base, kMwNetmatch + 60);
+          const uint64_t pad_buttons = ctx.r4.u64;
+          const uint64_t pad_floats = ctx.r5.u64;
+          MwStore32(base, kMwNetmatch + 64, next_tick);
+          MwStore32(base, kMwNetmatch + 60, 0);
+          ctx.r3.u64 = kMwNetmatch;
+          ctx.r4.u64 = pad_buttons;
+          ctx.r5.u64 = pad_floats;
+          __imp__sub_8242F270(ctx, base);
+          ctx.r3.u64 = kMwNetmatch;
+          ctx.r4.u64 = (next_tick + v.delay) & 0x1Fu;
+          __imp__sub_8242F368(ctx, base);
+          MwStore32(base, kMwNetmatch + 64, saved_tick);
+          MwStore32(base, kMwNetmatch + 60, saved_written);
+        }
+
+        // Now wait event-driven for remote next_tick while our local next_tick + delay is already in flight.
+        const mt::LocalMember me = mt::FindLocal(v, local_id);
+        const mt::WaitInputs w = mt::ReadWaitInputs(v, local_id, true, step_in_scope, cap_ms, has_input);
+        mt::GiveUp giveup_copy;
+        {
+          std::lock_guard<std::mutex> lk(g_step_mu);
+          giveup_copy = g_step_giveup;
+        }
+        const mt::FrameWaitOut fw = mt::FrameWait(
+            w, v, me, giveup_copy,
+            [carrier](uint64_t sender) { return carrier->LastInputSeq(sender); },
+            [&] {
+              return mt::WaitForOthers(
+                  cap_ms, MwNowUs,
+                  [&] { return mt::ReadWaitInputs(v, local_id, true, step_in_scope, cap_ms, has_input).others_ready; },
+                  [carrier](int64_t remaining_us) {
+                    return carrier->WaitInput(std::chrono::microseconds(remaining_us));
+                  });
+            });
+        {
+          std::lock_guard<std::mutex> lk(g_step_mu);
+          g_step_giveup = giveup_copy;
+        }
+        if (fw.waited) {
+          g_waits.fetch_add(1, std::memory_order_relaxed);
+          g_wait_us_total.fetch_add(fw.waited_us, std::memory_order_relaxed);
+          uint32_t prev = g_wait_us_max.load(std::memory_order_relaxed);
+          while (fw.waited_us > prev &&
+                 !g_wait_us_max.compare_exchange_weak(prev, fw.waited_us, std::memory_order_relaxed)) {
           }
-        } restore{ctx, ctx, ctx.fpscr.GetCSR()};
-        const uint32_t saved_tick = MwLoad32(base, kMwNetmatch + 64);
-        const uint32_t saved_written = MwLoad32(base, kMwNetmatch + 60);
-        const uint64_t pad_buttons = ctx.r4.u64;
-        const uint64_t pad_floats = ctx.r5.u64;
-        MwStore32(base, kMwNetmatch + 64, next_tick);
-        MwStore32(base, kMwNetmatch + 60, 0);
-        ctx.r3.u64 = kMwNetmatch;
-        ctx.r4.u64 = pad_buttons;
-        ctx.r5.u64 = pad_floats;
-        __imp__sub_8242F270(ctx, base);
-        ctx.r3.u64 = kMwNetmatch;
-        ctx.r4.u64 = (next_tick + v.delay) & 0x1Fu;
-        __imp__sub_8242F368(ctx, base);
-        MwStore32(base, kMwNetmatch + 64, saved_tick);
-        MwStore32(base, kMwNetmatch + 60, saved_written);
-      }
-
-      // Now wait event-driven for remote next_tick while our local next_tick + delay is already in flight.
-      const mt::LocalMember me = mt::FindLocal(v, local_id);
-      const mt::WaitInputs w = mt::ReadWaitInputs(v, local_id, true, step_in_scope, cap_ms, has_input);
-      mt::GiveUp giveup_copy;
-      {
-        std::lock_guard<std::mutex> lk(g_step_mu);
-        giveup_copy = g_step_giveup;
-      }
-      const mt::FrameWaitOut fw = mt::FrameWait(
-          w, v, me, giveup_copy,
-          [carrier](uint64_t sender) { return carrier->LastInputSeq(sender); },
-          [&] {
-            return mt::WaitForOthers(
-                cap_ms, MwNowUs,
-                [&] { return mt::ReadWaitInputs(v, local_id, true, step_in_scope, cap_ms, has_input).others_ready; },
-                [carrier](int64_t remaining_us) {
-                  return carrier->WaitInput(std::chrono::microseconds(remaining_us));
-                });
-          });
-      {
-        std::lock_guard<std::mutex> lk(g_step_mu);
-        g_step_giveup = giveup_copy;
-      }
-      if (fw.waited) {
-        g_waits.fetch_add(1, std::memory_order_relaxed);
-        g_wait_us_total.fetch_add(fw.waited_us, std::memory_order_relaxed);
-        uint32_t prev = g_wait_us_max.load(std::memory_order_relaxed);
-        while (fw.waited_us > prev && !g_wait_us_max.compare_exchange_weak(prev, fw.waited_us, std::memory_order_relaxed)) {
+          if (fw.hit_cap) g_capped.fetch_add(1, std::memory_order_relaxed);
+          if (fw.gave_up) {
+            g_gave_up.fetch_add(1, std::memory_order_relaxed);
+            MwLog(mt::GaveUpLine(next_tick));
+          }
         }
-        if (fw.hit_cap) g_capped.fetch_add(1, std::memory_order_relaxed);
-        if (fw.gave_up) {
-          g_gave_up.fetch_add(1, std::memory_order_relaxed);
-          MwLog(mt::GaveUpLine(next_tick));
+        // If remote next_tick arrived during the wait (or right as we pre-sent), drain it into the game's ring now.
+        if (mt::ClassifyStep(v, local_id, true, has_input) == mt::StepClass::kTable) {
+          g_taken.fetch_add(uint32_t(MwTake(ctx, base, v.match_id)), std::memory_order_relaxed);
         }
+      } else if (cls == mt::StepClass::kBit) {
+        // Already in time: reset give-up streak just as FrameWait would on an in-time frame.
+        std::lock_guard<std::mutex> lk(g_step_mu);
+        g_step_giveup.OnFrameWithoutWait(true);
       }
-      // If remote next_tick arrived during the wait (or right as we pre-sent), drain it into the game's ring now.
-      if (mt::ClassifyStep(v, local_id, true, has_input) == mt::StepClass::kTable) {
-        g_taken.fetch_add(uint32_t(MwTake(ctx, base, v.match_id)), std::memory_order_relaxed);
-      }
-    } else if (cls == mt::StepClass::kBit) {
-      // Already in time: reset give-up streak just as FrameWait would on an in-time frame.
-      std::lock_guard<std::mutex> lk(g_step_mu);
-      g_step_giveup.OnFrameWithoutWait(true);
     }
   }
 
-  bool skip_dup = false;
-  if (can_step_advance) {
+  bool skip_dup = rb_skip_store_send;
+  if (!skip_dup && can_step_advance) {
     std::lock_guard<std::mutex> lk(g_step_mu);
     skip_dup = g_pre_send.WasPreSent(id_before, next_tick);
   }
@@ -928,6 +940,9 @@ REX_HOOK_RAW(sub_8242F6E0) {
   } skip_guard(skip_dup);
 
   __imp__sub_8242F6E0(ctx, base);
+  doa4::rpo::rollback::OnMatchStepPost(base, rb_is_resim);
+
+  if (rb_is_resim) return;
 
   const uint64_t id_after = MwLoad64(base, kMwNetmatch + mt::kNmMatchId);
   const uint32_t tick_after = MwLoad32(base, kMwNetmatch + mt::kNmTick);
@@ -957,7 +972,7 @@ namespace doa4::rpo::match {
 void OnFightMainMtReseeded(uint8_t* base) {
   const bool in_room = doa4::rpo::gate::InRoom();
   if (!in_room) return;
-  const bool custom_sync = doa4::rpo::gate::MatchCustomSync();
+  const bool custom_sync = doa4::rpo::gate::MatchCustomSync() || doa4::rpo::rollback::Active();
   const uint64_t match_id = MwLoad64(base, kMwNetmatch + kNmMatchId);
   bool resynced = false;
   bool locked = false;

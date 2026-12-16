@@ -1,0 +1,747 @@
+// Runtime wiring for DOA ONLINE lobby rollback netcode (Option A; compiled only into dead_or_alive_4_rb).
+#include "rpo_rollback_runtime.h"
+
+#if defined(DOA4_ROLLBACK)
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "../doa4_sdk.h"
+#include <rex/kernel/savestate_glue.h>
+#include <rex/logging/log_category.h>
+#include <rex/memory.h>
+#include <rex/ppc/context.h>
+#include <rex/ppc/hook.h>
+#include <rex/savestate.h>
+
+#include "../doa4_unlocked_fps.h"
+#include "../net/np_det.h"
+#include "../net/np_rules.h"
+#include "../net/np_session.h"
+#include "../rollback/rb_announce.h"
+#include "../rollback/rb_driver.h"
+#include "../rollback/rb_list.h"
+#include "../rollback/rb_sfx.h"
+#include "rp_hash.h"
+#include "rpo_addr.h"
+#include "rpo_carrier.h"
+#include "rpo_live.h"
+#include "rpo_match.h"
+#include "rpo_rollback.h"
+
+REXCVAR_DECLARE(bool, rpo_rollback);
+REXCVAR_DECLARE(int32_t, rpo_rollback_window);
+
+extern "C" {
+REX_EXTERN(__imp__sub_8242F270);
+REX_EXTERN(__imp__sub_8242F368);
+}
+
+namespace doa4::rpo::rollback {
+namespace {
+
+namespace rb_core = doa4::rpo::rb_core;
+namespace mt = doa4::rpo::match;
+
+constexpr uint32_t kNetmatch = doa4::rp::hash::kNetmatch;       // 0x830C1CB0
+constexpr uint32_t kInputRing = kNetmatch + 76u;                // 0x830C1CFC
+constexpr uint32_t kRingSlotStride = 0x70u;                     // 4 sub-slots * 28 bytes = 112
+constexpr uint32_t kRingPlayerStride = 0x20u * kRingSlotStride; // 32 * 112 = 3584
+
+struct RuntimeState {
+  std::mutex mu;
+  rb_core::RollbackEngine eng;
+  bool discard_active = false;
+  bool sfx_resim_end_pending = false;
+  bool sfx_was_active = false;
+  bool scene_discontinuity = false;
+  bool buffering_armed = false;
+  int64_t last_frame_end_us = 0;
+  int64_t last_meter_us = 0;
+  int64_t last_cap_broadcast_us = 0;
+  int64_t resim_start_us = 0;
+  float ahead_ema = 0.0f;
+  int last_pace_us = 0;
+  uint32_t last_fight_state = 0;
+};
+
+RuntimeState& St() {
+  static RuntimeState* s = new RuntimeState;
+  return *s;
+}
+
+std::atomic<bool> g_active{false};
+std::atomic<bool> g_resim_active{false};
+std::atomic<int64_t> g_current_cut_key{-1};
+
+int64_t NowUs() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+uint32_t Load32(const uint8_t* base, uint32_t addr) { return rex::memory::load_and_swap<uint32_t>(base + addr); }
+uint64_t Load64(const uint8_t* base, uint32_t addr) { return rex::memory::load_and_swap<uint64_t>(base + addr); }
+void Store32(uint8_t* base, uint32_t addr, uint32_t val) {
+  DOA4_RB_ANNOUNCE(base + addr, 4);
+  rex::memory::store_and_swap<uint32_t>(base + addr, val);
+}
+
+void PutBe16(uint8_t* p, uint16_t v) {
+  p[0] = uint8_t(v >> 8);
+  p[1] = uint8_t(v);
+}
+void PutBe32(uint8_t* p, uint32_t v) {
+  p[0] = uint8_t(v >> 24);
+  p[1] = uint8_t(v >> 16);
+  p[2] = uint8_t(v >> 8);
+  p[3] = uint8_t(v);
+}
+void PutBe64(uint8_t* p, uint64_t v) {
+  for (int i = 0; i < 8; ++i) p[i] = uint8_t(v >> (56 - 8 * i));
+}
+
+uint64_t LocalId(const uint8_t* base) {
+  const std::optional<uint32_t> at = mt::LocalIdAt(Load32(base, mt::kLocalIdPointer));
+  return at ? Load64(base, *at) : 0;
+}
+
+bool ParseEnvBool(const char* name, bool* out) {
+  const char* v = std::getenv(name);
+  if (!v || !*v) return false;
+  if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0) {
+    *out = false;
+    return true;
+  }
+  if (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0) {
+    *out = true;
+    return true;
+  }
+  return false;
+}
+
+bool ParseEnvUint8(const char* name, uint8_t* out) {
+  const char* v = std::getenv(name);
+  if (!v || !*v) return false;
+  char* end = nullptr;
+  const unsigned long n = std::strtoul(v, &end, 10);
+  if (!end || *end != '\0') return false;
+  *out = static_cast<uint8_t>(std::min<unsigned long>(n, rb_core::kMaxWindow));
+  return true;
+}
+
+void EndGpuDiscardLocked(RuntimeState& s) {
+  if (s.discard_active) {
+    rex::savestate::EndGpuDiscard();
+    s.discard_active = false;
+  }
+}
+
+void ClearSfxLocked(RuntimeState& s) {
+  if (s.sfx_was_active) {
+    doa4::np::SetRbSfxState(false, 0);
+    doa4::rb::sfx::TheSfx().ClearEntries();
+    s.sfx_was_active = false;
+  }
+  s.sfx_resim_end_pending = false;
+}
+
+void FinishPendingSfx(::PPCContext& ctx, uint8_t* base, RuntimeState& s) {
+  bool need = false;
+  {
+    std::lock_guard<std::mutex> lk(s.mu);
+    need = s.sfx_resim_end_pending;
+    s.sfx_resim_end_pending = false;
+  }
+  if (!need) return;
+  const std::vector<int32_t> cancel = doa4::rb::sfx::TheSfx().EndResim();
+  if (!cancel.empty()) {
+    doa4::np::CancelRbPhantomSfx(ctx, base, cancel);
+  }
+}
+
+void InjectTickInputs(uint8_t* base, uint32_t member_count, uint32_t tick,
+                      const std::array<rb_core::InputBytes, rb_core::kMaxParticipants>& inputs) {
+  const uint32_t slot = tick & 0x1Fu;
+  uint8_t mask = 0;
+  for (uint32_t i = 0; i < member_count && i < rb_core::kMaxParticipants; ++i) {
+    const uint32_t dst_addr = kInputRing + i * kRingPlayerStride + slot * kRingSlotStride;
+    DOA4_RB_ANNOUNCE(base + dst_addr, rb_core::kInputBytes);
+    std::memcpy(base + dst_addr, inputs[i].data(), rb_core::kInputBytes);
+    mask |= static_cast<uint8_t>(1u << i);
+  }
+  const uint32_t bits_addr = kNetmatch + mt::kNmBits + slot;
+  DOA4_RB_ANNOUNCE(base + bits_addr, 1);
+  base[bits_addr] = static_cast<uint8_t>(base[bits_addr] | mask);
+}
+
+void DrainCarrierInputsLocked(RuntimeState& s, uint64_t match_id) {
+  doa4::rpo::Carrier* const carrier = doa4::rpo::live::MatchCarrier();
+  if (!carrier || match_id == 0) return;
+  std::vector<uint8_t> d;
+  uint32_t from_num = 0;
+  for (int i = 0; i < 64; ++i) {
+    if (!carrier->RecvInputForGame(match_id, &d, &from_num)) break;
+    const auto info = mt::ParseInput(d);
+    if (!info || info->match_id != match_id || d.size() != 25 + rb_core::kInputBytes) continue;
+    rb_core::InputBytes payload{};
+    std::memcpy(payload.data(), d.data() + 25, rb_core::kInputBytes);
+    s.eng.OnRemoteInput(info->match_id, info->sender, info->frame, payload);
+  }
+}
+
+uint32_t MaxParticipantRttMs(const mt::NetmatchView& v, uint32_t local_idx) {
+  const auto pings = doa4::rpo::live::RoomPings();
+  uint32_t worst = 0;
+  const uint32_t n = std::min<uint32_t>(v.members, rb_core::kMaxParticipants);
+  for (uint32_t i = 0; i < n; ++i) {
+    if (i == local_idx) continue;
+    const auto num = doa4::rpo::NumberOfXuid(v.ids[i]);
+    if (!num) continue;
+    for (const auto& p : pings) {
+      if (p.number == *num && p.ms && *p.ms > worst) {
+        worst = *p.ms;
+        break;
+      }
+    }
+  }
+  return worst;
+}
+
+void PaceLiveFrame(int target_us, int64_t* last_end_us) {
+  const int64_t now = NowUs();
+  if (target_us > 0 && *last_end_us > 0) {
+    const int64_t target_end = *last_end_us + target_us;
+    const int64_t rem = target_end - now;
+    if (rem > 0 && rem < 25000) {
+      if (rem > 1500) {
+        std::this_thread::sleep_for(std::chrono::microseconds(rem - 1000));
+      }
+      while (NowUs() < target_end) {
+        std::this_thread::yield();
+      }
+    }
+  }
+  *last_end_us = NowUs();
+}
+
+}  // namespace
+
+uint8_t ConfiguredWindow() {
+  bool env_on = false;
+  if (ParseEnvBool("DOA4_RPO_ROLLBACK", &env_on)) {
+    if (!env_on) return 0;
+    uint8_t env_win = rb_core::kMaxWindow;
+    if (ParseEnvUint8("DOA4_RPO_ROLLBACK_WINDOW", &env_win)) return env_win;
+    return static_cast<uint8_t>(std::clamp<int32_t>(REXCVAR_GET(rpo_rollback_window), 0, rb_core::kMaxWindow));
+  }
+  if (!REXCVAR_GET(rpo_rollback)) return 0;
+  return static_cast<uint8_t>(std::clamp<int32_t>(REXCVAR_GET(rpo_rollback_window), 0, rb_core::kMaxWindow));
+}
+
+bool Enabled() { return ConfiguredWindow() > 0; }
+bool Active() { return g_active.load(std::memory_order_acquire); }
+bool ResimActive() { return g_resim_active.load(std::memory_order_acquire); }
+int64_t CurrentCutKey() { return g_current_cut_key.load(std::memory_order_acquire); }
+
+bool TakeSceneDiscontinuity() {
+  RuntimeState& s = St();
+  std::lock_guard<std::mutex> lk(s.mu);
+  const bool d = s.scene_discontinuity || s.discard_active;
+  s.scene_discontinuity = false;
+  return d;
+}
+
+FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
+  if (doa4::np::Online()) return FrameHeadAction::kInactive;
+
+  const uint8_t win = ConfiguredWindow();
+  doa4::rpo::live::SetLocalRollbackWindow(win);
+
+  RuntimeState& s = St();
+  const bool in_room = doa4::rpo::live::InRoom();
+  if (!in_room || win == 0) {
+    std::optional<rb_core::MatchSummary> done;
+    {
+      std::lock_guard<std::mutex> lk(s.mu);
+      if (s.eng.Active()) {
+        if (s.eng.Summary().ticks > 0 || s.eng.Summary().rollbacks > 0) done = s.eng.Summary();
+        s.eng.Reset();
+      }
+      EndGpuDiscardLocked(s);
+      ClearSfxLocked(s);
+      if (s.buffering_armed) {
+        doa4::rp::hash::SetRollbackBuffering(false);
+        s.buffering_armed = false;
+      }
+      s.ahead_ema = 0.0f;
+      s.last_frame_end_us = 0;
+      s.last_meter_us = 0;
+      s.last_fight_state = 0;
+    }
+    g_active.store(false, std::memory_order_release);
+    g_resim_active.store(false, std::memory_order_release);
+    g_current_cut_key.store(-1, std::memory_order_release);
+    if (done) REXLOG_INFO("[doa4][RPO] {}", rb_core::SummaryLine(*done));
+    return FrameHeadAction::kInactive;
+  }
+
+  // Broadcast 0xFFB3 RB_CAP periodically (every 2 seconds) while in a room so late joiners learn our capability.
+  const int64_t now_us = NowUs();
+  if (now_us - s.last_cap_broadcast_us >= 2000000) {
+    s.last_cap_broadcast_us = now_us;
+    const auto cap = rb_core::PackRbCap(win);
+    doa4::rpo::live::BroadcastRbCap(cap);
+  }
+
+  const bool fight_scene = base[doa4::unlocked_fps::kSceneStateAddr] == doa4::unlocked_fps::kSceneFight;
+  const uint8_t fight_state = base[doa4::unlocked_fps::kFightStateAddr];
+  const uint8_t fight_phase = base[doa4::unlocked_fps::kFightPhaseAddr];
+  const bool in_round = fight_state == doa4::unlocked_fps::kFightStateRound;
+  const mt::NetmatchView v = mt::ReadNetmatch(base + kNetmatch);
+  const uint64_t local_id = LocalId(base);
+  const mt::LocalMember me = mt::FindLocal(v, local_id);
+
+  // Path [A]: active rollback re-simulation pass.
+  {
+    bool is_resim = false;
+    bool first_frame = false;
+    uint32_t resim_next = 0;
+    uint32_t resim_target = 0;
+    uint32_t epoch = 0;
+    bool has_unconfirmed = false;
+    bool should_cut = false;
+    int64_t cut_key = -1;
+    {
+      std::lock_guard<std::mutex> lk(s.mu);
+      is_resim = s.eng.ResimActive();
+      if (is_resim) {
+        if (!fight_scene || v.state != 3u || v.match_id != s.eng.MatchId()) {
+          s.eng.AbortResim();
+          EndGpuDiscardLocked(s);
+          is_resim = false;
+        } else {
+          first_frame = s.eng.ResimFirstFrame();
+          resim_next = s.eng.ResimNextTick();
+          resim_target = s.eng.ResimTargetTick();
+          epoch = s.eng.Epoch();
+          has_unconfirmed = s.eng.HasUnconfirmed(resim_target);
+          if (!first_frame && resim_next > 0) {
+            cut_key = rb_core::MakeCutKey(epoch, resim_next - 1);
+            should_cut = (in_round || !has_unconfirmed) && s.eng.ShouldSaveCut(cut_key);
+          }
+          s.eng.ClearResimFirstFrame();
+          if (resim_next >= resim_target) {
+            EndGpuDiscardLocked(s);
+            s.sfx_resim_end_pending = true;
+          }
+        }
+      }
+    }
+    if (is_resim) {
+      g_resim_active.store(true, std::memory_order_release);
+      doa4::np::SetRbSfxState(true, resim_next);
+      if (should_cut) {
+        g_current_cut_key.store(cut_key, std::memory_order_release);
+        doa4::rb::ListFrame(ctx, base);
+        std::lock_guard<std::mutex> lk(s.mu);
+        s.eng.NoteCutSaved(cut_key);
+      }
+      return FrameHeadAction::kSkipRecordAndRp;
+    }
+  }
+
+  g_resim_active.store(false, std::memory_order_release);
+  FinishPendingSfx(ctx, base, s);
+
+  // Sync match identity into RollbackEngine. Only activate rollback in fight scenes where we are a fighter.
+  std::optional<rb_core::MatchSummary> finished_summary;
+  bool active_now = false;
+  uint32_t current_tick = v.tick;
+  uint32_t epoch = 0;
+  std::optional<rb_core::RollbackPlan> plan;
+  uint32_t confirmed_tick = 0;
+  bool has_unconfirmed = false;
+  bool should_cut = false;
+  int64_t cut_key = -1;
+  bool fight_active = false;
+  int pace_us = 0;
+  std::optional<std::string> meter_line;
+
+  {
+    std::lock_guard<std::mutex> lk(s.mu);
+    const uint32_t sync_state = (fight_scene && me.is_member) ? v.state : 0u;
+    finished_summary = s.eng.SyncMatch(v.match_id, sync_state, v.members, v.ids, me.index, v.delay, win);
+    active_now = s.eng.Active();
+    if (!active_now) {
+      EndGpuDiscardLocked(s);
+      ClearSfxLocked(s);
+      if (s.buffering_armed) {
+        doa4::rp::hash::SetRollbackBuffering(false);
+        s.buffering_armed = false;
+      }
+      s.ahead_ema = 0.0f;
+      s.last_frame_end_us = 0;
+      s.last_meter_us = 0;
+      s.last_fight_state = fight_state;
+    } else {
+      if (!s.buffering_armed) {
+        doa4::rp::hash::SetRollbackBuffering(true);
+        s.buffering_armed = true;
+      }
+      // Clear per-round load-refused fallback when a new fight round begins.
+      if (in_round && s.last_fight_state != doa4::unlocked_fps::kFightStateRound) {
+        s.eng.ClearRoundFallback();
+      }
+      s.last_fight_state = fight_state;
+
+      // Drain arrived type-9 data packets directly on host memory (zero guest RAM / stack mutation).
+      DrainCarrierInputsLocked(s, v.match_id);
+
+      epoch = s.eng.Epoch();
+      confirmed_tick = s.eng.ConfirmedTick();
+      has_unconfirmed = s.eng.HasUnconfirmed(current_tick);
+
+      if (!s.eng.RoundFallback()) {
+        plan = s.eng.CheckRollback(current_tick);
+      }
+    }
+  }
+
+  g_active.store(active_now, std::memory_order_release);
+  if (finished_summary) {
+    REXLOG_INFO("[doa4][RPO] {}", rb_core::SummaryLine(*finished_summary));
+  }
+  if (!active_now) {
+    g_current_cut_key.store(-1, std::memory_order_release);
+    return FrameHeadAction::kInactive;
+  }
+
+  // Handle misprediction rollback load BEFORE cutting or running rp::OnFrame / np::OnFrame!
+  if (plan.has_value()) {
+    const int64_t target_key = rb_core::MakeCutKey(epoch, plan->load_cut_tick);
+    const int64_t current_key = rb_core::MakeCutKey(epoch, current_tick);
+    const bool discard_gpu = plan->first_resim_tick < plan->target_tick;
+    const int64_t ld0 = NowUs();
+    std::string why;
+    const doa4::rb::RbLoad lr = doa4::rb::LoadRpoCut(ctx, base, target_key, current_key, discard_gpu, &why);
+    const double ld_us = static_cast<double>(NowUs() - ld0);
+    if (lr == doa4::rb::RbLoad::kOk) {
+      uint32_t local_sent_max = 0;
+      {
+        std::lock_guard<std::mutex> lk(s.mu);
+        s.eng.NoteLoadTimingUs(ld_us);
+        s.eng.BeginResim(*plan);
+        s.resim_start_us = NowUs();
+        s.scene_discontinuity = true;
+        if (discard_gpu) s.discard_active = true;
+        s.sfx_was_active = true;
+        local_sent_max = s.eng.LocalSentMaxTick();
+      }
+      // Restore kLastSentFrameAt (rewound by savestate load) so ResendDelayOverride stays accurate.
+      if (local_sent_max > 0) {
+        Store32(base, mt::kLastSentFrameAt, local_sent_max);
+      }
+      doa4::rp::hash::DiscardAfter(plan->load_cut_tick);
+      doa4::rb::sfx::TheSfx().BeginResim(plan->first_resim_tick);
+      doa4::np::SetRbSfxState(true, plan->first_resim_tick);
+      g_resim_active.store(true, std::memory_order_release);
+      g_current_cut_key.store(target_key, std::memory_order_release);
+      return FrameHeadAction::kSkipRecordAndRp;
+    } else {
+      REXLOG_WARN("[doa4][RPO] rb load refused tick={} -> {} (depth={}): {}; falling back to lockstep this round",
+                  current_tick, plan->load_cut_tick, plan->depth, why);
+      std::lock_guard<std::mutex> lk(s.mu);
+      s.eng.NoteLoadRefused();
+      EndGpuDiscardLocked(s);
+    }
+  }
+
+  // Normal live pass: flush confirmed fight hashes & SFX, save savestate cut if new tick, apply time-sync pacing.
+  doa4::rp::hash::FlushConfirmed(confirmed_tick);
+  doa4::rb::sfx::TheSfx().PruneConfirmed(static_cast<int32_t>(confirmed_tick));
+
+  fight_active = doa4::np::rules::RollbackFightActive(fight_state, fight_phase);
+  {
+    std::lock_guard<std::mutex> lk(s.mu);
+    EndGpuDiscardLocked(s);
+    if (s.resim_start_us > 0) {
+      s.eng.NoteResimTimingUs(static_cast<double>(NowUs() - s.resim_start_us));
+      s.resim_start_us = 0;
+    }
+    if (fight_active || has_unconfirmed) {
+      doa4::np::SetRbSfxState(true, current_tick);
+      s.sfx_was_active = true;
+    } else {
+      ClearSfxLocked(s);
+    }
+
+    if (in_round || !has_unconfirmed) {
+      cut_key = rb_core::MakeCutKey(epoch, current_tick);
+      should_cut = s.eng.ShouldSaveCut(cut_key);
+    }
+
+    // Time-sync pacing during active fight rounds (ticks >= 10).
+    if (fight_active && current_tick >= 10u) {
+      const uint32_t min_rem = s.eng.MinRemoteMaxFrame();
+      const uint32_t max_rtt = MaxParticipantRttMs(v, me.index);
+      pace_us = rb_core::ComputeFramePaceUs(current_tick, min_rem, v.delay, max_rtt, &s.ahead_ema);
+      s.last_pace_us = pace_us;
+    } else {
+      s.last_pace_us = 0;
+    }
+
+    // Per-second rb-meter telemetry.
+    if (s.last_meter_us == 0) {
+      s.last_meter_us = now_us;
+    } else if (now_us - s.last_meter_us >= 1000000) {
+      s.last_meter_us = now_us;
+      const rb_core::MeterDelta md = s.eng.TakeMeterDelta();
+      if (fight_active || md.rollbacks > 0 || md.pred_hits > 0 || md.pred_misses > 0 || md.window_stalls > 0) {
+        meter_line = rb_core::MeterLine(v.match_id, v.delay, win, md, s.ahead_ema, s.last_pace_us);
+      }
+    }
+  }
+
+  if (meter_line) REXLOG_INFO("[doa4][RPO] {}", *meter_line);
+
+  if (should_cut) {
+    g_current_cut_key.store(cut_key, std::memory_order_release);
+    doa4::rb::ListFrame(ctx, base);
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.eng.NoteCutSaved(cut_key);
+  }
+
+  if (pace_us > 0) {
+    PaceLiveFrame(pace_us, &s.last_frame_end_us);
+  } else {
+    s.last_frame_end_us = NowUs();
+  }
+
+  return FrameHeadAction::kNormalLive;
+}
+
+bool OnType9Receive(uint8_t* base, uint32_t pkt_addr, uint32_t from_addr) {
+  if (!Active() || pkt_addr == 0) return false;
+  const uint64_t pkt_match = Load64(base, pkt_addr + 3u);
+  const uint64_t sender = Load64(base, pkt_addr + 13u);
+  const uint32_t raw_frame = Load32(base, pkt_addr + 21u);
+  const uint32_t copy_count = Load32(base, kNetmatch + 14604u);
+  if (copy_count != 1u) return false;
+
+  RuntimeState& s = St();
+  if ((raw_frame & 0x80000000u) == 0u) {
+    // Plain type-9 input data frame: record into 128-tick history even if raw_frame < tick + 1.
+    rb_core::InputBytes payload{};
+    std::memcpy(payload.data(), base + pkt_addr + 25u, rb_core::kInputBytes);
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.eng.OnRemoteInput(pkt_match, sender, raw_frame, payload);
+    return false;
+  }
+
+  // Incoming resend request (high bit set, excluding control codes 0xFFFFFFFC..0xFFFFFFFF):
+  // Serve directly from our 128-tick local history over Carrier (survives rollback rewinds & >32-slot lag).
+  if (raw_frame < 0xFFFFFFFCu) {
+    const uint32_t req_frame = raw_frame & 0x7FFFFFFFu;
+    rb_core::InputBytes local_bytes{};
+    bool hit = false;
+    uint64_t cur_match = 0;
+    {
+      std::lock_guard<std::mutex> lk(s.mu);
+      if (s.eng.Active() && pkt_match == s.eng.MatchId()) {
+        cur_match = s.eng.MatchId();
+        hit = s.eng.GetLocalInput(req_frame, &local_bytes);
+      }
+    }
+    if (hit) {
+      std::optional<uint32_t> dest_num = doa4::rpo::NumberOfXuid(sender);
+      if (!dest_num && from_addr != 0) {
+        dest_num = doa4::rpo::NumberOfGameAddress(Load32(base, from_addr + 4u));
+      }
+      doa4::rpo::Carrier* const carrier = doa4::rpo::live::MatchCarrier();
+      const uint64_t local_xuid = LocalId(base);
+      if (dest_num && carrier && local_xuid != 0) {
+        std::array<uint8_t, 53> reply{};
+        PutBe16(reply.data() + 0, 51u);
+        reply[2] = 9u;
+        PutBe64(reply.data() + 3, cur_match);
+        PutBe16(reply.data() + 11, 0u);
+        PutBe64(reply.data() + 13, local_xuid);
+        PutBe32(reply.data() + 21, req_frame);
+        std::memcpy(reply.data() + 25, local_bytes.data(), rb_core::kInputBytes);
+        carrier->SendFromGame(*dest_num, reply);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool OnMatchStepPre(::PPCContext& ctx, uint8_t* base, bool fight, uint32_t pad_buttons, uint32_t pad_floats_addr,
+                    bool* out_skip_store_send, bool* out_is_resim) {
+  if (out_skip_store_send) *out_skip_store_send = false;
+  if (out_is_resim) *out_is_resim = false;
+  if (!Active() || !fight) return false;
+
+  const mt::NetmatchView v = mt::ReadNetmatch(base + kNetmatch);
+  const uint32_t consumed = Load32(base, kNetmatch + 56u);
+  const uint32_t copy_count = Load32(base, kNetmatch + 14604u);
+  const uint32_t mode_word = Load32(base, 0x830C1B70u);
+  const bool can_step_advance = (mode_word & 0x80000001u) == 0u && copy_count == 1u && consumed >= 1u;
+  if (v.state != 3u || !can_step_advance || v.delay < 1u) return false;
+
+  RuntimeState& s = St();
+
+  // Re-simulation pass: inject all participants' inputs for resim_next_tick, suppress local store/send.
+  {
+    bool is_resim = false;
+    uint32_t r_tick = 0;
+    uint32_t members = 0;
+    std::array<rb_core::InputBytes, rb_core::kMaxParticipants> inputs{};
+    {
+      std::lock_guard<std::mutex> lk(s.mu);
+      if (s.eng.ResimActive() && v.match_id == s.eng.MatchId()) {
+        is_resim = true;
+        r_tick = s.eng.ResimNextTick();
+        members = s.eng.MemberCount();
+        bool used_pred = false;
+        // During re-sim we always allow predicting still-missing future ticks within the target window.
+        (void)s.eng.PrepareTickInputs(r_tick, /*allow_predict=*/true, inputs, &used_pred);
+      }
+    }
+    if (is_resim) {
+      InjectTickInputs(base, members, r_tick, inputs);
+      if (out_skip_store_send) *out_skip_store_send = true;
+      if (out_is_resim) *out_is_resim = true;
+      return true;
+    }
+  }
+
+  if (v.end_armed != 0u) return false;
+
+  const uint32_t next_tick = v.tick + 1u;
+  const uint32_t send_tick = next_tick + v.delay;
+
+  // Live fight pass: pre-send local input for next_tick + delay (if not already sent before a rollback),
+  // and record its exact 28 bytes into our 128-tick history.
+  bool already_sent = false;
+  uint32_t local_idx = 0;
+  uint32_t members = 0;
+  {
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.eng.Active() || v.match_id != s.eng.MatchId()) return false;
+    local_idx = s.eng.LocalIndex();
+    members = s.eng.MemberCount();
+    already_sent = send_tick <= s.eng.LocalSentMaxTick();
+  }
+
+  if (!already_sent) {
+    struct Restore {
+      ::PPCContext& ctx;
+      ::PPCContext saved;
+      uint32_t host;
+      ~Restore() {
+        ctx = saved;
+        ctx.fpscr.SetCSR(host);
+      }
+    } restore{ctx, ctx, ctx.fpscr.GetCSR()};
+    const uint32_t saved_tick = Load32(base, kNetmatch + 64u);
+    const uint32_t saved_written = Load32(base, kNetmatch + 60u);
+    Store32(base, kNetmatch + 64u, next_tick);
+    Store32(base, kNetmatch + 60u, 0u);
+    ctx.r3.u64 = kNetmatch;
+    ctx.r4.u64 = pad_buttons;
+    ctx.r5.u64 = pad_floats_addr;
+    __imp__sub_8242F270(ctx, base);
+    // Read back the exact 28 bytes DOA4 packed for send_tick so our 128-tick store is bit-exact.
+    rb_core::InputBytes packed{};
+    const uint32_t local_slot_addr = kInputRing + local_idx * kRingPlayerStride + (send_tick & 0x1Fu) * kRingSlotStride;
+    std::memcpy(packed.data(), base + local_slot_addr, rb_core::kInputBytes);
+    {
+      std::lock_guard<std::mutex> lk(s.mu);
+      s.eng.RecordLocalInput(send_tick, packed);
+    }
+    ctx.r3.u64 = kNetmatch;
+    ctx.r4.u64 = send_tick & 0x1Fu;
+    __imp__sub_8242F368(ctx, base);
+    Store32(base, kNetmatch + 64u, saved_tick);
+    Store32(base, kNetmatch + 60u, saved_written);
+  }
+
+  // Drain any freshly arrived remote inputs before deciding whether to predict.
+  {
+    std::lock_guard<std::mutex> lk(s.mu);
+    DrainCarrierInputsLocked(s, v.match_id);
+  }
+
+  // Determine whether speculative prediction is allowed on this tick.
+  const uint8_t fight_state = base[doa4::unlocked_fps::kFightStateAddr];
+  const uint8_t fight_phase = base[doa4::unlocked_fps::kFightPhaseAddr];
+  const bool async_load = doa4::np::det::AsyncLoadActive(base);
+  bool allow_predict = false;
+  if (v.tick >= 10u && doa4::np::rules::RollbackPredictionAllowed(fight_state, fight_phase, async_load)) {
+    uint32_t epoch = 0;
+    uint32_t confirmed = 0;
+    bool fallback = false;
+    {
+      std::lock_guard<std::mutex> lk(s.mu);
+      epoch = s.eng.Epoch();
+      confirmed = s.eng.ConfirmedTick();
+      fallback = s.eng.RoundFallback();
+    }
+    if (!fallback) {
+      const int64_t cur_cut = rb_core::MakeCutKey(epoch, v.tick);
+      const int64_t old_cut = rb_core::MakeCutKey(epoch, confirmed);
+      const bool cur_ok = doa4::rb::CanRollbackToRpoCut(cur_cut);
+      const bool old_ok = (old_cut >= cur_cut) || doa4::rb::CanRollbackToRpoCut(old_cut);
+      allow_predict = cur_ok && old_ok;
+    }
+  }
+
+  std::array<rb_core::InputBytes, rb_core::kMaxParticipants> inputs{};
+  bool used_pred = false;
+  rb_core::StepDecision decision = rb_core::StepDecision::kWaitLockstep;
+  {
+    std::lock_guard<std::mutex> lk(s.mu);
+    decision = s.eng.PrepareTickInputs(next_tick, allow_predict, inputs, &used_pred);
+  }
+
+  if (decision == rb_core::StepDecision::kAdvanceReal || decision == rb_core::StepDecision::kAdvancePredicted) {
+    InjectTickInputs(base, members, next_tick, inputs);
+    if (out_skip_store_send) *out_skip_store_send = true;
+    return true;
+  }
+
+  // kWaitLockstep: local input was ALREADY pre-sent above, so tell caller to skip duplicate store/send
+  // while letting existing WaitForOthers lockstep wait run cleanly!
+  if (out_skip_store_send) *out_skip_store_send = true;
+  return false;
+}
+
+void OnMatchStepPost(uint8_t* base, bool is_resim) {
+  if (!Active()) return;
+  const uint32_t tick_after = Load32(base, kNetmatch + mt::kNmTick);
+  RuntimeState& s = St();
+  std::lock_guard<std::mutex> lk(s.mu);
+  if (is_resim) {
+    s.eng.CompleteResimTick();
+    if (!s.eng.ResimActive()) {
+      g_resim_active.store(false, std::memory_order_release);
+    }
+  } else {
+    s.eng.NoteTickAdvanced(tick_after);
+  }
+}
+
+}  // namespace doa4::rpo::rollback
+
+#endif  // defined(DOA4_ROLLBACK)

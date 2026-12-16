@@ -56,8 +56,9 @@
 #include <rex/ppc/hook.h>
 
 #include "../doa4_sdk.h"
+#include "../doa4_unlocked_fps.h"
 
-#include "../net/np_rules.h"  // RoomAutoDelay (the delay rule's A)
+#include "../net/np_rules.h"  // RoomAutoDelay / RollbackDelayFromRtt (the delay rule's A)
 #include "rp_hash.h"
 #include "rp_net.h"
 #include "rpo_addr.h"   // NumberOfXuid
@@ -138,7 +139,21 @@ std::optional<int> AutoPick(uint8_t* base, uint32_t participants) {
   const std::optional<uint32_t> largest =
       delay::LargestPing(participants, std::span<const uint64_t>(ids), doa4::rpo::NumberOfXuid, ping_of);
   if (!largest) return std::nullopt;
-  return doa4::np::rules::RoomAutoDelay(static_cast<int>(*largest));  // ms is at most live::kMaxPingMs (65535)
+  const bool fight_scene = base[doa4::unlocked_fps::kSceneStateAddr] == doa4::unlocked_fps::kSceneFight;
+  bool all_rollback = doa4::rpo::live::LocalRollbackWindow() > 0u;
+  if (all_rollback && fight_scene) {
+    const uint32_t n = std::min<uint32_t>(participants, doa4::rpo::match::kNmMaxIds);
+    for (uint32_t i = 1; i < n; ++i) {
+      const std::optional<uint32_t> num = doa4::rpo::NumberOfXuid(ids[i]);
+      if (!num || doa4::rpo::live::PeerRollbackWindow(*num) == 0u) {
+        all_rollback = false;
+        break;
+      }
+    }
+  }
+  const int room_auto = doa4::np::rules::RoomAutoDelay(static_cast<int>(*largest));
+  const int rb_auto = doa4::np::rules::RollbackDelayFromRtt(static_cast<int>(*largest));
+  return delay::PickAutoDelay(fight_scene, all_rollback, room_auto, rb_auto);
 }
 
 // A new ready phase starts after each sub_824302F8 return.

@@ -202,29 +202,31 @@ void TestWindowCapAndResendHistory128() {
 void TestFourPlayerTagConfirmedTick() {
   RollbackEngine eng;
   const uint64_t xuids[4] = {0x10, 0x20, 0x30, 0x40};
-  eng.SyncMatch(0xDD01, 3, 4, xuids, 1, 2, 8);  // local is index 1 (0x20)
+  eng.SyncMatch(0xDD01, 3, 4, xuids, 1, 2, 8);  // delay=2 -> tick 1 pre-confirmed neutral (match_InitPeerMask)
+  CHECK(eng.ConfirmedTick() == 1);
 
-  eng.RecordLocalInput(1, MakeInput(0x20));
-  eng.OnRemoteInput(0xDD01, 0x10, 1, MakeInput(0x10));
-  eng.OnRemoteInput(0xDD01, 0x30, 1, MakeInput(0x30));
-  CHECK(eng.ConfirmedTick() == 0);  // 0x40 still missing!
+  // Tick 2: first real wire frame for delay=2.
+  eng.RecordLocalInput(2, MakeInput(0x20));
+  eng.OnRemoteInput(0xDD01, 0x10, 2, MakeInput(0x10));
+  eng.OnRemoteInput(0xDD01, 0x30, 2, MakeInput(0x30));
+  CHECK(eng.ConfirmedTick() == 1);  // 0x40 still missing for tick 2!
 
   std::array<InputBytes, kMaxParticipants> out{};
   bool pred = false;
-  CHECK(eng.PrepareTickInputs(1, true, out, &pred) == StepDecision::kAdvancePredicted);
+  CHECK(eng.PrepareTickInputs(2, true, out, &pred) == StepDecision::kAdvancePredicted);
   CHECK(pred);
   CHECK(out[0] == MakeInput(0x10));
   CHECK(out[1] == MakeInput(0x20));
   CHECK(out[2] == MakeInput(0x30));
   CHECK(out[3] == InputBytes{});  // neutral prediction for 0x40
 
-  // Now 0x40 arrives with non-zero -> misprediction on tick 1, confirmed advances to 1.
-  eng.OnRemoteInput(0xDD01, 0x40, 1, MakeInput(0x40));
-  CHECK(eng.ConfirmedTick() == 1);
-  const auto plan = eng.CheckRollback(1);
+  // Now 0x40 arrives with non-zero -> misprediction on tick 2, confirmed advances to 2.
+  eng.OnRemoteInput(0xDD01, 0x40, 2, MakeInput(0x40));
+  CHECK(eng.ConfirmedTick() == 2);
+  const auto plan = eng.CheckRollback(2);
   CHECK(plan.has_value());
-  CHECK(plan->load_cut_tick == 0);
-  CHECK(plan->first_resim_tick == 1);
+  CHECK(plan->load_cut_tick == 1);
+  CHECK(plan->first_resim_tick == 2);
   CHECK(plan->depth == 1);
 }
 

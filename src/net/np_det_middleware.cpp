@@ -53,6 +53,7 @@
 #include "rollback/rb_announce.h"
 #include "rollback/rb_wait.h"
 #if defined(DOA4_ROLLBACK)
+#include "../retail/rpo_rollback_runtime.h"
 #include "np_rollback_glue.h"  // T18b: rung 2's audio units, slow-motion refusals and SDK audio values
 #endif
 
@@ -709,7 +710,13 @@ REX_HOOK_RAW(sub_824F1360) {
   }
   g_limiter_pending = extra;  // granted at the poll loop's start read (sub_824F0C60 hook)
   g_limiter_n = 0;
+#if defined(DOA4_ROLLBACK)
+  if ((On(kAudio) || doa4::rpo::rollback::ResimActive()) && IsMainThread()) {
+    g_limiter_n = rex::memory::load_and_swap<uint32_t>(base + kExtraVblanksWord);
+  }
+#else
   if (On(kAudio) && IsMainThread()) g_limiter_n = rex::memory::load_and_swap<uint32_t>(base + kExtraVblanksWord);
+#endif
   __imp__sub_824F1360(ctx, base);
   g_limiter_pending = 0;
   g_limiter_sched = false;
@@ -729,11 +736,11 @@ REX_HOOK_RAW(sub_824F0C60) {
     }
     if (g_limiter_pending) {
 #if defined(DOA4_ROLLBACK)
-      // T19 Step 6a (ledger R430 (2)): while rung 2's re-run hold is armed (from the load to the re-run's F + 8
-      // boundary) the slow-motion grant is held too: pending dropped, nothing granted, the held grant counted.
-      if (doa4::rb::rewind::TheHold().Armed()) {
+      // T19 Step 6a (ledger R430 (2)): while rung 2's re-run hold or RPO rollback re-sim is active,
+      // the slow-motion grant is held too: pending dropped, nothing granted.
+      if (doa4::rb::rewind::TheHold().Armed() || doa4::rpo::rollback::ResimActive()) {
         g_limiter_pending = 0;
-        doa4::rb::rewind::TheHold().NoteLimiter();
+        if (doa4::rb::rewind::TheHold().Armed()) doa4::rb::rewind::TheHold().NoteLimiter();
       } else {
         g_extra_vblanks += g_limiter_pending;
         rex_audio_advance(AudioUnitsToCallbacks(g_limiter_pending), 0);
@@ -750,7 +757,7 @@ REX_HOOK_RAW(sub_824F0C60) {
     __imp__sub_824F0C60(ctx, base);
     if (!g_sched_off) {
 #if defined(DOA4_ROLLBACK)
-      if (doa4::rb::rewind::TheHold().Armed()) {
+      if (doa4::rb::rewind::TheHold().Armed() || doa4::rpo::rollback::ResimActive()) {
         // Rollback re-simulation: release slow-motion poll immediately without advancing real-time pacing state.
         g_limiter_start = ctx.r3.u32;
         g_limiter_sched = true;
@@ -783,7 +790,7 @@ REX_HOOK_RAW(sub_824F0C60) {
     const auto now = SteadyClock::now();
     bool ready = now >= g_sched_point;
 #if defined(DOA4_ROLLBACK)
-    if (doa4::rb::rewind::TheHold().Armed()) ready = true;
+    if (doa4::rb::rewind::TheHold().Armed() || doa4::rpo::rollback::ResimActive()) ready = true;
 #endif
     if (ready) {
       const uint32_t word = rex::memory::load_and_swap<uint32_t>(base + kExtraVblanksWord);
@@ -799,6 +806,9 @@ REX_HOOK_RAW(sub_824F0C60) {
     return;
   }
   __imp__sub_824F0C60(ctx, base);
+#if defined(DOA4_ROLLBACK)
+  if (doa4::rpo::rollback::ResimActive()) return;
+#endif
   if (lr == kLimiterPollLr && !g_limiter_sched && IsMainThread() && doa4_idle_waits_on()) {
     std::this_thread::sleep_for(std::chrono::microseconds(500));
   }

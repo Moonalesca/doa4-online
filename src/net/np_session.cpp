@@ -83,6 +83,7 @@
 #include "../doa4_update_notice.h"
 #include "../retail/rp_hash.h"
 #include "../retail/rp_switch.h"
+#include "../retail/rpo_rollback_runtime.h"
 #include "np_core.h"
 #include "np_start_rules.h"
 #include "np_title_mask.h"
@@ -3565,6 +3566,13 @@ void NoteRbD3dSlot(uint32_t slot_va) { RecordRbD3dSlot(slot_va); }
 
 bool RbSfxActive() { return g_rb_sfx_active.load(std::memory_order_acquire); }
 uint32_t RbCurrentFrame() { return g_rb_current_frame.load(std::memory_order_acquire); }
+void SetRbSfxState(bool active, uint32_t frame) {
+  g_rb_current_frame.store(frame, std::memory_order_release);
+  g_rb_sfx_active.store(active, std::memory_order_release);
+}
+void CancelRbPhantomSfx(::PPCContext& ctx, uint8_t* base, const std::vector<int32_t>& handles) {
+  CancelPhantomSfx(ctx, base, handles);
+}
 bool TakeRbSceneDiscontinuity() {
   State& s = S();
   const bool d = s.rb_scene_discontinuity || s.rb_discard_active;
@@ -3586,11 +3594,19 @@ REX_HOOK_RAW(sub_824F4498) {
   // Free Camera frame-head step: checks offline scene eligibility, applies pause/time-scale/audio, restores on exit.
   doa4::freecam::runtime::OnFrameHead(ctx, base);
   doa4::intro_skip::CountFrame();  // the movie log's frame clock (doa4_intro_skip.h), host-only
-  doa4::rp::OnFrame(base);  // the retail proof (rp_switch.h): the log's 600-frame flush and the stand-in's step
-  // The language code's frame step (doa4_language_hooks.h): every frame, in a session or not, before the frame's hash.
-  doa4::language::OnFrame(base);
-  doa4::age_sync::OnFrame(base);
-  if (doa4::np::Active()) doa4::np::OnFrame(ctx, base);
+#if defined(DOA4_ROLLBACK)
+  const doa4::rpo::rollback::FrameHeadAction rpo_rb_action = doa4::rpo::rollback::OnFrameHead(ctx, base);
+#else
+  const doa4::rpo::rollback::FrameHeadAction rpo_rb_action = doa4::rpo::rollback::FrameHeadAction::kInactive;
+#endif
+  const bool rpo_rb_skip = rpo_rb_action == doa4::rpo::rollback::FrameHeadAction::kSkipRecordAndRp;
+  if (!rpo_rb_skip) {
+    doa4::rp::OnFrame(base);  // the retail proof (rp_switch.h): the log's 600-frame flush and the stand-in's step
+    // The language code's frame step (doa4_language_hooks.h): every frame, in a session or not, before the frame's hash.
+    doa4::language::OnFrame(base);
+    doa4::age_sync::OnFrame(base);
+    if (doa4::np::Active()) doa4::np::OnFrame(ctx, base);
+  }
   // Task 8: feed the unlocked frame rate scene gate from Ghidra-verified guest state AFTER np::OnFrame so any rollback
   // load sees post-rollback state and signals a scene discontinuity (prevents 120/240 FPS extrapolating across a
   // rollback teleport; auto-resumes after 2 clean swaps). Zero cost at rate 60.
@@ -3608,7 +3624,7 @@ REX_HOOK_RAW(sub_824F4498) {
     ss.freecam_active = doa4::freecam::runtime::Active();
     bool allows = doa4::unlocked_fps::SceneAllowsUnlocked(ss);
 #if defined(DOA4_ROLLBACK)
-    if (doa4::np::TakeRbSceneDiscontinuity()) allows = false;
+    if (doa4::np::TakeRbSceneDiscontinuity() || doa4::rpo::rollback::TakeSceneDiscontinuity()) allows = false;
 #endif
     if (rex::gpu::unlocked::Instrumented()) {
       static uint64_t prev_sig = UINT64_MAX;
@@ -3630,15 +3646,18 @@ REX_HOOK_RAW(sub_824F4498) {
     doa4::lagtrace::OnFrameNpDone(doa4::np::Active() ? int64_t(doa4::np::CurrentFrame()) : -1);
   }
 #if defined(DOA4_ROLLBACK)
-  if (!doa4::np::TakeOnlineRollbackCutDone()) {
+  const bool np_cut_done = doa4::np::TakeOnlineRollbackCutDone();
+  if (!np_cut_done && rpo_rb_action == doa4::rpo::rollback::FrameHeadAction::kInactive) {
     doa4::rb::ListFrame(ctx, base);  // T11 (J11), T15 (K1): the saved list's drain, then the driver's cut, main thread
   }
 #endif
   __imp__sub_824F4498(ctx, base);
   if (doa4::lagtrace::On()) doa4::lagtrace::OnFrameFnDone();
   // The frame function stores the host-timed GPU frame time into 0x831008E8 / 0x831008E4, which the
-  // game reads (HoldFrameTiming): in a session they hold a 60 fps frame's values.
-  if (doa4::np::Active() && doa4::np::det::On(doa4::np::det::kClock)) doa4::np::HoldFrameTiming(base);
+  // game reads (HoldFrameTiming): in a session (or RPO rollback fight) they hold a 60 fps frame's values.
+  if ((doa4::np::Active() && doa4::np::det::On(doa4::np::det::kClock)) || doa4::rpo::rollback::Active()) {
+    doa4::np::HoldFrameTiming(base);
+  }
 }
 
 // MODE SELECT's DOA ONLINE item (the game's Xbox Live mode, which soft-locks on PC): while its caption is on screen the

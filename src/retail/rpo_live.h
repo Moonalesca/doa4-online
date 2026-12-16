@@ -716,6 +716,13 @@ void SetBoardTest(std::string_view value);
 bool SendReadyPacket(uint64_t to_xuid, std::span<const uint8_t> bytes);
 void SetReadyPacketSink(std::function<void(uint32_t from, std::span<const uint8_t> payload)> sink);
 
+// Lobby rollback capability signaling (0xFFB3 on chan 0; rpo_rollback.h): advertises this peer's
+// rollback window (0..8) to other room members and reads each remote member's advertised window.
+void SetLocalRollbackWindow(uint8_t window);
+uint8_t LocalRollbackWindow();
+uint8_t PeerRollbackWindow(uint32_t number);
+void BroadcastRbCap(std::span<const uint8_t> bytes);
+
 // Server promos: thread-safe accessors over PromoState populated via ClientConfig::on_promos and reset on
 // ResetForTest() / AtPostSetup(). CompletePromoPopup and CompletePromoLobby mark the stage claimed locally and
 // dispatch ClaimPromo through the live client (outside the promos mutex).

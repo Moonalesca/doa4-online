@@ -40,6 +40,9 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
+
+struct PPCContext;
 
 #include "../doa4_guest.h"
 #include "../doa4_photo.h"
@@ -208,5 +211,10 @@ void LogLine(const std::string& line);  // np_log.txt and the game log
 // The title mask's latch (np_title_mask.h): the 2D sprite hook hands it every submission with its draw bit. Does
 // nothing outside an np session.
 void NoteTitleMaskSprite(uint32_t sprite, bool visible);
+#if defined(DOA4_ROLLBACK)
+// Shared rb_sfx controls for DOA ONLINE lobby rollback (rpo_rollback_runtime.cpp).
+void SetRbSfxState(bool active, uint32_t frame);
+void CancelRbPhantomSfx(::PPCContext& ctx, uint8_t* base, const std::vector<int32_t>& handles);
+#endif
 
 }  // namespace doa4::np

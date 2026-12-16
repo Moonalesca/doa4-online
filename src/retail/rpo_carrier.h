@@ -174,6 +174,9 @@ struct CarrierConfig {
   // Post-match ready-up peer signal (0xFFB2, rpo_ready.h): called on the carrier I/O thread when a chan 0
   // datagram starts with 0xFFB2 (never enters DOA4's inbound ring). Must not call back into Carrier.
   std::function<void(uint32_t from, std::span<const uint8_t> payload)> on_ready;
+  // Lobby rollback capability peer signal (0xFFB3, rpo_rollback.h): called on the carrier I/O thread when a chan 0
+  // datagram starts with 0xFFB3 (never enters DOA4's inbound ring). Must not call back into Carrier.
+  std::function<void(uint32_t from, std::span<const uint8_t> payload)> on_rb_cap;
 };
 
 struct CarrierCounters {

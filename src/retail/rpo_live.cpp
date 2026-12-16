@@ -213,6 +213,9 @@ Process& P() {
 std::atomic<int> g_match_repeats{4};
 std::mutex g_ready_sink_mu;
 std::function<void(uint32_t, std::span<const uint8_t>)> g_ready_sink;
+std::atomic<uint8_t> g_local_rb_window{0};
+std::mutex g_peer_rb_mu;
+std::unordered_map<uint32_t, uint8_t> g_peer_rb_windows;
 
 // Match-wait Task 7 (rpo_live.h): the netmatch block SetMatchBlock gave, the refused total, and whether Recv has judged
 // a datagram against the block yet
@@ -581,6 +584,13 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
         }
         if (sink) sink(from, payload);
       };
+      c.on_rb_cap = [](uint32_t from, std::span<const uint8_t> payload) {
+        if (payload.size() >= 8 && payload.size() < 21 && payload[0] == 0xFFu && payload[1] == 0xB3u &&
+            payload[2] == 0x52u && payload[3] == 1u && payload[4] <= 8u) {
+          std::lock_guard<std::mutex> l(g_peer_rb_mu);
+          g_peer_rb_windows[from] = payload[4];
+        }
+      };
       p.carrier_loopback = ip[0] == 127;
       if (!p.carrier) p.carrier = new Carrier;
       p.carrier->Start(c, log);
@@ -744,6 +754,11 @@ void ResetForTest() {
     std::lock_guard<std::mutex> l(g_ready_sink_mu);
     g_ready_sink = {};
   }
+  {
+    std::lock_guard<std::mutex> l(g_peer_rb_mu);
+    g_peer_rb_windows.clear();
+  }
+  g_local_rb_window.store(0, std::memory_order_relaxed);
   {
     std::lock_guard<std::mutex> l(g_end_ack_mu);
     g_end_ack_dropper = {};
@@ -1006,6 +1021,10 @@ void EndRoomLocked(Rooms& r, uint64_t sid) {
   r.member_catalogs.clear();
   r.bad_catalog_logged.clear();
   r.joined.reset();  // Task 15
+  {
+    std::lock_guard<std::mutex> l(g_peer_rb_mu);
+    g_peer_rb_windows.clear();
+  }
 }
 
 // Task 21 (rpo_costume_gate.h): the gate's events, each under mu (fix round 2, review F3: so a leave or delete of the
@@ -2491,6 +2510,31 @@ bool SendReadyPacket(uint64_t to_xuid, std::span<const uint8_t> bytes) {
 void SetReadyPacketSink(std::function<void(uint32_t from, std::span<const uint8_t> payload)> sink) {
   std::lock_guard<std::mutex> l(g_ready_sink_mu);
   g_ready_sink = std::move(sink);
+}
+
+void SetLocalRollbackWindow(uint8_t window) {
+  g_local_rb_window.store(window > 8u ? 8u : window, std::memory_order_relaxed);
+}
+
+uint8_t LocalRollbackWindow() { return g_local_rb_window.load(std::memory_order_relaxed); }
+
+uint8_t PeerRollbackWindow(uint32_t number) {
+  std::lock_guard<std::mutex> l(g_peer_rb_mu);
+  const auto it = g_peer_rb_windows.find(number);
+  return it != g_peer_rb_windows.end() ? it->second : 0u;
+}
+
+void BroadcastRbCap(std::span<const uint8_t> bytes) {
+  Carrier* k = TheCarrier();
+  if (!k) return;
+  const std::optional<wire::Members> m = CurrentMembers();
+  if (!m) return;
+  const uint32_t self = Number();
+  for (const auto& mb : m->members) {
+    if (mb.number != 0 && mb.number != self) {
+      k->SendFromGame(mb.number, bytes);
+    }
+  }
 }
 
 // ======== Stats through the server (Task 16a; rpo_live.h) ========

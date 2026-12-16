@@ -486,6 +486,11 @@ RbLoad LoadFrame(uint32_t frame);
 bool CanRollbackToNpFrame(int64_t target_np, std::string* why = nullptr);
 RbLoad LoadNpFrame(::PPCContext& ctx, uint8_t* base, uint32_t target_np, uint32_t current_np,
                    const doa4::np::FrameInput& target_input, bool discard_gpu, std::string* why = nullptr);
+// DOA ONLINE lobby rollback helpers: same savestate/host checks & restores as LoadNpFrame, without requiring
+// np::Active() or rex_audio_lockstep (audio check runs only when lockstep audio is active). Main guest thread only.
+bool CanRollbackToRpoCut(int64_t target_cut_key, std::string* why = nullptr);
+RbLoad LoadRpoCut(::PPCContext& ctx, uint8_t* base, int64_t target_cut_key, int64_t current_cut_key, bool discard_gpu,
+                  std::string* why = nullptr);
 // The close sequence (K3, P6): the rollback exe's window listener (dead_or_alive_4_app.h RbCloseListener, put ahead of
 // rex::ReXApp's OnClosing and its TerminateTitle; R216) and OnShutdown's first rollback step. UI thread only; idempotent.
 void Close();

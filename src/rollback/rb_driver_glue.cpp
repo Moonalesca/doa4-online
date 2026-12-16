@@ -63,6 +63,7 @@
 #include "net/np_rollback_glue.h"
 #include "net/np_rules.h"
 #include "net/np_session.h"
+#include "retail/rpo_rollback_runtime.h"
 
 extern "C" {
 REX_EXTERN(__imp__sub_829BBCF0);
@@ -452,7 +453,9 @@ void CloseSpeculativeAdxf(::PPCContext& ctx, uint8_t* base, uint32_t handle) {
 
 void DriverCut(::PPCContext& ctx, uint8_t* base) {
   const bool fight = base[kFightState] == 2;
-  const int64_t np_frame = doa4::np::Active() ? int64_t(doa4::np::CurrentFrame()) : -1;
+  const int64_t np_frame = doa4::rpo::rollback::Active() ? doa4::rpo::rollback::CurrentCutKey()
+                           : doa4::np::Active()          ? int64_t(doa4::np::CurrentFrame())
+                                                         : -1;
   // T15g fix 1 F3: the evidence C-M1 asked for: cuts whose cached MXCSR differs from the previous cut's (every cut, in
   // a fight or not), printed as csr_changed= on "[rb] totals". Main guest thread only (the frame hook), so plain statics.
   static uint32_t prev_csr = 0;
@@ -550,6 +553,95 @@ RbLoad LoadNpFrame(::PPCContext& ctx, uint8_t* base, uint32_t target_np, uint32_
       CloseSpeculativeAdxf(ctx, base, pre_load_adxf);
       REXLOG_INFO("[rb] closed speculative CRI ADXF handle 0x{:08X} on rollback {} -> {} (restored=0x{:08X})",
                   pre_load_adxf, current_np, target_np, post_load_adxf);
+    }
+  }
+  if (r != RbLoad::kOk && why != nullptr && why->empty()) {
+    *why = RbLoadName(r);
+  }
+  return r;
+}
+
+bool CanRollbackToRpoCut(int64_t target_cut_key, std::string* why) {
+  auto fail = [&](const std::string& w) {
+    if (why != nullptr) *why = w;
+    return false;
+  };
+  if (target_cut_key < 0) return fail("invalid cut key");
+  Driver& d = TheDriver();
+  if (!d.Started() || d.Closing() || d.Dead()) return fail("driver not ready");
+  const uint32_t save_frame = d.SaveOfNpFrame(target_cut_key);
+  if (save_frame == 0) return fail("not in ring");
+  if (!rex::savestate::CanLoad(save_frame)) return fail("savestate not loadable");
+  const HostSnap* const snap = TheHostRing().FindByNp(target_cut_key);
+  if (snap == nullptr) return fail("no host snap");
+  if (!snap->valid) return fail(snap->invalid_why.empty() ? "invalid host snap" : snap->invalid_why);
+  if (snap->save_frame != save_frame) return fail("host snap frame mismatch");
+  const rewind::ClockResult cr = rewind::TheClocks().Check(snap->clocks);
+  if (cr.status != rewind::ClockStatus::kOk) {
+    return fail(std::string("clocks: ") + rewind::ClockStatusName(cr.status));
+  }
+  if (doa4::np::det::ExtraVblanks() != 0) return fail("extra vblanks pending");
+  if (doa4::np::det::LimiterPending() != 0) return fail("limiter pending");
+  rewind::AudioSnap audio_now;
+  if (doa4::np::det::AudioGet(&audio_now) && audio_now.done != audio_now.budget) {
+    return fail("audio callback pending");
+  }
+  uint32_t device_now = 0;
+  if (!SaveViewCommitted(judge::kD3dDevicePtr, 4) || !SaveViewReadBe32(judge::kD3dDevicePtr, &device_now)) {
+    return fail("device unreadable");
+  }
+  if (!rung2::DeviceInRange(device_now) || device_now != snap->device) return fail("device moved");
+  if (!SaveViewCommitted(device_now + rung2::kDeclOffset, 4)) return fail("device decl uncommitted");
+  return true;
+}
+
+RbLoad LoadRpoCut(::PPCContext& ctx, uint8_t* base, int64_t target_cut_key, int64_t current_cut_key, bool discard_gpu,
+                  std::string* why) {
+  if (!CanRollbackToRpoCut(target_cut_key, why)) {
+    return RbLoad::kNotLoadable;
+  }
+  const HostSnap* const snap_ptr = TheHostRing().FindByNp(target_cut_key);
+  if (snap_ptr == nullptr) {
+    if (why != nullptr) *why = "no host snap";
+    return RbLoad::kNotLoadable;
+  }
+  const uint32_t pre_load_adxf =
+      (base != nullptr) ? rex::memory::load_and_swap<uint32_t>(base + doa4::np::rules::kAsyncReaderHandleAddr) : 0u;
+  const HostSnap snap = *snap_ptr;
+  struct ApplyCtx {
+    const HostSnap* snap;
+    int64_t target_cut_key;
+    bool discard_gpu;
+  } apply{&snap, target_cut_key, discard_gpu};
+  auto apply_fn = [](void* u) -> bool {
+    const auto* a = static_cast<const ApplyCtx*>(u);
+    const HostSnap& s = *a->snap;
+    if (rewind::TheClocks().Restore(s.clocks).status != rewind::ClockStatus::kOk) return false;
+    if (!doa4::np::det::CountersSet(s.counters.data(), doa4::np::det::kGlueCounterCount)) return false;
+    doa4::np::det::SeedsSet(s.seeds);
+    doa4::np::PauseResetSet(s.pause_reset);
+    doa4::alpha_colours::RestoreTrailState(s.alpha_trail);
+    if (!SaveViewWriteChecked(s.device + rung2::kDeclOffset, s.decl, 4)) return false;
+    if (!SaveViewWriteChecked(rung2::kD3dPresentCount, s.d3d, 4) ||
+        !SaveViewWriteChecked(rung2::kD3dRing1Index, s.d3d + 4, 8) ||
+        !SaveViewWriteChecked(rung2::kD3dRing1Slots, s.d3d_ring1_slots, rung2::kD3dRing1SlotsBytes) ||
+        !SaveViewWriteChecked(rung2::kD3dRing2Index, s.d3d + 12, 8)) {
+      return false;
+    }
+    TheHostRing().PruneAfter(a->target_cut_key);
+    if (a->discard_gpu) {
+      rex::savestate::BeginGpuDiscard();
+    }
+    return true;
+  };
+  const RbLoad r = TheDriver().LoadCut(&ctx, sizeof ctx, snap.save_frame, apply_fn, &apply);
+  if (r == RbLoad::kOk && base != nullptr) {
+    const uint32_t post_load_adxf =
+        rex::memory::load_and_swap<uint32_t>(base + doa4::np::rules::kAsyncReaderHandleAddr);
+    if (doa4::np::rules::ShouldCloseSpeculativeAdxf(pre_load_adxf, post_load_adxf)) {
+      CloseSpeculativeAdxf(ctx, base, pre_load_adxf);
+      REXLOG_INFO("[rb] closed speculative CRI ADXF handle 0x{:08X} on RPO rollback {} -> {} (restored=0x{:08X})",
+                  pre_load_adxf, current_cut_key, target_cut_key, post_load_adxf);
     }
   }
   if (r != RbLoad::kOk && why != nullptr && why->empty()) {

@@ -276,6 +276,11 @@ struct Carrier::Impl {
       if (cfg.on_ready) cfg.on_ready(from, payload);
       return false;
     }
+    // Lobby rollback capability peer signal (0xFFB3, rpo_rollback.h): never enters DOA4's inbound ring.
+    if (payload.size() >= 2 && payload[0] == 0xFFu && payload[1] == 0xB3u) {
+      if (cfg.on_rb_cap) cfg.on_rb_cap(from, payload);
+      return false;
+    }
     bool primary_in = false, raised = false;
     if (!match::IsBundle(payload)) {
       std::lock_guard<std::mutex> l(in_mu);

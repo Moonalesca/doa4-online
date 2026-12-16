@@ -217,7 +217,8 @@ SWITCH_PROBLEMS = ("[doa4][RP] switch refused: ", "[doa4][RP] live_calls.log not
 # MW plan Task 6: also the network simulator's two (--sim-N and --sim-seed override them, and work under --server-run-dir);
 # Task 8b: and the end-ack drop (--drop-end-acks, the same way).
 RPO_PASS = ("DOA4_RPO_SERVER", "DOA4_RPO_KEY", "DOA4_RPO_UDP_PORT", "DOA4_RPO_ALLOW_PRIVATE", "DOA4_RPO_BLOCK_DIRECT",
-            "DOA4_RPO_BOARD_TEST", "DOA4_RPO_SIM", "DOA4_RPO_SIM_SEED", "DOA4_RPO_SIM_DROP_END_ACKS")
+            "DOA4_RPO_BOARD_TEST", "DOA4_RPO_SIM", "DOA4_RPO_SIM_SEED", "DOA4_RPO_SIM_DROP_END_ACKS",
+            "DOA4_RPO_ROLLBACK", "DOA4_RPO_ROLLBACK_WINDOW")
 # The mode line, printed once live_calls.log is open: "[doa4][RP] DOA4_RP=log: Live calls logged, nothing answered" or
 # "[doa4][RP] DOA4_RP=on: copy <i> name <NAME> dir <dir> ping <ms> poke <frame|none> stats <keep|empty> answers <file|none>".
 MODE_PREFIX = "[doa4][RP] DOA4_RP="
@@ -1192,16 +1193,28 @@ def match_problems(a, running):
     """The text rules of the match-wait options (text_problems' docstring); `running`: the copies that run."""
     p = []
     online = a.rp == "online"
-    for n in (1, 2):
+    for n in (1, 2, 3):
         value = getattr(a, f"sim_{n}", None)
         if value is None:
             continue
         if not online:
             p.append(f"--sim-{n} works only with --rp online")
         elif n not in running:
-            p.append(f"--sim-{n}: copy {n} does not run under --solo")
+            p.append(f"--sim-{n}: copy {n} does not run")
         elif not sim_ok(value):
             p.append(f"--sim-{n} {value!r} is not delay_ms,jitter_ms,loss_pct (delay and jitter 0-10000, loss 0-100)")
+    rb_on = getattr(a, "rpo_rollback", None)
+    if rb_on is not None:
+        if not online:
+            p.append("--rpo-rollback works only with --rp online")
+        elif rb_on not in ("0", "1"):
+            p.append(f"--rpo-rollback {rb_on!r} is not 0 or 1")
+    rb_win = getattr(a, "rpo_rollback_window", None)
+    if rb_win is not None:
+        if not online:
+            p.append("--rpo-rollback-window works only with --rp online")
+        elif not (re.fullmatch(r"[0-8]", rb_win)):
+            p.append(f"--rpo-rollback-window {rb_win!r} is not 0-8")
     seed = getattr(a, "sim_seed", None)
     if seed is not None:
         if not online:
@@ -2039,6 +2052,10 @@ class Run:
                 env["DOA4_RPO_SIM_SEED"] = a.sim_seed
             if getattr(a, "drop_end_acks", False):  # Task 8b
                 env["DOA4_RPO_SIM_DROP_END_ACKS"] = "1"
+            if getattr(a, "rpo_rollback", None) is not None:
+                env["DOA4_RPO_ROLLBACK"] = a.rpo_rollback
+            if getattr(a, "rpo_rollback_window", None) is not None:
+                env["DOA4_RPO_ROLLBACK_WINDOW"] = a.rpo_rollback_window
         elif a.rp:
             env.update(DOA4_RP=a.rp, DOA4_RP_INDEX=str(c.index), DOA4_RP_NAME=c.name, DOA4_RP_DIR=self.meet)
             if a.ping is not None:
@@ -2795,6 +2812,9 @@ def build_parser():
     ap.add_argument("--sim-1", help="match wait: copy 1's DOA4_RPO_SIM, delay_ms,jitter_ms,loss_pct (delay and jitter 0-10000, "
                                     "loss 0-100; --rp online; a release exe ignores it)")
     ap.add_argument("--sim-2", help="copy 2's DOA4_RPO_SIM (as --sim-1)")
+    ap.add_argument("--sim-3", help="copy 3's DOA4_RPO_SIM (as --sim-1; --copies 3)")
+    ap.add_argument("--rpo-rollback", help="every copy's DOA4_RPO_ROLLBACK (0 or 1; --rp online)")
+    ap.add_argument("--rpo-rollback-window", help="every copy's DOA4_RPO_ROLLBACK_WINDOW (0 to 8; --rp online)")
     ap.add_argument("--sim-seed", help="every copy's DOA4_RPO_SIM_SEED (0 to 999999999, no leading zero; --rp online)")
     ap.add_argument("--drop-end-acks", action="store_true",
                     help="every copy's DOA4_RPO_SIM_DROP_END_ACKS=1: each copy loses the first end acknowledgement it sends at "

@@ -657,6 +657,16 @@ static void ReadyResendClamp() {
   CHECK(dl::ClampReadyResend(0) == 0u);
 }
 
+static void RollbackAutoDelayPick() {
+  // Fight scene + all fighters rollback-capable -> uses rollback auto delay.
+  CHECK(dl::PickAutoDelay(true, true, 4, 2) == 2);
+  // Select screen (not fight scene) -> stays on lockstep RoomAutoDelay even if all support rollback.
+  CHECK(dl::PickAutoDelay(false, true, 4, 2) == 4);
+  // Mixed room (at least one fighter lacks rollback) -> stays on lockstep RoomAutoDelay even in fight scene.
+  CHECK(dl::PickAutoDelay(true, false, 4, 2) == 4);
+  CHECK(dl::PickAutoDelay(false, false, 4, 2) == 4);
+}
+
 int main() {
   LastMatchStore();  // first: before any note
   MarkRoundTrip();
@@ -678,6 +688,7 @@ int main() {
   RestoreAfterKeepsNewerValue();
   Texts();
   ReadyResendClamp();
+  RollbackAutoDelayPick();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

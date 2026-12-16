@@ -1,0 +1,45 @@
+# room_3p_rollback.scn: 3-player DOA ONLINE lobby test for Option A rollback (2 fighters + 1 spectator).
+# Run with: --rp online --server-run-dir <D> --copies 3 --server-room-cap 4
+#   --mask-1 0x0003 --mask-2 0x000c --mask-3 0x0030
+#   --userdata-1 <with_lobby> --userdata-2 <ud_clean> --userdata-3 <ud_clean> --timeout 2400
+# Copy 1 creates room; Copy 2 and Copy 3 join via QUICK MATCH; Copies 1 and 2 enter Match 1 and fight
+# with deterministic random inputs while Copy 3 spectates in the room; all 3 survive cleanly past match-end.
+1 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 710 -; 4 A; 345 -; 4 RIGHT; 350 -; 4 RIGHT; 460 -; shot; 4 A; 100 -; shot; 465 -; shot; 4 X; 100 -; shot
+2 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 1595 -; 4 A; 2025 -; shot
+3 pad 1500 -; 6 START; 150 -; 4 LEFT; 60 -; shot; 4 A; 1595 -; 4 A; 2025 -; shot
+all wait ud/online/rpo.log:rpo client: signed in 120
+1 wait ud/online/rpo.log:rooms: members 1 \( 180
+# Copy 2 searches and joins.
+2 pad 4 A; 100 -; shot; 205 -; shot
+2 wait ud/online/rpo.log:rooms: search kept [1-9] 120
+2 pad 4 A
+both wait ud/online/rpo.log:rooms: members 2 \( 60
+# Copy 3 searches and joins the same room (becomes spectator during Match 1).
+3 pad 4 A; 100 -; shot; 205 -; shot
+3 wait ud/online/rpo.log:rooms: search kept [1-9] 120
+3 pad 4 A
+all wait ud/online/rpo.log:rooms: members 3 \( 90
+# Copy 2 enters Match 1 (PLAYER 1).
+2 pad 125 -; shot; 335 -; shot; 4 START; 100 -; shot; 4 A; 100 -; shot; 160 -; shot; 4 A; 100 -; shot; 200 -; shot
+2 wait ud/online/rpo.log:NetDll_sendto 0x1 0x[0-9a-f]+ @833FC418 0xee 0x0 60
+# Copy 1 enters Match 1 (PLAYER 2).
+1 pad 264 -; shot; 104 -; shot; 390 -; shot; 4 START; 100 -; shot; 4 A; 100 -; shot; 160 -; shot; 4 A
+2 wait ud/online/rpo.log:NetDll_sendto 0x1 0x[0-9a-f]+ @833FC418 0xee 0x0 90
+# Copy 2 starts game.
+2 pad 550 -; shot; 310 -; shot; 4 DOWN; 60 -; shot; 4 A; 100 -; shot; 200 -; shot; 60 -; shot; 4 A
+both wait game.log:\[doa4\]\[F1\] start: 240
+# Character select (Copy 1 & Copy 2; Copy 3 remains spectator).
+1 pad 450 -; 4 DOWN; 122 -; shot; 4 A; shot
+2 pad 210 -; 4 LEFT; 44 -; shot; 4 LEFT; 44 -; shot; 4 DOWN; 44 -; shot; 4 DOWN; 44 -; shot; 4 A; shot
+both wait game.log:\[doa4\]\[F1\] start: 240
+# Stage select.
+1 pad 30 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 40 -; shot
+both wait out/rp_fight_hash.txt:^h 1 240 [0-9a-f] 240
+# Fight with deterministic active combat inputs while Copy 3 spectates and snaps periodic shots.
+1 pad random 1200 55 0; shot
+2 pad random 1200 56 0; shot
+3 pad 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot
+both wait out/rp_fight_hash.txt:^match-end 1 winner= 480
+all pad 600 -; shot
+all frames 720
+all quit

@@ -335,6 +335,7 @@ struct Rig {
   std::array<uint8_t, 16> cookie{};
   // Match-wait Task 4: set before Up (empty = the carrier's defaults: K 4, no simulator)
   std::function<int()> repeats;
+  std::function<void(uint32_t, std::span<const uint8_t>)> on_rb_cap;
   std::string sim;
   // Task 24b: the direct tests pass allow_private (loopback members usable), block_direct, their own number and a log
   // of their own (each carrier's log is grepped on its own: a carrier's start line names its own port, which is another
@@ -349,6 +350,7 @@ struct Rig {
     c.allow_private = allow_private;
     c.block_direct = block_direct;
     c.repeats = repeats;
+    c.on_rb_cap = on_rb_cap;
     c.sim = sim;
     c.now_ms = [this] {
       ++reads;
@@ -3548,6 +3550,28 @@ int main() {
   MemberAndServerSilenceMs();
   SpectatorStaggeredResend();
   SymmetricNatPeerPortLearned();
+  {
+    // 0xFFB3 RB_CAP packet intercepted via on_rb_cap and never delivered to DOA4's inbound game ring.
+    Rig r;
+    std::atomic<uint32_t> cap_from{0};
+    std::atomic<uint8_t> cap_win{0};
+    std::atomic<int> cap_calls{0};
+    r.on_rb_cap = [&](uint32_t from, std::span<const uint8_t> payload) {
+      cap_from.store(from);
+      if (payload.size() >= 5) cap_win.store(payload[4]);
+      cap_calls.fetch_add(1);
+    };
+    const wire::Token tok = Tok(0xB3);
+    CHECK(MwUp(r, tok));
+    const Bytes cap_pkt = {0xFFu, 0xB3u, 0x52u, 1u, 8u, 0u, 0u, 0u};
+    r.To(RelayB(tok, kMwFrom, kMe, 0, cap_pkt));
+    CHECK(W([&] { return cap_calls.load() == 1; }));
+    CHECK(cap_from.load() == kMwFrom && cap_win.load() == 8u);
+    Bytes d;
+    uint32_t from = 0;
+    CHECK(!r.car.RecvForGame(&d, &from));
+    r.car.Stop();
+  }
   // a session whose fake port is known, for the grep (the HELLO_OK port 54321 is in every Rig's answers)
   std::vector<uint16_t> ports = {54321};
   {

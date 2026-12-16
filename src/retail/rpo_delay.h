@@ -199,6 +199,10 @@ std::string AlertLine(uint32_t delay);
 // 1 <= delay <= 10 (the game's own range).
 bool DelayInRange(uint32_t delay);
 
+// Auto delay selection: uses rollback auto delay only on fight scenes when every participant supports rollback;
+// select screens and mixed lockstep rooms keep RoomAutoDelay.
+int PickAutoDelay(bool fight_scene, bool all_rollback, int room_auto_delay, int rb_auto_delay);
+
 // The last match's delay, for the menu: 0 = none.
 void NoteMatchDelay(uint32_t frames);
 std::optional<uint32_t> LastMatchDelay();
