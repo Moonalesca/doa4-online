@@ -384,6 +384,50 @@ void TestCanonicalizeTrackedD3dSlots() {
         e6h_mod && e6j_mod && e6h_scratch == e6j_scratch &&
         get_be32(e6h_scratch, 0xEC2C) == 0xD1000004u && get_be32(e6h_scratch, 0xEC44) == 0xD2000008u);
 
+  // Cached bound VS/PS in g_gfx_ShaderStateCache (0x8357B27C / 0x8357B280, gfx_SetShadersCached sub_827686A0):
+  // Host (0x407523C0 / 0x40755190) and Joiner (0x407598C0 / 0x40759750) MUST canonicalize identically without touching
+  // adjacent state cache words.
+  std::vector<uint8_t> s57_host(0x10000, 0x00);
+  std::vector<uint8_t> s57_join(0x10000, 0x00);
+  put_be32(s57_host, 0xB278, 0x407523C0u);  // non-slot word right before 0x8357B27C
+  put_be32(s57_join, 0xB278, 0x407523C0u);
+  put_be32(s57_host, 0xB27C, 0x407523C0u);
+  put_be32(s57_host, 0xB280, 0x40755190u);
+  put_be32(s57_join, 0xB27C, 0x407598C0u);
+  put_be32(s57_join, 0xB280, 0x40759750u);
+  const std::vector<std::pair<uint32_t, uint32_t>> s57_hmap = {
+      {0x407523C0u, 0xA1000001u}, {0x40755190u, 0xA2000002u}};
+  const std::vector<std::pair<uint32_t, uint32_t>> s57_jmap = {
+      {0x40759750u, 0xA2000002u}, {0x407598C0u, 0xA1000001u}};
+  std::vector<uint8_t> s57h_scratch, s57j_scratch;
+  const bool s57h_mod = doa4::rb::owner::CanonicalizeTrackedD3dSlots(0x83570000u, s57_host.data(), s57_host.size(),
+                                                                     s57_hmap, {}, &s57h_scratch, false);
+  const bool s57j_mod = doa4::rb::owner::CanonicalizeTrackedD3dSlots(0x83570000u, s57_join.data(), s57_join.size(),
+                                                                     s57_jmap, {}, &s57j_scratch, false);
+  Check("CanonicalizeTrackedD3dSlots: g_gfx_ShaderStateCache 0x8357B27C/80 canonicalize identically",
+        s57h_mod && s57j_mod && s57h_scratch == s57j_scratch &&
+        get_be32(s57h_scratch, 0xB27C) == 0xA1000001u && get_be32(s57h_scratch, 0xB280) == 0xA2000002u &&
+        get_be32(s57h_scratch, 0xB278) == 0x407523C0u);
+
+  // Stage animation floats in 0x83160000 (0x8316CF08 = 4.64f = 0x40947AE0) and 0x83180000 (0x8318FA58 = 2.266f = 0x40110740)
+  // MUST NOT be rewritten even when their float bit pattern collides with a live process-heap D3D pointer, while exact
+  // direct-caller shader/surface slots in 0x8315B000..0x8317FFFF (e.g. 0x8315B084, 0x831735A4, 0x8317EE8C, 0x8317FC88)
+  // ARE canonicalized.
+  std::vector<uint8_t> blk16(0x10000, 0x00), blk17(0x10000, 0x00), blk18(0x10000, 0x00);
+  put_be32(blk16, 0xCF08, 0x40947AE0u);  // float colliding with live D3D ptr
+  put_be32(blk18, 0xFA58, 0x40110740u);  // float colliding with live D3D ptr
+  put_be32(blk17, 0x35A4, 0x40110740u);  // real VS slot (sub_82648178)
+  put_be32(blk17, 0xEE8C, 0x40947AE0u);  // real RT slot (sub_82692178)
+  const std::vector<std::pair<uint32_t, uint32_t>> f_map = {
+      {0x40110740u, 0xB1000001u}, {0x40947AE0u, 0xB2000004u}};
+  std::vector<uint8_t> s16, s17, s18;
+  const bool m16 = doa4::rb::owner::CanonicalizeTrackedD3dSlots(0x83160000u, blk16.data(), blk16.size(), f_map, {}, &s16, false);
+  const bool m17 = doa4::rb::owner::CanonicalizeTrackedD3dSlots(0x83170000u, blk17.data(), blk17.size(), f_map, {}, &s17, false);
+  const bool m18 = doa4::rb::owner::CanonicalizeTrackedD3dSlots(0x83180000u, blk18.data(), blk18.size(), f_map, {}, &s18, false);
+  Check("CanonicalizeTrackedD3dSlots: floats in 0x8316CF08 / 0x8318FA58 are never rewritten while 0x831735A4 / 0x8317EE8C are",
+        !m16 && s16.empty() && !m18 && s18.empty() && m17 &&
+        get_be32(s17, 0x35A4) == 0xB1000001u && get_be32(s17, 0xEE8C) == 0xB2000004u);
+
   // No matching pointers -> lazy copy skipped (scratch stays empty).
   std::vector<uint8_t> zero_blk(0x10000, 0x00);
   std::vector<uint8_t> empty_scratch;

@@ -228,8 +228,10 @@ bool ZeroStaticD3dResourceFences(const uint8_t* raw, size_t len, std::vector<uin
 }
 
 const std::vector<uint32_t>& StaticRbD3dSurfaceSlots() {
-  // Direct callers of sub_8274E6B0 that store process-heap D3DSurface* pointers in .data outside the renderer scan
-  // ranges (0x830C0000, 0x8315B000..0x8318FFFF, 0x8319F4C0..0x831AFFFF). Must remain strictly sorted ascending.
+  // Direct callers of sub_82751AF0 / sub_827517E8 / sub_8274E6B0 plus cached bound VS/PS in g_gfx_ShaderStateCache
+  // that store process-heap D3D pointers in .data (all wrapper callers sub_823074E0 / sub_823B8A70 / sub_8242A6A0 /
+  // sub_8242A700 / sub_82459F48 / sub_8245A0B0 / sub_824750B8 record their exact .data slots dynamically).
+  // Must remain strictly sorted ascending.
   static const std::vector<uint32_t> kSlots = {
       0x82E6EC2Cu, 0x82E6EC44u,  // sub_8245A2B0 -> gfx_RenderTargetObj_SetDescWithSecond (0x82E6EC14 +0x18, +0x30)
       0x82E6ECA8u, 0x82E6ECACu,  // sub_824601B0 (+0x18, +0x1C)
@@ -239,8 +241,24 @@ const std::vector<uint32_t>& StaticRbD3dSurfaceSlots() {
       0x82F527A0u,               // sub_82714890 -> gfx_RenderTargetObj_SetDesc (0x82F52788 +0x18; Seaside Market Beach)
       0x82F527C8u, 0x82F527E8u,  // sub_827160F8 -> gfx_RenderTargetObj_SetDesc (0x82F527B0/+0x18, 0x82F527D0/+0x18)
       0x82F52DC4u,               // sub_8276FD78 / sub_8276FE60 -> gfx_RenderTargetObj_SetDesc (0x82F52DAC +0x18)
+      0x8315B084u, 0x8315B944u, 0x8315B9B8u, 0x8315B9BCu,  // sub_825ACAA0 (VS/PS)
+      0x831735A4u, 0x83178294u,  // sub_82648178 (VS/PS)
+      0x8317A89Cu, 0x8317AC0Cu,  // sub_8265A318 (VS/PS)
+      0x8317EE8Cu, 0x8317FC88u,  // sub_82692178 (D3DSurface* x2)
+      0x8319F4CCu,               // sub_8276E548 (PS)
+      0x8319FC00u, 0x8319FC04u, 0x8319FC08u, 0x8319FC0Cu, 0x8319FC10u,  // sub_8276E548 (PS)
+      0x8319FC44u, 0x8319FC48u, 0x8319FC4Cu,                            // sub_8276E548 (VS)
+      0x831A6110u, 0x831A6114u, 0x831A6118u, 0x831A611Cu, 0x831A6120u,  // sub_82456568 (filter VS)
+      0x831A6124u, 0x831A6128u, 0x831A612Cu, 0x831A6130u, 0x831A6134u,  // sub_82456568 (filter VS/PS)
+      0x831A67ACu, 0x831A67B0u,  // sub_825ADD48 (VS/PS)
+      0x831A68F4u, 0x831A68F8u,  // sub_825CD398 (VS/PS)
+      0x831A6B64u,               // sub_825D9FD8 (VS)
+      0x831A71C4u, 0x831A71C8u, 0x831A71CCu, 0x831A71D0u, 0x831A71D4u, 0x831A71D8u,  // sub_826B5308 (VS/PS)
+      0x831A79D8u, 0x831A79DCu, 0x831A79E0u,  // sub_82685E70 / sub_82595268 (VS/PS)
+      0x831A7AB8u,               // sub_82765790 (D3DSurface*)
       0x8342DA48u, 0x8342DA4Cu,  // sub_8258EBE0 Stage 0x0C slot 0 (0x83421E70 + 0xBBD8 / +0xBBDC)
       0x83439878u, 0x8343987Cu,  // sub_8258EBE0 Stage 0x0C slot 1 (0x8342DCA0 + 0xBBD8 / +0xBBDC)
+      0x8357B27Cu, 0x8357B280u,  // g_gfx_ShaderStateCache cached bound VS/PS (sub_827686A0 / sub_824511C0 / sub_82451438)
   };
   return kSlots;
 }

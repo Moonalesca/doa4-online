@@ -137,8 +137,11 @@ REX_EXTERN(__imp__sub_82751AF0);  // D3DDevice_CreateVertexShader(r3 = bytecode)
 REX_EXTERN(__imp__sub_827517E8);  // D3DDevice_CreatePixelShader(r3 = bytecode) -> r3 = process-heap ptr
 REX_EXTERN(__imp__sub_823074E0);  // D3DDevice_CreateVertexDeclaration(r3 = dev, r4 = elems, r5 = out_ptr) -> hr
 REX_EXTERN(__imp__sub_823B8A70);  // CreateRenderTarget/CreateDepthStencilSurface wrapper(r10 = out_ptr) -> hr
+REX_EXTERN(__imp__sub_8242A6A0);  // gfx_CreateVertexShader wrapper(r3 = dev, r4 = bytecode, r5 = out_ptr) -> hr
+REX_EXTERN(__imp__sub_8242A700);  // gfx_CreatePixelShader wrapper(r3 = dev, r4 = bytecode, r5 = out_ptr) -> hr
 REX_EXTERN(__imp__sub_82459F48);  // gfx_RenderTargetObj_Create(r3 = obj) -> stores D3DSurface* at obj + 0x18
 REX_EXTERN(__imp__sub_8245A0B0);  // gfx_RenderTargetObj_CreateAndTally(r3 = obj) -> stores D3DSurface* at obj + 0x30
+REX_EXTERN(__imp__sub_824750B8);  // gfx_CreateRenderTargetPairFromTexture(r3 = obj) -> stores D3DSurface* at +0x10/+0x14
 REX_EXTERN(__imp__sub_8274E6B0);  // D3DDevice_CreateRenderTarget/CreateDepthStencilSurface -> r3 = process-heap D3DSurface*
 REX_EXTERN(__imp__sub_82543A40);  // One-shot SFX funnel(r3 = sound_id, r4 = params) -> r3 = handle or -1
 REX_EXTERN(__imp__sub_8277B888);  // Voice pool stop(r3 = voice_pool, r4 = min_id, r5 = max_id, r6 = 5)
@@ -388,8 +391,6 @@ struct State {
   std::vector<std::pair<uint32_t, uint32_t>> rb_d3d_snap;
   std::vector<uint32_t> rb_d3d_slots;
   uint32_t rb_d3d_snap_gen = 0;
-  uint32_t rb_d3d_min = 0;
-  uint32_t rb_d3d_max = 0;
   uint8_t rb_menu_delay = 0;  // hysteresis state for rules::RollbackMenuDelay outside active fights
 #endif
 
@@ -498,55 +499,16 @@ void RefreshRbD3dSnap(State& s) {
             [](const auto& a, const auto& b) { return a.first < b.first; });
   s.rb_d3d_slots.assign(g_rb_d3d_slots.begin(), g_rb_d3d_slots.end());
   std::sort(s.rb_d3d_slots.begin(), s.rb_d3d_slots.end());
-  if (!s.rb_d3d_snap.empty()) {
-    s.rb_d3d_min = s.rb_d3d_snap.front().first;
-    s.rb_d3d_max = s.rb_d3d_snap.back().first;
-  } else {
-    s.rb_d3d_min = s.rb_d3d_max = 0;
-  }
   s.rb_d3d_snap_gen = gen;
-}
-
-std::pair<size_t, size_t> RbD3dPtrScanRange(uint32_t block_lo, size_t len) {
-  // Only D3D renderer tables in .data hold process-heap shader/vdecl/surface pointers, excluding float/simulation
-  // subranges (e.g. 83153598..83158E4C, 8319EE80..8319F4BF, 83200000..8357FFFF) so IEEE-754 floats in 2.0..8.0
-  // (0x40000000..0x41000000) never falsely match a process-heap D3D address on one peer only.
-  if (block_lo == 0x830C0000u || (block_lo >= 0x83160000u && block_lo <= 0x83180000u) || block_lo == 0x831A0000u) {
-    return {0u, len};
-  }
-  if (block_lo == 0x83150000u) return {std::min<size_t>(0xB000u, len), len};
-  if (block_lo == 0x83190000u) return {std::min<size_t>(0xF4C0u, len), len};
-  return {0u, 0u};
 }
 
 bool CanonicalizeRbD3dBlock(const State& s, uint32_t block_lo, const uint8_t* raw, size_t len,
                             std::vector<uint8_t>* scratch, bool in_scratch) {
   in_scratch = doa4::rb::owner::ZeroStaticD3dResourceFences(raw, len, scratch, in_scratch);
   if (s.rb_d3d_snap.empty()) return in_scratch;
-  const auto [scan_lo, scan_hi] = RbD3dPtrScanRange(block_lo, len);
-  if (scan_lo < scan_hi) {
-    const uint32_t lo = s.rb_d3d_min;
-    const uint32_t span = s.rb_d3d_max - lo;
-    const uint8_t* p = in_scratch ? scratch->data() : raw;
-    for (size_t off = scan_lo; off + 4 <= scan_hi; off += 4) {
-      const uint32_t w = (uint32_t(p[off]) << 24) | (uint32_t(p[off + 1]) << 16) | (uint32_t(p[off + 2]) << 8) |
-                         uint32_t(p[off + 3]);
-      if (w - lo > span) continue;
-      auto it = std::lower_bound(s.rb_d3d_snap.begin(), s.rb_d3d_snap.end(), w,
-                                 [](const auto& kv, uint32_t v) { return kv.first < v; });
-      if (it == s.rb_d3d_snap.end() || it->first != w) continue;
-      if (!in_scratch) {
-        scratch->assign(raw, raw + len);
-        in_scratch = true;
-        p = scratch->data();
-      }
-      const uint32_t c = it->second;
-      (*scratch)[off] = uint8_t(c >> 24);
-      (*scratch)[off + 1] = uint8_t(c >> 16);
-      (*scratch)[off + 2] = uint8_t(c >> 8);
-      (*scratch)[off + 3] = uint8_t(c);
-    }
-  }
+  // Canonicalize only exact tracked .data slots (audited direct callers + cached bound VS/PS in StaticRbD3dSurfaceSlots,
+  // plus dynamic wrapper destinations in s.rb_d3d_slots). Never blind-scan .data ranges: stage animation floats in
+  // 2.0..8.0 (0x40000000..0x41000000, e.g. 0x8316CF08 and 0x8318FA58) otherwise collide with process-heap D3D pointers.
   return doa4::rb::owner::CanonicalizeTrackedD3dSlots(block_lo, raw, len, s.rb_d3d_snap, s.rb_d3d_slots, scratch,
                                                       in_scratch);
 }
@@ -3848,9 +3810,22 @@ REX_HOOK_RAW(sub_823B8A70) {
   if (ctx.r3.u32 == 0 && out_va != 0) doa4::np::NoteRbD3dSlot(out_va);
 }
 
-// Render-target object creation helpers (sub_82459F48 -> obj+0x18, sub_8245A0B0 -> obj+0x30): call sub_8274E6B0
-// directly without going through sub_823B8A70 (e.g. Seaside Market Beach sub_82714890 -> 0x82F527A0, stage effect
-// sub_827160F8 -> 0x82F527C8/E8, offscreen blit sub_8276FD78 -> 0x82F52DC4). Record any .data slot dynamically.
+// CreateVertexShader / CreatePixelShader wrappers: call sub_82751AF0 / sub_827517E8 and store the returned process-heap
+// shader pointer into *r5 (out_va). Recording exact .data slots eliminates blind range scanning over float regions.
+REX_HOOK_RAW(sub_8242A6A0) {
+  const uint32_t out_va = ctx.r5.u32;
+  __imp__sub_8242A6A0(ctx, base);
+  if (ctx.r3.u32 == 0 && out_va != 0) doa4::np::NoteRbD3dSlot(out_va);
+}
+
+REX_HOOK_RAW(sub_8242A700) {
+  const uint32_t out_va = ctx.r5.u32;
+  __imp__sub_8242A700(ctx, base);
+  if (ctx.r3.u32 == 0 && out_va != 0) doa4::np::NoteRbD3dSlot(out_va);
+}
+
+// Render-target object creation helpers (sub_82459F48 -> obj+0x18, sub_8245A0B0 -> obj+0x30, sub_824750B8 -> obj+0x10/+0x14):
+// call sub_8274E6B0 directly without going through sub_823B8A70. Record any .data slot dynamically.
 REX_HOOK_RAW(sub_82459F48) {
   const uint32_t obj_va = ctx.r3.u32;
   __imp__sub_82459F48(ctx, base);
@@ -3861,6 +3836,15 @@ REX_HOOK_RAW(sub_8245A0B0) {
   const uint32_t obj_va = ctx.r3.u32;
   __imp__sub_8245A0B0(ctx, base);
   if (obj_va != 0) doa4::np::NoteRbD3dSlot(obj_va + 0x30u);
+}
+
+REX_HOOK_RAW(sub_824750B8) {
+  const uint32_t obj_va = ctx.r3.u32;
+  __imp__sub_824750B8(ctx, base);
+  if (obj_va != 0) {
+    doa4::np::NoteRbD3dSlot(obj_va + 0x10u);
+    doa4::np::NoteRbD3dSlot(obj_va + 0x14u);
+  }
 }
 
 // D3DDevice_CreateRenderTarget / CreateDepthStencilSurface funnel (wrapped by sub_823B8A70, called lazily on stage

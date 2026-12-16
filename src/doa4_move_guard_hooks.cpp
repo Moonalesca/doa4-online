@@ -28,6 +28,7 @@ REX_EXTERN(__imp__sub_82305728);
 REX_EXTERN(__imp__sub_82322120);
 REX_EXTERN(__imp__sub_82504418);
 REX_EXTERN(__imp__sub_82504500);
+REX_EXTERN(__imp__sub_82508A08);
 REX_EXTERN(__imp__sub_8250A7B0);
 }
 
@@ -149,8 +150,25 @@ REX_HOOK_RAW(sub_82322120) {
   __imp__sub_82322120(ctx, base);
 }
 
-// sub_8250A7B0 (fighter_PlaceAfterReaction): clear stale multi-tier stage-fall / stage-transition state on the entering
-// side so Tag-in move 0x3B / 0xEC physics and landing always run on non-Tag stages (doa4_tag_all_stages).
+// sub_82508A08 (fight_AreFightersSettled): during Tag-KO (DAT_830acfbc != 0, fight phase 3), wait for any active
+// multi-tier stage transition (stairs/cliff fall + surviving opponent jump-down + camera mode 0x1B exit) to finish
+// naturally before entering Tag-KO phase 1.
+REX_HOOK_RAW(sub_82508A08) {
+  __imp__sub_82508A08(ctx, base);
+  if (ctx.r3.u64 != 0 && On() &&
+      mg::ShouldDelayTagKoSettleForStageTransition(
+          GuestMem{base}, [base](uint32_t a, uint8_t v) { DOA4_RB_ANNOUNCE(base + a, 1); base[a] = v; })) {
+    static std::atomic<uint32_t> settle_lines{0};
+    if (settle_lines.fetch_add(1, std::memory_order_relaxed) < kDetailLines) {
+      REXLOG_INFO("[doa4][MOVEGUARD] tag-ko: waiting for active stage transition to settle (caller {:#010x})",
+                  uint32_t(ctx.lr));
+    }
+    ctx.r3.u64 = 0;
+  }
+}
+
+// sub_8250A7B0 (fighter_PlaceAfterReaction): fallback cleanup of any residual multi-tier stage-transition state on Tag
+// entry (e.g. double Tag-KO, manual tag-in, or settle cap) so DAT_83035cd7 never stays wedged at 1.
 REX_HOOK_RAW(sub_8250A7B0) {
   const uint32_t side = ctx.r3.u32;
   if (On() && mg::ClearStaleStageTransitionForTagEntry(

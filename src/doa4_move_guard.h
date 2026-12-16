@@ -148,50 +148,101 @@ inline bool CamCycleHasNoHumanPad(uint8_t mode, const uint8_t human_flags[4]) {
   return human_flags[0] == 0 && human_flags[1] == 0 && human_flags[2] == 0 && human_flags[3] == 0;
 }
 
-// sub_8250A7B0 (fighter_PlaceAfterReaction): places an entering Tag partner at the stage edge in move 0x3B / 0xEC
-// (state flag 0x1D) and sets 0x82FCC93E = 1 until that move exits. On multi-tier non-Tag stages unlocked by
-// doa4_tag_all_stages (e.g. DOATEC Great Hall), the outgoing fighter can leave stage-fall / stage-transition state
-// behind on the side slot:
-// - 0x83033B94 + side*0x9C (stage fall sub-state 0/1/2): when nonzero, sub_82424B98 skips move 0x3B jump-in physics,
-//   freezing the incoming fighter forever while 0x82FCC93E stays 1 (timer stopped, Start menu disabled, enemy idling).
-// - 0x831019EC + side*0x250 (stage-edge / transition state): when nonzero, sub_82510EF8 skips sub_82511C40 so move
-//   0x3B cannot exit.
-// - 0x831019F1 + side*0x250 (ground-check bypass): when nonzero, sub_824275B8 skips landing.
-// - 0x83101660 (be32 stage-transition active side, 0xFFFFFFFF = none): when equal to side (0 or 1), sub_824275B8 skips
-//   landing, and during Tag-KO entry (phase 1) sub_824F74C0 does not run to advance it.
-// Official Tag stages never set these fields, so clearing them on the entering side is a no-op there and deterministic
-// across peers (all four live in the rollback/netplay state image).
-inline constexpr uint32_t kStageFallOffset = 0x54u;          // 0x83033B94 + side * 0x9C
-inline constexpr uint32_t kStageEdgeAddr = 0x831019ECu;      // + side * 0x250
-inline constexpr uint32_t kGroundBypassAddr = 0x831019F1u;   // + side * 0x250
-inline constexpr uint32_t kStageTransSideAddr = 0x83101660u; // be32: 0/1 = active side, 0xFFFFFFFF = none
+// sub_82508A08 (fight_AreFightersSettled) & sub_8250A7B0 (fighter_PlaceAfterReaction):
+// On multi-tier non-Tag stages unlocked by doa4_tag_all_stages (e.g. DOATEC Great Hall, Seaside Market), a Tag-KO
+// during a stair/cliff stage transition sets DAT_830acfbc != 0 and polls fight_AreFightersSettled (sub_82508A08) in
+// fight phase 3 (where fight_StepStageTransitionPhase 0x824F74C0 runs every frame). Because official Tag stages never
+// have stage transitions, sub_82508A08 returns 1 immediately when a KO'd fighter hits downed state 0xC or when its
+// 0x78-frame settle counter (0x83101664) hits 0 — even while DAT_83035cd7 == 1 and the surviving opponent has not yet
+// jumped down to the lower tier (sub_824F6FB0). Entering Tag-KO phase 1 then stops sub_824F74C0 mid-transition.
+//
+// Layer 1 (sub_82508A08): when sub_82508A08 returns 1 while a stage transition is still active and at least one fighter
+// is alive (double Tag-KO forbids jumping down in sub_824F6FB0), keep returning 0 up to a deterministic guest-memory
+// safety cap on 0x83101664 (-240 frames past 0) so the stair roll, opponent jump-down, fighter_ResetEdgeStateIfSettled
+// (0x824FD968), and camera exit from mode 0x1B (0x82314278) all finish naturally before Tag-KO entry runs.
+//
+// Layer 2 (sub_8250A7B0 fallback): if Tag entry ever runs while stage-transition state is still active (e.g. double
+// Tag-KO, manual tag-in, or safety cap), clear the ENTIRE stage-transition state machine (exact set reset by
+// fighter_ResetEdgeStateIfSettled 0x824FD968 + fight_ResetFightRuntimeFlags 0x82510710). Clearing only one side left
+// DAT_83035cd7 permanently wedged at 1 (blocking fighter_ResetEdgeStateIfSettled forever), which disabled stair
+// rolling/collision (0x824FA580 / 0x824F6D18 / 0x824F7AF0), returned stale cached ground heights in
+// stage_QueryGroundHeight (0x82427B88), and left the camera stuck in mode 0x1B (0x82314278).
+// Official Tag stages leave all of these fields at their idle values, so both layers are deterministic no-ops there.
+inline constexpr uint32_t kLifeOffset = 0x24u;                 // 0x83033B64 + side * 0x9C (be16: fighter life)
+inline constexpr uint32_t kStageFallOffset = 0x54u;            // 0x83033B94 + side * 0x9C (u8: edgeState, idle 0)
+inline constexpr uint32_t kStageEdgeAddr = 0x831019ECu;        // + side * 0x250 (u8: edgeFlag, idle 0)
+inline constexpr uint32_t kWallReactionAddr = 0x831019F0u;     // + side * 0x250 (u8: wallReactionStarted, idle 0)
+inline constexpr uint32_t kGroundBypassAddr = 0x831019F1u;     // + side * 0x250 (u8: groundCacheValid, idle 0)
+inline constexpr uint32_t kStageTransActiveAddr = 0x83035CD7u; // u8: DAT_83035cd7 stage-transition active (idle 0)
+inline constexpr uint32_t kStageTransSideAddr = 0x83101660u;   // be32: g_stage_TransitionPhase (idle 0xFFFFFFFF)
+inline constexpr uint32_t kSettledCounterAddr = 0x83101664u;   // be32 signed: g_fight_FightersSettledCounter
+inline constexpr uint32_t kStageTransHoldPhaseAddr = 0x830CA7BFu;   // u8: g_stage_TransitionHoldPhase (idle 0)
+inline constexpr uint32_t kStageTransHoldFramesAddr = 0x831017C4u;  // be32: g_stage_TransitionHoldFrameCounter (idle 0)
+inline constexpr uint32_t kStageTransTriggerSideAddr = 0x830CA6B2u; // u8: DAT_830ca6b2 (idle 0xFF)
+inline constexpr uint32_t kStageAnchorOwnerAddr = 0x83101914u;      // be32: g_stage_AnchorOwnerSide (idle 0xFFFFFFFF)
+inline constexpr int32_t kStageTransSettleMinCounter = -240;        // 4s safety cap past 0 (6s total max wait)
+
+template <class Mem>
+bool HasActiveStageTransition(const Mem& mem) {
+  if (mem(kStageTransActiveAddr) != 0) return true;
+  if (detail::Be32(mem, kStageTransSideAddr) != 0xFFFFFFFFu) return true;
+  if (mem(kStageTransHoldPhaseAddr) != 0) return true;
+  for (uint32_t s = 0; s < 2u; ++s) {
+    if (mem(kFighters + s * kFighterSize + kStageFallOffset) != 0) return true;
+    if (mem(kStageEdgeAddr + s * kHitInfoStride) != 0) return true;
+  }
+  return false;
+}
+
+template <class Mem, class Put>
+bool ShouldDelayTagKoSettleForStageTransition(const Mem& mem, Put put) {
+  if (!HasActiveStageTransition(mem)) return false;
+  const uint32_t life0 = detail::Be16(mem, kFighters + 0u * kFighterSize + kLifeOffset);
+  const uint32_t life1 = detail::Be16(mem, kFighters + 1u * kFighterSize + kLifeOffset);
+  if (life0 == 0u && life1 == 0u) return false;  // double Tag-KO: sub_824F6FB0 will not jump either dead fighter down
+  const int32_t counter = int32_t(detail::Be32(mem, kSettledCounterAddr));
+  if (counter <= kStageTransSettleMinCounter) return false;
+  if (counter <= 0) {
+    const uint32_t next = uint32_t(counter - 1);
+    put(kSettledCounterAddr + 0, uint8_t(next >> 24));
+    put(kSettledCounterAddr + 1, uint8_t(next >> 16));
+    put(kSettledCounterAddr + 2, uint8_t(next >> 8));
+    put(kSettledCounterAddr + 3, uint8_t(next));
+  }
+  return true;
+}
 
 template <class Mem, class Put>
 bool ClearStaleStageTransitionForTagEntry(const Mem& mem, Put put, uint32_t side) {
   if (side >= 2u) return false;
   bool cleared = false;
-  const uint32_t fall_addr = kFighters + side * kFighterSize + kStageFallOffset;
-  if (mem(fall_addr) != 0) {
-    put(fall_addr, uint8_t(0));
-    cleared = true;
+  auto set_u8 = [&](uint32_t addr, uint8_t val) {
+    if (mem(addr) != val) {
+      put(addr, val);
+      cleared = true;
+    }
+  };
+  auto set_be32 = [&](uint32_t addr, uint32_t val) {
+    if (detail::Be32(mem, addr) != val) {
+      put(addr + 0, uint8_t(val >> 24));
+      put(addr + 1, uint8_t(val >> 16));
+      put(addr + 2, uint8_t(val >> 8));
+      put(addr + 3, uint8_t(val));
+      cleared = true;
+    }
+  };
+  for (uint32_t s = 0; s < 2u; ++s) {
+    set_u8(kFighters + s * kFighterSize + kStageFallOffset, 0u);
+    set_u8(kStageEdgeAddr + s * kHitInfoStride, 0u);
+    set_u8(kWallReactionAddr + s * kHitInfoStride, 0u);
+    set_u8(kGroundBypassAddr + s * kHitInfoStride, 0u);
   }
-  const uint32_t edge_addr = kStageEdgeAddr + side * kHitInfoStride;
-  if (mem(edge_addr) != 0) {
-    put(edge_addr, uint8_t(0));
-    cleared = true;
-  }
-  const uint32_t bypass_addr = kGroundBypassAddr + side * kHitInfoStride;
-  if (mem(bypass_addr) != 0) {
-    put(bypass_addr, uint8_t(0));
-    cleared = true;
-  }
-  if (detail::Be32(mem, kStageTransSideAddr) == side) {
-    put(kStageTransSideAddr + 0, uint8_t(0xFF));
-    put(kStageTransSideAddr + 1, uint8_t(0xFF));
-    put(kStageTransSideAddr + 2, uint8_t(0xFF));
-    put(kStageTransSideAddr + 3, uint8_t(0xFF));
-    cleared = true;
-  }
+  set_u8(kStageTransActiveAddr, 0u);
+  set_be32(kStageTransSideAddr, 0xFFFFFFFFu);
+  set_u8(kStageTransHoldPhaseAddr, 0u);
+  set_be32(kStageTransHoldFramesAddr, 0u);
+  set_u8(kStageTransTriggerSideAddr, 0xFFu);
+  set_be32(kStageAnchorOwnerAddr, 0xFFFFFFFFu);
   return cleared;
 }
 

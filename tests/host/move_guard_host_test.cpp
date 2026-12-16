@@ -228,33 +228,78 @@ int main() {
     CHECK(!mg::AnswersDamageExtra(m, p, 7));
     CHECK(!mg::AnswersDamageExtra(m, p, 15));
   }
-  {  // 8.3: sub_8250A7B0 Tag-entry stale multi-tier stage-transition guard (doa4_tag_all_stages softlock)
+  {  // 8.3: sub_82508A08 / sub_8250A7B0 multi-tier stage-transition Tag-KO & Tag-entry guards (doa4_tag_all_stages)
     Mem m;
     auto put = [&m](uint32_t a, uint8_t v) { m.Put8(a, v); };
-    // Clean state (official Tag stage): no-op, returns false.
+    // Clean round-runtime state (matches fight_ResetFightRuntimeFlags 0x82510710 / fighter_ResetEdgeStateIfSettled 0x824FD968).
     m.Put32(mg::kStageTransSideAddr, 0xFFFFFFFFu);
+    m.Put8(mg::kStageTransTriggerSideAddr, 0xFFu);
+    m.Put32(mg::kStageAnchorOwnerAddr, 0xFFFFFFFFu);
+    CHECK(!mg::HasActiveStageTransition(m));
+    CHECK(!mg::ShouldDelayTagKoSettleForStageTransition(m, put));
     CHECK(!mg::ClearStaleStageTransitionForTagEntry(m, put, 0));
     CHECK(!mg::ClearStaleStageTransitionForTagEntry(m, put, 1));
     CHECK(!mg::ClearStaleStageTransitionForTagEntry(m, put, 2));  // OOB side ignored
-    // Stale stage-fall / edge / bypass / active-side on side 0: cleared without touching side 1.
-    m.Put8(kRec0 + 0 * kRecSize + mg::kStageFallOffset, 2);
-    m.Put8(mg::kStageEdgeAddr + 0 * mg::kHitInfoStride, 1);
-    m.Put8(mg::kGroundBypassAddr + 0 * mg::kHitInfoStride, 1);
-    m.Put32(mg::kStageTransSideAddr, 0u);
-    m.Put8(kRec0 + 1 * kRecSize + mg::kStageFallOffset, 2);  // side 1 must stay untouched when side 0 enters
-    CHECK(mg::ClearStaleStageTransitionForTagEntry(m, put, 0));
-    CHECK(m(kRec0 + 0 * kRecSize + mg::kStageFallOffset) == 0);
-    CHECK(m(mg::kStageEdgeAddr + 0 * mg::kHitInfoStride) == 0);
-    CHECK(m(mg::kGroundBypassAddr + 0 * mg::kHitInfoStride) == 0);
-    CHECK(m(mg::kStageTransSideAddr + 0) == 0xFF && m(mg::kStageTransSideAddr + 3) == 0xFF);
-    CHECK(m(kRec0 + 1 * kRecSize + mg::kStageFallOffset) == 2);
-    // Calling again on side 0 is now a no-op; side 1 clears its own stale state (and leaves kStageTransSideAddr alone
-    // when it holds another value).
-    CHECK(!mg::ClearStaleStageTransitionForTagEntry(m, put, 0));
+
+    // Tag-KO mid-stair transition (Seaside Market / DOATEC Great Hall): side 0 KO'd (life == 0) after rolling down
+    // stairs while side 1 (life > 0) has not yet jumped down (DAT_83035cd7 == 1, phase == 3, edgeFlag[0] == 2).
+    m.Put16(kRec0 + 0 * kRecSize + mg::kLifeOffset, 0);
+    m.Put16(kRec0 + 1 * kRecSize + mg::kLifeOffset, 150);
+    m.Put8(mg::kStageTransActiveAddr, 1);
     m.Put32(mg::kStageTransSideAddr, 3u);
-    CHECK(mg::ClearStaleStageTransitionForTagEntry(m, put, 1));
+    m.Put8(mg::kStageEdgeAddr + 0 * mg::kHitInfoStride, 2);
+    m.Put32(mg::kSettledCounterAddr, 60u);  // positive: original sub_82508A08 already decremented it
+    CHECK(mg::HasActiveStageTransition(m));
+    CHECK(mg::ShouldDelayTagKoSettleForStageTransition(m, put));
+    CHECK(mg::detail::Be32(m, mg::kSettledCounterAddr) == 60u);  // untouched while > 0
+
+    // Once counter hits 0, each delayed frame decrements it toward kStageTransSettleMinCounter (-240) so it never deadlocks.
+    m.Put32(mg::kSettledCounterAddr, 0u);
+    CHECK(mg::ShouldDelayTagKoSettleForStageTransition(m, put));
+    CHECK(int32_t(mg::detail::Be32(m, mg::kSettledCounterAddr)) == -1);
+    m.Put32(mg::kSettledCounterAddr, uint32_t(mg::kStageTransSettleMinCounter));
+    CHECK(!mg::ShouldDelayTagKoSettleForStageTransition(m, put));  // safety cap stops delaying
+
+    // Double Tag-KO (both life == 0): sub_824F6FB0 forbids either dead fighter from jumping down -> do not delay.
+    m.Put32(mg::kSettledCounterAddr, 30u);
+    m.Put16(kRec0 + 1 * kRecSize + mg::kLifeOffset, 0);
+    CHECK(!mg::ShouldDelayTagKoSettleForStageTransition(m, put));
+
+    // Fallback cleanup on sub_8250A7B0 must reset the FULL stage-transition state machine (both sides + all globals)
+    // so DAT_83035cd7 never stays wedged at 1 (which disabled stairs, broke stage_QueryGroundHeight, and locked camera mode 0x1B).
+    m.Put8(kRec0 + 0 * kRecSize + mg::kStageFallOffset, 2);
+    m.Put8(kRec0 + 1 * kRecSize + mg::kStageFallOffset, 1);
+    m.Put8(mg::kStageEdgeAddr + 0 * mg::kHitInfoStride, 2);
+    m.Put8(mg::kStageEdgeAddr + 1 * mg::kHitInfoStride, 1);
+    m.Put8(mg::kWallReactionAddr + 0 * mg::kHitInfoStride, 1);
+    m.Put8(mg::kWallReactionAddr + 1 * mg::kHitInfoStride, 1);
+    m.Put8(mg::kGroundBypassAddr + 0 * mg::kHitInfoStride, 1);
+    m.Put8(mg::kGroundBypassAddr + 1 * mg::kHitInfoStride, 1);
+    m.Put8(mg::kStageTransActiveAddr, 1);
+    m.Put32(mg::kStageTransSideAddr, 3u);
+    m.Put8(mg::kStageTransHoldPhaseAddr, 2);
+    m.Put32(mg::kStageTransHoldFramesAddr, 15u);
+    m.Put8(mg::kStageTransTriggerSideAddr, 0);
+    m.Put32(mg::kStageAnchorOwnerAddr, 1u);
+    CHECK(mg::ClearStaleStageTransitionForTagEntry(m, put, 0));
+    CHECK(!mg::HasActiveStageTransition(m));
+    CHECK(m(kRec0 + 0 * kRecSize + mg::kStageFallOffset) == 0);
     CHECK(m(kRec0 + 1 * kRecSize + mg::kStageFallOffset) == 0);
-    CHECK(m(mg::kStageTransSideAddr + 3) == 3u);
+    CHECK(m(mg::kStageEdgeAddr + 0 * mg::kHitInfoStride) == 0);
+    CHECK(m(mg::kStageEdgeAddr + 1 * mg::kHitInfoStride) == 0);
+    CHECK(m(mg::kWallReactionAddr + 0 * mg::kHitInfoStride) == 0);
+    CHECK(m(mg::kWallReactionAddr + 1 * mg::kHitInfoStride) == 0);
+    CHECK(m(mg::kGroundBypassAddr + 0 * mg::kHitInfoStride) == 0);
+    CHECK(m(mg::kGroundBypassAddr + 1 * mg::kHitInfoStride) == 0);
+    CHECK(m(mg::kStageTransActiveAddr) == 0);
+    CHECK(mg::detail::Be32(m, mg::kStageTransSideAddr) == 0xFFFFFFFFu);
+    CHECK(m(mg::kStageTransHoldPhaseAddr) == 0);
+    CHECK(mg::detail::Be32(m, mg::kStageTransHoldFramesAddr) == 0u);
+    CHECK(m(mg::kStageTransTriggerSideAddr) == 0xFFu);
+    CHECK(mg::detail::Be32(m, mg::kStageAnchorOwnerAddr) == 0xFFFFFFFFu);
+    // Calling again on either side is now a no-op.
+    CHECK(!mg::ClearStaleStageTransitionForTagEntry(m, put, 0));
+    CHECK(!mg::ClearStaleStageTransitionForTagEntry(m, put, 1));
   }
   {  // 8.4: sub_822F0098 / sub_82305728 unassigned partner pad guard (spectating 3p/4p online Tag Battle)
     // sub_822F3178 accepts local pads 0..3 and online remote pads 5..9; returns NULL for 4 and >= 10 (incl. 0xFF).
