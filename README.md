@@ -356,11 +356,9 @@ Please report bugs on the [GitHub Issues page](https://github.com/Dwreckgg/doa4-
 - The [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) team.
 - **cambion0685 (Discord)**: the DOA2U model editor and conversion engine that powers the DOA2U costume import and in-game rendering (used with permission).
 - **ryu_highabusa** ([xenia-canary/game-patches](https://github.com/xenia-canary/game-patches)): author of the Xenia Rev 1 game patches (`544307D1 - DEAD OR ALIVE 4 (Rev1).patch.toml`) behind **All stages in Tag battle**, **Alpha-152 playable**, **Hidden characters in multiplayer select**, and the unlockable cutscene costumes.
-- **Tekken 6 Native Online** by Ekspym and mahmoud-mess ([tekken6-native-online-source](https://github.com/Ekspym/tekken6-native-online-source), [tekken6-recomp](https://github.com/mahmoud-mess/tekken6-recomp)): audio/XMA lockstep and rollback-ready design reference.
 - [GekkoNet](https://github.com/HeatXD/GekkoNet) by HeatXD (input exchange) and [miniupnpc](https://github.com/miniupnp/miniupnp) by Thomas Bernard (router port mapping); licenses in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 - Rollback research references (no code taken): [Project Slippi](https://github.com/project-slippi/Ishiiruka) (and Arte / [JulienBernard3383279](https://github.com/JulienBernard3383279), whose input-suggestion concept led to our 1-frame pad lag fix), [Flycast](https://github.com/flyinghead/flycast), [Xenia Canary netplay](https://github.com/AdrianCassar/xenia-canary) (AdrianCassar), [RMG-K](https://github.com/Jay-Day/RMG-K), [3SX](https://github.com/crowded-street/3sx), and [Giuroll](https://github.com/Hagb/giuroll).
 - [sheikproject](https://github.com/sheikproject): heavily modified XeNTaX Blender DOA4 import script that informed the DOAX2 swimsuit converter recipe.
-- [Kenney](https://kenney.nl): the PlayStation, Nintendo Switch and Steam Deck button icons (the "Input Prompts" pack, CC0).
 - Everyone who playtested online, downloaded the port, and reported bugs.
 
 Full attributions and licenses are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
