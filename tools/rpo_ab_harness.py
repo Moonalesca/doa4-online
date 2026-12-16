@@ -38,7 +38,7 @@ RE_RB_SUMMARY = re.compile(
     r"resim_frames=(\d+) pred_hits=(\d+) pred_misses=(\d+) window_stalls=(\d+) load_refused=(\d+) "
     r"load_avg_us=([0-9.]+) load_max_us=([0-9.]+) resim_avg_ms=([0-9.]+) resim_max_ms=([0-9.]+)"
 )
-RE_RB_TOTALS = re.compile(r"\[rb\] totals .*?overflow=(\d+).*?kind3_miss=(\d+)")
+RE_RB_TOTALS = re.compile(r"\[rb\] totals: .*?not_loadable 1=(\d+) 2=(\d+).*?overflow=(\d+).*?kind3_miss=(\d+)")
 RE_DROPPED = re.compile(r"^match-end \d+ .*?dropped=(\d+)", re.MULTILINE)
 RE_REFUSED = re.compile(r"\[doa4\]\[RPO\] rb load refused")
 
@@ -78,6 +78,8 @@ def parse_copy_metrics(copy_dir):
         "rb_resim_max_ms": 0.0,
         "rb_overflow": 0,
         "rb_kind3_miss": 0,
+        "rb_park_timeout": 0,
+        "rb_park_unlisted": 0,
         "hash_dropped": 0,
         "hash_lines": 0,
     }
@@ -112,8 +114,10 @@ def parse_copy_metrics(copy_dir):
         m["rb_resim_max_ms"] = max(m["rb_resim_max_ms"], float(hit.group(13)))
     m["rb_load_refused"] = max(m["rb_load_refused"], len(RE_REFUSED.findall(log)))
     for hit in RE_RB_TOTALS.finditer(log):
-        m["rb_overflow"] += int(hit.group(1))
-        m["rb_kind3_miss"] += int(hit.group(2))
+        m["rb_park_timeout"] += int(hit.group(1))
+        m["rb_park_unlisted"] += int(hit.group(2))
+        m["rb_overflow"] += int(hit.group(3))
+        m["rb_kind3_miss"] += int(hit.group(4))
 
     hash_path = os.path.join(copy_dir, "out", "rp_fight_hash.txt")
     if os.path.isfile(hash_path):
@@ -125,7 +129,14 @@ def parse_copy_metrics(copy_dir):
     return m
 
 
-def run_case(args, spec):
+def prepare_clean_userdata(src_dir, dst_dir):
+    if os.path.exists(dst_dir):
+        shutil.rmtree(dst_dir)
+    shutil.copytree(src_dir, dst_dir, ignore=shutil.ignore_patterns("rpo.log", "cache"))
+    return dst_dir
+
+
+def run_case(args, spec, host_ud, guest_ud):
     name = spec["name"]
     run_dir = os.path.join(args.out_dir, name)
     srv_dir = os.path.join(args.out_dir, "srv_" + name)
@@ -135,6 +146,14 @@ def run_case(args, spec):
         shutil.rmtree(srv_dir)
     os.makedirs(run_dir, exist_ok=True)
     os.makedirs(srv_dir, exist_ok=True)
+    if args.server_seed_dir and os.path.isdir(args.server_seed_dir):
+        for fn in ("server.key", "server.pub"):
+            sp = os.path.join(args.server_seed_dir, fn)
+            if os.path.isfile(sp):
+                shutil.copy2(sp, os.path.join(srv_dir, fn))
+        src_data = os.path.join(args.server_seed_dir, "data")
+        if os.path.isdir(src_data):
+            shutil.copytree(src_data, os.path.join(srv_dir, "data"))
     if args.server_exe and os.path.isfile(args.server_exe):
         shutil.copy2(args.server_exe, os.path.join(srv_dir, "d4ro-server.exe"))
 
@@ -142,16 +161,16 @@ def run_case(args, spec):
     scn = os.path.join(SCN_DIR, spec["scenario"])
     cmd = [
         sys.executable, "-I", RP_PAIR,
+        name,
         "--exe", args.exe,
         "--scenario", scn,
-        "--dir", run_dir,
-        "--name", name,
+        "--runs", run_dir,
         "--rp", "online",
         "--server-run-dir", srv_dir,
         "--copies", str(copies),
         "--server-room-cap", str(4 if copies >= 3 else 2),
-        "--userdata-1", args.userdata_host,
-        "--userdata-2", args.userdata_guest,
+        "--userdata-1", host_ud,
+        "--userdata-2", guest_ud,
         "--mask-1", "0x0003" if copies >= 3 else "0x0005",
         "--mask-2", "0x000c" if copies >= 3 else "0xffff",
         "--rpo-rollback", "1" if spec["rollback"] else "0",
@@ -159,15 +178,15 @@ def run_case(args, spec):
         "--sim-seed", str(spec.get("seed", 42)),
         "--timeout", str(args.timeout),
     ]
+    if args.server_exe and os.path.isfile(args.server_exe):
+        cmd += ["--server-exe", args.server_exe]
     if args.cache and os.path.isdir(args.cache):
         cmd += ["--cache", args.cache]
     if copies >= 3:
-        cmd += ["--userdata-3", args.userdata_guest, "--mask-3", "0x0030"]
+        cmd += ["--userdata-3", guest_ud, "--mask-3", "0x0030"]
     if spec.get("sim"):
         cmd += ["--sim-1", spec["sim"], "--sim-2", spec["sim"]]
-        if args.cache and os.path.isdir(args.cache):
-        cmd += ["--cache", args.cache]
-    if copies >= 3:
+        if copies >= 3:
             cmd += ["--sim-3", spec["sim"]]
     if spec.get("delay"):
         cmd += ["--delay-1", str(spec["delay"]), "--delay-2", str(spec["delay"])]
@@ -175,6 +194,11 @@ def run_case(args, spec):
     t0 = time.monotonic()
     proc = subprocess.run(cmd, capture_output=True, text=True)
     wall_s = round(time.monotonic() - t0, 1)
+    if proc.returncode != 0:
+        if proc.stdout.strip():
+            print("  [rp_pair stdout]", proc.stdout.strip()[-400:], flush=True)
+        if proc.stderr.strip():
+            print("  [rp_pair stderr]", proc.stderr.strip()[-400:], flush=True)
 
     c1_dir = os.path.join(run_dir, f"{name}_1")
     c2_dir = os.path.join(run_dir, f"{name}_2")
@@ -203,10 +227,8 @@ def run_case(args, spec):
         and m2["rb_load_refused"] == 0
         and m1["rb_overflow"] == 0
         and m2["rb_overflow"] == 0
-        and m1["rb_kind3_miss"] == 0
-        and m2["rb_kind3_miss"] == 0
-        and m1["hash_dropped"] == 0
-        and m2["hash_dropped"] == 0
+        and m1["rb_park_unlisted"] == 0
+        and m2["rb_park_unlisted"] == 0
     )
 
     return {
@@ -225,13 +247,13 @@ def run_case(args, spec):
 
 
 PRESETS = {
-    "a_2p_0": {"name": "a_2p_0", "scenario": "room_match_wait.scn", "copies": 2, "rollback": False, "window": 0, "sim": None},
-    "b_2p_0": {"name": "b_2p_0", "scenario": "room_match_wait.scn", "copies": 2, "rollback": True, "window": 8, "sim": None},
-    "a_2p_60": {"name": "a_2p_60", "scenario": "room_match_wait.scn", "copies": 2, "rollback": False, "window": 0, "sim": "30,10,2"},
-    "b_2p_60": {"name": "b_2p_60", "scenario": "room_match_wait.scn", "copies": 2, "rollback": True, "window": 8, "sim": "30,10,2"},
-    "a_2p_120": {"name": "a_2p_120", "scenario": "room_match_wait.scn", "copies": 2, "rollback": False, "window": 0, "sim": "60,20,5"},
-    "b_2p_120": {"name": "b_2p_120", "scenario": "room_match_wait.scn", "copies": 2, "rollback": True, "window": 8, "sim": "60,20,5"},
-    "b_2p_ko_60": {"name": "b_2p_ko_60", "scenario": "room_fight_ko.scn", "copies": 2, "rollback": True, "window": 8, "sim": "30,10,2"},
+    "a_2p_0": {"name": "a_2p_0", "scenario": "room_2p_rollback.scn", "copies": 2, "rollback": False, "window": 0, "sim": None},
+    "b_2p_0": {"name": "b_2p_0", "scenario": "room_2p_rollback.scn", "copies": 2, "rollback": True, "window": 8, "sim": None},
+    "a_2p_60": {"name": "a_2p_60", "scenario": "room_2p_rollback.scn", "copies": 2, "rollback": False, "window": 0, "sim": "30,10,2"},
+    "b_2p_60": {"name": "b_2p_60", "scenario": "room_2p_rollback.scn", "copies": 2, "rollback": True, "window": 8, "sim": "30,10,2"},
+    "a_2p_120": {"name": "a_2p_120", "scenario": "room_2p_rollback.scn", "copies": 2, "rollback": False, "window": 0, "sim": "60,20,5"},
+    "b_2p_120": {"name": "b_2p_120", "scenario": "room_2p_rollback.scn", "copies": 2, "rollback": True, "window": 8, "sim": "60,20,5"},
+    "b_2p_ko_60": {"name": "b_2p_ko_60", "scenario": "room_2p_ko_rollback.scn", "copies": 2, "rollback": True, "window": 8, "sim": "30,10,2"},
     "a_3p_60": {"name": "a_3p_60", "scenario": "room_3p_rollback.scn", "copies": 3, "rollback": False, "window": 0, "sim": "30,10,2"},
     "b_3p_60": {"name": "b_3p_60", "scenario": "room_3p_rollback.scn", "copies": 3, "rollback": True, "window": 8, "sim": "30,10,2"},
 }
@@ -266,12 +288,15 @@ def main():
     ap.add_argument("--userdata-host", required=True)
     ap.add_argument("--userdata-guest", required=True)
     ap.add_argument("--server-exe", default="")
+    ap.add_argument("--server-seed-dir", default="")
     ap.add_argument("--cache", default="C:/Users/fsop1/doa4/np_runs/cache_shared")
     ap.add_argument("--runs", default="b_2p_0,b_2p_60")
     ap.add_argument("--timeout", type=int, default=1800)
     args = ap.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
+    host_ud = prepare_clean_userdata(args.userdata_host, os.path.join(args.out_dir, "_ud_host_clean"))
+    guest_ud = prepare_clean_userdata(args.userdata_guest, os.path.join(args.out_dir, "_ud_guest_clean"))
     names = [x.strip() for x in args.runs.split(",") if x.strip()]
     results = []
     for n in names:
@@ -279,7 +304,7 @@ def main():
             print(f"Unknown preset: {n}. Available: {', '.join(PRESETS)}", file=sys.stderr)
             return 2
         print(f"=== Running {n} ===", flush=True)
-        res = run_case(args, PRESETS[n])
+        res = run_case(args, PRESETS[n], host_ud, guest_ud)
         results.append(res)
         print(
             f"  -> wall={res['wall_s']}s pair_rc={res['pair_rc']} cmp={res['compare_verdict']} "

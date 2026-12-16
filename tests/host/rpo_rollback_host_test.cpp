@@ -235,15 +235,20 @@ void TestFramePaceAndRbCapWire() {
   // No remote frame yet -> 0 (no pacing).
   CHECK(ComputeFramePaceUs(10, 0, 2, 60, &ema) == 0);
 
-  // Perfectly synced at 60 ms RTT (L = 1.8f): local=100, remote_max=100 (delay=2 -> est_remote=98, diff=2.0, raw_ahead=0.2 < 0.5).
+  // Perfectly synced at 60 ms RTT (L = 1.8f): local=100, remote_max=100 (delay=2 -> est_remote=98, diff=2.0, raw_ahead=0.2 in deadband).
   ema = 0.0f;
   int us = ComputeFramePaceUs(100, 100, 2, 60, &ema);
-  CHECK(us == 15500);
+  CHECK(us == 16667);
 
-  // Far ahead: local=105, remote_max=100, delay=2, rtt=60 -> raw_ahead = 7 - 1.8 = 5.2.
+  // Behind peer (ema <= -0.75f): gentle catch-up at 16000 us.
+  ema = -1.5f;
+  us = ComputeFramePaceUs(98, 100, 2, 60, &ema);
+  CHECK(us == 16000);
+
+  // Ahead of peer: local=105, remote_max=100, delay=2, rtt=60 -> raw_ahead = 7 - 1.8 = 5.2.
   ema = 2.0f;
   us = ComputeFramePaceUs(105, 100, 2, 60, &ema);
-  CHECK(us > 16667 && us <= 18667);
+  CHECK(us > 16667 && us <= 19167);
 
   // 0xFFB3 RB_CAP wire format: strictly < 21 bytes (8 bytes) and byte +2 == 0x52 ('R' > 26).
   const auto pkt = PackRbCap(8);
@@ -263,6 +268,140 @@ void TestFramePaceAndRbCapWire() {
   CHECK(!ParseRbCap(std::span<const uint8_t>(pkt.data(), 4)).has_value());
 }
 
+void TestDelay1InitialTickConfirmed() {
+  RollbackEngine eng;
+  const uint64_t xuids[kMaxParticipants] = {0x1111u, 0x2222u, 0, 0};
+  eng.SyncMatch(0xAA01u, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+  CHECK(eng.ConfirmedTick() == 0u);
+  CHECK(!eng.HasRealInput(0u, 1u));
+  CHECK(!eng.HasRealInput(1u, 1u));
+
+  // If local tick 1 (frame 0 + delay) is NOT recorded yet, confirmed tick stays at 0 even when tick 2+ arrive.
+  eng.OnRemoteInput(0xAA01u, 0x2222u, 1u, MakeInput(0x10));
+  eng.RecordLocalInput(2u, MakeInput(0x20));
+  eng.OnRemoteInput(0xAA01u, 0x2222u, 2u, MakeInput(0x21));
+  CHECK(eng.ConfirmedTick() == 0u);
+
+  // Once tick 1 local input is absorbed (via OnLocalInputStored or ring mirror), confirmed jumps directly to 2!
+  eng.RecordLocalInput(1u, MakeInput(0x11));
+  CHECK(eng.HasRealInput(0u, 1u));
+  CHECK(eng.ConfirmedTick() == 2u);
+}
+
+void TestGetRealInputPreservedAfterRollback() {
+  RollbackEngine eng;
+  const uint64_t xuids[kMaxParticipants] = {0x1111u, 0x2222u, 0, 0};
+  eng.SyncMatch(0xAA02u, 3u, 2u, xuids, 1u, /*delay=*/2u, /*window=*/8u);
+  // Pre-send local inputs up to tick 12 (current tick 10 + delay 2), with distinct payloads.
+  for (uint32_t t = 2; t <= 12; ++t) {
+    eng.RecordLocalInput(t, MakeInput(static_cast<uint8_t>(0x40u + t)));
+  }
+  for (uint32_t t = 2; t <= 8; ++t) {
+    eng.OnRemoteInput(0xAA02u, 0x1111u, t, MakeInput(0x01u));
+  }
+  // Predict ticks 9 and 10 (remote missing), then real remote 9 arrives with a different button -> depth-2 rollback!
+  std::array<InputBytes, kMaxParticipants> inputs{};
+  bool pred = false;
+  CHECK(eng.PrepareTickInputs(9u, true, inputs, &pred) == StepDecision::kAdvancePredicted);
+  CHECK(eng.PrepareTickInputs(10u, true, inputs, &pred) == StepDecision::kAdvancePredicted);
+  eng.OnRemoteInput(0xAA02u, 0x1111u, 9u, MakeInput(0x99u));
+  const auto plan = eng.CheckRollback(10u);
+  CHECK(plan.has_value());
+  CHECK(plan->load_cut_tick == 8u);
+  CHECK(plan->depth == 2u);
+  eng.BeginResim(*plan);
+
+  // After LoadRpoCut(8) + BeginResim, local real inputs 9..12 (beyond load_cut_tick + delay) AND remote real input 9
+  // must all remain retrievable via GetRealInput so the guest ring can be restored before any lockstep wait.
+  InputBytes got{};
+  for (uint32_t t = 9; t <= 12; ++t) {
+    CHECK(eng.GetRealInput(1u, t, &got));
+    CHECK(got == MakeInput(static_cast<uint8_t>(0x40u + t)));
+  }
+  CHECK(eng.GetRealInput(0u, 9u, &got));
+  CHECK(got == MakeInput(0x99u));
+  CHECK(!eng.GetRealInput(0u, 10u, &got));
+}
+
+void TestResimConfirmedCutPruning() {
+  RollbackEngine eng;
+  const uint64_t xuids[kMaxParticipants] = {0x1111u, 0x2222u, 0, 0};
+  eng.SyncMatch(0xAA03u, 3u, 2u, xuids, 0u, /*delay=*/2u, /*window=*/8u);
+  for (uint32_t t = 2; t <= 12; ++t) eng.RecordLocalInput(t, MakeInput(1));
+  for (uint32_t t = 2; t <= 8; ++t) eng.OnRemoteInput(0xAA03u, 0x2222u, t, MakeInput(1));
+  std::array<InputBytes, kMaxParticipants> out{};
+  bool pred = false;
+  CHECK(eng.PrepareTickInputs(9u, true, out, &pred) == StepDecision::kAdvancePredicted);
+  CHECK(eng.PrepareTickInputs(10u, true, out, &pred) == StepDecision::kAdvancePredicted);
+  CHECK(eng.PrepareTickInputs(11u, true, out, &pred) == StepDecision::kAdvancePredicted);
+  // Real inputs arrive for 9 and 10 (10 is confirmed; 11 still unconfirmed). Mispred at 9 -> load cut 8, resim 9..11.
+  eng.OnRemoteInput(0xAA03u, 0x2222u, 9u, MakeInput(0x55));
+  eng.OnRemoteInput(0xAA03u, 0x2222u, 10u, MakeInput(0x56));
+  CHECK(eng.ConfirmedTick() == 10u);
+  const auto plan = eng.CheckRollback(11u);
+  CHECK(plan.has_value());
+  CHECK(plan->load_cut_tick == 8u);
+  eng.BeginResim(*plan);
+  // Done tick 9 < confirmed_tick (10): cannot ever be rolled back to again -> skip cut!
+  CHECK(!eng.ShouldSaveResimCut(9u));
+  // Done tick 10 == confirmed_tick (10): earliest future load_cut_tick -> MUST save cut!
+  CHECK(eng.ShouldSaveResimCut(10u));
+  eng.NoteCutSaved(MakeCutKey(eng.Epoch(), 10u));
+  // Deduplicated once saved.
+  CHECK(!eng.ShouldSaveResimCut(10u));
+  // Done tick 11 > confirmed_tick (10): MUST save cut!
+  CHECK(eng.ShouldSaveResimCut(11u));
+
+  // Depth-2 rollback where first_resim_tick is the new confirmed tick (next tick still unconfirmed):
+  // load_cut_tick is deduplicated by BeginResim's NoteCutSaved, while first_resim_tick MUST be saved on Path [A]!
+  RollbackEngine eng2;
+  eng2.SyncMatch(0xAA05u, 3u, 2u, xuids, 0u, /*delay=*/2u, /*window=*/8u);
+  for (uint32_t t = 2; t <= 12; ++t) eng2.RecordLocalInput(t, MakeInput(1));
+  for (uint32_t t = 2; t <= 8; ++t) eng2.OnRemoteInput(0xAA05u, 0x2222u, t, MakeInput(1));
+  CHECK(eng2.PrepareTickInputs(9u, true, out, &pred) == StepDecision::kAdvancePredicted);
+  CHECK(eng2.PrepareTickInputs(10u, true, out, &pred) == StepDecision::kAdvancePredicted);
+  eng2.OnRemoteInput(0xAA05u, 0x2222u, 9u, MakeInput(0x77));
+  CHECK(eng2.ConfirmedTick() == 9u);
+  const auto plan2 = eng2.CheckRollback(10u);
+  CHECK(plan2.has_value());
+  CHECK(plan2->load_cut_tick == 8u);
+  CHECK(plan2->depth == 2u);
+  eng2.BeginResim(*plan2);
+  // Before tick 9 finishes (resim_next == 9, done_tick == 8): deduplicated against load_cut_tick (8).
+  CHECK(!eng2.ShouldSaveResimCut(8u));
+  // After tick 9 finishes (resim_next == 10, done_tick == 9 == confirmed_tick): MUST save cut 9 so tick 10 can roll back to 9!
+  eng2.CompleteResimTick();
+  CHECK(eng2.ResimNextTick() == 10u);
+  CHECK(eng2.ShouldSaveResimCut(eng2.ResimNextTick() - 1u));
+}
+
+void TestProactiveResendRequestAndCooldown() {
+  RollbackEngine eng;
+  const uint64_t xuids[kMaxParticipants] = {0x1111u, 0x2222u, 0, 0};
+  eng.SyncMatch(0xAA04u, 3u, 2u, xuids, 0u, /*delay=*/2u, /*window=*/8u);
+  for (uint32_t t = 2; t <= 15; ++t) eng.RecordLocalInput(t, MakeInput(1));
+  for (uint32_t t = 2; t <= 8; ++t) eng.OnRemoteInput(0xAA04u, 0x2222u, t, MakeInput(1));
+  // Remote tick 9 is missing; confirmed == 8.
+  uint32_t p_idx = 99u, req_t = 0u;
+  // Too young (current 11 < 9 + 3 = 12): no resend yet.
+  CHECK(!eng.NeedsProactiveResend(11u, 3u, 1000000, 50000, &p_idx, &req_t));
+  // Reaches age 3 (current 12 >= 9 + 3): fires resend for participant 1, tick 9!
+  CHECK(eng.NeedsProactiveResend(12u, 3u, 1000000, 50000, &p_idx, &req_t));
+  CHECK(p_idx == 1u);
+  CHECK(req_t == 9u);
+  CHECK(eng.Summary().proactive_resends == 1u);
+  // Within cooldown (20 ms < 50 ms): suppressed.
+  CHECK(!eng.NeedsProactiveResend(13u, 3u, 1020000, 50000, &p_idx, &req_t));
+  // After cooldown (60 ms >= 50 ms): fires again.
+  CHECK(eng.NeedsProactiveResend(14u, 3u, 1060000, 50000, &p_idx, &req_t));
+  CHECK(req_t == 9u);
+  CHECK(eng.Summary().proactive_resends == 2u);
+  // Once tick 9 arrives, confirmed advances to 9; tick 10 is now the earliest missing tick.
+  eng.OnRemoteInput(0xAA04u, 0x2222u, 9u, MakeInput(1));
+  CHECK(eng.NeedsProactiveResend(14u, 3u, 1065000, 50000, &p_idx, &req_t));
+  CHECK(req_t == 10u);
+}
+
 }  // namespace
 
 int main() {
@@ -271,6 +410,10 @@ int main() {
   TestWindowCapAndResendHistory128();
   TestFourPlayerTagConfirmedTick();
   TestFramePaceAndRbCapWire();
+  TestDelay1InitialTickConfirmed();
+  TestGetRealInputPreservedAfterRollback();
+  TestResimConfirmedCutPruning();
+  TestProactiveResendRequestAndCooldown();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;

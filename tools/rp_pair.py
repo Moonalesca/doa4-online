@@ -2157,6 +2157,8 @@ class Run:
         a = self.a
         self.label = "the start of the local server"
         args = ["start", "--run-dir", self.server_dir, "--build", getattr(a, "server_build", None) or SERVER_BUILD]
+        if getattr(a, "server_exe", None):
+            args += ["--exe", a.server_exe]
         if getattr(a, "server_delay_ms", None) is not None:
             args += ["--debug-delay-ms", str(int(a.server_delay_ms))]
         if self.server_room_cap is not None:  # room-cap trial (A7): last, after --build and --debug-delay-ms
@@ -2834,6 +2836,8 @@ def build_parser():
                          "np_runs) through tools/rpo_server.py before the copies and stop it after them; with --rp online "
                          f"each copy gets DOA4_RPO_SERVER={SERVER_ADDR}, DOA4_RPO_KEY=<its server.pub> and "
                          "DOA4_RPO_ALLOW_PRIVATE=1 (with --rp online or no --rp)")
+    ap.add_argument("--server-exe",
+                    help="prebuilt d4ro-server.exe passed as --exe to rpo_server.py start (skips go build)")
     ap.add_argument("--block-direct-copy",
                     help="real online Phase 6 Task 24b: the copy (1 or 2; 3 with --copies 3) that gets "
                          "DOA4_RPO_BLOCK_DIRECT=1 (it drops every DIRECT datagram it receives; needs --server-run-dir; the "

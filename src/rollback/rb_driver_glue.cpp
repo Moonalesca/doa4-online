@@ -85,7 +85,10 @@ void SdkBoundary(uint32_t frame) { rex::savestate::Boundary(frame); }
 bool SdkCanLoad(uint32_t frame) { return rex::savestate::CanLoad(frame); }
 rex::savestate::LoadResult SdkLoad(uint32_t frame) { return rex::savestate::Load(frame); }
 void SdkMark(uint32_t frame, uint32_t reason) { rex::savestate::MarkNotLoadable(frame, reason); }
-bool SdkCutBegin() { return rex::savestate::CutBegin(); }
+bool SdkCutBegin() {
+  if (doa4::rpo::rollback::Active()) WaitHostKind2Idle();
+  return rex::savestate::CutBegin();
+}
 void SdkCutEnd() { rex::savestate::CutEnd(); }
 rex::savestate::GpuDrain SdkDrain(uint32_t ms) { return rex::savestate::DrainGpu(ms); }
 
@@ -161,8 +164,12 @@ bool SaveViewReadBe32(uint32_t address, uint32_t* out) {
   return true;
 }
 
+// Runtime savestate ring capacity: 20 frames (within SDK kMaxWindow = 64) gives headroom for consecutive
+// multi-frame rollbacks without evicting the oldest confirmed cut while keeping memory overhead ~1 MB.
+constexpr uint32_t kRuntimeDriverWindow = 20;
+
 HostRing& TheHostRing() {
-  static HostRing* const ring = new HostRing(kDriverWindow);
+  static HostRing* const ring = new HostRing(kRuntimeDriverWindow);
   return *ring;
 }
 
@@ -373,6 +380,7 @@ DriverOps MakeOps() {
 // is refused ("[rb] load smoke refused: rung2 on", before the driver line) and the config carries load_smoke false.
 DriverConfig ReadConfig(bool rung2_on) {
   DriverConfig c;
+  c.window = kRuntimeDriverWindow;
   const char* on = std::getenv("DOA4_RB_DRIVER");
   c.on = !(on != nullptr && std::strcmp(on, "0") == 0);
   const char* smoke = std::getenv("DOA4_RB_LOAD_SMOKE");

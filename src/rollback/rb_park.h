@@ -76,4 +76,8 @@ Park ParkOthers(uint32_t caller_id, const ParkClock& clock, const ParkCensus& ce
 // XThread id (0 on a thread with no XThread: it has no row, so no row is skipped).
 Park ParkOthersNow(rex::savestate::ThreadRow* rows, size_t* n, ParkStats* stats);
 
+// rb_park_glue.cpp: yields briefly (up to 5 ms) outside CutBegin until host kind-2 threads (audio_worker / xma_decoder)
+// are idle outside guest callbacks (site == 0 && lr == 0). Prevents kSitesDiffer when rex_audio_lockstep is off.
+void WaitHostKind2Idle();
+
 }  // namespace doa4::rb

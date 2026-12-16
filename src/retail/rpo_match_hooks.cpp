@@ -282,6 +282,9 @@ REX_HOOK_RAW(sub_8242F270) {
     return;
   }
   __imp__sub_8242F270(ctx, base);
+  if (g_in_room.load(std::memory_order_relaxed)) {
+    doa4::rpo::rollback::OnLocalInputStored(base);
+  }
 }
 
 REX_HOOK_RAW(sub_8242F368) {
@@ -824,17 +827,18 @@ REX_HOOK_RAW(sub_8242F6E0) {
                                                               &rb_skip_store_send, &rb_is_resim);
 
   if (!rb_handled) {
+    const mt::NetmatchView v_wait = mt::ReadNetmatch(base + kMwNetmatch);
     if (doa4::rpo::Carrier* const carrier = live::MatchCarrier()) {
-      const auto has_input = [carrier, &v](uint64_t sender, uint32_t frame) {
-        return carrier->InputArrived(v.match_id, sender, frame);
+      const auto has_input = [carrier, &v_wait](uint64_t sender, uint32_t frame) {
+        return carrier->InputArrived(v_wait.match_id, sender, frame);
       };
-      cls = mt::ClassifyStep(v, local_id, true, has_input);
+      cls = mt::ClassifyStep(v_wait, local_id, true, has_input);
 
       if (cls == mt::StepClass::kTable) {
-        if (mt::ShouldTake(cls, v, step_in_scope, cap_ms)) {
-          g_taken.fetch_add(uint32_t(MwTake(ctx, base, v.match_id)), std::memory_order_relaxed);
+        if (mt::ShouldTake(cls, v_wait, step_in_scope, cap_ms)) {
+          g_taken.fetch_add(uint32_t(MwTake(ctx, base, v_wait.match_id)), std::memory_order_relaxed);
         }
-      } else if (cls == mt::StepClass::kNeither && can_step_advance && v.end_armed == 0 && v.delay >= 1 &&
+      } else if (cls == mt::StepClass::kNeither && can_step_advance && v_wait.end_armed == 0 && v_wait.delay >= 1 &&
                  step_in_scope && cap_ms > 0) {
         // Send-Before-Wait: transmit local input for next_tick + delay BEFORE waiting for remote next_tick, so our wait
         // never delays our peer's arrival (matching GekkoNet's (D+1)*16.67 - W_sim one-way budget, saving 1 full frame).
@@ -864,27 +868,27 @@ REX_HOOK_RAW(sub_8242F6E0) {
           ctx.r5.u64 = pad_floats;
           __imp__sub_8242F270(ctx, base);
           ctx.r3.u64 = kMwNetmatch;
-          ctx.r4.u64 = (next_tick + v.delay) & 0x1Fu;
+          ctx.r4.u64 = (next_tick + v_wait.delay) & 0x1Fu;
           __imp__sub_8242F368(ctx, base);
           MwStore32(base, kMwNetmatch + 64, saved_tick);
           MwStore32(base, kMwNetmatch + 60, saved_written);
         }
 
         // Now wait event-driven for remote next_tick while our local next_tick + delay is already in flight.
-        const mt::LocalMember me = mt::FindLocal(v, local_id);
-        const mt::WaitInputs w = mt::ReadWaitInputs(v, local_id, true, step_in_scope, cap_ms, has_input);
+        const mt::LocalMember me = mt::FindLocal(v_wait, local_id);
+        const mt::WaitInputs w = mt::ReadWaitInputs(v_wait, local_id, true, step_in_scope, cap_ms, has_input);
         mt::GiveUp giveup_copy;
         {
           std::lock_guard<std::mutex> lk(g_step_mu);
           giveup_copy = g_step_giveup;
         }
         const mt::FrameWaitOut fw = mt::FrameWait(
-            w, v, me, giveup_copy,
+            w, v_wait, me, giveup_copy,
             [carrier](uint64_t sender) { return carrier->LastInputSeq(sender); },
             [&] {
               return mt::WaitForOthers(
                   cap_ms, MwNowUs,
-                  [&] { return mt::ReadWaitInputs(v, local_id, true, step_in_scope, cap_ms, has_input).others_ready; },
+                  [&] { return mt::ReadWaitInputs(v_wait, local_id, true, step_in_scope, cap_ms, has_input).others_ready; },
                   [carrier](int64_t remaining_us) {
                     return carrier->WaitInput(std::chrono::microseconds(remaining_us));
                   });
@@ -907,8 +911,8 @@ REX_HOOK_RAW(sub_8242F6E0) {
           }
         }
         // If remote next_tick arrived during the wait (or right as we pre-sent), drain it into the game's ring now.
-        if (mt::ClassifyStep(v, local_id, true, has_input) == mt::StepClass::kTable) {
-          g_taken.fetch_add(uint32_t(MwTake(ctx, base, v.match_id)), std::memory_order_relaxed);
+        if (mt::ClassifyStep(v_wait, local_id, true, has_input) == mt::StepClass::kTable) {
+          g_taken.fetch_add(uint32_t(MwTake(ctx, base, v_wait.match_id)), std::memory_order_relaxed);
         }
       } else if (cls == mt::StepClass::kBit) {
         // Already in time: reset give-up streak just as FrameWait would on an in-time frame.

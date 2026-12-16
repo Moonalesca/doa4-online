@@ -25,8 +25,10 @@ all wait ud/online/rpo.log:rooms: members 3 \( 90
 # Copy 1 enters Match 1 (PLAYER 2).
 1 pad 264 -; shot; 104 -; shot; 390 -; shot; 4 START; 100 -; shot; 4 A; 100 -; shot; 160 -; shot; 4 A
 2 wait ud/online/rpo.log:NetDll_sendto 0x1 0x[0-9a-f]+ @833FC418 0xee 0x0 90
-# Copy 2 starts game.
+# Copy 2 starts game; Copy 1 (challenger) readies up via rpo_ready (0xFFB2).
 2 pad 550 -; shot; 310 -; shot; 4 DOWN; 60 -; shot; 4 A; 100 -; shot; 200 -; shot; 60 -; shot; 4 A
+1 wait game.log:\[doa4\]\[NET\] overlay: shown 120
+1 pad 30 -; 4 A; 30 -; shot
 both wait game.log:\[doa4\]\[F1\] start: 240
 # Character select (Copy 1 & Copy 2; Copy 3 remains spectator).
 1 pad 450 -; 4 DOWN; 122 -; shot; 4 A; shot
@@ -36,10 +38,10 @@ both wait game.log:\[doa4\]\[F1\] start: 240
 1 pad 30 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 44 -; 4 RIGHT; 40 -; shot
 both wait out/rp_fight_hash.txt:^h 1 240 [0-9a-f] 240
 # Fight with deterministic active combat inputs while Copy 3 spectates and snaps periodic shots.
-1 pad random 1200 55 0; shot
-2 pad random 1200 56 0; shot
+1 pad random 2400 55 0; shot
+2 pad random 2400 56 0; shot
 3 pad 300 -; shot; 300 -; shot; 300 -; shot; 300 -; shot
 both wait out/rp_fight_hash.txt:^match-end 1 winner= 480
-all pad 600 -; shot
-all frames 720
+all pad 300 -; shot
+all frames 360
 all quit

@@ -32,8 +32,9 @@ int ComputeFramePaceUs(uint32_t local_tick, uint32_t min_remote_max_frame, uint3
   const float raw_ahead = static_cast<float>(static_cast<double>(local_tick) - est_remote_tick - one_way_frames);
   const float smoothed = 0.85f * (*ema_ahead) + 0.15f * raw_ahead;
   *ema_ahead = smoothed;
-  if (smoothed < 0.5f) return 15500;
-  const int extra = std::clamp(static_cast<int>(std::lround(static_cast<double>(smoothed) * 500.0)), 0, 2000);
+  if (smoothed <= -0.75f) return 16000;
+  if (smoothed < 0.25f) return 16667;
+  const int extra = std::clamp(static_cast<int>(std::lround(static_cast<double>(smoothed) * 650.0)), 0, 2500);
   return 16667 + extra;
 }
 
@@ -59,12 +60,13 @@ std::string SummaryLine(const MatchSummary& s) {
   std::snprintf(buf, sizeof buf,
                 "rb-summary match=%016llx ticks=%u rollbacks=%llu max_depth=%u resim_frames=%llu pred_hits=%llu "
                 "pred_misses=%llu window_stalls=%llu load_refused=%llu load_avg_us=%.1f load_max_us=%.1f "
-                "resim_avg_ms=%.2f resim_max_ms=%.2f",
+                "resim_avg_ms=%.2f resim_max_ms=%.2f proactive_resends=%llu",
                 static_cast<unsigned long long>(s.match_id), s.ticks, static_cast<unsigned long long>(s.rollbacks),
                 s.max_depth, static_cast<unsigned long long>(s.resim_frames),
                 static_cast<unsigned long long>(s.pred_hits), static_cast<unsigned long long>(s.pred_misses),
                 static_cast<unsigned long long>(s.window_stalls), static_cast<unsigned long long>(s.load_refused),
-                load_avg, s.load_us_max, resim_avg_ms, resim_max_ms);
+                load_avg, s.load_us_max, resim_avg_ms, resim_max_ms,
+                static_cast<unsigned long long>(s.proactive_resends));
   return std::string(buf);
 }
 
@@ -150,6 +152,20 @@ int RollbackEngine::FindParticipant(uint64_t xuid) const {
     if (participants_[i].xuid == xuid) return static_cast<int>(i);
   }
   return -1;
+}
+
+bool RollbackEngine::HasRealInput(uint32_t participant_index, uint32_t tick) const {
+  if (!active_ || participant_index >= member_count_) return false;
+  const Slot& s = participants_[participant_index].ring[tick & kHistoryMask];
+  return s.has_real && s.real_tick == tick;
+}
+
+bool RollbackEngine::GetRealInput(uint32_t participant_index, uint32_t tick, InputBytes* out) const {
+  if (!active_ || participant_index >= member_count_ || out == nullptr) return false;
+  const Slot& s = participants_[participant_index].ring[tick & kHistoryMask];
+  if (!s.has_real || s.real_tick != tick) return false;
+  *out = s.real_bytes;
+  return true;
 }
 
 void RollbackEngine::RecordLocalInput(uint32_t tick, const InputBytes& bytes) {
@@ -355,6 +371,33 @@ void RollbackEngine::NoteLoadRefused() {
   has_mispred_ = false;
   earliest_mispred_tick_ = 0;
   AbortResim();
+}
+
+bool RollbackEngine::NeedsProactiveResend(uint32_t current_tick, uint32_t min_age_ticks, int64_t now_us,
+                                          int64_t cooldown_us, uint32_t* out_participant_idx, uint32_t* out_tick) {
+  if (!active_ || member_count_ < 2 || current_tick <= confirmed_tick_) return false;
+  const uint32_t first_unconfirmed = confirmed_tick_ + 1u;
+  if (current_tick < first_unconfirmed + min_age_ticks) return false;
+  for (uint32_t i = 0; i < member_count_; ++i) {
+    if (i == local_index_) continue;
+    Participant& p = participants_[i];
+    // Find earliest missing tick in [first_unconfirmed .. current_tick - min_age_ticks] for this participant.
+    const uint32_t max_req = current_tick - min_age_ticks;
+    for (uint32_t t = first_unconfirmed; t <= max_req; ++t) {
+      const Slot& s = p.ring[t & kHistoryMask];
+      if (s.has_real && s.real_tick == t) continue;
+      if (p.last_resend_tick == t && p.last_resend_us > 0 && (now_us - p.last_resend_us) < cooldown_us) {
+        break;  // already requested this participant's earliest missing tick recently
+      }
+      p.last_resend_tick = t;
+      p.last_resend_us = now_us;
+      ++summary_.proactive_resends;
+      if (out_participant_idx) *out_participant_idx = i;
+      if (out_tick) *out_tick = t;
+      return true;
+    }
+  }
+  return false;
 }
 
 void RollbackEngine::NoteLoadTimingUs(double us) {

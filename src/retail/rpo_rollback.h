@@ -59,6 +59,7 @@ struct MatchSummary {
   uint64_t pred_misses = 0;
   uint64_t window_stalls = 0;
   uint64_t load_refused = 0;
+  uint64_t proactive_resends = 0;
   double load_us_sum = 0.0;
   double load_us_max = 0.0;
   double resim_us_sum = 0.0;
@@ -79,11 +80,12 @@ std::array<uint8_t, kRbCapBytes> PackRbCap(uint8_t window);
 bool IsRbCapPacket(std::span<const uint8_t> d);
 std::optional<uint8_t> ParseRbCap(std::span<const uint8_t> d);
 
-// Frame-period pacer matching np_rules.h RbTargetFrameUs curve:
+// Three-zone drift-free frame-period pacer:
 //   - Returns 0 if min_remote_max_frame == 0.
 //   - Estimates raw_ahead = (local_tick - (min_remote_max_frame - delay)) - rtt_ms / 33.333f.
 //   - Smooths into *ema_ahead (0.85 / 0.15).
-//   - Below 0.5f ahead -> 15500 us floor; >= 0.5f -> 16667 + min(2000, lround(ahead * 500)).
+//   - Behind (<= -0.75f) -> 16000 us catch-up; deadband (-0.75f, 0.25f) -> 16667 us (exact 60 Hz, zero drift);
+//     ahead (>= 0.25f) -> 16667 + min(2500, lround(ahead * 650)).
 int ComputeFramePaceUs(uint32_t local_tick, uint32_t min_remote_max_frame, uint32_t delay, uint32_t max_rtt_ms,
                        float* ema_ahead);
 
@@ -110,6 +112,8 @@ class RollbackEngine {
   uint8_t Window() const { return window_; }
 
   // Local 128-tick input history (recorded when sending tick + delay; survives rollback guest-ring rewinds).
+  bool HasRealInput(uint32_t participant_index, uint32_t tick) const;
+  bool GetRealInput(uint32_t participant_index, uint32_t tick, InputBytes* out) const;
   void RecordLocalInput(uint32_t tick, const InputBytes& bytes);
   bool GetLocalInput(uint32_t tick, InputBytes* out) const;
   uint32_t LocalSentMaxTick() const { return local_sent_max_tick_; }
@@ -136,6 +140,10 @@ class RollbackEngine {
 
   // Cut-key deduplication (prevents pushing duplicate keys on stalled/non-advancing frames).
   bool ShouldSaveCut(int64_t cut_key) const { return !has_last_saved_cut_ || cut_key != last_saved_cut_key_; }
+  // During re-sim, ticks < confirmed_tick_ can never be rolled back to again (earliest misprediction is confirmed + 1).
+  bool ShouldSaveResimCut(uint32_t done_tick) const {
+    return active_ && done_tick >= confirmed_tick_ && ShouldSaveCut(MakeCutKey(epoch_, done_tick));
+  }
   void NoteCutSaved(int64_t cut_key) {
     has_last_saved_cut_ = true;
     last_saved_cut_key_ = cut_key;
@@ -150,6 +158,11 @@ class RollbackEngine {
   void NoteLoadRefused();
   bool RoundFallback() const { return round_fallback_; }
   void ClearRoundFallback() { round_fallback_ = false; }
+
+  // Returns true (and updates per-participant resend cooldown) if a remote participant is missing
+  // a tick <= current_tick that is at least `min_age_ticks` old and past `cooldown_us`.
+  bool NeedsProactiveResend(uint32_t current_tick, uint32_t min_age_ticks, int64_t now_us, int64_t cooldown_us,
+                            uint32_t* out_participant_idx, uint32_t* out_tick);
 
   void NoteLoadTimingUs(double us);
   void NoteResimTimingUs(double us);
@@ -176,6 +189,8 @@ class RollbackEngine {
     uint32_t last_confirmed_tick = 0;
     InputBytes last_confirmed_bytes{};
     uint32_t max_remote_frame = 0;
+    uint32_t last_resend_tick = 0;
+    int64_t last_resend_us = 0;
   };
 
   void AdvanceConfirmedTick();

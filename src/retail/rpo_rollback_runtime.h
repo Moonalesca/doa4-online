@@ -31,6 +31,9 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base);
 // If an incoming resend request is answered directly from our 128-tick local history, returns true (caller skips __imp__).
 bool OnType9Receive(uint8_t* base, uint32_t pkt_addr, uint32_t from_addr);
 
+// Called from sub_8242F270 after DOA4 packs a local input normally (e.g. frame 0 + delay on consumed == 0).
+void OnLocalInputStored(uint8_t* base);
+
 // Called from sub_8242F6E0 before WaitForOthers / __imp__sub_8242F6E0.
 // Returns true if rollback handled this tick (caller skips WaitForOthers and sets skip-store/send per out_skip_store_send).
 bool OnMatchStepPre(::PPCContext& ctx, uint8_t* base, bool fight, uint32_t pad_buttons, uint32_t pad_floats_addr,
@@ -49,6 +52,7 @@ inline int64_t CurrentCutKey() { return -1; }
 inline bool TakeSceneDiscontinuity() { return false; }
 inline FrameHeadAction OnFrameHead(::PPCContext&, uint8_t*) { return FrameHeadAction::kInactive; }
 inline bool OnType9Receive(uint8_t*, uint32_t, uint32_t) { return false; }
+inline void OnLocalInputStored(uint8_t*) {}
 inline bool OnMatchStepPre(::PPCContext&, uint8_t*, bool, uint32_t, uint32_t, bool* out_skip_store_send,
                            bool* out_is_resim) {
   if (out_skip_store_send) *out_skip_store_send = false;
