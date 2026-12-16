@@ -706,7 +706,7 @@ int RollbackDelayFromRtt(int rtt_ms) {
   if (rtt_ms <= 65) return 1;
   if (rtt_ms <= 100) return 2;
   if (rtt_ms <= 155) return 3;
-  if (rtt_ms <= 210) return 4;
+  if (rtt_ms <= 180) return 4;
   return 5;
 }
 
