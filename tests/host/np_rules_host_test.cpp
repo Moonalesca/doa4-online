@@ -2114,7 +2114,11 @@ static void TestRollbackHelpers() {
   CHECK(rules::RollbackDelayFromRtt(180) == 4);
   CHECK(rules::RollbackDelayFromRtt(181) == 5);
   CHECK(rules::RollbackDelayFromRtt(200) == 5);
-  CHECK(rules::RollbackDelayFromRtt(400) == 5);
+  CHECK(rules::RollbackDelayFromRtt(215) == 5);
+  CHECK(rules::RollbackDelayFromRtt(216) == 6);
+  CHECK(rules::RollbackDelayFromRtt(250) == 6);
+  CHECK(rules::RollbackDelayFromRtt(251) == 7);
+  CHECK(rules::RollbackDelayFromRtt(400) == 7);
 
   Group("RollbackFightActive: requires fight_state==2 AND fight_phase>=2 (excludes phase 1 loading/intro)");
   CHECK(!rules::RollbackFightActive(0, 2));

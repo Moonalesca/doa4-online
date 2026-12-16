@@ -707,7 +707,9 @@ int RollbackDelayFromRtt(int rtt_ms) {
   if (rtt_ms <= 100) return 2;
   if (rtt_ms <= 155) return 3;
   if (rtt_ms <= 180) return 4;
-  return 5;
+  if (rtt_ms <= 215) return 5;
+  if (rtt_ms <= 250) return 6;
+  return 7;
 }
 
 bool RollbackFightActive(uint8_t fight_state, uint8_t fight_phase) {

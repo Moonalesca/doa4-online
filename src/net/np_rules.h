@@ -215,7 +215,7 @@ uint8_t RollbackMenuDelay(uint8_t base_delay, bool fight_or_unconfirmed, float p
 
 // Rollback-mode Auto input delay from measured ping (RTT ms): accounts for ~15 ms lobby-to-fight RTT rise so both
 // fast and slower/Proton peers hold a locked 60 fps while still saving 1-3 frames vs lockstep
-// (1f <=65 ms, 2f <=100 ms, 3f <=155 ms, 4f <=180 ms, 5f >180 ms; 2f when unmeasured).
+// (1f <=65 ms, 2f <=100 ms, 3f <=155 ms, 4f <=180 ms, 5f <=215 ms, 6f <=250 ms, 7f >250 ms; 2f when unmeasured).
 int RollbackDelayFromRtt(int rtt_ms);
 
 // True when a rollback session should predict/roll back: in an active fight round (fight_state == 2) AND past the
