@@ -1,0 +1,365 @@
+#include "rpo_rollback.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+namespace doa4::rpo::rb_core {
+
+std::array<uint8_t, kRbCapBytes> PackRbCap(uint8_t window) {
+  const uint8_t w = window > kMaxWindow ? kMaxWindow : window;
+  return {kRbCapMagic0, kRbCapMagic1, kRbCapTag, kRbCapVersion, w, 0u, 0u, 0u};
+}
+
+bool IsRbCapPacket(std::span<const uint8_t> d) {
+  return d.size() >= 3 && d[0] == kRbCapMagic0 && d[1] == kRbCapMagic1 && d[2] == kRbCapTag;
+}
+
+std::optional<uint8_t> ParseRbCap(std::span<const uint8_t> d) {
+  if (d.size() < kRbCapBytes || d.size() >= 21) return std::nullopt;
+  if (!IsRbCapPacket(d)) return std::nullopt;
+  if (d[3] != kRbCapVersion) return std::nullopt;
+  if (d[4] > kMaxWindow) return std::nullopt;
+  return d[4];
+}
+
+int ComputeFramePaceUs(uint32_t local_tick, uint32_t min_remote_max_frame, uint32_t delay, uint32_t max_rtt_ms,
+                       float* ema_ahead) {
+  if (min_remote_max_frame == 0 || ema_ahead == nullptr) return 0;
+  const double est_remote_tick = static_cast<double>(min_remote_max_frame) - static_cast<double>(delay);
+  const double one_way_frames = static_cast<double>(max_rtt_ms) / 33.3333333333;
+  const float raw_ahead = static_cast<float>(static_cast<double>(local_tick) - est_remote_tick - one_way_frames);
+  const float smoothed = 0.85f * (*ema_ahead) + 0.15f * raw_ahead;
+  *ema_ahead = smoothed;
+  if (smoothed < 0.5f) return 15500;
+  const int extra = std::clamp(static_cast<int>(std::lround(static_cast<double>(smoothed) * 500.0)), 0, 2000);
+  return 16667 + extra;
+}
+
+std::string MeterLine(uint64_t match_id, uint32_t delay, uint8_t window, const MeterDelta& d, float ahead_ema,
+                      int pace_us) {
+  char buf[256];
+  std::snprintf(buf, sizeof buf,
+                "rb-meter match=%016llx delay=%u win=%u rb=%llu max_d=%u resim=%llu hit=%llu miss=%llu wstall=%llu "
+                "ahead=%.2f pace_us=%d",
+                static_cast<unsigned long long>(match_id), delay, static_cast<unsigned>(window),
+                static_cast<unsigned long long>(d.rollbacks), d.max_depth,
+                static_cast<unsigned long long>(d.resim_frames), static_cast<unsigned long long>(d.pred_hits),
+                static_cast<unsigned long long>(d.pred_misses), static_cast<unsigned long long>(d.window_stalls),
+                static_cast<double>(ahead_ema), pace_us);
+  return std::string(buf);
+}
+
+std::string SummaryLine(const MatchSummary& s) {
+  const double load_avg = s.rollbacks ? (s.load_us_sum / static_cast<double>(s.rollbacks)) : 0.0;
+  const double resim_avg_ms = s.rollbacks ? (s.resim_us_sum / static_cast<double>(s.rollbacks) / 1000.0) : 0.0;
+  const double resim_max_ms = s.resim_us_max / 1000.0;
+  char buf[320];
+  std::snprintf(buf, sizeof buf,
+                "rb-summary match=%016llx ticks=%u rollbacks=%llu max_depth=%u resim_frames=%llu pred_hits=%llu "
+                "pred_misses=%llu window_stalls=%llu load_refused=%llu load_avg_us=%.1f load_max_us=%.1f "
+                "resim_avg_ms=%.2f resim_max_ms=%.2f",
+                static_cast<unsigned long long>(s.match_id), s.ticks, static_cast<unsigned long long>(s.rollbacks),
+                s.max_depth, static_cast<unsigned long long>(s.resim_frames),
+                static_cast<unsigned long long>(s.pred_hits), static_cast<unsigned long long>(s.pred_misses),
+                static_cast<unsigned long long>(s.window_stalls), static_cast<unsigned long long>(s.load_refused),
+                load_avg, s.load_us_max, resim_avg_ms, resim_max_ms);
+  return std::string(buf);
+}
+
+void RollbackEngine::Reset() {
+  active_ = false;
+  match_id_ = 0;
+  ResetMatchState();
+}
+
+void RollbackEngine::ResetMatchState() {
+  member_count_ = 0;
+  local_index_ = 0;
+  delay_ = 1;
+  window_ = 0;
+  for (auto& p : participants_) p = Participant{};
+  confirmed_tick_ = 0;
+  local_sent_max_tick_ = 0;
+  has_mispred_ = false;
+  earliest_mispred_tick_ = 0;
+  resim_active_ = false;
+  resim_next_tick_ = 0;
+  resim_target_tick_ = 0;
+  resim_first_frame_ = false;
+  has_last_saved_cut_ = false;
+  last_saved_cut_key_ = -1;
+  round_fallback_ = false;
+  summary_ = MatchSummary{};
+  meter_ = MeterDelta{};
+}
+
+std::optional<MatchSummary> RollbackEngine::SyncMatch(uint64_t match_id, uint32_t state, uint32_t member_count,
+                                                      const uint64_t xuids[kMaxParticipants], uint32_t local_index,
+                                                      uint32_t delay, uint8_t window) {
+  std::optional<MatchSummary> finished;
+  const bool valid_match = (state == 3u && match_id != 0u && member_count >= 2u && member_count <= kMaxParticipants &&
+                            local_index < member_count);
+  if (!valid_match) {
+    if (active_) {
+      if (summary_.ticks > 0 || summary_.rollbacks > 0) finished = summary_;
+      active_ = false;
+      match_id_ = 0;
+      ResetMatchState();
+    }
+    return finished;
+  }
+
+  const uint8_t clamped_win = window > kMaxWindow ? kMaxWindow : window;
+  if (!active_ || match_id != match_id_) {
+    if (active_ && (summary_.ticks > 0 || summary_.rollbacks > 0)) finished = summary_;
+    ResetMatchState();
+    ++epoch_;
+    if (epoch_ == 0) epoch_ = 1;
+    active_ = true;
+    match_id_ = match_id;
+    member_count_ = member_count;
+    local_index_ = local_index;
+    for (uint32_t i = 0; i < member_count_; ++i) participants_[i].xuid = xuids[i];
+    summary_.match_id = match_id;
+  }
+  delay_ = delay < 1u ? 1u : delay;
+  window_ = clamped_win;
+  return finished;
+}
+
+int RollbackEngine::FindParticipant(uint64_t xuid) const {
+  if (xuid == 0) return -1;
+  for (uint32_t i = 0; i < member_count_; ++i) {
+    if (participants_[i].xuid == xuid) return static_cast<int>(i);
+  }
+  return -1;
+}
+
+void RollbackEngine::RecordLocalInput(uint32_t tick, const InputBytes& bytes) {
+  if (!active_ || local_index_ >= member_count_) return;
+  Participant& me = participants_[local_index_];
+  Slot& s = me.ring[tick & kHistoryMask];
+  s.has_real = true;
+  s.real_tick = tick;
+  s.real_bytes = bytes;
+  if (tick > local_sent_max_tick_) local_sent_max_tick_ = tick;
+  AdvanceConfirmedTick();
+}
+
+bool RollbackEngine::GetLocalInput(uint32_t tick, InputBytes* out) const {
+  if (!active_ || local_index_ >= member_count_ || out == nullptr) return false;
+  const Slot& s = participants_[local_index_].ring[tick & kHistoryMask];
+  if (!s.has_real || s.real_tick != tick) return false;
+  *out = s.real_bytes;
+  return true;
+}
+
+void RollbackEngine::OnRemoteInput(uint64_t match_id, uint64_t sender_xuid, uint32_t tick, const InputBytes& bytes) {
+  if (!active_ || match_id != match_id_) return;
+  const int idx = FindParticipant(sender_xuid);
+  if (idx < 0 || static_cast<uint32_t>(idx) == local_index_) return;
+
+  Participant& p = participants_[static_cast<size_t>(idx)];
+  if (tick > p.max_remote_frame) p.max_remote_frame = tick;
+
+  Slot& s = p.ring[tick & kHistoryMask];
+  if (s.has_real && s.real_tick == tick) return;  // already received
+  s.has_real = true;
+  s.real_tick = tick;
+  s.real_bytes = bytes;
+
+  if (!p.has_last_confirmed || tick >= p.last_confirmed_tick) {
+    p.has_last_confirmed = true;
+    p.last_confirmed_tick = tick;
+    p.last_confirmed_bytes = bytes;
+  }
+
+  if (s.has_used && s.used_tick == tick && s.used_predicted) {
+    s.used_predicted = false;
+    if (std::memcmp(s.used_bytes.data(), bytes.data(), kInputBytes) == 0) {
+      ++summary_.pred_hits;
+      ++meter_.pred_hits;
+    } else {
+      ++summary_.pred_misses;
+      ++meter_.pred_misses;
+      if (!has_mispred_ || tick < earliest_mispred_tick_) {
+        has_mispred_ = true;
+        earliest_mispred_tick_ = tick;
+      }
+    }
+  }
+  AdvanceConfirmedTick();
+}
+
+void RollbackEngine::AdvanceConfirmedTick() {
+  if (!active_ || member_count_ < 2) return;
+  for (;;) {
+    const uint32_t next = confirmed_tick_ + 1;
+    bool all_have = true;
+    for (uint32_t i = 0; i < member_count_; ++i) {
+      const Slot& s = participants_[i].ring[next & kHistoryMask];
+      if (!s.has_real || s.real_tick != next) {
+        all_have = false;
+        break;
+      }
+    }
+    if (!all_have) break;
+    confirmed_tick_ = next;
+  }
+}
+
+std::optional<RollbackPlan> RollbackEngine::CheckRollback(uint32_t current_tick) const {
+  if (!active_ || !has_mispred_) return std::nullopt;
+  if (earliest_mispred_tick_ == 0 || earliest_mispred_tick_ > current_tick) return std::nullopt;
+  RollbackPlan plan;
+  plan.load_cut_tick = earliest_mispred_tick_ - 1;
+  plan.first_resim_tick = earliest_mispred_tick_;
+  plan.target_tick = current_tick;
+  plan.depth = current_tick - earliest_mispred_tick_ + 1;
+  return plan;
+}
+
+void RollbackEngine::BeginResim(const RollbackPlan& plan) {
+  has_mispred_ = false;
+  earliest_mispred_tick_ = 0;
+  resim_active_ = true;
+  resim_next_tick_ = plan.first_resim_tick;
+  resim_target_tick_ = plan.target_tick;
+  resim_first_frame_ = true;
+
+  // Invalidate recorded `used` markers for ticks >= first_resim_tick so re-sim repopulates them cleanly.
+  for (uint32_t i = 0; i < member_count_; ++i) {
+    for (uint32_t t = plan.first_resim_tick; t <= plan.target_tick; ++t) {
+      Slot& s = participants_[i].ring[t & kHistoryMask];
+      if (s.has_used && s.used_tick == t) {
+        s.has_used = false;
+        s.used_predicted = false;
+      }
+    }
+  }
+
+  // The load restored the savestate at load_cut_tick (which is already in the savestate ring).
+  NoteCutSaved(MakeCutKey(epoch_, plan.load_cut_tick));
+
+  ++summary_.rollbacks;
+  if (plan.depth > summary_.max_depth) summary_.max_depth = plan.depth;
+  ++meter_.rollbacks;
+  if (plan.depth > meter_.max_depth) meter_.max_depth = plan.depth;
+}
+
+void RollbackEngine::CompleteResimTick() {
+  if (!resim_active_) return;
+  ++summary_.resim_frames;
+  ++meter_.resim_frames;
+  if (resim_next_tick_ >= resim_target_tick_) {
+    resim_active_ = false;
+    resim_first_frame_ = false;
+  } else {
+    ++resim_next_tick_;
+  }
+}
+
+void RollbackEngine::AbortResim() {
+  resim_active_ = false;
+  resim_first_frame_ = false;
+}
+
+StepDecision RollbackEngine::PrepareTickInputs(uint32_t tick, bool allow_predict,
+                                               std::array<InputBytes, kMaxParticipants>& out_inputs,
+                                               bool* out_used_prediction) {
+  if (out_used_prediction) *out_used_prediction = false;
+  if (!active_ || member_count_ < 2) return StepDecision::kWaitLockstep;
+
+  bool all_real = true;
+  for (uint32_t i = 0; i < member_count_; ++i) {
+    if (i == local_index_) continue;
+    const Slot& s = participants_[i].ring[tick & kHistoryMask];
+    if (!s.has_real || s.real_tick != tick) {
+      all_real = false;
+      break;
+    }
+  }
+
+  if (!all_real) {
+    if (!allow_predict || window_ == 0) return StepDecision::kWaitLockstep;
+    if (tick > confirmed_tick_ && (tick - confirmed_tick_) > window_) {
+      ++summary_.window_stalls;
+      ++meter_.window_stalls;
+      return StepDecision::kWaitLockstep;
+    }
+  }
+
+  bool used_pred = false;
+  for (uint32_t i = 0; i < member_count_; ++i) {
+    Participant& p = participants_[i];
+    Slot& s = p.ring[tick & kHistoryMask];
+    if (s.has_real && s.real_tick == tick) {
+      out_inputs[i] = s.real_bytes;
+      s.has_used = true;
+      s.used_tick = tick;
+      s.used_bytes = s.real_bytes;
+      s.used_predicted = false;
+    } else if (i == local_index_) {
+      // Early startup ticks (tick <= delay) before first local send carry neutral bytes.
+      out_inputs[i] = InputBytes{};
+      s.has_used = true;
+      s.used_tick = tick;
+      s.used_bytes = out_inputs[i];
+      s.used_predicted = false;
+    } else {
+      // Predict from the latest confirmed real input for this remote participant (or neutral if none yet).
+      const InputBytes pred = p.has_last_confirmed ? p.last_confirmed_bytes : InputBytes{};
+      out_inputs[i] = pred;
+      s.has_used = true;
+      s.used_tick = tick;
+      s.used_bytes = pred;
+      s.used_predicted = true;
+      used_pred = true;
+    }
+  }
+
+  if (out_used_prediction) *out_used_prediction = used_pred;
+  return used_pred ? StepDecision::kAdvancePredicted : StepDecision::kAdvanceReal;
+}
+
+uint32_t RollbackEngine::MinRemoteMaxFrame() const {
+  if (!active_ || member_count_ < 2) return 0;
+  uint32_t min_f = UINT32_MAX;
+  for (uint32_t i = 0; i < member_count_; ++i) {
+    if (i == local_index_) continue;
+    if (participants_[i].max_remote_frame < min_f) min_f = participants_[i].max_remote_frame;
+  }
+  return min_f == UINT32_MAX ? 0u : min_f;
+}
+
+void RollbackEngine::NoteLoadRefused() {
+  ++summary_.load_refused;
+  round_fallback_ = true;
+  has_mispred_ = false;
+  earliest_mispred_tick_ = 0;
+  AbortResim();
+}
+
+void RollbackEngine::NoteLoadTimingUs(double us) {
+  summary_.load_us_sum += us;
+  if (us > summary_.load_us_max) summary_.load_us_max = us;
+}
+
+void RollbackEngine::NoteResimTimingUs(double us) {
+  summary_.resim_us_sum += us;
+  if (us > summary_.resim_us_max) summary_.resim_us_max = us;
+}
+
+void RollbackEngine::NoteTickAdvanced(uint32_t tick) {
+  if (tick > summary_.ticks) summary_.ticks = tick;
+}
+
+MeterDelta RollbackEngine::TakeMeterDelta() {
+  const MeterDelta out = meter_;
+  meter_ = MeterDelta{};
+  return out;
+}
+
+}  // namespace doa4::rpo::rb_core

@@ -1,0 +1,278 @@
+// Host test for pure DOA ONLINE lobby rollback state machine (src/retail/rpo_rollback.h/.cpp).
+// Standard C++20 only (no SDK, no Windows). Prints "PASSED: N checks, 0 failures".
+#include "../../src/retail/rpo_rollback.h"
+
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+namespace {
+
+using namespace doa4::rpo::rb_core;
+
+int g_checks = 0;
+int g_failures = 0;
+
+void Check(bool cond, const char* expr, int line) {
+  ++g_checks;
+  if (!cond) {
+    ++g_failures;
+    std::fprintf(stderr, "FAIL line %d: %s\n", line, expr);
+  }
+}
+
+#define CHECK(x) Check(static_cast<bool>(x), #x, __LINE__)
+
+InputBytes MakeInput(uint32_t buttons, uint8_t tag = 0) {
+  InputBytes b{};
+  b[0] = uint8_t(buttons >> 24);
+  b[1] = uint8_t(buttons >> 16);
+  b[2] = uint8_t(buttons >> 8);
+  b[3] = uint8_t(buttons);
+  b[4] = tag;
+  return b;
+}
+
+void TestSyncMatchAndCutKeys() {
+  RollbackEngine eng;
+  const uint64_t xuids[4] = {0x1001, 0x2002, 0, 0};
+  eng.SyncMatch(0xAA01, 3, 2, xuids, 0, 2, 8);
+  CHECK(eng.Active());
+  CHECK(eng.Epoch() >= 1);
+  const uint32_t ep1 = eng.Epoch();
+
+  const int64_t k10 = MakeCutKey(ep1, 10);
+  const int64_t k11 = MakeCutKey(ep1, 11);
+  CHECK(k10 > 0);
+  CHECK(k11 == k10 + 1);
+
+  // Stalled / non-advancing cut-key dedup (Review Focus #1).
+  CHECK(eng.ShouldSaveCut(k10));
+  eng.NoteCutSaved(k10);
+  CHECK(!eng.ShouldSaveCut(k10));
+  CHECK(eng.ShouldSaveCut(k11));
+  eng.NoteCutSaved(k11);
+  CHECK(!eng.ShouldSaveCut(k11));
+
+  // Match change increments epoch and resets cut dedup.
+  eng.SyncMatch(0xAA02, 3, 2, xuids, 0, 2, 8);
+  CHECK(eng.Epoch() == ep1 + 1);
+  CHECK(MakeCutKey(eng.Epoch(), 10) > k11);
+  CHECK(eng.ShouldSaveCut(MakeCutKey(eng.Epoch(), 10)));
+
+  // state == 0 deactivates.
+  eng.SyncMatch(0, 0, 2, xuids, 0, 2, 8);
+  CHECK(!eng.Active());
+}
+
+void TestPredictionHitAndMispredictionRollback() {
+  RollbackEngine eng;
+  const uint64_t xuids[4] = {0x1001, 0x2002, 0, 0};
+  eng.SyncMatch(0xBB01, 3, 2, xuids, 0, 1, 8);
+
+  const InputBytes neutral{};
+  const InputBytes p0_a = MakeInput(0x00001000, 1);
+  const InputBytes p1_a = MakeInput(0x00002000, 2);
+  const InputBytes p1_b = MakeInput(0x00004000, 3);
+
+  // Seed ticks 1..10 with real inputs from both peers.
+  for (uint32_t t = 1; t <= 10; ++t) {
+    eng.RecordLocalInput(t, p0_a);
+    eng.OnRemoteInput(0xBB01, 0x2002, t, p1_a);
+    std::array<InputBytes, kMaxParticipants> out{};
+    bool pred = false;
+    CHECK(eng.PrepareTickInputs(t, true, out, &pred) == StepDecision::kAdvanceReal);
+    CHECK(!pred);
+    CHECK(out[0] == p0_a);
+    CHECK(out[1] == p1_a);
+  }
+  CHECK(eng.ConfirmedTick() == 10);
+  CHECK(!eng.HasUnconfirmed(10));
+  CHECK(!eng.CheckRollback(10).has_value());
+
+  // Tick 11..13: local recorded, remote missing -> predict p1_a (last confirmed).
+  for (uint32_t t = 11; t <= 13; ++t) {
+    eng.RecordLocalInput(t, p0_a);
+    std::array<InputBytes, kMaxParticipants> out{};
+    bool pred = false;
+    CHECK(eng.PrepareTickInputs(t, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(pred);
+    CHECK(out[0] == p0_a);
+    CHECK(out[1] == p1_a);
+  }
+  CHECK(eng.ConfirmedTick() == 10);
+  CHECK(eng.HasUnconfirmed(13));
+
+  // Remote tick 11 arrives matching prediction -> hit, no rollback, confirmed advances to 11.
+  eng.OnRemoteInput(0xBB01, 0x2002, 11, p1_a);
+  CHECK(eng.ConfirmedTick() == 11);
+  CHECK(!eng.CheckRollback(13).has_value());
+  CHECK(eng.Summary().pred_hits == 1);
+  CHECK(eng.Summary().pred_misses == 0);
+
+  // Remote tick 12 arrives with p1_b != p1_a -> misprediction!
+  eng.OnRemoteInput(0xBB01, 0x2002, 12, p1_b);
+  CHECK(eng.Summary().pred_misses == 1);
+  const auto plan = eng.CheckRollback(13);
+  CHECK(plan.has_value());
+  CHECK(plan->load_cut_tick == 11);
+  CHECK(plan->first_resim_tick == 12);
+  CHECK(plan->target_tick == 13);
+  CHECK(plan->depth == 2);
+
+  // Commit rollback -> enters re-sim; cut dedup resets to load_cut_tick (11).
+  eng.BeginResim(*plan);
+  CHECK(eng.ResimActive());
+  CHECK(eng.ResimNextTick() == 12);
+  CHECK(eng.ResimTargetTick() == 13);
+  CHECK(eng.ResimFirstFrame());
+  CHECK(!eng.ShouldSaveCut(MakeCutKey(eng.Epoch(), 11)));
+  CHECK(eng.ShouldSaveCut(MakeCutKey(eng.Epoch(), 12)));
+
+  // Re-sim tick 12 uses real p1_b; tick 13 re-predicts p1_b (new last confirmed!).
+  {
+    std::array<InputBytes, kMaxParticipants> out{};
+    bool pred = false;
+    CHECK(eng.PrepareTickInputs(12, true, out, &pred) == StepDecision::kAdvanceReal);
+    CHECK(!pred);
+    CHECK(out[0] == p0_a);
+    CHECK(out[1] == p1_b);
+    eng.CompleteResimTick();
+    CHECK(eng.ResimActive());
+    CHECK(eng.ResimNextTick() == 13);
+  }
+  {
+    std::array<InputBytes, kMaxParticipants> out{};
+    bool pred = false;
+    CHECK(eng.PrepareTickInputs(13, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(pred);
+    CHECK(out[0] == p0_a);
+    CHECK(out[1] == p1_b);  // updated last confirmed!
+    eng.CompleteResimTick();
+    CHECK(!eng.ResimActive());
+  }
+  CHECK(eng.Summary().rollbacks == 1);
+  CHECK(eng.Summary().max_depth == 2);
+  CHECK(eng.Summary().resim_frames == 2);
+
+  // Remote tick 13 arrives matching updated prediction p1_b -> zero second rollback!
+  eng.OnRemoteInput(0xBB01, 0x2002, 13, p1_b);
+  CHECK(!eng.CheckRollback(13).has_value());
+  CHECK(eng.ConfirmedTick() == 13);
+  CHECK(!eng.HasUnconfirmed(13));
+  (void)neutral;
+}
+
+void TestWindowCapAndResendHistory128() {
+  RollbackEngine eng;
+  const uint64_t xuids[4] = {0x1001, 0x2002, 0, 0};
+  eng.SyncMatch(0xCC01, 3, 2, xuids, 0, 1, 4);  // window = 4
+
+  // Record 60 local inputs (> 32 guest ring slots) and confirm up to 50.
+  for (uint32_t t = 1; t <= 60; ++t) {
+    eng.RecordLocalInput(t, MakeInput(t, uint8_t(t & 0xFF)));
+    if (t <= 50) eng.OnRemoteInput(0xCC01, 0x2002, t, MakeInput(0));
+  }
+  CHECK(eng.ConfirmedTick() == 50);
+  CHECK(eng.LocalSentMaxTick() == 60);
+
+  // Review Focus #2: GetLocalInput serves ticks older than 32 slots back (e.g. tick 10 while at tick 60).
+  InputBytes got{};
+  CHECK(eng.GetLocalInput(10, &got));
+  CHECK(got == MakeInput(10, 10));
+  CHECK(eng.GetLocalInput(60, &got));
+  CHECK(got == MakeInput(60, 60));
+
+  // Ticks 51..54 allowed within window=4; tick 55 blocked -> kWaitLockstep + window_stalls.
+  for (uint32_t t = 51; t <= 54; ++t) {
+    std::array<InputBytes, kMaxParticipants> out{};
+    bool pred = false;
+    CHECK(eng.PrepareTickInputs(t, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(out[0] == MakeInput(t, uint8_t(t & 0xFF)));  // local always injected from 128-tick ring!
+  }
+  {
+    std::array<InputBytes, kMaxParticipants> out{};
+    bool pred = false;
+    CHECK(eng.PrepareTickInputs(55, true, out, &pred) == StepDecision::kWaitLockstep);
+    CHECK(eng.Summary().window_stalls == 1);
+  }
+}
+
+void TestFourPlayerTagConfirmedTick() {
+  RollbackEngine eng;
+  const uint64_t xuids[4] = {0x10, 0x20, 0x30, 0x40};
+  eng.SyncMatch(0xDD01, 3, 4, xuids, 1, 2, 8);  // local is index 1 (0x20)
+
+  eng.RecordLocalInput(1, MakeInput(0x20));
+  eng.OnRemoteInput(0xDD01, 0x10, 1, MakeInput(0x10));
+  eng.OnRemoteInput(0xDD01, 0x30, 1, MakeInput(0x30));
+  CHECK(eng.ConfirmedTick() == 0);  // 0x40 still missing!
+
+  std::array<InputBytes, kMaxParticipants> out{};
+  bool pred = false;
+  CHECK(eng.PrepareTickInputs(1, true, out, &pred) == StepDecision::kAdvancePredicted);
+  CHECK(pred);
+  CHECK(out[0] == MakeInput(0x10));
+  CHECK(out[1] == MakeInput(0x20));
+  CHECK(out[2] == MakeInput(0x30));
+  CHECK(out[3] == InputBytes{});  // neutral prediction for 0x40
+
+  // Now 0x40 arrives with non-zero -> misprediction on tick 1, confirmed advances to 1.
+  eng.OnRemoteInput(0xDD01, 0x40, 1, MakeInput(0x40));
+  CHECK(eng.ConfirmedTick() == 1);
+  const auto plan = eng.CheckRollback(1);
+  CHECK(plan.has_value());
+  CHECK(plan->load_cut_tick == 0);
+  CHECK(plan->first_resim_tick == 1);
+  CHECK(plan->depth == 1);
+}
+
+void TestFramePaceAndRbCapWire() {
+  float ema = 0.0f;
+  // No remote frame yet -> 0 (no pacing).
+  CHECK(ComputeFramePaceUs(10, 0, 2, 60, &ema) == 0);
+
+  // Perfectly synced at 60 ms RTT (L = 1.8f): local=100, remote_max=100 (delay=2 -> est_remote=98, diff=2.0, raw_ahead=0.2 < 0.5).
+  ema = 0.0f;
+  int us = ComputeFramePaceUs(100, 100, 2, 60, &ema);
+  CHECK(us == 15500);
+
+  // Far ahead: local=105, remote_max=100, delay=2, rtt=60 -> raw_ahead = 7 - 1.8 = 5.2.
+  ema = 2.0f;
+  us = ComputeFramePaceUs(105, 100, 2, 60, &ema);
+  CHECK(us > 16667 && us <= 18667);
+
+  // 0xFFB3 RB_CAP wire format: strictly < 21 bytes (8 bytes) and byte +2 == 0x52 ('R' > 26).
+  const auto pkt = PackRbCap(8);
+  CHECK(pkt.size() == kRbCapBytes);
+  CHECK(pkt.size() < 21);
+  CHECK(pkt[0] == 0xFFu && pkt[1] == 0xB3u && pkt[2] == 0x52u);
+  CHECK(IsRbCapPacket(pkt));
+  const auto parsed = ParseRbCap(pkt);
+  CHECK(parsed.has_value());
+  CHECK(*parsed == 8);
+
+  // Invalid / truncated / wrong magic refused.
+  std::array<uint8_t, 8> bad = pkt;
+  bad[1] = 0xB2u;
+  CHECK(!IsRbCapPacket(bad));
+  CHECK(!ParseRbCap(bad).has_value());
+  CHECK(!ParseRbCap(std::span<const uint8_t>(pkt.data(), 4)).has_value());
+}
+
+}  // namespace
+
+int main() {
+  TestSyncMatchAndCutKeys();
+  TestPredictionHitAndMispredictionRollback();
+  TestWindowCapAndResendHistory128();
+  TestFourPlayerTagConfirmedTick();
+  TestFramePaceAndRbCapWire();
+  if (g_failures == 0) {
+    std::printf("PASSED: %d checks, 0 failures\n", g_checks);
+    return 0;
+  }
+  std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
+  return 1;
+}
