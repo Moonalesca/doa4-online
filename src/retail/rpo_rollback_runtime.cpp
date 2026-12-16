@@ -591,8 +591,11 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
       pace_us = rb_core::ComputeFramePaceUs(current_tick, min_rem, v.delay, max_rtt, &s.ahead_ema);
       s.last_pace_us = pace_us;
       const int64_t cooldown_us = std::max<int64_t>(40000, static_cast<int64_t>(max_rtt) * 500);
+      const uint32_t one_way_ticks = (max_rtt + 33u) / 33u;
+      const uint32_t min_age =
+          std::max<uint32_t>(3u, (one_way_ticks > v.delay ? (one_way_ticks - v.delay) : 0u) + 3u);
       send_proactive_resend =
-          s.eng.NeedsProactiveResend(current_tick, /*min_age_ticks=*/3u, now_us, cooldown_us, &resend_idx, &resend_tick);
+          s.eng.NeedsProactiveResend(current_tick, min_age, now_us, cooldown_us, &resend_idx, &resend_tick);
     } else {
       s.last_pace_us = 0;
     }

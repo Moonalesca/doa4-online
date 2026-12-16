@@ -32,9 +32,11 @@ int ComputeFramePaceUs(uint32_t local_tick, uint32_t min_remote_max_frame, uint3
   const float raw_ahead = static_cast<float>(static_cast<double>(local_tick) - est_remote_tick - one_way_frames);
   const float smoothed = 0.85f * (*ema_ahead) + 0.15f * raw_ahead;
   *ema_ahead = smoothed;
-  if (smoothed <= -0.75f) return 16000;
-  if (smoothed < 0.25f) return 16667;
-  const int extra = std::clamp(static_cast<int>(std::lround(static_cast<double>(smoothed) * 650.0)), 0, 2500);
+  // Match P2P rollback's kRbFrameFloorUs (15,500 us, ~64.5 Hz) inside the deadband so DOA4's own 60 Hz timer
+  // holds a locked 60 FPS and immediately absorbs rollback resim bursts instead of throttling down to 53-55 FPS.
+  // Only brake when genuinely > 1.25 frames ahead (above normal ~1f relay/polling quantization).
+  if (smoothed < 1.25f) return 15500;
+  const int extra = std::clamp(static_cast<int>(std::lround((static_cast<double>(smoothed) - 1.0) * 450.0)), 0, 1500);
   return 16667 + extra;
 }
 
@@ -335,13 +337,12 @@ StepDecision RollbackEngine::PrepareTickInputs(uint32_t tick, bool allow_predict
   // exceeds `window_` and evicts `confirmed_tick_` from the 20-frame savestate ring.
   if (!resim_active_ && !round_fallback_ && window_ > 0 && tick > confirmed_tick_ &&
       (tick - confirmed_tick_) > window_) {
-    if (all_real) {
-      if (HasPredictedBefore(tick)) {
-        ++summary_.window_stalls;
-        ++meter_.window_stalls;
-        return StepDecision::kWaitWindow;
-      }
-    } else if (allow_predict) {
+    if (HasPredictedBefore(tick)) {
+      ++summary_.window_stalls;
+      ++meter_.window_stalls;
+      return StepDecision::kWaitWindow;
+    }
+    if (!all_real && allow_predict) {
       ++summary_.window_stalls;
       ++meter_.window_stalls;
       return StepDecision::kWaitLockstep;

@@ -184,7 +184,7 @@ void TestWindowCapAndResendHistory128() {
   CHECK(eng.GetLocalInput(60, &got));
   CHECK(got == MakeInput(60, 60));
 
-  // Ticks 51..54 allowed within window=4; tick 55 blocked -> kWaitLockstep + window_stalls.
+  // Ticks 51..54 allowed within window=4; tick 55 blocked -> kWaitWindow + window_stalls (earlier ticks predicted).
   for (uint32_t t = 51; t <= 54; ++t) {
     std::array<InputBytes, kMaxParticipants> out{};
     bool pred = false;
@@ -194,7 +194,7 @@ void TestWindowCapAndResendHistory128() {
   {
     std::array<InputBytes, kMaxParticipants> out{};
     bool pred = false;
-    CHECK(eng.PrepareTickInputs(55, true, out, &pred) == StepDecision::kWaitLockstep);
+    CHECK(eng.PrepareTickInputs(55, true, out, &pred) == StepDecision::kWaitWindow);
     CHECK(eng.Summary().window_stalls == 1);
   }
 }
@@ -238,17 +238,22 @@ void TestFramePaceAndRbCapWire() {
   // Perfectly synced at 60 ms RTT (L = 1.8f): local=100, remote_max=100 (delay=2 -> est_remote=98, diff=2.0, raw_ahead=0.2 in deadband).
   ema = 0.0f;
   int us = ComputeFramePaceUs(100, 100, 2, 60, &ema);
-  CHECK(us == 16667);
+  CHECK(us == 15500);
 
-  // Behind peer (ema <= -0.75f): gentle catch-up at 16000 us.
+  // Behind peer: also uses 15500 us floor so DOA4's own 60 Hz timer holds 60 FPS and absorbs resim bursts.
   ema = -1.5f;
   us = ComputeFramePaceUs(98, 100, 2, 60, &ema);
-  CHECK(us == 16000);
+  CHECK(us == 15500);
 
-  // Ahead of peer: local=105, remote_max=100, delay=2, rtt=60 -> raw_ahead = 7 - 1.8 = 5.2.
+  // Mildly ahead (<= 1.0f): stays in deadband (no mutual slowdown on relay jitter).
+  ema = 0.8f;
+  us = ComputeFramePaceUs(100, 100, 2, 60, &ema);
+  CHECK(us == 15500);
+
+  // Clearly ahead of peer (>= 1.25f): local=105, remote_max=100, delay=2, rtt=60 -> raw_ahead = 7 - 1.8 = 5.2.
   ema = 2.0f;
   us = ComputeFramePaceUs(105, 100, 2, 60, &ema);
-  CHECK(us > 16667 && us <= 19167);
+  CHECK(us > 16667 && us <= 18167);
 
   // 0xFFB3 RB_CAP wire format: strictly < 21 bytes (8 bytes) and byte +2 == 0x52 ('R' > 26).
   const auto pkt = PackRbCap(8);
