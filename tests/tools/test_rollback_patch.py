@@ -941,6 +941,34 @@ def test_src_file_real_doa2u_and_rp_gap(root):
               f"--src-file real {rel}: inserted {exp_stvx} checks (got {got.count(b'REX_STORE_CHECK_ALIGNED(ea, 16); ')})")
 
 
+def test_l_inline_save_rest(root):
+    extra_in = [
+        "\t__savegprlr_29(ctx, base);",
+        "\t__savefpr_30(ctx, base);",
+        "\t// __savegprlr_29(ctx, base);",
+        "\t__restfpr_30(ctx, base);",
+        "\t__restgprlr_29(ctx, base);",
+    ]
+    extra_out = [
+        "\trb_inline::__savegprlr_29(ctx, base);",
+        "\trb_inline::__savefpr_30(ctx, base);",
+        "\t// __savegprlr_29(ctx, base);",
+        "\trb_inline::__restfpr_30(ctx, base);",
+        "\trb_inline::__restgprlr_29(ctx, base);",
+    ]
+    gen, want = standard(root, extra_in=extra_in, extra_out=extra_out)
+    out = os.path.join(root, "out")
+    code, lines = run(gen, out, write_expect(root, base_expect(2)))
+    ok(code, lines, "(l) inline save/rest fixture")
+    got = read(os.path.join(out, recomp_name(1)))
+    check(got == want[recomp_name(1)], "(l) direct save/rest calls redirected to rb_inline::; comments untouched")
+    hdr = read(os.path.join(out, "dead_or_alive_4_pch.h")).decode("latin-1")
+    check("namespace rb_inline {" in hdr, "(l) pch defines namespace rb_inline")
+    for prefix in ("__savegprlr_", "__restgprlr_", "__savefpr_", "__restfpr_"):
+        for n in range(14, 32):
+            check(f"inline void {prefix}{n}(" in hdr, f"(l) pch defines rb_inline::{prefix}{n}")
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     only = os.environ.get("ROLLBACK_PATCH_ONLY")

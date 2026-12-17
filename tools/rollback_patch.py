@@ -63,6 +63,8 @@ SCALAR_ROWS = [
 NOT_IDENT = rb"(?<![A-Za-z0-9_])"
 ROW_RE = {r: re.compile(NOT_IDENT + re.escape(r.encode())) for r in SCALAR_ROWS}
 RAW_RE = re.compile(NOT_IDENT + re.escape(b"REX_RAW_ADDR("))
+INLINE_CALL_RE = re.compile(rb"^\t__(?:save|rest)(?:gprlr|fpr)_(?:1[4-9]|2[0-9]|3[01])\(ctx, base\);\r?$")
+INLINE_CALL_PREFIX = b"rb_inline::"
 
 # Every line holding REX_RAW_ADDR( is one of these, by its text after exactly one leading TAB:
 # (class name, prefix, inserted check bytes or None, expected REX_RAW_ADDR( uses on the line).
@@ -210,6 +212,43 @@ CHECKED_SCALAR = [
     "#define REX_STORE_U32(x, y) do { const u32 _sa = static_cast<u32>(x); REX_STORE_CHECK(_sa, 4); *reinterpret_cast<volatile u32*>(base + _sa + REX_PHYS_HOST_OFFSET(_sa)) = __builtin_bswap32(y); } while (0)",
     "#define REX_STORE_U64(x, y) do { const u32 _sa = static_cast<u32>(x); REX_STORE_CHECK(_sa, 8); *reinterpret_cast<volatile u64*>(base + _sa + REX_PHYS_HOST_OFFSET(_sa)) = __builtin_bswap64(y); } while (0)",
 ]
+def _build_inline_save_rest():
+    """Inline Mode-2 stack prologue/epilogue helpers (__savegprlr/__restgprlr/__savefpr/__restfpr 14..31).
+
+    In DOA4, all 18+18 GPR/LR and 18+18 FPR save/restore helpers write/read exclusively on the guest stack
+    (792/792 __savefpr_* call sites pass an r1-derived pointer in r12), and account for ~1.60B cross-TU calls
+    across 4 fights. Providing COMDAT inline copies in namespace rb_inline lets Clang/PGO inline hot call sites
+    without modifying the real DEFINE_REX_FUNC symbols needed for indirect dispatch and host C++ callers.
+    """
+    out = [
+        "#ifdef __cplusplus",
+        "namespace rb_inline {",
+    ]
+    for n in range(14, 32):
+        stmts = [f"REX_STACK_STORE_U64(ctx.r1.u32 + {-8 * (32 - r) - 8}, ctx.r{r}.u64);" for r in range(n, 32)]
+        stmts.append("REX_STACK_STORE_U32(ctx.r1.u32 + -8, ctx.r12.u32);")
+        out.append(f"inline void __savegprlr_{n}(PPCContext& __restrict ctx, u8* base) {{ REX_FUNC_PROLOGUE(); "
+                   + " ".join(stmts) + " }")
+    for n in range(14, 32):
+        stmts = [f"ctx.r{r}.u64 = REX_STACK_LOAD_U64(ctx.r1.u32 + {-8 * (32 - r) - 8});" for r in range(n, 32)]
+        stmts.append("ctx.r12.u64 = REX_STACK_LOAD_U32(ctx.r1.u32 + -8); ctx.lr = ctx.r12.u64;")
+        out.append(f"inline void __restgprlr_{n}(PPCContext& __restrict ctx, u8* base) {{ REX_FUNC_PROLOGUE(); "
+                   + " ".join(stmts) + " }")
+    for n in range(14, 32):
+        stmts = [f"REX_STACK_STORE_U64(ctx.r12.u32 + {-8 * (32 - r)}, ctx.f{r}.u64);" for r in range(n, 32)]
+        out.append(f"inline void __savefpr_{n}(PPCContext& __restrict ctx, u8* base) {{ REX_FUNC_PROLOGUE(); "
+                   + " ".join(stmts) + " }")
+    for n in range(14, 32):
+        stmts = [f"ctx.f{r}.u64 = REX_STACK_LOAD_U64(ctx.r12.u32 + {-8 * (32 - r)});" for r in range(n, 32)]
+        out.append(f"inline void __restfpr_{n}(PPCContext& __restrict ctx, u8* base) {{ REX_FUNC_PROLOGUE(); "
+                   + " ".join(stmts) + " }")
+    out += [
+        "}  // namespace rb_inline",
+        "#endif",
+    ]
+    return out
+
+
 # Mode 2: stack stores (100% r1-relative in DOA4) skip the store-map test; live thread & fiber stacks are saved and
 # restored directly in HostBlock by rb_driver, and stack pages are not watched in rb_list.
 CHECKED_STACK = [
@@ -218,7 +257,7 @@ CHECKED_STACK = [
     "#define REX_STACK_STORE_U16(x, y) (*reinterpret_cast<volatile u16*>(REX_STACK_ADDR(x)) = __builtin_bswap16(y))",
     "#define REX_STACK_STORE_U32(x, y) (*reinterpret_cast<volatile u32*>(REX_STACK_ADDR(x)) = __builtin_bswap32(y))",
     "#define REX_STACK_STORE_U64(x, y) (*reinterpret_cast<volatile u64*>(REX_STACK_ADDR(x)) = __builtin_bswap64(y))",
-]
+] + _build_inline_save_rest()
 CHECKED_MMIO = (
     macro(["#define REX_MM_STORE_U8(addr, val)", "  do {", "    u32 _mmio_addr = (addr);",
            "    if (rex::ppc::IsMMIOBlockAddress(_mmio_addr)) {",
@@ -371,6 +410,9 @@ def patch_recomp(names, data, expect):
         marks = {}
         for i, ml in enumerate(mlines):
             if b"REX_RAW_ADDR(" not in ml:
+                if INLINE_CALL_RE.match(ml):
+                    olines[i] = olines[i][:1] + INLINE_CALL_PREFIX + olines[i][1:]
+                    marks[i] = "inline save/rest"
                 continue
             uses = len(RAW_RE.findall(ml))
             if uses == 0:
@@ -432,6 +474,10 @@ def verify_recomp(names, data, new, changed, expect):
             raise Refuse(f"{n}: changed lines differ from the patched sites")
         for i in diff:
             k = changed[n][i]
+            if k == "inline save/rest":
+                if lb[i] != la[i][:1] + INLINE_CALL_PREFIX + la[i][1:] or lb[i].count(CR) != la[i].count(CR):
+                    raise Refuse(f"{n}:{i + 1}: changed line is not the old line with rb_inline:: after its TAB")
+                continue
             if lb[i] != la[i][:1] + INSERT[k] + la[i][1:] or lb[i].count(CR) != la[i].count(CR):
                 raise Refuse(f"{n}:{i + 1}: changed line is not the old line with one check after its TAB")
             per_class[k] += 1
