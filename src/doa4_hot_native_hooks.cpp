@@ -30,6 +30,8 @@
 #include <rex/savestate.h>
 #endif
 
+#include "generated/default/dead_or_alive_4_pch.h"
+
 REX_EXTERN(__imp__sub_8275C7F8);
 REX_EXTERN(__imp__sub_8275C9B0);
 REX_EXTERN(__imp__sub_82770990);
@@ -37,6 +39,7 @@ REX_EXTERN(__imp__sub_827799E8);
 REX_EXTERN(__imp__sub_82311FA8);
 REX_EXTERN(__imp__sub_82627E08);
 REX_EXTERN(__imp__sub_8296E4D0);
+REX_EXTERN(__imp__sub_82339498);
 
 REX_EXTERN(sub_8275C740);
 REX_EXTERN(sub_8296F598);
@@ -956,10 +959,146 @@ REX_HOOK_RAW(sub_82627E08) {
   ctx.r3.u64 = NativeFrustumTest(ctx, base);
 }
 
+// ---------------------------------------------------------------------------
+// 8. sub_82339498: Body/hair collision transform + indirect collider loop
+// ---------------------------------------------------------------------------
+void NativeCollisionLoop(PPCContext& ctx, uint8_t* base) {
+  const uint32_t r1 = ctx.r1.u32;
+  if (__builtin_expect((r1 & 0xFu) != 0u, 0)) {
+    __imp__sub_82339498(ctx, base);
+    return;
+  }
+  const uint32_t frame = r1 - 352u;
+  StoreU32Raw(base, frame, r1);
+  StoreU64Raw(base, frame + 400u, ctx.r7.u64);
+  StoreU64Raw(base, frame + 408u, ctx.r8.u64);
+  StoreU64Raw(base, frame + 416u, ctx.r9.u64);
+  StoreU64Raw(base, frame + 424u, ctx.r10.u64);
+
+  uint32_t list_ptr = ctx.r3.u32;
+  if (!list_ptr) {
+    return;
+  }
+  const uint32_t base_pos_ptr = ctx.r5.u32;
+  const uint32_t delta_ptr = ctx.r6.u32;
+  const uint64_t saved_lr = ctx.lr;
+
+  const uint32_t zero_bits = LoadU32(base, 0x8217D2C4u);
+  auto load_vec3 = [&](uint32_t a) -> simde__m128 {
+    return simde_mm_castsi128_ps(simde_mm_set_epi32(
+        static_cast<int>(LoadU32(base, a)),
+        static_cast<int>(LoadU32(base, a + 4u)),
+        static_cast<int>(LoadU32(base, a + 8u)),
+        static_cast<int>(zero_bits)));
+  };
+
+  ctx.fpscr.EnableFlushMode();
+  simde__m128 v_pos = simde_mm_add_ps(load_vec3(base_pos_ptr), load_vec3(delta_ptr));
+  uint32_t collider_type = LoadU8(base, list_ptr + 1u);
+  if (collider_type == 255u) {
+    return;
+  }
+
+  const uint32_t fwd_mats = LoadU32(base, frame + 5860u);
+  const uint32_t inv_mats = LoadU32(base, frame + 5856u);
+  constexpr uint32_t kColliderTable = 0x82CE8F9Cu;
+
+  uint32_t cur_bone = 255u;
+  uint32_t hit_mask = 0u;
+  uint32_t any_xform_back = 0u;
+  const simde__m128i vmask = simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(kVecMaskL));
+
+  auto load_mat_row = [&](uint32_t addr) -> simde__m128 {
+    return simde_mm_castsi128_ps(simde_mm_shuffle_epi8(
+        simde_mm_loadu_si128(reinterpret_cast<const simde__m128i*>(GuestConstPtr(base, addr))), vmask));
+  };
+
+  ctx.r1.u32 = frame;
+  do {
+    const uint32_t bone = LoadU8(base, list_ptr);
+    if (bone != cur_bone) {
+      cur_bone = bone;
+      const uint32_t mat_ptr = (bone >= 128u)
+          ? (frame + 5136u + ((bone - 128u) << 6))
+          : (fwd_mats + (bone << 6));
+      ctx.fpscr.EnableFlushMode();
+      const simde__m128 m0 = load_mat_row(mat_ptr + 0u);
+      const simde__m128 m1 = load_mat_row(mat_ptr + 16u);
+      const simde__m128 m2 = load_mat_row(mat_ptr + 32u);
+      const simde__m128 m3 = load_mat_row(mat_ptr + 48u);
+      const simde__m128 vx = simde_mm_shuffle_ps(v_pos, v_pos, 0xFF);
+      const simde__m128 vy = simde_mm_shuffle_ps(v_pos, v_pos, 0xAA);
+      const simde__m128 vz = simde_mm_shuffle_ps(v_pos, v_pos, 0x55);
+      simde__m128 loc = simde_mm_add_ps(simde_mm_mul_ps(m2, vz), m3);
+      loc = simde_mm_add_ps(simde_mm_mul_ps(vy, m1), loc);
+      loc = simde_mm_add_ps(simde_mm_mul_ps(vx, m0), loc);
+      simde_mm_store_si128(reinterpret_cast<simde__m128i*>(GuestPtr(base, frame + 96u)),
+                           simde_mm_shuffle_epi8(simde_mm_castps_si128(loc), vmask));
+      hit_mask = 0u;
+    }
+
+    const uint32_t fn = LoadU32(base, kColliderTable + (collider_type << 2));
+    ctx.r3.u64 = frame + 96u;
+    ctx.r4.u64 = list_ptr + 4u;
+    ctx.lr = 0x82339654u;
+    REX_CALL_INDIRECT_FUNC(fn);
+
+    list_ptr += 28u;
+    hit_mask |= ctx.r3.u32;
+    collider_type = LoadU8(base, list_ptr + 1u);
+
+    if (collider_type == 255u || (LoadU8(base, list_ptr) != cur_bone && hit_mask != 0u)) {
+      const uint32_t inv_ptr = (cur_bone >= 128u)
+          ? (frame + 4496u + ((cur_bone - 128u) << 6))
+          : (inv_mats + (cur_bone << 6));
+      ctx.fpscr.EnableFlushMode();
+      const simde__m128 loc = load_mat_row(frame + 96u);
+      const simde__m128 m0 = load_mat_row(inv_ptr + 0u);
+      const simde__m128 m1 = load_mat_row(inv_ptr + 16u);
+      const simde__m128 m2 = load_mat_row(inv_ptr + 32u);
+      const simde__m128 m3 = load_mat_row(inv_ptr + 48u);
+      const simde__m128 lx = simde_mm_shuffle_ps(loc, loc, 0xFF);
+      const simde__m128 ly = simde_mm_shuffle_ps(loc, loc, 0xAA);
+      const simde__m128 lz = simde_mm_shuffle_ps(loc, loc, 0x55);
+      simde__m128 acc = simde_mm_add_ps(simde_mm_mul_ps(m2, lz), m3);
+      acc = simde_mm_add_ps(simde_mm_mul_ps(ly, m1), acc);
+      v_pos = simde_mm_add_ps(simde_mm_mul_ps(lx, m0), acc);
+      any_xform_back = 1u;
+    }
+  } while (collider_type != 255u);
+
+  ctx.r1.u32 = r1;
+  ctx.lr = saved_lr;
+
+  if (any_xform_back != 0u) {
+    ctx.fpscr.DisableFlushMode();
+    alignas(16) float out[4];
+    simde_mm_store_ps(out, v_pos);
+    const float bx = LoadF32(base, base_pos_ptr + 0u);
+    const float by = LoadF32(base, base_pos_ptr + 4u);
+    const float bz = LoadF32(base, base_pos_ptr + 8u);
+    const float dx = static_cast<float>(static_cast<double>(out[3]) - static_cast<double>(bx));
+    const float dy = static_cast<float>(static_cast<double>(out[2]) - static_cast<double>(by));
+    const float dz = static_cast<float>(static_cast<double>(out[1]) - static_cast<double>(bz));
+    RbCheckPages(base, delta_ptr, 12u);
+    StoreF32Raw(base, delta_ptr + 0u, dx);
+    StoreF32Raw(base, delta_ptr + 4u, dy);
+    StoreF32Raw(base, delta_ptr + 8u, dz);
+  }
+}
+
 REX_HOOK_RAW(sub_8296E4D0) {
   if (__builtin_expect(!g_enabled, 0)) {
     __imp__sub_8296E4D0(ctx, base);
     return;
   }
   NativeXAudioMix(ctx, base);
+}
+
+REX_HOOK_RAW(sub_82339498) {
+  if (__builtin_expect(!g_enabled, 0)) {
+    __imp__sub_82339498(ctx, base);
+    return;
+  }
+  NativeCollisionLoop(ctx, base);
 }

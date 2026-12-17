@@ -4,9 +4,6 @@
 
 #include <algorithm>
 #include <cstring>
-#if defined(__SSE2__) || defined(_M_X64)
-#include <emmintrin.h>
-#endif
 
 namespace doa4::np {
 
@@ -575,26 +572,13 @@ bool HasStashWords(const uint8_t* bytes, size_t length, const uint8_t* before) {
   uint32_t sig;
   std::memcpy(&sig, kStashSignature, 4);
   const size_t words = length / 4 - 1;
-  size_t i = 0;
-#if defined(__SSE2__) || defined(_M_X64)
-  const __m128i needle = _mm_set1_epi32(static_cast<int>(sig));
-  __m128i acc = _mm_setzero_si128();
-  for (; i + 16 <= words; i += 16) {
-    const __m128i c0 = _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bytes + 4 * (i + 0))), needle);
-    const __m128i c1 = _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bytes + 4 * (i + 4))), needle);
-    const __m128i c2 = _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bytes + 4 * (i + 8))), needle);
-    const __m128i c3 = _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bytes + 4 * (i + 12))), needle);
-    acc = _mm_or_si128(acc, _mm_or_si128(_mm_or_si128(c0, c1), _mm_or_si128(c2, c3)));
-  }
-  if (_mm_movemask_epi8(acc) != 0) return true;
-#endif
-  uint32_t count = 0;
-  for (; i < words; ++i) {
+  uint32_t found = 0;
+  for (size_t i = 0; i < words; ++i) {
     uint32_t w;
     std::memcpy(&w, bytes + 4 * i, 4);
-    count += w == sig;
+    found |= static_cast<uint32_t>(w == sig);
   }
-  return count != 0;
+  return found != 0;
 }
 
 uint32_t ZeroStashWords(uint8_t* bytes, size_t length, const uint8_t* before) {

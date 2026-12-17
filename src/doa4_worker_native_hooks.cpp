@@ -26,6 +26,8 @@
 #include "doa4_worker_native.h"
 
 REX_EXTERN(__imp__sub_82375330);
+REX_EXTERN(__imp__sub_823769C0);
+REX_EXTERN(__imp__sub_82375A50);
 REX_EXTERN(sub_82377B18);
 REX_EXTERN(sub_82377F30);
 REX_EXTERN(sub_82377EE0);
@@ -257,4 +259,58 @@ REX_HOOK_RAW(sub_82375330) {
   if (!g_enabled) return __imp__sub_82375330(ctx, base);
   if (g_verify) [[unlikely]] return VerifyBlend(ctx, base);
   if (NativeBlend(ctx, base) == wn::kRunOriginal) [[unlikely]] __imp__sub_82375330(ctx, base);
+}
+
+REX_HOOK_RAW(sub_823769C0) {
+  if (!g_enabled) return __imp__sub_823769C0(ctx, base);
+  const uint32_t r1 = ctx.r1.u32;
+  const uint32_t arg_r3 = ctx.r3.u32;
+  const uint32_t desc = ctx.r4.u32;
+  const int32_t idx0 = ctx.r5.s32;
+  const int32_t flag_r8 = ctx.r8.s32;
+  const double f1 = ctx.f1.f64;
+  const uint64_t saved_lr = ctx.lr;
+  ctx.r1.u32 = r1 - wn::kFrameSize1;
+  const int rc =
+      wn::BlendMorphVertices1OverVB(base, r1, arg_r3, desc, idx0, flag_r8, f1, ctx.vscr.sat, CallGuest{ctx, base});
+  ctx.r1.u32 = r1;
+  ctx.lr = saved_lr;
+  if (rc == wn::kRunOriginal) [[unlikely]] {
+    ctx.r3.u64 = arg_r3;
+    ctx.r4.u64 = desc;
+    ctx.r5.s64 = idx0;
+    ctx.r8.s64 = flag_r8;
+    ctx.f1.f64 = f1;
+    __imp__sub_823769C0(ctx, base);
+  }
+}
+
+REX_HOOK_RAW(sub_82375A50) {
+  if (!g_enabled) return __imp__sub_82375A50(ctx, base);
+  const uint32_t r1 = ctx.r1.u32;
+  const uint32_t arg_r3 = ctx.r3.u32;
+  const uint32_t desc = ctx.r4.u32;
+  const int32_t idx0 = ctx.r5.s32;
+  const int32_t idx1 = ctx.r7.s32;
+  const int32_t idx2 = ctx.r9.s32;
+  const double f1 = ctx.f1.f64;
+  const double f2 = ctx.f2.f64;
+  const double f3 = ctx.f3.f64;
+  const uint64_t saved_lr = ctx.lr;
+  ctx.r1.u32 = r1 - wn::kFrameSize3;
+  const int rc = wn::BlendMorphVertices3(base, r1, arg_r3, desc, idx0, idx1, idx2, f1, f2, f3, ctx.vscr.sat,
+                                         CallGuest{ctx, base});
+  ctx.r1.u32 = r1;
+  ctx.lr = saved_lr;
+  if (rc == wn::kRunOriginal) [[unlikely]] {
+    ctx.r3.u64 = arg_r3;
+    ctx.r4.u64 = desc;
+    ctx.r5.s64 = idx0;
+    ctx.r7.s64 = idx1;
+    ctx.r9.s64 = idx2;
+    ctx.f1.f64 = f1;
+    ctx.f2.f64 = f2;
+    ctx.f3.f64 = f3;
+    __imp__sub_82375A50(ctx, base);
+  }
 }
