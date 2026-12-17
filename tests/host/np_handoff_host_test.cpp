@@ -366,7 +366,9 @@ static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_imp
                                               // typed byte worker_order, never the key's text
                                               "netplay_worker_order",
                                               // rollback M3: host-only rollback settings; carried as Handoff::rollback_window (v5)
-                                              "netplay_rollback", "netplay_rollback_window"};
+                                              "netplay_rollback", "netplay_rollback_window",
+                                              // DOA ONLINE lobby rollback (Option A): local lobby-rollback toggle & window cap, never carried
+                                              "rpo_rollback", "rpo_rollback_window"};
 // the trust class: carried settings whose non-default value weakens a boundary of the PC that applies it
 struct Trusted {
   const char* name;

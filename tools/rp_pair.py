@@ -1200,7 +1200,7 @@ def match_problems(a, running):
         if not online:
             p.append(f"--sim-{n} works only with --rp online")
         elif n not in running:
-            p.append(f"--sim-{n}: copy {n} does not run")
+            p.append(f"--sim-{n}: copy {n} does not run " + ("without --copies 3" if n == 3 else "under --solo"))
         elif not sim_ok(value):
             p.append(f"--sim-{n} {value!r} is not delay_ms,jitter_ms,loss_pct (delay and jitter 0-10000, loss 0-100)")
     rb_on = getattr(a, "rpo_rollback", None)
