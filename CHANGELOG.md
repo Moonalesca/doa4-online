@@ -2,9 +2,13 @@
 
 ## 0.4.36 (2026-12-16)
 
+> [!IMPORTANT]
+> **To play with Rollback Netcode on Windows, you MUST launch `dead_or_alive_4_rb.exe` instead of `dead_or_alive_4.exe`.**
+> All active fighters in the match must run `dead_or_alive_4_rb.exe` for rollback to activate. Launching `dead_or_alive_4.exe` (or fighting someone on `dead_or_alive_4.exe`, Linux, or an older build) will fall back to delay-based netcode.
+
 ### Added
 - **DOA ONLINE Lobby Rollback netcode:** Rollback netcode is now live in DOA ONLINE lobbies for both 2-player matches and 3+ player lobbies (spectators watch without rollback overhead).
-  - **How to use rollback (important):** Launch **`dead_or_alive_4_rb.exe`** instead of `dead_or_alive_4.exe` (Windows). All active fighters in the match must run `dead_or_alive_4_rb.exe` for rollback to activate; launching `dead_or_alive_4.exe` (or playing against someone on `dead_or_alive_4.exe` / Linux / older builds) falls back cleanly to delay-based netcode.
+  - Automatically activates when all active fighters launch **`dead_or_alive_4_rb.exe`** and falls back cleanly to delay-based netcode otherwise.
   - Adds a live `Rollback X/8f` readout on the online match HUD next to Ping and Input Delay when rollback is active.
   - Auto input delay now tunes automatically for rollback across all ping ranges, with smoother 60 FPS pacing and improved packet recovery.
 
