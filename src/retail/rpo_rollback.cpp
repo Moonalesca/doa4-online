@@ -7,6 +7,10 @@
 
 namespace doa4::rpo::rb_core {
 
+bool InputsEqualForRollback(const InputBytes& a, const InputBytes& b) {
+  return std::memcmp(a.data(), b.data(), 4) == 0;
+}
+
 std::array<uint8_t, kRbCapBytes> PackRbCap(uint8_t window) {
   const uint8_t w = window > kMaxWindow ? kMaxWindow : window;
   return {kRbCapMagic0, kRbCapMagic1, kRbCapTag, kRbCapVersion, w, 0u, 0u, 0u};
@@ -211,7 +215,7 @@ void RollbackEngine::OnRemoteInput(uint64_t match_id, uint64_t sender_xuid, uint
 
   if (s.has_used && s.used_tick == tick && s.used_predicted) {
     s.used_predicted = false;
-    if (std::memcmp(s.used_bytes.data(), bytes.data(), kInputBytes) == 0) {
+    if (InputsEqualForRollback(s.used_bytes, bytes)) {
       ++summary_.pred_hits;
       ++meter_.pred_hits;
     } else {

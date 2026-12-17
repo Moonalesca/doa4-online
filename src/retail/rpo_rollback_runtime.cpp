@@ -45,6 +45,8 @@ REXCVAR_DECLARE(int32_t, rpo_rollback_window);
 extern "C" {
 REX_EXTERN(__imp__sub_8242F270);
 REX_EXTERN(__imp__sub_8242F368);
+REX_EXTERN(__imp__sub_8242DFE8);
+REX_EXTERN(__imp__sub_8242EE08);
 }
 
 namespace doa4::rpo::rollback {
@@ -57,6 +59,31 @@ constexpr uint32_t kNetmatch = doa4::rp::hash::kNetmatch;       // 0x830C1CB0
 constexpr uint32_t kInputRing = kNetmatch + 76u;                // 0x830C1CFC
 constexpr uint32_t kRingSlotStride = 0x70u;                     // 4 sub-slots * 28 bytes = 112
 constexpr uint32_t kRingPlayerStride = 0x20u * kRingSlotStride; // 32 * 112 = 3584
+
+// DOA4 room-member table (0x833F81D0, 16 entries * 396 bytes, count at +6336 = 0x833F9A90).
+// Each entry stores xuid (+18), keepalive silence_frames (+384; host evicts at >1200, self sends 0x15 at >240),
+// last_err (+388), and err_count (+392). Preserved across LoadRpoCut so rollback never erases received 0x15
+// keepalive resets or causes duplicate 0x15 sends / false 20-second host timeouts.
+constexpr uint32_t kMemberTableAddr = 0x833F81D0u;
+constexpr uint32_t kMemberCountAddr = kMemberTableAddr + 6336u;
+constexpr uint32_t kMemberStride = 396u;
+constexpr uint32_t kMaxMembers = 16u;
+constexpr uint32_t kMemberXuidOff = 18u;
+constexpr uint32_t kMemberSilenceOff = 384u;
+constexpr uint32_t kMemberLastErrOff = 388u;
+constexpr uint32_t kMemberErrCountOff = 392u;
+
+struct KeepaliveSnapEntry {
+  uint64_t xuid = 0;
+  uint32_t silence_frames = 0;
+  uint32_t last_err = 0;
+  uint32_t err_count = 0;
+};
+
+struct KeepaliveSnapshot {
+  uint32_t count = 0;
+  std::array<KeepaliveSnapEntry, kMaxMembers> entries{};
+};
 
 struct RuntimeState {
   std::mutex mu;
@@ -99,6 +126,38 @@ uint64_t Load64(const uint8_t* base, uint32_t addr) { return rex::memory::load_a
 void Store32(uint8_t* base, uint32_t addr, uint32_t val) {
   DOA4_RB_ANNOUNCE(base + addr, 4);
   rex::memory::store_and_swap<uint32_t>(base + addr, val);
+}
+
+KeepaliveSnapshot CaptureRoomKeepalive(const uint8_t* base) {
+  KeepaliveSnapshot snap;
+  const uint32_t n = std::min<uint32_t>(Load32(base, kMemberCountAddr), kMaxMembers);
+  snap.count = n;
+  for (uint32_t i = 0; i < n; ++i) {
+    const uint32_t e = kMemberTableAddr + i * kMemberStride;
+    snap.entries[i].xuid = Load64(base, e + kMemberXuidOff);
+    snap.entries[i].silence_frames = Load32(base, e + kMemberSilenceOff);
+    snap.entries[i].last_err = Load32(base, e + kMemberLastErrOff);
+    snap.entries[i].err_count = Load32(base, e + kMemberErrCountOff);
+  }
+  return snap;
+}
+
+void RestoreRoomKeepalive(uint8_t* base, const KeepaliveSnapshot& snap) {
+  if (snap.count == 0) return;
+  const uint32_t n = std::min<uint32_t>(Load32(base, kMemberCountAddr), kMaxMembers);
+  for (uint32_t i = 0; i < n; ++i) {
+    const uint32_t e = kMemberTableAddr + i * kMemberStride;
+    const uint64_t xuid = Load64(base, e + kMemberXuidOff);
+    if (xuid == 0) continue;
+    for (uint32_t j = 0; j < snap.count; ++j) {
+      if (snap.entries[j].xuid == xuid) {
+        Store32(base, e + kMemberSilenceOff, snap.entries[j].silence_frames);
+        Store32(base, e + kMemberLastErrOff, snap.entries[j].last_err);
+        Store32(base, e + kMemberErrCountOff, snap.entries[j].err_count);
+        break;
+      }
+    }
+  }
 }
 
 void PutBe16(uint8_t* p, uint16_t v) {
@@ -398,7 +457,8 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
           (void)first_frame;
           s.eng.ClearResimFirstFrame();
           if (resim_next >= resim_target) {
-            EndGpuDiscardLocked(s);
+            // Keep GPU discard active through resim_target (already presented on the previous frame);
+            // the live pass for target_tick + 1 ends GPU discard once and presents the fresh frame.
             s.sfx_resim_end_pending = true;
           }
         }
@@ -507,12 +567,17 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
   if (plan.has_value()) {
     const int64_t target_key = rb_core::MakeCutKey(epoch, plan->load_cut_tick);
     const int64_t current_key = rb_core::MakeCutKey(epoch, current_tick);
-    const bool discard_gpu = plan->first_resim_tick < plan->target_tick;
+    // Discard GPU draws/swaps for ALL re-simulated ticks (first_resim_tick .. target_tick, including depth == 1):
+    // target_tick was already presented before rollback, and the next live pass (target_tick + 1) calls
+    // EndGpuDiscardLocked(s) so only the fresh live tick renders and presents (matching P2P rollback).
+    const bool discard_gpu = true;
+    const KeepaliveSnapshot keepalive_snap = CaptureRoomKeepalive(base);
     const int64_t ld0 = NowUs();
     std::string why;
     const doa4::rb::RbLoad lr = doa4::rb::LoadRpoCut(ctx, base, target_key, current_key, discard_gpu, &why);
     const double ld_us = static_cast<double>(NowUs() - ld0);
     if (lr == doa4::rb::RbLoad::kOk) {
+      RestoreRoomKeepalive(base, keepalive_snap);
       uint32_t local_sent_max = 0;
       {
         std::lock_guard<std::mutex> lk(s.mu);
@@ -523,9 +588,8 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
                                  std::memory_order_release);
         g_hud_depth_us.store(s.resim_start_us, std::memory_order_release);
         s.scene_discontinuity = true;
-        if (discard_gpu) {
-          s.discard_active = true;
-        } else {
+        s.discard_active = true;
+        if (plan->first_resim_tick >= plan->target_tick) {
           // Single-frame re-sim (depth == 1) completes on this frame's OnMatchStepPost without re-entering Path [A].
           s.sfx_resim_end_pending = true;
         }
@@ -962,5 +1026,18 @@ void OnMatchStepPost(uint8_t* base, bool is_resim) {
 }
 
 }  // namespace doa4::rpo::rollback
+
+// Suppress DOA4's room-member keepalive tick (sub_8242DFE8) and timeout check (sub_8242EE08) during rollback
+// re-simulation passes so silence counters advance strictly at 60 Hz wall-clock live frames and never send
+// duplicate 0x15 keepalives or falsely evict live peers during heavy re-simulation.
+REX_HOOK_RAW(sub_8242DFE8) {
+  if (doa4::rpo::rollback::ResimActive()) return;
+  __imp__sub_8242DFE8(ctx, base);
+}
+
+REX_HOOK_RAW(sub_8242EE08) {
+  if (doa4::rpo::rollback::ResimActive()) return;
+  __imp__sub_8242EE08(ctx, base);
+}
 
 #endif  // defined(DOA4_ROLLBACK)
