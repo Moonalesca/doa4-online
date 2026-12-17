@@ -82,6 +82,14 @@ _SPIN_CALL_RE = re.compile(rb"\b(?:sub_[0-9A-Fa-f]+|__imp__|REX_CALL_|REX_TAIL_|
 _SPIN_LOAD_RE = re.compile(rb"REX_(?:MM_)?LOAD_U\d+\(([^)]+)\)")
 _SPIN_REG_USE_RE = re.compile(rb"ctx\.(r\d+)\.")
 _SPIN_FENCE_PREFIX = b"{ std::atomic_signal_fence(std::memory_order_acq_rel); "
+_VSCR_WRITE_RE = re.compile(rb"\bvscr\.(?:Write|nj\s*=)")
+_SET_FLUSH_NJ_RE = re.compile(rb"^\tctx\.fpscr\.SetFlushMode\(ctx\.vscr\.nj\);(\r?)$")
+_DIS_FLUSH_RE = re.compile(rb"^\tctx\.fpscr\.DisableFlushMode(?:Unconditional)?\(\);(\r?)$")
+_LFS_CONV_RE = re.compile(rb"^\t((?:ctx\.)?f\d+)\.f64 = f64\(([A-Za-z0-9_.]+)\.f32\);(\r?)$")
+_STFS_CONV_RE = re.compile(rb"^\t([A-Za-z0-9_.]+)\.f32 = f32\(((?:ctx\.)?f\d+)\.f64\);(\r?)$")
+_FMR_RE = re.compile(rb"^\t(?:ctx\.)?f\d+\.f64 = (?:ctx\.)?f\d+\.f64;\r?$")
+_FCFID_RE = re.compile(rb"^\t(?:ctx\.)?f\d+\.f64 = f64\((?:ctx\.)?f\d+\.s64\);\r?$")
+_FLUSH_CALL_RE = re.compile(rb"\(ctx, base\)|REX_CALL_|REX_TAIL_")
 _HOOK_SKIP_COPY_FILES = {"doa4_doa2u_copies.cpp", "doa4_stage_tiers_copies.cpp", "doa4_ultrawide_copies.cpp", "rp_gap.cpp"}
 _SRC_SUB_ANY_RE = re.compile(r"\b(sub_[0-9A-Fa-f]{8})\b")
 _SRC_HOOK_MACRO_RE = re.compile(
@@ -297,6 +305,35 @@ def _build_inline_save_rest():
             out.append(f"inline void __restvmx_{n}(PPCContext& __restrict ctx, u8* base) {{ REX_FUNC_PROLOGUE(); "
                        + " ".join(r_stmts) + " }")
     out += [
+        "inline double lfs_f32_to_f64(u32 bits) noexcept {",
+        "  if (__builtin_expect(((bits & 0x7FFFFFFFu) - 1u) >= 0x007FFFFFu, 1)) {",
+        "    float f;",
+        "    __builtin_memcpy(&f, &bits, sizeof(f));",
+        "    return static_cast<double>(f);",
+        "  }",
+        "  const u32 m = bits & 0x007FFFFFu;",
+        "  const u32 k = 31u - static_cast<u32>(__builtin_clz(m));",
+        "  const u64 o = (static_cast<u64>(bits & 0x80000000u) << 32) |",
+        "                (static_cast<u64>(874u + k) << 52) |",
+        "                ((static_cast<u64>(m) << (52u - k)) & 0x000FFFFFFFFFFFFFull);",
+        "  double d;",
+        "  __builtin_memcpy(&d, &o, sizeof(d));",
+        "  return d;",
+        "}",
+        "inline float stfs_f64_to_f32(PPCContext& ctx, double d) noexcept {",
+        "  u64 bits;",
+        "  __builtin_memcpy(&bits, &d, sizeof(bits));",
+        "  if (__builtin_expect(((bits & 0x7FFFFFFFFFFFFFFFull) - 1ull) >= 0x3810000000000000ull, 1)) {",
+        "    return static_cast<float>(d);",
+        "  }",
+        "  if ((ctx.fpscr.csr & PPCFPSCRRegister::kFlushMask) != 0) {",
+        "    ctx.fpscr.DisableFlushMode();",
+        "    const float f = static_cast<float>(d);",
+        "    ctx.fpscr.EnableFlushMode();",
+        "    return f;",
+        "  }",
+        "  return static_cast<float>(d);",
+        "}",
         "}  // namespace rb_inline",
         "#endif",
     ]
@@ -483,6 +520,97 @@ def scan_hooked_subs(src_dir):
     return hooked
 
 
+def _elide_disable_flush(mlines, olines, marks):
+    """Elides DisableFlushMode[Unconditional]() calls when exact intra-function CFG reachability proves no scalar FP
+    instruction other than lfs/stfs/fmr/fneg/fabs/fnabs/fcfid/lfd/stfd is reachable before the next FlushMode reset,
+    call, or return. Rewrites any lfs/stfs conversions reached on those paths to subnormal-safe rb_inline helpers.
+    """
+    elided = 0
+    fn_starts = [i for i, ml in enumerate(mlines) if ml.startswith(b"DEFINE_REX_FUNC(")]
+    if not fn_starts:
+        return 0
+    for idx, f0 in enumerate(fn_starts):
+        f1 = fn_starts[idx + 1] if idx + 1 < len(fn_starts) else len(mlines)
+        dis_lines = [i for i in range(f0, f1) if _DIS_FLUSH_RE.match(mlines[i])]
+        if not dis_lines:
+            continue
+        lbl_map = {}
+        for i in range(f0, f1):
+            lm = _LABEL_RE.match(mlines[i])
+            if lm:
+                lbl_map[lm.group(1)] = i
+        for di in dis_lines:
+            visited = set()
+            stack = [di + 1]
+            unsafe = False
+            lfs_hit = []
+            stfs_hit = []
+            while stack and not unsafe:
+                cur = stack.pop()
+                while cur < f1:
+                    if cur in visited:
+                        break
+                    visited.add(cur)
+                    ml = mlines[cur]
+                    s = ml.strip()
+                    if (
+                        b"FlushMode" in ml
+                        or s == b"return;"
+                        or s == b"}"
+                        or _FLUSH_CALL_RE.search(ml)
+                    ):
+                        break
+                    if b"switch" in ml:
+                        unsafe = True
+                        break
+                    if _LFS_CONV_RE.match(ml):
+                        lfs_hit.append(cur)
+                    elif _STFS_CONV_RE.match(ml):
+                        stfs_hit.append(cur)
+                    elif _FMR_RE.match(ml) or _FCFID_RE.match(ml):
+                        pass
+                    elif (
+                        b".f64" in ml
+                        or b".f32" in ml
+                        or b"ctx.fpscr." in ml
+                    ):
+                        unsafe = True
+                        break
+                    gm = _GOTO_RE.search(ml)
+                    if gm:
+                        tgt = lbl_map.get(gm.group(1))
+                        if tgt is None:
+                            unsafe = True
+                            break
+                        stack.append(tgt)
+                        if s.startswith(b"goto "):
+                            break
+                    cur += 1
+            if unsafe:
+                continue
+            dm = _DIS_FLUSH_RE.match(olines[di])
+            if not dm:
+                continue
+            olines[di] = b"\t/* flush-elided */" + dm.group(1)
+            marks[di] = "elide flush"
+            elided += 1
+            for li in lfs_hit:
+                if li in marks:
+                    continue
+                lm2 = _LFS_CONV_RE.match(olines[li])
+                if lm2:
+                    olines[li] = b"\t" + lm2.group(1) + b".f64 = rb_inline::lfs_f32_to_f64(" + lm2.group(2) + b".u32);" + lm2.group(3)
+                    marks[li] = "lfs conv"
+            for si in stfs_hit:
+                if si in marks:
+                    continue
+                sm2 = _STFS_CONV_RE.match(olines[si])
+                if sm2:
+                    olines[si] = b"\t" + sm2.group(1) + b".f32 = rb_inline::stfs_f64_to_f32(ctx, " + sm2.group(2) + b".f64);" + sm2.group(3)
+                    marks[si] = "stfs conv"
+    return elided
+
+
 def patch_recomp(names, data, expect, hooked_subs=None):
     """Census and in-memory patch of the recomp files; returns ({name: new bytes}, counts)."""
     for n in names:
@@ -490,6 +618,8 @@ def patch_recomp(names, data, expect, hooked_subs=None):
         n_lf, n_crlf, n_cr = d.count(LF), d.count(CRLF), d.count(CR)
         if not ((n_lf and n_lf == n_crlf == n_cr) or n_cr == 0):
             raise Refuse(f"{n}: mixed line endings (LF {n_lf}, CRLF {n_crlf}, CR {n_cr})")
+    masked_all = {n: mask(n, data[n]) for n in names}
+    vscr_const_nj = not any(_VSCR_WRITE_RE.search(masked_all[n]) for n in names)
     found = {k: 0 for k in expect if k != "recomp files"}
     problems = []
     new = {}
@@ -497,9 +627,11 @@ def patch_recomp(names, data, expect, hooked_subs=None):
     exempt_stvx = 0
     devirt_calls = 0
     spin_fences = 0
+    enable_flush = 0
+    elided_flush = 0
     for n in names:
         old = data[n]
-        m = mask(n, old)
+        m = masked_all[n]
         for r in SCALAR_ROWS:
             found[r] += len(ROW_RE[r].findall(m))
         mlines = m.split(LF)
@@ -523,6 +655,11 @@ def patch_recomp(names, data, expect, hooked_subs=None):
                 if lm:
                     labels[lm.group(1)] = i
             if b"REX_RAW_ADDR(" not in ml:
+                if vscr_const_nj and (sfm := _SET_FLUSH_NJ_RE.match(ml)):
+                    olines[i] = b"\tctx.fpscr.EnableFlushMode();" + sfm.group(1)
+                    marks[i] = "enable flush"
+                    enable_flush += 1
+                    continue
                 if INLINE_CALL_RE.match(ml):
                     olines[i] = olines[i][:1] + INLINE_CALL_PREFIX + olines[i][1:]
                     marks[i] = "inline save/rest"
@@ -655,6 +792,7 @@ def patch_recomp(names, data, expect, hooked_subs=None):
                     olines[i] = olines[i][:1] + INSERT[k] + olines[i][1:]
                     marks[i] = k
             ea_is_stack = False
+        elided_flush += _elide_disable_flush(mlines, olines, marks)
         new[n] = LF.join(olines) if marks else old
         changed[n] = marks
     for r in SCALAR_ROWS + ["REX_RAW_ADDR( lines"]:
@@ -707,6 +845,22 @@ def verify_recomp(names, data, new, changed, expect, exempt_stvx=0):
             if k == "spin fence":
                 if _SPIN_FENCE_PREFIX not in lb[i] or lb[i].count(CR) != la[i].count(CR):
                     raise Refuse(f"{n}:{i + 1}: changed line is not a spin-fence back-goto")
+                continue
+            if k == "enable flush":
+                if not lb[i].startswith(b"\tctx.fpscr.EnableFlushMode();") or lb[i].count(CR) != la[i].count(CR):
+                    raise Refuse(f"{n}:{i + 1}: changed line is not EnableFlushMode()")
+                continue
+            if k == "elide flush":
+                if not lb[i].startswith(b"\t/* flush-elided */") or lb[i].count(CR) != la[i].count(CR):
+                    raise Refuse(f"{n}:{i + 1}: changed line is not elided DisableFlushMode()")
+                continue
+            if k == "lfs conv":
+                if b"rb_inline::lfs_f32_to_f64(" not in lb[i] or lb[i].count(CR) != la[i].count(CR):
+                    raise Refuse(f"{n}:{i + 1}: changed line is not rb_inline::lfs_f32_to_f64")
+                continue
+            if k == "stfs conv":
+                if b"rb_inline::stfs_f64_to_f32(ctx, " not in lb[i] or lb[i].count(CR) != la[i].count(CR):
+                    raise Refuse(f"{n}:{i + 1}: changed line is not rb_inline::stfs_f64_to_f32")
                 continue
             if lb[i] != la[i][:1] + INSERT[k] + la[i][1:] or lb[i].count(CR) != la[i].count(CR):
                 raise Refuse(f"{n}:{i + 1}: changed line is not the old line with one check after its TAB")

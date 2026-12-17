@@ -972,6 +972,46 @@ def test_l_inline_save_rest(root):
             check(f"inline void {prefix}{n}(" in hdr, f"(l) pch defines rb_inline::{prefix}{n}")
 
 
+def test_m_flush_mode_elision(root):
+    extra_in = [
+        "DEFINE_REX_FUNC(sub_82000001) {",
+        "\tctx.fpscr.DisableFlushMode();",
+        "\ttemp.u32 = REX_LOAD_U32(ctx.r3.u32 + 0);",
+        "\tctx.f0.f64 = f64(temp.f32);",
+        "\tctx.f1.f64 = ctx.f0.f64;",
+        "\ttemp.f32 = f32(ctx.f1.f64);",
+        "\tctx.fpscr.SetFlushMode(ctx.vscr.nj);",
+        "\tctx.fpscr.DisableFlushModeUnconditional();",
+        "\tctx.f2.f64 = f64(temp.f32);",
+        "\tctx.f3.f64 = ctx.f2.f64 + ctx.f1.f64;",
+        "\treturn;",
+        "}",
+    ]
+    extra_out = [
+        "DEFINE_REX_FUNC(sub_82000001) {",
+        "\t/* flush-elided */",
+        "\ttemp.u32 = REX_LOAD_U32(ctx.r3.u32 + 0);",
+        "\tctx.f0.f64 = rb_inline::lfs_f32_to_f64(temp.u32);",
+        "\tctx.f1.f64 = ctx.f0.f64;",
+        "\ttemp.f32 = rb_inline::stfs_f64_to_f32(ctx, ctx.f1.f64);",
+        "\tctx.fpscr.EnableFlushMode();",
+        "\tctx.fpscr.DisableFlushModeUnconditional();",
+        "\tctx.f2.f64 = f64(temp.f32);",
+        "\tctx.f3.f64 = ctx.f2.f64 + ctx.f1.f64;",
+        "\treturn;",
+        "}",
+    ]
+    gen, want = standard(root, extra_in=extra_in, extra_out=extra_out)
+    out = os.path.join(root, "out")
+    code, lines = run(gen, out, write_expect(root, base_expect(2)))
+    ok(code, lines, "(m) flush mode elision fixture")
+    got = read(os.path.join(out, recomp_name(1)))
+    check(got == want[recomp_name(1)], "(m) safe DisableFlushMode elided, unsafe kept, SetFlushMode->EnableFlushMode")
+    hdr = read(os.path.join(out, "dead_or_alive_4_pch.h")).decode("latin-1")
+    check("inline double lfs_f32_to_f64(" in hdr and "inline float stfs_f64_to_f32(" in hdr,
+          "(m) pch defines subnormal-safe lfs/stfs helpers")
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     only = os.environ.get("ROLLBACK_PATCH_ONLY")
