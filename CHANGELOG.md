@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.4.38 (2026-12-17)
+
+### Added
+- **Linux x86-64 Rollback Netcode & PGO:** Ported the unified rollback executable (`dead_or_alive_4`) and LLVM 23 PGO build pipeline to native Linux x86-64 (SysV fiber switching and `process_vm_readv` page checks), enabling Windows-Linux rollback cross-play in DOA ONLINE lobbies.
+- **Disable 2x MSAA option (`force_1x_msaa`):** Added **Disable 2x MSAA (faster on low-end GPUs)** under **Esc -> Game -> Video -> Anti-aliasing**, downgrading 2x MSAA render targets and resolves to 1x in the Xenos GPU backend to reduce GPU load.
+- **Random CPU costumes across imported packs:** Time Attack (Single & Tag) and Survival (Single & Tag) CPU opponents now randomly draw from all installed costume packs (retail, Extras, Spartan-458 custom colours, DOAX2, DOA2U, DOA3) and costume variants. Added an optional **Story Mode: Random CPU Costumes** toggle (default off, includes Alpha-152 custom colours) under **Esc -> Extras**.
+
+### Fixed
+- **Alpha-152 rollback shader state desync:** Snapshotted and restored `D3DDevice` vertex/pixel shader slots across rollback restores and reconciled `g_gfx_ShaderStateCache`, preventing rollback restores from leaving Alpha-152 (or other fighters) with stale shader state for the rest of a session.
+- **Online lobby RANDOM character select:** Seeded Mode 3 lobby RANDOM fighter selection with host randomness (`HostDraw31`) instead of the cold initial guest RNG state, preventing repeated first-match picks (such as always rolling Christie on a fresh launch).
+
+### Improved
+- **CPU & rollback performance (Waves 1-4 + ThinLTO):** Unified Windows and Linux rollback builds with ThinLTO, non-volatile Mode-2 stack/load/store paths, native C++ hot-path and worker hooks (CRT `memcpy`/`memset`, cloth colliders, morph blending, SIMD `HasStashWords`, unrolled `BoxBlur`), CFG-based `DisableFlushMode` elision, fast-path SDK savestate announce/GPU shader cache/sleep spin-tail (`e2815fdb`), and refreshed LLVM 23 Windows and Linux PGO profiles.
+
+## 0.4.37 (2026-12-16)
+
+### Changed
+- **Single Windows executable with Rollback built in:** Windows releases now ship a single `dead_or_alive_4.exe` with Rollback Netcode enabled out of the box -- there is no longer a separate `dead_or_alive_4_rb.exe`. If you are updating from `0.4.36`, launch `dead_or_alive_4.exe` directly (you can delete any leftover `dead_or_alive_4_rb.exe`).
+
+### Fixed
+- **DOA ONLINE rollback mid-match 20-second disconnect:** Preserved DOA4's room-member keepalive timers across rollback state restores and skipped timeout sweeps during re-simulation, preventing rollback from erasing keepalive resets and falsely evicting peers after 20 seconds.
+- **Sluggish / slow-motion feel in rollback matches:** Ignored un-deadzoned analog stick float jitter during rollback input comparison and normalized guest controller axes during lobby rollback (eliminating >95% false rollback mispredictions), and kept GPU rendering discarded across all re-simulation ticks including 1-frame rollbacks.
+
+### Improved
+- **Performance:** Rebuilt the LLVM 23.1.4 Windows PGO profile directly against the unified rollback executable for `0.4.37`.
+
+### Notes
+- **Linux:** Rollback netcode has not been added to the Linux build yet.
+
 ## 0.4.36 (2026-12-16)
 
 > [!IMPORTANT]
@@ -13,7 +42,7 @@
   - Auto input delay now tunes automatically for rollback across all ping ranges, with smoother 60 FPS pacing and improved packet recovery.
 
 ### Fixed
-- **DOA2U costume broken eyelash textures (issue #63):** Fixed solid/blocky eyelash rendering on imported female DOA2U costumes — no costume re-import required.
+- **DOA2U costume broken eyelash textures (issue #63):** Fixed solid/blocky eyelash rendering on imported female DOA2U costumes -- no costume re-import required.
 - **Stage transitions, Seaside Market camera, and rollback desyncs:** Fixed tag match multi-tier stage transitions (including DOATEC Great Hall stairs), Seaside Market camera issues, and rollback desyncs.
 
 ### Improved

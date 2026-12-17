@@ -4031,15 +4031,15 @@ def test_pgo_np_build_wiring(root):
 
 
 def check_no_v3_build_route():
-    """No build route may name the AVX2 CPU level; the exemptions are the text-keyed np_core.cpp:571 note and tests/host/suitconv_fp_control.cpp."""
+    """No build route may name the AVX2 CPU level; the sole exemption is tests/host/suitconv_fp_control.cpp."""
     needle = "x86-64-v" + "3"  # built at run time so this file does not match itself
     r = subprocess.run(["git", "grep", "-n", "-I", needle, "--", ".", ":!thirdparty", ":!generated"],
                        cwd=REPO, capture_output=True, text=True)
     # git grep exits 0 (hits) or 1 (none); anything else, or any stderr, means the search did not run
     check(r.returncode in (0, 1) and not r.stderr.strip(), f"git grep ran: rc {r.returncode}, stderr {r.stderr.strip()!r}")
-    # one table: file -> text a hit must hold to be exempt (None: every hit in the file). np_core.cpp is keyed to its
-    # measurement comment, so a new v3 line elsewhere in it is caught; suitconv_fp_control.cpp is the FMA control (dev PC only).
-    exempt = {"src/net/np_core.cpp": "measured with -march=" + needle, "tests/host/suitconv_fp_control.cpp": None}
+    # one table: file -> text a hit must hold to be exempt (None: every hit in the file).
+    # suitconv_fp_control.cpp is the FMA control (dev PC only).
+    exempt = {"tests/host/suitconv_fp_control.cpp": None}
 
     def is_exempt(line):
         path, _, rest = line.partition(":")
@@ -4810,7 +4810,9 @@ POSIX_SDK_MANIFEST = os.path.join(HOST, "posix_sdk_manifest.txt")
 # The SDK's tests/host/run_<name>_test.bat files on ReXGlue v0.13.0 (`rx013-040-sdk`): the SDK list names each once.
 # The Linux job compares the list with the SDK checkout itself (--check-names --repo); this copy is what the suite can
 # see without an SDK.
-SDK_HOST_RUNNERS = ("submit_snapshot", "unlocked", "upload_segment")
+SDK_HOST_RUNNERS = ("cp_discard", "cp_drain", "savestate_announce", "savestate_log", "savestate_map",
+                    "savestate_observe", "savestate_threads", "savestate_view",
+                    "submit_snapshot", "unlocked", "upload_segment")
 
 
 def test_linux_sdk_list(root):
@@ -4836,12 +4838,15 @@ def test_linux_sdk_list(root):
     raw = read(POSIX_SDK_MANIFEST) if os.path.isfile(POSIX_SDK_MANIFEST) else b""
     runs, left, errors = rp.parse_manifest(raw.decode("utf-8"))
     check(bool(raw) and not errors and b"\r" not in raw, f"sdk list: posix_sdk_manifest.txt is there, LF only, parses with no error: {errors}")
-    want_run = [("submit_snapshot", ["tests/host/submit_snapshot_host_test.cpp", "src/gpu/submit_snapshot.cpp"],
+    want_run = [("cp_discard", ["tests/host/cp_discard_host_test.cpp"], ["-I", "include"]),
+                ("cp_drain", ["tests/host/cp_drain_host_test.cpp"], ["-I", "include"]),
+                ("submit_snapshot", ["tests/host/submit_snapshot_host_test.cpp", "src/gpu/submit_snapshot.cpp"],
                  ["-I", "include", "-DREX_SUBMIT_SNAPSHOT_HOST_TEST", "-pthread"]),
                 ("unlocked", ["tests/host/unlocked_host_test.cpp"], ["-I", "include", "-ffp-contract=off"]),
                 ("upload_segment", ["tests/host/upload_segment_host_test.cpp"], ["-I", "include", "-I", "src"])]
-    check(runs == want_run, f"sdk list: run lines match submit_snapshot, unlocked and upload_segment: {runs}")
-    want_left = [(n, "not on the Linux list yet") for n in SDK_HOST_RUNNERS if n not in ("submit_snapshot", "unlocked", "upload_segment")]
+    check(runs == want_run, f"sdk list: run lines match cp_discard, cp_drain, submit_snapshot, unlocked and upload_segment: {runs}")
+    run_names = {r[0] for r in want_run}
+    want_left = [(n, "Windows-only memory_win.cpp and VirtualProtect test harness") for n in SDK_HOST_RUNNERS if n not in run_names]
     check(len(left) == len(want_left) and sorted(left) == want_left,
           f"sdk list: left-out lines match other SDK runners: {left}")
 

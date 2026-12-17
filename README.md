@@ -5,9 +5,9 @@
 
 ![Dead or Alive 4 Online title screen running on PC](docs/images/title-screen.jpg)
 
-**Dead or Alive 4 Online** is a native Windows and Linux (x86-64) PC port of **Dead or Alive 4** (Xbox 360), statically recompiled with the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk). It brings back **DOA ONLINE** public lobbies, leaderboards, and Zack's Shop with **Windows–Linux cross-play**, alongside optional **DOAX2 swimsuits**, **DOA2U costumes**, **DOA3 costumes**, **120/240 FPS** support, **Free Camera**, **live hitboxes**, and more.
+**Dead or Alive 4 Online** is a native Windows and Linux (x86-64) PC port of **Dead or Alive 4** (Xbox 360), statically recompiled with the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk). It brings back **DOA ONLINE** public lobbies with **rollback netcode**, leaderboards, and Zack's Shop with **Windows–Linux cross-play**, alongside optional **DOAX2 swimsuits**, **DOA2U costumes**, **DOA3 costumes**, **120/240 FPS** support, **Free Camera**, **live hitboxes**, and more.
 
-> **No game data is included.** You need your own copy of *Dead or Alive 4* (USA/Europe Rev 1), and optional costume imports require your own *DOAX2* (USA), *DOA2U* (NTSC), or *DOA3* (Japan) discs. This project is currently in **alpha (`0.4.36`)** — see [Known issues](#known-issues).
+> **No game data is included.** You need your own copy of *Dead or Alive 4* (USA/Europe Rev 1), and optional costume imports require your own *DOAX2* (USA), *DOA2U* (NTSC), or *DOA3* (Japan) discs. This project is currently in **alpha (`0.4.38`)** — see [Known issues](#known-issues).
 
 Forked from [parkerallan/doa4-recomp](https://github.com/parkerallan/doa4-recomp) and published at [Dwreckgg/doa4-online](https://github.com/Dwreckgg/doa4-online). Contributors looking to build from source should see [docs/BUILDING.md](docs/BUILDING.md).
 
@@ -73,6 +73,7 @@ No building required — just download, extract, and point the game at your disc
 ### How lobbies work
 
 - **Public rooms (up to 16 players):** Create or browse live lobbies with real-time player counts and **60 FPS lobby TV** match previews. Official Windows and Linux builds on the same release can **cross-play** seamlessly (every player must be on the same release version).
+- **Rollback netcode:** Activates automatically in DOA ONLINE lobby matches for both 2-player rooms and 3+ player lobbies (spectators watch without rollback overhead).
 - **Automatic connection & relay:** The game attempts a direct peer-to-peer connection first and automatically falls back to the server relay when a direct path isn't possible.
 - **Default room rules:** New rooms (and pressing **Default** on Create Match) default to **Single Match**, **60 seconds**, **Largest** health bar, and **Best of 5 (first to 3)**.
 - **Post-match ready-up:** Between matches, both fighters confirm ready-up (or back out) on a 15-second timer so AFK players never stall a room.
@@ -102,7 +103,7 @@ All retail DOA ONLINE room modes are playable:
 ### Avatars, accessories, lobbies & Zack's Shop
 
 - **Full avatar & lobby customization:** Buy and equip avatars, accessories, lobby themes, and BGM at **Zack's Shop**, and earn **Zack Cash** and playtime milestone gifts by playing online.
-- **Server-synced progression:** Your Zack Cash, owned items, equipped avatar/accessories/lobby, and GP grades are stored server-side and tied to your identity key (`user/online/identity`). Even if competitive ranks are ever reset (e.g., when rollback netcode arrives), your avatars, lobbies, accessories, cosmetics, and Zack Cash are **never reset**.
+- **Server-synced progression:** Your Zack Cash, owned items, equipped avatar/accessories/lobby, and GP grades are stored server-side and tied to your identity key (`user/online/identity`). Even if competitive ranks are ever reset, your avatars, lobbies, accessories, cosmetics, and Zack Cash are **never reset**.
 
 ### Ranks & leaderboards
 
@@ -111,9 +112,9 @@ All retail DOA ONLINE room modes are playable:
 
 ### Input delay & ping
 
-- **Input delay (Esc -> Online):** Choose **Auto** (recommended) or **Manual** (**1–8 frames**). In DOA ONLINE rooms, **Auto** uses jitter-aware p90 RTT tracking (**1–10 frames**, down to **1 frame** on low-ping `<= 25 ms` links).
+- **Input delay (Esc -> Online):** Choose **Auto** (recommended) or **Manual** (**1–8 frames**). In DOA ONLINE rooms, **Auto** automatically tunes for rollback when rollback is active, and uses jitter-aware p90 RTT tracking (**1–10 frames**, down to **1 frame** on low-ping `<= 25 ms` links) in delay-based matches.
   - When the room host fights on Manual, their delay is used; when the host spectates, Auto is used unless all active fighters set a lower Manual delay.
-- **Live ping readout:** **Esc -> Online -> Current Connections** lists each room member's live ping and Auto delay. Toggle the compact in-match Ping & Delay HUD with **F9**.
+- **Live ping & rollback readout:** **Esc -> Online -> Current Connections** lists each room member's live ping and Auto delay. Toggle the compact in-match HUD with **F9** (shows Ping, Input Delay, and a live `Rollback X/8f` readout when rollback is active).
 
 ### Gamertag & server privacy
 
@@ -230,7 +231,7 @@ Default keys (all rebindable under **Controls -> Hotkeys**):
 | **F6** | Diagnostics overlay |
 | **F7** | Show / hide FPS counter |
 | **F8** | Online: mark a glitch and save frame-by-frame trace CSVs to the session folder |
-| **F9** | Show / hide online ping and input delay HUD |
+| **F9** | Show / hide online ping, input delay, and rollback HUD |
 | **F10** | Show / hide live hitboxes & hurtboxes *(local only)* |
 | **F11** | Toggle fullscreen / windowed |
 | **F12** | Take a full-quality photo |
@@ -333,7 +334,9 @@ Native Linux x86-64 builds (`DOA4-alpha-v...-Linux-x64.tar.gz`) ship with every 
 ## Roadmap
 
 Planned (no dates):
-- **Rollback netcode** for online play.
+- **Friends list** for online play.
+- **Alpha-152 playable in DOA ONLINE lobby matches**.
+- **Jukebox mode** and **song import from other DOA games**.
 
 ---
 
