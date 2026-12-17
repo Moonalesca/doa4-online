@@ -63,8 +63,17 @@ SCALAR_ROWS = [
 NOT_IDENT = rb"(?<![A-Za-z0-9_])"
 ROW_RE = {r: re.compile(NOT_IDENT + re.escape(r.encode())) for r in SCALAR_ROWS}
 RAW_RE = re.compile(NOT_IDENT + re.escape(b"REX_RAW_ADDR("))
-INLINE_CALL_RE = re.compile(rb"^\t__(?:save|rest)(?:gprlr|fpr)_(?:1[4-9]|2[0-9]|3[01])\(ctx, base\);\r?$")
+INLINE_CALL_RE = re.compile(
+    rb"^\t__(?:save|rest)(?:(?:gprlr|fpr)_(?:1[4-9]|2[0-9]|3[01])|vmx_(?:1[4-9]|2[0-9]|3[01]|6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7]))\(ctx, base\);\r?$"
+)
 INLINE_CALL_PREFIX = b"rb_inline::"
+_R1_DERIVED_RE = re.compile(rb"^\tctx\.(r\d+)\.s64 = ctx\.(r\d+)\.s64 \+ (-?\d+);\r?$")
+_R1_COPY_RE = re.compile(rb"^\tctx\.(r\d+)\.u64 = ctx\.(r\d+)\.u64;\r?$")
+_REG_IMM_RE = re.compile(rb"^\tctx\.(r\d+)\.s64 = (-?\d+);\r?$")
+_REG_WRITE_RE = re.compile(rb"^\tctx\.(r\d+)\.")
+_EA_ONE_RE = re.compile(rb"^\tea = \(ctx\.(r\d+)\.u32\) & ~0xF;\r?$")
+_EA_TWO_RE = re.compile(rb"^\tea = \(ctx\.(r\d+)\.u32 \+ ctx\.(r\d+)\.u32\) & ~0xF;\r?$")
+_CALL_LINE_RE = re.compile(rb"^\t(?:sub_|__imp__|rb_inline::|__save|__rest|REX_CALL_|REX_TAIL_)")
 
 # Every line holding REX_RAW_ADDR( is one of these, by its text after exactly one leading TAB:
 # (class name, prefix, inserted check bytes or None, expected REX_RAW_ADDR( uses on the line).
@@ -242,6 +251,26 @@ def _build_inline_save_rest():
         stmts = [f"ctx.f{r}.u64 = REX_STACK_LOAD_U64(ctx.r12.u32 + {-8 * (32 - r)});" for r in range(n, 32)]
         out.append(f"inline void __restfpr_{n}(PPCContext& __restrict ctx, u8* base) {{ REX_FUNC_PROLOGUE(); "
                    + " ".join(stmts) + " }")
+    for lo, hi in ((14, 32), (64, 128)):
+        for n in range(lo, hi):
+            s_stmts = [
+                f"simde_mm_store_si128((simde__m128i*)REX_RAW_ADDR((ctx.r12.u32 + {-16 * (hi - r)}) & ~0xFu), "
+                f"simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*)ctx.v{r}.u8), "
+                f"simde_mm_load_si128((simde__m128i*)kVectorMaskL)));"
+                for r in range(n, hi)
+            ]
+            s_stmts.append("ctx.r11.s64 = -16;")
+            out.append(f"inline void __savevmx_{n}(PPCContext& __restrict ctx, u8* base) {{ REX_FUNC_PROLOGUE(); "
+                       + " ".join(s_stmts) + " }")
+            r_stmts = [
+                f"simde_mm_store_si128((simde__m128i*)ctx.v{r}.u8, "
+                f"simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR((ctx.r12.u32 + {-16 * (hi - r)}) & ~0xFu)), "
+                f"simde_mm_load_si128((simde__m128i*)kVectorMaskL)));"
+                for r in range(n, hi)
+            ]
+            r_stmts.append("ctx.r11.s64 = -16;")
+            out.append(f"inline void __restvmx_{n}(PPCContext& __restrict ctx, u8* base) {{ REX_FUNC_PROLOGUE(); "
+                       + " ".join(r_stmts) + " }")
     out += [
         "}  // namespace rb_inline",
         "#endif",
@@ -250,13 +279,22 @@ def _build_inline_save_rest():
 
 
 # Mode 2: stack stores (100% r1-relative in DOA4) skip the store-map test; live thread & fiber stacks are saved and
-# restored directly in HostBlock by rb_driver, and stack pages are not watched in rb_list.
+# restored directly in HostBlock by rb_driver, and stack pages are not watched in rb_list. Stack memory is thread-local
+# so non-volatile loads/stores allow Clang to optimize/forward/DSE stack spills while external calls remain barriers.
 CHECKED_STACK = [
     "// Mode 2: REX_STACK_STORE_U* exempt from store-map test (live guest stacks saved directly in HostBlock).",
-    "#define REX_STACK_STORE_U8(x, y) (*reinterpret_cast<volatile u8*>(REX_STACK_ADDR(x)) = (y))",
-    "#define REX_STACK_STORE_U16(x, y) (*reinterpret_cast<volatile u16*>(REX_STACK_ADDR(x)) = __builtin_bswap16(y))",
-    "#define REX_STACK_STORE_U32(x, y) (*reinterpret_cast<volatile u32*>(REX_STACK_ADDR(x)) = __builtin_bswap32(y))",
-    "#define REX_STACK_STORE_U64(x, y) (*reinterpret_cast<volatile u64*>(REX_STACK_ADDR(x)) = __builtin_bswap64(y))",
+    "#undef REX_STACK_LOAD_U8",
+    "#undef REX_STACK_LOAD_U16",
+    "#undef REX_STACK_LOAD_U32",
+    "#undef REX_STACK_LOAD_U64",
+    "#define REX_STACK_LOAD_U8(x) (*reinterpret_cast<const u8*>(REX_STACK_ADDR(x)))",
+    "#define REX_STACK_LOAD_U16(x) __builtin_bswap16(*reinterpret_cast<const u16*>(REX_STACK_ADDR(x)))",
+    "#define REX_STACK_LOAD_U32(x) __builtin_bswap32(*reinterpret_cast<const u32*>(REX_STACK_ADDR(x)))",
+    "#define REX_STACK_LOAD_U64(x) __builtin_bswap64(*reinterpret_cast<const u64*>(REX_STACK_ADDR(x)))",
+    "#define REX_STACK_STORE_U8(x, y) (*reinterpret_cast<u8*>(REX_STACK_ADDR(x)) = (y))",
+    "#define REX_STACK_STORE_U16(x, y) (*reinterpret_cast<u16*>(REX_STACK_ADDR(x)) = __builtin_bswap16(y))",
+    "#define REX_STACK_STORE_U32(x, y) (*reinterpret_cast<u32*>(REX_STACK_ADDR(x)) = __builtin_bswap32(y))",
+    "#define REX_STACK_STORE_U64(x, y) (*reinterpret_cast<u64*>(REX_STACK_ADDR(x)) = __builtin_bswap64(y))",
 ] + _build_inline_save_rest()
 CHECKED_MMIO = (
     macro(["#define REX_MM_STORE_U8(addr, val)", "  do {", "    u32 _mmio_addr = (addr);",
@@ -400,6 +438,7 @@ def patch_recomp(names, data, expect):
     problems = []
     new = {}
     changed = {}  # name -> {line index: class}
+    exempt_stvx = 0
     for n in names:
         old = data[n]
         m = mask(n, old)
@@ -408,11 +447,76 @@ def patch_recomp(names, data, expect):
         mlines = m.split(LF)
         olines = old.split(LF)
         marks = {}
+        r1_regs = {b"r1"}
+        small_imm_regs = set()
+        ea_is_stack = False
         for i, ml in enumerate(mlines):
+            if ml.startswith(b"DEFINE_REX_FUNC(") or ml.startswith(b"loc_"):
+                r1_regs = {b"r1"}
+                small_imm_regs = set()
+                ea_is_stack = False
             if b"REX_RAW_ADDR(" not in ml:
                 if INLINE_CALL_RE.match(ml):
                     olines[i] = olines[i][:1] + INLINE_CALL_PREFIX + olines[i][1:]
                     marks[i] = "inline save/rest"
+                    r1_regs = {b"r1"}
+                    small_imm_regs = set()
+                    ea_is_stack = False
+                elif _CALL_LINE_RE.match(ml):
+                    r1_regs = {b"r1"}
+                    small_imm_regs = set()
+                    ea_is_stack = False
+                else:
+                    rm = _R1_DERIVED_RE.match(ml)
+                    if rm:
+                        dst_r, src_r, imm = rm.group(1), rm.group(2), int(rm.group(3))
+                        small_imm_regs.discard(dst_r)
+                        if src_r in r1_regs and -65536 <= imm <= 65536:
+                            r1_regs.add(dst_r)
+                        elif dst_r != b"r1":
+                            r1_regs.discard(dst_r)
+                    else:
+                        cm = _R1_COPY_RE.match(ml)
+                        if cm:
+                            dst_r, src_r = cm.group(1), cm.group(2)
+                            if src_r in r1_regs:
+                                r1_regs.add(dst_r)
+                            elif dst_r != b"r1":
+                                r1_regs.discard(dst_r)
+                            if src_r in small_imm_regs:
+                                small_imm_regs.add(dst_r)
+                            else:
+                                small_imm_regs.discard(dst_r)
+                        else:
+                            im = _REG_IMM_RE.match(ml)
+                            if im:
+                                dst_r, imm = im.group(1), int(im.group(2))
+                                if dst_r != b"r1":
+                                    r1_regs.discard(dst_r)
+                                if -65536 <= imm <= 65536:
+                                    small_imm_regs.add(dst_r)
+                                else:
+                                    small_imm_regs.discard(dst_r)
+                            else:
+                                wm = _REG_WRITE_RE.match(ml)
+                                if wm:
+                                    dst_r = wm.group(1)
+                                    if dst_r != b"r1":
+                                        r1_regs.discard(dst_r)
+                                    small_imm_regs.discard(dst_r)
+                                else:
+                                    e1 = _EA_ONE_RE.match(ml)
+                                    if e1:
+                                        ea_is_stack = e1.group(1) in r1_regs
+                                    else:
+                                        e2 = _EA_TWO_RE.match(ml)
+                                        if e2:
+                                            ra, rb = e2.group(1), e2.group(2)
+                                            ea_is_stack = (ra in r1_regs and rb in small_imm_regs) or (
+                                                rb in r1_regs and ra in small_imm_regs
+                                            )
+                                        elif ml.startswith(b"\tea = "):
+                                            ea_is_stack = False
                 continue
             uses = len(RAW_RE.findall(ml))
             if uses == 0:
@@ -435,8 +539,12 @@ def patch_recomp(names, data, expect):
                 continue
             found[k] += 1
             if k in INSERT:
-                olines[i] = olines[i][:1] + INSERT[k] + olines[i][1:]
-                marks[i] = k
+                if k == "store stvx" and ea_is_stack:
+                    exempt_stvx += 1
+                else:
+                    olines[i] = olines[i][:1] + INSERT[k] + olines[i][1:]
+                    marks[i] = k
+            ea_is_stack = False
         new[n] = LF.join(olines) if marks else old
         changed[n] = marks
     for r in SCALAR_ROWS + ["REX_RAW_ADDR( lines"]:
@@ -453,11 +561,11 @@ def patch_recomp(names, data, expect):
     for k, _, _, _ in CLASSES:
         if found[k] != expect[k]:
             raise Refuse(f"census row \"{k}\": expected {expect[k]}, found {found[k]}")
-    verify_recomp(names, data, new, changed, expect)
+    verify_recomp(names, data, new, changed, expect, exempt_stvx)
     return new, found
 
 
-def verify_recomp(names, data, new, changed, expect):
+def verify_recomp(names, data, new, changed, expect, exempt_stvx=0):
     """Rule (c), on the built bytes and before any write."""
     for ins in INSERT.values():
         assert CR not in ins and LF not in ins
@@ -481,12 +589,14 @@ def verify_recomp(names, data, new, changed, expect):
             if lb[i] != la[i][:1] + INSERT[k] + la[i][1:] or lb[i].count(CR) != la[i].count(CR):
                 raise Refuse(f"{n}:{i + 1}: changed line is not the old line with one check after its TAB")
             per_class[k] += 1
-    # A second count, by bytes: each class's 'TAB check prefix' occurrences grew by exactly the table's number.
+    # A second count, by bytes: each class's 'TAB check prefix' occurrences grew by exactly the table's number
+    # (less provably r1-derived Mode-2 stack stvx stores).
     for k, ins in INSERT.items():
         pat = TAB + ins + PREFIX[k]
         grew = sum(new[n].count(pat) - data[n].count(pat) for n in names)
-        if per_class[k] != expect[k] or grew != expect[k]:
-            raise Refuse(f"insertions of class \"{k}\": expected {expect[k]}, made {per_class[k]} (byte count {grew})")
+        want = expect[k] - (exempt_stvx if k == "store stvx" else 0)
+        if per_class[k] != want or grew != want:
+            raise Refuse(f"insertions of class \"{k}\": expected {want}, made {per_class[k]} (byte count {grew})")
 
 
 def patch_header(data):

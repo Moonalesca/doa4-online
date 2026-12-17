@@ -70,19 +70,22 @@ REX_HOOK_RAW(sub_82A02E70) {
   const uint32_t src = ctx.r4.u32;
   const uint32_t len = ctx.r5.u32;
   const uint32_t r1 = ctx.r1.u32;
-  if (__builtin_expect(!g_enabled || r1 < 8u || r1 == 0xE0000000u ||
-                           static_cast<uint64_t>(dst) + len > 0x100000000ull ||
-                           static_cast<uint64_t>(src) + len > 0x100000000ull ||
-                           (dst < 0xE0000000u && static_cast<uint64_t>(dst) + len > 0xE0000000ull) ||
-                           (src < 0xE0000000u && static_cast<uint64_t>(src) + len > 0xE0000000ull),
-                       0)) {
+  const uint64_t dst_end = static_cast<uint64_t>(dst) + len;
+  const uint64_t src_end = static_cast<uint64_t>(src) + len;
+#if defined(REX_PHYSICAL_OFFSET_IN_CODE) && REX_PHYSICAL_OFFSET_IN_CODE
+  const bool cross_e0 = (dst < 0xE0000000u && dst_end > 0xE0000000u) || (src < 0xE0000000u && src_end > 0xE0000000u) ||
+                        r1 == 0xE0000000u;
+#else
+  const bool cross_e0 = false;
+#endif
+  if (__builtin_expect(!g_enabled || r1 < 8u || ((dst_end | src_end) > 0x100000000ull) || cross_e0, 0)) {
     __imp__sub_82A02E70(ctx, base);
     return;
   }
-  if (len != 0u && dst != src) {
+  if (__builtin_expect(len != 0u && dst != src, 1)) {
     // Original memcpy copies forward (low-to-high); reject any overlapping range.
-    const bool overlap = (dst < src) ? (src - dst < len) : (dst - src < len);
-    if (__builtin_expect(overlap, 0)) {
+    const uint32_t diff = dst - src;
+    if (__builtin_expect(diff < len || (0u - diff) < len, 0)) {
       __imp__sub_82A02E70(ctx, base);
       return;
     }
@@ -101,14 +104,17 @@ REX_HOOK_RAW(sub_82A03370) {
   const uint32_t dst = ctx.r3.u32;
   const uint8_t val = ctx.r4.u8;
   const uint32_t len = ctx.r5.u32;
-  if (__builtin_expect(!g_enabled ||
-                           static_cast<uint64_t>(dst) + len > 0x100000000ull ||
-                           (dst < 0xE0000000u && static_cast<uint64_t>(dst) + len > 0xE0000000ull),
-                       0)) {
+  const uint64_t dst_end = static_cast<uint64_t>(dst) + len;
+#if defined(REX_PHYSICAL_OFFSET_IN_CODE) && REX_PHYSICAL_OFFSET_IN_CODE
+  const bool cross_e0 = dst < 0xE0000000u && dst_end > 0xE0000000u;
+#else
+  const bool cross_e0 = false;
+#endif
+  if (__builtin_expect(!g_enabled || dst_end > 0x100000000ull || cross_e0, 0)) {
     __imp__sub_82A03370(ctx, base);
     return;
   }
-  if (len != 0u) {
+  if (__builtin_expect(len != 0u, 1)) {
 #if defined(DOA4_ROLLBACK)
     RbCheckPages(base, dst, len);
 #endif

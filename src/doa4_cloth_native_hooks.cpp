@@ -65,12 +65,13 @@ bool ReadVerify() {
 const uint32_t g_mask = ReadMask();
 const bool g_verify = ReadVerify();
 
-// Runs another guest function for the particle loop. Not inlined, so the flush mode is set again before any float operation
-// that follows the call.
+// Runs another guest function for the particle loop. Fast-paths the two already-native colliders (0x82361E58 and
+// 0x82366CC0) inline — `out` lies on the particle loop's guest stack frame (Mode-2 stack-exempt) and flush mode is
+// already set by Run / NativeParticles — avoiding ~80M indirect guest transitions and redundant SetFlushMode calls.
 struct CallGuest {
   PPCContext& ctx;
   uint8_t* base;
-  [[gnu::noinline]] int operator()(uint32_t function, uint32_t r3, uint32_t r4, cn::Vec v1, cn::Vec v2) {
+  [[gnu::noinline]] int call_slow(uint32_t function, uint32_t r3, uint32_t r4, cn::Vec v1, cn::Vec v2) {
     ctx.r3.u64 = r3;
     ctx.r4.u64 = r4;
     simde_mm_store_ps(ctx.v1.f32, v1);
@@ -87,6 +88,18 @@ struct CallGuest {
     }
     ctx.fpscr.SetFlushMode(ctx.vscr.nj);
     return static_cast<int>(ctx.r3.u32);
+  }
+  __attribute__((always_inline)) int operator()(uint32_t function, uint32_t r3, uint32_t r4, cn::Vec v1, cn::Vec v2) {
+    if (__builtin_expect(!g_verify, 1)) {
+      if (function == 0x82361E58u && (g_mask >> kCylinderHit & 1u)) {
+        const int res = cn::ColliderUnitCylinderHit(base, ctx.r1.u32, r3, r4, v1, v2);
+        if (__builtin_expect(res != cn::kRunOriginal, 1)) return res;
+      } else if (function == 0x82366CC0u && (g_mask >> kSphereSweep & 1u)) {
+        const int res = cn::ColliderUnitSphereSweep(base, ctx.r1.u32, r3, r4, v1, v2);
+        if (__builtin_expect(res != cn::kRunOriginal, 1)) return res;
+      }
+    }
+    return call_slow(function, r3, r4, v1, v2);
   }
 };
 

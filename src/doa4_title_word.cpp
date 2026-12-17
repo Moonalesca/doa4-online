@@ -108,19 +108,74 @@ std::array<double, 3> SampleRgb(const std::vector<Rgba>& logo, double left_at_ba
 void BoxBlur(std::vector<double>* v, int w, int h, int radius, int passes) {
   std::vector<double> tmp(v->size());
   const double n = 2.0 * radius + 1.0;
+  const int x_end = w - radius;
+  const int y_end = h - radius;
+  double* const dst_v = v->data();
+  double* const dst_t = tmp.data();
   for (int pass = 0; pass < passes; ++pass) {
     for (int y = 0; y < h; ++y) {
-      for (int x = 0; x < w; ++x) {
+      const double* const row = dst_v + size_t(y) * w;
+      double* const out = dst_t + size_t(y) * w;
+      const int x0 = std::min(radius, w);
+      for (int x = 0; x < x0; ++x) {
         double sum = 0;
-        for (int k = -radius; k <= radius; ++k) sum += (*v)[size_t(y) * w + std::clamp(x + k, 0, w - 1)];
-        tmp[size_t(y) * w + x] = sum / n;
+        for (int k = -radius; k <= radius; ++k) sum += row[std::clamp(x + k, 0, w - 1)];
+        out[x] = sum / n;
+      }
+      if (radius == 2 && x0 < x_end) {
+        for (int x = 2; x < x_end; ++x) {
+          out[x] = ((((row[x - 2] + row[x - 1]) + row[x]) + row[x + 1]) + row[x + 2]) / n;
+        }
+      } else {
+        for (int x = x0; x < x_end; ++x) {
+          double sum = 0;
+          for (int k = -radius; k <= radius; ++k) sum += row[x + k];
+          out[x] = sum / n;
+        }
+      }
+      for (int x = std::max(x0, x_end); x < w; ++x) {
+        double sum = 0;
+        for (int k = -radius; k <= radius; ++k) sum += row[std::clamp(x + k, 0, w - 1)];
+        out[x] = sum / n;
       }
     }
-    for (int y = 0; y < h; ++y) {
+    const int y0 = std::min(radius, h);
+    for (int y = 0; y < y0; ++y) {
+      double* const out = dst_v + size_t(y) * w;
       for (int x = 0; x < w; ++x) {
         double sum = 0;
-        for (int k = -radius; k <= radius; ++k) sum += tmp[size_t(std::clamp(y + k, 0, h - 1)) * w + x];
-        (*v)[size_t(y) * w + x] = sum / n;
+        for (int k = -radius; k <= radius; ++k) sum += dst_t[size_t(std::clamp(y + k, 0, h - 1)) * w + x];
+        out[x] = sum / n;
+      }
+    }
+    if (radius == 2 && y0 < y_end) {
+      for (int y = 2; y < y_end; ++y) {
+        const double* const r0 = dst_t + size_t(y - 2) * w;
+        const double* const r1 = dst_t + size_t(y - 1) * w;
+        const double* const r2 = dst_t + size_t(y) * w;
+        const double* const r3 = dst_t + size_t(y + 1) * w;
+        const double* const r4 = dst_t + size_t(y + 2) * w;
+        double* const out = dst_v + size_t(y) * w;
+        for (int x = 0; x < w; ++x) {
+          out[x] = ((((r0[x] + r1[x]) + r2[x]) + r3[x]) + r4[x]) / n;
+        }
+      }
+    } else {
+      for (int y = y0; y < y_end; ++y) {
+        double* const out = dst_v + size_t(y) * w;
+        for (int x = 0; x < w; ++x) {
+          double sum = 0;
+          for (int k = -radius; k <= radius; ++k) sum += dst_t[size_t(y + k) * w + x];
+          out[x] = sum / n;
+        }
+      }
+    }
+    for (int y = std::max(y0, y_end); y < h; ++y) {
+      double* const out = dst_v + size_t(y) * w;
+      for (int x = 0; x < w; ++x) {
+        double sum = 0;
+        for (int k = -radius; k <= radius; ++k) sum += dst_t[size_t(std::clamp(y + k, 0, h - 1)) * w + x];
+        out[x] = sum / n;
       }
     }
   }

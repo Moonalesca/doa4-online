@@ -4,6 +4,9 @@
 
 #include <algorithm>
 #include <cstring>
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 namespace doa4::np {
 
@@ -569,13 +572,24 @@ bool IsStashSignature(const uint8_t* p) { return std::memcmp(p, kStashSignature,
 bool HasStashWords(const uint8_t* bytes, size_t length, const uint8_t* before) {
   if (length < 4) return false;
   if (before && IsStashSignature(before)) return true;
-  uint32_t sig, count = 0;
+  uint32_t sig;
   std::memcpy(&sig, kStashSignature, 4);
-  // Every word but the last (whose follower lies beyond `bytes`). No early exit and an index loop: a count the
-  // compiler vectorises - 0.32 us for a 64 KB block against 4.9 us for a byte-offset OR loop (the sweep runs it on 4
-  // blocks a frame; measured with -march=x86-64-v3 on a real dump, Task 11c).
   const size_t words = length / 4 - 1;
-  for (size_t i = 0; i < words; ++i) {
+  size_t i = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+  const __m128i needle = _mm_set1_epi32(static_cast<int>(sig));
+  __m128i acc = _mm_setzero_si128();
+  for (; i + 16 <= words; i += 16) {
+    const __m128i c0 = _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bytes + 4 * (i + 0))), needle);
+    const __m128i c1 = _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bytes + 4 * (i + 4))), needle);
+    const __m128i c2 = _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bytes + 4 * (i + 8))), needle);
+    const __m128i c3 = _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bytes + 4 * (i + 12))), needle);
+    acc = _mm_or_si128(acc, _mm_or_si128(_mm_or_si128(c0, c1), _mm_or_si128(c2, c3)));
+  }
+  if (_mm_movemask_epi8(acc) != 0) return true;
+#endif
+  uint32_t count = 0;
+  for (; i < words; ++i) {
     uint32_t w;
     std::memcpy(&w, bytes + 4 * i, 4);
     count += w == sig;
