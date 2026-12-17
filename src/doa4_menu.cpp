@@ -232,6 +232,10 @@ std::string CloseLabel() {
 }
 constexpr std::array<const char*, 2> kAntiAliasingNote = {
     "The game uses 2x MSAA; FXAA Extreme suits it best. FXAA also softens", "text a little."};
+constexpr const char* kForce1xMsaaLabel = "Disable 2x MSAA (faster on low-end GPUs)";
+constexpr const char* kForce1xMsaaNote = "Draws 3D scenes without MSAA. Edges look rougher, but cuts GPU load.";
+constexpr const char* kForce1xMsaaRestartOn = "Applies after a restart (2x MSAA is on).";
+constexpr const char* kForce1xMsaaRestartOff = "Applies after a restart (2x MSAA is off).";
 constexpr std::array<const char*, 2> kTextureFilteringNote = {
     "Applies to textures as the game draws them; you may see it after the", "next screen loads."};
 constexpr const char* kGpuUploadsLabel = "Batch GPU uploads (recommended)";
@@ -992,6 +996,10 @@ float MenuDialog::WidestRow() {
     w.push_back(toggles(sp));
   }
   for (const char* t : kAntiAliasingNote) w.push_back(text(t));
+  w.push_back(toggle(kForce1xMsaaLabel));
+  w.push_back(text(kForce1xMsaaNote));
+  w.push_back(text(kForce1xMsaaRestartOn));
+  w.push_back(text(kForce1xMsaaRestartOff));
   for (const char* t : kTextureFilteringNote) w.push_back(text(t));
   w.push_back(toggle(kGpuUploadsLabel));
   for (const char* t : kGpuUploadsNote) w.push_back(text(t));
@@ -1217,6 +1225,39 @@ void MenuDialog::DrawVideoSettings() {
   }
   ImGui::PopID();
   for (const char* line : kAntiAliasingNote) ImGui::TextDisabled("%s", line);
+  if (host_.saved_force_1x_msaa) {
+    bool& saved_1x = *host_.saved_force_1x_msaa;
+    bool want_1x = saved_1x;
+    if (ImGui::Checkbox(kForce1xMsaaLabel, &want_1x) && want_1x != saved_1x) {
+      // force_1x_msaa is read once at start-up: save it for the next start
+      // without changing the running value.
+      std::string error = SaveTomlKey(host_.config_path, "force_1x_msaa", want_1x ? "true" : "false");
+      if (error.empty()) {
+        saved_1x = want_1x;
+        status_.clear();
+      } else {
+        status_ = "Could not save settings: " + error;
+      }
+    }
+    ImGui::TextDisabled("%s", kForce1xMsaaNote);
+    if (saved_1x != host_.running_force_1x_msaa) {
+      ImGui::TextColored(kNoteColor, "%s",
+                         host_.running_force_1x_msaa ? kForce1xMsaaRestartOff : kForce1xMsaaRestartOn);
+      ImGui::BeginDisabled(Locked(online_view::Control::kVideoRestart));
+      if (ImGui::Button("Restart now##msaa")) {
+        Restart(online_view::Control::kVideoRestart);
+      }
+      ImGui::EndDisabled();
+      if (Locked(online_view::Control::kVideoRestart)) {
+        ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
+      }
+      if (host_.extras) {
+        if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
+          ImGui::TextColored(kErrorColor, "%s", warning);
+        }
+      }
+    }
+  }
 
   ImGui::SeparatorText("Texture filtering");
   ImGui::PushID("aniso");

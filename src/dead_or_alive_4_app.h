@@ -2860,13 +2860,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     saved_scale_ = running_scale_;
     running_frame_rate_ = rex::cvar::Query<int32_t>("unlocked_frame_rate");
     saved_frame_rate_ = running_frame_rate_;
+    running_force_1x_msaa_ = rex::cvar::Query<bool>("force_1x_msaa");
+    saved_force_1x_msaa_ = running_force_1x_msaa_;
     running_speakers_ = rex::cvar::Query<std::string>("audio_speakers");
     saved_speakers_ = running_speakers_;
     REXLOG_INFO("[doa4][UI] resolution_scale {} fullscreen {} swap_post_effect {} "
-                "anisotropic_override {}",
+                "anisotropic_override {} force_1x_msaa {}",
                 running_scale_, rex::cvar::Query<bool>("fullscreen"),
                 rex::cvar::Query<std::string>("swap_post_effect"),
-                rex::cvar::Query<int32_t>("anisotropic_override"));
+                rex::cvar::Query<int32_t>("anisotropic_override"), running_force_1x_msaa_);
 
     const char* menu_env = std::getenv("DOA4_MENU_OPEN");  // for tests
     if (menu_env && menu_env[0] == '1') {
@@ -3383,6 +3385,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     host.saved_scale = &saved_scale_;
     host.running_frame_rate = running_frame_rate_;
     host.saved_frame_rate = &saved_frame_rate_;
+    host.running_force_1x_msaa = running_force_1x_msaa_;
+    host.saved_force_1x_msaa = &saved_force_1x_msaa_;
     host.running_speakers = running_speakers_;
     host.saved_speakers = &saved_speakers_;
     host.hid = [] { return HidControl(); };
@@ -3861,6 +3865,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   int saved_scale_ = 1;  // what the menu last saved for the next start
   int running_frame_rate_ = 60;
   int saved_frame_rate_ = 60;
+  bool running_force_1x_msaa_ = false;
+  bool saved_force_1x_msaa_ = false;
   std::string running_speakers_ = "auto";  // audio_speakers at start (read once by the driver)
   std::string saved_speakers_ = "auto";     // what the menu last saved for the next start
   // Extras tab (doa4_unlocks.h, doa4_tweaks.h): set up at OnPostLoadXexImage.
