@@ -16,6 +16,7 @@
 
 #include "generated/default/dead_or_alive_4_funcs.h"
 
+#include "doa4_cpu_costumes_hooks.h"
 #include "doa4_sdk.h"
 #include "doa4_ta_tag_all.h"
 #include "net/np_session.h"
@@ -655,6 +656,7 @@ REX_HOOK_RAW(sub_823F5D50) {
   t_in_ta_tag_stage_pick = active;
   __imp__sub_823F5D50(ctx, base);
   t_in_ta_tag_stage_pick = false;
+  doa4::cpu_costumes::OnAfterTimeAttackTagSetup(base);
 }
 
 REX_HOOK_RAW(sub_823E4F68) {

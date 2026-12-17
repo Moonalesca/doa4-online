@@ -34,6 +34,7 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_start_rules_hooks.cpp
     src/doa4_ta_tag_all.cpp
     src/doa4_ta_tag_all_hooks.cpp
+    src/doa4_cpu_costumes_hooks.cpp
     src/doa4_stage_tiers.cpp
     src/doa4_stage_tiers_copies.cpp
     src/doa4_stage_tiers_hooks.cpp

@@ -194,6 +194,10 @@ constexpr ImVec4 kNoteColor(1.0f, 0.85f, 0.4f, 1.0f);
 // Beside the Extras tab's "Vanilla DoA4 content only" box (the user's text, 2026-11-23).
 constexpr const char* kVanillaNote =
     "(Turns off all custom costumes not included inside the retail DoA4 game files)";
+constexpr const char* kStoryRandomCpuCostumesLabel = "Random CPU costumes in Story Mode";
+constexpr const char* kStoryRandomCpuCostumesNote =
+    "CPUs use all installed costumes, variants, and Alpha-152 custom colours. Some costumes may glitch during "
+    "cutscenes. Applies on the next Story run.";
 constexpr ImVec4 kDoneColor(0.45f, 0.9f, 0.5f, 1.0f);
 
 struct UnlockRow {
@@ -1082,6 +1086,7 @@ float MenuDialog::WidestRow() {
   w.push_back(row({button("Yes, wipe unlocks"), button("Cancel")}));
   w.push_back(text("Waiting for the game to save..."));
   w.push_back(toggle("Vanilla DoA4 content only"));  // kVanillaNote beside it is wrapped: not measured
+  w.push_back(toggle(kStoryRandomCpuCostumesLabel));  // kStoryRandomCpuCostumesNote below it is wrapped: not measured
   w.push_back(row({text("Applies after a restart"), button("Restart now")}));
   for (const tweaks::Tweak& t : tweaks::AllTweaks()) w.push_back(toggle(t.label));
   for (const bool running : {false, true}) w.push_back(text(AlphaRestartNote(running)));  // the "Restart now" button: above
@@ -1886,6 +1891,21 @@ void MenuDialog::DrawExtrasTab() {
     for (const size_t i : tweaks::kMenuOrder) {
       const tweaks::Tweak& tweak = tweaks::AllTweaks()[i];
       if (i == tweaks::kHelenaOpera) {
+        {
+          bool story_rnd = rex::cvar::Query<bool>("doa4_story_random_cpu_costumes");
+          ImGui::BeginDisabled(extras_locked || vanilla_running);
+          if (ImGui::Checkbox(kStoryRandomCpuCostumesLabel, &story_rnd)) {
+            if (SetPresentationSetting("doa4_story_random_cpu_costumes", story_rnd ? "true" : "false", false)) {
+              REXLOG_INFO("[doa4][CPU-COSTUMES] doa4_story_random_cpu_costumes = {}", story_rnd);
+            }
+          }
+          ImGui::EndDisabled();
+          ImGui::Indent();
+          ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+          ImGui::TextWrapped("%s", kStoryRandomCpuCostumesNote);
+          ImGui::PopStyleColor();
+          ImGui::Unindent();
+        }
         ImGui::SeparatorText("Extra costumes");
         ImGui::TextWrapped(
             "Added after each character's own costumes. Turning one on also unlocks that character's other costumes. "

@@ -792,6 +792,10 @@ uint32_t doa4::suits::InstalledEmptySlots() {
   return marked;
 }
 
+const doa4::costumes::GuardState* doa4::suits::InstalledGuardState() {
+  return g_state.load(std::memory_order_acquire);
+}
+
 uint64_t doa4::suits::FurPassesSkipped() { return g_fur_skips.load(std::memory_order_relaxed); }
 
 void doa4::suits::InstallLabelTable(uint32_t table, uint32_t records) {

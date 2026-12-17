@@ -358,6 +358,8 @@ static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_imp
                                               "doa4_player_name",
                                               // host-only music (BGM) mute toggle beside Volume; never carried
                                               "doa4_mute_music",
+                                              // host-only Extras toggle for Story Mode random CPU costumes; never carried
+                                              "doa4_story_random_cpu_costumes",
                                               "netplay_port", "netplay_delay_auto", "netplay_delay", "netplay_last_join",
                                               "netplay_match_box", "netplay_upnp",
                                               // local tuning of DOA ONLINE rooms (match-wait Task 5), never carried

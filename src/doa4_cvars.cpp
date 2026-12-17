@@ -204,3 +204,7 @@ REXCVAR_DEFINE_STRING(doa4_player_name, "", "DOA4",
 // Game tab, Audio: mute only the in-game music (BGM) track (doa4_music_mute.h). Host-only, live online and offline.
 REXCVAR_DEFINE_BOOL(doa4_mute_music, false, "DOA4",
                     "Mute only the in-game music (BGM) track while keeping SFX and voices audible");
+// Extras tab: randomize CPU costumes in Story Mode (doa4_cpu_costumes.h). Opt-in (default off) because some costumes
+// may glitch during cutscenes. Host-only, live (applies on the next Story run), never carried into a session.
+REXCVAR_DEFINE_BOOL(doa4_story_random_cpu_costumes, false, "DOA4",
+                    "Randomize CPU costumes (including imported costumes, variants, and Alpha-152 colours) in Story Mode");
