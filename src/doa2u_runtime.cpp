@@ -106,6 +106,7 @@ uint64_t shadow_declaration_bindings=0;
 uint64_t reflect_shader_bindings=0,pass_stream_redirects=0;
 uint64_t eye_corrections=0,eye_failures=0;  // DOA4 Online, Task 9 (under registry_mutex)
 uint64_t eye_morph_sanitizations=0;         // DOA4 Online: DOA2U/DOA3 APA[1] closed-eye req>=100 rewrites
+uint64_t eyelash_blend_fixes=0;             // DOA4 Online (issue #63): DOA2U route-5 eyelash blend/pass fixes
 // DOA2U fix 4 (Task 4, plan P4-P6): the neck draw window. One Window per player, used only under its neck mutex. APPLY
 // and RESTORE take the four neck mutexes together, before registry_mutex (neck outer, registry inner); draw() reads one
 // player's window under that player's neck mutex alone, holding no other lock, and releases it before any
@@ -144,6 +145,69 @@ struct ContextGuard {
   explicit ContextGuard(PPCContext& c):context(c),saved(c),host(c.fpscr.GetCSR()) {}
   ~ContextGuard() { context=saved; context.fpscr.SetCSR(host); }
 };
+// DOA4 Online (issue #63): DOA2U's route-5 eyelash materials (0x00288AA0 case 5 -> FUN_00287440) enqueue into
+// DOA2U's deferred alpha-blended queue A (DAT_00ea66e4, ALPHABLENDENABLE=1), but the third-party importer's
+// doa2u_body_writer only checked `route in (1, 3, 4)` for blending. That left all route-5 eyelash submeshes with
+// blend=0, src=SRCALPHA(6), dst=INVSRCALPHA(7), op=ADD(0), alphatest=1, alpharef=2, pass_class=2 (opaque binary
+// cutout at alpha>=2, turning wispy lashes into thick solid black clumps). Across all 253 DOA2U recipes and all 86
+// DOA3 costumes, this exact render-state signature occurs exclusively on the 440 route-5 eyelash submeshes (0 false
+// positives). At model bind time (after sub_8277E158 relocates the XPR2 in place), enable alpha blending and move
+// matching submeshes to pass_class=8, recomputing each touched ObjInfo's pass_mask (+0x4C).
+uint32_t fix_eyelash_alpha_blend(uint8_t* base,uint32_t resource,uint32_t bytes) {
+  if(!resource || bytes<64u || REX_LOAD_U32(resource)!=0x58505232u) return 0u;
+  if(REX_LOAD_U32(resource+12u)<3u) return 0u;
+  constexpr uint32_t kTagUser=0x55534552u;
+  if(REX_LOAD_U32(resource+32u)!=kTagUser || REX_LOAD_U32(resource+48u)!=kTagUser) return 0u;
+  const auto in_bounds=[&](uint32_t ptr,uint64_t len)->bool {
+    return ptr>=resource && uint64_t(ptr-resource)+len<=uint64_t(bytes);
+  };
+  const uint32_t user1_off=REX_LOAD_U32(resource+36u),user2_off=REX_LOAD_U32(resource+52u);
+  if(uint64_t(user1_off)+48u>bytes || uint64_t(user2_off)+48u>bytes) return 0u;
+  const uint32_t user1=resource+user1_off+12u,user2=resource+user2_off+12u;
+  const uint32_t obj_count=REX_LOAD_U32(user1+20u),info_count=REX_LOAD_U32(user2+20u);
+  if(obj_count==0u || obj_count>256u || obj_count!=info_count) return 0u;
+  const uint32_t geo_tbl=REX_LOAD_U32(user1+32u),info_tbl=REX_LOAD_U32(user2+32u);
+  if(!in_bounds(geo_tbl,uint64_t(obj_count)*4u) || !in_bounds(info_tbl,uint64_t(info_count)*4u)) return 0u;
+
+  uint32_t patched=0u;
+  for(uint32_t oi=0;oi<obj_count;++oi) {
+    const uint32_t geo=REX_LOAD_U32(geo_tbl+oi*4u);
+    const uint32_t info=REX_LOAD_U32(info_tbl+oi*4u);
+    if(!in_bounds(geo,64u) || !in_bounds(info,0x54u)) continue;
+    const uint32_t sub_count=REX_LOAD_U32(geo+20u),isub_count=REX_LOAD_U32(info+20u);
+    if(sub_count==0u || sub_count>256u || sub_count!=isub_count) continue;
+    const uint32_t sub_tbl=REX_LOAD_U32(geo+32u),isub_tbl=REX_LOAD_U32(info+32u);
+    if(!in_bounds(sub_tbl,uint64_t(sub_count)*4u) || !in_bounds(isub_tbl,uint64_t(isub_count)*4u)) continue;
+
+    bool obj_patched=false;
+    for(uint32_t si=0;si<sub_count;++si) {
+      const uint32_t sub=REX_LOAD_U32(sub_tbl+si*4u);
+      const uint32_t isub=REX_LOAD_U32(isub_tbl+si*4u);
+      if(!in_bounds(sub,0x74u) || !in_bounds(isub,20u)) continue;
+      if(REX_LOAD_U32(sub+0x50u)==0u &&
+         REX_LOAD_U32(sub+0x54u)==6u &&
+         REX_LOAD_U32(sub+0x58u)==7u &&
+         REX_LOAD_U32(sub+0x5cu)==0u &&
+         REX_LOAD_U32(sub+0x60u)==1u &&
+         REX_LOAD_U32(sub+0x64u)==2u &&
+         REX_LOAD_U32(isub+8u)==2u) {
+        REX_STORE_U32(sub+0x50u,1u);
+        REX_STORE_U32(isub+8u,8u);
+        obj_patched=true;
+        ++patched;
+      }
+    }
+    if(obj_patched) {
+      uint32_t pass_mask=0u;
+      for(uint32_t si=0;si<isub_count;++si) {
+        const uint32_t isub=REX_LOAD_U32(isub_tbl+si*4u);
+        if(in_bounds(isub,20u)) pass_mask|=REX_LOAD_U32(isub+8u);
+      }
+      REX_STORE_U32(info+0x4cu,pass_mask);
+    }
+  }
+  return patched;
+}
 void binding(PPCContext& ctx,uint8_t* base,uint32_t object,uint32_t resource,bool begin) {
   try {
     if(begin) {
@@ -162,9 +226,14 @@ void binding(PPCContext& ctx,uint8_t* base,uint32_t object,uint32_t resource,boo
       std::lock_guard lock(registry_mutex);
       const auto found=registry.find(object); if(found==registry.end()) return;
       if(ctx.r3.u32!=1 || REX_LOAD_U32(object)!=resource) { registry.erase(found); return; }
+      const uint32_t eyelash_fixed=fix_eyelash_alpha_blend(base,resource,found->second->package->bytes);
+      eyelash_blend_fixes+=eyelash_fixed;
       found->second->ready=true; ++total_bindings;
       REXLOG_INFO("DOA2U surface bound: model={:08X} resource={:08X} generation={} objects={}",
                   object,resource,found->second->generation,found->second->package->mapping.size());
+      if(eyelash_fixed) {
+        REXLOG_INFO("DOA2U eyelash alpha blend enabled: model={:08X} submeshes={}",object,eyelash_fixed);
+      }
       const auto& package=*found->second->package;
       if(bound_logged.insert(&package).second) {
         std::string names;
@@ -1792,5 +1861,6 @@ void ReportDoa2uSurface() {
   REXLOG_INFO("DOA2U shadow declaration summary: bindings={}",shadow_declaration_bindings);
   REXLOG_INFO("DOA2U reflection/pass summary: reflect_vs_bindings={} pass_stream_redirects={}",reflect_shader_bindings,pass_stream_redirects);
   REXLOG_INFO("DOA2U eye morph summary: sanitized={}",eye_morph_sanitizations);
+  REXLOG_INFO("DOA2U eyelash blend summary: submeshes={}",eyelash_blend_fixes);
 }
 }  // namespace doa4
