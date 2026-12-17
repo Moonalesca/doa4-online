@@ -16,6 +16,9 @@
 ### Improved
 - **Profile-Guided Optimization (PGO):** Refreshed the LLVM 23.1.4 PGO profile (`pgo/doa4.profdata`) for `0.4.36`.
 
+### Special Thanks
+- Special thanks to **LividMint** and **gatto tom** for their efforts playtesting rollback and finding many bugs to fix.
+
 ## 0.4.35 (2026-12-15)
 
 ### Fixed
