@@ -12,6 +12,9 @@
 ### Improved
 - **Performance:** Rebuilt the LLVM 23.1.4 Windows PGO profile directly against the unified rollback executable for `0.4.37`.
 
+### Notes
+- **Linux:** Rollback netcode has not been added to the Linux build yet.
+
 ## 0.4.36 (2026-12-16)
 
 > [!IMPORTANT]
