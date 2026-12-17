@@ -155,6 +155,7 @@ constexpr AliasEntry kSettingAliases[] = {
     {"present_before_vblank_wait", "gpu.xenos.present_before_vblank_wait"},
     {"clear_memory_page_state", "gpu.xenos.clear_memory_page_state"},
     {"native_2x_msaa", "gpu.xenos.native_2x_msaa"},
+    {"force_1x_msaa", "gpu.xenos.force_1x_msaa"},
     {"direct_host_resolve", "gpu.xenos.direct_host_resolve"},
     // UI / Window & Overlay binds
     {"fullscreen", "ui.fullscreen"},

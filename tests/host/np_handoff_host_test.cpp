@@ -177,6 +177,7 @@ static const NotCarried kSdkNotCarried[] = {
     {"execute_unclipped_draw_vs_on_cpu_for_psi_render_backend", "gpu-render"},
     {"execute_unclipped_draw_vs_on_cpu_with_scissor", "gpu-render"},
     {"ffmpeg_verbose", "log"},
+    {"force_1x_msaa", "gpu-render"},
     {"force_convert_line_loops_to_strips", "gpu-render"},
     {"force_convert_quad_lists_to_triangle_lists", "gpu-render"},
     {"force_convert_triangle_fans_to_lists", "gpu-render"},
@@ -393,7 +394,7 @@ static constexpr size_t kSdkCount = sizeof(kSdkNames) / sizeof(kSdkNames[0]);
 static constexpr size_t kSdkNotCarriedCount = sizeof(kSdkNotCarried) / sizeof(kSdkNotCarried[0]);
 static constexpr size_t kPortNotCarriedCount = sizeof(kPortNotCarried) / sizeof(kPortNotCarried[0]);
 static constexpr size_t kTrustedCount = sizeof(kTrusted) / sizeof(kTrusted[0]);
-static constexpr size_t kSdkTotal = 220;  // the distinct cvar names the SDK's src defines at that commit (+1 Task 8, +1 Task 9, +1 Task 9b, +2 Task 9c, +1 audio_volume, +2 GPU trial diagnostics, +1 gpu_upload_prefetch, +1 pad_fresh_read, +2 Intel depth clear, +1 the SDL window's video_driver, +2 cheap physical protect, +1 constant-alpha blend, +4 pad vibration, +2 submit snapshot, +1 audio_follow_speed, +1 look-around Task 3 xma_trace, +2 unlocked frame rate)
+static constexpr size_t kSdkTotal = 221;  // the distinct cvar names the SDK's src defines at that commit (+1 Task 8, +1 Task 9, +1 Task 9b, +2 Task 9c, +1 audio_volume, +2 GPU trial diagnostics, +1 gpu_upload_prefetch, +1 pad_fresh_read, +2 Intel depth clear, +1 the SDL window's video_driver, +2 cheap physical protect, +1 constant-alpha blend, +4 pad vibration, +2 submit snapshot, +1 audio_follow_speed, +1 look-around Task 3 xma_trace, +2 unlocked frame rate, +1 force_1x_msaa)
 
 // The expected names: the carried list, then the Extras tweak cvars of the tweaks module.
 // The port's own carried settings beyond the tweaks: they change guest memory and are no trust matter (np_handoff.cpp
@@ -3097,7 +3098,7 @@ static void TestSdkNames(const std::string& sdk_src, const std::string& port_src
   if (is_v13_sdk) {
     // ReXGlue v0.13.0 SDK: pin total scoped REX_SETTING count and verify every carried name resolves
     // through doa4_sdk.cpp aliases/fallbacks, plus pin the kernel/runtime/title/clock non-carried set.
-    CHECK(scoped_v13.size() == 202);
+    CHECK(scoped_v13.size() == 203);
     for (const std::string& n : carried) {
       g_ctx = n;
       CHECK(sdk.count(n) == 1);
