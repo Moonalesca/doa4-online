@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.36 (2026-12-16)
+
+### Added
+- **DOA ONLINE Lobby Rollback netcode:** Ported rollback netcode directly onto the DOA ONLINE lobby carrier (ON by default, up to 8-frame rollback window) for both 2-player matches and 3+ player lobbies (spectators watch without rollback overhead).
+  - Automatically negotiates rollback capability (`0xFFB3`) between active fighters with clean wire-compatible fallback to lockstep delay when playing with non-rollback peers.
+  - Displays a live `Rollback X/8f` readout on the DOA ONLINE match HUD beside Ping and Input Delay.
+  - Uses median-RTT rollback Auto delay (`1f <=65 ms`, `2f <=100 ms`, `3f <=155 ms`, `4f <=180 ms`, `5f <=215 ms`, `6f <=250 ms`, `7f >250 ms`), a 60 FPS time-sync pacer floor (`15,500 us` deadband), RTT-aware proactive resend age, strict out-of-order window clamping (`depth <= 8`), and rollback-aware fight-hash buffering (`rp_hash`).
+  - Optional overrides: `rpo_rollback = false` (`DOA4_RPO_ROLLBACK=0`) to disable and `rpo_rollback_window = N` (`DOA4_RPO_ROLLBACK_WINDOW=N`, `1-8`) to cap window depth.
+
+### Fixed
+- **DOA2U costume broken eyelash textures (issue #63):** Enabled alpha blending (`ALPHABLENDENABLE=1`) and blended pass routing (`pass_class=8`, recomputing `info->pass_mask`) at model bind time in `doa2u_runtime.cpp` for DOA2U route-5 eyelash submeshes across all affected female DOA2U costumes with zero re-import required and retail models untouched.
+- **Tag match multi-tier stage transitions (including DOATEC Great Hall stairs), Seaside Market camera, and rollback D3D slot desyncs:** Fixed move-guard tag transition handling, Seaside Market camera behavior, and rollback D3D ring-1 slot canonicalization (`b74874e0`).
+
+### Improved
+- **Profile-Guided Optimization (PGO):** Refreshed the LLVM 23.1.4 PGO profile (`pgo/doa4.profdata`) for `0.4.36`.
+
 ## 0.4.35 (2026-12-15)
 
 ### Fixed
