@@ -130,8 +130,16 @@ bool PageCommitted(const uint8_t* p) {
   if (VirtualQuery(p, &info, sizeof info) == 0) return false;
   return Readable(info);
 #else
-  PosixRegion r{};
-  return QueryRegion(reinterpret_cast<uintptr_t>(p), &r) && r.readable;
+  uint8_t byte = 0;
+  struct iovec local{&byte, 1};
+  struct iovec remote{const_cast<uint8_t*>(p), 1};
+  const ssize_t got = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+  if (got == 1) return true;
+  if (got < 0 && errno == EPERM) {
+    PosixRegion r{};
+    return QueryRegion(reinterpret_cast<uintptr_t>(p), &r) && r.readable;
+  }
+  return false;
 #endif
 }
 
