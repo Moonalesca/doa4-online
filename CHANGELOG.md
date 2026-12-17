@@ -9,8 +9,7 @@
   - Auto input delay now tunes automatically for rollback across all ping ranges, with smoother 60 FPS pacing and improved packet recovery.
 
 ### Fixed
-- **DOA2U costume broken eyelash textures (issue #63):** Fixed solid/blocky eyelash rendering on imported female DOA2U costumes.
-  - **Note:** Please update/re-import your DOA2U costume models (via **Esc -> Extras**) if you haven't already to get the latest version of the costumes with the eyelid fix.
+- **DOA2U costume broken eyelash textures (issue #63):** Fixed solid/blocky eyelash rendering on imported female DOA2U costumes — no costume re-import required.
 - **Stage transitions, Seaside Market camera, and rollback desyncs:** Fixed tag match multi-tier stage transitions (including DOATEC Great Hall stairs), Seaside Market camera issues, and rollback desyncs.
 
 ### Improved
