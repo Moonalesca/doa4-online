@@ -28,6 +28,7 @@ set(DEADORALIVE4_HOST_SOURCES
     src/doa4_cloth_native_hooks.cpp
     src/doa4_worker_native_hooks.cpp
     src/doa4_mem_native_hooks.cpp
+    src/doa4_hot_native_hooks.cpp
     src/doa4_move_guard_hooks.cpp
 src/doa4_texture_guard_hooks.cpp
     src/doa4_start_rules_hooks.cpp
@@ -733,7 +734,7 @@ endif()
 set_source_files_properties(${DOA4_SUITCONV_SOURCES} PROPERTIES
     COMPILE_OPTIONS "${DOA4_SUITCONV_COMPILE_OPTIONS}")
 # Native cloth collision and worker morph blending: bit-equal to the recompiled functions, so they get the converter's floating-point options too.
-set_source_files_properties(src/doa4_cloth_native_hooks.cpp src/doa4_worker_native_hooks.cpp PROPERTIES
+set_source_files_properties(src/doa4_cloth_native_hooks.cpp src/doa4_worker_native_hooks.cpp src/doa4_hot_native_hooks.cpp PROPERTIES
     COMPILE_OPTIONS "${DOA4_SUITCONV_COMPILE_OPTIONS}")
 # Colour generator: a made file is used only when its SHA-1 equals the one compiled into the slot table, so these
 # sources get the converter's floating-point options too (each includes src/doa4_suitconv_fp.h first).
