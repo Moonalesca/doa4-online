@@ -148,6 +148,13 @@ struct SavedRegisters {
   uint32_t lr;
 };
 
+template <class Callbacks>
+inline void AnnounceWrite(Callbacks&& cb, uint32_t addr, uint32_t len) {
+  if constexpr (requires { cb.announce(addr, len); }) {
+    cb.announce(addr, len);
+  }
+}
+
 // ---- 0x82375330 ----
 // Blends two morph-target vertex streams (positions, normals, or both) weighted by (f1, f2) into locked vertex buffers.
 // `callbacks` provides:
@@ -218,10 +225,11 @@ inline int BlendMorphVertices(uint8_t* base, uint32_t r1, uint32_t arg_r3, uint3
         const Vec p1 = LoadVec3Zero(base, src1, zero_bits);
         const Vec p0 = LoadVec3Zero(base, src0, zero_bits);
         const Vec pos = Add(Mul(p0, v_w0), Mul(p1, v_w1));
+        const uint32_t is_packed = LoadU32(base, frame + 160u + submesh * 20u);
+        AnnounceWrite(cb, dst, is_packed != 0u ? 16u : 24u);
         StoreVec3(base, dst, pos);
         last_pos = pos;
 
-        const uint32_t is_packed = LoadU32(base, frame + 160u + submesh * 20u);
         const uint32_t n0x = LoadU32(base, src0 + 12u);
         const uint32_t n0y = LoadU32(base, src0 + 16u);
         const uint32_t n0z = LoadU32(base, src0 + 20u);
@@ -286,8 +294,11 @@ inline int BlendMorphVertices(uint8_t* base, uint32_t r1, uint32_t arg_r3, uint3
 
         if (is_packed != 0u) {
           const uint32_t packed = PackNormal(norm, pack, vscr_sat);
-          StoreU32(base, (dst + 12u) & ~3u, packed);
+          const uint32_t norm_dst = (dst + 12u) & ~3u;
+          AnnounceWrite(cb, norm_dst, 4u);
+          StoreU32(base, norm_dst, packed);
         } else {
+          AnnounceWrite(cb, dst + 12u, 12u);
           StoreVec3(base, dst + 12u, norm);
           last_96 = norm;
           wrote_96 = true;
@@ -330,6 +341,7 @@ inline int BlendMorphVertices(uint8_t* base, uint32_t r1, uint32_t arg_r3, uint3
         const Vec p1 = LoadVec3Zero(base, src1, zero_bits);
         const Vec p0 = MakeVec3Zero(p0x, p0y, p0z, zero_bits);
         const Vec pos = Add(Mul(p0, v_w0), Mul(p1, v_w1));
+        AnnounceWrite(cb, dst, 12u);
         StoreVec3(base, dst, pos);
         last_pos = pos;
         last_p0 = p0x;

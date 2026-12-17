@@ -26,7 +26,9 @@
 #include <rex/ppc/hook.h>
 
 #include "doa4_cloth_native.h"
-#include "rollback/rb_announce.h"
+#if defined(DOA4_ROLLBACK)
+#include <rex/savestate.h>
+#endif
 
 REX_EXTERN(__imp__sub_82361E58);
 REX_EXTERN(__imp__sub_82366CC0);
@@ -88,6 +90,25 @@ struct CallGuest {
   }
 };
 
+#if defined(DOA4_ROLLBACK)
+inline void RbCheckAligned16(const uint8_t* base, uint32_t addr) {
+  if (__builtin_expect((base - 0x100000)[addr >> 12] != 0, 0)) {
+    rex_savestate_miss(addr, 16u);
+  }
+}
+inline void RbCheckPages(const uint8_t* base, uint32_t addr, uint32_t len) {
+  if (len == 0) return;
+  const uint8_t* map = base - 0x100000;
+  const uint32_t first = addr >> 12;
+  const uint32_t last = (addr + len - 1u) >> 12;
+  for (uint32_t p = first; p <= last; ++p) {
+    if (__builtin_expect(map[p] != 0, 0)) {
+      rex_savestate_miss(p << 12, 1u);
+    }
+  }
+}
+#endif
+
 [[gnu::noinline]] int NativeParticles(PPCContext& ctx, uint8_t* base) {
   cn::SavedRegisters saved;
   const PPCRegister* const kept[7] = {&ctx.r25, &ctx.r26, &ctx.r27, &ctx.r28, &ctx.r29, &ctx.r30, &ctx.r31};
@@ -97,12 +118,13 @@ struct CallGuest {
   saved.lr = static_cast<uint32_t>(ctx.lr);
   // The callees see the original's frame. They and the loop keep every register the guest's convention keeps.
   const uint32_t r1 = ctx.r1.u32, cloth = ctx.r3.u32;
+#if defined(DOA4_ROLLBACK)
   if ((r1 & 15u) == 0) {
     const uint32_t count = cn::LoadU32(base, cn::LoadU32(base, cloth + 36u) + 36u);
     const uint32_t particles = cn::LoadU32(base, cloth + 40u);
-    DOA4_RB_ANNOUNCE(cn::At(base, r1 - cn::kParticlesFrame), cn::kParticlesFrame);
-    if (count > 0) DOA4_RB_ANNOUNCE(cn::At(base, particles), size_t(count) * 128u);
+    if (count > 0) RbCheckPages(base, particles, count * 128u);
   }
+#endif
   ctx.r1.u32 = r1 - cn::kParticlesFrame;
   const int result = cn::CollideParticles(base, r1, cloth, saved, CallGuest{ctx, base});
   ctx.r1.u32 = r1;
@@ -207,16 +229,11 @@ template <Function F, uint32_t Address>
 inline void Run(PPCFunc* original, PPCContext& ctx, uint8_t* base) {
   if (!(g_mask >> F & 1)) return original(ctx, base);
   if (g_verify) [[unlikely]] return Verify(F, Address, &Native<F>, original, ctx, base);
-  if ((ctx.r1.u32 & 15u) == 0) {
-    if constexpr (F == kCylinderHit || F == kSphereSweep) {
-      DOA4_RB_ANNOUNCE(cn::At(base, ctx.r1.u32 - 112u), 112u);
-      DOA4_RB_ANNOUNCE(cn::At(base, ctx.r4.u32 & ~15u), 16u);
-    } else if constexpr (F == kEllipsoidOverlap) {
-      DOA4_RB_ANNOUNCE(cn::At(base, ctx.r1.u32 - 96u), 96u);
-    } else if constexpr (F == kCylinderOverlap) {
-      DOA4_RB_ANNOUNCE(cn::At(base, ctx.r1.u32 - 1120u), 1120u);
-    }
+#if defined(DOA4_ROLLBACK)
+  if constexpr (F == kCylinderHit || F == kSphereSweep) {
+    if ((ctx.r1.u32 & 15u) == 0) RbCheckAligned16(base, ctx.r4.u32 & ~15u);
   }
+#endif
   ctx.fpscr.SetFlushMode(ctx.vscr.nj);
   const int result = Native<F>(ctx, base);
   if (result == cn::kRunOriginal) [[unlikely]] return original(ctx, base);

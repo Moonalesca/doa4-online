@@ -19,6 +19,9 @@
 #include <rex/logging/log_category.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
+#if defined(DOA4_ROLLBACK)
+#include <rex/savestate.h>
+#endif
 
 #include "doa4_worker_native.h"
 
@@ -31,14 +34,9 @@ namespace {
 namespace wn = doa4::worker_native;
 
 bool ReadEnabled() {
-#if defined(DOA4_ROLLBACK)
-  // Rollback exe: route through store-checked recompiled code so every guest vertex write is dirty-tracked.
-  return false;
-#else
   const char* text = std::getenv("DOA4_NATIVE_WORKER");
   if (!text || !*text) return true;
   return std::string_view(text) != "0";
-#endif
 }
 bool ReadVerify() {
   const char* text = std::getenv("DOA4_NATIVE_WORKER_VERIFY");
@@ -78,6 +76,14 @@ struct CallGuest {
 
   [[gnu::noinline]] void set_flush_mode(bool on) { ctx.fpscr.SetFlushMode(on); }
   bool nj() const { return ctx.vscr.nj != 0; }
+#if defined(DOA4_ROLLBACK)
+  __attribute__((always_inline)) void announce(uint32_t addr, uint32_t len) const {
+    const uint8_t* map = base - 0x100000;
+    if (__builtin_expect((map[addr >> 12] | map[(addr + len - 1u) >> 12]) != 0, 0)) {
+      rex_savestate_miss(addr, len);
+    }
+  }
+#endif
 };
 
 [[gnu::noinline]] int NativeBlend(PPCContext& ctx, uint8_t* base) {
