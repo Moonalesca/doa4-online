@@ -48,7 +48,6 @@ import changelog_section  # noqa: E402
 
 GAME_FILES = (
     "dead_or_alive_4.exe",
-    "dead_or_alive_4_rb.exe",
     "SDL3.dll",
     "TracyClient.dll",
     "rexapp.dll",
@@ -187,15 +186,15 @@ def check_args(a):
     for name in GAME_FILES:
         if not os.path.isfile(os.path.join(a.build, name)):
             raise Refused(f"{name}: missing in {a.build}")
-    for exe_name in ("dead_or_alive_4.exe", "dead_or_alive_4_rb.exe"):
-        exe_path = os.path.join(a.build, exe_name)
-        if holds_marker(exe_path):
-            raise Refused(f"{exe_name}: the two-PC test build (it holds the DOA4_RPO_TEST_BUILD marker): a release "
-                          "never carries it")
-        if not holds_marker(exe_path, RELEASE_MARKER):
-            raise Refused(f"{exe_name}: not the release build (it lacks the DOA4_RPO_RELEASE marker, src/retail/rpo_config.h "
-                          "kReleaseMarker): a release carries only the exe configured with -DDOA4_RPO_RELEASE=ON, which starts "
-                          "DOA ONLINE by default")
+    exe_name = GAME_FILES[0]
+    exe_path = os.path.join(a.build, exe_name)
+    if holds_marker(exe_path):
+        raise Refused(f"{exe_name}: the two-PC test build (it holds the DOA4_RPO_TEST_BUILD marker): a release "
+                      "never carries it")
+    if not holds_marker(exe_path, RELEASE_MARKER):
+        raise Refused(f"{exe_name}: not the release build (it lacks the DOA4_RPO_RELEASE marker, src/retail/rpo_config.h "
+                      "kReleaseMarker): a release carries only the exe configured with -DDOA4_RPO_RELEASE=ON, which starts "
+                      "DOA ONLINE by default")
     if not os.path.isfile(os.path.join(REPO, NOTICES)):
         raise Refused(f"{NOTICES}: missing in {REPO}")
     if not os.path.isfile(a.recomplauncher):

@@ -253,20 +253,26 @@ class Recipe:
         return p.stdout.strip(), llvm_profdata
 
     def build(self):
+        use_rb = bool(getattr(self.a, "rollback", False))
         env = dict(os.environ, DOA4_SDK=self.sdk.replace("\\", "/"), DOA4_PGO="gen:" + self.prof.replace("\\", "/"))
+        if use_rb:
+            env["DOA4_ROLLBACK_TARGET"] = "1"
+        else:
+            env.pop("DOA4_ROLLBACK_TARGET", None)
         bat = os.path.join(self.wt, "tools", "np_build.bat")
         self.instrumented = True
         code = self.to_log(f"{self.tag}_configure.log", ["cmd", "/d", "/c", bat, "configure"], env=env, cwd=self.wt)
         with open(os.path.join(self.out, f"{self.tag}_configure.log"), encoding="utf-8", errors="replace") as f:
             pgo_line = next((l.strip() for l in f if l.startswith("pgo: ")), None)
-        self.log(f"configure {self.tag}: exit {code}, {pgo_line}")
+        self.log(f"configure {self.tag}: exit {code}, {pgo_line}" + (" (rollback)" if use_rb else ""))
         if code != 0 or not (pgo_line or "").startswith("pgo: gen "):
             raise Stop(f"configure of {self.tag} failed (exit {code}, {pgo_line}); see {self.tag}_configure.log")
         code = self.to_log(f"{self.tag}_build.log", ["cmd", "/d", "/c", bat, "build", self.tag], env=env, cwd=self.wt)
         self.log(f"build {self.tag}: exit {code}")
         if code != 0:
             raise Stop(f"build of {self.tag} failed (exit {code}); see {self.tag}_build.log")
-        snap = os.path.join(self.wt, "out", "build", "win-amd64-release", "np_bin", self.tag)
+        snap_name = (self.tag + "_rb") if use_rb else self.tag
+        snap = os.path.join(self.wt, "out", "build", "win-amd64-release", "np_bin", snap_name)
         shutil.copyfile(self.a.toml, os.path.join(snap, "dead_or_alive_4.toml"))
         self.log(f"toml copied into {snap}")
         return os.path.join(snap, "dead_or_alive_4.exe")
@@ -358,6 +364,7 @@ def main(argv=None):
     ap.add_argument("--cache", help="shared shader cache folder for np_run.py")
     ap.add_argument("--timeout", type=float, default=1800, help="seconds per training run (np_run.py --timeout)")
     ap.add_argument("--llvm-bin", default="C:/Program Files/LLVM/bin", help="the folder with llvm-profdata.exe")
+    ap.add_argument("--rollback", action="store_true", help="train on the rollback executable (DOA4_ROLLBACK_TARGET=1)")
     args = ap.parse_args(argv)
     r = Recipe(args)
     try:

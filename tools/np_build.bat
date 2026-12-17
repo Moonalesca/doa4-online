@@ -128,7 +128,8 @@ for %%F in (dead_or_alive_4.exe SDL3.dll TracyClient.dll rexapp.dll rexapu-sdl3.
 echo snapshot %BIN%\np_bin\%2
 if not "%RB_TARGET%"=="ON" exit /b 0
 mkdir "%BIN%\np_bin\%2_rb"
-for %%F in (dead_or_alive_4.exe SDL3.dll TracyClient.dll rexapp.dll rexapu-sdl3.dll rexapu.dll rexbase.dll rexfilesystem.dll rexgpu-xenos-d3d12.dll rexgpu-xenos-null.dll rexgpu-xenos-vulkan.dll rexgpu.dll rexhid-sdl3.dll rexhid-xinput.dll rexhid.dll rexkernel.dll rexppc.dll rexui-sdl3.dll rexui.dll rexxam.dll rexxbdm.dll) do call :copy_snap "%%F" "%BIN%\rollback" "%BIN%\np_bin\%2_rb" || exit /b 1
+copy /y "%BIN%\dead_or_alive_4_rb.exe" "%BIN%\np_bin\%2_rb\dead_or_alive_4.exe" >nul || exit /b 1
+for %%F in (SDL3.dll TracyClient.dll rexapp.dll rexapu-sdl3.dll rexapu.dll rexbase.dll rexfilesystem.dll rexgpu-xenos-d3d12.dll rexgpu-xenos-null.dll rexgpu-xenos-vulkan.dll rexgpu.dll rexhid-sdl3.dll rexhid-xinput.dll rexhid.dll rexkernel.dll rexppc.dll rexui-sdl3.dll rexui.dll rexxam.dll rexxbdm.dll) do call :copy_snap "%%F" "%BIN%" "%BIN%\np_bin\%2_rb" || exit /b 1
 echo snapshot %BIN%\np_bin\%2_rb
 exit /b 0
 :copy_snap

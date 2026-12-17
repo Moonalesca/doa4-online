@@ -628,7 +628,6 @@ uint64_t ComputeBuildId(std::string* unreadable) {
   std::vector<std::filesystem::path> files;
 #if defined(_WIN32)
   for (int i = 1; i < doa4::updater::kFileCount; ++i) {
-    if (std::string_view(doa4::updater::kFiles[i]) == "dead_or_alive_4_rb.exe") continue;
     files.push_back(dir / doa4::updater::kFiles[i]);
   }
 #else

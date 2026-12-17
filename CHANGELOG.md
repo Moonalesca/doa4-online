@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.37 (2026-12-16)
+
+### Changed
+- **Single Windows executable with Rollback built in:** Windows releases now ship a single `dead_or_alive_4.exe` with Rollback Netcode enabled out of the box -- there is no longer a separate `dead_or_alive_4_rb.exe`. If you are updating from `0.4.36`, launch `dead_or_alive_4.exe` directly (you can delete any leftover `dead_or_alive_4_rb.exe`).
+
+### Fixed
+- **DOA ONLINE rollback mid-match 20-second disconnect:** Preserved DOA4's room-member keepalive timers across rollback state restores and skipped timeout sweeps during re-simulation, preventing rollback from erasing keepalive resets and falsely evicting peers after 20 seconds.
+- **Sluggish / slow-motion feel in rollback matches:** Ignored un-deadzoned analog stick float jitter during rollback input comparison and normalized guest controller axes during lobby rollback (eliminating >95% false rollback mispredictions), and kept GPU rendering discarded across all re-simulation ticks including 1-frame rollbacks.
+
+### Improved
+- **Performance:** Rebuilt the LLVM 23.1.4 Windows PGO profile directly against the unified rollback executable for `0.4.37`.
+
 ## 0.4.36 (2026-12-16)
 
 > [!IMPORTANT]
@@ -13,7 +25,7 @@
   - Auto input delay now tunes automatically for rollback across all ping ranges, with smoother 60 FPS pacing and improved packet recovery.
 
 ### Fixed
-- **DOA2U costume broken eyelash textures (issue #63):** Fixed solid/blocky eyelash rendering on imported female DOA2U costumes — no costume re-import required.
+- **DOA2U costume broken eyelash textures (issue #63):** Fixed solid/blocky eyelash rendering on imported female DOA2U costumes -- no costume re-import required.
 - **Stage transitions, Seaside Market camera, and rollback desyncs:** Fixed tag match multi-tier stage transitions (including DOATEC Great Hall stairs), Seaside Market camera issues, and rollback desyncs.
 
 ### Improved
