@@ -991,8 +991,8 @@ def write_one(p, data, name, written):
 
 
 def patch_single_src_file(src_path, out_path, exp_raw, exp_stvx):
-    """Patches one CRLF C++ file containing copied recompiled guest code (e.g. src/doa4_doa2u_copies.cpp,
-    src/retail/rp_gap.cpp) into out_path without modifying src_path."""
+    """Patches one uniform-EOL (CRLF or LF) C++ file containing copied recompiled guest code (e.g.
+    src/doa4_doa2u_copies.cpp, src/retail/rp_gap.cpp) into out_path without modifying src_path."""
     if not os.path.isfile(src_path):
         raise Refuse(f"input file not found: {src_path}")
     if key(src_path) == key(out_path):
@@ -1000,8 +1000,9 @@ def patch_single_src_file(src_path, out_path, exp_raw, exp_stvx):
     name = os.path.basename(src_path)
     with open(src_path, "rb") as f:
         old = f.read()
-    if not (old.count(LF) == old.count(CRLF) == old.count(CR)):
-        raise Refuse(f"{name}: not all CRLF (LF {old.count(LF)}, CRLF {old.count(CRLF)}, CR {old.count(CR)})")
+    n_lf, n_crlf, n_cr = old.count(LF), old.count(CRLF), old.count(CR)
+    if not ((n_lf and n_lf == n_crlf == n_cr) or n_cr == 0):
+        raise Refuse(f"{name}: mixed line endings (LF {n_lf}, CRLF {n_crlf}, CR {n_cr})")
     m = mask(name, old)
     already = len(ROW_RE["REX_STORE_CHECK_ALIGNED("].findall(m))
     if already != 0:

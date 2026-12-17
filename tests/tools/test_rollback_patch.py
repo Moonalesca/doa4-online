@@ -924,6 +924,21 @@ def test_src_file_refuses_unknown_raw_addr_and_count_mismatch(root):
     # Out equals in
     code, lines = run_src_file(good, good, 1, 1)
     refused(code, lines, "same file", "--src-file refuses out == in")
+    # Uniform LF (Linux checkout) succeeds and preserves LF; mixed CRLF/LF refuses
+    lf_src = os.path.join(root, "lf_good.cpp")
+    lf_out = os.path.join(root, "lf_out.cpp")
+    with open(lf_src, "wb") as f:
+        f.write(("void f() {\n\t" + stvx + "\n}\n").encode("ascii"))
+    code, lines = run_src_file(lf_src, lf_out, 1, 1)
+    check(code == 0 and last(lines).startswith("patch src ok: "), f"--src-file uniform LF succeeds: exit {code}")
+    check(read(lf_out) == ("void f() {\n\t" + ins(16) + stvx + "\n}\n").encode("ascii"),
+          "--src-file uniform LF inserts check and preserves LF")
+    mix_src = os.path.join(root, "mix_bad.cpp")
+    mix_out = os.path.join(root, "mix_out.cpp")
+    with open(mix_src, "wb") as f:
+        f.write(("void f() {\r\n\t" + stvx + "\n}\r\n").encode("ascii"))
+    code, lines = run_src_file(mix_src, mix_out, 1, 1)
+    refused(code, lines, "mixed line endings", "--src-file refuses mixed CRLF/LF")
 
 
 def test_src_file_real_doa2u_and_rp_gap(root):
