@@ -24,6 +24,8 @@ bool RewindForLoad(uint32_t F);
 // Online rollback load: sets np's frame counter = F + 1, staged input = first_input, det frame = F.
 // False (nothing written) unless np's mode is online.
 bool RewindOnlineForLoad(uint32_t F, const FrameInput& first_input);
+// True while an online P2P session with rollback_window > 0 is active (gates on-demand savestate cuts).
+bool OnlineRollbackActive();
 // The recording's frame count while np's mode is replay, else 0 (G4-R1's pre-check).
 uint32_t ReplayFrames();
 // Pause-reset pad filter state (DelayStartWithBack in np_session.cpp).

@@ -3029,6 +3029,11 @@ bool RewindOnlineForLoad(uint32_t F, const FrameInput& first_input) {
   return true;
 }
 
+bool OnlineRollbackActive() {
+  const State& s = S();
+  return s.mode == Mode::kOnline && s.rb_online;
+}
+
 bool TakeOnlineRollbackCutDone() {
   State& s = S();
   const bool done = s.rb_list_cut_done;

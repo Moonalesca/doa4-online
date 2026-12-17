@@ -406,6 +406,7 @@ struct Installed {
   Driver* driver;
   judge::PointJudge* judge;
   JudgeHook* rung2;
+  bool always_save;
 };
 Installed& TheInstalled() {
   static Installed it = [] {
@@ -417,7 +418,13 @@ Installed& TheInstalled() {
     if (j != nullptr) d->SetJudge(j);
     JudgeHook* const r = MakeRung2(c.on, &Terminate);
     if (r != nullptr) d->SetJudge(r);
-    return Installed{d, j, r};
+    const char* on_env = std::getenv("DOA4_RB_DRIVER");
+    const bool forced_on = on_env != nullptr && std::strcmp(on_env, "1") == 0;
+    const bool always_save = forced_on || c.load_smoke || j != nullptr || r != nullptr;
+    if (c.on && !always_save) {
+      REXLOG_INFO("[rb] driver gate: savestates on-demand (active rollback sessions only)");
+    }
+    return Installed{d, j, r, always_save};
   }();
   return it;
 }
@@ -460,7 +467,9 @@ void CloseSpeculativeAdxf(::PPCContext& ctx, uint8_t* base, uint32_t handle) {
 }  // namespace
 
 void DriverCut(::PPCContext& ctx, uint8_t* base) {
-  const bool fight = base[kFightState] == 2;
+  const Installed& inst = TheInstalled();
+  const bool rb_needed = inst.always_save || doa4::rpo::rollback::Active() || doa4::np::OnlineRollbackActive();
+  const bool fight = rb_needed && (base[kFightState] == 2);
   const int64_t np_frame = doa4::rpo::rollback::Active() ? doa4::rpo::rollback::CurrentCutKey()
                            : doa4::np::Active()          ? int64_t(doa4::np::CurrentFrame())
                                                          : -1;
@@ -469,11 +478,11 @@ void DriverCut(::PPCContext& ctx, uint8_t* base) {
   static uint32_t prev_csr = 0;
   static bool have_prev = false;
   const uint32_t csr = ctx.fpscr.csr;
-  if (have_prev && csr != prev_csr) TheDriver().NoteCsrChanged();
+  if (have_prev && csr != prev_csr) inst.driver->NoteCsrChanged();
   prev_csr = csr;
   have_prev = true;
-  judge::JudgeAtDriverCut(base);  // T16e (Z35): the guest base before Cut; watched_max while a judge was made
-  TheDriver().Cut(&ctx, sizeof ctx, fight, np_frame);
+  if (inst.judge != nullptr) judge::JudgeAtDriverCut(base);  // T16e (Z35): the guest base before Cut; watched_max while a judge was made
+  inst.driver->Cut(&ctx, sizeof ctx, fight, np_frame);
 }
 
 RbLoad LoadFrame(uint32_t frame) { return TheDriver().LoadFrame(frame); }
