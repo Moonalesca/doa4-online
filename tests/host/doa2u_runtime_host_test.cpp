@@ -5937,6 +5937,163 @@ void CaseModelInitSanitizesDoa2uEyeMorphsOnly() {
   if (g_failures) DumpLog();
 }
 
+// Issue #63: DOA2U route-5 eyelash materials were emitted by the importer with blend=0, alphatest=1, alpharef=2,
+// pass_class=2 (opaque pass binary alpha cutout) instead of blend=1, pass_class=8 (alpha-blended pass).
+// Verify that binding a registered DOA2U model enables alpha blending + pass_class=8 (and updates ObjInfo pass_mask)
+// exclusively for matching submeshes, while leaving non-matching submeshes and unregistered retail models untouched.
+void CaseBindEnablesDoa2uEyelashAlphaBlend() {
+  uint8_t* base = Guest();
+  constexpr uint32_t kRes1 = kResource;
+  constexpr uint32_t kRes2 = kResource2;
+  constexpr uint32_t kModel1 = kModel;
+  constexpr uint32_t kModelRetail = kModelB;
+
+  struct SubSpec {
+    uint32_t blend, src, dst, op, atest, aref, zwrite, unk, cull, pass_class;
+  };
+  struct BuiltXpr {
+    uint32_t sub_addrs[2][4]{};
+    uint32_t isub_addrs[2][4]{};
+    uint32_t info_addrs[2]{};
+    Hash hash{};
+  };
+
+  auto build_xpr = [&](uint32_t res) -> BuiltXpr {
+    BuiltXpr out{};
+    std::memset(base + res, 0, kModelBytes);
+    Put32(res + 0, 0x58505232u);  // "XPR2"
+    Put32(res + 4, 0xE00u);       // header_size
+    Put32(res + 8, kModelBytes - 12u - 0xE00u);  // payload_size
+    Put32(res + 12, 3u);          // 3 directory entries: USER[0..2]
+
+    // Directory entries at +16, +32, +48 (tag, offset_from_12, size, name)
+    constexpr uint32_t kUser0Off = 0x100u;
+    constexpr uint32_t kUser1Off = 0x200u;  // ObjGeo container
+    constexpr uint32_t kUser2Off = 0x900u;  // ObjInfo container
+    Put32(res + 16, 0x55534552u); Put32(res + 20, kUser0Off); Put32(res + 24, 0x100u);
+    Put32(res + 32, 0x55534552u); Put32(res + 36, kUser1Off); Put32(res + 40, 0x700u);
+    Put32(res + 48, 0x55534552u); Put32(res + 52, kUser2Off); Put32(res + 56, 0x400u);
+
+    const uint32_t user1 = res + kUser1Off + 12u;
+    const uint32_t user2 = res + kUser2Off + 12u;
+    const uint32_t geo_tbl = user1 + 0x40u;
+    const uint32_t info_tbl = user2 + 0x40u;
+    Put32(user1 + 20, 2u); Put32(user1 + 32, geo_tbl);
+    Put32(user2 + 20, 2u); Put32(user2 + 32, info_tbl);
+
+    const std::vector<std::vector<SubSpec>> objs = {
+        {
+            {0, 6, 7, 0, 0, 0, 1, 0, 0, 2},    // sub 0: opaque skin
+            {0, 6, 7, 0, 1, 2, 1, 0, 0, 2},    // sub 1: broken route-5 eyelash
+            {1, 6, 7, 0, 1, 2, 1, 0, 0, 8},    // sub 2: already-blended hair
+            {0, 6, 7, 0, 1, 128, 1, 0, 0, 2},  // sub 3: non-matching alpharef
+        },
+        {
+            {0, 6, 7, 0, 1, 2, 1, 0, 0, 2},    // sub 0: eyelash-only object
+        },
+    };
+    const uint32_t init_masks[2] = {0xAu, 0x2u};
+
+    uint32_t geo_cur = geo_tbl + 0x20u;
+    uint32_t info_cur = info_tbl + 0x20u;
+    for (uint32_t oi = 0; oi < 2u; ++oi) {
+      const uint32_t geo = geo_cur;
+      const uint32_t info = info_cur;
+      out.info_addrs[oi] = info;
+      Put32(geo_tbl + oi * 4u, geo);
+      Put32(info_tbl + oi * 4u, info);
+      const uint32_t n = uint32_t(objs[oi].size());
+      const uint32_t sub_tbl = geo + 0x40u;
+      const uint32_t isub_tbl = info + 0x60u;
+      Put32(geo + 20, n); Put32(geo + 32, sub_tbl);
+      Put32(info + 20, n); Put32(info + 32, isub_tbl);
+      Put32(info + 0x4cu, init_masks[oi]);
+      uint32_t sub_cur = sub_tbl + 0x20u;
+      uint32_t isub_cur = isub_tbl + 0x20u;
+      for (uint32_t si = 0; si < n; ++si) {
+        const auto& s = objs[oi][si];
+        out.sub_addrs[oi][si] = sub_cur;
+        out.isub_addrs[oi][si] = isub_cur;
+        Put32(sub_tbl + si * 4u, sub_cur);
+        Put32(isub_tbl + si * 4u, isub_cur);
+        Put32(sub_cur + 0x50u, s.blend);
+        Put32(sub_cur + 0x54u, s.src);
+        Put32(sub_cur + 0x58u, s.dst);
+        Put32(sub_cur + 0x5cu, s.op);
+        Put32(sub_cur + 0x60u, s.atest);
+        Put32(sub_cur + 0x64u, s.aref);
+        Put32(sub_cur + 0x68u, s.zwrite);
+        Put32(sub_cur + 0x6cu, s.unk);
+        Put32(sub_cur + 0x70u, s.cull);
+        Put32(isub_cur + 4u, si);
+        Put32(isub_cur + 8u, s.pass_class);
+        sub_cur += 0x80u;
+        isub_cur += 0x20u;
+      }
+      geo_cur = sub_cur + 0x20u;
+      info_cur = isub_cur + 0x20u;
+    }
+    out.hash = doa4::Sha256(std::span<const uint8_t>(base + res, kModelBytes));
+    return out;
+  };
+
+  const BuiltXpr x1 = build_xpr(kRes1);
+  const BuiltXpr x2 = build_xpr(kRes2);
+  // Make kRes2 have a distinct hash so it is unregistered (retail).
+  base[kRes2 + 0x180u] = 0x5Au;
+
+  Scratch s("eyelash_blend");
+  bool threw = false;
+  const auto res = InstallNoThrow({EyePackage(s, "lei00", x1.hash, nullptr)}, &threw);
+  CHECK(!threw && res.loaded == 1);
+
+  // Bind registered DOA2U model (kRes1).
+  Put32(kModel1, kRes1);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModel1, kRes1);
+    ctx.r3.u64 = 1;
+  }
+
+  auto get32 = [&](uint32_t addr) { return REX_LOAD_U32(addr); };
+  // obj 0 sub 0 (opaque skin): untouched
+  CHECK(get32(x1.sub_addrs[0][0] + 0x50u) == 0u);
+  CHECK(get32(x1.isub_addrs[0][0] + 8u) == 2u);
+  // obj 0 sub 1 (route-5 eyelash): alpha blend enabled + moved to pass 8
+  CHECK(get32(x1.sub_addrs[0][1] + 0x50u) == 1u);
+  CHECK(get32(x1.sub_addrs[0][1] + 0x60u) == 1u);
+  CHECK(get32(x1.sub_addrs[0][1] + 0x64u) == 2u);
+  CHECK(get32(x1.sub_addrs[0][1] + 0x68u) == 1u);
+  CHECK(get32(x1.isub_addrs[0][1] + 8u) == 8u);
+  // obj 0 sub 2 (already-blended hair): untouched
+  CHECK(get32(x1.sub_addrs[0][2] + 0x50u) == 1u);
+  CHECK(get32(x1.isub_addrs[0][2] + 8u) == 8u);
+  // obj 0 sub 3 (non-matching alpharef=128): untouched
+  CHECK(get32(x1.sub_addrs[0][3] + 0x50u) == 0u);
+  CHECK(get32(x1.isub_addrs[0][3] + 8u) == 2u);
+  // obj 0 pass mask stays 0xA (2 | 8)
+  CHECK(get32(x1.info_addrs[0] + 0x4cu) == 0xAu);
+  // obj 1 sub 0 (eyelash-only object): enabled + pass mask updated 2 -> 8
+  CHECK(get32(x1.sub_addrs[1][0] + 0x50u) == 1u);
+  CHECK(get32(x1.isub_addrs[1][0] + 8u) == 8u);
+  CHECK(get32(x1.info_addrs[1] + 0x4cu) == 0x8u);
+
+  // Bind unregistered retail model (kRes2): completely untouched!
+  Put32(kModelRetail, kRes2);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModelRetail, kRes2);
+    ctx.r3.u64 = 1;
+  }
+  CHECK(get32(x2.sub_addrs[0][1] + 0x50u) == 0u);
+  CHECK(get32(x2.isub_addrs[0][1] + 8u) == 2u);
+  CHECK(get32(x2.sub_addrs[1][0] + 0x50u) == 0u);
+  CHECK(get32(x2.isub_addrs[1][0] + 8u) == 2u);
+  CHECK(get32(x2.info_addrs[1] + 0x4cu) == 0x2u);
+
+  if (g_failures) DumpLog();
+}
+
 struct Case {
   const char* name;
   void (*run)();
@@ -6110,6 +6267,7 @@ const Case kCases[] = {
     {"portrait_stale_owner_does_not_clobber", CasePortraitStaleOwnerDoesNotClobber},
     {"portrait_neckless_doa3_raise", CasePortraitNecklessDoa3Raise},
     {"model_init_sanitizes_doa2u_eye_morphs_only", CaseModelInitSanitizesDoa2uEyeMorphsOnly},
+    {"bind_enables_doa2u_eyelash_alpha_blend", CaseBindEnablesDoa2uEyelashAlphaBlend},
 };
 
 int RunCase(const std::string& name) {
