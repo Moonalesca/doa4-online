@@ -1028,8 +1028,10 @@ REX_HOOK_RAW(sub_82524540) {
 
 // The pick that stands in for a missing character (r3 = mode: whose locks count; r4, r5, r6 = where the be32 character,
 // costume and model go). In a room the mode is ignored (its two values read this save and this copy's cells) and the
-// original does not run; the draws are the game's own (the hooked sub_8276B770) and the model comes from the hooked
-// lookup. Neither caller reads r3 (recomp.19.cpp:32043, 36750); it is left as the model, as the original leaves it.
+// original does not run. Mode 3 main select RANDOM (lr == 0x82525914) draws from the OS-seeded host generator
+// gate::HostDraw31 (matching Mode 4 and the Quick Picker, avoiding the boot-timebase-seeded scene MT sub_8276B770);
+// missing-fighter stand-in (lr == 0x825238A0) keeps the game's own sub_8276B770. Neither caller reads r3
+// (recomp.19.cpp:32043, 36750); it is left as the model, as the original leaves it.
 REX_HOOK_RAW(sub_82523638) {
   const Fixed fixed = FixedIf(gate::RetailOnly());
   if (!fixed) {
@@ -1038,19 +1040,20 @@ REX_HOOK_RAW(sub_82523638) {
   }
   const uint32_t character_at = ctx.r4.u32, costume_at = ctx.r5.u32, model_at = ctx.r6.u32;
   const uint64_t lr = ctx.lr;
-  const auto draw = [&] {
+  const auto guest_draw = [&] {
     sub_8276B770(ctx, base);
     ctx.lr = lr;
     return ctx.r3.u32;
   };
-  // lr == 0x82525914 (recomp.19.cpp:36750): Mode 3 main select RANDOM -> include local room catalog costumes.
-  // lr == 0x825238A0 (recomp.19.cpp:32043): sub_825237A8 missing-fighter stand-in -> retail-only FixedRandomPick.
-  gate::FixedPick pick{};
-  if (uint32_t(lr) == 0x82525914u) {
-    const auto local_cat = LocalCatalogCopy();
-    pick = gate::RoomRandomPick(*fixed.select, *fixed.max, local_cat ? &*local_cat : nullptr, draw);
-  } else {
-    pick = gate::FixedRandomPick(*fixed.select, *fixed.max, draw);
+  const auto local_cat = (uint32_t(lr) == gate::kMode3RandomReturn) ? LocalCatalogCopy() : std::nullopt;
+  const gate::FixedPick pick = gate::SelectStandInOrRandomPick(
+      uint32_t(lr), *fixed.select, *fixed.max, local_cat ? &*local_cat : nullptr, gate::HostDraw31, guest_draw);
+  if (uint32_t(lr) == gate::kMode3RandomReturn) {
+    static std::atomic<int> s_mode3_logged{0};
+    if (s_mode3_logged.fetch_add(1) < 32) {
+      REXLOG_INFO("[doa4][RANDOM] mode3 fighter: charId 0x{:x} costume #{} (DOA ONLINE: host roll, thread {})",
+                  uint32_t(pick.character), pick.costume, rex::platform::GetCallerSystemThreadID());
+    }
   }
   rex::memory::store_and_swap<uint32_t>(base + character_at, uint32_t(pick.character));
   rex::memory::store_and_swap<uint32_t>(base + costume_at, pick.costume);

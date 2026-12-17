@@ -110,6 +110,7 @@ random_costume | tests/host/random_costume_host_test.cpp |
 random_costume_slot | tests/host/random_costume_slot_host_test.cpp src/doa4_random_costume_slot.cpp src/retail/rpo_catalog.cpp | -D_GLIBCXX_ASSERTIONS
 rb_bracket | tests/host/rb_bracket_host_test.cpp src/rollback/rb_bracket.cpp src/rollback/rb_spans.cpp | -D_GLIBCXX_ASSERTIONS
 rb_chain | tests/host/rb_chain_host_test.cpp src/rollback/rb_chain.cpp | -D_GLIBCXX_ASSERTIONS
+rb_d3d_shader_state | tests/host/rb_d3d_shader_state_host_test.cpp | -D_GLIBCXX_ASSERTIONS -I src
 rb_host_ring | tests/host/rb_host_ring_host_test.cpp src/rollback/rb_host_ring.cpp | -D_GLIBCXX_ASSERTIONS -I src
 rb_sfx | tests/host/rb_sfx_host_test.cpp src/rollback/rb_sfx.cpp | -D_GLIBCXX_ASSERTIONS -I src
 rb_list | tests/host/rb_list_host_test.cpp src/rollback/rb_list.cpp src/rollback/rb_spans.cpp src/rollback/rb_bracket.cpp src/rollback/rb_owner.cpp | -D_GLIBCXX_ASSERTIONS

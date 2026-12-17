@@ -22,6 +22,7 @@
 #include "doa4_alpha_colours.h"
 #include "rollback/rb_announce.h"
 #include "rollback/rb_chain.h"
+#include "rollback/rb_d3d_shader_state.h"
 #include "rollback/rb_driver.h"
 #include "rollback/rb_changed.h"
 #include "rollback/rb_heap.h"
@@ -212,6 +213,7 @@ void CaptureHostSnap(uint32_t save_frame, int64_t np_frame) {
   snap.device = device;
   const uint32_t decl_addr = device + rung2::kDeclOffset;
   if (!SaveViewCommitted(decl_addr, 4) || !SaveViewRead(decl_addr, snap.decl, 4) ||
+      !CaptureD3dShaderState(device, &snap.d3d_shader_state, SaveViewRead, SaveViewCommitted) ||
       !SaveViewCommitted(rung2::kD3dPresentCount, 4) || !SaveViewRead(rung2::kD3dPresentCount, snap.d3d, 4) ||
       !SaveViewCommitted(rung2::kD3dRing1Index, 8) || !SaveViewRead(rung2::kD3dRing1Index, snap.d3d + 4, 8) ||
       !SaveViewCommitted(rung2::kD3dRing1Slots, rung2::kD3dRing1SlotsBytes) ||
@@ -622,6 +624,7 @@ bool CanRollbackToNpFrame(int64_t target_np, std::string* why) {
   }
   if (!rung2::DeviceInRange(device_now) || device_now != snap->device) return fail("device moved");
   if (!SaveViewCommitted(device_now + rung2::kDeclOffset, 4)) return fail("device decl uncommitted");
+  if (!D3dShaderStateCommitted(device_now, SaveViewCommitted)) return fail("device shader state uncommitted");
   return true;
 }
 
@@ -656,6 +659,9 @@ RbLoad LoadNpFrame(::PPCContext& ctx, uint8_t* base, uint32_t target_np, uint32_
     doa4::alpha_colours::RestoreTrailState(s.alpha_trail);
     rewind::TheHold().Arm(a->target_np, a->current_np);
     if (!SaveViewWriteChecked(s.device + rung2::kDeclOffset, s.decl, 4)) return false;
+    if (!RestoreD3dShaderState(s.device, s.d3d_shader_state, SaveViewRead, SaveViewWriteChecked, SaveViewCommitted)) {
+      return false;
+    }
     if (!SaveViewWriteChecked(rung2::kD3dPresentCount, s.d3d, 4) ||
         !SaveViewWriteChecked(rung2::kD3dRing1Index, s.d3d + 4, 8) ||
         !SaveViewWriteChecked(rung2::kD3dRing1Slots, s.d3d_ring1_slots, rung2::kD3dRing1SlotsBytes) ||
@@ -715,6 +721,7 @@ bool CanRollbackToRpoCut(int64_t target_cut_key, std::string* why) {
   }
   if (!rung2::DeviceInRange(device_now) || device_now != snap->device) return fail("device moved");
   if (!SaveViewCommitted(device_now + rung2::kDeclOffset, 4)) return fail("device decl uncommitted");
+  if (!D3dShaderStateCommitted(device_now, SaveViewCommitted)) return fail("device shader state uncommitted");
   return true;
 }
 
@@ -745,6 +752,9 @@ RbLoad LoadRpoCut(::PPCContext& ctx, uint8_t* base, int64_t target_cut_key, int6
     doa4::np::PauseResetSet(s.pause_reset);
     doa4::alpha_colours::RestoreTrailState(s.alpha_trail);
     if (!SaveViewWriteChecked(s.device + rung2::kDeclOffset, s.decl, 4)) return false;
+    if (!RestoreD3dShaderState(s.device, s.d3d_shader_state, SaveViewRead, SaveViewWriteChecked, SaveViewCommitted)) {
+      return false;
+    }
     if (!SaveViewWriteChecked(rung2::kD3dPresentCount, s.d3d, 4) ||
         !SaveViewWriteChecked(rung2::kD3dRing1Index, s.d3d + 4, 8) ||
         !SaveViewWriteChecked(rung2::kD3dRing1Slots, s.d3d_ring1_slots, rung2::kD3dRing1SlotsBytes) ||

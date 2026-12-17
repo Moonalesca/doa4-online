@@ -427,6 +427,15 @@ FixedPick RoomRandomPick(const RetailSelect& s, const RetailMax& max, const cata
   return {5, 0};
 }
 
+FixedPick SelectStandInOrRandomPick(uint32_t lr, const RetailSelect& s, const RetailMax& max,
+                                    const catalog::Catalog* cat, const std::function<uint32_t()>& host_draw,
+                                    const std::function<uint32_t()>& guest_draw) {
+  if (lr == kMode3RandomReturn) {
+    return RoomRandomPick(s, max, cat, host_draw);
+  }
+  return FixedRandomPick(s, max, guest_draw);
+}
+
 std::optional<uint8_t> RemoteCommitVariant(const catalog::Catalog* peer_cat, const RetailMax& retail_max,
                                            uint8_t local_max, uint8_t character, uint8_t costume, int variant,
                                            uint8_t written_byte) {

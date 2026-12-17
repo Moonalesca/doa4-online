@@ -14,6 +14,7 @@
 
 #include "doa4_alpha_trail_state.h"
 #include "doa4_pause_reset.h"
+#include "rollback/rb_d3d_shader_state.h"
 #include "rollback/rb_rewind.h"
 
 namespace doa4::rb {
@@ -35,6 +36,7 @@ struct HostSnap {
   uint8_t decl[4] = {};
   uint8_t d3d[20] = {};
   uint8_t d3d_ring1_slots[kHostSnapD3dRing1SlotsBytes] = {};
+  D3dShaderState d3d_shader_state{};
 };
 
 class HostRing {

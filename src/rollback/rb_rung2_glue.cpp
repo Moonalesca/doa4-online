@@ -29,6 +29,7 @@
 // differ with the guest state right; T19 reads block_differ knowing it.
 
 #include "doa4_alpha_colours.h"
+#include "rollback/rb_d3d_shader_state.h"
 #include "rollback/rb_rung2_glue.h"
 
 #include "rollback/rb_driver.h"
@@ -137,9 +138,24 @@ class Rung2Hook final : public JudgeHook {
   // OpDecl's form; the fence counter not touched).
   static bool OpD3d(void* c) {
     Rung2Hook* const h = H(c);
-    return h->WriteBytes(rung2::kD3dPresentCount, h->d3d_, 4) && h->WriteBytes(rung2::kD3dRing1Index, h->d3d_ + 4, 8) &&
+    auto read_fn = [h](uint32_t a, uint8_t* o, uint32_t n) { return h->ReadBytes(a, o, n); };
+    auto write_fn = [h](uint32_t a, const uint8_t* i, uint32_t n) { return h->WriteBytes(a, i, n); };
+    auto comm_fn = [h](uint32_t a, uint32_t n) { return h->CommittedRange(a, n); };
+    return RestoreD3dShaderState(h->device_, h->d3d_shader_state_, read_fn, write_fn, comm_fn) &&
+           h->WriteBytes(rung2::kD3dPresentCount, h->d3d_, 4) && h->WriteBytes(rung2::kD3dRing1Index, h->d3d_ + 4, 8) &&
            h->WriteBytes(rung2::kD3dRing1Slots, h->d3d_ring1_slots_, sizeof h->d3d_ring1_slots_) &&
            h->WriteBytes(rung2::kD3dRing2Index, h->d3d_ + 12, 8);
+  }
+  bool CommittedRange(uint32_t address, uint32_t n) const {
+    if (n == 0) return false;
+    const uint32_t first_key = address >> 12;
+    const uint32_t last_key = (address + n - 1u) >> 12;
+    for (uint32_t key = first_key; key <= last_key; ++key) {
+      uint8_t comm = 0;
+      ops_.committed_keys(&key, 1, &comm);
+      if (comm == 0 || ops_.page_ptr(key) == nullptr) return false;
+    }
+    return true;
   }
   static void OpPad(void* c) { rewind::ThePad().Arm(H(c)->cfg_.F, H(c)->cfg_.pad); }
   static void OpLog(void*, int level, const char* text) { LogOp(level, text); }
@@ -165,6 +181,7 @@ class Rung2Hook final : public JudgeHook {
   uint8_t decl_[4] = {};
   uint8_t d3d_[20] = {};  // ledger A13: present count (4), ring 1's index (8), ring 2's index (8), raw guest bytes
   uint8_t d3d_ring1_slots_[rung2::kD3dRing1SlotsBytes] = {};  // ring 1's 64 start + 64 end u64 CPU timestamps (sub_82765AE0)
+  D3dShaderState d3d_shader_state_{};
   rung2::StateSet f_set_;
   std::map<int64_t, rung2::StateSet> first_;  // the first pass's sets of F + 1 .. F + 8
   // The load (LoadAt): the driver and F's save number, for OpLoad; Restore's refusal text for OpClocks.
@@ -359,7 +376,10 @@ void Rung2Hook::Snapshot(uint32_t n, Driver& d) {
   alpha_trail_ = ::doa4::alpha_colours::SnapshotTrailState();
   const bool decl_ok =
       device_ok && rung2::DeviceInRange(device_) && ReadBytes(device_ + rung2::kDeclOffset, decl_, sizeof decl_);
-  const bool d3d_ok = ReadBytes(rung2::kD3dPresentCount, d3d_, 4) && ReadBytes(rung2::kD3dRing1Index, d3d_ + 4, 8) &&
+  auto read_fn = [this](uint32_t a, uint8_t* o, uint32_t n) { return ReadBytes(a, o, n); };
+  auto comm_fn = [this](uint32_t a, uint32_t n) { return CommittedRange(a, n); };
+  const bool d3d_ok = decl_ok && CaptureD3dShaderState(device_, &d3d_shader_state_, read_fn, comm_fn) &&
+                      ReadBytes(rung2::kD3dPresentCount, d3d_, 4) && ReadBytes(rung2::kD3dRing1Index, d3d_ + 4, 8) &&
                       ReadBytes(rung2::kD3dRing1Slots, d3d_ring1_slots_, sizeof d3d_ring1_slots_) &&
                       ReadBytes(rung2::kD3dRing2Index, d3d_ + 12, 8);  // ledger A13 + ring 1 slots: raw, no byte swap
   Capture(d.BlockOf(n), d, &f_set_);
