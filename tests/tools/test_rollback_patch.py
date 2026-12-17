@@ -494,8 +494,11 @@ def header_checks(root, eol, tag):
     for w, form in (("8", "REX_STORE_CHECK_ALIGNED(_sa, 1)"), ("16", "REX_STORE_CHECK(_sa, 2)"),
                     ("32", "REX_STORE_CHECK(_sa, 4)"), ("64", "REX_STORE_CHECK(_sa, 8)")):
         d = [x for x in lines_c if x.startswith(f"#define REX_STORE_U{w}(")]
-        check(len(d) == 1 and form in d[0] and d[0].index(form) < d[0].index("*reinterpret_cast<volatile"),
-              f"(e) {tag}: REX_STORE_U{w} tests ({form}) before its write")
+        check(len(d) == 1 and form in d[0] and d[0].index(form) < d[0].index(f"*reinterpret_cast<u{w}*"),
+              f"(e) {tag}: REX_STORE_U{w} tests ({form}) before its non-volatile write")
+        dl = [x for x in lines_c if x.startswith(f"#define REX_LOAD_U{w}(")]
+        check(len(dl) == 1 and f"*reinterpret_cast<const u{w}*" in dl[0],
+              f"(e) {tag}: REX_LOAD_U{w} is non-volatile")
         ds = [x for x in lines_c if x.startswith(f"#define REX_STACK_STORE_U{w}(")]
         check(len(ds) == 1 and "REX_STORE_CHECK" not in ds[0] and f"*reinterpret_cast<u{w}*" in ds[0],
               f"(e) {tag}: REX_STACK_STORE_U{w} is Mode 2 unchecked non-volatile (direct stack save in HostBlock)")

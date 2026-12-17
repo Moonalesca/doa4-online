@@ -294,12 +294,15 @@ if(DOA4_UNIFIED_ROLLBACK)
     if(NOT _rb_count EQUAL 342)
         message(FATAL_ERROR "rollback target: ${_rb_count} generated files, the patch tool expects 342")
     endif()
+    set(_doa4_orig_host_sources ${DEADORALIVE4_HOST_SOURCES})
     add_custom_command(
         OUTPUT ${DOA4_RB_GEN_DIR}/rollback_patch.stamp
         BYPRODUCTS ${DOA4_RB_GEN_OUTPUTS}
         COMMAND ${CMAKE_COMMAND} -E env --unset=ROLLBACK_PATCH_EXPECT
-                ${Python3_EXECUTABLE} -I ${DOA4_RB_PATCH_TOOL} ${DOA4_RB_PLAIN_GEN_DIR} ${DOA4_RB_GEN_DIR}
-        DEPENDS ${DOA4_RB_GEN_INPUTS} ${DOA4_RB_PATCH_TOOL}
+                ${Python3_EXECUTABLE} -I ${DOA4_RB_PATCH_TOOL}
+                --hooks-src-dir ${CMAKE_CURRENT_SOURCE_DIR}/src
+                ${DOA4_RB_PLAIN_GEN_DIR} ${DOA4_RB_GEN_DIR}
+        DEPENDS ${DOA4_RB_GEN_INPUTS} ${DOA4_RB_PATCH_TOOL} ${_doa4_orig_host_sources}
         COMMENT "rollback: patching a copy of generated/default into ${DOA4_RB_GEN_DIR}"
         VERBATIM)
     add_custom_target(dead_or_alive_4_rb_patch DEPENDS ${DOA4_RB_GEN_DIR}/rollback_patch.stamp)
@@ -667,12 +670,27 @@ endif()
 if(NOT TARGET dead_or_alive_4_recompiled)
     message(FATAL_ERROR "dead_or_alive_4_recompiled missing (run codegen before configure)")
 endif()
-target_compile_options(dead_or_alive_4_recompiled PRIVATE -ffp-contract=off -fno-math-errno)
+target_compile_options(dead_or_alive_4_recompiled PRIVATE -ffp-contract=off -fno-math-errno -fno-strict-aliasing)
+if(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # Zero DOA4 recompiled functions use REX_SEH_TRY; disable async EH on the recompiled TU so Clang can freely
+    # optimize/hoist/vectorize guest memory accesses.
+    target_compile_options(dead_or_alive_4_recompiled PRIVATE -fno-async-exceptions)
+endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE)
+    # ThinLTO on recompiled guest code lets PGO inline unhooked __imp__sub_82* functions across all 168 TUs while
+    # keeping them inside the rexguest section (host TUs stay out of LTO so host frames never absorb rexguest code).
+    target_compile_options(dead_or_alive_4_recompiled PRIVATE $<$<NOT:$<CONFIG:Debug>>:-flto=thin>)
+    if(WIN32)
+        target_link_options(dead_or_alive_4 PRIVATE $<$<NOT:$<CONFIG:Debug>>:-Wl,/opt:lldltojobs=4>)
+    else()
+        target_link_options(dead_or_alive_4 PRIVATE $<$<NOT:$<CONFIG:Debug>>:-flto=thin -Wl,--thinlto-jobs=4>)
+    endif()
+endif()
 target_precompile_headers(
     dead_or_alive_4_recompiled PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/rx12_dot_product.h"
 )
-target_compile_options(dead_or_alive_4_common PRIVATE -ffp-contract=off -fno-math-errno)
-target_compile_options(dead_or_alive_4 PRIVATE -ffp-contract=off -fno-math-errno)
+target_compile_options(dead_or_alive_4_common PRIVATE -ffp-contract=off -fno-math-errno -fno-strict-aliasing)
+target_compile_options(dead_or_alive_4 PRIVATE -ffp-contract=off -fno-math-errno -fno-strict-aliasing)
 # Suit converter (Plan 2, "Same bytes on every PC"): the converter's sources must give the same bytes on every PC,
 # so they are built with FMA switched off (these options come after -march=x86-64-v2 from CMAKE_CXX_FLAGS), no
 # contraction, no fast-math and no errno. Each includes src/doa4_suitconv_fp.h first, which refuses to compile

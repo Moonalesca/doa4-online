@@ -74,6 +74,21 @@ _REG_WRITE_RE = re.compile(rb"^\tctx\.(r\d+)\.")
 _EA_ONE_RE = re.compile(rb"^\tea = \(ctx\.(r\d+)\.u32\) & ~0xF;\r?$")
 _EA_TWO_RE = re.compile(rb"^\tea = \(ctx\.(r\d+)\.u32 \+ ctx\.(r\d+)\.u32\) & ~0xF;\r?$")
 _CALL_LINE_RE = re.compile(rb"^\t(?:sub_|__imp__|rb_inline::|__save|__rest|REX_CALL_|REX_TAIL_)")
+_DIRECT_SUB_CALL_RE = re.compile(rb"^\t(sub_[0-9A-Fa-f]{8})\(ctx, base\);\r?$")
+_TAIL_SUB_CALL_RE = re.compile(rb"^\tREX_MUSTTAIL return (sub_[0-9A-Fa-f]{8})\(ctx, base\);\r?$")
+_LABEL_RE = re.compile(rb"^(loc_[0-9A-Fa-f]+):")
+_GOTO_RE = re.compile(rb"goto (loc_[0-9A-Fa-f]+);")
+_SPIN_CALL_RE = re.compile(rb"\b(?:sub_[0-9A-Fa-f]+|__imp__|REX_CALL_|REX_TAIL_|__save|__rest|ppc_|rex::)")
+_SPIN_LOAD_RE = re.compile(rb"REX_(?:MM_)?LOAD_U\d+\(([^)]+)\)")
+_SPIN_REG_USE_RE = re.compile(rb"ctx\.(r\d+)\.")
+_SPIN_FENCE_PREFIX = b"{ std::atomic_signal_fence(std::memory_order_acq_rel); "
+_HOOK_SKIP_COPY_FILES = {"doa4_doa2u_copies.cpp", "doa4_stage_tiers_copies.cpp", "doa4_ultrawide_copies.cpp", "rp_gap.cpp"}
+_SRC_SUB_ANY_RE = re.compile(r"\b(sub_[0-9A-Fa-f]{8})\b")
+_SRC_HOOK_MACRO_RE = re.compile(
+    r"\b(?:REX_HOOK(?:_RAW|_STUB)?|REX_EXPORT|DEFINE_REX_FUNC|[A-Z0-9_]+_HOOK|NP_TRACE_CALL)\s*\(\s*(sub_[0-9A-Fa-f]{8})\b"
+)
+_SRC_IMP_SUB_RE = re.compile(r"\b__imp__(sub_[0-9A-Fa-f]{8})\b")
+_SRC_VOID_SUB_RE = re.compile(r"\bvoid\s+(sub_[0-9A-Fa-f]{8})\s*\(")
 
 # Every line holding REX_RAW_ADDR( is one of these, by its text after exactly one leading TAB:
 # (class name, prefix, inserted check bytes or None, expected REX_RAW_ADDR( uses on the line).
@@ -216,10 +231,20 @@ CHECKED_SCALAR = [
     "}",
     "#define REX_STORE_CHECK(x, n) RexStoreCheck(base, static_cast<u32>(x), (n))",
     "#define REX_STORE_CHECK_ALIGNED(x, n) RexStoreCheckAligned(base, static_cast<u32>(x), (n))",
-    "#define REX_STORE_U8(x, y) do { const u32 _sa = static_cast<u32>(x); REX_STORE_CHECK_ALIGNED(_sa, 1); *reinterpret_cast<volatile u8*>(base + _sa + REX_PHYS_HOST_OFFSET(_sa)) = (y); } while (0)",
-    "#define REX_STORE_U16(x, y) do { const u32 _sa = static_cast<u32>(x); REX_STORE_CHECK(_sa, 2); *reinterpret_cast<volatile u16*>(base + _sa + REX_PHYS_HOST_OFFSET(_sa)) = __builtin_bswap16(y); } while (0)",
-    "#define REX_STORE_U32(x, y) do { const u32 _sa = static_cast<u32>(x); REX_STORE_CHECK(_sa, 4); *reinterpret_cast<volatile u32*>(base + _sa + REX_PHYS_HOST_OFFSET(_sa)) = __builtin_bswap32(y); } while (0)",
-    "#define REX_STORE_U64(x, y) do { const u32 _sa = static_cast<u32>(x); REX_STORE_CHECK(_sa, 8); *reinterpret_cast<volatile u64*>(base + _sa + REX_PHYS_HOST_OFFSET(_sa)) = __builtin_bswap64(y); } while (0)",
+    "// Non-volatile scalar guest loads/stores (compiled with -fno-strict-aliasing; call-free spin-wait loops carry",
+    "// std::atomic_signal_fence barriers; MMIO macros remain volatile) so LLVM can LICM/CSE/forward/vectorize.",
+    "#undef REX_LOAD_U8",
+    "#undef REX_LOAD_U16",
+    "#undef REX_LOAD_U32",
+    "#undef REX_LOAD_U64",
+    "#define REX_LOAD_U8(x) (*reinterpret_cast<const u8*>(base + static_cast<u32>(x) + REX_PHYS_HOST_OFFSET(x)))",
+    "#define REX_LOAD_U16(x) __builtin_bswap16(*reinterpret_cast<const u16*>(base + static_cast<u32>(x) + REX_PHYS_HOST_OFFSET(x)))",
+    "#define REX_LOAD_U32(x) __builtin_bswap32(*reinterpret_cast<const u32*>(base + static_cast<u32>(x) + REX_PHYS_HOST_OFFSET(x)))",
+    "#define REX_LOAD_U64(x) __builtin_bswap64(*reinterpret_cast<const u64*>(base + static_cast<u32>(x) + REX_PHYS_HOST_OFFSET(x)))",
+    "#define REX_STORE_U8(x, y) do { const u32 _sa = static_cast<u32>(x); REX_STORE_CHECK_ALIGNED(_sa, 1); *reinterpret_cast<u8*>(base + _sa + REX_PHYS_HOST_OFFSET(_sa)) = (y); } while (0)",
+    "#define REX_STORE_U16(x, y) do { const u32 _sa = static_cast<u32>(x); REX_STORE_CHECK(_sa, 2); *reinterpret_cast<u16*>(base + _sa + REX_PHYS_HOST_OFFSET(_sa)) = __builtin_bswap16(y); } while (0)",
+    "#define REX_STORE_U32(x, y) do { const u32 _sa = static_cast<u32>(x); REX_STORE_CHECK(_sa, 4); *reinterpret_cast<u32*>(base + _sa + REX_PHYS_HOST_OFFSET(_sa)) = __builtin_bswap32(y); } while (0)",
+    "#define REX_STORE_U64(x, y) do { const u32 _sa = static_cast<u32>(x); REX_STORE_CHECK(_sa, 8); *reinterpret_cast<u64*>(base + _sa + REX_PHYS_HOST_OFFSET(_sa)) = __builtin_bswap64(y); } while (0)",
 ]
 def _build_inline_save_rest():
     """Inline Mode-2 stack prologue/epilogue helpers (__savegprlr/__restgprlr/__savefpr/__restfpr 14..31).
@@ -427,7 +452,38 @@ def read_inputs(gen, expect):
     return want, copy_extra, data
 
 
-def patch_recomp(names, data, expect):
+def scan_hooked_subs(src_dir):
+    """Conservatively collects every sub_XXXXXXXX symbol that may be hooked/defined in src_dir.
+
+    Every non-comment sub_XXXXXXXX reference in host sources (and hook macros / __imp__ / definitions in copied-recomp
+    files) is treated as hooked so direct calls to those symbols stay on the weak symbol, while all other ~23,400
+    unhooked guest functions can be called directly via strong inlineable __imp__sub_XXXXXXXX.
+    """
+    if not os.path.isdir(src_dir):
+        raise Refuse(f"hooks src dir not found: {src_dir}")
+    hooked = set()
+    for dirpath, _, filenames in os.walk(src_dir):
+        for fn in filenames:
+            if not fn.endswith((".cpp", ".h", ".hpp", ".c")):
+                continue
+            p = os.path.join(dirpath, fn)
+            try:
+                with open(p, "rb") as f:
+                    raw = f.read()
+            except OSError as err:
+                raise Refuse(f"cannot read host source {p}: {err}")
+            txt = mask(fn, raw).decode("latin-1")
+            if fn in _HOOK_SKIP_COPY_FILES:
+                for pat in (_SRC_HOOK_MACRO_RE, _SRC_IMP_SUB_RE, _SRC_VOID_SUB_RE):
+                    for m in pat.finditer(txt):
+                        hooked.add(m.group(1).encode("ascii"))
+            else:
+                for m in _SRC_SUB_ANY_RE.finditer(txt):
+                    hooked.add(m.group(1).encode("ascii"))
+    return hooked
+
+
+def patch_recomp(names, data, expect, hooked_subs=None):
     """Census and in-memory patch of the recomp files; returns ({name: new bytes}, counts)."""
     for n in names:
         d = data[n]
@@ -439,6 +495,8 @@ def patch_recomp(names, data, expect):
     new = {}
     changed = {}  # name -> {line index: class}
     exempt_stvx = 0
+    devirt_calls = 0
+    spin_fences = 0
     for n in names:
         old = data[n]
         m = mask(n, old)
@@ -450,15 +508,41 @@ def patch_recomp(names, data, expect):
         r1_regs = {b"r1"}
         small_imm_regs = set()
         ea_is_stack = False
+        labels = {}
         for i, ml in enumerate(mlines):
-            if ml.startswith(b"DEFINE_REX_FUNC(") or ml.startswith(b"loc_"):
+            if ml.startswith(b"DEFINE_REX_FUNC("):
                 r1_regs = {b"r1"}
                 small_imm_regs = set()
                 ea_is_stack = False
+                labels = {}
+            elif ml.startswith(b"loc_"):
+                r1_regs = {b"r1"}
+                small_imm_regs = set()
+                ea_is_stack = False
+                lm = _LABEL_RE.match(ml)
+                if lm:
+                    labels[lm.group(1)] = i
             if b"REX_RAW_ADDR(" not in ml:
                 if INLINE_CALL_RE.match(ml):
                     olines[i] = olines[i][:1] + INLINE_CALL_PREFIX + olines[i][1:]
                     marks[i] = "inline save/rest"
+                    r1_regs = {b"r1"}
+                    small_imm_regs = set()
+                    ea_is_stack = False
+                elif hooked_subs is not None and (dm := _DIRECT_SUB_CALL_RE.match(ml)):
+                    if dm.group(1) not in hooked_subs:
+                        olines[i] = olines[i][:1] + b"__imp__" + olines[i][1:]
+                        marks[i] = "devirt call"
+                        devirt_calls += 1
+                    r1_regs = {b"r1"}
+                    small_imm_regs = set()
+                    ea_is_stack = False
+                elif hooked_subs is not None and (tm := _TAIL_SUB_CALL_RE.match(ml)):
+                    if tm.group(1) not in hooked_subs:
+                        idx = olines[i].find(tm.group(1))
+                        olines[i] = olines[i][:idx] + b"__imp__" + olines[i][idx:]
+                        marks[i] = "devirt tail"
+                        devirt_calls += 1
                     r1_regs = {b"r1"}
                     small_imm_regs = set()
                     ea_is_stack = False
@@ -467,6 +551,32 @@ def patch_recomp(names, data, expect):
                     small_imm_regs = set()
                     ea_is_stack = False
                 else:
+                    gm = _GOTO_RE.search(ml)
+                    if gm and gm.group(1) in labels:
+                        start = labels[gm.group(1)]
+                        body_lines = mlines[start:i + 1]
+                        body = LF.join(body_lines)
+                        if b"--ctr.u64;" not in body and not _SPIN_CALL_RE.search(body):
+                            loads = _SPIN_LOAD_RE.findall(body)
+                            if loads:
+                                written_regs = set()
+                                for bl in body_lines:
+                                    wrm = _REG_WRITE_RE.match(bl)
+                                    if wrm:
+                                        written_regs.add(wrm.group(1))
+                                if any(not (set(_SPIN_REG_USE_RE.findall(expr)) & written_regs) for expr in loads):
+                                    g_txt = b"goto " + gm.group(1) + b";"
+                                    pos = olines[i].find(g_txt)
+                                    if pos >= 0:
+                                        olines[i] = (
+                                            olines[i][:pos]
+                                            + _SPIN_FENCE_PREFIX
+                                            + g_txt
+                                            + b" }"
+                                            + olines[i][pos + len(g_txt):]
+                                        )
+                                        marks[i] = "spin fence"
+                                        spin_fences += 1
                     rm = _R1_DERIVED_RE.match(ml)
                     if rm:
                         dst_r, src_r, imm = rm.group(1), rm.group(2), int(rm.group(3))
@@ -585,6 +695,18 @@ def verify_recomp(names, data, new, changed, expect, exempt_stvx=0):
             if k == "inline save/rest":
                 if lb[i] != la[i][:1] + INLINE_CALL_PREFIX + la[i][1:] or lb[i].count(CR) != la[i].count(CR):
                     raise Refuse(f"{n}:{i + 1}: changed line is not the old line with rb_inline:: after its TAB")
+                continue
+            if k == "devirt call":
+                if lb[i] != la[i][:1] + b"__imp__" + la[i][1:] or lb[i].count(CR) != la[i].count(CR):
+                    raise Refuse(f"{n}:{i + 1}: changed line is not the old line with __imp__ after its TAB")
+                continue
+            if k == "devirt tail":
+                if lb[i] != la[i].replace(b"REX_MUSTTAIL return sub_", b"REX_MUSTTAIL return __imp__sub_", 1) or lb[i].count(CR) != la[i].count(CR):
+                    raise Refuse(f"{n}:{i + 1}: changed line is not the old tail call with __imp__")
+                continue
+            if k == "spin fence":
+                if _SPIN_FENCE_PREFIX not in lb[i] or lb[i].count(CR) != la[i].count(CR):
+                    raise Refuse(f"{n}:{i + 1}: changed line is not a spin-fence back-goto")
                 continue
             if lb[i] != la[i][:1] + INSERT[k] + la[i][1:] or lb[i].count(CR) != la[i].count(CR):
                 raise Refuse(f"{n}:{i + 1}: changed line is not the old line with one check after its TAB")
@@ -822,12 +944,21 @@ def run(argv):
         patch_single_src_file(argv[2], argv[3], exp_raw, exp_stvx)
         return
     expect = load_expect()
-    if len(argv) != 3:
+    args = list(argv[1:])
+    hooks_src_dir = None
+    if "--hooks-src-dir" in args:
+        idx = args.index("--hooks-src-dir")
+        if idx + 1 >= len(args):
+            raise Refuse("--hooks-src-dir requires a directory argument")
+        hooks_src_dir = args[idx + 1]
+        del args[idx:idx + 2]
+    if len(args) != 2:
         raise Refuse("usage: rollback_patch.py <generated dir> <out dir>")
-    gen, out = argv[1], argv[2]
+    gen, out = args[0], args[1]
+    hooked_subs = scan_hooked_subs(hooks_src_dir) if hooks_src_dir else None
     gen_key, out_key = check_paths(gen, out)
     names, copy_extra, data = read_inputs(gen, expect)
-    new, found = patch_recomp(names, data, expect)
+    new, found = patch_recomp(names, data, expect, hooked_subs=hooked_subs)
     header, eol_name, h_old, h_new = patch_header(data)
     targets = dict(new)
     targets[HEADER] = header
