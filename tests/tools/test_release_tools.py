@@ -45,7 +45,6 @@ SECTION = os.path.join(TOOLS, "changelog_section.py")
 RUN_HOST = os.path.join(TOOLS, "run_host_tests.py")
 GAME_FILES = [
     "dead_or_alive_4.exe",
-    "dead_or_alive_4_rb.exe",
     "SDL3.dll",
     "TracyClient.dll",
     "rexapp.dll",
@@ -140,7 +139,6 @@ def stage_release_marker():
 def contents():
     out = {
         "dead_or_alive_4.exe": bytes((i * 7 + (i >> 8) * 13) % 256 for i in range(300_001)) + (stage_release_marker() or b""),
-        "dead_or_alive_4_rb.exe": bytes((i * 11 + (i >> 8) * 17) % 256 for i in range(300_001)) + (stage_release_marker() or b""),
         "TracyClient.dll": b"",
     }
     for idx, name in enumerate(GAME_FILES):

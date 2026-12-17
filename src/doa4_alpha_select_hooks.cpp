@@ -82,7 +82,6 @@ REX_EXTERN(__imp__sub_82758738);  // (device, rectangle): the scissor rectangle
 REX_EXTERN(__imp__sub_82758800);  // (device, viewport): the viewport
 REX_EXTERN(__imp__sub_82378918);  // the aura pass
 REX_EXTERN(__imp__sub_82733A90);  // the effect draw
-#if !defined(DOA4_ROLLBACK)
 // Single-frame 60 fps lobby TV pass helpers (called by REX_HOOK_RAW(sub_824F4E90)).
 // Using the public sub_* names ensures any hook (notably np_det_workers's sub_82566920
 // stage-wait) still runs as in retail codegen.
@@ -97,7 +96,6 @@ REX_EXTERN(sub_824F10D8);  // gfx_FlushQueuedDrawListArrays
 REX_EXTERN(sub_824F5230);  // scene_TransitionCaptureFrame
 REX_EXTERN(sub_824B2EE0);  // gfx_RenderSplitScreenViewPasses
 REX_EXTERN(sub_824F0F00);  // gfx_BeginFrameTilingAndClearDrawLists
-#endif
 }
 
 namespace {
@@ -421,7 +419,6 @@ REX_HOOK_RAW(sub_824F4E90) {
       g_screen_h.store(screen->h, std::memory_order_relaxed);
     }
   }
-#if !defined(DOA4_ROLLBACK)
   // Fix retail's broken single-frame TV pass (case 1 of sub_824F4E90, enabled by sub_823EAE20's
   // 60 fps lobby TV hook). See doa4_lobby_tv.h for why retail's case 1 double-calls BeginTiling.
   const uint32_t obj = ctx.r3.u32;
@@ -464,8 +461,10 @@ REX_HOOK_RAW(sub_824F4E90) {
         void render_split_banner() { sub_824B2EE0(ctx, base); }
         void begin_frame_tiling() { sub_824F0F00(ctx, base); }
         void schedule_idle_skip(int32_t idle_skip) {
+          DOA4_RB_ANNOUNCE(base + obj + tv::kCountdownOffset, 4);
           rex::memory::store_and_swap<uint32_t>(base + obj + tv::kCountdownOffset,
                                                 static_cast<uint32_t>(idle_skip));
+          DOA4_RB_ANNOUNCE(base + obj + tv::kPhaseOffset, 4);
           rex::memory::store_and_swap<uint32_t>(base + obj + tv::kPhaseOffset, 0u);
         }
       } cb{ctx, base, obj};
@@ -476,7 +475,6 @@ REX_HOOK_RAW(sub_824F4E90) {
       return;
     }
   }
-#endif
   __imp__sub_824F4E90(ctx, base);
 }
 

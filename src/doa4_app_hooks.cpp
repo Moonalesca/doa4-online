@@ -1414,14 +1414,14 @@ REX_HOOK_RAW(sub_82797768) {
 // ===========================================================================
 REX_HOOK_RAW(sub_823EAE20) {
   __imp__sub_823EAE20(ctx, base);
-#if !defined(DOA4_ROLLBACK)
   namespace tv = doa4::lobby_tv;
   const uint8_t spectator_mode = base[tv::kSpectatorModeAddr];
   const uint32_t state = rex::memory::load_and_swap<uint32_t>(base + tv::kTvStateAddr);
   const uint32_t phase = rex::memory::load_and_swap<uint32_t>(base + tv::kTvPhaseAddr);
   if (tv::ShouldEnableSingleFrameMode(spectator_mode, state, phase)) {
+    DOA4_RB_ANNOUNCE(base + tv::kTvPhaseAddr, 4);
     rex::memory::store_and_swap<uint32_t>(base + tv::kTvPhaseAddr, 1u);
+    DOA4_RB_ANNOUNCE(base + tv::kTvIdleSkipAddr, 4);
     rex::memory::store_and_swap<uint32_t>(base + tv::kTvIdleSkipAddr, 0u);
   }
-#endif
 }

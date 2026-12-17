@@ -48,7 +48,6 @@ import changelog_section  # noqa: E402
 
 GAME_FILES = (
     "dead_or_alive_4.exe",
-    "dead_or_alive_4_rb.exe",
     "SDL3.dll",
     "TracyClient.dll",
     "rexapp.dll",
@@ -187,7 +186,7 @@ def check_args(a):
     for name in GAME_FILES:
         if not os.path.isfile(os.path.join(a.build, name)):
             raise Refused(f"{name}: missing in {a.build}")
-    for exe_name in ("dead_or_alive_4.exe", "dead_or_alive_4_rb.exe"):
+    for exe_name in ("dead_or_alive_4.exe",):
         exe_path = os.path.join(a.build, exe_name)
         if holds_marker(exe_path):
             raise Refused(f"{exe_name}: the two-PC test build (it holds the DOA4_RPO_TEST_BUILD marker): a release "
