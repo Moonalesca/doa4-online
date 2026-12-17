@@ -3948,8 +3948,8 @@ def test_pgo_workflow_wiring(root):
     rc = m.group(1) if m else "?"
     check(m is not None, f"workflow Configure: the line after the check keeps its exit code: {lines[i_check + 1]!r}")
     check(f'if not "%{rc}%"=="0" exit /b 1' in lines[i_check + 1:i_cmake], f"workflow Configure: a non-zero check stops the job before cmake")
-    # the profile flag: one line in the whole workflow, gated on 'pgo: use', setting a variable reset before it
-    flag_lines = [l.strip() for l in text.split("\n") if "-fprofile-use" in l]
+    # the profile flag: one line in Windows Configure, gated on 'pgo: use', setting a variable reset before it
+    flag_lines = [l.strip() for l in lines if "-fprofile-use" in l]
     check(len(flag_lines) == 1 and '"pgo: use"' in flag_lines[0], f"workflow: -fprofile-use only in one line, gated on 'pgo: use': {flag_lines}")
     m = re.search(r'set "(\w+)= -fprofile-use=%%c' + re.escape(" " + NAMES + MAPS_WF) + '"', flag_lines[0]) if flag_lines else None
     var = m.group(1) if m else "?"
@@ -5888,6 +5888,11 @@ def test_netplay_release_linux_job(root):
           and "-DDOA4_RELEASE_SDK_COMMIT=" in lj
           and "-march=x86-64-v2" in lj,
           "netplay-release build-linux: configures linux-amd64-release with RPO release, commits, and x86-64-v2")
+    check("tools/pgo_source_id.py check --platform linux --sdk-from pin" in lj
+          and '-fprofile-use=${pgo_prof}' in lj
+          and '-march=x86-64-v2${PGO_USE}' in lj
+          and '-stdlib=libc++${PGO_USE}' in lj,
+          "netplay-release build-linux: gates Linux PGO on pgo_source_id.py --platform linux")
     check("readelf" in lj and "--version-info" in lj and "2.35" in lj and "3.4.30" in lj,
           "netplay-release build-linux: checks GLIBC <= 2.35 and GLIBCXX <= 3.4.30")
     check('["ldd", t]' in lj,

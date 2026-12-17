@@ -27,6 +27,7 @@ import sys
 ID_PATHS = ("src", "generated", "third_party", "CMakeLists.txt", "CMakePresets.json", "hints.toml",
             "dead_or_alive_4_manifest.toml", "doa2u_importer_pin.txt")
 LLVM = "23.1.4"  # the release workflow's pinned LLVM (its 'LLVM 23.1.4' step); the local install is the same version
+LINUX_LLVM = "23"  # the Linux release job's Clang 23 major version (apt.llvm.org llvm.sh 23)
 # How file-local functions are named in the profile. tools/np_build.bat (both profile modes) and the workflow pass
 # NAMES_FLAG, so a name is <file name>;<function>, the same at any build path; a profile made in the other mode gives a
 # build nothing for those functions, with no warning, so source.txt records the mode and check compares it.
@@ -41,11 +42,18 @@ NAMES_MODE = NAMES_MODES[(NAMES_FLAG, MACRO_ROOTS)]
 KEYS = ("game", "sdk", "llvm", "names")
 PROFILE = os.path.join("pgo", "doa4.profdata")
 SOURCE = os.path.join("pgo", "source.txt")
+LINUX_PROFILE = os.path.join("pgo", "doa4-linux.profdata")
+LINUX_SOURCE = os.path.join("pgo", "source-linux.txt")
 SDK_PIN = "netplay_sdk.txt"
 TOOL_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 # The end of every refusal check prints: remaking the profile takes hours, building without it takes nothing.
 WAY_OUT = "(to build without the profile: DOA4_PGO=off locally; in CI delete pgo/doa4.profdata and pgo/source.txt)"
+LINUX_WAY_OUT = "(to build without the profile: in CI delete pgo/doa4-linux.profdata and pgo/source-linux.txt)"
+PLATFORMS = {
+    "windows": (PROFILE, SOURCE, LLVM, WAY_OUT),
+    "linux": (LINUX_PROFILE, LINUX_SOURCE, LINUX_LLVM, LINUX_WAY_OUT),
+}
 
 
 class Refused(Exception):
@@ -103,13 +111,14 @@ def sdk_commit(repo, sdk_from):
     raise Refused(f"--sdk-from must be pin or worktree:PATH, not {sdk_from!r}")
 
 
-def compute(repo, sdk):
+def compute(repo, sdk, platform="windows"):
+    _, _, llvm_ver, _ = PLATFORMS[platform]
     if not COMMIT_RE.fullmatch(sdk or ""):
         raise Refused(f"the SDK commit must be a full 40-digit lower-case commit id, not {sdk!r}")
     dirty = dirty_path(repo)
     if dirty:
         raise Refused(f"working tree differs in {dirty}")
-    return f"game={game_id(repo)}\nsdk={sdk}\nllvm={LLVM}\nnames={NAMES_MODE}\n"
+    return f"game={game_id(repo)}\nsdk={sdk}\nllvm={llvm_ver}\nnames={NAMES_MODE}\n"
 
 
 def parse_source(text):
@@ -127,16 +136,18 @@ def parse_source(text):
     return values
 
 
-def check(repo, sdk_from):
-    profile = os.path.join(repo, PROFILE)
-    source = os.path.join(repo, SOURCE)
+def check(repo, sdk_from, platform="windows"):
+    prof_rel, src_rel, llvm_ver, _ = PLATFORMS[platform]
+    profile = os.path.join(repo, prof_rel)
+    source = os.path.join(repo, src_rel)
+    src_name = os.path.basename(src_rel)
     has_profile, has_source = os.path.isfile(profile), os.path.isfile(source)
     if not has_profile and not has_source:
         return "pgo: none"
     if not has_source:
-        raise Refused("profile without source.txt")
+        raise Refused(f"profile without {src_name}")
     if not has_profile:
-        raise Refused("source.txt without profile")
+        raise Refused(f"{src_name} without profile")
     dirty = dirty_path(repo)
     if dirty:
         raise Refused(f"working tree differs in {dirty}")
@@ -144,18 +155,18 @@ def check(repo, sdk_from):
         with open(source, "r", encoding="ascii", errors="replace") as f:
             text = f.read()
     except OSError as e:
-        raise Refused(f"source.txt could not be read: {e}")
+        raise Refused(f"{src_name} could not be read: {e}")
     want = parse_source(text)
     game = game_id(repo)
     if want["game"] != game:
-        raise Refused(f"game tree differs (source.txt game={want['game'][:12]}, this tree {game[:12]}): remake the profile")
+        raise Refused(f"game tree differs ({src_name} game={want['game'][:12]}, this tree {game[:12]}): remake the profile")
     sdk = sdk_commit(repo, sdk_from)
     if want["sdk"] != sdk:
-        raise Refused(f"sdk differs (source.txt sdk={want['sdk']}, {sdk_from.split(':')[0]} {sdk}): remake the profile")
-    if want["llvm"] != LLVM:
-        raise Refused(f"llvm differs (source.txt llvm={want['llvm']}, the build uses {LLVM})")
+        raise Refused(f"sdk differs ({src_name} sdk={want['sdk']}, {sdk_from.split(':')[0]} {sdk}): remake the profile")
+    if want["llvm"] != llvm_ver:
+        raise Refused(f"llvm differs ({src_name} llvm={want['llvm']}, the build uses {llvm_ver})")
     if want["names"] != NAMES_MODE:
-        raise Refused(f"names differ (source.txt names={want['names']}, the build uses {NAMES_MODE}): remake the profile")
+        raise Refused(f"names differ ({src_name} names={want['names']}, the build uses {NAMES_MODE}): remake the profile")
     return "pgo: use " + os.path.abspath(profile).replace("\\", "/")
 
 
@@ -164,19 +175,22 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("compute")
     c.add_argument("--sdk", help="the SDK commit the profile is built against (default: netplay_sdk.txt's commit)")
+    c.add_argument("--platform", choices=("windows", "linux"), default="windows")
     c.add_argument("--repo", default=TOOL_REPO)
     k = sub.add_parser("check")
     k.add_argument("--sdk-from", required=True, help="pin (netplay_sdk.txt) or worktree:PATH (that checkout's HEAD)")
+    k.add_argument("--platform", choices=("windows", "linux"), default="windows")
     k.add_argument("--repo", default=TOOL_REPO)
     args = ap.parse_args(argv)
     repo = os.path.abspath(args.repo)
+    way_out = PLATFORMS[args.platform][3]
     try:
         if args.cmd == "compute":
-            sys.stdout.write(compute(repo, args.sdk if args.sdk else pin_commit(repo)))
+            sys.stdout.write(compute(repo, args.sdk if args.sdk else pin_commit(repo), args.platform))
         else:
-            print(check(repo, args.sdk_from))
+            print(check(repo, args.sdk_from, args.platform))
     except Refused as e:
-        print(f"pgo: refused: {e}" + (" " + WAY_OUT if args.cmd == "check" else ""))
+        print(f"pgo: refused: {e}" + (" " + way_out if args.cmd == "check" else ""))
         return 1
     return 0
 

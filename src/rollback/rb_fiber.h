@@ -55,6 +55,7 @@ namespace doa4::rb {
 inline constexpr size_t kFlowStackBytes = 1024 * 1024;  // R-14: at least today's 1 MiB bound
 inline constexpr size_t kFlowGuardBytes = 4096;          // the no-access page below the stack
 
+#if defined(_WIN32)
 // What doa4_rb_switch_stacks leaves on a suspended stack, from the saved rsp up: xmm6-xmm15 (0-159), MXCSR (160),
 // the x87 control word (164), pad, the eight general registers (r15 at 168 ... rbp at 224), the return address (232).
 inline constexpr size_t kSwitchPushes = 8;     // rbp rbx rsi rdi r12 r13 r14 r15
@@ -72,6 +73,18 @@ static_assert(kSavedSize % 16 == 0, "a call's rsp (8 mod 16 at entry) is 0 mod 1
 // any function entry, with the 32-byte home area [rsp + 8, rsp + 40) inside the block (theirs puts the frame at
 // base - 8 - kSavedSize, whose home area lies past the block's end).
 inline constexpr size_t kStartRspBelowBase = 56;
+static_assert(kStartRspBelowBase >= 40, "the home area [rsp + 8, rsp + 40) lies below the base");
+#else
+// System V AMD64 (rb_fiber_switch_sysv.cpp): MXCSR (0), x87 control word (4), pad (6-7), r15 (8)..rbp (48),
+// return address (56); total 64 bytes. No home area; initial rsp = base - 8 (8 mod 16 at FlowStart's entry).
+inline constexpr size_t kSwitchPushes = 6;   // rbp rbx r12 r13 r14 r15
+inline constexpr size_t kSwitchReserve = 8;  // MXCSR, control word, pad
+inline constexpr size_t kSavedMxcsr = 0, kSavedControlWord = 4, kSavedReturn = 56, kSavedSize = 64;
+static_assert(kSavedReturn == kSwitchReserve + 8 * kSwitchPushes, "the return address sits above the pushes");
+static_assert(kSavedSize == kSavedReturn + 8, "the frame ends with the return address");
+static_assert(kSavedSize % 16 == 0, "a call's rsp (8 mod 16 at entry) is 0 mod 16 once the frame is pushed");
+inline constexpr size_t kStartRspBelowBase = 8;
+#endif
 
 // The FP state every new, restarted and load-reset flow starts with (fix 1, K3, review I2): what a fresh Win32 fiber
 // starts with whatever its creator runs (the T13 review's probe P1: creator MXCSR 0x9FC0, fresh fiber 0x1F80, control
@@ -82,7 +95,6 @@ inline constexpr size_t kStartRspBelowBase = 56;
 inline constexpr uint32_t kInitialMxcsr = 0x1F80;
 inline constexpr uint16_t kInitialControlWord = 0x027F;
 static_assert(kStartRspBelowBase % 16 == 8, "rsp is 8 mod 16 at FlowStart's entry");
-static_assert(kStartRspBelowBase >= 40, "the home area [rsp + 8, rsp + 40) lies below the base");
 
 using FlowEntry = void (*)(void* arg);
 

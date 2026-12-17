@@ -201,10 +201,18 @@ jobs:
         run: |
           commit=$(sed -n 's/^commit=//p' netplay_sdk.txt | tr -d '[:space:]')
           if [ -z "$commit" ]; then echo "netplay_sdk.txt: commit is empty"; exit 1; fi
+          # PGO (docs/PGO.md): pgo/doa4-linux.profdata is used only when pgo/source-linux.txt matches this tree, pinned SDK, LLVM 23, and portable names
+          pgo_out=$(python3 -I tools/pgo_source_id.py check --platform linux --sdk-from pin) || { echo "$pgo_out"; exit 1; }
+          echo "$pgo_out"
+          PGO_USE=""
+          if [[ "$pgo_out" == "pgo: use "* ]]; then
+            pgo_prof="${pgo_out#pgo: use }"
+            PGO_USE=" -fprofile-use=${pgo_prof} -mllvm -static-func-full-module-prefix=false -fmacro-prefix-map=${GITHUB_WORKSPACE}/doa4-recomp=/doa4 -fmacro-prefix-map=${GITHUB_WORKSPACE}/rexglue-sdk=/rexglue-sdk"
+          fi
           cmake --preset linux-amd64-release \
             -DCMAKE_C_COMPILER=clang-23 -DCMAKE_CXX_COMPILER=clang++-23 \
-            "-DCMAKE_C_FLAGS=-march=x86-64-v2" \
-            "-DCMAKE_CXX_FLAGS=-march=x86-64-v2 -stdlib=libc++" \
+            "-DCMAKE_C_FLAGS=-march=x86-64-v2${PGO_USE}" \
+            "-DCMAKE_CXX_FLAGS=-march=x86-64-v2 -stdlib=libc++${PGO_USE}" \
             "-DCMAKE_EXE_LINKER_FLAGS=-stdlib=libc++ -lc++abi" \
             "-DCMAKE_SHARED_LINKER_FLAGS=-stdlib=libc++ -lc++abi" \
             -DREXSDK_DIR="$GITHUB_WORKSPACE/rexglue-sdk" -DREXGLUE_SKIP_CODEGEN=ON \

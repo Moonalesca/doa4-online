@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstring>
 
+#if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -25,6 +26,12 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <cerrno>
+#include <cstdio>
+#include <sys/uio.h>
+#include <unistd.h>
+#endif
 
 namespace doa4::rb::judge {
 
@@ -39,6 +46,7 @@ std::string Cut(const char* v) {
   return s;
 }
 
+#if defined(_WIN32)
 bool Readable(const MEMORY_BASIC_INFORMATION& info) {
   return info.State == MEM_COMMIT && info.Protect != 0 && (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
 }
@@ -55,6 +63,37 @@ __declspec(noinline) void CopyBytes(uint8_t* dst, const uint8_t* src, size_t n) 
 int CopyFilter(DWORD code) {
   return code == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
 }
+#else
+struct PosixRegion {
+  uintptr_t start = 0;
+  uintptr_t end = 0;
+  bool readable = false;
+  bool writable = false;
+};
+
+bool QueryRegion(uintptr_t addr, PosixRegion* out) {
+  FILE* f = std::fopen("/proc/self/maps", "r");
+  if (f == nullptr) return false;
+  char line[512];
+  bool found = false;
+  while (std::fgets(line, sizeof line, f) != nullptr) {
+    unsigned long long lo = 0, hi = 0;
+    char perms[8] = {};
+    if (std::sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) != 3) continue;
+    if (addr < static_cast<uintptr_t>(lo)) break;  // /proc/self/maps is sorted ascending
+    if (addr < static_cast<uintptr_t>(hi)) {
+      out->start = static_cast<uintptr_t>(lo);
+      out->end = static_cast<uintptr_t>(hi);
+      out->readable = perms[0] == 'r';
+      out->writable = perms[1] == 'w';
+      found = true;
+      break;
+    }
+  }
+  std::fclose(f);
+  return found;
+}
+#endif
 
 }  // namespace
 
@@ -86,9 +125,14 @@ JudgeSwitches ParseJudgeSwitches(const char* judge, const char* control, const c
 
 bool PageCommitted(const uint8_t* p) {
   if (p == nullptr) return false;
+#if defined(_WIN32)
   MEMORY_BASIC_INFORMATION info{};
   if (VirtualQuery(p, &info, sizeof info) == 0) return false;
   return Readable(info);
+#else
+  PosixRegion r{};
+  return QueryRegion(reinterpret_cast<uintptr_t>(p), &r) && r.readable;
+#endif
 }
 
 size_t CommittedKeys(uint8_t* (*page_ptr)(uint32_t), const uint32_t* keys, size_t n, uint8_t* out) {
@@ -107,8 +151,9 @@ size_t CommittedKeys(uint8_t* (*page_ptr)(uint32_t), const uint32_t* keys, size_
       out[i] = verdict;
       continue;
     }
-    MEMORY_BASIC_INFORMATION info{};
     ++queries;
+#if defined(_WIN32)
+    MEMORY_BASIC_INFORMATION info{};
     if (VirtualQuery(p, &info, sizeof info) == 0) {
       out[i] = 0;
       lo = hi = 0;
@@ -117,6 +162,17 @@ size_t CommittedKeys(uint8_t* (*page_ptr)(uint32_t), const uint32_t* keys, size_
     verdict = Readable(info) ? 1 : 0;
     lo = reinterpret_cast<uintptr_t>(info.BaseAddress);
     hi = lo + info.RegionSize;
+#else
+    PosixRegion r{};
+    if (!QueryRegion(at, &r)) {
+      out[i] = 0;
+      lo = hi = 0;
+      continue;
+    }
+    verdict = r.readable ? 1 : 0;
+    lo = r.start;
+    hi = r.end;
+#endif
     out[i] = verdict;
   }
   return queries;
@@ -126,27 +182,52 @@ uint32_t CommitRunOver(uint8_t* (*page_ptr)(uint32_t), uint32_t key, uint32_t en
   *committed = false;
   uint8_t* const p0 = page_ptr(key);
   if (p0 == nullptr) return 1;
+#if defined(_WIN32)
   MEMORY_BASIC_INFORMATION info{};
   if (VirtualQuery(p0, &info, sizeof info) == 0) return 1;
   *committed = Readable(info);
   const uintptr_t region_end = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
-  uint32_t r = 1;
-  while (key + r < end) {
-    const uint8_t* const p = page_ptr(key + r);
-    if (p != p0 + (uintptr_t(r) * kPageBytes)) break;           // not linear: another mapping or heap
-    if (reinterpret_cast<uintptr_t>(p) >= region_end) break;    // past VirtualQuery's region
-    ++r;
+#else
+  PosixRegion r{};
+  if (!QueryRegion(reinterpret_cast<uintptr_t>(p0), &r)) return 1;
+  *committed = r.readable;
+  const uintptr_t region_end = r.end;
+#endif
+  uint32_t r_len = 1;
+  while (key + r_len < end) {
+    const uint8_t* const p = page_ptr(key + r_len);
+    if (p != p0 + (uintptr_t(r_len) * kPageBytes)) break;      // not linear: another mapping or heap
+    if (reinterpret_cast<uintptr_t>(p) >= region_end) break;   // past region end
+    ++r_len;
   }
-  return r;
+  return r_len;
 }
 
 bool GuardedCopy(uint8_t* dst, const uint8_t* src, size_t n) {
+#if defined(_WIN32)
   __try {
     CopyBytes(dst, src, n);
   } __except (CopyFilter(GetExceptionCode())) {
     return false;
   }
   return true;
+#else
+  if (n == 0) return true;
+  struct iovec local{dst, n};
+  struct iovec remote{const_cast<uint8_t*>(src), n};
+  const ssize_t got = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+  if (got == static_cast<ssize_t>(n)) return true;
+  if (got < 0 && errno == EPERM) {
+    const uintptr_t start = reinterpret_cast<uintptr_t>(src);
+    const uintptr_t end = start + n;
+    for (uintptr_t at = start & ~(kPageBytes - 1); at < end; at += kPageBytes) {
+      if (!PageCommitted(reinterpret_cast<const uint8_t*>(at))) return false;
+    }
+    std::memcpy(dst, src, n);
+    return true;
+  }
+  return false;
+#endif
 }
 
 uint32_t ReadOnlyPages(const uint8_t* p, size_t pages) {
@@ -154,12 +235,21 @@ uint32_t ReadOnlyPages(const uint8_t* p, size_t pages) {
   uintptr_t at = reinterpret_cast<uintptr_t>(p);
   uint32_t n = 0;
   while (at < end) {
+#if defined(_WIN32)
     MEMORY_BASIC_INFORMATION info{};
     if (VirtualQuery(reinterpret_cast<const void*>(at), &info, sizeof info) == 0) break;
     uintptr_t next = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
     if (next <= at) break;  // never: a region holds the address queried
     if (next > end) next = end;
     if (Readable(info) && (info.Protect & kWriteBits) == 0) n += uint32_t((next - at) / kPageBytes);
+#else
+    PosixRegion r{};
+    if (!QueryRegion(at, &r)) break;
+    uintptr_t next = r.end;
+    if (next <= at) break;
+    if (next > end) next = end;
+    if (r.readable && !r.writable) n += uint32_t((next - at) / kPageBytes);
+#endif
     at = next;
   }
   return n;

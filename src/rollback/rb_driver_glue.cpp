@@ -37,13 +37,16 @@
 
 #include <algorithm>
 #include <chrono>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <type_traits>
 
+#if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -51,6 +54,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include "rollback/rb_judge_walk_win.h"
+#endif
 
 #include <rex/kernel/object/kernel_thread.h>
 #include <rex/kernel/savestate_glue.h>
@@ -233,11 +239,17 @@ bool SaveViewCommitted(uint32_t address, uint32_t n) {
   const uint32_t last = address + n - 1;
   for (uint32_t page = address & ~(kPage - 1);; page += kPage) {
     const uint8_t* const p = rex::savestate::SavePtr(page < address ? address : page);
+#if defined(_WIN32)
     MEMORY_BASIC_INFORMATION info{};
     if (p == nullptr || VirtualQuery(p, &info, sizeof info) == 0 || info.State != MEM_COMMIT ||
         (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 || info.Protect == 0) {
       return false;
     }
+#else
+    if (p == nullptr || !doa4::rb::judge::PageCommitted(p)) {
+      return false;
+    }
+#endif
     if (page >= (last & ~(kPage - 1))) break;
   }
   return true;
@@ -356,7 +368,13 @@ uint64_t NowUs() {
       std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
           .count());
 }
-void Sleep1ms() { Sleep(1); }
+void Sleep1ms() {
+#if defined(_WIN32)
+  Sleep(1);
+#else
+  std::this_thread::sleep_for(std::chrono::milliseconds(1));
+#endif
+}
 
 // T15f: nv= (the sets copied at this cut: kind 1 and host kind 2 rows, fix 2 / R-34) inside the parentheses after
 // records=, and in bytes=; R-22: when kind3_miss > 0, " kind3_page=<hex> kind3_thread=<name>" at the end (the sealed
@@ -414,7 +432,11 @@ void HeapRoutingOff() { StopGameHeapRouting(); }
 void SdkDisable() { rex::savestate::Disable(); }
 void Terminate(uint32_t code) {
   FlushLog();
+#if defined(_WIN32)
   TerminateProcess(GetCurrentProcess(), UINT(code));
+#else
+  std::_Exit(static_cast<int>(code));
+#endif
 }
 
 DriverOps MakeOps() {

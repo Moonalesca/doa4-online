@@ -69,3 +69,8 @@ extern "C" __attribute__((naked)) void doa4_rb_switch_stacks_sysv(__UINTPTR_TYPE
       "popq %rbp\n\t"
       "retq\n\t");
 }
+
+#if !defined(_WIN32)
+extern "C" void doa4_rb_switch_stacks(__UINTPTR_TYPE__* from_rsp, __UINTPTR_TYPE__ to_rsp)
+    __attribute__((alias("doa4_rb_switch_stacks_sysv")));
+#endif

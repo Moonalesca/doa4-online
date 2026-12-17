@@ -250,12 +250,15 @@ else()
     list(APPEND DEADORALIVE4_HOST_SOURCES src/doa4_photo_posix.cpp src/doa4_setup_posix.cpp src/doa4_sdl_dialog.cpp)
 endif()
 
-# Unified Windows rollback executable: dead_or_alive_4.exe includes rollback netcode directly using a
-# build-time patched copy of generated/default (Mode 2 stack-exempt store-map checks + inline GPR/FPR
-# prologue/epilogue helpers via tools/rollback_patch.py) and src/rollback/*. Non-Windows (Linux) stays plain.
-set(DOA4_UNIFIED_ROLLBACK OFF)
-if(WIN32)
-    set(DOA4_UNIFIED_ROLLBACK ON)
+# Unified rollback executable: on Windows x64 and Linux x86_64, dead_or_alive_4 includes rollback netcode directly
+# using a build-time patched copy of generated/default (Mode 2 stack-exempt store-map checks + inline GPR/FPR
+# prologue/epilogue helpers via tools/rollback_patch.py) and src/rollback/*. Non-x86_64 targets (ARM64, macOS) stay plain.
+set(_doa4_rb_default OFF)
+if((WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux") AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64|x64)$")
+    set(_doa4_rb_default ON)
+endif()
+option(DOA4_UNIFIED_ROLLBACK "Build dead_or_alive_4 with rollback netcode built in" ${_doa4_rb_default})
+if(DOA4_UNIFIED_ROLLBACK)
     find_package(Python3 3.8 COMPONENTS Interpreter REQUIRED)
     set(DOA4_RB_PLAIN_GEN_DIR ${CMAKE_CURRENT_SOURCE_DIR}/generated/default)
     set(DOA4_RB_GEN_ROOT ${CMAKE_BINARY_DIR}/rollback_gen)
@@ -365,6 +368,11 @@ if(WIN32)
     if(NOT _rb_sub_doa2u OR NOT _rb_sub_rpgap OR NOT _rb_sub_stagetiers OR NOT _rb_sub_ultrawide)
         message(FATAL_ERROR "rollback target: failed to substitute patched src copies (doa2u=${_rb_sub_doa2u}, rp_gap=${_rb_sub_rpgap}, stage_tiers=${_rb_sub_stagetiers}, ultrawide=${_rb_sub_ultrawide})")
     endif()
+    if(WIN32)
+        set(_doa4_rb_fiber_switch src/rollback/rb_fiber_switch.cpp)
+    else()
+        set(_doa4_rb_fiber_switch src/rollback/rb_fiber_switch_sysv.cpp)
+    endif()
     set(DEADORALIVE4_HOST_SOURCES ${_doa4_unified_sources}
         src/rollback/rb_main.cpp
         src/rollback/rb_heap.cpp
@@ -375,7 +383,7 @@ if(WIN32)
         src/rollback/rb_list_glue.cpp
         src/rollback/rb_list.cpp
         src/rollback/rb_fiber.cpp
-        src/rollback/rb_fiber_switch.cpp
+        ${_doa4_rb_fiber_switch}
         src/rollback/rb_park.cpp
         src/rollback/rb_park_glue.cpp
         src/rollback/rb_driver.cpp

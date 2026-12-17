@@ -9,12 +9,19 @@
 
 #include "rb_fiber.h"
 
+#if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
 
 #include <intrin.h>
+#else
+#include <pthread.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include <xmmintrin.h>
 
 #include <cstdio>
@@ -71,23 +78,41 @@ thread_local FlowStack* t_initial = nullptr;
 [[gnu::noinline]] FlowStack* LoadInitial() { return t_initial; }
 [[gnu::noinline]] void StoreInitial(FlowStack* flow) { t_initial = flow; }
 
+uint32_t CurrentOsThreadId() {
+#if defined(_WIN32)
+  return static_cast<uint32_t>(GetCurrentThreadId());
+#elif defined(__linux__)
+  return static_cast<uint32_t>(syscall(SYS_gettid));
+#else
+  return 0u;
+#endif
+}
+
 // An access violation or C++ exception escaping a flow's entry reaches the process's top-level filter here, as a
 // Win32 fiber's start routine gives it one (kernel32's BaseFiberStart); without it the dispatcher's walk would end at
 // FlowStart's zero return address and the process would die without calling the filter. Then the process ends with
 // the exception's code. No C++ object with a destructor lives in this function (SEH and C++ unwinding do not mix).
 void RunEntry(FlowStack* flow) {
+#if defined(_WIN32)
   __try {
     flow->entry(flow->arg);
   } __except (UnhandledExceptionFilter(GetExceptionInformation())) {
     TerminateProcess(GetCurrentProcess(), GetExceptionCode());
   }
+#else
+  flow->entry(flow->arg);
+#endif
 }
 
 // A flow's first run: the routine's retq lands here with rsp = base - kStartRspBelowBase (rb_fiber.h), as if called
 // with a return address of 0. The entry never returns in the product (GuestFiberProc parks forever).
 [[noreturn]] void FlowStart() noexcept {
   FlowStack* const flow = CurrentFlow();
+#if defined(_WIN32)
   flow->start_rsp.store(reinterpret_cast<uintptr_t>(_AddressOfReturnAddress()), std::memory_order_relaxed);
+#else
+  flow->start_rsp.store(flow->base - kStartRspBelowBase, std::memory_order_relaxed);
+#endif
   RunEntry(flow);
   char line[160];
   std::snprintf(line, sizeof(line), "[rb] fiber entry returned: flow serial %llu; aborting",
@@ -130,6 +155,7 @@ FlowStack* FlowCreate(FlowEntry entry, void* arg) {
       return flow;
     }
   }
+#if defined(_WIN32)
   void* block = g_fail_next_alloc.exchange(false) ? nullptr
                                                   : VirtualAlloc(nullptr, kFlowStackBytes + kFlowGuardBytes,
                                                                  MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -139,6 +165,19 @@ FlowStack* FlowCreate(FlowEntry entry, void* arg) {
     VirtualFree(block, 0, MEM_RELEASE);  // never a flow's: nothing can point into it
     return nullptr;
   }
+#else
+  void* block = nullptr;
+  if (!g_fail_next_alloc.exchange(false)) {
+    void* mapped = mmap(nullptr, kFlowStackBytes + kFlowGuardBytes, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapped != MAP_FAILED) block = mapped;
+  }
+  if (block == nullptr) return nullptr;
+  if (mprotect(block, kFlowGuardBytes, PROT_NONE) != 0) {
+    munmap(block, kFlowStackBytes + kFlowGuardBytes);
+    return nullptr;
+  }
+#endif
   auto* flow = new FlowStack();
   flow->block = static_cast<uint8_t*>(block);
   flow->limit = reinterpret_cast<uintptr_t>(block) + kFlowGuardBytes;
@@ -176,7 +215,7 @@ FlowStack* ConvertThread() {
   if (FlowStack* initial = LoadInitial()) return initial;
   auto* flow = new FlowStack();
   flow->is_initial = true;
-  flow->owner.store(GetCurrentThreadId(), std::memory_order_relaxed);
+  flow->owner.store(CurrentOsThreadId(), std::memory_order_relaxed);
   flow->running.store(true, std::memory_order_release);
   flow->serial = g_serial.fetch_add(1, std::memory_order_relaxed) + 1;
   {
@@ -228,7 +267,7 @@ void SwitchTo(FlowStack* to) {
   if (to->running.load(std::memory_order_acquire)) GuardAbort(to, "running");
   if (!FlowResumable(to)) GuardAbort(to, "frame");
   // D1: a flow runs on its owner thread; a switch from another is counted, the first one logged.
-  const uint32_t self = GetCurrentThreadId();
+  const uint32_t self = CurrentOsThreadId();
   uint32_t owner = 0;
   if (!to->owner.compare_exchange_strong(owner, self, std::memory_order_relaxed) && owner != self) {
     if (g_cross_thread.fetch_add(1, std::memory_order_relaxed) == 0) {
@@ -238,6 +277,7 @@ void SwitchTo(FlowStack* to) {
       Log(line);
     }
   }
+#if defined(_WIN32)
   // (2) The TIB's stack bounds (theirs :178-184): DeallocationStack, GuaranteedStackBytes and FiberData stay. Only an
   // initial flow takes its bounds from the TIB (fix 1, K5, review M5); a block flow's are the constants FlowCreate set,
   // which MakeInitialFrame's memset, the guard and SaveFibers trust.
@@ -248,6 +288,20 @@ void SwitchTo(FlowStack* to) {
   }
   tib->StackBase = reinterpret_cast<PVOID>(to->base);
   tib->StackLimit = reinterpret_cast<PVOID>(to->limit);
+#else
+  if (from->is_initial && from->base == 0) {
+    pthread_attr_t attr;
+    if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+      void* addr = nullptr;
+      size_t sz = 0;
+      if (pthread_attr_getstack(&attr, &addr, &sz) == 0 && addr != nullptr && sz != 0) {
+        from->limit = reinterpret_cast<uintptr_t>(addr);
+        from->base = from->limit + sz;
+      }
+      pthread_attr_destroy(&attr);
+    }
+  }
+#endif
   // (3) The thread's current flow.
   from->running.store(false, std::memory_order_release);
   to->running.store(true, std::memory_order_release);

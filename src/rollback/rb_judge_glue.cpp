@@ -72,6 +72,7 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -79,6 +80,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 #include <rex/kernel/object/kernel_thread.h>
 #include <rex/kernel/savestate_glue.h>
@@ -120,7 +124,12 @@ uint32_t CommitRunOp(uint32_t key, uint32_t end, bool* committed) {
 uint32_t DetectorCount(uint32_t frame) { return rex::savestate::DetectorFrameStats(frame).count; }
 // Committed and zeroed by the OS; never freed; null on failure.
 uint8_t* Alloc(size_t bytes) {
+#if defined(_WIN32)
   return static_cast<uint8_t*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+  void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  return p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
+#endif
 }
 
 // rb_driver_glue.cpp's NowUs and LogOp, copied (its anonymous namespace stays as it is).
@@ -153,12 +162,16 @@ std::atomic<uint64_t> g_read_only[3] = {};    // a0, c0, e0
 std::atomic<uint64_t> g_watched_max[3] = {};  // a0, c0, e0
 
 uint32_t E0Offset() {
+#if defined(_WIN32)
   static const uint32_t off = [] {
     SYSTEM_INFO si{};
     GetSystemInfo(&si);
     return si.dwAllocationGranularity > 0x1000 ? 0x1000u : 0u;
   }();
   return off;
+#else
+  return 0u;
+#endif
 }
 
 // A guest view's host byte: the guest base plus a 32-bit view offset (VirtualQuery only reads its protection).
