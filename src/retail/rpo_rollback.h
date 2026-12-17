@@ -76,6 +76,13 @@ struct MeterDelta {
   uint64_t window_stalls = 0;
 };
 
+// Compares two 28-byte DOA4 type-9 inputs for rollback misprediction detection.
+// Bytes 0..3 hold DOA4's big-endian pad_buttons word (all 16 digital buttons + deadzoned LT/RT bits + deadzoned
+// 8-way-octant-snapped LS/RS direction bits from input_PollPads / FUN_827755e8). Bytes 4..27 hold raw un-deadzoned
+// analog floats that jitter every frame on resting/moving thumbsticks (especially from unpatched peers) and are not
+// consumed by fight simulation; comparing bytes 0..3 eliminates false rollbacks without missing any real input change.
+bool InputsEqualForRollback(const InputBytes& a, const InputBytes& b);
+
 // Wire helpers for 0xFFB3 RB_CAP.
 std::array<uint8_t, kRbCapBytes> PackRbCap(uint8_t window);
 bool IsRbCapPacket(std::span<const uint8_t> d);

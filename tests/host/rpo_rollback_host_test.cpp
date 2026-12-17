@@ -458,6 +458,55 @@ void TestOutOfOrderPacketEnforcesWindowCap() {
   CHECK(eng2.PrepareTickInputs(19u, true, out, &pred) == StepDecision::kAdvanceReal);
 }
 
+void TestAnalogFloatJitterDoesNotMispredict() {
+  // Identical pad_buttons (bytes 0..3) with jittering raw analog floats (bytes 4..27) must count as a
+  // prediction hit and never trigger false rollbacks (e.g. resting stick drift or unpatched peer floats).
+  InputBytes prev{};
+  prev[0] = 0x04;  // left stick octant bit
+  prev[3] = 0x10;  // button bit
+  prev[4] = 0x3C; prev[5] = 0x23; prev[6] = 0xD7; prev[7] = 0x0A;  // ~0.01f
+
+  InputBytes jitter = prev;
+  jitter[4] = 0x3C; jitter[5] = 0x30; jitter[6] = 0x00; jitter[7] = 0x00;  // slightly different float
+  jitter[27] = 0xFF;
+
+  InputBytes diff_btn = prev;
+  diff_btn[3] = 0x11;
+
+  CHECK(InputsEqualForRollback(prev, jitter));
+  CHECK(!InputsEqualForRollback(prev, diff_btn));
+
+  RollbackEngine eng;
+  const uint64_t xuids[kMaxParticipants] = {0x1001, 0x2002, 0, 0};
+  eng.SyncMatch(0xEE01, 3, 2, xuids, 0, /*delay=*/1, /*window=*/8);
+  eng.RecordLocalInput(1, MakeInput(0));
+  eng.OnRemoteInput(0xEE01, 0x2002, 1, prev);
+  std::array<InputBytes, kMaxParticipants> out{};
+  bool pred = false;
+  CHECK(eng.PrepareTickInputs(1, true, out, &pred) == StepDecision::kAdvanceReal);
+
+  // Predict tick 2 (uses `prev`), then receive `jitter` (same pad_buttons, different floats) -> HIT, no rollback!
+  eng.RecordLocalInput(2, MakeInput(0));
+  CHECK(eng.PrepareTickInputs(2, true, out, &pred) == StepDecision::kAdvancePredicted);
+  CHECK(pred);
+  eng.OnRemoteInput(0xEE01, 0x2002, 2, jitter);
+  CHECK(!eng.CheckRollback(2).has_value());
+  CHECK(eng.Summary().pred_hits == 1);
+  CHECK(eng.Summary().pred_misses == 0);
+  // Real wire bytes are still stored verbatim in history.
+  InputBytes stored{};
+  CHECK(eng.GetRealInput(1, 2, &stored));
+  CHECK(stored == jitter);
+
+  // Tick 3: receive `diff_btn` (buttons changed) -> MISS and rollback!
+  eng.RecordLocalInput(3, MakeInput(0));
+  CHECK(eng.PrepareTickInputs(3, true, out, &pred) == StepDecision::kAdvancePredicted);
+  eng.OnRemoteInput(0xEE01, 0x2002, 3, diff_btn);
+  CHECK(eng.CheckRollback(3).has_value());
+  CHECK(eng.Summary().pred_hits == 1);
+  CHECK(eng.Summary().pred_misses == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -471,6 +520,7 @@ int main() {
   TestResimConfirmedCutPruning();
   TestProactiveResendRequestAndCooldown();
   TestOutOfOrderPacketEnforcesWindowCap();
+  TestAnalogFloatJitterDoesNotMispredict();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;

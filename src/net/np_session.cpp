@@ -3738,6 +3738,27 @@ REX_HOOK_RAW(sub_82792040) {
   if (!in) {
     __imp__sub_82792040(ctx, base);
     if (ctx.r3.u32 == 0) {  // ERROR_SUCCESS
+#if defined(DOA4_ROLLBACK)
+      if (state && doa4::rpo::rollback::Active()) {
+        const bool fight_pad = doa4::np::rules::RollbackFightActive(
+            base[doa4::np::kFightState], base[doa4::unlocked_fps::kFightPhaseAddr]);
+        uint8_t* gp = base + state + 4;
+        uint8_t lt = gp[2];
+        uint8_t rt = gp[3];
+        int16_t lx = rex::memory::load_and_swap<int16_t>(gp + 4);
+        int16_t ly = rex::memory::load_and_swap<int16_t>(gp + 6);
+        int16_t rx = rex::memory::load_and_swap<int16_t>(gp + 8);
+        int16_t ry = rex::memory::load_and_swap<int16_t>(gp + 10);
+        doa4::np::rules::NormalizeRollbackPadAxes(&lt, &rt, &lx, &ly, &rx, &ry, fight_pad);
+        DOA4_RB_ANNOUNCE(gp + 2, 10);
+        gp[2] = lt;
+        gp[3] = rt;
+        rex::memory::store_and_swap<int16_t>(gp + 4, lx);
+        rex::memory::store_and_swap<int16_t>(gp + 6, ly);
+        rex::memory::store_and_swap<int16_t>(gp + 8, rx);
+        rex::memory::store_and_swap<int16_t>(gp + 10, ry);
+      }
+#endif
       DelayStartWithBack(user, state, base);
       BlockOnlineItem(user, state, base);
       NoteTitlePad(user, state, base);
