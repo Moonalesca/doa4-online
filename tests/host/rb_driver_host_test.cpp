@@ -2733,6 +2733,73 @@ void TestLoadCut() {
   }
 }
 
+void TestMode2GuestStacks() {
+  Group("(mode2) Mode 2 direct guest-stack save & restore in HostBlock");
+  constexpr uint32_t kStk1 = 0x7010F800u;
+  constexpr uint32_t kStk1Len = 0x800u;
+  constexpr uint32_t kStk2 = 0x7020FC00u;
+  constexpr uint32_t kStk2Len = 0x400u;
+  auto collector = [](const void*, size_t, const ThreadRow*, size_t, const uint32_t*, const uint8_t*, size_t,
+                      std::vector<doa4::rb::GuestStackRange>* out) -> bool {
+    out->clear();
+    out->push_back(doa4::rb::GuestStackRange{kStk1, 0, kStk1Len});
+    out->push_back(doa4::rb::GuestStackRange{kStk2, 0, kStk2Len});
+    return true;
+  };
+  // 1. Saves stack slices into HostBlock and restores them on LoadCut.
+  {
+    DriverOps ops = Ops();
+    ops.collect_guest_stacks = collector;
+    World w;
+    W = &w;
+    w.registry = {kRecA};
+    w.mem[kRecA].assign(doa4::rb::kFiberRecordBytes, 0x11u);
+    w.mem[kStk1].assign(kStk1Len, 0xA1u);
+    w.mem[kStk2].assign(kStk2Len, 0xB2u);
+    Driver d(ops, DriverConfig{});
+    D = &d;
+    FakeCtx ctx{};
+    std::memset(&ctx, 0x33, sizeof ctx);
+    d.Cut(&ctx, sizeof ctx, true, 100);
+    // Mutate stacks on frame 2, then load frame 1.
+    w.mem[kStk1].assign(kStk1Len, 0xEEu);
+    w.mem[kStk2].assign(kStk2Len, 0xFFu);
+    d.Cut(&ctx, sizeof ctx, true, 101);
+    const HostBlock* b1 = d.BlockOf(1);
+    Check("(mode2) frame 1 block holds both guest stack slices",
+          b1 != nullptr && b1->filled && b1->guest_stacks.size() == 2 &&
+              b1->guest_stack_bytes.size() == kStk1Len + kStk2Len && b1->StackBytes() >= kStk1Len + kStk2Len);
+    w.calls.clear();
+    const RbLoad r = d.LoadCut(&ctx, sizeof ctx, 1);
+    Check("(mode2) LoadCut restores both guest stack slices byte-for-byte after fiber records",
+          r == RbLoad::kOk && w.mem[kStk1] == std::vector<uint8_t>(kStk1Len, 0xA1u) &&
+              w.mem[kStk2] == std::vector<uint8_t>(kStk2Len, 0xB2u) &&
+              Pos(w.calls, "write_guest(40001000)") < Pos(w.calls, "write_guest(7010F800)") &&
+              Pos(w.calls, "write_guest(7010F800)") < Pos(w.calls, "write_guest(7020FC00)"));
+  }
+  // 2. Uncommitted guest stack at LoadFrame refuses cleanly before DrainGpu.
+  {
+    DriverOps ops = Ops();
+    ops.collect_guest_stacks = collector;
+    World w;
+    W = &w;
+    w.registry = {kRecA};
+    w.mem[kRecA].assign(doa4::rb::kFiberRecordBytes, 0x11u);
+    w.mem[kStk1].assign(kStk1Len, 0xA1u);
+    w.mem[kStk2].assign(kStk2Len, 0xB2u);
+    Driver d(ops, DriverConfig{});
+    D = &d;
+    FakeCtx ctx{};
+    d.Cut(&ctx, sizeof ctx, true, 100);
+    d.Cut(&ctx, sizeof ctx, true, 101);
+    w.uncommitted = {kStk2};
+    w.calls.clear();
+    const RbLoad r = d.LoadCut(&ctx, sizeof ctx, 1);
+    Check("(mode2) uncommitted guest stack refuses LoadFrame before DrainGpu/Load",
+          r == RbLoad::kNotLoadable && Pos(w.calls, "drain(100)") == SIZE_MAX && Pos(w.calls, "load(1)") == SIZE_MAX);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2754,6 +2821,7 @@ int main() {
   TestT15fFix2();
   TestT16c();
   TestLoadCut();
+  TestMode2GuestStacks();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

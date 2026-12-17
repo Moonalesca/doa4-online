@@ -464,7 +464,8 @@ def header_checks(root, eol, tag):
     check(i > 0 and st_i > i and j > st_i, f"(e) {tag}: fixture holds all three anchors in order")
     check(copy.startswith(hdr[:i]) and copy.endswith(hdr[j + len(m_old):]), f"(e) {tag}: text before and after the blocks unchanged")
     check(hdr[i + len(s_old):st_i] in copy and hdr[st_i + len(st_old):j] in copy, f"(e) {tag}: text between the blocks unchanged")
-    check(s_old not in copy and st_old not in copy and m_old not in copy, f"(e) {tag}: the unchecked forms are gone")
+    check(s_old not in copy and st_old in copy and m_old not in copy,
+          f"(e) {tag}: unchecked scalar/MMIO forms are gone; stack forms kept unchecked (Mode 2)")
     if eol == "\r\n":
         check(copy.count("\n") == copy.count("\r\n") == copy.count("\r"), f"(e) {tag}: all CRLF kept")
     else:
@@ -496,8 +497,8 @@ def header_checks(root, eol, tag):
         check(len(d) == 1 and form in d[0] and d[0].index(form) < d[0].index("*reinterpret_cast<volatile"),
               f"(e) {tag}: REX_STORE_U{w} tests ({form}) before its write")
         ds = [x for x in lines_c if x.startswith(f"#define REX_STACK_STORE_U{w}(")]
-        check(len(ds) == 1 and form in ds[0] and ds[0].index(form) < ds[0].index("*reinterpret_cast<volatile"),
-              f"(e) {tag}: REX_STACK_STORE_U{w} tests ({form}) before its write")
+        check(len(ds) == 1 and "REX_STORE_CHECK" not in ds[0] and "*reinterpret_cast<volatile" in ds[0],
+              f"(e) {tag}: REX_STACK_STORE_U{w} is Mode 2 unchecked (direct stack save in HostBlock)")
     for w, form in (("8", "REX_STORE_CHECK_ALIGNED(_mmio_addr, 1);"), ("16", "REX_STORE_CHECK(_mmio_addr, 2);"),
                     ("32", "REX_STORE_CHECK(_mmio_addr, 4);"), ("64", "REX_STORE_CHECK(_mmio_addr, 8);")):
         s = copy.find(f"#define REX_MM_STORE_U{w}(addr, val)")

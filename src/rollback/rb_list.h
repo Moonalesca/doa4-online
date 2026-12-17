@@ -177,7 +177,10 @@ struct ListCounts {
 class ListState {
  public:
   // Allocates the end queue once (end_capacity entries); nothing allocates in the ended path after this.
-  explicit ListState(const WatchOps& ops, size_t end_capacity = kEndQueueCapacity);
+  // watch_stacks: true = Mode 1 (watch kind-1 thread & fiber stacks in the page log); false = Mode 2 (live stacks are
+  // saved/restored directly in HostBlock by rb_driver, so stack pages skip Watch/Unwatch while keeping fibers_ &
+  // NoteWindowChanged tracking).
+  explicit ListState(const WatchOps& ops, size_t end_capacity = kEndQueueCapacity, bool watch_stacks = true);
   ~ListState();
   ListState(const ListState&) = delete;
   ListState& operator=(const ListState&) = delete;
@@ -249,6 +252,7 @@ class ListState {
   SpanTable fibers_;
   EndSlot* slots_;
   size_t capacity_;
+  bool watch_stacks_ = true;
   std::atomic<uint64_t> next_{0};     // pushes claimed (may pass capacity_)
   std::atomic<uint64_t> drained_{0};  // every slot below it is drained (the contiguous drained prefix)
   std::atomic<uint32_t> drained_count_{0};  // entries drained, each once

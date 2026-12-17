@@ -33,7 +33,7 @@ const char* RbLoadName(RbLoad r) {
 }
 
 uint64_t HostBlock::StackBytes() const {
-  uint64_t n = 0;
+  uint64_t n = guest_stack_bytes.size();
   for (const FiberSnapshot::Flow& f : fibers.flows) n += f.stack.size();
   return n;
 }
@@ -117,6 +117,8 @@ uint32_t Driver::BuildBlock(HostBlock* b, void* ctx, size_t ctx_bytes, Park park
   b->fibers.flows.clear();
   b->records.clear();
   b->record_bytes.clear();
+  b->guest_stacks.clear();
+  b->guest_stack_bytes.clear();
   b->rows.clear();
   const uint32_t caller = ops_.caller_id();
   for (size_t i = 0; i < row_count_; ++i) {
@@ -149,6 +151,24 @@ uint32_t Driver::BuildBlock(HostBlock* b, void* ctx, size_t ctx_bytes, Park park
     if (!ops_.read_guest(rec, b->record_bytes.data() + k * kFiberRecordBytes, kFiberRecordBytes)) return kSaveFailed;
   }
   b->record_bytes.resize(b->records.size() * size_t(kFiberRecordBytes));
+  if (ops_.collect_guest_stacks != nullptr) {
+    if (!ops_.collect_guest_stacks(ctx, ctx_bytes, rows_, row_count_, b->records.data(), b->record_bytes.data(),
+                                   b->records.size(), &b->guest_stacks)) {
+      return kSaveFailed;
+    }
+    uint64_t total_stack_bytes = 0;
+    for (GuestStackRange& s : b->guest_stacks) {
+      if (s.size == 0) continue;
+      if (!ops_.guest_committed(s.addr, s.size)) return kSaveFailed;
+      s.offset = uint32_t(total_stack_bytes);
+      total_stack_bytes += s.size;
+    }
+    b->guest_stack_bytes.resize(size_t(total_stack_bytes));
+    for (const GuestStackRange& s : b->guest_stacks) {
+      if (s.size == 0) continue;
+      if (!ops_.read_guest(s.addr, b->guest_stack_bytes.data() + s.offset, s.size)) return kSaveFailed;
+    }
+  }
   // T15f (plan R-21, brief F4): the threads are parked (the verdict above), so each kind-2 row idle outside guest code
   // (site 0, lr 0: no guest frame live, rb_driver.h) gets its whole hashed set copied; a load writes it back instead of
   // comparing its hash. A copy that fails leaves nv_restore false (the hash compare stays), counted.
@@ -359,6 +379,14 @@ RbLoad Driver::LoadFrame(uint32_t frame) {
       return RbLoad::kNotLoadable;
     }
   }
+  for (const GuestStackRange& s : b->guest_stacks) {
+    if (s.size == 0) continue;
+    if (!ops_.guest_committed(s.addr, s.size)) {
+      Log(1, "[rb] load %u refused: guest stack %08X+%u is not committed now", frame, s.addr, s.size);
+      CountLoad(RbLoad::kNotLoadable);
+      return RbLoad::kNotLoadable;
+    }
+  }
   // Safe point: before DrainGpu.
   if (closing_.load(std::memory_order_seq_cst)) return RbLoad::kNotAtCut;
   const uint64_t t_drain = ops_.now_us();
@@ -418,6 +446,14 @@ RbLoad Driver::LoadFrame(uint32_t frame) {
     ops_.write_guest(b->records[i], b->record_bytes.data() + i * kFiberRecordBytes, kFiberRecordBytes);
     if (!ops_.enabled()) {
       Fatal("during the fiber records");
+      return RbLoad::kNotLoadable;
+    }
+  }
+  for (const GuestStackRange& s : b->guest_stacks) {
+    if (s.size == 0) continue;
+    ops_.write_guest(s.addr, b->guest_stack_bytes.data() + s.offset, s.size);
+    if (!ops_.enabled()) {
+      Fatal("during the guest stacks");
       return RbLoad::kNotLoadable;
     }
   }

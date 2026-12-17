@@ -157,6 +157,13 @@ struct SavedRow {
   std::array<uint8_t, rex::savestate::kNvSetBytes> nv{};
 };
 
+// One live guest-stack byte range captured in HostBlock (Mode 2: REX_STACK_STORE_* exempt from store-map test).
+struct GuestStackRange {
+  uint32_t addr = 0;    // guest start address (inclusive)
+  uint32_t offset = 0;  // byte offset inside HostBlock::guest_stack_bytes
+  uint32_t size = 0;    // byte length
+};
+
 // The host block of one savestate frame (P4).
 struct HostBlock {
   uint32_t frame = 0;
@@ -166,6 +173,8 @@ struct HostBlock {
   FiberSnapshot fibers;               // SaveFibers's snapshot
   std::vector<uint32_t> records;      // the registry's records (guest addresses), in its order
   std::vector<uint8_t> record_bytes;  // records.size() * kFiberRecordBytes
+  std::vector<GuestStackRange> guest_stacks;  // Mode 2: live guest thread & fiber stack slices
+  std::vector<uint8_t> guest_stack_bytes;     // flat backing buffer for guest_stacks
   std::vector<SavedRow> rows;         // kind 1 and 2 rows, the caller's skipped
   uint64_t StackBytes() const;
   uint64_t NvBytes() const;           // T15f: kNvSetBytes for each row with nv_restore
@@ -333,6 +342,11 @@ struct DriverOps {
   void (*terminate)(uint32_t code);
   // Optional batched NV register copy (acquires ThreadRegistry lock once for all parked rows).
   void (*copy_nv_batch)(const uint32_t* ids, uint8_t* const* outs, bool* oks, size_t count) = nullptr;
+  // Optional Mode 2 guest stack collector: enumerates live [addr, size) stack slices to snapshot into HostBlock
+  // and restore directly in LoadFrame (allowing REX_STACK_STORE_* to skip the store-map test).
+  bool (*collect_guest_stacks)(const void* ctx, size_t ctx_bytes, const rex::savestate::ThreadRow* rows,
+                               size_t row_count, const uint32_t* records, const uint8_t* record_bytes,
+                               size_t record_count, std::vector<GuestStackRange>* out) = nullptr;
 };
 
 struct DriverConfig {

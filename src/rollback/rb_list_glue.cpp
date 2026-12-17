@@ -139,7 +139,10 @@ bool FiberBounds(uint32_t record, uint32_t* low, uint32_t* top) {
 }  // namespace
 
 bool PrepareList() {
-  g_list = new ListState(WatchOps{&SdkWatch, &SdkUnwatch, &SdkWatchMasked, &SdkCurrentSeq, &SdkUnwatchSkipped});
+  // Mode 2 (watch_stacks = false): REX_STACK_STORE_* are exempt from the store-map test; live thread & fiber stacks
+  // are saved and restored directly in HostBlock by rb_driver instead of page-logged via Watch/Unwatch.
+  g_list = new ListState(WatchOps{&SdkWatch, &SdkUnwatch, &SdkWatchMasked, &SdkCurrentSeq, &SdkUnwatchSkipped},
+                         kEndQueueCapacity, /*watch_stacks=*/false);
   const ImagePlan plan = BuildImagePlan();
   g_image = g_list->WatchImage(plan, &LogRefusedMask);
   REXLOG_INFO("[rb] list image: whole runs={} pages={} masked={} refused={}", g_image.whole_runs, g_image.whole_pages,

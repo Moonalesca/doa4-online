@@ -153,10 +153,11 @@ uint64_t PagesOfSpans(const std::vector<Span>& spans) {
 }
 
 // ---- the state ---------------------------------------------------------------------------------------------------------
-ListState::ListState(const WatchOps& ops, size_t end_capacity)
+ListState::ListState(const WatchOps& ops, size_t end_capacity, bool watch_stacks)
     : ops_(ops),
       slots_(new EndSlot[end_capacity > 0 ? end_capacity : 1]),
       capacity_(end_capacity),
+      watch_stacks_(watch_stacks),
       wait_bound_ns_(std::chrono::duration_cast<std::chrono::nanoseconds>(kDrainWaitBound).count()) {}
 
 ListState::~ListState() { delete[] slots_; }
@@ -232,13 +233,16 @@ StackResult ListState::OnThreadCreated(uint8_t kind, uint32_t lo, uint32_t hi, b
   uint32_t first = 0, count = 0;
   PagesOfRange(lo, hi, &first, &count);
   // R158-2: the stamp read now, after the stack exists (the created event comes after AllocateStack): at or above the
-  // stack's allocation, below its later release.
-  if (ops_.watch != nullptr) ops_.watch(first, count, CurrentSeq());
+  // stack's allocation, below its later release. Mode 2 (!watch_stacks_) skips ops_.watch because rb_driver snapshots
+  // live thread stacks directly in HostBlock.
+  if (watch_stacks_ && ops_.watch != nullptr) ops_.watch(first, count, CurrentSeq());
   // F1 (cautious, T15g fix 1): no table here, but the watched set changed (a kind-1 thread's stack); after the Watch
   // (b2; unmeasured), directly (G1: before the counters). Cost: each kind-1 thread start marks its frame.
   NoteWindowChanged();
-  thread_stack_pages_.fetch_add(count, std::memory_order_relaxed);
-  threads_watched_.fetch_add(1, std::memory_order_relaxed);
+  if (watch_stacks_) {
+    thread_stack_pages_.fetch_add(count, std::memory_order_relaxed);
+    threads_watched_.fetch_add(1, std::memory_order_relaxed);
+  }
   return StackResult::kWatched;
 }
 
@@ -280,11 +284,11 @@ StackResult ListState::OnFiberCreated(uint32_t lo, uint32_t hi, bool drain) {
   uint32_t first = 0, count = 0;
   PagesOfRange(lo, hi, &first, &count);
   const uint64_t seq = CurrentSeq();  // R158-2: read after the guest CreateFiber returned (the stack exists)
-  if (ops_.watch != nullptr) ops_.watch(first, count, seq);
+  if (watch_stacks_ && ops_.watch != nullptr) ops_.watch(first, count, seq);
   const SpanEvent add{1, lo, hi - lo, seq};
   fibers_.Apply(&add, 1);
   NoteWindowChanged();  // F1: after the Watch and the table (b2; unmeasured), directly (G1: before the counter)
-  fibers_watched_.fetch_add(1, std::memory_order_relaxed);
+  if (watch_stacks_) fibers_watched_.fetch_add(1, std::memory_order_relaxed);
   return StackResult::kWatched;
 }
 
@@ -304,7 +308,7 @@ StackResult ListState::OnFiberDeleted(uint32_t lo, uint32_t hi) {
     fibers_.Apply(&remove, 1);
     uint32_t first = 0, count = 0;
     PagesOfRange(p.lo, p.hi, &first, &count);
-    if (ops_.unwatch != nullptr) ops_.unwatch(first, count, seq);
+    if (watch_stacks_ && ops_.unwatch != nullptr) ops_.unwatch(first, count, seq);
     // F1: after the removal and its Unwatch (b2; unmeasured); not on kIgnored (nothing changed). G1: per part.
     NoteWindowChanged();
   }
@@ -360,14 +364,17 @@ size_t ListState::DrainHeld() {
       // T13 (R163 Minor 1): the net count drops by the pages this Unwatch cleared, read as the page log's
       // UnwatchSkippedPages() delta around it (a page a newer Watch holds stays watched and stays counted). An
       // Unwatch another thread makes at the same moment can land in the delta: clamped to the count, a log count only.
-      const uint64_t skipped_before = ops_.unwatch_skipped != nullptr ? ops_.unwatch_skipped() : 0;
-      if (ops_.unwatch != nullptr) ops_.unwatch(first, count, slot.seq);
+      const uint64_t skipped_before =
+          (watch_stacks_ && ops_.unwatch_skipped != nullptr) ? ops_.unwatch_skipped() : 0;
+      if (watch_stacks_ && ops_.unwatch != nullptr) ops_.unwatch(first, count, slot.seq);
       // F1 (cautious, T15g fix 1): no table here, but the watched set changed (an ended thread's stack unwatched);
       // after the Unwatch (b2; unmeasured), directly (G1: before the count and the slot's state). Cost: each drain of a
       // kind-1 thread's end marks its frame.
       NoteWindowChanged();
-      const uint64_t skipped = ops_.unwatch_skipped != nullptr ? ops_.unwatch_skipped() - skipped_before : 0;
-      thread_stack_pages_.fetch_sub(count - std::min<uint64_t>(skipped, count), std::memory_order_relaxed);
+      if (watch_stacks_) {
+        const uint64_t skipped = ops_.unwatch_skipped != nullptr ? ops_.unwatch_skipped() - skipped_before : 0;
+        thread_stack_pages_.fetch_sub(count - std::min<uint64_t>(skipped, count), std::memory_order_relaxed);
+      }
       slot.state.store(2, std::memory_order_release);
       ++drained;
       drained_count_.fetch_add(1, std::memory_order_relaxed);

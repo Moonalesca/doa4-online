@@ -21,6 +21,7 @@
 
 #include "doa4_alpha_colours.h"
 #include "rollback/rb_announce.h"
+#include "rollback/rb_chain.h"
 #include "rollback/rb_driver.h"
 #include "rollback/rb_changed.h"
 #include "rollback/rb_heap.h"
@@ -262,6 +263,88 @@ void CopyNvBatchOp(const uint32_t* ids, uint8_t* const* outs, bool* oks, size_t 
 }
 bool WriteNvOp(uint32_t id, const uint8_t* in) { return rex::savestate::WriteThreadNv(id, in); }
 
+constexpr uint32_t kGuestStackRedZone = 0x400u;    // 1024 B below sp (covers 288 B PPC64 red zone + alignment)
+constexpr uint32_t kGuestStackMaxBytes = 0x100000u;  // 1 MiB sanity cap per stack
+
+uint32_t LoadBe32Buf(const uint8_t* p) {
+  return (uint32_t{p[0]} << 24) | (uint32_t{p[1]} << 16) | (uint32_t{p[2]} << 8) | uint32_t{p[3]};
+}
+
+// Mode 2: collect live guest stack slices for the caller thread, all parked kind-1 guest threads, and all live
+// CreateFiber stacks tracked by ListState::Fibers(). Deduplicated by stack top (hi), taking the union (min start).
+bool CollectGuestStacksOp(const void* ctx, size_t ctx_bytes, const rex::savestate::ThreadRow* rows, size_t row_count,
+                          const uint32_t* /*records*/, const uint8_t* record_bytes, size_t record_count,
+                          std::vector<GuestStackRange>* out) {
+  out->clear();
+  if (ctx == nullptr || ctx_bytes < sizeof(::PPCContext)) return false;
+  std::vector<std::pair<uint32_t, uint32_t>> by_hi;  // (hi, start)
+  by_hi.reserve(64);
+  auto add_stack = [&](uint32_t lo, uint32_t hi, uint32_t sp) -> bool {
+    if (lo >= hi || (hi - lo) > kGuestStackMaxBytes) return false;
+    uint32_t start = lo;
+    if (sp >= lo && sp <= hi) {
+      start = (sp - lo > kGuestStackRedZone) ? (sp - kGuestStackRedZone) : lo;
+    }
+    for (auto& kv : by_hi) {
+      if (kv.first == hi) {
+        if (start < kv.second) kv.second = start;
+        return true;
+      }
+    }
+    by_hi.emplace_back(hi, start);
+    return true;
+  };
+
+  // 1. Caller (main guest thread).
+  const auto* ppc = static_cast<const ::PPCContext*>(ctx);
+  uint32_t caller_lo = 0, caller_hi = 0;
+  if (!StackBounds(&SaveViewReadBe32, ppc->r13.u32, ppc->r1.u32, &caller_lo, &caller_hi)) return false;
+  if (!add_stack(caller_lo, caller_hi, ppc->r1.u32)) return false;
+
+  // 2. Parked kind-1 guest threads (caller skipped).
+  const uint32_t caller_id = CallerId();
+  for (size_t i = 0; i < row_count; ++i) {
+    const rex::savestate::ThreadRow& r = rows[i];
+    if (r.id == caller_id || r.kind != 1) continue;
+    if ((r.kthread & 3u) != 0 || r.kthread < 0x10000u) return false;
+    uint32_t hi = 0, lo = 0;
+    if (!SaveViewReadBe32(r.kthread + 0x5Cu, &hi) || !SaveViewReadBe32(r.kthread + 0x60u, &lo)) return false;
+    if (!add_stack(lo, hi, r.sp)) return false;
+  }
+
+  // 3. All currently-live guest fiber stacks tracked by ListState::Fibers().
+  if (const ListState* list = ListStateForRung2(); list != nullptr) {
+    const auto fib_spans = list->Fibers().Snapshot();
+    for (const Span& fs : *fib_spans) {
+      const uint32_t lo = fs.lo;
+      const uint32_t hi = uint32_t(fs.hi);
+      if (lo >= hi || (hi - lo) > kGuestStackMaxBytes) continue;
+      bool matched = false;
+      for (size_t k = 0; k < record_count; ++k) {
+        const uint8_t* const rec = record_bytes + k * kFiberRecordBytes;
+        const uint32_t rec_hi = LoadBe32Buf(rec + 4u);
+        const uint32_t rec_lo = LoadBe32Buf(rec + 12u);
+        if (rec_hi == hi && rec_lo == lo) {
+          const uint32_t rec_sp = LoadBe32Buf(rec + 52u);  // low 32 bits of BE64 std r1,48(r5)
+          if (rec_sp >= lo && rec_sp <= hi) {
+            (void)add_stack(lo, hi, rec_sp);
+            matched = true;
+          }
+        }
+      }
+      if (!matched) {
+        (void)add_stack(lo, hi, lo);
+      }
+    }
+  }
+
+  std::sort(by_hi.begin(), by_hi.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+  for (const auto& [hi, start] : by_hi) {
+    if (hi > start) out->push_back(GuestStackRange{start, 0, hi - start});
+  }
+  return true;
+}
+
 void CutPublished() {}  // T15 fix 1 F2 (ledger R220): the host test's seam; nothing in the exe
 
 // T15g fix 1 F1 (rb_changed.h): the window-changed flag.
@@ -373,6 +456,7 @@ DriverOps MakeOps() {
   o.disable = &SdkDisable;
   o.terminate = &Terminate;
   o.copy_nv_batch = &CopyNvBatchOp;
+  o.collect_guest_stacks = &CollectGuestStacksOp;
   return o;
 }
 

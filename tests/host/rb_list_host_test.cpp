@@ -1303,6 +1303,29 @@ void TestChanged() {
   doa4::rb::TakeWindowChanged();
 }
 
+void TestMode2NoWatchStacks() {
+  Group("mode2 (watch_stacks=false skips Watch/Unwatch on thread & fiber stacks)");
+  ListState s(kOps, doa4::rb::kEndQueueCapacity, /*watch_stacks=*/false);
+  Reset(&s);
+  doa4::rb::TakeWindowChanged();
+  const uint32_t stk = 0x70E00000u;
+  const uint32_t fib = 0x70E80000u;
+  Check("mode2: OnThreadCreated kind 1 returns kWatched with no Watch call and sets changed flag",
+        s.OnThreadCreated(1, stk, stk + 0x4000, false) == StackResult::kWatched && g_calls.empty() &&
+            s.Counts().thread_stack_pages == 0u && s.Counts().threads_watched == 0u && doa4::rb::TakeWindowChanged());
+  Check("mode2: OnThreadEnded + Drain skips Unwatch and sets changed flag",
+        s.OnThreadEnded(1, stk, stk + 0x4000) == StackResult::kQueued && s.Drain() == 1 && g_calls.empty() &&
+            doa4::rb::TakeWindowChanged());
+  Check("mode2: OnFiberCreated tracks Fibers() with no Watch call and sets changed flag",
+        s.OnFiberCreated(fib, fib + 0x8000, false) == StackResult::kWatched && g_calls.empty() &&
+            s.Fibers().Contains(fib) && s.Counts().fiber_stack_pages == 8u && s.Counts().fibers_watched == 0u &&
+            doa4::rb::TakeWindowChanged());
+  Check("mode2: OnFiberDeleted removes from Fibers() with no Unwatch call and sets changed flag",
+        s.OnFiberDeleted(fib, fib + 0x8000) == StackResult::kUnwatched && g_calls.empty() &&
+            !s.Fibers().Contains(fib) && s.Counts().fiber_stack_pages == 0u && doa4::rb::TakeWindowChanged());
+  Reset(nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -1320,6 +1343,7 @@ int main() {
   TestBracketOther();
   doa4::rb::TakeWindowChanged();  // the groups above change the tables (their Notes): changed starts from a clear flag
   TestChanged();
+  TestMode2NoWatchStacks();
   const char* kGroups = "image (BuildImagePlan, BuildImagePlanFrom, ImageRanges, ImageHoles),decide (DecideMem),"
                         "physical (PhysicalOwner),mem (ListState::OnMem),threads (ListState::OnThreadCreated),"
                         "ended (ListState::OnThreadEnded, Drain),fibers (ListState::OnFiberCreated, OnFiberDeleted),"
@@ -1328,7 +1352,8 @@ int main() {
                         "skipped (ListCounts::table_skipped, Drain's net thread_stack_pages),"
                         "image-watch (ListState::WatchImage),"
                         "bracket (Bracket::Observe, Bracket::End: Sink::other_heap),"
-                        "changed (rb_changed.h: ListState's Notes)";
+                        "changed (rb_changed.h: ListState's Notes),"
+                        "mode2 (watch_stacks=false skips Watch/Unwatch on thread & fiber stacks)";
   if (g_groups_done != kGroups) {
     std::printf("FAIL a group did not run: ran [%s]\n", g_groups_done.c_str());
     ++g_failures;

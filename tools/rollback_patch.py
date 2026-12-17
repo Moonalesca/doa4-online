@@ -210,11 +210,14 @@ CHECKED_SCALAR = [
     "#define REX_STORE_U32(x, y) do { const u32 _sa = static_cast<u32>(x); REX_STORE_CHECK(_sa, 4); *reinterpret_cast<volatile u32*>(base + _sa + REX_PHYS_HOST_OFFSET(_sa)) = __builtin_bswap32(y); } while (0)",
     "#define REX_STORE_U64(x, y) do { const u32 _sa = static_cast<u32>(x); REX_STORE_CHECK(_sa, 8); *reinterpret_cast<volatile u64*>(base + _sa + REX_PHYS_HOST_OFFSET(_sa)) = __builtin_bswap64(y); } while (0)",
 ]
+# Mode 2: stack stores (100% r1-relative in DOA4) skip the store-map test; live thread & fiber stacks are saved and
+# restored directly in HostBlock by rb_driver, and stack pages are not watched in rb_list.
 CHECKED_STACK = [
-    "#define REX_STACK_STORE_U8(x, y) do { const u32 _sa = static_cast<u32>(x); REX_STORE_CHECK_ALIGNED(_sa, 1); *reinterpret_cast<volatile u8*>(REX_STACK_ADDR(_sa)) = (y); } while (0)",
-    "#define REX_STACK_STORE_U16(x, y) do { const u32 _sa = static_cast<u32>(x); REX_STORE_CHECK(_sa, 2); *reinterpret_cast<volatile u16*>(REX_STACK_ADDR(_sa)) = __builtin_bswap16(y); } while (0)",
-    "#define REX_STACK_STORE_U32(x, y) do { const u32 _sa = static_cast<u32>(x); REX_STORE_CHECK(_sa, 4); *reinterpret_cast<volatile u32*>(REX_STACK_ADDR(_sa)) = __builtin_bswap32(y); } while (0)",
-    "#define REX_STACK_STORE_U64(x, y) do { const u32 _sa = static_cast<u32>(x); REX_STORE_CHECK(_sa, 8); *reinterpret_cast<volatile u64*>(REX_STACK_ADDR(_sa)) = __builtin_bswap64(y); } while (0)",
+    "// Mode 2: REX_STACK_STORE_U* exempt from store-map test (live guest stacks saved directly in HostBlock).",
+    "#define REX_STACK_STORE_U8(x, y) (*reinterpret_cast<volatile u8*>(REX_STACK_ADDR(x)) = (y))",
+    "#define REX_STACK_STORE_U16(x, y) (*reinterpret_cast<volatile u16*>(REX_STACK_ADDR(x)) = __builtin_bswap16(y))",
+    "#define REX_STACK_STORE_U32(x, y) (*reinterpret_cast<volatile u32*>(REX_STACK_ADDR(x)) = __builtin_bswap32(y))",
+    "#define REX_STACK_STORE_U64(x, y) (*reinterpret_cast<volatile u64*>(REX_STACK_ADDR(x)) = __builtin_bswap64(y))",
 ]
 CHECKED_MMIO = (
     macro(["#define REX_MM_STORE_U8(addr, val)", "  do {", "    u32 _mmio_addr = (addr);",
