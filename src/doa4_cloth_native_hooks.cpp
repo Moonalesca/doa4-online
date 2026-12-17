@@ -26,6 +26,7 @@
 #include <rex/ppc/hook.h>
 
 #include "doa4_cloth_native.h"
+#include "rollback/rb_announce.h"
 
 REX_EXTERN(__imp__sub_82361E58);
 REX_EXTERN(__imp__sub_82366CC0);
@@ -49,16 +50,11 @@ enum Function : uint32_t { kCylinderHit, kSphereSweep, kEllipsoidOverlap, kCylin
 constexpr uint32_t kAllBits = (1u << kFunctions) - 1;
 
 uint32_t ReadMask() {
-#if defined(DOA4_ROLLBACK)
-  // Rollback exe: fall back to the store-checked recompiled cloth functions so every guest RAM store is dirty-tracked.
-  return 0;
-#else
   const char* text = std::getenv("DOA4_NATIVE_CLOTH");
   if (!text || !*text) return kAllBits;
   const std::string_view v(text);
   if (v.starts_with("0x") || v.starts_with("0X")) return static_cast<uint32_t>(std::strtoul(text, nullptr, 16)) & kAllBits;
   return v == "0" ? 0 : kAllBits;
-#endif
 }
 bool ReadVerify() {
   const char* text = std::getenv("DOA4_NATIVE_CLOTH_VERIFY");
@@ -101,6 +97,12 @@ struct CallGuest {
   saved.lr = static_cast<uint32_t>(ctx.lr);
   // The callees see the original's frame. They and the loop keep every register the guest's convention keeps.
   const uint32_t r1 = ctx.r1.u32, cloth = ctx.r3.u32;
+  if ((r1 & 15u) == 0) {
+    const uint32_t count = cn::LoadU32(base, cn::LoadU32(base, cloth + 36u) + 36u);
+    const uint32_t particles = cn::LoadU32(base, cloth + 40u);
+    DOA4_RB_ANNOUNCE(cn::At(base, r1 - cn::kParticlesFrame), cn::kParticlesFrame);
+    if (count > 0) DOA4_RB_ANNOUNCE(cn::At(base, particles), size_t(count) * 128u);
+  }
   ctx.r1.u32 = r1 - cn::kParticlesFrame;
   const int result = cn::CollideParticles(base, r1, cloth, saved, CallGuest{ctx, base});
   ctx.r1.u32 = r1;
@@ -205,6 +207,16 @@ template <Function F, uint32_t Address>
 inline void Run(PPCFunc* original, PPCContext& ctx, uint8_t* base) {
   if (!(g_mask >> F & 1)) return original(ctx, base);
   if (g_verify) [[unlikely]] return Verify(F, Address, &Native<F>, original, ctx, base);
+  if ((ctx.r1.u32 & 15u) == 0) {
+    if constexpr (F == kCylinderHit || F == kSphereSweep) {
+      DOA4_RB_ANNOUNCE(cn::At(base, ctx.r1.u32 - 112u), 112u);
+      DOA4_RB_ANNOUNCE(cn::At(base, ctx.r4.u32 & ~15u), 16u);
+    } else if constexpr (F == kEllipsoidOverlap) {
+      DOA4_RB_ANNOUNCE(cn::At(base, ctx.r1.u32 - 96u), 96u);
+    } else if constexpr (F == kCylinderOverlap) {
+      DOA4_RB_ANNOUNCE(cn::At(base, ctx.r1.u32 - 1120u), 1120u);
+    }
+  }
   ctx.fpscr.SetFlushMode(ctx.vscr.nj);
   const int result = Native<F>(ctx, base);
   if (result == cn::kRunOriginal) [[unlikely]] return original(ctx, base);
