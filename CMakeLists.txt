@@ -27,6 +27,7 @@ set(DEADORALIVE4_HOST_SOURCES
     src/doa4_idle_waits.cpp
     src/doa4_cloth_native_hooks.cpp
     src/doa4_worker_native_hooks.cpp
+    src/doa4_mem_native_hooks.cpp
     src/doa4_move_guard_hooks.cpp
 src/doa4_texture_guard_hooks.cpp
     src/doa4_start_rules_hooks.cpp
