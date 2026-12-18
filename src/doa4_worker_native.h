@@ -39,7 +39,7 @@ inline constexpr uint32_t kFrameSize = 912u;
 
 // Guest constants, read from the image as the original does.
 inline constexpr uint32_t kAddrZero = 0x8217D2C4u;         // 0.0f
-inline constexpr uint32_t kAddrOne = 0x8205FE70u;          // 1.0f
+inline constexpr uint32_t kAddrOne = 0x8204FE70u;          // 1.0f (-32251 << 16 - 400)
 inline constexpr uint32_t kAddrPackCfg = 0x821FF760u;      // normal-packing scale / shift / mask vector
 inline constexpr uint32_t kAddrUnpackScale = 0x821FF980u;  // normal-unpacking float scale vector
 inline constexpr uint32_t kAddrUnpackShift = 0x821FF990u;  // normal-unpacking left/right shift vector

@@ -14,7 +14,17 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 GENERATED = os.path.join(HERE, "..", "..", "generated", "default")
 OUT = os.path.join(HERE, "worker_fast_reference.inc")
-FUNCTIONS = ("__savegprlr_20", "__restgprlr_20", "sub_82375330")
+FUNCTIONS = (
+    "__savegprlr_15",
+    "__restgprlr_15",
+    "__savegprlr_16",
+    "__restgprlr_16",
+    "__savegprlr_20",
+    "__restgprlr_20",
+    "sub_82375330",
+    "sub_823769C0",
+    "sub_82375A50",
+)
 
 
 def body(name, texts):

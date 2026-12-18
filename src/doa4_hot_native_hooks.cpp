@@ -392,8 +392,8 @@ void NativeReset4Slots(PPCContext& ctx, uint8_t* base) {
       RbCheckPages(base, dst, 16u);
       StoreU32Raw(base, dst + 0u, f13_raw);
       StoreU32Raw(base, dst + 4u, f0_raw);
-      StoreU32Raw(base, dst + 8u, f0_raw);
-      StoreU32Raw(base, dst + 12u, f13_raw);
+      StoreU32Raw(base, dst + 8u, f13_raw);
+      StoreU32Raw(base, dst + 12u, f0_raw);
       // r6 = 80..83 -> (r6 >> 2) == 20 -> bit = (1ULL << 63) >> 20 = 1ULL << 43
       const uint64_t dirty = LoadU64(base, dev + 16u) | (1ull << 43);
       RbCheckPages(base, dev + 16u, 8u);
@@ -554,8 +554,8 @@ uint32_t NativeFrustumTest(PPCContext& ctx, uint8_t* base) {
   const float c_f13 = LoadF32(base, 0x8204FE70u);   // -2113601536 - 400
   const float c_f0a = LoadF32(base, 0x82172830u);   // -2112421888 + 10288
   const float c_f0b = LoadF32(base, 0x8217D2C4u);   // -2112356352 - 11580
-  const float c_f11a = LoadF32(base, 0x822AC69Cu);  // -2111045632 - 14692
-  const float c_f11b = LoadF32(base, 0x821D80A4u);  // -2111897600 - 32604
+  const float c_f11a = LoadF32(base, 0x822BC69Cu);  // -2111045632 - 14692
+  const float c_f11b = LoadF32(base, 0x821E80A4u);  // -2111897600 - 32604
 
   // Note: In original, v0 = {lane0=c_f13, lane1=c_f0a, lane2=c_f0b, lane3=c_f0b}
   // v9 = splat(lane1=c_f0a), v6 = splat(lane2=c_f0b), v5 = splat(lane3=c_f0b)
@@ -722,11 +722,11 @@ void NativeXAudioMix(PPCContext& ctx, uint8_t* base) {
 
   if (map_count != 0u) {
     const float f26 = LoadF32(base, 0x82002150u);  // -2113929216 + 8528
-    const float f27 = LoadF32(base, 0x822ACA50u);  // -2111045632 - 13744
+    const float f27 = LoadF32(base, 0x822BCA50u);  // -2111045632 - 13744
     const float f28 = LoadF32(base, 0x8200214Cu);  // -2113929216 + 8524
-    const float f29 = LoadF32(base, 0x8228B510u);  // -2111176704 - 19184
+    const float f29 = LoadF32(base, 0x8229B510u);  // -2111176704 - 19184
     const float f30 = LoadF32(base, 0x82002128u);  // -2113929216 + 8488
-    const float f31 = LoadF32(base, 0x82289F3Cu);  // -2111176704 - 24772
+    const float f31 = LoadF32(base, 0x82299F3Cu);  // -2111176704 - 24772
     // PPC words [f31, f30, f29, f28] -> host lanes [f28, f29, f30, f31]
     const simde__m128 v_ramp = simde_mm_set_ps(f31, f30, f29, f28);
 
@@ -992,7 +992,7 @@ void NativeCollisionLoop(PPCContext& ctx, uint8_t* base) {
         static_cast<int>(zero_bits)));
   };
 
-  ctx.fpscr.EnableFlushMode();
+  ctx.fpscr.SetFlushMode(ctx.vscr.nj);
   simde__m128 v_pos = simde_mm_add_ps(load_vec3(base_pos_ptr), load_vec3(delta_ptr));
   uint32_t collider_type = LoadU8(base, list_ptr + 1u);
   if (collider_type == 255u) {
@@ -1021,7 +1021,7 @@ void NativeCollisionLoop(PPCContext& ctx, uint8_t* base) {
       const uint32_t mat_ptr = (bone >= 128u)
           ? (frame + 5136u + ((bone - 128u) << 6))
           : (fwd_mats + (bone << 6));
-      ctx.fpscr.EnableFlushMode();
+      ctx.fpscr.SetFlushMode(ctx.vscr.nj);
       const simde__m128 m0 = load_mat_row(mat_ptr + 0u);
       const simde__m128 m1 = load_mat_row(mat_ptr + 16u);
       const simde__m128 m2 = load_mat_row(mat_ptr + 32u);
@@ -1051,7 +1051,7 @@ void NativeCollisionLoop(PPCContext& ctx, uint8_t* base) {
       const uint32_t inv_ptr = (cur_bone >= 128u)
           ? (frame + 4496u + ((cur_bone - 128u) << 6))
           : (inv_mats + (cur_bone << 6));
-      ctx.fpscr.EnableFlushMode();
+      ctx.fpscr.SetFlushMode(ctx.vscr.nj);
       const simde__m128 loc = load_mat_row(frame + 96u);
       const simde__m128 m0 = load_mat_row(inv_ptr + 0u);
       const simde__m128 m1 = load_mat_row(inv_ptr + 16u);

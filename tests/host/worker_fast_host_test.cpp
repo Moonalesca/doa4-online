@@ -50,6 +50,7 @@ struct CallRecord {
 struct MockState {
   uint32_t submesh_count = 0;
   uint32_t submesh_dst[8]{};
+  uint32_t submesh_base[8]{};
   uint32_t submesh_packed[8]{};
   std::vector<CallRecord> log;
 };
@@ -62,10 +63,12 @@ static void MockStoreU32(u8* base, u32 a, u32 v) {
 
 static void sub_82377B18(PPCContext& ctx, u8* base) {
   const uint32_t table = ctx.r3.u32;
-  g_mock->log.push_back({1u, table, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32});
+  const uint32_t flag = ctx.r7.u32;
+  g_mock->log.push_back({1u, table, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, flag});
   for (uint32_t i = 0; i < g_mock->submesh_count; ++i) {
+    const uint32_t buf = (flag == 0u && g_mock->submesh_base[i] != 0u) ? g_mock->submesh_base[i] : g_mock->submesh_dst[i];
     MockStoreU32(base, table + i * 20u + 0u, 0x82500000u + i * 16u);
-    MockStoreU32(base, table + i * 20u + 4u, g_mock->submesh_dst[i]);
+    MockStoreU32(base, table + i * 20u + 4u, buf);
     MockStoreU32(base, table + i * 20u + 8u, 0x1000u);
     MockStoreU32(base, table + i * 20u + 12u, 0u);
     MockStoreU32(base, table + i * 20u + 16u, g_mock->submesh_packed[i]);
@@ -101,13 +104,14 @@ static int g_checks = 0, g_failures = 0;
     }                                                              \
   } while (0)
 
-// ---- guest memory layout: 0x82100000 .. 0x82240000 ----
-static constexpr uint32_t kLow = 0x82100000u, kSize = 0x140000u;
+// ---- guest memory layout: 0x82040000 .. 0x82240000 ----
+static constexpr uint32_t kLow = 0x82040000u, kSize = 0x200000u;
 static constexpr uint32_t kWindow = 0x82100000u, kWindowSize = 0x20000u;
 static constexpr uint32_t kDesc = 0x82100000u;
 static constexpr uint32_t kCmds = 0x82100400u;
 static constexpr uint32_t kSrcBase = 0x82101000u;
 static constexpr uint32_t kDstBase = 0x82108000u;
+static constexpr uint32_t kBaseVbBase = 0x82110000u;
 static constexpr uint32_t kR1 = 0x8211F000u;
 
 struct Guest {
@@ -178,8 +182,8 @@ struct TestCallbacks {
 
 struct Case {
   uint32_t mode;
-  int32_t idx0, idx1, limit, flag_r10;
-  double f1, f2;
+  int32_t idx0, idx1, idx2, limit, flag_r10;
+  double f1, f2, f3;
   bool flush;
   bool hendec;  // false = DEC3N (10-10-10-2), true = HENDEC3N (11-11-10)
   uint32_t submesh_count;
@@ -190,18 +194,40 @@ struct Case {
 
 static void InitConstants(Guest& g, bool hendec) {
   wn::StoreU32(g.base, wn::kAddrZero, 0x00000000u);
+  // Real PPC constant 1.0f at 0x8204FE70 (lis -32251, lfs -400).
+  // Poison 0x8205FE70 (wrong +64 KiB address) so any hook reading it fails immediately.
+  wn::StoreU32(g.base, 0x8204FE70u, 0x3F800000u);
+  wn::StoreU32(g.base, 0x8205FE70u, 0x7FC01234u);
   if (!hendec) {
     // DEC3N: 511.0f, (0x3FF << 8) | 10, (0xFFFFF << 8) | 20, 511.0f
     wn::StoreU32(g.base, wn::kAddrPackCfg + 0u, 0x43FF8000u);
     wn::StoreU32(g.base, wn::kAddrPackCfg + 4u, 0x0003FF0Au);
     wn::StoreU32(g.base, wn::kAddrPackCfg + 8u, 0x0FFFFF14u);
     wn::StoreU32(g.base, wn::kAddrPackCfg + 12u, 0x43FF8000u);
+    // Unpack DEC3N: (x<<22)>>22, (x<<12)>>22, (x<<2)>>22, (x<<0)>>30
+    wn::StoreF32(g.base, wn::kAddrUnpackScale + 0u, 1.0f / 511.0f);
+    wn::StoreF32(g.base, wn::kAddrUnpackScale + 4u, 1.0f / 511.0f);
+    wn::StoreF32(g.base, wn::kAddrUnpackScale + 8u, 1.0f / 511.0f);
+    wn::StoreF32(g.base, wn::kAddrUnpackScale + 12u, 0.0f);
+    wn::StoreU32(g.base, wn::kAddrUnpackShift + 0u, (22u << 16) | 22u);
+    wn::StoreU32(g.base, wn::kAddrUnpackShift + 4u, (22u << 16) | 12u);
+    wn::StoreU32(g.base, wn::kAddrUnpackShift + 8u, (22u << 16) | 2u);
+    wn::StoreU32(g.base, wn::kAddrUnpackShift + 12u, (30u << 16) | 0u);
   } else {
     // HENDEC3N: 1023.0f, (0x7FF << 8) | 11, (0x3FFFFF << 8) | 22, 511.0f
     wn::StoreU32(g.base, wn::kAddrPackCfg + 0u, 0x447FC000u);
     wn::StoreU32(g.base, wn::kAddrPackCfg + 4u, 0x0007FF0Bu);
     wn::StoreU32(g.base, wn::kAddrPackCfg + 8u, 0x3FFFFF16u);
     wn::StoreU32(g.base, wn::kAddrPackCfg + 12u, 0x43FF8000u);
+    // Unpack HENDEC3N: (x<<21)>>21, (x<<10)>>21, (x<<0)>>22, 0
+    wn::StoreF32(g.base, wn::kAddrUnpackScale + 0u, 1.0f / 1023.0f);
+    wn::StoreF32(g.base, wn::kAddrUnpackScale + 4u, 1.0f / 1023.0f);
+    wn::StoreF32(g.base, wn::kAddrUnpackScale + 8u, 1.0f / 511.0f);
+    wn::StoreF32(g.base, wn::kAddrUnpackScale + 12u, 0.0f);
+    wn::StoreU32(g.base, wn::kAddrUnpackShift + 0u, (21u << 16) | 21u);
+    wn::StoreU32(g.base, wn::kAddrUnpackShift + 4u, (21u << 16) | 10u);
+    wn::StoreU32(g.base, wn::kAddrUnpackShift + 8u, (22u << 16) | 0u);
+    wn::StoreU32(g.base, wn::kAddrUnpackShift + 12u, (30u << 16) | 0u);
   }
 }
 
@@ -326,6 +352,7 @@ static Case MakeRandomCase(Rng& r, uint32_t mode, bool flush, uint32_t special_p
   c.limit = 4;
   c.idx0 = int32_t(r.Below(4));
   c.idx1 = int32_t(r.Below(4));
+  c.idx2 = int32_t(r.Below(4));
   c.flag_r10 = int32_t(r.Below(2));
   c.flush = flush;
   c.hendec = r.Below(2) != 0;
@@ -335,9 +362,11 @@ static Case MakeRandomCase(Rng& r, uint32_t mode, bool flush, uint32_t special_p
   if (special_pool > 0) {
     c.f1 = FromBits(kSpecial[r.Below(special_pool)]);
     c.f2 = FromBits(kSpecial[r.Below(special_pool)]);
+    c.f3 = FromBits(kSpecial[r.Below(special_pool)]);
   } else {
     c.f1 = r.Range(-1.5f, 1.5f);
     c.f2 = r.Range(-1.5f, 1.5f);
+    c.f3 = r.Range(-1.5f, 1.5f);
   }
 
   const uint32_t n_cmds = r.Below(24);
@@ -366,6 +395,137 @@ static Case MakeRandomCase(Rng& r, uint32_t mode, bool flush, uint32_t special_p
   return c;
 }
 
+static void RunOne1OverVB(const Case& c, const char* label, uint64_t seed, bool exact_bits = true) {
+  static Guest g_ref, g_nat;
+  SetupGuest(g_ref, c, {seed});
+  SetupGuest(g_nat, c, {seed});
+  // Populate finite base VB vertex positions & normals in kBaseVbBase so blending over VB tests real geometry.
+  Rng vb_rng{seed ^ 0xCAFEBABE12345678ull};
+  for (uint32_t sub = 0; sub < c.submesh_count; ++sub) {
+    const uint32_t base_addr = kBaseVbBase + sub * 0x1000u;
+    for (uint32_t off = 0; off < 0x400u; off += 32u) {
+      for (int k = 0; k < 3; ++k) {
+        const uint32_t p = ToBits(vb_rng.Range(-2.0f, 2.0f));
+        wn::StoreU32(g_ref.base, base_addr + off + k * 4u, p);
+        wn::StoreU32(g_nat.base, base_addr + off + k * 4u, p);
+      }
+      if (c.submesh_packed[sub] != 0u) {
+        const uint32_t pk = vb_rng.Next();
+        wn::StoreU32(g_ref.base, base_addr + off + 12u, pk);
+        wn::StoreU32(g_nat.base, base_addr + off + 12u, pk);
+      } else {
+        for (int k = 0; k < 3; ++k) {
+          const uint32_t n = ToBits(vb_rng.Range(-1.0f, 1.0f));
+          wn::StoreU32(g_ref.base, base_addr + off + 12u + k * 4u, n);
+          wn::StoreU32(g_nat.base, base_addr + off + 12u + k * 4u, n);
+        }
+      }
+    }
+  }
+
+  MockState m_ref, m_nat;
+  m_ref.submesh_count = m_nat.submesh_count = c.submesh_count;
+  for (uint32_t i = 0; i < c.submesh_count; ++i) {
+    m_ref.submesh_dst[i] = m_nat.submesh_dst[i] = kDstBase + i * 0x1000u;
+    m_ref.submesh_base[i] = m_nat.submesh_base[i] = kBaseVbBase + i * 0x1000u;
+    m_ref.submesh_packed[i] = m_nat.submesh_packed[i] = c.submesh_packed[i];
+  }
+
+  PPCContext ref_ctx, nat_ctx;
+  InitCtx(ref_ctx, c);
+  ref_ctx.r8.s64 = c.flag_r10;
+  g_mock = &m_ref;
+  sub_823769C0(ref_ctx, g_ref.base);
+
+  InitCtx(nat_ctx, c);
+  nat_ctx.r8.s64 = c.flag_r10;
+  g_mock = &m_nat;
+  const uint32_t r1 = nat_ctx.r1.u32;
+  const uint64_t saved_lr = nat_ctx.lr;
+  nat_ctx.r1.u32 = r1 - wn::kFrameSize1;
+  const int rc = wn::BlendMorphVertices1OverVB(g_nat.base, r1, nat_ctx.r3.u32, nat_ctx.r4.u32, nat_ctx.r5.s32,
+                                               nat_ctx.r8.s32, nat_ctx.f1.f64, nat_ctx.vscr.sat,
+                                               TestCallbacks{nat_ctx, g_nat.base});
+  nat_ctx.r1.u32 = r1;
+  nat_ctx.lr = saved_lr;
+
+  CHECK(rc == 0, "%s: unexpected rc %d", label, rc);
+  CHECK(m_ref.log == m_nat.log, "%s: helper call log differs (%zu vs %zu)", label, m_ref.log.size(), m_nat.log.size());
+  CHECK(ref_ctx.vscr.sat == nat_ctx.vscr.sat, "%s: vscr.sat differs (%u vs %u)", label, ref_ctx.vscr.sat, nat_ctx.vscr.sat);
+  CHECK(ref_ctx.r1.u32 == nat_ctx.r1.u32, "%s: r1 differs", label);
+  bool ok = true;
+  uint32_t bad_off = 0, bad_a = 0, bad_b = 0;
+  for (uint32_t off = 0; off < 0x4000u; off += 4u) {
+    const uint32_t a = wn::LoadU32(g_ref.base, kDstBase + off);
+    const uint32_t b = wn::LoadU32(g_nat.base, kDstBase + off);
+    if (a != b && (exact_bits || !(IsNaNBits(a) && IsNaNBits(b)))) {
+      ok = false;
+      bad_off = off;
+      bad_a = a;
+      bad_b = b;
+      break;
+    }
+  }
+  CHECK(ok, "%s: sub_823769C0 dst differs at +0x%X (ref %08X nat %08X) mode=%u flush=%d", label, bad_off, bad_a, bad_b,
+        c.mode, int(c.flush));
+}
+
+static void RunOne3(const Case& c, const char* label, uint64_t seed, bool exact_bits = true) {
+  static Guest g_ref, g_nat;
+  SetupGuest(g_ref, c, {seed});
+  SetupGuest(g_nat, c, {seed});
+  // Caller passes flag at caller_r1 + 92 (which is frame + 1036 inside sub_82375A50).
+  wn::StoreU32(g_ref.base, kR1 + 92u, static_cast<uint32_t>(c.flag_r10));
+  wn::StoreU32(g_nat.base, kR1 + 92u, static_cast<uint32_t>(c.flag_r10));
+
+  MockState m_ref, m_nat;
+  m_ref.submesh_count = m_nat.submesh_count = c.submesh_count;
+  for (uint32_t i = 0; i < c.submesh_count; ++i) {
+    m_ref.submesh_dst[i] = m_nat.submesh_dst[i] = kDstBase + i * 0x1000u;
+    m_ref.submesh_packed[i] = m_nat.submesh_packed[i] = c.submesh_packed[i];
+  }
+
+  PPCContext ref_ctx, nat_ctx;
+  InitCtx(ref_ctx, c);
+  ref_ctx.r9.s64 = c.idx2;
+  ref_ctx.f3.f64 = c.f3;
+  g_mock = &m_ref;
+  sub_82375A50(ref_ctx, g_ref.base);
+
+  InitCtx(nat_ctx, c);
+  nat_ctx.r9.s64 = c.idx2;
+  nat_ctx.f3.f64 = c.f3;
+  g_mock = &m_nat;
+  const uint32_t r1 = nat_ctx.r1.u32;
+  const uint64_t saved_lr = nat_ctx.lr;
+  nat_ctx.r1.u32 = r1 - wn::kFrameSize3;
+  const int rc = wn::BlendMorphVertices3(g_nat.base, r1, nat_ctx.r3.u32, nat_ctx.r4.u32, nat_ctx.r5.s32, nat_ctx.r7.s32,
+                                         nat_ctx.r9.s32, nat_ctx.f1.f64, nat_ctx.f2.f64, nat_ctx.f3.f64, nat_ctx.vscr.sat,
+                                         TestCallbacks{nat_ctx, g_nat.base});
+  nat_ctx.r1.u32 = r1;
+  nat_ctx.lr = saved_lr;
+
+  CHECK(rc == 0, "%s: unexpected rc %d", label, rc);
+  CHECK(m_ref.log == m_nat.log, "%s: helper call log differs (%zu vs %zu)", label, m_ref.log.size(), m_nat.log.size());
+  CHECK(ref_ctx.vscr.sat == nat_ctx.vscr.sat, "%s: vscr.sat differs (%u vs %u)", label, ref_ctx.vscr.sat, nat_ctx.vscr.sat);
+  CHECK(ref_ctx.r1.u32 == nat_ctx.r1.u32, "%s: r1 differs", label);
+  bool ok = true;
+  uint32_t bad_off = 0, bad_a = 0, bad_b = 0;
+  for (uint32_t off = 0; off < 0x4000u; off += 4u) {
+    const uint32_t a = wn::LoadU32(g_ref.base, kDstBase + off);
+    const uint32_t b = wn::LoadU32(g_nat.base, kDstBase + off);
+    if (a != b && (exact_bits || !(IsNaNBits(a) && IsNaNBits(b)))) {
+      ok = false;
+      bad_off = off;
+      bad_a = a;
+      bad_b = b;
+      break;
+    }
+  }
+  CHECK(ok, "%s: sub_82375A50 dst differs at +0x%X (ref %08X nat %08X) mode=%u flush=%d", label, bad_off, bad_a, bad_b,
+        c.mode, int(c.flush));
+}
+
 int main() {
   Rng rng{0x8237533012345678ull};
 
@@ -377,12 +537,16 @@ int main() {
         c.idx0 = idx0;
         c.idx1 = idx1;
         RunOne(c, "bounds", rng.Next());
+        RunOne1OverVB(c, "1overvb_bounds", rng.Next());
+        RunOne3(c, "blend3_bounds", rng.Next());
       }
     }
     for (uint32_t mode : {0u, 1u, 2u, 3u, 99u}) {
       Case c = MakeRandomCase(rng, mode, flush, 0);
       c.cmds.clear();
       RunOne(c, "empty", rng.Next());
+      RunOne1OverVB(c, "1overvb_empty", rng.Next());
+      RunOne3(c, "blend3_empty", rng.Next());
     }
   }
 
@@ -392,6 +556,16 @@ int main() {
       for (int i = 0; i < 400; ++i) RunOne(MakeRandomCase(rng, mode, flush, 0), "random", rng.Next());
       for (int i = 0; i < 400; ++i) RunOne(MakeRandomCase(rng, mode, flush, kFiniteCount), "wild", rng.Next());
       for (int i = 0; i < 200; ++i) RunOne(MakeRandomCase(rng, mode, flush, kAllSpecialCount), "nonfinite", rng.Next(), false);
+
+      for (int i = 0; i < 200; ++i) RunOne1OverVB(MakeRandomCase(rng, mode, flush, 0), "1overvb_random", rng.Next());
+      for (int i = 0; i < 100; ++i) RunOne1OverVB(MakeRandomCase(rng, mode, flush, kFiniteCount), "1overvb_wild", rng.Next());
+      for (int i = 0; i < 50; ++i)
+        RunOne1OverVB(MakeRandomCase(rng, mode, flush, kAllSpecialCount), "1overvb_nonfinite", rng.Next(), false);
+
+      for (int i = 0; i < 200; ++i) RunOne3(MakeRandomCase(rng, mode, flush, 0), "blend3_random", rng.Next());
+      for (int i = 0; i < 100; ++i) RunOne3(MakeRandomCase(rng, mode, flush, kFiniteCount), "blend3_wild", rng.Next());
+      for (int i = 0; i < 50; ++i)
+        RunOne3(MakeRandomCase(rng, mode, flush, kAllSpecialCount), "blend3_nonfinite", rng.Next(), false);
     }
   }
 
