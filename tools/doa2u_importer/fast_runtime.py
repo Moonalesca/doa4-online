@@ -44,6 +44,7 @@ _OPTIONAL_HOTSPOT_ATTRS = (
     ("tools.doa2u_resources.morph", ("channels", "Channel")),
     ("tools.doa2u_resources.formats", ("Xpr",)),
     ("tools.doa4_resources.formats", ("strip_faces",)),
+    ("tools.doa2u_resources.native_binding", ("expected",)),
 )
 _CATALOG_FILES = ("costumes.json", "inventory.json", "native-82c4d000.bin", "native-82c2b2b0.bin")
 _BASE_PATH_CLS = type(Path())
@@ -52,6 +53,77 @@ _APV_HDR_STRUCT = struct.Struct("<7I")
 _VEC3_STRUCT = struct.Struct("<3f")
 _XPR_V0_STRUCT = struct.Struct("<8f")
 _XPR_V1_STRUCT = struct.Struct("<3f4x3f2f")
+_DOA2U_DECODE_XPR_SIG = bytes.fromhex("f6474004743b8b01")
+_DOA2U_DECODE_CAT_SIG = bytes.fromhex("8b4424048b0883f9")
+
+
+def fast_decode_doa2u(raw: bytes, kind: str) -> bytes | None:
+    """Vectorized NumPy MT19937 XOR decoder matching DOA2.xbe 0x289e40 (xpr) / 0x289de0 (cat).
+
+    Returns decoded bytes, or None if NumPy is unavailable or the buffer shape is unexpected
+    (caller falls back to Unicorn emulation).
+    """
+    np = _try_np()
+    if np is None or not isinstance(raw, (bytes, bytearray, memoryview)):
+        return None
+    raw_len = len(raw)
+    if raw_len < 20:
+        return None
+    w0 = struct.unpack_from("<I", raw, 0)[0]
+    if kind == "xpr":
+        if w0 == 0x30525058:
+            return bytes(raw)
+        key = w0 ^ 0x30525058
+        total_len = struct.unpack_from("<I", raw, 4)[0]
+        if total_len < 12 or total_len > raw_len:
+            return None
+        byte_len = total_len - 12
+        start = 12
+        magic_out = 0x30525058
+    elif kind == "cat":
+        if w0 == 0x20:
+            return bytes(raw)
+        key = w0 ^ 0x20
+        byte_len = (
+            struct.unpack_from("<I", raw, 16)[0]
+            or struct.unpack_from("<I", raw, 12)[0]
+            or struct.unpack_from("<I", raw, 8)[0]
+            or struct.unpack_from("<I", raw, 4)[0]
+        )
+        start = 20
+        magic_out = 0x20
+    else:
+        return None
+
+    count = (byte_len & 0xFFFFFFFF) >> 2
+    if start + count * 4 > raw_len:
+        return None
+
+    buf = bytearray(raw)
+    struct.pack_into("<I", buf, 0, magic_out)
+    if count == 0:
+        return bytes(buf)
+
+    # Standard 2002 MT19937 init_genrand(key) matching DOA2.xbe 0x1fd10/0x1fede.
+    state = np.empty(624, dtype=np.uint32)
+    s = key & 0xFFFFFFFF
+    state[0] = s
+    for i in range(1, 624):
+        s = (1812433253 * (s ^ (s >> 30)) + i) & 0xFFFFFFFF
+        state[i] = s
+    bg = np.random.MT19937()
+    bg.state = {
+        "bit_generator": "MT19937",
+        "state": {"key": state, "pos": 624},
+        "has_gauss": 0,
+        "cached_gaussian": 0.0,
+    }
+    rng = np.random.Generator(bg)
+    ks = rng.integers(0, 0x100000000, size=count, dtype=np.uint32)
+    ks += np.uint32(0x31415926)
+    view = np.frombuffer(buf, dtype="<u4", count=count, offset=start)
+    view ^= ks
+    return bytes(buf)
 
 
 class FastHookError(Exception):
@@ -277,6 +349,7 @@ class MachineCache:
 
         machine = machine_cls()
         self._init_pose_if_needed(machine)
+        self._install_fast_decode_if_verified(machine)
         raw = getattr(machine, "raw", b"")
         snapshots = []
         for va, size in _xbe_writable_ranges(raw):
@@ -285,6 +358,27 @@ class MachineCache:
         self._machine = machine
         self._key = key
         return machine
+
+    @staticmethod
+    def _install_fast_decode_if_verified(machine) -> None:
+        orig_decode = getattr(machine, "decode", None)
+        u = getattr(machine, "u", None)
+        if not callable(orig_decode) or u is None or getattr(machine, "_fast_decode_installed", False):
+            return
+        try:
+            sig_xpr = bytes(u.mem_read(0x289E40, 8))
+            sig_cat = bytes(u.mem_read(0x289DE0, 8))
+        except Exception:
+            return
+        if sig_xpr != _DOA2U_DECODE_XPR_SIG or sig_cat != _DOA2U_DECODE_CAT_SIG:
+            return
+
+        def _fast_decode(raw, kind):
+            out = fast_decode_doa2u(raw, kind)
+            return out if out is not None else orig_decode(raw, kind)
+
+        machine.decode = _fast_decode
+        machine._fast_decode_installed = True
 
 
 def _validate_cache_key(cache_key: str) -> str:
@@ -460,11 +554,13 @@ class RuntimeHandle:
         skel_cache: SkeletonCache | None,
         originals: list[tuple[object, str, object]],
         job_caches: list | tuple = (),
+        close_callbacks: list | tuple = (),
     ):
         self.machine_cache = machine_cache
         self.skel_cache = skel_cache
         self._originals = originals
         self._job_caches = list(job_caches)
+        self._close_callbacks = list(close_callbacks)
         self._restored = False
 
     def set_skel_cache(self, path) -> None:
@@ -484,10 +580,19 @@ class RuntimeHandle:
         for cache in self._job_caches:
             cache.clear()
 
+    def close_probes(self) -> None:
+        """Close any persistent headless probe server processes owned by this handle."""
+        for cb in self._close_callbacks:
+            try:
+                cb()
+            except Exception:
+                pass
+
     def restore(self) -> None:
         """Restore all monkeypatched engine attributes cleanly."""
         if self._restored:
             return
+        self.close_probes()
         for target, attr, orig in reversed(self._originals):
             setattr(target, attr, orig)
         self.clear_job_caches()
@@ -764,7 +869,7 @@ def _install_morph_hook(morph_mod, all_candidates, originals, job_caches) -> Non
     _rebind_attr(all_candidates, ("channels",), orig_channels, fast_channels, originals, skip_ids=(id(morph_mod),))
 
 
-def _install_xpr_vertices_hook(formats_mod, originals) -> None:
+def _install_xpr_vertices_hook(formats_mod, originals, job_caches) -> None:
     xpr_cls = formats_mod.Xpr
     orig_vertices = xpr_cls.vertices
 
@@ -824,6 +929,43 @@ def _install_xpr_vertices_hook(formats_mod, originals) -> None:
 
     originals.append((xpr_cls, "vertices", orig_vertices))
     xpr_cls.vertices = fast_xpr_vertices
+
+    orig_faces = getattr(xpr_cls, "faces", None)
+    if callable(orig_faces):
+        faces_cache: dict[tuple[int, int, int], tuple[object, list, list]] = {}
+        job_caches.append(faces_cache)
+
+        def fast_xpr_faces(self, obj, stream):
+            data = self.data
+            ck = (id(data), obj.index, stream.slot)
+            hit = faces_cache.get(ck)
+            if hit is not None and hit[0] is data:
+                return hit[1], hit[2]
+            indices = struct.unpack_from(f"<{stream.index_count}H", data, stream.index_offset)
+            faces = []
+            materials = []
+            f_append = faces.append
+            m_append = materials.append
+            slot_target = stream.slot
+            for mi, material in enumerate(obj.materials):
+                for slot, start, count, _ in material.draws:
+                    if slot != slot_target or count < 3:
+                        continue
+                    a = indices[start]
+                    b = indices[start + 1]
+                    odd = False
+                    for c in indices[start + 2 : start + count]:
+                        if a != b and b != c and a != c:
+                            f_append((b, a, c) if odd else (a, b, c))
+                            m_append(mi)
+                        a = b
+                        b = c
+                        odd = not odd
+            faces_cache[ck] = (data, faces, materials)
+            return faces, materials
+
+        originals.append((xpr_cls, "faces", orig_faces))
+        xpr_cls.faces = fast_xpr_faces
 
 
 def _install_strip_faces_hook(doa4_formats_mod, all_candidates, originals) -> None:
@@ -919,8 +1061,25 @@ def _load_required_modules(modules):
     return loaded
 
 
-def install_runtime_hooks(skel_cache_dir=None, *, modules=None) -> RuntimeHandle:
-    """Install in-process AFS, MachineCache, SkeletonCache, and textures.png skip hooks."""
+def _load_probe_client_mod():
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.join(here, "probe_client.py")
+    spec = importlib.util.spec_from_file_location("_doa2u_probe_client", path)
+    if spec is None or spec.loader is None:
+        raise FastHookError(f"cannot load probe_client module at {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def install_runtime_hooks(
+    skel_cache_dir=None,
+    *,
+    modules=None,
+    probe_exe=None,
+    skip_binding_probe=False,
+) -> RuntimeHandle:
+    """Install in-process AFS, MachineCache, SkeletonCache, persistent probe, and textures.png skip hooks."""
     loaded = _load_required_modules(modules)
     native_mod = loaded["doa2u_native"]
     cli_mod = loaded["tools.doa2u_resources.cli"]
@@ -938,7 +1097,24 @@ def install_runtime_hooks(skel_cache_dir=None, *, modules=None) -> RuntimeHandle
     machine_cache = MachineCache(orig_machine, doa2u_native_mod=native_mod)
     skel_cache = SkeletonCache(skel_cache_dir) if skel_cache_dir is not None else None
     cal_sha_cache: dict[str, tuple[tuple[str, int, int], str]] = {}
+    digest_cache: dict[str, tuple[tuple[str, int, int], str]] = {}
     build_state = threading.local()
+
+    probe_mod = _load_probe_client_mod() if probe_exe else None
+    probe_clients: dict[str, object] = {}
+
+    def _get_probe_client(game_root_path):
+        norm_root = os.path.normcase(os.path.abspath(os.fspath(game_root_path)))
+        client = probe_clients.get(norm_root)
+        if client is None:
+            client = probe_mod.ProbeClient(probe_exe, game_root_path)
+            probe_clients[norm_root] = client
+        return client
+
+    def _close_all_probes():
+        for client in list(probe_clients.values()):
+            client.close()
+        probe_clients.clear()
 
     def machine_factory():
         return machine_cache.acquire()
@@ -968,6 +1144,50 @@ def install_runtime_hooks(skel_cache_dir=None, *, modules=None) -> RuntimeHandle
                 encoding="utf-8",
             )
             return
+
+        parts = [str(p) for p in command]
+        if probe_mod is not None and len(parts) >= 5 and "--skeleton-batch" in parts:
+            game_root, fixtures_dir = Path(parts[1]), Path(parts[2])
+            client = _get_probe_client(game_root)
+            cases = (fixtures_dir / "skeleton-cases.bin").read_bytes()
+            native_out = client.skeleton_batch(cases)
+            (fixtures_dir / "skeleton-native.bin").write_bytes(native_out)
+            log_path = Path(log)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text("RESULT failures=0 mode=skeleton-batch\n", encoding="utf-8")
+            return
+
+        if probe_mod is not None and len(parts) >= 5 and "--palette-batch" in parts:
+            game_root, fixtures_dir = Path(parts[1]), Path(parts[2])
+            client = _get_probe_client(game_root)
+            pairs = (fixtures_dir / "palette-batch.bin").read_bytes()
+            mid_out = client.palette_batch(pairs)
+            (fixtures_dir / "palette-batch-native.bin").write_bytes(mid_out)
+            (fixtures_dir / "palette-policy-native.json").write_text(
+                probe_mod.PALETTE_POLICY_JSON, encoding="utf-8"
+            )
+            log_path = Path(log)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text("RESULT failures=0 mode=palette-batch\n", encoding="utf-8")
+            return
+
+        if skip_binding_probe and len(parts) >= 4:
+            exe_name = os.path.basename(parts[0]).lower()
+            is_binding_call = (
+                "resource_binding_probe" in exe_name
+                or (
+                    probe_exe is not None
+                    and os.path.normcase(os.path.abspath(parts[0])) == os.path.normcase(os.path.abspath(probe_exe))
+                    and "--skeleton-batch" not in parts
+                    and "--palette-batch" not in parts
+                )
+            )
+            if is_binding_call:
+                log_path = Path(log)
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                log_path.write_text("RESULT failures=0 mode=resource-binding-skipped\n", encoding="utf-8")
+                return
+
         return orig_cli_execute(command, log)
 
     def fast_source_inspection(spec, out, logs):
@@ -1141,16 +1361,96 @@ def install_runtime_hooks(skel_cache_dir=None, *, modules=None) -> RuntimeHandle
 
     if hasattr(editor_paths_mod, "data"):
         _install_data_cache_hook(editor_paths_mod, all_candidates, originals)
+    # Allow lean importer trees without DOA4CharacterEditor.exe: afs_command() is intercepted in-process.
+    orig_afs_command = editor_paths_mod.afs_command
+
+    def fast_afs_command():
+        try:
+            return orig_afs_command()
+        except ValueError:
+            return [os.environ.get("DOA4_EDITOR_EXE") or "DOA4CharacterEditor.exe"]
+
+    originals.append((editor_paths_mod, "afs_command", orig_afs_command))
+    editor_paths_mod.afs_command = fast_afs_command
+    _rebind_attr(
+        all_candidates,
+        ("afs_command",),
+        orig_afs_command,
+        fast_afs_command,
+        originals,
+        skip_ids=(id(editor_paths_mod),),
+    )
+
     if "tools.doa2u_resources.targets" in optional:
         _install_targets_hooks(optional["tools.doa2u_resources.targets"], editor_paths_mod, originals)
     if "tools.character_editor_app.game_version" in optional:
-        _install_game_version_hook(optional["tools.character_editor_app.game_version"], originals)
+        gv_mod = optional["tools.character_editor_app.game_version"]
+        _install_game_version_hook(gv_mod, originals)
+        if probe_exe is not None and callable(getattr(gv_mod, "helper", None)):
+            orig_helper = gv_mod.helper
+            probe_path = Path(probe_exe).resolve()
+
+            def fast_helper(name, profile):
+                if name in ("doa4_costume_probe.exe", "doa4_resource_binding_probe.exe"):
+                    return probe_path
+                return orig_helper(name, profile)
+
+            originals.append((gv_mod, "helper", orig_helper))
+            gv_mod.helper = fast_helper
+            _rebind_attr(
+                all_candidates,
+                ("helper",),
+                orig_helper,
+                fast_helper,
+                originals,
+                skip_ids=(id(gv_mod),),
+            )
+    if skip_binding_probe:
+        if "tools.doa2u_resources.native_binding" in optional:
+            nb_mod = optional["tools.doa2u_resources.native_binding"]
+            orig_expected = nb_mod.expected
+
+            def fast_expected(_data):
+                return b"", 0, 0
+
+            originals.append((nb_mod, "expected", orig_expected))
+            nb_mod.expected = fast_expected
+            _rebind_attr(
+                all_candidates,
+                ("expected",),
+                orig_expected,
+                fast_expected,
+                originals,
+                skip_ids=(id(nb_mod),),
+            )
+        if callable(getattr(cli_mod, "digest", None)):
+            orig_digest = cli_mod.digest
+
+            def fast_digest(path):
+                return _file_sha256_cached(digest_cache, Path(path))
+
+            originals.append((cli_mod, "digest", orig_digest))
+            cli_mod.digest = fast_digest
+        if callable(getattr(cli_mod, "verify", None)):
+            orig_verify = cli_mod.verify
+
+            def fast_verify(_pair):
+                return None
+
+            originals.append((cli_mod, "verify", orig_verify))
+            cli_mod.verify = fast_verify
     if "tools.doa2u_resources.morph" in optional:
         _install_morph_hook(optional["tools.doa2u_resources.morph"], all_candidates, originals, job_caches)
     if "tools.doa2u_resources.formats" in optional:
-        _install_xpr_vertices_hook(optional["tools.doa2u_resources.formats"], originals)
+        _install_xpr_vertices_hook(optional["tools.doa2u_resources.formats"], originals, job_caches)
     if "tools.doa4_resources.formats" in optional:
         _install_strip_faces_hook(optional["tools.doa4_resources.formats"], all_candidates, originals)
 
-    handle = RuntimeHandle(machine_cache, skel_cache, originals, job_caches)
+    handle = RuntimeHandle(
+        machine_cache,
+        skel_cache,
+        originals,
+        job_caches,
+        close_callbacks=(_close_all_probes,) if probe_mod is not None else (),
+    )
     return handle

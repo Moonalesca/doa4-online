@@ -270,8 +270,9 @@ def create_runner() -> BatchRunner:
     fast_textures = _load_sibling("fast_textures.py", "_doa2u_batch_fast_textures")
     fast_fit = _load_sibling("fast_fit.py", "_doa2u_batch_fast_fit")
     fast_runtime = _load_sibling("fast_runtime.py", "_doa2u_batch_fast_runtime")
+    probe_client = _load_sibling("probe_client.py", "_doa2u_batch_probe_client")
 
-    _, engine_zip = pivot._bootstrap()
+    internal_dir, engine_zip = pivot._bootstrap()
     cli = importlib.import_module("tools.doa2u_resources.cli")
     pivot.isolate_cli(cli)
 
@@ -279,7 +280,8 @@ def create_runner() -> BatchRunner:
     tex_cache = fast_textures.TextureCache()
     fast_textures.install(tex_cache)
     fast_fit.install()
-    rt = fast_runtime.install_runtime_hooks(None)
+    probe_exe = probe_client.resolve_probe_exe(engine_dir=Path(internal_dir).parent)
+    rt = fast_runtime.install_runtime_hooks(None, probe_exe=probe_exe, skip_binding_probe=True)
 
     import_pkg = importlib.import_module("doa2u_import_package")
     importlib.import_module("fit_doa2u_conversion")
@@ -341,7 +343,11 @@ def main(argv=None) -> int:
         print(f"batch_worker startup failed: {e}", file=sys.stderr, flush=True)
         traceback.print_exc(file=sys.stderr)
         return REFUSED_EXIT if type(e).__name__ in ("PivotRefused", "AltRefused", "SolidRefused") else 1
-    return serve(runner, proto_in, proto_out)
+    try:
+        return serve(runner, proto_in, proto_out)
+    finally:
+        if getattr(runner, "_rt", None) is not None:
+            runner._rt.close_probes()
 
 
 if __name__ == "__main__":

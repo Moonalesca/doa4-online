@@ -3665,5 +3665,202 @@ class FastRuntimeHotspotTests(unittest.TestCase):
         self.assertEqual(events, [("clear_job_caches",), ("set_skel_cache", None), ("clear_job_caches",)])
 
 
+class TestProbeClientAndFastRuntimeV2(unittest.TestCase):
+    """Unit tests for headless ProbeClient, skip_binding_probe, fast_decode_doa2u, and fast_xpr_faces."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="doa2u_probe_test_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_probe_client_binary_rpc_and_restart(self):
+        from tools.doa2u_importer import probe_client
+
+        # Tiny mock probe server speaking the exact DOA4PRB1 binary protocol.
+        mock_srv = Path(self.tmp) / "mock_probe.py"
+        mock_srv.write_text(
+            "import struct, sys\n"
+            "out = sys.stdout.buffer\n"
+            "inp = sys.stdin.buffer\n"
+            "out.write(b'early log line\\n' + b'DOA4PRB1')\n"
+            "out.flush()\n"
+            "while True:\n"
+            "    hdr = inp.read(8)\n"
+            "    if len(hdr) < 8: break\n"
+            "    op, ln = struct.unpack('<II', hdr)\n"
+            "    if op == 0: break\n"
+            "    body = inp.read(ln)\n"
+            "    if op == 1:\n"
+            "        rep = b'SKEL:' + body\n"
+            "    elif op == 2:\n"
+            "        rep = b'PAL:' + body\n"
+            "    else:\n"
+            "        out.write(struct.pack('<II', 1, 3) + b'bad'); out.flush(); continue\n"
+            "    out.write(struct.pack('<II', 0, len(rep)) + rep)\n"
+            "    out.flush()\n",
+            encoding="utf-8",
+        )
+        # Launch via a tiny wrapper script/bat or monkeypatch Popen cmd to use sys.executable.
+        orig_popen = probe_client.subprocess.Popen
+
+        def fake_popen(cmd, **kw):
+            # cmd = [exe, "--costume-probe-server", "--game-root", game_root]
+            return orig_popen([sys.executable, str(mock_srv), *cmd[1:]], **kw)
+
+        probe_client.subprocess.Popen = fake_popen
+        try:
+            client = probe_client.ProbeClient(str(mock_srv), self.tmp)
+            try:
+                self.assertEqual(client.skeleton_batch(b"abc"), b"SKEL:abc")
+                self.assertEqual(client.palette_batch(b"xyz"), b"PAL:xyz")
+                # Force unexpected server death and verify transparent auto-restart.
+                client._proc.kill()
+                client._proc.wait(timeout=5)
+                self.assertEqual(client.palette_batch(b"123"), b"PAL:123")
+            finally:
+                client.close()
+        finally:
+            probe_client.subprocess.Popen = orig_popen
+
+    def test_resolve_probe_exe_env_and_sibling(self):
+        from tools.doa2u_importer import probe_client
+
+        exe_name = "dead_or_alive_4.exe" if os.name == "nt" else "dead_or_alive_4"
+        game_dir = Path(self.tmp) / "install"
+        engine_dir = game_dir / "doa2u" / "engine"
+        engine_dir.mkdir(parents=True)
+        exe_file = game_dir / exe_name
+        exe_file.write_bytes(b"stub")
+
+        prev = os.environ.pop("DOA4_COSTUME_PROBE_EXE", None)
+        try:
+            got = probe_client.resolve_probe_exe(engine_dir=str(engine_dir))
+            self.assertEqual(os.path.normcase(got), os.path.normcase(str(exe_file.resolve())))
+            os.environ["DOA4_COSTUME_PROBE_EXE"] = str(exe_file)
+            self.assertEqual(
+                os.path.normcase(probe_client.resolve_probe_exe()),
+                os.path.normcase(str(exe_file.resolve())),
+            )
+            os.environ["DOA4_COSTUME_PROBE_EXE"] = str(game_dir / "missing_exe")
+            with self.assertRaises(probe_client.ProbeError):
+                probe_client.resolve_probe_exe()
+        finally:
+            if prev is None:
+                os.environ.pop("DOA4_COSTUME_PROBE_EXE", None)
+            else:
+                os.environ["DOA4_COSTUME_PROBE_EXE"] = prev
+
+    def test_skip_binding_probe_and_lean_hooks(self):
+        from tools.doa2u_importer import fast_runtime
+
+        exec_calls = []
+        verify_calls = []
+        expected_calls = []
+
+        class FakeMachine:
+            pass
+
+        def orig_execute(cmd, log):
+            exec_calls.append((list(map(str, cmd)), str(log)))
+
+        def orig_afs():
+            raise ValueError("missing DOA4CharacterEditor.exe")
+
+        def orig_helper(name, profile):
+            raise ValueError("missing helper " + name)
+
+        def orig_expected(data):
+            expected_calls.append(data)
+            return b"orig", 1, 1
+
+        def orig_verify(pair):
+            verify_calls.append(pair)
+
+        def orig_digest(path):
+            return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+        fake_probe = Path(self.tmp) / "fake_doa4.exe"
+        fake_probe.write_bytes(b"fake-exe")
+
+        cli_mod = types.SimpleNamespace(
+            execute=orig_execute,
+            source_inspection=lambda *a, **kw: None,
+            build=lambda *a, **kw: None,
+            digest=orig_digest,
+            verify=orig_verify,
+        )
+        gv_mod = types.SimpleNamespace(identify=lambda root: {"key": "rev1"}, helper=orig_helper)
+        nb_mod = types.SimpleNamespace(expected=orig_expected)
+        ep_mod = types.SimpleNamespace(afs_command=orig_afs)
+        mods = {
+            "doa2u_native": types.SimpleNamespace(Machine=FakeMachine),
+            "tools.doa2u_resources.cli": cli_mod,
+            "tools.editor_paths": ep_mod,
+            "prepare_doa2u_conversion": types.SimpleNamespace(
+                subprocess=types.SimpleNamespace(run=lambda *a, **kw: None)
+            ),
+            "prepare_doa2u_arm_skeleton": types.SimpleNamespace(main=lambda: None),
+            "tools.character_editor_app.game_version": gv_mod,
+            "tools.doa2u_resources.native_binding": nb_mod,
+        }
+
+        handle = fast_runtime.install_runtime_hooks(
+            None, modules=mods, probe_exe=str(fake_probe), skip_binding_probe=True
+        )
+        try:
+            # Lean afs_command & helper work without legacy binaries on disk.
+            self.assertEqual(ep_mod.afs_command(), ["DOA4CharacterEditor.exe"])
+            self.assertEqual(gv_mod.helper("doa4_costume_probe.exe", {"key": "rev1"}), fake_probe.resolve())
+            self.assertEqual(nb_mod.expected(b"dummy"), (b"", 0, 0))
+            self.assertEqual(expected_calls, [])
+            cli_mod.verify(Path(self.tmp))
+            self.assertEqual(verify_calls, [])
+            # Binding probe execute is skipped and writes RESULT failures=0.
+            log = Path(self.tmp) / "resource-native.log"
+            cli_mod.execute([str(fake_probe), self.tmp, self.tmp, self.tmp], log)
+            self.assertIn("RESULT failures=0", log.read_text(encoding="utf-8"))
+            self.assertEqual(exec_calls, [])
+        finally:
+            handle.restore()
+        self.assertIs(nb_mod.expected, orig_expected)
+        self.assertIs(cli_mod.verify, orig_verify)
+        self.assertIs(gv_mod.helper, orig_helper)
+        self.assertIs(ep_mod.afs_command, orig_afs)
+
+    @unittest.skipUnless(_HAS_NUMPY, "NumPy required for fast_decode_doa2u test")
+    def test_fast_decode_doa2u_xpr_and_cat(self):
+        import numpy as np
+        from tools.doa2u_importer import fast_runtime
+
+        # Synthesize an encrypted XPR and CAT using the exact MT19937 keystream and verify round-trip.
+        key = 0x12345678
+        state = np.empty(624, dtype=np.uint32)
+        s = key
+        state[0] = s
+        for i in range(1, 624):
+            s = (1812433253 * (s ^ (s >> 30)) + i) & 0xFFFFFFFF
+            state[i] = s
+        bg = np.random.MT19937()
+        bg.state = {"bit_generator": "MT19937", "state": {"key": state, "pos": 624}, "has_gauss": 0, "cached_gaussian": 0.0}
+        ks = np.random.Generator(bg).integers(0, 0x100000000, size=16, dtype=np.uint32) + np.uint32(0x31415926)
+
+        plain_body = np.arange(16, dtype="<u4") * np.uint32(0x01020304)
+        enc_body = (plain_body ^ ks).tobytes()
+
+        # XPR: [magic^key, total_len=12+64, hdr2=0] + enc_body
+        enc_xpr = struct.pack("<3I", 0x30525058 ^ key, 12 + 64, 0) + enc_body
+        dec_xpr = fast_runtime.fast_decode_doa2u(enc_xpr, "xpr")
+        self.assertEqual(dec_xpr, struct.pack("<3I", 0x30525058, 12 + 64, 0) + plain_body.tobytes())
+        # Already-decoded XPR returns unchanged.
+        self.assertEqual(fast_runtime.fast_decode_doa2u(dec_xpr, "xpr"), dec_xpr)
+
+        # CAT: [0x20^key, 0, 0, 0, byte_len=64] + enc_body
+        enc_cat = struct.pack("<5I", 0x20 ^ key, 0, 0, 0, 64) + enc_body
+        dec_cat = fast_runtime.fast_decode_doa2u(enc_cat, "cat")
+        self.assertEqual(dec_cat, struct.pack("<5I", 0x20, 0, 0, 0, 64) + plain_body.tobytes())
+        self.assertEqual(fast_runtime.fast_decode_doa2u(dec_cat, "cat"), dec_cat)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
