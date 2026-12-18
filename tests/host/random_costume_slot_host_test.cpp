@@ -588,6 +588,25 @@ int main() {
       CHECK(res[1].team == 1u && res[1].idx == 1u && res[1].saved_button == 2u && res[1].rolled_costume == 2u &&
             res[1].rolled_variant == 0u);
     }
+
+    // 6e. Constrained 1-costume RANDOM resolves before opposing multi-costume RANDOM so they never collide,
+    //     while preserving original slot order in the returned vector.
+    {
+      const std::array<CommittedSlot, 2> slots{{
+          {0, 0, 18, kRandomCostumeSentinel, 0},  // Team 0: Ein ALL (0..7), draw31 would roll 7
+          {1, 0, 18, kRandomCostumeSentinel, 1},  // Team 1: Ein DOA3 (only {7})
+      }};
+      auto owner_for = [](const CommittedSlot& s) -> SlotOwnerInfo {
+        if (s.team == 1u) return {8u, 4u, {}, {7u}};
+        return {8u, 4u, {}, {}};
+      };
+      const auto res = ResolveCommittedRandomSlots(slots, owner_for, []() { return 7u; });
+      CHECK(res.size() == 2u);
+      CHECK(res[0].team == 0u && res[0].idx == 0u && res[0].saved_button == 0u);
+      CHECK(res[1].team == 1u && res[1].idx == 0u && res[1].saved_button == 1u);
+      CHECK(res[1].rolled_costume == 7u);
+      CHECK(res[0].rolled_costume != 7u);
+    }
   }
 
   if (g_failures == 0) {

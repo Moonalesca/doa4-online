@@ -268,6 +268,36 @@ uint32_t Catalog::StepFilteredCostume(int character, uint32_t actual_count, uint
                            uint32_t(fallback_row));
 }
 
+std::optional<uint8_t> Catalog::CommittedRandomClaimedCostume(int character, uint32_t actual_count,
+                                                              Category committed_cat) const {
+  const std::vector<uint8_t> list = FilteredCostumes(character, actual_count, committed_cat);
+  if (list.size() == 1u) return list[0];
+  return std::nullopt;
+}
+
+bool Catalog::IsCostumeClaimedByCommitted(int character, uint8_t costume,
+                                          std::span<const CommittedEntry> opponent_committed) const {
+  if (character < 0 || character >= kCharCount) return false;
+  constexpr uint8_t kRandomSentinel = 0xFEu;
+  for (const CommittedEntry& e : opponent_committed) {
+    if (int(e.character) != character || e.costume == 0xFFu) continue;
+    if (e.costume == costume) return true;
+    if (e.costume == kRandomSentinel) {
+      const std::optional<uint8_t> claimed =
+          CommittedRandomClaimedCostume(character, e.owner_actual_count, e.random_category);
+      if (claimed && *claimed == costume) return true;
+    }
+  }
+  return false;
+}
+
+bool Catalog::IsRandomSlotBlocked(int character, uint32_t actual_count, Category category,
+                                  std::span<const CommittedEntry> opponent_committed) const {
+  const std::vector<uint8_t> list = FilteredCostumes(character, actual_count, category);
+  if (list.size() != 1u) return false;
+  return IsCostumeClaimedByCommitted(character, list[0], opponent_committed);
+}
+
 Catalog BuildCatalogFromApply(const std::array<uint32_t, costumes::kCharCount>& max_before,
                               std::span<const costumes::Applied> applied,
                               std::span<const size_t> applied_rows,

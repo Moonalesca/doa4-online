@@ -1561,6 +1561,83 @@ extern "C" uint32_t doa4_costume_filter_list_count(const uint8_t* base, uint32_t
 
 extern "C" bool doa4_costume_filter_random_enabled() { return RandomCostumeSlotEnabled(); }
 
+static std::vector<doa4::costume_filter::Catalog::CommittedEntry> CollectOpponentCommitted(
+    PPCContext& ctx, uint8_t* base, uint32_t select_struct, int character, uint32_t local_actual_count) {
+  namespace cf = doa4::costume_filter;
+  namespace rcs = doa4::random_costume_slot;
+  namespace sel = doa4::doa2u_select;
+  std::vector<cf::Catalog::CommittedEntry> out;
+  if (character < 0 || character >= int(doa4::costumes::kCharCount)) return out;
+  const bool is_mode3 =
+      gate::InRoom() && Be32Bytes(base, kOnlineWord) != 0 && base[kRoomBase + kRoomModeOffset] == 2u;
+  if (is_mode3) return out;
+
+  const PPCContext saved = ctx;
+  const unsigned csr = _mm_getcsr();
+  ctx.r3.u64 = select_struct;
+  sub_825261B8(ctx, base);
+  const uint8_t my_team = uint8_t(ctx.r3.u32 & 1u);
+  ctx = saved;
+  _mm_setcsr(csr);
+
+  const uint8_t opp_team = uint8_t(1u - my_team);
+  const uint32_t opp_struct = sel::kStructBase + uint32_t(opp_team) * sel::kStructStride;
+  const uint32_t opp_lc = SelectStructListCount(base, opp_struct, uint32_t(character));
+  uint32_t opp_actual = RandomCostumeSlotEnabled() ? rcs::ActualCountFromList(opp_lc) : opp_lc;
+  if (opp_actual == 0u) opp_actual = local_actual_count;
+
+  out.reserve(cf::kTeamMaxSlots);
+  for (uint8_t i = 0; i < uint8_t(cf::kTeamMaxSlots); ++i) {
+    const uint32_t off = uint32_t(opp_team) * uint32_t(cf::kTeamMaxSlots) + uint32_t(i);
+    const uint8_t ch = base[kCommittedCharacters + off];
+    const uint8_t cos = base[kCommittedCostumes + off];
+    if (int(ch) != character || cos == 0xFFu) continue;
+    cf::Catalog::CommittedEntry entry;
+    entry.character = ch;
+    entry.costume = cos;
+    entry.random_category = (cos == rcs::kRandomCostumeSentinel) ? cf::CommittedRandomCategory(opp_team, i)
+                                                                 : cf::Category::kAll;
+    entry.owner_actual_count = opp_actual;
+    out.push_back(entry);
+  }
+  return out;
+}
+
+extern "C" bool doa4_costume_filter_random_blocked(PPCContext& ctx, uint8_t* base, uint32_t select_struct, int player,
+                                                   int character) {
+  namespace cf = doa4::costume_filter;
+  namespace rcs = doa4::random_costume_slot;
+  if (!RandomCostumeSlotEnabled() || player < 0 || player >= cf::kPlayers || character < 0 ||
+      character >= int(doa4::costumes::kCharCount)) {
+    return false;
+  }
+  const uint32_t list_count = SelectStructListCount(base, select_struct, uint32_t(character));
+  const uint32_t actual_count = rcs::ActualCountFromList(list_count);
+  if (actual_count == 0u) return false;
+  cf::Category cat = cf::Category::kAll;
+  if (cf::AnyFilteredCharacters() && doa4_costume_filter_slot_allowed(base, player) &&
+      cf::LiveCatalog().HasMultipleCategories(character, actual_count)) {
+    cf::SyncCharacter(cf::LivePlayers(), player, character);
+    cat = cf::LivePlayers()[size_t(player)].category;
+  }
+  const auto opp = CollectOpponentCommitted(ctx, base, select_struct, character, actual_count);
+  return cf::LiveCatalog().IsRandomSlotBlocked(character, actual_count, cat, opp);
+}
+
+extern "C" bool doa4_costume_filter_costume_confirmed_by_opponent(PPCContext& ctx, uint8_t* base,
+                                                                  uint32_t select_struct, int player, int character,
+                                                                  uint8_t costume) {
+  namespace cf = doa4::costume_filter;
+  namespace rcs = doa4::random_costume_slot;
+  if (player < 0 || player >= cf::kPlayers || character < 0 || character >= int(doa4::costumes::kCharCount)) {
+    return false;
+  }
+  const uint32_t list_count = SelectStructListCount(base, select_struct, uint32_t(character));
+  const uint32_t actual_count = RandomCostumeSlotEnabled() ? rcs::ActualCountFromList(list_count) : list_count;
+  const auto opp = CollectOpponentCommitted(ctx, base, select_struct, character, actual_count);
+  return cf::LiveCatalog().IsCostumeClaimedByCommitted(character, costume, opp);
+}
+
 // Per-character RANDOM costume slot bridge for src/doa4_doa2u_hooks.cpp (sub_82525200 / sub_82525848).
 extern "C" bool doa4_random_costume_is_cursor(const uint8_t* base, uint32_t select_struct, int character, int costume) {
   if (!RandomCostumeSlotEnabled() || character < 0 || character >= int(doa4::costumes::kCharCount) || costume < 0) {
@@ -1836,6 +1913,14 @@ REX_HOOK_RAW(sub_825267D0) {
   if (ch < doa4::costumes::kCharCount && rcs::IsRandomCursor(cand, SelectStructListCount(base, s, ch))) {
     ctx.r3.u64 = 0;
     return;
+  }
+  if (ch < doa4::costumes::kCharCount) {
+    const uint32_t local_actual = rcs::ActualCountFromList(SelectStructListCount(base, s, ch));
+    const auto opp = CollectOpponentCommitted(ctx, base, s, int(ch), local_actual);
+    if (doa4::costume_filter::LiveCatalog().IsCostumeClaimedByCommitted(int(ch), uint8_t(cand), opp)) {
+      ctx.r3.u64 = 1;
+      return;
+    }
   }
   struct SavedCursor {
     uint32_t addr = 0;

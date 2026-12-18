@@ -66,6 +66,8 @@
 #include "generated/default/dead_or_alive_4_funcs.h"
 
 extern "C" bool doa4_costume_filter_slot_allowed(const uint8_t* base, int player);
+extern "C" bool doa4_costume_filter_random_blocked(PPCContext& ctx, uint8_t* base, uint32_t select_struct, int player,
+                                                   int character);
 
 namespace {
 namespace sw = doa4::select_window;
@@ -86,6 +88,7 @@ struct Window {
   uint32_t first = 0, end = 0;
   uint32_t count = 0;      // full costume list count (r25) for IsRandomRow
   bool random_slot = false;
+  bool random_blocked = false;      // 1-costume list whose sole costume is already confirmed by opponent
   bool list = false;                // the rows are the DOA2U second list's
   bool override_highlight = false;  // filtered costume list: highlight uses window.highlight
   uint32_t highlight = 0;           // with `list` or `override_highlight`: the row drawn at alpha 255 / scale 1.0
@@ -208,6 +211,8 @@ uint32_t Begin(PPCContext& __restrict ctx, uint8_t* base, Window& window) {
                           character < doa4::costumes::kCharCount &&
                           doa4_costume_filter_slot_allowed(base, player_idx) &&
                           cf::LiveCatalog().HasMultipleCategories(int(character), actual_count);
+  const bool random_blocked = random_slot && !open && player_idx >= 0 && character < doa4::costumes::kCharCount &&
+                              doa4_costume_filter_random_blocked(ctx, base, select, player_idx, int(character));
   if (can_filter) {
     cf::SyncCharacter(cf::LivePlayers(), player_idx, int(character));
     const cf::Category cat = cf::LivePlayers()[size_t(player_idx)].category;
@@ -224,6 +229,7 @@ uint32_t Begin(PPCContext& __restrict ctx, uint8_t* base, Window& window) {
       window.end = view.end;
       window.count = filtered_count;
       window.random_slot = random_slot;
+      window.random_blocked = random_blocked;
       window.list = false;
       window.override_highlight = true;
       window.highlight = view.highlight;
@@ -242,6 +248,7 @@ uint32_t Begin(PPCContext& __restrict ctx, uint8_t* base, Window& window) {
   window.end = view.end;
   window.count = count;
   window.random_slot = random_slot;
+  window.random_blocked = random_blocked;
   window.list = view.row_is_list;
   window.override_highlight = false;
   window.highlight = view.highlight;
@@ -330,7 +337,11 @@ void DrawRandomText(PPCContext& __restrict ctx, uint8_t* base, uint32_t draw, co
   const float tint = clamp01(LoadFloat(base, kPosition + 16));
   // COS. 1..7 ink is dark charcoal (~RGB 36,36,36) on the bright white/translucent plate. When unfocused (alpha 127),
   // boost text alpha slightly so compositing over the translucent plate matches the baked-in contrast of COS. 2..7.
-  const float text_a = anchor.alpha == 0u ? 0.0f : (anchor.alpha < 255u ? 196.0f : float(anchor.alpha));
+  // Blocked/dimmed rows (alpha < 100) keep their low alpha so both plate and text look clearly disabled.
+  const float text_a = anchor.alpha == 0u
+                           ? 0.0f
+                           : (anchor.alpha < 100u ? float(anchor.alpha)
+                                                  : (anchor.alpha < 255u ? 196.0f : float(anchor.alpha)));
   const uint8_t eff_alpha = uint8_t(text_a * fade_a);
   if (eff_alpha == 0u) return;
   const uint8_t rgb = uint8_t(36.0f * tint);
@@ -381,6 +392,12 @@ void DrawRow(PPCContext& __restrict ctx, uint8_t* base, const Window& window) {
     StoreFloat(base, draw + 24, scale);
     StoreFloat(base, draw + 28, scale);
     rex::memory::store<uint8_t>(base + draw + 32, on ? 255 : 127);
+  }
+  if (window.random_blocked && !window.list) {
+    const float scale = LoadFloat(base, kScaleOff);
+    StoreFloat(base, draw + 24, scale);
+    StoreFloat(base, draw + 28, scale);
+    rex::memory::store<uint8_t>(base + draw + 32, 64);
   }
   if (sw::IsRandomRow(window.random_slot, window.list, costume, window.count)) {
     const float x = LoadFloat(base, kPosition + 0), y = LoadFloat(base, kPosition + 4);

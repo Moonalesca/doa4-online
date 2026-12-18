@@ -105,6 +105,29 @@ struct Catalog {
   uint32_t StepFilteredCostume(int character, uint32_t actual_count, uint32_t unfiltered_list_count,
                                Category category, bool random_slot_enabled, uint32_t current_real, int step,
                                const std::function<bool(uint8_t)>& is_duplicate = {}) const;
+
+  // Snapshot of one opposing team's committed slot for duplicate/exhaustion checks.
+  struct CommittedEntry {
+    uint8_t character = 0xFFu;
+    uint8_t costume = 0xFFu;
+    Category random_category = Category::kAll;
+    uint32_t owner_actual_count = 0u;
+  };
+
+  // When a committed RANDOM (0xFE) slot is restricted to a category that has only 1 real costume,
+  // returns that sole costume index (it is deterministically claimed); otherwise std::nullopt.
+  std::optional<uint8_t> CommittedRandomClaimedCostume(int character, uint32_t actual_count,
+                                                       Category committed_cat) const;
+
+  // True when `costume` for `character` is already confirmed by any entry in `opponent_committed`
+  // (either directly confirmed as `costume`, or deterministically claimed by a 1-costume RANDOM).
+  bool IsCostumeClaimedByCommitted(int character, uint8_t costume,
+                                   std::span<const CommittedEntry> opponent_committed) const;
+
+  // True when `category` for `character` has only 1 real costume and that sole costume is already
+  // confirmed/claimed by an opposing player (so confirming RANDOM cannot avoid a duplicate).
+  bool IsRandomSlotBlocked(int character, uint32_t actual_count, Category category,
+                           std::span<const CommittedEntry> opponent_committed) const;
 };
 
 // Builds a Catalog from startup Apply results (InstallLobbyCostumes).

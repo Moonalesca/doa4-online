@@ -234,12 +234,36 @@ std::vector<ResolvedRandomSlot> ResolveCommittedRandomSlots(
     taken.push_back({s.team, s.character, s.costume});
   }
 
-  std::vector<ResolvedRandomSlot> out;
+  struct PendingRandom {
+    CommittedSlot slot;
+    SlotOwnerInfo info;
+    uint32_t eff_pool = 0;
+  };
+  std::vector<PendingRandom> pending;
   for (const CommittedSlot& s : slots) {
     if (s.character >= kCharCount || s.costume != kRandomCostumeSentinel) continue;
-    const SlotOwnerInfo info = owner_for ? owner_for(s) : SlotOwnerInfo{};
+    SlotOwnerInfo info = owner_for ? owner_for(s) : SlotOwnerInfo{};
+    const uint32_t eff_pool =
+        info.actual_count == 0u
+            ? 0u
+            : (info.allowed_costumes.empty()
+                   ? std::min(info.actual_count, kMaxRealCostumes)
+                   : static_cast<uint32_t>(std::min<size_t>(info.allowed_costumes.size(), kMaxRealCostumes)));
+    pending.push_back({s, std::move(info), eff_pool});
+  }
+
+  std::vector<size_t> order(pending.size());
+  for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    return pending[a].eff_pool < pending[b].eff_pool;
+  });
+
+  std::vector<ResolvedRandomSlot> out(pending.size());
+  for (size_t idx : order) {
+    const CommittedSlot& s = pending[idx].slot;
+    const SlotOwnerInfo& info = pending[idx].info;
     if (info.actual_count == 0) {
-      out.push_back({s.team, s.idx, s.variant, 0, 0});
+      out[idx] = {s.team, s.idx, s.variant, 0, 0};
       continue;
     }
     std::optional<uint8_t> avoid;
@@ -266,7 +290,7 @@ std::vector<ResolvedRandomSlot> ResolveCommittedRandomSlots(
     in.allowed_costumes = info.allowed_costumes;
     const RollResult rolled = RollRandomCostumeAndVariant(in, info.lookup_meta, draw31);
     taken.push_back({s.team, s.character, rolled.costume});
-    out.push_back({s.team, s.idx, s.variant, rolled.costume, rolled.variant});
+    out[idx] = {s.team, s.idx, s.variant, rolled.costume, rolled.variant};
   }
   return out;
 }

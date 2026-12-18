@@ -61,6 +61,11 @@ extern "C" void doa4_random_costume_finish_commit(uint8_t* base, uint32_t select
 extern "C" bool doa4_costume_filter_slot_allowed(const uint8_t* base, int player);
 extern "C" uint32_t doa4_costume_filter_list_count(const uint8_t* base, uint32_t select_struct, int character);
 extern "C" bool doa4_costume_filter_random_enabled();
+extern "C" bool doa4_costume_filter_random_blocked(PPCContext& ctx, uint8_t* base, uint32_t select_struct, int player,
+                                                   int character);
+extern "C" bool doa4_costume_filter_costume_confirmed_by_opponent(PPCContext& ctx, uint8_t* base,
+                                                                  uint32_t select_struct, int player, int character,
+                                                                  uint8_t costume);
 
 namespace swap_lock = doa4::doa2u_swap_lock;
 
@@ -341,7 +346,8 @@ Cursor CursorOf(uint8_t* base, uint32_t s, int player) {
 REX_HOOK_RAW(sub_82525200) {
   const bool doa2u_active = sel::AnyOutfitsOrRemote();
   const bool filter_active = cf::AnyFilteredCharacters();
-  if (!doa2u_active && !filter_active) return __imp__sub_82525200(ctx, base);
+  const bool random_active = doa4_costume_filter_random_enabled();
+  if (!doa2u_active && !filter_active && !random_active) return __imp__sub_82525200(ctx, base);
   const uint32_t s = ctx.r5.u32;
   const int player = sel::PlayerIndex(s);
   const uint64_t r3 = ctx.r3.u64, r4 = ctx.r4.u64, r5 = ctx.r5.u64;
@@ -480,6 +486,48 @@ REX_HOOK_RAW(sub_82525200) {
     }
   }
 
+  // Block confirming when the cursor is on RANDOM for a 1-costume list whose sole costume is already confirmed
+  // by an opposing player, or on a real costume already confirmed by an opposing player (e.g., on an exhausted
+  // 1-costume filtered set). Checked only when a confirm button is pressed and no vertical step occurred.
+  if (player >= 0 && !sel::LivePlayers()[size_t(player)].open) {
+    const uint32_t character = base[s + sel::kCharacterOffset];
+    if (character < doa4::costumes::kCharCount) {
+      const uint32_t pad = base[SelectBe32(base, s + sel::kPadPointerOffset)];
+      const uint32_t pressed = SelectBe32(base, sel::kPadRecords + sel::kPadStride * pad + sel::kPressedOffset);
+      if (sel::ConfirmButton(pressed).has_value()) {
+        const uint64_t saved_lr = ctx.lr;
+        ctx.r3.u64 = SelectBe32(base, s + sel::kPadPointerOffset);
+        sub_82537270(ctx, base);
+        const bool vert_step = ctx.r3.s8 != 0;
+        ctx.r3.u64 = r3;
+        ctx.r4.u64 = r4;
+        ctx.r5.u64 = r5;
+        ctx.lr = saved_lr;
+        if (!vert_step) {
+          const uint8_t cur_real = base[s + sel::kCursorCostumeOffset + character];
+          const bool on_random = doa4_random_costume_is_cursor(base, s, int(character), int(cur_real));
+          const bool blocked =
+              on_random
+                  ? doa4_costume_filter_random_blocked(ctx, base, s, player, int(character))
+                  : doa4_costume_filter_costume_confirmed_by_opponent(ctx, base, s, player, int(character), cur_real);
+          if (blocked) {
+            const uint32_t gain_bits = SelectBe32(base, sel::kSoundGain);
+            float gain = 0.0f;
+            std::memcpy(&gain, &gain_bits, sizeof gain);
+            ctx.r3.u64 = sel::kCloseSound;
+            ctx.f1.f64 = double(gain);
+            sub_82543010(ctx, base);
+            ctx.r3.u64 = r3;
+            ctx.r4.u64 = r4;
+            ctx.r5.u64 = r5;
+            ctx.lr = saved_lr;
+            return;
+          }
+        }
+      }
+    }
+  }
+
   if (!doa2u_active) return __imp__sub_82525200(ctx, base);
   sel::SelectFrame frame;
   frame.player = player;
@@ -541,6 +589,21 @@ REX_HOOK_RAW(sub_82525200) {
   ctx.r4.u64 = r4;
   ctx.r5.u64 = r5;
   ctx.lr = saved_lr;
+  if (step == 0 && sel::ConfirmButton(pressed).has_value() && character < doa4::costumes::kCharCount &&
+      doa4_costume_filter_costume_confirmed_by_opponent(ctx, base, s, frame.player, int(character),
+                                                       uint8_t(opened_costume))) {
+    const uint32_t gain_bits = SelectBe32(base, sel::kSoundGain);
+    float gain = 0.0f;
+    std::memcpy(&gain, &gain_bits, sizeof gain);
+    ctx.r3.u64 = sel::kCloseSound;
+    ctx.f1.f64 = double(gain);
+    sub_82543010(ctx, base);
+    ctx.r3.u64 = r3;
+    ctx.r4.u64 = r4;
+    ctx.r5.u64 = r5;
+    ctx.lr = saved_lr;
+    return;
+  }
   sel::OnOpenList(
       sel::LivePlayers()[size_t(frame.player)], step, pressed, opened_dims ? &*opened_dims : nullptr,
       [&](uint32_t id) {  // sub_82543010(id, gain 1.0), as the original's sounds

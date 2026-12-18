@@ -434,6 +434,71 @@ void TestCursorBelongsToCategoryAndDesyncRecovery() {
   CHECK(cat.CursorBelongsToCategory(5, actual, unfiltered, Category::kDoa3, true, recovered));
 }
 
+void TestSingleCostumeRandomBlockedByOpponent() {
+  // Reproduces Ein with duplicates hidden: DOA4 (0..3), DOA2U (4..6), and a SINGLE DOA3 costume (7).
+  std::array<uint32_t, doa4::costumes::kCharCount> max_before{};
+  max_before[18] = 4;  // Ein: 4 retail DOA4 costumes (0..3)
+
+  std::vector<doa4::library::Entry> list;
+  std::vector<doa4::costumes::Applied> applied;
+  std::vector<size_t> applied_rows;
+  auto add = [&](int ch, const char* src, const char* lbl, uint32_t cos, uint32_t model) {
+    applied_rows.push_back(list.size());
+    list.push_back(MakeEntry(ch, src, lbl));
+    applied.push_back(MakeApplied(uint32_t(ch), cos, model, false));
+  };
+  add(18, "doa2u", "ein01", 4, 20);
+  add(18, "doa2u", "ein02", 5, 21);
+  add(18, "doa2u", "ein03", 6, 22);
+  add(18, "doa3", "ein04", 7, 23);  // Single non-duplicated DOA3 costume
+
+  const Catalog cat = BuildCatalogFromApply(max_before, applied, applied_rows, list);
+  const uint32_t actual = 8u;
+  CHECK(cat.FilteredCostumes(18, actual, Category::kDoa3) == (std::vector<uint8_t>{7u}));
+
+  // 1) CommittedRandomClaimedCostume returns sole costume only for 1-costume sets.
+  CHECK(cat.CommittedRandomClaimedCostume(18, actual, Category::kDoa3) == std::optional<uint8_t>{7u});
+  CHECK(!cat.CommittedRandomClaimedCostume(18, actual, Category::kDoa2u).has_value());
+  CHECK(!cat.CommittedRandomClaimedCostume(18, actual, Category::kAll).has_value());
+
+  // 2) Nobody confirmed yet -> RANDOM is allowed on DOA3.
+  const std::vector<Catalog::CommittedEntry> none{};
+  CHECK(!cat.IsRandomSlotBlocked(18, actual, Category::kDoa3, none));
+  CHECK(!cat.IsCostumeClaimedByCommitted(18, 7u, none));
+
+  // 3) Opponent directly confirmed Ein's sole DOA3 costume (7) -> RANDOM on DOA3 is blocked, ALL/DOA2U still allowed.
+  const std::vector<Catalog::CommittedEntry> opp_direct{{18u, 7u, Category::kAll, actual}};
+  CHECK(cat.IsCostumeClaimedByCommitted(18, 7u, opp_direct));
+  CHECK(!cat.IsCostumeClaimedByCommitted(18, 4u, opp_direct));
+  CHECK(cat.IsRandomSlotBlocked(18, actual, Category::kDoa3, opp_direct));
+  CHECK(!cat.IsRandomSlotBlocked(18, actual, Category::kDoa2u, opp_direct));
+  CHECK(!cat.IsRandomSlotBlocked(18, actual, Category::kAll, opp_direct));
+
+  // 4) Opponent confirmed RANDOM (0xFE) on DOA3 (1 costume) -> claims 7 and blocks P2's RANDOM on DOA3!
+  const std::vector<Catalog::CommittedEntry> opp_doa3_random{
+      {18u, rcs::kRandomCostumeSentinel, Category::kDoa3, actual}};
+  CHECK(cat.IsCostumeClaimedByCommitted(18, 7u, opp_doa3_random));
+  CHECK(!cat.IsCostumeClaimedByCommitted(18, 0u, opp_doa3_random));
+  CHECK(cat.IsRandomSlotBlocked(18, actual, Category::kDoa3, opp_doa3_random));
+  CHECK(!cat.IsRandomSlotBlocked(18, actual, Category::kDoa2u, opp_doa3_random));
+  CHECK(!cat.IsRandomSlotBlocked(18, actual, Category::kAll, opp_doa3_random));
+
+  // 5) Opponent confirmed RANDOM (0xFE) on ALL or DOA2U (multi-costume) -> does NOT block P2's RANDOM on DOA3.
+  const std::vector<Catalog::CommittedEntry> opp_all_random{
+      {18u, rcs::kRandomCostumeSentinel, Category::kAll, actual}};
+  CHECK(!cat.IsCostumeClaimedByCommitted(18, 7u, opp_all_random));
+  CHECK(!cat.IsRandomSlotBlocked(18, actual, Category::kDoa3, opp_all_random));
+
+  // 6) Opponent confirmed a different costume (e.g. DOA4 cos 0) or a different character -> does NOT block DOA3 RANDOM.
+  const std::vector<Catalog::CommittedEntry> opp_other{
+      {18u, 0u, Category::kAll, actual},
+      {5u, 7u, Category::kAll, 15u},
+      {18u, 0xFFu, Category::kDoa3, actual},  // cancelled slot
+  };
+  CHECK(!cat.IsCostumeClaimedByCommitted(18, 7u, opp_other));
+  CHECK(!cat.IsRandomSlotBlocked(18, actual, Category::kDoa3, opp_other));
+}
+
 }  // namespace
 
 int main() {
@@ -446,6 +511,7 @@ int main() {
   TestOverlayBadgeLayoutAndVisibility();
   TestSelectStructWriteAndCancelRestore();
   TestCursorBelongsToCategoryAndDesyncRecovery();
+  TestSingleCostumeRandomBlockedByOpponent();
 
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
