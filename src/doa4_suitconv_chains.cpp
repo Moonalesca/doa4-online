@@ -320,11 +320,11 @@ std::pair<Vec3, Vec3> BoxOf(std::span<const Vec3> P, const Vec3& origin) {
   return {lo, hi};
 }
 
-std::pair<Vec3, Vec3> HeadBox(const c::Model& m, const Vec3& origin) {
-  if (m.geo.empty()) c::Fail("IndexError: list index out of range");
+std::pair<Vec3, Vec3> HeadBox(const c::Model& m, const Vec3& origin, size_t obj_index) {
+  if (obj_index >= m.geo.size()) c::Fail("IndexError: list index out of range");
   std::vector<Vec3> P;
   const be::Reader r(m.x.data);
-  for (const tpr::Decl& dc : m.geo[0].decls) {  // every decl of object 0
+  for (const tpr::Decl& dc : m.geo[obj_index].decls) {  // every decl of object `obj_index`
     const tpr::DeclElem* pe = nullptr;
     for (const auto& e : dc.elems)
       if (e.a == 0 && e.e == 0 && e.f == 0) {

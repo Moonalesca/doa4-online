@@ -34,7 +34,7 @@ using Bytes = std::shared_ptr<const std::vector<uint8_t>>;
 // The entries one suit reads. The gen pair is null unless the suit has gen_cloth. neck_head_tpr (X040 Task 6) is the DOA4
 // head part the neck cover reads (FixGameEntries() kasAA or ayaAA), null unless the suit's SuitFix row has a neck head; a
 // kX040 conversion of such a suit without it fails at stage "neck_copy". head_fit_doax2_tpr / head_fit_doa4_tpr (X040
-// Task 7b) are rule H2's two heads (FixDiscEntries() vksAA / vcrAA, FixGameEntries() kasAA / criAA),
+// Task 7b) are rule H2's two heads (FixDiscEntries() vksAA / vcrAA / vcoAA, FixGameEntries() kasAA / criAA / hakAA),
 // null unless the suit's SuitFix row has a head_fit; a kX040 conversion of such a suit without them fails at stage
 // "head_fit". kVks's DOA4 head is read again for H2 (the same entry as its neck_head_tpr): no member is shared.
 // hair_x2_cat (X040 Task 8, the LAST member) is rule H3's DOAX2 head .cat (FixDiscEntries()[2], chr 53 vleAA.cat), null

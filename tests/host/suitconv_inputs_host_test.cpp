@@ -222,7 +222,7 @@ static void TestRecipeMatchesPicks() {
         s.design);
   }
   CK(n_port == 5 && n_gen == 2 && n_unstick == 3 && n_fit == 3);  // the sets above are all present among the 58
-  CK(kConverterWord == "proto-2b");  // X040 Task 10c: the 24 extra suits, so proto-2a (34-suit) imports are told to re-import
+  CK(kConverterWord == "proto-2c");  // Kokoro vco_cs_i head_fit ear fix, so proto-2b imports are told to re-import
 }
 
 static void TestEntryTablesComplete() {
@@ -230,7 +230,7 @@ static void TestEntryTablesComplete() {
   const auto disc = DiscEntries();
   const auto game = GameEntries();
   CK(disc.size() == 134);
-  CK(CheckedDiscEntries().size() == 137);
+  CK(CheckedDiscEntries().size() == 138);
   CK(game.size() == 21);
   std::set<std::pair<int, uint32_t>> seen;
   uint64_t bytes = 0;
@@ -294,14 +294,16 @@ static void TestEntryTablesComplete() {
   // the SHA-1s are the ones ledger X040-E40 hashed from the archives.
   const auto fg = FixGameEntries();
   const auto fd = FixDiscEntries();
-  CK(fg.size() == 3 && fd.size() == 3);
+  CK(fg.size() == 4 && fd.size() == 4);
   const EntryRef want_g[] = {{ArcId::kChrthree, 104, 4048896, "a500f93524659c552873126e17c4e7eee66070e4"},
                              {ArcId::kChrthree, 138, 2394112, "e5159b5e1a12a2a8a7d961150006cb38b1719b99"},
-                             {ArcId::kChrthree, 152, 3287040, "64a5378821ee649da9e0926a7bc67cbc644c84b1"}};
+                             {ArcId::kChrthree, 152, 3287040, "64a5378821ee649da9e0926a7bc67cbc644c84b1"},
+                             {ArcId::kChrthree, 164, 7317504, "4d36c87cf6a3d9d621bd87d377717d48b6aba997"}};
   const EntryRef want_d[] = {{ArcId::kChr, 22, 5457920, "05e9c201ea125a18f86b1f9df127c03b14466e39"},
                              {ArcId::kChr, 72, 3971072, "5bb8bdf0e6cad300c1ce7eb0621631fa46a14b09"},
-                             {ArcId::kChr, 53, 582176, "462c810dcc15ccab5bb0cf94408f812db8a90b54"}};
-  for (size_t i = 0; i < 3; ++i) {
+                             {ArcId::kChr, 53, 582176, "462c810dcc15ccab5bb0cf94408f812db8a90b54"},
+                             {ArcId::kChr, 46, 7256064, "0ee76c6a414d6b944110cb08ebb319cf64e8a9db"}};
+  for (size_t i = 0; i < 4; ++i) {
     CKF(i < fg.size() && SameEntry(fg[i], want_g[i]), "fix game entry %zu", i);
     CKF(i < fd.size() && SameEntry(fd[i], want_d[i]), "fix disc entry %zu", i);
   }
@@ -927,8 +929,8 @@ static void TestRealDisc() {
               (unsigned long long)fc.bytes_checked);
   for (const std::string& m : fc.mismatched) std::printf("  mismatched: %s\n", m.c_str());
   CKF(fc.status == InputStatus::kOk && fc.mismatched.empty(), "fix status %d (%s)", int(fc.status), fc.detail.c_str());
-  CK(fn == 3 && FixDiscEntries().size() == 3);
-  CKF(fc.bytes_checked == 5457920u + 3971072u + 582176u, "fix bytes %llu", (unsigned long long)fc.bytes_checked);
+  CK(fn == 4 && FixDiscEntries().size() == 4);
+  CKF(fc.bytes_checked == 5457920u + 3971072u + 582176u + 7256064u, "fix bytes %llu", (unsigned long long)fc.bytes_checked);
 }
 
 static void TestRealGame() {
@@ -964,8 +966,8 @@ static void TestRealGame() {
               (unsigned long long)fc.bytes_checked);
   for (const std::string& m : fc.mismatched) std::printf("  mismatched: %s\n", m.c_str());
   CKF(fc.status == InputStatus::kOk && fc.mismatched.empty(), "fix status %d (%s)", int(fc.status), fc.detail.c_str());
-  CK(fn == 3 && FixGameEntries().size() == 3);
-  CKF(fc.bytes_checked == 4048896u + 2394112u + 3287040u, "fix bytes %llu", (unsigned long long)fc.bytes_checked);
+  CK(fn == 4 && FixGameEntries().size() == 4);
+  CKF(fc.bytes_checked == 4048896u + 2394112u + 3287040u + 7317504u, "fix bytes %llu", (unsigned long long)fc.bytes_checked);
 }
 
 static bool ReadText(const fs::path& p, std::string* out) {
