@@ -144,7 +144,8 @@ def train_args(script, exe, userdata, runs, prof_dir, timeout, cache=None, vsync
         "--arg=--headless=true",
     ]
     if not vsync:
-        cmd.append("--arg=--vsync=false")
+        # Uncap headless training: disable 60 Hz vblank and real-time 48 kHz lockstep audio wait (audio still mixes).
+        cmd += ["--arg=--vsync=false", "--env", "DOA4_NP_FIX=all-audio"]
     cmd += ["--env", f"LLVM_PROFILE_FILE={profile_env(prof_dir, script)}", "--timeout", str(timeout)]
     if cache:
         cmd += ["--cache", cache]

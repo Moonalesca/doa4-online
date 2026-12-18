@@ -4668,12 +4668,14 @@ def test_pgo_recipe_parallel_and_vsync(root):
           f"profile_env: forward-slash per-script LLVM_PROFILE_FILE pattern: {pat!r}")
     args_fast = rc.train_args("tag", "C:/e/dead_or_alive_4.exe", "C:/ud", "C:/runs", prof, 900, "C:/cache", vsync=False)
     check("--arg=--headless=true" in args_fast and "--arg=--vsync=false" in args_fast
+          and "DOA4_NP_FIX=all-audio" in args_fast
           and f"LLVM_PROFILE_FILE={pat}" in args_fast,
-          f"train_args(vsync=False): passes headless, vsync=false, and LLVM_PROFILE_FILE: {args_fast}")
+          f"train_args(vsync=False): passes headless, vsync=false, DOA4_NP_FIX=all-audio, and LLVM_PROFILE_FILE: {args_fast}")
     args_vs = rc.train_args("tag", "C:/e/dead_or_alive_4.exe", "C:/ud", "C:/runs", prof, 900, None, vsync=True)
     check("--arg=--headless=true" in args_vs and "--arg=--vsync=false" not in args_vs
+          and "DOA4_NP_FIX=all-audio" not in args_vs
           and f"LLVM_PROFILE_FILE={pat}" in args_vs,
-          f"train_args(vsync=True): omits --vsync=false, keeps headless and LLVM_PROFILE_FILE: {args_vs}")
+          f"train_args(vsync=True): omits --vsync=false and DOA4_NP_FIX=all-audio, keeps headless and LLVM_PROFILE_FILE: {args_vs}")
     # Parallel train() with a stub np_run.py that sleeps 1.5s per script -> 4 scripts in parallel finish well under 5.0s
     wt = os.path.join(root, "wt")
     stub_run = os.path.join(wt, "tools", "np_run.py")
