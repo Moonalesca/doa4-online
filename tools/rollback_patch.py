@@ -24,8 +24,10 @@ already equal the target's is not rewritten. Last, on success only, <out dir>/ro
 Exit 0 with a last line "patch ok: <counts>", or exit 2 with "patch REFUSED: <why>"; exit 1 is an unexpected exception.
 ROLLBACK_PATCH_EXPECT=<json file> replaces EXPECT (tests only; the first line printed then names it).
 """
+import concurrent.futures
 import json
 import os
+import pickle
 import re
 import sys
 
@@ -611,15 +613,198 @@ def _elide_disable_flush(mlines, olines, marks):
     return elided
 
 
-def patch_recomp(names, data, expect, hooked_subs=None):
+def _patch_one_recomp(args):
+    """Per-file census, masking, and patching worker (picklable for ProcessPoolExecutor)."""
+    n, old, vscr_const_nj, hooked_subs = args
+    n_lf, n_crlf, n_cr = old.count(LF), old.count(CRLF), old.count(CR)
+    if not ((n_lf and n_lf == n_crlf == n_cr) or n_cr == 0):
+        raise Refuse(f"{n}: mixed line endings (LF {n_lf}, CRLF {n_crlf}, CR {n_cr})")
+    m = mask(n, old)
+    local_found = {k: 0 for k in SCALAR_ROWS + ["REX_RAW_ADDR( lines"] + [c[0] for c in CLASSES]}
+    for r in SCALAR_ROWS:
+        local_found[r] = len(ROW_RE[r].findall(m))
+    mlines = m.split(LF)
+    olines = old.split(LF)
+    marks = {}
+    problems = []
+    exempt_stvx = 0
+    devirt_calls = 0
+    spin_fences = 0
+    enable_flush = 0
+    r1_regs = {b"r1"}
+    small_imm_regs = set()
+    ea_is_stack = False
+    labels = {}
+    for i, ml in enumerate(mlines):
+        if ml.startswith(b"DEFINE_REX_FUNC("):
+            r1_regs = {b"r1"}
+            small_imm_regs = set()
+            ea_is_stack = False
+            labels = {}
+        elif ml.startswith(b"loc_"):
+            r1_regs = {b"r1"}
+            small_imm_regs = set()
+            ea_is_stack = False
+            lm = _LABEL_RE.match(ml)
+            if lm:
+                labels[lm.group(1)] = i
+        if b"REX_RAW_ADDR(" not in ml:
+            if vscr_const_nj and (sfm := _SET_FLUSH_NJ_RE.match(ml)):
+                olines[i] = b"\tctx.fpscr.EnableFlushMode();" + sfm.group(1)
+                marks[i] = "enable flush"
+                enable_flush += 1
+                continue
+            if INLINE_CALL_RE.match(ml):
+                olines[i] = olines[i][:1] + INLINE_CALL_PREFIX + olines[i][1:]
+                marks[i] = "inline save/rest"
+                r1_regs = {b"r1"}
+                small_imm_regs = set()
+                ea_is_stack = False
+            elif hooked_subs is not None and (dm := _DIRECT_SUB_CALL_RE.match(ml)):
+                if dm.group(1) not in hooked_subs:
+                    olines[i] = olines[i][:1] + b"__imp__" + olines[i][1:]
+                    marks[i] = "devirt call"
+                    devirt_calls += 1
+                r1_regs = {b"r1"}
+                small_imm_regs = set()
+                ea_is_stack = False
+            elif hooked_subs is not None and (tm := _TAIL_SUB_CALL_RE.match(ml)):
+                if tm.group(1) not in hooked_subs:
+                    idx = olines[i].find(tm.group(1))
+                    olines[i] = olines[i][:idx] + b"__imp__" + olines[i][idx:]
+                    marks[i] = "devirt tail"
+                    devirt_calls += 1
+                r1_regs = {b"r1"}
+                small_imm_regs = set()
+                ea_is_stack = False
+            elif _CALL_LINE_RE.match(ml):
+                r1_regs = {b"r1"}
+                small_imm_regs = set()
+                ea_is_stack = False
+            else:
+                gm = _GOTO_RE.search(ml)
+                if gm and gm.group(1) in labels:
+                    start = labels[gm.group(1)]
+                    body_lines = mlines[start:i + 1]
+                    body = LF.join(body_lines)
+                    if b"--ctr.u64;" not in body and not _SPIN_CALL_RE.search(body):
+                        loads = _SPIN_LOAD_RE.findall(body)
+                        if loads:
+                            written_regs = set()
+                            for bl in body_lines:
+                                wrm = _REG_WRITE_RE.match(bl)
+                                if wrm:
+                                    written_regs.add(wrm.group(1))
+                            if any(not (set(_SPIN_REG_USE_RE.findall(expr)) & written_regs) for expr in loads):
+                                g_txt = b"goto " + gm.group(1) + b";"
+                                pos = olines[i].find(g_txt)
+                                if pos >= 0:
+                                    olines[i] = (
+                                        olines[i][:pos]
+                                        + _SPIN_FENCE_PREFIX
+                                        + g_txt
+                                        + b" }"
+                                        + olines[i][pos + len(g_txt):]
+                                    )
+                                    marks[i] = "spin fence"
+                                    spin_fences += 1
+                rm = _R1_DERIVED_RE.match(ml)
+                if rm:
+                    dst_r, src_r, imm = rm.group(1), rm.group(2), int(rm.group(3))
+                    small_imm_regs.discard(dst_r)
+                    if src_r in r1_regs and -65536 <= imm <= 65536:
+                        r1_regs.add(dst_r)
+                    elif dst_r != b"r1":
+                        r1_regs.discard(dst_r)
+                else:
+                    cm = _R1_COPY_RE.match(ml)
+                    if cm:
+                        dst_r, src_r = cm.group(1), cm.group(2)
+                        if src_r in r1_regs:
+                            r1_regs.add(dst_r)
+                        elif dst_r != b"r1":
+                            r1_regs.discard(dst_r)
+                        if src_r in small_imm_regs:
+                            small_imm_regs.add(dst_r)
+                        else:
+                            small_imm_regs.discard(dst_r)
+                    else:
+                        im = _REG_IMM_RE.match(ml)
+                        if im:
+                            dst_r, imm = im.group(1), int(im.group(2))
+                            if dst_r != b"r1":
+                                r1_regs.discard(dst_r)
+                            if -65536 <= imm <= 65536:
+                                small_imm_regs.add(dst_r)
+                            else:
+                                small_imm_regs.discard(dst_r)
+                        else:
+                            wm = _REG_WRITE_RE.match(ml)
+                            if wm:
+                                dst_r = wm.group(1)
+                                if dst_r != b"r1":
+                                    r1_regs.discard(dst_r)
+                                small_imm_regs.discard(dst_r)
+                            else:
+                                e1 = _EA_ONE_RE.match(ml)
+                                if e1:
+                                    ea_is_stack = e1.group(1) in r1_regs
+                                else:
+                                    e2 = _EA_TWO_RE.match(ml)
+                                    if e2:
+                                        ra, rb = e2.group(1), e2.group(2)
+                                        ea_is_stack = (ra in r1_regs and rb in small_imm_regs) or (
+                                            rb in r1_regs and ra in small_imm_regs
+                                        )
+                                    elif ml.startswith(b"\tea = "):
+                                        ea_is_stack = False
+            continue
+        uses = len(RAW_RE.findall(ml))
+        if uses == 0:
+            continue
+        local_found["REX_RAW_ADDR( lines"] += 1
+        if ml[:1] != TAB or ml[1:2] == TAB:
+            problems.append(f"{n}:{i + 1}: REX_RAW_ADDR( line does not start with exactly one TAB")
+            continue
+        body = ml[1:]
+        hit = [k for k, p, _, _ in CLASSES if body.startswith(p)]
+        if len(hit) != 1:
+            if uses != 1:
+                problems.append(f"{n}:{i + 1}: line holds {uses} uses of REX_RAW_ADDR(")
+            else:
+                problems.append(f"{n}:{i + 1}: REX_RAW_ADDR( line matches {'no class' if not hit else hit}")
+            continue
+        k = hit[0]
+        if uses != USES[k]:
+            problems.append(f"{n}:{i + 1}: line holds {uses} uses of REX_RAW_ADDR( (class {k} expects {USES[k]})")
+            continue
+        local_found[k] += 1
+        if k in INSERT:
+            if k == "store stvx" and ea_is_stack:
+                exempt_stvx += 1
+            else:
+                olines[i] = olines[i][:1] + INSERT[k] + olines[i][1:]
+                marks[i] = k
+        ea_is_stack = False
+    elided_flush = _elide_disable_flush(mlines, olines, marks)
+    out_bytes = LF.join(olines) if marks else old
+    return (n, out_bytes, marks, local_found, problems, exempt_stvx, devirt_calls, spin_fences, enable_flush, elided_flush)
+
+
+def _resolve_jobs(jobs):
+    if jobs is not None:
+        return max(1, int(jobs))
+    env = os.environ.get("ROLLBACK_PATCH_JOBS", "").strip()
+    if env.isdigit() and int(env) >= 1:
+        return int(env)
+    return min(8, os.cpu_count() or 1)
+
+
+def patch_recomp(names, data, expect, hooked_subs=None, jobs=None):
     """Census and in-memory patch of the recomp files; returns ({name: new bytes}, counts)."""
-    for n in names:
-        d = data[n]
-        n_lf, n_crlf, n_cr = d.count(LF), d.count(CRLF), d.count(CR)
-        if not ((n_lf and n_lf == n_crlf == n_cr) or n_cr == 0):
-            raise Refuse(f"{n}: mixed line endings (LF {n_lf}, CRLF {n_crlf}, CR {n_cr})")
-    masked_all = {n: mask(n, data[n]) for n in names}
-    vscr_const_nj = not any(_VSCR_WRITE_RE.search(masked_all[n]) for n in names)
+    # Fast VSCR check: mask() only replaces comments/strings with spaces, so a file without a raw _VSCR_WRITE_RE match
+    # can never match after masking.
+    vscr_const_nj = not any(_VSCR_WRITE_RE.search(data[n]) and _VSCR_WRITE_RE.search(mask(n, data[n])) for n in names)
     found = {k: 0 for k in expect if k != "recomp files"}
     problems = []
     new = {}
@@ -629,172 +814,30 @@ def patch_recomp(names, data, expect, hooked_subs=None):
     spin_fences = 0
     enable_flush = 0
     elided_flush = 0
-    for n in names:
-        old = data[n]
-        m = masked_all[n]
-        for r in SCALAR_ROWS:
-            found[r] += len(ROW_RE[r].findall(m))
-        mlines = m.split(LF)
-        olines = old.split(LF)
-        marks = {}
-        r1_regs = {b"r1"}
-        small_imm_regs = set()
-        ea_is_stack = False
-        labels = {}
-        for i, ml in enumerate(mlines):
-            if ml.startswith(b"DEFINE_REX_FUNC("):
-                r1_regs = {b"r1"}
-                small_imm_regs = set()
-                ea_is_stack = False
-                labels = {}
-            elif ml.startswith(b"loc_"):
-                r1_regs = {b"r1"}
-                small_imm_regs = set()
-                ea_is_stack = False
-                lm = _LABEL_RE.match(ml)
-                if lm:
-                    labels[lm.group(1)] = i
-            if b"REX_RAW_ADDR(" not in ml:
-                if vscr_const_nj and (sfm := _SET_FLUSH_NJ_RE.match(ml)):
-                    olines[i] = b"\tctx.fpscr.EnableFlushMode();" + sfm.group(1)
-                    marks[i] = "enable flush"
-                    enable_flush += 1
-                    continue
-                if INLINE_CALL_RE.match(ml):
-                    olines[i] = olines[i][:1] + INLINE_CALL_PREFIX + olines[i][1:]
-                    marks[i] = "inline save/rest"
-                    r1_regs = {b"r1"}
-                    small_imm_regs = set()
-                    ea_is_stack = False
-                elif hooked_subs is not None and (dm := _DIRECT_SUB_CALL_RE.match(ml)):
-                    if dm.group(1) not in hooked_subs:
-                        olines[i] = olines[i][:1] + b"__imp__" + olines[i][1:]
-                        marks[i] = "devirt call"
-                        devirt_calls += 1
-                    r1_regs = {b"r1"}
-                    small_imm_regs = set()
-                    ea_is_stack = False
-                elif hooked_subs is not None and (tm := _TAIL_SUB_CALL_RE.match(ml)):
-                    if tm.group(1) not in hooked_subs:
-                        idx = olines[i].find(tm.group(1))
-                        olines[i] = olines[i][:idx] + b"__imp__" + olines[i][idx:]
-                        marks[i] = "devirt tail"
-                        devirt_calls += 1
-                    r1_regs = {b"r1"}
-                    small_imm_regs = set()
-                    ea_is_stack = False
-                elif _CALL_LINE_RE.match(ml):
-                    r1_regs = {b"r1"}
-                    small_imm_regs = set()
-                    ea_is_stack = False
-                else:
-                    gm = _GOTO_RE.search(ml)
-                    if gm and gm.group(1) in labels:
-                        start = labels[gm.group(1)]
-                        body_lines = mlines[start:i + 1]
-                        body = LF.join(body_lines)
-                        if b"--ctr.u64;" not in body and not _SPIN_CALL_RE.search(body):
-                            loads = _SPIN_LOAD_RE.findall(body)
-                            if loads:
-                                written_regs = set()
-                                for bl in body_lines:
-                                    wrm = _REG_WRITE_RE.match(bl)
-                                    if wrm:
-                                        written_regs.add(wrm.group(1))
-                                if any(not (set(_SPIN_REG_USE_RE.findall(expr)) & written_regs) for expr in loads):
-                                    g_txt = b"goto " + gm.group(1) + b";"
-                                    pos = olines[i].find(g_txt)
-                                    if pos >= 0:
-                                        olines[i] = (
-                                            olines[i][:pos]
-                                            + _SPIN_FENCE_PREFIX
-                                            + g_txt
-                                            + b" }"
-                                            + olines[i][pos + len(g_txt):]
-                                        )
-                                        marks[i] = "spin fence"
-                                        spin_fences += 1
-                    rm = _R1_DERIVED_RE.match(ml)
-                    if rm:
-                        dst_r, src_r, imm = rm.group(1), rm.group(2), int(rm.group(3))
-                        small_imm_regs.discard(dst_r)
-                        if src_r in r1_regs and -65536 <= imm <= 65536:
-                            r1_regs.add(dst_r)
-                        elif dst_r != b"r1":
-                            r1_regs.discard(dst_r)
-                    else:
-                        cm = _R1_COPY_RE.match(ml)
-                        if cm:
-                            dst_r, src_r = cm.group(1), cm.group(2)
-                            if src_r in r1_regs:
-                                r1_regs.add(dst_r)
-                            elif dst_r != b"r1":
-                                r1_regs.discard(dst_r)
-                            if src_r in small_imm_regs:
-                                small_imm_regs.add(dst_r)
-                            else:
-                                small_imm_regs.discard(dst_r)
-                        else:
-                            im = _REG_IMM_RE.match(ml)
-                            if im:
-                                dst_r, imm = im.group(1), int(im.group(2))
-                                if dst_r != b"r1":
-                                    r1_regs.discard(dst_r)
-                                if -65536 <= imm <= 65536:
-                                    small_imm_regs.add(dst_r)
-                                else:
-                                    small_imm_regs.discard(dst_r)
-                            else:
-                                wm = _REG_WRITE_RE.match(ml)
-                                if wm:
-                                    dst_r = wm.group(1)
-                                    if dst_r != b"r1":
-                                        r1_regs.discard(dst_r)
-                                    small_imm_regs.discard(dst_r)
-                                else:
-                                    e1 = _EA_ONE_RE.match(ml)
-                                    if e1:
-                                        ea_is_stack = e1.group(1) in r1_regs
-                                    else:
-                                        e2 = _EA_TWO_RE.match(ml)
-                                        if e2:
-                                            ra, rb = e2.group(1), e2.group(2)
-                                            ea_is_stack = (ra in r1_regs and rb in small_imm_regs) or (
-                                                rb in r1_regs and ra in small_imm_regs
-                                            )
-                                        elif ml.startswith(b"\tea = "):
-                                            ea_is_stack = False
-                continue
-            uses = len(RAW_RE.findall(ml))
-            if uses == 0:
-                continue
-            found["REX_RAW_ADDR( lines"] += 1
-            if ml[:1] != TAB or ml[1:2] == TAB:
-                problems.append(f"{n}:{i + 1}: REX_RAW_ADDR( line does not start with exactly one TAB")
-                continue
-            body = ml[1:]
-            hit = [k for k, p, _, _ in CLASSES if body.startswith(p)]
-            if len(hit) != 1:
-                if uses != 1:
-                    problems.append(f"{n}:{i + 1}: line holds {uses} uses of REX_RAW_ADDR(")
-                else:
-                    problems.append(f"{n}:{i + 1}: REX_RAW_ADDR( line matches {'no class' if not hit else hit}")
-                continue
-            k = hit[0]
-            if uses != USES[k]:
-                problems.append(f"{n}:{i + 1}: line holds {uses} uses of REX_RAW_ADDR( (class {k} expects {USES[k]})")
-                continue
-            found[k] += 1
-            if k in INSERT:
-                if k == "store stvx" and ea_is_stack:
-                    exempt_stvx += 1
-                else:
-                    olines[i] = olines[i][:1] + INSERT[k] + olines[i][1:]
-                    marks[i] = k
-            ea_is_stack = False
-        elided_flush += _elide_disable_flush(mlines, olines, marks)
-        new[n] = LF.join(olines) if marks else old
+    njobs = _resolve_jobs(jobs)
+    work = [(n, data[n], vscr_const_nj, hooked_subs) for n in names]
+    if njobs > 1 and len(names) >= 8:
+        chunk = max(1, len(names) // (njobs * 4))
+        try:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=njobs) as pool:
+                results = list(pool.map(_patch_one_recomp, work, chunksize=chunk))
+        except (AttributeError, ModuleNotFoundError, OSError, ValueError, pickle.PicklingError):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=njobs) as pool:
+                results = list(pool.map(_patch_one_recomp, work))
+    else:
+        results = [_patch_one_recomp(w) for w in work]
+    for n, out_bytes, marks, local_found, local_problems, ex, dv, sf, ef, el in results:
+        new[n] = out_bytes
         changed[n] = marks
+        for k, v in local_found.items():
+            if k in found:
+                found[k] += v
+        problems.extend(local_problems)
+        exempt_stvx += ex
+        devirt_calls += dv
+        spin_fences += sf
+        enable_flush += ef
+        elided_flush += el
     for r in SCALAR_ROWS + ["REX_RAW_ADDR( lines"]:
         print(f"{r}: expected {expect[r]}, found {found[r]}")
     for r in SCALAR_ROWS + ["REX_RAW_ADDR( lines"]:

@@ -4773,6 +4773,44 @@ def test_pgo_recipe_parallel_and_vsync(root):
     check("signal.SIGTERM" in nr_src, "np_run.py handles SIGTERM on POSIX to kill its detached child process group")
 
 
+def test_ci_scoped_release_defines_and_parallel_rollback_patch(root):
+    """Project 2 Task 1: scope DOA4_RELEASE_* defines to the 5 reading TUs and parallelize rollback_patch.py."""
+    cm = read(os.path.join(REPO, "CMakeLists.txt")).decode("utf-8")
+    # DOA4_RELEASE_PORT_COMMIT must NOT be broadcast to all 266 dead_or_alive_4_common TUs
+    m_common = re.search(r"target_compile_definitions\s*\(\s*dead_or_alive_4_common\b[^)]*DOA4_RELEASE_PORT_COMMIT", cm, re.S)
+    m_loop = re.search(r"foreach\s*\(\s*\w+\s+dead_or_alive_4\s+dead_or_alive_4_common\s*\)\s*target_compile_definitions[^)]*DOA4_RELEASE_PORT_COMMIT", cm, re.S)
+    check(m_common is None and m_loop is None,
+          "CMakeLists.txt: DOA4_RELEASE_PORT_COMMIT is NOT applied globally to all dead_or_alive_4_common TUs")
+    check("set_source_files_properties(" in cm and "src/doa4_doa2u_importer_game.cpp" in cm
+          and "src/doa4_menu.cpp" in cm and "src/doa4_updater.cpp" in cm and "src/net/np_session.cpp" in cm,
+          "CMakeLists.txt: DOA4_RELEASE_* defines scoped via set_source_files_properties to the 4 host TUs")
+    # rollback_patch.py: patch_recomp supports jobs= and serial vs parallel are byte-identical
+    import inspect
+    rp = load("rollback_patch")
+    sig = inspect.signature(rp.patch_recomp)
+    check("jobs" in sig.parameters, f"rollback_patch.patch_recomp accepts jobs parameter: {sig}")
+    if "jobs" in sig.parameters:
+        sample = (
+            b"DEFINE_REX_FUNC(sub_82000000) {\n"
+            b"\tPPCRegister r3{};\n"
+            b"\t__imp__sub_82000004(ctx, base);\n"
+            b"\tsub_82000008(ctx, base);\n"
+            b"\tREX_STORE_U32(ea, r3.u32);\n"
+            b"}\n"
+        )
+        names = [f"dead_or_alive_4_recomp.{i}.cpp" for i in range(12)]
+        data = {n: sample for n in names}
+        expect = {k: 0 for k in rp.SCALAR_ROWS + ["REX_RAW_ADDR( lines"] + [c[0] for c in rp.CLASSES]}
+        expect["recomp files"] = len(names)
+        expect["REX_STORE_U32("] = len(names)
+        new1, cnt1 = rp.patch_recomp(names, data, expect, hooked_subs=set(), jobs=1)
+        new2, cnt2 = rp.patch_recomp(names, data, expect, hooked_subs=set(), jobs=2)
+        check(new1 == new2 and cnt1 == cnt2,
+              f"rollback_patch.patch_recomp: jobs=1 and jobs=2 produce byte-identical outputs and counts: {cnt1} vs {cnt2}")
+        check(all(b"__imp__sub_82000008" in new2[n] for n in names),
+              "rollback_patch.patch_recomp(jobs=2): devirtualized unhooked call in all files")
+
+
 # ---- the Linux job: run_host_tests_posix.py, tests/host/posix_manifest.txt, linux-build.yml -------------------------
 
 RUN_POSIX = os.path.join(TOOLS, "run_host_tests_posix.py")
