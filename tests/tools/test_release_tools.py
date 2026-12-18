@@ -4303,10 +4303,11 @@ def test_pgo_gen_preset(root):
         check(bp is not None and bp.get("configurePreset") == name,
               f"CMakePresets: buildPreset {name} targets {name}: {bp}")
     cm = read(os.path.join(REPO, "CMakeLists.txt")).decode("utf-8")
-    check("/lldltocache:${CMAKE_BINARY_DIR}/lto_cache" in cm,
-          "CMakeLists.txt: Windows ThinLTO cache enabled via /lldltocache:${CMAKE_BINARY_DIR}/lto_cache")
-    check("--thinlto-cache-dir=${CMAKE_BINARY_DIR}/lto_cache" in cm,
-          "CMakeLists.txt: Linux ThinLTO cache enabled via --thinlto-cache-dir=${CMAKE_BINARY_DIR}/lto_cache")
+    check("DOA4_LTO_CACHE_DIR" in cm and "${CMAKE_BINARY_DIR}/lto_cache" in cm
+          and "/lldltocache:${DOA4_LTO_CACHE_DIR}" in cm,
+          "CMakeLists.txt: Windows ThinLTO cache enabled via /lldltocache:${DOA4_LTO_CACHE_DIR}")
+    check("--thinlto-cache-dir=${DOA4_LTO_CACHE_DIR}" in cm,
+          "CMakeLists.txt: Linux ThinLTO cache enabled via --thinlto-cache-dir=${DOA4_LTO_CACHE_DIR}")
     if os.name != "nt":
         return
     root = os.path.realpath(root)
@@ -4809,6 +4810,25 @@ def test_ci_scoped_release_defines_and_parallel_rollback_patch(root):
               f"rollback_patch.patch_recomp: jobs=1 and jobs=2 produce byte-identical outputs and counts: {cnt1} vs {cnt2}")
         check(all(b"__imp__sub_82000008" in new2[n] for n in names),
               "rollback_patch.patch_recomp(jobs=2): devirtualized unhooked call in all files")
+        # Important #3: exercise real CLI ProcessPoolExecutor (Windows spawn pickling under python -I)
+        cli_gen = os.path.join(root, "cli_gen")
+        os.makedirs(cli_gen)
+        for n in names:
+            write(os.path.join(cli_gen, n), sample)
+        write(os.path.join(cli_gen, rp.HEADER), read(os.path.join(REPO, "generated", "default", rp.HEADER)))
+        for o in rp.OTHERS:
+            write(os.path.join(cli_gen, o), b"// stub\n")
+        exp_json = os.path.join(root, "expect.json")
+        write(exp_json, json.dumps(expect).encode("ascii"))
+        o1, o2 = os.path.join(root, "cli_out1"), os.path.join(root, "cli_out2")
+        env_base = dict(os.environ, ROLLBACK_PATCH_EXPECT=exp_json)
+        p1 = subprocess.run([sys.executable, "-I", os.path.join(TOOLS, "rollback_patch.py"), cli_gen, o1],
+                            env=dict(env_base, ROLLBACK_PATCH_JOBS="1"), capture_output=True, text=True, timeout=60)
+        p2 = subprocess.run([sys.executable, "-I", os.path.join(TOOLS, "rollback_patch.py"), cli_gen, o2],
+                            env=dict(env_base, ROLLBACK_PATCH_JOBS="2"), capture_output=True, text=True, timeout=60)
+        check(p1.returncode == 0 and p2.returncode == 0
+              and all(read(os.path.join(o1, n)) == read(os.path.join(o2, n)) for n in names),
+              f"rollback_patch CLI python -I spawn jobs=1 vs jobs=2 byte-identical: rc1={p1.returncode} rc2={p2.returncode}\n{p2.stdout}{p2.stderr}")
 
 
 def test_host_tests_shard_and_lld(root):
@@ -4918,6 +4938,21 @@ def test_netplay_release_ci_speedups(root):
     doc = read(doc_path).decode("utf-8") if os.path.isfile(doc_path) else ""
     check(bool(doc) and "USE_SELF_HOSTED_BUILD" in doc and "22.04" in doc and "2.35" in doc,
           "docs/SELF_HOSTED_RUNNER.md documents USE_SELF_HOSTED_BUILD and Ubuntu 22.04 GLIBC <= 2.35 container")
+    # Critical #1: self-hosted builds clean staging / staging-linux before staging
+    check("Remove-Item -Recurse -Force staging" in wj and "rm -rf staging-linux" in lj,
+          "netplay-release: clears staging / staging-linux before release_stage on persistent self-hosted workspaces")
+    # Critical #2: Linux Docker runner doc chowns /var/cache/doa4-ci to runner
+    check("chown -R runner:runner /var/cache/doa4-ci" in doc,
+          "docs/SELF_HOSTED_RUNNER.md chowns /var/cache/doa4-ci for runner user")
+    # Important #1: self-hosted builds persist DOA4_LTO_CACHE_DIR outside cleaned checkout
+    check("DOA4_LTO_CACHE_DIR" in wj and "DOA4_LTO_CACHE_DIR" in lj,
+          "netplay-release: passes persistent DOA4_LTO_CACHE_DIR on self-hosted runners")
+    # Important #2: ccache hashes PGO profdata via CCACHE_EXTRAFILES
+    check("CCACHE_EXTRAFILES" in wj and "CCACHE_EXTRAFILES" in lj,
+          "netplay-release: sets CCACHE_EXTRAFILES to PGO profdata in build and build-linux")
+    # Important #4: persistent Windows rexglue-sdk resets/cleans replaced symlinks before checkout
+    check("submodule foreach --recursive" in wj and "git -C rexglue-sdk reset --hard" in wj,
+          "netplay-release build: resets/cleans persistent rexglue-sdk checkout before updating SDK commit")
 
 
 # ---- the Linux job: run_host_tests_posix.py, tests/host/posix_manifest.txt, linux-build.yml -------------------------

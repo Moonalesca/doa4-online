@@ -30,6 +30,7 @@ docker run -d --restart unless-stopped --name doa4-linux-runner \
   ubuntu:22.04 bash -lc '
     apt-get update && apt-get install -y sudo curl git ca-certificates
     useradd -m runner && echo "runner ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
+    mkdir -p /var/cache/doa4-ci && chown -R runner:runner /var/cache/doa4-ci
     su - runner -c "
       mkdir -p ~/actions-runner && cd ~/actions-runner
       # Follow GitHub Settings -> Actions -> Runners -> Linux x64 download + ./config.sh --labels doa4

@@ -90,6 +90,9 @@ jobs:
         run: |
           $pin = Get-Content doa4-recomp/netplay_sdk.txt | ConvertFrom-StringData
           if (Test-Path rexglue-sdk/.git) {
+            git -C rexglue-sdk submodule foreach --recursive "git reset --hard && git clean -fdx"
+            git -C rexglue-sdk reset --hard
+            git -C rexglue-sdk clean -fdx
             git -C rexglue-sdk fetch --filter=blob:none origin $pin.commit
           } else {
             Remove-Item -Recurse -Force rexglue-sdk -ErrorAction SilentlyContinue
@@ -181,6 +184,7 @@ jobs:
           CCACHE_MAXSIZE: 4G
           CCACHE_NOHASHDIR: "true"
           DOA4_SELF_HOSTED: ${{ vars.USE_SELF_HOSTED_BUILD == 'true' && '1' || '0' }}
+          DOA4_LTO_CACHE: ${{ vars.USE_SELF_HOSTED_BUILD == 'true' && 'C:/doa4-ci-cache/lto-win' || '' }}
         run: |
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VS=%%i"
           set "DOA4_VSDEVCMD=%VS%\Common7\Tools\VsDevCmd.bat"
@@ -195,6 +199,8 @@ jobs:
           if not "%PGO_RC%"=="0" exit /b 1
           set "PGO_USE="
           for /f "usebackq tokens=1,2,*" %%a in ("%RUNNER_TEMP%\pgo_check.txt") do if "%%a %%b"=="pgo: use" set "PGO_USE= -fprofile-use=%%c -mllvm -static-func-full-module-prefix=false -fmacro-prefix-map=%GITHUB_WORKSPACE:\=/%/doa4-recomp=/doa4 -fmacro-prefix-map=%GITHUB_WORKSPACE:\=/%/rexglue-sdk=/rexglue-sdk"
+          set "CCACHE_EXTRAFILES="
+          for /f "usebackq tokens=1,2,*" %%a in ("%RUNNER_TEMP%\pgo_check.txt") do if "%%a %%b"=="pgo: use" set "CCACHE_EXTRAFILES=%%c"
           set "PGO_USE_LINE="
           findstr /b /l /c:"pgo: use " "%RUNNER_TEMP%\pgo_check.txt" >nul && set "PGO_USE_LINE=1"
           if defined PGO_USE_LINE if not defined PGO_USE echo pgo: use line read but no flag set
@@ -205,8 +211,10 @@ jobs:
           if not defined SDK_COMMIT exit /b 1
           set "CCACHE_CMAKE="
           where ccache >nul 2>&1 && set "CCACHE_CMAKE= -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
+          set "LTO_CMAKE="
+          if defined DOA4_LTO_CACHE set "LTO_CMAKE= -DDOA4_LTO_CACHE_DIR=%DOA4_LTO_CACHE%"
           set "CCACHE_BASEDIR=%GITHUB_WORKSPACE%"
-          cmake --preset win-amd64-release%CCACHE_CMAKE% -DREXSDK_DIR=%GITHUB_WORKSPACE:\=/%/rexglue-sdk -DREXGLUE_SKIP_CODEGEN=ON "-DCMAKE_C_FLAGS=-march=x86-64-v2%PGO_USE%" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2%PGO_USE%" -DDOA4_RELEASE_TAG=${{ needs.preflight.outputs.tag }} -DDOA4_RELEASE_REPO=${{ github.repository }} -DDOA4_RELEASE_CHANNEL=alpha -DDOA4_RPO_RELEASE=ON -DDOA4_RELEASE_PORT_COMMIT=%GITHUB_SHA% -DDOA4_RELEASE_SDK_COMMIT=%SDK_COMMIT%
+          cmake --preset win-amd64-release%CCACHE_CMAKE%%LTO_CMAKE% -DREXSDK_DIR=%GITHUB_WORKSPACE:\=/%/rexglue-sdk -DREXGLUE_SKIP_CODEGEN=ON "-DCMAKE_C_FLAGS=-march=x86-64-v2%PGO_USE%" "-DCMAKE_CXX_FLAGS=-march=x86-64-v2%PGO_USE%" -DDOA4_RELEASE_TAG=${{ needs.preflight.outputs.tag }} -DDOA4_RELEASE_REPO=${{ github.repository }} -DDOA4_RELEASE_CHANNEL=alpha -DDOA4_RPO_RELEASE=ON -DDOA4_RELEASE_PORT_COMMIT=%GITHUB_SHA% -DDOA4_RELEASE_SDK_COMMIT=%SDK_COMMIT%
           if errorlevel 1 exit /b 1
           set "J_ALL=4"
           set "J_RECOMP=2"
@@ -225,6 +233,7 @@ jobs:
       - name: Stage
         shell: pwsh
         run: |
+          Remove-Item -Recurse -Force staging -ErrorAction SilentlyContinue
           $pin = Get-Content doa4-recomp/netplay_sdk.txt | ConvertFrom-StringData
           python -I doa4-recomp/tools/release_stage.py --build doa4-recomp/out/build/win-amd64-release --out staging `
             --tag ${{ needs.preflight.outputs.tag }} --port-commit $env:GITHUB_SHA --sdk-commit $pin.commit
@@ -326,6 +335,7 @@ jobs:
           CCACHE_MAXSIZE: 4G
           CCACHE_NOHASHDIR: "true"
           DOA4_SELF_HOSTED: ${{ vars.USE_SELF_HOSTED_BUILD == 'true' && '1' || '0' }}
+          DOA4_LTO_CACHE: ${{ vars.USE_SELF_HOSTED_BUILD == 'true' && '/var/cache/doa4-ci/lto-linux' || '' }}
         run: |
           commit=$(sed -n 's/^commit=//p' netplay_sdk.txt | tr -d '[:space:]')
           if [ -z "$commit" ]; then echo "netplay_sdk.txt: commit is empty"; exit 1; fi
@@ -336,9 +346,15 @@ jobs:
           if [[ "$pgo_out" == "pgo: use "* ]]; then
             pgo_prof="${pgo_out#pgo: use }"
             PGO_USE=" -fprofile-use=${pgo_prof} -mllvm -static-func-full-module-prefix=false -fmacro-prefix-map=${GITHUB_WORKSPACE}/doa4-recomp=/doa4 -fmacro-prefix-map=${GITHUB_WORKSPACE}/rexglue-sdk=/rexglue-sdk"
+            export CCACHE_EXTRAFILES="${pgo_prof}"
           fi
           export CCACHE_BASEDIR="$GITHUB_WORKSPACE"
-          cmake --preset linux-amd64-release \
+          LTO_ARGS=()
+          if [ -n "${DOA4_LTO_CACHE:-}" ]; then
+            mkdir -p "$DOA4_LTO_CACHE"
+            LTO_ARGS=("-DDOA4_LTO_CACHE_DIR=${DOA4_LTO_CACHE}")
+          fi
+          cmake --preset linux-amd64-release "${LTO_ARGS[@]}" \
             -DCMAKE_C_COMPILER=clang-23 -DCMAKE_CXX_COMPILER=clang++-23 \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             "-DCMAKE_C_FLAGS=-march=x86-64-v2${PGO_USE}" \
@@ -430,6 +446,7 @@ jobs:
           PY
       - name: Stage (Linux)
         run: |
+          rm -rf staging-linux
           commit=$(sed -n 's/^commit=//p' doa4-recomp/netplay_sdk.txt | tr -d '[:space:]')
           python3 -I doa4-recomp/tools/release_stage_linux.py \
             --build doa4-recomp/out/build/linux-amd64-release \
