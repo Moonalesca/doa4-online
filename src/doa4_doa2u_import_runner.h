@@ -94,8 +94,11 @@ class ChildJob {
 
  private:
   ChildJob() = default;
-  void* job_ = nullptr;      // HANDLE
-  void* process_ = nullptr;  // HANDLE
+  void* job_ = nullptr;      // HANDLE (Windows)
+  void* process_ = nullptr;  // HANDLE (Windows)
+  int pid_ = -1;             // pid_t (POSIX)
+  mutable bool reaped_ = false;
+  mutable int exit_code_ = -1;
   std::filesystem::path log_path_;
 };
 

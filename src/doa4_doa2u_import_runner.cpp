@@ -14,7 +14,15 @@
 #endif
 #include <windows.h>
 #else
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
 #include <fstream>
+#include <signal.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "doa4_utf8.h"
 #endif
 
 namespace doa4::doa2u_import {
@@ -270,7 +278,7 @@ std::unique_ptr<ChildJob> ChildJob::Start(const std::filesystem::path& exe, cons
   const std::wstring dir = cwd.wstring();
   const BOOL started =
       CreateProcessW(exe.c_str(), cmdline.data(), nullptr, nullptr, TRUE,
-                     CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
+                     CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
                      nullptr, dir.empty() ? nullptr : dir.c_str(), &si.StartupInfo, &pi);
   const DWORD start_error = GetLastError();
   DeleteProcThreadAttributeList(attrs);
@@ -338,19 +346,162 @@ int ChildJob::active_processes() const {
   return static_cast<int>(info.ActiveProcesses);
 }
 
-#else  // not Windows
+#else  // POSIX (Linux)
 
-std::unique_ptr<ChildJob> ChildJob::Start(const std::filesystem::path&, const std::vector<std::wstring>&,
-                                          const std::filesystem::path&, const std::filesystem::path&,
-                                          std::string* error, bool) {
-  if (error != nullptr) *error = "unsupported";
-  return nullptr;
+namespace {
+
+int CreateLogPosix(const std::filesystem::path& log, std::filesystem::path* created, std::string* error) {
+  std::filesystem::path name = log;
+  for (int n = 1; n <= 99; ++n) {
+    if (n > 1) {
+      name = log;
+      name.replace_filename(log.stem().string() + "-" + std::to_string(n) + log.extension().string());
+    }
+    const std::string p = doa4::Utf8(name);
+    const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+      *created = name;
+      return fd;
+    }
+    if (errno != EEXIST) {
+      *error = "cannot create the log " + p + " (" + std::strerror(errno) + ")";
+      return -1;
+    }
+  }
+  *error = "the log names " + doa4::Utf8(log) + " to " + doa4::Utf8(name) + " all exist";
+  return -1;
 }
-ChildJob::~ChildJob() = default;
-bool ChildJob::running() const { return false; }
-int ChildJob::exit_code() const { return -1; }
-void ChildJob::Kill() {}
-int ChildJob::active_processes() const { return -1; }
+
+std::string WideToUtf8(const std::wstring& w) { return doa4::Utf8(std::filesystem::path(w)); }
+
+}  // namespace
+
+std::unique_ptr<ChildJob> ChildJob::Start(const std::filesystem::path& exe, const std::vector<std::wstring>& args,
+                                          const std::filesystem::path& cwd, const std::filesystem::path& log,
+                                          std::string* error, bool) {
+  std::string scratch;
+  std::string& err = error != nullptr ? *error : scratch;
+
+  std::unique_ptr<ChildJob> job(new ChildJob());
+  const int log_fd = CreateLogPosix(log, &job->log_path_, &err);
+  if (log_fd < 0) return nullptr;
+
+  const int nul_fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+  if (nul_fd < 0) {
+    err = std::string("cannot open /dev/null (") + std::strerror(errno) + ")";
+    ::close(log_fd);
+    return nullptr;
+  }
+
+  const std::string exe_utf8 = doa4::Utf8(exe);
+  const std::string cwd_utf8 = doa4::Utf8(cwd);
+  std::vector<std::string> argv_storage;
+  argv_storage.reserve(args.size() + 1);
+  argv_storage.push_back(exe_utf8);
+  for (const std::wstring& a : args) argv_storage.push_back(WideToUtf8(a));
+  std::vector<char*> argv_ptrs;
+  argv_ptrs.reserve(argv_storage.size() + 1);
+  for (std::string& s : argv_storage) argv_ptrs.push_back(s.data());
+  argv_ptrs.push_back(nullptr);
+
+  // Pipe with O_CLOEXEC to detect immediate execv/chdir failures in the child.
+  int err_pipe[2] = {-1, -1};
+  if (::pipe(err_pipe) == 0) {
+    ::fcntl(err_pipe[0], F_SETFD, FD_CLOEXEC);
+    ::fcntl(err_pipe[1], F_SETFD, FD_CLOEXEC);
+  }
+
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    err = "cannot fork for " + exe_utf8 + " (" + std::strerror(errno) + ")";
+    if (err_pipe[0] >= 0) ::close(err_pipe[0]);
+    if (err_pipe[1] >= 0) ::close(err_pipe[1]);
+    ::close(nul_fd);
+    ::close(log_fd);
+    return nullptr;
+  }
+  if (pid == 0) {
+    if (err_pipe[0] >= 0) ::close(err_pipe[0]);
+    (void)::setpgid(0, 0);
+    if (!cwd_utf8.empty() && ::chdir(cwd_utf8.c_str()) != 0) {
+      const int e = errno;
+      if (err_pipe[1] >= 0) (void)::write(err_pipe[1], &e, sizeof(e));
+      ::_exit(127);
+    }
+    (void)::dup2(nul_fd, STDIN_FILENO);
+    (void)::dup2(log_fd, STDOUT_FILENO);
+    (void)::dup2(log_fd, STDERR_FILENO);
+    ::execv(exe_utf8.c_str(), argv_ptrs.data());
+    const int e = errno;
+    if (err_pipe[1] >= 0) (void)::write(err_pipe[1], &e, sizeof(e));
+    ::_exit(127);
+  }
+
+  (void)::setpgid(pid, pid);
+  ::close(nul_fd);
+  ::close(log_fd);
+  if (err_pipe[1] >= 0) ::close(err_pipe[1]);
+  if (err_pipe[0] >= 0) {
+    int child_errno = 0;
+    const ssize_t got = ::read(err_pipe[0], &child_errno, sizeof(child_errno));
+    ::close(err_pipe[0]);
+    if (got == static_cast<ssize_t>(sizeof(child_errno))) {
+      int st = 0;
+      (void)::waitpid(pid, &st, 0);
+      err = "cannot start " + exe_utf8 + " (" + std::strerror(child_errno) + ")";
+      return nullptr;
+    }
+  }
+  job->pid_ = static_cast<int>(pid);
+  job->reaped_ = false;
+  job->exit_code_ = -1;
+  return job;
+}
+
+ChildJob::~ChildJob() {
+  if (pid_ > 0 && !reaped_) {
+    Kill();
+    int status = 0;
+    while (::waitpid(static_cast<pid_t>(pid_), &status, 0) < 0 && errno == EINTR) {}
+    reaped_ = true;
+  }
+}
+
+bool ChildJob::running() const {
+  if (pid_ <= 0 || reaped_) return false;
+  int status = 0;
+  const pid_t r = ::waitpid(static_cast<pid_t>(pid_), &status, WNOHANG);
+  if (r == 0) return true;
+  reaped_ = true;
+  if (r > 0) {
+    if (WIFEXITED(status)) {
+      exit_code_ = WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+      exit_code_ = 128 + WTERMSIG(status);
+    } else {
+      exit_code_ = -1;
+    }
+  }
+  return false;
+}
+
+int ChildJob::exit_code() const {
+  if (running()) return -1;
+  return exit_code_;
+}
+
+void ChildJob::Kill() {
+  if (pid_ > 0 && !reaped_) {
+    (void)::kill(-static_cast<pid_t>(pid_), SIGKILL);
+    (void)::kill(static_cast<pid_t>(pid_), SIGKILL);
+  }
+}
+
+int ChildJob::active_processes() const {
+  if (pid_ <= 0) return 0;
+  if (running()) return 1;
+  return (::kill(-static_cast<pid_t>(pid_), 0) == 0) ? 1 : 0;
+}
 
 #endif
 

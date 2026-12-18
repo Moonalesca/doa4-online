@@ -83,7 +83,7 @@ static void WriteFile(const fs::path& p, const std::string& bytes) {
 static fs::path MakeExe(const fs::path& root, bool with_python = true, bool with_doa3_entry = true) {
   const fs::path exe = root / "exe";
   fs::create_directories(exe / "doa2u" / "importer");
-  if (with_python) WriteFile(exe / "doa2u" / "engine" / "_internal" / "python" / "python.exe", "MZ");
+  if (with_python) WriteFile(PythonExe(exe), "MZ");
   if (with_doa3_entry) WriteFile(exe / "doa2u" / "importer" / "doa3_importer" / "__main__.py", "# doa3\n");
   return exe;
 }
@@ -95,7 +95,7 @@ static std::string MarkerJson(const std::string& content_id, int library_version
 }
 static void InstallImporter(const fs::path& exe, const std::string& content_id, bool with_doa3_entry = true) {
   WriteFile(exe / "doa2u" / "importer.json", MarkerJson(content_id));
-  WriteFile(exe / "doa2u" / "engine" / "_internal" / "python" / "python.exe", "MZ");
+  WriteFile(PythonExe(exe), "MZ");
   if (with_doa3_entry) WriteFile(exe / "doa2u" / "importer" / "doa3_importer" / "__main__.py", "# doa3\n");
 }
 
@@ -668,7 +668,13 @@ static void TestBuildRequestAndDecideDoa3() {
   g_row = "build_request";
   const fs::path exe = "E:/DOA4 Online", ud = "C:/ud x", game = "D:/game", src = "F:/DOA3", log = "C:/ud x/l.log";
   const JobRequest r = BuildRequest(exe, ud, game, src, log);
+#if defined(_WIN32)
   CHECK(PythonExe(exe) == exe / "doa2u" / "engine" / "_internal" / "python" / "python.exe");
+  const fs::path want_probe = (exe / "dead_or_alive_4.exe").make_preferred();
+#else
+  CHECK(PythonExe(exe) == exe / "doa2u" / "engine" / "_internal" / "python" / "bin" / "python3");
+  const fs::path want_probe = (exe / "dead_or_alive_4").make_preferred();
+#endif
   CHECK(ImporterEntry(exe) == exe / "doa2u" / "importer" / "doa3_importer" / "__main__.py");
   CHECK(r.exe == PythonExe(exe));
   CHECK(r.cwd == exe / "doa2u" / "importer");
@@ -681,6 +687,7 @@ static void TestBuildRequestAndDecideDoa3() {
                                           L"--engine",    (exe / "doa2u" / "engine").wstring(),
                                           L"--game",      game.wstring(),
                                           L"--doa3",      src.wstring(),
+                                          L"--probe-exe", want_probe.wstring(),
                                           L"--from-game", L"--progress"};
   CHECK(r.args == want);
   CHECK(DiscFolder(ud) == ud / "costumes_work" / "doa3-disc");
@@ -1143,7 +1150,7 @@ static void TestSharedDownloadAndExtractCancel() {
   g_row = "download_note_cache";
   {
     Env e = MakeEnv("note_cache");
-    WriteFile(e.exe / "doa2u" / "engine" / "_internal" / "python" / "python.exe", "MZ");
+    WriteFile(PythonExe(e.exe), "MZ");
     Fake f;
     f.pin = pin;
     f.exe_folder = e.exe;

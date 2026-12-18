@@ -20,6 +20,11 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -616,8 +621,51 @@ FolderLock::~FolderLock() {
   CloseHandle(static_cast<HANDLE>(handle_));
 }
 #else
-FolderLock::FolderLock(const fs::path&) : held_(true) {}
-FolderLock::~FolderLock() = default;
+namespace {
+std::string PosixLockPath(const fs::path& exe_folder) {
+  std::error_code ec;
+  fs::path canon = fs::weakly_canonical(exe_folder, ec);
+  std::string id = Utf8((ec || canon.empty()) ? exe_folder : canon);
+  while (id.size() > 1 && id.back() == '/') id.pop_back();
+  uint64_t hash = 14695981039346656037ull;
+  for (const char c : id) {
+    hash ^= static_cast<unsigned char>(c);
+    hash *= 1099511628211ull;
+  }
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string name = "doa4-doa2u-importer-";
+  for (int shift = 60; shift >= 0; shift -= 4) name += kHex[(hash >> shift) & 0xF];
+  name += ".lock";
+  fs::path tmp = fs::temp_directory_path(ec);
+  if (ec || tmp.empty()) tmp = "/tmp";
+  return Utf8(tmp / name);
+}
+}  // namespace
+
+FolderLock::FolderLock(const fs::path& exe_folder) {
+  const std::string p = PosixLockPath(exe_folder);
+  const int fd = ::open(p.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+  if (fd < 0) {
+    create_error_ = static_cast<unsigned long>(errno);
+    return;
+  }
+  if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+    handle_ = reinterpret_cast<void*>(static_cast<intptr_t>(fd + 1));
+    held_ = true;
+  } else {
+    if (errno != EWOULDBLOCK && errno != EAGAIN) {
+      create_error_ = static_cast<unsigned long>(errno);
+    }
+    ::close(fd);
+  }
+}
+
+FolderLock::~FolderLock() {
+  if (!handle_) return;
+  const int fd = static_cast<int>(reinterpret_cast<intptr_t>(handle_)) - 1;
+  if (fd >= 0) ::close(fd);
+  handle_ = nullptr;
+}
 #endif
 
 bool FolderLock::held() const { return held_; }
