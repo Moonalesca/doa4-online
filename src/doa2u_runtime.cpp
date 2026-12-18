@@ -14,6 +14,7 @@
 #include "doa4_sha256.h"
 #include "doa4_doa2u_eyes.h"
 #include "doa4_doa2u_neck.h"
+#include "doa4_doa2u_arms.h"
 #include "doa4_doa2u_portrait.h"
 #include <rex/logging/log_category.h>
 #if defined(_WIN32)
@@ -82,6 +83,7 @@ struct Package {
   std::vector<MaterialRule> materials;
   std::optional<doa2u_eyes::Pivots> eyes;  // DOA4 Online, Task 9: the `eyes` role (D2EYE1), when the entry has one
   std::optional<doa2u_neck::Row> neck;  // DOA2U fix 4: the `neck` role (D2NECK1), when the entry has one
+  std::optional<doa2u_arms::ArmPivots> arms;  // DOA2U/DOA3 draw-time 2-bone arm pivots derived from D2SURF w=16
 };
 std::vector<std::shared_ptr<Package>> packages;
 std::mutex registry_mutex;
@@ -114,9 +116,12 @@ uint64_t eyelash_blend_fixes=0;             // DOA4 Online (issue #63): DOA2U ro
 // player's window under that player's neck mutex alone, holding no other lock, and releases it before any
 // registry_mutex use (fix 4b). The counters are under registry_mutex.
 std::array<doa2u_neck::Window,4> neck_windows;
+std::array<doa2u_arms::Window,4> arm_windows;  // protected by neck_mutexes[p] (same draw window as neck_windows)
 std::array<std::mutex,4> neck_mutexes;
 bool neck_off=false;  // DOA4_DOA2U_NECK_OFF=1, read in InstallPackages before the hooks are set (plan P8)
+bool arms_off=false;  // DOA4_DOA2U_ARMS_OFF=1, read in InstallPackages before the hooks are set
 uint64_t neck_calls=0,neck_corrections=0,neck_model=0,neck_mix=0,neck_tworow=0,neck_table=0,neck_character=0,neck_twoslot=0,neck_idle=0,neck_holder=0,neck_rejections_logged=0;
+uint64_t arm_calls=0,arm_corrections=0,arm_model=0,arm_skipped_match=0,arm_table=0,arm_mix=0,arm_holder=0,arm_idle=0;
 constexpr uint64_t kNeckProgressEvery=600;  // a progress line each time neck_calls crosses a multiple of this (P6)
 #ifdef DOA4_DOA2U_EYE_COUNTERS
 // DOA2U fix 4 (plan P7, Task 5; test builds only, CMake option DOA4_DOA2U_EYE_COUNTERS): the eye hook's counters, one
@@ -807,6 +812,24 @@ doa2u_neck::Words9 neck_words(uint8_t* base,uint32_t palette) {
 void neck_store(uint8_t* base,uint32_t palette,const doa2u_neck::Words9& w) {
   for(uint32_t b=0;b<3;++b)for(uint32_t j=0;j<3;++j)REX_STORE_U32(palette+doa2u_neck::kMovedSlots[b]+doa2u_neck::kRow3+j*4,w[b*3+j]);
 }
+doa2u_arms::BoneWords arm_bone_words(uint8_t* base,uint32_t palette,uint32_t bone) {
+  doa2u_arms::BoneWords w{};
+  const uint32_t at=palette+bone*64u;
+  for(uint32_t k=0;k<16;++k)w[k]=REX_LOAD_U32(at+k*4u);
+  return w;
+}
+doa2u_arms::BankWords arm_words(uint8_t* base,uint32_t palette) {
+  doa2u_arms::BankWords bank{};
+  for(size_t b=0;b<doa2u_arms::kBoneCount;++b)bank[b]=arm_bone_words(base,palette,doa2u_arms::kMovedBones[b]);
+  return bank;
+}
+void arm_store(uint8_t* base,uint32_t palette,const doa2u_arms::BankWords& bank,uint16_t mask) {
+  for(size_t b=0;b<doa2u_arms::kBoneCount;++b) {
+    if((mask&(uint16_t(1u)<<b))==0u)continue;
+    const uint32_t at=palette+doa2u_arms::kMovedBones[b]*64u;
+    for(uint32_t k=0;k<16;++k)REX_STORE_U32(at+k*4u,bank[b][k]);
+  }
+}
 // Bit-wise, never Row == (which calls +0.0 and -0.0 equal; ledger S16).
 bool neck_same_row(const doa2u_neck::Row& a,const doa2u_neck::Row& b) {
   if(a.character!=b.character)return false;
@@ -955,35 +978,44 @@ constexpr std::array<uint32_t,4> kCameraGroups={168,184,400,528},kCameraGroupWor
 // in_box(p) (ruling P4, provisional): the box gate's two terms.
 bool portrait_in_box(uint8_t* base,uint32_t p) { return REX_LOAD_U32(kBoxRecords)!=0 && REX_LOAD_U8(kBoxEnable+p)!=0; }
 void neck_apply(PPCContext& ctx,uint8_t* base) {
-  if(neck_off)return;
+  if(neck_off && arms_off)return;
 #ifdef DOA4_DOA2U_EYE_COUNTERS
   // the owner log (test builds only) in its own try: a throw there writes nothing, never escapes the hook and never
   // skips the apply below
-  try{eye_owner_log(base);}catch(...){}
+  if(!neck_off){try{eye_owner_log(base);}catch(...){}}
 #endif
-  namespace e=doa2u_eyes;namespace n=doa2u_neck;
+  namespace e=doa2u_eyes;namespace n=doa2u_neck;namespace a=doa2u_arms;
   try {
     uint64_t calls=0,corrections=0,model=0,mix=0,tworow=0,table=0,character=0,twoslot=0,rewritten=0,unpaired=0,stale=0,idle=0,holder_count=0;
+    uint64_t a_calls=0,a_corrections=0,a_model=0,a_skipped_match=0,a_table=0,a_mix=0,a_holder=0,a_idle=0;
+    uint64_t a_rewritten=0,a_unpaired=0,a_stale=0;
     PortraitCounts pc;  // DOA2U fix 5: this call's portrait counts (raised, skipped_unkeyed, skipped_fight, zero_row, key_conflict)
     std::array<NeckRejection,4> rejections{};  // at most one per slot
     size_t rejected=0;
     struct Fill { uint32_t player=0,slot=0; };
     std::array<Fill,4> fills{};  // the slots moved, in slot order: one fill each
     size_t filled=0;
+    auto queue_fill=[&](uint32_t p,uint32_t s) {
+      for(size_t i=0;i<filled;++i)if(fills[i].player==p && fills[i].slot==s)return;
+      if(filled<fills.size())fills[filled++]={p,s};
+    };
     {
       std::scoped_lock neck_lock(neck_mutexes[0],neck_mutexes[1],neck_mutexes[2],neck_mutexes[3]);
       struct Candidate { bool on=false; uint32_t player=0; uint8_t character=0xFF; int32_t key=-1; std::optional<n::Row> row[2]; bool doa2u_portrait=false; bool doa3_portrait=false; };
+      struct ArmCandidate { bool on=false; uint32_t player=0; std::optional<a::ArmPivots> pivots[2]; };
       std::array<Candidate,4> slots{};
+      std::array<ArmCandidate,4> arm_slots{};
       // DOA2U fix 5: every player's decision is stamped with this call's frame and cleared (no raise)
       const uint32_t frame=REX_LOAD_U32(kFrameCounter);
-      for(auto& d:portraits)d=Portrait{frame};
+      if(!neck_off)for(auto& d:portraits)d=Portrait{frame};
       // (c) classify the slots
       for(uint32_t s=0;s<e::kEyeOwners;++s) {
         const uint32_t owner=e::kOwnerBase+s*e::kOwnerStride;
         const uint32_t p=REX_LOAD_U8(owner+e::kOwnerPlayer);
         if(p>=e::kPlayers)continue;
-        bool all_pass=true,any_neck=false,all_doa2u=true,all_doa3=true;
+        bool all_pass=true,any_neck=false,any_arms=false,all_doa2u=true,all_doa3=true;
         std::optional<n::Row> row[2];
+        std::optional<a::ArmPivots> arm_pivots[2];
         const Package* first=nullptr;  // fix 5: the first holder's package that passes the test (packages are never freed)
         bool held=false;               // fix 5: a non-null holder (an owner without one names no model: it decides nothing)
         for(uint32_t k=0;k<2;++k) {
@@ -997,8 +1029,19 @@ void neck_apply(PPCContext& ctx,uint8_t* base) {
           if(!portrait::IsDoa2uNames(found->second->package->names))all_doa2u=false;
           if(!portrait::IsDoa3Names(found->second->package->names))all_doa3=false;
           if(found->second->package->neck){row[k]=found->second->package->neck;any_neck=true;}
+          if(found->second->package->arms){arm_pivots[k]=found->second->package->arms;any_arms=true;}
         }
         const bool active=neck_fill_slot(base,p)==s;
+        if(!arms_off && any_arms) {
+          ++a_calls;
+          if(!active)++a_idle;
+          else if(!all_pass)++a_mix;
+          else {
+            arm_slots[s].on=true;arm_slots[s].player=p;
+            arm_slots[s].pivots[0]=arm_pivots[0];arm_slots[s].pivots[1]=arm_pivots[1];
+          }
+        }
+        if(neck_off)continue;
         uint8_t slot_chr=0xFF;
         int32_t slot_key=-1;
         // fix 5 (P7): d2u, the key NN from the package's names, the slot's character byte; only the active slot
@@ -1049,9 +1092,13 @@ void neck_apply(PPCContext& ctx,uint8_t* base) {
       for(uint32_t p=0;p<e::kPlayers;++p) {
         uint32_t named=0,lowest=0;
         for(uint32_t s=0;s<4;++s)if(slots[s].on && slots[s].player==p){if(!named)lowest=s;++named;}
-        if(named<2)continue;
-        ++twoslot;rejections[rejected++]={"twoslot",p,lowest};
-        for(auto& c:slots)if(c.on && c.player==p)c.on=false;
+        if(named>=2) {
+          ++twoslot;rejections[rejected++]={"twoslot",p,lowest};
+          for(auto& c:slots)if(c.on && c.player==p)c.on=false;
+        }
+        uint32_t arm_named=0;
+        for(uint32_t s=0;s<4;++s)if(arm_slots[s].on && arm_slots[s].player==p)++arm_named;
+        if(arm_named>=2)for(auto& ac:arm_slots)if(ac.on && ac.player==p)ac.on=false;
       }
       // (e) the checks, first failing one ends the slot; (f) the move
       for(uint32_t s=0;s<4;++s) {
@@ -1091,15 +1138,66 @@ void neck_apply(PPCContext& ctx,uint8_t* base) {
           decision.decided=true;
           if(decision.r!=0.0f)++pc.raised;else if(!in_box)++pc.skipped_fight;else ++pc.zero_row;
         }
-        fills[filled++]={p,s};
+        queue_fill(p,s);
+      }
+      // (f2) draw-time 2-bone arm proportion solve (DOA2U/DOA3 Ein, Bass, Gen Fu, Bayman, Leon, Hayate, etc.)
+      for(uint32_t s=0;s<4;++s) {
+        const ArmCandidate& ac=arm_slots[s];
+        if(!ac.on)continue;
+        const uint32_t p=ac.player;
+        if(ac.pivots[0] && ac.pivots[1] && !(*ac.pivots[0]==*ac.pivots[1]))continue;
+        const a::ArmPivots& src_piv=ac.pivots[0]?*ac.pivots[0]:*ac.pivots[1];
+        const uint32_t pivots=REX_LOAD_U32(e::kPivotPointers+s*4);
+        if(pivots<e::kImageBegin || pivots>e::kImageEnd-e::kPivotTableBytes){++a_table;continue;}
+        const uint32_t owner=e::kOwnerBase+s*e::kOwnerStride;
+        bool held=true;
+        for(uint32_t k=0;k<2;++k)held=held && REX_LOAD_U32(n::kSlotHolders[k]+s*4)==REX_LOAD_U32(owner+e::kOwnerHolders+k*4);
+        if(!held){++a_holder;continue;}
+        const uint32_t palette=e::kPalettes+p*e::kPaletteStride;
+        a::Window& awin=arm_windows[p];
+        const a::BankWords source_bank=awin.Source(arm_words(base,palette));
+        a::BankWords moved_bank=source_bank;
+        auto load=[&](uint32_t address){e::Matrix m;for(uint32_t i=0;i<16;++i)m[i]=std::bit_cast<float>(REX_LOAD_U32(address+i*4));return m;};
+        auto load_vec3=[&](uint32_t address){a::Vec3 v;for(uint32_t j=0;j<3;++j)v[j]=std::bit_cast<float>(REX_LOAD_U32(address+j*4));return v;};
+        const e::Matrix chest=load(palette+n::kChestSlot);
+        uint16_t moved_mask=0;
+        bool any_model_fail=false;
+        for(size_t side=0;side<2;++side) {
+          if(!src_piv.sides[side].Any())continue;
+          const auto& spec=a::kSides[side];
+          const auto& idx=a::kSideWindowIndices[side];
+          a::SideMatrices live{};
+          for(size_t k=0;k<a::kSideBoneCount;++k)live[k]=a::WordsToMatrix(source_bank[idx[k]]);
+          const a::SideNativePivots d4{load_vec3(pivots+spec.pivot_shoulder),load_vec3(pivots+spec.pivot_elbow),load_vec3(pivots+spec.pivot_wrist)};
+          if(!a::ModelHoldsSide(chest,live,d4)){any_model_fail=true;continue;}
+          a::SideMatrices solved{};
+          if(a::SolveSide(side,chest,live,d4,src_piv.sides[side],solved)) {
+            for(size_t k=0;k<a::kSideBoneCount;++k) {
+              moved_bank[idx[k]]=a::MatrixToWords(solved[k]);
+              moved_mask|=uint16_t(1u<<idx[k]);
+            }
+          }
+        }
+        if(moved_mask!=0u) {
+          arm_store(base,palette,moved_bank,moved_mask);
+          awin.Begin(source_bank,moved_bank,moved_mask);
+          ++a_corrections;
+          queue_fill(p,s);
+        } else if(any_model_fail) {
+          ++a_model;
+        } else {
+          ++a_skipped_match;
+        }
       }
       for(const auto& w:neck_windows){rewritten+=w.rewritten;unpaired+=w.unpaired;stale+=w.stale;}
+      for(const auto& w:arm_windows){a_rewritten+=w.rewritten;a_unpaired+=w.unpaired;a_stale+=w.stale;}
     }
     // the game's fill of every moved slot, no mutex held (A3): the model entries copied before APPLY follow the move
     for(size_t i=0;i<filled;++i)neck_fill(ctx,base,fills[i].player,fills[i].slot);
     // (g) counters under registry_mutex alone; the lines after it is released
-    bool progress=false;
+    bool progress=false,arm_progress=false;
     std::array<uint64_t,10> total{};
+    std::array<uint64_t,8> arm_total{};
     PortraitCounts portrait_total;
     std::array<NeckRejection,4> lines{};
     size_t logged=0;
@@ -1115,6 +1213,11 @@ void neck_apply(PPCContext& ctx,uint8_t* base) {
       neck_idle+=idle;neck_holder+=holder_count;
       progress=before/kNeckProgressEvery!=neck_calls/kNeckProgressEvery;
       total={neck_calls,neck_corrections,neck_model,neck_mix,neck_tworow,neck_table,neck_character,neck_twoslot,neck_idle,neck_holder};
+      const uint64_t a_before=arm_calls,a_corr_before=arm_corrections;
+      arm_calls+=a_calls;arm_corrections+=a_corrections;arm_model+=a_model;arm_skipped_match+=a_skipped_match;
+      arm_table+=a_table;arm_mix+=a_mix;arm_holder+=a_holder;arm_idle+=a_idle;
+      arm_progress=(a_corr_before==0 && arm_corrections>0) || (a_before/kNeckProgressEvery!=arm_calls/kNeckProgressEvery);
+      arm_total={arm_calls,arm_corrections,arm_model,arm_skipped_match,arm_table,arm_mix,arm_holder,arm_idle};
       for(size_t i=0;i<rejected && neck_rejections_logged<3;++i){++neck_rejections_logged;lines[logged++]=rejections[i];}
     }
     for(size_t i=0;i<logged;++i)REXLOG_ERROR("DOA2U neck rejected: {} player={} slot={}",lines[i].kind,lines[i].player,lines[i].slot);
@@ -1126,19 +1229,33 @@ void neck_apply(PPCContext& ctx,uint8_t* base) {
       REXLOG_INFO("DOA2U portrait progress: raised={} skipped_unkeyed={} skipped_fight={} zero_row={} stale={} shared_c={} bad_c={} key_conflict={} late_restore={}",
           t.raised,t.skipped_unkeyed,t.skipped_fight,t.zero_row,t.stale,t.shared_c,t.bad_c,t.key_conflict,t.late_restore);
     }
+    if(arm_progress)
+      REXLOG_INFO("DOA2U arms progress: calls={} corrections={} model={} match={} table={} mix={} holder={} idle={} rewritten={} unpaired={} stale={}",
+          arm_total[0],arm_total[1],arm_total[2],arm_total[3],arm_total[4],arm_total[5],arm_total[6],arm_total[7],a_rewritten,a_unpaired,a_stale);
   }catch(...){neck_error();}
 }
 void neck_restore(PPCContext& ctx,uint8_t* base) {
   (void)ctx;
-  if(neck_off)return;
+  if(neck_off && arms_off)return;
   namespace e=doa2u_eyes;
   try {
     std::scoped_lock neck_lock(neck_mutexes[0],neck_mutexes[1],neck_mutexes[2],neck_mutexes[3]);
     for(uint32_t p=0;p<e::kPlayers;++p) {
-      doa2u_neck::Window& window=neck_windows[p];
-      if(!window.open)continue;  // never End on a closed window: `unpaired` stays 0 (P6)
       const uint32_t palette=e::kPalettes+p*e::kPaletteStride;
-      if(const auto words=window.End(neck_words(base,palette)))neck_store(base,palette,*words);
+      if(!neck_off) {
+        doa2u_neck::Window& window=neck_windows[p];
+        if(window.open) {  // never End on a closed window: `unpaired` stays 0 (P6)
+          if(const auto words=window.End(neck_words(base,palette)))neck_store(base,palette,*words);
+        }
+      }
+      if(!arms_off) {
+        doa2u_arms::Window& awin=arm_windows[p];
+        if(awin.open) {
+          doa2u_arms::BankWords restored{};
+          if(const uint16_t restored_mask=awin.End(arm_words(base,palette),restored))
+            arm_store(base,palette,restored,restored_mask);
+        }
+      }
     }
   }catch(...){neck_error();}
 }
@@ -1477,6 +1594,7 @@ void draw(PPCContext& ctx,uint8_t* base,uint32_t target,uint32_t composed) {
     // Every other object has only the live frame.
     auto reference=physical[found->draw_bone];
     const auto moved=std::find(doa2u_neck::kMovedBones.begin(),doa2u_neck::kMovedBones.end(),found->draw_bone);
+    const auto arm_idx=doa2u_arms::WindowIndexForBone(found->draw_bone);
     if(!neck_off && moved!=doa2u_neck::kMovedBones.end() && bank_address==doa2u_eyes::kPalettes+actor*doa2u_eyes::kPaletteStride) {
       const auto b=size_t(moved-doa2u_neck::kMovedBones.begin());
       std::array<uint32_t,3> row;
@@ -1486,6 +1604,15 @@ void draw(PPCContext& ctx,uint8_t* base,uint32_t target,uint32_t composed) {
       }
       auto bone=local[found->draw_bone];
       for(size_t j=0;j<3;++j) bone[12+j]=std::bit_cast<float>(row[j]);
+      reference=d2::Multiply(root,bone);
+    } else if(!arms_off && arm_idx && bank_address==doa2u_eyes::kPalettes+actor*doa2u_eyes::kPaletteStride) {
+      doa2u_arms::BoneWords bw{};
+      {
+        std::lock_guard lock(neck_mutexes[actor]);
+        bw=arm_windows[actor].GuardBone(*arm_idx,arm_bone_words(base,bank_address,found->draw_bone));
+      }
+      d2::Matrix bone{};
+      for(size_t j=0;j<16;++j) bone[j]=std::bit_cast<float>(bw[j]);
       reference=d2::Multiply(root,bone);
     }
     double difference=0,live_difference=0;
@@ -1660,6 +1787,7 @@ std::shared_ptr<Package> ReadPackage(const doa2u::PackageFiles& files,RoleBytes&
   require(package.surface.objects.size()==count,"source/live object count differs");
   for(size_t i=0;i<count;++i) require(package.surface.objects[i].source_object==package.mapping[i].source &&
       package.surface.objects[i].rest.size()==package.mapping[i].vertices,"source/live mapping differs");
+  package.arms=doa2u_arms::DerivePivots(package.surface);
   if(files.arm_roll){
     const auto& rules=*(roles.arm_roll=read_role(*files.arm_roll,4095,"arm roll","oversized arm roll package"));
     package.arm_roll=d2::ReadArmRoll(rules,package.hash,package.surface);
@@ -1804,6 +1932,7 @@ InstallResult InstallPackages(const std::vector<PackageFiles>& entries) {
     packages.assign(accepted.begin(),accepted.end());
     // DOA2U fix 4 (P8, R7): DOA4_DOA2U_NECK_OFF=1 (exactly "1") leaves the neck window inert; the hooks are set either way.
     {const char* off=std::getenv("DOA4_DOA2U_NECK_OFF");neck_off=off && std::string_view(off)=="1";}
+    {const char* off=std::getenv("DOA4_DOA2U_ARMS_OFF");arms_off=off && std::string_view(off)=="1";}
 #ifdef DOA4_DOA2U_PORTRAIT_TEST
     // DOA2U fix 5 (test build only): the override, read once (InstallPackages runs once per process), before the hooks.
     try {
