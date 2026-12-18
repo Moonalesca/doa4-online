@@ -38,23 +38,25 @@ constexpr bool IsLowerHex64(std::string_view s) {
   }
   return true;
 }
+constexpr bool IsValidPinName(std::string_view name, std::string_view cid) {
+  if (name.size() == 31 && name.substr(0, 15) == "DOA2U-importer-" && name.substr(27, 4) == ".zip" &&
+      name.substr(15, 12) == cid.substr(0, 12)) {
+    return true;
+  }
+  if (name.size() == 37 && name.substr(0, 21) == "DOA2U-importer-linux-" && name.substr(33, 4) == ".zip" &&
+      name.substr(21, 12) == cid.substr(0, 12)) {
+    return true;
+  }
+  return false;
+}
 }  // namespace doa4::doa2u_importer::pin_check
 static_assert(doa4::doa2u_importer::pin_check::IsLowerHex64(doa4::doa2u_importer::pin_check::kSha256),
               "doa2u_importer_pin.txt: sha256 must be 64 lower-case hex digits");
 static_assert(doa4::doa2u_importer::pin_check::IsLowerHex64(doa4::doa2u_importer::pin_check::kContentId),
               "doa2u_importer_pin.txt: content_id must be 64 lower-case hex digits");
-static_assert(doa4::doa2u_importer::pin_check::kName.size() == 31,
-              "doa2u_importer_pin.txt: name must be 31 characters (DOA2U-importer-<12 hex>.zip)");
-static_assert(doa4::doa2u_importer::pin_check::kName.substr(0, 15) == "DOA2U-importer-",
-              "doa2u_importer_pin.txt: name must start with DOA2U-importer- (this case)");
-static_assert(doa4::doa2u_importer::pin_check::kName.size() >= 4 &&
-                  doa4::doa2u_importer::pin_check::kName.substr(doa4::doa2u_importer::pin_check::kName.size() - 4) ==
-                      ".zip",
-              "doa2u_importer_pin.txt: name must end with .zip");
-static_assert(doa4::doa2u_importer::pin_check::kName.size() == 31 &&
-                  doa4::doa2u_importer::pin_check::kName.substr(15, 12) ==
-                      doa4::doa2u_importer::pin_check::kContentId.substr(0, 12),
-              "doa2u_importer_pin.txt: name's 12 id characters must be content_id's first 12");
+static_assert(doa4::doa2u_importer::pin_check::IsValidPinName(doa4::doa2u_importer::pin_check::kName,
+                                                              doa4::doa2u_importer::pin_check::kContentId),
+              "doa2u_importer_pin.txt: name must be DOA2U-importer-[linux-]<12 hex of content_id>.zip");
 #endif
 
 namespace doa4::doa2u_importer {

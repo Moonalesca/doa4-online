@@ -67,6 +67,7 @@ progress (the --progress flag passes emit): a callable given one `@` line at a t
   @refused <code> <text>           code = ImportRefused.code (REFUSAL_CODES); always followed by @result failed
 Fields are separated by one space; the text runs to the end of the line. Every other stdout line is plain text.
 """
+import concurrent.futures
 import datetime
 import errno
 import hashlib
@@ -500,38 +501,54 @@ class _Run:
                     done[0] += 1
                     self.at("progress", done[0], total)
             extra["progress"] = one_done
+        pin_pool = None
         if self.from_game:
             extra.update(max_parallel=self.slots(), slot_cap=convert.MAX_SLOTS)
             context = self.reuse_context()
             if context is not None:
+                pin_pool = context.pop("_pin_pool", None)
                 extra["reuse"] = context
-        if self.convert_fn is _DEFAULT_CONVERT and self.convert_fn is convert.convert:
-            for route, chosen in (("editor", editor), ("pivot", pivot)):
-                self.say("converting %d recipes (%s route) into %s"
-                         % (len(chosen), route, os.path.join(self.cache, route)))
-            self.reports = convert.convert_routes(
-                {"editor": editor, "pivot": pivot}, engine_dir=self.engine, cache_root=self.cache,
-                game_dir=self.game, doa2u_dir=self.doa2u, source_executable=self.xbe, expected=self.expected,
-                left_out=left_out, alternate_assets=alternates, solid_assets=solids, **extra)
-        else:
-            for route, chosen in (("editor", editor), ("pivot", pivot)):
-                self.say("converting %d recipes (%s route) into %s"
-                         % (len(chosen), route, os.path.join(self.cache, route)))
-                self.reports[route] = self.convert_fn(
-                    chosen, engine_dir=self.engine, cache_dir=os.path.join(self.cache, route), game_dir=self.game,
-                    doa2u_dir=self.doa2u, source_executable=self.xbe, expected=self.expected, left_out=left_out,
-                    route=route, alternate_assets=alternates, solid_assets=solids, **extra)
+        try:
+            if self.convert_fn is _DEFAULT_CONVERT and self.convert_fn is convert.convert:
+                for route, chosen in (("editor", editor), ("pivot", pivot)):
+                    self.say("converting %d recipes (%s route) into %s"
+                             % (len(chosen), route, os.path.join(self.cache, route)))
+                self.reports = convert.convert_routes(
+                    {"editor": editor, "pivot": pivot}, engine_dir=self.engine, cache_root=self.cache,
+                    game_dir=self.game, doa2u_dir=self.doa2u, source_executable=self.xbe, expected=self.expected,
+                    left_out=left_out, alternate_assets=alternates, solid_assets=solids, **extra)
+            else:
+                for route, chosen in (("editor", editor), ("pivot", pivot)):
+                    self.say("converting %d recipes (%s route) into %s"
+                             % (len(chosen), route, os.path.join(self.cache, route)))
+                    self.reports[route] = self.convert_fn(
+                        chosen, engine_dir=self.engine, cache_dir=os.path.join(self.cache, route), game_dir=self.game,
+                        doa2u_dir=self.doa2u, source_executable=self.xbe, expected=self.expected, left_out=left_out,
+                        route=route, alternate_assets=alternates, solid_assets=solids, **extra)
+        finally:
+            if pin_pool is not None:
+                pin_pool.shutdown(wait=True)
 
     def reuse_context(self):
         """One-pick Task 2 (R1, R2), --from-game only: the key inputs, read once for the run and shared by both convert
-        calls (so each pinned file is hashed once per run), and the store at <ud>/costumes_work/doa2u-reuse. An input
-        that cannot be read turns reuse off for this run, with one plain line (cost: a slower import, never a wrong
-        one); None then."""
+        calls (so each pinned file is hashed once per run), and the store at <ud>/costumes_work/doa2u-reuse. On a cold
+        run with an empty reuse store, input_pins hashes asynchronously while conversion workers run."""
         root = os.path.join(self.work, REUSE_DIR)
+        store = reuse.Store(root)
+        stat_cache = os.path.join(self.work, "doa2u-pin-cache.json")
         try:
             version = int(load_data("version.json")["conversion_version"])
             engine = {"_internal": reuse.engine_fingerprint(self.engine)}   # after the templates are derived
-            pins = reuse.input_pins(self.xbe, self.game, sources.resolve_doa2u_folder(self.doa2u))
+            afs_folder = sources.resolve_doa2u_folder(self.doa2u)
+            if (self.convert_fn is _DEFAULT_CONVERT and self.convert_fn is convert.convert
+                    and store.is_empty()):
+                pin_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                fut = pin_pool.submit(reuse.input_pins, self.xbe, self.game, afs_folder, stat_cache_path=stat_cache)
+                self.reuse_state = root
+                self.say("conversion reuse: %s" % root)
+                return dict(store=store, conversion_version=version, engine_hashes=engine,
+                            input_pins=None, input_pins_future=fut, store_empty=True, _pin_pool=pin_pool)
+            pins = reuse.input_pins(self.xbe, self.game, afs_folder, stat_cache_path=stat_cache)
         except (OSError, ValueError, KeyError, TypeError, ImportRefused) as e:
             why = "%s: %s" % (e.filename, e.strerror) if isinstance(e, OSError) and e.filename else str(e)
             self.reuse_state = "off: " + _one_line(why)
@@ -539,7 +556,7 @@ class _Run:
             return None
         self.reuse_state = root
         self.say("conversion reuse: %s" % root)
-        return dict(store=reuse.Store(root), conversion_version=version, engine_hashes=engine, input_pins=pins)
+        return dict(store=store, conversion_version=version, engine_hashes=engine, input_pins=pins)
 
     def slots(self):
         """convert.slot_count over the machine's readings; a reading that is None or raises gives 1 slot (cost: a

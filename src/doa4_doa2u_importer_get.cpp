@@ -20,6 +20,13 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <cerrno>
+#include <cstdlib>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -616,8 +623,86 @@ FolderLock::~FolderLock() {
   CloseHandle(static_cast<HANDLE>(handle_));
 }
 #else
-FolderLock::FolderLock(const fs::path&) : held_(true) {}
-FolderLock::~FolderLock() = default;
+namespace {
+bool EnsurePrivateLockDir(const fs::path& dir, unsigned long* err_out) {
+  const std::string p = Utf8(dir);
+  if (::mkdir(p.c_str(), 0700) != 0 && errno != EEXIST) {
+    *err_out = static_cast<unsigned long>(errno);
+    return false;
+  }
+  struct stat st {};
+  if (::lstat(p.c_str(), &st) != 0) {
+    *err_out = static_cast<unsigned long>(errno);
+    return false;
+  }
+  if (!S_ISDIR(st.st_mode) || st.st_uid != ::geteuid() || (st.st_mode & 0777) != 0700) {
+    *err_out = static_cast<unsigned long>(EACCES);
+    return false;
+  }
+  return true;
+}
+
+bool PosixLockPath(const fs::path& exe_folder, std::string* out_path, unsigned long* err_out) {
+  std::error_code ec;
+  fs::path canon = fs::weakly_canonical(exe_folder, ec);
+  std::string id = Utf8((ec || canon.empty()) ? exe_folder : canon);
+  while (id.size() > 1 && id.back() == '/') id.pop_back();
+  uint64_t hash = 14695981039346656037ull;
+  for (const char c : id) {
+    hash ^= static_cast<unsigned char>(c);
+    hash *= 1099511628211ull;
+  }
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string name = "doa4-doa2u-importer-";
+  for (int shift = 60; shift >= 0; shift -= 4) name += kHex[(hash >> shift) & 0xF];
+  name += ".lock";
+
+  // Place lock files inside a private 0700 per-user directory (never directly in world-writable /tmp)
+  // to prevent symlink-follow or cross-user DoS attacks while keeping exe_folder untouched.
+  fs::path lock_dir;
+  if (const char* xdg = std::getenv("XDG_RUNTIME_DIR"); xdg != nullptr && xdg[0] != '\0') {
+    fs::path cand = fs::path(xdg) / "doa4-locks";
+    unsigned long xdg_err = 0;
+    if (EnsurePrivateLockDir(cand, &xdg_err)) {
+      lock_dir = cand;
+    }
+  }
+  if (lock_dir.empty()) {
+    fs::path tmp = fs::temp_directory_path(ec);
+    if (ec || tmp.empty()) tmp = "/tmp";
+    lock_dir = tmp / ("doa4-locks-" + std::to_string(static_cast<unsigned long>(::geteuid())));
+    if (!EnsurePrivateLockDir(lock_dir, err_out)) return false;
+  }
+  *out_path = Utf8(lock_dir / name);
+  return true;
+}
+}  // namespace
+
+FolderLock::FolderLock(const fs::path& exe_folder) {
+  std::string p;
+  if (!PosixLockPath(exe_folder, &p, &create_error_)) return;
+  const int fd = ::open(p.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (fd < 0) {
+    create_error_ = static_cast<unsigned long>(errno);
+    return;
+  }
+  if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+    handle_ = reinterpret_cast<void*>(static_cast<intptr_t>(fd + 1));
+    held_ = true;
+  } else {
+    if (errno != EWOULDBLOCK && errno != EAGAIN) {
+      create_error_ = static_cast<unsigned long>(errno);
+    }
+    ::close(fd);
+  }
+}
+
+FolderLock::~FolderLock() {
+  if (!handle_) return;
+  const int fd = static_cast<int>(reinterpret_cast<intptr_t>(handle_)) - 1;
+  if (fd >= 0) ::close(fd);
+  handle_ = nullptr;
+}
 #endif
 
 bool FolderLock::held() const { return held_; }

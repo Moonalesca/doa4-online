@@ -195,7 +195,13 @@ def _bootstrap(output_dir=None):
     if os.environ.get("DOA4_EDITOR_BUNDLE"):
         internal_dir = Path(os.environ["DOA4_EDITOR_BUNDLE"]).resolve()
     else:
-        internal_dir = Path(sys.executable).resolve().parents[1]
+        candidates = []
+        for exe_path in (Path(os.path.abspath(sys.executable)), Path(sys.executable).resolve()):
+            if len(exe_path.parents) >= 2:
+                candidates.append(exe_path.parents[1])
+            if len(exe_path.parents) >= 3:
+                candidates.append(exe_path.parents[2])
+        internal_dir = next((c for c in candidates if (c / "engine.zip").is_file()), candidates[0])
         if not (internal_dir / "engine.zip").is_file():
             raise FileNotFoundError(f"Packaged engine.zip not found next to interpreter: {internal_dir}")
         os.environ["DOA4_EDITOR_BUNDLE"] = str(internal_dir)
@@ -2721,12 +2727,57 @@ def _canonicalize_pair_bytes(xpr_bytes, cat_bytes, pose_mats=None, asset=None):
     return bytes(xb), bytes(cb)
 
 
+_PATH_TABLE_CACHE: dict[str, list[str]] = {}
+_AFS_TOC_CACHE: dict[tuple[str, int, int], list[tuple[int, int]]] = {}
+
+
+def _get_cached_doa3_machine(xbe_path: str):
+    """Return a cached `(Doa3Machine, path_table)` pair for `xbe_path`, reusing `_Doa3MachineShim`."""
+    from doa3_importer.doa3_formats import read_xbe_path_table
+    from doa3_importer.doa3_native import Machine
+
+    xbe_abs = os.path.abspath(xbe_path)
+    inst = _Doa3MachineShim._instance
+    if inst is not None and inst[2] == xbe_abs:
+        machine = inst[0]
+    else:
+        machine = Machine(xbe_abs, build="jp31")
+        ptrs, blocks = _build_dim_table(machine.raw)
+        _Doa3MachineShim._instance = (machine, _MemoryProxy(machine.u, ptrs, blocks), xbe_abs)
+    path_table = _PATH_TABLE_CACHE.get(xbe_abs)
+    if path_table is None:
+        path_table = read_xbe_path_table(machine.raw)
+        _PATH_TABLE_CACHE[xbe_abs] = path_table
+    return machine, path_table
+
+
+def _get_cached_afs_toc(afs_path: str, af) -> list[tuple[int, int]]:
+    st = os.fstat(af.fileno())
+    key = (os.path.normcase(os.path.abspath(afs_path)), st.st_size, st.st_mtime_ns)
+    toc = _AFS_TOC_CACHE.get(key)
+    if toc is not None:
+        return toc
+    hdr = af.read(8)
+    if len(hdr) != 8:
+        raise ValueError(f"Truncated AFS header in {afs_path}")
+    magic, n_afs = struct.unpack("<4sI", hdr)
+    if magic != b"AFS\0":
+        raise ValueError(f"Invalid AFS magic in {afs_path}")
+    if n_afs > 100000:
+        raise ValueError(f"Unreasonable AFS entry count {n_afs} in {afs_path}")
+    toc_raw = af.read(8 * n_afs)
+    if len(toc_raw) != 8 * n_afs:
+        raise ValueError(f"Truncated AFS TOC in {afs_path}")
+    toc = list(struct.iter_unpack("<2I", toc_raw))
+    _AFS_TOC_CACHE[key] = toc
+    return toc
+
+
 def _prepare_doa3_conversion(config_path):
     """Extract, decode, bind, and summarize a DOA3 costume from `loadfile.afs` into `cfg['output']`."""
     from tools.editor_paths import is_build_output
     from doa3_importer import sources
-    from doa3_importer.doa3_formats import Doa3Cat, Doa3Xpr, read_xbe_path_table
-    from doa3_importer.doa3_native import Machine
+    from doa3_importer.doa3_formats import Doa3Cat, Doa3Xpr
 
     cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
     out = Path(cfg["output"]).resolve()
@@ -2736,11 +2787,11 @@ def _prepare_doa3_conversion(config_path):
 
     doa3_root = sources.resolve_doa3_folder(cfg["source_directory"])
     xbe_path = os.path.abspath(os.environ["DOA2U_SOURCE_XBE"])
-    afs_path = os.path.join(doa3_root, sources.AFS_FILE)
+    afs_path = sources._find_entry_ci(doa3_root, sources.AFS_FILE.lower(), preferred=(sources.AFS_FILE,)) or os.path.join(
+        doa3_root, sources.AFS_FILE
+    )
 
-    xbe_bytes = Path(xbe_path).read_bytes()
-    path_table = read_xbe_path_table(xbe_bytes)
-    machine = Machine(xbe_path, build="jp31")
+    machine, path_table = _get_cached_doa3_machine(xbe_path)
 
     identity = machine.costume_resource(cfg["character"], cfg["costume_index"])
     entry_by_kind = {r["kind"]: r for r in identity["resources"]}
@@ -2749,10 +2800,7 @@ def _prepare_doa3_conversion(config_path):
     decoded = {}
     inputs = []
     with open(afs_path, "rb") as af:
-        magic, n_afs = struct.unpack("<4sI", af.read(8))
-        if magic != b"AFS\0":
-            raise ValueError(f"Invalid AFS magic in {afs_path}")
-        toc = [struct.unpack("<2I", af.read(8)) for _ in range(n_afs)]
+        toc = _get_cached_afs_toc(afs_path, af)
         for ext in ("xpr", "cat"):
             res = entry_by_kind[ext]
             entry_idx = res["entry"]

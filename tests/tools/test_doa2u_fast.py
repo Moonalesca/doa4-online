@@ -79,7 +79,7 @@ class Task1EnvAndParallelIOTests(unittest.TestCase):
         self.assertEqual(env["PYTHONUTF8"], "1")
 
     def test_parallel_engine_fingerprint_and_input_pins_match_serial(self):
-        self.assertEqual(reuse.HASH_WORKERS, min(8, os.cpu_count() or 1))
+        self.assertEqual(reuse.HASH_WORKERS, min(16, os.cpu_count() or 1))
         engine = os.path.join(self.tmp, "editor")
         internal = os.path.join(engine, "_internal")
         _put(os.path.join(internal, "package.json"), b'{"format": 1}')
@@ -159,7 +159,7 @@ class Task1EnvAndParallelIOTests(unittest.TestCase):
         self.assertEqual(os.path.basename(cm.exception.filename), "engine.zip")
 
     def test_parallel_library_build_preserves_seams_and_deterministic_errors(self):
-        self.assertEqual(library.IO_WORKERS, min(8, os.cpu_count() or 1))
+        self.assertEqual(library.IO_WORKERS, min(16, os.cpu_count() or 1))
         tl = _load("test_doa2u_library")
 
         def make_plan(name):
@@ -3663,6 +3663,528 @@ class FastRuntimeHotspotTests(unittest.TestCase):
         })
         self.assertEqual(resp_err["exit_code"], 1)
         self.assertEqual(events, [("clear_job_caches",), ("set_skel_cache", None), ("clear_job_caches",)])
+
+
+class TestProbeClientAndFastRuntimeV2(unittest.TestCase):
+    """Unit tests for headless ProbeClient, skip_binding_probe, fast_decode_doa2u, and fast_xpr_faces."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="doa2u_probe_test_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_probe_client_binary_rpc_and_restart(self):
+        from tools.doa2u_importer import probe_client
+
+        # Tiny mock probe server speaking the exact DOA4PRB1 binary protocol.
+        mock_srv = Path(self.tmp) / "mock_probe.py"
+        mock_srv.write_text(
+            "import struct, sys\n"
+            "out = sys.stdout.buffer\n"
+            "inp = sys.stdin.buffer\n"
+            "out.write(b'early log line\\n' + b'DOA4PRB1')\n"
+            "out.flush()\n"
+            "while True:\n"
+            "    hdr = inp.read(8)\n"
+            "    if len(hdr) < 8: break\n"
+            "    op, ln = struct.unpack('<II', hdr)\n"
+            "    if op == 0: break\n"
+            "    body = inp.read(ln)\n"
+            "    if op == 1:\n"
+            "        rep = b'SKEL:' + body\n"
+            "    elif op == 2:\n"
+            "        rep = b'PAL:' + body\n"
+            "    else:\n"
+            "        out.write(struct.pack('<II', 1, 3) + b'bad'); out.flush(); continue\n"
+            "    out.write(struct.pack('<II', 0, len(rep)) + rep)\n"
+            "    out.flush()\n",
+            encoding="utf-8",
+        )
+        # Launch via a tiny wrapper script/bat or monkeypatch Popen cmd to use sys.executable.
+        orig_popen = probe_client.subprocess.Popen
+
+        def fake_popen(cmd, **kw):
+            # cmd = [exe, "--costume-probe-server", "--game-root", game_root]
+            return orig_popen([sys.executable, str(mock_srv), *cmd[1:]], **kw)
+
+        probe_client.subprocess.Popen = fake_popen
+        try:
+            client = probe_client.ProbeClient(str(mock_srv), self.tmp)
+            try:
+                self.assertEqual(client.skeleton_batch(b"abc"), b"SKEL:abc")
+                self.assertEqual(client.palette_batch(b"xyz"), b"PAL:xyz")
+                # Force unexpected server death and verify transparent auto-restart.
+                client._proc.kill()
+                client._proc.wait(timeout=5)
+                self.assertEqual(client.palette_batch(b"123"), b"PAL:123")
+            finally:
+                client.close()
+        finally:
+            probe_client.subprocess.Popen = orig_popen
+
+    def test_resolve_probe_exe_env_and_sibling(self):
+        from tools.doa2u_importer import probe_client
+
+        exe_name = "dead_or_alive_4.exe" if os.name == "nt" else "dead_or_alive_4"
+        game_dir = Path(self.tmp) / "install"
+        engine_dir = game_dir / "doa2u" / "engine"
+        engine_dir.mkdir(parents=True)
+        exe_file = game_dir / exe_name
+        exe_file.write_bytes(b"stub")
+
+        prev = os.environ.pop("DOA4_COSTUME_PROBE_EXE", None)
+        try:
+            got = probe_client.resolve_probe_exe(engine_dir=str(engine_dir))
+            self.assertEqual(os.path.normcase(got), os.path.normcase(str(exe_file.resolve())))
+            os.environ["DOA4_COSTUME_PROBE_EXE"] = str(exe_file)
+            self.assertEqual(
+                os.path.normcase(probe_client.resolve_probe_exe()),
+                os.path.normcase(str(exe_file.resolve())),
+            )
+            os.environ["DOA4_COSTUME_PROBE_EXE"] = str(game_dir / "missing_exe")
+            with self.assertRaises(probe_client.ProbeError):
+                probe_client.resolve_probe_exe()
+        finally:
+            if prev is None:
+                os.environ.pop("DOA4_COSTUME_PROBE_EXE", None)
+            else:
+                os.environ["DOA4_COSTUME_PROBE_EXE"] = prev
+
+    def test_skip_binding_probe_and_lean_hooks(self):
+        from tools.doa2u_importer import fast_runtime
+
+        exec_calls = []
+        verify_calls = []
+        expected_calls = []
+
+        class FakeMachine:
+            pass
+
+        def orig_execute(cmd, log):
+            exec_calls.append((list(map(str, cmd)), str(log)))
+
+        def orig_afs():
+            raise ValueError("missing DOA4CharacterEditor.exe")
+
+        def orig_helper(name, profile):
+            raise ValueError("missing helper " + name)
+
+        def orig_expected(data):
+            expected_calls.append(data)
+            return b"orig", 1, 1
+
+        def orig_verify(pair):
+            verify_calls.append(pair)
+
+        def orig_digest(path):
+            return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+        fake_probe = Path(self.tmp) / "fake_doa4.exe"
+        fake_probe.write_bytes(b"fake-exe")
+
+        cli_mod = types.SimpleNamespace(
+            execute=orig_execute,
+            source_inspection=lambda *a, **kw: None,
+            build=lambda *a, **kw: None,
+            digest=orig_digest,
+            verify=orig_verify,
+        )
+        gv_mod = types.SimpleNamespace(identify=lambda root: {"key": "rev1"}, helper=orig_helper)
+        nb_mod = types.SimpleNamespace(expected=orig_expected)
+        ep_mod = types.SimpleNamespace(afs_command=orig_afs)
+        mods = {
+            "doa2u_native": types.SimpleNamespace(Machine=FakeMachine),
+            "tools.doa2u_resources.cli": cli_mod,
+            "tools.editor_paths": ep_mod,
+            "prepare_doa2u_conversion": types.SimpleNamespace(
+                subprocess=types.SimpleNamespace(run=lambda *a, **kw: None)
+            ),
+            "prepare_doa2u_arm_skeleton": types.SimpleNamespace(main=lambda: None),
+            "tools.character_editor_app.game_version": gv_mod,
+            "tools.doa2u_resources.native_binding": nb_mod,
+        }
+
+        handle = fast_runtime.install_runtime_hooks(
+            None, modules=mods, probe_exe=str(fake_probe), skip_binding_probe=True
+        )
+        try:
+            # Lean afs_command & helper work without legacy binaries on disk.
+            self.assertEqual(ep_mod.afs_command(), ["DOA4CharacterEditor.exe"])
+            self.assertEqual(gv_mod.helper("doa4_costume_probe.exe", {"key": "rev1"}), fake_probe.resolve())
+            self.assertEqual(nb_mod.expected(b"dummy"), (b"", 0, 0))
+            self.assertEqual(expected_calls, [])
+            cli_mod.verify(Path(self.tmp))
+            self.assertEqual(verify_calls, [])
+            # Binding probe execute is skipped and writes RESULT failures=0.
+            log = Path(self.tmp) / "resource-native.log"
+            cli_mod.execute([str(fake_probe), self.tmp, self.tmp, self.tmp], log)
+            self.assertIn("RESULT failures=0", log.read_text(encoding="utf-8"))
+            self.assertEqual(exec_calls, [])
+        finally:
+            handle.restore()
+        self.assertIs(nb_mod.expected, orig_expected)
+        self.assertIs(cli_mod.verify, orig_verify)
+        self.assertIs(gv_mod.helper, orig_helper)
+        self.assertIs(ep_mod.afs_command, orig_afs)
+
+    @unittest.skipUnless(_HAS_NUMPY, "NumPy required for fast_decode_doa2u test")
+    def test_fast_decode_doa2u_xpr_and_cat(self):
+        import numpy as np
+        from tools.doa2u_importer import fast_runtime
+
+        # Synthesize an encrypted XPR and CAT using the exact MT19937 keystream and verify round-trip.
+        key = 0x12345678
+        state = np.empty(624, dtype=np.uint32)
+        s = key
+        state[0] = s
+        for i in range(1, 624):
+            s = (1812433253 * (s ^ (s >> 30)) + i) & 0xFFFFFFFF
+            state[i] = s
+        bg = np.random.MT19937()
+        bg.state = {"bit_generator": "MT19937", "state": {"key": state, "pos": 624}, "has_gauss": 0, "cached_gaussian": 0.0}
+        ks = np.random.Generator(bg).integers(0, 0x100000000, size=16, dtype=np.uint32) + np.uint32(0x31415926)
+
+        plain_body = np.arange(16, dtype="<u4") * np.uint32(0x01020304)
+        enc_body = (plain_body ^ ks).tobytes()
+
+        # XPR: [magic^key, total_len=12+64, hdr2=0] + enc_body
+        enc_xpr = struct.pack("<3I", 0x30525058 ^ key, 12 + 64, 0) + enc_body
+        dec_xpr = fast_runtime.fast_decode_doa2u(enc_xpr, "xpr")
+        self.assertEqual(dec_xpr, struct.pack("<3I", 0x30525058, 12 + 64, 0) + plain_body.tobytes())
+        # Already-decoded XPR returns unchanged.
+        self.assertEqual(fast_runtime.fast_decode_doa2u(dec_xpr, "xpr"), dec_xpr)
+
+        # CAT: [0x20^key, 0, 0, 0, byte_len=64] + enc_body
+        enc_cat = struct.pack("<5I", 0x20 ^ key, 0, 0, 0, 64) + enc_body
+        dec_cat = fast_runtime.fast_decode_doa2u(enc_cat, "cat")
+        self.assertEqual(dec_cat, struct.pack("<5I", 0x20, 0, 0, 0, 64) + plain_body.tobytes())
+        self.assertEqual(fast_runtime.fast_decode_doa2u(dec_cat, "cat"), dec_cat)
+
+    def test_free_ram_linux_meminfo_and_engine_python(self):
+        from tools.doa2u_importer import convert
+
+        meminfo = os.path.join(self.tmp, "meminfo")
+        _put(meminfo, b"MemTotal:       32000000 kB\nMemFree:         2000000 kB\nMemAvailable:   16000000 kB\n")
+        self.assertEqual(convert._free_ram_linux(meminfo), 16000000 * 1024)
+
+        _put(meminfo, b"MemTotal:       32000000 kB\nMemFree:         2000000 kB\nCached:          3000000 kB\nBuffers:          500000 kB\n")
+        self.assertEqual(convert._free_ram_linux(meminfo), 5500000 * 1024)
+
+        _put(meminfo, b"SwapTotal: 0 kB\n")
+        with self.assertRaises(OSError):
+            convert._free_ram_linux(meminfo)
+
+    def test_fast_engine_fingerprint_with_importer_json_and_stat_cache(self):
+        from tools.doa2u_importer import reuse
+
+        doa2u_root = os.path.join(self.tmp, "doa2u")
+        engine = os.path.join(doa2u_root, "engine")
+        internal = os.path.join(engine, "_internal")
+        _put(os.path.join(internal, "package.json"), b'{"v":1}')
+        _put(os.path.join(internal, "engine.zip"), b"ZIPDATA")
+        _put(os.path.join(internal, "data", "model-template.tpr"), b"TPL1")
+        _put(os.path.join(internal, "python", "big_static.bin"), b"X" * 1024)
+        _put(os.path.join(doa2u_root, "importer.json"), json.dumps({"content_id": "a" * 64}).encode("utf-8"))
+
+        hashed = []
+        orig_sha = reuse._sha256
+        try:
+            def spy(p):
+                hashed.append(os.path.basename(p))
+                return orig_sha(p)
+            reuse._sha256 = spy
+            fp1 = reuse.engine_fingerprint(engine)
+        finally:
+            reuse._sha256 = orig_sha
+        self.assertNotIn("big_static.bin", hashed)
+        self.assertIn("engine.zip", hashed)
+        self.assertIn("model-template.tpr", hashed)
+        _put(os.path.join(internal, "data", "model-template.tpr"), b"TPL2")
+        self.assertNotEqual(reuse.engine_fingerprint(engine), fp1)
+
+        xbe = os.path.join(self.tmp, "DOA2.xbe")
+        gdir = os.path.join(self.tmp, "game")
+        adir = os.path.join(self.tmp, "afs")
+        _put(xbe, b"XBE")
+        for f in ("default.xex", "chrone.afs", "chrtwo.afs", "chrthree.afs"):
+            _put(os.path.join(gdir, f), f.encode())
+        for f in ("datadvd.afs", "datahdd.afs", "datahdd2.afs"):
+            _put(os.path.join(adir, f), f.encode())
+        cache_file = os.path.join(self.tmp, ".pin-cache.json")
+        pins1 = reuse.input_pins(xbe, gdir, adir, stat_cache_path=cache_file)
+        calls = []
+        try:
+            reuse._sha256 = lambda p: (calls.append(p), orig_sha(p))[1]
+            pins2 = reuse.input_pins(xbe, gdir, adir, stat_cache_path=cache_file)
+            self.assertEqual(pins1, pins2)
+            self.assertEqual(calls, [])
+            _put(xbe, b"XBE_MODIFIED")
+            pins3 = reuse.input_pins(xbe, gdir, adir, stat_cache_path=cache_file)
+            self.assertNotEqual(pins3["xbe"], pins1["xbe"])
+            self.assertEqual(len(calls), 1)
+        finally:
+            reuse._sha256 = orig_sha
+
+    def test_store_is_empty(self):
+        from tools.doa2u_importer import reuse
+
+        root = os.path.join(self.tmp, "empty_store")
+        st = reuse.Store(root)
+        self.assertTrue(st.is_empty())
+        os.makedirs(os.path.join(root, "not-a-key"))
+        self.assertTrue(st.is_empty())
+        os.makedirs(os.path.join(root, "b" * 64))
+        self.assertFalse(st.is_empty())
+
+    def test_fast_object_info_and_doa4_xpr_cache_and_binding_skip_hooks(self):
+        import math
+        from pathlib import Path
+        import numpy as np
+        from tools.doa2u_importer import fast_runtime
+
+        class FakeReader:
+            def __init__(self, data):
+                self.data = data
+
+            def children(self, off):
+                return [144]
+
+        def put(buf, off, val):
+            struct.pack_into(">I", buf, off, val)
+
+        def section(template, subs, hdr):
+            return bytearray(template[:hdr]) + b"".join(subs)
+
+        def ref_object_info(template, index, vertices, draws, indices, pass_classes=None):
+            r = FakeReader(template)
+            first = r.children(0)[0]
+            subtemplate = template[first : first + 80]
+
+            def bounds(b, offset, points):
+                lo = [min(p[k] for p in points) for k in range(3)]
+                hi = [max(p[k] for p in points) for k in range(3)]
+                center = [(a + c) * 0.5 for a, c in zip(lo, hi)]
+                ext = [(c - a) * 0.5 for a, c in zip(lo, hi)]
+                radius = max(math.sqrt(sum((p[k] - center[k]) ** 2 for k in range(3))) for p in points)
+                struct.pack_into(">12f", b, offset, *center, radius, *center, 1.0, *ext, 0.0)
+
+            subs = []
+            for i, (start, count, _) in enumerate(draws):
+                sub = bytearray(subtemplate)
+                put(sub, 4, i)
+                if pass_classes is not None:
+                    assert pass_classes[i] in (2, 8)
+                    put(sub, 8, pass_classes[i])
+                    put(sub, 16, 0)
+                bounds(sub, 32, [vertices[j] for j in indices[start : start + count]])
+                subs.append(sub)
+            out = section(template, subs, 144)
+            put(out, 52, index)
+            bounds(out, 96, vertices)
+            if pass_classes is not None:
+                assert len(pass_classes) == len(draws)
+                put(out, 0x48, 0)
+                put(out, 0x4C, sum(set(pass_classes)))
+                put(out, 0x50, 0)
+            return out
+
+        xpr_init_calls = []
+
+        class FakeDoa4Xpr:
+            def __init__(self, data, geometry=True):
+                xpr_init_calls.append((len(data), geometry))
+                self.data = bytes(data)
+                self.payload = 64
+                self.entries = ["e0"]
+                self.meshes = ["m0"] if geometry else []
+
+        rw_mod = types.SimpleNamespace(Reader=FakeReader, put=put, section=section, object_info=ref_object_info)
+        f4_mod = types.SimpleNamespace(strip_faces=lambda idx: [], Xpr=FakeDoa4Xpr)
+        mods = {
+            "doa2u_native": types.SimpleNamespace(Machine=lambda: None),
+            "tools.doa2u_resources.cli": types.SimpleNamespace(
+                execute=lambda cmd, log: None,
+                source_inspection=lambda spec, out, logs: None,
+                build=lambda spec, out, validation="full": None,
+            ),
+            "tools.editor_paths": types.SimpleNamespace(afs_command=lambda: ["DOA4CharacterEditor.exe"]),
+            "prepare_doa2u_conversion": types.SimpleNamespace(subprocess=types.SimpleNamespace(run=lambda *a, **kw: None)),
+            "prepare_doa2u_arm_skeleton": types.SimpleNamespace(main=lambda: None),
+            "tools.doa4_resources.formats": f4_mod,
+            "doa3_resource_writer": rw_mod,
+        }
+
+        handle = fast_runtime.install_runtime_hooks(modules=mods, skip_binding_probe=True)
+        try:
+            # 1. fast_object_info matches reference bytes bit-for-bit.
+            tpl = bytes(range(224))
+            verts = [(0.125, -0.375, 1.25), (-0.75, 0.5, -0.125), (0.3333333, 0.7777777, -0.9999991), (1.1, -2.2, 3.3)]
+            draws = [(0, 3, 0), (1, 3, 1)]
+            indices = [0, 1, 2, 3]
+            self.assertEqual(
+                bytes(rw_mod.object_info(tpl, 7, verts, draws, indices, pass_classes=None)),
+                bytes(ref_object_info(tpl, 7, verts, draws, indices, pass_classes=None)),
+            )
+            self.assertEqual(
+                bytes(rw_mod.object_info(tpl, 9, verts, draws, indices, pass_classes=[2, 8])),
+                bytes(ref_object_info(tpl, 9, verts, draws, indices, pass_classes=[2, 8])),
+            )
+            verts_np = np.array(verts, dtype=np.float32)
+            self.assertEqual(
+                bytes(rw_mod.object_info(tpl, 9, verts_np, draws, indices, pass_classes=[2, 8])),
+                bytes(ref_object_info(tpl, 9, verts_np, draws, indices, pass_classes=[2, 8])),
+            )
+
+            # 2. fast_doa4_xpr_init caches by content+geometry and isolates list mutations.
+            a = FakeDoa4Xpr(b"XPR2DATA", geometry=True)
+            b = FakeDoa4Xpr(b"XPR2DATA", geometry=True)
+            c = FakeDoa4Xpr(b"XPR2DATA", geometry=False)
+            self.assertEqual(len(xpr_init_calls), 2)
+            a.entries.append("mutated")
+            self.assertEqual(b.entries, ["e0"])
+            self.assertEqual(c.meshes, [])
+
+            # 3. fast_json_dumps is scoped strictly inside cli.build() (untouched outside).
+            self.assertIn("\n", json.dumps({"a": 1}, indent=2))
+            seen_inside = []
+
+            def fake_build(spec, out, validation="full"):
+                seen_inside.append(json.dumps({"a": 1}, indent=2))
+                seen_inside.append(json.dumps({"b": 1, "a": 2}, indent=2, sort_keys=True))
+
+            orig_cli_build_ref = mods["tools.doa2u_resources.cli"].build
+            # Invoke via installed fast_build wrapper by re-installing with fake_build.
+            handle.restore()
+            mods["tools.doa2u_resources.cli"].build = fake_build
+            handle = fast_runtime.install_runtime_hooks(modules=mods, skip_binding_probe=True)
+            mods["tools.doa2u_resources.cli"].build({}, self.tmp)
+            self.assertEqual(seen_inside[0], '{"a":1}')
+            self.assertIn("\n", seen_inside[1])
+            self.assertIn("\n", json.dumps({"a": 1}, indent=2))
+        finally:
+            handle.restore()
+
+        # Restored cleanly.
+        self.assertIn("\n", json.dumps({"a": 1}, indent=2))
+        self.assertIs(rw_mod.object_info, ref_object_info)
+
+    def test_probe_client_bounds_stderr_and_timeouts(self):
+        from pathlib import Path
+        from tools.doa2u_importer import probe_client
+
+        # Helper script simulating a probe server with heavy stderr, oversized reply, or hang.
+        script = Path(self.tmp) / "fake_probe.py"
+        script.write_text(
+            "import os, struct, sys, time\n"
+            "mode = os.environ.get('FAKE_PROBE_MODE', 'ok')\n"
+            "if mode == 'heavy_stderr':\n"
+            "    sys.stderr.buffer.write(b'E' * 200000 + b'\\n')\n"
+            "    sys.stderr.buffer.flush()\n"
+            "    sys.stdout.buffer.write(b'DOA4PRB1')\n"
+            "    sys.stdout.buffer.flush()\n"
+            "    hdr = sys.stdin.buffer.read(8)\n"
+            "    op, n = struct.unpack('<II', hdr)\n"
+            "    if n: sys.stdin.buffer.read(n)\n"
+            "    sys.stdout.buffer.write(struct.pack('<II', 0, 0))\n"
+            "    sys.stdout.buffer.flush()\n"
+            "elif mode == 'oversized':\n"
+            "    sys.stdout.buffer.write(b'DOA4PRB1')\n"
+            "    sys.stdout.buffer.flush()\n"
+            "    hdr = sys.stdin.buffer.read(8)\n"
+            "    op, n = struct.unpack('<II', hdr)\n"
+            "    if n: sys.stdin.buffer.read(n)\n"
+            "    sys.stdout.buffer.write(struct.pack('<II', 0, 200 * 1024 * 1024))\n"
+            "    sys.stdout.buffer.flush()\n"
+            "elif mode == 'hang_start':\n"
+            "    time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        # Launch using python as exe via monkeypatching Popen cmd to [sys.executable, script].
+        orig_popen = probe_client.subprocess.Popen
+
+        def fake_popen(cmd, **kw):
+            return orig_popen([sys.executable, str(script)], **kw)
+
+        with mock.patch.object(probe_client.subprocess, "Popen", side_effect=fake_popen):
+            with mock.patch.dict(os.environ, {"FAKE_PROBE_MODE": "heavy_stderr"}):
+                c = probe_client.ProbeClient(str(script), self.tmp, start_timeout=5.0, rpc_timeout=5.0)
+                try:
+                    self.assertEqual(c.palette_batch(b""), b"")
+                finally:
+                    c.close()
+
+            with mock.patch.dict(os.environ, {"FAKE_PROBE_MODE": "oversized"}):
+                c = probe_client.ProbeClient(str(script), self.tmp, start_timeout=5.0, rpc_timeout=5.0)
+                try:
+                    with self.assertRaisesRegex(probe_client.ProbeError, "exceeds limit"):
+                        c.palette_batch(b"")
+                finally:
+                    c.close()
+
+            with mock.patch.dict(os.environ, {"FAKE_PROBE_MODE": "hang_start"}):
+                c = probe_client.ProbeClient(str(script), self.tmp, start_timeout=0.3, rpc_timeout=5.0)
+                try:
+                    with self.assertRaisesRegex(probe_client.ProbeError, "timed out"):
+                        c.palette_batch(b"")
+                finally:
+                    c.close()
+
+    def test_strip_postbuild_verify_matches_and_falls_back(self):
+        from tools.doa2u_importer import fast_runtime
+
+        sample = (
+            "def main():\n"
+            "    converted = rebuild()\n"
+            "    parsed = Xpr(converted)\n"
+            "    cc = make_cat()\n"
+            "    canonical = lambda f: f\n"
+            "    bank = MorphBank(cc, parsed)\n"
+            "    target_asset = 'aya05'\n"
+            "    write_out(converted, cc)\n"
+            "    fixtures = out / 'binding'\n"
+            "    (fixtures / 'converted-morph-acquire.bin').write_bytes(b'')\n"
+            "    report = dict(ok=True)\n"
+            "    return len(bank.channels)\n"
+        )
+        stripped = fast_runtime.strip_postbuild_verify(sample)
+        self.assertNotIn("Xpr(converted)", stripped)
+        self.assertNotIn("MorphBank", stripped)
+        self.assertNotIn("converted-morph-acquire.bin", stripped)
+        self.assertIn("write_out(converted, cc)", stripped)
+        self.assertIn("report = dict(ok=True)", stripped)
+        # Non-matching source returns unchanged.
+        other = "def main():\n    return 42\n"
+        self.assertEqual(fast_runtime.strip_postbuild_verify(other), other)
+
+    def test_bootstrap_supports_posix_bin_python3_layout(self):
+        from pathlib import Path
+        from tools.doa2u_importer import batch_worker, pivot_worker
+        from tools.doa3_importer import doa3_worker
+
+        internal = Path(self.tmp) / "engine" / "_internal"
+        _put(str(internal / "engine.zip"), b"PK\x05\x06" + b"\x00" * 18)
+        _put(str(internal / "worker.py"), b"# stub\n")
+        fake_py = internal / "python" / "bin" / "python3"
+        _put(str(fake_py), b"#!/bin/sh\n")
+
+        orig_path = sys.path[:]
+        orig_bundle = os.environ.get("DOA4_EDITOR_BUNDLE")
+        try:
+            os.environ.pop("DOA4_EDITOR_BUNDLE", None)
+            with mock.patch.object(sys, "executable", str(fake_py)):
+                got_int, got_zip = batch_worker._bootstrap_internal(pivot_worker)
+                self.assertEqual(got_int, internal.resolve())
+                self.assertEqual(got_zip, (internal / "engine.zip").resolve())
+                os.environ.pop("DOA4_EDITOR_BUNDLE", None)
+                got_d3 = doa3_worker._bootstrap()
+                self.assertEqual(got_d3, internal.resolve())
+        finally:
+            sys.path[:] = orig_path
+            if orig_bundle is None:
+                os.environ.pop("DOA4_EDITOR_BUNDLE", None)
+            else:
+                os.environ["DOA4_EDITOR_BUNDLE"] = orig_bundle
 
 
 if __name__ == "__main__":

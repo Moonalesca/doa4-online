@@ -71,12 +71,33 @@ def _u32(raw, off):
     return struct.unpack_from("<I", raw, off)[0]
 
 
+def _find_entry_ci(directory, target_lower, *, want_dir=False, preferred=()):
+    """Find an immediate child file (or directory when want_dir=True) matching target_lower ASCII case-insensitively."""
+    for name in preferred:
+        cand = os.path.join(directory, name)
+        if os.path.isdir(cand) if want_dir else os.path.isfile(cand):
+            return cand
+    try:
+        with os.scandir(directory) as it:
+            matches = [
+                entry.name for entry in it
+                if entry.name.isascii() and entry.name.lower() == target_lower
+                and (entry.is_dir() if want_dir else entry.is_file())
+            ]
+    except OSError:
+        return None
+    if not matches:
+        return None
+    matches.sort()
+    return os.path.join(directory, matches[0])
+
+
 # ------------------------------------------------------------------------------------------------------------- DOA4
 def check_doa4(doa4_dir, pins=None):
     """dict(key, label, sha256, templates_verified, xex, afs) for a DOA4 folder, or ImportRefused."""
     if pins is None:
         pins = load_data("pins.json")["doa4_xex"]
-    xex = os.path.join(doa4_dir, "default.xex")
+    xex = _find_entry_ci(doa4_dir, "default.xex", preferred=("default.xex",)) or os.path.join(doa4_dir, "default.xex")
     if not os.path.isfile(xex):
         raise ImportRefused(xex, "not found (choose the DOA4 folder that holds default.xex and chrtwo.afs)",
                             code=DOA4_DIFFER)
@@ -84,7 +105,7 @@ def check_doa4(doa4_dir, pins=None):
     if sha not in pins:
         raise ImportRefused(xex, "this default.xex is not a supported DOA4 version (the original DOA4 or Rev 1); "
                                  "SHA-256 " + sha, code=DOA4_DIFFER)
-    afs = os.path.join(doa4_dir, "chrtwo.afs")
+    afs = _find_entry_ci(doa4_dir, "chrtwo.afs", preferred=("chrtwo.afs",)) or os.path.join(doa4_dir, "chrtwo.afs")
     if not os.path.isfile(afs):
         raise ImportRefused(afs, "not found beside default.xex", code=DOA4_DIFFER)
     pin = pins[sha]
@@ -96,15 +117,19 @@ def check_doa4(doa4_dir, pins=None):
 def resolve_doa2u_folder(folder):
     """The folder holding the three .afs files: `folder` or `folder/DOA2`, whichever holds datadvd.afs."""
     folder = os.path.abspath(folder)
-    for cand in (folder, os.path.join(folder, "DOA2")):
-        if os.path.isfile(os.path.join(cand, AFS_FILES[0])):
+    cands = [folder]
+    sub = _find_entry_ci(folder, "doa2", want_dir=True, preferred=("DOA2", "doa2"))
+    if sub is not None:
+        cands.append(sub)
+    for cand in cands:
+        if _find_entry_ci(cand, AFS_FILES[0], preferred=(AFS_FILES[0],)) is not None:
             break
     else:
         raise ImportRefused(os.path.join(folder, AFS_FILES[0]),
                             "not found here or in its DOA2 subfolder (choose the DOA2U folder that holds datadvd.afs)",
                             code=WRONG_DOA2U)
     for name in AFS_FILES[1:]:
-        if not os.path.isfile(os.path.join(cand, name)):
+        if _find_entry_ci(cand, name, preferred=(name,)) is None:
             raise ImportRefused(os.path.join(cand, name), "not found beside datadvd.afs", code=WRONG_DOA2U)
     return cand
 
@@ -114,9 +139,9 @@ def find_xbe(afs_folder):
     parent = os.path.dirname(afs_folder)
     for d in (afs_folder, parent, os.path.dirname(parent)):
         for name in XBE_NAMES:
-            path = os.path.join(d, name)
-            if os.path.isfile(path):
-                return path
+            found = _find_entry_ci(d, name.lower(), preferred=(name,))
+            if found is not None:
+                return found
     raise ImportRefused(afs_folder, "DOA2.xbe (or default.xbe) not found in this folder, its parent or its grandparent",
                         code=WRONG_DOA2U)
 
@@ -207,7 +232,7 @@ def check_doa2u(folder, work_dir, xbe_sha256=None, span_table=None, restore=None
         restore = (pin["media"], pin["region"]) if restore is None else restore
     afs_folder = resolve_doa2u_folder(folder)
     for name in AFS_FILES:   # fix round 1 (Important 2): the worker subprocesses read them; fail here, by name
-        path = os.path.join(afs_folder, name)
+        path = _find_entry_ci(afs_folder, name, preferred=(name,)) or os.path.join(afs_folder, name)
         try:
             afs_reader.read_table(path)
         except OSError as e:

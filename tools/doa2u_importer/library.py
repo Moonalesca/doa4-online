@@ -35,7 +35,8 @@ NO_COSTUMES = (22, 23)                         # CheckCharacter, src/doa4_librar
 PLACEHOLDER = bytes([0x77]) * 16               # suits::kPlaceholderSize / kPlaceholderByte (src/doa4_suits.h:37-38)
 ROUTE_TAGS = {"editor": "ed", "pivot": "pv"}
 _PART, _NONE = manifest2.KIND_PART, manifest2.KIND_NONE
-IO_WORKERS = min(8, os.cpu_count() or 1)
+IO_WORKERS = min(16, os.cpu_count() or 1)
+_FILE_DIGEST = getattr(hashlib, "file_digest", None)
 
 
 def _norm(path):
@@ -51,10 +52,33 @@ def _read(path):
         return f.read()
 
 
+_DEFAULT_READ = _read
+
+
 def _write_copy(path, data):
     """The copy's write (a test seam: the Q13b.2 control flips a byte here)."""
     with open(path, "xb") as f:
         f.write(data)
+
+
+_DEFAULT_WRITE_COPY = _write_copy
+
+
+def _stream_sha1(path):
+    """Stream-hash a file returning `(size, sha1_hex)` without loading the entire file into RAM."""
+    if _read is not _DEFAULT_READ:
+        data = _read(path)
+        return len(data), hashlib.sha1(data).hexdigest()
+    with open(path, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        if _FILE_DIGEST is not None:
+            digest = _FILE_DIGEST(f, "sha1").hexdigest()
+        else:
+            h = hashlib.sha1()
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+            digest = h.hexdigest()
+    return size, digest
 
 
 def _after_manifest(out_dir):
@@ -177,15 +201,14 @@ def _hash_sources(layout):
     def hash_one(name):
         path = layout["sources"][name]
         try:
-            data = _read(path)
+            got = _stream_sha1(path)
         except FileNotFoundError:
             raise ImportRefused(path, "missing (named by %s)" % layout["owner"][name])
-        got = (len(data), hashlib.sha1(data).hexdigest())
         want = layout["records"].get(name)
         if want is not None and got != tuple(want):
             raise ImportRefused(path, "its sha1 %s or size %d is not the plan's (%s, %d): the cache or plan folder "
                                       "changed after planning" % (got[1], got[0], want[1], want[0]))
-        if name in layout["role_files"] and len(data) < len(PLACEHOLDER):
+        if name in layout["role_files"] and got[0] < len(PLACEHOLDER):
             raise ImportRefused(layout["owner"][name], "%s is shorter than 16 bytes (role file)" % name)
         return name, got
 
@@ -389,7 +412,16 @@ def _lines(plans, layout, reread, left_out):
 
 
 def _copy(source, dest):
-    """Q13b.2: copy byte for byte, re-read the copy, compare with the source bytes; (size, sha1) of the re-read."""
+    """Q13b.2: stream-copy byte for byte computing (size, sha1); falls back to read/write/re-read when test seams are hooked."""
+    if _write_copy is _DEFAULT_WRITE_COPY and _read is _DEFAULT_READ:
+        h = hashlib.sha1()
+        size = 0
+        with open(source, "rb") as src, open(dest, "xb") as dst:
+            for chunk in iter(lambda: src.read(1 << 20), b""):
+                dst.write(chunk)
+                h.update(chunk)
+                size += len(chunk)
+        return size, h.hexdigest()
     data = _read(source)
     _write_copy(dest, data)
     back = _read(dest)
@@ -440,8 +472,7 @@ def _check(out_dir, plans, layout, hashes, left_out, file_lines, splits, limits)
 
     def read_digest(item):
         name, _ = item
-        data = _read(os.path.join(out_dir, name))
-        return name, (len(data), hashlib.sha1(data).hexdigest())
+        return name, _stream_sha1(os.path.join(out_dir, name))
 
     for name, got in _parallel_map(read_digest, sorted(_files_of(r.parts, r.outfits).items())):
         want = expected.get(name)

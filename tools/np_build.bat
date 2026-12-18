@@ -2,7 +2,7 @@
 rem Builds the netplay worktree this script lives in (docs/BUILDING.md section 6), with the SDK from DOA4_SDK
 rem (default: sdk-np1 beside this worktree, in forward slashes as docs/BUILDING.md section 6 asks).
 rem Usage: np_build.bat configure | build [snapshot-tag] | configure-rpo-test | build-rpo-test [snapshot-tag]
-rem        | configure-rpo-release | build-rpo-release [snapshot-tag]
+rem        | configure-rpo-release | build-rpo-release [snapshot-tag] | configure-pgo-gen | build-pgo-gen [snapshot-tag]
 rem With a tag, the exe and its two DLLs are copied to out\build\win-amd64-release\np_bin\<tag>\.
 rem No errorlevel variable is read inside a parenthesised block: cmd expands it when the block is read.
 rem PGO (docs/PGO.md), configure only. DOA4_PGO unset: tools\pgo_source_id.py check decides (pgo\doa4.profdata is
@@ -40,6 +40,7 @@ rem rollback\dead_or_alive_4.exe and its DLLs to np_bin\<tag>_rb\. Refused on co
 set "NP_PRESET=win-amd64-release"
 set "NP_FRESH="
 set "NP_RPO_OFF= -DDOA4_RPO_TEST_BUILD=OFF -DDOA4_RPO_RELEASE=OFF"
+set "NP_PGO_GEN_VERB="
 set "NP_VERB=%~1"
 if "%NP_VERB%"=="configure-rpo-test" set "NP_PRESET=win-amd64-rpo-test"
 if "%NP_VERB%"=="configure-rpo-test" set "NP_FRESH= --fresh"
@@ -53,12 +54,20 @@ if "%NP_VERB%"=="configure-rpo-release" set "NP_RPO_OFF= -DDOA4_RPO_TEST_BUILD=O
 if "%NP_VERB%"=="configure-rpo-release" set "NP_VERB=configure"
 if "%NP_VERB%"=="build-rpo-release" set "NP_PRESET=win-amd64-rpo-release"
 if "%NP_VERB%"=="build-rpo-release" set "NP_VERB=build"
+if "%NP_VERB%"=="configure-pgo-gen" set "NP_PRESET=win-amd64-pgo-gen"
+if "%NP_VERB%"=="configure-pgo-gen" set "NP_PGO_GEN_VERB=1"
+if "%NP_VERB%"=="configure-pgo-gen" set "NP_VERB=configure"
+if "%NP_VERB%"=="build-pgo-gen" set "NP_PRESET=win-amd64-pgo-gen"
+if "%NP_VERB%"=="build-pgo-gen" set "NP_VERB=build"
 if not "%NP_VERB%"=="configure" if not "%NP_VERB%"=="build" goto bad_verb
 set "RB_TARGET=OFF"
 if "%DOA4_ROLLBACK_TARGET%"=="1" set "RB_TARGET=ON"
 if "%NP_PRESET%"=="win-amd64-rpo-release" if "%RB_TARGET%"=="ON" goto rb_release_refused
 set "PGO_GEN_DIR="
+set "PGO_GEN_ENV="
+if defined NP_PGO_GEN_VERB set "PGO_GEN_ENV=1"
 if not defined DOA4_PGO goto pgo_dir_done
+if /i "%DOA4_PGO%"=="gen" set "PGO_GEN_ENV=1"
 if /i not "%DOA4_PGO:~0,4%"=="gen:" goto pgo_dir_done
 set "PGO_GEN_DIR=%DOA4_PGO:~4%"
 if not defined PGO_GEN_DIR goto pgo_dir_done
@@ -78,18 +87,22 @@ set "PGO_ROOT=%CD:\=/%"
 if not "%NP_VERB%"=="configure" goto build
 set "PGO_C="
 set "PGO_SHLINK="
+if defined PGO_GEN_DIR goto pgo_gen
+if defined PGO_GEN_ENV goto pgo_gen
 if not defined DOA4_PGO goto pgo_check
 if /i "%DOA4_PGO%"=="off" goto pgo_off
-if defined PGO_GEN_DIR goto pgo_gen
-echo pgo: refused: DOA4_PGO=%DOA4_PGO% is not off or gen:^<folder^>
+echo pgo: refused: DOA4_PGO=%DOA4_PGO% is not off, gen, or gen:^<folder^>
 exit /b 1
 :pgo_off
 echo pgo: off (DOA4_PGO=off: a plain build)
 goto pgo_ready
 :pgo_gen
-set "PGO_C= -fprofile-generate=%PGO_GEN_DIR% -DDOA4_PGO_DUMP -mllvm -static-func-full-module-prefix=false -fmacro-prefix-map=%PGO_ROOT%=/doa4 -fmacro-prefix-map=%DOA4_SDK%=/rexglue-sdk"
+set "PGO_GEN_OPT="
+if defined PGO_GEN_DIR set "PGO_GEN_OPT==%PGO_GEN_DIR%"
+set "PGO_C= -fprofile-generate%PGO_GEN_OPT% -DDOA4_PGO_DUMP -mllvm -static-func-full-module-prefix=false -fmacro-prefix-map=%PGO_ROOT%=/doa4 -fmacro-prefix-map=%DOA4_SDK%=/rexglue-sdk"
 set "PGO_SHLINK=-Wl,/force:unresolved -Wl,/export:__llvm_profile_dump"
-echo pgo: gen %PGO_GEN_DIR% (the instrumented build: never timed, gated or shipped)
+if defined PGO_GEN_DIR echo pgo: gen %PGO_GEN_DIR% (the instrumented build: never timed, gated or shipped)
+if not defined PGO_GEN_DIR echo pgo: gen env (LLVM_PROFILE_FILE controls output; instrumented build: never timed, gated or shipped)
 goto pgo_ready
 :pgo_check
 if not exist out mkdir out
@@ -117,7 +130,8 @@ set "RB_CACHE=%CD%\out\build\%NP_PRESET%\CMakeCache.txt"
 set "RB_CACHED=OFF"
 findstr /b /l /c:"DOA4_ROLLBACK_TARGET:BOOL=ON" "%RB_CACHE%" >nul 2>&1 && set "RB_CACHED=ON"
 if not "%RB_CACHED%"=="%RB_TARGET%" goto rb_mismatch
-cmake --build --preset %NP_PRESET%
+if "%NP_PRESET%"=="win-amd64-pgo-gen" cmake --build --preset %NP_PRESET% --target rexbase rexppc rexkernel rexapp rexfilesystem rexapu rexhid rexui rexgpu rexxam rexxbdm rexgpu-xenos-null rexgpu-xenos-vulkan rexgpu-xenos-d3d12 rexapu-sdl3 rexhid-sdl3 rexui-sdl3 rexhid-xinput dead_or_alive_4
+if not "%NP_PRESET%"=="win-amd64-pgo-gen" cmake --build --preset %NP_PRESET%
 if errorlevel 1 exit /b 1
 if "%2"=="" exit /b 0
 set "BIN=%CD%\out\build\%NP_PRESET%"
@@ -138,7 +152,7 @@ exit /b %errorlevel%
 echo snapshot %2 exists
 exit /b 1
 :bad_verb
-echo np_build: refused: unknown verb "%~1" (configure, build [snapshot-tag], configure-rpo-test, build-rpo-test [snapshot-tag], configure-rpo-release, build-rpo-release [snapshot-tag])
+echo np_build: refused: unknown verb "%~1" (configure, build [snapshot-tag], configure-rpo-test, build-rpo-test [snapshot-tag], configure-rpo-release, build-rpo-release [snapshot-tag], configure-pgo-gen, build-pgo-gen [snapshot-tag])
 exit /b 2
 :exists_rb
 echo snapshot %2_rb exists

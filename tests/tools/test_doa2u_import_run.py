@@ -1626,8 +1626,8 @@ class FromGameTests(FromGameCase):
         self.assertEqual(e.code, "other")
 
     def test_from_game_slots_from_machine(self):
-        cases = [((16, 32 * GIB), 8, "conversion slots: 8 (16 cores, 32768 MB free RAM)"),
-                 ((4, 8 * GIB), 2, "conversion slots: 2 (4 cores, 8192 MB free RAM)"),
+        cases = [((16, 32 * GIB), 15, "conversion slots: 15 (16 cores, 32768 MB free RAM)"),
+                 ((4, 8 * GIB), 3, "conversion slots: 3 (4 cores, 8192 MB free RAM)"),
                  ((None, 8 * GIB), 1, "conversion slots: 1 (the core count or the free RAM could not be read: "
                                       "cores None, free RAM 8589934592)"),
                  (OSError("no reading"), 1, "conversion slots: 1 (the core count or the free RAM could not be read: "

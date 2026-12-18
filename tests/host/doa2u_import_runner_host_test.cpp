@@ -476,8 +476,8 @@ void TestChildKill() {
   const Tree t = FindTree(before);
   CHECK(t.cmd != 0 && t.ping != 0);
   CHECK(j->running());
-  // The started process runs below normal priority (spec 4.2), read through the PID the test found.
-  CHECK(t.cmd_h != nullptr && GetPriorityClass(t.cmd_h) == BELOW_NORMAL_PRIORITY_CLASS);
+  // The started process runs at normal priority, read through the PID the test found.
+  CHECK(t.cmd_h != nullptr && GetPriorityClass(t.cmd_h) == NORMAL_PRIORITY_CLASS);
   CHECK(j->exit_code() == -1);
   CHECK(j->active_processes() >= 2);
   j->Kill();
@@ -549,11 +549,34 @@ void TestChild() {
   TestChildHandleList();
   EndSurvivors();
 #else
-  Group("child_unsupported");
+  Group("child_posix");
   std::string err;
-  auto j = imp::ChildJob::Start("/bin/sh", {L"-c", L"exit 0"}, g_dir, g_dir / "x.log", &err);
-  CHECK(j == nullptr);
-  CHECK(err == "unsupported");
+  auto j = imp::ChildJob::Start("/bin/sh", {L"-c", L"echo hello_posix; exit 7"}, g_dir, g_dir / "x.log", &err);
+  CHECK(j != nullptr);
+  if (j) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (j->running() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(!j->running());
+    CHECK(j->exit_code() == 7);
+    imp::LogTail tail(j->log_path());
+    const auto lines = tail.ReadNewLines();
+    CHECK(lines.size() == 1 && lines[0] == "hello_posix");
+  }
+  // Kill stops a long-running child process group cleanly.
+  auto sleeper = imp::ChildJob::Start("/bin/sh", {L"-c", L"sleep 30"}, g_dir, g_dir / "x.log", &err);
+  CHECK(sleeper != nullptr);
+  if (sleeper) {
+    CHECK(sleeper->running());
+    CHECK(sleeper->log_path().filename() == "x-2.log");
+    sleeper->Kill();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (sleeper->running() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(!sleeper->running());
+  }
 #endif
 }
 

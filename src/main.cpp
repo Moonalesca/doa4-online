@@ -5,6 +5,7 @@
 #include "generated/default/dead_or_alive_4_init.h"
 
 #include "dead_or_alive_4_app.h"
+#include "doa4_costume_probe.h"
 
 static int DeadOrAlive4Main(DeadOrAlive4App& app, const rex::CLIArgList& args) {
 #if defined(_WIN32)
@@ -28,4 +29,12 @@ static int DeadOrAlive4Main(DeadOrAlive4App& app, const rex::CLIArgList& args) {
   return app.Shutdown();
 }
 
-REX_TITLE_APP_MAIN(DeadOrAlive4App, DeadOrAlive4Main)
+static int DeadOrAlive4Entry(const ::rex::CLIArgList& args) {
+  if (doa4::costume_probe::IsProbeServerMode(args)) {
+    return doa4::costume_probe::RunServer(args);
+  }
+  DeadOrAlive4App rex_app;
+  return DeadOrAlive4Main(rex_app, args);
+}
+
+REX_DETAIL_ENTRY_POINTS(DeadOrAlive4Entry)

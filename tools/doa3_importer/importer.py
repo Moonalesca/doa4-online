@@ -5,6 +5,7 @@ editor and pivot routes with reuse caching, plans outfits with DOA3 eye/neck off
 `<user_data>/costumes_work/doa3.new`, and either writes `doa3-import.json` + `costumes_work/doa3.ready` (`--from-game`)
 or swaps into `<user_data>/costumes/doa3` (standalone).
 """
+import concurrent.futures
 import datetime
 import errno
 import hashlib
@@ -483,10 +484,26 @@ class _Run:
 
     def reuse_context(self):
         root = os.path.join(self.work, REUSE_DIR)
+        store = reuse.Store(root)
+        stat_cache = os.path.join(self.work, "doa3-pin-cache.json")
         try:
             version = int(load_data("version.json")["conversion_version"])
             engine = reuse.engine_fingerprint(self.engine)
-            pins = reuse.input_pins(self.xbe, self.game, self.afs_folder)
+            if self.convert_fn is _DEFAULT_CONVERT and store.is_empty():
+                pin_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                fut = pin_pool.submit(reuse.input_pins, self.xbe, self.game, self.afs_folder, stat_cache_path=stat_cache)
+                self.reuse_state = root
+                self.say(f"conversion reuse: {root}")
+                return dict(
+                    store=store,
+                    conversion_version=version,
+                    engine_hashes=engine,
+                    input_pins=None,
+                    input_pins_future=fut,
+                    store_empty=True,
+                    _pin_pool=pin_pool,
+                )
+            pins = reuse.input_pins(self.xbe, self.game, self.afs_folder, stat_cache_path=stat_cache)
         except (OSError, ValueError, KeyError, TypeError, ImportRefused) as exc:
             why = f"{exc.filename}: {exc.strerror}" if isinstance(exc, OSError) and exc.filename else str(exc)
             self.reuse_state = "off: " + _one_line(why)
@@ -494,7 +511,7 @@ class _Run:
             return None
         self.reuse_state = root
         self.say(f"conversion reuse: {root}")
-        return dict(store=reuse.Store(root), conversion_version=version, engine_hashes=engine, input_pins=pins)
+        return dict(store=store, conversion_version=version, engine_hashes=engine, input_pins=pins)
 
     def conversions(self, recipes, left_out, table):
         def route_of(c):
@@ -524,39 +541,45 @@ class _Run:
                     self.at("progress", done[0], total)
 
             extra["progress"] = one_done
+        pin_pool = None
         if self.from_game:
             extra.update(max_parallel=self.slots(), slot_cap=convert.MAX_SLOTS)
             context = self.reuse_context()
             if context is not None:
+                pin_pool = context.pop("_pin_pool", None)
                 extra["reuse"] = context
         for route, chosen in (("editor", editor), ("pivot", pivot)):
             self.say(f"converting {len(chosen)} recipes ({route} route) into {os.path.join(self.cache, route)}")
-        if self.convert_fn is _DEFAULT_CONVERT:
-            self.reports = convert.convert_routes(
-                {"editor": editor, "pivot": pivot},
-                engine_dir=self.engine,
-                cache_root=self.cache,
-                game_dir=self.game,
-                doa3_dir=self.doa3,
-                source_executable=self.xbe,
-                expected=self.expected,
-                left_out=left_out,
-                **extra,
-            )
-        else:
-            for route, chosen in (("editor", editor), ("pivot", pivot)):
-                self.reports[route] = self.convert_fn(
-                    chosen,
+        try:
+            if self.convert_fn is _DEFAULT_CONVERT:
+                self.reports = convert.convert_routes(
+                    {"editor": editor, "pivot": pivot},
                     engine_dir=self.engine,
-                    cache_dir=os.path.join(self.cache, route),
+                    cache_root=self.cache,
                     game_dir=self.game,
                     doa3_dir=self.doa3,
                     source_executable=self.xbe,
                     expected=self.expected,
                     left_out=left_out,
-                    route=route,
                     **extra,
                 )
+            else:
+                for route, chosen in (("editor", editor), ("pivot", pivot)):
+                    self.reports[route] = self.convert_fn(
+                        chosen,
+                        engine_dir=self.engine,
+                        cache_dir=os.path.join(self.cache, route),
+                        game_dir=self.game,
+                        doa3_dir=self.doa3,
+                        source_executable=self.xbe,
+                        expected=self.expected,
+                        left_out=left_out,
+                        route=route,
+                        **extra,
+                    )
+        finally:
+            if pin_pool is not None:
+                pin_pool.shutdown(wait=True)
 
     def converted(self, recipes):
         cos = {s["source"]["asset"]: s["source"].get("menu_costume") for s in recipes}

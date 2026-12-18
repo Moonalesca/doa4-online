@@ -581,6 +581,11 @@ JobRequest BuildRequest(const fs::path& exe_folder, const fs::path& user_data, c
   r.exe = PythonExe(exe_folder);
   r.cwd = exe_folder / "doa2u" / "importer";
   r.log = log;
+#if defined(_WIN32)
+  const fs::path probe_exe = (exe_folder / "dead_or_alive_4.exe").make_preferred();
+#else
+  const fs::path probe_exe = (exe_folder / "dead_or_alive_4").make_preferred();
+#endif
   r.args = {L"-X",          L"utf8",
             L"-E",          L"-s",
             L"-B",          L"-m",
@@ -589,6 +594,7 @@ JobRequest BuildRequest(const fs::path& exe_folder, const fs::path& user_data, c
             L"--engine",    (exe_folder / "doa2u" / "engine").wstring(),
             L"--game",      game_root.wstring(),
             L"--doa3",      doa3_folder.wstring(),
+            L"--probe-exe", probe_exe.wstring(),
             L"--from-game", L"--progress"};
   return r;
 }

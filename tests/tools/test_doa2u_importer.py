@@ -3254,17 +3254,17 @@ class SlotRuleTests(unittest.TestCase):
     def test_slot_count_rule(self):
         cv = self.cv
         self.assertEqual((cv.MAX_PARALLEL, cv.MAX_SLOTS, cv.WORKER_PEAK, cv.CORE_RESERVE, cv.RAM_SHARE),
-                         (2, 8, 660 * 1024 * 1024, 2, 0.5))
-        table = {4: (1, 2, 3, 3), 8: (1, 2, 6, 6), 32: (1, 2, 6, 8)}   # free RAM (GiB) -> cores 2, 4, 8, 16
+                         (2, 16, 320 * 1024 * 1024, 1, 0.6))
+        table = {2: (1, 3, 3, 3, 3), 4: (1, 3, 7, 7, 7), 8: (1, 3, 7, 15, 15), 32: (1, 3, 7, 15, 16)}
         for ram, row in table.items():
-            for cores, want in zip((2, 4, 8, 16), row):
+            for cores, want in zip((2, 4, 8, 16, 20), row):
                 with self.subTest(cores=cores, ram_gib=ram):
                     self.assertEqual(cv.slot_count(cores, ram * GIB, cv.WORKER_PEAK), want)
         # the four named cells, one assertion each (R1): a mutant that drops one term fails its own cell
-        self.assertEqual(cv.slot_count(8, 4 * GIB, cv.WORKER_PEAK), 3, "RAM limits (cores alone would give 6)")
-        self.assertEqual(cv.slot_count(8, 32 * GIB, cv.WORKER_PEAK), 6, "cores limit (RAM alone would give 24)")
-        self.assertEqual(cv.slot_count(16, 32 * GIB, cv.WORKER_PEAK), 8, "the cap (cores 14, RAM 24)")
-        self.assertEqual(cv.slot_count(2, 32 * GIB, cv.WORKER_PEAK), 1, "the floor of 1 (cores - 2 = 0)")
+        self.assertEqual(cv.slot_count(8, 2 * GIB, cv.WORKER_PEAK), 3, "RAM limits (cores alone would give 7)")
+        self.assertEqual(cv.slot_count(8, 32 * GIB, cv.WORKER_PEAK), 7, "cores limit (RAM alone would give 61)")
+        self.assertEqual(cv.slot_count(20, 32 * GIB, cv.WORKER_PEAK), 16, "the cap (cores 19, RAM 61)")
+        self.assertEqual(cv.slot_count(2, 32 * GIB, cv.WORKER_PEAK), 1, "the floor of 1 (cores - 1 = 1)")
         self.assertEqual(cv.slot_count(1, 0, cv.WORKER_PEAK), 1)               # below the floor on both terms
 
     @unittest.skipUnless(os.name == "nt", "GlobalMemoryStatusEx is Windows only")
@@ -3321,7 +3321,7 @@ class FromGameConvertTests(TempCase):
         cv = self.cv
         recs = [recipe("kas%02d" % i, 5, "kas01") for i in range(5)]
         self.env["FAKE_D2U_HOLD"] = "1.0"
-        slots = cv.slot_count(6, 32 * GIB, cv.WORKER_PEAK)
+        slots = cv.slot_count(5, 32 * GIB, cv.WORKER_PEAK)
         self.assertEqual(slots, 4)                                    # above MAX_PARALLEL, so the cap must be lifted
         rep = self.run_convert(recs, "c1", max_parallel=slots, slot_cap=cv.MAX_SLOTS)
         self.assertEqual([e["status"] for e in rep["recipes"]], ["ok"] * 5)
@@ -3331,10 +3331,11 @@ class FromGameConvertTests(TempCase):
         with self.assertRaises(ImportRefused) as cm:
             self.run_convert(recs, "c2", max_parallel=cv.MAX_SLOTS + 1, slot_cap=cv.MAX_SLOTS)
         self.assertEqual((cm.exception.path, cm.exception.reason),
-                         ("max_parallel=9", "at most 8 conversions at once (the slot cap)"))
+                         ("max_parallel=%d" % (cv.MAX_SLOTS + 1), "at most %d conversions at once (the slot cap)" % cv.MAX_SLOTS))
         with self.assertRaises(ImportRefused) as cm:
             self.run_convert(recs, "c3", max_parallel=2, slot_cap=cv.MAX_SLOTS + 1)
-        self.assertEqual((cm.exception.path, cm.exception.reason), ("slot_cap=9", "is not 1 to 8 (MAX_SLOTS)"))
+        self.assertEqual((cm.exception.path, cm.exception.reason),
+                         ("slot_cap=%d" % (cv.MAX_SLOTS + 1), "is not 1 to %d (MAX_SLOTS)" % cv.MAX_SLOTS))
         with self.assertRaises(ImportRefused) as cm:                  # without the flag the cap is still 2
             self.run_convert(recs, "c4", max_parallel=3)
         self.assertEqual(cm.exception.reason, "at most 2 conversions at once (the editor's MAX_CONVERSIONS)")

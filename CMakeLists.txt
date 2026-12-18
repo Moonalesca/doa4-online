@@ -423,9 +423,9 @@ rexglue_setup_host_library(dead_or_alive_4_common)
 if(WIN32)
     # The window, taskbar, Explorer and Task Manager icon (src/dead_or_alive_4.rc).
     enable_language(RC)
-    add_executable(dead_or_alive_4 WIN32 src/main.cpp src/dead_or_alive_4.rc)
+    add_executable(dead_or_alive_4 WIN32 src/main.cpp src/doa4_costume_probe.cpp src/dead_or_alive_4.rc)
 else()
-    add_executable(dead_or_alive_4 src/main.cpp)
+    add_executable(dead_or_alive_4 src/main.cpp src/doa4_costume_probe.cpp)
 endif()
 
 rexglue_setup_target(dead_or_alive_4)
@@ -447,12 +447,21 @@ set(DOA4_RELEASE_CHANNEL "alpha" CACHE STRING "Release channel (the tag prefix)"
 set(DOA4_RELEASE_PORT_COMMIT "" CACHE STRING "Port git commit SHA for official CI release cross-play build ID")
 set(DOA4_RELEASE_SDK_COMMIT "" CACHE STRING "SDK git commit SHA for official CI release cross-play build ID")
 set(DOA4_NETPLAY_VERSION "0.4.39" CACHE STRING "major.minor.patch of the next release, set by hand")
-foreach(_doa4_t dead_or_alive_4 dead_or_alive_4_common)
-    target_compile_definitions(${_doa4_t} PRIVATE DOA4_RELEASE_TAG="${DOA4_RELEASE_TAG}"
-        DOA4_RELEASE_REPO="${DOA4_RELEASE_REPO}" DOA4_RELEASE_CHANNEL="${DOA4_RELEASE_CHANNEL}"
-        DOA4_RELEASE_PORT_COMMIT="${DOA4_RELEASE_PORT_COMMIT}"
-        DOA4_RELEASE_SDK_COMMIT="${DOA4_RELEASE_SDK_COMMIT}")
-endforeach()
+target_compile_definitions(dead_or_alive_4 PRIVATE
+    DOA4_RELEASE_TAG="${DOA4_RELEASE_TAG}"
+    DOA4_RELEASE_REPO="${DOA4_RELEASE_REPO}"
+    DOA4_RELEASE_CHANNEL="${DOA4_RELEASE_CHANNEL}"
+    DOA4_RELEASE_PORT_COMMIT="${DOA4_RELEASE_PORT_COMMIT}"
+    DOA4_RELEASE_SDK_COMMIT="${DOA4_RELEASE_SDK_COMMIT}")
+# Scope release-identity macros to ONLY the 4 host TUs that read them (keeping ~260 other dead_or_alive_4_common TUs
+# cache-stable across commits when DOA4_RELEASE_PORT_COMMIT / DOA4_RELEASE_TAG changes).
+set_source_files_properties(
+    src/doa4_doa2u_importer_game.cpp
+    src/doa4_menu.cpp
+    src/doa4_updater.cpp
+    src/net/np_session.cpp
+    PROPERTIES COMPILE_DEFINITIONS
+    "DOA4_RELEASE_TAG=\"${DOA4_RELEASE_TAG}\";DOA4_RELEASE_REPO=\"${DOA4_RELEASE_REPO}\";DOA4_RELEASE_CHANNEL=\"${DOA4_RELEASE_CHANNEL}\";DOA4_RELEASE_PORT_COMMIT=\"${DOA4_RELEASE_PORT_COMMIT}\";DOA4_RELEASE_SDK_COMMIT=\"${DOA4_RELEASE_SDK_COMMIT}\"")
 
 # ---- rpo test build (begin) ----
 # Real online Task 22 (plan D22, rulings R282 and R283): the two-PC test build compiles with DOA4_RPO_TEST_BUILD (an
@@ -568,7 +577,11 @@ endif()
 # become DOA4_DOA2U_PIN_* definitions (doa4_doa2u_importer_game.cpp's BuiltInPin); without the file the exe has no pin
 # and never downloads. Only the keys' presence is checked here (file(STRINGS) drops CR bytes); the full grammar is
 # doa2u_asset.py --check-pin's, which the release workflow runs before building. A pin change reconfigures.
-set(DOA4_DOA2U_PIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/doa2u_importer_pin.txt")
+if(WIN32)
+    set(DOA4_DOA2U_PIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/doa2u_importer_pin.txt")
+else()
+    set(DOA4_DOA2U_PIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/doa2u_importer_pin_linux.txt")
+endif()
 if(EXISTS "${DOA4_DOA2U_PIN_FILE}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${DOA4_DOA2U_PIN_FILE}")
     set(DOA4_DOA2U_PIN_KEYS name sha256 content_id zip_bytes unpacked_bytes files library_version)
@@ -584,7 +597,7 @@ if(EXISTS "${DOA4_DOA2U_PIN_FILE}")
     endforeach()
     foreach(key IN LISTS DOA4_DOA2U_PIN_KEYS)
         if(NOT DEFINED DOA4_DOA2U_PIN_VALUE_${key})
-            message(FATAL_ERROR "doa2u_importer_pin.txt: ${key} missing")
+            message(FATAL_ERROR "${DOA4_DOA2U_PIN_FILE}: ${key} missing")
         endif()
     endforeach()
     foreach(_doa4_t dead_or_alive_4 dead_or_alive_4_common)
@@ -682,10 +695,11 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE)
     # ThinLTO on recompiled guest code lets PGO inline unhooked __imp__sub_82* functions across all 168 TUs while
     # keeping them inside the rexguest section (host TUs stay out of LTO so host frames never absorb rexguest code).
     target_compile_options(dead_or_alive_4_recompiled PRIVATE $<$<NOT:$<CONFIG:Debug>>:-flto=thin>)
+    set(DOA4_LTO_CACHE_DIR "${CMAKE_BINARY_DIR}/lto_cache" CACHE PATH "ThinLTO cache directory")
     if(WIN32)
-        target_link_options(dead_or_alive_4 PRIVATE $<$<NOT:$<CONFIG:Debug>>:-Wl,/opt:lldltojobs=4>)
+        target_link_options(dead_or_alive_4 PRIVATE $<$<NOT:$<CONFIG:Debug>>:-Wl,/opt:lldltojobs=4 -Wl,/lldltocache:${DOA4_LTO_CACHE_DIR}>)
     else()
-        target_link_options(dead_or_alive_4 PRIVATE $<$<NOT:$<CONFIG:Debug>>:-flto=thin -Wl,--thinlto-jobs=4>)
+        target_link_options(dead_or_alive_4 PRIVATE $<$<NOT:$<CONFIG:Debug>>:-flto=thin -Wl,--thinlto-jobs=4 -Wl,--thinlto-cache-dir=${DOA4_LTO_CACHE_DIR}>)
     endif()
 endif()
 target_precompile_headers(

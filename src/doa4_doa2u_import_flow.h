@@ -167,7 +167,7 @@ using GetImporterFn = std::function<doa2u_importer::GetResult(
     const std::filesystem::path& exe_folder, const doa2u_importer::Pin& pin, const std::function<bool()>& cancelled,
     const std::function<void(const doa2u_importer::GetProgress&)>& progress)>;
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__linux__)
 inline constexpr bool kWindows = true;
 #else
 inline constexpr bool kWindows = false;

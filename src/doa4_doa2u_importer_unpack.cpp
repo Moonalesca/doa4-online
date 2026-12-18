@@ -10,6 +10,7 @@
 #include <set>
 #include <string>
 #include <system_error>
+#include <unordered_set>
 
 #include "doa4_utf8.h"
 #include "miniz.h"
@@ -86,6 +87,39 @@ std::string MinizError(mz_zip_archive* zip) {
   return std::string("miniz: ") + (text ? text : "unknown error");
 }
 
+bool IsValidUtf8(std::string_view s) {
+  for (size_t i = 0; i < s.size();) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c < 0x80u) {
+      ++i;
+      continue;
+    }
+    size_t len = 0;
+    uint32_t cp = 0;
+    if ((c & 0xE0u) == 0xC0u) {
+      len = 2; cp = c & 0x1Fu;
+    } else if ((c & 0xF0u) == 0xE0u) {
+      len = 3; cp = c & 0x0Fu;
+    } else if ((c & 0xF8u) == 0xF0u) {
+      len = 4; cp = c & 0x07u;
+    } else {
+      return false;
+    }
+    if (i + len > s.size()) return false;
+    for (size_t j = 1; j < len; ++j) {
+      const unsigned char b = static_cast<unsigned char>(s[i + j]);
+      if ((b & 0xC0u) != 0x80u) return false;
+      cp = (cp << 6) | (b & 0x3Fu);
+    }
+    if ((len == 2 && cp < 0x80u) || (len == 3 && (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu))) ||
+        (len == 4 && (cp < 0x10000u || cp > 0x10FFFFu))) {
+      return false;
+    }
+    i += len;
+  }
+  return true;
+}
+
 constexpr const char* kNotAZip = "the file is not a readable zip";
 
 // Final review Minor 3. The game declares no long-path support, so Windows refuses a file path of kMaxPath UTF-16 units
@@ -151,6 +185,7 @@ UnpackResult Unpack(const fs::path& zip, const fs::path& target_dir, const Pin& 
   }
 
   std::set<std::string> seen;
+  std::unordered_set<std::string> created_dirs;
   uint64_t total = 0;
   uint32_t done = 0;
   for (mz_uint i = 0; i < count; ++i) {
@@ -173,6 +208,9 @@ UnpackResult Unpack(const fs::path& zip, const fs::path& target_dir, const Pin& 
                          " of the pin's " + std::to_string(pin.unpacked_bytes));
     }
 
+    if (!IsValidUtf8(name)) {
+      return refused(name + ": could not be written", "the name is not valid UTF-8");
+    }
     fs::path out_path;
     try {
       // make_preferred (final review Minor 1, T3-m1's rule): the name's '/' become '\' on Windows, so the native string
@@ -182,7 +220,12 @@ UnpackResult Unpack(const fs::path& zip, const fs::path& target_dir, const Pin& 
       return refused(name + ": could not be written", std::string("the name is not a path: ") + e.what());
     }
     std::error_code ec;
-    fs::create_directories(out_path.parent_path(), ec);
+    const fs::path parent_dir = out_path.parent_path();
+    const std::string parent_key = Utf8(parent_dir);
+    if (created_dirs.find(parent_key) == created_dirs.end()) {
+      fs::create_directories(parent_dir, ec);
+      if (!ec) created_dirs.insert(parent_key);
+    }
     // The target starts empty and EntryProblem refuses ASCII case duplicates, so a file already there is a name the
     // file system folds onto an earlier entry's (a case pair outside ASCII, a short 8.3 name): never overwritten.
     std::error_code exists_ec;
@@ -211,6 +254,14 @@ UnpackResult Unpack(const fs::path& zip, const fs::path& target_dir, const Pin& 
       return refused(name + ": damaged", MinizError(&archive));
     }
     if (!out) return NotWritten(name, out_path, false, "closing " + Utf8(out_path) + " failed");
+#ifndef _WIN32
+    const uint32_t unix_mode = (st.m_external_attr >> 16) & 0xFFFFu;
+    if ((unix_mode & 0111u) != 0) {
+      std::error_code perm_ec;
+      fs::permissions(out_path, fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec,
+                      fs::perm_options::add, perm_ec);
+    }
+#endif
 
     ++done;
     if (progress) progress(done, pin.files);
@@ -232,6 +283,10 @@ UnpackResult Unpack(const fs::path& zip, const fs::path& target_dir, const Pin& 
   if (!fs::is_regular_file(fs::symlink_status(python, ec))) {
     return refused("python.exe is missing", Utf8(python) + " is not a regular file");
   }
+#ifndef _WIN32
+  fs::permissions(python, fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec,
+                  fs::perm_options::add, ec);
+#endif
   return UnpackResult{Outcome::kOk, "", ""};
 }
 

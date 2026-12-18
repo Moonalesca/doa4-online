@@ -25,7 +25,11 @@ inline constexpr const char* kNewFolder = "doa2u_new";
 inline constexpr const char* kDownloadFolder = "doa2u_download";
 inline constexpr const char* kMarkerName = "importer.json";  // <exe>/doa2u/importer.json
 // The importer's Python, relative to <exe>/doa2u (the flow's PythonExe is <exe>/doa2u/<this>).
+#if defined(_WIN32)
 inline constexpr const char* kPythonRel = "engine/_internal/python/python.exe";
+#else
+inline constexpr const char* kPythonRel = "engine/_internal/python/bin/python3";
+#endif
 
 struct Pin {
   std::string name;             // "DOA2U-importer-<content_id[0..12)>.zip"

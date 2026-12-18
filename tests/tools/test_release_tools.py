@@ -1104,11 +1104,16 @@ def importer_files():
 
 
 def want_stage(ed, imp):
-    """The tree the stage must build from an editor and an importer folder (OP-SDD11), written as its own rule."""
+    """The tree the stage must build from an editor and an importer folder (lean layout: strips unused
+    DOA4CharacterEditor.exe, _internal/native/, _internal/audio/, and unicorn.lib)."""
     want = {}
     for rel, data in ed.items():
-        if rel in ("DOA4CharacterEditor.exe", "README.txt") or (
-                rel.startswith("_internal/") and not rel.lower().startswith("_internal/audio/") and "__pycache__" not in rel
+        if rel == "README.txt" or (
+                rel.startswith("_internal/")
+                and not rel.lower().startswith("_internal/audio/")
+                and not rel.lower().startswith("_internal/native/")
+                and rel.rsplit("/", 1)[-1].lower() != "unicorn.lib"
+                and "__pycache__" not in rel
                 and not (rel.startswith("_internal/data/") and rel.rsplit("/", 1)[1] in TEMPLATES)):
             want["engine/" + rel] = data
     for rel, data in imp.items():
@@ -1147,9 +1152,12 @@ def test_doa2u_stage_layout(root):
     for rel in want:
         check(got.get(rel) == want[rel], f"doa2u_stage: {rel} is a byte copy of its source")
     # where the game reads them (src/doa4_doa2u_import_flow.cpp: PythonExe, the cwd, BundledVersionFile)
-    for rel in ("engine/DOA4CharacterEditor.exe", "engine/README.txt", "engine/_internal/python/python.exe",
+    for rel in ("engine/README.txt", "engine/_internal/python/python.exe",
                 "importer/doa2u_importer/__init__.py", "importer/doa2u_importer/data/version.json"):
         check(rel in got, f"doa2u_stage: {rel} is in the tree")
+    check("engine/DOA4CharacterEditor.exe" not in got, "doa2u_stage: lean layout strips unused DOA4CharacterEditor.exe")
+    check(not any(r.startswith("engine/_internal/native/") for r in got),
+          f"doa2u_stage: lean layout strips _internal/native/: {sorted(got)}")
     check(not any(r.startswith("engine/_internal/audio/") for r in got), f"doa2u_stage: no _internal/audio/: {sorted(got)}")
     check(not any(r.endswith("notes-top.txt") for r in got), "doa2u_stage: a top-level file beside the exe is not taken")
     top = sorted(os.listdir(out)) if os.path.isdir(out) else []
@@ -1191,7 +1199,6 @@ def test_doa2u_stage_no_pycache(root):
 
 def test_doa2u_stage_refusals(root):
     for i, (missing, needle) in enumerate((("_internal/python/python.exe", "python.exe"),
-                                           ("DOA4CharacterEditor.exe", "DOA4CharacterEditor.exe"),
                                            ("README.txt", "README.txt"))):
         sub = os.path.join(root, f"miss{i}")
         ed = editor_files()
@@ -4006,7 +4013,7 @@ def test_pgo_np_build_wiring(root):
     check(i_check is not None and i_check < i_cm, f"np_build.bat: the check runs before cmake (lines {i_check}, {i_cm})")
     flag_lines = [l for l in lines if "-fprofile-use" in l]
     check(len(flag_lines) == 1 and '"pgo: use"' in flag_lines[0], f"np_build.bat: -fprofile-use only in one line gated on 'pgo: use': {flag_lines}")
-    for needle in ("-fprofile-generate=", "-DDOA4_PGO_DUMP", "-Wl,/force:unresolved", "-Wl,/export:__llvm_profile_dump"):
+    for needle in ("-fprofile-generate", "-DDOA4_PGO_DUMP", "-Wl,/force:unresolved", "-Wl,/export:__llvm_profile_dump"):
         check(needle in text, f"np_build.bat: the instrumented mode passes {needle}")
     # the profile names of file-local functions carry no source path in either mode (docs/PGO.md), so a build at
     # another path (CI) finds them: the flag sits in the gen line and in the use line, and nowhere else
@@ -4019,7 +4026,7 @@ def test_pgo_np_build_wiring(root):
     root_lines = [l for l in lines if l.startswith('set "PGO_ROOT=')]
     check(root_lines == ['set "PGO_ROOT=%CD:\\=/%"'] and lines.index(root_lines[0]) > lines.index('cd /d "%~dp0.."'),
           f"np_build.bat: PGO_ROOT is the worktree's folder with forward slashes, set after the cd: {root_lines}")
-    gen_lines = [l for l in lines if "-fprofile-generate=" in l]
+    gen_lines = [l for l in lines if "-fprofile-generate" in l and not l.lower().startswith("rem ")]
     names_lines = [l for l in lines if NAMES in l and not l.lower().startswith("rem ")]  # commands, not the comment
     check(len(gen_lines) == 1 and len(flag_lines) == 1 and sorted(names_lines) == sorted(gen_lines + flag_lines),
           f"np_build.bat: {NAMES!r} in exactly the gen and the use line: gen {gen_lines}, use {flag_lines}, with it {names_lines}")
@@ -4286,6 +4293,88 @@ def test_pgo_wiring_cmd(root):
         stopped(f"{side} mismatch", run_side(side), "pgo: refused: game tree differs")
 
 
+def test_pgo_gen_preset(root):
+    """Dedicated persistent pgo-gen presets, ThinLTO cache flags, and np_build.bat configure-pgo-gen."""
+    data = json.loads(read(os.path.join(REPO, "CMakePresets.json")).decode("utf-8"))
+    cfg = {p["name"]: p for p in data["configurePresets"]}
+    bld = {p["name"]: p for p in data["buildPresets"]}
+    for name, parent, bdir in (
+        ("win-amd64-pgo-gen", "win-amd64-release", "${sourceDir}/out/build/win-amd64-pgo-gen"),
+        ("linux-amd64-pgo-gen", "linux-amd64-release", "${sourceDir}/out/build/linux-amd64-pgo-gen"),
+    ):
+        p = cfg.get(name)
+        check(p is not None and p.get("inherits") == parent and p.get("binaryDir") == bdir
+              and p.get("cacheVariables", {}).get("REXGLUE_SKIP_CODEGEN") == "ON",
+              f"CMakePresets: {name} inherits {parent} with own binaryDir {bdir} and REXGLUE_SKIP_CODEGEN=ON: {p}")
+        bp = bld.get(name)
+        check(bp is not None and bp.get("configurePreset") == name,
+              f"CMakePresets: buildPreset {name} targets {name}: {bp}")
+    cm = read(os.path.join(REPO, "CMakeLists.txt")).decode("utf-8")
+    check("DOA4_LTO_CACHE_DIR" in cm and "${CMAKE_BINARY_DIR}/lto_cache" in cm
+          and "/lldltocache:${DOA4_LTO_CACHE_DIR}" in cm,
+          "CMakeLists.txt: Windows ThinLTO cache enabled via /lldltocache:${DOA4_LTO_CACHE_DIR}")
+    check("--thinlto-cache-dir=${DOA4_LTO_CACHE_DIR}" in cm,
+          "CMakeLists.txt: Linux ThinLTO cache enabled via --thinlto-cache-dir=${DOA4_LTO_CACHE_DIR}")
+    if os.name != "nt":
+        return
+    root = os.path.realpath(root)
+    stubs, vsdev = make_stubs(root)
+    bat = read(NP_BUILD).replace(BAT_VSDEVCMD.encode("ascii"), f'"{vsdev}"'.encode("utf-8"))
+    sdk = make_repo(root, "sdk", {"a.txt": b"sdk\n"})
+    ws = os.path.join(root, "ws")
+    files = {**ID_FILES, "netplay_sdk.txt": f"repo=https://example.invalid/sdk\ncommit={head(sdk)}\n".encode("ascii"),
+             "tools/pgo_source_id.py": read(PGO_ID), "tools/np_build.bat": bat}
+    repo = make_repo(ws, "doa4-recomp", files)
+    fx_bat = os.path.join(repo, "tools", "np_build.bat")
+    rec = os.path.join(root, "rec_pgogen.txt")
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PGO_") and k.upper() != "DOA4_PGO"}
+    env.update(PATH=stubs + os.pathsep + os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", ""),
+               DOA4_SDK=sdk.replace(os.sep, "/"), DOA4_TEST_CMAKE_REC=rec)
+    line = f'cmd /D /E:ON /V:OFF /S /C "CALL "{fx_bat}" configure-pgo-gen"'
+    p = subprocess.run(line, cwd=root, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+    calls = recorded_calls(rec)
+    ok = p.returncode == 0 and calls is not None and len(calls) == 1 and calls[0][:2] == ["--preset", "win-amd64-pgo-gen"]
+    check(ok, f"configure-pgo-gen: cmake reached once with --preset win-amd64-pgo-gen: rc={p.returncode}, calls={calls}\n{p.stdout}{p.stderr}")
+    if ok:
+        f = dflags(calls[0])
+        bat_maps = maps_want(repo.replace(os.sep, "/"), sdk.replace(os.sep, "/"))
+        want = f"{PLAIN} -fprofile-generate -DDOA4_PGO_DUMP {NAMES}{bat_maps}"
+        check(f.get("CMAKE_C_FLAGS") == want and f.get("CMAKE_CXX_FLAGS") == want,
+              f"configure-pgo-gen: path-free -fprofile-generate flags: got C={f.get('CMAKE_C_FLAGS')!r} want={want!r}")
+        check(f.get("CMAKE_SHARED_LINKER_FLAGS") == SHLINK and f.get("CMAKE_EXE_LINKER_FLAGS") == "",
+              f"configure-pgo-gen: linker flags: shared={f.get('CMAKE_SHARED_LINKER_FLAGS')!r} exe={f.get('CMAKE_EXE_LINKER_FLAGS')!r}")
+        check("--fresh" not in calls[0], f"configure-pgo-gen: never passes --fresh (keeps incremental cache): {calls[0]}")
+        check("pgo: gen env" in p.stdout, f"configure-pgo-gen: prints 'pgo: gen env':\n{p.stdout}")
+
+
+def test_np_run_posix_and_linux_pgo_dump(root):
+    """Task 2: Linux dl_iterate_phdr __llvm_profile_dump and POSIX-clean tools/np_run.py."""
+    src = read(os.path.join(REPO, "src", "net", "np_session.cpp")).decode("utf-8")
+    m = re.search(r"#ifdef DOA4_PGO_DUMP\b(.*?)#endif", src[src.find("const int exe_rc = __llvm_profile_dump"):], re.S)
+    # Locate the second DOA4_PGO_DUMP block (the dump loop itself)
+    pos = src.find("const int exe_rc = __llvm_profile_dump")
+    start = src.rfind("#ifdef DOA4_PGO_DUMP", 0, pos)
+    end = src.find("if (ask_host && s.host.quit)", pos)
+    block = src[start:end] if start >= 0 and end > pos else ""
+    check("#elif defined(__linux__)" in block and "dl_iterate_phdr" in block and "RTLD_NOLOAD" in block
+          and '"__llvm_profile_dump"' in block and "dlpi_name" in block,
+          f"np_session.cpp: Linux DOA4_PGO_DUMP uses dl_iterate_phdr + RTLD_NOLOAD + dlsym(__llvm_profile_dump):\n{block[:400]}")
+    nr = load("np_run")
+    orig_plat = nr.sys.platform
+    try:
+        nr.sys.platform = "linux"
+        ns = nr.build_parser().parse_args(["record", "t", "--userdata", "u", "--runs", "r"])
+        check(nr.launch_startupinfo(ns) is None, "np_run: launch_startupinfo returns None on POSIX")
+        check(nr.hidden_startupinfo() is None, "np_run: hidden_startupinfo returns None on POSIX")
+    finally:
+        nr.sys.platform = orig_plat
+    nr_text = read(os.path.join(REPO, "tools", "np_run.py")).decode("utf-8")
+    check("start_new_session" in nr_text and "killpg" in nr_text,
+          "np_run.py: uses start_new_session and os.killpg for POSIX timeout cleanup")
+
+
+
+
 def test_pgo_source_unreadable(root):
     """M1: a source.txt that exists but cannot be read is a refusal, never a traceback (a deny-read ACE, as the
     review's probe made it; a directory named source.txt never reaches the read: it is not a file)."""
@@ -4400,7 +4489,9 @@ def test_pgo_recipe_run_judge(root):
         check(ok is False and token in why, f"run judge {args[0]}, {args[1]!r}, dump line {('dump' in (args[2] or ''))}, {args[3]} profraw: refused naming {token!r}: {ok} {why!r}")
     # source.txt text: compute's four lines, normalised to LF; anything else refused
     good = f"game={'a' * 64}\nsdk={SDK_B}\nllvm=23.1.4\nnames=portable\n"
+    good_linux = f"game={'a' * 64}\nsdk={SDK_B}\nllvm=23\nnames=portable\n"
     check(rc.source_text(good.replace("\n", "\r\n")) == good, "recipe: source.txt text from compute's CRLF output is LF")
+    check(rc.source_text(good_linux) == good_linux, "recipe: source_text accepts Linux llvm=23")
     for wrong in (good.replace("llvm=23.1.4\n", ""), good.replace("a" * 64, "a" * 63), "pgo: refused: x\n", good + "x=1\n",
                   good.replace("names=portable\n", ""), good.replace("names=portable", "names=path"),
                   good.replace("names=portable", "names=basename")):
@@ -4574,6 +4665,301 @@ def test_pgo_recipe_configure_off(root):
     lines = log_lines(r)
     check(not os.path.exists(os.path.join(out, "configure_off.log")) and not any("configure off" in l for l in lines)
           and lines[-1:] and lines[-1].endswith(" recipe stopped: before the build"), f"stopped before the build: no configure: {lines}")
+
+
+def test_pgo_recipe_parallel_and_vsync(root):
+    """Task 3: parallel uncapped training via LLVM_PROFILE_FILE, --vsync opt-out, sibling abort, and Linux mode."""
+    rc = load("pgo_recipe")
+    prof = os.path.join(root, "prof")
+    pat = rc.profile_env(prof, "tag")
+    check("\\" not in pat and pat.endswith("/tag/%p_%m.profraw"),
+          f"profile_env: forward-slash per-script LLVM_PROFILE_FILE pattern: {pat!r}")
+    args_fast = rc.train_args("tag", "C:/e/dead_or_alive_4.exe", "C:/ud", "C:/runs", prof, 900, "C:/cache", vsync=False)
+    check("--arg=--headless=true" in args_fast and "--arg=--vsync=false" in args_fast
+          and "DOA4_NP_FIX=all-audio" in args_fast
+          and f"LLVM_PROFILE_FILE={pat}" in args_fast,
+          f"train_args(vsync=False): passes headless, vsync=false, DOA4_NP_FIX=all-audio, and LLVM_PROFILE_FILE: {args_fast}")
+    args_vs = rc.train_args("tag", "C:/e/dead_or_alive_4.exe", "C:/ud", "C:/runs", prof, 900, None, vsync=True)
+    check("--arg=--headless=true" in args_vs and "--arg=--vsync=false" not in args_vs
+          and "DOA4_NP_FIX=all-audio" not in args_vs
+          and f"LLVM_PROFILE_FILE={pat}" in args_vs,
+          f"train_args(vsync=True): omits --vsync=false and DOA4_NP_FIX=all-audio, keeps headless and LLVM_PROFILE_FILE: {args_vs}")
+    # Parallel train() with a stub np_run.py that sleeps 1.5s per script -> 4 scripts in parallel finish well under 5.0s
+    wt = os.path.join(root, "wt")
+    stub_run = os.path.join(wt, "tools", "np_run.py")
+    write(stub_run, (
+        "import os, sys, time\n"
+        "name = sys.argv[2]\n"
+        "runs = sys.argv[sys.argv.index('--runs') + 1]\n"
+        "env_args = [sys.argv[i + 1] for i, a in enumerate(sys.argv[:-1]) if a == '--env']\n"
+        "lpf = next((e.split('=', 1)[1] for e in env_args if e.startswith('LLVM_PROFILE_FILE=')), '')\n"
+        "out = os.path.join(runs, name, 'out')\n"
+        "os.makedirs(out, exist_ok=True)\n"
+        "time.sleep(1.5)\n"
+        "pdir = os.path.dirname(lpf)\n"
+        "os.makedirs(pdir, exist_ok=True)\n"
+        "for i in range(3):\n"
+        "    open(os.path.join(pdir, f'p_{i}.profraw'), 'wb').write(b'raw')\n"
+        "open(os.path.join(out, 'run_result.txt'), 'w').write('status ok\\n')\n"
+        "open(os.path.join(out, 'np_log.txt'), 'w').write('pgo dump: exe 0, dlls 2/2\\n')\n"
+    ).encode("ascii"))
+    out_ok = os.path.join(root, "out_ok")
+    r = rc.Recipe(rc.argparse.Namespace(
+        out=out_ok, worktree=wt, sdk=root, tag_prefix="t", toml="", userdata=os.path.join(root, "ud"),
+        cache=None, timeout=60, llvm_bin=root, jobs=4, vsync=False, platform="windows",
+        clang="clang-23", clangxx="clang++-23"))
+    r.game_running = lambda: False
+    t0 = time.monotonic()
+    r.train(os.path.join(root, "snap", "dead_or_alive_4.exe"))
+    took = time.monotonic() - t0
+    check(took < 5.0, f"parallel train(jobs=4): 4x1.5s stubs ran concurrently in {took:.2f}s (<5.0s)")
+    for s in rc.SCRIPTS:
+        got = rc.stray_profraw(os.path.join(out_ok, "prof", s))
+        check(len(got) == 3, f"parallel train: prof/{s} has 3 isolated .profraw files: {got}")
+    # Failure in one script aborts siblings cleanly without hanging
+    write(stub_run, (
+        "import os, sys, time\n"
+        "name = sys.argv[2]\n"
+        "if name == 'train_tag':\n"
+        "    sys.exit(2)\n"
+        "time.sleep(30)\n"
+    ).encode("ascii"))
+    out_fail = os.path.join(root, "out_fail")
+    r2 = rc.Recipe(rc.argparse.Namespace(
+        out=out_fail, worktree=wt, sdk=root, tag_prefix="t", toml="", userdata=os.path.join(root, "ud"),
+        cache=None, timeout=60, llvm_bin=root, jobs=4, vsync=False, platform="windows",
+        clang="clang-23", clangxx="clang++-23"))
+    r2.game_running = lambda: False
+    t0 = time.monotonic()
+    stopped_msg = None
+    try:
+        r2.train(os.path.join(root, "snap", "dead_or_alive_4.exe"))
+    except rc.Stop as e:
+        stopped_msg = str(e)
+    took_fail = time.monotonic() - t0
+    check(stopped_msg is not None and "tag" in stopped_msg and took_fail < 10.0,
+          f"parallel train fail-fast: stopped on tag in {took_fail:.2f}s (killed 30s siblings): {stopped_msg!r}")
+    # Linux output file targets
+    r_lin = rc.Recipe(rc.argparse.Namespace(
+        out=os.path.join(root, "out_lin"), worktree=wt, sdk=root, tag_prefix="t", toml="", userdata=root,
+        cache=None, timeout=60, llvm_bin=root, jobs=4, vsync=False, platform="linux",
+        clang="clang-23", clangxx="clang++-23"))
+    check(r_lin.profile_dest_names() == ("doa4-linux.profdata", "source-linux.txt"),
+          f"linux platform writes doa4-linux.profdata + source-linux.txt: {r_lin.profile_dest_names()}")
+    check(r.profile_dest_names() == ("doa4.profdata", "source.txt"),
+          f"windows platform writes doa4.profdata + source.txt: {r.profile_dest_names()}")
+    # Linux gpu_driver default and ELF atexit .so profraw judge
+    args_lin = rc.train_args("tag", "/e/dead_or_alive_4", "/ud", "/runs", prof, 900, None, vsync=False, gpu_driver="null")
+    check("--arg=--gpu.driver=null" in args_lin, f"train_args(gpu_driver='null'): passes --arg=--gpu.driver=null: {args_lin}")
+    ok_lin, why_lin = rc.judge_run(0, "status ok\n", "pgo dump: exe 0, dlls 0/0\n", 17, platform="linux")
+    check(ok_lin is True, f"judge_run(linux): accepts dlls 0/0 when ELF .so destructors wrote >=16 profraws: {why_lin}")
+    ok_lin1, why_lin1 = rc.judge_run(0, "status ok\n", "pgo dump: exe 0, dlls 0/0\n", 1, platform="linux")
+    check(ok_lin1 is False and "profraw" in why_lin1, f"judge_run(linux): refuses dlls 0/0 with only 1 profraw: {ok_lin1} {why_lin1}")
+    ok_lin_partial, why_lin_partial = rc.judge_run(0, "status ok\n", "pgo dump: exe 0, dlls 0/0\n", 3, platform="linux")
+    check(ok_lin_partial is False and "profraw" in why_lin_partial,
+          f"judge_run(linux): refuses partial watchdog dump (only 3 profraws): {ok_lin_partial} {why_lin_partial}")
+    ok_win, _ = rc.judge_run(0, "status ok\n", "pgo dump: exe 0, dlls 0/0\n", 17, platform="windows")
+    check(ok_win is False, "judge_run(windows): still refuses dlls 0/0")
+    # Important #1: abort set before to_log() prevents leaking a long-running child, and _kill_proc_tree skips reaped procs
+    r_ab = rc.Recipe(rc.argparse.Namespace(
+        out=os.path.join(root, "out_abort"), worktree=wt, sdk=root, tag_prefix="t", toml="", userdata=root,
+        cache=None, timeout=60, llvm_bin=root, jobs=4, vsync=False, platform="windows",
+        clang="clang-23", clangxx="clang++-23"))
+    r_ab._abort.set()
+    t0 = time.monotonic()
+    ab_code = r_ab.to_log("aborted.log", [sys.executable, "-c", "import time; time.sleep(6)"], timeout=60)
+    check(ab_code != 0 and (time.monotonic() - t0) < 3.0,
+          f"to_log when _abort already set: terminates immediately instead of sleeping 6s (code={ab_code})")
+    done_p = subprocess.Popen([sys.executable, "-c", "pass"])
+    done_p.wait()
+    check("already exited" in r_ab._kill_proc_tree(done_p),
+          f"_kill_proc_tree on reaped process is a safe no-op: {r_ab._kill_proc_tree(done_p)!r}")
+    # Important #2: games_in_snapshot resolves symlinks (os.path.realpath) and np_run forwards SIGTERM to child group
+    pgo_src = read(PGO_RECIPE).decode("utf-8")
+    check("os.path.realpath(snapshot)" in pgo_src, "games_in_snapshot uses os.path.realpath(snapshot) for Linux /proc symlinks")
+    nr_src = read(os.path.join(REPO, "tools", "np_run.py")).decode("utf-8")
+    check("signal.SIGTERM" in nr_src, "np_run.py handles SIGTERM on POSIX to kill its detached child process group")
+
+
+def test_ci_scoped_release_defines_and_parallel_rollback_patch(root):
+    """Project 2 Task 1: scope DOA4_RELEASE_* defines to the 5 reading TUs and parallelize rollback_patch.py."""
+    cm = read(os.path.join(REPO, "CMakeLists.txt")).decode("utf-8")
+    # DOA4_RELEASE_PORT_COMMIT must NOT be broadcast to all 266 dead_or_alive_4_common TUs
+    m_common = re.search(r"target_compile_definitions\s*\(\s*dead_or_alive_4_common\b[^)]*DOA4_RELEASE_PORT_COMMIT", cm, re.S)
+    m_loop = re.search(r"foreach\s*\(\s*\w+\s+dead_or_alive_4\s+dead_or_alive_4_common\s*\)\s*target_compile_definitions[^)]*DOA4_RELEASE_PORT_COMMIT", cm, re.S)
+    check(m_common is None and m_loop is None,
+          "CMakeLists.txt: DOA4_RELEASE_PORT_COMMIT is NOT applied globally to all dead_or_alive_4_common TUs")
+    check("set_source_files_properties(" in cm and "src/doa4_doa2u_importer_game.cpp" in cm
+          and "src/doa4_menu.cpp" in cm and "src/doa4_updater.cpp" in cm and "src/net/np_session.cpp" in cm,
+          "CMakeLists.txt: DOA4_RELEASE_* defines scoped via set_source_files_properties to the 4 host TUs")
+    # rollback_patch.py: patch_recomp supports jobs= and serial vs parallel are byte-identical
+    import inspect
+    rp = load("rollback_patch")
+    sig = inspect.signature(rp.patch_recomp)
+    check("jobs" in sig.parameters, f"rollback_patch.patch_recomp accepts jobs parameter: {sig}")
+    if "jobs" in sig.parameters:
+        sample = (
+            b"DEFINE_REX_FUNC(sub_82000000) {\n"
+            b"\tPPCRegister r3{};\n"
+            b"\t__imp__sub_82000004(ctx, base);\n"
+            b"\tsub_82000008(ctx, base);\n"
+            b"\tREX_STORE_U32(ea, r3.u32);\n"
+            b"}\n"
+        )
+        names = [f"dead_or_alive_4_recomp.{i}.cpp" for i in range(12)]
+        data = {n: sample for n in names}
+        expect = {k: 0 for k in rp.SCALAR_ROWS + ["REX_RAW_ADDR( lines"] + [c[0] for c in rp.CLASSES]}
+        expect["recomp files"] = len(names)
+        expect["REX_STORE_U32("] = len(names)
+        new1, cnt1 = rp.patch_recomp(names, data, expect, hooked_subs=set(), jobs=1)
+        new2, cnt2 = rp.patch_recomp(names, data, expect, hooked_subs=set(), jobs=2)
+        check(new1 == new2 and cnt1 == cnt2,
+              f"rollback_patch.patch_recomp: jobs=1 and jobs=2 produce byte-identical outputs and counts: {cnt1} vs {cnt2}")
+        check(all(b"__imp__sub_82000008" in new2[n] for n in names),
+              "rollback_patch.patch_recomp(jobs=2): devirtualized unhooked call in all files")
+        # Important #3: exercise real CLI ProcessPoolExecutor (Windows spawn pickling under python -I)
+        cli_gen = os.path.join(root, "cli_gen")
+        os.makedirs(cli_gen)
+        for n in names:
+            write(os.path.join(cli_gen, n), sample)
+        write(os.path.join(cli_gen, rp.HEADER), read(os.path.join(REPO, "generated", "default", rp.HEADER)))
+        for o in rp.OTHERS:
+            write(os.path.join(cli_gen, o), b"// stub\n")
+        exp_json = os.path.join(root, "expect.json")
+        write(exp_json, json.dumps(expect).encode("ascii"))
+        o1, o2 = os.path.join(root, "cli_out1"), os.path.join(root, "cli_out2")
+        env_base = dict(os.environ, ROLLBACK_PATCH_EXPECT=exp_json)
+        p1 = subprocess.run([sys.executable, "-I", os.path.join(TOOLS, "rollback_patch.py"), cli_gen, o1],
+                            env=dict(env_base, ROLLBACK_PATCH_JOBS="1"), capture_output=True, text=True, timeout=60)
+        p2 = subprocess.run([sys.executable, "-I", os.path.join(TOOLS, "rollback_patch.py"), cli_gen, o2],
+                            env=dict(env_base, ROLLBACK_PATCH_JOBS="2"), capture_output=True, text=True, timeout=60)
+        check(p1.returncode == 0 and p2.returncode == 0
+              and all(read(os.path.join(o1, n)) == read(os.path.join(o2, n)) for n in names),
+              f"rollback_patch CLI python -I spawn jobs=1 vs jobs=2 byte-identical: rc1={p1.returncode} rc2={p2.returncode}\n{p2.stdout}{p2.stderr}")
+
+
+def test_host_tests_shard_and_lld(root):
+    """Project 2 Task 2: run_host_tests.py --shard K/N, --lld (_CL_), and run_afs_overlay_test.bat DOA4_VSDEVCMD."""
+    rh = load("run_host_tests")
+    all_names = [f"t{i:02d}" for i in range(18)] + ["np_online", "suitconv_job", "doa2u_runtime", "rp_meet"]
+    parts = [rh.select_shard(all_names, f"{k}/6") for k in range(1, 7)]
+    flat = [n for p in parts for n in p]
+    check(sorted(flat) == sorted(all_names) and len(flat) == len(all_names),
+          f"select_shard(1..6/6): exact disjoint partition of all {len(all_names)} runners: {parts}")
+    # SLOW_FIRST runners are distributed across distinct shards rather than bunched into shard 1
+    slow_shards = {i for i, p in enumerate(parts) if any(s in p for s in ("np_online", "suitconv_job", "doa2u_runtime"))}
+    check(len(slow_shards) == 3, f"select_shard distributes SLOW_FIRST across shards: {slow_shards}")
+    for bad in ("0/6", "7/6", "1/0", "bad", "1/2/3"):
+        try:
+            rh.select_shard(all_names, bad)
+            got = "accepted"
+        except ValueError:
+            got = "ValueError"
+        check(got == "ValueError", f"select_shard rejects invalid spec {bad!r}: {got}")
+    # CLI --shard and --lld on synthetic runners
+    tdir = os.path.join(root, "runners")
+    os.makedirs(tdir)
+    for n in ("alpha", "beta", "gamma", "delta"):
+        write(os.path.join(tdir, f"run_{n}_test.bat"), (
+            f"@echo off\r\n"
+            f"echo CL=%_CL_%\r\n"
+            f"echo PASSED: 1 checks, 0 failures\r\n"
+        ).encode("ascii"))
+    code, out = run(os.path.join(TOOLS, "run_host_tests.py"), "--dir", tdir, "--shard", "1/2", "--lld")
+    check(code == 0 and "run_host_tests: 2 runners: 2 passed, 0 failed, 0 did not run" in out,
+          f"run_host_tests --shard 1/2 --lld: runs 2 of 4 runners and passes: rc={code}\n{out}")
+    code_bad, _ = run(os.path.join(TOOLS, "run_host_tests.py"), "--dir", tdir, "--shard", "0/2")
+    check(code_bad == 1, f"run_host_tests --shard 0/2: exits 1: {code_bad}")
+    # Verify --lld sets -fuse-ld=lld and -Qunused-arguments in child _CL_
+    probe_dir = os.path.join(root, "probe_lld")
+    os.makedirs(probe_dir)
+    out_file = os.path.join(root, "cl_env.txt")
+    write(os.path.join(probe_dir, "run_clprobe_test.bat"), (
+        f"@echo off\r\n"
+        f'echo %_CL_%>"%OUT_FILE%"\r\n'
+        f"echo PASSED: 1 checks, 0 failures\r\n"
+    ).replace("%OUT_FILE%", out_file).encode("ascii"))
+    code_lld, out_lld = run(os.path.join(TOOLS, "run_host_tests.py"), "--dir", probe_dir, "--lld")
+    cl_val = read(out_file).decode("utf-8", "replace").strip() if os.path.isfile(out_file) else ""
+    check(code_lld == 0 and "-fuse-ld=lld" in cl_val and "-Qunused-arguments" in cl_val,
+          f"run_host_tests --lld injects -fuse-ld=lld -Qunused-arguments into _CL_: rc={code_lld} cl={cl_val!r}\n{out_lld}")
+    # run_afs_overlay_test.bat respects DOA4_VSDEVCMD
+    afs_bat = read(os.path.join(HOST, "run_afs_overlay_test.bat")).decode("ascii", "replace")
+    check("if not defined DOA4_VSDEVCMD" in afs_bat and 'call "%DOA4_VSDEVCMD%"' in afs_bat,
+          f"run_afs_overlay_test.bat respects DOA4_VSDEVCMD:\n{afs_bat[:300]}")
+
+
+def test_np_tools_parallel_jobs(root):
+    """Project 2 Task 3: NP_TOOLS_JOBS process-isolated sub-sharding in tests/tools/test_np_tools.py."""
+    np_test = os.path.join(REPO, "tests", "tools", "test_np_tools.py")
+    base_env = {k: v for k, v in os.environ.items() if not k.startswith("NP_TOOLS_")}
+    base_env["NP_TOOLS_ONLY"] = "rpo_server_set_"
+
+    def run_np(extra):
+        env = dict(base_env, **extra)
+        p = subprocess.run([sys.executable, "-I", np_test], capture_output=True, text=True, env=env, timeout=120)
+        return p.returncode, p.stdout + p.stderr
+
+    rc1, out1 = run_np({"NP_TOOLS_JOBS": "1"})
+    m1 = re.search(r"(\d+) checks, (\d+) failures", out1)
+    check(rc1 == 0 and m1 is not None and int(m1.group(1)) > 0 and int(m1.group(2)) == 0,
+          f"test_np_tools NP_TOOLS_JOBS=1 baseline: rc={rc1}\n{out1}")
+    rc2, out2 = run_np({"NP_TOOLS_JOBS": "2"})
+    m2 = re.search(r"(\d+) checks, (\d+) failures", out2)
+    check(rc2 == 0 and m2 is not None and m1 is not None
+          and int(m2.group(1)) == int(m1.group(1)) and int(m2.group(2)) == 0
+          and "NP_TOOLS_JOBS=2" in out2,
+          f"test_np_tools NP_TOOLS_JOBS=2 matches exact check count and announces parallel workers: rc={rc2}\n{out2}")
+    for bad in ("0", "abc", "-1"):
+        rcb, outb = run_np({"NP_TOOLS_JOBS": bad})
+        check(rcb == 1 and "invalid NP_TOOLS_JOBS" in outb,
+              f"test_np_tools rejects invalid NP_TOOLS_JOBS={bad!r}: rc={rcb}\n{outb}")
+
+
+def test_netplay_release_ci_speedups(root):
+    """Project 2 Task 4: caching, dead_or_alive_4_common full-core build, sharded tests, and USE_SELF_HOSTED_BUILD."""
+    t = workflow_text()
+    check("actions/cache@v4" in t, "netplay-release: uses actions/cache@v4")
+    for needle in ("llvm-23.1.4-win-x64", "netplay_sdk.txt", "ccache", "lto_cache"):
+        check(needle in t, f"netplay-release: caches/configures {needle}")
+    check("USE_SELF_HOSTED_BUILD" in t and "windows-2025-vs2026" in t and "ubuntu-22.04" in t,
+          "netplay-release: supports opt-in USE_SELF_HOSTED_BUILD defaulting to GitHub-hosted runners")
+    # Both build and build-linux compile dead_or_alive_4_common at full runner cores before dead_or_alive_4
+    m_win = re.search(r"(?ms)^  build:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", t)
+    m_lin = re.search(r"(?ms)^  build-linux:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", t)
+    m_ht = re.search(r"(?ms)^  host-tests:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", t)
+    m_np = re.search(r"(?ms)^  netplay-tool-tests:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", t)
+    wj = m_win.group(1) if m_win else ""
+    lj = m_lin.group(1) if m_lin else ""
+    htj = m_ht.group(1) if m_ht else ""
+    npj = m_np.group(1) if m_np else ""
+    check("--target dead_or_alive_4_common" in wj and wj.index("--target dead_or_alive_4_common") < wj.index("--target dead_or_alive_4 "),
+          "netplay-release build: compiles dead_or_alive_4_common at full cores before dead_or_alive_4")
+    check("--target dead_or_alive_4_common" in lj and lj.index("--target dead_or_alive_4_common") < lj.index("--target dead_or_alive_4 "),
+          "netplay-release build-linux: compiles dead_or_alive_4_common at full cores before dead_or_alive_4")
+    check("shard: [1, 2, 3, 4, 5, 6]" in htj and "--shard ${{ matrix.shard }}/6" in htj and "--lld" in htj,
+          "netplay-release host-tests: 6 parallel shards with --lld")
+    check("shard: [1, 2, 3, 4]" in npj and "NP_TOOLS_JOBS=2" in npj and "NP_TOOLS_SHARD=${{ matrix.shard }}/4" in npj,
+          "netplay-release netplay-tool-tests: 4 shards with NP_TOOLS_JOBS=2")
+    doc_path = os.path.join(REPO, "docs", "SELF_HOSTED_RUNNER.md")
+    doc = read(doc_path).decode("utf-8") if os.path.isfile(doc_path) else ""
+    check(bool(doc) and "USE_SELF_HOSTED_BUILD" in doc and "22.04" in doc and "2.35" in doc,
+          "docs/SELF_HOSTED_RUNNER.md documents USE_SELF_HOSTED_BUILD and Ubuntu 22.04 GLIBC <= 2.35 container")
+    # Critical #1: self-hosted builds clean staging / staging-linux before staging
+    check("Remove-Item -Recurse -Force staging" in wj and "rm -rf staging-linux" in lj,
+          "netplay-release: clears staging / staging-linux before release_stage on persistent self-hosted workspaces")
+    # Critical #2: Linux Docker runner doc chowns /var/cache/doa4-ci to runner
+    check("chown -R runner:runner /var/cache/doa4-ci" in doc,
+          "docs/SELF_HOSTED_RUNNER.md chowns /var/cache/doa4-ci for runner user")
+    # Important #1: self-hosted builds persist DOA4_LTO_CACHE_DIR outside cleaned checkout
+    check("DOA4_LTO_CACHE_DIR" in wj and "DOA4_LTO_CACHE_DIR" in lj,
+          "netplay-release: passes persistent DOA4_LTO_CACHE_DIR on self-hosted runners")
+    # Important #2: ccache hashes PGO profdata via CCACHE_EXTRAFILES
+    check("CCACHE_EXTRAFILES" in wj and "CCACHE_EXTRAFILES" in lj,
+          "netplay-release: sets CCACHE_EXTRAFILES to PGO profdata in build and build-linux")
+    # Important #4: persistent Windows rexglue-sdk resets/cleans replaced symlinks before checkout
+    check("submodule foreach --recursive" in wj and "git -C rexglue-sdk reset --hard" in wj,
+          "netplay-release build: resets/cleans persistent rexglue-sdk checkout before updating SDK commit")
 
 
 # ---- the Linux job: run_host_tests_posix.py, tests/host/posix_manifest.txt, linux-build.yml -------------------------
@@ -5881,7 +6267,7 @@ def test_netplay_release_linux_job(root):
     m_linux = re.search(r"(?ms)^  build-linux:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", t)
     check(m_linux is not None, "netplay-release: has build-linux job")
     lj = m_linux.group(1) if m_linux else ""
-    check("runs-on: ubuntu-22.04" in lj, "netplay-release build-linux: runs on ubuntu-22.04")
+    check("ubuntu-22.04" in lj and "ubuntu-24.04" not in lj, "netplay-release build-linux: defaults to ubuntu-22.04 (never 24.04)")
     check("glslc" not in lj, "netplay-release build-linux: does not install Ubuntu-24.04-only glslc on 22.04")
     check("libc++-23-dev" in lj and "libc++abi-23-dev" in lj and "-stdlib=libc++" in lj,
           "netplay-release build-linux: uses Clang 23 libc++ (supports C++23 <format> with zero GLIBCXX dep)")

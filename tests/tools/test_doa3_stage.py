@@ -406,6 +406,59 @@ class TestDoa3StageAndAsset(unittest.TestCase):
         )
         self.assertNotEqual(pin3["content_id"], pin1["content_id"])
 
+    def test_lean_staging_and_linux_platform_asset(self):
+        ed_dir, imp2_dir, imp3_dir = self._make_stage_sources(self.tmp)
+        write(os.path.join(ed_dir, "_internal", "native", "doa4_costume_probe.exe"), rnd("probe", 500))
+        write(os.path.join(ed_dir, "_internal", "python", "Lib", "site-packages", "unicorn", "lib", "unicorn.lib"),
+              rnd("ulib", 500))
+
+        # Windows lean stage strips DOA4CharacterEditor.exe, _internal/native/, and unicorn.lib.
+        win_out = os.path.join(self.tmp, "staged_win")
+        code, text = run_tool(
+            DSTAGE, "--editor", ed_dir, "--out", win_out,
+            "--importer", imp2_dir, "--doa3-importer", imp3_dir,
+        )
+        self.assertEqual(code, 0, text)
+        win_got = tree_files(win_out)
+        self.assertNotIn("engine/DOA4CharacterEditor.exe", win_got)
+        self.assertFalse(any(r.startswith("engine/_internal/native/") for r in win_got))
+        self.assertFalse(any(r.lower().endswith("unicorn.lib") for r in win_got))
+        self.assertIn("engine/_internal/python/python.exe", win_got)
+
+        # Linux stage with --platform linux --linux-python produces bin/python3 and valid Linux asset + pin.
+        lin_py = os.path.join(self.tmp, "linux_python")
+        write(os.path.join(lin_py, "bin", "python3"), rnd("elfpy", 300))
+        write(os.path.join(lin_py, "lib", "libpython3.12.so.1.0"), rnd("elfso", 300))
+        lin_out = os.path.join(self.tmp, "staged_linux")
+        lcode, ltext = run_tool(
+            DSTAGE, "--editor", ed_dir, "--out", lin_out,
+            "--importer", imp2_dir, "--doa3-importer", imp3_dir,
+            "--platform", "linux", "--linux-python", lin_py,
+        )
+        self.assertEqual(lcode, 0, ltext)
+        lin_got = tree_files(lin_out)
+        self.assertIn("engine/_internal/python/bin/python3", lin_got)
+        self.assertNotIn("engine/_internal/python/python.exe", lin_got)
+
+        games4 = make_game_files(self.tmp, ("default.xex", "chrtwo.afs", "datadvd.afs", "loadfile.afs"))
+        ccode, ctext, rp = run_gbc(self.tmp, lin_out, games4, name="linux_check.json")
+        self.assertEqual(ccode, 0, ctext)
+        asset_out = os.path.join(self.tmp, "linux_asset")
+        acode, atext = run_tool(
+            ASSET, "--doa2u", lin_out, "--doa2u-check", rp,
+            "--out", asset_out, "--platform", "linux", "--min-game-bytes", "1",
+        )
+        self.assertEqual(acode, 0, atext)
+        pin_path = os.path.join(asset_out, "doa2u_importer_pin_linux.txt")
+        self.assertTrue(os.path.isfile(pin_path))
+        pcode, ptext = run_tool(ASSET, "--check-pin", pin_path)
+        self.assertEqual(pcode, 0, ptext)
+        pin = dict(line.split("=", 1) for line in read(pin_path).decode("ascii").strip().splitlines())
+        self.assertTrue(pin["name"].startswith("DOA2U-importer-linux-"))
+        with zipfile.ZipFile(os.path.join(asset_out, pin["name"])) as z:
+            py_info = z.getinfo("doa2u/engine/_internal/python/bin/python3")
+            self.assertNotEqual((py_info.external_attr >> 16) & 0o111, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

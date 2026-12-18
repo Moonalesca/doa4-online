@@ -29,11 +29,7 @@ py -3 -I tools/pgo_recipe.py --worktree C:/doa4/doa4-online --sdk C:/doa4/rexglu
    --tag-prefix pg --toml C:/doa4/dead_or_alive_4.toml --userdata C:/doa4/userdata_pristine --cache C:/doa4/cache
 ```
 
-It builds the instrumented snapshot `<prefix>I` (`DOA4_PGO=gen:<out>/prof`), records the four training fights `tag`,
-`single`, `single_c` and `single_savanna` (muted: the toml must say `audio_mute = true`), refuses any run that did not
-end with `pgo dump: exe 0, rexruntime.dll 0` and exactly two `.profraw` files, merges them with `llvm-profdata`, and
-writes `pgo/doa4.profdata` and `pgo/source.txt` (uncommitted). `<out>/recipe.log` has one line per step and ends with
-`recipe done` or `recipe stopped: <reason>`. Commit the two files together.
+It builds the instrumented snapshot `<prefix>I` in a persistent `out/build/<platform>-amd64-pgo-gen` folder (`configure-pgo-gen` / `build-pgo-gen` on Windows, `linux-amd64-pgo-gen` on `--platform linux`), leaving `out/build/win-amd64-release` untouched. It runs all four headless fights (`tag`, `single`, `single_c`, `single_savanna`) in parallel (`--jobs 4`, `--vsync=false` unless `--vsync`) with per-script `LLVM_PROFILE_FILE`, checks `pgo dump: exe 0, dlls N/N`, merges with `llvm-profdata`, and writes `pgo/` (uncommitted). Commit the two files together.
 
 **Remake the profile for every release whose game or SDK code changed.** A profile made from other code is refused,
 never used stale.
