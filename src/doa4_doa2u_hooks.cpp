@@ -488,8 +488,8 @@ REX_HOOK_RAW(sub_82525200) {
 
   // Block confirming when the cursor is on RANDOM for a 1-costume list whose sole costume is already confirmed
   // by an opposing player, or on a real costume already confirmed by an opposing player (e.g., on an exhausted
-  // 1-costume filtered set). Checked only when a confirm button is pressed and no vertical step occurred.
-  if (player >= 0 && !sel::LivePlayers()[size_t(player)].open) {
+  // 1-costume filtered set). Checked only for locally controlled slots when confirm is pressed without vertical step.
+  if (player >= 0 && !sel::LivePlayers()[size_t(player)].open && doa4_costume_filter_slot_allowed(base, player)) {
     const uint32_t character = base[s + sel::kCharacterOffset];
     if (character < doa4::costumes::kCharCount) {
       const uint32_t pad = base[SelectBe32(base, s + sel::kPadPointerOffset)];

@@ -1,11 +1,16 @@
 # Changelog
 
-## 0.4.39 (2026-12-17)
+## 0.4.39 (2026-12-18)
 
 ### Added
 - **Vulkan unlocked frame rate (120 / 240 / Unlocked) for Linux & Windows Vulkan:** Ported the Batch-4 unlocked frame rate engine (`unlocked_frames`) to the Vulkan GPU backend with 1x-5x resolution scaling, FXAA / FXAA Extreme / gamma-only swap support, `kHostRenderTargets` and `kPixelShaderInterlock` EDRAM state save/restore, `VkQueryPool` GPU timing with `BudgetGuard` (`LateWindow` fallback on drivers without timestamps), and cross-platform `rex::platform::Wait` pacing, while preserving zero overhead at 60 FPS.
+- **Hide duplicate imported costumes (`Esc -> Extras`):** Added a **Hide duplicate imported costumes** toggle under Vanilla content that hides imported DOA2U/DOA3 costumes already present in DOA4 (keeping DOA4 > DOA2U > DOA3 across 68 known cross-game duplicates).
+- **Video menu dropdowns & Alpha-152 variants:** Updated Video settings (Frame Rate, Resolution Scale, Display Mode) to dropdowns and added Alpha-152 Light Blue and Fallen Angel custom variants.
 
 ### Fixed
+- **DOA2U/DOA3 arm proportions & DOA3 Bass (`bas01`) head alignment:** Added a draw-time 2-bone arm proportion solver for DOA2U/DOA3 costumes (fixing shoulder/arm geometry distortion on Ein, Bass, Gen Fu, Bayman, and other mismatched-proportion fighters) and raised DOA3 Bass (`bas01`) head mesh `+2.15 cm` to match DOA4/DOA2U proportions.
+- **Single-costume filtered `RANDOM` collision:** Blocked confirming `RANDOM` (or the sole costume) in offline character select when a filtered set has only one costume and an opposing player already confirmed it.
+- **Unlocked frame rate (120+ FPS) background prop flicker & multi-pass recovery:** Added unequal-count nearest-neighbor pairing, 1-in/1-out frustum-shift cycle salvage, and a global camera-VP fallback for unpaired draws (eliminating Biolab Core cloning-tube glass/panel popping during camera pans on D3D12 & Vulkan), and fixed `BudgetGuard` to re-arm recovery all the way back to 3 extra passes after two step-downs.
 - **Disappearing hands during forward dashes/backsteps & native hook constant fixes:** Fixed `BlendMorphVertices1OverVB` (`sub_823769C0`) loading `1.0f` from `0x8205FE70` instead of `0x8204FE70` (64 KiB off, corrupting `1 - w` and blowing morphed hand vertices off-screen), fixed two `-64 KiB` constant addresses in `NativeFrustumTest` (`sub_82627E08`: `0x822BC69C`, `0x821E80A4`), fixed swapped Z/W reset values (`{1, 0, 1, 0}`) in `NativeReset4Slots` (`sub_827799E8`), and fixed three `-64 KiB` ramp constants in `NativeXAudioMix` (`sub_8296E4D0`: `0x822BCA50`, `0x8229B510`, `0x82299F3C`).
 - **Body-part / hand flickering during rollback fights:** Prevented discarded rollback re-simulation frames from aging out learned dynamic vertex buffers in `submit_snapshot` (`Learner::SkipFrame` / `State::GpuDiscardedFrameBoundary`), and kept actively uploaded dynamic vertex buffers alive across post-`DrainGpu` guest/GPU lockstep (`Learner::NoteRequest`).
 - **DOA2U/DOA3 costume arm-roll rejections and rollback staleness:** Replaced `PrepareArmRoll()`'s `"Invalid forearm roll range"` throw on extreme wrist folds with a continuous zero-elbow-roll fallback, invalidated cached arm-roll poses when rollback rewinds the guest frame counter, and skipped wasted DOA2U CPU skinning during discarded rollback re-simulation frames.
@@ -14,6 +19,9 @@
 - **Unlocked frame rate round-start slowdown on heavy stages (e.g. Crash Club x3):** Restricted `BudgetGuard` observations to active-fight GPU timestamps with `OnSceneEnter()` reset, added cold-start GPU headroom protection and exponential multi-pass backoff, pre-warmed unlocked D3D12 objects with geometric buffer growth, and skipped start-save texture rewinds for newly created `COPY_DEST` textures.
 - **DOA3 Kasumi COS 1/2 hand weapon, back-sheath physics, and Ayane neck transition:** Preserved DOA3 CAT `0xFE` alternate physics tags so Kasumi's COS 1/2 (`kas00`/`kas01`) no longer draw her alternate left-hand sword or pull her back-sheath string/tassel sideways at rest; smoothed DOA3 Ayane (`aya00`-`aya04`) neck transitions by remapping interior `J(1,0)` neck spline weights (`8->5, 13->6` on `aya00`-`aya02`; `6->5, 9->6, 10->7` on `aya03`-`aya04`), damping upward interior-ring normals, and widening upper-neck seam texture blending (`conversion_version=3`).
 - **DOAX2 Kokoro fur bikini (`vco_cs_i`) floating ears:** Enabled rule H2 `HeadFit` (`HeadFit::kVco`, matching DOAX2 `vcoAA.tpr` object 2 against DOA4 `hakAA.tpr` object 0) on `vco_cs_i` so Kokoro's ears use the exact head translation instead of the torso affine map, removing the ~3.4 cm vertical / 1.7 cm forward float above her head (`proto-2c`).
+
+### Improved
+- **DOA2U/DOA3 costume import, PGO, & release CI:** Sped up DOA2U/DOA3 costume conversion using the persistent native probe server and streamlined Windows/Linux PGO and release CI pipelines.
 
 ## 0.4.38 (2026-12-17)
 

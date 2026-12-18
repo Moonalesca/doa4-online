@@ -244,6 +244,16 @@ void TestModelGuardAndSolve() {
     }
   }
 
+  // Near-straight pole continuity: a sub-2mm opposite-sign noise bend must not flip the elbow hemisphere vs straight T-pose.
+  {
+    const auto live_zero = BuildLiveArm(0, chest, d4L, 0.25, -0.35, 0.4, 0.0, -0.5);
+    const auto live_tiny_neg = BuildLiveArm(0, chest, d4L, 0.25, -0.35, 0.4, -0.004, -0.5);
+    arms::SideMatrices out_zero{}, out_tiny{};
+    CHECK(arms::SolveSide(0, chest, live_zero, d4L, srcL, out_zero));
+    CHECK(arms::SolveSide(0, chest, live_tiny_neg, d4L, srcL, out_tiny));
+    CHECK(Dist(Col3(out_zero[4]), Col3(out_tiny[4])) < 5e-3);
+  }
+
   // Over-extended reach (Bass throwing straight punch: DOA2U arm 35.8mm shorter than DOA4): clamps cleanly without NaN or detach.
   const arms::SideNativePivots bass4L{{+0.2040f, +0.3087f, -0.0331f}, {+0.2922f, 0.0f, 0.0f}, {+0.2922f, 0.0f, 0.0f}};
   const arms::SidePivots bass2L{true, true, true, {+0.2132f, +0.2500f, -0.0185f}, {+0.2743f, 0.0f, 0.0f}, {+0.2743f, 0.0f, 0.0f}};

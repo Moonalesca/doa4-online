@@ -272,7 +272,7 @@ bool SolveSide(size_t side, const Matrix& chest, const SideMatrices& live, const
   const DVec3 fallback_pole = Normalize(fallback_raw, {0.0, 0.0, -1.0});
   const double el_norm = Norm(el_out);
   DVec3 pole_hint = fallback_pole;
-  if (el_norm > 1e-4) {
+  if (el_norm > 0.002) {
     const DVec3 el_dir = Scale(el_out, 1.0 / el_norm);
     const double t = std::clamp((el_norm - 0.002) / 0.008, 0.0, 1.0);
     // Keep fallback in the same hemisphere as the live elbow bend before blending.

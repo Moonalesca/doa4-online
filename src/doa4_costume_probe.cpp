@@ -4,6 +4,7 @@
 // initialization, serving framed binary batches over stdin/stdout.
 
 #include "doa4_costume_probe.h"
+#include "doa4_costumes.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -389,7 +390,7 @@ int RunServer(const rex::CLIArgList& args) {
         const uint8_t* rec = payload.data() + 4u + size_t(i) * kSkeletonRecordSize;
         const uint32_t character = ReadBE32(rec + 4);
         const uint32_t flags = ReadBE32(rec + 12);
-        if (character >= 256u) {
+        if (character >= doa4::costumes::kCharCount) {
           if (!pipe.WriteError("skeleton batch character out of range")) {
             runtime.Unload();
             probe_app.Shutdown();

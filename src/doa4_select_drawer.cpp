@@ -394,10 +394,11 @@ void DrawRow(PPCContext& __restrict ctx, uint8_t* base, const Window& window) {
     rex::memory::store<uint8_t>(base + draw + 32, on ? 255 : 127);
   }
   if (window.random_blocked && !window.list) {
-    const float scale = LoadFloat(base, kScaleOff);
+    const bool on = costume == window.highlight;
+    const float scale = LoadFloat(base, on ? kScaleOn : kScaleOff);
     StoreFloat(base, draw + 24, scale);
     StoreFloat(base, draw + 28, scale);
-    rex::memory::store<uint8_t>(base + draw + 32, 64);
+    rex::memory::store<uint8_t>(base + draw + 32, on ? 96 : 64);
   }
   if (sw::IsRandomRow(window.random_slot, window.list, costume, window.count)) {
     const float x = LoadFloat(base, kPosition + 0), y = LoadFloat(base, kPosition + 4);

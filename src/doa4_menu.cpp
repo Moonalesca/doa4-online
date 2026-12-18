@@ -197,7 +197,7 @@ constexpr const char* kVanillaNote =
     "(Turns off all custom costumes not included inside the retail DoA4 game files)";
 constexpr const char* kHideDuplicateCostumesLabel = "Hide duplicate imported costumes";
 constexpr const char* kHideDuplicateCostumesNote =
-    "(Hides imported DOA2U/DOA3 duplicates already in DOA4, keeping DOA4 > DOA2U > DOA3)";
+    "(Hides imported DOA2U/DOA3 duplicates already in DOA4, keeping DOA4 > DOA2U > DOA3; retail duplicates stay hidden even if locked)";
 constexpr const char* kStoryRandomCpuCostumesLabel = "Random CPU costumes in Story Mode";
 constexpr const char* kStoryRandomCpuCostumesNote =
     "CPUs use all installed costumes, variants, and Alpha-152 custom colours. Some costumes may glitch during "

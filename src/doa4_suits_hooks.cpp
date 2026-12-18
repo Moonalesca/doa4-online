@@ -1568,9 +1568,9 @@ static std::vector<doa4::costume_filter::Catalog::CommittedEntry> CollectOpponen
   namespace sel = doa4::doa2u_select;
   std::vector<cf::Catalog::CommittedEntry> out;
   if (character < 0 || character >= int(doa4::costumes::kCharCount)) return out;
-  const bool is_mode3 =
-      gate::InRoom() && Be32Bytes(base, kOnlineWord) != 0 && base[kRoomBase + kRoomModeOffset] == 2u;
-  if (is_mode3) return out;
+  // Disable opponent-committed blocking in DOA ONLINE rooms (Mode 3 private select has no visible opponent picks,
+  // and shared room select does not replicate each peer's costume set category so blocking could diverge across peers).
+  if (gate::InRoom() && Be32Bytes(base, kOnlineWord) != 0) return out;
 
   const PPCContext saved = ctx;
   const unsigned csr = _mm_getcsr();
