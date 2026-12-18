@@ -11496,6 +11496,63 @@ def main():
             sys.exit(1)
         tests = [t for i, t in enumerate(tests) if i % total == idx - 1]
         print(f"NP_TOOLS_SHARD={idx}/{total}: {len(tests)} tests", flush=True)
+    subshard = os.environ.get("NP_TOOLS_SUBSHARD")
+    if subshard:
+        parts = subshard.split("/")
+        if len(parts) != 2 or not all(p.isdigit() for p in parts):
+            print(f"FAIL invalid NP_TOOLS_SUBSHARD={subshard!r} (expected K/N)")
+            sys.exit(1)
+        sidx, stotal = int(parts[0]), int(parts[1])
+        if stotal < 1 or sidx < 1 or sidx > stotal:
+            print(f"FAIL invalid NP_TOOLS_SUBSHARD={subshard!r} (need 1 <= K <= N)")
+            sys.exit(1)
+        tests = [t for i, t in enumerate(tests) if i % stotal == sidx - 1]
+    jobs_raw = os.environ.get("NP_TOOLS_JOBS", "").strip()
+    jobs = 1
+    if jobs_raw:
+        if not jobs_raw.isdigit() or int(jobs_raw) < 1:
+            print(f"FAIL invalid NP_TOOLS_JOBS={jobs_raw!r} (need integer >= 1)")
+            sys.exit(1)
+        jobs = int(jobs_raw)
+    if jobs > 1 and not subshard and len(tests) > 1:
+        import concurrent.futures
+        workers = min(jobs, len(tests))
+        print(f"NP_TOOLS_JOBS={workers}: running {len(tests)} tests across {workers} workers", flush=True)
+
+        def _run_worker(k):
+            wtmp = tempfile.mkdtemp(prefix=f"np_tools_w{k}_", dir=long_temp)
+            env = dict(os.environ, NP_TOOLS_JOBS="1", NP_TOOLS_SUBSHARD=f"{k}/{workers}", TEMP=wtmp, TMP=wtmp)
+            try:
+                p = subprocess.run([sys.executable, "-I", os.path.abspath(__file__)],
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+                return k, p.returncode, p.stdout + p.stderr
+            finally:
+                shutil.rmtree(wtmp, ignore_errors=True)
+
+        total_checks = 0
+        total_failures = 0
+        bad_rc = False
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for k, rc, out in pool.map(_run_worker, range(1, workers + 1)):
+                m = None
+                for line in reversed(out.splitlines()):
+                    m = re.fullmatch(r"(\d+) checks, (\d+) failures", line.strip())
+                    if m:
+                        break
+                if m:
+                    total_checks += int(m.group(1))
+                    total_failures += int(m.group(2))
+                else:
+                    total_failures += 1
+                    bad_rc = True
+                if rc != 0 or (m and int(m.group(2)) > 0):
+                    bad_rc = True
+                    print(f"--- worker {k}/{workers} (exit {rc}) ---\n{out}", flush=True)
+        print(f"{total_checks} checks, {total_failures} failures")
+        if total_checks == 0:
+            print("FAIL no checks ran")
+            sys.exit(1)
+        sys.exit(1 if (total_failures or bad_rc) else 0)
     for name, fn in tests:
         root = tempfile.mkdtemp(prefix="np_tools_")
         try:

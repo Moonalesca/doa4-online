@@ -4862,6 +4862,33 @@ def test_host_tests_shard_and_lld(root):
           f"run_afs_overlay_test.bat respects DOA4_VSDEVCMD:\n{afs_bat[:300]}")
 
 
+def test_np_tools_parallel_jobs(root):
+    """Project 2 Task 3: NP_TOOLS_JOBS process-isolated sub-sharding in tests/tools/test_np_tools.py."""
+    np_test = os.path.join(REPO, "tests", "tools", "test_np_tools.py")
+    base_env = {k: v for k, v in os.environ.items() if not k.startswith("NP_TOOLS_")}
+    base_env["NP_TOOLS_ONLY"] = "rpo_server_set_"
+
+    def run_np(extra):
+        env = dict(base_env, **extra)
+        p = subprocess.run([sys.executable, "-I", np_test], capture_output=True, text=True, env=env, timeout=120)
+        return p.returncode, p.stdout + p.stderr
+
+    rc1, out1 = run_np({"NP_TOOLS_JOBS": "1"})
+    m1 = re.search(r"(\d+) checks, (\d+) failures", out1)
+    check(rc1 == 0 and m1 is not None and int(m1.group(1)) > 0 and int(m1.group(2)) == 0,
+          f"test_np_tools NP_TOOLS_JOBS=1 baseline: rc={rc1}\n{out1}")
+    rc2, out2 = run_np({"NP_TOOLS_JOBS": "2"})
+    m2 = re.search(r"(\d+) checks, (\d+) failures", out2)
+    check(rc2 == 0 and m2 is not None and m1 is not None
+          and int(m2.group(1)) == int(m1.group(1)) and int(m2.group(2)) == 0
+          and "NP_TOOLS_JOBS=2" in out2,
+          f"test_np_tools NP_TOOLS_JOBS=2 matches exact check count and announces parallel workers: rc={rc2}\n{out2}")
+    for bad in ("0", "abc", "-1"):
+        rcb, outb = run_np({"NP_TOOLS_JOBS": bad})
+        check(rcb == 1 and "invalid NP_TOOLS_JOBS" in outb,
+              f"test_np_tools rejects invalid NP_TOOLS_JOBS={bad!r}: rc={rcb}\n{outb}")
+
+
 # ---- the Linux job: run_host_tests_posix.py, tests/host/posix_manifest.txt, linux-build.yml -------------------------
 
 RUN_POSIX = os.path.join(TOOLS, "run_host_tests_posix.py")
