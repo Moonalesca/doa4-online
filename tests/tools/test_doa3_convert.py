@@ -1508,6 +1508,138 @@ class Doa3MorphAndApaTests(unittest.TestCase):
         self.assertEqual(v_eye[3:], (0.0, 0.0, 1.0, 0.5, 0.5))
         self.assertAlmostEqual(v_body[1], 0.2, places=5)
 
+    def test_batch_worker_variants_and_cli_probe_exe(self) -> None:
+        from doa3_importer import batch_worker, cli
+
+        sample_src = (
+            "def main():\n"
+            "    verts = [[0.0, 0.0, 0.0]]\n"
+            "    delta = 0.0\n"
+            "    verts[:, :3] += delta\n"
+            "    commands = []\n"
+            "    shadows = []\n"
+            "    if shadows:\n"
+            "        commands.append(4)\n"
+            "        for s in shadows:\n"
+            "            commands.append(s)\n"
+            "    return commands\n"
+        )
+        variants = batch_worker.build_doa3_body_writer_variants(
+            sample_src, "doa2u_body_writer.py", doa3_worker_mod=self.doa3_worker
+        )
+        self.assertEqual(set(variants.keys()), {"editor", "pivot"})
+        self.assertTrue(callable(variants["editor"].main))
+        self.assertTrue(callable(variants["pivot"].main))
+
+        with self.assertRaises(self.doa3_worker.PivotRefused):
+            batch_worker.build_doa3_body_writer_variants(
+                "def main():\n    pass\n", "doa2u_body_writer.py", doa3_worker_mod=self.doa3_worker
+            )
+
+        args = cli.parser().parse_args(
+            [
+                "import",
+                "--user-data", "ud",
+                "--engine", "eng",
+                "--game", "game",
+                "--doa3", "doa3",
+                "--probe-exe", "/tmp/dead_or_alive_4",
+            ]
+        )
+        self.assertEqual(args.probe_exe, "/tmp/dead_or_alive_4")
+
+    def test_convert_routes_pooled_unified_pool(self) -> None:
+        from doa3_importer import convert
+        tmp = tempfile.mkdtemp(prefix="doa3_pool_test_")
+        try:
+            fake_batch = os.path.join(tmp, "fake_batch.py")
+            with open(fake_batch, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import json, os, sys\n"
+                    "for line in sys.stdin:\n"
+                    "    line = line.strip()\n"
+                    "    if not line:\n"
+                    "        continue\n"
+                    "    req = json.loads(line)\n"
+                    "    with open(req['recipe_path'], encoding='utf-8') as rf:\n"
+                    "        spec = json.load(rf)\n"
+                    "    tgt = spec['target']['asset']\n"
+                    "    rt = os.path.join(req['build_dir'], 'runtime')\n"
+                    "    os.makedirs(rt, exist_ok=True)\n"
+                    "    with open(os.path.join(rt, 'package.json'), 'w', encoding='utf-8') as pf:\n"
+                    "        json.dump({'upper_arm_frame': 'whole_arm'}, pf)\n"
+                    "    for name in (tgt + '.tpr', tgt + '.cat', 'doa2u-surface.bin'):\n"
+                    "        with open(os.path.join(rt, name), 'wb') as of:\n"
+                    "            of.write((req['route'] + ':' + str(os.getpid())).encode())\n"
+                    "    with open(req['log_path'], 'w', encoding='utf-8') as lf:\n"
+                    "        lf.write('ok\\n')\n"
+                    "    sys.stdout.write(json.dumps({'exit_code': 0, 'error': None}) + '\\n')\n"
+                    "    sys.stdout.flush()\n"
+                )
+            eng = os.path.join(tmp, "engine")
+            internal = os.path.join(eng, "_internal")
+            py_dir = os.path.join(internal, "python")
+            os.makedirs(py_dir, exist_ok=True)
+            with open(os.path.join(eng, "DOA4CharacterEditor.exe"), "wb") as fh:
+                fh.write(b"MZ")
+            with open(os.path.join(internal, "package.json"), "w", encoding="utf-8") as fh:
+                json.dump({"name": "test"}, fh)
+            with open(os.path.join(internal, "engine.zip"), "wb") as fh:
+                fh.write(b"PK\x05\x06" + b"\x00" * 18)
+            with open(os.path.join(py_dir, "python.exe"), "wb") as fh:
+                fh.write(b"MZ")
+            game_dir = os.path.join(tmp, "game")
+            os.makedirs(game_dir, exist_ok=True)
+            xex_bytes = b"SYNTHETIC_DOA4_DEFAULT_XEX"
+            with open(os.path.join(game_dir, "default.xex"), "wb") as fh:
+                fh.write(xex_bytes)
+            for afs_name in ("chrone.afs", "chrtwo.afs", "chrthree.afs"):
+                with open(os.path.join(game_dir, afs_name), "wb") as fh:
+                    fh.write(b"AFS\0" + afs_name.encode("ascii"))
+            doa3_dir = os.path.join(tmp, "doa3")
+            os.makedirs(doa3_dir, exist_ok=True)
+            xbe = os.path.join(doa3_dir, "Default.xbe")
+            with open(xbe, "wb") as fh:
+                fh.write(b"XBEH")
+            with open(os.path.join(doa3_dir, "loadfile.afs"), "wb") as fh:
+                fh.write(_build_minimal_afs())
+            pins = {
+                _sha256_bytes(xex_bytes): {"key": "rev1", "label": "DOA4 Rev 1 Synthetic", "templates_verified": True}
+            }
+            r_ed = _recipe("tin00", 2, "tin00")
+            r_piv = _recipe("kas00", 5, "kas00")
+
+            orig_batch_cmd = convert.default_batch_command
+            try:
+                convert.default_batch_command = lambda _py: [sys.executable, fake_batch]
+                reports = convert.convert_routes(
+                    {"editor": [r_ed], "pivot": [r_piv]},
+                    engine_dir=eng,
+                    cache_root=os.path.join(tmp, "cache"),
+                    game_dir=game_dir,
+                    doa3_dir=doa3_dir,
+                    source_executable=xbe,
+                    doa4_pins=pins,
+                    max_parallel=1,
+                    slot_cap=1,
+                    use_pool=True,
+                )
+            finally:
+                convert.default_batch_command = orig_batch_cmd
+
+            self.assertEqual(reports["editor"]["totals"]["ok"], 1)
+            self.assertEqual(reports["pivot"]["totals"]["ok"], 1)
+            with open(reports["editor"]["recipes"][0]["outputs"]["runtime/doa2u-surface.bin"], "rb") as fh:
+                ed_surf = fh.read()
+            with open(reports["pivot"]["recipes"][0]["outputs"]["runtime/doa2u-surface.bin"], "rb") as fh:
+                piv_surf = fh.read()
+            # Both routes served by the SAME persistent worker PID in max_parallel=1 mode!
+            self.assertTrue(ed_surf.startswith(b"editor:"))
+            self.assertTrue(piv_surf.startswith(b"pivot:"))
+            self.assertEqual(ed_surf.split(b":", 1)[1], piv_surf.split(b":", 1)[1])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

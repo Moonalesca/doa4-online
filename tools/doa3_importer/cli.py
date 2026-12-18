@@ -38,6 +38,7 @@ def parser():
         help="run from DOA4 itself: derive templates, write costumes_work/doa3.new and doa3.ready, sweep cache",
     )
     imp.add_argument("--progress", action="store_true", help="print machine-readable @ lines on stdout")
+    imp.add_argument("--probe-exe", default=None, help="path to dead_or_alive_4[.exe] for headless --costume-probe-server")
     return p
 
 
@@ -52,6 +53,9 @@ def main(argv=None) -> int:
         modes["from_game"] = True
     if args.progress:
         modes["progress"] = importer.emit
+    prev_probe = os.environ.get("DOA4_COSTUME_PROBE_EXE")
+    if args.probe_exe:
+        os.environ["DOA4_COSTUME_PROBE_EXE"] = os.path.abspath(args.probe_exe)
     try:
         importer.run_import(
             args.user_data,
@@ -65,4 +69,10 @@ def main(argv=None) -> int:
     except ImportRefused as exc:
         print(f"import refused: {exc}", file=sys.stderr)
         return 1
+    finally:
+        if args.probe_exe:
+            if prev_probe is None:
+                os.environ.pop("DOA4_COSTUME_PROBE_EXE", None)
+            else:
+                os.environ["DOA4_COSTUME_PROBE_EXE"] = prev_probe
     return 0

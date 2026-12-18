@@ -13,8 +13,13 @@ import uuid
 
 from . import ImportRefused, doa3_native, sources
 from . import reuse as _reuse
+try:
+    from ..doa2u_importer.worker_pool import WorkerPool
+except ImportError:
+    from doa2u_importer.worker_pool import WorkerPool
 
 WORKER = os.path.abspath(os.path.join(os.path.dirname(__file__), "doa3_worker.py"))
+BATCH_WORKER = os.path.abspath(os.path.join(os.path.dirname(__file__), "batch_worker.py"))
 PYTHON_FLAGS = ("-X", "utf8", "-E", "-s", "-B")
 MAX_PARALLEL = 2
 MAX_SLOTS = 8
@@ -105,6 +110,11 @@ def default_worker_command(python_exe, worker_py=WORKER):
 def default_pivot_command(python_exe, worker_py=WORKER):
     """Return isolated command prefix for pivot-route (eye-shift removed) DOA3 conversion."""
     return [os.path.abspath(python_exe), *PYTHON_FLAGS, os.path.abspath(worker_py), "--pivot"]
+
+
+def default_batch_command(python_exe, worker_py=None):
+    """Persistent DOA3 batch worker command prefix: runs batch_worker.py --serve with isolated Python flags."""
+    return [os.path.abspath(python_exe), *PYTHON_FLAGS, BATCH_WORKER, "--serve"]
 
 
 def worker_environment(extra=None, *, base=None, editor_exe=None, cache_dir=None):
@@ -332,29 +342,69 @@ def _run_attempt(job, folder):
 
     build = os.path.join(folder, "build")
     log = os.path.join(folder, "import.log")
-    argv = [*job["command"], "--build", recipe_path, "--output", build]
-    try:
-        with open(log, "wb") as out:
-            try:
-                proc = subprocess.Popen(
-                    argv,
-                    cwd=job["cwd"],
-                    env=job["env"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=out,
-                    stderr=subprocess.STDOUT,
-                    creationflags=NO_WINDOW,
-                )
-            except OSError as e:
-                run["reason"] = "could not start the worker (%s)" % e
+    pool = job.get("pool")
+    if pool is not None:
+        req = {
+            "recipe_path": recipe_path,
+            "build_dir": build,
+            "log_path": log,
+            "route": job["route"],
+            "cache_dir": job["cache"],
+            "skel_cache": job.get("skel_cache"),
+        }
+        exit_code, err = pool.run(req, job["timeout"])
+        run["exit_code"] = exit_code
+        if exit_code is None:
+            run["reason"] = err or "worker failed"
+        elif exit_code != 0:
+            has_log = os.path.isfile(log)
+            tail = _log_tail(log) if has_log else ""
+            logs_dir = os.path.join(build, "logs")
+            if tail:
+                if err and err not in tail:
+                    run["reason"] = "worker exit code %d (%s); last lines of %s:\n%s\n(step logs: %s)" % (
+                        exit_code, err, log, tail, logs_dir)
+                else:
+                    run["reason"] = "worker exit code %d; last lines of %s:\n%s\n(step logs: %s)" % (
+                        exit_code, log, tail, logs_dir)
+            elif err:
+                run["reason"] = "worker exit code %d (%s)" % (exit_code, err)
+            elif has_log:
+                run["reason"] = "worker exit code %d; last lines of %s:\n%s\n(step logs: %s)" % (
+                    exit_code, log, tail, logs_dir)
             else:
+                run["reason"] = "worker exit code %d; %s missing (step logs: %s)" % (
+                    exit_code, log, logs_dir)
+        elif err is not None:
+            run["reason"] = err
+        else:
+            run["reason"] = _check_outputs(build, job["target"])
+        run["seconds"] = time.monotonic() - started
+        return run
+    else:
+        argv = [*job["command"], "--build", recipe_path, "--output", build]
+        try:
+            with open(log, "wb") as out:
                 try:
-                    run["exit_code"] = proc.wait(job["timeout"])
-                except subprocess.TimeoutExpired:
-                    _end_tree(proc)
-                    run["reason"] = "timeout after %g s" % job["timeout"]
-    except OSError as e:
-        run["reason"] = "could not write %s (%s)" % (log, e)
+                    proc = subprocess.Popen(
+                        argv,
+                        cwd=job["cwd"],
+                        env=job["env"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=out,
+                        stderr=subprocess.STDOUT,
+                        creationflags=NO_WINDOW,
+                    )
+                except OSError as e:
+                    run["reason"] = "could not start the worker (%s)" % e
+                else:
+                    try:
+                        run["exit_code"] = proc.wait(job["timeout"])
+                    except subprocess.TimeoutExpired:
+                        _end_tree(proc)
+                        run["reason"] = "timeout after %g s" % job["timeout"]
+        except OSError as e:
+            run["reason"] = "could not write %s (%s)" % (log, e)
 
     if run["reason"] is None:
         if run["exit_code"] != 0:
@@ -591,6 +641,30 @@ def _build_and_write_report(cache, entries, *, game_dir, source_directory, sourc
     return report
 
 
+def _resolve_pooled(use_pool, worker_command, pivot_command):
+    custom = worker_command is not None or pivot_command is not None
+    if use_pool is None:
+        return not custom
+    return bool(use_pool) and not custom
+
+
+def _execute_jobs(items, *, job_of, run_item, pooled, python, internal, run_env, skel_cache, workers):
+    if pooled and items:
+        with WorkerPool(default_batch_command(python), cwd=internal, env=run_env, max_workers=workers) as batch_pool:
+            for item in items:
+                job = job_of(item)
+                job["pool"] = batch_pool
+                job["skel_cache"] = skel_cache
+            if workers <= 1 or len(items) <= 1:
+                return [run_item(it) for it in items]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                return list(executor.map(run_item, items))
+    if workers <= 1 or len(items) <= 1:
+        return [run_item(it) for it in items]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+        return list(executor.map(run_item, items))
+
+
 def convert(
     recipes,
     *,
@@ -614,7 +688,6 @@ def convert(
     use_pool=None,
 ):
     """Validate sources and run isolated per-recipe DOA3 conversions into `cache_dir`."""
-    _ = use_pool
     if reuse is not None:
         if not isinstance(reuse, dict) or not {"store", "conversion_version", "engine_hashes", "input_pins"} <= set(reuse):
             raise ImportRefused(
@@ -683,6 +756,8 @@ def convert(
     os.makedirs(cache, exist_ok=True)
     cores, ram = machine()
     workers = max(1, min(slot_count(cores, ram), int(max_parallel), int(slot_cap), max(1, len(jobs))))
+    pooled = _resolve_pooled(use_pool, worker_command, pivot_command)
+    skel_cache = os.path.join(cache, "_skel_cache") if pooled else None
 
     def run_job(job):
         entry = _convert_one(job)
@@ -690,11 +765,17 @@ def convert(
             progress(entry)
         return entry
 
-    if workers <= 1 or len(jobs) <= 1:
-        entries = [run_job(j) for j in jobs]
-    else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-            entries = list(executor.map(run_job, jobs))
+    entries = _execute_jobs(
+        jobs,
+        job_of=lambda j: j,
+        run_item=run_job,
+        pooled=pooled,
+        python=python,
+        internal=internal,
+        run_env=run_env,
+        skel_cache=skel_cache,
+        workers=workers,
+    )
 
     return _build_and_write_report(
         cache,
@@ -728,34 +809,135 @@ def convert_routes(
     reuse=None,
     use_pool=None,
 ):
-    """Run conversions split by route (`editor`, `pivot`) under `<cache_root>/<route>`."""
+    """Run conversions split by route (`editor`, `pivot`) under `<cache_root>/<route>`.
+
+    When pooled (default without custom worker commands), both routes share one unified
+    WorkerPool and SkeletonCache so slow tails in one route never starve CPU cores.
+    """
     root_abs = os.path.abspath(cache_root)
     os.makedirs(root_abs, exist_ok=True)
     for r in route_recipes:
         route_for(None, r)
-    reports = {}
+
+    pooled = _resolve_pooled(use_pool, worker_command, pivot_command)
+    if not pooled:
+        reports = {}
+        for chosen_route in ROUTES:
+            batch = list(route_recipes.get(chosen_route) or ())
+            reports[chosen_route] = convert(
+                batch,
+                engine_dir=engine_dir,
+                cache_dir=os.path.join(root_abs, chosen_route),
+                game_dir=game_dir,
+                doa3_dir=doa3_dir,
+                source_executable=source_executable,
+                worker_command=worker_command,
+                pivot_command=pivot_command,
+                expected=expected,
+                max_parallel=max_parallel,
+                timeout=timeout,
+                env=env,
+                doa4_pins=doa4_pins,
+                left_out=left_out,
+                route=chosen_route,
+                slot_cap=slot_cap,
+                progress=progress,
+                reuse=reuse,
+                use_pool=False,
+            )
+        return reports
+
+    if reuse is not None:
+        if not isinstance(reuse, dict) or not {"store", "conversion_version", "engine_hashes", "input_pins"} <= set(reuse):
+            raise ImportRefused(
+                "reuse", "must be dict(store, conversion_version, engine_hashes, input_pins)"
+            )
+    internal, editor_exe, python, source_directory, xbe_abs, known = _validate_conversion_inputs(
+        engine_dir=engine_dir,
+        game_dir=game_dir,
+        doa3_dir=doa3_dir,
+        source_executable=source_executable,
+        expected=expected,
+        max_parallel=max_parallel,
+        slot_cap=slot_cap,
+        doa4_pins=doa4_pins,
+        needs_python=True,
+    )
+    run_env = worker_environment(env, editor_exe=editor_exe, cache_dir=root_abs)
+    commands = {
+        "editor": _resolve_cmd(None, default_worker_command, python),
+        "pivot": _resolve_cmd(None, default_pivot_command, python),
+    }
+    job_key = (reuse["store"], _make_job_key_fn(reuse, commands)) if reuse is not None else None
+
+    route_caches = {r: os.path.join(root_abs, r) for r in ROUTES}
+    for r in ROUTES:
+        os.makedirs(route_caches[r], exist_ok=True)
+
+    scheduled = []
     for chosen_route in ROUTES:
         batch = list(route_recipes.get(chosen_route) or ())
-        reports[chosen_route] = convert(
-            batch,
-            engine_dir=engine_dir,
-            cache_dir=os.path.join(root_abs, chosen_route),
+        seen = set()
+        rcache = route_caches[chosen_route]
+        for spec in batch:
+            asset = spec["source"]["asset"]
+            if asset in seen:
+                raise ImportRefused(asset, "appears twice in the recipe list")
+            seen.add(asset)
+            check_attempt_dir(_attempt_dir(rcache, asset, 1), rcache)
+            job = dict(
+                asset=asset,
+                character=spec["source"]["character"],
+                target=spec["target"]["asset"],
+                spec=recipe_input(spec, game_dir=game_dir, doa3_dir=source_directory, source_executable=xbe_abs),
+                listed=known.get((asset, chosen_route)),
+                cache=rcache,
+                cwd=internal,
+                env=run_env,
+                route=chosen_route,
+                command=commands[chosen_route],
+                timeout=timeout,
+            )
+            if job_key is not None:
+                job.update(store=job_key[0], key=job_key[1](spec, chosen_route))
+            scheduled.append((chosen_route, job))
+
+    cores, ram = machine()
+    workers = max(1, min(slot_count(cores, ram), int(max_parallel), int(slot_cap), max(1, len(scheduled))))
+    skel_cache = os.path.join(root_abs, "_skel_cache")
+
+    def run_item(item):
+        r, job = item
+        entry = _convert_one(job)
+        if progress is not None:
+            progress(entry)
+        return r, entry
+
+    results = _execute_jobs(
+        scheduled,
+        job_of=lambda it: it[1],
+        run_item=run_item,
+        pooled=True,
+        python=python,
+        internal=internal,
+        run_env=run_env,
+        skel_cache=skel_cache,
+        workers=workers,
+    )
+    by_route = {r: [] for r in ROUTES}
+    for r, entry in results:
+        by_route[r].append(entry)
+
+    reports = {}
+    for chosen_route in ROUTES:
+        reports[chosen_route] = _build_and_write_report(
+            route_caches[chosen_route],
+            by_route[chosen_route],
             game_dir=game_dir,
-            doa3_dir=doa3_dir,
-            source_executable=source_executable,
-            worker_command=worker_command,
-            pivot_command=pivot_command,
-            expected=expected,
-            max_parallel=max_parallel,
-            timeout=timeout,
-            env=env,
-            doa4_pins=doa4_pins,
+            source_directory=source_directory,
+            source_executable=xbe_abs,
             left_out=left_out,
-            route=chosen_route,
-            slot_cap=slot_cap,
-            progress=progress,
             reuse=reuse,
-            use_pool=use_pool,
         )
     return reports
 

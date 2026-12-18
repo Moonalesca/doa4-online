@@ -1010,12 +1010,17 @@ def _install_strip_faces_hook(doa4_formats_mod, all_candidates, originals) -> No
     )
 
 
-def _load_optional_hotspot_modules(modules, editor_paths_mod):
+def _load_optional_hotspot_modules(modules, editor_paths_mod, skip_doa2u_source_hooks=False):
     if hasattr(editor_paths_mod, "data") and not callable(editor_paths_mod.data):
         raise FastHookError("tools.editor_paths.data is present but not callable")
 
     optional = {}
     for mod_name, attrs in _OPTIONAL_HOTSPOT_ATTRS:
+        if skip_doa2u_source_hooks and mod_name in (
+            "tools.doa2u_resources.morph",
+            "tools.doa2u_resources.formats",
+        ):
+            continue
         if modules is None:
             try:
                 mod = importlib.import_module(mod_name)
@@ -1078,6 +1083,7 @@ def install_runtime_hooks(
     modules=None,
     probe_exe=None,
     skip_binding_probe=False,
+    skip_doa2u_source_hooks=False,
 ) -> RuntimeHandle:
     """Install in-process AFS, MachineCache, SkeletonCache, persistent probe, and textures.png skip hooks."""
     loaded = _load_required_modules(modules)
@@ -1085,7 +1091,9 @@ def install_runtime_hooks(
     cli_mod = loaded["tools.doa2u_resources.cli"]
     editor_paths_mod = loaded["tools.editor_paths"]
     prep_conv_mod = loaded["prepare_doa2u_conversion"]
-    optional = _load_optional_hotspot_modules(modules, editor_paths_mod)
+    optional = _load_optional_hotspot_modules(
+        modules, editor_paths_mod, skip_doa2u_source_hooks=skip_doa2u_source_hooks
+    )
 
     orig_machine = native_mod.Machine
     orig_cli_execute = cli_mod.execute
@@ -1292,7 +1300,7 @@ def install_runtime_hooks(
                 cat_obj = formats_mod.Cat(cat_path.read_bytes())
                 character = cfg_data["character"]
                 mode_op = next(c["operand"] for c in cat_obj.commands if c["opcode"] == -1)
-                flags = machine_cache.acquire().joint_frame_flags(character, cat_obj)
+                flags = native_mod.Machine().joint_frame_flags(character, cat_obj)
                 cal_sha = _file_sha256_cached(cal_sha_cache, cal_path)
                 profile_key = json.loads((out_path / "game-version.json").read_text(encoding="utf-8"))["key"]
                 cache_key = active_skel_cache.key(
@@ -1343,9 +1351,10 @@ def install_runtime_hooks(
     # Apply all patches only after validation succeeded (atomic fail-closed).
     all_candidates = (*loaded.values(), *optional.values(), *list(sys.modules.values()))
 
-    originals.append((native_mod, "Machine", orig_machine))
-    native_mod.Machine = machine_factory
-    _rebind_attr(all_candidates, ("Machine",), orig_machine, machine_factory, originals, skip_ids=(id(native_mod),))
+    if not skip_doa2u_source_hooks:
+        originals.append((native_mod, "Machine", orig_machine))
+        native_mod.Machine = machine_factory
+        _rebind_attr(all_candidates, ("Machine",), orig_machine, machine_factory, originals, skip_ids=(id(native_mod),))
 
     originals.append((subproc_obj, "run", orig_subproc_run))
     subproc_obj.run = hooked_subproc_run
