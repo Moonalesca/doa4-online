@@ -49,7 +49,10 @@ inline constexpr std::array<uint32_t, 4> kButtonBit{kA, kX, kY, kStart};  // und
 // Y r5 2 or Start r5 3 at the shared last site).
 inline constexpr std::array<uint32_t, 9> kConfirmSites{0x8252533C, 0x82525370, 0x825253D0, 0x82525410, 0x82525440,
                                                        0x82525474, 0x825254A8, 0x825254D8, 0x8252550C};
-inline constexpr uint32_t kPreviewLookup = 0x82526D90;  // return address of sub_82526CF0's call of sub_82526B78
+inline constexpr uint32_t kPreviewLookup = 0x82526D90;        // return address of sub_82526CF0's call of sub_82526B78 (r30 = struct)
+inline constexpr uint32_t kPreviewCancelLookup = 0x82526FE4;  // back-out preview sync call of sub_82526B78 (r30 = struct)
+inline constexpr uint32_t kPreviewTeamLookup = 0x825267AC;    // sub_825265E0's team preview call of sub_82526B78 (r31 = struct)
+inline constexpr uint32_t kPreviewInitLookup = 0x82521F14;    // initial select preview call of sub_82526B78 (r29 = struct)
 inline constexpr uint32_t kConfirmSound = 60;            // sub_82543010(r3 = 60, f1 = float at kSoundGain)
 inline constexpr uint32_t kSoundGain = 0x8204FE70;
 // Task 8: the second list's buttons and sounds. B / Back: the original's own test `andi. r10,r11,544` (.19:36169).
@@ -69,9 +72,15 @@ int Fold(int row, int underwear, int U);
 // ---- Where the hooks learn U and R (ruling Q7.1, finding 6: keyed by the outfit's first model, which a costume box
 // toggle keeps while it renumbers costumes).
 struct Dims {
-  int underwear = 1;  // U
-  int rows = 1;       // R
+  int underwear = 1;    // U
+  int rows = 1;         // R
+  int default_row = 0;  // initial 2nd-list cursor and default uncommitted preview row (0..rows-1)
 };
+// Clamped default row in 0..dims.rows-1 (0 when out of range).
+int DefaultRow(const Dims& dims);
+// Default 2nd-list row for a format 2 outfit (Leon DOA2U costumes that originally wore glasses default to their own
+// glasses row: leo03 -> g1, leo04 -> g2, leo06 -> g3; all other outfits default to 0).
+int DefaultRowForOutfit(const library::Outfit& outfit);
 // Character c's outfits as (first model, Dims) pairs; replaces what c had. Written once at start-up (the app's
 // InstallLobbyCostumes, before any hooked guest code runs) and only read afterwards.
 void SetOutfits(int character, std::vector<std::pair<int, Dims>> by_first_model);
@@ -149,8 +158,8 @@ struct SelectFrame {
 enum class SelectStep { kOriginal, kOpened, kConsumed };
 // player out of 0..3: original, kOriginal. Open: nothing is called, kConsumed (all of that player's input is the second
 // list's, Task 8). Else when dims->rows > 1, a confirm button is pressed and direction_step() is false (the original's
-// direction-first order): the player becomes {open, cursor 0, Underwear(pressed, U), costume}, opened() is called once
-// (the confirm sound and the preview), and the original is not: kOpened. Otherwise original(), kOriginal.
+// direction-first order): the player becomes {open, cursor DefaultRow(*dims), Underwear(pressed, U), costume}, opened()
+// is called once (the confirm sound and the preview), and the original is not: kOpened. Otherwise original(), kOriginal.
 // direction_step is called only on that last test.
 SelectStep OnSelect(Players& players, const SelectFrame& frame, const std::function<bool()>& direction_step,
                     const std::function<void()>& original, const std::function<void()>& opened);
@@ -176,12 +185,13 @@ ListStep OnOpenList(Player& p, int step, uint32_t pressed, const Dims* dims, con
 // sub_825249A0 (the screen's start: a second, partial reset, skipped on offline re-entries of other kinds) for its struct.
 void ResetPlayer(Players& players, int player);
 
-// The preview's variant (ruling Q7.6): Fold(cursor, underwear, U) while the list is open, else 0.
+// The preview's variant (ruling Q7.6): Fold(cursor, underwear, U) while the list is open, else Fold(DefaultRow(dims), 0, U).
 int PreviewVariant(const Player& player, const Dims& dims);
-// The sub_82526B78 hook decision, when lr is kPreviewLookup, player is non-null and dims is non-null: open with costume
-// == `costume`: PreviewVariant; closed with committed_character == `character` and committed_costume == `costume`:
-// committed_variant (the box after a confirm, looks ruling LK9; the character too, since a tag partner's box is drawn
-// by sub_82525848 before the state-1 reset, review fix 1 Minor 1); else nullopt (pass through).
+// The sub_82526B78 hook decision, when lr is one of the select-screen preview lookup sites, player is non-null and dims
+// is non-null: open with costume == `costume`: PreviewVariant; closed with committed_character == `character` and
+// committed_costume == `costume`: committed_variant (the box after a confirm, looks ruling LK9; the character too, since
+// a tag partner's box is drawn by sub_82525848 before the state-1 reset, review fix 1 Minor 1); closed and uncommitted
+// with DefaultRow(*dims) > 0: Fold(DefaultRow(*dims), 0, U); else nullopt (pass through).
 std::optional<int> PreviewSubstitute(uint32_t lr, const Player* player, int character, int costume, const Dims* dims);
 
 }  // namespace doa4::doa2u_select

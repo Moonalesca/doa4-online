@@ -591,6 +591,24 @@ void TestRandomCostumeSlot() {
     CHECK(qp::NeedsCustomLabel(3, st, &dims, 5));
     CHECK(qp::LabelText(3, st, &dims, 5) == "STYLE 2/4");
   }
+
+  // Opening Leon DOA2U C4/C5/C7 in Quick Picker starts on default glasses row (STYLE 2/4, 3/4, 4/4) and commits it on A.
+  for (const auto& [def_row, want_label] :
+       std::vector<std::pair<int, std::string>>{{1, "STYLE 2/4"}, {2, "STYLE 3/4"}, {3, "STYLE 4/4"}}) {
+    qp::State st{};
+    const sel::Dims leo_dims{1, 4, def_row};
+    int opened = 0;
+    CHECK(qp::HandleCostumeInput(
+              st, 8, 7, &leo_dims, sel::kA, [] { return false; }, [] {}, [&] { ++opened; }) ==
+          sel::SelectStep::kOpened);
+    CHECK(opened == 1 && st.doa2u.open && st.doa2u.cursor == def_row);
+    CHECK(qp::LabelText(7, st, &leo_dims, 12) == want_label);
+    int committed = -1;
+    CHECK(qp::HandleOpenListInput(
+              st, 0, sel::kA, &leo_dims, [](uint32_t) {}, [] {}, [&](int v) { committed = v; }) ==
+          sel::ListStep::kCommitted);
+    CHECK(committed == def_row);
+  }
 }
 
 }  // namespace

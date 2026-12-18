@@ -703,20 +703,32 @@ REX_HOOK_RAW(sub_82525848) {
   }
 }
 
-// sub_82526B78(r3 = charId, r4 = costume, r5 = variant): the costume lookup. Only at sub_82526CF0's call (lr
-// kPreviewLookup; that function keeps the struct in r30): while that player's list is open the preview shows
-// Fold(cursor, u, U); once closed after a commit of that costume, the committed variant (PreviewSubstitute). Every other
-// caller passes through. This is the DOA2U half of the ONE hook on the lookup, which lives in doa4_suits_hooks.cpp
-// (a guest function takes one hook; the real online costume gate's half acts on the answer there): it only sets the
-// call's r5 before that hook runs the original, and never calls the original itself.
-// C linkage: doa4_suits_hooks.cpp declares it inside its extern "C" block.
+// sub_82526B78(r3 = charId, r4 = costume, r5 = variant): the costume lookup. At the select-screen preview call sites
+// (kPreviewLookup / kPreviewCancelLookup with struct in r30, kPreviewTeamLookup with struct in r31, kPreviewInitLookup
+// with struct in r29): while that player's list is open the preview shows Fold(cursor, u, U); once closed after a commit
+// of that costume, the committed variant; when closed and uncommitted with default_row > 0 (e.g. Leon DOA2U C4/C5/C7
+// default glasses), Fold(default_row, 0, U). Every other caller passes through. This is the DOA2U half of the ONE hook on
+// the lookup, which lives in doa4_suits_hooks.cpp (a guest function takes one hook; the real online costume gate's half
+// acts on the answer there): it only sets the call's r5 before that hook runs the original, and never calls the original
+// itself. C linkage: doa4_suits_hooks.cpp declares it inside its extern "C" block.
 extern "C" void doa4_doa2u_preview_lookup_args(PPCContext& ctx, uint8_t* base) {
-  if (!sel::AnyOutfitsOrRemote() || uint32_t(ctx.lr) != sel::kPreviewLookup) return;
-  const int player = sel::PlayerIndex(ctx.r30.u32);
+  if (!sel::AnyOutfitsOrRemote()) return;
+  const uint32_t lr = uint32_t(ctx.lr);
+  uint32_t select_struct = 0;
+  if (lr == sel::kPreviewLookup || lr == sel::kPreviewCancelLookup) {
+    select_struct = ctx.r30.u32;
+  } else if (lr == sel::kPreviewTeamLookup) {
+    select_struct = ctx.r31.u32;
+  } else if (lr == sel::kPreviewInitLookup) {
+    select_struct = ctx.r29.u32;
+  } else {
+    return;
+  }
+  const int player = sel::PlayerIndex(select_struct);
   if (player < 0) return;
   const int character = int(ctx.r3.u32 & 0xFF), costume = int(ctx.r4.u32 & 0xFF);
   const std::optional<sel::Dims> dims = sel::DimsForPlayer(SelectGuest(base), player, character, costume);
-  const std::optional<int> variant = sel::PreviewSubstitute(uint32_t(ctx.lr), &sel::LivePlayers()[size_t(player)],
+  const std::optional<int> variant = sel::PreviewSubstitute(lr, &sel::LivePlayers()[size_t(player)],
                                                             character, costume, dims ? &*dims : nullptr);
   if (variant) ctx.r5.u64 = uint64_t(*variant);
 }
