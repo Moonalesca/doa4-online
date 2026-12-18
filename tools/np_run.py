@@ -330,6 +330,15 @@ def main():
     with open(os.path.join(run, "pid.txt"), "w") as f:
         f.write(str(p.pid))
     print(f"run {run} pid {p.pid}", flush=True)
+    if sys.platform != "win32":
+        def _forward_term(_signum, _frame):
+            if p.poll() is None:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            sys.exit(128 + signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _forward_term)
     timed_out = False
     try:
         code = p.wait(timeout=a.timeout)

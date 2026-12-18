@@ -52,7 +52,7 @@ class Stop(Exception):
 
 # ---- pure parts (tests/tools/test_release_tools.py) -----------------------------------------------------------------
 
-def judge_run(exit_code, run_result, np_log, profraw_count, *, platform="windows"):
+def judge_run(exit_code, run_result, np_log, profraw_count, *, platform="windows", min_linux_profraw=16):
     """(good, why) for one training run. run_result / np_log: the files' text, or None when missing."""
     if exit_code != 0:
         return False, f"np_run.py exit {exit_code}"
@@ -70,8 +70,8 @@ def judge_run(exit_code, run_result, np_log, profraw_count, *, platform="windows
             want_raw = 1 + total
             if profraw_count != want_raw:
                 return False, f"{profraw_count} .profraw files came, not {want_raw} (the exe's and {total} runtime .so's)"
-        elif profraw_count < 2:
-            return False, f"{profraw_count} .profraw files came, expected >=2 (exe + ELF runtime .so destructors)"
+        elif profraw_count < min_linux_profraw:
+            return False, f"{profraw_count} .profraw files came, expected >={min_linux_profraw} (exe + ELF runtime .so destructors)"
         return True, "good"
     good_dump = next((m for m in matched if m and int(m.group(2)) > 0 and m.group(1) == m.group(2)), None)
     if not good_dump:
@@ -114,13 +114,13 @@ def parse_procs(text):
 def games_in_snapshot(procs, snapshot, exe_name="dead_or_alive_4.exe"):
     """The pids of game processes whose image is inside the snapshot folder. A game started from
     anywhere else (another session's worktree, a player's copy) or with no readable path is never listed."""
-    snap = os.path.normcase(os.path.normpath(os.path.abspath(snapshot))).rstrip(os.sep) + os.sep
+    snap = os.path.normcase(os.path.normpath(os.path.realpath(snapshot))).rstrip(os.sep) + os.sep
     want = os.path.normcase(exe_name)
     pids = []
     for pid, path in procs:
         if not path:
             continue
-        p = os.path.normcase(os.path.normpath(path))
+        p = os.path.normcase(os.path.normpath(os.path.realpath(path)))
         if os.path.basename(p) == want and p.startswith(snap):
             pids.append(pid)
     return pids
@@ -216,23 +216,33 @@ class Recipe:
             raise Stop(f"pgo_source_id.py compute: {e}")
 
     def _kill_proc_tree(self, p):
+        if p.poll() is not None:
+            return "exit 0 (already exited)"
         if sys.platform == "win32":
             return self.quiet(["taskkill", "/PID", str(p.pid), "/T", "/F"])
         try:
-            os.killpg(p.pid, signal.SIGKILL)
+            os.killpg(p.pid, signal.SIGTERM)
+            try:
+                p.wait(timeout=0.5)
+                return "exit 0 (SIGTERM)"
+            except subprocess.TimeoutExpired:
+                pass
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGKILL)
             return "exit 0"
         except ProcessLookupError:
             return "exit 0 (already exited)"
         except OSError as e:
             try:
-                p.kill()
+                if p.poll() is None:
+                    p.kill()
             except OSError:
                 pass
             return f"killpg failed: {e}"
 
     def _abort_active(self, snapshot=None):
-        self._abort.set()
         with self._proc_lock:
+            self._abort.set()
             procs = list(self._active_procs)
         for p in procs:
             self._kill_proc_tree(p)
@@ -244,34 +254,51 @@ class Recipe:
         path = os.path.join(self.out, name)
         os.makedirs(self.out, exist_ok=True)
         with open(path, "wb") as f:
-            popen_kw = {"stdout": f, "stderr": subprocess.STDOUT, "env": env, "cwd": cwd}
-            if sys.platform == "win32":
-                popen_kw["creationflags"] = NO_WINDOW
-            else:
-                popen_kw["start_new_session"] = True
-            try:
-                p = subprocess.Popen(cmd, **popen_kw)
-            except OSError as e:
-                f.write(f"could not start: {e}\n".encode("utf-8"))
+            if self._abort.is_set():
+                f.write(b"aborted before launch\n")
+                code = "aborted"
                 p = None
-                code = "not started"
-            if p is not None:
-                with self._proc_lock:
-                    self._active_procs.add(p)
+            else:
+                popen_kw = {"stdout": f, "stderr": subprocess.STDOUT, "env": env, "cwd": cwd}
+                if sys.platform == "win32":
+                    popen_kw["creationflags"] = NO_WINDOW
+                else:
+                    popen_kw["start_new_session"] = True
                 try:
-                    code = p.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    code = "timeout"
-                    k = self._kill_proc_tree(p)
-                    verb = "taskkill /T /F" if sys.platform == "win32" else "killpg SIGKILL"
-                    self.log(f"{name}: timeout after {timeout} s: {verb} of pid {p.pid}: {k}")
+                    p = subprocess.Popen(cmd, **popen_kw)
+                except OSError as e:
+                    f.write(f"could not start: {e}\n".encode("utf-8"))
+                    p = None
+                    code = "not started"
+            if p is not None:
+                aborted_now = False
+                with self._proc_lock:
+                    if self._abort.is_set():
+                        aborted_now = True
+                    else:
+                        self._active_procs.add(p)
+                if aborted_now:
+                    self._kill_proc_tree(p)
                     try:
                         p.wait(timeout=60)
                     except subprocess.TimeoutExpired:
                         p.kill()
-                finally:
-                    with self._proc_lock:
-                        self._active_procs.discard(p)
+                    code = "aborted"
+                else:
+                    try:
+                        code = p.wait(timeout=timeout)
+                    except subprocess.TimeoutExpired:
+                        code = "timeout"
+                        k = self._kill_proc_tree(p)
+                        verb = "taskkill /T /F" if sys.platform == "win32" else "killpg SIGKILL"
+                        self.log(f"{name}: timeout after {timeout} s: {verb} of pid {p.pid}: {k}")
+                        try:
+                            p.wait(timeout=60)
+                        except subprocess.TimeoutExpired:
+                            p.kill()
+                    finally:
+                        with self._proc_lock:
+                            self._active_procs.discard(p)
         with open(path, "ab") as f:
             f.write(f"exit {code}\n".encode("ascii"))
         return code

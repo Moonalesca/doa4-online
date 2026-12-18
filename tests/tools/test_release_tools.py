@@ -4744,11 +4744,33 @@ def test_pgo_recipe_parallel_and_vsync(root):
     args_lin = rc.train_args("tag", "/e/dead_or_alive_4", "/ud", "/runs", prof, 900, None, vsync=False, gpu_driver="null")
     check("--arg=--gpu.driver=null" in args_lin, f"train_args(gpu_driver='null'): passes --arg=--gpu.driver=null: {args_lin}")
     ok_lin, why_lin = rc.judge_run(0, "status ok\n", "pgo dump: exe 0, dlls 0/0\n", 17, platform="linux")
-    check(ok_lin is True, f"judge_run(linux): accepts dlls 0/0 when ELF .so destructors wrote >=2 profraws: {why_lin}")
+    check(ok_lin is True, f"judge_run(linux): accepts dlls 0/0 when ELF .so destructors wrote >=16 profraws: {why_lin}")
     ok_lin1, why_lin1 = rc.judge_run(0, "status ok\n", "pgo dump: exe 0, dlls 0/0\n", 1, platform="linux")
     check(ok_lin1 is False and "profraw" in why_lin1, f"judge_run(linux): refuses dlls 0/0 with only 1 profraw: {ok_lin1} {why_lin1}")
+    ok_lin_partial, why_lin_partial = rc.judge_run(0, "status ok\n", "pgo dump: exe 0, dlls 0/0\n", 3, platform="linux")
+    check(ok_lin_partial is False and "profraw" in why_lin_partial,
+          f"judge_run(linux): refuses partial watchdog dump (only 3 profraws): {ok_lin_partial} {why_lin_partial}")
     ok_win, _ = rc.judge_run(0, "status ok\n", "pgo dump: exe 0, dlls 0/0\n", 17, platform="windows")
     check(ok_win is False, "judge_run(windows): still refuses dlls 0/0")
+    # Important #1: abort set before to_log() prevents leaking a long-running child, and _kill_proc_tree skips reaped procs
+    r_ab = rc.Recipe(rc.argparse.Namespace(
+        out=os.path.join(root, "out_abort"), worktree=wt, sdk=root, tag_prefix="t", toml="", userdata=root,
+        cache=None, timeout=60, llvm_bin=root, jobs=4, vsync=False, platform="windows",
+        clang="clang-23", clangxx="clang++-23"))
+    r_ab._abort.set()
+    t0 = time.monotonic()
+    ab_code = r_ab.to_log("aborted.log", [sys.executable, "-c", "import time; time.sleep(6)"], timeout=60)
+    check(ab_code != 0 and (time.monotonic() - t0) < 3.0,
+          f"to_log when _abort already set: terminates immediately instead of sleeping 6s (code={ab_code})")
+    done_p = subprocess.Popen([sys.executable, "-c", "pass"])
+    done_p.wait()
+    check("already exited" in r_ab._kill_proc_tree(done_p),
+          f"_kill_proc_tree on reaped process is a safe no-op: {r_ab._kill_proc_tree(done_p)!r}")
+    # Important #2: games_in_snapshot resolves symlinks (os.path.realpath) and np_run forwards SIGTERM to child group
+    pgo_src = read(PGO_RECIPE).decode("utf-8")
+    check("os.path.realpath(snapshot)" in pgo_src, "games_in_snapshot uses os.path.realpath(snapshot) for Linux /proc symlinks")
+    nr_src = read(os.path.join(REPO, "tools", "np_run.py")).decode("utf-8")
+    check("signal.SIGTERM" in nr_src, "np_run.py handles SIGTERM on POSIX to kill its detached child process group")
 
 
 # ---- the Linux job: run_host_tests_posix.py, tests/host/posix_manifest.txt, linux-build.yml -------------------------
