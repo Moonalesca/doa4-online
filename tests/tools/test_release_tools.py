@@ -4302,8 +4302,8 @@ def test_pgo_gen_preset(root):
         check(bp is not None and bp.get("configurePreset") == name,
               f"CMakePresets: buildPreset {name} targets {name}: {bp}")
     cm = read(os.path.join(REPO, "CMakeLists.txt")).decode("utf-8")
-    check("/opt:lldltocache=${CMAKE_BINARY_DIR}/lto_cache" in cm,
-          "CMakeLists.txt: Windows ThinLTO cache enabled via /opt:lldltocache=${CMAKE_BINARY_DIR}/lto_cache")
+    check("/lldltocache:${CMAKE_BINARY_DIR}/lto_cache" in cm,
+          "CMakeLists.txt: Windows ThinLTO cache enabled via /lldltocache:${CMAKE_BINARY_DIR}/lto_cache")
     check("--thinlto-cache-dir=${CMAKE_BINARY_DIR}/lto_cache" in cm,
           "CMakeLists.txt: Linux ThinLTO cache enabled via --thinlto-cache-dir=${CMAKE_BINARY_DIR}/lto_cache")
     if os.name != "nt":

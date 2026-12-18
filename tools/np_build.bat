@@ -130,7 +130,8 @@ set "RB_CACHE=%CD%\out\build\%NP_PRESET%\CMakeCache.txt"
 set "RB_CACHED=OFF"
 findstr /b /l /c:"DOA4_ROLLBACK_TARGET:BOOL=ON" "%RB_CACHE%" >nul 2>&1 && set "RB_CACHED=ON"
 if not "%RB_CACHED%"=="%RB_TARGET%" goto rb_mismatch
-cmake --build --preset %NP_PRESET%
+if "%NP_PRESET%"=="win-amd64-pgo-gen" cmake --build --preset %NP_PRESET% --target rexbase rexppc rexkernel rexapp rexfilesystem rexapu rexhid rexui rexgpu rexxam rexxbdm rexgpu-xenos-null rexgpu-xenos-vulkan rexgpu-xenos-d3d12 rexapu-sdl3 rexhid-sdl3 rexui-sdl3 rexhid-xinput dead_or_alive_4
+if not "%NP_PRESET%"=="win-amd64-pgo-gen" cmake --build --preset %NP_PRESET%
 if errorlevel 1 exit /b 1
 if "%2"=="" exit /b 0
 set "BIN=%CD%\out\build\%NP_PRESET%"

@@ -683,7 +683,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE)
     # keeping them inside the rexguest section (host TUs stay out of LTO so host frames never absorb rexguest code).
     target_compile_options(dead_or_alive_4_recompiled PRIVATE $<$<NOT:$<CONFIG:Debug>>:-flto=thin>)
     if(WIN32)
-        target_link_options(dead_or_alive_4 PRIVATE $<$<NOT:$<CONFIG:Debug>>:-Wl,/opt:lldltojobs=4 -Wl,/opt:lldltocache=${CMAKE_BINARY_DIR}/lto_cache>)
+        target_link_options(dead_or_alive_4 PRIVATE $<$<NOT:$<CONFIG:Debug>>:-Wl,/opt:lldltojobs=4 -Wl,/lldltocache:${CMAKE_BINARY_DIR}/lto_cache>)
     else()
         target_link_options(dead_or_alive_4 PRIVATE $<$<NOT:$<CONFIG:Debug>>:-flto=thin -Wl,--thinlto-jobs=4 -Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/lto_cache>)
     endif()
