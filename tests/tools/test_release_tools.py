@@ -4006,7 +4006,7 @@ def test_pgo_np_build_wiring(root):
     check(i_check is not None and i_check < i_cm, f"np_build.bat: the check runs before cmake (lines {i_check}, {i_cm})")
     flag_lines = [l for l in lines if "-fprofile-use" in l]
     check(len(flag_lines) == 1 and '"pgo: use"' in flag_lines[0], f"np_build.bat: -fprofile-use only in one line gated on 'pgo: use': {flag_lines}")
-    for needle in ("-fprofile-generate=", "-DDOA4_PGO_DUMP", "-Wl,/force:unresolved", "-Wl,/export:__llvm_profile_dump"):
+    for needle in ("-fprofile-generate", "-DDOA4_PGO_DUMP", "-Wl,/force:unresolved", "-Wl,/export:__llvm_profile_dump"):
         check(needle in text, f"np_build.bat: the instrumented mode passes {needle}")
     # the profile names of file-local functions carry no source path in either mode (docs/PGO.md), so a build at
     # another path (CI) finds them: the flag sits in the gen line and in the use line, and nowhere else
@@ -4019,7 +4019,7 @@ def test_pgo_np_build_wiring(root):
     root_lines = [l for l in lines if l.startswith('set "PGO_ROOT=')]
     check(root_lines == ['set "PGO_ROOT=%CD:\\=/%"'] and lines.index(root_lines[0]) > lines.index('cd /d "%~dp0.."'),
           f"np_build.bat: PGO_ROOT is the worktree's folder with forward slashes, set after the cd: {root_lines}")
-    gen_lines = [l for l in lines if "-fprofile-generate=" in l]
+    gen_lines = [l for l in lines if "-fprofile-generate" in l and not l.lower().startswith("rem ")]
     names_lines = [l for l in lines if NAMES in l and not l.lower().startswith("rem ")]  # commands, not the comment
     check(len(gen_lines) == 1 and len(flag_lines) == 1 and sorted(names_lines) == sorted(gen_lines + flag_lines),
           f"np_build.bat: {NAMES!r} in exactly the gen and the use line: gen {gen_lines}, use {flag_lines}, with it {names_lines}")
@@ -4284,6 +4284,59 @@ def test_pgo_wiring_cmd(root):
     commit(repo, "hot fix")
     for side in sides:
         stopped(f"{side} mismatch", run_side(side), "pgo: refused: game tree differs")
+
+
+def test_pgo_gen_preset(root):
+    """Dedicated persistent pgo-gen presets, ThinLTO cache flags, and np_build.bat configure-pgo-gen."""
+    data = json.loads(read(os.path.join(REPO, "CMakePresets.json")).decode("utf-8"))
+    cfg = {p["name"]: p for p in data["configurePresets"]}
+    bld = {p["name"]: p for p in data["buildPresets"]}
+    for name, parent, bdir in (
+        ("win-amd64-pgo-gen", "win-amd64-release", "${sourceDir}/out/build/win-amd64-pgo-gen"),
+        ("linux-amd64-pgo-gen", "linux-amd64-release", "${sourceDir}/out/build/linux-amd64-pgo-gen"),
+    ):
+        p = cfg.get(name)
+        check(p is not None and p.get("inherits") == parent and p.get("binaryDir") == bdir,
+              f"CMakePresets: {name} inherits {parent} with own binaryDir {bdir}: {p}")
+        bp = bld.get(name)
+        check(bp is not None and bp.get("configurePreset") == name,
+              f"CMakePresets: buildPreset {name} targets {name}: {bp}")
+    cm = read(os.path.join(REPO, "CMakeLists.txt")).decode("utf-8")
+    check("/opt:lldltocache=${CMAKE_BINARY_DIR}/lto_cache" in cm,
+          "CMakeLists.txt: Windows ThinLTO cache enabled via /opt:lldltocache=${CMAKE_BINARY_DIR}/lto_cache")
+    check("--thinlto-cache-dir=${CMAKE_BINARY_DIR}/lto_cache" in cm,
+          "CMakeLists.txt: Linux ThinLTO cache enabled via --thinlto-cache-dir=${CMAKE_BINARY_DIR}/lto_cache")
+    if os.name != "nt":
+        return
+    root = os.path.realpath(root)
+    stubs, vsdev = make_stubs(root)
+    bat = read(NP_BUILD).replace(BAT_VSDEVCMD.encode("ascii"), f'"{vsdev}"'.encode("utf-8"))
+    sdk = make_repo(root, "sdk", {"a.txt": b"sdk\n"})
+    ws = os.path.join(root, "ws")
+    files = {**ID_FILES, "netplay_sdk.txt": f"repo=https://example.invalid/sdk\ncommit={head(sdk)}\n".encode("ascii"),
+             "tools/pgo_source_id.py": read(PGO_ID), "tools/np_build.bat": bat}
+    repo = make_repo(ws, "doa4-recomp", files)
+    fx_bat = os.path.join(repo, "tools", "np_build.bat")
+    rec = os.path.join(root, "rec_pgogen.txt")
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PGO_") and k.upper() != "DOA4_PGO"}
+    env.update(PATH=stubs + os.pathsep + os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", ""),
+               DOA4_SDK=sdk.replace(os.sep, "/"), DOA4_TEST_CMAKE_REC=rec)
+    line = f'cmd /D /E:ON /V:OFF /S /C "CALL "{fx_bat}" configure-pgo-gen"'
+    p = subprocess.run(line, cwd=root, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+    calls = recorded_calls(rec)
+    ok = p.returncode == 0 and calls is not None and len(calls) == 1 and calls[0][:2] == ["--preset", "win-amd64-pgo-gen"]
+    check(ok, f"configure-pgo-gen: cmake reached once with --preset win-amd64-pgo-gen: rc={p.returncode}, calls={calls}\n{p.stdout}{p.stderr}")
+    if ok:
+        f = dflags(calls[0])
+        bat_maps = maps_want(repo.replace(os.sep, "/"), sdk.replace(os.sep, "/"))
+        want = f"{PLAIN} -fprofile-generate -DDOA4_PGO_DUMP {NAMES}{bat_maps}"
+        check(f.get("CMAKE_C_FLAGS") == want and f.get("CMAKE_CXX_FLAGS") == want,
+              f"configure-pgo-gen: path-free -fprofile-generate flags: got C={f.get('CMAKE_C_FLAGS')!r} want={want!r}")
+        check(f.get("CMAKE_SHARED_LINKER_FLAGS") == SHLINK and f.get("CMAKE_EXE_LINKER_FLAGS") == "",
+              f"configure-pgo-gen: linker flags: shared={f.get('CMAKE_SHARED_LINKER_FLAGS')!r} exe={f.get('CMAKE_EXE_LINKER_FLAGS')!r}")
+        check("--fresh" not in calls[0], f"configure-pgo-gen: never passes --fresh (keeps incremental cache): {calls[0]}")
+        check("pgo: gen env" in p.stdout, f"configure-pgo-gen: prints 'pgo: gen env':\n{p.stdout}")
+
 
 
 def test_pgo_source_unreadable(root):
