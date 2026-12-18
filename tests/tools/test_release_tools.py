@@ -4811,6 +4811,57 @@ def test_ci_scoped_release_defines_and_parallel_rollback_patch(root):
               "rollback_patch.patch_recomp(jobs=2): devirtualized unhooked call in all files")
 
 
+def test_host_tests_shard_and_lld(root):
+    """Project 2 Task 2: run_host_tests.py --shard K/N, --lld (_CL_), and run_afs_overlay_test.bat DOA4_VSDEVCMD."""
+    rh = load("run_host_tests")
+    all_names = [f"t{i:02d}" for i in range(18)] + ["np_online", "suitconv_job", "doa2u_runtime", "rp_meet"]
+    parts = [rh.select_shard(all_names, f"{k}/6") for k in range(1, 7)]
+    flat = [n for p in parts for n in p]
+    check(sorted(flat) == sorted(all_names) and len(flat) == len(all_names),
+          f"select_shard(1..6/6): exact disjoint partition of all {len(all_names)} runners: {parts}")
+    # SLOW_FIRST runners are distributed across distinct shards rather than bunched into shard 1
+    slow_shards = {i for i, p in enumerate(parts) if any(s in p for s in ("np_online", "suitconv_job", "doa2u_runtime"))}
+    check(len(slow_shards) == 3, f"select_shard distributes SLOW_FIRST across shards: {slow_shards}")
+    for bad in ("0/6", "7/6", "1/0", "bad", "1/2/3"):
+        try:
+            rh.select_shard(all_names, bad)
+            got = "accepted"
+        except ValueError:
+            got = "ValueError"
+        check(got == "ValueError", f"select_shard rejects invalid spec {bad!r}: {got}")
+    # CLI --shard and --lld on synthetic runners
+    tdir = os.path.join(root, "runners")
+    os.makedirs(tdir)
+    for n in ("alpha", "beta", "gamma", "delta"):
+        write(os.path.join(tdir, f"run_{n}_test.bat"), (
+            f"@echo off\r\n"
+            f"echo CL=%_CL_%\r\n"
+            f"echo PASSED: 1 checks, 0 failures\r\n"
+        ).encode("ascii"))
+    code, out = run(os.path.join(TOOLS, "run_host_tests.py"), "--dir", tdir, "--shard", "1/2", "--lld")
+    check(code == 0 and "run_host_tests: 2 runners: 2 passed, 0 failed, 0 did not run" in out,
+          f"run_host_tests --shard 1/2 --lld: runs 2 of 4 runners and passes: rc={code}\n{out}")
+    code_bad, _ = run(os.path.join(TOOLS, "run_host_tests.py"), "--dir", tdir, "--shard", "0/2")
+    check(code_bad == 1, f"run_host_tests --shard 0/2: exits 1: {code_bad}")
+    # Verify --lld sets -fuse-ld=lld and -Qunused-arguments in child _CL_
+    probe_dir = os.path.join(root, "probe_lld")
+    os.makedirs(probe_dir)
+    out_file = os.path.join(root, "cl_env.txt")
+    write(os.path.join(probe_dir, "run_clprobe_test.bat"), (
+        f"@echo off\r\n"
+        f'echo %_CL_%>"%OUT_FILE%"\r\n'
+        f"echo PASSED: 1 checks, 0 failures\r\n"
+    ).replace("%OUT_FILE%", out_file).encode("ascii"))
+    code_lld, out_lld = run(os.path.join(TOOLS, "run_host_tests.py"), "--dir", probe_dir, "--lld")
+    cl_val = read(out_file).decode("utf-8", "replace").strip() if os.path.isfile(out_file) else ""
+    check(code_lld == 0 and "-fuse-ld=lld" in cl_val and "-Qunused-arguments" in cl_val,
+          f"run_host_tests --lld injects -fuse-ld=lld -Qunused-arguments into _CL_: rc={code_lld} cl={cl_val!r}\n{out_lld}")
+    # run_afs_overlay_test.bat respects DOA4_VSDEVCMD
+    afs_bat = read(os.path.join(HOST, "run_afs_overlay_test.bat")).decode("ascii", "replace")
+    check("if not defined DOA4_VSDEVCMD" in afs_bat and 'call "%DOA4_VSDEVCMD%"' in afs_bat,
+          f"run_afs_overlay_test.bat respects DOA4_VSDEVCMD:\n{afs_bat[:300]}")
+
+
 # ---- the Linux job: run_host_tests_posix.py, tests/host/posix_manifest.txt, linux-build.yml -------------------------
 
 RUN_POSIX = os.path.join(TOOLS, "run_host_tests_posix.py")

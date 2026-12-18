@@ -144,6 +144,27 @@ def _schedule_order(names):
     return sorted(names, key=lambda n: (rank.get(n, len(SLOW_FIRST)), n))
 
 
+def select_shard(names, shard_spec):
+    """Round-robin partition of _schedule_order(names) for 'K/N' (1 <= K <= N), balancing SLOW_FIRST across shards."""
+    parts = (shard_spec or "").split("/")
+    if len(parts) != 2 or not all(p.isdigit() for p in parts):
+        raise ValueError(f"invalid shard {shard_spec!r} (expected K/N)")
+    idx, total = int(parts[0]), int(parts[1])
+    if total < 1 or idx < 1 or idx > total:
+        raise ValueError(f"invalid shard {shard_spec!r} (need 1 <= K <= N)")
+    ordered = _schedule_order(names)
+    return [n for i, n in enumerate(ordered) if i % total == idx - 1]
+
+
+def _append_lld_cl(env):
+    """Append -fuse-ld=lld -Qunused-arguments to _CL_ so clang-cl links via lld-link instead of MSVC link.exe."""
+    out = dict(env)
+    cur = out.get("_CL_", "").strip()
+    add = "-fuse-ld=lld -Qunused-arguments"
+    out["_CL_"] = f"{cur} {add}".strip() if cur else add
+    return out
+
+
 def _prepare_vsdev_noop(scratch_dir):
     """When Visual Studio's environment is already loaded in this process, point DOA4_VSDEVCMD at a no-op batch file so
     140 runners do not each re-run VsDevCmd.bat."""
@@ -163,6 +184,8 @@ def main(argv=None):
     ap.add_argument("--dir", default=os.path.join(REPO, "tests", "host"), help="the runners' folder (tests: another one)")
     ap.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="seconds each runner may take (default 600)")
     ap.add_argument("-j", "--jobs", type=int, default=1, help="runners to run in parallel (default 1)")
+    ap.add_argument("--shard", default=None, help="run shard K/N (1 <= K <= N); falls back to HOST_TESTS_SHARD env")
+    ap.add_argument("--lld", action="store_true", help="link via lld-link (_CL_=-fuse-ld=lld -Qunused-arguments)")
     a = ap.parse_args(argv)
     if a.jobs < 1:
         print(f"run_host_tests: --jobs must be at least 1 (got {a.jobs})")
@@ -178,15 +201,27 @@ def main(argv=None):
             print(f"run_host_tests: no runner named {', '.join(unknown)} in {a.dir}")
             return 1
         names = [n for n in names if n in a.only]
+    shard_spec = a.shard if a.shard is not None else os.environ.get("HOST_TESTS_SHARD")
+    if shard_spec:
+        try:
+            names = select_shard(names, shard_spec)
+        except ValueError as e:
+            print(f"run_host_tests: {e}")
+            return 1
+        print(f"run_host_tests: shard {shard_spec}: {len(names)} runners", flush=True)
+    use_lld = a.lld or os.environ.get("DOA4_HOST_TESTS_LLD") == "1"
     tally = {"passed": 0, "FAILED": 0, "did not run": 0}
     long_temp = os.path.realpath(tempfile.gettempdir())
     scratch = tempfile.mkdtemp(prefix="doa4_host_tests_", dir=long_temp)
     try:
         noop_vsdev = _prepare_vsdev_noop(scratch)
         base_env = None
-        if noop_vsdev is not None:
+        if noop_vsdev is not None or (use_lld and os.name == "nt"):
             base_env = dict(os.environ)
-            base_env["DOA4_VSDEVCMD"] = noop_vsdev
+            if noop_vsdev is not None:
+                base_env["DOA4_VSDEVCMD"] = noop_vsdev
+            if use_lld and os.name == "nt":
+                base_env = _append_lld_cl(base_env)
         lock = threading.Lock()
 
         def exec_one(name):
