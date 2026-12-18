@@ -218,24 +218,76 @@ void TestOtherSourcesAndCharMismatchUntouched() {
   CHECK(outfits.size() == 3);
 }
 
+void TestRealLoadOrderBeforeOwners() {
+  // Regression test for real lib::Load() ordering: removed DOA2U duplicates (e.g. doa2u/zac02)
+  // appear BEFORE all 14 DOA2U owner outfits, followed by all DOA3 outfits. Moving owners leftward
+  // during compaction must NEVER invalidate the DOA2U-present lookup set (SSO or heap labels).
+  namespace dc = doa4::duplicate_costumes;
+  std::vector<doa4::library::CheckedOutfit> outfits;
+
+  // All 34 DOA2U duplicates FIRST (matching char 0 zac02 preceding char 1..21 owners).
+  for (const auto& r : dc::Rules()) {
+    if (std::string(r.source) == "doa2u") {
+      outfits.push_back(MakeOutfit(r.source, r.character, r.label));
+    }
+  }
+  // Then all 14 owning DOA2U outfits (every single one shifts leftward during compaction).
+  std::set<std::pair<int, std::string>> owners;
+  for (const auto& r : dc::Rules()) {
+    if (r.owner_doa2u_label[0] != '\0') {
+      if (owners.insert({r.character, r.owner_doa2u_label}).second) {
+        outfits.push_back(MakeOutfit("doa2u", r.character, r.owner_doa2u_label));
+      }
+    }
+  }
+  // Then a non-SSO (>16-char) kept DOA2U outfit to also exercise heap-allocated labels.
+  outfits.push_back(MakeOutfit("doa2u", 5, "very_long_custom_label_beyond_sso"));
+  // Then all 34 DOA3 duplicate outfits.
+  for (const auto& r : dc::Rules()) {
+    if (std::string(r.source) == "doa3") {
+      outfits.push_back(MakeOutfit(r.source, r.character, r.label));
+    }
+  }
+
+  const std::vector<std::string> hidden = dc::FilterOutfits(outfits);
+  CHECK(hidden.size() == 68);
+  CHECK(outfits.size() == 15);  // 14 owners + 1 long kept outfit
+  CHECK(Contains(outfits, "doa2u", 5, "very_long_custom_label_beyond_sso"));
+  for (const auto& r : dc::Rules()) {
+    CHECK(!Contains(outfits, r.source, r.character, r.label));
+  }
+}
+
 void TestOnlineCatalogFillIn() {
   namespace cat = doa4::rpo::catalog;
 
-  // Peer has Hide Duplicate Costumes OFF: advertises doa2u/kas00 at costume 7, model 10.
-  cat::CatalogEntry peer_dup;
-  peer_dup.character = 5;  // Kasumi
-  peer_dup.kind = cat::EntryKind::kCustomAppended;
-  peer_dup.costume_index = 7;
-  peer_dup.first_model = 10;
-  peer_dup.underwear = 1;
-  peer_dup.rows = 1;
-  peer_dup.identity.fill(0xAB);
+  // Peer has Hide Duplicate Costumes OFF: advertises single-variant doa2u/kas00 (costume 7, model 10)
+  // and multi-variant doa2u/kas04 (costume 8, first_model 11, U=4, R=4 -> models 11..26).
+  cat::CatalogEntry peer_dup_single;
+  peer_dup_single.character = 5;  // Kasumi
+  peer_dup_single.kind = cat::EntryKind::kCustomAppended;
+  peer_dup_single.costume_index = 7;
+  peer_dup_single.first_model = 10;
+  peer_dup_single.underwear = 1;
+  peer_dup_single.rows = 1;
+  peer_dup_single.identity.fill(0xAB);
+
+  cat::CatalogEntry peer_dup_multi;
+  peer_dup_multi.character = 5;  // Kasumi
+  peer_dup_multi.kind = cat::EntryKind::kCustomAppended;
+  peer_dup_multi.costume_index = 8;
+  peer_dup_multi.first_model = 11;
+  peer_dup_multi.underwear = 4;
+  peer_dup_multi.rows = 4;
+  peer_dup_multi.default_row = 1;
+  peer_dup_multi.identity.fill(0xCD);
 
   cat::Catalog peer_cat;
-  peer_cat.entries.push_back(peer_dup);
+  peer_cat.entries.push_back(peer_dup_single);
+  peer_cat.entries.push_back(peer_dup_multi);
 
-  // Local player has Hide Duplicate Costumes ON: doa2u/kas00 was filtered out before lib::Order(),
-  // so local catalog does not contain peer_dup.identity.
+  // Local player has Hide Duplicate Costumes ON: both hidden outfits were filtered out before lib::Order(),
+  // so local catalog does not contain either identity.
   cat::Catalog local_cat;
   cat::LocalStartupFacts facts;
   facts.retail_max[5] = 7;
@@ -255,6 +307,22 @@ void TestOnlineCatalogFillIn() {
     CHECK(by_costume->is_non_retail);
     CHECK(by_costume->used_fill_in);
   }
+
+  // Multi-variant duplicate: both variant 0 (model 11) and variant 15 (model 26) resolve to COS. 1.
+  for (uint8_t variant : {uint8_t(0), uint8_t(15)}) {
+    const cat::ResolvedPick mv_model = cat::ResolveRemoteModel(local_idx, &peer_cat, 5, uint8_t(11 + variant));
+    CHECK(mv_model.model == 0);
+    CHECK(mv_model.is_non_retail);
+    CHECK(mv_model.used_fill_in);
+
+    const auto mv_cos = cat::ResolveRemoteCostume(local_idx, &peer_cat, 5, 8, variant);
+    CHECK(mv_cos.has_value());
+    if (mv_cos) {
+      CHECK(mv_cos->model == 0);
+      CHECK(mv_cos->is_non_retail);
+      CHECK(mv_cos->used_fill_in);
+    }
+  }
 }
 
 }  // namespace
@@ -266,6 +334,7 @@ int main() {
   TestDoa3OnlyKeepsDoa2uOwned();
   TestPartialDoa2uOwnership();
   TestOtherSourcesAndCharMismatchUntouched();
+  TestRealLoadOrderBeforeOwners();
   TestOnlineCatalogFillIn();
 
   if (g_fails == 0) {

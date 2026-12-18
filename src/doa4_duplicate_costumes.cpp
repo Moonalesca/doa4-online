@@ -1,7 +1,6 @@
 // Pure duplicate-costume filter table and implementation (see doa4_duplicate_costumes.h).
 #include "doa4_duplicate_costumes.h"
 
-#include <algorithm>
 #include <array>
 #include <set>
 #include <string_view>
@@ -130,7 +129,7 @@ const Rule* FindRule(std::string_view source, int character, std::string_view la
 std::span<const Rule> Rules() { return kRules; }
 
 std::vector<std::string> FilterOutfits(std::vector<library::CheckedOutfit>& outfits) {
-  std::set<std::pair<int, std::string_view>> doa2u_present;
+  std::set<std::pair<int, std::string>> doa2u_present;
   for (const library::CheckedOutfit& co : outfits) {
     if (co.outfit.source == "doa2u") {
       doa2u_present.emplace(co.outfit.character, co.outfit.label);
@@ -138,16 +137,20 @@ std::vector<std::string> FilterOutfits(std::vector<library::CheckedOutfit>& outf
   }
 
   std::vector<std::string> hidden;
-  auto it = std::remove_if(outfits.begin(), outfits.end(), [&](const library::CheckedOutfit& co) {
+  std::vector<library::CheckedOutfit> kept;
+  kept.reserve(outfits.size());
+  for (library::CheckedOutfit& co : outfits) {
     const Rule* rule = FindRule(co.outfit.source, co.outfit.character, co.outfit.label);
-    if (!rule) return false;
-    if (rule->owner_doa2u_label[0] != '\0') {
-      if (!doa2u_present.count({rule->character, rule->owner_doa2u_label})) return false;
+    const bool drop = rule != nullptr &&
+                      (rule->owner_doa2u_label[0] == '\0' ||
+                       doa2u_present.count({rule->character, std::string(rule->owner_doa2u_label)}) != 0);
+    if (drop) {
+      hidden.push_back(co.outfit.source + "/" + co.outfit.label);
+    } else {
+      kept.push_back(std::move(co));
     }
-    hidden.push_back(co.outfit.source + "/" + co.outfit.label);
-    return true;
-  });
-  outfits.erase(it, outfits.end());
+  }
+  outfits = std::move(kept);
   return hidden;
 }
 

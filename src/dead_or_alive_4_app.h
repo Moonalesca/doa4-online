@@ -4600,7 +4600,13 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       for (const std::string& s : loaded.skipped) REXLOG_WARN("[doa4][LIBRARY] skipped {}", s);
       if (doa4::duplicate_costumes::Running()) {
         const std::vector<std::string> hidden = doa4::duplicate_costumes::FilterOutfits(loaded.outfits);
-        REXLOG_INFO("[doa4][DUPES] hidden {} duplicate imported outfits (DOA4 > DOA2U > DOA3)", hidden.size());
+        std::string names;
+        for (size_t i = 0; i < hidden.size(); ++i) {
+          if (i) names += ", ";
+          names += hidden[i];
+        }
+        REXLOG_INFO("[doa4][DUPES] hidden {} duplicate imported outfits (DOA4 > DOA2U > DOA3){}{}",
+                    hidden.size(), names.empty() ? "" : ": ", names);
       }
       if (colours.usable && !colour->test_unequal) {
         builtin = cc::LibraryEntries(colours);
