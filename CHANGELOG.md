@@ -3,7 +3,7 @@
 ## 0.4.39 (2026-12-17)
 
 ### Added
-- **Vulkan unlocked frame rate (120 / 240 / Unlocked) for Linux & Windows Vulkan:** Ported the Batch-4 unlocked frame rate engine (`unlocked_frames`) to the Vulkan GPU backend with 1x–5x resolution scaling, FXAA / FXAA Extreme / gamma-only swap support, `kHostRenderTargets` and `kPixelShaderInterlock` EDRAM state save/restore, `VkQueryPool` GPU timing with `BudgetGuard` (`LateWindow` fallback on drivers without timestamps), and cross-platform `rex::platform::Wait` pacing, while preserving zero overhead at 60 FPS.
+- **Vulkan unlocked frame rate (120 / 240 / Unlocked) for Linux & Windows Vulkan:** Ported the Batch-4 unlocked frame rate engine (`unlocked_frames`) to the Vulkan GPU backend with 1x-5x resolution scaling, FXAA / FXAA Extreme / gamma-only swap support, `kHostRenderTargets` and `kPixelShaderInterlock` EDRAM state save/restore, `VkQueryPool` GPU timing with `BudgetGuard` (`LateWindow` fallback on drivers without timestamps), and cross-platform `rex::platform::Wait` pacing, while preserving zero overhead at 60 FPS.
 
 ### Fixed
 - **Disappearing hands during forward dashes/backsteps & native hook constant fixes:** Fixed `BlendMorphVertices1OverVB` (`sub_823769C0`) loading `1.0f` from `0x8205FE70` instead of `0x8204FE70` (64 KiB off, corrupting `1 - w` and blowing morphed hand vertices off-screen), fixed two `-64 KiB` constant addresses in `NativeFrustumTest` (`sub_82627E08`: `0x822BC69C`, `0x821E80A4`), fixed swapped Z/W reset values (`{1, 0, 1, 0}`) in `NativeReset4Slots` (`sub_827799E8`), and fixed three `-64 KiB` ramp constants in `NativeXAudioMix` (`sub_8296E4D0`: `0x822BCA50`, `0x8229B510`, `0x82299F3C`).
