@@ -3,6 +3,7 @@
 #include "doa4_menu.h"
 #include "doa4_ta_tag_all.h"
 #include "doa4_vanilla.h"
+#include "doa4_duplicate_costumes.h"
 
 #include <imgui.h>
 // SetFocusID, ClosePopupToLevel, IsPopupOpen(ImGuiID), ImGuiContext (quit confirm plan, HK74). Never an inline
@@ -194,6 +195,9 @@ constexpr ImVec4 kNoteColor(1.0f, 0.85f, 0.4f, 1.0f);
 // Beside the Extras tab's "Vanilla DoA4 content only" box (the user's text, 2026-11-23).
 constexpr const char* kVanillaNote =
     "(Turns off all custom costumes not included inside the retail DoA4 game files)";
+constexpr const char* kHideDuplicateCostumesLabel = "Hide duplicate imported costumes";
+constexpr const char* kHideDuplicateCostumesNote =
+    "(Hides imported DOA2U/DOA3 duplicates already in DOA4, keeping DOA4 > DOA2U > DOA3)";
 constexpr const char* kStoryRandomCpuCostumesLabel = "Random CPU costumes in Story Mode";
 constexpr const char* kStoryRandomCpuCostumesNote =
     "CPUs use all installed costumes, variants, and Alpha-152 custom colours. Some costumes may glitch during "
@@ -1097,6 +1101,7 @@ float MenuDialog::WidestRow() {
   w.push_back(row({button("Yes, wipe unlocks"), button("Cancel")}));
   w.push_back(text("Waiting for the game to save..."));
   w.push_back(toggle("Vanilla DoA4 content only"));  // kVanillaNote beside it is wrapped: not measured
+  w.push_back(toggle(kHideDuplicateCostumesLabel));  // kHideDuplicateCostumesNote beside it is wrapped: not measured
   w.push_back(toggle(kStoryRandomCpuCostumesLabel));  // kStoryRandomCpuCostumesNote below it is wrapped: not measured
   w.push_back(row({text("Applies after a restart"), button("Restart now")}));
   for (const tweaks::Tweak& t : tweaks::AllTweaks()) w.push_back(toggle(t.label));
@@ -1865,6 +1870,33 @@ void MenuDialog::DrawExtrasTab() {
       ImGui::SameLine();
       ImGui::BeginDisabled(extras_locked);
       if (ImGui::Button("Restart now##vanilla")) {
+        Restart(online_view::Control::kExtras);
+      }
+      ImGui::EndDisabled();
+      if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
+        ImGui::TextColored(kErrorColor, "%s", warning);
+      }
+    }
+  }
+  {
+    const bool hide_dups_running = duplicate_costumes::Running();
+    bool saved = rex::cvar::Query<bool>("doa4_hide_duplicate_costumes");
+    ImGui::BeginDisabled(extras_locked || vanilla_running);
+    if (ImGui::Checkbox(kHideDuplicateCostumesLabel, &saved)) {
+      if (SetPresentationSetting("doa4_hide_duplicate_costumes", saved ? "true" : "false", false)) {
+        REXLOG_INFO("[doa4][DUPES] doa4_hide_duplicate_costumes = {}: saved for the next start", saved);
+      }
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("%s", kHideDuplicateCostumesNote);
+    ImGui::PopStyleColor();
+    if (!vanilla_running && rex::cvar::Query<bool>("doa4_hide_duplicate_costumes") != hide_dups_running) {
+      ImGui::TextColored(kNoteColor, "Applies after a restart");
+      ImGui::SameLine();
+      ImGui::BeginDisabled(extras_locked);
+      if (ImGui::Button("Restart now##hide_dups")) {
         Restart(online_view::Control::kExtras);
       }
       ImGui::EndDisabled();

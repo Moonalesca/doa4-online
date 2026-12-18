@@ -7,6 +7,11 @@
 // Never carried into a session (it is neither a tweak nor a carried port setting) and never writes another setting.
 REXCVAR_DEFINE_BOOL(doa4_vanilla_only, false, "DOA4", "Vanilla DoA4 content only (applies at the next start)");
 
+// Extras tab, second row: hide duplicate imported costumes (doa4_duplicate_costumes.h). Latched once at start-up in a
+// lobby process (including DOA ONLINE); a legacy match process ignores it. Never carried into a session.
+REXCVAR_DEFINE_BOOL(doa4_hide_duplicate_costumes, false, "DOA4",
+                    "Hide duplicate imported costumes (DOA4 > DOA2U > DOA3; applies at the next start)");
+
 // Extras tab: game tweaks (doa4_tweaks.h). Applied at load (OnPostLoadXexImage).
 REXCVAR_DEFINE_BOOL(doa4_tag_all_stages, false, "DOA4",
                     "All stages in Tag battle (Xenia patch by ryu_highabusa)");

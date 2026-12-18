@@ -51,6 +51,7 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_hitboxes.cpp
     src/doa4_costume_filter.cpp
     src/doa4_costume_filter_overlay.cpp
+    src/doa4_duplicate_costumes.cpp
     src/doa4_hitbox_overlay.cpp
     src/doa4_freecam.cpp
     src/doa4_freecam_state.cpp
