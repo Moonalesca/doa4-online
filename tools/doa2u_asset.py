@@ -390,15 +390,18 @@ def longest_entry(listing):
 
 def zip_info(name, *, executable=False):
     info = zipfile.ZipInfo(name, date_time=ZIP_TIME)
-    info.create_system = 0
-    info.external_attr = ((0o100755 << 16) | EXTERNAL_ATTR) if executable else EXTERNAL_ATTR
+    if executable:
+        info.create_system = 3  # Unix, so unzip tools honor POSIX 0755 mode bits
+        info.external_attr = (0o100755 << 16) | EXTERNAL_ATTR
+    else:
+        info.create_system = 0
+        info.external_attr = EXTERNAL_ATTR
     return info
 
 
 def _is_linux_exec(rel):
-    parts = rel.split("/")
-    base = parts[-1]
-    return "bin" in parts[:-1] or base.endswith(".so") or ".so." in base
+    base = rel.rsplit("/", 1)[-1]
+    return rel.startswith("engine/_internal/python/bin/") or base.endswith(".so") or ".so." in base
 
 
 def write_zip(path, tree, listing, marker, *, platform="windows"):

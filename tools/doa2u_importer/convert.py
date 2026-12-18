@@ -29,6 +29,7 @@ import os
 import re
 import signal
 import subprocess
+import threading
 import time
 import uuid
 
@@ -133,9 +134,12 @@ def _find_engine_python(internal: str) -> str:
 
 
 def machine():
-    """(os.cpu_count(), free_ram()): the slot rule's two readings; either may be None or raise (the caller then uses
-    one slot)."""
-    return os.cpu_count(), free_ram()
+    """(os.cpu_count(), free_ram()): the slot rule's two readings; falls back safely if free_ram() fails."""
+    cores = os.cpu_count() or 1
+    try:
+        return cores, free_ram()
+    except (OSError, RuntimeError):
+        return cores, 0
 
 
 # ---------------------------------------------------------------------------------------------------------- recipes
@@ -425,7 +429,12 @@ def _run_attempt(job, folder):
     try:
         with open(log, "wb") as out:
             try:
-                extra = {"creationflags": NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
+                if os.name == "nt":
+                    extra = {"creationflags": NO_WINDOW}
+                elif os.environ.get("DOA4_CHILD_JOB") == "1":
+                    extra = {}
+                else:
+                    extra = {"start_new_session": True}
                 proc = subprocess.Popen(argv, cwd=job["cwd"], env=job["env"], stdin=subprocess.DEVNULL, stdout=out,
                                         stderr=subprocess.STDOUT, **extra)
             except OSError as e:
@@ -676,17 +685,22 @@ def _validate_conversion_inputs(*, engine_dir, game_dir, doa2u_dir, source_execu
 def _make_job_key_fn(reuse, commands):
     """Build cached reuse-key computation preserving route/alternate/solid command hashes."""
     command_hashes = {}
+    hash_lock = threading.Lock()
 
     def job_key(spec, r, alternate, solid):
-        if (r, alternate, solid) not in command_hashes:   # once per (route, alternate, solid) per call
-            base = _reuse.command_hash(commands[r])        # the route's script in every case, never a list prefix's
-            if solid:
-                command_hashes[(r, alternate, solid)] = _reuse.solid_command_hash(base)
-            else:
-                command_hashes[(r, alternate, solid)] = _reuse.alternate_command_hash(base) if alternate else base
+        cache_key = (r, alternate, solid)
+        with hash_lock:
+            cmd_h = command_hashes.get(cache_key)
+            if cmd_h is None:   # once per (route, alternate, solid) per call
+                base = _reuse.command_hash(commands[r])        # the route's script in every case, never a list prefix's
+                if solid:
+                    cmd_h = _reuse.solid_command_hash(base)
+                else:
+                    cmd_h = _reuse.alternate_command_hash(base) if alternate else base
+                command_hashes[cache_key] = cmd_h
         return _reuse.key(spec, r, reuse["conversion_version"], reuse["engine_hashes"],
                           reuse["input_pins"] if reuse.get("input_pins") is not None else reuse["input_pins_future"].result(),
-                          command_hashes[(r, alternate, solid)])
+                          cmd_h)
 
     return job_key
 

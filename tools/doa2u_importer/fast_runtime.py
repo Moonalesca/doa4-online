@@ -751,11 +751,21 @@ def _install_game_version_hook(gv_mod, originals) -> None:
     identify_cache: dict[str, tuple[tuple[str, int, int], dict]] = {}
 
     def fast_identify(root):
-        xex_path = Path(root) / "default.xex"
+        root_path = Path(root)
+        xex_path = root_path / "default.xex"
         try:
             st = os.stat(xex_path)
         except OSError:
-            return orig_identify(root)
+            st = None
+            try:
+                for entry in os.scandir(root_path):
+                    if entry.name.lower() == "default.xex":
+                        st = entry.stat()
+                        break
+            except OSError:
+                return orig_identify(root)
+            if st is None:
+                return orig_identify(root)
         if not stat.S_ISREG(st.st_mode):
             return orig_identify(root)
         norm_root = os.path.normcase(os.path.abspath(os.fspath(root)))
@@ -1769,82 +1779,87 @@ def install_runtime_hooks(
     job_caches: list = []
 
     def fast_build(spec, out, validation="full"):
-        active_skel_cache = handle.skel_cache
-        if active_skel_cache is None:
-            return orig_cli_build(spec, out, validation)
+        prev_in_build = getattr(build_state, "in_build", False)
+        build_state.in_build = True
+        try:
+            active_skel_cache = handle.skel_cache
+            if active_skel_cache is None:
+                return orig_cli_build(spec, out, validation)
 
-        out_path = Path(out)
-        cur_script = cli_mod.script
-        cur_execute = cli_mod.execute
-        state = {"hit": False, "cache_key": None, "skel_dir": None, "native_log": None}
-        prev_state = getattr(build_state, "active", None)
-        build_state.active = state
+            out_path = Path(out)
+            cur_script = cli_mod.script
+            cur_execute = cli_mod.execute
+            state = {"hit": False, "cache_key": None, "skel_dir": None, "native_log": None}
+            prev_state = getattr(build_state, "active", None)
+            build_state.active = state
 
-        def skel_script(name, config, log, mode=None):
-            st = getattr(build_state, "active", None)
-            if st is None or Path(name).stem != "prepare_doa2u_arm_skeleton" or mode not in ("prepare", "analyze"):
-                return cur_script(name, config, log, mode)
+            def skel_script(name, config, log, mode=None):
+                st = getattr(build_state, "active", None)
+                if st is None or Path(name).stem != "prepare_doa2u_arm_skeleton" or mode not in ("prepare", "analyze"):
+                    return cur_script(name, config, log, mode)
 
-            log_path = Path(log)
-            if mode == "prepare":
-                cfg_data = json.loads(Path(config).read_text(encoding="utf-8"))
-                root_path = Path(getattr(cli_mod, "ROOT", Path(".")))
-                cat_path = root_path / cfg_data["source_cat"]
-                cal_path = root_path / cfg_data["calibration"]
-                skel_dir = root_path / cfg_data["output"]
-                native_log = log_path.parent / _SKELETON_LOG
+                log_path = Path(log)
+                if mode == "prepare":
+                    cfg_data = json.loads(Path(config).read_text(encoding="utf-8"))
+                    root_path = Path(getattr(cli_mod, "ROOT", Path(".")))
+                    cat_path = root_path / cfg_data["source_cat"]
+                    cal_path = root_path / cfg_data["calibration"]
+                    skel_dir = root_path / cfg_data["output"]
+                    native_log = log_path.parent / _SKELETON_LOG
 
-                formats_mod = importlib.import_module("tools.doa2u_resources.formats")
-                cat_obj = formats_mod.Cat(cat_path.read_bytes())
-                character = cfg_data["character"]
-                mode_op = next(c["operand"] for c in cat_obj.commands if c["opcode"] == -1)
-                flags = native_mod.Machine().joint_frame_flags(character, cat_obj)
-                cal_sha = _file_sha256_cached(cal_sha_cache, cal_path)
-                profile_key = json.loads((out_path / "game-version.json").read_text(encoding="utf-8"))["key"]
-                cache_key = active_skel_cache.key(
-                    character,
-                    mode_op,
-                    flags,
-                    cfg_data["target_twist_bytes"],
-                    cal_sha,
-                    profile_key,
-                )
-                if active_skel_cache.try_restore(cache_key, skel_dir, native_log):
-                    st["hit"] = True
+                    formats_mod = importlib.import_module("tools.doa2u_resources.formats")
+                    cat_obj = formats_mod.Cat(cat_path.read_bytes())
+                    character = cfg_data["character"]
+                    mode_op = next(c["operand"] for c in cat_obj.commands if c["opcode"] == -1)
+                    flags = native_mod.Machine().joint_frame_flags(character, cat_obj)
+                    cal_sha = _file_sha256_cached(cal_sha_cache, cal_path)
+                    profile_key = json.loads((out_path / "game-version.json").read_text(encoding="utf-8"))["key"]
+                    cache_key = active_skel_cache.key(
+                        character,
+                        mode_op,
+                        flags,
+                        cfg_data["target_twist_bytes"],
+                        cal_sha,
+                        profile_key,
+                    )
+                    if active_skel_cache.try_restore(cache_key, skel_dir, native_log):
+                        st["hit"] = True
+                        log_path.parent.mkdir(parents=True, exist_ok=True)
+                        log_path.write_text("Skeleton cache hit\n", encoding="utf-8")
+                        return
+                    st["hit"] = False
+                    st["cache_key"] = cache_key
+                    st["skel_dir"] = skel_dir
+                    st["native_log"] = native_log
+                    return cur_script(name, config, log, mode)
+
+                if st["hit"]:
                     log_path.parent.mkdir(parents=True, exist_ok=True)
                     log_path.write_text("Skeleton cache hit\n", encoding="utf-8")
                     return
-                st["hit"] = False
-                st["cache_key"] = cache_key
-                st["skel_dir"] = skel_dir
-                st["native_log"] = native_log
-                return cur_script(name, config, log, mode)
 
-            if st["hit"]:
-                log_path.parent.mkdir(parents=True, exist_ok=True)
-                log_path.write_text("Skeleton cache hit\n", encoding="utf-8")
-                return
+                result = cur_script(name, config, log, mode)
+                if st["cache_key"] and st["native_log"] is not None and st["native_log"].is_file():
+                    if "RESULT failures=0" in st["native_log"].read_text(encoding="utf-8", errors="replace"):
+                        active_skel_cache.store(st["cache_key"], st["skel_dir"], st["native_log"])
+                return result
 
-            result = cur_script(name, config, log, mode)
-            if st["cache_key"] and st["native_log"] is not None and st["native_log"].is_file():
-                if "RESULT failures=0" in st["native_log"].read_text(encoding="utf-8", errors="replace"):
-                    active_skel_cache.store(st["cache_key"], st["skel_dir"], st["native_log"])
-            return result
+            def skel_execute(command, log):
+                st = getattr(build_state, "active", None)
+                if st is not None and st["hit"] and "--skeleton-batch" in [str(part) for part in command]:
+                    return
+                return cur_execute(command, log)
 
-        def skel_execute(command, log):
-            st = getattr(build_state, "active", None)
-            if st is not None and st["hit"] and "--skeleton-batch" in [str(part) for part in command]:
-                return
-            return cur_execute(command, log)
-
-        cli_mod.script = skel_script
-        cli_mod.execute = skel_execute
-        try:
-            return orig_cli_build(spec, out, validation)
+            cli_mod.script = skel_script
+            cli_mod.execute = skel_execute
+            try:
+                return orig_cli_build(spec, out, validation)
+            finally:
+                cli_mod.script = cur_script
+                cli_mod.execute = cur_execute
+                build_state.active = prev_state
         finally:
-            cli_mod.script = cur_script
-            cli_mod.execute = cur_execute
-            build_state.active = prev_state
+            build_state.in_build = prev_in_build
 
     # Apply all patches only after validation succeeded (atomic fail-closed).
     all_candidates = (*loaded.values(), *optional.values(), *list(sys.modules.values()))
@@ -1898,7 +1913,11 @@ def install_runtime_hooks(
             probe_path = Path(probe_exe).resolve()
 
             def fast_helper(name, profile):
-                if name in ("doa4_costume_probe.exe", "doa4_resource_binding_probe.exe"):
+                # In-game headless probe compiles Rev 1 (DOA4.1) PPC functions; only redirect for rev1.
+                if (
+                    name in ("doa4_costume_probe.exe", "doa4_resource_binding_probe.exe")
+                    and (not isinstance(profile, dict) or profile.get("key") in (None, "rev1"))
+                ):
                     return probe_path
                 return orig_helper(name, profile)
 
@@ -1946,11 +1965,11 @@ def install_runtime_hooks(
 
             originals.append((cli_mod, "verify", orig_verify))
             cli_mod.verify = fast_verify
-        # Skip pretty-printing intermediate JSON manifests so CPython uses C _json.c_make_encoder.
+        # Skip pretty-printing intermediate JSON manifests inside cli.build() so CPython uses C _json.c_make_encoder.
         orig_json_dumps = json.dumps
 
         def fast_json_dumps(obj, *args, **kwargs):
-            if kwargs.get("indent") is not None and not kwargs.get("sort_keys"):
+            if getattr(build_state, "in_build", False) and kwargs.get("indent") is not None and not kwargs.get("sort_keys"):
                 kwargs = dict(kwargs)
                 kwargs.pop("indent", None)
                 kwargs.setdefault("separators", (",", ":"))
@@ -1958,16 +1977,6 @@ def install_runtime_hooks(
 
         originals.append((json, "dumps", orig_json_dumps))
         json.dumps = fast_json_dumps
-        # Skip writing dead body/binding/{original,converted}.tpr (~13 MB/costume) when binding probe is skipped.
-        orig_write_bytes = Path.write_bytes
-
-        def fast_write_bytes(self, data):
-            if self.name in ("original.tpr", "converted.tpr") and self.parent.name == "binding":
-                return len(data)
-            return orig_write_bytes(self, data)
-
-        originals.append((Path, "write_bytes", orig_write_bytes))
-        Path.write_bytes = fast_write_bytes
     if "tools.doa2u_resources.morph" in optional:
         _install_morph_hook(optional["tools.doa2u_resources.morph"], all_candidates, originals, job_caches)
     if "tools.doa2u_resources.formats" in optional:

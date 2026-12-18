@@ -25,7 +25,12 @@
 #include <windows.h>
 #else
 #include <cerrno>
+#include <csignal>
+#include <fcntl.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 #endif
 
 #include <rex/app/app.h>
@@ -130,9 +135,15 @@ class BinaryPipe {
     (void)_dup2(_fileno(stderr), _fileno(stdout));
     return true;
 #else
+    std::signal(SIGPIPE, SIG_IGN);
+#if defined(__linux__)
+    (void)::prctl(PR_SET_PDEATHSIG, SIGKILL);
+#endif
     in_ = STDIN_FILENO;
+    std::fflush(stdout);
     out_ = dup(STDOUT_FILENO);
     if (out_ < 0) return false;
+    (void)::fcntl(out_, F_SETFD, FD_CLOEXEC);
     (void)dup2(STDERR_FILENO, STDOUT_FILENO);
     return true;
 #endif
@@ -319,6 +330,11 @@ int RunServer(const rex::CLIArgList& args) {
   const uint32_t scratch_mat_extra = scratch_base + 0x2C0u;
 
   uint8_t* const base = runtime.GetMembase().GetBase();
+  if (base == nullptr) {
+    runtime.Unload();
+    probe_app.Shutdown();
+    return 5;
+  }
 
   // Emit 8-byte ready banner so the client can resync past any early startup log lines.
   static constexpr uint8_t kReadyMagic[8] = {'D', 'O', 'A', '4', 'P', 'R', 'B', '1'};
@@ -342,7 +358,12 @@ int RunServer(const rex::CLIArgList& args) {
       pipe.WriteError("payload exceeds limit");
       break;
     }
-    payload.resize(len);
+    try {
+      payload.resize(len);
+    } catch (const std::bad_alloc&) {
+      pipe.WriteError("out of memory");
+      break;
+    }
     if (len > 0 && !pipe.ReadExact(payload.data(), len)) {
       break;
     }
@@ -358,7 +379,12 @@ int RunServer(const rex::CLIArgList& args) {
         if (!pipe.WriteError("skeleton batch size mismatch")) break;
         continue;
       }
-      reply.resize(size_t(count) * kBonesBytes);
+      try {
+        reply.resize(size_t(count) * kBonesBytes);
+      } catch (const std::bad_alloc&) {
+        pipe.WriteError("out of memory");
+        break;
+      }
       for (uint32_t i = 0; i < count; ++i) {
         const uint8_t* rec = payload.data() + 4u + size_t(i) * kSkeletonRecordSize;
         const uint32_t character = ReadBE32(rec + 4);
@@ -399,7 +425,12 @@ int RunServer(const rex::CLIArgList& args) {
         continue;
       }
       const size_t count = len / kPalettePairBytes;
-      reply.resize(count * kMatrixBytes);
+      try {
+        reply.resize(count * kMatrixBytes);
+      } catch (const std::bad_alloc&) {
+        pipe.WriteError("out of memory");
+        break;
+      }
       for (size_t i = 0; i < count; ++i) {
         const uint8_t* pair = payload.data() + i * kPalettePairBytes;
         std::memcpy(base + scratch_mat_a, pair, kMatrixBytes);

@@ -195,10 +195,12 @@ def _bootstrap(output_dir=None):
     if os.environ.get("DOA4_EDITOR_BUNDLE"):
         internal_dir = Path(os.environ["DOA4_EDITOR_BUNDLE"]).resolve()
     else:
-        exe_path = Path(sys.executable).resolve()
-        candidates = [exe_path.parents[1]]
-        if len(exe_path.parents) >= 3:
-            candidates.append(exe_path.parents[2])
+        candidates = []
+        for exe_path in (Path(os.path.abspath(sys.executable)), Path(sys.executable).resolve()):
+            if len(exe_path.parents) >= 2:
+                candidates.append(exe_path.parents[1])
+            if len(exe_path.parents) >= 3:
+                candidates.append(exe_path.parents[2])
         internal_dir = next((c for c in candidates if (c / "engine.zip").is_file()), candidates[0])
         if not (internal_dir / "engine.zip").is_file():
             raise FileNotFoundError(f"Packaged engine.zip not found next to interpreter: {internal_dir}")
@@ -2755,10 +2757,18 @@ def _get_cached_afs_toc(afs_path: str, af) -> list[tuple[int, int]]:
     toc = _AFS_TOC_CACHE.get(key)
     if toc is not None:
         return toc
-    magic, n_afs = struct.unpack("<4sI", af.read(8))
+    hdr = af.read(8)
+    if len(hdr) != 8:
+        raise ValueError(f"Truncated AFS header in {afs_path}")
+    magic, n_afs = struct.unpack("<4sI", hdr)
     if magic != b"AFS\0":
         raise ValueError(f"Invalid AFS magic in {afs_path}")
-    toc = list(struct.iter_unpack("<2I", af.read(8 * n_afs)))
+    if n_afs > 100000:
+        raise ValueError(f"Unreasonable AFS entry count {n_afs} in {afs_path}")
+    toc_raw = af.read(8 * n_afs)
+    if len(toc_raw) != 8 * n_afs:
+        raise ValueError(f"Truncated AFS TOC in {afs_path}")
+    toc = list(struct.iter_unpack("<2I", toc_raw))
     _AFS_TOC_CACHE[key] = toc
     return toc
 
@@ -2777,7 +2787,9 @@ def _prepare_doa3_conversion(config_path):
 
     doa3_root = sources.resolve_doa3_folder(cfg["source_directory"])
     xbe_path = os.path.abspath(os.environ["DOA2U_SOURCE_XBE"])
-    afs_path = os.path.join(doa3_root, sources.AFS_FILE)
+    afs_path = sources._find_entry_ci(doa3_root, sources.AFS_FILE.lower(), preferred=(sources.AFS_FILE,)) or os.path.join(
+        doa3_root, sources.AFS_FILE
+    )
 
     machine, path_table = _get_cached_doa3_machine(xbe_path)
 

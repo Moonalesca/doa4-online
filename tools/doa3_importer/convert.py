@@ -9,6 +9,7 @@ import os
 import re
 import signal
 import subprocess
+import threading
 import time
 import uuid
 
@@ -130,8 +131,12 @@ def _find_engine_python(internal):
 
 
 def machine():
-    """Return `(cpu_count, free_ram_bytes)` for the current host."""
-    return (os.cpu_count() or 1, free_ram())
+    """Return `(cpu_count, free_ram_bytes)` for the current host, falling back safely if RAM probe fails."""
+    cores = os.cpu_count() or 1
+    try:
+        return (cores, free_ram())
+    except (OSError, RuntimeError):
+        return (cores, 0)
 
 
 def route_for(character, route=None):
@@ -432,7 +437,12 @@ def _run_attempt(job, folder):
         try:
             with open(log, "wb") as out:
                 try:
-                    extra = {"creationflags": NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
+                    if os.name == "nt":
+                        extra = {"creationflags": NO_WINDOW}
+                    elif os.environ.get("DOA4_CHILD_JOB") == "1":
+                        extra = {}
+                    else:
+                        extra = {"start_new_session": True}
                     proc = subprocess.Popen(
                         argv,
                         cwd=job["cwd"],
@@ -630,10 +640,14 @@ def _validate_conversion_inputs(
 
 def _make_job_key_fn(reuse_cfg, commands):
     cmd_hashes = {}
+    hash_lock = threading.Lock()
 
     def job_key(spec, r):
-        if r not in cmd_hashes:
-            cmd_hashes[r] = _reuse.command_hash(commands[r])
+        with hash_lock:
+            cmd_h = cmd_hashes.get(r)
+            if cmd_h is None:
+                cmd_h = _reuse.command_hash(commands[r])
+                cmd_hashes[r] = cmd_h
         pins = (
             reuse_cfg["input_pins"]
             if reuse_cfg.get("input_pins") is not None
@@ -645,7 +659,7 @@ def _make_job_key_fn(reuse_cfg, commands):
             reuse_cfg["conversion_version"],
             reuse_cfg["engine_hashes"],
             pins,
-            cmd_hashes[r],
+            cmd_h,
         )
 
     return job_key

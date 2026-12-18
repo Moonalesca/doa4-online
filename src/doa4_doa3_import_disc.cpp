@@ -217,7 +217,7 @@ std::optional<SelectiveAfsPlan> TryPlanSelectiveDoa3Afs(xdvdfs::Source& source, 
     const uint32_t orig_off = ReadU32LE(toc.data() + size_t(i) * 8u);
     const uint32_t orig_sz = ReadU32LE(toc.data() + size_t(i) * 8u + 4u);
     if (orig_sz == 0 || !IsDoa3CostumeAsset((*paths)[i])) continue;
-    if (uint64_t(orig_off) + uint64_t(orig_sz) > afs_entry.size) return std::nullopt;
+    if (uint64_t(orig_off) < header_end || uint64_t(orig_off) + uint64_t(orig_sz) > afs_entry.size) return std::nullopt;
     if (cursor > 0xFFFFFFFFull) return std::nullopt;
     WriteU32LE(plan.header_block.data() + 8u + size_t(i) * 8u, uint32_t(cursor));
     WriteU32LE(plan.header_block.data() + 8u + size_t(i) * 8u + 4u, orig_sz);

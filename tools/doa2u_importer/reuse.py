@@ -149,12 +149,20 @@ def _read_verified_content_id(engine_dir):
     return None
 
 
+def _derived_template_names():
+    try:
+        from . import load_data
+        return tuple(f["name"] for f in load_data("templates.json").get("files", ()) if "name" in f)
+    except Exception:
+        return ()
+
+
 def engine_fingerprint(engine_dir, max_workers=None):
     """Fix round 1 (I1 ruling, over R1's two-file engine_hashes): the SHA-256 of the canonical JSON (no whitespace,
     ASCII) of the sorted list [relative path with /, size, SHA-256] of every file under <engine>/_internal, leaving out
     __pycache__ folders, *.pyc files and *.tmp* files (any case; OP-SDD39: a killed run's temp file). When sibling
     `<doa2u>/importer.json` holds a verified 64-hex `content_id`, hashes `content_id` plus `package.json`, `engine.zip`,
-    and derived template files instead of walking all 800+ static Python runtime files."""
+    and the derived template files in `_internal/data/` instead of walking all static Python runtime files."""
     internal = os.path.join(engine_dir, "_internal")
     for name in ENGINE_FILES:
         path = os.path.join(internal, name)
@@ -163,6 +171,12 @@ def engine_fingerprint(engine_dir, max_workers=None):
     content_id = _read_verified_content_id(engine_dir)
     if content_id is not None:
         items = [(name, os.path.join(internal, name)) for name in ENGINE_FILES]
+        data_dir = os.path.join(internal, "data")
+        if os.path.isdir(data_dir):
+            for tname in _derived_template_names():
+                tpath = os.path.join(data_dir, tname)
+                if os.path.isfile(tpath):
+                    items.append((f"data/{tname}", tpath))
         for tpl_rel in ("templates", os.path.join("data", "templates")):
             tpl_root = os.path.join(internal, tpl_rel)
             if not os.path.isdir(tpl_root):
@@ -233,7 +247,6 @@ def input_pins(xbe, game_dir, afs_folder, max_workers=None, *, stat_cache_path=N
     items.extend((name, _resolve_ci(game_dir, name)) for name in GAME_FILES)
     items.extend((name, _resolve_ci(afs_folder, name)) for name in AFS_FILES)
     cached = _load_stat_cache(stat_cache_path) if stat_cache_path else {}
-    updated = {}
 
     def pin_one(item):
         key_name, path = item
@@ -244,14 +257,15 @@ def input_pins(xbe, game_dir, afs_folder, max_workers=None, *, stat_cache_path=N
             if (isinstance(rec, dict) and rec.get("size") == st.st_size
                     and rec.get("mtime_ns") == st.st_mtime_ns
                     and isinstance(rec.get("sha256"), str) and _KEY.match(rec["sha256"])):
-                updated[norm_path] = rec
-                return key_name, {"size": st.st_size, "sha256": rec["sha256"]}
+                return key_name, {"size": st.st_size, "sha256": rec["sha256"]}, (norm_path, rec)
             digest = _sha256(path)
-            updated[norm_path] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": digest}
-            return key_name, {"size": st.st_size, "sha256": digest}
-        return key_name, _pin(path)
+            new_rec = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": digest}
+            return key_name, {"size": st.st_size, "sha256": digest}, (norm_path, new_rec)
+        return key_name, _pin(path), None
 
-    result = dict(_parallel_map(pin_one, items, max_workers=max_workers))
+    rows = _parallel_map(pin_one, items, max_workers=max_workers)
+    result = {k: pin for k, pin, _ in rows}
+    updated = {upd[0]: upd[1] for _, _, upd in rows if upd is not None}
     if stat_cache_path and updated:
         merged = dict(cached)
         merged.update(updated)

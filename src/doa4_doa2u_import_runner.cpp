@@ -355,7 +355,7 @@ int CreateLogPosix(const std::filesystem::path& log, std::filesystem::path* crea
   for (int n = 1; n <= 99; ++n) {
     if (n > 1) {
       name = log;
-      name.replace_filename(log.stem().string() + "-" + std::to_string(n) + log.extension().string());
+      name.replace_filename(doa4::Utf8(log.stem()) + "-" + std::to_string(n) + doa4::Utf8(log.extension()));
     }
     const std::string p = doa4::Utf8(name);
     const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
@@ -372,7 +372,32 @@ int CreateLogPosix(const std::filesystem::path& log, std::filesystem::path* crea
   return -1;
 }
 
-std::string WideToUtf8(const std::wstring& w) { return doa4::Utf8(std::filesystem::path(w)); }
+// Locale-independent UTF-32/UTF-16 std::wstring -> UTF-8 encoder (safe under LC_ALL=C/POSIX).
+std::string WideToUtf8(const std::wstring& w) {
+  std::string out;
+  out.reserve(w.size());
+  for (wchar_t ch : w) {
+    uint32_t cp = static_cast<uint32_t>(ch);
+    if (cp <= 0x7Fu) {
+      out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFu) {
+      out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+      out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+      out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+      out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+      out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0x10FFFFu) {
+      out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+      out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+      out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+      out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else {
+      out.append("\xEF\xBF\xBD");
+    }
+  }
+  return out;
+}
 
 }  // namespace
 
@@ -406,51 +431,59 @@ std::unique_ptr<ChildJob> ChildJob::Start(const std::filesystem::path& exe, cons
 
   // Pipe with O_CLOEXEC to detect immediate execv/chdir failures in the child.
   int err_pipe[2] = {-1, -1};
-  if (::pipe(err_pipe) == 0) {
-    ::fcntl(err_pipe[0], F_SETFD, FD_CLOEXEC);
-    ::fcntl(err_pipe[1], F_SETFD, FD_CLOEXEC);
+  if (::pipe(err_pipe) != 0) {
+    err = std::string("cannot create pipe (") + std::strerror(errno) + ")";
+    ::close(nul_fd);
+    ::close(log_fd);
+    return nullptr;
   }
+  ::fcntl(err_pipe[0], F_SETFD, FD_CLOEXEC);
+  ::fcntl(err_pipe[1], F_SETFD, FD_CLOEXEC);
 
   const pid_t pid = ::fork();
   if (pid < 0) {
     err = "cannot fork for " + exe_utf8 + " (" + std::strerror(errno) + ")";
-    if (err_pipe[0] >= 0) ::close(err_pipe[0]);
-    if (err_pipe[1] >= 0) ::close(err_pipe[1]);
+    ::close(err_pipe[0]);
+    ::close(err_pipe[1]);
     ::close(nul_fd);
     ::close(log_fd);
     return nullptr;
   }
   if (pid == 0) {
-    if (err_pipe[0] >= 0) ::close(err_pipe[0]);
+    ::close(err_pipe[0]);
     (void)::setpgid(0, 0);
+    // Signal Python worker_pool/probe_client to keep descendants in this process group
+    // so Kill() tears down the entire importer + worker + probe tree atomically.
+    (void)::setenv("DOA4_CHILD_JOB", "1", 1);
     if (!cwd_utf8.empty() && ::chdir(cwd_utf8.c_str()) != 0) {
       const int e = errno;
-      if (err_pipe[1] >= 0) (void)::write(err_pipe[1], &e, sizeof(e));
+      (void)::write(err_pipe[1], &e, sizeof(e));
       ::_exit(127);
     }
-    (void)::dup2(nul_fd, STDIN_FILENO);
-    (void)::dup2(log_fd, STDOUT_FILENO);
-    (void)::dup2(log_fd, STDERR_FILENO);
+    if (nul_fd != STDIN_FILENO) (void)::dup2(nul_fd, STDIN_FILENO);
+    if (log_fd != STDOUT_FILENO) (void)::dup2(log_fd, STDOUT_FILENO);
+    if (log_fd != STDERR_FILENO) (void)::dup2(log_fd, STDERR_FILENO);
     ::execv(exe_utf8.c_str(), argv_ptrs.data());
     const int e = errno;
-    if (err_pipe[1] >= 0) (void)::write(err_pipe[1], &e, sizeof(e));
+    (void)::write(err_pipe[1], &e, sizeof(e));
     ::_exit(127);
   }
 
   (void)::setpgid(pid, pid);
   ::close(nul_fd);
   ::close(log_fd);
-  if (err_pipe[1] >= 0) ::close(err_pipe[1]);
-  if (err_pipe[0] >= 0) {
-    int child_errno = 0;
-    const ssize_t got = ::read(err_pipe[0], &child_errno, sizeof(child_errno));
-    ::close(err_pipe[0]);
-    if (got == static_cast<ssize_t>(sizeof(child_errno))) {
-      int st = 0;
-      (void)::waitpid(pid, &st, 0);
-      err = "cannot start " + exe_utf8 + " (" + std::strerror(child_errno) + ")";
-      return nullptr;
-    }
+  ::close(err_pipe[1]);
+  int child_errno = 0;
+  ssize_t got = 0;
+  do {
+    got = ::read(err_pipe[0], &child_errno, sizeof(child_errno));
+  } while (got < 0 && errno == EINTR);
+  ::close(err_pipe[0]);
+  if (got == static_cast<ssize_t>(sizeof(child_errno))) {
+    int st = 0;
+    while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    err = "cannot start " + exe_utf8 + " (" + std::strerror(child_errno) + ")";
+    return nullptr;
   }
   job->pid_ = static_cast<int>(pid);
   job->reaped_ = false;
@@ -470,8 +503,14 @@ ChildJob::~ChildJob() {
 bool ChildJob::running() const {
   if (pid_ <= 0 || reaped_) return false;
   int status = 0;
-  const pid_t r = ::waitpid(static_cast<pid_t>(pid_), &status, WNOHANG);
+  pid_t r = 0;
+  do {
+    r = ::waitpid(static_cast<pid_t>(pid_), &status, WNOHANG);
+  } while (r < 0 && errno == EINTR);
   if (r == 0) return true;
+  if (r < 0 && errno != ECHILD) return true;
+  // Kill any remaining grandchildren in our process group BEFORE reaping allows pid reuse.
+  (void)::kill(-static_cast<pid_t>(pid_), SIGKILL);
   reaped_ = true;
   if (r > 0) {
     if (WIFEXITED(status)) {
@@ -498,9 +537,9 @@ void ChildJob::Kill() {
 }
 
 int ChildJob::active_processes() const {
-  if (pid_ <= 0) return 0;
+  if (pid_ <= 0 || reaped_) return 0;
   if (running()) return 1;
-  return (::kill(-static_cast<pid_t>(pid_), 0) == 0) ? 1 : 0;
+  return 0;
 }
 
 #endif

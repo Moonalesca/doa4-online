@@ -99,7 +99,12 @@ class WorkerPool:
         return False
 
     def _spawn_slot(self):
-        extra = {"creationflags": NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
+        if os.name == "nt":
+            extra = {"creationflags": NO_WINDOW}
+        elif os.environ.get("DOA4_CHILD_JOB") == "1":
+            extra = {}
+        else:
+            extra = {"start_new_session": True}
         proc = subprocess.Popen(
             self._command,
             stdin=subprocess.PIPE,

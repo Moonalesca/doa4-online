@@ -3883,7 +3883,7 @@ class TestProbeClientAndFastRuntimeV2(unittest.TestCase):
         internal = os.path.join(engine, "_internal")
         _put(os.path.join(internal, "package.json"), b'{"v":1}')
         _put(os.path.join(internal, "engine.zip"), b"ZIPDATA")
-        _put(os.path.join(internal, "templates", "kas00.tpr"), b"TPL1")
+        _put(os.path.join(internal, "data", "model-template.tpr"), b"TPL1")
         _put(os.path.join(internal, "python", "big_static.bin"), b"X" * 1024)
         _put(os.path.join(doa2u_root, "importer.json"), json.dumps({"content_id": "a" * 64}).encode("utf-8"))
 
@@ -3899,8 +3899,8 @@ class TestProbeClientAndFastRuntimeV2(unittest.TestCase):
             reuse._sha256 = orig_sha
         self.assertNotIn("big_static.bin", hashed)
         self.assertIn("engine.zip", hashed)
-        self.assertIn("kas00.tpr", hashed)
-        _put(os.path.join(internal, "templates", "kas00.tpr"), b"TPL2")
+        self.assertIn("model-template.tpr", hashed)
+        _put(os.path.join(internal, "data", "model-template.tpr"), b"TPL2")
         self.assertNotEqual(reuse.engine_fingerprint(engine), fp1)
 
         xbe = os.path.join(self.tmp, "DOA2.xbe")
@@ -4045,23 +4045,90 @@ class TestProbeClientAndFastRuntimeV2(unittest.TestCase):
             self.assertEqual(b.entries, ["e0"])
             self.assertEqual(c.meshes, [])
 
-            # 3. fast_json_dumps strips indent unless sort_keys=True.
-            self.assertEqual(json.dumps({"a": 1}, indent=2), '{"a":1}')
-            self.assertIn("\n", json.dumps({"b": 1, "a": 2}, indent=2, sort_keys=True))
+            # 3. fast_json_dumps is scoped strictly inside cli.build() (untouched outside).
+            self.assertIn("\n", json.dumps({"a": 1}, indent=2))
+            seen_inside = []
 
-            # 4. binding/{original,converted}.tpr writes skipped, normal writes intact.
-            bdir = Path(self.tmp) / "binding"
-            bdir.mkdir()
-            self.assertEqual((bdir / "converted.tpr").write_bytes(b"BIGDATA"), 7)
-            self.assertFalse((bdir / "converted.tpr").exists())
-            (bdir / "other.bin").write_bytes(b"KEEP")
-            self.assertEqual((bdir / "other.bin").read_bytes(), b"KEEP")
+            def fake_build(spec, out, validation="full"):
+                seen_inside.append(json.dumps({"a": 1}, indent=2))
+                seen_inside.append(json.dumps({"b": 1, "a": 2}, indent=2, sort_keys=True))
+
+            orig_cli_build_ref = mods["tools.doa2u_resources.cli"].build
+            # Invoke via installed fast_build wrapper by re-installing with fake_build.
+            handle.restore()
+            mods["tools.doa2u_resources.cli"].build = fake_build
+            handle = fast_runtime.install_runtime_hooks(modules=mods, skip_binding_probe=True)
+            mods["tools.doa2u_resources.cli"].build({}, self.tmp)
+            self.assertEqual(seen_inside[0], '{"a":1}')
+            self.assertIn("\n", seen_inside[1])
+            self.assertIn("\n", json.dumps({"a": 1}, indent=2))
         finally:
             handle.restore()
 
         # Restored cleanly.
         self.assertIn("\n", json.dumps({"a": 1}, indent=2))
         self.assertIs(rw_mod.object_info, ref_object_info)
+
+    def test_probe_client_bounds_stderr_and_timeouts(self):
+        from pathlib import Path
+        from tools.doa2u_importer import probe_client
+
+        # Helper script simulating a probe server with heavy stderr, oversized reply, or hang.
+        script = Path(self.tmp) / "fake_probe.py"
+        script.write_text(
+            "import os, struct, sys, time\n"
+            "mode = os.environ.get('FAKE_PROBE_MODE', 'ok')\n"
+            "if mode == 'heavy_stderr':\n"
+            "    sys.stderr.buffer.write(b'E' * 200000 + b'\\n')\n"
+            "    sys.stderr.buffer.flush()\n"
+            "    sys.stdout.buffer.write(b'DOA4PRB1')\n"
+            "    sys.stdout.buffer.flush()\n"
+            "    hdr = sys.stdin.buffer.read(8)\n"
+            "    op, n = struct.unpack('<II', hdr)\n"
+            "    if n: sys.stdin.buffer.read(n)\n"
+            "    sys.stdout.buffer.write(struct.pack('<II', 0, 0))\n"
+            "    sys.stdout.buffer.flush()\n"
+            "elif mode == 'oversized':\n"
+            "    sys.stdout.buffer.write(b'DOA4PRB1')\n"
+            "    sys.stdout.buffer.flush()\n"
+            "    hdr = sys.stdin.buffer.read(8)\n"
+            "    op, n = struct.unpack('<II', hdr)\n"
+            "    if n: sys.stdin.buffer.read(n)\n"
+            "    sys.stdout.buffer.write(struct.pack('<II', 0, 200 * 1024 * 1024))\n"
+            "    sys.stdout.buffer.flush()\n"
+            "elif mode == 'hang_start':\n"
+            "    time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        # Launch using python as exe via monkeypatching Popen cmd to [sys.executable, script].
+        orig_popen = probe_client.subprocess.Popen
+
+        def fake_popen(cmd, **kw):
+            return orig_popen([sys.executable, str(script)], **kw)
+
+        with mock.patch.object(probe_client.subprocess, "Popen", side_effect=fake_popen):
+            with mock.patch.dict(os.environ, {"FAKE_PROBE_MODE": "heavy_stderr"}):
+                c = probe_client.ProbeClient(str(script), self.tmp, start_timeout=5.0, rpc_timeout=5.0)
+                try:
+                    self.assertEqual(c.palette_batch(b""), b"")
+                finally:
+                    c.close()
+
+            with mock.patch.dict(os.environ, {"FAKE_PROBE_MODE": "oversized"}):
+                c = probe_client.ProbeClient(str(script), self.tmp, start_timeout=5.0, rpc_timeout=5.0)
+                try:
+                    with self.assertRaisesRegex(probe_client.ProbeError, "exceeds limit"):
+                        c.palette_batch(b"")
+                finally:
+                    c.close()
+
+            with mock.patch.dict(os.environ, {"FAKE_PROBE_MODE": "hang_start"}):
+                c = probe_client.ProbeClient(str(script), self.tmp, start_timeout=0.3, rpc_timeout=5.0)
+                try:
+                    with self.assertRaisesRegex(probe_client.ProbeError, "timed out"):
+                        c.palette_batch(b"")
+                finally:
+                    c.close()
 
     def test_strip_postbuild_verify_matches_and_falls_back(self):
         from tools.doa2u_importer import fast_runtime

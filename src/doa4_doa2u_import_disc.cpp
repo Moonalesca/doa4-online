@@ -166,7 +166,7 @@ std::optional<SelectiveAfsPlan> TryPlanSelectiveDoa2uAfs(xdvdfs::Source& source,
     while (nlen < 32 && raw_name[nlen] != '\0') ++nlen;
     const std::string_view name(raw_name, nlen);
     if (orig_sz == 0 || !IsDoa2uCostumeAsset(name)) continue;
-    if (uint64_t(orig_off) + uint64_t(orig_sz) > afs_entry.size) return std::nullopt;
+    if (uint64_t(orig_off) < header_end || uint64_t(orig_off) + uint64_t(orig_sz) > afs_entry.size) return std::nullopt;
     if (cursor > 0xFFFFFFFFull) return std::nullopt;
     WriteU32LE(plan.header_block.data() + 8u + size_t(i) * 8u, uint32_t(cursor));
     WriteU32LE(plan.header_block.data() + 8u + size_t(i) * 8u + 4u, orig_sz);
@@ -179,7 +179,7 @@ std::optional<SelectiveAfsPlan> TryPlanSelectiveDoa2uAfs(xdvdfs::Source& source,
   plan.filename_table_offset = cursor;
   plan.filename_table = std::move(ft);
   plan.total_size = Align2048(cursor + ft_sz);
-  if (plan.total_size >= afs_entry.size) return std::nullopt;
+  if (plan.total_size > 0xFFFFFFFFull || plan.total_size >= afs_entry.size) return std::nullopt;
   return plan;
 }
 

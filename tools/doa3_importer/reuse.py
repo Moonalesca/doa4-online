@@ -118,9 +118,18 @@ def _read_verified_content_id(engine_dir):
     return None
 
 
+def _derived_template_names():
+    try:
+        tpath = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "doa2u_importer", "data", "templates.json")
+        with open(tpath, encoding="utf-8") as f:
+            return tuple(entry["name"] for entry in json.load(f).get("files", ()) if "name" in entry)
+    except Exception:
+        return ()
+
+
 def engine_fingerprint(engine_dir, max_workers=None):
     """Return SHA-256 hex digest over sorted `[rel, size, sha256]` of `<engine>/_internal` (or verified content_id +
-    derived templates when sibling `importer.json` is present)."""
+    derived templates in `_internal/data/` when sibling `importer.json` is present)."""
     internal = os.path.join(os.path.abspath(engine_dir), "_internal")
     for name in ENGINE_FILES:
         path = os.path.join(internal, name)
@@ -129,6 +138,12 @@ def engine_fingerprint(engine_dir, max_workers=None):
     content_id = _read_verified_content_id(engine_dir)
     if content_id is not None:
         items = [(name, os.path.join(internal, name)) for name in ENGINE_FILES]
+        data_dir = os.path.join(internal, "data")
+        if os.path.isdir(data_dir):
+            for tname in _derived_template_names():
+                tpath = os.path.join(data_dir, tname)
+                if os.path.isfile(tpath):
+                    items.append((f"data/{tname}", tpath))
         for tpl_rel in ("templates", os.path.join("data", "templates")):
             tpl_root = os.path.join(internal, tpl_rel)
             if not os.path.isdir(tpl_root):
@@ -200,7 +215,6 @@ def input_pins(xbe, game_dir, doa3_folder, max_workers=None, *, stat_cache_path=
     if missing:
         raise FileNotFoundError(f"Missing required input file(s): {', '.join(missing)}")
     cached = _load_stat_cache(stat_cache_path) if stat_cache_path else {}
-    updated = {}
 
     def pin_one(item):
         key_name, path = item
@@ -211,14 +225,15 @@ def input_pins(xbe, game_dir, doa3_folder, max_workers=None, *, stat_cache_path=
             if (isinstance(rec, dict) and rec.get("size") == st.st_size
                     and rec.get("mtime_ns") == st.st_mtime_ns
                     and isinstance(rec.get("sha256"), str) and _KEY.match(rec["sha256"])):
-                updated[norm_path] = rec
-                return key_name, {"size": st.st_size, "sha256": rec["sha256"]}
+                return key_name, {"size": st.st_size, "sha256": rec["sha256"]}, (norm_path, rec)
             digest = _sha256(path)
-            updated[norm_path] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": digest}
-            return key_name, {"size": st.st_size, "sha256": digest}
-        return key_name, _pin(path)
+            new_rec = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": digest}
+            return key_name, {"size": st.st_size, "sha256": digest}, (norm_path, new_rec)
+        return key_name, _pin(path), None
 
-    result = dict(_parallel_map(pin_one, items, max_workers=max_workers))
+    rows = _parallel_map(pin_one, items, max_workers=max_workers)
+    result = {k: pin for k, pin, _ in rows}
+    updated = {upd[0]: upd[1] for _, _, upd in rows if upd is not None}
     if stat_cache_path and updated:
         merged = dict(cached)
         merged.update(updated)

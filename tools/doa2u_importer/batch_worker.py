@@ -265,10 +265,14 @@ class BatchRunner:
 def _bootstrap_internal(pivot_mod):
     """Find <_internal> and engine.zip from sys.executable on both Windows (<_internal>/python/python.exe)
     and Linux/POSIX (<_internal>/python/bin/python3), without modifying pivot_worker.py's reuse-keyed bytes."""
-    exe_path = Path(sys.executable).resolve()
-    candidates = [exe_path.parent.parent]
-    if len(exe_path.parents) >= 3:
-        candidates.append(exe_path.parents[2])
+    candidates = []
+    if os.environ.get("DOA4_EDITOR_BUNDLE"):
+        candidates.append(Path(os.environ["DOA4_EDITOR_BUNDLE"]).resolve())
+    for exe_path in (Path(os.path.abspath(sys.executable)), Path(sys.executable).resolve()):
+        if len(exe_path.parents) >= 2:
+            candidates.append(exe_path.parents[1])
+        if len(exe_path.parents) >= 3:
+            candidates.append(exe_path.parents[2])
     for cand in candidates:
         engine = cand / "engine.zip"
         if engine.is_file() and (cand / "worker.py").is_file():
