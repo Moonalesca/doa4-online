@@ -510,6 +510,86 @@ void TestNoWriteAccess() {
   }
 }
 
+void TestSelectiveAfsCompaction() {
+  Group("selective DOA3 loadfile.afs compaction via Default.xbe path table");
+  auto put32 = [](std::string& s, size_t off, uint32_t v) {
+    s[off + 0] = char(v & 0xFFu);
+    s[off + 1] = char((v >> 8) & 0xFFu);
+    s[off + 2] = char((v >> 16) & 0xFFu);
+    s[off + 3] = char((v >> 24) & 0xFFu);
+  };
+  auto get32 = [](const std::string& s, size_t off) -> uint32_t {
+    return uint32_t(uint8_t(s[off])) | (uint32_t(uint8_t(s[off + 1])) << 8) |
+           (uint32_t(uint8_t(s[off + 2])) << 16) | (uint32_t(uint8_t(s[off + 3])) << 24);
+  };
+
+  constexpr uint32_t kCount = 1174u;
+  constexpr uint32_t kBase = 0x10000u;
+  constexpr uint32_t kTableVa = 0x3001E0u;
+  constexpr uint32_t kSecOff = 0x1000u;
+  constexpr uint32_t kStrRel = kCount * 4u + 16u;
+  std::string xbe(kSecOff + kStrRel + 128u, '\0');
+  xbe[0] = 'X'; xbe[1] = 'B'; xbe[2] = 'E'; xbe[3] = 'H';
+  put32(xbe, 0x104u, kBase);
+  put32(xbe, 0x11Cu, 1u);
+  put32(xbe, 0x120u, kBase + 0x200u);
+  // Section 0 covering VA [kTableVa, kTableVa + kStrRel + 128)
+  put32(xbe, 0x200u + 4u, kTableVa);
+  put32(xbe, 0x200u + 12u, kSecOff);
+  put32(xbe, 0x200u + 16u, kStrRel + 128u);
+  const std::string s_stage = "stage/st01.xpr";
+  const std::string s_kas_xpr = "chr/kas00.xpr";
+  const std::string s_kas_cat = "chr/kas00.cat";
+  const uint32_t va_stage = kTableVa + kStrRel;
+  const uint32_t va_xpr = va_stage + uint32_t(s_stage.size()) + 1u;
+  const uint32_t va_cat = va_xpr + uint32_t(s_kas_xpr.size()) + 1u;
+  std::memcpy(xbe.data() + kSecOff + kStrRel, s_stage.data(), s_stage.size() + 1);
+  std::memcpy(xbe.data() + kSecOff + (va_xpr - kTableVa), s_kas_xpr.data(), s_kas_xpr.size() + 1);
+  std::memcpy(xbe.data() + kSecOff + (va_cat - kTableVa), s_kas_cat.data(), s_kas_cat.size() + 1);
+  for (uint32_t i = 0; i < kCount; ++i) {
+    uint32_t va = va_stage;
+    if (i == 5u) va = va_xpr;
+    if (i == 6u) va = va_cat;
+    put32(xbe, kSecOff + i * 4u, va);
+  }
+
+  const size_t hdr_end = ((8 + (kCount + 1) * 8 + 2047) / 2048) * 2048;
+  std::string afs(hdr_end, '\0');
+  afs[0] = 'A'; afs[1] = 'F'; afs[2] = 'S'; afs[3] = '\0';
+  put32(afs, 4, kCount);
+  const std::string stage_big = Bytes(60000, 21);
+  const std::string kas_xpr = Bytes(3200, 22);
+  const std::string kas_cat = Bytes(1800, 23);
+  auto append_entry = [&](uint32_t idx, const std::string& data) {
+    const size_t off = afs.size();
+    put32(afs, 8 + idx * 8, uint32_t(off));
+    put32(afs, 8 + idx * 8 + 4, uint32_t(data.size()));
+    afs.append(data);
+    const size_t pad = ((data.size() + 2047) / 2048) * 2048 - data.size();
+    afs.append(pad, '\0');
+  };
+  append_entry(0u, stage_big);
+  append_entry(5u, kas_xpr);
+  append_entry(6u, kas_cat);
+
+  const fs::path row = Row("selective_doa3");
+  const fs::path image = WriteImage(row, {{"DOA3/loadfile.afs", afs}, {"DOA3/Default.xbe", xbe}});
+  Progress pr;
+  const fs::path target = row / "doa3-disc";
+  const R r = imp::ExtractDoa3Files(image, target, [] { return false; }, pr.Fn(), kSmallChunk);
+  CHECK(r.outcome == R::kOk);
+  CHECK(!pr.calls.empty() && pr.Monotonic() && pr.calls.back().first == pr.calls.back().second);
+  const std::string got_afs = ReadAll(target / "DOA3" / "loadfile.afs");
+  CHECK(got_afs.size() < afs.size());
+  CHECK(got_afs.substr(0, 4) == std::string("AFS\0", 4));
+  CHECK(get32(got_afs, 4) == kCount);
+  CHECK(get32(got_afs, 8) == 0u && get32(got_afs, 12) == 0u);  // entry 0 (stage) dropped
+  const uint32_t o5 = get32(got_afs, 8 + 5 * 8), s5 = get32(got_afs, 8 + 5 * 8 + 4);
+  const uint32_t o6 = get32(got_afs, 8 + 6 * 8), s6 = get32(got_afs, 8 + 6 * 8 + 4);
+  CHECK(s5 == kas_xpr.size() && got_afs.substr(o5, s5) == kas_xpr);
+  CHECK(s6 == kas_cat.size() && got_afs.substr(o6, s6) == kas_cat);
+}
+
 }  // namespace
 
 int main() {
@@ -533,6 +613,7 @@ int main() {
   TestKeepSameSize();
   TestSourceStamp();
   TestNoWriteAccess();
+  TestSelectiveAfsCompaction();
   if (g_failures == 0) {
     fs::remove_all(g_data, ec);
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

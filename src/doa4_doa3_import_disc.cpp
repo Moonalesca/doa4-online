@@ -65,10 +65,169 @@ const xdvdfs::Entry* FileIn(const xdvdfs::Volume& volume, std::string_view folde
   return xdvdfs::FindFile(volume, path);
 }
 
+struct KeptAfsEntry {
+  uint32_t index = 0;
+  uint64_t src_offset = 0;
+  uint64_t dst_offset = 0;
+  uint32_t size = 0;
+};
+
+struct SelectiveAfsPlan {
+  std::vector<uint8_t> header_block;
+  std::vector<KeptAfsEntry> kept;
+  uint64_t total_size = 0;
+};
+
 struct Planned {
   const xdvdfs::Entry* entry;
   std::string name;  // the name it gets in the target (the importer's spelling)
+  std::optional<SelectiveAfsPlan> selective;
+  uint64_t output_size() const { return selective ? selective->total_size : entry->size; }
 };
+
+uint32_t ReadU32LE(const uint8_t* p) {
+  return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+
+void WriteU32LE(uint8_t* p, uint32_t v) {
+  p[0] = uint8_t(v & 0xFFu);
+  p[1] = uint8_t((v >> 8) & 0xFFu);
+  p[2] = uint8_t((v >> 16) & 0xFFu);
+  p[3] = uint8_t((v >> 24) & 0xFFu);
+}
+
+uint64_t Align2048(uint64_t v) { return (v + 2047u) & ~uint64_t(2047u); }
+
+bool IsDoa3CostumeAsset(std::string_view raw_path) {
+  static constexpr std::string_view kPrefixes[] = {
+      "aya", "bas", "bay", "gen", "gok", "hik", "jan", "kas", "kor",
+      "kte", "lei", "nin", "ryu", "sam", "sui", "tin", "zac",
+  };
+  const size_t slash = raw_path.find_last_of("/\\");
+  const std::string_view name = (slash == std::string_view::npos) ? raw_path : raw_path.substr(slash + 1);
+  const size_t dot = name.rfind('.');
+  if (dot == std::string_view::npos || dot < 4) return false;
+  const std::string ext = LowerCopy(name.substr(dot + 1));
+  if (ext != "xpr" && ext != "cat") return false;
+  const std::string stem = LowerCopy(name.substr(0, dot));
+  const std::string_view pfx(stem.data(), 3);
+  bool known = false;
+  for (std::string_view k : kPrefixes) {
+    if (pfx == k) {
+      known = true;
+      break;
+    }
+  }
+  if (!known) return false;
+  for (size_t i = 3; i < stem.size(); ++i) {
+    if (stem[i] < '0' || stem[i] > '9') return false;
+  }
+  return true;
+}
+
+// Parse DOA3's 1174-entry path table at VA 0x3001E0 directly from Default.xbe bytes.
+std::optional<std::vector<std::string>> TryReadDoa3XbePathTable(const std::vector<uint8_t>& xbe, uint32_t count) {
+  if (xbe.size() < 0x124u || xbe[0] != 'X' || xbe[1] != 'B' || xbe[2] != 'E' || xbe[3] != 'H') {
+    return std::nullopt;
+  }
+  const uint32_t base = ReadU32LE(xbe.data() + 0x104u);
+  const uint32_t sec_cnt = ReadU32LE(xbe.data() + 0x11Cu);
+  const uint32_t sec_tbl_va = ReadU32LE(xbe.data() + 0x120u);
+  if (sec_tbl_va < base || sec_cnt == 0 || sec_cnt > 1024u) return std::nullopt;
+  const uint64_t sec_tbl_off = uint64_t(sec_tbl_va - base);
+  if (sec_tbl_off + uint64_t(sec_cnt) * 56u > xbe.size()) return std::nullopt;
+
+  struct Sec {
+    uint32_t va;
+    uint32_t raddr;
+    uint32_t rsize;
+  };
+  std::vector<Sec> secs;
+  secs.reserve(sec_cnt);
+  for (uint32_t i = 0; i < sec_cnt; ++i) {
+    const uint8_t* p = xbe.data() + sec_tbl_off + size_t(i) * 56u;
+    const uint32_t va = ReadU32LE(p + 4);
+    const uint32_t raddr = ReadU32LE(p + 12);
+    const uint32_t rsize = ReadU32LE(p + 16);
+    if (rsize == 0) continue;
+    if (uint64_t(raddr) + uint64_t(rsize) > xbe.size()) return std::nullopt;
+    secs.push_back(Sec{va, raddr, rsize});
+  }
+  auto va_to_span = [&](uint32_t va, uint64_t* off, uint64_t* end) -> bool {
+    for (const Sec& s : secs) {
+      if (va >= s.va && uint64_t(va - s.va) < s.rsize) {
+        *off = uint64_t(s.raddr) + uint64_t(va - s.va);
+        *end = uint64_t(s.raddr) + uint64_t(s.rsize);
+        return true;
+      }
+    }
+    return false;
+  };
+
+  constexpr uint32_t kTableVa = 0x3001E0u;
+  uint64_t tbl_off = 0, tbl_end = 0;
+  if (!va_to_span(kTableVa, &tbl_off, &tbl_end) || tbl_off + uint64_t(count) * 4u > tbl_end) {
+    return std::nullopt;
+  }
+  std::vector<std::string> paths;
+  paths.reserve(count);
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t ptr_va = ReadU32LE(xbe.data() + tbl_off + size_t(i) * 4u);
+    uint64_t str_off = 0, str_end = 0;
+    if (!va_to_span(ptr_va, &str_off, &str_end)) return std::nullopt;
+    uint64_t p = str_off;
+    while (p < str_end && xbe[size_t(p)] != 0) ++p;
+    if (p == str_end) return std::nullopt;
+    paths.emplace_back(reinterpret_cast<const char*>(xbe.data() + str_off), size_t(p - str_off));
+  }
+  return paths;
+}
+
+std::optional<SelectiveAfsPlan> TryPlanSelectiveDoa3Afs(xdvdfs::Source& source, const xdvdfs::Entry& afs_entry,
+                                                        const xdvdfs::Entry& xbe_entry) {
+  constexpr uint32_t kDoa3EntryCount = 1174u;
+  if (afs_entry.size < 8u + kDoa3EntryCount * 8u || xbe_entry.size < 0x124u || xbe_entry.size > (32u << 20)) {
+    return std::nullopt;
+  }
+  uint8_t hdr[8];
+  if (!source.Read(afs_entry.offset, hdr, sizeof(hdr))) return std::nullopt;
+  if (hdr[0] != 'A' || hdr[1] != 'F' || hdr[2] != 'S' || hdr[3] != '\0') return std::nullopt;
+  const uint32_t count = ReadU32LE(hdr + 4);
+  if (count != kDoa3EntryCount) return std::nullopt;
+
+  std::vector<uint8_t> xbe(static_cast<size_t>(xbe_entry.size));
+  if (!source.Read(xbe_entry.offset, xbe.data(), xbe.size())) return std::nullopt;
+  const std::optional<std::vector<std::string>> paths = TryReadDoa3XbePathTable(xbe, count);
+  if (!paths || paths->size() != count) return std::nullopt;
+
+  std::vector<uint8_t> toc(static_cast<size_t>(count) * 8u);
+  if (!source.Read(afs_entry.offset + 8u, toc.data(), toc.size())) return std::nullopt;
+
+  const uint64_t header_end = Align2048(8u + uint64_t(count + 1) * 8u);
+  SelectiveAfsPlan plan;
+  plan.header_block.assign(size_t(header_end), 0);
+  plan.header_block[0] = 'A';
+  plan.header_block[1] = 'F';
+  plan.header_block[2] = 'S';
+  plan.header_block[3] = '\0';
+  WriteU32LE(plan.header_block.data() + 4, count);
+
+  uint64_t cursor = header_end;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t orig_off = ReadU32LE(toc.data() + size_t(i) * 8u);
+    const uint32_t orig_sz = ReadU32LE(toc.data() + size_t(i) * 8u + 4u);
+    if (orig_sz == 0 || !IsDoa3CostumeAsset((*paths)[i])) continue;
+    if (uint64_t(orig_off) + uint64_t(orig_sz) > afs_entry.size) return std::nullopt;
+    if (cursor > 0xFFFFFFFFull) return std::nullopt;
+    WriteU32LE(plan.header_block.data() + 8u + size_t(i) * 8u, uint32_t(cursor));
+    WriteU32LE(plan.header_block.data() + 8u + size_t(i) * 8u + 4u, orig_sz);
+    plan.kept.push_back(KeptAfsEntry{i, orig_off, cursor, orig_sz});
+    cursor = Align2048(cursor + orig_sz);
+  }
+  if (plan.kept.empty() || cursor >= afs_entry.size) return std::nullopt;
+  plan.total_size = cursor;
+  return plan;
+}
 
 DiscResult Result(DiscResult::Outcome outcome, std::string detail) { return {outcome, std::move(detail)}; }
 
@@ -189,36 +348,77 @@ DiscResult Extract(xdvdfs::Source& source, const std::string& image_name, const 
     }
   }
 
+  for (Planned& p : plan) {
+    if (SameNoCase(p.name, "loadfile.afs")) {
+      p.selective = TryPlanSelectiveDoa3Afs(source, *p.entry, *xbe);
+    }
+  }
+
   uint64_t total = 0, done = 0;
-  for (const Planned& p : plan) total += p.entry->size;
+  for (const Planned& p : plan) total += p.output_size();
   std::vector<char> buffer(size_t(std::min<uint64_t>(chunk, std::max<uint64_t>(total, 1))));  // no more than needed
+  static const char kZeroPad[2048] = {};
   for (const Planned& p : plan) {
     const fs::path final_path = out / p.name;
+    const uint64_t want_size = p.output_size();
     std::error_code size_ec;
-    if (same_source && fs::is_regular_file(final_path, size_ec) && fs::file_size(final_path, size_ec) == p.entry->size &&
+    if (same_source && fs::is_regular_file(final_path, size_ec) && fs::file_size(final_path, size_ec) == want_size &&
         !size_ec) {
-      done += p.entry->size;  // kept: a file this image's extract already finished, at the disc file's size
+      done += want_size;  // kept: a file this image's extract already finished, at the expected size
       if (progress) progress(done, total);
       continue;
     }
     const fs::path part = out / (p.name + ".part");
     std::ofstream file(part, std::ios::binary | std::ios::trunc);
     if (!file) return Result(DiscResult::kNoWriteAccess, Utf8(part) + ": the file cannot be created");
-    for (uint64_t at = 0; at < p.entry->size;) {
+    if (p.selective) {
+      const SelectiveAfsPlan& sel = *p.selective;
       if (cancelled && cancelled()) return Result(DiscResult::kCancelled, Utf8(final_path) + ": cancelled while copying");
-      const size_t n = size_t(std::min<uint64_t>(buffer.size(), p.entry->size - at));
-      if (!source.Read(p.entry->offset + at, buffer.data(), n)) {
-        return Result(DiscResult::kReadError, image_name + ": " + p.entry->path + " cannot be read");
-      }
-      file.write(buffer.data(), std::streamsize(n));
+      file.write(reinterpret_cast<const char*>(sel.header_block.data()), std::streamsize(sel.header_block.size()));
       if (!file) return Result(DiscResult::kNoWriteAccess, Utf8(part) + ": the file cannot be written");
-      at += n;
-      done += n;
+      done += sel.header_block.size();
       if (progress) progress(done, total);
+
+      for (const KeptAfsEntry& ke : sel.kept) {
+        for (uint64_t at = 0; at < ke.size;) {
+          if (cancelled && cancelled()) {
+            return Result(DiscResult::kCancelled, Utf8(final_path) + ": cancelled while copying");
+          }
+          const size_t n = size_t(std::min<uint64_t>(buffer.size(), ke.size - at));
+          if (!source.Read(p.entry->offset + ke.src_offset + at, buffer.data(), n)) {
+            return Result(DiscResult::kReadError, image_name + ": " + p.entry->path + " cannot be read");
+          }
+          file.write(buffer.data(), std::streamsize(n));
+          if (!file) return Result(DiscResult::kNoWriteAccess, Utf8(part) + ": the file cannot be written");
+          at += n;
+          done += n;
+          if (progress) progress(done, total);
+        }
+        const size_t pad = size_t(Align2048(ke.size) - ke.size);
+        if (pad > 0) {
+          file.write(kZeroPad, std::streamsize(pad));
+          if (!file) return Result(DiscResult::kNoWriteAccess, Utf8(part) + ": the file cannot be written");
+          done += pad;
+          if (progress) progress(done, total);
+        }
+      }
+    } else {
+      for (uint64_t at = 0; at < p.entry->size;) {
+        if (cancelled && cancelled()) return Result(DiscResult::kCancelled, Utf8(final_path) + ": cancelled while copying");
+        const size_t n = size_t(std::min<uint64_t>(buffer.size(), p.entry->size - at));
+        if (!source.Read(p.entry->offset + at, buffer.data(), n)) {
+          return Result(DiscResult::kReadError, image_name + ": " + p.entry->path + " cannot be read");
+        }
+        file.write(buffer.data(), std::streamsize(n));
+        if (!file) return Result(DiscResult::kNoWriteAccess, Utf8(part) + ": the file cannot be written");
+        at += n;
+        done += n;
+        if (progress) progress(done, total);
+      }
     }
     file.close();
     if (!file) return Result(DiscResult::kNoWriteAccess, Utf8(part) + ": the file cannot be written");
-    if (p.entry->size == 0 && progress) progress(done, total);
+    if (want_size == 0 && progress) progress(done, total);
     std::error_code rename_ec;
     fs::rename(part, final_path, rename_ec);
     if (rename_ec) {
