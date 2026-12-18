@@ -423,9 +423,9 @@ rexglue_setup_host_library(dead_or_alive_4_common)
 if(WIN32)
     # The window, taskbar, Explorer and Task Manager icon (src/dead_or_alive_4.rc).
     enable_language(RC)
-    add_executable(dead_or_alive_4 WIN32 src/main.cpp src/dead_or_alive_4.rc)
+    add_executable(dead_or_alive_4 WIN32 src/main.cpp src/doa4_costume_probe.cpp src/dead_or_alive_4.rc)
 else()
-    add_executable(dead_or_alive_4 src/main.cpp)
+    add_executable(dead_or_alive_4 src/main.cpp src/doa4_costume_probe.cpp)
 endif()
 
 rexglue_setup_target(dead_or_alive_4)
