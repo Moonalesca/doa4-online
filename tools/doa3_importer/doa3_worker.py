@@ -1654,6 +1654,74 @@ def _wrap_chain_writer_module():
     return cw_mod
 
 
+def _sync_coplanar_pass8_sort_centers(replacements, *, max_center_delta=1e-4):
+    """Sync `ObjInfo + 0x60` (+0x70) sort centers for coplanar Pass-8 transparent object pairs.
+
+    DOA4 sorts Pass-8 transparent entries descending by camera-space Z of `ObjInfo + 0x60`
+    (`sub_824F15B0`). Paired two-layer DOA3 hair (`OBJ 1` inner hair + `tag=3` outer hair shell,
+    e.g. `kte00..02` `dy = +67.1 nm`, `gok00..04` `dx = -14.9 nm`) can differ by a few ULPs from
+    AABB midpoint rounding, flipping their Pass-8 draw order on ~12.5% of frames as the head sways
+    across float32 ULP boundaries. Copying the canonical lower-index center onto any Pass-8 twin
+    within `max_center_delta` makes their sort keys bit-for-bit identical.
+    """
+    pass8 = []
+    for ti in sorted(replacements):
+        geo, info = replacements[ti]
+        if len(info) < 124:
+            continue
+        if (struct.unpack_from(">I", info, 0x4C)[0] & 8) == 0:
+            continue
+        c_bytes = bytes(info[96:108])
+        c = struct.unpack(">3f", c_bytes)
+        pass8.append((ti, c_bytes, c))
+    if len(pass8) < 2:
+        return replacements
+
+    patched = None
+    canonical = {}
+    for ti, c_bytes, c in pass8:
+        match = None
+        for ref_bytes, ref_c in canonical.values():
+            if ref_bytes == c_bytes:
+                match = ref_bytes
+                break
+            dx = c[0] - ref_c[0]
+            dy = c[1] - ref_c[1]
+            dz = c[2] - ref_c[2]
+            if dx * dx + dy * dy + dz * dz < max_center_delta * max_center_delta:
+                match = ref_bytes
+                break
+        if match is None:
+            canonical[ti] = (c_bytes, c)
+            continue
+        if match != c_bytes:
+            if patched is None:
+                patched = dict(replacements)
+            geo, info = patched[ti]
+            new_info = bytearray(info)
+            new_info[96:108] = match
+            new_info[112:124] = match
+            patched[ti] = (geo, bytes(new_info))
+    return patched if patched is not None else replacements
+
+
+def _wrap_resource_writer_module():
+    """Wrap `doa3_resource_writer.rebuild` to sync coplanar Pass-8 hair sort centers."""
+    rw_mod = importlib.import_module("doa3_resource_writer")
+    if getattr(rw_mod, "_doa3_wrapped", False):
+        return rw_mod
+
+    orig_rebuild = rw_mod.rebuild
+
+    def rebuild_doa3(target, replacements, payload, new_textures, new_vbs, new_ibs, *args, **kwargs):
+        synced = _sync_coplanar_pass8_sort_centers(replacements)
+        return orig_rebuild(target, synced, payload, new_textures, new_vbs, new_ibs, *args, **kwargs)
+
+    rw_mod.rebuild = rebuild_doa3
+    rw_mod._doa3_wrapped = True
+    return rw_mod
+
+
 def _isolate_cli(cli_mod, pivot=False):
     """Redirect `cli.script` to this worker `--step-mode` and allow DOA3/DOA4 cross-prefix recipes."""
     from doa3_importer.doa3_native import PREFIX_TO_CHAR
@@ -1740,6 +1808,7 @@ def _install_shims(*, pivot=False):
     _wrap_soft_writer_module()
     _wrap_grid_writer_module()
     _wrap_chain_writer_module()
+    _wrap_resource_writer_module()
     _wrap_arm_roll_module()
     _wrap_import_package_module()
 
@@ -2855,6 +2924,96 @@ def _apply_ayane_neck_spline_polish(xb, cb, xpr, cat, asset):
                     )
 
 
+def _aabb_center_from_xpr_bytes(xb, obj):
+    """Return `(cx, cy, cz)` AABB midpoint of `obj.streams[0]` vertices in `xb`, or `None` if empty."""
+    if not obj.streams:
+        return None
+    st = obj.streams[0]
+    if st.count <= 0:
+        return None
+    x0, y0, z0 = struct.unpack_from("<3f", xb, st.vertex_offset)
+    min_x = max_x = x0
+    min_y = max_y = y0
+    min_z = max_z = z0
+    stride = st.stride
+    base = st.vertex_offset
+    for vi in range(1, st.count):
+        x, y, z = struct.unpack_from("<3f", xb, base + vi * stride)
+        if x < min_x:
+            min_x = x
+        elif x > max_x:
+            max_x = x
+        if y < min_y:
+            min_y = y
+        elif y > max_y:
+            max_y = y
+        if z < min_z:
+            min_z = z
+        elif z > max_z:
+            max_z = z
+    return ((min_x + max_x) * 0.5, (min_y + max_y) * 0.5, (min_z + max_z) * 0.5)
+
+
+def _normalize_paired_hair_zwrite(xb, xpr, cat, *, chain_cls=None, bindings_fn=None, max_center_delta=1e-3):
+    """Disable depth writes on inner alpha-blended hair paired with a coplanar `cull_flag == 2` outer shell.
+
+    In DOA3 costumes with two-layer Pass-8 hair (`kte00..02`, `gok00..04`, `nin00..03`, `ryu03`),
+    the inner head hair (`hide_flag == 1, cull_flag == 0`) writes depth across semi-transparent
+    DXT5 fringes (`alpha >= 2/255`). If DOA4's Pass-8 sort ever places the inner object ahead of
+    its coplanar `cull_flag == 2` (`zwrite = 0`) outer hair shell, the inner fringes Z-cull the
+    outer shell and punch holes through the hair (worst on `kte00..02` / `gok03..04` where `0x901`
+    also culls back-facing inner hair). Setting `cull_flag = 2` (`mp+10`) on the paired inner
+    object's `hide_flag == 1` materials maps cleanly to `zwrite = 0` via `_XprAdapter`.
+    """
+    if chain_cls is None or bindings_fn is None:
+        from doa2u_chain_writer import Chain, bindings
+        chain_cls = chain_cls or Chain
+        bindings_fn = bindings_fn or bindings
+
+    paired = set()
+    centers = {}
+    for e in cat.directory:
+        if e["tag"] != 1:
+            continue
+        o = e["offset"]
+        if cat.data[o + 3] == 0:
+            continue
+        ch = chain_cls.read(cat, o)
+        if ch.mode not in (1, 3):
+            continue
+        all_b = bindings_fn(cat, ch)
+        if len(all_b) < 2 or all_b[1][0] is None:
+            continue
+        mtag, main_oi = struct.unpack_from("<hH", cat.data, all_b[0][0])
+        atag, alt_oi = struct.unpack_from("<hH", cat.data, all_b[1][0])
+        if mtag not in (-2, -1) or atag not in (-2, -1) or main_oi == alt_oi:
+            continue
+        if not (0 <= main_oi < len(xpr.objects) and 0 <= alt_oi < len(xpr.objects)):
+            continue
+        alt_obj = xpr.objects[alt_oi]
+        if not any(getattr(m, "cull_flag", 0) == 2 for m in alt_obj.materials):
+            continue
+        if main_oi not in centers:
+            centers[main_oi] = _aabb_center_from_xpr_bytes(xb, xpr.objects[main_oi])
+        if alt_oi not in centers:
+            centers[alt_oi] = _aabb_center_from_xpr_bytes(xb, alt_obj)
+        mc, ac = centers[main_oi], centers[alt_oi]
+        if mc is None or ac is None:
+            continue
+        dx = mc[0] - ac[0]
+        dy = mc[1] - ac[1]
+        dz = mc[2] - ac[2]
+        if dx * dx + dy * dy + dz * dz < max_center_delta * max_center_delta:
+            paired.add((main_oi, alt_oi))
+
+    patched_mains = {m_oi for m_oi, _ in paired}
+    for main_oi in sorted(patched_mains):
+        for mat in xpr.objects[main_oi].materials:
+            if getattr(mat, "hide_flag", 0) == 1 and getattr(mat, "cull_flag", 0) == 0:
+                struct.pack_into("<H", xb, mat.offset + 10, 2)
+    return paired
+
+
 def _canonicalize_pair_bytes(xpr_bytes, cat_bytes, pose_mats=None, asset=None):
     """Return `(xpr_canon_bytes, cat_canon_bytes)` normalized to DOA4 bone axes & record tags."""
     import numpy as np
@@ -2876,6 +3035,7 @@ def _canonicalize_pair_bytes(xpr_bytes, cat_bytes, pose_mats=None, asset=None):
     xb = bytearray(xpr_bytes)
     cb = bytearray(cat_bytes)
     _normalize_doa3_material_colors(xb, xpr, cat)
+    _normalize_paired_hair_zwrite(xb, xpr, cat, chain_cls=Chain, bindings_fn=bindings)
     _normalize_tag1_extra_frame_bone(cb, cat)
     _apply_asset_head_offset(xb, cb, xpr, cat, asset)
     _apply_asset_hair_collider_polish(cb, cat, asset)
