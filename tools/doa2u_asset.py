@@ -62,7 +62,12 @@ import doa2u_stage  # noqa: E402  (template_names(): OP-SDD39 B m1)
 
 GAME_DATA = re.compile(r".*\.(xex|xbe|afs|sfd|dat)", re.IGNORECASE)
 DOA2U = "doa2u"
-DOA2U_PYTHON = "engine/_internal/python/python.exe"  # the game starts the importer with it (doa4_doa2u_import_flow.cpp)
+PLATFORMS = ("windows", "linux")
+DOA2U_PYTHON_BY_PLATFORM = {
+    "windows": "engine/_internal/python/python.exe",
+    "linux": "engine/_internal/python/bin/python3",
+}
+DOA2U_PYTHON = DOA2U_PYTHON_BY_PLATFORM["windows"]
 MIN_GAME_BYTES = 1 << 30  # a check report's game side must hold at least this much (the real one is about 8.3 GB)
 GAME_SIDE_NAMES = ("default.xex", "chrtwo.afs", "datadvd.afs")  # a check report's game files must include these
 DOA3_IMPORTER_PREFIX = "importer/doa3_importer/"
@@ -74,7 +79,11 @@ THIRD_PARTY_LIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "doa
 
 MARKER = "importer.json"  # doa2u/importer.json (src/doa4_doa2u_importer_get.h kMarkerName)
 VERSION_JSON = "importer/doa2u_importer/data/version.json"  # library_version, relative to the tree
-PIN_FILE = "doa2u_importer_pin.txt"
+PIN_FILE_BY_PLATFORM = {
+    "windows": "doa2u_importer_pin.txt",
+    "linux": "doa2u_importer_pin_linux.txt",
+}
+PIN_FILE = PIN_FILE_BY_PLATFORM["windows"]
 PIN_KEYS = ("name", "sha256", "zip_bytes", "unpacked_bytes", "files", "content_id", "library_version")
 ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 # The entries' external attributes: MS-DOS "archive" (made-by system 0 = MS-DOS). Not 0: zipfile writes 0o600 << 16
@@ -231,7 +240,7 @@ def report_inside_tree(tree, report):
         return False
 
 
-def check_doa2u(tree, report, min_game_bytes=MIN_GAME_BYTES):
+def check_doa2u(tree, report, min_game_bytes=MIN_GAME_BYTES, *, platform="windows"):
     """The tree's listing, once the tree and its game-bytes check report pass every rule (OP-SDD14)."""
     if is_link(tree) or not os.path.isdir(tree):
         raise Refused(f"--doa2u {tree}: not a folder")
@@ -251,8 +260,9 @@ def check_doa2u(tree, report, min_game_bytes=MIN_GAME_BYTES):
         if rel.rsplit("/", 1)[-1].lower() in templates:
             raise Refused(f"{DOA2U}/{rel}: a derived template name (game data the importer writes on the player's PC) "
                           f"is never staged")
-    if not any(rel == DOA2U_PYTHON for rel, _s, _h in listing):
-        raise Refused(f"{DOA2U}/{DOA2U_PYTHON}: missing (the game starts the DOA2U importer with it)")
+    python_rel = DOA2U_PYTHON_BY_PLATFORM[platform]
+    if not any(rel == python_rel for rel, _s, _h in listing):
+        raise Refused(f"{DOA2U}/{python_rel}: missing (the game starts the DOA2U importer with it)")
     has_doa3 = (os.path.isdir(os.path.join(tree, "importer", "doa3_importer"))
                 or any(rel.startswith(DOA3_IMPORTER_PREFIX) for rel, _s, _h in listing))
     if has_doa3:
@@ -378,19 +388,27 @@ def longest_entry(listing):
     return max((len(n), n) for n in entry_names(listing))
 
 
-def zip_info(name):
+def zip_info(name, *, executable=False):
     info = zipfile.ZipInfo(name, date_time=ZIP_TIME)
     info.create_system = 0
-    info.external_attr = EXTERNAL_ATTR
+    info.external_attr = ((0o100755 << 16) | EXTERNAL_ATTR) if executable else EXTERNAL_ATTR
     return info
 
 
-def write_zip(path, tree, listing, marker):
+def _is_linux_exec(rel):
+    parts = rel.split("/")
+    base = parts[-1]
+    return "bin" in parts[:-1] or base.endswith(".so") or ".so." in base
+
+
+def write_zip(path, tree, listing, marker, *, platform="windows"):
     with zipfile.ZipFile(path, "w") as z:
         for rel, _size, _sha in listing:
             with open(os.path.join(tree, *rel.split("/")), "rb") as f:
                 data = f.read()
-            z.writestr(zip_info(f"{DOA2U}/{rel}"), data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+            is_exec = (platform == "linux" and _is_linux_exec(rel))
+            z.writestr(zip_info(f"{DOA2U}/{rel}", executable=is_exec), data,
+                       compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
         z.writestr(zip_info(f"{DOA2U}/{MARKER}"), marker, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
 
 
@@ -421,19 +439,21 @@ def previous_content_id(previous):
 
 
 def make_asset(a):
+    platform = getattr(a, "platform", "windows")
     if os.path.exists(a.out) and (not os.path.isdir(a.out) or os.listdir(a.out)):
         raise Refused(f"--out {a.out}: not a new or empty folder")
-    listing = check_doa2u(a.doa2u, a.doa2u_check, a.min_game_bytes)
+    listing = check_doa2u(a.doa2u, a.doa2u_check, a.min_game_bytes, platform=platform)
     lv = library_version(a.doa2u)
     cid = content_id(listing)
     marker = marker_bytes(cid, lv)
     prev_cid = previous_content_id(a.previous) if a.previous is not None else None
-    name = f"DOA2U-importer-{cid[:12]}.zip"
+    name = (f"DOA2U-importer-linux-{cid[:12]}.zip" if platform == "linux" else f"DOA2U-importer-{cid[:12]}.zip")
+    pin_file = PIN_FILE_BY_PLATFORM[platform]
     made_out = not os.path.exists(a.out)
     os.makedirs(a.out, exist_ok=True)
     part = os.path.join(a.out, name + ".part")
     try:
-        write_zip(part, a.doa2u, listing, marker)
+        write_zip(part, a.doa2u, listing, marker, platform=platform)
         zip_sha = sha256(part)
         if prev_cid == cid and zip_sha != sha256(a.previous):
             raise Refused(f"same importer content as {a.previous}: upload that file again and keep its pin")
@@ -449,13 +469,13 @@ def make_asset(a):
     values = (name, zip_sha, os.path.getsize(os.path.join(a.out, name)),
               sum(size for _r, size, _h in listing) + len(marker), len(listing) + 1, cid, lv)
     lines = [f"{k}={v}" for k, v in zip(PIN_KEYS, values)]
-    with open(os.path.join(a.out, PIN_FILE), "w", encoding="ascii", newline="\n") as f:
+    with open(os.path.join(a.out, pin_file), "w", encoding="ascii", newline="\n") as f:
         f.write("".join(line + "\n" for line in lines))
     n, longest = longest_entry(listing)
     print(f"longest entry path: {n} chars ({longest})")
     for line in lines:
         print(line)
-    print(f"doa2u_asset: {name} and {PIN_FILE} written in {a.out}")
+    print(f"doa2u_asset: {name} and {pin_file} written in {a.out}")
 
 
 # ---- the pin check --------------------------------------------------------------------------------------------------
@@ -492,9 +512,10 @@ def pin_problem(path):
     v = values["library_version"]
     if not POSITIVE.fullmatch(v) or len(v) > 9:
         return f"library_version {v!r} is not a decimal number from 1 to 999999999 without leading zeros"
-    want = f"DOA2U-importer-{values['content_id'][:12]}.zip"
-    if values["name"] != want:
-        return f"name {values['name']!r} is not {want}"
+    want_win = f"DOA2U-importer-{values['content_id'][:12]}.zip"
+    want_lin = f"DOA2U-importer-linux-{values['content_id'][:12]}.zip"
+    if values["name"] not in (want_win, want_lin):
+        return f"name {values['name']!r} is not {want_win}"
     return None
 
 
@@ -506,13 +527,15 @@ def main(argv=None):
     ap.add_argument("--doa2u-check", help="the tree's tools/game_bytes_check.py report; needs --doa2u")
     ap.add_argument("--out", help="the folder the zip and the pin go to (new or empty)")
     ap.add_argument("--previous", help="the asset an earlier release carries (its bytes are kept for the same content)")
+    ap.add_argument("--platform", choices=PLATFORMS, default=None,
+                    help="target platform (windows or linux; default windows)")
     ap.add_argument("--min-game-bytes", type=int, default=None,
                     help="tests only: the least game-side total a check report must name (default 1 GiB)")
     ap.add_argument("--check-pin", metavar="FILE", help="check a pin file and do nothing else")
     a = ap.parse_args(argv)
     if a.check_pin is not None:
         if (a.doa2u is not None or a.doa2u_check is not None or a.out is not None or a.previous is not None
-                or a.min_game_bytes is not None):
+                or a.min_game_bytes is not None or a.platform is not None):
             ap.error("--check-pin takes no other option")
         problem = pin_problem(a.check_pin)
         if problem:
@@ -520,6 +543,8 @@ def main(argv=None):
             return 1
         print(f"doa2u_asset: pin ok: {a.check_pin}")
         return 0
+    if a.platform is None:
+        a.platform = "windows"
     try:
         if a.doa2u is None or a.doa2u_check is None or a.out is None:
             raise Refused("--doa2u, --doa2u-check and --out: give all three (the tree is zipped only with its check's "

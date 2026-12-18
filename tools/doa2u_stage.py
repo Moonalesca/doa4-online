@@ -38,11 +38,17 @@ IMPORTER = os.path.join(REPO, "tools", "doa2u_importer")
 DOA3_IMPORTER = os.path.join(REPO, "tools", "doa3_importer")
 TEMPLATES_JSON = os.path.join(IMPORTER, "data", "templates.json")
 GAME_DATA = re.compile(r".*\.(xex|xbe|afs|sfd|dat)", re.IGNORECASE)
-EDITOR_EXE = "DOA4CharacterEditor.exe"
 README = "README.txt"
-PYTHON = "_internal/python/python.exe"
+PLATFORMS = ("windows", "linux")
+PYTHON_BY_PLATFORM = {
+    "windows": "_internal/python/python.exe",
+    "linux": "_internal/python/bin/python3",
+}
+PYTHON = PYTHON_BY_PLATFORM["windows"]
 TEMPLATE_DIR = "_internal/data"
-SKIPPED_DIR = "_internal/audio"
+SKIPPED_DIRS = ("_internal/audio", "_internal/native")
+SKIPPED_DIR = SKIPPED_DIRS[0]
+SKIPPED_BASENAMES = frozenset({"unicorn.lib"})
 PYCACHE = "__pycache__"
 
 
@@ -108,24 +114,49 @@ def plan_importer(folder, pkg_name, templates):
     return copies, left_out
 
 
-def plan(editor, importer, doa3_importer=DOA3_IMPORTER):
+def plan(editor, importer, doa3_importer=DOA3_IMPORTER, *, platform="windows", linux_python=None):
     """[(source path, path under out)], every refusal checked before anything is written."""
+    if platform not in PLATFORMS:
+        raise Refused(f"--platform {platform!r}: expected one of {', '.join(PLATFORMS)}")
     templates = template_names()
-    for rel in (EDITOR_EXE, README, PYTHON):
-        if not os.path.isfile(os.path.join(editor, *rel.split("/"))):
-            raise Refused(f"{rel}: missing in {editor}")
-    copies = [(os.path.join(editor, EDITOR_EXE), "engine/" + EDITOR_EXE), (os.path.join(editor, README), "engine/" + README)]
+    python_rel = PYTHON_BY_PLATFORM[platform]
+    if not os.path.isfile(os.path.join(editor, README)):
+        raise Refused(f"{README}: missing in {editor}")
+    if linux_python is not None:
+        if platform != "linux":
+            raise Refused("--linux-python is only valid with --platform linux")
+        py_check = os.path.join(linux_python, *python_rel.split("/")[2:])
+        if not os.path.isfile(py_check):
+            raise Refused(f"{python_rel}: missing in --linux-python {linux_python}")
+    else:
+        if not os.path.isfile(os.path.join(editor, *python_rel.split("/"))):
+            raise Refused(f"{python_rel}: missing in {editor}")
+    copies = [(os.path.join(editor, README), "engine/" + README)]
     for rel in walk(os.path.join(editor, "_internal")):
         rel = "_internal/" + rel
         folder, name = rel.rsplit("/", 1)
-        if rel.lower().startswith(SKIPPED_DIR + "/"):  # case-folded: _internal/Audio/ is the same folder on Windows
-            continue
+        rel_lower = rel.lower()
+        # Check template-name safety BEFORE skipping directories (a template anywhere outside _internal/data/ refuses).
         if name.lower() in templates:
             if folder == TEMPLATE_DIR:
                 continue  # written by the importer at run time
             raise Refused(f"{rel}: a template name outside {TEMPLATE_DIR}/ (game data; the importer writes the nine "
                           f"templates there itself)")
+        if any(rel_lower.startswith(d + "/") for d in SKIPPED_DIRS):
+            continue
+        if name.lower() in SKIPPED_BASENAMES:
+            continue
+        if linux_python is not None and rel_lower.startswith("_internal/python/"):
+            continue
         copies.append((os.path.join(editor, *rel.split("/")), "engine/" + rel))
+    if linux_python is not None:
+        for rel in walk(linux_python):
+            name = rel.rsplit("/", 1)[-1]
+            if name.lower() in templates:
+                raise Refused(f"_internal/python/{rel}: a template name in --linux-python (game data)")
+            if name.lower() in SKIPPED_BASENAMES:
+                continue
+            copies.append((os.path.join(linux_python, *rel.split("/")), "engine/_internal/python/" + rel))
     imp_copies, left_out = plan_importer(importer, "doa2u_importer", templates)
     copies.extend(imp_copies)
     if doa3_importer is not None:
@@ -160,11 +191,16 @@ def main(argv=None):
     ap.add_argument("--out", required=True, help="the doa2u folder to build (new or empty)")
     ap.add_argument("--importer", default=IMPORTER, help="tests only: replaces tools/doa2u_importer")
     ap.add_argument("--doa3-importer", default=DOA3_IMPORTER, help="tests only: replaces tools/doa3_importer")
+    ap.add_argument("--platform", choices=PLATFORMS, default="windows",
+                    help="target platform layout (windows or linux; default windows)")
+    ap.add_argument("--linux-python", default=None,
+                    help="with --platform linux: directory containing relocatable Linux Python (bin/python3, lib/...)")
     a = ap.parse_args(argv)
     try:
         if os.path.exists(a.out) and (not os.path.isdir(a.out) or os.listdir(a.out)):
             raise Refused(f"{a.out}: the output folder is not empty")
-        copies, left_out = plan(a.editor, a.importer, a.doa3_importer)
+        copies, left_out = plan(a.editor, a.importer, a.doa3_importer,
+                                platform=a.platform, linux_python=a.linux_python)
     except Refused as e:
         print(f"doa2u_stage: refused: {e}")
         return 1

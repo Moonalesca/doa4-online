@@ -1104,11 +1104,16 @@ def importer_files():
 
 
 def want_stage(ed, imp):
-    """The tree the stage must build from an editor and an importer folder (OP-SDD11), written as its own rule."""
+    """The tree the stage must build from an editor and an importer folder (lean layout: strips unused
+    DOA4CharacterEditor.exe, _internal/native/, _internal/audio/, and unicorn.lib)."""
     want = {}
     for rel, data in ed.items():
-        if rel in ("DOA4CharacterEditor.exe", "README.txt") or (
-                rel.startswith("_internal/") and not rel.lower().startswith("_internal/audio/") and "__pycache__" not in rel
+        if rel == "README.txt" or (
+                rel.startswith("_internal/")
+                and not rel.lower().startswith("_internal/audio/")
+                and not rel.lower().startswith("_internal/native/")
+                and rel.rsplit("/", 1)[-1].lower() != "unicorn.lib"
+                and "__pycache__" not in rel
                 and not (rel.startswith("_internal/data/") and rel.rsplit("/", 1)[1] in TEMPLATES)):
             want["engine/" + rel] = data
     for rel, data in imp.items():
@@ -1147,9 +1152,12 @@ def test_doa2u_stage_layout(root):
     for rel in want:
         check(got.get(rel) == want[rel], f"doa2u_stage: {rel} is a byte copy of its source")
     # where the game reads them (src/doa4_doa2u_import_flow.cpp: PythonExe, the cwd, BundledVersionFile)
-    for rel in ("engine/DOA4CharacterEditor.exe", "engine/README.txt", "engine/_internal/python/python.exe",
+    for rel in ("engine/README.txt", "engine/_internal/python/python.exe",
                 "importer/doa2u_importer/__init__.py", "importer/doa2u_importer/data/version.json"):
         check(rel in got, f"doa2u_stage: {rel} is in the tree")
+    check("engine/DOA4CharacterEditor.exe" not in got, "doa2u_stage: lean layout strips unused DOA4CharacterEditor.exe")
+    check(not any(r.startswith("engine/_internal/native/") for r in got),
+          f"doa2u_stage: lean layout strips _internal/native/: {sorted(got)}")
     check(not any(r.startswith("engine/_internal/audio/") for r in got), f"doa2u_stage: no _internal/audio/: {sorted(got)}")
     check(not any(r.endswith("notes-top.txt") for r in got), "doa2u_stage: a top-level file beside the exe is not taken")
     top = sorted(os.listdir(out)) if os.path.isdir(out) else []
@@ -1191,7 +1199,6 @@ def test_doa2u_stage_no_pycache(root):
 
 def test_doa2u_stage_refusals(root):
     for i, (missing, needle) in enumerate((("_internal/python/python.exe", "python.exe"),
-                                           ("DOA4CharacterEditor.exe", "DOA4CharacterEditor.exe"),
                                            ("README.txt", "README.txt"))):
         sub = os.path.join(root, f"miss{i}")
         ed = editor_files()
