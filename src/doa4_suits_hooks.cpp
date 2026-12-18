@@ -769,7 +769,7 @@ void doa4::suits::InstallRpoRemoteDimsProvider(const doa4::GuestBytes& guest) {
           if (peer_cat) {
             const cat::CatalogEntry* entry = cat::FindByCostume(*peer_cat, uint8_t(character), uint8_t(costume));
             if (entry && (entry->underwear > 1 || entry->rows > 1)) {
-              return {true, sel::Dims{int(entry->underwear), int(entry->rows)}};
+              return {true, sel::Dims{int(entry->underwear), int(entry->rows), int(entry->default_row)}};
             }
           }
         }

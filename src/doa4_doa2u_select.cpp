@@ -2,6 +2,7 @@
 #include "doa4_doa2u_select.h"
 
 #include <algorithm>
+#include <string_view>
 
 #include "doa4_costume_lists.h"
 
@@ -18,6 +19,27 @@ RemoteAnyFn g_remote_any;
 
 bool IsConfirmSite(uint32_t lr) {
   return std::find(kConfirmSites.begin(), kConfirmSites.end(), lr) != kConfirmSites.end();
+}
+
+bool IsPreviewSite(uint32_t lr) {
+  return lr == kPreviewLookup || lr == kPreviewCancelLookup || lr == kPreviewTeamLookup || lr == kPreviewInitLookup;
+}
+
+char AsciiLower(char c) {
+  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+std::string_view Basename(std::string_view path) {
+  const size_t slash = path.find_last_of("/\\");
+  return slash == std::string_view::npos ? path : path.substr(slash + 1);
+}
+
+bool StartsWithLabelDashCaseInsensitive(std::string_view filename, std::string_view label) {
+  if (label.empty() || filename.size() <= label.size()) return false;
+  for (size_t i = 0; i < label.size(); ++i) {
+    if (AsciiLower(filename[i]) != AsciiLower(label[i])) return false;
+  }
+  return filename[label.size()] == '-';
 }
 
 }  // namespace
@@ -96,6 +118,28 @@ std::optional<Dims> DimsForPlayer(const GuestBytes& guest, int player, int chara
   return local ? std::optional<Dims>(*local) : std::nullopt;
 }
 
+int DefaultRow(const Dims& dims) {
+  return (dims.default_row >= 0 && dims.default_row < dims.rows) ? dims.default_row : 0;
+}
+
+int DefaultRowForOutfit(const library::Outfit& outfit) {
+  if (outfit.parts.size() <= 1) return 0;
+  const size_t rows = std::min<size_t>(outfit.parts.size(), size_t(library::kMaxRows));
+  if (outfit.character == library::kLeon) {
+    for (size_t i = 0; i < rows; ++i) {
+      const library::PartRef& p = outfit.parts[i];
+      if (p.kind == library::PartRef::Kind::kPart &&
+          StartsWithLabelDashCaseInsensitive(Basename(p.files.tpr.name), outfit.label)) {
+        return int(i);
+      }
+    }
+    for (size_t i = 0; i < rows; ++i) {
+      if (outfit.parts[i].kind == library::PartRef::Kind::kNone) return int(i);
+    }
+  }
+  return 0;
+}
+
 DimsByCharacter DimsFromApply(const std::vector<costumes::Applied>& applied, const std::vector<size_t>& applied_rows,
                               const std::vector<library::Entry>& list) {
   DimsByCharacter out;
@@ -103,7 +147,7 @@ DimsByCharacter DimsFromApply(const std::vector<costumes::Applied>& applied, con
     const size_t k = applied_rows[j];
     if (k >= list.size() || !list[k].outfit) continue;
     const library::Outfit& o = *list[k].outfit;
-    const Dims dims{o.underwear, int(o.parts.size())};
+    const Dims dims{o.underwear, int(o.parts.size()), DefaultRowForOutfit(o)};
     if (dims.underwear <= 1 && dims.rows <= 1) continue;
     out[applied[j].character].push_back({int(applied[j].model), dims});
   }
@@ -147,7 +191,7 @@ SelectStep OnSelect(Players& players, const SelectFrame& frame, const std::funct
   Player& p = players[size_t(frame.player)];
   if (p.open) return SelectStep::kConsumed;
   if (frame.dims != nullptr && frame.dims->rows > 1 && ConfirmButton(frame.pressed) && !direction_step()) {
-    p = Player{true, 0, Underwear(frame.pressed, frame.dims->underwear), frame.costume};
+    p = Player{true, DefaultRow(*frame.dims), Underwear(frame.pressed, frame.dims->underwear), frame.costume};
     opened();
     return SelectStep::kOpened;
   }
@@ -188,11 +232,12 @@ void ResetPlayer(Players& players, int player) {
 }
 
 int PreviewVariant(const Player& player, const Dims& dims) {
-  return player.open ? Fold(player.cursor, player.underwear, dims.underwear) : 0;
+  return player.open ? Fold(player.cursor, player.underwear, dims.underwear)
+                     : Fold(DefaultRow(dims), 0, dims.underwear);
 }
 
 std::optional<int> PreviewSubstitute(uint32_t lr, const Player* player, int character, int costume, const Dims* dims) {
-  if (lr != kPreviewLookup || player == nullptr || dims == nullptr) return std::nullopt;
+  if (!IsPreviewSite(lr) || player == nullptr || dims == nullptr) return std::nullopt;
   if (player->open) {
     if (player->costume != costume) return std::nullopt;
     return PreviewVariant(*player, *dims);
@@ -201,6 +246,8 @@ std::optional<int> PreviewSubstitute(uint32_t lr, const Player* player, int char
       player->committed_costume == costume && player->committed_variant >= 0) {
     return player->committed_variant;
   }
+  const int def = DefaultRow(*dims);
+  if (def > 0) return Fold(def, 0, dims->underwear);
   return std::nullopt;
 }
 
