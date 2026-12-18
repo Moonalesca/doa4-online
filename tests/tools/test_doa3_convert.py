@@ -1481,32 +1481,37 @@ class Doa3MorphAndApaTests(unittest.TestCase):
         self.assertEqual(cb[0x11], 1)
         self.assertEqual(cb[0x21], 2)
 
-    def test_apply_asset_eye_offset_shifts_bas01_eyes_only(self) -> None:
+    def test_apply_asset_head_offset_shifts_bas01_head_only(self) -> None:
         doa3_worker = self.doa3_worker
-        xb = bytearray(64)
-        # Vertex 0 (eye): pos=(0.01, 0.0, 0.014), nrm=(0, 0, 1), uv=(0.5, 0.5)
-        struct.pack_into("<8f", xb, 0, 0.01, 0.0, 0.014, 0.0, 0.0, 1.0, 0.5, 0.5)
-        # Vertex 1 (body): pos=(0.0, 0.2, 0.0), nrm=(0, 1, 0), uv=(0.0, 0.0)
+        xb = bytearray(96)
+        # Vertex 0 (head, obj=2): pos=(0.0, 0.1645, 0.1617), nrm=(0, 0, 1), uv=(0.5, 0.5)
+        struct.pack_into("<8f", xb, 0, 0.0, 0.1645, 0.1617, 0.0, 0.0, 1.0, 0.5, 0.5)
+        # Vertex 1 (body, obj=0): pos=(0.0, 0.2, 0.0), nrm=(0, 1, 0), uv=(0.0, 0.0)
         struct.pack_into("<8f", xb, 32, 0.0, 0.2, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+        # Vertex 2 (eye, obj=8): pos=(0.01, 0.0, 0.014), nrm=(0, 0, 1), uv=(0.5, 0.5)
+        struct.pack_into("<8f", xb, 64, 0.01, 0.0, 0.014, 0.0, 0.0, 1.0, 0.5, 0.5)
         fake_xpr = SimpleNamespace(
             objects=[
                 SimpleNamespace(index=0, streams=[SimpleNamespace(count=1, vertex_offset=32, stride=32)]),
-                SimpleNamespace(index=8, streams=[SimpleNamespace(count=1, vertex_offset=0, stride=32)]),
+                SimpleNamespace(index=2, streams=[SimpleNamespace(count=1, vertex_offset=0, stride=32)]),
+                SimpleNamespace(index=8, streams=[SimpleNamespace(count=1, vertex_offset=64, stride=32)]),
             ]
         )
-        fake_cat = SimpleNamespace(op1_buffers={2: [8]})
+        fake_cat = SimpleNamespace(op1_buffers={1: [0, 2], 2: [8]}, has_lnk=False, morph=0)
         xb_other = bytearray(xb)
-        doa3_worker._apply_asset_eye_offset(xb_other, fake_xpr, fake_cat, "bas00")
+        doa3_worker._apply_asset_head_offset(xb_other, None, fake_xpr, fake_cat, "bas00")
         self.assertEqual(xb_other, xb)
 
-        doa3_worker._apply_asset_eye_offset(xb, fake_xpr, fake_cat, "bas01")
-        v_eye = struct.unpack_from("<8f", xb, 0)
+        doa3_worker._apply_asset_head_offset(xb, None, fake_xpr, fake_cat, "bas01")
+        v_head = struct.unpack_from("<8f", xb, 0)
         v_body = struct.unpack_from("<8f", xb, 32)
-        self.assertAlmostEqual(v_eye[0], 0.01, places=5)
-        self.assertAlmostEqual(v_eye[1], -0.0215, places=5)
-        self.assertAlmostEqual(v_eye[2], 0.014, places=5)
-        self.assertEqual(v_eye[3:], (0.0, 0.0, 1.0, 0.5, 0.5))
+        v_eye = struct.unpack_from("<8f", xb, 64)
+        self.assertAlmostEqual(v_head[0], 0.0, places=5)
+        self.assertAlmostEqual(v_head[1], 0.1860, places=5)
+        self.assertAlmostEqual(v_head[2], 0.1617, places=5)
+        self.assertEqual(v_head[3:], (0.0, 0.0, 1.0, 0.5, 0.5))
         self.assertAlmostEqual(v_body[1], 0.2, places=5)
+        self.assertAlmostEqual(v_eye[1], 0.0, places=5)
 
 
 if __name__ == "__main__":

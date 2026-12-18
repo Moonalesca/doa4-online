@@ -58,10 +58,14 @@ _DOA3_CHROME_SPEC_FLOOR = 0.35
 _DOA3_CHROME_SPEC_TARGET = 8.99
 _DOA3_CHROME_POWER_MIN = 50.0
 _NEAR_ONE_OPACITY = 0.999
-# Unfinished/cut DOA3 costumes whose head mesh is offset from the character's shared eye bone (`dim[15..16]`):
-# `bas01` head (`obj=2`) was authored 2.15 cm lower in Y than `bas00/02/03/04` (`nose Y=0.1645` vs `0.1860`).
-_ASSET_EYE_LOCAL_OFFSETS = {
-    "bas01": (0.0, -0.0215, 0.0),
+# Unfinished/cut DOA3 costumes whose head mesh (`op1[1][1]` + optional `op1[7][1]` proxy) was authored
+# offset from the character's shared head/eye bone height:
+# `bas01` head (`obj=2`) was authored 2.15 cm lower in Y than `bas00/02/03/04` and DOA2U `bas00`
+# (`nose Y=0.1645` vs `0.1860`), sinking Bass's chin into his shirt collar and misaligning his eye
+# sockets from his centered eye bones. Raising the head mesh by +2.15 cm aligns head, collar, and
+# centered eye rotation with all other Bass costumes.
+_ASSET_HEAD_LOCAL_OFFSETS = {
+    "bas01": (0.0, 0.0215, 0.0),
 }
 # Per-asset hair chain collider / physics polish for DOA3 Hitomi costumes:
 # - `kor02`, `kor04`, `kor05`, `kor11` use 100% authentic DOA3 retail physics & colliders (matching DOA2U).
@@ -1969,17 +1973,24 @@ def _normalize_tag1_extra_frame_bone(cb, cat):
                 cb[o + 1] = 128
 
 
-def _apply_asset_eye_offset(xb, xpr, cat, asset):
-    """Apply per-asset local-space vertex shift to `op1[2]` eye meshes (e.g. `bas01` head -2.15 cm offset)."""
-    offset = _ASSET_EYE_LOCAL_OFFSETS.get((asset or "").lower())
+def _apply_asset_head_offset(xb, cb, xpr, cat, asset):
+    """Apply per-asset local-space vertex shift to bone-1 head meshes (`op1[1][1]` and `op1[7][1]`).
+
+    Also shifts any active bone-1 `LNK\\0` morph position `base` blocks so facial morphs stay aligned.
+    """
+    offset = _ASSET_HEAD_LOCAL_OFFSETS.get((asset or "").lower())
     if offset is None:
         return
-    eye_objs = {oi for oi in (cat.op1_buffers.get(2) or ()) if oi >= 0}
-    if not eye_objs:
+    head_objs = set()
+    for buf_key in (1, 7):
+        buf = cat.op1_buffers.get(buf_key) or ()
+        if len(buf) > 1 and buf[1] >= 0:
+            head_objs.add(buf[1])
+    if not head_objs:
         return
     dx, dy, dz = offset
     for obj in xpr.objects:
-        if obj.index not in eye_objs or not obj.streams:
+        if obj.index not in head_objs or not obj.streams:
             continue
         st = obj.streams[0]
         stride = st.stride
@@ -1987,6 +1998,26 @@ def _apply_asset_eye_offset(xb, xpr, cat, asset):
             at = st.vertex_offset + vi * stride
             x, y, z = struct.unpack_from("<3f", xb, at)
             struct.pack_into("<3f", xb, at, x + dx, y + dy, z + dz)
+    if cb is not None and getattr(cat, "has_lnk", False) and getattr(cat, "morph", 0):
+        lnk_base = cat.morph + 0x20
+        if lnk_base + 40 <= len(cb):
+            ptrs = struct.unpack_from("<10i", cb, lnk_base)
+            qdx = round(dx / _MORPH_SCALE)
+            qdy = round(dy / _MORPH_SCALE)
+            qdz = round(dz / _MORPH_SCALE)
+            for _, pos_slot, _, bone_idx in _LNK_SLOTS:
+                if bone_idx != 1 or ptrs[pos_slot] <= 0:
+                    continue
+                pos_blk = lnk_base + ptrs[pos_slot]
+                _, map_rel, base_rel = struct.unpack_from("<3I", cb, pos_blk)
+                groups, _, _ = _read_lnk_run_map(cb, pos_blk + map_rel)
+                base_off = pos_blk + base_rel
+                for gi in range(len(groups)):
+                    bx, by, bz = struct.unpack_from("<3h", cb, base_off + gi * 6)
+                    nx = max(-32768, min(32767, bx + qdx))
+                    ny = max(-32768, min(32767, by + qdy))
+                    nz = max(-32768, min(32767, bz + qdz))
+                    struct.pack_into("<3h", cb, base_off + gi * 6, nx, ny, nz)
 
 
 def _append_collider_list(cb, cat_physics, records):
@@ -2511,7 +2542,7 @@ def _canonicalize_pair_bytes(xpr_bytes, cat_bytes, pose_mats=None, asset=None):
     cb = bytearray(cat_bytes)
     _normalize_doa3_material_colors(xb, xpr, cat)
     _normalize_tag1_extra_frame_bone(cb, cat)
-    _apply_asset_eye_offset(xb, xpr, cat, asset)
+    _apply_asset_head_offset(xb, cb, xpr, cat, asset)
     _apply_asset_hair_collider_polish(cb, cat, asset)
     if (asset or "").lower() == "kas10":
         _apply_kas10_modesty_texture(xb, xpr)
