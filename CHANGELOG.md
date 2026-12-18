@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.39 (2026-12-17)
+
+### Fixed
+- **Body-part / hand flickering during rollback fights:** Prevented discarded rollback re-simulation frames from aging out learned dynamic vertex buffers in `submit_snapshot` (`Learner::SkipFrame` / `State::GpuDiscardedFrameBoundary`), and kept actively uploaded dynamic vertex buffers alive across post-`DrainGpu` guest/GPU lockstep (`Learner::NoteRequest`).
+- **DOA2U/DOA3 costume arm-roll rejections and rollback staleness:** Replaced `PrepareArmRoll()`'s `"Invalid forearm roll range"` throw on extreme wrist folds with a continuous zero-elbow-roll fallback, invalidated cached arm-roll poses when rollback rewinds the guest frame counter, and skipped wasted DOA2U CPU skinning during discarded rollback re-simulation frames.
+- **Online rollback slowdown at low-to-medium ping:** Tightened `RollbackDelayFromRtt()`'s `delay=1` threshold from `<= 65 ms` to `<= 40 ms` so ~45-65 ms matches use `delay=2` instead of stalling non-combat lockstep phases, and widened `ComputeFramePaceUs()`'s deadband from `1.25f` to `1.75f` to stop synced peers from mutually braking each other due to send/poll quantization.
+
 ## 0.4.38 (2026-12-17)
 
 ### Added
