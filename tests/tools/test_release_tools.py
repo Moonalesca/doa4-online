@@ -4480,7 +4480,9 @@ def test_pgo_recipe_run_judge(root):
         check(ok is False and token in why, f"run judge {args[0]}, {args[1]!r}, dump line {('dump' in (args[2] or ''))}, {args[3]} profraw: refused naming {token!r}: {ok} {why!r}")
     # source.txt text: compute's four lines, normalised to LF; anything else refused
     good = f"game={'a' * 64}\nsdk={SDK_B}\nllvm=23.1.4\nnames=portable\n"
+    good_linux = f"game={'a' * 64}\nsdk={SDK_B}\nllvm=23\nnames=portable\n"
     check(rc.source_text(good.replace("\n", "\r\n")) == good, "recipe: source.txt text from compute's CRLF output is LF")
+    check(rc.source_text(good_linux) == good_linux, "recipe: source_text accepts Linux llvm=23")
     for wrong in (good.replace("llvm=23.1.4\n", ""), good.replace("a" * 64, "a" * 63), "pgo: refused: x\n", good + "x=1\n",
                   good.replace("names=portable\n", ""), good.replace("names=portable", "names=path"),
                   good.replace("names=portable", "names=basename")):
@@ -4654,6 +4656,87 @@ def test_pgo_recipe_configure_off(root):
     lines = log_lines(r)
     check(not os.path.exists(os.path.join(out, "configure_off.log")) and not any("configure off" in l for l in lines)
           and lines[-1:] and lines[-1].endswith(" recipe stopped: before the build"), f"stopped before the build: no configure: {lines}")
+
+
+def test_pgo_recipe_parallel_and_vsync(root):
+    """Task 3: parallel uncapped training via LLVM_PROFILE_FILE, --vsync opt-out, sibling abort, and Linux mode."""
+    rc = load("pgo_recipe")
+    prof = os.path.join(root, "prof")
+    pat = rc.profile_env(prof, "tag")
+    check("\\" not in pat and pat.endswith("/tag/%p_%m.profraw"),
+          f"profile_env: forward-slash per-script LLVM_PROFILE_FILE pattern: {pat!r}")
+    args_fast = rc.train_args("tag", "C:/e/dead_or_alive_4.exe", "C:/ud", "C:/runs", prof, 900, "C:/cache", vsync=False)
+    check("--arg=--headless=true" in args_fast and "--arg=--vsync=false" in args_fast
+          and f"LLVM_PROFILE_FILE={pat}" in args_fast,
+          f"train_args(vsync=False): passes headless, vsync=false, and LLVM_PROFILE_FILE: {args_fast}")
+    args_vs = rc.train_args("tag", "C:/e/dead_or_alive_4.exe", "C:/ud", "C:/runs", prof, 900, None, vsync=True)
+    check("--arg=--headless=true" in args_vs and "--arg=--vsync=false" not in args_vs
+          and f"LLVM_PROFILE_FILE={pat}" in args_vs,
+          f"train_args(vsync=True): omits --vsync=false, keeps headless and LLVM_PROFILE_FILE: {args_vs}")
+    # Parallel train() with a stub np_run.py that sleeps 1.5s per script -> 4 scripts in parallel finish well under 5.0s
+    wt = os.path.join(root, "wt")
+    stub_run = os.path.join(wt, "tools", "np_run.py")
+    write(stub_run, (
+        "import os, sys, time\n"
+        "name = sys.argv[2]\n"
+        "runs = sys.argv[sys.argv.index('--runs') + 1]\n"
+        "env_args = [sys.argv[i + 1] for i, a in enumerate(sys.argv[:-1]) if a == '--env']\n"
+        "lpf = next((e.split('=', 1)[1] for e in env_args if e.startswith('LLVM_PROFILE_FILE=')), '')\n"
+        "out = os.path.join(runs, name, 'out')\n"
+        "os.makedirs(out, exist_ok=True)\n"
+        "time.sleep(1.5)\n"
+        "pdir = os.path.dirname(lpf)\n"
+        "os.makedirs(pdir, exist_ok=True)\n"
+        "for i in range(3):\n"
+        "    open(os.path.join(pdir, f'p_{i}.profraw'), 'wb').write(b'raw')\n"
+        "open(os.path.join(out, 'run_result.txt'), 'w').write('status ok\\n')\n"
+        "open(os.path.join(out, 'np_log.txt'), 'w').write('pgo dump: exe 0, dlls 2/2\\n')\n"
+    ).encode("ascii"))
+    out_ok = os.path.join(root, "out_ok")
+    r = rc.Recipe(rc.argparse.Namespace(
+        out=out_ok, worktree=wt, sdk=root, tag_prefix="t", toml="", userdata=os.path.join(root, "ud"),
+        cache=None, timeout=60, llvm_bin=root, jobs=4, vsync=False, platform="windows",
+        clang="clang-23", clangxx="clang++-23"))
+    r.game_running = lambda: False
+    t0 = time.monotonic()
+    r.train(os.path.join(root, "snap", "dead_or_alive_4.exe"))
+    took = time.monotonic() - t0
+    check(took < 5.0, f"parallel train(jobs=4): 4x1.5s stubs ran concurrently in {took:.2f}s (<5.0s)")
+    for s in rc.SCRIPTS:
+        got = rc.stray_profraw(os.path.join(out_ok, "prof", s))
+        check(len(got) == 3, f"parallel train: prof/{s} has 3 isolated .profraw files: {got}")
+    # Failure in one script aborts siblings cleanly without hanging
+    write(stub_run, (
+        "import os, sys, time\n"
+        "name = sys.argv[2]\n"
+        "if name == 'train_tag':\n"
+        "    sys.exit(2)\n"
+        "time.sleep(30)\n"
+    ).encode("ascii"))
+    out_fail = os.path.join(root, "out_fail")
+    r2 = rc.Recipe(rc.argparse.Namespace(
+        out=out_fail, worktree=wt, sdk=root, tag_prefix="t", toml="", userdata=os.path.join(root, "ud"),
+        cache=None, timeout=60, llvm_bin=root, jobs=4, vsync=False, platform="windows",
+        clang="clang-23", clangxx="clang++-23"))
+    r2.game_running = lambda: False
+    t0 = time.monotonic()
+    stopped_msg = None
+    try:
+        r2.train(os.path.join(root, "snap", "dead_or_alive_4.exe"))
+    except rc.Stop as e:
+        stopped_msg = str(e)
+    took_fail = time.monotonic() - t0
+    check(stopped_msg is not None and "tag" in stopped_msg and took_fail < 10.0,
+          f"parallel train fail-fast: stopped on tag in {took_fail:.2f}s (killed 30s siblings): {stopped_msg!r}")
+    # Linux output file targets
+    r_lin = rc.Recipe(rc.argparse.Namespace(
+        out=os.path.join(root, "out_lin"), worktree=wt, sdk=root, tag_prefix="t", toml="", userdata=root,
+        cache=None, timeout=60, llvm_bin=root, jobs=4, vsync=False, platform="linux",
+        clang="clang-23", clangxx="clang++-23"))
+    check(r_lin.profile_dest_names() == ("doa4-linux.profdata", "source-linux.txt"),
+          f"linux platform writes doa4-linux.profdata + source-linux.txt: {r_lin.profile_dest_names()}")
+    check(r.profile_dest_names() == ("doa4.profdata", "source.txt"),
+          f"windows platform writes doa4.profdata + source.txt: {r.profile_dest_names()}")
 
 
 # ---- the Linux job: run_host_tests_posix.py, tests/host/posix_manifest.txt, linux-build.yml -------------------------
