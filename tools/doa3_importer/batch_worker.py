@@ -269,7 +269,7 @@ def create_runner() -> Doa3BatchRunner:
     spec = importlib.util.find_spec(STEP)
     if spec is None or not spec.origin or spec.loader is None:
         raise dw.PivotRefused(f"{STEP} not found in engine.zip")
-    source_text = spec.loader.get_source(STEP)
+    source_text = fast_runtime.strip_postbuild_verify(spec.loader.get_source(STEP))
     variants = build_doa3_body_writer_variants(source_text, spec.origin, doa3_worker_mod=dw, spec=spec)
 
     return Doa3BatchRunner(

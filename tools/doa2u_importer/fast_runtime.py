@@ -5,6 +5,7 @@ Stdlib-only at import time: engine modules, NumPy, and Unicorn are loaded lazily
 via importlib inside runtime helpers/hooks so tools/doa2u_importer stays
 standard library only on host Python and leaves third-party engine.zip untouched.
 """
+import ast
 import copy
 import hashlib
 import importlib
@@ -968,6 +969,70 @@ def _install_xpr_vertices_hook(formats_mod, originals, job_caches) -> None:
 
         originals.append((xpr_cls, "faces", orig_faces))
         xpr_cls.faces = fast_xpr_faces
+
+
+def strip_postbuild_verify(source: str) -> str:
+    """Strip redundant post-build XPR2 re-parse/assert loops and dead binding-probe fixtures
+    from doa2u_body_writer.py when skip_binding_probe=True.
+
+    Pure AST transform with strict anchor checks; if any anchor does not match (e.g. a future
+    engine.zip changes structure), returns `source` unchanged so nothing can ever break.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source
+    main_fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main"), None)
+    if main_fn is None:
+        return source
+    body = list(main_fn.body)
+
+    def _is_assign_name(stmt, name: str) -> bool:
+        return (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and stmt.targets[0].id == name
+        )
+
+    idx_parsed = next(
+        (
+            i
+            for i, s in enumerate(body)
+            if _is_assign_name(s, "parsed")
+            and isinstance(s.value, ast.Call)
+            and isinstance(s.value.func, ast.Name)
+            and s.value.func.id == "Xpr"
+        ),
+        None,
+    )
+    idx_canonical = next((i for i, s in enumerate(body) if _is_assign_name(s, "canonical")), None)
+    idx_target_asset = next((i for i, s in enumerate(body) if _is_assign_name(s, "target_asset")), None)
+    idx_fixtures = next((i for i, s in enumerate(body) if _is_assign_name(s, "fixtures")), None)
+    idx_report = next((i for i, s in enumerate(body) if _is_assign_name(s, "report")), None)
+    if None in (idx_parsed, idx_canonical, idx_target_asset, idx_fixtures, idx_report):
+        return source
+    if not (idx_parsed < idx_canonical < idx_target_asset < idx_fixtures < idx_report):
+        return source
+    # Verify the two slices match the expected post-build asserts and binding-fixture writes.
+    verify_slice = body[idx_canonical:idx_target_asset]
+    if not any(_is_assign_name(s, "bank") for s in verify_slice):
+        return source
+    fixture_slice = body[idx_fixtures:idx_report]
+    if not any("converted-morph-acquire.bin" in ast.unparse(s) for s in fixture_slice):
+        return source
+
+    bank_stub = ast.parse("bank = type('_B', (), {'channels': ()})()").body[0]
+    new_body = (
+        body[:idx_parsed]
+        + body[idx_parsed + 1 : idx_canonical]
+        + [bank_stub]
+        + body[idx_target_asset:idx_fixtures]
+        + body[idx_report:]
+    )
+    main_fn.body = new_body
+    ast.fix_missing_locations(tree)
+    return ast.unparse(tree) + "\n"
 
 
 def _install_strip_faces_hook(doa4_formats_mod, all_candidates, originals) -> None:

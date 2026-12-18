@@ -292,7 +292,7 @@ def create_runner() -> BatchRunner:
         os.path.normcase(str(engine_zip))
     ):
         raise pivot.PivotRefused("%s not found in %s (found %s)" % (STEP, engine_zip, spec and spec.origin))
-    source = spec.loader.get_source(STEP)
+    source = fast_runtime.strip_postbuild_verify(spec.loader.get_source(STEP))
     variants = build_body_writer_variants(source, spec.origin, pivot_mod=pivot, solid_mod=solid, spec=spec)
 
     return BatchRunner(

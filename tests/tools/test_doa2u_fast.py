@@ -4062,6 +4062,33 @@ class TestProbeClientAndFastRuntimeV2(unittest.TestCase):
         self.assertIn("\n", json.dumps({"a": 1}, indent=2))
         self.assertIs(rw_mod.object_info, ref_object_info)
 
+    def test_strip_postbuild_verify_matches_and_falls_back(self):
+        from tools.doa2u_importer import fast_runtime
+
+        sample = (
+            "def main():\n"
+            "    converted = rebuild()\n"
+            "    parsed = Xpr(converted)\n"
+            "    cc = make_cat()\n"
+            "    canonical = lambda f: f\n"
+            "    bank = MorphBank(cc, parsed)\n"
+            "    target_asset = 'aya05'\n"
+            "    write_out(converted, cc)\n"
+            "    fixtures = out / 'binding'\n"
+            "    (fixtures / 'converted-morph-acquire.bin').write_bytes(b'')\n"
+            "    report = dict(ok=True)\n"
+            "    return len(bank.channels)\n"
+        )
+        stripped = fast_runtime.strip_postbuild_verify(sample)
+        self.assertNotIn("Xpr(converted)", stripped)
+        self.assertNotIn("MorphBank", stripped)
+        self.assertNotIn("converted-morph-acquire.bin", stripped)
+        self.assertIn("write_out(converted, cc)", stripped)
+        self.assertIn("report = dict(ok=True)", stripped)
+        # Non-matching source returns unchanged.
+        other = "def main():\n    return 42\n"
+        self.assertEqual(fast_runtime.strip_postbuild_verify(other), other)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
