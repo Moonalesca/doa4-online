@@ -53,8 +53,8 @@ inline constexpr uint32_t kOtherCalls[14] = {0x82740E2C, 0x82740F00, 0x827410B8,
                                              0x8274373C, 0x827437F8, 0x827439A8, 0x82743A6C};
 // The block (plan D1-D3, ruling TC5): kMaxLightSets sets of kSetStride bytes; in a set, the 128x128 texture's data at
 // +0x0000 (8 KiB), the 128x256's at +0x2000 (16 KiB), descriptor k (tex[k]'s copy) at kDescPage + kDescStride * k.
-inline constexpr uint32_t kMaxLightSets = 8;
-inline constexpr uint32_t kAlphaRecipeStride = 3;  // alpha_red=0, alpha_blue=1, alpha_lilac=2
+inline constexpr uint32_t kMaxLightSets = 15;
+inline constexpr uint32_t kAlphaRecipeStride = 5;  // alpha_red=0, alpha_blue=1, alpha_lilac=2, alpha_light_blue=3, alpha_fallen_angel=4
 inline constexpr uint32_t kSetStride = 0x7000;
 inline constexpr uint32_t kDataOffset[2] = {0x0000, 0x2000};
 inline constexpr uint32_t kDataBytes[2] = {0x2000, 0x4000};

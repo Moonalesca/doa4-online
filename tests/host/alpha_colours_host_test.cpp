@@ -563,20 +563,24 @@ static void TestRowsFromLibraryEntries() {
   s.usable = true;
   for (const cc::SlotDef& d : cc::Slots()) s.slots.push_back({&d, nullptr, false});
   const std::vector<doa4::library::Entry> entries = cc::LibraryEntries(s);
-  CHECK(entries.size() == 7);
-  static const uint32_t kModel[7] = {2, 3, 4, 8, 9, 10, 11}, kCostume[7] = {1, 2, 3, 7, 8, 9, 10};
+  CHECK(entries.size() == cc::kSlotCount);
+  static const uint32_t kModel[cc::kSlotCount] = {2, 3, 4, 8, 9, 10, 11, 5, 6};
+  static const uint32_t kCostume[cc::kSlotCount] = {1, 2, 3, 7, 8, 9, 10, 4, 5};
   std::vector<costumes::Applied> applied;
-  for (size_t i = 0; i < entries.size() && i < 7; ++i) {
+  for (size_t i = 0; i < entries.size() && i < cc::kSlotCount; ++i) {
     applied.push_back({entries[i].costume.character, kModel[i], kCostume[i], entries[i].costume.label, i == 0});
   }
   const ac::RowMap m = ac::RowsByModel(applied);
   int rows = 0;
   for (const auto& r : m.by_model) rows += r.has_value() ? 1 : 0;
-  CHECK(rows == 3);
+  CHECK(rows == 5);
   CHECK(m.by_model[2].has_value() && m.by_model[2]->refract[0] == 1.4f);
   CHECK(m.by_model[3].has_value() && m.by_model[3]->refract[2] == 2.55f);
   CHECK(m.by_model[4].has_value() && m.by_model[4]->refract[1] == 0.6f);
+  CHECK(m.by_model[5].has_value() && m.by_model[5]->refract[2] == 2.35f);
+  CHECK(m.by_model[6].has_value() && m.by_model[6]->refract[2] == 0.32f);
   CHECK(m.names[2] == "alpha_red" && m.names[3] == "alpha_blue" && m.names[4] == "alpha_lilac");
+  CHECK(m.names[5] == "alpha_light_blue" && m.names[6] == "alpha_fallen_angel");
   CHECK(!m.by_model[8].has_value() && !m.by_model[11].has_value());
 }
 

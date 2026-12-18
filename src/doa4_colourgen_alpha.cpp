@@ -118,6 +118,8 @@ std::optional<AlphaRecipe> AlphaRecipeFor(std::string_view slot) {
   if (slot == "alpha_red") return kAlphaRed;
   if (slot == "alpha_blue") return kAlphaBlue;
   if (slot == "alpha_lilac") return kAlphaLilac;
+  if (slot == "alpha_light_blue") return kAlphaLightBlue;
+  if (slot == "alpha_fallen_angel") return kAlphaFallenAngel;
   return std::nullopt;
 }
 

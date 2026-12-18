@@ -15,8 +15,9 @@ namespace doa4::colour_costumes {
 namespace {
 
 // Task 2's value table (ou_runs/colour_costumes/colours/values.txt), printed by a script from it; the two Halo 3 rows
-// (Pink on base COS. 3, Orchid on base COS. 6) from colours_po/values.txt (Spartan pink/orchid plan, Task 3). tpr_file =
-// 914 + the avt.afs entry Task 1B proved and assigned (373-379).
+// (Pink on base COS. 3, Orchid on base COS. 6) from colours_po/values.txt (Spartan pink/orchid plan, Task 3); two
+// extra Alpha-152 variants (DOA5LR Cos 15 Light Blue, Cos 12 Fallen Angel) appended on avt.afs creature-placeholder
+// entries 380-381. tpr_file = 914 + avt.afs entry (373-381).
 constexpr SlotTable kSlots = {
     SlotDef{Slot::kAlphaRed, "alpha_red", 16, 1, 1287, 428, 427, 3758080, "caf01e0e2d9874c8f87f664ecfe3469ee864999e"},
     SlotDef{Slot::kAlphaBlue, "alpha_blue", 16, -1, 1288, 428, 427, 3758080, "c9c10d06da970a63460521eff34f0a3119b8e192"},
@@ -25,6 +26,8 @@ constexpr SlotTable kSlots = {
     SlotDef{Slot::kSpartanH3Orchid, "spartan_h3_orchid", 18, -1, 1291, 446, 445, 18741248, "40b71311f008d6cd7b773502777033ad70c51f4c"},
     SlotDef{Slot::kSpartanH2Orange, "spartan_h2_orange", 18, -1, 1292, 438, 437, 18741248, "f9c779965c82b84bbc8b1320469327ac53a959e2"},
     SlotDef{Slot::kSpartanH2Cyan, "spartan_h2_cyan", 18, -1, 1293, 448, 447, 18741248, "9dde70ca7fc656da0e4026e6c2b0d9d9cc7c5c50"},
+    SlotDef{Slot::kAlphaLightBlue, "alpha_light_blue", 16, -1, 1294, 428, 427, 3758080, "4c7ac74e90aa15962bb07c0b5f145e38374683f1"},
+    SlotDef{Slot::kAlphaFallenAngel, "alpha_fallen_angel", 16, -1, 1295, 428, 427, 3758080, "42e1656dbf561f0e01e5c21f69550d8ff9cc2ffb"},
 };
 
 }  // namespace
@@ -396,6 +399,10 @@ std::optional<AlphaRow> AlphaRowFor(Slot slot) {
       return AlphaRow{{0.26f, 0.43f, 2.55f, 0.4f}, {0.04f, 0.07f, 0.4f, 10.0f}};
     case Slot::kAlphaLilac:
       return AlphaRow{{1.0f, 0.6f, 2.4f, 0.4f}, {0.11f, 0.065f, 0.4f, 10.0f}};
+    case Slot::kAlphaLightBlue:
+      return AlphaRow{{0.55f, 1.25f, 2.35f, 0.4f}, {0.14f, 0.30f, 0.48f, 10.0f}};
+    case Slot::kAlphaFallenAngel:
+      return AlphaRow{{0.18f, 0.03f, 0.32f, 0.4f}, {0.32f, 0.16f, 0.55f, 10.0f}};
     default:
       return std::nullopt;
   }

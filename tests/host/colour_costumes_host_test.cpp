@@ -93,6 +93,8 @@ static const LedgerRow kLedger[kSlotCount] = {
     {"spartan_h3_orchid", 18, -1, 1291, 446, 445, 18741248ull, "40b71311f008d6cd7b773502777033ad70c51f4c"},
     {"spartan_h2_orange", 18, -1, 1292, 438, 437, 18741248ull, "f9c779965c82b84bbc8b1320469327ac53a959e2"},
     {"spartan_h2_cyan", 18, -1, 1293, 448, 447, 18741248ull, "9dde70ca7fc656da0e4026e6c2b0d9d9cc7c5c50"},
+    {"alpha_light_blue", 16, -1, 1294, 428, 427, 3758080ull, "4c7ac74e90aa15962bb07c0b5f145e38374683f1"},
+    {"alpha_fallen_angel", 16, -1, 1295, 428, 427, 3758080ull, "42e1656dbf561f0e01e5c21f69550d8ff9cc2ffb"},
 };
 // The retail stand-in entries (chrthree.afs of the game folder), from the same ledger: stand-in file, size, SHA-1.
 struct StandInRow {
@@ -108,9 +110,11 @@ static const StandInRow kStandInLedger[kSlotCount] = {
     {445, 18741248ull, "7467381f8b20fa3a0ab739e3f4486ddba81b3fe2"},
     {437, 18741248ull, "05274f0370b48e8306580d3585ce7f6de655e098"},
     {447, 18741248ull, "9c4fc2f8019a2b12a1c5bfd9374a4d2d8f1b40ea"},
+    {427, 3758080ull, "b2d94ab7b1da6d4ccdf0e136140d58216639a209"},
+    {427, 3758080ull, "b2d94ab7b1da6d4ccdf0e136140d58216639a209"},
 };
 // Task 1B's proven avt.afs entries (files 914 + entry), the ones assigned to the slots.
-static constexpr uint32_t kProvenFirst = 373, kProvenLast = 379;
+static constexpr uint32_t kProvenFirst = 373, kProvenLast = 381;
 static constexpr uint32_t kAvtFirstFile = 914;
 // Where Task 2 mapped the chrthree files: (file, entry); the pink/orchid plan's Task 3 put pink on COS. 3 (439/440 =
 // entries 34/35) in place of h3_red's COS. 5 (443/444).
@@ -338,7 +342,7 @@ static void TestLoadAllGood() {
   CHECK(s.usable);
   CHECK(s.notes.empty());
   CheckSlots(s, {});
-  CHECK(s.Summary() == "colour costumes: 7 slots, 7 from files, 0 stand-ins");
+  CHECK(s.Summary() == "colour costumes: 9 slots, 9 from files, 0 stand-ins");
   // Every slot is a table row, in order.
   const std::vector<costumes::Extra> extras = TableExtras(s);
   CHECK(extras.size() == kSlotCount);
@@ -364,8 +368,8 @@ static void TestLoadNoFolder() {
   PrintNotes("TestLoadNoFolder", s);
   CHECK(s.usable);
   CHECK(s.notes.size() == 1);
-  CheckSlots(s, {0, 1, 2, 3, 4, 5, 6});
-  CHECK(s.Summary() == "colour costumes: 7 slots, 0 from files, 7 stand-ins");
+  CheckSlots(s, {0, 1, 2, 3, 4, 5, 6, 7, 8});
+  CHECK(s.Summary() == "colour costumes: 9 slots, 0 from files, 9 stand-ins");
   // Every slot is still listed, each overlaid with its stand-in.
   CHECK(TableExtras(s).size() == kSlotCount);
   const auto r = Replacements(s, g.guest);
@@ -382,12 +386,12 @@ static void TestLoadNoManifest() {
   CHECK(s.usable);
   CHECK(s.notes.size() == 1);
   CHECK(Contains(NoteAt(s, 0), "manifest.txt"));
-  CheckSlots(s, {0, 1, 2, 3, 4, 5, 6});
+  CheckSlots(s, {0, 1, 2, 3, 4, 5, 6, 7, 8});
   // A manifest past the size limit is unreadable too.
   WriteText(w.colours / "manifest.txt", std::string(size_t(kManifestLimit) + 1, '#'));
   const Status big = Load(TestSlots(), w.colours, w.game, g.guest);
   CHECK(big.usable && big.notes.size() == 1);
-  CheckSlots(big, {0, 1, 2, 3, 4, 5, 6});
+  CheckSlots(big, {0, 1, 2, 3, 4, 5, 6, 7, 8});
 }
 
 static void TestLoadWrongSize() {
@@ -485,7 +489,7 @@ static void TestSharedEntry() {
   const auto it = r.find("avt.afs");
   CHECK(r.size() == 1 && it != r.end());
   if (it == r.end()) return;
-  CHECK(it->second.size() == 6);
+  CHECK(it->second.size() == kSlotCount - 1);
   size_t holders = 0;
   for (const afs::Replacement& rep : it->second) {
     if (rep.entry != 374) continue;
@@ -501,7 +505,7 @@ static void TestSharedEntry() {
   const auto l = labels.find("avt.afs");
   CHECK(labels.size() == 1 && l != labels.end());
   if (l == labels.end()) return;
-  CHECK(l->second.size() == 6);
+  CHECK(l->second.size() == kSlotCount - 1);
   CHECK(l->second.count(374) && l->second.at(374) == "colour alpha_blue");
   CHECK(!l->second.count(375));
 }
@@ -546,7 +550,7 @@ static void TestReplacementsByArchive() {
     CHECK(overlay->entry_size(e) == want.size() && overlay->Read(overlay->entry_offset(e), got.data(), got.size()) &&
           got == want);
   }
-  for (uint32_t e : {0u, 372u, 380u, 699u}) {
+  for (uint32_t e : {0u, 372u, kProvenLast + 1, 699u}) {
     const uint32_t off = Get32(original, 8 + 8 * size_t(e)), size = Get32(original, 12 + 8 * size_t(e));
     std::vector<uint8_t> got(size);
     CHECK(overlay->entry_size(e) == size && overlay->Read(overlay->entry_offset(e), got.data(), got.size()) &&
@@ -598,6 +602,12 @@ static void TestAlphaRows() {
   CHECK(blue && RowIs(blue->outline, {0x3D23D70Au, 0x3D8F5C29u, 0x3ECCCCCDu, 0x41200000u}));
   CHECK(lilac && RowIs(lilac->refract, {0x3F800000u, 0x3F19999Au, 0x4019999Au, 0x3ECCCCCDu}));
   CHECK(lilac && RowIs(lilac->outline, {0x3DE147AEu, 0x3D851EB8u, 0x3ECCCCCDu, 0x41200000u}));
+  const auto light_blue = AlphaRowFor(Slot::kAlphaLightBlue);
+  const auto fallen_angel = AlphaRowFor(Slot::kAlphaFallenAngel);
+  CHECK(light_blue && light_blue->refract[0] == 0.55f && light_blue->refract[1] == 1.25f &&
+        light_blue->refract[2] == 2.35f && light_blue->outline[3] == 10.0f);
+  CHECK(fallen_angel && fallen_angel->refract[0] == 0.18f && fallen_angel->refract[1] == 0.03f &&
+        fallen_angel->refract[2] == 0.32f && fallen_angel->outline[3] == 10.0f);
   for (Slot sp : {Slot::kSpartanH3Pink, Slot::kSpartanH3Orchid, Slot::kSpartanH2Orange, Slot::kSpartanH2Cyan}) {
     CHECK(!AlphaRowFor(sp).has_value());
   }
@@ -674,8 +684,8 @@ static void TestSlotTableValues() {
 static void TestSlotTableOnImage() {
   FakeGuest g = ImageGuest();
   const SlotTable& t = Slots();
-  static const uint32_t kCatEntry[kSlotCount] = {23, 23, 23, 35, 41, 33, 43};
-  static const uint32_t kStandInEntry[kSlotCount] = {22, 22, 22, 34, 40, 32, 42};
+  static const uint32_t kCatEntry[kSlotCount] = {23, 23, 23, 35, 41, 33, 43, 23, 23};
+  static const uint32_t kStandInEntry[kSlotCount] = {22, 22, 22, 34, 40, 32, 42, 22, 22};
   for (size_t i = 0; i < kSlotCount; ++i) {
     const auto tpr = costumes::FileLocation(g.guest, t[i].tpr_file);
     const auto cat = costumes::FileLocation(g.guest, t[i].cat_file);
@@ -881,13 +891,13 @@ static void TestOldManifestBesideNewTable() {
   const Status s = Load(TestSlots(), w.colours, w.game, g.guest);
   PrintNotes("old manifest", s);
   CHECK(s.usable);
-  CHECK(s.notes.size() == 4);
+  CHECK(s.notes.size() == 6);
   CHECK(NoteAt(s, 0) == "manifest line 4 ignored (no colour slot is called spartan_h3_red)");
   CHECK(NoteAt(s, 1) == "manifest line 5 ignored (no colour slot is called spartan_h3_blue)");
   CHECK(NoteAt(s, 2) == "spartan_h3_pink: no manifest line; stand-in");
   CHECK(NoteAt(s, 3) == "spartan_h3_orchid: no manifest line; stand-in");
-  CHECK(s.Summary() == "colour costumes: 7 slots, 5 from files, 2 stand-ins");
-  CheckSlots(s, {3, 4});
+  CHECK(s.Summary() == "colour costumes: 9 slots, 5 from files, 4 stand-ins");
+  CheckSlots(s, {3, 4, 7, 8});
   // The stand-ins are the new bases' retail entries (pink: COS. 3 = entry 34, orchid: COS. 6 = entry 40), not h3_red's
   // COS. 5 (entry 38).
   CHECK(s.slots.size() == kSlotCount && Holds(s.slots[3].tpr, StandInBytes(34)) && Holds(s.slots[4].tpr, StandInBytes(40)));
@@ -1152,8 +1162,10 @@ static void TestLibraryEntries() {
   CHECK(layout.list.size() == kSlotCount && layout.refused.empty());
   const std::vector<afs::Appended> appended = layout.AppendedEntries(held);
   CHECK(appended.size() == 4 * kSlotCount);
+  static const size_t kOrderIdx[kSlotCount] = {0, 1, 2, 7, 8, 3, 4, 5, 6};
   for (size_t k = 0; k < kSlotCount && 4 * k + 3 < appended.size(); ++k) {
-    CHECK(Holds(appended[4 * k].data, k == 2 ? StandInFor(2) : ColourBytes(k)));
+    const size_t sidx = kOrderIdx[k];
+    CHECK(Holds(appended[4 * k].data, sidx == 2 ? StandInFor(2) : ColourBytes(sidx)));
     CHECK(!appended[4 * k + 1].data && !appended[4 * k + 2].data && !appended[4 * k + 3].data);
   }
   // No folder at all: every slot served by its stand-in, all seven listed and held.
@@ -1253,19 +1265,21 @@ static void TestLibraryRowsOnImage() {
     const costumes::ApplyResult r =
         costumes::Apply(g.guest, g.alloc, rows, {}, costumes::kMaxCostumesLimit, /*bounded_records=*/true);
     CHECK(r.applied.size() == kSlotCount && r.refused.empty() && r.errors.empty());
-    // As cl_base_a's game.log: Alpha #1-#3 = models 2-4 (red takes over), Spartan #7-#10 = models 8-11.
-    static const uint32_t kModel[kSlotCount] = {2, 3, 4, 8, 9, 10, 11};
-    static const uint32_t kCostume[kSlotCount] = {1, 2, 3, 7, 8, 9, 10};
+    // library::Order groups by character (16 then 18): Alpha's 8 slots (models 2-9, costumes 1-8), then Spartan's 4.
+    static const size_t kOrderIdx[kSlotCount] = {0, 1, 2, 7, 8, 3, 4, 5, 6};
+    static const uint32_t kModel[kSlotCount] = {2, 3, 4, 5, 6, 8, 9, 10, 11};
+    static const uint32_t kCostume[kSlotCount] = {1, 2, 3, 4, 5, 7, 8, 9, 10};
     for (size_t i = 0; i < kSlotCount && i < r.applied.size(); ++i) {
       const costumes::Applied& a = r.applied[i];
-      CHECK(a.label == std::string("colour ") + Slots()[i].name);
-      CHECK(a.character == Slots()[i].character && a.model == kModel[i] && a.costume == kCostume[i]);
+      const SlotDef& slot = Slots()[kOrderIdx[i]];
+      CHECK(a.label == std::string("colour ") + slot.name);
+      CHECK(a.character == slot.character && a.model == kModel[i] && a.costume == kCostume[i]);
       CHECK(a.replaced == (i == 0));
     }
     const doa4::costume_lists::Tables alpha = doa4::costume_lists::Read(g.guest, 16);
     const doa4::costume_lists::Tables spartan = doa4::costume_lists::Read(g.guest, 18);
     CHECK(g.guest.Read(alpha.list + red_index) == 2);       // COS. 2's list entry is the red model
-    CHECK(alpha.maximum == alpha_was.maximum + 2);          // blue and lilac; red adds no costume
+    CHECK(alpha.maximum == alpha_was.maximum + 4);          // four appended Alpha variants; red adds no costume
     CHECK(spartan.maximum == spartan_was.maximum + 4);
     // Red's record: the library's file number for k 0 (D2), Alpha's retail cat, no part.
     const uint32_t block = g.guest.ReadBe32(costumes::kModelTable + 8 * 16 + 4);
@@ -1274,11 +1288,11 @@ static void TestLibraryRowsOnImage() {
     CHECK(be16(block + 8 * 2 + 4) == 0xFFFF && be16(block + 8 * 2 + 6) == 0xFFFF);
     // Every Applied maps back to its row (the routing the lobby keys its lines on), each a builtin entry.
     const std::vector<size_t> at = AppliedRows(rows, r.applied);
-    CHECK((at == std::vector<size_t>{0, 1, 2, 3, 4, 5, 6}));
+    CHECK((at == std::vector<size_t>{0, 1, 2, 3, 4, 5, 6, 7, 8}));
     for (const size_t k : at) CHECK(k < layout.list.size() && layout.list[k].costume.source.empty());
   }
   {
-    // One library costume of Alpha's (her own head, so no head list is read): it follows her three slots (D1).
+    // One library costume of Alpha's (her own head, so no head list is read): it follows her eight slots (D1).
     library::Checked mine;
     mine.costume.character = 16;
     mine.costume.head = library::kOwnHead;
@@ -1291,9 +1305,11 @@ static void TestLibraryRowsOnImage() {
     mine.costume.identity = library::Identity(mine.costume);
     const library::Layout layout = library::Order(LibraryEntries(colours), {mine});
     CHECK(layout.list.size() == kSlotCount + 1 && layout.refused.empty());
-    static const char* kOrder[kSlotCount + 1] = {"colour alpha_red", "colour alpha_blue", "colour alpha_lilac", "lib_alpha",
-                                                 "colour spartan_h3_pink", "colour spartan_h3_orchid",
-                                                 "colour spartan_h2_orange", "colour spartan_h2_cyan"};
+    static const char* kOrder[kSlotCount + 1] = {
+        "colour alpha_red",        "colour alpha_blue",      "colour alpha_lilac",
+        "colour alpha_light_blue", "colour alpha_fallen_angel", "lib_alpha",
+        "colour spartan_h3_pink",  "colour spartan_h3_orchid", "colour spartan_h2_orange",
+        "colour spartan_h2_cyan"};
     for (size_t k = 0; k < layout.list.size() && k < kSlotCount + 1; ++k) CHECK(layout.list[k].costume.label == kOrder[k]);
     const std::vector<costumes::Extra> rows = layout.TableRows({});
     FakeGuest g = ImageGuest();
@@ -1301,12 +1317,12 @@ static void TestLibraryRowsOnImage() {
         costumes::Apply(g.guest, g.alloc, rows, {}, costumes::kMaxCostumesLimit, /*bounded_records=*/true);
     CHECK(r.applied.size() == kSlotCount + 1 && r.refused.empty());
     if (r.applied.size() == kSlotCount + 1) {
-      CHECK(r.applied[3].label == "lib_alpha" && r.applied[3].costume == 4 && r.applied[3].model == 5);
+      CHECK(r.applied[5].label == "lib_alpha" && r.applied[5].costume == 6 && r.applied[5].model == 7);
       CHECK(r.applied[0].replaced && r.applied[0].model == 2);
     }
-    CHECK(doa4::costume_lists::Read(g.guest, 16).maximum == alpha_was.maximum + 3);
+    CHECK(doa4::costume_lists::Read(g.guest, 16).maximum == alpha_was.maximum + 5);
     const std::vector<size_t> at = AppliedRows(rows, r.applied);
-    CHECK((at == std::vector<size_t>{0, 1, 2, 3, 4, 5, 6, 7}));
+    CHECK((at == std::vector<size_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
     size_t builtin = 0;
     for (const size_t k : at) builtin += k < layout.list.size() && layout.list[k].costume.source.empty() ? 1 : 0;
     CHECK(builtin == kSlotCount);
@@ -1632,7 +1648,7 @@ static void RemoveFiles(const World& w, std::initializer_list<size_t> slots) {
   for (size_t i : slots) removed += fs::remove(w.File(i)) ? 1 : 0;
   CHECK(removed == slots.size());
 }
-static void RemoveAllFiles(const World& w) { RemoveFiles(w, {0, 1, 2, 3, 4, 5, 6}); }
+static void RemoveAllFiles(const World& w) { RemoveFiles(w, {0, 1, 2, 3, 4, 5, 6, 7, 8}); }
 static HANDLE Hold(const fs::path& p, DWORD share) {
   const HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   CHECK(h != INVALID_HANDLE_VALUE);
@@ -2003,14 +2019,14 @@ static void TestAllGoodTouchesNothing() {
     CheckSlots(s, {});
   }
   const std::map<std::string, FileState> before = Snapshot(w.colours);
-  CHECK(before.size() == 9);
+  CHECK(before.size() == kSlotCount + 2);
   Gen gen;
   std::vector<size_t> starts;
   const MakeOptions o = Opt(gen, &starts);
   const MakeReport r = RunMake(w, g, o);
   PrintMake("TestAllGoodTouchesNothing", r);
   const std::map<std::string, FileState> after = Snapshot(w.colours);
-  CHECK(r.good == 7 && r.made == 0 && r.not_made == 0);  // it looked: seven good
+  CHECK(r.good == kSlotCount && r.made == 0 && r.not_made == 0);  // it looked: all good
   CHECK(r.notes.empty());
   CHECK(after == before);  // the file list, every file's bytes, every write time
   CHECK(after.count("alpha_red.tpr.x.tmp") == 1);
@@ -2031,14 +2047,14 @@ static void TestMakesAllFromEmpty() {
     const MakeOptions o = Opt(gen, &starts);
     const MakeReport r = RunMake(w, g, o);
     PrintMake("TestMakesAllFromEmpty", r);
-    CHECK(r.good == 0 && r.made == 7 && r.not_made == 0);
+    CHECK(r.good == 0 && r.made == kSlotCount && r.not_made == 0);
     CHECK(r.notes.empty());
-    CHECK(starts.size() == 1 && starts[0] == 7);
+    CHECK(starts.size() == 1 && starts[0] == kSlotCount);
     for (size_t i = 0; i < kSlotCount; ++i) {
       CHECK(ReadAll(w.File(i)) == ColourBytes(i));
       CHECK(gen.Calls(i) == 1);
     }
-    CHECK(Snapshot(w.colours).size() == 8);  // seven files and the manifest
+    CHECK(Snapshot(w.colours).size() == kSlotCount + 1);  // all files and the manifest
     CHECK(TmpCount(w.colours) == 0);
     bool shape = false;
     const std::vector<std::string> lines = ManifestBody(w.colours, &shape);
@@ -2047,7 +2063,7 @@ static void TestMakesAllFromEmpty() {
     const Status s = Load(TestSlots(), w.colours, w.game, g.guest);  // the production reader of the manifest
     CHECK(s.usable && s.notes.empty());
     CheckSlots(s, {});
-    CHECK(s.Summary() == "colour costumes: 7 slots, 7 from files, 0 stand-ins");
+    CHECK(s.Summary() == "colour costumes: 9 slots, 9 from files, 0 stand-ins");
   }
   {
     // A temp_tag that is not "digits and '-' only" cannot take a write out of the folder.
@@ -2058,10 +2074,10 @@ static void TestMakesAllFromEmpty() {
     MakeOptions o = Opt(gen);
     o.temp_tag = "..\\..\\x/9-1";
     const MakeReport r = RunMake(w, g, o);
-    CHECK(r.good == 0 && r.made == 7 && r.not_made == 0);
+    CHECK(r.good == 0 && r.made == kSlotCount && r.not_made == 0);
     CHECK(Snapshot(w.root).size() == 2);  // game and colour_costumes: nothing beside them
     CHECK(Snapshot(w.game) == game_before);
-    CHECK(Snapshot(w.colours).size() == 8 && TmpCount(w.colours) == 0);
+    CHECK(Snapshot(w.colours).size() == kSlotCount + 1 && TmpCount(w.colours) == 0);
   }
 }
 
@@ -2077,7 +2093,7 @@ static void TestMakesOnlyMissing() {
   const MakeReport r = RunMake(w, g, o);
   PrintMake("TestMakesOnlyMissing", r);
   const std::map<std::string, FileState> after = Snapshot(w.colours);
-  CHECK(r.good == 5 && r.made == 2 && r.not_made == 0);
+  CHECK(r.good == kSlotCount - 2 && r.made == 2 && r.not_made == 0);
   CHECK(r.notes.empty());
   CHECK(starts.size() == 1 && starts[0] == 2);
   for (size_t i = 0; i < kSlotCount; ++i) {
@@ -2107,7 +2123,7 @@ static void TestWrongFileRemade() {
   const MakeOptions o = Opt(gen, &starts);
   const MakeReport r = RunMake(w, g, o);
   PrintMake("TestWrongFileRemade", r);
-  CHECK(r.good == 5 && r.made == 2 && r.not_made == 0);
+  CHECK(r.good == kSlotCount - 2 && r.made == 2 && r.not_made == 0);
   CHECK(r.notes.empty());
   CHECK(starts.size() == 1 && starts[0] == 2);
   CHECK(gen.Calls(2) == 1 && gen.Calls(4) == 1 && gen.Total() == 2);
@@ -2138,7 +2154,7 @@ static void TestCrashLeftoverIgnored() {
   const MakeOptions o = Opt(gen);
   const MakeReport r = RunMake(w, g, o);
   PrintMake("TestCrashLeftoverIgnored", r);
-  CHECK(r.good == 6 && r.made == 1 && r.not_made == 0);
+  CHECK(r.good == kSlotCount - 1 && r.made == 1 && r.not_made == 0);
   CHECK(r.notes.empty());
   CHECK(gen.Calls(2) == 1 && gen.Total() == 1);  // the slot was made from its source,
   CHECK(ReadAll(w.File(2)) == ColourBytes(2));   // not taken from the leftover
@@ -2167,7 +2183,7 @@ static void TestFileWithoutLineAdopted() {
   const MakeReport r = RunMake(w, g, o);
   PrintMake("TestFileWithoutLineAdopted", r);
   const std::map<std::string, FileState> after = Snapshot(w.colours);
-  CHECK(r.good == 7 && r.made == 0 && r.not_made == 0);
+  CHECK(r.good == kSlotCount && r.made == 0 && r.not_made == 0);
   CHECK(r.notes.empty());
   CHECK(gen.Total() == 0);
   CHECK(starts.empty());
@@ -2195,16 +2211,16 @@ static void TestSourceWrongHash() {
   const MakeOptions o = Opt(gen);
   const MakeReport r = RunMake(w, g, o);
   PrintMake("TestSourceWrongHash", r);
-  CHECK(r.good == 0 && r.made == 6 && r.not_made == 1);
+  CHECK(r.good == 0 && r.made == kSlotCount - 1 && r.not_made == 1);
   CHECK(r.notes.size() == 1 && Cause(r, 3) == "source differs");
   CHECK(gen.Calls(3) == 0);  // a source that differs is never passed to the generator
-  CHECK(gen.Total() == 6);
+  CHECK(gen.Total() == int(kSlotCount - 1));
   CHECK(!fs::exists(w.File(3)));
-  CHECK(GoodFiles(w) == 6);
+  CHECK(GoodFiles(w) == kSlotCount - 1);
   const Status s = Load(TestSlots(), w.colours, w.game, g.guest);
   CHECK(s.usable);
   CHECK(s.slots.size() == kSlotCount && s.slots[3].stand_in && Holds(s.slots[3].tpr, other));
-  CHECK(s.Summary() == "colour costumes: 7 slots, 6 from files, 1 stand-ins");
+  CHECK(s.Summary() == "colour costumes: 9 slots, 8 from files, 1 stand-ins");
 }
 
 static void TestSourceWrongSize() {
@@ -2220,9 +2236,9 @@ static void TestSourceWrongSize() {
     const MakeOptions o = Opt(gen);
     const MakeReport r = RunMake(w, g, o);
     PrintMake("TestSourceWrongSize", r);
-    CHECK(r.good == 0 && r.made == 6 && r.not_made == 1);
+    CHECK(r.good == 0 && r.made == kSlotCount - 1 && r.not_made == 1);
     CHECK(r.notes.size() == 1 && Cause(r, 3) == "source differs");
-    CHECK(gen.Calls(3) == 0 && gen.Total() == 6);
+    CHECK(gen.Calls(3) == 0 && gen.Total() == int(kSlotCount - 1));
     const Status s = Load(TestSlots(), w.colours, w.game, g.guest);
     CHECK(!s.usable);  // the slot has no file and its stand-in is of another size
     CHECK(NotesNaming(s, "its stand-in is") == 1);
@@ -2236,8 +2252,8 @@ static void TestSourceWrongSize() {
     Gen gen;
     const MakeOptions o = Opt(gen);
     const MakeReport r = RunMake(w, g, o, TestSlots(), d);
-    CHECK(r.good == 0 && r.made == 6 && r.not_made == 1 && Cause(r, 5) == "source differs");
-    CHECK(gen.Calls(5) == 0 && gen.Total() == 6);
+    CHECK(r.good == 0 && r.made == kSlotCount - 1 && r.not_made == 1 && Cause(r, 5) == "source differs");
+    CHECK(gen.Calls(5) == 0 && gen.Total() == int(kSlotCount - 1));
   }
 }
 
@@ -2252,9 +2268,9 @@ static void TestSourceMissing() {
     const MakeOptions o = Opt(gen);
     const MakeReport r = RunMake(w, g, o);
     PrintMake("TestSourceMissing (a)", r);
-    CHECK(r.good == 0 && r.made == 5 && r.not_made == 2);
+    CHECK(r.good == 0 && r.made == kSlotCount - 2 && r.not_made == 2);
     CHECK(r.notes.size() == 2 && Cause(r, 4) == "source missing" && Cause(r, 6) == "source missing");
-    CHECK(gen.Calls(4) == 0 && gen.Calls(6) == 0 && gen.Total() == 5);
+    CHECK(gen.Calls(4) == 0 && gen.Calls(6) == 0 && gen.Total() == int(kSlotCount - 2));
     const Status s = Load(TestSlots(), w.colours, w.game, g.guest);
     CHECK(!s.usable);
   }
@@ -2266,10 +2282,10 @@ static void TestSourceMissing() {
     const MakeOptions o = Opt(gen);
     const MakeReport r = RunMake(w, g, o);
     PrintMake("TestSourceMissing (b)", r);
-    CHECK(r.good == 0 && r.made == 0 && r.not_made == 7);
+    CHECK(r.good == 0 && r.made == 0 && r.not_made == kSlotCount);
     size_t missing = 0;
     for (size_t i = 0; i < kSlotCount; ++i) missing += Cause(r, i) == "source missing" ? 1 : 0;
-    CHECK(r.notes.size() == 7 && missing == 7);
+    CHECK(r.notes.size() == kSlotCount && missing == kSlotCount);
     CHECK(gen.Total() == 0);
     CHECK(GoodFiles(w) == 0 && TmpCount(w.colours) == 0);
     const Status s = Load(TestSlots(), w.colours, w.game, g.guest);
@@ -2284,8 +2300,8 @@ static void TestSourceMissing() {
     Gen gen;
     const MakeOptions o = Opt(gen);
     const MakeReport r = RunMake(w, g, o, TestSlots(), d);
-    CHECK(r.good == 0 && r.made == 6 && r.not_made == 1 && Cause(r, 2) == "source missing");
-    CHECK(gen.Calls(2) == 0 && gen.Total() == 6);
+    CHECK(r.good == 0 && r.made == kSlotCount - 1 && r.not_made == 1 && Cause(r, 2) == "source missing");
+    CHECK(gen.Calls(2) == 0 && gen.Total() == int(kSlotCount - 1));
   }
 }
 
@@ -2305,14 +2321,14 @@ static void TestMadeFileFailsHashNotWritten() {
     const MakeOptions o = Opt(gen);
     const MakeReport r = RunMake(w, g, o);
     PrintMake("TestMadeFileFailsHashNotWritten", r);
-    CHECK(r.good == 0 && r.made == 5 && r.not_made == 2);
+    CHECK(r.good == 0 && r.made == kSlotCount - 2 && r.not_made == 2);
     CHECK(r.notes.size() == 2 && Cause(r, 1) == "made file fails its check" && Cause(r, 5) == "made file fails its check");
     CHECK(!fs::exists(w.File(1)) && !fs::exists(w.File(5)));
     CHECK(TmpCount(w.colours) == 0);
-    CHECK(Snapshot(w.colours).size() == 6);  // five files and the manifest
+    CHECK(Snapshot(w.colours).size() == kSlotCount - 1);  // made files and the manifest
     bool shape = false;
     const std::vector<std::string> lines = ManifestBody(w.colours, &shape);
-    CHECK(shape && lines.size() == 5);
+    CHECK(shape && lines.size() == kSlotCount - 2);
   }
   {
     // The size is checked on its own, not only through the SHA-1: the table's size one more than the made bytes.
@@ -2324,7 +2340,7 @@ static void TestMadeFileFailsHashNotWritten() {
     const MakeOptions o = Opt(gen);
     const MakeReport r = RunMake(w, g, o, t);
     PrintMake("TestMadeFileFailsHashNotWritten (size)", r);
-    CHECK(r.good == 6 && r.made == 0 && r.not_made == 1);
+    CHECK(r.good == kSlotCount - 1 && r.made == 0 && r.not_made == 1);
     CHECK(Cause(r, 4) == "made file fails its check");
     CHECK(gen.Calls(4) == 1);  // it was made, then refused
     CHECK(Kept(before, Snapshot(w.colours), SlotName(4) + ".tpr"));
@@ -2347,7 +2363,7 @@ static void TestGeneratorRefuses() {
   const MakeOptions o = Opt(gen, &starts);
   const MakeReport r = RunMake(w, g, o);
   PrintMake("TestGeneratorRefuses", r);
-  CHECK(r.good == 5 && r.made == 1 && r.not_made == 1);
+  CHECK(r.good == kSlotCount - 2 && r.made == 1 && r.not_made == 1);
   CHECK(r.notes.size() == 1 && Cause(r, 3) == "generator: texture 11: format 20\\x01 not DXT1");
   CHECK(starts.size() == 1 && starts[0] == 2);
   CHECK(!fs::exists(w.File(3)) && ReadAll(w.File(0)) == ColourBytes(0));
@@ -2368,7 +2384,7 @@ static void TestGeneratorThrows() {
     o.threads = threads;
     const MakeReport r = RunMake(w, g, o);
     PrintMake("TestGeneratorThrows", r);
-    CHECK(r.good == 0 && r.made == 5 && r.not_made == 2);
+    CHECK(r.good == 0 && r.made == kSlotCount - 2 && r.not_made == 2);
     CHECK(r.notes.size() == 2 && Cause(r, 2) == "generator: boom 7");
     CHECK(StartsWith(Cause(r, 5), "generator: "));
     CHECK(!fs::exists(w.File(2)) && !fs::exists(w.File(5)));
@@ -2396,7 +2412,7 @@ static void TestNoSpace() {
     };
     const MakeReport r = RunMake(w, g, o);
     PrintMake("TestNoSpace (under)", r);
-    CHECK(r.good == 6 && r.made == 0 && r.not_made == 1);
+    CHECK(r.good == kSlotCount - 1 && r.made == 0 && r.not_made == 1);
     CHECK(r.notes.size() == 1 && Cause(r, 4) == "no space");
     CHECK(gen.Total() == 0);
     CHECK(!fs::exists(w.File(4)));
@@ -2410,12 +2426,12 @@ static void TestNoSpace() {
     MakeOptions o = Opt(gen);
     o.free_bytes = [&](const fs::path&) { return size4 + 65536; };
     const MakeReport r = RunMake(w, g, o);
-    CHECK(r.good == 6 && r.made == 1 && r.not_made == 0);
+    CHECK(r.good == kSlotCount - 1 && r.made == 1 && r.not_made == 0);
     CHECK(r.notes.empty());
     CHECK(ReadAll(w.File(4)) == ColourBytes(4));
   }
   {
-    // Cumulative: all seven missing and room for exactly the first two (each alone would fit).
+    // Cumulative: all missing and room for exactly the first two (each alone would fit).
     World w;
     RemoveAllFiles(w);
     Gen gen;
@@ -2428,10 +2444,10 @@ static void TestNoSpace() {
     };
     const MakeReport r = RunMake(w, g, o);
     PrintMake("TestNoSpace (cumulative)", r);
-    CHECK(r.good == 0 && r.made == 2 && r.not_made == 5);
+    CHECK(r.good == 0 && r.made == 2 && r.not_made == kSlotCount - 2);
     size_t refused = 0;
     for (size_t i = 2; i < kSlotCount; ++i) refused += Cause(r, i) == "no space" ? 1 : 0;
-    CHECK(r.notes.size() == 5 && refused == 5);
+    CHECK(r.notes.size() == kSlotCount - 2 && refused == kSlotCount - 2);
     CHECK(gen.Calls(0) == 1 && gen.Calls(1) == 1 && gen.Total() == 2);
     CHECK(asked == 1);  // the free space is read once a call
     CHECK(ReadAll(w.File(0)) == ColourBytes(0) && ReadAll(w.File(1)) == ColourBytes(1));
@@ -2451,14 +2467,14 @@ static void TestFolderIsAFile() {
   const MakeOptions o = Opt(gen);
   const MakeReport r = RunMake(w, g, o);
   PrintMake("TestFolderIsAFile", r);
-  CHECK(r.good == 0 && r.made == 0 && r.not_made == 7);
+  CHECK(r.good == 0 && r.made == 0 && r.not_made == kSlotCount);
   size_t cannot = 0;
   for (size_t i = 0; i < kSlotCount; ++i) cannot += StartsWith(Cause(r, i), "cannot write: ") ? 1 : 0;
-  CHECK(cannot == 7);
+  CHECK(cannot == kSlotCount);
   CHECK(ReadAll(w.colours) == junk);
   const Status s = Load(TestSlots(), w.colours, w.game, g.guest);
   CHECK(s.usable);
-  CheckSlots(s, {0, 1, 2, 3, 4, 5, 6});
+  CheckSlots(s, {0, 1, 2, 3, 4, 5, 6, 7, 8});
 }
 
 // The target is a WRONG file that another program holds open without delete sharing: the rename is refused, the slot is
@@ -2477,14 +2493,14 @@ static void TestTargetHeldOpen() {
     const MakeOptions o = Opt(gen);
     const MakeReport r = RunMake(w, g, o);
     PrintMake("TestTargetHeldOpen", r);
-    CHECK(r.good == 6 && r.made == 0 && r.not_made == 1);
+    CHECK(r.good == kSlotCount - 1 && r.made == 0 && r.not_made == 1);
     CHECK(r.notes.size() == 1 && StartsWith(Cause(r, 3), "cannot write: "));
     CHECK(gen.Calls(3) == 1);  // it was made: only the write failed
     CHECK(TmpCount(w.colours) == 0);
     CHECK(ReadAll(w.File(3)) == wrong);
     bool shape = false;
     const std::vector<std::string> lines = ManifestBody(w.colours, &shape);
-    CHECK(shape && lines.size() == 6);  // one line per slot good on disk
+    CHECK(shape && lines.size() == kSlotCount - 1);  // one line per slot good on disk
     Release(held);
   }
 }
@@ -2508,7 +2524,7 @@ static void TestRenameOntoHeldGoodFile() {
   const MakeReport r = RunMake(w, g, o);
   PrintMake("TestRenameOntoHeldGoodFile", r);
   CHECK(held != INVALID_HANDLE_VALUE);  // precondition: the target was held when the rename came
-  CHECK(r.good == 7 && r.made == 0 && r.not_made == 0);
+  CHECK(r.good == kSlotCount && r.made == 0 && r.not_made == 0);
   CHECK(r.notes.empty());
   CHECK(gen.Calls(3) == 1);
   CHECK(TmpCount(w.colours) == 0);
@@ -2529,7 +2545,7 @@ static void TestManifestWriteFails() {
   const MakeOptions o = Opt(gen);
   const MakeReport r = RunMake(w, g, o);
   PrintMake("TestManifestWriteFails", r);
-  CHECK(r.good == 0 && r.made == 7 && r.not_made == 0);  // the made slots still count as made
+  CHECK(r.good == 0 && r.made == kSlotCount && r.not_made == 0);  // the made slots still count as made
   CHECK(r.notes.size() == 1 && StartsWith(RNote(r, 0), "manifest: cannot write: "));
   // WHICH refusal: the manifest could be read again (the hold shares reading) and the write was tried and refused, so
   // the note carries the system's text. Excludes: the re-read judged unreadable (kManifestUnreadableNote, the rule of
@@ -2538,11 +2554,11 @@ static void TestManifestWriteFails() {
   CHECK(RNote(r, 0) != kManifestUnreadableNote);
   CHECK(Text(w.colours / "manifest.txt") == "# held\n");
   CHECK(TmpCount(w.colours) == 0);
-  CHECK(GoodFiles(w) == 7);
+  CHECK(GoodFiles(w) == kSlotCount);
   {
     const Status s = Load(TestSlots(), w.colours, w.game, g.guest);  // the manifest names nothing: Load is as before
     CHECK(s.usable);
-    CheckSlots(s, {0, 1, 2, 3, 4, 5, 6});
+    CheckSlots(s, {0, 1, 2, 3, 4, 5, 6, 7, 8});
   }
   Release(held);
   Gen gen2;
@@ -2550,7 +2566,7 @@ static void TestManifestWriteFails() {
   const MakeOptions o2 = Opt(gen2, &starts2);
   const MakeReport r2 = RunMake(w, g, o2);
   PrintMake("TestManifestWriteFails (second call)", r2);
-  CHECK(r2.good == 7 && r2.made == 0 && r2.not_made == 0);  // all seven adopted
+  CHECK(r2.good == kSlotCount && r2.made == 0 && r2.not_made == 0);  // all adopted
   CHECK(r2.notes.empty());
   CHECK(gen2.Total() == 0);
   CHECK(starts2.empty());
@@ -2562,7 +2578,7 @@ static void TestManifestWriteFails() {
   CheckSlots(s, {});
 }
 
-// Nothing escapes MakeMissing (RunMake's own check). A throwing free_bytes stops the call: seven "not attempted" notes
+// Nothing escapes MakeMissing (RunMake's own check). A throwing free_bytes stops the call: "not attempted" notes
 // and the thrown text; a throwing on_start does not stop it. Load afterwards is as it would have been.
 static void TestNothingEscapes() {
   std::printf("-- TestNothingEscapes\n");
@@ -2580,29 +2596,28 @@ static void TestNothingEscapes() {
     std::vector<std::string> want;
     for (size_t i = 0; i < kSlotCount; ++i) want.push_back(SlotName(i) + ": not attempted: the call stopped first");
     want.push_back("stopped: space boom");
-    CHECK(r.good == 0 && r.made == 0 && r.not_made == 7);
+    CHECK(r.good == 0 && r.made == 0 && r.not_made == kSlotCount);
     CHECK(r.notes == want);
     CHECK(gen.Total() == 0);
     const Status s = Load(TestSlots(), w.colours, w.game, g.guest);
     CHECK(s.usable && s.slots.size() == kSlotCount);
   }
   {
-    // The same stop with five slots good on disk and two missing: the five stay good, and only the two undecided
-    // slots are "not attempted", in the table's order. Excludes: a stop that forgets what was already decided (seven
-    // not made, or good 0), a note for a good slot, and the two notes in another order.
+    // The same stop with two missing: the good stay good, and only the two undecided
+    // slots are "not attempted", in the table's order.
     World w;
     RemoveFiles(w, {1, 5});
     Gen gen;
     MakeOptions o = Opt(gen);
     o.free_bytes = [](const fs::path&) -> uint64_t { throw std::runtime_error("space boom"); };
     const MakeReport r = RunMake(w, g, o);
-    PrintMake("TestNothingEscapes (free_bytes, five good)", r);
+    PrintMake("TestNothingEscapes (free_bytes, two missing)", r);
     const std::vector<std::string> want = {SlotName(1) + ": not attempted: the call stopped first",
                                            SlotName(5) + ": not attempted: the call stopped first", "stopped: space boom"};
-    CHECK(r.good == 5 && r.made == 0 && r.not_made == 2);
+    CHECK(r.good == kSlotCount - 2 && r.made == 0 && r.not_made == 2);
     CHECK(r.notes == want);
     CHECK(gen.Total() == 0);
-    CHECK(GoodFiles(w) == 5 && !fs::exists(w.File(1)) && !fs::exists(w.File(5)));
+    CHECK(GoodFiles(w) == kSlotCount - 2 && !fs::exists(w.File(1)) && !fs::exists(w.File(5)));
     const Status s = Load(TestSlots(), w.colours, w.game, g.guest);
     CHECK(s.usable);
     CheckSlots(s, {1, 5});
@@ -2616,9 +2631,9 @@ static void TestNothingEscapes() {
     o.on_start = [](size_t) { throw std::runtime_error("start boom"); };
     const MakeReport r = RunMake(w, g, o);
     PrintMake("TestNothingEscapes (on_start)", r);
-    CHECK(r.good == 0 && r.made == 7 && r.not_made == 0);
+    CHECK(r.good == 0 && r.made == kSlotCount && r.not_made == 0);
     CHECK(r.notes == std::vector<std::string>{"on_start: start boom"});
-    CHECK(GoodFiles(w) == 7);
+    CHECK(GoodFiles(w) == kSlotCount);
     const Status s = Load(TestSlots(), w.colours, w.game, g.guest);
     CHECK(s.usable && s.slots.size() == kSlotCount && s.notes.empty());
   }
@@ -2630,7 +2645,7 @@ static void TestNothingEscapes() {
     o.on_start = [](size_t) { throw 7; };  // not a std::exception: no text to carry
     const MakeReport r = RunMake(w, g, o);
     PrintMake("TestNothingEscapes (on_start, an int)", r);
-    CHECK(r.good == 0 && r.made == 7 && r.not_made == 0);
+    CHECK(r.good == 0 && r.made == kSlotCount && r.not_made == 0);
     CHECK(r.notes.size() == 1 && StartsWith(RNote(r, 0), "on_start: "));
     const Status s = Load(TestSlots(), w.colours, w.game, g.guest);
     CHECK(s.usable && s.slots.size() == kSlotCount && s.notes.empty());
@@ -2670,7 +2685,7 @@ static void TestManifestRereadFails() {
     PrintMake("TestManifestRereadFails", r);
     CHECK(held != INVALID_HANDLE_VALUE);  // precondition: the manifest was held when it was read again
     Release(held);
-    CHECK(r.good == 5 && r.made == 2 && r.not_made == 0);  // the two made files still count as made
+    CHECK(r.good == kSlotCount - 2 && r.made == 2 && r.not_made == 0);  // the two made files still count as made
     CHECK(r.notes == std::vector<std::string>{"manifest: cannot write: the current one cannot be read"});
     CHECK(Text(w.colours / "manifest.txt") == start_text);
     CHECK(Contains(Text(w.colours / "manifest.txt"), "alpha_red custom_red.tpr\n"));
@@ -2678,13 +2693,13 @@ static void TestManifestRereadFails() {
     CHECK(TmpCount(w.colours) == 0);
   }
   {
-    // Control: the same world without the hold: a manifest of seven lines that still names custom_red.tpr.
+    // Control: the same world without the hold: a manifest of all lines that still names custom_red.tpr.
     World w;
     arrange(w);
     Gen gen;
     const MakeOptions o = Opt(gen);
     const MakeReport r = RunMake(w, g, o);
-    CHECK(r.good == 5 && r.made == 2 && r.not_made == 0 && r.notes.empty());
+    CHECK(r.good == kSlotCount - 2 && r.made == 2 && r.not_made == 0 && r.notes.empty());
     std::vector<std::string> want = StdLines();
     want[0] = "alpha_red custom_red.tpr";
     bool shape = false;
@@ -2718,7 +2733,7 @@ static void TestGoodSlotLosesItsFile() {
       want_lines.erase(want_lines.begin() + 2);
     }
     CHECK(fs::exists(w.File(2)) == !lose);                 // precondition: the file went only in the first pass
-    CHECK(r.good == 6 && r.made == 1 && r.not_made == 0);  // the counts are as they were
+    CHECK(r.good == kSlotCount - 1 && r.made == 1 && r.not_made == 0);  // the counts are as they were
     CHECK(r.notes == want_notes);
     bool shape = false;
     const std::vector<std::string> lines = ManifestBody(w.colours, &shape);
@@ -2741,7 +2756,7 @@ static void TestGoodSlotLosesItsFile() {
     Gen unused;
     MakeOptions o = Opt(unused);
     o.generate = [&made](std::string_view, std::span<const uint8_t> source, std::string* why) -> Made {
-      for (size_t i = 3; i < kSlotCount; ++i) {  // the four sources differ in size: the source tells the slot
+      for (size_t i = 3; i < 7; ++i) {  // the four Spartan sources differ in size: the source tells the slot
         const std::vector<uint8_t> want = StandInFor(i);
         if (source.size() == want.size() && std::equal(source.begin(), source.end(), want.begin())) {
           ++made[i];
@@ -2753,18 +2768,19 @@ static void TestGoodSlotLosesItsFile() {
     };
     const MakeReport r = RunMake(w, g, o, table);
     PrintMake("TestGoodSlotLosesItsFile (made slots)", r);
-    CHECK((made == std::array<int, kSlotCount>{0, 0, 0, 1, 1, 1, 1}));  // precondition: each of the four was made once
+    CHECK((made == std::array<int, kSlotCount>{0, 0, 0, 1, 1, 1, 1, 0, 0}));  // precondition: each of the four was made once
     // precondition: the shared files hold the later slots' bytes, which the earlier slots' checks refuse
     CHECK(ReadAll(w.File(3)) == ColourBytes(5) && ReadAll(w.File(4)) == ColourBytes(6));
     CHECK(ColourBytes(5).size() != ColourBytes(3).size() && ColourBytes(6).size() != ColourBytes(4).size());
-    CHECK(r.good == 3 && r.made == 4 && r.not_made == 0);  // the counts are as they were when each was written
+    CHECK(r.good == kSlotCount - 4 && r.made == 4 && r.not_made == 0);  // the counts are as they were when each was written
     const std::vector<std::string> want_notes = {"manifest: " + SlotName(3) + " not listed",
                                                  "manifest: " + SlotName(4) + " not listed"};
     CHECK(r.notes == want_notes);
     CHECK(SlotName(4) < SlotName(3));  // precondition: the table's order is not the names' order
-    const std::vector<std::string> want_lines = {SlotName(0) + " " + SlotName(0) + ".tpr", SlotName(1) + " " + SlotName(1) + ".tpr",
-                                                 SlotName(2) + " " + SlotName(2) + ".tpr", SlotName(3) + " " + SlotName(3) + ".tpr",
-                                                 SlotName(4) + " " + SlotName(4) + ".tpr"};
+    std::vector<std::string> want_lines = {SlotName(0) + " " + SlotName(0) + ".tpr", SlotName(1) + " " + SlotName(1) + ".tpr",
+                                           SlotName(2) + " " + SlotName(2) + ".tpr", SlotName(3) + " " + SlotName(3) + ".tpr",
+                                           SlotName(4) + " " + SlotName(4) + ".tpr"};
+    for (size_t i = 7; i < kSlotCount; ++i) want_lines.push_back(SlotName(i) + " " + SlotName(i) + ".tpr");
     bool shape = false;
     const std::vector<std::string> lines = ManifestBody(w.colours, &shape);
     CHECK(shape && lines == want_lines);  // the two shared names are listed once each, for slots 5 and 6
@@ -2794,7 +2810,7 @@ static void TestLineNamesFailingFileButDefaultIsGood() {
     const MakeReport r = RunMake(w, g, o);
     PrintMake("TestLineNamesFailingFileButDefaultIsGood", r);
     const std::map<std::string, FileState> after = Snapshot(w.colours);
-    CHECK(r.good == 7 && r.made == 0 && r.not_made == 0);
+    CHECK(r.good == kSlotCount && r.made == 0 && r.not_made == 0);
     CHECK(r.notes.empty());
     CHECK(gen.Total() == 0);
     CHECK(starts.empty());
@@ -2825,7 +2841,7 @@ static void TestTempTagNamesTheTemporary() {
   o.temp_tag = "31-7";
   const MakeReport r = RunMake(w, g, o);
   PrintMake("TestTempTagNamesTheTemporary", r);
-  CHECK(r.good == 5 && r.made == 1 && r.not_made == 1);
+  CHECK(r.good == kSlotCount - 2 && r.made == 1 && r.not_made == 1);
   CHECK(r.notes.size() == 1 && StartsWith(Cause(r, 1), "cannot write: "));
   CHECK(gen.Calls(1) == 1);  // it was made: only its temporary could not be written
   CHECK(!fs::exists(w.File(1)));
@@ -2836,7 +2852,7 @@ static void TestTempTagNamesTheTemporary() {
   o2.temp_tag = "31-8";
   const MakeReport r2 = RunMake(w, g, o2);
   PrintMake("TestTempTagNamesTheTemporary (another tag)", r2);
-  CHECK(r2.good == 6 && r2.made == 1 && r2.not_made == 0 && r2.notes.empty());
+  CHECK(r2.good == kSlotCount - 1 && r2.made == 1 && r2.not_made == 0 && r2.notes.empty());
   CHECK(ReadAll(w.File(1)) == ColourBytes(1));
   CHECK(fs::is_directory(planted) && ReadAll(planted / "keep.bin") == junk);
 }
@@ -2922,7 +2938,7 @@ static void TestTwoMakersOneFolder() {
     CHECK(SlotNotes(reports[m]) == reports[m].not_made);  // RunMake's check, for these calls made outside it
   }
   // The folder's outcome is strict whatever each maker reported: seven good files, no temporary, the standard lines.
-  CHECK(GoodFiles(w) == 7);
+  CHECK(GoodFiles(w) == kSlotCount);
   CHECK(TmpCount(w.colours) == 0);
   bool shape = false;
   const std::vector<std::string> lines = ManifestBody(w.colours, &shape);
@@ -2951,7 +2967,7 @@ static void TestThreadsSameResult() {
     std::mutex m;
     std::vector<size_t> order;
     gen.post = [&](size_t i, Made& result, std::string* why) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(20 * (7 - int(i))));
+      std::this_thread::sleep_for(std::chrono::milliseconds(20 * (int(kSlotCount) - int(i))));
       if (i == 0 || i == 2) {
         result.reset();
         if (why) *why = "refused " + std::to_string(i);
@@ -2975,9 +2991,9 @@ static void TestThreadsSameResult() {
   const Result one = run(1);
   const Result four = run(4);
   const std::vector<size_t> table_order = {0, 1, 2, 4};
-  const std::vector<std::string> want_notes = {"alpha_red: generator: refused 0", "alpha_lilac: generator: refused 2",
-                                               "spartan_h3_pink: source differs", "spartan_h2_orange: no space",
-                                               "spartan_h2_cyan: no space"};
+  std::vector<std::string> want_notes = {"alpha_red: generator: refused 0", "alpha_lilac: generator: refused 2",
+                                         "spartan_h3_pink: source differs"};
+  for (size_t i = 5; i < kSlotCount; ++i) want_notes.push_back(SlotName(i) + ": no space");
   CHECK(one.order == table_order);                              // one worker: the generator ran in table order
   // Precondition: on four workers the generator of slot 2 finished before the generator of slot 0 (the two refusing
   // slots), so notes kept in the order they arise would name slot 2 first.
@@ -2985,7 +3001,7 @@ static void TestThreadsSameResult() {
     return size_t(std::find(four.order.begin(), four.order.end(), slot) - four.order.begin());
   };
   CHECK(four.order.size() == 4 && finished_at(2) < finished_at(0) && finished_at(0) < four.order.size());
-  CHECK(one.r.good == 0 && one.r.made == 2 && one.r.not_made == 5);
+  CHECK(one.r.good == 0 && one.r.made == 2 && one.r.not_made == kSlotCount - 2);
   CHECK(one.r.notes == want_notes);
   CHECK(four.r.notes == want_notes);  // table order, whatever finished first
   CHECK(four.r.good == one.r.good && four.r.made == one.r.made && four.r.not_made == one.r.not_made);
@@ -3009,7 +3025,7 @@ static void TestManifestKeepsGoodNames() {
     const MakeOptions o = Opt(gen);
     const MakeReport r = RunMake(w, g, o);
     PrintMake("TestManifestKeepsGoodNames", r);
-    CHECK(r.good == 5 && r.made == 2 && r.not_made == 0);
+    CHECK(r.good == kSlotCount - 2 && r.made == 2 && r.not_made == 0);
     CHECK(r.notes.empty());
     CHECK(gen.Calls(0) == 0 && gen.Calls(1) == 1 && gen.Calls(5) == 1 && gen.Total() == 2);
     std::vector<std::string> want = StdLines();
@@ -3039,7 +3055,7 @@ static void TestManifestKeepsGoodNames() {
     const MakeOptions o = Opt(gen);
     const MakeReport r = RunMake(w, g, o);
     PrintMake("TestManifestKeepsGoodNames (another process)", r);
-    CHECK(r.good == 5 && r.made == 2 && r.not_made == 0);
+    CHECK(r.good == kSlotCount - 2 && r.made == 2 && r.not_made == 0);
     std::vector<std::string> want = StdLines();
     want[1] = "alpha_blue custom_blue.tpr";
     bool shape = false;
@@ -3102,7 +3118,7 @@ static void TestRealColourFolder(const fs::path& colours, const fs::path& game) 
   PrintNotes("real colours", s);
   CHECK(s.usable && s.notes.empty() && s.slots.size() == kSlotCount);
   for (const LoadedSlot& l : s.slots) CHECK(!l.stand_in && l.tpr);
-  CHECK(s.Summary() == "colour costumes: 7 slots, 7 from files, 0 stand-ins");
+  CHECK(s.Summary() == "colour costumes: 9 slots, 9 from files, 0 stand-ins");
 }
 
 int main() {
