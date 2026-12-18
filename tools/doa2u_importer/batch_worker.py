@@ -262,6 +262,25 @@ class BatchRunner:
                 clear_job_caches()
 
 
+def _bootstrap_internal(pivot_mod):
+    """Find <_internal> and engine.zip from sys.executable on both Windows (<_internal>/python/python.exe)
+    and Linux/POSIX (<_internal>/python/bin/python3), without modifying pivot_worker.py's reuse-keyed bytes."""
+    exe_path = Path(sys.executable).resolve()
+    candidates = [exe_path.parent.parent]
+    if len(exe_path.parents) >= 3:
+        candidates.append(exe_path.parents[2])
+    for cand in candidates:
+        engine = cand / "engine.zip"
+        if engine.is_file() and (cand / "worker.py").is_file():
+            os.environ["DOA4_EDITOR_BUNDLE"] = str(cand)
+            sys.dont_write_bytecode = True
+            here = os.path.normcase(os.path.dirname(os.path.abspath(__file__)))
+            sys.path[:] = [p for p in sys.path if os.path.normcase(os.path.abspath(p or os.curdir)) != here]
+            sys.path.insert(0, str(engine))
+            return cand, engine
+    return pivot_mod._bootstrap()
+
+
 def create_runner() -> BatchRunner:
     """Bootstrap engine.zip, install fast hooks in Rulings P1-P3 order, and precompile variants."""
     pivot = _load_sibling("pivot_worker.py", "_doa2u_batch_pivot")
@@ -272,7 +291,7 @@ def create_runner() -> BatchRunner:
     fast_runtime = _load_sibling("fast_runtime.py", "_doa2u_batch_fast_runtime")
     probe_client = _load_sibling("probe_client.py", "_doa2u_batch_probe_client")
 
-    internal_dir, engine_zip = pivot._bootstrap()
+    internal_dir, engine_zip = _bootstrap_internal(pivot)
     cli = importlib.import_module("tools.doa2u_resources.cli")
     pivot.isolate_cli(cli)
 

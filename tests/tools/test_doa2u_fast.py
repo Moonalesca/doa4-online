@@ -3940,6 +3940,7 @@ class TestProbeClientAndFastRuntimeV2(unittest.TestCase):
     def test_fast_object_info_and_doa4_xpr_cache_and_binding_skip_hooks(self):
         import math
         from pathlib import Path
+        import numpy as np
         from tools.doa2u_importer import fast_runtime
 
         class FakeReader:
@@ -4091,7 +4092,7 @@ class TestProbeClientAndFastRuntimeV2(unittest.TestCase):
 
     def test_bootstrap_supports_posix_bin_python3_layout(self):
         from pathlib import Path
-        from tools.doa2u_importer import pivot_worker
+        from tools.doa2u_importer import batch_worker, pivot_worker
         from tools.doa3_importer import doa3_worker
 
         internal = Path(self.tmp) / "engine" / "_internal"
@@ -4105,7 +4106,7 @@ class TestProbeClientAndFastRuntimeV2(unittest.TestCase):
         try:
             os.environ.pop("DOA4_EDITOR_BUNDLE", None)
             with mock.patch.object(sys, "executable", str(fake_py)):
-                got_int, got_zip = pivot_worker._bootstrap()
+                got_int, got_zip = batch_worker._bootstrap_internal(pivot_worker)
                 self.assertEqual(got_int, internal.resolve())
                 self.assertEqual(got_zip, (internal / "engine.zip").resolve())
                 os.environ.pop("DOA4_EDITOR_BUNDLE", None)
