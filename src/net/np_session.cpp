@@ -114,6 +114,10 @@
 #endif
 
 #ifdef DOA4_PGO_DUMP
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <link.h>
+#endif
 extern "C" int __llvm_profile_dump(void);  // the clang profile runtime (docs/PGO.md, instrumented build only)
 #endif
 // Task 1 review M1 (carry 2l): the dot-product self-test is run-time evidence and depends on the CPU; this is the
@@ -1121,6 +1125,35 @@ void Quit(State& s, const std::string& why, bool ask_host = true) {
         }
       }
     }
+#elif defined(__linux__)
+    struct LinuxDumpCtx {
+      int* ok;
+      int* total;
+      std::string* fails;
+    } ctx{&dll_ok, &dll_total, &dll_fails};
+    dl_iterate_phdr(
+        [](struct dl_phdr_info* info, size_t, void* data) -> int {
+          if (!info->dlpi_name || info->dlpi_name[0] == '\0') return 0;  // skip main exe (already dumped via exe_rc)
+          void* h = dlopen(info->dlpi_name, RTLD_LAZY | RTLD_NOLOAD);
+          if (!h) return 0;
+          void* sym = dlsym(h, "__llvm_profile_dump");
+          Dl_info dli{};
+          if (sym && dladdr(sym, &dli) && dli.dli_fbase == reinterpret_cast<void*>(info->dlpi_addr)) {
+            auto* c = static_cast<LinuxDumpCtx*>(data);
+            ++(*c->total);
+            const int rc = reinterpret_cast<int (*)(void)>(sym)();
+            if (rc == 0) {
+              ++(*c->ok);
+            } else {
+              const char* base = std::strrchr(info->dlpi_name, '/');
+              const char* name = base ? base + 1 : info->dlpi_name;
+              *c->fails += std::string(c->fails->empty() ? "" : ", ") + name + "=" + std::to_string(rc);
+            }
+          }
+          dlclose(h);
+          return 0;
+        },
+        &ctx);
 #endif
     Log("pgo dump: exe " + std::to_string(exe_rc) + ", dlls " + std::to_string(dll_ok) + "/" +
         std::to_string(dll_total) + (dll_fails.empty() ? "" : " (failed: " + dll_fails + ")"));

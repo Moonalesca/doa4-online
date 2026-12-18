@@ -4338,6 +4338,33 @@ def test_pgo_gen_preset(root):
         check("pgo: gen env" in p.stdout, f"configure-pgo-gen: prints 'pgo: gen env':\n{p.stdout}")
 
 
+def test_np_run_posix_and_linux_pgo_dump(root):
+    """Task 2: Linux dl_iterate_phdr __llvm_profile_dump and POSIX-clean tools/np_run.py."""
+    src = read(os.path.join(REPO, "src", "net", "np_session.cpp")).decode("utf-8")
+    m = re.search(r"#ifdef DOA4_PGO_DUMP\b(.*?)#endif", src[src.find("const int exe_rc = __llvm_profile_dump"):], re.S)
+    # Locate the second DOA4_PGO_DUMP block (the dump loop itself)
+    pos = src.find("const int exe_rc = __llvm_profile_dump")
+    start = src.rfind("#ifdef DOA4_PGO_DUMP", 0, pos)
+    end = src.find("if (ask_host && s.host.quit)", pos)
+    block = src[start:end] if start >= 0 and end > pos else ""
+    check("#elif defined(__linux__)" in block and "dl_iterate_phdr" in block and "RTLD_NOLOAD" in block
+          and '"__llvm_profile_dump"' in block and "dlpi_name" in block,
+          f"np_session.cpp: Linux DOA4_PGO_DUMP uses dl_iterate_phdr + RTLD_NOLOAD + dlsym(__llvm_profile_dump):\n{block[:400]}")
+    nr = load("np_run")
+    orig_plat = nr.sys.platform
+    try:
+        nr.sys.platform = "linux"
+        ns = nr.build_parser().parse_args(["record", "t", "--userdata", "u", "--runs", "r"])
+        check(nr.launch_startupinfo(ns) is None, "np_run: launch_startupinfo returns None on POSIX")
+        check(nr.hidden_startupinfo() is None, "np_run: hidden_startupinfo returns None on POSIX")
+    finally:
+        nr.sys.platform = orig_plat
+    nr_text = read(os.path.join(REPO, "tools", "np_run.py")).decode("utf-8")
+    check("start_new_session" in nr_text and "killpg" in nr_text,
+          "np_run.py: uses start_new_session and os.killpg for POSIX timeout cleanup")
+
+
+
 
 def test_pgo_source_unreadable(root):
     """M1: a source.txt that exists but cannot be read is a refusal, never a traceback (a deny-read ACE, as the

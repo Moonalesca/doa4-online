@@ -30,6 +30,7 @@ never a good run: run_result.txt then has "status failed" and "quit refused: ...
 import argparse
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -78,6 +79,8 @@ SW_SHOWMINNOACTIVE = 7
 def hidden_startupinfo(show=SW_SHOWMINNOACTIVE):
     """A STARTUPINFO that starts the process's first window with `show` (by default minimized without activation; the
     game's window is created by the process itself, which honours wShowWindow for its first ShowWindow call)."""
+    if sys.platform != "win32":
+        return None
     si = subprocess.STARTUPINFO()
     si.dwFlags |= STARTF_USESHOWWINDOW
     si.wShowWindow = show
@@ -88,7 +91,7 @@ def launch_startupinfo(a):
     """The STARTUPINFO for the parsed arguments `a`: None with --show-window (the window state the game asks for),
     SW_SHOWNOACTIVATE with --show-noactivate (shown, never activated: a window that must draw, e.g. the message-box smoke,
     since a minimized game draws no ImGui frame), else SW_SHOWMINNOACTIVE."""
-    if a.show_window:
+    if sys.platform != "win32" or a.show_window:
         return None
     return hidden_startupinfo(SW_SHOWNOACTIVATE if a.show_noactivate else SW_SHOWMINNOACTIVE)
 
@@ -302,11 +305,19 @@ def main():
                 f.write(f"{k}={env[k]}\n")
 
     t0 = time.time()
-    flags = 0x00000004 if a.affinity else 0  # CREATE_SUSPENDED: limit the CPUs before any thread runs
-    p = subprocess.Popen(args, env=env, cwd=os.path.dirname(a.exe), creationflags=flags,
-                         startupinfo=launch_startupinfo(a),
-                         stdout=open(os.path.join(run, "stdout.txt"), "w"), stderr=subprocess.STDOUT)
-    if a.affinity:
+    popen_kw = {
+        "env": env,
+        "cwd": os.path.dirname(a.exe),
+        "stdout": open(os.path.join(run, "stdout.txt"), "w"),
+        "stderr": subprocess.STDOUT,
+    }
+    if sys.platform == "win32":
+        popen_kw["creationflags"] = 0x00000004 if a.affinity else 0  # CREATE_SUSPENDED: limit CPUs before threads run
+        popen_kw["startupinfo"] = launch_startupinfo(a)
+    else:
+        popen_kw["start_new_session"] = True
+    p = subprocess.Popen(args, **popen_kw)
+    if a.affinity and sys.platform == "win32":
         try:
             job = limit_cpus(int(p._handle), affinity)  # the job handle stays open as long as this script runs
         except OSError as e:
@@ -325,7 +336,13 @@ def main():
     except subprocess.TimeoutExpired:
         print(f"timeout after {a.timeout} s: ending pid {p.pid}", flush=True)
         timed_out = True
-        p.kill()
+        if sys.platform != "win32":
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        else:
+            p.kill()
         code = p.wait()
     print(f"exit {code} after {time.time() - t0:.0f} s", flush=True)
     log = os.path.join(out, "np_log.txt")
