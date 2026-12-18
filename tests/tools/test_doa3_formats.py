@@ -569,8 +569,8 @@ class Doa3FormatsTests(unittest.TestCase):
         for gv, ev in zip(rule["colors"], meta["rule_colors"]):
             self.assertAlmostEqual(gv, ev, places=6)
 
-        # Physics directory: Tag 0, Tag 1, 0xFE (-1 skipped, valid Tag 1 kept), 250, 251, stopped at 0xFF
-        self.assertEqual([e["tag"] for e in cat.directory], [0, 1, 1, 250, 251])
+        # Physics directory: Tag 0, Tag 1, 0xFE (-1 skipped, alternate kept as tag 254), 250, 251, stopped at 0xFF
+        self.assertEqual([e["tag"] for e in cat.directory], [0, 1, 0xFE, 250, 251])
         self.assertTrue(cat.directory[2]["is_repeat"])
         self.assertEqual(cat.directory[2]["raw_tag"], 0xFE)
 
