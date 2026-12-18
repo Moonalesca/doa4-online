@@ -4740,6 +4740,15 @@ def test_pgo_recipe_parallel_and_vsync(root):
           f"linux platform writes doa4-linux.profdata + source-linux.txt: {r_lin.profile_dest_names()}")
     check(r.profile_dest_names() == ("doa4.profdata", "source.txt"),
           f"windows platform writes doa4.profdata + source.txt: {r.profile_dest_names()}")
+    # Linux gpu_driver default and ELF atexit .so profraw judge
+    args_lin = rc.train_args("tag", "/e/dead_or_alive_4", "/ud", "/runs", prof, 900, None, vsync=False, gpu_driver="null")
+    check("--arg=--gpu.driver=null" in args_lin, f"train_args(gpu_driver='null'): passes --arg=--gpu.driver=null: {args_lin}")
+    ok_lin, why_lin = rc.judge_run(0, "status ok\n", "pgo dump: exe 0, dlls 0/0\n", 17, platform="linux")
+    check(ok_lin is True, f"judge_run(linux): accepts dlls 0/0 when ELF .so destructors wrote >=2 profraws: {why_lin}")
+    ok_lin1, why_lin1 = rc.judge_run(0, "status ok\n", "pgo dump: exe 0, dlls 0/0\n", 1, platform="linux")
+    check(ok_lin1 is False and "profraw" in why_lin1, f"judge_run(linux): refuses dlls 0/0 with only 1 profraw: {ok_lin1} {why_lin1}")
+    ok_win, _ = rc.judge_run(0, "status ok\n", "pgo dump: exe 0, dlls 0/0\n", 17, platform="windows")
+    check(ok_win is False, "judge_run(windows): still refuses dlls 0/0")
 
 
 # ---- the Linux job: run_host_tests_posix.py, tests/host/posix_manifest.txt, linux-build.yml -------------------------

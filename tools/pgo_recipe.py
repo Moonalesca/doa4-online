@@ -52,7 +52,7 @@ class Stop(Exception):
 
 # ---- pure parts (tests/tools/test_release_tools.py) -----------------------------------------------------------------
 
-def judge_run(exit_code, run_result, np_log, profraw_count):
+def judge_run(exit_code, run_result, np_log, profraw_count, *, platform="windows"):
     """(good, why) for one training run. run_result / np_log: the files' text, or None when missing."""
     if exit_code != 0:
         return False, f"np_run.py exit {exit_code}"
@@ -61,6 +61,18 @@ def judge_run(exit_code, run_result, np_log, profraw_count):
         return False, f"run_result.txt status line is {first!r}, not 'status ok'"
     dump = [l for l in (np_log or "").splitlines() if "pgo dump:" in l]
     matched = [DUMP_RE.search(l) for l in dump]
+    if platform == "linux":
+        good_dump = next((m for m in matched if m and m.group(1) == m.group(2)), None)
+        if not good_dump:
+            return False, f"np_log.txt has no 'pgo dump: exe 0, dlls N/N' line (pgo dump lines: {dump})"
+        total = int(good_dump.group(2))
+        if total > 0:
+            want_raw = 1 + total
+            if profraw_count != want_raw:
+                return False, f"{profraw_count} .profraw files came, not {want_raw} (the exe's and {total} runtime .so's)"
+        elif profraw_count < 2:
+            return False, f"{profraw_count} .profraw files came, expected >=2 (exe + ELF runtime .so destructors)"
+        return True, "good"
     good_dump = next((m for m in matched if m and int(m.group(2)) > 0 and m.group(1) == m.group(2)), None)
     if not good_dump:
         return False, f"np_log.txt has no 'pgo dump: exe 0, dlls N/N' line (pgo dump lines: {dump})"
@@ -132,7 +144,7 @@ def profile_env(prof_dir, script):
     return f"{base}/%p_%m.profraw"
 
 
-def train_args(script, exe, userdata, runs, prof_dir, timeout, cache=None, vsync=False):
+def train_args(script, exe, userdata, runs, prof_dir, timeout, cache=None, vsync=False, gpu_driver=None):
     """Command-line argv for tools/np_run.py record for one training script."""
     cmd = [
         sys.executable, "-I", "-B", os.path.join("tools", "np_run.py"),
@@ -143,6 +155,8 @@ def train_args(script, exe, userdata, runs, prof_dir, timeout, cache=None, vsync
         "--runs", runs,
         "--arg=--headless=true",
     ]
+    if gpu_driver:
+        cmd.append(f"--arg=--gpu.driver={gpu_driver}")
     if not vsync:
         # Uncap headless training: disable 60 Hz vblank and real-time 48 kHz lockstep audio wait (audio still mixes).
         cmd += ["--arg=--vsync=false", "--env", "DOA4_NP_FIX=all-audio"]
@@ -167,6 +181,8 @@ class Recipe:
         self.platform = getattr(args, "platform", None) or ("windows" if sys.platform == "win32" else "linux")
         self.jobs = max(1, int(getattr(args, "jobs", 4)))
         self.vsync = bool(getattr(args, "vsync", False))
+        gpu_drv = getattr(args, "gpu_driver", None)
+        self.gpu_driver = ("null" if self.platform == "linux" else None) if gpu_drv is None else (gpu_drv or None)
         self.clang = getattr(args, "clang", "clang-23")
         self.clangxx = getattr(args, "clangxx", "clang++-23")
         self._log_lock = threading.Lock()
@@ -484,7 +500,7 @@ class Recipe:
         os.makedirs(dest, exist_ok=True)
         self.log(f"{script} start (vsync={'on' if self.vsync else 'off'})")
         cmd = train_args(script, exe, self.a.userdata, runs, self.prof, self.a.timeout,
-                         cache=self.a.cache, vsync=self.vsync)
+                         cache=self.a.cache, vsync=self.vsync, gpu_driver=self.gpu_driver)
         code = self.to_log(f"train_{script}.stdout.log", cmd, cwd=self.wt, timeout=self.a.timeout + 300)
         if code == "timeout":
             self._abort_active(os.path.dirname(exe))
@@ -497,7 +513,7 @@ class Recipe:
             except OSError:
                 texts.append(None)
         raws = stray_profraw(dest)
-        good, why = judge_run(code, texts[0], texts[1], len(raws))
+        good, why = judge_run(code, texts[0], texts[1], len(raws), platform=self.platform)
         self.log(f"{script} end: exit {code}, profraw {len(raws)} in prof/{script}, {why}")
         return script, good, why
 
@@ -594,6 +610,7 @@ def main(argv=None):
     ap.add_argument("--cache", help="shared shader cache folder for np_run.py")
     ap.add_argument("--jobs", type=int, default=4, help="parallel training fights (default 4)")
     ap.add_argument("--vsync", action="store_true", help="keep 60 Hz vsync pacing during headless training (default: --vsync=false)")
+    ap.add_argument("--gpu-driver", default=None, help="override --gpu.driver (default: null on Linux, auto on Windows; pass '' to force auto)")
     ap.add_argument("--platform", choices=("windows", "linux"), default=default_plat, help="target PGO platform")
     ap.add_argument("--clang", default="clang-23", help="Linux C compiler (default clang-23)")
     ap.add_argument("--clangxx", default="clang++-23", help="Linux C++ compiler (default clang++-23)")
