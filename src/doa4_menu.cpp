@@ -215,6 +215,9 @@ constexpr std::array<UnlockRow, 5> kUnlockRows = {{
 // Texts drawn without wrapping, named so the window width (MenuDialog::WidestRow) measures exactly what is drawn.
 constexpr std::array<const char*, 3> kDisplayModes = {"Windowed", "Borderless fullscreen",
                                                       "Exclusive fullscreen (experimental)"};
+constexpr float kDisplayModeComboWidth = 290.0f;
+constexpr float kRenderScaleComboWidth = 290.0f;
+constexpr float kFrameRateComboWidth = 290.0f;
 constexpr const char* kDisplayModeNote = "Experimental: measured no lower input lag than borderless fullscreen.";
 constexpr const char* kVsyncNote =
     "Removes tearing on monitors without G-Sync/FreeSync; can add up to one screen refresh of input lag.";
@@ -961,7 +964,7 @@ float MenuDialog::WidestRow() {
   };
   std::vector<float> w;
   // Game
-  for (const char* m : kDisplayModes) w.push_back(toggle(m));
+  w.push_back(display::MenuPx(kDisplayModeComboWidth, ImGui::GetFontSize()));
   for (const char* t : {kDisplayModeNote, kVsyncNote, kOutputSizeNote, kSkipIntroNote, kGameFilesNote,
                         kSkippableEndingsNote, kAspectMatchNote}) {
     w.push_back(text(t));
@@ -978,8 +981,8 @@ float MenuDialog::WidestRow() {
   w.push_back(toggle("VSync"));
   w.push_back(row({text(kOutputSizeLabel), display::MenuPx(kOutputSizeComboWidth, ImGui::GetFontSize())}));
   w.push_back(toggle(ShowFpsLabel()));
-  for (const char* s : graphics::kRenderScales) w.push_back(toggle(s));
-  for (const auto& r : graphics::kFrameRates) w.push_back(toggle(r.label));
+  w.push_back(display::MenuPx(kRenderScaleComboWidth, ImGui::GetFontSize()));
+  w.push_back(display::MenuPx(kFrameRateComboWidth, ImGui::GetFontSize()));
   w.push_back(text("Turn VSync off above for 120+ FPS (active in offline fights)."));
   w.push_back(text(fmt::format("Applies after a restart (running at x{}).", graphics::kRenderScales.size())));
   w.push_back(button("Restart now"));
@@ -1140,20 +1143,26 @@ void MenuDialog::DrawVideoSettings() {
 
   ImGui::SeparatorText("Render scale");
   int& saved_scale = *host_.saved_scale;
-  for (int scale = 1; scale <= int(graphics::kRenderScales.size()); ++scale) {
-    if (ImGui::RadioButton(graphics::kRenderScales[scale - 1], saved_scale == scale) &&
-        saved_scale != scale) {
-      // resolution_scale is read once at start-up: save it for the next start
-      // without changing the running value.
-      std::string error =
-          SaveTomlKey(host_.config_path, "resolution_scale", std::to_string(scale));
-      if (error.empty()) {
-        saved_scale = scale;
-        status_.clear();
-      } else {
-        status_ = "Could not save settings: " + error;
+  const int clamped_scale = std::clamp(saved_scale, 1, int(graphics::kRenderScales.size()));
+  ImGui::SetNextItemWidth(display::MenuPx(kRenderScaleComboWidth, ImGui::GetFontSize()));
+  if (ImGui::BeginCombo("##render_scale", graphics::kRenderScales[clamped_scale - 1])) {
+    for (int scale = 1; scale <= int(graphics::kRenderScales.size()); ++scale) {
+      const bool selected = saved_scale == scale;
+      if (ImGui::Selectable(graphics::kRenderScales[scale - 1], selected) && !selected) {
+        // resolution_scale is read once at start-up: save it for the next start
+        // without changing the running value.
+        std::string error =
+            SaveTomlKey(host_.config_path, "resolution_scale", std::to_string(scale));
+        if (error.empty()) {
+          saved_scale = scale;
+          status_.clear();
+        } else {
+          status_ = "Could not save settings: " + error;
+        }
       }
+      if (selected) ImGui::SetItemDefaultFocus();
     }
+    ImGui::EndCombo();
   }
   if (saved_scale != host_.running_scale) {
     ImGui::TextColored(kNoteColor, "Applies after a restart (running at x%d).",
@@ -1178,16 +1187,22 @@ void MenuDialog::DrawVideoSettings() {
     int& saved_fps = *host_.saved_frame_rate;
     const int cur_idx = graphics::FrameRateIndex(saved_fps);
     ImGui::PushID("fps_cap");
-    for (int i = 0; i < int(graphics::kFrameRates.size()); ++i) {
-      if (ImGui::RadioButton(graphics::kFrameRates[i].label, cur_idx == i) && cur_idx != i) {
-        std::string error = SaveTomlKey(host_.config_path, "unlocked_frame_rate", graphics::kFrameRates[i].value);
-        if (error.empty()) {
-          saved_fps = std::atoi(graphics::kFrameRates[i].value);
-          status_.clear();
-        } else {
-          status_ = "Could not save settings: " + error;
+    ImGui::SetNextItemWidth(display::MenuPx(kFrameRateComboWidth, ImGui::GetFontSize()));
+    if (ImGui::BeginCombo("##frame_rate", graphics::kFrameRates[cur_idx].label)) {
+      for (int i = 0; i < int(graphics::kFrameRates.size()); ++i) {
+        const bool selected = cur_idx == i;
+        if (ImGui::Selectable(graphics::kFrameRates[i].label, selected) && !selected) {
+          std::string error = SaveTomlKey(host_.config_path, "unlocked_frame_rate", graphics::kFrameRates[i].value);
+          if (error.empty()) {
+            saved_fps = std::atoi(graphics::kFrameRates[i].value);
+            status_.clear();
+          } else {
+            status_ = "Could not save settings: " + error;
+          }
         }
+        if (selected) ImGui::SetItemDefaultFocus();
       }
+      ImGui::EndCombo();
     }
     ImGui::PopID();
     if (saved_fps != 60 && rex::cvar::Query<bool>("present_vsync")) {
@@ -2474,15 +2489,29 @@ void MenuDialog::DrawDisplayRows() {
   const Mode mode = !fullscreen ? kWindowed : exclusive_active ? kExclusive : kBorderless;
 
   ImGui::PushID("display_mode");
-  // Hotkeys Task 4: a pick only on a frame where a radio was clicked (HK21: never the live mode as a pick, so drawing the
+  // Hotkeys Task 4: a pick only on a frame where an option was chosen (HK21: never the live mode as a pick, so drawing the
   // tab never clears a lost exclusive wish); the change rule is display::StepScreenMode's, which the fullscreen hotkey
-  // shares (a click on Borderless while the wish is still exclusive, entry refused or lost, also clears the wish).
+  // shares (picking Borderless while the wish is still exclusive, entry refused or lost, also clears the wish).
   std::optional<display::ScreenMode> pick;
-  if (ImGui::RadioButton(kDisplayModes[0], mode == kWindowed)) pick = display::ScreenMode::kWindowed;
-  if (ImGui::RadioButton(kDisplayModes[1], mode == kBorderless)) pick = display::ScreenMode::kBorderless;
+  ImGui::SetNextItemWidth(display::MenuPx(kDisplayModeComboWidth, ImGui::GetFontSize()));
+  if (ImGui::BeginCombo("##mode", kDisplayModes[mode])) {
+    constexpr std::array<display::ScreenMode, 3> kModeValues = {
+        display::ScreenMode::kWindowed,
+        display::ScreenMode::kBorderless,
+        display::ScreenMode::kExclusive,
+    };
 #if defined(_WIN32)
-  if (ImGui::RadioButton(kDisplayModes[2], mode == kExclusive)) pick = display::ScreenMode::kExclusive;  // Windows only
+    constexpr int kModeCount = 3;  // Exclusive fullscreen is Windows only
+#else
+    constexpr int kModeCount = 2;
 #endif
+    for (int i = 0; i < kModeCount; ++i) {
+      const bool selected = int(mode) == i;
+      if (ImGui::Selectable(kDisplayModes[i], selected)) pick = kModeValues[i];
+      if (selected) ImGui::SetItemDefaultFocus();
+    }
+    ImGui::EndCombo();
+  }
   const bool change =
       pick && display::StepScreenMode(pick, fullscreen, exclusive_wish, exclusive_active,
                                       rex::cvar::Query<std::string>("doa4_fullscreen_last"),
