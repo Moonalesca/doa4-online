@@ -80,7 +80,8 @@
             "name": "win-amd64-pgo-gen",
             "displayName": "Windows AMD64 PGO Instrumented Training Build (persistent own folder)",
             "inherits": "win-amd64-release",
-            "binaryDir": "${sourceDir}/out/build/win-amd64-pgo-gen"
+            "binaryDir": "${sourceDir}/out/build/win-amd64-pgo-gen",
+            "cacheVariables": { "REXGLUE_SKIP_CODEGEN": "ON" }
         },
         {
             "name": "linux-amd64-debug",
@@ -98,7 +99,8 @@
             "name": "linux-amd64-pgo-gen",
             "displayName": "Linux AMD64 PGO Instrumented Training Build (persistent own folder)",
             "inherits": "linux-amd64-release",
-            "binaryDir": "${sourceDir}/out/build/linux-amd64-pgo-gen"
+            "binaryDir": "${sourceDir}/out/build/linux-amd64-pgo-gen",
+            "cacheVariables": { "REXGLUE_SKIP_CODEGEN": "ON" }
         },
         {
             "name": "win-amd64-relwithdebinfo",

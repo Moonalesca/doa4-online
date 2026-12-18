@@ -4296,8 +4296,9 @@ def test_pgo_gen_preset(root):
         ("linux-amd64-pgo-gen", "linux-amd64-release", "${sourceDir}/out/build/linux-amd64-pgo-gen"),
     ):
         p = cfg.get(name)
-        check(p is not None and p.get("inherits") == parent and p.get("binaryDir") == bdir,
-              f"CMakePresets: {name} inherits {parent} with own binaryDir {bdir}: {p}")
+        check(p is not None and p.get("inherits") == parent and p.get("binaryDir") == bdir
+              and p.get("cacheVariables", {}).get("REXGLUE_SKIP_CODEGEN") == "ON",
+              f"CMakePresets: {name} inherits {parent} with own binaryDir {bdir} and REXGLUE_SKIP_CODEGEN=ON: {p}")
         bp = bld.get(name)
         check(bp is not None and bp.get("configurePreset") == name,
               f"CMakePresets: buildPreset {name} targets {name}: {bp}")

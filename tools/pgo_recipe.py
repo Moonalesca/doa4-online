@@ -385,7 +385,7 @@ class Recipe:
         return p.stdout.strip(), llvm_profdata
 
     def _build_windows(self):
-        env = dict(os.environ, DOA4_SDK=self.sdk.replace("\\", "/"))
+        env = dict(os.environ, DOA4_SDK=self.sdk.replace("\\", "/"), LLVM_PROFILE_FILE=os.devnull)
         env.pop("DOA4_PGO", None)
         bat = os.path.join(self.wt, "tools", "np_build.bat")
         code = self.to_log(f"{self.tag}_configure.log", ["cmd", "/d", "/c", bat, "configure-pgo-gen"], env=env, cwd=self.wt)
@@ -430,18 +430,19 @@ class Recipe:
             "-DDOA4_RELEASE_CHANNEL=alpha",
             "-DDOA4_ROLLBACK_TARGET=OFF",
         ]
-        code = self.to_log(f"{self.tag}_configure.log", cfg_cmd, cwd=self.wt)
+        env = dict(os.environ, LLVM_PROFILE_FILE=os.devnull)
+        code = self.to_log(f"{self.tag}_configure.log", cfg_cmd, env=env, cwd=self.wt)
         self.log(f"configure {self.tag} (linux): exit {code}")
         if code != 0:
             raise Stop(f"configure of {self.tag} failed (exit {code}); see {self.tag}_configure.log")
         ncpu = max(2, os.cpu_count() or 4)
         bld_sdk = ["cmake", "--build", "--preset", "linux-amd64-pgo-gen", "--target", *LINUX_SDK_TARGETS, "--", f"-j{ncpu}"]
-        code = self.to_log(f"{self.tag}_build_sdk.log", bld_sdk, cwd=self.wt)
+        code = self.to_log(f"{self.tag}_build_sdk.log", bld_sdk, env=env, cwd=self.wt)
         self.log(f"build sdk {self.tag} (linux): exit {code}")
         if code != 0:
             raise Stop(f"SDK build of {self.tag} failed (exit {code}); see {self.tag}_build_sdk.log")
         bld_game = ["cmake", "--build", "--preset", "linux-amd64-pgo-gen", "--target", "dead_or_alive_4", "--", f"-j{ncpu}"]
-        code = self.to_log(f"{self.tag}_build.log", bld_game, cwd=self.wt)
+        code = self.to_log(f"{self.tag}_build.log", bld_game, env=env, cwd=self.wt)
         self.log(f"build {self.tag} (linux): exit {code}")
         if code != 0:
             raise Stop(f"build of {self.tag} failed (exit {code}); see {self.tag}_build.log")
