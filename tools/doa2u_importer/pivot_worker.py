@@ -73,9 +73,19 @@ def patch_source(source, filename=STEP + ".py"):
 
 def _bootstrap():
     """The editor bootstrap's lines (_internal/worker.py): DOA4_EDITOR_BUNDLE = _internal, no bytecode, engine.zip first
-    on sys.path. _internal is found from the interpreter (<_internal>/python/python.exe)."""
-    internal = Path(sys.executable).resolve().parent.parent
+    on sys.path. _internal is found from the interpreter (<_internal>/python/python.exe on Windows, or
+    <_internal>/python/bin/python3 on Linux/POSIX)."""
+    exe_path = Path(sys.executable).resolve()
+    candidates = [exe_path.parent.parent]
+    if len(exe_path.parents) >= 3:
+        candidates.append(exe_path.parents[2])
+    internal = candidates[0]
     engine = internal / "engine.zip"
+    for cand in candidates:
+        if (cand / "engine.zip").is_file() and (cand / "worker.py").is_file():
+            internal = cand
+            engine = cand / "engine.zip"
+            break
     if not engine.is_file() or not (internal / "worker.py").is_file():
         raise PivotRefused("%s is not the editor's embedded Python (no engine.zip / worker.py in %s)"
                            % (sys.executable, internal))

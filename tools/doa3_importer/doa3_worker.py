@@ -195,7 +195,11 @@ def _bootstrap(output_dir=None):
     if os.environ.get("DOA4_EDITOR_BUNDLE"):
         internal_dir = Path(os.environ["DOA4_EDITOR_BUNDLE"]).resolve()
     else:
-        internal_dir = Path(sys.executable).resolve().parents[1]
+        exe_path = Path(sys.executable).resolve()
+        candidates = [exe_path.parents[1]]
+        if len(exe_path.parents) >= 3:
+            candidates.append(exe_path.parents[2])
+        internal_dir = next((c for c in candidates if (c / "engine.zip").is_file()), candidates[0])
         if not (internal_dir / "engine.zip").is_file():
             raise FileNotFoundError(f"Packaged engine.zip not found next to interpreter: {internal_dir}")
         os.environ["DOA4_EDITOR_BUNDLE"] = str(internal_dir)

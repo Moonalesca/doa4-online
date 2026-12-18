@@ -4089,6 +4089,35 @@ class TestProbeClientAndFastRuntimeV2(unittest.TestCase):
         other = "def main():\n    return 42\n"
         self.assertEqual(fast_runtime.strip_postbuild_verify(other), other)
 
+    def test_bootstrap_supports_posix_bin_python3_layout(self):
+        from pathlib import Path
+        from tools.doa2u_importer import pivot_worker
+        from tools.doa3_importer import doa3_worker
+
+        internal = Path(self.tmp) / "engine" / "_internal"
+        _put(str(internal / "engine.zip"), b"PK\x05\x06" + b"\x00" * 18)
+        _put(str(internal / "worker.py"), b"# stub\n")
+        fake_py = internal / "python" / "bin" / "python3"
+        _put(str(fake_py), b"#!/bin/sh\n")
+
+        orig_path = sys.path[:]
+        orig_bundle = os.environ.get("DOA4_EDITOR_BUNDLE")
+        try:
+            os.environ.pop("DOA4_EDITOR_BUNDLE", None)
+            with mock.patch.object(sys, "executable", str(fake_py)):
+                got_int, got_zip = pivot_worker._bootstrap()
+                self.assertEqual(got_int, internal.resolve())
+                self.assertEqual(got_zip, (internal / "engine.zip").resolve())
+                os.environ.pop("DOA4_EDITOR_BUNDLE", None)
+                got_d3 = doa3_worker._bootstrap()
+                self.assertEqual(got_d3, internal.resolve())
+        finally:
+            sys.path[:] = orig_path
+            if orig_bundle is None:
+                os.environ.pop("DOA4_EDITOR_BUNDLE", None)
+            else:
+                os.environ["DOA4_EDITOR_BUNDLE"] = orig_bundle
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

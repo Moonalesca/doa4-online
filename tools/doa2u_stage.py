@@ -194,7 +194,8 @@ def main(argv=None):
     ap.add_argument("--platform", choices=PLATFORMS, default="windows",
                     help="target platform layout (windows or linux; default windows)")
     ap.add_argument("--linux-python", default=None,
-                    help="with --platform linux: directory containing relocatable Linux Python (bin/python3, lib/...)")
+                    help="with --platform linux: directory containing relocatable Linux Python (bin/python3, lib/...) "
+                         "with pinned numpy==1.26.3 pillow==10.2.0 unicorn==2.1.4 networkx==3.2.1 for cross-platform SHA-256 parity")
     a = ap.parse_args(argv)
     try:
         if os.path.exists(a.out) and (not os.path.isdir(a.out) or os.listdir(a.out)):
@@ -212,6 +213,7 @@ def main(argv=None):
         dst = os.path.join(a.out, *rel.split("/"))
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copyfile(src, dst)
+        shutil.copymode(src, dst)
         total += os.path.getsize(dst)
     print(f"doa2u_stage: {len(copies)} files, {total} bytes staged in {a.out}")
     return 0
