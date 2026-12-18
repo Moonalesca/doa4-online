@@ -3937,6 +3937,131 @@ class TestProbeClientAndFastRuntimeV2(unittest.TestCase):
         os.makedirs(os.path.join(root, "b" * 64))
         self.assertFalse(st.is_empty())
 
+    def test_fast_object_info_and_doa4_xpr_cache_and_binding_skip_hooks(self):
+        import math
+        from pathlib import Path
+        from tools.doa2u_importer import fast_runtime
+
+        class FakeReader:
+            def __init__(self, data):
+                self.data = data
+
+            def children(self, off):
+                return [144]
+
+        def put(buf, off, val):
+            struct.pack_into(">I", buf, off, val)
+
+        def section(template, subs, hdr):
+            return bytearray(template[:hdr]) + b"".join(subs)
+
+        def ref_object_info(template, index, vertices, draws, indices, pass_classes=None):
+            r = FakeReader(template)
+            first = r.children(0)[0]
+            subtemplate = template[first : first + 80]
+
+            def bounds(b, offset, points):
+                lo = [min(p[k] for p in points) for k in range(3)]
+                hi = [max(p[k] for p in points) for k in range(3)]
+                center = [(a + c) * 0.5 for a, c in zip(lo, hi)]
+                ext = [(c - a) * 0.5 for a, c in zip(lo, hi)]
+                radius = max(math.sqrt(sum((p[k] - center[k]) ** 2 for k in range(3))) for p in points)
+                struct.pack_into(">12f", b, offset, *center, radius, *center, 1.0, *ext, 0.0)
+
+            subs = []
+            for i, (start, count, _) in enumerate(draws):
+                sub = bytearray(subtemplate)
+                put(sub, 4, i)
+                if pass_classes is not None:
+                    assert pass_classes[i] in (2, 8)
+                    put(sub, 8, pass_classes[i])
+                    put(sub, 16, 0)
+                bounds(sub, 32, [vertices[j] for j in indices[start : start + count]])
+                subs.append(sub)
+            out = section(template, subs, 144)
+            put(out, 52, index)
+            bounds(out, 96, vertices)
+            if pass_classes is not None:
+                assert len(pass_classes) == len(draws)
+                put(out, 0x48, 0)
+                put(out, 0x4C, sum(set(pass_classes)))
+                put(out, 0x50, 0)
+            return out
+
+        xpr_init_calls = []
+
+        class FakeDoa4Xpr:
+            def __init__(self, data, geometry=True):
+                xpr_init_calls.append((len(data), geometry))
+                self.data = bytes(data)
+                self.payload = 64
+                self.entries = ["e0"]
+                self.meshes = ["m0"] if geometry else []
+
+        rw_mod = types.SimpleNamespace(Reader=FakeReader, put=put, section=section, object_info=ref_object_info)
+        f4_mod = types.SimpleNamespace(strip_faces=lambda idx: [], Xpr=FakeDoa4Xpr)
+        mods = {
+            "doa2u_native": types.SimpleNamespace(Machine=lambda: None),
+            "tools.doa2u_resources.cli": types.SimpleNamespace(
+                execute=lambda cmd, log: None,
+                source_inspection=lambda spec, out, logs: None,
+                build=lambda spec, out, validation="full": None,
+            ),
+            "tools.editor_paths": types.SimpleNamespace(afs_command=lambda: ["DOA4CharacterEditor.exe"]),
+            "prepare_doa2u_conversion": types.SimpleNamespace(subprocess=types.SimpleNamespace(run=lambda *a, **kw: None)),
+            "prepare_doa2u_arm_skeleton": types.SimpleNamespace(main=lambda: None),
+            "tools.doa4_resources.formats": f4_mod,
+            "doa3_resource_writer": rw_mod,
+        }
+
+        handle = fast_runtime.install_runtime_hooks(modules=mods, skip_binding_probe=True)
+        try:
+            # 1. fast_object_info matches reference bytes bit-for-bit.
+            tpl = bytes(range(224))
+            verts = [(0.125, -0.375, 1.25), (-0.75, 0.5, -0.125), (0.3333333, 0.7777777, -0.9999991), (1.1, -2.2, 3.3)]
+            draws = [(0, 3, 0), (1, 3, 1)]
+            indices = [0, 1, 2, 3]
+            self.assertEqual(
+                bytes(rw_mod.object_info(tpl, 7, verts, draws, indices, pass_classes=None)),
+                bytes(ref_object_info(tpl, 7, verts, draws, indices, pass_classes=None)),
+            )
+            self.assertEqual(
+                bytes(rw_mod.object_info(tpl, 9, verts, draws, indices, pass_classes=[2, 8])),
+                bytes(ref_object_info(tpl, 9, verts, draws, indices, pass_classes=[2, 8])),
+            )
+            verts_np = np.array(verts, dtype=np.float32)
+            self.assertEqual(
+                bytes(rw_mod.object_info(tpl, 9, verts_np, draws, indices, pass_classes=[2, 8])),
+                bytes(ref_object_info(tpl, 9, verts_np, draws, indices, pass_classes=[2, 8])),
+            )
+
+            # 2. fast_doa4_xpr_init caches by content+geometry and isolates list mutations.
+            a = FakeDoa4Xpr(b"XPR2DATA", geometry=True)
+            b = FakeDoa4Xpr(b"XPR2DATA", geometry=True)
+            c = FakeDoa4Xpr(b"XPR2DATA", geometry=False)
+            self.assertEqual(len(xpr_init_calls), 2)
+            a.entries.append("mutated")
+            self.assertEqual(b.entries, ["e0"])
+            self.assertEqual(c.meshes, [])
+
+            # 3. fast_json_dumps strips indent unless sort_keys=True.
+            self.assertEqual(json.dumps({"a": 1}, indent=2), '{"a":1}')
+            self.assertIn("\n", json.dumps({"b": 1, "a": 2}, indent=2, sort_keys=True))
+
+            # 4. binding/{original,converted}.tpr writes skipped, normal writes intact.
+            bdir = Path(self.tmp) / "binding"
+            bdir.mkdir()
+            self.assertEqual((bdir / "converted.tpr").write_bytes(b"BIGDATA"), 7)
+            self.assertFalse((bdir / "converted.tpr").exists())
+            (bdir / "other.bin").write_bytes(b"KEEP")
+            self.assertEqual((bdir / "other.bin").read_bytes(), b"KEEP")
+        finally:
+            handle.restore()
+
+        # Restored cleanly.
+        self.assertIn("\n", json.dumps({"a": 1}, indent=2))
+        self.assertIs(rw_mod.object_info, ref_object_info)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

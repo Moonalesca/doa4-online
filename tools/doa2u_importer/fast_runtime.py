@@ -45,6 +45,8 @@ _OPTIONAL_HOTSPOT_ATTRS = (
     ("tools.doa2u_resources.formats", ("Xpr",)),
     ("tools.doa4_resources.formats", ("strip_faces",)),
     ("tools.doa2u_resources.native_binding", ("expected",)),
+    ("doa3_resource_writer", ("object_info",)),
+    ("doa2u_seam_writer", ("constrain_boundaries",)),
 )
 _CATALOG_FILES = ("costumes.json", "inventory.json", "native-82c4d000.bin", "native-82c2b2b0.bin")
 _BASE_PATH_CLS = type(Path())
@@ -1009,6 +1011,437 @@ def _install_strip_faces_hook(doa4_formats_mod, all_candidates, originals) -> No
         skip_ids=(id(doa4_formats_mod),),
     )
 
+    xpr_cls = getattr(doa4_formats_mod, "Xpr", None)
+    orig_xpr_init = getattr(xpr_cls, "__init__", None) if xpr_cls is not None else None
+    if callable(orig_xpr_init):
+        xpr_cache: dict[tuple[bool, int, bytes], tuple[int, list, list]] = {}
+        max_entries = 32
+
+        def fast_doa4_xpr_init(self, data, geometry=True):
+            raw = bytes(data)
+            key = (bool(geometry), len(raw), hashlib.blake2b(raw, digest_size=16).digest())
+            hit = xpr_cache.get(key)
+            if hit is not None:
+                self.data = raw
+                self.payload = hit[0]
+                self.entries = list(hit[1])
+                self.meshes = list(hit[2])
+                return
+            orig_xpr_init(self, raw, geometry=geometry)
+            if len(xpr_cache) >= max_entries:
+                xpr_cache.pop(next(iter(xpr_cache)))
+            xpr_cache[key] = (self.payload, list(self.entries), list(self.meshes))
+
+        originals.append((xpr_cls, "__init__", orig_xpr_init))
+        xpr_cls.__init__ = fast_doa4_xpr_init
+
+
+def _install_object_info_hook(rw_mod, all_candidates, originals) -> None:
+    np = _try_np()
+    if np is None:
+        return
+    orig_object_info = rw_mod.object_info
+    reader_cls = getattr(rw_mod, "Reader", None)
+    put_fn = getattr(rw_mod, "put", None)
+    section_fn = getattr(rw_mod, "section", None)
+    if not (callable(reader_cls) and callable(put_fn) and callable(section_fn)):
+        return
+
+    def _pack_bounds_np(buf, offset, pts):
+        lo = pts.min(axis=0)
+        hi = pts.max(axis=0)
+        # Preserve native scalar arithmetic (e.g. np.float32 + np.float32 before * 0.5)
+        # so bounding boxes and radii match doa3_resource_writer.object_info bit-for-bit.
+        c0 = (lo[0] + hi[0]) * 0.5
+        c1 = (lo[1] + hi[1]) * 0.5
+        c2 = (lo[2] + hi[2]) * 0.5
+        e0 = (hi[0] - lo[0]) * 0.5
+        e1 = (hi[1] - lo[1]) * 0.5
+        e2 = (hi[2] - lo[2]) * 0.5
+        calc_dtype = np.result_type(pts.dtype, type(c0))
+        p = pts.astype(calc_dtype, copy=False)
+        d0 = p[:, 0] - c0
+        d1 = p[:, 1] - c1
+        d2 = p[:, 2] - c2
+        # Left-to-right addition matches Python sum((p[k]-center[k])**2 for k in range(3)).
+        d2_sum = (d0 * d0 + d1 * d1) + d2 * d2
+        radius = math.sqrt(float(d2_sum.max()))
+        struct.pack_into(">12f", buf, offset, c0, c1, c2, radius, c0, c1, c2, 1.0, e0, e1, e2, 0.0)
+
+    def fast_object_info(template, index, vertices, draws, indices, pass_classes=None):
+        if len(vertices) == 0:
+            return orig_object_info(template, index, vertices, draws, indices, pass_classes=pass_classes)
+        pts = np.asarray(vertices)
+        if pts.ndim != 2 or pts.shape[1] < 3 or not np.issubdtype(pts.dtype, np.floating):
+            return orig_object_info(template, index, vertices, draws, indices, pass_classes=pass_classes)
+        pts = pts[:, :3]
+        idx_arr = np.asarray(indices, dtype=np.intp)
+        r = reader_cls(template)
+        first = r.children(0)[0]
+        subtemplate = template[first : first + 80]
+        subs = []
+        for i, (start, count, _) in enumerate(draws):
+            sub = bytearray(subtemplate)
+            put_fn(sub, 4, i)
+            if pass_classes is not None:
+                assert pass_classes[i] in (2, 8)
+                put_fn(sub, 8, pass_classes[i])
+                put_fn(sub, 16, 0)
+            sub_idx = idx_arr[start : start + count]
+            if sub_idx.size == 0:
+                return orig_object_info(template, index, vertices, draws, indices, pass_classes=pass_classes)
+            _pack_bounds_np(sub, 32, pts[sub_idx])
+            subs.append(sub)
+        out = section_fn(template, subs, 144)
+        put_fn(out, 52, index)
+        _pack_bounds_np(out, 96, pts)
+        if pass_classes is not None:
+            assert len(pass_classes) == len(draws)
+            put_fn(out, 0x48, 0)
+            put_fn(out, 0x4C, sum(set(pass_classes)))
+            put_fn(out, 0x50, 0)
+        return out
+
+    originals.append((rw_mod, "object_info", orig_object_info))
+    rw_mod.object_info = fast_object_info
+    _rebind_attr(
+        all_candidates,
+        ("object_info",),
+        orig_object_info,
+        fast_object_info,
+        originals,
+        skip_ids=(id(rw_mod),),
+    )
+
+
+def _install_seam_border_hook(sw_mod, all_candidates, originals) -> None:
+    np = _try_np()
+    if np is None:
+        return
+    orig_cb = sw_mod.constrain_boundaries
+    fixed_grid_fn = getattr(sw_mod, "fixed_grid_vertices", None)
+    if not callable(fixed_grid_fn):
+        return
+
+    def fast_constrain_boundaries(root, source, cat, fit, matrices, source_matrices, plan):
+        morph_mod = importlib.import_module("tools.doa2u_resources.morph")
+        channels = morph_mod.channels
+        scatter = morph_mod.scatter
+
+        fixture = Path(fit["fixtures"])
+        fixture = fixture if fixture.is_absolute() else root / fixture
+        manifest = json.loads((fixture / "manifest.json").read_text())
+        mid = (
+            np.frombuffer((fixture / "palette-batch-native.bin").read_bytes(), dtype=">f4")
+            .reshape(-1, 4, 4)
+            .transpose(0, 2, 1)
+        )
+        fitted = {r["source_object"]: r for r in fit["joints"]}
+        samples = {r["source_object"]: r for r in manifest["joints"]}
+        palettes = {}
+        cursor = 0
+        rows = []
+        locked = {oi: set() for oi in fitted}
+        hp = lambda p: np.column_stack((p, np.ones(len(p))))
+        for j in manifest["joints"]:
+            f = fitted[j["source_object"]]
+            n = len(j["palettes"])
+            palettes[j["source_object"]] = np.concatenate(
+                (j["palettes"], mid[cursor : cursor + n, None]), axis=1
+            )[:, : f["weight_components"]]
+            cursor += n
+            for key in ("positions", "normals", "weights"):
+                f[key] = np.array(f[key], dtype=np.float32)
+
+        def predicted(oi):
+            f = fitted[oi]
+            return np.einsum("tkij,vj,vk->tvi", palettes[oi], hp(f["positions"]), f["weights"])[..., :3]
+
+        border_cache: dict[tuple[int, bytes], object] = {}
+
+        def border(oi, positions):
+            rounded = np.ascontiguousarray(np.round(positions, 6))
+            ck = (oi, rounded.tobytes())
+            hit = border_cache.get(ck)
+            if hit is not None:
+                return hit
+            _, labels = np.unique(rounded, axis=0, return_inverse=True)
+            faces, _ = source.faces(source.objects[oi], source.objects[oi].streams[0])
+            if not faces:
+                res = np.array([], dtype=int)
+                border_cache[ck] = res
+                return res
+            f_arr = np.asarray(faces, dtype=np.int64)
+            l0 = labels[f_arr[:, 0]]
+            l1 = labels[f_arr[:, 1]]
+            l2 = labels[f_arr[:, 2]]
+            valid = (l0 != l1) & (l1 != l2) & (l0 != l2)
+            if not valid.any():
+                res = np.array([], dtype=int)
+                border_cache[ck] = res
+                return res
+            l0 = l0[valid]
+            l1 = l1[valid]
+            l2 = l2[valid]
+            ea = np.concatenate((l0, l1, l2))
+            eb = np.concatenate((l1, l2, l0))
+            lo = np.minimum(ea, eb).astype(np.int64)
+            hi = np.maximum(ea, eb).astype(np.int64)
+            edge_keys = (lo << 32) | hi
+            uniq, counts = np.unique(edge_keys, return_counts=True)
+            once = uniq[counts == 1]
+            if once.size == 0:
+                res = np.array([], dtype=int)
+                border_cache[ck] = res
+                return res
+            b_lo = once >> 32
+            b_hi = once & 0xFFFFFFFF
+            max_label = int(labels.max()) + 1
+            is_boundary = np.zeros(max_label, dtype=bool)
+            is_boundary[b_lo] = True
+            is_boundary[b_hi] = True
+            res = np.flatnonzero(is_boundary[labels]).astype(int)
+            border_cache[ck] = res
+            return res
+
+        hands = {c.object_index: c for c in channels(cat, source) if c.index < 2}
+        fixed_grids = fixed_grid_fn(source, cat, plan)
+        for oi, f in fitted.items():
+            j = samples[oi]
+            neutral = np.array(j["source_world_positions"][0])
+            rim = border(oi, neutral)
+            used = locked[oi]
+            for other, source_bone in plan["ordinary"].items():
+                if source_bone not in (j["source_bone"], j["source_parent"]) or other == oi:
+                    continue
+                if other in plan["dynamic"] and other not in hands and other not in fixed_grids:
+                    continue
+                raw = np.array([(*p, *n) for p, n, uv in source.vertices(source.objects[other].streams[0])])
+                sb = source_matrices[:, source_bone]
+                target_bone = source_bone
+                if source_bone in (24, 25):
+                    target_bone = min(
+                        (source_bone, {24: 4, 25: 10}[source_bone]),
+                        key=lambda b: np.abs(sb[:, :3, :3] - matrices[:, b, :3, :3]).max(),
+                    )
+                source_world = (sb[0] @ hp(raw[:, :3]).T).T[:, :3]
+                other_rim = border(other, source_world)
+                if other in fixed_grids:
+                    other_rim = np.array([v for v in other_rim if int(v) in fixed_grids[other]], dtype=int)
+                if not len(rim) or not len(other_rim):
+                    continue
+                distance = np.linalg.norm(neutral[rim, None] - source_world[None, other_rim], axis=2)
+                nearest = other_rim[distance.argmin(axis=1)]
+                indices = np.array(
+                    [int(rim[i]) for i in range(len(rim)) if distance[i].min() < 0.0002 and int(rim[i]) not in used],
+                    dtype=int,
+                )
+                if len(indices) < 3:
+                    continue
+                matches = {int(v): int(n) for v, n in zip(rim, nearest)}
+                adjacent = np.array([matches[int(v)] for v in indices])
+                target = np.einsum("tij,vj->tvi", matrices[:, target_bone], hp(raw[adjacent, :3]))
+                choices = []
+                for component in range(f["weight_components"]):
+                    local = np.einsum("tij,tvj->tvi", np.linalg.inv(palettes[oi][:, component]), target)
+                    choices.append((float(np.abs(local - local[0]).max()), component, local))
+                variation, component, local = min(choices, key=lambda r: r[0])
+                if variation > 2e-6:
+                    continue
+                if other in hands:
+                    channel = hands[other]
+                    stream = source.objects[other].streams[0]
+                    initial = source.data[stream.vertex_offset : stream.vertex_offset + stream.count * 32]
+                    stable = np.ones(len(indices), dtype=bool)
+                    for sample in range(len(channel.samples)):
+                        values = np.frombuffer(scatter(initial, channel, sample), dtype="<f4").reshape(-1, 8)
+                        stable &= np.abs(values[adjacent, :3] - raw[adjacent, :3]).max(axis=1) < 2e-6
+                    indices = indices[stable]
+                    adjacent = adjacent[stable]
+                    local = local[:, stable]
+                    target = target[:, stable]
+                if len(indices) < 3:
+                    continue
+                before = predicted(oi)[:, indices]
+                if other in fixed_grids and np.linalg.norm(before - target[:, :, :3], axis=2).max() <= 2e-6:
+                    continue
+                f["positions"][indices] = local[0, :, :3]
+                f["weights"][indices] = 0
+                f["weights"][indices, component] = 1
+                rotation = np.linalg.inv(palettes[oi][0, component, :3, :3]) @ matrices[0, target_bone, :3, :3]
+                f["normals"][indices] = raw[adjacent, 3:6] @ rotation.T
+                after = float(np.linalg.norm(predicted(oi)[:, indices] - target[:, :, :3], axis=2).max())
+                assert after < 2e-6
+                used.update(map(int, indices))
+                seam = dict(
+                    joint=oi,
+                    neighbor=other,
+                    vertices=len(indices),
+                    palette_component=component,
+                    before_max=float(np.linalg.norm(before - target[:, :, :3], axis=2).max()),
+                    after_max=after,
+                    local_variation=variation,
+                )
+                if other in fixed_grids:
+                    seam.update(
+                        neighbor_grid_static=True,
+                        indices=indices.tolist(),
+                        neighbor_indices=adjacent.tolist(),
+                        excluded_grid_vertices=len(raw) - len(fixed_grids[other]),
+                        neighbor_bone=target_bone,
+                    )
+                rows.append(seam)
+
+        source_positions = {x: np.array(j["source_world_positions"]) for x, j in samples.items()}
+        for oi in sorted(fitted):
+            sa = source_positions[oi]
+            ra = border(oi, sa[0])
+            if not len(ra):
+                continue
+            for other in sorted(fitted):
+                if other <= oi or oi in plan["dynamic"] or other in plan["dynamic"]:
+                    continue
+                sb = source_positions[other]
+                rb = border(other, sb[0])
+                if not len(rb):
+                    continue
+                distances = np.linalg.norm(sa[0][ra, None] - sb[0][None, rb], axis=2)
+                pairs = np.argwhere(distances < 0.0002)
+                if len(pairs) < 3:
+                    continue
+                groups = []
+                for a, b in pairs:
+                    pair = {(oi, int(ra[a])), (other, int(rb[b]))}
+                    hits = [g for g in groups if g & pair]
+                    for g in hits:
+                        pair |= g
+                        groups.remove(g)
+                    groups.append(pair)
+                if len(groups) < 3:
+                    continue
+                groups = [
+                    g
+                    for g in groups
+                    if max(
+                        float(
+                            np.linalg.norm(
+                                source_positions[x][:, v] - sa[:, min(vv for xx, vv in g if xx == oi)], axis=1
+                            ).max()
+                        )
+                        for x, v in g
+                    )
+                    < 0.0004
+                ]
+                if len(groups) < 3:
+                    continue
+                before = {x: predicted(x) for x in (oi, other)}
+                points = []
+                for g in groups:
+                    fixed = sorted((x, v) for x, v in g if v in locked[x])
+                    point = (
+                        before[fixed[0][0]][0, fixed[0][1]]
+                        if fixed
+                        else np.mean([before[x][0, v] for x, v in g], axis=0)
+                    )
+                    points.append(point)
+                points = np.array(points)
+                candidates = []
+                for ca in range(fitted[oi]["weight_components"]):
+                    pa = palettes[oi][:, ca]
+                    local_a = (np.linalg.inv(pa[0]) @ hp(points).T).T
+                    world = np.einsum("tij,vj->tvi", pa, local_a)
+                    for cb in range(fitted[other]["weight_components"]):
+                        pb = palettes[other][:, cb]
+                        relative = np.linalg.inv(pb) @ pa
+                        variation = float(np.abs(relative - relative[0]).max())
+                        if variation > 2e-6:
+                            continue
+                        if any(
+                            np.linalg.norm(before[x][:, v] - world[:, gi, :3], axis=1).max() > 2e-6
+                            for gi, g in enumerate(groups)
+                            for x, v in g
+                            if v in locked[x]
+                        ):
+                            continue
+                        cost = sum(
+                            float(np.square(world[:, gi, :3] - source_positions[x][:, v]).sum())
+                            for gi, g in enumerate(groups)
+                            for x, v in g
+                        )
+                        candidates.append((cost, ca, cb, variation, local_a, relative[0] @ local_a.T, world))
+                if not candidates:
+                    continue
+                _, ca, cb, variation, local_a, local_b, world = min(candidates, key=lambda c: c[0])
+                local_b = local_b.T
+                max_before = 0.0
+                selected = {oi: [], other: []}
+                for gi, g in enumerate(groups):
+                    normal = np.mean([samples[x]["source_world_normals"][0][v] for x, v in g], axis=0)
+                    normal /= np.linalg.norm(normal)
+                    for x, v in sorted(g):
+                        component = ca if x == oi else cb
+                        local = local_a if x == oi else local_b
+                        max_before = max(
+                            max_before, float(np.linalg.norm(before[x][:, v] - world[:, gi, :3], axis=1).max())
+                        )
+                        f = fitted[x]
+                        f["positions"][v] = local[gi, :3]
+                        f["weights"][v] = 0
+                        f["weights"][v, component] = 1
+                        f["normals"][v] = np.linalg.solve(palettes[x][0, component, :3, :3], normal)
+                        locked[x].add(v)
+                        selected[x].append(v)
+                actual = {x: predicted(x) for x in (oi, other)}
+                after = max(
+                    float(np.linalg.norm(actual[x][:, v] - world[:, gi, :3], axis=1).max())
+                    for gi, g in enumerate(groups)
+                    for x, v in g
+                )
+                assert after < 2e-6, (oi, other, after)
+                rows.append(
+                    dict(
+                        joint=oi,
+                        neighbor=other,
+                        neighbor_fitted=True,
+                        vertices=len(selected[oi]),
+                        neighbor_vertices=len(selected[other]),
+                        groups=len(groups),
+                        palette_component=ca,
+                        neighbor_palette_component=cb,
+                        before_max=max_before,
+                        after_max=after,
+                        local_variation=variation,
+                        indices=selected[oi],
+                        neighbor_indices=selected[other],
+                        members=[sorted(g) for g in groups],
+                    )
+                )
+
+        for oi, f in fitted.items():
+            j = samples[oi]
+            used = j["visible_vertices"]
+            error = np.linalg.norm(predicted(oi) - j["source_world_positions"], axis=2)
+            normals = np.array(j["source_world_normals"])
+            normals /= np.linalg.norm(normals, axis=2)[..., None]
+            actual = np.einsum("tkij,vj,vk->tvi", palettes[oi][:, :, :3, :3], f["normals"], f["weights"])
+            actual /= np.linalg.norm(actual, axis=2)[..., None]
+            angles = np.degrees(np.arccos(np.clip(np.sum(actual * normals, axis=2), -1, 1)))
+            f["evaluation_max"] = float(error[manifest["evaluation_indices"]][:, used].max())
+            f["evaluation_normal_max_degrees"] = float(angles[manifest["evaluation_indices"]][:, used].max())
+            f["neutral_max"] = float(error[0].max())
+        return rows
+
+    originals.append((sw_mod, "constrain_boundaries", orig_cb))
+    sw_mod.constrain_boundaries = fast_constrain_boundaries
+    _rebind_attr(
+        all_candidates,
+        ("constrain_boundaries",),
+        orig_cb,
+        fast_constrain_boundaries,
+        originals,
+        skip_ids=(id(sw_mod),),
+    )
+
 
 def _load_optional_hotspot_modules(modules, editor_paths_mod, skip_doa2u_source_hooks=False):
     if hasattr(editor_paths_mod, "data") and not callable(editor_paths_mod.data):
@@ -1448,12 +1881,38 @@ def install_runtime_hooks(
 
             originals.append((cli_mod, "verify", orig_verify))
             cli_mod.verify = fast_verify
+        # Skip pretty-printing intermediate JSON manifests so CPython uses C _json.c_make_encoder.
+        orig_json_dumps = json.dumps
+
+        def fast_json_dumps(obj, *args, **kwargs):
+            if kwargs.get("indent") is not None and not kwargs.get("sort_keys"):
+                kwargs = dict(kwargs)
+                kwargs.pop("indent", None)
+                kwargs.setdefault("separators", (",", ":"))
+            return orig_json_dumps(obj, *args, **kwargs)
+
+        originals.append((json, "dumps", orig_json_dumps))
+        json.dumps = fast_json_dumps
+        # Skip writing dead body/binding/{original,converted}.tpr (~13 MB/costume) when binding probe is skipped.
+        orig_write_bytes = Path.write_bytes
+
+        def fast_write_bytes(self, data):
+            if self.name in ("original.tpr", "converted.tpr") and self.parent.name == "binding":
+                return len(data)
+            return orig_write_bytes(self, data)
+
+        originals.append((Path, "write_bytes", orig_write_bytes))
+        Path.write_bytes = fast_write_bytes
     if "tools.doa2u_resources.morph" in optional:
         _install_morph_hook(optional["tools.doa2u_resources.morph"], all_candidates, originals, job_caches)
     if "tools.doa2u_resources.formats" in optional:
         _install_xpr_vertices_hook(optional["tools.doa2u_resources.formats"], originals, job_caches)
     if "tools.doa4_resources.formats" in optional:
         _install_strip_faces_hook(optional["tools.doa4_resources.formats"], all_candidates, originals)
+    if "doa3_resource_writer" in optional:
+        _install_object_info_hook(optional["doa3_resource_writer"], all_candidates, originals)
+    if "doa2u_seam_writer" in optional:
+        _install_seam_border_hook(optional["doa2u_seam_writer"], all_candidates, originals)
 
     handle = RuntimeHandle(
         machine_cache,

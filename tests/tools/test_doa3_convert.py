@@ -1506,7 +1506,7 @@ class Doa3MorphAndApaTests(unittest.TestCase):
         self.assertAlmostEqual(v_body[1], 0.2, places=5)
 
     def test_batch_worker_variants_and_cli_probe_exe(self) -> None:
-        from doa3_importer import batch_worker, cli
+        from tools.doa3_importer import batch_worker, cli
 
         sample_src = (
             "def main():\n"
@@ -1546,7 +1546,7 @@ class Doa3MorphAndApaTests(unittest.TestCase):
         self.assertEqual(args.probe_exe, "/tmp/dead_or_alive_4")
 
     def test_convert_routes_pooled_unified_pool(self) -> None:
-        from doa3_importer import convert
+        from tools.doa3_importer import convert
         tmp = tempfile.mkdtemp(prefix="doa3_pool_test_")
         try:
             fake_batch = os.path.join(tmp, "fake_batch.py")

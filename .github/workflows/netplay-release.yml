@@ -60,6 +60,10 @@ jobs:
         run: |
           python -I doa4-recomp/tools/doa2u_asset.py --check-pin doa4-recomp/doa2u_importer_pin.txt
           if ($LASTEXITCODE -ne 0) { throw 'the DOA2U importer pin is missing or malformed' }
+          if (Test-Path doa4-recomp/doa2u_importer_pin_linux.txt) {
+            python -I doa4-recomp/tools/doa2u_asset.py --check-pin doa4-recomp/doa2u_importer_pin_linux.txt
+            if ($LASTEXITCODE -ne 0) { throw 'the Linux DOA2U importer pin is malformed' }
+          }
           # the exe is built with this pin and downloads the importer file it names (tools/doa2u_asset.py makes both)
 
   build:
@@ -616,12 +620,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "CHANGELOG.md has no section for ${version}: add '## $version (<date>)' with the release's notes" }
           $changes = Get-Content -Raw -Encoding utf8 changes.md
           $importer = (Get-Content doa4-recomp/doa2u_importer_pin.txt | ConvertFrom-StringData).name
+          $linuxImporterLine = ''
+          if (Test-Path doa4-recomp/doa2u_importer_pin_linux.txt) {
+            $linuxImporter = (Get-Content doa4-recomp/doa2u_importer_pin_linux.txt | ConvertFrom-StringData).name
+            $linuxImporterLine = "`nThe Linux DOA2U/DOA3 importer ($linuxImporter) is downloaded by the Linux build on the first costume import."
+          }
           $notes = @"
           Dead or Alive 4 Online, built from commit $env:GITHUB_SHA (SDK $($pin.repo) $($pin.commit), LLVM 23.1.4).
 
           Download the zip (or use Check for Updates in the game's Online tab).
           The DOA2U importer ($importer) is downloaded by the game on the first DOA2U import.
-          Linux x86-64: download DOA4-${{ needs.preflight.outputs.tag }}-Linux-x64.tar.gz (Ubuntu 22.04+ / Debian 12+ / SteamOS / Arch / Fedora; supports Windows-Linux cross-play).
+          Linux x86-64: download DOA4-${{ needs.preflight.outputs.tag }}-Linux-x64.tar.gz (Ubuntu 22.04+ / Debian 12+ / SteamOS / Arch / Fedora; supports Windows-Linux cross-play).$linuxImporterLine
           "@
           $notes = "What's new in ${version}:`n`n$changes`n$notes"
           Set-Content notes.md $notes -Encoding utf8
