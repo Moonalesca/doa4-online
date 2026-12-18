@@ -111,6 +111,7 @@ RuntimeState& St() {
 
 std::atomic<bool> g_active{false};
 std::atomic<bool> g_resim_active{false};
+std::atomic<bool> g_gpu_discard_active{false};
 std::atomic<int64_t> g_current_cut_key{-1};
 std::atomic<uint8_t> g_hud_window{0};
 std::atomic<uint8_t> g_hud_recent_depth{0};
@@ -208,6 +209,7 @@ void EndGpuDiscardLocked(RuntimeState& s) {
     rex::savestate::EndGpuDiscard();
     s.discard_active = false;
   }
+  g_gpu_discard_active.store(false, std::memory_order_release);
 }
 
 void ClearSfxLocked(RuntimeState& s) {
@@ -344,6 +346,7 @@ uint8_t ConfiguredWindow() {
 bool Enabled() { return ConfiguredWindow() > 0; }
 bool Active() { return g_active.load(std::memory_order_acquire); }
 bool ResimActive() { return g_resim_active.load(std::memory_order_acquire); }
+bool GpuDiscardActive() { return g_gpu_discard_active.load(std::memory_order_acquire); }
 int64_t CurrentCutKey() { return g_current_cut_key.load(std::memory_order_acquire); }
 
 bool TakeSceneDiscontinuity() {
@@ -589,6 +592,7 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
         g_hud_depth_us.store(s.resim_start_us, std::memory_order_release);
         s.scene_discontinuity = true;
         s.discard_active = true;
+        g_gpu_discard_active.store(true, std::memory_order_release);
         if (plan->first_resim_tick >= plan->target_tick) {
           // Single-frame re-sim (depth == 1) completes on this frame's OnMatchStepPost without re-entering Path [A].
           s.sfx_resim_end_pending = true;

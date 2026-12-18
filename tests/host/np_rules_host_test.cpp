@@ -2104,7 +2104,9 @@ static void TestRollbackHelpers() {
   Group("RollbackDelayFromRtt: RTT breakpoints and unmeasured default");
   CHECK(rules::RollbackDelayFromRtt(-1) == 2);
   CHECK(rules::RollbackDelayFromRtt(0) == 1);
-  CHECK(rules::RollbackDelayFromRtt(65) == 1);
+  CHECK(rules::RollbackDelayFromRtt(40) == 1);
+  CHECK(rules::RollbackDelayFromRtt(41) == 2);
+  CHECK(rules::RollbackDelayFromRtt(65) == 2);
   CHECK(rules::RollbackDelayFromRtt(66) == 2);
   CHECK(rules::RollbackDelayFromRtt(100) == 2);
   CHECK(rules::RollbackDelayFromRtt(101) == 3);

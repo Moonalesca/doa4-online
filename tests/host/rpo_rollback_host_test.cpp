@@ -250,7 +250,15 @@ void TestFramePaceAndRbCapWire() {
   us = ComputeFramePaceUs(100, 100, 2, 60, &ema);
   CHECK(us == 15500);
 
-  // Clearly ahead of peer (>= 1.25f): local=105, remote_max=100, delay=2, rtt=60 -> raw_ahead = 7 - 1.8 = 5.2.
+  // Synced peers with normal ~1.0-1.6f send/poll quantization + relay jitter: must stay in deadband (no mutual braking).
+  ema = 1.5f;
+  us = ComputeFramePaceUs(100, 99, 2, 60, &ema);  // raw_ahead = 100 - 97 - 1.8 = 1.2, smoothed = 1.455
+  CHECK(us == 15500);
+  ema = 1.7f;
+  us = ComputeFramePaceUs(100, 99, 2, 60, &ema);  // raw_ahead = 1.2, smoothed = 1.625
+  CHECK(us == 15500);
+
+  // Clearly ahead of peer (>= 1.75f): local=105, remote_max=100, delay=2, rtt=60 -> raw_ahead = 7 - 1.8 = 5.2.
   ema = 2.0f;
   us = ComputeFramePaceUs(105, 100, 2, 60, &ema);
   CHECK(us > 16667 && us <= 18167);

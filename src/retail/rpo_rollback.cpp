@@ -38,9 +38,10 @@ int ComputeFramePaceUs(uint32_t local_tick, uint32_t min_remote_max_frame, uint3
   *ema_ahead = smoothed;
   // Match P2P rollback's kRbFrameFloorUs (15,500 us, ~64.5 Hz) inside the deadband so DOA4's own 60 Hz timer
   // holds a locked 60 FPS and immediately absorbs rollback resim bursts instead of throttling down to 53-55 FPS.
-  // Only brake when genuinely > 1.25 frames ahead (above normal ~1f relay/polling quantization).
-  if (smoothed < 1.25f) return 15500;
-  const int extra = std::clamp(static_cast<int>(std::lround((static_cast<double>(smoothed) - 1.0) * 450.0)), 0, 1500);
+  // Only brake when genuinely >= 1.75 frames ahead (above normal ~1.0-1.6f send/poll quantization + relay jitter,
+  // preventing both synced peers from mutually braking each other).
+  if (smoothed < 1.75f) return 15500;
+  const int extra = std::clamp(static_cast<int>(std::lround((static_cast<double>(smoothed) - 1.75) * 450.0)), 0, 1500);
   return 16667 + extra;
 }
 

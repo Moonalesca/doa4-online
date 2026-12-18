@@ -1,6 +1,7 @@
 // Third-party code: DOA2U import patch (2026-11-04), used in DOA4 Online with its authors' permission; see THIRD_PARTY_NOTICES.md.
 #include "generated/default/dead_or_alive_4_funcs.h"
 #include "doa2u_runtime.h"
+#include "retail/rpo_rollback_runtime.h"
 #include "rollback/rb_announce.h"
 #include "doa2u_bridge.h"
 #include "doa2u_surface.h"
@@ -62,6 +63,7 @@ struct Instance {
   std::array<d2::Matrix,6> wing_frames{};
   bool wings_ready=false;
   d2::ArmRollFrame arm_roll_frame;
+  d2::BoneBank arm_roll_source{};
   uint32_t arm_roll_frame_number=UINT32_MAX;
   uint32_t sec4_checked_ptr=0;
   uint8_t sec4_kind=0;  // 0=unchecked, 1=valid_proxy, 2=extruded_prism, 3=empty
@@ -1439,6 +1441,7 @@ bool head_chain(PPCContext& ctx,uint8_t* base,uint32_t descriptor,bool reset) {
   }
 }
 void draw(PPCContext& ctx,uint8_t* base,uint32_t target,uint32_t composed) {
+  if (doa4::rpo::rollback::GpuDiscardActive()) return;
   const uint32_t holder=REX_LOAD_U32(0x8302B908);
   if(!holder) return;
   const uint32_t model=REX_LOAD_U32(holder);
@@ -1516,7 +1519,11 @@ void draw(PPCContext& ctx,uint8_t* base,uint32_t target,uint32_t composed) {
         for(uint32_t k=0;k<found->vertices;++k){d2::Vertex v;for(unsigned j=0;j<3;++j){v.position[j]=std::bit_cast<float>(REX_LOAD_U32(pointer+k*32+j*4));v.normal[j]=std::bit_cast<float>(REX_LOAD_U32(pointer+k*32+12+j*4));}native_arm_input.push_back(v);}
       }
       std::lock_guard lock(registry_mutex);
-      if(instance->arm_roll_frame_number!=frame){instance->arm_roll_frame=d2::PrepareArmRoll(package.arm_roll,package.surface,arm_physical);instance->arm_roll_frame_number=frame;}
+      if(instance->arm_roll_frame_number!=frame || instance->arm_roll_source!=arm_physical){
+        instance->arm_roll_frame=d2::PrepareArmRoll(package.arm_roll,package.surface,arm_physical);
+        instance->arm_roll_source=arm_physical;
+        instance->arm_roll_frame_number=frame;
+      }
       values=d2::EvaluateArmRoll(package.arm_roll,instance->arm_roll_frame,object,physical,actual_draw,native_arm_input);
     }
     // Weighted output and source approximate forearm rotations can change

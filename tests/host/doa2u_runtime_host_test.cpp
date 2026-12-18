@@ -22,6 +22,7 @@
 
 #include "generated/default/dead_or_alive_4_init.h"
 
+#include "../../src/doa2u_arm_roll.h"
 #include "../../src/doa2u_bridge.h"
 #include "../../src/doa2u_guest_accessory.h"
 #include "../../src/doa2u_guest_chain.h"
@@ -6094,6 +6095,69 @@ void CaseBindEnablesDoa2uEyelashAlphaBlend() {
   if (g_failures) DumpLog();
 }
 
+void CaseArmRollDegenerateForearmFallsBack() {
+  using namespace doa4::doa2u;
+  Surface surface{};
+  auto make_obj = [](uint32_t id, uint32_t bone, double x) {
+    Object o{};
+    o.source_object = id;
+    o.kind = 0;
+    o.bone1 = bone;
+    o.bone2 = bone;
+    o.rest.push_back(Vertex{{x, 1.0, 0.0}, {0.0, 1.0, 0.0}});
+    return o;
+  };
+  // One side with upper_end > upper_start (direction = +1): wrist collapses behind lower_start = 0.5.
+  // Second side with upper_end < upper_start (direction = -1): valid forearm length = 0.5 (control).
+  surface.objects.push_back(make_obj(10, 8, 0.25));   // side 0 upper arm
+  surface.objects.push_back(make_obj(11, 4, 0.20));   // side 0 forearm (collapsed behind lower_start = 0.5)
+  surface.objects.push_back(make_obj(12, 4, 0.10));   // side 0 wrist (collapsed behind lower_start = 0.5)
+  surface.objects.push_back(make_obj(20, 14, -0.25)); // side 1 upper arm
+  surface.objects.push_back(make_obj(21, 10, -0.80)); // side 1 forearm
+  surface.objects.push_back(make_obj(22, 10, -1.00)); // side 1 wrist (length = 0.5 along direction = -1)
+
+  ArmRollRules rules{};
+  ArmRollRule r0{};
+  r0.upper = 8; r0.forearm = 4; r0.raw = 30; r0.aligned = 26;
+  r0.shoulder = UINT32_MAX; r0.elbow = UINT32_MAX;
+  r0.arm = 10; r0.lower = 11; r0.wrist = 12;
+  r0.upper_start = 0.0; r0.upper_end = 0.5; r0.lower_start = 0.5;
+  r0.lower_parts = {11};
+  rules.arms.push_back(r0);
+
+  ArmRollRule r1{};
+  r1.upper = 14; r1.forearm = 10; r1.raw = 31; r1.aligned = 27;
+  r1.shoulder = UINT32_MAX; r1.elbow = UINT32_MAX;
+  r1.arm = 20; r1.lower = 21; r1.wrist = 22;
+  r1.upper_start = 0.0; r1.upper_end = -0.5; r1.lower_start = -0.5;
+  r1.lower_parts = {21};
+  rules.arms.push_back(r1);
+
+  BoneBank bank{};
+  for (auto& m : bank) m = Identity();
+  // Apply a 0.6 rad roll on aligned bones 26 and 27.
+  const double roll_a = 0.6;
+  bank[26][5] = bank[26][10] = std::cos(roll_a);
+  bank[26][6] = std::sin(roll_a);
+  bank[26][9] = -bank[26][6];
+  bank[27] = bank[26];
+
+  const ArmRollFrame f = PrepareArmRoll(rules, surface, bank);
+  CHECK(f.angles.size() == 2);
+  CHECK(std::abs(f.angles[0] - roll_a) < 1e-9);
+  CHECK(f.elbow_angles[0] == 0.0);
+  CHECK(std::abs(f.lower_ends[0] - (r0.lower_start + 0.01)) < 1e-12);
+  // Control side 1: upper_length = 0.5, length = 0.3 (min of wrist -1.0 and lower -0.8 along -1 is 0.8 -> -0.8, len = 0.3).
+  const double expected_elbow1 = roll_a * 0.3 / (0.5 + 0.3);
+  CHECK(std::abs(f.elbow_angles[1] - expected_elbow1) < 1e-9);
+
+  // EvaluateArmRoll must succeed without throwing on collapsed side 0 (both upper arm and forearm).
+  const auto out_arm = EvaluateArmRoll(rules, f, surface.objects[0], bank, Identity());
+  const auto out_low = EvaluateArmRoll(rules, f, surface.objects[1], bank, Identity());
+  CHECK(out_arm.size() == 1 && std::isfinite(out_arm[0].position[1]) && std::isfinite(out_arm[0].normal[1]));
+  CHECK(out_low.size() == 1 && std::abs(out_low[0].position[1] - 1.0) < 1e-9 && std::abs(out_low[0].position[2]) < 1e-9);
+}
+
 struct Case {
   const char* name;
   void (*run)();
@@ -6268,6 +6332,7 @@ const Case kCases[] = {
     {"portrait_neckless_doa3_raise", CasePortraitNecklessDoa3Raise},
     {"model_init_sanitizes_doa2u_eye_morphs_only", CaseModelInitSanitizesDoa2uEyeMorphsOnly},
     {"bind_enables_doa2u_eyelash_alpha_blend", CaseBindEnablesDoa2uEyelashAlphaBlend},
+    {"arm_roll_degenerate_forearm_falls_back", CaseArmRollDegenerateForearmFallsBack},
 };
 
 int RunCase(const std::string& name) {

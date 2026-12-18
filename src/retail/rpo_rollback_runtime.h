@@ -26,6 +26,7 @@ bool Enabled();
 uint8_t ConfiguredWindow();
 bool Active();
 bool ResimActive();
+bool GpuDiscardActive();
 int64_t CurrentCutKey();
 bool TakeSceneDiscontinuity();
 HudState HudSnapshot();
@@ -55,6 +56,7 @@ inline bool Enabled() { return false; }
 inline uint8_t ConfiguredWindow() { return 0; }
 inline bool Active() { return false; }
 inline bool ResimActive() { return false; }
+inline bool GpuDiscardActive() { return false; }
 inline int64_t CurrentCutKey() { return -1; }
 inline bool TakeSceneDiscontinuity() { return false; }
 inline HudState HudSnapshot() { return HudState{}; }
