@@ -4889,6 +4889,37 @@ def test_np_tools_parallel_jobs(root):
               f"test_np_tools rejects invalid NP_TOOLS_JOBS={bad!r}: rc={rcb}\n{outb}")
 
 
+def test_netplay_release_ci_speedups(root):
+    """Project 2 Task 4: caching, dead_or_alive_4_common full-core build, sharded tests, and USE_SELF_HOSTED_BUILD."""
+    t = workflow_text()
+    check("actions/cache@v4" in t, "netplay-release: uses actions/cache@v4")
+    for needle in ("llvm-23.1.4-win-x64", "netplay_sdk.txt", "ccache", "lto_cache"):
+        check(needle in t, f"netplay-release: caches/configures {needle}")
+    check("USE_SELF_HOSTED_BUILD" in t and "windows-2025-vs2026" in t and "ubuntu-22.04" in t,
+          "netplay-release: supports opt-in USE_SELF_HOSTED_BUILD defaulting to GitHub-hosted runners")
+    # Both build and build-linux compile dead_or_alive_4_common at full runner cores before dead_or_alive_4
+    m_win = re.search(r"(?ms)^  build:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", t)
+    m_lin = re.search(r"(?ms)^  build-linux:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", t)
+    m_ht = re.search(r"(?ms)^  host-tests:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", t)
+    m_np = re.search(r"(?ms)^  netplay-tool-tests:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", t)
+    wj = m_win.group(1) if m_win else ""
+    lj = m_lin.group(1) if m_lin else ""
+    htj = m_ht.group(1) if m_ht else ""
+    npj = m_np.group(1) if m_np else ""
+    check("--target dead_or_alive_4_common" in wj and wj.index("--target dead_or_alive_4_common") < wj.index("--target dead_or_alive_4 "),
+          "netplay-release build: compiles dead_or_alive_4_common at full cores before dead_or_alive_4")
+    check("--target dead_or_alive_4_common" in lj and lj.index("--target dead_or_alive_4_common") < lj.index("--target dead_or_alive_4 "),
+          "netplay-release build-linux: compiles dead_or_alive_4_common at full cores before dead_or_alive_4")
+    check("shard: [1, 2, 3, 4, 5, 6]" in htj and "--shard ${{ matrix.shard }}/6" in htj and "--lld" in htj,
+          "netplay-release host-tests: 6 parallel shards with --lld")
+    check("shard: [1, 2, 3, 4]" in npj and "NP_TOOLS_JOBS=2" in npj and "NP_TOOLS_SHARD=${{ matrix.shard }}/4" in npj,
+          "netplay-release netplay-tool-tests: 4 shards with NP_TOOLS_JOBS=2")
+    doc_path = os.path.join(REPO, "docs", "SELF_HOSTED_RUNNER.md")
+    doc = read(doc_path).decode("utf-8") if os.path.isfile(doc_path) else ""
+    check(bool(doc) and "USE_SELF_HOSTED_BUILD" in doc and "22.04" in doc and "2.35" in doc,
+          "docs/SELF_HOSTED_RUNNER.md documents USE_SELF_HOSTED_BUILD and Ubuntu 22.04 GLIBC <= 2.35 container")
+
+
 # ---- the Linux job: run_host_tests_posix.py, tests/host/posix_manifest.txt, linux-build.yml -------------------------
 
 RUN_POSIX = os.path.join(TOOLS, "run_host_tests_posix.py")
@@ -6194,7 +6225,7 @@ def test_netplay_release_linux_job(root):
     m_linux = re.search(r"(?ms)^  build-linux:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", t)
     check(m_linux is not None, "netplay-release: has build-linux job")
     lj = m_linux.group(1) if m_linux else ""
-    check("runs-on: ubuntu-22.04" in lj, "netplay-release build-linux: runs on ubuntu-22.04")
+    check("ubuntu-22.04" in lj and "ubuntu-24.04" not in lj, "netplay-release build-linux: defaults to ubuntu-22.04 (never 24.04)")
     check("glslc" not in lj, "netplay-release build-linux: does not install Ubuntu-24.04-only glslc on 22.04")
     check("libc++-23-dev" in lj and "libc++abi-23-dev" in lj and "-stdlib=libc++" in lj,
           "netplay-release build-linux: uses Clang 23 libc++ (supports C++23 <format> with zero GLIBCXX dep)")
