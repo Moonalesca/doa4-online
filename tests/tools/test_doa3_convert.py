@@ -1508,6 +1508,195 @@ class Doa3MorphAndApaTests(unittest.TestCase):
         self.assertEqual(v_eye[3:], (0.0, 0.0, 1.0, 0.5, 0.5))
         self.assertAlmostEqual(v_body[1], 0.2, places=5)
 
+    def test_apply_ayane_neck_seam_blend_feathers_top_and_preserves_chest_seam(self) -> None:
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed")
+        doa3_worker = self.doa3_worker
+
+        w_n, h_n = 16, 64
+        w_h, h_h = 4, 4
+        neck_init = np.zeros((h_n, w_n, 4), dtype=np.uint8)
+        neck_init[:, :, :3] = (252, 201, 167)
+        neck_init[:, :, 3] = 255
+        head_init = np.zeros((h_h, w_h, 4), dtype=np.uint8)
+        head_init[:, :, :3] = (244, 193, 162)
+        head_init[:, :, 3] = 255
+
+        neck_dxt1 = doa3_worker._encode_dxt1_level(neck_init)
+        head_dxt1 = doa3_worker._encode_dxt1_level(head_init)
+        xb = bytearray(neck_dxt1 + head_dxt1)
+        orig_neck_dxt1 = bytes(neck_dxt1)
+
+        tex_neck = SimpleNamespace(format=0x0C, width=w_n, height=h_n, mipmaps=1, data_offset=0)
+        tex_head = SimpleNamespace(format=0x0C, width=w_h, height=h_h, mipmaps=1, data_offset=len(neck_dxt1))
+
+        # Four seam vertices shared between head and neck at v=0.25, plus four lower chest-seam verts at v=0.80.
+        seam_pts = [
+            ((0.0, 0.03, -0.03), (0.0, 0.0, -1.0), (0.0, 0.25)),
+            ((-0.04, 0.03, 0.0), (-1.0, 0.0, 0.0), (0.25, 0.25)),
+            ((0.0, 0.03, 0.05), (0.0, 0.0, 1.0), (0.50, 0.25)),
+            ((0.04, 0.03, 0.0), (1.0, 0.0, 0.0), (0.75, 0.25)),
+        ]
+        chest_pts = [
+            ((0.0, -0.01, -0.03), (0.0, 0.0, -1.0), (0.0, 0.80)),
+            ((-0.04, -0.01, 0.0), (-1.0, 0.0, 0.0), (0.25, 0.80)),
+            ((0.0, -0.01, 0.05), (0.0, 0.0, 1.0), (0.50, 0.80)),
+            ((0.04, -0.01, 0.0), (1.0, 0.0, 0.0), (0.75, 0.80)),
+        ]
+        head_stream = SimpleNamespace(tag="head")
+        neck_stream = SimpleNamespace(tag="neck")
+        fake_xpr = SimpleNamespace(
+            textures=[tex_neck, tex_head],
+            objects=[
+                SimpleNamespace(
+                    index=0,
+                    materials=[SimpleNamespace(textures=[0]), SimpleNamespace(textures=[1])],
+                    streams=[head_stream],
+                ),
+                SimpleNamespace(
+                    index=1,
+                    materials=[SimpleNamespace(textures=[0])],
+                    streams=[neck_stream],
+                ),
+            ],
+            vertices=lambda s: seam_pts if s.tag == "head" else (seam_pts + chest_pts),
+        )
+        fake_cat = SimpleNamespace(
+            joints=[{"object": 1, "bone1": 1, "bone2": 0}],
+            banks=[{"pairs": [{"selector": 1, "object": 0}]}],
+        )
+
+        doa3_worker._apply_ayane_neck_seam_blend(xb, fake_xpr, fake_cat)
+
+        out_rgba = doa3_worker._decode_dxt1_rgba(bytes(xb[:len(neck_dxt1)]), w_n, h_n)
+        head_rgba = doa3_worker._decode_dxt1_rgba(head_dxt1, w_h, h_h)
+        target_rgb = head_rgba[0, 0, :3].astype(int)
+        # Seam row (y = 16 -> v = 0.25) matches head mat[1] RGB cleanly.
+        seam_rgb = out_rgba[16, 8, :3].astype(int)
+        self.assertLessEqual(int(np.max(np.abs(seam_rgb - target_rgb))), 1)
+        # Mid-neck transition row (y = 34 -> v = 0.54, dv = 0.29) sits strictly between head and body skin tones.
+        mid_rgb = out_rgba[34, 8, :3].astype(int)
+        self.assertGreater(mid_rgb[0], target_rgb[0])
+        self.assertLess(mid_rgb[0], 252)
+        # Lower chest-seam DXT1 rows (y >= 48 -> v >= 0.75) remain bit-identical to original DXT1 blocks.
+        row_bytes = (w_n // 4) * 8
+        self.assertEqual(bytes(xb[12 * row_bytes:len(neck_dxt1)]), orig_neck_dxt1[12 * row_bytes:])
+
+    def test_apply_ayane_neck_spline_polish_remaps_weights_preserves_rest_pose_and_prevents_fold(self) -> None:
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed")
+        doa3_worker = self.doa3_worker
+
+        # Build a synthetic J(1,0) neck joint matching aya02's topology:
+        # v0: w=0 chin seam, v1: w=16 chest seam, v2: w=8 front-side, v3: w=13 front-throat.
+        t_rest = np.array([0.0, -0.2875, 0.03], dtype=np.float64)
+        rel_rest = np.eye(4, dtype=np.float64)
+        rel_rest[:3, 3] = t_rest
+        raw = [
+            np.array([1.0, 0.0, 0.0]), np.array([1.0, 0.0, 0.0]),
+            np.array([0.0, 1.0, 0.0]), np.array([0.0, 1.0, 0.0]),
+            np.array([0.0, 0.0, 1.0]), np.array([0.0, 0.0, 1.0]),
+            np.array([0.0, 0.0262, 0.01652]),
+            np.array([0.0, 0.28914, -0.01406]),
+            np.array([0.0, 0.28914, -0.01406]),
+            np.array([0.0, 0.0262, 0.01652]),
+        ]
+        rest_verts = [
+            (np.array([0.0, 0.0116, 0.0519]), np.array([0.0, -0.393, 0.920])),   # v0: w=0 chin
+            (np.array([0.0, -0.0120, 0.0514]), np.array([0.0, 0.294, 0.956])),   # v1: w=16 chest
+            (np.array([0.0296, 0.0131, 0.0340]), np.array([0.672, 0.171, 0.720])),  # v2: w=8 front-side
+            (np.array([0.0079, 0.0043, 0.0496]), np.array([0.270, -0.132, 0.954])),  # v3: w=13 throat
+        ]
+        xb = bytearray(4 * 32)
+        for vi, (rp, rn) in enumerate(rest_verts):
+            rn_u = rn / np.linalg.norm(rn)
+            struct.pack_into("<8f", xb, vi * 32, *rp.tolist(), *rn_u.tolist(), 0.5, 0.5)
+
+        # Build CAT joint vertex table (10 controls * 16B + 3 records * 32B) and pattern table.
+        verts_off = 0x40
+        pat_off = 0x160
+        cb = bytearray(0x200)
+        for ci, c in enumerate(raw):
+            struct.pack_into("<3f", cb, verts_off + ci * 16, *c.tolist())
+
+        # Encode records in their original spline frames (w=16 for v1, w=8 for v2, w=13 for v3).
+        orig_specs = [(16, 1), (8, 2), (13, 3)]
+        p_cur = pat_off
+        v_cur = verts_off + 160
+        w_offsets = []
+        rec_offsets = []
+        for gw, vi in orig_specs:
+            w_offsets.append(p_cur)
+            struct.pack_into("<4I", cb, p_cur, gw, vi * 32, 0xFFFFFFFF, 0xFFFFFFFF)
+            p_cur += 16
+            f_rest = doa3_worker._eval_spline_frame(raw, rel_rest, gw)
+            f_inv = np.linalg.inv(f_rest)
+            rp, rn = rest_verts[vi]
+            rn_u = rn / np.linalg.norm(rn)
+            p0 = f_inv[:3, :3] @ rp + f_inv[:3, 3]
+            n0 = f_inv[:3, :3] @ rn_u
+            rec_offsets.append(v_cur)
+            struct.pack_into("<3f", cb, v_cur, *p0.tolist())
+            struct.pack_into("<3f", cb, v_cur + 16, *n0.tolist())
+            v_cur += 32
+        struct.pack_into("<I", cb, p_cur, 0)
+
+        fake_xpr = SimpleNamespace(
+            objects=[SimpleNamespace(index=0, streams=[SimpleNamespace(slot=0, stride=32, count=4, vertex_offset=0)])]
+        )
+        fake_cat = SimpleNamespace(
+            joints=[{"object": 0, "bone1": 1, "bone2": 0, "vertices": verts_off, "pattern": pat_off}]
+        )
+
+        # Non-Ayane assets must be left untouched.
+        xb_noop, cb_noop = bytearray(xb), bytearray(cb)
+        doa3_worker._apply_ayane_neck_spline_polish(xb_noop, cb_noop, fake_xpr, fake_cat, "kas00")
+        self.assertEqual(xb_noop, xb)
+        self.assertEqual(cb_noop, cb)
+
+        doa3_worker._apply_ayane_neck_spline_polish(xb, cb, fake_xpr, fake_cat, "aya02")
+
+        # Weights remapped: 16 unchanged, 8 -> 5, 13 -> 6.
+        new_weights = [struct.unpack_from("<I", cb, off)[0] for off in w_offsets]
+        self.assertEqual(new_weights, [16, 5, 6])
+
+        # Rest-pose positions remain exact (< 1e-5 m) after re-expressing records in the new frames.
+        for gw, vi, roff in zip(new_weights, [1, 2, 3], rec_offsets):
+            f_new = doa3_worker._eval_spline_frame(raw, rel_rest, gw)
+            p0 = np.array(struct.unpack_from("<3f", cb, roff), dtype=np.float64)
+            n0 = np.array(struct.unpack_from("<3f", cb, roff + 16), dtype=np.float64)
+            ep = f_new[:3, :3] @ p0 + f_new[:3, 3]
+            self.assertLess(float(np.linalg.norm(ep - rest_verts[vi][0])), 1e-5)
+            # Rest-pose vertex normal in xb stays synced with the damped spline record normal.
+            xb_n = np.array(struct.unpack_from("<3f", xb, vi * 32 + 12), dtype=np.float64)
+            en = f_new[:3, :3] @ n0
+            self.assertGreater(float(np.dot(xb_n, en)), 0.99999)
+
+        # w=0 chin seam and w=16 chest seam normals in xb are untouched; w=8->5 front-side ny damped to ~+0.02.
+        v0_n = struct.unpack_from("<3f", xb, 0 * 32 + 12)
+        v1_n = struct.unpack_from("<3f", xb, 1 * 32 + 12)
+        v2_n = struct.unpack_from("<3f", xb, 2 * 32 + 12)
+        self.assertAlmostEqual(v0_n[1], -0.393 / float(np.linalg.norm(rest_verts[0][1])), places=5)
+        self.assertAlmostEqual(v1_n[1], 0.294 / float(np.linalg.norm(rest_verts[1][1])), places=5)
+        self.assertAlmostEqual(v2_n[1], 0.021, delta=0.01)
+
+        # Under 20 deg chin-down pitch, remapped throat vertex v3 stays below w=0 chin seam v0
+        # (no inversion fold; original w=13 inverted by -7.6mm at 20 deg and -3.2mm at 14 deg).
+        import math
+        rad = math.radians(20.0)
+        rx = np.array([[1, 0, 0], [0, math.cos(rad), -math.sin(rad)], [0, math.sin(rad), math.cos(rad)]])
+        m1 = np.eye(4); m1[:3, :3] = rx; m1[:3, 3] = -t_rest
+        rel_pose = np.linalg.inv(m1)
+        f_pose_v3 = doa3_worker._eval_spline_frame(raw, rel_pose, 6)
+        p0_v3 = np.array(struct.unpack_from("<3f", cb, rec_offsets[2]), dtype=np.float64)
+        v0_world = (rx @ rest_verts[0][0]) - t_rest
+        v3_world = (rx @ (f_pose_v3[:3, :3] @ p0_v3 + f_pose_v3[:3, 3])) - t_rest
+        self.assertLess(v3_world[1], v0_world[1])
+
 
 if __name__ == "__main__":
     unittest.main()

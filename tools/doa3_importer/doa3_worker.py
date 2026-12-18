@@ -2489,6 +2489,335 @@ def _apply_kas10_modesty_texture(xb, xpr):
     _write_dxt1_with_mipmaps(xb, tex_back, np.clip(np.round(b_out), 0, 255).astype(np.uint8), b_mask)
 
 
+_AYANE_NECK_BLEND_ASSETS = frozenset({"aya00", "aya01", "aya02", "aya03", "aya04"})
+
+
+def _apply_ayane_neck_seam_blend(xb, xpr, cat):
+    """Feather the upper band of DOA3 Ayane's neck texture into her head's upper-neck skin tone.
+
+    In DOA3 (`aya00`–`aya04`), Ayane's head skin textures (`obj[2]` face and `mat[1]` under-chin/neck
+    cap) are cooler/darker beige while her separate `J(1,0)` neck texture (`256x128` DXT1) stays
+    uniformly bright warm peach all the way to the `HEAD <-> NECK` seam, producing a sharp ring
+    across her throat. DOA2U fixed this by painting a curved darker transition band along the
+    `HEAD <-> NECK` UV seam that feathers smoothly down into the chest tone below.
+
+    This pass reproduces DOA2U's smooth transition procedurally from DOA3's own textures and UVs:
+    it derives the exact periodic `v_top(u)` seam curve by matching `J(1,0)` neck vertices against
+    the head mesh in bone-1 space, reads the seam skin delta directly from `head mat[1]` vs. the
+    neck texture, and applies a smooth Hermite color shift across the upper ~50% of the neck span
+    while leaving the lower neck and `NECK <-> CHEST` seam DXT1 blocks untouched.
+    """
+    import numpy as np
+
+    neck_joints = [j for j in cat.joints if j.get("bone1") == 1 and j.get("bone2") == 0]
+    if not neck_joints:
+        return
+    neck_oi = neck_joints[0]["object"]
+    head_oi = None
+    for bank in cat.banks:
+        for pair in bank["pairs"]:
+            if pair["selector"] == 1:
+                head_oi = pair["object"]
+                break
+        if head_oi is not None:
+            break
+    if head_oi is None or neck_oi >= len(xpr.objects) or head_oi >= len(xpr.objects):
+        return
+
+    neck_obj = xpr.objects[neck_oi]
+    head_obj = xpr.objects[head_oi]
+    if not neck_obj.materials or not neck_obj.materials[0].textures or not neck_obj.streams:
+        return
+    if len(head_obj.materials) < 2 or not head_obj.materials[1].textures or not head_obj.streams:
+        return
+
+    neck_tex_idx = neck_obj.materials[0].textures[0]
+    head_tex_idx = head_obj.materials[1].textures[0]
+    if neck_tex_idx >= len(xpr.textures) or head_tex_idx >= len(xpr.textures):
+        return
+    tex_neck = xpr.textures[neck_tex_idx]
+    tex_head = xpr.textures[head_tex_idx]
+    if tex_neck.format != 0x0C or tex_head.format != 0x0C:
+        return
+    if tex_neck.width < 4 or tex_neck.height < 4 or tex_head.width < 4 or tex_head.height < 4:
+        return
+
+    neck_verts = xpr.vertices(neck_obj.streams[0])
+    head_verts = xpr.vertices(head_obj.streams[0])
+    if not neck_verts or not head_verts:
+        return
+
+    n_pos = np.asarray([v[0] for v in neck_verts], dtype=np.float32)
+    n_uv = np.asarray([v[2] for v in neck_verts], dtype=np.float32)
+    h_pos = np.asarray([v[0] for v in head_verts], dtype=np.float32)
+    h_uv = np.asarray([v[2] for v in head_verts], dtype=np.float32)
+
+    # Match each neck vertex to its nearest head vertex in shared bone-1 local space (seam <= 2mm).
+    diff = n_pos[:, None, :] - h_pos[None, :, :]
+    dists = np.linalg.norm(diff, axis=2)
+    nearest_h = np.argmin(dists, axis=1)
+    min_d = dists[np.arange(len(n_pos)), nearest_h]
+    seam_idx = np.flatnonzero(min_d < 0.002)
+    if len(seam_idx) < 4:
+        return
+
+    neck_bytes = bytes(xb[tex_neck.data_offset:tex_neck.data_offset + (tex_neck.width * tex_neck.height) // 2])
+    head_bytes = bytes(xb[tex_head.data_offset:tex_head.data_offset + (tex_head.width * tex_head.height) // 2])
+    neck_rgba = _decode_dxt1_rgba(neck_bytes, tex_neck.width, tex_neck.height).astype(np.float32)
+    head_rgba = _decode_dxt1_rgba(head_bytes, tex_head.width, tex_head.height).astype(np.float32)
+
+    def _sample_rgb(img, uvs):
+        ih, iw = img.shape[:2]
+        px = np.clip(np.round((uvs[:, 0] % 1.0) * (iw - 1)).astype(np.int32), 0, iw - 1)
+        py = np.clip(np.round((uvs[:, 1] % 1.0) * (ih - 1)).astype(np.int32), 0, ih - 1)
+        return img[py, px, :3]
+
+    head_rgb = np.median(_sample_rgb(head_rgba, h_uv[nearest_h[seam_idx]]), axis=0)
+    neck_top_rgb = np.median(_sample_rgb(neck_rgba, n_uv[seam_idx]), axis=0)
+    delta_rgb = head_rgb - neck_top_rgb
+    if float(np.linalg.norm(delta_rgb)) < 1.0:
+        return
+
+    # Build periodic piecewise-linear v_top(u) curve from the matched HEAD<->NECK seam vertices.
+    u_wrapped = n_uv[seam_idx, 0] % 1.0
+    v_seam = n_uv[seam_idx, 1]
+    bins = {}
+    for u_val, v_val in zip(u_wrapped.tolist(), v_seam.tolist()):
+        key = round(u_val, 3) % 1.0
+        bins.setdefault(key, []).append(v_val)
+    knots = sorted((u_k, float(np.mean(vs))) for u_k, vs in bins.items())
+    if len(knots) < 2:
+        return
+    u_pts = [knots[-1][0] - 1.0] + [k[0] for k in knots] + [knots[0][0] + 1.0]
+    v_pts = [knots[-1][1]] + [k[1] for k in knots] + [knots[0][1]]
+
+    h, w = tex_neck.height, tex_neck.width
+    u_grid = (np.arange(w, dtype=np.float32) + 0.5) / float(w)
+    v_grid = (np.arange(h, dtype=np.float32) + 0.5) / float(h)
+    v_top = np.interp(u_grid, u_pts, v_pts).astype(np.float32)
+
+    # Hold full head-seam tone through +0.10 UV (~13px past seam, covering DXT1 4x4 block, bilinear
+    # tap, and the first upper-neck polygon ring), then feather smoothly via Hermite smoothstep out
+    # to +0.46 UV (~59px, keeping all w=16 chest-seam vertices at dv >= 0.53 untouched).
+    # Blending directly toward `head_rgb` also softens the brighter baked neck highlight patch on
+    # the side-front of DOA3's texture (`u ≈ 0.25/0.75, y ≈ 32..64`), matching DOA2U's neck gradient.
+    dv = v_grid[:, None] - v_top[None, :]
+    t = np.clip((dv - 0.10) / (0.46 - 0.10), 0.0, 1.0)
+    alpha = 1.0 - (t * t * (3.0 - 2.0 * t))
+
+    out = neck_rgba.copy()
+    out[:, :, :3] = np.clip(
+        out[:, :, :3] * (1.0 - alpha[:, :, None]) + head_rgb[None, None, :] * alpha[:, :, None],
+        0.0,
+        255.0,
+    )
+    touched = alpha > 0.005
+    out_u8 = np.clip(np.round(out), 0, 255).astype(np.uint8)
+    _write_dxt1_with_mipmaps(xb, tex_neck, out_u8, touched)
+
+    # For uniform top-band blocks matching `head_rgb`, use standard 2/3-1/3 DXT1 endpoint bracketing
+    # (c0 = ceil RGB565, c1 = floor RGB565) so non-RGB565 seam tones like (244, 193, 162) hit exact
+    # dRGB=(0,0,0) across the HEAD<->NECK seam instead of snapping to the nearest single RGB565 step.
+    r_f, g_f, b_f = (float(head_rgb[0]), float(head_rgb[1]), float(head_rgb[2]))
+    r0, g0, b0 = min(31, int(math.ceil(r_f * 31.0 / 255.0))), min(63, int(math.ceil(g_f * 63.0 / 255.0))), min(31, int(math.ceil(b_f * 31.0 / 255.0)))
+    r1, g1, b1 = max(0, int(math.floor(r_f * 31.0 / 255.0))), max(0, int(math.floor(g_f * 63.0 / 255.0))), max(0, int(math.floor(b_f * 31.0 / 255.0)))
+    c0 = (r0 << 11) | (g0 << 5) | b0
+    c1 = (r1 << 11) | (g1 << 5) | b1
+    if c0 > c1:
+        p0 = _dxt1_rgb565_to_rgb888(np.array([c0], dtype=np.uint16))[0]
+        p1 = _dxt1_rgb565_to_rgb888(np.array([c1], dtype=np.uint16))[0]
+        pal = np.stack([p0, p1, (2.0 * p0 + p1) / 3.0, (p0 + 2.0 * p1) / 3.0], axis=0)
+        best_i = int(np.argmin(((pal - head_rgb[None, :]) ** 2).sum(axis=-1)))
+        mask32 = 0
+        for px_i in range(16):
+            mask32 |= best_i << (2 * px_i)
+        solid_blk = struct.pack("<HHI", c0, c1, mask32)
+        bw, bh = w // 4, h // 4
+        alpha_blk = alpha.reshape(bh, 4, bw, 4).transpose(0, 2, 1, 3)
+        rgb_blk = out_u8[:, :, :3].reshape(bh, 4, bw, 4, 3).transpose(0, 2, 1, 3, 4)
+        for by in range(bh):
+            for bx in range(bw):
+                if float(alpha_blk[by, bx].min()) >= 0.999 and float(np.max(np.abs(rgb_blk[by, bx].astype(np.float32) - head_rgb))) <= 0.6:
+                    off = tex_neck.data_offset + (by * bw + bx) * 8
+                    xb[off:off + 8] = solid_blk
+
+
+_AYANE_NECK_SPLINE_POLISH = {
+    # aya00..aya02 share the 65-vert neck mesh whose front-throat ring sits 7.3mm below the w=0
+    # chin seam with w=13 (81% chest), folding behind the jaw on chin-down/yaw poses, and whose
+    # single interior ring tilts strongly upward (ny=+0.17..+0.18 vs DOA2U's +0.02).
+    "aya00": ({8: 5, 13: 6}, {1: 0.10, 8: 0.15, 13: 0.08}),
+    "aya01": ({8: 5, 13: 6}, {1: 0.10, 8: 0.15, 13: 0.08}),
+    "aya02": ({8: 5, 13: 6}, {1: 0.10, 8: 0.15, 13: 0.08}),
+    # aya03..aya04 share the 64-vert neck mesh (w=6, 9, 10); soften similarly for deep pitch/yaw.
+    "aya03": ({6: 5, 9: 6, 10: 7}, {6: 0.10, 9: 0.08}),
+    "aya04": ({6: 5, 9: 6, 10: 7}, {6: 0.10, 9: 0.08}),
+}
+
+
+def _eval_spline_frame(raw, rel_mat, weight):
+    """Evaluate DOA3/DOA2U quadratic spline frame as a 4x4 row-vector-column-basis matrix."""
+    import numpy as np
+
+    if weight == 16:
+        return rel_mat.copy()
+    t = float(weight if weight <= 8 else 16 - weight) / 8.0
+    a = 1.0 - 1.5 * t + 0.5 * t * t
+    b = 0.5 * t * (t - 1.0)
+    c = t * (2.0 - t)
+    coeffs = (a, b, c) if weight <= 8 else (b, a, c)
+
+    axes = []
+    for i in range(3):
+        first = raw[2 * i]
+        second = rel_mat[:3, :3] @ raw[2 * i + 1]
+        mid = first + second
+        mid = mid / max(1e-12, float(np.linalg.norm(mid)))
+        axes.append(coeffs[0] * first + coeffs[1] * second + coeffs[2] * mid)
+    x, y, z = axes
+    z = z / max(1e-12, float(np.linalg.norm(z)))
+    y = y - float(np.dot(y, z)) * z
+    y = y / max(1e-12, float(np.linalg.norm(y)))
+    x = x - float(np.dot(x, z)) * z - float(np.dot(x, y)) * y
+    x = x / max(1e-12, float(np.linalg.norm(x)))
+
+    tr0 = raw[6]
+    tr1 = rel_mat[:3, :3] @ raw[7] + rel_mat[:3, 3]
+    trm = 0.5 * (rel_mat[:3, :3] @ raw[8] + rel_mat[:3, 3] + raw[9])
+    tr = coeffs[0] * tr0 + coeffs[1] * tr1 + coeffs[2] * trm
+
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, 0] = x
+    mat[:3, 1] = y
+    mat[:3, 2] = z
+    mat[:3, 3] = tr
+    return mat
+
+
+def _apply_ayane_neck_spline_polish(xb, cb, xpr, cat, asset):
+    """Re-weight DOA3 Ayane's J(1,0) neck spline groups and soften interior-ring normals.
+
+    In DOA3 `aya00`–`aya02`, the front-throat vertices 7.3mm below the `w=0` chin seam carry
+    `w=13` (81% chest), causing the chin seam to dive below and fold over the throat under
+    normal head pitch/yaw (producing a sharp occlusion shelf under her chin). Additionally,
+    because DOA3 has only one interior ring between the chin (`ny=-0.32..-0.39`) and the
+    upward-facing collarbone (`ny=+0.44..+0.48`), that ring's rest normals tilt sharply upward
+    (`ny=+0.17..+0.18` vs DOA2U's `+0.02`), creating a bright shading cliff.
+
+    This pass remaps interior spline weights to match DOA2U's smoother head-to-chest falloff,
+    re-expresses every remapped group's `(p0, n0)` records in the new weight's rest spline frame
+    so rest-pose positions remain exact (`0.000mm` error), and gently damps interior-ring `ny`
+    while leaving both `w=0` (HEAD seam) and `w=16` (CHEST seam) vertices completely untouched.
+    """
+    import numpy as np
+
+    cfg = _AYANE_NECK_SPLINE_POLISH.get((asset or "").lower())
+    if cfg is None:
+        return
+    weight_map, nrm_damp = cfg
+
+    neck_joints = [j for j in cat.joints if j.get("bone1") == 1 and j.get("bone2") == 0]
+    if not neck_joints:
+        return
+    j = neck_joints[0]
+    neck_oi = j["object"]
+    if not (0 <= neck_oi < len(xpr.objects)) or not xpr.objects[neck_oi].streams:
+        return
+    st = xpr.objects[neck_oi].streams[0]
+    if st.slot != 0 or st.stride != 32:
+        return
+
+    raw = [np.array(struct.unpack_from("<3f", cb, j["vertices"] + 16 * i), dtype=np.float64) for i in range(10)]
+
+    # Parse pattern & record offsets directly from cb so we can patch weights and (p0, n0) in place.
+    p = j["pattern"]
+    v = j["vertices"] + 160
+    groups = []
+    last = 16
+    while True:
+        w_off = p
+        raw_w = struct.unpack_from("<I", cb, p)[0]
+        p += 4
+        if not raw_w:
+            break
+        if raw_w > 16:
+            return
+        if raw_w < 16:
+            last = raw_w
+        recs = []
+        while True:
+            if struct.unpack_from("<I", cb, p)[0] == 0xFFFFFFFF:
+                p += 4
+                break
+            targets = []
+            while True:
+                target = struct.unpack_from("<I", cb, p)[0]
+                p += 4
+                if target == 0xFFFFFFFF:
+                    break
+                if target % st.stride or target + 24 > st.count * st.stride:
+                    return
+                targets.append(target)
+            pos_off = v
+            nrm_off = v + 16
+            p0 = np.array(struct.unpack_from("<3f", cb, pos_off), dtype=np.float64)
+            n0 = np.array(struct.unpack_from("<3f", cb, nrm_off), dtype=np.float64)
+            v += 32
+            recs.append((pos_off, nrm_off, targets, p0, n0))
+        groups.append((w_off, raw_w, last, recs))
+
+    # Recover exact rest-pose relative translation `t_rest` (bone2 origin in bone1 space) from the
+    # w=16 group where F(rel_rest, 16) = translate(t_rest), i.e. rest_pos = p0 + t_rest.
+    t_samples = []
+    for _, _, gw, recs in groups:
+        if gw != 16:
+            continue
+        for _, _, targets, p0, _ in recs:
+            for target in targets:
+                rp = np.array(struct.unpack_from("<3f", xb, st.vertex_offset + target), dtype=np.float64)
+                t_samples.append(rp - p0)
+    if not t_samples:
+        return
+    t_rest = np.median(np.asarray(t_samples, dtype=np.float64), axis=0)
+    rel_rest = np.eye(4, dtype=np.float64)
+    rel_rest[:3, 3] = t_rest
+
+    for w_off, raw_w, gw, recs in groups:
+        if gw in (0, 16) or raw_w != gw:
+            continue
+        new_gw = weight_map.get(gw, gw)
+        ny_bias = nrm_damp.get(gw, 0.0)
+        if new_gw == gw and ny_bias == 0.0:
+            continue
+        f_old = _eval_spline_frame(raw, rel_rest, gw)
+        f_new = _eval_spline_frame(raw, rel_rest, new_gw)
+        m_fix = np.linalg.inv(f_new) @ f_old
+        if new_gw != gw:
+            struct.pack_into("<I", cb, w_off, int(new_gw))
+        for pos_off, nrm_off, targets, p0, n0 in recs:
+            p0_new = m_fix[:3, :3] @ p0 + m_fix[:3, 3]
+            n0_adj = n0.copy()
+            if ny_bias != 0.0:
+                n0_adj[1] -= ny_bias
+                n0_adj = n0_adj / max(1e-12, float(np.linalg.norm(n0_adj)))
+            n0_new = m_fix[:3, :3] @ n0_adj
+            n0_new = n0_new / max(1e-12, float(np.linalg.norm(n0_new)))
+            struct.pack_into("<3f", cb, pos_off, float(p0_new[0]), float(p0_new[1]), float(p0_new[2]))
+            struct.pack_into("<3f", cb, nrm_off, float(n0_new[0]), float(n0_new[1]), float(n0_new[2]))
+            if ny_bias != 0.0:
+                n_rest = f_new[:3, :3] @ n0_new
+                n_rest = n_rest / max(1e-12, float(np.linalg.norm(n_rest)))
+                for target in targets:
+                    struct.pack_into(
+                        "<3f",
+                        xb,
+                        st.vertex_offset + target + 12,
+                        float(n_rest[0]),
+                        float(n_rest[1]),
+                        float(n_rest[2]),
+                    )
+
+
 def _canonicalize_pair_bytes(xpr_bytes, cat_bytes, pose_mats=None, asset=None):
     """Return `(xpr_canon_bytes, cat_canon_bytes)` normalized to DOA4 bone axes & record tags."""
     import numpy as np
@@ -2513,8 +2842,11 @@ def _canonicalize_pair_bytes(xpr_bytes, cat_bytes, pose_mats=None, asset=None):
     _normalize_tag1_extra_frame_bone(cb, cat)
     _apply_asset_eye_offset(xb, xpr, cat, asset)
     _apply_asset_hair_collider_polish(cb, cat, asset)
-    if (asset or "").lower() == "kas10":
+    asset_lc = (asset or "").lower()
+    if asset_lc == "kas10":
         _apply_kas10_modesty_texture(xb, xpr)
+    elif asset_lc in _AYANE_NECK_BLEND_ASSETS:
+        _apply_ayane_neck_seam_blend(xb, xpr, cat)
 
     obj_bone = {}
     for bank in cat.banks:
@@ -2591,6 +2923,7 @@ def _canonicalize_pair_bytes(xpr_bytes, cat_bytes, pose_mats=None, asset=None):
                     struct.pack_into("<3f", cb, at + 16, float(nv[0]), float(nv[1]), float(nv[2]))
             rec_off += len(recs) * 32
 
+    _apply_ayane_neck_spline_polish(xb, cb, xpr, cat, asset)
     _materialize_bone2_seam_copies(xb, cb, xpr, cat)
 
     seen_ptrs = set()

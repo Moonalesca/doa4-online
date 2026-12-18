@@ -11,7 +11,7 @@ import struct
 _MAGIC_DIV7 = 0x24924925
 
 _SUPPORTED_TEXTURE_FORMATS = (0x06, 0x0C, 0x0E, 0x0F)
-_SUPPORTED_PHYS_TAGS = frozenset({0, 1, 2, 3, 4, 5, 9, 11, 13, 14, 250, 251, 252, 253})
+_SUPPORTED_PHYS_TAGS = frozenset({0, 1, 2, 3, 4, 5, 9, 11, 13, 14, 250, 251, 252, 253, 254})
 
 # Exact 0x049534 bytecode jump-index table for bytes 0xE0..0xFF in setup op 1 (0x049410).
 # Cases: 0=literal 0xFF, 1=literal 0xFE, 2..8=select buffer (see _OP1_CASE_TO_BUF), 9=end, 10=literal byte.
@@ -662,7 +662,11 @@ class Doa3Cat:
                     raise ValueError("CAT physics 0xFE repeat without preceding tag")
                 if rel == -1:
                     continue
-                tag = prev_tag
+                # 0xFE (254) marks a mutually exclusive alternative descriptor for the preceding
+                # primary physics entry (e.g. Kasumi's left-hand drawn sword & string variants on
+                # kas00/kas01, or alternate Tag-2 skirt grids / Tag-0 knock-offs). Preserve tag=254
+                # so downstream layout/writers match DOA2U and select only the primary descriptor.
+                tag = 0xFE
                 is_repeat = True
             else:
                 tag = raw_tag

@@ -48,8 +48,8 @@
      "kas11",
      "kas14"
     ],
-    "cat_size": 840308,
-    "tpr_size": 2547712
+    "cat_size": 840260,
+    "tpr_size": 2662400
    },
    {
     "h": 0,
@@ -120,8 +120,8 @@
     "recipes": [
      "kas13"
     ],
-    "cat_size": 836820,
-    "tpr_size": 2527232
+    "cat_size": 837044,
+    "tpr_size": 2637824
    },
    {
     "h": 1,
@@ -132,7 +132,7 @@
      6,
      19,
      29,
-     40
+     38
     ],
     "rows": [
      0,
@@ -152,8 +152,8 @@
     "recipes": [
      "kas02"
     ],
-    "cat_size": 1001908,
-    "tpr_size": 2994176
+    "cat_size": 995764,
+    "tpr_size": 3149824
    },
    {
     "h": 1,
@@ -164,7 +164,7 @@
      6,
      19,
      29,
-     40
+     38
     ],
     "rows": [
      0,
@@ -184,8 +184,8 @@
     "recipes": [
      "kas04"
     ],
-    "cat_size": 1004532,
-    "tpr_size": 2965504
+    "cat_size": 998388,
+    "tpr_size": 3121152
    },
    {
     "h": 1,
@@ -216,8 +216,8 @@
     "recipes": [
      "kas07"
     ],
-    "cat_size": 807492,
-    "tpr_size": 2179072
+    "cat_size": 807924,
+    "tpr_size": 2342912
    },
    {
     "h": 2,
@@ -252,8 +252,8 @@
     "recipes": [
      "kas12"
     ],
-    "cat_size": 835860,
-    "tpr_size": 2469888
+    "cat_size": 835876,
+    "tpr_size": 2576384
    },
    {
     "h": 2,
@@ -264,10 +264,8 @@
      6,
      19,
      29,
-     31,
-     32,
-     40,
-     42
+     38,
+     40
     ],
     "rows": [
      0,
@@ -290,8 +288,8 @@
     "recipes": [
      "kas03"
     ],
-    "cat_size": 1003220,
-    "tpr_size": 2973696
+    "cat_size": 996660,
+    "tpr_size": 3117056
    },
    {
     "h": 2,
@@ -302,10 +300,8 @@
      6,
      19,
      29,
-     31,
-     32,
-     40,
-     42
+     38,
+     40
     ],
     "rows": [
      0,
@@ -328,8 +324,8 @@
     "recipes": [
      "kas05"
     ],
-    "cat_size": 1006404,
-    "tpr_size": 2936832
+    "cat_size": 999844,
+    "tpr_size": 3076096
    },
    {
     "h": 2,
@@ -340,8 +336,6 @@
      6,
      21,
      33,
-     34,
-     35,
      36,
      38
     ],
@@ -366,8 +360,8 @@
     "recipes": [
      "kas08"
     ],
-    "cat_size": 808820,
-    "tpr_size": 2158592
+    "cat_size": 809044,
+    "tpr_size": 2318336
    }
   ],
   "12": [
@@ -710,9 +704,9 @@
   "kas00": {
    "character": 5,
    "cos": 1,
-   "cat_sha256": "7c617384bb4aae436473a1d76ffa2c4317c184251cfe2fdd0d0e972be5ec2d10",
-   "cat_size": 1000996,
-   "tpr_size": 3043328,
+   "cat_sha256": "f61bf118dac25b8f1b023edd59a1724a746d9ede57453fb0bae8e17af8430c97",
+   "cat_size": 994660,
+   "tpr_size": 3207168,
    "candidates": {
     "objects": [
      1,
@@ -720,7 +714,7 @@
      15,
      19,
      29,
-     40
+     38
     ],
     "rows": [
      0,
@@ -752,7 +746,7 @@
       6,
       19,
       29,
-      40
+      38
      ],
      "rows": [
       0,
@@ -785,9 +779,9 @@
   "kas01": {
    "character": 5,
    "cos": 2,
-   "cat_sha256": "b224e0045bb44d45b3334cc131750aeb561d951729a4fc95d1744ebc1214ea75",
-   "cat_size": 1007876,
-   "tpr_size": 2990080,
+   "cat_sha256": "81dbb0f56ba7372512bcd0da2ea3678dc32d0838101029337fc81d4cf0e15918",
+   "cat_size": 1001540,
+   "tpr_size": 3149824,
    "candidates": {
     "objects": [
      1,
@@ -795,7 +789,7 @@
      15,
      19,
      29,
-     40
+     38
     ],
     "rows": [
      0,
@@ -827,7 +821,7 @@
       6,
       19,
       29,
-      40
+      38
      ],
      "rows": [
       0,
@@ -860,9 +854,9 @@
   "kas06": {
    "character": 5,
    "cos": 3,
-   "cat_sha256": "4db9ea81958f3d2ac4c91203d15bb2b08453548157b1400c1060871652ecd04e",
-   "cat_size": 810852,
-   "tpr_size": 2236416,
+   "cat_sha256": "d155a4d8bec8e274791d3df477899205d26064937de7186747032e7b7271db25",
+   "cat_size": 811076,
+   "tpr_size": 2408448,
    "candidates": {
     "objects": [
      1,
@@ -1008,9 +1002,9 @@
   "kas11": {
    "character": 5,
    "cos": 4,
-   "cat_sha256": "0e908ac7f98a1277c916b5f8f1f0b740d3be40719f75127bff6a642413120f93",
-   "cat_size": 840180,
-   "tpr_size": 2547712,
+   "cat_sha256": "1bcbede6cf241610d8e62571b4a7b2880e10834213d3595d0ab9492e6d02b65b",
+   "cat_size": 840196,
+   "tpr_size": 2662400,
    "candidates": {
     "objects": [
      1,
@@ -1083,9 +1077,9 @@
   "kas14": {
    "character": 5,
    "cos": 5,
-   "cat_sha256": "2bd2ab8c96ef8ebb8b8fe0dcfb4974f04d2d347892310313999c4efcb7b9f0b2",
-   "cat_size": 840308,
-   "tpr_size": 2547712,
+   "cat_sha256": "0577c0f419855a5d36fdea7f07306de92d04552c5a0fe8e824f5e1c16c8a835f",
+   "cat_size": 840260,
+   "tpr_size": 2662400,
    "candidates": {
     "objects": [
      1,
@@ -1158,9 +1152,9 @@
   "kas02": {
    "character": 5,
    "cos": 1,
-   "cat_sha256": "984b579b810452458de1e61951e625be568d8a71397efca2e1972a86c0edb1d0",
-   "cat_size": 1001908,
-   "tpr_size": 2994176,
+   "cat_sha256": "8fc3997636efb33e183b289b284a6ad292d732b43c8fc4a52d05c192fa5e073d",
+   "cat_size": 995764,
+   "tpr_size": 3149824,
    "candidates": {
     "objects": [
      1,
@@ -1168,7 +1162,7 @@
      15,
      19,
      29,
-     40
+     38
     ],
     "rows": [
      0,
@@ -1193,7 +1187,7 @@
       6,
       19,
       29,
-      40
+      38
      ],
      "rows": [
       0,
@@ -1219,9 +1213,9 @@
   "kas04": {
    "character": 5,
    "cos": 2,
-   "cat_sha256": "1fba071ad0a5225d367a4b5683198258812d291c4e1fe028266414859343cfbb",
-   "cat_size": 1004532,
-   "tpr_size": 2965504,
+   "cat_sha256": "6dfaa1ab8beb910ff66e65468c6b4da886e5d03d94596d8b6cb7a514b044ecd2",
+   "cat_size": 998388,
+   "tpr_size": 3121152,
    "candidates": {
     "objects": [
      1,
@@ -1229,7 +1223,7 @@
      15,
      19,
      29,
-     40
+     38
     ],
     "rows": [
      0,
@@ -1254,7 +1248,7 @@
       6,
       19,
       29,
-      40
+      38
      ],
      "rows": [
       0,
@@ -1280,9 +1274,9 @@
   "kas07": {
    "character": 5,
    "cos": 3,
-   "cat_sha256": "c5d87ddf8dd41a70151bf0d1481ec7fd5e6c9f12dc12fd01733eaf1dfe0302c4",
-   "cat_size": 807492,
-   "tpr_size": 2179072,
+   "cat_sha256": "657170ee98e98e7059f86fd5247975c3aa02c404c3cd3464411be7256fe49286",
+   "cat_size": 807924,
+   "tpr_size": 2342912,
    "candidates": {
     "objects": [
      1,
@@ -1341,9 +1335,9 @@
   "kas13": {
    "character": 5,
    "cos": 4,
-   "cat_sha256": "d7ba5b100f1f657a8f29aa3ce899a13c0758f1f1e07d7b151c91886a8cdc72ce",
-   "cat_size": 836820,
-   "tpr_size": 2527232,
+   "cat_sha256": "918707fb1ecb55aae70f974106017985a62be01a0b43be8ee7db3d3e6244fd90",
+   "cat_size": 837044,
+   "tpr_size": 2637824,
    "candidates": {
     "objects": [
      1,
@@ -1402,9 +1396,9 @@
   "kas03": {
    "character": 5,
    "cos": 1,
-   "cat_sha256": "2b51ad8d609fffad615f712388cee3ca92171d72e04bb1de5c96743cf1d021e6",
-   "cat_size": 1003220,
-   "tpr_size": 2973696,
+   "cat_sha256": "98dced7d8a4bbf6c11202a747febe8613ef309a61752dfc6273dc66cdfd83215",
+   "cat_size": 996660,
+   "tpr_size": 3117056,
    "candidates": {
     "objects": [
      1,
@@ -1412,10 +1406,8 @@
      15,
      19,
      29,
-     31,
-     32,
-     40,
-     42
+     38,
+     40
     ],
     "rows": [
      0,
@@ -1443,10 +1435,8 @@
       6,
       19,
       29,
-      31,
-      32,
-      40,
-      42
+      38,
+      40
      ],
      "rows": [
       0,
@@ -1475,9 +1465,9 @@
   "kas05": {
    "character": 5,
    "cos": 2,
-   "cat_sha256": "99981bced3d650ab3a45428642fd77b2cff2b6667e60eba6898c1b99ad504d06",
-   "cat_size": 1006404,
-   "tpr_size": 2936832,
+   "cat_sha256": "7e5efc26b28f018fa53dafb3d7f0a6d6c1e65756e54259ced967334f23161189",
+   "cat_size": 999844,
+   "tpr_size": 3076096,
    "candidates": {
     "objects": [
      1,
@@ -1485,10 +1475,8 @@
      15,
      19,
      29,
-     31,
-     32,
-     40,
-     42
+     38,
+     40
     ],
     "rows": [
      0,
@@ -1516,10 +1504,8 @@
       6,
       19,
       29,
-      31,
-      32,
-      40,
-      42
+      38,
+      40
      ],
      "rows": [
       0,
@@ -1548,9 +1534,9 @@
   "kas08": {
    "character": 5,
    "cos": 3,
-   "cat_sha256": "d9055d97ac264a6bba548e3431a8b86af70121affa414fb3f5aa21ff8a7a3358",
-   "cat_size": 808820,
-   "tpr_size": 2158592,
+   "cat_sha256": "5eb7c8f41e8653944ddfd5be7eb8b8054596857aa298639be0053f450925fab1",
+   "cat_size": 809044,
+   "tpr_size": 2318336,
    "candidates": {
     "objects": [
      1,
@@ -1558,8 +1544,6 @@
      17,
      21,
      33,
-     34,
-     35,
      36,
      38
     ],
@@ -1589,8 +1573,6 @@
       6,
       21,
       33,
-      34,
-      35,
       36,
       38
      ],
@@ -1621,9 +1603,9 @@
   "kas12": {
    "character": 5,
    "cos": 4,
-   "cat_sha256": "33d9b6c22b283944c75c35778f5ec416fcf92ded6d80f00ec16cd781af8fba94",
-   "cat_size": 835860,
-   "tpr_size": 2469888,
+   "cat_sha256": "2f67a1852c774eaf537f3740ddb93828b8a1f2e5310eff0eec7eaeb6a9366d2a",
+   "cat_size": 835876,
+   "tpr_size": 2576384,
    "candidates": {
     "objects": [
      1,
