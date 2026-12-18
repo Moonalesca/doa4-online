@@ -32,7 +32,7 @@ import shutil
 import time
 import uuid
 
-from .sources import AFS_FILES
+from .sources import AFS_FILES, _find_entry_ci
 
 ENTRY = "entry.json"
 FORMAT = 1
@@ -42,16 +42,19 @@ ENGINE_FILES = ("package.json", "engine.zip")          # in <engine>/_internal: 
 GAME_FILES = ("default.xex", "chrone.afs", "chrtwo.afs", "chrthree.afs")
 _KEY = re.compile(r"[0-9a-f]{64}\Z")
 RENAME_TRIES, RENAME_WAIT = 20, 0.25    # as importer._rename: about 5 s for a scanner's brief hold (Windows only)
-HASH_WORKERS = min(8, os.cpu_count() or 1)
+HASH_WORKERS = min(16, os.cpu_count() or 1)
+_FILE_DIGEST = getattr(hashlib, "file_digest", None)
 
 
 def _sha256(path):
     """Every hash this module takes (a test seam: the once-per-run count is read here)."""
-    h = hashlib.sha256()
     with open(path, "rb") as f:
+        if _FILE_DIGEST is not None:
+            return _FILE_DIGEST(f, "sha256").hexdigest()
+        h = hashlib.sha256()
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
-    return h.hexdigest()
+        return h.hexdigest()
 
 
 def _copy(src, dst):
@@ -129,18 +132,54 @@ def _parallel_map(fn, items, max_workers=None):
 
 
 # ------------------------------------------------------------------------------------------------------------ the key
+def _read_verified_content_id(engine_dir):
+    """Return verified 64-hex `content_id` from sibling `<doa2u>/importer.json`, or None when absent/invalid."""
+    parent = os.path.dirname(os.path.abspath(engine_dir))
+    marker = os.path.join(parent, "importer.json")
+    if not os.path.isfile(marker):
+        return None
+    try:
+        with open(marker, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    cid = data.get("content_id") if isinstance(data, dict) else None
+    if isinstance(cid, str) and _KEY.match(cid.lower()):
+        return cid.lower()
+    return None
+
+
 def engine_fingerprint(engine_dir, max_workers=None):
     """Fix round 1 (I1 ruling, over R1's two-file engine_hashes): the SHA-256 of the canonical JSON (no whitespace,
     ASCII) of the sorted list [relative path with /, size, SHA-256] of every file under <engine>/_internal, leaving out
-    __pycache__ folders, *.pyc files and *.tmp* files (any case; OP-SDD39: a killed run's temp file). It covers
-    engine.zip, the data files the worker reads (the derived templates
-    included), native/ (the probes and their DLLs) and python/ (numpy, PIL). FileNotFoundError when package.json or
-    engine.zip is missing (not an editor folder)."""
+    __pycache__ folders, *.pyc files and *.tmp* files (any case; OP-SDD39: a killed run's temp file). When sibling
+    `<doa2u>/importer.json` holds a verified 64-hex `content_id`, hashes `content_id` plus `package.json`, `engine.zip`,
+    and derived template files instead of walking all 800+ static Python runtime files."""
     internal = os.path.join(engine_dir, "_internal")
     for name in ENGINE_FILES:
         path = os.path.join(internal, name)
         if not os.path.isfile(path):
             raise FileNotFoundError(2, "not found in the editor engine folder", path)
+    content_id = _read_verified_content_id(engine_dir)
+    if content_id is not None:
+        items = [(name, os.path.join(internal, name)) for name in ENGINE_FILES]
+        for tpl_rel in ("templates", os.path.join("data", "templates")):
+            tpl_root = os.path.join(internal, tpl_rel)
+            if not os.path.isdir(tpl_root):
+                continue
+            for folder, dirs, files in os.walk(tpl_root):
+                dirs[:] = [d for d in dirs if d != "__pycache__"]
+                for name in files:
+                    if name.endswith(".pyc") or fnmatch.fnmatchcase(name.lower(), "*.tmp*"):
+                        continue
+                    path = os.path.join(folder, name)
+                    items.append((os.path.relpath(path, internal).replace(os.sep, "/"), path))
+        items.sort(key=lambda item: item[0])
+        rows = [["importer_content_id", content_id]]
+        rows.extend(_parallel_map(lambda item: [item[0], os.path.getsize(item[1]), _sha256(item[1])], items,
+                                  max_workers=max_workers))
+        text = json.dumps(rows, separators=(",", ":"), ensure_ascii=True)
+        return hashlib.sha256(text.encode("ascii")).hexdigest()
     items = []
     for folder, dirs, files in os.walk(internal):
         dirs[:] = [d for d in dirs if d != "__pycache__"]
@@ -158,14 +197,66 @@ def engine_fingerprint(engine_dir, max_workers=None):
     return hashlib.sha256(text.encode("ascii")).hexdigest()
 
 
-def input_pins(xbe, game_dir, afs_folder, max_workers=None):
+def _resolve_ci(directory, name):
+    return _find_entry_ci(directory, name.lower(), preferred=(name,)) or os.path.join(directory, name)
+
+
+def _load_stat_cache(path):
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_stat_cache(path, data):
+    if not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        tmp = "%s.tmp-%d-%s" % (path, os.getpid(), uuid.uuid4().hex[:8])
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, sort_keys=True)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def input_pins(xbe, game_dir, afs_folder, max_workers=None, *, stat_cache_path=None):
     """{name: {size, sha256}} of the restored DOA2U xbe, the DOA4 folder's default.xex, chrone.afs, chrtwo.afs and
     chrthree.afs (GAME_FILES), and the DOA2U datadvd.afs, datahdd.afs and datahdd2.afs (sources.AFS_FILES); names, not
     paths, so a moved folder keeps its entries. OSError when one cannot be read."""
     items = [("xbe", xbe)]
-    items.extend((name, os.path.join(game_dir, name)) for name in GAME_FILES)
-    items.extend((name, os.path.join(afs_folder, name)) for name in AFS_FILES)
-    return dict(_parallel_map(lambda item: (item[0], _pin(item[1])), items, max_workers=max_workers))
+    items.extend((name, _resolve_ci(game_dir, name)) for name in GAME_FILES)
+    items.extend((name, _resolve_ci(afs_folder, name)) for name in AFS_FILES)
+    cached = _load_stat_cache(stat_cache_path) if stat_cache_path else {}
+    updated = {}
+
+    def pin_one(item):
+        key_name, path = item
+        if stat_cache_path:
+            st = os.stat(path)
+            norm_path = os.path.normcase(os.path.abspath(path))
+            rec = cached.get(norm_path)
+            if (isinstance(rec, dict) and rec.get("size") == st.st_size
+                    and rec.get("mtime_ns") == st.st_mtime_ns
+                    and isinstance(rec.get("sha256"), str) and _KEY.match(rec["sha256"])):
+                updated[norm_path] = rec
+                return key_name, {"size": st.st_size, "sha256": rec["sha256"]}
+            digest = _sha256(path)
+            updated[norm_path] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": digest}
+            return key_name, {"size": st.st_size, "sha256": digest}
+        return key_name, _pin(path)
+
+    result = dict(_parallel_map(pin_one, items, max_workers=max_workers))
+    if stat_cache_path and updated:
+        merged = dict(cached)
+        merged.update(updated)
+        _save_stat_cache(stat_cache_path, merged)
+    return result
 
 
 def command_hash(command):
@@ -224,6 +315,19 @@ class Store:
 
     def __init__(self, root):
         self.root = os.path.abspath(root)
+
+    def is_empty(self):
+        """Return True when the store folder does not exist or has no 64-hex key entries yet."""
+        if not os.path.isdir(self.root):
+            return True
+        try:
+            with os.scandir(self.root) as it:
+                for entry in it:
+                    if _KEY.match(entry.name) and entry.is_dir():
+                        return False
+        except OSError:
+            return True
+        return True
 
     def folder(self, key):
         if not isinstance(key, str) or not _KEY.match(key):

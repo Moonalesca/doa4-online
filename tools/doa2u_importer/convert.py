@@ -27,6 +27,7 @@ import json
 import math
 import os
 import re
+import signal
 import subprocess
 import time
 import uuid
@@ -39,10 +40,10 @@ from .worker_pool import WorkerPool
 MAX_PARALLEL = 2      # the default and the cap without --from-game (the editor's MAX_CONVERSIONS; plan-check B3)
 # The --from-game slot rule (one-pick spec 4.7a, plan-check S14, Task 0's measurement, ruling R1): slots =
 # max(1, min(cores - CORE_RESERVE, floor(free RAM x RAM_SHARE / WORKER_PEAK), MAX_SLOTS)); free RAM in bytes.
-MAX_SLOTS = 8
-WORKER_PEAK = 660 * 1024 * 1024
-CORE_RESERVE = 2
-RAM_SHARE = 0.5
+MAX_SLOTS = 16
+WORKER_PEAK = 320 * 1024 * 1024
+CORE_RESERVE = 1
+RAM_SHARE = 0.6
 EIN05 = "ein05"
 EIN05_SKIP = "ein05: skipped (known editor failure)"
 EIN05_PASSED = "ein05: converted (the known editor failure did not occur)"
@@ -74,8 +75,28 @@ def slot_count(cores: int, free_ram: int, worker_peak: int) -> int:
     return max(1, min(cores - CORE_RESERVE, math.floor(free_ram * RAM_SHARE / worker_peak), MAX_SLOTS))
 
 
+def _free_ram_linux(meminfo_path="/proc/meminfo") -> int:
+    """Parse Linux /proc/meminfo for available physical RAM in bytes."""
+    values = {}
+    with open(meminfo_path, encoding="ascii", errors="replace") as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].endswith(":"):
+                try:
+                    values[parts[0][:-1]] = int(parts[1]) * 1024
+                except ValueError:
+                    pass
+    if "MemAvailable" in values:
+        return values["MemAvailable"]
+    if "MemFree" in values:
+        return values["MemFree"] + values.get("Cached", 0) + values.get("Buffers", 0)
+    raise OSError("MemAvailable/MemFree not found in " + meminfo_path)
+
+
 def free_ram() -> int:
-    """GlobalMemoryStatusEx().ullAvailPhys in bytes (Windows; elsewhere ctypes has no windll and this raises)."""
+    """Available physical RAM in bytes (GlobalMemoryStatusEx on Windows, /proc/meminfo on Linux)."""
+    if os.name != "nt":
+        return _free_ram_linux()
     import ctypes
 
     class MemoryStatusEx(ctypes.Structure):   # MEMORYSTATUSEX (sysinfoapi.h): two DWORDs, seven DWORDLONGs
@@ -87,6 +108,28 @@ def free_ram() -> int:
     if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
         raise OSError("GlobalMemoryStatusEx failed")
     return int(status.ullAvailPhys)
+
+
+def _find_engine_python(internal: str) -> str:
+    """Locate the bundled Python interpreter under `<engine>/_internal/python` (Windows or POSIX)."""
+    override = os.environ.get("DOA4_IMPORTER_PYTHON")
+    if override and os.path.isfile(override):
+        return os.path.abspath(override)
+    py_root = os.path.join(internal, "python")
+    if os.name == "nt":
+        candidates = (os.path.join(py_root, "python.exe"),)
+    else:
+        candidates = (
+            os.path.join(py_root, "bin", "python3"),
+            os.path.join(py_root, "bin", "python"),
+            os.path.join(py_root, "python3"),
+            os.path.join(py_root, "python"),
+            os.path.join(py_root, "python.exe"),
+        )
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return cand
+    return candidates[0]
 
 
 def machine():
@@ -276,13 +319,18 @@ def check_attempt_dir(folder, cache):
 
 
 def _end_tree(proc):
-    """End the worker and its native-probe grandchildren (killing python.exe alone leaves them running)."""
+    """End the worker and its native-probe grandchildren (killing python alone leaves them running)."""
     if os.name == "nt":
         try:
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
         except OSError:
             pass  # the kill below still ends the worker itself
+    elif hasattr(os, "killpg"):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
     if proc.poll() is None:
         proc.kill()
     try:
@@ -377,8 +425,9 @@ def _run_attempt(job, folder):
     try:
         with open(log, "wb") as out:
             try:
+                extra = {"creationflags": NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
                 proc = subprocess.Popen(argv, cwd=job["cwd"], env=job["env"], stdin=subprocess.DEVNULL, stdout=out,
-                                        stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
+                                        stderr=subprocess.STDOUT, **extra)
             except OSError as e:
                 run["reason"] = "could not start the worker (%s)" % e
             else:
@@ -525,9 +574,14 @@ def _store_and_clean(job, entry, runs):
     store failure never fails the recipe: the entry says so and its attempt folders stay whole. Failed attempts are
     never cleaned."""
     try:
-        job["store"].put(job["key"], entry["outputs"], status=entry["status"], comparison=entry["comparison"],
+        key = job.get("key")
+        if key is None and job.get("key_fn") is not None:
+            key = job["key_fn"]()
+            job["key"] = key
+            entry["key"] = key
+        job["store"].put(key, entry["outputs"], status=entry["status"], comparison=entry["comparison"],
                          listed=job["listed"], note=entry["note"])
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, ImportRefused) as e:
         entry["reuse_note"] = "not stored (%s: %s)" % (type(e).__name__, e)
         return
     entry["stored"] = True
@@ -540,7 +594,7 @@ def _store_and_clean(job, entry, runs):
 
 
 def _convert_one(job):
-    if job.get("store") is not None:
+    if job.get("store") is not None and not job.get("store_empty"):
         served = _reused_entry(job)
         if served is not None:
             return served
@@ -606,9 +660,9 @@ def _validate_conversion_inputs(*, engine_dir, game_dir, doa2u_dir, source_execu
     engine = os.path.abspath(engine_dir)
     internal = os.path.join(engine, "_internal")
     editor_exe = os.path.join(engine, "DOA4CharacterEditor.exe")
-    python = os.path.join(internal, "python", "python.exe")
+    python = _find_engine_python(internal)
     worker_py = os.path.join(internal, "worker.py")
-    for path in (editor_exe, python, worker_py):
+    for path in (python, worker_py):
         if not os.path.isfile(path):
             raise ImportRefused(path, "not found in the editor engine folder")
     sources.check_doa4(game_dir, doa4_pins)  # build_import identifies the game first (assets.py:106)
@@ -630,7 +684,8 @@ def _make_job_key_fn(reuse, commands):
                 command_hashes[(r, alternate, solid)] = _reuse.solid_command_hash(base)
             else:
                 command_hashes[(r, alternate, solid)] = _reuse.alternate_command_hash(base) if alternate else base
-        return _reuse.key(spec, r, reuse["conversion_version"], reuse["engine_hashes"], reuse["input_pins"],
+        return _reuse.key(spec, r, reuse["conversion_version"], reuse["engine_hashes"],
+                          reuse["input_pins"] if reuse.get("input_pins") is not None else reuse["input_pins_future"].result(),
                           command_hashes[(r, alternate, solid)])
 
     return job_key
@@ -638,7 +693,7 @@ def _make_job_key_fn(reuse, commands):
 
 def _build_route_jobs(recipes, *, route_fn, cache, internal, run_env, source_directory, game_dir,
                       source_executable, known, alternate_assets, solid_assets, commands,
-                      alternates, solids, timeout, job_key):
+                      alternates, solids, timeout, job_key, store_empty=False):
     """Validate per-route recipes upfront and construct conversion job dicts."""
     jobs, seen = [], set()
     for spec in recipes:
@@ -676,7 +731,15 @@ def _build_route_jobs(recipes, *, route_fn, cache, internal, run_env, source_dir
             timeout=timeout,
         )
         if job_key is not None:
-            job.update(store=job_key[0], key=job_key[1](spec, r, alternate, solid))
+            if store_empty:
+                job.update(
+                    store=job_key[0],
+                    store_empty=True,
+                    key=None,
+                    key_fn=(lambda s=spec, rt=r, alt=alternate, sol=solid: job_key[1](s, rt, alt, sol)),
+                )
+            else:
+                job.update(store=job_key[0], key=job_key[1](spec, r, alternate, solid))
         jobs.append(job)
     return jobs
 
@@ -822,11 +885,13 @@ def convert(recipes, *, engine_dir, cache_dir, game_dir, doa2u_dir, source_execu
         return r if r in commands else "editor"
 
     job_key = (reuse["store"], _make_job_key_fn(reuse, commands)) if reuse is not None else None
+    store_empty = bool(reuse.get("store_empty")) if reuse is not None else False
     jobs = _build_route_jobs(
         recipes, route_fn=job_route, cache=cache, internal=internal, run_env=run_env,
         source_directory=source_directory, game_dir=game_dir, source_executable=source_executable,
         known=known, alternate_assets=alternate_assets, solid_assets=solid_assets,
-        commands=commands, alternates=alternates, solids=solids, timeout=timeout, job_key=job_key)
+        commands=commands, alternates=alternates, solids=solids, timeout=timeout, job_key=job_key,
+        store_empty=store_empty)
     os.makedirs(cache, exist_ok=True)
 
     def run_job(job):
@@ -864,6 +929,7 @@ def convert_routes(route_recipes, *, engine_dir, cache_root, game_dir, doa2u_dir
     alternates = {r: list(default_alternate_command(python, worker_py, r)) for r in commands}
     solids = {"editor": list(default_solid_command(python, worker_py, "editor"))}
     job_key = (reuse["store"], _make_job_key_fn(reuse, commands)) if reuse is not None else None
+    store_empty = bool(reuse.get("store_empty")) if reuse is not None else False
 
     route_caches = {}
     scheduled = []
@@ -878,7 +944,7 @@ def convert_routes(route_recipes, *, engine_dir, cache_root, game_dir, doa2u_dir
             run_env=run_env, source_directory=source_directory, game_dir=game_dir,
             source_executable=source_executable, known=known, alternate_assets=alternate_assets,
             solid_assets=solid_assets, commands=commands, alternates=alternates, solids=solids,
-            timeout=timeout, job_key=job_key)
+            timeout=timeout, job_key=job_key, store_empty=store_empty)
         for idx, job in enumerate(route_jobs):
             scheduled.append((route_idx, r, idx, job))
 

@@ -5,6 +5,7 @@ and receives one JSON request per line, returning one JSON response line per job
 """
 import collections
 import json
+import os
 import queue
 import subprocess
 import threading
@@ -98,6 +99,7 @@ class WorkerPool:
         return False
 
     def _spawn_slot(self):
+        extra = {"creationflags": NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
         proc = subprocess.Popen(
             self._command,
             stdin=subprocess.PIPE,
@@ -105,7 +107,7 @@ class WorkerPool:
             stderr=subprocess.PIPE,
             cwd=self._cwd,
             env=self._env,
-            creationflags=NO_WINDOW,
+            **extra,
         )
         slot = _Slot(proc)
         with self._lock:

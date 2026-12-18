@@ -79,7 +79,7 @@ class Task1EnvAndParallelIOTests(unittest.TestCase):
         self.assertEqual(env["PYTHONUTF8"], "1")
 
     def test_parallel_engine_fingerprint_and_input_pins_match_serial(self):
-        self.assertEqual(reuse.HASH_WORKERS, min(8, os.cpu_count() or 1))
+        self.assertEqual(reuse.HASH_WORKERS, min(16, os.cpu_count() or 1))
         engine = os.path.join(self.tmp, "editor")
         internal = os.path.join(engine, "_internal")
         _put(os.path.join(internal, "package.json"), b'{"format": 1}')
@@ -159,7 +159,7 @@ class Task1EnvAndParallelIOTests(unittest.TestCase):
         self.assertEqual(os.path.basename(cm.exception.filename), "engine.zip")
 
     def test_parallel_library_build_preserves_seams_and_deterministic_errors(self):
-        self.assertEqual(library.IO_WORKERS, min(8, os.cpu_count() or 1))
+        self.assertEqual(library.IO_WORKERS, min(16, os.cpu_count() or 1))
         tl = _load("test_doa2u_library")
 
         def make_plan(name):
@@ -3860,6 +3860,82 @@ class TestProbeClientAndFastRuntimeV2(unittest.TestCase):
         dec_cat = fast_runtime.fast_decode_doa2u(enc_cat, "cat")
         self.assertEqual(dec_cat, struct.pack("<5I", 0x20, 0, 0, 0, 64) + plain_body.tobytes())
         self.assertEqual(fast_runtime.fast_decode_doa2u(dec_cat, "cat"), dec_cat)
+
+    def test_free_ram_linux_meminfo_and_engine_python(self):
+        from tools.doa2u_importer import convert
+
+        meminfo = os.path.join(self.tmp, "meminfo")
+        _put(meminfo, b"MemTotal:       32000000 kB\nMemFree:         2000000 kB\nMemAvailable:   16000000 kB\n")
+        self.assertEqual(convert._free_ram_linux(meminfo), 16000000 * 1024)
+
+        _put(meminfo, b"MemTotal:       32000000 kB\nMemFree:         2000000 kB\nCached:          3000000 kB\nBuffers:          500000 kB\n")
+        self.assertEqual(convert._free_ram_linux(meminfo), 5500000 * 1024)
+
+        _put(meminfo, b"SwapTotal: 0 kB\n")
+        with self.assertRaises(OSError):
+            convert._free_ram_linux(meminfo)
+
+    def test_fast_engine_fingerprint_with_importer_json_and_stat_cache(self):
+        from tools.doa2u_importer import reuse
+
+        doa2u_root = os.path.join(self.tmp, "doa2u")
+        engine = os.path.join(doa2u_root, "engine")
+        internal = os.path.join(engine, "_internal")
+        _put(os.path.join(internal, "package.json"), b'{"v":1}')
+        _put(os.path.join(internal, "engine.zip"), b"ZIPDATA")
+        _put(os.path.join(internal, "templates", "kas00.tpr"), b"TPL1")
+        _put(os.path.join(internal, "python", "big_static.bin"), b"X" * 1024)
+        _put(os.path.join(doa2u_root, "importer.json"), json.dumps({"content_id": "a" * 64}).encode("utf-8"))
+
+        hashed = []
+        orig_sha = reuse._sha256
+        try:
+            def spy(p):
+                hashed.append(os.path.basename(p))
+                return orig_sha(p)
+            reuse._sha256 = spy
+            fp1 = reuse.engine_fingerprint(engine)
+        finally:
+            reuse._sha256 = orig_sha
+        self.assertNotIn("big_static.bin", hashed)
+        self.assertIn("engine.zip", hashed)
+        self.assertIn("kas00.tpr", hashed)
+        _put(os.path.join(internal, "templates", "kas00.tpr"), b"TPL2")
+        self.assertNotEqual(reuse.engine_fingerprint(engine), fp1)
+
+        xbe = os.path.join(self.tmp, "DOA2.xbe")
+        gdir = os.path.join(self.tmp, "game")
+        adir = os.path.join(self.tmp, "afs")
+        _put(xbe, b"XBE")
+        for f in ("default.xex", "chrone.afs", "chrtwo.afs", "chrthree.afs"):
+            _put(os.path.join(gdir, f), f.encode())
+        for f in ("datadvd.afs", "datahdd.afs", "datahdd2.afs"):
+            _put(os.path.join(adir, f), f.encode())
+        cache_file = os.path.join(self.tmp, ".pin-cache.json")
+        pins1 = reuse.input_pins(xbe, gdir, adir, stat_cache_path=cache_file)
+        calls = []
+        try:
+            reuse._sha256 = lambda p: (calls.append(p), orig_sha(p))[1]
+            pins2 = reuse.input_pins(xbe, gdir, adir, stat_cache_path=cache_file)
+            self.assertEqual(pins1, pins2)
+            self.assertEqual(calls, [])
+            _put(xbe, b"XBE_MODIFIED")
+            pins3 = reuse.input_pins(xbe, gdir, adir, stat_cache_path=cache_file)
+            self.assertNotEqual(pins3["xbe"], pins1["xbe"])
+            self.assertEqual(len(calls), 1)
+        finally:
+            reuse._sha256 = orig_sha
+
+    def test_store_is_empty(self):
+        from tools.doa2u_importer import reuse
+
+        root = os.path.join(self.tmp, "empty_store")
+        st = reuse.Store(root)
+        self.assertTrue(st.is_empty())
+        os.makedirs(os.path.join(root, "not-a-key"))
+        self.assertTrue(st.is_empty())
+        os.makedirs(os.path.join(root, "b" * 64))
+        self.assertFalse(st.is_empty())
 
 
 if __name__ == "__main__":

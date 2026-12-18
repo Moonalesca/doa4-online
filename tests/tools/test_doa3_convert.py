@@ -231,15 +231,16 @@ class TestDoa3ConvertAndReuse(unittest.TestCase):
         from tools.doa3_importer.doa3_native import PIVOT_CHARACTERS
 
         gib = 1024 * 1024 * 1024
-        self.assertEqual(convert.MAX_SLOTS, 8)
-        self.assertEqual(convert.slot_count(16, 64 * gib), 8)
-        self.assertEqual(convert.slot_count(4, 64 * gib), 2)
+        self.assertEqual(convert.MAX_SLOTS, 16)
+        self.assertEqual(convert.slot_count(20, 64 * gib), 16)
+        self.assertEqual(convert.slot_count(16, 64 * gib), 15)
+        self.assertEqual(convert.slot_count(4, 64 * gib), 3)
         self.assertEqual(convert.slot_count(2, 64 * gib), 1)
         self.assertEqual(convert.slot_count(1, 64 * gib), 1)
-        # RAM-limited: 50% of 2 GiB = 1 GiB / 660 MiB -> floor(1.55) == 1
-        self.assertEqual(convert.slot_count(16, 2 * gib), 1)
-        # RAM-limited: 50% of 4 GiB = 2 GiB / 660 MiB -> floor(3.10) == 3
-        self.assertEqual(convert.slot_count(16, 4 * gib), 3)
+        # RAM-limited: 60% of 2 GiB = 1.2 GiB / 320 MiB -> floor(3.84) == 3
+        self.assertEqual(convert.slot_count(16, 2 * gib), 3)
+        # RAM-limited: 60% of 4 GiB = 2.4 GiB / 320 MiB -> floor(7.68) == 7
+        self.assertEqual(convert.slot_count(16, 4 * gib), 7)
 
         self.assertEqual(PIVOT_CHARACTERS, (0, 2, 3, 4, 5, 6, 8, 9, 11, 12, 19, 20, 24))
         for cid in (5, 11, 19, 20):
@@ -248,11 +249,7 @@ class TestDoa3ConvertAndReuse(unittest.TestCase):
         self.assertEqual(convert.route_for(21, "pivot"), "pivot")
         self.assertEqual(convert.route_for(5, "editor"), "editor")
 
-        if not hasattr(__import__("ctypes"), "windll"):
-            with self.assertRaises(OSError):
-                convert.free_ram()
-        else:
-            self.assertGreater(convert.free_ram(), 0)
+        self.assertGreater(convert.free_ram(), 0)
 
     def test_worker_environment_strips_pythonpath_and_sets_single_thread_blas(self):
         from tools.doa3_importer import convert
