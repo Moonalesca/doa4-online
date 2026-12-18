@@ -170,46 +170,46 @@
   "gok00": {
    "pivot": {
     "runtime/cri00.cat": "9b26a212cb3d36ffcc4fe8a95b7cfc5af08a0c29581e2ec46d8464610789ea1e",
-    "runtime/cri00.tpr": "7a7ce246a99d661752f3a95fea9fe35ef5b6252af39052e9644a9f3fc5520851",
-    "runtime/doa2u-arm-roll.bin": "069e4e657d91c15dd9cb93747eaeb24216e16b9f8f316bcaacd044a492267d6c",
-    "runtime/doa2u-chains.bin": "7dcfa9257740355530a84790628c15dd404a62520d7e664f901afc8c596ccf4a",
-    "runtime/doa2u-surface.bin": "5c86a48ff64664d9c57ea99c512a140a6ecb9248669b6be7b01ddce4f2021ae8"
+    "runtime/cri00.tpr": "3f4b5e483b91fa5b98238361eb7ca0f9d84f4f89f08e4782de62803de3cd2184",
+    "runtime/doa2u-arm-roll.bin": "5d07f4aedbcc6c1dc4349f532ff482746f5c501fffe37c4ff4b533cb389ea3ec",
+    "runtime/doa2u-chains.bin": "9010d80ff15d92b912db3050d687dcd7cec38e2e4676ec81b6c2ce0b2f9c1623",
+    "runtime/doa2u-surface.bin": "d4d5a935417492ea2b7787bbda5b1ba3f3732e553474fe37a9379d870f4e1f9b"
    }
   },
   "gok01": {
    "pivot": {
     "runtime/cri00.cat": "0fa1f50fd4afefd061102f8e61189fbe1a2cad25f71f661cab080f7bccc5a9f2",
-    "runtime/cri00.tpr": "e605572339a7fc2ca5e787b96af41a4e0df9cc5cc2f9f50fd6cb04264a122647",
-    "runtime/doa2u-arm-roll.bin": "2e93dbe92d69c76de5aff290fadba03d5756064b0620b5c1a9d20a0c444934c6",
-    "runtime/doa2u-chains.bin": "aded0f31da5584666baeb6146551d43d689b99abdf8917fb17ebe442da638139",
-    "runtime/doa2u-surface.bin": "2f73621d0c0240f7edd776944e9475fd402254decc3b5beae8980ee2a145afa0"
+    "runtime/cri00.tpr": "c0c7fcd444cc5671f14200eb3fd789276c70b98d5f873c0fdeb75b10071f5256",
+    "runtime/doa2u-arm-roll.bin": "1a41e354b40b04af041aaec2dd4d22413f5923063608023965d5fdc0ed2eabba",
+    "runtime/doa2u-chains.bin": "ce4ac998dae2abb825ab0228db120290a2f390a4d69d8f938f67471d1fc5ae80",
+    "runtime/doa2u-surface.bin": "63cc8b5f1cfaeaf8fbc36d743c873a4e08ee0c52f2edb1305d91a3a7c6a3a42f"
    }
   },
   "gok02": {
    "pivot": {
     "runtime/cri00.cat": "1ea81e388c2b0ecff1d170b98cc40d95f4aa233b32a074cde6b4f73b98c9edf7",
-    "runtime/cri00.tpr": "e2a8ffd521d0ba75e929a8749e812eda8947d75b8f321b5466416605dd70504b",
-    "runtime/doa2u-arm-roll.bin": "57c872896b46958d22f7bdb5b68fa9509ea6a8d08c2153d26e209d7ada5f2402",
-    "runtime/doa2u-chains.bin": "50c88ce6db77d99defbb3437ea1a6e5ea85410a70b8fa4795fae9482fa5d0514",
-    "runtime/doa2u-surface.bin": "97094fc29d8f7066b06f2ee10cd4bd7e78733d05617d1b27a1c2640fbe401d59"
+    "runtime/cri00.tpr": "a952793ae50ec7750756ca1d582c626af32c6e2f4b76412302e66adc73aeb687",
+    "runtime/doa2u-arm-roll.bin": "73e692ddf0749a9cccc71dfed05c24bf5199dda86c24ef1415ea15c4b79d6573",
+    "runtime/doa2u-chains.bin": "73a3a944e1aa52ebb82828ad3494aaa2f60957bf2ac748ef621957ba9352c412",
+    "runtime/doa2u-surface.bin": "ecb0531870cb2998b748c6f1a4decc9ea6dee771cb07dd1f2a14a1f35cd97aa1"
    }
   },
   "gok03": {
    "pivot": {
     "runtime/cri00.cat": "2aab695fff607b6845d86b9797b92b94bc7ce8c058d67347253549141a33178e",
-    "runtime/cri00.tpr": "1013394da2e9b4e26f31bc4ece772d719fe11d067e8f7fd6aca8b2e2b25d21a8",
-    "runtime/doa2u-arm-roll.bin": "c4a3fcce2ac820b4398c70fa8b799e4ddd6e78d2e61e04aec20d27b8ccfadbe3",
-    "runtime/doa2u-chains.bin": "3b7982809e39fcd4f9dbfec2eff84bea65e1b5194e5dafb0331a5d5a8fdc7fd0",
-    "runtime/doa2u-surface.bin": "14fc961d5f47975e5b6e42c31a002574433d45254fa8c3c178f3cc37073fe8a8"
+    "runtime/cri00.tpr": "4557eaa8b5ef4aff960d2c8b92ca4191ede8727924654a0df080d2fb90a4f689",
+    "runtime/doa2u-arm-roll.bin": "7016a239ee46ea85f42b219526742ca4b3dabde4bafb75ded74d6c4c6ea2d581",
+    "runtime/doa2u-chains.bin": "bb367693d1888a17a62459159a4bc0e701d31e03dfb80051ca3185168c159a44",
+    "runtime/doa2u-surface.bin": "cc43fbe09da9825ff8df70b2115d6bf32683909bcefe640e8c28081dae2a4c08"
    }
   },
   "gok04": {
    "pivot": {
     "runtime/cri00.cat": "3fa4c89e3a9bf4d71c7ce4146f4b52f299369f3e96807023bad1f738ddaf947f",
-    "runtime/cri00.tpr": "f96c9dac9f091f3607d2bc7334962073dbf71d6c5b5d7309af027e65f7f24bda",
-    "runtime/doa2u-arm-roll.bin": "f7ae70abc7c18a0f698ab3d4b1191a316cf7751039bcc97a4af1bd372a7541b5",
-    "runtime/doa2u-chains.bin": "8415e2654bf160dc9aa10a69bb15c018f5780e441b8e96934a16b42d9c49b534",
-    "runtime/doa2u-surface.bin": "e7b247b6894fbac64ccb5824595fe2a4c1369c06ba4e1b091374d080addda921"
+    "runtime/cri00.tpr": "5bc1eb2e85adbec78fa4ec240c8bcf9eadfb1754439371f6f4077d64cc34ba9a",
+    "runtime/doa2u-arm-roll.bin": "2b8b53291f4a58e11113f905eb6c5a0cef28c18b7a8ab4aac2909ba9104d1106",
+    "runtime/doa2u-chains.bin": "f122cc83cb96a5822dabf7d3f8b6acaee0b84c9e481fb5933dda643601c5aaa5",
+    "runtime/doa2u-surface.bin": "ed9bc3c9f8a9834989b3175e81c812ec9771375b1f05027c19576db5752f378c"
    }
   },
   "hik00": {
@@ -498,30 +498,30 @@
   },
   "kte00": {
    "pivot": {
-    "runtime/doa2u-accessories.bin": "883c6d56cd9919ae4b0a4577b85ec131f1a202bc426966c01ace8f072ca58d2c",
-    "runtime/doa2u-arm-roll.bin": "2c8240c5af8d31aaa8b87d1e81611deb50b954931eac902fc5a6b57bb50929b7",
-    "runtime/doa2u-chains.bin": "b4cdf98ba2c9b09df5c1dadc79c2c3b7ed8e167d6b5d515a8e531e48a23fbf58",
-    "runtime/doa2u-surface.bin": "02bf093b411e286494831bb16582f0df9abf8fabf580b3c44bf53c14f9722453",
+    "runtime/doa2u-accessories.bin": "3a74f36f59c487d07858c7544fb1b51270c0491bb49c86547e4a67dc2364dc5a",
+    "runtime/doa2u-arm-roll.bin": "2fd3371724c7e2de9391d470a196e1edc94abab6b10488bd17f16e11c6c6f075",
+    "runtime/doa2u-chains.bin": "8496d2c9412ae82b4cfe34c39972504b145923ca425e433696e59e85b1b781a4",
+    "runtime/doa2u-surface.bin": "cc2d592e5e367a5e770115a76a5bea39e636a887a947363ba4423492f7cc0b63",
     "runtime/ein00.cat": "fce95227bbf542e4c6e9373ec9c7a9b8cd77db424e87b267b3c35589c30368df",
-    "runtime/ein00.tpr": "5dde1e7925c6430c99cab3b826b18d623a8c5d9d0663de503a415a7b0e2b668a"
+    "runtime/ein00.tpr": "cf1334140bd7cb30fdc65beed66ed200865105da8713d1bb7c259cd0c711852c"
    }
   },
   "kte01": {
    "pivot": {
-    "runtime/doa2u-arm-roll.bin": "2e8a8d0a2aaaf461b8f4e62c510e4b8399d151511ac4068a05612bd9a0eb0c30",
-    "runtime/doa2u-chains.bin": "46955a36ad7206eed6240fa0c9cceeda941fe6832da06c4df43072392378bda5",
-    "runtime/doa2u-surface.bin": "9596f36463d1c5060cb096398319534efcd925342d958c6babb5963271e30736",
+    "runtime/doa2u-arm-roll.bin": "84c6cb3593f7dde9b22b8a0f215bedda4304c1491dc19b6c2895df1aca304305",
+    "runtime/doa2u-chains.bin": "b29a2879260d877f9ed54175643095826d2e96c9ba4391569e739cbcf4fac681",
+    "runtime/doa2u-surface.bin": "5aa2d216a737271e5eb022722e4f7359da5f9e2eef3c816240d489caa06eb121",
     "runtime/ein00.cat": "cac994014475aae06d86b59d49eaa5ca43912fe4838a280891b76dff26bb8098",
-    "runtime/ein00.tpr": "808ef4ddd98bad0d14ce55c351c2d2560605f1091144df88eac1d8f83cb8fcce"
+    "runtime/ein00.tpr": "5a64c23606a41fe92ef02231acef70e222afb36048c9ed0dec9a9555ff3b51b8"
    }
   },
   "kte02": {
    "pivot": {
-    "runtime/doa2u-arm-roll.bin": "a000a6a90d3e684a1e6f6eb370d987cadf8152bdf631e12093de8c3d5d36ac62",
-    "runtime/doa2u-chains.bin": "097c9d4e73db515f6d211f6795c367a3cbfd1751b38b3f38a0d0db81b77bcfa8",
-    "runtime/doa2u-surface.bin": "7c8be5364f9c7e93188e9871d8924f4c1fdb9554cc7915c0c62d4c39ce893dd1",
+    "runtime/doa2u-arm-roll.bin": "1dc1a1512c4f1beaa1ae6d9e4f030b0b18b088fdd9ff28e1c381856757c7e324",
+    "runtime/doa2u-chains.bin": "bb487342adf51a84b427966ec55ac794e675cf2eba5762760f6ec533a957b10f",
+    "runtime/doa2u-surface.bin": "b901f8bddc47b762673624248ee154d60676a9efd01adcdd8980aa33eec8382c",
     "runtime/ein00.cat": "624f0028510a8fee8133687d9932606a21284049aaf174e579302087658db139",
-    "runtime/ein00.tpr": "8a8f3fc30587d120c54aa3596a116a7e971ce4904d8d3cb5461bb7b30a68c1dd"
+    "runtime/ein00.tpr": "c61f9b7a36dc90ad3f8e564436358b04116f6bd57aad7b29d5bd17a296a48912"
    }
   },
   "lei00": {
@@ -589,40 +589,40 @@
   },
   "nin00": {
    "pivot": {
-    "runtime/doa2u-arm-roll.bin": "405b4ea3e1f55351eb8464527e582e98b394be0244fe4f5ac3bbd126440dd06a",
-    "runtime/doa2u-chains.bin": "4a32507896c568de8fadf49edc61ba3a1300de0b2e6859257a04d5f1f9f86175",
-    "runtime/doa2u-materials.bin": "c684f12be8d1aa9e85fdafae2fa6c1654173e6d65a503866d9dea34dc1bc47da",
-    "runtime/doa2u-surface.bin": "e4c191ef840b5238ac617fe3d1e29277f9879fe579e6dd94906cb0155c5016f9",
+    "runtime/doa2u-arm-roll.bin": "6bae2d398743308e1b2af919581c0f724817d32f3f50c4e93653fa82f250844b",
+    "runtime/doa2u-chains.bin": "4efd9cbc9e571ea811cb2c06165d7ac948a5a85805d06c58bfaf0fff0e400e6a",
+    "runtime/doa2u-materials.bin": "8a77a5c907c7e72854a29190056c54dca36342e65b20ed415612f7dbc9faa150",
+    "runtime/doa2u-surface.bin": "19f343515717a19e47b261c217cd41b669de345d7b2d6cde3a6ea2f509eb200d",
     "runtime/hyt00.cat": "422757055ddbe993b3e925534e0f11a117fbc73ac97fa3252cd4d43a3698b289",
-    "runtime/hyt00.tpr": "d2e0523d146647bca22debf9eda25e56f04444dc97b3af39f3b3243af0e40710"
+    "runtime/hyt00.tpr": "20881f73c947ce841fcb67281555b6bf14ac7e0e065ce662a274d64a57acf9bc"
    }
   },
   "nin01": {
    "pivot": {
-    "runtime/doa2u-arm-roll.bin": "1a5f07dc3f28b038ef3e6b0fa1e68a1264e44589b23a987730bcd7d3387fd472",
-    "runtime/doa2u-chains.bin": "1f58886b411921c48c409a8a4bcc6dd3e934264bba470b0d81cd70a10f3da1ed",
-    "runtime/doa2u-surface.bin": "c9ee905da11cb0e7ee61e7eb5f539263106c7f458dd2f05db6111bd5acfdc2a3",
+    "runtime/doa2u-arm-roll.bin": "a632d045613a80feb12501bf4e5eb163adf6602f28bc458ea3bebc4bd9e844ff",
+    "runtime/doa2u-chains.bin": "0d164caab7e04693553a2769eda825d733d02af22539e3d6f6adabf083d4eaa9",
+    "runtime/doa2u-surface.bin": "da13ba57265c18499e87ec1cbcc4e3a8d91d6d4e85ae03ee446c8f011e210bcf",
     "runtime/hyt00.cat": "1538f2f196c86b85dbb19389cdc98147231ffb6752299cc78a8e471e7afaa65f",
-    "runtime/hyt00.tpr": "cd1ef07b09850648f63e78455d50ef1b9024449ab250cc7e02039b639971c11c"
+    "runtime/hyt00.tpr": "648de70b2f15183c6190b028e4d0b08049103469d1070e38e3eb90a10afe3160"
    }
   },
   "nin02": {
    "pivot": {
-    "runtime/doa2u-arm-roll.bin": "ff5777f8b9123c1854ab2dab1f543a36e0146e5828a42bf602b4ff44d970ce5e",
-    "runtime/doa2u-chains.bin": "54a3cf525e2bc37685d619c6e93fee50ab2fafbdc26fe6714a4857299181d4ec",
-    "runtime/doa2u-materials.bin": "8b35d80e6c8646f2aa523851681359458eada33cdda1c9d763338c6b9a55ce94",
-    "runtime/doa2u-surface.bin": "a455062a4eaaabc2a4266335d9c764de31450514ed96e178d3efa5fcff60e454",
+    "runtime/doa2u-arm-roll.bin": "3053f6c01714e7c42c2d580a2073ee10535254eb11ef3151171f1617c9ce6db3",
+    "runtime/doa2u-chains.bin": "57bd9970a1c97779f75400fd2c0e8b139625e5dafc0f30fb02effec5e1652881",
+    "runtime/doa2u-materials.bin": "cb233c0644c9093388c0d80a7fde2c70cdc00b9031fa1fd044c6c96aef725155",
+    "runtime/doa2u-surface.bin": "7eae2b07706788a2db0248a0008b1e9b0ba058906a9cc9ce2bf1fd05ed3c4ec3",
     "runtime/hyt00.cat": "94b8024e2e728ee0cd9790c2136eb2ababc2b7f4eac1af653f91c8cacce0838a",
-    "runtime/hyt00.tpr": "c4a4cc516812053e413f395f7eb6e9ab39b59935d914e17212420dfbaec76a5f"
+    "runtime/hyt00.tpr": "cb683329e27c9e3160ef77fbd7c410477beab98a9c26790ea7bd4541aa5648cd"
    }
   },
   "nin03": {
    "pivot": {
-    "runtime/doa2u-arm-roll.bin": "afb5f29be04f1d5ae517dc2407cf229f42b903e2f9333c546cfa6a9013ace7b1",
-    "runtime/doa2u-chains.bin": "d6dd091e4309b5e5f17b76d05d38fda5246fcaa17da504642f60d32f262ffd45",
-    "runtime/doa2u-surface.bin": "5a92c76252f8d1767ba9e102d14f39ce47bebe9b1e0b9b9eaae5fe3a728fd5e7",
+    "runtime/doa2u-arm-roll.bin": "5bc095eece1d30da7629405f76f0cc88ff68cd5d6f7a22183c529a4b3d29d0dd",
+    "runtime/doa2u-chains.bin": "434619eaa454854ff8435cf38ef4525eceeb1fb40fa751552340201f1ba39d84",
+    "runtime/doa2u-surface.bin": "34478d453bc27de580d73642ee5192f8623d3a66f51ffe230201c77f80a99a38",
     "runtime/hyt00.cat": "4893a14abb3c00dd3b4034a009c175af8ddf97d6498e655d94177228ccce02bd",
-    "runtime/hyt00.tpr": "db724c3a4ae254d0574f6fb2466e6b2a5be77754bc61ecdef20ac6ad0ebd88dd"
+    "runtime/hyt00.tpr": "762890f103eeb05f084b9d9bde7274623764174021b3fe0c98b087d23d9a1b2d"
    }
   },
   "ryu00": {
@@ -653,12 +653,12 @@
   },
   "ryu03": {
    "pivot": {
-    "runtime/doa2u-arm-roll.bin": "ecbcf40f66fe158b81795f7ad7ad53f2e27ae17fc4f22e87cdd86271aa3b1cb9",
-    "runtime/doa2u-chains.bin": "6cc7352e5ca9049cace6189a153c624b8071ef43da7aadd94b0634ffad025263",
-    "runtime/doa2u-materials.bin": "220ff7d32dcb8dcd3edd0f735efdbbbcdbb765148e764e3015c32013568275f8",
-    "runtime/doa2u-surface.bin": "434115a2ef6613e7f228eaa2d1adcba09535f211f2c2fcb623d6f2b783b55281",
+    "runtime/doa2u-arm-roll.bin": "1e0e38dcca8928b0c2d2fbb501878f083ea5bedb3506ed66456851dbcb653f68",
+    "runtime/doa2u-chains.bin": "77e4790eef702a1f4a9b3dbda3faada5657d0b99b6ba1e73aee7320764fabfdc",
+    "runtime/doa2u-materials.bin": "adce456f9f61810a386549070166c7b0ad6e0aeb0ba2a54982f1560c4bd1512d",
+    "runtime/doa2u-surface.bin": "c71548e1e54007b79e1e2b5fb3986c7067c1e19558895dffebaa742330028583",
     "runtime/ryu00.cat": "c1addbd4cdc9b87beaa85205788d8342c2869251500af658cc3a8002a463448d",
-    "runtime/ryu00.tpr": "b49f3a883c9de675ba950608a7ee2e2b7c4bf50a049309ba604cd82fa59712b5"
+    "runtime/ryu00.tpr": "36788f7ec61a7f64e4e6360ca3f08ed1f9d147f4c849eefc4fd6dc7d238d5e0b"
    }
   },
   "sam00": {

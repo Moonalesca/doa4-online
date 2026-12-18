@@ -1831,6 +1831,126 @@ class Doa3MorphAndApaTests(unittest.TestCase):
         v3_world = (rx @ (f_pose_v3[:3, :3] @ p0_v3 + f_pose_v3[:3, 3])) - t_rest
         self.assertLess(v3_world[1], v0_world[1])
 
+    def test_normalize_paired_hair_zwrite_coplanar_only(self):
+        from tools.doa3_importer import doa3_worker
+
+        # Build synthetic XPR buffer with 3 objects:
+        # obj 0: head/inner hair (opaque mat0 hide=0 cull=0; hair mat1 hide=1 cull=0), center (0, 0.1, 0)
+        # obj 1: coplanar outer hair shell (mat2 hide=1 cull=2), center (0, 0.1 + 6.7e-8, 0)
+        # obj 2: separate ribbon 10cm away (mat3 hide=1 cull=2), center (0, -0.1, 0)
+        xb = bytearray(512)
+        # Vertices: 2 verts per object at stride 32 (offset 0, 64, 128)
+        verts_by_obj = [
+            [(0.0, 0.0, 0.0), (0.0, 0.2, 0.0)],
+            [(0.0, 6.7e-8, 0.0), (0.0, 0.2 + 6.7e-8, 0.0)],
+            [(0.0, -0.2, 0.0), (0.0, 0.0, 0.0)],
+        ]
+        for oi, pts in enumerate(verts_by_obj):
+            for vi, p in enumerate(pts):
+                struct.pack_into("<3f", xb, oi * 64 + vi * 32, *p)
+        # Material headers at offsets 256, 288, 320, 352 (hide_flag at +8, cull_flag at +10)
+        mat_specs = [
+            (256, 0, 0),  # obj 0 opaque face
+            (288, 1, 0),  # obj 0 alpha hair (should become cull_flag=2)
+            (320, 1, 2),  # obj 1 outer hair shell
+            (352, 1, 2),  # obj 2 distant ribbon
+        ]
+        for off, hf, cf in mat_specs:
+            struct.pack_into("<2H", xb, off + 8, hf, cf)
+
+        fake_xpr = SimpleNamespace(
+            objects=[
+                SimpleNamespace(
+                    index=0,
+                    streams=[SimpleNamespace(slot=0, stride=32, count=2, vertex_offset=0)],
+                    materials=[
+                        SimpleNamespace(offset=256, hide_flag=0, cull_flag=0),
+                        SimpleNamespace(offset=288, hide_flag=1, cull_flag=0),
+                    ],
+                ),
+                SimpleNamespace(
+                    index=1,
+                    streams=[SimpleNamespace(slot=0, stride=32, count=2, vertex_offset=64)],
+                    materials=[SimpleNamespace(offset=320, hide_flag=1, cull_flag=2)],
+                ),
+                SimpleNamespace(
+                    index=2,
+                    streams=[SimpleNamespace(slot=0, stride=32, count=2, vertex_offset=128)],
+                    materials=[SimpleNamespace(offset=352, hide_flag=1, cull_flag=2)],
+                ),
+            ]
+        )
+
+        # Synthetic CAT with 2 Tag-1 chains: chain 0 pairs (0 -> 1, coplanar), chain 1 pairs (0 -> 2, 20cm apart)
+        cb = bytearray(128)
+        cb[3] = 1   # chain 0 active
+        cb[35] = 1  # chain 1 active
+        # Binding headers at offsets 64, 68, 72, 76: (<hH tag=-2, oi)
+        struct.pack_into("<hH", cb, 64, -2, 0)
+        struct.pack_into("<hH", cb, 68, -2, 1)
+        struct.pack_into("<hH", cb, 72, -2, 0)
+        struct.pack_into("<hH", cb, 76, -2, 2)
+
+        class _FakeChain:
+            @staticmethod
+            def read(_cat, off):
+                return SimpleNamespace(mode=1, source_offset=off)
+
+        def _fake_bindings(_cat, ch):
+            if ch.source_offset == 0:
+                return [(64, 0, 0, 0, 0), (68, 0, 0, 0, 0)]
+            return [(72, 0, 0, 0, 0), (76, 0, 0, 0, 0)]
+
+        # First test ONLY the distant pair (0 -> 2): must NOT patch obj 0!
+        cat_distant = SimpleNamespace(data=bytes(cb), directory=[{"tag": 1, "offset": 32}])
+        xb_dist = bytearray(xb)
+        paired_dist = doa3_worker._normalize_paired_hair_zwrite(
+            xb_dist, fake_xpr, cat_distant, chain_cls=_FakeChain, bindings_fn=_fake_bindings
+        )
+        self.assertEqual(paired_dist, set())
+        self.assertEqual(struct.unpack_from("<H", xb_dist, 288 + 10)[0], 0)
+
+        # Now test with the coplanar pair (0 -> 1): must patch hair mat1 (288+10 -> 2), leave opaque mat0 (256+10 == 0)
+        cat_both = SimpleNamespace(
+            data=bytes(cb),
+            directory=[{"tag": 1, "offset": 0}, {"tag": 1, "offset": 32}],
+        )
+        paired = doa3_worker._normalize_paired_hair_zwrite(
+            xb, fake_xpr, cat_both, chain_cls=_FakeChain, bindings_fn=_fake_bindings
+        )
+        self.assertEqual(paired, {(0, 1)})
+        self.assertEqual(struct.unpack_from("<H", xb, 256 + 10)[0], 0)
+        self.assertEqual(struct.unpack_from("<H", xb, 288 + 10)[0], 2)
+
+    def test_sync_coplanar_pass8_sort_centers(self):
+        from tools.doa3_importer import doa3_worker
+
+        def make_info(pass_mask, center):
+            b = bytearray(144)
+            struct.pack_into(">I", b, 0x4C, pass_mask)
+            struct.pack_into(">3f", b, 96, *center)
+            struct.pack_into(">3f", b, 112, *center)
+            return bytes(b)
+
+        c_main = (-0.003802206, 0.105363679, -0.009807553)
+        c_alt_skewed = (-0.003802206, 0.105363612, -0.009807553)  # 67.1 nm Y delta (kte00)
+        c_far = (-0.00448, 0.09839367, -0.00983)                  # 7 mm away (separate Pass-8 obj)
+        c_opaque = (-0.003802206, 0.105363620, -0.009807553)      # Pass-2 only (must stay untouched)
+
+        repl = {
+            1: (b"g1", make_info(0xA, c_main)),
+            2: (b"g2", make_info(0x2, c_opaque)),
+            33: (b"g33", make_info(0x8, c_alt_skewed)),
+            37: (b"g37", make_info(0xA, c_far)),
+        }
+        out = doa3_worker._sync_coplanar_pass8_sort_centers(repl)
+        # OBJ 33 center at +0x60 and +0x70 now bit-for-bit matches OBJ 1
+        self.assertEqual(out[33][1][96:108], out[1][1][96:108])
+        self.assertEqual(out[33][1][112:124], out[1][1][96:108])
+        # Pass-2 OBJ 2 and distant Pass-8 OBJ 37 remain unchanged
+        self.assertEqual(out[2][1][96:108], repl[2][1][96:108])
+        self.assertEqual(out[37][1][96:108], repl[37][1][96:108])
+
 
 if __name__ == "__main__":
     unittest.main()
