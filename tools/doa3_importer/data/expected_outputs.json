@@ -59,9 +59,9 @@
   "bas01": {
    "pivot": {
     "runtime/bas00.cat": "185e2b778ee4ae4452080fd90613cb5f7a1d93b4dc1f4ea553904000c2720a62",
-    "runtime/bas00.tpr": "313ee98307d8ff0206caa7b91c1bb11b383f961bc77e1938116be81d2f7560c7",
-    "runtime/doa2u-arm-roll.bin": "a23eb21b8995d9ef47579c87640a17dcf2317dbafe53a7f49ca2d964fb2ad405",
-    "runtime/doa2u-surface.bin": "db3b1abd669c330a0d0ef4f4480e0e8cd81c50d56ae3ef0b910d744b043c706a"
+    "runtime/bas00.tpr": "6b784677d08482363e80faab2c167ca78e160f330518ec4c12baf39795364434",
+    "runtime/doa2u-arm-roll.bin": "039f507ac7c2350148354f9d4d0f88e49861d6e3c4dac33999397792cb9fb717",
+    "runtime/doa2u-surface.bin": "6afdf28fe4570d6a85fc9b492a1c24cbd9734aebe7f7f0deb4d5f9a09b941e84"
    }
   },
   "bas02": {

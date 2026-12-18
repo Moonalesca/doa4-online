@@ -35,6 +35,7 @@
 #include "../../src/doa4_doa2u_copies.h"
 #include "../../src/doa4_doa2u_eyes.h"
 #include "../../src/doa4_doa2u_neck.h"
+#include "../../src/doa4_doa2u_arms.h"
 #include "../../src/doa4_doa2u_portrait.h"
 #include "../../src/doa4_doa2u_swap_lock.h"
 #include "../../src/doa4_sha256.h"
@@ -6158,6 +6159,237 @@ void CaseArmRollDegenerateForearmFallsBack() {
   CHECK(out_low.size() == 1 && std::abs(out_low[0].position[1] - 1.0) < 1e-9 && std::abs(out_low[0].position[2]) < 1e-9);
 }
 
+// ---- DOA2U/DOA3 draw-time 2-bone arm proportion solver runtime integration tests --------------------------------------
+namespace arms = doa4::doa2u_arms;
+
+Bytes BuildArmTestSurface(const Hash& hash, const arms::Vec3& shL, float elL, float wrL) {
+  struct ObjSpec {
+    uint32_t so, target, draw_bone, b1, b2;
+    arms::Vec3 pivot;
+  };
+  const ObjSpec specs[6] = {
+      {5, 4, 26, 8, 0, shL},
+      {19, 18, 27, 14, 0, {-shL[0], shL[1], shL[2]}},
+      {6, 5, 4, 4, 8, {elL, 0.0f, 0.0f}},
+      {20, 19, 10, 10, 14, {-elL, 0.0f, 0.0f}},
+      {16, 15, 5, 5, 24, {wrL, 0.0f, 0.0f}},
+      {30, 29, 11, 11, 25, {-wrL, 0.0f, 0.0f}},
+  };
+  constexpr uint32_t kVerts = 4;
+  Bytes payload;
+  Magic(payload, "D2SURF2\0");
+  Le32(payload, 6);
+  Le32(payload, 2);  // aliases (8->26, 14->27)
+  for (uint32_t w : {8u, 26u, 14u, 27u}) Le32(payload, w);
+  for (const auto& sp : specs) {
+    for (uint32_t w : {sp.so, sp.b1, sp.b2, 1u, kVerts, 1u}) Le32(payload, w);
+    for (int k = 0; k < 30; ++k) F32(payload, 0.0f);
+    for (uint32_t v = 0; v < kVerts; ++v) {
+      const float x = 0.01f * float(v), y = -0.02f * float(v), z = 0.005f * float(v);
+      for (float f : {x, y, z, 0.0f, 1.0f, 0.0f}) F32(payload, f);
+    }
+    Le32(payload, 16);      // group weight = 16
+    Le32(payload, kVerts);  // 4 records
+    for (uint32_t v = 0; v < kVerts; ++v) {
+      const float x = 0.01f * float(v), y = -0.02f * float(v), z = 0.005f * float(v);
+      for (float f : {x + sp.pivot[0], y + sp.pivot[1], z + sp.pivot[2], 0.0f, 1.0f, 0.0f}) F32(payload, f);
+      Le32(payload, 1);
+      Le32(payload, v);
+    }
+  }
+  Bytes b;
+  Magic(b, "D2LIVE2\0");
+  Le32(b, kModelBytes);
+  Append(b, hash);
+  Le32(b, 6);
+  Le32(b, uint32_t(payload.size()));
+  for (const auto& sp : specs)
+    for (uint32_t w : {sp.so, sp.target, sp.draw_bone, kVerts, 0u}) Le32(b, w);
+  Append(b, payload);
+  return b;
+}
+
+void SetupEinArmPalette(uint32_t p, uint32_t s, uint32_t table_addr, const eyes::Matrix& chest,
+                        const arms::Vec3& sh4L, float el4L, float wr4L) {
+  auto put_row = [&](uint32_t bone, const arms::Vec3& v) {
+    for (uint32_t j = 0; j < 3; ++j) PutF(table_addr + bone * 16 + j * 4, v[j]);
+  };
+  put_row(8, sh4L);
+  put_row(14, {-sh4L[0], sh4L[1], sh4L[2]});
+  put_row(4, {el4L, 0.0f, 0.0f});
+  put_row(10, {-el4L, 0.0f, 0.0f});
+  put_row(5, {wr4L, 0.0f, 0.0f});
+  put_row(11, {-wr4L, 0.0f, 0.0f});
+  Put32(eyes::kPivotPointers + s * 4, table_addr);
+
+  auto xf = [](const eyes::Matrix& m, const arms::Vec3& v) {
+    arms::Vec3 out{};
+    for (size_t i = 0; i < 3; ++i) out[i] = m[i] * v[0] + m[4 + i] * v[1] + m[8 + i] * v[2] + m[12 + i];
+    return out;
+  };
+  auto mul_m = [](const eyes::Matrix& a, const eyes::Matrix& b) {
+    eyes::Matrix out{};
+    for (size_t col = 0; col < 4; ++col)
+      for (size_t row = 0; row < 4; ++row)
+        for (size_t k = 0; k < 4; ++k) out[col * 4 + row] += a[k * 4 + row] * b[col * 4 + k];
+    return out;
+  };
+  const uint32_t pal = Palette(p);
+  for (size_t side = 0; side < 2; ++side) {
+    const auto& sp = arms::kSides[side];
+    const float sgn = float(sp.axis_sign);
+    const arms::Vec3 sh{sgn * sh4L[0], sh4L[1], sh4L[2]};
+    const arms::Vec3 el{sgn * el4L, 0.0f, 0.0f};
+    const arms::Vec3 wr{sgn * wr4L, 0.0f, 0.0f};
+    eyes::Matrix ru = mul_m(chest, F(Rot({0, 0, 1}, sgn * 0.25)));
+    const auto r0 = xf(chest, sh);
+    ru[12] = r0[0];
+    ru[13] = r0[1];
+    ru[14] = r0[2];
+    eyes::Matrix au = mul_m(ru, F(Rot({1, 0, 0}, 0.4)));
+    au[12] = r0[0];
+    au[13] = r0[1];
+    au[14] = r0[2];
+    eyes::Matrix u = mul_m(ru, F(Rot({1, 0, 0}, 0.2)));
+    u[12] = r0[0];
+    u[13] = r0[1];
+    u[14] = r0[2];
+    eyes::Matrix rf = mul_m(ru, F(Rot({0, 1, 0}, -sgn * 0.7)));
+    const auto e0 = xf(ru, el);
+    rf[12] = e0[0];
+    rf[13] = e0[1];
+    rf[14] = e0[2];
+    eyes::Matrix af = mul_m(rf, F(Rot({1, 0, 0}, -0.3)));
+    af[12] = e0[0];
+    af[13] = e0[1];
+    af[14] = e0[2];
+    eyes::Matrix f = mul_m(rf, F(Rot({1, 0, 0}, -0.15)));
+    f[12] = e0[0];
+    f[13] = e0[1];
+    f[14] = e0[2];
+    eyes::Matrix h = af;
+    const auto w0 = xf(rf, wr);
+    h[12] = w0[0];
+    h[13] = w0[1];
+    h[14] = w0[2];
+    PutM(pal + sp.upper * 64, u);
+    PutM(pal + sp.raw_upper * 64, ru);
+    PutM(pal + sp.aligned_upper * 64, au);
+    PutM(pal + sp.forearm * 64, f);
+    PutM(pal + sp.raw_forearm * 64, rf);
+    PutM(pal + sp.aligned_forearm * 64, af);
+    PutM(pal + sp.hand * 64, h);
+  }
+}
+
+void CaseArmsEinApplyDrawRestore() {
+  Scratch s("arms_ein_apply_draw_restore");
+  const Hash h = BuildResource();
+  const arms::Vec3 ein2_sh{+0.1540f, +0.2331f, -0.0217f};
+  const arms::Vec3 ein4_sh{+0.1850f, +0.2800f, -0.0300f};
+  doa4::doa2u::PackageFiles pkg{
+      .name = "ein00-pv",
+      .surface = s.Write("ein00/s.bin", BuildArmTestSurface(h, ein2_sh, 0.3150f, 0.2745f)),
+      .neck = s.Write("ein00/neck.bin", NeckFile(3, 0.0f, 0.3000f, -0.0240f)),
+  };
+  InstallNeck({pkg});
+  Bind(kModel);
+  const NeckFx fx = DrawGuest(0, 0, 0, {3, {0.0f, 0.3000f, -0.0240f}});
+  // Override row 1 (DOA4 Ein neck) and arm rows on T0.
+  for (uint32_t j = 0; j < 3; ++j) PutF(fx.table + 16 + j * 4, (j == 1 ? 0.3450f : j == 2 ? -0.0250f : 0.0f));
+  NeckFx fx_ein = fx;
+  fx_ein.h4 = {0.0f, 0.3450f, -0.0250f};
+  SetHeadRow3(fx_ein);
+  SetupEinArmPalette(0, 0, fx.table, fx.chest, ein4_sh, 0.2650f, 0.2650f);
+  NeckOwner(0, 0, kHolder, kModel);
+
+  const Bytes pristine = Palettes();
+  const surf::Matrix pristine_b26 = DrawFrame(0, 26);
+  const surf::Matrix pristine_b4 = DrawFrame(0, 4);
+  const arms::Vec3 live_hand_L = {GetF(Palette(0) + 5 * 64 + 48), GetF(Palette(0) + 5 * 64 + 52), GetF(Palette(0) + 5 * 64 + 56)};
+
+  // APPLY must fill player 0 slot 0 ONCE (deduplicated across neck + arms) and move both neck and arm bones.
+  CHECK(NeckApplied(NeckApply(), {{0, 0}}));
+  CHECK(Palettes() != pristine);
+
+  // Left shoulder (bone 26) must now sit at DOA2U Ein's chest socket.
+  auto xf = [](const eyes::Matrix& m, const arms::Vec3& v) {
+    arms::Vec3 out{};
+    for (size_t i = 0; i < 3; ++i) out[i] = m[i] * v[0] + m[4 + i] * v[1] + m[8 + i] * v[2] + m[12 + i];
+    return out;
+  };
+  const arms::Vec3 exp_r0 = xf(fx.chest, ein2_sh);
+  for (uint32_t j = 0; j < 3; ++j) {
+    CHECK(std::fabs(GetF(Palette(0) + 26 * 64 + 48 + j * 4) - exp_r0[j]) < 1e-4f);
+    CHECK(std::fabs(GetF(Palette(0) + 8 * 64 + 48 + j * 4) - exp_r0[j]) < 1e-4f);
+    CHECK(std::fabs(GetF(Palette(0) + 30 * 64 + 48 + j * 4) - exp_r0[j]) < 1e-4f);
+    // Left hand (bone 5) stays anchored at DOA4's live hand position (0.0mm drift).
+    CHECK(std::fabs(GetF(Palette(0) + 5 * 64 + 48 + j * 4) - live_hand_L[j]) < 1e-4f);
+  }
+  // Draw guard accepts BOTH live moved arm frame AND pre-APPLY pristine frame, and refuses a bogus frame.
+  // (draw() logs at most 3 failures per bound instance, so test 3 draws here.)
+  const surf::Matrix moved_b26 = DrawFrame(0, 26);
+  CHECK(FrameGap(moved_b26, pristine_b26) > 0.04);
+  CHECK(Draw(0, kHolder, {4, 26}, moved_b26) == kPassed);
+  CHECK(Draw(0, kHolder, {4, 26}, pristine_b26) == kPassed);
+  surf::Matrix bogus = moved_b26;
+  bogus[12] += 0.01;
+  CHECK(Draw(0, kHolder, {4, 26}, bogus) == kRefused);
+
+  // RESTORE returns every single palette byte bit-exact to pristine.
+  NeckRestore();
+  CHECK(Palettes() == pristine);
+  if (g_failures) DumpLog();
+}
+
+void CaseArmsOffSwitch() {
+  Scratch s("arms_off_switch");
+#if defined(_WIN32)
+  CHECK(_putenv_s("DOA4_DOA2U_ARMS_OFF", "1") == 0);
+#else
+  CHECK(setenv("DOA4_DOA2U_ARMS_OFF", "1", 1) == 0);
+#endif
+  const Hash h = BuildResource();
+  const arms::Vec3 ein2_sh{+0.1540f, +0.2331f, -0.0217f};
+  const arms::Vec3 ein4_sh{+0.1850f, +0.2800f, -0.0300f};
+  doa4::doa2u::PackageFiles pkg{
+      .name = "ein00-pv",
+      .surface = s.Write("ein00/s.bin", BuildArmTestSurface(h, ein2_sh, 0.3150f, 0.2745f)),
+  };
+  InstallNeck({pkg});
+  Bind(kModel);
+  const NeckFx fx = NeckGuest(0, 0, 0, 3);
+  SetupEinArmPalette(0, 0, fx.table, fx.chest, ein4_sh, 0.2650f, 0.2650f);
+  NeckOwner(0, 0, kHolder, kModel);
+  const Bytes pristine = Palettes();
+  CHECK(NeckApplied(NeckApply(), {}));  // no fill, no arm move
+  CHECK(Palettes() == pristine);
+  NeckRestore();
+  CHECK(Palettes() == pristine);
+  if (g_failures) DumpLog();
+}
+
+void CaseArmsMatchingRigNoop() {
+  Scratch s("arms_matching_rig_noop");
+  const Hash h = BuildResource();
+  const arms::Vec3 sh{+0.1600f, +0.2400f, -0.0200f};
+  doa4::doa2u::PackageFiles pkg{
+      .name = "kas00-pv",
+      .surface = s.Write("kas00/s.bin", BuildArmTestSurface(h, sh, 0.2400f, 0.2300f)),
+  };
+  InstallNeck({pkg});
+  Bind(kModel);
+  const NeckFx fx = NeckGuest(0, 0, 0, 5);
+  SetupEinArmPalette(0, 0, fx.table, fx.chest, sh, 0.2400f, 0.2300f);
+  NeckOwner(0, 0, kHolder, kModel);
+  const Bytes pristine = Palettes();
+  CHECK(NeckApplied(NeckApply(), {}));  // 0mm diff -> no move, no fill
+  CHECK(Palettes() == pristine);
+  NeckRestore();
+  CHECK(Palettes() == pristine);
+  if (g_failures) DumpLog();
+}
+
 struct Case {
   const char* name;
   void (*run)();
@@ -6333,6 +6565,9 @@ const Case kCases[] = {
     {"model_init_sanitizes_doa2u_eye_morphs_only", CaseModelInitSanitizesDoa2uEyeMorphsOnly},
     {"bind_enables_doa2u_eyelash_alpha_blend", CaseBindEnablesDoa2uEyelashAlphaBlend},
     {"arm_roll_degenerate_forearm_falls_back", CaseArmRollDegenerateForearmFallsBack},
+    {"arms_ein_apply_draw_restore", CaseArmsEinApplyDrawRestore},
+    {"arms_off_switch", CaseArmsOffSwitch},
+    {"arms_matching_rig_noop", CaseArmsMatchingRigNoop},
 };
 
 int RunCase(const std::string& name) {
