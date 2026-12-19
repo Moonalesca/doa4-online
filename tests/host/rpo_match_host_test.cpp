@@ -3779,6 +3779,23 @@ int main() {
     // Guest observing non-host, non-opponent spectator never evicts unilaterally.
     CHECK(!mt::ShouldEvictSilentPeer(false, false, false, 1000u, 15000u, 500u));
   }
+  {  // Select-scene low-delay step scope & non-blocking take: ShouldStepInScope / ShouldTakeArrived
+    CHECK(mt::ShouldStepInScope(0, true, 4u));    // fight always in scope
+    CHECK(mt::ShouldStepInScope(1, false, 4u));   // scope=1 enables select at any delay
+    CHECK(mt::ShouldStepInScope(0, false, 1u));   // select at delay=1 in scope
+    CHECK(mt::ShouldStepInScope(0, false, 2u));   // select at delay=2 in scope (eliminates 40Hz select stalls!)
+    CHECK(!mt::ShouldStepInScope(0, false, 3u));  // higher delay select stays out of wait scope when scope=0
+    CHECK(!mt::ShouldStepInScope(0, false, 0u));
+
+    mt::NetmatchView v{};
+    v.end_armed = 0;
+    CHECK(mt::ShouldTakeArrived(mt::StepClass::kTable, v, 16));
+    CHECK(!mt::ShouldTakeArrived(mt::StepClass::kTable, v, 0));
+    CHECK(!mt::ShouldTakeArrived(mt::StepClass::kBit, v, 16));
+    CHECK(!mt::ShouldTakeArrived(mt::StepClass::kNeither, v, 16));
+    v.end_armed = 1;
+    CHECK(!mt::ShouldTakeArrived(mt::StepClass::kTable, v, 16));
+  }
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

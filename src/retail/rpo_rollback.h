@@ -94,12 +94,32 @@ std::optional<uint8_t> ParseRbCap(std::span<const uint8_t> d);
 
 // Three-zone drift-free frame-period pacer:
 //   - Returns 0 if min_remote_max_frame == 0.
+//   - When max_rtt_ms is std::nullopt (unknown RTT during e.g. a 3s relay<->direct switch), holds exact 16667 us
+//     without corrupting *ema_ahead.
 //   - Estimates raw_ahead = (local_tick - (min_remote_max_frame - delay)) - rtt_ms / 33.333f.
+//     Because remote sends send_tick = (remote_tick + 1) + delay, E[raw_ahead] == 0.0 for synced peers,
+//     and two synced peers in any phase alignment can never both exceed +0.50f simultaneously.
 //   - Smooths into *ema_ahead (0.85 / 0.15).
-//   - Behind (<= -0.75f) -> 16000 us catch-up; deadband (-0.75f, 0.25f) -> 16667 us (exact 60 Hz, zero drift);
-//     ahead (>= 0.25f) -> 16667 + min(2500, lround(ahead * 650)).
-int ComputeFramePaceUs(uint32_t local_tick, uint32_t min_remote_max_frame, uint32_t delay, uint32_t max_rtt_ms,
-                       float* ema_ahead);
+//   - Behind (<= -0.75f) -> 16000 us gentle catch-up (~62.5 Hz);
+//     deadband (-0.75f, +0.60f) -> 16667 us (exact 60.000 Hz, zero runaway drift);
+//     ahead (>= +0.60f) -> 16667 + clamp(lround((ahead - 0.60) * 550), 0, 1500).
+int ComputeFramePaceUs(uint32_t local_tick, uint32_t min_remote_max_frame, uint32_t delay,
+                       std::optional<uint32_t> max_rtt_ms, float* ema_ahead);
+
+// Phase-locked live-frame deadline step:
+//   - Resets *next_deadline_us = 0 and returns 0 when target_us <= 0.
+//   - Anchors *next_deadline_us = now_us on the first frame (*next_deadline_us == 0) and returns 0.
+//   - Advances *next_deadline_us += target_us. If now_us ran past *next_deadline_us (e.g. a rollback resim burst),
+//     preserves up to 1 frame (16667 us) of phase catch-up when target_us <= 16667 so single-frame resim bursts
+//     hold exact 60.000 Hz without dropping to 53-55 FPS or bursting >1 frame after long stalls; when braking
+//     (target_us > 16667), clamps *next_deadline_us >= now_us so catch-up never cancels braking.
+//   - Returns microseconds to sleep (clamped to [0, 25000]).
+int64_t AdvancePaceDeadlineUs(int64_t now_us, int target_us, int64_t* next_deadline_us);
+
+// Proactive resend tuning: cooldown >= 60 ms and >= 1.25 * RTT (never shorter than 1 full RTT),
+// and distinct age thresholds for out-of-order gaps (fast, 2 ticks) vs trailing-head peer stalls.
+int64_t ProactiveResendCooldownUs(uint32_t max_rtt_ms);
+uint32_t ProactiveResendMinAgeTicks(uint32_t max_rtt_ms, uint32_t delay, bool is_gap);
 
 // Formatters for game.log structured telemetry.
 std::string MeterLine(uint64_t match_id, uint32_t delay, uint8_t window, const MeterDelta& d, float ahead_ema,
@@ -125,6 +145,7 @@ class RollbackEngine {
 
   // Local 128-tick input history (recorded when sending tick + delay; survives rollback guest-ring rewinds).
   bool HasRealInput(uint32_t participant_index, uint32_t tick) const;
+  bool HasAllRemoteReal(uint32_t tick) const;
   bool GetRealInput(uint32_t participant_index, uint32_t tick, InputBytes* out) const;
   void RecordLocalInput(uint32_t tick, const InputBytes& bytes);
   bool GetLocalInput(uint32_t tick, InputBytes* out) const;
@@ -173,9 +194,10 @@ class RollbackEngine {
   void ClearRoundFallback() { round_fallback_ = false; }
 
   // Returns true (and updates per-participant resend cooldown) if a remote participant is missing
-  // a tick <= current_tick that is at least `min_age_ticks` old and past `cooldown_us`.
+  // a tick <= current_tick that is at least `min_age_ticks` old (or `stall_min_age_ticks` when no newer
+  // frame beyond that tick has arrived from that participant yet) and past `cooldown_us`.
   bool NeedsProactiveResend(uint32_t current_tick, uint32_t min_age_ticks, int64_t now_us, int64_t cooldown_us,
-                            uint32_t* out_participant_idx, uint32_t* out_tick);
+                            uint32_t* out_participant_idx, uint32_t* out_tick, uint32_t stall_min_age_ticks = 0);
 
   void NoteLoadTimingUs(double us);
   void NoteResimTimingUs(double us);

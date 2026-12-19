@@ -236,33 +236,42 @@ void TestFramePaceAndRbCapWire() {
   // No remote frame yet -> 0 (no pacing).
   CHECK(ComputeFramePaceUs(10, 0, 2, 60, &ema) == 0);
 
-  // Perfectly synced at 60 ms RTT (L = 1.8f): local=100, remote_max=100 (delay=2 -> est_remote=98, diff=2.0, raw_ahead=0.2 in deadband).
-  ema = 0.0f;
-  int us = ComputeFramePaceUs(100, 100, 2, 60, &ema);
-  CHECK(us == 15500);
+  // Perfectly synced at 44 ms RTT (L = 1.32f): local=100, remote_max=101 (delay=2 -> est_remote=99, diff=1.0, raw_ahead=-0.32).
+  // Deadband holds exact 16667 us (60.000 Hz) — NEVER 15500 us (~64.5 Hz) which caused runaway drift!
+  ema = -0.32f;
+  int us = ComputeFramePaceUs(100, 101, 2, 44, &ema);
+  CHECK(us == 16667);
 
-  // Behind peer: also uses 15500 us floor so DOA4's own 60 Hz timer holds 60 FPS and absorbs resim bursts.
+  // Synced worst-case equal phase (+0.49f): still inside deadband (-0.75, +0.60) -> exact 16667 us (no mutual braking).
+  ema = 0.49f;
+  us = ComputeFramePaceUs(100, 101, 2, 17, &ema);  // raw_ahead = 100 - 99 - 0.51 = 0.49
+  CHECK(us == 16667);
+
+  // Genuinely behind peer (<= -0.75f): gentle 16000 us catch-up (~62.5 Hz).
   ema = -1.5f;
-  us = ComputeFramePaceUs(98, 100, 2, 60, &ema);
-  CHECK(us == 15500);
+  us = ComputeFramePaceUs(98, 100, 2, 44, &ema);
+  CHECK(us == 16000);
 
-  // Mildly ahead (<= 1.0f): stays in deadband (no mutual slowdown on relay jitter).
-  ema = 0.8f;
-  us = ComputeFramePaceUs(100, 100, 2, 60, &ema);
-  CHECK(us == 15500);
-
-  // Synced peers with normal ~1.0-1.6f send/poll quantization + relay jitter: must stay in deadband (no mutual braking).
-  ema = 1.5f;
-  us = ComputeFramePaceUs(100, 99, 2, 60, &ema);  // raw_ahead = 100 - 97 - 1.8 = 1.2, smoothed = 1.455
-  CHECK(us == 15500);
-  ema = 1.7f;
-  us = ComputeFramePaceUs(100, 99, 2, 60, &ema);  // raw_ahead = 1.2, smoothed = 1.625
-  CHECK(us == 15500);
-
-  // Clearly ahead of peer (>= 1.75f): local=105, remote_max=100, delay=2, rtt=60 -> raw_ahead = 7 - 1.8 = 5.2.
-  ema = 2.0f;
-  us = ComputeFramePaceUs(105, 100, 2, 60, &ema);
+  // +1 frame ahead at 44 ms RTT (remote_max=100 -> raw_ahead=+0.68, ema>=0.60): MUST brake gently above 16667 us!
+  ema = 0.68f;
+  us = ComputeFramePaceUs(100, 100, 2, 44, &ema);
   CHECK(us > 16667 && us <= 18167);
+
+  // +2 frames ahead at 44 ms RTT (remote_max=99 -> raw_ahead=+1.68): brakes harder so peer never locks at +1.75!
+  ema = 1.68f;
+  const int us2 = ComputeFramePaceUs(100, 99, 2, 44, &ema);
+  CHECK(us2 > us && us2 <= 18167);
+
+  // Large opponent hitch (+5.2f ahead): capped at 18167 us (16667 + 1500).
+  ema = 5.0f;
+  us = ComputeFramePaceUs(105, 100, 2, 60, &ema);
+  CHECK(us == 18167);
+
+  // Unknown RTT (e.g. 3s probe window after relay<->direct switch): hold exact 16667 us without corrupting EMA.
+  ema = -0.25f;
+  us = ComputeFramePaceUs(105, 100, 2, std::nullopt, &ema);
+  CHECK(us == 16667);
+  CHECK(ema == -0.25f);
 
   // 0xFFB3 RB_CAP wire format: strictly < 21 bytes (8 bytes) and byte +2 == 0x52 ('R' > 26).
   const auto pkt = PackRbCap(8);
@@ -280,6 +289,87 @@ void TestFramePaceAndRbCapWire() {
   CHECK(!IsRbCapPacket(bad));
   CHECK(!ParseRbCap(bad).has_value());
   CHECK(!ParseRbCap(std::span<const uint8_t>(pkt.data(), 4)).has_value());
+}
+
+void TestPhaseLockedPaceDeadline() {
+  int64_t deadline = 0;
+  // First call anchors deadline to now_us with zero sleep.
+  CHECK(AdvancePaceDeadlineUs(1000000, 16667, &deadline) == 0);
+  CHECK(deadline == 1000000);
+
+  // Normal frame finishing 6667 us early sleeps 6667 us to land on exact 60 Hz phase (+16667).
+  CHECK(AdvancePaceDeadlineUs(1010000, 16667, &deadline) == 6667);
+  CHECK(deadline == 1016667);
+
+  // Rollback resim burst runs 7333 us past deadline (now = 1040667 vs next = 1033334):
+  // sleeps 0 on this frame AND preserves 60 Hz phase so the following fast frame sleeps to 1050001!
+  CHECK(AdvancePaceDeadlineUs(1040667, 16667, &deadline) == 0);
+  CHECK(deadline == 1033334);
+  CHECK(AdvancePaceDeadlineUs(1044000, 16667, &deadline) == 6001);
+  CHECK(deadline == 1050001);
+
+  // Long stall (200 ms late): catch-up is clamped to at most 1 frame (16667 us) so we never burst multiple frames.
+  CHECK(AdvancePaceDeadlineUs(1250001, 16667, &deadline) == 0);
+  CHECK(deadline == 1250001 - 16667);
+
+  // When braking (target_us > 16667): no catch-up credit (deadline clamps >= now_us).
+  deadline = 2000000;
+  CHECK(AdvancePaceDeadlineUs(2050000, 17500, &deadline) == 0);
+  CHECK(deadline == 2050000);
+
+  // target_us <= 0 resets deadline so next round re-anchors cleanly.
+  CHECK(AdvancePaceDeadlineUs(2060000, 0, &deadline) == 0);
+  CHECK(deadline == 0);
+}
+
+void TestProactiveResendGapVsStallAndCooldown() {
+  // Cooldown is always >= 60 ms and >= 1.25 * RTT (never shorter than 1 full RTT!).
+  CHECK(ProactiveResendCooldownUs(0) == 60000);
+  CHECK(ProactiveResendCooldownUs(44) == 60000);
+  CHECK(ProactiveResendCooldownUs(60) == 75000);
+  CHECK(ProactiveResendCooldownUs(120) == 150000);
+
+  // Gap age is aggressive (2 ticks); trailing-head stall age waits >= one_way + 4 ticks.
+  const uint32_t gap_age = ProactiveResendMinAgeTicks(44, 2, /*is_gap=*/true);
+  const uint32_t stall_age = ProactiveResendMinAgeTicks(44, 2, /*is_gap=*/false);
+  CHECK(gap_age == 2u);
+  CHECK(stall_age >= 6u);
+
+  RollbackEngine eng;
+  const uint64_t xuids[kMaxParticipants] = {0x1111u, 0x2222u, 0, 0};
+  eng.SyncMatch(0xAA08u, 3u, 2u, xuids, 0u, /*delay=*/2u, /*window=*/8u);
+  for (uint32_t t = 2; t <= 20; ++t) eng.RecordLocalInput(t, MakeInput(1));
+  for (uint32_t t = 2; t <= 8; ++t) eng.OnRemoteInput(0xAA08u, 0x2222u, t, MakeInput(1));
+
+  // Trailing head (max_remote_frame == 8, missing tick 9): NOT a gap -> suppressed until stall_min_age (6)!
+  uint32_t p_idx = 99u, req_t = 0u;
+  CHECK(!eng.NeedsProactiveResend(11u, 2u, 1000000, 60000, &p_idx, &req_t, 6u));
+  CHECK(!eng.NeedsProactiveResend(14u, 2u, 1000000, 60000, &p_idx, &req_t, 6u));
+  CHECK(eng.NeedsProactiveResend(15u, 2u, 1000000, 60000, &p_idx, &req_t, 6u));
+  CHECK(p_idx == 1u && req_t == 9u);
+
+  // Out-of-order gap (tick 10 arrives while tick 9 is still missing -> max_remote_frame == 10 > 9):
+  // fires immediately at gap min_age = 2!
+  RollbackEngine eng2;
+  eng2.SyncMatch(0xAA09u, 3u, 2u, xuids, 0u, /*delay=*/2u, /*window=*/8u);
+  for (uint32_t t = 2; t <= 20; ++t) eng2.RecordLocalInput(t, MakeInput(1));
+  for (uint32_t t = 2; t <= 8; ++t) eng2.OnRemoteInput(0xAA09u, 0x2222u, t, MakeInput(1));
+  eng2.OnRemoteInput(0xAA09u, 0x2222u, 10u, MakeInput(1));  // out-of-order! tick 9 is a confirmed gap.
+  CHECK(eng2.NeedsProactiveResend(11u, 2u, 1000000, 60000, &p_idx, &req_t, 6u));
+  CHECK(p_idx == 1u && req_t == 9u);
+}
+
+void TestHasAllRemoteReal() {
+  RollbackEngine eng;
+  const uint64_t xuids[kMaxParticipants] = {0x10, 0x20, 0x30, 0x40};
+  eng.SyncMatch(0xAA10u, 3u, 4u, xuids, 1u, /*delay=*/2u, /*window=*/8u);
+  CHECK(!eng.HasAllRemoteReal(2u));
+  eng.OnRemoteInput(0xAA10u, 0x10, 2u, MakeInput(1));
+  eng.OnRemoteInput(0xAA10u, 0x30, 2u, MakeInput(2));
+  CHECK(!eng.HasAllRemoteReal(2u));
+  eng.OnRemoteInput(0xAA10u, 0x40, 2u, MakeInput(3));
+  CHECK(eng.HasAllRemoteReal(2u));
+  CHECK(!eng.HasAllRemoteReal(3u));
 }
 
 void TestDelay1InitialTickConfirmed() {
@@ -614,6 +704,9 @@ int main() {
   TestWindowCapAndResendHistory128();
   TestFourPlayerTagConfirmedTick();
   TestFramePaceAndRbCapWire();
+  TestPhaseLockedPaceDeadline();
+  TestProactiveResendGapVsStallAndCooldown();
+  TestHasAllRemoteReal();
   TestDelay1InitialTickConfirmed();
   TestGetRealInputPreservedAfterRollback();
   TestResimConfirmedCutPruning();

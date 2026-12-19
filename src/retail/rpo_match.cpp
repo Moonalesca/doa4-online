@@ -882,4 +882,12 @@ bool ShouldEvictSilentPeer(bool is_host, bool is_slot0, bool is_match_opponent, 
   return false;
 }
 
+bool ShouldStepInScope(int scope_cvar, bool fight, uint32_t delay) {
+  return (scope_cvar >= 1) || fight || (delay >= 1u && delay <= 2u);
+}
+
+bool ShouldTakeArrived(StepClass cls, const NetmatchView& v, int cap_ms) {
+  return cls == StepClass::kTable && v.end_armed == 0 && cap_ms > 0;
+}
+
 }  // namespace doa4::rpo::match
