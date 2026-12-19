@@ -2,10 +2,16 @@
 
 ## 0.4.39 (2026-12-18)
 
+> [!NOTE]
+> **Costume re-import guide for the latest character/costume models (`Esc -> Extras -> Imported costumes`):**
+> - **Re-import DOA3 costumes** to get updated models for **Kasumi** (COS 1-2: weapon & sheath physics), **Ayane** (COS 1-5: neck transition), **Bass** (COS 2 / `bas01`: head alignment), and **Ein, Christie, Hayate, and Ryu Hayabusa** (`kte00`-`kte02`, `gok00`-`gok04`, `nin00`-`nin03`, `ryu03`: two-layer hair flicker fix).
+> - **Re-import DOAX2 swimsuits** to get the updated **Kokoro fur bikini** (`vco_cs_i`: floating ears fix).
+> - **No DOA2U re-import needed** -- the arm proportion fixes (Ein, Bass, Gen Fu, Bayman, etc.) and Leon's default glasses on C4/C5/C7 apply automatically at runtime.
+
 ### Added
 - **Vulkan unlocked frame rate (120 / 240 / Unlocked) for Linux & Windows Vulkan:** Ported the Batch-4 unlocked frame rate engine (`unlocked_frames`) to the Vulkan GPU backend with 1x-5x resolution scaling, FXAA / FXAA Extreme / gamma-only swap support, `kHostRenderTargets` and `kPixelShaderInterlock` EDRAM state save/restore, `VkQueryPool` GPU timing with `BudgetGuard` (`LateWindow` fallback on drivers without timestamps), and cross-platform `rex::platform::Wait` pacing, while preserving zero overhead at 60 FPS.
 - **Hide duplicate imported costumes (`Esc -> Extras`):** Added a **Hide duplicate imported costumes** toggle under Vanilla content that hides imported DOA2U/DOA3 costumes already present in DOA4 (keeping DOA4 > DOA2U > DOA3 across 68 known cross-game duplicates).
-- **Video menu dropdowns & Alpha-152 variants:** Updated Video settings (Frame Rate, Resolution Scale, Display Mode) to dropdowns and added Alpha-152 Light Blue and Fallen Angel custom variants.
+- **Video menu dropdowns & Alpha-152 variants:** Updated Video settings (Frame Rate, Resolution Scale, Display Mode) to dropdowns and added Alpha-152 Light Blue and Dark Purple custom variants.
 
 ### Fixed
 - **DOA2U/DOA3 arm proportions & DOA3 Bass (`bas01`) head alignment:** Added a draw-time 2-bone arm proportion solver for DOA2U/DOA3 costumes (fixing shoulder/arm geometry distortion on Ein, Bass, Gen Fu, Bayman, and other mismatched-proportion fighters) and raised DOA3 Bass (`bas01`) head mesh `+2.15 cm` to match DOA4/DOA2U proportions.
