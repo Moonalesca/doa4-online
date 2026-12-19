@@ -805,7 +805,7 @@ REX_HOOK_RAW(sub_8242F6E0) {
   const uint64_t local_id = MwLocalId(base);
   const int cap_ms = g_cap_ms.load(std::memory_order_relaxed);
   const int scope = g_scope.load(std::memory_order_relaxed);
-  const bool step_in_scope = (scope >= 1) || fight || (v.delay == 1);
+  const bool step_in_scope = mt::ShouldStepInScope(scope, fight, v.delay);
 
   {
     std::lock_guard<std::mutex> lk(g_step_mu);
@@ -835,7 +835,7 @@ REX_HOOK_RAW(sub_8242F6E0) {
       cls = mt::ClassifyStep(v_wait, local_id, true, has_input);
 
       if (cls == mt::StepClass::kTable) {
-        if (mt::ShouldTake(cls, v_wait, step_in_scope, cap_ms)) {
+        if (mt::ShouldTakeArrived(cls, v_wait, cap_ms)) {
           g_taken.fetch_add(uint32_t(MwTake(ctx, base, v_wait.match_id)), std::memory_order_relaxed);
         }
       } else if (cls == mt::StepClass::kNeither && can_step_advance && v_wait.end_armed == 0 && v_wait.delay >= 1 &&

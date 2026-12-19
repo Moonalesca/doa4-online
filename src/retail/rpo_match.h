@@ -818,4 +818,12 @@ inline constexpr uint32_t kSilentGuestOppCarrierMs = 7500u;
 bool ShouldEvictSilentPeer(bool is_host, bool is_slot0, bool is_match_opponent, uint32_t doa4_silence_frames,
                            std::optional<uint32_t> carrier_silence_ms, std::optional<uint32_t> server_silence_ms);
 
+// Whether send-before-wait / frame-top wait applies to this match step: fights always, scope=1 everywhere,
+// and low-delay (1..2) select scenes so character/stage select runs at 60 Hz instead of stalling to ~40 Hz.
+bool ShouldStepInScope(int scope_cvar, bool fight, uint32_t delay);
+
+// Non-blocking drain of already-arrived inputs sitting in the carrier ring before the match step runs:
+// safe in both fight and select scenes whenever cap_ms > 0 and end_armed == 0 (never blocks).
+bool ShouldTakeArrived(StepClass cls, const NetmatchView& v, int cap_ms);
+
 }  // namespace doa4::rpo::match

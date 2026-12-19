@@ -93,12 +93,13 @@ struct RuntimeState {
   bool sfx_was_active = false;
   bool scene_discontinuity = false;
   bool buffering_armed = false;
-  int64_t last_frame_end_us = 0;
+  int64_t pace_deadline_us = 0;
   int64_t last_meter_us = 0;
   int64_t last_cap_broadcast_us = 0;
   int64_t resim_start_us = 0;
   float ahead_ema = 0.0f;
   int last_pace_us = 0;
+  uint32_t last_known_rtt_ms = 0;
   uint32_t last_fight_state = 0;
   uint64_t no_pred_async = 0;
   uint64_t no_pred_cut = 0;
@@ -294,39 +295,41 @@ void DrainCarrierInputsLocked(RuntimeState& s, uint64_t match_id) {
   }
 }
 
-uint32_t MaxParticipantRttMs(const mt::NetmatchView& v, uint32_t local_idx) {
+std::optional<uint32_t> MaxParticipantRttMs(const mt::NetmatchView& v, uint32_t local_idx) {
   const auto pings = doa4::rpo::live::RoomPings();
   uint32_t worst = 0;
+  bool any_remote = false;
   const uint32_t n = std::min<uint32_t>(v.members, rb_core::kMaxParticipants);
   for (uint32_t i = 0; i < n; ++i) {
     if (i == local_idx) continue;
+    any_remote = true;
     const auto num = doa4::rpo::NumberOfXuid(v.ids[i]);
-    if (!num) continue;
+    if (!num) return std::nullopt;
+    bool found = false;
     for (const auto& p : pings) {
-      if (p.number == *num && p.ms && *p.ms > worst) {
-        worst = *p.ms;
+      if (p.number == *num && p.ms) {
+        if (*p.ms > worst) worst = *p.ms;
+        found = true;
         break;
       }
     }
+    if (!found) return std::nullopt;
   }
-  return worst;
+  return any_remote ? std::optional<uint32_t>(worst) : std::nullopt;
 }
 
-void PaceLiveFrame(int target_us, int64_t* last_end_us) {
+void PaceLiveFrame(int target_us, int64_t* next_deadline_us) {
   const int64_t now = NowUs();
-  if (target_us > 0 && *last_end_us > 0) {
-    const int64_t target_end = *last_end_us + target_us;
-    const int64_t rem = target_end - now;
-    if (rem > 0 && rem < 25000) {
-      if (rem > 1500) {
-        std::this_thread::sleep_for(std::chrono::microseconds(rem - 1000));
-      }
-      while (NowUs() < target_end) {
-        std::this_thread::yield();
-      }
+  const int64_t rem = rb_core::AdvancePaceDeadlineUs(now, target_us, next_deadline_us);
+  if (rem > 0) {
+    const int64_t target_end = now + rem;
+    if (rem > 1500) {
+      std::this_thread::sleep_for(std::chrono::microseconds(rem - 1000));
+    }
+    while (NowUs() < target_end) {
+      std::this_thread::yield();
     }
   }
-  *last_end_us = NowUs();
 }
 
 }  // namespace
@@ -394,8 +397,9 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
         s.buffering_armed = false;
       }
       s.ahead_ema = 0.0f;
-      s.last_frame_end_us = 0;
+      s.pace_deadline_us = 0;
       s.last_meter_us = 0;
+      s.last_known_rtt_ms = 0;
       s.last_fight_state = 0;
     }
     g_active.store(false, std::memory_order_release);
@@ -510,8 +514,9 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
         s.buffering_armed = false;
       }
       s.ahead_ema = 0.0f;
-      s.last_frame_end_us = 0;
+      s.pace_deadline_us = 0;
       s.last_meter_us = 0;
+      s.last_known_rtt_ms = 0;
       s.last_fight_state = fight_state;
     } else {
       if (!s.buffering_armed) {
@@ -655,17 +660,20 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
     // Time-sync pacing and proactive resend during active fight rounds (ticks >= 10).
     if (fight_active && current_tick >= 10u) {
       const uint32_t min_rem = s.eng.MinRemoteMaxFrame();
-      const uint32_t max_rtt = MaxParticipantRttMs(v, me.index);
-      pace_us = rb_core::ComputeFramePaceUs(current_tick, min_rem, v.delay, max_rtt, &s.ahead_ema);
+      const std::optional<uint32_t> max_rtt_opt = MaxParticipantRttMs(v, me.index);
+      if (max_rtt_opt) s.last_known_rtt_ms = *max_rtt_opt;
+      pace_us = rb_core::ComputeFramePaceUs(current_tick, min_rem, v.delay, max_rtt_opt, &s.ahead_ema);
       s.last_pace_us = pace_us;
-      const int64_t cooldown_us = std::max<int64_t>(40000, static_cast<int64_t>(max_rtt) * 500);
-      const uint32_t one_way_ticks = (max_rtt + 33u) / 33u;
-      const uint32_t min_age =
-          std::max<uint32_t>(3u, (one_way_ticks > v.delay ? (one_way_ticks - v.delay) : 0u) + 3u);
+      const uint32_t resend_rtt = max_rtt_opt.value_or(s.last_known_rtt_ms);
+      const int64_t cooldown_us = rb_core::ProactiveResendCooldownUs(resend_rtt);
+      const uint32_t gap_age = rb_core::ProactiveResendMinAgeTicks(resend_rtt, v.delay, /*is_gap=*/true);
+      const uint32_t stall_age = rb_core::ProactiveResendMinAgeTicks(resend_rtt, v.delay, /*is_gap=*/false);
       send_proactive_resend =
-          s.eng.NeedsProactiveResend(current_tick, min_age, now_us, cooldown_us, &resend_idx, &resend_tick);
+          s.eng.NeedsProactiveResend(current_tick, gap_age, now_us, cooldown_us, &resend_idx, &resend_tick, stall_age);
     } else {
       s.last_pace_us = 0;
+      s.ahead_ema = 0.0f;
+      s.pace_deadline_us = 0;
     }
 
     // Per-second rb-meter telemetry.
@@ -704,11 +712,7 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
     s.eng.NoteCutSaved(cut_key);
   }
 
-  if (pace_us > 0) {
-    PaceLiveFrame(pace_us, &s.last_frame_end_us);
-  } else {
-    s.last_frame_end_us = NowUs();
-  }
+  PaceLiveFrame(pace_us, &s.pace_deadline_us);
 
   return FrameHeadAction::kNormalLive;
 }
@@ -914,27 +918,31 @@ bool OnMatchStepPre(::PPCContext& ctx, uint8_t* base, bool fight, uint32_t pad_b
     }
   }
 
-  // Determine whether speculative prediction is allowed on this tick.
+  // Determine whether speculative prediction is needed and allowed on this tick.
+  // Skip CanRollbackToRpoCut (VirtualQuery syscalls) whenever all remote inputs for next_tick already arrived.
   const uint8_t fight_state = base[doa4::unlocked_fps::kFightStateAddr];
   const uint8_t fight_phase = base[doa4::unlocked_fps::kFightPhaseAddr];
-  const bool async_load = doa4::np::det::AsyncLoadActive(base);
   const bool fight_act = doa4::np::rules::RollbackFightActive(fight_state, fight_phase);
   bool allow_predict = false;
   if (v.tick >= 10u && fight_act) {
-    if (async_load) {
+    bool all_remote_real = false;
+    uint32_t epoch = 0;
+    uint32_t confirmed = 0;
+    bool fallback = false;
+    {
       std::lock_guard<std::mutex> lk(s.mu);
-      ++s.no_pred_async;
-    } else {
-      uint32_t epoch = 0;
-      uint32_t confirmed = 0;
-      bool fallback = false;
-      {
-        std::lock_guard<std::mutex> lk(s.mu);
+      all_remote_real = s.eng.HasAllRemoteReal(next_tick);
+      if (!all_remote_real) {
         epoch = s.eng.Epoch();
         confirmed = s.eng.ConfirmedTick();
         fallback = s.eng.RoundFallback();
       }
-      if (!fallback) {
+    }
+    if (!all_remote_real) {
+      if (doa4::np::det::AsyncLoadActive(base)) {
+        std::lock_guard<std::mutex> lk(s.mu);
+        ++s.no_pred_async;
+      } else if (!fallback) {
         const int64_t cur_cut = rb_core::MakeCutKey(epoch, v.tick);
         const int64_t old_cut = rb_core::MakeCutKey(epoch, confirmed);
         const bool cur_ok = doa4::rb::CanRollbackToRpoCut(cur_cut);
@@ -969,11 +977,12 @@ bool OnMatchStepPre(::PPCContext& ctx, uint8_t* base, bool fight, uint32_t pad_b
     bool send_resend = false;
     uint32_t resend_idx = 0;
     uint32_t resend_tick = 0;
-    const uint32_t max_rtt = MaxParticipantRttMs(v, local_idx);
+    const std::optional<uint32_t> max_rtt_opt = MaxParticipantRttMs(v, local_idx);
     const int64_t now_us = NowUs();
-    const int64_t cooldown_us = std::max<int64_t>(40000, static_cast<int64_t>(max_rtt) * 500);
     {
       std::lock_guard<std::mutex> lk(s.mu);
+      if (max_rtt_opt) s.last_known_rtt_ms = *max_rtt_opt;
+      const int64_t cooldown_us = rb_core::ProactiveResendCooldownUs(max_rtt_opt.value_or(s.last_known_rtt_ms));
       send_resend = s.eng.NeedsProactiveResend(v.tick, /*min_age_ticks=*/1u, now_us, cooldown_us, &resend_idx,
                                                &resend_tick);
     }
