@@ -6,12 +6,17 @@
 //
 // Each hook is annotated with what it does and *why* it is necessary.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <utility>
+#include <vector>
 
 #include <rex/kernel/thread_state.h>
 #include <rex/logging/log_category.h>
@@ -1065,6 +1070,45 @@ loc_823FC640_idle:  // the same leave as loc_823FC640, reached from the "not que
   __imp__RtlLeaveCriticalSection(ctx, base);
   doa4_loader_idle_wait(base);  // added: sleeps until the enqueue wakes it or 5 ms; touches no guest state
   goto loc_823FC5C4;
+}
+
+REX_HOOK_RAW(sub_824F15B0) {
+  // Stable descending Pass-8 transparent draw sort by camera-space Z (*(be float*)(base + ptr + 0)).
+  // Retail DOA4's std::sort (sub_824F15B0) uses insertion sort for <= 32 entries and unstable introsort
+  // (sub_824F1FB0) above 32 entries. On stages with > 32 Pass-8 objects (e.g. Biolab), unstable
+  // partitioning can reverse equal-Z two-layer DOA2U/DOA3 hair pairs (MAIN zwrite=1 vs ALT zwrite=0),
+  // popping the back hair layer into the foreground while a stage partition crosses head Z.
+  const uint32_t first = ctx.r3.u32;
+  const uint32_t last = ctx.r4.u32;
+  if (last <= first || ((last - first) & 3u) != 0u) {
+    return;
+  }
+  const size_t count = size_t(last - first) >> 2;
+  if (count <= 1u) {
+    return;
+  }
+  thread_local std::vector<std::pair<float, uint32_t>> items;
+  items.resize(count);
+  for (size_t i = 0; i < count; ++i) {
+    uint32_t raw_be = 0;
+    std::memcpy(&raw_be, base + first + i * 4u, 4);
+    const uint32_t ptr = rex::memory::load_and_swap<uint32_t>(base + first + i * 4u);
+    float z = -std::numeric_limits<float>::infinity();
+    if (ptr != 0u) {
+      const uint32_t bits = rex::memory::load_and_swap<uint32_t>(base + ptr);
+      std::memcpy(&z, &bits, 4);
+      if (std::isnan(z)) z = -std::numeric_limits<float>::infinity();
+    }
+    items[i] = {z, raw_be};
+  }
+  std::stable_sort(items.begin(), items.end(),
+                   [](const std::pair<float, uint32_t>& a, const std::pair<float, uint32_t>& b) {
+                     return a.first > b.first;
+                   });
+  DOA4_RB_ANNOUNCE(base + first, count * 4u);
+  for (size_t i = 0; i < count; ++i) {
+    std::memcpy(base + first + i * 4u, &items[i].second, 4);
+  }
 }
 
 REX_HOOK_RAW(sub_824F4560) {
