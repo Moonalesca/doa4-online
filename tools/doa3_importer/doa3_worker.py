@@ -29,9 +29,12 @@ DIM_TABLE_VA = 0x6978E0
 DIM_SYNTH_BASE = 0x7F000000
 DIM_STRIDE = 0x200
 _MORPH_SCALE = struct.unpack("<f", bytes.fromhex("00010038"))[0]
+# DOA4 MPV channel 0 is bone 11 (left hand) and channel 1 is bone 5 (right hand),
+# matching DOA4 retail (`chr*.afs`) and DOA2U; DOA3 LNK slots 7/9 target bone 11
+# and slots 6/8 target bone 5.
 _LNK_SLOTS = (
-    (0, 6, 8, 5),
-    (1, 7, 9, 11),
+    (0, 7, 9, 11),
+    (1, 6, 8, 5),
     (2, 1, None, 1),
     (3, 3, None, 1),
     (4, 4, None, 0),
@@ -396,16 +399,17 @@ def _select_hand_plan(slot_counts, hands_p14):
     h2 = hands_p14.get(2)
     h3 = hands_p14.get(3)
 
-    # Kasumi costumes (`kas00..05`) have 13 left-hand deltas (`p14[3]`) and 14 right-hand deltas
-    # (`p14[2]`, which inserts one extra pose at delta 9 for req 8/9). Pad channel 0 to 15 poses
-    # by repeating its req 8/9 endpoint (`delta[2]`) at slot 9 so both hands share `p14[2]` cleanly.
+    # Kasumi costumes (`kas00..05`) have 14 left-hand deltas (`pos_slot=7`, `ch 0`, `p14[2]`, which
+    # inserts one extra pose at delta 9 for req 8/9) and 13 right-hand deltas (`pos_slot=6`, `ch 1`,
+    # `p14[3]`). Pad channel 1 to 15 poses by repeating its req 8/9 endpoint (`delta[2]`) at slot 9
+    # so both hands share `p14[2]` cleanly.
     if ns6 == 13 and ns7 == 14 and h2 is not None and h2[0] == 14 and h3 is not None and h3[0] == 13:
-        ch0_keys = [None, 0, 1, 2, 3, 4, 5, 6, 7, 8, 2, 9, 10, 11, 12]
-        ch1_keys = [None, *range(14)]
+        ch0_keys = [None, *range(14)]
+        ch1_keys = [None, 0, 1, 2, 3, 4, 5, 6, 7, 8, 2, 9, 10, 11, 12]
         return ch0_keys, ch1_keys, h2, 14
 
-    ch0_keys = [None, *range(ns6)]
-    ch1_keys = [None, *range(ns7)]
+    ch0_keys = [None, *range(ns7)]
+    ch1_keys = [None, *range(ns6)]
     aligned_ns = min(ns6, ns7) if (ns6 > 0 and ns7 > 0) else max(ns6, ns7)
     if h2 is not None and (h2[0] <= aligned_ns or h3 is None):
         chosen = h2
@@ -810,8 +814,7 @@ class _Doa3MachineShim:
         raw_xpr = getattr(model, "_raw", model)
         raw_cat = getattr(cat, "_raw", cat)
         if isinstance(channel, _Channel):
-            ci = channel.index
-            slot = {0: 6, 1: 7, 2: 1, 3: 3, 4: 4}[ci]
+            slot = channel._spec["pos_slot"]
             skey = channel._spec["sample_keys"][sample]
             return self._inner.morph(raw_xpr, raw_cat, slot, skey)
         return self._inner.morph(raw_xpr, raw_cat, channel, sample)
@@ -2954,16 +2957,20 @@ def _aabb_center_from_xpr_bytes(xb, obj):
     return ((min_x + max_x) * 0.5, (min_y + max_y) * 0.5, (min_z + max_z) * 0.5)
 
 
-def _normalize_paired_hair_zwrite(xb, xpr, cat, *, chain_cls=None, bindings_fn=None, max_center_delta=1e-3):
-    """Disable depth writes on inner alpha-blended hair paired with a coplanar `cull_flag == 2` outer shell.
+def _normalize_paired_hair_culling(xb, xpr, cat, *, chain_cls=None, bindings_fn=None, max_center_delta=1e-3):
+    """Force double-sided culling (preserving `zwrite = 1`) on inner hair paired with a coplanar outer shell.
 
-    In DOA3 costumes with two-layer Pass-8 hair (`kte00..02`, `gok00..04`, `nin00..03`, `ryu03`),
-    the inner head hair (`hide_flag == 1, cull_flag == 0`) writes depth across semi-transparent
-    DXT5 fringes (`alpha >= 2/255`). If DOA4's Pass-8 sort ever places the inner object ahead of
-    its coplanar `cull_flag == 2` (`zwrite = 0`) outer hair shell, the inner fringes Z-cull the
-    outer shell and punch holes through the hair (worst on `kte00..02` / `gok03..04` where `0x901`
-    also culls back-facing inner hair). Setting `cull_flag = 2` (`mp+10`) on the paired inner
-    object's `hide_flag == 1` materials maps cleanly to `zwrite = 0` via `_XprAdapter`.
+    In DOA3/DOA2U two-layer Pass-8 hair (`kas*`, `kor*`, `kte00..02`, `gok00..04`, `nin00..03`,
+    `lei05`, `ryu03`), the inner head hair (`MAIN`, `hide_flag == 1, cull_flag == 0`) MUST keep
+    `zwrite = 1` so back-of-head strands cannot bleed through front bangs and eyelashes, while the
+    coplanar outer shell (`ALT`, `cull_flag == 2`) renders second with `zwrite = 0, cull = 0`
+    (guaranteed draw order via `_sync_coplanar_pass8_sort_centers`).
+
+    On `kte00..02` and `gok03..04` only, the inner hair materials have `state & 3 == 1` with mixed
+    `0x901` (CCW) and `0x900` (CW) strips inside the same material, causing one-sided hardware
+    culling to punch holes through half the inner hair while the outer shell renders double-sided.
+    Clearing `state & 3` (`mp + 0x0C`) on paired coplanar inner `hide_flag == 1` hair restores
+    `cull = 0` matching DOA2U `ein00` and DOA3 `gok00..02` without disabling `zwrite`.
     """
     if chain_cls is None or bindings_fn is None:
         from doa2u_chain_writer import Chain, bindings
@@ -3010,7 +3017,9 @@ def _normalize_paired_hair_zwrite(xb, xpr, cat, *, chain_cls=None, bindings_fn=N
     for main_oi in sorted(patched_mains):
         for mat in xpr.objects[main_oi].materials:
             if getattr(mat, "hide_flag", 0) == 1 and getattr(mat, "cull_flag", 0) == 0:
-                struct.pack_into("<H", xb, mat.offset + 10, 2)
+                state_word = struct.unpack_from("<I", xb, mat.offset + 0x0C)[0]
+                if state_word & 3:
+                    struct.pack_into("<I", xb, mat.offset + 0x0C, state_word & ~3)
     return paired
 
 
@@ -3035,7 +3044,7 @@ def _canonicalize_pair_bytes(xpr_bytes, cat_bytes, pose_mats=None, asset=None):
     xb = bytearray(xpr_bytes)
     cb = bytearray(cat_bytes)
     _normalize_doa3_material_colors(xb, xpr, cat)
-    _normalize_paired_hair_zwrite(xb, xpr, cat, chain_cls=Chain, bindings_fn=bindings)
+    _normalize_paired_hair_culling(xb, xpr, cat, chain_cls=Chain, bindings_fn=bindings)
     _normalize_tag1_extra_frame_bone(cb, cat)
     _apply_asset_head_offset(xb, cb, xpr, cat, asset)
     _apply_asset_hair_collider_polish(cb, cat, asset)

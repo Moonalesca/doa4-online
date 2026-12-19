@@ -1164,6 +1164,11 @@ class Doa3MorphAndApaTests(unittest.TestCase):
         )
         chs = {c.index: c for c in doa3_worker._channels(cat, model)}
         self.assertEqual(sorted(chs), [0, 1, 2, 3, 4])
+        # DOA4 MPV ch 0 = left hand (bone 11, LNK slot 7); ch 1 = right hand (bone 5, LNK slot 6).
+        self.assertEqual(chs[0]._spec["pos_slot"], 7)
+        self.assertEqual(chs[1]._spec["pos_slot"], 6)
+        self.assertEqual(chs[0].object_index, cat.op1_buffers[1][11])
+        self.assertEqual(chs[1].object_index, cat.op1_buffers[1][5])
         # Every channel must put neutral `base` (None) at pose 0!
         self.assertEqual(chs[0]._spec["sample_keys"], [None, 0, 1, 2, 3])
         self.assertEqual(chs[1]._spec["sample_keys"], [None, 0, 1, 2, 3])
@@ -1239,9 +1244,9 @@ class Doa3MorphAndApaTests(unittest.TestCase):
             p14_hand3=p3,
         )
         chs = {c.index: c for c in doa3_worker._channels(cat_k00, model_k00)}
-        # ch 0 padded to 15 poses aligned to p14[2] (inserting delta[2] at pose 10 for req 8/9)
-        self.assertEqual(chs[0]._spec["sample_keys"], [None, 0, 1, 2, 3, 4, 5, 6, 7, 8, 2, 9, 10, 11, 12])
-        self.assertEqual(chs[1]._spec["sample_keys"], [None, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])
+        # ch 0 (left hand, bone 11, slot 7) has 14 deltas; ch 1 (right hand, bone 5, slot 6) padded to 15 poses aligned to p14[2]
+        self.assertEqual(chs[0]._spec["sample_keys"], [None, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])
+        self.assertEqual(chs[1]._spec["sample_keys"], [None, 0, 1, 2, 3, 4, 5, 6, 7, 8, 2, 9, 10, 11, 12])
         hands_k00 = doa3_worker._requests(cat_k00)[0]
         self.assertIn((13, 14), hands_k00["mapping"])
         self.assertIn((8, 10), hands_k00["mapping"])
@@ -1831,15 +1836,14 @@ class Doa3MorphAndApaTests(unittest.TestCase):
         v3_world = (rx @ (f_pose_v3[:3, :3] @ p0_v3 + f_pose_v3[:3, 3])) - t_rest
         self.assertLess(v3_world[1], v0_world[1])
 
-    def test_normalize_paired_hair_zwrite_coplanar_only(self):
+    def test_normalize_paired_hair_culling_preserves_zwrite(self):
         from tools.doa3_importer import doa3_worker
 
         # Build synthetic XPR buffer with 3 objects:
-        # obj 0: head/inner hair (opaque mat0 hide=0 cull=0; hair mat1 hide=1 cull=0), center (0, 0.1, 0)
-        # obj 1: coplanar outer hair shell (mat2 hide=1 cull=2), center (0, 0.1 + 6.7e-8, 0)
-        # obj 2: separate ribbon 10cm away (mat3 hide=1 cull=2), center (0, -0.1, 0)
+        # obj 0: head/inner hair (opaque mat0 hide=0 state=1; hair mat1 hide=1 state=0x11; hair mat2 hide=1 state=0), center (0, 0.1, 0)
+        # obj 1: coplanar outer hair shell (mat3 hide=1 cull=2), center (0, 0.1 + 6.7e-8, 0)
+        # obj 2: separate ribbon 10cm away (mat4 hide=1 cull=2), center (0, -0.1, 0)
         xb = bytearray(512)
-        # Vertices: 2 verts per object at stride 32 (offset 0, 64, 128)
         verts_by_obj = [
             [(0.0, 0.0, 0.0), (0.0, 0.2, 0.0)],
             [(0.0, 6.7e-8, 0.0), (0.0, 0.2 + 6.7e-8, 0.0)],
@@ -1848,15 +1852,16 @@ class Doa3MorphAndApaTests(unittest.TestCase):
         for oi, pts in enumerate(verts_by_obj):
             for vi, p in enumerate(pts):
                 struct.pack_into("<3f", xb, oi * 64 + vi * 32, *p)
-        # Material headers at offsets 256, 288, 320, 352 (hide_flag at +8, cull_flag at +10)
+        # Material headers at offsets 256, 288, 320, 352, 384 (hide_flag at +8, cull_flag at +10, state at +12)
         mat_specs = [
-            (256, 0, 0),  # obj 0 opaque face
-            (288, 1, 0),  # obj 0 alpha hair (should become cull_flag=2)
-            (320, 1, 2),  # obj 1 outer hair shell
-            (352, 1, 2),  # obj 2 distant ribbon
+            (256, 0, 0, 0x01),  # obj 0 opaque face with culling (must stay untouched)
+            (288, 1, 0, 0x11),  # obj 0 alpha hair with one-sided cull (cull bits cleared -> 0x10, cull_flag stays 0!)
+            (320, 1, 0, 0x00),  # obj 0 alpha hair already double-sided (must stay cull_flag=0, state=0)
+            (352, 1, 2, 0x00),  # obj 1 outer hair shell
+            (384, 1, 2, 0x00),  # obj 2 distant ribbon
         ]
-        for off, hf, cf in mat_specs:
-            struct.pack_into("<2H", xb, off + 8, hf, cf)
+        for off, hf, cf, st in mat_specs:
+            struct.pack_into("<2HI", xb, off + 8, hf, cf, st)
 
         fake_xpr = SimpleNamespace(
             objects=[
@@ -1864,19 +1869,20 @@ class Doa3MorphAndApaTests(unittest.TestCase):
                     index=0,
                     streams=[SimpleNamespace(slot=0, stride=32, count=2, vertex_offset=0)],
                     materials=[
-                        SimpleNamespace(offset=256, hide_flag=0, cull_flag=0),
-                        SimpleNamespace(offset=288, hide_flag=1, cull_flag=0),
+                        SimpleNamespace(offset=256, hide_flag=0, cull_flag=0, state=0x01),
+                        SimpleNamespace(offset=288, hide_flag=1, cull_flag=0, state=0x11),
+                        SimpleNamespace(offset=320, hide_flag=1, cull_flag=0, state=0x00),
                     ],
                 ),
                 SimpleNamespace(
                     index=1,
                     streams=[SimpleNamespace(slot=0, stride=32, count=2, vertex_offset=64)],
-                    materials=[SimpleNamespace(offset=320, hide_flag=1, cull_flag=2)],
+                    materials=[SimpleNamespace(offset=352, hide_flag=1, cull_flag=2, state=0x00)],
                 ),
                 SimpleNamespace(
                     index=2,
                     streams=[SimpleNamespace(slot=0, stride=32, count=2, vertex_offset=128)],
-                    materials=[SimpleNamespace(offset=352, hide_flag=1, cull_flag=2)],
+                    materials=[SimpleNamespace(offset=384, hide_flag=1, cull_flag=2, state=0x00)],
                 ),
             ]
         )
@@ -1885,7 +1891,6 @@ class Doa3MorphAndApaTests(unittest.TestCase):
         cb = bytearray(128)
         cb[3] = 1   # chain 0 active
         cb[35] = 1  # chain 1 active
-        # Binding headers at offsets 64, 68, 72, 76: (<hH tag=-2, oi)
         struct.pack_into("<hH", cb, 64, -2, 0)
         struct.pack_into("<hH", cb, 68, -2, 1)
         struct.pack_into("<hH", cb, 72, -2, 0)
@@ -1904,23 +1909,28 @@ class Doa3MorphAndApaTests(unittest.TestCase):
         # First test ONLY the distant pair (0 -> 2): must NOT patch obj 0!
         cat_distant = SimpleNamespace(data=bytes(cb), directory=[{"tag": 1, "offset": 32}])
         xb_dist = bytearray(xb)
-        paired_dist = doa3_worker._normalize_paired_hair_zwrite(
+        paired_dist = doa3_worker._normalize_paired_hair_culling(
             xb_dist, fake_xpr, cat_distant, chain_cls=_FakeChain, bindings_fn=_fake_bindings
         )
         self.assertEqual(paired_dist, set())
         self.assertEqual(struct.unpack_from("<H", xb_dist, 288 + 10)[0], 0)
+        self.assertEqual(struct.unpack_from("<I", xb_dist, 288 + 12)[0], 0x11)
 
-        # Now test with the coplanar pair (0 -> 1): must patch hair mat1 (288+10 -> 2), leave opaque mat0 (256+10 == 0)
+        # Now test with the coplanar pair (0 -> 1):
+        # - opaque mat0 (256): untouched (cull_flag=0, state=0x01)
+        # - hair mat1 (288): cull_flag MUST stay 0 (zwrite=1 preserved!), cull bits cleared (0x11 -> 0x10)
+        # - hair mat2 (320): cull_flag stays 0, state stays 0
         cat_both = SimpleNamespace(
             data=bytes(cb),
             directory=[{"tag": 1, "offset": 0}, {"tag": 1, "offset": 32}],
         )
-        paired = doa3_worker._normalize_paired_hair_zwrite(
+        paired = doa3_worker._normalize_paired_hair_culling(
             xb, fake_xpr, cat_both, chain_cls=_FakeChain, bindings_fn=_fake_bindings
         )
         self.assertEqual(paired, {(0, 1)})
-        self.assertEqual(struct.unpack_from("<H", xb, 256 + 10)[0], 0)
-        self.assertEqual(struct.unpack_from("<H", xb, 288 + 10)[0], 2)
+        self.assertEqual(struct.unpack_from("<HI", xb, 256 + 10), (0, 0x01))
+        self.assertEqual(struct.unpack_from("<HI", xb, 288 + 10), (0, 0x10))
+        self.assertEqual(struct.unpack_from("<HI", xb, 320 + 10), (0, 0x00))
 
     def test_sync_coplanar_pass8_sort_centers(self):
         from tools.doa3_importer import doa3_worker
