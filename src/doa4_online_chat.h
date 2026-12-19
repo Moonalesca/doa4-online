@@ -125,12 +125,14 @@ struct VisibilityInputs {
   int64_t now_ms = 0;
   bool in_room = false;
   bool in_lobby_scene = false;
+  bool is_fighter = false;
   bool in_active_fight = false;
   bool always_show = false;
   bool typing = false;
   uint64_t latest_message_seq = 0;
   bool has_messages = false;
   bool had_fight_input = false;
+  bool had_scroll_activity = false;
 };
 
 struct VisibilityOutput {
@@ -210,6 +212,28 @@ class OpeningCharSuppressor {
   uint32_t expected_lower_ = 0;
   std::string armed_key_;
   int64_t armed_at_ms_ = 0;
+};
+
+// Returns true if any comma-separated binding in `keybind_csv` binds the Up or Down arrow key
+// (bare "Up"/"Down" or modifier chord ending in "+Up"/"Down", case-insensitive).
+bool KeybindUsesArrow(std::string_view keybind_csv);
+
+// Per-lobby player username color assignment (guarantees distinct readable colors for up to 8
+// players in the same room and stays stable as older messages roll off the 31-entry ring).
+struct RgbColor {
+  uint8_t r = 255;
+  uint8_t g = 232;
+  uint8_t b = 74;
+};
+
+class SenderColorPalette {
+ public:
+  void Reset();
+  RgbColor ColorFor(std::string_view sender);
+
+ private:
+  static constexpr size_t kSlots = 8;
+  std::array<std::string, kSlots> slot_owners_;
 };
 
 }  // namespace doa4::online_chat

@@ -34,17 +34,22 @@ struct ChatOverlayState {
   bool visible = false;
   float alpha = 0.0f;
   bool typing = false;
+  bool allow_arrow_scroll = true;
   online_chat::ChatPosition position = online_chat::ChatPosition::kLeft;
   std::string open_key_label;
+  std::string close_key_name;
   std::string close_key_label;
   uint64_t message_seq = 0;
   std::vector<online_chat::ChatMessage> messages;
+  std::vector<online_chat::RgbColor> sender_colors;
 };
 
 class ChatOverlayDialog : public doa4::ui::ImGuiDialog {
  public:
   ChatOverlayDialog(rex::ui::IUISystem* ui, std::function<ChatOverlayState()> poll,
-                    std::function<void(std::string)> on_submit, std::function<void()> on_close);
+                    std::function<void(std::string)> on_submit, std::function<void()> on_close,
+                    std::function<bool(uint32_t)> on_filter_opening_char = {},
+                    std::function<void()> on_scroll_activity = {});
 
   bool WantsExclusiveInput() const override { return false; }
 
@@ -60,11 +65,14 @@ class ChatOverlayDialog : public doa4::ui::ImGuiDialog {
   std::function<ChatOverlayState()> poll_;
   std::function<void(std::string)> on_submit_;
   std::function<void()> on_close_;
+  std::function<bool(uint32_t)> on_filter_opening_char_;
+  std::function<void()> on_scroll_activity_;
 
   char draft_[512] = {};
   bool focus_next_frame_ = false;
   bool just_opened_ = false;
   bool was_typing_ = false;
+  bool was_visible_ = false;
   uint64_t last_scrolled_seq_ = 0;
 };
 

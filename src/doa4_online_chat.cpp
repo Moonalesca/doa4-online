@@ -380,7 +380,7 @@ void ChatVisibilityState::Reset() {
 
 VisibilityOutput ChatVisibilityState::Step(const VisibilityInputs& in) {
   VisibilityOutput out;
-  const bool eligible = in.in_room && !in.in_lobby_scene;
+  const bool eligible = in.in_room && (!in.in_lobby_scene || in.typing);
   out.eligible = eligible;
 
   if (!eligible) {
@@ -473,18 +473,43 @@ VisibilityOutput ChatVisibilityState::Step(const VisibilityInputs& in) {
     }
   } else {
     // Spectating, character/stage select, or post-match.
-    fighter_peek_ = false;
-    if ((entered_eligible && in.has_messages) || (left_fight && in.has_messages) || new_message || closed_typing) {
-      hold_until_ms_ = in.now_ms + kSpectatorHoldMs;
-      if (closed_typing) {
-        phase_ = Phase::kShown;
-        alpha_ = 1.0f;
-      } else {
-        start_fade_in();
-      }
+    if (in.is_fighter && closed_typing) {
+      // Fighter on character/stage select: enter peek so moving the cursor immediately auto-hides chat.
+      fighter_peek_ = true;
+      fighter_close_ms_ = in.now_ms;
+      phase_ = Phase::kShown;
+      alpha_ = 1.0f;
     }
-    if ((phase_ == Phase::kShown || phase_ == Phase::kFadingIn) && in.now_ms >= hold_until_ms_) {
-      start_fade_out(kIdleFadeOutMs, hold_until_ms_);
+    if (!in.is_fighter) {
+      fighter_peek_ = false;
+    }
+    if (fighter_peek_) {
+      const int64_t since_close = in.now_ms - fighter_close_ms_;
+      const bool in_grace = since_close < kFighterInputGraceMs;
+      out.in_fighter_grace = in_grace;
+      if (!in_grace && in.had_fight_input) {
+        fighter_peek_ = false;
+        start_fade_out(kFighterFadeOutMs, in.now_ms);
+      } else if (!in_grace && since_close >= kFighterPeekHoldMs) {
+        fighter_peek_ = false;
+        start_fade_out(kFighterFadeOutMs, fighter_close_ms_ + kFighterPeekHoldMs);
+      } else {
+        out.fighter_peek_active = true;
+      }
+    } else {
+      if ((entered_eligible && in.has_messages) || (left_fight && in.has_messages) || new_message || closed_typing ||
+          in.had_scroll_activity) {
+        hold_until_ms_ = in.now_ms + kSpectatorHoldMs;
+        if (closed_typing || in.had_scroll_activity) {
+          phase_ = Phase::kShown;
+          alpha_ = 1.0f;
+        } else {
+          start_fade_in();
+        }
+      }
+      if ((phase_ == Phase::kShown || phase_ == Phase::kFadingIn) && in.now_ms >= hold_until_ms_) {
+        start_fade_out(kIdleFadeOutMs, hold_until_ms_);
+      }
     }
   }
 
@@ -515,17 +540,17 @@ VisibilityOutput ChatVisibilityState::Step(const VisibilityInputs& in) {
 ChatLayout ComputeChatLayout(float vp_x, float vp_y, float vp_w, float vp_h, ChatPosition pos) {
   ChatLayout l;
   if (vp_w <= 0.0f || vp_h <= 0.0f) return l;
-  l.width = std::round(vp_w * 0.31f);
-  l.max_height = std::round(vp_h * 0.30f);
-  l.bottom_y = std::round(vp_y + vp_h * 0.815f);
+  l.width = std::round(vp_w * 0.355f);
+  l.max_height = std::round(vp_h * 0.34f);
+  l.bottom_y = std::round(vp_y + vp_h * 0.825f);
   l.y = l.bottom_y - l.max_height;
   const float margin_x = std::round(vp_w * 0.022f);
   l.x = (pos == ChatPosition::kLeft) ? (vp_x + margin_x) : (vp_x + vp_w - margin_x - l.width);
-  l.font_size = std::clamp(vp_h * (16.5f / 720.0f), 13.0f, 44.0f);
-  l.header_font_size = std::clamp(vp_h * (12.0f / 720.0f), 10.0f, 30.0f);
+  l.font_size = std::clamp(vp_h * (19.5f / 720.0f), 15.0f, 52.0f);
+  l.header_font_size = std::clamp(vp_h * (14.0f / 720.0f), 11.0f, 36.0f);
   l.line_height = std::round(l.font_size * 1.28f);
-  l.pad_x = std::round(std::clamp(vp_w * 0.0085f, 8.0f, 22.0f));
-  l.pad_y = std::round(std::clamp(vp_h * 0.010f, 6.0f, 18.0f));
+  l.pad_x = std::round(std::clamp(vp_w * 0.010f, 10.0f, 26.0f));
+  l.pad_y = std::round(std::clamp(vp_h * 0.011f, 7.0f, 20.0f));
   return l;
 }
 
@@ -620,6 +645,68 @@ bool OpeningCharSuppressor::ConsumeChar(uint32_t codepoint, int64_t now_ms) {
   uint32_t lower = codepoint;
   if (lower >= 'A' && lower <= 'Z') lower = lower - 'A' + 'a';
   return lower == expected;
+}
+
+bool KeybindUsesArrow(std::string_view keybind_csv) {
+  auto trim = [](std::string_view s) {
+    while (!s.empty() && IsTrimAscii(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+    while (!s.empty() && IsTrimAscii(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    return s;
+  };
+  size_t pos = 0;
+  while (pos < keybind_csv.size()) {
+    size_t comma = keybind_csv.find(',', pos);
+    if (comma == std::string_view::npos) comma = keybind_csv.size();
+    std::string_view token = trim(keybind_csv.substr(pos, comma - pos));
+    if (const size_t plus = token.rfind('+'); plus != std::string_view::npos) {
+      token = trim(token.substr(plus + 1));
+    }
+    if (EqualsCaseInsensitive(token, "Up") || EqualsCaseInsensitive(token, "Down")) {
+      return true;
+    }
+    pos = comma + 1;
+  }
+  return false;
+}
+
+void SenderColorPalette::Reset() {
+  for (std::string& owner : slot_owners_) owner.clear();
+}
+
+RgbColor SenderColorPalette::ColorFor(std::string_view sender) {
+  // Curated 8-color high-contrast DOA4 arcade palette over dark midnight-slate glass.
+  static constexpr std::array<RgbColor, kSlots> kPalette = {{
+      {255, 232, 74},   // DOA4 Golden Yellow
+      {108, 224, 255},  // Arcade Cyan
+      {255, 138, 212},  // Sakura Pink
+      {124, 242, 138},  // Mint Green
+      {255, 172, 92},   // Warm Amber
+      {184, 156, 255},  // Soft Lavender
+      {255, 122, 122},  // Coral Red
+      {116, 242, 216},  // Seafoam Teal
+  }};
+  if (sender.empty()) return kPalette[0];
+
+  // Return existing slot if this player is already assigned in the current room.
+  for (size_t i = 0; i < kSlots; ++i) {
+    if (slot_owners_[i] == sender) return kPalette[i];
+  }
+
+  // FNV-1a preferred starting slot, linear-probing for the first unoccupied slot.
+  uint32_t h = 2166136261u;
+  for (unsigned char c : sender) {
+    h ^= c;
+    h *= 16777619u;
+  }
+  const size_t start = size_t(h) % kSlots;
+  for (size_t offset = 0; offset < kSlots; ++offset) {
+    const size_t idx = (start + offset) % kSlots;
+    if (slot_owners_[idx].empty()) {
+      slot_owners_[idx] = std::string(sender);
+      return kPalette[idx];
+    }
+  }
+  return kPalette[start];
 }
 
 }  // namespace doa4::online_chat

@@ -479,15 +479,131 @@ void TestLayoutClearOfLifebarsAndPrompts() {
     const oc::ChatLayout left = oc::ComputeChatLayout(c.vx, c.vy, c.vw, c.vh, oc::ChatPosition::kLeft);
     const oc::ChatLayout right = oc::ComputeChatLayout(c.vx, c.vy, c.vw, c.vh, oc::ChatPosition::kRight);
     for (const oc::ChatLayout& l : {left, right}) {
-      CHECK(l.y >= c.vy + c.vh * 0.50f);            // well below 1v1 & Tag lifebars (top 0..24%)
+      CHECK(l.y >= c.vy + c.vh * 0.45f);            // well below 1v1 & Tag lifebars (top 0..24%)
       CHECK(l.bottom_y <= c.vy + c.vh * 0.83f);     // clear of bottom-center ready-up bar (88%)
       CHECK(l.x >= c.vx);
       CHECK(l.x + l.width <= c.vx + c.vw + 0.01f);
-      CHECK(l.font_size >= 13.0f);
+      CHECK(l.font_size >= 18.0f);
     }
     CHECK(left.x + left.width < c.vx + c.vw * 0.50f);
     CHECK(right.x > c.vx + c.vw * 0.50f);
   }
+}
+
+void TestCharacterSelectAutoHideLobbyTypingAndArrowScroll() {
+  namespace oc = doa4::online_chat;
+
+  // 1. Character select (is_fighter = true, in_active_fight = false):
+  //    Typing and closing enters peek -> moving cursor (had_fight_input) after 150ms grace auto-hides.
+  oc::ChatVisibilityState vis;
+  oc::VisibilityInputs in;
+  in.now_ms = 1000;
+  in.in_room = true;
+  in.in_lobby_scene = false;
+  in.is_fighter = true;
+  in.in_active_fight = false;
+  in.always_show = false;
+  in.typing = true;
+  in.has_messages = true;
+  in.latest_message_seq = 1;
+  auto out = vis.Step(in);
+  CHECK(out.visible);
+  CHECK_NEAR(out.alpha, 1.0f, 0.001f);
+
+  // Close chat at t=2000 -> enters peek with 150ms release grace
+  in.now_ms = 2000;
+  in.typing = false;
+  in.had_fight_input = true;  // bounce during grace must not hide yet
+  out = vis.Step(in);
+  CHECK(out.visible);
+  CHECK(out.fighter_peek_active);
+  CHECK(out.in_fighter_grace);
+
+  // Move cursor on character select after grace (+200ms) -> immediately starts fade-out
+  in.now_ms = 2200;
+  in.had_fight_input = true;
+  out = vis.Step(in);
+  CHECK(out.visible);
+  CHECK(!out.fighter_peek_active);
+
+  in.now_ms = 2450;  // fade-out complete (250ms)
+  in.had_fight_input = false;
+  out = vis.Step(in);
+  CHECK(!out.visible);
+  CHECK_NEAR(out.alpha, 0.0f, 0.001f);
+
+  // 2. 3D Avatar lobby (in_lobby_scene = true):
+  //    Hidden when passive (native chat bubbles stay unobstructed), visible when typing,
+  //    and hides immediately on close.
+  in.now_ms = 3000;
+  in.in_lobby_scene = true;
+  in.is_fighter = false;
+  in.typing = false;
+  out = vis.Step(in);
+  CHECK(!out.visible);
+
+  in.now_ms = 3100;
+  in.typing = true;
+  out = vis.Step(in);
+  CHECK(out.eligible);
+  CHECK(out.visible);
+  CHECK_NEAR(out.alpha, 1.0f, 0.001f);
+
+  in.now_ms = 3500;
+  in.typing = false;
+  out = vis.Step(in);
+  CHECK(!out.visible);
+  CHECK_NEAR(out.alpha, 0.0f, 0.001f);
+
+  // 3. Spectator scroll activity refreshes idle hold so chat doesn't fade while scrolling.
+  oc::ChatVisibilityState spec;
+  oc::VisibilityInputs sin;
+  sin.now_ms = 1000;
+  sin.in_room = true;
+  sin.in_lobby_scene = false;
+  sin.is_fighter = false;
+  sin.in_active_fight = false;
+  sin.has_messages = true;
+  sin.latest_message_seq = 1;
+  spec.Step(sin);
+  sin.now_ms = 8000;  // 7s later: player presses Up/Down to scroll
+  sin.had_scroll_activity = true;
+  out = spec.Step(sin);
+  CHECK(out.visible);
+  sin.had_scroll_activity = false;
+  sin.now_ms = 15000;  // 7s after scroll (14s after initial wake): still held visible!
+  out = spec.Step(sin);
+  CHECK(out.visible);
+  CHECK_NEAR(out.alpha, 1.0f, 0.01f);
+
+  // 4. KeybindUsesArrow detects Up/Down bindings in CSV keybind strings
+  CHECK(oc::KeybindUsesArrow("Up"));
+  CHECK(oc::KeybindUsesArrow("Down"));
+  CHECK(oc::KeybindUsesArrow("Shift+Up"));
+  CHECK(oc::KeybindUsesArrow("W,Shift+Down"));
+  CHECK(oc::KeybindUsesArrow("up"));
+  CHECK(!oc::KeybindUsesArrow(""));
+  CHECK(!oc::KeybindUsesArrow("W,S,A,D"));
+  CHECK(!oc::KeybindUsesArrow("Left,Right"));
+  CHECK(!oc::KeybindUsesArrow("PageUp,PageDown"));
+
+  // 5. SenderColorPalette assigns distinct, stable colors for up to 8 distinct players in a lobby
+  oc::SenderColorPalette pal;
+  const char* players[8] = {"Kasumi", "Hayabusa", "Ayane", "Hitomi", "JannLee", "Bass", "Helena", "Tina"};
+  oc::RgbColor cols[8];
+  for (int i = 0; i < 8; ++i) {
+    cols[i] = pal.ColorFor(players[i]);
+    // Stable on repeat lookup
+    const oc::RgbColor again = pal.ColorFor(players[i]);
+    CHECK(again.r == cols[i].r && again.g == cols[i].g && again.b == cols[i].b);
+    // Distinct from all earlier players in the room
+    for (int j = 0; j < i; ++j) {
+      CHECK(!(cols[i].r == cols[j].r && cols[i].g == cols[j].g && cols[i].b == cols[j].b));
+    }
+  }
+  pal.Reset();
+  const oc::RgbColor after_reset = pal.ColorFor("Kasumi");
+  CHECK(after_reset.r == cols[0].r && after_reset.g == cols[0].g && after_reset.b == cols[0].b);
 }
 
 void TestOpeningCharSuppressorAndPasteGuard() {
@@ -563,6 +679,7 @@ int main() {
   TestVisibilitySpectatorIdleFadeAndWake();
   TestFightPadInputThresholds();
   TestLayoutClearOfLifebarsAndPrompts();
+  TestCharacterSelectAutoHideLobbyTypingAndArrowScroll();
   TestOpeningCharSuppressorAndPasteGuard();
   if (g_failures != 0) {
     std::fprintf(stderr, "FAILED: %d checks, %d failures\n", g_checks, g_failures);

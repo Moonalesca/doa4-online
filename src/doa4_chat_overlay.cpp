@@ -189,6 +189,34 @@ void DrawSmokedGlassPanel(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float alpha, boo
   if (out_header_h) *out_header_h = header_h;
 }
 
+ImGuiKey CloseKeyNameToImGuiKey(std::string_view name) {
+  if (name == "Escape") return ImGuiKey_Escape;
+  if (name == "Tab") return ImGuiKey_Tab;
+  if (name == "Insert") return ImGuiKey_Insert;
+  if (name == "Delete") return ImGuiKey_Delete;
+  if (name == "Home") return ImGuiKey_Home;
+  if (name == "End") return ImGuiKey_End;
+  if (name == "PageUp") return ImGuiKey_PageUp;
+  if (name == "PageDown") return ImGuiKey_PageDown;
+  if (name == "Pause") return ImGuiKey_Pause;
+  if (name == "PrintScreen") return ImGuiKey_PrintScreen;
+  if (name == "CapsLock") return ImGuiKey_CapsLock;
+  if (name == "ScrollLock") return ImGuiKey_ScrollLock;
+  if (name == "F1") return ImGuiKey_F1;
+  if (name == "F2") return ImGuiKey_F2;
+  if (name == "F3") return ImGuiKey_F3;
+  if (name == "F4") return ImGuiKey_F4;
+  if (name == "F5") return ImGuiKey_F5;
+  if (name == "F6") return ImGuiKey_F6;
+  if (name == "F7") return ImGuiKey_F7;
+  if (name == "F8") return ImGuiKey_F8;
+  if (name == "F9") return ImGuiKey_F9;
+  if (name == "F10") return ImGuiKey_F10;
+  if (name == "F11") return ImGuiKey_F11;
+  if (name == "F12") return ImGuiKey_F12;
+  return ImGuiKey_None;
+}
+
 }  // namespace
 
 void AddChatFont(ImFontAtlas* atlas) {
@@ -244,11 +272,15 @@ void AddChatFont(ImFontAtlas* atlas) {
 }
 
 ChatOverlayDialog::ChatOverlayDialog(rex::ui::IUISystem* ui, std::function<ChatOverlayState()> poll,
-                                     std::function<void(std::string)> on_submit, std::function<void()> on_close)
+                                     std::function<void(std::string)> on_submit, std::function<void()> on_close,
+                                     std::function<bool(uint32_t)> on_filter_opening_char,
+                                     std::function<void()> on_scroll_activity)
     : doa4::ui::ImGuiDialog(ui),
       poll_(std::move(poll)),
       on_submit_(std::move(on_submit)),
-      on_close_(std::move(on_close)) {}
+      on_close_(std::move(on_close)),
+      on_filter_opening_char_(std::move(on_filter_opening_char)),
+      on_scroll_activity_(std::move(on_scroll_activity)) {}
 
 void ChatOverlayDialog::BeginTyping() {
   draft_[0] = '\0';
@@ -264,8 +296,13 @@ void ChatOverlayDialog::EndTyping() {
 
 int ChatOverlayDialog::InputTextCallback(ImGuiInputTextCallbackData* data) {
   if (!data) return 0;
+  auto* self = static_cast<ChatOverlayDialog*>(data->UserData);
   if (data->EventFlag == ImGuiInputTextFlags_CallbackCharFilter) {
     if (data->EventChar == 0) return 0;
+    // Catch opening printable key char (e.g. 't' in mnk_mode) if exclusive overlay intercepted kKeyChar.
+    if (self && self->on_filter_opening_char_ && self->on_filter_opening_char_(data->EventChar)) {
+      return 1;
+    }
     // Disallow control characters; UTF-16 length clamping is handled in CallbackEdit so
     // Ctrl+V paste and replacing a selection at 63/63 both behave accurately.
     if (data->EventChar < 0x20u || data->EventChar == 0x7Fu) return 1;
@@ -289,6 +326,7 @@ void ChatOverlayDialog::OnDraw(ImGuiIO& io) {
   const ChatOverlayState st = poll_ ? poll_() : ChatOverlayState{};
   if (!st.visible || st.alpha <= 0.01f) {
     was_typing_ = false;
+    was_visible_ = false;
     return;
   }
 
@@ -324,6 +362,7 @@ void ChatOverlayDialog::OnDraw(ImGuiIO& io) {
   // Passive mode with no messages draws nothing.
   if (!st.typing && total_lines == 0) {
     was_typing_ = false;
+    was_visible_ = false;
     return;
   }
 
@@ -363,7 +402,7 @@ void ChatOverlayDialog::OnDraw(ImGuiIO& io) {
     ImGui::SetCursorPos(ImVec2(layout.pad_x, log_top));
     ImGuiWindowFlags child_flags = ImGuiWindowFlags_NoBackground;
     if (!st.typing) {
-      child_flags |= ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoScrollbar;
+      child_flags |= ImGuiWindowFlags_NoInputs;
     }
 
     ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(0.02f, 0.03f, 0.06f, 0.35f * alpha));
@@ -373,7 +412,6 @@ void ChatOverlayDialog::OnDraw(ImGuiIO& io) {
 
     if (ImGui::BeginChild("##doa4_chat_log", ImVec2(inner_w, log_h), ImGuiChildFlags_None, child_flags)) {
       ImDrawList* cdl = ImGui::GetWindowDrawList();
-      const ImU32 name_col = ColA(255, 232, 74, 0.98f * alpha);   // DOA4 golden-yellow gamertag
       const ImU32 body_col = ColA(246, 248, 252, 0.98f * alpha);  // DOA4 crisp white message text
 
       if (wrapped.empty() && st.typing) {
@@ -384,6 +422,9 @@ void ChatOverlayDialog::OnDraw(ImGuiIO& io) {
       } else {
         for (size_t i = 0; i < wrapped.size(); ++i) {
           const WrappedMessage& wm = wrapped[i];
+          const online_chat::RgbColor rgb =
+              (i < st.sender_colors.size()) ? st.sender_colors[i] : online_chat::RgbColor{};
+          const ImU32 name_col = ColA(rgb.r, rgb.g, rgb.b, 0.98f * alpha);
           const float block_h = float(wm.lines.size()) * layout.line_height;
           const ImVec2 p = ImGui::GetCursorScreenPos();
           float cy = p.y;
@@ -402,83 +443,106 @@ void ChatOverlayDialog::OnDraw(ImGuiIO& io) {
         }
       }
 
-      // Auto-scroll to bottom on new messages, when entering typing mode, or whenever passive.
-      const bool should_scroll = !st.typing || !was_typing_ || (st.message_seq != last_scrolled_seq_);
+      // Auto-scroll to bottom on first appear, when entering typing mode, or on new messages.
+      const bool should_scroll = !was_visible_ || (st.typing && !was_typing_) || (st.message_seq != last_scrolled_seq_);
       if (should_scroll) {
         ImGui::SetScrollHereY(1.0f);
         last_scrolled_seq_ = st.message_seq;
+      }
+
+      // Up/Down arrow keys scroll when the scrollbar is active (and arrows aren't bound as keyboard controller).
+      const float max_scroll = ImGui::GetScrollMaxY();
+      if (max_scroll > 0.5f && st.allow_arrow_scroll) {
+        const float step = std::max(16.0f, layout.line_height * 2.0f);
+        if (ImGui::IsKeyPressed(ImGuiKey_UpArrow, true)) {
+          ImGui::SetScrollY(std::max(0.0f, ImGui::GetScrollY() - step));
+          if (on_scroll_activity_) on_scroll_activity_();
+        } else if (ImGui::IsKeyPressed(ImGuiKey_DownArrow, true)) {
+          ImGui::SetScrollY(std::min(max_scroll, ImGui::GetScrollY() + step));
+          if (on_scroll_activity_) on_scroll_activity_();
+        }
       }
     }
     ImGui::EndChild();
     ImGui::PopStyleColor(4);
 
     if (st.typing) {
-      const float div_y = wp.y + ws.y - input_h;
-      dl->AddLine(ImVec2(wp.x + 1.0f, div_y), ImVec2(wp.x + ws.x - 1.0f, div_y),
-                  ColA(190, 214, 242, 0.45f * alpha), 1.0f);
-
-      const float row_pad_y = std::round((input_h - (layout.font_size + 8.0f)) * 0.5f);
-      const float row_y = ws.y - input_h + std::max(3.0f, row_pad_y);
-
-      // Character count on the right (N/63).
-      const size_t units = online_chat::CountUtf16Units(draft_);
-      char count_buf[16];
-      std::snprintf(count_buf, sizeof(count_buf), "%u/%u", unsigned(units), unsigned(online_chat::kMaxMessageUnits));
-      const float count_w =
-          font->CalcTextSizeA(layout.header_font_size, FLT_MAX, 0.0f, count_buf, count_buf + std::strlen(count_buf)).x;
-      const float chevron_w = font->CalcTextSizeA(layout.font_size, FLT_MAX, 0.0f, "> ", nullptr).x;
-      const float field_w = std::max(60.0f, inner_w - chevron_w - count_w - 10.0f);
-
-      const ImVec2 chev_pos(wp.x + layout.pad_x, wp.y + row_y + 4.0f);
-      DrawShadowText(dl, font, layout.font_size, chev_pos, ColA(255, 232, 74, 0.96f), 1.0f, ">");
-
-      ImGui::SetCursorPos(ImVec2(layout.pad_x + chevron_w, row_y));
-      ImGui::SetNextItemWidth(field_w);
-
-      ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.015f, 0.028f, 0.052f, 0.92f));
-      ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.025f, 0.042f, 0.075f, 0.95f));
-      ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.025f, 0.042f, 0.075f, 0.96f));
-      ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.60f, 0.80f, 1.00f, 0.78f));
-      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.965f, 0.975f, 0.992f, 1.0f));
-      ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
-      ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 0.0f);
-      ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 4.0f));
-
-      if (focus_next_frame_) {
-        ImGui::SetKeyboardFocusHere();
-        focus_next_frame_ = false;
-      }
-
-      const bool submitted = ImGui::InputText(
-          "##doa4_chat_input", draft_, sizeof(draft_),
-          ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackCharFilter |
-              ImGuiInputTextFlags_CallbackEdit,
-          &ChatOverlayDialog::InputTextCallback, this);
-
-      ImGui::PopStyleVar(3);
-      ImGui::PopStyleColor(5);
-
-      const ImU32 count_col =
-          (units >= 55u) ? ColA(255, 200, 74, 0.95f) : ColA(168, 188, 214, 0.78f);
-      const ImVec2 count_pos(wp.x + ws.x - layout.pad_x - count_w,
-                             wp.y + row_y + std::round((layout.font_size + 8.0f - layout.header_font_size) * 0.5f));
-      DrawShadowText(dl, font, layout.header_font_size, count_pos, count_col, 1.0f, count_buf);
-
-      // Opening frame complete: prevent Enter from instant-submitting on the exact frame chat opens.
-      const bool just_opened = just_opened_;
-      just_opened_ = false;
-
-      // Also honor Enter if the user scrolled the log (temporarily unfocusing InputText).
-      const bool fallback_enter = !submitted && !just_opened &&
-                                  (ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
-                                   ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false));
-      if ((submitted && !just_opened) || fallback_enter) {
-        std::string msg = online_chat::PrepareOutgoingMessage(draft_);
+      // Single-press Close chat key (e.g. Escape) closes immediately inside ImGui before InputText consumes it.
+      const ImGuiKey close_imgui_key = CloseKeyNameToImGuiKey(st.close_key_name);
+      const bool close_pressed =
+          (close_imgui_key != ImGuiKey_None) && ImGui::IsKeyPressed(close_imgui_key, false);
+      if (close_pressed) {
         draft_[0] = '\0';
-        if (!msg.empty() && on_submit_) {
-          on_submit_(std::move(msg));
-        }
+        just_opened_ = false;
         if (on_close_) on_close_();
+      } else {
+        const float div_y = wp.y + ws.y - input_h;
+        dl->AddLine(ImVec2(wp.x + 1.0f, div_y), ImVec2(wp.x + ws.x - 1.0f, div_y),
+                    ColA(190, 214, 242, 0.45f * alpha), 1.0f);
+
+        const float row_pad_y = std::round((input_h - (layout.font_size + 8.0f)) * 0.5f);
+        const float row_y = ws.y - input_h + std::max(3.0f, row_pad_y);
+
+        // Character count on the right (N/63).
+        const size_t units = online_chat::CountUtf16Units(draft_);
+        char count_buf[16];
+        std::snprintf(count_buf, sizeof(count_buf), "%u/%u", unsigned(units), unsigned(online_chat::kMaxMessageUnits));
+        const float count_w = font->CalcTextSizeA(layout.header_font_size, FLT_MAX, 0.0f, count_buf,
+                                                  count_buf + std::strlen(count_buf))
+                                  .x;
+        const float chevron_w = font->CalcTextSizeA(layout.font_size, FLT_MAX, 0.0f, "> ", nullptr).x;
+        const float field_w = std::max(60.0f, inner_w - chevron_w - count_w - 10.0f);
+
+        const ImVec2 chev_pos(wp.x + layout.pad_x, wp.y + row_y + 4.0f);
+        DrawShadowText(dl, font, layout.font_size, chev_pos, ColA(255, 232, 74, 0.96f), 1.0f, ">");
+
+        ImGui::SetCursorPos(ImVec2(layout.pad_x + chevron_w, row_y));
+        ImGui::SetNextItemWidth(field_w);
+
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.015f, 0.028f, 0.052f, 0.92f));
+        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.025f, 0.042f, 0.075f, 0.95f));
+        ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.025f, 0.042f, 0.075f, 0.96f));
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.60f, 0.80f, 1.00f, 0.78f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.965f, 0.975f, 0.992f, 1.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 4.0f));
+
+        if (focus_next_frame_) {
+          ImGui::SetKeyboardFocusHere();
+          focus_next_frame_ = false;
+        }
+
+        const bool submitted = ImGui::InputText(
+            "##doa4_chat_input", draft_, sizeof(draft_),
+            ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackCharFilter |
+                ImGuiInputTextFlags_CallbackEdit,
+            &ChatOverlayDialog::InputTextCallback, this);
+
+        ImGui::PopStyleVar(3);
+        ImGui::PopStyleColor(5);
+
+        const ImU32 count_col = (units >= 55u) ? ColA(255, 200, 74, 0.95f) : ColA(168, 188, 214, 0.78f);
+        const ImVec2 count_pos(wp.x + ws.x - layout.pad_x - count_w,
+                               wp.y + row_y + std::round((layout.font_size + 8.0f - layout.header_font_size) * 0.5f));
+        DrawShadowText(dl, font, layout.header_font_size, count_pos, count_col, 1.0f, count_buf);
+
+        // Opening frame complete: prevent Enter from instant-submitting on the exact frame chat opens.
+        const bool just_opened = just_opened_;
+        just_opened_ = false;
+
+        // Also honor Enter if the user scrolled the log (temporarily unfocusing InputText).
+        const bool fallback_enter = !submitted && !just_opened &&
+                                    (ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
+                                     ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false));
+        if ((submitted && !just_opened) || fallback_enter) {
+          std::string msg = online_chat::PrepareOutgoingMessage(draft_);
+          draft_[0] = '\0';
+          if (!msg.empty() && on_submit_) {
+            on_submit_(std::move(msg));
+          }
+          if (on_close_) on_close_();
+        }
       }
     }
   }
@@ -487,6 +551,7 @@ void ChatOverlayDialog::OnDraw(ImGuiIO& io) {
   ImGui::PopFont();
   ImGui::PopStyleVar(3);
   was_typing_ = st.typing;
+  was_visible_ = true;
 }
 
 }  // namespace doa4

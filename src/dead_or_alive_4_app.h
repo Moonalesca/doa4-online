@@ -319,14 +319,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       return;
     }
     const bool typing = IsTypingText();
-    // Online match/spectator chat: Open chat key opens typing when in a non-lobby room screen and no modal is open.
+    // Online chat: Open chat key opens typing anywhere in an online room (including 3D avatar lobby,
+    // character/stage select, fights, spectating, and post-match) when no modal is open.
     if (e.type == rex::InputEvent::Type::kKeyDown && !e.repeat && !typing &&
         !menu_open_.load(std::memory_order_acquire) && !setup_open_.load(std::memory_order_acquire) &&
         !IsXamDialogOpen()) {
       rex::ui::IUISystem* ui = FindUI();
       if (ui && !ui->IsAnyOverlayVisible()) {
         const auto snap = doa4::rpo::chat::Snapshot();
-        if (snap.in_room && !snap.in_lobby_scene) {
+        if (snap.in_room) {
           const std::string open_key =
               oc::ResolveOpenChatKey(rex::cvar::Query<std::string>("doa4_chat_open_key"), CachedMnkMode());
           if (!open_key.empty() && is_event_key(open_key)) {
@@ -3663,13 +3664,32 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
   }
 
+  bool AreArrowKeysUsedByController() const {
+    if (!CachedMnkMode()) return false;
+    static constexpr const char* kControllerKeybindCvars[] = {
+        "keybind_a",           "keybind_b",           "keybind_x",           "keybind_y",
+        "keybind_left_shoulder", "keybind_right_shoulder", "keybind_left_trigger", "keybind_right_trigger",
+        "keybind_back",        "keybind_start",       "keybind_guide",
+        "keybind_lstick_press", "keybind_rstick_press",
+        "keybind_dpad_up",     "keybind_dpad_down",   "keybind_dpad_left",   "keybind_dpad_right",
+        "keybind_lstick_up",   "keybind_lstick_down", "keybind_lstick_left", "keybind_lstick_right",
+        "keybind_rstick_up",   "keybind_rstick_down", "keybind_rstick_left", "keybind_rstick_right",
+    };
+    for (const char* cvar : kControllerKeybindCvars) {
+      if (doa4::online_chat::KeybindUsesArrow(rex::cvar::Query<std::string>(cvar))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   doa4::ChatOverlayState StepOnlineChatState() {
     namespace oc = doa4::online_chat;
     const doa4::rpo::chat::LiveSnapshot snap = doa4::rpo::chat::Snapshot();
     const bool typing = chat_typing_.load(std::memory_order_acquire);
 
     bool had_fight_input = false;
-    if (snap.in_active_fight && !typing && chat_fighter_peek_active_) {
+    if (snap.is_fighter && !typing && chat_fighter_peek_active_) {
       if (rex::hid::IInputSystem* input = Input()) {
         if (const auto reading = input->GetState(0)) {
           const auto& gp = reading->state;
@@ -3679,16 +3699,21 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       }
     }
 
+    const bool scroll_activity = chat_scroll_activity_;
+    chat_scroll_activity_ = false;
+
     oc::VisibilityInputs vin;
     vin.now_ms = int64_t(ReadyNowMs());
     vin.in_room = snap.in_room;
     vin.in_lobby_scene = snap.in_lobby_scene;
+    vin.is_fighter = snap.is_fighter;
     vin.in_active_fight = snap.in_active_fight;
     vin.always_show = rex::cvar::Query<bool>("doa4_chat_always_show");
     vin.typing = typing;
     vin.latest_message_seq = snap.message_seq;
     vin.has_messages = !snap.messages.empty();
     vin.had_fight_input = had_fight_input;
+    vin.had_scroll_activity = scroll_activity;
 
     const oc::VisibilityOutput vout = chat_vis_.Step(vin);
     chat_fighter_peek_active_ = vout.fighter_peek_active;
@@ -3698,34 +3723,42 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     st.visible = vout.visible;
     st.alpha = vout.alpha;
     st.typing = typing;
+    st.allow_arrow_scroll = typing || !AreArrowKeysUsedByController();
     st.position = oc::ParseChatPosition(rex::cvar::Query<std::string>("doa4_chat_position"));
     const std::string close_key = oc::ResolveCloseChatKey(rex::cvar::Query<std::string>("doa4_chat_close_key"));
+    st.close_key_name = close_key;
     st.close_key_label = close_key.empty() ? "" : doa4::hotkeys::KeyText(close_key);
     st.message_seq = snap.message_seq;
     st.messages = snap.messages;
+    st.sender_colors.reserve(st.messages.size());
+    for (const oc::ChatMessage& m : st.messages) {
+      st.sender_colors.push_back(chat_sender_colors_.ColorFor(m.sender));
+    }
     return st;
   }
 
   void EnsureChatOverlayAttached() {
     if (chat_overlay_ || !HasUIWindow()) return;
     if (rex::ui::IUISystem* ui = FindUI()) {
-      chat_overlay_.Attach(ui, std::make_unique<doa4::ChatOverlayDialog>(
-                                   ui,
-                                   [this] { return StepOnlineChatState(); },
-                                   [](std::string msg) { (void)doa4::rpo::chat::QueueOutgoingMessage(msg); },
-                                   [this] {
-                                     // Deferred so we never mutate ImGuiHost::dialogs_ inside OnDraw.
-                                     if (chat_typing_.exchange(false, std::memory_order_acq_rel)) {
-                                       chat_opening_char_.Disarm();
-                                       if (rex::netplay::IHidTitleControl* hid = HidControl()) hid->HoldKeysDownNow();
-                                       PostToUI([this] {
-                                         if (!chat_typing_.load(std::memory_order_acquire)) {
-                                           if (chat_overlay_) chat_overlay_->EndTyping();
-                                           chat_input_guard_.Reset();
-                                         }
-                                       });
-                                     }
-                                   }));
+      chat_overlay_.Attach(
+          ui, std::make_unique<doa4::ChatOverlayDialog>(
+                  ui, [this] { return StepOnlineChatState(); },
+                  [](std::string msg) { (void)doa4::rpo::chat::QueueOutgoingMessage(msg); },
+                  [this] {
+                    // Deferred so we never mutate ImGuiHost::dialogs_ inside OnDraw.
+                    if (chat_typing_.exchange(false, std::memory_order_acq_rel)) {
+                      chat_opening_char_.Disarm();
+                      if (rex::netplay::IHidTitleControl* hid = HidControl()) hid->HoldKeysDownNow();
+                      PostToUI([this] {
+                        if (!chat_typing_.load(std::memory_order_acquire)) {
+                          if (chat_overlay_) chat_overlay_->EndTyping();
+                          chat_input_guard_.Reset();
+                        }
+                      });
+                    }
+                  },
+                  [this](uint32_t ch) { return chat_opening_char_.ConsumeChar(ch, int64_t(ReadyNowMs())); },
+                  [this] { chat_scroll_activity_ = true; }));
     }
   }
 
@@ -3761,7 +3794,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     const doa4::rpo::chat::LiveSnapshot snap = doa4::rpo::chat::Snapshot();
     const bool menu_or_setup =
         menu_open_.load(std::memory_order_acquire) || setup_open_.load(std::memory_order_acquire);
-    if (chat_typing_.load(std::memory_order_acquire) && (!snap.in_room || snap.in_lobby_scene || menu_or_setup)) {
+    if (!snap.in_room) {
+      chat_sender_colors_.Reset();
+    }
+    if (chat_typing_.load(std::memory_order_acquire) && (!snap.in_room || menu_or_setup)) {
       CloseOnlineChatTyping();
     }
     const doa4::ChatOverlayState st = StepOnlineChatState();
@@ -3985,8 +4021,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   ManagedDialog<doa4::ChatInputGuardDialog> chat_input_guard_;
   std::atomic<bool> chat_typing_{false};
   bool chat_fighter_peek_active_ = false;
+  bool chat_scroll_activity_ = false;
   doa4::online_chat::ChatVisibilityState chat_vis_;
   doa4::online_chat::OpeningCharSuppressor chat_opening_char_;
+  doa4::online_chat::SenderColorPalette chat_sender_colors_;
   bool freecam_was_active_ = false;
   bool freecam_rmb_down_ = false;
   bool freecam_has_mouse_pos_ = false;
