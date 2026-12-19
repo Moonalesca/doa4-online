@@ -2374,7 +2374,7 @@ def test_doa2u_third_party_helper(root):
     listed = json.loads(read(os.path.join(TOOLS, "doa2u_third_party.json")).decode("utf-8"))["files"]
     file_pins = [e for e in listed if "!" not in e["path"]]
     unmatched = [e["path"] for e in file_pins if len([r for r in h.SOURCES if re.fullmatch(r[1], e["path"])]) != 1]
-    check(len(file_pins) == 75 and unmatched == [], f"third-party helper: each of the 75 committed paths matches one rule: {unmatched}")
+    check(len(file_pins) == 79 and unmatched == [], f"third-party helper: each of the 79 committed paths matches one rule: {unmatched}")
     # OP-SDD41: the committed member pins are the editor bundle's 224 runtime-pack assets (165 NETCore, 59
     # WindowsDesktop), each sourced by its pack
     member_pins = [e for e in listed if "!" in e["path"]]
