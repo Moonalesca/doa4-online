@@ -3702,13 +3702,16 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     const bool scroll_activity = chat_scroll_activity_;
     chat_scroll_activity_ = false;
 
+    const int64_t now_ms = int64_t(ReadyNowMs());
+    const bool always_show = rex::cvar::Query<bool>("doa4_chat_always_show");
+
     oc::VisibilityInputs vin;
-    vin.now_ms = int64_t(ReadyNowMs());
+    vin.now_ms = now_ms;
     vin.in_room = snap.in_room;
     vin.in_lobby_scene = snap.in_lobby_scene;
     vin.is_fighter = snap.is_fighter;
     vin.in_active_fight = snap.in_active_fight;
-    vin.always_show = rex::cvar::Query<bool>("doa4_chat_always_show");
+    vin.always_show = always_show;
     vin.typing = typing;
     vin.latest_message_seq = snap.message_seq;
     vin.has_messages = !snap.messages.empty();
@@ -3718,18 +3721,41 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     const oc::VisibilityOutput vout = chat_vis_.Step(vin);
     chat_fighter_peek_active_ = vout.fighter_peek_active;
 
+    // In-fight opponent message toast: pops up briefly when the full chat box is hidden during a fight.
+    oc::FightToastInputs tin;
+    tin.now_ms = now_ms;
+    tin.active = snap.in_room && !snap.in_lobby_scene && snap.in_active_fight && !always_show && !typing &&
+                 !vout.visible;
+    tin.message_seq = snap.message_seq;
+    tin.messages = &snap.messages;
+    tin.opponent_xuids = &snap.opponent_xuids;
+    tin.opponent_names = &snap.opponent_names;
+    const oc::FightToastOutput tout = chat_fight_toast_.Step(tin);
+
     doa4::ChatOverlayState st;
     st.eligible = vout.eligible;
-    st.visible = vout.visible;
-    st.alpha = vout.alpha;
     st.typing = typing;
-    st.allow_arrow_scroll = typing || !AreArrowKeysUsedByController();
+    st.allow_arrow_scroll = typing || (!tout.visible && !AreArrowKeysUsedByController());
     st.position = oc::ParseChatPosition(rex::cvar::Query<std::string>("doa4_chat_position"));
     const std::string close_key = oc::ResolveCloseChatKey(rex::cvar::Query<std::string>("doa4_chat_close_key"));
     st.close_key_name = close_key;
     st.close_key_label = close_key.empty() ? "" : doa4::hotkeys::KeyText(close_key);
     st.message_seq = snap.message_seq;
-    st.messages = snap.messages;
+    if (vout.visible) {
+      st.visible = true;
+      st.toast_only = false;
+      st.alpha = vout.alpha;
+      st.messages = snap.messages;
+    } else if (tout.visible) {
+      st.visible = true;
+      st.toast_only = true;
+      st.alpha = tout.alpha;
+      st.messages = tout.messages;
+    } else {
+      st.visible = false;
+      st.toast_only = false;
+      st.alpha = 0.0f;
+    }
     st.sender_colors.reserve(st.messages.size());
     for (const oc::ChatMessage& m : st.messages) {
       st.sender_colors.push_back(chat_sender_colors_.ColorFor(m.sender));
@@ -4023,6 +4049,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   bool chat_fighter_peek_active_ = false;
   bool chat_scroll_activity_ = false;
   doa4::online_chat::ChatVisibilityState chat_vis_;
+  doa4::online_chat::FightToastState chat_fight_toast_;
   doa4::online_chat::OpeningCharSuppressor chat_opening_char_;
   doa4::online_chat::SenderColorPalette chat_sender_colors_;
   bool freecam_was_active_ = false;

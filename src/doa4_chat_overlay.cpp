@@ -351,22 +351,23 @@ void ChatOverlayDialog::OnDraw(ImGuiIO& io) {
     total_lines += wrapped.back().lines.size();
   }
 
-  const float header_h = st.typing ? std::round(layout.header_font_size * 1.70f) : 3.0f;
+  const float header_h = st.typing ? std::round(layout.header_font_size * 1.70f) : (st.toast_only ? 2.0f : 3.0f);
   const float input_h = st.typing ? std::round(layout.font_size * 1.65f + layout.pad_y * 1.5f) : 0.0f;
   const float msg_gap = std::round(layout.font_size * 0.22f);
+  const float toast_pad_y = st.toast_only ? std::round(layout.pad_y * 0.65f) : layout.pad_y;
   const float content_h =
       (total_lines > 0)
           ? (float(total_lines) * layout.line_height + float(std::max<size_t>(1, wrapped.size()) - 1) * msg_gap)
           : (st.typing ? layout.line_height * 1.2f : 0.0f);
 
-  // Passive mode with no messages draws nothing.
+  // Passive/toast mode with no messages draws nothing.
   if (!st.typing && total_lines == 0) {
     was_typing_ = false;
     was_visible_ = false;
     return;
   }
 
-  const float desired_h = header_h + layout.pad_y * 2.0f + content_h + input_h;
+  const float desired_h = header_h + toast_pad_y * 2.0f + content_h + input_h;
   const float min_typing_h = header_h + layout.pad_y * 2.0f + layout.line_height * 3.0f + input_h;
   const float panel_h =
       st.typing ? std::clamp(desired_h, min_typing_h, layout.max_height) : std::min(desired_h, layout.max_height);
@@ -396,13 +397,14 @@ void ChatOverlayDialog::OnDraw(ImGuiIO& io) {
     DrawSmokedGlassPanel(dl, wp, ImVec2(wp.x + ws.x, wp.y + ws.y), alpha, st.typing, st.close_key_label, font,
                          layout.header_font_size, layout.pad_x, &actual_header_h);
 
-    const float log_top = actual_header_h + layout.pad_y;
-    const float log_h = std::max(layout.line_height, ws.y - log_top - input_h - (st.typing ? layout.pad_y * 0.5f : layout.pad_y));
+    const float log_top = actual_header_h + toast_pad_y;
+    const float log_h = std::max(layout.line_height, ws.y - log_top - input_h - (st.typing ? layout.pad_y * 0.5f : toast_pad_y));
 
     ImGui::SetCursorPos(ImVec2(layout.pad_x, log_top));
     ImGuiWindowFlags child_flags = ImGuiWindowFlags_NoBackground;
     if (!st.typing) {
       child_flags |= ImGuiWindowFlags_NoInputs;
+      if (st.toast_only) child_flags |= ImGuiWindowFlags_NoScrollbar;
     }
 
     ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(0.02f, 0.03f, 0.06f, 0.35f * alpha));

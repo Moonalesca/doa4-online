@@ -606,6 +606,222 @@ void TestCharacterSelectAutoHideLobbyTypingAndArrowScroll() {
   CHECK(after_reset.r == cols[0].r && after_reset.g == cols[0].g && after_reset.b == cols[0].b);
 }
 
+void TestSlurCensorAndBypassDetection() {
+  namespace oc = doa4::online_chat;
+
+  // Allowed words: "nigga" variants, normal profanity, normal conversation, and Scunthorpe words.
+  const char* allowed[] = {
+      "nigga",
+      "niggas",
+      "niggaz",
+      "NIGGA",
+      "my nigga gg",
+      "shit",
+      "fuck",
+      "fucking",
+      "slut",
+      "bitch",
+      "damn",
+      "ass",
+      "gg nice hold!",
+      "raccoon",
+      "cocoon",
+      "tycoon",
+      "spice",
+      "spicy",
+      "suspicious",
+      "Pakistan",
+      "Pakistani",
+      "Japan",
+      "Japanese",
+      "bigger",
+      "trigger",
+      "night",
+      "knight",
+      "chinchilla",
+      "of a guy",
+      "a big gerbil",
+      "classic",
+      "button",
+      "\xE3\x81\x93\xE3\x82\x93\xE3\x81\xAB\xE3\x81\xA1\xE3\x81\xAF",  // こんにちは
+  };
+  for (const char* s : allowed) {
+    const std::string out = oc::CensorChatText(s);
+    if (out != s) {
+      std::fprintf(stderr, "FALSE POSITIVE: '%s' -> '%s'\n", s, out.c_str());
+    }
+    CHECK(out == s);
+  }
+
+  // Slurs and evasion attempts must be censored (contain '*').
+  const char* censored[] = {
+      "nigger",
+      "niggers",
+      "NIGGER",
+      "N1GG3R",
+      "n1gger",
+      "nigg3r",
+      "n!gg3r",
+      "ni66er",
+      "n.i.g.g.e.r",
+      "n-i-g-g-e-r",
+      "n_i_g_g_e_r",
+      "n i g g e r",
+      "niiiiggggeeeerrr",
+      "dumbnigger",
+      "nigggr",
+      "n\xE2\x80\x8B" "igger",                                                // zero-width space U+200B
+      "n\xD1\x96gg\xD0\xB5r",                                                 // Cyrillic і + е
+      "n\xC3\xAFgg\xC3\xA9r",                                                 // accented ï + é
+      "\xEF\xBD\x8E\xEF\xBD\x89\xEF\xBD\x87\xEF\xBD\x87\xEF\xBD\x85\xEF\xBD\x92",  // fullwidth nigger
+      "faggot",
+      "faggots",
+      "f4gg0t",
+      "f.a.g.g.o.t",
+      "f a g g o t",
+      "faaaaggggot",
+      "fag",
+      "fags",
+      "f4g",
+      "f a g",
+      "f.a.g",
+      "dyke",
+      "dykes",
+      "d y k e",
+      "tranny",
+      "trannies",
+      "kike",
+      "k1ke",
+      "chink",
+      "ch1nk",
+      "spic",
+      "sp1c",
+      "gook",
+      "g00k",
+      "wetback",
+      "beaner",
+      "coon",
+      "c00n",
+      "darkie",
+      "jigaboo",
+      "porchmonkey",
+      "raghead",
+      "towelhead",
+      "sandnigger",
+      "zipperhead",
+      "redskin",
+      "paki",
+      "pakis",
+      "wop",
+  };
+  for (const char* s : censored) {
+    const std::string out = oc::CensorChatText(s);
+    if (out.find('*') == std::string::npos) {
+      std::fprintf(stderr, "MISSED SLUR: '%s' -> '%s'\n", s, out.c_str());
+    }
+    CHECK(out.find('*') != std::string::npos);
+  }
+
+  // Preserves surrounding innocent words intact.
+  CHECK(oc::CensorChatText("gg n1gg3r lol") == "gg ****** lol");
+  CHECK(oc::CensorChatText("fuck you f4gg0t gg") == "fuck you ****** gg");
+  CHECK(oc::PrepareOutgoingMessage("  gg n.i.g.g.e.r  ") == "gg ***********");
+}
+
+void TestFightOpponentToastBehavior() {
+  namespace oc = doa4::online_chat;
+  oc::FightToastState toast;
+
+  std::vector<oc::ChatMessage> ring = {
+      {0, 1, "Spectator3", "old lobby msg"},
+      {0, 1, "Opponent2", "pre-fight msg"},
+  };
+  std::vector<std::string> opponents = {"Opponent2"};
+
+  // Entering active fight at t=1000 with existing ring seq=2: pre-fight messages must NOT pop up.
+  oc::FightToastInputs in;
+  in.now_ms = 1000;
+  in.active = true;
+  in.message_seq = 2;
+  in.messages = &ring;
+  in.opponent_names = &opponents;
+  auto out = toast.Step(in);
+  CHECK(!out.visible);
+  CHECK(out.messages.empty());
+
+  // Spectator speaks during fight (seq=3): ignored by opponent toast.
+  ring.push_back({0, 1, "Spectator3", "nice combo"});
+  in.now_ms = 2000;
+  in.message_seq = 3;
+  out = toast.Step(in);
+  CHECK(!out.visible);
+  CHECK(out.messages.empty());
+
+  // Opponent sends message #1 at t=3000 -> toast appears with ONLY opponent's new message.
+  ring.push_back({0, 1, "Opponent2", "nice hold"});
+  in.now_ms = 3000;
+  in.message_seq = 4;
+  out = toast.Step(in);
+  CHECK(out.visible);
+  CHECK(out.messages.size() == 1u);
+  CHECK(out.messages[0].text == "nice hold");
+
+  // Full opacity after 150ms fade-in.
+  in.now_ms = 3150;
+  out = toast.Step(in);
+  CHECK(out.visible);
+  CHECK_NEAR(out.alpha, 1.0f, 0.01f);
+
+  // Opponent sends message #2 and #3 at t=6500 (3.5s after msg #1) -> all 3 show, timer resets!
+  ring.push_back({0, 1, "Opponent2", "wait"});
+  ring.push_back({0, 1, "Opponent2", "rematch?"});
+  in.now_ms = 6500;
+  in.message_seq = 6;
+  out = toast.Step(in);
+  CHECK(out.visible);
+  CHECK(out.messages.size() == 3u);
+  CHECK(out.messages[0].text == "nice hold");
+  CHECK(out.messages[1].text == "wait");
+  CHECK(out.messages[2].text == "rematch?");
+
+  // At t=10800 (4.3s after msg #3, 7.8s after msg #1): still fully visible because timer reset!
+  in.now_ms = 10800;
+  out = toast.Step(in);
+  CHECK(out.visible);
+  CHECK_NEAR(out.alpha, 1.0f, 0.01f);
+
+  // At t=11300 (4500ms hold + 300ms into 600ms fade): halfway faded.
+  in.now_ms = 11300;
+  out = toast.Step(in);
+  CHECK(out.visible);
+  CHECK_NEAR(out.alpha, 0.5f, 0.03f);
+
+  // At t=11600 (fade complete): hidden and cleared.
+  in.now_ms = 11600;
+  out = toast.Step(in);
+  CHECK(!out.visible);
+  CHECK(out.messages.empty());
+
+  // Sending 5 messages in one burst caps toast to 4 most recent messages.
+  for (int i = 1; i <= 5; ++i) {
+    ring.push_back({0, 1, "Opponent2", "burst " + std::to_string(i)});
+  }
+  in.now_ms = 13000;
+  in.message_seq = 11;
+  out = toast.Step(in);
+  CHECK(out.visible);
+  CHECK(out.messages.size() == 4u);
+  CHECK(out.messages[0].text == "burst 2");
+  CHECK(out.messages[3].text == "burst 5");
+
+  // Deactivating (e.g. player opens full chat or fight ends) clears toast cleanly.
+  in.now_ms = 13200;
+  in.active = false;
+  out = toast.Step(in);
+  CHECK(!out.visible);
+  CHECK(out.messages.empty());
+}
+
 void TestOpeningCharSuppressorAndPasteGuard() {
   namespace oc = doa4::online_chat;
 
@@ -681,6 +897,8 @@ int main() {
   TestLayoutClearOfLifebarsAndPrompts();
   TestCharacterSelectAutoHideLobbyTypingAndArrowScroll();
   TestOpeningCharSuppressorAndPasteGuard();
+  TestSlurCensorAndBypassDetection();
+  TestFightOpponentToastBehavior();
   if (g_failures != 0) {
     std::fprintf(stderr, "FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

@@ -32,6 +32,7 @@ class ChatInputGuardDialog : public doa4::ui::ImGuiDialog {
 struct ChatOverlayState {
   bool eligible = false;
   bool visible = false;
+  bool toast_only = false;
   float alpha = 0.0f;
   bool typing = false;
   bool allow_arrow_scroll = true;

@@ -42,6 +42,8 @@ inline constexpr size_t kMaxSenderBytes = 15u;         // native 0x10 char buffe
 inline constexpr int64_t kSpectatorHoldMs = 8000;
 inline constexpr int64_t kFighterPeekHoldMs = 4000;
 inline constexpr int64_t kFighterInputGraceMs = 150;
+inline constexpr int64_t kFightToastHoldMs = 4500;
+inline constexpr size_t kMaxFightToastMessages = 4u;
 inline constexpr int64_t kFadeInMs = 150;
 inline constexpr int64_t kFighterFadeOutMs = 250;
 inline constexpr int64_t kIdleFadeOutMs = 600;
@@ -234,6 +236,50 @@ class SenderColorPalette {
  private:
   static constexpr size_t kSlots = 8;
   std::array<std::string, kSlots> slot_owners_;
+};
+
+// Censors severe racial & homophobic slurs (including leetspeak, homoglyphs, zero-width chars,
+// repeated letters, and spaced/punctuated bypasses) while allowing ordinary profanity and "nigga".
+std::string CensorChatText(std::string_view utf8);
+
+// Lightweight in-fight opponent message toast (shows only newly arrived opponent messages during
+// an active fight when full chat is hidden, resetting its hold timer on each consecutive message).
+struct FightToastInputs {
+  int64_t now_ms = 0;
+  bool active = false;
+  uint64_t message_seq = 0;
+  const std::vector<ChatMessage>* messages = nullptr;
+  const std::vector<uint64_t>* opponent_xuids = nullptr;
+  const std::vector<std::string>* opponent_names = nullptr;
+};
+
+struct FightToastOutput {
+  bool visible = false;
+  float alpha = 0.0f;
+  std::vector<ChatMessage> messages;
+};
+
+class FightToastState {
+ public:
+  void Reset();
+  FightToastOutput Step(const FightToastInputs& in);
+
+ private:
+  enum class Phase : uint8_t {
+    kHidden = 0,
+    kFadingIn,
+    kShown,
+    kFadingOut,
+  };
+
+  bool was_active_ = false;
+  uint64_t last_seen_seq_ = 0;
+  Phase phase_ = Phase::kHidden;
+  float alpha_ = 0.0f;
+  int64_t phase_start_ms_ = 0;
+  float fade_start_alpha_ = 0.0f;
+  int64_t hold_until_ms_ = 0;
+  std::vector<ChatMessage> toast_messages_;
 };
 
 }  // namespace doa4::online_chat

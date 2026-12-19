@@ -23,6 +23,7 @@
 #include "../rollback/rb_announce.h"
 #include "generated/default/dead_or_alive_4_funcs.h"
 #include "rp_hash.h"
+#include "rp_net.h"
 #include "rpo_live.h"
 #include "rpo_match.h"
 
@@ -76,7 +77,48 @@ uint64_t ReadLocalXuid(const uint8_t* base) {
 std::vector<oc::ChatMessage> SnapshotGuestRing(const uint8_t* base) {
   const uint32_t head = LoadU32(base, oc::kRingHeadAddr);
   const uint32_t tail = LoadU32(base, oc::kRingTailAddr);
-  return oc::ReadChatRing(std::span<const uint8_t>(base + oc::kRingBase, oc::kRingBytes), head, tail);
+  std::vector<oc::ChatMessage> msgs =
+      oc::ReadChatRing(std::span<const uint8_t>(base + oc::kRingBase, oc::kRingBytes), head, tail);
+  for (oc::ChatMessage& m : msgs) {
+    m.text = oc::CensorChatText(m.text);
+  }
+  return msgs;
+}
+
+void ReadMatchOpponents(const uint8_t* base, const mt::NetmatchView& nm, uint64_t local_id,
+                        std::vector<uint64_t>& out_xuids, std::vector<std::string>& out_names) {
+  out_xuids.clear();
+  out_names.clear();
+  const uint32_t limit = std::min<uint32_t>(nm.members, mt::kNmMaxIds);
+  for (uint32_t i = 0; i < limit; ++i) {
+    const uint64_t id = nm.ids[i];
+    if (id != 0u && id != local_id) {
+      out_xuids.push_back(id);
+    }
+  }
+  if (out_xuids.empty()) return;
+
+  namespace rn = doa4::rp::net;
+  const uint32_t mcount = LoadU32(base, rn::kMemberCountAt);
+  if (mcount == 0u || mcount > rn::kMaxMembers) return;
+  for (uint32_t i = 0; i < mcount; ++i) {
+    const uint32_t entry = rn::kMemberTable + i * rn::kMemberStride;
+    const uint64_t mid = rex::memory::load_and_swap<uint64_t>(base + entry + rn::kIdAt);
+    bool is_opp = false;
+    for (uint64_t opp : out_xuids) {
+      if (opp == mid) {
+        is_opp = true;
+        break;
+      }
+    }
+    if (!is_opp) continue;
+    const char* raw = reinterpret_cast<const char*>(base + entry);
+    size_t len = 0;
+    while (len < rn::kNameBytes && raw[len] != '\0') ++len;
+    if (len > 0) {
+      out_names.emplace_back(raw, len);
+    }
+  }
 }
 
 bool MessagesEqual(const std::vector<oc::ChatMessage>& a, const std::vector<oc::ChatMessage>& b) {
@@ -167,6 +209,8 @@ void OnFrame(PPCContext& ctx, uint8_t* base) {
     st.snap.is_fighter = false;
     st.snap.in_active_fight = false;
     st.snap.messages.clear();
+    st.snap.opponent_xuids.clear();
+    st.snap.opponent_names.clear();
     st.outgoing.clear();
     return;
   }
@@ -180,6 +224,12 @@ void OnFrame(PPCContext& ctx, uint8_t* base) {
   const bool in_active_fight =
       is_fighter && (base[doa4::unlocked_fps::kSceneStateAddr] == doa4::unlocked_fps::kSceneFight);
 
+  std::vector<uint64_t> opp_xuids;
+  std::vector<std::string> opp_names;
+  if (in_active_fight) {
+    ReadMatchOpponents(base, nm, local_id, opp_xuids, opp_names);
+  }
+
   std::string to_send;
   {
     SharedChatState& st = ChatState();
@@ -188,6 +238,8 @@ void OnFrame(PPCContext& ctx, uint8_t* base) {
     st.snap.in_lobby_scene = in_lobby_scene;
     st.snap.is_fighter = is_fighter;
     st.snap.in_active_fight = in_active_fight;
+    st.snap.opponent_xuids = std::move(opp_xuids);
+    st.snap.opponent_names = std::move(opp_names);
 
     // Reconcile room-reset clears or initial sync if messages arrived before our first snapshot.
     if (head == tail) {

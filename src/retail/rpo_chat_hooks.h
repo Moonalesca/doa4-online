@@ -26,6 +26,8 @@ struct LiveSnapshot {
   bool in_active_fight = false;
   uint64_t message_seq = 0;
   std::vector<doa4::online_chat::ChatMessage> messages;
+  std::vector<uint64_t> opponent_xuids;
+  std::vector<std::string> opponent_names;
 };
 
 // Thread-safe snapshot for the UI thread.
