@@ -641,7 +641,7 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
       s.resim_start_us = 0;
     }
     if (fight_active || has_unconfirmed) {
-      doa4::np::SetRbSfxState(true, current_tick);
+      doa4::np::SetRbSfxState(true, rb_core::LiveSfxTick(current_tick));
       s.sfx_was_active = true;
     } else {
       ClearSfxLocked(s);

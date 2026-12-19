@@ -36,6 +36,10 @@ inline constexpr int64_t MakeCutKey(uint32_t epoch, uint32_t tick) {
   return (static_cast<int64_t>(epoch) << 32) | static_cast<int64_t>(tick);
 }
 
+// Tick about to be simulated on a live frame whose OnFrameHead saw `v.tick == current_tick`
+// (OnMatchStepPre advances `next_tick = current_tick + 1`, matching RollbackPlan::first_resim_tick).
+inline constexpr uint32_t LiveSfxTick(uint32_t current_tick) { return current_tick + 1u; }
+
 enum class StepDecision : uint8_t {
   kAdvanceReal = 0,
   kAdvancePredicted = 1,

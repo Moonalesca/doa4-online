@@ -1,6 +1,7 @@
 // Host test for pure DOA ONLINE lobby rollback state machine (src/retail/rpo_rollback.h/.cpp).
 // Standard C++20 only (no SDK, no Windows). Prints "PASSED: N checks, 0 failures".
 #include "../../src/retail/rpo_rollback.h"
+#include "../../src/rollback/rb_sfx.h"
 
 #include <array>
 #include <cstdint>
@@ -515,6 +516,96 @@ void TestAnalogFloatJitterDoesNotMispredict() {
   CHECK(eng.Summary().pred_misses == 1);
 }
 
+void TestLiveSfxTickRollbackDedup() {
+  // Mirrors rpo_rollback_runtime.cpp OnFrameHead + OnMatchStepPre + SfxJournal:
+  // On a live pass where v.tick == current_tick (e.g. 10), OnMatchStepPre advances next_tick = 11.
+  // Any grab/hold/hit SFX played during that tick MUST be tagged with LiveSfxTick(10) == 11 so that:
+  //  1. PruneConfirmed(10) on the next frame does NOT delete tick 11's unconfirmed SFX.
+  //  2. BeginResim(plan->first_resim_tick == 11) moves tick 11's SFX into prev_entries_,
+  //     deduplicating it on a 1-frame rollback and cancelling it if it turns out to be a phantom.
+  RollbackEngine eng;
+  doa4::rb::sfx::SfxJournal sfx;
+  const uint64_t xuids[4] = {0x1001, 0x2002, 0, 0};
+  eng.SyncMatch(0xFF01, 3, 2, xuids, 0, 1, 8);
+
+  const InputBytes p0 = MakeInput(0x00001000, 1);
+  const InputBytes p1_a = MakeInput(0x00002000, 2);
+  const InputBytes p1_b = MakeInput(0x00004000, 3);
+  std::array<InputBytes, kMaxParticipants> out{};
+  bool pred = false;
+
+  // Confirm ticks 1..10.
+  for (uint32_t t = 1; t <= 10; ++t) {
+    eng.RecordLocalInput(t, p0);
+    eng.OnRemoteInput(0xFF01, 0x2002, t, p1_a);
+    CHECK(eng.PrepareTickInputs(t, true, out, &pred) == StepDecision::kAdvanceReal);
+    eng.NoteTickAdvanced(t);
+  }
+  CHECK(eng.ConfirmedTick() == 10);
+
+  // Live pass at v.tick == 10: steps next_tick = 11 (predicted) and plays grab SFX 0x555 (handle 77).
+  const uint32_t sfx_tick_11 = LiveSfxTick(10);
+  eng.RecordLocalInput(11, p0);
+  CHECK(eng.PrepareTickInputs(11, true, out, &pred) == StepDecision::kAdvancePredicted);
+  CHECK(!sfx.TryDedup(sfx_tick_11, 0x555u).has_value());
+  sfx.RecordPlayed(sfx_tick_11, 0x555u, 77);
+  eng.NoteTickAdvanced(11);
+
+  // Next live pass at v.tick == 11: PruneConfirmed(10) runs before tick 11 mispredicts!
+  sfx.PruneConfirmed(static_cast<int32_t>(eng.ConfirmedTick()));
+  CHECK(sfx.LiveCount() == 1);  // tick 11 is still unconfirmed; must NOT be pruned!
+
+  // Remote tick 11 arrives with different buttons -> 1-frame rollback (load_cut=10, first_resim=11, target=11).
+  eng.OnRemoteInput(0xFF01, 0x2002, 11, p1_b);
+  const auto plan1 = eng.CheckRollback(11);
+  CHECK(plan1.has_value());
+  CHECK(plan1->load_cut_tick == 10);
+  CHECK(plan1->first_resim_tick == 11);
+  CHECK(plan1->target_tick == 11);
+  eng.BeginResim(*plan1);
+  sfx.BeginResim(plan1->first_resim_tick);
+
+  // Re-sim tick 11 plays the same grab SFX 0x555 -> MUST deduplicate and return original handle 77!
+  const std::optional<int32_t> deduped = sfx.TryDedup(plan1->first_resim_tick, 0x555u);
+  CHECK(deduped.has_value() && *deduped == 77);
+  eng.CompleteResimTick();
+  CHECK(sfx.EndResim().empty());
+
+  // Now test 2-frame rollback where first_resim_tick (12) plays a phantom hold SFX (0x666, handle 88)
+  // and second tick (13) plays a surviving hit SFX (0x777, handle 89).
+  const uint32_t sfx_tick_12 = LiveSfxTick(11);
+  eng.RecordLocalInput(12, p0);
+  CHECK(eng.PrepareTickInputs(12, true, out, &pred) == StepDecision::kAdvancePredicted);
+  sfx.RecordPlayed(sfx_tick_12, 0x666u, 88);
+  eng.NoteTickAdvanced(12);
+
+  // Confirmed tick is now 11; pruning 11 must preserve tick 12's SFX.
+  CHECK(eng.ConfirmedTick() == 11);
+  sfx.PruneConfirmed(static_cast<int32_t>(eng.ConfirmedTick()));
+  CHECK(sfx.LiveCount() == 1);
+
+  const uint32_t sfx_tick_13 = LiveSfxTick(12);
+  eng.RecordLocalInput(13, p0);
+  CHECK(eng.PrepareTickInputs(13, true, out, &pred) == StepDecision::kAdvancePredicted);
+  sfx.RecordPlayed(sfx_tick_13, 0x777u, 89);
+  eng.NoteTickAdvanced(13);
+
+  eng.OnRemoteInput(0xFF01, 0x2002, 12, p1_a);
+  const auto plan2 = eng.CheckRollback(13);
+  CHECK(plan2.has_value());
+  CHECK(plan2->first_resim_tick == 12);
+  CHECK(plan2->target_tick == 13);
+  eng.BeginResim(*plan2);
+  sfx.BeginResim(plan2->first_resim_tick);
+  // Tick 12 no longer plays 0x666 (phantom); tick 13 still plays 0x777 (deduped -> handle 89).
+  eng.CompleteResimTick();
+  const std::optional<int32_t> deduped13 = sfx.TryDedup(eng.ResimNextTick(), 0x777u);
+  CHECK(deduped13.has_value() && *deduped13 == 89);
+  eng.CompleteResimTick();
+  const std::vector<int32_t> cancelled = sfx.EndResim();
+  CHECK(cancelled.size() == 1 && cancelled[0] == 88);
+}
+
 }  // namespace
 
 int main() {
@@ -529,6 +620,7 @@ int main() {
   TestProactiveResendRequestAndCooldown();
   TestOutOfOrderPacketEnforcesWindowCap();
   TestAnalogFloatJitterDoesNotMispredict();
+  TestLiveSfxTickRollbackDedup();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;
