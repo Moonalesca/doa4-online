@@ -213,3 +213,13 @@ REXCVAR_DEFINE_BOOL(doa4_mute_music, false, "DOA4",
 // may glitch during cutscenes. Host-only, live (applies on the next Story run), never carried into a session.
 REXCVAR_DEFINE_BOOL(doa4_story_random_cpu_costumes, false, "DOA4",
                     "Randomize CPU costumes (including imported costumes, variants, and Alpha-152 colours) in Story Mode");
+// Online tab & Controls tab: DOA4 Online match/spectator chat overlay settings (doa4_online_chat.h).
+// Host-only, never carried into a session.
+REXCVAR_DEFINE_BOOL(doa4_chat_always_show, false, "DOA4",
+                    "Keep DOA ONLINE chat visible during matches and prevent idle fade while spectating");
+REXCVAR_DEFINE_STRING(doa4_chat_position, "left", "DOA4",
+                      "DOA ONLINE match/spectator chat screen side: left or right");
+REXCVAR_DEFINE_STRING(doa4_chat_open_key, "", "DOA4",
+                      "Key to open DOA ONLINE match/spectator chat (empty = Auto: Return, or T in Keyboard mode; 'none' = unbound)");
+REXCVAR_DEFINE_STRING(doa4_chat_close_key, "Escape", "DOA4",
+                      "Key to close DOA ONLINE match/spectator chat without sending ('none' = unbound)");

@@ -58,6 +58,8 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_freecam_binds.cpp
     src/doa4_freecam_runtime.cpp
     src/doa4_freecam_overlay.cpp
+    src/doa4_online_chat.cpp
+    src/doa4_chat_overlay.cpp
     src/doa4_config.cpp
     src/doa4_menu.cpp
     src/doa4_online_view.cpp
@@ -239,6 +241,7 @@ src/doa4_texture_guard_hooks.cpp
     src/retail/rpo_rollback_runtime.cpp
     src/retail/rpo_ready.cpp
     src/retail/rpo_ready_hooks.cpp
+    src/retail/rpo_chat_hooks.cpp
     src/retail/rpo_net.cpp
     src/retail/rpo_carrier.cpp
     src/retail/rpo_ping.cpp
