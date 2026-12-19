@@ -17,10 +17,12 @@
 
 namespace {
 
+int g_checks = 0;
 int g_failures = 0;
 
 #define CHECK(expr)                                                                             \
   do {                                                                                          \
+    ++g_checks;                                                                                 \
     if (!(expr)) {                                                                              \
       std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr);                      \
       ++g_failures;                                                                             \
@@ -29,6 +31,7 @@ int g_failures = 0;
 
 #define CHECK_NEAR(a, b, eps)                                                                   \
   do {                                                                                          \
+    ++g_checks;                                                                                 \
     const double _a = double(a);                                                                \
     const double _b = double(b);                                                                \
     if (std::fabs(_a - _b) > double(eps)) {                                                     \
@@ -499,9 +502,9 @@ int main() {
   TestFightPadInputThresholds();
   TestLayoutClearOfLifebarsAndPrompts();
   if (g_failures != 0) {
-    std::fprintf(stderr, "online_chat_host_test: %d failure(s)\n", g_failures);
+    std::fprintf(stderr, "FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;
   }
-  std::printf("online_chat_host_test: all checks passed\n");
+  std::printf("PASSED: %d checks, 0 failures\n", g_checks);
   return 0;
 }
