@@ -13,6 +13,7 @@
 
 #include "doa4_display.h"
 #include "doa4_hotkeys.h"
+#include "doa4_online_chat.h"
 #include "doa4_sdk.h"
 #include "doa4_updater.h"  // Message() only (the app starts checks)
 #include "net/np_rules.h"
@@ -37,6 +38,8 @@ constexpr const char* kNoticeLabel = "Tell me about new versions at start-up";
 constexpr const char* kReleaseNotesLabel = "Read release notes";
 constexpr const char* kRollbackEnableLabel = "Enable rollback netcode";
 constexpr const char* kRollbackWindowLabel = "Max rollback";
+constexpr const char* kChatAlwaysShowLabel = "Always show online chat";
+constexpr const char* kChatPositionLabel = "Chat position";
 // Real online Task 17 (R171): the player name field's texts.
 constexpr const char* kNameLabel = "Gamertag";
 // Two lines, so neither becomes the tab's widest row (ruling T4-R9); both are measured in WidestRow.
@@ -308,6 +311,44 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
     if (ok && host.shown_changed) host.shown_changed();
   }
 
+  if (rpo::live::NameFieldShown(rpo::live::Started())) {
+    ImGui::SeparatorText("Online chat");
+    bool always_show = rex::cvar::Query<bool>("doa4_chat_always_show");
+    if (ImGui::Checkbox(kChatAlwaysShowLabel, &always_show)) {
+      const char* value = always_show ? "true" : "false";
+      if (in.in_session) {
+        rex::cvar::SetFlagByName("doa4_chat_always_show", value);
+      } else {
+        save_then_set("doa4_chat_always_show", value, false);
+      }
+    }
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("Keep lobby chat visible during matches and prevent idle fade while spectating.");
+    ImGui::PopStyleColor();
+    const online_chat::ChatPosition pos =
+        online_chat::ParseChatPosition(rex::cvar::Query<std::string>("doa4_chat_position"));
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(kChatPositionLabel);
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Left##chat_pos", pos == online_chat::ChatPosition::kLeft) &&
+        pos != online_chat::ChatPosition::kLeft) {
+      if (in.in_session) {
+        rex::cvar::SetFlagByName("doa4_chat_position", "left");
+      } else {
+        save_then_set("doa4_chat_position", "left", true);
+      }
+    }
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Right##chat_pos", pos == online_chat::ChatPosition::kRight) &&
+        pos != online_chat::ChatPosition::kRight) {
+      if (in.in_session) {
+        rex::cvar::SetFlagByName("doa4_chat_position", "right");
+      } else {
+        save_then_set("doa4_chat_position", "right", true);
+      }
+    }
+  }
+
   ImGui::SeparatorText("About");
   ImGui::TextWrapped("%s", view.version_line.c_str());
   // Check for Updates (plan 1b Task 4; DOA2U DrawUpdateButton, doa2u_ui.cpp 433-454): disabled while online and while a
@@ -401,6 +442,8 @@ float OnlineTab::WidestRow(const online_view::In& in, const online_view::View& v
     }
     // F1 (plan Task 3): the LastMatchText line at its widest form (Auto can produce 10); the wrapped notes are not added
     w.push_back(text(rpo::delay::LastMatchText(10)));
+    w.push_back(toggle(kChatAlwaysShowLabel));
+    w.push_back(row({text(kChatPositionLabel), toggle("Left"), toggle("Right")}));
   }
   // server limits Task 12: the "Restart now" button while Draw draws it (kRoomNowText is the wrapped rpo_line)
   if (rpo::live::RestartOffer()) w.push_back(button(rpo::live::kRestartNowLabel));
