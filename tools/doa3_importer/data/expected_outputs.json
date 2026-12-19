@@ -526,38 +526,38 @@
   },
   "lei00": {
    "pivot": {
-    "runtime/doa2u-arm-roll.bin": "7596f95d27c531c0835eed1c602863a8bd5b8657f70b39e3a67506ed0e0d9bdc",
-    "runtime/doa2u-chains.bin": "33cc5bfcd75b9f8017f5d0a9a7414bf15d02b453d6c8c782216d6f3f0c157118",
-    "runtime/doa2u-surface.bin": "26b89b6c21beb927065051a13752c8606fbd0fb5c76eab682e5638ac90de9382",
+    "runtime/doa2u-arm-roll.bin": "e949ee7fd8b6cb8f510a22062bfdd020d7faffac2e3cc3a0887010c235d9e2c7",
+    "runtime/doa2u-chains.bin": "cdcb6af43acd0507d6637a2ae9dc1cb6f8a6abbd32b2b94aa328846c25cd8338",
+    "runtime/doa2u-surface.bin": "4b153513941c3fcc0adff31c35be5bb9819accee6ae566fcee980864ec96491b",
     "runtime/lei01.cat": "7cad0da3da57932ebae72f99e48bddb1707d748457bee66f70e9da2a8b720363",
-    "runtime/lei01.tpr": "7b340516284983c191895daeceec4dc6c7bee8bfce3aa67e5c237cb187a56dd0"
+    "runtime/lei01.tpr": "8fb938b72a70487d9419e8e97ba0d866f0e9fab0a94aafcf4e89c479b98f010c"
    }
   },
   "lei01": {
    "pivot": {
-    "runtime/doa2u-arm-roll.bin": "4ef0b4bbffb2b5c1f1573173ce071cf68d5527f58e6dab7020e694487e9b64de",
-    "runtime/doa2u-chains.bin": "babace90ae5dd5cff8561aa3232f9e5e15d9021715300821e980e0f0fdeb5400",
-    "runtime/doa2u-surface.bin": "6b15a835ee860275010a8430f41621d4d7f72458e8fd89d7269be5a4779abd2d",
+    "runtime/doa2u-arm-roll.bin": "035085ee7651a4fc00fde503c1d5baf65b8260b29278bef30165bdfc4fa6c928",
+    "runtime/doa2u-chains.bin": "40272146e12a0dcc47d7f095376cd75126214c2ff64e07009af19866dd238d86",
+    "runtime/doa2u-surface.bin": "63ebd2ca11bbec06dea6b20d50bd8558450e0140040cd18f104dfbac4ab1090b",
     "runtime/lei01.cat": "871fe37e91825a80bfe3894f626dd0d426b8670090ad0c2d34eb9a64dfc68cb7",
-    "runtime/lei01.tpr": "1e71836e1cd18b4bcc2d9d6c3583675ab03b903b77273d96458c32970ef81879"
+    "runtime/lei01.tpr": "8ec068b94155b46e5ea50ccc078590cd4de0c4a3e9c06783f537ff9c6886c77c"
    }
   },
   "lei02": {
    "pivot": {
-    "runtime/doa2u-arm-roll.bin": "d6be80eee8ca176f4b7942a96744dee8ca71159bc9e99936075b31f822629826",
-    "runtime/doa2u-chains.bin": "2a98043c695bdf03d6924c0de621c4ed6021cf619f5565131488641ab5546d1d",
-    "runtime/doa2u-surface.bin": "eb5c9ea473c2712d35f79a476e0a24507d8669ef15ffb0520d248b4e3296bc1b",
+    "runtime/doa2u-arm-roll.bin": "697f37e9ad1352e9286f70031368fd70c28b840d3ea7c9d3fe30b7fe9c20ab61",
+    "runtime/doa2u-chains.bin": "d72bb5a7e09eff86ce1ff4f5fe258a3e5ed5b43a1acbb4f5f71f8bbe2f6d904b",
+    "runtime/doa2u-surface.bin": "1c9b7b3dedf535de8f581eabbff4838c3ac6c0d0beaaa1f69be92b4abe54a6f4",
     "runtime/lei01.cat": "59cc5b0268dc8d0210be798d2be61c0bec4851b0e8e5f4be707fb03882836257",
-    "runtime/lei01.tpr": "70dc2f3b177cfc121748e3850f12047c76c8002a8e4cfb383505ba64fdc69878"
+    "runtime/lei01.tpr": "a195415332e65702f8c18ff6bfffdfcd93ec678ff818a5ae1874458727fdcc36"
    }
   },
   "lei03": {
    "pivot": {
-    "runtime/doa2u-arm-roll.bin": "6fcd32cb0492275df3728f0758e71504dfac183f485cc7f226955ece9f1f59cf",
-    "runtime/doa2u-chains.bin": "e1533b9a463c31ad6c4f44ad0e5470db1a5f6a31a7b8ff8fd3fc414a89368295",
-    "runtime/doa2u-surface.bin": "2e71dbeda0eebd85824ba9ce806c95d25c1931e67b0af1e6318941e3b8aa6d3d",
+    "runtime/doa2u-arm-roll.bin": "ce542cfcb62857a9109c88bedd8304220dc4f1b5297d8a2f658b1bd5ac1a103c",
+    "runtime/doa2u-chains.bin": "767e8dfbf04116ed6c071263594ec036403e1a5fb8318640bc0e49de5fbe6f22",
+    "runtime/doa2u-surface.bin": "d02307b357a50c89c6ef16fc732932478b720ca3235c5ef58023097fa07a2ee9",
     "runtime/lei01.cat": "a1185af24f4d1aa8587ffd97767f227ea37c35249b6d790c7ef1eb59a6508d9c",
-    "runtime/lei01.tpr": "6fc1e41b6ca1f53e96dcebb7172fd749c65fd4ff3b9c851b27638b2c84011d9c"
+    "runtime/lei01.tpr": "1c032c3b73a9b8833d6372a6a4cdc6107d1eed63db6b52934c5b527ca46f90bc"
    }
   },
   "lei04": {
@@ -580,11 +580,11 @@
   },
   "lei06": {
    "pivot": {
-    "runtime/doa2u-arm-roll.bin": "3579a1264b1af0bb545fc8dfb466c0432c2c021d84ce819926fea9aadc1593e8",
-    "runtime/doa2u-chains.bin": "49147dabfe3342e2250d7bf00d4d241106cf3764527c57d650d3b661901cd434",
-    "runtime/doa2u-surface.bin": "9f62167bc306d7cbe74a9b5c9b84f4322c6955708086c4c264a16fe09c97fe8a",
+    "runtime/doa2u-arm-roll.bin": "376401a78f6bc4a69393f3594a2e8cc4828ab36b2c17b57ac133ff54644d73e6",
+    "runtime/doa2u-chains.bin": "6e1820ebb5a45fd00b88a11904047f9ff6492bfd64e73dc19752f9ca1f352ca2",
+    "runtime/doa2u-surface.bin": "a9fe2b57631560ba156282414d99ff6cf563ddc2fb344897ec13fbfdc56e415a",
     "runtime/lei01.cat": "b2843059a8ab013a85e7d2777538d610d400d9a0b5384ce2902d6cbc4e800fd5",
-    "runtime/lei01.tpr": "548f3cd2624a917cd97a1464f4106f1eabce29959a4645d8013f5ce6065d10a4"
+    "runtime/lei01.tpr": "6cdfde3bb1220b11b6b42db920e72fb6aeddd528041ec2666b6b23483a7b505f"
    }
   },
   "nin00": {

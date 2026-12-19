@@ -3023,6 +3023,52 @@ def _normalize_paired_hair_culling(xb, xpr, cat, *, chain_cls=None, bindings_fn=
     return paired
 
 
+_LEIFANG_BRAID_TIP_ASSETS = frozenset({"lei00", "lei01", "lei02", "lei03", "lei06"})
+
+
+def _normalize_leifang_braid_tip_zwrite(xb, xpr, cat, asset):
+    """Disable depth writes (`cull_flag = 2`) on DOA3 Leifang's standalone hanging braid-tip cones.
+
+    Unlike DOA2U (which splits Leifang's braided-loop tips into two back-face-culled passes, inner
+    wall first and outer wall second), DOA3 renders each braid tip (`lei00/01/02/03/06` head mesh
+    `mat[11]`/`mat[14]`, `Y <= +0.02`) as a single double-sided Pass-8 draw with `zwrite = 1` and
+    no paired `cull_flag = 2` outer shell. With `zwrite = 1`, the semi-transparent front hair
+    wisps Z-cull the thicker back wall of the braid tip behind them, turning the tips see-through
+    against her shoulder skin. Setting `cull_flag = 2` (`zwrite = 0`) on those hanging braid tips
+    keeps depth testing against her opaque body while letting front and back hair walls blend cleanly.
+    """
+    if (asset or "").lower() not in _LEIFANG_BRAID_TIP_ASSETS:
+        return 0
+    op1 = cat.op1_buffers.get(1) if hasattr(cat, "op1_buffers") else None
+    if not op1 or len(op1) <= 1 or op1[1] < 0 or op1[1] >= len(xpr.objects):
+        return 0
+    head_obj = xpr.objects[op1[1]]
+    if not head_obj.streams:
+        return 0
+    st = head_obj.streams[0]
+    if st.count <= 0 or st.index_count <= 0:
+        return 0
+    indices = struct.unpack_from(f"<{st.index_count}H", xb, st.index_offset)
+    patched = 0
+    for mat in head_obj.materials:
+        if getattr(mat, "hide_flag", 0) != 1 or getattr(mat, "cull_flag", 0) != 0:
+            continue
+        if not mat.draws:
+            continue
+        s0 = mat.draws[0][1]
+        tot = mat.draws[0][2] + sum(d[2] + 2 + (d[3] == 2) for d in mat.draws[1:])
+        if s0 < 0 or s0 + tot > len(indices):
+            continue
+        used = set(indices[s0:s0 + tot])
+        if not used:
+            continue
+        max_y = max(struct.unpack_from("<f", xb, st.vertex_offset + vi * st.stride + 4)[0] for vi in used)
+        if max_y < 0.03:
+            struct.pack_into("<H", xb, mat.offset + 10, 2)
+            patched += 1
+    return patched
+
+
 def _canonicalize_pair_bytes(xpr_bytes, cat_bytes, pose_mats=None, asset=None):
     """Return `(xpr_canon_bytes, cat_canon_bytes)` normalized to DOA4 bone axes & record tags."""
     import numpy as np
@@ -3045,6 +3091,7 @@ def _canonicalize_pair_bytes(xpr_bytes, cat_bytes, pose_mats=None, asset=None):
     cb = bytearray(cat_bytes)
     _normalize_doa3_material_colors(xb, xpr, cat)
     _normalize_paired_hair_culling(xb, xpr, cat, chain_cls=Chain, bindings_fn=bindings)
+    _normalize_leifang_braid_tip_zwrite(xb, xpr, cat, asset)
     _normalize_tag1_extra_frame_bone(cb, cat)
     _apply_asset_head_offset(xb, cb, xpr, cat, asset)
     _apply_asset_hair_collider_polish(cb, cat, asset)

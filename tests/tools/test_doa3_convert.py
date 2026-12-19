@@ -1961,6 +1961,42 @@ class Doa3MorphAndApaTests(unittest.TestCase):
         self.assertEqual(out[2][1][96:108], repl[2][1][96:108])
         self.assertEqual(out[37][1][96:108], repl[37][1][96:108])
 
+    def test_normalize_leifang_braid_tip_zwrite(self):
+        from tools.doa3_importer import doa3_worker
+
+        # Synthetic head object with 2 hide_flag=1 materials:
+        # mat0: bangs at Y=[+0.12, +0.20] (must keep cull_flag=0 / zwrite=1)
+        # mat1: hanging braid tip at Y=[-0.045, +0.012] (must become cull_flag=2 / zwrite=0)
+        xb = bytearray(512)
+        verts = [(0.0, 0.12, 0.08), (0.0, 0.20, 0.08), (0.08, -0.045, 0.0), (0.08, 0.012, 0.0)]
+        for vi, p in enumerate(verts):
+            struct.pack_into("<3f", xb, vi * 32, *p)
+        idx_off = 160
+        struct.pack_into("<4H", xb, idx_off, 0, 1, 2, 3)
+        struct.pack_into("<2H", xb, 256 + 8, 1, 0)  # mat0 bangs
+        struct.pack_into("<2H", xb, 288 + 8, 1, 0)  # mat1 braid tip
+
+        head_obj = SimpleNamespace(
+            index=1,
+            streams=[SimpleNamespace(slot=0, stride=32, count=4, vertex_offset=0, index_offset=idx_off, index_count=4)],
+            materials=[
+                SimpleNamespace(offset=256, hide_flag=1, cull_flag=0, draws=[(0, 0, 2, 0)]),
+                SimpleNamespace(offset=288, hide_flag=1, cull_flag=0, draws=[(0, 2, 2, 0)]),
+            ],
+        )
+        fake_xpr = SimpleNamespace(objects=[SimpleNamespace(index=0, streams=[], materials=[]), head_obj])
+        fake_cat = SimpleNamespace(op1_buffers={1: [0, 1]})
+
+        # Non-braid-loop asset (e.g. lei05, kas00): untouched
+        xb_other = bytearray(xb)
+        self.assertEqual(doa3_worker._normalize_leifang_braid_tip_zwrite(xb_other, fake_xpr, fake_cat, "lei05"), 0)
+        self.assertEqual(struct.unpack_from("<H", xb_other, 288 + 10)[0], 0)
+
+        # lei00: patches ONLY the hanging braid tip (mat1 -> cull_flag=2), leaves bangs (mat0) at 0
+        self.assertEqual(doa3_worker._normalize_leifang_braid_tip_zwrite(xb, fake_xpr, fake_cat, "lei00"), 1)
+        self.assertEqual(struct.unpack_from("<H", xb, 256 + 10)[0], 0)
+        self.assertEqual(struct.unpack_from("<H", xb, 288 + 10)[0], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
