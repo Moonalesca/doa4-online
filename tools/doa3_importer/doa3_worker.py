@@ -1206,7 +1206,13 @@ def _wrap_arm_roll_module():
                 vertices=len(v),
             )
 
-        candidate = rebuild(tpr, replacements, payload, [], vbs, [], extra_objects=extras)
+        ibs = []
+        if asset.lower() in _LEIFANG_BRAID_TIP_ASSETS and 1 in plan["ids"]:
+            _double_leifang_braid_tip_strips(
+                tpr, x, reader, geos, infos, plan["ids"][1], replacements, payload, ibs, append, put
+            )
+
+        candidate = rebuild(tpr, replacements, payload, [], vbs, ibs, extra_objects=extras)
         resource_hash = hashlib.sha256(candidate).digest()
         catdata = bytearray((out / (target + ".cat")).read_bytes())
         cursor = TargetCat(catdata).settings[0x200][0]
@@ -3026,16 +3032,190 @@ def _normalize_paired_hair_culling(xb, xpr, cat, *, chain_cls=None, bindings_fn=
 _LEIFANG_BRAID_TIP_ASSETS = frozenset({"lei00", "lei01", "lei02", "lei03", "lei06"})
 
 
-def _normalize_leifang_braid_tip_zwrite(xb, xpr, cat, asset):
-    """Disable depth writes (`cull_flag = 2`) on DOA3 Leifang's standalone hanging braid-tip cones.
+def _reorder_strip_outward_winding(xb, st, seg, draws):
+    """Reorder concatenated sub-strips in-place so all non-degenerate triangles wind outward (`+dot(fn, vn)`).
 
-    Unlike DOA2U (which splits Leifang's braided-loop tips into two back-face-culled passes, inner
-    wall first and outer wall second), DOA3 renders each braid tip (`lei00/01/02/03/06` head mesh
-    `mat[11]`/`mat[14]`, `Y <= +0.02`) as a single double-sided Pass-8 draw with `zwrite = 1` and
-    no paired `cull_flag = 2` outer shell. With `zwrite = 1`, the semi-transparent front hair
-    wisps Z-cull the thicker back wall of the braid tip behind them, turning the tips see-through
-    against her shoulder skin. Setting `cull_flag = 2` (`zwrite = 0`) on those hanging braid tips
-    keeps depth testing against her opaque body while letting front and back hair walls blend cleanly.
+    Returns the reordered index list of exact length `len(seg)` if all triangles achieve consistent
+    outward winding, or `None` if the strip cannot be re-stitched cleanly without changing length.
+    """
+    if any(d[3] == 2 for d in draws[1:]):
+        return None
+    cursor = 0
+    raw_strips = []
+    for di, d in enumerate(draws):
+        if di > 0:
+            cursor += 2
+        st_len = d[2]
+        if cursor + st_len > len(seg):
+            return None
+        raw_strips.append(list(seg[cursor:cursor + st_len]))
+        cursor += st_len
+    if cursor != len(seg):
+        return None
+
+    def _strip_wind(strip, start_parity):
+        pc = 0
+        nc = 0
+        for k in range(len(strip) - 2):
+            a, b, c = strip[k], strip[k + 1], strip[k + 2]
+            if a == b or b == c or a == c:
+                continue
+            if (start_parity + k) & 1:
+                b, c = c, b
+            pa = struct.unpack_from("<3f", xb, st.vertex_offset + a * st.stride)
+            pb = struct.unpack_from("<3f", xb, st.vertex_offset + b * st.stride)
+            pc_ = struct.unpack_from("<3f", xb, st.vertex_offset + c * st.stride)
+            ex1, ey1, ez1 = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
+            ex2, ey2, ez2 = pc_[0] - pa[0], pc_[1] - pa[1], pc_[2] - pa[2]
+            fnx = ey1 * ez2 - ez1 * ey2
+            fny = ez1 * ex2 - ex1 * ez2
+            fnz = ex1 * ey2 - ey1 * ex2
+            if fnx * fnx + fny * fny + fnz * fnz < 1e-24:
+                continue
+            na = struct.unpack_from("<3f", xb, st.vertex_offset + a * st.stride + 12)
+            nb = struct.unpack_from("<3f", xb, st.vertex_offset + b * st.stride + 12)
+            nc_ = struct.unpack_from("<3f", xb, st.vertex_offset + c * st.stride + 12)
+            dot = fnx * (na[0] + nb[0] + nc_[0]) + fny * (na[1] + nb[1] + nc_[1]) + fnz * (na[2] + nb[2] + nc_[2])
+            if dot >= 0.0:
+                pc += 1
+            else:
+                nc += 1
+        return pc, nc
+
+    even_p0 = []
+    even_p1 = []
+    odd_strips = []
+    for s in raw_strips:
+        if len(s) & 1:
+            odd_strips.append(s)
+        else:
+            p0, n0 = _strip_wind(s, 0)
+            if p0 > 0 and n0 > 0:
+                return None
+            if p0 >= n0:
+                even_p0.append(s)
+            else:
+                even_p1.append(s)
+
+    if even_p1 and not odd_strips:
+        return None
+    if even_p1:
+        ordered = even_p0 + [odd_strips[0]] + even_p1 + odd_strips[1:]
+    else:
+        ordered = even_p0 + odd_strips
+
+    out = []
+    for si, s in enumerate(ordered):
+        if si > 0:
+            out.extend((out[-1], s[0]))
+        parity = len(out) & 1
+        p, n = _strip_wind(s, parity)
+        if n > p:
+            if not (len(s) & 1):
+                return None
+            s = list(reversed(s))
+            if si > 0:
+                out[-1] = s[0]
+        out.extend(s)
+    if len(out) != len(seg):
+        return None
+    fp, fn = _strip_wind(out, 0)
+    if fp == 0 or fn != 0:
+        return None
+    return out
+
+
+def _make_back_then_front_strip(out_indices):
+    """Build a single triangle strip drawing inward-wound back faces strictly before outward-wound front faces.
+
+    Given an outward-wound strip `out_indices` starting at even parity (0), prepending `out_indices[0]`
+    inverts parity for all triangles (rendering only the back wall under hardware `cull = 2`), followed by
+    a degenerate stitch back to even parity and `out_indices` itself (rendering the front wall on top).
+    """
+    if len(out_indices) < 3:
+        return None
+    in_seg = [out_indices[0]] + list(out_indices)
+    if len(in_seg) & 1:
+        stitch = [in_seg[-1], out_indices[0], out_indices[0]]
+    else:
+        stitch = [in_seg[-1], out_indices[0]]
+    return in_seg + stitch + list(out_indices)
+
+
+def _double_leifang_braid_tip_strips(tpr, x, reader, geos, infos, head_ti, replacements, payload, ibs, append_fn, put_fn):
+    """Emit back-wall-first + front-wall-second index strips on DOA3 Leifang's braid-tip submeshes.
+
+    Matches DOA2U Leifang (`lei00` `sub[17]`+`sub[22]` / `sub[40]`+`sub[45]`) volumetric hair density
+    without duplicating vertices, so all Tag-1 hair physics chains stay in lockstep across both walls.
+    """
+    if head_ti < 0 or head_ti >= len(geos) or head_ti in replacements:
+        return 0
+    g = geos[head_ti]
+    inf = infos[head_ti]
+    subs = reader.children(g)
+    isubs = reader.children(inf)
+    if not subs or len(subs) != len(isubs):
+        return 0
+    decl = reader.children(g + reader.u32(g + 40))[0]
+    ibi = reader.u32(decl + 8)
+    nidx = reader.u32(decl + 12)
+    ib_entries = x.tagged("IBUF")
+    if ibi >= len(ib_entries) or nidx <= 0:
+        return 0
+    ib_hdr = struct.unpack(">5I", tpr[ib_entries[ibi].offset : ib_entries[ibi].offset + 20])
+    ib_off = x.payload + (ib_hdr[3] & ~3)
+    old_indices = list(struct.unpack_from(f">{nidx}H", tpr, ib_off))
+
+    targets = []
+    for s, isub in zip(subs, isubs):
+        if reader.u32(isub + 8) != 8:
+            continue
+        cy = struct.unpack_from(">f", tpr, isub + 36)[0]
+        ey = struct.unpack_from(">f", tpr, isub + 68)[0]
+        zwrite = reader.u32(s + 0x68)
+        cull = reader.u32(s + 0x70)
+        if zwrite == 0 and cull == 2 and (cy + ey) < 0.03:
+            start = reader.u32(s + 16)
+            cnt = reader.u32(s + 20)
+            if 0 <= start and start + cnt <= len(old_indices) and cnt >= 3:
+                targets.append((s - g, start, cnt))
+    if not targets:
+        return 0
+
+    geo = bytearray(tpr[g : g + reader.u32(g + 16)])
+    info = bytearray(tpr[inf : inf + reader.u32(inf + 16)])
+    new_indices = list(old_indices)
+    for s_rel, start, cnt in targets:
+        doubled = _make_back_then_front_strip(old_indices[start : start + cnt])
+        if doubled is None:
+            continue
+        new_start = len(new_indices)
+        new_indices.extend(doubled)
+        put_fn(geo, s_rel + 16, new_start)
+        put_fn(geo, s_rel + 20, len(doubled))
+
+    if len(new_indices) == len(old_indices):
+        return 0
+    rel_decl = decl - g
+    io = append_fn(payload, struct.pack(f">{len(new_indices)}H", *new_indices), 256)
+    new_ibi = len(ib_entries) + len(ibs)
+    ibs.append(struct.pack(">5I", 0x20001, 0, 0xFFFF0000, io, len(new_indices) * 2))
+    put_fn(geo, rel_decl + 8, new_ibi)
+    put_fn(geo, rel_decl + 12, len(new_indices))
+    replacements[head_ti] = (geo, info)
+    return len(targets)
+
+
+def _normalize_leifang_braid_tip_zwrite(xb, xpr, cat, asset):
+    """Disable depth writes (`cull_flag = 2`) and cull inner backfaces on DOA3 Leifang's braid-tip cones.
+
+    DOA3 renders each braid tip (`lei00/01/02/03/06` head mesh `mat[11]`/`mat[14]`, `Y <= +0.02`) as
+    a single double-sided Pass-8 draw with `zwrite = 1` and mixed strip parity (`30` CW / `60` CCW).
+    With `zwrite = 1`, the semi-transparent feathered tips Z-cull the hair behind them against her
+    shoulder skin. Simply disabling `zwrite` while staying double-sided (`cull = 0`) lets the dark
+    shadowed inner wall of the closed cone overdraw the lit outer wall. Reordering the 9 sub-strips
+    in-place to consistent outward winding (`90/90` CW) and enabling back-face culling (`state |= 1`,
+    DOA4 `cull = 2`) alongside `cull_flag = 2` (`zwrite = 0`) gives smooth lit tips with clean fades.
     """
     if (asset or "").lower() not in _LEIFANG_BRAID_TIP_ASSETS:
         return 0
@@ -3065,6 +3245,11 @@ def _normalize_leifang_braid_tip_zwrite(xb, xpr, cat, asset):
         max_y = max(struct.unpack_from("<f", xb, st.vertex_offset + vi * st.stride + 4)[0] for vi in used)
         if max_y < 0.03:
             struct.pack_into("<H", xb, mat.offset + 10, 2)
+            reordered = _reorder_strip_outward_winding(xb, st, indices[s0:s0 + tot], mat.draws)
+            if reordered is not None:
+                struct.pack_into(f"<{tot}H", xb, st.index_offset + s0 * 2, *reordered)
+                state_word = struct.unpack_from("<I", xb, mat.offset + 0x0C)[0]
+                struct.pack_into("<I", xb, mat.offset + 0x0C, (state_word & ~3) | 1)
             patched += 1
     return patched
 

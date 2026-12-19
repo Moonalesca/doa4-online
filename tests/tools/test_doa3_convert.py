@@ -1965,23 +1965,54 @@ class Doa3MorphAndApaTests(unittest.TestCase):
         from tools.doa3_importer import doa3_worker
 
         # Synthetic head object with 2 hide_flag=1 materials:
-        # mat0: bangs at Y=[+0.12, +0.20] (must keep cull_flag=0 / zwrite=1)
-        # mat1: hanging braid tip at Y=[-0.045, +0.012] (must become cull_flag=2 / zwrite=0)
-        xb = bytearray(512)
-        verts = [(0.0, 0.12, 0.08), (0.0, 0.20, 0.08), (0.08, -0.045, 0.0), (0.08, 0.012, 0.0)]
-        for vi, p in enumerate(verts):
+        # mat0: bangs at Y=[+0.12, +0.20] (must keep cull_flag=0 / zwrite=1 and state=0)
+        # mat1: hanging braid tip at Y=[-0.045, +0.012] with 2 sub-strips (even strip + odd strip
+        # whose stitched parity yields inward winding until reordered to outward winding):
+        # must become cull_flag=2 (zwrite=0), state & 3 == 1 (cull=2), and all triangles +dot(fn, vn).
+        xb = bytearray(1024)
+        # Vertices (stride 32: pos <3f at +0, normal <3f at +12):
+        # Strip A (len 4, even): outward (+Z normal) when started at parity 1 (inward at parity 0)
+        #   v0=(0, -0.04, 0), v1=(0, 0.01, 0), v2=(0.02, -0.04, 0), v3=(0.02, 0.01, 0), n=(0,0,1)
+        #   tri0 (v0,v1,v2): (0,0.05,0)x(0.02,0,0) = (0,0,-0.001) -> negative at parity 0, positive at parity 1!
+        # Strip B (len 3, odd): v4=(0.04, -0.04, 0), v5=(0.06, -0.04, 0), v6=(0.04, 0.01, 0), n=(0,0,1)
+        #   tri0 (v4,v5,v6): (0.02,0,0)x(0,0.05,0) = (0,0,+0.001) -> positive at parity 0!
+        # Bangs verts: v7=(0, 0.12, 0.08), v8=(0, 0.20, 0.08)
+        verts = [
+            ((0.00, -0.04, 0.0), (0.0, 0.0, 1.0)),
+            ((0.00,  0.01, 0.0), (0.0, 0.0, 1.0)),
+            ((0.02, -0.04, 0.0), (0.0, 0.0, 1.0)),
+            ((0.02,  0.01, 0.0), (0.0, 0.0, 1.0)),
+            ((0.04, -0.04, 0.0), (0.0, 0.0, 1.0)),
+            ((0.06, -0.04, 0.0), (0.0, 0.0, 1.0)),
+            ((0.04,  0.01, 0.0), (0.0, 0.0, 1.0)),
+            ((0.00,  0.12, 0.08), (0.0, 0.0, 1.0)),
+            ((0.00,  0.20, 0.08), (0.0, 0.0, 1.0)),
+        ]
+        for vi, (p, n) in enumerate(verts):
             struct.pack_into("<3f", xb, vi * 32, *p)
-        idx_off = 160
-        struct.pack_into("<4H", xb, idx_off, 0, 1, 2, 3)
-        struct.pack_into("<2H", xb, 256 + 8, 1, 0)  # mat0 bangs
-        struct.pack_into("<2H", xb, 288 + 8, 1, 0)  # mat1 braid tip
+            struct.pack_into("<3f", xb, vi * 32 + 12, *n)
+        idx_off = 320
+        # Indices: [7, 8] for bangs, then Strip A [0,1,2,3] + stitch [3,4] + Strip B [4,5,6] (9 indices)
+        orig_idxs = [7, 8, 0, 1, 2, 3, 3, 4, 4, 5, 6]
+        struct.pack_into(f"<{len(orig_idxs)}H", xb, idx_off, *orig_idxs)
+        struct.pack_into("<2HI", xb, 512 + 8, 1, 0, 0x00)  # mat0 bangs
+        struct.pack_into("<2HI", xb, 576 + 8, 1, 0, 0x10)  # mat1 braid tip (state=0x10, cull=0)
 
         head_obj = SimpleNamespace(
             index=1,
-            streams=[SimpleNamespace(slot=0, stride=32, count=4, vertex_offset=0, index_offset=idx_off, index_count=4)],
+            streams=[
+                SimpleNamespace(
+                    slot=0,
+                    stride=32,
+                    count=len(verts),
+                    vertex_offset=0,
+                    index_offset=idx_off,
+                    index_count=len(orig_idxs),
+                )
+            ],
             materials=[
-                SimpleNamespace(offset=256, hide_flag=1, cull_flag=0, draws=[(0, 0, 2, 0)]),
-                SimpleNamespace(offset=288, hide_flag=1, cull_flag=0, draws=[(0, 2, 2, 0)]),
+                SimpleNamespace(offset=512, hide_flag=1, cull_flag=0, draws=[(0, 0, 2, 0)]),
+                SimpleNamespace(offset=576, hide_flag=1, cull_flag=0, draws=[(0, 2, 4, 0), (0, 8, 3, 0)]),
             ],
         )
         fake_xpr = SimpleNamespace(objects=[SimpleNamespace(index=0, streams=[], materials=[]), head_obj])
@@ -1990,12 +2021,31 @@ class Doa3MorphAndApaTests(unittest.TestCase):
         # Non-braid-loop asset (e.g. lei05, kas00): untouched
         xb_other = bytearray(xb)
         self.assertEqual(doa3_worker._normalize_leifang_braid_tip_zwrite(xb_other, fake_xpr, fake_cat, "lei05"), 0)
-        self.assertEqual(struct.unpack_from("<H", xb_other, 288 + 10)[0], 0)
+        self.assertEqual(struct.unpack_from("<HI", xb_other, 576 + 10), (0, 0x10))
 
-        # lei00: patches ONLY the hanging braid tip (mat1 -> cull_flag=2), leaves bangs (mat0) at 0
+        # lei00: patches ONLY the hanging braid tip (mat1 -> cull_flag=2, state=0x11, outward-wound strip),
+        # leaves bangs (mat0) untouched.
         self.assertEqual(doa3_worker._normalize_leifang_braid_tip_zwrite(xb, fake_xpr, fake_cat, "lei00"), 1)
-        self.assertEqual(struct.unpack_from("<H", xb, 256 + 10)[0], 0)
-        self.assertEqual(struct.unpack_from("<H", xb, 288 + 10)[0], 2)
+        self.assertEqual(struct.unpack_from("<HI", xb, 512 + 10), (0, 0x00))
+        self.assertEqual(struct.unpack_from("<HI", xb, 576 + 10), (2, 0x11))
+        # Reordered strip puts odd Strip B [4,5,6] first (parity 0 -> +Z), then stitch [6,0], then Strip A [0,1,2,3] (parity 5 -> +Z)
+        new_seg = list(struct.unpack_from("<9H", xb, idx_off + 2 * 2))
+        self.assertEqual(new_seg, [4, 5, 6, 6, 0, 0, 1, 2, 3])
+
+        # _make_back_then_front_strip emits inward-wound back faces strictly before outward-wound front faces
+        doubled = doa3_worker._make_back_then_front_strip(new_seg)
+        self.assertEqual(len(doubled), 9 + 1 + 2 + 9)
+        tris = []
+        for k in range(len(doubled) - 2):
+            a, b, c = doubled[k], doubled[k + 1], doubled[k + 2]
+            if a == b or b == c or a == c:
+                continue
+            if k & 1:
+                b, c = c, b
+            tris.append((a, b, c))
+        # First 3 triangles are exact reversed winding of the last 3 triangles (all outward)
+        self.assertEqual(len(tris), 6)
+        self.assertEqual(tris[:3], [(a, c, b) for (a, b, c) in tris[3:]])
 
 
 if __name__ == "__main__":
