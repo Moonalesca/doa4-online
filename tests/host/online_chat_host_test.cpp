@@ -833,6 +833,78 @@ void TestFightOpponentToastBehavior() {
   CHECK(out.messages.empty());
 }
 
+void TestBackDismissAndAlwaysHide() {
+  namespace oc = doa4::online_chat;
+
+  // 1. Back button (dismiss_now) immediately hides passive spectator chat without waiting for fade.
+  oc::ChatVisibilityState vis;
+  oc::VisibilityInputs in;
+  in.now_ms = 1000;
+  in.in_room = true;
+  in.in_lobby_scene = false;
+  in.is_fighter = false;
+  in.in_active_fight = false;
+  in.has_messages = true;
+  in.latest_message_seq = 1;
+  vis.Step(in);
+  in.now_ms = 1200;
+  auto out = vis.Step(in);
+  CHECK(out.visible);
+  CHECK_NEAR(out.alpha, 1.0f, 0.01f);
+
+  in.now_ms = 1300;
+  in.dismiss_now = true;
+  out = vis.Step(in);
+  CHECK(!out.visible);
+  CHECK_NEAR(out.alpha, 0.0f, 0.001f);
+
+  // Subsequent new message wakes spectator chat back up normally after dismiss.
+  in.now_ms = 2000;
+  in.dismiss_now = false;
+  in.latest_message_seq = 2;
+  out = vis.Step(in);
+  CHECK(out.visible);
+
+  // 2. Back button (dismiss_now) immediately hides opponent fight toast.
+  oc::FightToastState toast;
+  std::vector<oc::ChatMessage> ring = {{0, 1, "Opponent2", "hi"}};
+  std::vector<std::string> opps = {"Opponent2"};
+  oc::FightToastInputs tin;
+  tin.now_ms = 1000;
+  tin.active = true;
+  tin.message_seq = 1;
+  tin.messages = &ring;
+  tin.opponent_names = &opps;
+  toast.Step(tin);
+
+  ring.push_back({0, 1, "Opponent2", "nice!"});
+  tin.now_ms = 2000;
+  tin.message_seq = 2;
+  auto tout = toast.Step(tin);
+  CHECK(tout.visible);
+
+  tin.now_ms = 2200;
+  tin.dismiss_now = true;
+  tout = toast.Step(tin);
+  CHECK(!tout.visible);
+  CHECK(tout.messages.empty());
+
+  // 3. always_hide suppresses chat completely (even if typing or always_show is set).
+  oc::VisibilityInputs hin;
+  hin.now_ms = 5000;
+  hin.in_room = true;
+  hin.in_lobby_scene = false;
+  hin.always_show = true;
+  hin.always_hide = true;
+  hin.typing = true;
+  hin.has_messages = true;
+  hin.latest_message_seq = 3;
+  out = vis.Step(hin);
+  CHECK(!out.eligible);
+  CHECK(!out.visible);
+  CHECK_NEAR(out.alpha, 0.0f, 0.001f);
+}
+
 void TestOpeningCharSuppressorAndPasteGuard() {
   namespace oc = doa4::online_chat;
 
@@ -910,6 +982,7 @@ int main() {
   TestOpeningCharSuppressorAndPasteGuard();
   TestSlurCensorAndBypassDetection();
   TestFightOpponentToastBehavior();
+  TestBackDismissAndAlwaysHide();
   if (g_failures != 0) {
     std::fprintf(stderr, "FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

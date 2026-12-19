@@ -381,7 +381,7 @@ void ChatVisibilityState::Reset() {
 
 VisibilityOutput ChatVisibilityState::Step(const VisibilityInputs& in) {
   VisibilityOutput out;
-  const bool eligible = in.in_room && (!in.in_lobby_scene || in.typing);
+  const bool eligible = !in.always_hide && in.in_room && (!in.in_lobby_scene || in.typing);
   out.eligible = eligible;
 
   if (!eligible) {
@@ -443,6 +443,16 @@ VisibilityOutput ChatVisibilityState::Step(const VisibilityInputs& in) {
     alpha_ = 1.0f;
     out.visible = true;
     out.alpha = 1.0f;
+    return out;
+  }
+
+  if (in.dismiss_now) {
+    fighter_peek_ = false;
+    hold_until_ms_ = 0;
+    phase_ = Phase::kHidden;
+    alpha_ = 0.0f;
+    out.visible = false;
+    out.alpha = 0.0f;
     return out;
   }
 
@@ -1120,6 +1130,14 @@ FightToastOutput FightToastState::Step(const FightToastInputs& in) {
       phase_start_ms_ = in.now_ms;
       fade_start_alpha_ = alpha_;
     }
+  }
+
+  if (in.dismiss_now) {
+    phase_ = Phase::kHidden;
+    alpha_ = 0.0f;
+    hold_until_ms_ = 0;
+    toast_messages_.clear();
+    return out;
   }
 
   if ((phase_ == Phase::kShown || phase_ == Phase::kFadingIn) && in.now_ms >= hold_until_ms_) {

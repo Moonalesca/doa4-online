@@ -320,10 +320,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
     const bool typing = IsTypingText();
     // Online chat: Open chat key opens typing anywhere in an online room (including 3D avatar lobby,
-    // character/stage select, fights, spectating, and post-match) when no modal is open.
+    // character/stage select, fights, spectating, and post-match) when no modal is open and Always hide is off.
     if (e.type == rex::InputEvent::Type::kKeyDown && !e.repeat && !typing &&
         !menu_open_.load(std::memory_order_acquire) && !setup_open_.load(std::memory_order_acquire) &&
-        !IsXamDialogOpen()) {
+        !IsXamDialogOpen() && !rex::cvar::Query<bool>("doa4_chat_always_hide")) {
       rex::ui::IUISystem* ui = FindUI();
       if (ui && !ui->IsAnyOverlayVisible()) {
         const auto snap = doa4::rpo::chat::Snapshot();
@@ -3688,22 +3688,31 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     const doa4::rpo::chat::LiveSnapshot snap = doa4::rpo::chat::Snapshot();
     const bool typing = chat_typing_.load(std::memory_order_acquire);
 
+    const int64_t now_ms = int64_t(ReadyNowMs());
+    const bool always_hide = rex::cvar::Query<bool>("doa4_chat_always_hide");
+    const bool always_show = !always_hide && rex::cvar::Query<bool>("doa4_chat_always_show");
+
     bool had_fight_input = false;
-    if (snap.is_fighter && !typing && chat_fighter_peek_active_) {
+    bool back_pressed = false;
+    if (snap.in_room && !typing && !always_hide) {
       if (rex::hid::IInputSystem* input = Input()) {
         if (const auto reading = input->GetState(0)) {
           const auto& gp = reading->state;
-          had_fight_input = oc::HasFightPadInput(gp.buttons, gp.left_trigger, gp.right_trigger, gp.thumb_lx,
-                                                 gp.thumb_ly, gp.thumb_rx, gp.thumb_ry);
+          const bool back_down = (gp.buttons & rex::hid::kPadBack) != 0;
+          back_pressed = back_down && !chat_prev_back_down_;
+          chat_prev_back_down_ = back_down;
+          if (snap.is_fighter && chat_fighter_peek_active_) {
+            had_fight_input = oc::HasFightPadInput(gp.buttons, gp.left_trigger, gp.right_trigger, gp.thumb_lx,
+                                                   gp.thumb_ly, gp.thumb_rx, gp.thumb_ry);
+          }
         }
       }
+    } else {
+      chat_prev_back_down_ = false;
     }
 
     const bool scroll_activity = chat_scroll_activity_;
     chat_scroll_activity_ = false;
-
-    const int64_t now_ms = int64_t(ReadyNowMs());
-    const bool always_show = rex::cvar::Query<bool>("doa4_chat_always_show");
 
     oc::VisibilityInputs vin;
     vin.now_ms = now_ms;
@@ -3712,11 +3721,13 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     vin.is_fighter = snap.is_fighter;
     vin.in_active_fight = snap.in_active_fight;
     vin.always_show = always_show;
+    vin.always_hide = always_hide;
     vin.typing = typing;
     vin.latest_message_seq = snap.message_seq;
     vin.has_messages = !snap.messages.empty();
     vin.had_fight_input = had_fight_input;
     vin.had_scroll_activity = scroll_activity;
+    vin.dismiss_now = back_pressed;
 
     const oc::VisibilityOutput vout = chat_vis_.Step(vin);
     chat_fighter_peek_active_ = vout.fighter_peek_active;
@@ -3726,7 +3737,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     oc::FightToastInputs tin;
     tin.now_ms = now_ms;
     tin.active = snap.in_room && !snap.in_lobby_scene && (snap.is_fighter || snap.in_active_fight) && !always_show &&
-                 !typing && !vout.visible;
+                 !always_hide && !typing && !vout.visible;
+    tin.dismiss_now = back_pressed;
     tin.message_seq = snap.message_seq;
     tin.messages = &snap.messages;
     tin.opponent_xuids = &snap.opponent_xuids;
@@ -3821,10 +3833,11 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     const doa4::rpo::chat::LiveSnapshot snap = doa4::rpo::chat::Snapshot();
     const bool menu_or_setup =
         menu_open_.load(std::memory_order_acquire) || setup_open_.load(std::memory_order_acquire);
+    const bool always_hide = rex::cvar::Query<bool>("doa4_chat_always_hide");
     if (!snap.in_room) {
       chat_sender_colors_.Reset();
     }
-    if (chat_typing_.load(std::memory_order_acquire) && (!snap.in_room || menu_or_setup)) {
+    if (chat_typing_.load(std::memory_order_acquire) && (!snap.in_room || menu_or_setup || always_hide)) {
       CloseOnlineChatTyping();
     }
     const doa4::ChatOverlayState st = StepOnlineChatState();
@@ -4049,6 +4062,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   std::atomic<bool> chat_typing_{false};
   bool chat_fighter_peek_active_ = false;
   bool chat_scroll_activity_ = false;
+  bool chat_prev_back_down_ = false;
   doa4::online_chat::ChatVisibilityState chat_vis_;
   doa4::online_chat::FightToastState chat_fight_toast_;
   doa4::online_chat::OpeningCharSuppressor chat_opening_char_;

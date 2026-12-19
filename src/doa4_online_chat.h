@@ -130,11 +130,13 @@ struct VisibilityInputs {
   bool is_fighter = false;
   bool in_active_fight = false;
   bool always_show = false;
+  bool always_hide = false;
   bool typing = false;
   uint64_t latest_message_seq = 0;
   bool has_messages = false;
   bool had_fight_input = false;
   bool had_scroll_activity = false;
+  bool dismiss_now = false;
 };
 
 struct VisibilityOutput {
@@ -247,6 +249,7 @@ std::string CensorChatText(std::string_view utf8);
 struct FightToastInputs {
   int64_t now_ms = 0;
   bool active = false;
+  bool dismiss_now = false;
   uint64_t message_seq = 0;
   const std::vector<ChatMessage>* messages = nullptr;
   const std::vector<uint64_t>* opponent_xuids = nullptr;

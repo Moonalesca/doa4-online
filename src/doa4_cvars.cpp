@@ -217,6 +217,8 @@ REXCVAR_DEFINE_BOOL(doa4_story_random_cpu_costumes, false, "DOA4",
 // Host-only, never carried into a session.
 REXCVAR_DEFINE_BOOL(doa4_chat_always_show, false, "DOA4",
                     "Keep DOA ONLINE chat visible during matches and prevent idle fade while spectating");
+REXCVAR_DEFINE_BOOL(doa4_chat_always_hide, false, "DOA4",
+                    "Always hide the DOA ONLINE chat overlay and opponent message pop-ups in game");
 REXCVAR_DEFINE_STRING(doa4_chat_position, "left", "DOA4",
                       "DOA ONLINE match/spectator chat screen side: left or right");
 REXCVAR_DEFINE_STRING(doa4_chat_open_key, "", "DOA4",
