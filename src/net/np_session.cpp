@@ -83,6 +83,7 @@
 #include "../doa4_update_notice.h"
 #include "../retail/rp_hash.h"
 #include "../retail/rp_switch.h"
+#include "../retail/rpo_chat_hooks.h"
 #include "../retail/rpo_rollback_runtime.h"
 #include "np_core.h"
 #include "np_start_rules.h"
@@ -3640,6 +3641,7 @@ REX_HOOK_RAW(sub_824F4498) {
   const bool rpo_rb_skip = rpo_rb_action == doa4::rpo::rollback::FrameHeadAction::kSkipRecordAndRp;
   if (!rpo_rb_skip) {
     doa4::rp::OnFrame(base);  // the retail proof (rp_switch.h): the log's 600-frame flush and the stand-in's step
+    doa4::rpo::chat::OnFrame(ctx, base);
     // The language code's frame step (doa4_language_hooks.h): every frame, in a session or not, before the frame's hash.
     doa4::language::OnFrame(base);
     doa4::age_sync::OnFrame(base);
