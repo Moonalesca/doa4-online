@@ -176,7 +176,7 @@ void OnFrame(PPCContext& ctx, uint8_t* base) {
 
   const mt::NetmatchView nm = mt::ReadNetmatch(base + kNetmatchAddr);
   const uint64_t local_id = ReadLocalXuid(base);
-  const bool is_fighter = (nm.state == 3u) && mt::FindLocal(nm, local_id).in_match;
+  const bool is_fighter = (nm.state == 3u) && mt::FindLocal(nm, local_id).is_member;
   const bool in_active_fight =
       is_fighter && (base[doa4::unlocked_fps::kSceneStateAddr] == doa4::unlocked_fps::kSceneFight);
 
@@ -199,7 +199,8 @@ void OnFrame(PPCContext& ctx, uint8_t* base) {
       }
     }
 
-    if (!st.outgoing.empty() && LoadU32(base, oc::kPendingFlagAddr) == 0u) {
+    if (oc::CanSubmitNativeChat(!st.outgoing.empty(), LoadU32(base, oc::kPendingFlagAddr),
+                                LoadU32(base, oc::kVerifyOpPtrAddr))) {
       to_send = std::move(st.outgoing.front());
       st.outgoing.pop_front();
     }

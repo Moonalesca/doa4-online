@@ -529,4 +529,97 @@ ChatLayout ComputeChatLayout(float vp_x, float vp_y, float vp_w, float vp_h, Cha
   return l;
 }
 
+bool CanSubmitNativeChat(bool has_outgoing, uint32_t pending_flag, uint32_t verify_op_ptr) {
+  return has_outgoing && pending_flag == 0u && verify_op_ptr != 0u;
+}
+
+void OpeningCharSuppressor::Disarm() {
+  armed_ = false;
+  match_any_printable_ = false;
+  expected_lower_ = 0;
+  armed_key_.clear();
+  armed_at_ms_ = 0;
+}
+
+void OpeningCharSuppressor::Arm(std::string_view key_name, int64_t now_ms) {
+  Disarm();
+  if (key_name.empty()) return;
+
+  // Single ASCII letter ("A".."Z") -> match case-insensitively.
+  if (key_name.size() == 1u) {
+    const unsigned char c = static_cast<unsigned char>(key_name[0]);
+    if (c >= 'A' && c <= 'Z') {
+      armed_ = true;
+      expected_lower_ = static_cast<uint32_t>(c - 'A' + 'a');
+      armed_key_ = std::string(key_name);
+      armed_at_ms_ = now_ms;
+      return;
+    }
+    if (c >= '0' && c <= '9') {
+      // Digit keys can produce shifted layout-dependent symbols if Shift is held; match single next char.
+      armed_ = true;
+      match_any_printable_ = true;
+      armed_key_ = std::string(key_name);
+      armed_at_ms_ = now_ms;
+      return;
+    }
+  }
+
+  if (key_name == "Space") {
+    armed_ = true;
+    expected_lower_ = static_cast<uint32_t>(' ');
+    armed_key_ = std::string(key_name);
+    armed_at_ms_ = now_ms;
+    return;
+  }
+
+  // Numpad printable digits ("Numpad0".."Numpad9").
+  if (key_name.size() == 7u && key_name.substr(0, 6) == "Numpad" &&
+      key_name[6] >= '0' && key_name[6] <= '9') {
+    armed_ = true;
+    expected_lower_ = static_cast<uint32_t>(key_name[6]);
+    armed_key_ = std::string(key_name);
+    armed_at_ms_ = now_ms;
+    return;
+  }
+
+  // Printable punctuation / OEM / numpad operator keys (layout-dependent character).
+  static constexpr std::array<std::string_view, 16> kPrintableOemKeys = {
+      "Backtick", "Minus",      "Plus",         "Comma",        "Period",       "Semicolon",
+      "Slash",    "Backslash",  "LBracket",     "RBracket",     "Quote",        "NumpadPlus",
+      "NumpadMinus", "NumpadStar", "NumpadSlash", "NumpadPeriod",
+  };
+  for (std::string_view k : kPrintableOemKeys) {
+    if (key_name == k) {
+      armed_ = true;
+      match_any_printable_ = true;
+      armed_key_ = std::string(key_name);
+      armed_at_ms_ = now_ms;
+      return;
+    }
+  }
+}
+
+void OpeningCharSuppressor::OnKeyDown(std::string_view key_name, bool repeat) {
+  if (!armed_) return;
+  if (!repeat && key_name != armed_key_) {
+    Disarm();
+  }
+}
+
+bool OpeningCharSuppressor::ConsumeChar(uint32_t codepoint, int64_t now_ms) {
+  if (!armed_) return false;
+  const bool expired = (now_ms - armed_at_ms_) > kWindowMs || now_ms < armed_at_ms_;
+  const bool match_any = match_any_printable_;
+  const uint32_t expected = expected_lower_;
+  Disarm();
+  if (expired) return false;
+  if (match_any) {
+    return codepoint >= 0x20u && codepoint != 0x7Fu;
+  }
+  uint32_t lower = codepoint;
+  if (lower >= 'A' && lower <= 'Z') lower = lower - 'A' + 'a';
+  return lower == expected;
+}
+
 }  // namespace doa4::online_chat

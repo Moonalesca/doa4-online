@@ -1068,6 +1068,15 @@ float MenuDialog::WidestRow() {
     w.push_back(button("Reset Free Camera controller"));
     w.push_back(button("Reset Free Camera keyboard"));
   }
+  // Online Chat section in Controls tab (includes Close chat's Esc shortcut button).
+  {
+    const float oc_col0 = display::MenuPx(kTableFirstColumnWidth, ImGui::GetFontSize());
+    w.push_back(oc_col0 + row({button(kHotkeyListenText), button("Esc"), button(kHotkeysClear)}) +
+                st.CellPadding.x * 4 + 1.0f);
+    w.push_back(oc_col0 + row({button("T (Auto - Keyboard mode)"), button(kHotkeysClear)}) +
+                st.CellPadding.x * 4 + 1.0f);
+    w.push_back(button("Reset chat keybinds"));
+  }
   // Hotkeys (P1.C3): each row as drawn (its label column, its key button with today's key or the listen text, Clear),
   // Reset hotkeys, and the red status line's K1 refusal and K5 reset note for the widest label of either table.
   {

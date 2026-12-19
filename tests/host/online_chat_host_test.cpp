@@ -490,6 +490,68 @@ void TestLayoutClearOfLifebarsAndPrompts() {
   }
 }
 
+void TestOpeningCharSuppressorAndPasteGuard() {
+  namespace oc = doa4::online_chat;
+
+  // Printable letter key ('T' in mnk_mode): drops 't' or 'T' once, even across a frame boundary.
+  oc::OpeningCharSuppressor sup;
+  sup.Arm("T", 1000);
+  CHECK(sup.ConsumeChar('t', 1033));    // frame boundary +33ms: caught and dropped once
+  CHECK(!sup.ConsumeChar('t', 1040));   // second 't' passes through
+
+  // Shift+T uppercase variant
+  sup.Arm("T", 2000);
+  CHECK(sup.ConsumeChar('T', 2010));
+  CHECK(!sup.ConsumeChar('T', 2015));
+
+  // Fast typing of a different letter right after 'T' must NOT be swallowed
+  sup.Arm("T", 3000);
+  CHECK(!sup.ConsumeChar('g', 3005));
+  CHECK(!sup.ConsumeChar('t', 3010));   // already disarmed after non-matching char
+
+  // Window expiry (250ms): if OS never emitted a kKeyChar, later 't' is NOT dropped
+  sup.Arm("T", 4000);
+  CHECK(!sup.ConsumeChar('t', 4300));
+
+  // Non-printable keys (Return, F8, Tab) do NOT arm suppression
+  sup.Arm("Return", 5000);
+  CHECK(!sup.ConsumeChar('g', 5005));
+  sup.Arm("F8", 5100);
+  CHECK(!sup.ConsumeChar('g', 5105));
+
+  // Punctuation / OEM key drops its single paired layout char, or disarms on another key-down
+  sup.Arm("Backtick", 6000);
+  CHECK(sup.ConsumeChar('`', 6010));
+  CHECK(!sup.ConsumeChar('g', 6012));
+
+  sup.Arm("Semicolon", 7000);
+  sup.OnKeyDown("G", false);
+  CHECK(!sup.ConsumeChar('g', 7005));
+
+  // Disarm on close clears any pending suppression
+  sup.Arm("T", 8000);
+  sup.Disarm();
+  CHECK(!sup.ConsumeChar('t', 8005));
+
+  // Native chat send readiness requires outgoing message, pending == 0, AND non-null StringVerifyOp*
+  CHECK(!oc::CanSubmitNativeChat(false, 0u, 0x82001000u));
+  CHECK(!oc::CanSubmitNativeChat(true, 1u, 0x82001000u));
+  CHECK(!oc::CanSubmitNativeChat(true, 0u, 0u));
+  CHECK(oc::CanSubmitNativeChat(true, 0u, 0x82001000u));
+
+  // Paste clamping: 100 ASCII chars and 80 Japanese chars clamp to exactly 63 UTF-16 units
+  const std::string paste_ascii(100, 'a');
+  const std::string clamped_ascii = oc::ClampUtf8ToUtf16Units(paste_ascii, oc::kMaxMessageUnits);
+  CHECK(clamped_ascii.size() == 63u);
+  CHECK(oc::CountUtf16Units(clamped_ascii) == 63u);
+
+  std::string paste_jp;
+  for (int i = 0; i < 80; ++i) paste_jp += "\xE3\x81\x82";  // 80 × 'あ' (240 UTF-8 bytes)
+  const std::string clamped_jp = oc::ClampUtf8ToUtf16Units(paste_jp, oc::kMaxMessageUnits);
+  CHECK(oc::CountUtf16Units(clamped_jp) == 63u);
+  CHECK(clamped_jp.size() == 63u * 3u);
+}
+
 }  // namespace
 
 int main() {
@@ -501,6 +563,7 @@ int main() {
   TestVisibilitySpectatorIdleFadeAndWake();
   TestFightPadInputThresholds();
   TestLayoutClearOfLifebarsAndPrompts();
+  TestOpeningCharSuppressorAndPasteGuard();
   if (g_failures != 0) {
     std::fprintf(stderr, "FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

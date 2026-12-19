@@ -55,15 +55,15 @@ class ChatOverlayDialog : public doa4::ui::ImGuiDialog {
   void OnDraw(ImGuiIO& io) override;
 
  private:
-  static int InputCharFilter(ImGuiInputTextCallbackData* data);
+  static int InputTextCallback(ImGuiInputTextCallbackData* data);
 
   std::function<ChatOverlayState()> poll_;
   std::function<void(std::string)> on_submit_;
   std::function<void()> on_close_;
 
-  char draft_[256] = {};
+  char draft_[512] = {};
   bool focus_next_frame_ = false;
-  bool drop_opening_char_ = false;
+  bool just_opened_ = false;
   bool was_typing_ = false;
   uint64_t last_scrolled_seq_ = 0;
 };

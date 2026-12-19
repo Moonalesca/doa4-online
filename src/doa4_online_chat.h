@@ -189,4 +189,27 @@ struct ChatLayout {
 
 ChatLayout ComputeChatLayout(float vp_x, float vp_y, float vp_w, float vp_h, ChatPosition pos);
 
+// True only when an outgoing message can safely be submitted to sub_8243D228
+// (no XStringVerify in flight and DAT_833FBE00 StringVerifyOp* is non-null).
+bool CanSubmitNativeChat(bool has_outgoing, uint32_t pending_flag, uint32_t verify_op_ptr);
+
+// Suppresses the single paired kKeyChar emitted by a printable Open chat key (e.g. 't' in
+// Keyboard-as-controller mode) without dropping fast subsequent typing or leaking across frames.
+class OpeningCharSuppressor {
+ public:
+  static constexpr int64_t kWindowMs = 250;
+
+  void Arm(std::string_view key_name, int64_t now_ms);
+  void OnKeyDown(std::string_view key_name, bool repeat);
+  bool ConsumeChar(uint32_t codepoint, int64_t now_ms);
+  void Disarm();
+
+ private:
+  bool armed_ = false;
+  bool match_any_printable_ = false;
+  uint32_t expected_lower_ = 0;
+  std::string armed_key_;
+  int64_t armed_at_ms_ = 0;
+};
+
 }  // namespace doa4::online_chat

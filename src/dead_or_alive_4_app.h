@@ -298,8 +298,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       const rex::VirtualKey vk = rex::ParseVirtualKey(name);
       return vk != rex::VirtualKey::kNone && vk == e.key;
     };
-    // Online match/spectator chat: Close chat key closes typing immediately without firing Escape/global hotkeys.
+    // Online match/spectator chat: Close chat key closes typing immediately without firing Escape/global hotkeys,
+    // and opening printable key's paired kKeyChar (e.g. 't' in mnk_mode) is intercepted before ImGui sees it.
     if (chat_typing_.load(std::memory_order_acquire)) {
+      if (e.type == rex::InputEvent::Type::kKeyChar) {
+        if (chat_opening_char_.ConsumeChar(e.character, int64_t(ReadyNowMs()))) {
+          e.handled = true;
+        }
+        return;
+      }
       if (e.type == rex::InputEvent::Type::kKeyDown) {
         const std::string close_key = oc::ResolveCloseChatKey(rex::cvar::Query<std::string>("doa4_chat_close_key"));
         if (!close_key.empty() && is_event_key(close_key)) {
@@ -307,6 +314,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
           CloseOnlineChatTyping();
           return;
         }
+        chat_opening_char_.OnKeyDown(rex::VirtualKeyToString(e.key), e.repeat);
       }
       return;
     }
@@ -323,7 +331,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
               oc::ResolveOpenChatKey(rex::cvar::Query<std::string>("doa4_chat_open_key"), CachedMnkMode());
           if (!open_key.empty() && is_event_key(open_key)) {
             e.handled = true;
-            OpenOnlineChatTyping();
+            OpenOnlineChatTyping(open_key);
             return;
           }
         }
@@ -3664,7 +3672,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (snap.in_active_fight && !typing && chat_fighter_peek_active_) {
       if (rex::hid::IInputSystem* input = Input()) {
         if (const auto reading = input->GetState(0)) {
-          const auto& gp = reading->gamepad;
+          const auto& gp = reading->state;
           had_fight_input = oc::HasFightPadInput(gp.buttons, gp.left_trigger, gp.right_trigger, gp.thumb_lx,
                                                  gp.thumb_ly, gp.thumb_rx, gp.thumb_ry);
         }
@@ -3708,6 +3716,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                                    [this] {
                                      // Deferred so we never mutate ImGuiHost::dialogs_ inside OnDraw.
                                      if (chat_typing_.exchange(false, std::memory_order_acq_rel)) {
+                                       chat_opening_char_.Disarm();
                                        if (rex::netplay::IHidTitleControl* hid = HidControl()) hid->HoldKeysDownNow();
                                        PostToUI([this] {
                                          if (!chat_typing_.load(std::memory_order_acquire)) {
@@ -3720,8 +3729,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
   }
 
-  void OpenOnlineChatTyping() {
+  void OpenOnlineChatTyping(std::string_view open_key) {
     if (!HasUIWindow() || chat_typing_.load(std::memory_order_acquire)) return;
+    chat_opening_char_.Arm(open_key, int64_t(ReadyNowMs()));
     chat_typing_.store(true, std::memory_order_release);
     EnsureChatOverlayAttached();
     if (chat_overlay_) chat_overlay_->BeginTyping();
@@ -3733,6 +3743,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   }
 
   void CloseOnlineChatTyping() {
+    chat_opening_char_.Disarm();
     const bool was_typing = chat_typing_.exchange(false, std::memory_order_acq_rel);
     if (chat_overlay_) chat_overlay_->EndTyping();
     if (was_typing) {
@@ -3975,6 +3986,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   std::atomic<bool> chat_typing_{false};
   bool chat_fighter_peek_active_ = false;
   doa4::online_chat::ChatVisibilityState chat_vis_;
+  doa4::online_chat::OpeningCharSuppressor chat_opening_char_;
   bool freecam_was_active_ = false;
   bool freecam_rmb_down_ = false;
   bool freecam_has_mouse_pos_ = false;

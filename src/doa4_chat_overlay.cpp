@@ -253,26 +253,34 @@ ChatOverlayDialog::ChatOverlayDialog(rex::ui::IUISystem* ui, std::function<ChatO
 void ChatOverlayDialog::BeginTyping() {
   draft_[0] = '\0';
   focus_next_frame_ = true;
-  drop_opening_char_ = true;
+  just_opened_ = true;
 }
 
 void ChatOverlayDialog::EndTyping() {
   draft_[0] = '\0';
   focus_next_frame_ = false;
-  drop_opening_char_ = false;
+  just_opened_ = false;
 }
 
-int ChatOverlayDialog::InputCharFilter(ImGuiInputTextCallbackData* data) {
-  auto* self = static_cast<ChatOverlayDialog*>(data->UserData);
-  if (!self) return 0;
-  // Drop the opening key's WM_CHAR / TEXTINPUT event on the opening frame (e.g. 't' in mnk_mode).
-  if (self->drop_opening_char_) return 1;
-  if (data->EventChar == 0) return 0;
-  // Disallow control characters and enforce DOA4's native 63 UTF-16 code-unit limit.
-  if (data->EventChar < 0x20u || data->EventChar == 0x7Fu) return 1;
-  const size_t current_units = online_chat::CountUtf16Units(self->draft_);
-  const size_t char_units = (data->EventChar >= 0x10000u) ? 2u : 1u;
-  if (current_units + char_units > online_chat::kMaxMessageUnits) return 1;
+int ChatOverlayDialog::InputTextCallback(ImGuiInputTextCallbackData* data) {
+  if (!data) return 0;
+  if (data->EventFlag == ImGuiInputTextFlags_CallbackCharFilter) {
+    if (data->EventChar == 0) return 0;
+    // Disallow control characters; UTF-16 length clamping is handled in CallbackEdit so
+    // Ctrl+V paste and replacing a selection at 63/63 both behave accurately.
+    if (data->EventChar < 0x20u || data->EventChar == 0x7Fu) return 1;
+    return 0;
+  }
+  if (data->EventFlag == ImGuiInputTextFlags_CallbackEdit) {
+    const std::string_view cur(data->Buf, static_cast<size_t>(std::max(0, data->BufTextLen)));
+    if (online_chat::CountUtf16Units(cur) > online_chat::kMaxMessageUnits) {
+      const std::string clamped = online_chat::ClampUtf8ToUtf16Units(cur, online_chat::kMaxMessageUnits);
+      const int clamped_len = static_cast<int>(clamped.size());
+      if (clamped_len < data->BufTextLen) {
+        data->DeleteChars(clamped_len, data->BufTextLen - clamped_len);
+      }
+    }
+  }
   return 0;
 }
 
@@ -443,8 +451,9 @@ void ChatOverlayDialog::OnDraw(ImGuiIO& io) {
 
       const bool submitted = ImGui::InputText(
           "##doa4_chat_input", draft_, sizeof(draft_),
-          ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackCharFilter,
-          &ChatOverlayDialog::InputCharFilter, this);
+          ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackCharFilter |
+              ImGuiInputTextFlags_CallbackEdit,
+          &ChatOverlayDialog::InputTextCallback, this);
 
       ImGui::PopStyleVar(3);
       ImGui::PopStyleColor(5);
@@ -455,15 +464,15 @@ void ChatOverlayDialog::OnDraw(ImGuiIO& io) {
                              wp.y + row_y + std::round((layout.font_size + 8.0f - layout.header_font_size) * 0.5f));
       DrawShadowText(dl, font, layout.header_font_size, count_pos, count_col, 1.0f, count_buf);
 
-      // Opening frame complete: subsequent frames accept typed characters normally.
-      const bool just_opened = drop_opening_char_;
-      drop_opening_char_ = false;
+      // Opening frame complete: prevent Enter from instant-submitting on the exact frame chat opens.
+      const bool just_opened = just_opened_;
+      just_opened_ = false;
 
       // Also honor Enter if the user scrolled the log (temporarily unfocusing InputText).
       const bool fallback_enter = !submitted && !just_opened &&
                                   (ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
                                    ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false));
-      if (submitted || fallback_enter) {
+      if ((submitted && !just_opened) || fallback_enter) {
         std::string msg = online_chat::PrepareOutgoingMessage(draft_);
         draft_[0] = '\0';
         if (!msg.empty() && on_submit_) {
