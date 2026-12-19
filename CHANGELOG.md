@@ -3,6 +3,8 @@
 ## 0.4.39 (2026-12-18)
 
 > [!NOTE]
+> **Linux DOA2U & DOA3 costume importing is now supported!** Linux players can now import DOA2U and DOA3 costumes directly in-game under `Esc -> Extras -> Imported costumes`.
+>
 > **Costume re-import guide for the latest character/costume models (`Esc -> Extras -> Imported costumes`):**
 > - **Re-import DOA3 costumes** to get updated models for **Kasumi** (COS 1-2: weapon & sheath physics), **Ayane** (COS 1-5: neck transition), **Bass** (COS 2 / `bas01`: head alignment), and **Ein, Christie, Hayate, and Ryu Hayabusa** (`kte00`-`kte02`, `gok00`-`gok04`, `nin00`-`nin03`, `ryu03`: two-layer hair flicker fix).
 > - **Re-import DOAX2 swimsuits** to get the updated **Kokoro fur bikini** (`vco_cs_i`: floating ears fix).
