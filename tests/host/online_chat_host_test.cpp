@@ -1,0 +1,507 @@
+// Host unit tests for doa4_online_chat (pure core: UTF-8/BE UTF-16, ring decode,
+// rollback snapshot preservation, keybind resolution/validation, visibility/auto-hide/fade,
+// pad fight-input detection, and 16:9 HUD layout).
+
+#include "../../src/doa4_online_chat.h"
+
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(expr)                                                                             \
+  do {                                                                                          \
+    if (!(expr)) {                                                                              \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr);                      \
+      ++g_failures;                                                                             \
+    }                                                                                           \
+  } while (0)
+
+#define CHECK_NEAR(a, b, eps)                                                                   \
+  do {                                                                                          \
+    const double _a = double(a);                                                                \
+    const double _b = double(b);                                                                \
+    if (std::fabs(_a - _b) > double(eps)) {                                                     \
+      std::fprintf(stderr, "FAIL %s:%d: %s (got %.4f, expected %.4f)\n", __FILE__, __LINE__,    \
+                   #a " ~= " #b, _a, _b);                                                       \
+      ++g_failures;                                                                             \
+    }                                                                                           \
+  } while (0)
+
+void PutBe16(uint8_t* p, uint16_t v) {
+  p[0] = uint8_t(v >> 8);
+  p[1] = uint8_t(v);
+}
+void PutBe32(uint8_t* p, uint32_t v) {
+  p[0] = uint8_t(v >> 24);
+  p[1] = uint8_t(v >> 16);
+  p[2] = uint8_t(v >> 8);
+  p[3] = uint8_t(v);
+}
+void PutBe64(uint8_t* p, uint64_t v) {
+  for (int i = 0; i < 8; ++i) p[i] = uint8_t(v >> (56 - 8 * i));
+}
+
+void WriteRingEntry(std::array<uint8_t, doa4::online_chat::kRingBytes>& ring, size_t slot, uint64_t xuid,
+                    uint16_t type_chan, const char* sender, const std::string& utf8_text) {
+  uint8_t* e = ring.data() + slot * doa4::online_chat::kRingEntrySize;
+  std::memset(e, 0, doa4::online_chat::kRingEntrySize);
+  PutBe64(e + 0x00, xuid);
+  PutBe32(e + 0x08, 0xF0u);
+  PutBe16(e + 0x0C, type_chan);
+  doa4::online_chat::EncodeUtf8ToBeUtf16(utf8_text, e + 0x0E, doa4::online_chat::kMaxMessageUnits);
+  const size_t slen = std::min<size_t>(std::strlen(sender), doa4::online_chat::kMaxSenderBytes);
+  std::memcpy(e + 0x8E, sender, slen);
+  e[0x8E + slen] = '\0';
+}
+
+void TestUtf8Utf16RoundtripAndClamping() {
+  namespace oc = doa4::online_chat;
+
+  // ASCII roundtrip
+  std::array<uint8_t, 128> buf{};
+  const size_t n1 = oc::EncodeUtf8ToBeUtf16("Hello DOA4!", buf.data());
+  CHECK(n1 == 11);
+  CHECK(buf[0] == 0x00 && buf[1] == 'H');
+  CHECK(buf[22] == 0x00 && buf[23] == 0x00);
+  CHECK(oc::DecodeBeUtf16ToUtf8(buf) == "Hello DOA4!");
+
+  // Japanese CJK roundtrip (3-byte UTF-8 -> 1 UTF-16 code unit each)
+  const std::string jp = "\xE3\x81\x93\xE3\x82\x93\xE3\x81\xAB\xE3\x81\xA1\xE3\x81\xAF";  // こんにちは (5 chars)
+  CHECK(oc::CountUtf16Units(jp) == 5);
+  const size_t n2 = oc::EncodeUtf8ToBeUtf16(jp, buf.data());
+  CHECK(n2 == 5);
+  CHECK(oc::DecodeBeUtf16ToUtf8(buf) == jp);
+
+  // 4-byte emoji (U+1F525 = 2 UTF-16 code units = surrogate pair) at boundary 62 + 2 = 64 > 63
+  const std::string fire = "\xF0\x9F\x94\xA5";
+  CHECK(oc::CountUtf16Units(fire) == 2);
+  const std::string border = std::string(62, 'a') + fire;
+  const std::string clamped = oc::ClampUtf8ToUtf16Units(border, 63);
+  CHECK(clamped == std::string(62, 'a'));  // must not split surrogate pair
+  CHECK(oc::CountUtf16Units(clamped) == 62);
+
+  // 61 + emoji = 63 fits completely
+  const std::string fits = std::string(61, 'b') + fire;
+  const std::string clamped_fit = oc::ClampUtf8ToUtf16Units(fits, 63);
+  CHECK(clamped_fit == fits);
+  CHECK(oc::CountUtf16Units(clamped_fit) == 63);
+  const size_t n3 = oc::EncodeUtf8ToBeUtf16(fits, buf.data());
+  CHECK(n3 == 63);
+  CHECK(buf[126] == 0x00 && buf[127] == 0x00);
+  CHECK(oc::DecodeBeUtf16ToUtf8(buf) == fits);
+
+  // PrepareOutgoingMessage: trims outer whitespace/control, rejects whitespace-only
+  CHECK(oc::PrepareOutgoingMessage("").empty());
+  CHECK(oc::PrepareOutgoingMessage("   \t\r\n  ").empty());
+  CHECK(oc::PrepareOutgoingMessage("  gg wp! \n") == "gg wp!");
+  CHECK(oc::PrepareOutgoingMessage("  " + std::string(70, 'x') + "  ") == std::string(63, 'x'));
+}
+
+void TestRingDecodeOrderWrapAndCorruptGuards() {
+  namespace oc = doa4::online_chat;
+  std::array<uint8_t, oc::kRingBytes> ring{};
+
+  // Empty & uninitialized
+  CHECK(oc::ReadChatRing(ring, 0u, oc::kRingBase).empty());
+  CHECK(oc::ReadChatRing(ring, oc::kRingBase, oc::kRingBase).empty());
+
+  // Corrupt / unaligned / out-of-range pointers must return empty without looping
+  CHECK(oc::ReadChatRing(ring, oc::kRingBase - 0xA0u, oc::kRingBase).empty());
+  CHECK(oc::ReadChatRing(ring, oc::kRingEnd, oc::kRingBase).empty());
+  CHECK(oc::ReadChatRing(ring, oc::kRingBase + 4u, oc::kRingBase).empty());
+  CHECK(oc::ReadChatRing(ring, oc::kRingBase + 0xA0u, oc::kRingBase + 3u).empty());
+
+  // 3 messages (slots 1, 2, 3; tail = slot 0, head = slot 3)
+  WriteRingEntry(ring, 1, 1001, 0, "Alice", "first");
+  WriteRingEntry(ring, 2, 1002, 0, "Bob", "gg");
+  WriteRingEntry(ring, 3, 1002, 0, "Bob", "gg");  // duplicate identical text
+  const auto msgs = oc::ReadChatRing(ring, oc::kRingBase + 3u * oc::kRingEntrySize, oc::kRingBase);
+  CHECK(msgs.size() == 3);
+  CHECK(msgs[0].sender == "Alice" && msgs[0].text == "first");
+  CHECK(msgs[1].sender == "Bob" && msgs[1].text == "gg");
+  CHECK(msgs[2].sender == "Bob" && msgs[2].text == "gg");
+
+  // Full wrap across kRingEnd: tail = slot 30, head = slot 1 -> slots 31, 0, 1 (3 entries)
+  ring.fill(0);
+  WriteRingEntry(ring, 31, 2001, 0, "P1", "wrap-1");
+  WriteRingEntry(ring, 0, 2002, 0, "P2", "wrap-2");
+  WriteRingEntry(ring, 1, 2003, 0, "P3", "wrap-3");
+  const auto wrapped =
+      oc::ReadChatRing(ring, oc::kRingBase + 1u * oc::kRingEntrySize, oc::kRingBase + 30u * oc::kRingEntrySize);
+  CHECK(wrapped.size() == 3);
+  CHECK(wrapped[0].sender == "P1" && wrapped[0].text == "wrap-1");
+  CHECK(wrapped[1].sender == "P2" && wrapped[1].text == "wrap-2");
+  CHECK(wrapped[2].sender == "P3" && wrapped[2].text == "wrap-3");
+
+  // 31 entries (maximum non-empty ring when head != tail: tail=5, head=4)
+  ring.fill(0);
+  for (uint32_t i = 0; i < 31; ++i) {
+    const uint32_t slot = (6u + i) % 32u;
+    WriteRingEntry(ring, slot, 3000u + i, 0, "U", "m" + std::to_string(i));
+  }
+  const auto full =
+      oc::ReadChatRing(ring, oc::kRingBase + 4u * oc::kRingEntrySize, oc::kRingBase + 5u * oc::kRingEntrySize);
+  CHECK(full.size() == 31);
+  CHECK(full.front().text == "m0");
+  CHECK(full.back().text == "m30");
+}
+
+void TestRollbackSnapshotRoundtrip() {
+  namespace oc = doa4::online_chat;
+  std::map<uint32_t, std::vector<uint8_t>> mem;
+  constexpr uint32_t kOpAddr = 0x83601000u;
+  constexpr uint32_t kRes0Addr = 0x83601200u;
+  constexpr uint32_t kRes1Addr = 0x83601220u;
+
+  auto& state_buf = mem[oc::kChatStateBase];
+  state_buf.assign(oc::kChatStateBytes, 0);
+  // Populate a ring entry, head/tail, pending flag = 1, pending text, and op ptr
+  std::array<uint8_t, oc::kRingBytes> ring{};
+  WriteRingEntry(ring, 1, 0xCAFEBABEu, 0, "Kasumi", "nice combo");
+  std::memcpy(state_buf.data(), ring.data(), oc::kRingBytes);
+  PutBe32(state_buf.data() + (oc::kRingHeadAddr - oc::kChatStateBase), oc::kRingBase + oc::kRingEntrySize);
+  PutBe32(state_buf.data() + (oc::kRingTailAddr - oc::kChatStateBase), oc::kRingBase);
+  PutBe32(state_buf.data() + (oc::kPendingFlagAddr - oc::kChatStateBase), 1u);
+  PutBe32(state_buf.data() + (oc::kVerifyOpPtrAddr - oc::kChatStateBase), kOpAddr);
+
+  auto& op_buf = mem[kOpAddr];
+  op_buf.assign(oc::kVerifyOpBytes, 0x5Au);
+  PutBe32(op_buf.data() + oc::kVerifyResultOff0, kRes0Addr);
+  PutBe32(op_buf.data() + oc::kVerifyResultOff1, kRes1Addr);
+  mem[kRes0Addr].assign(oc::kVerifyResultBytes, 0xA1u);
+  mem[kRes1Addr].assign(oc::kVerifyResultBytes, 0xB2u);
+
+  const auto read_fn = [&](uint32_t addr, uint8_t* out, uint32_t len) -> bool {
+    auto it = mem.find(addr);
+    if (it == mem.end() || it->second.size() < len) return false;
+    std::memcpy(out, it->second.data(), len);
+    return true;
+  };
+  const auto write_fn = [&](uint32_t addr, const uint8_t* in, uint32_t len) -> bool {
+    auto it = mem.find(addr);
+    if (it == mem.end() || it->second.size() < len) return false;
+    std::memcpy(it->second.data(), in, len);
+    return true;
+  };
+
+  const oc::ChatRollbackSnapshot snap = oc::CaptureRollbackSnapshot(read_fn);
+  CHECK(snap.valid);
+  CHECK(snap.has_op && snap.op_addr == kOpAddr);
+  CHECK(snap.has_res[0] && snap.res_addr[0] == kRes0Addr);
+  CHECK(snap.has_res[1] && snap.res_addr[1] == kRes1Addr);
+
+  // Simulate rollback rewinding all of those buffers to stale zeroes
+  std::fill(mem[oc::kChatStateBase].begin(), mem[oc::kChatStateBase].end(), 0u);
+  std::fill(mem[kOpAddr].begin(), mem[kOpAddr].end(), 0u);
+  std::fill(mem[kRes0Addr].begin(), mem[kRes0Addr].end(), 0u);
+  std::fill(mem[kRes1Addr].begin(), mem[kRes1Addr].end(), 0u);
+
+  oc::RestoreRollbackSnapshot(snap, write_fn);
+
+  // Verify exact restoration of ring, pending flag, op, and result buffers
+  const uint32_t head = (uint32_t(mem[oc::kChatStateBase][0x1400]) << 24) |
+                        (uint32_t(mem[oc::kChatStateBase][0x1401]) << 16) |
+                        (uint32_t(mem[oc::kChatStateBase][0x1402]) << 8) |
+                        uint32_t(mem[oc::kChatStateBase][0x1403]);
+  const uint32_t pending = (uint32_t(mem[oc::kChatStateBase][0x1410]) << 24) |
+                           (uint32_t(mem[oc::kChatStateBase][0x1411]) << 16) |
+                           (uint32_t(mem[oc::kChatStateBase][0x1412]) << 8) |
+                           uint32_t(mem[oc::kChatStateBase][0x1413]);
+  CHECK(head == oc::kRingBase + oc::kRingEntrySize);
+  CHECK(pending == 1u);
+  CHECK(mem[kOpAddr][0] == 0x5Au);
+  CHECK(mem[kRes0Addr][0] == 0xA1u);
+  CHECK(mem[kRes1Addr][0] == 0xB2u);
+  const auto restored_msgs = oc::ReadChatRing(
+      std::span<const uint8_t>(mem[oc::kChatStateBase].data(), oc::kRingBytes), head, oc::kRingBase);
+  CHECK(restored_msgs.size() == 1 && restored_msgs[0].sender == "Kasumi" &&
+        restored_msgs[0].text == "nice combo");
+}
+
+void TestKeybindResolutionAndValidation() {
+  namespace oc = doa4::online_chat;
+
+  CHECK(oc::ResolveOpenChatKey("", false) == "Return");
+  CHECK(oc::ResolveOpenChatKey("", true) == "T");
+  CHECK(oc::ResolveOpenChatKey("F2", false) == "F2");
+  CHECK(oc::ResolveOpenChatKey("F2", true) == "F2");
+  CHECK(oc::ResolveOpenChatKey("none", false).empty());
+  CHECK(oc::ResolveOpenChatKey("none", true).empty());
+
+  CHECK(oc::ResolveCloseChatKey("") == "Escape");
+  CHECK(oc::ResolveCloseChatKey("Escape") == "Escape");
+  CHECK(oc::ResolveCloseChatKey("F2") == "F2");
+  CHECK(oc::ResolveCloseChatKey("none").empty());
+
+  CHECK(oc::OpenChatDisplayLabel("", false) == "Return (Auto)");
+  CHECK(oc::OpenChatDisplayLabel("", true) == "T (Auto - Keyboard mode)");
+  CHECK(oc::OpenChatDisplayLabel("F2", true) == "F2");
+  CHECK(oc::OpenChatDisplayLabel("none", false) == "(none)");
+
+  const std::vector<std::pair<std::string, std::string>> globals = {
+      {"Open / close this menu", "Escape"},
+      {"Fullscreen / windowed", "F11"},
+      {"Take a photo", "F12"},
+  };
+
+  CHECK(!oc::ValidateOpenChatKey("LMB", "Escape", globals).ok);
+  CHECK(!oc::ValidateOpenChatKey("Escape", "Escape", globals).ok);
+  CHECK(!oc::ValidateOpenChatKey("F11", "Escape", globals).ok);
+  CHECK(!oc::ValidateOpenChatKey("F2", "F2", globals).ok);
+  CHECK(oc::ValidateOpenChatKey("Return", "Escape", globals).ok);
+  CHECK(oc::ValidateOpenChatKey("T", "Escape", globals).ok);
+  CHECK(oc::ValidateOpenChatKey("F2", "Escape", globals).ok);
+
+  CHECK(oc::ValidateCloseChatKey("Escape", "Return").ok);
+  CHECK(oc::ValidateCloseChatKey("Tab", "Return").ok);
+  CHECK(oc::ValidateCloseChatKey("F2", "Return").ok);
+  CHECK(oc::ValidateCloseChatKey("Pause", "Return").ok);
+  CHECK(oc::ValidateCloseChatKey("End", "Return").ok);
+  CHECK(!oc::ValidateCloseChatKey("Return", "T").ok);
+  CHECK(!oc::ValidateCloseChatKey("NumpadEnter", "T").ok);
+  CHECK(!oc::ValidateCloseChatKey("T", "Return").ok);
+  CHECK(!oc::ValidateCloseChatKey("A", "Return").ok);
+  CHECK(!oc::ValidateCloseChatKey("1", "Return").ok);
+  CHECK(!oc::ValidateCloseChatKey("Space", "Return").ok);
+  CHECK(!oc::ValidateCloseChatKey("Backspace", "Return").ok);
+  CHECK(!oc::ValidateCloseChatKey("Left", "Return").ok);
+  CHECK(!oc::ValidateCloseChatKey("LMB", "Return").ok);
+  CHECK(!oc::ValidateCloseChatKey("F2", "F2").ok);
+
+  CHECK(oc::ParseChatPosition("right") == oc::ChatPosition::kRight);
+  CHECK(oc::ParseChatPosition("left") == oc::ChatPosition::kLeft);
+  CHECK(oc::ParseChatPosition("invalid") == oc::ChatPosition::kLeft);
+  CHECK(std::string(oc::ChatPositionValue(oc::ChatPosition::kLeft)) == "left");
+  CHECK(std::string(oc::ChatPositionValue(oc::ChatPosition::kRight)) == "right");
+}
+
+void TestVisibilityFighterAutoHideAndGrace() {
+  namespace oc = doa4::online_chat;
+  oc::ChatVisibilityState vis;
+
+  // Fighter in active fight, always_show = false: hidden initially
+  oc::VisibilityInputs in;
+  in.now_ms = 1000;
+  in.in_room = true;
+  in.in_lobby_scene = false;
+  in.in_active_fight = true;
+  in.always_show = false;
+  in.typing = false;
+  in.latest_message_seq = 1;
+  in.has_messages = true;
+  auto out = vis.Step(in);
+  CHECK(out.eligible);
+  CHECK(!out.visible);
+  CHECK_NEAR(out.alpha, 0.0f, 0.001f);
+
+  // Incoming message while fighting does NOT pop up chat
+  in.now_ms = 2000;
+  in.latest_message_seq = 2;
+  out = vis.Step(in);
+  CHECK(!out.visible);
+  CHECK_NEAR(out.alpha, 0.0f, 0.001f);
+
+  // Fighter presses Open Chat: pops up immediately at full opacity
+  in.now_ms = 3000;
+  in.typing = true;
+  out = vis.Step(in);
+  CHECK(out.visible);
+  CHECK_NEAR(out.alpha, 1.0f, 0.001f);
+
+  // Fighter closes/sends chat at t=4000 -> enters peek + 150ms release grace
+  in.now_ms = 4000;
+  in.typing = false;
+  in.had_fight_input = true;  // release-key bounce during grace window must NOT hide
+  out = vis.Step(in);
+  CHECK(out.visible);
+  CHECK(out.fighter_peek_active);
+  CHECK(out.in_fighter_grace);
+  CHECK_NEAR(out.alpha, 1.0f, 0.001f);
+
+  // Still in grace at +100ms
+  in.now_ms = 4100;
+  in.had_fight_input = true;
+  out = vis.Step(in);
+  CHECK(out.visible);
+  CHECK(out.in_fighter_grace);
+  CHECK_NEAR(out.alpha, 1.0f, 0.001f);
+
+  // After grace (+200ms), real fight input triggers 250ms fade-out
+  in.now_ms = 4200;
+  in.had_fight_input = true;
+  out = vis.Step(in);
+  CHECK(out.visible);
+  CHECK(!out.in_fighter_grace);
+  CHECK_NEAR(out.alpha, 1.0f, 0.01f);
+
+  in.now_ms = 4325;  // halfway through 250ms fade
+  in.had_fight_input = false;
+  out = vis.Step(in);
+  CHECK(out.visible);
+  CHECK_NEAR(out.alpha, 0.5f, 0.02f);
+
+  in.now_ms = 4450;  // fade complete
+  out = vis.Step(in);
+  CHECK(!out.visible);
+  CHECK_NEAR(out.alpha, 0.0f, 0.001f);
+
+  // Fallback hold without fight input: holds 4000ms then fades out
+  in.now_ms = 5000;
+  in.typing = true;
+  vis.Step(in);
+  in.now_ms = 5500;
+  in.typing = false;
+  in.had_fight_input = false;
+  out = vis.Step(in);
+  CHECK(out.visible && out.fighter_peek_active);
+  in.now_ms = 9400;  // 3900ms after close: still visible
+  out = vis.Step(in);
+  CHECK(out.visible);
+  CHECK_NEAR(out.alpha, 1.0f, 0.01f);
+  in.now_ms = 9750;  // 4250ms after close (4000 hold + 250 fade): hidden
+  out = vis.Step(in);
+  CHECK(!out.visible);
+
+  // always_show = true keeps chat at 1.0 even while fighting
+  in.now_ms = 10000;
+  in.always_show = true;
+  out = vis.Step(in);
+  CHECK(out.visible);
+  CHECK_NEAR(out.alpha, 1.0f, 0.001f);
+}
+
+void TestVisibilitySpectatorIdleFadeAndWake() {
+  namespace oc = doa4::online_chat;
+  oc::ChatVisibilityState vis;
+
+  // Enter non-lobby spectator screen with existing messages -> wakes & fades in over 150ms
+  oc::VisibilityInputs in;
+  in.now_ms = 1000;
+  in.in_room = true;
+  in.in_lobby_scene = false;
+  in.in_active_fight = false;
+  in.always_show = false;
+  in.typing = false;
+  in.latest_message_seq = 5;
+  in.has_messages = true;
+  auto out = vis.Step(in);
+  CHECK(out.eligible);
+  CHECK(out.visible);
+
+  in.now_ms = 1150;  // fade-in complete
+  out = vis.Step(in);
+  CHECK(out.visible);
+  CHECK_NEAR(out.alpha, 1.0f, 0.01f);
+
+  // Still visible at 7900ms after wake (1000 + 7900 = 8900)
+  in.now_ms = 8900;
+  out = vis.Step(in);
+  CHECK(out.visible);
+  CHECK_NEAR(out.alpha, 1.0f, 0.01f);
+
+  // Halfway through 600ms idle fade-out (1000 + 8000 + 300 = 9300)
+  in.now_ms = 9300;
+  out = vis.Step(in);
+  CHECK(out.visible);
+  CHECK_NEAR(out.alpha, 0.5f, 0.02f);
+
+  // Fully faded at 9600
+  in.now_ms = 9600;
+  out = vis.Step(in);
+  CHECK(!out.visible);
+  CHECK_NEAR(out.alpha, 0.0f, 0.001f);
+
+  // New message (even identical text -> seq increments) wakes chat back up
+  in.now_ms = 12000;
+  in.latest_message_seq = 6;
+  out = vis.Step(in);
+  CHECK(out.visible);
+  in.now_ms = 12150;
+  out = vis.Step(in);
+  CHECK(out.visible);
+  CHECK_NEAR(out.alpha, 1.0f, 0.01f);
+
+  // always_show = true never fades out on idle
+  in.always_show = true;
+  in.now_ms = 50000;
+  out = vis.Step(in);
+  CHECK(out.visible);
+  CHECK_NEAR(out.alpha, 1.0f, 0.001f);
+
+  // Returning to 3D lobby hides & resets immediately
+  in.in_lobby_scene = true;
+  in.now_ms = 51000;
+  out = vis.Step(in);
+  CHECK(!out.eligible);
+  CHECK(!out.visible);
+  CHECK_NEAR(out.alpha, 0.0f, 0.001f);
+}
+
+void TestFightPadInputThresholds() {
+  namespace oc = doa4::online_chat;
+  CHECK(!oc::HasFightPadInput(0, 0, 0, 0, 0, 0, 0));
+  CHECK(!oc::HasFightPadInput(0, 30, 30, 8000, -8000, 8000, -8000));
+  CHECK(oc::HasFightPadInput(0x1000, 0, 0, 0, 0, 0, 0));
+  CHECK(oc::HasFightPadInput(0, 31, 0, 0, 0, 0, 0));
+  CHECK(oc::HasFightPadInput(0, 0, 31, 0, 0, 0, 0));
+  CHECK(oc::HasFightPadInput(0, 0, 0, 8001, 0, 0, 0));
+  CHECK(oc::HasFightPadInput(0, 0, 0, 0, -8001, 0, 0));
+  CHECK(oc::HasFightPadInput(0, 0, 0, 0, 0, 8001, 0));
+  CHECK(oc::HasFightPadInput(0, 0, 0, 0, 0, 0, -8001));
+}
+
+void TestLayoutClearOfLifebarsAndPrompts() {
+  namespace oc = doa4::online_chat;
+  struct Case {
+    float vx, vy, vw, vh;
+  };
+  const Case cases[] = {
+      {0.0f, 0.0f, 1280.0f, 720.0f},
+      {0.0f, 0.0f, 1920.0f, 1080.0f},
+      {0.0f, 0.0f, 2560.0f, 1440.0f},
+      {440.0f, 0.0f, 2560.0f, 1440.0f},  // 3440x1440 ultrawide letterboxed 16:9
+  };
+  for (const Case& c : cases) {
+    const oc::ChatLayout left = oc::ComputeChatLayout(c.vx, c.vy, c.vw, c.vh, oc::ChatPosition::kLeft);
+    const oc::ChatLayout right = oc::ComputeChatLayout(c.vx, c.vy, c.vw, c.vh, oc::ChatPosition::kRight);
+    for (const oc::ChatLayout& l : {left, right}) {
+      CHECK(l.y >= c.vy + c.vh * 0.50f);            // well below 1v1 & Tag lifebars (top 0..24%)
+      CHECK(l.bottom_y <= c.vy + c.vh * 0.83f);     // clear of bottom-center ready-up bar (88%)
+      CHECK(l.x >= c.vx);
+      CHECK(l.x + l.width <= c.vx + c.vw + 0.01f);
+      CHECK(l.font_size >= 13.0f);
+    }
+    CHECK(left.x + left.width < c.vx + c.vw * 0.50f);
+    CHECK(right.x > c.vx + c.vw * 0.50f);
+  }
+}
+
+}  // namespace
+
+int main() {
+  TestUtf8Utf16RoundtripAndClamping();
+  TestRingDecodeOrderWrapAndCorruptGuards();
+  TestRollbackSnapshotRoundtrip();
+  TestKeybindResolutionAndValidation();
+  TestVisibilityFighterAutoHideAndGrace();
+  TestVisibilitySpectatorIdleFadeAndWake();
+  TestFightPadInputThresholds();
+  TestLayoutClearOfLifebarsAndPrompts();
+  if (g_failures != 0) {
+    std::fprintf(stderr, "online_chat_host_test: %d failure(s)\n", g_failures);
+    return 1;
+  }
+  std::printf("online_chat_host_test: all checks passed\n");
+  return 0;
+}
