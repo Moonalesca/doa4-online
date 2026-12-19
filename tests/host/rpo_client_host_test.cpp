@@ -2273,13 +2273,24 @@ void SyncEconomyBuyAndMilestone() {
     drop_out = p.client.SyncEconomyBuy(wire::EconomyBuy{10, 0, {1}}, std::chrono::milliseconds(3000));
   });
   CHECK(WaitFor([&] { return p.fake.held_count(wire::kTypeEconomyState) == 1; }, 1500));
+  size_t cb_before_reconnect = 0;
+  {
+    std::lock_guard<std::mutex> l(emu);
+    cb_before_reconnect = callbacks.size();
+  }
   p.fake.CloseConn();
   th_drop.join();
   CHECK(!drop_out.has_value() && MsSince(td0) < 1500);
   p.fake.ReleaseReplies(wire::kTypeEconomyState);
 
   // Reconnect works cleanly, then Stop() mid-wait wakes waiter without deadlock.
+  // Wait for the reconnect's auto ECONOMY_GET reply to complete before holding ECONOMY_STATE,
+  // otherwise HoldReplies can catch both the auto-get reply and SyncEconomyMilestone (held_count == 2).
   CHECK(WaitFor([&] { return p.client.signins() == 2; }, 2000));
+  CHECK(WaitFor([&] {
+    std::lock_guard<std::mutex> l(emu);
+    return callbacks.size() > cb_before_reconnect;
+  }, 1500));
   p.fake.HoldReplies(wire::kTypeEconomyState);
   std::optional<wire::EconomyState> stop_out;
   auto ts0 = Clock::now();

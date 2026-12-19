@@ -596,6 +596,7 @@ class FakeServer {
       std::lock_guard<std::mutex> l(mu_);
       ended_at_.push_back(std::chrono::steady_clock::now());
       cmds_.clear();
+      held_.clear();
     }
   }
 
