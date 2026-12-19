@@ -3714,6 +3714,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     const bool scroll_activity = chat_scroll_activity_;
     chat_scroll_activity_ = false;
 
+    // If an opponent toast is currently visible when Back is pressed, Back dismisses the toast
+    // instead of toggling the full chat log open on the same press.
+    const bool dismiss_toast = back_pressed && chat_toast_visible_;
+
     oc::VisibilityInputs vin;
     vin.now_ms = now_ms;
     vin.in_room = snap.in_room;
@@ -3727,7 +3731,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     vin.has_messages = !snap.messages.empty();
     vin.had_fight_input = had_fight_input;
     vin.had_scroll_activity = scroll_activity;
-    vin.dismiss_now = back_pressed;
+    vin.toggle_back = back_pressed && !dismiss_toast;
 
     const oc::VisibilityOutput vout = chat_vis_.Step(vin);
     chat_fighter_peek_active_ = vout.fighter_peek_active;
@@ -3744,10 +3748,12 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     tin.opponent_xuids = &snap.opponent_xuids;
     tin.opponent_names = &snap.opponent_names;
     const oc::FightToastOutput tout = chat_fight_toast_.Step(tin);
+    chat_toast_visible_ = tout.visible;
 
     doa4::ChatOverlayState st;
     st.eligible = vout.eligible;
     st.typing = typing;
+    st.pinned_open = vout.pinned_open;
     st.allow_arrow_scroll = typing || (!tout.visible && !AreArrowKeysUsedByController());
     st.position = oc::ParseChatPosition(rex::cvar::Query<std::string>("doa4_chat_position"));
     const std::string close_key = oc::ResolveCloseChatKey(rex::cvar::Query<std::string>("doa4_chat_close_key"));
@@ -4063,6 +4069,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   bool chat_fighter_peek_active_ = false;
   bool chat_scroll_activity_ = false;
   bool chat_prev_back_down_ = false;
+  bool chat_toast_visible_ = false;
   doa4::online_chat::ChatVisibilityState chat_vis_;
   doa4::online_chat::FightToastState chat_fight_toast_;
   doa4::online_chat::OpeningCharSuppressor chat_opening_char_;

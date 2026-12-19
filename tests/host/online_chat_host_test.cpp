@@ -836,7 +836,7 @@ void TestFightOpponentToastBehavior() {
 void TestBackDismissAndAlwaysHide() {
   namespace oc = doa4::online_chat;
 
-  // 1. Back button (dismiss_now) immediately hides passive spectator chat without waiting for fade.
+  // 1. Back button (toggle_back) immediately hides visible passive spectator chat without waiting for fade.
   oc::ChatVisibilityState vis;
   oc::VisibilityInputs in;
   in.now_ms = 1000;
@@ -853,19 +853,51 @@ void TestBackDismissAndAlwaysHide() {
   CHECK_NEAR(out.alpha, 1.0f, 0.01f);
 
   in.now_ms = 1300;
-  in.dismiss_now = true;
+  in.toggle_back = true;
   out = vis.Step(in);
   CHECK(!out.visible);
+  CHECK(!out.pinned_open);
   CHECK_NEAR(out.alpha, 0.0f, 0.001f);
 
-  // Subsequent new message wakes spectator chat back up normally after dismiss.
+  // 2. Pressing Back when hidden opens & pins chat (even during an active fight with fight inputs)
+  //    until Back is pressed again to close it.
   in.now_ms = 2000;
-  in.dismiss_now = false;
+  in.is_fighter = true;
+  in.in_active_fight = true;
+  in.toggle_back = true;
+  out = vis.Step(in);
+  CHECK(out.visible);
+  CHECK(out.pinned_open);
+  CHECK_NEAR(out.alpha, 1.0f, 0.001f);
+
+  // Stays open across long time and fight inputs while pinned.
+  in.now_ms = 20000;
+  in.toggle_back = false;
+  in.had_fight_input = true;
+  out = vis.Step(in);
+  CHECK(out.visible);
+  CHECK(out.pinned_open);
+  CHECK_NEAR(out.alpha, 1.0f, 0.001f);
+
+  // Pressing Back again closes it immediately.
+  in.now_ms = 20500;
+  in.toggle_back = true;
+  in.had_fight_input = false;
+  out = vis.Step(in);
+  CHECK(!out.visible);
+  CHECK(!out.pinned_open);
+  CHECK_NEAR(out.alpha, 0.0f, 0.001f);
+
+  // Subsequent new message for a spectator still wakes chat normally after dismiss.
+  in.now_ms = 21000;
+  in.is_fighter = false;
+  in.in_active_fight = false;
+  in.toggle_back = false;
   in.latest_message_seq = 2;
   out = vis.Step(in);
   CHECK(out.visible);
 
-  // 2. Back button (dismiss_now) immediately hides opponent fight toast.
+  // 3. Back button (dismiss_now) immediately hides opponent fight toast.
   oc::FightToastState toast;
   std::vector<oc::ChatMessage> ring = {{0, 1, "Opponent2", "hi"}};
   std::vector<std::string> opps = {"Opponent2"};
@@ -889,7 +921,7 @@ void TestBackDismissAndAlwaysHide() {
   CHECK(!tout.visible);
   CHECK(tout.messages.empty());
 
-  // 3. always_hide suppresses chat completely (even if typing or always_show is set).
+  // 4. always_hide suppresses chat completely (even if typing, always_show, or toggle_back is set).
   oc::VisibilityInputs hin;
   hin.now_ms = 5000;
   hin.in_room = true;
@@ -897,6 +929,7 @@ void TestBackDismissAndAlwaysHide() {
   hin.always_show = true;
   hin.always_hide = true;
   hin.typing = true;
+  hin.toggle_back = true;
   hin.has_messages = true;
   hin.latest_message_seq = 3;
   out = vis.Step(hin);

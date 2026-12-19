@@ -343,7 +343,7 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
     }
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
     ImGui::TextWrapped(
-        "Auto shows brief opponent pop-ups during matches and fades while spectating. Press Back to hide chat early.");
+        "Auto shows brief opponent pop-ups during matches and fades while spectating. Press Back to toggle chat.");
     ImGui::PopStyleColor();
     const online_chat::ChatPosition pos =
         online_chat::ParseChatPosition(rex::cvar::Query<std::string>("doa4_chat_position"));

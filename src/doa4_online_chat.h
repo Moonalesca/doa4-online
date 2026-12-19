@@ -136,7 +136,7 @@ struct VisibilityInputs {
   bool has_messages = false;
   bool had_fight_input = false;
   bool had_scroll_activity = false;
-  bool dismiss_now = false;
+  bool toggle_back = false;
 };
 
 struct VisibilityOutput {
@@ -145,6 +145,7 @@ struct VisibilityOutput {
   float alpha = 0.0f;
   bool fighter_peek_active = false;
   bool in_fighter_grace = false;
+  bool pinned_open = false;
 };
 
 class ChatVisibilityState {
@@ -177,6 +178,9 @@ class ChatVisibilityState {
   // Fighter post-close peek tracking.
   bool fighter_peek_ = false;
   int64_t fighter_close_ms_ = 0;
+
+  // Back button toggle pin (stays open until Back is pressed again).
+  bool back_pinned_ = false;
 };
 
 // 16:9 game picture HUD placement (lower-left or lower-right, clear of lifebars & ready-up bar).

@@ -358,10 +358,10 @@ void ChatOverlayDialog::OnDraw(ImGuiIO& io) {
   const float content_h =
       (total_lines > 0)
           ? (float(total_lines) * layout.line_height + float(std::max<size_t>(1, wrapped.size()) - 1) * msg_gap)
-          : (st.typing ? layout.line_height * 1.2f : 0.0f);
+          : ((st.typing || st.pinned_open) ? layout.line_height * 1.2f : 0.0f);
 
-  // Passive/toast mode with no messages draws nothing.
-  if (!st.typing && total_lines == 0) {
+  // Passive/toast mode with no messages draws nothing (unless explicitly pinned open via Back).
+  if (!st.typing && !st.pinned_open && total_lines == 0) {
     was_typing_ = false;
     was_visible_ = false;
     return;
@@ -416,7 +416,7 @@ void ChatOverlayDialog::OnDraw(ImGuiIO& io) {
       ImDrawList* cdl = ImGui::GetWindowDrawList();
       const ImU32 body_col = ColA(246, 248, 252, 0.98f * alpha);  // DOA4 crisp white message text
 
-      if (wrapped.empty() && st.typing) {
+      if (wrapped.empty() && (st.typing || st.pinned_open)) {
         const ImVec2 p = ImGui::GetCursorScreenPos();
         DrawShadowText(cdl, font, layout.font_size, p, ColA(168, 184, 206, 0.72f * alpha), alpha,
                        "No lobby messages yet.");

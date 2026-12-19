@@ -377,6 +377,7 @@ void ChatVisibilityState::Reset() {
   hold_until_ms_ = 0;
   fighter_peek_ = false;
   fighter_close_ms_ = 0;
+  back_pinned_ = false;
 }
 
 VisibilityOutput ChatVisibilityState::Step(const VisibilityInputs& in) {
@@ -430,6 +431,7 @@ VisibilityOutput ChatVisibilityState::Step(const VisibilityInputs& in) {
   // Typing or Always Show always snaps/keeps full opacity.
   if (in.typing) {
     fighter_peek_ = false;
+    back_pinned_ = false;
     phase_ = Phase::kShown;
     alpha_ = 1.0f;
     out.visible = true;
@@ -439,6 +441,7 @@ VisibilityOutput ChatVisibilityState::Step(const VisibilityInputs& in) {
 
   if (in.always_show) {
     fighter_peek_ = false;
+    back_pinned_ = false;
     phase_ = Phase::kShown;
     alpha_ = 1.0f;
     out.visible = true;
@@ -446,13 +449,38 @@ VisibilityOutput ChatVisibilityState::Step(const VisibilityInputs& in) {
     return out;
   }
 
-  if (in.dismiss_now) {
-    fighter_peek_ = false;
-    hold_until_ms_ = 0;
-    phase_ = Phase::kHidden;
-    alpha_ = 0.0f;
-    out.visible = false;
-    out.alpha = 0.0f;
+  // Back button acts as a toggle: if visible (pinned, peek, or passive), hide immediately;
+  // if hidden, open and pin the chat log until Back is pressed again.
+  if (in.toggle_back) {
+    const bool currently_visible =
+        back_pinned_ || phase_ == Phase::kFadingIn || phase_ == Phase::kShown || alpha_ > 0.001f;
+    if (currently_visible) {
+      back_pinned_ = false;
+      fighter_peek_ = false;
+      hold_until_ms_ = 0;
+      phase_ = Phase::kHidden;
+      alpha_ = 0.0f;
+      out.visible = false;
+      out.alpha = 0.0f;
+      return out;
+    } else {
+      back_pinned_ = true;
+      fighter_peek_ = false;
+      phase_ = Phase::kShown;
+      alpha_ = 1.0f;
+      out.visible = true;
+      out.pinned_open = true;
+      out.alpha = 1.0f;
+      return out;
+    }
+  }
+
+  if (back_pinned_) {
+    phase_ = Phase::kShown;
+    alpha_ = 1.0f;
+    out.visible = true;
+    out.pinned_open = true;
+    out.alpha = 1.0f;
     return out;
   }
 

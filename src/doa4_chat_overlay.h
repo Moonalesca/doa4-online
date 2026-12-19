@@ -33,6 +33,7 @@ struct ChatOverlayState {
   bool eligible = false;
   bool visible = false;
   bool toast_only = false;
+  bool pinned_open = false;
   float alpha = 0.0f;
   bool typing = false;
   bool allow_arrow_scroll = true;
