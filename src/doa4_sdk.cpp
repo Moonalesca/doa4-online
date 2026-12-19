@@ -170,6 +170,7 @@ constexpr AliasEntry kSettingAliases[] = {
     {"cursor_timeout", "ui.cursor_timeout"},
     {"bind_debug_overlay", "ui.bind.debug"},
     {"bind_settings", "ui.bind.settings"},
+    {"bind_achievements", "ui.bind.achievements"},
     {"bind_console", "ui.bind.console"},
     {"bind_doa4_menu", "ui.bind.doa4_menu"},
     {"bind_doa4_fullscreen", "ui.bind.doa4_fullscreen"},
