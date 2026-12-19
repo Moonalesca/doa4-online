@@ -3721,11 +3721,12 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     const oc::VisibilityOutput vout = chat_vis_.Step(vin);
     chat_fighter_peek_active_ = vout.fighter_peek_active;
 
-    // In-fight opponent message toast: pops up briefly when the full chat box is hidden during a fight.
+    // Fighter opponent message toast (character/stage select and active fights):
+    // pops up briefly when the full chat box is hidden without opening the full chat log.
     oc::FightToastInputs tin;
     tin.now_ms = now_ms;
-    tin.active = snap.in_room && !snap.in_lobby_scene && snap.in_active_fight && !always_show && !typing &&
-                 !vout.visible;
+    tin.active = snap.in_room && !snap.in_lobby_scene && (snap.is_fighter || snap.in_active_fight) && !always_show &&
+                 !typing && !vout.visible;
     tin.message_seq = snap.message_seq;
     tin.messages = &snap.messages;
     tin.opponent_xuids = &snap.opponent_xuids;

@@ -494,19 +494,30 @@ void TestCharacterSelectAutoHideLobbyTypingAndArrowScroll() {
   namespace oc = doa4::online_chat;
 
   // 1. Character select (is_fighter = true, in_active_fight = false):
-  //    Typing and closing enters peek -> moving cursor (had_fight_input) after 150ms grace auto-hides.
+  //    Entering character select or receiving an opponent message must NOT force-open the full chat box;
+  //    typing and closing enters peek -> moving cursor (had_fight_input) after 150ms grace auto-hides.
   oc::ChatVisibilityState vis;
   oc::VisibilityInputs in;
-  in.now_ms = 1000;
+  in.now_ms = 500;
   in.in_room = true;
   in.in_lobby_scene = false;
   in.is_fighter = true;
   in.in_active_fight = false;
   in.always_show = false;
-  in.typing = true;
+  in.typing = false;
   in.has_messages = true;
   in.latest_message_seq = 1;
   auto out = vis.Step(in);
+  CHECK(!out.visible);  // entering character select must not force-open full chat box
+
+  in.now_ms = 800;
+  in.latest_message_seq = 2;  // opponent types during character select
+  out = vis.Step(in);
+  CHECK(!out.visible);  // opponent typing must NOT force-open full chat box (toast handles it)
+
+  in.now_ms = 1000;
+  in.typing = true;
+  out = vis.Step(in);
   CHECK(out.visible);
   CHECK_NEAR(out.alpha, 1.0f, 0.001f);
 

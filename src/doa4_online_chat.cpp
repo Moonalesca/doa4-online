@@ -393,12 +393,13 @@ VisibilityOutput ChatVisibilityState::Step(const VisibilityInputs& in) {
   const bool entered_eligible = !was_eligible_;
   const bool new_message = (!entered_eligible) && (in.latest_message_seq != last_seen_seq_);
   const bool closed_typing = was_typing_ && !in.typing;
-  const bool entered_fight = !was_active_fight_ && in.in_active_fight;
-  const bool left_fight = was_active_fight_ && !in.in_active_fight;
+  const bool fighter_mode = in.in_active_fight || in.is_fighter;
+  const bool entered_fight = !was_active_fight_ && fighter_mode;
+  const bool left_fight = was_active_fight_ && !fighter_mode;
 
   was_eligible_ = true;
   was_typing_ = in.typing;
-  was_active_fight_ = in.in_active_fight;
+  was_active_fight_ = fighter_mode;
   last_seen_seq_ = in.latest_message_seq;
 
   auto start_fade_in = [&]() {
@@ -445,9 +446,10 @@ VisibilityOutput ChatVisibilityState::Step(const VisibilityInputs& in) {
     return out;
   }
 
-  if (in.in_active_fight) {
+  if (fighter_mode) {
+    // Active fighters (character/stage select and fights): full chat box stays auto-hidden on entry
+    // and on incoming messages (opponent messages display as a lightweight toast instead).
     if (entered_fight && !closed_typing) {
-      // Entering an active fight auto-hides passive chat.
       fighter_peek_ = false;
       phase_ = Phase::kHidden;
       alpha_ = 0.0f;
@@ -473,44 +475,20 @@ VisibilityOutput ChatVisibilityState::Step(const VisibilityInputs& in) {
       }
     }
   } else {
-    // Spectating, character/stage select, or post-match.
-    if (in.is_fighter && closed_typing) {
-      // Fighter on character/stage select: enter peek so moving the cursor immediately auto-hides chat.
-      fighter_peek_ = true;
-      fighter_close_ms_ = in.now_ms;
-      phase_ = Phase::kShown;
-      alpha_ = 1.0f;
-    }
-    if (!in.is_fighter) {
-      fighter_peek_ = false;
-    }
-    if (fighter_peek_) {
-      const int64_t since_close = in.now_ms - fighter_close_ms_;
-      const bool in_grace = since_close < kFighterInputGraceMs;
-      out.in_fighter_grace = in_grace;
-      if (!in_grace && in.had_fight_input) {
-        fighter_peek_ = false;
-        start_fade_out(kFighterFadeOutMs, in.now_ms);
-      } else if (!in_grace && since_close >= kFighterPeekHoldMs) {
-        fighter_peek_ = false;
-        start_fade_out(kFighterFadeOutMs, fighter_close_ms_ + kFighterPeekHoldMs);
+    // Spectating or post-match.
+    fighter_peek_ = false;
+    if ((entered_eligible && in.has_messages) || (left_fight && in.has_messages) || new_message || closed_typing ||
+        in.had_scroll_activity) {
+      hold_until_ms_ = in.now_ms + kSpectatorHoldMs;
+      if (closed_typing || in.had_scroll_activity) {
+        phase_ = Phase::kShown;
+        alpha_ = 1.0f;
       } else {
-        out.fighter_peek_active = true;
+        start_fade_in();
       }
-    } else {
-      if ((entered_eligible && in.has_messages) || (left_fight && in.has_messages) || new_message || closed_typing ||
-          in.had_scroll_activity) {
-        hold_until_ms_ = in.now_ms + kSpectatorHoldMs;
-        if (closed_typing || in.had_scroll_activity) {
-          phase_ = Phase::kShown;
-          alpha_ = 1.0f;
-        } else {
-          start_fade_in();
-        }
-      }
-      if ((phase_ == Phase::kShown || phase_ == Phase::kFadingIn) && in.now_ms >= hold_until_ms_) {
-        start_fade_out(kIdleFadeOutMs, hold_until_ms_);
-      }
+    }
+    if ((phase_ == Phase::kShown || phase_ == Phase::kFadingIn) && in.now_ms >= hold_until_ms_) {
+      start_fade_out(kIdleFadeOutMs, hold_until_ms_);
     }
   }
 

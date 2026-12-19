@@ -226,7 +226,7 @@ void OnFrame(PPCContext& ctx, uint8_t* base) {
 
   std::vector<uint64_t> opp_xuids;
   std::vector<std::string> opp_names;
-  if (in_active_fight) {
+  if (is_fighter) {
     ReadMatchOpponents(base, nm, local_id, opp_xuids, opp_names);
   }
 
