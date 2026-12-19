@@ -582,7 +582,7 @@ jobs:
         run: |
           set "DOA4_CI=1"
           set "NP_TOOLS_SHARD=${{ matrix.shard }}/4"
-          set "NP_TOOLS_JOBS=2"
+          set "NP_TOOLS_JOBS=1"
           cd doa4-recomp
           python -I tests/tools/test_np_tools.py
           if errorlevel 1 exit /b 1

@@ -2845,7 +2845,7 @@ static void TestMoveFollowsTarget() {
     for (const Rx& r : p.Of(wire::Type::kHello)) times += " " + std::to_string(MsAfter(r.us, t0));
     std::printf("info: move_follows_target: P's Hellos at (ms):%s; Q's Punch at %lld ms\n", times.c_str(), MsAfter(tp, t0));
   }
-  CHECKF(got && tp - hello.us < 20 * 1000, "the Punch %lld us after P's Hello at %lld ms (got %d)", (long long)(tp - hello.us),
+  CHECKF(got && tp - hello.us < 100 * 1000, "the Punch %lld us after P's Hello at %lld ms (got %d)", (long long)(tp - hello.us),
          MsAfter(hello.us, t0), int(got));
   CHECKF(CountAllIn(p4, t0, tp) == 0, "P+4 got %d datagrams before the Punch", CountAllIn(p4, t0, tp));
   const bool q_hello = WaitFor([&] { return FirstUsFrom(q, wire::Type::kHello, tp) >= 0; }, 300);

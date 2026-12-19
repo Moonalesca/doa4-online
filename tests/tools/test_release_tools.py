@@ -4939,8 +4939,8 @@ def test_netplay_release_ci_speedups(root):
           "netplay-release build-linux: compiles dead_or_alive_4_common at full cores before dead_or_alive_4")
     check("shard: [1, 2, 3, 4, 5, 6]" in htj and "--shard ${{ matrix.shard }}/6" in htj and "--lld" in htj,
           "netplay-release host-tests: 6 parallel shards with --lld")
-    check("shard: [1, 2, 3, 4]" in npj and "NP_TOOLS_JOBS=2" in npj and "NP_TOOLS_SHARD=${{ matrix.shard }}/4" in npj,
-          "netplay-release netplay-tool-tests: 4 shards with NP_TOOLS_JOBS=2")
+    check("shard: [1, 2, 3, 4]" in npj and "NP_TOOLS_JOBS=1" in npj and "NP_TOOLS_SHARD=${{ matrix.shard }}/4" in npj,
+          "netplay-release netplay-tool-tests: 4 shards with NP_TOOLS_JOBS=1")
     doc_path = os.path.join(REPO, "docs", "SELF_HOSTED_RUNNER.md")
     doc = read(doc_path).decode("utf-8") if os.path.isfile(doc_path) else ""
     check(bool(doc) and "USE_SELF_HOSTED_BUILD" in doc and "22.04" in doc and "2.35" in doc,
