@@ -207,6 +207,7 @@ Press **Esc** (or the **Xbox / PS** controller button) anytime to open the overl
 | **Photo** | **F12** clean frame capture (no overlays), **Format** (PNG monitor size, PNG full render size, JPG full render size), **Folder** (default `Pictures/DOA4`), and **In-game snapshots** auto-copy (saves a full-quality copy whenever you save to DOA4's in-game Album). |
 | **Extras** | **Vanilla DoA4 content only** toggle (restart), **Unlocks** (characters, costumes, voices, stages, or everything — auto-backs up your save first) & **Wipe unlocks...**, **Game tweaks** (*All stages in Tag battle*, *Hidden characters in multiplayer select*, *Alpha-152 playable* [restart]), **Extra costumes** (*Helena's opera dress*, *Kokoro's kimonos*, *Christie's cutscene costume* — with reflections/shadows after restart), **Physics** (`Age:` 1–99; 18 = retail), and the **DOAX2**, **DOA2U (NTSC)**, and **DOA3 (Japan)** importers. |
 | **Online** | **DOA ONLINE** status, **Gamertag**, **Current Connections** (room pings & Auto delay), **Private Match 1v1 Netplay** Host / Join / Rollback *(experimental, Windows)* / Strict router? controls, **Input delay** (Auto / Manual 1–8), **Show ping and input delay** (`F9`), **Check for Updates**, **Read release notes**, **Start-up update notice**, and **Open session logs**. |
+| **Achievements** | View all ReXGlue SDK achievements, unlock progress, gamerscore, icons, and descriptions directly inside the Esc menu. |
 
 ![A snapshot from the game's photo mode, saved as a full-quality copy (shown here reduced)](docs/images/photo-mode.jpg)
 
@@ -228,6 +229,7 @@ Default keys (all rebindable under **Controls -> Hotkeys**):
 | **F1** | Toggle Free Camera *(offline only; controller default: `L3 + R3`)* |
 | **F3** | Debug overlay |
 | **F4** | Settings overlay |
+| **F5** | Achievements overlay |
 | **F6** | Diagnostics overlay |
 | **F7** | Show / hide FPS counter |
 | **F8** | Online: mark a glitch and save frame-by-frame trace CSVs to the session folder |

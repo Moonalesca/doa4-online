@@ -7,7 +7,7 @@
 
 namespace doa4::hotkeys {
 
-const std::array<Hotkey, 12> kHotkeys = {{
+const std::array<Hotkey, 13> kHotkeys = {{
     {"bind_doa4_menu", "Open / close this menu", "Escape"},
     {"bind_doa4_fullscreen", "Fullscreen / windowed", "F11"},
     {"bind_doa4_photo", "Take a photo", "F12"},
@@ -17,6 +17,7 @@ const std::array<Hotkey, 12> kHotkeys = {{
     {"bind_doa4_diag", "Diagnostics overlay", "F6"},
     {"bind_debug_overlay", "Debug overlay", "F3"},
     {"bind_settings", "Settings overlay", "F4"},
+    {"bind_achievements", "Achievements overlay", "F5"},
     {"bind_console", "Console", "Backtick"},
     {"bind_doa4_hitboxes", "Show hitboxes / hurtboxes", "F10"},
     {"bind_doa4_freecam", "Toggle free camera", "F1"},

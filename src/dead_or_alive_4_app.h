@@ -37,6 +37,7 @@
 #include <rex/filesystem/file.h>
 #include <rex/filesystem/file_open.h>
 #include <rex/filesystem/file_system.h>
+#include <rex/filesystem/xdbf.h>
 #include <rex/gpu/unlocked/scene.h>
 #include <rex/gpu/xenos_title_control.h>
 #include <rex/hid/input_system.h>
@@ -63,6 +64,7 @@
 #include <rex/ui/ui_event.h>
 #include <rex/ui/ui_system.h>
 #include <rex/utility.h>
+#include <rex/xam/achievement_manager.h>
 #if !defined(_WIN32)
 #include "net/np_posix.h"  // GetCurrentProcessId
 #endif
@@ -2797,9 +2799,12 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     doa4::AddMenuFont(&ui->GetFonts());
     doa4::AddCostumeBadgeFont(&ui->GetFonts());
 
-    // Free F7 from the SDK's default achievements overlay bind so F7 belongs to DOA4's FPS counter.
+    // Move the SDK's default achievements overlay bind off F7 so F7 belongs to DOA4's FPS counter.
+    // Any explicit user rebind (including F7 or cleared "") is preserved or restored by ReapplySavedHotkeys().
     if (rex::cvar::Query<std::string>("ui.bind.achievements") == "F7") {
-      rex::cvar::SetFlagByName("ui.bind.achievements", "");
+      rex::cvar::SetFlagByName(
+          "ui.bind.achievements",
+          doa4::hotkeys::kHotkeys[doa4::hotkeys::kAchievements].default_key);
     }
 
     // Register all seven DOA4 port bind callbacks (also invoked by DOA4_TEST_HOTKEY).
@@ -3472,6 +3477,43 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       UpdateNetOverlay();
     };
     host.online.check_updates = [this] { doa4::updater::Start(UpdateRequest(doa4::updater::OfferPending())); };
+    host.list_achievements = []() -> std::optional<std::vector<doa4::achievements::Item>> {
+      rex::kernel::TitleRuntime* rt = REX_RUNTIME();
+      if (!rt || !rt->IsLoaded()) return std::nullopt;
+      const rex::xam::IAchievementManager& mgr = rt->GetAchievementManager();
+      std::vector<doa4::achievements::Item> out;
+      const auto catalog = mgr.ListAchievements();
+      out.reserve(catalog.size());
+      for (const rex::Achievement& a : catalog) {
+        const bool unlocked = mgr.IsUnlocked(a.id);
+        out.push_back(doa4::achievements::Item{
+            a.id,
+            a.image_id,
+            a.gamerscore,
+            unlocked,
+            a.label,
+            unlocked ? a.description : a.unachieved_description,
+        });
+      }
+      return out;
+    };
+    host.load_achievement_icon = [](uint32_t image_id) -> std::vector<uint8_t> {
+      if (image_id == 0) return {};
+      rex::kernel::TitleRuntime* rt = REX_RUNTIME();
+      if (!rt || !rt->IsLoaded()) return {};
+      for (const rex::Achievement& a : rt->GetAchievementManager().ListAchievements()) {
+        if (a.image_id != image_id || a.icon_path.empty()) continue;
+        std::ifstream f(a.icon_path, std::ios::binary);
+        if (!f) break;
+        return std::vector<uint8_t>(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+      }
+      const std::unique_ptr<rex::filesystem::IXDBFTitleData> db = rt->GetTitleXDBF();
+      if (!db || !db->IsValid()) return {};
+      const rex::filesystem::XDBFBlock block =
+          db->GetEntry(rex::filesystem::XDBFSection::kImage, static_cast<rex::u64>(image_id));
+      if (!block || block.size == 0) return {};
+      return std::vector<uint8_t>(block.buffer, block.buffer + block.size);
+    };
     host.exe_dir = ExeFolder();
     host.game_files = game_files_;
     host.game_files_from_command_line = game_files_from_command_line_;

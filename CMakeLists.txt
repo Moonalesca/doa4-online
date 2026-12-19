@@ -68,6 +68,7 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_afs_overlay.cpp
     src/doa4_afs_vfs.cpp
     src/doa4_display.cpp
+    src/doa4_achievements.cpp
     src/doa4_hotkeys.cpp
     src/doa4_pad_menu.cpp
     src/doa4_pad_box.cpp
