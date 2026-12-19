@@ -1526,7 +1526,34 @@ bool head_chain(PPCContext& ctx,uint8_t* base,uint32_t descriptor,bool reset) {
     } else std::memcpy(signature.data()+72,REX_RAW_ADDR(body),28);
     const auto found=std::find_if(head_chains.begin(),head_chains.end(),[&](const auto& rule){return signature==rule.signature;});
     if(found==head_chains.end()) return false; // Declared native fallback for unsupported variants.
-    auto sample=d2::EvaluateNativeHeadChain(ctx,base,descriptor,reset);
+    // Ein's DOA2U/DOA3 outer hair chains (`ch[0]`/`ch[3]` front bangs on mat[18], `ch[6]`/`ch[7]`
+    // outer side hair on mat[17]) use looser dynamics (disp/ret = 0.55/0.60) and inward rest bias
+    // than the inner side-hair layer directly underneath them (`ch[4]`/`ch[5]` on mat[15], 0.40/0.50).
+    // During stance and idle sway, mat[18] swings 5-11 mm behind mat[15]'s static brow-row ridge and
+    // mat[17] swings inward through mat[15] on the side of the head. Matching mat[15]'s 0.40/0.50
+    // dynamics and giving mat[18] `rest.z = -0.005` and mat[17] `rest.x = +-0.014` keeps both outer
+    // layers cleanly outside mat[15] across all poses without distorting Ein's silhouette.
+    d2::HeadChainTuning ein_hair_tuning{};
+    const d2::HeadChainTuning* tuning = nullptr;
+    const bool is_ein = (instance->package->neck && instance->package->neck->character == 3u) ||
+                        (instance->package->eyes && instance->package->eyes->character == 3u);
+    if (is_ein && bone == 1u) {
+      const uint32_t cnt = REX_LOAD_U8(descriptor);
+      const float disp = std::bit_cast<float>(REX_LOAD_U32(descriptor + 12u));
+      const float ret = std::bit_cast<float>(REX_LOAD_U32(descriptor + 16u));
+      const float rest_x = std::bit_cast<float>(REX_LOAD_U32(descriptor + 36u));
+      const float rest_z = std::bit_cast<float>(REX_LOAD_U32(descriptor + 44u));
+      if (disp > 0.50f && ret > 0.55f && rest_z < -0.010f) {
+        if ((cnt == 5u || cnt == 6u) && std::fabs(rest_x) > 0.008f) {
+          ein_hair_tuning = {false, 0.0f, true, -0.005f, true, 0.40f, 0.50f};
+          tuning = &ein_hair_tuning;
+        } else if (cnt == 3u && std::fabs(rest_x) > 0.005f) {
+          ein_hair_tuning = {true, rest_x < 0.0f ? -0.014f : 0.014f, false, 0.0f, true, 0.40f, 0.50f};
+          tuning = &ein_hair_tuning;
+        }
+      }
+    }
+    auto sample=d2::EvaluateNativeHeadChain(ctx,base,descriptor,reset,tuning);
     const auto frame=REX_LOAD_U32(0x831013E4);
     uint64_t calls;
     {
