@@ -2491,6 +2491,296 @@ void RoomClaimSubmitAndBadBody() {
   p.client.Stop();
 }
 
+// Friends Task 5: when on_friends_state is configured, Client auto-sends FRIENDS_SYNC (empty body) right after
+// WELCOME on initial sign-in and every reconnect, firing on_friends_state outside mu_. Ticketed Submit(FRIENDS_SYNC)
+// resolves the ticket without firing on_friends_state; malformed FRIENDS_STATE closes the connection as a loss.
+void FriendsSyncSentOnSigninAndReconnect() {
+  FakeServer::Options o = FakeOpts();
+  o.friends_state.privacy_flags = wire::kPrivacyInviteOnlyRooms;
+  wire::FriendEntry fe;
+  fe.number = 0x020304;
+  fe.xuid = 0x0009000000020304ull;
+  fe.name = "HAYABUSA";
+  fe.flags = wire::kFriendFlagOnline | wire::kFriendFlagSameBuild;
+  fe.activity = 1;
+  o.friends_state.friends.push_back(fe);
+  o.friends_state.incoming.push_back(wire::FriendReqEntry{0x030405, "AYANE"});
+  o.friends_state.outgoing.push_back(wire::FriendReqEntry{0x040506, "RYU"});
+  wire::FriendInviteEntry inv;
+  inv.sid = SidOf(0x33);
+  inv.inviter_number = 0x020304;
+  inv.inviter_name = "HAYABUSA";
+  inv.pub_slots = 2;
+  inv.priv_slots = 2;
+  inv.filled_pub = 1;
+  inv.filled_priv = 0;
+  inv.effective_cap = 4;
+  inv.expires_s = 120;
+  o.friends_state.invites.push_back(inv);
+
+  Pair p(o);
+  std::mutex fmu;
+  std::vector<wire::FriendsState> seen;
+  bool cb_saw_link_up = false;
+  CHECK(p.Up([&](ClientConfig* cfg) {
+    cfg->reconnect_ms = {100, 100, 100, 100};
+    cfg->on_friends_state = [&](const wire::FriendsState& st) {
+      // Calling link() inside the callback proves mu_ is not held.
+      const bool up = p.client.link() == Client::Link::kUp;
+      std::lock_guard<std::mutex> l(fmu);
+      cb_saw_link_up = up;
+      seen.push_back(st);
+    };
+  }));
+  CHECK(WaitFor([&] {
+    std::lock_guard<std::mutex> l(fmu);
+    return seen.size() == 1;
+  }, 1500));
+  CHECK(p.fake.count_type(wire::kTypeFriendsSync) == 1);
+  CHECK(cb_saw_link_up);
+  {
+    const auto syncs = p.fake.received_of(wire::kTypeFriendsSync);
+    CHECK(syncs.size() == 1 && syncs[0].conn == 1 && syncs[0].body.empty());
+  }
+  {
+    std::lock_guard<std::mutex> l(fmu);
+    CHECK(seen.size() == 1);
+    if (!seen.empty()) {
+      CHECK(seen[0].privacy_flags == wire::kPrivacyInviteOnlyRooms);
+      CHECK(seen[0].friends.size() == 1 && seen[0].friends[0].number == 0x020304u &&
+            seen[0].friends[0].name == "HAYABUSA");
+      CHECK(seen[0].incoming.size() == 1 && seen[0].incoming[0].name == "AYANE");
+      CHECK(seen[0].outgoing.size() == 1 && seen[0].outgoing[0].name == "RYU");
+      CHECK(seen[0].invites.size() == 1 && seen[0].invites[0].sid == SidOf(0x33) &&
+            seen[0].invites[0].expires_s == 120);
+    }
+  }
+  CHECK(p.client.counters().late_replies == 0 && p.client.counters().post_nonzero == 0);
+
+  // Ticketed Submit(FRIENDS_SYNC) resolves the ticket via Take() and does NOT trigger on_friends_state.
+  const uint32_t t_sync = p.client.Submit(wire::kTypeFriendsSync, {});
+  CHECK(t_sync != 0);
+  CHECK(WaitFor([&] { return p.client.Ready(t_sync); }, 1500));
+  uint8_t ty = 0;
+  std::vector<uint8_t> resp;
+  CHECK(p.client.Take(t_sync, &ty, &resp) == Client::Poll::kReply);
+  CHECK(ty == wire::kTypeFriendsState);
+  auto decoded_sync = wire::DecodeFriendsState(resp);
+  CHECK(decoded_sync.has_value() && decoded_sync->friends.size() == 1 &&
+        decoded_sync->friends[0].name == "HAYABUSA");
+  {
+    std::lock_guard<std::mutex> l(fmu);
+    CHECK(seen.size() == 1);
+  }
+
+  // Reconnect also sends FRIENDS_SYNC and fires on_friends_state again with updated state.
+  wire::FriendsState updated;
+  updated.privacy_flags = wire::kPrivacyAppearOffline;
+  p.fake.set_friends_state(updated);
+  p.fake.CloseConn();
+  CHECK(WaitFor([&] { return p.client.signins() == 2; }, 2000));
+  CHECK(WaitFor([&] {
+    std::lock_guard<std::mutex> l(fmu);
+    return seen.size() == 2;
+  }, 1500));
+  CHECK(p.fake.count_type(wire::kTypeFriendsSync) == 3);  // 1 initial + 1 ticketed + 1 reconnect
+  {
+    std::lock_guard<std::mutex> l(fmu);
+    CHECK(seen.size() == 2 && seen[1].privacy_flags == wire::kPrivacyAppearOffline && seen[1].friends.empty());
+  }
+
+  // Malformed FRIENDS_STATE closes the connection as a loss and reconnects.
+  p.fake.SendFrame(wire::kTypeFriendsState, {0x01, 0x02});
+  CHECK(WaitFor([&] { return p.client.signins() == 3; }, 2000));
+  CHECK(p.client.counters().losses >= 2);
+  p.client.Stop();
+}
+
+// Friends Task 5: Submit+Take for FriendSearch, FriendAction, FriendInvite, RoomLookup; Post for PresenceSet;
+// unsolicited pushes 91, 92, 93 dispatched in order outside mu_; silent drop when unset; malformed pushes close as loss.
+void FriendsRequestsAndUnsolicitedPushes() {
+  FakeServer::Options o = FakeOpts();
+  o.friend_search_hits = {wire::FriendSearchHit{0x020304, "HAYABUSA", wire::kFriendRelationNone},
+                          wire::FriendSearchHit{0x020305, "HAYATE", wire::kFriendRelationFriend}};
+  o.friend_action_result.status = wire::kFriendActionStatusAutoAccepted;
+  o.friend_action_result.target_number = 0x020304;
+  o.friend_action_result.target_name = "HAYABUSA";
+  o.friend_invite_result.status = wire::kFriendInviteStatusOk;
+  o.friend_invite_result.sent_count = 1;
+  o.room_lookup_result.status = wire::kRoomLookupStatusOk;
+  o.room_lookup_result.flags = wire::kLookupFlagHasRoom | wire::kLookupFlagHasInvite;
+  o.room_lookup_result.pub_slots = 4;
+  o.room_lookup_result.priv_slots = 2;
+  o.room_lookup_result.filled_pub = 2;
+  o.room_lookup_result.filled_priv = 1;
+  o.room_lookup_result.effective_cap = 6;
+  wire::RoomEntry re;
+  re.sid = SidOf(0x44);
+  re.host_number = 0x020304;
+  re.filled = 3;
+  re.total = 6;
+  re.host_rtt_ms = 28;
+  re.verdict = 1;
+  o.room_lookup_result.room = re;
+
+  Pair p(o);
+  std::mutex pmu;
+  std::vector<int> order;
+  std::vector<wire::FriendPresencePush> presences;
+  std::vector<wire::FriendEventPush> events;
+  std::vector<wire::FriendInvitePush> invites;
+  CHECK(p.Up([&](ClientConfig* cfg) {
+    cfg->reconnect_ms = {100, 100, 100, 100};
+    cfg->on_friend_presence = [&](const wire::FriendPresencePush& push) {
+      CHECK(p.client.link() == Client::Link::kUp);  // proves mu_ is not held
+      std::lock_guard<std::mutex> l(pmu);
+      order.push_back(91);
+      presences.push_back(push);
+    };
+    cfg->on_friend_event = [&](const wire::FriendEventPush& push) {
+      CHECK(p.client.link() == Client::Link::kUp);  // proves mu_ is not held
+      std::lock_guard<std::mutex> l(pmu);
+      order.push_back(92);
+      events.push_back(push);
+    };
+    cfg->on_friend_invite = [&](const wire::FriendInvitePush& push) {
+      CHECK(p.client.link() == Client::Link::kUp);  // proves mu_ is not held
+      std::lock_guard<std::mutex> l(pmu);
+      order.push_back(93);
+      invites.push_back(push);
+    };
+  }));
+
+  // 1. Submit + Take: FriendSearch, FriendAction, FriendInvite, RoomLookup.
+  uint8_t ty = 0;
+  std::vector<uint8_t> body;
+
+  const uint32_t t_search = p.client.Submit(wire::kTypeFriendSearch, wire::Encode(wire::FriendSearch{"HAYA"}));
+  CHECK(t_search != 0 && WaitFor([&] { return p.client.Ready(t_search); }, 1500));
+  CHECK(p.client.Take(t_search, &ty, &body) == Client::Poll::kReply && ty == wire::kTypeFriendSearchResult);
+  auto sr = wire::DecodeFriendSearchResult(body);
+  CHECK(sr.has_value() && sr->hits.size() == 2 && sr->hits[0].name == "HAYABUSA" &&
+        sr->hits[1].relation == wire::kFriendRelationFriend);
+
+  const uint32_t t_action = p.client.Submit(
+      wire::kTypeFriendAction,
+      wire::Encode(wire::FriendAction{wire::kFriendActionReqByName, 0, "HAYABUSA"}));
+  CHECK(t_action != 0 && WaitFor([&] { return p.client.Ready(t_action); }, 1500));
+  CHECK(p.client.Take(t_action, &ty, &body) == Client::Poll::kReply && ty == wire::kTypeFriendActionResult);
+  auto ar = wire::DecodeFriendActionResult(body);
+  CHECK(ar.has_value() && ar->status == wire::kFriendActionStatusAutoAccepted && ar->target_number == 0x020304u &&
+        ar->target_name == "HAYABUSA");
+
+  const uint32_t t_invite = p.client.Submit(
+      wire::kTypeFriendInvite, wire::Encode(wire::FriendInvite{SidOf(0x44), 0x020304}));
+  CHECK(t_invite != 0 && WaitFor([&] { return p.client.Ready(t_invite); }, 1500));
+  CHECK(p.client.Take(t_invite, &ty, &body) == Client::Poll::kReply && ty == wire::kTypeFriendInviteResult);
+  auto ir = wire::DecodeFriendInviteResult(body);
+  CHECK(ir.has_value() && ir->status == wire::kFriendInviteStatusOk && ir->sent_count == 1);
+
+  const uint32_t t_lookup = p.client.Submit(wire::kTypeRoomLookup, wire::Encode(wire::RoomLookup{SidOf(0x44)}));
+  CHECK(t_lookup != 0 && WaitFor([&] { return p.client.Ready(t_lookup); }, 1500));
+  CHECK(p.client.Take(t_lookup, &ty, &body) == Client::Poll::kReply && ty == wire::kTypeRoomLookupResult);
+  auto lr = wire::DecodeRoomLookupResult(body);
+  CHECK(lr.has_value() && lr->status == wire::kRoomLookupStatusOk && lr->room.has_value() &&
+        lr->room->sid == SidOf(0x44) && lr->effective_cap == 6);
+
+  // Rate-limited friend request still receives ACK 7 via Take().
+  p.fake.AckRateNext();
+  const uint32_t t_rate = p.client.Submit(wire::kTypeFriendSearch, wire::Encode(wire::FriendSearch{"KA"}));
+  CHECK(t_rate != 0 && WaitFor([&] { return p.client.Ready(t_rate); }, 1500));
+  CHECK(p.client.Take(t_rate, &ty, &body) == Client::Poll::kReply && ty == wire::kTypeAck);
+  auto ack = wire::DecodeAck(body);
+  CHECK(ack.has_value() && ack->status == 7);
+
+  // 2. Post: PresenceSet -> FakeServer receives it and replies ACK 0.
+  const uint32_t post_before = p.client.counters().post_replies;
+  p.client.Post(wire::kTypePresenceSet,
+                wire::Encode(wire::PresenceSet{2, wire::kPrivacyAppearOffline | wire::kPrivacyPersistOptions}));
+  CHECK(WaitFor([&] { return p.fake.count_type(wire::kTypePresenceSet) == 1; }, 1500));
+  auto ps_req = wire::DecodePresenceSet(LastOf(p.fake, wire::kTypePresenceSet).body);
+  CHECK(ps_req.has_value() && ps_req->activity == 2 &&
+        ps_req->privacy_flags == (wire::kPrivacyAppearOffline | wire::kPrivacyPersistOptions));
+  CHECK(WaitFor([&] { return p.client.counters().post_replies > post_before; }, 1500));
+  CHECK(p.client.counters().late_replies == 0 && p.client.counters().post_nonzero == 0);
+
+  // 3. Invalid request bodies are rejected before sending and counted in encode_failures.
+  const uint32_t ef0 = p.client.counters().encode_failures;
+  const uint32_t bad_sync = p.client.Submit(wire::kTypeFriendsSync, {0x01});
+  const uint32_t bad_search = p.client.Submit(wire::kTypeFriendSearch, {});
+  const uint32_t bad_action = p.client.Submit(wire::kTypeFriendAction, {0x01});
+  const uint32_t bad_invite = p.client.Submit(wire::kTypeFriendInvite, {0x01, 0x02});
+  const uint32_t bad_lookup = p.client.Submit(wire::kTypeRoomLookup, {0x01});
+  p.client.Post(wire::kTypePresenceSet, {0x01});
+  CHECK(p.client.Take(bad_sync, &ty, &body) == Client::Poll::kFailed);
+  CHECK(p.client.Take(bad_search, &ty, &body) == Client::Poll::kFailed);
+  CHECK(p.client.Take(bad_action, &ty, &body) == Client::Poll::kFailed);
+  CHECK(p.client.Take(bad_invite, &ty, &body) == Client::Poll::kFailed);
+  CHECK(p.client.Take(bad_lookup, &ty, &body) == Client::Poll::kFailed);
+  CHECK(p.client.counters().encode_failures == ef0 + 6);
+
+  // 4. Unsolicited pushes 91, 92, 93 fire in order with decoded payloads.
+  wire::FriendPresencePush pp;
+  pp.entry.number = 0x020304;
+  pp.entry.xuid = 0x0009000000020304ull;
+  pp.entry.name = "HAYABUSA";
+  pp.entry.flags = wire::kFriendFlagOnline | wire::kFriendFlagInRoom;
+  pp.entry.activity = 3;
+  pp.entry.sid = SidOf(0x44);
+  pp.entry.pub_slots = 4;
+  pp.entry.effective_cap = 4;
+  wire::FriendEventPush ep{wire::kFriendEventReqReceived, 0x030405, "AYANE"};
+  wire::FriendInvitePush ip;
+  ip.invite.sid = SidOf(0x44);
+  ip.invite.inviter_number = 0x020304;
+  ip.invite.inviter_name = "HAYABUSA";
+  ip.invite.pub_slots = 4;
+  ip.invite.priv_slots = 2;
+  ip.invite.filled_pub = 1;
+  ip.invite.effective_cap = 6;
+  ip.invite.expires_s = 90;
+
+  p.fake.PushFriendPresence(pp);
+  p.fake.PushFriendEvent(ep);
+  p.fake.PushFriendInvite(ip);
+
+  CHECK(WaitFor([&] {
+    std::lock_guard<std::mutex> l(pmu);
+    return order.size() == 3;
+  }, 1500));
+  {
+    std::lock_guard<std::mutex> l(pmu);
+    CHECK((order == std::vector<int>{91, 92, 93}));
+    CHECK(presences.size() == 1 && presences[0] == pp);
+    CHECK(events.size() == 1 && events[0] == ep);
+    CHECK(invites.size() == 1 && invites[0] == ip);
+  }
+  CHECK(p.client.counters().losses == 0 && p.client.counters().late_replies == 0);
+
+  // 5. Malformed push frames (91, 92, 93) each close the connection as a loss and reconnect.
+  p.fake.SendFrame(wire::kTypeFriendPresencePush, {0x01});
+  CHECK(WaitFor([&] { return p.client.signins() == 2; }, 2000));
+  p.fake.SendFrame(wire::kTypeFriendEventPush, {0x01});
+  CHECK(WaitFor([&] { return p.client.signins() == 3; }, 2000));
+  p.fake.SendFrame(wire::kTypeFriendInvitePush, {0x01});
+  CHECK(WaitFor([&] { return p.client.signins() == 4; }, 2000));
+  CHECK(p.client.counters().losses == 3);
+  p.client.Stop();
+
+  // 6. When callbacks are unset, valid pushes 91..93 are silently dropped without loss and no auto FRIENDS_SYNC is sent.
+  Pair p_unset;
+  CHECK(p_unset.Up());
+  p_unset.fake.PushFriendPresence(pp);
+  p_unset.fake.PushFriendEvent(ep);
+  p_unset.fake.PushFriendInvite(ip);
+  const uint32_t t_ok = p_unset.client.Submit(wire::kTypeRoomSearch, SearchBody());
+  CHECK(t_ok != 0 && WaitFor([&] { return p_unset.client.Ready(t_ok); }, 1500));
+  CHECK(p_unset.client.Take(t_ok, &ty, &body) == Client::Poll::kReply && ty == wire::kTypeRoomList);
+  CHECK(p_unset.fake.count_type(wire::kTypeFriendsSync) == 0);
+  CHECK(p_unset.client.counters().losses == 0 && p_unset.client.link() == Client::Link::kUp);
+  p_unset.client.Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -2566,6 +2856,8 @@ int main() {
   MatchAttestationAndSettled();
   PromoClaimLobbyAndSync();
   RoomClaimSubmitAndBadBody();
+  FriendsSyncSentOnSigninAndReconnect();
+  FriendsRequestsAndUnsolicitedPushes();
   std::printf("note: run took %lld ms\n", MsSince(t0));
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

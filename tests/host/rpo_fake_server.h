@@ -99,6 +99,12 @@ class FakeServer {
     // Task 7: server-authoritative economy state (default loaded & migrated, valid minimal zlib blobs)
     wire::EconomyState economy_state = DefaultEconomyState();
     bool promo_claim_pushes_economy = false;
+    // Friends, presence, invites, and room lookup (additive; defaults empty/Ok so earlier tests stay green)
+    wire::FriendsState friends_state;
+    std::vector<wire::FriendSearchHit> friend_search_hits;
+    wire::FriendActionResult friend_action_result;
+    wire::FriendInviteResult friend_invite_result;
+    wire::RoomLookupResult room_lookup_result;
   };
   using Handler = std::function<std::vector<Reply>(const Received&)>;
 
@@ -309,6 +315,26 @@ class FakeServer {
     std::lock_guard<std::mutex> l(mu_);
     o_.promo_claim_pushes_economy = on;
   }
+  void set_friends_state(wire::FriendsState st) {
+    std::lock_guard<std::mutex> l(mu_);
+    o_.friends_state = std::move(st);
+  }
+  void set_friend_search_hits(std::vector<wire::FriendSearchHit> hits) {
+    std::lock_guard<std::mutex> l(mu_);
+    o_.friend_search_hits = std::move(hits);
+  }
+  void set_friend_action_result(wire::FriendActionResult res) {
+    std::lock_guard<std::mutex> l(mu_);
+    o_.friend_action_result = std::move(res);
+  }
+  void set_friend_invite_result(wire::FriendInviteResult res) {
+    std::lock_guard<std::mutex> l(mu_);
+    o_.friend_invite_result = std::move(res);
+  }
+  void set_room_lookup_result(wire::RoomLookupResult res) {
+    std::lock_guard<std::mutex> l(mu_);
+    o_.room_lookup_result = std::move(res);
+  }
   std::vector<wire::PromoClaim> promo_claims() const {
     std::lock_guard<std::mutex> l(mu_);
     std::vector<wire::PromoClaim> out;
@@ -371,6 +397,18 @@ class FakeServer {
   void PushMatchSettled(const wire::MatchSettled& ms) {
     SendFrame(wire::kTypeMatchSettled, wire::Encode(ms));
   }
+  void PushFriendsState(const wire::FriendsState& st) {
+    SendFrame(wire::kTypeFriendsState, wire::Encode(st));
+  }
+  void PushFriendPresence(const wire::FriendPresencePush& p) {
+    SendFrame(wire::kTypeFriendPresencePush, wire::Encode(p));
+  }
+  void PushFriendEvent(const wire::FriendEventPush& e) {
+    SendFrame(wire::kTypeFriendEventPush, wire::Encode(e));
+  }
+  void PushFriendInvite(const wire::FriendInvitePush& inv) {
+    SendFrame(wire::kTypeFriendInvitePush, wire::Encode(inv));
+  }
   // M1 session identity round (R298, additive; default off, so every earlier test is unchanged): the server's in-room
   // rule (server/internal/rooms/rooms.go:196, :216-220, cause "in_room"). When on, the default answer path remembers
   // the sid of a room it answered ROOM_CREATED or ROOM_JOINED with status 0, forgets it on a ROOM_DELETE whose decoded
@@ -426,7 +464,8 @@ class FakeServer {
       case wire::kTypeMatchStart:
       case wire::kTypeMatchResult:
       case wire::kTypeRoomBonusClaim:
-      case wire::kTypeEconomyEquip: return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 0})}};
+      case wire::kTypeEconomyEquip:
+      case wire::kTypePresenceSet: return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 0})}};
       case wire::kTypeEconomyGet:
       case wire::kTypeEconomyMigrate:
       case wire::kTypeEconomyBuy:
@@ -434,6 +473,35 @@ class FakeServer {
         wire::EconomyState st = DefaultEconomyState();
         st.req = r.seq;
         return {{wire::kTypeEconomyState, wire::Encode(st)}};
+      }
+      case wire::kTypeFriendsSync: {
+        wire::FriendsState st;
+        st.req = r.seq;
+        return {{wire::kTypeFriendsState, wire::Encode(st)}};
+      }
+      case wire::kTypeFriendSearch: {
+        wire::FriendSearchResult res;
+        res.req = r.seq;
+        return {{wire::kTypeFriendSearchResult, wire::Encode(res)}};
+      }
+      case wire::kTypeFriendAction: {
+        wire::FriendActionResult res;
+        res.req = r.seq;
+        if (auto a = wire::DecodeFriendAction(r.body)) {
+          res.target_number = a->target_number;
+          res.target_name = a->target_name;
+        }
+        return {{wire::kTypeFriendActionResult, wire::Encode(res)}};
+      }
+      case wire::kTypeFriendInvite: {
+        wire::FriendInviteResult res;
+        res.req = r.seq;
+        return {{wire::kTypeFriendInviteResult, wire::Encode(res)}};
+      }
+      case wire::kTypeRoomLookup: {
+        wire::RoomLookupResult res;
+        res.req = r.seq;
+        return {{wire::kTypeRoomLookupResult, wire::Encode(res)}};
       }
       case wire::kTypePromoList: return {{wire::kTypePromos, wire::Encode(wire::Promos{})}};
       case wire::kTypeStatsRead: return {{wire::kTypeStats, wire::Encode(wire::Stats{r.seq, {}})}};
@@ -884,6 +952,63 @@ class FakeServer {
         o_.economy_state.equip_z = e->equip_z;
         return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 0})}};
       }
+      if (r.type == wire::kTypeFriendsSync) {
+        if (!wire::DecodeFriendsSync(r.body)) return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 2})}};
+        wire::FriendsState st;
+        {
+          std::lock_guard<std::mutex> l(mu_);
+          st = o_.friends_state;
+        }
+        st.req = r.seq;
+        return {{wire::kTypeFriendsState, wire::Encode(st)}};
+      }
+      if (r.type == wire::kTypeFriendSearch) {
+        if (!wire::DecodeFriendSearch(r.body)) return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 2})}};
+        wire::FriendSearchResult res;
+        res.req = r.seq;
+        {
+          std::lock_guard<std::mutex> l(mu_);
+          res.hits = o_.friend_search_hits;
+        }
+        return {{wire::kTypeFriendSearchResult, wire::Encode(res)}};
+      }
+      if (r.type == wire::kTypeFriendAction) {
+        auto a = wire::DecodeFriendAction(r.body);
+        if (!a) return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 2})}};
+        wire::FriendActionResult res;
+        {
+          std::lock_guard<std::mutex> l(mu_);
+          res = o_.friend_action_result;
+        }
+        res.req = r.seq;
+        if (res.target_number == 0) res.target_number = a->target_number;
+        if (res.target_name.empty()) res.target_name = a->target_name;
+        return {{wire::kTypeFriendActionResult, wire::Encode(res)}};
+      }
+      if (r.type == wire::kTypePresenceSet) {
+        if (!wire::DecodePresenceSet(r.body)) return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 2})}};
+        return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 0})}};
+      }
+      if (r.type == wire::kTypeFriendInvite) {
+        if (!wire::DecodeFriendInvite(r.body)) return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 2})}};
+        wire::FriendInviteResult res;
+        {
+          std::lock_guard<std::mutex> l(mu_);
+          res = o_.friend_invite_result;
+        }
+        res.req = r.seq;
+        return {{wire::kTypeFriendInviteResult, wire::Encode(res)}};
+      }
+      if (r.type == wire::kTypeRoomLookup) {
+        if (!wire::DecodeRoomLookup(r.body)) return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 2})}};
+        wire::RoomLookupResult res;
+        {
+          std::lock_guard<std::mutex> l(mu_);
+          res = o_.room_lookup_result;
+        }
+        res.req = r.seq;
+        return {{wire::kTypeRoomLookupResult, wire::Encode(res)}};
+      }
       return DefaultReply(r);
     }
     if (step->ack) return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, step->status})}};
@@ -894,6 +1019,12 @@ class FakeServer {
         return {{wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{r.seq, step->status, tok})}};
       case wire::kTypeRoomJoin:
         return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, step->status, tok})}};
+      case wire::kTypeFriendAction:
+        return {{wire::kTypeFriendActionResult, wire::Encode(wire::FriendActionResult{r.seq, step->status, 0, {}})}};
+      case wire::kTypeFriendInvite:
+        return {{wire::kTypeFriendInviteResult, wire::Encode(wire::FriendInviteResult{r.seq, step->status, 0})}};
+      case wire::kTypeRoomLookup:
+        return {{wire::kTypeRoomLookupResult, wire::Encode(wire::RoomLookupResult{r.seq, step->status})}};
       default:
         return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, step->status})}};
     }

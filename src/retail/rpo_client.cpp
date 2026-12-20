@@ -233,7 +233,9 @@ uint32_t Le32(const uint8_t* p) {
 bool IsReplyType(uint8_t t) {
   return t == wire::kTypeAck || t == wire::kTypeRoomCreated || t == wire::kTypeRoomList ||
          t == wire::kTypeRoomJoined || t == wire::kTypeStats || t == wire::kTypeBoard ||
-         t == wire::kTypeEconomyState;
+         t == wire::kTypeEconomyState || t == wire::kTypeFriendsState ||
+         t == wire::kTypeFriendSearchResult || t == wire::kTypeFriendActionResult ||
+         t == wire::kTypeFriendInviteResult || t == wire::kTypeRoomLookupResult;
 }
 
 // A server reply's body decodes as its type says (WIRE.md: a malformed message closes the connection).
@@ -246,6 +248,11 @@ bool ReplyDecodes(uint8_t t, std::span<const uint8_t> b) {
     case wire::kTypeStats: return wire::DecodeStats(b).has_value();
     case wire::kTypeBoard: return wire::DecodeBoard(b).has_value();
     case wire::kTypeEconomyState: return wire::DecodeEconomyState(b).has_value();
+    case wire::kTypeFriendsState: return wire::DecodeFriendsState(b).has_value();
+    case wire::kTypeFriendSearchResult: return wire::DecodeFriendSearchResult(b).has_value();
+    case wire::kTypeFriendActionResult: return wire::DecodeFriendActionResult(b).has_value();
+    case wire::kTypeFriendInviteResult: return wire::DecodeFriendInviteResult(b).has_value();
+    case wire::kTypeRoomLookupResult: return wire::DecodeRoomLookupResult(b).has_value();
     default: return false;
   }
 }
@@ -279,15 +286,21 @@ bool RequestDecodes(uint8_t t, std::span<const uint8_t> b, bool post) {
     case wire::kTypeEconomyBuy: return wire::DecodeEconomyBuy(b).has_value();
     case wire::kTypeEconomyMilestone: return wire::DecodeEconomyMilestone(b).has_value();
     case wire::kTypeEconomyEquip: return wire::DecodeEconomyEquip(b).has_value();
+    case wire::kTypeFriendsSync: return wire::DecodeFriendsSync(b).has_value();
+    case wire::kTypeFriendSearch: return wire::DecodeFriendSearch(b).has_value();
+    case wire::kTypeFriendAction: return wire::DecodeFriendAction(b).has_value();
+    case wire::kTypePresenceSet: return wire::DecodePresenceSet(b).has_value();
+    case wire::kTypeFriendInvite: return wire::DecodeFriendInvite(b).has_value();
+    case wire::kTypeRoomLookup: return wire::DecodeRoomLookup(b).has_value();
     default: return false;
   }
 }
 
-// WIRE.md W1: types whose valid body is empty (PING, REPLACED, PROMO_LIST, ECONOMY_GET). An empty Encode result is
-// framed only for these.
+// WIRE.md W1: types whose valid body is empty (PING, REPLACED, PROMO_LIST, ECONOMY_GET, FRIENDS_SYNC). An empty Encode
+// result is framed only for these.
 bool EmptyBodyType(uint8_t t) {
   return t == wire::kTypePing || t == wire::kTypeReplaced || t == wire::kTypePromoList ||
-         t == wire::kTypeEconomyGet;
+         t == wire::kTypeEconomyGet || t == wire::kTypeFriendsSync;
 }
 
 const char* ResultName(SignIn::Result r) {
@@ -926,6 +939,9 @@ void Client::QueueAutoRequestsLocked() {
   }
   out_.push_back({0, 0, wire::kTypePromoList, {}});
   out_.push_back({0, 0, wire::kTypeEconomyGet, {}});
+  if (cfg_.on_friends_state) {
+    out_.push_back({0, 0, wire::kTypeFriendsSync, {}});
+  }
 }
 
 // ---- the client thread ----
@@ -1094,75 +1110,92 @@ bool Client::HandleFrame(Conn* c, std::span<const uint8_t> bytes, End* end) {
       if (es && es->req == 0) return true;  // unsolicited push (e.g. after PROMO_CLAIM)
     }
     uint32_t req = Le32(body.data());
-    std::lock_guard<std::mutex> l(mu_);
-    auto ss = seq_to_sync_.find(req);
-    if (ss != seq_to_sync_.end()) {
-      const uint32_t sid = ss->second;
-      seq_to_sync_.erase(ss);
-      auto sw = sync_waits_.find(sid);
-      if (sw != sync_waits_.end()) {
-        auto& slot = sw->second;
-        if (es && (slot->type == wire::kTypeEconomyBuy || slot->type == wire::kTypeEconomyMilestone)) {
-          slot->economy = std::move(*es);
-          slot->ok = true;
-          slot->done = true;
-        } else if (type == wire::kTypeAck && slot->type == wire::kTypePromoClaim) {
-          slot->ok = (body[4] == 0);
-          slot->done = true;
-          ++counters_.post_replies;
-          if (body[4] != 0) ++counters_.post_nonzero;
-        } else if (type == wire::kTypeAck &&
-                   (slot->type == wire::kTypeEconomyBuy || slot->type == wire::kTypeEconomyMilestone)) {
-          slot->ok = false;
-          slot->done = true;
-          ++counters_.post_replies;
-          if (body[4] != 0) ++counters_.post_nonzero;
-        } else {
-          slot->ok = false;
-          slot->done = true;
-          ++counters_.late_replies;
+    if (type == wire::kTypeFriendsState && req == 0) {
+      auto fs = wire::DecodeFriendsState(body);
+      if (fs && cfg_.on_friends_state) cfg_.on_friends_state(*fs);  // outside mu_
+      return true;
+    }
+    bool dispatch_friends_state = false;
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      auto ss = seq_to_sync_.find(req);
+      if (ss != seq_to_sync_.end()) {
+        const uint32_t sid = ss->second;
+        seq_to_sync_.erase(ss);
+        auto sw = sync_waits_.find(sid);
+        if (sw != sync_waits_.end()) {
+          auto& slot = sw->second;
+          if (es && (slot->type == wire::kTypeEconomyBuy || slot->type == wire::kTypeEconomyMilestone)) {
+            slot->economy = std::move(*es);
+            slot->ok = true;
+            slot->done = true;
+          } else if (type == wire::kTypeAck && slot->type == wire::kTypePromoClaim) {
+            slot->ok = (body[4] == 0);
+            slot->done = true;
+            ++counters_.post_replies;
+            if (body[4] != 0) ++counters_.post_nonzero;
+          } else if (type == wire::kTypeAck &&
+                     (slot->type == wire::kTypeEconomyBuy || slot->type == wire::kTypeEconomyMilestone)) {
+            slot->ok = false;
+            slot->done = true;
+            ++counters_.post_replies;
+            if (body[4] != 0) ++counters_.post_nonzero;
+          } else {
+            slot->ok = false;
+            slot->done = true;
+            ++counters_.late_replies;
+          }
+          sync_cv_.notify_all();
+          return true;
         }
-        sync_cv_.notify_all();
+        ++counters_.late_replies;
         return true;
       }
-      ++counters_.late_replies;
-      return true;
-    }
-    auto st = seq_to_ticket_.find(req);
-    if (st != seq_to_ticket_.end()) {
-      auto it = tickets_.find(st->second);
-      seq_to_ticket_.erase(st);
-      if (it != tickets_.end() && it->second.state == TState::kSent && Clock::now() < it->second.deadline) {
-        it->second.state = TState::kReply;
-        it->second.ready_at = Clock::now();
-        it->second.type = type;
-        it->second.body.assign(body.begin(), body.end());
+      auto st = seq_to_ticket_.find(req);
+      if (st != seq_to_ticket_.end()) {
+        auto it = tickets_.find(st->second);
+        seq_to_ticket_.erase(st);
+        if (it != tickets_.end() && it->second.state == TState::kSent && Clock::now() < it->second.deadline) {
+          it->second.state = TState::kReply;
+          it->second.ready_at = Clock::now();
+          it->second.type = type;
+          it->second.body.assign(body.begin(), body.end());
+          return true;
+        }
+        ++counters_.late_replies;
         return true;
       }
-      ++counters_.late_replies;
-      return true;
-    }
-    auto pc = std::find_if(pending_promo_claims_.begin(), pending_promo_claims_.end(),
-                           [req](const PendingPromoClaim& p) { return p.inflight_seq == req; });
-    if (pc != pending_promo_claims_.end()) {
-      if (type == wire::kTypeAck && (body[4] == 0 || body[4] == 2)) {
-        pending_promo_claims_.erase(pc);
+      auto pc = std::find_if(pending_promo_claims_.begin(), pending_promo_claims_.end(),
+                             [req](const PendingPromoClaim& p) { return p.inflight_seq == req; });
+      if (pc != pending_promo_claims_.end()) {
+        if (type == wire::kTypeAck && (body[4] == 0 || body[4] == 2)) {
+          pending_promo_claims_.erase(pc);
+        } else {
+          pc->inflight_seq = 0;
+          pc->due_at = Clock::now() + std::chrono::milliseconds(cfg_.stats_retry_ms);
+        }
+        ++counters_.post_replies;
+        if (type == wire::kTypeAck && body[4] != 0) ++counters_.post_nonzero;
+        return true;
+      }
+      auto ps = std::find(post_seqs_.begin(), post_seqs_.end(), req);
+      if (ps != post_seqs_.end()) {
+        post_seqs_.erase(ps);
+        ++counters_.post_replies;
+        if (type == wire::kTypeAck && body[4] != 0) ++counters_.post_nonzero;
+        if (type == wire::kTypeFriendsState) {
+          dispatch_friends_state = true;
+        } else {
+          return true;
+        }
       } else {
-        pc->inflight_seq = 0;
-        pc->due_at = Clock::now() + std::chrono::milliseconds(cfg_.stats_retry_ms);
+        ++counters_.late_replies;
+        return true;
       }
-      ++counters_.post_replies;
-      if (type == wire::kTypeAck && body[4] != 0) ++counters_.post_nonzero;
-      return true;
     }
-    auto ps = std::find(post_seqs_.begin(), post_seqs_.end(), req);
-    if (ps != post_seqs_.end()) {
-      post_seqs_.erase(ps);
-      ++counters_.post_replies;
-      if (type == wire::kTypeAck && body[4] != 0) ++counters_.post_nonzero;
-      return true;
+    if (dispatch_friends_state && cfg_.on_friends_state) {
+      if (auto fs = wire::DecodeFriendsState(body)) cfg_.on_friends_state(*fs);  // outside mu_
     }
-    ++counters_.late_replies;
     return true;
   }
   switch (type) {
@@ -1231,6 +1264,33 @@ bool Client::HandleFrame(Conn* c, std::span<const uint8_t> bytes, End* end) {
         match_settled_.push_back(*ms);
         if (match_settled_.size() > kMaxPushes) match_settled_.pop_front(), ++counters_.push_drops;
       }
+      return true;
+    }
+    case wire::kTypeFriendPresencePush: {
+      auto fp = wire::DecodeFriendPresencePush(body);
+      if (!fp) {
+        Say("malformed FRIEND_PRESENCE_PUSH from the server: connection closed");
+        return false;
+      }
+      if (cfg_.on_friend_presence) cfg_.on_friend_presence(*fp);
+      return true;
+    }
+    case wire::kTypeFriendEventPush: {
+      auto fe = wire::DecodeFriendEventPush(body);
+      if (!fe) {
+        Say("malformed FRIEND_EVENT_PUSH from the server: connection closed");
+        return false;
+      }
+      if (cfg_.on_friend_event) cfg_.on_friend_event(*fe);
+      return true;
+    }
+    case wire::kTypeFriendInvitePush: {
+      auto fi = wire::DecodeFriendInvitePush(body);
+      if (!fi) {
+        Say("malformed FRIEND_INVITE_PUSH from the server: connection closed");
+        return false;
+      }
+      if (cfg_.on_friend_invite) cfg_.on_friend_invite(*fi);
       return true;
     }
     default:
