@@ -62,6 +62,8 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_menu.cpp
     src/doa4_online_view.cpp
     src/doa4_online_tab.cpp
+    src/doa4_friends_view.cpp
+    src/doa4_friends_tab.cpp
     src/doa4_updater.cpp
     src/doa4_updater_zip.cpp
     src/doa4_net_overlay.cpp

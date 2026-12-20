@@ -5,6 +5,7 @@
 #include <imgui.h>
 #include <rex/logging/log_category.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -186,6 +187,24 @@ void NetOverlay::OnDraw(ImGuiIO& io) {
           break;
       }
       ImGui::SetWindowFontScale(1.0f);
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+  }
+  if (!content.friend_toast.empty()) {
+    // Friends/presence/invite toast notification: non-interactive rounded box anchored at bottom-right.
+    const float wrap_w = std::min(420.0f, io.DisplaySize.x * 0.45f);
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 16.0f, io.DisplaySize.y - 16.0f), ImGuiCond_Always,
+                            ImVec2(1.0f, 1.0f));
+    ImGui::SetNextWindowBgAlpha(0.86f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 8.0f));
+    if (ImGui::Begin("##doa4_friend_toast", nullptr, flags)) {
+      ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap_w);
+      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.97f, 1.0f, 1.0f));
+      ImGui::TextUnformatted(content.friend_toast.c_str());
+      ImGui::PopStyleColor();
+      ImGui::PopTextWrapPos();
     }
     ImGui::End();
     ImGui::PopStyleVar(2);

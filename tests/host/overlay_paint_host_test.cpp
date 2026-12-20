@@ -77,6 +77,7 @@ static void TestEveryField() {
   base.fps = "FPS 60";
   base.match_box = "Ping 17 ms   Delay 2 frames";
   base.notice = "Update available: 0.3.2";
+  base.friend_toast = "Alice is now online";
   Gate g;
   for (int i = 0; i < kSettleDraws; ++i) g.Drew(base);
   CHECK(!g.NeedsPaint(base));
@@ -95,7 +96,46 @@ static void TestEveryField() {
   c = base;
   c.notice = "";
   CHECK(g.NeedsPaint(c));
+  c = base;
+  c.friend_toast = "";
+  CHECK(g.NeedsPaint(c));
   CHECK(!g.NeedsPaint(base));  // and the unchanged content still needs none
+}
+
+// Setting friend_toast needs kSettleDraws paints then settles; clearing it triggers repaint again.
+static void TestFriendToastSettleAndClear() {
+  Gate g;
+  const Content empty;
+  for (int i = 0; i < kSettleDraws; ++i) g.Drew(empty);
+  CHECK(!g.NeedsPaint(empty));
+
+  Content shown;
+  shown.friend_toast = "Alice invited you to a DOA ONLINE lobby - Press Esc -> Friends";
+  CHECK(g.NeedsPaint(shown));
+  CHECK(g.Drew(shown));
+  CHECK(g.NeedsPaint(shown));
+  CHECK(!g.Drew(shown));
+  CHECK(g.NeedsPaint(shown));
+  CHECK(!g.Drew(shown));
+  CHECK(!g.NeedsPaint(shown));  // settled after kSettleDraws
+
+  // Replacing toast with a different message needs paints again.
+  Content next;
+  next.friend_toast = "Bob accepted your friend request";
+  CHECK(g.NeedsPaint(next));
+  CHECK(g.Drew(next));
+  CHECK(!g.Drew(next));
+  CHECK(!g.Drew(next));
+  CHECK(!g.NeedsPaint(next));
+
+  // Clearing friend_toast triggers repaint again until settled.
+  CHECK(g.NeedsPaint(empty));
+  CHECK(g.Drew(empty));
+  CHECK(g.NeedsPaint(empty));
+  CHECK(!g.Drew(empty));
+  CHECK(g.NeedsPaint(empty));
+  CHECK(!g.Drew(empty));
+  CHECK(!g.NeedsPaint(empty));
 }
 
 using doa4::overlay_paint::HoldWatch;
@@ -157,6 +197,7 @@ int main() {
   TestSettle();
   TestChangeRestartsCount();
   TestEveryField();
+  TestFriendToastSettleAndClear();
   TestSlowGameIsNotAHold();
   TestHold();
   TestCountKeptWithoutOverlay();
