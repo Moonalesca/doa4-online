@@ -655,6 +655,263 @@
     }
   },
   {
+    "name": "friends_sync",
+    "side": "tcp",
+    "type": 80,
+    "hex": "",
+    "fields": {}
+  },
+  {
+    "name": "friends_state",
+    "side": "tcp",
+    "type": 81,
+    "hex": "242322210302010101000101010000000900064b6173756d692b09d1d2d3d4d5d6d7d80402020106020202000202020000000900035279750901000000000000000000000000000103030300054179616e6501040404000648617961746501d1d2d3d4d5d6d7d801010100064b6173756d6904020201062701",
+    "fields": {
+      "req": 555885348,
+      "privacy_flags": 3,
+      "friends": [
+        {
+          "number": 65793,
+          "xuid": 2533274790461697,
+          "name": "Kasumi",
+          "flags": 43,
+          "activity": 9,
+          "sid": "d1d2d3d4d5d6d7d8",
+          "pub_slots": 4,
+          "priv_slots": 2,
+          "filled_pub": 2,
+          "filled_priv": 1,
+          "effective_cap": 6
+        },
+        {
+          "number": 131586,
+          "xuid": 2533274790527490,
+          "name": "Ryu",
+          "flags": 9,
+          "activity": 1,
+          "sid": "0000000000000000",
+          "pub_slots": 0,
+          "priv_slots": 0,
+          "filled_pub": 0,
+          "filled_priv": 0,
+          "effective_cap": 0
+        }
+      ],
+      "incoming": [
+        {
+          "number": 197379,
+          "name": "Ayane"
+        }
+      ],
+      "outgoing": [
+        {
+          "number": 263172,
+          "name": "Hayate"
+        }
+      ],
+      "invites": [
+        {
+          "sid": "d1d2d3d4d5d6d7d8",
+          "inviter_number": 65793,
+          "inviter_name": "Kasumi",
+          "pub_slots": 4,
+          "priv_slots": 2,
+          "filled_pub": 2,
+          "filled_priv": 1,
+          "effective_cap": 6,
+          "expires_s": 295
+        }
+      ]
+    }
+  },
+  {
+    "name": "friend_search",
+    "side": "tcp",
+    "type": 82,
+    "hex": "034b6173",
+    "fields": {
+      "prefix": "Kas"
+    }
+  },
+  {
+    "name": "friend_search_result",
+    "side": "tcp",
+    "type": 83,
+    "hex": "353332310201010100064b6173756d690105050500074b6173756d693200",
+    "fields": {
+      "req": 825373493,
+      "hits": [
+        {
+          "number": 65793,
+          "name": "Kasumi",
+          "relation": 1
+        },
+        {
+          "number": 328965,
+          "name": "Kasumi2",
+          "relation": 0
+        }
+      ]
+    }
+  },
+  {
+    "name": "friend_action",
+    "side": "tcp",
+    "type": 84,
+    "hex": "0105050500064b6173756d69",
+    "fields": {
+      "op": 1,
+      "target_number": 328965,
+      "target_name": "Kasumi"
+    }
+  },
+  {
+    "name": "friend_action_result",
+    "side": "tcp",
+    "type": 85,
+    "hex": "454342410105050500064b6173756d69",
+    "fields": {
+      "req": 1094861637,
+      "status": 1,
+      "target_number": 328965,
+      "target_name": "Kasumi"
+    }
+  },
+  {
+    "name": "presence_set",
+    "side": "tcp",
+    "type": 86,
+    "hex": "0906",
+    "fields": {
+      "activity": 9,
+      "privacy_flags": 6
+    }
+  },
+  {
+    "name": "friend_invite",
+    "side": "tcp",
+    "type": 87,
+    "hex": "d2d3d4d5d6d7d8d902020200",
+    "fields": {
+      "sid": "d2d3d4d5d6d7d8d9",
+      "target_number": 131586
+    }
+  },
+  {
+    "name": "friend_invite_result",
+    "side": "tcp",
+    "type": 88,
+    "hex": "555352510003",
+    "fields": {
+      "req": 1364349781,
+      "status": 0,
+      "sent_count": 3
+    }
+  },
+  {
+    "name": "room_lookup",
+    "side": "tcp",
+    "type": 89,
+    "hex": "d3d4d5d6d7d8d9da",
+    "fields": {
+      "sid": "d3d4d5d6d7d8d9da"
+    }
+  },
+  {
+    "name": "room_lookup_result",
+    "side": "tcp",
+    "type": 90,
+    "hex": "6563626100030202020104d3d4d5d6d7d8d9da0101010003042a000108004142434445464748040051525354",
+    "fields": {
+      "req": 1633837925,
+      "status": 0,
+      "flags": 3,
+      "pub_slots": 2,
+      "priv_slots": 2,
+      "filled_pub": 2,
+      "filled_priv": 1,
+      "effective_cap": 4,
+      "room": {
+        "sid": "d3d4d5d6d7d8d9da",
+        "host_number": 65793,
+        "filled": 3,
+        "total": 4,
+        "host_rtt_ms": 42,
+        "verdict": 1,
+        "record": "4142434445464748",
+        "qos": "51525354"
+      }
+    }
+  },
+  {
+    "name": "room_lookup_result_no_room",
+    "side": "tcp",
+    "type": 90,
+    "hex": "6663626103040400020004",
+    "fields": {
+      "req": 1633837926,
+      "status": 3,
+      "flags": 4,
+      "pub_slots": 4,
+      "priv_slots": 0,
+      "filled_pub": 2,
+      "filled_priv": 0,
+      "effective_cap": 4,
+      "room": null
+    }
+  },
+  {
+    "name": "friend_presence_push",
+    "side": "tcp",
+    "type": 91,
+    "hex": "010101000101010000000900064b6173756d691f0ad4d5d6d7d8d9dadb0202020104",
+    "fields": {
+      "entry": {
+        "number": 65793,
+        "xuid": 2533274790461697,
+        "name": "Kasumi",
+        "flags": 31,
+        "activity": 10,
+        "sid": "d4d5d6d7d8d9dadb",
+        "pub_slots": 2,
+        "priv_slots": 2,
+        "filled_pub": 2,
+        "filled_priv": 1,
+        "effective_cap": 4
+      }
+    }
+  },
+  {
+    "name": "friend_event_push",
+    "side": "tcp",
+    "type": 92,
+    "hex": "0103030300054179616e65",
+    "fields": {
+      "event": 1,
+      "number": 197379,
+      "name": "Ayane"
+    }
+  },
+  {
+    "name": "friend_invite_push",
+    "side": "tcp",
+    "type": 93,
+    "hex": "d5d6d7d8d9dadbdc01010100064b6173756d6902020200042c01",
+    "fields": {
+      "invite": {
+        "sid": "d5d6d7d8d9dadbdc",
+        "inviter_number": 65793,
+        "inviter_name": "Kasumi",
+        "pub_slots": 2,
+        "priv_slots": 2,
+        "filled_pub": 2,
+        "filled_priv": 0,
+        "effective_cap": 4,
+        "expires_s": 300
+      }
+    }
+  },
+  {
     "name": "udp_hello0",
     "side": "udp",
     "type": 1,

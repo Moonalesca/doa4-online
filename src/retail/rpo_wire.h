@@ -63,6 +63,10 @@ inline constexpr uint16_t kMinZackCashPct = 100, kMaxZackCashPct = 1000;
 inline constexpr uint8_t kMaxLobbyId = 10;
 inline constexpr size_t kMaxEconomyBlob = 16384;
 inline constexpr size_t kMaxTeamPlayers = 2;
+inline constexpr size_t kMaxFriends = 100;
+inline constexpr size_t kMaxFriendReqs = 50;
+inline constexpr size_t kMaxFriendInvites = 32;
+inline constexpr size_t kMaxFriendSearch = 20;
 inline constexpr size_t kMaxU8Count = 255;
 inline constexpr size_t kMaxGamePayload = 1210;
 inline constexpr size_t kUdpHeader = 6;
@@ -83,7 +87,12 @@ inline constexpr uint8_t kTypeHello = 1, kTypeChallenge = 2, kTypeRefuse = 3, kT
                          kTypeMatchStart = 70, kTypeMatchResult = 71, kTypeMatchSettled = 72,
                          kTypeRoomBonusClaim = 73, kTypeEconomyGet = 74, kTypeEconomyState = 75,
                          kTypeEconomyMigrate = 76, kTypeEconomyBuy = 77, kTypeEconomyMilestone = 78,
-                         kTypeEconomyEquip = 79;
+                         kTypeEconomyEquip = 79,
+                         kTypeFriendsSync = 80, kTypeFriendsState = 81, kTypeFriendSearch = 82,
+                         kTypeFriendSearchResult = 83, kTypeFriendAction = 84, kTypeFriendActionResult = 85,
+                         kTypePresenceSet = 86, kTypeFriendInvite = 87, kTypeFriendInviteResult = 88,
+                         kTypeRoomLookup = 89, kTypeRoomLookupResult = 90, kTypeFriendPresencePush = 91,
+                         kTypeFriendEventPush = 92, kTypeFriendInvitePush = 93;
 // Promo flags and claim stages.
 inline constexpr uint8_t kPromoFlagPopupPending = 1u << 0, kPromoFlagLobbyPending = 1u << 1,
                          kPromoFlagLobbyFallbackPick = 1u << 2;
@@ -95,6 +104,32 @@ inline constexpr uint8_t kMatchStatusSettled = 0, kMatchStatusConflict = 1, kMat
                          kMatchStatusForfeit = 3;
 inline constexpr uint8_t kEconomyFlagMigrated = 1u << 0, kEconomyFlagMigrationEligible = 1u << 1,
                          kEconomyFlagForceClearNewBadges = 1u << 2;
+// Friends, presence, invites, and room-lookup flags and enums (types 80..93).
+inline constexpr uint8_t kFriendFlagOnline = 1u << 0, kFriendFlagInRoom = 1u << 1, kFriendFlagInMatch = 1u << 2,
+                         kFriendFlagSameBuild = 1u << 3, kFriendFlagInviteOnly = 1u << 4,
+                         kFriendFlagHasInvite = 1u << 5;
+inline constexpr uint8_t kFriendRelationNone = 0, kFriendRelationFriend = 1, kFriendRelationOutgoing = 2,
+                         kFriendRelationIncoming = 3;
+inline constexpr uint8_t kFriendActionReqByName = 1, kFriendActionReqByNum = 2, kFriendActionAccept = 3,
+                         kFriendActionDecline = 4, kFriendActionCancel = 5, kFriendActionRemove = 6,
+                         kFriendActionAcceptAll = 7, kFriendActionDeclineAll = 8;
+inline constexpr uint8_t kFriendActionStatusOk = 0, kFriendActionStatusAutoAccepted = 1,
+                         kFriendActionStatusNotFound = 2, kFriendActionStatusSelf = 3,
+                         kFriendActionStatusAlreadyFriend = 4, kFriendActionStatusAlreadyRequested = 5,
+                         kFriendActionStatusListFull = 6, kFriendActionStatusTargetFull = 7,
+                         kFriendActionStatusTooManyPending = 8, kFriendActionStatusGone = 9,
+                         kFriendActionStatusInvalid = 10;
+inline constexpr uint8_t kPrivacyAppearOffline = 1u << 0, kPrivacyInviteOnlyRooms = 1u << 1,
+                         kPrivacyPersistOptions = 1u << 2;
+inline constexpr uint8_t kFriendInviteStatusOk = 0, kFriendInviteStatusNotInRoom = 1, kFriendInviteStatusRoomFull = 2,
+                         kFriendInviteStatusNotFriend = 3, kFriendInviteStatusOffline = 4,
+                         kFriendInviteStatusAlreadyInRoom = 5, kFriendInviteStatusCooldown = 6;
+inline constexpr uint8_t kRoomLookupStatusOk = 0, kRoomLookupStatusNoRoom = 1, kRoomLookupStatusFull = 2,
+                         kRoomLookupStatusInviteOnly = 3, kRoomLookupStatusWrongBuild = 4;
+inline constexpr uint8_t kLookupFlagHasRoom = 1u << 0, kLookupFlagHasInvite = 1u << 1,
+                         kLookupFlagInviteOnly = 1u << 2;
+inline constexpr uint8_t kFriendEventReqReceived = 1, kFriendEventReqAccepted = 2, kFriendEventReqDeclined = 3,
+                         kFriendEventReqCancelled = 4, kFriendEventFriendRemoved = 5;
 // UDP datagram kinds.
 inline constexpr uint8_t kKindHello0 = 1, kKindCookie = 2, kKindHello1 = 3, kKindHelloOk = 4, kKindPing = 5,
                          kKindPong = 6, kKindRelay = 7, kKindDirect = 8;
@@ -143,6 +178,7 @@ struct RoomEntry {  // one room of a ROOM_LIST
   uint8_t verdict = 0;
   Bytes record;  // blob16(8192)
   Bytes qos;     // blob16(4096)
+  bool operator==(const RoomEntry&) const = default;
 };
 
 // ---- W1 handshake ----
@@ -391,6 +427,125 @@ struct EconomyEquip {  // 79
   bool operator==(const EconomyEquip&) const = default;
 };
 
+// ---- friends, presence, invites & room lookup (types 80..93) ----
+struct FriendEntry {
+  uint32_t number = 0;
+  uint64_t xuid = 0;
+  std::string name;  // str15
+  uint8_t flags = 0;
+  uint8_t activity = 0;
+  Sid sid{};
+  uint8_t pub_slots = 0;
+  uint8_t priv_slots = 0;
+  uint8_t filled_pub = 0;
+  uint8_t filled_priv = 0;
+  uint8_t effective_cap = 0;
+  bool operator==(const FriendEntry&) const = default;
+};
+struct FriendReqEntry {
+  uint32_t number = 0;
+  std::string name;  // str15
+  bool operator==(const FriendReqEntry&) const = default;
+};
+struct FriendInviteEntry {
+  Sid sid{};
+  uint32_t inviter_number = 0;
+  std::string inviter_name;  // str15
+  uint8_t pub_slots = 0;
+  uint8_t priv_slots = 0;
+  uint8_t filled_pub = 0;
+  uint8_t filled_priv = 0;
+  uint8_t effective_cap = 0;
+  uint16_t expires_s = 0;
+  bool operator==(const FriendInviteEntry&) const = default;
+};
+struct FriendSearchHit {
+  uint32_t number = 0;
+  std::string name;  // str15
+  uint8_t relation = 0;
+  bool operator==(const FriendSearchHit&) const = default;
+};
+struct FriendsSync {  // 80, empty
+  bool operator==(const FriendsSync&) const = default;
+};
+struct FriendsState {  // 81
+  uint32_t req = 0;
+  uint8_t privacy_flags = 0;
+  std::vector<FriendEntry> friends;        // 0 to 100
+  std::vector<FriendReqEntry> incoming;    // 0 to 50
+  std::vector<FriendReqEntry> outgoing;    // 0 to 50
+  std::vector<FriendInviteEntry> invites;  // 0 to 32
+  bool operator==(const FriendsState&) const = default;
+};
+struct FriendSearch {  // 82
+  std::string prefix;  // str15
+  bool operator==(const FriendSearch&) const = default;
+};
+struct FriendSearchResult {  // 83
+  uint32_t req = 0;
+  std::vector<FriendSearchHit> hits;  // 0 to 20
+  bool operator==(const FriendSearchResult&) const = default;
+};
+struct FriendAction {  // 84
+  uint8_t op = 0;
+  uint32_t target_number = 0;
+  std::string target_name;  // str15
+  bool operator==(const FriendAction&) const = default;
+};
+struct FriendActionResult {  // 85
+  uint32_t req = 0;
+  uint8_t status = 0;
+  uint32_t target_number = 0;
+  std::string target_name;  // str15
+  bool operator==(const FriendActionResult&) const = default;
+};
+struct PresenceSet {  // 86
+  uint8_t activity = 0;
+  uint8_t privacy_flags = 0;
+  bool operator==(const PresenceSet&) const = default;
+};
+struct FriendInvite {  // 87
+  Sid sid{};
+  uint32_t target_number = 0;
+  bool operator==(const FriendInvite&) const = default;
+};
+struct FriendInviteResult {  // 88
+  uint32_t req = 0;
+  uint8_t status = 0;
+  uint8_t sent_count = 0;
+  bool operator==(const FriendInviteResult&) const = default;
+};
+struct RoomLookup {  // 89
+  Sid sid{};
+  bool operator==(const RoomLookup&) const = default;
+};
+struct RoomLookupResult {  // 90
+  uint32_t req = 0;
+  uint8_t status = 0;
+  uint8_t flags = 0;
+  uint8_t pub_slots = 0;
+  uint8_t priv_slots = 0;
+  uint8_t filled_pub = 0;
+  uint8_t filled_priv = 0;
+  uint8_t effective_cap = 0;
+  std::optional<RoomEntry> room;  // present iff (flags & kLookupFlagHasRoom) != 0
+  bool operator==(const RoomLookupResult&) const = default;
+};
+struct FriendPresencePush {  // 91
+  FriendEntry entry;
+  bool operator==(const FriendPresencePush&) const = default;
+};
+struct FriendEventPush {  // 92
+  uint8_t event = 0;
+  uint32_t number = 0;
+  std::string name;  // str15
+  bool operator==(const FriendEventPush&) const = default;
+};
+struct FriendInvitePush {  // 93
+  FriendInviteEntry invite;
+  bool operator==(const FriendInvitePush&) const = default;
+};
+
 // ---- W2 room side (each encodes and decodes with its 6-byte header) ----
 struct Hello0 {  // 1, exactly 64 bytes, zero padding
   uint32_t number = 0;
@@ -480,6 +635,20 @@ Bytes Encode(const EconomyMigrate&);
 Bytes Encode(const EconomyBuy&);
 Bytes Encode(const EconomyMilestone&);
 Bytes Encode(const EconomyEquip&);
+Bytes Encode(const FriendsSync&);
+Bytes Encode(const FriendsState&);
+Bytes Encode(const FriendSearch&);
+Bytes Encode(const FriendSearchResult&);
+Bytes Encode(const FriendAction&);
+Bytes Encode(const FriendActionResult&);
+Bytes Encode(const PresenceSet&);
+Bytes Encode(const FriendInvite&);
+Bytes Encode(const FriendInviteResult&);
+Bytes Encode(const RoomLookup&);
+Bytes Encode(const RoomLookupResult&);
+Bytes Encode(const FriendPresencePush&);
+Bytes Encode(const FriendEventPush&);
+Bytes Encode(const FriendInvitePush&);
 Bytes Encode(const Hello0&);
 Bytes Encode(const Cookie&);
 Bytes Encode(const Hello1&);
@@ -534,6 +703,20 @@ std::optional<EconomyMigrate> DecodeEconomyMigrate(std::span<const uint8_t>);
 std::optional<EconomyBuy> DecodeEconomyBuy(std::span<const uint8_t>);
 std::optional<EconomyMilestone> DecodeEconomyMilestone(std::span<const uint8_t>);
 std::optional<EconomyEquip> DecodeEconomyEquip(std::span<const uint8_t>);
+std::optional<FriendsSync> DecodeFriendsSync(std::span<const uint8_t>);
+std::optional<FriendsState> DecodeFriendsState(std::span<const uint8_t>);
+std::optional<FriendSearch> DecodeFriendSearch(std::span<const uint8_t>);
+std::optional<FriendSearchResult> DecodeFriendSearchResult(std::span<const uint8_t>);
+std::optional<FriendAction> DecodeFriendAction(std::span<const uint8_t>);
+std::optional<FriendActionResult> DecodeFriendActionResult(std::span<const uint8_t>);
+std::optional<PresenceSet> DecodePresenceSet(std::span<const uint8_t>);
+std::optional<FriendInvite> DecodeFriendInvite(std::span<const uint8_t>);
+std::optional<FriendInviteResult> DecodeFriendInviteResult(std::span<const uint8_t>);
+std::optional<RoomLookup> DecodeRoomLookup(std::span<const uint8_t>);
+std::optional<RoomLookupResult> DecodeRoomLookupResult(std::span<const uint8_t>);
+std::optional<FriendPresencePush> DecodeFriendPresencePush(std::span<const uint8_t>);
+std::optional<FriendEventPush> DecodeFriendEventPush(std::span<const uint8_t>);
+std::optional<FriendInvitePush> DecodeFriendInvitePush(std::span<const uint8_t>);
 std::optional<Hello0> DecodeHello0(std::span<const uint8_t>);
 std::optional<Cookie> DecodeCookie(std::span<const uint8_t>);
 std::optional<Hello1> DecodeHello1(std::span<const uint8_t>);

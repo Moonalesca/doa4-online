@@ -451,6 +451,92 @@ std::string F(const EconomyBuy& m) {
 }
 std::string F(const EconomyMilestone& m) { return O().f("owned_z", J(m.owned_z)).done(); }
 std::string F(const EconomyEquip& m) { return O().f("equip_z", J(m.equip_z)).done(); }
+std::string F(const FriendEntry& e) {
+  return O()
+      .f("number", J(e.number))
+      .f("xuid", J(e.xuid))
+      .f("name", J(e.name))
+      .f("flags", J(e.flags))
+      .f("activity", J(e.activity))
+      .f("sid", J(e.sid))
+      .f("pub_slots", J(e.pub_slots))
+      .f("priv_slots", J(e.priv_slots))
+      .f("filled_pub", J(e.filled_pub))
+      .f("filled_priv", J(e.filled_priv))
+      .f("effective_cap", J(e.effective_cap))
+      .done();
+}
+std::string F(const FriendReqEntry& e) { return O().f("number", J(e.number)).f("name", J(e.name)).done(); }
+std::string F(const FriendInviteEntry& e) {
+  return O()
+      .f("sid", J(e.sid))
+      .f("inviter_number", J(e.inviter_number))
+      .f("inviter_name", J(e.inviter_name))
+      .f("pub_slots", J(e.pub_slots))
+      .f("priv_slots", J(e.priv_slots))
+      .f("filled_pub", J(e.filled_pub))
+      .f("filled_priv", J(e.filled_priv))
+      .f("effective_cap", J(e.effective_cap))
+      .f("expires_s", J(e.expires_s))
+      .done();
+}
+std::string F(const FriendSearchHit& h) {
+  return O().f("number", J(h.number)).f("name", J(h.name)).f("relation", J(h.relation)).done();
+}
+std::string F(const FriendsSync&) { return "{}"; }
+std::string F(const FriendsState& m) {
+  return O()
+      .f("req", J(m.req))
+      .f("privacy_flags", J(m.privacy_flags))
+      .f("friends", List(m.friends, [](const FriendEntry& e) { return F(e); }))
+      .f("incoming", List(m.incoming, [](const FriendReqEntry& e) { return F(e); }))
+      .f("outgoing", List(m.outgoing, [](const FriendReqEntry& e) { return F(e); }))
+      .f("invites", List(m.invites, [](const FriendInviteEntry& e) { return F(e); }))
+      .done();
+}
+std::string F(const FriendSearch& m) { return O().f("prefix", J(m.prefix)).done(); }
+std::string F(const FriendSearchResult& m) {
+  return O().f("req", J(m.req)).f("hits", List(m.hits, [](const FriendSearchHit& h) { return F(h); })).done();
+}
+std::string F(const FriendAction& m) {
+  return O().f("op", J(m.op)).f("target_number", J(m.target_number)).f("target_name", J(m.target_name)).done();
+}
+std::string F(const FriendActionResult& m) {
+  return O()
+      .f("req", J(m.req))
+      .f("status", J(m.status))
+      .f("target_number", J(m.target_number))
+      .f("target_name", J(m.target_name))
+      .done();
+}
+std::string F(const PresenceSet& m) {
+  return O().f("activity", J(m.activity)).f("privacy_flags", J(m.privacy_flags)).done();
+}
+std::string F(const FriendInvite& m) {
+  return O().f("sid", J(m.sid)).f("target_number", J(m.target_number)).done();
+}
+std::string F(const FriendInviteResult& m) {
+  return O().f("req", J(m.req)).f("status", J(m.status)).f("sent_count", J(m.sent_count)).done();
+}
+std::string F(const RoomLookup& m) { return O().f("sid", J(m.sid)).done(); }
+std::string F(const RoomLookupResult& m) {
+  return O()
+      .f("req", J(m.req))
+      .f("status", J(m.status))
+      .f("flags", J(m.flags))
+      .f("pub_slots", J(m.pub_slots))
+      .f("priv_slots", J(m.priv_slots))
+      .f("filled_pub", J(m.filled_pub))
+      .f("filled_priv", J(m.filled_priv))
+      .f("effective_cap", J(m.effective_cap))
+      .f("room", m.room ? F(*m.room) : "null")
+      .done();
+}
+std::string F(const FriendPresencePush& m) { return O().f("entry", F(m.entry)).done(); }
+std::string F(const FriendEventPush& m) {
+  return O().f("event", J(m.event)).f("number", J(m.number)).f("name", J(m.name)).done();
+}
+std::string F(const FriendInvitePush& m) { return O().f("invite", F(m.invite)).done(); }
 std::string F(const Hello0& m) { return O().f("number", J(m.number)).done(); }
 std::string F(const Cookie& m) { return O().f("cookie", J(m.cookie)).done(); }
 std::string F(const Hello1& m) {
@@ -542,6 +628,20 @@ std::vector<Codec> Codecs() {
       Make<EconomyBuy>(true, kTypeEconomyBuy, DecodeEconomyBuy),
       Make<EconomyMilestone>(true, kTypeEconomyMilestone, DecodeEconomyMilestone),
       Make<EconomyEquip>(true, kTypeEconomyEquip, DecodeEconomyEquip),
+      Make<FriendsSync>(true, kTypeFriendsSync, DecodeFriendsSync),
+      Make<FriendsState>(true, kTypeFriendsState, DecodeFriendsState),
+      Make<FriendSearch>(true, kTypeFriendSearch, DecodeFriendSearch),
+      Make<FriendSearchResult>(true, kTypeFriendSearchResult, DecodeFriendSearchResult),
+      Make<FriendAction>(true, kTypeFriendAction, DecodeFriendAction),
+      Make<FriendActionResult>(true, kTypeFriendActionResult, DecodeFriendActionResult),
+      Make<PresenceSet>(true, kTypePresenceSet, DecodePresenceSet),
+      Make<FriendInvite>(true, kTypeFriendInvite, DecodeFriendInvite),
+      Make<FriendInviteResult>(true, kTypeFriendInviteResult, DecodeFriendInviteResult),
+      Make<RoomLookup>(true, kTypeRoomLookup, DecodeRoomLookup),
+      Make<RoomLookupResult>(true, kTypeRoomLookupResult, DecodeRoomLookupResult),
+      Make<FriendPresencePush>(true, kTypeFriendPresencePush, DecodeFriendPresencePush),
+      Make<FriendEventPush>(true, kTypeFriendEventPush, DecodeFriendEventPush),
+      Make<FriendInvitePush>(true, kTypeFriendInvitePush, DecodeFriendInvitePush),
       Make<Hello0>(false, kKindHello0, DecodeHello0),
       Make<Cookie>(false, kKindCookie, DecodeCookie),
       Make<Hello1>(false, kKindHello1, DecodeHello1),
@@ -624,10 +724,10 @@ void VectorRows() {
       if (c->run(Span(bytes.data(), n), nullptr, nullptr)) all_short_refused = false;
     CHECK_MSG(all_short_refused, v.name);
   }
-  CHECK(rows == 54);  // 55 entries in the file, the handshake entry is a frame row
+  CHECK(rows == 69);  // 70 entries in the file, the handshake entry is a frame row
   // every WIRE.md row has at least one vector
   for (const Codec& c : codecs) CHECK((c.tcp ? seen_tcp : seen_udp)[c.type] >= 1);
-  CHECK(codecs.size() == 52);  // 44 W1 types + 8 W2 kinds
+  CHECK(codecs.size() == 66);  // 58 W1 types + 8 W2 kinds
   CHECK(kProto == 3);
   CHECK(kMaxCatalog == 32768);
   CHECK(kMaxEconomyBlob == 16384);
@@ -670,6 +770,76 @@ void VectorRows() {
   CHECK(kMinZackCashPct == 100);
   CHECK(kMaxZackCashPct == 1000);
   CHECK(kMaxLobbyId == 10);
+  CHECK(kTypeFriendsSync == 80);
+  CHECK(kTypeFriendsState == 81);
+  CHECK(kTypeFriendSearch == 82);
+  CHECK(kTypeFriendSearchResult == 83);
+  CHECK(kTypeFriendAction == 84);
+  CHECK(kTypeFriendActionResult == 85);
+  CHECK(kTypePresenceSet == 86);
+  CHECK(kTypeFriendInvite == 87);
+  CHECK(kTypeFriendInviteResult == 88);
+  CHECK(kTypeRoomLookup == 89);
+  CHECK(kTypeRoomLookupResult == 90);
+  CHECK(kTypeFriendPresencePush == 91);
+  CHECK(kTypeFriendEventPush == 92);
+  CHECK(kTypeFriendInvitePush == 93);
+  CHECK(kMaxFriends == 100);
+  CHECK(kMaxFriendReqs == 50);
+  CHECK(kMaxFriendInvites == 32);
+  CHECK(kMaxFriendSearch == 20);
+  CHECK(kFriendFlagOnline == 1u);
+  CHECK(kFriendFlagInRoom == 2u);
+  CHECK(kFriendFlagInMatch == 4u);
+  CHECK(kFriendFlagSameBuild == 8u);
+  CHECK(kFriendFlagInviteOnly == 16u);
+  CHECK(kFriendFlagHasInvite == 32u);
+  CHECK(kFriendRelationNone == 0u);
+  CHECK(kFriendRelationFriend == 1u);
+  CHECK(kFriendRelationOutgoing == 2u);
+  CHECK(kFriendRelationIncoming == 3u);
+  CHECK(kFriendActionReqByName == 1u);
+  CHECK(kFriendActionReqByNum == 2u);
+  CHECK(kFriendActionAccept == 3u);
+  CHECK(kFriendActionDecline == 4u);
+  CHECK(kFriendActionCancel == 5u);
+  CHECK(kFriendActionRemove == 6u);
+  CHECK(kFriendActionAcceptAll == 7u);
+  CHECK(kFriendActionDeclineAll == 8u);
+  CHECK(kFriendActionStatusOk == 0u);
+  CHECK(kFriendActionStatusAutoAccepted == 1u);
+  CHECK(kFriendActionStatusNotFound == 2u);
+  CHECK(kFriendActionStatusSelf == 3u);
+  CHECK(kFriendActionStatusAlreadyFriend == 4u);
+  CHECK(kFriendActionStatusAlreadyRequested == 5u);
+  CHECK(kFriendActionStatusListFull == 6u);
+  CHECK(kFriendActionStatusTargetFull == 7u);
+  CHECK(kFriendActionStatusTooManyPending == 8u);
+  CHECK(kFriendActionStatusGone == 9u);
+  CHECK(kFriendActionStatusInvalid == 10u);
+  CHECK(kPrivacyAppearOffline == 1u);
+  CHECK(kPrivacyInviteOnlyRooms == 2u);
+  CHECK(kPrivacyPersistOptions == 4u);
+  CHECK(kFriendInviteStatusOk == 0u);
+  CHECK(kFriendInviteStatusNotInRoom == 1u);
+  CHECK(kFriendInviteStatusRoomFull == 2u);
+  CHECK(kFriendInviteStatusNotFriend == 3u);
+  CHECK(kFriendInviteStatusOffline == 4u);
+  CHECK(kFriendInviteStatusAlreadyInRoom == 5u);
+  CHECK(kFriendInviteStatusCooldown == 6u);
+  CHECK(kRoomLookupStatusOk == 0u);
+  CHECK(kRoomLookupStatusNoRoom == 1u);
+  CHECK(kRoomLookupStatusFull == 2u);
+  CHECK(kRoomLookupStatusInviteOnly == 3u);
+  CHECK(kRoomLookupStatusWrongBuild == 4u);
+  CHECK(kLookupFlagHasRoom == 1u);
+  CHECK(kLookupFlagHasInvite == 2u);
+  CHECK(kLookupFlagInviteOnly == 4u);
+  CHECK(kFriendEventReqReceived == 1u);
+  CHECK(kFriendEventReqAccepted == 2u);
+  CHECK(kFriendEventReqDeclined == 3u);
+  CHECK(kFriendEventReqCancelled == 4u);
+  CHECK(kFriendEventFriendRemoved == 5u);
 }
 
 void FrameRows() {
@@ -1107,6 +1277,97 @@ void DecodeBounds() {
     CHECK(!DecodeEconomyEquip(W().blob(kMaxEconomyBlob + 1, 0x55).b));
   }
 
+  // Friends, presence, invites & room lookup (types 80..93) decode bounds.
+  {
+    CHECK(RoundTrips(DecodeFriendsSync, {}));
+    CHECK(!DecodeFriendsSync(W().u8(0).b));
+
+    const auto friends_state = [](size_t nf, size_t nin, size_t nout, size_t ninv, size_t name_len) {
+      W w;
+      w.u32(7).u8(kPrivacyAppearOffline).u8(static_cast<uint32_t>(nf));
+      for (size_t i = 0; i < nf; ++i)
+        w.u32(static_cast<uint32_t>(i + 1))
+            .u64(0x9000000000000ULL + i)
+            .str(std::string(name_len, 'F'))
+            .u8(kFriendFlagOnline)
+            .u8(1)
+            .fill(8, 0)
+            .u8(0).u8(0).u8(0).u8(0).u8(0);
+      w.u8(static_cast<uint32_t>(nin));
+      for (size_t i = 0; i < nin; ++i) w.u32(static_cast<uint32_t>(i + 1)).str(std::string(name_len, 'I'));
+      w.u8(static_cast<uint32_t>(nout));
+      for (size_t i = 0; i < nout; ++i) w.u32(static_cast<uint32_t>(i + 1)).str(std::string(name_len, 'O'));
+      w.u8(static_cast<uint32_t>(ninv));
+      for (size_t i = 0; i < ninv; ++i)
+        w.fill(8, static_cast<uint8_t>(i + 1))
+            .u32(static_cast<uint32_t>(i + 1))
+            .str(std::string(name_len, 'V'))
+            .u8(2).u8(2).u8(1).u8(0).u8(4).u16(120);
+      return w.b;
+    };
+    CHECK(RoundTrips(DecodeFriendsState, friends_state(0, 0, 0, 0, 1)));
+    CHECK(RoundTrips(DecodeFriendsState, friends_state(kMaxFriends, 0, 0, 0, 15)));
+    CHECK(!DecodeFriendsState(friends_state(kMaxFriends + 1, 0, 0, 0, 1)));
+    CHECK(RoundTrips(DecodeFriendsState, friends_state(0, kMaxFriendReqs, 0, 0, 15)));
+    CHECK(!DecodeFriendsState(friends_state(0, kMaxFriendReqs + 1, 0, 0, 1)));
+    CHECK(RoundTrips(DecodeFriendsState, friends_state(0, 0, kMaxFriendReqs, 0, 15)));
+    CHECK(!DecodeFriendsState(friends_state(0, 0, kMaxFriendReqs + 1, 0, 1)));
+    CHECK(RoundTrips(DecodeFriendsState, friends_state(0, 0, 0, kMaxFriendInvites, 15)));
+    CHECK(!DecodeFriendsState(friends_state(0, 0, 0, kMaxFriendInvites + 1, 1)));
+    CHECK(!DecodeFriendsState(friends_state(1, 0, 0, 0, 16)));
+    CHECK(!DecodeFriendsState(friends_state(0, 1, 0, 0, 16)));
+    CHECK(!DecodeFriendsState(friends_state(0, 0, 1, 0, 16)));
+    CHECK(!DecodeFriendsState(friends_state(0, 0, 0, 1, 16)));
+
+    CHECK(RoundTrips(DecodeFriendSearch, W().str(std::string(15, 'S')).b));
+    CHECK(!DecodeFriendSearch(W().str(std::string(16, 'S')).b));
+
+    const auto search_res = [](size_t count, size_t name_len) {
+      W w;
+      w.u32(9).u8(static_cast<uint32_t>(count));
+      for (size_t i = 0; i < count; ++i)
+        w.u32(static_cast<uint32_t>(i + 1)).str(std::string(name_len, 'H')).u8(kFriendRelationFriend);
+      return w.b;
+    };
+    CHECK(RoundTrips(DecodeFriendSearchResult, search_res(kMaxFriendSearch, 15)));
+    CHECK(!DecodeFriendSearchResult(search_res(kMaxFriendSearch + 1, 1)));
+    CHECK(!DecodeFriendSearchResult(search_res(1, 16)));
+
+    CHECK(RoundTrips(DecodeFriendAction, W().u8(kFriendActionReqByName).u32(5).str(std::string(15, 'A')).b));
+    CHECK(!DecodeFriendAction(W().u8(kFriendActionReqByName).u32(5).str(std::string(16, 'A')).b));
+    CHECK(RoundTrips(DecodeFriendActionResult, W().u32(6).u8(kFriendActionStatusOk).u32(5).str(std::string(15, 'A')).b));
+    CHECK(!DecodeFriendActionResult(W().u32(6).u8(kFriendActionStatusOk).u32(5).str(std::string(16, 'A')).b));
+    CHECK(RoundTrips(DecodePresenceSet, W().u8(10).u8(kPrivacyPersistOptions).b));
+    CHECK(RoundTrips(DecodeFriendInvite, W().fill(8, 0x22).u32(42).b));
+    CHECK(RoundTrips(DecodeFriendInviteResult, W().u32(8).u8(kFriendInviteStatusOk).u8(2).b));
+    CHECK(RoundTrips(DecodeRoomLookup, W().fill(8, 0x33).b));
+
+    // RoomLookupResult: with room, without room, HasRoom mismatch, record/qos bounds.
+    const auto lookup_res = [](uint8_t flags, bool include_room, size_t rec, size_t qos) {
+      W w;
+      w.u32(12).u8(kRoomLookupStatusOk).u8(flags).u8(2).u8(2).u8(1).u8(1).u8(4);
+      if (include_room) w.fill(8, 0x44).u32(7).u8(2).u8(4).u16(35).u8(1).blob(rec, 0x55).blob(qos, 0x66);
+      return w.b;
+    };
+    CHECK(RoundTrips(DecodeRoomLookupResult, lookup_res(kLookupFlagHasRoom, true, kMaxRecord, kMaxQos)));
+    CHECK(RoundTrips(DecodeRoomLookupResult, lookup_res(kLookupFlagInviteOnly, false, 0, 0)));
+    CHECK(!DecodeRoomLookupResult(lookup_res(kLookupFlagHasRoom, false, 0, 0)));
+    CHECK(!DecodeRoomLookupResult(lookup_res(0, true, 1, 1)));
+    CHECK(!DecodeRoomLookupResult(lookup_res(kLookupFlagHasRoom, true, kMaxRecord + 1, 0)));
+    CHECK(!DecodeRoomLookupResult(lookup_res(kLookupFlagHasRoom, true, 0, kMaxQos + 1)));
+
+    CHECK(RoundTrips(DecodeFriendPresencePush,
+                     W().u32(1).u64(2).str(std::string(15, 'P')).u8(1).u8(2).fill(8, 3).u8(2).u8(2).u8(1).u8(0).u8(4).b));
+    CHECK(!DecodeFriendPresencePush(
+        W().u32(1).u64(2).str(std::string(16, 'P')).u8(1).u8(2).fill(8, 3).u8(2).u8(2).u8(1).u8(0).u8(4).b));
+    CHECK(RoundTrips(DecodeFriendEventPush, W().u8(kFriendEventReqReceived).u32(7).str(std::string(15, 'E')).b));
+    CHECK(!DecodeFriendEventPush(W().u8(kFriendEventReqReceived).u32(7).str(std::string(16, 'E')).b));
+    CHECK(RoundTrips(DecodeFriendInvitePush,
+                     W().fill(8, 5).u32(7).str(std::string(15, 'V')).u8(2).u8(2).u8(1).u8(0).u8(4).u16(300).b));
+    CHECK(!DecodeFriendInvitePush(
+        W().fill(8, 5).u32(7).str(std::string(16, 'V')).u8(2).u8(2).u8(1).u8(0).u8(4).u16(300).b));
+  }
+
   // W2: header magic, version, kind; HELLO0 / HELLO1 padding zero and the exact size; RELAY payload 1210 / 1211
   CHECK(RoundTrips(DecodeHello0, W().udp(kKindHello0).u32(77).fill(54, 0).b));
   {
@@ -1523,6 +1784,102 @@ void EncodeBounds() {
     CHECK(EncodesAndBack(eeq, DecodeEconomyEquip));
     eeq.equip_z.assign(kMaxEconomyBlob + 1, 5);
     CHECK(Encode(eeq).empty());
+  }
+  {  // Friends, presence, invites & room lookup (types 80..93) encode bounds
+    CHECK(Encode(FriendsSync{}).empty() && DecodeFriendsSync({}).has_value());
+
+    FriendsState fs;
+    fs.req = 1;
+    fs.friends.resize(kMaxFriends);
+    fs.incoming.resize(kMaxFriendReqs);
+    fs.outgoing.resize(kMaxFriendReqs);
+    fs.invites.resize(kMaxFriendInvites);
+    CHECK(EncodesAndBack(fs, DecodeFriendsState));
+    fs.friends.resize(kMaxFriends + 1);
+    CHECK(Encode(fs).empty());
+    fs.friends.clear();
+    fs.incoming.resize(kMaxFriendReqs + 1);
+    CHECK(Encode(fs).empty());
+    fs.incoming.clear();
+    fs.outgoing.resize(kMaxFriendReqs + 1);
+    CHECK(Encode(fs).empty());
+    fs.outgoing.clear();
+    fs.invites.resize(kMaxFriendInvites + 1);
+    CHECK(Encode(fs).empty());
+    fs.invites.resize(1);
+    fs.invites[0].inviter_name = std::string(16, 'v');
+    CHECK(Encode(fs).empty());
+
+    FriendSearch fsearch{std::string(15, 's')};
+    CHECK(EncodesAndBack(fsearch, DecodeFriendSearch));
+    fsearch.prefix = std::string(16, 's');
+    CHECK(Encode(fsearch).empty());
+
+    FriendSearchResult fsr;
+    fsr.req = 2;
+    fsr.hits.resize(kMaxFriendSearch);
+    fsr.hits[0].name = std::string(15, 'h');
+    CHECK(EncodesAndBack(fsr, DecodeFriendSearchResult));
+    fsr.hits.resize(kMaxFriendSearch + 1);
+    CHECK(Encode(fsr).empty());
+    fsr.hits.resize(1);
+    fsr.hits[0].name = std::string(16, 'h');
+    CHECK(Encode(fsr).empty());
+
+    FriendAction fa{kFriendActionReqByName, 7, std::string(15, 'a')};
+    CHECK(EncodesAndBack(fa, DecodeFriendAction));
+    fa.target_name = std::string(16, 'a');
+    CHECK(Encode(fa).empty());
+
+    FriendActionResult far{3, kFriendActionStatusOk, 7, std::string(15, 'a')};
+    CHECK(EncodesAndBack(far, DecodeFriendActionResult));
+    far.target_name = std::string(16, 'a');
+    CHECK(Encode(far).empty());
+
+    CHECK(EncodesAndBack(PresenceSet{9, kPrivacyAppearOffline}, DecodePresenceSet));
+    CHECK(EncodesAndBack(FriendInvite{{1, 2, 3, 4, 5, 6, 7, 8}, 99}, DecodeFriendInvite));
+    CHECK(EncodesAndBack(FriendInviteResult{4, kFriendInviteStatusOk, 2}, DecodeFriendInviteResult));
+    CHECK(EncodesAndBack(RoomLookup{{1, 2, 3, 4, 5, 6, 7, 8}}, DecodeRoomLookup));
+
+    RoomLookupResult rlr;
+    rlr.req = 5;
+    rlr.status = kRoomLookupStatusOk;
+    rlr.flags = kLookupFlagHasRoom | kLookupFlagHasInvite;
+    rlr.pub_slots = 2;
+    rlr.priv_slots = 2;
+    rlr.filled_pub = 2;
+    rlr.filled_priv = 1;
+    rlr.effective_cap = 4;
+    CHECK(Encode(rlr).empty());  // HasRoom set without room
+    rlr.room = RoomEntry{{1, 2, 3, 4, 5, 6, 7, 8}, 10, 3, 4, 25, 1, Bytes(kMaxRecord, 1), Bytes(kMaxQos, 2)};
+    CHECK(EncodesAndBack(rlr, DecodeRoomLookupResult));
+    rlr.room->record.assign(kMaxRecord + 1, 1);
+    CHECK(Encode(rlr).empty());
+    rlr.room->record.clear();
+    rlr.room->qos.assign(kMaxQos + 1, 2);
+    CHECK(Encode(rlr).empty());
+    rlr.room->qos.clear();
+    rlr.flags = kLookupFlagInviteOnly;  // HasRoom clear with room present
+    CHECK(Encode(rlr).empty());
+    rlr.room.reset();
+    CHECK(EncodesAndBack(rlr, DecodeRoomLookupResult));
+
+    FriendPresencePush fpp;
+    fpp.entry.name = std::string(15, 'p');
+    CHECK(EncodesAndBack(fpp, DecodeFriendPresencePush));
+    fpp.entry.name = std::string(16, 'p');
+    CHECK(Encode(fpp).empty());
+
+    FriendEventPush fep{kFriendEventReqAccepted, 11, std::string(15, 'e')};
+    CHECK(EncodesAndBack(fep, DecodeFriendEventPush));
+    fep.name = std::string(16, 'e');
+    CHECK(Encode(fep).empty());
+
+    FriendInvitePush fip;
+    fip.invite.inviter_name = std::string(15, 'i');
+    CHECK(EncodesAndBack(fip, DecodeFriendInvitePush));
+    fip.invite.inviter_name = std::string(16, 'i');
+    CHECK(Encode(fip).empty());
   }
 }
 

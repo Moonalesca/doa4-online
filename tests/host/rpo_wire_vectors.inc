@@ -235,6 +235,82 @@ static const MessageVector kMessageVectors[] = {
         "16008182838485868788898a8b8c8d8e8f90919293949596",
         "{\"equip_z\":\"8182838485868788898a8b8c8d8e8f90919293949596\"}",
         ""},
+    {"friends_sync", "tcp", 80,
+        "",
+        "{}",
+        ""},
+    {"friends_state", "tcp", 81,
+        "242322210302010101000101010000000900064b6173756d692b09d1d2d3d4d5d6d7d804020201060202020002020200"
+        "00000900035279750901000000000000000000000000000103030300054179616e6501040404000648617961746501d1"
+        "d2d3d4d5d6d7d801010100064b6173756d6904020201062701",
+        "{\"req\":555885348,\"privacy_flags\":3,\"friends\":[{\"number\":65793,\"xuid\":2533274790461697,\"name\":\"Ka"
+        "sumi\",\"flags\":43,\"activity\":9,\"sid\":\"d1d2d3d4d5d6d7d8\",\"pub_slots\":4,\"priv_slots\":2,\"filled_pub\""
+        ":2,\"filled_priv\":1,\"effective_cap\":6},{\"number\":131586,\"xuid\":2533274790527490,\"name\":\"Ryu\",\"fla"
+        "gs\":9,\"activity\":1,\"sid\":\"0000000000000000\",\"pub_slots\":0,\"priv_slots\":0,\"filled_pub\":0,\"filled_"
+        "priv\":0,\"effective_cap\":0}],\"incoming\":[{\"number\":197379,\"name\":\"Ayane\"}],\"outgoing\":[{\"number\":"
+        "263172,\"name\":\"Hayate\"}],\"invites\":[{\"sid\":\"d1d2d3d4d5d6d7d8\",\"inviter_number\":65793,\"inviter_na"
+        "me\":\"Kasumi\",\"pub_slots\":4,\"priv_slots\":2,\"filled_pub\":2,\"filled_priv\":1,\"effective_cap\":6,\"expi"
+        "res_s\":295}]}",
+        ""},
+    {"friend_search", "tcp", 82,
+        "034b6173",
+        "{\"prefix\":\"Kas\"}",
+        ""},
+    {"friend_search_result", "tcp", 83,
+        "353332310201010100064b6173756d690105050500074b6173756d693200",
+        "{\"req\":825373493,\"hits\":[{\"number\":65793,\"name\":\"Kasumi\",\"relation\":1},{\"number\":328965,\"name\":\""
+        "Kasumi2\",\"relation\":0}]}",
+        ""},
+    {"friend_action", "tcp", 84,
+        "0105050500064b6173756d69",
+        "{\"op\":1,\"target_number\":328965,\"target_name\":\"Kasumi\"}",
+        ""},
+    {"friend_action_result", "tcp", 85,
+        "454342410105050500064b6173756d69",
+        "{\"req\":1094861637,\"status\":1,\"target_number\":328965,\"target_name\":\"Kasumi\"}",
+        ""},
+    {"presence_set", "tcp", 86,
+        "0906",
+        "{\"activity\":9,\"privacy_flags\":6}",
+        ""},
+    {"friend_invite", "tcp", 87,
+        "d2d3d4d5d6d7d8d902020200",
+        "{\"sid\":\"d2d3d4d5d6d7d8d9\",\"target_number\":131586}",
+        ""},
+    {"friend_invite_result", "tcp", 88,
+        "555352510003",
+        "{\"req\":1364349781,\"status\":0,\"sent_count\":3}",
+        ""},
+    {"room_lookup", "tcp", 89,
+        "d3d4d5d6d7d8d9da",
+        "{\"sid\":\"d3d4d5d6d7d8d9da\"}",
+        ""},
+    {"room_lookup_result", "tcp", 90,
+        "6563626100030202020104d3d4d5d6d7d8d9da0101010003042a000108004142434445464748040051525354",
+        "{\"req\":1633837925,\"status\":0,\"flags\":3,\"pub_slots\":2,\"priv_slots\":2,\"filled_pub\":2,\"filled_priv\""
+        ":1,\"effective_cap\":4,\"room\":{\"sid\":\"d3d4d5d6d7d8d9da\",\"host_number\":65793,\"filled\":3,\"total\":4,\""
+        "host_rtt_ms\":42,\"verdict\":1,\"record\":\"4142434445464748\",\"qos\":\"51525354\"}}",
+        ""},
+    {"room_lookup_result_no_room", "tcp", 90,
+        "6663626103040400020004",
+        "{\"req\":1633837926,\"status\":3,\"flags\":4,\"pub_slots\":4,\"priv_slots\":0,\"filled_pub\":2,\"filled_priv\""
+        ":0,\"effective_cap\":4,\"room\":null}",
+        ""},
+    {"friend_presence_push", "tcp", 91,
+        "010101000101010000000900064b6173756d691f0ad4d5d6d7d8d9dadb0202020104",
+        "{\"entry\":{\"number\":65793,\"xuid\":2533274790461697,\"name\":\"Kasumi\",\"flags\":31,\"activity\":10,\"sid\":"
+        "\"d4d5d6d7d8d9dadb\",\"pub_slots\":2,\"priv_slots\":2,\"filled_pub\":2,\"filled_priv\":1,\"effective_cap\":4"
+        "}}",
+        ""},
+    {"friend_event_push", "tcp", 92,
+        "0103030300054179616e65",
+        "{\"event\":1,\"number\":197379,\"name\":\"Ayane\"}",
+        ""},
+    {"friend_invite_push", "tcp", 93,
+        "d5d6d7d8d9dadbdc01010100064b6173756d6902020200042c01",
+        "{\"invite\":{\"sid\":\"d5d6d7d8d9dadbdc\",\"inviter_number\":65793,\"inviter_name\":\"Kasumi\",\"pub_slots\":2"
+        ",\"priv_slots\":2,\"filled_pub\":2,\"filled_priv\":0,\"effective_cap\":4,\"expires_s\":300}}",
+        ""},
     {"udp_hello0", "udp", 1,
         "4434524d0101563412000000000000000000000000000000000000000000000000000000000000000000000000000000"
         "00000000000000000000000000000000",
