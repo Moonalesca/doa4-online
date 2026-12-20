@@ -327,6 +327,7 @@ void Store::ApplyEventPush(const wire::FriendEventPush& ev, uint64_t now_ms, boo
 }
 
 void Store::ApplyInvitePush(const wire::FriendInvitePush& inv, uint64_t now_ms, bool notices_on) {
+  if (inv.invite.expires_s == 0) return;
   std::lock_guard<std::mutex> lock(mu_);
   PruneInvitesLocked(now_ms);
   UpsertInvite(invites_, inv.invite, now_ms);
@@ -461,6 +462,8 @@ void Store::ApplyActionResult(uint8_t op, const wire::FriendActionResult& res, u
         RemoveReq(outgoing_, res.target_number);
       } else if (op == wire::kFriendActionRemove) {
         RemoveFriendLocked(res.target_number);
+        SetNoticeLocked("That player is no longer on your friends list.", true, now_ms);
+        break;
       }
       SetNoticeLocked("That request is no longer active", true, now_ms);
       break;

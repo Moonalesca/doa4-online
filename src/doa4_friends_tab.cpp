@@ -114,6 +114,7 @@ void FriendsTab::ResetTransient() { confirm_remove_.reset(); }
 void FriendsTab::Draw(const FriendsHost& host, const friends_view::In& in, const friends_view::View& view,
                       const std::function<bool(std::string_view, std::string_view, bool)>& save_then_set) {
   if (!host.state || !view.available) {
+    confirm_remove_.reset();
     const char* msg = !view.unavailable_text.empty() ? view.unavailable_text.c_str() : kNotAvailable;
     ImGui::TextWrapped("%s", msg);
     return;

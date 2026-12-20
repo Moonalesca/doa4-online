@@ -3505,7 +3505,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       in.in_rpo_room = (in.current_sid != 0);
       in.current_room_has_open_slot = doa4::rpo::live::CurrentRoomHasOpenSlot();
       in.in_p2p_session = InOnlineSession();
-      in.in_rpo_match = in.in_rpo_room && doa4::rpo::match::PublishedBox().has_value();
+      in.in_rpo_match =
+          doa4::rpo::live::InOnlineMatch() || (in.in_rpo_room && doa4::rpo::match::PublishedBox().has_value());
       in.snap = doa4::rpo::live::FriendsSnapshot();
       for (const doa4::rpo::live::RoomMemberQuickAdd& m : doa4::rpo::live::CurrentRoomNonFriends()) {
         in.current_room_non_friends.push_back(

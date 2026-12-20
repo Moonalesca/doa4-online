@@ -767,6 +767,7 @@ struct RoomMemberQuickAdd {
 friends::Snapshot FriendsSnapshot();
 std::vector<RoomMemberQuickAdd> CurrentRoomNonFriends();
 bool CurrentRoomHasOpenSlot();
+bool InOnlineMatch();
 bool IsFriendXuid(uint64_t xuid);
 void SetFriendNoticePrefs(bool notices_on, bool online_notices_on);
 std::string CurrentFriendToast();

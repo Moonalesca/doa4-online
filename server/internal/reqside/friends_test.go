@@ -631,3 +631,64 @@ func TestFriendActionsAndInvitesPushRealtime(t *testing.T) {
 		t.Fatalf("A FriendRemoved = %+v", evRm)
 	}
 }
+
+// M-4: dropPlayer for an active host (which DropPlayer does not remove until Expiry)
+// MUST NOT fan out redundant presence updates to remaining room members' friends,
+// while dropPlayer for a joiner (which DropPlayer DOES remove) DOES fan out.
+func TestDropPlayerActiveHostDoesNotFanOutPresence(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) {
+		c.Rooms.Cap = 4
+		c.Rooms.Expiry = 30 * time.Second
+		c.Tcp.JoinerGrace = 5 * time.Second
+	})
+	host := se.signIn("HOSTA", 40, signOpt{})
+	joiner := se.signIn("JOINB", 41, signOpt{})
+	watcherOfJoiner := se.signIn("WATCHC", 42, signOpt{})
+	watcherOfHost := se.signIn("WATCHD", 43, signOpt{})
+	for _, cl := range []*sclient{host, joiner, watcherOfJoiner, watcherOfHost} {
+		syncFriends(t, cl)
+	}
+	makeFriendsSynced(t, joiner, watcherOfJoiner)
+	makeFriendsSynced(t, host, watcherOfHost)
+
+	sid := [8]byte{'D', 'R', 'O', 'P', 0, 0, 0, 1}
+	host.create(sid)
+	_ = readPresencePush(t, watcherOfHost) // host entered room (1/2)
+
+	jSeq := joiner.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sid}.Marshal())
+	members(t, joiner.next())
+	if rj, err := wire.UnmarshalRoomJoined(joiner.expect(wire.TypeRoomJoined).Body); err != nil || rj.Req != jSeq || rj.Status != rooms.StatusDone {
+		t.Fatalf("joiner ROOM_JOINED = (%+v, %v)", rj, err)
+	}
+	members(t, host.next())
+	_ = readPresencePush(t, watcherOfJoiner) // joiner entered room (filled=2)
+	_ = readPresencePush(t, watcherOfHost)   // host room updated (filled=2)
+
+	// 1. Active host disconnects and JoinerGrace expires -> DropPlayer does NOT remove host.
+	// watcherOfJoiner MUST NOT receive any redundant presence push for joiner.
+	hostKey := host.player
+	hostNum := host.w.Number
+	host.conn.Close()
+	waitEnded(t, se, hostNum)
+	_ = readPresencePush(t, watcherOfHost) // host went offline
+	se.advance(5 * time.Second)
+	se.waitFor("host dropPlayer", func() bool { return se.log.get("player_drops") == 1 })
+	watcherOfJoiner.sentinel("no presence fanout when DropPlayer did not remove active host")
+
+	// 2. Host reconnects (still active host of sid), then joiner disconnects and expires JoinerGrace ->
+	// DropPlayer DOES remove joiner, so watcherOfHost receives host's updated presence (filled_pub=1).
+	host2 := se.signIn("HOSTA", 40, signOpt{player: hostKey})
+	_ = host2
+	_ = readPresencePush(t, watcherOfHost) // host back online in room (filled_pub=2)
+
+	joinerNum := joiner.w.Number
+	joiner.conn.Close()
+	waitEnded(t, se, joinerNum)
+	_ = readPresencePush(t, watcherOfJoiner) // joiner went offline
+	se.advance(5 * time.Second)
+	se.waitFor("joiner dropPlayer", func() bool { return se.log.get("player_drops") == 2 })
+	pe := readPresencePush(t, watcherOfHost)
+	if pe.Number != hostNum || pe.FilledPub != 1 || pe.FilledPriv != 0 {
+		t.Fatalf("watcherOfHost presence after joiner drop = %+v, want host filled_pub=1 filled_priv=0", pe)
+	}
+}

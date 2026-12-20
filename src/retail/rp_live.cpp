@@ -2084,13 +2084,18 @@ uint32_t SessionSearchById(uint32_t buffer) {
                 if (sess && sess->host == int(entry.host_number)) {
                   const uint32_t pub_cap = sess->open_public + sess->filled_public;
                   const uint32_t priv_cap = sess->open_private + sess->filled_private;
-                  const uint32_t filled_pub = std::min<uint32_t>(entry.filled, pub_cap);
-                  const uint32_t filled_priv =
-                      std::min<uint32_t>(uint32_t(entry.filled) - filled_pub, priv_cap);
-                  sess->filled_public = filled_pub;
-                  sess->open_public = pub_cap - filled_pub;
-                  sess->filled_private = filled_priv;
-                  sess->open_private = priv_cap - filled_priv;
+                  const bool has_live_slots =
+                      (uint64_t(pub_cap) + priv_cap) > 0 &&
+                      (uint64_t(sess->filled_public) + sess->filled_private) == uint64_t(entry.filled);
+                  if (!has_live_slots) {
+                    const uint32_t filled_pub = std::min<uint32_t>(entry.filled, pub_cap);
+                    const uint32_t filled_priv =
+                        std::min<uint32_t>(uint32_t(entry.filled) - filled_pub, priv_cap);
+                    sess->filled_public = filled_pub;
+                    sess->open_public = pub_cap - filled_pub;
+                    sess->filled_private = filled_priv;
+                    sess->open_private = priv_cap - filled_priv;
+                  }
                 } else {
                   why = sess ? "host mismatch" : ("unreadable record: " + w);
                   sess.reset();

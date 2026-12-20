@@ -387,6 +387,16 @@ static void OfflinePushEmitsNoOnlineToast() {
   store.ApplyInvitePush(wire::FriendInvitePush{MakeInvite(MakeSid(4), 20, "Bob", 300)}, 25000, false);
   CHECK(store.CurrentToast(25000).empty());
 
+  // Already-expired invite push (expires_s == 0) is ignored and emits NO toast (M-1)
+  store.ApplyInvitePush(wire::FriendInvitePush{MakeInvite(MakeSid(5), 10, "Alice", 0)}, 26000, true);
+  CHECK(store.CurrentToast(26000).empty());
+  {
+    const auto s = store.ReadSnapshot(26000);
+    const bool has_sid5 = std::any_of(s.invites.begin(), s.invites.end(),
+                                      [](const wire::FriendInviteEntry& e) { return e.sid == MakeSid(5); });
+    CHECK(!has_sid5);
+  }
+
   // 10. Newly accepted friend placeholder receiving initial online presence push emits NO duplicate "is online" toast,
   //     but a subsequent offline -> online transition DOES emit "<name> is online".
   store.ApplyEventPush(wire::FriendEventPush{wire::kFriendEventReqAccepted, 55, "Kasumi"}, 30000, true);
@@ -566,6 +576,22 @@ static void ActionAndInviteNotices() {
   store.ApplyActionResult(wire::kFriendActionReqByName,
                           wire::FriendActionResult{7, wire::kFriendActionStatusListFull, 99, "Target"}, 7500);
   CHECK(store.ReadSnapshot(7500).notice_text == "Friend list is full");
+
+  // kFriendActionStatusGone: Remove uses friends-list wording; request ops keep request wording (M-2)
+  store.ApplyEventPush(wire::FriendEventPush{wire::kFriendEventReqAccepted, 88, "Leon"}, 7550, false);
+  CHECK(store.IsFriendXuid(rpo::XuidOf(88)));
+  store.ApplyActionResult(wire::kFriendActionRemove,
+                          wire::FriendActionResult{71, wire::kFriendActionStatusGone, 88, "Leon"}, 7600);
+  snap = store.ReadSnapshot(7600);
+  CHECK(snap.notice_is_error);
+  CHECK(snap.notice_text == "That player is no longer on your friends list.");
+  CHECK(!store.IsFriendXuid(rpo::XuidOf(88)));
+
+  store.ApplyActionResult(wire::kFriendActionAccept,
+                          wire::FriendActionResult{72, wire::kFriendActionStatusGone, 89, "Bayman"}, 7700);
+  snap = store.ReadSnapshot(7700);
+  CHECK(snap.notice_is_error);
+  CHECK(snap.notice_text == "That request is no longer active");
 
   // Invite results: single target, all-online 0/1/3, and every error status
   store.ApplyInviteResult(wire::FriendInviteResult{8, wire::kFriendInviteStatusOk, 1}, "Alice", 8000);

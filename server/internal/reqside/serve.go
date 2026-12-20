@@ -369,11 +369,12 @@ func (s *Server) dropPlayer(n uint32) {
 	if inRoom {
 		s.matches.OnMemberLeft(sid, store.XuidBase+uint64(n))
 	}
-	if removedSid, removed := s.rooms.DropPlayer(n); removed != 0 {
-		s.matches.OnRoomRemoved(removedSid, []uint64{store.XuidBase + uint64(n)})
-		s.onRemoved(removedSid, removed)
+	droppedSid, removed := s.rooms.DropPlayer(n)
+	if removed != 0 {
+		s.matches.OnRoomRemoved(droppedSid, []uint64{store.XuidBase + uint64(n)})
+		s.onRemoved(droppedSid, removed)
 	}
-	if inRoom {
+	if droppedSid != ([8]byte{}) && droppedSid == sid {
 		for _, m := range prevMembers {
 			if m != n {
 				s.pushPresenceIfVisible(m)

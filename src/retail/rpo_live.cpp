@@ -1540,16 +1540,21 @@ std::vector<rp::meet::Entry> FinishSearch(uint32_t ticket, uint32_t* result) {
               ++dropped;
               continue;
             }
-            // Apply live member count from the server's ROOM_LIST entry (the stored session record is written once at
-            // room creation with filled_public=0, open_public=public_slots).
+            // Preserve the server's authoritative live public/private slot breakdown when present; only fall back
+            // to public-first fill from entry.filled for static/legacy records whose filled sum does not match.
             const uint32_t pub_cap = parsed->open_public + parsed->filled_public;
             const uint32_t priv_cap = parsed->open_private + parsed->filled_private;
-            const uint32_t filled_pub = std::min<uint32_t>(e.filled, pub_cap);
-            const uint32_t filled_priv = std::min<uint32_t>(uint32_t(e.filled) - filled_pub, priv_cap);
-            (*rec)["filled_public"] = std::to_string(filled_pub);
-            (*rec)["open_public"] = std::to_string(pub_cap - filled_pub);
-            (*rec)["filled_private"] = std::to_string(filled_priv);
-            (*rec)["open_private"] = std::to_string(priv_cap - filled_priv);
+            const bool has_live_slots =
+                (uint64_t(pub_cap) + priv_cap) > 0 &&
+                (uint64_t(parsed->filled_public) + parsed->filled_private) == uint64_t(e.filled);
+            if (!has_live_slots) {
+              const uint32_t filled_pub = std::min<uint32_t>(e.filled, pub_cap);
+              const uint32_t filled_priv = std::min<uint32_t>(uint32_t(e.filled) - filled_pub, priv_cap);
+              (*rec)["filled_public"] = std::to_string(filled_pub);
+              (*rec)["open_public"] = std::to_string(pub_cap - filled_pub);
+              (*rec)["filled_private"] = std::to_string(filled_priv);
+              (*rec)["open_private"] = std::to_string(priv_cap - filled_priv);
+            }
             out.push_back(rp::meet::Entry{sid, *rec});
             const uint8_t listed_total =
                 e.total != 0 ? e.total : uint8_t(std::min<uint32_t>(pub_cap + priv_cap, 255u));
@@ -3308,6 +3313,26 @@ bool CurrentRoomHasOpenSlot() {
   return filled < effective_cap;
 }
 
+bool InOnlineMatch() {
+  bool in_rpo_room = false;
+  bool r_in_match = false;
+  {
+    Rooms& r = RM();
+    std::lock_guard<std::mutex> l(r.mu);
+    in_rpo_room = (r.sid != 0 && (r.hosting || r.member));
+    r_in_match = r.in_match;
+  }
+  if (!in_rpo_room) return false;
+  if (r_in_match) return true;
+  uint32_t presence_ctx = 0;
+  {
+    FriendsRt& fr = FR();
+    std::lock_guard<std::mutex> l(fr.mu);
+    presence_ctx = fr.presence_ctx;
+  }
+  return presence_ctx == 8u || presence_ctx == 9u || presence_ctx == 10u;
+}
+
 bool IsFriendXuid(uint64_t xuid) {
   return FR().store.IsFriendXuid(xuid);
 }
@@ -3454,26 +3479,58 @@ void PollFriends() {
                           SidValue(lookup_res->room->sid) == lookup_done->sid &&
                           rpo::ValidNumber(lookup_res->room->host_number);
     if (valid_ok) {
+      // Re-check T0-4 join guards right before arming XN_LIVE_INVITE_ACCEPTED.
+      uint64_t cur_sid = 0;
+      bool in_rpo_room = false;
+      bool r_in_match = false;
+      {
+        Rooms& r = RM();
+        std::lock_guard<std::mutex> l(r.mu);
+        cur_sid = r.sid;
+        in_rpo_room = (r.sid != 0 && (r.hosting || r.member));
+        r_in_match = r.in_match;
+      }
+      const bool carrier_up = CarrierRunning();
       const wire::RoomEntry& room = *lookup_res->room;
       const uint64_t inviter =
           lookup_done->inviter_xuid != 0 ? lookup_done->inviter_xuid : rpo::XuidOf(room.host_number);
       const std::array<uint8_t, friends::kXInviteInfoSize> info =
           friends::BuildXInviteInfo(Xuid(), inviter, lookup_done->sid, room.host_number);
+      std::string guard_err;
       {
         std::lock_guard<std::mutex> l(fr.mu);
-        fr.pending_invite_info = info;
-        fr.pending_invite_room = std::make_pair(lookup_done->sid, room);
-        fr.invite_notify_pending = true;
+        const bool in_online_match =
+            in_rpo_room && (r_in_match || fr.presence_ctx == 8u || fr.presence_ctx == 9u || fr.presence_ctx == 10u);
+        if (fr.p2p_active) {
+          guard_err = "Leave your current 1v1 session before joining a DOA ONLINE lobby.";
+        } else if (!carrier_up) {
+          guard_err = "DOA ONLINE is offline.";
+        } else if (cur_sid != 0 && cur_sid == lookup_done->sid) {
+          guard_err = "You are already in this lobby.";
+        } else if (in_online_match) {
+          guard_err = "Finish or leave your current online match before joining another lobby.";
+        } else if (!fr.live_notify_ready.load(std::memory_order_acquire)) {
+          guard_err = "Wait until the game finishes loading to join a lobby.";
+        } else {
+          fr.pending_invite_info = info;
+          fr.pending_invite_room = std::make_pair(lookup_done->sid, room);
+          fr.invite_notify_pending = true;
+        }
       }
-      {
-        Rooms& r = RM();
-        std::lock_guard<std::mutex> l(r.mu);
-        const uint8_t cap = lookup_res->effective_cap != 0 ? lookup_res->effective_cap : room.total;
-        r.listed[lookup_done->sid] = ListedRoom{room.host_number, room.host_rtt_ms, room.qos, cap};
+      if (!guard_err.empty()) {
+        fr.store.SetJoinBusy(false);
+        fr.store.SetNotice(std::move(guard_err), true, now_ms);
+      } else {
+        {
+          Rooms& r = RM();
+          std::lock_guard<std::mutex> l(r.mu);
+          const uint8_t cap = lookup_res->effective_cap != 0 ? lookup_res->effective_cap : room.total;
+          r.listed[lookup_done->sid] = ListedRoom{room.host_number, room.host_rtt_ms, room.qos, cap};
+        }
+        fr.store.ClearInvitesForSid(SidBytes(lookup_done->sid));
+        fr.store.SetJoinBusy(false);
+        if (lookup_done->on_ready_close_menu) lookup_done->on_ready_close_menu();
       }
-      fr.store.ClearInvitesForSid(SidBytes(lookup_done->sid));
-      fr.store.SetJoinBusy(false);
-      if (lookup_done->on_ready_close_menu) lookup_done->on_ready_close_menu();
     } else {
       fr.store.SetJoinBusy(false);
       std::string err = "Could not join that lobby.";
@@ -3483,9 +3540,14 @@ void PollFriends() {
             err = "That lobby is no longer open.";
             fr.store.DismissInvite(SidBytes(lookup_done->sid));
             break;
-          case wire::kRoomLookupStatusFull:
-            err = "That lobby is full.";
+          case wire::kRoomLookupStatusFull: {
+            const uint32_t total_filled = uint32_t(lookup_res->filled_pub) + uint32_t(lookup_res->filled_priv);
+            const bool private_only = (lookup_res->flags & wire::kLookupFlagHasInvite) == 0 &&
+                                      total_filled < uint32_t(lookup_res->effective_cap) &&
+                                      lookup_res->filled_priv < lookup_res->priv_slots;
+            err = private_only ? "That lobby has private slots only." : "That lobby is full.";
             break;
+          }
           case wire::kRoomLookupStatusInviteOnly:
             err = "That lobby is invite-only.";
             break;
