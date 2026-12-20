@@ -873,7 +873,7 @@ func TestE2EOptionAMigrationVsNewPlayer(t *testing.T) {
 	legacyKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x7C}, 32))
 	legacyPubHex := hex.EncodeToString(legacyKey.Public().(ed25519.PublicKey))
 	var winsRaw, gpRaw [8]byte
-	winsRaw[0] = 10 // 10 wins -> MigrationCashCap(10) = 25,000 + 20,000 = 45,000
+	winsRaw[0] = 10                 // 10 wins -> MigrationCashCap(10) = 25,000 + 20,000 = 45,000
 	gpRaw[0], gpRaw[1] = 0x98, 0x3A // 15,000 GP
 	seedPlayers := fmt.Sprintf(`{
   "last_number": 1,
@@ -915,11 +915,11 @@ func TestE2EOptionAMigrationVsNewPlayer(t *testing.T) {
 		t.Fatal(err)
 	}
 	seq = leg.send(wire.TypeEconomyMigrate, wire.EconomyMigrate{
-		ZackCash:    500000,
-		PlaytimeSec: 200000,
+		ZackCash:     500000,
+		PlaytimeSec:  200000,
 		MilestoneSec: 3600,
-		OwnedZ:      defOwnedZ,
-		EquipZ:      defEquipZ,
+		OwnedZ:       defOwnedZ,
+		EquipZ:       defEquipZ,
 	}.Marshal())
 	esLeg1, err := wire.UnmarshalEconomyState(leg.until(wire.TypeEconomyState, nil).Body)
 	if err != nil || esLeg1.Req != seq || esLeg1.Flags != wire.EconomyFlagMigrated ||
@@ -1094,4 +1094,163 @@ func TestE2EHostMigrationCleanAndCrash(t *testing.T) {
 		t.Fatalf("C ROOM_CLAIM reply %+v, want status 0 tok %x", rc3, tok)
 	}
 	relayAC("after-crash-claim")
+}
+
+// Review Focus #1: Private slot enforcement end-to-end over 4 live TCP clients:
+// A hosts pub=2, priv=2 (room_cap=4); B joins a public slot (2/2 public full);
+// C (uninvited stranger) cannot see the room in ROOM_SEARCH, gets Full on ROOM_LOOKUP
+// and ROOM_JOIN; non-host B invites friend D; D gets FRIEND_INVITE_PUSH + HasInvite,
+// passes ROOM_LOOKUP, and joins into a private slot while C remains blocked.
+func TestE2EPrivateSlotEnforcement(t *testing.T) {
+	w := newWorld(t)
+	body := fmt.Sprintf(`{"listen_tcp": "127.0.0.1:0", "listen_udp": "127.0.0.1:0", "data_dir": "data", "key_file": "server.key",
+ "room_cap": 4, "builds": [{"id": %q, "refuse_text": ""}]}`, e2eBuild)
+	if err := os.WriteFile(w.settings, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	log := &syncBuf{}
+	r, _ := w.start(log)
+	defer r.Close()
+
+	keyA := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x11}, 32))
+	keyB := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x22}, 32))
+	keyC := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x33}, 32))
+	keyD := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x44}, 32))
+
+	a := signIn(t, r.TcpAddr, w.srvPub, keyA, "ALPHA", nil)
+	b := signIn(t, r.TcpAddr, w.srvPub, keyB, "BRAVO", nil)
+	c := signIn(t, r.TcpAddr, w.srvPub, keyC, "CHARLIE", nil)
+	d := signIn(t, r.TcpAddr, w.srvPub, keyD, "DELTA", nil)
+
+	// B and D sync friends and become friends.
+	for _, cl := range []*tcli{b, d} {
+		seq := cl.send(wire.TypeFriendsSync, wire.FriendsSync{}.Marshal())
+		st, err := wire.UnmarshalFriendsState(cl.until(wire.TypeFriendsState, nil).Body)
+		if err != nil || st.Req != seq {
+			t.Fatalf("%s FRIENDS_STATE = (%+v, %v)", cl.name, st, err)
+		}
+	}
+	seq := b.send(wire.TypeFriendAction, wire.FriendAction{Op: wire.FriendActionReqByName, TargetName: "DELTA"}.Marshal())
+	far, err := wire.UnmarshalFriendActionResult(b.until(wire.TypeFriendActionResult, nil).Body)
+	if err != nil || far.Req != seq || far.Status != wire.FriendActionStatusOk {
+		t.Fatalf("B ReqByName DELTA = (%+v, %v)", far, err)
+	}
+	evD, err := wire.UnmarshalFriendEventPush(d.until(wire.TypeFriendEventPush, nil).Body)
+	if err != nil || evD.Event != wire.FriendEventReqReceived || evD.Number != b.w.Number {
+		t.Fatalf("D ReqReceived = (%+v, %v)", evD, err)
+	}
+	seq = d.send(wire.TypeFriendAction, wire.FriendAction{Op: wire.FriendActionAccept, TargetNumber: b.w.Number}.Marshal())
+	farD, err := wire.UnmarshalFriendActionResult(d.until(wire.TypeFriendActionResult, nil).Body)
+	if err != nil || farD.Req != seq || farD.Status != wire.FriendActionStatusOk {
+		t.Fatalf("D Accept BRAVO = (%+v, %v)", farD, err)
+	}
+	// Drain mutual presence & event pushes.
+	_, _ = wire.UnmarshalFriendPresencePush(d.until(wire.TypeFriendPresencePush, nil).Body)
+	_, _ = wire.UnmarshalFriendEventPush(b.until(wire.TypeFriendEventPush, nil).Body)
+	_, _ = wire.UnmarshalFriendPresencePush(b.until(wire.TypeFriendPresencePush, nil).Body)
+
+	// A hosts pub=2, priv=2.
+	sid := [8]byte{'P', 'R', 'I', 'V', 0, 0, 0, 1}
+	rec, err := wire.EncodeRecord(map[string]string{
+		"filled_public":  "1",
+		"open_public":    "1",
+		"filled_private": "0",
+		"open_private":   "2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq = a.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: sid, PublicSlots: 2, PrivateSlots: 2, Record: rec, Qos: []byte("q")}.Marshal())
+	rc, err := wire.UnmarshalRoomCreated(a.until(wire.TypeRoomCreated, nil).Body)
+	if err != nil || rc.Req != seq || rc.Status != 0 {
+		t.Fatalf("A ROOM_CREATED = (%+v, %v)", rc, err)
+	}
+
+	// B searches and joins a public slot (now pub 2/2, priv 0/2).
+	seq = b.send(wire.TypeRoomSearch, wire.RoomSearch{Max: 10}.Marshal())
+	rl, err := wire.UnmarshalRoomList(b.until(wire.TypeRoomList, nil).Body)
+	if err != nil || rl.Req != seq || len(rl.Rooms) != 1 || rl.Rooms[0].Sid != sid {
+		t.Fatalf("B ROOM_SEARCH = (%+v, %v), want A's room", rl, err)
+	}
+	seq = b.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sid}.Marshal())
+	rjB, err := wire.UnmarshalRoomJoined(b.until(wire.TypeRoomJoined, nil).Body)
+	if err != nil || rjB.Req != seq || rjB.Status != rooms.StatusDone {
+		t.Fatalf("B ROOM_JOIN = (%+v, %v), want StatusDone", rjB, err)
+	}
+	// D sees B's live room presence with pub=2/2, priv=0/2.
+	peD, err := wire.UnmarshalFriendPresencePush(d.until(wire.TypeFriendPresencePush, nil).Body)
+	if err != nil || peD.Entry.Number != b.w.Number || peD.Entry.Sid != sid ||
+		peD.Entry.PubSlots != 2 || peD.Entry.PrivSlots != 2 || peD.Entry.FilledPub != 2 || peD.Entry.FilledPriv != 0 || peD.Entry.EffectiveCap != 4 {
+		t.Fatalf("D presence push after B join = (%+v, %v)", peD, err)
+	}
+
+	// C (uninvited stranger): ROOM_SEARCH hides room, ROOM_LOOKUP returns Full, ROOM_JOIN returns StatusFull.
+	seq = c.send(wire.TypeRoomSearch, wire.RoomSearch{Max: 10}.Marshal())
+	rlC, err := wire.UnmarshalRoomList(c.until(wire.TypeRoomList, nil).Body)
+	if err != nil || rlC.Req != seq || len(rlC.Rooms) != 0 {
+		t.Fatalf("C ROOM_SEARCH = (%+v, %v), want 0 rooms (public slots full)", rlC, err)
+	}
+	seq = c.send(wire.TypeRoomLookup, wire.RoomLookup{Sid: sid}.Marshal())
+	lrC, err := wire.UnmarshalRoomLookupResult(c.until(wire.TypeRoomLookupResult, nil).Body)
+	if err != nil || lrC.Req != seq || lrC.Status != wire.RoomLookupStatusFull || lrC.Room != nil ||
+		lrC.PubSlots != 2 || lrC.PrivSlots != 2 || lrC.FilledPub != 2 || lrC.FilledPriv != 0 || lrC.EffectiveCap != 4 {
+		t.Fatalf("C ROOM_LOOKUP = (%+v, %v), want Full", lrC, err)
+	}
+	seq = c.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sid}.Marshal())
+	rjC, err := wire.UnmarshalRoomJoined(c.until(wire.TypeRoomJoined, nil).Body)
+	if err != nil || rjC.Req != seq || rjC.Status != rooms.StatusFull {
+		t.Fatalf("C ROOM_JOIN = (%+v, %v), want StatusFull (%d)", rjC, err, rooms.StatusFull)
+	}
+
+	// Non-host B invites friend D.
+	seq = b.send(wire.TypeFriendInvite, wire.FriendInvite{Sid: sid, TargetNumber: d.w.Number}.Marshal())
+	invRes, err := wire.UnmarshalFriendInviteResult(b.until(wire.TypeFriendInviteResult, nil).Body)
+	if err != nil || invRes.Req != seq || invRes.Status != wire.FriendInviteStatusOk || invRes.SentCount != 1 {
+		t.Fatalf("B->D FRIEND_INVITE = (%+v, %v)", invRes, err)
+	}
+	invPush, err := wire.UnmarshalFriendInvitePush(d.until(wire.TypeFriendInvitePush, nil).Body)
+	if err != nil || invPush.Invite.Sid != sid || invPush.Invite.InviterNumber != b.w.Number ||
+		invPush.Invite.FilledPub != 2 || invPush.Invite.FilledPriv != 0 {
+		t.Fatalf("D FRIEND_INVITE_PUSH = (%+v, %v)", invPush, err)
+	}
+	peDInv, err := wire.UnmarshalFriendPresencePush(d.until(wire.TypeFriendPresencePush, nil).Body)
+	if err != nil || peDInv.Entry.Flags&wire.FriendFlagHasInvite == 0 {
+		t.Fatalf("D HasInvite presence push = (%+v, %v)", peDInv, err)
+	}
+
+	// D performs ROOM_LOOKUP -> Ok with HasInvite + Room, then ROOM_JOIN -> succeeds into private slot!
+	seq = d.send(wire.TypeRoomLookup, wire.RoomLookup{Sid: sid}.Marshal())
+	lrD, err := wire.UnmarshalRoomLookupResult(d.until(wire.TypeRoomLookupResult, nil).Body)
+	if err != nil || lrD.Req != seq || lrD.Status != wire.RoomLookupStatusOk ||
+		lrD.Flags&wire.LookupFlagHasRoom == 0 || lrD.Flags&wire.LookupFlagHasInvite == 0 || lrD.Room == nil {
+		t.Fatalf("D ROOM_LOOKUP = (%+v, %v), want Ok with HasRoom+HasInvite", lrD, err)
+	}
+	seq = d.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sid}.Marshal())
+	md := mustMembers(t, d.until(wire.TypeMembers, func(f wire.Frame) bool { return len(mustMembers(t, f).Members) == 3 }))
+	if md.Sid != sid || md.Token != rc.Token {
+		t.Fatalf("D MEMBERS = %+v", md)
+	}
+	rjD, err := wire.UnmarshalRoomJoined(d.until(wire.TypeRoomJoined, nil).Body)
+	if err != nil || rjD.Req != seq || rjD.Status != rooms.StatusDone || rjD.Token != rc.Token {
+		t.Fatalf("D ROOM_JOIN = (%+v, %v), want StatusDone", rjD, err)
+	}
+
+	// Verify B receives updated presence for D showing pub=2/2, priv=1/2.
+	peBForD, err := wire.UnmarshalFriendPresencePush(b.until(wire.TypeFriendPresencePush, func(f wire.Frame) bool {
+		p, err := wire.UnmarshalFriendPresencePush(f.Body)
+		return err == nil && p.Entry.Number == d.w.Number && p.Entry.FilledPriv == 1
+	}).Body)
+	if err != nil || peBForD.Entry.FilledPub != 2 || peBForD.Entry.FilledPriv != 1 || peBForD.Entry.EffectiveCap != 4 {
+		t.Fatalf("B presence push for D = (%+v, %v)", peBForD, err)
+	}
+
+	// C is STILL refused on ROOM_JOIN even with 1 private slot left.
+	seq = c.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sid}.Marshal())
+	rjC2, err := wire.UnmarshalRoomJoined(c.until(wire.TypeRoomJoined, nil).Body)
+	if err != nil || rjC2.Req != seq || rjC2.Status != rooms.StatusFull {
+		t.Fatalf("C second ROOM_JOIN = (%+v, %v), want StatusFull", rjC2, err)
+	}
+
+	r.Close()
+	checkLog(t, log.String(), r, []string{"ALPHA", "BRAVO", "CHARLIE", "DELTA"}, []string{"signins=4", "room_join_refused_full=2"})
 }

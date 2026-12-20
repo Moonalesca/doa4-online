@@ -149,6 +149,7 @@ type Session struct {
 	Fp         [32]byte
 	UdpTicket  [16]byte
 	SignedInAt time.Time
+	Renamed    bool
 
 	conn    net.Conn
 	key     [32]byte
@@ -419,6 +420,7 @@ func handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
 	if _, err := io.ReadFull(rnd, ticket[:]); err != nil {
 		return nil, err
 	}
+	prev, prevExisted := st.PlayerByKey(si.Pubkey)
 	p, err := st.SignIn(si.Pubkey, si.Name)
 	if errors.Is(err, store.ErrFull) { // filled since the check above, or no number left
 		return nil, refuse(conn, 2, RefuseFull, TextFull)
@@ -429,6 +431,7 @@ func handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	renamed := prevExisted && prev.Name != p.Name
 
 	// WELCOME (server seq 2) carries the player's own stored views (plan D11,
 	// ledger R23; at most 255, sorted by view id); n_boards is 0 in M1 (D19).
@@ -444,6 +447,7 @@ func handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
 		Fp:         si.Fp,
 		UdpTicket:  ticket,
 		SignedInAt: cfg.Now(),
+		Renamed:    renamed,
 		conn:       conn,
 		key:        key,
 		recvSeq:    2,
