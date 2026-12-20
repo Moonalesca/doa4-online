@@ -648,6 +648,71 @@ int main() {
     const SearchReply own = BuildSearch(Search(25, 14708, at), {p}, 0x010203, HostForm::kPlayer);
     CHECK(own.code == kSuccess && own.ids.empty() && own.own == 1);
   }
+  {  // SearchByIdDecodeAndReply: 20-byte 0x000B001B decode + compact <= 180-byte reply
+    CHECK(kSearchById == 0x000B001Bu && kSearchByIdRequestSize == 0x14u);
+    Bytes req_bytes(0x14, 0);
+    Put32(req_bytes, 0, 0x00000000);
+    Put64(req_bytes, 4, 0x8011223344556677ull);
+    Put32(req_bytes, 12, 180u);  // DOA4 allocates exactly 180 bytes (0xB4)
+    Put32(req_bytes, 16, at);
+    const SearchByIdRequest r =
+        DecodeSearchById(std::span<const uint8_t, kSearchByIdRequestSize>(req_bytes.data(), req_bytes.size()));
+    CHECK(r.user_index == 0u && r.sid == 0x8011223344556677ull && r.results_size == 180u && r.results_ptr == at);
+
+    // Full hosted room with 8 contexts and 5 properties: would overflow 180 bytes unfiltered
+    Session full;
+    full.id = 0x8011223344556677ull;
+    full.host = 0x010203;
+    full.open_public = 12;
+    full.open_private = 2;
+    full.filled_public = 1;
+    full.filled_private = 1;
+    full.contexts = {{2u, 10u},     {3u, 2u},       {4u, 1u},      {5u, 0x1Cu},
+                     {8u, 0x0Au},   {0x8001u, 7u},  {0x800Au, 1u}, {0x800Bu, 0u}};
+    full.properties = {{0x10000001u, {0x00, 0x01, 0x02, 0x03}},
+                       {0x10000084u, {0x00, 0x00, 0x00, 0x00}},
+                       {0x10000085u, {0x00, 0x00, 0x00, 0x13}},
+                       {0x20000009u, {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}},
+                       {0x10000099u, {0xAA, 0xBB, 0xCC, 0xDD}}};
+    const SearchReply rep = BuildSearchById(r, full, HostForm::kPlayer);
+    CHECK(rep.code == kSuccess && rep.ids.size() == 1 && rep.ids[0] == full.id && rep.no_room == 0);
+    CHECK(rep.bytes.size() <= 180u);  // strict 180-byte DOA4 buffer bound (104 + 32 + 24 = 160)
+    CHECK(rep.bytes.size() == 160u);
+    auto get32 = [&](const Bytes& buf, size_t off) {
+      return uint32_t(buf[off]) << 24 | uint32_t(buf[off + 1]) << 16 | uint32_t(buf[off + 2]) << 8 |
+             uint32_t(buf[off + 3]);
+    };
+    if (rep.bytes.size() == 160u) {
+      CHECK(get32(rep.bytes, 0) == 1u && get32(rep.bytes, 4) == at + 8u);
+      // XSESSION_INFO uses W3 XNADDR for player 0x010203
+      Bytes want_info(60, 0);
+      Put64(want_info, 0, full.id);
+      std::memcpy(want_info.data() + 8, w3, 36);
+      for (int i = 0; i < 16; ++i) want_info[44 + size_t(i)] = uint8_t(i);
+      CHECK(Same(Bytes(rep.bytes.begin() + 8, rep.bytes.begin() + 68), want_info));
+      // Live open/filled slot counts
+      CHECK(get32(rep.bytes, 8 + 60) == 12u && get32(rep.bytes, 8 + 64) == 2u &&
+            get32(rep.bytes, 8 + 68) == 1u && get32(rep.bytes, 8 + 72) == 1u);
+      // Compact counts: 1 property (0x10000001) and 4 contexts ({3, 4, 5, 0x800A})
+      CHECK(get32(rep.bytes, 8 + 76) == 1u && get32(rep.bytes, 8 + 80) == 4u);
+      const uint32_t props_off = get32(rep.bytes, 8 + 84) - at;
+      const uint32_t ctx_off = get32(rep.bytes, 8 + 88) - at;
+      CHECK(ctx_off == 104u && props_off == 136u);
+      CHECK(get32(rep.bytes, 104) == 3u && get32(rep.bytes, 108) == 2u);
+      CHECK(get32(rep.bytes, 112) == 4u && get32(rep.bytes, 116) == 1u);
+      CHECK(get32(rep.bytes, 120) == 5u && get32(rep.bytes, 124) == 0x1Cu);
+      CHECK(get32(rep.bytes, 128) == 0x800Au && get32(rep.bytes, 132) == 1u);
+      CHECK(get32(rep.bytes, 136) == 0x10000001u && rep.bytes[144] == 0x01 &&
+            get32(rep.bytes, 152) == 0x00010203u);
+    }
+
+    // Absent room (std::nullopt) produces 0-result 8-byte header
+    const SearchReply empty_rep = BuildSearchById(r, std::nullopt, HostForm::kPlayer);
+    Bytes want_empty(8, 0);
+    Put32(want_empty, 0, 0u);
+    Put32(want_empty, 4, at + 8u);
+    CHECK(empty_rep.code == kSuccess && empty_rep.ids.empty() && Same(empty_rep.bytes, want_empty));
+  }
 
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;

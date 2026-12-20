@@ -229,6 +229,7 @@ src/doa4_texture_guard_hooks.cpp
     src/retail/rpo_addr.cpp
     src/retail/rpo_identity.cpp
     src/retail/rpo_client.cpp
+    src/retail/rpo_friends.cpp
     src/retail/rpo_live.cpp
     src/retail/rpo_catalog.cpp
     src/retail/rpo_costume_gate.cpp

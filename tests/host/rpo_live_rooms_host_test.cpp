@@ -3184,6 +3184,196 @@ static void ClaimIgnoresLeaveWhileInFlight() {
   }
 }
 
+// ---- Friends, Presence & Invites (Task 7) ----
+
+static void LookupFailureDoesNotQueueNotify() {
+  for (uint8_t status : {wire::kRoomLookupStatusFull, wire::kRoomLookupStatusInviteOnly,
+                         wire::kRoomLookupStatusNoRoom}) {
+    FakeServer fake({});
+    wire::RoomLookupResult fail_res;
+    fail_res.status = status;
+    fail_res.flags = 0;
+    fake.set_room_lookup_result(fail_res);
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake));
+    live::SetLiveNotifyReady(true);
+
+    At(1000);
+    bool closed = false;
+    live::FriendsBeginJoin(kRoomSid, doa4::rpo::XuidOf(kHostNumber), false, [&] { closed = true; });
+    CHECK(WaitUntil([&] { return fake.count_type(wire::kTypeRoomLookup) == 1; }, 500));
+    CHECK(WaitUntil([&] {
+      live::PollFriends();
+      return !live::FriendsSnapshot().join_busy;
+    }, 500));
+
+    CHECK(!closed);
+    CHECK(!live::TakeInviteAcceptedNotify());
+    std::array<uint8_t, doa4::rpo::friends::kXInviteInfoSize> info{};
+    CHECK(!live::TakePendingInviteInfo(&info));
+    wire::RoomEntry entry;
+    CHECK(!live::PeekPendingInviteRoom(kRoomSid, &entry));
+    const doa4::rpo::friends::Snapshot snap = live::FriendsSnapshot();
+    CHECK(snap.notice_is_error && !snap.notice_text.empty());
+    live::ResetForTest();
+  }
+}
+
+static void LookupSuccessCachesInviteAndClosesMenu() {
+  FakeServer fake({});
+  const uint64_t inviter_xuid = doa4::rpo::XuidOf(kHostNumber);
+  wire::RoomEntry want_room;
+  want_room.sid = live::SidBytes(kRoomSid);
+  want_room.host_number = kHostNumber;
+  want_room.filled = 2;
+  want_room.total = 8;
+  want_room.host_rtt_ms = 24;
+  want_room.record = wire::EncodeRecord(session::SessionRecord(int(kHostNumber), HostCreate(), 0x1234, SomeSettings()));
+  want_room.qos = {0x11, 0x22, 0x33, 0x44};
+
+  wire::RoomLookupResult ok_res;
+  ok_res.status = wire::kRoomLookupStatusOk;
+  ok_res.flags = wire::kLookupFlagHasRoom;
+  ok_res.pub_slots = 6;
+  ok_res.priv_slots = 2;
+  ok_res.filled_pub = 2;
+  ok_res.filled_priv = 0;
+  ok_res.effective_cap = 8;
+  ok_res.room = want_room;
+  fake.set_room_lookup_result(ok_res);
+
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake));
+
+  // Ruling T0-4: block while Live notify listener is not ready yet
+  At(1000);
+  bool closed = false;
+  live::FriendsBeginJoin(kRoomSid, inviter_xuid, false, [&] { closed = true; });
+  CHECK(!closed && fake.count_type(wire::kTypeRoomLookup) == 0);
+  CHECK(live::FriendsSnapshot().notice_text == "Wait until the game finishes loading to join a lobby.");
+
+  // Ruling T0-4: block while in P2P session
+  live::SetLiveNotifyReady(true);
+  live::FriendsBeginJoin(kRoomSid, inviter_xuid, true, [&] { closed = true; });
+  CHECK(!closed && fake.count_type(wire::kTypeRoomLookup) == 0);
+  CHECK(live::FriendsSnapshot().notice_text == "Leave your current 1v1 session before joining a DOA ONLINE lobby.");
+
+  // Now proceed cleanly
+  live::FriendsBeginJoin(kRoomSid, inviter_xuid, false, [&] { closed = true; });
+  CHECK(WaitUntil([&] { return fake.count_type(wire::kTypeRoomLookup) == 1; }, 500));
+  CHECK(WaitUntil([&] {
+    live::PollFriends();
+    return closed;
+  }, 500));
+
+  CHECK(closed);
+  CHECK(!live::FriendsSnapshot().join_busy);
+  CHECK(live::TakeInviteAcceptedNotify());
+  CHECK(!live::TakeInviteAcceptedNotify());  // consumed once
+
+  std::array<uint8_t, doa4::rpo::friends::kXInviteInfoSize> got_info{};
+  CHECK(live::TakePendingInviteInfo(&got_info));
+  const auto want_info = doa4::rpo::friends::BuildXInviteInfo(live::Xuid(), inviter_xuid, kRoomSid, kHostNumber);
+  CHECK(got_info == want_info);
+  CHECK(!live::TakePendingInviteInfo(&got_info));  // consumed once
+
+  wire::RoomEntry got_room;
+  CHECK(live::PeekPendingInviteRoom(kRoomSid, &got_room));
+  CHECK(got_room == want_room);
+  CHECK(!live::PeekPendingInviteRoom(kRoomSid + 1, &got_room));
+  // QoS data for the invited room is also cached for XNetQosLookup
+  CHECK(live::QosDataFor(kRoomSid).has_value() && *live::QosDataFor(kRoomSid) == want_room.qos);
+
+  // Joining that room -> CurrentRoomHasOpenSlot, block join to same sid, block join during active match
+  At(1100);
+  const uint32_t jt = live::BeginJoin(kRoomSid);
+  CHECK(jt != 0 && WaitUntil([&] { return live::Ready(jt); }, 500));
+  CHECK(live::FinishJoin(jt) == 0);
+  CHECK(live::CurrentRoomHasOpenSlot());
+
+  closed = false;
+  live::FriendsBeginJoin(kRoomSid, inviter_xuid, false, [&] { closed = true; });
+  CHECK(!closed && fake.count_type(wire::kTypeRoomLookup) == 1);
+  CHECK(live::FriendsSnapshot().notice_text == "You are already in this lobby.");
+
+  // Active online match blocks joining another lobby
+  live::Report(wire::kTypeRoomStart, kRoomSid);
+  live::FriendsBeginJoin(kRoomSid + 1, inviter_xuid, false, [&] { closed = true; });
+  CHECK(!closed && fake.count_type(wire::kTypeRoomLookup) == 1);
+  CHECK(live::FriendsSnapshot().notice_text ==
+        "Finish or leave your current online match before joining another lobby.");
+
+  live::ResetForTest();
+}
+
+static void PresenceSetSentOnlyOnActivityChange() {
+  FakeServer fake({});
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake));
+  At(1000);
+
+  // Two identical context updates send only 1 PRESENCE_SET (TimeAttack)
+  live::SetLocalPresenceContext(0x00008001u, 3u);
+  live::SetLocalPresenceContext(0x00008001u, 3u);
+  CHECK(WaitUntil([&] { return fake.count_type(wire::kTypePresenceSet) == 1; }, 500));
+  QuietMs(80);
+  CHECK(fake.count_type(wire::kTypePresenceSet) == 1);
+  {
+    const auto got = fake.received_of(wire::kTypePresenceSet);
+    const auto ps = wire::DecodePresenceSet(got[0].body);
+    CHECK(ps && ps->activity == uint8_t(doa4::rpo::friends::Activity::kTimeAttack) && ps->privacy_flags == 0);
+  }
+
+  // Changing mode sends a 2nd PRESENCE_SET (Survival)
+  live::SetLocalPresenceContext(0x00008001u, 4u);
+  CHECK(WaitUntil([&] { return fake.count_type(wire::kTypePresenceSet) == 2; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypePresenceSet);
+    const auto ps = wire::DecodePresenceSet(got[1].body);
+    CHECK(ps && ps->activity == uint8_t(doa4::rpo::friends::Activity::kSurvival) && ps->privacy_flags == 0);
+  }
+
+  // Enter a DOA ONLINE room -> sends kOnlineLobby (3rd PRESENCE_SET)
+  const uint32_t jt = live::BeginJoin(kRoomSid);
+  CHECK(jt != 0 && WaitUntil([&] { return live::Ready(jt); }, 500));
+  CHECK(live::FinishJoin(jt) == 0);
+  CHECK(WaitUntil([&] { return fake.count_type(wire::kTypePresenceSet) == 3; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypePresenceSet);
+    const auto ps = wire::DecodePresenceSet(got[2].body);
+    CHECK(ps && ps->activity == uint8_t(doa4::rpo::friends::Activity::kOnlineLobby) && ps->privacy_flags == 0);
+  }
+
+  // Brief 0x8001=0 flicker while in room does NOT send kMenus (count stays 3)
+  live::SetLocalPresenceContext(0x00008001u, 0u);
+  live::SetLocalPresenceContext(0x00000002u, 0u);
+  QuietMs(80);
+  CHECK(fake.count_type(wire::kTypePresenceSet) == 3);
+
+  // Starting a match sends kOnlineMatch (4th PRESENCE_SET)
+  live::Report(wire::kTypeRoomStart, kRoomSid);
+  CHECK(WaitUntil([&] { return fake.count_type(wire::kTypePresenceSet) == 4; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypePresenceSet);
+    const auto ps = wire::DecodePresenceSet(got[3].body);
+    CHECK(ps && ps->activity == uint8_t(doa4::rpo::friends::Activity::kOnlineMatch) && ps->privacy_flags == 0);
+  }
+
+  // Ending match sends kOnlineLobby (5th PRESENCE_SET)
+  live::Report(wire::kTypeRoomEnd, kRoomSid);
+  CHECK(WaitUntil([&] { return fake.count_type(wire::kTypePresenceSet) == 5; }, 500));
+  {
+    const auto got = fake.received_of(wire::kTypePresenceSet);
+    const auto ps = wire::DecodePresenceSet(got[4].body);
+    CHECK(ps && ps->activity == uint8_t(doa4::rpo::friends::Activity::kOnlineLobby) && ps->privacy_flags == 0);
+  }
+
+  live::ResetForTest();
+}
+
 int main() {
   InitialValues();
   Pure();
@@ -3250,6 +3440,9 @@ int main() {
   ClaimFallbackAbortsIfSidMoved();
   ClaimAbandonUndeliveredAndEvictedAck6();
   ClaimIgnoresLeaveWhileInFlight();
+  LookupFailureDoesNotQueueNotify();
+  LookupSuccessCachesInviteAndClosesMenu();
+  PresenceSetSentOnlyOnActivityChange();
 
   live::SetRoomStartedHook({});
   live::SetClockForTest({});

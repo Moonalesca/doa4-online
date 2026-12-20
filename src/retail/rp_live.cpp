@@ -454,8 +454,14 @@ void Emit(const std::vector<std::string>& lines) {
 }
 
 // The answer a notification belongs to, for its log line.
+constexpr uint32_t kNotifyLiveInviteAccepted = 0x02000002u;
+constexpr uint32_t kInviteAcceptedInfoMsg = 0x00058023u;
+constexpr uint32_t kMarshalArgsSize = 516u;
+
 const char* Source(const Notification& n) {
-  return n.id == kNotifyLiveConnection ? "live_connection" : "XamShowSigninUI";
+  if (n.id == kNotifyLiveConnection) return "live_connection";
+  if (n.id == kNotifyLiveInviteAccepted) return "invite_accepted";
+  return "XamShowSigninUI";
 }
 
 void Broadcast(const std::vector<Notification>& notes, const std::string& why) {
@@ -1616,8 +1622,14 @@ uint32_t SessionContext(uint32_t buffer) {
     r = session::DecodeContext(std::span<const uint8_t, session::kContextRequestSize>(Host(buffer),
                                                                                     session::kContextRequestSize));
     if (OwnUser(r.user_index, r.xuid)) {
-      std::lock_guard<std::mutex> lock(s.mu);
-      s.settings.contexts[r.id] = r.value;
+      {
+        std::lock_guard<std::mutex> lock(s.mu);
+        s.settings.contexts[r.id] = r.value;
+      }
+      if (g_online.load(std::memory_order_relaxed) && rpo::live::Online() &&
+          (r.id == 0x00008001u || r.id == 0x00000002u)) {
+        rpo::live::SetLocalPresenceContext(r.id, r.value);
+      }
     } else {
       kept = " (not kept: another user)";
     }
@@ -2041,6 +2053,120 @@ uint32_t SessionSearch(uint32_t buffer) {
   return code;
 }
 
+// XSessionSearchByID (0xFB / 0x000B001B; built-in answer session_search_by_id).
+// DOA4 allocates exactly 180 bytes (0xB4) for the result buffer; BuildSearchById emits only compact contexts
+// {3, 4, 5, 0x0000800A} and prop[0x10000001] (<= 160 B <= 180 B), omitting ctx[8] and rank props.
+uint32_t SessionSearchById(uint32_t buffer) {
+  session::SearchByIdRequest r;
+  session::SearchReply reply;
+  uint32_t code = session::kInvalidArg;
+  std::string why;
+  bool found_room = false;
+  try {
+    if (buffer == 0 || !Readable(buffer, session::kSearchByIdRequestSize)) {
+      why = "request @" + Hex8(buffer) + " not readable";
+    } else {
+      r = session::DecodeSearchById(std::span<const uint8_t, session::kSearchByIdRequestSize>(
+          Host(buffer), session::kSearchByIdRequestSize));
+      if (r.results_ptr == 0 || r.results_size < session::kHeaderSize ||
+          !Mapped(r.results_ptr, r.results_size, rex::memory::PageAccess::kReadWrite)) {
+        why = "result buffer not writable";
+      } else {
+        std::optional<session::Session> sess;
+        if (g_online.load(std::memory_order_relaxed)) {
+          rpo::wire::RoomEntry entry;
+          if (rpo::live::PeekPendingInviteRoom(r.sid, &entry)) {
+            found_room = true;
+            if (std::optional<meet::Record> rec = rpo::wire::DecodeRecord(entry.record)) {
+              std::string w;
+              if (rpo::live::RecordFollowsMeetRules(*rec)) {
+                sess = session::FromRecord(r.sid, *rec, w, session::HostForm::kPlayer);
+                if (sess && sess->host == int(entry.host_number)) {
+                  const uint32_t pub_cap = sess->open_public + sess->filled_public;
+                  const uint32_t priv_cap = sess->open_private + sess->filled_private;
+                  const uint32_t filled_pub = std::min<uint32_t>(entry.filled, pub_cap);
+                  const uint32_t filled_priv =
+                      std::min<uint32_t>(uint32_t(entry.filled) - filled_pub, priv_cap);
+                  sess->filled_public = filled_pub;
+                  sess->open_public = pub_cap - filled_pub;
+                  sess->filled_private = filled_priv;
+                  sess->open_private = priv_cap - filled_priv;
+                } else {
+                  why = sess ? "host mismatch" : ("unreadable record: " + w);
+                  sess.reset();
+                }
+              } else {
+                why = "record breaks meet rules";
+              }
+            } else {
+              why = "record decode failed";
+            }
+          }
+        }
+        reply = session::BuildSearchById(r, sess, session::HostForm::kPlayer);
+        code = reply.code;
+        if (code == session::kSuccess) {
+          DOA4_RB_ANNOUNCE(Host(r.results_ptr), r.results_size);
+          std::memset(Host(r.results_ptr), 0, r.results_size);
+          DOA4_RB_ANNOUNCE(Host(r.results_ptr), reply.bytes.size());
+          std::memcpy(Host(r.results_ptr), reply.bytes.data(), reply.bytes.size());
+        } else {
+          why = "refused by the reply's checks";
+        }
+      }
+    }
+  } catch (...) {
+    code = session::kFail;
+    why = "internal error";
+  }
+  rp::LogLine(fmt::format("stand-in session_search_by_id: sid={} found={} results={} bytes={} size={:#x} at=@{} -> "
+                          "{:#x}{}",
+                          session::IdText(r.sid), found_room ? 1 : 0, reply.ids.size(), reply.bytes.size(),
+                          r.results_size, Hex8(r.results_ptr), code, why.empty() ? "" : " (" + why + ")"));
+  return code;
+}
+
+// XInviteGetAcceptedInfo (0xFC / 0x00058023; built-in answer invite_accepted_info).
+// Called via XMsgInProcessCall(0xFC, 0x00058023, r5=task_ptr, r6=args_ptr), where r6 (`length`) is a guest pointer
+// to a 516-byte XMARSHAL_ARGS struct: +12 = user_index_ptr, +28 = pInviteInfo (84 B), +512 = arg_count (>= 2).
+uint32_t InviteAcceptedInfo(uint32_t args_ptr) {
+  uint32_t code = session::kFail;  // 0x80004005 (E_FAIL)
+  std::string why;
+  uint32_t user_index = 0;
+  uint32_t p_invite_info = 0;
+  if (!g_online.load(std::memory_order_relaxed)) {
+    why = "not online";
+  } else if (args_ptr == 0 || !Readable(args_ptr, kMarshalArgsSize)) {
+    why = "args @" + Hex8(args_ptr) + " not readable";
+  } else {
+    const uint32_t arg_count = rex::memory::load_and_swap<uint32_t>(Host(args_ptr + 512));
+    const uint32_t user_index_ptr = rex::memory::load_and_swap<uint32_t>(Host(args_ptr + 12));
+    p_invite_info = rex::memory::load_and_swap<uint32_t>(Host(args_ptr + 28));
+    if (arg_count < 2) {
+      why = fmt::format("arg_count={} < 2", arg_count);
+    } else if (user_index_ptr == 0 || !Readable(user_index_ptr, 4)) {
+      why = "user_index @" + Hex8(user_index_ptr) + " not readable";
+    } else if (p_invite_info == 0 ||
+               !Mapped(p_invite_info, uint32_t(rpo::friends::kXInviteInfoSize),
+                       rex::memory::PageAccess::kReadWrite)) {
+      why = "pInviteInfo @" + Hex8(p_invite_info) + " not writable";
+    } else {
+      user_index = rex::memory::load_and_swap<uint32_t>(Host(user_index_ptr));
+      std::array<uint8_t, rpo::friends::kXInviteInfoSize> info{};
+      if (!rpo::live::TakePendingInviteInfo(&info)) {
+        why = "no pending invite";
+      } else {
+        DOA4_RB_ANNOUNCE(Host(p_invite_info), info.size());
+        std::memcpy(Host(p_invite_info), info.data(), info.size());
+        code = session::kSuccess;
+      }
+    }
+  }
+  rp::LogLine(fmt::format("stand-in invite_accepted_info: user={} args=@{} out=@{} -> {:#x}{}", user_index,
+                          Hex8(args_ptr), Hex8(p_invite_info), code, why.empty() ? "" : " (" + why + ")"));
+  return code;
+}
+
 std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer, uint32_t length) {
   State& s = St();
   // Task 14, the kOnline branch (wiring, compiled by t14a, run first by Task 18): XSessionDelete, leave, start and end
@@ -2106,6 +2232,9 @@ std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer
     if (message == session::kSetProperty && !s.answers.Skipped("session_property")) return SessionProperty(buffer);
     if (message == session::kCreate && !s.answers.Skipped("session_create")) return SessionCreate(buffer);
     if (message == session::kSearch && !s.answers.Skipped("session_search")) return SessionSearch(buffer);
+    if (message == session::kSearchById && !s.answers.Skipped("session_search_by_id")) {
+      return SessionSearchById(buffer);
+    }
   }
   if (app == stats::kApp && message == stats::kMessage) {
     if (const std::optional<stats::Shape> shape =
@@ -2129,6 +2258,11 @@ std::optional<uint32_t> XmsgHook(uint32_t app, uint32_t message, uint32_t buffer
   // the look-around fix round: XStringVerify (DOA4's schema index 0x0D = ordinal 0x0801; see LR1)
   if (app == verify::kApp && message == verify::kMessage && !s.answers.Skipped("string_verify")) {
     return StringVerify(buffer);
+  }
+  // XInviteGetAcceptedInfo (0xFC / 0x00058023): XMsgInProcessCall passes XMARSHAL_ARGS* in r6 (`length`)
+  if (app == kFileXmsgAppXlivebase && message == kInviteAcceptedInfoMsg &&
+      !s.answers.Skipped("invite_accepted_info")) {
+    return InviteAcceptedInfo(length);
   }
   if (const auto it = s.answers.xmsg.find({app, message}); it != s.answers.xmsg.end()) return it->second;
   // XLIVEBASE 0x0005800E (XUserMuteListQuery, sub_82965258):
@@ -2237,11 +2371,13 @@ constexpr uint32_t RequestBytes(uint32_t app, uint32_t message) {
   if (app == session::kApp && message == session::kSetProperty) return session::kPropertyRequestSize;
   if (app == session::kApp && message == session::kCreate) return session::kCreateRequestSize;
   if (app == session::kApp && message == session::kSearch) return session::kSearchRequestSize;
+  if (app == session::kApp && message == session::kSearchById) return session::kSearchByIdRequestSize;
   // Task 11: XGI_STATS_WRITE for both (the arrays it points to are read from guest memory by the answer)
   if (app == stats::kApp && message == stats::kWriteMessage) return stats::kWriteRequestSize;
   if (app == stats::kApp && message == stats::kFlushMessage) return stats::kWriteRequestSize;
   // the look-around fix round: XStringVerify reads the task pointer, its first word, as storage_enum does
   if (app == verify::kApp && message == verify::kMessage) return 4;
+  if (app == kFileXmsgAppXlivebase && message == kInviteAcceptedInfoMsg) return 4;
   return 0;
 }
 // True when kBuiltIns holds the answer `name` and it answers app:message.
@@ -2258,21 +2394,25 @@ static_assert(BuiltInAnswers("session_context", session::kApp, session::kSetCont
 static_assert(BuiltInAnswers("session_property", session::kApp, session::kSetProperty));
 static_assert(BuiltInAnswers("session_create", session::kApp, session::kCreate));
 static_assert(BuiltInAnswers("session_search", session::kApp, session::kSearch));
+static_assert(BuiltInAnswers("session_search_by_id", session::kApp, session::kSearchById));
+static_assert(BuiltInAnswers("invite_accepted_info", 0xFC, 0x00058023));
 static_assert(BuiltInAnswers("stats_write", stats::kApp, stats::kWriteMessage));
 static_assert(BuiltInAnswers("stats_flush", stats::kApp, stats::kFlushMessage));
 static_assert(BuiltInAnswers("string_verify", 0xFC, 0x0005000D) &&
               BuiltInAnswers("string_verify", verify::kApp, verify::kMessage));
 static_assert(RequestBytes(0xFC, 0x0005000D) == 4 && RequestBytes(0xFC, 0x0005000C) == 0 &&
-              RequestBytes(0xFC, 0x0005000E) == 0);
+              RequestBytes(0xFC, 0x0005000E) == 0 && RequestBytes(0xFC, 0x00058023) == 4);
 static_assert(RequestBytes(0xFB, 0x000B0021) == 0x1C && RequestBytes(0xFC, 0x00058035) == 0x28 &&
                   RequestBytes(0xFC, 0x0005000A) == 4 && RequestBytes(0xFB, 0x000B0022) == 0 &&
                   RequestBytes(0xFB, 0x000B0006) == 0x18 && RequestBytes(0xFB, 0x000B0007) == 0x20 &&
                   RequestBytes(0xFB, 0x000B0010) == 0x1C && RequestBytes(0xFB, 0x000B0016) == 0x20 &&
+                  RequestBytes(0xFB, 0x000B001B) == 0x14 &&
                   RequestBytes(0xFB, 0x000B0012) == 0 && RequestBytes(0xFB, 0x000B0025) == 0x18 &&
                   RequestBytes(0xFB, 0x000B0026) == 0x18 && RequestBytes(0xFB, 0x000B0024) == 0,
               "the request sizes of rp_async.h CopySize's need (XGI structures: fork src/xenia/kernel/xam/apps/"
               "xgi_app.cc:69-85, src/xenia/kernel/xnet.h:1492-1503, :1580-1589 and :1591-1597)");
-static_assert(session::kSearchRequestSize <= async::kMaxCopy && session::kCreateRequestSize <= async::kMaxCopy);
+static_assert(session::kSearchRequestSize <= async::kMaxCopy && session::kCreateRequestSize <= async::kMaxCopy &&
+              session::kSearchByIdRequestSize <= async::kMaxCopy);
 static_assert([] {
   int answered = 0;  // every built-in answer of an application message has its request size here
   for (const BuiltIn& b : kBuiltIns) {
@@ -2280,7 +2420,7 @@ static_assert([] {
     if (RequestBytes(b.app, b.message) == 0) return false;
     ++answered;
   }
-  return answered == 10;  // Task 11: stats_write and stats_flush; the look-around fix round: string_verify
+  return answered == 12;  // + session_search_by_id, invite_accepted_info
 }());
 
 // Round 3a (review F3): the pending mark the SDK makes before it asks xmsg_later (result 997, the event reset), made
@@ -2965,6 +3105,7 @@ std::string AfterHook(std::string_view name, std::span<const uint32_t> args, uin
   if (g_on.load(std::memory_order_relaxed) && name == "XamNotifyCreateListener" && result != 0 && !args.empty() &&
       (args[0] & kNotifyLiveBit) != 0) {
     St().live_listener.store(true, std::memory_order_release);
+    if (g_online.load(std::memory_order_relaxed)) rpo::live::SetLiveNotifyReady(true);
   }
   if (!g_diag.load(std::memory_order_relaxed)) return {};
   if (name == "XNotifyGetNext") {
@@ -3372,6 +3513,9 @@ void OnFrame(uint8_t* base) {
     // store before the game's dequeue; SigninState loads it with acquire).
     s.signin_delivered.store(true, std::memory_order_release);
     Broadcast(due, fmt::format(" (+{} frames)", kSigninUiDelay));
+  }
+  if (online && rpo::live::TakeInviteAcceptedNotify()) {
+    Broadcast({Notification{kNotifyLiveInviteAccepted, 0u}}, " (friends invite join)");
   }
 }
 
