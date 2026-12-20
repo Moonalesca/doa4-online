@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.41 (2026-12-20)
+
+### Fixed
+- **Random online lobby disconnects under packet loss:** Added staggered resends (`+150 ms`, `+350 ms`) for DOA4's 21-byte room keepalive (`0x15`) and refreshed DOA4's keepalive silence counter whenever active game traffic (`kChanGame`) proves a peer's game loop is alive, preventing false 20-second host evictions during UDP loss bursts.
+- **Mid-fight QoS double-free after rollback:** Tracked all online `XNetQosLookup` allocations in `LiveQosTracker` (up to 256 blocks) and guarded `NetDll_XNetQosRelease` against duplicate frees when a rollback savestate rewind resurrects a recently evicted room member.
+- **Online rollback desyncs, 60 Hz resim pacing, & window enforcement:** Kept `g_resim_active` active through the end of the final re-simulation frame so limiter, keepalive, and timeout hooks stay suppressed until the next live frame, suppressed D3D kick-thread keepalive re-presents during active online rollback, enforced `window_` when a mid-frame misprediction is pending (without stalling shallow in-window mispredictions), and added missing rollback memory announcements (`DOA4_RB_ANNOUNCE`).
+- **Burning stage fire, explosion, and helicopter audio volume:** Attenuated loud burning-stage ambience cues in DOATEC Great Hall (Burning: -13% on fire cues) and Tritower Heliport (Burning & Inferno: -50% on fire, timed explosions, and evacuating helicopters) without affecting other stage cues, BGM, fighter SFX, voices, or UI.
+
 ## 0.4.40 (2026-12-19)
 
 > [!NOTE]
