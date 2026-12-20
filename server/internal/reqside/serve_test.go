@@ -207,6 +207,7 @@ func (se *senv) dialFrom(name string, remote net.Addr) (net.Conn, *recConn) {
 // sclient is a signed-in test client whose frames are read by a goroutine.
 type sclient struct {
 	*client
+	se     *senv
 	w      wire.Welcome
 	srvEnd *recConn
 	frames chan wire.Frame
@@ -242,7 +243,7 @@ func (se *senv) signIn(name string, seed byte, o signOpt) *sclient {
 	c.sendHello(wire.Proto, build)
 	c.readChallenge(se.srvPub)
 	c.sendSignin(signinOpt{name: name, hasFp: o.hasFp, fp: o.fp})
-	sc := &sclient{client: c, w: c.readWelcome(), srvEnd: rc, frames: make(chan wire.Frame, 512), rerr: make(chan error, 1)}
+	sc := &sclient{client: c, se: se, w: c.readWelcome(), srvEnd: rc, frames: make(chan wire.Frame, 512), rerr: make(chan error, 1)}
 	// The client holds WELCOME before the server's goroutine has stopped the
 	// handshake timer and registered the session: wait for the registration
 	// (the ticket is set after both), or a clock move could fire that timer.
@@ -410,7 +411,8 @@ var sidA = [8]byte{'S', 'I', 'D', 'A', 1, 2, 3, 4}
 // create makes a room hosted by c and returns its token (after MEMBERS and ROOM_CREATED).
 func (c *sclient) create(sid [8]byte) [16]byte {
 	c.t.Helper()
-	seq := c.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: sid, PublicSlots: 2, Record: []byte("rec"), Qos: []byte("qos")}.Marshal())
+	pub := uint8(c.se.srv.rooms.Settings().Cap)
+	seq := c.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: sid, PublicSlots: pub, Record: []byte("rec"), Qos: []byte("qos")}.Marshal())
 	members(c.t, c.next())
 	f := c.expect(wire.TypeRoomCreated)
 	rc, _ := wire.UnmarshalRoomCreated(f.Body)

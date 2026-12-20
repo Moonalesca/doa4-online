@@ -332,7 +332,7 @@ func scenario(t *testing.T, withFp bool) {
 	// A reports its RTT, creates; both register their UDP endpoints.
 	a.send(wire.TypeRttReport, wire.RttReport{ServerRttMs: 37}.Marshal())
 	sid := [8]byte{'E', '2', 'E', 1}
-	seq := a.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: sid, PublicSlots: 1, PrivateSlots: 1, Record: []byte("r"), Qos: []byte("q")}.Marshal())
+	seq := a.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: sid, PublicSlots: 2, PrivateSlots: 0, Record: []byte("r"), Qos: []byte("q")}.Marshal())
 	f := a.until(wire.TypeRoomCreated, nil)
 	rc, _ := wire.UnmarshalRoomCreated(f.Body)
 	if rc.Req != seq || rc.Status != 0 {
@@ -438,7 +438,7 @@ func scenario(t *testing.T, withFp bool) {
 	if st := ackStatus(t, a.next(), seq); st != 3 {
 		t.Fatalf("ROOM_HEARTBEAT after the restart: status %d, want 3", st)
 	}
-	seq = a.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: sid, PublicSlots: 1, PrivateSlots: 1, HasToken: 1, Token: token}.Marshal())
+	seq = a.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: sid, PublicSlots: 2, PrivateSlots: 0, HasToken: 1, Token: token}.Marshal())
 	f = a.until(wire.TypeRoomCreated, nil)
 	if rc, _ := wire.UnmarshalRoomCreated(f.Body); rc.Req != seq || rc.Status != 0 || rc.Token != token {
 		t.Fatalf("re-create with the old token: %+v, want status 0 and token %x", rc, token)
@@ -492,7 +492,7 @@ func TestE2ERelayAllowanceDrop(t *testing.T) {
 	b := signIn(t, r.TcpAddr, w.srvPub, keyB, "KOKORO", nil)
 	ua, ub := newUcli(t), newUcli(t)
 	sid := [8]byte{'E', '2', 'E', 2}
-	seq := a.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: sid, PublicSlots: 1, PrivateSlots: 1, Record: []byte("r"), Qos: []byte("q")}.Marshal())
+	seq := a.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: sid, PublicSlots: 2, PrivateSlots: 0, Record: []byte("r"), Qos: []byte("q")}.Marshal())
 	rc, _ := wire.UnmarshalRoomCreated(a.until(wire.TypeRoomCreated, nil).Body)
 	if rc.Req != seq || rc.Status != 0 {
 		t.Fatalf("ROOM_CREATED %+v", rc)
@@ -552,7 +552,7 @@ func TestE2ECatalogSetAndMemberCatalogBeforeMembers(t *testing.T) {
 	}
 
 	sid := [8]byte{'C', 'A', 'T', 1}
-	seq = a.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: sid, PublicSlots: 1, PrivateSlots: 1, Record: []byte("r"), Qos: []byte("q")}.Marshal())
+	seq = a.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: sid, PublicSlots: 2, PrivateSlots: 0, Record: []byte("r"), Qos: []byte("q")}.Marshal())
 	f := a.next()
 	if f.Type != wire.TypeMembers {
 		t.Fatalf("A create first frame type %d, want MEMBERS (%d)", f.Type, wire.TypeMembers)
@@ -766,7 +766,7 @@ func TestE2EMatchAttestationEconomyAndAdminReset(t *testing.T) {
 
 	// 2. Room + Match attestation settles GP & 200% cash.
 	sid := [8]byte{'M', 'T', 'C', '1'}
-	seq = a.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: sid, PublicSlots: 1, PrivateSlots: 1}.Marshal())
+	seq = a.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: sid, PublicSlots: 2, PrivateSlots: 0}.Marshal())
 	if rc, _ := wire.UnmarshalRoomCreated(a.until(wire.TypeRoomCreated, nil).Body); rc.Req != seq || rc.Status != 0 {
 		t.Fatalf("ROOM_CREATED %+v", rc)
 	}
