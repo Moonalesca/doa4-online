@@ -3796,6 +3796,43 @@ int main() {
     v.end_armed = 1;
     CHECK(!mt::ShouldTakeArrived(mt::StepClass::kTable, v, 16));
   }
+  {  // Room keepalive (0x15 type-5) classification & live game-traffic silence refresh
+    std::array<uint8_t, 21> ka{};
+    ka[0] = 0x00;
+    ka[1] = 0x13;  // header length = 19 (21 - 2)
+    ka[2] = 0x05;  // type 5 keepalive
+    ka[11] = 0x00;
+    ka[12] = 0x00;  // sub = 0
+    ka[13] = 0x00;
+    ka[14] = 0x09;
+    ka[20] = 0x54;  // sender XUID
+    CHECK(mt::IsRoomKeepalivePacket(ka));
+
+    // Reject wrong length, wrong header length, wrong type, or non-zero sub.
+    CHECK(!mt::IsRoomKeepalivePacket(std::span<const uint8_t>(ka.data(), 20)));
+    std::array<uint8_t, 22> ka_long{};
+    std::copy(ka.begin(), ka.end(), ka_long.begin());
+    CHECK(!mt::IsRoomKeepalivePacket(ka_long));
+    auto bad_len = ka;
+    bad_len[1] = 0x14;
+    CHECK(!mt::IsRoomKeepalivePacket(bad_len));
+    auto bad_type = ka;
+    bad_type[2] = 0x09;
+    CHECK(!mt::IsRoomKeepalivePacket(bad_type));
+    auto bad_sub = ka;
+    bad_sub[12] = 0x01;
+    CHECK(!mt::IsRoomKeepalivePacket(bad_sub));
+
+    // Silence refresh: only when DOA4 silence >= 600f (10s) AND kChanGame traffic arrived < 4000ms ago.
+    CHECK(!mt::ShouldRefreshKeepaliveSilence(599u, 0u));
+    CHECK(!mt::ShouldRefreshKeepaliveSilence(599u, 3999u));
+    CHECK(mt::ShouldRefreshKeepaliveSilence(600u, 0u));
+    CHECK(mt::ShouldRefreshKeepaliveSilence(600u, 3999u));
+    CHECK(mt::ShouldRefreshKeepaliveSilence(1199u, 1500u));
+    CHECK(!mt::ShouldRefreshKeepaliveSilence(600u, 4000u));
+    CHECK(!mt::ShouldRefreshKeepaliveSilence(1200u, 5000u));
+    CHECK(!mt::ShouldRefreshKeepaliveSilence(1200u, std::nullopt));
+  }
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

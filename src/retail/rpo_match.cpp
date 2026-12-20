@@ -882,6 +882,15 @@ bool ShouldEvictSilentPeer(bool is_host, bool is_slot0, bool is_match_opponent, 
   return false;
 }
 
+bool IsRoomKeepalivePacket(std::span<const uint8_t> d) {
+  return d.size() == 21u && d[2] == 5u && ReadBE(d, 0, 2) == 19u && ReadBE(d, 11, 2) == 0u;
+}
+
+bool ShouldRefreshKeepaliveSilence(uint32_t doa4_silence_frames, std::optional<uint32_t> game_silence_ms) {
+  return game_silence_ms.has_value() && doa4_silence_frames >= kKeepaliveRefreshFrames &&
+         *game_silence_ms < kKeepaliveGameFreshMs;
+}
+
 bool ShouldStepInScope(int scope_cvar, bool fight, uint32_t delay) {
   return (scope_cvar >= 1) || fight || (delay >= 1u && delay <= 2u);
 }

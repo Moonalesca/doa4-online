@@ -124,9 +124,9 @@ struct LiveQosUpdate {
 };
 class LiveQosTracker {
  public:
-  static constexpr size_t kMaxBlocks = 64u;
+  static constexpr size_t kMaxBlocks = 256u;
   void Track(uint32_t block_addr, std::vector<LiveQosEntry> entries);
-  void Release(uint32_t block_addr);
+  bool Release(uint32_t block_addr);
   void Clear();
   size_t Count() const { return blocks_.size(); }
   std::vector<LiveQosUpdate> CollectUpdates(const std::function<std::optional<uint32_t>(uint32_t)>& ping_fn);

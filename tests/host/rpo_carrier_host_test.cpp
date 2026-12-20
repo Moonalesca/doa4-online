@@ -3550,6 +3550,82 @@ int main() {
   MemberAndServerSilenceMs();
   SpectatorStaggeredResend();
   SymmetricNatPeerPortLearned();
+  {  // Room 0x15 keepalive staggered resends (+150ms, +350ms) and MemberGameSilenceMs (kChanGame only)
+    Rig r;
+    std::atomic<int> k{4};
+    r.repeats = [&k] { return k.load(); };
+    const wire::Token tok = Tok(0xB9);
+    CHECK(MwUp(r, tok, {kMe, kMwFrom}));
+
+    // Build exact 21-byte retail type-5 keepalive (0x15 bytes).
+    Bytes ka(21, 0);
+    ka[0] = 0x00;
+    ka[1] = 0x13;
+    ka[2] = 0x05;
+    ka[14] = 0x09;
+    ka[20] = 0x54;
+
+    // Primary leaves immediately; first resend at +150ms, second at +350ms.
+    CHECK(SendWire(r, kMwFrom, ka) == ka);
+    const uint32_t t0 = r.clock.load();
+    r.Set(t0 + 140);
+    Quiet();
+    CHECK(!TakeRelayTo(r, kMwFrom).has_value());
+    CHECK(r.car.counters().keepalive_resends == 0);
+
+    r.Set(t0 + 150);
+    std::optional<Bytes> ka1;
+    CHECK(W([&] {
+      ka1 = TakeRelayTo(r, kMwFrom);
+      return ka1.has_value();
+    }));
+    const auto d1 = wire::DecodeRelay(*ka1);
+    CHECK(d1 && d1->payload == ka);
+    CHECK(r.car.counters().keepalive_resends == 1);
+
+    r.Set(t0 + 340);
+    Quiet();
+    CHECK(!TakeRelayTo(r, kMwFrom).has_value());
+    r.Set(t0 + 350);
+    std::optional<Bytes> ka2;
+    CHECK(W([&] {
+      ka2 = TakeRelayTo(r, kMwFrom);
+      return ka2.has_value();
+    }));
+    const auto d2 = wire::DecodeRelay(*ka2);
+    CHECK(d2 && d2->payload == ka);
+    CHECK(r.car.counters().keepalive_resends == 2);
+
+    // k == 0 disables staggered keepalive resends.
+    k.store(0);
+    CHECK(SendWire(r, kMwFrom, ka) == ka);
+    r.Set(r.clock.load() + 500);
+    Quiet();
+    CHECK(!TakeRelayTo(r, kMwFrom).has_value());
+    CHECK(r.car.counters().keepalive_resends == 2);
+
+    // MemberGameSilenceMs tracks kChanGame traffic ONLY (not I/O-thread probes).
+    CHECK(!r.car.MemberGameSilenceMs(kMwFrom).has_value());
+    // Send a chan-1 probe from kMwFrom: MemberSilenceMs updates, MemberGameSilenceMs stays nullopt!
+    const Bytes probe_body = {1, 0, 0, 0, 0, 0, 0, 0};
+    r.To(RelayB(tok, kMwFrom, kMe, Carrier::kChanProbe, probe_body));
+    CHECK(W([&] { return r.car.MemberSilenceMs(kMwFrom).has_value(); }));
+    CHECK(!r.car.MemberGameSilenceMs(kMwFrom).has_value());
+
+    // Send a chan-0 0xFFB3 RB_CAP packet from kMwFrom: MemberGameSilenceMs resets to 0!
+    const Bytes cap_pkt = {0xFFu, 0xB3u, 0x52u, 1u, 8u, 0u, 0u, 0u};
+    r.To(RelayB(tok, kMwFrom, kMe, Carrier::kChanGame, cap_pkt));
+    CHECK(W([&] { return r.car.MemberGameSilenceMs(kMwFrom).has_value(); }));
+    CHECK(*r.car.MemberGameSilenceMs(kMwFrom) == 0u);
+
+    // Advance 5000ms and send another chan-1 probe: MemberSilenceMs resets to 0, MemberGameSilenceMs stays 5000ms!
+    r.Set(r.clock.load() + 5000);
+    r.To(RelayB(tok, kMwFrom, kMe, Carrier::kChanProbe, probe_body));
+    CHECK(W([&] { return r.car.MemberSilenceMs(kMwFrom) && *r.car.MemberSilenceMs(kMwFrom) == 0u; }));
+    CHECK(r.car.MemberGameSilenceMs(kMwFrom) && *r.car.MemberGameSilenceMs(kMwFrom) == 5000u);
+
+    r.car.Stop();
+  }
   {
     // 0xFFB3 RB_CAP packet intercepted via on_rb_cap and never delivered to DOA4's inbound game ring.
     Rig r;

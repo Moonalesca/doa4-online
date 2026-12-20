@@ -664,7 +664,7 @@ std::optional<uint32_t> QosLookup(std::span<const uint32_t> args) {
     rex::memory::store_and_swap<uint32_t>(Host(r->out), block);
     const uint32_t handed = block;
     block = 0;  // B5: the game's from here (XNetQosRelease)
-    if (online && !tracked_entries.empty()) {
+    if (online) {
       std::lock_guard<std::mutex> ql(s.live_qos_mu);
       s.live_qos.Track(handed, std::move(tracked_entries));
     }
@@ -1040,8 +1040,15 @@ std::optional<uint32_t> NetHook(std::string_view name, std::span<const uint32_t>
   if (name == "NetDll_XNetQosListen" && !s.answers.Skipped("qos_listen") && args.size() >= 6) return QosListen(args);
   if (name == "NetDll_XNetQosLookup" && !s.answers.Skipped("qos_lookup")) return QosLookup(args);
   if (name == "NetDll_XNetQosRelease" && args.size() >= 2) {
-    std::lock_guard<std::mutex> ql(s.live_qos_mu);
-    s.live_qos.Release(args[1]);
+    bool was_tracked = false;
+    {
+      std::lock_guard<std::mutex> ql(s.live_qos_mu);
+      was_tracked = s.live_qos.Release(args[1]);
+    }
+    if (args[1] != 0u && !was_tracked && g_online.load(std::memory_order_relaxed)) {
+      // Guard against duplicate XNetQosRelease after a rollback rewind resurrects an already-freed member's XNQOS ptr.
+      return 0u;
+    }
     return std::nullopt;  // let SDK free the system-heap XNQOS block
   }
   if (name == "NetDll_XNetCleanup") {

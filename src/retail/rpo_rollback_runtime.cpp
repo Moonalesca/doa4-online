@@ -975,16 +975,20 @@ bool OnMatchStepPre(::PPCContext& ctx, uint8_t* base, bool fight, uint32_t pad_b
     // out-of-order. Request resend of the missing earlier tick, wait briefly for it to land, and clear remote bits
     // on `next_tick` so DOA4 stalls cleanly here instead of advancing and evicting the needed savestate cut.
     bool send_resend = false;
+    bool has_mispred = false;
     uint32_t resend_idx = 0;
     uint32_t resend_tick = 0;
     const std::optional<uint32_t> max_rtt_opt = MaxParticipantRttMs(v, local_idx);
     const int64_t now_us = NowUs();
     {
       std::lock_guard<std::mutex> lk(s.mu);
-      if (max_rtt_opt) s.last_known_rtt_ms = *max_rtt_opt;
-      const int64_t cooldown_us = rb_core::ProactiveResendCooldownUs(max_rtt_opt.value_or(s.last_known_rtt_ms));
-      send_resend = s.eng.NeedsProactiveResend(v.tick, /*min_age_ticks=*/1u, now_us, cooldown_us, &resend_idx,
-                                               &resend_tick);
+      has_mispred = s.eng.HasPendingMisprediction();
+      if (!has_mispred) {
+        if (max_rtt_opt) s.last_known_rtt_ms = *max_rtt_opt;
+        const int64_t cooldown_us = rb_core::ProactiveResendCooldownUs(max_rtt_opt.value_or(s.last_known_rtt_ms));
+        send_resend = s.eng.NeedsProactiveResend(v.tick, /*min_age_ticks=*/1u, now_us, cooldown_us, &resend_idx,
+                                                 &resend_tick);
+      }
     }
     doa4::rpo::Carrier* const carrier = doa4::rpo::live::MatchCarrier();
     const uint64_t local_id = LocalId(base);
@@ -1000,7 +1004,7 @@ bool OnMatchStepPre(::PPCContext& ctx, uint8_t* base, bool fight, uint32_t pad_b
         carrier->SendFromGame(*dest_num, req);
       }
     }
-    if (carrier) {
+    if (!has_mispred && carrier) {
       carrier->WaitInput(std::chrono::milliseconds(8));
       std::lock_guard<std::mutex> lk(s.mu);
       DrainCarrierInputsLocked(s, v.match_id);
@@ -1030,9 +1034,8 @@ void OnMatchStepPost(uint8_t* base, bool is_resim) {
   std::lock_guard<std::mutex> lk(s.mu);
   if (is_resim) {
     s.eng.CompleteResimTick();
-    if (!s.eng.ResimActive()) {
-      g_resim_active.store(false, std::memory_order_release);
-    }
+    // Keep g_resim_active true through the remainder of the final re-sim frame (until OnFrameHead starts the next
+    // live frame) so slow-mo limiter, keepalive tick, and timeout hooks stay suppressed on every re-sim tick.
   } else {
     s.eng.NoteTickAdvanced(tick_after);
   }

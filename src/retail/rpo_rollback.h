@@ -184,6 +184,7 @@ class RollbackEngine {
   void ClearSavedCut() { has_last_saved_cut_ = false; }
 
   uint32_t ConfirmedTick() const { return confirmed_tick_; }
+  bool HasPendingMisprediction() const { return active_ && has_mispred_; }
   bool HasUnconfirmed(uint32_t current_tick) const { return active_ && current_tick > confirmed_tick_; }
   bool HasPredictedBefore(uint32_t tick) const;
   uint32_t MinRemoteMaxFrame() const;

@@ -11,6 +11,8 @@
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
 
+#include "rollback/rb_announce.h"
+
 extern "C" {
 REX_EXTERN(__imp__RtlEnterCriticalSection);
 REX_EXTERN(__imp__RtlLeaveCriticalSection);
@@ -76,6 +78,7 @@ uint32_t LoadU32(const uint8_t* base, uint32_t addr) {
 }
 
 void StoreU32(uint8_t* base, uint32_t addr, uint32_t v) {
+  DOA4_RB_ANNOUNCE(base + addr, 4);
   rex::memory::store_and_swap<uint32_t>(base + addr, v);
 }
 
@@ -84,6 +87,7 @@ float LoadF32(const uint8_t* base, uint32_t addr) {
 }
 
 void StoreF32(uint8_t* base, uint32_t addr, float v) {
+  DOA4_RB_ANNOUNCE(base + addr, 4);
   rex::memory::store_and_swap<float>(base + addr, v);
 }
 

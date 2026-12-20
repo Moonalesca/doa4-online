@@ -347,11 +347,19 @@ int main() {
       CHECK(upd[1].guest_addr == block + kQosHeaderSize + kQosInfoSize + 12u && upd[1].rtt_ms == 65535u);
     }
 
-    // Releasing the block untracks it so later refreshes never touch released memory.
-    tracker.Release(block);
+    // Releasing the block untracks it and returns true once; a duplicate release (e.g. after rollback re-eviction)
+    // returns false so NetDll_XNetQosRelease skips double-freeing the SDK system heap.
+    CHECK(tracker.Release(block));
+    CHECK(!tracker.Release(block));
+    CHECK(!tracker.Release(0u));
+    CHECK(!tracker.Release(0x4A009000u));
     CHECK(tracker.Count() == 0);
     upd = tracker.CollectUpdates([](uint32_t) -> std::optional<uint32_t> { return 12u; });
     CHECK(upd.empty());
+    // Re-tracking a recycled address allows releasing it cleanly again.
+    tracker.Track(block, {{kQosHeaderSize, 1001u, 150u}});
+    CHECK(tracker.Release(block));
+    CHECK(!tracker.Release(block));
   }
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
