@@ -37,6 +37,7 @@ const (
 const (
 	DefaultUnknownBuildText = "This version of DOA4 Online is not served here. Update the game."
 	textName                = "The server refused this name. Pick another name."
+	textNameTaken           = "That gamertag is already taken. Pick another in Esc > Online."
 	textProof               = "The sign-in proof did not check out."
 	textProto               = "This version of DOA4 Online is too old or too new for this server."
 )
@@ -421,6 +422,9 @@ func handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
 	p, err := st.SignIn(si.Pubkey, si.Name)
 	if errors.Is(err, store.ErrFull) { // filled since the check above, or no number left
 		return nil, refuse(conn, 2, RefuseFull, TextFull)
+	}
+	if errors.Is(err, store.ErrNameTaken) {
+		return nil, refuse(conn, 2, RefuseName, textNameTaken)
 	}
 	if err != nil {
 		return nil, err

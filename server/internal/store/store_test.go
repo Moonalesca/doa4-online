@@ -196,7 +196,7 @@ func TestKeysTableDecidesTheNumber(t *testing.T) {
 
 	s = mustOpen(t, dir)
 	defer s.Close()
-	wantPlayer(t, signIn(t, s, kA, "KASUMI"), 2, "KASUMI")
+	wantPlayer(t, signIn(t, s, kA, "HAYATE"), 2, "HAYATE")
 	wantPlayer(t, signIn(t, s, kC, "HITOMI"), 3, "HITOMI")
 }
 
@@ -208,7 +208,7 @@ func TestNumbersSkipLowByte0And255(t *testing.T) {
 	for i := 1; i <= 254; i++ {
 		var k [32]byte
 		k[0], k[1] = byte(i), byte(i>>8)
-		if p := signIn(t, s, k, "P"); p.Number != uint32(i) {
+		if p := signIn(t, s, k, fmt.Sprintf("P%d", i)); p.Number != uint32(i) {
 			t.Fatalf("sign-in %d got number %d, want %d", i, p.Number, i)
 		}
 	}
@@ -592,7 +592,7 @@ func TestConcurrentSignIn(t *testing.T) {
 			for i := 0; i < each; i++ {
 				var k [32]byte
 				k[0], k[1], k[2] = 0x5C, byte(w), byte(i)
-				p, err := s.SignIn(k, "P")
+				p, err := s.SignIn(k, fmt.Sprintf("P%dW%d", w, i))
 				out <- got{k, p, err}
 			}
 		}(w)
@@ -620,7 +620,7 @@ func TestConcurrentSignIn(t *testing.T) {
 	s = mustOpen(t, dir)
 	defer s.Close()
 	for k, n := range byKey {
-		if p := signIn(t, s, k, "P"); p.Number != n {
+		if p := signIn(t, s, k, fmt.Sprintf("P%dW%d", k[1], k[2])); p.Number != n {
 			t.Fatalf("after reopen key %x.. is %d, want %d", k[:3], p.Number, n)
 		}
 	}
@@ -2148,5 +2148,548 @@ func TestBoardAggregateWorldRankings(t *testing.T) {
 	// Wrong rating prop does not aggregate.
 	if pg, err := s.Board(0x12, 0x2018, stats.ModeFromRank, 1, 0, 10); err != nil || pg.Total != 0 || len(pg.Rows) != 0 {
 		t.Errorf("wrong rating = (%+v, %v), want Total=0 empty rows", pg, err)
+	}
+}
+
+func makeKeyN(n int) (k [32]byte) {
+	k[0] = 0x77
+	k[1] = byte(n)
+	k[2] = byte(n >> 8)
+	k[3] = byte(n >> 16)
+	return
+}
+
+func TestUniqueGamertagsCaseInsensitive(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	defer s.Close()
+
+	p1 := signIn(t, s, kA, "Kasumi")
+	// Lookup helpers
+	if got, ok := s.PlayerByNumber(p1.Number); !ok || got != p1 {
+		t.Fatalf("PlayerByNumber(%d) = (%+v, %v), want (%+v, true)", p1.Number, got, ok, p1)
+	}
+	if got, ok := s.PlayerByKey(kA); !ok || got != p1 {
+		t.Fatalf("PlayerByKey(kA) = (%+v, %v), want (%+v, true)", got, ok, p1)
+	}
+	if got, ok := s.PlayerByName("KASUMI"); !ok || got != p1 {
+		t.Fatalf("PlayerByName(KASUMI) = (%+v, %v), want (%+v, true)", got, ok, p1)
+	}
+	if _, ok := s.PlayerByKey(kB); ok {
+		t.Errorf("PlayerByKey(kB) = true for unknown key, want false")
+	}
+
+	// Different key cannot claim same name in any casing or with surrounding spaces.
+	for _, dup := range []string{"Kasumi", "KASUMI", "kasumi", "  kAsUmI  "} {
+		if _, err := s.SignIn(kB, dup); !errors.Is(err, ErrNameTaken) {
+			t.Errorf("SignIn(kB, %q) = %v, want ErrNameTaken", dup, err)
+		}
+	}
+	if s.Known(kB) || s.Players() != 1 {
+		t.Errorf("refused duplicate mutated store: Known(kB)=%v Players=%d", s.Known(kB), s.Players())
+	}
+
+	// Owner can change casing of their own gamertag.
+	p1Upper := signIn(t, s, kA, "KASUMI")
+	if p1Upper.Number != p1.Number || p1Upper.Name != "KASUMI" {
+		t.Fatalf("owner recase = %+v, want number %d KASUMI", p1Upper, p1.Number)
+	}
+
+	// Existing player kB cannot rename onto kA's gamertag.
+	p2 := signIn(t, s, kB, "Hayate")
+	if _, err := s.SignIn(kB, "kasumi"); !errors.Is(err, ErrNameTaken) {
+		t.Errorf("existing key rename to taken name = %v, want ErrNameTaken", err)
+	}
+	if got, ok := s.PlayerByNumber(p2.Number); !ok || got.Name != "Hayate" {
+		t.Errorf("refused rename changed kB record: (%+v, %v)", got, ok)
+	}
+
+	// Failed save on rename rolls back nameOwners as well as record.Name.
+	tmp := filepath.Join(dir, "players.json.tmp")
+	if err := os.Mkdir(tmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SignIn(kA, "Ayane"); err == nil {
+		t.Fatalf("rename saved through directory")
+	}
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := s.PlayerByName("KASUMI"); !ok || got.Number != p1.Number {
+		t.Errorf("after failed rename, KASUMI owner = (%+v, %v), want p1", got, ok)
+	}
+	if _, ok := s.PlayerByName("AYANE"); ok {
+		t.Errorf("after failed rename, AYANE was claimed")
+	}
+}
+
+func TestDuplicateUpgradeMigrationOldestWins(t *testing.T) {
+	dir := t.TempDir()
+	// Pre-rollout players.json with three accounts sharing "Kasumi" in different cases.
+	// Player 1 is oldest (lowest Number), players 2 and 5 are newer duplicates.
+	// Player 3 has a blocked name (fails names.Check), player 4 has same normalized name? No, separate valid name.
+	writeJSON(t, filepath.Join(dir, "players.json"), map[string]any{
+		"last_number": 5,
+		"keys": map[string]any{
+			hexOf(kA): 5,
+			hexOf(kB): 1,
+			hexOf(kC): 2,
+		},
+		"players": map[string]any{
+			"1": map[string]any{"number": 1, "xuid": XuidBase + 1, "name": "Kasumi"},
+			"2": map[string]any{"number": 2, "xuid": XuidBase + 2, "name": "KASUMI"},
+			"5": map[string]any{"number": 5, "xuid": XuidBase + 5, "name": "kasumi"},
+		},
+	})
+
+	s := mustOpen(t, dir)
+	defer s.Close()
+
+	// Lowest Number (1) owns "kasumi".
+	if got, ok := s.PlayerByName("kasumi"); !ok || got.Number != 1 {
+		t.Fatalf("PlayerByName(kasumi) = (%+v, %v), want number 1", got, ok)
+	}
+	// Newer duplicates keep their stored Name untouched on disk/memory until they rename.
+	if got, ok := s.PlayerByNumber(2); !ok || got.Name != "KASUMI" {
+		t.Fatalf("PlayerByNumber(2) = (%+v, %v), want KASUMI untouched", got, ok)
+	}
+	if got, ok := s.PlayerByNumber(5); !ok || got.Name != "kasumi" {
+		t.Fatalf("PlayerByNumber(5) = (%+v, %v), want kasumi untouched", got, ok)
+	}
+
+	// Oldest (kB -> 1) signs in cleanly with "Kasumi" or "KASUMI".
+	wantPlayer(t, signIn(t, s, kB, "KASUMI"), 1, "KASUMI")
+
+	// Newer duplicates (kC -> 2, kA -> 5) are refused with ErrNameTaken when using "kasumi".
+	if _, err := s.SignIn(kC, "KASUMI"); !errors.Is(err, ErrNameTaken) {
+		t.Errorf("newer duplicate #2 SignIn(KASUMI) = %v, want ErrNameTaken", err)
+	}
+	if _, err := s.SignIn(kA, "kasumi"); !errors.Is(err, ErrNameTaken) {
+		t.Errorf("newer duplicate #5 SignIn(kasumi) = %v, want ErrNameTaken", err)
+	}
+
+	// Newer duplicate #2 picks a new name; oldest #1 MUST keep ownership of "kasumi".
+	wantPlayer(t, signIn(t, s, kC, "Hayate"), 2, "Hayate")
+	if got, ok := s.PlayerByName("kasumi"); !ok || got.Number != 1 {
+		t.Fatalf("after duplicate #2 renamed, PlayerByName(kasumi) = (%+v, %v), want 1", got, ok)
+	}
+	if got, ok := s.PlayerByName("hayate"); !ok || got.Number != 2 {
+		t.Fatalf("PlayerByName(hayate) = (%+v, %v), want 2", got, ok)
+	}
+
+	// Once #1 renames away, #5 can now claim "kasumi".
+	wantPlayer(t, signIn(t, s, kB, "Ayane"), 1, "Ayane")
+	wantPlayer(t, signIn(t, s, kA, "kasumi"), 5, "kasumi")
+	if got, ok := s.PlayerByName("kasumi"); !ok || got.Number != 5 {
+		t.Fatalf("after #1 released and #5 signed in, PlayerByName(kasumi) = (%+v, %v), want 5", got, ok)
+	}
+}
+
+func TestProbeExemptFromUniquenessAndSearch(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+
+	p1 := signIn(t, s, kA, "PROBE")
+	p2 := signIn(t, s, kB, "probe")
+	p3 := signIn(t, s, kC, "Probe")
+	p4 := signIn(t, s, kD, "ProGamer")
+
+	if p1.Number == p2.Number || p2.Number == p3.Number {
+		t.Fatalf("PROBE keys collided: %d, %d, %d", p1.Number, p2.Number, p3.Number)
+	}
+	if _, ok := s.PlayerByName("PROBE"); ok {
+		t.Errorf("PlayerByName(PROBE) = true, want false")
+	}
+	if out, err := s.SendFriendRequestByName(p4.Number, "PROBE"); err != nil || out.Status != wire.FriendActionStatusNotFound {
+		t.Errorf("SendFriendRequestByName(PROBE) = (%+v, %v), want StatusNotFound", out, err)
+	}
+	hits := s.SearchPlayers(p4.Number, "Pro", nil)
+	for _, h := range hits {
+		if strings.EqualFold(h.Name, ProbeName) {
+			t.Errorf("SearchPlayers returned PROBE account: %+v", h)
+		}
+	}
+
+	// Reopen preserves PROBE exemption.
+	s.Close()
+	s = mustOpen(t, dir)
+	defer s.Close()
+	p5 := signIn(t, s, makeKeyN(99), "PROBE")
+	if p5.Number == 0 {
+		t.Fatalf("PROBE sign-in after reopen failed")
+	}
+	if _, ok := s.PlayerByName("probe"); ok {
+		t.Errorf("after reopen PlayerByName(probe) = true, want false")
+	}
+}
+
+func TestFriendsGraphLifecycleAndCaps(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+
+	pA := signIn(t, s, kA, "Alpha")
+	pB := signIn(t, s, kB, "Bravo")
+	pC := signIn(t, s, kC, "Charlie")
+
+	// Self / NotFound checks
+	if out, err := s.SendFriendRequest(pA.Number, pA.Number); err != nil || out.Status != wire.FriendActionStatusSelf {
+		t.Fatalf("self request = (%+v, %v), want StatusSelf", out, err)
+	}
+	if out, err := s.SendFriendRequest(pA.Number, 9999); err != nil || out.Status != wire.FriendActionStatusNotFound {
+		t.Fatalf("missing target request = (%+v, %v), want StatusNotFound", out, err)
+	}
+	if out, err := s.SendFriendRequestByName(pA.Number, "NoSuchPlayer"); err != nil || out.Status != wire.FriendActionStatusNotFound {
+		t.Fatalf("missing name request = (%+v, %v), want StatusNotFound", out, err)
+	}
+
+	// Send by name (case-insensitive)
+	out, err := s.SendFriendRequestByName(pA.Number, "bravo")
+	if err != nil || out.Status != wire.FriendActionStatusOk || out.TargetNumber != pB.Number || out.TargetName != "Bravo" || out.PeerEvent != wire.FriendEventReqReceived {
+		t.Fatalf("SendFriendRequestByName = (%+v, %v)", out, err)
+	}
+	// Duplicate outgoing returns AlreadyRequested
+	if out, err := s.SendFriendRequest(pA.Number, pB.Number); err != nil || out.Status != wire.FriendActionStatusAlreadyRequested {
+		t.Fatalf("duplicate request = (%+v, %v), want AlreadyRequested", out, err)
+	}
+
+	// Cancel request
+	if out, err := s.CancelFriendRequest(pA.Number, pB.Number); err != nil || out.Status != wire.FriendActionStatusOk || out.PeerEvent != wire.FriendEventReqCancelled {
+		t.Fatalf("CancelFriendRequest = (%+v, %v)", out, err)
+	}
+	if out, err := s.CancelFriendRequest(pA.Number, pB.Number); err != nil || out.Status != wire.FriendActionStatusGone {
+		t.Fatalf("second CancelFriendRequest = (%+v, %v), want Gone", out, err)
+	}
+
+	// Send again & Decline
+	if out, err := s.SendFriendRequest(pA.Number, pB.Number); err != nil || out.Status != wire.FriendActionStatusOk {
+		t.Fatalf("re-send = (%+v, %v)", out, err)
+	}
+	if out, err := s.DeclineFriendRequest(pB.Number, pA.Number); err != nil || out.Status != wire.FriendActionStatusOk || out.PeerEvent != wire.FriendEventReqDeclined {
+		t.Fatalf("DeclineFriendRequest = (%+v, %v)", out, err)
+	}
+	if out, err := s.DeclineFriendRequest(pB.Number, pA.Number); err != nil || out.Status != wire.FriendActionStatusGone {
+		t.Fatalf("second DeclineFriendRequest = (%+v, %v), want Gone", out, err)
+	}
+
+	// Send & Accept
+	if out, err := s.SendFriendRequest(pA.Number, pB.Number); err != nil || out.Status != wire.FriendActionStatusOk {
+		t.Fatalf("send for accept = (%+v, %v)", out, err)
+	}
+	if out, err := s.AcceptFriendRequest(pB.Number, pA.Number); err != nil || out.Status != wire.FriendActionStatusOk || out.PeerEvent != wire.FriendEventReqAccepted {
+		t.Fatalf("AcceptFriendRequest = (%+v, %v)", out, err)
+	}
+	if out, err := s.AcceptFriendRequest(pB.Number, pA.Number); err != nil || out.Status != wire.FriendActionStatusGone {
+		t.Fatalf("second AcceptFriendRequest = (%+v, %v), want Gone", out, err)
+	}
+	if out, err := s.SendFriendRequest(pA.Number, pB.Number); err != nil || out.Status != wire.FriendActionStatusAlreadyFriend {
+		t.Fatalf("request to existing friend = (%+v, %v), want AlreadyFriend", out, err)
+	}
+
+	// Verify FriendsOf & FriendNumbers
+	frA, inA, outA, _, ok := s.FriendsOf(pA.Number)
+	if !ok || len(frA) != 1 || frA[0] != pB || len(inA) != 0 || len(outA) != 0 {
+		t.Fatalf("FriendsOf(A) = (%+v, %+v, %+v, %v)", frA, inA, outA, ok)
+	}
+	numsA := s.FriendNumbers(pA.Number)
+	if !reflect.DeepEqual(numsA, []uint32{pB.Number}) {
+		t.Fatalf("FriendNumbers(A) = %v, want [%d]", numsA, pB.Number)
+	}
+
+	// DeclineAllRequests
+	if out, err := s.SendFriendRequest(pC.Number, pA.Number); err != nil || out.Status != wire.FriendActionStatusOk {
+		t.Fatalf("C->A send = (%+v, %v)", out, err)
+	}
+	declined, err := s.DeclineAllRequests(pA.Number)
+	if err != nil || !reflect.DeepEqual(declined, []uint32{pC.Number}) {
+		t.Fatalf("DeclineAllRequests = (%v, %v), want [%d]", declined, err, pC.Number)
+	}
+	if _, _, outC, _, _ := s.FriendsOf(pC.Number); len(outC) != 0 {
+		t.Fatalf("C outgoing not cleared after DeclineAll: %+v", outC)
+	}
+
+	// RemoveFriend
+	if out, err := s.RemoveFriend(pA.Number, pB.Number); err != nil || out.Status != wire.FriendActionStatusOk || out.PeerEvent != wire.FriendEventFriendRemoved {
+		t.Fatalf("RemoveFriend = (%+v, %v)", out, err)
+	}
+	if out, err := s.RemoveFriend(pA.Number, pB.Number); err != nil || out.Status != wire.FriendActionStatusGone {
+		t.Fatalf("second RemoveFriend = (%+v, %v), want Gone", out, err)
+	}
+
+	// Caps: MaxPendingRequests = 50 (outgoing cap on pA, incoming cap on pB)
+	var pool []Player
+	for i := 0; i < 110; i++ {
+		pool = append(pool, signIn(t, s, makeKeyN(1000+i), fmt.Sprintf("User%03d", i)))
+	}
+	for i := 0; i < MaxPendingRequests; i++ {
+		if out, err := s.SendFriendRequest(pA.Number, pool[i].Number); err != nil || out.Status != wire.FriendActionStatusOk {
+			t.Fatalf("outgoing #%d = (%+v, %v)", i, out, err)
+		}
+	}
+	if out, err := s.SendFriendRequest(pA.Number, pool[MaxPendingRequests].Number); err != nil || out.Status != wire.FriendActionStatusTooManyPending {
+		t.Fatalf("51st outgoing = (%+v, %v), want TooManyPending", out, err)
+	}
+	// Cancel all 50 outgoing from pA
+	for i := 0; i < MaxPendingRequests; i++ {
+		if out, err := s.CancelFriendRequest(pA.Number, pool[i].Number); err != nil || out.Status != wire.FriendActionStatusOk {
+			t.Fatalf("cancel #%d = (%+v, %v)", i, out, err)
+		}
+	}
+	// Target incoming cap = 50 on pB
+	for i := 0; i < MaxPendingRequests; i++ {
+		if out, err := s.SendFriendRequest(pool[i].Number, pB.Number); err != nil || out.Status != wire.FriendActionStatusOk {
+			t.Fatalf("incoming to B #%d = (%+v, %v)", i, out, err)
+		}
+	}
+	if out, err := s.SendFriendRequest(pool[MaxPendingRequests].Number, pB.Number); err != nil || out.Status != wire.FriendActionStatusTooManyPending {
+		t.Fatalf("51st incoming to B = (%+v, %v), want TooManyPending", out, err)
+	}
+	if declined, err := s.DeclineAllRequests(pB.Number); err != nil || len(declined) != MaxPendingRequests {
+		t.Fatalf("DeclineAllRequests(B) = (%d, %v), want %d", len(declined), err, MaxPendingRequests)
+	}
+
+	// Fill pA to 98 friends, then send 5 incoming requests (pool[98..102]) and call AcceptAllRequests -> accepts 2, remaining 3.
+	for i := 0; i < MaxFriends-2; i++ {
+		if out, err := s.SendFriendRequest(pool[i].Number, pA.Number); err != nil || out.Status != wire.FriendActionStatusOk {
+			t.Fatalf("req %d->A = (%+v, %v)", i, out, err)
+		}
+		if out, err := s.AcceptFriendRequest(pA.Number, pool[i].Number); err != nil || out.Status != wire.FriendActionStatusOk {
+			t.Fatalf("accept %d = (%+v, %v)", i, out, err)
+		}
+	}
+	for i := MaxFriends - 2; i < MaxFriends+3; i++ {
+		if out, err := s.SendFriendRequest(pool[i].Number, pA.Number); err != nil || out.Status != wire.FriendActionStatusOk {
+			t.Fatalf("extra req %d->A = (%+v, %v)", i, out, err)
+		}
+	}
+	accepted, remaining, err := s.AcceptAllRequests(pA.Number)
+	if err != nil {
+		t.Fatalf("AcceptAllRequests: %v", err)
+	}
+	if len(accepted) != 2 || remaining != 3 {
+		t.Fatalf("AcceptAllRequests = (accepted=%d, remaining=%d), want (2, 3)", len(accepted), remaining)
+	}
+	if len(s.FriendNumbers(pA.Number)) != MaxFriends {
+		t.Fatalf("A friend count = %d, want %d", len(s.FriendNumbers(pA.Number)), MaxFriends)
+	}
+	// ListFull on sender pA, TargetFull when someone sends to full pA.
+	if out, err := s.SendFriendRequest(pA.Number, pC.Number); err != nil || out.Status != wire.FriendActionStatusListFull {
+		t.Fatalf("full sender request = (%+v, %v), want ListFull", out, err)
+	}
+	if out, err := s.SendFriendRequest(pC.Number, pA.Number); err != nil || out.Status != wire.FriendActionStatusTargetFull {
+		t.Fatalf("request to full target = (%+v, %v), want TargetFull", out, err)
+	}
+
+	// Persistence across Close + Open
+	s.Close()
+	s = mustOpen(t, dir)
+	if len(s.FriendNumbers(pA.Number)) != MaxFriends {
+		t.Fatalf("after reopen A friend count = %d, want %d", len(s.FriendNumbers(pA.Number)), MaxFriends)
+	}
+	_, inAfter, _, _, ok := s.FriendsOf(pA.Number)
+	if !ok || len(inAfter) != 3 {
+		t.Fatalf("after reopen A incoming = %d, want 3", len(inAfter))
+	}
+	s.Close()
+
+	// Repair on Open: inject dangling player number, duplicate entries, self-ref, asymmetric friend, asymmetric request, and RoomJoinPolicy > 1.
+	m := readFile(t, dir)
+	players := m["players"].(map[string]any)
+	recB := players[fmt.Sprint(pB.Number)].(map[string]any)
+	recC := players[fmt.Sprint(pC.Number)].(map[string]any)
+	// pB claims dangling 999999, self, and unilateral friend pC (pC does NOT list pB), plus duplicate.
+	recB["friends"] = []any{999999, pB.Number, pC.Number, pC.Number}
+	recB["outgoing_requests"] = []any{999999, pB.Number, pC.Number} // pC has no matching incoming
+	recB["room_join_policy"] = 7                                    // out of range -> clamped to 0
+	recC["friends"] = []any{}
+	recC["incoming_requests"] = []any{}
+	writeJSON(t, filepath.Join(dir, "players.json"), m)
+
+	s = mustOpen(t, dir)
+	defer s.Close()
+	frB, inB, outB, privB, ok := s.FriendsOf(pB.Number)
+	if !ok {
+		t.Fatalf("FriendsOf(B) ok=false after repair")
+	}
+	if len(frB) != 0 || len(inB) != 0 || len(outB) != 0 {
+		t.Errorf("repaired B graph not clean: friends=%+v in=%+v out=%+v", frB, inB, outB)
+	}
+	if privB.RoomJoinPolicy != 0 {
+		t.Errorf("repaired B RoomJoinPolicy = %d, want 0", privB.RoomJoinPolicy)
+	}
+}
+
+func TestMutualRequestAutoAccepts(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	defer s.Close()
+
+	pA := signIn(t, s, kA, "Kasumi")
+	pB := signIn(t, s, kB, "Ayane")
+
+	if out, err := s.SendFriendRequest(pA.Number, pB.Number); err != nil || out.Status != wire.FriendActionStatusOk || out.PeerEvent != wire.FriendEventReqReceived {
+		t.Fatalf("A->B send = (%+v, %v)", out, err)
+	}
+	// B sends request to A -> auto-accepts!
+	out, err := s.SendFriendRequest(pB.Number, pA.Number)
+	if err != nil {
+		t.Fatalf("B->A mutual send err: %v", err)
+	}
+	if out.Status != wire.FriendActionStatusAutoAccepted || out.TargetNumber != pA.Number || out.TargetName != "Kasumi" || out.PeerEvent != wire.FriendEventReqAccepted {
+		t.Fatalf("B->A mutual send = %+v, want StatusAutoAccepted + FriendEventReqAccepted", out)
+	}
+
+	frA, inA, outA, _, _ := s.FriendsOf(pA.Number)
+	frB, inB, outB, _, _ := s.FriendsOf(pB.Number)
+	if len(frA) != 1 || frA[0] != pB || len(inA) != 0 || len(outA) != 0 {
+		t.Errorf("A after mutual auto-accept = (%+v, %+v, %+v)", frA, inA, outA)
+	}
+	if len(frB) != 1 || frB[0] != pA || len(inB) != 0 || len(outB) != 0 {
+		t.Errorf("B after mutual auto-accept = (%+v, %+v, %+v)", frB, inB, outB)
+	}
+}
+
+func TestRenameUpdatesOwnerAndKeepsFriends(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	defer s.Close()
+
+	pA := signIn(t, s, kA, "Kasumi")
+	pB := signIn(t, s, kB, "Hayate")
+
+	if _, err := s.SendFriendRequest(pA.Number, pB.Number); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AcceptFriendRequest(pB.Number, pA.Number); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rename pA from Kasumi -> Kokoro
+	pARenamed := signIn(t, s, kA, "Kokoro")
+	if pARenamed.Number != pA.Number || pARenamed.Name != "Kokoro" {
+		t.Fatalf("renamed = %+v", pARenamed)
+	}
+	if _, ok := s.PlayerByName("Kasumi"); ok {
+		t.Errorf("old name Kasumi still owned after rename")
+	}
+	if got, ok := s.PlayerByName("kokoro"); !ok || got.Number != pA.Number {
+		t.Errorf("new name kokoro = (%+v, %v), want pA", got, ok)
+	}
+
+	// New player kC can now claim "Kasumi"
+	pC := signIn(t, s, kC, "Kasumi")
+	if got, ok := s.PlayerByName("Kasumi"); !ok || got.Number != pC.Number {
+		t.Errorf("reclaimed Kasumi = (%+v, %v), want pC", got, ok)
+	}
+
+	// pB's friends list still points to pA (by Number), with updated Name "Kokoro"
+	frB, _, _, _, ok := s.FriendsOf(pB.Number)
+	if !ok || len(frB) != 1 || frB[0].Number != pA.Number || frB[0].Name != "Kokoro" {
+		t.Errorf("B's friends after A renamed = %+v, want [pA Kokoro]", frB)
+	}
+}
+
+func TestSearchPlayersPrefixAndRelations(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	defer s.Close()
+
+	self := signIn(t, s, kA, "KaSelf")
+	exact := signIn(t, s, kB, "Ka")
+	frOnline := signIn(t, s, kC, "Kasumi")
+	outOffline := signIn(t, s, kD, "Kage")
+	inOnline := signIn(t, s, makeKeyN(10), "Kana")
+	noneOnline := signIn(t, s, makeKeyN(11), "Kaito")
+	noneOffline := signIn(t, s, makeKeyN(12), "Kairi")
+	// Blocked name must be excluded from SearchPlayers
+	_ = signIn(t, s, makeKeyN(13), "KaFgtTest")
+
+	// Set up relations with self:
+	// frOnline -> Friend
+	_, _ = s.SendFriendRequest(self.Number, frOnline.Number)
+	_, _ = s.AcceptFriendRequest(frOnline.Number, self.Number)
+	// outOffline -> Outgoing
+	_, _ = s.SendFriendRequest(self.Number, outOffline.Number)
+	// inOnline -> Incoming
+	_, _ = s.SendFriendRequest(inOnline.Number, self.Number)
+
+	// Empty / whitespace prefix returns empty
+	if hits := s.SearchPlayers(self.Number, "   ", nil); len(hits) != 0 {
+		t.Fatalf("empty prefix hits = %+v, want empty", hits)
+	}
+
+	onlineSet := map[uint32]bool{
+		frOnline.Number:   true,
+		inOnline.Number:   true,
+		noneOnline.Number: true,
+	}
+	hits := s.SearchPlayers(self.Number, "  kA ", func(n uint32) bool { return onlineSet[n] })
+
+	// Expected order:
+	// 1. exact match ("Ka", offline, None)
+	// 2..4. online alphabetical: "Kaito" (None), "Kana" (Incoming), "Kasumi" (Friend)
+	// 5..6. offline alphabetical: "Kage" (Outgoing), "Kairi" (None)
+	want := []SearchHit{
+		{Number: exact.Number, Name: "Ka", Relation: wire.FriendRelationNone},
+		{Number: noneOnline.Number, Name: "Kaito", Relation: wire.FriendRelationNone},
+		{Number: inOnline.Number, Name: "Kana", Relation: wire.FriendRelationIncoming},
+		{Number: frOnline.Number, Name: "Kasumi", Relation: wire.FriendRelationFriend},
+		{Number: outOffline.Number, Name: "Kage", Relation: wire.FriendRelationOutgoing},
+		{Number: noneOffline.Number, Name: "Kairi", Relation: wire.FriendRelationNone},
+	}
+	if !reflect.DeepEqual(hits, want) {
+		t.Fatalf("SearchPlayers(kA) =\n%+v\nwant:\n%+v", hits, want)
+	}
+
+	// Cap at MaxSearchResults = 20
+	for i := 0; i < 25; i++ {
+		signIn(t, s, makeKeyN(500+i), fmt.Sprintf("Zeta%02d", i))
+	}
+	zHits := s.SearchPlayers(self.Number, "zeta", nil)
+	if len(zHits) != MaxSearchResults {
+		t.Fatalf("SearchPlayers(zeta) returned %d hits, want %d", len(zHits), MaxSearchResults)
+	}
+}
+
+func TestPrivacyPersistence(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	p := signIn(t, s, kA, "Kasumi")
+
+	// Default privacy is open & visible, and omitted from players.json
+	got, ok := s.Privacy(p.Number)
+	if !ok || got != (PrivacyOptions{AppearOffline: false, RoomJoinPolicy: 0}) {
+		t.Fatalf("default Privacy = (%+v, %v)", got, ok)
+	}
+	rec := readFile(t, dir)["players"].(map[string]any)["1"].(map[string]any)
+	for _, field := range []string{"friends", "incoming_requests", "outgoing_requests", "appear_offline", "room_join_policy"} {
+		if _, has := rec[field]; has {
+			t.Errorf("default record wrote omitempty field %q: %v", field, rec)
+		}
+	}
+
+	// Invalid RoomJoinPolicy > 1 is rejected
+	if err := s.SetPrivacy(p.Number, PrivacyOptions{AppearOffline: true, RoomJoinPolicy: 2}); err == nil {
+		t.Fatalf("SetPrivacy accepted RoomJoinPolicy=2")
+	}
+
+	// Set valid privacy options
+	want := PrivacyOptions{AppearOffline: true, RoomJoinPolicy: 1}
+	if err := s.SetPrivacy(p.Number, want); err != nil {
+		t.Fatalf("SetPrivacy: %v", err)
+	}
+	if got, ok := s.Privacy(p.Number); !ok || got != want {
+		t.Fatalf("Privacy after set = (%+v, %v), want (%+v, true)", got, ok, want)
+	}
+
+	// Persist across Close + Open
+	s.Close()
+	s = mustOpen(t, dir)
+	defer s.Close()
+	if got, ok := s.Privacy(p.Number); !ok || got != want {
+		t.Fatalf("Privacy after reopen = (%+v, %v), want (%+v, true)", got, ok, want)
+	}
+	_, _, _, priv, ok := s.FriendsOf(p.Number)
+	if !ok || priv != want {
+		t.Fatalf("FriendsOf privacy after reopen = (%+v, %v), want (%+v, true)", priv, ok, want)
 	}
 }

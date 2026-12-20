@@ -1355,3 +1355,31 @@ func TestConfigCheck(t *testing.T) {
 	}
 	(&client{t: t, conn: cEnd}).wantClosed()
 }
+
+func TestHandshakeRefusesTakenGamertag(t *testing.T) {
+	e := newEnv(t)
+
+	// First player claims "Kasumi"
+	conn1, _, res1 := e.start()
+	c1 := newClient(t, conn1, 0x30)
+	c1.signInFully(e, "Kasumi")
+	if r := <-res1; r.err != nil {
+		t.Fatalf("first sign-in: %v", r.err)
+	}
+
+	// Second player (different key) tries "KASUMI" (case-insensitive collision)
+	conn2, _, res2 := e.start()
+	c2 := newClient(t, conn2, 0x40)
+	c2.sendHello(wire.Proto, buildServed)
+	c2.readChallenge(e.srvPub)
+	c2.sendSignin(signinOpt{name: "KASUMI"})
+	r := c2.readRefuse(2)
+	const wantText = "That gamertag is already taken. Pick another in Esc > Online."
+	if r.Code != RefuseName || r.Text != wantText {
+		t.Errorf("REFUSE = (%d, %q), want (%d, %q)", r.Code, r.Text, RefuseName, wantText)
+	}
+	wantFailed(t, res2)
+	if e.st.Known(c2.pub()) {
+		t.Errorf("refused duplicate player was stored in Keys")
+	}
+}
