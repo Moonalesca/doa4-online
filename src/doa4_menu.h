@@ -1,8 +1,8 @@
 // In-game menu, opened and closed with Escape (bind_doa4_menu).
 //
 // Tabs: Game (display mode, picture, speakers, language, where the game files are), Controls (per-slot controller
-// remap, keyboard binds), Photo, Extras (unlocks, game tweaks, physics), Online (hosting and joining a friend) and
-// Achievements (earned ReXGlue SDK achievements and gamerscore).
+// remap, keyboard binds), Photo, Extras (unlocks, game tweaks, physics), Online (hosting and joining a friend),
+// Friends (friends list, presence, invites) and Achievements (earned ReXGlue SDK achievements and gamerscore).
 // Every setting is applied to its cvar and saved to dead_or_alive_4.toml with doa4::SaveTomlKey; the Extras tab's
 // "Age:" box and slider are saved together with doa4::SaveTomlKeys (SaveBustSetting). The game keeps running while
 // the menu is open; its input is blocked (DeadOrAlive4App::OnBlocksGuestInput),
@@ -35,6 +35,8 @@
 #include "doa4_doa3_import_flow.h"
 #include "doa4_extras.h"
 #include "doa4_freecam_binds.h"
+#include "doa4_friends_tab.h"
+#include "doa4_friends_view.h"
 #include "doa4_guest.h"
 #include "doa4_hotkeys.h"
 #include "doa4_online_tab.h"
@@ -183,6 +185,7 @@ struct MenuHost {
   // answer. Empty: never locked.
   std::function<bool()> session_locked;
   OnlineHost online;  // the Online tab's callbacks; empty `state` = the tab says it is unavailable
+  FriendsHost friends;  // the Friends tab's callbacks; empty `state` = unavailable
   // Achievements tab: lists achievements with live unlock state (nullopt when no title is loaded) and loads PNG icon
   // bytes for an XDBF image_id.
   std::function<std::optional<std::vector<achievements::Item>>()> list_achievements;
@@ -241,7 +244,7 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
 
   void DrawVideoSettings();
   // The widest row any tab draws without wrapping (the window's minimum width; display::MenuWindowWidth).
-  float WidestRow();
+  float WidestRow(const friends_view::View& friends_view);
   // The three display-mode radios, VSync and Output size (R60: never locked, memory only near a session).
   void DrawDisplayRows();
   // Keeps the exclusive mode list (ExclusiveModes()) as display::ExclusiveModesStep says: called at the top of every
@@ -275,6 +278,7 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   void DrawExtrasTab();
   void DrawPhotoTab();
   void DrawOnlineTab();
+  void DrawFriendsTab(const friends_view::In& in, const friends_view::View& view);
   void DrawAchievementsTab();
   void DrawSuitsImport();
   // The one answer behind the import button's disabled state and the test action's refusal; *why says what stops it.
@@ -354,8 +358,8 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
 
   MenuHost host_;
   rex::ScopeGuard event_listener_guard_;
-  // Hotkeys Task 8 (pad driving; UI thread). The menu's tabs: Game, Controls, Photo, Extras, Online, Achievements.
-  static constexpr int kTabCount = 6;
+  // Hotkeys Task 8 (pad driving; UI thread). The menu's tabs: Game, Controls, Photo, Extras, Online, Friends, Achievements.
+  static constexpr int kTabCount = 7;
   std::optional<int> drive_slot_;                  // the pad that drives this opening (A2), once known
   std::array<pad_menu::PadSample, 4> claim_last_{};  // before a pad drives: each slot's last sample
   std::array<bool, 4> claim_seen_{};                 // ... and whether it has one (the first sample counts as held)
@@ -400,6 +404,7 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   std::string local_name_note_;
   bool local_name_ok_ = true;
   OnlineTab online_tab_;
+  FriendsTab friends_tab_;
   std::string logged_tab_line_;  // the last "[doa4][NET] tab: ..." line written
   bool logged_locks_ = false;    // the "menu: locked in session" line was written
   std::optional<bool> drawn_large_;  // the font of the last frame drawn (true: the fullscreen one); none before the first

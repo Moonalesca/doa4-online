@@ -1,4 +1,4 @@
-// In-game menu (Escape): Game, Controls, Photo, Extras, Online and Achievements tabs. See doa4_menu.h.
+// In-game menu (Escape): Game, Controls, Photo, Extras, Online, Friends and Achievements tabs. See doa4_menu.h.
 
 #include "doa4_menu.h"
 #include "doa4_ta_tag_all.h"
@@ -793,10 +793,20 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
   // centred again on that switch too (review2 M3), or a taller window from a large display can hang off a smaller one
   ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f),
                           font_changed ? ImGuiCond_Always : ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+  friends_view::In friends_in;
+  friends_view::View friends_view;
+  if (host_.friends.state) {
+    friends_in = host_.friends.state();
+    friends_in.confirm_remove_number = friends_tab_.ConfirmRemoveNumber();
+    friends_view = friends_view::Describe(friends_in);
+  } else {
+    friends_view.tab_label = "Friends###friends_tab";
+  }
   // Task 12 fix round 2: wide enough for the widest unwrapped row of every tab (measured, WidestRow), and never narrower
   // (a constraint, so a narrower size from an earlier opening or a drag cannot cut text off); clamped to the display.
   const ImGuiStyle& style = ImGui::GetStyle();
-  const float width = display::MenuWindowWidth(WidestRow(), style.WindowPadding.x, style.ScrollbarSize, io.DisplaySize.x);
+  const float width =
+      display::MenuWindowWidth(WidestRow(friends_view), style.WindowPadding.x, style.ScrollbarSize, io.DisplaySize.x);
   const float max_h = std::max(120.0f, io.DisplaySize.y - 32.0f);
   ImGui::SetNextWindowSize(ImVec2(width, 0.0f), font_changed ? ImGuiCond_Always : ImGuiCond_Appearing);
   ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.0f), ImVec2(FLT_MAX, max_h));
@@ -877,7 +887,15 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
         DrawOnlineTab();
         ImGui::EndTabItem();
       }
-      if (TabItem("Achievements", 5, steer_focus)) {
+      const char* friends_tab_label =
+          !friends_view.tab_label.empty() ? friends_view.tab_label.c_str() : "Friends###friends_tab";
+      if (TabItem(friends_tab_label, 5, steer_focus)) {
+        DrawFriendsTab(friends_in, friends_view);
+        ImGui::EndTabItem();
+      } else {
+        friends_tab_.ResetTransient();
+      }
+      if (TabItem("Achievements", 6, steer_focus)) {
         DrawAchievementsTab();
         ImGui::EndTabItem();
       }
@@ -990,7 +1008,7 @@ void MenuDialog::DrawQuitConfirm() {
 // radio button or checkbox as square + inner spacing + label, a button as its label + frame padding). TextWrapped texts
 // follow the window and are not measured. Dynamic texts are measured as they are now (the suits notes, the custom
 // texture filter value; the Online tab's notes in OnlineTab::WidestRow), so one that appears widens the window then.
-float MenuDialog::WidestRow() {
+float MenuDialog::WidestRow(const friends_view::View& friends_view) {
   const ImGuiStyle& st = ImGui::GetStyle();
   const float frame = ImGui::GetFrameHeight();
   const auto text = [](const std::string& t) { return ImGui::CalcTextSize(t.c_str(), nullptr, true).x; };
@@ -1155,11 +1173,13 @@ float MenuDialog::WidestRow() {
   if (host_.online.state) in = host_.online.state(false);
   w.push_back(OnlineTab::WidestRow(in, online_view::Describe(in),
                                    host_.extras ? UnsavedUnlocksWarning(*host_.extras) : nullptr));
-  // Achievements tab header and tab bar itself so all 6 tabs fit cleanly.
+  // Friends
+  w.push_back(FriendsTab::WidestRow(friends_view));
+  // Achievements tab header and tab bar itself so all 7 tabs fit cleanly.
   {
     w.push_back(row({text("999 / 999 unlocked"), text("1000G / 1000G")}));
     w.push_back(row({button("Game"), button("Controls"), button("Photo"), button("Extras"), button("Online"),
-                     button("Achievements")}));
+                     button("Friends (99)"), button("Achievements")}));
   }
   const float star_button_w = button(kStarGitHubLabel) + ImGui::GetFontSize() + st.ItemInnerSpacing.x;
   w.push_back(row({button(CloseLabel()), star_button_w}));  // footer bar under every tab
@@ -2388,6 +2408,12 @@ void MenuDialog::DrawOnlineTab() {
         });
       },
       open_notes, [this] { Restart(online_view::Control::kUpdateRestart); }, UnsavedUnlocksWarning(*host_.extras));
+}
+
+void MenuDialog::DrawFriendsTab(const friends_view::In& in, const friends_view::View& view) {
+  friends_tab_.Draw(
+      host_.friends, in, view,
+      [this](std::string_view name, std::string_view value, bool quote) { return SaveThenSet(name, value, quote); });
 }
 
 void MenuDialog::DrawAchievementsTab() {
