@@ -216,6 +216,7 @@ uint64_t MwLoad64(const uint8_t* base, uint32_t address) {
   return rex::memory::load_and_swap<uint64_t>(base + address);
 }
 void MwStore32(uint8_t* base, uint32_t address, uint32_t value) {
+  DOA4_RB_ANNOUNCE(base + address, 4);
   rex::memory::store_and_swap<uint32_t>(base + address, value);
 }
 
@@ -546,12 +547,27 @@ REX_HOOK_RAW(sub_82447020) {
             ctx.fpscr.SetCSR(host_csr);
           }
 
-          // Dual-silence fast eviction: catches rage-quits / hard disconnects / hung peers before retail's 20s
-          // sub_8242DFE8 timeout even when server MEMBERS has not dropped the peer yet.
+          // Room-keepalive resilience + dual-silence fast eviction:
+          // 1. Refresh DOA4's keepalive silence_frames (+384) when active kChanGame traffic from that peer proves
+          //    their game loop is alive despite lost 0x15 keepalives (prevents false 20s sub_8242DFE8 evictions).
+          // 2. Dual-silence fast eviction catches rage-quits / hard disconnects / hung peers before retail's 20s
+          //    sub_8242DFE8 timeout even when server MEMBERS has not dropped the peer yet.
           if (doa4::rpo::Carrier* const carrier = live::MatchCarrier()) {
+            const uint32_t live_rcount = std::min<uint32_t>(MwLoad32(base, 0x833F9A90u), 16u);
+            for (uint32_t i = 0; i < live_rcount; ++i) {
+              const uint32_t entry = 0x833F81D0u + i * 396u;
+              const uint64_t xuid = MwLoad64(base, entry + 18u);
+              if (xuid == 0u || xuid == local_xuid) continue;
+              const uint32_t frames = MwLoad32(base, entry + 384u);
+              if (frames < mt::kKeepaliveRefreshFrames) continue;
+              const std::optional<uint32_t> num = doa4::rpo::NumberOfXuid(xuid);
+              if (!num) continue;
+              if (mt::ShouldRefreshKeepaliveSilence(frames, carrier->MemberGameSilenceMs(*num))) {
+                MwStore32(base, entry + 384u, 0u);
+              }
+            }
             const std::optional<uint32_t> server_silence_ms = carrier->ServerSilenceMs();
             if (server_silence_ms && *server_silence_ms < mt::kSilentServerFreshMs) {
-              const uint32_t live_rcount = std::min<uint32_t>(MwLoad32(base, 0x833F9A90u), 16u);
               const bool live_is_host =
                   MwLoad32(base, session_obj + 444u) != 0 && live_rcount > 0 &&
                   MwLoad64(base, 0x833F81D0u + 18u) == local_xuid;
@@ -642,7 +658,9 @@ REX_HOOK_RAW(sub_824F59B0) {
     const float cur_z = rex::memory::load_and_swap<float>(base + z_addr);
     float out_x = 0.0f, out_z = 0.0f;
     if (mt::ConvergeSpectatorXZ(cur_x, cur_z, pkt_x, pkt_z, &out_x, &out_z)) {
+      DOA4_RB_ANNOUNCE(base + x_addr, 4);
       rex::memory::store_and_swap<float>(base + x_addr, out_x);
+      DOA4_RB_ANNOUNCE(base + z_addr, 4);
       rex::memory::store_and_swap<float>(base + z_addr, out_z);
     }
   }

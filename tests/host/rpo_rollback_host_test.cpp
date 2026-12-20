@@ -696,6 +696,74 @@ void TestLiveSfxTickRollbackDedup() {
   CHECK(cancelled.size() == 1 && cancelled[0] == 88);
 }
 
+void TestPrepareTickInputsStallsWhenMispredictionPending() {
+  // Regression for Match 1 max_depth=9 > window=8: when tick 11 was predicted, ticks 12..18 arrived out-of-order,
+  // and tick 11 then arrives inside OnMatchStepPre's DrainCarrierInputsLocked with a MISPREDICTION,
+  // AdvanceConfirmedTick() advances confirmed_tick_ to 18. PrepareTickInputs(19) MUST still return kWaitWindow
+  // instead of advancing tick 19 before OnFrameHead runs CheckRollback(18), keeping depth <= window_!
+  RollbackEngine eng;
+  const uint64_t xuids[kMaxParticipants] = {0x1111u, 0x2222u, 0, 0};
+  eng.SyncMatch(0xAA08u, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+  std::array<InputBytes, kMaxParticipants> out{};
+  bool pred = false;
+
+  for (uint32_t t = 1; t <= 10; ++t) {
+    eng.RecordLocalInput(t, MakeInput(0));
+    eng.OnRemoteInput(0xAA08u, 0x2222u, t, MakeInput(1));
+    CHECK(eng.PrepareTickInputs(t, true, out, &pred) == StepDecision::kAdvanceReal);
+  }
+  CHECK(eng.ConfirmedTick() == 10u);
+
+  // Record local 11..20 and out-of-order remote 12..19 (tick 11 missing).
+  for (uint32_t t = 11; t <= 20; ++t) eng.RecordLocalInput(t, MakeInput(0));
+  for (uint32_t t = 12; t <= 19; ++t) eng.OnRemoteInput(0xAA08u, 0x2222u, t, MakeInput(1));
+
+  // Predict tick 11, then advance 12..18 (now 8 ticks past confirmed=10).
+  CHECK(eng.PrepareTickInputs(11u, true, out, &pred) == StepDecision::kAdvancePredicted);
+  for (uint32_t t = 12; t <= 18; ++t) {
+    CHECK(eng.PrepareTickInputs(t, true, out, &pred) == StepDecision::kAdvanceReal);
+  }
+
+  // Now tick 11 arrives mid-frame (OnMatchStepPre) with a DIFFERENT input (misprediction!):
+  // confirmed_tick_ jumps to 19, yet earliest_mispred_tick_ is 11!
+  eng.OnRemoteInput(0xAA08u, 0x2222u, 11u, MakeInput(99));
+  CHECK(eng.ConfirmedTick() == 19u);
+
+  // PrepareTickInputs(19) MUST stall (kWaitWindow) while misprediction at 11 is pending rollback!
+  CHECK(eng.PrepareTickInputs(19u, true, out, &pred) == StepDecision::kWaitWindow);
+
+  // Shallow pending misprediction (tick - earliest_mispred_tick_ < window_) must NOT cause an unnecessary frame stall:
+  // predict tick 11, advance 12..14, then mispredict at 11 -> advancing tick 15 yields depth = 15 - 11 + 1 = 5 <= 8.
+  {
+    RollbackEngine shallow;
+    shallow.SyncMatch(0xAA09u, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 10; ++t) {
+      shallow.RecordLocalInput(t, MakeInput(0));
+      shallow.OnRemoteInput(0xAA09u, 0x2222u, t, MakeInput(1));
+      CHECK(shallow.PrepareTickInputs(t, true, out, &pred) == StepDecision::kAdvanceReal);
+    }
+    for (uint32_t t = 11; t <= 16; ++t) shallow.RecordLocalInput(t, MakeInput(0));
+    for (uint32_t t = 12; t <= 15; ++t) shallow.OnRemoteInput(0xAA09u, 0x2222u, t, MakeInput(1));
+    CHECK(shallow.PrepareTickInputs(11u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    for (uint32_t t = 12; t <= 14; ++t) {
+      CHECK(shallow.PrepareTickInputs(t, true, out, &pred) == StepDecision::kAdvanceReal);
+    }
+    shallow.OnRemoteInput(0xAA09u, 0x2222u, 11u, MakeInput(99));
+    CHECK(shallow.PrepareTickInputs(15u, true, out, &pred) == StepDecision::kAdvanceReal);
+    CHECK(shallow.Summary().window_stalls == 0u);
+  }
+
+  // CheckRollback(18) yields depth == 8 (<= window), NOT 9!
+  const auto plan = eng.CheckRollback(18u);
+  CHECK(plan.has_value());
+  if (plan) {
+    CHECK(plan->load_cut_tick == 10u);
+    CHECK(plan->first_resim_tick == 11u);
+    CHECK(plan->target_tick == 18u);
+    CHECK(plan->depth == 8u);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -714,6 +782,7 @@ int main() {
   TestOutOfOrderPacketEnforcesWindowCap();
   TestAnalogFloatJitterDoesNotMispredict();
   TestLiveSfxTickRollbackDedup();
+  TestPrepareTickInputsStallsWhenMispredictionPending();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;

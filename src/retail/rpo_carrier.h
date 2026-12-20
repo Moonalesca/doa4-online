@@ -213,6 +213,7 @@ struct CarrierCounters {
   uint32_t repeats_dup = 0;    // repeats received whose frame the arrival table had already seen
   uint32_t bundles_bad = 0;    // bundles received and refused whole (nothing delivered)
   uint32_t spectator_resends = 0;  // staggered plain 0x29D spectator resends sent
+  uint32_t keepalive_resends = 0;  // staggered plain 0x15 room-keepalive resends sent
   uint32_t DroppedTotal() const {
     return drop_malformed + drop_kind + drop_source + drop_no_room + drop_token + drop_to + drop_from + drop_payload +
            held_expired + held_overflow + held_cleared + in_full + direct_blocked + direct_drop_source +
@@ -275,6 +276,7 @@ class Carrier {
   // Elapsed ms on the carrier clock since the last authenticated datagram received from member `number` (DIRECT or
   // RELAY: game, probe, or answer) or from the server (COOKIE, HELLO_OK, or PONG). nullopt before any packet arrives.
   std::optional<uint32_t> MemberSilenceMs(uint32_t number) const;
+  std::optional<uint32_t> MemberGameSilenceMs(uint32_t number) const;
   std::optional<uint32_t> ServerSilenceMs() const;
   CarrierCounters counters() const;
 

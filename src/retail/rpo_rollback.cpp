@@ -379,6 +379,17 @@ StepDecision RollbackEngine::PrepareTickInputs(uint32_t tick, bool allow_predict
     }
   }
 
+  // If a misprediction was just detected (e.g. during DrainCarrierInputsLocked in OnMatchStepPre),
+  // AdvanceConfirmedTick() may have moved confirmed_tick_ past earliest_mispred_tick_. Stall ONLY when
+  // advancing `tick` would push rollback depth past `window_` (tick - earliest_mispred_tick_ + 1 > window_),
+  // avoiding unnecessary frame stalls for shallow (depth <= window_) mispredictions while guaranteeing depth <= window_.
+  if (!resim_active_ && !round_fallback_ && has_mispred_ && window_ > 0 && tick >= earliest_mispred_tick_ &&
+      (tick - earliest_mispred_tick_) >= window_) {
+    ++summary_.window_stalls;
+    ++meter_.window_stalls;
+    return StepDecision::kWaitWindow;
+  }
+
   // Never advance beyond confirmed_tick_ + window_ while an earlier predicted tick is still unconfirmed,
   // even when `tick` itself already arrived out-of-order (`all_real == true`). Otherwise rollback depth
   // exceeds `window_` and evicts `confirmed_tick_` from the 20-frame savestate ring.
