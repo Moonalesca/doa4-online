@@ -33,6 +33,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -68,6 +69,7 @@ struct Instance {
   uint32_t arm_roll_frame_number=UINT32_MAX;
   uint32_t sec4_checked_ptr=0;
   uint8_t sec4_kind=0;  // 0=unchecked, 1=valid_proxy, 2=extruded_prism, 3=empty
+  std::vector<uint32_t> paired_hair_infos;  // Relocated ObjInfo addresses of paired two-layer hair (MAIN + ALT)
 };
 struct Package {
   std::vector<std::string> names;  // every PackageFiles entry that named this model with these role files
@@ -111,6 +113,32 @@ uint64_t reflect_shader_bindings=0,pass_stream_redirects=0;
 uint64_t eye_corrections=0,eye_failures=0;  // DOA4 Online, Task 9 (under registry_mutex)
 uint64_t eye_morph_sanitizations=0;         // DOA4 Online: DOA2U/DOA3 APA[1] closed-eye req>=100 rewrites
 uint64_t eyelash_blend_fixes=0;             // DOA4 Online (issue #63): DOA2U route-5 eyelash blend/pass fixes
+uint64_t kasumi_c14_dress_material_fixes=0; // DOA4 Online: Kasumi DOA2U C14 unscaled blue dress ambient/specular fixes
+uint64_t paired_hair_alpharef_fixes=0;      // DOA4 Online: paired two-layer DOA2U hair MAIN ALPHAREF fixes
+// Snapshot of active bound DOA2U resource ranges and paired two-layer hair ObjInfo pointers for Pass-8 draw ordering.
+// Rebuilt under registry_mutex -> pass8_sort_mutex on bind/retire; read under pass8_sort_mutex in AdjustPass8SortKeys.
+struct Pass8SortState {
+  std::vector<std::pair<uint32_t,uint32_t>> ranges;  // [resource, resource + bytes)
+  std::vector<uint32_t> paired_hair_infos;           // sorted unique ObjInfo guest addresses
+};
+std::mutex pass8_sort_mutex;
+Pass8SortState pass8_sort_state;
+void rebuild_pass8_sort_state_locked() {
+  Pass8SortState next;
+  for(const auto& [model,inst]:registry) {
+    if(!inst || !inst->ready || !inst->package || !inst->resource) continue;
+    const uint32_t begin=inst->resource;
+    const uint32_t end=begin+inst->package->bytes;
+    if(end>begin) next.ranges.emplace_back(begin,end);
+    next.paired_hair_infos.insert(next.paired_hair_infos.end(),
+                                  inst->paired_hair_infos.begin(),inst->paired_hair_infos.end());
+  }
+  std::sort(next.paired_hair_infos.begin(),next.paired_hair_infos.end());
+  next.paired_hair_infos.erase(std::unique(next.paired_hair_infos.begin(),next.paired_hair_infos.end()),
+                               next.paired_hair_infos.end());
+  std::lock_guard slock(pass8_sort_mutex);
+  pass8_sort_state=std::move(next);
+}
 // DOA2U fix 4 (Task 4, plan P4-P6): the neck draw window. One Window per player, used only under its neck mutex. APPLY
 // and RESTORE take the four neck mutexes together, before registry_mutex (neck outer, registry inner); draw() reads one
 // player's window under that player's neck mutex alone, holding no other lock, and releases it before any
@@ -215,10 +243,163 @@ uint32_t fix_eyelash_alpha_blend(uint8_t* base,uint32_t resource,uint32_t bytes)
   }
   return patched;
 }
+// DOA4 Online: Kasumi's DOA2U C14 (kas15/35/55/75) white dress under the pink/red sheer corset uses neutral white
+// textures, but DOA2U's kas15.cat opcode-3 material override sets strong blue-biased ambient [0.5, 0.5, 0.7] and broad
+// blue specular [0.32, 0.326, 0.826] (pow=20). The importer halved diffuse ([1.4, 1.5, 1.5] -> [0.7, 0.75, 0.75]) for
+// DOA4's brighter lighting without scaling or neutralizing ambient/specular, turning the white dress strongly blue.
+// Across all 279 DOA2U/DOA3 .tpr files this exact material signature occurs exclusively on kas15/35/55/75's 20 white
+// dress submeshes (0 false positives). Neutralize ambient/diffuse/specular in place at bind time (sub+0x20 is
+// self-relative to sub, matching sub_827831A0).
+uint32_t fix_kasumi_c14_white_dress_material(uint8_t* base,uint32_t resource,uint32_t bytes) {
+  if(!resource || bytes<64u || REX_LOAD_U32(resource)!=0x58505232u) return 0u;
+  if(REX_LOAD_U32(resource+12u)<3u) return 0u;
+  constexpr uint32_t kTagUser=0x55534552u;
+  if(REX_LOAD_U32(resource+32u)!=kTagUser) return 0u;
+  const auto in_bounds=[&](uint32_t ptr,uint64_t len)->bool {
+    return ptr>=resource && uint64_t(ptr-resource)+len<=uint64_t(bytes);
+  };
+  const uint32_t user1_off=REX_LOAD_U32(resource+36u);
+  if(uint64_t(user1_off)+48u>bytes) return 0u;
+  const uint32_t user1=resource+user1_off+12u;
+  const uint32_t obj_count=REX_LOAD_U32(user1+20u);
+  if(obj_count==0u || obj_count>256u) return 0u;
+  const uint32_t geo_tbl=REX_LOAD_U32(user1+32u);
+  if(!in_bounds(geo_tbl,uint64_t(obj_count)*4u)) return 0u;
+
+  const auto load_f32=[&](uint32_t addr)->float { return std::bit_cast<float>(REX_LOAD_U32(addr)); };
+  const auto store_f32=[&](uint32_t addr,float v) { REX_STORE_U32(addr,std::bit_cast<uint32_t>(v)); };
+  const auto approx=[](float a,float b,float eps)->bool { return std::fabs(a-b)<eps; };
+
+  uint32_t patched=0u;
+  for(uint32_t oi=0;oi<obj_count;++oi) {
+    const uint32_t geo=REX_LOAD_U32(geo_tbl+oi*4u);
+    if(!in_bounds(geo,64u)) continue;
+    const uint32_t sub_count=REX_LOAD_U32(geo+20u);
+    if(sub_count==0u || sub_count>256u) continue;
+    const uint32_t sub_tbl=REX_LOAD_U32(geo+32u);
+    if(!in_bounds(sub_tbl,uint64_t(sub_count)*4u)) continue;
+    for(uint32_t si=0;si<sub_count;++si) {
+      const uint32_t sub=REX_LOAD_U32(sub_tbl+si*4u);
+      if(!in_bounds(sub,0x74u)) continue;
+      const uint32_t mat_rel=REX_LOAD_U32(sub+0x20u);
+      if(!mat_rel) continue;
+      const uint32_t mat=sub+mat_rel;
+      if(!in_bounds(mat,52u)) continue;
+      const float ar=load_f32(mat+0x00u),ag=load_f32(mat+0x04u),ab=load_f32(mat+0x08u);
+      const float dr=load_f32(mat+0x10u),dg=load_f32(mat+0x14u),db=load_f32(mat+0x18u);
+      const float sr=load_f32(mat+0x20u),sg=load_f32(mat+0x24u),sb=load_f32(mat+0x28u);
+      const float pw=load_f32(mat+0x30u);
+      if(approx(ar,0.5f,0.01f) && approx(ag,0.5f,0.01f) && approx(ab,0.7f,0.01f) &&
+         approx(dr,0.7f,0.01f) && approx(dg,0.75f,0.01f) && approx(db,0.75f,0.01f) &&
+         approx(sr,0.32f,0.01f) && approx(sg,0.326f,0.01f) && approx(sb,0.826f,0.01f) &&
+         approx(pw,20.0f,0.1f)) {
+        store_f32(mat+0x00u,0.90f); store_f32(mat+0x04u,0.90f); store_f32(mat+0x08u,0.90f);
+        store_f32(mat+0x10u,0.65f); store_f32(mat+0x14u,0.65f); store_f32(mat+0x18u,0.65f);
+        store_f32(mat+0x20u,0.18f); store_f32(mat+0x24u,0.18f); store_f32(mat+0x28u,0.18f);
+        ++patched;
+      }
+    }
+  }
+  return patched;
+}
+// DOA4 Online: DOA2U two-layer hair pairs draw MAIN (zwrite=1) followed by ALT (zwrite=0) with identical geometry,
+// textures, and sort center. Because the importer set ALPHAREF=2 (0.8% opacity) on MAIN, every wispy hair-tip pixel
+// writes hair depth to the Z-buffer, punching jagged cutouts through any sheer cloth (like Kasumi C14's pink/red
+// corset) or overlapping hair cards behind it, and double-blending semi-transparent fringe. Raising MAIN's ALPHAREF to
+// 192 (75% opacity; safe across all 38 paired DOA2U models including tin09 whose max alpha is 204) keeps solid hair
+// self-depth sorting intact while letting ALT blend wispy tips once cleanly. Also collects both MAIN and ALT ObjInfo
+// addresses so Pass-8 sorting keeps paired hair drawing after the same fighter's nearby body sheer clothing.
+uint32_t fix_paired_hair_alpha_ref(uint8_t* base,uint32_t resource,uint32_t bytes,
+                                   std::vector<uint32_t>& out_paired_infos) {
+  out_paired_infos.clear();
+  if(!resource || bytes<64u || REX_LOAD_U32(resource)!=0x58505232u) return 0u;
+  if(REX_LOAD_U32(resource+12u)<3u) return 0u;
+  constexpr uint32_t kTagUser=0x55534552u;
+  if(REX_LOAD_U32(resource+32u)!=kTagUser || REX_LOAD_U32(resource+48u)!=kTagUser) return 0u;
+  const auto in_bounds=[&](uint32_t ptr,uint64_t len)->bool {
+    return ptr>=resource && uint64_t(ptr-resource)+len<=uint64_t(bytes);
+  };
+  const uint32_t user1_off=REX_LOAD_U32(resource+36u),user2_off=REX_LOAD_U32(resource+52u);
+  if(uint64_t(user1_off)+48u>bytes || uint64_t(user2_off)+48u>bytes) return 0u;
+  const uint32_t user1=resource+user1_off+12u,user2=resource+user2_off+12u;
+  const uint32_t obj_count=REX_LOAD_U32(user1+20u),info_count=REX_LOAD_U32(user2+20u);
+  if(obj_count==0u || obj_count>256u || obj_count!=info_count) return 0u;
+  const uint32_t geo_tbl=REX_LOAD_U32(user1+32u),info_tbl=REX_LOAD_U32(user2+32u);
+  if(!in_bounds(geo_tbl,uint64_t(obj_count)*4u) || !in_bounds(info_tbl,uint64_t(info_count)*4u)) return 0u;
+
+  struct SubEntry { uint32_t sub; int32_t tex; uint32_t cull; };
+  struct ObjPass8 {
+    uint32_t info=0;
+    std::array<float,3> center{};
+    bool valid=false;
+    std::vector<SubEntry> zw1,zw0;
+  };
+  std::vector<ObjPass8> objs(obj_count);
+  for(uint32_t oi=0;oi<obj_count;++oi) {
+    const uint32_t geo=REX_LOAD_U32(geo_tbl+oi*4u);
+    const uint32_t info=REX_LOAD_U32(info_tbl+oi*4u);
+    if(!in_bounds(geo,64u) || !in_bounds(info,0x70u)) continue;
+    const uint32_t sub_count=REX_LOAD_U32(geo+20u),isub_count=REX_LOAD_U32(info+20u);
+    if(sub_count==0u || sub_count>256u || sub_count!=isub_count) continue;
+    const uint32_t sub_tbl=REX_LOAD_U32(geo+32u),isub_tbl=REX_LOAD_U32(info+32u);
+    if(!in_bounds(sub_tbl,uint64_t(sub_count)*4u) || !in_bounds(isub_tbl,uint64_t(isub_count)*4u)) continue;
+    auto& o=objs[oi];
+    o.info=info;
+    for(unsigned k=0;k<3;++k) o.center[k]=std::bit_cast<float>(REX_LOAD_U32(info+0x60u+k*4u));
+    o.valid=true;
+    for(uint32_t si=0;si<sub_count;++si) {
+      const uint32_t sub=REX_LOAD_U32(sub_tbl+si*4u);
+      const uint32_t isub=REX_LOAD_U32(isub_tbl+si*4u);
+      if(!in_bounds(sub,0x74u) || !in_bounds(isub,20u)) continue;
+      if(REX_LOAD_U32(isub+8u)!=8u) continue;
+      if(REX_LOAD_U32(sub+0x50u)!=1u || REX_LOAD_U32(sub+0x54u)!=6u || REX_LOAD_U32(sub+0x58u)!=7u ||
+         REX_LOAD_U32(sub+0x5cu)!=0u || REX_LOAD_U32(sub+0x60u)!=1u || REX_LOAD_U32(sub+0x64u)>2u) continue;
+      const uint32_t zw=REX_LOAD_U32(sub+0x68u);
+      if(zw>1u) continue;
+      int32_t tex=-1;
+      const uint32_t tex_rel=REX_LOAD_U32(sub+0x1cu);
+      if(tex_rel && in_bounds(sub+tex_rel,12u)) tex=int32_t(REX_LOAD_U32(sub+tex_rel+8u));
+      const uint32_t cull=REX_LOAD_U32(sub+0x6cu);
+      (zw==1u?o.zw1:o.zw0).push_back({sub,tex,cull});
+    }
+  }
+  const auto same_sig=[](const std::vector<SubEntry>& a,const std::vector<SubEntry>& b)->bool {
+    if(a.size()!=b.size() || a.empty()) return false;
+    for(size_t i=0;i<a.size();++i) if(a[i].tex!=b[i].tex || a[i].cull!=b[i].cull) return false;
+    return true;
+  };
+  const auto same_center=[](const std::array<float,3>& a,const std::array<float,3>& b)->bool {
+    return std::fabs(a[0]-b[0])<1e-4f && std::fabs(a[1]-b[1])<1e-4f && std::fabs(a[2]-b[2])<1e-4f;
+  };
+  uint32_t patched=0u;
+  std::vector<bool> patched_obj(obj_count,false);
+  std::vector<bool> paired_obj(obj_count,false);
+  for(uint32_t a=0;a<obj_count;++a) {
+    if(!objs[a].valid || objs[a].zw1.empty()) continue;
+    for(uint32_t b=0;b<obj_count;++b) {
+      if(b==a || !objs[b].valid || objs[b].zw0.empty()) continue;
+      if(!same_center(objs[a].center,objs[b].center)) continue;
+      if(!same_sig(objs[a].zw1,objs[b].zw0)) continue;
+      if(!patched_obj[a]) {
+        for(const auto& s:objs[a].zw1) {
+          REX_STORE_U32(s.sub+0x64u,192u);
+          ++patched;
+        }
+        patched_obj[a]=true;
+      }
+      paired_obj[a]=true;
+      paired_obj[b]=true;
+    }
+  }
+  for(uint32_t oi=0;oi<obj_count;++oi) {
+    if(paired_obj[oi]) out_paired_infos.push_back(objs[oi].info);
+  }
+  return patched;
+}
 void binding(PPCContext& ctx,uint8_t* base,uint32_t object,uint32_t resource,bool begin) {
   try {
     if(begin) {
-      { std::lock_guard lock(registry_mutex); registry.erase(object); }
+      { std::lock_guard lock(registry_mutex); if(registry.erase(object)) rebuild_pass8_sort_state_locked(); }
       if(!resource || REX_LOAD_U32(resource)!=0x58505232) return;
       const uint64_t size=uint64_t(REX_LOAD_U32(resource+4))+12+REX_LOAD_U32(resource+8);
       if(std::none_of(packages.begin(),packages.end(),[&](const auto& p){return size==p->bytes;})) return;
@@ -233,13 +414,28 @@ void binding(PPCContext& ctx,uint8_t* base,uint32_t object,uint32_t resource,boo
       std::lock_guard lock(registry_mutex);
       const auto found=registry.find(object); if(found==registry.end()) return;
       if(ctx.r3.u32!=1 || REX_LOAD_U32(object)!=resource) { registry.erase(found); return; }
+      // Run paired-hair detection BEFORE fix_eyelash_alpha_blend: eyelash submeshes live on OBJ 0 alongside paired
+      // hair, and moving them into Pass 8 first would add extra zw=1 Pass-8 submeshes to OBJ 0 that OBJ 31 lacks.
+      const uint32_t hair_ar_fixed=fix_paired_hair_alpha_ref(
+          base,resource,found->second->package->bytes,found->second->paired_hair_infos);
+      paired_hair_alpharef_fixes+=hair_ar_fixed;
       const uint32_t eyelash_fixed=fix_eyelash_alpha_blend(base,resource,found->second->package->bytes);
       eyelash_blend_fixes+=eyelash_fixed;
+      const uint32_t dress_mat_fixed=fix_kasumi_c14_white_dress_material(base,resource,found->second->package->bytes);
+      kasumi_c14_dress_material_fixes+=dress_mat_fixed;
       found->second->ready=true; ++total_bindings;
+      rebuild_pass8_sort_state_locked();
       REXLOG_INFO("DOA2U surface bound: model={:08X} resource={:08X} generation={} objects={}",
                   object,resource,found->second->generation,found->second->package->mapping.size());
       if(eyelash_fixed) {
         REXLOG_INFO("DOA2U eyelash alpha blend enabled: model={:08X} submeshes={}",object,eyelash_fixed);
+      }
+      if(dress_mat_fixed) {
+        REXLOG_INFO("DOA2U Kasumi C14 white-dress material neutralized: model={:08X} submeshes={}",object,dress_mat_fixed);
+      }
+      if(hair_ar_fixed) {
+        REXLOG_INFO("DOA2U paired hair ALPHAREF raised: model={:08X} submeshes={} paired_objs={}",
+                    object,hair_ar_fixed,found->second->paired_hair_infos.size());
       }
       const auto& package=*found->second->package;
       if(bound_logged.insert(&package).second) {
@@ -260,6 +456,7 @@ void destroy(uint32_t object) {
   REXLOG_INFO("DOA2U surface retired: model={:08X} generation={} writes={} failures={}",
               object,instance.generation,instance.writes,instance.failures);
   registry.erase(found);++total_retirements;
+  rebuild_pass8_sort_state_locked();
   std::erase_if(submission_samples,[&](const auto& entry){ return entry.second.model==object; });
 }
 void write_u32(std::ofstream& f,uint32_t value) {
@@ -716,6 +913,22 @@ void model_init(PPCContext& ctx,uint8_t* base,uint32_t slot) {
   (void)ctx;
   namespace e=doa2u_eyes;
   try {
+    // sub_823550C8 invokes sub_823710B8 -> sub_82370D90 -> sub_823712B8, which applies any CAT 0x01000400 material
+    // override table (including kas15-body.cat's blue-tinted white dress material) back onto the bound .tpr after
+    // sub_8277E158. Re-neutralize every active registered DOA2U model right here before any eye-morph early returns.
+    {
+      std::lock_guard lock(registry_mutex);
+      for(const auto& [reg_model,inst]:registry) {
+        if(!inst || !inst->ready || !inst->package || !inst->resource) continue;
+        if(REX_LOAD_U32(reg_model)!=inst->resource) continue;
+        const uint32_t fixed=fix_kasumi_c14_white_dress_material(base,inst->resource,inst->package->bytes);
+        if(fixed) {
+          kasumi_c14_dress_material_fixes+=fixed;
+          REXLOG_INFO("DOA2U Kasumi C14 white-dress material re-neutralized after CAT init: model={:08X} submeshes={}",
+                      reg_model,fixed);
+        }
+      }
+    }
     if(slot>=e::kEyeOwners)return;
     const uint32_t binding=e::kEyeMorphBindingBase+slot*e::kEyeMorphSlotStride;
     const uint32_t mpp=REX_LOAD_U32(binding);
@@ -1553,6 +1766,34 @@ bool head_chain(PPCContext& ctx,uint8_t* base,uint32_t descriptor,bool reset) {
         }
       }
     }
+    // Kasumi's DOA2U h0 (HAIR_DOWN) outer back-hair chains (ch[8] left, ch[9] right) share 18 bridge triangles with
+    // inner back-hair chains ch[10]/ch[11] inside one connected back-hair curtain, but their anchors sit 4 cm farther
+    // forward (anc_z=-0.0086 vs -0.0483) with 2.5x weaker backward rest bias (rest_z=-0.004 vs -0.010). During her DOA4
+    // stance head turn, ch[8]/ch[9] cross the chest rounded-box z_mid plane (+0.0095) and snap forward over her
+    // shoulder while ch[10]/ch[11] remain behind her back, splitting a vertical strand off the back curtain. Raising
+    // local rest.z to -0.016 aligns ch[8]/ch[9]'s flip threshold with ch[10]/ch[11] (0 splits across fighting stances,
+    // <3 mm change to neutral hanging silhouette). Matches exclusively kas00-part-h0 and kas12-part-own13 ch[8]/ch[9].
+    if (!tuning && bone == 1u) {
+      const uint32_t cnt = REX_LOAD_U8(descriptor);
+      const float length = std::bit_cast<float>(REX_LOAD_U32(descriptor + 4u));
+      const float anc_x = std::bit_cast<float>(REX_LOAD_U32(descriptor + 20u));
+      const float anc_y = std::bit_cast<float>(REX_LOAD_U32(descriptor + 24u));
+      const float anc_z = std::bit_cast<float>(REX_LOAD_U32(descriptor + 28u));
+      const float rest_x = std::bit_cast<float>(REX_LOAD_U32(descriptor + 36u));
+      const float rest_y = std::bit_cast<float>(REX_LOAD_U32(descriptor + 40u));
+      const float rest_z = std::bit_cast<float>(REX_LOAD_U32(descriptor + 44u));
+      if (cnt == 10u &&
+          std::fabs(length - 0.047f) < 0.002f &&
+          std::fabs(std::fabs(anc_x) - 0.0669f) < 0.002f &&
+          std::fabs(anc_y - 0.1359f) < 0.002f &&
+          std::fabs(anc_z - (-0.0086f)) < 0.002f &&
+          std::fabs(rest_x) < 0.001f &&
+          std::fabs(rest_y - (-0.010f)) < 0.002f &&
+          std::fabs(rest_z - (-0.004f)) < 0.001f) {
+        ein_hair_tuning = {false, 0.0f, true, -0.016f, false, 0.0f, 0.0f};
+        tuning = &ein_hair_tuning;
+      }
+    }
     auto sample=d2::EvaluateNativeHeadChain(ctx,base,descriptor,reset,tuning);
     const auto frame=REX_LOAD_U32(0x831013E4);
     uint64_t calls;
@@ -2012,6 +2253,77 @@ InstallResult InstallAtStartUp(const std::filesystem::path& logs, const std::vec
   SetCaptureLogsFolder(logs);
   return doa4::doa2u::InstallPackages(packages);
 }
+void AdjustPass8SortKeys(const uint8_t* base, std::vector<std::pair<float, uint32_t>>& items) {
+  if(!base || items.size()<2u) return;
+  Pass8SortState snap;
+  {
+    std::lock_guard slock(pass8_sort_mutex);
+    if(pass8_sort_state.paired_hair_infos.empty() || pass8_sort_state.ranges.empty()) return;
+    snap=pass8_sort_state;
+  }
+  const auto load_be32=[base](uint32_t addr)->uint32_t {
+    const uint8_t* p=base+addr;
+    return (uint32_t(p[0])<<24)|(uint32_t(p[1])<<16)|(uint32_t(p[2])<<8)|uint32_t(p[3]);
+  };
+  const auto bswap32=[](uint32_t v)->uint32_t {
+    return ((v&0x000000FFu)<<24)|((v&0x0000FF00u)<<8)|((v&0x00FF0000u)>>8)|((v&0xFF000000u)>>24);
+  };
+  const auto in_doa2u=[&](uint32_t obj_info)->bool {
+    for(const auto& [lo,hi]:snap.ranges) if(obj_info>=lo && obj_info<hi) return true;
+    return false;
+  };
+  constexpr uint32_t kPass8ObjCallback=0x82783050u;
+  constexpr uint32_t kPass8NodeVtable=0x822BB100u;
+  constexpr uint32_t kFighterNodeVtable=0x821FF770u;
+  constexpr float kMaxTorsoHeadDepthGap=0.35f;
+
+  struct HairItem { size_t index; uint32_t fighter_key; float z; };
+  struct BodyItem { uint32_t fighter_key; float z; };
+  thread_local std::vector<HairItem> hairs;
+  thread_local std::vector<BodyItem> bodies;
+  hairs.clear();
+  bodies.clear();
+
+  for(size_t i=0;i<items.size();++i) {
+    const uint32_t ptr=bswap32(items[i].second);
+    if(!ptr) continue;
+    if(load_be32(ptr+4u)!=kPass8ObjCallback) continue;
+    const uint32_t node=load_be32(ptr+8u);
+    if(!node || load_be32(node)!=kPass8NodeVtable || load_be32(node+12u)!=8u) continue;
+    const uint32_t obj_info=load_be32(node+8u);
+    if(!in_doa2u(obj_info)) continue;
+    uint32_t fighter_key=0u;
+    uint32_t cur=load_be32(node+4u);
+    for(int hop=0;hop<4 && cur;++hop) {
+      if(load_be32(cur)==kFighterNodeVtable) {
+        fighter_key=load_be32(cur+16u);
+        break;
+      }
+      cur=load_be32(cur+4u);
+    }
+    if(!fighter_key) continue;
+    if(std::binary_search(snap.paired_hair_infos.begin(),snap.paired_hair_infos.end(),obj_info)) {
+      hairs.push_back({i,fighter_key,items[i].first});
+    } else {
+      bodies.push_back({fighter_key,items[i].first});
+    }
+  }
+  if(hairs.empty() || bodies.empty()) return;
+
+  for(const auto& h:hairs) {
+    bool found=false;
+    float z_min_body=0.0f;
+    for(const auto& b:bodies) {
+      if(b.fighter_key!=h.fighter_key) continue;
+      if(b.z<=h.z && (h.z-b.z)<=kMaxTorsoHeadDepthGap) {
+        if(!found || b.z<z_min_body) { z_min_body=b.z; found=true; }
+      }
+    }
+    if(found) {
+      items[h.index].first=std::nextafter(z_min_body,-std::numeric_limits<float>::infinity());
+    }
+  }
+}
 }  // namespace doa2u
 
 void ReportDoa2uSurface() {
@@ -2025,5 +2337,7 @@ void ReportDoa2uSurface() {
   REXLOG_INFO("DOA2U reflection/pass summary: reflect_vs_bindings={} pass_stream_redirects={}",reflect_shader_bindings,pass_stream_redirects);
   REXLOG_INFO("DOA2U eye morph summary: sanitized={}",eye_morph_sanitizations);
   REXLOG_INFO("DOA2U eyelash blend summary: submeshes={}",eyelash_blend_fixes);
+  REXLOG_INFO("DOA2U Kasumi C14 dress material summary: submeshes={}",kasumi_c14_dress_material_fixes);
+  REXLOG_INFO("DOA2U paired hair ALPHAREF summary: submeshes={}",paired_hair_alpharef_fixes);
 }
 }  // namespace doa4

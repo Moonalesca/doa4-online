@@ -24,6 +24,7 @@
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
 
+#include "doa2u_runtime.h"
 #include "doa4_intro_skip.h"
 #include "doa4_lobby_tv.h"
 #include "doa4_online_item_block.h"
@@ -1100,6 +1101,9 @@ REX_HOOK_RAW(sub_824F15B0) {
       if (std::isnan(z)) z = -std::numeric_limits<float>::infinity();
     }
     items[i] = {z, raw_be};
+  }
+  if (doa4::doa2u::Active()) {
+    doa4::doa2u::AdjustPass8SortKeys(base, items);
   }
   std::stable_sort(items.begin(), items.end(),
                    [](const std::pair<float, uint32_t>& a, const std::pair<float, uint32_t>& b) {
