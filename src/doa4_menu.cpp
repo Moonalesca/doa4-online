@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <cfloat>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +28,7 @@
 #include <rex/apu/output_gain.h>
 #include <rex/apu/speaker_mode.h>
 #include <rex/hid/input_system.h>
+#include <rex/hid/pad_calibration.h>
 #include <rex/hid/pad_remap.h>
 #include <rex/hid/pad_vibration.h>
 #include <rex/input_keys.h>
@@ -143,6 +145,8 @@ void PushQuitColours() {
 
 constexpr std::array<std::string_view, 4> kPadRemapCvars = {"pad_remap_p1", "pad_remap_p2",
                                                             "pad_remap_p3", "pad_remap_p4"};
+constexpr std::array<std::string_view, 4> kPadCalibrationCvars = {
+    "pad_calibration_p1", "pad_calibration_p2", "pad_calibration_p3", "pad_calibration_p4"};
 constexpr std::array<std::string_view, 4> kPadVibrationCvars = {"pad_vibration_p1", "pad_vibration_p2",
                                                                 "pad_vibration_p3", "pad_vibration_p4"};
 
@@ -331,6 +335,121 @@ PadRemap CurrentRemap(int slot, rex::netplay::IHidTitleControl* hid) {
   PadRemap remap;
   rex::hid::ParsePadRemap(rex::cvar::Query<std::string>(kPadRemapCvars[slot]), &remap);
   return remap;
+}
+
+rex::hid::PadCalibration CurrentCalibration(int slot, rex::netplay::IHidTitleControl* hid) {
+  if (hid) return hid->GetPadCalibration(static_cast<uint32_t>(slot));
+  rex::hid::PadCalibration cal;
+  rex::hid::ParsePadCalibration(rex::cvar::Query<std::string>(kPadCalibrationCvars[slot]), &cal);
+  return cal;
+}
+
+double QueryGlobalDeadzone(std::string_view scoped_name) {
+  if (auto found = rex::GetSettingsRegistry().Find(scoped_name); found && *found) {
+    const std::string text = (*found)->GetText();
+    char* end = nullptr;
+    const double val = std::strtod(text.c_str(), &end);
+    if (end && end != text.c_str() && std::isfinite(val)) {
+      return std::clamp(val, 0.0, 0.99);
+    }
+  }
+  return 0.0;
+}
+
+void DrawStickPreview(const char* label, const rex::hid::StickCalibration& cal, double global_dz,
+                      rex::i16 raw_x, rex::i16 raw_y, bool connected,
+                      const pad_cal_ui::StickSweep* sweep) {
+  const float font = ImGui::GetFontSize();
+  const float box_sz = display::MenuPx(96.0f, font);
+  ImGui::BeginGroup();
+  ImGui::TextUnformatted(label);
+  const ImVec2 p0 = ImGui::GetCursorScreenPos();
+  ImGui::Dummy(ImVec2(box_sz, box_sz));
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  const ImVec2 p1(p0.x + box_sz, p0.y + box_sz);
+  const ImVec2 center((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f);
+  const float radius = box_sz * 0.44f;
+
+  dl->AddRectFilled(p0, p1, IM_COL32(22, 24, 30, 220), 4.0f);
+  dl->AddRect(p0, p1, IM_COL32(90, 96, 110, 180), 4.0f);
+  dl->AddLine(ImVec2(center.x - radius, center.y), ImVec2(center.x + radius, center.y),
+              IM_COL32(80, 86, 100, 120));
+  dl->AddLine(ImVec2(center.x, center.y - radius), ImVec2(center.x, center.y + radius),
+              IM_COL32(80, 86, 100, 120));
+  dl->AddCircle(center, radius, IM_COL32(130, 138, 155, 200), 32, 1.2f);
+
+  const double eff_dz =
+      cal.deadzone_pct > 0 ? static_cast<double>(cal.deadzone_pct) / 100.0 : global_dz;
+  if (eff_dz > 0.0) {
+    const float dz_r = radius * static_cast<float>(std::min(eff_dz, 0.99));
+    dl->AddCircleFilled(center, dz_r, IM_COL32(235, 165, 55, 45), 32);
+    dl->AddCircle(center, dz_r, IM_COL32(235, 165, 55, 200), 32, 1.2f);
+  }
+
+  auto norm_axis = [](int16_t v) -> float {
+    return v >= 0 ? static_cast<float>(v) / 32767.0f : static_cast<float>(v) / 32768.0f;
+  };
+  auto to_screen = [&](float nx, float ny) -> ImVec2 {
+    return ImVec2(center.x + std::clamp(nx, -1.0f, 1.0f) * radius,
+                  center.y - std::clamp(ny, -1.0f, 1.0f) * radius);
+  };
+
+  if (sweep != nullptr) {
+    const ImVec2 tl = to_screen(norm_axis(sweep->min_x), norm_axis(sweep->max_y));
+    const ImVec2 br = to_screen(norm_axis(sweep->max_x), norm_axis(sweep->min_y));
+    dl->AddRect(tl, br, sweep->Ready() ? IM_COL32(80, 220, 130, 220) : IM_COL32(90, 180, 255, 210),
+                0.0f, 0, 1.5f);
+  }
+
+  if (connected) {
+    const ImVec2 raw_pt = to_screen(norm_axis(raw_x), norm_axis(raw_y));
+    dl->AddCircleFilled(raw_pt, 3.0f, IM_COL32(150, 155, 170, 180), 12);
+
+    rex::hid::StickAxes out = rex::hid::ApplyStickCalibration(cal, raw_x, raw_y);
+    if (cal.deadzone_pct == 0 && global_dz > 0.0) {
+      const double deadzone = 32767.0 * global_dz;
+      if (std::hypot(static_cast<double>(out.x), static_cast<double>(out.y)) < deadzone) {
+        out.x = 0;
+        out.y = 0;
+      }
+    }
+    const ImVec2 out_pt = to_screen(norm_axis(out.x), norm_axis(out.y));
+    const bool active = out.x != 0 || out.y != 0;
+    dl->AddCircleFilled(out_pt, 4.5f,
+                        active ? IM_COL32(105, 235, 130, 255) : IM_COL32(235, 235, 240, 240), 16);
+  }
+
+  const char* state_text = cal.has_range
+                               ? "Full range"
+                               : ((cal.center_x != 0 || cal.center_y != 0) ? "Centered" : "Default");
+  ImGui::TextDisabled("%s", state_text);
+  ImGui::EndGroup();
+}
+
+void DrawTriggerBar(rex::u8 raw, rex::u8 threshold, bool connected) {
+  const float font = ImGui::GetFontSize();
+  const float bar_w = display::MenuPx(110.0f, font);
+  const float bar_h = ImGui::GetFrameHeight();
+  const ImVec2 p0 = ImGui::GetCursorScreenPos();
+  ImGui::Dummy(ImVec2(bar_w, bar_h));
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  const ImVec2 p1(p0.x + bar_w, p0.y + bar_h);
+
+  dl->AddRectFilled(p0, p1, IM_COL32(22, 24, 30, 220), 3.0f);
+  if (connected) {
+    const float frac = static_cast<float>(raw) / 255.0f;
+    const rex::u8 eff_out = rex::hid::ApplyTriggerThreshold(raw, threshold);
+    const bool actuated = eff_out > rex::hid::kPadTriggerThreshold;
+    const ImU32 fill = actuated ? IM_COL32(95, 220, 125, 230) : IM_COL32(110, 140, 185, 190);
+    if (frac > 0.0f) {
+      dl->AddRectFilled(p0, ImVec2(p0.x + bar_w * frac, p1.y), fill, 3.0f);
+    }
+  }
+  const float marker_val =
+      static_cast<float>(threshold > 0 ? threshold : (rex::hid::kPadTriggerThreshold + 1));
+  const float mx = p0.x + bar_w * (marker_val / 255.0f);
+  dl->AddLine(ImVec2(mx, p0.y), ImVec2(mx, p1.y), IM_COL32(255, 210, 80, 240), 2.0f);
+  dl->AddRect(p0, p1, IM_COL32(90, 96, 110, 180), 3.0f);
 }
 
 std::string QueryKeybind(const char* cvar) {
@@ -606,8 +725,11 @@ void MenuDialog::DrivePad(ImGuiIO& io) {
   namespace pm = doa4::pad_menu;
   rex::netplay::IHidTitleControl* hid = HidControl();
   if (!hid) return;
-  const auto sample = [](const rex::hid::PadState& g) {
-    return pm::PadSample{uint16_t(g.buttons), int16_t(g.thumb_lx), int16_t(g.thumb_ly)};
+  const auto sample = [hid](int slot, const rex::hid::PadState& g) {
+    const rex::hid::PadCalibration cal = CurrentCalibration(slot, hid);
+    const rex::hid::StickAxes left =
+        rex::hid::ApplyStickCalibration(cal.left, g.thumb_lx, g.thumb_ly);
+    return pm::PadSample{uint16_t(g.buttons), int16_t(left.x), int16_t(left.y)};
   };
   // A press on a pad that begins from no menu key down (A, B, a direction, LB, RB).
   const auto menu_key_down = [](const pm::PadSample& s) {
@@ -616,7 +738,7 @@ void MenuDialog::DrivePad(ImGuiIO& io) {
   // HK45 on every route (fix round 1): pad_menu::ListenGuard decides, once per frame and before any claim, from the
   // listen state after this frame's PollPadListen.
   pm::PadFrameIn in;
-  in.listening = listen_ == Listen::kPad || listen_ == Listen::kFreeCamPad;
+  in.listening = listen_ == Listen::kPad || listen_ == Listen::kFreeCamPad || cal_wizard_.Active();
   in.driving = drive_slot_.has_value();
   pm::PadSample s{};
   std::optional<int> claimer;
@@ -631,7 +753,7 @@ void MenuDialog::DrivePad(ImGuiIO& io) {
         claim_seen_[slot] = false;
         continue;
       }
-      const pm::PadSample now = sample(reading.state);
+      const pm::PadSample now = sample(slot, reading.state);
       if (!claimer && claim_seen_[slot] && menu_key_down(now) && !menu_key_down(claim_last_[slot])) {
         claimer = slot;
         claim_prev_buttons = claim_last_[slot].buttons;  // TabStep's prev: the sample before the press
@@ -645,7 +767,7 @@ void MenuDialog::DrivePad(ImGuiIO& io) {
   } else {
     const rex::netplay::RawPadReading reading = hid->GetRawPadState(uint32_t(*drive_slot_));
     if (reading.status == rex::netplay::RawPadStatus::kOk) {
-      s = sample(reading.state);
+      s = sample(*drive_slot_, reading.state);
       in.has_sample = true;
     } else if (reading.status != rex::netplay::RawPadStatus::kBusy) {  // HK46: the driving pad is gone: its keys go up
       FeedNav(io, nav_feed_.Stop());
@@ -878,8 +1000,14 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
       if (TabItem("Controls", 1, steer_focus)) {
         DrawControlsTab();
         ImGui::EndTabItem();
-      } else if (listen_ != Listen::kNone) {
-        listen_ = Listen::kNone;  // left the tab while a row was listening
+      } else {
+        if (listen_ != Listen::kNone) {
+          listen_ = Listen::kNone;  // left the tab while a row was listening
+        }
+        if (cal_wizard_.Active()) {
+          cal_wizard_.Cancel();
+          cal_note_.clear();
+        }
       }
       if (TabItem("Photo", 2, steer_focus)) {
         DrawPhotoTab();
@@ -1111,6 +1239,10 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
   w.push_back(toggles(std::array<std::string, 4>{"Player 1", "Player 2", "Player 3", "Player 4"}));
   w.push_back(toggle("Vibration (Player 4)"));
   w.push_back(text(kNoControllerNote));
+  w.push_back(row({button("Re-center sticks"), button("Full stick calibration..."),
+                   button("Reset sticks & triggers")}));
+  w.push_back(row({text("RT actuation threshold"), display::MenuPx(190.0f, ImGui::GetFontSize()),
+                   display::MenuPx(110.0f, ImGui::GetFontSize())}));
   w.push_back(text(kButtonNotesNote));
   for (const auto& note : kButtonNotes) w.push_back(table(text(note[1])));
   w.push_back(table(button(kPadListenText)));
@@ -1524,8 +1656,12 @@ void MenuDialog::DrawControlsTab() {
     }
     ImGui::TextDisabled("%s", kButtonNotesNote);
     ImGui::Spacing();
-  } else if (listen_ == Listen::kPad) {
-    listen_ = Listen::kNone;
+  } else {
+    if (listen_ == Listen::kPad) listen_ = Listen::kNone;
+    if (cal_wizard_.Active()) {
+      cal_wizard_.Cancel();
+      cal_note_.clear();
+    }
   }
 
   if (ImGui::CollapsingHeader("Button prompts", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -1608,6 +1744,10 @@ void MenuDialog::DrawPadSection() {
       slot_ = slot;
       pad_connected_ = false;
       if (listen_ == Listen::kPad || listen_ == Listen::kFreeCamPad) listen_ = Listen::kNone;
+      if (cal_wizard_.Active()) {
+        cal_wizard_.Cancel();
+      }
+      cal_note_.clear();
     }
   }
   // Issue #25: this slot's rumble on or off (SDK hid.pad_vibration_pN). Saved at once; turning it off
@@ -1632,6 +1772,10 @@ void MenuDialog::DrawPadSection() {
   if (!pad_connected_) {
     ImGui::TextDisabled("%s", kNoControllerNote);
   }
+
+  DrawSticksAndTriggersSection(hid, reading.status, reading.state);
+  ImGui::Spacing();
+  ImGui::SeparatorText("Button remapping");
 
   const PadRemap remap = CurrentRemap(slot_, hid);
   if (ImGui::BeginTable("pad", 2,
@@ -1660,6 +1804,215 @@ void MenuDialog::DrawPadSection() {
     if (hid) (void)hid->SetPadRemap(static_cast<uint32_t>(slot_), PadRemap{});
     SetAndSave(kPadRemapCvars[slot_], "", true);
   }
+}
+
+void MenuDialog::ApplyAndSaveCalibration(rex::netplay::IHidTitleControl* hid,
+                                         const rex::hid::PadCalibration& cal, bool save_toml) {
+  const std::string text = rex::hid::FormatPadCalibration(cal);
+  if (hid) {
+    (void)hid->SetPadCalibrationText(static_cast<uint32_t>(slot_), text);
+  }
+  if (save_toml) {
+    SetAndSave(kPadCalibrationCvars[slot_], text, true);
+  }
+}
+
+void MenuDialog::DrawSticksAndTriggersSection(rex::netplay::IHidTitleControl* hid,
+                                              rex::netplay::RawPadStatus pad_status,
+                                              const rex::hid::PadState& raw) {
+  ImGui::Spacing();
+  ImGui::SeparatorText("Sticks & Triggers");
+
+  rex::hid::PadCalibration cal = CurrentCalibration(slot_, hid);
+  const bool connected = pad_connected_ && pad_status == rex::netplay::RawPadStatus::kOk;
+  const double global_left_dz = QueryGlobalDeadzone("hid.left_stick_deadzone");
+  const double global_right_dz = QueryGlobalDeadzone("hid.right_stick_deadzone");
+
+  auto apply_sweep_result = [&](const pad_cal_ui::Result& res) {
+    if (res.finished) {
+      rex::hid::PadCalibration updated = CurrentCalibration(slot_, hid);
+      const bool left_full = rex::hid::FinalizeStickRange(
+          res.left.center_x, res.left.center_y, res.left.min_x, res.left.max_x, res.left.min_y,
+          res.left.max_y, &updated.left);
+      const bool right_full = rex::hid::FinalizeStickRange(
+          res.right.center_x, res.right.center_y, res.right.min_x, res.right.max_x,
+          res.right.min_y, res.right.max_y, &updated.right);
+      ApplyAndSaveCalibration(hid, updated, true);
+      cal = updated;
+      cal_note_ok_ = true;
+      if (left_full && right_full) {
+        cal_note_ = "Saved full-range calibration for both sticks.";
+      } else if (left_full) {
+        cal_note_ = "Saved full-range calibration for Left stick (Right stick centered).";
+      } else if (right_full) {
+        cal_note_ = "Saved full-range calibration for Right stick (Left stick centered).";
+      } else {
+        cal_note_ = "Saved center calibration (rotate sticks along the edge for full-range).";
+      }
+    } else if (res.cancelled) {
+      cal_note_ok_ = true;
+      cal_note_ = pad_status == rex::netplay::RawPadStatus::kNotConnected
+                      ? "Calibration cancelled: controller disconnected."
+                      : "Calibration cancelled.";
+    }
+  };
+
+  if (cal_wizard_.Active() && pad_status != rex::netplay::RawPadStatus::kBusy) {
+    const pad_cal_ui::RawSample sample{raw.buttons, raw.thumb_lx, raw.thumb_ly, raw.thumb_rx,
+                                       raw.thumb_ry};
+    apply_sweep_result(cal_wizard_.Poll(sample, pad_status == rex::netplay::RawPadStatus::kOk));
+  }
+
+  const pad_cal_ui::StickSweep* left_sweep =
+      cal_wizard_.CurrentStep() == pad_cal_ui::Step::kSweepRim ? &cal_wizard_.Left() : nullptr;
+  const pad_cal_ui::StickSweep* right_sweep =
+      cal_wizard_.CurrentStep() == pad_cal_ui::Step::kSweepRim ? &cal_wizard_.Right() : nullptr;
+
+  DrawStickPreview("Left Stick", cal.left, global_left_dz, raw.thumb_lx, raw.thumb_ly, connected,
+                   left_sweep);
+  ImGui::SameLine(0.0f, display::MenuPx(24.0f, ImGui::GetFontSize()));
+  DrawStickPreview("Right Stick", cal.right, global_right_dz, raw.thumb_rx, raw.thumb_ry, connected,
+                   right_sweep);
+
+  const float slider_w = display::MenuPx(190.0f, ImGui::GetFontSize());
+  int ldz = static_cast<int>(cal.left.deadzone_pct);
+  ImGui::SetNextItemWidth(slider_w);
+  if (ImGui::SliderInt("Left stick deadzone", &ldz, 0, rex::hid::kMaxDeadzonePct,
+                       ldz == 0 ? "Off" : "%d%%")) {
+    cal.left.deadzone_pct = static_cast<rex::u8>(std::clamp(ldz, 0, int(rex::hid::kMaxDeadzonePct)));
+    ApplyAndSaveCalibration(hid, cal, false);
+  }
+  if (ImGui::IsItemDeactivatedAfterEdit()) {
+    ApplyAndSaveCalibration(hid, cal, true);
+  }
+
+  int rdz = static_cast<int>(cal.right.deadzone_pct);
+  ImGui::SetNextItemWidth(slider_w);
+  if (ImGui::SliderInt("Right stick deadzone", &rdz, 0, rex::hid::kMaxDeadzonePct,
+                       rdz == 0 ? "Off" : "%d%%")) {
+    cal.right.deadzone_pct =
+        static_cast<rex::u8>(std::clamp(rdz, 0, int(rex::hid::kMaxDeadzonePct)));
+    ApplyAndSaveCalibration(hid, cal, false);
+  }
+  if (ImGui::IsItemDeactivatedAfterEdit()) {
+    ApplyAndSaveCalibration(hid, cal, true);
+  }
+
+  const bool wizard_active = cal_wizard_.Active();
+  ImGui::BeginDisabled(!connected || wizard_active);
+  if (ImGui::Button("Re-center sticks")) {
+    rex::hid::PadCalibration updated = cal;
+    const bool ok_l = rex::hid::CaptureStickCenter(raw.thumb_lx, raw.thumb_ly, &updated.left);
+    const bool ok_r = rex::hid::CaptureStickCenter(raw.thumb_rx, raw.thumb_ry, &updated.right);
+    if (ok_l && ok_r) {
+      ApplyAndSaveCalibration(hid, updated, true);
+      cal = updated;
+      cal_note_ok_ = true;
+      cal_note_ = "Stick centers updated.";
+    } else {
+      cal_note_ok_ = false;
+      cal_note_ = "Release both sticks to neutral before re-centering.";
+    }
+  }
+  ImGui::SameLine();
+  if (ImGui::Button("Full stick calibration...")) {
+    listen_ = Listen::kNone;
+    cal_note_.clear();
+    cal_wizard_.Start(raw.buttons);
+  }
+  ImGui::EndDisabled();
+  ImGui::SameLine();
+  ImGui::BeginDisabled(wizard_active || cal.IsDefault());
+  if (ImGui::Button("Reset sticks & triggers")) {
+    ApplyAndSaveCalibration(hid, rex::hid::PadCalibration{}, true);
+    cal = rex::hid::PadCalibration{};
+    cal_note_ok_ = true;
+    cal_note_ = "Stick and trigger calibration reset to defaults.";
+  }
+  ImGui::EndDisabled();
+
+  ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+  ImGui::TextWrapped(
+      "Release both sticks for a quick re-center. Use Full stick calibration for very worn sticks "
+      "that drift or don't reach the edges.");
+  ImGui::PopStyleColor();
+
+  if (cal_wizard_.Active()) {
+    ImGui::Spacing();
+    if (cal_wizard_.CurrentStep() == pad_cal_ui::Step::kHoldCenter) {
+      ImGui::TextColored(
+          kNoteColor,
+          "Step 1/2: Release both sticks to their resting position, then click Next (or press A).");
+      ImGui::TextDisabled("Raw left: (%d, %d)   Raw right: (%d, %d)", int(raw.thumb_lx),
+                          int(raw.thumb_ly), int(raw.thumb_rx), int(raw.thumb_ry));
+      if (!cal_wizard_.Warning().empty()) {
+        ImGui::TextColored(kErrorColor, "%s", cal_wizard_.Warning().c_str());
+      }
+      if (ImGui::Button("Next (A)##cal_next")) {
+        const pad_cal_ui::RawSample sample{raw.buttons, raw.thumb_lx, raw.thumb_ly, raw.thumb_rx,
+                                           raw.thumb_ry};
+        apply_sweep_result(cal_wizard_.Advance(sample));
+      }
+      ImGui::SameLine();
+      if (ImGui::Button("Cancel (B / Esc)##cal_cancel1")) {
+        cal_wizard_.Cancel();
+        cal_note_ok_ = true;
+        cal_note_ = "Calibration cancelled.";
+      }
+    } else if (cal_wizard_.CurrentStep() == pad_cal_ui::Step::kSweepRim) {
+      ImGui::TextColored(
+          kNoteColor,
+          "Step 2/2: Slowly rotate the sticks in full circles along the outer edge, then click "
+          "Save (or press A).");
+      ImGui::TextColored(cal_wizard_.Left().Ready() ? kDoneColor : kNoteColor, "Left stick: %s",
+                         cal_wizard_.Left().Ready() ? "Ready" : "Rotate full circle");
+      ImGui::SameLine(0.0f, display::MenuPx(18.0f, ImGui::GetFontSize()));
+      ImGui::TextColored(cal_wizard_.Right().Ready() ? kDoneColor : kNoteColor, "Right stick: %s",
+                         cal_wizard_.Right().Ready() ? "Ready" : "Rotate full circle");
+      if (ImGui::Button("Save (A)##cal_save")) {
+        const pad_cal_ui::RawSample sample{raw.buttons, raw.thumb_lx, raw.thumb_ly, raw.thumb_rx,
+                                           raw.thumb_ry};
+        apply_sweep_result(cal_wizard_.Advance(sample));
+      }
+      ImGui::SameLine();
+      if (ImGui::Button("Cancel (B / Esc)##cal_cancel2")) {
+        cal_wizard_.Cancel();
+        cal_note_ok_ = true;
+        cal_note_ = "Calibration cancelled.";
+      }
+    }
+  } else if (!cal_note_.empty()) {
+    ImGui::TextColored(cal_note_ok_ ? kDoneColor : kErrorColor, "%s", cal_note_.c_str());
+  }
+
+  ImGui::Spacing();
+  int lt = static_cast<int>(cal.left_trigger_threshold);
+  ImGui::SetNextItemWidth(slider_w);
+  if (ImGui::SliderInt("LT actuation threshold", &lt, 0, rex::hid::kMaxTriggerThreshold,
+                       lt == 0 ? "Default" : "%d")) {
+    cal.left_trigger_threshold =
+        static_cast<rex::u8>(std::clamp(lt, 0, int(rex::hid::kMaxTriggerThreshold)));
+    ApplyAndSaveCalibration(hid, cal, false);
+  }
+  if (ImGui::IsItemDeactivatedAfterEdit()) {
+    ApplyAndSaveCalibration(hid, cal, true);
+  }
+  ImGui::SameLine();
+  DrawTriggerBar(raw.left_trigger, cal.left_trigger_threshold, connected);
+
+  int rt = static_cast<int>(cal.right_trigger_threshold);
+  ImGui::SetNextItemWidth(slider_w);
+  if (ImGui::SliderInt("RT actuation threshold", &rt, 0, rex::hid::kMaxTriggerThreshold,
+                       rt == 0 ? "Default" : "%d")) {
+    cal.right_trigger_threshold =
+        static_cast<rex::u8>(std::clamp(rt, 0, int(rex::hid::kMaxTriggerThreshold)));
+    ApplyAndSaveCalibration(hid, cal, false);
+  }
+  if (ImGui::IsItemDeactivatedAfterEdit()) {
+    ApplyAndSaveCalibration(hid, cal, true);
+  }
+  ImGui::SameLine();
+  DrawTriggerBar(raw.right_trigger, cal.right_trigger_threshold, connected);
 }
 
 void MenuDialog::DrawKeyboardSection() {
@@ -3338,6 +3691,10 @@ bool MenuDialog::SetTweak(size_t index, bool on) {
 }
 
 void MenuDialog::StartPadListen(size_t row, const rex::hid::PadState* pad) {
+  if (cal_wizard_.Active()) {
+    cal_wizard_.Cancel();
+    cal_note_.clear();
+  }
   listen_ = Listen::kPad;
   listen_row_ = row;
   // Inputs already held count only after they are released.
@@ -3365,6 +3722,10 @@ void MenuDialog::AssignPad(size_t target, size_t source) {
 }
 
 void MenuDialog::StartFreeCamPadListen(size_t row, const rex::hid::PadState* pad) {
+  if (cal_wizard_.Active()) {
+    cal_wizard_.Cancel();
+    cal_note_.clear();
+  }
   listen_ = Listen::kFreeCamPad;
   listen_row_ = row;
   pad_held_ = pad ? PressedControls(*pad) : 0;
@@ -3436,6 +3797,15 @@ void MenuDialog::ApplyOutcome(const hotkeys::Outcome& outcome) {
 void MenuDialog::OnUIEvent(const rex::ui::UIEvent& /*event*/) {}
 
 void MenuDialog::OnInputEvent(rex::InputEvent& e) {
+  if (cal_wizard_.Active()) {
+    if (e.type == rex::InputEvent::Type::kKeyDown && e.key == rex::VirtualKey::kEscape) {
+      cal_wizard_.Cancel();
+      cal_note_ok_ = true;
+      cal_note_ = "Calibration cancelled.";
+      e.handled = true;
+    }
+    return;
+  }
   if (listen_ == Listen::kNone) return;
   if (e.type == rex::InputEvent::Type::kKeyDown) {
     if (e.key == rex::VirtualKey::kEscape) {
