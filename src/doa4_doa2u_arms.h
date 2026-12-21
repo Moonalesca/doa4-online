@@ -18,6 +18,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
+#include <string>
+#include <string_view>
 
 #include "doa2u_surface.h"
 #include "doa4_doa2u_eyes.h"
@@ -90,6 +93,35 @@ struct ArmPivots {
 // Derive source shoulder/elbow/wrist pivots from D2SURF weight-16 rest boundary constraints.
 // Returns nullopt if neither side yields at least one tight, finite, valid joint.
 std::optional<ArmPivots> DerivePivots(const doa2u::Surface& surface);
+
+// Fill any missing joints on `dst` from `donor` without overwriting already-derived joints.
+// Returns true iff at least one joint flag changed from false to true.
+bool FillMissingFrom(ArmPivots& dst, const ArmPivots& donor);
+
+// Authentic DOA2U/DOA3 shoulder socket fallback for characters whose loaded costumes can all lack (8,0)/(14,0) D2SURF
+// splines (e.g. Ryu Hayabusa, character == 4: doa2u/ryu00..07 and doa3/ryu00 omit shoulder splines and doa2u/ryu08 is
+// filtered out when duplicate hiding is active; doa2u/ryu08 and doa3/ryu01..03 agree on (±0.1800, +0.2600, 0.0000)).
+// Returns nullopt for characters that do not need a fallback.
+std::optional<ArmPivots> CharacterShoulderFallback(uint8_t character);
+
+// Common pack prefix before the first '/' shared by every entry in `names` (e.g. "doa2u" or "doa3"), or empty if
+// `names` is empty, any entry lacks a non-empty prefix before '/', or entries disagree.
+std::string_view PackPrefix(std::span<const std::string> names);
+
+struct PackagePivotEntry {
+  std::string_view pack;
+  uint8_t character = 0xFF;
+  std::optional<ArmPivots>* pivots = nullptr;
+};
+
+// Complete missing per-joint pivots across loaded packages:
+// 1. Within each (pack, character) group (non-empty pack, character != 0xFF), form per-side/per-joint median consensus
+//    across siblings that derived that joint (requiring agreement within kDeriveSpreadTolerance) and fill missing joints
+//    on sibling packages without overwriting already-derived joints.
+// 2. For "doa2u" and "doa3" packages that still lack a shoulder pivot on either side, fill from
+//    CharacterShoulderFallback(character) when available.
+// Returns the number of packages whose pivots gained at least one joint.
+size_t CompletePackagePivots(std::span<PackagePivotEntry> entries);
 
 // Map a palette bone index (0..31) to its index in kMovedBones (0..13), or nullopt.
 std::optional<size_t> WindowIndexForBone(uint32_t bone);

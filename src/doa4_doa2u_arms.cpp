@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <map>
+#include <utility>
 #include <vector>
 
 namespace doa4::doa2u_arms {
@@ -173,6 +175,35 @@ double MaxAbsDiff(const Vec3& a, const Vec3& b) {
   return std::max({std::abs(double(a[0]) - b[0]), std::abs(double(a[1]) - b[1]), std::abs(double(a[2]) - b[2])});
 }
 
+std::optional<Vec3> ConsensusVec3(const std::vector<DVec3>& samples) {
+  if (samples.empty()) return std::nullopt;
+  DVec3 median{};
+  std::vector<double> axis(samples.size());
+  for (size_t c = 0; c < 3; ++c) {
+    for (size_t i = 0; i < samples.size(); ++i) axis[i] = samples[i][c];
+    const size_t mid = axis.size() / 2;
+    std::nth_element(axis.begin(), axis.begin() + mid, axis.end());
+    median[c] = axis[mid];
+    if ((axis.size() & 1u) == 0u) {
+      const double lo = *std::max_element(axis.begin(), axis.begin() + mid);
+      median[c] = 0.5 * (lo + median[c]);
+    }
+    if (!std::isfinite(median[c]) || std::abs(median[c]) > double(kMaxPivotCoord)) return std::nullopt;
+  }
+  for (const auto& s : samples) {
+    if (Norm(Sub(s, median)) > double(kDeriveSpreadTolerance)) return std::nullopt;
+  }
+  return Vec3{float(median[0]), float(median[1]), float(median[2])};
+}
+
+bool FillOptionalFrom(std::optional<ArmPivots>& dst, const ArmPivots& donor) {
+  if (dst) return FillMissingFrom(*dst, donor);
+  ArmPivots filled{};
+  if (!FillMissingFrom(filled, donor)) return false;
+  dst = filled;
+  return true;
+}
+
 }  // namespace
 
 std::optional<ArmPivots> DerivePivots(const doa2u::Surface& surface) {
@@ -197,6 +228,106 @@ std::optional<ArmPivots> DerivePivots(const doa2u::Surface& surface) {
   }
   if (!out.Any()) return std::nullopt;
   return out;
+}
+
+bool FillMissingFrom(ArmPivots& dst, const ArmPivots& donor) {
+  bool changed = false;
+  for (size_t s = 0; s < 2; ++s) {
+    auto& d = dst.sides[s];
+    const auto& src = donor.sides[s];
+    if (!d.has_shoulder && src.has_shoulder && FiniteVec3(src.shoulder)) {
+      d.has_shoulder = true;
+      d.shoulder = src.shoulder;
+      changed = true;
+    }
+    if (!d.has_elbow && src.has_elbow && FiniteVec3(src.elbow)) {
+      d.has_elbow = true;
+      d.elbow = src.elbow;
+      changed = true;
+    }
+    if (!d.has_wrist && src.has_wrist && FiniteVec3(src.wrist)) {
+      d.has_wrist = true;
+      d.wrist = src.wrist;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+std::optional<ArmPivots> CharacterShoulderFallback(uint8_t character) {
+  if (character == 4) {  // Ryu Hayabusa (measured from doa2u/ryu08 and doa3/ryu01..03 D2SURF w=16)
+    ArmPivots out{};
+    out.sides[0].has_shoulder = true;
+    out.sides[0].shoulder = {+0.1800f, +0.2600f, 0.0f};
+    out.sides[1].has_shoulder = true;
+    out.sides[1].shoulder = {-0.1800f, +0.2600f, 0.0f};
+    return out;
+  }
+  return std::nullopt;
+}
+
+std::string_view PackPrefix(std::span<const std::string> names) {
+  if (names.empty()) return {};
+  const size_t first_slash = names[0].find('/');
+  if (first_slash == std::string::npos || first_slash == 0) return {};
+  const std::string_view prefix(names[0].data(), first_slash);
+  for (size_t i = 1; i < names.size(); ++i) {
+    const size_t slash = names[i].find('/');
+    if (slash != first_slash || std::string_view(names[i].data(), slash) != prefix) return {};
+  }
+  return prefix;
+}
+
+size_t CompletePackagePivots(std::span<PackagePivotEntry> entries) {
+  std::vector<bool> updated(entries.size(), false);
+  std::map<std::pair<std::string_view, uint8_t>, std::vector<size_t>> groups;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (!entries[i].pivots || entries[i].pack.empty() || entries[i].character == 0xFF) continue;
+    groups[{entries[i].pack, entries[i].character}].push_back(i);
+  }
+  for (const auto& [key, idxs] : groups) {
+    (void)key;
+    ArmPivots consensus{};
+    for (size_t s = 0; s < 2; ++s) {
+      std::vector<DVec3> sh_samples, el_samples, wr_samples;
+      for (size_t idx : idxs) {
+        const auto& piv = *entries[idx].pivots;
+        if (!piv) continue;
+        const auto& side = piv->sides[s];
+        if (side.has_shoulder && FiniteVec3(side.shoulder)) sh_samples.push_back(ToDouble(side.shoulder));
+        if (side.has_elbow && FiniteVec3(side.elbow)) el_samples.push_back(ToDouble(side.elbow));
+        if (side.has_wrist && FiniteVec3(side.wrist)) wr_samples.push_back(ToDouble(side.wrist));
+      }
+      if (auto v = ConsensusVec3(sh_samples)) {
+        consensus.sides[s].has_shoulder = true;
+        consensus.sides[s].shoulder = *v;
+      }
+      if (auto v = ConsensusVec3(el_samples)) {
+        consensus.sides[s].has_elbow = true;
+        consensus.sides[s].elbow = *v;
+      }
+      if (auto v = ConsensusVec3(wr_samples)) {
+        consensus.sides[s].has_wrist = true;
+        consensus.sides[s].wrist = *v;
+      }
+    }
+    if (!consensus.Any()) continue;
+    for (size_t idx : idxs) {
+      if (FillOptionalFrom(*entries[idx].pivots, consensus)) updated[idx] = true;
+    }
+  }
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (!entries[i].pivots) continue;
+    if (entries[i].pack != "doa2u" && entries[i].pack != "doa3") continue;
+    if (const auto fb = CharacterShoulderFallback(entries[i].character)) {
+      if (FillOptionalFrom(*entries[i].pivots, *fb)) updated[i] = true;
+    }
+  }
+  size_t count = 0;
+  for (bool u : updated) {
+    if (u) ++count;
+  }
+  return count;
 }
 
 std::optional<size_t> WindowIndexForBone(uint32_t bone) {

@@ -1937,6 +1937,24 @@ InstallResult InstallPackages(const std::vector<PackageFiles>& entries) {
       REXLOG_INFO("[doa4][DOA2U] no packages, native rendering active");
       return result;
     }
+    {
+      std::vector<doa2u_arms::PackagePivotEntry> pivot_entries;
+      pivot_entries.reserve(accepted.size());
+      for(const auto& package:accepted) {
+        uint8_t chr=0xFF;
+        if(package->neck && package->eyes) {
+          if(package->neck->character==package->eyes->character) chr=package->neck->character;
+        } else if(package->neck) {
+          chr=package->neck->character;
+        } else if(package->eyes) {
+          chr=package->eyes->character;
+        }
+        pivot_entries.push_back({doa2u_arms::PackPrefix(package->names),chr,&package->arms});
+      }
+      if(const size_t completed=doa2u_arms::CompletePackagePivots(pivot_entries); completed>0) {
+        REXLOG_INFO("DOA2U arms: completed missing pivots on {} package(s)",completed);
+      }
+    }
     for(const auto& package:accepted) {
       REXLOG_INFO("DOA2U package loaded: {} objects={} source_chains={} source_grid_terminals={} source_accessories={} source_materials={}",
           joined(package->names),package->mapping.size(),package->head_chains.size(),package->grids.records.size(),package->accessories.size(),package->materials.size());

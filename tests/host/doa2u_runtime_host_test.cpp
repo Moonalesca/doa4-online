@@ -6166,23 +6166,25 @@ void CaseArmRollDegenerateForearmFallsBack() {
 // ---- DOA2U/DOA3 draw-time 2-bone arm proportion solver runtime integration tests --------------------------------------
 namespace arms = doa4::doa2u_arms;
 
-Bytes BuildArmTestSurface(const Hash& hash, const arms::Vec3& shL, float elL, float wrL) {
+Bytes BuildArmTestSurface(const Hash& hash, const arms::Vec3& shL, float elL, float wrL,
+                          bool include_shoulders = true) {
   struct ObjSpec {
     uint32_t so, target, draw_bone, b1, b2;
     arms::Vec3 pivot;
   };
-  const ObjSpec specs[6] = {
-      {5, 4, 26, 8, 0, shL},
-      {19, 18, 27, 14, 0, {-shL[0], shL[1], shL[2]}},
-      {6, 5, 4, 4, 8, {elL, 0.0f, 0.0f}},
-      {20, 19, 10, 10, 14, {-elL, 0.0f, 0.0f}},
-      {16, 15, 5, 5, 24, {wrL, 0.0f, 0.0f}},
-      {30, 29, 11, 11, 25, {-wrL, 0.0f, 0.0f}},
-  };
+  std::vector<ObjSpec> specs;
+  if (include_shoulders) {
+    specs.push_back({5, 4, 26, 8, 0, shL});
+    specs.push_back({19, 18, 27, 14, 0, {-shL[0], shL[1], shL[2]}});
+  }
+  specs.push_back({6, 5, 4, 4, 8, {elL, 0.0f, 0.0f}});
+  specs.push_back({20, 19, 10, 10, 14, {-elL, 0.0f, 0.0f}});
+  specs.push_back({16, 15, 5, 5, 24, {wrL, 0.0f, 0.0f}});
+  specs.push_back({30, 29, 11, 11, 25, {-wrL, 0.0f, 0.0f}});
   constexpr uint32_t kVerts = 4;
   Bytes payload;
   Magic(payload, "D2SURF2\0");
-  Le32(payload, 6);
+  Le32(payload, uint32_t(specs.size()));
   Le32(payload, 2);  // aliases (8->26, 14->27)
   for (uint32_t w : {8u, 26u, 14u, 27u}) Le32(payload, w);
   for (const auto& sp : specs) {
@@ -6205,7 +6207,7 @@ Bytes BuildArmTestSurface(const Hash& hash, const arms::Vec3& shL, float elL, fl
   Magic(b, "D2LIVE2\0");
   Le32(b, kModelBytes);
   Append(b, hash);
-  Le32(b, 6);
+  Le32(b, uint32_t(specs.size()));
   Le32(b, uint32_t(payload.size()));
   for (const auto& sp : specs)
     for (uint32_t w : {sp.so, sp.target, sp.draw_bone, kVerts, 0u}) Le32(b, w);
@@ -6394,6 +6396,45 @@ void CaseArmsMatchingRigNoop() {
   if (g_failures) DumpLog();
 }
 
+void CaseArmsRyuMissingShoulderFallback() {
+  Scratch s("arms_ryu_missing_shoulder_fallback");
+  const Hash h = BuildResource();
+  const arms::Vec3 ryu4_sh{+0.1850f, +0.2800f, -0.0300f};
+  const arms::Vec3 ryu2_sh_l{+0.1800f, +0.2600f, 0.0f};
+  const arms::Vec3 ryu2_sh_r{-0.1800f, +0.2600f, 0.0f};
+  // Like doa2u/ryu00..07 when duplicate hiding removes doa2u/ryu08: elbow + wrist splines only, no shoulder splines.
+  doa4::doa2u::PackageFiles pkg{
+      .name = "doa2u/ryu01 ryu01-pv.tpr",
+      .surface = s.Write("ryu01/s.bin", BuildArmTestSurface(h, {}, 0.3000f, 0.2486f, /*include_shoulders=*/false)),
+      .neck = s.Write("ryu01/neck.bin", NeckFile(4, 0.0f, 0.3000f, -0.0240f)),
+  };
+  InstallNeck({pkg});
+  CHECK(CountExact("INFO DOA2U arms: completed missing pivots on 1 package(s)") == 1);
+  Bind(kModel);
+  const NeckFx fx = DrawGuest(0, 0, 0, {4, {0.0f, 0.3000f, -0.0240f}});
+  SetupEinArmPalette(0, 0, fx.table, fx.chest, ryu4_sh, 0.2650f, 0.2650f);
+  NeckOwner(0, 0, kHolder, kModel);
+
+  const Bytes pristine = Palettes();
+  CHECK(NeckApplied(NeckApply(), {{0, 0}}));
+  CHECK(Palettes() != pristine);
+
+  auto xf = [](const eyes::Matrix& m, const arms::Vec3& v) {
+    arms::Vec3 out{};
+    for (size_t i = 0; i < 3; ++i) out[i] = m[i] * v[0] + m[4 + i] * v[1] + m[8 + i] * v[2] + m[12 + i];
+    return out;
+  };
+  const arms::Vec3 exp_l = xf(fx.chest, ryu2_sh_l);
+  const arms::Vec3 exp_r = xf(fx.chest, ryu2_sh_r);
+  for (uint32_t j = 0; j < 3; ++j) {
+    CHECK(std::fabs(GetF(Palette(0) + 8 * 64 + 48 + j * 4) - exp_l[j]) < 1e-4f);
+    CHECK(std::fabs(GetF(Palette(0) + 14 * 64 + 48 + j * 4) - exp_r[j]) < 1e-4f);
+  }
+  NeckRestore();
+  CHECK(Palettes() == pristine);
+  if (g_failures) DumpLog();
+}
+
 struct Case {
   const char* name;
   void (*run)();
@@ -6572,6 +6613,7 @@ const Case kCases[] = {
     {"arms_ein_apply_draw_restore", CaseArmsEinApplyDrawRestore},
     {"arms_off_switch", CaseArmsOffSwitch},
     {"arms_matching_rig_noop", CaseArmsMatchingRigNoop},
+    {"arms_ryu_missing_shoulder_fallback", CaseArmsRyuMissingShoulderFallback},
 };
 
 int RunCase(const std::string& name) {

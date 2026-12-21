@@ -332,12 +332,158 @@ void TestWindowAndGuard() {
   CHECK(!arms::WindowIndexForBone(1).has_value());
   CHECK(!arms::WindowIndexForBone(17).has_value());
 }
+
+void TestPivotCompletionAndFallback() {
+  // 1. PackPrefix parsing.
+  {
+    const std::vector<std::string> d2 = {"doa2u/ryu01 ryu01-pv.tpr", "doa2u/ryu01_alt ryu01-pv.tpr"};
+    const std::vector<std::string> d3 = {"doa3/ryu00 ryu00-pv.tpr"};
+    const std::vector<std::string> mixed = {"doa2u/ryu01 ryu01-pv.tpr", "doa3/ryu01 ryu01-pv.tpr"};
+    const std::vector<std::string> bare = {"ryu01-pv.tpr"};
+    const std::vector<std::string> leading = {"/ryu01-pv.tpr"};
+    const std::vector<std::string> empty = {};
+    CHECK(arms::PackPrefix(d2) == "doa2u");
+    CHECK(arms::PackPrefix(d3) == "doa3");
+    CHECK(arms::PackPrefix(mixed).empty());
+    CHECK(arms::PackPrefix(bare).empty());
+    CHECK(arms::PackPrefix(leading).empty());
+    CHECK(arms::PackPrefix(empty).empty());
+  }
+
+  // 2. FillMissingFrom fills only missing joints and never overwrites already-derived ones.
+  {
+    arms::ArmPivots dst{};
+    dst.sides[0].has_elbow = true;
+    dst.sides[0].elbow = {+0.3000f, 0.0f, 0.0f};
+    arms::ArmPivots donor{};
+    donor.sides[0].has_shoulder = true;
+    donor.sides[0].shoulder = {+0.1800f, +0.2600f, 0.0f};
+    donor.sides[0].has_elbow = true;
+    donor.sides[0].elbow = {+0.2500f, 0.0f, 0.0f};
+    donor.sides[0].has_wrist = true;
+    donor.sides[0].wrist = {std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f};
+    CHECK(arms::FillMissingFrom(dst, donor));
+    CHECK(dst.sides[0].has_shoulder && Near(dst.sides[0].shoulder[0], +0.1800, 1e-6));
+    CHECK(Near(dst.sides[0].elbow[0], +0.3000, 1e-6));  // preserved
+    CHECK(!dst.sides[0].has_wrist);                     // NaN ignored
+    CHECK(!arms::FillMissingFrom(dst, donor));          // idempotent
+  }
+
+  // 3. CharacterShoulderFallback returns authentic DOA2U/DOA3 Ryu shoulders only for character 4.
+  {
+    const auto ryu_fb = arms::CharacterShoulderFallback(4);
+    CHECK(ryu_fb.has_value());
+    CHECK(ryu_fb->sides[0].has_shoulder && !ryu_fb->sides[0].has_elbow && !ryu_fb->sides[0].has_wrist);
+    CHECK(ryu_fb->sides[1].has_shoulder && !ryu_fb->sides[1].has_elbow && !ryu_fb->sides[1].has_wrist);
+    CHECK(Near(ryu_fb->sides[0].shoulder[0], +0.1800, 1e-6));
+    CHECK(Near(ryu_fb->sides[0].shoulder[1], +0.2600, 1e-6));
+    CHECK(Near(ryu_fb->sides[0].shoulder[2], 0.0, 1e-6));
+    CHECK(Near(ryu_fb->sides[1].shoulder[0], -0.1800, 1e-6));
+    CHECK(!arms::CharacterShoulderFallback(0).has_value());
+    CHECK(!arms::CharacterShoulderFallback(6).has_value());
+    CHECK(!arms::CharacterShoulderFallback(0xFF).has_value());
+  }
+
+  // 4. Sibling completion within (pack, character), pack isolation, disagreement rejection, and Ryu fallback.
+  {
+    // doa3/ryu00 missing shoulder & wrist; doa3/ryu01 & doa3/ryu02 have all 3 joints.
+    std::optional<arms::ArmPivots> d3_ryu00 = arms::ArmPivots{{{
+        {false, true, false, {}, {+0.3000f, 0.0f, 0.0f}, {}},
+        {false, true, false, {}, {-0.3000f, 0.0f, 0.0f}, {}},
+    }}};
+    std::optional<arms::ArmPivots> d3_ryu01 = arms::ArmPivots{{{
+        {true, true, true, {+0.1800f, +0.2600f, 0.0f}, {+0.3000f, 0.0f, 0.0f}, {+0.2486f, 0.0f, 0.0f}},
+        {true, true, true, {-0.1800f, +0.2600f, 0.0f}, {-0.3000f, 0.0f, 0.0f}, {-0.2486f, 0.0f, 0.0f}},
+    }}};
+    // doa2u/ryu01 & doa2u/ryu03 loaded with duplicate-hiding (no doa2u/ryu08): neither has shoulders!
+    std::optional<arms::ArmPivots> d2_ryu01 = arms::ArmPivots{{{
+        {false, true, true, {}, {+0.3000f, 0.0f, 0.0f}, {+0.2486f, 0.0f, 0.0f}},
+        {false, true, true, {}, {-0.3000f, 0.0f, 0.0f}, {-0.2486f, 0.0f, 0.0f}},
+    }}};
+    // Custom pack for Ryu must NOT get DOA2U/DOA3 shoulder fallback.
+    std::optional<arms::ArmPivots> custom_ryu = arms::ArmPivots{{{
+        {false, true, true, {}, {+0.2650f, 0.0f, 0.0f}, {+0.2650f, 0.0f, 0.0f}},
+        {false, true, true, {}, {-0.2650f, 0.0f, 0.0f}, {-0.2650f, 0.0f, 0.0f}},
+    }}};
+    // doa3 Bass: bas01 missing wrist gets wrist from bas00; doa2u Bass (missing wrist) stays untouched (no cross-pack).
+    std::optional<arms::ArmPivots> d3_bas00 = arms::ArmPivots{{{
+        {true, true, true, {+0.2132f, +0.2500f, -0.0185f}, {+0.2743f, 0.0f, 0.0f}, {+0.2743f, 0.0f, 0.0f}},
+        {true, true, true, {-0.2132f, +0.2500f, -0.0185f}, {-0.2743f, 0.0f, 0.0f}, {-0.2743f, 0.0f, 0.0f}},
+    }}};
+    std::optional<arms::ArmPivots> d3_bas01 = arms::ArmPivots{{{
+        {true, true, false, {+0.2132f, +0.2500f, -0.0185f}, {+0.2743f, 0.0f, 0.0f}, {}},
+        {true, true, false, {-0.2132f, +0.2500f, -0.0185f}, {-0.2743f, 0.0f, 0.0f}, {}},
+    }}};
+    std::optional<arms::ArmPivots> d2_bas01 = arms::ArmPivots{{{
+        {true, true, false, {+0.2132f, +0.2500f, -0.0185f}, {+0.2743f, 0.0f, 0.0f}, {}},
+        {true, true, false, {-0.2132f, +0.2500f, -0.0185f}, {-0.2743f, 0.0f, 0.0f}, {}},
+    }}};
+    // Disagreement guard: two siblings of char 9 disagree on wrist by 10mm -> third sibling does NOT inherit wrist.
+    std::optional<arms::ArmPivots> dis_a = arms::ArmPivots{{{
+        {true, true, true, {+0.15f, +0.23f, 0.0f}, {+0.28f, 0.0f, 0.0f}, {+0.25f, 0.0f, 0.0f}},
+        {true, true, true, {-0.15f, +0.23f, 0.0f}, {-0.28f, 0.0f, 0.0f}, {-0.25f, 0.0f, 0.0f}},
+    }}};
+    std::optional<arms::ArmPivots> dis_b = arms::ArmPivots{{{
+        {true, true, true, {+0.15f, +0.23f, 0.0f}, {+0.28f, 0.0f, 0.0f}, {+0.26f, 0.0f, 0.0f}},
+        {true, true, true, {-0.15f, +0.23f, 0.0f}, {-0.28f, 0.0f, 0.0f}, {-0.26f, 0.0f, 0.0f}},
+    }}};
+    std::optional<arms::ArmPivots> dis_c = arms::ArmPivots{{{
+        {false, true, false, {}, {+0.28f, 0.0f, 0.0f}, {}},
+        {false, true, false, {}, {-0.28f, 0.0f, 0.0f}, {}},
+    }}};
+
+    std::vector<arms::PackagePivotEntry> entries = {
+        {"doa3", 4, &d3_ryu00},
+        {"doa3", 4, &d3_ryu01},
+        {"doa2u", 4, &d2_ryu01},
+        {"custom", 4, &custom_ryu},
+        {"doa3", 1, &d3_bas00},
+        {"doa3", 1, &d3_bas01},
+        {"doa2u", 1, &d2_bas01},
+        {"doa3", 9, &dis_a},
+        {"doa3", 9, &dis_b},
+        {"doa3", 9, &dis_c},
+    };
+    const size_t completed = arms::CompletePackagePivots(entries);
+    CHECK(completed == 4);  // d3_ryu00, d2_ryu01, d3_bas01, dis_c
+
+    CHECK(d3_ryu00->sides[0].has_shoulder && d3_ryu00->sides[0].has_wrist);
+    CHECK(Near(d3_ryu00->sides[0].shoulder[1], +0.2600, 1e-6));
+    CHECK(Near(d3_ryu00->sides[0].wrist[0], +0.2486, 1e-6));
+
+    CHECK(d2_ryu01->sides[0].has_shoulder && d2_ryu01->sides[1].has_shoulder);
+    CHECK(Near(d2_ryu01->sides[0].shoulder[0], +0.1800, 1e-6));
+    CHECK(Near(d2_ryu01->sides[0].shoulder[1], +0.2600, 1e-6));
+    CHECK(Near(d2_ryu01->sides[0].shoulder[2], 0.0, 1e-6));
+    CHECK(Near(d2_ryu01->sides[1].shoulder[0], -0.1800, 1e-6));
+
+    CHECK(!custom_ryu->sides[0].has_shoulder && !custom_ryu->sides[1].has_shoulder);
+    CHECK(d3_bas01->sides[0].has_wrist && Near(d3_bas01->sides[0].wrist[0], +0.2743, 1e-6));
+    CHECK(!d2_bas01->sides[0].has_wrist && !d2_bas01->sides[1].has_wrist);
+
+    CHECK(dis_c->sides[0].has_shoulder && Near(dis_c->sides[0].shoulder[0], +0.15, 1e-6));
+    CHECK(!dis_c->sides[0].has_wrist && !dis_c->sides[1].has_wrist);  // disagreed by 10mm > 2mm
+
+    // Solving Ryu's live DOA4 arm with completed DOA2U shoulders moves shoulder down 2.0 cm and forward 3.0 cm.
+    const arms::SideNativePivots ryu_d4_r{{-0.1850f, +0.2800f, -0.0300f}, {-0.2650f, 0.0f, 0.0f}, {-0.2650f, 0.0f, 0.0f}};
+    const arms::Matrix chest = Identity();
+    const auto live_r = BuildLiveArm(1, chest, ryu_d4_r, 0.15, 0.25, 0.1, 0.7, -0.2);
+    CHECK(arms::ModelHoldsSide(chest, live_r, ryu_d4_r));
+    arms::SideMatrices solved_r{};
+    CHECK(arms::SolveSide(1, chest, live_r, ryu_d4_r, d2_ryu01->sides[1], solved_r));
+    CHECK(Near(solved_r[1][12], -0.1800, 1e-4));
+    CHECK(Near(solved_r[1][13], +0.2600, 1e-4));  // 20mm lower than DOA4's +0.2800
+    CHECK(Near(solved_r[1][14], 0.0000, 1e-4));   // 30mm forward of DOA4's -0.0300
+    CHECK(Dist(Col3(solved_r[6]), Col3(live_r[6])) < 1e-4);
+  }
+}
 }  // namespace
 
 int main() {
   TestDerivePivots();
   TestModelGuardAndSolve();
   TestWindowAndGuard();
+  TestPivotCompletionAndFallback();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;
