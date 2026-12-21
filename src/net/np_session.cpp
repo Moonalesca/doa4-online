@@ -436,6 +436,8 @@ std::atomic<bool> g_frame_thread_logged{false};
 #if defined(DOA4_ROLLBACK)
 std::atomic<bool> g_rb_sfx_active{false};
 std::atomic<uint32_t> g_rb_current_frame{0};
+std::atomic<bool> g_rb_np_active{false};
+std::atomic<bool> g_rb_np_resim_active{false};
 std::atomic<bool> g_rb_d3d_track{false};
 std::mutex g_rb_d3d_mu;
 std::unordered_map<uint32_t, uint32_t> g_rb_d3d_map;
@@ -1717,6 +1719,8 @@ int32_t RbConfirmCap(const State& s, int32_t frame) {
 void TeardownRbOnline(State& s) {
   EndRbGpuDiscard(s);
   g_rb_sfx_active.store(false, std::memory_order_release);
+  g_rb_np_active.store(false, std::memory_order_release);
+  g_rb_np_resim_active.store(false, std::memory_order_release);
   s.rb_sfx_resim_end_frame = 0;
   doa4::rb::sfx::TheSfx().ClearEntries();
   doa4::rb::rewind::TheHold().Disarm();
@@ -2120,6 +2124,8 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
     s.rb_queue.pop_front();
     const uint32_t f_step = uint32_t(step.frame);
     s.frame = f_step + 1;
+    g_rb_np_active.store(true, std::memory_order_release);
+    g_rb_np_resim_active.store(step.rolling_back || !s.rb_queue.empty(), std::memory_order_release);
     g_rb_current_frame.store(f_step, std::memory_order_release);
     s.session_frame.store(step.frame);
     s.last_hook_ms.store(SteadyMs());
@@ -2179,6 +2185,8 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
   s.session_frame.store(int32_t(f));
   s.last_hook_ms.store(SteadyMs());
 #if defined(DOA4_ROLLBACK)
+  g_rb_np_active.store(rb_mode, std::memory_order_release);
+  g_rb_np_resim_active.store(false, std::memory_order_release);
   g_rb_current_frame.store(f, std::memory_order_release);
   if (rb_mode && s.rb_sfx_resim_end_frame != 0 && f >= s.rb_sfx_resim_end_frame) {
     FinishRbSfxResim(s, ctx, base);
@@ -3606,6 +3614,11 @@ void NoteRbD3dSlot(uint32_t slot_va) { RecordRbD3dSlot(slot_va); }
 
 bool RbSfxActive() { return g_rb_sfx_active.load(std::memory_order_acquire); }
 uint32_t RbCurrentFrame() { return g_rb_current_frame.load(std::memory_order_acquire); }
+bool RollbackResimActive() { return g_rb_np_resim_active.load(std::memory_order_acquire); }
+int64_t CurrentRollbackFrame() {
+  if (!g_rb_np_active.load(std::memory_order_acquire)) return -1;
+  return static_cast<int64_t>(g_rb_current_frame.load(std::memory_order_acquire));
+}
 void SetRbSfxState(bool active, uint32_t frame) {
   g_rb_current_frame.store(frame, std::memory_order_release);
   g_rb_sfx_active.store(active, std::memory_order_release);
@@ -3619,6 +3632,9 @@ bool TakeRbSceneDiscontinuity() {
   s.rb_scene_discontinuity = false;
   return d;
 }
+#else
+bool RollbackResimActive() { return false; }
+int64_t CurrentRollbackFrame() { return -1; }
 #endif
 
 }  // namespace doa4::np

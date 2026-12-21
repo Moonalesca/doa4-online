@@ -1,5 +1,6 @@
 // Third-party code: DOA2U import patch (2026-11-04), used in DOA4 Online with its authors' permission; see THIRD_PARTY_NOTICES.md.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <exception>
 
@@ -67,6 +68,11 @@ struct SourcePropPartHideScope {
 using SourceNeckHook = void (*)(PPCContext&, uint8_t*);
 inline SourceNeckHook source_neck_apply_hook = nullptr;
 inline SourceNeckHook source_neck_restore_hook = nullptr;
+// Read-only post-sim-frame tap for the local Frame Data HUD (doa4_frame_data_runtime.cpp).
+// Runs unconditionally at the end of sub_824F4878 (even when doa2u::Active() is false);
+// nullptr when Frame Data is Off.
+using FrameDataPostStepHook = void (*)(uint8_t*);
+inline std::atomic<FrameDataPostStepHook> frame_data_post_step_hook{nullptr};
 // DOA4 Online's own (DOA2U fix 5, select-box portraits; ruling P9), not the patch's: the box draw sub_8252B020. BEFORE
 // runs before its generated body (moves the cameras of the raised panels), AFTER after it (puts every saved word back and
 // re-copies the last drawn panel's camera). Set by doa2u::InstallPackages with the others.

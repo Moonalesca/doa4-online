@@ -216,5 +216,9 @@ void NoteTitleMaskSprite(uint32_t sprite, bool visible);
 void SetRbSfxState(bool active, uint32_t frame);
 void CancelRbPhantomSfx(::PPCContext& ctx, uint8_t* base, const std::vector<int32_t>& handles);
 #endif
+// Read-only rollback status for host overlays (doa4_frame_data_runtime): true while draining
+// Private Match Netplay rollback resimulation frames, and the current rollback frame (-1 when inactive).
+bool RollbackResimActive();
+int64_t CurrentRollbackFrame();
 
 }  // namespace doa4::np

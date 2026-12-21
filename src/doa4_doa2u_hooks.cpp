@@ -191,10 +191,15 @@ REX_HOOK_RAW(sub_82354DB0) {
 
 // RESTORE runs after the generated body of sub_824F4878 (the frame: after the draws, the effect pass and the worker
 // join, before the next loop pass's np frame hook), putting the saved head rows back (plan P4 shape B).
+// Also invokes the strictly read-only Frame Data 60 Hz sim-tick tap when enabled (even when doa2u::Active() is false).
 REX_HOOK_RAW(sub_824F4878) {
-  if (!doa4::doa2u::Active()) return __imp__sub_824F4878(ctx, base);
   __imp__sub_824F4878(ctx, base);
-  if (doa4::source_neck_restore_hook) doa4::source_neck_restore_hook(ctx, base);
+  if (doa4::doa2u::Active() && doa4::source_neck_restore_hook) {
+    doa4::source_neck_restore_hook(ctx, base);
+  }
+  if (auto* tap = doa4::frame_data_post_step_hook.load(std::memory_order_acquire)) {
+    tap(base);
+  }
 }
 
 // DOA4 Online's own (DOA2U fix 5, select-box portraits; ruling P9; not the patch's): the select box draw sub_8252B020
