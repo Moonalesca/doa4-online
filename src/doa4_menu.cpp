@@ -2775,7 +2775,7 @@ void MenuDialog::DrawOverlaySettings() {
   }
   ImGui::EndDisabled();
   ImGui::EndDisabled();
-  ImGui::TextDisabled("Red = hitbox, yellow = hurtbox. Local only (never shown to other players online).");
+  ImGui::TextDisabled("Red = hitbox, yellow = hurtbox.");
   ImGui::TextDisabled("Frame data: shows startup and +/- frame advantage (blue = plus, red = recovering).");
 }
 
