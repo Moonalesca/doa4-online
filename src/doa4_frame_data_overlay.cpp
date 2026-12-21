@@ -547,8 +547,8 @@ void FrameDataOverlayDialog::OnDraw(ImGuiIO& io) {
 
   const float scale = std::clamp(rect.height / 720.0f, 0.70f, 2.25f);
   const float margin_x = rect.width * 0.025f;
-  // Lift panels slightly above DOA4's native bottom command/move bar in Sparring & Command Training.
-  const float bottom_margin = rect.height * (snap.in_sparring ? 0.11f : 0.025f);
+  // Lift panels cleanly above DOA4's native bottom input history / command bar in Sparring & Command Training.
+  const float bottom_margin = rect.height * (snap.in_sparring ? 0.135f : 0.025f);
   const float bottom_y = rect.y + rect.height - bottom_margin;
 
   ImDrawList* draw = ImGui::GetBackgroundDrawList();

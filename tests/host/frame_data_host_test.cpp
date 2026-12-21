@@ -257,6 +257,32 @@ void TestWhiffShowsStartupAndDashAdvantage() {
   CHECK(s.fighters[0].outcome == Outcome::kWhiff);
   CHECK(!s.fighters[0].has_advantage);
   CHECK(!s.fighters[1].has_advantage);
+
+  // After a completed contact exchange returns to neutral, a fresh whiff must clear stale advantage.
+  RawTick hit = MakeBaseFightTick();
+  hit.fighters[0].move_id = 11;
+  hit.fighters[0].state = kStateStrike;
+  hit.fighters[0].can_act = false;
+  hit.fighters[0].move_started = true;
+  hit.fighters[0].attack_phase = 1;
+  hit.fighters[1].state = kStateGuard;
+  hit.fighters[1].can_act = false;
+  hit.fighters[1].hit_committed = true;
+  hit.fighters[1].has_received_guard_adv = true;
+  hit.fighters[1].received_guard_adv = 4;  // -4 on block
+  tr.Step(hit);
+  CHECK(tr.Snapshot().fighters[0].has_advantage);
+  CHECK(tr.Snapshot().fighters[0].advantage == -4);
+  tr.Step(MakeBaseFightTick());  // Both return to neutral; exchange finishes
+  RawTick fresh_whiff = MakeBaseFightTick();
+  fresh_whiff.fighters[0].move_id = 12;
+  fresh_whiff.fighters[0].state = kStateStrike;
+  fresh_whiff.fighters[0].can_act = false;
+  fresh_whiff.fighters[0].move_started = true;
+  fresh_whiff.fighters[0].attack_phase = 0;
+  tr.Step(fresh_whiff);
+  CHECK(tr.Snapshot().fighters[0].outcome == Outcome::kWhiff);
+  CHECK(!tr.Snapshot().fighters[0].has_advantage);
 }
 
 void TestObservedStartupFallback() {

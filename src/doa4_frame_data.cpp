@@ -535,10 +535,15 @@ void Tracker::StepCore(const RawTick& tick) {
       const HitLevel lvl = ClassifyHitLevel(f);
       if (lvl != HitLevel::kNone) hud.hit_level = lvl;
 
-      // Tentative WHIFF until contact; never clear a locked advantage from an ongoing stun follow-up.
+      // Tentative WHIFF until contact; clear stale advantage from prior completed exchanges,
+      // but preserve locked advantage during an ongoing stun/hit follow-up.
       if (f.state == kStateStrike || f.state == kStateAirAttack || f.state == kStateDownAttack ||
           f.state == kStateThrowAttempt || f.state == kStateHoldStance) {
         hud.outcome = Outcome::kWhiff;
+        if (!state_.exchange_has_contact) {
+          hud.has_advantage = false;
+          hud.advantage_at_least = false;
+        }
       }
       hud.frames_since_update = 0u;
     }
