@@ -501,6 +501,10 @@ int main() {
   PendingInviteSummaryAndEnablement();
   SortingAndRemoveConfirm();
 
-  std::printf("friends_view_host_test: %d checks, %d failures\n", g_checks, g_failures);
-  return g_failures == 0 ? 0 : 1;
+  if (g_failures != 0) {
+    std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
+    return 1;
+  }
+  std::printf("PASSED: %d checks, 0 failures\n", g_checks);
+  return 0;
 }

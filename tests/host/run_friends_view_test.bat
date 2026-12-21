@@ -10,7 +10,7 @@ if not defined FRIENDS_VIEW_OUT set "FRIENDS_VIEW_OUT=%TEMP%\doa4_friends_view_t
 set "OUT=%FRIENDS_VIEW_OUT%"
 if not exist "%OUT%" mkdir "%OUT%"
 if exist "%OUT%\friends_view_host_test.exe" del "%OUT%\friends_view_host_test.exe"
-clang-cl /nologo /W4 /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 "%~dp0friends_view_host_test.cpp" "%~dp0..\..\src\doa4_friends_view.cpp" /Fo"%OUT%\\" /Fe"%OUT%\friends_view_host_test.exe"
+clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 "%~dp0friends_view_host_test.cpp" "%~dp0..\..\src\doa4_friends_view.cpp" /Fo"%OUT%\\" /Fe"%OUT%\friends_view_host_test.exe"
 if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1
