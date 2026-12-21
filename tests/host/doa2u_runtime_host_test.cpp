@@ -798,6 +798,10 @@ DOA2U_TEST_IMP(sub_823550C8)  // DOA2U/DOA3 eye morph APA[1] sanitization hook (
 namespace {
 uint32_t g_mpv_bind_seen_part1 = 0xFFFFFFFFu;
 int g_mpv_bind_calls = 0;
+uint32_t g_face_reset_seen_mode = 0xFFFFFFFFu;
+int g_face_reset_calls = 0;
+uint32_t g_apa_bind_seen_skip = 0xFFFFFFFFu;
+int g_apa_bind_calls = 0;
 }  // namespace
 extern "C" REX_FUNC(__imp__sub_823745A8) {
   ++g_mpv_bind_calls;
@@ -808,6 +812,20 @@ extern "C" REX_FUNC(__imp__sub_823745A8) {
   ctx.r3.u64 = kClobber + 3;
   ctx.r4.u64 = kClobber + 4;
   ctx.r5.u64 = kClobber + 5;
+}
+extern "C" REX_FUNC(__imp__sub_82354F80) {
+  ++g_face_reset_calls;
+  Note("imp sub_82354F80", ctx.r3.u32);
+  g_face_reset_seen_mode = ctx.r4.u32;
+  ctx.r3.u64 = kClobber + 3;
+  ctx.r4.u64 = kClobber + 4;
+}
+extern "C" REX_FUNC(__imp__sub_82374858) {
+  ++g_apa_bind_calls;
+  Note("imp sub_82374858", ctx.r3.u32);
+  g_apa_bind_seen_skip = ctx.r6.u32;
+  ctx.r3.u64 = kClobber + 3;
+  ctx.r6.u64 = kClobber + 6;
 }
 // Task 9: the eye writer's stand-in (one __imp__ symbol). It Notes and clobbers r3-r5 like the others; with
 // g_eye_writer set it first writes both eye slots from scratch as the game does (EyeWriterStandIn below).
@@ -7039,10 +7057,15 @@ void CasePropSidecarHidesPart1DuringBodyMpvBind() {
   Put32(kRetailModel, 0x00190000);
   Put32(part0_addr, kHolder);
 
-  // 1. Bound prop sidecar in part 1: hidden (0) during sub_823745A8, then restored on exit despite clobbered r3.
+  // 1. Bound prop sidecar in part 1:
+  //    - hidden (0) during sub_823745A8, then restored on exit despite clobbered r3.
+  //    - mode 1 -> 3 during sub_82354F80 so face state resets; mode 0/2/3 unchanged.
+  //    - r6=1 -> 0 during sub_82374858 so APA[1] (eyes) and APA[2] (mouth/lip-sync) re-bind from part 0.
   Put32(part1_addr, kPropHolder);
   g_mpv_bind_calls = 0;
   g_mpv_bind_seen_part1 = 0xFFFFFFFFu;
+  g_face_reset_calls = 0;
+  g_apa_bind_calls = 0;
   {
     PPCContext ctx{};
     ctx.r3.u64 = kSlot;
@@ -7052,8 +7075,34 @@ void CasePropSidecarHidesPart1DuringBodyMpvBind() {
   CHECK(g_mpv_bind_calls == 1);
   CHECK(g_mpv_bind_seen_part1 == 0u);
   CHECK(REX_LOAD_U32(part1_addr) == kPropHolder);
+  {
+    PPCContext ctx{};
+    ctx.r3.u64 = kSlot;
+    ctx.r4.u64 = 1u;
+    sub_82354F80(ctx, base);
+  }
+  CHECK(g_face_reset_calls == 1);
+  CHECK(g_face_reset_seen_mode == 3u);
+  {
+    PPCContext ctx{};
+    ctx.r3.u64 = kSlot;
+    ctx.r4.u64 = 2u;
+    sub_82354F80(ctx, base);
+  }
+  CHECK(g_face_reset_calls == 2);
+  CHECK(g_face_reset_seen_mode == 2u);
+  {
+    PPCContext ctx{};
+    ctx.r3.u64 = kSlot;
+    ctx.r4.u64 = 0x100C9D10;
+    ctx.r5.u64 = 0x10000000;
+    ctx.r6.u64 = 1u;
+    sub_82374858(ctx, base);
+  }
+  CHECK(g_apa_bind_calls == 1);
+  CHECK(g_apa_bind_seen_skip == 0u);
 
-  // 2. Unregistered retail head in part 1: untouched during sub_823745A8.
+  // 2. Unregistered retail head in part 1: untouched across sub_823745A8, sub_82354F80, and sub_82374858.
   Put32(part1_addr, kRetailHolder);
   g_mpv_bind_seen_part1 = 0xFFFFFFFFu;
   {
@@ -7065,8 +7114,26 @@ void CasePropSidecarHidesPart1DuringBodyMpvBind() {
   CHECK(g_mpv_bind_calls == 2);
   CHECK(g_mpv_bind_seen_part1 == kRetailHolder);
   CHECK(REX_LOAD_U32(part1_addr) == kRetailHolder);
+  {
+    PPCContext ctx{};
+    ctx.r3.u64 = kSlot;
+    ctx.r4.u64 = 1u;
+    sub_82354F80(ctx, base);
+  }
+  CHECK(g_face_reset_calls == 3);
+  CHECK(g_face_reset_seen_mode == 1u);
+  {
+    PPCContext ctx{};
+    ctx.r3.u64 = kSlot;
+    ctx.r4.u64 = 0x100C9D10;
+    ctx.r5.u64 = 0x10000000;
+    ctx.r6.u64 = 1u;
+    sub_82374858(ctx, base);
+  }
+  CHECK(g_apa_bind_calls == 2);
+  CHECK(g_apa_bind_seen_skip == 1u);
 
-  // 3. Regular registered DOA2U part-1 head: untouched during sub_823745A8.
+  // 3. Regular registered DOA2U part-1 head: untouched across sub_823745A8, sub_82354F80, and sub_82374858.
   Put32(part1_addr, kHolder);
   g_mpv_bind_seen_part1 = 0xFFFFFFFFu;
   {
@@ -7078,8 +7145,26 @@ void CasePropSidecarHidesPart1DuringBodyMpvBind() {
   CHECK(g_mpv_bind_calls == 3);
   CHECK(g_mpv_bind_seen_part1 == kHolder);
   CHECK(REX_LOAD_U32(part1_addr) == kHolder);
+  {
+    PPCContext ctx{};
+    ctx.r3.u64 = kSlot;
+    ctx.r4.u64 = 1u;
+    sub_82354F80(ctx, base);
+  }
+  CHECK(g_face_reset_calls == 4);
+  CHECK(g_face_reset_seen_mode == 1u);
+  {
+    PPCContext ctx{};
+    ctx.r3.u64 = kSlot;
+    ctx.r4.u64 = 0x100C9D10;
+    ctx.r5.u64 = 0x10000000;
+    ctx.r6.u64 = 1u;
+    sub_82374858(ctx, base);
+  }
+  CHECK(g_apa_bind_calls == 3);
+  CHECK(g_apa_bind_seen_skip == 1u);
 
-  // 4. After prop sidecar is destroyed, it is no longer hidden.
+  // 4. After prop sidecar is destroyed, it is no longer treated as a virtual prop sidecar.
   Put32(part1_addr, kPropHolder);
   if (doa4::surface_destroy_hook) doa4::surface_destroy_hook(kModel2);
   g_mpv_bind_seen_part1 = 0xFFFFFFFFu;
@@ -7092,6 +7177,24 @@ void CasePropSidecarHidesPart1DuringBodyMpvBind() {
   CHECK(g_mpv_bind_calls == 4);
   CHECK(g_mpv_bind_seen_part1 == kPropHolder);
   CHECK(REX_LOAD_U32(part1_addr) == kPropHolder);
+  {
+    PPCContext ctx{};
+    ctx.r3.u64 = kSlot;
+    ctx.r4.u64 = 1u;
+    sub_82354F80(ctx, base);
+  }
+  CHECK(g_face_reset_calls == 5);
+  CHECK(g_face_reset_seen_mode == 1u);
+  {
+    PPCContext ctx{};
+    ctx.r3.u64 = kSlot;
+    ctx.r4.u64 = 0x100C9D10;
+    ctx.r5.u64 = 0x10000000;
+    ctx.r6.u64 = 1u;
+    sub_82374858(ctx, base);
+  }
+  CHECK(g_apa_bind_calls == 4);
+  CHECK(g_apa_bind_seen_skip == 1u);
   if (g_failures) DumpLog();
 }
 

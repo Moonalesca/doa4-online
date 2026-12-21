@@ -1029,25 +1029,31 @@ void model_init(PPCContext& ctx,uint8_t* base,uint32_t slot) {
   } catch (...) {
   }
 }
-// DOA4 Online (DOA2U/DOA3 Story Mode prop sidecar): sub_823745A8 reads kSlotHolders[1][slot] (0x830B5350 + slot*4)
-// and routes body MPV face channels 2 and 3 to it whenever non-null (retail DOA4 assumes part 1 is a head model).
-// When part 1 holds a bound virtual prop sidecar (ryu_nunchuck / jan_nunchuck), hide it across sub_823745A8 so face
-// morphs bind to part 0 (the DOA2U/DOA3 body+face), then restore the holder pointer immediately on exit.
-uint32_t prop_part_hide(uint8_t* base,uint32_t slot) {
+// DOA4 Online (DOA2U/DOA3 Story Mode prop sidecar): helpers for recognizing when kSlotHolders[1][slot]
+// (0x830B5350 + slot*4) holds a bound virtual prop sidecar (ryu_nunchuck / jan_nunchuck) rather than a retail/DOA2U
+// head model. Used by sub_823745A8 (hide part 1 during body MPV bind), sub_82354F80 (still reset face morph state on
+// mode == 1), and sub_82374858 (still bind APA[1]/APA[2] from part 0 when mode == 1 leaves the prop cached).
+uint32_t prop_part_holder(uint8_t* base,uint32_t slot) {
   if(slot>=doa2u_eyes::kEyeOwners)return 0u;
   const uint32_t addr=doa2u_neck::kSlotHolders[1]+slot*4u;
   const uint32_t holder=REX_LOAD_U32(addr);
   if(!holder)return 0u;
   const uint32_t model=REX_LOAD_U32(holder);
   if(!model)return 0u;
-  {
-    std::lock_guard lock(registry_mutex);
-    const auto found=prop_sidecars_bound.find(model);
-    if(found==prop_sidecars_bound.end() || !found->second.ready || REX_LOAD_U32(model)!=found->second.resource) {
-      return 0u;
-    }
+  std::lock_guard lock(registry_mutex);
+  const auto found=prop_sidecars_bound.find(model);
+  if(found==prop_sidecars_bound.end() || !found->second.ready || REX_LOAD_U32(model)!=found->second.resource) {
+    return 0u;
   }
-  REX_STORE_U32(addr,0u);
+  return holder;
+}
+bool prop_part_active(uint8_t* base,uint32_t slot) {
+  return prop_part_holder(base,slot)!=0u;
+}
+uint32_t prop_part_hide(uint8_t* base,uint32_t slot) {
+  const uint32_t holder=prop_part_holder(base,slot);
+  if(!holder)return 0u;
+  REX_STORE_U32(doa2u_neck::kSlotHolders[1]+slot*4u,0u);
   return holder;
 }
 void prop_part_restore(uint8_t* base,uint32_t slot,uint32_t saved) {
@@ -2305,6 +2311,7 @@ InstallResult InstallPackages(const std::vector<PackageFiles>& entries) {
     source_effect_hook=effect;
     source_eyes_hook=eyes;  // DOA4 Online, Task 9: set with the others, before `active`
     source_model_init_hook=model_init;  // DOA4 Online: DOA2U/DOA3 eye morph APA[1] sanitization, before `active`
+    source_prop_part_active_hook=prop_part_active;
     source_prop_part_hide_hook=prop_part_hide;source_prop_part_restore_hook=prop_part_restore;
     source_neck_apply_hook=neck_apply;source_neck_restore_hook=neck_restore;  // DOA2U fix 4 (R7), before `active`
     source_portrait_before_hook=portrait_before;source_portrait_after_hook=portrait_after;  // DOA2U fix 5 (P9)

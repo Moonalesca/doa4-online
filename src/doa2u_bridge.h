@@ -35,12 +35,20 @@ inline SourceEyesHook source_eyes_hook = nullptr;
 // fighter model slot (r3) read at its entry. Sanitizes legacy DOA2U/DOA3 APA[1] closed-eye mappings on req >= 100.
 using SourceModelInitHook = void (*)(PPCContext&, uint8_t*, uint32_t);
 inline SourceModelInitHook source_model_init_hook = nullptr;
-// DOA4 Online's own (DOA2U/DOA3 Story Mode prop sidecar): sub_823745A8 binds body MPV morph channels, routing face
-// channels 2 (eyes/brows) and 3 (mouth) to kSlotHolders[1][slot] whenever part 1 is non-null (assuming part 1 is a
-// head). When part 1 holds a bound virtual prop sidecar (ryu_nunchuck / jan_nunchuck), hide kSlotHolders[1][slot]
-// across sub_823745A8 so body MPV channels bind to part 0 (where the DOA2U/DOA3 face lives), then restore it on exit.
+// DOA4 Online's own (DOA2U/DOA3 Story Mode prop sidecar):
+// - sub_823745A8 binds body MPV morph channels, routing face channels 2 (eyes/brows) and 3 (mouth) to
+//   kSlotHolders[1][slot] whenever part 1 is non-null (assuming part 1 is a head). When part 1 holds a bound virtual
+//   prop sidecar (ryu_nunchuck / jan_nunchuck), hide kSlotHolders[1][slot] across sub_823745A8 so body MPV channels
+//   bind to part 0 (where the DOA2U/DOA3 face lives), then restore it on exit.
+// - When switching between two outfits that share the same virtual prop sidecar (mode == 1: part 0 reloaded while
+//   part 1 stayed cached), sub_82354F80 skips resetting face morph state (sub_82374548) and sub_82355340 passes r6 = 1
+//   to sub_82374858 so it skips re-binding APA[1] (eyes) and APA[2] (mouth/lip-sync), leaving them pointing at the
+//   previous costume's .cat offset. source_prop_part_active_hook lets both wrappers treat a cached virtual prop
+//   sidecar as a body-owned face so face state resets and APA[1]/APA[2] always bind from part 0.
+using SourcePropPartActiveHook = bool (*)(uint8_t*, uint32_t);
 using SourcePropPartHideHook = uint32_t (*)(uint8_t*, uint32_t);
 using SourcePropPartRestoreHook = void (*)(uint8_t*, uint32_t, uint32_t);
+inline SourcePropPartActiveHook source_prop_part_active_hook = nullptr;
 inline SourcePropPartHideHook source_prop_part_hide_hook = nullptr;
 inline SourcePropPartRestoreHook source_prop_part_restore_hook = nullptr;
 struct SourcePropPartHideScope {
