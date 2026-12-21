@@ -351,7 +351,9 @@ std::optional<ExtractedSidecar> ExtractNunchuckSidecar(std::span<const uint8_t> 
     for (auto& d : ib_descs) out_xpr.res.push_back({kIb, std::move(d)});
     out_xpr.data = std::move(data);
 
-    // 6. Build the minimal part-1 .cat (remapped type-2 nunchuck bytecode, plus donor type-4 and type-6 if present).
+    // 6. Build the minimal part-1 .cat (remapped type-2 nunchuck bytecode, plus donor type-4 material overrides if
+    // present; omit type-6 because sub_82355340 applies type-6 per-slot via sub_82455FC8 and would overwrite the
+    // DOA2U/DOA3 body's own shading block).
     auto remap_group = [&](const tpr::T2Group& src) {
       tpr::T2Group dst;
       dst.kind = src.kind;
@@ -382,10 +384,6 @@ std::optional<ExtractedSidecar> ExtractNunchuckSidecar(std::span<const uint8_t> 
       for (const Bytes& r : recs) t4_blob.insert(t4_blob.end(), r.begin(), r.end());
       for (uint8_t b : {uint8_t(0xFF), uint8_t(0xFF), uint8_t(0x00), uint8_t(0x00)}) t4_blob.push_back(b);
       put_section(4, S(t4_blob));
-    }
-    if (const auto t6_it = cat_map.find(6); t6_it != cat_map.end()) {
-      const uint64_t off6 = t6_it->second;
-      if (off6 + 0x18 <= donor_cat.size()) put_section(6, donor_cat.subspan(static_cast<size_t>(off6), 0x18));
     }
     out_cat.resize(static_cast<size_t>(tpr::Al(out_cat.size(), 8)), 0);
     const uint32_t dir_off = be::CheckU32(out_cat.size());

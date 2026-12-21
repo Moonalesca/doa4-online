@@ -35,6 +35,24 @@ inline SourceEyesHook source_eyes_hook = nullptr;
 // fighter model slot (r3) read at its entry. Sanitizes legacy DOA2U/DOA3 APA[1] closed-eye mappings on req >= 100.
 using SourceModelInitHook = void (*)(PPCContext&, uint8_t*, uint32_t);
 inline SourceModelInitHook source_model_init_hook = nullptr;
+// DOA4 Online's own (DOA2U/DOA3 Story Mode prop sidecar): sub_823745A8 binds body MPV morph channels, routing face
+// channels 2 (eyes/brows) and 3 (mouth) to kSlotHolders[1][slot] whenever part 1 is non-null (assuming part 1 is a
+// head). When part 1 holds a bound virtual prop sidecar (ryu_nunchuck / jan_nunchuck), hide kSlotHolders[1][slot]
+// across sub_823745A8 so body MPV channels bind to part 0 (where the DOA2U/DOA3 face lives), then restore it on exit.
+using SourcePropPartHideHook = uint32_t (*)(uint8_t*, uint32_t);
+using SourcePropPartRestoreHook = void (*)(uint8_t*, uint32_t, uint32_t);
+inline SourcePropPartHideHook source_prop_part_hide_hook = nullptr;
+inline SourcePropPartRestoreHook source_prop_part_restore_hook = nullptr;
+struct SourcePropPartHideScope {
+  uint8_t* base;
+  uint32_t slot;
+  uint32_t saved;
+  SourcePropPartHideScope(uint8_t* b, uint32_t s)
+      : base(b), slot(s), saved(source_prop_part_hide_hook ? source_prop_part_hide_hook(b, s) : 0u) {}
+  ~SourcePropPartHideScope() {
+    if (saved && source_prop_part_restore_hook) source_prop_part_restore_hook(base, slot, saved);
+  }
+};
 // DOA4 Online's own (DOA2U fix 4), not the patch's: the draw window. APPLY runs before the generated body of
 // sub_82354DB0, RESTORE after the generated body of sub_824F4878 (once per frame, main thread; plan P4 shape B).
 // Set by doa2u::InstallPackages with the others.

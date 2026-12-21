@@ -140,6 +140,16 @@ REX_HOOK_RAW(sub_823550C8) {
   if (doa4::source_model_init_hook) doa4::source_model_init_hook(ctx, base, slot);
 }
 
+// DOA4 Online's own (DOA2U/DOA3 Story Mode prop sidecar): sub_823745A8(r3 = slot, r4 = part0_mpv) binds a fighter
+// slot's body MPV morph channels, routing face channels 2 and 3 to kSlotHolders[1][slot] whenever part 1 is non-null.
+// When part 1 holds a bound virtual prop sidecar (ryu_nunchuck / jan_nunchuck), temporarily hide kSlotHolders[1][slot]
+// so face morphs bind to part 0 instead of the 11-object rigid prop, then restore kSlotHolders[1][slot] on exit.
+REX_HOOK_RAW(sub_823745A8) {
+  if (!doa4::doa2u::Active()) return __imp__sub_823745A8(ctx, base);
+  doa4::SourcePropPartHideScope prop_part_hide{base, ctx.r3.u32};
+  __imp__sub_823745A8(ctx, base);
+}
+
 // DOA4 Online's own (DOA2U fix 4, plan P4 shape B; not the patch's): the neck draw window. APPLY runs before the
 // generated body of sub_82354DB0 (the frame renderer's call after the fight task, before each owner's bone copy and the
 // main draws; sub_82566430 runs before APPLY and its indirect calls are not traced), so the main draws see a

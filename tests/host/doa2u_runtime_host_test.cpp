@@ -793,6 +793,22 @@ DOA2U_TEST_IMP(sub_824F4878)  // and RESTORE after this one (cases neck_*)
 DOA2U_TEST_IMP(sub_82474818)  // DOA2U/DOA3 reflection VS hook (shader type 2 -> reflection VS mode 1)
 DOA2U_TEST_IMP(sub_82354160)  // DOA2U/DOA3 pass stream redirect hook (glass/water/shadow)
 DOA2U_TEST_IMP(sub_823550C8)  // DOA2U/DOA3 eye morph APA[1] sanitization hook (model init)
+// Body MPV channel binder stand-in (sub_823745A8): observes kSlotHolders[1][slot] as seen by the body, then clobbers
+// r3-r5 so the wrapper must restore using its saved slot.
+namespace {
+uint32_t g_mpv_bind_seen_part1 = 0xFFFFFFFFu;
+int g_mpv_bind_calls = 0;
+}  // namespace
+extern "C" REX_FUNC(__imp__sub_823745A8) {
+  ++g_mpv_bind_calls;
+  const uint32_t slot = ctx.r3.u32;
+  Note("imp sub_823745A8", slot);
+  g_mpv_bind_seen_part1 =
+      (slot < 4u) ? REX_LOAD_U32(doa4::doa2u_neck::kSlotHolders[1] + slot * 4u) : 0xDEAD0000u;
+  ctx.r3.u64 = kClobber + 3;
+  ctx.r4.u64 = kClobber + 4;
+  ctx.r5.u64 = kClobber + 5;
+}
 // Task 9: the eye writer's stand-in (one __imp__ symbol). It Notes and clobbers r3-r5 like the others; with
 // g_eye_writer set it first writes both eye slots from scratch as the game does (EyeWriterStandIn below).
 extern "C" REX_FUNC(__imp__sub_8241D7F0) {
@@ -6984,6 +7000,101 @@ void CaseArmsRyuWithPropSidecarHolder1() {
   if (g_failures) DumpLog();
 }
 
+void CasePropSidecarHidesPart1DuringBodyMpvBind() {
+  Scratch s("prop_sidecar_hides_part1_during_body_mpv_bind");
+  const Hash h = BuildResource();
+  constexpr uint32_t kPropResource = 0x00180000;
+  constexpr uint32_t kPropHolder = 0x00300100;
+  constexpr uint32_t kRetailHolder = 0x00300200;
+  constexpr uint32_t kRetailModel = 0x00200200;
+  constexpr uint32_t kPropBytes = 4096;
+  uint8_t* base = Guest();
+  for (uint32_t i = 12; i < kPropBytes; ++i) base[kPropResource + i] = uint8_t(i * 17 + 5);
+  Put32(kPropResource, 0x58505232);
+  Put32(kPropResource + 4, 2048);
+  Put32(kPropResource + 8, kPropBytes - 12 - 2048);
+  const Hash prop_hash = doa4::Sha256(std::span<const uint8_t>(base + kPropResource, kPropBytes));
+
+  doa4::doa2u::SetPropSidecars({{kPropBytes, prop_hash}});
+  doa4::doa2u::PackageFiles pkg{
+      .name = "doa2u/ryu06 ryu06-pv.tpr",
+      .surface = s.Write("ryu06/s.bin", LiveSurface(h)),
+  };
+  CHECK(doa4::doa2u::InstallPackages({pkg}).loaded == 1);
+
+  Bind(kModel);
+  Put32(kModel2, kPropResource);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModel2, kPropResource);
+    ctx.r3.u64 = 1;
+  }
+
+  constexpr uint32_t kSlot = 2;
+  const uint32_t part0_addr = doa4::doa2u_neck::kSlotHolders[0] + kSlot * 4u;
+  const uint32_t part1_addr = doa4::doa2u_neck::kSlotHolders[1] + kSlot * 4u;
+  Put32(kHolder, kModel);
+  Put32(kPropHolder, kModel2);
+  Put32(kRetailHolder, kRetailModel);
+  Put32(kRetailModel, 0x00190000);
+  Put32(part0_addr, kHolder);
+
+  // 1. Bound prop sidecar in part 1: hidden (0) during sub_823745A8, then restored on exit despite clobbered r3.
+  Put32(part1_addr, kPropHolder);
+  g_mpv_bind_calls = 0;
+  g_mpv_bind_seen_part1 = 0xFFFFFFFFu;
+  {
+    PPCContext ctx{};
+    ctx.r3.u64 = kSlot;
+    ctx.r4.u64 = 0x100C8A80;
+    sub_823745A8(ctx, base);
+  }
+  CHECK(g_mpv_bind_calls == 1);
+  CHECK(g_mpv_bind_seen_part1 == 0u);
+  CHECK(REX_LOAD_U32(part1_addr) == kPropHolder);
+
+  // 2. Unregistered retail head in part 1: untouched during sub_823745A8.
+  Put32(part1_addr, kRetailHolder);
+  g_mpv_bind_seen_part1 = 0xFFFFFFFFu;
+  {
+    PPCContext ctx{};
+    ctx.r3.u64 = kSlot;
+    ctx.r4.u64 = 0x100C8A80;
+    sub_823745A8(ctx, base);
+  }
+  CHECK(g_mpv_bind_calls == 2);
+  CHECK(g_mpv_bind_seen_part1 == kRetailHolder);
+  CHECK(REX_LOAD_U32(part1_addr) == kRetailHolder);
+
+  // 3. Regular registered DOA2U part-1 head: untouched during sub_823745A8.
+  Put32(part1_addr, kHolder);
+  g_mpv_bind_seen_part1 = 0xFFFFFFFFu;
+  {
+    PPCContext ctx{};
+    ctx.r3.u64 = kSlot;
+    ctx.r4.u64 = 0x100C8A80;
+    sub_823745A8(ctx, base);
+  }
+  CHECK(g_mpv_bind_calls == 3);
+  CHECK(g_mpv_bind_seen_part1 == kHolder);
+  CHECK(REX_LOAD_U32(part1_addr) == kHolder);
+
+  // 4. After prop sidecar is destroyed, it is no longer hidden.
+  Put32(part1_addr, kPropHolder);
+  if (doa4::surface_destroy_hook) doa4::surface_destroy_hook(kModel2);
+  g_mpv_bind_seen_part1 = 0xFFFFFFFFu;
+  {
+    PPCContext ctx{};
+    ctx.r3.u64 = kSlot;
+    ctx.r4.u64 = 0x100C8A80;
+    sub_823745A8(ctx, base);
+  }
+  CHECK(g_mpv_bind_calls == 4);
+  CHECK(g_mpv_bind_seen_part1 == kPropHolder);
+  CHECK(REX_LOAD_U32(part1_addr) == kPropHolder);
+  if (g_failures) DumpLog();
+}
+
 struct Case {
   const char* name;
   void (*run)();
@@ -7167,6 +7278,7 @@ const Case kCases[] = {
     {"arms_matching_rig_noop", CaseArmsMatchingRigNoop},
     {"arms_ryu_missing_shoulder_fallback", CaseArmsRyuMissingShoulderFallback},
     {"arms_ryu_with_prop_sidecar_holder1", CaseArmsRyuWithPropSidecarHolder1},
+    {"prop_sidecar_hides_part1_during_body_mpv_bind", CasePropSidecarHidesPart1DuringBodyMpvBind},
 };
 
 int RunCase(const std::string& name) {

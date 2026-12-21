@@ -316,10 +316,11 @@ void TestSyntheticExtractAndRoundTrip() {
   CHECK(nodes[3].id == 2 && nodes[3].parent == 0 && nodes[3].children == std::vector<int64_t>({4}));
   CHECK(nodes[10].id == 9 && nodes[10].parent == 9 && nodes[10].children.empty());
 
-  // Round-trip parse built CAT: only 60 20 (2 items) and 60 21 (11 items); trailing 91 20 / 91 21 stripped!
+  // Round-trip parse built CAT: only 60 20 (2 items) and 60 21 (11 items); trailing 91 20 / 91 21 stripped, and
+  // type-6 omitted so sub_82355340 -> sub_82455FC8 never overwrites the DOA2U/DOA3 body's per-slot shading block.
   const auto dir = tpr::CatDir(res->cat);
   std::map<uint16_t, uint32_t> dm(dir.begin(), dir.end());
-  CHECK(dm.count(2) == 1 && dm.count(4) == 1 && dm.count(6) == 1);
+  CHECK(dm.count(2) == 1 && dm.count(4) == 1 && dm.count(6) == 0);
   const auto [groups, end_off] = tpr::ParseT2(res->cat, dm[2]);
   (void)end_off;
   CHECK(groups.size() == 3);  // empty main group + state 0x20 + state 0x21
