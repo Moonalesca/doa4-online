@@ -17,6 +17,7 @@
 
 cp_discard | tests/host/cp_discard_host_test.cpp | -I include
 cp_drain | tests/host/cp_drain_host_test.cpp | -I include
+pad_calibration | tests/host/pad_calibration_host_test.cpp | -I include
 !savestate_announce | Windows-only memory_win.cpp and VirtualProtect test harness
 !savestate_log | Windows-only memory_win.cpp and VirtualProtect test harness
 !savestate_map | Windows-only memory_win.cpp and VirtualProtect test harness

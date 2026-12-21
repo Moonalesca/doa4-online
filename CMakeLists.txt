@@ -78,6 +78,7 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_achievements.cpp
     src/doa4_hotkeys.cpp
     src/doa4_pad_menu.cpp
+    src/doa4_pad_calibration_ui.cpp
     src/doa4_pad_box.cpp
     src/doa4_lagtrace.cpp
     src/doa4_lagtrace_live.cpp
