@@ -236,8 +236,9 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
 
  private:
   // kKey: a Keyboard row listens; kHotkey: a Hotkeys row (listen_row_ is its hotkeys::kHotkeys index);
-  // kFreeCamPad / kFreeCamKey: a Free Camera controller or keyboard binding row listens.
-  enum class Listen { kNone, kPad, kKey, kHotkey, kFreeCamPad, kFreeCamKey };
+  // kFreeCamPad / kFreeCamKey: a Free Camera controller or keyboard binding row listens;
+  // kChatOpenKey / kChatCloseKey: an Online Chat keyboard binding row listens.
+  enum class Listen { kNone, kPad, kKey, kHotkey, kFreeCamPad, kFreeCamKey, kChatOpenKey, kChatCloseKey };
 
   void DrawVideoSettings();
   // The widest row any tab draws without wrapping (the window's minimum width; display::MenuWindowWidth).
@@ -269,6 +270,7 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   void DrawButtonPromptsSection();
   void DrawKeyboardSection();
   void DrawFreeCameraSection();
+  void DrawOnlineChatSection();
   // The Controls tab's last section (Hotkeys Task 5, spec Part 1): one row per hotkeys::kHotkeys entry, its key button
   // (a click listens), Clear (not on the menu row), then Reset hotkeys.
   void DrawHotkeysSection();
