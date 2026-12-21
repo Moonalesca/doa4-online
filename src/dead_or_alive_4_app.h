@@ -1198,7 +1198,11 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     StartDoa3ImportTestSeam();
     SetUpSuits(title);
     doa4_file_readers_log("start-up");
+    doa4::rpo::live::SetFriendNoticePrefs(rex::cvar::Query<bool>("doa4_friends_notices"),
+                                          rex::cvar::Query<bool>("doa4_friends_online_notices"));
     doa4::rp::OnlineStart(UserData(), session_.has_value());
+    last_p2p_session_active_ = InOnlineSession();
+    doa4::rpo::live::SetP2pSessionActive(last_p2p_session_active_);
     StartRetailUpnp();
     StartThreadSnapshotter();
     StartTestLobbyWatch();
@@ -2526,20 +2530,25 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     c.ready_mode = static_cast<uint8_t>(ready_hud.mode);
     c.ready_peer = ready_hud.peer_name;
     c.ready_secs = ready_hud.secs_left;
+    doa4::rpo::live::PollFriends();
+    c.friend_toast = doa4::rpo::live::CurrentFriendToast();
     return c;
   }
 
   // The overlay exists only while the banner is up, the match box wants it, the FPS line is on, the update notice or a
-  // timed text is up. UI thread only.
+  // timed text is up, or a friend toast notification is active. UI thread only.
   void UpdateNetOverlay() {
     if (net_closing_.load(std::memory_order_acquire) || !HasUIWindow()) return;
     rex::ui::IUISystem* ui = FindUI();
     const bool in_session = InOnlineSession();
     const std::string banner = in_session ? NetOverlayContent().banner : std::string();
+    const bool friend_toast_up = !doa4::rpo::live::CurrentFriendToast().empty();
+    friend_toast_active_ = friend_toast_up;
     const bool want = match_box_.overlay || REXCVAR_GET(doa4_show_fps) ||
                       update_notice_shown_ ||  // Task 15: the start-up update notice on the title
                       (net_overlay_ && net_overlay_->TimedUp()) ||  // real online Task 12: a timed text is up
                       ready_hud_active_ ||
+                      friend_toast_up ||
                       !banner.empty();
     if (banner != net_logged_banner_) {
       net_logged_banner_ = banner;
@@ -2633,12 +2642,23 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     PollUpdateNotice();
     PollOnlineNotice();
     PollRetailUpnp();
+    doa4::rpo::live::PollFriends();
+    {
+      const bool p2p_now = InOnlineSession();
+      if (p2p_now != last_p2p_session_active_) {
+        last_p2p_session_active_ = p2p_now;
+        doa4::rpo::live::SetP2pSessionActive(p2p_now);
+      }
+    }
     if (photo_notice_) photo_notice_->CheckExpiry();
     // match-box Task 2 (MB-T2d): before PaintOverlayDuringHold, so the hold watch sees the new content on this tick
     const bool ready_now = doa4::rpo::ready::PublishedHud(ReadyNowMs()).mode != doa4::rpo::ready::HudMode::kNone;
     const bool ready_changed = ready_now != ready_hud_active_;
     ready_hud_active_ = ready_now;
-    if (RefreshMatchBox() || ready_changed) UpdateNetOverlay();
+    const bool friend_toast_now = !doa4::rpo::live::CurrentFriendToast().empty();
+    const bool friend_toast_changed = friend_toast_now != friend_toast_active_;
+    friend_toast_active_ = friend_toast_now;
+    if (RefreshMatchBox() || ready_changed || friend_toast_changed) UpdateNetOverlay();
     SyncOnlineChat();
     if (REXCVAR_GET(doa4_show_fps)) {
       const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -3534,6 +3554,60 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       UpdateNetOverlay();
     };
     host.online.check_updates = [this] { doa4::updater::Start(UpdateRequest(doa4::updater::OfferPending())); };
+    host.friends.state = [this]() -> doa4::friends_view::In {
+      doa4::rpo::live::PollFriends();
+      doa4::friends_view::In in;
+      in.rpo_online = doa4::rpo::live::Online();
+      in.current_sid = doa4::rpo::live::CurrentSid();
+      in.in_rpo_room = (in.current_sid != 0);
+      in.current_room_has_open_slot = doa4::rpo::live::CurrentRoomHasOpenSlot();
+      in.in_p2p_session = InOnlineSession();
+      in.in_rpo_match =
+          doa4::rpo::live::InOnlineMatch() || (in.in_rpo_room && doa4::rpo::match::PublishedBox().has_value());
+      in.snap = doa4::rpo::live::FriendsSnapshot();
+      for (const doa4::rpo::live::RoomMemberQuickAdd& m : doa4::rpo::live::CurrentRoomNonFriends()) {
+        in.current_room_non_friends.push_back(
+            doa4::friends_view::RoomMemberInfo{m.number, m.xuid, m.name, m.relation});
+      }
+      return in;
+    };
+    host.friends.search = [](const std::string& prefix) { doa4::rpo::live::FriendsSearch(prefix); };
+    host.friends.request_by_name = [](const std::string& name) {
+      doa4::rpo::live::FriendsAction(doa4::rpo::wire::kFriendActionReqByName, 0, name);
+    };
+    host.friends.request_by_number = [](uint32_t num) {
+      doa4::rpo::live::FriendsAction(doa4::rpo::wire::kFriendActionReqByNum, num, "");
+    };
+    host.friends.accept = [](uint32_t num) {
+      doa4::rpo::live::FriendsAction(doa4::rpo::wire::kFriendActionAccept, num, "");
+    };
+    host.friends.decline = [](uint32_t num) {
+      doa4::rpo::live::FriendsAction(doa4::rpo::wire::kFriendActionDecline, num, "");
+    };
+    host.friends.cancel = [](uint32_t num) {
+      doa4::rpo::live::FriendsAction(doa4::rpo::wire::kFriendActionCancel, num, "");
+    };
+    host.friends.remove = [](uint32_t num) {
+      doa4::rpo::live::FriendsAction(doa4::rpo::wire::kFriendActionRemove, num, "");
+    };
+    host.friends.accept_all = [] { doa4::rpo::live::FriendsAction(doa4::rpo::wire::kFriendActionAcceptAll, 0, ""); };
+    host.friends.decline_all = [] { doa4::rpo::live::FriendsAction(doa4::rpo::wire::kFriendActionDeclineAll, 0, ""); };
+    host.friends.invite = [](uint32_t num, const std::string& name) { doa4::rpo::live::FriendsInvite(num, name); };
+    host.friends.invite_all = [] { doa4::rpo::live::FriendsInvite(0, ""); };
+    host.friends.join_room = [this](uint64_t sid, uint64_t inviter_xuid) {
+      doa4::rpo::live::FriendsBeginJoin(sid, inviter_xuid, InOnlineSession(), [this] {
+        if (!net_closing_.load(std::memory_order_acquire)) {
+          PostToUI([this] { CloseMenu(CloseRoute::kMenuControl); });
+        }
+      });
+    };
+    host.friends.dismiss_invite = [](uint64_t sid) { doa4::rpo::live::FriendsDismissInvite(sid); };
+    host.friends.set_privacy = [](bool appear_offline, bool invite_only) {
+      doa4::rpo::live::FriendsSetPrivacy(appear_offline, invite_only);
+    };
+    host.friends.notice_prefs_changed = [](bool notices_on, bool online_notices_on) {
+      doa4::rpo::live::SetFriendNoticePrefs(notices_on, online_notices_on);
+    };
     host.list_achievements = []() -> std::optional<std::vector<doa4::achievements::Item>> {
       rex::kernel::TitleRuntime* rt = REX_RUNTIME();
       if (!rt || !rt->IsLoaded()) return std::nullopt;
@@ -4133,6 +4207,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   doa4::online_view::MatchBox match_box_;
   doa4::online_view::MatchBoxLog match_box_log_;
   bool ready_hud_active_ = false;
+  bool friend_toast_active_ = false;
+  bool last_p2p_session_active_ = false;
   static uint64_t ReadyNowMs() {
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())

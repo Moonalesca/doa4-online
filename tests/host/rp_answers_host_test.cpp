@@ -68,12 +68,13 @@ int main() {
      // skipped
     std::set<std::string_view> names;
     for (const auto& b : doa4::rp::kBuiltIns) names.insert(b.name);
-    CHECK(names.size() == 26 && doa4::rp::kBuiltIns.size() == 26);
+    CHECK(names.size() == 28 && doa4::rp::kBuiltIns.size() == 28);
     for (const char* n : {"signin", "signin_boot", "live_connection", "xuid", "name", "privilege", "xnaddr", "signin_ui",
                           "socket", "stats_read", "stats_rows", "storage_path", "storage_enum", "async_later",
                           "async_short", "session_context", "session_property", "session_create",
-                          "session_search", "qos_listen", "qos_lookup", "xnaddr_inaddr", "stats_write",
-                          "stats_flush", "stats_enum", "string_verify"}) {
+                          "session_search", "session_search_by_id", "invite_accepted_info", "qos_listen",
+                          "qos_lookup", "xnaddr_inaddr", "stats_write", "stats_flush", "stats_enum",
+                          "string_verify"}) {
       const auto* b = doa4::rp::FindBuiltIn(n);
       CHECK(b != nullptr && b->name == n);
       CHECK(b != nullptr && b->skippable == (std::string_view(n) != "socket"));
@@ -153,13 +154,24 @@ int main() {
     }
     // the neighbours of the two keys are not covered (0xB0024, 0xB0027; the same messages of application 0xFC)
     CHECK(Accepted("xmsg 0xFB 0xB0024 0x0\nxmsg 0xFB 0xB0027 0x0\nxmsg 0xFC 0xB0025 0x0\n", 0, 3));
+    // friends invite-join: session_search_by_id (0xFB / 0x000B001B) and invite_accepted_info (0xFC / 0x00058023)
+    const auto* sbi = doa4::rp::FindBuiltIn("session_search_by_id");
+    CHECK(sbi != nullptr && sbi->app == 0xFBu && sbi->message == 0x000B001Bu && sbi->skippable && sbi->hook == "xmsg");
+    CHECK(Refused("xmsg 0xFB 0xB001B 0x0\n", 1, "covered by the built-in answer session_search_by_id"));
+    CHECK(Refused("skip session_search_by_id\nxmsg 0xfb 0x000b001b 0x0\n", 2,
+                  "covered by the built-in answer session_search_by_id"));
+    const auto* iai = doa4::rp::FindBuiltIn("invite_accepted_info");
+    CHECK(iai != nullptr && iai->app == 0xFCu && iai->message == 0x00058023u && iai->skippable && iai->hook == "xmsg");
+    CHECK(Refused("xmsg 0xFC 0x58023 0x0\n", 1, "covered by the built-in answer invite_accepted_info"));
+    CHECK(Refused("skip invite_accepted_info\nxmsg 0xfc 0x00058023 0x0\n", 2,
+                  "covered by the built-in answer invite_accepted_info"));
     // no other built-in answer covers an application message
     for (const auto& b : doa4::rp::kBuiltIns) {
       CHECK((b.app != 0 || b.message != 0) ==
             (b.name == "stats_read" || b.name == "storage_path" || b.name == "storage_enum" ||
              b.name == "session_context" || b.name == "session_property" || b.name == "session_create" ||
-             b.name == "session_search" || b.name == "stats_write" || b.name == "stats_flush" ||
-             b.name == "string_verify"));
+             b.name == "session_search" || b.name == "session_search_by_id" || b.name == "invite_accepted_info" ||
+             b.name == "stats_write" || b.name == "stats_flush" || b.name == "string_verify"));
     }
     // round 4: the two timing names, alone and together, counted as skips; they cover no export and no message
     const doa4::rp::Answers t = doa4::rp::ParseAnswers("skip async_short\n");
@@ -234,18 +246,21 @@ int main() {
     CHECK(sv.problem.empty() && sv.Counts() == Counts(1, 0) && AnyMessageAnswer(sv) &&
           !AnswersMessage(sv, 0xFC, 0x0005000D) && AnswersMessage(sv, 0xFC, 0x0005000A) &&
           AnswersMessage(sv, 0xFB, 0x000B0021));
-    // all ten skipped: none given; a skip of a name with no message (stats_rows, async_later) changes nothing
-    const std::string kAllTen = kAllNine + "skip string_verify\n";
-    const Answers s3 = ParseAnswers(kAllTen);
+    // all twelve skipped: none given; a skip of a name with no message (stats_rows, async_later) changes nothing
+    CHECK(AnswersMessage(none, 0xFB, 0x000B001B) && AnswersMessage(none, 0xFC, 0x00058023));
+    const std::string kAllTwelve =
+        kAllNine + "skip string_verify\nskip session_search_by_id\nskip invite_accepted_info\n";
+    const Answers s3 = ParseAnswers(kAllTwelve);
     CHECK(s3.problem.empty() && !AnyMessageAnswer(s3) && !AnswersMessage(s3, 0xFB, 0x000B0021) &&
           !AnswersMessage(s3, 0xFC, 0x00058035) && !AnswersMessage(s3, 0xFB, 0x000B0016) &&
+          !AnswersMessage(s3, 0xFB, 0x000B001B) && !AnswersMessage(s3, 0xFC, 0x00058023) &&
           !AnswersMessage(s3, 0xFB, 0x000B0025) && !AnswersMessage(s3, 0xFB, 0x000B0026) &&
           !AnswersMessage(s3, 0xFC, 0x0005000D));
     const Answers s4 = ParseAnswers("skip stats_rows\nskip async_later\nskip signin\n");
     CHECK(AnyMessageAnswer(s4) && AnswersMessage(s4, 0xFB, 0x000B0021));
     // a result-only xmsg line answers its key (and only it), also when every built-in message answer is skipped;
     // AnyMessageAnswer speaks of the built-in answers only
-    const Answers f = ParseAnswers(kAllTen + "xmsg 0xFC 0x58020 0x0\n");
+    const Answers f = ParseAnswers(kAllTwelve + "xmsg 0xFC 0x58020 0x0\n");
     CHECK(f.problem.empty() && !AnyMessageAnswer(f) && AnswersMessage(f, 0xFC, 0x00058020) &&
           !AnswersMessage(f, 0xFC, 0x00058021) && !AnswersMessage(f, 0xFB, 0x00058020));
     // round 5 (review F1 of round 4): a file line answers only on the applications whose inline route consults the

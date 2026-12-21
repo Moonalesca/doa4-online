@@ -334,6 +334,103 @@ std::vector<uint64_t> ReadTeamXuids(Reader& r) {
   return xs;
 }
 
+void WriteRoomEntry(Writer& w, const RoomEntry& e) {
+  w.raw(e.sid);
+  w.u32(e.host_number);
+  w.u8(e.filled);
+  w.u8(e.total);
+  w.u16(e.host_rtt_ms);
+  w.u8(e.verdict);
+  w.blob16(e.record, kMaxRecord);
+  w.blob16(e.qos, kMaxQos);
+}
+RoomEntry ReadRoomEntry(Reader& r) {
+  RoomEntry e;
+  r.fixed(&e.sid);
+  e.host_number = r.u32();
+  e.filled = r.u8();
+  e.total = r.u8();
+  e.host_rtt_ms = r.u16();
+  e.verdict = r.u8();
+  e.record = r.blob16(kMaxRecord);
+  e.qos = r.blob16(kMaxQos);
+  return e;
+}
+
+void WriteFriendEntry(Writer& w, const FriendEntry& e) {
+  w.u32(e.number);
+  w.u64(e.xuid);
+  w.str(e.name, kMaxName);
+  w.u8(e.flags);
+  w.u8(e.activity);
+  w.raw(e.sid);
+  w.u8(e.pub_slots);
+  w.u8(e.priv_slots);
+  w.u8(e.filled_pub);
+  w.u8(e.filled_priv);
+  w.u8(e.effective_cap);
+}
+FriendEntry ReadFriendEntry(Reader& r) {
+  FriendEntry e;
+  e.number = r.u32();
+  e.xuid = r.u64();
+  e.name = r.str(kMaxName);
+  e.flags = r.u8();
+  e.activity = r.u8();
+  r.fixed(&e.sid);
+  e.pub_slots = r.u8();
+  e.priv_slots = r.u8();
+  e.filled_pub = r.u8();
+  e.filled_priv = r.u8();
+  e.effective_cap = r.u8();
+  return e;
+}
+
+void WriteFriendReqs(Writer& w, const std::vector<FriendReqEntry>& rs) {
+  w.count(rs.size(), 0, kMaxFriendReqs);
+  for (const FriendReqEntry& e : rs) {
+    w.u32(e.number);
+    w.str(e.name, kMaxName);
+  }
+}
+std::vector<FriendReqEntry> ReadFriendReqs(Reader& r) {
+  const size_t n = r.count(0, kMaxFriendReqs);
+  std::vector<FriendReqEntry> rs;
+  rs.reserve(n);
+  for (size_t i = 0; i < n && r.ok; ++i) {
+    FriendReqEntry e;
+    e.number = r.u32();
+    e.name = r.str(kMaxName);
+    rs.push_back(std::move(e));
+  }
+  return rs;
+}
+
+void WriteFriendInviteEntry(Writer& w, const FriendInviteEntry& e) {
+  w.raw(e.sid);
+  w.u32(e.inviter_number);
+  w.str(e.inviter_name, kMaxName);
+  w.u8(e.pub_slots);
+  w.u8(e.priv_slots);
+  w.u8(e.filled_pub);
+  w.u8(e.filled_priv);
+  w.u8(e.effective_cap);
+  w.u16(e.expires_s);
+}
+FriendInviteEntry ReadFriendInviteEntry(Reader& r) {
+  FriendInviteEntry e;
+  r.fixed(&e.sid);
+  e.inviter_number = r.u32();
+  e.inviter_name = r.str(kMaxName);
+  e.pub_slots = r.u8();
+  e.priv_slots = r.u8();
+  e.filled_pub = r.u8();
+  e.filled_priv = r.u8();
+  e.effective_cap = r.u8();
+  e.expires_s = r.u16();
+  return e;
+}
+
 // ---- W2 header, padding, relay body ----
 void WriteUdpHeader(Writer& w, uint8_t kind) {
   w.u32(kMagicUdp);
@@ -573,34 +670,14 @@ Bytes Encode(const RoomList& m) {
   Writer w;
   w.u32(m.req);
   w.count(m.rooms.size(), 0, kMaxU8Count);
-  for (const RoomEntry& e : m.rooms) {
-    w.raw(e.sid);
-    w.u32(e.host_number);
-    w.u8(e.filled);
-    w.u8(e.total);
-    w.u16(e.host_rtt_ms);
-    w.u8(e.verdict);
-    w.blob16(e.record, kMaxRecord);
-    w.blob16(e.qos, kMaxQos);
-  }
+  for (const RoomEntry& e : m.rooms) WriteRoomEntry(w, e);
   return w.done();
 }
 std::optional<RoomList> DecodeRoomList(std::span<const uint8_t> b) {
   return DecodeWith<RoomList>(b, [](Reader& r, RoomList& m) {
     m.req = r.u32();
     size_t n = r.count(0, kMaxU8Count);
-    for (size_t i = 0; i < n && r.ok; ++i) {
-      RoomEntry e;
-      r.fixed(&e.sid);
-      e.host_number = r.u32();
-      e.filled = r.u8();
-      e.total = r.u8();
-      e.host_rtt_ms = r.u16();
-      e.verdict = r.u8();
-      e.record = r.blob16(kMaxRecord);
-      e.qos = r.blob16(kMaxQos);
-      m.rooms.push_back(std::move(e));
-    }
+    for (size_t i = 0; i < n && r.ok; ++i) m.rooms.push_back(ReadRoomEntry(r));
   });
 }
 
@@ -1077,6 +1154,221 @@ std::optional<EconomyEquip> DecodeEconomyEquip(std::span<const uint8_t> b) {
   return DecodeWith<EconomyEquip>(b, [](Reader& r, EconomyEquip& m) {
     m.equip_z = r.blob16(kMaxEconomyBlob);
   });
+}
+
+// ---- friends, presence, invites & room lookup (types 80..93) ----
+Bytes Encode(const FriendsSync&) { return {}; }
+std::optional<FriendsSync> DecodeFriendsSync(std::span<const uint8_t> b) {
+  return DecodeWith<FriendsSync>(b, [](Reader&, FriendsSync&) {});
+}
+
+Bytes Encode(const FriendsState& m) {
+  Writer w;
+  w.u32(m.req);
+  w.u8(m.privacy_flags);
+  w.count(m.friends.size(), 0, kMaxFriends);
+  for (const FriendEntry& e : m.friends) WriteFriendEntry(w, e);
+  WriteFriendReqs(w, m.incoming);
+  WriteFriendReqs(w, m.outgoing);
+  w.count(m.invites.size(), 0, kMaxFriendInvites);
+  for (const FriendInviteEntry& e : m.invites) WriteFriendInviteEntry(w, e);
+  return w.done();
+}
+std::optional<FriendsState> DecodeFriendsState(std::span<const uint8_t> b) {
+  return DecodeWith<FriendsState>(b, [](Reader& r, FriendsState& m) {
+    m.req = r.u32();
+    m.privacy_flags = r.u8();
+    const size_t nf = r.count(0, kMaxFriends);
+    m.friends.reserve(nf);
+    for (size_t i = 0; i < nf && r.ok; ++i) m.friends.push_back(ReadFriendEntry(r));
+    m.incoming = ReadFriendReqs(r);
+    m.outgoing = ReadFriendReqs(r);
+    const size_t ninv = r.count(0, kMaxFriendInvites);
+    m.invites.reserve(ninv);
+    for (size_t i = 0; i < ninv && r.ok; ++i) m.invites.push_back(ReadFriendInviteEntry(r));
+  });
+}
+
+Bytes Encode(const FriendSearch& m) {
+  Writer w;
+  w.str(m.prefix, kMaxName);
+  return w.done();
+}
+std::optional<FriendSearch> DecodeFriendSearch(std::span<const uint8_t> b) {
+  return DecodeWith<FriendSearch>(b, [](Reader& r, FriendSearch& m) { m.prefix = r.str(kMaxName); });
+}
+
+Bytes Encode(const FriendSearchResult& m) {
+  Writer w;
+  w.u32(m.req);
+  w.count(m.hits.size(), 0, kMaxFriendSearch);
+  for (const FriendSearchHit& h : m.hits) {
+    w.u32(h.number);
+    w.str(h.name, kMaxName);
+    w.u8(h.relation);
+  }
+  return w.done();
+}
+std::optional<FriendSearchResult> DecodeFriendSearchResult(std::span<const uint8_t> b) {
+  return DecodeWith<FriendSearchResult>(b, [](Reader& r, FriendSearchResult& m) {
+    m.req = r.u32();
+    const size_t n = r.count(0, kMaxFriendSearch);
+    m.hits.reserve(n);
+    for (size_t i = 0; i < n && r.ok; ++i) {
+      FriendSearchHit h;
+      h.number = r.u32();
+      h.name = r.str(kMaxName);
+      h.relation = r.u8();
+      m.hits.push_back(std::move(h));
+    }
+  });
+}
+
+Bytes Encode(const FriendAction& m) {
+  Writer w;
+  w.u8(m.op);
+  w.u32(m.target_number);
+  w.str(m.target_name, kMaxName);
+  return w.done();
+}
+std::optional<FriendAction> DecodeFriendAction(std::span<const uint8_t> b) {
+  return DecodeWith<FriendAction>(b, [](Reader& r, FriendAction& m) {
+    m.op = r.u8();
+    m.target_number = r.u32();
+    m.target_name = r.str(kMaxName);
+  });
+}
+
+Bytes Encode(const FriendActionResult& m) {
+  Writer w;
+  w.u32(m.req);
+  w.u8(m.status);
+  w.u32(m.target_number);
+  w.str(m.target_name, kMaxName);
+  return w.done();
+}
+std::optional<FriendActionResult> DecodeFriendActionResult(std::span<const uint8_t> b) {
+  return DecodeWith<FriendActionResult>(b, [](Reader& r, FriendActionResult& m) {
+    m.req = r.u32();
+    m.status = r.u8();
+    m.target_number = r.u32();
+    m.target_name = r.str(kMaxName);
+  });
+}
+
+Bytes Encode(const PresenceSet& m) {
+  Writer w;
+  w.u8(m.activity);
+  w.u8(m.privacy_flags);
+  return w.done();
+}
+std::optional<PresenceSet> DecodePresenceSet(std::span<const uint8_t> b) {
+  return DecodeWith<PresenceSet>(b, [](Reader& r, PresenceSet& m) {
+    m.activity = r.u8();
+    m.privacy_flags = r.u8();
+  });
+}
+
+Bytes Encode(const FriendInvite& m) {
+  Writer w;
+  w.raw(m.sid);
+  w.u32(m.target_number);
+  return w.done();
+}
+std::optional<FriendInvite> DecodeFriendInvite(std::span<const uint8_t> b) {
+  return DecodeWith<FriendInvite>(b, [](Reader& r, FriendInvite& m) {
+    r.fixed(&m.sid);
+    m.target_number = r.u32();
+  });
+}
+
+Bytes Encode(const FriendInviteResult& m) {
+  Writer w;
+  w.u32(m.req);
+  w.u8(m.status);
+  w.u8(m.sent_count);
+  return w.done();
+}
+std::optional<FriendInviteResult> DecodeFriendInviteResult(std::span<const uint8_t> b) {
+  return DecodeWith<FriendInviteResult>(b, [](Reader& r, FriendInviteResult& m) {
+    m.req = r.u32();
+    m.status = r.u8();
+    m.sent_count = r.u8();
+  });
+}
+
+Bytes Encode(const RoomLookup& m) {
+  Writer w;
+  w.raw(m.sid);
+  return w.done();
+}
+std::optional<RoomLookup> DecodeRoomLookup(std::span<const uint8_t> b) {
+  return DecodeWith<RoomLookup>(b, [](Reader& r, RoomLookup& m) { r.fixed(&m.sid); });
+}
+
+Bytes Encode(const RoomLookupResult& m) {
+  const bool has_room = (m.flags & kLookupFlagHasRoom) != 0;
+  if (has_room != m.room.has_value()) return {};
+  Writer w;
+  w.u32(m.req);
+  w.u8(m.status);
+  w.u8(m.flags);
+  w.u8(m.pub_slots);
+  w.u8(m.priv_slots);
+  w.u8(m.filled_pub);
+  w.u8(m.filled_priv);
+  w.u8(m.effective_cap);
+  if (m.room) WriteRoomEntry(w, *m.room);
+  return w.done();
+}
+std::optional<RoomLookupResult> DecodeRoomLookupResult(std::span<const uint8_t> b) {
+  return DecodeWith<RoomLookupResult>(b, [](Reader& r, RoomLookupResult& m) {
+    m.req = r.u32();
+    m.status = r.u8();
+    m.flags = r.u8();
+    m.pub_slots = r.u8();
+    m.priv_slots = r.u8();
+    m.filled_pub = r.u8();
+    m.filled_priv = r.u8();
+    m.effective_cap = r.u8();
+    if (r.ok && (m.flags & kLookupFlagHasRoom) != 0) {
+      RoomEntry e = ReadRoomEntry(r);
+      if (r.ok) m.room = std::move(e);
+    }
+  });
+}
+
+Bytes Encode(const FriendPresencePush& m) {
+  Writer w;
+  WriteFriendEntry(w, m.entry);
+  return w.done();
+}
+std::optional<FriendPresencePush> DecodeFriendPresencePush(std::span<const uint8_t> b) {
+  return DecodeWith<FriendPresencePush>(b, [](Reader& r, FriendPresencePush& m) { m.entry = ReadFriendEntry(r); });
+}
+
+Bytes Encode(const FriendEventPush& m) {
+  Writer w;
+  w.u8(m.event);
+  w.u32(m.number);
+  w.str(m.name, kMaxName);
+  return w.done();
+}
+std::optional<FriendEventPush> DecodeFriendEventPush(std::span<const uint8_t> b) {
+  return DecodeWith<FriendEventPush>(b, [](Reader& r, FriendEventPush& m) {
+    m.event = r.u8();
+    m.number = r.u32();
+    m.name = r.str(kMaxName);
+  });
+}
+
+Bytes Encode(const FriendInvitePush& m) {
+  Writer w;
+  WriteFriendInviteEntry(w, m.invite);
+  return w.done();
+}
+std::optional<FriendInvitePush> DecodeFriendInvitePush(std::span<const uint8_t> b) {
+  return DecodeWith<FriendInvitePush>(b, [](Reader& r, FriendInvitePush& m) { m.invite = ReadFriendInviteEntry(r); });
 }
 
 // ---- W2 ----

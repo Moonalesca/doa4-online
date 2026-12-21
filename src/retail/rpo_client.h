@@ -144,6 +144,13 @@ struct ClientConfig {
   // Match attestation / room bonus (kProto = 3): optional callback invoked on the client thread (with no client lock
   // held) whenever an unsolicited MATCH_SETTLED frame is decoded. When unset, frames queue for TakeMatchSettled().
   std::function<void(const wire::MatchSettled&)> on_match_settled;
+  // Friends, presence, and invites (types 80..93): optional callbacks invoked on the client thread (with no client
+  // lock held). When on_friends_state is set, FRIENDS_SYNC is sent automatically right after WELCOME on initial
+  // sign-in and every reconnect.
+  std::function<void(const wire::FriendsState&)> on_friends_state;
+  std::function<void(const wire::FriendPresencePush&)> on_friend_presence;
+  std::function<void(const wire::FriendEventPush&)> on_friend_event;
+  std::function<void(const wire::FriendInvitePush&)> on_friend_invite;
 };
 
 struct Refusal {  // the latest REFUSE (code 0 and an empty text = none)

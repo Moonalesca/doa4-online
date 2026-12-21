@@ -73,6 +73,7 @@
 #include "rp_switch.h"
 #include "rpo_catalog.h"
 #include "rpo_client.h"
+#include "rpo_friends.h"
 #include "rpo_identity.h"
 #include "rpo_net.h"
 #include "rpo_board_hold.h"  // M1 B3: kBoardViews (kPrefetchViews)
@@ -494,6 +495,7 @@ struct ListedRoom {
   uint32_t host_number = 0;
   uint16_t host_rtt_ms = 0;
   std::vector<uint8_t> qos;
+  uint8_t total = 0;
 };
 std::map<uint64_t, ListedRoom> LastRoomList();  // the kept entries of the latest ROOM_LIST, by sid
 
@@ -757,5 +759,34 @@ bool SendMatchResult(const wire::MatchResult& msg);
 bool SendRoomBonusClaim(const wire::RoomBonusClaim& msg);
 std::optional<wire::MatchSettled> TakePendingMatchSettled();
 std::optional<std::array<uint8_t, 8>> CurrentRoomSid();
+
+// Friends, Rich Presence & Invites (types 80..93; rpo_friends.h).
+struct RoomMemberQuickAdd {
+  uint32_t number = 0;
+  uint64_t xuid = 0;
+  std::string name;
+  uint8_t relation = 0;
+};
+friends::Snapshot FriendsSnapshot();
+std::vector<RoomMemberQuickAdd> CurrentRoomNonFriends();
+bool CurrentRoomHasOpenSlot();
+bool InOnlineMatch();
+bool IsFriendXuid(uint64_t xuid);
+void SetFriendNoticePrefs(bool notices_on, bool online_notices_on);
+std::string CurrentFriendToast();
+void PollFriends();
+void FriendsSearch(std::string_view prefix);
+void FriendsAction(uint8_t op, uint32_t target_number, std::string_view target_name);
+void FriendsInvite(uint32_t target_number, std::string_view target_name = "");
+void FriendsDismissInvite(uint64_t sid);
+void FriendsSetPrivacy(bool appear_offline, bool invite_only_rooms);
+void FriendsBeginJoin(uint64_t sid, uint64_t inviter_xuid, bool in_p2p_session,
+                      std::function<void()> on_ready_close_menu);
+void SetLocalPresenceContext(uint32_t context_id, uint32_t value);
+void SetP2pSessionActive(bool active);
+void SetLiveNotifyReady(bool ready);
+bool TakeInviteAcceptedNotify();
+bool TakePendingInviteInfo(std::array<uint8_t, friends::kXInviteInfoSize>* out);
+bool PeekPendingInviteRoom(uint64_t sid, wire::RoomEntry* out);
 
 }  // namespace doa4::rpo::live

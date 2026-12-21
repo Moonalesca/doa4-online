@@ -51,6 +51,20 @@ const (
 	TypeEconomyBuy       uint8 = 77
 	TypeEconomyMilestone uint8 = 78
 	TypeEconomyEquip     uint8 = 79
+	TypeFriendsSync        uint8 = 80
+	TypeFriendsState       uint8 = 81
+	TypeFriendSearch       uint8 = 82
+	TypeFriendSearchResult uint8 = 83
+	TypeFriendAction       uint8 = 84
+	TypeFriendActionResult uint8 = 85
+	TypePresenceSet        uint8 = 86
+	TypeFriendInvite       uint8 = 87
+	TypeFriendInviteResult uint8 = 88
+	TypeRoomLookup         uint8 = 89
+	TypeRoomLookupResult   uint8 = 90
+	TypeFriendPresencePush uint8 = 91
+	TypeFriendEventPush    uint8 = 92
+	TypeFriendInvitePush   uint8 = 93
 )
 
 // Promo flags and claim stages.
@@ -83,6 +97,79 @@ const (
 	EconomyFlagForceClearNewBadges uint8 = 1 << 2
 )
 
+// Friends, presence, invites, and room-lookup flags and enums (types 80..93).
+const (
+	// FriendEntry flag bits.
+	FriendFlagOnline     uint8 = 1 << 0
+	FriendFlagInRoom     uint8 = 1 << 1
+	FriendFlagInMatch    uint8 = 1 << 2
+	FriendFlagSameBuild  uint8 = 1 << 3
+	FriendFlagInviteOnly uint8 = 1 << 4
+	FriendFlagHasInvite  uint8 = 1 << 5
+
+	// FriendSearchHit.Relation values.
+	FriendRelationNone     uint8 = 0
+	FriendRelationFriend   uint8 = 1
+	FriendRelationOutgoing uint8 = 2
+	FriendRelationIncoming uint8 = 3
+
+	// FriendAction.Op values.
+	FriendActionReqByName  uint8 = 1
+	FriendActionReqByNum   uint8 = 2
+	FriendActionAccept     uint8 = 3
+	FriendActionDecline    uint8 = 4
+	FriendActionCancel     uint8 = 5
+	FriendActionRemove     uint8 = 6
+	FriendActionAcceptAll  uint8 = 7
+	FriendActionDeclineAll uint8 = 8
+
+	// FriendActionResult.Status values.
+	FriendActionStatusOk               uint8 = 0
+	FriendActionStatusAutoAccepted     uint8 = 1
+	FriendActionStatusNotFound         uint8 = 2
+	FriendActionStatusSelf             uint8 = 3
+	FriendActionStatusAlreadyFriend    uint8 = 4
+	FriendActionStatusAlreadyRequested uint8 = 5
+	FriendActionStatusListFull         uint8 = 6
+	FriendActionStatusTargetFull       uint8 = 7
+	FriendActionStatusTooManyPending   uint8 = 8
+	FriendActionStatusGone             uint8 = 9
+	FriendActionStatusInvalid          uint8 = 10
+
+	// PresenceSet.PrivacyFlags / FriendsState.PrivacyFlags bits.
+	PrivacyAppearOffline   uint8 = 1 << 0
+	PrivacyInviteOnlyRooms uint8 = 1 << 1
+	PrivacyPersistOptions  uint8 = 1 << 2
+
+	// FriendInviteResult.Status values.
+	FriendInviteStatusOk            uint8 = 0
+	FriendInviteStatusNotInRoom     uint8 = 1
+	FriendInviteStatusRoomFull      uint8 = 2
+	FriendInviteStatusNotFriend     uint8 = 3
+	FriendInviteStatusOffline       uint8 = 4
+	FriendInviteStatusAlreadyInRoom uint8 = 5
+	FriendInviteStatusCooldown      uint8 = 6
+
+	// RoomLookupResult.Status values.
+	RoomLookupStatusOk         uint8 = 0
+	RoomLookupStatusNoRoom     uint8 = 1
+	RoomLookupStatusFull       uint8 = 2
+	RoomLookupStatusInviteOnly uint8 = 3
+	RoomLookupStatusWrongBuild uint8 = 4
+
+	// RoomLookupResult.Flags bits.
+	LookupFlagHasRoom    uint8 = 1 << 0
+	LookupFlagHasInvite  uint8 = 1 << 1
+	LookupFlagInviteOnly uint8 = 1 << 2
+
+	// FriendEventPush.Event values.
+	FriendEventReqReceived   uint8 = 1
+	FriendEventReqAccepted   uint8 = 2
+	FriendEventReqDeclined   uint8 = 3
+	FriendEventReqCancelled  uint8 = 4
+	FriendEventFriendRemoved uint8 = 5
+)
+
 // Bounds from WIRE.md W1.
 const (
 	MaxBuildId     = 32    // str32 build_id
@@ -103,6 +190,10 @@ const (
 	MaxLobbyId      uint8 = 10
 	MaxEconomyBlob        = 16384 // blob16(16384) owned_z / equip_z
 	MaxTeamPlayers        = 2     // MATCH_START team_a / team_b
+	MaxFriends            = 100   // FRIENDS_STATE n_friends
+	MaxFriendReqs         = 50    // FRIENDS_STATE n_in / n_out
+	MaxFriendInvites      = 32    // FRIENDS_STATE n_invites
+	MaxFriendSearch       = 20    // FRIEND_SEARCH_RESULT count
 	maxU8Count            = 255   // a u8 count WIRE.md bounds by its width only
 )
 
@@ -508,6 +599,29 @@ type RoomEntry struct {
 	Qos        []byte  `wire:"qos"`
 }
 
+func writeRoomEntry(w *wr, e RoomEntry) {
+	w.raw(e.Sid[:])
+	w.u32(e.HostNumber)
+	w.u8(e.Filled)
+	w.u8(e.Total)
+	w.u16(e.HostRttMs)
+	w.u8(e.Verdict)
+	w.blob16("record", e.Record, MaxRecord)
+	w.blob16("qos", e.Qos, MaxQos)
+}
+
+func readRoomEntry(r *rd) (e RoomEntry) {
+	r.fixed(e.Sid[:])
+	e.HostNumber = r.u32()
+	e.Filled = r.u8()
+	e.Total = r.u8()
+	e.HostRttMs = r.u16()
+	e.Verdict = r.u8()
+	e.Record = r.blob16("record", MaxRecord)
+	e.Qos = r.blob16("qos", MaxQos)
+	return
+}
+
 // RoomList is ROOM_LIST (type 13).
 type RoomList struct {
 	Req   uint32      `wire:"req"`
@@ -518,14 +632,7 @@ func (m RoomList) encode(w *wr) {
 	w.u32(m.Req)
 	w.count("count", len(m.Rooms), 0, maxU8Count)
 	for _, e := range m.Rooms {
-		w.raw(e.Sid[:])
-		w.u32(e.HostNumber)
-		w.u8(e.Filled)
-		w.u8(e.Total)
-		w.u16(e.HostRttMs)
-		w.u8(e.Verdict)
-		w.blob16("record", e.Record, MaxRecord)
-		w.blob16("qos", e.Qos, MaxQos)
+		writeRoomEntry(w, e)
 	}
 }
 
@@ -540,15 +647,7 @@ func UnmarshalRoomList(b []byte) (RoomList, error) {
 		}
 		m.Rooms = make([]RoomEntry, n)
 		for i := range m.Rooms {
-			e := &m.Rooms[i]
-			r.fixed(e.Sid[:])
-			e.HostNumber = r.u32()
-			e.Filled = r.u8()
-			e.Total = r.u8()
-			e.HostRttMs = r.u16()
-			e.Verdict = r.u8()
-			e.Record = r.blob16("record", MaxRecord)
-			e.Qos = r.blob16("qos", MaxQos)
+			m.Rooms[i] = readRoomEntry(r)
 		}
 		return
 	})
@@ -1415,4 +1514,432 @@ func UnmarshalEconomyEquip(b []byte) (EconomyEquip, error) {
 		m.EquipZ = r.blob16("equip_z", MaxEconomyBlob)
 		return
 	})
+}
+
+// ---- friends, presence, invites & room lookup (types 80..93) -------------------
+
+// FriendEntry is one friend's live state inside FRIENDS_STATE or FRIEND_PRESENCE_PUSH.
+type FriendEntry struct {
+	Number       uint32  `wire:"number"`
+	Xuid         uint64  `wire:"xuid"`
+	Name         string  `wire:"name"`
+	Flags        uint8   `wire:"flags"`
+	Activity     uint8   `wire:"activity"`
+	Sid          [8]byte `wire:"sid"`
+	PubSlots     uint8   `wire:"pub_slots"`
+	PrivSlots    uint8   `wire:"priv_slots"`
+	FilledPub    uint8   `wire:"filled_pub"`
+	FilledPriv   uint8   `wire:"filled_priv"`
+	EffectiveCap uint8   `wire:"effective_cap"`
+}
+
+func writeFriendEntry(w *wr, e FriendEntry) {
+	w.u32(e.Number)
+	w.u64(e.Xuid)
+	w.str("name", e.Name, MaxName)
+	w.u8(e.Flags)
+	w.u8(e.Activity)
+	w.raw(e.Sid[:])
+	w.u8(e.PubSlots)
+	w.u8(e.PrivSlots)
+	w.u8(e.FilledPub)
+	w.u8(e.FilledPriv)
+	w.u8(e.EffectiveCap)
+}
+
+func readFriendEntry(r *rd) (e FriendEntry) {
+	e.Number = r.u32()
+	e.Xuid = r.u64()
+	e.Name = r.str("name", MaxName)
+	e.Flags = r.u8()
+	e.Activity = r.u8()
+	r.fixed(e.Sid[:])
+	e.PubSlots = r.u8()
+	e.PrivSlots = r.u8()
+	e.FilledPub = r.u8()
+	e.FilledPriv = r.u8()
+	e.EffectiveCap = r.u8()
+	return
+}
+
+// FriendReqEntry is one incoming or outgoing friend request in FRIENDS_STATE.
+type FriendReqEntry struct {
+	Number uint32 `wire:"number"`
+	Name   string `wire:"name"`
+}
+
+func writeFriendReqs(w *wr, field string, rs []FriendReqEntry) {
+	w.count(field, len(rs), 0, MaxFriendReqs)
+	for _, e := range rs {
+		w.u32(e.Number)
+		w.str("name", e.Name, MaxName)
+	}
+}
+
+func readFriendReqs(r *rd, field string) []FriendReqEntry {
+	n := r.count(field, 0, MaxFriendReqs)
+	if n == 0 {
+		return nil
+	}
+	rs := make([]FriendReqEntry, n)
+	for i := range rs {
+		rs[i].Number = r.u32()
+		rs[i].Name = r.str("name", MaxName)
+	}
+	return rs
+}
+
+// FriendInviteEntry is one active lobby invite in FRIENDS_STATE or FRIEND_INVITE_PUSH.
+type FriendInviteEntry struct {
+	Sid           [8]byte `wire:"sid"`
+	InviterNumber uint32  `wire:"inviter_number"`
+	InviterName   string  `wire:"inviter_name"`
+	PubSlots      uint8   `wire:"pub_slots"`
+	PrivSlots     uint8   `wire:"priv_slots"`
+	FilledPub     uint8   `wire:"filled_pub"`
+	FilledPriv    uint8   `wire:"filled_priv"`
+	EffectiveCap  uint8   `wire:"effective_cap"`
+	ExpiresS      uint16  `wire:"expires_s"`
+}
+
+func writeFriendInviteEntry(w *wr, e FriendInviteEntry) {
+	w.raw(e.Sid[:])
+	w.u32(e.InviterNumber)
+	w.str("inviter_name", e.InviterName, MaxName)
+	w.u8(e.PubSlots)
+	w.u8(e.PrivSlots)
+	w.u8(e.FilledPub)
+	w.u8(e.FilledPriv)
+	w.u8(e.EffectiveCap)
+	w.u16(e.ExpiresS)
+}
+
+func readFriendInviteEntry(r *rd) (e FriendInviteEntry) {
+	r.fixed(e.Sid[:])
+	e.InviterNumber = r.u32()
+	e.InviterName = r.str("inviter_name", MaxName)
+	e.PubSlots = r.u8()
+	e.PrivSlots = r.u8()
+	e.FilledPub = r.u8()
+	e.FilledPriv = r.u8()
+	e.EffectiveCap = r.u8()
+	e.ExpiresS = r.u16()
+	return
+}
+
+// FriendSearchHit is one gamertag match in FRIEND_SEARCH_RESULT.
+type FriendSearchHit struct {
+	Number   uint32 `wire:"number"`
+	Name     string `wire:"name"`
+	Relation uint8  `wire:"relation"`
+}
+
+// FriendsSync is FRIENDS_SYNC (type 80): empty body.
+type FriendsSync struct{}
+
+func (m FriendsSync) encode(w *wr)    {}
+func (m FriendsSync) Marshal() []byte { return encodeStrict(m) }
+func UnmarshalFriendsSync(b []byte) (FriendsSync, error) {
+	return decodeWith(b, func(r *rd) (m FriendsSync) { return })
+}
+
+// FriendsState is FRIENDS_STATE (type 81).
+type FriendsState struct {
+	Req          uint32              `wire:"req"`
+	PrivacyFlags uint8               `wire:"privacy_flags"`
+	Friends      []FriendEntry       `wire:"friends"`
+	Incoming     []FriendReqEntry    `wire:"incoming"`
+	Outgoing     []FriendReqEntry    `wire:"outgoing"`
+	Invites      []FriendInviteEntry `wire:"invites"`
+}
+
+func (m FriendsState) encode(w *wr) {
+	w.u32(m.Req)
+	w.u8(m.PrivacyFlags)
+	w.count("n_friends", len(m.Friends), 0, MaxFriends)
+	for _, e := range m.Friends {
+		writeFriendEntry(w, e)
+	}
+	writeFriendReqs(w, "n_in", m.Incoming)
+	writeFriendReqs(w, "n_out", m.Outgoing)
+	w.count("n_invites", len(m.Invites), 0, MaxFriendInvites)
+	for _, e := range m.Invites {
+		writeFriendInviteEntry(w, e)
+	}
+}
+
+func (m FriendsState) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalFriendsState(b []byte) (FriendsState, error) {
+	return decodeWith(b, func(r *rd) (m FriendsState) {
+		m.Req = r.u32()
+		m.PrivacyFlags = r.u8()
+		if n := r.count("n_friends", 0, MaxFriends); n > 0 {
+			m.Friends = make([]FriendEntry, n)
+			for i := range m.Friends {
+				m.Friends[i] = readFriendEntry(r)
+			}
+		}
+		m.Incoming = readFriendReqs(r, "n_in")
+		m.Outgoing = readFriendReqs(r, "n_out")
+		if n := r.count("n_invites", 0, MaxFriendInvites); n > 0 {
+			m.Invites = make([]FriendInviteEntry, n)
+			for i := range m.Invites {
+				m.Invites[i] = readFriendInviteEntry(r)
+			}
+		}
+		return
+	})
+}
+
+// FriendSearch is FRIEND_SEARCH (type 82).
+type FriendSearch struct {
+	Prefix string `wire:"prefix"`
+}
+
+func (m FriendSearch) encode(w *wr)    { w.str("prefix", m.Prefix, MaxName) }
+func (m FriendSearch) Marshal() []byte { return encodeStrict(m) }
+func UnmarshalFriendSearch(b []byte) (FriendSearch, error) {
+	return decodeWith(b, func(r *rd) (m FriendSearch) { m.Prefix = r.str("prefix", MaxName); return })
+}
+
+// FriendSearchResult is FRIEND_SEARCH_RESULT (type 83).
+type FriendSearchResult struct {
+	Req  uint32            `wire:"req"`
+	Hits []FriendSearchHit `wire:"hits"`
+}
+
+func (m FriendSearchResult) encode(w *wr) {
+	w.u32(m.Req)
+	w.count("count", len(m.Hits), 0, MaxFriendSearch)
+	for _, h := range m.Hits {
+		w.u32(h.Number)
+		w.str("name", h.Name, MaxName)
+		w.u8(h.Relation)
+	}
+}
+
+func (m FriendSearchResult) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalFriendSearchResult(b []byte) (FriendSearchResult, error) {
+	return decodeWith(b, func(r *rd) (m FriendSearchResult) {
+		m.Req = r.u32()
+		if n := r.count("count", 0, MaxFriendSearch); n > 0 {
+			m.Hits = make([]FriendSearchHit, n)
+			for i := range m.Hits {
+				m.Hits[i].Number = r.u32()
+				m.Hits[i].Name = r.str("name", MaxName)
+				m.Hits[i].Relation = r.u8()
+			}
+		}
+		return
+	})
+}
+
+// FriendAction is FRIEND_ACTION (type 84).
+type FriendAction struct {
+	Op           uint8  `wire:"op"`
+	TargetNumber uint32 `wire:"target_number"`
+	TargetName   string `wire:"target_name"`
+}
+
+func (m FriendAction) encode(w *wr) {
+	w.u8(m.Op)
+	w.u32(m.TargetNumber)
+	w.str("target_name", m.TargetName, MaxName)
+}
+
+func (m FriendAction) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalFriendAction(b []byte) (FriendAction, error) {
+	return decodeWith(b, func(r *rd) (m FriendAction) {
+		m.Op = r.u8()
+		m.TargetNumber = r.u32()
+		m.TargetName = r.str("target_name", MaxName)
+		return
+	})
+}
+
+// FriendActionResult is FRIEND_ACTION_RESULT (type 85).
+type FriendActionResult struct {
+	Req          uint32 `wire:"req"`
+	Status       uint8  `wire:"status"`
+	TargetNumber uint32 `wire:"target_number"`
+	TargetName   string `wire:"target_name"`
+}
+
+func (m FriendActionResult) encode(w *wr) {
+	w.u32(m.Req)
+	w.u8(m.Status)
+	w.u32(m.TargetNumber)
+	w.str("target_name", m.TargetName, MaxName)
+}
+
+func (m FriendActionResult) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalFriendActionResult(b []byte) (FriendActionResult, error) {
+	return decodeWith(b, func(r *rd) (m FriendActionResult) {
+		m.Req = r.u32()
+		m.Status = r.u8()
+		m.TargetNumber = r.u32()
+		m.TargetName = r.str("target_name", MaxName)
+		return
+	})
+}
+
+// PresenceSet is PRESENCE_SET (type 86). Server replies ACK (type 9).
+type PresenceSet struct {
+	Activity     uint8 `wire:"activity"`
+	PrivacyFlags uint8 `wire:"privacy_flags"`
+}
+
+func (m PresenceSet) encode(w *wr)    { w.u8(m.Activity); w.u8(m.PrivacyFlags) }
+func (m PresenceSet) Marshal() []byte { return encodeStrict(m) }
+func UnmarshalPresenceSet(b []byte) (PresenceSet, error) {
+	return decodeWith(b, func(r *rd) (m PresenceSet) { m.Activity = r.u8(); m.PrivacyFlags = r.u8(); return })
+}
+
+// FriendInvite is FRIEND_INVITE (type 87). TargetNumber == 0 invites all online friends.
+type FriendInvite struct {
+	Sid          [8]byte `wire:"sid"`
+	TargetNumber uint32  `wire:"target_number"`
+}
+
+func (m FriendInvite) encode(w *wr)    { w.raw(m.Sid[:]); w.u32(m.TargetNumber) }
+func (m FriendInvite) Marshal() []byte { return encodeStrict(m) }
+func UnmarshalFriendInvite(b []byte) (FriendInvite, error) {
+	return decodeWith(b, func(r *rd) (m FriendInvite) { r.fixed(m.Sid[:]); m.TargetNumber = r.u32(); return })
+}
+
+// FriendInviteResult is FRIEND_INVITE_RESULT (type 88).
+type FriendInviteResult struct {
+	Req       uint32 `wire:"req"`
+	Status    uint8  `wire:"status"`
+	SentCount uint8  `wire:"sent_count"`
+}
+
+func (m FriendInviteResult) encode(w *wr)    { w.u32(m.Req); w.u8(m.Status); w.u8(m.SentCount) }
+func (m FriendInviteResult) Marshal() []byte { return encodeStrict(m) }
+func UnmarshalFriendInviteResult(b []byte) (FriendInviteResult, error) {
+	return decodeWith(b, func(r *rd) (m FriendInviteResult) {
+		m.Req = r.u32()
+		m.Status = r.u8()
+		m.SentCount = r.u8()
+		return
+	})
+}
+
+// RoomLookup is ROOM_LOOKUP (type 89).
+type RoomLookup struct {
+	Sid [8]byte `wire:"sid"`
+}
+
+func (m RoomLookup) encode(w *wr)    { w.raw(m.Sid[:]) }
+func (m RoomLookup) Marshal() []byte { return encodeStrict(m) }
+func UnmarshalRoomLookup(b []byte) (RoomLookup, error) {
+	s, err := readSid(b)
+	return RoomLookup{Sid: s}, err
+}
+
+// RoomLookupResult is ROOM_LOOKUP_RESULT (type 90).
+// Strict invariant: Room must be non-nil iff (Flags & LookupFlagHasRoom) != 0.
+type RoomLookupResult struct {
+	Req          uint32     `wire:"req"`
+	Status       uint8      `wire:"status"`
+	Flags        uint8      `wire:"flags"`
+	PubSlots     uint8      `wire:"pub_slots"`
+	PrivSlots    uint8      `wire:"priv_slots"`
+	FilledPub    uint8      `wire:"filled_pub"`
+	FilledPriv   uint8      `wire:"filled_priv"`
+	EffectiveCap uint8      `wire:"effective_cap"`
+	Room         *RoomEntry `wire:"room"`
+}
+
+func (m RoomLookupResult) encode(w *wr) {
+	hasRoom := m.Flags&LookupFlagHasRoom != 0
+	if hasRoom && m.Room == nil {
+		w.boundPanic("room", "must be present when has_room flag is set")
+	}
+	if !hasRoom && m.Room != nil {
+		w.boundPanic("room", "must be nil when has_room flag is clear")
+	}
+	w.u32(m.Req)
+	w.u8(m.Status)
+	w.u8(m.Flags)
+	w.u8(m.PubSlots)
+	w.u8(m.PrivSlots)
+	w.u8(m.FilledPub)
+	w.u8(m.FilledPriv)
+	w.u8(m.EffectiveCap)
+	if m.Room != nil {
+		writeRoomEntry(w, *m.Room)
+	}
+}
+
+func (m RoomLookupResult) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalRoomLookupResult(b []byte) (RoomLookupResult, error) {
+	return decodeWith(b, func(r *rd) (m RoomLookupResult) {
+		m.Req = r.u32()
+		m.Status = r.u8()
+		m.Flags = r.u8()
+		m.PubSlots = r.u8()
+		m.PrivSlots = r.u8()
+		m.FilledPub = r.u8()
+		m.FilledPriv = r.u8()
+		m.EffectiveCap = r.u8()
+		if r.err == nil && m.Flags&LookupFlagHasRoom != 0 {
+			e := readRoomEntry(r)
+			if r.err == nil {
+				m.Room = &e
+			}
+		}
+		return
+	})
+}
+
+// FriendPresencePush is FRIEND_PRESENCE_PUSH (type 91).
+type FriendPresencePush struct {
+	Entry FriendEntry `wire:"entry"`
+}
+
+func (m FriendPresencePush) encode(w *wr)    { writeFriendEntry(w, m.Entry) }
+func (m FriendPresencePush) Marshal() []byte { return encodeStrict(m) }
+func UnmarshalFriendPresencePush(b []byte) (FriendPresencePush, error) {
+	return decodeWith(b, func(r *rd) (m FriendPresencePush) { m.Entry = readFriendEntry(r); return })
+}
+
+// FriendEventPush is FRIEND_EVENT_PUSH (type 92).
+type FriendEventPush struct {
+	Event  uint8  `wire:"event"`
+	Number uint32 `wire:"number"`
+	Name   string `wire:"name"`
+}
+
+func (m FriendEventPush) encode(w *wr) {
+	w.u8(m.Event)
+	w.u32(m.Number)
+	w.str("name", m.Name, MaxName)
+}
+
+func (m FriendEventPush) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalFriendEventPush(b []byte) (FriendEventPush, error) {
+	return decodeWith(b, func(r *rd) (m FriendEventPush) {
+		m.Event = r.u8()
+		m.Number = r.u32()
+		m.Name = r.str("name", MaxName)
+		return
+	})
+}
+
+// FriendInvitePush is FRIEND_INVITE_PUSH (type 93).
+type FriendInvitePush struct {
+	Invite FriendInviteEntry `wire:"invite"`
+}
+
+func (m FriendInvitePush) encode(w *wr)    { writeFriendInviteEntry(w, m.Invite) }
+func (m FriendInvitePush) Marshal() []byte { return encodeStrict(m) }
+func UnmarshalFriendInvitePush(b []byte) (FriendInvitePush, error) {
+	return decodeWith(b, func(r *rd) (m FriendInvitePush) { m.Invite = readFriendInviteEntry(r); return })
 }

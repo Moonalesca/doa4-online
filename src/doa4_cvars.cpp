@@ -213,6 +213,12 @@ REXCVAR_DEFINE_BOOL(doa4_mute_music, false, "DOA4",
 // may glitch during cutscenes. Host-only, live (applies on the next Story run), never carried into a session.
 REXCVAR_DEFINE_BOOL(doa4_story_random_cpu_costumes, false, "DOA4",
                     "Randomize CPU costumes (including imported costumes, variants, and Alpha-152 colours) in Story Mode");
+// Friends tab: local in-game toast notification preferences (rpo_friends.h). Host-only, never carried into a session.
+// Privacy preferences (Appear offline, Invite-only lobbies) are server-authoritative in players.json, not cvars.
+REXCVAR_DEFINE_BOOL(doa4_friends_notices, true, "DOA4",
+                    "Show in-game toast notifications for friend requests and lobby invites");
+REXCVAR_DEFINE_BOOL(doa4_friends_online_notices, true, "DOA4",
+                    "Also show in-game toast notifications when a friend comes online");
 // Online tab & Controls tab: DOA4 Online match/spectator chat overlay settings (doa4_online_chat.h).
 // Host-only, never carried into a session.
 REXCVAR_DEFINE_BOOL(doa4_chat_always_show, false, "DOA4",

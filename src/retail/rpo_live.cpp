@@ -32,7 +32,12 @@ namespace doa4::rpo::live {
 
 void ResetRoomsForTest();  // Task 14 (below): ResetForTest's part for the rooms
 void ResetBoardsForTest();               // Task 16b (below): ResetForTest's part for the boards
+void ResetFriendsForTest();              // Friends, presence & invites: full reset for host tests
+void ResetFriendsAtPostSetup();          // Friends, presence & invites: per-start reset (preserves notice prefs)
+void UpdateLocalPresence(bool only_if_already_posted = false);
+void OnRoomJoinedClearInvite(uint64_t sid);
 void BoardsFrame(Client& c, uint32_t now);  // Task 16b (below): OnFrame step 9
+void WireFriendsCallbacks(ClientConfig& config);
 
 namespace {
 
@@ -425,6 +430,7 @@ bool CutLog(const std::filesystem::path& file, uintmax_t keep, std::string* why)
 StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_data, Log log) {
   Process& p = P();
   ResetEconomyAndMatchState(p);
+  ResetFriendsAtPostSetup();
   p.log = log;  // Task 14: the rooms' lines (read only after `start` is stored below)
   const auto say = [&log](const std::string& line) {
     if (log) log(line);
@@ -505,6 +511,7 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
     proc.match_settled.push_back(ms);
     if (proc.match_settled.size() > Client::kMaxPushes) proc.match_settled.pop_front();
   };
+  WireFriendsCallbacks(config);
   // Task 16a (R126): the unsent stats writes, loaded BEFORE the client's thread exists; the client sends them first
   if (!p.unsent) p.unsent = new Unsent(UnsentFile(user_data), log);
   const size_t kept = p.unsent->Load();
@@ -771,6 +778,7 @@ void ResetForTest() {
   }
   ResetRoomsForTest();
   ResetBoardsForTest();
+  ResetFriendsForTest();
 }
 
 // ======== Rooms through the server (Task 14; rpo_live.h) ========
@@ -968,6 +976,9 @@ struct Rooms {
   // Custom costumes: decoded remote peer catalogs scoped to current `sid`, plus once-per-peer bad-catalog log guard.
   std::map<uint32_t, catalog::Catalog> member_catalogs;
   std::set<uint32_t> bad_catalog_logged;
+  // Friends/presence: current room capacity (pub+priv or listed total) and active-match flag (ROOM_START/ROOM_END).
+  uint32_t room_cap = 0;
+  bool in_match = false;
 };
 
 Rooms& RM() {
@@ -1026,6 +1037,8 @@ void EndRoomLocked(Rooms& r, uint64_t sid) {
   r.member_catalogs.clear();
   r.bad_catalog_logged.clear();
   r.joined.reset();  // Task 15
+  r.room_cap = 0;
+  r.in_match = false;
   {
     std::lock_guard<std::mutex> l(g_peer_rb_mu);
     g_peer_rb_windows.clear();
@@ -1211,6 +1224,8 @@ void ResetRoomsForTest() {
   r.gate_host = false;
   r.member_catalogs.clear();
   r.bad_catalog_logged.clear();
+  r.room_cap = 0;
+  r.in_match = false;
   {
     std::lock_guard<std::mutex> gl(CG().mu);
     CG().ready.clear();
@@ -1404,6 +1419,8 @@ uint32_t FinishCreate(uint32_t ticket) {
         r.room = std::move(h);
         r.qos_sent = r.room.qos;  // Task 15: what the create carried
         r.joined.reset();
+        r.room_cap = uint32_t(r.room.pub) + uint32_t(r.room.priv);
+        r.in_match = false;
         result = 0;
         GateOnLocked(r, "create ok", r.sid, true, lines);  // Task 21: the game hosts a DOA ONLINE room from here
       } else {
@@ -1414,6 +1431,7 @@ uint32_t FinishCreate(uint32_t ticket) {
     }
   }
   Say(lines);
+  UpdateLocalPresence();
   return result;
 }
 
@@ -1467,6 +1485,7 @@ uint32_t FinishClaim(uint32_t ticket) {
       r.room = std::move(h);
       r.qos_sent = r.room.qos;
       r.joined.reset();
+      r.room_cap = uint32_t(r.room.pub) + uint32_t(r.room.priv);
       DrainPushesLocked(r, *c, lines);
       result = 0;
       GateOnLocked(r, fallback ? "create ok" : "claim ok", r.sid, true, lines);
@@ -1479,6 +1498,7 @@ uint32_t FinishClaim(uint32_t ticket) {
     }
   }
   Say(lines);
+  UpdateLocalPresence();
   return result;
 }
 
@@ -1525,18 +1545,25 @@ std::vector<rp::meet::Entry> FinishSearch(uint32_t ticket, uint32_t* result) {
               ++dropped;
               continue;
             }
-            // Apply live member count from the server's ROOM_LIST entry (the stored session record is written once at
-            // room creation with filled_public=0, open_public=public_slots).
+            // Preserve the server's authoritative live public/private slot breakdown when present; only fall back
+            // to public-first fill from entry.filled for static/legacy records whose filled sum does not match.
             const uint32_t pub_cap = parsed->open_public + parsed->filled_public;
             const uint32_t priv_cap = parsed->open_private + parsed->filled_private;
-            const uint32_t filled_pub = std::min<uint32_t>(e.filled, pub_cap);
-            const uint32_t filled_priv = std::min<uint32_t>(uint32_t(e.filled) - filled_pub, priv_cap);
-            (*rec)["filled_public"] = std::to_string(filled_pub);
-            (*rec)["open_public"] = std::to_string(pub_cap - filled_pub);
-            (*rec)["filled_private"] = std::to_string(filled_priv);
-            (*rec)["open_private"] = std::to_string(priv_cap - filled_priv);
+            const bool has_live_slots =
+                (uint64_t(pub_cap) + priv_cap) > 0 &&
+                (uint64_t(parsed->filled_public) + parsed->filled_private) == uint64_t(e.filled);
+            if (!has_live_slots) {
+              const uint32_t filled_pub = std::min<uint32_t>(e.filled, pub_cap);
+              const uint32_t filled_priv = std::min<uint32_t>(uint32_t(e.filled) - filled_pub, priv_cap);
+              (*rec)["filled_public"] = std::to_string(filled_pub);
+              (*rec)["open_public"] = std::to_string(pub_cap - filled_pub);
+              (*rec)["filled_private"] = std::to_string(filled_priv);
+              (*rec)["open_private"] = std::to_string(priv_cap - filled_priv);
+            }
             out.push_back(rp::meet::Entry{sid, *rec});
-            r.listed[sid] = ListedRoom{e.host_number, e.host_rtt_ms, e.qos};
+            const uint8_t listed_total =
+                e.total != 0 ? e.total : uint8_t(std::min<uint32_t>(pub_cap + priv_cap, 255u));
+            r.listed[sid] = ListedRoom{e.host_number, e.host_rtt_ms, e.qos, listed_total};
           }
           r.counters.rooms_dropped += dropped;
           lines.push_back("rooms: search kept " + std::to_string(out.size()) + " dropped " + std::to_string(dropped) +
@@ -1556,6 +1583,7 @@ uint32_t FinishJoin(uint32_t ticket) {
   const uint32_t now = Now();
   std::vector<std::string> lines;
   uint32_t result = kRefusedResult;
+  uint64_t joined_sid = 0;
   {
     std::lock_guard<std::mutex> l(r.mu);
     const auto it = r.held.find(ticket);
@@ -1581,9 +1609,13 @@ uint32_t FinishJoin(uint32_t ticket) {
         // Task 15 (R110 (b)): the joined sid's listing as the latest ROOM_LIST had it, kept until the room ends
         if (const auto it = r.listed.find(h.sid); it != r.listed.end()) {
           r.joined = std::make_pair(h.sid, it->second);
+          r.room_cap = it->second.total;
         } else {
           r.joined.reset();
+          r.room_cap = 0;
         }
+        r.in_match = false;
+        joined_sid = h.sid;
         result = 0;
         GateOnLocked(r, "join ok", h.sid, false, lines);  // Task 21: the game is a member of a DOA ONLINE room from here
       } else {
@@ -1594,6 +1626,8 @@ uint32_t FinishJoin(uint32_t ticket) {
     }
   }
   Say(lines);
+  if (joined_sid != 0) OnRoomJoinedClearInvite(joined_sid);
+  UpdateLocalPresence();
   return result;
 }
 
@@ -1634,6 +1668,7 @@ void Abandon(uint32_t ticket) {
     }
   }
   Say(lines);
+  UpdateLocalPresence();
 }
 
 CreateCall BeginGameCreate(const rp::session::CreateRequest& create, std::optional<uint64_t> joined,
@@ -1709,12 +1744,22 @@ void Report(uint8_t type, uint64_t sid) {
     default: return;
   }
   if (type != wire::kTypeRoomLeave && type != wire::kTypeRoomDelete) {
+    {
+      Rooms& r = RM();
+      std::lock_guard<std::mutex> l(r.mu);
+      if (r.sid == sid) {
+        if (type == wire::kTypeRoomStart) r.in_match = true;
+        else if (type == wire::kTypeRoomEnd) r.in_match = false;
+      }
+    }
     c->Post(type, std::move(body));
+    UpdateLocalPresence();
     return;
   }
   const uint32_t now = Now();
   Rooms& r = RM();
   std::vector<std::string> lines;
+  bool room_ended = false;
   {
     std::lock_guard<std::mutex> l(r.mu);
     // Host migration: DOA4 queues XSessionLeaveRemote(self) on the old joined handle in the same frame as
@@ -1731,6 +1776,7 @@ void Report(uint8_t type, uint64_t sid) {
       r.last_end = Rooms::EndReport{type, sid, now};  // R106: re-posted once at the next sign-in rise
       if (r.sid == sid) {
         EndRoomLocked(r, sid);
+        room_ended = true;
         // Task 21: the game left or deleted its room (a host's report of a member leaving returned above): retail-only
         // ends
         GateOffLocked(r, type == wire::kTypeRoomLeave ? "leave" : "delete", sid, lines);
@@ -1744,12 +1790,14 @@ void Report(uint8_t type, uint64_t sid) {
     }
   }
   Say(lines);
+  if (room_ended) UpdateLocalPresence();
 }
 
 void UndeliveredCreate(uint32_t ticket) {
   Client* c = TheClient();
   Rooms& r = RM();
   std::vector<std::string> lines;
+  bool room_ended = false;
   {
     std::lock_guard<std::mutex> l(r.mu);
     if (!c || !r.last_success || r.last_success->ticket != ticket) return;
@@ -1766,6 +1814,7 @@ void UndeliveredCreate(uint32_t ticket) {
     ++r.counters.undelivered;
     if (r.sid == s.sid) {
       EndRoomLocked(r, s.sid);
+      room_ended = true;
       if (Carrier* k = TheCarrier()) k->ClearRoom();
     }
     // Task 21 fix round 1 (R259): the latest success, which turned the gate on, never put the game in a room
@@ -1775,6 +1824,7 @@ void UndeliveredCreate(uint32_t ticket) {
     GateOffLocked(r, cause, s.sid, lines);
   }
   Say(lines);
+  if (room_ended) UpdateLocalPresence();
 }
 
 void OnFrame(uint32_t now) {
@@ -1783,8 +1833,13 @@ void OnFrame(uint32_t now) {
   Rooms& r = RM();
   std::vector<std::string> lines;
   bool fire_room_started = false;
+  bool reconnected = false;
+  bool room_presence_check = false;
   {
     std::lock_guard<std::mutex> l(r.mu);
+    const uint32_t gone_before = r.counters.rooms_gone;
+    const uint64_t sid_before = r.sid;
+    const bool in_before = r.hosting || r.member;
     // 1. the gaps of the held requests
     for (auto& [t, h] : r.held) {
       const uint32_t from = r.last_frame && int32_t(*r.last_frame - h.call_ms) > 0 ? *r.last_frame : h.call_ms;
@@ -1799,6 +1854,7 @@ void OnFrame(uint32_t now) {
     const uint32_t signins = c->signins();
     if (int32_t(signins - r.signins_seen) > 0) {
       r.signins_seen = signins;
+      reconnected = true;
       r.rtt_sent.reset();  // re-report host RTT promptly after reconnect / server restart
       if (Carrier* k = TheCarrier()) {
         k->SetTicket(c->udp_ticket());
@@ -2100,6 +2156,8 @@ void OnFrame(uint32_t now) {
         }
       }
     }
+    room_presence_check = (r.counters.rooms_gone != gone_before) || (r.sid != sid_before) ||
+                          ((r.hosting || r.member) != in_before);
   }
   // 8.5. Remember measured RTTs of current room members for subsequent match searches (bounded cache).
   if (const std::optional<wire::Members> members = CurrentMembers()) {
@@ -2133,6 +2191,12 @@ void OnFrame(uint32_t now) {
   if (fire_room_started) RunRoomStartedHook();
   Say(lines);
   BoardsFrame(*c, now);  // 9. Task 16b: the boards' fetch, outside the rooms mutex
+  PollFriends();         // 10. Friends tickets (search, action, invite, room lookup)
+  if (room_presence_check) {
+    UpdateLocalPresence(false);
+  } else if (reconnected) {
+    UpdateLocalPresence(true);
+  }
 }
 
 uint64_t CurrentSid() {
@@ -3068,6 +3132,672 @@ std::optional<std::array<uint8_t, 8>> CurrentRoomSid() {
   const uint64_t sid = CurrentSid();
   if (sid == 0) return std::nullopt;
   return SidBytes(sid);
+}
+
+// ======== Friends, Rich Presence & Invites (types 80..93; rpo_friends.h) ========
+
+namespace {
+
+struct FriendsRt {
+  friends::Store store;  // leaf mutex inside Store
+  std::atomic<bool> notices_on{true};
+  std::atomic<bool> online_notices_on{true};
+  std::atomic<bool> live_notify_ready{false};
+
+  // Never nested with RM().mu or store's internal mutex; callbacks never invoked under mu.
+  std::mutex mu;
+  uint32_t search_ticket = 0;
+  struct PendingAction {
+    uint32_t ticket = 0;
+    uint8_t op = 0;
+    uint32_t target_number = 0;
+    std::string target_name;
+  };
+  std::vector<PendingAction> action_tickets;
+  struct PendingInvite {
+    uint32_t ticket = 0;
+    std::string target_name;
+  };
+  std::vector<PendingInvite> invite_tickets;
+  struct PendingLookup {
+    uint32_t ticket = 0;
+    uint64_t sid = 0;
+    uint64_t inviter_xuid = 0;
+    std::function<void()> on_ready_close_menu;
+  };
+  std::optional<PendingLookup> lookup_ticket;
+
+  // Pending invite-join handoff to XLive/XEX hooks (rp_live.cpp)
+  bool invite_notify_pending = false;
+  std::optional<std::array<uint8_t, friends::kXInviteInfoSize>> pending_invite_info;
+  std::optional<std::pair<uint64_t, wire::RoomEntry>> pending_invite_room;
+
+  // Local Rich Presence state
+  uint32_t presence_ctx = 0;
+  uint32_t mode_ctx = 0;
+  bool p2p_active = false;
+  std::optional<friends::Activity> last_posted_activity;
+};
+
+FriendsRt& FR() {
+  static FriendsRt* f = new FriendsRt;  // never destroyed, like Process and Rooms
+  return *f;
+}
+
+void ResetFriendsCommon(FriendsRt& fr) {
+  fr.store.Reset();
+  std::lock_guard<std::mutex> l(fr.mu);
+  fr.search_ticket = 0;
+  fr.action_tickets.clear();
+  fr.invite_tickets.clear();
+  fr.lookup_ticket.reset();
+  fr.invite_notify_pending = false;
+  fr.pending_invite_info.reset();
+  fr.pending_invite_room.reset();
+  fr.presence_ctx = 0;
+  fr.mode_ctx = 0;
+  fr.p2p_active = false;
+  fr.last_posted_activity.reset();
+}
+
+}  // namespace
+
+void WireFriendsCallbacks(ClientConfig& config) {
+  config.on_friends_state = [](const wire::FriendsState& st) {
+    FR().store.ApplyState(st, uint64_t(Now()));
+  };
+  config.on_friend_presence = [](const wire::FriendPresencePush& push) {
+    FriendsRt& fr = FR();
+    fr.store.ApplyPresencePush(push, uint64_t(Now()), fr.notices_on.load(std::memory_order_relaxed),
+                               fr.online_notices_on.load(std::memory_order_relaxed));
+  };
+  config.on_friend_event = [](const wire::FriendEventPush& ev) {
+    FriendsRt& fr = FR();
+    fr.store.ApplyEventPush(ev, uint64_t(Now()), fr.notices_on.load(std::memory_order_relaxed));
+  };
+  config.on_friend_invite = [](const wire::FriendInvitePush& inv) {
+    FriendsRt& fr = FR();
+    fr.store.ApplyInvitePush(inv, uint64_t(Now()), fr.notices_on.load(std::memory_order_relaxed));
+  };
+}
+
+void ResetFriendsAtPostSetup() {
+  ResetFriendsCommon(FR());
+}
+
+void ResetFriendsForTest() {
+  FriendsRt& fr = FR();
+  ResetFriendsCommon(fr);
+  fr.notices_on.store(true, std::memory_order_relaxed);
+  fr.online_notices_on.store(true, std::memory_order_relaxed);
+  fr.live_notify_ready.store(false, std::memory_order_release);
+}
+
+void OnRoomJoinedClearInvite(uint64_t sid) {
+  if (sid == 0) return;
+  FriendsRt& fr = FR();
+  fr.store.ClearInvitesForSid(SidBytes(sid));
+  std::lock_guard<std::mutex> l(fr.mu);
+  if (fr.pending_invite_room && fr.pending_invite_room->first == sid) {
+    fr.pending_invite_room.reset();
+  }
+}
+
+void UpdateLocalPresence(bool only_if_already_posted) {
+  Client* c = TheClient();
+  if (!c) return;
+  bool in_rpo_room = false;
+  bool in_rpo_match = false;
+  {
+    Rooms& r = RM();
+    std::lock_guard<std::mutex> l(r.mu);
+    in_rpo_room = (r.sid != 0 && (r.hosting || r.member));
+    in_rpo_match = in_rpo_room && r.in_match;
+  }
+  std::optional<friends::Activity> to_post;
+  {
+    FriendsRt& fr = FR();
+    std::lock_guard<std::mutex> l(fr.mu);
+    const friends::Activity act =
+        friends::ActivityFromContext(fr.presence_ctx, fr.mode_ctx, in_rpo_room, in_rpo_match, fr.p2p_active);
+    if (only_if_already_posted) {
+      if (fr.last_posted_activity.has_value()) {
+        fr.last_posted_activity = act;
+        to_post = act;
+      }
+    } else if (!fr.last_posted_activity || *fr.last_posted_activity != act) {
+      fr.last_posted_activity = act;
+      to_post = act;
+    }
+  }
+  if (to_post) {
+    wire::PresenceSet ps;
+    ps.activity = static_cast<uint8_t>(*to_post);
+    ps.privacy_flags = 0;  // without kPrivacyPersistOptions so server preserves persisted privacy prefs
+    const std::vector<uint8_t> body = wire::Encode(ps);
+    if (!body.empty()) c->Post(wire::kTypePresenceSet, body);
+  }
+}
+
+friends::Snapshot FriendsSnapshot() {
+  return FR().store.ReadSnapshot(uint64_t(Now()));
+}
+
+std::vector<RoomMemberQuickAdd> CurrentRoomNonFriends() {
+  std::vector<RoomMemberQuickAdd> out;
+  const std::optional<wire::Members> members = CurrentMembers();
+  if (!members) return out;
+  const friends::Snapshot snap = FR().store.ReadSnapshot(uint64_t(Now()));
+  const uint32_t self = Number();
+  for (const wire::Member& m : members->members) {
+    if (m.number == 0 || m.number == self) continue;
+    const bool is_friend = std::any_of(snap.friends.begin(), snap.friends.end(),
+                                       [num = m.number](const wire::FriendEntry& f) { return f.number == num; });
+    if (is_friend) continue;
+    uint8_t relation = wire::kFriendRelationNone;
+    if (std::any_of(snap.outgoing.begin(), snap.outgoing.end(),
+                    [num = m.number](const wire::FriendReqEntry& req) { return req.number == num; })) {
+      relation = wire::kFriendRelationOutgoing;
+    } else if (std::any_of(snap.incoming.begin(), snap.incoming.end(),
+                           [num = m.number](const wire::FriendReqEntry& req) { return req.number == num; })) {
+      relation = wire::kFriendRelationIncoming;
+    }
+    out.push_back(RoomMemberQuickAdd{m.number, m.xuid, m.name, relation});
+  }
+  return out;
+}
+
+bool CurrentRoomHasOpenSlot() {
+  if (!Online()) return false;
+  Rooms& r = RM();
+  std::lock_guard<std::mutex> l(r.mu);
+  if (r.sid == 0 || (!r.hosting && !r.member)) return false;
+  const uint32_t filled =
+      (r.members && !r.members->members.empty()) ? uint32_t(r.members->members.size()) : 1u;
+  const uint32_t effective_cap = r.room_cap != 0 ? r.room_cap : uint32_t(wire::kMaxMembers);
+  return filled < effective_cap;
+}
+
+bool InOnlineMatch() {
+  bool in_rpo_room = false;
+  bool r_in_match = false;
+  {
+    Rooms& r = RM();
+    std::lock_guard<std::mutex> l(r.mu);
+    in_rpo_room = (r.sid != 0 && (r.hosting || r.member));
+    r_in_match = r.in_match;
+  }
+  if (!in_rpo_room) return false;
+  if (r_in_match) return true;
+  uint32_t presence_ctx = 0;
+  {
+    FriendsRt& fr = FR();
+    std::lock_guard<std::mutex> l(fr.mu);
+    presence_ctx = fr.presence_ctx;
+  }
+  return presence_ctx == 8u || presence_ctx == 9u || presence_ctx == 10u;
+}
+
+bool IsFriendXuid(uint64_t xuid) {
+  return FR().store.IsFriendXuid(xuid);
+}
+
+void SetFriendNoticePrefs(bool notices_on, bool online_notices_on) {
+  FriendsRt& fr = FR();
+  fr.notices_on.store(notices_on, std::memory_order_relaxed);
+  fr.online_notices_on.store(online_notices_on, std::memory_order_relaxed);
+}
+
+std::string CurrentFriendToast() {
+  return FR().store.CurrentToast(uint64_t(Now()));
+}
+
+void PollFriends() {
+  Client* c = TheClient();
+  if (!c) return;
+  FriendsRt& fr = FR();
+  const uint64_t now_ms = uint64_t(Now());
+
+  // 1. FriendSearch ticket
+  std::optional<wire::FriendSearchResult> search_res;
+  bool search_failed = false;
+  {
+    std::lock_guard<std::mutex> l(fr.mu);
+    if (fr.search_ticket != 0) {
+      uint8_t type = 0;
+      std::vector<uint8_t> body;
+      const Client::Poll p = c->Take(fr.search_ticket, &type, &body);
+      if (p != Client::Poll::kWaiting) {
+        fr.search_ticket = 0;
+        if (p == Client::Poll::kReply && type == wire::kTypeFriendSearchResult) {
+          if (auto decoded = wire::DecodeFriendSearchResult(body)) {
+            search_res = std::move(*decoded);
+          } else {
+            search_failed = true;
+          }
+        } else {
+          search_failed = true;
+        }
+      }
+    }
+  }
+  if (search_res) {
+    fr.store.ApplySearchResult(*search_res);
+  } else if (search_failed) {
+    fr.store.ApplySearchResult(wire::FriendSearchResult{});
+    fr.store.SetNotice("Player search failed", true, now_ms);
+  }
+
+  // 2. FriendAction tickets
+  struct ActionDone {
+    uint8_t op = 0;
+    std::optional<wire::FriendActionResult> res;
+  };
+  std::vector<ActionDone> actions_done;
+  {
+    std::lock_guard<std::mutex> l(fr.mu);
+    for (auto it = fr.action_tickets.begin(); it != fr.action_tickets.end();) {
+      uint8_t type = 0;
+      std::vector<uint8_t> body;
+      const Client::Poll p = c->Take(it->ticket, &type, &body);
+      if (p == Client::Poll::kWaiting) {
+        ++it;
+        continue;
+      }
+      ActionDone done;
+      done.op = it->op;
+      if (p == Client::Poll::kReply && type == wire::kTypeFriendActionResult) {
+        if (auto decoded = wire::DecodeFriendActionResult(body)) {
+          if (decoded->target_number == 0) decoded->target_number = it->target_number;
+          if (decoded->target_name.empty()) decoded->target_name = it->target_name;
+          done.res = std::move(*decoded);
+        }
+      }
+      actions_done.push_back(std::move(done));
+      it = fr.action_tickets.erase(it);
+    }
+  }
+  for (const ActionDone& d : actions_done) {
+    if (d.res) {
+      fr.store.ApplyActionResult(d.op, *d.res, now_ms);
+    } else {
+      fr.store.SetNotice("Friend action failed", true, now_ms);
+    }
+  }
+
+  // 3. FriendInvite tickets
+  struct InviteDone {
+    std::string target_name;
+    std::optional<wire::FriendInviteResult> res;
+  };
+  std::vector<InviteDone> invites_done;
+  {
+    std::lock_guard<std::mutex> l(fr.mu);
+    for (auto it = fr.invite_tickets.begin(); it != fr.invite_tickets.end();) {
+      uint8_t type = 0;
+      std::vector<uint8_t> body;
+      const Client::Poll p = c->Take(it->ticket, &type, &body);
+      if (p == Client::Poll::kWaiting) {
+        ++it;
+        continue;
+      }
+      InviteDone done;
+      done.target_name = std::move(it->target_name);
+      if (p == Client::Poll::kReply && type == wire::kTypeFriendInviteResult) {
+        if (auto decoded = wire::DecodeFriendInviteResult(body)) {
+          done.res = std::move(*decoded);
+        }
+      }
+      invites_done.push_back(std::move(done));
+      it = fr.invite_tickets.erase(it);
+    }
+  }
+  for (const InviteDone& d : invites_done) {
+    if (d.res) {
+      fr.store.ApplyInviteResult(*d.res, d.target_name, now_ms);
+    } else {
+      fr.store.SetNotice("Could not send lobby invite", true, now_ms);
+    }
+  }
+
+  // 4. RoomLookup ticket (invite-join preflight)
+  std::optional<FriendsRt::PendingLookup> lookup_done;
+  std::optional<wire::RoomLookupResult> lookup_res;
+  {
+    std::lock_guard<std::mutex> l(fr.mu);
+    if (fr.lookup_ticket) {
+      uint8_t type = 0;
+      std::vector<uint8_t> body;
+      const Client::Poll p = c->Take(fr.lookup_ticket->ticket, &type, &body);
+      if (p != Client::Poll::kWaiting) {
+        lookup_done = std::move(*fr.lookup_ticket);
+        fr.lookup_ticket.reset();
+        if (p == Client::Poll::kReply && type == wire::kTypeRoomLookupResult) {
+          lookup_res = wire::DecodeRoomLookupResult(body);
+        }
+      }
+    }
+  }
+  if (lookup_done) {
+    const bool valid_ok = lookup_res && lookup_res->status == wire::kRoomLookupStatusOk &&
+                          (lookup_res->flags & wire::kLookupFlagHasRoom) != 0 && lookup_res->room.has_value() &&
+                          SidValue(lookup_res->room->sid) == lookup_done->sid &&
+                          rpo::ValidNumber(lookup_res->room->host_number);
+    if (valid_ok) {
+      // Re-check T0-4 join guards right before arming XN_LIVE_INVITE_ACCEPTED.
+      uint64_t cur_sid = 0;
+      bool in_rpo_room = false;
+      bool r_in_match = false;
+      {
+        Rooms& r = RM();
+        std::lock_guard<std::mutex> l(r.mu);
+        cur_sid = r.sid;
+        in_rpo_room = (r.sid != 0 && (r.hosting || r.member));
+        r_in_match = r.in_match;
+      }
+      const bool carrier_up = CarrierRunning();
+      const wire::RoomEntry& room = *lookup_res->room;
+      const uint64_t inviter =
+          lookup_done->inviter_xuid != 0 ? lookup_done->inviter_xuid : rpo::XuidOf(room.host_number);
+      const std::array<uint8_t, friends::kXInviteInfoSize> info =
+          friends::BuildXInviteInfo(Xuid(), inviter, lookup_done->sid, room.host_number);
+      std::string guard_err;
+      {
+        std::lock_guard<std::mutex> l(fr.mu);
+        const bool in_online_match =
+            in_rpo_room && (r_in_match || fr.presence_ctx == 8u || fr.presence_ctx == 9u || fr.presence_ctx == 10u);
+        if (fr.p2p_active) {
+          guard_err = "Leave your current 1v1 session before joining a DOA ONLINE lobby.";
+        } else if (!carrier_up) {
+          guard_err = "DOA ONLINE is offline.";
+        } else if (cur_sid != 0 && cur_sid == lookup_done->sid) {
+          guard_err = "You are already in this lobby.";
+        } else if (in_online_match) {
+          guard_err = "Finish or leave your current online match before joining another lobby.";
+        } else if (!fr.live_notify_ready.load(std::memory_order_acquire)) {
+          guard_err = "Wait until the game finishes loading to join a lobby.";
+        } else {
+          fr.pending_invite_info = info;
+          fr.pending_invite_room = std::make_pair(lookup_done->sid, room);
+          fr.invite_notify_pending = true;
+        }
+      }
+      if (!guard_err.empty()) {
+        fr.store.SetJoinBusy(false);
+        fr.store.SetNotice(std::move(guard_err), true, now_ms);
+      } else {
+        {
+          Rooms& r = RM();
+          std::lock_guard<std::mutex> l(r.mu);
+          const uint8_t cap = lookup_res->effective_cap != 0 ? lookup_res->effective_cap : room.total;
+          r.listed[lookup_done->sid] = ListedRoom{room.host_number, room.host_rtt_ms, room.qos, cap};
+        }
+        fr.store.ClearInvitesForSid(SidBytes(lookup_done->sid));
+        fr.store.SetJoinBusy(false);
+        if (lookup_done->on_ready_close_menu) lookup_done->on_ready_close_menu();
+      }
+    } else {
+      fr.store.SetJoinBusy(false);
+      std::string err = "Could not join that lobby.";
+      if (lookup_res) {
+        switch (lookup_res->status) {
+          case wire::kRoomLookupStatusNoRoom:
+            err = "That lobby is no longer open.";
+            fr.store.DismissInvite(SidBytes(lookup_done->sid));
+            break;
+          case wire::kRoomLookupStatusFull: {
+            const uint32_t total_filled = uint32_t(lookup_res->filled_pub) + uint32_t(lookup_res->filled_priv);
+            const bool private_only = (lookup_res->flags & wire::kLookupFlagHasInvite) == 0 &&
+                                      total_filled < uint32_t(lookup_res->effective_cap) &&
+                                      lookup_res->filled_priv < lookup_res->priv_slots;
+            err = private_only ? "That lobby has private slots only." : "That lobby is full.";
+            break;
+          }
+          case wire::kRoomLookupStatusInviteOnly:
+            err = "That lobby is invite-only.";
+            break;
+          case wire::kRoomLookupStatusWrongBuild:
+            err = "That lobby is on a different game version.";
+            break;
+          default:
+            break;
+        }
+      }
+      fr.store.SetNotice(std::move(err), true, now_ms);
+    }
+  }
+}
+
+void FriendsSearch(std::string_view prefix) {
+  FriendsRt& fr = FR();
+  const uint64_t now_ms = uint64_t(Now());
+  Client* c = TheClient();
+  if (!c) {
+    fr.store.SetNotice("DOA ONLINE is offline", true, now_ms);
+    return;
+  }
+  const std::vector<uint8_t> body = wire::Encode(wire::FriendSearch{std::string(prefix)});
+  if (body.empty()) {
+    fr.store.SetNotice("Invalid search query", true, now_ms);
+    return;
+  }
+  const uint32_t t = c->Submit(wire::kTypeFriendSearch, body);
+  if (t == 0) {
+    fr.store.SetNotice("Could not search players right now", true, now_ms);
+    return;
+  }
+  fr.store.SetSearchBusy(std::string(prefix));
+  std::lock_guard<std::mutex> l(fr.mu);
+  fr.search_ticket = t;
+}
+
+void FriendsAction(uint8_t op, uint32_t target_number, std::string_view target_name) {
+  FriendsRt& fr = FR();
+  const uint64_t now_ms = uint64_t(Now());
+  Client* c = TheClient();
+  if (!c) {
+    fr.store.SetNotice("DOA ONLINE is offline", true, now_ms);
+    return;
+  }
+  wire::FriendAction req;
+  req.op = op;
+  req.target_number = target_number;
+  req.target_name = std::string(target_name);
+  const std::vector<uint8_t> body = wire::Encode(req);
+  if (body.empty()) {
+    fr.store.SetNotice("Invalid friend request", true, now_ms);
+    return;
+  }
+  const uint32_t t = c->Submit(wire::kTypeFriendAction, body);
+  if (t == 0) {
+    fr.store.SetNotice("Friend action failed", true, now_ms);
+    return;
+  }
+  std::lock_guard<std::mutex> l(fr.mu);
+  fr.action_tickets.push_back(FriendsRt::PendingAction{t, op, target_number, std::string(target_name)});
+}
+
+void FriendsInvite(uint32_t target_number, std::string_view target_name) {
+  FriendsRt& fr = FR();
+  const uint64_t now_ms = uint64_t(Now());
+  Client* c = TheClient();
+  if (!c) {
+    fr.store.SetNotice("DOA ONLINE is offline", true, now_ms);
+    return;
+  }
+  const uint64_t sid = CurrentSid();
+  if (sid == 0) {
+    fr.store.SetNotice("You are not in a DOA ONLINE lobby", true, now_ms);
+    return;
+  }
+  const std::vector<uint8_t> body = wire::Encode(wire::FriendInvite{SidBytes(sid), target_number});
+  if (body.empty()) {
+    fr.store.SetNotice("Could not send lobby invite", true, now_ms);
+    return;
+  }
+  const uint32_t t = c->Submit(wire::kTypeFriendInvite, body);
+  if (t == 0) {
+    fr.store.SetNotice("Could not send lobby invite", true, now_ms);
+    return;
+  }
+  std::lock_guard<std::mutex> l(fr.mu);
+  fr.invite_tickets.push_back(FriendsRt::PendingInvite{t, std::string(target_name)});
+}
+
+void FriendsDismissInvite(uint64_t sid) {
+  FR().store.DismissInvite(SidBytes(sid));
+}
+
+void FriendsSetPrivacy(bool appear_offline, bool invite_only_rooms) {
+  FriendsRt& fr = FR();
+  fr.store.SetPrivacyLocal(appear_offline, invite_only_rooms);
+  Client* c = TheClient();
+  if (!c) return;
+  bool in_rpo_room = false;
+  bool in_rpo_match = false;
+  {
+    Rooms& r = RM();
+    std::lock_guard<std::mutex> l(r.mu);
+    in_rpo_room = (r.sid != 0 && (r.hosting || r.member));
+    in_rpo_match = in_rpo_room && r.in_match;
+  }
+  friends::Activity act = friends::Activity::kMenus;
+  {
+    std::lock_guard<std::mutex> l(fr.mu);
+    act = friends::ActivityFromContext(fr.presence_ctx, fr.mode_ctx, in_rpo_room, in_rpo_match, fr.p2p_active);
+    fr.last_posted_activity = act;
+  }
+  wire::PresenceSet ps;
+  ps.activity = static_cast<uint8_t>(act);
+  ps.privacy_flags = wire::kPrivacyPersistOptions |
+                     (appear_offline ? wire::kPrivacyAppearOffline : uint8_t(0)) |
+                     (invite_only_rooms ? wire::kPrivacyInviteOnlyRooms : uint8_t(0));
+  const std::vector<uint8_t> body = wire::Encode(ps);
+  if (!body.empty()) c->Post(wire::kTypePresenceSet, body);
+}
+
+void FriendsBeginJoin(uint64_t sid, uint64_t inviter_xuid, bool in_p2p_session,
+                      std::function<void()> on_ready_close_menu) {
+  FriendsRt& fr = FR();
+  const uint64_t now_ms = uint64_t(Now());
+
+  // Read room state first (RM().mu alone)
+  uint64_t cur_sid = 0;
+  bool in_rpo_room = false;
+  bool r_in_match = false;
+  {
+    Rooms& r = RM();
+    std::lock_guard<std::mutex> l(r.mu);
+    cur_sid = r.sid;
+    in_rpo_room = (r.sid != 0 && (r.hosting || r.member));
+    r_in_match = r.in_match;
+  }
+
+  // Read local presence/p2p state (FR().mu alone)
+  bool p2p_active = false;
+  uint32_t presence_ctx = 0;
+  bool already_busy = false;
+  {
+    std::lock_guard<std::mutex> l(fr.mu);
+    p2p_active = fr.p2p_active;
+    presence_ctx = fr.presence_ctx;
+    already_busy = fr.lookup_ticket.has_value();
+  }
+
+  if (in_p2p_session || p2p_active) {
+    fr.store.SetNotice("Leave your current 1v1 session before joining a DOA ONLINE lobby.", true, now_ms);
+    return;
+  }
+  Client* c = TheClient();
+  if (!c || !CarrierRunning()) {
+    fr.store.SetNotice("DOA ONLINE is offline.", true, now_ms);
+    return;
+  }
+  if (sid == 0) {
+    fr.store.SetNotice("Invalid lobby.", true, now_ms);
+    return;
+  }
+  if (cur_sid != 0 && cur_sid == sid) {
+    fr.store.SetNotice("You are already in this lobby.", true, now_ms);
+    return;
+  }
+  const bool in_online_match =
+      in_rpo_room && (r_in_match || presence_ctx == 8u || presence_ctx == 9u || presence_ctx == 10u);
+  if (in_online_match) {
+    fr.store.SetNotice("Finish or leave your current online match before joining another lobby.", true, now_ms);
+    return;
+  }
+  if (!fr.live_notify_ready.load(std::memory_order_acquire)) {
+    fr.store.SetNotice("Wait until the game finishes loading to join a lobby.", true, now_ms);
+    return;
+  }
+  if (already_busy) return;
+
+  const std::vector<uint8_t> body = wire::Encode(wire::RoomLookup{SidBytes(sid)});
+  if (body.empty()) {
+    fr.store.SetNotice("Could not check lobby right now.", true, now_ms);
+    return;
+  }
+  const uint32_t t = c->Submit(wire::kTypeRoomLookup, body);
+  if (t == 0) {
+    fr.store.SetNotice("Could not check lobby right now.", true, now_ms);
+    return;
+  }
+  fr.store.SetJoinBusy(true);
+  std::lock_guard<std::mutex> l(fr.mu);
+  fr.lookup_ticket = FriendsRt::PendingLookup{t, sid, inviter_xuid, std::move(on_ready_close_menu)};
+}
+
+void SetLocalPresenceContext(uint32_t context_id, uint32_t value) {
+  if (context_id != 0x00008001u && context_id != 0x00000002u) return;
+  {
+    FriendsRt& fr = FR();
+    std::lock_guard<std::mutex> l(fr.mu);
+    if (context_id == 0x00008001u) {
+      fr.presence_ctx = value;
+    } else {
+      fr.mode_ctx = value;
+    }
+  }
+  UpdateLocalPresence();
+}
+
+void SetP2pSessionActive(bool active) {
+  {
+    FriendsRt& fr = FR();
+    std::lock_guard<std::mutex> l(fr.mu);
+    fr.p2p_active = active;
+  }
+  UpdateLocalPresence();
+}
+
+void SetLiveNotifyReady(bool ready) {
+  FR().live_notify_ready.store(ready, std::memory_order_release);
+}
+
+bool TakeInviteAcceptedNotify() {
+  FriendsRt& fr = FR();
+  std::lock_guard<std::mutex> l(fr.mu);
+  if (!fr.invite_notify_pending) return false;
+  fr.invite_notify_pending = false;
+  return true;
+}
+
+bool TakePendingInviteInfo(std::array<uint8_t, friends::kXInviteInfoSize>* out) {
+  FriendsRt& fr = FR();
+  std::lock_guard<std::mutex> l(fr.mu);
+  if (!fr.pending_invite_info) return false;
+  if (out) *out = *fr.pending_invite_info;
+  fr.pending_invite_info.reset();
+  return true;
+}
+
+bool PeekPendingInviteRoom(uint64_t sid, wire::RoomEntry* out) {
+  FriendsRt& fr = FR();
+  std::lock_guard<std::mutex> l(fr.mu);
+  if (!fr.pending_invite_room || fr.pending_invite_room->first != sid) return false;
+  if (out) *out = fr.pending_invite_room->second;
+  return true;
 }
 
 }  // namespace doa4::rpo::live

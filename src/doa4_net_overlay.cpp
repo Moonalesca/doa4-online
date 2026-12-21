@@ -5,6 +5,7 @@
 #include <imgui.h>
 #include <rex/logging/log_category.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -185,6 +186,27 @@ void NetOverlay::OnDraw(ImGuiIO& io) {
         default:
           break;
       }
+      ImGui::SetWindowFontScale(1.0f);
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+  }
+  if (!content.friend_toast.empty()) {
+    // Friends/presence/invite toast notification: non-interactive rounded box anchored bottom-center
+    // (the arithmetic, host-tested: display::FriendToastLayoutFor).
+    const display::FriendToastLayout layout = display::FriendToastLayoutFor(
+        io.DisplaySize.x, io.DisplaySize.y, ImGui::GetFontSize(), CachedPresentLetterbox());
+    ImGui::SetNextWindowPos(ImVec2(layout.center_x, layout.bottom_y), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+    ImGui::SetNextWindowBgAlpha(0.86f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, layout.rounding);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(layout.pad_x, layout.pad_y));
+    if (ImGui::Begin("##doa4_friend_toast", nullptr, flags)) {
+      ImGui::SetWindowFontScale(layout.font_scale);
+      ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + layout.wrap_w);
+      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.97f, 1.0f, 1.0f));
+      ImGui::TextUnformatted(content.friend_toast.c_str());
+      ImGui::PopStyleColor();
+      ImGui::PopTextWrapPos();
       ImGui::SetWindowFontScale(1.0f);
     }
     ImGui::End();

@@ -23,6 +23,7 @@ struct Content {
   uint8_t ready_mode = 0;
   std::string ready_peer;
   uint8_t ready_secs = 0;
+  std::string friend_toast;        // bottom-center friend/invite toast notification; "" = none
   bool operator==(const Content&) const = default;
 };
 

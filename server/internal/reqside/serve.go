@@ -64,7 +64,7 @@ const (
 	DefaultIdle         = 60 * time.Second
 	DefaultPingAfter    = 20 * time.Second
 	DefaultWriteStall   = 10 * time.Second // ledger R16: one frame write may take this long
-	DefaultJoinerGrace  = 5 * time.Second // ledger R25: covers 1s+2s reconnects without blocking rage-quit eviction
+	DefaultJoinerGrace  = 5 * time.Second  // ledger R25: covers 1s+2s reconnects without blocking rage-quit eviction
 	DefaultExpireEvery  = time.Second      // how often the room table's Expire runs
 
 	// Handshakes in progress and the answer to a refused connection (design
@@ -365,12 +365,21 @@ func (s *Server) rearmExpire() {
 // test can pin that it happens once per ended session.
 func (s *Server) dropPlayer(n uint32) {
 	s.log.Count("player_drops", 1)
-	if sid, ok := s.rooms.RoomOf(n); ok {
+	sid, _, prevMembers, inRoom := s.rooms.MemberRoom(n)
+	if inRoom {
 		s.matches.OnMemberLeft(sid, store.XuidBase+uint64(n))
 	}
-	if sid, removed := s.rooms.DropPlayer(n); removed != 0 {
-		s.matches.OnRoomRemoved(sid, []uint64{store.XuidBase + uint64(n)})
-		s.onRemoved(sid, removed)
+	droppedSid, removed := s.rooms.DropPlayer(n)
+	if removed != 0 {
+		s.matches.OnRoomRemoved(droppedSid, []uint64{store.XuidBase + uint64(n)})
+		s.onRemoved(droppedSid, removed)
+	}
+	if droppedSid != ([8]byte{}) && droppedSid == sid {
+		for _, m := range prevMembers {
+			if m != n {
+				s.pushPresenceIfVisible(m)
+			}
+		}
 	}
 	s.pruneCatalogIfDisconnected(n)
 }
@@ -773,6 +782,7 @@ func (s *Server) readLoop(c *conn) {
 // leaves its room now (ledger R25), before this session's first request.
 func (s *Server) register(c *conn) bool {
 	n := c.sess.Player.Number
+	priv, _ := s.st.Privacy(n)
 	c.playtimeMu.Lock()
 	c.lastPlaytimeFlush = s.now()
 	c.playtimeMu.Unlock()
@@ -781,6 +791,8 @@ func (s *Server) register(c *conn) bool {
 		s.mu.Unlock()
 		return false
 	}
+	c.appearOffline = priv.AppearOffline
+	c.roomJoinPolicy = priv.RoomJoinPolicy
 	p := s.players[n]
 	if p == nil {
 		p = &player{}
@@ -795,6 +807,9 @@ func (s *Server) register(c *conn) bool {
 	s.tmu.Unlock()
 	if replaced {
 		s.dropPlayer(n)
+	}
+	if !priv.AppearOffline || c.sess.Renamed {
+		s.pushPresenceToFriends(n)
 	}
 	return true
 }
@@ -825,6 +840,7 @@ func (s *Server) ended(c *conn) {
 	s.mu.Lock()
 	p := s.players[n]
 	cur := p != nil && p.cur == c
+	wasAppearOffline := c.appearOffline
 	var gen uint64
 	if cur {
 		p.cur = nil
@@ -836,6 +852,9 @@ func (s *Server) ended(c *conn) {
 	if cur {
 		if sid, ok := s.rooms.RoomOf(n); ok {
 			s.matches.OnMemberLeft(sid, c.sess.Player.Xuid)
+		}
+		if !closed && !wasAppearOffline {
+			s.pushPresenceToFriends(n)
 		}
 	}
 	if cur && replaced {
@@ -872,18 +891,22 @@ type sentCatalogKey struct {
 }
 
 type conn struct {
-	srv          *Server
-	nc           net.Conn // the guarded connection
-	addr         string   // source address key (connection and room limits; never logged)
-	hsOpen       bool     // counted in the handshakes in progress (under srv.mu)
-	sess         *Session // set by the reader before the writer starts
-	bucket       *limits.Bucket
-	out          chan outItem
-	dead         chan struct{}
-	once         sync.Once
-	lastRecv     atomic.Int64              // UnixNano on the server's clock of the last client frame
-	pingFor      atomic.Int64              // the lastRecv the server's PING was sent for
-	sentCatalogs map[sentCatalogKey]uint64 // guarded by srv.mu
+	srv            *Server
+	nc             net.Conn // the guarded connection
+	addr           string   // source address key (connection and room limits; never logged)
+	hsOpen         bool     // counted in the handshakes in progress (under srv.mu)
+	sess           *Session // set by the reader before the writer starts
+	bucket         *limits.Bucket
+	out            chan outItem
+	dead           chan struct{}
+	once           sync.Once
+	lastRecv       atomic.Int64              // UnixNano on the server's clock of the last client frame
+	pingFor        atomic.Int64              // the lastRecv the server's PING was sent for
+	sentCatalogs   map[sentCatalogKey]uint64 // guarded by srv.mu
+	friendsSynced  bool                      // guarded by srv.mu; true after FRIENDS_SYNC (80)
+	activity       uint8                     // guarded by srv.mu
+	appearOffline  bool                      // guarded by srv.mu; initialized from store.Privacy on register
+	roomJoinPolicy uint8                     // guarded by srv.mu; 0=Open, 1=InviteOnly
 
 	idleMu   sync.Mutex
 	idleStop func() bool
@@ -1110,6 +1133,18 @@ func parseRequest(f wire.Frame) error {
 		_, err = wire.UnmarshalEconomyMilestone(f.Body)
 	case wire.TypeEconomyEquip:
 		_, err = wire.UnmarshalEconomyEquip(f.Body)
+	case wire.TypeFriendsSync:
+		_, err = wire.UnmarshalFriendsSync(f.Body)
+	case wire.TypeFriendSearch:
+		_, err = wire.UnmarshalFriendSearch(f.Body)
+	case wire.TypeFriendAction:
+		_, err = wire.UnmarshalFriendAction(f.Body)
+	case wire.TypePresenceSet:
+		_, err = wire.UnmarshalPresenceSet(f.Body)
+	case wire.TypeFriendInvite:
+		_, err = wire.UnmarshalFriendInvite(f.Body)
+	case wire.TypeRoomLookup:
+		_, err = wire.UnmarshalRoomLookup(f.Body)
 	default:
 		err = errNotRequest
 	}
@@ -1153,6 +1188,8 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		if st != rooms.StatusDone {
 			tok = [16]byte{}
 			s.log.Count("room_create_refused_"+why, 1) // R205 (2), review S4: a count, no address
+		} else {
+			s.pushPresenceIfVisible(n)
 		}
 		return s.replyHeld(c, wire.TypeRoomCreated, wire.RoomCreated{Req: f.Seq, Status: st, Token: tok})
 
@@ -1179,17 +1216,28 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 			}
 			s.mu.Unlock()
 		}
+		var members []uint32
 		if st != rooms.StatusDone {
 			tok = [16]byte{}
 			s.log.Count("room_join_refused_"+joinRefusal(st), 1) // review S4: by the status sent
+		} else {
+			_, _, members, _ = s.rooms.MemberRoom(n)
+			s.pushPresenceForRoomMembersExcept(members, n)
 		}
-		return s.reply(c, wire.TypeRoomJoined, wire.RoomJoined{Req: f.Seq, Status: st, Token: tok})
+		if !s.reply(c, wire.TypeRoomJoined, wire.RoomJoined{Req: f.Seq, Status: st, Token: tok}) {
+			return false
+		}
+		if len(members) > 0 {
+			s.pushRoomMembersPresenceToViewer(members, n)
+		}
+		return true
 
 	case wire.TypeRoomLeave:
 		m, err := wire.UnmarshalRoomLeave(f.Body)
 		if !s.okBody(err) {
 			return false
 		}
+		_, _, prevMembers, _ := s.rooms.MemberRoom(n)
 		st, left, removed := s.rooms.LeaveMember(n, m.Sid)
 		if left {
 			s.matches.OnMemberLeft(m.Sid, c.sess.Player.Xuid)
@@ -1201,13 +1249,23 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		if st == rooms.StatusDone && !s.rooms.InAnyRoom(n) {
 			s.clearSentCatalogs(c)
 		}
-		return s.ack(c, f.Seq, st)
+		if left {
+			s.pushPresenceForRoomMembersExcept(prevMembers, n)
+		}
+		if !s.ack(c, f.Seq, st) {
+			return false
+		}
+		if left {
+			s.pushRoomMembersPresenceToViewer(prevMembers, n)
+		}
+		return true
 
 	case wire.TypeRoomDelete:
 		m, err := wire.UnmarshalRoomDelete(f.Body)
 		if !s.okBody(err) {
 			return false
 		}
+		_, _, prevMembers, _ := s.rooms.MemberRoom(n)
 		st, gone, removed := s.rooms.Delete(n, m.Sid)
 		if st == rooms.StatusDone {
 			s.matches.OnMemberLeft(m.Sid, c.sess.Player.Xuid)
@@ -1223,21 +1281,54 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 			s.onRemoved(m.Sid, removed)
 		}
 		s.onGone(gone, false)
-		return s.ack(c, f.Seq, st)
+		if st == rooms.StatusDone {
+			s.pushPresenceForRoomMembersExcept(prevMembers, n)
+		}
+		if !s.ack(c, f.Seq, st) {
+			return false
+		}
+		if st == rooms.StatusDone {
+			s.pushRoomMembersPresenceToViewer(prevMembers, n)
+		}
+		return true
 
 	case wire.TypeRoomStart:
 		m, err := wire.UnmarshalRoomStart(f.Body)
 		if !s.okBody(err) {
 			return false
 		}
-		return s.ack(c, f.Seq, s.rooms.Start(n, m.Sid))
+		st := s.rooms.Start(n, m.Sid)
+		var members []uint32
+		if st == rooms.StatusDone {
+			_, _, members, _ = s.rooms.MemberRoom(n)
+			s.pushPresenceForRoomMembersExcept(members, n)
+		}
+		if !s.ack(c, f.Seq, st) {
+			return false
+		}
+		if len(members) > 0 {
+			s.pushRoomMembersPresenceToViewer(members, n)
+		}
+		return true
 
 	case wire.TypeRoomEnd:
 		m, err := wire.UnmarshalRoomEnd(f.Body)
 		if !s.okBody(err) {
 			return false
 		}
-		return s.ack(c, f.Seq, s.rooms.End(n, m.Sid))
+		st := s.rooms.End(n, m.Sid)
+		var members []uint32
+		if st == rooms.StatusDone {
+			_, _, members, _ = s.rooms.MemberRoom(n)
+			s.pushPresenceForRoomMembersExcept(members, n)
+		}
+		if !s.ack(c, f.Seq, st) {
+			return false
+		}
+		if len(members) > 0 {
+			s.pushRoomMembersPresenceToViewer(members, n)
+		}
+		return true
 
 	case wire.TypeRoomHeartbeat:
 		m, err := wire.UnmarshalRoomHeartbeat(f.Body)
@@ -1277,13 +1368,22 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 			return false
 		}
 		tok, st, why := s.rooms.ClaimWhy(c.member(), c.addr, m.Sid, m.PublicSlots, m.PrivateSlots, m.Record, m.Qos)
+		var members []uint32
 		if st != rooms.StatusDone {
 			tok = [16]byte{}
 			s.log.Count("room_claim_refused_"+why, 1)
 		} else {
 			s.log.Count("room_claims", 1)
+			_, _, members, _ = s.rooms.MemberRoom(n)
+			s.pushPresenceForRoomMembersExcept(members, n)
 		}
-		return s.replyHeld(c, wire.TypeRoomCreated, wire.RoomCreated{Req: f.Seq, Status: st, Token: tok})
+		if !s.replyHeld(c, wire.TypeRoomCreated, wire.RoomCreated{Req: f.Seq, Status: st, Token: tok}) {
+			return false
+		}
+		if len(members) > 0 {
+			s.pushRoomMembersPresenceToViewer(members, n)
+		}
+		return true
 
 	case wire.TypeStatsWrite:
 		m, err := wire.UnmarshalStatsWrite(f.Body)
@@ -1539,6 +1639,24 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 			return false
 		}
 		return s.ack(c, f.Seq, status)
+
+	case wire.TypeFriendsSync:
+		return s.handleFriendsSync(c, f)
+
+	case wire.TypeFriendSearch:
+		return s.handleFriendSearch(c, f)
+
+	case wire.TypeFriendAction:
+		return s.handleFriendAction(c, f)
+
+	case wire.TypePresenceSet:
+		return s.handlePresenceSet(c, f)
+
+	case wire.TypeFriendInvite:
+		return s.handleFriendInvite(c, f)
+
+	case wire.TypeRoomLookup:
+		return s.handleRoomLookup(c, f)
 	}
 	s.log.Count("tcp_bad_frames", 1) // a type a client never sends
 	return false
@@ -1979,6 +2097,29 @@ func (s *Server) expireTick() {
 	res := s.rooms.Expire()
 	s.onEvictedHosts(res.EvictedHosts)
 	s.onGone(res.Gone, true)
+	if len(res.EvictedHosts) > 0 || len(res.Gone) > 0 {
+		seen := make(map[uint32]struct{}, len(res.EvictedHosts)+len(res.Gone))
+		pushOnce := func(num uint32) {
+			if _, ok := seen[num]; ok {
+				return
+			}
+			seen[num] = struct{}{}
+			s.pushPresenceIfVisible(num)
+		}
+		for _, eh := range res.EvictedHosts {
+			pushOnce(eh.Number)
+			if xuids, ok := s.rooms.MemberXuids(eh.Sid); ok {
+				for _, x := range xuids {
+					if x > store.XuidBase {
+						pushOnce(uint32(x - store.XuidBase))
+					}
+				}
+			}
+		}
+		for _, g := range res.Gone {
+			pushOnce(g.Number)
+		}
+	}
 	for _, set := range s.matches.Tick(s.now()) {
 		s.applyAndPushSettlement(set)
 	}

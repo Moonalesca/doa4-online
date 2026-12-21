@@ -70,6 +70,11 @@ func (m omap) MarshalJSON() ([]byte, error) {
 func toFields(t testing.TB, v reflect.Value) any {
 	t.Helper()
 	switch v.Kind() {
+	case reflect.Pointer:
+		if v.IsNil() {
+			return nil
+		}
+		return toFields(t, v.Elem())
 	case reflect.Struct:
 		m := omap{}
 		for i := 0; i < v.NumField(); i++ {
