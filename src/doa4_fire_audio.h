@@ -20,6 +20,11 @@
 // attenuation factor for matching cues only, then restores the exact original big-endian float bits
 // afterward so fades, rollback snapshots, and persistent guest memory remain bit-for-bit untouched.
 //
+// Attenuation is skipped in Story Mode (0x83035CC0 == 3) and during Story/RTM cutscenes
+// (0x83036A30 != 0) so Story Mode keeps 100% original retail audio levels, while non-Story modes
+// using the burning stage variants (Offline/Online Versus, Stage Select preview, Sparring, Team
+// Battle, Watch, etc.) get the attenuated levels.
+//
 // Header-only, no SDK dependencies; host-tested by tests/host/fire_audio_host_test.cpp.
 #pragma once
 
@@ -48,6 +53,11 @@ inline constexpr uint32_t kCueHeliportHeliLast = 0x30250023u;      // hel_heli3_
 //   - Tritower Heliport Burning/Inferno (fire, explosions, heli): 50% reduced (0.50x = -6.021 dB)
 inline constexpr float kGreatHallFireGainScale = 0.87f;
 inline constexpr float kHeliportFireGainScale = 0.50f;
+
+// Active game mode and Story/RTM cutscene flags (matches doa4_stage_tiers_hooks.cpp).
+inline constexpr uint32_t kGameModeAddr = 0x83035CC0u;   // u8: g_fight_GameMode_2 (3 = Story)
+inline constexpr uint32_t kRtmActiveAddr = 0x83036A30u;  // u8: g_script_Vm.active (1 = Story cutscene / RTM active)
+inline constexpr uint8_t kGameModeStory = 3u;
 
 // Guest address bounds and verified SndEngine / SndVoiceBank / SndVoiceNode offsets
 // (matches doa4_audio_guard_hooks.cpp and generated sub_827723A0 / sub_8277AAD8).
@@ -84,6 +94,26 @@ constexpr float FireStageNoiseGainScale(uint32_t cue_id) noexcept {
 
 constexpr bool IsFireStageNoiseCue(uint32_t cue_id) noexcept {
   return FireStageNoiseGainScale(cue_id) != 1.0f;
+}
+
+// Preserve original retail audio levels in Story Mode (mode == 3) and Story/RTM cutscenes
+// (0x83036A30 != 0); attenuate in all other modes (Versus offline/online, Stage Select preview,
+// Sparring, Team Battle, Watch, etc.).
+constexpr bool ShouldAttenuateForMode(uint8_t game_mode, uint8_t rtm_active) noexcept {
+  return game_mode != kGameModeStory && rtm_active == 0u;
+}
+
+inline bool ShouldAttenuateGuestAt(const uint8_t* base, uint32_t game_mode_addr, uint32_t rtm_active_addr,
+                                   uint64_t guest_limit = kGuestFlatEnd) noexcept {
+  if (!base) return false;
+  if (uint64_t(game_mode_addr) + 1u > guest_limit || uint64_t(rtm_active_addr) + 1u > guest_limit) {
+    return false;
+  }
+  return ShouldAttenuateForMode(base[game_mode_addr], base[rtm_active_addr]);
+}
+
+inline bool ShouldAttenuateGuest(const uint8_t* base, uint64_t guest_limit = kGuestFlatEnd) noexcept {
+  return ShouldAttenuateGuestAt(base, kGameModeAddr, kRtmActiveAddr, guest_limit);
 }
 
 namespace detail {
