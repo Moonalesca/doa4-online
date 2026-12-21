@@ -265,6 +265,12 @@ static void Pure(const fs::path& root) {
     CHECK(!live::LiftedFor(Mode::kOff, false, none));
     // release plan Task 3 (DV3, LobbyAllowedAfterRefusedStart): no start blocks the lobby-code lobby any more
     CHECK(!live::BlocksLobby(on) && !live::BlocksLobby(off) && !live::BlocksLobby(refused) && !live::BlocksLobby(none));
+    // BindRemappedFor: DOA4_RP=on always remaps; DOA4_RP=online remaps once the start answers; off/log never do.
+    CHECK(!live::BindRemappedFor(false, false, none) && !live::BindRemappedFor(false, false, on));
+    CHECK(!live::BindRemappedFor(false, true, on));
+    CHECK(live::BindRemappedFor(true, false, none) && live::BindRemappedFor(true, false, refused));
+    CHECK(live::BindRemappedFor(true, true, on) && live::BindRemappedFor(true, true, off));
+    CHECK(!live::BindRemappedFor(true, true, refused) && !live::BindRemappedFor(true, true, none));
   }
   {  // the hooks: user 0 only; 2 online, 1 offline; nothing from a start that does not answer
     const std::optional<Start> none, on = Start::kOnline, off = Start::kOffline, refused = Start::kRefusedToStart;
