@@ -6100,6 +6100,496 @@ void CaseBindEnablesDoa2uEyelashAlphaBlend() {
   if (g_failures) DumpLog();
 }
 
+// Kasumi DOA2U C14 (kas15/35/55/75) white dress under sheer corset: DOA2U's kas15.cat opcode-3 override set
+// amb=[0.5, 0.5, 0.7], spc=[0.32, 0.326, 0.826], pow=20, and the importer halved only diffuse ([0.7, 0.75, 0.75]),
+// turning the white dress strongly blue in DOA4. Verify bind-time neutralization hits only the exact signature and
+// leaves unrelated submeshes and unregistered retail models untouched.
+void CaseBindNeutralizesKasumiC14WhiteDressMaterial() {
+  uint8_t* base = Guest();
+  constexpr uint32_t kRes1 = kResource;
+  constexpr uint32_t kRes2 = kResource2;
+  constexpr uint32_t kModel1 = kModel;
+  constexpr uint32_t kModelRetail = kModelB;
+
+  auto put_f32 = [&](uint32_t addr, float v) { Put32(addr, std::bit_cast<uint32_t>(v)); };
+  auto get_f32 = [&](uint32_t addr) { return std::bit_cast<float>(REX_LOAD_U32(addr)); };
+
+  struct Built {
+    uint32_t mat_addrs[2]{};
+    Hash hash{};
+  };
+  auto build_xpr = [&](uint32_t res) -> Built {
+    Built out{};
+    std::memset(base + res, 0, kModelBytes);
+    Put32(res + 0, 0x58505232u);
+    Put32(res + 4, 0xE00u);
+    Put32(res + 8, kModelBytes - 12u - 0xE00u);
+    Put32(res + 12, 3u);
+    constexpr uint32_t kUser0Off = 0x100u, kUser1Off = 0x200u, kUser2Off = 0x900u;
+    Put32(res + 16, 0x55534552u); Put32(res + 20, kUser0Off); Put32(res + 24, 0x100u);
+    Put32(res + 32, 0x55534552u); Put32(res + 36, kUser1Off); Put32(res + 40, 0x700u);
+    Put32(res + 48, 0x55534552u); Put32(res + 52, kUser2Off); Put32(res + 56, 0x400u);
+
+    const uint32_t user1 = res + kUser1Off + 12u;
+    const uint32_t user2 = res + kUser2Off + 12u;
+    const uint32_t geo_tbl = user1 + 0x40u;
+    const uint32_t info_tbl = user2 + 0x40u;
+    Put32(user1 + 20, 1u); Put32(user1 + 32, geo_tbl);
+    Put32(user2 + 20, 1u); Put32(user2 + 32, info_tbl);
+
+    const uint32_t geo = geo_tbl + 0x20u;
+    const uint32_t info = info_tbl + 0x20u;
+    Put32(geo_tbl, geo); Put32(info_tbl, info);
+    const uint32_t sub_tbl = geo + 0x40u;
+    const uint32_t isub_tbl = info + 0x80u;
+    Put32(geo + 20, 2u); Put32(geo + 32, sub_tbl);
+    Put32(info + 20, 2u); Put32(info + 32, isub_tbl);
+    Put32(info + 0x4cu, 2u);
+
+    const float mats[2][13] = {
+        {0.5f, 0.5f, 0.7f, 0.0f, 0.7f, 0.75f, 0.75f, 0.0f, 0.32f, 0.326f, 0.826f, 0.0f, 20.0f},  // kas15 white dress
+        {0.5f, 0.5f, 0.5f, 0.0f, 0.8f, 0.80f, 0.80f, 0.0f, 0.20f, 0.200f, 0.200f, 0.0f, 32.0f},  // unrelated cloth
+    };
+    for (uint32_t si = 0; si < 2u; ++si) {
+      const uint32_t sub = sub_tbl + 0x20u + si * 0x100u;
+      const uint32_t mat = sub + 0x80u;
+      const uint32_t isub = isub_tbl + 0x20u + si * 0x20u;
+      out.mat_addrs[si] = mat;
+      Put32(sub_tbl + si * 4u, sub);
+      Put32(isub_tbl + si * 4u, isub);
+      Put32(sub + 0x20u, mat - sub);  // self-relative offset matching sub_827831A0
+      Put32(isub + 8u, 2u);
+      for (uint32_t k = 0; k < 13u; ++k) put_f32(mat + k * 4u, mats[si][k]);
+    }
+    out.hash = doa4::Sha256(std::span<const uint8_t>(base + res, kModelBytes));
+    return out;
+  };
+
+  const Built x1 = build_xpr(kRes1);
+  const Built x2 = build_xpr(kRes2);
+  base[kRes2 + 0x180u] = 0x3Cu;
+
+  Scratch s("kas15_dress_mat");
+  bool threw = false;
+  const auto res = InstallNoThrow({EyePackage(s, "kas15", x1.hash, nullptr)}, &threw);
+  CHECK(!threw && res.loaded == 1);
+
+  Put32(kModel1, kRes1);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModel1, kRes1);
+    ctx.r3.u64 = 1;
+  }
+  // sub 0 neutralized to clean white cloth
+  CHECK(std::fabs(get_f32(x1.mat_addrs[0] + 0x00u) - 0.90f) < 1e-5f);
+  CHECK(std::fabs(get_f32(x1.mat_addrs[0] + 0x04u) - 0.90f) < 1e-5f);
+  CHECK(std::fabs(get_f32(x1.mat_addrs[0] + 0x08u) - 0.90f) < 1e-5f);
+  CHECK(std::fabs(get_f32(x1.mat_addrs[0] + 0x10u) - 0.65f) < 1e-5f);
+  CHECK(std::fabs(get_f32(x1.mat_addrs[0] + 0x14u) - 0.65f) < 1e-5f);
+  CHECK(std::fabs(get_f32(x1.mat_addrs[0] + 0x18u) - 0.65f) < 1e-5f);
+  CHECK(std::fabs(get_f32(x1.mat_addrs[0] + 0x20u) - 0.18f) < 1e-5f);
+  CHECK(std::fabs(get_f32(x1.mat_addrs[0] + 0x24u) - 0.18f) < 1e-5f);
+  CHECK(std::fabs(get_f32(x1.mat_addrs[0] + 0x28u) - 0.18f) < 1e-5f);
+  CHECK(std::fabs(get_f32(x1.mat_addrs[0] + 0x30u) - 20.0f) < 1e-5f);
+  // sub 1 untouched
+  CHECK(std::fabs(get_f32(x1.mat_addrs[1] + 0x08u) - 0.50f) < 1e-5f);
+  CHECK(std::fabs(get_f32(x1.mat_addrs[1] + 0x28u) - 0.20f) < 1e-5f);
+
+  // Simulate sub_823550C8 -> sub_823710B8 -> sub_823712B8 restoring kas15-body.cat's blue material on sub 0,
+  // then verify source_model_init_hook re-neutralizes it (even with no eye morphs present).
+  const float cat_restore[13] = {0.5f, 0.5f, 0.7f, 0.0f, 0.7f, 0.75f, 0.75f, 0.0f, 0.32f, 0.326f, 0.826f, 0.0f, 20.0f};
+  for (uint32_t k = 0; k < 13u; ++k) put_f32(x1.mat_addrs[0] + k * 4u, cat_restore[k]);
+  {
+    PPCContext ctx{};
+    doa4::source_model_init_hook(ctx, base, 0u);
+  }
+  CHECK(std::fabs(get_f32(x1.mat_addrs[0] + 0x08u) - 0.90f) < 1e-5f);
+  CHECK(std::fabs(get_f32(x1.mat_addrs[0] + 0x10u) - 0.65f) < 1e-5f);
+  CHECK(std::fabs(get_f32(x1.mat_addrs[0] + 0x28u) - 0.18f) < 1e-5f);
+
+  // Unregistered retail model untouched
+  Put32(kModelRetail, kRes2);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModelRetail, kRes2);
+    ctx.r3.u64 = 1;
+  }
+  CHECK(std::fabs(get_f32(x2.mat_addrs[0] + 0x08u) - 0.70f) < 1e-5f);
+  CHECK(std::fabs(get_f32(x2.mat_addrs[0] + 0x28u) - 0.826f) < 1e-5f);
+
+  if (g_failures) DumpLog();
+}
+
+// Paired two-layer DOA2U hair (MAIN zwrite=1 + ALT zwrite=0, identical sort center and textures):
+// 1. Bind raises MAIN's ALPHAREF from 2 to 192 while leaving ALT (zwrite=0) and unpaired sheer cloth at 2.
+// 2. AdjustPass8SortKeys keeps paired hair drawing after the same fighter's nearby body Pass-8 sheer cloth
+//    (within 0.35 m) without disturbing stage objects, another fighter, or far-forward body limbs.
+void CaseBindRaisesPairedHairAlphaRefAndOrdersPass8() {
+  uint8_t* base = Guest();
+  constexpr uint32_t kRes1 = kResource;
+  constexpr uint32_t kModel1 = kModel;
+
+  auto put_f32 = [&](uint32_t addr, float v) { Put32(addr, std::bit_cast<uint32_t>(v)); };
+  auto bswap32 = [](uint32_t v) -> uint32_t {
+    return ((v & 0x000000FFu) << 24) | ((v & 0x0000FF00u) << 8) | ((v & 0x00FF0000u) >> 8) |
+           ((v & 0xFF000000u) >> 24);
+  };
+
+  std::memset(base + kRes1, 0, kModelBytes);
+  Put32(kRes1 + 0, 0x58505232u);
+  Put32(kRes1 + 4, 0xE00u);
+  Put32(kRes1 + 8, kModelBytes - 12u - 0xE00u);
+  Put32(kRes1 + 12, 3u);
+  constexpr uint32_t kUser0Off = 0x100u, kUser1Off = 0x200u, kUser2Off = 0x900u;
+  Put32(kRes1 + 16, 0x55534552u); Put32(kRes1 + 20, kUser0Off); Put32(kRes1 + 24, 0x100u);
+  Put32(kRes1 + 32, 0x55534552u); Put32(kRes1 + 36, kUser1Off); Put32(kRes1 + 40, 0x700u);
+  Put32(kRes1 + 48, 0x55534552u); Put32(kRes1 + 52, kUser2Off); Put32(kRes1 + 56, 0x600u);
+
+  const uint32_t user1 = kRes1 + kUser1Off + 12u;
+  const uint32_t user2 = kRes1 + kUser2Off + 12u;
+  const uint32_t geo_tbl = user1 + 0x40u;
+  const uint32_t info_tbl = user2 + 0x40u;
+  Put32(user1 + 20, 3u); Put32(user1 + 32, geo_tbl);
+  Put32(user2 + 20, 3u); Put32(user2 + 32, info_tbl);
+
+  struct SubItem { uint32_t tex, zwrite, blend, pass_class; };
+  struct ObjSpec {
+    float cx, cy, cz;
+    std::vector<SubItem> subs;
+  };
+  const std::vector<ObjSpec> specs = {
+      // OBJ 0: route-5 eyelash (bl=0, pc=2) alongside paired hair MAIN (bl=1, pc=8, zw=1) — matches kas00/kas15!
+      {0.0f, -0.0425f, 0.0293f, {{7u, 1u, 0u, 2u}, {9u, 1u, 1u, 8u}, {11u, 1u, 1u, 8u}}},
+      {0.0f, -0.0425f, 0.0293f, {{9u, 0u, 1u, 8u}, {11u, 0u, 1u, 8u}}},  // OBJ 1: paired hair ALT
+      {0.0f,  0.0193f, 0.0076f, {{30u, 1u, 1u, 8u}}},                     // OBJ 2: unpaired sheer corset
+  };
+  uint32_t sub_addrs[3][3]{};
+  uint32_t info_addrs[3]{};
+  uint32_t geo_cur = geo_tbl + 0x20u;
+  uint32_t info_cur = info_tbl + 0x20u;
+  for (uint32_t oi = 0; oi < 3u; ++oi) {
+    const uint32_t geo = geo_cur, info = info_cur;
+    info_addrs[oi] = info;
+    Put32(geo_tbl + oi * 4u, geo);
+    Put32(info_tbl + oi * 4u, info);
+    const uint32_t n = uint32_t(specs[oi].subs.size());
+    const uint32_t sub_tbl = geo + 0x40u;
+    const uint32_t isub_tbl = info + 0x80u;
+    Put32(geo + 20, n); Put32(geo + 32, sub_tbl);
+    Put32(info + 20, n); Put32(info + 32, isub_tbl);
+    Put32(info + 0x4cu, oi == 0u ? 0xAu : 8u);
+    put_f32(info + 0x60u, specs[oi].cx);
+    put_f32(info + 0x64u, specs[oi].cy);
+    put_f32(info + 0x68u, specs[oi].cz);
+    uint32_t sub_cur = sub_tbl + 0x10u;
+    uint32_t isub_cur = isub_tbl + 0x10u;
+    for (uint32_t si = 0; si < n; ++si) {
+      const auto& s_item = specs[oi].subs[si];
+      sub_addrs[oi][si] = sub_cur;
+      Put32(sub_tbl + si * 4u, sub_cur);
+      Put32(isub_tbl + si * 4u, isub_cur);
+      Put32(sub_cur + 0x1cu, 0x80u);               // self-relative texture block offset
+      Put32(sub_cur + 0x80u + 8u, s_item.tex);     // texture index
+      Put32(sub_cur + 0x50u, s_item.blend);        // blend
+      Put32(sub_cur + 0x54u, 6u);                  // SRCALPHA
+      Put32(sub_cur + 0x58u, 7u);                  // INVSRCALPHA
+      Put32(sub_cur + 0x5cu, 0u);                  // ADD
+      Put32(sub_cur + 0x60u, 1u);                  // alphatest
+      Put32(sub_cur + 0x64u, 2u);                  // alpharef=2
+      Put32(sub_cur + 0x68u, s_item.zwrite);       // zwrite
+      Put32(sub_cur + 0x6cu, 0u);                  // cull=0
+      Put32(isub_cur + 8u, s_item.pass_class);     // pass_class
+      sub_cur += 0x90u;
+      isub_cur += 0x18u;
+    }
+    geo_cur = sub_cur + 0x10u;
+    info_cur = isub_cur + 0x10u;
+  }
+
+  const Hash hash = doa4::Sha256(std::span<const uint8_t>(base + kRes1, kModelBytes));
+  Scratch s("paired_hair_pass8");
+  bool threw = false;
+  const auto res = InstallNoThrow({EyePackage(s, "kas15", hash, nullptr)}, &threw);
+  CHECK(!threw && res.loaded == 1);
+
+  Put32(kModel1, kRes1);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModel1, kRes1);
+    ctx.r3.u64 = 1;
+  }
+
+  // 1) Eyelash on OBJ 0 sub 0 gets blend=1 + pass 8 while keeping ALPHAREF=2; paired MAIN hair (subs 1,2)
+  //    gets ALPHAREF=192; ALT (OBJ 1) and unpaired sheer corset (OBJ 2) stay at ALPHAREF=2.
+  CHECK(REX_LOAD_U32(sub_addrs[0][0] + 0x50u) == 1u);
+  CHECK(REX_LOAD_U32(sub_addrs[0][0] + 0x64u) == 2u);
+  CHECK(REX_LOAD_U32(sub_addrs[0][1] + 0x64u) == 192u);
+  CHECK(REX_LOAD_U32(sub_addrs[0][2] + 0x64u) == 192u);
+  CHECK(REX_LOAD_U32(sub_addrs[0][1] + 0x68u) == 1u);
+  CHECK(REX_LOAD_U32(sub_addrs[1][0] + 0x64u) == 2u);
+  CHECK(REX_LOAD_U32(sub_addrs[1][1] + 0x64u) == 2u);
+  CHECK(REX_LOAD_U32(sub_addrs[1][0] + 0x68u) == 0u);
+  CHECK(REX_LOAD_U32(sub_addrs[2][0] + 0x64u) == 2u);
+
+  // 2) Pass-8 sort adjustment: construct fake Pass-8 draw entries in committed scratch guest memory.
+  uint32_t cur = 0x00590000u;
+  auto make_entry = [&](uint32_t obj_info, uint32_t light_ctx, bool is_stage) -> uint32_t {
+    const uint32_t entry = cur; cur += 0x20u;
+    const uint32_t p8_node = cur; cur += 0x20u;
+    const uint32_t f_node = cur; cur += 0x20u;
+    Put32(entry + 4u, 0x82783050u);
+    Put32(entry + 8u, p8_node);
+    Put32(p8_node + 0u, 0x822BB100u);
+    Put32(p8_node + 4u, is_stage ? 0u : f_node);
+    Put32(p8_node + 8u, obj_info);
+    Put32(p8_node + 12u, 8u);
+    if (!is_stage) {
+      Put32(f_node + 0u, 0x821FF770u);
+      Put32(f_node + 4u, 0u);
+      Put32(f_node + 16u, light_ctx);
+    }
+    return entry;
+  };
+  const uint32_t e_stage_bg = make_entry(0x00600000u, 0u, true);
+  const uint32_t e_hair_main = make_entry(info_addrs[0], 0x11110000u, false);
+  const uint32_t e_hair_alt = make_entry(info_addrs[1], 0x11110000u, false);
+  const uint32_t e_body_corset = make_entry(info_addrs[2], 0x11110000u, false);
+  const uint32_t e_p2_body = make_entry(info_addrs[2], 0x22220000u, false);
+  const uint32_t e_stage_fg = make_entry(0x00600100u, 0u, true);
+
+  std::vector<std::pair<float, uint32_t>> items = {
+      {5.00f, bswap32(e_stage_bg)},
+      {3.05f, bswap32(e_hair_main)},
+      {3.05f, bswap32(e_hair_alt)},
+      {2.95f, bswap32(e_body_corset)},
+      {2.90f, bswap32(e_p2_body)},
+      {1.50f, bswap32(e_stage_fg)},
+  };
+  doa4::doa2u::AdjustPass8SortKeys(base, items);
+  std::stable_sort(items.begin(), items.end(),
+                   [](const auto& a, const auto& b) { return a.first > b.first; });
+  CHECK(bswap32(items[0].second) == e_stage_bg);
+  CHECK(bswap32(items[1].second) == e_body_corset);
+  CHECK(bswap32(items[2].second) == e_hair_main);
+  CHECK(bswap32(items[3].second) == e_hair_alt);
+  CHECK(bswap32(items[4].second) == e_p2_body);
+  CHECK(bswap32(items[5].second) == e_stage_fg);
+
+  // Far-forward body limb (gap 0.65 > 0.35 m) must NOT pull hair in front of it.
+  std::vector<std::pair<float, uint32_t>> far_items = {
+      {3.05f, bswap32(e_hair_main)},
+      {3.05f, bswap32(e_hair_alt)},
+      {2.40f, bswap32(e_body_corset)},
+  };
+  doa4::doa2u::AdjustPass8SortKeys(base, far_items);
+  CHECK(far_items[0].first == 3.05f);
+  CHECK(far_items[1].first == 3.05f);
+
+  // Retiring the model removes its Pass-8 entries cleanly.
+  doa4::surface_destroy_hook(kModel1);
+  std::vector<std::pair<float, uint32_t>> after_retire = {
+      {3.05f, bswap32(e_hair_main)},
+      {2.95f, bswap32(e_body_corset)},
+  };
+  doa4::doa2u::AdjustPass8SortKeys(base, after_retire);
+  CHECK(after_retire[0].first == 3.05f);
+
+  if (g_failures) DumpLog();
+}
+
+// Kasumi DOA2U h0 outer back-hair chains (ch[8] left, ch[9] right): under a DOA4 fighting-stance head turn
+// (chest pitch 15 deg, head yaw 35 deg), untuned ch[8] (rest_z=-0.004) snaps forward over her left shoulder (+Z)
+// while inner back-hair ch[10] stays behind her back (-Z), splitting a strand off the back hair curtain.
+// Verify head_chain() matches ch[8]'s exact descriptor and applies local_rest_z=-0.016, keeping ch[8] on the -Z
+// back side while leaving non-matching chains untouched.
+void CaseKasumiH0OuterBackHairTuningPreventsSplit() {
+  uint8_t* base = Guest();
+  constexpr uint32_t kModel1 = kModel;
+  constexpr uint32_t kRes1 = kResource;
+  constexpr uint32_t kOwner = 0x00300000u;
+  constexpr uint32_t kHolder = 0x00340000u;
+  constexpr uint32_t kWorldBank = 0x00342000u;
+  constexpr uint32_t kInvBank = 0x00343000u;
+  constexpr uint32_t kDesc = 0x00344000u;
+  constexpr uint32_t kBody = 0x00345000u;
+  constexpr uint32_t kBind = 0x00346000u;
+  constexpr uint32_t kNodes = 0x00347000u;
+
+  auto put_f32 = [&](uint32_t addr, float v) { Put32(addr, std::bit_cast<uint32_t>(v)); };
+  auto get_f32 = [&](uint32_t addr) { return std::bit_cast<float>(REX_LOAD_U32(addr)); };
+
+  // Build exact Kasumi h0 ch[8] descriptor + body[0] rounded chest box.
+  std::memset(base + kDesc, 0, 0x80u);
+  base[kDesc + 0] = 10u;  // count
+  base[kDesc + 1] = 1u;   // bone=head
+  base[kDesc + 2] = 1u;   // kind=1
+  put_f32(kDesc + 4u, 0.047f);   // length
+  put_f32(kDesc + 8u, 0.010f);   // gravity
+  put_f32(kDesc + 12u, 0.30f);   // displacement
+  put_f32(kDesc + 16u, 0.80f);   // retention
+  put_f32(kDesc + 20u, -0.0669f);
+  put_f32(kDesc + 24u, 0.1359f);
+  put_f32(kDesc + 28u, -0.0086f);
+  put_f32(kDesc + 36u, 0.0f);
+  put_f32(kDesc + 40u, -0.010f);
+  put_f32(kDesc + 44u, -0.004f);
+  put_f32(kDesc + 52u, 0.85f);   // rest_decay
+  put_f32(kDesc + 56u, 0.20f);   // alignment
+  put_f32(kDesc + 64u, 0.05f);   // step_cap
+  Put32(kDesc + 0x44u, 0u);
+  Put32(kDesc + 0x48u, kNodes);
+  Put32(kDesc + 0x4cu, kBody);
+  Put32(kDesc + 0x50u, kBind);
+  Put32(kDesc + 0x60u, 0u);
+  Put32(kDesc + 0x64u, 0u);
+  Put32(kDesc + 0x68u, kOwner);
+  Put32(kDesc + 0x6cu, 0u);
+
+  Put32(kBind, 0xfffe0000u);  // pattern 0xfffe, object 0
+
+  // body[0]: bone=0, shape=1 (rounded chest box), [-0.275, 0.275], [-0.118, 0.314], [-0.113, 0.132]
+  std::memset(base + kBody, 0, 64u);
+  base[kBody + 0] = 0u;
+  base[kBody + 1] = 1u;
+  put_f32(kBody + 4u, -0.275f);
+  put_f32(kBody + 8u, 0.275f);
+  put_f32(kBody + 12u, -0.118f);
+  put_f32(kBody + 16u, 0.314f);
+  put_f32(kBody + 20u, -0.113f);
+  put_f32(kBody + 24u, 0.132f);
+  base[kBody + 28u + 1u] = 255u;  // terminator
+
+  // Build D2HEAD1 allowlist containing exact 100-byte signature of kDesc + kBody[0].
+  std::memset(base + kRes1, 0, kModelBytes);
+  Put32(kRes1, 0x58505232u);
+  Put32(kRes1 + 4u, 0x100u);
+  Put32(kRes1 + 8u, kModelBytes - 12u - 0x100u);
+  const Hash hash = doa4::Sha256(std::span<const uint8_t>(base + kRes1, kModelBytes));
+  Bytes sig(100, 0);
+  std::memcpy(sig.data(), base + kDesc, 72);
+  std::fill_n(sig.begin() + 32, 4, 0);
+  std::fill_n(sig.begin() + 48, 4, 0);
+  std::memcpy(sig.data() + 72, base + kBody, 28);
+  Bytes hc;
+  Magic(hc, "D2HEAD1\0");
+  Append(hc, hash);
+  Le32(hc, 1u);
+  Le32(hc, 8u);
+  Append(hc, sig);
+
+  Scratch s("kas00_h0_hair_split");
+  doa4::doa2u::PackageFiles pkg{.name = "kas00", .surface = s.Write("s.bin", LiveSurface(hash))};
+  pkg.head_chains = s.Write("h.bin", hc);
+  bool threw = false;
+  const auto res = InstallNoThrow({pkg}, &threw);
+  CHECK(!threw && res.loaded == 1);
+
+  Put32(kModel1, kRes1);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModel1, kRes1);
+    ctx.r3.u64 = 1;
+  }
+
+  // Set up owner banks and fighting-stance matrices (chest pitch=15 deg, head yaw=35 deg, head pitch=5 deg).
+  Put32(kHolder, kModel1);
+  Put32(kOwner + 0x38700u, kWorldBank);
+  Put32(kOwner + 0x38704u, kInvBank);
+  Put32(kOwner + 0x38708u, kHolder);
+  put_f32(kOwner + 0x38730u, 1.0f);  // dt=1
+  put_f32(kOwner + 0x386f0u, 0.0f); put_f32(kOwner + 0x386f4u, 0.0f); put_f32(kOwner + 0x386f8u, 0.0f);
+
+  auto make_mat = [](float tx, float ty, float tz, float yaw_d, float pitch_d, float roll_d) {
+    constexpr float kDeg = 3.14159265358979323846f / 180.0f;
+    const float cy = std::cos(yaw_d * kDeg), sy = std::sin(yaw_d * kDeg);
+    const float cp = std::cos(pitch_d * kDeg), sp = std::sin(pitch_d * kDeg);
+    const float cr = std::cos(roll_d * kDeg), sr = std::sin(roll_d * kDeg);
+    std::array<float, 16> m{};
+    m[0] = cy * cr - sy * sp * sr; m[1] = cy * sr + sy * sp * cr; m[2] = -sy * cp;
+    m[4] = -cp * sr;               m[5] = cp * cr;                m[6] = sp;
+    m[8] = sy * cr + cy * sp * sr; m[9] = sy * sr - cy * sp * cr; m[10] = cy * cp;
+    m[12] = tx; m[13] = ty; m[14] = tz; m[15] = 1.0f;
+    return m;
+  };
+  auto inv_rigid = [](const std::array<float, 16>& m) {
+    std::array<float, 16> inv{};
+    for (int r = 0; r < 3; ++r)
+      for (int c = 0; c < 3; ++c) inv[r * 4 + c] = m[c * 4 + r];
+    inv[12] = -(m[12] * inv[0] + m[13] * inv[4] + m[14] * inv[8]);
+    inv[13] = -(m[12] * inv[1] + m[13] * inv[5] + m[14] * inv[9]);
+    inv[14] = -(m[12] * inv[2] + m[13] * inv[6] + m[14] * inv[10]);
+    inv[15] = 1.0f;
+    return inv;
+  };
+  auto mul_pt = [](const std::array<float, 3>& p, const std::array<float, 16>& m) {
+    return std::array<float, 3>{
+        p[0] * m[0] + p[1] * m[4] + p[2] * m[8] + m[12],
+        p[0] * m[1] + p[1] * m[5] + p[2] * m[9] + m[13],
+        p[0] * m[2] + p[1] * m[6] + p[2] * m[10] + m[14],
+    };
+  };
+  auto store_mat = [&](uint32_t addr, const std::array<float, 16>& m) {
+    for (unsigned k = 0; k < 16u; ++k) put_f32(addr + k * 4u, m[k]);
+  };
+
+  const auto m_chest = make_mat(0.0f, 1.1f, 0.0f, 0.0f, 15.0f, 0.0f);
+  const auto hpos = mul_pt({0.0f, 0.2875f, -0.03f}, m_chest);
+  const auto m_head = make_mat(hpos[0], hpos[1], hpos[2], 35.0f, 5.0f, 5.0f);
+  const auto inv_chest = inv_rigid(m_chest);
+  store_mat(kWorldBank + 0u, m_chest);
+  store_mat(kWorldBank + 64u, m_head);
+  store_mat(kInvBank + 0u, inv_chest);
+  store_mat(kInvBank + 64u, inv_rigid(m_head));
+
+  const auto anc_w = mul_pt({-0.0669f, 0.1359f, -0.0086f}, m_head);
+  const std::array<float, 3> rest_w = {
+      -0.010f * m_head[4] + -0.004f * m_head[8],
+      -0.010f * m_head[5] + -0.004f * m_head[9],
+      -0.010f * m_head[6] + -0.004f * m_head[10],
+  };
+
+  auto run_chain = [&](bool use_hook) -> float {
+    std::memset(base + kNodes, 0, 10u * 64u);
+    PPCContext ctx{};
+    ctx.r1.u64 = 0x00500000u;
+    ctx.f23.f64 = 0.0;
+    for (unsigned i = 0; i < 3u; ++i) {
+      put_f32(ctx.r1.u32 + 5664u + i * 4u, anc_w[i]);
+      put_f32(ctx.r1.u32 + 5648u + i * 4u, rest_w[i]);
+    }
+    put_f32(ctx.r1.u32 + 5680u, 0.0f);
+    if (use_hook) {
+      CHECK(doa4::source_chain_hook(ctx, base, kDesc, true));
+      for (int f = 0; f < 120; ++f) {
+        CHECK(doa4::source_chain_hook(ctx, base, kDesc, false));
+      }
+    } else {
+      auto s0 = doa4::doa2u::EvaluateNativeHeadChain(ctx, base, kDesc, true, nullptr);
+      doa4::doa2u::CommitNativeHeadChain(base, s0);
+      for (int f = 0; f < 120; ++f) {
+        auto sf = doa4::doa2u::EvaluateNativeHeadChain(ctx, base, kDesc, false, nullptr);
+        doa4::doa2u::CommitNativeHeadChain(base, sf);
+      }
+    }
+    // Read node 8 tip in chest-local space.
+    const uint32_t n8 = kNodes + 8u * 64u;
+    const std::array<float, 3> tip_w = {
+        get_f32(n8 + 0u) + get_f32(n8 + 16u),
+        get_f32(n8 + 4u) + get_f32(n8 + 20u),
+        get_f32(n8 + 8u) + get_f32(n8 + 24u),
+    };
+    return mul_pt(tip_w, inv_chest)[2];
+  };
+
+  const float z_untuned = run_chain(false);
+  const float z_tuned = run_chain(true);
+  // Untuned snaps forward over the shoulder (+Z); tuned stays cleanly on the -Z back side.
+  CHECK(z_untuned > 0.08f);
+  CHECK(z_tuned < -0.08f);
+
+  if (g_failures) DumpLog();
+}
+
 void CaseArmRollDegenerateForearmFallsBack() {
   using namespace doa4::doa2u;
   Surface surface{};
@@ -6668,6 +7158,9 @@ const Case kCases[] = {
     {"portrait_neckless_doa3_raise", CasePortraitNecklessDoa3Raise},
     {"model_init_sanitizes_doa2u_eye_morphs_only", CaseModelInitSanitizesDoa2uEyeMorphsOnly},
     {"bind_enables_doa2u_eyelash_alpha_blend", CaseBindEnablesDoa2uEyelashAlphaBlend},
+    {"bind_neutralizes_kasumi_c14_white_dress_material", CaseBindNeutralizesKasumiC14WhiteDressMaterial},
+    {"bind_raises_paired_hair_alpharef_and_orders_pass8", CaseBindRaisesPairedHairAlphaRefAndOrdersPass8},
+    {"kasumi_h0_outer_back_hair_tuning_prevents_split", CaseKasumiH0OuterBackHairTuningPreventsSplit},
     {"arm_roll_degenerate_forearm_falls_back", CaseArmRollDegenerateForearmFallsBack},
     {"arms_ein_apply_draw_restore", CaseArmsEinApplyDrawRestore},
     {"arms_off_switch", CaseArmsOffSwitch},

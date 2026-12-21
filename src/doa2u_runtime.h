@@ -48,6 +48,9 @@ InstallResult InstallAtStartUp(const std::filesystem::path& logs, const std::vec
 // DOA4 Online: true once InstallPackages loaded at least one package (set with the hooks, before any guest code runs;
 // never changed after). The game hooks (doa4_doa2u_hooks.cpp) run the generated body alone while it is false.
 bool Active();
+// DOA4 Online: keeps same-fighter DOA2U/DOA3 paired two-layer hair drawing after that fighter's nearby body Pass-8
+// sheer clothing (matching DOA2U's FIFO Queue A body-before-head order) without disturbing stage or P1-vs-P2 sorting.
+void AdjustPass8SortKeys(const uint8_t* base, std::vector<std::pair<float, uint32_t>>& items);
 }  // namespace doa4::doa2u
 namespace doa4 {
 void ReportDoa2uSurface();
