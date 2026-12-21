@@ -1549,6 +1549,7 @@ void HoldFrameTiming(uint8_t* base) {
   const float gpu = measure * percent;                                              // sub_824F4498
   float fps = fps_num / gpu;
   if (fps > fps_cap) fps = fps_cap;
+  DOA4_RB_ANNOUNCE(base + 0x831008E4, 8);
   rex::memory::store_and_swap<float>(base + 0x831008E8, gpu);
   rex::memory::store_and_swap<float>(base + 0x831008E4, fps);
   if (!s.timing_logged) {

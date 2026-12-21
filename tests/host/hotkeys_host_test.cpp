@@ -120,7 +120,7 @@ static void table_order_and_defaults() {
   struct Row {
     const char *cvar, *label, *key;
   };
-  const Row want[12] = {
+  const Row want[13] = {
       {"bind_doa4_menu", "Open / close this menu", "Escape"},
       {"bind_doa4_fullscreen", "Fullscreen / windowed", "F11"},
       {"bind_doa4_photo", "Take a photo", "F12"},
@@ -130,12 +130,13 @@ static void table_order_and_defaults() {
       {"bind_doa4_diag", "Diagnostics overlay", "F6"},
       {"bind_debug_overlay", "Debug overlay", "F3"},
       {"bind_settings", "Settings overlay", "F4"},
+      {"bind_achievements", "Achievements overlay", "F5"},
       {"bind_console", "Console", "Backtick"},
       {"bind_doa4_hitboxes", "Show hitboxes / hurtboxes", "F10"},
       {"bind_doa4_freecam", "Toggle free camera", "F1"},
   };
-  CHECK(kHotkeys.size() == 12);
-  for (size_t i = 0; i < 12 && i < kHotkeys.size(); ++i) {
+  CHECK(kHotkeys.size() == 13);
+  for (size_t i = 0; i < 13 && i < kHotkeys.size(); ++i) {
     CHECK(std::strcmp(kHotkeys[i].cvar, want[i].cvar) == 0);
     CHECK(std::strcmp(kHotkeys[i].label, want[i].label) == 0);
     CHECK(std::strcmp(kHotkeys[i].default_key, want[i].key) == 0);
@@ -145,6 +146,7 @@ static void table_order_and_defaults() {
   CHECK(std::strcmp(kHotkeys[kPhoto].cvar, "bind_doa4_photo") == 0);
   CHECK(std::strcmp(kHotkeys[kFps].cvar, "bind_doa4_fps") == 0);
   CHECK(std::strcmp(kHotkeys[kNetStats].cvar, "bind_doa4_netstats") == 0);
+  CHECK(std::strcmp(kHotkeys[kAchievements].cvar, "bind_achievements") == 0);
   CHECK(std::strcmp(kHotkeys[kConsole].cvar, "bind_console") == 0);
   CHECK(std::strcmp(kHotkeys[kHitboxes].cvar, "bind_doa4_hitboxes") == 0);
   CHECK(std::strcmp(kHotkeys[kFreeCam].cvar, "bind_doa4_freecam") == 0);
@@ -157,6 +159,9 @@ static void assign_swaps_within_hotkeys() {
   const Tables t = Defaults();
   // photo F12 <- F7: fps (F7) gets photo's F12.
   Expect("photo<-F7", Assign(t, H(kPhoto), "F7"), {{H(kFps), "F12"}, {H(kPhoto), "F7"}}, "", {});
+  // achievements F5 <- F2 (rebind to free key), and achievements F5 <- F7 (swaps with fps).
+  Expect("achievements<-F2", Assign(t, H(kAchievements), "F2"), {{H(kAchievements), "F2"}}, "", {});
+  Expect("achievements<-F7", Assign(t, H(kAchievements), "F7"), {{H(kFps), "F5"}, {H(kAchievements), "F7"}}, "", {});
   // A photo row with no key: fps gets (none), which is a swap, not a clear.
   Tables n = Defaults();
   n.hotkey_keys[kPhoto] = "";
@@ -242,7 +247,7 @@ static void assign_same_key_is_no_change() {
   Expect("Guide<-none", Assign(t, K(kGuide), ""), {}, "", {});
   // A row past either table is no change (and no out-of-range read: the runner is built hardened).
   Expect("K99<-F1", Assign(t, K(99), "F1"), {}, "", {});
-  Expect("H12<-F13", Assign(t, H(12), "F13"), {}, "", {});
+  Expect("H13<-F13", Assign(t, H(13), "F13"), {}, "", {});
 }
 
 static void clear_never_swaps() {
@@ -477,7 +482,7 @@ static void gate_swallows_hk35() {
   const auto event_is = [](std::string_view key) {  // the naive match: "" equals an event with no name
     return [key](std::string_view name) { return name == key; };
   };
-  CHECK(kConsole == 9 && std::strcmp(kHotkeys[kConsole].cvar, "bind_console") == 0);
+  CHECK(kConsole == 10 && std::strcmp(kHotkeys[kConsole].cvar, "bind_console") == 0);
   // Rule 1: the console's key, typing in the open console: passes, so the binds (z 0) close it.
   CHECK(!GateSwallows(true, true, "Backtick", "F11", false, sdk_is("Backtick")));
   CHECK(!GateSwallows(true, true, "Backtick", "F11", true, sdk_is("Backtick")));  // a held key: the binds eat repeats

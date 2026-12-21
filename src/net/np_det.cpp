@@ -94,6 +94,7 @@
 #if defined(DOA4_ROLLBACK)
 #include <rex/savestate.h>  // T18b: KindOfCurrentThread, KindNameOfCurrentThread (the clock registry)
 
+#include "../retail/rpo_rollback_runtime.h"
 #include "np_rollback_glue.h"  // T18b: rung 2's det frame, counters and clock registry (rollback exe only)
 #endif
 
@@ -219,7 +220,13 @@ bool GuestTime(int kind, uint64_t* value) {
 
 // The keepalive fix for one call of sub_8275AD70 / sub_8275AEE0: true = return at once.
 bool KeepAliveSkip(KeepAliveFn fn, uint32_t lr) {
-  if (!doa4::np::Active() || !On(kKeepAlive)) return false;
+  const bool np_keepalive = doa4::np::Active() && On(kKeepAlive);
+#if defined(DOA4_ROLLBACK)
+  const bool rb_keepalive = doa4::rpo::rollback::Active();
+#else
+  const bool rb_keepalive = false;
+#endif
+  if (!np_keepalive && !rb_keepalive) return false;
   switch (ClassifyKeepAlive(fn, ThreadStart(), lr)) {
     case KeepAliveCall::kPass:
       return false;

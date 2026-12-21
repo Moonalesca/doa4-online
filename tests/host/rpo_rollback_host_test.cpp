@@ -1,6 +1,7 @@
 // Host test for pure DOA ONLINE lobby rollback state machine (src/retail/rpo_rollback.h/.cpp).
 // Standard C++20 only (no SDK, no Windows). Prints "PASSED: N checks, 0 failures".
 #include "../../src/retail/rpo_rollback.h"
+#include "../../src/rollback/rb_sfx.h"
 
 #include <array>
 #include <cstdint>
@@ -235,33 +236,42 @@ void TestFramePaceAndRbCapWire() {
   // No remote frame yet -> 0 (no pacing).
   CHECK(ComputeFramePaceUs(10, 0, 2, 60, &ema) == 0);
 
-  // Perfectly synced at 60 ms RTT (L = 1.8f): local=100, remote_max=100 (delay=2 -> est_remote=98, diff=2.0, raw_ahead=0.2 in deadband).
-  ema = 0.0f;
-  int us = ComputeFramePaceUs(100, 100, 2, 60, &ema);
-  CHECK(us == 15500);
+  // Perfectly synced at 44 ms RTT (L = 1.32f): local=100, remote_max=101 (delay=2 -> est_remote=99, diff=1.0, raw_ahead=-0.32).
+  // Deadband holds exact 16667 us (60.000 Hz) — NEVER 15500 us (~64.5 Hz) which caused runaway drift!
+  ema = -0.32f;
+  int us = ComputeFramePaceUs(100, 101, 2, 44, &ema);
+  CHECK(us == 16667);
 
-  // Behind peer: also uses 15500 us floor so DOA4's own 60 Hz timer holds 60 FPS and absorbs resim bursts.
+  // Synced worst-case equal phase (+0.49f): still inside deadband (-0.75, +0.60) -> exact 16667 us (no mutual braking).
+  ema = 0.49f;
+  us = ComputeFramePaceUs(100, 101, 2, 17, &ema);  // raw_ahead = 100 - 99 - 0.51 = 0.49
+  CHECK(us == 16667);
+
+  // Genuinely behind peer (<= -0.75f): gentle 16000 us catch-up (~62.5 Hz).
   ema = -1.5f;
-  us = ComputeFramePaceUs(98, 100, 2, 60, &ema);
-  CHECK(us == 15500);
+  us = ComputeFramePaceUs(98, 100, 2, 44, &ema);
+  CHECK(us == 16000);
 
-  // Mildly ahead (<= 1.0f): stays in deadband (no mutual slowdown on relay jitter).
-  ema = 0.8f;
-  us = ComputeFramePaceUs(100, 100, 2, 60, &ema);
-  CHECK(us == 15500);
-
-  // Synced peers with normal ~1.0-1.6f send/poll quantization + relay jitter: must stay in deadband (no mutual braking).
-  ema = 1.5f;
-  us = ComputeFramePaceUs(100, 99, 2, 60, &ema);  // raw_ahead = 100 - 97 - 1.8 = 1.2, smoothed = 1.455
-  CHECK(us == 15500);
-  ema = 1.7f;
-  us = ComputeFramePaceUs(100, 99, 2, 60, &ema);  // raw_ahead = 1.2, smoothed = 1.625
-  CHECK(us == 15500);
-
-  // Clearly ahead of peer (>= 1.75f): local=105, remote_max=100, delay=2, rtt=60 -> raw_ahead = 7 - 1.8 = 5.2.
-  ema = 2.0f;
-  us = ComputeFramePaceUs(105, 100, 2, 60, &ema);
+  // +1 frame ahead at 44 ms RTT (remote_max=100 -> raw_ahead=+0.68, ema>=0.60): MUST brake gently above 16667 us!
+  ema = 0.68f;
+  us = ComputeFramePaceUs(100, 100, 2, 44, &ema);
   CHECK(us > 16667 && us <= 18167);
+
+  // +2 frames ahead at 44 ms RTT (remote_max=99 -> raw_ahead=+1.68): brakes harder so peer never locks at +1.75!
+  ema = 1.68f;
+  const int us2 = ComputeFramePaceUs(100, 99, 2, 44, &ema);
+  CHECK(us2 > us && us2 <= 18167);
+
+  // Large opponent hitch (+5.2f ahead): capped at 18167 us (16667 + 1500).
+  ema = 5.0f;
+  us = ComputeFramePaceUs(105, 100, 2, 60, &ema);
+  CHECK(us == 18167);
+
+  // Unknown RTT (e.g. 3s probe window after relay<->direct switch): hold exact 16667 us without corrupting EMA.
+  ema = -0.25f;
+  us = ComputeFramePaceUs(105, 100, 2, std::nullopt, &ema);
+  CHECK(us == 16667);
+  CHECK(ema == -0.25f);
 
   // 0xFFB3 RB_CAP wire format: strictly < 21 bytes (8 bytes) and byte +2 == 0x52 ('R' > 26).
   const auto pkt = PackRbCap(8);
@@ -279,6 +289,87 @@ void TestFramePaceAndRbCapWire() {
   CHECK(!IsRbCapPacket(bad));
   CHECK(!ParseRbCap(bad).has_value());
   CHECK(!ParseRbCap(std::span<const uint8_t>(pkt.data(), 4)).has_value());
+}
+
+void TestPhaseLockedPaceDeadline() {
+  int64_t deadline = 0;
+  // First call anchors deadline to now_us with zero sleep.
+  CHECK(AdvancePaceDeadlineUs(1000000, 16667, &deadline) == 0);
+  CHECK(deadline == 1000000);
+
+  // Normal frame finishing 6667 us early sleeps 6667 us to land on exact 60 Hz phase (+16667).
+  CHECK(AdvancePaceDeadlineUs(1010000, 16667, &deadline) == 6667);
+  CHECK(deadline == 1016667);
+
+  // Rollback resim burst runs 7333 us past deadline (now = 1040667 vs next = 1033334):
+  // sleeps 0 on this frame AND preserves 60 Hz phase so the following fast frame sleeps to 1050001!
+  CHECK(AdvancePaceDeadlineUs(1040667, 16667, &deadline) == 0);
+  CHECK(deadline == 1033334);
+  CHECK(AdvancePaceDeadlineUs(1044000, 16667, &deadline) == 6001);
+  CHECK(deadline == 1050001);
+
+  // Long stall (200 ms late): catch-up is clamped to at most 1 frame (16667 us) so we never burst multiple frames.
+  CHECK(AdvancePaceDeadlineUs(1250001, 16667, &deadline) == 0);
+  CHECK(deadline == 1250001 - 16667);
+
+  // When braking (target_us > 16667): no catch-up credit (deadline clamps >= now_us).
+  deadline = 2000000;
+  CHECK(AdvancePaceDeadlineUs(2050000, 17500, &deadline) == 0);
+  CHECK(deadline == 2050000);
+
+  // target_us <= 0 resets deadline so next round re-anchors cleanly.
+  CHECK(AdvancePaceDeadlineUs(2060000, 0, &deadline) == 0);
+  CHECK(deadline == 0);
+}
+
+void TestProactiveResendGapVsStallAndCooldown() {
+  // Cooldown is always >= 60 ms and >= 1.25 * RTT (never shorter than 1 full RTT!).
+  CHECK(ProactiveResendCooldownUs(0) == 60000);
+  CHECK(ProactiveResendCooldownUs(44) == 60000);
+  CHECK(ProactiveResendCooldownUs(60) == 75000);
+  CHECK(ProactiveResendCooldownUs(120) == 150000);
+
+  // Gap age is aggressive (2 ticks); trailing-head stall age waits >= one_way + 4 ticks.
+  const uint32_t gap_age = ProactiveResendMinAgeTicks(44, 2, /*is_gap=*/true);
+  const uint32_t stall_age = ProactiveResendMinAgeTicks(44, 2, /*is_gap=*/false);
+  CHECK(gap_age == 2u);
+  CHECK(stall_age >= 6u);
+
+  RollbackEngine eng;
+  const uint64_t xuids[kMaxParticipants] = {0x1111u, 0x2222u, 0, 0};
+  eng.SyncMatch(0xAA08u, 3u, 2u, xuids, 0u, /*delay=*/2u, /*window=*/8u);
+  for (uint32_t t = 2; t <= 20; ++t) eng.RecordLocalInput(t, MakeInput(1));
+  for (uint32_t t = 2; t <= 8; ++t) eng.OnRemoteInput(0xAA08u, 0x2222u, t, MakeInput(1));
+
+  // Trailing head (max_remote_frame == 8, missing tick 9): NOT a gap -> suppressed until stall_min_age (6)!
+  uint32_t p_idx = 99u, req_t = 0u;
+  CHECK(!eng.NeedsProactiveResend(11u, 2u, 1000000, 60000, &p_idx, &req_t, 6u));
+  CHECK(!eng.NeedsProactiveResend(14u, 2u, 1000000, 60000, &p_idx, &req_t, 6u));
+  CHECK(eng.NeedsProactiveResend(15u, 2u, 1000000, 60000, &p_idx, &req_t, 6u));
+  CHECK(p_idx == 1u && req_t == 9u);
+
+  // Out-of-order gap (tick 10 arrives while tick 9 is still missing -> max_remote_frame == 10 > 9):
+  // fires immediately at gap min_age = 2!
+  RollbackEngine eng2;
+  eng2.SyncMatch(0xAA09u, 3u, 2u, xuids, 0u, /*delay=*/2u, /*window=*/8u);
+  for (uint32_t t = 2; t <= 20; ++t) eng2.RecordLocalInput(t, MakeInput(1));
+  for (uint32_t t = 2; t <= 8; ++t) eng2.OnRemoteInput(0xAA09u, 0x2222u, t, MakeInput(1));
+  eng2.OnRemoteInput(0xAA09u, 0x2222u, 10u, MakeInput(1));  // out-of-order! tick 9 is a confirmed gap.
+  CHECK(eng2.NeedsProactiveResend(11u, 2u, 1000000, 60000, &p_idx, &req_t, 6u));
+  CHECK(p_idx == 1u && req_t == 9u);
+}
+
+void TestHasAllRemoteReal() {
+  RollbackEngine eng;
+  const uint64_t xuids[kMaxParticipants] = {0x10, 0x20, 0x30, 0x40};
+  eng.SyncMatch(0xAA10u, 3u, 4u, xuids, 1u, /*delay=*/2u, /*window=*/8u);
+  CHECK(!eng.HasAllRemoteReal(2u));
+  eng.OnRemoteInput(0xAA10u, 0x10, 2u, MakeInput(1));
+  eng.OnRemoteInput(0xAA10u, 0x30, 2u, MakeInput(2));
+  CHECK(!eng.HasAllRemoteReal(2u));
+  eng.OnRemoteInput(0xAA10u, 0x40, 2u, MakeInput(3));
+  CHECK(eng.HasAllRemoteReal(2u));
+  CHECK(!eng.HasAllRemoteReal(3u));
 }
 
 void TestDelay1InitialTickConfirmed() {
@@ -515,6 +606,164 @@ void TestAnalogFloatJitterDoesNotMispredict() {
   CHECK(eng.Summary().pred_misses == 1);
 }
 
+void TestLiveSfxTickRollbackDedup() {
+  // Mirrors rpo_rollback_runtime.cpp OnFrameHead + OnMatchStepPre + SfxJournal:
+  // On a live pass where v.tick == current_tick (e.g. 10), OnMatchStepPre advances next_tick = 11.
+  // Any grab/hold/hit SFX played during that tick MUST be tagged with LiveSfxTick(10) == 11 so that:
+  //  1. PruneConfirmed(10) on the next frame does NOT delete tick 11's unconfirmed SFX.
+  //  2. BeginResim(plan->first_resim_tick == 11) moves tick 11's SFX into prev_entries_,
+  //     deduplicating it on a 1-frame rollback and cancelling it if it turns out to be a phantom.
+  RollbackEngine eng;
+  doa4::rb::sfx::SfxJournal sfx;
+  const uint64_t xuids[4] = {0x1001, 0x2002, 0, 0};
+  eng.SyncMatch(0xFF01, 3, 2, xuids, 0, 1, 8);
+
+  const InputBytes p0 = MakeInput(0x00001000, 1);
+  const InputBytes p1_a = MakeInput(0x00002000, 2);
+  const InputBytes p1_b = MakeInput(0x00004000, 3);
+  std::array<InputBytes, kMaxParticipants> out{};
+  bool pred = false;
+
+  // Confirm ticks 1..10.
+  for (uint32_t t = 1; t <= 10; ++t) {
+    eng.RecordLocalInput(t, p0);
+    eng.OnRemoteInput(0xFF01, 0x2002, t, p1_a);
+    CHECK(eng.PrepareTickInputs(t, true, out, &pred) == StepDecision::kAdvanceReal);
+    eng.NoteTickAdvanced(t);
+  }
+  CHECK(eng.ConfirmedTick() == 10);
+
+  // Live pass at v.tick == 10: steps next_tick = 11 (predicted) and plays grab SFX 0x555 (handle 77).
+  const uint32_t sfx_tick_11 = LiveSfxTick(10);
+  eng.RecordLocalInput(11, p0);
+  CHECK(eng.PrepareTickInputs(11, true, out, &pred) == StepDecision::kAdvancePredicted);
+  CHECK(!sfx.TryDedup(sfx_tick_11, 0x555u).has_value());
+  sfx.RecordPlayed(sfx_tick_11, 0x555u, 77);
+  eng.NoteTickAdvanced(11);
+
+  // Next live pass at v.tick == 11: PruneConfirmed(10) runs before tick 11 mispredicts!
+  sfx.PruneConfirmed(static_cast<int32_t>(eng.ConfirmedTick()));
+  CHECK(sfx.LiveCount() == 1);  // tick 11 is still unconfirmed; must NOT be pruned!
+
+  // Remote tick 11 arrives with different buttons -> 1-frame rollback (load_cut=10, first_resim=11, target=11).
+  eng.OnRemoteInput(0xFF01, 0x2002, 11, p1_b);
+  const auto plan1 = eng.CheckRollback(11);
+  CHECK(plan1.has_value());
+  CHECK(plan1->load_cut_tick == 10);
+  CHECK(plan1->first_resim_tick == 11);
+  CHECK(plan1->target_tick == 11);
+  eng.BeginResim(*plan1);
+  sfx.BeginResim(plan1->first_resim_tick);
+
+  // Re-sim tick 11 plays the same grab SFX 0x555 -> MUST deduplicate and return original handle 77!
+  const std::optional<int32_t> deduped = sfx.TryDedup(plan1->first_resim_tick, 0x555u);
+  CHECK(deduped.has_value() && *deduped == 77);
+  eng.CompleteResimTick();
+  CHECK(sfx.EndResim().empty());
+
+  // Now test 2-frame rollback where first_resim_tick (12) plays a phantom hold SFX (0x666, handle 88)
+  // and second tick (13) plays a surviving hit SFX (0x777, handle 89).
+  const uint32_t sfx_tick_12 = LiveSfxTick(11);
+  eng.RecordLocalInput(12, p0);
+  CHECK(eng.PrepareTickInputs(12, true, out, &pred) == StepDecision::kAdvancePredicted);
+  sfx.RecordPlayed(sfx_tick_12, 0x666u, 88);
+  eng.NoteTickAdvanced(12);
+
+  // Confirmed tick is now 11; pruning 11 must preserve tick 12's SFX.
+  CHECK(eng.ConfirmedTick() == 11);
+  sfx.PruneConfirmed(static_cast<int32_t>(eng.ConfirmedTick()));
+  CHECK(sfx.LiveCount() == 1);
+
+  const uint32_t sfx_tick_13 = LiveSfxTick(12);
+  eng.RecordLocalInput(13, p0);
+  CHECK(eng.PrepareTickInputs(13, true, out, &pred) == StepDecision::kAdvancePredicted);
+  sfx.RecordPlayed(sfx_tick_13, 0x777u, 89);
+  eng.NoteTickAdvanced(13);
+
+  eng.OnRemoteInput(0xFF01, 0x2002, 12, p1_a);
+  const auto plan2 = eng.CheckRollback(13);
+  CHECK(plan2.has_value());
+  CHECK(plan2->first_resim_tick == 12);
+  CHECK(plan2->target_tick == 13);
+  eng.BeginResim(*plan2);
+  sfx.BeginResim(plan2->first_resim_tick);
+  // Tick 12 no longer plays 0x666 (phantom); tick 13 still plays 0x777 (deduped -> handle 89).
+  eng.CompleteResimTick();
+  const std::optional<int32_t> deduped13 = sfx.TryDedup(eng.ResimNextTick(), 0x777u);
+  CHECK(deduped13.has_value() && *deduped13 == 89);
+  eng.CompleteResimTick();
+  const std::vector<int32_t> cancelled = sfx.EndResim();
+  CHECK(cancelled.size() == 1 && cancelled[0] == 88);
+}
+
+void TestPrepareTickInputsStallsWhenMispredictionPending() {
+  // Regression for Match 1 max_depth=9 > window=8: when tick 11 was predicted, ticks 12..18 arrived out-of-order,
+  // and tick 11 then arrives inside OnMatchStepPre's DrainCarrierInputsLocked with a MISPREDICTION,
+  // AdvanceConfirmedTick() advances confirmed_tick_ to 18. PrepareTickInputs(19) MUST still return kWaitWindow
+  // instead of advancing tick 19 before OnFrameHead runs CheckRollback(18), keeping depth <= window_!
+  RollbackEngine eng;
+  const uint64_t xuids[kMaxParticipants] = {0x1111u, 0x2222u, 0, 0};
+  eng.SyncMatch(0xAA08u, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+  std::array<InputBytes, kMaxParticipants> out{};
+  bool pred = false;
+
+  for (uint32_t t = 1; t <= 10; ++t) {
+    eng.RecordLocalInput(t, MakeInput(0));
+    eng.OnRemoteInput(0xAA08u, 0x2222u, t, MakeInput(1));
+    CHECK(eng.PrepareTickInputs(t, true, out, &pred) == StepDecision::kAdvanceReal);
+  }
+  CHECK(eng.ConfirmedTick() == 10u);
+
+  // Record local 11..20 and out-of-order remote 12..19 (tick 11 missing).
+  for (uint32_t t = 11; t <= 20; ++t) eng.RecordLocalInput(t, MakeInput(0));
+  for (uint32_t t = 12; t <= 19; ++t) eng.OnRemoteInput(0xAA08u, 0x2222u, t, MakeInput(1));
+
+  // Predict tick 11, then advance 12..18 (now 8 ticks past confirmed=10).
+  CHECK(eng.PrepareTickInputs(11u, true, out, &pred) == StepDecision::kAdvancePredicted);
+  for (uint32_t t = 12; t <= 18; ++t) {
+    CHECK(eng.PrepareTickInputs(t, true, out, &pred) == StepDecision::kAdvanceReal);
+  }
+
+  // Now tick 11 arrives mid-frame (OnMatchStepPre) with a DIFFERENT input (misprediction!):
+  // confirmed_tick_ jumps to 19, yet earliest_mispred_tick_ is 11!
+  eng.OnRemoteInput(0xAA08u, 0x2222u, 11u, MakeInput(99));
+  CHECK(eng.ConfirmedTick() == 19u);
+
+  // PrepareTickInputs(19) MUST stall (kWaitWindow) while misprediction at 11 is pending rollback!
+  CHECK(eng.PrepareTickInputs(19u, true, out, &pred) == StepDecision::kWaitWindow);
+
+  // Shallow pending misprediction (tick - earliest_mispred_tick_ < window_) must NOT cause an unnecessary frame stall:
+  // predict tick 11, advance 12..14, then mispredict at 11 -> advancing tick 15 yields depth = 15 - 11 + 1 = 5 <= 8.
+  {
+    RollbackEngine shallow;
+    shallow.SyncMatch(0xAA09u, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 10; ++t) {
+      shallow.RecordLocalInput(t, MakeInput(0));
+      shallow.OnRemoteInput(0xAA09u, 0x2222u, t, MakeInput(1));
+      CHECK(shallow.PrepareTickInputs(t, true, out, &pred) == StepDecision::kAdvanceReal);
+    }
+    for (uint32_t t = 11; t <= 16; ++t) shallow.RecordLocalInput(t, MakeInput(0));
+    for (uint32_t t = 12; t <= 15; ++t) shallow.OnRemoteInput(0xAA09u, 0x2222u, t, MakeInput(1));
+    CHECK(shallow.PrepareTickInputs(11u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    for (uint32_t t = 12; t <= 14; ++t) {
+      CHECK(shallow.PrepareTickInputs(t, true, out, &pred) == StepDecision::kAdvanceReal);
+    }
+    shallow.OnRemoteInput(0xAA09u, 0x2222u, 11u, MakeInput(99));
+    CHECK(shallow.PrepareTickInputs(15u, true, out, &pred) == StepDecision::kAdvanceReal);
+    CHECK(shallow.Summary().window_stalls == 0u);
+  }
+
+  // CheckRollback(18) yields depth == 8 (<= window), NOT 9!
+  const auto plan = eng.CheckRollback(18u);
+  CHECK(plan.has_value());
+  if (plan) {
+    CHECK(plan->load_cut_tick == 10u);
+    CHECK(plan->first_resim_tick == 11u);
+    CHECK(plan->target_tick == 18u);
+    CHECK(plan->depth == 8u);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -523,12 +772,17 @@ int main() {
   TestWindowCapAndResendHistory128();
   TestFourPlayerTagConfirmedTick();
   TestFramePaceAndRbCapWire();
+  TestPhaseLockedPaceDeadline();
+  TestProactiveResendGapVsStallAndCooldown();
+  TestHasAllRemoteReal();
   TestDelay1InitialTickConfirmed();
   TestGetRealInputPreservedAfterRollback();
   TestResimConfirmedCutPruning();
   TestProactiveResendRequestAndCooldown();
   TestOutOfOrderPacketEnforcesWindowCap();
   TestAnalogFloatJitterDoesNotMispredict();
+  TestLiveSfxTickRollbackDedup();
+  TestPrepareTickInputsStallsWhenMispredictionPending();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;

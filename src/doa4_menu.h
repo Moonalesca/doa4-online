@@ -1,7 +1,8 @@
 // In-game menu, opened and closed with Escape (bind_doa4_menu).
 //
 // Tabs: Game (display mode, picture, speakers, language, where the game files are), Controls (per-slot controller
-// remap, keyboard binds), Photo, Extras (unlocks, game tweaks, physics) and Online (hosting and joining a friend).
+// remap, keyboard binds), Photo, Extras (unlocks, game tweaks, physics), Online (hosting and joining a friend) and
+// Achievements (earned ReXGlue SDK achievements and gamerscore).
 // Every setting is applied to its cvar and saved to dead_or_alive_4.toml with doa4::SaveTomlKey; the Extras tab's
 // "Age:" box and slider are saved together with doa4::SaveTomlKeys (SaveBustSetting). The game keeps running while
 // the menu is open; its input is blocked (DeadOrAlive4App::OnBlocksGuestInput),
@@ -28,6 +29,7 @@
 #include <rex/ui/ui_system.h>
 #include <rex/utility.h>
 
+#include "doa4_achievements.h"
 #include "doa4_display.h"
 #include "doa4_doa2u_import_flow.h"
 #include "doa4_doa3_import_flow.h"
@@ -181,6 +183,10 @@ struct MenuHost {
   // answer. Empty: never locked.
   std::function<bool()> session_locked;
   OnlineHost online;  // the Online tab's callbacks; empty `state` = the tab says it is unavailable
+  // Achievements tab: lists achievements with live unlock state (nullopt when no title is loaded) and loads PNG icon
+  // bytes for an XDBF image_id.
+  std::function<std::optional<std::vector<achievements::Item>>()> list_achievements;
+  std::function<std::vector<uint8_t>(uint32_t image_id)> load_achievement_icon;
   // Game tab: the folder the game started from, whether --game_data_root
   // chose it, and the action that closes the menu and opens the setup screen
   // to choose another (used from the next start).
@@ -271,6 +277,7 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   void DrawExtrasTab();
   void DrawPhotoTab();
   void DrawOnlineTab();
+  void DrawAchievementsTab();
   void DrawSuitsImport();
   // The one answer behind the import button's disabled state and the test action's refusal; *why says what stops it.
   bool SuitsImportEnabled(std::string* why) const;
@@ -349,8 +356,8 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
 
   MenuHost host_;
   rex::ScopeGuard event_listener_guard_;
-  // Hotkeys Task 8 (pad driving; UI thread). The menu's tabs: Game, Controls, Photo, Extras, Online.
-  static constexpr int kTabCount = 5;
+  // Hotkeys Task 8 (pad driving; UI thread). The menu's tabs: Game, Controls, Photo, Extras, Online, Achievements.
+  static constexpr int kTabCount = 6;
   std::optional<int> drive_slot_;                  // the pad that drives this opening (A2), once known
   std::array<pad_menu::PadSample, 4> claim_last_{};  // before a pad drives: each slot's last sample
   std::array<bool, 4> claim_seen_{};                 // ... and whether it has one (the first sample counts as held)
@@ -403,6 +410,8 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   std::optional<float> last_x_, last_y_, last_w_, last_h_, last_min_w_;
   std::optional<float> pending_y_;  // vertical shift applied on the next frame after an auto-resize grew past display_h
   int frames_drawn_ = 0;  // frames drawn inside Begin in this opening (the dialog is per opening)
+  struct AchievementIconCache;
+  std::unique_ptr<AchievementIconCache> achievement_icons_;
   std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);  // GuardedDefer's token; cleared by ~MenuDialog
 };
 

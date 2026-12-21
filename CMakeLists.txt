@@ -70,6 +70,7 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_afs_overlay.cpp
     src/doa4_afs_vfs.cpp
     src/doa4_display.cpp
+    src/doa4_achievements.cpp
     src/doa4_hotkeys.cpp
     src/doa4_pad_menu.cpp
     src/doa4_pad_box.cpp
@@ -452,7 +453,7 @@ set(DOA4_RELEASE_REPO "dwreckgg/doa4-online" CACHE STRING "GitHub repository of 
 set(DOA4_RELEASE_CHANNEL "alpha" CACHE STRING "Release channel (the tag prefix)")
 set(DOA4_RELEASE_PORT_COMMIT "" CACHE STRING "Port git commit SHA for official CI release cross-play build ID")
 set(DOA4_RELEASE_SDK_COMMIT "" CACHE STRING "SDK git commit SHA for official CI release cross-play build ID")
-set(DOA4_NETPLAY_VERSION "0.4.39" CACHE STRING "major.minor.patch of the next release, set by hand")
+set(DOA4_NETPLAY_VERSION "0.4.41" CACHE STRING "major.minor.patch of the next release, set by hand")
 target_compile_definitions(dead_or_alive_4 PRIVATE
     DOA4_RELEASE_TAG="${DOA4_RELEASE_TAG}"
     DOA4_RELEASE_REPO="${DOA4_RELEASE_REPO}"

@@ -1,4 +1,4 @@
-// In-game menu (Escape): Game, Controls, Photo, Extras and Online tabs. See doa4_menu.h.
+// In-game menu (Escape): Game, Controls, Photo, Extras, Online and Achievements tabs. See doa4_menu.h.
 
 #include "doa4_menu.h"
 #include "doa4_ta_tag_all.h"
@@ -16,9 +16,11 @@
 #include <cfloat>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <rex/app/app.h>
@@ -31,6 +33,7 @@
 #include <rex/logging/log_category.h>
 #include <rex/netplay/audio_control.h>
 #include <rex/netplay/hid_control.h>
+#include <rex/ui/style.h>
 #include <rex/ui/ui_event.h>
 #include <rex/ui/ui_system.h>
 #include <rex/ui/window.h>
@@ -473,6 +476,37 @@ hotkeys::RowRef WidestLabelRow() {
 
 }  // namespace
 
+struct MenuDialog::AchievementIconCache {
+  std::unordered_map<uint32_t, std::unique_ptr<ImTextureData>> textures;
+
+  ~AchievementIconCache() {
+    if (ImGui::GetCurrentContext()) {
+      for (auto& [id, tex] : textures) {
+        if (tex) ImGui::UnregisterUserTexture(tex.get());
+      }
+    }
+  }
+
+  ImTextureData* Get(uint32_t image_id, const std::function<std::vector<uint8_t>(uint32_t)>& loader) {
+    if (image_id == 0 || !loader) return nullptr;
+    if (auto it = textures.find(image_id); it != textures.end()) {
+      return it->second.get();
+    }
+    std::unique_ptr<ImTextureData> tex;
+    const std::vector<uint8_t> png = loader(image_id);
+    if (const auto decoded = achievements::DecodePngRgba(png); decoded && decoded->width > 0 && decoded->height > 0) {
+      tex = std::make_unique<ImTextureData>();
+      tex->Create(ImTextureFormat_RGBA32, decoded->width, decoded->height);
+      std::memcpy(tex->GetPixels(), decoded->pixels.data(), decoded->pixels.size());
+      tex->UseColors = true;
+      ImGui::RegisterUserTexture(tex.get());
+    }
+    ImTextureData* raw = tex.get();
+    textures.emplace(image_id, std::move(tex));
+    return raw;
+  }
+};
+
 MenuDialog::MenuDialog(rex::ui::IUISystem* ui_sys, MenuHost host)
     : doa4::ui::ImGuiDialog(ui_sys), host_(std::move(host)) {
   if (ui()) {
@@ -490,6 +524,7 @@ MenuDialog::MenuDialog(rex::ui::IUISystem* ui_sys, MenuHost host)
 
 MenuDialog::~MenuDialog() {
   *alive_ = false;
+  achievement_icons_.reset();
   if (ui()) {
     ImGuiIO& io = ui()->GetImGuiIO();
     FeedNav(io, nav_feed_.Stop());  // no key left down in ImGui (applied at its next frame)
@@ -542,7 +577,7 @@ bool MenuDialog::TabItem(const char* label, int index, bool steer_focus) {
   if (steer_focus) ImGui::PushItemFlag(ImGuiItemFlags_NoNavDefaultFocus, true);
   const bool open = ImGui::BeginTabItem(label, nullptr, flags);
   if (steer_focus) ImGui::PopItemFlag();
-  if (index == 4) {  // the Online tab: its button's id, open or not (GetItemID after BeginTabItem), and a pending jump
+  if (index == kTabCount - 1) {  // rightmost tab: its button's id, open or not (GetItemID after BeginTabItem), and a pending jump
     online_tab_id_ = ImGui::GetItemID();
     ApplyPendingFocus(pad_menu::Spot::kOnlineTab);
   }
@@ -843,6 +878,10 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
         DrawOnlineTab();
         ImGui::EndTabItem();
       }
+      if (TabItem("Achievements", 5, steer_focus)) {
+        DrawAchievementsTab();
+        ImGui::EndTabItem();
+      }
       ImGui::EndTabBar();
     }
     select_tab_.reset();  // given to its tab this frame (ImGui shows it from the next)
@@ -1126,6 +1165,12 @@ float MenuDialog::WidestRow() {
   if (host_.online.state) in = host_.online.state(false);
   w.push_back(OnlineTab::WidestRow(in, online_view::Describe(in),
                                    host_.extras ? UnsavedUnlocksWarning(*host_.extras) : nullptr));
+  // Achievements tab header and tab bar itself so all 6 tabs fit cleanly.
+  {
+    w.push_back(row({text("999 / 999 unlocked"), text("1000G / 1000G")}));
+    w.push_back(row({button("Game"), button("Controls"), button("Photo"), button("Extras"), button("Online"),
+                     button("Achievements")}));
+  }
   const float star_button_w = button(kStarGitHubLabel) + ImGui::GetFontSize() + st.ItemInnerSpacing.x;
   w.push_back(row({button(CloseLabel()), star_button_w}));  // footer bar under every tab
   float widest = 0;
@@ -2456,6 +2501,107 @@ void MenuDialog::DrawOnlineTab() {
         });
       },
       open_notes, [this] { Restart(online_view::Control::kUpdateRestart); }, UnsavedUnlocksWarning(*host_.extras));
+}
+
+void MenuDialog::DrawAchievementsTab() {
+  const rex::ui::Style default_style{};
+  const rex::ui::Style& overlay_style = ui() ? ui()->GetStyle() : default_style;
+  const rex::ui::AchievementsStyle& style = overlay_style.achievements;
+  const rex::ui::Metrics& metrics = overlay_style.metrics;
+
+  const auto maybe_items = host_.list_achievements ? host_.list_achievements()
+                                                   : std::optional<std::vector<achievements::Item>>{};
+  if (!maybe_items) {
+    achievement_icons_.reset();
+    ImGui::TextUnformatted("No title is running.");
+    return;
+  }
+
+  const std::vector<achievements::Item>& items = *maybe_items;
+  const achievements::Summary summary = achievements::Summarize(items);
+
+  ImGui::PushStyleColor(ImGuiCol_Text, rex::ui::ToImVec4(style.header_text));
+  ImGui::Text("%d / %d unlocked", summary.unlocked, summary.total);
+  ImGui::PopStyleColor();
+  ImGui::SameLine();
+  ImGui::TextColored(rex::ui::ToImVec4(style.badge_gamerscore), "%dG / %dG", summary.earned_gs, summary.total_gs);
+
+  ImGui::PushStyleColor(ImGuiCol_PlotHistogram, rex::ui::ToImVec4(style.progress_bar));
+  ImGui::ProgressBar(summary.progress, ImVec2(-FLT_MIN, 6.0f), "");
+  ImGui::PopStyleColor();
+
+  ImGui::TextDisabled("Unlock progress is saved automatically");
+  ImGui::Separator();
+  ImGui::Spacing();
+
+  if (items.empty()) {
+    ImGui::TextDisabled("No achievements registered for this title.");
+    return;
+  }
+
+  if (!achievement_icons_) achievement_icons_ = std::make_unique<AchievementIconCache>();
+
+  const float display_h = ImGui::GetIO().DisplaySize.y;
+  const float list_h = std::clamp(display_h * 0.48f, 220.0f, 440.0f);
+  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(style.item_spacing.x, style.item_spacing.y));
+  if (ImGui::BeginChild("##menu_achlist", ImVec2(0.0f, list_h), false)) {
+    ImDrawList* draw_list = ImGui::GetWindowDrawList();
+    for (const achievements::Item& a : items) {
+      const bool is_unlocked = a.unlocked;
+      ImGui::PushID(static_cast<int>(a.id));
+
+      draw_list->ChannelsSplit(2);
+      draw_list->ChannelsSetCurrent(1);
+
+      const float row_start_y = ImGui::GetCursorScreenPos().y;
+      const float pad = 4.0f;
+      ImGui::Dummy(ImVec2(0.0f, pad * 0.5f));
+
+      ImTextureData* icon = achievement_icons_->Get(a.image_id, host_.load_achievement_icon);
+      if (icon) {
+        const rex::ui::Color tint = is_unlocked ? style.unlocked_icon_tint : style.locked_icon_tint;
+        ImGui::ImageWithBg(icon->GetTexRef(), ImVec2(metrics.icon_size, metrics.icon_size),
+                           ImVec2(0, 0), ImVec2(1, 1), rex::ui::ToImVec4(rex::ui::colors::kTransparent),
+                           rex::ui::ToImVec4(tint));
+      } else {
+        ImGui::Dummy(ImVec2(metrics.icon_size, metrics.icon_size));
+      }
+      ImGui::SameLine();
+
+      ImGui::BeginGroup();
+      const char* marker = is_unlocked ? "[*]" : "[ ]";
+      const ImVec4 title_color = rex::ui::ToImVec4(is_unlocked ? style.unlocked_title : style.locked_title);
+      ImGui::TextColored(title_color, "%s", marker);
+      ImGui::SameLine();
+      ImGui::TextColored(rex::ui::ToImVec4(style.badge_gamerscore), "%uG", a.gamerscore);
+      ImGui::SameLine();
+      ImGui::TextColored(title_color, "%s", a.label.c_str());
+
+      ImGui::PushStyleColor(ImGuiCol_Text,
+                            rex::ui::ToImVec4(is_unlocked ? style.unlocked_desc : style.locked_desc));
+      ImGui::TextWrapped("%s", a.description.c_str());
+      ImGui::PopStyleColor();
+      ImGui::EndGroup();
+
+      ImGui::Dummy(ImVec2(0.0f, pad * 0.5f));
+      const float row_end_y = ImGui::GetCursorScreenPos().y;
+
+      if (is_unlocked) {
+        draw_list->ChannelsSetCurrent(0);
+        const float x0 = ImGui::GetWindowPos().x + 2.0f;
+        const float x1 = x0 + ImGui::GetWindowSize().x - 4.0f;
+        draw_list->AddRectFilled(ImVec2(x0, row_start_y), ImVec2(x1, row_end_y),
+                                 ImGui::GetColorU32(rex::ui::ToImVec4(style.row_unlocked_bg)),
+                                 metrics.row_rounding);
+      }
+      draw_list->ChannelsMerge();
+
+      ImGui::Separator();
+      ImGui::PopID();
+    }
+  }
+  ImGui::EndChild();
+  ImGui::PopStyleVar();
 }
 
 // The Language dropdown: the game's text language. The selected row is the saved choice when it is a text id, else what the

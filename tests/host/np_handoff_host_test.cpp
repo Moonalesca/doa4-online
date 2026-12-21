@@ -2706,8 +2706,8 @@ static std::map<std::string, CvarDef> ScanCvars(const std::filesystem::path& roo
 // source trees (a new bind turns the test red until it is classified here).
 static const char* const kRunTimeBindNames[] = {
     "bind_doa4_menu",      "bind_doa4_fullscreen", "bind_doa4_photo",    "bind_doa4_fps",  "bind_doa4_netstats",
-    "bind_doa4_audiomark", "bind_doa4_diag",       "bind_debug_overlay", "bind_settings",  "bind_console",
-    "bind_doa4_hitboxes",  "bind_doa4_freecam"};
+    "bind_doa4_audiomark", "bind_doa4_diag",       "bind_debug_overlay", "bind_settings",  "bind_achievements",
+    "bind_console",        "bind_doa4_hitboxes",   "bind_doa4_freecam"};
 static constexpr size_t kRunTimeBindCount = sizeof(kRunTimeBindNames) / sizeof(kRunTimeBindNames[0]);
 
 // The literal first argument of every `RegisterBind("<name>"` in text (qualified or not; never the declaration, whose
@@ -2758,7 +2758,7 @@ static std::vector<std::string> ScanRegisterBinds(const std::filesystem::path& r
         const std::string block = text.substr(tbl, end_tbl - tbl);
         for (const std::pair<const char*, const char*> entry :
              {std::pair{"\"debug\"", "bind_debug_overlay"}, std::pair{"\"console\"", "bind_console"},
-              std::pair{"\"settings\"", "bind_settings"}}) {
+              std::pair{"\"settings\"", "bind_settings"}, std::pair{"\"achievements\"", "bind_achievements"}}) {
           const size_t pos = block.find(entry.first);
           if (pos != std::string::npos) {
             names.push_back(entry.second);
@@ -2990,9 +2990,9 @@ static void TestSessionLocalKeys(const std::string& sdk_src, const std::string& 
   CHECK(accepted_port == 0);  // doa4_fullscreen_last among them (spec P2.C2: never session-local)
 
   Group("session-local keys: the ten run-time hotkey binds, the player's own");
-  CHECK(kRunTimeBindCount == 12);
+  CHECK(kRunTimeBindCount == 13);
   const std::set<std::string> binds(kRunTimeBindNames, kRunTimeBindNames + kRunTimeBindCount);
-  CHECK(binds.size() == 12);  // no name twice
+  CHECK(binds.size() == 13);  // no name twice
   std::set<std::string> not_carried, port_names;
   for (const NotCarried& e : kSdkNotCarried) not_carried.insert(e.name);
   for (const char* n : kPortNotCarried) port_names.insert(n);
@@ -3048,15 +3048,15 @@ static void TestSessionLocalKeys(const std::string& sdk_src, const std::string& 
       CHECK(binds.count(n));
     }
     g_ctx.clear();
-    CHECK(found.size() == 12);  // one call site each
+    CHECK(found.size() == 13);  // one call site each
   }
-  // the count: 31 among the census and the 12 run-time binds, 43 in all
+  // the count: 31 among the census and the 13 run-time binds, 44 in all
   size_t all = 0;
   for (const NotCarried& e : kSdkNotCarried) all += ho::IsSessionLocalKey(e.name) ? 1 : 0;
   for (const std::string& n : carried) all += ho::IsSessionLocalKey(n) ? 1 : 0;
   all += accepted_port;
   for (const std::string& n : binds) all += ho::IsSessionLocalKey(n) ? 1 : 0;
-  CHECK(all == 43);
+  CHECK(all == 44);
 }
 
 static void TestSdkNames(const std::string& sdk_src, const std::string& port_src) {

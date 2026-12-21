@@ -170,7 +170,7 @@ uint32_t DataHash(std::span<const uint8_t> bytes) {
 }
 
 void LiveQosTracker::Track(uint32_t block_addr, std::vector<LiveQosEntry> entries) {
-  if (block_addr == 0u || entries.empty()) return;
+  if (block_addr == 0u) return;
   Release(block_addr);
   if (blocks_.size() >= kMaxBlocks) {
     blocks_.erase(blocks_.begin());
@@ -178,11 +178,13 @@ void LiveQosTracker::Track(uint32_t block_addr, std::vector<LiveQosEntry> entrie
   blocks_.push_back(Block{block_addr, std::move(entries)});
 }
 
-void LiveQosTracker::Release(uint32_t block_addr) {
-  if (block_addr == 0u) return;
-  blocks_.erase(std::remove_if(blocks_.begin(), blocks_.end(),
-                               [block_addr](const Block& b) { return b.addr == block_addr; }),
-                blocks_.end());
+bool LiveQosTracker::Release(uint32_t block_addr) {
+  if (block_addr == 0u) return false;
+  const auto it = std::remove_if(blocks_.begin(), blocks_.end(),
+                                 [block_addr](const Block& b) { return b.addr == block_addr; });
+  if (it == blocks_.end()) return false;
+  blocks_.erase(it, blocks_.end());
+  return true;
 }
 
 void LiveQosTracker::Clear() { blocks_.clear(); }

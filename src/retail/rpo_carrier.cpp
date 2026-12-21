@@ -106,8 +106,10 @@ struct Carrier::Impl {
     bool port_learned_logged = false;  // "path <n> direct port learned" written for the current server_ep
     bool diff_ip_logged = false;       // "path <n> direct probe from different ip" written for the current server_ep
     uint32_t probes = 0, answers = 0, sent = 0, received = 0;  // for the room-end line
-    uint32_t last_rx_ms = 0;  // carrier clock when last authenticated datagram arrived from this member
+    uint32_t last_rx_ms = 0;       // carrier clock when last authenticated datagram arrived from this member
     bool rx_ever = false;
+    uint32_t last_game_rx_ms = 0;  // carrier clock when last kChanGame datagram arrived from this member
+    bool game_rx_ever = false;
   };
 
   // ---- the carrier mutex ----
@@ -186,6 +188,17 @@ struct Carrier::Impl {
   };
   std::deque<PendingSpectatorResend> spec_resends;
   std::map<uint32_t, SpectatorDedupe> spec_dedupe;
+  // Room-keepalive resilience: staggered plain 0x15 (type-5) resends (+150 ms, +350 ms) so 20% UDP loss cannot drop
+  // 5 consecutive 4-second keepalives and trigger retail's 20s sub_8242DFE8 eviction.
+  static constexpr uint32_t kKeepaliveResend1Ms = 150u;
+  static constexpr uint32_t kKeepaliveResend2Ms = 350u;
+  static constexpr size_t kMaxKeepaliveResends = 128u;
+  struct PendingKeepaliveResend {
+    uint32_t due_ms = 0;
+    uint32_t to_number = 0;
+    Bytes payload;
+  };
+  std::deque<PendingKeepaliveResend> keepalive_resends;
   uint32_t bad_logged_at = 0;  // D14: when the last "bundle refused from <n>" line was queued
   bool bad_ever_logged = false;
 
@@ -456,6 +469,10 @@ struct Carrier::Impl {
     switch (r.chan) {
       case kChanGame:  // D5 (a held RELAY released by SetRoom comes here too)
         note_rx();
+        if (auto it = members.find(r.from); it != members.end()) {
+          it->second.last_game_rx_ms = now;
+          it->second.game_rx_ever = true;
+        }
         DeliverGameLocked(r.from, r.payload, now);
         return;
       case kChanProbe:  // answered on the path it arrived on (F5): RELAY
@@ -589,6 +606,8 @@ void Carrier::Impl::DirectLocked(const Endpoint& from, std::span<const uint8_t> 
     case kChanGame:  // F8: whatever our own path to that member is; D5: the DIRECT counters once, for the primary
       m.last_rx_ms = now;
       m.rx_ever = true;
+      m.last_game_rx_ms = now;
+      m.game_rx_ever = true;
       if (DeliverGameLocked(x->from, x->payload, now)) {
         ++c.direct_received;
         ++m.received;
@@ -883,6 +902,28 @@ void Carrier::Impl::OnTick() {
         }
         ++c.spectator_resends;
       }
+      for (auto kr = keepalive_resends.begin(); kr != keepalive_resends.end();) {
+        if (static_cast<int32_t>(now - kr->due_ms) < 0) {
+          ++kr;
+          continue;
+        }
+        PendingKeepaliveResend r = std::move(*kr);
+        kr = keepalive_resends.erase(kr);
+        auto mit = members.find(r.to_number);
+        if (mit == members.end()) continue;
+        const bool direct = mit->second.path.Current() == Path::kDirect;
+        Bytes wire_bytes = direct ? DirectBytes(r.to_number, kChanGame, std::move(r.payload))
+                                  : RelayBytes(r.to_number, kChanGame, std::move(r.payload));
+        if (wire_bytes.empty()) continue;
+        s.push_back({direct ? mit->second.ep : cfg.server, std::move(wire_bytes)});
+        if (direct) {
+          ++c.direct_sent;
+          ++mit->second.sent;
+        } else {
+          ++c.relays_queued;
+        }
+        ++c.keepalive_resends;
+      }
     }
     if (room && uint32_t(now - ping_line_at) >= kPingLineEveryMs) {  // F13: both medians per member every 10 s
       for (const auto& [n, m] : members) {
@@ -981,6 +1022,7 @@ void Carrier::Stop() {
     m.histories.clear();
     m.spec_resends.clear();
     m.spec_dedupe.clear();
+    m.keepalive_resends.clear();
   }
   {
     std::lock_guard<std::mutex> l(m.in_mu);
@@ -1024,6 +1066,7 @@ void Carrier::SetRoom(const wire::Members& members) {
       m.histories.clear();  // D6: another token, or no room: the send histories and the arrival table start empty
       m.spec_resends.clear();
       m.spec_dedupe.clear();
+      m.keepalive_resends.clear();
       {
         std::lock_guard<std::mutex> l2(m.in_mu);  // mu -> in_mu
         m.table.Clear();
@@ -1102,6 +1145,7 @@ void Carrier::ClearRoom() {
   m.histories.clear();  // D6
   m.spec_resends.clear();
   m.spec_dedupe.clear();
+  m.keepalive_resends.clear();
   {
     std::lock_guard<std::mutex> l2(m.in_mu);  // mu -> in_mu
     m.table.Clear();
@@ -1171,6 +1215,13 @@ bool Carrier::SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram
       if (m.spec_resends.size() >= Impl::kMaxSpectatorResends) m.spec_resends.pop_front();
       m.spec_resends.push_back(
           {m.Now() + Impl::kSpectatorResendDelayMs, to_number, Bytes(datagram.begin(), datagram.end())});
+    } else if (!info && !spec && k > 0 && match::IsRoomKeepalivePacket(datagram)) {
+      const uint32_t now_ka = m.Now();
+      const uint32_t delays[2] = {Impl::kKeepaliveResend1Ms, Impl::kKeepaliveResend2Ms};
+      for (uint32_t delay_ms : delays) {
+        if (m.keepalive_resends.size() >= Impl::kMaxKeepaliveResends) m.keepalive_resends.pop_front();
+        m.keepalive_resends.push_back({now_ka + delay_ms, to_number, Bytes(datagram.begin(), datagram.end())});
+      }
     }
   }
   {
@@ -1255,6 +1306,14 @@ std::optional<uint32_t> Carrier::MemberSilenceMs(uint32_t number) const {
   auto it = impl_->members.find(number);
   if (it == impl_->members.end() || !it->second.rx_ever) return std::nullopt;
   return HeldAgeMs(impl_->Now(), it->second.last_rx_ms);
+}
+
+std::optional<uint32_t> Carrier::MemberGameSilenceMs(uint32_t number) const {
+  std::lock_guard<std::mutex> l(impl_->mu);
+  if (!impl_->room) return std::nullopt;
+  auto it = impl_->members.find(number);
+  if (it == impl_->members.end() || !it->second.game_rx_ever) return std::nullopt;
+  return HeldAgeMs(impl_->Now(), it->second.last_game_rx_ms);
 }
 
 std::optional<uint32_t> Carrier::ServerSilenceMs() const {

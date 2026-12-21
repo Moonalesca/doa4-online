@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.41 (2026-12-20)
+
+### Fixed
+- **Random online lobby disconnects under packet loss:** Added staggered resends (`+150 ms`, `+350 ms`) for DOA4's 21-byte room keepalive (`0x15`) and refreshed DOA4's keepalive silence counter whenever active game traffic (`kChanGame`) proves a peer's game loop is alive, preventing false 20-second host evictions during UDP loss bursts.
+- **Mid-fight QoS double-free after rollback:** Tracked all online `XNetQosLookup` allocations in `LiveQosTracker` (up to 256 blocks) and guarded `NetDll_XNetQosRelease` against duplicate frees when a rollback savestate rewind resurrects a recently evicted room member.
+- **Online rollback desyncs, 60 Hz resim pacing, & window enforcement:** Kept `g_resim_active` active through the end of the final re-simulation frame so limiter, keepalive, and timeout hooks stay suppressed until the next live frame, suppressed D3D kick-thread keepalive re-presents during active online rollback, enforced `window_` when a mid-frame misprediction is pending (without stalling shallow in-window mispredictions), and added missing rollback memory announcements (`DOA4_RB_ANNOUNCE`).
+- **Burning stage fire, explosion, and helicopter audio volume:** Attenuated loud burning-stage ambience cues in DOATEC Great Hall (Burning: -13% on fire cues) and Tritower Heliport (Burning & Inferno: -50% on fire, timed explosions, and evacuating helicopters) without affecting other stage cues, BGM, fighter SFX, voices, or UI.
+
+## 0.4.40 (2026-12-19)
+
+> [!NOTE]
+> **Costume re-import guide for the latest character/costume models (`Esc -> Extras -> Imported costumes`):**
+> - **Re-import DOA3 costumes** to get fixed hair depth/layering on **Kasumi, Hitomi, Christie, Ein, Hayate, Ryu Hayabusa**, updated two-layer hanging braid tips on **Leifang** (`lei00`-`lei03`, `lei06`), and fixed **Ayane and Ryu Hayabusa** character-select hand poses (`#69`).
+> - **No DOA2U re-import needed** -- Ein's front bang and side hair clipping fixes and the Pass-8 transparent hair sort fix apply automatically at runtime.
+
+### Added
+- **In-game Achievements tab & hotkey (`Esc -> Achievements` / `F5`):** Added an Achievements tab to the `Esc` menu and a rebindable `F5` hotkey to view DOA4 achievements in-game.
+
+### Fixed
+- **Online rollback double hit/grab/hold sound effects:** Tagged live rollback SFX with `current_tick + 1` so rollback re-simulation no longer replays hit, grab, and hold sound effects twice.
+- **Online rollback 60 Hz pacing, character/stage select cadence, & RTT-aware resends:** Switched the rollback live-frame pacer to a phase-locked 60 Hz deadline (preventing single-frame resim bursts from drifting below 60 FPS), fixed round-transition reset handling, enabled non-blocking input drain/scoping on low-delay character/stage select screens (60 Hz select instead of ~40 Hz stalls), and tuned proactive input resend cooldowns and thresholds to account for RTT.
+- **DOA3 hair depth/layering, Ein hair clipping, & Leifang hanging braid tips:** Restored depth writes (`zwrite=1`) on paired DOA3 hair layers (fixing inside-out/translucent hair on Kasumi, Hitomi, and other DOA3 costumes), switched Pass-8 transparent object sorting to a stable sort to prevent two-layer hair foreground pop on all stages, tuned Ein's outer front bang and side hair physics chains to stop inner-layer clipping across all DOA2U/DOA3 costumes, and rebuilt Leifang's DOA3 hanging braid tips (`lei00`-`lei03`, `lei06`) as back-to-front culled double strips for full volumetric density without dark bleed or skin cutouts (`conversion_version=6`).
+- **DOA3 Ayane & Ryu Hayabusa character-select hand poses (`#69`):** Fixed swapped left/right hand morph channels during DOA3 costume conversion so Ayane and Ryu Hayabusa display their intended hand poses on character select.
+
 ## 0.4.39 (2026-12-18)
 
 > [!NOTE]

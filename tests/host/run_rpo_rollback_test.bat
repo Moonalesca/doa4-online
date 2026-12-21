@@ -8,7 +8,7 @@ set "PATH=%DOA4_LLVM_BIN%;%PATH%"
 set "OUT=%TEMP%\doa4_rpo_rollback_test"
 if not exist "%OUT%" mkdir "%OUT%"
 if exist "%OUT%\rpo_rollback_host_test.exe" del "%OUT%\rpo_rollback_host_test.exe"
-clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 -fsanitize=undefined -fsanitize-trap=undefined "%~dp0rpo_rollback_host_test.cpp" "%~dp0..\..\src\retail\rpo_rollback.cpp" /Fo"%OUT%\\" /Fe"%OUT%\rpo_rollback_host_test.exe"
+clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 -fsanitize=undefined -fsanitize-trap=undefined "%~dp0rpo_rollback_host_test.cpp" "%~dp0..\..\src\retail\rpo_rollback.cpp" "%~dp0..\..\src\rollback\rb_sfx.cpp" /Fo"%OUT%\\" /Fe"%OUT%\rpo_rollback_host_test.exe"
 if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1

@@ -69,6 +69,7 @@ duplicate_costumes | tests/host/duplicate_costumes_host_test.cpp src/doa4_duplic
 easy_mode | tests/host/easy_mode_host_test.cpp src/doa4_easy_mode.cpp |
 extras | tests/host/extras_host_test.cpp src/doa4_extras.cpp src/doa4_unlocks.cpp src/doa4_backup.cpp |
 file_rows | tests/host/file_rows_host_test.cpp src/doa4_file_rows.cpp |
+fire_audio | tests/host/fire_audio_host_test.cpp |
 freecam | tests/host/freecam_host_test.cpp src/doa4_freecam.cpp | -D_GLIBCXX_ASSERTIONS
 freecam_binds | tests/host/freecam_binds_host_test.cpp src/doa4_freecam_binds.cpp src/doa4_freecam_state.cpp | -D_GLIBCXX_ASSERTIONS
 freecam_state | tests/host/freecam_state_host_test.cpp src/doa4_freecam_state.cpp | -D_GLIBCXX_ASSERTIONS
@@ -141,7 +142,7 @@ rpo_match | tests/host/rpo_match_host_test.cpp src/retail/rpo_match.cpp | -D_GLI
 rpo_paths | tests/host/rpo_paths_host_test.cpp src/retail/rpo_paths.cpp | -D_GLIBCXX_ASSERTIONS
 rpo_promos | tests/host/rpo_promos_host_test.cpp src/retail/rpo_promos.cpp | -D_GLIBCXX_ASSERTIONS
 rpo_ready | tests/host/rpo_ready_host_test.cpp src/retail/rpo_ready.cpp | -D_GLIBCXX_ASSERTIONS
-rpo_rollback | tests/host/rpo_rollback_host_test.cpp src/retail/rpo_rollback.cpp | -D_GLIBCXX_ASSERTIONS -fsanitize=undefined -fsanitize-trap=undefined
+rpo_rollback | tests/host/rpo_rollback_host_test.cpp src/retail/rpo_rollback.cpp src/rollback/rb_sfx.cpp | -D_GLIBCXX_ASSERTIONS -fsanitize=undefined -fsanitize-trap=undefined
 select_window | tests/host/select_window_host_test.cpp src/doa4_select_window.cpp src/doa4_suits_labels.cpp src/doa4_afs_overlay.cpp | -D_GLIBCXX_ASSERTIONS
 setup_flow | tests/host/setup_flow_host_test.cpp src/doa4_setup_flow.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp |
 stage11_headlight | tests/host/stage11_headlight_host_test.cpp |
@@ -163,6 +164,7 @@ updater_refusal | tests/host/updater_refusal_host_test.cpp src/doa4_updater.cpp 
 vanilla | tests/host/vanilla_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 worker_fast | tests/host/worker_fast_host_test.cpp | -march=x86-64-v2 -mno-fma -ffp-contract=off -fno-fast-math -fno-math-errno
 
+!achievements | other: multi-step build (2 compile lines)
 !colour_costumes | windows header: tests/host/colour_costumes_host_test.cpp:57 windows.h
 !colourgen | other: multi-step build (6 compile lines)
 !d3d12_intel_policy | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\src
