@@ -106,8 +106,16 @@ ImU32 OutcomeTextColor(Outcome out) {
       return IM_COL32(120, 224, 175, 255);
     case Outcome::kThrow:
       return IM_COL32(214, 162, 255, 255);
+    case Outcome::kCounterThrow:
+      return IM_COL32(255, 206, 72, 255);
+    case Outcome::kHiCounterThrow:
+      return IM_COL32(255, 118, 56, 255);
     case Outcome::kHold:
       return IM_COL32(118, 236, 152, 255);
+    case Outcome::kCounterHold:
+      return IM_COL32(255, 206, 72, 255);
+    case Outcome::kHiCounterHold:
+      return IM_COL32(255, 118, 56, 255);
     case Outcome::kWhiff:
       return IM_COL32(165, 174, 188, 230);
     case Outcome::kHit:
@@ -121,11 +129,11 @@ void FormatAdvantage(const FighterHud& f, char* buf, size_t n) {
   if (!f.has_advantage) {
     std::snprintf(buf, n, "--");
   } else if (f.advantage > 0) {
-    std::snprintf(buf, n, "+%d", f.advantage);
+    std::snprintf(buf, n, f.advantage_at_least ? "+%d+" : "+%d", f.advantage);
   } else if (f.advantage < 0) {
-    std::snprintf(buf, n, "%d", f.advantage);
+    std::snprintf(buf, n, f.advantage_at_least ? "%d-" : "%d", f.advantage);
   } else {
-    std::snprintf(buf, n, "0");
+    std::snprintf(buf, n, f.advantage_at_least ? "0+" : "0");
   }
 }
 

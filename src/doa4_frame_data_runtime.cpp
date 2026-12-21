@@ -2,10 +2,12 @@
 
 #include "doa4_frame_data_runtime.h"
 
+#include <array>
 #include <atomic>
 #include <mutex>
 
 #include "doa2u_bridge.h"
+#include "doa4_sdk.h"
 #include "net/np_session.h"
 #include "retail/rpo_rollback_runtime.h"
 
@@ -53,16 +55,32 @@ void OnSimFrame(uint8_t* base) {
   int64_t frame_key = -1;
   bool is_resim = false;
   if (doa4::rpo::rollback::Active()) {
-    frame_key = doa4::rpo::rollback::CurrentCutKey();
+    frame_key = doa4::rpo::rollback::CurrentSimTickKey();
     is_resim = doa4::rpo::rollback::ResimActive();
   } else {
     frame_key = doa4::np::CurrentRollbackFrame();
     is_resim = doa4::np::RollbackResimActive();
   }
 
-  // Strictly read-only GuestBytes view (write = nullptr).
+  // Strictly read-only GuestBytes view (write = nullptr) with per-tick 4 KB page validation
+  // so an unmapped hole inside [0x10000000, 0xE0000000) can never fault on Windows or Linux.
+  struct PageCacheEntry {
+    uint32_t page = 0xFFFFFFFFu;
+    bool mapped = false;
+  };
+  std::array<PageCacheEntry, 16> page_cache{};
+
   GuestBytes guest{};
-  guest.read = [base](uint32_t addr) -> uint8_t { return base[addr]; };
+  guest.read = [base, &page_cache](uint32_t addr) -> uint8_t {
+    const uint32_t page = addr & ~0xFFFu;
+    const size_t idx = (page >> 12) & (page_cache.size() - 1u);
+    PageCacheEntry& slot = page_cache[idx];
+    if (slot.page != page) {
+      slot.page = page;
+      slot.mapped = doa4::sdk::IsGuestMapped(page, 1u, false);
+    }
+    return slot.mapped ? base[addr] : uint8_t{0};
+  };
 
   const RawTick tick = ReadRawTick(guest);
   HudSnapshot latest{};

@@ -2462,6 +2462,9 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
         doa4::rb::sfx::TheSfx().PruneConfirmed(cap);
       }
       s.rb_list_cut_done = true;  // f0 is already saved in the savestate ring; skip ListFrame on this pass
+      g_rb_np_active.store(true, std::memory_order_release);
+      g_rb_np_resim_active.store(start_discard, std::memory_order_release);
+      g_rb_current_frame.store(f0, std::memory_order_release);
       s.last_hook_end_us = Now(s);
       return;
     }

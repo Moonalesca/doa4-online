@@ -28,6 +28,7 @@ bool Active();
 bool ResimActive();
 bool GpuDiscardActive();
 int64_t CurrentCutKey();
+int64_t CurrentSimTickKey();
 bool TakeSceneDiscontinuity();
 HudState HudSnapshot();
 
@@ -58,6 +59,7 @@ inline bool Active() { return false; }
 inline bool ResimActive() { return false; }
 inline bool GpuDiscardActive() { return false; }
 inline int64_t CurrentCutKey() { return -1; }
+inline int64_t CurrentSimTickKey() { return -1; }
 inline bool TakeSceneDiscontinuity() { return false; }
 inline HudState HudSnapshot() { return HudState{}; }
 inline FrameHeadAction OnFrameHead(::PPCContext&, uint8_t*) { return FrameHeadAction::kInactive; }

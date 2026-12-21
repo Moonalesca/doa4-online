@@ -51,7 +51,7 @@ bool IsOffensiveState(uint8_t st) {
 }
 
 bool IsActionable(const RawFighter& f) {
-  if (f.state == kStateNeutral || f.state == kStateMoveOrJump || f.state == kStateSpecialMove) {
+  if (f.state == kStateNeutral || f.state == kStateMoveOrJump) {
     return true;
   }
   return f.can_act;
@@ -163,12 +163,12 @@ void PopulateMovePackFields(const GuestBytes& guest, uint8_t table_slot, uint16_
   const uint32_t attack_rows_ptr = guest.ReadBe32(pack_base + kPackAttackRowsOffset);
   const uint32_t timing_rows_ptr = guest.ReadBe32(pack_base + kPackTimingRowsOffset);
 
-  if (!IsValidGuestPtr(moves_ptr, 2u) || !IsValidGuestPtr(attack_rows_ptr, 2u)) return;
+  if (!IsValidGuestPtr(moves_ptr, 2u) || !IsValidGuestPtr(attack_rows_ptr, 4u)) return;
   if (attack_rows_ptr <= moves_ptr) return;
 
   const uint32_t move_count =
       std::min<uint32_t>((attack_rows_ptr - moves_ptr) / kMoveEntrySize, kMaxMoveCountPerPack);
-  if (uint32_t(move_id) > move_count) return;
+  if (uint32_t(move_id) >= move_count) return;
 
   if (IsValidGuestPtr(timing_rows_ptr, 2u)) {
     const uint32_t t_addr = timing_rows_ptr + uint32_t(move_id) * 16u;
@@ -285,8 +285,16 @@ const char* OutcomeText(Outcome outcome, bool compact) {
       return "GUARD";
     case Outcome::kThrow:
       return "THROW";
+    case Outcome::kCounterThrow:
+      return compact ? "C-THROW" : "COUNTER THROW";
+    case Outcome::kHiCounterThrow:
+      return compact ? "HI-THROW" : "HI-COUNTER THROW";
     case Outcome::kHold:
       return "HOLD";
+    case Outcome::kCounterHold:
+      return compact ? "C-HOLD" : "COUNTER HOLD";
+    case Outcome::kHiCounterHold:
+      return compact ? "HI-HOLD" : "HI-COUNTER HOLD";
     case Outcome::kNone:
     default:
       return "";
@@ -553,12 +561,17 @@ void Tracker::StepCore(const RawTick& tick) {
 
   // Early follow-up protection: if the currently-free side starts a brand-new attack while the opponent
   // is still locked from the previous hit, freeze live counting so we do not overwrite a big stun
-  // advantage with a tiny 2-frame cancel gap.
+  // advantage with a tiny 2-frame cancel gap. If no static preview was available, mark the partial
+  // observed count as a lower bound (`+N+` / `-N-`).
   for (uint32_t s = 0; s < 2u; ++s) {
     const uint32_t opp = s ^ 1u;
     if (new_offense[s] && state_.exchange_has_contact && !actionable[opp] &&
         (state_.exchange_counting || state_.exchange_has_preview)) {
       state_.exchange_early_followup = true;
+      if (!state_.exchange_has_preview && state_.exchange_counting) {
+        state_.snap.fighters[0].advantage_at_least = true;
+        state_.snap.fighters[1].advantage_at_least = true;
+      }
       state_.exchange_counting = false;
     }
   }
@@ -586,6 +599,8 @@ void Tracker::StepCore(const RawTick& tick) {
 
       ahud.outcome = Outcome::kBlock;
       dhud.outcome = Outcome::kGuard;
+      ahud.advantage_at_least = false;
+      dhud.advantage_at_least = false;
       ahud.frames_since_update = 0u;
       dhud.frames_since_update = 0u;
 
@@ -622,11 +637,13 @@ void Tracker::StepCore(const RawTick& tick) {
         atk_out = Outcome::kHiCounterHit;
       } else if (df.hit_state_class == 2u) {
         atk_out = Outcome::kCounterHit;
-      } else if (df.hit_state_class == 3u || df.stun_state != 0u) {
+      } else if (df.stun_state != 0u || df.state == kStateHitstun) {
         atk_out = Outcome::kStun;
       }
       ahud.outcome = atk_out;
       dhud.outcome = Outcome::kNone;
+      ahud.advantage_at_least = false;
+      dhud.advantage_at_least = false;
       ahud.frames_since_update = 0u;
       dhud.frames_since_update = 0u;
 
@@ -660,8 +677,16 @@ void Tracker::StepCore(const RawTick& tick) {
       state_.exchange_has_preview = false;
 
       ahud.hit_level = HitLevel::kThrow;
-      ahud.outcome = Outcome::kThrow;
+      if (df.throw_state_class == 1u) {
+        ahud.outcome = Outcome::kHiCounterThrow;
+      } else if (df.throw_state_class == 2u) {
+        ahud.outcome = Outcome::kCounterThrow;
+      } else {
+        ahud.outcome = Outcome::kThrow;
+      }
       dhud.outcome = Outcome::kNone;
+      ahud.advantage_at_least = false;
+      dhud.advantage_at_least = false;
       ahud.frames_since_update = 0u;
       dhud.frames_since_update = 0u;
       continue;
@@ -679,8 +704,16 @@ void Tracker::StepCore(const RawTick& tick) {
       state_.exchange_has_preview = false;
 
       ahud.hit_level = HitLevel::kHold;
-      ahud.outcome = Outcome::kHold;
+      if (df.throw_state_class == 1u) {
+        ahud.outcome = Outcome::kHiCounterHold;
+      } else if (df.throw_state_class == 2u) {
+        ahud.outcome = Outcome::kCounterHold;
+      } else {
+        ahud.outcome = Outcome::kHold;
+      }
       dhud.outcome = Outcome::kNone;
+      ahud.advantage_at_least = false;
+      dhud.advantage_at_least = false;
       ahud.frames_since_update = 0u;
       dhud.frames_since_update = 0u;
       continue;
@@ -706,8 +739,10 @@ void Tracker::StepCore(const RawTick& tick) {
         if (!state_.exchange_has_preview ||
             state_.exchange_running_adv >= state_.exchange_preview_abs) {
           state_.snap.fighters[free_side].has_advantage = true;
+          state_.snap.fighters[free_side].advantage_at_least = false;
           state_.snap.fighters[free_side].advantage = state_.exchange_running_adv;
           state_.snap.fighters[locked_side].has_advantage = true;
+          state_.snap.fighters[locked_side].advantage_at_least = false;
           state_.snap.fighters[locked_side].advantage = -state_.exchange_running_adv;
           state_.snap.fighters[free_side].frames_since_update = 0u;
           state_.snap.fighters[locked_side].frames_since_update = 0u;
@@ -718,8 +753,10 @@ void Tracker::StepCore(const RawTick& tick) {
         const uint8_t free_side = state_.exchange_free_side;
         const uint8_t locked_side = free_side ^ 1u;
         state_.snap.fighters[free_side].has_advantage = true;
+        state_.snap.fighters[free_side].advantage_at_least = false;
         state_.snap.fighters[free_side].advantage = state_.exchange_running_adv;
         state_.snap.fighters[locked_side].has_advantage = true;
+        state_.snap.fighters[locked_side].advantage_at_least = false;
         state_.snap.fighters[locked_side].advantage = -state_.exchange_running_adv;
         state_.snap.fighters[free_side].frames_since_update = 0u;
         state_.snap.fighters[locked_side].frames_since_update = 0u;
@@ -727,8 +764,10 @@ void Tracker::StepCore(const RawTick& tick) {
                  !state_.exchange_early_followup) {
         // Both sides returned to neutral on the exact same tick (0 advantage).
         state_.snap.fighters[0].has_advantage = true;
+        state_.snap.fighters[0].advantage_at_least = false;
         state_.snap.fighters[0].advantage = 0;
         state_.snap.fighters[1].has_advantage = true;
+        state_.snap.fighters[1].advantage_at_least = false;
         state_.snap.fighters[1].advantage = 0;
       }
       state_.exchange_has_contact = false;

@@ -202,6 +202,15 @@ void TestReadRawTickAndTableBounds() {
   const RawTick bad_ptr_tick = ReadRawTick(g.View());
   CHECK(!bad_ptr_tick.fighters[0].has_table_timing);
   CHECK(!bad_ptr_tick.fighters[1].has_received_guard_adv);
+
+  // Off-by-one boundary check (Finding #4): move_id == move_count (100) is past the 0..99 entries!
+  g.WriteBe32(slot0 + kPackMovesOffset, kMovesPtr);
+  g.WriteBe32(slot0 + kPackAttackRowsOffset, kAttackRowsPtr);
+  g.WriteBe32(slot0 + kPackTimingRowsOffset, kTimingRowsPtr);
+  g.WriteBe16(f0 + kFighterMoveIdOffset, 100u);  // move_count == 100 -> out of range!
+  const RawTick oob_move_tick = ReadRawTick(g.View());
+  CHECK(!oob_move_tick.fighters[0].has_table_timing);
+  CHECK(!oob_move_tick.fighters[0].has_table_guard_adv);
 }
 
 void TestWhiffShowsStartupAndDashAdvantage() {
@@ -400,6 +409,30 @@ void TestHitAndCounterHitPreview() {
     CHECK(tr.Snapshot().fighters[0].has_advantage);
     CHECK(tr.Snapshot().fighters[0].advantage == +4);
   }
+  // Finding #5: hit_state_class == 3 (crouching/guarding victim) with stun_state == 0 and state == 9
+  // must report kHit (NOT kStun), while still keeping the +3 bonus from 825127C0.c.
+  {
+    Tracker tr;
+    RawTick t = MakeBaseFightTick();
+    t.fighters[0].move_id = 20;
+    t.fighters[0].state = kStateStrike;
+    t.fighters[0].can_act = false;
+    t.fighters[0].move_started = true;
+    t.fighters[0].attack_phase = 1;
+    t.fighters[1].move_id = 0x4100;
+    t.fighters[1].state = kStateKnockdownOrHit;
+    t.fighters[1].can_act = false;
+    t.fighters[1].got_hit = true;
+    t.fighters[1].hit_committed = true;
+    t.fighters[1].hit_state_class = 3;  // Crouching/guarding victim, NOT stun
+    t.fighters[1].stun_state = 0;
+    t.fighters[1].has_received_hit_adv = true;
+    t.fighters[1].received_hit_adv = -2;
+    tr.Step(t);
+
+    CHECK(tr.Snapshot().fighters[0].outcome == Outcome::kHit);
+    CHECK(tr.Snapshot().fighters[0].advantage == +5);
+  }
 }
 
 void TestCriticalStunLiveCountAndEarlyFollowup() {
@@ -476,6 +509,38 @@ void TestCriticalStunLiveCountAndEarlyFollowup() {
   CHECK(tr.Snapshot().fighters[0].startup == 15u);
   CHECK(tr.Snapshot().fighters[0].has_advantage);
   CHECK(tr.Snapshot().fighters[0].advantage == +10);
+  CHECK(!tr.Snapshot().fighters[0].advantage_at_least);
+
+  // Finding #7: No-preview critical stun canceled after 2 ticks of live counting must mark
+  // advantage_at_least == true (rendered "+2+" instead of a misleading bare "+2").
+  tr.Reset();
+  for (int f = 0; f < 9; ++f) {
+    RawTick t = MakeBaseFightTick();
+    if (f < 4) {
+      t.fighters[0].move_id = 33;
+      t.fighters[0].state = kStateStrike;
+      t.fighters[0].can_act = false;
+      t.fighters[0].move_started = (f == 0);
+      t.fighters[0].attack_phase = (f == 0) ? 1u : 2u;
+    } else if (f >= 6) {
+      t.fighters[0].move_id = 34;
+      t.fighters[0].state = kStateStrike;
+      t.fighters[0].can_act = false;
+      t.fighters[0].move_started = (f == 6);
+      t.fighters[0].attack_phase = 0;
+    }
+    t.fighters[1].state = kStateHitstun;
+    t.fighters[1].stun_state = 1;
+    t.fighters[1].can_act = false;
+    t.fighters[1].got_hit = (f == 0);
+    t.fighters[1].hit_committed = (f == 0);
+    tr.Step(t);
+  }
+  CHECK(tr.Snapshot().fighters[0].has_advantage);
+  CHECK(tr.Snapshot().fighters[0].advantage == +2);
+  CHECK(tr.Snapshot().fighters[0].advantage_at_least);
+  CHECK(tr.Snapshot().fighters[1].advantage == -2);
+  CHECK(tr.Snapshot().fighters[1].advantage_at_least);
 }
 
 void TestThrowAndHoldTracking() {
@@ -499,12 +564,13 @@ void TestThrowAndHoldTracking() {
     }
     tr.Step(t);
   }
-  CHECK(tr.Snapshot().fighters[0].outcome == Outcome::kThrow);
+  // Finding #6: throw_state_class == 1 -> kHiCounterThrow; == 2 -> kCounterThrow (same for holds).
+  CHECK(tr.Snapshot().fighters[0].outcome == Outcome::kHiCounterThrow);
   CHECK(tr.Snapshot().fighters[0].hit_level == HitLevel::kThrow);
   CHECK(tr.Snapshot().fighters[0].has_advantage);
   CHECK(tr.Snapshot().fighters[0].advantage == +8);
 
-  // Hold connect: P2 state 6 (Holder), P1 state 0xB (Held).
+  // Hold connect: P2 state 6 (Holder), P1 state 0xB (Held), throw_state_class == 2 -> kCounterHold.
   tr.Reset();
   for (int f = 0; f < 10; ++f) {
     RawTick t = MakeBaseFightTick();
@@ -517,12 +583,31 @@ void TestThrowAndHoldTracking() {
     if (f < 9) {
       t.fighters[0].state = kStateHeld;
       t.fighters[0].can_act = false;
+      t.fighters[0].throw_state_class = 2;  // Counter Hold
     }
     tr.Step(t);
   }
-  CHECK(tr.Snapshot().fighters[1].outcome == Outcome::kHold);
+  CHECK(tr.Snapshot().fighters[1].outcome == Outcome::kCounterHold);
   CHECK(tr.Snapshot().fighters[1].has_advantage);
   CHECK(tr.Snapshot().fighters[1].advantage == +5);
+
+  // Finding #8: kStateSpecialMove (0x0D) with can_act == false is NOT actionable!
+  tr.Reset();
+  for (int f = 0; f < 6; ++f) {
+    RawTick t = MakeBaseFightTick();
+    // P1 is in state 0x0D (uncancelable dash/special) with can_act == false while P2 is in guard.
+    t.fighters[0].move_id = 60;
+    t.fighters[0].state = (f == 0) ? kStateStrike : kStateSpecialMove;
+    t.fighters[0].can_act = false;
+    t.fighters[0].move_started = (f == 0);
+    t.fighters[0].attack_phase = (f == 0) ? 1u : 2u;
+    t.fighters[1].state = kStateGuard;
+    t.fighters[1].can_act = false;
+    t.fighters[1].hit_committed = (f == 0);
+    tr.Step(t);
+  }
+  // Neither side became actionable during f=0..5 -> advantage must NOT have counted up to +5!
+  CHECK(!tr.Snapshot().fighters[0].has_advantage);
 }
 
 void TestPauseFreezeAndRoundReset() {

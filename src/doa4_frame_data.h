@@ -66,7 +66,7 @@ inline constexpr uint32_t kSideHitAttackerMoveIdOffset = 0x46u;
 inline constexpr uint32_t kSideHitReactionIdOffset = 0x4Au;
 inline constexpr uint32_t kSideHitAttackerSlotOffset = 0x55u;
 inline constexpr uint32_t kSideHitFromBackupOffset = 0x5Bu;
-inline constexpr uint32_t kSideHitStateClassOffset = 0x61u;    // 0 normal, 1 Hi-CH, 2 CH, 3 Stun
+inline constexpr uint32_t kSideHitStateClassOffset = 0x61u;    // 0 normal, 1 Hi-CH, 2 CH, 3 crouching/guarding
 inline constexpr uint32_t kSideThrowStateClassOffset = 0x62u;  // 0 normal, 1 Hi-CH, 2 CH
 inline constexpr uint32_t kSideStunStateOffset = 0x70u;        // 0 none, 1/2 stun
 
@@ -131,7 +131,11 @@ enum class Outcome : uint8_t {
   kBlock,
   kGuard,
   kThrow,
+  kCounterThrow,
+  kHiCounterThrow,
   kHold,
+  kCounterHold,
+  kHiCounterHold,
 };
 
 enum class FighterActionState : uint8_t {
@@ -229,6 +233,7 @@ struct FighterHud {
   uint16_t recovery = 0;
   bool has_breakdown = false;  // true when startup/active/recovery all come from table
   bool has_advantage = false;
+  bool advantage_at_least = false;  // true when a no-preview stun/throw/hold was canceled early into a follow-up
   int advantage = 0;
   HitLevel hit_level = HitLevel::kNone;
   Outcome outcome = Outcome::kNone;
