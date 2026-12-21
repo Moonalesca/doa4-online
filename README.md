@@ -19,6 +19,7 @@ Forked from [parkerallan/doa4-recomp](https://github.com/parkerallan/doa4-recomp
 - [DOA ONLINE](#doa-online)
   - [Private 2-player matches (Lobby Code)](#private-2-player-matches-lobby-code)
 - [PC features & enhancements](#pc-features--enhancements)
+  - [Live frame data display](#live-frame-data-display)
 - [Custom costumes](#custom-costumes)
   - [DOAX2 swimsuits](#doax2-swimsuits)
   - [DOA2U costumes](#doa2u-costumes)
@@ -142,9 +143,40 @@ For unranked 2-player direct matches outside the public server (where **Alpha-15
 - **Unlocked frame rate (120 / 240 / Unlocked FPS — experimental):** Select under **Esc -> Game -> Frame rate** (requires VSync off and a restart). Uses predicted presentation during live fights at 1x–3x render scale, automatically adapting to GPU headroom and stepping down cleanly to 60 FPS in menus, intros/outros, KO slow-motion, Free Camera, 4x scale, or DOA ONLINE rooms.
 - **Free Camera (`F1` or `L3 + R3`, offline only):** Full 3D noclip fly camera through walls, floors, and stage tiers with pause (`Start` / `P`), +1 frame step (`Y` / `.`), `0.25x`–`2x` speed tiers (`D-Pad Left/Right` or `-`/`=`), `4x` boost (`A` / `Shift`), full-quality photo capture (`X` / `F12`), 2D HUD toggle (`L3` / `U`), controls HUD toggle (`B` / `H`), look sensitivity slider, and remappable bindings under **Esc -> Controls -> Free Camera**.
 - **Live hitbox & hurtbox overlay (`F10`):** Toggleable local-only 3D overlay (red = active hitbox, yellow = hurtbox) that hides automatically on menus and pause screens and is never visible to other players online.
+- **Live frame data display (`F2`):** Toggleable local-only HUD (**Off / Simple / Detailed**) with optional **3D fighter tint** showing real-time startup, frame advantage, move properties, and spacing in any mode ([details below](#live-frame-data-display)).
 - **Alternate stage tier starting points:** Press **Up/Down** on Stage Select to start directly on lower tiers: *Seaside Market – Beach*, *Ninja Hideout – Cavern*, and *Temple – Basement* (works offline and online, with dedicated lower-tier camera previews and Sparring reset support).
 - **Time Attack (Tag) — All Stages:** Choose between retail stages or all 16 stages when entering Tag Time Attack, complete with separate offline personal-best records and dedicated online World Ranking boards (toggle with **Y**).
 - **`RANDOM` costume slot & costume set filter:** Switch between **ALL**, **DOA2U**, **DOA3**, **DOA4**, and **DOAX2** costume sets on Character Select (with per-character, per-set cursor memory). The **`RANDOM`** slot at the end of each list rolls from the active set (or all unlocked/installed costumes on **ALL**) and automatically re-rolls on offline Versus rematches.
+
+### Live frame data display
+
+Press **`F2`** anytime to cycle **Off -> Simple -> Detailed -> Off**, or configure **Frame data display** and **3D fighter tint** under **Esc -> Game -> General** (rebindable under **Controls -> Hotkeys**). The overlay is local-only, hides automatically on menus, character select, intros, and pause screens, and works in offline modes, Sparring, Command Training, Private Match Netplay, and DOA ONLINE lobbies without affecting gameplay or other players.
+
+- **Simple mode:** Compact bottom strip showing startup (`i10`), frame advantage (`+3`, `-7`), hit level, and outcome.
+- **Detailed mode:** Full 3-row panel per fighter with frame breakdown, advantage & defender state, late-active meaty bonus, damage/combo readout, live action state, posture (`STAND` / `CROUCH` / `AIR` / `DOWN`), move property tags, and a center **`DIST`** meter readout.
+- **3D fighter tint:** Optional toggle beside the dropdown that tints fighter models **blue** while actionable/plus and **red** while recovering/minus or stunned (visual-only on your screen).
+- **Advantage color coding:** **Blue** (`+1` or better) = plus; **White** (`0`) = neutral; **Orange** (`-1` to `-4`) = safe minus; **Red** (`-5` to `-8`) = throw-punishable; **Bright red** (`-9` or worse) = strike-punishable.
+
+#### Abbreviations & suffixes
+
+| Symbol | Meaning |
+|---|---|
+| `iN` *(e.g. `i10`)* | **Startup / impact frames** — connects on frame `N`. |
+| `(N)` *(e.g. `(3)`)* | **Active frames** — how many frames the hitbox stays active. |
+| `NR` *(e.g. `14R`)* | **Recovery frames** after active frames end. |
+| `NT` *(e.g. `27T`)* | **Total move duration** (`startup + active + recovery`). |
+| `+NM` *(e.g. `+1M`)* | **Meaty / late-active bonus** — connected on a later active frame, adding `+N` extra frames of advantage. |
+| `a` *(e.g. `+30a`)* | **Airborne / launched** — opponent is launched into the air. |
+| `d` *(e.g. `+24d`)* | **Down / knockdown** — opponent is knocked to the ground. |
+| `c` *(e.g. `+2c`)* | **Crouching** — opponent is forced into a crouching state. |
+| Trailing `+` / `-` *(e.g. `+12+`, `-5-`)* | **Lower bound** — an early cancel or follow-up ended counting before full recovery, so true advantage was at least that amount. |
+| `TRK` | **Tracking** — circular/homing attack that tracks sidesteps / free-step. |
+| `GB` | **Guard Break** — attack leaves the attacker plus on block. |
+| `TC` | **Tech Crouch** — high-crushing move that ducks under high attacks. |
+| `TJ` | **Tech Jump** — low-crushing airborne move that jumps over low attacks. |
+| `CH` / `HI-CH` | **Counter Hit** / **Hi-Counter Hit** (`C-THROW` / `HI-THROW` and `C-HOLD` / `HI-HOLD` for throws and holds). |
+| `PUNISH` | **Punish** — struck the opponent during their recovery frames. |
+| `DIST` | **Distance** between P1 and P2 in meters (Detailed mode). |
 
 ---
 
@@ -202,7 +234,7 @@ Press **Esc** (or the **Xbox / PS** controller button) anytime to open the overl
 
 | Tab | What's inside |
 |---|---|
-| **Game** | **General** (**Language** [8 languages], **Skip intro at start-up**, **Discord Rich Presence**, **Offline player name**, **Easy mode** [offline]), **Audio** (**Volume** 0–200%, **Slow the sound with the game**, **Speakers** Automatic / Stereo / 5.1), **Video** (**Display mode**, **VSync**, **Output size**, **Show FPS** `F7`, **Show hitboxes / hurtboxes** `F10`, **Render scale** x1 720p to x5 3600p, **Frame rate** 60 / 120 / 240 / Unlocked, **Anti-aliasing**, **Texture filtering**, **Batch GPU uploads** [on by default; follows your own setting in DOA ONLINE lobbies]), and **Files and saves** (**Game files** & **Save data** folders + **Move files into game folder...**). |
+| **Game** | **General** (**Language** [8 languages], **Skip intro at start-up**, **Discord Rich Presence**, **Offline player name**, **Easy mode** [offline], **Show hitboxes / hurtboxes** `F10`, **Frame data display** `F2` [Off / Simple / Detailed] & **3D fighter tint**), **Audio** (**Volume** 0–200%, **Slow the sound with the game**, **Speakers** Automatic / Stereo / 5.1), **Video** (**Display mode**, **VSync**, **Output size**, **Show FPS** `F7`, **Render scale** x1 720p to x5 3600p, **Frame rate** 60 / 120 / 240 / Unlocked, **Anti-aliasing**, **Texture filtering**, **Batch GPU uploads** [on by default; follows your own setting in DOA ONLINE lobbies]), and **Files and saves** (**Game files** & **Save data** folders + **Move files into game folder...**). |
 | **Controls** | Per-slot **Controller remapping** (P1–P4, requires default SDL backend) & **Vibration** toggle, **Keyboard as controller** (P1–P4 + remappable keys; `Enter` is Start), **Free Camera** enable/sensitivity/bindings, and the **Hotkeys** table (rebindable with automatic conflict swapping; `Open / close this menu` always keeps a key). |
 | **Photo** | **F12** clean frame capture (no overlays), **Format** (PNG monitor size, PNG full render size, JPG full render size), **Folder** (default `Pictures/DOA4`), and **In-game snapshots** auto-copy (saves a full-quality copy whenever you save to DOA4's in-game Album). |
 | **Extras** | **Vanilla DoA4 content only** toggle (restart), **Unlocks** (characters, costumes, voices, stages, or everything — auto-backs up your save first) & **Wipe unlocks...**, **Game tweaks** (*All stages in Tag battle*, *Hidden characters in multiplayer select*, *Alpha-152 playable* [restart]), **Extra costumes** (*Helena's opera dress*, *Kokoro's kimonos*, *Christie's cutscene costume* — with reflections/shadows after restart), **Physics** (`Age:` 1–99; 18 = retail), and the **DOAX2**, **DOA2U (NTSC)**, and **DOA3 (Japan)** importers. |
@@ -227,6 +259,7 @@ Default keys (all rebindable under **Controls -> Hotkeys**):
 |---|---|
 | **Esc** | Open / close the Esc menu |
 | **F1** | Toggle Free Camera *(offline only; controller default: `L3 + R3`)* |
+| **F2** | Cycle live frame data display (`Off` / `Simple` / `Detailed`, *local only*) |
 | **F3** | Debug overlay |
 | **F4** | Settings overlay |
 | **F5** | Achievements overlay |

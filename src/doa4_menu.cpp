@@ -237,6 +237,11 @@ std::string ShowFpsLabel() {
   return hotkeys::WithKey("Show FPS over the game",
                           rex::cvar::Query<std::string>(hotkeys::kHotkeys[hotkeys::kFps].cvar));
 }
+// The Frame data display selector label, with its current cycle hotkey ("Frame data display (F2)" at default).
+std::string FrameDataLabel() {
+  return hotkeys::WithKey("Frame data display",
+                          rex::cvar::Query<std::string>(hotkeys::kHotkeys[hotkeys::kFrameData].cvar));
+}
 // The menu's Close button, with the menu hotkey's current key ("Close (Esc)" at the default).
 std::string CloseLabel() {
   return hotkeys::WithKey("Close", rex::cvar::Query<std::string>(hotkeys::kHotkeys[hotkeys::kMenu].cvar));
@@ -1043,6 +1048,8 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
   w.push_back(toggle("VSync"));
   w.push_back(row({text(kOutputSizeLabel), display::MenuPx(kOutputSizeComboWidth, ImGui::GetFontSize())}));
   w.push_back(toggle(ShowFpsLabel()));
+  w.push_back(row({toggle("Show hitboxes / hurtboxes (F10)"), text(FrameDataLabel()),
+                   display::MenuPx(140.0f, ImGui::GetFontSize()), toggle("3D fighter tint")}));
   w.push_back(display::MenuPx(kRenderScaleComboWidth, ImGui::GetFontSize()));
   w.push_back(display::MenuPx(kFrameRateComboWidth, ImGui::GetFontSize()));
   w.push_back(text("Turn VSync off above for 120+ FPS (active in offline fights)."));
@@ -1209,17 +1216,6 @@ void MenuDialog::DrawVideoSettings() {
       host_.online.shown_changed();
     }
   }
-
-  bool show_hitboxes = rex::cvar::Query<bool>("doa4_show_hitboxes");
-  ImGui::BeginDisabled(!host_.guest);
-  if (ImGui::Checkbox("Show hitboxes / hurtboxes (F10)###show_hitboxes", &show_hitboxes)) {
-    if (SetPresentationSetting("doa4_show_hitboxes", show_hitboxes ? "true" : "false", false) &&
-        host_.set_hitboxes && host_.defer) {
-      host_.defer([fn = host_.set_hitboxes, show_hitboxes] { fn(show_hitboxes); });
-    }
-  }
-  ImGui::EndDisabled();
-  ImGui::TextDisabled("Red = hitbox, yellow = hurtbox. Local only (never shown to other players online).");
 
   ImGui::SeparatorText("Render scale");
   int& saved_scale = *host_.saved_scale;
@@ -2733,6 +2729,56 @@ void MenuDialog::DrawDiscordSettings() {
   ImGui::TextDisabled("%s", DiscordNote());
 }
 
+void MenuDialog::DrawOverlaySettings() {
+  bool show_hitboxes = rex::cvar::Query<bool>("doa4_show_hitboxes");
+  const frame_data::DisplayMode fd_mode =
+      frame_data::ParseDisplayMode(rex::cvar::Query<std::string>("doa4_frame_data"));
+
+  ImGui::BeginDisabled(!host_.guest);
+  if (ImGui::Checkbox("Show hitboxes / hurtboxes (F10)###show_hitboxes", &show_hitboxes)) {
+    if (SetPresentationSetting("doa4_show_hitboxes", show_hitboxes ? "true" : "false", false) &&
+        host_.set_hitboxes && host_.defer) {
+      host_.defer([fn = host_.set_hitboxes, show_hitboxes] { fn(show_hitboxes); });
+    }
+  }
+  ImGui::SameLine(0.0f, display::MenuPx(18.0f, ImGui::GetFontSize()));
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted(FrameDataLabel().c_str());
+  ImGui::SameLine();
+  ImGui::SetNextItemWidth(display::MenuPx(140.0f, ImGui::GetFontSize()));
+  if (ImGui::BeginCombo("##frame_data_mode", frame_data::DisplayModeLabel(fd_mode))) {
+    constexpr frame_data::DisplayMode kModes[] = {
+        frame_data::DisplayMode::kOff,
+        frame_data::DisplayMode::kSimple,
+        frame_data::DisplayMode::kDetailed,
+    };
+    for (frame_data::DisplayMode m : kModes) {
+      const bool selected = (fd_mode == m);
+      if (ImGui::Selectable(frame_data::DisplayModeLabel(m), selected) && !selected) {
+        if (SetPresentationSetting("doa4_frame_data", frame_data::DisplayModeName(m), true) &&
+            host_.set_frame_data && host_.defer) {
+          host_.defer([fn = host_.set_frame_data, m] { fn(m); });
+        }
+      }
+      if (selected) ImGui::SetItemDefaultFocus();
+    }
+    ImGui::EndCombo();
+  }
+  ImGui::SameLine(0.0f, display::MenuPx(12.0f, ImGui::GetFontSize()));
+  bool fd_tint = rex::cvar::Query<bool>("doa4_frame_data_tint");
+  ImGui::BeginDisabled(fd_mode == frame_data::DisplayMode::kOff);
+  if (ImGui::Checkbox("3D fighter tint###frame_data_tint", &fd_tint)) {
+    if (SetPresentationSetting("doa4_frame_data_tint", fd_tint ? "true" : "false", false) &&
+        host_.set_frame_data_tint && host_.defer) {
+      host_.defer([fn = host_.set_frame_data_tint, fd_tint] { fn(fd_tint); });
+    }
+  }
+  ImGui::EndDisabled();
+  ImGui::EndDisabled();
+  ImGui::TextDisabled("Red = hitbox, yellow = hurtbox.");
+  ImGui::TextDisabled("Frame data: shows startup and +/- frame advantage (blue = plus, red = recovering).");
+}
+
 void MenuDialog::DrawPlayerNameSettings() {
   if (!local_name_seeded_) {
     local_name_seeded_ = true;
@@ -3022,6 +3068,10 @@ void MenuDialog::DrawGameTab() {
       DrawPlayerNameSettings();
       ImGui::PopID();
     }
+    ImGui::SeparatorText("Overlays");
+    ImGui::PushID("overlays");
+    DrawOverlaySettings();
+    ImGui::PopID();
     ImGui::Spacing();
   }
   if (ImGui::CollapsingHeader("Audio", ImGuiTreeNodeFlags_DefaultOpen)) {

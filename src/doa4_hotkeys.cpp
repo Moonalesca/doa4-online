@@ -7,7 +7,7 @@
 
 namespace doa4::hotkeys {
 
-const std::array<Hotkey, 13> kHotkeys = {{
+const std::array<Hotkey, 14> kHotkeys = {{
     {"bind_doa4_menu", "Open / close this menu", "Escape"},
     {"bind_doa4_fullscreen", "Fullscreen / windowed", "F11"},
     {"bind_doa4_photo", "Take a photo", "F12"},
@@ -21,6 +21,7 @@ const std::array<Hotkey, 13> kHotkeys = {{
     {"bind_console", "Console", "Backtick"},
     {"bind_doa4_hitboxes", "Show hitboxes / hurtboxes", "F10"},
     {"bind_doa4_freecam", "Toggle free camera", "F1"},
+    {"bind_doa4_frame_data", "Cycle frame data overlay", "F2"},
 }};
 
 bool IsMouseKey(std::string_view key) { return key == "LMB" || key == "RMB" || key == "MMB"; }

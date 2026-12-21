@@ -49,6 +49,9 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_debug_hooks.cpp
     src/doa4_diag_overlay.cpp
     src/doa4_hitboxes.cpp
+    src/doa4_frame_data.cpp
+    src/doa4_frame_data_runtime.cpp
+    src/doa4_frame_data_overlay.cpp
     src/doa4_costume_filter.cpp
     src/doa4_costume_filter_overlay.cpp
     src/doa4_duplicate_costumes.cpp

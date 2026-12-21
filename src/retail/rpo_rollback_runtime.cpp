@@ -115,6 +115,7 @@ std::atomic<bool> g_active{false};
 std::atomic<bool> g_resim_active{false};
 std::atomic<bool> g_gpu_discard_active{false};
 std::atomic<int64_t> g_current_cut_key{-1};
+std::atomic<int64_t> g_current_sim_tick_key{-1};
 std::atomic<uint8_t> g_hud_window{0};
 std::atomic<uint8_t> g_hud_recent_depth{0};
 std::atomic<int64_t> g_hud_depth_us{0};
@@ -352,6 +353,7 @@ bool Active() { return g_active.load(std::memory_order_acquire); }
 bool ResimActive() { return g_resim_active.load(std::memory_order_acquire); }
 bool GpuDiscardActive() { return g_gpu_discard_active.load(std::memory_order_acquire); }
 int64_t CurrentCutKey() { return g_current_cut_key.load(std::memory_order_acquire); }
+int64_t CurrentSimTickKey() { return g_current_sim_tick_key.load(std::memory_order_acquire); }
 
 bool TakeSceneDiscontinuity() {
   RuntimeState& s = St();
@@ -406,6 +408,7 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
     g_active.store(false, std::memory_order_release);
     g_resim_active.store(false, std::memory_order_release);
     g_current_cut_key.store(-1, std::memory_order_release);
+    g_current_sim_tick_key.store(-1, std::memory_order_release);
     g_hud_window.store(0, std::memory_order_release);
     g_hud_recent_depth.store(0, std::memory_order_release);
     g_hud_depth_us.store(0, std::memory_order_release);
@@ -481,6 +484,7 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
         std::lock_guard<std::mutex> lk(s.mu);
         s.eng.NoteCutSaved(cut_key);
       }
+      g_current_sim_tick_key.store(rb_core::MakeCutKey(epoch, resim_next), std::memory_order_release);
       return FrameHeadAction::kSkipRecordAndRp;
     }
   }
@@ -569,6 +573,7 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
   }
   if (!active_now) {
     g_current_cut_key.store(-1, std::memory_order_release);
+    g_current_sim_tick_key.store(-1, std::memory_order_release);
     return FrameHeadAction::kInactive;
   }
 
@@ -621,6 +626,7 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
       doa4::np::SetRbSfxState(true, plan->first_resim_tick);
       g_resim_active.store(true, std::memory_order_release);
       g_current_cut_key.store(target_key, std::memory_order_release);
+      g_current_sim_tick_key.store(rb_core::MakeCutKey(epoch, plan->first_resim_tick), std::memory_order_release);
       return FrameHeadAction::kSkipRecordAndRp;
     } else {
       REXLOG_WARN("[doa4][RPO] rb load refused tick={} -> {} (depth={}): {}; falling back to lockstep this round",
@@ -714,6 +720,7 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
     std::lock_guard<std::mutex> lk(s.mu);
     s.eng.NoteCutSaved(cut_key);
   }
+  g_current_sim_tick_key.store(rb_core::MakeCutKey(epoch, current_tick), std::memory_order_release);
 
   PaceLiveFrame(pace_us, &s.pace_deadline_us);
 
