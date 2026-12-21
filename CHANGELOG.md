@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.4.42 (2026-12-21)
+
+> [!NOTE]
+> - **Unique Gamertags:** DOA ONLINE gamertags are now unique per player. If another player registered the same gamertag before you, the game will prompt you to pick a new one under **Esc -> Online** and restart.
+> - **No costume re-import needed:** All DOA2U and DOA3 costume fixes in this update apply automatically -- you do not need to re-import your costumes.
+
+### Added
+- **Friends List, Online Status, & Lobby Invites (`Esc -> Friends`):**
+  - Added a new **Friends** tab to the `Esc` menu that works with both mouse/keyboard and controller.
+  - Search for players by gamertag or quick-add people from your current lobby, and accept or decline friend requests right in-game.
+  - See when friends come online and what they are doing (menus, offline modes, in a DOA ONLINE lobby with open slot counts, or in a match).
+  - Invite friends directly into your DOA ONLINE lobby and join invites with one click. **Private lobby slots** are now strictly reserved for invited friends so public players or uninvited joins cannot take them.
+  - Includes bottom-center pop-up notifications for friend requests, invites, and friends coming online, plus privacy options (**Appear Offline** and **Invite-Only** joins).
+- **In-Game Online Chat:**
+  - Added a live chat box and pop-up message notifications for DOA ONLINE lobbies, character/stage select, matches, and spectating.
+  - Press **Back** on your controller (or your chat hotkey on keyboard) to open, close, or quickly dismiss chat, with per-player colors and a built-in slur filter.
+  - Customize chat visibility and keybinds under **Esc -> Online** (including an **Always hide** option) and **Esc -> Controls**.
+
+### Fixed
+- **DOA2U & DOA3 Ryu Hayabusa and Jann Lee costumes:**
+  - Restored missing nunchucks during Story Mode cutscenes when wearing imported DOA2U or DOA3 costumes.
+  - Fixed shoulder distortion/clipping on Ryu Hayabusa's DOA2U and DOA3 costumes.
+  - Fixed Ryu Hayabusa's mouth and face animations not moving during match intros and voice lines on imported costumes.
+- **DOA2U Kasumi costumes:**
+  - Removed the unintended blue tint on Kasumi's white dress (C14), fixed thin see-through cutouts in layered hair, and fixed a hair-strand split on her loose back hair during movement.
+- **Story Mode burning stage audio:** Kept the original louder fire, explosion, and helicopter sound effects in Story Mode while keeping the quieter ambience mix in Versus matches.
+- **Linux online Quick Match & lobby joins:** Fixed a networking bug where Linux players could fail to connect when joining Quick Match or other players' lobbies.
+
+### Improved
+- **Performance:** Rebuilt Windows and Linux performance optimization profiles (PGO) for `0.4.42`.
+
 ## 0.4.41 (2026-12-20)
 
 ### Fixed
