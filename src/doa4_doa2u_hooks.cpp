@@ -236,10 +236,14 @@ REX_HOOK_RAW(sub_82474818) {
   __imp__sub_82474818(ctx, base);
 }
 
-// DOA4 Online (DOA2U/DOA3 shadows & reflections): fighter pass command stream dispatcher (sub_82354160).
-// Redirects missing Set 2 (glass) / Set 3 (water) streams on DOA2U/DOA3 models, and guards Set 4 (shadow) against
-// missing Section 4 (bas01/kas10/hel09/tin11) or legacy DOA3 buf[4] extruded stencil-volume prisms.
+// DOA4 Online (DOA2U/DOA3 shadows & reflections + local Frame Data 3D character tint): fighter pass
+// command stream dispatcher (sub_82354160). Redirects missing Set 2 (glass) / Set 3 (water) streams
+// on DOA2U/DOA3 models, guards Set 4 (shadow), and optionally substitutes a local-only tinted light
+// pool slot on Set 1 (main color pass) when Frame Data 3D character tint is enabled.
 REX_HOOK_RAW(sub_82354160) {
+  if (auto* tint = doa4::frame_data_light_tint_hook.load(std::memory_order_acquire)) {
+    ctx.r6.u64 = tint(base, ctx.r3.u32, ctx.r5.u32, ctx.r6.u32);
+  }
   if (!doa4::doa2u::Active()) return __imp__sub_82354160(ctx, base);
   doa4::SourcePassStreamScope pass_stream{ctx, base, ctx.r4.u32, ctx.r5.u32};
   __imp__sub_82354160(ctx, base);

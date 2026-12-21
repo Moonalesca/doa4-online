@@ -1049,7 +1049,7 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
   w.push_back(row({text(kOutputSizeLabel), display::MenuPx(kOutputSizeComboWidth, ImGui::GetFontSize())}));
   w.push_back(toggle(ShowFpsLabel()));
   w.push_back(row({toggle("Show hitboxes / hurtboxes (F10)"), text(FrameDataLabel()),
-                   display::MenuPx(140.0f, ImGui::GetFontSize())}));
+                   display::MenuPx(140.0f, ImGui::GetFontSize()), toggle("3D fighter tint")}));
   w.push_back(display::MenuPx(kRenderScaleComboWidth, ImGui::GetFontSize()));
   w.push_back(display::MenuPx(kFrameRateComboWidth, ImGui::GetFontSize()));
   w.push_back(text("Turn VSync off above for 120+ FPS (active in offline fights)."));
@@ -2764,9 +2764,19 @@ void MenuDialog::DrawOverlaySettings() {
     }
     ImGui::EndCombo();
   }
+  ImGui::SameLine(0.0f, display::MenuPx(12.0f, ImGui::GetFontSize()));
+  bool fd_tint = rex::cvar::Query<bool>("doa4_frame_data_tint");
+  ImGui::BeginDisabled(fd_mode == frame_data::DisplayMode::kOff);
+  if (ImGui::Checkbox("3D fighter tint###frame_data_tint", &fd_tint)) {
+    if (SetPresentationSetting("doa4_frame_data_tint", fd_tint ? "true" : "false", false) &&
+        host_.set_frame_data_tint && host_.defer) {
+      host_.defer([fn = host_.set_frame_data_tint, fd_tint] { fn(fd_tint); });
+    }
+  }
+  ImGui::EndDisabled();
   ImGui::EndDisabled();
   ImGui::TextDisabled("Red = hitbox, yellow = hurtbox. Local only (never shown to other players online).");
-  ImGui::TextDisabled("Frame data: shows startup and +/- frame advantage.");
+  ImGui::TextDisabled("Frame data: shows startup and +/- frame advantage (blue = plus, red = recovering).");
 }
 
 void MenuDialog::DrawPlayerNameSettings() {

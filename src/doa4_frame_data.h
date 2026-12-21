@@ -41,6 +41,7 @@ inline constexpr uint32_t kFighterMoveFrameOffset = 0x30u;
 inline constexpr uint32_t kFighterMoveIdOffset = 0x32u;
 inline constexpr uint32_t kFighterStateOffset = 0x37u;
 inline constexpr uint32_t kFighterCrouchingOffset = 0x38u;
+inline constexpr uint32_t kFighterAttackDirectionOffset = 0x3Cu;  // u8: 0 linear, 1/2 circular (tracking)
 inline constexpr uint32_t kFighterAttackPhaseOffset = 0x3Du;  // 0 startup, 1 active, 2 recovery
 inline constexpr uint32_t kFighterMoveStartedOffset = 0x40u;
 inline constexpr uint32_t kFighterAttackLandedOffset = 0x41u;
@@ -84,6 +85,7 @@ inline constexpr uint32_t kPackTimingRowsOffset = 0x50u;  // uint16_t* (8 halfwo
 inline constexpr uint32_t kMoveEntrySize = 10u;
 inline constexpr uint32_t kMoveEntryRowOffset = 5u;
 inline constexpr uint32_t kAttackRowStride = 0x40u;
+inline constexpr uint32_t kAttackRowDirLevelOffset = 0x22u;  // u8: bits 2..7 attack direction (tracking), bits 0..1 level
 inline constexpr uint32_t kAttackRowGuardAdvOffset = 0x27u;  // int8_t: guard stun subtract (fighter_StepState7)
 inline constexpr uint32_t kAttackRowHitAdvOffset = 0x28u;    // int8_t: hit stun subtract (fighter_StepStates8_9)
 inline constexpr uint32_t kAttackRowDamageOffset = 0x2Bu;    // u8: base damage
@@ -109,6 +111,10 @@ inline constexpr uint8_t kStateDownAttack = 0x0Eu;
 inline constexpr uint8_t kStateDownHit = 0x0Fu;
 inline constexpr uint8_t kStateThrowAttempt = 0x10u;
 
+// Per-frame scene light pool used by fighter main-pass draw (sub_8234F9A8 -> sub_8276E008 -> sub_82354160).
+inline constexpr uint32_t kLightPoolHeaderAddr = 0x8357BFB0u;  // +0x00 ptr, +0x08 count, +0x0C cap (32)
+inline constexpr uint32_t kLightPoolEntrySize = 384u;          // 0x180 bytes per light slot
+
 enum class DisplayMode : uint8_t {
   kOff = 0,
   kSimple = 1,
@@ -129,6 +135,7 @@ enum class Outcome : uint8_t {
   kNone = 0,
   kWhiff,
   kHit,
+  kPunish,
   kCounterHit,
   kHiCounterHit,
   kStun,
@@ -141,6 +148,18 @@ enum class Outcome : uint8_t {
   kCounterHold,
   kHiCounterHold,
 };
+
+enum class CharacterTint : uint8_t {
+  kNone = 0,
+  kBlue = 1,  // Actionable first / plus frames (Tekken Blue)
+  kRed = 2,   // Recovering / minus frames / locked (Tekken Red)
+};
+
+// Bitmask of detected DOA4 move properties shown in Detailed mode.
+inline constexpr uint8_t kMovePropTracking = 1u << 0;    // TRK: circular / tracking strike (attackDirection != 0)
+inline constexpr uint8_t kMovePropGuardBreak = 1u << 1;  // GB: guard break / plus on block
+inline constexpr uint8_t kMovePropHighCrush = 1u << 2;   // TC: tech crouch (evades highs during move)
+inline constexpr uint8_t kMovePropLowCrush = 1u << 3;    // TJ: tech jump (evades lows during move)
 
 enum class FighterActionState : uint8_t {
   kNeutral = 0,
@@ -202,6 +221,7 @@ struct RawFighter {
   bool hit_committed = false;
   bool hit_from_backup = false;
   uint16_t attack_level = 0;
+  uint8_t attack_direction = 0;
   uint8_t reaction_slot_code = 0xFFu;
   uint8_t hit_state_class = 0;
   uint8_t throw_state_class = 0;
@@ -221,6 +241,7 @@ struct RawFighter {
   bool has_table_hit_adv = false;
   int8_t table_hit_adv = 0;
   uint8_t table_base_damage = 0;
+  bool table_is_tracking = false;
 
   // Attacker's hit row decoded via this defender's FighterSideBlock (for instant contact preview).
   bool has_received_guard_adv = false;
@@ -242,11 +263,15 @@ struct FighterHud {
   uint16_t startup = 0;
   uint16_t active_frames = 0;
   uint16_t recovery = 0;
+  uint16_t total_frames = 0;
   bool has_breakdown = false;  // true when startup/active/recovery all come from table
   bool has_advantage = false;
   bool advantage_at_least = false;  // true when a no-preview stun/throw/hold was canceled early into a follow-up
   AdvStateSuffix advantage_suffix = AdvStateSuffix::kNone;
   int advantage = 0;
+  uint8_t hit_active_frame = 0;  // 1-based active frame on contact (>1 = meaty / late-active hit)
+  uint8_t move_props = 0;        // kMoveProp* bitmask
+  CharacterTint char_tint = CharacterTint::kNone;
   HitLevel hit_level = HitLevel::kNone;
   Outcome outcome = Outcome::kNone;
   FighterActionState action_state = FighterActionState::kNeutral;
@@ -293,6 +318,7 @@ class Tracker {
     uint16_t prev_move_id = 0;
     uint8_t prev_attack_phase = 0;
     bool prev_actionable = true;
+    bool prev_in_recovery = false;
     uint16_t observed_startup_ticks = 0;
     bool observed_startup_locked = false;
     int active_frame_offset = 0;

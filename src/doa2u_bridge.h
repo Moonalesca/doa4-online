@@ -68,11 +68,14 @@ struct SourcePropPartHideScope {
 using SourceNeckHook = void (*)(PPCContext&, uint8_t*);
 inline SourceNeckHook source_neck_apply_hook = nullptr;
 inline SourceNeckHook source_neck_restore_hook = nullptr;
-// Read-only post-sim-frame tap for the local Frame Data HUD (doa4_frame_data_runtime.cpp).
-// Runs unconditionally at the end of sub_824F4878 (even when doa2u::Active() is false);
-// nullptr when Frame Data is Off.
+// Read-only post-sim-frame tap and local-only 3D light-slot tint hook for the Frame Data HUD
+// (doa4_frame_data_runtime.cpp). Both run unconditionally (even when doa2u::Active() is false);
+// nullptr when Frame Data / tint is Off.
 using FrameDataPostStepHook = void (*)(uint8_t*);
 inline std::atomic<FrameDataPostStepHook> frame_data_post_step_hook{nullptr};
+using FrameDataLightTintHook = uint32_t (*)(uint8_t* base, uint32_t fighter_index, uint32_t pass_id,
+                                            uint32_t orig_light_slot);
+inline std::atomic<FrameDataLightTintHook> frame_data_light_tint_hook{nullptr};
 // DOA4 Online's own (DOA2U fix 5, select-box portraits; ruling P9), not the patch's: the box draw sub_8252B020. BEFORE
 // runs before its generated body (moves the cameras of the raised panels), AFTER after it (puts every saved word back and
 // re-copies the last drawn panel's camera). Set by doa2u::InstallPackages with the others.

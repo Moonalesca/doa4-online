@@ -169,7 +169,7 @@ FighterActionState ClassifyActionState(const RawFighter& f) {
 }
 
 bool ReadAttackRowOffsets(const GuestBytes& guest, uint8_t slot, uint8_t row, int8_t* out_guard_adv,
-                          int8_t* out_hit_adv, uint8_t* out_damage) {
+                          int8_t* out_hit_adv, uint8_t* out_damage, bool* out_is_tracking = nullptr) {
   if (slot >= kMovePackSlotCount || row == 0xFFu) return false;
   const uint32_t pack_base = kMovePackTableBase + uint32_t(slot) * kMovePackTableStride;
   const uint32_t attack_rows_ptr = guest.ReadBe32(pack_base + kPackAttackRowsOffset);
@@ -181,6 +181,7 @@ bool ReadAttackRowOffsets(const GuestBytes& guest, uint8_t slot, uint8_t row, in
   if (out_guard_adv) *out_guard_adv = static_cast<int8_t>(guest.Read(row_addr + kAttackRowGuardAdvOffset));
   if (out_hit_adv) *out_hit_adv = static_cast<int8_t>(guest.Read(row_addr + kAttackRowHitAdvOffset));
   if (out_damage) *out_damage = guest.Read(row_addr + kAttackRowDamageOffset);
+  if (out_is_tracking) *out_is_tracking = (guest.Read(row_addr + kAttackRowDirLevelOffset) >> 2) != 0u;
   return true;
 }
 
@@ -216,12 +217,14 @@ void PopulateMovePackFields(const GuestBytes& guest, uint8_t table_slot, uint16_
   int8_t guard_adv = 0;
   int8_t hit_adv = 0;
   uint8_t dmg = 0;
-  if (ReadAttackRowOffsets(guest, table_slot, row, &guard_adv, &hit_adv, &dmg)) {
+  bool is_tracking = false;
+  if (ReadAttackRowOffsets(guest, table_slot, row, &guard_adv, &hit_adv, &dmg, &is_tracking)) {
     out->has_table_guard_adv = true;
     out->table_guard_adv = guard_adv;
     out->has_table_hit_adv = true;
     out->table_hit_adv = hit_adv;
     out->table_base_damage = dmg;
+    out->table_is_tracking = is_tracking;
   }
 }
 
@@ -317,6 +320,8 @@ const char* OutcomeText(Outcome outcome, bool compact) {
       return "WHIFF";
     case Outcome::kHit:
       return "HIT";
+    case Outcome::kPunish:
+      return "PUNISH";
     case Outcome::kCounterHit:
       return compact ? "CH" : "COUNTER";
     case Outcome::kHiCounterHit:
@@ -428,6 +433,7 @@ RawTick ReadRawTick(const GuestBytes& guest) {
     f.move_id = ReadBe16(guest, rec + kFighterMoveIdOffset);
     f.state = guest.Read(rec + kFighterStateOffset);
     f.crouching = guest.Read(rec + kFighterCrouchingOffset) != 0u;
+    f.attack_direction = guest.Read(rec + kFighterAttackDirectionOffset);
     f.attack_phase = guest.Read(rec + kFighterAttackPhaseOffset);
     f.move_started = guest.Read(rec + kFighterMoveStartedOffset) != 0u;
     f.attack_landed = (guest.Read(rec + kFighterAttackLandedOffset) != 0u) ||
@@ -568,12 +574,22 @@ void Tracker::StepCore(const RawTick& tick) {
         hud.startup = f.table_startup;
         hud.active_frames = f.table_active;
         hud.recovery = f.table_recovery;
+        hud.total_frames = uint16_t(f.table_startup + f.table_active + f.table_recovery);
         hud.has_breakdown = true;
       } else {
         hud.startup = 0u;
         hud.active_frames = 0u;
         hud.recovery = 0u;
+        hud.total_frames = 0u;
         hud.has_breakdown = false;
+      }
+      hud.hit_active_frame = 0u;
+      hud.move_props = 0u;
+      if (f.attack_direction != 0u || f.table_is_tracking) {
+        hud.move_props |= kMovePropTracking;
+      }
+      if (f.has_table_guard_adv && f.table_guard_adv < 0) {
+        hud.move_props |= kMovePropGuardBreak;
       }
 
       const HitLevel lvl = ClassifyHitLevel(f);
@@ -593,8 +609,18 @@ void Tracker::StepCore(const RawTick& tick) {
       hud.frames_since_update = 0u;
     }
 
-    // Track observed startup fallback (for common moves >= 0x4000 or missing timing rows) and active frame index.
+    // Track observed startup fallback (for common moves >= 0x4000 or missing timing rows),
+    // active frame index, and dynamic crush/tracking properties.
     if (offensive_now) {
+      if (f.attack_phase <= 1u) {
+        if (f.attack_direction != 0u) hud.move_props |= kMovePropTracking;
+        if (f.crouching && (f.state == kStateStrike || f.state == kStateThrowAttempt)) {
+          hud.move_props |= kMovePropHighCrush;
+        }
+        if (f.airborne || f.state == kStateAirAttack) {
+          hud.move_props |= kMovePropLowCrush;
+        }
+      }
       if (f.attack_phase == 0u) {
         if (!st.observed_startup_locked && st.observed_startup_ticks < 0xFFFEu) {
           ++st.observed_startup_ticks;
@@ -655,6 +681,7 @@ void Tracker::StepCore(const RawTick& tick) {
 
       ahud.outcome = Outcome::kBlock;
       dhud.outcome = Outcome::kGuard;
+      ahud.hit_active_frame = uint8_t(std::min<int>(ast.active_frame_offset + 1, 255));
       ahud.advantage_at_least = false;
       dhud.advantage_at_least = false;
       ahud.advantage_suffix = ClassifyDefenderSuffix(df);
@@ -666,6 +693,7 @@ void Tracker::StepCore(const RawTick& tick) {
         // Verified from fighter_StepState7 (0x825125A0): guard duration subtracts (int8_t)field_0x27.
         // Active frame offset k >= 0 (0 on first active frame) adds +k to attacker's advantage.
         const int preview = -int(df.received_guard_adv) + ast.active_frame_offset;
+        if (preview > 0) ahud.move_props |= kMovePropGuardBreak;
         ahud.has_advantage = true;
         ahud.advantage = preview;
         dhud.has_advantage = true;
@@ -696,11 +724,14 @@ void Tracker::StepCore(const RawTick& tick) {
         atk_out = Outcome::kHiCounterHit;
       } else if (df.hit_state_class == 2u) {
         atk_out = Outcome::kCounterHit;
+      } else if (dst.prev_in_recovery) {
+        atk_out = Outcome::kPunish;
       } else if (df.stun_state != 0u || df.state == kStateHitstun) {
         atk_out = Outcome::kStun;
       }
       ahud.outcome = atk_out;
       dhud.outcome = Outcome::kNone;
+      ahud.hit_active_frame = uint8_t(std::min<int>(ast.active_frame_offset + 1, 255));
       ahud.advantage_at_least = false;
       dhud.advantage_at_least = false;
       ahud.advantage_suffix = ClassifyDefenderSuffix(df);
@@ -855,11 +886,37 @@ void Tracker::StepCore(const RawTick& tick) {
     }
   }
 
+  // 3D character frame advantage tint (Tekken 8 Simple Display style):
+  // Blue = actionable first while opponent is still locked; Red = recovering / stunned / locked.
   for (uint32_t s = 0; s < 2u; ++s) {
-    state_.sides[s].prev_state = tick.fighters[s].state;
-    state_.sides[s].prev_move_id = tick.fighters[s].move_id;
-    state_.sides[s].prev_attack_phase = tick.fighters[s].attack_phase;
+    const uint32_t opp = s ^ 1u;
+    FighterHud& hud = state_.snap.fighters[s];
+    if (actionable[s] != actionable[opp]) {
+      hud.char_tint = actionable[s] ? CharacterTint::kBlue : CharacterTint::kRed;
+    } else if (!actionable[s]) {
+      const FighterActionState as = hud.action_state;
+      const bool recovering_or_hit =
+          as == FighterActionState::kRecovery || as == FighterActionState::kBlockstun ||
+          as == FighterActionState::kHitstun || as == FighterActionState::kCriticalStun ||
+          as == FighterActionState::kLaunched || as == FighterActionState::kDown ||
+          as == FighterActionState::kThrown || as == FighterActionState::kHeld;
+      hud.char_tint = recovering_or_hit ? CharacterTint::kRed : CharacterTint::kNone;
+    } else {
+      hud.char_tint = CharacterTint::kNone;
+    }
+  }
+
+  for (uint32_t s = 0; s < 2u; ++s) {
+    const RawFighter& f = tick.fighters[s];
+    state_.sides[s].prev_state = f.state;
+    state_.sides[s].prev_move_id = f.move_id;
+    state_.sides[s].prev_attack_phase = f.attack_phase;
     state_.sides[s].prev_actionable = actionable[s];
+    const bool in_strike_rec =
+        (f.state == kStateStrike || f.state == kStateAirAttack || f.state == kStateDownAttack) &&
+        f.attack_phase == 2u;
+    const bool in_whiff_rec = (f.state == kStateThrowAttempt || f.state == kStateHoldStance);
+    state_.sides[s].prev_in_recovery = !actionable[s] && (in_strike_rec || in_whiff_rec);
   }
 }
 

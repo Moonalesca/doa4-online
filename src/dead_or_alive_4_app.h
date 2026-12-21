@@ -2943,6 +2943,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (rex::cvar::Query<bool>("doa4_show_hitboxes") && guest_ready_) {
       SetHitboxOverlay(true);
     }
+    doa4::frame_data::runtime::SetTintEnabled(rex::cvar::Query<bool>("doa4_frame_data_tint"));
     if (const auto fd_mode = doa4::frame_data::ParseDisplayMode(rex::cvar::Query<std::string>("doa4_frame_data"));
         fd_mode != doa4::frame_data::DisplayMode::kOff && guest_ready_) {
       SetFrameDataMode(fd_mode);
@@ -3534,6 +3535,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     host.extras = &extras_;
     host.set_hitboxes = [this](bool on) { SetHitboxOverlay(on); };
     host.set_frame_data = [this](doa4::frame_data::DisplayMode m) { SetFrameDataMode(m); };
+    host.set_frame_data_tint = [](bool on) { doa4::frame_data::runtime::SetTintEnabled(on); };
     host.exclusive_modes = &exclusive_modes_;
     host.refuse = [this](std::string_view action, std::string* status) {
       return doa4::online_view::Refuse(doa4::online_view::Control::kExtras, SessionLocked(), action, status,
@@ -5825,6 +5827,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (rex::cvar::Query<bool>("doa4_show_hitboxes")) {
       PostToUI([this] { SetHitboxOverlay(true); });
     }
+    doa4::frame_data::runtime::SetTintEnabled(rex::cvar::Query<bool>("doa4_frame_data_tint"));
     if (const auto fd_mode = doa4::frame_data::ParseDisplayMode(rex::cvar::Query<std::string>("doa4_frame_data"));
         fd_mode != doa4::frame_data::DisplayMode::kOff) {
       PostToUI([this, fd_mode] { SetFrameDataMode(fd_mode); });

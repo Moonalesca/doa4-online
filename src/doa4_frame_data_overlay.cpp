@@ -94,6 +94,8 @@ ImU32 HitLevelTextColor(HitLevel lvl) {
 
 ImU32 OutcomeTextColor(Outcome out) {
   switch (out) {
+    case Outcome::kPunish:
+      return IM_COL32(92, 244, 212, 255);  // Crisp Punish mint-cyan
     case Outcome::kCounterHit:
     case Outcome::kCounterThrow:
     case Outcome::kCounterHold:
@@ -336,9 +338,14 @@ void DrawDetailedPanel(ImDrawList* draw, ImFont* bold_font, ImFont* reg_font, co
                 start_num, 0.4f * scale, alpha_mul);
 
     if (f.has_breakdown) {
-      char brk_buf[32];
-      std::snprintf(brk_buf, sizeof(brk_buf), "(%u/%u/%u)", unsigned(f.startup),
-                    unsigned(f.active_frames), unsigned(f.recovery));
+      char brk_buf[40];
+      if (f.total_frames > 0u) {
+        std::snprintf(brk_buf, sizeof(brk_buf), "(%u/%u/%u  %uT)", unsigned(f.startup),
+                      unsigned(f.active_frames), unsigned(f.recovery), unsigned(f.total_frames));
+      } else {
+        std::snprintf(brk_buf, sizeof(brk_buf), "(%u/%u/%u)", unsigned(f.startup),
+                      unsigned(f.active_frames), unsigned(f.recovery));
+      }
       const float num_w = MeasureTrackedWidth(bold_font, val_font, start_num, 0.4f * scale);
       const float brk_h = reg_font->CalcTextSizeA(lbl_font, 10000.0f, 0.0f, brk_buf).y;
       DrawHudText(draw, reg_font, lbl_font,
@@ -387,11 +394,22 @@ void DrawDetailedPanel(ImDrawList* draw, ImFont* bold_font, ImFont* reg_font, co
                 adv_col.text, adv_buf, 0.45f * scale, alpha_mul);
 
     const char* out_txt = OutcomeText(f.outcome, /*compact=*/false);
+    float after_out_x = adv_x + adv_slot_w + 10.0f * scale;
     if (out_txt[0] != '\0') {
       const float osz_y = bold_font->CalcTextSizeA(val_font, 10000.0f, 0.0f, out_txt).y;
       DrawHudText(draw, bold_font, val_font,
-                  ImVec2(adv_x + adv_slot_w + 10.0f * scale, r2_y + (row_h - osz_y) * 0.5f),
+                  ImVec2(after_out_x, r2_y + (row_h - osz_y) * 0.5f),
                   OutcomeTextColor(f.outcome), out_txt, 0.55f * scale, alpha_mul);
+      after_out_x += MeasureTrackedWidth(bold_font, val_font, out_txt, 0.55f * scale) + 8.0f * scale;
+    }
+
+    // Late-active meaty hit indicator (e.g. "+1M" when connecting on active frame 2).
+    if (f.hit_active_frame > 1u) {
+      char meaty_buf[12];
+      std::snprintf(meaty_buf, sizeof(meaty_buf), "+%uM", unsigned(f.hit_active_frame - 1u));
+      const float mh = bold_font->CalcTextSizeA(lbl_font, 10000.0f, 0.0f, meaty_buf).y;
+      DrawHudText(draw, bold_font, lbl_font, ImVec2(after_out_x, r2_y + (row_h - mh) * 0.5f),
+                  IM_COL32(255, 204, 112, 245), meaty_buf, 0.35f * scale, alpha_mul);
     }
 
     char dmg_buf[32];
@@ -434,8 +452,30 @@ void DrawDetailedPanel(ImDrawList* draw, ImFont* bold_font, ImFont* reg_font, co
     const char* post_txt = PostureText(f.posture);
     const float pw = MeasureTrackedWidth(bold_font, lbl_font, post_txt, 0.65f * scale);
     const float ph = bold_font->CalcTextSizeA(lbl_font, 10000.0f, 0.0f, post_txt).y;
-    DrawHudText(draw, bold_font, lbl_font, ImVec2(x1 - pad_x - pw, r3_y + (row_h - ph) * 0.5f),
+    float right_cursor = x1 - pad_x - pw;
+    DrawHudText(draw, bold_font, lbl_font, ImVec2(right_cursor, r3_y + (row_h - ph) * 0.5f),
                 IM_COL32(204, 218, 236, 236), post_txt, 0.65f * scale, alpha_mul);
+
+    // Compact DOA4 move property tags (TRK / GB / TC / TJ) right-aligned beside posture.
+    struct PropTag {
+      uint8_t bit;
+      const char* text;
+      ImU32 col;
+    };
+    static constexpr PropTag kTags[] = {
+        {kMovePropLowCrush, "TJ", IM_COL32(138, 236, 152, 245)},
+        {kMovePropHighCrush, "TC", IM_COL32(108, 214, 248, 245)},
+        {kMovePropGuardBreak, "GB", IM_COL32(255, 190, 82, 245)},
+        {kMovePropTracking, "TRK", IM_COL32(216, 168, 255, 245)},
+    };
+    for (const PropTag& t : kTags) {
+      if ((f.move_props & t.bit) == 0u) continue;
+      const float tw = MeasureTrackedWidth(bold_font, lbl_font, t.text, 0.55f * scale);
+      const float th = bold_font->CalcTextSizeA(lbl_font, 10000.0f, 0.0f, t.text).y;
+      right_cursor -= (tw + 8.0f * scale);
+      DrawHudText(draw, bold_font, lbl_font, ImVec2(right_cursor, r3_y + (row_h - th) * 0.5f),
+                  t.col, t.text, 0.55f * scale, alpha_mul);
+    }
   }
 }
 

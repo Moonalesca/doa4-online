@@ -136,6 +136,7 @@ void TestReadRawTickAndTableBounds() {
   g.WriteBe16(kTimingRowsPtr + kMoveId * 16u + 0u, 12u);
   g.WriteBe16(kTimingRowsPtr + kMoveId * 16u + 2u, 2u);
   g.WriteBe16(kTimingRowsPtr + kMoveId * 16u + 4u, 18u);
+  g.Write8(kAttackRowsPtr + kAttackRow * 0x40u + kAttackRowDirLevelOffset, uint8_t((1u << 2) | 2u));  // Tracking Mid
   g.Write8(kAttackRowsPtr + kAttackRow * 0x40u + kAttackRowGuardAdvOffset, uint8_t(int8_t(5)));
   g.Write8(kAttackRowsPtr + kAttackRow * 0x40u + kAttackRowHitAdvOffset, uint8_t(int8_t(-2)));
   g.Write8(kAttackRowsPtr + kAttackRow * 0x40u + kAttackRowDamageOffset, 14u);
@@ -185,6 +186,8 @@ void TestReadRawTickAndTableBounds() {
   CHECK(tick.fighters[0].table_guard_adv == 5);
   CHECK(tick.fighters[0].has_table_hit_adv);
   CHECK(tick.fighters[0].table_hit_adv == -2);
+  CHECK(tick.fighters[0].table_base_damage == 14u);
+  CHECK(tick.fighters[0].table_is_tracking);
   CHECK(tick.fighters[0].attack_level == 2u);
 
   // Defender's attacker-hit-row lookup (slot 0, row 3)
@@ -651,6 +654,69 @@ void TestCriticalStunLiveCountAndEarlyFollowup() {
   tr.Step(fc);
   CHECK(tr.Snapshot().fighters[0].advantage == +2);
   CHECK(tr.Snapshot().fighters[0].advantage_suffix == AdvStateSuffix::kCrouch);
+
+  // PUNISH callout + Move properties (TRK, GB, TC, TJ) + Total duration + Meaty + 3D Character Tint!
+  tr.Reset();
+  // Tick 0: P2 is in unactionable recovery (attack_phase == 2) of a whiffed strike.
+  {
+    RawTick t = MakeBaseFightTick();
+    t.fighters[1].move_id = 80;
+    t.fighters[1].state = kStateStrike;
+    t.fighters[1].can_act = false;
+    t.fighters[1].attack_phase = 2;
+    tr.Step(t);
+    // P1 is actionable while P2 is recovering -> P1 glows Blue, P2 glows Red!
+    CHECK(tr.Snapshot().fighters[0].char_tint == CharacterTint::kBlue);
+    CHECK(tr.Snapshot().fighters[1].char_tint == CharacterTint::kRed);
+  }
+  // Tick 1: P1 starts a tracking, guard-break, crouching (high-crush) strike (12/3/15 -> 30T).
+  // Tick 2: P1 enters active frame 1. Tick 3: connects on active frame 2 (meaty +1) punishing P2's recovery!
+  for (int f = 0; f < 3; ++f) {
+    RawTick t = MakeBaseFightTick();
+    t.fighters[0].move_id = 81;
+    t.fighters[0].state = kStateStrike;
+    t.fighters[0].can_act = false;
+    t.fighters[0].move_started = (f == 0);
+    t.fighters[0].attack_phase = (f == 0) ? 0u : 1u;
+    t.fighters[0].crouching = true;  // High Crush (TC)
+    t.fighters[0].attack_direction = 1;  // Tracking (TRK)
+    t.fighters[0].has_table_timing = true;
+    t.fighters[0].table_startup = 12;
+    t.fighters[0].table_active = 3;
+    t.fighters[0].table_recovery = 15;
+    t.fighters[0].has_table_guard_adv = true;
+    t.fighters[0].table_guard_adv = -3;  // +3 on block -> Guard Break (GB)
+
+    if (f < 2) {
+      t.fighters[1].move_id = 80;
+      t.fighters[1].state = kStateStrike;
+      t.fighters[1].can_act = false;
+      t.fighters[1].attack_phase = 2;
+    } else {
+      t.fighters[1].move_id = 0x4100;
+      t.fighters[1].state = kStateKnockdownOrHit;
+      t.fighters[1].can_act = false;
+      t.fighters[1].got_hit = true;
+      t.fighters[1].hit_committed = true;
+      t.fighters[1].has_received_hit_adv = true;
+      t.fighters[1].received_hit_adv = -4;  // +4 base + 1 meaty = +5
+    }
+    tr.Step(t);
+  }
+  CHECK(tr.Snapshot().fighters[0].outcome == Outcome::kPunish);
+  CHECK(std::strcmp(OutcomeText(Outcome::kPunish, false), "PUNISH") == 0);
+  CHECK(tr.Snapshot().fighters[0].total_frames == 30u);
+  CHECK(tr.Snapshot().fighters[0].hit_active_frame == 2u);
+  CHECK(tr.Snapshot().fighters[0].advantage == +5);
+  CHECK((tr.Snapshot().fighters[0].move_props & kMovePropTracking) != 0u);
+  CHECK((tr.Snapshot().fighters[0].move_props & kMovePropGuardBreak) != 0u);
+  CHECK((tr.Snapshot().fighters[0].move_props & kMovePropHighCrush) != 0u);
+  CHECK((tr.Snapshot().fighters[0].move_props & kMovePropLowCrush) == 0u);
+
+  // Neutral resets both character tints to kNone.
+  tr.Step(MakeBaseFightTick());
+  CHECK(tr.Snapshot().fighters[0].char_tint == CharacterTint::kNone);
+  CHECK(tr.Snapshot().fighters[1].char_tint == CharacterTint::kNone);
 }
 
 void TestThrowAndHoldTracking() {
