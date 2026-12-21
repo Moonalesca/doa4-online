@@ -237,6 +237,11 @@ std::string ShowFpsLabel() {
   return hotkeys::WithKey("Show FPS over the game",
                           rex::cvar::Query<std::string>(hotkeys::kHotkeys[hotkeys::kFps].cvar));
 }
+// The Frame data display selector label, with its current cycle hotkey ("Frame data display (F2)" at default).
+std::string FrameDataLabel() {
+  return hotkeys::WithKey("Frame data display",
+                          rex::cvar::Query<std::string>(hotkeys::kHotkeys[hotkeys::kFrameData].cvar));
+}
 // The menu's Close button, with the menu hotkey's current key ("Close (Esc)" at the default).
 std::string CloseLabel() {
   return hotkeys::WithKey("Close", rex::cvar::Query<std::string>(hotkeys::kHotkeys[hotkeys::kMenu].cvar));
@@ -1043,6 +1048,7 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
   w.push_back(toggle("VSync"));
   w.push_back(row({text(kOutputSizeLabel), display::MenuPx(kOutputSizeComboWidth, ImGui::GetFontSize())}));
   w.push_back(toggle(ShowFpsLabel()));
+  w.push_back(row({text(FrameDataLabel()), display::MenuPx(140.0f, ImGui::GetFontSize())}));
   w.push_back(display::MenuPx(kRenderScaleComboWidth, ImGui::GetFontSize()));
   w.push_back(display::MenuPx(kFrameRateComboWidth, ImGui::GetFontSize()));
   w.push_back(text("Turn VSync off above for 120+ FPS (active in offline fights)."));
@@ -1220,6 +1226,34 @@ void MenuDialog::DrawVideoSettings() {
   }
   ImGui::EndDisabled();
   ImGui::TextDisabled("Red = hitbox, yellow = hurtbox. Local only (never shown to other players online).");
+
+  const frame_data::DisplayMode fd_mode =
+      frame_data::ParseDisplayMode(rex::cvar::Query<std::string>("doa4_frame_data"));
+  ImGui::BeginDisabled(!host_.guest);
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted(FrameDataLabel().c_str());
+  ImGui::SameLine();
+  ImGui::SetNextItemWidth(display::MenuPx(140.0f, ImGui::GetFontSize()));
+  if (ImGui::BeginCombo("##frame_data_mode", frame_data::DisplayModeLabel(fd_mode))) {
+    constexpr frame_data::DisplayMode kModes[] = {
+        frame_data::DisplayMode::kOff,
+        frame_data::DisplayMode::kSimple,
+        frame_data::DisplayMode::kDetailed,
+    };
+    for (frame_data::DisplayMode m : kModes) {
+      const bool selected = (fd_mode == m);
+      if (ImGui::Selectable(frame_data::DisplayModeLabel(m), selected) && !selected) {
+        if (SetPresentationSetting("doa4_frame_data", frame_data::DisplayModeName(m), true) &&
+            host_.set_frame_data && host_.defer) {
+          host_.defer([fn = host_.set_frame_data, m] { fn(m); });
+        }
+      }
+      if (selected) ImGui::SetItemDefaultFocus();
+    }
+    ImGui::EndCombo();
+  }
+  ImGui::EndDisabled();
+  ImGui::TextDisabled("Tekken 8-style live startup & +/- frame advantage. Local only (works in all modes, including online).");
 
   ImGui::SeparatorText("Render scale");
   int& saved_scale = *host_.saved_scale;

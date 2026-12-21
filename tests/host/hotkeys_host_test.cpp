@@ -120,7 +120,7 @@ static void table_order_and_defaults() {
   struct Row {
     const char *cvar, *label, *key;
   };
-  const Row want[13] = {
+  const Row want[14] = {
       {"bind_doa4_menu", "Open / close this menu", "Escape"},
       {"bind_doa4_fullscreen", "Fullscreen / windowed", "F11"},
       {"bind_doa4_photo", "Take a photo", "F12"},
@@ -134,9 +134,10 @@ static void table_order_and_defaults() {
       {"bind_console", "Console", "Backtick"},
       {"bind_doa4_hitboxes", "Show hitboxes / hurtboxes", "F10"},
       {"bind_doa4_freecam", "Toggle free camera", "F1"},
+      {"bind_doa4_frame_data", "Cycle frame data overlay", "F2"},
   };
-  CHECK(kHotkeys.size() == 13);
-  for (size_t i = 0; i < 13 && i < kHotkeys.size(); ++i) {
+  CHECK(kHotkeys.size() == 14);
+  for (size_t i = 0; i < 14 && i < kHotkeys.size(); ++i) {
     CHECK(std::strcmp(kHotkeys[i].cvar, want[i].cvar) == 0);
     CHECK(std::strcmp(kHotkeys[i].label, want[i].label) == 0);
     CHECK(std::strcmp(kHotkeys[i].default_key, want[i].key) == 0);
@@ -150,6 +151,7 @@ static void table_order_and_defaults() {
   CHECK(std::strcmp(kHotkeys[kConsole].cvar, "bind_console") == 0);
   CHECK(std::strcmp(kHotkeys[kHitboxes].cvar, "bind_doa4_hitboxes") == 0);
   CHECK(std::strcmp(kHotkeys[kFreeCam].cvar, "bind_doa4_freecam") == 0);
+  CHECK(std::strcmp(kHotkeys[kFrameData].cvar, "bind_doa4_frame_data") == 0);
   CHECK(IsMouseKey("LMB") && IsMouseKey("RMB") && IsMouseKey("MMB"));
   CHECK(!IsMouseKey("lmb") && !IsMouseKey("Escape") && !IsMouseKey("") && !IsMouseKey("M"));
 }
@@ -159,8 +161,9 @@ static void assign_swaps_within_hotkeys() {
   const Tables t = Defaults();
   // photo F12 <- F7: fps (F7) gets photo's F12.
   Expect("photo<-F7", Assign(t, H(kPhoto), "F7"), {{H(kFps), "F12"}, {H(kPhoto), "F7"}}, "", {});
-  // achievements F5 <- F2 (rebind to free key), and achievements F5 <- F7 (swaps with fps).
-  Expect("achievements<-F2", Assign(t, H(kAchievements), "F2"), {{H(kAchievements), "F2"}}, "", {});
+  // achievements F5 <- F13 (rebind to free key), F5 <- F2 (swaps with frame data), and F5 <- F7 (swaps with fps).
+  Expect("achievements<-F13", Assign(t, H(kAchievements), "F13"), {{H(kAchievements), "F13"}}, "", {});
+  Expect("achievements<-F2", Assign(t, H(kAchievements), "F2"), {{H(kFrameData), "F5"}, {H(kAchievements), "F2"}}, "", {});
   Expect("achievements<-F7", Assign(t, H(kAchievements), "F7"), {{H(kFps), "F5"}, {H(kAchievements), "F7"}}, "", {});
   // A photo row with no key: fps gets (none), which is a swap, not a clear.
   Tables n = Defaults();
@@ -247,7 +250,7 @@ static void assign_same_key_is_no_change() {
   Expect("Guide<-none", Assign(t, K(kGuide), ""), {}, "", {});
   // A row past either table is no change (and no out-of-range read: the runner is built hardened).
   Expect("K99<-F1", Assign(t, K(99), "F1"), {}, "", {});
-  Expect("H13<-F13", Assign(t, H(13), "F13"), {}, "", {});
+  Expect("H14<-F13", Assign(t, H(14), "F13"), {}, "", {});
 }
 
 static void clear_never_swaps() {
@@ -593,15 +596,17 @@ static void menu_key_at_start_m1() {
   CHECK(MenuKeyAtStart("F11", FakeIsKeyName, &why, others, FakeSameKey) == "Escape");  // the second row: fullscreen
   CHECK(why == "bind_doa4_menu \"F11\" is also bind_doa4_fullscreen's key: the menu keeps Escape");
   why = "stale";
-  CHECK(MenuKeyAtStart("F2", FakeIsKeyName, &why, others, FakeSameKey) == "F2");  // a free key is kept
+  CHECK(MenuKeyAtStart("F13", FakeIsKeyName, &why, others, FakeSameKey) == "F13");  // a free key is kept
   CHECK(why.empty());
+  CHECK(MenuKeyAtStart("F2", FakeIsKeyName, &why, others, FakeSameKey) == "Escape");  // frame data holds F2
+  CHECK(why == "bind_doa4_menu \"F2\" is also bind_doa4_frame_data's key: the menu keeps Escape");
   // the fps row moved off F7 (its own saved value, applied before the menu's): F7 is free
   std::vector<std::pair<std::string, std::string>> moved = others;
-  moved[kFps - 1].second = "F2";
+  moved[kFps - 1].second = "F13";
   CHECK(MenuKeyAtStart("F7", FakeIsKeyName, &why, moved, FakeSameKey) == "F7");
   CHECK(why.empty());
-  CHECK(MenuKeyAtStart("F2", FakeIsKeyName, &why, moved, FakeSameKey) == "Escape");
-  CHECK(why == "bind_doa4_menu \"F2\" is also bind_doa4_fps's key: the menu keeps Escape");
+  CHECK(MenuKeyAtStart("F13", FakeIsKeyName, &why, moved, FakeSameKey) == "Escape");
+  CHECK(why == "bind_doa4_menu \"F13\" is also bind_doa4_fps's key: the menu keeps Escape");
   // one key under two names (same_key): NumpadEnter is Return
   moved[kFps - 1].second = "Return";
   CHECK(MenuKeyAtStart("NumpadEnter", FakeIsKeyName, &why, moved, FakeSameKey) == "Escape");

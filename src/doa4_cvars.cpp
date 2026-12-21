@@ -40,6 +40,10 @@ REXCVAR_DEFINE_BOOL(doa4_show_fps, false, "DOA4", "Show frames per second over t
 REXCVAR_DEFINE_BOOL(doa4_show_hitboxes, false, "DOA4",
                     "Show live hitboxes (red) and hurtboxes (yellow) during matches (local overlay only)");
 
+// Game tab and F2: live Tekken 8-style frame data HUD ("off", "simple", or "detailed"). Host-only: not carried to the other player.
+REXCVAR_DEFINE_STRING(doa4_frame_data, "off", "DOA4",
+                      "Live frame data overlay: off, simple, or detailed (local overlay only)");
+
 // Controls tab: Free Camera mode enable toggle, pause-on-activation toggle, look sensitivity, and remappable controller/keyboard binds. Host-only: never carried.
 REXCVAR_DEFINE_BOOL(doa4_freecam_enabled, true, "DOA4",
                     "Enable Free Camera mode keybinds (offline only; disabled during online play)");

@@ -33,6 +33,7 @@
 #include "doa4_display.h"
 #include "doa4_doa2u_import_flow.h"
 #include "doa4_doa3_import_flow.h"
+#include "doa4_frame_data.h"
 #include "doa4_extras.h"
 #include "doa4_freecam_binds.h"
 #include "doa4_friends_tab.h"
@@ -173,6 +174,8 @@ struct MenuHost {
   ExtrasState* extras = nullptr;   // owned by the app: survives closing the menu
   // Game tab: toggles the local-only live hitbox/hurtbox overlay (host-only, works online too).
   std::function<void(bool)> set_hitboxes;
+  // Game tab: sets the local-only live frame data HUD mode (off / simple / detailed; works online too).
+  std::function<void(frame_data::DisplayMode)> set_frame_data;
   // The Output size row's exclusive mode list (Task 10 review I1): owned by the app, so a list made while exclusive
   // fullscreen was off serves the openings made while it is on. Null: the menu keeps its own, per opening.
   display::ExclusiveModesCache* exclusive_modes = nullptr;
