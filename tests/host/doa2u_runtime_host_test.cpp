@@ -6435,6 +6435,65 @@ void CaseArmsRyuMissingShoulderFallback() {
   if (g_failures) DumpLog();
 }
 
+void CaseArmsRyuWithPropSidecarHolder1() {
+  Scratch s("arms_ryu_with_prop_sidecar_holder1");
+  const Hash h = BuildResource();
+  // Build a second distinct XPR2 resource in guest memory for the virtual part-1 nunchuck prop sidecar.
+  constexpr uint32_t kPropResource = 0x00180000;
+  constexpr uint32_t kPropHolder = 0x00300100;
+  constexpr uint32_t kPropBytes = 4096;
+  uint8_t* base = Guest();
+  for (uint32_t i = 12; i < kPropBytes; ++i) base[kPropResource + i] = uint8_t(i * 13 + 9);
+  Put32(kPropResource, 0x58505232);
+  Put32(kPropResource + 4, 2048);
+  Put32(kPropResource + 8, kPropBytes - 12 - 2048);
+  const Hash prop_hash = doa4::Sha256(std::span<const uint8_t>(base + kPropResource, kPropBytes));
+
+  doa4::doa2u::SetPropSidecars({{kPropBytes, prop_hash}});
+  const arms::Vec3 ryu4_sh{+0.1850f, +0.2800f, -0.0300f};
+  const arms::Vec3 ryu2_sh_l{+0.1800f, +0.2600f, 0.0f};
+  doa4::doa2u::PackageFiles pkg{
+      .name = "doa2u/ryu01 ryu01-pv.tpr",
+      .surface = s.Write("ryu01/s.bin", BuildArmTestSurface(h, {}, 0.3000f, 0.2486f, /*include_shoulders=*/false)),
+      .neck = s.Write("ryu01/neck.bin", NeckFile(4, 0.0f, 0.3000f, -0.0240f)),
+  };
+  InstallNeck({pkg});
+  Bind(kModel);
+  // Bind prop sidecar on kModel2 via sub_8277E158 binding scope.
+  Put32(kModel2, kPropResource);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModel2, kPropResource);
+    ctx.r3.u64 = 1;
+  }
+
+  const NeckFx fx = DrawGuest(0, 0, 0, {4, {0.0f, 0.3000f, -0.0240f}});
+  SetupEinArmPalette(0, 0, fx.table, fx.chest, ryu4_sh, 0.2650f, 0.2650f);
+  NeckOwner(0, 0, kHolder, kModel, kPropHolder, kModel2);
+
+  const Bytes pristine = Palettes();
+  // Prop sidecar in holder 1 must NOT trigger neck_mix / arm_mix: both neck and Ryu's DOA2U shoulder move cleanly.
+  CHECK(NeckApplied(NeckApply(), {{0, 0}}));
+  CHECK(CountLines("DOA2U neck rejected: mix") == 0);
+  auto xf = [](const eyes::Matrix& m, const arms::Vec3& v) {
+    arms::Vec3 out{};
+    for (size_t i = 0; i < 3; ++i) out[i] = m[i] * v[0] + m[4 + i] * v[1] + m[8 + i] * v[2] + m[12 + i];
+    return out;
+  };
+  const arms::Vec3 exp_l = xf(fx.chest, ryu2_sh_l);
+  for (uint32_t j = 0; j < 3; ++j) {
+    CHECK(std::fabs(GetF(Palette(0) + 8 * 64 + 48 + j * 4) - exp_l[j]) < 1e-4f);
+  }
+  NeckRestore();
+  CHECK(Palettes() == pristine);
+
+  // Destroying the prop sidecar model unregisters it, so a stale/unregistered holder 1 is again rejected as mix.
+  if (doa4::surface_destroy_hook) doa4::surface_destroy_hook(kModel2);
+  CHECK(NeckApplied(NeckApply(), {}));
+  CHECK(CountLines("DOA2U neck rejected: mix") == 1);
+  if (g_failures) DumpLog();
+}
+
 struct Case {
   const char* name;
   void (*run)();
@@ -6614,6 +6673,7 @@ const Case kCases[] = {
     {"arms_off_switch", CaseArmsOffSwitch},
     {"arms_matching_rig_noop", CaseArmsMatchingRigNoop},
     {"arms_ryu_missing_shoulder_fallback", CaseArmsRyuMissingShoulderFallback},
+    {"arms_ryu_with_prop_sidecar_holder1", CaseArmsRyuWithPropSidecarHolder1},
 };
 
 int RunCase(const std::string& name) {

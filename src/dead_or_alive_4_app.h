@@ -122,6 +122,7 @@
 #include "doa4_afs_overlay.h"
 #include "doa4_afs_vfs.h"
 #include "doa4_archive_grow.h"
+#include "doa4_doa2u_props.h"
 #include "doa4_file_rows.h"
 #include "doa2u_runtime.h"
 #include "doa4_doa2u_import_flow.h"
@@ -4685,6 +4686,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     uint32_t chrone_count = 0, second_table = 0, second_rows = 0;
     size_t holding = 0;  // appended entries that hold bytes
     std::map<uint32_t, std::string> appended_labels;
+    std::map<uint32_t, doa4::doa2u_props::AttachedPart> prop_parts;
+    std::vector<doa4::doa2u::PropSidecar> prop_sidecars;
     doa4::archive_grow::Grown moved;
     bool grew = false;
     if (listed) {
@@ -4707,6 +4710,68 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         for (size_t i = 0; i < appended.size(); ++i) {
           if (appended[i].data) ++holding;
           appended_labels[chrone_count + uint32_t(i)] = layout.UseLabel(i);  // from layout.uses[i] (DOA2U Task 6)
+        }
+        // Story Mode nunchuck virtual part-1 sidecars for DOA2U/DOA3 Ryu & Jann Lee outfits: appended AFTER
+        // Layout::NumberCount() so existing file numbers 1640..1640+N-1 never shift.
+        if (!vanilla) {
+          std::set<uint32_t> need_prop_chars;
+          for (const lib::Entry& e : layout.list) {
+            if (!e.outfit) continue;
+            if (!lib::IsDoa2uSource(e.costume.source) && !lib::IsDoa3Source(e.costume.source)) continue;
+            if (doa4::doa2u_props::NunchuckDonorForCharacter(e.costume.character)) {
+              need_prop_chars.insert(e.costume.character);
+            }
+          }
+          for (uint32_t chr : need_prop_chars) {
+            const auto donor = doa4::doa2u_props::NunchuckDonorForCharacter(chr);
+            if (!donor) continue;
+            const uint64_t next_file = 1640ull + appended.size();
+            const uint64_t next_entry = uint64_t(chrone_count) + appended.size();
+            if (next_file + 2 > 0xFFFFull || next_entry + 2 > doa4::afs::kCountLimit) {
+              REXLOG_WARN("[doa4][DOA2U] skipping {} prop sidecar: archive entry limit reached", donor->label);
+              continue;
+            }
+            std::string prop_why;
+            const auto dtpr = doa4::doa2u_props::ReadAfsEntryByName(*chrone, *toc, donor->tpr_name, &prop_why);
+            const auto dcat = dtpr ? doa4::doa2u_props::ReadAfsEntryByName(*chrone, *toc, donor->cat_name, &prop_why)
+                                   : std::nullopt;
+            const auto sidecar = (dtpr && dcat)
+                                     ? doa4::doa2u_props::ExtractNunchuckSidecar(*dtpr, *dcat, &prop_why)
+                                     : std::nullopt;
+            if (!sidecar) {
+              REXLOG_WARN("[doa4][DOA2U] skipping {} prop sidecar: {}", donor->label, prop_why);
+              continue;
+            }
+            const uint64_t max_part_tpr = doa4::costumes::kWholeTpr - doa4::costumes::kPropPartSplit.tpr;
+            const uint64_t max_part_cat = doa4::costumes::kWholeCat - doa4::costumes::kPropPartSplit.cat;
+            if (sidecar->tpr.size() > max_part_tpr || sidecar->cat.size() > max_part_cat) {
+              REXLOG_WARN("[doa4][DOA2U] skipping {} prop sidecar: tpr={} cat={} over split room", donor->label,
+                          sidecar->tpr.size(), sidecar->cat.size());
+              continue;
+            }
+            const uint16_t part_tpr = uint16_t(next_file);
+            const uint16_t part_cat = uint16_t(next_file + 1);
+            const uint32_t entry_tpr = uint32_t(next_entry);
+            const uint32_t entry_cat = uint32_t(next_entry + 1);
+            const uint64_t tpr_sz = sidecar->tpr.size();
+            const uint64_t cat_sz = sidecar->cat.size();
+            const std::string tpr_label = std::string(donor->label) + ".tpr";
+            const std::string cat_label = std::string(donor->label) + ".cat";
+            appended.push_back({std::make_shared<doa4::afs::MemorySource>(sidecar->tpr)});
+            appended.push_back({std::make_shared<doa4::afs::MemorySource>(sidecar->cat)});
+            holding += 2;
+            appended_labels[entry_tpr] = tpr_label;
+            appended_labels[entry_cat] = cat_label;
+            const auto r0 = doa4::file_rows::RowBytes(kChroneArchive, uint16_t(entry_tpr));
+            const auto r1 = doa4::file_rows::RowBytes(kChroneArchive, uint16_t(entry_cat));
+            table_rows.insert(table_rows.end(), r0.begin(), r0.end());
+            table_rows.insert(table_rows.end(), r1.begin(), r1.end());
+            prop_parts[chr] = {part_tpr, part_cat, tpr_sz, cat_sz, tpr_label, cat_label};
+            prop_sidecars.push_back({uint32_t(tpr_sz), sidecar->tpr_sha256});
+            REXLOG_INFO("[doa4][DOA2U] nunchuck prop sidecar ready: {} files={}/{} objects={} tex={} vb={} ib={} tpr={} cat={}",
+                        donor->label, part_tpr, part_cat, sidecar->object_count, sidecar->tex_count, sidecar->vb_count,
+                        sidecar->ib_count, tpr_sz, cat_sz);
+          }
         }
         grown = doa4::afs::Overlay::Build(chrone, chrone_replaced, std::move(appended), &why);
         if (!grown) fail("the archive cannot be grown", "chrone.afs: " + why);
@@ -4881,7 +4946,17 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     std::map<std::string, std::string> split_refused;
     if (library_installed && rows.offline_suit_rows) {
       extras = layout.TableRows(heads);  // row k is list entry k
-      split_refused = doa4::costumes::WriteSplitsAndCheck(guest_, layout.SplitRecords(extras));
+      std::vector<doa4::costumes::SplitRecord> split_records = layout.SplitRecords(extras);
+      if (!prop_parts.empty()) {
+        const size_t attached = doa4::doa2u_props::AttachNunchuckParts(layout.list, extras, split_records, prop_parts);
+        if (attached > 0) {
+          REXLOG_INFO("[doa4][DOA2U] attached nunchuck prop sidecar to {} DOA2U/DOA3 outfit(s)", attached);
+        }
+      }
+      split_refused = doa4::costumes::WriteSplitsAndCheck(guest_, split_records);
+    }
+    if (library_installed && rows.offline_suit_rows && !prop_sidecars.empty()) {
+      doa4::doa2u::SetPropSidecars(prop_sidecars);
     }
     // The DOA2U runtime's packages (DOA2U Task 6, ruling Q6.4; third-party code, see THIRD_PARTY_NOTICES.md): installed
     // once, here, on every path of a LOBBY process (a match process never comes here: an online session, a record run and

@@ -1,5 +1,7 @@
 // Third-party code: DOA2U import patch (2026-11-04), used in DOA4 Online with its authors' permission; see THIRD_PARTY_NOTICES.md.
 #pragma once
+#include <array>
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -21,6 +23,15 @@ struct InstallResult {
   int loaded = 0;
   std::vector<std::pair<std::string, std::string>> refused;
 };
+// Native retail prop sidecar (e.g. virtual part-1 nunchuck .tpr extracted from retail ryu00/jan00): rendered natively
+// by DOA4 without DOA2U surface/material overrides, and ignored by DOA2U neck/arms/portrait mix checks when paired
+// alongside a DOA2U/DOA3 body in holder 0.
+struct PropSidecar {
+  uint32_t bytes = 0;
+  std::array<uint8_t, 32> hash{};
+};
+// Register prop sidecar resource hashes before InstallPackages / InstallAtStartUp.
+void SetPropSidecars(std::vector<PropSidecar> sidecars);
 // Where captures may go: the user data `logs` folder. Captures are on only when `<logs>/doa2u-capture.enabled`
 // exists at InstallPackages; they are written under `<logs>/doa2u-surface-<process id>`. Not called: captures off.
 // Call before InstallPackages.

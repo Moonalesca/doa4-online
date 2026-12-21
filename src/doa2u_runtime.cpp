@@ -88,6 +88,12 @@ struct Package {
 std::vector<std::shared_ptr<Package>> packages;
 std::mutex registry_mutex;
 std::map<uint32_t,std::shared_ptr<Instance>> registry;
+struct BoundPropSidecar {
+  uint32_t resource = 0;
+  bool ready = false;
+};
+std::vector<doa2u::PropSidecar> prop_sidecars;
+std::map<uint32_t,BoundPropSidecar> prop_sidecars_bound;  // model -> bound retail prop sidecar (under registry_mutex)
 uint32_t next_generation=0;
 uint64_t total_writes=0,total_failures=0,total_bindings=0,total_retirements=0;
 std::filesystem::path capture_root;
@@ -218,20 +224,40 @@ uint32_t fix_eyelash_alpha_blend(uint8_t* base,uint32_t resource,uint32_t bytes)
 void binding(PPCContext& ctx,uint8_t* base,uint32_t object,uint32_t resource,bool begin) {
   try {
     if(begin) {
-      { std::lock_guard lock(registry_mutex); registry.erase(object); }
+      { std::lock_guard lock(registry_mutex); registry.erase(object); prop_sidecars_bound.erase(object); }
       if(!resource || REX_LOAD_U32(resource)!=0x58505232) return;
       const uint64_t size=uint64_t(REX_LOAD_U32(resource+4))+12+REX_LOAD_U32(resource+8);
-      if(std::none_of(packages.begin(),packages.end(),[&](const auto& p){return size==p->bytes;})) return;
+      const bool match_pkg=std::any_of(packages.begin(),packages.end(),[&](const auto& p){return size==p->bytes;});
+      const bool match_prop=std::any_of(prop_sidecars.begin(),prop_sidecars.end(),[&](const auto& s){return size==s.bytes;});
+      if(!match_pkg && !match_prop) return;
       const auto actual=Sha256(std::span<const uint8_t>(REX_RAW_ADDR(resource),size_t(size)));
-      const auto selected=std::find_if(packages.begin(),packages.end(),[&](const auto& p){return size==p->bytes && actual==p->hash;});
-      if(selected==packages.end()) return;
-      auto instance=std::make_shared<Instance>(); instance->resource=resource;
-      instance->package=*selected;
-      std::lock_guard lock(registry_mutex);
-      instance->generation=++next_generation; registry[object]=instance;
+      if(match_pkg) {
+        const auto selected=std::find_if(packages.begin(),packages.end(),[&](const auto& p){return size==p->bytes && actual==p->hash;});
+        if(selected!=packages.end()) {
+          auto instance=std::make_shared<Instance>(); instance->resource=resource;
+          instance->package=*selected;
+          std::lock_guard lock(registry_mutex);
+          instance->generation=++next_generation; registry[object]=instance;
+          return;
+        }
+      }
+      if(match_prop) {
+        const auto selected=std::find_if(prop_sidecars.begin(),prop_sidecars.end(),[&](const auto& s){return size==s.bytes && actual==s.hash;});
+        if(selected!=prop_sidecars.end()) {
+          std::lock_guard lock(registry_mutex);
+          prop_sidecars_bound[object]=BoundPropSidecar{resource,false};
+        }
+      }
     } else {
       std::lock_guard lock(registry_mutex);
-      const auto found=registry.find(object); if(found==registry.end()) return;
+      const auto found=registry.find(object);
+      if(found==registry.end()) {
+        const auto pfound=prop_sidecars_bound.find(object);
+        if(pfound==prop_sidecars_bound.end()) return;
+        if(ctx.r3.u32!=1 || REX_LOAD_U32(object)!=resource) { prop_sidecars_bound.erase(pfound); return; }
+        pfound->second.ready=true;
+        return;
+      }
       if(ctx.r3.u32!=1 || REX_LOAD_U32(object)!=resource) { registry.erase(found); return; }
       const uint32_t eyelash_fixed=fix_eyelash_alpha_blend(base,resource,found->second->package->bytes);
       eyelash_blend_fixes+=eyelash_fixed;
@@ -255,6 +281,7 @@ void binding(PPCContext& ctx,uint8_t* base,uint32_t object,uint32_t resource,boo
 }
 void destroy(uint32_t object) {
   std::lock_guard lock(registry_mutex);
+  prop_sidecars_bound.erase(object);
   const auto found=registry.find(object);if(found==registry.end()) return;
   const auto& instance=*found->second;
   REXLOG_INFO("DOA2U surface retired: model={:08X} generation={} writes={} failures={}",
@@ -1021,9 +1048,12 @@ void neck_apply(PPCContext& ctx,uint8_t* base) {
         for(uint32_t k=0;k<2;++k) {
           const uint32_t holder=REX_LOAD_U32(owner+e::kOwnerHolders+k*4);
           if(!holder)continue;
-          held=true;
           const uint32_t model_object=REX_LOAD_U32(holder);
-          std::lock_guard lock(registry_mutex);const auto found=registry.find(model_object);
+          std::lock_guard lock(registry_mutex);
+          const auto pfound=prop_sidecars_bound.find(model_object);
+          if(pfound!=prop_sidecars_bound.end() && pfound->second.ready && REX_LOAD_U32(model_object)==pfound->second.resource)continue;
+          held=true;
+          const auto found=registry.find(model_object);
           if(found==registry.end() || !found->second->ready || REX_LOAD_U32(model_object)!=found->second->resource){all_pass=false;continue;}
           if(!first)first=found->second->package.get();
           if(!portrait::IsDoa2uNames(found->second->package->names))all_doa2u=false;
@@ -1883,6 +1913,10 @@ std::string joined(const std::vector<std::string>& names) {
 }  // namespace
 
 namespace doa2u {
+void SetPropSidecars(std::vector<PropSidecar> sidecars) {
+  if(installed) return;
+  prop_sidecars=std::move(sidecars);
+}
 void SetCaptureLogsFolder(const std::filesystem::path& logs) { capture_logs=logs; }
 bool Active() { return active.load(std::memory_order_acquire); }
 
