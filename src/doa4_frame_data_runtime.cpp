@@ -14,6 +14,7 @@
 #include "doa4_sdk.h"
 #include "net/np_session.h"
 #include "retail/rpo_rollback_runtime.h"
+#include "rollback/rb_announce.h"
 
 namespace doa4::frame_data::runtime {
 
@@ -26,6 +27,7 @@ std::mutex g_tracker_mutex;
 Tracker g_tracker;
 std::mutex g_snap_mutex;
 HudSnapshot g_snapshot{};
+std::mutex g_tint_mutex;
 
 void SyncHooks() {
   const bool active = static_cast<DisplayMode>(g_mode.load(std::memory_order_acquire)) !=
@@ -170,19 +172,26 @@ uint32_t TintLightSlot(uint8_t* base, uint32_t fighter_index, uint32_t pass_id,
 
   if (!doa4::sdk::IsGuestMapped(kLightPoolHeaderAddr, 16u, false)) return orig_light_slot;
   const uint32_t pool_ptr = ReadBe32Raw(base + kLightPoolHeaderAddr + 0u);
+  const uint32_t alloc_cap = ReadBe32Raw(base + kLightPoolHeaderAddr + 4u);
   const uint32_t count = ReadBe32Raw(base + kLightPoolHeaderAddr + 8u);
   const uint32_t cap = ReadBe32Raw(base + kLightPoolHeaderAddr + 12u);
-  // Reserve the last two unused tail slots (cap - 1 for P1, cap - 2 for P2) without touching
-  // `count`, `orig_light_slot`, or any netplay-hashed static global in kDataLo..kDataHi.
-  if (pool_ptr < 0x10000000u || cap < 4u || cap > 64u) return orig_light_slot;
-  if (orig_light_slot >= cap || count + 2u > cap) return orig_light_slot;
+  const uint32_t eff_cap = std::min(alloc_cap, cap);
+  // Reserve the last two unused tail slots (eff_cap - 1 for P1, eff_cap - 2 for P2) without
+  // touching `count`, `orig_light_slot`, or any netplay-hashed static global in kDataLo..kDataHi.
+  if (pool_ptr < 0x10000000u || pool_ptr >= 0xE0000000u || eff_cap < 4u || eff_cap > 64u) {
+    return orig_light_slot;
+  }
+  if (orig_light_slot >= eff_cap || count + 2u > eff_cap) return orig_light_slot;
 
-  const uint32_t tint_slot = cap - 1u - fighter_index;
-  const uint32_t pool_bytes = cap * kLightPoolEntrySize;
+  const uint32_t tint_slot = eff_cap - 1u - fighter_index;
+  const uint32_t pool_bytes = eff_cap * kLightPoolEntrySize;
+  if (pool_ptr + pool_bytes < pool_ptr) return orig_light_slot;
   if (!doa4::sdk::IsGuestMapped(pool_ptr, pool_bytes, true)) return orig_light_slot;
 
-  uint8_t* src = base + pool_ptr + orig_light_slot * kLightPoolEntrySize;
+  std::lock_guard<std::mutex> lk(g_tint_mutex);
+  const uint8_t* src = base + pool_ptr + orig_light_slot * kLightPoolEntrySize;
   uint8_t* dst = base + pool_ptr + tint_slot * kLightPoolEntrySize;
+  DOA4_RB_ANNOUNCE(dst, kLightPoolEntrySize);
   std::memcpy(dst, src, kLightPoolEntrySize);
 
   // Light block layout (384 bytes, verified from gfx_LoadLightRecord 0x8245E9C8 & 0x8276E008):
