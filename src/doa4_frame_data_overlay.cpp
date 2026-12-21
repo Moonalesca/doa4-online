@@ -124,12 +124,15 @@ ImU32 OutcomeTextColor(Outcome out) {
 void FormatAdvantage(const FighterHud& f, char* buf, size_t n) {
   if (!f.has_advantage) {
     std::snprintf(buf, n, "--");
-  } else if (f.advantage > 0) {
-    std::snprintf(buf, n, f.advantage_at_least ? "+%d+" : "+%d", f.advantage);
+    return;
+  }
+  const char* suf = AdvantageSuffixText(f.advantage_suffix);
+  if (f.advantage > 0) {
+    std::snprintf(buf, n, f.advantage_at_least ? "+%d%s+" : "+%d%s", f.advantage, suf);
   } else if (f.advantage < 0) {
-    std::snprintf(buf, n, f.advantage_at_least ? "%d-" : "%d", f.advantage);
+    std::snprintf(buf, n, f.advantage_at_least ? "%d%s-" : "%d%s", f.advantage, suf);
   } else {
-    std::snprintf(buf, n, f.advantage_at_least ? "0+" : "0");
+    std::snprintf(buf, n, f.advantage_at_least ? "0%s+" : "0%s", suf);
   }
 }
 

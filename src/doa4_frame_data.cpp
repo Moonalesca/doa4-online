@@ -94,6 +94,36 @@ Posture ClassifyPosture(const RawFighter& f) {
   return Posture::kStand;
 }
 
+AdvStateSuffix ClassifyDefenderSuffix(const RawFighter& df) {
+  if (df.airborne || df.launch_state == 2u || df.launch_state == 3u ||
+      df.body_posture == 2u || df.body_posture == 3u) {
+    return AdvStateSuffix::kAirborne;
+  }
+  if (df.lying_down || df.body_posture == 1u || df.state == kStateDownOrWakeup ||
+      df.state == kStateDownHit) {
+    return AdvStateSuffix::kDown;
+  }
+  if (df.crouching) {
+    return AdvStateSuffix::kCrouch;
+  }
+  return AdvStateSuffix::kNone;
+}
+
+// Promote suffix priority: kAirborne ('a') > kDown ('d') > kCrouch ('c') > kNone.
+// Prevents a launcher ('a') from downgrading to 'd' when the victim lands on the ground.
+AdvStateSuffix PromoteSuffix(AdvStateSuffix current, AdvStateSuffix observed) {
+  if (current == AdvStateSuffix::kAirborne || observed == AdvStateSuffix::kAirborne) {
+    return AdvStateSuffix::kAirborne;
+  }
+  if (current == AdvStateSuffix::kDown || observed == AdvStateSuffix::kDown) {
+    return AdvStateSuffix::kDown;
+  }
+  if (current == AdvStateSuffix::kCrouch || observed == AdvStateSuffix::kCrouch) {
+    return AdvStateSuffix::kCrouch;
+  }
+  return AdvStateSuffix::kNone;
+}
+
 FighterActionState ClassifyActionState(const RawFighter& f) {
   switch (f.state) {
     case kStateNeutral:
@@ -245,6 +275,20 @@ AdvTier ClassifyAdvantage(bool has_advantage, int advantage) {
   if (advantage <= -9) return AdvTier::kMinusJabPunish;
   if (advantage <= -5) return AdvTier::kMinusThrowPunish;
   return AdvTier::kMinusSafe;
+}
+
+const char* AdvantageSuffixText(AdvStateSuffix suffix) {
+  switch (suffix) {
+    case AdvStateSuffix::kAirborne:
+      return "a";
+    case AdvStateSuffix::kDown:
+      return "d";
+    case AdvStateSuffix::kCrouch:
+      return "c";
+    case AdvStateSuffix::kNone:
+    default:
+      return "";
+  }
 }
 
 const char* HitLevelText(HitLevel level) {
@@ -543,6 +587,7 @@ void Tracker::StepCore(const RawTick& tick) {
         if (!state_.exchange_has_contact) {
           hud.has_advantage = false;
           hud.advantage_at_least = false;
+          hud.advantage_suffix = AdvStateSuffix::kNone;
         }
       }
       hud.frames_since_update = 0u;
@@ -602,6 +647,7 @@ void Tracker::StepCore(const RawTick& tick) {
         (df.hit_committed || df.move_started || dst.prev_state != kStateGuard);
     if (entered_guard) {
       state_.exchange_has_contact = true;
+      state_.exchange_attacker = uint8_t(atk);
       state_.exchange_counting = false;
       state_.exchange_early_followup = false;
       state_.exchange_running_adv = 0;
@@ -611,6 +657,8 @@ void Tracker::StepCore(const RawTick& tick) {
       dhud.outcome = Outcome::kGuard;
       ahud.advantage_at_least = false;
       dhud.advantage_at_least = false;
+      ahud.advantage_suffix = ClassifyDefenderSuffix(df);
+      dhud.advantage_suffix = AdvStateSuffix::kNone;
       ahud.frames_since_update = 0u;
       dhud.frames_since_update = 0u;
 
@@ -637,6 +685,7 @@ void Tracker::StepCore(const RawTick& tick) {
                        dst.prev_state != kStateDownHit));
     if (entered_hit) {
       state_.exchange_has_contact = true;
+      state_.exchange_attacker = uint8_t(atk);
       state_.exchange_counting = false;
       state_.exchange_early_followup = false;
       state_.exchange_running_adv = 0;
@@ -654,6 +703,8 @@ void Tracker::StepCore(const RawTick& tick) {
       dhud.outcome = Outcome::kNone;
       ahud.advantage_at_least = false;
       dhud.advantage_at_least = false;
+      ahud.advantage_suffix = ClassifyDefenderSuffix(df);
+      dhud.advantage_suffix = AdvStateSuffix::kNone;
       ahud.frames_since_update = 0u;
       dhud.frames_since_update = 0u;
 
@@ -681,6 +732,7 @@ void Tracker::StepCore(const RawTick& tick) {
         (dst.prev_state != kStateThrown && ast.prev_state != kStateThrower);
     if (entered_throw) {
       state_.exchange_has_contact = true;
+      state_.exchange_attacker = uint8_t(atk);
       state_.exchange_counting = false;
       state_.exchange_early_followup = false;
       state_.exchange_running_adv = 0;
@@ -697,6 +749,8 @@ void Tracker::StepCore(const RawTick& tick) {
       dhud.outcome = Outcome::kNone;
       ahud.advantage_at_least = false;
       dhud.advantage_at_least = false;
+      ahud.advantage_suffix = ClassifyDefenderSuffix(df);
+      dhud.advantage_suffix = AdvStateSuffix::kNone;
       ahud.frames_since_update = 0u;
       dhud.frames_since_update = 0u;
       continue;
@@ -708,6 +762,7 @@ void Tracker::StepCore(const RawTick& tick) {
         (dst.prev_state != kStateHeld && ast.prev_state != kStateHolder);
     if (entered_hold) {
       state_.exchange_has_contact = true;
+      state_.exchange_attacker = uint8_t(atk);
       state_.exchange_counting = false;
       state_.exchange_early_followup = false;
       state_.exchange_running_adv = 0;
@@ -724,6 +779,8 @@ void Tracker::StepCore(const RawTick& tick) {
       dhud.outcome = Outcome::kNone;
       ahud.advantage_at_least = false;
       dhud.advantage_at_least = false;
+      ahud.advantage_suffix = ClassifyDefenderSuffix(df);
+      dhud.advantage_suffix = AdvStateSuffix::kNone;
       ahud.frames_since_update = 0u;
       dhud.frames_since_update = 0u;
       continue;
@@ -732,6 +789,16 @@ void Tracker::StepCore(const RawTick& tick) {
 
   // Exact 60 Hz live actionability differential (only for contact exchanges; whiffs stay `--`).
   if (state_.exchange_has_contact) {
+    // Promote Tekken-style defender state suffix ('a' airborne > 'd' down > 'c' crouch) while
+    // the defender is still reacting to this contact (e.g., launcher lifting off the ground a tick later).
+    const uint8_t atk = state_.exchange_attacker;
+    const uint8_t def = atk ^ 1u;
+    if (!actionable[def]) {
+      state_.snap.fighters[atk].advantage_suffix =
+          PromoteSuffix(state_.snap.fighters[atk].advantage_suffix,
+                        ClassifyDefenderSuffix(tick.fighters[def]));
+    }
+
     if (actionable[0] != actionable[1]) {
       if (!state_.exchange_early_followup) {
         const uint8_t free_side = actionable[0] ? 0u : 1u;

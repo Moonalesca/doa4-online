@@ -579,6 +579,78 @@ void TestCriticalStunLiveCountAndEarlyFollowup() {
   CHECK(tr.Snapshot().fighters[0].advantage_at_least);
   CHECK(tr.Snapshot().fighters[1].advantage == -2);
   CHECK(tr.Snapshot().fighters[1].advantage_at_least);
+
+  // Tekken-style state suffixes: 'a' (airborne/launch), 'd' (down/knockdown), 'c' (forced crouch).
+  CHECK(std::strcmp(AdvantageSuffixText(AdvStateSuffix::kNone), "") == 0);
+  CHECK(std::strcmp(AdvantageSuffixText(AdvStateSuffix::kAirborne), "a") == 0);
+  CHECK(std::strcmp(AdvantageSuffixText(AdvStateSuffix::kDown), "d") == 0);
+  CHECK(std::strcmp(AdvantageSuffixText(AdvStateSuffix::kCrouch), "c") == 0);
+
+  // Launcher lifts P2 airborne on tick 1 and lands on ground on tick 5 -> stays 'a' (never downgrades to 'd').
+  tr.Reset();
+  for (int f = 0; f < 10; ++f) {
+    RawTick t = MakeBaseFightTick();
+    if (f < 3) {
+      t.fighters[0].move_id = 70;
+      t.fighters[0].state = kStateStrike;
+      t.fighters[0].can_act = false;
+      t.fighters[0].move_started = (f == 0);
+      t.fighters[0].attack_phase = (f == 0) ? 1u : 2u;
+    }
+    if (f < 9) {
+      t.fighters[1].state = (f < 5) ? kStateKnockdownOrHit : kStateDownOrWakeup;
+      t.fighters[1].can_act = false;
+      t.fighters[1].got_hit = (f == 0);
+      t.fighters[1].hit_committed = (f == 0);
+      t.fighters[1].airborne = (f >= 1 && f < 5);
+      t.fighters[1].lying_down = (f >= 5);
+    }
+    tr.Step(t);
+  }
+  CHECK(tr.Snapshot().fighters[0].advantage == +6);
+  CHECK(tr.Snapshot().fighters[0].advantage_suffix == AdvStateSuffix::kAirborne);
+  CHECK(tr.Snapshot().fighters[1].advantage_suffix == AdvStateSuffix::kNone);
+
+  // Pure knockdown (never airborne) -> 'd'.
+  tr.Reset();
+  for (int f = 0; f < 8; ++f) {
+    RawTick t = MakeBaseFightTick();
+    if (f < 2) {
+      t.fighters[0].move_id = 71;
+      t.fighters[0].state = kStateStrike;
+      t.fighters[0].can_act = false;
+      t.fighters[0].move_started = (f == 0);
+      t.fighters[0].attack_phase = (f == 0) ? 1u : 2u;
+    }
+    if (f < 7) {
+      t.fighters[1].state = (f < 2) ? kStateKnockdownOrHit : kStateDownOrWakeup;
+      t.fighters[1].lying_down = (f >= 1);
+      t.fighters[1].can_act = false;
+      t.fighters[1].got_hit = (f == 0);
+      t.fighters[1].hit_committed = (f == 0);
+    }
+    tr.Step(t);
+  }
+  CHECK(tr.Snapshot().fighters[0].advantage == +5);
+  CHECK(tr.Snapshot().fighters[0].advantage_suffix == AdvStateSuffix::kDown);
+
+  // Forced crouch on hit/block -> 'c'.
+  tr.Reset();
+  RawTick fc = MakeBaseFightTick();
+  fc.fighters[0].move_id = 72;
+  fc.fighters[0].state = kStateStrike;
+  fc.fighters[0].can_act = false;
+  fc.fighters[0].move_started = true;
+  fc.fighters[0].attack_phase = 1;
+  fc.fighters[1].state = kStateGuard;
+  fc.fighters[1].crouching = true;
+  fc.fighters[1].can_act = false;
+  fc.fighters[1].hit_committed = true;
+  fc.fighters[1].has_received_guard_adv = true;
+  fc.fighters[1].received_guard_adv = -2;  // +2c
+  tr.Step(fc);
+  CHECK(tr.Snapshot().fighters[0].advantage == +2);
+  CHECK(tr.Snapshot().fighters[0].advantage_suffix == AdvStateSuffix::kCrouch);
 }
 
 void TestThrowAndHoldTracking() {

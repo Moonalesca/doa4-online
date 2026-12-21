@@ -174,6 +174,13 @@ enum class AdvTier : uint8_t {
   kMinusJabPunish,    // <= -9 in DOA4
 };
 
+enum class AdvStateSuffix : uint8_t {
+  kNone = 0,
+  kAirborne,  // 'a' — opponent launched / airborne
+  kDown,      // 'd' — opponent knocked down / grounded
+  kCrouch,    // 'c' — opponent forced crouching
+};
+
 struct RawFighter {
   bool active = false;
   uint16_t move_id = 0;
@@ -238,6 +245,7 @@ struct FighterHud {
   bool has_breakdown = false;  // true when startup/active/recovery all come from table
   bool has_advantage = false;
   bool advantage_at_least = false;  // true when a no-preview stun/throw/hold was canceled early into a follow-up
+  AdvStateSuffix advantage_suffix = AdvStateSuffix::kNone;
   int advantage = 0;
   HitLevel hit_level = HitLevel::kNone;
   Outcome outcome = Outcome::kNone;
@@ -263,6 +271,7 @@ const char* DisplayModeLabel(DisplayMode mode);
 DisplayMode NextDisplayMode(DisplayMode mode);
 
 AdvTier ClassifyAdvantage(bool has_advantage, int advantage);
+const char* AdvantageSuffixText(AdvStateSuffix suffix);
 const char* HitLevelText(HitLevel level);
 const char* OutcomeText(Outcome outcome, bool compact);
 const char* ActionStateText(FighterActionState state);
@@ -297,6 +306,7 @@ class Tracker {
     bool exchange_has_preview = false;
     bool exchange_early_followup = false;
     uint8_t exchange_free_side = 0;
+    uint8_t exchange_attacker = 0;
     int exchange_preview_abs = 0;
     int exchange_running_adv = 0;
   };
