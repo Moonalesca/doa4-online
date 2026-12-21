@@ -146,6 +146,7 @@ struct VisibilityOutput {
   bool fighter_peek_active = false;
   bool in_fighter_grace = false;
   bool pinned_open = false;
+  bool top_left = false;
 };
 
 class ChatVisibilityState {
@@ -164,6 +165,7 @@ class ChatVisibilityState {
   bool was_eligible_ = false;
   bool was_typing_ = false;
   bool was_active_fight_ = false;
+  bool was_in_lobby_ = false;
   uint64_t last_seen_seq_ = 0;
 
   Phase phase_ = Phase::kHidden;
@@ -179,8 +181,9 @@ class ChatVisibilityState {
   bool fighter_peek_ = false;
   int64_t fighter_close_ms_ = 0;
 
-  // Back button toggle pin (stays open until Back is pressed again).
+  // Back button toggle pin (stays open until Back is pressed again), and 3D lobby hide toggle.
   bool back_pinned_ = false;
+  bool lobby_hidden_ = false;
 };
 
 // 16:9 game picture HUD placement (lower-left or lower-right, clear of lifebars & ready-up bar).
@@ -197,7 +200,11 @@ struct ChatLayout {
   float pad_y = 0.0f;
 };
 
-ChatLayout ComputeChatLayout(float vp_x, float vp_y, float vp_w, float vp_h, ChatPosition pos);
+ChatLayout ComputeChatLayout(float vp_x, float vp_y, float vp_w, float vp_h, ChatPosition pos, bool top_left = false);
+
+// True on online Character/Stage Select screens where Xbox Back (0x0020) must be masked from
+// DOA4's guest pad read so pressing Back to toggle chat does not also act as Kick / B (Cancel).
+bool ShouldMaskGuestBackButton(bool in_room, bool in_lobby_scene, bool is_fighter, bool in_active_fight);
 
 // True only when an outgoing message can safely be submitted to sub_8243D228
 // (no XStringVerify in flight and DAT_833FBE00 StringVerifyOp* is non-null).

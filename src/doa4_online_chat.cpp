@@ -369,6 +369,7 @@ void ChatVisibilityState::Reset() {
   was_eligible_ = false;
   was_typing_ = false;
   was_active_fight_ = false;
+  was_in_lobby_ = false;
   phase_ = Phase::kHidden;
   alpha_ = 0.0f;
   phase_start_ms_ = 0;
@@ -378,11 +379,12 @@ void ChatVisibilityState::Reset() {
   fighter_peek_ = false;
   fighter_close_ms_ = 0;
   back_pinned_ = false;
+  lobby_hidden_ = false;
 }
 
 VisibilityOutput ChatVisibilityState::Step(const VisibilityInputs& in) {
   VisibilityOutput out;
-  const bool eligible = !in.always_hide && in.in_room && (!in.in_lobby_scene || in.typing);
+  const bool eligible = !in.always_hide && in.in_room;
   out.eligible = eligible;
 
   if (!eligible) {
@@ -391,7 +393,56 @@ VisibilityOutput ChatVisibilityState::Step(const VisibilityInputs& in) {
     return out;
   }
 
-  const bool entered_eligible = !was_eligible_;
+  // 3D Avatar Lobby: custom chatbox sits in the top-left by default; Back hides/shows it;
+  // Enter opens typing even if hidden; native 3D chat bubbles continue working normally.
+  if (in.in_lobby_scene) {
+    if (!was_in_lobby_) {
+      lobby_hidden_ = false;
+      back_pinned_ = false;
+      fighter_peek_ = false;
+    }
+    was_eligible_ = true;
+    was_in_lobby_ = true;
+    was_typing_ = in.typing;
+    was_active_fight_ = false;
+    last_seen_seq_ = in.latest_message_seq;
+    out.top_left = true;
+    if (in.typing) {
+      phase_ = Phase::kShown;
+      alpha_ = 1.0f;
+      out.visible = true;
+      out.alpha = 1.0f;
+      return out;
+    }
+    if (in.toggle_back) {
+      lobby_hidden_ = !lobby_hidden_;
+    }
+    if (!lobby_hidden_) {
+      phase_ = Phase::kShown;
+      alpha_ = 1.0f;
+      out.visible = true;
+      out.pinned_open = true;
+      out.alpha = 1.0f;
+    } else {
+      phase_ = Phase::kHidden;
+      alpha_ = 0.0f;
+      out.visible = false;
+      out.alpha = 0.0f;
+    }
+    return out;
+  }
+
+  const bool left_lobby = was_in_lobby_;
+  if (left_lobby) {
+    was_in_lobby_ = false;
+    lobby_hidden_ = false;
+    back_pinned_ = false;
+    fighter_peek_ = false;
+    phase_ = Phase::kHidden;
+    alpha_ = 0.0f;
+  }
+
+  const bool entered_eligible = !was_eligible_ || left_lobby;
   const bool new_message = (!entered_eligible) && (in.latest_message_seq != last_seen_seq_);
   const bool closed_typing = was_typing_ && !in.typing;
   const bool fighter_mode = in.in_active_fight || in.is_fighter;
@@ -554,21 +605,31 @@ VisibilityOutput ChatVisibilityState::Step(const VisibilityInputs& in) {
   return out;
 }
 
-ChatLayout ComputeChatLayout(float vp_x, float vp_y, float vp_w, float vp_h, ChatPosition pos) {
+ChatLayout ComputeChatLayout(float vp_x, float vp_y, float vp_w, float vp_h, ChatPosition pos, bool top_left) {
   ChatLayout l;
   if (vp_w <= 0.0f || vp_h <= 0.0f) return l;
   l.width = std::round(vp_w * 0.355f);
   l.max_height = std::round(vp_h * 0.34f);
-  l.bottom_y = std::round(vp_y + vp_h * 0.825f);
-  l.y = l.bottom_y - l.max_height;
   const float margin_x = std::round(vp_w * 0.022f);
-  l.x = (pos == ChatPosition::kLeft) ? (vp_x + margin_x) : (vp_x + vp_w - margin_x - l.width);
+  if (top_left) {
+    l.x = vp_x + margin_x;
+    l.y = std::round(vp_y + vp_h * 0.03f);
+    l.bottom_y = l.y + l.max_height;
+  } else {
+    l.bottom_y = std::round(vp_y + vp_h * 0.825f);
+    l.y = l.bottom_y - l.max_height;
+    l.x = (pos == ChatPosition::kLeft) ? (vp_x + margin_x) : (vp_x + vp_w - margin_x - l.width);
+  }
   l.font_size = std::clamp(vp_h * (19.5f / 720.0f), 15.0f, 52.0f);
   l.header_font_size = std::clamp(vp_h * (14.0f / 720.0f), 11.0f, 36.0f);
   l.line_height = std::round(l.font_size * 1.28f);
   l.pad_x = std::round(std::clamp(vp_w * 0.010f, 10.0f, 26.0f));
   l.pad_y = std::round(std::clamp(vp_h * 0.011f, 7.0f, 20.0f));
   return l;
+}
+
+bool ShouldMaskGuestBackButton(bool in_room, bool in_lobby_scene, bool is_fighter, bool in_active_fight) {
+  return in_room && !in_lobby_scene && is_fighter && !in_active_fight;
 }
 
 bool CanSubmitNativeChat(bool has_outgoing, uint32_t pending_flag, uint32_t verify_op_ptr) {

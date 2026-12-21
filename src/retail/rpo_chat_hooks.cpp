@@ -55,6 +55,7 @@ SharedChatState& ChatState() {
 
 std::atomic<uint64_t> g_frame_counter{0};
 std::atomic<uint64_t> g_last_lobby_frame{0};
+std::atomic<bool> g_mask_guest_back{false};
 
 uint32_t LoadU32(const uint8_t* base, uint32_t addr) {
   return rex::memory::load_and_swap<uint32_t>(base + addr);
@@ -195,6 +196,8 @@ bool QueueOutgoingMessage(std::string_view utf8) {
   return true;
 }
 
+bool ShouldMaskGuestBackButton() { return g_mask_guest_back.load(std::memory_order_relaxed); }
+
 void OnFrame(PPCContext& ctx, uint8_t* base) {
   const uint64_t frame = g_frame_counter.fetch_add(1u, std::memory_order_relaxed) + 1u;
   const uint32_t head = LoadU32(base, oc::kRingHeadAddr);
@@ -202,6 +205,7 @@ void OnFrame(PPCContext& ctx, uint8_t* base) {
   const bool in_room = live::InRoom() && (head != 0u);
 
   if (!in_room) {
+    g_mask_guest_back.store(false, std::memory_order_relaxed);
     SharedChatState& st = ChatState();
     std::lock_guard<std::mutex> lk(st.mu);
     st.snap.in_room = false;
@@ -223,6 +227,8 @@ void OnFrame(PPCContext& ctx, uint8_t* base) {
   const bool is_fighter = (nm.state == 3u) && mt::FindLocal(nm, local_id).is_member;
   const bool in_active_fight =
       is_fighter && (base[doa4::unlocked_fps::kSceneStateAddr] == doa4::unlocked_fps::kSceneFight);
+  g_mask_guest_back.store(oc::ShouldMaskGuestBackButton(true, in_lobby_scene, is_fighter, in_active_fight),
+                          std::memory_order_relaxed);
 
   std::vector<uint64_t> opp_xuids;
   std::vector<std::string> opp_names;

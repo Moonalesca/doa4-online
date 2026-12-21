@@ -3796,6 +3796,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     st.eligible = vout.eligible;
     st.typing = typing;
     st.pinned_open = vout.pinned_open;
+    st.top_left = vout.top_left;
     st.allow_arrow_scroll = typing || (!tout.visible && !AreArrowKeysUsedByController());
     st.position = oc::ParseChatPosition(rex::cvar::Query<std::string>("doa4_chat_position"));
     const std::string close_key = oc::ResolveCloseChatKey(rex::cvar::Query<std::string>("doa4_chat_close_key"));

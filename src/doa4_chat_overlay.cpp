@@ -335,7 +335,7 @@ void ChatOverlayDialog::OnDraw(ImGuiIO& io) {
   if (vp.width <= 0.0f || vp.height <= 0.0f) return;
 
   const online_chat::ChatLayout layout =
-      online_chat::ComputeChatLayout(vp.x, vp.y, vp.width, vp.height, st.position);
+      online_chat::ComputeChatLayout(vp.x, vp.y, vp.width, vp.height, st.position, st.top_left);
   if (layout.width <= 0.0f || layout.max_height <= 0.0f) return;
 
   ImFont* font = g_chat_font ? g_chat_font : ImGui::GetFont();
@@ -371,7 +371,7 @@ void ChatOverlayDialog::OnDraw(ImGuiIO& io) {
   const float min_typing_h = header_h + layout.pad_y * 2.0f + layout.line_height * 3.0f + input_h;
   const float panel_h =
       st.typing ? std::clamp(desired_h, min_typing_h, layout.max_height) : std::min(desired_h, layout.max_height);
-  const float panel_y = layout.bottom_y - panel_h;
+  const float panel_y = st.top_left ? layout.y : (layout.bottom_y - panel_h);
 
   ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground |
                            ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |

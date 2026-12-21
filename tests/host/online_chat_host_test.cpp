@@ -442,8 +442,8 @@ void TestVisibilitySpectatorIdleFadeAndWake() {
   CHECK(out.visible);
   CHECK_NEAR(out.alpha, 1.0f, 0.001f);
 
-  // Returning to 3D lobby hides & resets immediately
-  in.in_lobby_scene = true;
+  // Leaving the room hides & resets immediately
+  in.in_room = false;
   in.now_ms = 51000;
   out = vis.Step(in);
   CHECK(!out.eligible);
@@ -487,6 +487,12 @@ void TestLayoutClearOfLifebarsAndPrompts() {
     }
     CHECK(left.x + left.width < c.vx + c.vw * 0.50f);
     CHECK(right.x > c.vx + c.vw * 0.50f);
+
+    // 3D Avatar Lobby top-left placement (always top-left regardless of match ChatPosition).
+    const oc::ChatLayout lobby_tl = oc::ComputeChatLayout(c.vx, c.vy, c.vw, c.vh, oc::ChatPosition::kRight, true);
+    CHECK(lobby_tl.x == left.x);
+    CHECK(lobby_tl.y <= c.vy + c.vh * 0.05f);
+    CHECK(lobby_tl.bottom_y <= c.vy + c.vh * 0.42f);
   }
 }
 
@@ -544,27 +550,59 @@ void TestCharacterSelectAutoHideLobbyTypingAndArrowScroll() {
   CHECK_NEAR(out.alpha, 0.0f, 0.001f);
 
   // 2. 3D Avatar lobby (in_lobby_scene = true):
-  //    Hidden when passive (native chat bubbles stay unobstructed), visible when typing,
-  //    and hides immediately on close.
+  //    Shown at top-left by default; pressing Back hides it, Enter opens typing, Back brings it back.
   in.now_ms = 3000;
   in.in_lobby_scene = true;
   in.is_fighter = false;
   in.typing = false;
-  out = vis.Step(in);
-  CHECK(!out.visible);
-
-  in.now_ms = 3100;
-  in.typing = true;
+  in.toggle_back = false;
   out = vis.Step(in);
   CHECK(out.eligible);
   CHECK(out.visible);
+  CHECK(out.top_left);
+  CHECK(out.pinned_open);
+  CHECK_NEAR(out.alpha, 1.0f, 0.001f);
+
+  // Back button hides custom chatbox in avatar lobby
+  in.now_ms = 3100;
+  in.toggle_back = true;
+  out = vis.Step(in);
+  CHECK(!out.visible);
+  CHECK_NEAR(out.alpha, 0.0f, 0.001f);
+
+  // Stays hidden on subsequent ticks
+  in.now_ms = 3200;
+  in.toggle_back = false;
+  out = vis.Step(in);
+  CHECK(!out.visible);
+
+  // Pressing Enter opens typing at top-left even while hidden; closing returns to hidden
+  in.now_ms = 3300;
+  in.typing = true;
+  out = vis.Step(in);
+  CHECK(out.visible);
+  CHECK(out.top_left);
   CHECK_NEAR(out.alpha, 1.0f, 0.001f);
 
   in.now_ms = 3500;
   in.typing = false;
   out = vis.Step(in);
   CHECK(!out.visible);
-  CHECK_NEAR(out.alpha, 0.0f, 0.001f);
+
+  // Pressing Back again restores the top-left lobby chatbox
+  in.now_ms = 3600;
+  in.toggle_back = true;
+  out = vis.Step(in);
+  CHECK(out.visible);
+  CHECK(out.top_left);
+  CHECK_NEAR(out.alpha, 1.0f, 0.001f);
+
+  // 2b. Guest Back button masking on online Character/Stage Select only (prevents Back acting as Kick/B).
+  CHECK(oc::ShouldMaskGuestBackButton(true, false, true, false));    // online char/stage select -> MASK
+  CHECK(!oc::ShouldMaskGuestBackButton(true, true, false, false));   // 3D avatar lobby -> do not mask
+  CHECK(!oc::ShouldMaskGuestBackButton(true, false, true, true));    // active fight -> do not mask
+  CHECK(!oc::ShouldMaskGuestBackButton(true, false, false, false));  // spectator -> do not mask
+  CHECK(!oc::ShouldMaskGuestBackButton(false, false, true, false));  // offline -> do not mask
 
   // 3. Spectator scroll activity refreshes idle hold so chat doesn't fade while scrolling.
   oc::ChatVisibilityState spec;
