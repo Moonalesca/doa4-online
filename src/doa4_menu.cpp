@@ -62,6 +62,7 @@
 #include "doa4_gamefiles.h"
 #include "doa4_graphics.h"
 #include "doa4_language.h"
+#include "doa4_online_chat.h"
 #include "doa4_photo_win.h"
 #include "doa4_portable.h"
 #include "doa4_sdk.h"
@@ -1124,6 +1125,15 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
     w.push_back(button("Reset Free Camera controller"));
     w.push_back(button("Reset Free Camera keyboard"));
   }
+  // Online Chat section in Controls tab (includes Close chat's Esc shortcut button).
+  {
+    const float oc_col0 = display::MenuPx(kTableFirstColumnWidth, ImGui::GetFontSize());
+    w.push_back(oc_col0 + row({button(kHotkeyListenText), button("Esc"), button(kHotkeysClear)}) +
+                st.CellPadding.x * 4 + 1.0f);
+    w.push_back(oc_col0 + row({button("T (Auto - Keyboard mode)"), button(kHotkeysClear)}) +
+                st.CellPadding.x * 4 + 1.0f);
+    w.push_back(button("Reset chat keybinds"));
+  }
   // Hotkeys (P1.C3): each row as drawn (its label column, its key button with today's key or the listen text, Clear),
   // Reset hotkeys, and the red status line's K1 refusal and K5 reset note for the widest label of either table.
   {
@@ -1541,6 +1551,13 @@ void MenuDialog::DrawControlsTab() {
     listen_ = Listen::kNone;
   }
 
+  if (ImGui::CollapsingHeader("Online Chat", ImGuiTreeNodeFlags_DefaultOpen)) {
+    DrawOnlineChatSection();
+    ImGui::Spacing();
+  } else if (listen_ == Listen::kChatOpenKey || listen_ == Listen::kChatCloseKey) {
+    listen_ = Listen::kNone;
+  }
+
   if (ImGui::CollapsingHeader("Hotkeys", ImGuiTreeNodeFlags_DefaultOpen)) {
     DrawHotkeysSection();
   } else if (listen_ == Listen::kHotkey) {
@@ -1860,6 +1877,102 @@ void MenuDialog::DrawFreeCameraSection() {
       SaveFreeCamKeyBinds(freecam::DefaultKeyBinds());
     }
   }
+}
+
+void MenuDialog::DrawOnlineChatSection() {
+  const ImGuiStyle& style = ImGui::GetStyle();
+  const float clear_w = ImGui::CalcTextSize(kHotkeysClear).x + style.FramePadding.x * 2;
+  const float esc_w = ImGui::CalcTextSize("Esc").x + style.FramePadding.x * 2;
+  const float col0_w = display::MenuPx(kTableFirstColumnWidth, ImGui::GetFontSize());
+  const bool mnk_mode = rex::cvar::Query<bool>("mnk_mode");
+  const std::string open_cfg = rex::cvar::Query<std::string>("doa4_chat_open_key");
+  const std::string close_cfg = rex::cvar::Query<std::string>("doa4_chat_close_key");
+  const std::string close_resolved = online_chat::ResolveCloseChatKey(close_cfg);
+
+  if (ImGui::BeginTable("online_chat_keys", 2,
+                        ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchSame)) {
+    ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, col0_w);
+    ImGui::TableSetupColumn("Key");
+
+    // Row 0: Open chat
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    ImGui::TextUnformatted("Open chat");
+    ImGui::TableNextColumn();
+    ImGui::PushID(600);
+    {
+      const bool listening = listen_ == Listen::kChatOpenKey;
+      const std::string text = listening ? kHotkeyListenText : online_chat::OpenChatDisplayLabel(open_cfg, mnk_mode);
+      const float btn_w = std::max(1.0f, ImGui::GetContentRegionAvail().x - clear_w - style.ItemSpacing.x);
+      ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+      const bool clicked = ImGui::Button(text.c_str(), ImVec2(btn_w, 0.0f));
+      ImGui::PopItemFlag();
+      if (clicked && !listening) {
+        listen_ = Listen::kChatOpenKey;
+        listen_row_ = 0;
+      }
+      ImGui::SameLine();
+      if (ImGui::Button(kHotkeysClear)) {
+        listen_ = Listen::kNone;
+        status_.clear();
+        SetAndSave("doa4_chat_open_key", "none", true);
+      }
+    }
+    ImGui::PopID();
+
+    // Row 1: Close chat
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    ImGui::TextUnformatted("Close chat");
+    ImGui::TableNextColumn();
+    ImGui::PushID(601);
+    {
+      const bool listening = listen_ == Listen::kChatCloseKey;
+      const std::string text = listening ? kHotkeyListenText
+                                         : (close_resolved.empty() ? "(none)" : hotkeys::KeyText(close_resolved));
+      const float btn_w =
+          std::max(1.0f, ImGui::GetContentRegionAvail().x - esc_w - clear_w - style.ItemSpacing.x * 2.0f);
+      ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+      const bool clicked = ImGui::Button(text.c_str(), ImVec2(btn_w, 0.0f));
+      ImGui::PopItemFlag();
+      if (clicked && !listening) {
+        listen_ = Listen::kChatCloseKey;
+        listen_row_ = 1;
+      }
+      ImGui::SameLine();
+      if (ImGui::Button("Esc")) {
+        listen_ = Listen::kNone;
+        const std::string open_resolved = online_chat::ResolveOpenChatKey(open_cfg, mnk_mode);
+        const auto check = online_chat::ValidateCloseChatKey("Escape", open_resolved, SameKeyName);
+        if (check.ok) {
+          status_.clear();
+          SetAndSave("doa4_chat_close_key", "Escape", true);
+        } else {
+          status_ = check.error;
+        }
+      }
+      ImGui::SameLine();
+      if (ImGui::Button(kHotkeysClear)) {
+        listen_ = Listen::kNone;
+        status_.clear();
+        SetAndSave("doa4_chat_close_key", "none", true);
+      }
+    }
+    ImGui::PopID();
+
+    ImGui::EndTable();
+  }
+  if (ImGui::Button("Reset Online Chat keys")) {
+    listen_ = Listen::kNone;
+    status_.clear();
+    SetAndSave("doa4_chat_open_key", "", true);
+    SetAndSave("doa4_chat_close_key", "Escape", true);
+  }
+  ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+  ImGui::TextWrapped(
+      "Press Enter while typing to send (or close if empty). Default Open key switches to T when "
+      "Keyboard-as-controller is enabled.");
+  ImGui::PopStyleColor();
 }
 
 void MenuDialog::DrawHotkeysSection() {
@@ -3300,6 +3413,41 @@ void MenuDialog::OnInputEvent(rex::InputEvent& e) {
       }
       return;
     }
+    if (listen_ == Listen::kChatOpenKey || listen_ == Listen::kChatCloseKey) {
+      const Listen kind = listen_;
+      std::string name = rex::VirtualKeyToString(e.key);
+      e.handled = true;
+      if (name.empty()) return;
+      listen_ = Listen::kNone;
+      const bool mnk_mode = rex::cvar::Query<bool>("mnk_mode");
+      if (kind == Listen::kChatOpenKey) {
+        std::vector<std::pair<std::string, std::string>> globals;
+        globals.reserve(hotkeys::kHotkeys.size());
+        for (size_t i = 0; i < hotkeys::kHotkeys.size(); ++i) {
+          globals.emplace_back(hotkeys::kHotkeys[i].label, HotkeyKey(i));
+        }
+        const std::string close_resolved =
+            online_chat::ResolveCloseChatKey(rex::cvar::Query<std::string>("doa4_chat_close_key"));
+        const auto check = online_chat::ValidateOpenChatKey(name, close_resolved, globals, SameKeyName);
+        if (!check.ok) {
+          status_ = check.error;
+          return;
+        }
+        status_.clear();
+        SetAndSave("doa4_chat_open_key", name, true);
+      } else {
+        const std::string open_resolved =
+            online_chat::ResolveOpenChatKey(rex::cvar::Query<std::string>("doa4_chat_open_key"), mnk_mode);
+        const auto check = online_chat::ValidateCloseChatKey(name, open_resolved, SameKeyName);
+        if (!check.ok) {
+          status_ = check.error;
+          return;
+        }
+        status_.clear();
+        SetAndSave("doa4_chat_close_key", name, true);
+      }
+      return;
+    }
     if (listen_ != Listen::kKey && listen_ != Listen::kHotkey) return;
     std::string name = rex::VirtualKeyToString(e.key);
     e.handled = true;
@@ -3317,7 +3465,8 @@ void MenuDialog::OnInputEvent(rex::InputEvent& e) {
   }
   if (e.type == rex::InputEvent::Type::kButtonDown) {
     if (listen_ == Listen::kPad || listen_ == Listen::kHotkey ||
-        listen_ == Listen::kFreeCamPad || listen_ == Listen::kFreeCamKey) {
+        listen_ == Listen::kFreeCamPad || listen_ == Listen::kFreeCamKey ||
+        listen_ == Listen::kChatOpenKey || listen_ == Listen::kChatCloseKey) {
       // A click elsewhere cancels; the click itself goes on to ImGui. A Hotkeys row never takes a mouse button (goal 6).
       listen_ = Listen::kNone;
       return;

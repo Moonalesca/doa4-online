@@ -804,6 +804,28 @@ static void TestPort1000LeftOpen() {
   CHECK(!Port1000LeftOpen(0, kNoGuestSocket));
 }
 
+// Native Linux + DOA4_RP=online regression: when the stand-in remaps NetDll_bind off port 1000 (to 127.0.0.1:0 under
+// online or 127.0.0.1:7300+k under on), POSIX must run sub_82445178 rather than taking the failed-socket path;
+// otherwise manager->socket stays -1 and sub_82449EA8 never pumps NetDll_recvfrom.
+static void TestPort1000Decide() {
+  // Netplay session with kPort1000 on always skips, regardless of OS or bind_remapped.
+  CHECK(Port1000Decide(true, true, true, false) == Port1000Action::kSkipSession);
+  CHECK(Port1000Decide(true, true, true, true) == Port1000Action::kSkipSession);
+  CHECK(Port1000Decide(true, true, false, false) == Port1000Action::kSkipSession);
+  CHECK(Port1000Decide(true, true, false, true) == Port1000Action::kSkipSession);
+  // POSIX outside a session: skip only when NetDll_bind is NOT remapped; run when DOA4_RP remaps it.
+  CHECK(Port1000Decide(false, true, false, false) == Port1000Action::kSkipPosixRoot);
+  CHECK(Port1000Decide(false, false, false, false) == Port1000Action::kSkipPosixRoot);
+  CHECK(Port1000Decide(false, true, false, true) == Port1000Action::kRun);
+  CHECK(Port1000Decide(false, false, false, true) == Port1000Action::kRun);
+  // Windows outside a session (or session with fix off): always run.
+  CHECK(Port1000Decide(false, true, true, false) == Port1000Action::kRun);
+  CHECK(Port1000Decide(false, true, true, true) == Port1000Action::kRun);
+  CHECK(Port1000Decide(true, false, true, false) == Port1000Action::kRun);
+  // POSIX session with fix off and no bind remap: still takes POSIX root skip.
+  CHECK(Port1000Decide(true, false, false, false) == Port1000Action::kSkipPosixRoot);
+}
+
 // fix-filetimes: the fixed file times are for an online session (two installs) and for a replay of an online
 // session's recording; a record run and its replays keep the real times, so the fix set they log and write into the
 // meta is the one every recording made before this fix holds (they stay replayable).
@@ -1485,6 +1507,7 @@ int main() {
   TestMtSeeds();
   TestFixSets();
   TestPort1000LeftOpen();
+  TestPort1000Decide();
   TestSessionFixes();
   TestMetaFixSet();
   TestKeepAlive();

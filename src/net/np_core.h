@@ -192,6 +192,22 @@ constexpr bool Port1000LeftOpen(uint32_t result, uint32_t field_after) {
   return result != 0 && field_after != kNoGuestSocket;
 }
 
+// What sub_82445178's hook does before calling the game's function (np_det_online.cpp):
+// - In a netplay session with the port1000 fix on: take the failed-socket path (-1, 0x1F) so two copies on one PC
+//   never race for port 1000 and no host-timed datagram reaches the game.
+// - On POSIX (!defined(_WIN32)) when NetDll_bind is NOT remapped off port 1000: a port below 1024 needs root, so
+//   take the failed-socket path directly.
+// - Otherwise (Windows, or POSIX when the stand-in remaps NetDll_bind to an unprivileged loopback port: DOA4_RP=online
+//   binds 127.0.0.1:0, DOA4_RP=on binds 127.0.0.1:7300+k): run the game's function so manager->socket holds a valid
+//   handle and sub_82449EA8 pumps NetDll_recvfrom (skipping on POSIX left manager->socket == -1, causing every online
+//   room join on native Linux to time out after 10 s while incoming datagrams sat unread in the carrier).
+enum class Port1000Action { kRun, kSkipSession, kSkipPosixRoot };
+constexpr Port1000Action Port1000Decide(bool session_active, bool fix_on, bool is_win32, bool bind_remapped) {
+  if (session_active && fix_on) return Port1000Action::kSkipSession;
+  if (!is_win32 && !bind_remapped) return Port1000Action::kSkipPosixRoot;
+  return Port1000Action::kRun;
+}
+
 // ---- Digest regions ----
 // A guest region hashed every frame, minus masked byte ranges (host-timing
 // words), which are hashed as zero.

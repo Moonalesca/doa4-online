@@ -13,7 +13,8 @@
 // In sub_827723A0, FireVoiceAttenuator also temporarily scales node->volume (+0x24) under
 // voiceBank->cs (+0x10) for burning-stage event cues only (0.87x / -1.21 dB for DOATEC Great Hall
 // Burning fire; 0.50x / -6.02 dB for Tritower Heliport Burning/Inferno fire, timed explosions, and
-// evacuating helicopters), restoring the exact original bits immediately after the call.
+// evacuating helicopters) outside Story Mode and Story/RTM cutscenes, restoring the exact original
+// bits immediately after the call.
 
 #include "doa4_fire_audio.h"
 #include "doa4_music_mute.h"
@@ -40,7 +41,10 @@ REX_HOOK_RAW(sub_82771650) {
 }
 
 REX_HOOK_RAW(sub_827723A0) {
-  const auto voice_bank = doa4::fire_audio::ResolveVoiceBank(base, ctx.r3.u32);
+  const std::optional<uint32_t> voice_bank =
+      doa4::fire_audio::ShouldAttenuateGuest(base)
+          ? doa4::fire_audio::ResolveVoiceBank(base, ctx.r3.u32)
+          : std::nullopt;
   doa4::fire_audio::FireVoiceAttenuator fire_atten;
   if (voice_bank) {
     const uint64_t saved_r3 = ctx.r3.u64;

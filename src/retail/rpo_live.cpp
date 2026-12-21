@@ -306,6 +306,11 @@ bool LiftedFor(rp::Mode mode, bool log_open, std::optional<Start> start) {
   return log_open;
 }
 
+bool BindRemappedFor(bool rp_on, bool rp_online, std::optional<Start> start) {
+  if (!rp_on) return false;
+  return rp_online ? Answers(start) : true;
+}
+
 bool BlocksLobby(std::optional<Start>) { return false; }  // release plan Task 3 (DV3): rpo_live.h says why
 
 std::optional<uint32_t> SigninStateFor(uint32_t user, std::optional<Start> start) {

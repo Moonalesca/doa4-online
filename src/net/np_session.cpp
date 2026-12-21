@@ -83,6 +83,7 @@
 #include "../doa4_update_notice.h"
 #include "../retail/rp_hash.h"
 #include "../retail/rp_switch.h"
+#include "../retail/rpo_chat_hooks.h"
 #include "../retail/rpo_rollback_runtime.h"
 #include "np_core.h"
 #include "np_start_rules.h"
@@ -3641,6 +3642,7 @@ REX_HOOK_RAW(sub_824F4498) {
   const bool rpo_rb_skip = rpo_rb_action == doa4::rpo::rollback::FrameHeadAction::kSkipRecordAndRp;
   if (!rpo_rb_skip) {
     doa4::rp::OnFrame(base);  // the retail proof (rp_switch.h): the log's 600-frame flush and the stand-in's step
+    doa4::rpo::chat::OnFrame(ctx, base);
     // The language code's frame step (doa4_language_hooks.h): every frame, in a session or not, before the frame's hash.
     doa4::language::OnFrame(base);
     doa4::age_sync::OnFrame(base);
@@ -3769,6 +3771,17 @@ static void NoteTitlePad(uint32_t user, uint32_t state, uint8_t* base) {
   }
 }
 
+// Online Character/Stage Select: mask Xbox Back (0x0020) from DOA4's guest pad read so pressing Back
+// to toggle online chat never triggers DOA4's Kick / B (Cancel) action on character select.
+static void MaskOnlineChatBackButton(uint32_t user, uint32_t state, uint8_t* base) {
+  if (user != 0u || !state) return;
+  if (!doa4::rpo::chat::ShouldMaskGuestBackButton()) return;
+  const uint16_t buttons = rex::memory::load_and_swap<uint16_t>(base + state + 4);
+  if ((buttons & 0x0020u) == 0u) return;
+  DOA4_RB_ANNOUNCE(base + state + 4, 2);
+  rex::memory::store_and_swap<uint16_t>(base + state + 4, static_cast<uint16_t>(buttons & ~0x0020u));
+}
+
 REX_HOOK_RAW(sub_82792040) {
   if (doa4::lagtrace::On()) doa4::lagtrace::OnPad();  // the latency trace: the pad read
   const doa4::np::FrameInput* in = doa4::np::StagedInput();
@@ -3798,6 +3811,7 @@ REX_HOOK_RAW(sub_82792040) {
         rex::memory::store_and_swap<int16_t>(gp + 10, ry);
       }
 #endif
+      MaskOnlineChatBackButton(user, state, base);
       DelayStartWithBack(user, state, base);
       BlockOnlineItem(user, state, base);
       NoteTitlePad(user, state, base);

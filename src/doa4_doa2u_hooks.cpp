@@ -140,6 +140,43 @@ REX_HOOK_RAW(sub_823550C8) {
   if (doa4::source_model_init_hook) doa4::source_model_init_hook(ctx, base, slot);
 }
 
+// DOA4 Online's own (DOA2U/DOA3 Story Mode prop sidecar): sub_823745A8(r3 = slot, r4 = part0_mpv) binds a fighter
+// slot's body MPV morph channels, routing face channels 2 and 3 to kSlotHolders[1][slot] whenever part 1 is non-null.
+// When part 1 holds a bound virtual prop sidecar (ryu_nunchuck / jan_nunchuck), temporarily hide kSlotHolders[1][slot]
+// so face morphs bind to part 0 instead of the 11-object rigid prop, then restore kSlotHolders[1][slot] on exit.
+REX_HOOK_RAW(sub_823745A8) {
+  if (!doa4::doa2u::Active()) return __imp__sub_823745A8(ctx, base);
+  doa4::SourcePropPartHideScope prop_part_hide{base, ctx.r3.u32};
+  __imp__sub_823745A8(ctx, base);
+}
+
+// DOA4 Online's own (DOA2U/DOA3 Story Mode prop sidecar): sub_82354F80(r3 = slot, r4 = mode) resets morph/face state
+// before loading CATs. When switching between two outfits that share the same virtual prop sidecar (mode == 1: part 0
+// reloaded while part 1 stayed cached), retail DOA4 assumes part 1 is a cached head and skips sub_82374548 (face
+// morph/lip-sync state reset). Promote mode 1 -> 3 when part 1 is a virtual prop sidecar so face state resets cleanly.
+REX_HOOK_RAW(sub_82354F80) {
+  if (!doa4::doa2u::Active()) return __imp__sub_82354F80(ctx, base);
+  if (ctx.r4.u32 == 1u && doa4::source_prop_part_active_hook &&
+      doa4::source_prop_part_active_hook(base, ctx.r3.u32)) {
+    ctx.r4.u64 = 3u;
+  }
+  __imp__sub_82354F80(ctx, base);
+}
+
+// DOA4 Online's own (DOA2U/DOA3 Story Mode prop sidecar): sub_82374858(r3 = slot, r4 = apa, r5 = cat, r6 = skip_face)
+// binds APA[0] (hands), APA[1] (eyes), and APA[2] (mouth/lip-sync). When mode == 1 (part 0 reloaded while part 1
+// stayed cached), sub_82355340 passes r6 = 1 so retail part-0 CATs don't overwrite a cached part-1 head's APA[1]/APA[2].
+// With a virtual prop sidecar in part 1, the face lives in part 0, so skipping APA[1]/APA[2] leaves them pointing at
+// the previous costume's .cat offset (freezing mouth lip-sync and eye expressions). Clear r6 so part 0 always binds.
+REX_HOOK_RAW(sub_82374858) {
+  if (!doa4::doa2u::Active()) return __imp__sub_82374858(ctx, base);
+  if (ctx.r6.u32 != 0u && doa4::source_prop_part_active_hook &&
+      doa4::source_prop_part_active_hook(base, ctx.r3.u32)) {
+    ctx.r6.u64 = 0u;
+  }
+  __imp__sub_82374858(ctx, base);
+}
+
 // DOA4 Online's own (DOA2U fix 4, plan P4 shape B; not the patch's): the neck draw window. APPLY runs before the
 // generated body of sub_82354DB0 (the frame renderer's call after the fight task, before each owner's bone copy and the
 // main draws; sub_82566430 runs before APPLY and its indirect calls are not traced), so the main draws see a

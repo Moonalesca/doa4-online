@@ -35,6 +35,7 @@
 #include "rp_hash.h"
 #include "rpo_addr.h"
 #include "rpo_carrier.h"
+#include "rpo_chat_hooks.h"
 #include "rpo_live.h"
 #include "rpo_match.h"
 #include "rpo_rollback.h"
@@ -580,12 +581,14 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
     // EndGpuDiscardLocked(s) so only the fresh live tick renders and presents (matching P2P rollback).
     const bool discard_gpu = true;
     const KeepaliveSnapshot keepalive_snap = CaptureRoomKeepalive(base);
+    const doa4::online_chat::ChatRollbackSnapshot chat_snap = doa4::rpo::chat::CaptureForRollback(base);
     const int64_t ld0 = NowUs();
     std::string why;
     const doa4::rb::RbLoad lr = doa4::rb::LoadRpoCut(ctx, base, target_key, current_key, discard_gpu, &why);
     const double ld_us = static_cast<double>(NowUs() - ld0);
     if (lr == doa4::rb::RbLoad::kOk) {
       RestoreRoomKeepalive(base, keepalive_snap);
+      doa4::rpo::chat::RestoreAfterRollback(base, chat_snap);
       uint32_t local_sent_max = 0;
       {
         std::lock_guard<std::mutex> lk(s.mu);

@@ -365,6 +365,9 @@ static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_imp
                                               "doa4_story_random_cpu_costumes",
                                               // host-only Friends tab toast notification toggles; never carried
                                               "doa4_friends_notices", "doa4_friends_online_notices",
+                                              // host-only Online Chat overlay & keybind settings; never carried
+                                              "doa4_chat_always_show", "doa4_chat_always_hide", "doa4_chat_position",
+                                              "doa4_chat_open_key", "doa4_chat_close_key",
                                               "netplay_port", "netplay_delay_auto", "netplay_delay", "netplay_last_join",
                                               "netplay_match_box", "netplay_upnp",
                                               // local tuning of DOA ONLINE rooms (match-wait Task 5), never carried

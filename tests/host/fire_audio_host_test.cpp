@@ -245,6 +245,48 @@ void TestCyclicListDoesNotDoubleScale() {
   CHECK(ReadBe32(mem.data(), kN1 + fa::kVoiceNodeVolumeOff) == orig1);
 }
 
+void TestModeGatingExcludesStoryAndCutscenes() {
+  // Story Mode (mode 3) and any active Story/RTM cutscene (rtm != 0) MUST keep original retail levels.
+  CHECK(!fa::ShouldAttenuateForMode(fa::kGameModeStory, 0u));
+  CHECK(!fa::ShouldAttenuateForMode(fa::kGameModeStory, 1u));
+  CHECK(!fa::ShouldAttenuateForMode(2u, 1u));    // RTM cutscene from menu/gallery
+  CHECK(!fa::ShouldAttenuateForMode(5u, 1u));    // RTM active overrides any mode
+  CHECK(!fa::ShouldAttenuateForMode(0x13u, 1u)); // Movie Theater / Gallery RTM
+  CHECK(!fa::ShouldAttenuateForMode(5u, 2u));    // Any non-zero RTM flag stays untouched
+
+  // Non-Story modes with no RTM active MUST attenuate:
+  // Stage Select preview (2), Time Attack (4), Offline/Online Versus (5), Survival / Online Survival (6),
+  // Team Battle (8), Sparring/Training (9..12), Watch/Replays (13..16).
+  for (uint8_t mode : {uint8_t(0u), uint8_t(1u), uint8_t(2u), uint8_t(4u), uint8_t(5u), uint8_t(6u), uint8_t(8u),
+                       uint8_t(9u), uint8_t(10u), uint8_t(11u), uint8_t(12u), uint8_t(13u), uint8_t(14u),
+                       uint8_t(15u), uint8_t(16u)}) {
+    CHECK(fa::ShouldAttenuateForMode(mode, 0u));
+  }
+
+  // Guest-memory wrapper checks (bounds, null, Story, RTM, Versus).
+  std::vector<uint8_t> mem(0x2000u, 0);
+  constexpr uint32_t kModeOff = 0x100u;
+  constexpr uint32_t kRtmOff = 0x104u;
+
+  CHECK(!fa::ShouldAttenuateGuest(nullptr));
+  CHECK(!fa::ShouldAttenuateGuest(mem.data(), mem.size()));  // guest_limit smaller than 0x83035CC0
+  CHECK(!fa::ShouldAttenuateGuestAt(nullptr, kModeOff, kRtmOff, mem.size()));
+  CHECK(!fa::ShouldAttenuateGuestAt(mem.data(), uint32_t(mem.size()), kRtmOff, mem.size()));
+  CHECK(!fa::ShouldAttenuateGuestAt(mem.data(), kModeOff, uint32_t(mem.size()), mem.size()));
+
+  mem[kModeOff] = 5u;  // Versus
+  mem[kRtmOff] = 0u;
+  CHECK(fa::ShouldAttenuateGuestAt(mem.data(), kModeOff, kRtmOff, mem.size()));
+
+  mem[kModeOff] = fa::kGameModeStory;  // Story Mode
+  mem[kRtmOff] = 0u;
+  CHECK(!fa::ShouldAttenuateGuestAt(mem.data(), kModeOff, kRtmOff, mem.size()));
+
+  mem[kModeOff] = 5u;  // Versus mode byte, but RTM active
+  mem[kRtmOff] = 1u;
+  CHECK(!fa::ShouldAttenuateGuestAt(mem.data(), kModeOff, kRtmOff, mem.size()));
+}
+
 void TestNullAndInvalidPointers() {
   fa::FireVoiceAttenuator atten;
   CHECK(atten.Apply(nullptr, 0x11000u, 0x30000u) == 0u);
@@ -255,6 +297,7 @@ void TestNullAndInvalidPointers() {
 
 int main() {
   TestCueClassification();
+  TestModeGatingExcludesStoryAndCutscenes();
   TestResolveVoiceBankBounds();
   TestGreatHallAndHeliportAttenuationAndExactRestore();
   TestCyclicListDoesNotDoubleScale();

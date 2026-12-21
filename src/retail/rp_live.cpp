@@ -3525,6 +3525,10 @@ void OnFrame(uint8_t* base) {
 }
 
 bool DiagOn() { return g_diag.load(std::memory_order_relaxed); }
+bool BindRemapped() {
+  return rpo::live::BindRemappedFor(g_on.load(std::memory_order_acquire), g_online.load(std::memory_order_acquire),
+                                    rpo::live::Started());
+}
 void ScreenUpdate(uint32_t r3, uint32_t r4, uint32_t lr) { AtScreenUpdate(r3, r4, lr); }
 void Entry(const char* function, uint32_t r3, uint32_t r4, uint32_t lr) { AtEntry(function, r3, r4, lr); }
 void StatsMachine() { AtStatsMachine(); }

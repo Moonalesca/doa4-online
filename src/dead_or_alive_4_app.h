@@ -115,6 +115,8 @@
 #include "doa4_portable.h"
 #include "doa4_portable_dialog.h"
 #include "doa4_menu.h"
+#include "doa4_chat_overlay.h"
+#include "doa4_online_chat.h"
 #include "doa4_freecam_overlay.h"
 #include "doa4_freecam_runtime.h"
 #include "doa4_setup_dialog.h"
@@ -122,6 +124,7 @@
 #include "doa4_afs_overlay.h"
 #include "doa4_afs_vfs.h"
 #include "doa4_archive_grow.h"
+#include "doa4_doa2u_props.h"
 #include "doa4_file_rows.h"
 #include "doa2u_runtime.h"
 #include "doa4_doa2u_import_flow.h"
@@ -165,6 +168,7 @@
 #include "net/np_transport.h"
 #include "net/np_upnp.h"
 #include "retail/rp_hash.h"
+#include "retail/rpo_chat_hooks.h"
 #include "retail/rp_switch.h"
 #include "retail/rpo_addr.h"
 #include "retail/rpo_catalog.h"
@@ -256,41 +260,87 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     return u && !u->IsHeadless() && u->HasWindow();
   }
 
-  // True while an ImGui text input field owns keyboard input.
+  // True while an ImGui text input field or online chat input owns keyboard input.
   bool IsTypingText() {
+    if (chat_typing_.load(std::memory_order_acquire)) return true;
     rex::ui::IUISystem* u = FindUI();
     return u && !u->IsHeadless() && u->HasWindow() && u->GetImGuiIO().WantTextInput;
   }
 
-  // True when a XAM modal prompt is holding exclusive input (neither our menu/setup nor an SDK overlay).
+  // True when a XAM modal prompt is holding exclusive input (neither our menu/setup/chat nor an SDK overlay).
   bool IsXamDialogOpen() {
     rex::ui::IUISystem* u = FindUI();
     if (!u || !u->HasWindow()) return false;
     return u->IsExclusiveInputActive() &&
            !menu_open_.load(std::memory_order_acquire) &&
            !setup_open_.load(std::memory_order_acquire) &&
+           !chat_typing_.load(std::memory_order_acquire) &&
            !u->IsAnyOverlayVisible();
   }
 
-  // IUIEventListener: releases Free Camera mouse lock on focus loss, minimize, or close.
+  // IUIEventListener: releases Free Camera mouse lock and closes online chat typing on focus loss, minimize, or close.
   void OnUIEvent(const rex::ui::UIEvent& e) override {
     if (e.GetType() == rex::ui::UIEvent::Type::kFocus) {
       rex::ui::IUISystem* ui = FindUI();
-      if (!ui || !ui->IsFocused()) SetFreeCamMouseLock(false);
+      if (!ui || !ui->IsFocused()) {
+        SetFreeCamMouseLock(false);
+        CloseOnlineChatTyping();
+      }
     } else if (e.GetType() == rex::ui::UIEvent::Type::kMinimized ||
                e.GetType() == rex::ui::UIEvent::Type::kClosing) {
       SetFreeCamMouseLock(false);
+      CloseOnlineChatTyping();
     }
   }
 
   void OnInputEvent(rex::InputEvent& e) override {
     if (e.handled) return;
     namespace hk = doa4::hotkeys;
-    const bool typing = IsTypingText();
+    namespace oc = doa4::online_chat;
     const auto is_event_key = [&e](std::string_view name) {
       const rex::VirtualKey vk = rex::ParseVirtualKey(name);
       return vk != rex::VirtualKey::kNone && vk == e.key;
     };
+    // Online match/spectator chat: Close chat key closes typing immediately without firing Escape/global hotkeys,
+    // and opening printable key's paired kKeyChar (e.g. 't' in mnk_mode) is intercepted before ImGui sees it.
+    if (chat_typing_.load(std::memory_order_acquire)) {
+      if (e.type == rex::InputEvent::Type::kKeyChar) {
+        if (chat_opening_char_.ConsumeChar(e.character, int64_t(ReadyNowMs()))) {
+          e.handled = true;
+        }
+        return;
+      }
+      if (e.type == rex::InputEvent::Type::kKeyDown) {
+        const std::string close_key = oc::ResolveCloseChatKey(rex::cvar::Query<std::string>("doa4_chat_close_key"));
+        if (!close_key.empty() && is_event_key(close_key)) {
+          e.handled = true;
+          CloseOnlineChatTyping();
+          return;
+        }
+        chat_opening_char_.OnKeyDown(rex::VirtualKeyToString(e.key), e.repeat);
+      }
+      return;
+    }
+    const bool typing = IsTypingText();
+    // Online chat: Open chat key opens typing anywhere in an online room (including 3D avatar lobby,
+    // character/stage select, fights, spectating, and post-match) when no modal is open and Always hide is off.
+    if (e.type == rex::InputEvent::Type::kKeyDown && !e.repeat && !typing &&
+        !menu_open_.load(std::memory_order_acquire) && !setup_open_.load(std::memory_order_acquire) &&
+        !IsXamDialogOpen() && !rex::cvar::Query<bool>("doa4_chat_always_hide")) {
+      rex::ui::IUISystem* ui = FindUI();
+      if (ui && !ui->IsAnyOverlayVisible()) {
+        const auto snap = doa4::rpo::chat::Snapshot();
+        if (snap.in_room) {
+          const std::string open_key =
+              oc::ResolveOpenChatKey(rex::cvar::Query<std::string>("doa4_chat_open_key"), CachedMnkMode());
+          if (!open_key.empty() && is_event_key(open_key)) {
+            e.handled = true;
+            OpenOnlineChatTyping(open_key);
+            return;
+          }
+        }
+      }
+    }
     if (e.type == rex::InputEvent::Type::kKeyDown && !typing && e.repeat) {
       const std::string fs_key = rex::cvar::Query<std::string>(hk::kHotkeys[hk::kFullscreen].cvar);
       if (is_event_key(fs_key)) {
@@ -1259,6 +1309,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     costume_filter_overlay_.Reset();
     doa4::freecam::runtime::Shutdown();
     freecam_overlay_.Reset();
+    CloseOnlineChatTyping();
+    chat_overlay_.Reset();
     {
       std::lock_guard<std::mutex> lk(snap_mu_);
       snap_stop_.store(true, std::memory_order_release);
@@ -2607,6 +2659,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     const bool friend_toast_changed = friend_toast_now != friend_toast_active_;
     friend_toast_active_ = friend_toast_now;
     if (RefreshMatchBox() || ready_changed || friend_toast_changed) UpdateNetOverlay();
+    SyncOnlineChat();
     if (REXCVAR_GET(doa4_show_fps)) {
       const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
       fps_meter_.Sample(GpuSwaps(), now);
@@ -2818,6 +2871,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     rex::ui::IUISystem* ui = FindUI();
     doa4::AddMenuFont(&ui->GetFonts());
     doa4::AddCostumeBadgeFont(&ui->GetFonts());
+    doa4::AddChatFont(&ui->GetFonts());
 
     // Move the SDK's default achievements overlay bind off F7 so F7 belongs to DOA4's FPS counter.
     // Any explicit user rebind (including F7 or cleared "") is preserved or restored by ReapplySavedHotkeys().
@@ -3037,7 +3091,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     TestSwitchTick(hid);
   }
 
-  void GuideToggle(int slot) { ToggleMenu(slot); }
+  void GuideToggle(int slot) {
+    if (chat_typing_.load(std::memory_order_acquire)) return;
+    ToggleMenu(slot);
+  }
 
   void SetUpTestSwitches() {
     if (test_dir_.empty()) return;
@@ -3724,6 +3781,199 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
   }
 
+  bool AreArrowKeysUsedByController() const {
+    if (!CachedMnkMode()) return false;
+    static constexpr const char* kControllerKeybindCvars[] = {
+        "keybind_a",           "keybind_b",           "keybind_x",           "keybind_y",
+        "keybind_left_shoulder", "keybind_right_shoulder", "keybind_left_trigger", "keybind_right_trigger",
+        "keybind_back",        "keybind_start",       "keybind_guide",
+        "keybind_lstick_press", "keybind_rstick_press",
+        "keybind_dpad_up",     "keybind_dpad_down",   "keybind_dpad_left",   "keybind_dpad_right",
+        "keybind_lstick_up",   "keybind_lstick_down", "keybind_lstick_left", "keybind_lstick_right",
+        "keybind_rstick_up",   "keybind_rstick_down", "keybind_rstick_left", "keybind_rstick_right",
+    };
+    for (const char* cvar : kControllerKeybindCvars) {
+      if (doa4::online_chat::KeybindUsesArrow(rex::cvar::Query<std::string>(cvar))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  doa4::ChatOverlayState StepOnlineChatState() {
+    namespace oc = doa4::online_chat;
+    const doa4::rpo::chat::LiveSnapshot snap = doa4::rpo::chat::Snapshot();
+    const bool typing = chat_typing_.load(std::memory_order_acquire);
+
+    const int64_t now_ms = int64_t(ReadyNowMs());
+    const bool always_hide = rex::cvar::Query<bool>("doa4_chat_always_hide");
+    const bool always_show = !always_hide && rex::cvar::Query<bool>("doa4_chat_always_show");
+
+    bool had_fight_input = false;
+    bool back_pressed = false;
+    if (snap.in_room && !typing && !always_hide) {
+      if (rex::hid::IInputSystem* input = Input()) {
+        if (const auto reading = input->GetState(0)) {
+          const auto& gp = reading->state;
+          const bool back_down = (gp.buttons & rex::hid::kPadBack) != 0;
+          back_pressed = back_down && !chat_prev_back_down_;
+          chat_prev_back_down_ = back_down;
+          if (snap.is_fighter && chat_fighter_peek_active_) {
+            had_fight_input = oc::HasFightPadInput(gp.buttons, gp.left_trigger, gp.right_trigger, gp.thumb_lx,
+                                                   gp.thumb_ly, gp.thumb_rx, gp.thumb_ry);
+          }
+        }
+      }
+    } else {
+      chat_prev_back_down_ = false;
+    }
+
+    const bool scroll_activity = chat_scroll_activity_;
+    chat_scroll_activity_ = false;
+
+    // If an opponent toast is currently visible when Back is pressed, Back dismisses the toast
+    // instead of toggling the full chat log open on the same press.
+    const bool dismiss_toast = back_pressed && chat_toast_visible_;
+
+    oc::VisibilityInputs vin;
+    vin.now_ms = now_ms;
+    vin.in_room = snap.in_room;
+    vin.in_lobby_scene = snap.in_lobby_scene;
+    vin.is_fighter = snap.is_fighter;
+    vin.in_active_fight = snap.in_active_fight;
+    vin.always_show = always_show;
+    vin.always_hide = always_hide;
+    vin.typing = typing;
+    vin.latest_message_seq = snap.message_seq;
+    vin.has_messages = !snap.messages.empty();
+    vin.had_fight_input = had_fight_input;
+    vin.had_scroll_activity = scroll_activity;
+    vin.toggle_back = back_pressed && !dismiss_toast;
+
+    const oc::VisibilityOutput vout = chat_vis_.Step(vin);
+    chat_fighter_peek_active_ = vout.fighter_peek_active;
+
+    // Fighter message toast: on character/stage select shows both spectators and opponents;
+    // during an active fight shows only opponent messages (no full chat box / spectator clutter).
+    oc::FightToastInputs tin;
+    tin.now_ms = now_ms;
+    tin.active = snap.in_room && !snap.in_lobby_scene && (snap.is_fighter || snap.in_active_fight) && !always_show &&
+                 !always_hide && !typing && !vout.visible;
+    tin.allow_all_senders = snap.is_fighter && !snap.in_active_fight;
+    tin.dismiss_now = back_pressed;
+    tin.message_seq = snap.message_seq;
+    tin.messages = &snap.messages;
+    tin.opponent_xuids = &snap.opponent_xuids;
+    tin.opponent_names = &snap.opponent_names;
+    const oc::FightToastOutput tout = chat_fight_toast_.Step(tin);
+    chat_toast_visible_ = tout.visible;
+
+    doa4::ChatOverlayState st;
+    st.eligible = vout.eligible;
+    st.typing = typing;
+    st.pinned_open = vout.pinned_open;
+    st.top_left = vout.top_left;
+    st.allow_arrow_scroll = typing || (!tout.visible && !AreArrowKeysUsedByController());
+    st.position = oc::ParseChatPosition(rex::cvar::Query<std::string>("doa4_chat_position"));
+    const std::string close_key = oc::ResolveCloseChatKey(rex::cvar::Query<std::string>("doa4_chat_close_key"));
+    st.close_key_name = close_key;
+    st.close_key_label = close_key.empty() ? "" : doa4::hotkeys::KeyText(close_key);
+    st.message_seq = snap.message_seq;
+    if (vout.visible) {
+      st.visible = true;
+      st.toast_only = false;
+      st.alpha = vout.alpha;
+      st.messages = snap.messages;
+    } else if (tout.visible) {
+      st.visible = true;
+      st.toast_only = true;
+      st.alpha = tout.alpha;
+      st.messages = tout.messages;
+    } else {
+      st.visible = false;
+      st.toast_only = false;
+      st.alpha = 0.0f;
+    }
+    st.sender_colors.reserve(st.messages.size());
+    for (const oc::ChatMessage& m : st.messages) {
+      st.sender_colors.push_back(chat_sender_colors_.ColorFor(m.sender));
+    }
+    return st;
+  }
+
+  void EnsureChatOverlayAttached() {
+    if (chat_overlay_ || !HasUIWindow()) return;
+    if (rex::ui::IUISystem* ui = FindUI()) {
+      chat_overlay_.Attach(
+          ui, std::make_unique<doa4::ChatOverlayDialog>(
+                  ui, [this] { return StepOnlineChatState(); },
+                  [](std::string msg) { (void)doa4::rpo::chat::QueueOutgoingMessage(msg); },
+                  [this] {
+                    // Deferred so we never mutate ImGuiHost::dialogs_ inside OnDraw.
+                    if (chat_typing_.exchange(false, std::memory_order_acq_rel)) {
+                      chat_opening_char_.Disarm();
+                      if (rex::netplay::IHidTitleControl* hid = HidControl()) hid->HoldKeysDownNow();
+                      PostToUI([this] {
+                        if (!chat_typing_.load(std::memory_order_acquire)) {
+                          if (chat_overlay_) chat_overlay_->EndTyping();
+                          chat_input_guard_.Reset();
+                        }
+                      });
+                    }
+                  },
+                  [this](uint32_t ch) { return chat_opening_char_.ConsumeChar(ch, int64_t(ReadyNowMs())); },
+                  [this] { chat_scroll_activity_ = true; }));
+    }
+  }
+
+  void OpenOnlineChatTyping(std::string_view open_key) {
+    if (!HasUIWindow() || chat_typing_.load(std::memory_order_acquire)) return;
+    chat_opening_char_.Arm(open_key, int64_t(ReadyNowMs()));
+    chat_typing_.store(true, std::memory_order_release);
+    EnsureChatOverlayAttached();
+    if (chat_overlay_) chat_overlay_->BeginTyping();
+    if (!chat_input_guard_) {
+      if (rex::ui::IUISystem* ui = FindUI()) {
+        chat_input_guard_.Attach(ui, std::make_unique<doa4::ChatInputGuardDialog>(ui));
+      }
+    }
+  }
+
+  void CloseOnlineChatTyping() {
+    chat_opening_char_.Disarm();
+    const bool was_typing = chat_typing_.exchange(false, std::memory_order_acq_rel);
+    if (chat_overlay_) chat_overlay_->EndTyping();
+    if (was_typing) {
+      if (rex::netplay::IHidTitleControl* hid = HidControl()) hid->HoldKeysDownNow();
+    }
+    chat_input_guard_.Reset();
+  }
+
+  void SyncOnlineChat() {
+    if (!guest_ready_ || !HasUIWindow()) {
+      CloseOnlineChatTyping();
+      chat_overlay_.Reset();
+      return;
+    }
+    const doa4::rpo::chat::LiveSnapshot snap = doa4::rpo::chat::Snapshot();
+    const bool menu_or_setup =
+        menu_open_.load(std::memory_order_acquire) || setup_open_.load(std::memory_order_acquire);
+    const bool always_hide = rex::cvar::Query<bool>("doa4_chat_always_hide");
+    if (!snap.in_room) {
+      chat_sender_colors_.Reset();
+    }
+    if (chat_typing_.load(std::memory_order_acquire) && (!snap.in_room || menu_or_setup || always_hide)) {
+      CloseOnlineChatTyping();
+    }
+    const doa4::ChatOverlayState st = StepOnlineChatState();
+    const bool want = (st.visible || chat_typing_.load(std::memory_order_acquire)) && !menu_or_setup;
+    if (!want) {
+      if (chat_overlay_) chat_overlay_.Reset();
+      return;
+    }
+    EnsureChatOverlayAttached();
+  }
+
   void ToggleDiagOverlay() {
     if (diag_overlay_) {
       diag_overlay_.Reset();
@@ -3932,6 +4182,17 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   ManagedDialog<doa4::HitboxOverlayDialog> hitbox_overlay_;
   ManagedDialog<doa4::CostumeFilterOverlayDialog> costume_filter_overlay_;
   ManagedDialog<doa4::FreeCamOverlayDialog> freecam_overlay_;
+  ManagedDialog<doa4::ChatOverlayDialog> chat_overlay_;
+  ManagedDialog<doa4::ChatInputGuardDialog> chat_input_guard_;
+  std::atomic<bool> chat_typing_{false};
+  bool chat_fighter_peek_active_ = false;
+  bool chat_scroll_activity_ = false;
+  bool chat_prev_back_down_ = false;
+  bool chat_toast_visible_ = false;
+  doa4::online_chat::ChatVisibilityState chat_vis_;
+  doa4::online_chat::FightToastState chat_fight_toast_;
+  doa4::online_chat::OpeningCharSuppressor chat_opening_char_;
+  doa4::online_chat::SenderColorPalette chat_sender_colors_;
   bool freecam_was_active_ = false;
   bool freecam_rmb_down_ = false;
   bool freecam_has_mouse_pos_ = false;
@@ -4761,6 +5022,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     uint32_t chrone_count = 0, second_table = 0, second_rows = 0;
     size_t holding = 0;  // appended entries that hold bytes
     std::map<uint32_t, std::string> appended_labels;
+    std::map<uint32_t, doa4::doa2u_props::AttachedPart> prop_parts;
+    std::vector<doa4::doa2u::PropSidecar> prop_sidecars;
     doa4::archive_grow::Grown moved;
     bool grew = false;
     if (listed) {
@@ -4783,6 +5046,68 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         for (size_t i = 0; i < appended.size(); ++i) {
           if (appended[i].data) ++holding;
           appended_labels[chrone_count + uint32_t(i)] = layout.UseLabel(i);  // from layout.uses[i] (DOA2U Task 6)
+        }
+        // Story Mode nunchuck virtual part-1 sidecars for DOA2U/DOA3 Ryu & Jann Lee outfits: appended AFTER
+        // Layout::NumberCount() so existing file numbers 1640..1640+N-1 never shift.
+        if (!vanilla) {
+          std::set<uint32_t> need_prop_chars;
+          for (const lib::Entry& e : layout.list) {
+            if (!e.outfit) continue;
+            if (!lib::IsDoa2uSource(e.costume.source) && !lib::IsDoa3Source(e.costume.source)) continue;
+            if (doa4::doa2u_props::NunchuckDonorForCharacter(e.costume.character)) {
+              need_prop_chars.insert(e.costume.character);
+            }
+          }
+          for (uint32_t chr : need_prop_chars) {
+            const auto donor = doa4::doa2u_props::NunchuckDonorForCharacter(chr);
+            if (!donor) continue;
+            const uint64_t next_file = 1640ull + appended.size();
+            const uint64_t next_entry = uint64_t(chrone_count) + appended.size();
+            if (next_file + 2 > 0xFFFFull || next_entry + 2 > doa4::afs::kCountLimit) {
+              REXLOG_WARN("[doa4][DOA2U] skipping {} prop sidecar: archive entry limit reached", donor->label);
+              continue;
+            }
+            std::string prop_why;
+            const auto dtpr = doa4::doa2u_props::ReadAfsEntryByName(*chrone, *toc, donor->tpr_name, &prop_why);
+            const auto dcat = dtpr ? doa4::doa2u_props::ReadAfsEntryByName(*chrone, *toc, donor->cat_name, &prop_why)
+                                   : std::nullopt;
+            const auto sidecar = (dtpr && dcat)
+                                     ? doa4::doa2u_props::ExtractNunchuckSidecar(*dtpr, *dcat, &prop_why)
+                                     : std::nullopt;
+            if (!sidecar) {
+              REXLOG_WARN("[doa4][DOA2U] skipping {} prop sidecar: {}", donor->label, prop_why);
+              continue;
+            }
+            const uint64_t max_part_tpr = doa4::costumes::kWholeTpr - doa4::costumes::kPropPartSplit.tpr;
+            const uint64_t max_part_cat = doa4::costumes::kWholeCat - doa4::costumes::kPropPartSplit.cat;
+            if (sidecar->tpr.size() > max_part_tpr || sidecar->cat.size() > max_part_cat) {
+              REXLOG_WARN("[doa4][DOA2U] skipping {} prop sidecar: tpr={} cat={} over split room", donor->label,
+                          sidecar->tpr.size(), sidecar->cat.size());
+              continue;
+            }
+            const uint16_t part_tpr = uint16_t(next_file);
+            const uint16_t part_cat = uint16_t(next_file + 1);
+            const uint32_t entry_tpr = uint32_t(next_entry);
+            const uint32_t entry_cat = uint32_t(next_entry + 1);
+            const uint64_t tpr_sz = sidecar->tpr.size();
+            const uint64_t cat_sz = sidecar->cat.size();
+            const std::string tpr_label = std::string(donor->label) + ".tpr";
+            const std::string cat_label = std::string(donor->label) + ".cat";
+            appended.push_back({std::make_shared<doa4::afs::MemorySource>(sidecar->tpr)});
+            appended.push_back({std::make_shared<doa4::afs::MemorySource>(sidecar->cat)});
+            holding += 2;
+            appended_labels[entry_tpr] = tpr_label;
+            appended_labels[entry_cat] = cat_label;
+            const auto r0 = doa4::file_rows::RowBytes(kChroneArchive, uint16_t(entry_tpr));
+            const auto r1 = doa4::file_rows::RowBytes(kChroneArchive, uint16_t(entry_cat));
+            table_rows.insert(table_rows.end(), r0.begin(), r0.end());
+            table_rows.insert(table_rows.end(), r1.begin(), r1.end());
+            prop_parts[chr] = {part_tpr, part_cat, tpr_sz, cat_sz, tpr_label, cat_label};
+            prop_sidecars.push_back({uint32_t(tpr_sz), sidecar->tpr_sha256});
+            REXLOG_INFO("[doa4][DOA2U] nunchuck prop sidecar ready: {} files={}/{} objects={} tex={} vb={} ib={} tpr={} cat={}",
+                        donor->label, part_tpr, part_cat, sidecar->object_count, sidecar->tex_count, sidecar->vb_count,
+                        sidecar->ib_count, tpr_sz, cat_sz);
+          }
         }
         grown = doa4::afs::Overlay::Build(chrone, chrone_replaced, std::move(appended), &why);
         if (!grown) fail("the archive cannot be grown", "chrone.afs: " + why);
@@ -4957,7 +5282,17 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     std::map<std::string, std::string> split_refused;
     if (library_installed && rows.offline_suit_rows) {
       extras = layout.TableRows(heads);  // row k is list entry k
-      split_refused = doa4::costumes::WriteSplitsAndCheck(guest_, layout.SplitRecords(extras));
+      std::vector<doa4::costumes::SplitRecord> split_records = layout.SplitRecords(extras);
+      if (!prop_parts.empty()) {
+        const size_t attached = doa4::doa2u_props::AttachNunchuckParts(layout.list, extras, split_records, prop_parts);
+        if (attached > 0) {
+          REXLOG_INFO("[doa4][DOA2U] attached nunchuck prop sidecar to {} DOA2U/DOA3 outfit(s)", attached);
+        }
+      }
+      split_refused = doa4::costumes::WriteSplitsAndCheck(guest_, split_records);
+    }
+    if (library_installed && rows.offline_suit_rows && !prop_sidecars.empty()) {
+      doa4::doa2u::SetPropSidecars(prop_sidecars);
     }
     // The DOA2U runtime's packages (DOA2U Task 6, ruling Q6.4; third-party code, see THIRD_PARTY_NOTICES.md): installed
     // once, here, on every path of a LOBBY process (a match process never comes here: an online session, a record run and

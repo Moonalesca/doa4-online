@@ -138,6 +138,9 @@ bool RunsAtPostSetup(rp::Mode mode, bool session_process, bool log_open);
 bool Answers(std::optional<Start> start);
 // rp::Lifted's rule: kOnline lifts once rpo.log is open AND the start answers; kLog and kOn once the log is open.
 bool LiftedFor(rp::Mode mode, bool log_open, std::optional<Start> start);
+// rp::live::BindRemapped's rule: true when the stand-in's address hook remaps NetDll_bind off privileged port 1000
+// (DOA4_RP=on -> 127.0.0.1:7300+k, or DOA4_RP=online once the start answers -> 127.0.0.1:0).
+bool BindRemappedFor(bool rp_on, bool rp_online, std::optional<Start> start);
 // Release plan Task 3 (DV3): false for every start. Until then (Task 12) any start of the mode blocked the lobby-code
 // lobby; the release starts DOA ONLINE by default, and the lobby-code mode is the private option beside it (D2): their
 // ports do not clash (lobby UDP 7200-7215, np_rules.h; the mode's carrier UDP 7240, rp_switch.h, UPnP off), and inside a

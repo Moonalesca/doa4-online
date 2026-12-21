@@ -219,3 +219,15 @@ REXCVAR_DEFINE_BOOL(doa4_friends_notices, true, "DOA4",
                     "Show in-game toast notifications for friend requests and lobby invites");
 REXCVAR_DEFINE_BOOL(doa4_friends_online_notices, true, "DOA4",
                     "Also show in-game toast notifications when a friend comes online");
+// Online tab & Controls tab: DOA4 Online match/spectator chat overlay settings (doa4_online_chat.h).
+// Host-only, never carried into a session.
+REXCVAR_DEFINE_BOOL(doa4_chat_always_show, false, "DOA4",
+                    "Keep DOA ONLINE chat visible during matches and prevent idle fade while spectating");
+REXCVAR_DEFINE_BOOL(doa4_chat_always_hide, false, "DOA4",
+                    "Always hide the DOA ONLINE chat overlay and opponent message pop-ups in game");
+REXCVAR_DEFINE_STRING(doa4_chat_position, "left", "DOA4",
+                      "DOA ONLINE match/spectator chat screen side: left or right");
+REXCVAR_DEFINE_STRING(doa4_chat_open_key, "", "DOA4",
+                      "Key to open DOA ONLINE match/spectator chat (empty = Auto: Return, or T in Keyboard mode; 'none' = unbound)");
+REXCVAR_DEFINE_STRING(doa4_chat_close_key, "Escape", "DOA4",
+                      "Key to close DOA ONLINE match/spectator chat without sending ('none' = unbound)");
