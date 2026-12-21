@@ -869,6 +869,23 @@ void TestFightOpponentToastBehavior() {
   out = toast.Step(in);
   CHECK(!out.visible);
   CHECK(out.messages.empty());
+
+  // On character/stage select (allow_all_senders = true), spectator messages ALSO pop up in the toast.
+  in.now_ms = 14000;
+  in.active = true;
+  in.allow_all_senders = true;
+  in.message_seq = 11;
+  out = toast.Step(in);
+  CHECK(!out.visible);
+
+  ring.push_back({0, 1, "Spectator3", "pick random!"});
+  in.now_ms = 14500;
+  in.message_seq = 12;
+  out = toast.Step(in);
+  CHECK(out.visible);
+  CHECK(out.messages.size() == 1u);
+  CHECK(out.messages[0].sender == "Spectator3");
+  CHECK(out.messages[0].text == "pick random!");
 }
 
 void TestBackDismissAndAlwaysHide() {

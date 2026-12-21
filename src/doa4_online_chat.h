@@ -260,6 +260,7 @@ std::string CensorChatText(std::string_view utf8);
 struct FightToastInputs {
   int64_t now_ms = 0;
   bool active = false;
+  bool allow_all_senders = false;  // true on character/stage select (shows spectators + opponents)
   bool dismiss_now = false;
   uint64_t message_seq = 0;
   const std::vector<ChatMessage>* messages = nullptr;

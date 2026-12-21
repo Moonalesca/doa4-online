@@ -1178,6 +1178,7 @@ FightToastOutput FightToastState::Step(const FightToastInputs& in) {
   }
 
   auto is_opponent = [&](const ChatMessage& m) -> bool {
+    if (in.allow_all_senders) return true;
     if (m.sender_xuid != 0u && in.opponent_xuids) {
       for (uint64_t xuid : *in.opponent_xuids) {
         if (xuid != 0u && xuid == m.sender_xuid) return true;
