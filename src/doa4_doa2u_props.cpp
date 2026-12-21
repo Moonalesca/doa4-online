@@ -183,6 +183,10 @@ std::optional<ExtractedSidecar> ExtractNunchuckSidecar(std::span<const uint8_t> 
       kept_hie_set.insert(hit->second);
 
       for (const tpr::Decl& d : g.decls) {
+        if (d.head[2] != 0xFFFFFFFFu) {
+          if (d.head[2] >= all_ib.size()) return fail("nunchuck Decl IBUF index out of range");
+          used_ib_set.insert(d.head[2]);
+        }
         for (const Bytes& tail : d.tails) {
           const uint32_t vb = be::Reader(S(tail)).U32(0);
           if (vb >= all_vb.size()) return fail("nunchuck Decl VBUF index out of range");
@@ -190,9 +194,6 @@ std::optional<ExtractedSidecar> ExtractNunchuckSidecar(std::span<const uint8_t> 
         }
       }
       for (const Bytes& m : g.meshes) {
-        const uint32_t ib = be::Reader(S(m)).U32(0);
-        if (ib >= all_ib.size()) return fail("nunchuck mesh IBUF index out of range");
-        used_ib_set.insert(ib);
         for (const tpr::MeshTexture& mt : tpr::MeshTextures(S(m))) {
           if (mt.texture == 0xFFFFFFFFu) continue;
           if (mt.texture >= all_tx.size()) return fail("nunchuck mesh TX2D index out of range");
@@ -247,14 +248,14 @@ std::optional<ExtractedSidecar> ExtractNunchuckSidecar(std::span<const uint8_t> 
       tpr::ObjGeo g = geos[old_oid];
       be::PackIntoU32(g.pre, 4, new_oid);
       for (tpr::Decl& d : g.decls) {
+        if (d.head[2] != 0xFFFFFFFFu) d.head[2] = ib_map.at(d.head[2]);
         for (Bytes& tail : d.tails) {
           const uint32_t old_vb = be::Reader(S(tail)).U32(0);
           be::PackIntoU32(tail, 0, vb_map.at(old_vb));
         }
       }
       for (Bytes& m : g.meshes) {
-        const uint32_t old_ib = be::Reader(S(m)).U32(0);
-        m = tpr::MeshPatch(S(m), ib_map.at(old_ib), std::nullopt, std::nullopt, std::nullopt,
+        m = tpr::MeshPatch(S(m), std::nullopt, std::nullopt, std::nullopt, std::nullopt,
                            [&](uint32_t t) -> uint64_t { return tx_map.at(t); });
       }
       new_geos.push_back(std::move(g));
@@ -399,7 +400,7 @@ std::optional<ExtractedSidecar> ExtractNunchuckSidecar(std::span<const uint8_t> 
     be::PackIntoU32(out_cat, 4, dir_off);
 
     ExtractedSidecar result;
-    result.tpr = out_xpr.Build(1);
+    result.tpr = out_xpr.Build(4);
     result.cat = std::move(out_cat);
     result.tpr_sha256 = doa4::Sha256(result.tpr);
     result.object_count = uint32_t(kept_oids.size());

@@ -66,7 +66,8 @@ Bytes MakeIdentityMat(float tx, float ty, float tz) {
   return w.Take();
 }
 
-tpr::ObjGeo MakeSimpleObjGeo(uint32_t oid, uint32_t vb_idx, uint32_t ib_idx, uint32_t tex_idx) {
+tpr::ObjGeo MakeSimpleObjGeo(uint32_t oid, uint32_t vb_idx, uint32_t ib_idx, uint32_t tex_idx,
+                             uint32_t mesh_index = 0) {
   tpr::ObjGeo g;
   be::Writer pre;
   pre.U32(0x20000);
@@ -77,6 +78,8 @@ tpr::ObjGeo MakeSimpleObjGeo(uint32_t oid, uint32_t vb_idx, uint32_t ib_idx, uin
 
   tpr::Decl d;
   d.head.fill(0);
+  d.head[2] = ib_idx;
+  d.head[3] = 3;
   d.head[5] = 1;
   d.elems.push_back({0, 0, 0x2A23B9, 0, 0, 0, 0});
   d.elems.push_back({0xFF, 0, 0, 0, 0, 0, 0});
@@ -89,8 +92,9 @@ tpr::ObjGeo MakeSimpleObjGeo(uint32_t oid, uint32_t vb_idx, uint32_t ib_idx, uin
   g.decls.push_back(std::move(d));
 
   // Mesh: 0x30 header + 1 texture stage (0x40 bytes) = 0x70 bytes (16-byte aligned).
+  // Word 0 is the submesh index within the object (NOT the IBUF resource index, which lives in Decl::head[2]).
   Bytes m(0x70, 0);
-  be::PackIntoU32(m, 0, ib_idx);
+  be::PackIntoU32(m, 0, mesh_index);
   be::PackIntoU32(m, 8, 0);    // decl 0
   be::PackIntoU32(m, 0x10, 0); // istart
   be::PackIntoU32(m, 0x14, 3); // icount
@@ -127,7 +131,7 @@ SyntheticDonor BuildSyntheticDonor(bool corrupt_palette = false, bool corrupt_pa
 
   // Textures: 0=body, 1=nun_tex0, 2=body2, 3=nun_tex1.
   // VBs: 0..kTotalObjs-1 (one per object).
-  // IBs: 0=body_ib, 1=nun_ib0, 2=nun_ib1.
+  // IBs: 0..kTotalObjs-1 (one per object, mirroring retail ryu00/jan00 where Decl::head[2] holds non-zero IBUF indices).
   Bytes data;
   std::vector<Bytes> tx_descs, vb_descs, ib_descs;
   for (uint32_t ti = 0; ti < 4; ++ti) {
@@ -149,11 +153,11 @@ SyntheticDonor BuildSyntheticDonor(bool corrupt_palette = false, bool corrupt_pa
     PutU32(desc, uint32_t(vsz | 2u));
     vb_descs.push_back(std::move(desc));
   }
-  for (uint32_t ii = 0; ii < 3; ++ii) {
+  for (uint32_t ii = 0; ii < kTotalObjs; ++ii) {
     const uint64_t pos = tpr::Al(data.size(), 0x1000);
     data.resize(size_t(pos), 0);
     const size_t isz = 0x20;
-    data.insert(data.end(), isz, uint8_t(0xE0 + ii));
+    data.insert(data.end(), isz, uint8_t(0xE0 + (ii & 0x1F)));
     Bytes desc(kIbHead, kIbHead + 12);
     PutU32(desc, uint32_t(pos));
     PutU32(desc, uint32_t(isz));
@@ -166,8 +170,8 @@ SyntheticDonor BuildSyntheticDonor(bool corrupt_palette = false, bool corrupt_pa
   for (uint32_t oid = 0; oid < kTotalObjs; ++oid) {
     const bool is_nun = oid >= kBase && oid <= kBase + 10;
     const uint32_t tx = is_nun ? ((oid == kBase || oid == kBase + 1) ? 1u : 3u) : (oid & 1u ? 0u : 2u);
-    const uint32_t ib = is_nun ? ((oid == kBase || oid == kBase + 1) ? 1u : 2u) : 0u;
-    geos.push_back(MakeSimpleObjGeo(oid, oid, ib, tx));
+    const uint32_t mesh_idx = (is_nun && oid == kBase + 1) ? 1u : 0u;
+    geos.push_back(MakeSimpleObjGeo(oid, oid, oid, tx, mesh_idx));
     infos.push_back(MakeSimpleObjInfo(oid, corrupt_palette && oid == kBase));
   }
 
@@ -283,17 +287,21 @@ void TestSyntheticExtractAndRoundTrip() {
   CHECK(res->object_count == 11);
   CHECK(res->tex_count == 2);  // only tx 1 and 3 kept (body tx 0 and 2 dropped)
   CHECK(res->vb_count == 11);
-  CHECK(res->ib_count == 2);   // only ib 1 and 2 kept (body ib 0 dropped)
+  CHECK(res->ib_count == 11);  // dense remap of the 11 nunchuck Decl::head[2] IBUFs (body IBs dropped)
   CHECK(res->tpr_sha256 == doa4::Sha256(res->tpr));
 
   // Round-trip parse built TPR.
   const tpr::Xpr x = tpr::Xpr::Parse(res->tpr);
   const auto u = x.OfType(tpr::MakeFourcc("USER"));
   CHECK(u.size() == 4 && u == std::vector<size_t>({0, 1, 2, 3}));
+  for (const auto& [orig_off, no] : x.orig_offs) {
+    (void)no;
+    CHECK(((12u + orig_off) % 4u) == 0u);  // every XPR2 resource descriptor must be 4-byte aligned
+  }
   const auto u0 = be::Reader({x.res[0].blob.data(), x.res[0].blob.size()}).U32s(0, 12);
   CHECK(u0[2] == 2 && u0[3] == 4);
   CHECK(u0[4] == 11 && u0[5] == 6);
-  CHECK(u0[6] == 2 && u0[7] == 17);
+  CHECK(u0[6] == 11 && u0[7] == 17);
 
   const auto geos = tpr::ParseMdlGeo({x.res[1].blob.data(), x.res[1].blob.size()});
   const auto infos = tpr::ParseMdlInfo({x.res[2].blob.data(), x.res[2].blob.size()});
@@ -304,8 +312,9 @@ void TestSyntheticExtractAndRoundTrip() {
     CHECK(infos[i].words[1] == i);
     CHECK(infos[i].palette.empty());
     CHECK(geos[i].decls[0].Vb() == i);
-    const uint32_t ib = be::Reader({geos[i].meshes[0].data(), geos[i].meshes[0].size()}).U32(0);
-    CHECK(ib == (i < 2 ? 0u : 1u));
+    CHECK(geos[i].decls[0].head[2] == i);  // Decl::head[2] remapped to dense IBUF 0..10
+    const uint32_t mesh_idx = be::Reader({geos[i].meshes[0].data(), geos[i].meshes[0].size()}).U32(0);
+    CHECK(mesh_idx == (i == 1 ? 1u : 0u));  // Mesh word 0 (submesh index) preserved untouched
     const auto mts = tpr::MeshTextures({geos[i].meshes[0].data(), geos[i].meshes[0].size()});
     CHECK(mts.size() == 1 && mts[0].texture == (i < 2 ? 0u : 1u));
   }
@@ -501,12 +510,22 @@ void TestRealChroneIfPresent() {
     CHECK(res->object_count == 11);
     CHECK(res->tex_count == 6);
     CHECK(res->vb_count == 11);
-    CHECK(res->ib_count == 2);
+    CHECK(res->ib_count == 11);
     CHECK(res->tpr.size() <= co::kWholeTpr - co::kPropPartSplit.tpr);
     CHECK(res->cat.size() <= co::kWholeCat - co::kPropPartSplit.cat);
-    // Round-trip parse built real TPR and CAT.
+    // Round-trip parse built real TPR and CAT, and verify every Decl::head[2] IBUF index is in range and aligned.
     const tpr::Xpr x = tpr::Xpr::Parse(res->tpr);
-    CHECK(tpr::ParseMdlGeo({x.res[1].blob.data(), x.res[1].blob.size()}).size() == 11);
+    for (const auto& [orig_off, no] : x.orig_offs) {
+      (void)no;
+      CHECK(((12u + orig_off) % 4u) == 0u);
+    }
+    const auto rgeos = tpr::ParseMdlGeo({x.res[1].blob.data(), x.res[1].blob.size()});
+    CHECK(rgeos.size() == 11);
+    for (size_t gi = 0; gi < rgeos.size(); ++gi) {
+      CHECK(rgeos[gi].decls.size() == 1);
+      CHECK(rgeos[gi].decls[0].head[2] == gi);
+      CHECK(rgeos[gi].decls[0].Vb() == gi);
+    }
     CHECK(tpr::ParseMdlInfo({x.res[2].blob.data(), x.res[2].blob.size()}).size() == 11);
     CHECK(tpr::ParseHie({x.res[3].blob.data(), x.res[3].blob.size()}).size() == 11);
     const auto dir = tpr::CatDir(res->cat);
