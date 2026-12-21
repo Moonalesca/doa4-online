@@ -985,6 +985,7 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
     if (steer_focus) ImGui::PushItemFlag(ImGuiItemFlags_NoNavDefaultFocus, true);
     if (ImGui::Button("Quit Game")) {
       REXLOG_INFO("[doa4][menu] Quit Game pressed: asking first");
+      CancelCalibrationWizard();
       confirm_open_ = true;  // the popup opens after the tab bar (same ID stack as BeginPopupModal, HK73)
     }
     quit_game_id_ = ImGui::GetItemID();
@@ -1004,10 +1005,7 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
         if (listen_ != Listen::kNone) {
           listen_ = Listen::kNone;  // left the tab while a row was listening
         }
-        if (cal_wizard_.Active()) {
-          cal_wizard_.Cancel();
-          cal_note_.clear();
-        }
+        CancelCalibrationWizard();
       }
       if (TabItem("Photo", 2, steer_focus)) {
         DrawPhotoTab();
@@ -1629,6 +1627,13 @@ void MenuDialog::DrawControlsTab() {
     const rex::netplay::RawPadReading reading = hid->GetRawPadState(static_cast<uint32_t>(slot_));
     if (reading.status != rex::netplay::RawPadStatus::kBusy) {  // busy: keep last frame's answer
       pad_connected_ = reading.status == rex::netplay::RawPadStatus::kOk;
+      if (pad_connected_) {
+        pad_last_state_ = reading.state;
+        pad_has_state_ = true;
+      } else {
+        pad_last_state_ = {};
+        pad_has_state_ = false;
+      }
       if (pad_connected_ && listen_ == Listen::kPad) {
         PollPadListen(reading.state);
       } else if (pad_connected_ && listen_ == Listen::kFreeCamPad) {
@@ -1658,10 +1663,7 @@ void MenuDialog::DrawControlsTab() {
     ImGui::Spacing();
   } else {
     if (listen_ == Listen::kPad) listen_ = Listen::kNone;
-    if (cal_wizard_.Active()) {
-      cal_wizard_.Cancel();
-      cal_note_.clear();
-    }
+    CancelCalibrationWizard();
   }
 
   if (ImGui::CollapsingHeader("Button prompts", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -1743,10 +1745,10 @@ void MenuDialog::DrawPadSection() {
     if (ImGui::RadioButton(label.c_str(), slot_ == slot) && slot_ != slot) {
       slot_ = slot;
       pad_connected_ = false;
+      pad_has_state_ = false;
+      pad_last_state_ = {};
       if (listen_ == Listen::kPad || listen_ == Listen::kFreeCamPad) listen_ = Listen::kNone;
-      if (cal_wizard_.Active()) {
-        cal_wizard_.Cancel();
-      }
+      CancelCalibrationWizard(true);
       cal_note_.clear();
     }
   }
@@ -1767,13 +1769,22 @@ void MenuDialog::DrawPadSection() {
       hid ? hid->GetRawPadState(static_cast<uint32_t>(slot_)) : rex::netplay::RawPadReading{};
   if (reading.status != rex::netplay::RawPadStatus::kBusy) {  // refresh if Player slot radio changed this frame
     pad_connected_ = reading.status == rex::netplay::RawPadStatus::kOk;
+    if (pad_connected_) {
+      pad_last_state_ = reading.state;
+      pad_has_state_ = true;
+    } else {
+      pad_last_state_ = {};
+      pad_has_state_ = false;
+    }
   }
-  const bool connected = pad_connected_ && reading.status == rex::netplay::RawPadStatus::kOk;
+  const bool has_live = pad_connected_ && pad_has_state_;
+  const rex::hid::PadState& display_state =
+      reading.status == rex::netplay::RawPadStatus::kOk ? reading.state : pad_last_state_;
   if (!pad_connected_) {
     ImGui::TextDisabled("%s", kNoControllerNote);
   }
 
-  DrawSticksAndTriggersSection(hid, reading.status, reading.state);
+  DrawSticksAndTriggersSection(hid, reading.status, display_state);
   ImGui::Spacing();
   ImGui::SeparatorText("Button remapping");
 
@@ -1792,7 +1803,7 @@ void MenuDialog::DrawPadSection() {
       const char* text = listening ? kPadListenText
                                    : kPadLabels[static_cast<size_t>(remap.source[row])];
       if (ImGui::Button(text, ImVec2(-FLT_MIN, 0.0f)) && !listening) {
-        StartPadListen(row, connected ? &reading.state : nullptr);
+        StartPadListen(row, has_live ? &display_state : nullptr);
       }
       ImGui::PopID();
     }
@@ -1817,6 +1828,13 @@ void MenuDialog::ApplyAndSaveCalibration(rex::netplay::IHidTitleControl* hid,
   }
 }
 
+void MenuDialog::CancelCalibrationWizard(bool clear_note) {
+  if (cal_wizard_.Active()) {
+    cal_wizard_.Cancel();
+    if (clear_note) cal_note_.clear();
+  }
+}
+
 void MenuDialog::DrawSticksAndTriggersSection(rex::netplay::IHidTitleControl* hid,
                                               rex::netplay::RawPadStatus pad_status,
                                               const rex::hid::PadState& raw) {
@@ -1824,7 +1842,7 @@ void MenuDialog::DrawSticksAndTriggersSection(rex::netplay::IHidTitleControl* hi
   ImGui::SeparatorText("Sticks & Triggers");
 
   rex::hid::PadCalibration cal = CurrentCalibration(slot_, hid);
-  const bool connected = pad_connected_ && pad_status == rex::netplay::RawPadStatus::kOk;
+  const bool connected = pad_connected_ && pad_has_state_;
   const double global_left_dz = QueryGlobalDeadzone("hid.left_stick_deadzone");
   const double global_right_dz = QueryGlobalDeadzone("hid.right_stick_deadzone");
 
@@ -1940,19 +1958,24 @@ void MenuDialog::DrawSticksAndTriggersSection(rex::netplay::IHidTitleControl* hi
   if (cal_wizard_.Active()) {
     ImGui::Spacing();
     if (cal_wizard_.CurrentStep() == pad_cal_ui::Step::kHoldCenter) {
-      ImGui::TextColored(
-          kNoteColor,
+      ImGui::PushStyleColor(ImGuiCol_Text, kNoteColor);
+      ImGui::TextWrapped(
           "Step 1/2: Release both sticks to their resting position, then click Next (or press A).");
+      ImGui::PopStyleColor();
       ImGui::TextDisabled("Raw left: (%d, %d)   Raw right: (%d, %d)", int(raw.thumb_lx),
                           int(raw.thumb_ly), int(raw.thumb_rx), int(raw.thumb_ry));
       if (!cal_wizard_.Warning().empty()) {
-        ImGui::TextColored(kErrorColor, "%s", cal_wizard_.Warning().c_str());
+        ImGui::PushStyleColor(ImGuiCol_Text, kErrorColor);
+        ImGui::TextWrapped("%s", cal_wizard_.Warning().c_str());
+        ImGui::PopStyleColor();
       }
+      ImGui::BeginDisabled(!connected);
       if (ImGui::Button("Next (A)##cal_next")) {
         const pad_cal_ui::RawSample sample{raw.buttons, raw.thumb_lx, raw.thumb_ly, raw.thumb_rx,
                                            raw.thumb_ry};
         apply_sweep_result(cal_wizard_.Advance(sample));
       }
+      ImGui::EndDisabled();
       ImGui::SameLine();
       if (ImGui::Button("Cancel (B / Esc)##cal_cancel1")) {
         cal_wizard_.Cancel();
@@ -1960,20 +1983,23 @@ void MenuDialog::DrawSticksAndTriggersSection(rex::netplay::IHidTitleControl* hi
         cal_note_ = "Calibration cancelled.";
       }
     } else if (cal_wizard_.CurrentStep() == pad_cal_ui::Step::kSweepRim) {
-      ImGui::TextColored(
-          kNoteColor,
+      ImGui::PushStyleColor(ImGuiCol_Text, kNoteColor);
+      ImGui::TextWrapped(
           "Step 2/2: Slowly rotate the sticks in full circles along the outer edge, then click "
           "Save (or press A).");
+      ImGui::PopStyleColor();
       ImGui::TextColored(cal_wizard_.Left().Ready() ? kDoneColor : kNoteColor, "Left stick: %s",
                          cal_wizard_.Left().Ready() ? "Ready" : "Rotate full circle");
       ImGui::SameLine(0.0f, display::MenuPx(18.0f, ImGui::GetFontSize()));
       ImGui::TextColored(cal_wizard_.Right().Ready() ? kDoneColor : kNoteColor, "Right stick: %s",
                          cal_wizard_.Right().Ready() ? "Ready" : "Rotate full circle");
+      ImGui::BeginDisabled(!connected);
       if (ImGui::Button("Save (A)##cal_save")) {
         const pad_cal_ui::RawSample sample{raw.buttons, raw.thumb_lx, raw.thumb_ly, raw.thumb_rx,
                                            raw.thumb_ry};
         apply_sweep_result(cal_wizard_.Advance(sample));
       }
+      ImGui::EndDisabled();
       ImGui::SameLine();
       if (ImGui::Button("Cancel (B / Esc)##cal_cancel2")) {
         cal_wizard_.Cancel();
@@ -1982,7 +2008,9 @@ void MenuDialog::DrawSticksAndTriggersSection(rex::netplay::IHidTitleControl* hi
       }
     }
   } else if (!cal_note_.empty()) {
-    ImGui::TextColored(cal_note_ok_ ? kDoneColor : kErrorColor, "%s", cal_note_.c_str());
+    ImGui::PushStyleColor(ImGuiCol_Text, cal_note_ok_ ? kDoneColor : kErrorColor);
+    ImGui::TextWrapped("%s", cal_note_.c_str());
+    ImGui::PopStyleColor();
   }
 
   ImGui::Spacing();
@@ -2052,6 +2080,7 @@ void MenuDialog::DrawKeyboardSection() {
       const bool clicked = ImGui::Button(text.c_str(), ImVec2(-FLT_MIN, 0.0f));
       ImGui::PopItemFlag();
       if (clicked && !listening) {
+        CancelCalibrationWizard();
         listen_ = Listen::kKey;
         listen_row_ = row;
       }
@@ -2208,6 +2237,7 @@ void MenuDialog::DrawFreeCameraSection() {
         const bool clicked = ImGui::Button(text.c_str(), ImVec2(btn_w, 0.0f));
         ImGui::PopItemFlag();
         if (clicked && !listening) {
+          CancelCalibrationWizard();
           listen_ = Listen::kFreeCamKey;
           listen_row_ = row;
         }
@@ -2257,6 +2287,7 @@ void MenuDialog::DrawOnlineChatSection() {
       const bool clicked = ImGui::Button(text.c_str(), ImVec2(btn_w, 0.0f));
       ImGui::PopItemFlag();
       if (clicked && !listening) {
+        CancelCalibrationWizard();
         listen_ = Listen::kChatOpenKey;
         listen_row_ = 0;
       }
@@ -2285,6 +2316,7 @@ void MenuDialog::DrawOnlineChatSection() {
       const bool clicked = ImGui::Button(text.c_str(), ImVec2(btn_w, 0.0f));
       ImGui::PopItemFlag();
       if (clicked && !listening) {
+        CancelCalibrationWizard();
         listen_ = Listen::kChatCloseKey;
         listen_row_ = 1;
       }
@@ -2346,6 +2378,7 @@ void MenuDialog::DrawHotkeysSection() {
       const bool clicked = ImGui::Button(text.c_str(), ImVec2(key_w, 0.0f));
       ImGui::PopItemFlag();
       if (clicked && !listening) {
+        CancelCalibrationWizard();
         listen_ = Listen::kHotkey;
         listen_row_ = row;
       }
@@ -3691,10 +3724,7 @@ bool MenuDialog::SetTweak(size_t index, bool on) {
 }
 
 void MenuDialog::StartPadListen(size_t row, const rex::hid::PadState* pad) {
-  if (cal_wizard_.Active()) {
-    cal_wizard_.Cancel();
-    cal_note_.clear();
-  }
+  CancelCalibrationWizard();
   listen_ = Listen::kPad;
   listen_row_ = row;
   // Inputs already held count only after they are released.
@@ -3722,10 +3752,7 @@ void MenuDialog::AssignPad(size_t target, size_t source) {
 }
 
 void MenuDialog::StartFreeCamPadListen(size_t row, const rex::hid::PadState* pad) {
-  if (cal_wizard_.Active()) {
-    cal_wizard_.Cancel();
-    cal_note_.clear();
-  }
+  CancelCalibrationWizard();
   listen_ = Listen::kFreeCamPad;
   listen_row_ = row;
   pad_held_ = pad ? PressedControls(*pad) : 0;

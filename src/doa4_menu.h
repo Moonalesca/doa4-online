@@ -338,6 +338,7 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
                                     const rex::hid::PadState& raw);
   void ApplyAndSaveCalibration(rex::netplay::IHidTitleControl* hid,
                                const rex::hid::PadCalibration& cal, bool save_toml);
+  void CancelCalibrationWizard(bool clear_note = true);
   rex::netplay::IHidTitleControl* HidControl() const;
   // Applies an outcome of hotkeys::Assign / ResetHotkeys / ResetKeyboard (the Keyboard and Hotkeys rows' one route): a
   // refusal goes to status_; else each change through SetAndSave in the order given, then a non-empty
@@ -403,6 +404,8 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   size_t listen_row_ = 0;
   uint32_t pad_held_ = 0;  // PadControl bits held since pad listening started
   bool pad_connected_ = false;  // last non-busy GetRawState answer for slot_
+  rex::hid::PadState pad_last_state_{};  // last kOk GetRawState payload for slot_ (prevents kBusy flicker/zero reads)
+  bool pad_has_state_ = false;
   pad_cal_ui::Wizard cal_wizard_;
   std::string cal_note_;
   bool cal_note_ok_ = true;
