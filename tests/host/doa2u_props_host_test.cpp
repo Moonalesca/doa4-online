@@ -465,23 +465,66 @@ void TestAttachNunchuckPartsAndSplits() {
   CHECK(srs[1].outfit_part && !srs[1].without_part && srs[1].parts.size() == 1);
   CHECK(!srs[2].outfit_part && srs[2].without_part);
 
-  // WriteSplitsAndCheck writes kPropPartSplit (0x1200000, 0x200000) for Ryu (4) and Jann Lee (2) only, and accepts all 4!
-  std::map<uint32_t, uint8_t> mem;
-  doa4::GuestBytes guest{
-      [&](uint32_t a) -> uint8_t {
-        const auto it = mem.find(a);
-        return it == mem.end() ? 0 : it->second;
-      },
-      [&](uint32_t a, uint8_t v) { mem[a] = v; },
-  };
-  const auto refused = co::WriteSplitsAndCheck(guest, srs);
-  CHECK(refused.empty());
-  CHECK(guest.ReadBe32(co::kSplitTable + 8 * 4) == co::kPropPartSplit.tpr);
-  CHECK(guest.ReadBe32(co::kSplitTable + 8 * 4 + 4) == co::kPropPartSplit.cat);
-  CHECK(guest.ReadBe32(co::kSplitTable + 8 * 2) == co::kPropPartSplit.tpr);
-  CHECK(guest.ReadBe32(co::kSplitTable + 8 * 2 + 4) == co::kPropPartSplit.cat);
-  CHECK(guest.ReadBe32(co::kSplitTable + 8 * 8) == 0);  // Leon untouched
-  CHECK(mem.size() == 16);
+  // WriteSplitsAndCheck writes kPropPartSplit (0x1200000, 0x200000) only for characters whose
+  // retail kSplitTable entry is {0, 0} (Ryu). Characters that already have a non-zero retail
+  // split (Jann Lee, whose retail janAA.tpr is 0x323800 bytes) must keep their retail split
+  // untouched so retail part-1 loads never overrun into the next fighter slot's TPR buffer.
+  {
+    std::map<uint32_t, uint8_t> mem;
+    const auto put_be32 = [&](uint32_t a, uint32_t v) {
+      mem[a + 0] = uint8_t((v >> 24) & 0xFF);
+      mem[a + 1] = uint8_t((v >> 16) & 0xFF);
+      mem[a + 2] = uint8_t((v >> 8) & 0xFF);
+      mem[a + 3] = uint8_t(v & 0xFF);
+    };
+    constexpr uint32_t kRetailJanTprSplit = 0x01000000u;  // leaves 4 MiB >= janAA.tpr (0x323800)
+    constexpr uint32_t kRetailJanCatSplit = 0x00200000u;
+    put_be32(co::kSplitTable + 8 * 2, kRetailJanTprSplit);
+    put_be32(co::kSplitTable + 8 * 2 + 4, kRetailJanCatSplit);
+
+    std::set<uint32_t> written_addrs;
+    doa4::GuestBytes guest{
+        [&](uint32_t a) -> uint8_t {
+          const auto it = mem.find(a);
+          return it == mem.end() ? 0 : it->second;
+        },
+        [&](uint32_t a, uint8_t v) {
+          mem[a] = v;
+          written_addrs.insert(a);
+        },
+    };
+    const auto refused = co::WriteSplitsAndCheck(guest, srs);
+    CHECK(refused.empty());
+    // Ryu (4) started at {0, 0} -> receives kPropPartSplit.
+    CHECK(guest.ReadBe32(co::kSplitTable + 8 * 4) == co::kPropPartSplit.tpr);
+    CHECK(guest.ReadBe32(co::kSplitTable + 8 * 4 + 4) == co::kPropPartSplit.cat);
+    // Jann Lee (2) already had a non-zero retail split -> preserved untouched, no writes to his row.
+    CHECK(guest.ReadBe32(co::kSplitTable + 8 * 2) == kRetailJanTprSplit);
+    CHECK(guest.ReadBe32(co::kSplitTable + 8 * 2 + 4) == kRetailJanCatSplit);
+    CHECK(co::kWholeTpr - guest.ReadBe32(co::kSplitTable + 8 * 2) >= 0x323800u);
+    CHECK(guest.ReadBe32(co::kSplitTable + 8 * 8) == 0);  // Leon untouched
+    CHECK(written_addrs.size() == 8);                     // only Ryu's 8 bytes written
+  }
+
+  // Fallback when a guest table entry is {0, 0} for both Ryu and Jann Lee (synthetic zero guest).
+  {
+    std::map<uint32_t, uint8_t> mem;
+    doa4::GuestBytes guest{
+        [&](uint32_t a) -> uint8_t {
+          const auto it = mem.find(a);
+          return it == mem.end() ? 0 : it->second;
+        },
+        [&](uint32_t a, uint8_t v) { mem[a] = v; },
+    };
+    const auto refused = co::WriteSplitsAndCheck(guest, srs);
+    CHECK(refused.empty());
+    CHECK(guest.ReadBe32(co::kSplitTable + 8 * 4) == co::kPropPartSplit.tpr);
+    CHECK(guest.ReadBe32(co::kSplitTable + 8 * 4 + 4) == co::kPropPartSplit.cat);
+    CHECK(guest.ReadBe32(co::kSplitTable + 8 * 2) == co::kPropPartSplit.tpr);
+    CHECK(guest.ReadBe32(co::kSplitTable + 8 * 2 + 4) == co::kPropPartSplit.cat);
+    CHECK(guest.ReadBe32(co::kSplitTable + 8 * 8) == 0);
+    CHECK(mem.size() == 16);
+  }
 }
 
 void TestRealChroneIfPresent() {

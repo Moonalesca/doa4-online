@@ -5124,8 +5124,13 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
               REXLOG_WARN("[doa4][DOA2U] skipping {} prop sidecar: {}", donor->label, prop_why);
               continue;
             }
-            const uint64_t max_part_tpr = doa4::costumes::kWholeTpr - doa4::costumes::kPropPartSplit.tpr;
-            const uint64_t max_part_cat = doa4::costumes::kWholeCat - doa4::costumes::kPropPartSplit.cat;
+            const doa4::costumes::Split existing_split = doa4::costumes::ReadSplits(guest_)[chr];
+            const doa4::costumes::Split eff_split =
+                (existing_split.tpr != 0 || existing_split.cat != 0) ? existing_split : doa4::costumes::kPropPartSplit;
+            const uint64_t max_part_tpr =
+                eff_split.tpr < doa4::costumes::kWholeTpr ? doa4::costumes::kWholeTpr - eff_split.tpr : 0;
+            const uint64_t max_part_cat =
+                eff_split.cat < doa4::costumes::kWholeCat ? doa4::costumes::kWholeCat - eff_split.cat : 0;
             if (sidecar->tpr.size() > max_part_tpr || sidecar->cat.size() > max_part_cat) {
               REXLOG_WARN("[doa4][DOA2U] skipping {} prop sidecar: tpr={} cat={} over split room", donor->label,
                           sidecar->tpr.size(), sidecar->cat.size());

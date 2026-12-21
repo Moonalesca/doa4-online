@@ -228,8 +228,9 @@ inline constexpr uint32_t kLeonCharacter = 8;
 // Leon's split, written at start-up when the library lists a Leon outfit with a `part` row (R2 Q3 [P]: retail Leon's largest
 // body tpr 0xFA2800 and cat 0xE8D10 fit; his retail records have no part and keep the whole budget).
 inline constexpr Split kLeonSplit{0x1000000, 0x200000};
-// Ryu (4) and Jann Lee (2) prop-sidecar split: 18 MiB body / 2 MiB part (fits both DOA2U/DOA3 bodies < 3 MiB and
-// retail ryu00 0x10EB800 / jan03 0xF2A800, while leaving 2 MiB for the ~940 KiB virtual nunchuck part-1 .tpr).
+// Fallback prop-sidecar split for characters whose retail kSplitTable entry is {0, 0} (Ryu): 18 MiB body / 2 MiB part
+// (fits DOA2U/DOA3 bodies < 3 MiB while leaving 2 MiB for the ~1 MiB virtual nunchuck part-1 .tpr). Characters with an
+// existing non-zero retail split (Jann Lee, whose retail janAA.tpr is 0x323800 bytes) keep their retail split untouched.
 inline constexpr Split kPropPartSplit{0x1200000, 0x200000};
 // The 25 pairs as the table holds them now.
 Splits ReadSplits(const GuestBytes& guest);
