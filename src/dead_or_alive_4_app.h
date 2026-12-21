@@ -2877,6 +2877,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     doa4::AddMenuFont(&ui->GetFonts());
     doa4::AddCostumeBadgeFont(&ui->GetFonts());
     doa4::AddChatFont(&ui->GetFonts());
+    doa4::AddFrameDataFonts(&ui->GetFonts());
 
     // Move the SDK's default achievements overlay bind off F7 so F7 belongs to DOA4's FPS counter.
     // Any explicit user rebind (including F7 or cleared "") is preserved or restored by ReapplySavedHotkeys().

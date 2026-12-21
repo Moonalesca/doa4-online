@@ -19,6 +19,10 @@
 namespace doa4::frame_data {
 
 // Global fight / UI state addresses (Xbox 360 big-endian).
+inline constexpr uint32_t kSceneStateAddr = 0x830AD1B2u;      // u8: 4 = active fight/sparring scene (3 = character select)
+inline constexpr uint8_t kSceneFight = 4u;
+inline constexpr uint32_t kFightStateAddr = 0x830ACF85u;      // u8: 2 = active fight round (0/1 intro, 3+ KO/win/result)
+inline constexpr uint8_t kFightStateRound = 2u;
 inline constexpr uint32_t kFightPhaseAddr = 0x82FCC952u;      // u8: 0 outside fight, 1 intro, 2/3 active fight, 4..6 end
 inline constexpr uint32_t kPauseHoldAddr = 0x82FCCC3Fu;       // u8: non-zero when paused/held
 inline constexpr uint32_t kPauseMenuStateAddr = 0x83033A7Bu;  // u8: non-zero when in-fight pause menu is open

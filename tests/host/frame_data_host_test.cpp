@@ -111,6 +111,8 @@ void TestClassifyAdvantageThresholds() {
 void TestReadRawTickAndTableBounds() {
   Group("ReadRawTickAndTableBounds");
   FakeGuest g;
+  g.Write8(kSceneStateAddr, kSceneFight);
+  g.Write8(kFightStateAddr, kFightStateRound);
   g.Write8(kFightPhaseAddr, 2u);
   g.Write8(kPauseHoldAddr, 0u);
   g.Write8(kPauseMenuStateAddr, 0u);
@@ -211,6 +213,16 @@ void TestReadRawTickAndTableBounds() {
   const RawTick oob_move_tick = ReadRawTick(g.View());
   CHECK(!oob_move_tick.fighters[0].has_table_timing);
   CHECK(!oob_move_tick.fighters[0].has_table_guard_adv);
+
+  // Never show in character select (scene_state == 3) or menus even if fight_phase/fight_state are stale.
+  g.Write8(kSceneStateAddr, 3u);
+  CHECK(!ReadRawTick(g.View()).in_fight);
+  g.Write8(kSceneStateAddr, 2u);
+  CHECK(!ReadRawTick(g.View()).in_fight);
+  // Never show on victory/match result screens (fight_state != 2).
+  g.Write8(kSceneStateAddr, kSceneFight);
+  g.Write8(kFightStateAddr, 5u);
+  CHECK(!ReadRawTick(g.View()).in_fight);
 }
 
 void TestWhiffShowsStartupAndDashAdvantage() {

@@ -354,6 +354,11 @@ RawTick ReadRawTick(const GuestBytes& guest) {
   RawTick tick{};
   if (!guest.read) return tick;
 
+  // Strictly gate to an active fight/sparring round: never show in menus, character select
+  // (scene_state == 3), round intros (fight_state == 1), victory poses, or result screens.
+  if (guest.Read(kSceneStateAddr) != kSceneFight) return tick;
+  if (guest.Read(kFightStateAddr) != kFightStateRound) return tick;
+
   const uint8_t fight_phase = guest.Read(kFightPhaseAddr);
   // Active fight phases: 2 (live fight) and 3 (KO/round finish transition).
   if (fight_phase != 2u && fight_phase != 3u) return tick;
