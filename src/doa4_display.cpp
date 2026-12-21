@@ -120,6 +120,24 @@ MatchBoxLayout MatchBoxLayoutFor(float display_w, float display_h, float font_px
   return l;
 }
 
+FriendToastLayout FriendToastLayoutFor(float display_w, float display_h, float font_px, bool letterbox) {
+  float pic_w = display_w, pic_h = display_h;
+  if (letterbox) {
+    pic_w = std::min(display_w, display_h * 16.0f / 9.0f);
+    pic_h = pic_w * 9.0f / 16.0f;
+  }
+  const float x0 = (display_w - pic_w) / 2, y0 = (display_h - pic_h) / 2;
+  FriendToastLayout l;
+  l.center_x = x0 + pic_w * 0.5f;
+  l.bottom_y = y0 + pic_h * (1.0f - kFriendToastBottomMargin);
+  l.font_scale = font_px > 0 ? std::max(kFriendToastMinScale, pic_h * kFriendToastText / font_px) : kFriendToastMinScale;
+  l.wrap_w = std::max(260.0f, pic_w * 0.45f);
+  l.pad_x = std::max(12.0f, pic_h * (16.0f / 720.0f));
+  l.pad_y = std::max(8.0f, pic_h * (11.0f / 720.0f));
+  l.rounding = std::max(6.0f, pic_h * (7.0f / 720.0f));
+  return l;
+}
+
 float RowWidth(const std::vector<float>& items, float spacing) {
   float w = 0;
   for (size_t i = 0; i < items.size(); ++i) w += items[i] + (i ? spacing : 0);

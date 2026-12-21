@@ -192,19 +192,22 @@ void NetOverlay::OnDraw(ImGuiIO& io) {
     ImGui::PopStyleVar(2);
   }
   if (!content.friend_toast.empty()) {
-    // Friends/presence/invite toast notification: non-interactive rounded box anchored at bottom-right.
-    const float wrap_w = std::min(420.0f, io.DisplaySize.x * 0.45f);
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 16.0f, io.DisplaySize.y - 16.0f), ImGuiCond_Always,
-                            ImVec2(1.0f, 1.0f));
+    // Friends/presence/invite toast notification: non-interactive rounded box anchored bottom-center
+    // (the arithmetic, host-tested: display::FriendToastLayoutFor).
+    const display::FriendToastLayout layout = display::FriendToastLayoutFor(
+        io.DisplaySize.x, io.DisplaySize.y, ImGui::GetFontSize(), CachedPresentLetterbox());
+    ImGui::SetNextWindowPos(ImVec2(layout.center_x, layout.bottom_y), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
     ImGui::SetNextWindowBgAlpha(0.86f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 8.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, layout.rounding);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(layout.pad_x, layout.pad_y));
     if (ImGui::Begin("##doa4_friend_toast", nullptr, flags)) {
-      ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap_w);
+      ImGui::SetWindowFontScale(layout.font_scale);
+      ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + layout.wrap_w);
       ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.97f, 1.0f, 1.0f));
       ImGui::TextUnformatted(content.friend_toast.c_str());
       ImGui::PopStyleColor();
       ImGui::PopTextWrapPos();
+      ImGui::SetWindowFontScale(1.0f);
     }
     ImGui::End();
     ImGui::PopStyleVar(2);

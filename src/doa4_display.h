@@ -126,6 +126,23 @@ inline constexpr float kMatchBoxText = 16.f / 720;  // the text's height, of the
 // height * kMatchBoxText / font_px, at least 1.
 MatchBoxLayout MatchBoxLayoutFor(float display_w, float display_h, float font_px, bool letterbox);
 
+// Friends/presence/invite toast notification (NetOverlay): anchored at the bottom-center of the 16:9 game picture
+// (Xbox 360 toast style, clearing the post-match ready-up bar at 88%), with slightly larger scaled text so it stays
+// readable at 720p through 4K.
+struct FriendToastLayout {
+  float center_x = 0;    // horizontal centre (ImGui display units, pivot.x = 0.5)
+  float bottom_y = 0;    // bottom edge (ImGui display units, pivot.y = 1.0)
+  float font_scale = 0;  // ImGui::SetWindowFontScale
+  float wrap_w = 0;      // text wrap width (ImGui display units)
+  float pad_x = 0;       // horizontal window padding
+  float pad_y = 0;       // vertical window padding
+  float rounding = 0;    // window corner rounding
+};
+inline constexpr float kFriendToastBottomMargin = 24.0f / 720.0f;  // inset from the picture's bottom edge
+inline constexpr float kFriendToastText = 18.0f / 720.0f;          // slightly larger than base overlay text
+inline constexpr float kFriendToastMinScale = 1.25f;
+FriendToastLayout FriendToastLayoutFor(float display_w, float display_h, float font_px, bool letterbox);
+
 // The Esc menu's width (Task 12 fix round 2: it opened at 560 and cut off its longest lines). The menu measures every row
 // it draws without wrapping, in every tab (a text with ImGui::CalcTextSize, a radio button or checkbox with ToggleWidth, a
 // row of widgets on one line with RowWidth); the window opens that wide and cannot be made narrower (a size constraint).
