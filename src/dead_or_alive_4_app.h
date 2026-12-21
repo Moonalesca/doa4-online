@@ -83,6 +83,9 @@
 #include "doa4_costume_filter.h"
 #include "doa4_costume_filter_overlay.h"
 #include "doa4_diag_overlay.h"
+#include "doa4_frame_data.h"
+#include "doa4_frame_data_overlay.h"
+#include "doa4_frame_data_runtime.h"
 #include "doa4_hitbox_overlay.h"
 #include "doa4_discord.h"
 #include "doa4_ta_tag_all.h"
@@ -1305,6 +1308,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     EndDoa3Import();
     diag_overlay_.Reset();
     hitbox_overlay_.Reset();
+    doa4::frame_data::runtime::SetMode(doa4::frame_data::DisplayMode::kOff);
+    frame_data_overlay_.Reset();
     doa4::costume_filter::SetOverlayVisibilityCallback(nullptr);
     costume_filter_overlay_.Reset();
     doa4::freecam::runtime::Shutdown();
@@ -2886,6 +2891,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     (void)PortBind("bind_doa4_netstats", [this] { ToggleNetStats(); });
     (void)PortBind("bind_doa4_fps", [this] { ToggleFps(); });
     (void)PortBind("bind_doa4_hitboxes", [this] { ToggleHitboxOverlay(); });
+    (void)PortBind("bind_doa4_frame_data", [this] { CycleFrameDataMode(); });
     (void)PortBind("bind_doa4_freecam", [this] { ToggleFreeCam(); });
     doa4::freecam::runtime::ReloadSettingsFromCvars();
     doa4::freecam::runtime::SetPhotoCallback([this] { PostToUI([this] { TakePhoto(); }); });
@@ -2920,6 +2926,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         {"doa4_netstats", {rex::VirtualKey::kF9}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_netstats"); }},
         {"doa4_fps", {rex::VirtualKey::kF7}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_fps"); }},
         {"doa4_hitboxes", {rex::VirtualKey::kF10}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_hitboxes"); }},
+        {"doa4_frame_data", {rex::VirtualKey::kF2}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_frame_data"); }},
         {"doa4_audiomark", {rex::VirtualKey::kF8}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_audiomark"); }},
         {"doa4_menu", {rex::VirtualKey::kEscape}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_menu"); }},
         {"doa4_fullscreen", {rex::VirtualKey::kF11}, [](rex::ui::IUISystem&) { return MakeHotkeyOverlay("bind_doa4_fullscreen"); }},
@@ -2934,6 +2941,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (diag_env && diag_env[0] == '1') ToggleDiagOverlay();
     if (rex::cvar::Query<bool>("doa4_show_hitboxes") && guest_ready_) {
       SetHitboxOverlay(true);
+    }
+    if (const auto fd_mode = doa4::frame_data::ParseDisplayMode(rex::cvar::Query<std::string>("doa4_frame_data"));
+        fd_mode != doa4::frame_data::DisplayMode::kOff && guest_ready_) {
+      SetFrameDataMode(fd_mode);
     }
 
     running_scale_ = rex::cvar::Query<int32_t>("resolution_scale");
@@ -3521,6 +3532,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     host.backup_root = BackupFolder();
     host.extras = &extras_;
     host.set_hitboxes = [this](bool on) { SetHitboxOverlay(on); };
+    host.set_frame_data = [this](doa4::frame_data::DisplayMode m) { SetFrameDataMode(m); };
     host.exclusive_modes = &exclusive_modes_;
     host.refuse = [this](std::string_view action, std::string* status) {
       return doa4::online_view::Refuse(doa4::online_view::Control::kExtras, SessionLocked(), action, status,
@@ -4024,6 +4036,36 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     REXLOG_INFO("[doa4][UI] F10: hitbox overlay {}", now ? "on" : "off");
   }
 
+  void SetFrameDataMode(doa4::frame_data::DisplayMode mode) {
+    if (mode == doa4::frame_data::DisplayMode::kOff) {
+      doa4::frame_data::runtime::SetMode(doa4::frame_data::DisplayMode::kOff);
+      if (frame_data_overlay_) {
+        frame_data_overlay_.Reset();
+        REXLOG_INFO("[doa4][UI] FrameDataOverlayDialog closed");
+      }
+      return;
+    }
+    if (!guest_ready_ || !HasUIWindow()) return;
+    doa4::frame_data::runtime::SetMode(mode);
+    if (!frame_data_overlay_) {
+      rex::ui::IUISystem* ui = FindUI();
+      frame_data_overlay_.Attach(ui, std::make_unique<doa4::FrameDataOverlayDialog>(ui));
+      REXLOG_INFO("[doa4][UI] FrameDataOverlayDialog attached (mode={})",
+                  doa4::frame_data::DisplayModeName(mode));
+    }
+  }
+
+  // F2: cycle live Tekken 8-style frame data overlay Off -> Simple -> Detailed -> Off (in memory only;
+  // the Game tab dropdown saves the setting).
+  void CycleFrameDataMode() {
+    if (setup_ || portable_dialog_ || !guest_ready_) return;
+    const auto cur = doa4::frame_data::ParseDisplayMode(rex::cvar::Query<std::string>("doa4_frame_data"));
+    const auto next = doa4::frame_data::NextDisplayMode(cur);
+    rex::cvar::SetFlagByName("doa4_frame_data", doa4::frame_data::DisplayModeName(next));
+    SetFrameDataMode(next);
+    REXLOG_INFO("[doa4][UI] F2: frame data overlay {}", doa4::frame_data::DisplayModeName(next));
+  }
+
   void NoteSessionLocalSave(std::string_view key, std::string_view value_literal) {
     if (!doa4::np::handoff::IsSessionLocalKey(key)) return;
     std::lock_guard<std::mutex> lock(session_saves_mutex_);
@@ -4180,6 +4222,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   bool game_files_from_command_line_ = false;
   ManagedDialog<doa4::DiagOverlayDialog> diag_overlay_;
   ManagedDialog<doa4::HitboxOverlayDialog> hitbox_overlay_;
+  ManagedDialog<doa4::FrameDataOverlayDialog> frame_data_overlay_;
   ManagedDialog<doa4::CostumeFilterOverlayDialog> costume_filter_overlay_;
   ManagedDialog<doa4::FreeCamOverlayDialog> freecam_overlay_;
   ManagedDialog<doa4::ChatOverlayDialog> chat_overlay_;
@@ -5780,6 +5823,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     SetUpUltrawide();
     if (rex::cvar::Query<bool>("doa4_show_hitboxes")) {
       PostToUI([this] { SetHitboxOverlay(true); });
+    }
+    if (const auto fd_mode = doa4::frame_data::ParseDisplayMode(rex::cvar::Query<std::string>("doa4_frame_data"));
+        fd_mode != doa4::frame_data::DisplayMode::kOff) {
+      PostToUI([this, fd_mode] { SetFrameDataMode(fd_mode); });
     }
     const auto& tweaks = doa4::tweaks::AllTweaks();
     if (doa4::vanilla::Running()) REXLOG_INFO("[doa4][VANILLA] on: colour and swimsuit rows left out; tweaks and Age follow their own boxes");
