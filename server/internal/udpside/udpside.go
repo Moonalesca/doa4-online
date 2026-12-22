@@ -103,10 +103,27 @@ type Counts struct {
 }
 
 const (
-	cookieSlot    = 30 * time.Second
-	counterIdle   = 90 * time.Second // counter entries unused this long are swept
-	sweepInterval = time.Second
+	cookieSlot         = 30 * time.Second
+	counterIdle        = 90 * time.Second // counter entries unused this long are swept
+	sweepInterval      = time.Second
+	maxPreProbePermits = 256
+	preProbePermitTTL  = 10 * time.Second
+	maxPreProbeIDs     = 64
+	maxPreProbeRtts    = 16
+	preProbeLen        = wire.UdpHeader + 16 + 4 + 4 + 4 + 4 + 4 + 2 // 44
+	prePongLen         = wire.UdpHeader + 16 + 4 + 4 + 4 + 4         // 38
 )
+
+type preProbePermit struct {
+	sid       [8]byte
+	joiner    uint32
+	host      uint32
+	maxPingMs uint16
+	expiresAt time.Time
+	sentAt    map[uint32]time.Time
+	replied   map[uint32]bool
+	relayRtts []uint32
+}
 
 type reg struct {
 	ep     netip.AddrPort
@@ -149,15 +166,20 @@ type Side struct {
 	mu       sync.Mutex
 	regs     map[uint32]reg
 	counters map[uint32]counter
-	helloB   map[netip.Addr]*bucket
-	relayB   map[netip.AddrPort]*bucket
-	counts   Counts
+	helloB map[netip.Addr]*bucket
+	relayB map[netip.AddrPort]*bucket
+	counts Counts
 	// The relay allowance: the UTC day (Unix seconds / 86400) the counts are
 	// for, each from's relayed bytes that day (nil until the day's first
 	// relay), and their sum.
 	day        int64
 	relayBytes map[uint32]int64
 	relayTotal int64
+
+	// pmu guards preProbes independently of mu so TCP permit calls never
+	// contend with UDP registration/relay locks. Never nest mu and pmu.
+	pmu       sync.Mutex
+	preProbes map[[16]byte]*preProbePermit
 }
 
 // New returns a Side that serves conn; call Serve to run it.
@@ -171,8 +193,9 @@ func New(conn net.PacketConn, deps Deps, now func() time.Time) *Side {
 		now:      now,
 		regs:     map[uint32]reg{},
 		counters: map[uint32]counter{},
-		helloB:   map[netip.Addr]*bucket{},
-		relayB:   map[netip.AddrPort]*bucket{},
+		helloB:    map[netip.Addr]*bucket{},
+		relayB:    map[netip.AddrPort]*bucket{},
+		preProbes: map[[16]byte]*preProbePermit{},
 	}
 	s.helloIdle = refillTime(s.lim.HelloRate, s.lim.HelloBurst)
 	s.relayIdle = refillTime(s.lim.RelayRate, s.lim.RelayBurst)
@@ -264,6 +287,82 @@ func (s *Side) liveAt(number uint32, now time.Time) (netip.AddrPort, bool) {
 	return r.ep, true
 }
 
+// IssuePreProbePermit creates a bounded (256 active), 10 s TTL single-use
+// permit allowing joiner and host to exchange PRE_PROBE/PRE_PONG datagrams
+// through this UDP side for room sid. Safe to call from any goroutine.
+func (s *Side) IssuePreProbePermit(sid [8]byte, joiner, host uint32, maxPingMs uint16) ([16]byte, bool) {
+	if joiner == 0 || host == 0 || joiner == host || maxPingMs == 0 {
+		return [16]byte{}, false
+	}
+	now := s.now()
+	s.pmu.Lock()
+	defer s.pmu.Unlock()
+	if s.preProbes == nil {
+		s.preProbes = map[[16]byte]*preProbePermit{}
+	}
+	s.prunePreProbesLocked(now)
+	if len(s.preProbes) >= maxPreProbePermits {
+		return [16]byte{}, false
+	}
+	var tok [16]byte
+	ok := false
+	for i := 0; i < 4 && !ok; i++ {
+		if _, err := rand.Read(tok[:]); err != nil {
+			return [16]byte{}, false
+		}
+		if tok != ([16]byte{}) && s.preProbes[tok] == nil {
+			ok = true
+		}
+	}
+	if !ok {
+		return [16]byte{}, false
+	}
+	s.preProbes[tok] = &preProbePermit{
+		sid:       sid,
+		joiner:    joiner,
+		host:      host,
+		maxPingMs: maxPingMs,
+		expiresAt: now.Add(preProbePermitTTL),
+	}
+	return tok, true
+}
+
+// ConsumePreProbePermit atomically consumes an unexpired permit matching
+// (token, sid, joiner, host) and returns a copy of the server-observed relay
+// RTT samples in milliseconds. A mismatched tuple leaves the permit intact.
+// Safe to call from any goroutine.
+func (s *Side) ConsumePreProbePermit(token [16]byte, sid [8]byte, joiner, host uint32) (relayRtts []uint32, ok bool) {
+	now := s.now()
+	s.pmu.Lock()
+	defer s.pmu.Unlock()
+	p := s.preProbes[token]
+	if p == nil {
+		return nil, false
+	}
+	if !now.Before(p.expiresAt) {
+		delete(s.preProbes, token)
+		return nil, false
+	}
+	if p.sid != sid || p.joiner != joiner || p.host != host {
+		return nil, false
+	}
+	delete(s.preProbes, token)
+	if len(p.relayRtts) > 0 {
+		relayRtts = make([]uint32, len(p.relayRtts))
+		copy(relayRtts, p.relayRtts)
+	}
+	return relayRtts, true
+}
+
+// prunePreProbesLocked removes expired pre-probe permits. s.pmu must be held.
+func (s *Side) prunePreProbesLocked(now time.Time) {
+	for tok, p := range s.preProbes {
+		if !now.Before(p.expiresAt) {
+			delete(s.preProbes, tok)
+		}
+	}
+}
+
 // handle is one datagram from src.
 func (s *Side) handle(b []byte, src netip.AddrPort) {
 	now := s.now()
@@ -298,6 +397,10 @@ func (s *Side) handle(b []byte, src netip.AddrPort) {
 		}
 	case wire.KindRelay:
 		s.relay(b, src, now)
+	case wire.KindPreProbe:
+		s.preProbe(b, src, now)
+	case wire.KindPrePong:
+		s.prePong(b, src, now)
 	default: // DIRECT, every server-to-client kind, unknown kinds
 		s.count(func(c *Counts) { c.Malformed++ })
 	}
@@ -382,7 +485,6 @@ func (s *Side) sweep(now time.Time) {
 	}
 	s.swept, s.lastSweep = true, now
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for k, e := range s.helloB {
 		if now.Sub(e.used) >= s.helloIdle {
 			delete(s.helloB, k)
@@ -403,6 +505,10 @@ func (s *Side) sweep(now time.Time) {
 			delete(s.regs, k)
 		}
 	}
+	s.mu.Unlock()
+	s.pmu.Lock()
+	s.prunePreProbesLocked(now)
+	s.pmu.Unlock()
 }
 
 // cookieFor is mac16(secret, ip4 + port LE + slot as u64 LE).
@@ -546,21 +652,182 @@ func (s *Side) relay(b []byte, src netip.AddrPort, now time.Time) {
 	// check passed: a datagram that would take from's count past it is
 	// dropped; one that fits (exactly too) is counted, then sent. A send that
 	// then fails was already counted.
-	day, n := utcDay(now), int64(len(b))
 	s.mu.Lock()
+	ok = s.chargeRelayLocked(h.From, int64(len(b)), now)
+	s.mu.Unlock()
+	if !ok {
+		return
+	}
+	s.send(b, rTo.ep) // the received bytes, unchanged
+}
+
+// chargeRelayLocked checks and charges the sender's daily relay byte allowance
+// and increments Relayed. s.mu must be held.
+func (s *Side) chargeRelayLocked(from uint32, n int64, now time.Time) bool {
+	day := utcDay(now)
 	if s.relayBytes == nil || day != s.day {
 		s.day, s.relayBytes, s.relayTotal = day, map[uint32]int64{}, 0
 	}
-	if s.relayBytes[h.From]+n > s.lim.RelayBytesPerPlayerDay {
+	if s.relayBytes[from]+n > s.lim.RelayBytesPerPlayerDay {
 		s.counts.Allowance++
+		return false
+	}
+	s.relayBytes[from] += n
+	s.relayTotal += n
+	s.counts.Relayed++
+	return true
+}
+
+func (s *Side) preProbe(b []byte, src netip.AddrPort, now time.Time) {
+	if len(b) != preProbeLen {
+		s.count(func(c *Counts) { c.Malformed++ })
+		return
+	}
+	m, err := wire.UnmarshalPreProbe(b)
+	if err != nil {
+		s.count(func(c *Counts) { c.Malformed++ })
+		return
+	}
+	s.mu.Lock()
+	rFrom, okFrom := s.regs[m.From]
+	if !okFrom || now.Sub(rFrom.seen) >= s.lim.ForgetAfter || rFrom.ep != src {
+		s.counts.WrongSource++
 		s.mu.Unlock()
 		return
 	}
-	s.relayBytes[h.From] += n
-	s.relayTotal += n
-	s.counts.Relayed++
+	rTo, okTo := s.regs[m.To]
 	s.mu.Unlock()
-	s.send(b, rTo.ep) // the received bytes, unchanged
+
+	if tFrom, ok := s.deps.Ticket(m.From); !ok || tFrom != rFrom.ticket {
+		s.count(func(c *Counts) { c.WrongSource++ })
+		return
+	}
+	if !s.takeRelay(now, src) {
+		return
+	}
+	s.pmu.Lock()
+	p := s.preProbes[m.ProbeToken]
+	permitOk := p != nil && now.Before(p.expiresAt) && p.joiner == m.From && p.host == m.To
+	s.pmu.Unlock()
+	if !permitOk {
+		s.count(func(c *Counts) { c.NotMember++ })
+		return
+	}
+	if !okTo || now.Sub(rTo.seen) >= s.lim.ForgetAfter {
+		s.count(func(c *Counts) { c.NoEndpoint++ })
+		return
+	}
+	if tTo, ok := s.deps.Ticket(m.To); !ok || tTo != rTo.ticket {
+		s.count(func(c *Counts) { c.NoEndpoint++ })
+		return
+	}
+	m.PeerIp = rFrom.ep.Addr().As4()
+	m.PeerPort = rFrom.ep.Port()
+	out := m.Marshal()
+
+	// Charge under mu first, then re-check permit and record send time under
+	// pmu so pmu and mu are never nested and dropped packets do not stamp sentAt.
+	s.mu.Lock()
+	ok := s.chargeRelayLocked(m.From, int64(len(out)), now)
+	s.mu.Unlock()
+	if !ok {
+		return
+	}
+
+	s.pmu.Lock()
+	p = s.preProbes[m.ProbeToken]
+	if p == nil || !now.Before(p.expiresAt) || p.joiner != m.From || p.host != m.To {
+		s.pmu.Unlock()
+		s.count(func(c *Counts) { c.NotMember++ })
+		return
+	}
+	if p.sentAt == nil {
+		p.sentAt = map[uint32]time.Time{}
+	}
+	if _, exists := p.sentAt[m.Id]; !exists && len(p.sentAt) < maxPreProbeIDs {
+		p.sentAt[m.Id] = now
+	}
+	s.pmu.Unlock()
+	s.send(out, rTo.ep)
+}
+
+func (s *Side) prePong(b []byte, src netip.AddrPort, now time.Time) {
+	if len(b) != prePongLen {
+		s.count(func(c *Counts) { c.Malformed++ })
+		return
+	}
+	m, err := wire.UnmarshalPrePong(b)
+	if err != nil {
+		s.count(func(c *Counts) { c.Malformed++ })
+		return
+	}
+	s.mu.Lock()
+	rFrom, okFrom := s.regs[m.From]
+	if !okFrom || now.Sub(rFrom.seen) >= s.lim.ForgetAfter || rFrom.ep != src {
+		s.counts.WrongSource++
+		s.mu.Unlock()
+		return
+	}
+	rTo, okTo := s.regs[m.To]
+	s.mu.Unlock()
+
+	if tFrom, ok := s.deps.Ticket(m.From); !ok || tFrom != rFrom.ticket {
+		s.count(func(c *Counts) { c.WrongSource++ })
+		return
+	}
+	if !s.takeRelay(now, src) {
+		return
+	}
+	s.pmu.Lock()
+	p := s.preProbes[m.ProbeToken]
+	permitOk := p != nil && now.Before(p.expiresAt) && p.host == m.From && p.joiner == m.To
+	s.pmu.Unlock()
+	if !permitOk {
+		s.count(func(c *Counts) { c.NotMember++ })
+		return
+	}
+	if !okTo || now.Sub(rTo.seen) >= s.lim.ForgetAfter {
+		s.count(func(c *Counts) { c.NoEndpoint++ })
+		return
+	}
+	if tTo, ok := s.deps.Ticket(m.To); !ok || tTo != rTo.ticket {
+		s.count(func(c *Counts) { c.NoEndpoint++ })
+		return
+	}
+
+	s.pmu.Lock()
+	p = s.preProbes[m.ProbeToken]
+	if p == nil || !now.Before(p.expiresAt) || p.host != m.From || p.joiner != m.To {
+		s.pmu.Unlock()
+		s.count(func(c *Counts) { c.NotMember++ })
+		return
+	}
+	s.pmu.Unlock()
+
+	s.mu.Lock()
+	ok := s.chargeRelayLocked(m.From, int64(len(b)), now)
+	s.mu.Unlock()
+	if !ok {
+		return
+	}
+
+	s.pmu.Lock()
+	p = s.preProbes[m.ProbeToken]
+	if p != nil && now.Before(p.expiresAt) && p.host == m.From && p.joiner == m.To && p.sentAt != nil {
+		if sent, ok := p.sentAt[m.Id]; ok && !p.replied[m.Id] && len(p.relayRtts) < maxPreProbeRtts {
+			if p.replied == nil {
+				p.replied = map[uint32]bool{}
+			}
+			p.replied[m.Id] = true
+			rtt := now.Sub(sent)
+			if rtt < 0 {
+				rtt = 0
+			}
+			p.relayRtts = append(p.relayRtts, uint32(rtt/time.Millisecond))
+		}
+	}
+	s.pmu.Unlock()
+	s.send(b, rTo.ep)
 }
 
 // utcDay is the UTC day t falls in, as days since 1970-01-01.

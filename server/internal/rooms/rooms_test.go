@@ -1622,3 +1622,265 @@ func TestSlotClampingPreservesPrivateSlots(t *testing.T) {
 		t.Fatalf("fallback (0,0) cap 6 = %+v, want pub 1/6 priv 0/0 cap 6", info)
 	}
 }
+
+func mustEncodeRecord(t *testing.T, m map[string]string) []byte {
+	t.Helper()
+	b, err := wire.EncodeRecord(m)
+	if err != nil {
+		t.Fatalf("EncodeRecord(%v): %v", m, err)
+	}
+	return b
+}
+
+func mustDecodeRecord(t *testing.T, b []byte) map[string]string {
+	t.Helper()
+	m, err := wire.DecodeRecord(b)
+	if err != nil {
+		t.Fatalf("DecodeRecord(%x): %v", b, err)
+	}
+	return m
+}
+
+func TestCreateWhyMaxPingValidationAndOmitZero(t *testing.T) {
+	f := newFixture(t, Config{Cap: 4, MaxRooms: 16, MaxPerAddr: 16})
+
+	// Allowed values: absent, "0", "50", "100", "150", "200".
+	cases := []struct {
+		name    string
+		rec     map[string]string
+		wantKey string
+		wantHas bool
+		wantCap uint16
+	}{
+		{"absent", map[string]string{"mode": "ranked"}, "", false, 0},
+		{"zero", map[string]string{"rpo_max_ping": "0", "mode": "ranked"}, "", false, 0},
+		{"50", map[string]string{"rpo_max_ping": "50"}, "50", true, 50},
+		{"100", map[string]string{"rpo_max_ping": "100"}, "100", true, 100},
+		{"150", map[string]string{"rpo_max_ping": "150"}, "150", true, 150},
+		{"200", map[string]string{"rpo_max_ping": "200"}, "200", true, 200},
+	}
+	for i, tc := range cases {
+		sid := sidOf(byte(i + 1))
+		host := mem(uint32(i+1), "b")
+		_, st, why := f.tab.CreateWhy(host, "a-"+tc.name, sid, 4, 0, nil, mustEncodeRecord(t, tc.rec), []byte("q"))
+		if st != StatusDone || why != "" {
+			t.Fatalf("%s: CreateWhy = (%d, %q), want (0, \"\")", tc.name, st, why)
+		}
+		lr := f.tab.Lookup(99, "b", sid, false)
+		if lr.Status != StatusDone {
+			t.Fatalf("%s: Lookup status %d", tc.name, lr.Status)
+		}
+		dec := mustDecodeRecord(t, lr.Listing.Record)
+		got, has := dec["rpo_max_ping"]
+		if has != tc.wantHas || got != tc.wantKey {
+			t.Fatalf("%s: Lookup record rpo_max_ping = (%q, %v), want (%q, %v)", tc.name, got, has, tc.wantKey, tc.wantHas)
+		}
+		maxPing, hostNum, bypass, pst := f.tab.ProbeTarget(sid, 99)
+		if pst != StatusDone || hostNum != host.Number || maxPing != tc.wantCap || bypass != (tc.wantCap == 0) {
+			t.Fatalf("%s: ProbeTarget = (%d, %d, %v, %d), want (%d, %d, %v, 0)",
+				tc.name, maxPing, hostNum, bypass, pst, tc.wantCap, host.Number, tc.wantCap == 0)
+		}
+	}
+
+	// Rejected values.
+	for i, bad := range []string{"250", "75", "050", "00", "-50", "abc", "", " 50", "50 "} {
+		sid := sidOf(byte(50 + i))
+		host := mem(uint32(50+i), "b")
+		_, st, why := f.tab.CreateWhy(host, "bad-"+string(rune('a'+i)), sid, 4, 0, nil,
+			mustEncodeRecord(t, map[string]string{"rpo_max_ping": bad}), nil)
+		if st != StatusRefused || why != CauseMaxPing {
+			t.Fatalf("bad %q: CreateWhy = (%d, %q), want (%d, %q)", bad, st, why, StatusRefused, CauseMaxPing)
+		}
+	}
+}
+
+func TestClaimWhyPreservesMaxPingAndProbeTargetFollowsNewHost(t *testing.T) {
+	f := newFixture(t, Config{Cap: 4})
+	s := sidOf(7)
+	h1 := mem(1, "b")
+	h2 := mem(2, "b")
+
+	// Create with max ping 100.
+	origTok, st, why := f.tab.CreateWhy(h1, "a1", s, 4, 0, nil, mustEncodeRecord(t, map[string]string{"rpo_max_ping": "100", "map": "1"}), []byte("q1"))
+	if st != StatusDone || why != "" {
+		t.Fatalf("CreateWhy: (%d, %q)", st, why)
+	}
+	f.join(h2, s, StatusDone)
+
+	// Host 1 leaves -> hostAbsent: ProbeTarget bypasses.
+	st, _, _ = f.tab.Delete(h1.Number, s)
+	if st != StatusDone {
+		t.Fatalf("Delete host: %d", st)
+	}
+	maxPing, hostNum, bypass, pst := f.tab.ProbeTarget(s, 3)
+	if pst != StatusDone || !bypass || maxPing != 0 || hostNum != 0 {
+		t.Fatalf("hostAbsent ProbeTarget = (%d, %d, %v, %d), want (0, 0, true, 0)", maxPing, hostNum, bypass, pst)
+	}
+
+	// Host 2 claims with a record that tries to override/drop rpo_max_ping (even invalid "250").
+	claimTok, st, why := f.tab.ClaimWhy(h2, "a2", s, 4, 0, mustEncodeRecord(t, map[string]string{"rpo_max_ping": "250", "map": "2"}), []byte("q2"))
+	if st != StatusDone || why != "" || claimTok != origTok {
+		t.Fatalf("ClaimWhy: (%x, %d, %q), want origTok %x", claimTok, st, why, origTok)
+	}
+	// ROOM_LIST and ROOM_LOOKUP must advertise the inherited "100" cap.
+	ls := f.listed(3, "b")
+	if len(ls) != 1 {
+		t.Fatalf("Search after ClaimWhy: %d rooms, want 1", len(ls))
+	}
+	dec := mustDecodeRecord(t, ls[0].Record)
+	if dec["rpo_max_ping"] != "100" || dec["map"] != "2" {
+		t.Fatalf("Search record after ClaimWhy = %v, want rpo_max_ping=100 map=2", dec)
+	}
+	lr := f.tab.Lookup(3, "b", s, false)
+	if lr.Status != StatusDone || mustDecodeRecord(t, lr.Listing.Record)["rpo_max_ping"] != "100" {
+		t.Fatalf("Lookup after ClaimWhy = %+v", lr)
+	}
+	// ProbeTarget must now target host 2 with original cap 100.
+	maxPing, hostNum, bypass, pst = f.tab.ProbeTarget(s, 3)
+	if pst != StatusDone || bypass || maxPing != 100 || hostNum != h2.Number {
+		t.Fatalf("after ClaimWhy ProbeTarget = (%d, %d, %v, %d), want (100, %d, false, 0)", maxPing, hostNum, bypass, pst, h2.Number)
+	}
+
+	// Also claiming with empty record on a ping-capped room still injects rpo_max_ping.
+	st, _, _ = f.tab.Delete(h2.Number, s)
+	if st != StatusDone {
+		t.Fatalf("pre-second-claim Delete: %d", st)
+	}
+	// Need a third member to keep room alive during second migration.
+	s2 := sidOf(8)
+	f.tab.CreateWhy(mem(10, "b"), "a10", s2, 4, 0, nil, mustEncodeRecord(t, map[string]string{"rpo_max_ping": "50"}), nil)
+	f.join(mem(11, "b"), s2, StatusDone)
+	f.tab.Delete(10, s2)
+	if _, st, why := f.tab.ClaimWhy(mem(11, "b"), "a11", s2, 4, 0, nil, nil); st != StatusDone || why != "" {
+		t.Fatalf("ClaimWhy empty record: (%d, %q)", st, why)
+	}
+	dec2 := mustDecodeRecord(t, f.listed(99, "b")[0].Record)
+	if dec2["rpo_max_ping"] != "50" {
+		t.Fatalf("empty claim record rpo_max_ping = %q, want 50", dec2["rpo_max_ping"])
+	}
+
+	// Claiming a maxPingMs=0 room strips any spoofed rpo_max_ping in RoomClaim.Record.
+	s3 := sidOf(9)
+	f.tab.CreateWhy(mem(20, "b"), "a20", s3, 4, 0, nil, mustEncodeRecord(t, map[string]string{"mode": "free"}), nil)
+	f.join(mem(21, "b"), s3, StatusDone)
+	f.tab.Delete(20, s3)
+	if _, st, why := f.tab.ClaimWhy(mem(21, "b"), "a21", s3, 4, 0, mustEncodeRecord(t, map[string]string{"rpo_max_ping": "200"}), nil); st != StatusDone || why != "" {
+		t.Fatalf("ClaimWhy uncapped: (%d, %q)", st, why)
+	}
+	lr3 := f.tab.Lookup(99, "b", s3, false)
+	if _, has := mustDecodeRecord(t, lr3.Listing.Record)["rpo_max_ping"]; has {
+		t.Fatalf("uncapped room gained rpo_max_ping after ClaimWhy")
+	}
+}
+
+func TestProbeTargetInviteBypassAndJoinBypass(t *testing.T) {
+	f := newFixture(t, Config{Cap: 4})
+	s := sidOf(12)
+	h := mem(1, "b")
+	f.tab.CreateWhy(h, "a1", s, 2, 1, nil, mustEncodeRecord(t, map[string]string{"rpo_max_ping": "150"}), nil)
+
+	// Uninvited player requires probe.
+	maxPing, hostNum, bypass, pst := f.tab.ProbeTarget(s, 2)
+	if pst != StatusDone || bypass || maxPing != 150 || hostNum != 1 {
+		t.Fatalf("uninvited ProbeTarget = (%d, %d, %v, %d), want (150, 1, false, 0)", maxPing, hostNum, bypass, pst)
+	}
+	if _, st, _ := f.tab.JoinBypass(mem(2, "b"), s); st != StatusProbeRequired {
+		t.Fatalf("uninvited JoinBypass = %d, want StatusProbeRequired (12)", st)
+	}
+	// Wrong build still returns StatusRefused, not StatusProbeRequired.
+	if _, st, _ := f.tab.JoinBypass(mem(2, "other"), s); st != StatusRefused {
+		t.Fatalf("wrong build JoinBypass = %d, want StatusRefused (2)", st)
+	}
+
+	// Invited friend bypasses probe and joins immediately.
+	if _, st := f.tab.Invite(1, "p1", 2, s); st != StatusDone {
+		t.Fatalf("Invite: %d", st)
+	}
+	maxPing, hostNum, bypass, pst = f.tab.ProbeTarget(s, 2)
+	if pst != StatusDone || !bypass || maxPing != 0 || hostNum != 1 {
+		t.Fatalf("invited ProbeTarget = (%d, %d, %v, %d), want (0, 1, true, 0)", maxPing, hostNum, bypass, pst)
+	}
+	if _, st, _ := f.tab.JoinBypass(mem(2, "b"), s); st != StatusDone {
+		t.Fatalf("invited JoinBypass = %d, want StatusDone (0)", st)
+	}
+
+	// Expired invite no longer bypasses.
+	if _, st := f.tab.Invite(1, "p1", 3, s); st != StatusDone {
+		t.Fatalf("Invite 3: %d", st)
+	}
+	f.clk.advance(InviteTTL)
+	maxPing, _, bypass, pst = f.tab.ProbeTarget(s, 3)
+	if pst != StatusDone || bypass || maxPing != 150 {
+		t.Fatalf("expired invite ProbeTarget = (%d, %v, %d), want (150, false, 0)", maxPing, bypass, pst)
+	}
+	// Unknown room returns StatusNoRoom.
+	if _, _, _, pst := f.tab.ProbeTarget(sidOf(99), 3); pst != StatusNoRoom {
+		t.Fatalf("unknown ProbeTarget status = %d, want StatusNoRoom (3)", pst)
+	}
+}
+
+func TestJoinWithToken(t *testing.T) {
+	f := newFixture(t, Config{Cap: 4})
+	s := sidOf(20)
+	tok, st, _ := f.tab.CreateWhy(mem(1, "b"), "a1", s, 1, 1, nil, mustEncodeRecord(t, map[string]string{"rpo_max_ping": "50"}), nil)
+	if st != StatusDone {
+		t.Fatalf("CreateWhy: %d", st)
+	}
+	// Wrong token refused.
+	badTok := tok
+	badTok[0] ^= 0xFF
+	if gotTok, st, v := f.tab.JoinWithToken(mem(2, "b"), s, badTok); st != StatusRefused || v != 0 || gotTok != ([16]byte{}) {
+		t.Fatalf("JoinWithToken wrong token = (%x, %d, %d), want (0, 2, 0)", gotTok, st, v)
+	}
+	// Correct token joins ping-capped room even into private slot (public slot 1/1 is full by host).
+	gotTok, st, v := f.tab.JoinWithToken(mem(2, "b"), s, tok)
+	if st != StatusDone || gotTok != tok || v == 0 {
+		t.Fatalf("JoinWithToken right token = (%x, %d, %d), want (%x, 0, >0)", gotTok, st, v, tok)
+	}
+	// Already in room refused.
+	if _, st, _ := f.tab.JoinWithToken(mem(2, "b"), s, tok); st != StatusInRoom {
+		t.Fatalf("JoinWithToken in room = %d, want 5", st)
+	}
+	// Wrong build refused.
+	if _, st, _ := f.tab.JoinWithToken(mem(3, "other"), s, tok); st != StatusRefused {
+		t.Fatalf("JoinWithToken wrong build = %d, want 2", st)
+	}
+	// Host absent returns StatusNoRoom.
+	f.tab.Delete(1, s)
+	if _, st, _ := f.tab.JoinWithToken(mem(3, "b"), s, tok); st != StatusNoRoom {
+		t.Fatalf("JoinWithToken hostAbsent = %d, want 3", st)
+	}
+}
+
+func TestSetConnTypeNotifiesWithUpdatedConnType(t *testing.T) {
+	f := newFixture(t, Config{Cap: 4})
+	s := sidOf(30)
+	h := mem(1, "b")
+	h.ConnType = wire.ConnWired
+	f.create(h, s, 4, 0)
+	j := mem(2, "b")
+	j.ConnType = wire.ConnUnknown
+	f.join(j, s, StatusDone)
+
+	before := f.rec.last(t)
+	if before.Members[0].ConnType != wire.ConnWired || before.Members[1].ConnType != wire.ConnUnknown {
+		t.Fatalf("initial conn types = %d, %d", before.Members[0].ConnType, before.Members[1].ConnType)
+	}
+	if ok := f.tab.SetConnType(99, wire.ConnWifi); ok {
+		t.Fatalf("SetConnType non-member returned true")
+	}
+	if ok := f.tab.SetConnType(2, wire.ConnUnknown); ok {
+		t.Fatalf("SetConnType unchanged returned true")
+	}
+	if ok := f.tab.SetConnType(2, wire.ConnWifi); !ok {
+		t.Fatalf("SetConnType changed returned false")
+	}
+	after := f.rec.last(t)
+	if after.Version <= before.Version {
+		t.Fatalf("SetConnType did not advance Version: %d <= %d", after.Version, before.Version)
+	}
+	if !after.Members[0].Host || after.Members[0].ConnType != wire.ConnWired ||
+		after.Members[1].Host || after.Members[1].ConnType != wire.ConnWifi {
+		t.Fatalf("after SetConnType members = %+v", after.Members)
+	}
+}

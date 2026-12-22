@@ -1379,3 +1379,183 @@ func TestConfiguredLimits(t *testing.T) {
 	e.clk.set(t0.Add(10 * time.Second))
 	e.wantNoEndpoint(n1)
 }
+
+func TestPreProbePermitBoundsTTLAndSingleUse(t *testing.T) {
+	e := newSide(t, open)
+	sid := [8]byte{'P', 'R', 'O', 'B', 'E', 1}
+
+	// Issue up to 256 active permits; 257th fails.
+	toks := make([][16]byte, 256)
+	for i := range toks {
+		tok, ok := e.side.IssuePreProbePermit(sid, n1, n2, 100)
+		if !ok || tok == ([16]byte{}) {
+			t.Fatalf("permit %d: (%x, %v), want ok non-zero", i, tok, ok)
+		}
+		toks[i] = tok
+	}
+	if _, ok := e.side.IssuePreProbePermit(sid, n1, n2, 100); ok {
+		t.Fatalf("257th permit succeeded, want cap 256")
+	}
+
+	// Wrong sid, joiner, or host fails WITHOUT burning the permit.
+	if _, ok := e.side.ConsumePreProbePermit(toks[0], [8]byte{'X'}, n1, n2); ok {
+		t.Fatalf("wrong sid consumed permit")
+	}
+	if _, ok := e.side.ConsumePreProbePermit(toks[0], sid, n3, n2); ok {
+		t.Fatalf("wrong joiner consumed permit")
+	}
+	if _, ok := e.side.ConsumePreProbePermit(toks[0], sid, n1, n3); ok {
+		t.Fatalf("wrong host consumed permit")
+	}
+	// Right tuple consumes once; replay fails.
+	if _, ok := e.side.ConsumePreProbePermit(toks[0], sid, n1, n2); !ok {
+		t.Fatalf("first valid consume failed")
+	}
+	if _, ok := e.side.ConsumePreProbePermit(toks[0], sid, n1, n2); ok {
+		t.Fatalf("permit replay succeeded")
+	}
+	// One slot is now free.
+	tokNew, ok := e.side.IssuePreProbePermit(sid, n1, n2, 100)
+	if !ok {
+		t.Fatalf("issue after consume failed")
+	}
+	// Advance to 10s TTL: all remaining permits expire.
+	e.clk.add(10 * time.Second)
+	if _, ok := e.side.ConsumePreProbePermit(tokNew, sid, n1, n2); ok {
+		t.Fatalf("expired permit consumed")
+	}
+	if _, ok := e.side.IssuePreProbePermit(sid, n1, n2, 100); !ok {
+		t.Fatalf("issue after expiry failed")
+	}
+}
+
+func TestPreProbeStampingAndPrePongServerRtt(t *testing.T) {
+	e := newEnv(t, open)
+	joiner, host, stranger := e.client(), e.client(), e.client()
+	joiner.register(n1, 1)
+	host.register(n2, 1)
+	stranger.register(n3, 1)
+
+	sid := [8]byte{'P', 'R', 'O', 'B', 'E', 2}
+	tok, ok := e.side.IssuePreProbePermit(sid, n1, n2, 100)
+	if !ok {
+		t.Fatalf("IssuePreProbePermit failed")
+	}
+
+	// Send PreProbe with spoofed peer_ip/peer_port; server must stamp joiner's real endpoint.
+	p0 := wire.PreProbe{
+		ProbeToken: tok,
+		From:       n1,
+		To:         n2,
+		Id:         0,
+		TMs:        1234,
+		PeerIp:     [4]byte{1, 2, 3, 4},
+		PeerPort:   9999,
+	}.Marshal()
+	joiner.send(p0)
+	got, err := wire.UnmarshalPreProbe(host.recv())
+	if err != nil {
+		t.Fatalf("host UnmarshalPreProbe: %v", err)
+	}
+	if got.ProbeToken != tok || got.From != n1 || got.To != n2 || got.Id != 0 || got.TMs != 1234 ||
+		got.PeerIp != [4]byte{127, 0, 0, 1} || got.PeerPort != joiner.port() {
+		t.Fatalf("stamped PreProbe = %+v, want PeerIp=127.0.0.1 PeerPort=%d", got, joiner.port())
+	}
+	e.want.Relayed++
+	e.want.RelayBytesToday += uint64(len(p0))
+	e.check("after pre-probe 0")
+
+	// Wait 120 ms, then resend id=0 (must NOT overwrite original send time!), wait 30 ms, host replies id=0 -> RTT must be 150 ms, not 30 ms.
+	e.clk.add(120 * time.Millisecond)
+	joiner.send(p0)
+	_ = host.recv()
+	e.want.Relayed++
+	e.want.RelayBytesToday += uint64(len(p0))
+	e.clk.add(30 * time.Millisecond)
+	pong0 := wire.PrePong{ProbeToken: tok, From: n2, To: n1, Id: 0, TMs: 1234}.Marshal()
+	host.send(pong0)
+	gotPong, err := wire.UnmarshalPrePong(joiner.recv())
+	if err != nil {
+		t.Fatalf("joiner UnmarshalPrePong: %v", err)
+	}
+	if gotPong.ProbeToken != tok || gotPong.From != n2 || gotPong.To != n1 || gotPong.Id != 0 || gotPong.TMs != 1234 {
+		t.Fatalf("forwarded PrePong = %+v", gotPong)
+	}
+	e.want.Relayed++
+	e.want.RelayBytesToday += uint64(len(pong0))
+
+	// Duplicate PrePong id=0 is forwarded or ignored for RTT, must not duplicate RTT sample.
+	e.clk.add(50 * time.Millisecond)
+	host.send(pong0)
+	_ = joiner.recv()
+	e.want.Relayed++
+	e.want.RelayBytesToday += uint64(len(pong0))
+
+	// Second probe id=1 with 80 ms server-observed RTT.
+	p1 := wire.PreProbe{ProbeToken: tok, From: n1, To: n2, Id: 1, TMs: 2000}.Marshal()
+	joiner.send(p1)
+	_ = host.recv()
+	e.want.Relayed++
+	e.want.RelayBytesToday += uint64(len(p1))
+	e.clk.add(80 * time.Millisecond)
+	pong1 := wire.PrePong{ProbeToken: tok, From: n2, To: n1, Id: 1, TMs: 2000}.Marshal()
+	host.send(pong1)
+	_ = joiner.recv()
+	e.want.Relayed++
+	e.want.RelayBytesToday += uint64(len(pong1))
+
+	// Invalid cases: wrong direction (joiner sending PrePong), malformed length, wrong source (stranger), wrong permit.
+	stranger.send(wire.PreProbe{ProbeToken: tok, From: n1, To: n2, Id: 2}.Marshal())
+	e.want.WrongSource++
+	joiner.send(wire.PrePong{ProbeToken: tok, From: n1, To: n2, Id: 1}.Marshal())
+	e.want.NotMember++
+	joiner.send(wire.PreProbe{ProbeToken: [16]byte{0xEE}, From: n1, To: n2, Id: 2}.Marshal())
+	e.want.NotMember++
+	joiner.send(p0[:len(p0)-1])
+	e.want.Malformed++
+	pongShort := pong0[:len(pong0)-1]
+	host.send(pongShort)
+	e.want.Malformed++
+	e.settle("invalid pre-probe/pre-pong drops")
+
+	rtts, ok := e.side.ConsumePreProbePermit(tok, sid, n1, n2)
+	if !ok {
+		t.Fatalf("ConsumePreProbePermit failed")
+	}
+	if len(rtts) != 2 || rtts[0] != 150 || rtts[1] != 80 {
+		t.Fatalf("observed relayRtts = %v, want [150 80]", rtts)
+	}
+}
+
+func TestPreProbePermitConcurrentRace(t *testing.T) {
+	e := newEnv(t, open)
+	joiner, host := e.client(), e.client()
+	joiner.register(n1, 1)
+	host.register(n2, 1)
+	sid := [8]byte{'R', 'A', 'C', 'E', 1}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 64; i++ {
+			tok, ok := e.side.IssuePreProbePermit(sid, n1, n2, 100)
+			if !ok {
+				continue
+			}
+			joiner.send(wire.PreProbe{ProbeToken: tok, From: n1, To: n2, Id: uint32(i)}.Marshal())
+			host.send(wire.PrePong{ProbeToken: tok, From: n2, To: n1, Id: uint32(i)}.Marshal())
+			_, _ = e.side.ConsumePreProbePermit(tok, sid, n1, n2)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 64; i++ {
+			tok, ok := e.side.IssuePreProbePermit(sid, n1, n2, 100)
+			if ok {
+				_, _ = e.side.ConsumePreProbePermit(tok, sid, n1, n2)
+			}
+		}
+	}()
+	wg.Wait()
+}

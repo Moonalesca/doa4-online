@@ -26,6 +26,7 @@ package rooms
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"d4ro/internal/wire"
 	"io"
 	"math"
@@ -55,6 +56,8 @@ const (
 	StatusInviteOnly    uint8 = 8
 	StatusAlreadyInRoom uint8 = 9
 	StatusCooldown      uint8 = 10
+	StatusPingTooHigh   uint8 = 11
+	StatusProbeRequired uint8 = 12
 )
 
 // Invite timings.
@@ -105,12 +108,13 @@ type Config struct {
 
 // Member is a player as the table keeps it.
 type Member struct {
-	Number uint32
-	Xuid   uint64
-	Name   string
-	Build  string
-	Fp     [32]byte
-	HasFp  bool
+	Number   uint32
+	Xuid     uint64
+	Name     string
+	Build    string
+	Fp       [32]byte
+	HasFp    bool
+	ConnType uint8
 }
 
 // RoomMember is a member in a snapshot, with the host flag (MEMBER flags bit 0).
@@ -223,6 +227,7 @@ type room struct {
 	effectiveCap uint8
 	record       []byte
 	qos          []byte
+	maxPingMs    uint16
 	members      []roomEntryMember // when !hostAbsent, members[0] is the host
 	invites      map[uint32]inviteGrant
 	hostAbsent   bool // true after host departs/expires with remaining members
@@ -295,6 +300,7 @@ const (
 	CauseDraw    = "draw"     // status 2: no free token could be drawn
 	CauseNoRoom  = "no_room"  // status 3: unknown sid or claimant not a member
 	CauseHasHost = "has_host" // status 2: room currently has a live host
+	CauseMaxPing = "max_ping" // status 2: invalid rpo_max_ping value in record
 )
 
 // Create makes a room hosted by host. given non-nil (ROOM_CREATE has_token 1)
@@ -308,7 +314,7 @@ func (t *Table) Create(host Member, addrKey string, sid [8]byte, pub, priv uint8
 
 // CreateWhy is Create that also names the cause of a refusal (a Cause*
 // constant; "" on success). The checks run in this order: in_room, total,
-// per_addr, sid, then token or draw.
+// per_addr, sid, max_ping, then token or draw.
 func (t *Table) CreateWhy(host Member, addrKey string, sid [8]byte, pub, priv uint8, given *[16]byte, record, qos []byte) (token [16]byte, status uint8, cause string) {
 	t.mu.Lock()
 	if t.byPlayer[host.Number] != nil {
@@ -327,6 +333,11 @@ func (t *Table) CreateWhy(host Member, addrKey string, sid [8]byte, pub, priv ui
 	if refuse != "" {
 		t.mu.Unlock()
 		return token, StatusRefused, refuse
+	}
+	maxPing, ok := parseMaxPing(record)
+	if !ok {
+		t.mu.Unlock()
+		return token, StatusRefused, CauseMaxPing
 	}
 	if given != nil {
 		if t.byToken[*given] != nil {
@@ -368,8 +379,9 @@ func (t *Table) CreateWhy(host Member, addrKey string, sid [8]byte, pub, priv ui
 		pubSlots:     pubSlots,
 		privSlots:    privSlots,
 		effectiveCap: effectiveCap,
-		record:       clone(record),
+		record:       withMaxPingRecord(record, maxPing),
 		qos:          clone(qos),
+		maxPingMs:    maxPing,
 		members:      []roomEntryMember{{Member: host, slot: hostSlot}},
 		last:         t.now(),
 		seq:          t.seq,
@@ -419,6 +431,24 @@ func (t *Table) Search(asker uint32, build string, max int) []Listing {
 // On success Notify has run before Join returns, and version is the Version of
 // the snapshot it delivered (0 on a refusal).
 func (t *Table) Join(m Member, sid [8]byte) (token [16]byte, status uint8, version uint64) {
+	return t.join(m, sid, nil, false)
+}
+
+// JoinBypass is Join that atomically requires StatusProbeRequired (12) when the
+// room has a maxPingMs cap and m does not hold a valid unexpired invite.
+func (t *Table) JoinBypass(m Member, sid [8]byte) (token [16]byte, status uint8, version uint64) {
+	return t.join(m, sid, nil, true)
+}
+
+// JoinWithToken joins sid when token matches the live room's 128-bit token
+// (constant-time compare), bypassing maxPingMs probing. Because possession of
+// the secret token proves prior room membership, an open private slot may be
+// used when public slots are full.
+func (t *Table) JoinWithToken(m Member, sid [8]byte, token [16]byte) ([16]byte, uint8, uint64) {
+	return t.join(m, sid, &token, false)
+}
+
+func (t *Table) join(m Member, sid [8]byte, withToken *[16]byte, enforceMaxPing bool) (token [16]byte, status uint8, version uint64) {
 	t.mu.Lock()
 	if t.byPlayer[m.Number] != nil {
 		t.mu.Unlock()
@@ -430,6 +460,10 @@ func (t *Table) Join(m Member, sid [8]byte) (token [16]byte, status uint8, versi
 		return token, StatusNoRoom, 0
 	}
 	if m.Build != r.build {
+		t.mu.Unlock()
+		return token, StatusRefused, 0
+	}
+	if withToken != nil && subtle.ConstantTimeCompare(r.token[:], withToken[:]) != 1 {
 		t.mu.Unlock()
 		return token, StatusRefused, 0
 	}
@@ -449,7 +483,28 @@ func (t *Table) Join(m Member, sid [8]byte) (token [16]byte, status uint8, versi
 		}
 	}
 	var slot SlotKind
-	if invited {
+	switch {
+	case withToken != nil:
+		if invited {
+			switch {
+			case r.filledPriv() < int(r.privSlots):
+				slot = SlotPrivate
+			case r.filledPub() < int(r.pubSlots):
+				slot = SlotPublic
+			default:
+				t.mu.Unlock()
+				return token, StatusFull, 0
+			}
+			delete(r.invites, m.Number)
+		} else if r.filledPub() < int(r.pubSlots) {
+			slot = SlotPublic
+		} else if r.filledPriv() < int(r.privSlots) {
+			slot = SlotPrivate
+		} else {
+			t.mu.Unlock()
+			return token, StatusFull, 0
+		}
+	case invited:
 		switch {
 		case r.filledPriv() < int(r.privSlots):
 			slot = SlotPrivate
@@ -460,10 +515,14 @@ func (t *Table) Join(m Member, sid [8]byte) (token [16]byte, status uint8, versi
 			return token, StatusFull, 0
 		}
 		delete(r.invites, m.Number)
-	} else {
+	default:
 		if r.filledPub() >= int(r.pubSlots) {
 			t.mu.Unlock()
 			return token, StatusFull, 0
+		}
+		if enforceMaxPing && r.maxPingMs > 0 {
+			t.mu.Unlock()
+			return token, StatusProbeRequired, 0
 		}
 		slot = SlotPublic
 	}
@@ -473,6 +532,56 @@ func (t *Table) Join(m Member, sid [8]byte) (token [16]byte, status uint8, versi
 	t.mu.Unlock()
 	t.notify(snap)
 	return snap.Token, StatusDone, snap.Version
+}
+
+// ProbeTarget returns the room's maxPingMs cap and active host number for
+// pre-join probing. It returns bypass=true (maxPingMs=0) when the room has no
+// cap, is hostAbsent, or joiner holds a valid unexpired invite.
+func (t *Table) ProbeTarget(sid [8]byte, joiner uint32) (maxPingMs uint16, hostNumber uint32, bypass bool, status uint8) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	r := t.bySid[sid]
+	if r == nil {
+		return 0, 0, false, StatusNoRoom
+	}
+	if r.hostAbsent {
+		return 0, 0, true, StatusDone
+	}
+	hostNumber = r.members[0].Number
+	if r.maxPingMs == 0 || r.hasValidInvite(joiner, t.now()) {
+		return 0, hostNumber, true, StatusDone
+	}
+	return r.maxPingMs, hostNumber, false, StatusDone
+}
+
+// SetConnType updates number's connection type inside its current live room and
+// delivers a new Snapshot if it changed. Returns false when number is not in a
+// room or already had connType.
+func (t *Table) SetConnType(number uint32, connType uint8) bool {
+	t.mu.Lock()
+	r := t.byPlayer[number]
+	if r == nil {
+		t.mu.Unlock()
+		return false
+	}
+	changed := false
+	for i := range r.members {
+		if r.members[i].Number == number {
+			if r.members[i].ConnType != connType {
+				r.members[i].ConnType = connType
+				changed = true
+			}
+			break
+		}
+	}
+	if !changed {
+		t.mu.Unlock()
+		return false
+	}
+	snap := t.changed(r)
+	t.mu.Unlock()
+	t.notify(snap)
+	return true
 }
 
 // Claim promotes an existing member of a host-absent room to host in place,
@@ -522,7 +631,7 @@ func (t *Table) ClaimWhy(claimer Member, addrKey string, sid [8]byte, pub, priv 
 		total = 255
 	}
 	r.total = uint8(total)
-	r.record = clone(record)
+	r.record = withMaxPingRecord(record, r.maxPingMs)
 	r.qos = clone(qos)
 	r.last = t.now()
 	snap := t.changed(r)
@@ -1012,6 +1121,11 @@ func (r *room) liveRecord() []byte {
 	rec["open_public"] = strconv.Itoa(openPub)
 	rec["filled_private"] = strconv.Itoa(fr)
 	rec["open_private"] = strconv.Itoa(openPriv)
+	if r.maxPingMs > 0 {
+		rec[maxPingRecordKey] = strconv.Itoa(int(r.maxPingMs))
+	} else {
+		delete(rec, maxPingRecordKey)
+	}
 	enc, err := wire.EncodeRecord(rec)
 	if err != nil {
 		return clone(r.record)
@@ -1121,6 +1235,72 @@ func verdict(ms []roomEntryMember) uint8 {
 		}
 	}
 	return VerdictSame
+}
+
+const maxPingRecordKey = "rpo_max_ping"
+
+// parseMaxPing reads and validates the canonical rpo_max_ping value from an
+// encoded room record. Non-record raw blobs and records omitting the key map to
+// (0, true). When present, the value must be exactly "0", "50", "100", "150",
+// or "200".
+func parseMaxPing(record []byte) (uint16, bool) {
+	if len(record) == 0 {
+		return 0, true
+	}
+	rec, err := wire.DecodeRecord(record)
+	if err != nil {
+		return 0, true
+	}
+	raw, ok := rec[maxPingRecordKey]
+	if !ok {
+		return 0, true
+	}
+	switch raw {
+	case "0":
+		return 0, true
+	case "50":
+		return 50, true
+	case "100":
+		return 100, true
+	case "150":
+		return 150, true
+	case "200":
+		return 200, true
+	default:
+		return 0, false
+	}
+}
+
+// withMaxPingRecord returns a copy of record with rpo_max_ping set to the
+// canonical string for maxPingMs when > 0, or removed when 0.
+func withMaxPingRecord(record []byte, maxPingMs uint16) []byte {
+	if len(record) == 0 {
+		if maxPingMs == 0 {
+			return clone(record)
+		}
+		enc, err := wire.EncodeRecord(map[string]string{maxPingRecordKey: strconv.Itoa(int(maxPingMs))})
+		if err != nil {
+			return clone(record)
+		}
+		return enc
+	}
+	rec, err := wire.DecodeRecord(record)
+	if err != nil {
+		return clone(record)
+	}
+	if maxPingMs == 0 {
+		if _, exists := rec[maxPingRecordKey]; !exists {
+			return clone(record)
+		}
+		delete(rec, maxPingRecordKey)
+	} else {
+		rec[maxPingRecordKey] = strconv.Itoa(int(maxPingMs))
+	}
+	enc, err := wire.EncodeRecord(rec)
+	if err != nil {
+		return clone(record)
+	}
+	return enc
 }
 
 func clone(b []byte) []byte {
