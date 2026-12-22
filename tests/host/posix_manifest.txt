@@ -150,6 +150,7 @@ rpo_ready | tests/host/rpo_ready_host_test.cpp src/retail/rpo_ready.cpp | -D_GLI
 rpo_rollback | tests/host/rpo_rollback_host_test.cpp src/retail/rpo_rollback.cpp src/rollback/rb_sfx.cpp | -D_GLIBCXX_ASSERTIONS -fsanitize=undefined -fsanitize-trap=undefined
 select_window | tests/host/select_window_host_test.cpp src/doa4_select_window.cpp src/doa4_suits_labels.cpp src/doa4_afs_overlay.cpp | -D_GLIBCXX_ASSERTIONS
 setup_flow | tests/host/setup_flow_host_test.cpp src/doa4_setup_flow.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp |
+spectator_camera_toggle | tests/host/spectator_camera_toggle_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 stage11_headlight | tests/host/stage11_headlight_host_test.cpp |
 stage_seam_weld | tests/host/stage_seam_weld_host_test.cpp src/doa4_stage_seam_weld.cpp | -D_GLIBCXX_ASSERTIONS -fsanitize=undefined -fsanitize-trap=undefined
 stage_tiers | tests/host/stage_tiers_host_test.cpp src/doa4_stage_tiers.cpp | -D_GLIBCXX_ASSERTIONS

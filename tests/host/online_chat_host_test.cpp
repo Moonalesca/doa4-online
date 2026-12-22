@@ -1055,6 +1055,15 @@ void TestOpeningCharSuppressorAndPasteGuard() {
   CHECK(clamped_jp.size() == 63u * 3u);
 }
 
+void TestChatInputOpenFlag() {
+  namespace oc = doa4::online_chat;
+  CHECK(!oc::IsChatInputOpen());
+  oc::SetChatInputOpen(true);
+  CHECK(oc::IsChatInputOpen());
+  oc::SetChatInputOpen(false);
+  CHECK(!oc::IsChatInputOpen());
+}
+
 }  // namespace
 
 int main() {
@@ -1071,6 +1080,7 @@ int main() {
   TestSlurCensorAndBypassDetection();
   TestFightOpponentToastBehavior();
   TestBackDismissAndAlwaysHide();
+  TestChatInputOpenFlag();
   if (g_failures != 0) {
     std::fprintf(stderr, "FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;
