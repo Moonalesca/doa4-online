@@ -245,6 +245,10 @@ static const NotCarried kSdkNotCarried[] = {
     {"native_stencil_value_output", "gpu-backend"},
     {"native_stencil_value_output_d3d12_intel", "gpu-backend"},
     {"non_seamless_cube_map", "gpu-render"},
+    {"pad_calibration_p1", "input"},
+    {"pad_calibration_p2", "input"},
+    {"pad_calibration_p3", "input"},
+    {"pad_calibration_p4", "input"},
     {"pad_fresh_read", "input"},
     {"pad_remap_p1", "input"},
     {"pad_remap_p2", "input"},
@@ -401,7 +405,7 @@ static constexpr size_t kSdkCount = sizeof(kSdkNames) / sizeof(kSdkNames[0]);
 static constexpr size_t kSdkNotCarriedCount = sizeof(kSdkNotCarried) / sizeof(kSdkNotCarried[0]);
 static constexpr size_t kPortNotCarriedCount = sizeof(kPortNotCarried) / sizeof(kPortNotCarried[0]);
 static constexpr size_t kTrustedCount = sizeof(kTrusted) / sizeof(kTrusted[0]);
-static constexpr size_t kSdkTotal = 221;  // the distinct cvar names the SDK's src defines at that commit (+1 Task 8, +1 Task 9, +1 Task 9b, +2 Task 9c, +1 audio_volume, +2 GPU trial diagnostics, +1 gpu_upload_prefetch, +1 pad_fresh_read, +2 Intel depth clear, +1 the SDL window's video_driver, +2 cheap physical protect, +1 constant-alpha blend, +4 pad vibration, +2 submit snapshot, +1 audio_follow_speed, +1 look-around Task 3 xma_trace, +2 unlocked frame rate, +1 force_1x_msaa)
+static constexpr size_t kSdkTotal = 225;  // the distinct cvar names the SDK's src defines at that commit (+1 Task 8, +1 Task 9, +1 Task 9b, +2 Task 9c, +1 audio_volume, +2 GPU trial diagnostics, +1 gpu_upload_prefetch, +1 pad_fresh_read, +2 Intel depth clear, +1 the SDL window's video_driver, +2 cheap physical protect, +1 constant-alpha blend, +4 pad vibration, +2 submit snapshot, +1 audio_follow_speed, +1 look-around Task 3 xma_trace, +2 unlocked frame rate, +1 force_1x_msaa, +4 pad calibration)
 
 // The expected names: the carried list, then the Extras tweak cvars of the tweaks module.
 // The port's own carried settings beyond the tweaks: they change guest memory and are no trust matter (np_handoff.cpp
@@ -2944,7 +2948,8 @@ static std::map<std::string, CvarDef> ScanV13SdkSettings(const std::filesystem::
 // (kRunTimeBindNames): a Hotkeys save made during a session is kept after it (spec Part 1 goal 7).
 static void TestSessionLocalKeys(const std::string& sdk_src, const std::string& port_src) {
   Group("session-local keys: the Controls tab's saves, all not carried");
-  std::vector<std::string> want = {"pad_remap_p1", "pad_remap_p2", "pad_remap_p3", "pad_remap_p4",
+  std::vector<std::string> want = {"pad_calibration_p1", "pad_calibration_p2", "pad_calibration_p3", "pad_calibration_p4",
+                                   "pad_remap_p1", "pad_remap_p2", "pad_remap_p3", "pad_remap_p4",
                                    "pad_vibration_p1", "pad_vibration_p2", "pad_vibration_p3", "pad_vibration_p4",
                                    "mnk_mode", "mnk_user_index"};
   for (const char* k : {"a", "b", "x", "y", "left_shoulder", "right_shoulder", "left_trigger", "right_trigger", "back",
@@ -2952,7 +2957,7 @@ static void TestSessionLocalKeys(const std::string& sdk_src, const std::string& 
                         "lstick_right", "dpad_up", "dpad_down", "dpad_left", "dpad_right"}) {
     want.push_back(std::string("keybind_") + k);
   }
-  CHECK(want.size() == 31);
+  CHECK(want.size() == 35);
   std::set<std::string> carried(kSdkNames, kSdkNames + kSdkCount);
   for (const std::string& n : want) {
     g_ctx = n;
@@ -2978,17 +2983,17 @@ static void TestSessionLocalKeys(const std::string& sdk_src, const std::string& 
   g_ctx.clear();
   // near misses and other menu saves
   for (const char* n : {"resolution_scale", "audio_volume", "audio_follow_speed", "doa4_bust_age", "mnk_sensitivity", "input_backend",
-                        "pad_fresh_read", "pad_remap_p5", "pad_vibration_p0", "keybind_", "keybind_a ", "PAD_REMAP_P1",
+                        "pad_fresh_read", "pad_calibration_p5", "pad_remap_p5", "pad_vibration_p0", "keybind_", "keybind_a ", "PAD_REMAP_P1",
                         "doa4_photo_dir", "swap_post_effect", "bind_doa4_", "bind_doa4_menu ", "BIND_CONSOLE",
                         "bind_", "doa4_fullscreen_last", ""}) {
     g_ctx = n;
     CHECK(!ho::IsSessionLocalKey(n));
   }
   g_ctx.clear();
-  // exactly 31 among every name the census knows, all of them in kSdkNotCarried; none of the port's
+  // exactly 35 among every name the census knows, all of them in kSdkNotCarried; none of the port's
   size_t accepted = 0;
   for (const NotCarried& e : kSdkNotCarried) accepted += ho::IsSessionLocalKey(e.name) ? 1 : 0;
-  CHECK(accepted == 31);
+  CHECK(accepted == 35);
   size_t accepted_port = 0;
   for (const char* n : kPortNotCarried) accepted_port += ho::IsSessionLocalKey(n) ? 1 : 0;
   for (const char* n : kPortCarried) accepted_port += ho::IsSessionLocalKey(n) ? 1 : 0;
@@ -3055,13 +3060,13 @@ static void TestSessionLocalKeys(const std::string& sdk_src, const std::string& 
     g_ctx.clear();
     CHECK(found.size() == 14);  // one call site each
   }
-  // the count: 31 among the census and the 14 run-time binds, 45 in all
+  // the count: 35 among the census and the 14 run-time binds, 49 in all
   size_t all = 0;
   for (const NotCarried& e : kSdkNotCarried) all += ho::IsSessionLocalKey(e.name) ? 1 : 0;
   for (const std::string& n : carried) all += ho::IsSessionLocalKey(n) ? 1 : 0;
   all += accepted_port;
   for (const std::string& n : binds) all += ho::IsSessionLocalKey(n) ? 1 : 0;
-  CHECK(all == 45);
+  CHECK(all == 49);
 }
 
 static void TestSdkNames(const std::string& sdk_src, const std::string& port_src) {
@@ -3112,7 +3117,7 @@ static void TestSdkNames(const std::string& sdk_src, const std::string& port_src
   if (is_v13_sdk) {
     // ReXGlue v0.13.0 SDK: pin total scoped REX_SETTING count and verify every carried name resolves
     // through doa4_sdk.cpp aliases/fallbacks, plus pin the kernel/runtime/title/clock non-carried set.
-    CHECK(scoped_v13.size() == 203);
+    CHECK(scoped_v13.size() == 207);
     for (const std::string& n : carried) {
       g_ctx = n;
       CHECK(sdk.count(n) == 1);

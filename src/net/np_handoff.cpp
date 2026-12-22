@@ -500,9 +500,10 @@ std::string Unpack(std::span<const uint8_t> bytes, Handoff* out) {
 const std::vector<std::string>& GuestSettingNames() { return Reg().names; }
 
 bool IsSessionLocalKey(std::string_view name) {
-  // The Controls tab's 31 controller keys, then (hotkeys Task 3) the Hotkeys table's ten run-time binds (RegisterBind's
+  // The Controls tab's 35 controller keys, then (hotkeys Task 3) the Hotkeys table's run-time binds (RegisterBind's
   // cvars; the list in src/doa4_hotkeys.cpp kHotkeys, kept apart here: the host test checks the two agree).
-  static constexpr std::array<std::string_view, 45> kKeys = {
+  static constexpr std::array<std::string_view, 49> kKeys = {
+      "pad_calibration_p1",    "pad_calibration_p2",    "pad_calibration_p3",   "pad_calibration_p4",
       "pad_remap_p1",          "pad_remap_p2",          "pad_remap_p3",         "pad_remap_p4",
       "pad_vibration_p1",      "pad_vibration_p2",      "pad_vibration_p3",     "pad_vibration_p4",
       "mnk_mode",              "mnk_user_index",        "keybind_a",            "keybind_b",
