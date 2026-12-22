@@ -2,14 +2,14 @@
 
 **Date:** 2026-12-22
 **Branch / Worktree:** `feat/online-lobby-ux` (`C:\Users\fsop1\doa4\wt-online-lobby-ux`, branched from `0.4.44` @ `de65ac6e`)
-**Status:** Ready for user approval (builder-checked)
+**Status:** Approved
 
 ## 1. Intent & Why
 
 Players in DOA ONLINE lobbies need better visibility and control over match quality, rules, and spectator controls:
 1. **Connection transparency in matches:** Players want to see whether their opponent (and themselves/partners) are on a **Wired** or **Wi-Fi** connection next to their gamertag while fighting.
 2. **Pre-match rule clarity:** Players readying up in a lobby before character select shouldn't have to dig into the Room Menu -> Room Settings viewer to discover Game Type, Health, Timer, and Rounds; those rules should be visible directly on the ready-up screen using DOA4's own in-game UI.
-3. **Host ping gating:** Lobby creators want a **Max Ping** setting (`Off`, `100`, `150`, `200`, `250 ms`) when creating a lobby so high-latency joiners are blocked from entering and shown a clear reason — measured strictly against the **room creator** (not other players, and not whoever currently holds DOA4's rotating match "crown"), unless the creator has left the lobby.
+3. **Host ping gating:** Lobby creators want a **Max Ping** setting (`Off`, `50`, `100`, `150`, `200 ms`) when creating a lobby so high-latency joiners are blocked from entering and shown a clear reason — measured strictly against the **room creator** (not other players, and not whoever currently holds DOA4's rotating match "crown"), unless the creator has left the lobby.
 4. **Spectator camera icon toggle:** Currently pressing Back (`0x200`) while spectating both toggles the spectator HUD camera icon and opens/closes the chat box; remapping the camera icon toggle to the Kick button (Xbox **B**, `0x20`) removes the conflict.
 
 ## 2. Goals, Non-Goals, and Anti-Goals
@@ -17,7 +17,7 @@ Players in DOA ONLINE lobbies need better visibility and control over match qual
 ### Goals
 - **Feature 1 (Wired / Wi-Fi Fight HUD Icon):** Detect the OS network interface routing to `d4ro-server` (Windows and Linux), share the connection type via `d4ro-server` so all room members (fighters and spectators) know it, and render a crisp Wired or Wi-Fi symbol next to each active fighter's gamertag during online fights.
 - **Feature 2 (Lobby Ready-Up Rules Display):** Render the current lobby's **Game Type** (Game Mode + Single/Tag), **Health**, **Timer**, and **Rounds** on the lobby ready-up screen before character select using DOA4's own native UI primitives, sprites, and localized strings.
-- **Feature 3 (Create Lobby Max Ping + Pre-Join Creator Ping Check):** Add a native **Max Ping** setting (`Off / 100 / 150 / 200 / 250 ms`, default `Off`) to DOA4's Create Lobby form (`UiRoomSettingsPage`), enforce it in `d4ro-server` via a real pre-join two-way UDP ping probe to the room creator (session host), preserve the cap across host migration, allow explicit Friend Invites to bypass the cap, and show a clear native rejection message when a joiner exceeds the cap.
+- **Feature 3 (Create Lobby Max Ping + Pre-Join Creator Ping Check):** Add a native **Max Ping** setting (`Off / 50 / 100 / 150 / 200 ms`, default `Off`) to DOA4's Create Lobby form (`UiRoomSettingsPage`), enforce it in `d4ro-server` via a real pre-join two-way UDP ping probe to the room creator (session host), preserve the cap across host migration, allow explicit Friend Invites to bypass the cap, and show a clear native rejection message when a joiner exceeds the cap.
 - **Feature 4 (Spectator Camera Icon Remap):** Change the spectator HUD camera icon (`0x000201D9`) visibility toggle in `src/doa4_app_hooks.cpp` from Back (`0x200`) to Xbox B / Kick (`0x20`).
 
 ### Non-Goals
@@ -146,21 +146,21 @@ Read live every draw frame (so if the lobby leader edits settings in the room, t
 
 #### Allowed Values & Persistence
 - Pure enum/helpers in `src/retail/rpo_max_ping.h`:
-  - Allowed values: `0` (`Off` / No Limit), `100`, `150`, `200`, `250` (ms).
+  - Allowed values: `0` (`Off` / No Limit), `50`, `100`, `150`, `200` (ms).
   - Default: `0` (`Off`).
   - *(Agent call)*: Persist last pick in `doa4.toml` via cvar `online_create_max_ping` (default `0 = Off`) so hosts who prefer a specific cap don't have to re-select it every time they create a lobby.
 
 #### In-Game Menu Integration (`UiRoomSettingsPage` Only — User Decision 1A)
 - **Create Lobby form (`UiRoomSettingsPage` `0x82E6FDE4`):**
   - Currently has 16 rows (`focusedRow` `0..15`: Create, Avatar, Lobby, Receptionist, TV, Name, Mode, Battle Type, Life, Rounds, Time, Players, Friend Slots, Grade, Language, Flag).
-  - Hook the Create Lobby form's step, navigation, and draw functions (`ui_OnlineMenuStepCallbackB8` / `ui_StepWidgetListEntries` on `0x82E6FDE4`) to add a 17th native row (**"Max Ping"**, cycling `Off`, `100 ms`, `150 ms`, `200 ms`, `250 ms` with Left/Right D-pad/stick and native menu SFX `0xBC`), rendered with DOA4's own native text/panel/arrow primitives and help-bar text (`"Set the maximum ping allowed to join this lobby."`).
+  - Hook the Create Lobby form's step, navigation, and draw functions (`ui_OnlineMenuStepCallbackB8` / `ui_StepWidgetListEntries` on `0x82E6FDE4`) to add a 17th native row (**"Max Ping"**, cycling `Off`, `50 ms`, `100 ms`, `150 ms`, `200 ms` with Left/Right D-pad/stick and native menu SFX `0xBC`), rendered with DOA4's own native text/panel/arrow primitives and help-bar text (`"Set the maximum ping allowed to join this lobby."`).
   - **No in-room editing UI:** `UiRoomSettingsPanel` (`sub_824D1160`) is left untouched (User Decision 1A).
   - *(Optional polish — left to builder)*: Display `Max Ping: N ms` on `UiRoomInfoPage` (`0x82E74018`) when viewing a ping-capped room in the browser.
 
 #### Server Room Model, Creator Tracking & Host Migration (User Decision 2A)
-- Add `maxPingMs uint16` to `rooms.room` (validated on create to `{0, 100, 150, 200, 250}`).
+- Add `maxPingMs uint16` to `rooms.room` (validated on create to `{0, 50, 100, 150, 200}`).
 - **How `maxPingMs` travels on `ROOM_CREATE`:**
-  - Client writes `"rpo_max_ping"` (decimal ASCII `"100"`, `"150"`, `"200"`, `"250"`; omitted when `0`) into `RoomCreate.record` (an existing `rp::meet::Record` key-value map already carried untouched in `RoomCreate`, `RoomList`, and `RoomLookupResult`).
+  - Client writes `"rpo_max_ping"` (decimal ASCII `"50"`, `"100"`, `"150"`, `"200"`; omitted when `0`) into `RoomCreate.record` (an existing `rp::meet::Record` key-value map already carried untouched in `RoomCreate`, `RoomList`, and `RoomLookupResult`).
   - Server parses and validates `"rpo_max_ping"` in `rooms.CreateWhy` (rejecting invalid non-allowed values with `StatusRefused`).
 - **Creator vs. Crown semantics:**
   - In `rooms.Table`, `r.members[0]` is ALWAYS the **session host** (original room creator). DOA4's in-game match crown rotates purely in DOA4's guest roster packet (`0x17`) and **never** changes `r.members[0]`.
