@@ -238,3 +238,6 @@ REXCVAR_DEFINE_STRING(doa4_chat_open_key, "", "DOA4",
                       "Key to open DOA ONLINE match/spectator chat (empty = Auto: Return, or T in Keyboard mode; 'none' = unbound)");
 REXCVAR_DEFINE_STRING(doa4_chat_close_key, "Escape", "DOA4",
                       "Key to close DOA ONLINE match/spectator chat without sending ('none' = unbound)");
+// DOA ONLINE Create Lobby: maximum allowed ping to the lobby creator (rpo_max_ping.h). Host-only, never carried.
+REXCVAR_DEFINE_INT32(online_create_max_ping, 0, "DOA4",
+                     "DOA ONLINE: max ping to lobby creator (0=Off, 50/100/150/200 ms)");
