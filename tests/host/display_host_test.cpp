@@ -513,6 +513,25 @@ static void TestFightConnIconLayout() {
   const DisplayPos d219_full = VirtualToDisplayPos(320.0f, 180.0f, 2560, 1080, false);
   CHECK(Near2(d219_full.x, 640.0f) && Near2(d219_full.y, 270.0f));
 
+  // 21:9 2560x1080 with doa4_ultrawide 2D HUD narrowing (letterbox=false, hud_narrow_x_scale=0.75):
+  // virt_x=295 -> eff_x = 295*0.75 + 640*0.25 = 381.25 -> disp_x = (381.25/1280)*2560 = 762.5; icon stays square (27 px).
+  const DisplayPos d219_uw = VirtualToDisplayPos(295.0f, 102.0f, 2560, 1080, false, 0.75f);
+  CHECK(Near2(d219_uw.x, 762.5f) && Near2(d219_uw.y, 153.0f));
+  const FightConnIconLayout i219_uw = FightConnIconLayoutFor(295.0f, 102.0f, 18.0f, 2560, 1080, false, 0.75f);
+  CHECK(Near2(i219_uw.center_x, 762.5f) && Near2(i219_uw.center_y, 153.0f) && Near2(i219_uw.size, 27.0f));
+  const DisplayPos d219_uw_center = VirtualToDisplayPos(640.0f, 360.0f, 2560, 1080, false, 0.75f);
+  CHECK(Near2(d219_uw_center.x, 1280.0f) && Near2(d219_uw_center.y, 540.0f));
+
+  // 32:9 3840x1080 with doa4_ultrawide 2D HUD narrowing (letterbox=false, hud_narrow_x_scale=0.5):
+  // virt_x=295 -> eff_x = 295*0.5 + 640*0.5 = 467.5 -> disp_x = (467.5/1280)*3840 = 1402.5; icon stays square (27 px).
+  const FightConnIconLayout i329_uw = FightConnIconLayoutFor(295.0f, 102.0f, 18.0f, 3840, 1080, false, 0.5f);
+  CHECK(Near2(i329_uw.center_x, 1402.5f) && Near2(i329_uw.center_y, 153.0f) && Near2(i329_uw.size, 27.0f));
+  const FightConnIconLayout i329_uw_right = FightConnIconLayoutFor(985.0f, 102.0f, 18.0f, 3840, 1080, false, 0.5f);
+  CHECK(Near2(i329_uw_right.center_x, 2437.5f) && Near2(i329_uw_right.center_y, 153.0f) && Near2(i329_uw_right.size, 27.0f));
+  // Invalid non-positive scale falls back safely to 1.0.
+  const DisplayPos d_bad_scale = VirtualToDisplayPos(320.0f, 180.0f, 2560, 1080, false, 0.0f);
+  CHECK(Near2(d_bad_scale.x, 640.0f) && Near2(d_bad_scale.y, 270.0f));
+
   // Small window floor: size never drops below 8 px.
   const FightConnIconLayout tiny = FightConnIconLayoutFor(640.0f, 360.0f, 18.0f, 320, 180, true);
   CHECK(Near2(tiny.size, 8.0f));

@@ -115,15 +115,23 @@ PictureRect PictureRectFor(float display_w, float display_h, bool letterbox) {
   return PictureRect{(display_w - pic_w) * 0.5f, (display_h - pic_h) * 0.5f, pic_w, pic_h};
 }
 
-DisplayPos VirtualToDisplayPos(float virt_x, float virt_y, float display_w, float display_h, bool letterbox) {
+static float ClampHudNarrowXScale(float scale) {
+  if (!std::isfinite(scale) || scale <= 0.0f) return 1.0f;
+  return std::min(scale, 1.0f);
+}
+
+DisplayPos VirtualToDisplayPos(float virt_x, float virt_y, float display_w, float display_h, bool letterbox,
+                               float hud_narrow_x_scale) {
   const PictureRect pic = PictureRectFor(display_w, display_h, letterbox);
-  return DisplayPos{pic.x + (virt_x / kVirtualWidth) * pic.w, pic.y + (virt_y / kVirtualHeight) * pic.h};
+  const float sx = ClampHudNarrowXScale(hud_narrow_x_scale);
+  const float eff_x = virt_x * sx + (kVirtualWidth * 0.5f) * (1.0f - sx);
+  return DisplayPos{pic.x + (eff_x / kVirtualWidth) * pic.w, pic.y + (virt_y / kVirtualHeight) * pic.h};
 }
 
 FightConnIconLayout FightConnIconLayoutFor(float virt_x, float virt_y, float virt_size, float display_w,
-                                           float display_h, bool letterbox) {
+                                           float display_h, bool letterbox, float hud_narrow_x_scale) {
   const PictureRect pic = PictureRectFor(display_w, display_h, letterbox);
-  const DisplayPos pos{pic.x + (virt_x / kVirtualWidth) * pic.w, pic.y + (virt_y / kVirtualHeight) * pic.h};
+  const DisplayPos pos = VirtualToDisplayPos(virt_x, virt_y, display_w, display_h, letterbox, hud_narrow_x_scale);
   const float size = std::max(8.0f, virt_size * (pic.h / kVirtualHeight));
   return FightConnIconLayout{pos.x, pos.y, size};
 }

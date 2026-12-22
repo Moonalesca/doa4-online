@@ -10,12 +10,15 @@
 // - sub_823A85F8 (recomp.87.cpp:2253): resolves fighter slot via sub_8253EB40 -> room queue (0x833FBF68 + 62 + q*12)
 //   and calls sub_823A8278(xuid, x, y, max_w, 96, flags).
 // - sub_823A8278 (recomp.81.cpp:2328): sets 1280x720 canvas, scales coords by destination canvas (0x8357D0D0,
-//   0x8357D0D4), looks up gamertag in 0x833F81D0, aligns (r6 = 96 -> center-aligned), and calls sub_823BB568 twice
-//   (prefix/gamertag run 1 at f28 with width f29-f31; suffix run 2 at f28+f30-f31 with width f31, so
-//   run2.x + run2.w == f28 + f30 == exact right edge).
+//   0x8357D0D4), looks up gamertag in 0x833F81D0, masks draw+20 = r6 & 0x3F (0x60 -> 0x20 = bottom-aligned in
+//   sub_823C1A48), hardcodes draw+16 to 0xFFFFFF00/0xFFFFFFFF, and calls sub_823BB568 twice (prefix/gamertag run 1
+//   at f28 with width f29-f31; suffix run 2 at f28+f30-f31 with width f31, so run2.x + run2.w == f28 + f30 == exact
+//   right edge). Actual HUD fade alpha is read inside sub_823BB568 from *(float*)(0x8309A2A8 + 20) and multiplied
+//   onto draw+16's alpha by sub_8238B418.
 //
 // Read-only: never writes guest memory or touches rollback simulation state.
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -45,6 +48,7 @@ namespace {
 constexpr uint32_t kCanvasDestWAddr = 0x8357D0D0u;  // (lis -31912, addi -12080) + 0
 constexpr uint32_t kCanvasDestHAddr = 0x8357D0D4u;  // (lis -31912, addi -12080) + 4
 constexpr uint32_t kIsTagAddr = 0x8303683Au;        // lis -31997, +26682
+constexpr uint32_t kHudFadeAddr = 0x8309A2A8u + 20u;  // kPosition + 20: multiplied onto draw+16 alpha in sub_823BB568
 constexpr float kFightGamertagHeightVirt = 20.0f;
 
 thread_local bool t_in_fight_nameplates = false;
@@ -55,6 +59,8 @@ thread_local float t_call1_x = 0.0f;
 thread_local float t_call1_y = 0.0f;
 thread_local float t_call1_w = 0.0f;
 thread_local uint32_t t_call1_color = 0;
+thread_local uint8_t t_call1_align = 0;
+thread_local float t_call1_fade = 0.0f;
 thread_local float t_call2_x = 0.0f;
 thread_local float t_call2_w = 0.0f;
 thread_local std::array<doa4::rpo::fight_conn_hud::NameplateAnchor, 4> t_plates{};
@@ -127,14 +133,18 @@ REX_HOOK_RAW(sub_823A8278) {
   t_call1_y = 0.0f;
   t_call1_w = 0.0f;
   t_call1_color = 0;
+  t_call1_align = 0;
+  t_call1_fade = 0.0f;
   t_call2_x = 0.0f;
   t_call2_w = 0.0f;
   __imp__sub_823A8278(ctx, base);
   t_capture_gamertag = false;
 
   if (t_text_calls == 0u || xuid == 0u || t_plate_count >= t_plates.size()) return;
-  const uint8_t alpha = static_cast<uint8_t>((t_call1_color >> 24) & 0xFFu);
-  if (alpha == 0u) return;
+  const uint8_t color_alpha = static_cast<uint8_t>((t_call1_color >> 24) & 0xFFu);
+  if (color_alpha == 0u || !std::isfinite(t_call1_fade)) return;
+  const float eff_alpha = (static_cast<float>(color_alpha) / 255.0f) * std::clamp(t_call1_fade, 0.0f, 1.0f);
+  if (eff_alpha <= 0.01f) return;
 
   const uint8_t conn_type = static_cast<uint8_t>(doa4::rpo::live::ConnTypeOfXuid(xuid));
   if (conn_type != hud::kConnWired && conn_type != hud::kConnWifi) return;
@@ -143,8 +153,8 @@ REX_HOOK_RAW(sub_823A8278) {
   const float sy = dest_h > 0u ? (hud::kVirtualHeight / static_cast<float>(dest_h)) : 1.0f;
   const float left_canvas = t_call1_x;
   const float right_canvas = (t_text_calls >= 2u) ? (t_call2_x + t_call2_w) : (t_call1_x + t_call1_w);
-  const float top_canvas = t_call1_y;
-  if (!std::isfinite(left_canvas) || !std::isfinite(right_canvas) || !std::isfinite(top_canvas)) return;
+  const float anchor_y_canvas = t_call1_y;
+  if (!std::isfinite(left_canvas) || !std::isfinite(right_canvas) || !std::isfinite(anchor_y_canvas)) return;
 
   hud::NameplateAnchor anchor;
   anchor.xuid = xuid;
@@ -153,31 +163,37 @@ REX_HOOK_RAW(sub_823A8278) {
   anchor.is_partner = false;
   anchor.left_x = left_canvas * sx;
   anchor.right_x = right_canvas * sx;
-  anchor.top_y = top_canvas * sy;
+  anchor.anchor_y = anchor_y_canvas * sy;
   anchor.text_h = kFightGamertagHeightVirt;
   anchor.icon_size = hud::kDefaultVirtSize;
   anchor.gap = hud::kDefaultIconGap;
   anchor.visible = true;
+  anchor.vert_align = hud::VertAlignFromFlags(t_call1_align);
   t_plates[t_plate_count++] = anchor;
 }
 
 REX_HOOK_RAW(sub_823BB568) {
   if (t_capture_gamertag) {
     const uint32_t draw = ctx.r3.u32;
-    const float x = LoadFloat(base, draw + 8u);
-    const float y = LoadFloat(base, draw + 12u);
-    const uint32_t color = LoadU32(base, draw + 16u);
-    const float w = LoadFloat(base, draw + 24u);
-    if (t_text_calls == 0u) {
-      t_call1_x = x;
-      t_call1_y = y;
-      t_call1_w = w;
-      t_call1_color = color;
-    } else if (t_text_calls == 1u) {
-      t_call2_x = x;
-      t_call2_w = w;
+    if (draw != 0u) {
+      const float x = LoadFloat(base, draw + 8u);
+      const float y = LoadFloat(base, draw + 12u);
+      const uint32_t color = LoadU32(base, draw + 16u);
+      const uint8_t align = base[draw + 20u];
+      const float w = LoadFloat(base, draw + 24u);
+      if (t_text_calls == 0u) {
+        t_call1_x = x;
+        t_call1_y = y;
+        t_call1_w = w;
+        t_call1_color = color;
+        t_call1_align = align;
+        t_call1_fade = LoadFloat(base, kHudFadeAddr);
+      } else if (t_text_calls == 1u) {
+        t_call2_x = x;
+        t_call2_w = w;
+      }
+      ++t_text_calls;
     }
-    ++t_text_calls;
   }
   __imp__sub_823BB568(ctx, base);
 }

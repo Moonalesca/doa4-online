@@ -19,7 +19,7 @@ bool IsKnownConnType(uint8_t conn_type) {
 }
 
 bool AnchorIsFinite(const NameplateAnchor& p) {
-  return std::isfinite(p.left_x) && std::isfinite(p.right_x) && std::isfinite(p.top_y) &&
+  return std::isfinite(p.left_x) && std::isfinite(p.right_x) && std::isfinite(p.anchor_y) &&
          std::isfinite(p.text_h) && std::isfinite(p.gap);
 }
 
@@ -51,7 +51,12 @@ Snapshot ComputeFightConnSlots(const FrameInput& in) {
     const float text_h = std::max(0.0f, p.text_h);
 
     const float raw_cx = (p.side == Side::kLeft) ? (max_x + gap + half) : (min_x - gap - half);
-    const float raw_cy = p.top_y + text_h * 0.5f;
+    float raw_cy = p.anchor_y + text_h * 0.5f;  // top-aligned (0) or fallback, matching sub_823C1A48
+    if (p.vert_align == kVertAlignCenter) {
+      raw_cy = p.anchor_y;
+    } else if (p.vert_align == kVertAlignBottom) {
+      raw_cy = p.anchor_y - text_h * 0.5f;
+    }
 
     SlotIcon icon;
     icon.conn_type = p.conn_type;

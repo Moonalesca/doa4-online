@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
@@ -14,6 +15,7 @@
 
 #include "doa4_display.h"
 #include "doa4_sdk.h"
+#include "doa4_ultrawide.h"
 #include "retail/rpo_fight_conn_hud.h"
 
 namespace doa4 {
@@ -48,12 +50,12 @@ void NetOverlay::ShowFor(std::string text, uint32_t for_ms) { timed_.Show(std::m
 bool NetOverlay::TimedUp() const { return timed_.Up(NowMs()); }
 
 static void DrawFightConnIcon(ImDrawList* dl, const rpo::fight_conn_hud::SlotIcon& slot, float display_w,
-                              float display_h, bool letterbox) {
+                              float display_h, bool letterbox, float hud_narrow_x_scale) {
   namespace hud = rpo::fight_conn_hud;
   if (!slot.visible || (slot.conn_type != hud::kConnWired && slot.conn_type != hud::kConnWifi)) return;
 
-  const display::FightConnIconLayout layout =
-      display::FightConnIconLayoutFor(slot.virt_x, slot.virt_y, slot.virt_size, display_w, display_h, letterbox);
+  const display::FightConnIconLayout layout = display::FightConnIconLayoutFor(
+      slot.virt_x, slot.virt_y, slot.virt_size, display_w, display_h, letterbox, hud_narrow_x_scale);
   const float cx = layout.center_x;
   const float cy = layout.center_y;
   const float s = layout.size;
@@ -290,8 +292,10 @@ void NetOverlay::OnDraw(ImGuiIO& io) {
   if (content.fight_conn_hud.HasVisible()) {
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     const bool letterbox = CachedPresentLetterbox();
+    const float hud_narrow_x_scale =
+        ultrawide::Active() ? std::bit_cast<float>(ultrawide::Values().scale) : 1.0f;
     for (const auto& slot : content.fight_conn_hud.slots) {
-      DrawFightConnIcon(dl, slot, io.DisplaySize.x, io.DisplaySize.y, letterbox);
+      DrawFightConnIcon(dl, slot, io.DisplaySize.x, io.DisplaySize.y, letterbox, hud_narrow_x_scale);
     }
   }
 }

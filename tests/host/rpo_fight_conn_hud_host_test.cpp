@@ -34,7 +34,7 @@ static void TestSingle1v1AndUnknown() {
       .is_partner = false,
       .left_x = 120.0f,
       .right_x = 280.0f,
-      .top_y = 92.0f,
+      .anchor_y = 92.0f,
       .text_h = 20.0f,
       .icon_size = 18.0f,
       .gap = 6.0f,
@@ -47,7 +47,7 @@ static void TestSingle1v1AndUnknown() {
       .is_partner = false,
       .left_x = 1000.0f,
       .right_x = 1160.0f,
-      .top_y = 92.0f,
+      .anchor_y = 92.0f,
       .text_h = 20.0f,
       .icon_size = 18.0f,
       .gap = 6.0f,
@@ -191,9 +191,39 @@ static void TestPublishTtlAndClear() {
   CHECK(Published(2050) == Snapshot{});
 }
 
+static void TestVerticalAlignment() {
+  CHECK(VertAlignFromFlags(0x00u) == kVertAlignTop);
+  CHECK(VertAlignFromFlags(0x10u) == kVertAlignCenter);
+  CHECK(VertAlignFromFlags(0x20u) == kVertAlignBottom);
+  CHECK(VertAlignFromFlags(0x60u & 0x3Fu) == kVertAlignBottom);  // sub_823CC5B8 passes r6=96 -> draw+20=0x20
+
+  FrameInput in;
+  in.online = true;
+  in.in_fight = true;
+  in.plate_count = 1;
+  in.plates[0] = {0x1ull, kConnWired, Side::kLeft, false, 120.0f, 280.0f, 100.0f, 20.0f, 18.0f, 6.0f, true};
+
+  // Top-aligned (0x00): anchor_y is top edge -> center at 100 + 10 = 110.
+  in.plates[0].vert_align = VertAlignFromFlags(0x00u);
+  CHECK(Near(ComputeFightConnSlots(in).slots[0].virt_y, 110.0f));
+
+  // Vertically centered (0x10): anchor_y is center -> center at 100.
+  in.plates[0].vert_align = VertAlignFromFlags(0x10u);
+  CHECK(Near(ComputeFightConnSlots(in).slots[0].virt_y, 100.0f));
+
+  // Bottom-aligned (0x20, as in online fight HUD): anchor_y is bottom edge -> center at 100 - 10 = 90.
+  in.plates[0].vert_align = VertAlignFromFlags(0x20u);
+  CHECK(Near(ComputeFightConnSlots(in).slots[0].virt_y, 90.0f));
+
+  // Unknown alignment mode (0x30 -> 3): falls back to unmodified anchor_y (top-aligned), matching sub_823C1A48.
+  in.plates[0].vert_align = VertAlignFromFlags(0x30u);
+  CHECK(Near(ComputeFightConnSlots(in).slots[0].virt_y, 110.0f));
+}
+
 int main() {
   TestSingle1v1AndUnknown();
   TestTagAndSpectator();
+  TestVerticalAlignment();
   TestGatingAndBounds();
   TestPublishTtlAndClear();
   if (g_failures) {

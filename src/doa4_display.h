@@ -140,9 +140,11 @@ struct FightConnIconLayout {
 };
 
 PictureRect PictureRectFor(float display_w, float display_h, bool letterbox);
-DisplayPos VirtualToDisplayPos(float virt_x, float virt_y, float display_w, float display_h, bool letterbox);
+// hud_narrow_x_scale matches doa4_ultrawide's 2D HUD narrowing (1.0 = 16:9, 0.75 = 21:9, 0.5 = 32:9), centered at x=640.
+DisplayPos VirtualToDisplayPos(float virt_x, float virt_y, float display_w, float display_h, bool letterbox,
+                               float hud_narrow_x_scale = 1.0f);
 FightConnIconLayout FightConnIconLayoutFor(float virt_x, float virt_y, float virt_size, float display_w,
-                                           float display_h, bool letterbox);
+                                           float display_h, bool letterbox, float hud_narrow_x_scale = 1.0f);
 
 // The match box (match-box plan Task 2; NetOverlay): the ping and input delay of an online match, centred above the
 // game's "VERSUS", at the top of the game's picture. Sizes are fractions of the picture's height, so the box keeps its

@@ -47,6 +47,16 @@ enum class Side : uint8_t {
   kRight = 1,
 };
 
+inline constexpr uint8_t kVertAlignTop = 0;
+inline constexpr uint8_t kVertAlignCenter = 1;
+inline constexpr uint8_t kVertAlignBottom = 2;
+
+// Extracts DOA4's vertical alignment mode from draw+20 ((align >> 4) & 3), verified in sub_823C1A48:
+// 0 = top-aligned, 1 = vertically centered, 2 = bottom-aligned.
+inline constexpr uint8_t VertAlignFromFlags(uint8_t align_flags) {
+  return static_cast<uint8_t>((align_flags >> 4) & 0x3u);
+}
+
 struct NameplateAnchor {
   uint64_t xuid = 0;
   uint8_t conn_type = kConnUnknown;
@@ -54,11 +64,12 @@ struct NameplateAnchor {
   bool is_partner = false;
   float left_x = 0.0f;
   float right_x = 0.0f;
-  float top_y = 0.0f;
+  float anchor_y = 0.0f;
   float text_h = 20.0f;
   float icon_size = kDefaultVirtSize;
   float gap = kDefaultIconGap;
   bool visible = false;
+  uint8_t vert_align = kVertAlignTop;
 };
 
 struct FrameInput {
