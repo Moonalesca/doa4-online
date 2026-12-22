@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.43 (2026-12-21)
+
+### Added
+- **Live Frame Data HUD (`Esc -> Game` / `F2`):**
+  - Added a live frame data overlay (`Off` / `Simple` / `Detailed`) displaying startup, active, recovery, total/meaty frames, and hit/block frame advantage with Tekken-style defender state suffixes (`a` airborne, `d` downed, `c` crouching) and move property tags (`PUNISH`, `TRK`, `GB`, `TC`, `TJ`).
+  - Added an optional **3D character frame advantage tint** (blue = plus, red = minus) and a rebindable `F2` cycle hotkey.
+  - Works in offline modes and online rollback matches without affecting netplay determinism.
+- **Controller Stick Calibration, Analog Deadzones, & Trigger Actuation Thresholds (`Esc -> Controls -> Controller`):**
+  - Added per-player-slot (`Player 1`-`Player 4`) **Left and Right analog stick deadzone** sliders (`0%`-`50%`) with smooth circular radial rescaling and live 2D stick previews.
+  - Added two stick recalibration options per player slot: one-click **Re-center sticks** and a guided 2-step **Full stick calibration...** wizard (recommended for worn sticks that drift or don't reach the outer edges; usable with mouse/keyboard or controller).
+  - Added separate **LT and RT actuation threshold** sliders (`0` = Default, `1`-`254` hair-trigger actuation) with live trigger bars, plus a separate **Reset sticks & triggers** button that keeps button remaps intact.
+  - Suppressed analog stick menu navigation while on the **Controls** tab so moving sticks to inspect previews does not move the overlay focus cursor (D-pad, A/B, and LB/RB still navigate).
+
+### Fixed
+- **Crash when loading retail Jann Lee alongside imported prop sidecars (`#73`):** Preserved existing non-zero retail character TPR split entries (such as Jann Lee's `janAA.tpr` part-1 buffer) instead of overwriting them with the smaller 2 MiB prop split.
+- **Legacy global radial stick deadzone sign bug:** Fixed quadrant sign handling in `ApplyRadial` so legacy radial deadzones preserve axis direction across all four quadrants.
+
+### Improved
+- **Performance:** Rebuilt Windows and Linux performance optimization profiles (PGO) for `0.4.43`.
+
 ## 0.4.42 (2026-12-21)
 
 > [!NOTE]
