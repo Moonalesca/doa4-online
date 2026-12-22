@@ -265,6 +265,7 @@ src/doa4_texture_guard_hooks.cpp
     src/retail/rpo_lobby_rules.cpp
     src/retail/rpo_lobby_rules_hooks.cpp
     src/retail/rpo_max_ping.cpp
+    src/retail/rpo_max_ping_hooks.cpp
 )
 
 # The platform parts behind doa4_photo_win.h and doa4_setup_win.h: Windows' own, or SDL3's elsewhere.

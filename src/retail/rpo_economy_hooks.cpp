@@ -95,6 +95,7 @@
 #include "generated/default/dead_or_alive_4_funcs.h"
 #include "rpo_economy.h"
 #include "rpo_live.h"
+#include "rpo_max_ping_hooks.h"
 #include "rpo_promos.h"
 
 REX_EXTERN(__imp__sub_823E95E0);
@@ -910,8 +911,9 @@ REX_HOOK_RAW(sub_824ABF68) {
   }
 }
 
-// 9. Lobby customization commit (sub_824AD8C0).
+// 9. Lobby customization commit / Create Lobby confirm (sub_824AD8C0).
 REX_HOOK_RAW(sub_824AD8C0) {
+  doa4::rpo::max_ping_hooks::OnCreateLobbyConfirm(base);
   __imp__sub_824AD8C0(ctx, base);
   if (doa4::rpo::live::Online()) {
     doa4::rpo::economy_hooks::SyncEquipIfChanged(base);

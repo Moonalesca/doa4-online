@@ -85,4 +85,64 @@ class PreJoinProbePlanner {
 
 std::string FormatPingRefusalMessage(uint16_t measured_rtt_ms, uint16_t max_ping_ms);
 
+// Create Lobby ("UiRoomSettingsPage", 0x82E6FDE4) row-16 ("Max Ping") constants & verified dialog addresses.
+inline constexpr uint32_t kCreateLobbyPageAddr = 0x82E6FDE4u;
+inline constexpr uint32_t kJoinNoticePageAddr = 0x82E7462Cu;            // ui_NoticeDisconnectedShowMessageOnce
+inline constexpr uint32_t kJoinSearchLostNoticePageAddr = 0x82E745F4u;  // ui_NoticeSearchLostRetryStep
+inline constexpr uint32_t kLrApplyMessageToWidgets = 0x824A4484u;       // sub_824A43D8 -> bl sub_823B2578
+inline constexpr uint16_t kCreateConfirmRowIndex = 0;
+inline constexpr uint16_t kCreateFlagRowIndex = 15;
+inline constexpr uint16_t kCreateMaxPingRowIndex = 16;
+inline constexpr uint32_t kCreateMaxPingSfxId = 0xBCu;
+inline constexpr uint32_t kCreateFocusMoveSfxId = 9u;
+inline constexpr const char* kCreateMaxPingLabel = "Max Ping";
+inline constexpr const char* kCreateMaxPingHelpText = "Set the maximum ping allowed to join this lobby.";
+
+struct CreateLobbyMaxPingStepResult {
+  bool handled = false;
+  bool entered_row_16 = false;
+  bool exited_to_flag = false;
+  bool exited_to_create = false;
+  bool value_changed = false;
+  bool cancelled = false;
+  uint32_t sfx_id = 0;
+  uint16_t value_ms = 0;
+
+  bool operator==(const CreateLobbyMaxPingStepResult&) const = default;
+};
+
+// Pure state machine for the 17th row ("Max Ping") appended below row 15 ("Flag") in Create Lobby.
+// Navigation wraps 15 (Flag) <-> 16 (Max Ping) <-> 0 (Create); Left/Right/A on row 16 cycle
+// 0 <-> 50 <-> 100 <-> 150 <-> 200 and request SFX 0xBC; B cancels uncommitted changes.
+class CreateLobbyMaxPingMenuState {
+ public:
+  void Open(int32_t initial_raw_ms);
+  void Reset();
+
+  bool open() const { return open_; }
+  bool row_16_focused() const { return row_16_focused_; }
+  uint16_t value_ms() const { return value_ms_; }
+  uint16_t confirmed_ms() const { return confirmed_ms_; }
+  std::string value_label() const { return FormatMaxPingLabel(value_ms_); }
+
+  CreateLobbyMaxPingStepResult HandleInput(uint8_t native_focused_row, bool up, bool down, bool left, bool right,
+                                           bool confirm_a, bool cancel_b);
+  uint16_t Confirm();
+  void Cancel();
+
+ private:
+  bool open_ = false;
+  bool row_16_focused_ = false;
+  uint16_t value_ms_ = 0;
+  uint16_t confirmed_ms_ = 0;
+};
+
+// Encodes UTF-8 text into null-terminated big-endian UTF-16 bytes (Xbox 360 guest layout).
+// Truncates to at most max_chars UTF-16 code units without splitting a surrogate pair.
+std::vector<uint8_t> EncodeUtf16BeNullTerminated(std::string_view text, size_t max_chars = 255);
+std::vector<uint8_t> FormatPingRefusalUtf16Be(uint16_t measured_rtt_ms, uint16_t max_ping_ms, size_t max_chars = 255);
+
+// Returns true iff a sub_823B2578 call is a DOA ONLINE join-failure dialog that may consume TakePingRefusal().
+bool ShouldSwapJoinRefusalDialog(bool online, uint32_t lr, uint32_t r3, uint32_t r4, uint32_t current_page);
+
 }  // namespace doa4::rpo

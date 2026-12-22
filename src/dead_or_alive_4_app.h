@@ -98,6 +98,7 @@
 #include "doa4_lagtrace.h"
 #include "doa4_age_sync.h"
 #include "doa4_language.h"
+#include "retail/rpo_max_ping_hooks.h"
 #include "doa4_lowmem.h"
 #include "doa4_alpha_colours.h"
 #include "doa4_alpha_select.h"
@@ -2650,6 +2651,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     PollExtrasRequest();
     SaveLanguageChoice();
     SaveAgeChoice();
+    SaveCreateMaxPingChoice();
     PollUpdateNotice();
     PollOnlineNotice();
     PollRetailUpnp();
@@ -2798,6 +2800,23 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     rex::cvar::SetFlagByName("doa4_bust_age_on", "true");
     rex::cvar::SetFlagByName("doa4_bust_age", age_text);
     REXLOG_INFO("[doa4][AGE] saved doa4_bust_age_on = true, doa4_bust_age = {} (game options)", age_text);
+  }
+
+  void SaveCreateMaxPingChoice() {
+    const std::optional<uint16_t> max_ping = doa4::rpo::max_ping_hooks::TakePendingMaxPingSave();
+    if (!max_ping) return;
+    const std::string text = std::to_string(*max_ping);
+    if (!doa4::language::SavesChoices(session_.has_value(), guest_touched_)) {
+      REXLOG_INFO("[doa4][RPO] online_create_max_ping {} not saved (a session process never saves)", text);
+      return;
+    }
+    const std::string error = doa4::SaveTomlKey(ConfigPath(), "online_create_max_ping", text);
+    if (!error.empty()) {
+      REXLOG_WARN("[doa4][RPO] online_create_max_ping {} not saved: {}", text, error);
+      return;
+    }
+    rex::cvar::SetFlagByName("online_create_max_ping", text);
+    REXLOG_INFO("[doa4][RPO] saved online_create_max_ping = {}", text);
   }
 
   void PollExtrasRequest() {

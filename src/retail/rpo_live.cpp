@@ -1462,6 +1462,7 @@ uint32_t BeginJoin(uint64_t sid) {
       h.max_ping_ms = cached_max_ping;
     }
     r.held[t] = std::move(h);
+    r.pending_ping_refusal.reset();
     if (stage != Held::JoinStage::kPlainJoin) SetClaimReady(t, false);
     if (r.sid != sid) {
       r.members.reset();

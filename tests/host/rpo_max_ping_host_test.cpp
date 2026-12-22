@@ -24,15 +24,29 @@ void Check(bool ok, const char* expr, int line) {
 #define CHECK(expr) Check(static_cast<bool>(expr), #expr, __LINE__)
 
 using doa4::rp::meet::Record;
+using doa4::rpo::CreateLobbyMaxPingMenuState;
+using doa4::rpo::CreateLobbyMaxPingStepResult;
+using doa4::rpo::EncodeUtf16BeNullTerminated;
 using doa4::rpo::FormatMaxPingLabel;
 using doa4::rpo::FormatPingRefusalMessage;
+using doa4::rpo::FormatPingRefusalUtf16Be;
 using doa4::rpo::IsAllowedMaxPing;
 using doa4::rpo::kAllowedMaxPings;
+using doa4::rpo::kCreateFocusMoveSfxId;
+using doa4::rpo::kCreateLobbyPageAddr;
+using doa4::rpo::kCreateMaxPingHelpText;
+using doa4::rpo::kCreateMaxPingLabel;
+using doa4::rpo::kCreateMaxPingRowIndex;
+using doa4::rpo::kCreateMaxPingSfxId;
+using doa4::rpo::kJoinNoticePageAddr;
+using doa4::rpo::kJoinSearchLostNoticePageAddr;
+using doa4::rpo::kLrApplyMessageToWidgets;
 using doa4::rpo::kRecordKeyMaxPing;
 using doa4::rpo::PreJoinProbePlanner;
 using doa4::rpo::PreJoinProbeResult;
 using doa4::rpo::ReadRecordMaxPing;
 using doa4::rpo::SanitizeMaxPing;
+using doa4::rpo::ShouldSwapJoinRefusalDialog;
 using doa4::rpo::StepMaxPing;
 using doa4::rpo::WriteRecordMaxPing;
 
@@ -299,6 +313,156 @@ void TestFormatPingRefusalMessage() {
         "Your connection speed doesn't meet the lobby criteria set by the host.");
 }
 
+std::string DecodeUtf16BeAscii(const std::vector<uint8_t>& bytes) {
+  if (bytes.size() < 2 || (bytes.size() % 2) != 0) return "<bad-len>";
+  if (bytes[bytes.size() - 2] != 0 || bytes[bytes.size() - 1] != 0) return "<no-nul>";
+  std::string out;
+  for (size_t i = 0; i + 2 < bytes.size(); i += 2) {
+    const uint16_t u = static_cast<uint16_t>((static_cast<uint16_t>(bytes[i]) << 8) | bytes[i + 1]);
+    CHECK(u != 0);
+    if (u >= 128) return "<non-ascii>";
+    out.push_back(static_cast<char>(u));
+  }
+  return out;
+}
+
+void TestCreateLobbyMaxPingMenuState() {
+  CHECK(kCreateMaxPingRowIndex == 16);
+  CHECK(kCreateMaxPingSfxId == 0xBCu);
+  CHECK(kCreateFocusMoveSfxId == 9u);
+  CHECK(std::string(kCreateMaxPingLabel) == "Max Ping");
+  CHECK(std::string(kCreateMaxPingHelpText) == "Set the maximum ping allowed to join this lobby.");
+
+  CreateLobbyMaxPingMenuState menu;
+  CHECK(!menu.open());
+  CHECK(!menu.row_16_focused());
+  CHECK(!menu.HandleInput(15, false, true, false, false, false, false).handled);
+
+  // Open sanitizes invalid initial value to 0 ("Off").
+  menu.Open(75);
+  CHECK(menu.open());
+  CHECK(!menu.row_16_focused());
+  CHECK(menu.value_ms() == 0);
+  CHECK(menu.confirmed_ms() == 0);
+  CHECK(menu.value_label() == "Off");
+
+  // Unrelated native rows & directions pass through untouched.
+  CHECK(!menu.HandleInput(7, false, true, false, false, false, false).handled);
+  CHECK(!menu.HandleInput(15, true, false, false, false, false, false).handled);
+  CHECK(!menu.HandleInput(15, false, false, true, false, false, false).handled);
+  CHECK(!menu.HandleInput(15, false, false, false, true, false, false).handled);
+  CHECK(!menu.HandleInput(0, false, true, false, false, false, false).handled);
+  CHECK(!menu.HandleInput(0, false, false, true, false, false, false).handled);
+  CHECK(!menu.row_16_focused());
+
+  // 15 (Flag) + Down -> 16 (Max Ping).
+  CreateLobbyMaxPingStepResult r = menu.HandleInput(15, false, true, false, false, false, false);
+  CHECK(r.handled && r.entered_row_16 && !r.exited_to_flag && !r.exited_to_create && !r.value_changed);
+  CHECK(r.sfx_id == kCreateFocusMoveSfxId);
+  CHECK(menu.row_16_focused());
+
+  // Idle frame stays on row 16 without SFX.
+  r = menu.HandleInput(15, false, false, false, false, false, false);
+  CHECK(r.handled && !r.entered_row_16 && !r.exited_to_flag && !r.exited_to_create && !r.value_changed);
+  CHECK(r.sfx_id == 0);
+  CHECK(menu.row_16_focused());
+
+  // Right steps 0 -> 50 -> 100 -> 150 -> 200 -> 0 with SFX 0xBC.
+  for (uint16_t expected : {uint16_t{50}, uint16_t{100}, uint16_t{150}, uint16_t{200}, uint16_t{0}}) {
+    r = menu.HandleInput(15, false, false, false, true, false, false);
+    CHECK(r.handled && r.value_changed && r.sfx_id == 0xBCu && r.value_ms == expected);
+    CHECK(menu.value_ms() == expected);
+  }
+
+  // Left steps 0 -> 200 -> 150 -> 100 -> 50 -> 0 with SFX 0xBC.
+  for (uint16_t expected : {uint16_t{200}, uint16_t{150}, uint16_t{100}, uint16_t{50}, uint16_t{0}}) {
+    r = menu.HandleInput(15, false, false, true, false, false, false);
+    CHECK(r.handled && r.value_changed && r.sfx_id == 0xBCu && r.value_ms == expected);
+    CHECK(menu.value_ms() == expected);
+  }
+
+  // Confirm (A) on row 16 steps +1 with SFX 0xBC.
+  r = menu.HandleInput(15, false, false, false, false, true, false);
+  CHECK(r.handled && r.value_changed && r.sfx_id == 0xBCu && r.value_ms == 50);
+  CHECK(menu.value_label() == "50 ms");
+
+  // 16 + Up -> 15 (Flag).
+  r = menu.HandleInput(15, true, false, false, false, false, false);
+  CHECK(r.handled && r.exited_to_flag && !r.exited_to_create && r.sfx_id == kCreateFocusMoveSfxId);
+  CHECK(!menu.row_16_focused());
+
+  // 15 + Down -> 16, then 16 + Down -> 0 (Create).
+  r = menu.HandleInput(15, false, true, false, false, false, false);
+  CHECK(r.handled && r.entered_row_16 && menu.row_16_focused());
+  r = menu.HandleInput(15, false, true, false, false, false, false);
+  CHECK(r.handled && r.exited_to_create && !r.exited_to_flag && r.sfx_id == kCreateFocusMoveSfxId);
+  CHECK(!menu.row_16_focused());
+
+  // 0 (Create) + Up -> 16 (Max Ping).
+  r = menu.HandleInput(0, true, false, false, false, false, false);
+  CHECK(r.handled && r.entered_row_16 && menu.row_16_focused());
+
+  // Confirm commits value; reopening starts at confirmed value.
+  CHECK(menu.Confirm() == 50);
+  CHECK(!menu.open());
+  CHECK(!menu.row_16_focused());
+  CHECK(menu.confirmed_ms() == 50);
+
+  menu.Open(50);
+  CHECK(menu.HandleInput(0, true, false, false, false, false, false).entered_row_16);
+  CHECK(menu.HandleInput(0, false, false, false, true, false, false).value_ms == 100);
+  // Cancel via B reverts uncommitted value back to 50 ms.
+  r = menu.HandleInput(0, false, false, false, false, false, true);
+  CHECK(r.handled && r.cancelled && r.value_ms == 50);
+  CHECK(!menu.open());
+  CHECK(!menu.row_16_focused());
+  CHECK(menu.value_ms() == 50);
+  CHECK(menu.confirmed_ms() == 50);
+}
+
+void TestUtf16BeEncoderAndRefusalDialog() {
+  const std::vector<uint8_t> empty = EncodeUtf16BeNullTerminated("");
+  CHECK(empty.size() == 2 && empty[0] == 0x00 && empty[1] == 0x00);
+
+  const std::vector<uint8_t> hi = EncodeUtf16BeNullTerminated("Hi!");
+  CHECK(hi.size() == 8);
+  CHECK(hi[0] == 0x00 && hi[1] == 'H');
+  CHECK(hi[2] == 0x00 && hi[3] == 'i');
+  CHECK(hi[4] == 0x00 && hi[5] == '!');
+  CHECK(hi[6] == 0x00 && hi[7] == 0x00);
+
+  // Truncation respects max_chars and never leaves a dangling surrogate pair.
+  const std::vector<uint8_t> trunc_ascii = EncodeUtf16BeNullTerminated("abcdef", 3);
+  CHECK(DecodeUtf16BeAscii(trunc_ascii) == "abc");
+  // U+1F600 (4-byte UTF-8 -> 2 UTF-16BE units: D83D DE00) fits in max_chars=2, skipped if max_chars=1.
+  const std::vector<uint8_t> emoji_skip = EncodeUtf16BeNullTerminated("\xF0\x9F\x98\x80", 1);
+  CHECK(emoji_skip.size() == 2 && emoji_skip[0] == 0x00 && emoji_skip[1] == 0x00);
+  const std::vector<uint8_t> emoji_fit = EncodeUtf16BeNullTerminated("\xF0\x9F\x98\x80", 2);
+  CHECK(emoji_fit.size() == 6);
+  CHECK(emoji_fit[0] == 0xD8 && emoji_fit[1] == 0x3D && emoji_fit[2] == 0xDE && emoji_fit[3] == 0x00);
+  CHECK(emoji_fit[4] == 0x00 && emoji_fit[5] == 0x00);
+
+  // Full ping refusal dialog string + detail line in UTF-16BE.
+  const std::vector<uint8_t> detail = FormatPingRefusalUtf16Be(185, 150);
+  CHECK(DecodeUtf16BeAscii(detail) ==
+        "Your connection speed doesn't meet the lobby criteria set by the host.\n(Your ping: 185 ms / Max: 150 ms)");
+  const std::vector<uint8_t> plain = FormatPingRefusalUtf16Be(0xFFFF, 150);
+  CHECK(DecodeUtf16BeAscii(plain) ==
+        "Your connection speed doesn't meet the lobby criteria set by the host.");
+
+  // Dialog interception gate: only online join-failure pages via sub_824A43D8 (r3=1, r4=20).
+  CHECK(ShouldSwapJoinRefusalDialog(true, kLrApplyMessageToWidgets, 1u, 20u, kJoinNoticePageAddr));
+  CHECK(ShouldSwapJoinRefusalDialog(true, kLrApplyMessageToWidgets, 1u, 20u, kJoinSearchLostNoticePageAddr));
+  CHECK(!ShouldSwapJoinRefusalDialog(false, kLrApplyMessageToWidgets, 1u, 20u, kJoinNoticePageAddr));
+  CHECK(!ShouldSwapJoinRefusalDialog(true, 0x824AAC20u, 1u, 20u, kJoinNoticePageAddr));
+  CHECK(!ShouldSwapJoinRefusalDialog(true, kLrApplyMessageToWidgets, 0u, 1u, kJoinNoticePageAddr));
+  CHECK(!ShouldSwapJoinRefusalDialog(true, kLrApplyMessageToWidgets, 1u, 10u, kJoinNoticePageAddr));
+  CHECK(!ShouldSwapJoinRefusalDialog(true, kLrApplyMessageToWidgets, 1u, 20u, kCreateLobbyPageAddr));
+  CHECK(!ShouldSwapJoinRefusalDialog(true, kLrApplyMessageToWidgets, 1u, 20u, 0x82E6FDA4u));
+  CHECK(!ShouldSwapJoinRefusalDialog(true, kLrApplyMessageToWidgets, 1u, 20u, 0x82E7482Cu));
+  CHECK(!ShouldSwapJoinRefusalDialog(true, kLrApplyMessageToWidgets, 1u, 20u, 0x82E745BCu));
+}
+
 }  // namespace
 
 int main() {
@@ -311,6 +475,8 @@ int main() {
   TestPreJoinProbeDirectWinsOverRelay();
   TestPreJoinProbeTimeoutAndWrap();
   TestFormatPingRefusalMessage();
+  TestCreateLobbyMaxPingMenuState();
+  TestUtf16BeEncoderAndRefusalDialog();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;
