@@ -19,8 +19,8 @@
 //   temporarily and passes focused_row = 0 (off-screen) to sub_823949E8 so rows 13..15 draw dim,
 //   then draws row 16 at (640, 494) using a scratch copy of DAT_8303ED88[15] + sub_82391248,
 //   persistent guest UTF-16BE strings + sub_823BB568, and native arrows via sub_8238B800.
-// - sub_824AD8C0 (already hooked in rpo_economy_hooks.cpp): chains OnCreateLobbyConfirm(base)
-//   before __imp__sub_824AD8C0.
+// - sub_824AD8C0 (already hooked in rpo_economy_hooks.cpp): chains OnCreateLobbyConfirmBegin(base)
+//   before __imp__sub_824AD8C0 and OnCreateLobbyConfirmEnd(accepted) after.
 // - sub_823B2578 (already hooked in rp_board_ui_hooks.cpp): chains MaybeSwapJoinRefusalDialog(ctx, base).
 //   Dialog message r6 is copied immediately by sub_823B2578 into 0x831A5998 (0x200 bytes max);
 //   we still store UTF-16BE text in a persistent SystemHeapAlloc(512) buffer for safe lifetime.
@@ -38,7 +38,6 @@
 #include <cstring>
 #include <mutex>
 #include <optional>
-#include <string>
 #include <string_view>
 #include <vector>
 
@@ -76,8 +75,9 @@ constexpr uint32_t kPagePadTimerOff = 0x30u;
 
 constexpr uint32_t kCreateItemAddr = 0x83404DBCu;
 constexpr uint32_t kFlagItemAddr = 0x82E6FB00u;
-constexpr uint32_t kHelpWidgetAAddr = 0x82E6FB4Cu;
-constexpr uint32_t kHelpWidgetBAddr = 0x82E6FB50u;
+// sub_824A6090 loads widgetA (r6) from 0x82E6FB34+28 (0x82E6FB50) and widgetB (r7) from +24 (0x82E6FB4C).
+constexpr uint32_t kHelpWidgetAAddr = 0x82E6FB50u;
+constexpr uint32_t kHelpWidgetBAddr = 0x82E6FB4Cu;
 constexpr uint32_t kCancelSfxId = 5u;  // cue field of kBtnDescB (0x821B7460)
 
 // Option picker list widget (0x8303ED50) initialized by sub_82393A88.
@@ -100,6 +100,7 @@ constexpr int16_t kPickerBotIdxBottom = 16;
 constexpr int16_t kPickerWidth = 533;            // 0x215
 constexpr int16_t kRowCenterX = 640;
 constexpr int16_t kRowCenterY = 494;
+constexpr int16_t kUpArrowY = 105;               // DAT_8303ED84 (115) - 10 (matches sub_823949E8)
 constexpr int16_t kDownArrowY = 590;             // DAT_8303ED86 (580) + 10
 constexpr int16_t kSideArrowOffsetX = 258;       // (533 / 2) - 8 = 258 (matches sub_82393188)
 
@@ -346,6 +347,7 @@ void DrawRow16Focused(PPCContext& ctx, uint8_t* base, uint32_t sp, uint16_t valu
   DrawText(ctx, base, sp, ValueLabelGuestPtr(value_ms), static_cast<float>(kRowCenterX),
            static_cast<float>(kRowCenterY + 14), 360.0f, 1.0f, white);
 
+  DrawArrow(ctx, base, sp, kRowCenterX, kUpArrowY, 2u, 16u, 0u, fade);
   DrawArrow(ctx, base, sp, static_cast<int16_t>(kRowCenterX - kSideArrowOffsetX), kRowCenterY, 1u,
             static_cast<uint32_t>(kPickerWidth), 3u, fade);
   DrawArrow(ctx, base, sp, static_cast<int16_t>(kRowCenterX + kSideArrowOffsetX), kRowCenterY, 1u,
@@ -356,11 +358,22 @@ void DrawRow16Focused(PPCContext& ctx, uint8_t* base, uint32_t sp, uint16_t valu
 
 namespace doa4::rpo::max_ping_hooks {
 
-void OnCreateLobbyConfirm(uint8_t* base) {
-  if (!base || !live::Online()) return;
-  if (!doa4::sdk::IsGuestMapped(kCurrentMenuPageAddr, 4u, false)) return;
-  if (LoadU32(base, kCurrentMenuPageAddr) != kCreateLobbyPageAddr) return;
+bool OnCreateLobbyConfirmBegin(uint8_t* base) {
+  if (!base || !live::Online()) return false;
+  if (!doa4::sdk::IsGuestMapped(kCurrentMenuPageAddr, 4u, false)) return false;
+  if (LoadU32(base, kCurrentMenuPageAddr) != kCreateLobbyPageAddr) return false;
 
+  uint16_t ms = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_menu_mu);
+    ms = g_menu.open() ? g_menu.value_ms() : SanitizeMaxPing(REXCVAR_GET(online_create_max_ping));
+  }
+  live::SetCreateMaxPing(ms);
+  return true;
+}
+
+void OnCreateLobbyConfirmEnd(bool accepted) {
+  if (!accepted) return;
   uint16_t ms = 0;
   {
     std::lock_guard<std::mutex> lock(g_menu_mu);
@@ -370,7 +383,7 @@ void OnCreateLobbyConfirm(uint8_t* base) {
     ms = g_menu.Confirm();
   }
   live::SetCreateMaxPing(ms);
-  rex::cvar::SetFlagByName("online_create_max_ping", std::to_string(ms));
+  // Defer rex::cvar::SetFlagByName + SaveTomlKey to UiTick()'s SaveCreateMaxPingChoice() on the UI thread.
   g_pending_save_ms.store(static_cast<int32_t>(ms), std::memory_order_relaxed);
 }
 
@@ -390,21 +403,17 @@ uint32_t MaybeSwapJoinRefusalDialog(PPCContext& ctx, uint8_t* base) {
   rex::kernel::GuestAddressSpace* mem = doa4::sdk::GuestSpace();
   if (!mem) return 0u;
 
-  uint32_t guest_addr = 0u;
-  {
-    std::lock_guard<std::mutex> lock(g_refusal_buf_mu);
-    if (g_refusal_guest_addr == 0u) {
-      g_refusal_guest_addr = mem->SystemHeapAlloc(kRefusalBufBytes);
-    }
-    guest_addr = g_refusal_guest_addr;
+  std::lock_guard<std::mutex> lock(g_refusal_buf_mu);
+  if (g_refusal_guest_addr == 0u) {
+    g_refusal_guest_addr = mem->SystemHeapAlloc(kRefusalBufBytes);
   }
-  if (guest_addr == 0u) return 0u;
+  if (g_refusal_guest_addr == 0u) return 0u;
 
-  uint8_t* host = mem->TranslateVirtual<uint8_t*>(guest_addr);
+  uint8_t* host = mem->TranslateVirtual<uint8_t*>(g_refusal_guest_addr);
   if (!host) return 0u;
   DOA4_RB_ANNOUNCE(host, utf16.size());
   std::memcpy(host, utf16.data(), utf16.size());
-  return guest_addr;
+  return g_refusal_guest_addr;
 }
 
 std::optional<uint16_t> TakePendingMaxPingSave() {
@@ -501,10 +510,16 @@ REX_HOOK_RAW(sub_824AC578) {
   }
 
   // Mirror sub_824AC578 preamble: run sub_824A7E50(page) + sub_825370A8(0), skip sub_824ACA18.
+  // Temporarily clear inputEnabled (+0x10) so sub_824A7E50 does not run sub_824A6288 (which would
+  // move focusedItem, overwrite the help bar, and double-play SFX 9).
+  StoreU8(base, doa4::rpo::kCreateLobbyPageAddr + kPageActiveFlagOff, 0u);
   ctx.r1.u32 = sp;
   ctx.r3.u64 = doa4::rpo::kCreateLobbyPageAddr;
   ctx.lr = kStepHookLr;
   sub_824A7E50(ctx, base);
+  if (LoadU32(base, kMenuTransitionAddr) == 0u) {
+    StoreU8(base, doa4::rpo::kCreateLobbyPageAddr + kPageActiveFlagOff, 1u);
+  }
 
   ctx.r1.u32 = sp;
   ctx.r3.u64 = 0u;
@@ -540,6 +555,9 @@ REX_HOOK_RAW(sub_824AC578) {
       PlaySfx(ctx, base, sp, step.sfx_id);
     }
     StoreU32(base, doa4::rpo::kCreateLobbyPageAddr + kPagePadTimerOff, 0u);
+  } else {
+    std::lock_guard<std::mutex> lock(g_menu_mu);
+    g_menu.Cancel();
   }
 
   ctx = saved;

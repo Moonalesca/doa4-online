@@ -913,8 +913,11 @@ REX_HOOK_RAW(sub_824ABF68) {
 
 // 9. Lobby customization commit / Create Lobby confirm (sub_824AD8C0).
 REX_HOOK_RAW(sub_824AD8C0) {
-  doa4::rpo::max_ping_hooks::OnCreateLobbyConfirm(base);
+  const bool on_create_lobby = doa4::rpo::max_ping_hooks::OnCreateLobbyConfirmBegin(base);
   __imp__sub_824AD8C0(ctx, base);
+  if (on_create_lobby) {
+    doa4::rpo::max_ping_hooks::OnCreateLobbyConfirmEnd((ctx.r3.u32 & 0xFFu) != 0u);
+  }
   if (doa4::rpo::live::Online()) {
     doa4::rpo::economy_hooks::SyncEquipIfChanged(base);
   }
