@@ -5,7 +5,7 @@
 //   Called exclusively from sub_8238C9C0 (page record 0x82C7A034, recomp.2.cpp:2123) while UI scale
 //   0x82C68CEC/F0 is set to 1.0f. Runs __imp__sub_8239D4C8 first, then — only when ShouldDrawLobbyRules
 //   is true and page fade alpha > 0.01f — reads the 38-byte UiRoomMatchSettings block at 0x833FBF6C,
-//   decodes it via rpo_lobby_rules::DecodeRoomRules, and renders a compact native panel (sub_824DAD50),
+//   decodes it via rpo_lobby_rules::DecodeRoomRules, and renders a compact native panel (sub_8239F0E8),
 //   localized labels (sub_82388170 / 0x82F575D8..0x82F57618 + sub_823BB568), and sheet-0x0B icons/pips
 //   (sub_823BB340) using a 16-byte-aligned zeroed temporary guest stack frame below ctx.r1.u32.
 //
@@ -29,6 +29,7 @@
 
 extern "C" {
 REX_EXTERN(__imp__sub_8239D4C8);
+REX_EXTERN(__imp__sub_8239DE70);
 }
 
 namespace {
@@ -38,10 +39,12 @@ namespace lr = doa4::rpo::lobby_rules;
 constexpr uint32_t kHookLr = 0x8239D4C8u;
 constexpr uint32_t kScratchBytes = 256u;
 constexpr uint32_t kMinSafeSp = kScratchBytes + 0x1000u;
-// sub_824DAD50 executes `stwu r1,-160(r1)` and reads ARGB from r1+244..247 == caller sp+84..87.
-constexpr uint32_t kPanelArgbOffset = 84u;
+// 16-byte rect [cx, cy, w, h] passed in r4 to sub_8239F0E8 (ui_DrawStyledTextObjectMode1).
+constexpr uint32_t kPanelRectOffset = 80u;
 constexpr uint32_t kDrawStructOffset = 128u;
 constexpr uint32_t kDrawStructBytes = 36u;
+// Sleek dark frosted-glass fill matching DOA4's menu/dialog panels (Create Match / VS bar).
+constexpr uint32_t kPanelFillArgb = 0x90182230u;
 
 uint32_t LoadU32(const uint8_t* base, uint32_t addr) {
   return rex::memory::load_and_swap<uint32_t>(base + addr);
@@ -102,20 +105,23 @@ uint32_t LookupLocalizedString(PPCContext& ctx, uint8_t* base, uint32_t sp, uint
 }
 
 void DrawPanel(PPCContext& ctx, uint8_t* base, uint32_t sp, const lr::RulesCardLayout& lay, float fade) {
-  StoreU32(base, sp + kPanelArgbOffset, 0xFFFFFFFFu);
+  // Use DOA4's native frosted-glass bordered box (sub_8239F0E8 / ui_DrawStyledTextObjectMode1),
+  // matching Create Match boxes and the WINNER STAYS player bar, on layer 1 behind layer-0 content.
+  const uint32_t rect = sp + kPanelRectOffset;
+  StoreFloat(base, rect + 0u, lay.panel_cx);
+  StoreFloat(base, rect + 4u, lay.panel_cy);
+  StoreFloat(base, rect + 8u, lay.panel_w);
+  StoreFloat(base, rect + 12u, lay.panel_h);
   ctx.r1.u32 = sp;
-  ctx.f1.f64 = static_cast<double>(lay.panel_cx);
-  ctx.f2.f64 = static_cast<double>(lay.panel_cy);
-  ctx.f3.f64 = static_cast<double>(lay.panel_w);
-  ctx.f4.f64 = static_cast<double>(lay.panel_h);
-  ctx.f5.f64 = 1.0;
-  ctx.f6.f64 = 1.0;
-  ctx.f7.f64 = static_cast<double>(fade);
-  ctx.f8.f64 = 1.0;
-  ctx.r9.u64 = 80u;
-  ctx.r10.u64 = 1u;
+  ctx.r3.u64 = 0u;
+  ctx.r4.u64 = rect;
+  ctx.r5.u64 = 1u;  // layer 1 (behind layer 0 text & sprites)
+  ctx.r6.u64 = kPanelFillArgb;
+  ctx.f1.f64 = static_cast<double>(fade);
+  ctx.f2.f64 = 1.0;  // crisp white border alpha
+  ctx.f3.f64 = 1.0;  // 1x scale
   ctx.lr = kHookLr;
-  sub_824DAD50(ctx, base);
+  sub_8239F0E8(ctx, base);
 }
 
 void DrawSprite(PPCContext& ctx, uint8_t* base, uint32_t sp, const lr::SpritePlacement& s, uint32_t color) {
@@ -126,7 +132,7 @@ void DrawSprite(PPCContext& ctx, uint8_t* base, uint32_t sp, const lr::SpritePla
   StoreU32(base, draw + 4u, s.sprite_id);
   StoreFloat(base, draw + 12u, s.cx);
   StoreFloat(base, draw + 16u, s.cy);
-  StoreU8(base, draw + 20u, 0u);     // layer 0 (in front of sub_824DAD50 layer 1)
+  StoreU8(base, draw + 20u, 0u);     // layer 0 (in front of sub_8239F0E8 layer 1)
   StoreU8(base, draw + 21u, 0x50u);  // horiz center | vert center (sub_823B9180)
   StoreU8(base, draw + 22u, 0u);
   StoreU8(base, draw + 23u, 0x0Cu);  // flags matching sub_824D2810
@@ -152,7 +158,7 @@ void DrawText(PPCContext& ctx, uint8_t* base, uint32_t sp, uint32_t str_ptr, con
   StoreFloat(base, draw + 12u, t.y);
   StoreU32(base, draw + 16u, color);
   StoreU8(base, draw + 20u, t.align);
-  StoreU8(base, draw + 21u, 0u);     // layer 0 (in front of sub_824DAD50 layer 1)
+  StoreU8(base, draw + 21u, 0u);     // layer 0 (in front of sub_8239F0E8 layer 1)
   StoreU8(base, draw + 22u, 0x21u);  // font 0 / standard flags matching sub_824D2810
   StoreU8(base, draw + 23u, 0x18u);  // visible | fit max_width matching sub_824D2810
   StoreFloat(base, draw + 24u, t.max_width);
@@ -166,19 +172,15 @@ void DrawText(PPCContext& ctx, uint8_t* base, uint32_t sp, uint32_t str_ptr, con
   sub_823BB568(ctx, base);
 }
 
-}  // namespace
-
-REX_HOOK_RAW(sub_8239D4C8) {
-  const float raw_alpha = static_cast<float>(ctx.f1.f64);
-  __imp__sub_8239D4C8(ctx, base);
-
+void MaybeDrawLobbyRulesCard(PPCContext& ctx, uint8_t* base, float raw_alpha) {
   const bool online = doa4::rpo::live::Online();
   const bool in_room = online && doa4::rpo::live::InRoom();
   const bool lobby_active = base[lr::kLobbyActiveFlagAddr] != 0u;
-  const uint8_t lobby_state = base[lr::kLobbyScreenStateAddr];
-  const bool dialog_open =
-      LoadU32(base, lr::kDialogFlagAddr) != 0u || base[lr::kSysKeyboardOpenAddr] != 0u || lobby_state >= 2u;
-  const bool room_menu_open = base[lr::kRoomMenuStateAddr] != 0u || lobby_state == 1u;
+  const bool dialog_open = LoadU32(base, lr::kDialogFlagAddr) != 0u || base[lr::kSysKeyboardOpenAddr] != 0u;
+  // sub_8239D4C8 / sub_8239DE70 only run on the dedicated match ready-up panel pages (0x82C7A034 / 0x82C7A05C),
+  // not in the 3D avatar room scene (0x824B2150); stale 0x830CAC01/0x830CAC05 bytes from opening "Start Game"
+  // in the 3D room menu must not suppress the rules card here.
+  const bool room_menu_open = false;
   const bool settings_panel_open = SettingsPanelOpen(base);
 
   if (!lr::ShouldDrawLobbyRules(online, in_room, lobby_active, dialog_open, room_menu_open, settings_panel_open)) {
@@ -242,4 +244,18 @@ REX_HOOK_RAW(sub_8239D4C8) {
 
   ctx = saved;
   ctx.fpscr.SetCSR(host_csr);
+}
+
+}  // namespace
+
+REX_HOOK_RAW(sub_8239D4C8) {
+  const float raw_alpha = static_cast<float>(ctx.f1.f64);
+  __imp__sub_8239D4C8(ctx, base);
+  MaybeDrawLobbyRulesCard(ctx, base, raw_alpha);
+}
+
+REX_HOOK_RAW(sub_8239DE70) {
+  const float raw_alpha = static_cast<float>(ctx.f1.f64);
+  __imp__sub_8239DE70(ctx, base);
+  MaybeDrawLobbyRulesCard(ctx, base, raw_alpha);
 }

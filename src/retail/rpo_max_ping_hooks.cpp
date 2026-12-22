@@ -15,10 +15,10 @@
 //   Native help bar is updated via sub_824A43D8(0, 1, help_ptr, btnA, btnB) using 0x82E6FB4C/50.
 // - sub_8238BB00 (page record 0x82C79FC0): draws the 0x8303ED50 option picker grid (16 rows,
 //   width 533, height 150, viewport top 115..bottom 580, scroll_y +0x30, top_idx +0x26, bot_idx +0x28).
-//   Row 15 sits at y = 494 when scroll_y = -785; when row 16 is focused, shifts scroll_y by -150
-//   temporarily and passes focused_row = 0 (off-screen) to sub_823949E8 so rows 13..15 draw dim,
-//   then draws row 16 at (640, 494) using a scratch copy of DAT_8303ED88[15] + sub_82391248,
-//   persistent guest UTF-16BE strings + sub_823BB568, and native arrows via sub_8238B800.
+//   Draws rows 0..14 natively (clamping count to 15), then places row 15 ("Flag") in the left
+//   column (x = 350) and row 16 ("Max Ping") in the right column (x = 930) side-by-side on the
+//   bottom row (y = 494 when scroll_y = -785) using a scratch copy of DAT_8303ED88[15] +
+//   sub_82391248, persistent guest UTF-16BE strings + sub_823BB568, and native arrows via sub_8238B800.
 // - sub_824AD8C0 (already hooked in rpo_economy_hooks.cpp): chains OnCreateLobbyConfirmBegin(base)
 //   before __imp__sub_824AD8C0 and OnCreateLobbyConfirmEnd(accepted) after.
 // - sub_823B2578 (already hooked in rp_board_ui_hooks.cpp): chains MaybeSwapJoinRefusalDialog(ctx, base).
@@ -82,6 +82,11 @@ constexpr uint32_t kCancelSfxId = 5u;  // cue field of kBtnDescB (0x821B7460)
 
 // Option picker list widget (0x8303ED50) initialized by sub_82393A88.
 constexpr uint32_t kPickerAddr = 0x8303ED50u;
+constexpr uint32_t kPickerCountOff = 0x00u;       // s16 DAT_8303ED50 (native count = 16)
+constexpr uint32_t kPickerPulseOff = 0x08u;       // f32 DAT_8303ED58 (border/arrow pulse alpha)
+constexpr uint32_t kPickerFocusScaleOff = 0x18u;  // f32 DAT_8303ED68 (focused scale = 1.1f)
+constexpr uint32_t kPickerRowHeightOff = 0x22u;   // s16 DAT_8303ED72 (row step = 150)
+constexpr uint32_t kPickerShowArrowsOff = 0x24u;  // u8  DAT_8303ED74 (side arrows enabled)
 constexpr uint32_t kPickerTopIdxOff = 0x26u;      // s16 DAT_8303ED76
 constexpr uint32_t kPickerBotIdxOff = 0x28u;      // s16 DAT_8303ED78
 constexpr uint32_t kPickerScrollSpeedOff = 0x2Cu; // f32 DAT_8303ED7C
@@ -93,13 +98,13 @@ constexpr uint32_t kPickerWidgetScaleOff = 0x6Cu;
 constexpr uint32_t kPickerWidgetStateOff = 0x84u;
 
 constexpr int16_t kPickerTopScrollY = 115;       // row 0 at top slot (y = 194)
-constexpr int16_t kPickerFlagScrollY = -785;     // row 15 at bottom slot (y = 494)
-constexpr int16_t kPickerRowStepPx = 150;
-constexpr int16_t kPickerTopIdxBottom = 12;
-constexpr int16_t kPickerBotIdxBottom = 16;
+constexpr int16_t kPickerFlagScrollY = -785;     // rows 15 (Flag) & 16 (Max Ping) at bottom slot (y = 494)
+constexpr int16_t kPickerTopIdxBottom = 11;      // visible window rows 11..15 when parked at bottom pair
+constexpr int16_t kPickerBotIdxBottom = 15;
 constexpr int16_t kPickerWidth = 533;            // 0x215
 constexpr int16_t kRowCenterX = 640;
-constexpr int16_t kRowCenterY = 494;
+constexpr int16_t kLeftColX = 350;               // 0x15E (left column: Grade, Flag)
+constexpr int16_t kRightColX = 930;              // 0x3A2 (right column: Language, Max Ping)
 constexpr int16_t kUpArrowY = 105;               // DAT_8303ED84 (115) - 10 (matches sub_823949E8)
 constexpr int16_t kDownArrowY = 590;             // DAT_8303ED86 (580) + 10
 constexpr int16_t kSideArrowOffsetX = 258;       // (533 / 2) - 8 = 258 (matches sub_82393188)
@@ -295,7 +300,7 @@ void DrawArrow(PPCContext& ctx, uint8_t* base, uint32_t sp, int16_t x, int16_t y
 }
 
 void DrawText(PPCContext& ctx, uint8_t* base, uint32_t sp, uint32_t str_ptr, float x, float y, float max_width,
-              float scale, uint32_t color) {
+              float scale, uint32_t color, uint8_t layer) {
   if (str_ptr == 0u) return;
   const uint32_t draw = sp + kDrawStructOffset;
   ZeroGuest(base, draw, kDrawStructBytes);
@@ -306,7 +311,7 @@ void DrawText(PPCContext& ctx, uint8_t* base, uint32_t sp, uint32_t str_ptr, flo
   StoreFloat(base, draw + 12u, y);
   StoreU32(base, draw + 16u, color);
   StoreU8(base, draw + 20u, 0x50u);  // center horizontal | center vertical
-  StoreU8(base, draw + 21u, 0u);     // layer 0 (in front of row background)
+  StoreU8(base, draw + 21u, layer);  // layer 0 (focused) or 2 (dim, in front of layer-3 bg)
   StoreU8(base, draw + 22u, 0x21u);  // font 0 matching sub_823913A8 / sub_824D2810
   StoreU8(base, draw + 23u, 0x18u);  // visible | fit max_width
   StoreFloat(base, draw + 24u, max_width);
@@ -320,38 +325,150 @@ void DrawText(PPCContext& ctx, uint8_t* base, uint32_t sp, uint32_t str_ptr, flo
   sub_823BB568(ctx, base);
 }
 
-void DrawRow16Focused(PPCContext& ctx, uint8_t* base, uint32_t sp, uint16_t value_ms, float fade) {
+float QueryRowFade(PPCContext& ctx, uint8_t* base, uint32_t sp, int16_t row_y) {
+  ctx.r1.u32 = sp;
+  ctx.r3.u64 = kPickerAddr;
+  ctx.r4.s64 = row_y;
+  ctx.lr = kHookLr;
+  sub_82394940(ctx, base);
+  const float f = static_cast<float>(ctx.f1.f64);
+  return std::isfinite(f) ? std::clamp(f, 0.0f, 1.0f) : 0.0f;
+}
+
+// Draws row 15 ("Flag") in the left column (x = 350, matching Grade above it) using DOA4's exact
+// sub_823949E8 call sequence so Flag and Max Ping sit side-by-side on the bottom row.
+void DrawFlagRowAtLeft(PPCContext& ctx, uint8_t* base, uint32_t sp, int16_t row_y, bool focused, float page_fade,
+                       float row_fade, float pulse_alpha, float focus_scale, bool show_arrows) {
+  const uint32_t flag_widget = LoadU32(base, kPickerAddr + kPickerWidgetsOff + 15u * 4u);
+  if (flag_widget == 0u || !doa4::sdk::IsGuestMapped(flag_widget, kPickerWidgetBytes, false)) return;
+
+  const uint32_t layer = focused ? 2u : 3u;
+  const float scale = focused ? focus_scale : 1.0f;
+  const float text_fade = row_fade * page_fade;
+  const float item_fade = focused ? text_fade : (text_fade * 0.5f);
+  const float bg_fade = focused ? (row_fade * pulse_alpha) : row_fade;
+
+  StoreU32(base, flag_widget + kPickerWidgetStateOff, focused ? 0u : 1u);
+
+  // 1. Row background box
+  ctx.r1.u32 = sp;
+  ctx.r3.u64 = flag_widget;
+  ctx.r4.s64 = kLeftColX;
+  ctx.r5.s64 = row_y;
+  ctx.r6.u64 = layer;
+  ctx.f1.f64 = static_cast<double>(bg_fade);
+  ctx.f2.f64 = 1.0;
+  ctx.f3.f64 = static_cast<double>(scale);
+  ctx.lr = kHookLr;
+  sub_82391248(ctx, base);
+
+  // 2. "Flag" header text
+  ctx.r1.u32 = sp;
+  ctx.r3.u64 = flag_widget;
+  ctx.r4.s64 = kLeftColX;
+  ctx.r5.s64 = row_y;
+  ctx.r6.u64 = layer;
+  ctx.f1.f64 = static_cast<double>(text_fade);
+  ctx.f2.f64 = static_cast<double>(scale);
+  ctx.f3.f64 = static_cast<double>(scale);
+  ctx.lr = kHookLr;
+  sub_823913A8(ctx, base);
+
+  // 3. Flag sprite carousel via sub_82394250 + sub_82392528
+  ctx.r1.u32 = sp;
+  ctx.r3.u64 = kPickerAddr;
+  ctx.r4.s64 = 15;
+  ctx.lr = kHookLr;
+  sub_82394250(ctx, base);
+  const int16_t flag_val = static_cast<int16_t>(ctx.r3.s16);
+
+  ctx.r1.u32 = sp;
+  ctx.r3.u64 = flag_widget;
+  ctx.r4.s64 = flag_val;
+  ctx.r5.s64 = kLeftColX;
+  ctx.r6.s64 = row_y;
+  ctx.r7.u64 = layer;
+  ctx.r10.u64 = focused ? 1u : 0u;
+  ctx.f1.f64 = static_cast<double>(item_fade);
+  ctx.f2.f64 = static_cast<double>(scale);
+  ctx.lr = kHookLr;
+  sub_82392528(ctx, base);
+
+  // 4. Country name description ("United States", etc.)
+  ctx.r1.u32 = sp;
+  ctx.r3.u64 = flag_widget;
+  ctx.r4.s64 = flag_val;
+  ctx.r5.s64 = kLeftColX;
+  ctx.r6.s64 = row_y;
+  ctx.r7.u64 = layer;
+  ctx.f1.f64 = static_cast<double>(item_fade);
+  ctx.f2.f64 = static_cast<double>(scale);
+  ctx.lr = kHookLr;
+  sub_823916A0(ctx, base);
+
+  // 5. Left/Right side arrows when Flag is focused
+  if (focused && show_arrows) {
+    ctx.r1.u32 = sp;
+    ctx.r3.u64 = flag_widget;
+    ctx.r4.s64 = kLeftColX;
+    ctx.r5.s64 = row_y;
+    ctx.r6.u64 = 2u;
+    ctx.r7.u64 = static_cast<uint64_t>(static_cast<uint16_t>(row_y));
+    ctx.r8.u64 = 0u;
+    ctx.f1.f64 = static_cast<double>(text_fade * pulse_alpha);
+    ctx.lr = kHookLr;
+    sub_82393188(ctx, base);
+  }
+}
+
+// Draws row 16 ("Max Ping") in the right column (x = 930, matching Language above it) on the same
+// row as Flag, either focused (bright + side arrows) or dim/unfocused.
+void DrawRow16AtRight(PPCContext& ctx, uint8_t* base, uint32_t sp, int16_t row_y, bool focused, uint16_t value_ms,
+                      float page_fade, float row_fade, float pulse_alpha, float focus_scale) {
+  const uint32_t layer = focused ? 2u : 3u;
+  const float scale = focused ? focus_scale : 1.0f;
+  const float text_fade = row_fade * page_fade;
+  const float item_fade = focused ? text_fade : (text_fade * 0.5f);
+  const float bg_fade = focused ? (row_fade * pulse_alpha) : row_fade;
+
   const uint32_t template_widget = LoadU32(base, kPickerAddr + kPickerWidgetsOff + 15u * 4u);
   if (template_widget != 0u && doa4::sdk::IsGuestMapped(template_widget, kPickerWidgetBytes, false)) {
     const uint32_t copy_addr = sp + kWidgetCopyOffset;
     CopyGuest(base, copy_addr, base + template_widget, kPickerWidgetBytes);
     StoreFloat(base, copy_addr + kPickerWidgetScaleOff, 1.0f);
-    StoreU32(base, copy_addr + kPickerWidgetStateOff, 0u);  // focused bright white
+    StoreU32(base, copy_addr + kPickerWidgetStateOff, focused ? 0u : 1u);
 
     ctx.r1.u32 = sp;
     ctx.r3.u64 = copy_addr;
-    ctx.r4.s64 = kRowCenterX;
-    ctx.r5.s64 = kRowCenterY;
-    ctx.r6.u64 = 2u;
-    ctx.f1.f64 = static_cast<double>(fade);
+    ctx.r4.s64 = kRightColX;
+    ctx.r5.s64 = row_y;
+    ctx.r6.u64 = layer;
+    ctx.f1.f64 = static_cast<double>(bg_fade);
     ctx.f2.f64 = 1.0;
-    ctx.f3.f64 = 1.1;
+    ctx.f3.f64 = static_cast<double>(scale);
     ctx.lr = kHookLr;
     sub_82391248(ctx, base);
   }
 
-  const uint8_t alpha = static_cast<uint8_t>(std::lround(fade * 255.0f));
-  const uint32_t white = (static_cast<uint32_t>(alpha) << 24) | 0x00FFFFFFu;
-  DrawText(ctx, base, sp, LabelGuestPtr(), static_cast<float>(kRowCenterX), static_cast<float>(kRowCenterY - 26),
-           420.0f, 0.85f, white);
-  DrawText(ctx, base, sp, ValueLabelGuestPtr(value_ms), static_cast<float>(kRowCenterX),
-           static_cast<float>(kRowCenterY + 14), 360.0f, 1.0f, white);
+  const uint8_t label_alpha = static_cast<uint8_t>(std::lround(std::clamp(text_fade, 0.0f, 1.0f) * 255.0f));
+  const uint8_t val_alpha = static_cast<uint8_t>(std::lround(std::clamp(item_fade, 0.0f, 1.0f) * 255.0f));
+  const uint32_t label_color =
+      (static_cast<uint32_t>(label_alpha) << 24) | (focused ? 0x00FFFFFFu : 0x00BBBBBBu);
+  const uint32_t val_color = (static_cast<uint32_t>(val_alpha) << 24) | 0x00FFFFFFu;
+  const uint8_t text_layer = focused ? 0u : 2u;
 
-  DrawArrow(ctx, base, sp, kRowCenterX, kUpArrowY, 2u, 16u, 0u, fade);
-  DrawArrow(ctx, base, sp, static_cast<int16_t>(kRowCenterX - kSideArrowOffsetX), kRowCenterY, 1u,
-            static_cast<uint32_t>(kPickerWidth), 3u, fade);
-  DrawArrow(ctx, base, sp, static_cast<int16_t>(kRowCenterX + kSideArrowOffsetX), kRowCenterY, 1u,
-            static_cast<uint32_t>(kPickerWidth), 2u, fade);
+  DrawText(ctx, base, sp, LabelGuestPtr(), static_cast<float>(kRightColX), static_cast<float>(row_y - 26), 420.0f,
+           focused ? 0.85f : 0.80f, label_color, text_layer);
+  DrawText(ctx, base, sp, ValueLabelGuestPtr(value_ms), static_cast<float>(kRightColX), static_cast<float>(row_y + 14),
+           360.0f, focused ? 1.0f : 0.92f, val_color, text_layer);
+
+  if (focused) {
+    const float arrow_fade = text_fade * pulse_alpha;
+    DrawArrow(ctx, base, sp, static_cast<int16_t>(kRightColX - kSideArrowOffsetX), row_y, 1u,
+              static_cast<uint32_t>(kPickerWidth), 3u, arrow_fade);
+    DrawArrow(ctx, base, sp, static_cast<int16_t>(kRightColX + kSideArrowOffsetX), row_y, 1u,
+              static_cast<uint32_t>(kPickerWidth), 2u, arrow_fade);
+  }
 }
 
 }  // namespace
@@ -565,8 +682,16 @@ REX_HOOK_RAW(sub_824AC578) {
 }
 
 // Create Lobby option picker draw (strictly gated on active page == 0x82E6FDE4).
+// Renders rows 0..14 natively, then places row 15 ("Flag") in the left column (x = 350) and
+// row 16 ("Max Ping") in the right column (x = 930) side-by-side on the bottom row.
 REX_HOOK_RAW(sub_8238BB00) {
   if (!doa4::rpo::live::Online() || LoadU32(base, kCurrentMenuPageAddr) != doa4::rpo::kCreateLobbyPageAddr) {
+    __imp__sub_8238BB00(ctx, base);
+    return;
+  }
+
+  const uint32_t caller_sp = ctx.r1.u32;
+  if (caller_sp < kMinSafeSp) {
     __imp__sub_8238BB00(ctx, base);
     return;
   }
@@ -584,52 +709,22 @@ REX_HOOK_RAW(sub_8238BB00) {
                              ? LoadFloat(base, fade_obj + 16u)
                              : 1.0f;
   const float fade = std::isfinite(raw_fade) ? std::clamp(raw_fade, 0.0f, 1.0f) : 0.0f;
-  const uint32_t caller_sp = ctx.r1.u32;
-
-  if (!row16_focused) {
-    __imp__sub_8238BB00(ctx, base);
-    // Show down arrow when row 15 (Flag) is visible at the bottom so row 16 ("Max Ping") is discoverable.
-    if (fade > 0.01f && caller_sp >= kMinSafeSp &&
-        LoadU8(base, doa4::rpo::kCreateLobbyPageAddr + kPageFocusedRowOff) ==
-            static_cast<uint8_t>(doa4::rpo::kCreateFlagRowIndex)) {
-      const uint32_t orig_w = LoadU32(base, kCanvasVirtWAddr);
-      const uint32_t orig_h = LoadU32(base, kCanvasVirtHAddr);
-      const uint32_t host_csr = ctx.fpscr.GetCSR();
-      const PPCContext saved = ctx;
-      const uint32_t sp = (caller_sp - kScratchBytes) & ~15u;
-      ZeroGuest(base, sp, kScratchBytes);
-      StoreFloat(base, kUiScaleXAddr, 1.0f);
-      StoreFloat(base, kUiScaleYAddr, 1.0f);
-      SetVirtualCanvas(ctx, base, sp, kVirtualWidth, kVirtualHeight);
-      DrawArrow(ctx, base, sp, kRowCenterX, kDownArrowY, 2u, 16u, 1u, fade);
-      if (orig_w != 0u && orig_h != 0u) {
-        SetVirtualCanvas(ctx, base, sp, orig_w, orig_h);
-      }
-      StoreFloat(base, kUiScaleXAddr, 0.5f);
-      StoreFloat(base, kUiScaleYAddr, 0.5f);
-      ctx = saved;
-      ctx.fpscr.SetCSR(host_csr);
-    }
-    return;
-  }
-
-  if (caller_sp < kMinSafeSp) {
-    __imp__sub_8238BB00(ctx, base);
-    return;
-  }
+  const uint8_t native_row = LoadU8(base, doa4::rpo::kCreateLobbyPageAddr + kPageFocusedRowOff);
+  const bool bottom_pair_focused = row16_focused || (native_row == static_cast<uint8_t>(doa4::rpo::kCreateFlagRowIndex));
 
   const uint32_t orig_w = LoadU32(base, kCanvasVirtWAddr);
   const uint32_t orig_h = LoadU32(base, kCanvasVirtHAddr);
-
   const uint32_t host_csr = ctx.fpscr.GetCSR();
   const PPCContext saved = ctx;
   const uint32_t sp = (caller_sp - kScratchBytes) & ~15u;
   ZeroGuest(base, sp, kScratchBytes);
 
-  // Step widget eases with native row 15 so scroll_y stays parked at -785 (no jump to row 0).
+  // Step scroll easing and cursor pulse natively (using row 15 when row 16 is focused so scroll_y
+  // stays parked at -785 with both Flag and Max Ping centered on the bottom row).
+  const uint32_t step_row = row16_focused ? doa4::rpo::kCreateFlagRowIndex : static_cast<uint32_t>(native_row);
   ctx.r1.u32 = sp;
   ctx.r3.u64 = kPickerAddr;
-  ctx.r4.u64 = doa4::rpo::kCreateFlagRowIndex;
+  ctx.r4.u64 = step_row;
   ctx.lr = kHookLr;
   sub_82394808(ctx, base);
 
@@ -637,29 +732,52 @@ REX_HOOK_RAW(sub_8238BB00) {
   StoreFloat(base, kUiScaleYAddr, 1.0f);
   SetVirtualCanvas(ctx, base, sp, kVirtualWidth, kVirtualHeight);
 
-  // Temporarily shift rows 0..15 up by one row and pass focused_row = 0 (off-screen at y = -856)
-  // so rows 13, 14, and 15 all draw dim and unfocused while row 16 occupies the bottom slot (y = 494).
-  // Capture scroll state AFTER sub_82394808 so any in-flight easing step is preserved on restore.
-  const int16_t cur_scroll_y = LoadS16(base, kPickerAddr + kPickerScrollYOff);
-  const int16_t cur_top_idx = LoadS16(base, kPickerAddr + kPickerTopIdxOff);
-  const int16_t cur_bot_idx = LoadS16(base, kPickerAddr + kPickerBotIdxOff);
-  StoreS16(base, kPickerAddr + kPickerScrollYOff, static_cast<int16_t>(cur_scroll_y - kPickerRowStepPx));
-  StoreS16(base, kPickerAddr + kPickerTopIdxOff, kPickerTopIdxBottom);
-  StoreS16(base, kPickerAddr + kPickerBotIdxOff, kPickerBotIdxBottom);
+  // Capture live picker parameters after sub_82394808 and before sub_823949E8 clears show_arrows.
+  const int16_t orig_count = LoadS16(base, kPickerAddr + kPickerCountOff);
+  const int16_t row_h = LoadS16(base, kPickerAddr + kPickerRowHeightOff);
+  const int16_t scroll_y = LoadS16(base, kPickerAddr + kPickerScrollYOff);
+  const int16_t top_idx = LoadS16(base, kPickerAddr + kPickerTopIdxOff);
+  const int16_t bot_idx = LoadS16(base, kPickerAddr + kPickerBotIdxOff);
+  const bool show_arrows = LoadU8(base, kPickerAddr + kPickerShowArrowsOff) != 0u;
+  const float raw_pulse = LoadFloat(base, kPickerAddr + kPickerPulseOff);
+  const float pulse_alpha = std::isfinite(raw_pulse) ? std::clamp(raw_pulse, 0.0f, 1.0f) : 1.0f;
+  const float raw_focus_scale = LoadFloat(base, kPickerAddr + kPickerFocusScaleOff);
+  const float focus_scale =
+      (std::isfinite(raw_focus_scale) && raw_focus_scale > 0.5f && raw_focus_scale < 2.0f) ? raw_focus_scale : 1.1f;
+
+  // Render rows 0..14 natively without drawing row 15 centered at x = 640.
+  const int16_t clipped_count = (orig_count > 15) ? int16_t{15} : orig_count;
+  StoreS16(base, kPickerAddr + kPickerCountOff, clipped_count);
 
   ctx.r1.u32 = sp;
   ctx.r3.u64 = kPickerAddr;
-  ctx.r4.u64 = 0u;
+  ctx.r4.u64 = bottom_pair_focused ? 0u : static_cast<uint64_t>(native_row);
   ctx.r5.u64 = fade_obj;
   ctx.lr = kHookLr;
   sub_823949E8(ctx, base);
 
-  StoreS16(base, kPickerAddr + kPickerScrollYOff, cur_scroll_y);
-  StoreS16(base, kPickerAddr + kPickerTopIdxOff, cur_top_idx);
-  StoreS16(base, kPickerAddr + kPickerBotIdxOff, cur_bot_idx);
+  StoreS16(base, kPickerAddr + kPickerCountOff, orig_count);
 
-  if (fade > 0.01f) {
-    DrawRow16Focused(ctx, base, sp, value_ms, fade);
+  if (fade > 0.01f && orig_count >= 16) {
+    const int16_t row15_y = static_cast<int16_t>((row_h / 2) + 8 * row_h + scroll_y + 4);
+    const float row15_fade = QueryRowFade(ctx, base, sp, row15_y);
+
+    if (row15_fade * fade > 0.01f) {
+      const bool flag_focused = !row16_focused && (native_row == static_cast<uint8_t>(doa4::rpo::kCreateFlagRowIndex));
+      DrawFlagRowAtLeft(ctx, base, sp, row15_y, flag_focused, fade, row15_fade, pulse_alpha, focus_scale, show_arrows);
+      DrawRow16AtRight(ctx, base, sp, row15_y, row16_focused, value_ms, fade, row15_fade, pulse_alpha, focus_scale);
+    }
+
+    // When either bottom-row item (Flag or Max Ping) is focused, sub_823949E8 received param_2 = 0
+    // (off-screen) so its Up scroll arrow had fade = 0; draw the Up arrow with row 15's fade.
+    if (bottom_pair_focused && top_idx > 0 && row15_fade * fade > 0.01f) {
+      DrawArrow(ctx, base, sp, kRowCenterX, kUpArrowY, 2u, 16u, 0u, row15_fade * fade * pulse_alpha);
+    }
+    // When rows 0..14 are focused and bot_idx == 14 (sub_823949E8 saw clipped_count = 15), restore
+    // the Down scroll arrow whenever the bottom pair is not yet scrolled into view.
+    if (!bottom_pair_focused && bot_idx == 14 && row15_y > 580) {
+      DrawArrow(ctx, base, sp, kRowCenterX, kDownArrowY, 2u, 16u, 1u, fade * pulse_alpha);
+    }
   }
 
   if (orig_w != 0u && orig_h != 0u) {

@@ -15,7 +15,7 @@ constexpr uint8_t kMaxTimeLimit = 5u;
 
 constexpr float kPanelCx = 1044.0f;
 constexpr float kPanelCy = 502.0f;
-constexpr float kPanelW = 408.0f;
+constexpr float kPanelW = 416.0f;
 constexpr float kPanelH = 152.0f;
 
 constexpr float kRow0Y = 456.0f;
@@ -23,13 +23,13 @@ constexpr float kRow1Y = 490.0f;
 constexpr float kRow2Y = 522.0f;
 constexpr float kRow3Y = 554.0f;
 
-constexpr float kLabelX = 860.0f;
+constexpr float kLabelX = 858.0f;
 constexpr float kLabelMaxW = 180.0f;
 constexpr float kLabelScale = 0.68f;
 
 constexpr float kPipScale = 0.68f;
 constexpr float kPipStepX = 28.0f;
-constexpr float kLastPipCx = 1194.0f;  // 5 life pips: 1082, 1110, 1138, 1166, 1194 (right edge ~1206)
+constexpr float kLastPipCx = 1210.0f;  // 5 life pips: 1098..1210 (right edge ~1222 inside panel right 1252)
 
 constexpr float kModeIconCx = 874.0f;
 constexpr float kModeIconScale = 0.26f;  // 114x114 -> ~29.6x29.6
@@ -40,10 +40,10 @@ constexpr float kModeTextScale = 0.70f;
 constexpr float kBattleIconCx = 1068.0f;
 constexpr float kBattleIconScale = 0.30f;  // 90x90 -> 27x27
 constexpr float kBattleTextX = 1088.0f;
-constexpr float kBattleTextMaxW = 136.0f;
+constexpr float kBattleTextMaxW = 144.0f;
 constexpr float kBattleTextScale = 0.65f;
 
-constexpr float kTimerIconCx = 1183.0f;  // 60x32 * 0.78 = 46.8x25 -> right edge ~1206.4
+constexpr float kTimerIconCx = 1198.0f;  // 60x32 * 0.78 = 46.8x25 -> right edge ~1221.4
 constexpr float kTimerIconScale = 0.78f;
 
 }  // namespace
