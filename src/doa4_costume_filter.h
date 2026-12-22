@@ -26,6 +26,16 @@ inline constexpr int kPlayers = 4;
 inline constexpr size_t kTeamCount = 2;
 inline constexpr size_t kTeamMaxSlots = 15;
 
+// True when the Costume Set Filter (Left/Right set cycling, filtered Up/Down, badge, and scoped RANDOM)
+// may run for `player`. Disabled for ALL slots during DOA ONLINE shared room select (Winner Stays / Tag /
+// Survival): shared select replicates raw controller inputs in lockstep without replicating per-player
+// filter categories, so filtering only the local slot diverges local and Host cursors and causes Host's
+// Packet 23 to load a different costume than the Joiner picked. Offline play and DOA ONLINE Mode 3
+// private select (where each peer sends its chosen model directly in Packet 19) remain enabled.
+inline bool SlotFilterAllowed(int player, bool in_shared_room_select) {
+  return player >= 0 && player < kPlayers && !in_shared_room_select;
+}
+
 enum class Category : uint8_t {
   kAll = 0,
   kDoa4 = 1,

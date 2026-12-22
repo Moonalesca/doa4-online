@@ -499,6 +499,19 @@ void TestSingleCostumeRandomBlockedByOpponent() {
   CHECK(!cat.IsRandomSlotBlocked(18, actual, Category::kDoa3, opp_other));
 }
 
+void TestSlotFilterAllowedSharedRoomSelect() {
+  // Offline play and DOA ONLINE Mode 3 private select (in_shared_room_select == false) allow players 0..3.
+  for (int p = 0; p < kPlayers; ++p) {
+    CHECK(SlotFilterAllowed(p, /*in_shared_room_select=*/false));
+    // DOA ONLINE shared room select disables filtering for ALL slots (local and remote) to prevent cursor divergence.
+    CHECK(!SlotFilterAllowed(p, /*in_shared_room_select=*/true));
+  }
+  CHECK(!SlotFilterAllowed(-1, false));
+  CHECK(!SlotFilterAllowed(kPlayers, false));
+  CHECK(!SlotFilterAllowed(-1, true));
+  CHECK(!SlotFilterAllowed(kPlayers, true));
+}
+
 }  // namespace
 
 int main() {
@@ -512,6 +525,7 @@ int main() {
   TestSelectStructWriteAndCancelRestore();
   TestCursorBelongsToCategoryAndDesyncRecovery();
   TestSingleCostumeRandomBlockedByOpponent();
+  TestSlotFilterAllowedSharedRoomSelect();
 
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

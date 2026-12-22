@@ -449,6 +449,40 @@ static void TestWaitMacro() {
         depth_inside == 1);
 }
 
+// (o) AnyKind2InTransientWait: host kind-2 audio callbacks and guest CRI sound threads in RtlEnterCriticalSection.
+static void TestKind2TransientWait() {
+  Group("o (kind 2 transient wait)");
+  Check("(o) null rows returns false", !rb::AnyKind2InTransientWait(nullptr, 4));
+  ss::ThreadRow rows[4]{};
+  // Idle host kind-2 worker (start=0, site=0, lr=0) + idle guest CRI sound thread (Sleep lr=0x827939B8).
+  rows[0].id = 3; rows[0].kind = 2; rows[0].start = 0; rows[0].site = 0; rows[0].lr = 0; rows[0].depth = 1;
+  rows[1].id = 8; rows[1].kind = 2; rows[1].start = 0x829BC8F8u; rows[1].site = 0; rows[1].lr = 0x827939B8u; rows[1].depth = 1;
+  rows[2].id = 9; rows[2].kind = 2; rows[2].start = 0x823FC5A0u; rows[2].site = 0; rows[2].lr = 0x829C8E94u; rows[2].depth = 1;
+  rows[3].id = 10; rows[3].kind = 1; rows[3].start = 0x829BC8F8u; rows[3].site = 0; rows[3].lr = 0x829C8E94u; rows[3].depth = 1;
+  Check("(o) idle host kind-2, idle CRI sleep, non-sound kind-2, and kind-1 all return false",
+        !rb::AnyKind2InTransientWait(rows, 4));
+
+  // Host kind-2 inside a guest callback (lr != 0 or site != 0).
+  rows[0].lr = 0x82765540u;
+  Check("(o) host kind-2 with lr != 0 returns true", rb::AnyKind2InTransientWait(rows, 4));
+  rows[0].lr = 0;
+  rows[0].site = 2;
+  Check("(o) host kind-2 with site != 0 returns true", rb::AnyKind2InTransientWait(rows, 4));
+  rows[0].site = 0;
+
+  // All four guest CRI sound threads parked at sub_829C8E70 -> RtlEnterCriticalSection (0x829C8E94).
+  const uint32_t sound_starts[] = {0x829C96B0u, 0x829BC8F8u, 0x829BC980u, 0x829BC458u};
+  for (uint32_t s : sound_starts) {
+    rows[1].start = s;
+    rows[1].lr = 0x829C8E94u;
+    Check("(o) guest sound thread " + std::to_string(s) + " at RtlEnterCriticalSection returns true",
+          rb::AnyKind2InTransientWait(rows, 4));
+    rows[1].lr = 0x827939B8u;
+    Check("(o) guest sound thread " + std::to_string(s) + " at Sleep returns false",
+          !rb::AnyKind2InTransientWait(rows, 4));
+  }
+}
+
 int main() {
   TestAllParked();
   TestRises();
@@ -464,9 +498,11 @@ int main() {
   TestLateRow();
   TestNullStats();
   TestWaitMacro();
+  TestKind2TransientWait();
   const char* kGroups = "a (all parked),b (rises after 70 polls),c (never rises),c2 (parks at the last census),"
                         "c3 (two never rise),d (kind 0 alive),e (kind 3),f (caller skipped),i (overflow),"
-                        "l (drops and rises),m (depth 2),n (late row),k (null stats),h (DOA4_RB_WAIT)";
+                        "l (drops and rises),m (depth 2),n (late row),k (null stats),h (DOA4_RB_WAIT),"
+                        "o (kind 2 transient wait)";
   if (g_groups_done != kGroups) {
     std::printf("FAIL a group did not run: ran [%s]\n", g_groups_done.c_str());
     ++g_failures;

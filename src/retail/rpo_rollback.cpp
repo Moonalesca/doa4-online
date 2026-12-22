@@ -264,7 +264,7 @@ void RollbackEngine::OnRemoteInput(uint64_t match_id, uint64_t sender_xuid, uint
     } else {
       ++summary_.pred_misses;
       ++meter_.pred_misses;
-      if (!has_mispred_ || tick < earliest_mispred_tick_) {
+      if (!round_fallback_ && (!has_mispred_ || tick < earliest_mispred_tick_)) {
         has_mispred_ = true;
         earliest_mispred_tick_ = tick;
       }
@@ -454,12 +454,28 @@ uint32_t RollbackEngine::MinRemoteMaxFrame() const {
   return min_f == UINT32_MAX ? 0u : min_f;
 }
 
+void RollbackEngine::ClearPredictedMarkers() {
+  for (uint32_t i = 0; i < member_count_; ++i) {
+    for (Slot& s : participants_[i].ring) {
+      s.used_predicted = false;
+    }
+  }
+}
+
 void RollbackEngine::NoteLoadRefused() {
   ++summary_.load_refused;
   round_fallback_ = true;
   has_mispred_ = false;
   earliest_mispred_tick_ = 0;
   AbortResim();
+  ClearPredictedMarkers();
+}
+
+void RollbackEngine::ClearRoundFallback() {
+  round_fallback_ = false;
+  has_mispred_ = false;
+  earliest_mispred_tick_ = 0;
+  ClearPredictedMarkers();
 }
 
 bool RollbackEngine::NeedsProactiveResend(uint32_t current_tick, uint32_t min_age_ticks, int64_t now_us,

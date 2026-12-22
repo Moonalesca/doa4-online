@@ -76,8 +76,15 @@ Park ParkOthers(uint32_t caller_id, const ParkClock& clock, const ParkCensus& ce
 // XThread id (0 on a thread with no XThread: it has no row, so no row is skipped).
 Park ParkOthersNow(rex::savestate::ThreadRow* rows, size_t* n, ParkStats* stats);
 
-// rb_park_glue.cpp: yields briefly (up to 5 ms) outside CutBegin until host kind-2 threads (audio_worker / xma_decoder)
-// are idle outside guest callbacks (site == 0 && lr == 0). Prevents kSitesDiffer when rex_audio_lockstep is off.
+// Pure predicate (rb_park.cpp): true when any kind-2 thread is in a transient mid-work wait where taking or
+// loading a savestate cut would spuriously fail kSitesDiffer:
+//  - host kind-2 workers (audio_worker / xma_decoder, start == 0) inside a brief guest callback (site != 0 || lr != 0);
+//  - guest CRI sound threads (0x829C96B0, 0x829BC8F8, 0x829BC980, 0x829BC458) momentarily blocked inside
+//    sub_829C8E70 -> RtlEnterCriticalSection (lr == 0x829C8E94) instead of their steady-state idle wait.
+bool AnyKind2InTransientWait(const rex::savestate::ThreadRow* rows, size_t count);
+
+// rb_park_glue.cpp: yields briefly (up to 5 ms) outside CutBegin until AnyKind2InTransientWait is false.
+// Prevents kSitesDiffer when rex_audio_lockstep is off.
 void WaitHostKind2Idle();
 
 }  // namespace doa4::rb

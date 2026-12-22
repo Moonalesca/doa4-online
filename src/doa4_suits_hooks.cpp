@@ -1545,13 +1545,10 @@ extern "C" void doa4_rpo_preserve_remote_variant(uint8_t* base, int player, int 
 }
 
 // Costume Set Filter bridge helpers for src/doa4_doa2u_hooks.cpp and src/doa4_select_drawer.cpp.
+// Disabled for ALL slots (local and remote) in DOA ONLINE shared room select so Left/Right never
+// diverges a player's local cursor from the peer/Host's lockstep simulation of raw inputs.
 extern "C" bool doa4_costume_filter_slot_allowed(const uint8_t* base, int player) {
-  if (player < 0 || player >= doa4::costume_filter::kPlayers) return false;
-  if (InSharedRoomSelect(base)) {
-    const SlotOwner owner = SharedSelectSlotOwner(base, player);
-    if (owner.known && !owner.is_local) return false;
-  }
-  return true;
+  return doa4::costume_filter::SlotFilterAllowed(player, InSharedRoomSelect(base));
 }
 
 extern "C" uint32_t doa4_costume_filter_list_count(const uint8_t* base, uint32_t select_struct, int character) {
@@ -2018,7 +2015,8 @@ REX_HOOK_RAW(sub_82523120) {
           const uint32_t actual = std::min<uint32_t>(
               cat::TotalCountFor(owner_cat ? &*owner_cat : nullptr, c, rmax), rcs::kMaxRealCostumes);
           std::vector<uint8_t> allowed;
-          if (owner.known && owner.is_local && doa4::costume_filter::AnyFilteredCharacters()) {
+          if (owner.known && owner.is_local && doa4_costume_filter_slot_allowed(base, select_slot) &&
+              doa4::costume_filter::AnyFilteredCharacters()) {
             const doa4::costume_filter::Category fcat = doa4::costume_filter::CommittedRandomCategory(s.team, s.idx);
             if (fcat != doa4::costume_filter::Category::kAll) {
               allowed = doa4::costume_filter::LiveCatalog().FilteredCostumes(int(c), actual, fcat);

@@ -6,6 +6,32 @@
 
 namespace doa4::rb {
 
+namespace {
+
+// Guest CRI sound library thread entry points classified as kind 2 ("sound") in rex::savestate::kKindOfStart.
+bool IsGuestSoundThreadStart(uint32_t start) {
+  return start == 0x829C96B0u || start == 0x829BC8F8u || start == 0x829BC980u || start == 0x829BC458u;
+}
+
+// sub_829C8E70 -> RtlEnterCriticalSection return address: transient mutex wait during a ~50 us CRI audio tick
+// (steady-state idle wait is KeDelayExecutionThread at 0x827939B8 or event wait).
+constexpr uint32_t kCriEnterCritSecLr = 0x829C8E94u;
+
+}  // namespace
+
+bool AnyKind2InTransientWait(const rex::savestate::ThreadRow* rows, size_t count) {
+  if (rows == nullptr) return false;
+  for (size_t i = 0; i < count; ++i) {
+    if (rows[i].kind != 2) continue;
+    if (rows[i].start == 0) {
+      if (rows[i].lr != 0 || rows[i].site != 0) return true;
+    } else if (IsGuestSoundThreadStart(rows[i].start) && rows[i].lr == kCriEnterCritSecLr) {
+      return true;
+    }
+  }
+  return false;
+}
+
 Park ParkOthers(uint32_t caller_id, const ParkClock& clock, const ParkCensus& census, rex::savestate::ThreadRow* rows,
                 size_t* n, ParkStats* stats) {
   ParkStats local{};

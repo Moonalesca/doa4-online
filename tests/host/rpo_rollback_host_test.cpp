@@ -764,6 +764,80 @@ void TestPrepareTickInputsStallsWhenMispredictionPending() {
   }
 }
 
+void TestLoadRefusedClearsStalePredictionsAcrossRoundBoundary() {
+  // Regression for dead_or_alive_4_013.log: when rollback load is refused mid-round (e.g. kSitesDiffer),
+  // remaining predicted ticks from that round used to keep `used_predicted = true`, so late-arriving remote
+  // inputs during lockstep fallback re-armed `has_mispred_` at the old round's tick. When the next round
+  // called ClearRoundFallback(), CheckRollback() immediately asked for a ~1000-frame rollback to the
+  // previous round ("driver not ready"), knocking the next round into lockstep too.
+  RollbackEngine eng;
+  const uint64_t xuids[kMaxParticipants] = {0x1111u, 0x2222u, 0, 0};
+  eng.SyncMatch(0xAB10u, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+  std::array<InputBytes, kMaxParticipants> out{};
+  bool pred = false;
+
+  const InputBytes p0 = MakeInput(0x0001u);
+  const InputBytes p1_old = MakeInput(0x0010u);
+  const InputBytes p1_new = MakeInput(0x0020u);
+
+  for (uint32_t t = 1; t <= 10; ++t) {
+    eng.RecordLocalInput(t, p0);
+    eng.OnRemoteInput(0xAB10u, 0x2222u, t, p1_old);
+    CHECK(eng.PrepareTickInputs(t, true, out, &pred) == StepDecision::kAdvanceReal);
+  }
+
+  // Predict ticks 11..14 (4 frames ahead).
+  for (uint32_t t = 11; t <= 14; ++t) {
+    eng.RecordLocalInput(t, p0);
+    CHECK(eng.PrepareTickInputs(t, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(pred);
+  }
+
+  // Tick 11 arrives with misprediction -> rollback refused (e.g. kSitesDiffer).
+  eng.OnRemoteInput(0xAB10u, 0x2222u, 11u, p1_new);
+  CHECK(eng.CheckRollback(14u).has_value());
+  eng.NoteLoadRefused();
+  CHECK(eng.RoundFallback());
+  CHECK(!eng.HasPendingMisprediction());
+  CHECK(!eng.CheckRollback(14u).has_value());
+
+  // Remaining ticks 12..14 arrive during lockstep fallback with different inputs -> MUST NOT re-arm misprediction!
+  for (uint32_t t = 12; t <= 14; ++t) {
+    eng.OnRemoteInput(0xAB10u, 0x2222u, t, p1_new);
+  }
+  CHECK(!eng.HasPendingMisprediction());
+
+  // Run lockstep through the rest of the round (ticks 15..99).
+  for (uint32_t t = 15; t <= 99; ++t) {
+    eng.RecordLocalInput(t, p0);
+    eng.OnRemoteInput(0xAB10u, 0x2222u, t, p1_new);
+    CHECK(eng.PrepareTickInputs(t, /*allow_predict=*/false, out, &pred) == StepDecision::kAdvanceReal);
+  }
+
+  // Next round starts at tick 100: ClearRoundFallback() re-enables rollback cleanly with zero stale plan!
+  eng.ClearRoundFallback();
+  CHECK(!eng.RoundFallback());
+  CHECK(!eng.HasPendingMisprediction());
+  CHECK(!eng.CheckRollback(100u).has_value());
+
+  // Verify normal rollback works again in the new round.
+  eng.RecordLocalInput(100u, p0);
+  eng.OnRemoteInput(0xAB10u, 0x2222u, 100u, p1_new);
+  CHECK(eng.PrepareTickInputs(100u, true, out, &pred) == StepDecision::kAdvanceReal);
+  eng.RecordLocalInput(101u, p0);
+  eng.RecordLocalInput(102u, p0);
+  CHECK(eng.PrepareTickInputs(101u, true, out, &pred) == StepDecision::kAdvancePredicted);
+  CHECK(eng.PrepareTickInputs(102u, true, out, &pred) == StepDecision::kAdvancePredicted);
+  eng.OnRemoteInput(0xAB10u, 0x2222u, 101u, p1_old);
+  const auto plan = eng.CheckRollback(102u);
+  CHECK(plan.has_value());
+  if (plan) {
+    CHECK(plan->load_cut_tick == 100u);
+    CHECK(plan->first_resim_tick == 101u);
+    CHECK(plan->depth == 2u);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -783,6 +857,7 @@ int main() {
   TestAnalogFloatJitterDoesNotMispredict();
   TestLiveSfxTickRollbackDedup();
   TestPrepareTickInputsStallsWhenMispredictionPending();
+  TestLoadRefusedClearsStalePredictionsAcrossRoundBoundary();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;

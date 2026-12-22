@@ -70,15 +70,6 @@ size_t SdkCensus(rex::savestate::ThreadRow* rows, size_t cap, size_t* ended, voi
   return n;
 }
 
-bool AnyHostKind2InGuest(const rex::savestate::ThreadRow* rows, size_t count) {
-  for (size_t i = 0; i < count; ++i) {
-    if (rows[i].kind == 2 && rows[i].start == 0 && (rows[i].lr != 0 || rows[i].site != 0)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 }  // namespace
 
 void WaitHostKind2Idle() {
@@ -89,7 +80,7 @@ void WaitHostKind2Idle() {
     size_t ended = 0;
     const size_t n = rex::savestate::ThreadCensusNoHash(rows, kCap, &ended);
     const size_t count = n < kCap ? n : kCap;
-    if (!AnyHostKind2InGuest(rows, count)) return;
+    if (!AnyKind2InTransientWait(rows, count)) return;
     if (HostNowUs() - t0 >= 5000u) return;
     if (iter < 64) {
       HostYield();
@@ -110,10 +101,11 @@ Park ParkOthersNow(rex::savestate::ThreadRow* rows, size_t* n, ParkStats* stats)
   static constexpr ParkCensus kCensus{&SdkCensus, nullptr};
   Park result = ParkOthers(caller, kClock, kCensus, rows, n, stats);
   // When rex_audio_lockstep is off (DOA ONLINE lobby rollback), a host kind-2 worker (audio_worker / xma_decoder)
-  // can enter a ~50 us guest callback right before CutBegin and get gated at depth=1 with lr != 0. Release CutEnd,
-  // let the callback finish (~50 us), re-acquire CutBegin, and re-park so every cut & load sees lr == 0.
+  // can enter a ~50 us guest callback or a guest CRI sound thread can block in RtlEnterCriticalSection (0x829C8E94)
+  // right before CutBegin. Release CutEnd, let the brief audio tick settle (~50 us), re-acquire CutBegin, and re-park
+  // so every cut & load sees consistent idle sites instead of refusing with kSitesDiffer.
   for (int retry = 0;
-       retry < 4 && result == Park::kParked && rows != nullptr && n != nullptr && AnyHostKind2InGuest(rows, *n);
+       retry < 4 && result == Park::kParked && rows != nullptr && n != nullptr && AnyKind2InTransientWait(rows, *n);
        ++retry) {
     rex::savestate::CutEnd();
     WaitHostKind2Idle();

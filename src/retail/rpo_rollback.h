@@ -192,7 +192,7 @@ class RollbackEngine {
   // Round-level graceful fallback on savestate load refusal.
   void NoteLoadRefused();
   bool RoundFallback() const { return round_fallback_; }
-  void ClearRoundFallback() { round_fallback_ = false; }
+  void ClearRoundFallback();
 
   // Returns true (and updates per-participant resend cooldown) if a remote participant is missing
   // a tick <= current_tick that is at least `min_age_ticks` old (or `stall_min_age_ticks` when no newer
@@ -230,6 +230,7 @@ class RollbackEngine {
   };
 
   void AdvanceConfirmedTick();
+  void ClearPredictedMarkers();
   int FindParticipant(uint64_t xuid) const;
   void ResetMatchState();
 
