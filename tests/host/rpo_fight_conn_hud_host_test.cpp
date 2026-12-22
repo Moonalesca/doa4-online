@@ -1,0 +1,205 @@
+// Host test for src/retail/rpo_fight_conn_hud.{h,cpp}. Built and run by run_rpo_fight_conn_hud_test.bat.
+
+#include "../../src/retail/rpo_fight_conn_hud.h"
+
+#include <cmath>
+#include <cstdio>
+#include <limits>
+
+static int g_checks = 0;
+static int g_failures = 0;
+#define CHECK(cond)                                               \
+  do {                                                            \
+    ++g_checks;                                                   \
+    if (!(cond)) {                                                \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      ++g_failures;                                               \
+    }                                                             \
+  } while (0)
+
+using namespace doa4::rpo::fight_conn_hud;
+
+static bool Near(float a, float b) { return std::fabs(a - b) < 0.01f; }
+
+static void TestSingle1v1AndUnknown() {
+  FrameInput in;
+  in.online = true;
+  in.in_fight = true;
+  in.paused = false;
+  in.is_tag = false;
+  in.plates[0] = NameplateAnchor{
+      .xuid = 0x0009000000000001ull,
+      .conn_type = kConnWired,
+      .side = Side::kLeft,
+      .is_partner = false,
+      .left_x = 120.0f,
+      .right_x = 280.0f,
+      .top_y = 92.0f,
+      .text_h = 20.0f,
+      .icon_size = 18.0f,
+      .gap = 6.0f,
+      .visible = true,
+  };
+  in.plates[1] = NameplateAnchor{
+      .xuid = 0x0009000000000002ull,
+      .conn_type = kConnWifi,
+      .side = Side::kRight,
+      .is_partner = false,
+      .left_x = 1000.0f,
+      .right_x = 1160.0f,
+      .top_y = 92.0f,
+      .text_h = 20.0f,
+      .icon_size = 18.0f,
+      .gap = 6.0f,
+      .visible = true,
+  };
+  in.plate_count = 2;
+
+  const Snapshot s = ComputeFightConnSlots(in);
+  CHECK(s.HasVisible());
+  CHECK(s.slots[0].visible);
+  CHECK(s.slots[0].conn_type == kConnWired);
+  // Left side icon sits to the right of right_x: 280 + 6 + 9 = 295, vertically centered at 92 + 10 = 102.
+  CHECK(Near(s.slots[0].virt_x, 295.0f));
+  CHECK(Near(s.slots[0].virt_y, 102.0f));
+  CHECK(Near(s.slots[0].virt_size, 18.0f));
+
+  CHECK(s.slots[1].visible);
+  CHECK(s.slots[1].conn_type == kConnWifi);
+  // Right side icon sits to the left of left_x: 1000 - 6 - 9 = 985, vertically centered at 102.
+  CHECK(Near(s.slots[1].virt_x, 985.0f));
+  CHECK(Near(s.slots[1].virt_y, 102.0f));
+  CHECK(Near(s.slots[1].virt_size, 18.0f));
+
+  CHECK(!s.slots[2].visible);
+  CHECK(!s.slots[3].visible);
+
+  // Unknown and out-of-range conn types never become visible.
+  in.plates[0].conn_type = kConnUnknown;
+  in.plates[1].conn_type = 3;
+  const Snapshot unk = ComputeFightConnSlots(in);
+  CHECK(!unk.slots[0].visible);
+  CHECK(!unk.slots[1].visible);
+  CHECK(!unk.HasVisible());
+  CHECK(unk == Snapshot{});
+}
+
+static void TestTagAndSpectator() {
+  FrameInput in;
+  in.online = true;
+  in.in_fight = true;
+  in.paused = false;
+  in.is_tag = true;
+  in.plates[0] = {0x101ull, kConnWired, Side::kLeft, false, 100.0f, 240.0f, 80.0f, 20.0f, 18.0f, 6.0f, true};
+  in.plates[1] = {0x102ull, kConnWifi, Side::kRight, false, 1040.0f, 1180.0f, 80.0f, 20.0f, 18.0f, 6.0f, true};
+  in.plates[2] = {0x103ull, kConnWifi, Side::kLeft, true, 100.0f, 220.0f, 112.0f, 18.0f, 16.0f, 6.0f, true};
+  in.plates[3] = {0x104ull, kConnWired, Side::kRight, true, 1060.0f, 1180.0f, 112.0f, 18.0f, 16.0f, 6.0f, true};
+  in.plate_count = 4;
+
+  // Spectators share the exact same FrameInput path (no local-fighter gating).
+  const Snapshot s = ComputeFightConnSlots(in);
+  CHECK(s.HasVisible());
+  CHECK(s.slots[0].visible && s.slots[0].conn_type == kConnWired && Near(s.slots[0].virt_x, 255.0f));
+  CHECK(s.slots[1].visible && s.slots[1].conn_type == kConnWifi && Near(s.slots[1].virt_x, 1025.0f));
+  CHECK(s.slots[2].visible && s.slots[2].conn_type == kConnWifi && Near(s.slots[2].virt_x, 234.0f) &&
+        Near(s.slots[2].virt_y, 121.0f));
+  CHECK(s.slots[3].visible && s.slots[3].conn_type == kConnWired && Near(s.slots[3].virt_x, 1046.0f) &&
+        Near(s.slots[3].virt_y, 121.0f));
+
+  // In single mode, partner anchors are ignored.
+  in.is_tag = false;
+  const Snapshot single = ComputeFightConnSlots(in);
+  CHECK(single.slots[0].visible);
+  CHECK(single.slots[1].visible);
+  CHECK(!single.slots[2].visible);
+  CHECK(!single.slots[3].visible);
+}
+
+static void TestGatingAndBounds() {
+  FrameInput base;
+  base.online = true;
+  base.in_fight = true;
+  base.paused = false;
+  base.plates[0] = {0x1ull, kConnWired, Side::kLeft, false, 100.0f, 200.0f, 80.0f, 20.0f, 18.0f, 6.0f, true};
+  base.plate_count = 1;
+
+  FrameInput paused = base;
+  paused.paused = true;
+  CHECK(ComputeFightConnSlots(paused) == Snapshot{});
+
+  FrameInput offline = base;
+  offline.online = false;
+  CHECK(ComputeFightConnSlots(offline) == Snapshot{});
+
+  FrameInput not_fight = base;
+  not_fight.in_fight = false;
+  CHECK(ComputeFightConnSlots(not_fight) == Snapshot{});
+
+  // Zero XUID, hidden anchor, non-finite coords are dropped.
+  FrameInput bad = base;
+  bad.plates[0].xuid = 0;
+  CHECK(ComputeFightConnSlots(bad) == Snapshot{});
+
+  bad = base;
+  bad.plates[0].visible = false;
+  CHECK(ComputeFightConnSlots(bad) == Snapshot{});
+
+  bad = base;
+  bad.plates[0].left_x = std::numeric_limits<float>::quiet_NaN();
+  CHECK(ComputeFightConnSlots(bad) == Snapshot{});
+
+  // Reversed left/right bounds, size clamping, and screen-edge clamping.
+  FrameInput edge;
+  edge.online = true;
+  edge.in_fight = true;
+  edge.plates[0] = {0x2ull, kConnWired, Side::kLeft, false, 1275.0f, 1260.0f, -5.0f, 0.0f, 0.0f, 6.0f, true};
+  edge.plates[1] = {0x3ull, kConnWifi, Side::kRight, false, 5.0f, 20.0f, 718.0f, 10.0f, 60.0f, 6.0f, true};
+  edge.plate_count = 2;
+  const Snapshot es = ComputeFightConnSlots(edge);
+  CHECK(es.slots[0].visible);
+  CHECK(Near(es.slots[0].virt_size, kDefaultVirtSize));
+  CHECK(Near(es.slots[0].virt_x, 1280.0f - kDefaultVirtSize * 0.5f - 2.0f));
+  CHECK(Near(es.slots[0].virt_y, kDefaultVirtSize * 0.5f + 2.0f));
+  CHECK(es.slots[1].visible);
+  CHECK(Near(es.slots[1].virt_size, 36.0f));
+  CHECK(Near(es.slots[1].virt_x, 36.0f * 0.5f + 2.0f));
+  CHECK(Near(es.slots[1].virt_y, 720.0f - 36.0f * 0.5f - 2.0f));
+}
+
+static void TestPublishTtlAndClear() {
+  Clear();
+  CHECK(Published(1000) == Snapshot{});
+
+  Snapshot snap;
+  snap.slots[0] = SlotIcon{kConnWired, 295.0f, 102.0f, 18.0f, true};
+  snap.slots[1] = SlotIcon{kConnWifi, 985.0f, 102.0f, 18.0f, true};
+
+  Publish(snap, 1000);
+  CHECK(Published(1000) == snap);
+  CHECK(Published(1000 + kHudStaleMs) == snap);
+  CHECK(Published(1000 + kHudStaleMs + 1) == Snapshot{});
+  // Clock running backward does not erroneously expire.
+  CHECK(Published(999) == snap);
+
+  // Publishing empty snapshot clears immediately.
+  Publish(Snapshot{}, 1100);
+  CHECK(Published(1100) == Snapshot{});
+
+  Publish(snap, 2000);
+  CHECK(Published(2050) == snap);
+  Clear();
+  CHECK(Published(2050) == Snapshot{});
+}
+
+int main() {
+  TestSingle1v1AndUnknown();
+  TestTagAndSpectator();
+  TestGatingAndBounds();
+  TestPublishTtlAndClear();
+  if (g_failures) {
+    std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
+    return 1;
+  }
+  std::printf("PASSED: %d checks, 0 failures\n", g_checks);
+  return 0;
+}

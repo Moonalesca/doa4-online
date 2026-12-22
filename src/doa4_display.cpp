@@ -105,36 +105,49 @@ NoticeLayout NoticeLayoutFor(float display_h, float font_px, float pad_x, float 
   return l;
 }
 
-MatchBoxLayout MatchBoxLayoutFor(float display_w, float display_h, float font_px, bool letterbox) {
-  // the game's picture: 16:9 fitted and centred (letterbox or pillarbox), or the whole display
-  float pic_w = display_w, pic_h = display_h;
+PictureRect PictureRectFor(float display_w, float display_h, bool letterbox) {
+  float pic_w = display_w;
+  float pic_h = display_h;
   if (letterbox) {
     pic_w = std::min(display_w, display_h * 16.0f / 9.0f);
     pic_h = pic_w * 9.0f / 16.0f;
   }
-  const float x0 = (display_w - pic_w) / 2, y0 = (display_h - pic_h) / 2;
+  return PictureRect{(display_w - pic_w) * 0.5f, (display_h - pic_h) * 0.5f, pic_w, pic_h};
+}
+
+DisplayPos VirtualToDisplayPos(float virt_x, float virt_y, float display_w, float display_h, bool letterbox) {
+  const PictureRect pic = PictureRectFor(display_w, display_h, letterbox);
+  return DisplayPos{pic.x + (virt_x / kVirtualWidth) * pic.w, pic.y + (virt_y / kVirtualHeight) * pic.h};
+}
+
+FightConnIconLayout FightConnIconLayoutFor(float virt_x, float virt_y, float virt_size, float display_w,
+                                           float display_h, bool letterbox) {
+  const PictureRect pic = PictureRectFor(display_w, display_h, letterbox);
+  const DisplayPos pos{pic.x + (virt_x / kVirtualWidth) * pic.w, pic.y + (virt_y / kVirtualHeight) * pic.h};
+  const float size = std::max(8.0f, virt_size * (pic.h / kVirtualHeight));
+  return FightConnIconLayout{pos.x, pos.y, size};
+}
+
+MatchBoxLayout MatchBoxLayoutFor(float display_w, float display_h, float font_px, bool letterbox) {
+  // the game's picture: 16:9 fitted and centred (letterbox or pillarbox), or the whole display
+  const PictureRect pic = PictureRectFor(display_w, display_h, letterbox);
   MatchBoxLayout l;
-  l.center_x = x0 + pic_w / 2;
-  l.center_y = y0 + pic_h * kMatchBoxCenter;
-  l.font_scale = font_px > 0 ? std::max(1.0f, pic_h * kMatchBoxText / font_px) : 1.0f;
+  l.center_x = pic.x + pic.w / 2;
+  l.center_y = pic.y + pic.h * kMatchBoxCenter;
+  l.font_scale = font_px > 0 ? std::max(1.0f, pic.h * kMatchBoxText / font_px) : 1.0f;
   return l;
 }
 
 FriendToastLayout FriendToastLayoutFor(float display_w, float display_h, float font_px, bool letterbox) {
-  float pic_w = display_w, pic_h = display_h;
-  if (letterbox) {
-    pic_w = std::min(display_w, display_h * 16.0f / 9.0f);
-    pic_h = pic_w * 9.0f / 16.0f;
-  }
-  const float x0 = (display_w - pic_w) / 2, y0 = (display_h - pic_h) / 2;
+  const PictureRect pic = PictureRectFor(display_w, display_h, letterbox);
   FriendToastLayout l;
-  l.center_x = x0 + pic_w * 0.5f;
-  l.bottom_y = y0 + pic_h * (1.0f - kFriendToastBottomMargin);
-  l.font_scale = font_px > 0 ? std::max(kFriendToastMinScale, pic_h * kFriendToastText / font_px) : kFriendToastMinScale;
-  l.wrap_w = std::max(260.0f, pic_w * 0.45f);
-  l.pad_x = std::max(12.0f, pic_h * (16.0f / 720.0f));
-  l.pad_y = std::max(8.0f, pic_h * (11.0f / 720.0f));
-  l.rounding = std::max(6.0f, pic_h * (7.0f / 720.0f));
+  l.center_x = pic.x + pic.w * 0.5f;
+  l.bottom_y = pic.y + pic.h * (1.0f - kFriendToastBottomMargin);
+  l.font_scale = font_px > 0 ? std::max(kFriendToastMinScale, pic.h * kFriendToastText / font_px) : kFriendToastMinScale;
+  l.wrap_w = std::max(260.0f, pic.w * 0.45f);
+  l.pad_x = std::max(12.0f, pic.h * (16.0f / 720.0f));
+  l.pad_y = std::max(8.0f, pic.h * (11.0f / 720.0f));
+  l.rounding = std::max(6.0f, pic.h * (7.0f / 720.0f));
   return l;
 }
 

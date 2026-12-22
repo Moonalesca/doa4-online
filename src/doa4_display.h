@@ -114,6 +114,36 @@ struct NoticeLayout {
 // physical pixels * 96 / DPI, so a 720-pixel window at 150 % is 480 high).
 NoticeLayout NoticeLayoutFor(float display_h, float font_px, float pad_x, float pad_y);
 
+// The game's 16:9 picture inside the display (letterboxed/pillarboxed when `letterbox` is true, or the whole display).
+struct PictureRect {
+  float x = 0.0f;
+  float y = 0.0f;
+  float w = 0.0f;
+  float h = 0.0f;
+  bool operator==(const PictureRect&) const = default;
+};
+
+inline constexpr float kVirtualWidth = 1280.0f;
+inline constexpr float kVirtualHeight = 720.0f;
+
+struct DisplayPos {
+  float x = 0.0f;
+  float y = 0.0f;
+  bool operator==(const DisplayPos&) const = default;
+};
+
+struct FightConnIconLayout {
+  float center_x = 0.0f;
+  float center_y = 0.0f;
+  float size = 0.0f;
+  bool operator==(const FightConnIconLayout&) const = default;
+};
+
+PictureRect PictureRectFor(float display_w, float display_h, bool letterbox);
+DisplayPos VirtualToDisplayPos(float virt_x, float virt_y, float display_w, float display_h, bool letterbox);
+FightConnIconLayout FightConnIconLayoutFor(float virt_x, float virt_y, float virt_size, float display_w,
+                                           float display_h, bool letterbox);
+
 // The match box (match-box plan Task 2; NetOverlay): the ping and input delay of an online match, centred above the
 // game's "VERSUS", at the top of the game's picture. Sizes are fractions of the picture's height, so the box keeps its
 // place and size on the picture at every window size.

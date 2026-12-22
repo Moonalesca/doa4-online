@@ -14,6 +14,7 @@
 
 #include "doa4_display.h"
 #include "doa4_sdk.h"
+#include "retail/rpo_fight_conn_hud.h"
 
 namespace doa4 {
 
@@ -45,6 +46,80 @@ static uint64_t NowMs() {
 void NetOverlay::ShowFor(std::string text, uint32_t for_ms) { timed_.Show(std::move(text), NowMs(), for_ms); }
 
 bool NetOverlay::TimedUp() const { return timed_.Up(NowMs()); }
+
+static void DrawFightConnIcon(ImDrawList* dl, const rpo::fight_conn_hud::SlotIcon& slot, float display_w,
+                              float display_h, bool letterbox) {
+  namespace hud = rpo::fight_conn_hud;
+  if (!slot.visible || (slot.conn_type != hud::kConnWired && slot.conn_type != hud::kConnWifi)) return;
+
+  const display::FightConnIconLayout layout =
+      display::FightConnIconLayoutFor(slot.virt_x, slot.virt_y, slot.virt_size, display_w, display_h, letterbox);
+  const float cx = layout.center_x;
+  const float cy = layout.center_y;
+  const float s = layout.size;
+  const float outline_pad = std::max(1.0f, s * 0.06f);
+  constexpr ImU32 kOutline = IM_COL32(0, 0, 0, 215);
+
+  if (slot.conn_type == hud::kConnWired) {
+    // Ethernet / RJ45 jack glyph: cool cyan/white with dark backing and outline for bright stages.
+    constexpr ImU32 kBack = IM_COL32(10, 18, 28, 175);
+    constexpr ImU32 kBorder = IM_COL32(100, 210, 255, 255);
+    constexpr ImU32 kPin = IM_COL32(232, 244, 255, 255);
+    const float w = s * 0.88f;
+    const float h = s * 0.78f;
+    const float x0 = cx - w * 0.5f;
+    const float y0 = cy - h * 0.5f;
+    const float x1 = cx + w * 0.5f;
+    const float y1 = cy + h * 0.5f;
+    const float rounding = std::max(1.5f, s * 0.10f);
+    const float stroke = std::max(1.3f, s * 0.085f);
+
+    dl->AddRectFilled(ImVec2(x0 - outline_pad * 0.5f, y0 - outline_pad * 0.5f),
+                      ImVec2(x1 + outline_pad * 0.5f, y1 + outline_pad * 0.5f), kBack, rounding + outline_pad * 0.5f);
+    dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), kOutline, rounding, 0, stroke + outline_pad * 1.4f);
+    dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), kBorder, rounding, 0, stroke);
+
+    // Top RJ45 locking-tab notch.
+    const float notch_w = w * 0.36f;
+    const float notch_h = h * 0.24f;
+    dl->AddRectFilled(ImVec2(cx - notch_w * 0.5f, y0), ImVec2(cx + notch_w * 0.5f, y0 + notch_h), kBorder,
+                      std::max(1.0f, rounding * 0.4f));
+
+    // Three contact pins rising from the bottom edge inside the jack.
+    const float pin_w = std::max(1.2f, w * 0.11f);
+    const float pin_y0 = y1 - h * 0.38f;
+    const float pin_y1 = y1 - stroke * 0.6f;
+    for (int i = -1; i <= 1; ++i) {
+      const float px = cx + static_cast<float>(i) * (w * 0.24f);
+      dl->AddLine(ImVec2(px, pin_y0), ImVec2(px, pin_y1), kOutline, pin_w + outline_pad);
+      dl->AddLine(ImVec2(px, pin_y0), ImVec2(px, pin_y1), kPin, pin_w);
+    }
+    return;
+  }
+
+  // Wi-Fi 3-arc fan + bottom dot in warm amber with dark halo pass underneath.
+  constexpr ImU32 kWifiColor = IM_COL32(255, 209, 102, 255);
+  constexpr float kArcMin = -2.3561945f;  // -3 * pi / 4
+  constexpr float kArcMax = -0.7853982f;  // -pi / 4
+  const ImVec2 origin(cx, cy + s * 0.30f);
+  const float stroke = std::max(1.5f, s * 0.105f);
+  const float dot_r = std::max(1.5f, s * 0.095f);
+  const float radii[3] = {s * 0.24f, s * 0.45f, s * 0.66f};
+
+  for (float r : radii) {
+    dl->PathClear();
+    dl->PathArcTo(origin, r, kArcMin, kArcMax, 16);
+    dl->PathStroke(kOutline, 0, stroke + outline_pad * 1.8f);
+  }
+  dl->AddCircleFilled(origin, dot_r + outline_pad * 0.9f, kOutline, 16);
+
+  for (float r : radii) {
+    dl->PathClear();
+    dl->PathArcTo(origin, r, kArcMin, kArcMax, 16);
+    dl->PathStroke(kWifiColor, 0, stroke);
+  }
+  dl->AddCircleFilled(origin, dot_r, kWifiColor, 16);
+}
 
 void NetOverlay::OnDraw(ImGuiIO& io) {
   const Content content = poll_ ? poll_() : Content{};
@@ -211,6 +286,13 @@ void NetOverlay::OnDraw(ImGuiIO& io) {
     }
     ImGui::End();
     ImGui::PopStyleVar(2);
+  }
+  if (content.fight_conn_hud.HasVisible()) {
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    const bool letterbox = CachedPresentLetterbox();
+    for (const auto& slot : content.fight_conn_hud.slots) {
+      DrawFightConnIcon(dl, slot, io.DisplaySize.x, io.DisplaySize.y, letterbox);
+    }
   }
 }
 

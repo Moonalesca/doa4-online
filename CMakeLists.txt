@@ -260,6 +260,8 @@ src/doa4_texture_guard_hooks.cpp
     src/retail/rpo_stats.cpp
     src/retail/rpo_sessions.cpp
     src/retail/rpo_conn_type.cpp
+    src/retail/rpo_fight_conn_hud.cpp
+    src/retail/rpo_fight_conn_hud_hooks.cpp
     src/retail/rpo_max_ping.cpp
 )
 

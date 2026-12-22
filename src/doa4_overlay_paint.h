@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+#include "retail/rpo_fight_conn_hud.h"
+
 namespace doa4::overlay_paint {
 
 struct Content {
@@ -24,6 +26,7 @@ struct Content {
   std::string ready_peer;
   uint8_t ready_secs = 0;
   std::string friend_toast;        // bottom-center friend/invite toast notification; "" = none
+  rpo::fight_conn_hud::Snapshot fight_conn_hud;  // fight HUD Wired/Wi-Fi icon slots
   bool operator==(const Content&) const = default;
 };
 
