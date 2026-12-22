@@ -24,7 +24,7 @@ Forked from [parkerallan/doa4-recomp](https://github.com/parkerallan/doa4-recomp
   - [DOAX2 swimsuits](#doax2-swimsuits)
   - [DOA2U costumes](#doa2u-costumes)
   - [DOA3 costumes](#doa3-costumes)
-  - [Colour costumes](#colour-costumes)
+  - [Custom Costumes](#custom-costumes-1)
 - [The Esc menu and hotkeys](#the-esc-menu-and-hotkeys)
   - [Controller navigation](#controller-navigation)
   - [Hotkeys](#hotkeys)
@@ -95,7 +95,7 @@ All retail DOA ONLINE room modes are playable:
   - **DOAX2 swimsuits** (all 58 suits)
   - **DOA2U costumes** (including hairstyles, underwear variants, and accessories)
   - **DOA3 costumes** (including hairstyle variants)
-  - **Spartan-458 colour costumes** (COS. 8–11)
+  - **Spartan-458 Custom Costumes** (COS. 8–11)
   - **Extras costumes** (Helena's opera dress, Kokoro's kimonos, Christie's cutscene costume)
   - The **`RANDOM` costume slot** at the end of each character's list
 - **Automatic catalog sync:** Players exchange compact costume catalogs when joining a room. Anyone who owns the same custom costume sees it regardless of install order; players without it seamlessly see **COS. 1** with no desyncs.
@@ -214,10 +214,10 @@ Build the costumes of *Dead or Alive 3* (including hairstyle variants, shadows, 
 - **Time & space:** Cold import takes **~3 minutes** on a fast PC (longer on slower CPUs); warm re-imports finish in a few seconds. Output goes to `user/costumes/doa3`.
 - **Character Select filter:** Use **Left / Right** on the costume-set box in the upper right of the character portrait to switch between **ALL**, **DOA2U**, **DOA3**, **DOA4**, and **DOAX2** sets, with cursor memory per character and set-scoped **RANDOM**.
 
-### Colour costumes
+### Custom Costumes
 
-Alpha-152 and Spartan-458 include extra colour variants built locally on first launch (~1 second, ~86 MB in `user/colour_costumes`):
-- **Alpha-152** *(requires **Alpha-152 playable** in Extras; offline & private matches only)*: COS. 2 red, COS. 3 blue, COS. 4 lilac (with matching teleport glow).
+Alpha-152 and Spartan-458 include extra colour variants built locally on first launch (~1 second, ~94 MB in `user/colour_costumes`):
+- **Alpha-152** *(requires **Alpha-152 playable** in Extras; offline & private matches only)*: COS. 2 red, COS. 3 blue, COS. 4 lilac, COS. 5 light blue, COS. 6 dark purple (with matching teleport glow).
 - **Spartan-458** *(works offline, in DOA ONLINE, and in private matches)*: COS. 8 Halo 3 pink, COS. 9 Halo 3 orchid, COS. 10 Halo 2 orange, COS. 11 Halo 2 cyan.
 
 Turn off all non-retail custom costumes offline with **Esc -> Extras -> Vanilla DoA4 content only**.
@@ -362,14 +362,13 @@ Native Linux x86-64 builds (`DOA4-alpha-v...-Linux-x64.tar.gz`) ship with every 
 | Alpha-152 select-screen model hidden in mixed-swimsuit private online matches | She remains playable; only the preview model is hidden in that edge case. |
 | Game folder stored inside OneDrive can crash on start or fail to save | Move the game folder outside OneDrive (e.g., `C:\Games\Dead or Alive 4 Online`). |
 | Extras tab still prints `"DOAX2 swimsuits: N loaded"` while **Vanilla DoA4 content only** is enabled | Display text only; the swimsuits are hidden from costume select as expected. |
-| Interrupted first-start colour costume generation leaves a `.tmp` file in `user/colour_costumes/` | Harmless; the next start regenerates any missing costume and you can delete the `.tmp` file. |
+| Interrupted first-start Custom Costume generation leaves a `.tmp` file in `user/colour_costumes/` | Harmless; the next start regenerates any missing costume and you can delete the `.tmp` file. |
 
 ---
 
 ## Roadmap
 
 Planned (no dates):
-- **Friends list** for online play.
 - **Alpha-152 playable in DOA ONLINE lobby matches**.
 - **Jukebox mode** and **song import from other DOA games**.
 
