@@ -725,7 +725,13 @@ void MenuDialog::DrivePad(ImGuiIO& io) {
   namespace pm = doa4::pad_menu;
   rex::netplay::IHidTitleControl* hid = HidControl();
   if (!hid) return;
-  const auto sample = [hid](int slot, const rex::hid::PadState& g) {
+  // On the Controls tab, suppress analog-stick menu navigation so moving the sticks to inspect the live
+  // previews or test deadzones does not move the overlay focus cursor (D-pad, A/B, and LB/RB still navigate).
+  const bool suppress_stick_nav = current_tab_ == 1 && !confirm_open_;
+  const auto sample = [hid, suppress_stick_nav](int slot, const rex::hid::PadState& g) {
+    if (suppress_stick_nav) {
+      return pm::PadSample{uint16_t(g.buttons), 0, 0};
+    }
     const rex::hid::PadCalibration cal = CurrentCalibration(slot, hid);
     const rex::hid::StickAxes left =
         rex::hid::ApplyStickCalibration(cal.left, g.thumb_lx, g.thumb_ly);
