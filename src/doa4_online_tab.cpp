@@ -269,7 +269,8 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
   }
 
   if (view.show_rollback) {
-    ImGui::SeparatorText("Rollback netcode");
+    const bool rpo_mode = rpo::live::NameFieldShown(rpo::live::Started());
+    ImGui::SeparatorText(rpo_mode ? "Rollback netcode (Private matches)" : "Rollback netcode");
     ImGui::BeginDisabled(!view.rollback_enabled);
     bool rb_on = rex::cvar::Query<bool>("netplay_rollback");
     if (ImGui::Checkbox(kRollbackEnableLabel, &rb_on)) {
@@ -294,9 +295,12 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
         ImGui::TextWrapped("Rollback is off for this session (lockstep).");
       }
     } else if (!rb_on) {
-      ImGui::TextWrapped("Rollback is off; fights run in lockstep.");
+      ImGui::TextWrapped(rpo_mode ? "Private matches only: rollback is off; fights run in lockstep. DOA ONLINE lobbies always use rollback."
+                                  : "Rollback is off; fights run in lockstep.");
     } else {
-      ImGui::TextWrapped("Menus stay lockstep; fights roll back up to %d %s.", rb_win, rb_win == 1 ? "frame" : "frames");
+      ImGui::TextWrapped(rpo_mode ? "Private matches only: menus stay lockstep; fights roll back up to %d %s. DOA ONLINE lobbies always use rollback."
+                                  : "Menus stay lockstep; fights roll back up to %d %s.",
+                         rb_win, rb_win == 1 ? "frame" : "frames");
     }
     ImGui::PopStyleColor();
   }
