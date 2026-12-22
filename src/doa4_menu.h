@@ -24,6 +24,7 @@
 #include <string_view>
 
 #include <rex/hid/pad.h>
+#include <rex/hid/pad_calibration.h>
 #include <rex/netplay/hid_control.h>
 #include <rex/ui/ui_event.h>
 #include <rex/ui/ui_system.h>
@@ -42,6 +43,7 @@
 #include "doa4_hotkeys.h"
 #include "doa4_online_tab.h"
 #include "doa4_online_view.h"
+#include "doa4_pad_calibration_ui.h"
 #include "doa4_pad_menu.h"
 #include "doa4_photo_service.h"
 #include "doa4_sdk.h"
@@ -331,6 +333,12 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   void PollFreeCamPadListen(const rex::hid::PadState& pad);
   void SaveFreeCamPadBinds(const freecam::PadBindTable& binds);
   void SaveFreeCamKeyBinds(const freecam::KeyBindTable& binds);
+  void DrawSticksAndTriggersSection(rex::netplay::IHidTitleControl* hid,
+                                    rex::netplay::RawPadStatus pad_status,
+                                    const rex::hid::PadState& raw);
+  void ApplyAndSaveCalibration(rex::netplay::IHidTitleControl* hid,
+                               const rex::hid::PadCalibration& cal, bool save_toml);
+  void CancelCalibrationWizard(bool clear_note = true);
   rex::netplay::IHidTitleControl* HidControl() const;
   // Applies an outcome of hotkeys::Assign / ResetHotkeys / ResetKeyboard (the Keyboard and Hotkeys rows' one route): a
   // refusal goes to status_; else each change through SetAndSave in the order given, then a non-empty
@@ -396,6 +404,11 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   size_t listen_row_ = 0;
   uint32_t pad_held_ = 0;  // PadControl bits held since pad listening started
   bool pad_connected_ = false;  // last non-busy GetRawState answer for slot_
+  rex::hid::PadState pad_last_state_{};  // last kOk GetRawState payload for slot_ (prevents kBusy flicker/zero reads)
+  bool pad_has_state_ = false;
+  pad_cal_ui::Wizard cal_wizard_;
+  std::string cal_note_;
+  bool cal_note_ok_ = true;
   double next_save_poll_ = 0.0;  // ImGui time of the next "has the game saved?" check
   bool wipe_armed_ = false;      // the first press of "Wipe unlocks..." happened
   // The Physics block's np::SessionBust(), asked once per opening (the dialog is per opening): the session's values

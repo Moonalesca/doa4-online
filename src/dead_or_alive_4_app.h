@@ -52,6 +52,7 @@
 #include <rex/logging/log_category.h>
 #include <rex/logging/logger.h>
 #include <rex/module.h>
+#include <rex/hid/pad_calibration.h>
 #include <rex/netplay/audio_control.h>
 #include <rex/netplay/hid_control.h>
 #include <rex/netplay/lockstep.h>
@@ -3079,10 +3080,14 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         }
         const bool guide = (raw.state.buttons & doa4::pad_menu::kGuide) != 0;
         if (guide_watch_[slot].Step(guide, focus)) GuideToggle(slot);
+        const rex::hid::PadCalibration cal = hid->GetPadCalibration(static_cast<uint32_t>(slot));
+        const rex::hid::StickAxes fc_left =
+            rex::hid::ApplyStickCalibration(cal.left, raw.state.thumb_lx, raw.state.thumb_ly);
+        const rex::hid::StickAxes fc_right =
+            rex::hid::ApplyStickCalibration(cal.right, raw.state.thumb_rx, raw.state.thumb_ry);
         doa4::freecam::runtime::FeedPadSample(slot, raw.state.buttons, raw.state.left_trigger,
-                                              raw.state.right_trigger, raw.state.thumb_lx,
-                                              raw.state.thumb_ly, raw.state.thumb_rx,
-                                              raw.state.thumb_ry, focus);
+                                              raw.state.right_trigger, fc_left.x, fc_left.y,
+                                              fc_right.x, fc_right.y, focus);
       }
       const bool freecam_now = doa4::freecam::runtime::Active();
       if (freecam_now != freecam_was_active_) {
