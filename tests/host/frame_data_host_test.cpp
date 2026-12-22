@@ -907,6 +907,6 @@ int main() {
   TestPauseFreezeAndRoundReset();
   TestRollbackRewindAndResim();
 
-  std::printf("frame_data_host_test: %d checks, %d failures\n", g_checks, g_failures);
+  std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

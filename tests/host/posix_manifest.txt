@@ -71,6 +71,7 @@ easy_mode | tests/host/easy_mode_host_test.cpp src/doa4_easy_mode.cpp |
 extras | tests/host/extras_host_test.cpp src/doa4_extras.cpp src/doa4_unlocks.cpp src/doa4_backup.cpp |
 file_rows | tests/host/file_rows_host_test.cpp src/doa4_file_rows.cpp |
 fire_audio | tests/host/fire_audio_host_test.cpp |
+frame_data | tests/host/frame_data_host_test.cpp src/doa4_frame_data.cpp | -D_GLIBCXX_ASSERTIONS
 freecam | tests/host/freecam_host_test.cpp src/doa4_freecam.cpp | -D_GLIBCXX_ASSERTIONS
 freecam_binds | tests/host/freecam_binds_host_test.cpp src/doa4_freecam_binds.cpp src/doa4_freecam_state.cpp | -D_GLIBCXX_ASSERTIONS
 freecam_state | tests/host/freecam_state_host_test.cpp src/doa4_freecam_state.cpp | -D_GLIBCXX_ASSERTIONS
@@ -107,7 +108,7 @@ online_item_block | tests/host/online_item_block_host_test.cpp |
 online_view | tests/host/online_view_host_test.cpp src/doa4_online_view.cpp src/doa4_doa3_import_flow.cpp src/doa4_doa2u_import_flow.cpp src/doa4_doa2u_import_runner.cpp src/doa4_doa2u_importer_get.cpp src/doa4_doa2u_import_swap.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp src/net/np_rules.cpp src/net/np_wire.cpp | -D_GLIBCXX_ASSERTIONS
 overlay_paint | tests/host/overlay_paint_host_test.cpp |
 pad_box | tests/host/pad_box_host_test.cpp src/doa4_pad_box.cpp | -D_GLIBCXX_ASSERTIONS
-pad_calibration_ui | tests/host/pad_calibration_ui_host_test.cpp src/doa4_pad_calibration_ui.cpp | -I src -D_GLIBCXX_ASSERTIONS
+pad_calibration_ui | tests/host/pad_calibration_ui_host_test.cpp src/doa4_pad_calibration_ui.cpp | -D_GLIBCXX_ASSERTIONS -I src
 pad_menu | tests/host/pad_menu_host_test.cpp src/doa4_pad_menu.cpp | -D_GLIBCXX_ASSERTIONS
 pause_reset | tests/host/pause_reset_host_test.cpp |
 photo | tests/host/photo_host_test.cpp src/doa4_photo.cpp |

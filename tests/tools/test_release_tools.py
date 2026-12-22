@@ -5196,8 +5196,8 @@ POSIX_SDK_MANIFEST = os.path.join(HOST, "posix_sdk_manifest.txt")
 # The SDK's tests/host/run_<name>_test.bat files on ReXGlue v0.13.0 (`rx013-040-sdk`): the SDK list names each once.
 # The Linux job compares the list with the SDK checkout itself (--check-names --repo); this copy is what the suite can
 # see without an SDK.
-SDK_HOST_RUNNERS = ("cp_discard", "cp_drain", "savestate_announce", "savestate_log", "savestate_map",
-                    "savestate_observe", "savestate_threads", "savestate_view",
+SDK_HOST_RUNNERS = ("cp_discard", "cp_drain", "pad_calibration", "savestate_announce", "savestate_log",
+                    "savestate_map", "savestate_observe", "savestate_threads", "savestate_view",
                     "submit_snapshot", "unlocked", "upload_segment")
 
 
@@ -5226,11 +5226,12 @@ def test_linux_sdk_list(root):
     check(bool(raw) and not errors and b"\r" not in raw, f"sdk list: posix_sdk_manifest.txt is there, LF only, parses with no error: {errors}")
     want_run = [("cp_discard", ["tests/host/cp_discard_host_test.cpp"], ["-I", "include"]),
                 ("cp_drain", ["tests/host/cp_drain_host_test.cpp"], ["-I", "include"]),
+                ("pad_calibration", ["tests/host/pad_calibration_host_test.cpp"], ["-I", "include"]),
                 ("submit_snapshot", ["tests/host/submit_snapshot_host_test.cpp", "src/gpu/submit_snapshot.cpp"],
                  ["-I", "include", "-DREX_SUBMIT_SNAPSHOT_HOST_TEST", "-pthread"]),
                 ("unlocked", ["tests/host/unlocked_host_test.cpp"], ["-I", "include", "-ffp-contract=off"]),
                 ("upload_segment", ["tests/host/upload_segment_host_test.cpp"], ["-I", "include", "-I", "src"])]
-    check(runs == want_run, f"sdk list: run lines match cp_discard, cp_drain, submit_snapshot, unlocked and upload_segment: {runs}")
+    check(runs == want_run, f"sdk list: run lines match cp_discard, cp_drain, pad_calibration, submit_snapshot, unlocked and upload_segment: {runs}")
     run_names = {r[0] for r in want_run}
     want_left = [(n, "Windows-only memory_win.cpp and VirtualProtect test harness") for n in SDK_HOST_RUNNERS if n not in run_names]
     check(len(left) == len(want_left) and sorted(left) == want_left,
