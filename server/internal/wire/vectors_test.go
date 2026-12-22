@@ -375,3 +375,43 @@ func TestHandshakeFrameReads(t *testing.T) {
 		t.Errorf("challenge body: %v", err)
 	}
 }
+
+func TestLobbyUxVectorsPresent(t *testing.T) {
+	raw, err := os.ReadFile(vectorPath)
+	if err != nil {
+		t.Fatalf("read vectors: %v", err)
+	}
+	var got []vecEntry
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("parse vectors: %v", err)
+	}
+	byName := map[string]vecEntry{}
+	for _, e := range got {
+		byName[e.Name] = e
+	}
+	wantNames := []string{
+		"members_conn_flags",
+		"conn_type_set",
+		"room_probe_req",
+		"room_probe_grant",
+		"room_join_ping",
+		"room_rejoin",
+		"udp_pre_probe",
+		"udp_pre_pong",
+	}
+	for _, name := range wantNames {
+		if _, ok := byName[name]; !ok {
+			t.Errorf("vector file missing %q", name)
+		}
+	}
+	if e, ok := byName["members_conn_flags"]; ok {
+		b, err := hex.DecodeString(e.Hex)
+		if err != nil {
+			t.Fatalf("members_conn_flags bad hex: %v", err)
+		}
+		m, err := UnmarshalMembers(b)
+		if err != nil || len(m.Members) == 0 || m.Members[0].Flags != (0x01|(2<<1)) {
+			t.Errorf("members_conn_flags decoded %#v (%v), want member[0].Flags == 0x05", m, err)
+		}
+	}
+}

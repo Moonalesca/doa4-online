@@ -463,6 +463,35 @@
     }
   },
   {
+    "name": "members_conn_flags",
+    "side": "tcp",
+    "type": 50,
+    "hex": "95969798999a9b9cf5f6f7f8f9fafbfcfdfeff00010203040102cc020100cc0201000000090008486f73745769666905c000021e60c3dd030200dd030200000009000a4775657374576972656402c633642861c3",
+    "fields": {
+      "sid": "95969798999a9b9c",
+      "token": "f5f6f7f8f9fafbfcfdfeff0001020304",
+      "verdict": 1,
+      "members": [
+        {
+          "number": 66252,
+          "xuid": 2533274790462156,
+          "name": "HostWifi",
+          "flags": 5,
+          "ip": "c000021e",
+          "port": 50016
+        },
+        {
+          "number": 132061,
+          "xuid": 2533274790527965,
+          "name": "GuestWired",
+          "flags": 2,
+          "ip": "c6336428",
+          "port": 50017
+        }
+      ]
+    }
+  },
+  {
     "name": "room_gone",
     "side": "tcp",
     "type": 51,
@@ -912,6 +941,61 @@
     }
   },
   {
+    "name": "conn_type_set",
+    "side": "tcp",
+    "type": 94,
+    "hex": "02",
+    "fields": {
+      "conn_type": 2
+    }
+  },
+  {
+    "name": "room_probe_req",
+    "side": "tcp",
+    "type": 96,
+    "hex": "e1e2e3e4e5e6e7e8",
+    "fields": {
+      "sid": "e1e2e3e4e5e6e7e8"
+    }
+  },
+  {
+    "name": "room_probe_grant",
+    "side": "tcp",
+    "type": 97,
+    "hex": "747372710c960003020100cb00710a40d4e2e3e4e5e6e7e8e9eaebecedeeeff0f1",
+    "fields": {
+      "req": 1903326068,
+      "status": 12,
+      "max_ping_ms": 150,
+      "host_number": 66051,
+      "host_ip": "cb00710a",
+      "host_port": 54336,
+      "probe_token": "e2e3e4e5e6e7e8e9eaebecedeeeff0f1"
+    }
+  },
+  {
+    "name": "room_join_ping",
+    "side": "tcp",
+    "type": 98,
+    "hex": "e3e4e5e6e7e8e9eae4e5e6e7e8e9eaebecedeeeff0f1f2f3540002",
+    "fields": {
+      "sid": "e3e4e5e6e7e8e9ea",
+      "probe_token": "e4e5e6e7e8e9eaebecedeeeff0f1f2f3",
+      "measured_rtt_ms": 84,
+      "path": 2
+    }
+  },
+  {
+    "name": "room_rejoin",
+    "side": "tcp",
+    "type": 99,
+    "hex": "e5e6e7e8e9eaebece6e7e8e9eaebecedeeeff0f1f2f3f4f5",
+    "fields": {
+      "sid": "e5e6e7e8e9eaebec",
+      "token": "e6e7e8e9eaebecedeeeff0f1f2f3f4f5"
+    }
+  },
+  {
     "name": "udp_hello0",
     "side": "udp",
     "type": 1,
@@ -1015,6 +1099,34 @@
       "to": 1029,
       "chan": 1,
       "payload": "1112131415161718"
+    }
+  },
+  {
+    "name": "udp_pre_probe",
+    "side": "udp",
+    "type": 9,
+    "hex": "4434524d0109535455565758595a5b5c5d5e5f60616201050000020600000700000050e20100c633643744c4",
+    "fields": {
+      "probe_token": "535455565758595a5b5c5d5e5f606162",
+      "from": 1281,
+      "to": 1538,
+      "id": 7,
+      "t_ms": 123472,
+      "peer_ip": "c6336437",
+      "peer_port": 50244
+    }
+  },
+  {
+    "name": "udp_pre_pong",
+    "side": "udp",
+    "type": 10,
+    "hex": "4434524d010a636465666768696a6b6c6d6e6f70717202060000010500000700000051e20100",
+    "fields": {
+      "probe_token": "636465666768696a6b6c6d6e6f707172",
+      "from": 1538,
+      "to": 1281,
+      "id": 7,
+      "t_ms": 123473
     }
   },
   {

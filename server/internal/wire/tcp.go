@@ -65,6 +65,25 @@ const (
 	TypeFriendPresencePush uint8 = 91
 	TypeFriendEventPush    uint8 = 92
 	TypeFriendInvitePush   uint8 = 93
+	TypeConnTypeSet        uint8 = 94
+	TypeRoomProbeReq       uint8 = 96
+	TypeRoomProbeGrant     uint8 = 97
+	TypeRoomJoinPing       uint8 = 98
+	TypeRoomRejoin         uint8 = 99
+)
+
+// Member.Flags bits, connection types, and room reply statuses (proto 3 additive).
+const (
+	MemberFlagHost      uint8 = 1 << 0
+	MemberFlagConnMask  uint8 = 0x06
+	MemberFlagConnShift uint8 = 1
+
+	ConnUnknown uint8 = 0
+	ConnWired   uint8 = 1
+	ConnWifi    uint8 = 2
+
+	StatusPingTooHigh   uint8 = 11
+	StatusProbeRequired uint8 = 12
 )
 
 // Promo flags and claim stages.
@@ -1942,4 +1961,132 @@ func (m FriendInvitePush) encode(w *wr)    { writeFriendInviteEntry(w, m.Invite)
 func (m FriendInvitePush) Marshal() []byte { return encodeStrict(m) }
 func UnmarshalFriendInvitePush(b []byte) (FriendInvitePush, error) {
 	return decodeWith(b, func(r *rd) (m FriendInvitePush) { m.Invite = readFriendInviteEntry(r); return })
+}
+
+// ---- connection type, pre-join ping probe & room rejoin (types 94, 96..99) ----
+
+// ConnTypeSet is CONN_TYPE_SET (type 94): u8 conn_type (0..2).
+type ConnTypeSet struct {
+	ConnType uint8 `wire:"conn_type"`
+}
+
+func (m ConnTypeSet) encode(w *wr) {
+	if m.ConnType > ConnWifi {
+		w.boundPanic("conn_type", "%d, allowed 0 to %d", m.ConnType, ConnWifi)
+	}
+	w.u8(m.ConnType)
+}
+
+func (m ConnTypeSet) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalConnTypeSet(b []byte) (ConnTypeSet, error) {
+	return decodeWith(b, func(r *rd) (m ConnTypeSet) {
+		m.ConnType = r.u8()
+		if r.err == nil && m.ConnType > ConnWifi {
+			r.fail(ErrValue, "conn_type", "%d, allowed 0 to %d", m.ConnType, ConnWifi)
+		}
+		return
+	})
+}
+
+// RoomProbeReq is ROOM_PROBE_REQ (type 96): sid[8].
+type RoomProbeReq struct {
+	Sid [8]byte `wire:"sid"`
+}
+
+func (m RoomProbeReq) encode(w *wr)    { w.raw(m.Sid[:]) }
+func (m RoomProbeReq) Marshal() []byte { return encodeStrict(m) }
+func UnmarshalRoomProbeReq(b []byte) (RoomProbeReq, error) {
+	s, err := readSid(b)
+	return RoomProbeReq{Sid: s}, err
+}
+
+// RoomProbeGrant is ROOM_PROBE_GRANT (type 97).
+type RoomProbeGrant struct {
+	Req        uint32   `wire:"req"`
+	Status     uint8    `wire:"status"`
+	MaxPingMs  uint16   `wire:"max_ping_ms"`
+	HostNumber uint32   `wire:"host_number"`
+	HostIp     [4]byte  `wire:"host_ip"`
+	HostPort   uint16   `wire:"host_port"`
+	ProbeToken [16]byte `wire:"probe_token"`
+}
+
+func (m RoomProbeGrant) encode(w *wr) {
+	w.u32(m.Req)
+	w.u8(m.Status)
+	w.u16(m.MaxPingMs)
+	w.u32(m.HostNumber)
+	w.raw(m.HostIp[:])
+	w.u16(m.HostPort)
+	w.raw(m.ProbeToken[:])
+}
+
+func (m RoomProbeGrant) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalRoomProbeGrant(b []byte) (RoomProbeGrant, error) {
+	return decodeWith(b, func(r *rd) (m RoomProbeGrant) {
+		m.Req = r.u32()
+		m.Status = r.u8()
+		m.MaxPingMs = r.u16()
+		m.HostNumber = r.u32()
+		r.fixed(m.HostIp[:])
+		m.HostPort = r.u16()
+		r.fixed(m.ProbeToken[:])
+		return
+	})
+}
+
+// RoomJoinPing is ROOM_JOIN_PING (type 98). Path is 0..2 (0=none, 1=relay, 2=direct).
+type RoomJoinPing struct {
+	Sid           [8]byte  `wire:"sid"`
+	ProbeToken    [16]byte `wire:"probe_token"`
+	MeasuredRttMs uint16   `wire:"measured_rtt_ms"`
+	Path          uint8    `wire:"path"`
+}
+
+func (m RoomJoinPing) encode(w *wr) {
+	if m.Path > 2 {
+		w.boundPanic("path", "%d, allowed 0 to 2", m.Path)
+	}
+	w.raw(m.Sid[:])
+	w.raw(m.ProbeToken[:])
+	w.u16(m.MeasuredRttMs)
+	w.u8(m.Path)
+}
+
+func (m RoomJoinPing) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalRoomJoinPing(b []byte) (RoomJoinPing, error) {
+	return decodeWith(b, func(r *rd) (m RoomJoinPing) {
+		r.fixed(m.Sid[:])
+		r.fixed(m.ProbeToken[:])
+		m.MeasuredRttMs = r.u16()
+		m.Path = r.u8()
+		if r.err == nil && m.Path > 2 {
+			r.fail(ErrValue, "path", "%d, allowed 0 to 2", m.Path)
+		}
+		return
+	})
+}
+
+// RoomRejoin is ROOM_REJOIN (type 99): sid[8], token[16].
+type RoomRejoin struct {
+	Sid   [8]byte  `wire:"sid"`
+	Token [16]byte `wire:"token"`
+}
+
+func (m RoomRejoin) encode(w *wr) {
+	w.raw(m.Sid[:])
+	w.raw(m.Token[:])
+}
+
+func (m RoomRejoin) Marshal() []byte { return encodeStrict(m) }
+
+func UnmarshalRoomRejoin(b []byte) (RoomRejoin, error) {
+	return decodeWith(b, func(r *rd) (m RoomRejoin) {
+		r.fixed(m.Sid[:])
+		r.fixed(m.Token[:])
+		return
+	})
 }
