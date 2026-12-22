@@ -21,8 +21,8 @@ inline constexpr uint32_t kSettingsPanelOpenAddr = 0x82E754A8u;  // u8: UiRoomSe
 inline constexpr uint32_t kSettingsViewFadeAddr = 0x82E754ACu;   // sub_824D2810 viewer fade: (1 - +12) * +0 > 0
 inline constexpr uint32_t kSaveSlotPtrAddr = 0x83035CC8u;        // u32: non-zero when user profile is loaded
 inline constexpr uint32_t kLangByteAddr = 0x82FCC7AFu;           // u8: active language index (0..7)
-inline constexpr uint32_t kCanvasDestWAddr = 0x8357D0D0u;        // u32: current 2D canvas destination width
-inline constexpr uint32_t kCanvasDestHAddr = 0x8357D0D4u;        // u32: current 2D canvas destination height
+inline constexpr uint32_t kCanvasVirtWAddr = 0x82C68CC4u;        // u32: active 2D virtual canvas width (sub_823BF868)
+inline constexpr uint32_t kCanvasVirtHAddr = 0x82C68CC8u;        // u32: active 2D virtual canvas height (sub_823BF868)
 
 // Localized section label pointer tables (8 x u32 UTF-16BE ptr, lang 0..7; r20 = 0x82F53BB8).
 inline constexpr uint32_t kLabelRoundsTableAddr = 0x82F575D8u;   // r20 + 14880 ("Match Point")

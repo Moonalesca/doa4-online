@@ -197,8 +197,8 @@ REX_HOOK_RAW(sub_8239D4C8) {
   const lr::RulesCardLayout lay = lr::ComputeRulesCardLayout(rules);
   const uint32_t color = (static_cast<uint32_t>(alpha_byte) << 24) | 0x00FFFFFFu;
 
-  const uint32_t orig_w = LoadU32(base, lr::kCanvasDestWAddr);
-  const uint32_t orig_h = LoadU32(base, lr::kCanvasDestHAddr);
+  const uint32_t orig_w = LoadU32(base, lr::kCanvasVirtWAddr);
+  const uint32_t orig_h = LoadU32(base, lr::kCanvasVirtHAddr);
   const bool profile_loaded = LoadU32(base, lr::kSaveSlotPtrAddr) != 0u;
   const uint32_t lang = lr::ClampLanguageIndex(profile_loaded, base[lr::kLangByteAddr]);
 

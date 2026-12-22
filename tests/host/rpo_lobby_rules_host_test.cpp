@@ -3,9 +3,9 @@
 #include "../../src/retail/rpo_lobby_rules.h"
 
 #include <array>
-#include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <span>
 
