@@ -73,8 +73,10 @@
 #include "rp_switch.h"
 #include "rpo_catalog.h"
 #include "rpo_client.h"
+#include "rpo_conn_type.h"
 #include "rpo_friends.h"
 #include "rpo_identity.h"
+#include "rpo_max_ping.h"
 #include "rpo_net.h"
 #include "rpo_board_hold.h"  // M1 B3: kBoardViews (kPrefetchViews)
 #include "rpo_economy.h"     // Server-authoritative economy state and match outcome mapping
@@ -345,6 +347,7 @@ void SetCarrierPortForTest(uint16_t first_port);
 // log line; a status changes only the request it answers. The abandoned list holds at most the client's 64 tickets, each
 // for at most kExpireMs.
 inline constexpr uint32_t kHoldMs = 5000;
+inline constexpr uint32_t kProbeHoldExtraMs = 2000;
 inline constexpr uint32_t kExpireMs = 8000;  // = ClientConfig::request_limit_ms
 inline constexpr uint32_t kHeartbeatMs = 5000;
 inline constexpr uint32_t kRejoinMs = 5000;
@@ -496,6 +499,7 @@ struct ListedRoom {
   uint16_t host_rtt_ms = 0;
   std::vector<uint8_t> qos;
   uint8_t total = 0;
+  uint16_t max_ping_ms = 0;
 };
 std::map<uint64_t, ListedRoom> LastRoomList();  // the kept entries of the latest ROOM_LIST, by sid
 
@@ -788,5 +792,24 @@ void SetLiveNotifyReady(bool ready);
 bool TakeInviteAcceptedNotify();
 bool TakePendingInviteInfo(std::array<uint8_t, friends::kXInviteInfoSize>* out);
 bool PeekPendingInviteRoom(uint64_t sid, wire::RoomEntry* out);
+
+// Connection type (Feature 1): returns the cached conn type for xuid from the current room's MEMBERS flags
+// (or the locally detected conn type for our own XUID before MEMBERS arrives); kUnknown otherwise.
+ConnType ConnTypeOfXuid(uint64_t xuid);
+
+// Create-lobby Max Ping setting (Feature 3): sanitized to {0, 50, 100, 150, 200}.
+void SetCreateMaxPing(uint16_t ms);
+uint16_t CreateMaxPing();
+
+// One-shot ping refusal latched when FinishJoin sees StatusPingTooHigh (11).
+struct PingRefusal {
+  uint16_t measured_rtt_ms = 0xFFFF;
+  uint16_t max_ping_ms = 0;
+  bool operator==(const PingRefusal&) const = default;
+};
+std::optional<PingRefusal> TakePingRefusal();
+
+// TEST SEAM: overrides OS outbound interface detection for later online starts. ResetForTest leaves it as it is.
+void SetConnTypeDetectorForTest(std::function<ConnType(uint32_t ipv4_host_order, uint16_t port)> fn);
 
 }  // namespace doa4::rpo::live

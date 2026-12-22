@@ -48,6 +48,7 @@
 
 // Below the Windows headers: posix_manifest.txt names winsock2.h at line 29 of this file (tests/tools pins it)
 #include "../../src/retail/rpo_match.h"
+#include "../../src/retail/rpo_max_ping.h"
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -3473,6 +3474,183 @@ void MemberAndServerSilenceMs() {
   r.car.Stop();
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Pre-join hole-punch probing (Task 6).
+void PreJoinProbeGroup() {
+  // 1. Creator responder: server-relayed KindPreProbe echoes KindPrePong to server AND sends up to 2 direct hole-punch
+  //    KindPrePong packets per probe_token to peer_ip:peer_port without touching members_ or inbound game ring.
+  {
+    Lines* log = OwnLog();
+    Rig creator;
+    Fake peer;
+    CHECK(peer.u.Open() && creator.Up(true, false, log, kB));
+    const wire::Token tok = Tok(0xE1);
+    creator.Set(100000);
+
+    // Wrong `to` is ignored.
+    wire::PreProbe wrong_to{tok, kMe, 9999u, 1u, 100000u, {127, 0, 0, 1}, peer.u.port};
+    creator.To(wire::Encode(wrong_to));
+    Quiet(40);
+    CHECK(creator.fake.Drain(wire::kKindPrePong, 20) == 0);
+    CHECK(peer.Drain(wire::kKindPrePong, 20) == 0);
+
+    // Relayed probes 0, 1, 2 with same token: server gets all 3 echoes, peer gets at most 2 direct hole punches.
+    for (uint32_t id = 0; id < 3; ++id) {
+      wire::PreProbe pp{tok, kMe, kB, id, 100000u + id, {127, 0, 0, 1}, peer.u.port};
+      creator.To(wire::Encode(pp));
+      auto srv_pong = creator.fake.Take(wire::kKindPrePong, [id](const Bytes& b) {
+        auto m = wire::DecodePrePong(b);
+        return m && m->id == id;
+      });
+      auto dm = srv_pong ? wire::DecodePrePong(*srv_pong) : std::nullopt;
+      CHECK(dm && dm->probe_token == tok && dm->from == kB && dm->to == kMe && dm->t_ms == 100000u + id);
+    }
+    peer.Pump(60);
+    size_t direct_punches = 0;
+    for (const auto& b : peer.got) {
+      auto m = wire::DecodePrePong(b);
+      if (m && m->probe_token == tok && m->from == kB && m->to == kMe) ++direct_punches;
+    }
+    CHECK(direct_punches >= 1 && direct_punches <= 2);
+
+    // Direct KindPreProbe from peer echoes back to peer only (not server).
+    wire::PreProbe direct_req{tok, kMe, kB, 42u, 100050u, {}, 0};
+    peer.u.Send(creator.car.port(), wire::Encode(direct_req));
+    auto direct_pong = peer.Take(wire::kKindPrePong, [](const Bytes& b) {
+      auto m = wire::DecodePrePong(b);
+      return m && m->id == 42u;
+    });
+    CHECK(direct_pong.has_value());
+    CHECK(creator.fake.Drain(wire::kKindPrePong, 40) == 0);
+
+    // Must not touch inbound game ring or held datagrams.
+    Bytes d;
+    uint32_t from = 0;
+    CHECK(!creator.car.RecvForGame(&d, &from));
+    CHECK(creator.car.counters().delivered == 0 && creator.car.counters().held == 0);
+    CHECK(creator.car.counters().pre_probes_answered == 4);
+
+    const uint16_t peer_port = peer.u.port;
+    const uint16_t fake_port = creator.fake.u.port;
+    creator.car.Stop();
+    g_log_checks.push_back({log, {54321, fake_port, peer_port}, "pre-join creator"});
+  }
+
+  // 2. Joiner: BeginPreJoinProbe completes early on 3 direct replies with direct lower-middle median;
+  //    duplicate direct replies for the same probe_id do not inflate direct_count; CancelPreJoinProbe resets.
+  {
+    Lines* log = OwnLog();
+    Rig joiner;
+    Fake host;
+    CHECK(host.u.Open() && joiner.Up(true, false, log, kMe));
+    const wire::Token tok = Tok(0xE2);
+    const uint32_t t0 = 200000;
+    joiner.Set(t0);
+    joiner.car.BeginPreJoinProbe(kB, host.u.Ep(), tok);
+
+    // Probe 0 leaves to server (peer_ip=0, peer_port=0) and directly to host.
+    auto sp0 = joiner.fake.Take(wire::kKindPreProbe);
+    auto hp0 = host.Take(wire::kKindPreProbe);
+    auto sp0m = sp0 ? wire::DecodePreProbe(*sp0) : std::nullopt;
+    auto hp0m = hp0 ? wire::DecodePreProbe(*hp0) : std::nullopt;
+    CHECK(sp0m && sp0m->probe_token == tok && sp0m->from == kMe && sp0m->to == kB && sp0m->id == 0 &&
+          sp0m->peer_ip == (std::array<uint8_t, 4>{0, 0, 0, 0}) && sp0m->peer_port == 0);
+    CHECK(hp0m && hp0m->probe_token == tok && hp0m->from == kMe && hp0m->to == kB && hp0m->id == 0);
+
+    // Direct reply 0 at +25 ms, plus duplicate direct reply 0 and relay reply 0.
+    joiner.Set(t0 + 25);
+    host.u.Send(joiner.car.port(), wire::Encode(wire::PrePong{tok, kB, kMe, 0u, t0}));
+    host.u.Send(joiner.car.port(), wire::Encode(wire::PrePong{tok, kB, kMe, 0u, t0}));
+    joiner.To(wire::Encode(wire::PrePong{tok, kB, kMe, 0u, t0}));
+    Quiet(30);
+    CHECK(!joiner.car.PollPreJoinProbe().done);
+
+    // Probe 1 at +120 ms, direct reply at +30 ms.
+    joiner.Set(t0 + 120);
+    CHECK(host.Take(wire::kKindPreProbe, [](const Bytes& b) {
+      auto m = wire::DecodePreProbe(b);
+      return m && m->id == 1u;
+    }).has_value());
+    joiner.Set(t0 + 150);
+    host.u.Send(joiner.car.port(), wire::Encode(wire::PrePong{tok, kB, kMe, 1u, t0 + 120}));
+    Quiet(30);
+    CHECK(!joiner.car.PollPreJoinProbe().done);
+
+    // Probe 2 at +240 ms, direct reply at +10 ms -> 3 direct replies {10, 25, 30}, median 25.
+    joiner.Set(t0 + 240);
+    CHECK(host.Take(wire::kKindPreProbe, [](const Bytes& b) {
+      auto m = wire::DecodePreProbe(b);
+      return m && m->id == 2u;
+    }).has_value());
+    joiner.Set(t0 + 250);
+    host.u.Send(joiner.car.port(), wire::Encode(wire::PrePong{tok, kB, kMe, 2u, t0 + 240}));
+    PreJoinProbeResult res;
+    CHECK(W([&] {
+      res = joiner.car.PollPreJoinProbe();
+      return res.done;
+    }));
+    CHECK(res.path == PreJoinProbePlanner::kPathDirect && res.rtt_ms == 25u);
+    Bytes d;
+    uint32_t from = 0;
+    CHECK(!joiner.car.RecvForGame(&d, &from));
+
+    // Cancel resets state cleanly and suppresses further probes.
+    joiner.Set(t0 + 2000);
+    joiner.car.BeginPreJoinProbe(kB, host.u.Ep(), Tok(0xE3));
+    CHECK(host.Take(wire::kKindPreProbe, [](const Bytes& b) {
+      auto m = wire::DecodePreProbe(b);
+      return m && m->probe_token == Tok(0xE3) && m->id == 0u;
+    }).has_value());
+    joiner.car.CancelPreJoinProbe();
+    CHECK(!joiner.car.PollPreJoinProbe().done);
+    joiner.Set(t0 + 2500);
+    CHECK(host.Drain(wire::kKindPreProbe, 40, [](const Bytes& b) {
+      auto m = wire::DecodePreProbe(b);
+      return m && m->probe_token == Tok(0xE3);
+    }) == 0);
+
+    // Hard timeout (1000 ms) with no replies -> {true, 0xFFFF, 0}.
+    joiner.Set(t0 + 4000);
+    joiner.car.BeginPreJoinProbe(kB, host.u.Ep(), Tok(0xE4));
+    joiner.Set(t0 + 5000);
+    CHECK(W([&] {
+      res = joiner.car.PollPreJoinProbe();
+      return res.done;
+    }));
+    CHECK(res.rtt_ms == PreJoinProbePlanner::kInvalidRttMs && res.path == PreJoinProbePlanner::kPathNone);
+
+    const uint16_t host_port = host.u.port;
+    const uint16_t fake_port = joiner.fake.u.port;
+    joiner.car.Stop();
+    g_log_checks.push_back({log, {54321, fake_port, host_port}, "pre-join joiner"});
+  }
+
+  // 3. Creator rate limit caps pre-probe replies at 30/s across a 1 s window.
+  {
+    Rig creator;
+    CHECK(creator.Up(true, false, nullptr, kB));
+    const wire::Token tok = Tok(0xE5);
+    creator.Set(300000);
+    for (uint32_t i = 0; i < 40; ++i) {
+      wire::PreProbe pp{tok, kMe, kB, i, 300000u, {}, 0};
+      creator.To(wire::Encode(pp));
+    }
+    CHECK(W([&] {
+      const auto c = creator.car.counters();
+      return c.pre_probes_answered + c.pre_probes_dropped == 40;
+    }));
+    CHECK(creator.car.counters().pre_probes_answered == 30);
+    CHECK(creator.car.counters().pre_probes_dropped == 10);
+    CHECK(creator.fake.Drain(wire::kKindPrePong, 60) == 30);
+
+    // After 1 s window expires, replies resume.
+    creator.Set(301000);
+    creator.To(wire::Encode(wire::PreProbe{tok, kMe, kB, 99u, 301000u, {}, 0}));
+    CHECK(W([&] { return creator.car.counters().pre_probes_answered == 31; }));
+    creator.car.Stop();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3648,6 +3826,7 @@ int main() {
     CHECK(!r.car.RecvForGame(&d, &from));
     r.car.Stop();
   }
+  PreJoinProbeGroup();
   // a session whose fake port is known, for the grep (the HELLO_OK port 54321 is in every Rig's answers)
   std::vector<uint16_t> ports = {54321};
   {
