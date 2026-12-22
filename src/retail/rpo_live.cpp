@@ -1773,7 +1773,7 @@ uint32_t FinishJoin(uint32_t ticket) {
     } else {
       // joined a room the game has since left (a leave or delete reported while it was held): left again
       if (h.join_result == 0) c->Post(wire::kTypeRoomLeave, wire::Encode(wire::RoomLeave{SidBytes(h.sid)}));
-      if (h.ping_refused) r.pending_ping_refusal = h.refusal;
+      if (h.ping_refused && r.sid == h.sid) r.pending_ping_refusal = h.refusal;
       EndRoomLocked(r, h.sid);
     }
   }

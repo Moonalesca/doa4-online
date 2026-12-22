@@ -3911,6 +3911,18 @@ static void CreateMaxPingAndJoinPaths() {
   CHECK(refusal.has_value() && refusal->max_ping_ms == 100 && refusal->measured_rtt_ms != 0xFFFF);
   CHECK(!live::TakePingRefusal().has_value());
 
+  // 5. A ping refusal on a stale/superseded join (r.sid != h.sid) must not latch TakePingRefusal().
+  At(9000);
+  const uint32_t j_sup = live::BeginJoin(kSidHigh);
+  CHECK(j_sup != 0);
+  CHECK(drive_join(j_sup, 9000));
+  const uint32_t j_new = live::BeginJoin(kSidOff);
+  CHECK(j_new != 0 && WaitUntil([&] { return live::Ready(j_new); }, 500));
+  CHECK(live::FinishJoin(j_new) == 0);
+  CHECK(live::FinishJoin(j_sup) == live::kRefusedResult);
+  CHECK(!live::TakePingRefusal().has_value());
+  live::Report(wire::kTypeRoomLeave, kSidOff);
+
   host_udp.Stop();
   live::ResetForTest();
 }

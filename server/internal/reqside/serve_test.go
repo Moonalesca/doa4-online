@@ -3926,6 +3926,71 @@ func TestConnTypeSetUpdatesMemberFlags(t *testing.T) {
 	se.waitFor("bad conn_type closes conn", func() bool { return b.srvEnd.isClosed() })
 }
 
+func TestConnTypeSetIgnoredOnSupersededConnection(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) { c.Rooms.Cap = 4 })
+	h := se.signIn("KASUMI", 0x11, signOpt{})
+	j1 := se.signIn("HAYATE", 0x22, signOpt{})
+	sid := [8]byte{'C', 'T', 2}
+	h.create(sid)
+	j1.join(sid)
+	members(t, h.next())
+
+	se.srv.mu.Lock()
+	oldConn := se.srv.players[j1.w.Number].cur
+	se.srv.mu.Unlock()
+	if oldConn == nil {
+		t.Fatalf("expected non-nil initial conn for joiner")
+	}
+
+	j2 := se.signIn("HAYATE", 0x23, signOpt{player: j1.player})
+	if f := j1.next(); f.Type != wire.TypeReplaced {
+		t.Fatalf("j1 got type %d, want REPLACED", f.Type)
+	}
+	for n := <-se.ended; n != j1.w.Number; n = <-se.ended {
+	}
+	members(t, h.next()) // j1 left on replace
+
+	seq := j2.send(wire.TypeConnTypeSet, wire.ConnTypeSet{ConnType: wire.ConnWired}.Marshal())
+	if st := ack(t, j2.next(), seq); st != StatusOk {
+		t.Fatalf("j2 CONN_TYPE_SET status %d", st)
+	}
+	j2.join(sid)
+	members(t, h.next())
+
+	staleFrame := wire.Frame{
+		Type: wire.TypeConnTypeSet,
+		Seq:  99,
+		Body: wire.ConnTypeSet{ConnType: wire.ConnWifi}.Marshal(),
+	}
+	if ok := se.srv.dispatch(oldConn, staleFrame); ok {
+		t.Fatalf("dispatch(oldConn, CONN_TYPE_SET) = true, want false")
+	}
+
+	se.srv.mu.Lock()
+	gotConnType := se.srv.players[j2.w.Number].cur.connType
+	se.srv.mu.Unlock()
+	if gotConnType != wire.ConnWired {
+		t.Fatalf("active connType overwritten by superseded conn: got %d, want %d", gotConnType, wire.ConnWired)
+	}
+	h.sentinel("host receives no stale MEMBERS from superseded conn")
+
+	c := se.signIn("AYANE", 0x33, signOpt{})
+	c.join(sid)
+	mc := members(t, h.next())
+	found := false
+	for _, m := range mc.Members {
+		if m.Number == j2.w.Number {
+			found = true
+			if want := uint8(wire.ConnWired << wire.MemberFlagConnShift); m.Flags != want {
+				t.Fatalf("j2 MEMBERS flags = %02x, want %02x", m.Flags, want)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("j2 (%d) missing from MEMBERS %+v", j2.w.Number, mc.Members)
+	}
+}
+
 func TestPingCappedJoinProbeEnforcementAndAdmissionRules(t *testing.T) {
 	se := newServeEnv(t, func(c *ServeConfig) { c.Rooms.Cap = 4 })
 	ps := newFakeProbeStore()

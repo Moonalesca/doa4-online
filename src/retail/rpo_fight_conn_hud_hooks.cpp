@@ -49,6 +49,7 @@ constexpr uint32_t kCanvasDestWAddr = 0x8357D0D0u;  // (lis -31912, addi -12080)
 constexpr uint32_t kCanvasDestHAddr = 0x8357D0D4u;  // (lis -31912, addi -12080) + 4
 constexpr uint32_t kIsTagAddr = 0x8303683Au;        // lis -31997, +26682
 constexpr uint32_t kHudFadeAddr = 0x8309A2A8u + 20u;  // kPosition + 20: multiplied onto draw+16 alpha in sub_823BB568
+constexpr uint32_t kPauseMenuStateAddr = 0x83033A7Bu;  // matches doa4::frame_data::kPauseMenuStateAddr (online pause menu)
 constexpr float kFightGamertagHeightVirt = 20.0f;
 
 thread_local bool t_in_fight_nameplates = false;
@@ -89,7 +90,7 @@ REX_HOOK_RAW(sub_823CC5B8) {
   const uint64_t now = NowMs();
   const bool online = doa4::rpo::live::Online() && LoadU32(base, uf::kRetailOnlineFlagAddr) != 0u;
   const bool in_fight = base[uf::kSceneStateAddr] == uf::kSceneFight;
-  const bool paused = base[uf::kPauseFlagAddr] != 0u;
+  const bool paused = base[uf::kPauseFlagAddr] != 0u || base[kPauseMenuStateAddr] != 0u;
   const bool replay = base[uf::kReplayFlagAddr] != 0u;
   if (!online || !in_fight || paused || replay) {
     hud::Publish(hud::Snapshot{}, now);

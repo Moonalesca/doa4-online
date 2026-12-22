@@ -1258,8 +1258,15 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 			return false
 		}
 		s.mu.Lock()
-		c.connType = m.ConnType
+		p := s.players[n]
+		cur := p != nil && p.cur == c
+		if cur {
+			c.connType = m.ConnType
+		}
 		s.mu.Unlock()
+		if !cur {
+			return false
+		}
 		s.rooms.SetConnType(n, m.ConnType)
 		return s.ack(c, f.Seq, StatusOk)
 
