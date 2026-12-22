@@ -3511,7 +3511,7 @@ void PreJoinProbeGroup() {
       auto m = wire::DecodePrePong(b);
       if (m && m->probe_token == tok && m->from == kB && m->to == kMe) ++direct_punches;
     }
-    CHECK(direct_punches >= 1 && direct_punches <= 2);
+    CHECK(direct_punches == 2);
 
     // Direct KindPreProbe from peer echoes back to peer only (not server).
     wire::PreProbe direct_req{tok, kMe, kB, 42u, 100050u, {}, 0};
@@ -3563,7 +3563,7 @@ void PreJoinProbeGroup() {
     host.u.Send(joiner.car.port(), wire::Encode(wire::PrePong{tok, kB, kMe, 0u, t0}));
     joiner.To(wire::Encode(wire::PrePong{tok, kB, kMe, 0u, t0}));
     Quiet(30);
-    CHECK(!joiner.car.PollPreJoinProbe().done);
+    CHECK(!joiner.car.PollPreJoinProbe(tok).done);
 
     // Probe 1 at +120 ms, direct reply at +30 ms.
     joiner.Set(t0 + 120);
@@ -3574,7 +3574,7 @@ void PreJoinProbeGroup() {
     joiner.Set(t0 + 150);
     host.u.Send(joiner.car.port(), wire::Encode(wire::PrePong{tok, kB, kMe, 1u, t0 + 120}));
     Quiet(30);
-    CHECK(!joiner.car.PollPreJoinProbe().done);
+    CHECK(!joiner.car.PollPreJoinProbe(tok).done);
 
     // Probe 2 at +240 ms, direct reply at +10 ms -> 3 direct replies {10, 25, 30}, median 25.
     joiner.Set(t0 + 240);
@@ -3586,7 +3586,7 @@ void PreJoinProbeGroup() {
     host.u.Send(joiner.car.port(), wire::Encode(wire::PrePong{tok, kB, kMe, 2u, t0 + 240}));
     PreJoinProbeResult res;
     CHECK(W([&] {
-      res = joiner.car.PollPreJoinProbe();
+      res = joiner.car.PollPreJoinProbe(tok);
       return res.done;
     }));
     CHECK(res.path == PreJoinProbePlanner::kPathDirect && res.rtt_ms == 25u);
@@ -3594,15 +3594,17 @@ void PreJoinProbeGroup() {
     uint32_t from = 0;
     CHECK(!joiner.car.RecvForGame(&d, &from));
 
-    // Cancel resets state cleanly and suppresses further probes.
+    // Cancel resets state cleanly (polling a cancelled/unknown token fails fast) and suppresses further probes.
     joiner.Set(t0 + 2000);
     joiner.car.BeginPreJoinProbe(kB, host.u.Ep(), Tok(0xE3));
     CHECK(host.Take(wire::kKindPreProbe, [](const Bytes& b) {
       auto m = wire::DecodePreProbe(b);
       return m && m->probe_token == Tok(0xE3) && m->id == 0u;
     }).has_value());
-    joiner.car.CancelPreJoinProbe();
-    CHECK(!joiner.car.PollPreJoinProbe().done);
+    joiner.car.CancelPreJoinProbe(Tok(0xE3));
+    const auto cancelled = joiner.car.PollPreJoinProbe(Tok(0xE3));
+    CHECK(cancelled.done && cancelled.rtt_ms == PreJoinProbePlanner::kInvalidRttMs &&
+          cancelled.path == PreJoinProbePlanner::kPathNone);
     joiner.Set(t0 + 2500);
     CHECK(host.Drain(wire::kKindPreProbe, 40, [](const Bytes& b) {
       auto m = wire::DecodePreProbe(b);
@@ -3614,7 +3616,7 @@ void PreJoinProbeGroup() {
     joiner.car.BeginPreJoinProbe(kB, host.u.Ep(), Tok(0xE4));
     joiner.Set(t0 + 5000);
     CHECK(W([&] {
-      res = joiner.car.PollPreJoinProbe();
+      res = joiner.car.PollPreJoinProbe(Tok(0xE4));
       return res.done;
     }));
     CHECK(res.rtt_ms == PreJoinProbePlanner::kInvalidRttMs && res.path == PreJoinProbePlanner::kPathNone);
@@ -3648,6 +3650,142 @@ void PreJoinProbeGroup() {
     creator.To(wire::Encode(wire::PreProbe{tok, kMe, kB, 99u, 301000u, {}, 0}));
     CHECK(W([&] { return creator.car.counters().pre_probes_answered == 31; }));
     creator.car.Stop();
+  }
+
+  // 4. Review fix coverage: relay fallback when direct blocked, zero/unusable host_ep, invalid KindPreProbe drops,
+  //    spoofed KindPrePong rejection, and two concurrent keyed pre-join probes completing independently.
+  {
+    Rig joiner;
+    Fake host, impostor;
+    CHECK(host.u.Open() && impostor.u.Open() && joiner.Up(true, false, nullptr, kMe));
+    const uint32_t t0 = 400000;
+    joiner.Set(t0);
+
+    // (a) kPathRelay fallback when direct replies never arrive (only relay replies arrive).
+    const wire::Token tok_relay = Tok(0xE6);
+    joiner.car.BeginPreJoinProbe(kB, host.u.Ep(), tok_relay);
+    CHECK(joiner.fake.Take(wire::kKindPreProbe, [&](const Bytes& b) {
+      auto m = wire::DecodePreProbe(b);
+      return m && m->probe_token == tok_relay && m->id == 0u;
+    }).has_value());
+    joiner.Set(t0 + 40);
+    joiner.To(wire::Encode(wire::PrePong{tok_relay, kB, kMe, 0u, t0}));
+    // (d) Spoofed KindPrePong: wrong token, wrong from, wrong to, wrong source endpoint -> all ignored.
+    joiner.To(wire::Encode(wire::PrePong{Tok(0xEE), kB, kMe, 0u, t0}));
+    joiner.To(wire::Encode(wire::PrePong{tok_relay, 0x9999u, kMe, 0u, t0}));
+    joiner.To(wire::Encode(wire::PrePong{tok_relay, kB, 0x9999u, 0u, t0}));
+    impostor.u.Send(joiner.car.port(), wire::Encode(wire::PrePong{tok_relay, kB, kMe, 0u, t0}));
+    Quiet(30);
+    joiner.Set(t0 + 120);
+    CHECK(joiner.fake.Take(wire::kKindPreProbe, [&](const Bytes& b) {
+      auto m = wire::DecodePreProbe(b);
+      return m && m->probe_token == tok_relay && m->id == 1u;
+    }).has_value());
+    joiner.Set(t0 + 170);
+    joiner.To(wire::Encode(wire::PrePong{tok_relay, kB, kMe, 1u, t0 + 120}));
+    Quiet(30);
+    joiner.Set(t0 + 240);
+    CHECK(joiner.fake.Take(wire::kKindPreProbe, [&](const Bytes& b) {
+      auto m = wire::DecodePreProbe(b);
+      return m && m->probe_token == tok_relay && m->id == 2u;
+    }).has_value());
+    joiner.Set(t0 + 270);
+    joiner.To(wire::Encode(wire::PrePong{tok_relay, kB, kMe, 2u, t0 + 240}));
+    Quiet(30);
+    // Wait until hard deadline (1000 ms) so planner falls back to kPathRelay with median {30, 40, 50} = 40.
+    joiner.Set(t0 + 1000);
+    PreJoinProbeResult r_relay;
+    CHECK(W([&] {
+      r_relay = joiner.car.PollPreJoinProbe(tok_relay);
+      return r_relay.done;
+    }));
+    CHECK(r_relay.path == PreJoinProbePlanner::kPathRelay && r_relay.rtt_ms == 40u);
+    joiner.car.CancelPreJoinProbe(tok_relay);
+
+    // (b) Unusable / zero host_ep sends relay-only (no direct packet to host).
+    const wire::Token tok_zero = Tok(0xE7);
+    joiner.Set(t0 + 2000);
+    joiner.car.BeginPreJoinProbe(kB, doa4::np::rules::Endpoint{}, tok_zero);
+    CHECK(joiner.fake.Take(wire::kKindPreProbe, [&](const Bytes& b) {
+      auto m = wire::DecodePreProbe(b);
+      return m && m->probe_token == tok_zero && m->id == 0u;
+    }).has_value());
+    CHECK(host.Drain(wire::kKindPreProbe, 30, [&](const Bytes& b) {
+      auto m = wire::DecodePreProbe(b);
+      return m && m->probe_token == tok_zero;
+    }) == 0);
+    joiner.car.CancelPreJoinProbe(tok_zero);
+
+    // (c) Invalid KindPreProbe datagrams (from == 0, from == self, zero token) are dropped.
+    const uint32_t before_drop = joiner.car.counters().pre_probes_dropped;
+    joiner.To(wire::Encode(wire::PreProbe{Tok(0xE8), 0u, kMe, 0u, t0, {}, 0}));
+    joiner.To(wire::Encode(wire::PreProbe{Tok(0xE8), kMe, kMe, 1u, t0, {}, 0}));
+    joiner.To(wire::Encode(wire::PreProbe{wire::Token{}, kB, kMe, 2u, t0, {}, 0}));
+    CHECK(W([&] { return joiner.car.counters().pre_probes_dropped == before_drop + 3; }));
+    CHECK(joiner.fake.Drain(wire::kKindPrePong, 20) == 0);
+
+    // (e) Two concurrent pre-join probes with distinct tokens complete independently; cancelling one leaves the other.
+    const wire::Token tok_a = Tok(0xEA);
+    const wire::Token tok_b = Tok(0xEB);
+    constexpr uint32_t kHost2 = kB + 1u;
+    const uint32_t tc = t0 + 4000;
+    joiner.Set(tc);
+    joiner.car.BeginPreJoinProbe(kB, host.u.Ep(), tok_a);
+    joiner.car.BeginPreJoinProbe(kHost2, impostor.u.Ep(), tok_b);
+    CHECK(host.Take(wire::kKindPreProbe, [&](const Bytes& b) {
+      auto m = wire::DecodePreProbe(b);
+      return m && m->probe_token == tok_a && m->id == 0u;
+    }).has_value());
+    CHECK(impostor.Take(wire::kKindPreProbe, [&](const Bytes& b) {
+      auto m = wire::DecodePreProbe(b);
+      return m && m->probe_token == tok_b && m->id == 0u;
+    }).has_value());
+    // Cancel tok_a is NOT done yet; completing tok_b with {10, 20, 30} must not be disrupted by cancelling tok_a.
+    joiner.Set(tc + 10);
+    impostor.u.Send(joiner.car.port(), wire::Encode(wire::PrePong{tok_b, kHost2, kMe, 0u, tc}));
+    Quiet(30);
+    joiner.car.CancelPreJoinProbe(tok_a);
+    CHECK(!joiner.car.PollPreJoinProbe(tok_b).done);
+    joiner.Set(tc + 120);
+    CHECK(impostor.Take(wire::kKindPreProbe, [&](const Bytes& b) {
+      auto m = wire::DecodePreProbe(b);
+      return m && m->probe_token == tok_b && m->id == 1u;
+    }).has_value());
+    joiner.Set(tc + 140);
+    impostor.u.Send(joiner.car.port(), wire::Encode(wire::PrePong{tok_b, kHost2, kMe, 1u, tc + 120}));
+    Quiet(30);
+    joiner.Set(tc + 240);
+    CHECK(impostor.Take(wire::kKindPreProbe, [&](const Bytes& b) {
+      auto m = wire::DecodePreProbe(b);
+      return m && m->probe_token == tok_b && m->id == 2u;
+    }).has_value());
+    joiner.Set(tc + 270);
+    impostor.u.Send(joiner.car.port(), wire::Encode(wire::PrePong{tok_b, kHost2, kMe, 2u, tc + 240}));
+    PreJoinProbeResult r_b;
+    CHECK(W([&] {
+      r_b = joiner.car.PollPreJoinProbe(tok_b);
+      return r_b.done;
+    }));
+    CHECK(r_b.path == PreJoinProbePlanner::kPathDirect && r_b.rtt_ms == 20u);
+
+    // Table bound (4 entries): starting a 5th probe evicts the oldest completed entry (tok_b) and keeps newer actives.
+    const wire::Token tok_1 = Tok(0xF1), tok_2 = Tok(0xF2), tok_3 = Tok(0xF3), tok_4 = Tok(0xF4);
+    joiner.Set(tc + 1000);
+    joiner.car.BeginPreJoinProbe(kB, host.u.Ep(), tok_1);
+    joiner.car.BeginPreJoinProbe(kB, host.u.Ep(), tok_2);
+    joiner.car.BeginPreJoinProbe(kB, host.u.Ep(), tok_3);
+    joiner.car.BeginPreJoinProbe(kB, host.u.Ep(), tok_4);
+    const auto evicted = joiner.car.PollPreJoinProbe(tok_b);
+    CHECK(evicted.done && evicted.rtt_ms == PreJoinProbePlanner::kInvalidRttMs &&
+          evicted.path == PreJoinProbePlanner::kPathNone);
+    CHECK(!joiner.car.PollPreJoinProbe(tok_1).done);
+    CHECK(!joiner.car.PollPreJoinProbe(tok_4).done);
+
+    // Non-existent token returns {true, 0xFFFF, 0}.
+    const auto missing = joiner.car.PollPreJoinProbe(Tok(0xF9));
+    CHECK(missing.done && missing.rtt_ms == PreJoinProbePlanner::kInvalidRttMs &&
+          missing.path == PreJoinProbePlanner::kPathNone);
+    joiner.car.Stop();
   }
 }
 

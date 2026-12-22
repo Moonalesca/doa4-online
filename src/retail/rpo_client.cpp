@@ -818,6 +818,27 @@ bool Client::Ready(uint32_t ticket) const {
   return k.state == TState::kReply || k.state == TState::kFailed || Clock::now() >= k.deadline;
 }
 
+std::optional<uint8_t> Client::PeekReplyStatus(uint32_t ticket, uint8_t* out_type) const {
+  std::lock_guard<std::mutex> l(mu_);
+  auto it = tickets_.find(ticket);
+  if (it == tickets_.end()) return std::nullopt;
+  const Ticket& k = it->second;
+  if (k.state != TState::kReply) return std::nullopt;
+  if (k.type == wire::kTypeRoomJoined) {
+    const auto m = wire::DecodeRoomJoined(k.body);
+    if (!m) return std::nullopt;
+    if (out_type) *out_type = k.type;
+    return m->status;
+  }
+  if (k.type == wire::kTypeAck) {
+    const auto m = wire::DecodeAck(k.body);
+    if (!m) return std::nullopt;
+    if (out_type) *out_type = k.type;
+    return m->status;
+  }
+  return std::nullopt;
+}
+
 bool Client::TakeMembers(wire::Members* out) {
   std::lock_guard<std::mutex> l(mu_);
   if (members_.empty()) return false;

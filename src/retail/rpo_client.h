@@ -224,6 +224,9 @@ class Client {
   void Post(uint8_t type, std::vector<uint8_t> body);
   Poll Take(uint32_t ticket, uint8_t* type, std::vector<uint8_t>* body);
   bool Ready(uint32_t ticket) const;
+  // Non-destructive status peek for a settled kTypeRoomJoined or kTypeAck reply (std::nullopt if waiting, failed,
+  // expired, missing, or another reply type). Optionally outputs the reply wire type in `*out_type`.
+  std::optional<uint8_t> PeekReplyStatus(uint32_t ticket, uint8_t* out_type = nullptr) const;
   bool TakeMembers(wire::Members* out);
   bool TakeMemberCatalog(wire::MemberCatalog* out);
   bool TakeRoomGone(wire::RoomGone* out);

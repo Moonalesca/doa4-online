@@ -266,8 +266,8 @@ class Carrier {
   void SetRoom(const wire::Members& members);
   void ClearRoom();
   void BeginPreJoinProbe(uint32_t host_number, np::rules::Endpoint host_ep, wire::Token probe_token);
-  PreJoinProbeResult PollPreJoinProbe();
-  void CancelPreJoinProbe();
+  PreJoinProbeResult PollPreJoinProbe(wire::Token probe_token);
+  void CancelPreJoinProbe(wire::Token probe_token);
   bool SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram);
   bool RecvForGame(std::vector<uint8_t>* datagram, uint32_t* from_number);
   // Match-wait plan Task 8a, the game thread: the first ring entry for which rpo::match::ParseInput passes and whose

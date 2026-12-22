@@ -1486,12 +1486,31 @@ uint32_t HeldUntil(uint32_t ticket) {
 }
 
 bool Ready(uint32_t ticket) {
+  uint32_t plain_join_sub = 0;
   {
-    std::lock_guard<std::mutex> gl(CG().mu);
-    if (const auto it = CG().ready.find(ticket); it != CG().ready.end()) return it->second;
+    Rooms& r = RM();
+    std::lock_guard<std::mutex> l(r.mu);
+    {
+      std::lock_guard<std::mutex> gl(CG().mu);
+      if (const auto it = CG().ready.find(ticket); it != CG().ready.end()) return it->second;
+    }
+    if (const auto it = r.held.find(ticket);
+        it != r.held.end() && it->second.type == wire::kTypeRoomJoin && !it->second.join_done &&
+        it->second.join_stage == Held::JoinStage::kPlainJoin && it->second.probe_retries < 1) {
+      plain_join_sub = it->second.sub_ticket;
+    }
   }
-  const Client* c = Online() ? P().client : nullptr;  // R83(d): the client's state only, never the rooms mutex
-  return c != nullptr && c->Ready(ticket);
+  const Client* c = Online() ? P().client : nullptr;  // R83(d): State::mu -> RM().mu -> CG().mu; never nested with Client::mu_
+  if (!c) return false;
+  const uint32_t check_ticket = plain_join_sub != 0 ? plain_join_sub : ticket;
+  if (!c->Ready(check_ticket)) return false;
+  if (plain_join_sub != 0) {
+    uint8_t rtype = 0;
+    if (c->PeekReplyStatus(plain_join_sub, &rtype) == wire::kStatusProbeRequired && rtype == wire::kTypeRoomJoined) {
+      return false;
+    }
+  }
+  return true;
 }
 
 uint32_t FinishCreate(uint32_t ticket) {
@@ -1701,7 +1720,7 @@ uint32_t FinishJoin(uint32_t ticket) {
     EraseClaimReady(ticket);
     lines.push_back(HeldLine(h, now));
     if (h.join_stage == Held::JoinStage::kProbing) {
-      if (Carrier* k = TheCarrier()) k->CancelPreJoinProbe();
+      if (Carrier* k = TheCarrier()) k->CancelPreJoinProbe(h.probe_token);
     }
     if (!h.join_done && h.sub_ticket != 0 &&
         (h.join_stage == Held::JoinStage::kPlainJoin || h.join_stage == Held::JoinStage::kJoinPing)) {
@@ -1798,7 +1817,7 @@ void Abandon(uint32_t ticket) {
     } else if (h.type == wire::kTypeRoomJoin) {
       EraseClaimReady(ticket);
       if (h.join_stage == Held::JoinStage::kProbing) {
-        if (Carrier* k = TheCarrier()) k->CancelPreJoinProbe();
+        if (Carrier* k = TheCarrier()) k->CancelPreJoinProbe(h.probe_token);
       }
       if (h.join_done && h.join_result == 0) {
         if (c) c->Post(wire::kTypeRoomLeave, wire::Encode(wire::RoomLeave{SidBytes(h.sid)}));
@@ -2266,9 +2285,9 @@ void OnFrame(uint32_t now) {
           fail_join();
           continue;
         }
-        const PreJoinProbeResult res = k->PollPreJoinProbe();
+        const PreJoinProbeResult res = k->PollPreJoinProbe(h.probe_token);
         if (!res.done) continue;
-        k->CancelPreJoinProbe();
+        k->CancelPreJoinProbe(h.probe_token);
         h.last_rtt_ms = res.rtt_ms;
         const std::vector<uint8_t> jp_body =
             wire::Encode(wire::RoomJoinPing{SidBytes(h.sid), h.probe_token, res.rtt_ms, res.path});
@@ -3487,10 +3506,12 @@ FriendsRt& FR() {
 
 void ResetFriendsCommon(FriendsRt& fr) {
   fr.store.Reset();
-  bool cancel_probe = false;
+  std::optional<wire::Token> cancel_probe_token;
   {
     std::lock_guard<std::mutex> l(fr.mu);
-    cancel_probe = fr.preflight && fr.preflight->stage == FriendsRt::PendingPreflight::Stage::kProbing;
+    if (fr.preflight && fr.preflight->stage == FriendsRt::PendingPreflight::Stage::kProbing) {
+      cancel_probe_token = fr.preflight->probe_token;
+    }
     fr.search_ticket = 0;
     fr.action_tickets.clear();
     fr.invite_tickets.clear();
@@ -3505,8 +3526,8 @@ void ResetFriendsCommon(FriendsRt& fr) {
     fr.p2p_active = false;
     fr.last_posted_activity.reset();
   }
-  if (cancel_probe) {
-    if (Carrier* k = TheCarrier()) k->CancelPreJoinProbe();
+  if (cancel_probe_token) {
+    if (Carrier* k = TheCarrier()) k->CancelPreJoinProbe(*cancel_probe_token);
   }
 }
 
@@ -3947,7 +3968,7 @@ void PollFriends() {
   std::optional<FriendsRt::PendingPreflight> pf_probe_done;
   std::optional<wire::RoomProbeGrant> pf_grant;
   bool pf_grant_failed = false;
-  bool pf_is_probing = false;
+  std::optional<wire::Token> pf_probe_token;
   {
     std::lock_guard<std::mutex> l(fr.mu);
     if (fr.preflight) {
@@ -3964,7 +3985,7 @@ void PollFriends() {
           if (!pf_grant || pf_grant->status != 0) pf_grant_failed = true;
         }
       } else {
-        pf_is_probing = true;
+        pf_probe_token = fr.preflight->probe_token;
       }
     }
   }
@@ -3988,7 +4009,7 @@ void PollFriends() {
       fr.store.SetJoinBusy(false);
       fr.store.SetNotice("DOA ONLINE is offline.", true, now_ms);
     }
-  } else if (pf_is_probing) {
+  } else if (pf_probe_token) {
     Carrier* k = TheCarrier();
     if (!k) {
       {
@@ -3999,13 +4020,14 @@ void PollFriends() {
       fr.store.SetNotice("DOA ONLINE is offline.", true, now_ms);
       return;
     }
-    const PreJoinProbeResult res = k->PollPreJoinProbe();
+    const PreJoinProbeResult res = k->PollPreJoinProbe(*pf_probe_token);
     if (!res.done) return;
-    k->CancelPreJoinProbe();
+    k->CancelPreJoinProbe(*pf_probe_token);
     std::optional<FriendsRt::PendingPreflight> done_pf;
     {
       std::lock_guard<std::mutex> l(fr.mu);
-      if (fr.preflight && fr.preflight->stage == FriendsRt::PendingPreflight::Stage::kProbing) {
+      if (fr.preflight && fr.preflight->stage == FriendsRt::PendingPreflight::Stage::kProbing &&
+          fr.preflight->probe_token == *pf_probe_token) {
         done_pf = std::move(*fr.preflight);
         fr.preflight.reset();
       }
