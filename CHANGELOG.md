@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.44 (2026-12-22)
+
+### Fixed
+- **Online match slowdowns on older / non-ERMS CPUs (`#74`):**
+  - Replaced byte-wise `rep movsb` / `rep stosb` in rollback savestate dirty-page capture with 64-bit `rep movsq` / `rep stosq` (~6-8x faster page copies on CPUs without ERMS such as AMD FX / Ryzen 1000-2000 / older Intel, and faster on modern CPUs too).
+  - Replaced the per-miss/per-boundary memory-view table scan and modulo with direct O(1) alias math and added a single-page fast path in `LogMiss`.
+  - Retained up to 64 warm 1 MiB savestate chunks between rounds instead of freeing and re-faulting ~64-80 MiB of OS memory at the start of every new round.
+- **Duplicate Discord Rich Presence under RecompLauncher (`#75`):** Added `"handles_discord_presence": true` to `recomplauncher.json` so RecompLauncher suppresses its own Discord status while Dead or Alive 4 Online is running.
+
+### Improved
+- **Online tab clarity:** Labeled the `Esc -> Online` rollback toggle and slider as applying to **Private matches** only, noting that DOA ONLINE lobbies always use rollback.
+- **Performance:** Rebuilt Windows and Linux performance optimization profiles (PGO) for `0.4.44`.
+
 ## 0.4.43 (2026-12-21)
 
 ### Added
