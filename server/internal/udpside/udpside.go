@@ -105,13 +105,14 @@ type Counts struct {
 const (
 	cookieSlot         = 30 * time.Second
 	counterIdle        = 90 * time.Second // counter entries unused this long are swept
-	sweepInterval      = time.Second
-	maxPreProbePermits = 256
-	preProbePermitTTL  = 10 * time.Second
-	maxPreProbeIDs     = 64
-	maxPreProbeRtts    = 16
-	preProbeLen        = wire.UdpHeader + 16 + 4 + 4 + 4 + 4 + 4 + 2 // 44
-	prePongLen         = wire.UdpHeader + 16 + 4 + 4 + 4 + 4         // 38
+	sweepInterval               = time.Second
+	maxPreProbePermits          = 256
+	maxPreProbePermitsPerJoiner = 4
+	preProbePermitTTL           = 10 * time.Second
+	maxPreProbeIDs              = 64
+	maxPreProbeRtts             = 16
+	preProbeLen                 = wire.UdpHeader + 16 + 4 + 4 + 4 + 4 + 4 + 2 // 44
+	prePongLen                  = wire.UdpHeader + 16 + 4 + 4 + 4 + 4         // 38
 )
 
 type preProbePermit struct {
@@ -119,6 +120,7 @@ type preProbePermit struct {
 	joiner    uint32
 	host      uint32
 	maxPingMs uint16
+	issuedSeq uint64
 	expiresAt time.Time
 	sentAt    map[uint32]time.Time
 	replied   map[uint32]bool
@@ -178,8 +180,9 @@ type Side struct {
 
 	// pmu guards preProbes independently of mu so TCP permit calls never
 	// contend with UDP registration/relay locks. Never nest mu and pmu.
-	pmu       sync.Mutex
-	preProbes map[[16]byte]*preProbePermit
+	pmu             sync.Mutex
+	preProbes       map[[16]byte]*preProbePermit
+	nextPreProbeSeq uint64
 }
 
 // New returns a Side that serves conn; call Serve to run it.
@@ -287,9 +290,12 @@ func (s *Side) liveAt(number uint32, now time.Time) (netip.AddrPort, bool) {
 	return r.ep, true
 }
 
-// IssuePreProbePermit creates a bounded (256 active), 10 s TTL single-use
-// permit allowing joiner and host to exchange PRE_PROBE/PRE_PONG datagrams
-// through this UDP side for room sid. Safe to call from any goroutine.
+// IssuePreProbePermit creates a bounded (256 global active, 4 per joiner),
+// 10 s TTL single-use permit allowing joiner and host to exchange
+// PRE_PROBE/PRE_PONG datagrams through this UDP side for room sid. Any
+// existing permit for the same (sid, joiner) pair is replaced, and issuing a
+// 5th distinct-room permit for the same joiner evicts that joiner's oldest
+// permit. Safe to call from any goroutine.
 func (s *Side) IssuePreProbePermit(sid [8]byte, joiner, host uint32, maxPingMs uint16) ([16]byte, bool) {
 	if joiner == 0 || host == 0 || joiner == host || maxPingMs == 0 {
 		return [16]byte{}, false
@@ -301,6 +307,31 @@ func (s *Side) IssuePreProbePermit(sid [8]byte, joiner, host uint32, maxPingMs u
 		s.preProbes = map[[16]byte]*preProbePermit{}
 	}
 	s.prunePreProbesLocked(now)
+	// Replace any existing permit for (sid, joiner) so retries do not leak slots.
+	for tok, p := range s.preProbes {
+		if p.sid == sid && p.joiner == joiner {
+			delete(s.preProbes, tok)
+		}
+	}
+	// Cap active permits per joiner, evicting the oldest by monotonic issuedSeq.
+	for {
+		joinerCount := 0
+		var oldestTok [16]byte
+		var oldestSeq uint64
+		for tok, p := range s.preProbes {
+			if p.joiner != joiner {
+				continue
+			}
+			if joinerCount == 0 || p.issuedSeq < oldestSeq {
+				oldestTok, oldestSeq = tok, p.issuedSeq
+			}
+			joinerCount++
+		}
+		if joinerCount < maxPreProbePermitsPerJoiner {
+			break
+		}
+		delete(s.preProbes, oldestTok)
+	}
 	if len(s.preProbes) >= maxPreProbePermits {
 		return [16]byte{}, false
 	}
@@ -317,11 +348,13 @@ func (s *Side) IssuePreProbePermit(sid [8]byte, joiner, host uint32, maxPingMs u
 	if !ok {
 		return [16]byte{}, false
 	}
+	s.nextPreProbeSeq++
 	s.preProbes[tok] = &preProbePermit{
 		sid:       sid,
 		joiner:    joiner,
 		host:      host,
 		maxPingMs: maxPingMs,
+		issuedSeq: s.nextPreProbeSeq,
 		expiresAt: now.Add(preProbePermitTTL),
 	}
 	return tok, true

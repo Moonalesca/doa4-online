@@ -1384,48 +1384,111 @@ func TestPreProbePermitBoundsTTLAndSingleUse(t *testing.T) {
 	e := newSide(t, open)
 	sid := [8]byte{'P', 'R', 'O', 'B', 'E', 1}
 
-	// Issue up to 256 active permits; 257th fails.
+	// Fill global 256 active permits across 64 distinct joiners x 4 distinct sids; 257th from joiner 65 fails.
 	toks := make([][16]byte, 256)
+	joiners := make([]uint32, 256)
+	sids := make([][8]byte, 256)
 	for i := range toks {
-		tok, ok := e.side.IssuePreProbePermit(sid, n1, n2, 100)
+		j := uint32(1000 + i/4)
+		s := [8]byte{'P', 'R', 'O', 'B', 'E', byte(i % 4)}
+		tok, ok := e.side.IssuePreProbePermit(s, j, n2, 100)
 		if !ok || tok == ([16]byte{}) {
 			t.Fatalf("permit %d: (%x, %v), want ok non-zero", i, tok, ok)
 		}
-		toks[i] = tok
+		toks[i], joiners[i], sids[i] = tok, j, s
 	}
-	if _, ok := e.side.IssuePreProbePermit(sid, n1, n2, 100); ok {
+	if _, ok := e.side.IssuePreProbePermit(sid, 9999, n2, 100); ok {
 		t.Fatalf("257th permit succeeded, want cap 256")
 	}
 
 	// Wrong sid, joiner, or host fails WITHOUT burning the permit.
-	if _, ok := e.side.ConsumePreProbePermit(toks[0], [8]byte{'X'}, n1, n2); ok {
+	if _, ok := e.side.ConsumePreProbePermit(toks[0], [8]byte{'X'}, joiners[0], n2); ok {
 		t.Fatalf("wrong sid consumed permit")
 	}
-	if _, ok := e.side.ConsumePreProbePermit(toks[0], sid, n3, n2); ok {
+	if _, ok := e.side.ConsumePreProbePermit(toks[0], sids[0], n3, n2); ok {
 		t.Fatalf("wrong joiner consumed permit")
 	}
-	if _, ok := e.side.ConsumePreProbePermit(toks[0], sid, n1, n3); ok {
+	if _, ok := e.side.ConsumePreProbePermit(toks[0], sids[0], joiners[0], n3); ok {
 		t.Fatalf("wrong host consumed permit")
 	}
 	// Right tuple consumes once; replay fails.
-	if _, ok := e.side.ConsumePreProbePermit(toks[0], sid, n1, n2); !ok {
+	if _, ok := e.side.ConsumePreProbePermit(toks[0], sids[0], joiners[0], n2); !ok {
 		t.Fatalf("first valid consume failed")
 	}
-	if _, ok := e.side.ConsumePreProbePermit(toks[0], sid, n1, n2); ok {
+	if _, ok := e.side.ConsumePreProbePermit(toks[0], sids[0], joiners[0], n2); ok {
 		t.Fatalf("permit replay succeeded")
 	}
 	// One slot is now free.
-	tokNew, ok := e.side.IssuePreProbePermit(sid, n1, n2, 100)
+	tokNew, ok := e.side.IssuePreProbePermit(sid, 9999, n2, 100)
 	if !ok {
 		t.Fatalf("issue after consume failed")
 	}
 	// Advance to 10s TTL: all remaining permits expire.
 	e.clk.add(10 * time.Second)
-	if _, ok := e.side.ConsumePreProbePermit(tokNew, sid, n1, n2); ok {
+	if _, ok := e.side.ConsumePreProbePermit(tokNew, sid, 9999, n2); ok {
 		t.Fatalf("expired permit consumed")
 	}
-	if _, ok := e.side.IssuePreProbePermit(sid, n1, n2, 100); !ok {
+	if _, ok := e.side.IssuePreProbePermit(sid, 9999, n2, 100); !ok {
 		t.Fatalf("issue after expiry failed")
+	}
+}
+
+func TestPreProbePermitPerJoinerCapAndReplacement(t *testing.T) {
+	e := newSide(t, open)
+	s0 := [8]byte{'R', 0}
+	s1 := [8]byte{'R', 1}
+	s2 := [8]byte{'R', 2}
+	s3 := [8]byte{'R', 3}
+	s4 := [8]byte{'R', 4}
+
+	// Re-issuing for the same (sid, joiner) replaces the previous permit.
+	first, ok := e.side.IssuePreProbePermit(s0, n1, n2, 100)
+	if !ok {
+		t.Fatalf("first issue failed")
+	}
+	second, ok := e.side.IssuePreProbePermit(s0, n1, n2, 100)
+	if !ok || second == first {
+		t.Fatalf("replacement issue = (%x, %v), want distinct new token", second, ok)
+	}
+	if _, ok := e.side.ConsumePreProbePermit(first, s0, n1, n2); ok {
+		t.Fatalf("replaced permit was still consumable")
+	}
+	if _, ok := e.side.ConsumePreProbePermit(second, s0, n1, n2); !ok {
+		t.Fatalf("replacement permit failed consume")
+	}
+
+	// Issuing 5 distinct rooms for the same joiner evicts the oldest (s0), keeping s1..s4.
+	var toks [5][16]byte
+	sids := [5][8]byte{s0, s1, s2, s3, s4}
+	for i, s := range sids {
+		tok, ok := e.side.IssuePreProbePermit(s, n1, n2, 100)
+		if !ok {
+			t.Fatalf("issue s%d failed", i)
+		}
+		toks[i] = tok
+	}
+	if _, ok := e.side.ConsumePreProbePermit(toks[0], sids[0], n1, n2); ok {
+		t.Fatalf("oldest permit s0 survived 5th issue for same joiner")
+	}
+	for i := 1; i < 5; i++ {
+		if _, ok := e.side.ConsumePreProbePermit(toks[i], sids[i], n1, n2); !ok {
+			t.Fatalf("permit s%d should still be active", i)
+		}
+	}
+
+	// A single abusive joiner issuing 300 permits cannot exhaust the global 256 table for n3.
+	for i := 0; i < 300; i++ {
+		s := [8]byte{'D', 'O', 'S', byte(i >> 8), byte(i)}
+		if _, ok := e.side.IssuePreProbePermit(s, n1, n2, 100); !ok {
+			t.Fatalf("abusive retry %d failed", i)
+		}
+	}
+	otherTok, ok := e.side.IssuePreProbePermit(s0, n3, n2, 100)
+	if !ok {
+		t.Fatalf("legitimate joiner n3 locked out by single-joiner spam")
+	}
+	if _, ok := e.side.ConsumePreProbePermit(otherTok, s0, n3, n2); !ok {
+		t.Fatalf("legitimate joiner n3 permit failed consume")
 	}
 }
 

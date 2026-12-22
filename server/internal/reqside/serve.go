@@ -251,8 +251,9 @@ type Server struct {
 	hookEnded          func(number uint32) // called when a signed-in session's end is handled
 	hookBeforeRegister func(number uint32) // called before a new session's register
 	hookBeforeEnded    func(number uint32) // called before a session's end is handled
-	hookTimer          func(where string)  // called at the start of each timer callback
-	hookRelease        func()              // called at the start of release (a connection's end)
+	hookTimer            func(where string)                // called at the start of each timer callback
+	hookRelease          func()                            // called at the start of release (a connection's end)
+	hookAfterProbeTarget func(sid [8]byte, joiner uint32)  // called in ROOM_JOIN_PING after ProbeTarget
 }
 
 // player is a number's current connection and cached opaque costume catalog;
@@ -1324,8 +1325,11 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		if st != rooms.StatusDone {
 			return s.finishJoin(c, f.Seq, m.Sid, [16]byte{}, st, 0)
 		}
+		if s.hookAfterProbeTarget != nil {
+			s.hookAfterProbeTarget(m.Sid, n)
+		}
 		if bypass {
-			tok, jst, v := s.rooms.Join(c.member(), m.Sid)
+			tok, jst, v := s.rooms.JoinBypass(c.member(), m.Sid)
 			return s.finishJoin(c, f.Seq, m.Sid, tok, jst, v)
 		}
 		ps := s.preProbeStore()
@@ -1338,10 +1342,12 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		}
 		admitted := false
 		switch m.Path {
-		case 1: // relay: prefer server-observed median when >= 2 samples
+		case 1: // relay: enforce max(client end-to-end RTT, server-observed server<->host median)
 			effective := uint32(m.MeasuredRttMs)
 			if len(relayRtts) >= 2 {
-				effective = lowerMiddleMedian(relayRtts)
+				if med := lowerMiddleMedian(relayRtts); med > effective {
+					effective = med
+				}
 			}
 			if m.MeasuredRttMs != 0xFFFF && effective != 0xFFFF && effective <= uint32(maxPingMs) {
 				admitted = true

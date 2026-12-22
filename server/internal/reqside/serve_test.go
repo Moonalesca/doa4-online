@@ -4026,6 +4026,12 @@ func TestPingCappedJoinProbeEnforcementAndAdmissionRules(t *testing.T) {
 	if rj := joinPing(b, pg1.ProbeToken, 20, 2); rj.Status != wire.StatusProbeRequired {
 		t.Fatalf("replayed permit = %+v, want StatusProbeRequired (12)", rj)
 	}
+	// Honest high-ping joiner with host close to server (server<->host median 10 ms, client end-to-end 200 ms) is rejected.
+	pg1b := probeGrant(b)
+	ps.setRelayRtts(pg1b.ProbeToken, []uint32{10, 10})
+	if rj := joinPing(b, pg1b.ProbeToken, 200, 1); rj.Status != wire.StatusPingTooHigh {
+		t.Fatalf("honest high-ping relay join (low 2H) = %+v, want StatusPingTooHigh (11)", rj)
+	}
 
 	// 2. Direct path=2 with > maxPingMs rejected; timeout 0xFFFF rejected; path=0 rejected.
 	pg2 := probeGrant(b)
@@ -4143,6 +4149,68 @@ func TestPingCappedJoinProbeEnforcementAndAdmissionRules(t *testing.T) {
 		3,
 	})
 	se.waitFor("bad path closes conn", func() bool { return c.srvEnd.isClosed() })
+}
+
+func TestRoomJoinPingBypassTOCTOURace(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) { c.Rooms.Cap = 4 })
+	se.srv.SetPreProbeStore(newFakeProbeStore())
+	a := se.signIn("KASUMI", 0x41, signOpt{})
+	b := se.signIn("HAYATE", 0x42, signOpt{})
+	c := se.signIn("AYANE", 0x43, signOpt{})
+
+	sid := [8]byte{'T', 'O', 'C', 'T', 'O', 'U', 1}
+	rec := encodeTestRecord(t, map[string]string{"rpo_max_ping": "100"})
+	seq := a.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: sid, PublicSlots: 3, PrivateSlots: 1, Record: rec}.Marshal())
+	_ = members(t, a.next())
+	if rc, err := wire.UnmarshalRoomCreated(a.next().Body); err != nil || rc.Status != StatusOk {
+		t.Fatalf("ROOM_CREATED = (%+v, %v)", rc, err)
+	}
+
+	// Subcase 1: Invite valid during ProbeTarget expires before JoinBypass -> StatusProbeRequired (12).
+	if _, st := se.srv.rooms.Invite(a.w.Number, "KASUMI", c.w.Number, sid); st != StatusOk {
+		t.Fatalf("Invite = %d", st)
+	}
+	fired := false
+	se.srv.hookAfterProbeTarget = func(gotSid [8]byte, joiner uint32) {
+		if gotSid == sid && joiner == c.w.Number && !fired {
+			fired = true
+			se.clk.Advance(rooms.InviteTTL)
+		}
+	}
+	seq = c.send(wire.TypeRoomJoinPing, wire.RoomJoinPing{Sid: sid, MeasuredRttMs: 10, Path: 2}.Marshal())
+	f := c.next()
+	rj, err := wire.UnmarshalRoomJoined(f.Body)
+	if !fired || f.Type != wire.TypeRoomJoined || err != nil || rj.Req != seq || rj.Status != wire.StatusProbeRequired {
+		t.Fatalf("invite-expiry TOCTOU = (fired=%v, type=%d, %+v, %v), want StatusProbeRequired (12)", fired, f.Type, rj, err)
+	}
+
+	// Subcase 2: Room hostAbsent during ProbeTarget is claimed by B before JoinBypass -> StatusProbeRequired (12).
+	se.srv.hookAfterProbeTarget = nil
+	memB := rooms.Member{Number: b.w.Number, Xuid: b.w.Xuid, Name: "HAYATE", Build: buildServed}
+	if _, st, _ := se.srv.rooms.Join(memB, sid); st != StatusOk {
+		t.Fatalf("seed Join B = %d", st)
+	}
+	_ = members(t, a.next())
+	_ = members(t, b.next())
+	seq = a.send(wire.TypeRoomDelete, wire.RoomDelete{Sid: sid}.Marshal())
+	_ = ack(t, a.next(), seq)
+	_ = members(t, b.next())
+
+	fired = false
+	se.srv.hookAfterProbeTarget = func(gotSid [8]byte, joiner uint32) {
+		if gotSid == sid && joiner == c.w.Number && !fired {
+			fired = true
+			if _, st, why := se.srv.rooms.ClaimWhy(memB, "addr-b", sid, 3, 1, nil, nil); st != StatusOk {
+				t.Errorf("ClaimWhy in hook = (%d, %q)", st, why)
+			}
+		}
+	}
+	seq = c.send(wire.TypeRoomJoinPing, wire.RoomJoinPing{Sid: sid, MeasuredRttMs: 10, Path: 2}.Marshal())
+	f = c.next()
+	rj2, err := wire.UnmarshalRoomJoined(f.Body)
+	if !fired || f.Type != wire.TypeRoomJoined || err != nil || rj2.Req != seq || rj2.Status != wire.StatusProbeRequired {
+		t.Fatalf("hostAbsent-claim TOCTOU = (fired=%v, type=%d, %+v, %v), want StatusProbeRequired (12)", fired, f.Type, rj2, err)
+	}
 }
 
 func hexEncode(b []byte) string {
