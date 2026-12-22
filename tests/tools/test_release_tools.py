@@ -73,9 +73,11 @@ ZIP = "DOA4-alpha-v0.3.0-Windows-x64.zip"  # issue #27: RecompLauncher picks the
 NOTICES = "THIRD_PARTY_NOTICES.md"
 RL_JSON = "recomplauncher.json"
 # The top-level `properties` of RecompLauncher's schema (docs/recomplauncher.schema.json at elripalda/RecompLauncher
-# ba3954c, saved in notes/plans/2026-11-28-doa4-recomplauncher/), copied by hand: the schema has additionalProperties false.
+# ba3954c, saved in notes/plans/2026-11-28-doa4-recomplauncher/, plus `handles_discord_presence` from PR #75), copied by
+# hand: the schema has additionalProperties false.
 RL_SCHEMA_KEYS = frozenset(("inputs", "$schema", "format", "name", "repo", "game", "start", "prepare", "config", "folders",
-                            "exit_codes", "settings", "groups", "saves", "games", "looks", "mods", "actions", "system"))
+                            "exit_codes", "settings", "groups", "saves", "games", "looks", "mods", "actions", "system",
+                            "handles_discord_presence"))
 # RL39 M4b: one level down, the `properties` of `start` and of the items of `inputs`, `config` and `settings` (each has
 # additionalProperties false in the same saved schema), copied by hand.
 RL_SCHEMA_NESTED = {
