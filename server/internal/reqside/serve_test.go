@@ -3825,6 +3825,459 @@ func TestHostAbsentLastMemberCleanupFiresMatchAndRemoved(t *testing.T) {
 	}
 }
 
+type fakeProbeStore struct {
+	mu      sync.Mutex
+	next    byte
+	permits map[[16]byte]fakePermit
+	issued  int
+}
+
+type fakePermit struct {
+	sid       [8]byte
+	joiner    uint32
+	host      uint32
+	maxPingMs uint16
+	relayRtts []uint32
+}
+
+func newFakeProbeStore() *fakeProbeStore {
+	return &fakeProbeStore{permits: map[[16]byte]fakePermit{}}
+}
+
+func (f *fakeProbeStore) IssuePreProbePermit(sid [8]byte, joiner, host uint32, maxPingMs uint16) ([16]byte, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.next++
+	var tok [16]byte
+	tok[0] = f.next
+	tok[15] = 0xCC
+	f.permits[tok] = fakePermit{sid: sid, joiner: joiner, host: host, maxPingMs: maxPingMs}
+	f.issued++
+	return tok, true
+}
+
+func (f *fakeProbeStore) setRelayRtts(tok [16]byte, rtts []uint32) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p := f.permits[tok]
+	p.relayRtts = append([]uint32(nil), rtts...)
+	f.permits[tok] = p
+}
+
+func (f *fakeProbeStore) ConsumePreProbePermit(token [16]byte, sid [8]byte, joiner, host uint32) ([]uint32, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.permits[token]
+	if !ok || p.sid != sid || p.joiner != joiner || p.host != host {
+		return nil, false
+	}
+	delete(f.permits, token)
+	return append([]uint32(nil), p.relayRtts...), true
+}
+
+func encodeTestRecord(t *testing.T, kv map[string]string) []byte {
+	t.Helper()
+	b, err := wire.EncodeRecord(kv)
+	if err != nil {
+		t.Fatalf("EncodeRecord: %v", err)
+	}
+	return b
+}
+
+func TestConnTypeSetUpdatesMemberFlags(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) { c.Rooms.Cap = 4 })
+	a := se.signIn("KASUMI", 0x11, signOpt{})
+	b := se.signIn("HAYATE", 0x22, signOpt{})
+	sid := [8]byte{'C', 'T', 1}
+
+	// Host sets Wired before creating.
+	seq := a.send(wire.TypeConnTypeSet, wire.ConnTypeSet{ConnType: wire.ConnWired}.Marshal())
+	if st := ack(t, a.next(), seq); st != StatusOk {
+		t.Fatalf("A CONN_TYPE_SET status %d", st)
+	}
+	seq = a.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: sid, PublicSlots: 4}.Marshal())
+	_ = members(t, a.next())
+	f := a.next()
+	if f.Type != wire.TypeRoomCreated {
+		t.Fatalf("want ROOM_CREATED, got %d", f.Type)
+	}
+	b.join(sid)
+	ma := members(t, a.next())
+	if ma.Members[0].Flags != (wire.MemberFlagHost | (wire.ConnWired << wire.MemberFlagConnShift)) ||
+		ma.Members[1].Flags != (wire.ConnUnknown << wire.MemberFlagConnShift) {
+		t.Fatalf("initial MEMBERS flags = %02x, %02x", ma.Members[0].Flags, ma.Members[1].Flags)
+	}
+
+	// Joiner updates to Wifi while in room -> both receive MEMBERS with bit 0 preserved and bits 1..2 updated.
+	seq = b.send(wire.TypeConnTypeSet, wire.ConnTypeSet{ConnType: wire.ConnWifi}.Marshal())
+	mb := members(t, b.next())
+	if st := ack(t, b.next(), seq); st != StatusOk {
+		t.Fatalf("B CONN_TYPE_SET ack = %d", st)
+	}
+	ma2 := members(t, a.next())
+	for _, m := range []wire.Members{ma2, mb} {
+		if m.Members[0].Flags != 0x03 || m.Members[1].Flags != 0x04 {
+			t.Fatalf("updated MEMBERS flags = (%02x, %02x), want (0x03, 0x04)", m.Members[0].Flags, m.Members[1].Flags)
+		}
+	}
+
+	// Invalid conn_type > 2 closes connection.
+	b.send(wire.TypeConnTypeSet, []byte{3})
+	se.waitFor("bad conn_type closes conn", func() bool { return b.srvEnd.isClosed() })
+}
+
+func TestConnTypeSetIgnoredOnSupersededConnection(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) { c.Rooms.Cap = 4 })
+	h := se.signIn("KASUMI", 0x11, signOpt{})
+	j1 := se.signIn("HAYATE", 0x22, signOpt{})
+	sid := [8]byte{'C', 'T', 2}
+	h.create(sid)
+	j1.join(sid)
+	members(t, h.next())
+
+	se.srv.mu.Lock()
+	oldConn := se.srv.players[j1.w.Number].cur
+	se.srv.mu.Unlock()
+	if oldConn == nil {
+		t.Fatalf("expected non-nil initial conn for joiner")
+	}
+
+	j2 := se.signIn("HAYATE", 0x23, signOpt{player: j1.player})
+	if f := j1.next(); f.Type != wire.TypeReplaced {
+		t.Fatalf("j1 got type %d, want REPLACED", f.Type)
+	}
+	for n := <-se.ended; n != j1.w.Number; n = <-se.ended {
+	}
+	members(t, h.next()) // j1 left on replace
+
+	seq := j2.send(wire.TypeConnTypeSet, wire.ConnTypeSet{ConnType: wire.ConnWired}.Marshal())
+	if st := ack(t, j2.next(), seq); st != StatusOk {
+		t.Fatalf("j2 CONN_TYPE_SET status %d", st)
+	}
+	j2.join(sid)
+	members(t, h.next())
+
+	staleFrame := wire.Frame{
+		Type: wire.TypeConnTypeSet,
+		Seq:  99,
+		Body: wire.ConnTypeSet{ConnType: wire.ConnWifi}.Marshal(),
+	}
+	if ok := se.srv.dispatch(oldConn, staleFrame); ok {
+		t.Fatalf("dispatch(oldConn, CONN_TYPE_SET) = true, want false")
+	}
+
+	se.srv.mu.Lock()
+	gotConnType := se.srv.players[j2.w.Number].cur.connType
+	se.srv.mu.Unlock()
+	if gotConnType != wire.ConnWired {
+		t.Fatalf("active connType overwritten by superseded conn: got %d, want %d", gotConnType, wire.ConnWired)
+	}
+	h.sentinel("host receives no stale MEMBERS from superseded conn")
+
+	c := se.signIn("AYANE", 0x33, signOpt{})
+	c.join(sid)
+	mc := members(t, h.next())
+	found := false
+	for _, m := range mc.Members {
+		if m.Number == j2.w.Number {
+			found = true
+			if want := uint8(wire.ConnWired << wire.MemberFlagConnShift); m.Flags != want {
+				t.Fatalf("j2 MEMBERS flags = %02x, want %02x", m.Flags, want)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("j2 (%d) missing from MEMBERS %+v", j2.w.Number, mc.Members)
+	}
+}
+
+func TestPingCappedJoinProbeEnforcementAndAdmissionRules(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) { c.Rooms.Cap = 4 })
+	ps := newFakeProbeStore()
+	se.srv.SetPreProbeStore(ps)
+	a := se.signIn("KASUMI", 0x31, signOpt{})
+	b := se.signIn("HAYATE", 0x32, signOpt{})
+	c := se.signIn("AYANE", 0x33, signOpt{})
+	d := se.signIn("HITOMI", 0x34, signOpt{})
+	hostEp := netip.MustParseAddrPort("203.0.113.10:40123")
+	se.eps.Store(a.w.Number, hostEp)
+	se.eps.Store(b.w.Number, netip.MustParseAddrPort("203.0.113.20:40222"))
+
+	// Make A and D friends so A can invite D.
+	nextType := func(cli *sclient, want uint8) wire.Frame {
+		t.Helper()
+		for {
+			f := cli.next()
+			if f.Type == want {
+				return f
+			}
+		}
+	}
+	seq := a.send(wire.TypeFriendAction, wire.FriendAction{Op: wire.FriendActionReqByNum, TargetNumber: d.w.Number}.Marshal())
+	_ = nextType(a, wire.TypeFriendActionResult)
+	seq = d.send(wire.TypeFriendsSync, nil)
+	_ = nextType(d, wire.TypeFriendsState)
+	seq = d.send(wire.TypeFriendAction, wire.FriendAction{Op: wire.FriendActionAccept, TargetNumber: a.w.Number}.Marshal())
+	_ = nextType(d, wire.TypeFriendActionResult)
+	seq = d.send(wire.TypePresenceSet, wire.PresenceSet{Activity: 0, PrivacyFlags: 0}.Marshal())
+	_ = nextType(d, wire.TypeAck)
+
+	sid := [8]byte{'P', 'I', 'N', 'G', 1}
+	rec := encodeTestRecord(t, map[string]string{"rpo_max_ping": "100"})
+	seq = a.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: sid, PublicSlots: 3, PrivateSlots: 1, Record: rec}.Marshal())
+	rc, err := wire.UnmarshalRoomCreated(nextType(a, wire.TypeRoomCreated).Body)
+	if err != nil || rc.Status != StatusOk {
+		t.Fatalf("ROOM_CREATED = (%+v, %v)", rc, err)
+	}
+
+	// Plain ROOM_JOIN by uninvited B returns StatusProbeRequired (12).
+	seq = b.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sid}.Marshal())
+	rj, err := wire.UnmarshalRoomJoined(nextType(b, wire.TypeRoomJoined).Body)
+	if err != nil || rj.Req != seq || rj.Status != wire.StatusProbeRequired {
+		t.Fatalf("uninvited ROOM_JOIN = (%+v, %v), want StatusProbeRequired (12)", rj, err)
+	}
+
+	// Invited friend D bypasses probe on ROOM_PROBE_REQ and joins immediately on ROOM_JOIN.
+	seq = a.send(wire.TypeFriendInvite, wire.FriendInvite{Sid: sid, TargetNumber: d.w.Number}.Marshal())
+	_ = nextType(a, wire.TypeFriendInviteResult)
+	_ = nextType(d, wire.TypeFriendInvitePush)
+	seq = d.send(wire.TypeRoomProbeReq, wire.RoomProbeReq{Sid: sid}.Marshal())
+	pgD, err := wire.UnmarshalRoomProbeGrant(nextType(d, wire.TypeRoomProbeGrant).Body)
+	if err != nil || pgD.Req != seq || pgD.Status != StatusOk || pgD.MaxPingMs != 0 || pgD.ProbeToken != ([16]byte{}) {
+		t.Fatalf("invited ROOM_PROBE_GRANT = (%+v, %v), want bypass", pgD, err)
+	}
+	seq = d.send(wire.TypeRoomJoin, wire.RoomJoin{Sid: sid}.Marshal())
+	_ = members(t, nextType(d, wire.TypeMembers))
+	rjD, _ := wire.UnmarshalRoomJoined(nextType(d, wire.TypeRoomJoined).Body)
+	if rjD.Req != seq || rjD.Status != StatusOk {
+		t.Fatalf("invited ROOM_JOIN = %+v, want StatusOk", rjD)
+	}
+	_ = members(t, nextType(a, wire.TypeMembers))
+
+	probeGrant := func(cli *sclient) wire.RoomProbeGrant {
+		t.Helper()
+		seq := cli.send(wire.TypeRoomProbeReq, wire.RoomProbeReq{Sid: sid}.Marshal())
+		f := cli.next()
+		pg, err := wire.UnmarshalRoomProbeGrant(f.Body)
+		if f.Type != wire.TypeRoomProbeGrant || err != nil || pg.Req != seq || pg.Status != StatusOk {
+			t.Fatalf("ROOM_PROBE_GRANT = (type %d, %+v, %v)", f.Type, pg, err)
+		}
+		if pg.MaxPingMs != 100 || pg.HostNumber != a.w.Number || pg.HostIp != [4]byte{203, 0, 113, 10} || pg.HostPort != 40123 || pg.ProbeToken == ([16]byte{}) {
+			t.Fatalf("unexpected ROOM_PROBE_GRANT = %+v", pg)
+		}
+		return pg
+	}
+	joinPing := func(cli *sclient, tok [16]byte, rtt uint16, path uint8) wire.RoomJoined {
+		t.Helper()
+		seq := cli.send(wire.TypeRoomJoinPing, wire.RoomJoinPing{Sid: sid, ProbeToken: tok, MeasuredRttMs: rtt, Path: path}.Marshal())
+		f := cli.next()
+		if f.Type == wire.TypeMembers {
+			f = cli.next()
+		}
+		rj, err := wire.UnmarshalRoomJoined(f.Body)
+		if f.Type != wire.TypeRoomJoined || err != nil || rj.Req != seq {
+			t.Fatalf("ROOM_JOIN_PING reply = (type %d, %+v, %v)", f.Type, rj, err)
+		}
+		return rj
+	}
+
+	// 1. Spoofed low relay RTT rejected when server-observed relay median (>=2 samples) exceeds cap.
+	pg1 := probeGrant(b)
+	ps.setRelayRtts(pg1.ProbeToken, []uint32{140, 150, 160})
+	if rj := joinPing(b, pg1.ProbeToken, 20, 1); rj.Status != wire.StatusPingTooHigh {
+		t.Fatalf("spoofed relay join = %+v, want StatusPingTooHigh (11)", rj)
+	}
+	// Replay of consumed permit is rejected with StatusProbeRequired (12).
+	if rj := joinPing(b, pg1.ProbeToken, 20, 2); rj.Status != wire.StatusProbeRequired {
+		t.Fatalf("replayed permit = %+v, want StatusProbeRequired (12)", rj)
+	}
+	// Honest high-ping joiner with host close to server (server<->host median 10 ms, client end-to-end 200 ms) is rejected.
+	pg1b := probeGrant(b)
+	ps.setRelayRtts(pg1b.ProbeToken, []uint32{10, 10})
+	if rj := joinPing(b, pg1b.ProbeToken, 200, 1); rj.Status != wire.StatusPingTooHigh {
+		t.Fatalf("honest high-ping relay join (low 2H) = %+v, want StatusPingTooHigh (11)", rj)
+	}
+
+	// 2. Direct path=2 with > maxPingMs rejected; timeout 0xFFFF rejected; path=0 rejected.
+	pg2 := probeGrant(b)
+	if rj := joinPing(b, pg2.ProbeToken, 101, 2); rj.Status != wire.StatusPingTooHigh {
+		t.Fatalf("direct > cap = %+v, want StatusPingTooHigh (11)", rj)
+	}
+	pg3 := probeGrant(b)
+	if rj := joinPing(b, pg3.ProbeToken, 0xFFFF, 2); rj.Status != wire.StatusPingTooHigh {
+		t.Fatalf("direct 0xFFFF = %+v, want StatusPingTooHigh (11)", rj)
+	}
+	pg4 := probeGrant(b)
+	if rj := joinPing(b, pg4.ProbeToken, 10, 0); rj.Status != wire.StatusPingTooHigh {
+		t.Fatalf("path=0 = %+v, want StatusPingTooHigh (11)", rj)
+	}
+
+	// 3. Direct path=2 with 0 ms RTT accepted (Controller Ruling).
+	pg5 := probeGrant(b)
+	seq = b.send(wire.TypeRoomJoinPing, wire.RoomJoinPing{Sid: sid, ProbeToken: pg5.ProbeToken, MeasuredRttMs: 0, Path: 2}.Marshal())
+	f := b.next()
+	if f.Type != wire.TypeMembers {
+		t.Fatalf("direct 0ms first frame type = %d, want MEMBERS", f.Type)
+	}
+	f = b.next()
+	rj5, _ := wire.UnmarshalRoomJoined(f.Body)
+	if f.Type != wire.TypeRoomJoined || rj5.Req != seq || rj5.Status != StatusOk || rj5.Token != rc.Token {
+		t.Fatalf("direct 0ms ROOM_JOINED = %+v", rj5)
+	}
+	_ = members(t, nextType(a, wire.TypeMembers))
+	_ = members(t, nextType(d, wire.TypeMembers))
+
+	// 4. Relay path=1 with server-observed relay median <= cap admitted.
+	pg6 := probeGrant(c)
+	ps.setRelayRtts(pg6.ProbeToken, []uint32{80, 120}) // lower-middle median = 80 <= 100
+	if rj := joinPing(c, pg6.ProbeToken, 95, 1); rj.Status != StatusOk || rj.Token != rc.Token {
+		t.Fatalf("relay median 80 <= 100 = %+v, want StatusOk", rj)
+	}
+	_ = members(t, nextType(a, wire.TypeMembers))
+	_ = members(t, b.next())
+	_ = members(t, nextType(d, wire.TypeMembers))
+
+	// 5. After C leaves, ROOM_REJOIN succeeds with matching token without probing, and refuses wrong token.
+	seq = c.send(wire.TypeRoomLeave, wire.RoomLeave{Sid: sid}.Marshal())
+	ack(t, c.next(), seq)
+	_ = members(t, nextType(a, wire.TypeMembers))
+	_ = members(t, b.next())
+	_ = members(t, nextType(d, wire.TypeMembers))
+
+	badTok := rc.Token
+	badTok[0] ^= 1
+	seq = c.send(wire.TypeRoomRejoin, wire.RoomRejoin{Sid: sid, Token: badTok}.Marshal())
+	rjBad, _ := wire.UnmarshalRoomJoined(c.next().Body)
+	if rjBad.Req != seq || rjBad.Status != rooms.StatusRefused {
+		t.Fatalf("ROOM_REJOIN wrong token = %+v, want StatusRefused (2)", rjBad)
+	}
+	seq = c.send(wire.TypeRoomRejoin, wire.RoomRejoin{Sid: sid, Token: rc.Token}.Marshal())
+	if f := c.next(); f.Type != wire.TypeMembers {
+		t.Fatalf("ROOM_REJOIN first frame = %d, want MEMBERS", f.Type)
+	}
+	rjRejoin, _ := wire.UnmarshalRoomJoined(c.next().Body)
+	if rjRejoin.Req != seq || rjRejoin.Status != StatusOk || rjRejoin.Token != rc.Token {
+		t.Fatalf("ROOM_REJOIN right token = %+v, want StatusOk", rjRejoin)
+	}
+	_ = members(t, nextType(a, wire.TypeMembers))
+	_ = members(t, b.next())
+	_ = members(t, nextType(d, wire.TypeMembers))
+
+	// 6. Host migration via ROOM_CLAIM invalidates old-host permit and advertises original cap.
+	seq = c.send(wire.TypeRoomLeave, wire.RoomLeave{Sid: sid}.Marshal())
+	ack(t, c.next(), seq)
+	_ = members(t, nextType(a, wire.TypeMembers))
+	_ = members(t, b.next())
+	_ = members(t, nextType(d, wire.TypeMembers))
+
+	// Get a permit for old host A before A leaves.
+	pgOld := probeGrant(c)
+	seq = a.send(wire.TypeRoomDelete, wire.RoomDelete{Sid: sid}.Marshal())
+	ack(t, nextType(a, wire.TypeAck), seq)
+	_ = members(t, b.next())
+	_ = members(t, nextType(d, wire.TypeMembers))
+
+	seq = b.send(wire.TypeRoomClaim, wire.RoomClaim{Sid: sid, PublicSlots: 3, PrivateSlots: 1, Record: encodeTestRecord(t, map[string]string{"rpo_max_ping": "200"})}.Marshal())
+	_ = members(t, b.next())
+	fClaim := b.next()
+	clm, _ := wire.UnmarshalRoomCreated(fClaim.Body)
+	if fClaim.Type != wire.TypeRoomCreated || clm.Status != StatusOk || clm.Token != rc.Token {
+		t.Fatalf("ROOM_CLAIM = (type %d, %+v)", fClaim.Type, clm)
+	}
+	_ = members(t, nextType(d, wire.TypeMembers))
+
+	// Old-host permit is rejected.
+	if rj := joinPing(c, pgOld.ProbeToken, 10, 2); rj.Status != wire.StatusProbeRequired {
+		t.Fatalf("old-host permit after migration = %+v, want StatusProbeRequired (12)", rj)
+	}
+	// ROOM_LIST advertises inherited 100 and ROOM_PROBE_REQ targets new host B.
+	seq = c.send(wire.TypeRoomSearch, wire.RoomSearch{Max: 10}.Marshal())
+	rl, _ := wire.UnmarshalRoomList(c.next().Body)
+	if len(rl.Rooms) != 1 {
+		t.Fatalf("ROOM_LIST after migration = %+v", rl)
+	}
+	recAfter, _ := wire.DecodeRecord(rl.Rooms[0].Record)
+	if recAfter["rpo_max_ping"] != "100" {
+		t.Fatalf("ROOM_LIST rpo_max_ping after migration = %q, want 100", recAfter["rpo_max_ping"])
+	}
+	seq = c.send(wire.TypeRoomProbeReq, wire.RoomProbeReq{Sid: sid}.Marshal())
+	pgNew, _ := wire.UnmarshalRoomProbeGrant(c.next().Body)
+	if pgNew.Status != StatusOk || pgNew.MaxPingMs != 100 || pgNew.HostNumber != b.w.Number || pgNew.HostIp != [4]byte{203, 0, 113, 20} || pgNew.HostPort != 40222 {
+		t.Fatalf("ROOM_PROBE_GRANT after migration = %+v", pgNew)
+	}
+
+	// Invalid path > 2 closes connection.
+	c.send(wire.TypeRoomJoinPing, []byte{
+		0, 0, 0, 0, 0, 0, 0, 0,
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		0, 0,
+		3,
+	})
+	se.waitFor("bad path closes conn", func() bool { return c.srvEnd.isClosed() })
+}
+
+func TestRoomJoinPingBypassTOCTOURace(t *testing.T) {
+	se := newServeEnv(t, func(c *ServeConfig) { c.Rooms.Cap = 4 })
+	se.srv.SetPreProbeStore(newFakeProbeStore())
+	a := se.signIn("KASUMI", 0x41, signOpt{})
+	b := se.signIn("HAYATE", 0x42, signOpt{})
+	c := se.signIn("AYANE", 0x43, signOpt{})
+
+	sid := [8]byte{'T', 'O', 'C', 'T', 'O', 'U', 1}
+	rec := encodeTestRecord(t, map[string]string{"rpo_max_ping": "100"})
+	seq := a.send(wire.TypeRoomCreate, wire.RoomCreate{Sid: sid, PublicSlots: 3, PrivateSlots: 1, Record: rec}.Marshal())
+	_ = members(t, a.next())
+	if rc, err := wire.UnmarshalRoomCreated(a.next().Body); err != nil || rc.Status != StatusOk {
+		t.Fatalf("ROOM_CREATED = (%+v, %v)", rc, err)
+	}
+
+	// Subcase 1: Invite valid during ProbeTarget expires before JoinBypass -> StatusProbeRequired (12).
+	if _, st := se.srv.rooms.Invite(a.w.Number, "KASUMI", c.w.Number, sid); st != StatusOk {
+		t.Fatalf("Invite = %d", st)
+	}
+	fired := false
+	se.srv.hookAfterProbeTarget = func(gotSid [8]byte, joiner uint32) {
+		if gotSid == sid && joiner == c.w.Number && !fired {
+			fired = true
+			se.clk.Advance(rooms.InviteTTL)
+		}
+	}
+	seq = c.send(wire.TypeRoomJoinPing, wire.RoomJoinPing{Sid: sid, MeasuredRttMs: 10, Path: 2}.Marshal())
+	f := c.next()
+	rj, err := wire.UnmarshalRoomJoined(f.Body)
+	if !fired || f.Type != wire.TypeRoomJoined || err != nil || rj.Req != seq || rj.Status != wire.StatusProbeRequired {
+		t.Fatalf("invite-expiry TOCTOU = (fired=%v, type=%d, %+v, %v), want StatusProbeRequired (12)", fired, f.Type, rj, err)
+	}
+
+	// Subcase 2: Room hostAbsent during ProbeTarget is claimed by B before JoinBypass -> StatusProbeRequired (12).
+	se.srv.hookAfterProbeTarget = nil
+	memB := rooms.Member{Number: b.w.Number, Xuid: b.w.Xuid, Name: "HAYATE", Build: buildServed}
+	if _, st, _ := se.srv.rooms.Join(memB, sid); st != StatusOk {
+		t.Fatalf("seed Join B = %d", st)
+	}
+	_ = members(t, a.next())
+	_ = members(t, b.next())
+	seq = a.send(wire.TypeRoomDelete, wire.RoomDelete{Sid: sid}.Marshal())
+	_ = ack(t, a.next(), seq)
+	_ = members(t, b.next())
+
+	fired = false
+	se.srv.hookAfterProbeTarget = func(gotSid [8]byte, joiner uint32) {
+		if gotSid == sid && joiner == c.w.Number && !fired {
+			fired = true
+			if _, st, why := se.srv.rooms.ClaimWhy(memB, "addr-b", sid, 3, 1, nil, nil); st != StatusOk {
+				t.Errorf("ClaimWhy in hook = (%d, %q)", st, why)
+			}
+		}
+	}
+	seq = c.send(wire.TypeRoomJoinPing, wire.RoomJoinPing{Sid: sid, MeasuredRttMs: 10, Path: 2}.Marshal())
+	f = c.next()
+	rj2, err := wire.UnmarshalRoomJoined(f.Body)
+	if !fired || f.Type != wire.TypeRoomJoined || err != nil || rj2.Req != seq || rj2.Status != wire.StatusProbeRequired {
+		t.Fatalf("hostAbsent-claim TOCTOU = (fired=%v, type=%d, %+v, %v), want StatusProbeRequired (12)", fired, f.Type, rj2, err)
+	}
+}
+
 func hexEncode(b []byte) string {
 	const hexDigits = "0123456789abcdef"
 	out := make([]byte, len(b)*2)

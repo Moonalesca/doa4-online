@@ -205,6 +205,12 @@ func CheckDebugDelay(delay time.Duration, dataDir string) error {
 		ErrConfig, delay.Milliseconds(), abs)
 }
 
+// PreProbeStore issues and consumes single-use pre-join UDP probe permits (udpside.Side).
+type PreProbeStore interface {
+	IssuePreProbePermit(sid [8]byte, joiner, host uint32, maxPingMs uint16) ([16]byte, bool)
+	ConsumePreProbePermit(token [16]byte, sid [8]byte, joiner, host uint32) (relayRtts []uint32, ok bool)
+}
+
 // Server is the request side.
 type Server struct {
 	cfg                 ServeConfig
@@ -220,6 +226,7 @@ type Server struct {
 	signups             *limits.Signups     // the new-player throttle (in memory: a restart refills it)
 	sl                  limits.SignupLimits // the throttle's limits, defaults applied (set once in NewServer)
 	ep                  atomic.Pointer[func(uint32) (netip.AddrPort, bool)]
+	probes              atomic.Pointer[PreProbeStore]
 
 	tmu     sync.RWMutex
 	tickets map[uint32][16]byte // number -> the current session's udp_ticket
@@ -244,8 +251,9 @@ type Server struct {
 	hookEnded          func(number uint32) // called when a signed-in session's end is handled
 	hookBeforeRegister func(number uint32) // called before a new session's register
 	hookBeforeEnded    func(number uint32) // called before a session's end is handled
-	hookTimer          func(where string)  // called at the start of each timer callback
-	hookRelease        func()              // called at the start of release (a connection's end)
+	hookTimer            func(where string)                // called at the start of each timer callback
+	hookRelease          func()                            // called at the start of release (a connection's end)
+	hookAfterProbeTarget func(sid [8]byte, joiner uint32)  // called in ROOM_JOIN_PING after ProbeTarget
 }
 
 // player is a number's current connection and cached opaque costume catalog;
@@ -481,6 +489,23 @@ func (s *Server) SignInConfig() Config { return s.cfg.Handshake }
 // Side.Endpoint). Until it is set, every member is sent with ip 0.0.0.0 port 0.
 func (s *Server) SetEndpoint(f func(number uint32) (netip.AddrPort, bool)) { s.ep.Store(&f) }
 
+// SetPreProbeStore wires the single-use pre-join UDP probe permit store
+// (udpside.Side).
+func (s *Server) SetPreProbeStore(p PreProbeStore) {
+	if p == nil {
+		s.probes.Store(nil)
+		return
+	}
+	s.probes.Store(&p)
+}
+
+func (s *Server) preProbeStore() PreProbeStore {
+	if p := s.probes.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
 // Ticket is udpside's Deps.Ticket: the current signed-in session's udp_ticket.
 // It takes only s.tmu (read), so it is cheap and never waits on request work.
 func (s *Server) Ticket(number uint32) ([16]byte, bool) {
@@ -566,6 +591,10 @@ func joinRefusal(st uint8) string {
 		return "full"
 	case rooms.StatusInRoom:
 		return "in_room"
+	case rooms.StatusPingTooHigh:
+		return "ping_too_high"
+	case rooms.StatusProbeRequired:
+		return "probe_required"
 	}
 	return "status_" + strconv.Itoa(int(st))
 }
@@ -907,6 +936,7 @@ type conn struct {
 	activity       uint8                     // guarded by srv.mu
 	appearOffline  bool                      // guarded by srv.mu; initialized from store.Privacy on register
 	roomJoinPolicy uint8                     // guarded by srv.mu; 0=Open, 1=InviteOnly
+	connType       uint8                     // guarded by srv.mu; 0=unknown, 1=wired, 2=wifi
 
 	idleMu   sync.Mutex
 	idleStop func() bool
@@ -964,8 +994,11 @@ func (c *conn) enqueue(it outItem) bool {
 }
 
 func (c *conn) member() rooms.Member {
+	c.srv.mu.Lock()
+	ct := c.connType
+	c.srv.mu.Unlock()
 	return rooms.Member{Number: c.sess.Player.Number, Xuid: c.sess.Player.Xuid, Name: c.sess.Player.Name,
-		Build: c.sess.BuildId, Fp: c.sess.Fp, HasFp: c.sess.HasFp}
+		Build: c.sess.BuildId, Fp: c.sess.Fp, HasFp: c.sess.HasFp, ConnType: ct}
 }
 
 // guardConn closes the connection when one Write takes longer than limit on
@@ -1145,6 +1178,14 @@ func parseRequest(f wire.Frame) error {
 		_, err = wire.UnmarshalFriendInvite(f.Body)
 	case wire.TypeRoomLookup:
 		_, err = wire.UnmarshalRoomLookup(f.Body)
+	case wire.TypeConnTypeSet:
+		_, err = wire.UnmarshalConnTypeSet(f.Body)
+	case wire.TypeRoomProbeReq:
+		_, err = wire.UnmarshalRoomProbeReq(f.Body)
+	case wire.TypeRoomJoinPing:
+		_, err = wire.UnmarshalRoomJoinPing(f.Body)
+	case wire.TypeRoomRejoin:
+		_, err = wire.UnmarshalRoomRejoin(f.Body)
 	default:
 		err = errNotRequest
 	}
@@ -1208,29 +1249,134 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		// Join's Notify has queued MEMBERS for every member and waited for
 		// their writes before Join returns (onSnapshot), so ROOM_JOINED,
 		// queued after it, follows them (WIRE.md W1).
-		tok, st, v := s.rooms.Join(c.member(), m.Sid)
-		if st == rooms.StatusDone {
-			s.mu.Lock()
-			if ss := s.sent[m.Sid]; ss != nil && ss.removed && ss.ver > v { // ledger R26
-				st, tok = rooms.StatusNoRoom, [16]byte{}
-			}
-			s.mu.Unlock()
-		}
-		var members []uint32
-		if st != rooms.StatusDone {
-			tok = [16]byte{}
-			s.log.Count("room_join_refused_"+joinRefusal(st), 1) // review S4: by the status sent
-		} else {
-			_, _, members, _ = s.rooms.MemberRoom(n)
-			s.pushPresenceForRoomMembersExcept(members, n)
-		}
-		if !s.reply(c, wire.TypeRoomJoined, wire.RoomJoined{Req: f.Seq, Status: st, Token: tok}) {
+		tok, st, v := s.rooms.JoinBypass(c.member(), m.Sid)
+		return s.finishJoin(c, f.Seq, m.Sid, tok, st, v)
+
+	case wire.TypeConnTypeSet:
+		m, err := wire.UnmarshalConnTypeSet(f.Body)
+		if !s.okBody(err) {
 			return false
 		}
-		if len(members) > 0 {
-			s.pushRoomMembersPresenceToViewer(members, n)
+		s.mu.Lock()
+		p := s.players[n]
+		cur := p != nil && p.cur == c
+		if cur {
+			c.connType = m.ConnType
 		}
-		return true
+		s.mu.Unlock()
+		if !cur {
+			return false
+		}
+		s.rooms.SetConnType(n, m.ConnType)
+		return s.ack(c, f.Seq, StatusOk)
+
+	case wire.TypeRoomProbeReq:
+		m, err := wire.UnmarshalRoomProbeReq(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		if s.rooms.InAnyRoom(n) {
+			return s.reply(c, wire.TypeRoomProbeGrant, wire.RoomProbeGrant{Req: f.Seq, Status: rooms.StatusInRoom})
+		}
+		lr := s.rooms.Lookup(n, c.sess.BuildId, m.Sid, false)
+		if lr.Status != rooms.StatusDone {
+			return s.reply(c, wire.TypeRoomProbeGrant, wire.RoomProbeGrant{Req: f.Seq, Status: lr.Status})
+		}
+		maxPingMs, hostNum, bypass, st := s.rooms.ProbeTarget(m.Sid, n)
+		if st != rooms.StatusDone {
+			return s.reply(c, wire.TypeRoomProbeGrant, wire.RoomProbeGrant{Req: f.Seq, Status: st})
+		}
+		var hostIp [4]byte
+		var hostPort uint16
+		if hostNum != 0 {
+			if p := s.ep.Load(); p != nil {
+				if ap, ok := (*p)(hostNum); ok && ap.Addr().Unmap().Is4() {
+					hostIp, hostPort = ap.Addr().Unmap().As4(), ap.Port()
+				}
+			}
+		}
+		if bypass {
+			return s.reply(c, wire.TypeRoomProbeGrant, wire.RoomProbeGrant{
+				Req:        f.Seq,
+				Status:     rooms.StatusDone,
+				MaxPingMs:  0,
+				HostNumber: hostNum,
+				HostIp:     hostIp,
+				HostPort:   hostPort,
+			})
+		}
+		ps := s.preProbeStore()
+		if ps == nil {
+			return s.reply(c, wire.TypeRoomProbeGrant, wire.RoomProbeGrant{Req: f.Seq, Status: rooms.StatusRefused})
+		}
+		tok, ok := ps.IssuePreProbePermit(m.Sid, n, hostNum, maxPingMs)
+		if !ok {
+			return s.reply(c, wire.TypeRoomProbeGrant, wire.RoomProbeGrant{Req: f.Seq, Status: rooms.StatusRefused})
+		}
+		return s.reply(c, wire.TypeRoomProbeGrant, wire.RoomProbeGrant{
+			Req:        f.Seq,
+			Status:     rooms.StatusDone,
+			MaxPingMs:  maxPingMs,
+			HostNumber: hostNum,
+			HostIp:     hostIp,
+			HostPort:   hostPort,
+			ProbeToken: tok,
+		})
+
+	case wire.TypeRoomJoinPing:
+		m, err := wire.UnmarshalRoomJoinPing(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		maxPingMs, hostNum, bypass, st := s.rooms.ProbeTarget(m.Sid, n)
+		if st != rooms.StatusDone {
+			return s.finishJoin(c, f.Seq, m.Sid, [16]byte{}, st, 0)
+		}
+		if s.hookAfterProbeTarget != nil {
+			s.hookAfterProbeTarget(m.Sid, n)
+		}
+		if bypass {
+			tok, jst, v := s.rooms.JoinBypass(c.member(), m.Sid)
+			return s.finishJoin(c, f.Seq, m.Sid, tok, jst, v)
+		}
+		ps := s.preProbeStore()
+		if ps == nil {
+			return s.finishJoin(c, f.Seq, m.Sid, [16]byte{}, rooms.StatusProbeRequired, 0)
+		}
+		relayRtts, ok := ps.ConsumePreProbePermit(m.ProbeToken, m.Sid, n, hostNum)
+		if !ok {
+			return s.finishJoin(c, f.Seq, m.Sid, [16]byte{}, rooms.StatusProbeRequired, 0)
+		}
+		admitted := false
+		switch m.Path {
+		case 1: // relay: enforce max(client end-to-end RTT, server-observed server<->host median)
+			effective := uint32(m.MeasuredRttMs)
+			if len(relayRtts) >= 2 {
+				if med := lowerMiddleMedian(relayRtts); med > effective {
+					effective = med
+				}
+			}
+			if m.MeasuredRttMs != 0xFFFF && effective != 0xFFFF && effective <= uint32(maxPingMs) {
+				admitted = true
+			}
+		case 2: // direct: accept 0 ms loopback/LAN RTT; 0xFFFF is the explicit failure sentinel
+			if m.MeasuredRttMs != 0xFFFF && m.MeasuredRttMs <= maxPingMs {
+				admitted = true
+			}
+		}
+		if !admitted {
+			return s.finishJoin(c, f.Seq, m.Sid, [16]byte{}, rooms.StatusPingTooHigh, 0)
+		}
+		tok, jst, v := s.rooms.Join(c.member(), m.Sid)
+		return s.finishJoin(c, f.Seq, m.Sid, tok, jst, v)
+
+	case wire.TypeRoomRejoin:
+		m, err := wire.UnmarshalRoomRejoin(f.Body)
+		if !s.okBody(err) {
+			return false
+		}
+		tok, st, v := s.rooms.JoinWithToken(c.member(), m.Sid, m.Token)
+		return s.finishJoin(c, f.Seq, m.Sid, tok, st, v)
 
 	case wire.TypeRoomLeave:
 		m, err := wire.UnmarshalRoomLeave(f.Body)
@@ -1662,6 +1808,38 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 	return false
 }
 
+func (s *Server) finishJoin(c *conn, req uint32, sid [8]byte, tok [16]byte, st uint8, v uint64) bool {
+	n := c.sess.Player.Number
+	if st == rooms.StatusDone {
+		s.mu.Lock()
+		if ss := s.sent[sid]; ss != nil && ss.removed && ss.ver > v { // ledger R26
+			st, tok = rooms.StatusNoRoom, [16]byte{}
+		}
+		s.mu.Unlock()
+	}
+	var members []uint32
+	if st != rooms.StatusDone {
+		tok = [16]byte{}
+		s.log.Count("room_join_refused_"+joinRefusal(st), 1) // review S4: by the status sent
+	} else {
+		_, _, members, _ = s.rooms.MemberRoom(n)
+		s.pushPresenceForRoomMembersExcept(members, n)
+	}
+	if !s.reply(c, wire.TypeRoomJoined, wire.RoomJoined{Req: req, Status: st, Token: tok}) {
+		return false
+	}
+	if len(members) > 0 {
+		s.pushRoomMembersPresenceToViewer(members, n)
+	}
+	return true
+}
+
+func lowerMiddleMedian(samples []uint32) uint32 {
+	cp := slices.Clone(samples)
+	slices.Sort(cp)
+	return cp[(len(cp)-1)/2]
+}
+
 func (s *Server) okBody(err error) bool {
 	if err != nil {
 		s.log.Count("tcp_bad_frames", 1)
@@ -1829,8 +2007,9 @@ func (s *Server) queueMembersLocked(snap *rooms.Snapshot) []waiter {
 		present[rm.Number] = struct{}{}
 		var flags uint8
 		if rm.Host {
-			flags = 1
+			flags |= wire.MemberFlagHost
 		}
+		flags |= (rm.ConnType << wire.MemberFlagConnShift) & wire.MemberFlagConnMask
 		e := wire.Member{Number: rm.Number, Xuid: rm.Xuid, Name: rm.Name, Flags: flags}
 		if ep != nil {
 			if ap, ok := ep(rm.Number); ok && ap.Addr().Unmap().Is4() {

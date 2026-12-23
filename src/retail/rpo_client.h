@@ -151,6 +151,10 @@ struct ClientConfig {
   std::function<void(const wire::FriendPresencePush&)> on_friend_presence;
   std::function<void(const wire::FriendEventPush&)> on_friend_event;
   std::function<void(const wire::FriendInvitePush&)> on_friend_invite;
+  // Connection type (kProto = 3): optional detector called on the client thread (outside mu_) right after each
+  // accepted TCP WELCOME with the server's IPv4 address (host order) and port; returns wire::kConnUnknown..kConnWifi.
+  // When set, CONN_TYPE_SET (type 94) is posted automatically after WELCOME on initial sign-in and every reconnect.
+  std::function<uint8_t(uint32_t ipv4_host_order, uint16_t port)> detect_conn_type;
 };
 
 struct Refusal {  // the latest REFUSE (code 0 and an empty text = none)
@@ -220,6 +224,9 @@ class Client {
   void Post(uint8_t type, std::vector<uint8_t> body);
   Poll Take(uint32_t ticket, uint8_t* type, std::vector<uint8_t>* body);
   bool Ready(uint32_t ticket) const;
+  // Non-destructive status peek for a settled kTypeRoomJoined or kTypeAck reply (std::nullopt if waiting, failed,
+  // expired, missing, or another reply type). Optionally outputs the reply wire type in `*out_type`.
+  std::optional<uint8_t> PeekReplyStatus(uint32_t ticket, uint8_t* out_type = nullptr) const;
   bool TakeMembers(wire::Members* out);
   bool TakeMemberCatalog(wire::MemberCatalog* out);
   bool TakeRoomGone(wire::RoomGone* out);
@@ -367,6 +374,7 @@ class Client {
   std::deque<std::vector<uint8_t>> stats_in_;  // Task 16a: bodies handed over by QueueStatsWrite, not yet filed
   std::vector<uint8_t> local_catalog_;
   bool has_local_catalog_ = false;
+  uint8_t local_conn_type_ = wire::kConnUnknown;
   std::vector<PendingPromoClaim> pending_promo_claims_;
   uint32_t next_sync_id_ = 1;
   std::map<uint32_t, std::shared_ptr<SyncWait>> sync_waits_;

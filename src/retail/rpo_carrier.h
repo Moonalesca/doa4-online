@@ -151,6 +151,7 @@
 #include <vector>
 
 #include "../net/np_rules.h"
+#include "rpo_max_ping.h"
 #include "rpo_paths.h"
 #include "rpo_wire.h"
 
@@ -214,6 +215,8 @@ struct CarrierCounters {
   uint32_t bundles_bad = 0;    // bundles received and refused whole (nothing delivered)
   uint32_t spectator_resends = 0;  // staggered plain 0x29D spectator resends sent
   uint32_t keepalive_resends = 0;  // staggered plain 0x15 room-keepalive resends sent
+  uint32_t pre_probes_answered = 0;  // creator KindPreProbe replies echoed
+  uint32_t pre_probes_dropped = 0;   // invalid or rate-limited creator KindPreProbe datagrams
   uint32_t DroppedTotal() const {
     return drop_malformed + drop_kind + drop_source + drop_no_room + drop_token + drop_to + drop_from + drop_payload +
            held_expired + held_overflow + held_cleared + in_full + direct_blocked + direct_drop_source +
@@ -262,6 +265,9 @@ class Carrier {
   void SetTicket(const std::array<uint8_t, 16>& ticket);
   void SetRoom(const wire::Members& members);
   void ClearRoom();
+  void BeginPreJoinProbe(uint32_t host_number, np::rules::Endpoint host_ep, wire::Token probe_token);
+  PreJoinProbeResult PollPreJoinProbe(wire::Token probe_token);
+  void CancelPreJoinProbe(wire::Token probe_token);
   bool SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram);
   bool RecvForGame(std::vector<uint8_t>* datagram, uint32_t* from_number);
   // Match-wait plan Task 8a, the game thread: the first ring entry for which rpo::match::ParseInput passes and whose

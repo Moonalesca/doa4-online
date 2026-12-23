@@ -286,12 +286,14 @@ void ChatOverlayDialog::BeginTyping() {
   draft_[0] = '\0';
   focus_next_frame_ = true;
   just_opened_ = true;
+  online_chat::SetChatInputOpen(true);
 }
 
 void ChatOverlayDialog::EndTyping() {
   draft_[0] = '\0';
   focus_next_frame_ = false;
   just_opened_ = false;
+  online_chat::SetChatInputOpen(false);
 }
 
 int ChatOverlayDialog::InputTextCallback(ImGuiInputTextCallbackData* data) {
@@ -327,6 +329,7 @@ void ChatOverlayDialog::OnDraw(ImGuiIO& io) {
   if (!st.visible || st.alpha <= 0.01f) {
     was_typing_ = false;
     was_visible_ = false;
+    online_chat::SetChatInputOpen(false);
     return;
   }
 
@@ -364,6 +367,7 @@ void ChatOverlayDialog::OnDraw(ImGuiIO& io) {
   if (!st.typing && !st.pinned_open && total_lines == 0) {
     was_typing_ = false;
     was_visible_ = false;
+    online_chat::SetChatInputOpen(false);
     return;
   }
 
@@ -468,6 +472,7 @@ void ChatOverlayDialog::OnDraw(ImGuiIO& io) {
     ImGui::EndChild();
     ImGui::PopStyleColor(4);
 
+    bool input_open = false;
     if (st.typing) {
       // Single-press Close chat key (e.g. Escape) closes immediately inside ImGui before InputText consumes it.
       const ImGuiKey close_imgui_key = CloseKeyNameToImGuiKey(st.close_key_name);
@@ -478,6 +483,7 @@ void ChatOverlayDialog::OnDraw(ImGuiIO& io) {
         just_opened_ = false;
         if (on_close_) on_close_();
       } else {
+        input_open = true;
         const float div_y = wp.y + ws.y - input_h;
         dl->AddLine(ImVec2(wp.x + 1.0f, div_y), ImVec2(wp.x + ws.x - 1.0f, div_y),
                     ColA(190, 214, 242, 0.45f * alpha), 1.0f);
@@ -543,10 +549,12 @@ void ChatOverlayDialog::OnDraw(ImGuiIO& io) {
           if (!msg.empty() && on_submit_) {
             on_submit_(std::move(msg));
           }
+          input_open = false;
           if (on_close_) on_close_();
         }
       }
     }
+    online_chat::SetChatInputOpen(input_open);
   }
   ImGui::End();
 

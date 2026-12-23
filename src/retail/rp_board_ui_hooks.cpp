@@ -42,6 +42,7 @@
 #include "rp_board_ui.h"
 #include "rp_live.h"
 #include "rp_switch.h"
+#include "rpo_max_ping_hooks.h"
 
 REX_EXTERN(__imp__sub_8243EF68);  // RESET: the request object's reset (recomp.11.cpp:54230), r3 = O
 REX_EXTERN(__imp__sub_824BF090);  // S's per-frame step (recomp.16.cpp:13634), r3 = its argument (kept for the original)
@@ -471,13 +472,15 @@ REX_HOOK_RAW(sub_824AAB58) {
 }
 
 // W's failure, second half: the dialog's text (r6) becomes ours only while armed and only at the error method's own call
-// (lr 0x824AAC20). Every other call of sub_823B2578 runs as it is.
+// (lr 0x824AAC20). Otherwise chain to Create Lobby / join ping-refusal dialog swap (rpo_max_ping_hooks.cpp).
 REX_HOOK_RAW(sub_823B2578) {
   if (ui::SwapText(t_w_text != 0, uint32_t(ctx.lr))) {
     ctx.r6.u64 = t_w_text;
     t_w_text = 0;
     t_w_swapped = true;
     ThreadLine(g_thread_wd, "sub_823B2578");
+  } else if (const uint32_t ping_msg = doa4::rpo::max_ping_hooks::MaybeSwapJoinRefusalDialog(ctx, base)) {
+    ctx.r6.u64 = ping_msg;
   }
   __imp__sub_823B2578(ctx, base);
 }

@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -296,5 +297,19 @@ class FightToastState {
   int64_t hold_until_ms_ = 0;
   std::vector<ChatMessage> toast_messages_;
 };
+
+// Thread-safe atomic flag tracking whether the online chat text input bar is currently open.
+// Written on the UI thread by ChatOverlayDialog; read lock-free on guest threads.
+namespace detail {
+inline std::atomic<bool> g_chat_input_open{false};
+}  // namespace detail
+
+inline bool IsChatInputOpen() {
+  return detail::g_chat_input_open.load(std::memory_order_acquire);
+}
+
+inline void SetChatInputOpen(bool open) {
+  detail::g_chat_input_open.store(open, std::memory_order_release);
+}
 
 }  // namespace doa4::online_chat

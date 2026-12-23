@@ -537,6 +537,28 @@ std::string F(const FriendEventPush& m) {
   return O().f("event", J(m.event)).f("number", J(m.number)).f("name", J(m.name)).done();
 }
 std::string F(const FriendInvitePush& m) { return O().f("invite", F(m.invite)).done(); }
+std::string F(const ConnTypeSet& m) { return O().f("conn_type", J(m.conn_type)).done(); }
+std::string F(const RoomProbeReq& m) { return O().f("sid", J(m.sid)).done(); }
+std::string F(const RoomProbeGrant& m) {
+  return O()
+      .f("req", J(m.req))
+      .f("status", J(m.status))
+      .f("max_ping_ms", J(m.max_ping_ms))
+      .f("host_number", J(m.host_number))
+      .f("host_ip", J(m.host_ip))
+      .f("host_port", J(m.host_port))
+      .f("probe_token", J(m.probe_token))
+      .done();
+}
+std::string F(const RoomJoinPing& m) {
+  return O()
+      .f("sid", J(m.sid))
+      .f("probe_token", J(m.probe_token))
+      .f("measured_rtt_ms", J(m.measured_rtt_ms))
+      .f("path", J(m.path))
+      .done();
+}
+std::string F(const RoomRejoin& m) { return O().f("sid", J(m.sid)).f("token", J(m.token)).done(); }
 std::string F(const Hello0& m) { return O().f("number", J(m.number)).done(); }
 std::string F(const Cookie& m) { return O().f("cookie", J(m.cookie)).done(); }
 std::string F(const Hello1& m) {
@@ -561,6 +583,26 @@ std::string FRelay(const R& m) {
 }
 std::string F(const Relay& m) { return FRelay(m); }
 std::string F(const Direct& m) { return FRelay(m); }
+std::string F(const PreProbe& m) {
+  return O()
+      .f("probe_token", J(m.probe_token))
+      .f("from", J(m.from))
+      .f("to", J(m.to))
+      .f("id", J(m.id))
+      .f("t_ms", J(m.t_ms))
+      .f("peer_ip", J(m.peer_ip))
+      .f("peer_port", J(m.peer_port))
+      .done();
+}
+std::string F(const PrePong& m) {
+  return O()
+      .f("probe_token", J(m.probe_token))
+      .f("from", J(m.from))
+      .f("to", J(m.to))
+      .f("id", J(m.id))
+      .f("t_ms", J(m.t_ms))
+      .done();
+}
 
 // One codec entry: decode bytes to (fields JSON, re-encoded bytes); false when the decoder refused.
 struct Codec {
@@ -642,6 +684,11 @@ std::vector<Codec> Codecs() {
       Make<FriendPresencePush>(true, kTypeFriendPresencePush, DecodeFriendPresencePush),
       Make<FriendEventPush>(true, kTypeFriendEventPush, DecodeFriendEventPush),
       Make<FriendInvitePush>(true, kTypeFriendInvitePush, DecodeFriendInvitePush),
+      Make<ConnTypeSet>(true, kTypeConnTypeSet, DecodeConnTypeSet),
+      Make<RoomProbeReq>(true, kTypeRoomProbeReq, DecodeRoomProbeReq),
+      Make<RoomProbeGrant>(true, kTypeRoomProbeGrant, DecodeRoomProbeGrant),
+      Make<RoomJoinPing>(true, kTypeRoomJoinPing, DecodeRoomJoinPing),
+      Make<RoomRejoin>(true, kTypeRoomRejoin, DecodeRoomRejoin),
       Make<Hello0>(false, kKindHello0, DecodeHello0),
       Make<Cookie>(false, kKindCookie, DecodeCookie),
       Make<Hello1>(false, kKindHello1, DecodeHello1),
@@ -650,6 +697,8 @@ std::vector<Codec> Codecs() {
       Make<UdpPong>(false, kKindPong, DecodeUdpPong),
       Make<Relay>(false, kKindRelay, DecodeRelay, true),
       Make<Direct>(false, kKindDirect, DecodeDirect, true),
+      Make<PreProbe>(false, kKindPreProbe, DecodePreProbe),
+      Make<PrePong>(false, kKindPrePong, DecodePrePong),
   };
 }
 
@@ -724,10 +773,10 @@ void VectorRows() {
       if (c->run(Span(bytes.data(), n), nullptr, nullptr)) all_short_refused = false;
     CHECK_MSG(all_short_refused, v.name);
   }
-  CHECK(rows == 69);  // 70 entries in the file, the handshake entry is a frame row
+  CHECK(rows == 77);  // 78 entries in the file, the handshake entry is a frame row
   // every WIRE.md row has at least one vector
   for (const Codec& c : codecs) CHECK((c.tcp ? seen_tcp : seen_udp)[c.type] >= 1);
-  CHECK(codecs.size() == 66);  // 58 W1 types + 8 W2 kinds
+  CHECK(codecs.size() == 73);  // 63 W1 types + 10 W2 kinds
   CHECK(kProto == 3);
   CHECK(kMaxCatalog == 32768);
   CHECK(kMaxEconomyBlob == 16384);
@@ -840,6 +889,21 @@ void VectorRows() {
   CHECK(kFriendEventReqDeclined == 3u);
   CHECK(kFriendEventReqCancelled == 4u);
   CHECK(kFriendEventFriendRemoved == 5u);
+  CHECK(kMemberFlagHost == 1u);
+  CHECK(kMemberFlagConnMask == 0x06u);
+  CHECK(kMemberFlagConnShift == 1u);
+  CHECK(kConnUnknown == 0u);
+  CHECK(kConnWired == 1u);
+  CHECK(kConnWifi == 2u);
+  CHECK(kStatusPingTooHigh == 11u);
+  CHECK(kStatusProbeRequired == 12u);
+  CHECK(kTypeConnTypeSet == 94);
+  CHECK(kTypeRoomProbeReq == 96);
+  CHECK(kTypeRoomProbeGrant == 97);
+  CHECK(kTypeRoomJoinPing == 98);
+  CHECK(kTypeRoomRejoin == 99);
+  CHECK(kKindPreProbe == 9);
+  CHECK(kKindPrePong == 10);
 }
 
 void FrameRows() {
@@ -1420,6 +1484,86 @@ void DecodeBounds() {
     CHECK(d1 && d1->PayloadFits());
     CHECK(d19 && !d19->PayloadFits());
   }
+
+  // Connection type, pre-join ping probe, room rejoin (types 94, 96..99, UDP kinds 9..10) & Member.Flags conn bits.
+  {
+    const auto check_short_and_trailing = [](auto dec, const Bytes& good) {
+      for (size_t n = 0; n < good.size(); ++n) CHECK(!dec(Span(good.data(), n)));
+      Bytes trailing = good;
+      trailing.push_back(0);
+      CHECK(!dec(trailing));
+    };
+
+    // Member.Flags conn bits: 0x01 | (2 << 1) = 0x05.
+    const uint8_t flags = static_cast<uint8_t>(kMemberFlagHost | (kConnWifi << kMemberFlagConnShift));
+    CHECK(flags == 0x05u);
+    const Bytes mf_wire = W().fill(8, 1).fill(16, 2).u8(1).u8(1)
+                              .u32(7).u64(0x9000000000007ULL).str("Hw").u8(flags).fill(4, 1).u16(5000).b;
+    std::optional<Members> mf = DecodeMembers(mf_wire);
+    CHECK(mf && mf->members.size() == 1 && mf->members[0].flags == 0x05u);
+    CHECK(mf && (mf->members[0].flags & kMemberFlagHost) != 0);
+    CHECK(mf && ((mf->members[0].flags & kMemberFlagConnMask) >> kMemberFlagConnShift) == kConnWifi);
+
+    for (uint8_t ct = 0; ct <= 2; ++ct) {
+      const Bytes b = W().u8(ct).b;
+      CHECK(RoundTrips(DecodeConnTypeSet, b));
+      check_short_and_trailing(DecodeConnTypeSet, b);
+    }
+    CHECK(!DecodeConnTypeSet(W().u8(3).b));
+    CHECK(!DecodeConnTypeSet(W().u8(255).b));
+
+    const Bytes req_b = W().fill(8, 0xA1).b;
+    CHECK(RoundTrips(DecodeRoomProbeReq, req_b));
+    check_short_and_trailing(DecodeRoomProbeReq, req_b);
+
+    const Bytes grant_b = W().u32(11).u8(200).u16(150).u32(42).fill(4, 9).u16(7777).fill(16, 0xB2).b;
+    CHECK(RoundTrips(DecodeRoomProbeGrant, grant_b));
+    check_short_and_trailing(DecodeRoomProbeGrant, grant_b);
+
+    for (uint8_t path = 0; path <= 2; ++path) {
+      const Bytes b = W().fill(8, 0xC1).fill(16, 0xC2).u16(85).u8(path).b;
+      CHECK(RoundTrips(DecodeRoomJoinPing, b));
+      check_short_and_trailing(DecodeRoomJoinPing, b);
+    }
+    CHECK(!DecodeRoomJoinPing(W().fill(8, 0xC1).fill(16, 0xC2).u16(85).u8(3).b));
+    CHECK(!DecodeRoomJoinPing(W().fill(8, 0xC1).fill(16, 0xC2).u16(85).u8(255).b));
+
+    const Bytes rejoin_b = W().fill(8, 0xD1).fill(16, 0xD2).b;
+    CHECK(RoundTrips(DecodeRoomRejoin, rejoin_b));
+    check_short_and_trailing(DecodeRoomRejoin, rejoin_b);
+
+    const Bytes pp = W().udp(kKindPreProbe).fill(16, 0x11).u32(1).u32(2).u32(3).u32(4).fill(4, 5).u16(6000).b;
+    CHECK(pp.size() == 44);
+    CHECK(RoundTrips(DecodePreProbe, pp));
+    check_short_and_trailing(DecodePreProbe, pp);
+    {
+      Bytes bad_magic = pp;
+      bad_magic[0] ^= 1;
+      CHECK(!DecodePreProbe(bad_magic));
+      Bytes bad_ver = pp;
+      bad_ver[4] = 2;
+      CHECK(!DecodePreProbe(bad_ver));
+      Bytes bad_kind = pp;
+      bad_kind[5] = kKindPrePong;
+      CHECK(!DecodePreProbe(bad_kind));
+    }
+
+    const Bytes pn = W().udp(kKindPrePong).fill(16, 0x22).u32(2).u32(1).u32(3).u32(5).b;
+    CHECK(pn.size() == 38);
+    CHECK(RoundTrips(DecodePrePong, pn));
+    check_short_and_trailing(DecodePrePong, pn);
+    {
+      Bytes bad_magic = pn;
+      bad_magic[0] ^= 1;
+      CHECK(!DecodePrePong(bad_magic));
+      Bytes bad_ver = pn;
+      bad_ver[4] = 2;
+      CHECK(!DecodePrePong(bad_ver));
+      Bytes bad_kind = pn;
+      bad_kind[5] = kKindPreProbe;
+      CHECK(!DecodePrePong(bad_kind));
+    }
+  }
 }
 
 // Encode-side bounds (PR-8b): at the bound a non-empty body that decodes back; past it an EMPTY vector.
@@ -1880,6 +2024,38 @@ void EncodeBounds() {
     CHECK(EncodesAndBack(fip, DecodeFriendInvitePush));
     fip.invite.inviter_name = std::string(16, 'i');
     CHECK(Encode(fip).empty());
+  }
+  {  // Connection type, pre-join ping probe, and room rejoin encode bounds
+    CHECK(EncodesAndBack(ConnTypeSet{kConnUnknown}, DecodeConnTypeSet));
+    CHECK(EncodesAndBack(ConnTypeSet{kConnWired}, DecodeConnTypeSet));
+    CHECK(EncodesAndBack(ConnTypeSet{kConnWifi}, DecodeConnTypeSet));
+    CHECK(Encode(ConnTypeSet{3}).empty());
+    CHECK(Encode(ConnTypeSet{255}).empty());
+
+    CHECK(EncodesAndBack(RoomProbeReq{{1, 2, 3, 4, 5, 6, 7, 8}}, DecodeRoomProbeReq));
+    CHECK(EncodesAndBack(
+        RoomProbeGrant{7, kStatusProbeRequired, 150, 42, {203, 0, 113, 5}, 9000, {1, 2, 3}}, DecodeRoomProbeGrant));
+
+    RoomJoinPing jp{{1, 2, 3, 4, 5, 6, 7, 8}, {9, 8, 7}, 88, 2};
+    CHECK(EncodesAndBack(jp, DecodeRoomJoinPing));
+    jp.path = 0;
+    CHECK(EncodesAndBack(jp, DecodeRoomJoinPing));
+    jp.path = 1;
+    CHECK(EncodesAndBack(jp, DecodeRoomJoinPing));
+    jp.path = 3;
+    CHECK(Encode(jp).empty());
+    jp.path = 255;
+    CHECK(Encode(jp).empty());
+
+    CHECK(EncodesAndBack(RoomRejoin{{1, 2, 3, 4, 5, 6, 7, 8}, {4, 5, 6}}, DecodeRoomRejoin));
+
+    PreProbe pp{{1, 2, 3}, 10, 20, 30, 40, {192, 0, 2, 1}, 5000};
+    CHECK(Encode(pp).size() == 44);
+    CHECK(EncodesAndBack(pp, DecodePreProbe));
+
+    PrePong pn{{4, 5, 6}, 20, 10, 30, 41};
+    CHECK(Encode(pn).size() == 38);
+    CHECK(EncodesAndBack(pn, DecodePrePong));
   }
 }
 

@@ -202,6 +202,35 @@ struct Carrier::Impl {
   uint32_t bad_logged_at = 0;  // D14: when the last "bundle refused from <n>" line was queued
   bool bad_ever_logged = false;
 
+  // Pre-join ping probe (Feature 3): joiner active probe + creator responder rate-limit / hole-punch table.
+  // Never touches `members`, `room`, `token`, `in`, or `table`.
+  static constexpr uint32_t kPreProbeReplyLimit = 30u;
+  static constexpr uint32_t kPreProbeWindowMs = 1000u;
+  static constexpr uint32_t kPreProbePunchMaxPerToken = 2u;
+  static constexpr uint32_t kPreProbePunchTtlMs = 10000u;
+  static constexpr size_t kPreProbePunchTableMax = 64u;
+  static constexpr size_t kPreProbeTableMax = 4u;
+  struct PreProbeState {
+    bool active = false;
+    bool has_result = false;
+    PreJoinProbeResult result{};
+    uint32_t host_number = 0;
+    Endpoint host_ep{};
+    bool host_usable = false;
+    wire::Token token{};
+    uint64_t seq = 0;
+    PreJoinProbePlanner planner;
+  };
+  struct HolePunchEntry {
+    wire::Token token{};
+    uint32_t sent = 0;
+    uint32_t last_ms = 0;
+  };
+  std::vector<PreProbeState> pre_probes;
+  uint64_t pre_probe_seq = 0;
+  SendCap pre_probe_cap{kPreProbeReplyLimit, kPreProbeWindowMs};
+  std::deque<HolePunchEntry> pre_probe_punches;
+
   // ---- the rings ----
   std::mutex in_mu;
   std::deque<std::pair<uint32_t, Bytes>> in;  // (from, payload)
@@ -498,6 +527,11 @@ struct Carrier::Impl {
 
   void DirectLocked(const Endpoint& from, std::span<const uint8_t> d, uint32_t now, Sends* s,
                     std::vector<std::string>* lines);
+  void PreProbeLocked(const Endpoint& from, std::span<const uint8_t> d, uint32_t now, Sends* s);
+  void PrePongLocked(const Endpoint& from, std::span<const uint8_t> d, uint32_t now);
+  std::vector<PreProbeState>::iterator FindPreProbeLocked(wire::Token tok);
+  void EmitDuePreProbeLocked(PreProbeState& st, uint32_t now, Sends* s);
+  void ErasePreProbeLocked(wire::Token tok);
   void OnDatagram(const Endpoint& from, std::span<const uint8_t> d);
   void OnTick();
   void Flush(const Sends& s) {  // I/O thread, mu released
@@ -648,6 +682,120 @@ void Carrier::Impl::DirectLocked(const Endpoint& from, std::span<const uint8_t> 
   }
 }
 
+std::vector<Carrier::Impl::PreProbeState>::iterator Carrier::Impl::FindPreProbeLocked(wire::Token tok) {
+  return std::find_if(pre_probes.begin(), pre_probes.end(), [&](const PreProbeState& st) { return st.token == tok; });
+}
+
+void Carrier::Impl::ErasePreProbeLocked(wire::Token tok) {
+  const auto it = FindPreProbeLocked(tok);
+  if (it != pre_probes.end()) pre_probes.erase(it);
+}
+
+void Carrier::Impl::EmitDuePreProbeLocked(PreProbeState& st, uint32_t now, Sends* s) {
+  if (!st.active) return;
+  if (const auto id = st.planner.TakeDueProbe(now)) {
+    wire::PreProbe pp;
+    pp.probe_token = st.token;
+    pp.from = cfg.number;
+    pp.to = st.host_number;
+    pp.id = *id;
+    pp.t_ms = now;
+    // peer_ip = 0, peer_port = 0 so udpside stamps our registered endpoint on relay.
+    const Bytes bytes = wire::Encode(pp);
+    ToServer(s, bytes);
+    if (st.host_usable) s->push_back({st.host_ep, bytes});
+  }
+  const PreJoinProbeResult res = st.planner.Tick(now);
+  if (res.done) {
+    st.result = res;
+    st.has_result = true;
+    st.active = false;
+  }
+}
+
+void Carrier::Impl::PreProbeLocked(const Endpoint& from, std::span<const uint8_t> d, uint32_t now, Sends* s) {
+  if (d[4] != wire::kUdpVersion || d.size() != 44) {
+    ++c.drop_malformed;
+    return;
+  }
+  const auto p = wire::DecodePreProbe(d);
+  if (!p) {
+    ++c.drop_malformed;
+    return;
+  }
+  if (p->to != cfg.number || p->from == 0 || p->from == cfg.number || p->probe_token == wire::Token{}) {
+    ++c.pre_probes_dropped;
+    return;
+  }
+  if (!pre_probe_cap.Allow(now)) {
+    ++c.pre_probes_dropped;
+    return;
+  }
+  pre_probe_cap.Record(now);
+  const Bytes pong = wire::Encode(wire::PrePong{p->probe_token, cfg.number, p->from, p->id, p->t_ms});
+  if (pong.empty()) {
+    ++c.pre_probes_dropped;
+    return;
+  }
+  s->push_back({from, pong});
+  // Two-way NAT hole punch: on server-relayed probes carrying a usable peer endpoint, send up to 2 direct
+  // KindPrePong packets per probe_token so our NAT opens a pinhole for the joiner's direct probes.
+  if (from == cfg.server && p->peer_port != 0 && p->peer_ip != std::array<uint8_t, 4>{}) {
+    const Endpoint peer_ep{p->peer_ip, p->peer_port};
+    if (EndpointUsable(peer_ep, cfg.allow_private)) {
+      for (auto it = pre_probe_punches.begin(); it != pre_probe_punches.end();) {
+        if (HeldAgeMs(now, it->last_ms) >= kPreProbePunchTtlMs) {
+          it = pre_probe_punches.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      auto found = std::find_if(pre_probe_punches.begin(), pre_probe_punches.end(),
+                                [&](const HolePunchEntry& e) { return e.token == p->probe_token; });
+      if (found != pre_probe_punches.end()) {
+        if (found->sent < kPreProbePunchMaxPerToken) {
+          ++found->sent;
+          found->last_ms = now;
+          s->push_back({peer_ep, pong});
+        }
+      } else {
+        if (pre_probe_punches.size() >= kPreProbePunchTableMax) pre_probe_punches.pop_front();
+        pre_probe_punches.push_back(HolePunchEntry{p->probe_token, 1u, now});
+        s->push_back({peer_ep, pong});
+      }
+    }
+  }
+  ++c.pre_probes_answered;
+}
+
+void Carrier::Impl::PrePongLocked(const Endpoint& from, std::span<const uint8_t> d, uint32_t now) {
+  if (d[4] != wire::kUdpVersion || d.size() != 38) {
+    ++c.drop_malformed;
+    return;
+  }
+  const auto p = wire::DecodePrePong(d);
+  if (!p) {
+    ++c.drop_malformed;
+    return;
+  }
+  const auto it = FindPreProbeLocked(p->probe_token);
+  if (it == pre_probes.end() || !it->active) return;
+  if (p->from != it->host_number || p->to != cfg.number) return;
+  PreJoinProbeResult res{};
+  if (from == cfg.server) {
+    res = it->planner.OnRelayReply(p->id, now);
+  } else if (it->host_usable && from == it->host_ep) {
+    res = it->planner.OnDirectReply(p->id, now);
+  } else {
+    return;
+  }
+  if (res.done) {
+    it->result = res;
+    it->has_result = true;
+    it->active = false;
+  }
+}
+
 void Carrier::Impl::OnDatagram(const Endpoint& from, std::span<const uint8_t> d) {
   Sends s;
   std::vector<std::string> lines;
@@ -656,6 +804,10 @@ void Carrier::Impl::OnDatagram(const Endpoint& from, std::span<const uint8_t> d)
     const uint32_t now = Now();  // rule 3b: under mu
     if (d[5] == wire::kKindDirect) {  // F7: before the server-source test
       DirectLocked(from, d, now, &s, &lines);
+    } else if (d[5] == wire::kKindPreProbe) {
+      PreProbeLocked(from, d, now, &s);
+    } else if (d[5] == wire::kKindPrePong) {
+      PrePongLocked(from, d, now);
     } else if (!(from == cfg.server)) {
       ++c.drop_source;
       return;
@@ -817,6 +969,7 @@ void Carrier::Impl::OnTick() {
       ping_at = now;
       ping_ever = true;
     }
+    for (PreProbeState& st : pre_probes) EmitDuePreProbeLocked(st, now, &s);
     if (room && !members.empty()) {
       // Task 24b rule 4, per member on every wake: OnTick first (the fall-back); the 250 ms path probe (RELAY to the
       // server on kRelay, uncounted; DIRECT on kDirect, counted, a refusal skips it); on kRelay a due direct probe when
@@ -1023,6 +1176,8 @@ void Carrier::Stop() {
     m.spec_resends.clear();
     m.spec_dedupe.clear();
     m.keepalive_resends.clear();
+    m.pre_probes.clear();
+    m.pre_probe_punches.clear();
   }
   {
     std::lock_guard<std::mutex> l(m.in_mu);
@@ -1156,6 +1311,72 @@ void Carrier::ClearRoom() {
   m.held.clear();
   m.c.held = 0;
   m.pending_lines.push_back("room left");
+}
+
+void Carrier::BeginPreJoinProbe(uint32_t host_number, np::rules::Endpoint host_ep, wire::Token probe_token) {
+  Impl& m = *impl_;
+  Impl::Sends s;
+  {
+    std::lock_guard<std::mutex> l(m.mu);
+    if (!m.running.load() || host_number == 0 || probe_token == wire::Token{}) {
+      if (probe_token != wire::Token{}) m.ErasePreProbeLocked(probe_token);
+      return;
+    }
+    const uint32_t now = m.Now();
+    auto it = m.FindPreProbeLocked(probe_token);
+    if (it == m.pre_probes.end()) {
+      if (m.pre_probes.size() >= Impl::kPreProbeTableMax) {
+        auto victim = m.pre_probes.end();
+        // Prefer evicting the oldest completed entry; otherwise evict the oldest active entry.
+        for (auto cur = m.pre_probes.begin(); cur != m.pre_probes.end(); ++cur) {
+          if (victim == m.pre_probes.end() || (!cur->active && victim->active) ||
+              (cur->active == victim->active && cur->seq < victim->seq)) {
+            victim = cur;
+          }
+        }
+        it = victim;
+      } else {
+        m.pre_probes.emplace_back();
+        it = std::prev(m.pre_probes.end());
+      }
+    }
+    it->active = true;
+    it->has_result = false;
+    it->result = {};
+    it->host_number = host_number;
+    it->host_ep = host_ep;
+    it->host_usable = EndpointUsable(host_ep, m.cfg.allow_private);
+    it->token = probe_token;
+    it->seq = ++m.pre_probe_seq;
+    it->planner.Start(now);
+    m.EmitDuePreProbeLocked(*it, now, &s);
+  }
+  m.Push(s);
+}
+
+PreJoinProbeResult Carrier::PollPreJoinProbe(wire::Token probe_token) {
+  Impl& m = *impl_;
+  std::lock_guard<std::mutex> l(m.mu);
+  const auto it = m.FindPreProbeLocked(probe_token);
+  if (it == m.pre_probes.end()) {
+    return PreJoinProbeResult{true, PreJoinProbePlanner::kInvalidRttMs, PreJoinProbePlanner::kPathNone};
+  }
+  if (it->active) {
+    const uint32_t now = m.Now();
+    const PreJoinProbeResult res = it->planner.Tick(now);
+    if (res.done) {
+      it->result = res;
+      it->has_result = true;
+      it->active = false;
+    }
+  }
+  return it->has_result ? it->result : PreJoinProbeResult{};
+}
+
+void Carrier::CancelPreJoinProbe(wire::Token probe_token) {
+  Impl& m = *impl_;
+  std::lock_guard<std::mutex> l(m.mu);
+  m.ErasePreProbeLocked(probe_token);
 }
 
 bool Carrier::SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram) {

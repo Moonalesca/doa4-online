@@ -259,13 +259,20 @@ src/doa4_texture_guard_hooks.cpp
     src/retail/rpo_unsent.cpp
     src/retail/rpo_stats.cpp
     src/retail/rpo_sessions.cpp
+    src/retail/rpo_conn_type.cpp
+    src/retail/rpo_fight_conn_hud.cpp
+    src/retail/rpo_fight_conn_hud_hooks.cpp
+    src/retail/rpo_lobby_rules.cpp
+    src/retail/rpo_lobby_rules_hooks.cpp
+    src/retail/rpo_max_ping.cpp
+    src/retail/rpo_max_ping_hooks.cpp
 )
 
 # The platform parts behind doa4_photo_win.h and doa4_setup_win.h: Windows' own, or SDL3's elsewhere.
 if(WIN32)
-    list(APPEND DEADORALIVE4_HOST_SOURCES src/doa4_photo_win.cpp src/doa4_setup_win.cpp)
+    list(APPEND DEADORALIVE4_HOST_SOURCES src/doa4_photo_win.cpp src/doa4_setup_win.cpp src/retail/rpo_conn_type_win.cpp)
 else()
-    list(APPEND DEADORALIVE4_HOST_SOURCES src/doa4_photo_posix.cpp src/doa4_setup_posix.cpp src/doa4_sdl_dialog.cpp)
+    list(APPEND DEADORALIVE4_HOST_SOURCES src/doa4_photo_posix.cpp src/doa4_setup_posix.cpp src/doa4_sdl_dialog.cpp src/retail/rpo_conn_type_posix.cpp)
 endif()
 
 # Unified rollback executable: on Windows x64 and Linux x86_64, dead_or_alive_4 includes rollback netcode directly

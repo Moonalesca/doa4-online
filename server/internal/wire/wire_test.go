@@ -123,6 +123,10 @@ func samples() []sample {
 			{Number: 0x000102AA, Xuid: 0x00090000000102AA, Name: "Host", Flags: 1, Ip: [4]byte{192, 0, 2, 10}, Port: 0xC350},
 			{Number: 0x000203BB, Xuid: 0x00090000000203BB, Name: "Guest", Flags: 0, Ip: [4]byte{198, 51, 100, 20}, Port: 0xC351},
 		}}, decode: dec(UnmarshalMembers)},
+		{name: "members_conn_flags", side: "tcp", typ: 50, msg: Members{Sid: a8(0x95), Token: a16(0xF5), Verdict: 1, Members: []Member{
+			{Number: 0x000102CC, Xuid: 0x00090000000102CC, Name: "HostWifi", Flags: MemberFlagHost | (ConnWifi << MemberFlagConnShift), Ip: [4]byte{192, 0, 2, 30}, Port: 0xC360},
+			{Number: 0x000203DD, Xuid: 0x00090000000203DD, Name: "GuestWired", Flags: ConnWired << MemberFlagConnShift, Ip: [4]byte{198, 51, 100, 40}, Port: 0xC361},
+		}}, decode: dec(UnmarshalMembers)},
 		{name: "room_gone", side: "tcp", typ: 51, msg: RoomGone{Sid: a8(0xA1), Reason: 2}, decode: dec(UnmarshalRoomGone)},
 		{name: "replaced", side: "tcp", typ: 52, msg: Replaced{}, decode: dec(UnmarshalReplaced)},
 		{name: "member_catalog", side: "tcp", typ: 53, msg: MemberCatalog{Sid: a8(0xB1), Number: 0x000102AA, Catalog: seqBytes(14, 0xC1)}, decode: dec(UnmarshalMemberCatalog)},
@@ -214,6 +218,20 @@ func samples() []sample {
 			Sid: a8(0xD5), InviterNumber: 0x00010101, InviterName: "Kasumi",
 			PubSlots: 2, PrivSlots: 2, FilledPub: 2, FilledPriv: 0, EffectiveCap: 4, ExpiresS: 300,
 		}}, decode: dec(UnmarshalFriendInvitePush)},
+		// Connection type, pre-join ping probe, and room rejoin (proto 3 additive)
+		{name: "conn_type_set", side: "tcp", typ: 94, msg: ConnTypeSet{ConnType: ConnWifi}, decode: dec(UnmarshalConnTypeSet)},
+		{name: "room_probe_req", side: "tcp", typ: 96, msg: RoomProbeReq{Sid: a8(0xE1)}, decode: dec(UnmarshalRoomProbeReq)},
+		{name: "room_probe_grant", side: "tcp", typ: 97, msg: RoomProbeGrant{
+			Req: 0x71727374, Status: StatusProbeRequired, MaxPingMs: 150,
+			HostNumber: 0x00010203, HostIp: [4]byte{203, 0, 113, 10}, HostPort: 0xD440,
+			ProbeToken: a16(0xE2),
+		}, decode: dec(UnmarshalRoomProbeGrant)},
+		{name: "room_join_ping", side: "tcp", typ: 98, msg: RoomJoinPing{
+			Sid: a8(0xE3), ProbeToken: a16(0xE4), MeasuredRttMs: 84, Path: 2,
+		}, decode: dec(UnmarshalRoomJoinPing)},
+		{name: "room_rejoin", side: "tcp", typ: 99, msg: RoomRejoin{
+			Sid: a8(0xE5), Token: a16(0xE6),
+		}, decode: dec(UnmarshalRoomRejoin)},
 		// W2 room side
 		{name: "udp_hello0", side: "udp", typ: 1, msg: Hello0{Number: 0x00123456}, decode: dec(UnmarshalHello0)},
 		{name: "udp_cookie", side: "udp", typ: 2, msg: Cookie{Cookie: a16(0x13)}, decode: dec(UnmarshalCookie)},
@@ -224,6 +242,13 @@ func samples() []sample {
 		{name: "udp_relay", side: "udp", typ: 7, msg: Relay{Token: a16(0x33), From: 0x00000102, To: 0x00000203, Chan: 2, Payload: seqBytes(8, 0x01)}, decode: dec(UnmarshalRelay)},
 		{name: "udp_relay_game", side: "udp", typ: 7, msg: Relay{Token: a16(0x35), From: 0x00000104, To: 0x00000205, Chan: 0, Payload: seqBytes(20, 0x21)}, decode: dec(UnmarshalRelay)},
 		{name: "udp_direct", side: "udp", typ: 8, msg: Direct{Token: a16(0x43), From: 0x00000304, To: 0x00000405, Chan: 1, Payload: seqBytes(8, 0x11)}, decode: dec(UnmarshalDirect)},
+		{name: "udp_pre_probe", side: "udp", typ: 9, msg: PreProbe{
+			ProbeToken: a16(0x53), From: 0x00000501, To: 0x00000602, Id: 0x00000007, TMs: 0x0001E250,
+			PeerIp: [4]byte{198, 51, 100, 55}, PeerPort: 0xC444,
+		}, decode: dec(UnmarshalPreProbe)},
+		{name: "udp_pre_pong", side: "udp", typ: 10, msg: PrePong{
+			ProbeToken: a16(0x63), From: 0x00000602, To: 0x00000501, Id: 0x00000007, TMs: 0x0001E251,
+		}, decode: dec(UnmarshalPrePong)},
 	}
 }
 
@@ -300,8 +325,14 @@ func TestTypeNumbersFollowWire(t *testing.T) {
 		"friend_presence_push": {TypeFriendPresencePush, 91},
 		"friend_event_push":    {TypeFriendEventPush, 92},
 		"friend_invite_push":   {TypeFriendInvitePush, 93},
+		"conn_type_set":        {TypeConnTypeSet, 94},
+		"room_probe_req":       {TypeRoomProbeReq, 96},
+		"room_probe_grant":     {TypeRoomProbeGrant, 97},
+		"room_join_ping":       {TypeRoomJoinPing, 98},
+		"room_rejoin":          {TypeRoomRejoin, 99},
 		"udp_hello0":        {KindHello0, 1}, "udp_cookie": {KindCookie, 2}, "udp_hello1": {KindHello1, 3}, "udp_hello_ok": {KindHelloOk, 4},
 		"udp_ping": {KindPing, 5}, "udp_pong": {KindPong, 6}, "udp_relay": {KindRelay, 7}, "udp_direct": {KindDirect, 8},
+		"udp_pre_probe": {KindPreProbe, 9}, "udp_pre_pong": {KindPrePong, 10},
 	}
 	for name, p := range tcp {
 		if p[0] != p[1] {
@@ -319,12 +350,12 @@ func TestTypeNumbersFollowWire(t *testing.T) {
 	for _, s := range samples() {
 		have[fmt.Sprintf("%s/%d", s.side, s.typ)] = true
 	}
-	for _, n := range []int{1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 30, 31, 32, 33, 34, 40, 41, 42, 50, 51, 52, 53, 60, 61, 62, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93} {
+	for _, n := range []int{1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 30, 31, 32, 33, 34, 40, 41, 42, 50, 51, 52, 53, 60, 61, 62, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 96, 97, 98, 99} {
 		if !have[fmt.Sprintf("tcp/%d", n)] {
 			t.Errorf("no sample for tcp type %d", n)
 		}
 	}
-	for n := 1; n <= 8; n++ {
+	for n := 1; n <= 10; n++ {
 		if !have[fmt.Sprintf("udp/%d", n)] {
 			t.Errorf("no sample for udp kind %d", n)
 		}
@@ -457,7 +488,7 @@ func TestLayoutUdp(t *testing.T) {
 	if len(b) != 64 || !bytes.Equal(b[:10], mustHex(t, "4434524d"+"01"+"01"+"56341200")) || !bytes.Equal(b[10:], make([]byte, 54)) {
 		t.Errorf("HELLO0 layout %x", b)
 	}
-	sizes := map[string]int{"udp_cookie": 22, "udp_hello1": 64, "udp_hello_ok": 16, "udp_ping": 30, "udp_pong": 10}
+	sizes := map[string]int{"udp_cookie": 22, "udp_hello1": 64, "udp_hello_ok": 16, "udp_ping": 30, "udp_pong": 10, "udp_pre_probe": 44, "udp_pre_pong": 38}
 	for _, s := range samples() {
 		if want, ok := sizes[s.name]; ok {
 			if got := len(marshal(t, s.msg)); got != want {
@@ -645,6 +676,8 @@ func boundCases() []boundCase {
 		{"economy_buy owned_z 16384/16385", "owned_z", ErrBound, EconomyBuy{OwnedZ: make([]byte, MaxEconomyBlob)}, EconomyBuy{OwnedZ: make([]byte, MaxEconomyBlob+1)}, dec(UnmarshalEconomyBuy)},
 		{"economy_milestone owned_z 16384/16385", "owned_z", ErrBound, EconomyMilestone{OwnedZ: make([]byte, MaxEconomyBlob)}, EconomyMilestone{OwnedZ: make([]byte, MaxEconomyBlob+1)}, dec(UnmarshalEconomyMilestone)},
 		{"economy_equip equip_z 16384/16385", "equip_z", ErrBound, EconomyEquip{EquipZ: make([]byte, MaxEconomyBlob)}, EconomyEquip{EquipZ: make([]byte, MaxEconomyBlob+1)}, dec(UnmarshalEconomyEquip)},
+		{"conn_type_set conn_type 2/3", "conn_type", ErrValue, ConnTypeSet{ConnType: ConnWifi}, ConnTypeSet{ConnType: 3}, dec(UnmarshalConnTypeSet)},
+		{"room_join_ping path 2/3", "path", ErrValue, RoomJoinPing{Sid: a8(1), ProbeToken: a16(2), MeasuredRttMs: 50, Path: 2}, RoomJoinPing{Sid: a8(1), ProbeToken: a16(2), MeasuredRttMs: 50, Path: 3}, dec(UnmarshalRoomJoinPing)},
 	}
 }
 
@@ -1477,5 +1510,108 @@ func TestFriendsWireRoundTripAndBounds(t *testing.T) {
 	}
 	if _, err := UnmarshalRoomLookupResult(encodeLax(noRoomSet)); !errors.Is(err, ErrTrailing) {
 		t.Errorf("RoomLookupResult HasRoom=0 with trailing RoomEntry: got %v, want ErrTrailing", err)
+	}
+}
+
+func TestLobbyUxConstantsAndLayouts(t *testing.T) {
+	if MemberFlagHost != 1 || MemberFlagConnMask != 0x06 || MemberFlagConnShift != 1 {
+		t.Fatalf("MemberFlag constants: host=%d mask=%#x shift=%d", MemberFlagHost, MemberFlagConnMask, MemberFlagConnShift)
+	}
+	if ConnUnknown != 0 || ConnWired != 1 || ConnWifi != 2 {
+		t.Fatalf("Conn constants: unknown=%d wired=%d wifi=%d", ConnUnknown, ConnWired, ConnWifi)
+	}
+	if StatusPingTooHigh != 11 || StatusProbeRequired != 12 {
+		t.Fatalf("Status constants: ping_too_high=%d probe_required=%d", StatusPingTooHigh, StatusProbeRequired)
+	}
+
+	// Member.Flags conn bits: 0x01 | (2 << 1) = 0x05.
+	flags := MemberFlagHost | (ConnWifi << MemberFlagConnShift)
+	if flags != (0x01 | (2 << 1)) {
+		t.Fatalf("flags=%#x, want 0x05", flags)
+	}
+	m := Members{Sid: a8(1), Token: a16(2), Verdict: 1, Members: []Member{
+		{Number: 1, Xuid: 0x0009000000000001, Name: "H", Flags: flags, Ip: [4]byte{192, 0, 2, 1}, Port: 5000},
+	}}
+	gotM, err := UnmarshalMembers(m.Marshal())
+	if err != nil {
+		t.Fatalf("Members decode: %v", err)
+	}
+	if gotF := gotM.Members[0].Flags; gotF != 0x05 || (gotF&MemberFlagHost) == 0 || ((gotF&MemberFlagConnMask)>>MemberFlagConnShift) != ConnWifi {
+		t.Fatalf("Members flags=%#x, want 0x05 (host + wifi)", gotF)
+	}
+
+	// ConnTypeSet accepts 0..2 and rejects 3 and 255.
+	for _, ct := range []uint8{ConnUnknown, ConnWired, ConnWifi} {
+		b := ConnTypeSet{ConnType: ct}.Marshal()
+		if !bytes.Equal(b, []byte{ct}) {
+			t.Fatalf("ConnTypeSet(%d) bytes=%x", ct, b)
+		}
+		if got, err := UnmarshalConnTypeSet(b); err != nil || got.ConnType != ct {
+			t.Fatalf("ConnTypeSet(%d) decode: %#v %v", ct, got, err)
+		}
+	}
+	for _, bad := range []uint8{3, 255} {
+		if _, err := UnmarshalConnTypeSet([]byte{bad}); !errors.Is(err, ErrValue) {
+			t.Fatalf("ConnTypeSet(%d) decode: got %v, want ErrValue", bad, err)
+		}
+		if p := marshalPanics(ConnTypeSet{ConnType: bad}); !strings.Contains(p, "conn_type") {
+			t.Fatalf("ConnTypeSet(%d) Marshal panic=%q, want conn_type", bad, p)
+		}
+	}
+
+	// RoomJoinPing accepts path 0..2 and rejects 3 and 255.
+	for _, path := range []uint8{0, 1, 2} {
+		jp := RoomJoinPing{Sid: a8(0x11), ProbeToken: a16(0x22), MeasuredRttMs: 0x0123, Path: path}
+		b := jp.Marshal()
+		if got, err := UnmarshalRoomJoinPing(b); err != nil || !reflect.DeepEqual(got, jp) {
+			t.Fatalf("RoomJoinPing(path=%d) round-trip: %#v %v", path, got, err)
+		}
+	}
+	for _, bad := range []uint8{3, 255} {
+		jp := RoomJoinPing{Sid: a8(0x11), ProbeToken: a16(0x22), MeasuredRttMs: 50, Path: bad}
+		if _, err := UnmarshalRoomJoinPing(encodeLax(jp)); !errors.Is(err, ErrValue) {
+			t.Fatalf("RoomJoinPing(path=%d) decode: got %v, want ErrValue", bad, err)
+		}
+		if p := marshalPanics(jp); !strings.Contains(p, "path") {
+			t.Fatalf("RoomJoinPing(path=%d) Marshal panic=%q, want path", bad, p)
+		}
+	}
+
+	// RoomProbeGrant accepts any u8 status (R6).
+	pg := RoomProbeGrant{Req: 9, Status: 200, MaxPingMs: 150, HostNumber: 42, HostIp: [4]byte{192, 0, 2, 7}, HostPort: 9999, ProbeToken: a16(0x33)}
+	if got, err := UnmarshalRoomProbeGrant(pg.Marshal()); err != nil || !reflect.DeepEqual(got, pg) {
+		t.Fatalf("RoomProbeGrant status 200: %#v %v", got, err)
+	}
+
+	// Exact UDP wire layouts & header refusals for PreProbe (44 bytes) and PrePong (38 bytes).
+	pp := PreProbe{ProbeToken: a16(0x10), From: 0x04030201, To: 0x08070605, Id: 0x0C0B0A09, TMs: 0x100F0E0D, PeerIp: [4]byte{192, 0, 2, 9}, PeerPort: 0x1234}
+	ppBytes := pp.Marshal()
+	wantPp := append(mustHex(t, "4434524d0109"), seqBytes(16, 0x10)...)
+	wantPp = append(wantPp, mustHex(t, "01020304"+"05060708"+"090a0b0c"+"0d0e0f10"+"c0000209"+"3412")...)
+	if len(ppBytes) != 44 || !bytes.Equal(ppBytes, wantPp) {
+		t.Fatalf("PreProbe layout (%d bytes):\n got  %x\n want %x", len(ppBytes), ppBytes, wantPp)
+	}
+	pn := PrePong{ProbeToken: a16(0x20), From: 0x08070605, To: 0x04030201, Id: 0x0C0B0A09, TMs: 0x100F0E0D}
+	pnBytes := pn.Marshal()
+	wantPn := append(mustHex(t, "4434524d010a"), seqBytes(16, 0x20)...)
+	wantPn = append(wantPn, mustHex(t, "05060708"+"01020304"+"090a0b0c"+"0d0e0f10")...)
+	if len(pnBytes) != 38 || !bytes.Equal(pnBytes, wantPn) {
+		t.Fatalf("PrePong layout (%d bytes):\n got  %x\n want %x", len(pnBytes), pnBytes, wantPn)
+	}
+	badMagic := append([]byte(nil), ppBytes...)
+	badMagic[0] ^= 1
+	if _, err := UnmarshalPreProbe(badMagic); !errors.Is(err, ErrMagic) {
+		t.Errorf("PreProbe bad magic: %v", err)
+	}
+	badVer := append([]byte(nil), pnBytes...)
+	badVer[4] = 2
+	if _, err := UnmarshalPrePong(badVer); !errors.Is(err, ErrVersion) {
+		t.Errorf("PrePong bad ver: %v", err)
+	}
+	if _, err := UnmarshalPrePong(ppBytes[:38]); !errors.Is(err, ErrKind) {
+		t.Errorf("PreProbe read as PrePong: %v", err)
+	}
+	if _, err := UnmarshalPreProbe(append(append([]byte(nil), pnBytes...), 0, 0, 0, 0, 0, 0)); !errors.Is(err, ErrKind) {
+		t.Errorf("PrePong read as PreProbe: %v", err)
 	}
 }

@@ -465,7 +465,13 @@ class FakeServer {
       case wire::kTypeMatchResult:
       case wire::kTypeRoomBonusClaim:
       case wire::kTypeEconomyEquip:
-      case wire::kTypePresenceSet: return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 0})}};
+      case wire::kTypePresenceSet:
+      case wire::kTypeConnTypeSet: return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 0})}};
+      case wire::kTypeRoomProbeReq:
+        return {{wire::kTypeRoomProbeGrant, wire::Encode(wire::RoomProbeGrant{r.seq, 0, 0, 0, {}, 0, {}})}};
+      case wire::kTypeRoomJoinPing:
+      case wire::kTypeRoomRejoin:
+        return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, 0, tok})}};
       case wire::kTypeEconomyGet:
       case wire::kTypeEconomyMigrate:
       case wire::kTypeEconomyBuy:
@@ -989,6 +995,26 @@ class FakeServer {
         if (!wire::DecodePresenceSet(r.body)) return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 2})}};
         return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 0})}};
       }
+      if (r.type == wire::kTypeConnTypeSet) {
+        if (!wire::DecodeConnTypeSet(r.body)) return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 2})}};
+        return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 0})}};
+      }
+      if (r.type == wire::kTypeRoomProbeReq) {
+        if (!wire::DecodeRoomProbeReq(r.body)) return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 2})}};
+        return {{wire::kTypeRoomProbeGrant, wire::Encode(wire::RoomProbeGrant{r.seq, 0, 0, 0, {}, 0, {}})}};
+      }
+      if (r.type == wire::kTypeRoomJoinPing) {
+        if (!wire::DecodeRoomJoinPing(r.body)) return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 2})}};
+        wire::Token tok{};
+        tok[0] = 0x77;
+        return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, 0, tok})}};
+      }
+      if (r.type == wire::kTypeRoomRejoin) {
+        if (!wire::DecodeRoomRejoin(r.body)) return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 2})}};
+        wire::Token tok{};
+        tok[0] = 0x77;
+        return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, 0, tok})}};
+      }
       if (r.type == wire::kTypeFriendInvite) {
         if (!wire::DecodeFriendInvite(r.body)) return {{wire::kTypeAck, wire::Encode(wire::Ack{r.seq, 2})}};
         wire::FriendInviteResult res;
@@ -1018,7 +1044,11 @@ class FakeServer {
       case wire::kTypeRoomCreate:
         return {{wire::kTypeRoomCreated, wire::Encode(wire::RoomCreated{r.seq, step->status, tok})}};
       case wire::kTypeRoomJoin:
+      case wire::kTypeRoomJoinPing:
+      case wire::kTypeRoomRejoin:
         return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, step->status, tok})}};
+      case wire::kTypeRoomProbeReq:
+        return {{wire::kTypeRoomProbeGrant, wire::Encode(wire::RoomProbeGrant{r.seq, step->status, 0, 0, {}, 0, {}})}};
       case wire::kTypeFriendAction:
         return {{wire::kTypeFriendActionResult, wire::Encode(wire::FriendActionResult{r.seq, step->status, 0, {}})}};
       case wire::kTypeFriendInvite:

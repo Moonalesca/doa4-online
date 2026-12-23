@@ -453,6 +453,7 @@ func Start(st Settings, logw io.Writer) (*Running, error) {
 	}
 	side := udpside.New(uc, srv.UdpDeps(UdpLimits(st)), time.Now)
 	srv.SetEndpoint(side.Endpoint)
+	srv.SetPreProbeStore(side)
 	var adm *admin.Server
 	if st.AdminSocket != "" {
 		adm, err = admin.Listen(st.AdminSocket, admin.Deps{

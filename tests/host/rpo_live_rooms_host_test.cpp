@@ -21,8 +21,10 @@
 #include "../../src/retail/rp_session.h"
 #include "../../src/retail/rpo_addr.h"
 #include "../../src/retail/rpo_carrier.h"  // match-wait Task 8a: the carrier's counters
+#include "../../src/retail/rpo_conn_type.h"
 #include "../../src/retail/rpo_costume_gate.h"  // Task 21: the gate the rooms feed (and R256's made-up table)
 #include "../../src/retail/rpo_live.h"
+#include "../../src/retail/rpo_max_ping.h"
 #include "../../src/retail/rpo_net.h"
 
 #include <atomic>
@@ -1020,23 +1022,24 @@ static void JoinAndMembers() {
   CHECK(WaitUntil([&] { Frame(2310); return live::Counters().rooms_gone == 2; }, 500));
   for (uint32_t t = 2320; t <= 2400; t += 10) Frame(t);
   QuietMs(150);
-  CHECK(fake.received_of(wire::kTypeRoomJoin).size() == 1 && live::Counters().rejoins == 0);
+  CHECK(fake.received_of(wire::kTypeRoomJoin).size() == 1 && fake.received_of(wire::kTypeRoomRejoin).empty() &&
+        live::Counters().rejoins == 0);
   CHECK(live::CurrentSid() == kRoomSid && live::GamePort().IsMember(kHostNumber));
   fake.PushRoomGone(live::SidBytes(kRoomSid), 1);
   CHECK(WaitUntil([&] { Frame(2500); return live::Counters().rooms_gone == 3; }, 500));
   CHECK(g_log.Holds("rooms: room gone 44556677 reason 1"));
   CHECK(live::Counters().rejoins == 1);  // the re-join went out in the same Frame as the drain (OnFrame step 6)
-  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomJoin).size() == 2; }, 500));
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomRejoin).size() == 1; }, 500));
   {
-    const auto got = fake.received_of(wire::kTypeRoomJoin);
-    const auto m = got.size() < 2 ? std::nullopt : wire::DecodeRoomJoin(got[1].body);
-    CHECK(m && m->sid == live::SidBytes(kRoomSid));
+    const auto got = fake.received_of(wire::kTypeRoomRejoin);
+    const auto m = got.empty() ? std::nullopt : wire::DecodeRoomRejoin(got[0].body);
+    CHECK(m && m->sid == live::SidBytes(kRoomSid) && m->token == Tok77());
   }
   // the fake answers ROOM_JOINED status 0: the re-join stops; later Frames send no more
   CHECK(WaitUntil([&] { Frame(2600); return g_log.Holds("rooms: re-join answered 0: stopped"); }, 500));
   for (uint32_t t = 2700; t <= 2700 + 2 * live::kRejoinMs; t += 500) Frame(t);
   QuietMs(150);
-  CHECK(fake.received_of(wire::kTypeRoomJoin).size() == 2 && live::Counters().rejoins == 1);
+  CHECK(fake.received_of(wire::kTypeRoomRejoin).size() == 1 && live::Counters().rejoins == 1);
   CHECK(live::CurrentSid() == kRoomSid && live::GamePort().IsMember(kHostNumber));
   CHECK(gate::RetailOnly());  // Task 21: two ROOM_GONEs and a re-join change nothing
   // the joiner's end of the room is its DELETE (0x000B0011; the recorded shape, task-7-g2-evidence.md:100-112):
@@ -1446,17 +1449,17 @@ static void ReSignIn(uint8_t stop_status) {
   CHECK(live::FinishJoin(t) == 0);
   Frame(1001);
   CHECK(live::Counters().set_tickets == 0 && live::Counters().rejoins == 0);
-  fake.AnswerNext(wire::kTypeRoomJoin, 3);  // the server lost the room (Go rooms.go:299)
-  fake.AnswerNext(wire::kTypeRoomJoin, stop_status);
+  fake.AnswerNext(wire::kTypeRoomRejoin, 3);  // the server lost the room (Go rooms.go:299)
+  fake.AnswerNext(wire::kTypeRoomRejoin, stop_status);
   fake.CloseConn();
   CHECK(WaitUntil([&] { return live::ProcessClient()->signins() == 2; }, 500));
   Frame(2000);
   CHECK(live::Counters().set_tickets == 1 && live::Counters().rejoins == 1);
-  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomJoin).size() == 2; }, 500));
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomRejoin).size() == 1; }, 500));
   {
-    const auto got = fake.received_of(wire::kTypeRoomJoin);
-    const auto m = got.size() < 2 ? std::nullopt : wire::DecodeRoomJoin(got[1].body);
-    CHECK(m && m->sid == live::SidBytes(kRoomSid) && got[1].conn == 2);
+    const auto got = fake.received_of(wire::kTypeRoomRejoin);
+    const auto m = got.empty() ? std::nullopt : wire::DecodeRoomRejoin(got[0].body);
+    CHECK(m && m->sid == live::SidBytes(kRoomSid) && m->token == Tok77() && got[0].conn == 2);
   }
   QuietMs(100);
   Frame(2001);  // the status 3 taken: still re-joining
@@ -1464,14 +1467,14 @@ static void ReSignIn(uint8_t stop_status) {
   CHECK(live::Counters().rejoins == 1);
   Frame(7000);  // 5000 after the last
   CHECK(live::Counters().rejoins == 2);
-  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomJoin).size() == 3; }, 500));
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeRoomRejoin).size() == 2; }, 500));
   CHECK(WaitUntil([&] { Frame(7001); return g_log.Holds("rooms: re-join answered " + std::to_string(stop_status) + ": stopped"); }, 500));
   Frame(12000);
   Frame(17000);
   Frame(30000);
   CHECK(live::Counters().rejoins == 2);
   QuietMs(60);
-  CHECK(fake.received_of(wire::kTypeRoomJoin).size() == 3);
+  CHECK(fake.received_of(wire::kTypeRoomRejoin).size() == 2);
   live::ResetForTest();
 }
 
@@ -3640,6 +3643,848 @@ static void InOnlineMatchTracksRoomStartAndPresenceCtx() {
   live::ResetForTest();
 }
 
+// Task 6: ConnType auto-posting on sign-in/reconnect, MEMBERS flag decoding, Max Ping join & probe flows,
+// StatusProbeRequired fallback, TakePingRefusal, Step 6 TypeRoomRejoin, and Friends preflight probe.
+struct ProbeResponder {
+  SOCKET s = INVALID_SOCKET;
+  uint16_t port = 0;
+  bool wsa = false;
+  std::atomic<bool> stop{false};
+  std::atomic<bool> reply{true};
+  std::atomic<int> delay_ms{0};
+  std::atomic<int> received{0};
+  std::thread th;
+
+  bool Start(bool do_reply = true, int d_ms = 0) {
+    WSADATA wd{};
+    if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) return false;
+    wsa = true;
+    reply.store(do_reply);
+    delay_ms.store(d_ms);
+    s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) {
+      WSACleanup();
+      wsa = false;
+      return false;
+    }
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(s, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) {
+      closesocket(s);
+      s = INVALID_SOCKET;
+      WSACleanup();
+      wsa = false;
+      return false;
+    }
+    int len = sizeof a;
+    getsockname(s, reinterpret_cast<sockaddr*>(&a), &len);
+    port = ntohs(a.sin_port);
+    th = std::thread([this] {
+      while (!stop.load()) {
+        fd_set r;
+        FD_ZERO(&r);
+        FD_SET(s, &r);
+        timeval tv{0, 10000};
+        if (select(0, &r, nullptr, nullptr, &tv) != 1) continue;
+        char buf[256];
+        sockaddr_in from{};
+        int fl = sizeof from;
+        int n = recvfrom(s, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&from), &fl);
+        if (n <= 0) continue;
+        std::vector<uint8_t> d(buf, buf + n);
+        auto pp = wire::DecodePreProbe(d);
+        if (!pp) continue;
+        ++received;
+        if (!reply.load()) continue;
+        const int dm = delay_ms.load();
+        if (dm > 0) std::this_thread::sleep_for(std::chrono::milliseconds(dm));
+        wire::PrePong pong{pp->probe_token, pp->to, pp->from, pp->id, pp->t_ms};
+        auto out = wire::Encode(pong);
+        sendto(s, reinterpret_cast<const char*>(out.data()), int(out.size()), 0,
+               reinterpret_cast<const sockaddr*>(&from), sizeof from);
+      }
+    });
+    return true;
+  }
+  void Stop() {
+    stop.store(true);
+    if (th.joinable()) th.join();
+    if (s != INVALID_SOCKET) closesocket(s), s = INVALID_SOCKET;
+    if (wsa) WSACleanup(), wsa = false;
+  }
+  ~ProbeResponder() { Stop(); }
+};
+
+static Bytes RecordForMaxPing(uint32_t host, uint16_t max_ping_ms) {
+  session::CreateRequest c = HostCreate();
+  doa4::rp::meet::Record r = session::SessionRecord(int(host), c, 9, SomeSettings());
+  doa4::rpo::WriteRecordMaxPing(&r, max_ping_ms);
+  return wire::EncodeRecord(r);
+}
+
+static void ConnTypeAutoPostAndMembersFlags() {
+  using doa4::rpo::ConnType;
+  FakeServer fake({});
+  CHECK(fake.Start());
+  GateFresh();
+  std::atomic<int> detect_calls{0};
+  live::SetConnTypeDetectorForTest([&](uint32_t, uint16_t) {
+    return detect_calls.fetch_add(1) == 0 ? ConnType::kWired : ConnType::kWifi;
+  });
+  CHECK(StartOnline(fake));
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeConnTypeSet).size() == 1; }, 500));
+  {
+    const auto ct = wire::DecodeConnTypeSet(fake.received_of(wire::kTypeConnTypeSet)[0].body);
+    CHECK(ct && ct->conn_type == wire::kConnWired);
+  }
+  CHECK(live::ConnTypeOfXuid(live::Xuid()) == ConnType::kWired);
+  CHECK(live::ConnTypeOfXuid(doa4::rpo::XuidOf(kHostNumber)) == ConnType::kUnknown);
+
+  // Reconnect re-runs detector and re-posts ConnTypeSet.
+  fake.CloseConn();
+  CHECK(WaitUntil([&] { return live::ProcessClient()->signins() == 2; }, 500));
+  CHECK(WaitUntil([&] { return fake.received_of(wire::kTypeConnTypeSet).size() == 2; }, 500));
+  {
+    const auto ct = wire::DecodeConnTypeSet(fake.received_of(wire::kTypeConnTypeSet)[1].body);
+    CHECK(ct && ct->conn_type == wire::kConnWifi);
+  }
+  CHECK(live::ConnTypeOfXuid(live::Xuid()) == ConnType::kWifi);
+
+  // MEMBERS flags bits 1..2 populate ConnTypeOfXuid (while preserving host bit 0).
+  At(1000);
+  const uint32_t jt = live::BeginJoin(kRoomSid);
+  CHECK(WaitUntil([&] { return live::Ready(jt); }, 500));
+  CHECK(live::FinishJoin(jt) == 0);
+  wire::Members ms;
+  ms.sid = live::SidBytes(kRoomSid);
+  ms.token = Tok77();
+  ms.members = {
+      M(kHostNumber, "HOST", doa4::rpo::EncodeConnTypeInFlags(wire::kMemberFlagHost, ConnType::kWired)),
+      M(0x010203, "ME", doa4::rpo::EncodeConnTypeInFlags(0, ConnType::kWifi)),
+      M(0x0A0B0D, "UNK", 0),
+  };
+  fake.PushMembers(ms);
+  CHECK(WaitUntil([&] {
+    Frame(1001);
+    return live::CurrentMembers().has_value();
+  }, 500));
+  CHECK(live::ConnTypeOfXuid(doa4::rpo::XuidOf(kHostNumber)) == ConnType::kWired);
+  CHECK(live::ConnTypeOfXuid(live::Xuid()) == ConnType::kWifi);
+  CHECK(live::ConnTypeOfXuid(doa4::rpo::XuidOf(0x0A0B0D)) == ConnType::kUnknown);
+
+  live::Report(wire::kTypeRoomLeave, kRoomSid);
+  CHECK(live::ConnTypeOfXuid(doa4::rpo::XuidOf(kHostNumber)) == ConnType::kUnknown);
+  live::SetConnTypeDetectorForTest({});
+  live::ResetForTest();
+}
+
+static void CreateMaxPingAndJoinPaths() {
+  using doa4::rpo::fake::Received;
+  using doa4::rpo::fake::Reply;
+  ProbeResponder host_udp;
+  CHECK(host_udp.Start(true, 0));
+
+  constexpr uint64_t kSidOff = 0x8000000000000101ull;
+  constexpr uint64_t kSidCap = 0x8000000000000102ull;
+  constexpr uint64_t kSidStale = 0x8000000000000103ull;
+  constexpr uint64_t kSidHigh = 0x8000000000000104ull;
+  const wire::Token kProbeTok = Tok77();
+
+  FakeServer fake({});
+  fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+    if (r.type == wire::kTypeRoomSearch) {
+      return {{wire::kTypeRoomList,
+               wire::Encode(wire::RoomList{r.seq,
+                                           {Entry(kSidOff, kHostNumber, RecordForMaxPing(kHostNumber, 0)),
+                                            Entry(kSidCap, kHostNumber, RecordForMaxPing(kHostNumber, 100)),
+                                            Entry(kSidStale, kHostNumber, RecordForMaxPing(kHostNumber, 0)),
+                                            Entry(kSidHigh, kHostNumber, RecordForMaxPing(kHostNumber, 100))}})}};
+    }
+    if (r.type == wire::kTypeRoomJoin) {
+      auto j = wire::DecodeRoomJoin(r.body);
+      if (j && live::SidValue(j->sid) == kSidStale) {
+        return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, wire::kStatusProbeRequired, {}})}};
+      }
+      return FakeServer::DefaultReply(r);
+    }
+    if (r.type == wire::kTypeRoomProbeReq) {
+      return {{wire::kTypeRoomProbeGrant,
+               wire::Encode(wire::RoomProbeGrant{r.seq, 0, 100, kHostNumber, {127, 0, 0, 1}, host_udp.port, kProbeTok})}};
+    }
+    if (r.type == wire::kTypeRoomJoinPing) {
+      auto jp = wire::DecodeRoomJoinPing(r.body);
+      if (jp && live::SidValue(jp->sid) == kSidHigh) {
+        return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, wire::kStatusPingTooHigh, {}})}};
+      }
+      if (jp && jp->probe_token == kProbeTok && jp->path == doa4::rpo::PreJoinProbePlanner::kPathDirect) {
+        return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, 0, Tok77()})}};
+      }
+      return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, wire::kStatusProbeRequired, {}})}};
+    }
+    return FakeServer::DefaultReply(r);
+  });
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake, {{"DOA4_RPO_ALLOW_PRIVATE", "1"}}));
+
+  // SetCreateMaxPing sanitizes invalid values and BeginCreate writes/omits "rpo_max_ping".
+  live::SetCreateMaxPing(123);
+  CHECK(live::CreateMaxPing() == 0);
+  live::SetCreateMaxPing(150);
+  CHECK(live::CreateMaxPing() == 150);
+  At(1000);
+  const auto c1 = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x7001, 1);
+  CHECK(c1.ticket != 0 && WaitUntil([&] { return live::Ready(c1.ticket); }, 500));
+  CHECK(live::FinishGameCreate(c1.ticket) == 0);
+  {
+    const auto rc = wire::DecodeRoomCreate(fake.received_of(wire::kTypeRoomCreate)[0].body);
+    const auto rec = rc ? wire::DecodeRecord(rc->record) : std::nullopt;
+    CHECK(rec && rec->count(doa4::rpo::kRecordKeyMaxPing) == 1 && rec->at(doa4::rpo::kRecordKeyMaxPing) == "150");
+  }
+  live::Report(wire::kTypeRoomDelete, c1.sid);
+
+  live::SetCreateMaxPing(0);
+  const auto c2 = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0x7002, 2);
+  CHECK(c2.ticket != 0 && WaitUntil([&] { return live::Ready(c2.ticket); }, 500));
+  CHECK(live::FinishGameCreate(c2.ticket) == 0);
+  {
+    const auto rc = wire::DecodeRoomCreate(fake.received_of(wire::kTypeRoomCreate)[1].body);
+    const auto rec = rc ? wire::DecodeRecord(rc->record) : std::nullopt;
+    CHECK(rec && rec->count(doa4::rpo::kRecordKeyMaxPing) == 0);
+  }
+  live::Report(wire::kTypeRoomDelete, c2.sid);
+
+  // Search populates max_ping_ms cache.
+  const uint32_t st = live::BeginSearch();
+  CHECK(st != 0 && WaitUntil([&] { return live::Ready(st); }, 500));
+  uint32_t scode = 99;
+  const auto list = live::FinishSearch(st, &scode);
+  CHECK(scode == 0 && list.size() == 4);
+
+  // 1. max_ping_ms == 0 skips probing completely.
+  At(2000);
+  const uint32_t j_off = live::BeginJoin(kSidOff);
+  CHECK(j_off != 0 && WaitUntil([&] { return live::Ready(j_off); }, 500));
+  CHECK(live::FinishJoin(j_off) == 0);
+  CHECK(fake.received_of(wire::kTypeRoomProbeReq).empty());
+  CHECK(fake.received_of(wire::kTypeRoomJoin).size() == 1);
+  live::Report(wire::kTypeRoomLeave, kSidOff);
+
+  // 2. max_ping_ms > 0 runs probe -> ROOM_JOIN_PING directly.
+  auto drive_join = [&](uint32_t ticket, uint32_t start_ms) {
+    uint32_t now = start_ms;
+    return WaitUntil([&] {
+      Frame(now);
+      now += 15;
+      return live::Ready(ticket);
+    }, 500);
+  };
+  At(3000);
+  const uint32_t j_cap = live::BeginJoin(kSidCap);
+  CHECK(j_cap != 0);
+  CHECK(live::HeldUntil(j_cap) > 3000u + live::kHoldMs);
+  CHECK(drive_join(j_cap, 3000));
+  CHECK(live::FinishJoin(j_cap) == 0);
+  CHECK(fake.received_of(wire::kTypeRoomProbeReq).size() == 1);
+  CHECK(fake.received_of(wire::kTypeRoomJoinPing).size() == 1);
+  live::Report(wire::kTypeRoomLeave, kSidCap);
+
+  // 3. Stale-list fallback: ROOM_JOIN returns StatusProbeRequired (12) -> transparently probes and joins!
+  At(5000);
+  const uint32_t j_stale = live::BeginJoin(kSidStale);
+  CHECK(j_stale != 0);
+  CHECK(drive_join(j_stale, 5000));
+  CHECK(live::FinishJoin(j_stale) == 0);
+  CHECK(fake.received_of(wire::kTypeRoomJoin).size() == 2);
+  CHECK(fake.received_of(wire::kTypeRoomProbeReq).size() == 2);
+  CHECK(fake.received_of(wire::kTypeRoomJoinPing).size() == 2);
+  live::Report(wire::kTypeRoomLeave, kSidStale);
+
+  // 4. StatusPingTooHigh (11) latches one-shot TakePingRefusal().
+  At(7000);
+  const uint32_t j_high = live::BeginJoin(kSidHigh);
+  CHECK(j_high != 0);
+  CHECK(drive_join(j_high, 7000));
+  CHECK(live::FinishJoin(j_high) == live::kRefusedResult);
+  const auto refusal = live::TakePingRefusal();
+  CHECK(refusal.has_value() && refusal->max_ping_ms == 100 && refusal->measured_rtt_ms != 0xFFFF);
+  CHECK(!live::TakePingRefusal().has_value());
+
+  // 5. A ping refusal on a stale/superseded join (r.sid != h.sid) must not latch TakePingRefusal().
+  At(9000);
+  const uint32_t j_sup = live::BeginJoin(kSidHigh);
+  CHECK(j_sup != 0);
+  CHECK(drive_join(j_sup, 9000));
+  const uint32_t j_new = live::BeginJoin(kSidOff);
+  CHECK(j_new != 0 && WaitUntil([&] { return live::Ready(j_new); }, 500));
+  CHECK(live::FinishJoin(j_new) == 0);
+  CHECK(live::FinishJoin(j_sup) == live::kRefusedResult);
+  CHECK(!live::TakePingRefusal().has_value());
+  live::Report(wire::kTypeRoomLeave, kSidOff);
+
+  host_udp.Stop();
+  live::ResetForTest();
+}
+
+static void FriendsPreflightProbeAndInviteBypass() {
+  using doa4::rpo::fake::Received;
+  using doa4::rpo::fake::Reply;
+  ProbeResponder host_udp;
+  CHECK(host_udp.Start(true, 0));
+
+  const uint64_t inviter_xuid = doa4::rpo::XuidOf(kHostNumber);
+  const wire::Token kProbeTok = Tok77();
+
+  auto make_lookup = [&](uint32_t seq, uint64_t sid, uint16_t max_ping_ms, uint8_t flags) {
+    wire::RoomEntry room;
+    room.sid = live::SidBytes(sid);
+    room.host_number = kHostNumber;
+    room.filled = 1;
+    room.total = 8;
+    room.record = RecordForMaxPing(kHostNumber, max_ping_ms);
+    wire::RoomLookupResult res;
+    res.req = seq;
+    res.status = wire::kRoomLookupStatusOk;
+    res.flags = uint8_t(wire::kLookupFlagHasRoom | flags);
+    res.pub_slots = 8;
+    res.effective_cap = 8;
+    res.room = room;
+    return res;
+  };
+
+  // Subcase A: uninvited ping-capped room, probe fails (no UDP reply) -> aborts before on_ready_close_menu().
+  {
+    host_udp.reply.store(false);
+    FakeServer fake({});
+    fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+      if (r.type == wire::kTypeRoomLookup) {
+        return {{wire::kTypeRoomLookupResult, wire::Encode(make_lookup(r.seq, kRoomSid, 50, 0))}};
+      }
+      if (r.type == wire::kTypeRoomProbeReq) {
+        return {{wire::kTypeRoomProbeGrant,
+                 wire::Encode(wire::RoomProbeGrant{r.seq, 0, 50, kHostNumber, {127, 0, 0, 1}, host_udp.port, kProbeTok})}};
+      }
+      return FakeServer::DefaultReply(r);
+    });
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake, {{"DOA4_RPO_ALLOW_PRIVATE", "1"}}));
+    live::SetLiveNotifyReady(true);
+
+    At(1000);
+    bool closed = false;
+    live::FriendsBeginJoin(kRoomSid, inviter_xuid, false, [&] { closed = true; });
+    uint32_t now = 1000;
+    CHECK(WaitUntil([&] {
+      Frame(now);
+      now += 10;
+      return fake.received_of(wire::kTypeRoomProbeReq).size() == 1;
+    }, 500));
+    // Carrier uses steady_clock for the 1000 ms pre-join probe timeout; poll PollFriends until it completes.
+    for (int round = 0; round < 5 && live::FriendsSnapshot().join_busy; ++round) {
+      WaitUntil([&] {
+        Frame(now);
+        now += 15;
+        return !live::FriendsSnapshot().join_busy;
+      }, 400);
+    }
+    CHECK(!closed);
+    CHECK(!live::TakeInviteAcceptedNotify());
+    const auto snap = live::FriendsSnapshot();
+    CHECK(!snap.join_busy && snap.notice_is_error &&
+          snap.notice_text == doa4::rpo::FormatPingRefusalMessage(0xFFFF, 50));
+    live::ResetForTest();
+  }
+
+  // Subcase B: uninvited ping-capped room, probe passes -> closes menu and BeginJoin consumes stashed preflight.
+  {
+    host_udp.reply.store(true);
+    FakeServer fake({});
+    fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+      if (r.type == wire::kTypeRoomLookup) {
+        return {{wire::kTypeRoomLookupResult, wire::Encode(make_lookup(r.seq, kRoomSid, 100, 0))}};
+      }
+      if (r.type == wire::kTypeRoomProbeReq) {
+        return {{wire::kTypeRoomProbeGrant,
+                 wire::Encode(wire::RoomProbeGrant{r.seq, 0, 100, kHostNumber, {127, 0, 0, 1}, host_udp.port, kProbeTok})}};
+      }
+      return FakeServer::DefaultReply(r);
+    });
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake, {{"DOA4_RPO_ALLOW_PRIVATE", "1"}}));
+    live::SetLiveNotifyReady(true);
+
+    At(2000);
+    bool closed = false;
+    live::FriendsBeginJoin(kRoomSid, inviter_xuid, false, [&] { closed = true; });
+    uint32_t now = 2000;
+    CHECK(WaitUntil([&] {
+      Frame(now);
+      now += 15;
+      return closed;
+    }, 500));
+    CHECK(live::TakeInviteAcceptedNotify());
+    CHECK(fake.received_of(wire::kTypeRoomProbeReq).size() == 1);
+
+    // Subsequent BeginJoin consumes stashed preflight and submits ROOM_JOIN_PING directly (no second PROBE_REQ).
+    At(2500);
+    const uint32_t jt = live::BeginJoin(kRoomSid);
+    CHECK(jt != 0);
+    CHECK(WaitUntil([&] {
+      Frame(2510);
+      return live::Ready(jt);
+    }, 500));
+    CHECK(live::FinishJoin(jt) == 0);
+    CHECK(fake.received_of(wire::kTypeRoomProbeReq).size() == 1);
+    CHECK(fake.received_of(wire::kTypeRoomJoinPing).size() == 1);
+    live::ResetForTest();
+  }
+
+  // Subcase C: invited ping-capped room (kLookupFlagHasInvite) bypasses preflight probe completely.
+  {
+    FakeServer fake({});
+    fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+      if (r.type == wire::kTypeRoomLookup) {
+        return {{wire::kTypeRoomLookupResult,
+                 wire::Encode(make_lookup(r.seq, kRoomSid, 50, wire::kLookupFlagHasInvite))}};
+      }
+      return FakeServer::DefaultReply(r);
+    });
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake, {{"DOA4_RPO_ALLOW_PRIVATE", "1"}}));
+    live::SetLiveNotifyReady(true);
+
+    At(3000);
+    bool closed = false;
+    live::FriendsBeginJoin(kRoomSid, inviter_xuid, false, [&] { closed = true; });
+    CHECK(WaitUntil([&] {
+      Frame(3005);
+      return closed;
+    }, 500));
+    CHECK(live::TakeInviteAcceptedNotify());
+    CHECK(fake.received_of(wire::kTypeRoomProbeReq).empty());
+    live::ResetForTest();
+  }
+
+  host_udp.Stop();
+}
+
+static void ReviewFixJoinAndPreflightCases() {
+  using doa4::rpo::fake::Received;
+  using doa4::rpo::fake::Reply;
+
+  auto make_tok = [](uint8_t b) {
+    wire::Token t{};
+    t[0] = b;
+    return t;
+  };
+
+  // (a)-(d): Ready() race closure, Abandon() during kProbing, grant.max_ping_ms==0 bypass, kJoinPing StatusProbeRequired retry once.
+  {
+    ProbeResponder host_udp;
+    CHECK(host_udp.Start(true, 0));
+    constexpr uint64_t kSidStale = 0x8000000000000201ull;
+    constexpr uint64_t kSidAbandon = 0x8000000000000202ull;
+    constexpr uint64_t kSidBypass = 0x8000000000000203ull;
+    constexpr uint64_t kSidMigOk = 0x8000000000000204ull;
+    constexpr uint64_t kSidMigLoop = 0x8000000000000205ull;
+    const wire::Token kTokRace = make_tok(0xA1);
+    const wire::Token kTokAb = make_tok(0xA2);
+    const wire::Token kTokMig1 = make_tok(0xA3);
+    const wire::Token kTokMig2 = make_tok(0xA4);
+
+    std::atomic<int> mig_ok_jp{0};
+    std::atomic<int> mig_loop_jp{0};
+    std::atomic<int> mig_ok_pr{0};
+    std::atomic<int> mig_loop_pr{0};
+    std::atomic<uint64_t> active_probe_sid{0};
+
+    FakeServer fake({});
+    fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+      if (r.type == wire::kTypeRoomSearch) {
+        return {{wire::kTypeRoomList,
+                 wire::Encode(wire::RoomList{r.seq,
+                                             {Entry(kSidStale, kHostNumber, RecordForMaxPing(kHostNumber, 0)),
+                                              Entry(kSidAbandon, kHostNumber, RecordForMaxPing(kHostNumber, 100)),
+                                              Entry(kSidBypass, kHostNumber, RecordForMaxPing(kHostNumber, 100)),
+                                              Entry(kSidMigOk, kHostNumber, RecordForMaxPing(kHostNumber, 100)),
+                                              Entry(kSidMigLoop, kHostNumber, RecordForMaxPing(kHostNumber, 100))}})}};
+      }
+      if (r.type == wire::kTypeRoomJoin) {
+        auto j = wire::DecodeRoomJoin(r.body);
+        if (j && live::SidValue(j->sid) == kSidStale) {
+          return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, wire::kStatusProbeRequired, {}})}};
+        }
+        return FakeServer::DefaultReply(r);
+      }
+      if (r.type == wire::kTypeRoomProbeReq) {
+        auto pr = wire::DecodeRoomProbeReq(r.body);
+        const uint64_t sid = pr ? live::SidValue(pr->sid) : 0;
+        active_probe_sid.store(sid);
+        if (sid == kSidBypass) {
+          return {{wire::kTypeRoomProbeGrant,
+                   wire::Encode(wire::RoomProbeGrant{r.seq, 0, 0, kHostNumber, {127, 0, 0, 1}, host_udp.port, {}})}};
+        }
+        if (sid == kSidAbandon) {
+          return {{wire::kTypeRoomProbeGrant,
+                   wire::Encode(wire::RoomProbeGrant{r.seq, 0, 100, kHostNumber, {127, 0, 0, 1}, host_udp.port, kTokAb})}};
+        }
+        if (sid == kSidMigOk) {
+          const int n = ++mig_ok_pr;
+          return {{wire::kTypeRoomProbeGrant,
+                   wire::Encode(wire::RoomProbeGrant{r.seq, 0, 100, kHostNumber, {127, 0, 0, 1}, host_udp.port,
+                                                     n == 1 ? kTokMig1 : kTokMig2})}};
+        }
+        if (sid == kSidMigLoop) {
+          const int n = ++mig_loop_pr;
+          return {{wire::kTypeRoomProbeGrant,
+                   wire::Encode(wire::RoomProbeGrant{r.seq, 0, 100, kHostNumber, {127, 0, 0, 1}, host_udp.port,
+                                                     n == 1 ? kTokMig1 : kTokMig2})}};
+        }
+        return {{wire::kTypeRoomProbeGrant,
+                 wire::Encode(wire::RoomProbeGrant{r.seq, 0, 100, kHostNumber, {127, 0, 0, 1}, host_udp.port, kTokRace})}};
+      }
+      if (r.type == wire::kTypeRoomJoinPing) {
+        auto jp = wire::DecodeRoomJoinPing(r.body);
+        const uint64_t sid = jp ? live::SidValue(jp->sid) : 0;
+        if (sid == kSidMigOk) {
+          const int n = ++mig_ok_jp;
+          if (n == 1) {
+            return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, wire::kStatusProbeRequired, {}})}};
+          }
+          return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, 0, Tok77()})}};
+        }
+        if (sid == kSidMigLoop) {
+          ++mig_loop_jp;
+          return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, wire::kStatusProbeRequired, {}})}};
+        }
+        return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, 0, Tok77()})}};
+      }
+      return FakeServer::DefaultReply(r);
+    });
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake, {{"DOA4_RPO_ALLOW_PRIVATE", "1"}}));
+
+    const uint32_t st = live::BeginSearch();
+    CHECK(st != 0 && WaitUntil([&] { return live::Ready(st); }, 500));
+    uint32_t scode = 99;
+    CHECK(live::FinishSearch(st, &scode).size() == 5 && scode == 0);
+
+    auto drive_join = [&](uint32_t ticket, uint32_t start_ms) {
+      uint32_t now = start_ms;
+      for (int round = 0; round < 5; ++round) {
+        if (WaitUntil([&] {
+              Frame(now);
+              now += 15;
+              return live::Ready(ticket);
+            }, 400)) {
+          return true;
+        }
+      }
+      return live::Ready(ticket);
+    };
+
+    // (a) Ready() returns false when kPlainJoin receives StatusProbeRequired (12) before Frame() runs;
+    //     Frame() transitions to kProbeReq and extends HeldUntil().
+    At(1000);
+    const uint32_t j_race = live::BeginJoin(kSidStale);
+    CHECK(j_race != 0);
+    const uint32_t held_before = live::HeldUntil(j_race);
+    CHECK(held_before == 1000u + live::kHoldMs);
+    CHECK(WaitUntil([&] { return live::ProcessClient()->Ready(j_race); }, 500));
+    CHECK(!live::Ready(j_race));  // race closed: TakeDue must not fire before OnFrame transitions to kProbeReq
+    Frame(5500);
+    CHECK(WaitUntil([&] {
+      Frame(5500);
+      return fake.received_of(wire::kTypeRoomProbeReq).size() == 1;
+    }, 500));
+    CHECK(live::HeldUntil(j_race) == 5500u + live::kProbeHoldExtraMs);
+    CHECK(live::HeldUntil(j_race) > held_before);
+    CHECK(drive_join(j_race, 5510));
+    CHECK(live::FinishJoin(j_race) == 0);
+    live::Report(wire::kTypeRoomLeave, kSidStale);
+
+    // (b) Abandon() cancels an active kProbing join (no further KindPreProbe packets leave).
+    host_udp.reply.store(false);
+    host_udp.received.store(0);
+    At(3000);
+    const uint32_t j_ab = live::BeginJoin(kSidAbandon);
+    CHECK(j_ab != 0);
+    uint32_t ab_now = 3000;
+    CHECK(WaitUntil([&] {
+      Frame(ab_now);
+      ab_now += 10;
+      return host_udp.received.load() >= 1;
+    }, 500));
+    live::Abandon(j_ab);
+    const int after_abandon = host_udp.received.load();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(host_udp.received.load() == after_abandon);
+    CHECK(fake.received_of(wire::kTypeRoomJoinPing).size() == 1);  // only j_race above
+    host_udp.reply.store(true);
+
+    // (c) grant.max_ping_ms == 0 bypass path: skips UDP probe, submits ROOM_JOIN directly.
+    const size_t before_jp = fake.received_of(wire::kTypeRoomJoinPing).size();
+    const size_t before_join = fake.received_of(wire::kTypeRoomJoin).size();
+    At(5000);
+    const uint32_t j_bypass = live::BeginJoin(kSidBypass);
+    CHECK(j_bypass != 0);
+    CHECK(drive_join(j_bypass, 5000));
+    CHECK(live::FinishJoin(j_bypass) == 0);
+    CHECK(fake.received_of(wire::kTypeRoomJoin).size() == before_join + 1);
+    CHECK(fake.received_of(wire::kTypeRoomJoinPing).size() == before_jp);
+    live::Report(wire::kTypeRoomLeave, kSidBypass);
+
+    // (d1) kJoinPing receiving StatusProbeRequired (12) retries once and succeeds.
+    At(7000);
+    const uint32_t j_mig_ok = live::BeginJoin(kSidMigOk);
+    CHECK(j_mig_ok != 0);
+    CHECK(drive_join(j_mig_ok, 7000));
+    CHECK(live::FinishJoin(j_mig_ok) == 0);
+    CHECK(mig_ok_pr.load() == 2 && mig_ok_jp.load() == 2);
+    live::Report(wire::kTypeRoomLeave, kSidMigOk);
+
+    // (d2) kJoinPing repeatedly receiving StatusProbeRequired (12) stops after 1 retry (no loop).
+    At(10000);
+    const uint32_t j_mig_loop = live::BeginJoin(kSidMigLoop);
+    CHECK(j_mig_loop != 0);
+    CHECK(drive_join(j_mig_loop, 10000));
+    CHECK(live::FinishJoin(j_mig_loop) == live::kRefusedResult);
+    CHECK(mig_loop_pr.load() == 2 && mig_loop_jp.load() == 2);
+
+    host_udp.Stop();
+    live::ResetForTest();
+  }
+
+  // (e) Concurrent FriendsBeginJoin preflight + BeginJoin probe complete independently without deadlock.
+  {
+    ProbeResponder host_a, host_b;
+    CHECK(host_a.Start(false, 0) && host_b.Start(true, 0));
+    constexpr uint64_t kSidA = 0x8000000000000301ull;
+    constexpr uint64_t kSidB = 0x8000000000000302ull;
+    const wire::Token kTokA = make_tok(0xB1);
+    const wire::Token kTokB = make_tok(0xB2);
+    const uint64_t inviter_xuid = doa4::rpo::XuidOf(kHostNumber);
+    std::atomic<uint64_t> jp_sid{0};
+    std::optional<wire::Token> jp_tok;
+    std::mutex jp_mu;
+
+    FakeServer fake({});
+    fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+      if (r.type == wire::kTypeRoomSearch) {
+        return {{wire::kTypeRoomList,
+                 wire::Encode(wire::RoomList{r.seq, {Entry(kSidB, kHostNumber, RecordForMaxPing(kHostNumber, 200))}})}};
+      }
+      if (r.type == wire::kTypeRoomLookup) {
+        wire::RoomEntry room;
+        room.sid = live::SidBytes(kSidA);
+        room.host_number = kHostNumber;
+        room.filled = 1;
+        room.total = 8;
+        room.record = RecordForMaxPing(kHostNumber, 200);
+        wire::RoomLookupResult res;
+        res.req = r.seq;
+        res.status = wire::kRoomLookupStatusOk;
+        res.flags = wire::kLookupFlagHasRoom;
+        res.pub_slots = 8;
+        res.effective_cap = 8;
+        res.room = room;
+        return {{wire::kTypeRoomLookupResult, wire::Encode(res)}};
+      }
+      if (r.type == wire::kTypeRoomProbeReq) {
+        auto pr = wire::DecodeRoomProbeReq(r.body);
+        const uint64_t sid = pr ? live::SidValue(pr->sid) : 0;
+        const bool is_a = (sid == kSidA);
+        return {{wire::kTypeRoomProbeGrant,
+                 wire::Encode(wire::RoomProbeGrant{r.seq, 0, 200, kHostNumber, {127, 0, 0, 1},
+                                                   is_a ? host_a.port : host_b.port, is_a ? kTokA : kTokB})}};
+      }
+      if (r.type == wire::kTypeRoomJoinPing) {
+        if (auto jp = wire::DecodeRoomJoinPing(r.body)) {
+          jp_sid.store(live::SidValue(jp->sid));
+          std::lock_guard<std::mutex> l(jp_mu);
+          jp_tok = jp->probe_token;
+        }
+        return {{wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, 0, Tok77()})}};
+      }
+      return FakeServer::DefaultReply(r);
+    });
+    CHECK(fake.Start());
+    GateFresh();
+    CHECK(StartOnline(fake, {{"DOA4_RPO_ALLOW_PRIVATE", "1"}}));
+    live::SetLiveNotifyReady(true);
+
+    const uint32_t st = live::BeginSearch();
+    CHECK(st != 0 && WaitUntil([&] { return live::Ready(st); }, 500));
+    uint32_t scode = 99;
+    CHECK(live::FinishSearch(st, &scode).size() == 1 && scode == 0);
+
+    At(1000);
+    bool closed = false;
+    live::FriendsBeginJoin(kSidA, inviter_xuid, false, [&] { closed = true; });
+    uint32_t now = 1000;
+    CHECK(WaitUntil([&] {
+      Frame(now);
+      now += 10;
+      return host_a.received.load() >= 1;
+    }, 500));
+
+    // Repeated FriendsBeginJoin click while preflight is active is ignored (no duplicate lookup/probe).
+    live::FriendsBeginJoin(kSidA, inviter_xuid, false, [&] {});
+    CHECK(fake.received_of(wire::kTypeRoomLookup).size() == 1);
+    CHECK(fake.received_of(wire::kTypeRoomProbeReq).size() == 1);
+
+    // Start room-browser BeginJoin(kSidB) while Friends preflight (kSidA) is actively probing.
+    const uint32_t jb = live::BeginJoin(kSidB);
+    CHECK(jb != 0);
+    CHECK(WaitUntil([&] {
+      Frame(now);
+      now += 15;
+      return live::Ready(jb);
+    }, 1000));
+    CHECK(live::FinishJoin(jb) == 0);
+    {
+      std::lock_guard<std::mutex> l(jp_mu);
+      CHECK(jp_sid.load() == kSidB && jp_tok.has_value() && *jp_tok == kTokB);
+    }
+    // Friends preflight for kSidA must still be alive (not cancelled/wiped by kSidB completing).
+    CHECK(live::FriendsSnapshot().join_busy && !closed);
+    // Re-enable host_a so probes 3 & 4 answer with direct replies (quorum >= 2 -> kPathDirect at 1000 ms).
+    host_a.reply.store(true);
+    for (int round = 0; round < 6 && live::FriendsSnapshot().join_busy; ++round) {
+      WaitUntil([&] {
+        Frame(now);
+        now += 15;
+        return !live::FriendsSnapshot().join_busy;
+      }, 400);
+    }
+    CHECK(closed && !live::FriendsSnapshot().join_busy && !live::FriendsSnapshot().notice_is_error);
+
+    host_a.Stop();
+    host_b.Stop();
+    live::ResetForTest();
+  }
+
+  // (f) Friends preflight measured RTT exceeding max_ping_ms + expired stashed preflight causing BeginJoin re-probe.
+  {
+    ProbeResponder host_udp;
+    CHECK(host_udp.Start(true, 80));
+    const uint64_t inviter_xuid = doa4::rpo::XuidOf(kHostNumber);
+    const wire::Token kTok = make_tok(0xC1);
+
+    auto make_lookup = [&](uint32_t seq, uint16_t max_ping_ms) {
+      wire::RoomEntry room;
+      room.sid = live::SidBytes(kRoomSid);
+      room.host_number = kHostNumber;
+      room.filled = 1;
+      room.total = 8;
+      room.record = RecordForMaxPing(kHostNumber, max_ping_ms);
+      wire::RoomLookupResult res;
+      res.req = seq;
+      res.status = wire::kRoomLookupStatusOk;
+      res.flags = wire::kLookupFlagHasRoom;
+      res.pub_slots = 8;
+      res.effective_cap = 8;
+      res.room = room;
+      return res;
+    };
+
+    // Measured RTT (~80 ms) > max_ping_ms (50 ms) -> aborts before closing menu with measured refusal copy.
+    {
+      FakeServer fake({});
+      fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+        if (r.type == wire::kTypeRoomLookup) {
+          return {{wire::kTypeRoomLookupResult, wire::Encode(make_lookup(r.seq, 50))}};
+        }
+        if (r.type == wire::kTypeRoomProbeReq) {
+          return {{wire::kTypeRoomProbeGrant,
+                   wire::Encode(wire::RoomProbeGrant{r.seq, 0, 50, kHostNumber, {127, 0, 0, 1}, host_udp.port, kTok})}};
+        }
+        return FakeServer::DefaultReply(r);
+      });
+      CHECK(fake.Start());
+      GateFresh();
+      CHECK(StartOnline(fake, {{"DOA4_RPO_ALLOW_PRIVATE", "1"}}));
+      live::SetLiveNotifyReady(true);
+
+      At(1000);
+      bool closed = false;
+      live::FriendsBeginJoin(kRoomSid, inviter_xuid, false, [&] { closed = true; });
+      uint32_t now = 1000;
+      for (int round = 0; round < 6 && live::FriendsSnapshot().join_busy; ++round) {
+        WaitUntil([&] {
+          Frame(now);
+          now += 15;
+          return !live::FriendsSnapshot().join_busy;
+        }, 400);
+      }
+      const auto snap = live::FriendsSnapshot();
+      CHECK(!closed && !snap.join_busy && snap.notice_is_error);
+      const size_t ping_pos = snap.notice_text.find("(Your ping: ");
+      const size_t sep_pos = snap.notice_text.find(" ms / Max: 50 ms)");
+      CHECK(ping_pos != std::string::npos && sep_pos != std::string::npos && sep_pos > ping_pos + 12);
+      if (ping_pos != std::string::npos && sep_pos != std::string::npos && sep_pos > ping_pos + 12) {
+        const uint16_t measured = uint16_t(std::stoul(snap.notice_text.substr(ping_pos + 12, sep_pos - (ping_pos + 12))));
+        CHECK(measured > 50 && measured != 0xFFFF);
+        CHECK(snap.notice_text == doa4::rpo::FormatPingRefusalMessage(measured, 50));
+      }
+      live::ResetForTest();
+    }
+
+    // Expired stashed preflight (> 9 s TTL) causes BeginJoin to re-probe instead of reusing stale token.
+    {
+      host_udp.delay_ms.store(0);
+      FakeServer fake({});
+      fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+        if (r.type == wire::kTypeRoomLookup) {
+          return {{wire::kTypeRoomLookupResult, wire::Encode(make_lookup(r.seq, 100))}};
+        }
+        if (r.type == wire::kTypeRoomProbeReq) {
+          return {{wire::kTypeRoomProbeGrant,
+                   wire::Encode(wire::RoomProbeGrant{r.seq, 0, 100, kHostNumber, {127, 0, 0, 1}, host_udp.port, kTok})}};
+        }
+        return FakeServer::DefaultReply(r);
+      });
+      CHECK(fake.Start());
+      GateFresh();
+      CHECK(StartOnline(fake, {{"DOA4_RPO_ALLOW_PRIVATE", "1"}}));
+      live::SetLiveNotifyReady(true);
+
+      At(2000);
+      bool closed = false;
+      live::FriendsBeginJoin(kRoomSid, inviter_xuid, false, [&] { closed = true; });
+      uint32_t now = 2000;
+      CHECK(WaitUntil([&] {
+        Frame(now);
+        now += 15;
+        return closed;
+      }, 1000));
+      CHECK(fake.received_of(wire::kTypeRoomProbeReq).size() == 1);
+
+      // Advance past the 9 s stash TTL before calling BeginJoin.
+      At(12000);
+      const uint32_t jt = live::BeginJoin(kRoomSid);
+      CHECK(jt != 0);
+      uint32_t jnow = 12000;
+      CHECK(WaitUntil([&] {
+        Frame(jnow);
+        jnow += 15;
+        return live::Ready(jt);
+      }, 1500));
+      CHECK(live::FinishJoin(jt) == 0);
+      CHECK(fake.received_of(wire::kTypeRoomProbeReq).size() == 2);
+      CHECK(fake.received_of(wire::kTypeRoomJoinPing).size() == 1);
+      live::ResetForTest();
+    }
+
+    host_udp.Stop();
+  }
+}
+
 int main() {
   InitialValues();
   Pure();
@@ -3712,6 +4557,10 @@ int main() {
   LookupSuccessCachesInviteAndClosesMenu();
   PresenceSetSentOnlyOnActivityChange();
   InOnlineMatchTracksRoomStartAndPresenceCtx();
+  ConnTypeAutoPostAndMembersFlags();
+  CreateMaxPingAndJoinPaths();
+  FriendsPreflightProbeAndInviteBypass();
+  ReviewFixJoinAndPreflightCases();
 
   live::SetRoomStartedHook({});
   live::SetClockForTest({});

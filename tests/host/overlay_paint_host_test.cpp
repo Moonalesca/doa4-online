@@ -99,7 +99,47 @@ static void TestEveryField() {
   c = base;
   c.friend_toast = "";
   CHECK(g.NeedsPaint(c));
+  c = base;
+  c.fight_conn_hud.slots[0] = {1, 295.0f, 102.0f, 18.0f, true};
+  CHECK(g.NeedsPaint(c));
   CHECK(!g.NeedsPaint(base));  // and the unchanged content still needs none
+}
+
+static void TestFightConnHudSettleAndChange() {
+  Gate g;
+  const Content empty;
+  CHECK(!empty.fight_conn_hud.HasVisible());
+  for (int i = 0; i < kSettleDraws; ++i) g.Drew(empty);
+  CHECK(!g.NeedsPaint(empty));
+
+  Content shown;
+  shown.fight_conn_hud.slots[0] = {1, 295.0f, 102.0f, 18.0f, true};
+  shown.fight_conn_hud.slots[1] = {2, 985.0f, 102.0f, 18.0f, true};
+  CHECK(shown.fight_conn_hud.HasVisible());
+  CHECK(g.NeedsPaint(shown));
+  CHECK(g.Drew(shown));
+  CHECK(!g.Drew(shown));
+  CHECK(!g.Drew(shown));
+  CHECK(!g.NeedsPaint(shown));
+
+  // Changing connection type triggers repaint.
+  Content changed = shown;
+  changed.fight_conn_hud.slots[1].conn_type = 1;
+  CHECK(g.NeedsPaint(changed));
+
+  // Moving anchor triggers repaint.
+  Content moved = shown;
+  moved.fight_conn_hud.slots[0].virt_x = 310.0f;
+  CHECK(g.NeedsPaint(moved));
+
+  // Unknown conn_type never counts as visible.
+  Content unk;
+  unk.fight_conn_hud.slots[0] = {0, 295.0f, 102.0f, 18.0f, true};
+  CHECK(!unk.fight_conn_hud.HasVisible());
+  CHECK(g.NeedsPaint(unk));
+
+  // Clearing triggers repaint.
+  CHECK(g.NeedsPaint(empty));
 }
 
 // Setting friend_toast needs kSettleDraws paints then settles; clearing it triggers repaint again.
@@ -198,6 +238,7 @@ int main() {
   TestChangeRestartsCount();
   TestEveryField();
   TestFriendToastSettleAndClear();
+  TestFightConnHudSettleAndChange();
   TestSlowGameIsNotAHold();
   TestHold();
   TestCountKeptWithoutOverlay();

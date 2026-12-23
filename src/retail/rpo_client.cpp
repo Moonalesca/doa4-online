@@ -235,7 +235,8 @@ bool IsReplyType(uint8_t t) {
          t == wire::kTypeRoomJoined || t == wire::kTypeStats || t == wire::kTypeBoard ||
          t == wire::kTypeEconomyState || t == wire::kTypeFriendsState ||
          t == wire::kTypeFriendSearchResult || t == wire::kTypeFriendActionResult ||
-         t == wire::kTypeFriendInviteResult || t == wire::kTypeRoomLookupResult;
+         t == wire::kTypeFriendInviteResult || t == wire::kTypeRoomLookupResult ||
+         t == wire::kTypeRoomProbeGrant;
 }
 
 // A server reply's body decodes as its type says (WIRE.md: a malformed message closes the connection).
@@ -253,6 +254,7 @@ bool ReplyDecodes(uint8_t t, std::span<const uint8_t> b) {
     case wire::kTypeFriendActionResult: return wire::DecodeFriendActionResult(b).has_value();
     case wire::kTypeFriendInviteResult: return wire::DecodeFriendInviteResult(b).has_value();
     case wire::kTypeRoomLookupResult: return wire::DecodeRoomLookupResult(b).has_value();
+    case wire::kTypeRoomProbeGrant: return wire::DecodeRoomProbeGrant(b).has_value();
     default: return false;
   }
 }
@@ -292,6 +294,10 @@ bool RequestDecodes(uint8_t t, std::span<const uint8_t> b, bool post) {
     case wire::kTypePresenceSet: return wire::DecodePresenceSet(b).has_value();
     case wire::kTypeFriendInvite: return wire::DecodeFriendInvite(b).has_value();
     case wire::kTypeRoomLookup: return wire::DecodeRoomLookup(b).has_value();
+    case wire::kTypeConnTypeSet: return wire::DecodeConnTypeSet(b).has_value();
+    case wire::kTypeRoomProbeReq: return wire::DecodeRoomProbeReq(b).has_value();
+    case wire::kTypeRoomJoinPing: return wire::DecodeRoomJoinPing(b).has_value();
+    case wire::kTypeRoomRejoin: return wire::DecodeRoomRejoin(b).has_value();
     default: return false;
   }
 }
@@ -812,6 +818,27 @@ bool Client::Ready(uint32_t ticket) const {
   return k.state == TState::kReply || k.state == TState::kFailed || Clock::now() >= k.deadline;
 }
 
+std::optional<uint8_t> Client::PeekReplyStatus(uint32_t ticket, uint8_t* out_type) const {
+  std::lock_guard<std::mutex> l(mu_);
+  auto it = tickets_.find(ticket);
+  if (it == tickets_.end()) return std::nullopt;
+  const Ticket& k = it->second;
+  if (k.state != TState::kReply) return std::nullopt;
+  if (k.type == wire::kTypeRoomJoined) {
+    const auto m = wire::DecodeRoomJoined(k.body);
+    if (!m) return std::nullopt;
+    if (out_type) *out_type = k.type;
+    return m->status;
+  }
+  if (k.type == wire::kTypeAck) {
+    const auto m = wire::DecodeAck(k.body);
+    if (!m) return std::nullopt;
+    if (out_type) *out_type = k.type;
+    return m->status;
+  }
+  return std::nullopt;
+}
+
 bool Client::TakeMembers(wire::Members* out) {
   std::lock_guard<std::mutex> l(mu_);
   if (members_.empty()) return false;
@@ -933,6 +960,10 @@ void Client::FailWaitingLocked() {
 }
 
 void Client::QueueAutoRequestsLocked() {
+  if (cfg_.detect_conn_type) {
+    std::vector<uint8_t> ct_body = wire::Encode(wire::ConnTypeSet{local_conn_type_});
+    if (!ct_body.empty()) out_.push_back({0, 0, wire::kTypeConnTypeSet, std::move(ct_body)});
+  }
   if (has_local_catalog_) {
     std::vector<uint8_t> wire_body = wire::Encode(wire::CatalogSet{local_catalog_});
     if (!wire_body.empty()) out_.push_back({0, 0, wire::kTypeCatalogSet, std::move(wire_body)});
@@ -1507,6 +1538,21 @@ void Client::RoomNowRetry() {
 void Client::Run() {
   Conn c;
   SignIn r = Handshake(&c, start_deadline_);
+  auto detect_conn = [&]() -> uint8_t {
+    if (!cfg_.detect_conn_type) return wire::kConnUnknown;
+    std::array<uint8_t, 4> ip{};
+    uint16_t port = 0;
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      ip = server_ip_;
+      port = server_port_;
+    }
+    const uint32_t ipv4_host =
+        (uint32_t(ip[0]) << 24) | (uint32_t(ip[1]) << 16) | (uint32_t(ip[2]) << 8) | uint32_t(ip[3]);
+    const uint8_t v = cfg_.detect_conn_type(ipv4_host, port);
+    return v <= wire::kConnWifi ? v : wire::kConnUnknown;
+  };
+  const uint8_t init_conn_type = (r.result == SignIn::Result::kOk) ? detect_conn() : wire::kConnUnknown;
   bool keep = false;
   bool retry = false;
   {
@@ -1524,6 +1570,7 @@ void Client::Run() {
         first_number_ = r.number;
         udp_ticket_ = r.udp_ticket;
         last_refuse_ = {};  // R74: cleared at each accepted WELCOME
+        if (cfg_.detect_conn_type) local_conn_type_ = init_conn_type;
         QueueAutoRequestsLocked();
       }
     }
@@ -1582,6 +1629,7 @@ void Client::Run() {
         Say(std::string("re-sign-in: ") + ResultName(s.result));
         continue;
       }
+      const uint8_t re_conn_type = detect_conn();
       bool same;
       {
         std::lock_guard<std::mutex> l(mu_);
@@ -1591,6 +1639,7 @@ void Client::Run() {
           ++signins_;
           udp_ticket_ = s.udp_ticket;
           last_refuse_ = {};  // R74: a refusal shows only while it is current
+          if (cfg_.detect_conn_type) local_conn_type_ = re_conn_type;
           QueueAutoRequestsLocked();
         } else {
           ++counters_.errors;

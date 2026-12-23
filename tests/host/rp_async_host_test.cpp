@@ -417,6 +417,27 @@ int main() {
     const std::vector<Request> d = q.TakeDue(8, 0, never);
     CHECK(d.size() == 1 && d[0] == u);
   }
+  {  // Task 6 review fix: dynamic held_until callback refreshes held_until_ms before checking at_limit and returning due
+    Queue q;
+    const Request h = Held(0x401DAA74, 11, 5000);
+    CHECK(q.Add(h, nullptr) == Added::kTaken);
+    uint32_t limit = 7000;
+    const auto get_limit = [&](uint32_t t) { return t == 11 ? limit : 0u; };
+    // At original limit (5000), refreshed deadline (7000) prevents premature timeout.
+    CHECK(q.TakeDue(1, 5000, never, get_limit).empty());
+    CHECK(q.TakeDue(1, 6999, never, get_limit).empty());
+    CHECK(q.Running() == 0);
+    // Once now_ms reaches the refreshed deadline, TakeDue returns the updated Request and Finish matches cleanly.
+    const std::vector<Request> d = q.TakeDue(1, 7000, never, get_limit);
+    CHECK(d.size() == 1 && d[0].held == 11 && d[0].held_until_ms == 7000);
+    CHECK(d.size() == 1 && q.Finish(d[0]) == Finished::kComplete && q.Size() == 0);
+    // A 0 return from held_until leaves the existing held_until_ms untouched.
+    Queue q2;
+    CHECK(q2.Add(h, nullptr) == Added::kTaken);
+    CHECK(q2.TakeDue(1, 4999, never, [](uint32_t) { return 0u; }).empty());
+    const std::vector<Request> d2 = q2.TakeDue(1, 5000, never, [](uint32_t) { return 0u; });
+    CHECK(d2.size() == 1 && d2[0].held_until_ms == 5000 && q2.Finish(d2[0]) == Finished::kComplete);
+  }
   {  // the clock wraps after 49 days: a limit just past the wrap is compared by unsigned difference
     Queue q;
     const Request h = Held(0x401DAA74, 3, 10);

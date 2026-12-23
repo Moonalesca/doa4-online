@@ -3458,7 +3458,7 @@ void OnFrame(uint8_t* base) {
     // Task 14 (wiring): under online a held request is also due when rpo::live::Ready says its reply is in (R83 (d):
     // Ready reads the client's state only; the order is State::mu -> the client's mutex, never the other way)
     if (g_on.load(std::memory_order_relaxed)) {
-      complete = online ? s.pending.TakeDue(frame, async::NowMs(), rpo::live::Ready)
+      complete = online ? s.pending.TakeDue(frame, async::NowMs(), rpo::live::Ready, rpo::live::HeldUntil)
                         : s.pending.TakeDue(frame, async::NowMs());
     }
     if (g_on.load(std::memory_order_relaxed)) {

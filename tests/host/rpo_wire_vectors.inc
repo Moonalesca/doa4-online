@@ -160,6 +160,14 @@ static const MessageVector kMessageVectors[] = {
         "mber\":66218,\"xuid\":2533274790462122,\"name\":\"Host\",\"flags\":1,\"ip\":\"c000020a\",\"port\":50000},{\"numb"
         "er\":132027,\"xuid\":2533274790527931,\"name\":\"Guest\",\"flags\":0,\"ip\":\"c6336414\",\"port\":50001}]}",
         ""},
+    {"members_conn_flags", "tcp", 50,
+        "95969798999a9b9cf5f6f7f8f9fafbfcfdfeff00010203040102cc020100cc0201000000090008486f73745769666905"
+        "c000021e60c3dd030200dd030200000009000a4775657374576972656402c633642861c3",
+        "{\"sid\":\"95969798999a9b9c\",\"token\":\"f5f6f7f8f9fafbfcfdfeff0001020304\",\"verdict\":1,\"members\":[{\"nu"
+        "mber\":66252,\"xuid\":2533274790462156,\"name\":\"HostWifi\",\"flags\":5,\"ip\":\"c000021e\",\"port\":50016},{\""
+        "number\":132061,\"xuid\":2533274790527965,\"name\":\"GuestWired\",\"flags\":2,\"ip\":\"c6336428\",\"port\":5001"
+        "7}]}",
+        ""},
     {"room_gone", "tcp", 51,
         "a1a2a3a4a5a6a7a802",
         "{\"sid\":\"a1a2a3a4a5a6a7a8\",\"reason\":2}",
@@ -311,6 +319,28 @@ static const MessageVector kMessageVectors[] = {
         "{\"invite\":{\"sid\":\"d5d6d7d8d9dadbdc\",\"inviter_number\":65793,\"inviter_name\":\"Kasumi\",\"pub_slots\":2"
         ",\"priv_slots\":2,\"filled_pub\":2,\"filled_priv\":0,\"effective_cap\":4,\"expires_s\":300}}",
         ""},
+    {"conn_type_set", "tcp", 94,
+        "02",
+        "{\"conn_type\":2}",
+        ""},
+    {"room_probe_req", "tcp", 96,
+        "e1e2e3e4e5e6e7e8",
+        "{\"sid\":\"e1e2e3e4e5e6e7e8\"}",
+        ""},
+    {"room_probe_grant", "tcp", 97,
+        "747372710c960003020100cb00710a40d4e2e3e4e5e6e7e8e9eaebecedeeeff0f1",
+        "{\"req\":1903326068,\"status\":12,\"max_ping_ms\":150,\"host_number\":66051,\"host_ip\":\"cb00710a\",\"host_p"
+        "ort\":54336,\"probe_token\":\"e2e3e4e5e6e7e8e9eaebecedeeeff0f1\"}",
+        ""},
+    {"room_join_ping", "tcp", 98,
+        "e3e4e5e6e7e8e9eae4e5e6e7e8e9eaebecedeeeff0f1f2f3540002",
+        "{\"sid\":\"e3e4e5e6e7e8e9ea\",\"probe_token\":\"e4e5e6e7e8e9eaebecedeeeff0f1f2f3\",\"measured_rtt_ms\":84,"
+        "\"path\":2}",
+        ""},
+    {"room_rejoin", "tcp", 99,
+        "e5e6e7e8e9eaebece6e7e8e9eaebecedeeeff0f1f2f3f4f5",
+        "{\"sid\":\"e5e6e7e8e9eaebec\",\"token\":\"e6e7e8e9eaebecedeeeff0f1f2f3f4f5\"}",
+        ""},
     {"udp_hello0", "udp", 1,
         "4434524d0101563412000000000000000000000000000000000000000000000000000000000000000000000000000000"
         "00000000000000000000000000000000",
@@ -353,6 +383,15 @@ static const MessageVector kMessageVectors[] = {
         "4434524d0108434445464748494a4b4c4d4e4f5051520403000005040000011112131415161718",
         "{\"token\":\"434445464748494a4b4c4d4e4f505152\",\"from\":772,\"to\":1029,\"chan\":1,\"payload\":\"11121314151"
         "61718\"}",
+        ""},
+    {"udp_pre_probe", "udp", 9,
+        "4434524d0109535455565758595a5b5c5d5e5f60616201050000020600000700000050e20100c633643744c4",
+        "{\"probe_token\":\"535455565758595a5b5c5d5e5f606162\",\"from\":1281,\"to\":1538,\"id\":7,\"t_ms\":123472,\"pe"
+        "er_ip\":\"c6336437\",\"peer_port\":50244}",
+        ""},
+    {"udp_pre_pong", "udp", 10,
+        "4434524d010a636465666768696a6b6c6d6e6f70717202060000010500000700000051e20100",
+        "{\"probe_token\":\"636465666768696a6b6c6d6e6f707172\",\"from\":1538,\"to\":1281,\"id\":7,\"t_ms\":123473}",
         ""},
 };
 

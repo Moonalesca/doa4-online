@@ -98,6 +98,7 @@
 #include "doa4_lagtrace.h"
 #include "doa4_age_sync.h"
 #include "doa4_language.h"
+#include "retail/rpo_max_ping_hooks.h"
 #include "doa4_lowmem.h"
 #include "doa4_alpha_colours.h"
 #include "doa4_alpha_select.h"
@@ -177,6 +178,7 @@
 #include "retail/rpo_addr.h"
 #include "retail/rpo_catalog.h"
 #include "retail/rpo_costume_gate.h"
+#include "retail/rpo_fight_conn_hud.h"
 #include "retail/rpo_live.h"
 #include "retail/rpo_match.h"
 #include "retail/rpo_ready.h"
@@ -2538,6 +2540,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     c.ready_secs = ready_hud.secs_left;
     doa4::rpo::live::PollFriends();
     c.friend_toast = doa4::rpo::live::CurrentFriendToast();
+    c.fight_conn_hud = doa4::rpo::fight_conn_hud::Published(ReadyNowMs());
     return c;
   }
 
@@ -2550,11 +2553,14 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     const std::string banner = in_session ? NetOverlayContent().banner : std::string();
     const bool friend_toast_up = !doa4::rpo::live::CurrentFriendToast().empty();
     friend_toast_active_ = friend_toast_up;
+    const bool fight_conn_up = doa4::rpo::fight_conn_hud::Published(ReadyNowMs()).HasVisible();
+    fight_conn_hud_active_ = fight_conn_up;
     const bool want = match_box_.overlay || REXCVAR_GET(doa4_show_fps) ||
                       update_notice_shown_ ||  // Task 15: the start-up update notice on the title
                       (net_overlay_ && net_overlay_->TimedUp()) ||  // real online Task 12: a timed text is up
                       ready_hud_active_ ||
                       friend_toast_up ||
+                      fight_conn_up ||
                       !banner.empty();
     if (banner != net_logged_banner_) {
       net_logged_banner_ = banner;
@@ -2645,6 +2651,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     PollExtrasRequest();
     SaveLanguageChoice();
     SaveAgeChoice();
+    SaveCreateMaxPingChoice();
     PollUpdateNotice();
     PollOnlineNotice();
     PollRetailUpnp();
@@ -2664,7 +2671,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     const bool friend_toast_now = !doa4::rpo::live::CurrentFriendToast().empty();
     const bool friend_toast_changed = friend_toast_now != friend_toast_active_;
     friend_toast_active_ = friend_toast_now;
-    if (RefreshMatchBox() || ready_changed || friend_toast_changed) UpdateNetOverlay();
+    const bool fight_conn_now = doa4::rpo::fight_conn_hud::Published(ReadyNowMs()).HasVisible();
+    const bool fight_conn_changed = fight_conn_now != fight_conn_hud_active_;
+    fight_conn_hud_active_ = fight_conn_now;
+    if (RefreshMatchBox() || ready_changed || friend_toast_changed || fight_conn_changed) UpdateNetOverlay();
     SyncOnlineChat();
     if (REXCVAR_GET(doa4_show_fps)) {
       const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -2790,6 +2800,23 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     rex::cvar::SetFlagByName("doa4_bust_age_on", "true");
     rex::cvar::SetFlagByName("doa4_bust_age", age_text);
     REXLOG_INFO("[doa4][AGE] saved doa4_bust_age_on = true, doa4_bust_age = {} (game options)", age_text);
+  }
+
+  void SaveCreateMaxPingChoice() {
+    const std::optional<uint16_t> max_ping = doa4::rpo::max_ping_hooks::TakePendingMaxPingSave();
+    if (!max_ping) return;
+    const std::string text = std::to_string(*max_ping);
+    if (!doa4::language::SavesChoices(session_.has_value(), guest_touched_)) {
+      REXLOG_INFO("[doa4][RPO] online_create_max_ping {} not saved (a session process never saves)", text);
+      return;
+    }
+    const std::string error = doa4::SaveTomlKey(ConfigPath(), "online_create_max_ping", text);
+    if (!error.empty()) {
+      REXLOG_WARN("[doa4][RPO] online_create_max_ping {} not saved: {}", text, error);
+      return;
+    }
+    rex::cvar::SetFlagByName("online_create_max_ping", text);
+    REXLOG_INFO("[doa4][RPO] saved online_create_max_ping = {}", text);
   }
 
   void PollExtrasRequest() {
@@ -4259,6 +4286,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   doa4::online_view::MatchBoxLog match_box_log_;
   bool ready_hud_active_ = false;
   bool friend_toast_active_ = false;
+  bool fight_conn_hud_active_ = false;
   bool last_p2p_session_active_ = false;
   static uint64_t ReadyNowMs() {
     return static_cast<uint64_t>(

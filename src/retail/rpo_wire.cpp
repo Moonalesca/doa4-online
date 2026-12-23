@@ -1371,6 +1371,84 @@ std::optional<FriendInvitePush> DecodeFriendInvitePush(std::span<const uint8_t> 
   return DecodeWith<FriendInvitePush>(b, [](Reader& r, FriendInvitePush& m) { m.invite = ReadFriendInviteEntry(r); });
 }
 
+// ---- connection type, pre-join ping probe & room rejoin (types 94, 96..99) ----
+Bytes Encode(const ConnTypeSet& m) {
+  if (m.conn_type > kConnWifi) return {};
+  Writer w;
+  w.u8(m.conn_type);
+  return w.done();
+}
+std::optional<ConnTypeSet> DecodeConnTypeSet(std::span<const uint8_t> b) {
+  return DecodeWith<ConnTypeSet>(b, [](Reader& r, ConnTypeSet& m) {
+    m.conn_type = r.u8();
+    if (r.ok && m.conn_type > kConnWifi) r.fail();
+  });
+}
+
+Bytes Encode(const RoomProbeReq& m) {
+  Writer w;
+  w.raw(m.sid);
+  return w.done();
+}
+std::optional<RoomProbeReq> DecodeRoomProbeReq(std::span<const uint8_t> b) {
+  return DecodeWith<RoomProbeReq>(b, [](Reader& r, RoomProbeReq& m) { r.fixed(&m.sid); });
+}
+
+Bytes Encode(const RoomProbeGrant& m) {
+  Writer w;
+  w.u32(m.req);
+  w.u8(m.status);
+  w.u16(m.max_ping_ms);
+  w.u32(m.host_number);
+  w.raw(m.host_ip);
+  w.u16(m.host_port);
+  w.raw(m.probe_token);
+  return w.done();
+}
+std::optional<RoomProbeGrant> DecodeRoomProbeGrant(std::span<const uint8_t> b) {
+  return DecodeWith<RoomProbeGrant>(b, [](Reader& r, RoomProbeGrant& m) {
+    m.req = r.u32();
+    m.status = r.u8();
+    m.max_ping_ms = r.u16();
+    m.host_number = r.u32();
+    r.fixed(&m.host_ip);
+    m.host_port = r.u16();
+    r.fixed(&m.probe_token);
+  });
+}
+
+Bytes Encode(const RoomJoinPing& m) {
+  if (m.path > 2) return {};
+  Writer w;
+  w.raw(m.sid);
+  w.raw(m.probe_token);
+  w.u16(m.measured_rtt_ms);
+  w.u8(m.path);
+  return w.done();
+}
+std::optional<RoomJoinPing> DecodeRoomJoinPing(std::span<const uint8_t> b) {
+  return DecodeWith<RoomJoinPing>(b, [](Reader& r, RoomJoinPing& m) {
+    r.fixed(&m.sid);
+    r.fixed(&m.probe_token);
+    m.measured_rtt_ms = r.u16();
+    m.path = r.u8();
+    if (r.ok && m.path > 2) r.fail();
+  });
+}
+
+Bytes Encode(const RoomRejoin& m) {
+  Writer w;
+  w.raw(m.sid);
+  w.raw(m.token);
+  return w.done();
+}
+std::optional<RoomRejoin> DecodeRoomRejoin(std::span<const uint8_t> b) {
+  return DecodeWith<RoomRejoin>(b, [](Reader& r, RoomRejoin& m) {
+    r.fixed(&m.sid);
+    r.fixed(&m.token);
+  });
+}
+
 // ---- W2 ----
 Bytes Encode(const Hello0& m) {
   Writer w;
@@ -1472,6 +1550,52 @@ Bytes Encode(const Relay& m) { return EncodeRelayLike(m, kKindRelay); }
 Bytes Encode(const Direct& m) { return EncodeRelayLike(m, kKindDirect); }
 std::optional<Relay> DecodeRelay(std::span<const uint8_t> b) { return DecodeRelayLike<Relay>(b, kKindRelay); }
 std::optional<Direct> DecodeDirect(std::span<const uint8_t> b) { return DecodeRelayLike<Direct>(b, kKindDirect); }
+
+Bytes Encode(const PreProbe& m) {
+  Writer w;
+  WriteUdpHeader(w, kKindPreProbe);
+  w.raw(m.probe_token);
+  w.u32(m.from);
+  w.u32(m.to);
+  w.u32(m.id);
+  w.u32(m.t_ms);
+  w.raw(m.peer_ip);
+  w.u16(m.peer_port);
+  return w.done();
+}
+std::optional<PreProbe> DecodePreProbe(std::span<const uint8_t> b) {
+  return DecodeWith<PreProbe>(b, [](Reader& r, PreProbe& m) {
+    ReadUdpHeader(r, kKindPreProbe);
+    r.fixed(&m.probe_token);
+    m.from = r.u32();
+    m.to = r.u32();
+    m.id = r.u32();
+    m.t_ms = r.u32();
+    r.fixed(&m.peer_ip);
+    m.peer_port = r.u16();
+  });
+}
+
+Bytes Encode(const PrePong& m) {
+  Writer w;
+  WriteUdpHeader(w, kKindPrePong);
+  w.raw(m.probe_token);
+  w.u32(m.from);
+  w.u32(m.to);
+  w.u32(m.id);
+  w.u32(m.t_ms);
+  return w.done();
+}
+std::optional<PrePong> DecodePrePong(std::span<const uint8_t> b) {
+  return DecodeWith<PrePong>(b, [](Reader& r, PrePong& m) {
+    ReadUdpHeader(r, kKindPrePong);
+    r.fixed(&m.probe_token);
+    m.from = r.u32();
+    m.to = r.u32();
+    m.id = r.u32();
+    m.t_ms = r.u32();
+  });
+}
 
 // ---- W1 frames ----
 Bytes Frame(std::span<const uint8_t> key, uint8_t dir, uint8_t type, uint32_t seq, std::span<const uint8_t> body) {
