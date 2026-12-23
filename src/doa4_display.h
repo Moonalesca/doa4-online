@@ -183,7 +183,7 @@ inline constexpr float kMenuMinWidth = 560.0f;  // the width it opened at before
 // own 10 px in a window (doa4_menu.h AddMenuFont). Every fixed width the menu draws (combo boxes, buttons, the tables' first
 // column, the code fields) follows the font in use: MenuPx(px, font_px) is px at the 10 px font, scaled to font_px.
 inline constexpr float kMenuBaseFontPx = 10.0f;
-inline constexpr float kMenuLargeFontPx = 16.0f;  // the fullscreen font (TrueType / scaled default; doa4_menu AddMenuFont)
+inline constexpr float kMenuLargeFontPx = 18.0f;  // the fullscreen font (TrueType / scaled default; doa4_menu AddMenuFont)
 inline constexpr float kMenuFontScale = kMenuLargeFontPx / kMenuBaseFontPx;
 constexpr float MenuPx(float px, float font_px) { return px * font_px / kMenuBaseFontPx; }
 // A radio button or checkbox as ImGui sizes it: the square (the frame height), then the inner spacing and the label.

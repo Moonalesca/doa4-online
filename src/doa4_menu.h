@@ -56,7 +56,7 @@ typedef unsigned int ImGuiID;  // imgui.h's own typedef, repeated (identical): t
 
 namespace doa4 {
 
-// The Esc menu's fullscreen font: baked at display::kMenuLargeFontPx (16 px) using a crisp system sans-serif TrueType
+// The Esc menu's fullscreen font: baked at display::kMenuLargeFontPx (18 px) using a crisp system sans-serif TrueType
 // font (or ProggyClean fallback) with Japanese fallback merge, added to the atlas from OnConfigureFonts. The SDK's own
 // windowed font stays 10 px. Without this font the menu falls back to the scaled default.
 void AddMenuFont(ImFontAtlas* atlas);
