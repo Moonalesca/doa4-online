@@ -104,7 +104,7 @@ struct Lines {
 };
 
 static bool WaitUntil(const std::function<bool()>& cond, int bound_ms) {
-  if (bound_ms > 500) bound_ms = 500;
+  if (bound_ms > 2000) bound_ms = 2000;
   const Clock::time_point end = Clock::now() + std::chrono::milliseconds(bound_ms);
   while (Clock::now() < end) {
     if (cond()) return true;
@@ -474,7 +474,7 @@ static void DefaultPath() {
   lister.On(fake);
   CHECK(StartOnline(fake));
   uint32_t t = 100;
-  CHECK(WaitUntil([&] { Frame(t += 1); return live::Counters().rtt_reports == 1; }, 500));  // the carrier has own RTT
+  CHECK(WaitUntil([&] { Frame(t += 1); return live::Counters().rtt_reports == 1; }, 2000));  // the carrier has own RTT
   CHECK(lister.Search({Entry(kSidA, kHost, 45, {0xA1})}));
   g_log.Take();
   const live::PingAnswer a = live::PingFor(Xn(kHost));

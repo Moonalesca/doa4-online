@@ -382,7 +382,9 @@ static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_imp
                                               // rollback M3: host-only rollback settings; carried as Handoff::rollback_window (v5)
                                               "netplay_rollback", "netplay_rollback_window",
                                               // DOA ONLINE lobby rollback (Option A): local lobby-rollback toggle & window cap, never carried
-                                              "rpo_rollback", "rpo_rollback_window"};
+                                              "rpo_rollback", "rpo_rollback_window",
+                                              // DOA ONLINE Create Lobby Max Ping preference: local room-creation UI setting, never carried
+                                              "online_create_max_ping"};
 // the trust class: carried settings whose non-default value weakens a boundary of the PC that applies it
 struct Trusted {
   const char* name;
