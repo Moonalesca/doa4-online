@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <span>
@@ -14,12 +15,13 @@ namespace lr = doa4::rpo::lobby_rules;
 namespace {
 
 int g_checks = 0;
+int g_failures = 0;
 
 void Check(bool cond, const char* msg) {
   ++g_checks;
   if (!cond) {
+    ++g_failures;
     std::cerr << "FAIL: " << msg << "\n";
-    std::exit(1);
   }
 }
 
@@ -284,6 +286,6 @@ int main() {
   TestShouldDrawLobbyRules();
   TestClampLanguageIndex();
   TestComputeRulesCardLayout();
-  std::cout << "rpo_lobby_rules_host_test: " << g_checks << " checks passed\n";
-  return 0;
+  std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
+  return g_failures ? 1 : 0;
 }

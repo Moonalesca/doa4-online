@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.4.45 (2026-12-22)
+
+### Added
+- **Wired / Wi-Fi connection icons during online matches:** Shows a monochrome Ethernet or Wi-Fi icon next to each fighter's name during online fights so players can see each other's connection type.
+- **Lobby Ready-Up Rules Card:** Displays the current lobby rules (Game Type, Life Gauge, Time Limit, and Match Point) on the lobby ready-up screen before entering character select so players know the exact match settings ahead of time.
+- **Max Ping lobby filter:** Added a **Max Ping** option (`Off`, `50 ms`, `100 ms`, `150 ms`, `200 ms`) when creating a DOA ONLINE lobby, placed side-by-side with the lobby flag. Players whose ping to the lobby creator exceeds the chosen limit are blocked from joining and shown a clear notice explaining why.
+
+### Changed
+- **Spectator HUD camera toggle remapped:** Toggling the spectator camera HUD icon now uses the **Kick** button (**B** on Xbox controllers) instead of **Back**, so it no longer opens and closes the chat box at the same time.
+- **ESC menu layout & readability:**
+  - Placed **Show FPS overlay** next to **Frame Rate**, renamed **Render Scale** to **Resolution (Render Scale)** with an **Internal** label, and moved **Overlays** and **Discord** into the **Extras** tab (with Discord under Physics).
+  - Added **Check for Updates** (showing your currently installed version) to the top of the **Game** tab and moved the start-up update notice toggle into **Start-up** (while keeping the Online tab copies).
+  - Reordered the tab bar to place **Photo** between **Friends** and **Achievements**, increased the fullscreen ESC menu font size for better readability, and made the **Online chat** settings (including **Always hide**) always visible in the **Online** tab.
+- **Online Simple Frame Data HUD:** Moved the Simple-mode live frame data display closer to the bottom-center of the screen during online fights so it is easier to read mid-match.
+
+### Fixed
+- **Missing fighter reflections on select stages:** Restored fighter reflections on **Experimental Playground**, **Savannah Safari**, and **Gambler's Paradise** in matchups where the original console version skipped them.
+- **Online lobby costume mismatches:** Disabled local costume set filtering during shared DOA ONLINE lobby character select so both players stay in sync and load the same costume.
+- **Online rollback reliability:** Fixed cases where a mid-round rollback load issue could leave following rounds stuck in lockstep or trigger false savestate mismatches with audio threads.
+
+### Improved
+- **Performance:** Rebuilt Windows and Linux performance optimization profiles (PGO) for `0.4.45`.
+
 ## 0.4.44 (2026-12-22)
 
 ### Fixed
