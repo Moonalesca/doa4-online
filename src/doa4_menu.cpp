@@ -2531,13 +2531,6 @@ void MenuDialog::DrawExtrasTab() {
     ImGui::Spacing();
   }
 
-  if (ImGui::CollapsingHeader("Discord", ImGuiTreeNodeFlags_DefaultOpen)) {
-    ImGui::PushID("discord");
-    DrawDiscordSettings();
-    ImGui::PopID();
-    ImGui::Spacing();
-  }
-
   if (ImGui::CollapsingHeader("Unlocks", ImGuiTreeNodeFlags_DefaultOpen)) {
     const std::optional<uint32_t> profile =
         host_.guest ? unlocks::FindProfile(*host_.guest) : std::nullopt;
@@ -2707,6 +2700,13 @@ void MenuDialog::DrawExtrasTab() {
     ImGui::EndDisabled();
     // After EndDisabled, so the tooltip is drawn at full strength (EndDisabled keeps the last item, the slider).
     ImGui::SetItemTooltip("Breast movement. 18 is the default amount of physics in retail DOA4.");
+    ImGui::Spacing();
+  }
+
+  if (ImGui::CollapsingHeader("Discord", ImGuiTreeNodeFlags_DefaultOpen)) {
+    ImGui::PushID("discord");
+    DrawDiscordSettings();
+    ImGui::PopID();
     ImGui::Spacing();
   }
 
@@ -3508,6 +3508,20 @@ void MenuDialog::DrawGameTab() {
   // render scale and a speakers choice are pending (ImGui's ID-conflict highlight). Wrapping at the call keeps every return
   // path of a section balanced.
   if (ImGui::CollapsingHeader("General", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (host_.online.state) {
+      const online_view::In in = host_.online.state(false);
+      const online_view::View view = online_view::Describe(in);
+      ImGui::SeparatorText("Updates");
+      ImGui::PushID("game_updates");
+      OnlineTab::DrawUpdateControls(
+          host_.online, in, view,
+          [this](std::string_view name, std::string_view value, bool quote) {
+            return SaveThenSet(name, value, quote);
+          },
+          {}, [this] { Restart(online_view::Control::kUpdateRestart); },
+          host_.extras ? UnsavedUnlocksWarning(*host_.extras) : nullptr, /*show_release_notes=*/false);
+      ImGui::PopID();
+    }
     ImGui::SeparatorText("Language");
     ImGui::PushID("language");
     DrawLanguageSettings();

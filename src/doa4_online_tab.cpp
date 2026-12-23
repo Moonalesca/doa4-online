@@ -375,6 +375,16 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
 
   ImGui::SeparatorText("About");
   ImGui::TextWrapped("%s", view.version_line.c_str());
+  DrawUpdateControls(host, in, view, save_then_set, open_release_notes, restart, restart_warning,
+                     /*show_release_notes=*/true);
+  if (open_logs && ImGui::Button("Open session logs")) open_logs();
+}
+
+void OnlineTab::DrawUpdateControls(const OnlineHost& host, const online_view::In& in, const online_view::View& view,
+                                   const std::function<bool(std::string_view, std::string_view, bool)>& save_then_set,
+                                   const std::function<void()>& open_release_notes,
+                                   const std::function<void()>& restart, const char* restart_warning,
+                                   bool show_release_notes) {
   // Check for Updates (plan 1b Task 4; DOA2U DrawUpdateButton, doa2u_ui.cpp 433-454): disabled while online and while a
   // check runs (the view decides); the app starts the check on its own thread and its message shows below.
   // RecompLauncher (issue #27): the launcher's line, unwrapped, in the button's place (the view decides).
@@ -390,12 +400,14 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
     ImGui::SameLine();
     if (ImGui::Button("Restart game")) restart();
   }
-  // Read release notes (menu-width and release-notes design): disabled during an online session, as Check for Updates
-  // is (the view decides), and drawn disabled without a callback, so the row WidestRow measures is always the one drawn.
-  ImGui::SameLine();
-  ImGui::BeginDisabled(!view.release_notes_enabled || !open_release_notes);
-  if (ImGui::Button(kReleaseNotesLabel) && open_release_notes) open_release_notes();
-  ImGui::EndDisabled();
+  if (show_release_notes) {
+    // Read release notes (menu-width and release-notes design): disabled during an online session, as Check for Updates
+    // is (the view decides), and drawn disabled without a callback, so the row WidestRow measures is always the one drawn.
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!view.release_notes_enabled || !open_release_notes);
+    if (ImGui::Button(kReleaseNotesLabel) && open_release_notes) open_release_notes();
+    ImGui::EndDisabled();
+  }
   if (!view.update_note.empty()) {
     ImGui::SameLine();
     ImGui::TextDisabled("%s", view.update_note.c_str());
@@ -421,7 +433,6 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
     }
     ImGui::PopID();
   }
-  if (open_logs && ImGui::Button("Open session logs")) open_logs();
 }
 
 float OnlineTab::WidestRow(const online_view::In& in, const online_view::View& view, const char* restart_warning) {

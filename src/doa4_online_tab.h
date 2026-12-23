@@ -42,6 +42,13 @@ class OnlineTab {
             const std::function<bool(std::string_view, std::string_view, bool)>& save_then_set,
             const std::function<void()>& open_logs, const std::function<void()>& open_release_notes,
             const std::function<void()>& restart, const char* restart_warning);
+  // Draws Check for Updates, optional Restart game / Read release notes, live updater message, and the
+  // start-up update notice checkbox. Shared by both the Online tab and the top of the Game tab.
+  static void DrawUpdateControls(const OnlineHost& host, const online_view::In& in, const online_view::View& view,
+                                 const std::function<bool(std::string_view, std::string_view, bool)>& save_then_set,
+                                 const std::function<void()>& open_release_notes,
+                                 const std::function<void()>& restart, const char* restart_warning,
+                                 bool show_release_notes);
   // The widest row Draw draws without wrapping for this state (Task 12 fix round 2; the menu's minimum width), measured
   // with the font in use.
   static float WidestRow(const online_view::In& in, const online_view::View& view, const char* restart_warning);
