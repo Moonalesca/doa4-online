@@ -315,61 +315,59 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
     if (ok && host.shown_changed) host.shown_changed();
   }
 
-  if (rpo::live::NameFieldShown(rpo::live::Started())) {
-    ImGui::SeparatorText("Online chat");
-    const bool always_hide = rex::cvar::Query<bool>("doa4_chat_always_hide");
-    const bool always_show = !always_hide && rex::cvar::Query<bool>("doa4_chat_always_show");
-    const int chat_mode = always_hide ? 2 : (always_show ? 1 : 0);
-    auto set_chat_mode = [&](bool show_val, bool hide_val) {
-      const char* sv = show_val ? "true" : "false";
-      const char* hv = hide_val ? "true" : "false";
-      if (in.in_session) {
-        rex::cvar::SetFlagByName("doa4_chat_always_show", sv);
-        rex::cvar::SetFlagByName("doa4_chat_always_hide", hv);
-      } else {
-        save_then_set("doa4_chat_always_show", sv, false);
-        save_then_set("doa4_chat_always_hide", hv, false);
-      }
-    };
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(kChatDisplayLabel);
-    ImGui::SameLine();
-    if (ImGui::RadioButton("Auto##chat_mode", chat_mode == 0) && chat_mode != 0) {
-      set_chat_mode(false, false);
+  ImGui::SeparatorText("Online chat");
+  const bool always_hide = rex::cvar::Query<bool>("doa4_chat_always_hide");
+  const bool always_show = !always_hide && rex::cvar::Query<bool>("doa4_chat_always_show");
+  const int chat_mode = always_hide ? 2 : (always_show ? 1 : 0);
+  auto set_chat_mode = [&](bool show_val, bool hide_val) {
+    const char* sv = show_val ? "true" : "false";
+    const char* hv = hide_val ? "true" : "false";
+    if (in.in_session) {
+      rex::cvar::SetFlagByName("doa4_chat_always_show", sv);
+      rex::cvar::SetFlagByName("doa4_chat_always_hide", hv);
+    } else {
+      save_then_set("doa4_chat_always_show", sv, false);
+      save_then_set("doa4_chat_always_hide", hv, false);
     }
-    ImGui::SameLine();
-    if (ImGui::RadioButton("Always show##chat_mode", chat_mode == 1) && chat_mode != 1) {
-      set_chat_mode(true, false);
+  };
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted(kChatDisplayLabel);
+  ImGui::SameLine();
+  if (ImGui::RadioButton("Auto##chat_mode", chat_mode == 0) && chat_mode != 0) {
+    set_chat_mode(false, false);
+  }
+  ImGui::SameLine();
+  if (ImGui::RadioButton("Always show##chat_mode", chat_mode == 1) && chat_mode != 1) {
+    set_chat_mode(true, false);
+  }
+  ImGui::SameLine();
+  if (ImGui::RadioButton("Always hide##chat_mode", chat_mode == 2) && chat_mode != 2) {
+    set_chat_mode(false, true);
+  }
+  ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+  ImGui::TextWrapped(
+      "Auto shows brief opponent pop-ups during matches and fades while spectating. Press Back to toggle chat.");
+  ImGui::PopStyleColor();
+  const online_chat::ChatPosition pos =
+      online_chat::ParseChatPosition(rex::cvar::Query<std::string>("doa4_chat_position"));
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted(kChatPositionLabel);
+  ImGui::SameLine();
+  if (ImGui::RadioButton("Left##chat_pos", pos == online_chat::ChatPosition::kLeft) &&
+      pos != online_chat::ChatPosition::kLeft) {
+    if (in.in_session) {
+      rex::cvar::SetFlagByName("doa4_chat_position", "left");
+    } else {
+      save_then_set("doa4_chat_position", "left", true);
     }
-    ImGui::SameLine();
-    if (ImGui::RadioButton("Always hide##chat_mode", chat_mode == 2) && chat_mode != 2) {
-      set_chat_mode(false, true);
-    }
-    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-    ImGui::TextWrapped(
-        "Auto shows brief opponent pop-ups during matches and fades while spectating. Press Back to toggle chat.");
-    ImGui::PopStyleColor();
-    const online_chat::ChatPosition pos =
-        online_chat::ParseChatPosition(rex::cvar::Query<std::string>("doa4_chat_position"));
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(kChatPositionLabel);
-    ImGui::SameLine();
-    if (ImGui::RadioButton("Left##chat_pos", pos == online_chat::ChatPosition::kLeft) &&
-        pos != online_chat::ChatPosition::kLeft) {
-      if (in.in_session) {
-        rex::cvar::SetFlagByName("doa4_chat_position", "left");
-      } else {
-        save_then_set("doa4_chat_position", "left", true);
-      }
-    }
-    ImGui::SameLine();
-    if (ImGui::RadioButton("Right##chat_pos", pos == online_chat::ChatPosition::kRight) &&
-        pos != online_chat::ChatPosition::kRight) {
-      if (in.in_session) {
-        rex::cvar::SetFlagByName("doa4_chat_position", "right");
-      } else {
-        save_then_set("doa4_chat_position", "right", true);
-      }
+  }
+  ImGui::SameLine();
+  if (ImGui::RadioButton("Right##chat_pos", pos == online_chat::ChatPosition::kRight) &&
+      pos != online_chat::ChatPosition::kRight) {
+    if (in.in_session) {
+      rex::cvar::SetFlagByName("doa4_chat_position", "right");
+    } else {
+      save_then_set("doa4_chat_position", "right", true);
     }
   }
 
@@ -495,9 +493,9 @@ float OnlineTab::WidestRow(const online_view::In& in, const online_view::View& v
     }
     // F1 (plan Task 3): the LastMatchText line at its widest form (Auto can produce 10); the wrapped notes are not added
     w.push_back(text(rpo::delay::LastMatchText(10)));
-    w.push_back(row({text(kChatDisplayLabel), toggle("Auto"), toggle("Always show"), toggle("Always hide")}));
-    w.push_back(row({text(kChatPositionLabel), toggle("Left"), toggle("Right")}));
   }
+  w.push_back(row({text(kChatDisplayLabel), toggle("Auto"), toggle("Always show"), toggle("Always hide")}));
+  w.push_back(row({text(kChatPositionLabel), toggle("Left"), toggle("Right")}));
   // server limits Task 12: the "Restart now" button while Draw draws it (kRoomNowText is the wrapped rpo_line)
   if (rpo::live::RestartOffer()) w.push_back(button(rpo::live::kRestartNowLabel));
   if (view.show_rollback) {
