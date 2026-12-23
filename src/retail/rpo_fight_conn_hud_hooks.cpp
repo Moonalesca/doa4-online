@@ -50,7 +50,9 @@ constexpr uint32_t kCanvasDestHAddr = 0x8357D0D4u;  // (lis -31912, addi -12080)
 constexpr uint32_t kIsTagAddr = 0x8303683Au;        // lis -31997, +26682
 constexpr uint32_t kHudFadeAddr = 0x8309A2A8u + 20u;  // kPosition + 20: multiplied onto draw+16 alpha in sub_823BB568
 constexpr uint32_t kPauseMenuStateAddr = 0x83033A7Bu;  // matches doa4::frame_data::kPauseMenuStateAddr (online pause menu)
-constexpr float kFightGamertagHeightVirt = 20.0f;
+constexpr float kFightGamertagHeightVirt = 27.0f;  // bottom-aligned text box height so icon cy aligns with glyph center (y=66.5)
+constexpr float kFightIconGapLeftVirt = 14.0f;     // extra breathing room past left player's tight grade suffix ("C-")
+constexpr float kFightIconGapRightVirt = 8.0f;     // clean symmetric gap before right player's gamertag
 
 thread_local bool t_in_fight_nameplates = false;
 thread_local bool t_capture_gamertag = false;
@@ -167,7 +169,7 @@ REX_HOOK_RAW(sub_823A8278) {
   anchor.anchor_y = anchor_y_canvas * sy;
   anchor.text_h = kFightGamertagHeightVirt;
   anchor.icon_size = hud::kDefaultVirtSize;
-  anchor.gap = hud::kDefaultIconGap;
+  anchor.gap = (side == hud::Side::kLeft) ? kFightIconGapLeftVirt : kFightIconGapRightVirt;
   anchor.visible = true;
   anchor.vert_align = hud::VertAlignFromFlags(t_call1_align);
   t_plates[t_plate_count++] = anchor;

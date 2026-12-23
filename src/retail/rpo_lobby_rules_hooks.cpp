@@ -255,12 +255,24 @@ void MaybeDrawLobbyRulesCard(PPCContext& ctx, uint8_t* base, float raw_alpha) {
 
   DrawText(ctx, base, sp, rounds_label_str, lay.rounds_label, color);
   for (size_t i = 0; i < lay.round_pip_count; ++i) {
-    DrawSprite(ctx, base, sp, lay.round_pips[i], color);
+    // Always draw the silver border ring first (0x000B0082), then overlay the blue light
+    // (0x000B0081) for active rounds — matching DOA4's native sub_824D2810 layering.
+    lr::SpritePlacement ring = lay.round_pips[i];
+    ring.sprite_id = lr::kRoundPipEmptySprite;
+    DrawSprite(ctx, base, sp, ring, color);
+    if (lay.round_pips[i].sprite_id == lr::kRoundPipFilledSprite) {
+      DrawSprite(ctx, base, sp, lay.round_pips[i], color);
+    }
   }
 
   DrawText(ctx, base, sp, life_label_str, lay.life_label, color);
   for (const lr::SpritePlacement& pip : lay.life_pips) {
-    DrawSprite(ctx, base, sp, pip, color);
+    lr::SpritePlacement frame = pip;
+    frame.sprite_id = lr::kLifePipEmptySprite;
+    DrawSprite(ctx, base, sp, frame, color);
+    if (pip.sprite_id == lr::kLifePipFilledSprite) {
+      DrawSprite(ctx, base, sp, pip, color);
+    }
   }
 
   DrawText(ctx, base, sp, time_label_str, lay.time_label, color);
