@@ -17,6 +17,8 @@
 #include "doa4_frame_data_runtime.h"
 #include "doa4_hitboxes.h"
 #include "doa4_ultrawide.h"
+#include "net/np_session.h"
+#include "retail/rpo_live.h"
 
 namespace doa4 {
 
@@ -599,13 +601,13 @@ void FrameDataOverlayDialog::OnDraw(ImGuiIO& io) {
                      true);
 
   if (mode == DisplayMode::kSimple) {
-    const float panel_w = std::min(258.0f * scale, rect.width * 0.36f);
-    const float panel_h = std::round(32.0f * scale);
-    const float y = bottom_y - panel_h;
-    DrawSimplePanel(draw, bold_font, reg_font, snap.fighters[0], 0, rect.x + margin_x, y, panel_w,
-                    panel_h, scale);
-    DrawSimplePanel(draw, bold_font, reg_font, snap.fighters[1], 1,
-                    rect.x + rect.width - margin_x - panel_w, y, panel_w, panel_h, scale);
+    const bool online = doa4::rpo::live::Online() || doa4::np::Online();
+    const SimplePanelLayout lay =
+        ComputeSimplePanelLayout(rect.x, rect.y, rect.width, rect.height, scale, snap.in_sparring, online);
+    DrawSimplePanel(draw, bold_font, reg_font, snap.fighters[0], 0, lay.p1_x, lay.y, lay.panel_w,
+                    lay.panel_h, scale);
+    DrawSimplePanel(draw, bold_font, reg_font, snap.fighters[1], 1, lay.p2_x, lay.y, lay.panel_w,
+                    lay.panel_h, scale);
   } else {
     const float dist_w = std::min(82.0f * scale, rect.width * 0.10f);
     const float gap = 12.0f * scale;

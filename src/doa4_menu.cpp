@@ -1,4 +1,4 @@
-// In-game menu (Escape): Game, Controls, Photo, Extras, Online, Friends and Achievements tabs. See doa4_menu.h.
+// In-game menu (Escape): Game, Controls, Extras, Online, Friends, Photo and Achievements tabs. See doa4_menu.h.
 
 #include "doa4_menu.h"
 #include "doa4_ta_tag_all.h"
@@ -107,23 +107,67 @@ void DrawStarIcon(ImDrawList* draw, ImVec2 center, float outer_r, ImU32 fill) {
 
 void AddMenuFont(ImFontAtlas* atlas) {
   if (!atlas) return;
-  ImFontConfig config;
-  config.OversampleH = config.OversampleV = 1;
-  config.PixelSnapH = true;
-  config.SizePixels = display::kMenuLargeFontPx;  // ProggyClean's own size, 13 px
-  g_menu_font = atlas->AddFontDefault(&config);
-  // The SDK's Japanese merge (rexglue imgui_drawer.cpp), at this font's size: paths and names can hold Japanese.
-  const char* jp_font_path = "C:\\Windows\\Fonts\\msgothic.ttc";
+  static constexpr const char* kCandidates[] = {
+#if defined(_WIN32)
+      "C:\\Windows\\Fonts\\segoeui.ttf",
+      "C:\\Windows\\Fonts\\arial.ttf",
+      "C:\\Windows\\Fonts\\calibri.ttf",
+#else
+      "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+      "/usr/share/fonts/TTF/DejaVuSans.ttf",
+#endif
+  };
   std::error_code ec;
-  if (g_menu_font && std::filesystem::exists(jp_font_path, ec)) {
-    ImFontConfig jp;
-    jp.MergeMode = true;
-    jp.OversampleH = jp.OversampleV = 1;
-    jp.PixelSnapH = true;
-    jp.FontNo = 0;
-    atlas->AddFontFromFileTTF(jp_font_path, display::kMenuLargeFontPx, &jp, atlas->GetGlyphRangesJapanese());
+  const char* loaded_path = nullptr;
+  for (const char* path : kCandidates) {
+    if (!std::filesystem::exists(path, ec)) continue;
+    ImFontConfig cfg;
+    cfg.OversampleH = 2;
+    cfg.OversampleV = 2;
+    cfg.PixelSnapH = true;
+    g_menu_font = atlas->AddFontFromFileTTF(path, display::kMenuLargeFontPx, &cfg, atlas->GetGlyphRangesDefault());
+    if (g_menu_font) {
+      loaded_path = path;
+      break;
+    }
   }
-  REXLOG_INFO("[doa4][menu] menu font: {}", g_menu_font ? "ProggyClean 13 px" : "none (the default font, scaled)");
+  if (!g_menu_font) {
+    ImFontConfig config;
+    config.OversampleH = config.OversampleV = 1;
+    config.PixelSnapH = true;
+    config.SizePixels = display::kMenuLargeFontPx;
+    g_menu_font = atlas->AddFontDefault(&config);
+  }
+  // Japanese fallback merge at the fullscreen font's size: paths and names can hold Japanese.
+  if (g_menu_font) {
+#if defined(_WIN32)
+    static constexpr const char* kJpCandidates[] = {
+        "C:\\Windows\\Fonts\\msgothic.ttc",
+        "C:\\Windows\\Fonts\\meiryo.ttc",
+    };
+#else
+    static constexpr const char* kJpCandidates[] = {
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    };
+#endif
+    for (const char* jp_path : kJpCandidates) {
+      if (!std::filesystem::exists(jp_path, ec)) continue;
+      ImFontConfig jp;
+      jp.MergeMode = true;
+      jp.OversampleH = 1;
+      jp.OversampleV = 1;
+      jp.PixelSnapH = true;
+      jp.FontNo = 0;
+      if (atlas->AddFontFromFileTTF(jp_path, display::kMenuLargeFontPx, &jp, atlas->GetGlyphRangesJapanese())) {
+        break;
+      }
+    }
+  }
+  REXLOG_INFO("[doa4][menu] menu font: {} ({:.0f} px)",
+              loaded_path ? loaded_path : (g_menu_font ? "ProggyClean" : "none (the default font, scaled)"),
+              display::kMenuLargeFontPx);
 }
 
 namespace {
@@ -1013,25 +1057,25 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
         }
         CancelCalibrationWizard();
       }
-      if (TabItem("Photo", 2, steer_focus)) {
-        DrawPhotoTab();
-        ImGui::EndTabItem();
-      }
-      if (TabItem("Extras", 3, steer_focus)) {
+      if (TabItem("Extras", 2, steer_focus)) {
         DrawExtrasTab();
         ImGui::EndTabItem();
       }
-      if (TabItem("Online", 4, steer_focus)) {
+      if (TabItem("Online", 3, steer_focus)) {
         DrawOnlineTab();
         ImGui::EndTabItem();
       }
       const char* friends_tab_label =
           !friends_view.tab_label.empty() ? friends_view.tab_label.c_str() : "Friends###friends_tab";
-      if (TabItem(friends_tab_label, 5, steer_focus)) {
+      if (TabItem(friends_tab_label, 4, steer_focus)) {
         DrawFriendsTab(friends_in, friends_view);
         ImGui::EndTabItem();
       } else {
         friends_tab_.ResetTransient();
+      }
+      if (TabItem("Photo", 5, steer_focus)) {
+        DrawPhotoTab();
+        ImGui::EndTabItem();
       }
       if (TabItem("Achievements", 6, steer_focus)) {
         DrawAchievementsTab();
@@ -1179,11 +1223,11 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
   }
   w.push_back(toggle("VSync"));
   w.push_back(row({text(kOutputSizeLabel), display::MenuPx(kOutputSizeComboWidth, ImGui::GetFontSize())}));
-  w.push_back(toggle(ShowFpsLabel()));
+  w.push_back(row({display::MenuPx(kRenderScaleComboWidth, ImGui::GetFontSize()), text("Internal")}));
+  w.push_back(row({display::MenuPx(kFrameRateComboWidth, ImGui::GetFontSize()), toggle(ShowFpsLabel())}) +
+              display::MenuPx(14.0f, ImGui::GetFontSize()));
   w.push_back(row({toggle("Show hitboxes / hurtboxes (F10)"), text(FrameDataLabel()),
                    display::MenuPx(140.0f, ImGui::GetFontSize()), toggle("3D fighter tint")}));
-  w.push_back(display::MenuPx(kRenderScaleComboWidth, ImGui::GetFontSize()));
-  w.push_back(display::MenuPx(kFrameRateComboWidth, ImGui::GetFontSize()));
   w.push_back(text("Turn VSync off above for 120+ FPS (active in offline fights)."));
   w.push_back(text(fmt::format("Applies after a restart (running at x{}).", graphics::kRenderScales.size())));
   w.push_back(button("Restart now"));
@@ -1331,8 +1375,8 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
   // Achievements tab header and tab bar itself so all 7 tabs fit cleanly.
   {
     w.push_back(row({text("999 / 999 unlocked"), text("1000G / 1000G")}));
-    w.push_back(row({button("Game"), button("Controls"), button("Photo"), button("Extras"), button("Online"),
-                     button("Friends (99)"), button("Achievements")}));
+    w.push_back(row({button("Game"), button("Controls"), button("Extras"), button("Online"), button("Friends (99)"),
+                     button("Photo"), button("Achievements")}));
   }
   const float star_button_w = button(kStarGitHubLabel) + ImGui::GetFontSize() + st.ItemInnerSpacing.x;
   w.push_back(row({button(CloseLabel()), star_button_w}));  // footer bar under every tab
@@ -1341,19 +1385,12 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
   return widest;
 }
 
-// The Game tab's first part: display mode, Show FPS, render scale, anti-aliasing, texture filtering, performance.
+// The Game tab's first part: display mode, resolution (render scale), aspect ratio, frame rate + Show FPS, anti-aliasing, texture filtering, performance.
 void MenuDialog::DrawVideoSettings() {
   ImGui::SeparatorText("Display mode");
   DrawDisplayRows();
 
-  bool show_fps = rex::cvar::Query<bool>("doa4_show_fps");
-  if (ImGui::Checkbox((ShowFpsLabel() + "###show_fps").c_str(), &show_fps)) {
-    if (SetPresentationSetting("doa4_show_fps", show_fps ? "true" : "false", false) && host_.online.shown_changed) {
-      host_.online.shown_changed();
-    }
-  }
-
-  ImGui::SeparatorText("Render scale");
+  ImGui::SeparatorText("Resolution (Render Scale)");
   int& saved_scale = *host_.saved_scale;
   const int clamped_scale = std::clamp(saved_scale, 1, int(graphics::kRenderScales.size()));
   ImGui::SetNextItemWidth(display::MenuPx(kRenderScaleComboWidth, ImGui::GetFontSize()));
@@ -1376,6 +1413,9 @@ void MenuDialog::DrawVideoSettings() {
     }
     ImGui::EndCombo();
   }
+  ImGui::SameLine();
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextDisabled("Internal");
   if (saved_scale != host_.running_scale) {
     ImGui::TextColored(kNoteColor, "Applies after a restart (running at x%d).",
                        host_.running_scale);
@@ -1395,6 +1435,14 @@ void MenuDialog::DrawVideoSettings() {
   DrawAspectSettings();
 
   ImGui::SeparatorText("Frame rate");
+  const auto draw_show_fps = [&]() {
+    bool show_fps = rex::cvar::Query<bool>("doa4_show_fps");
+    if (ImGui::Checkbox((ShowFpsLabel() + "###show_fps").c_str(), &show_fps)) {
+      if (SetPresentationSetting("doa4_show_fps", show_fps ? "true" : "false", false) && host_.online.shown_changed) {
+        host_.online.shown_changed();
+      }
+    }
+  };
   if (host_.saved_frame_rate) {
     int& saved_fps = *host_.saved_frame_rate;
     const int cur_idx = graphics::FrameRateIndex(saved_fps);
@@ -1417,6 +1465,8 @@ void MenuDialog::DrawVideoSettings() {
       ImGui::EndCombo();
     }
     ImGui::PopID();
+    ImGui::SameLine(0.0f, display::MenuPx(14.0f, ImGui::GetFontSize()));
+    draw_show_fps();
     if (saved_fps != 60 && rex::cvar::Query<bool>("present_vsync")) {
       ImGui::TextColored(kNoteColor, "Turn VSync off above for 120+ FPS (active in offline fights).");
     } else if (saved_fps != 60) {
@@ -1437,6 +1487,8 @@ void MenuDialog::DrawVideoSettings() {
         ImGui::TextColored(kErrorColor, "%s", warning);
       }
     }
+  } else {
+    draw_show_fps();
   }
 
   ImGui::SeparatorText("Anti-aliasing");
@@ -2472,6 +2524,20 @@ void MenuDialog::DrawExtrasTab() {
     }
   }
 
+  if (ImGui::CollapsingHeader("Overlays", ImGuiTreeNodeFlags_DefaultOpen)) {
+    ImGui::PushID("overlays");
+    DrawOverlaySettings();
+    ImGui::PopID();
+    ImGui::Spacing();
+  }
+
+  if (ImGui::CollapsingHeader("Discord", ImGuiTreeNodeFlags_DefaultOpen)) {
+    ImGui::PushID("discord");
+    DrawDiscordSettings();
+    ImGui::PopID();
+    ImGui::Spacing();
+  }
+
   if (ImGui::CollapsingHeader("Unlocks", ImGuiTreeNodeFlags_DefaultOpen)) {
     const std::optional<uint32_t> profile =
         host_.guest ? unlocks::FindProfile(*host_.guest) : std::nullopt;
@@ -3450,20 +3516,12 @@ void MenuDialog::DrawGameTab() {
     ImGui::PushID("intro");
     DrawIntroSettings();
     ImGui::PopID();
-    ImGui::SeparatorText("Discord");
-    ImGui::PushID("discord");
-    DrawDiscordSettings();
-    ImGui::PopID();
     if (!rpo::live::NameFieldShown(rpo::live::Started())) {
       ImGui::SeparatorText("Player name");
       ImGui::PushID("player_name");
       DrawPlayerNameSettings();
       ImGui::PopID();
     }
-    ImGui::SeparatorText("Overlays");
-    ImGui::PushID("overlays");
-    DrawOverlaySettings();
-    ImGui::PopID();
     ImGui::Spacing();
   }
   if (ImGui::CollapsingHeader("Audio", ImGuiTreeNodeFlags_DefaultOpen)) {

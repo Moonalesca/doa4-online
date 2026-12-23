@@ -56,10 +56,9 @@ typedef unsigned int ImGuiID;  // imgui.h's own typedef, repeated (identical): t
 
 namespace doa4 {
 
-// The Esc menu's font (the user, 2026-11-11: text "a few sizes larger"): ImGui's built-in ProggyClean at 13 px, made for that
-// size, with the SDK's Japanese merge, added to the atlas from the app's OnConfigureFonts. The SDK's own font is ProggyTiny
-// at 10 px, and its renderer bakes each font at one size only (no ImGuiBackendFlags_RendererHasTextures), so scaling it
-// would draw soft glyphs (review 1, I2). Without this font the menu falls back to the scaled default.
+// The Esc menu's fullscreen font: baked at display::kMenuLargeFontPx (16 px) using a crisp system sans-serif TrueType
+// font (or ProggyClean fallback) with Japanese fallback merge, added to the atlas from OnConfigureFonts. The SDK's own
+// windowed font stays 10 px. Without this font the menu falls back to the scaled default.
 void AddMenuFont(ImFontAtlas* atlas);
 
 // Whether this platform has exclusive fullscreen (DXGI, Win32 only: the Game tab's Exclusive radio exists only there). The
@@ -374,7 +373,7 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
 
   MenuHost host_;
   rex::ScopeGuard event_listener_guard_;
-  // Hotkeys Task 8 (pad driving; UI thread). The menu's tabs: Game, Controls, Photo, Extras, Online, Friends, Achievements.
+  // Hotkeys Task 8 (pad driving; UI thread). The menu's tabs: Game, Controls, Extras, Online, Friends, Photo, Achievements.
   static constexpr int kTabCount = 7;
   std::optional<int> drive_slot_;                  // the pad that drives this opening (A2), once known
   std::array<pad_menu::PadSample, 4> claim_last_{};  // before a pad drives: each slot's last sample

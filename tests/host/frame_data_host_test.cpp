@@ -892,6 +892,29 @@ void TestRollbackRewindAndResim() {
   CHECK(tr.Snapshot().fighters[1].advantage == +5);
 }
 
+void TestSimplePanelLayoutOnlineCenteredVsOfflineCorners() {
+  // 1280x720 (scale 1.0): offline stays in bottom corners (x=32 and x=990).
+  const SimplePanelLayout offline = ComputeSimplePanelLayout(0.0f, 0.0f, 1280.0f, 720.0f, 1.0f, false, false);
+  CHECK(std::fabs(offline.panel_w - 258.0f) < 0.01f);
+  CHECK(std::fabs(offline.panel_h - 32.0f) < 0.01f);
+  CHECK(std::fabs(offline.p1_x - 32.0f) < 0.01f);
+  CHECK(std::fabs(offline.p2_x - 990.0f) < 0.01f);
+
+  // Online Simple mode moves both panels symmetrically inward toward screen center (640 +/- 14).
+  const SimplePanelLayout online = ComputeSimplePanelLayout(0.0f, 0.0f, 1280.0f, 720.0f, 1.0f, false, true);
+  CHECK(online.p1_x > offline.p1_x + 300.0f);
+  CHECK(online.p2_x < offline.p2_x - 300.0f);
+  CHECK(std::fabs((online.p1_x + online.panel_w) - 626.0f) < 0.01f);
+  CHECK(std::fabs(online.p2_x - 654.0f) < 0.01f);
+  CHECK(online.y < offline.y);  // lifted slightly from extreme bottom edge
+
+  // Sparring stays in corners lifted above the native command bar even if online flag were set.
+  const SimplePanelLayout sparring = ComputeSimplePanelLayout(0.0f, 0.0f, 1280.0f, 720.0f, 1.0f, true, true);
+  CHECK(std::fabs(sparring.p1_x - 32.0f) < 0.01f);
+  CHECK(std::fabs(sparring.p2_x - 990.0f) < 0.01f);
+  CHECK(sparring.y < online.y);
+}
+
 }  // namespace
 
 int main() {
@@ -906,6 +929,7 @@ int main() {
   TestThrowAndHoldTracking();
   TestPauseFreezeAndRoundReset();
   TestRollbackRewindAndResim();
+  TestSimplePanelLayoutOnlineCenteredVsOfflineCorners();
 
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

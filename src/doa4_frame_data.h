@@ -302,6 +302,20 @@ const char* OutcomeText(Outcome outcome, bool compact);
 const char* ActionStateText(FighterActionState state);
 const char* PostureText(Posture posture);
 
+struct SimplePanelLayout {
+  float p1_x = 0.0f;
+  float p2_x = 0.0f;
+  float y = 0.0f;
+  float panel_w = 0.0f;
+  float panel_h = 0.0f;
+};
+
+// Computes Simple-mode P1/P2 HUD strip geometry inside the active game viewport.
+// Online fights place both strips symmetrically closer to the bottom-center of the screen;
+// offline & Sparring keep the classic bottom-corner placement (lifted in Sparring above the command bar).
+SimplePanelLayout ComputeSimplePanelLayout(float rect_x, float rect_y, float rect_w, float rect_h,
+                                           float scale, bool in_sparring, bool online);
+
 RawTick ReadRawTick(const GuestBytes& guest);
 
 class Tracker {

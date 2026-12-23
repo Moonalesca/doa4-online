@@ -920,4 +920,24 @@ void Tracker::StepCore(const RawTick& tick) {
   }
 }
 
+SimplePanelLayout ComputeSimplePanelLayout(float rect_x, float rect_y, float rect_w, float rect_h,
+                                           float scale, bool in_sparring, bool online) {
+  const float margin_x = rect_w * 0.025f;
+  const float panel_w = std::min(258.0f * scale, rect_w * 0.36f);
+  const float panel_h = std::round(32.0f * scale);
+  const float bottom_frac = in_sparring ? 0.135f : (online ? 0.045f : 0.025f);
+  const float bottom_y = rect_y + rect_h - rect_h * bottom_frac;
+  const float y = bottom_y - panel_h;
+
+  float p1_x = rect_x + margin_x;
+  float p2_x = rect_x + rect_w - margin_x - panel_w;
+  if (online && !in_sparring) {
+    const float cx = rect_x + rect_w * 0.5f;
+    const float center_gap = 28.0f * scale;
+    p1_x = std::max(rect_x + margin_x, cx - center_gap * 0.5f - panel_w);
+    p2_x = std::min(rect_x + rect_w - margin_x - panel_w, cx + center_gap * 0.5f);
+  }
+  return SimplePanelLayout{p1_x, p2_x, y, panel_w, panel_h};
+}
+
 }  // namespace doa4::frame_data
