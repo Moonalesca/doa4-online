@@ -376,15 +376,35 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
   ImGui::SeparatorText("About");
   ImGui::TextWrapped("%s", view.version_line.c_str());
   DrawUpdateControls(host, in, view, save_then_set, open_release_notes, restart, restart_warning,
-                     /*show_release_notes=*/true);
+                     /*show_release_notes=*/true, /*show_notice_checkbox=*/true, /*show_inline_version=*/false);
   if (open_logs && ImGui::Button("Open session logs")) open_logs();
+}
+
+void OnlineTab::DrawUpdateNoticeCheckbox(
+    const online_view::In& in, const online_view::View& view,
+    const std::function<bool(std::string_view, std::string_view, bool)>& save_then_set) {
+  // The start-up update notice (Task 15, doa4_update_notice.h): read at the next start. Its own ID scope. In a session
+  // only in memory, as the match box above.
+  // Not drawn under RecompLauncher (issue #27): no notice is ever shown there, so the toggle would do nothing.
+  if (!view.show_notice_toggle) return;
+  ImGui::PushID("update_notice");
+  bool notice = rex::cvar::Query<bool>("doa4_update_notice");
+  if (ImGui::Checkbox(kNoticeLabel, &notice)) {
+    const char* value = notice ? "true" : "false";
+    if (in.in_session) {
+      rex::cvar::SetFlagByName("doa4_update_notice", value);
+    } else {
+      save_then_set("doa4_update_notice", value, false);
+    }
+  }
+  ImGui::PopID();
 }
 
 void OnlineTab::DrawUpdateControls(const OnlineHost& host, const online_view::In& in, const online_view::View& view,
                                    const std::function<bool(std::string_view, std::string_view, bool)>& save_then_set,
                                    const std::function<void()>& open_release_notes,
                                    const std::function<void()>& restart, const char* restart_warning,
-                                   bool show_release_notes) {
+                                   bool show_release_notes, bool show_notice_checkbox, bool show_inline_version) {
   // Check for Updates (plan 1b Task 4; DOA2U DrawUpdateButton, doa2u_ui.cpp 433-454): disabled while online and while a
   // check runs (the view decides); the app starts the check on its own thread and its message shows below.
   // RecompLauncher (issue #27): the launcher's line, unwrapped, in the button's place (the view decides).
@@ -395,6 +415,17 @@ void OnlineTab::DrawUpdateControls(const OnlineHost& host, const online_view::In
   } else {
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(view.update_line.c_str());
+  }
+  if (show_inline_version && !in.release.empty()) {
+    std::string_view ver(in.release);
+    if (ver.rfind("alpha-v", 0) == 0) {
+      ver.remove_prefix(7);
+    } else if (!ver.empty() && (ver.front() == 'v' || ver.front() == 'V')) {
+      ver.remove_prefix(1);
+    }
+    ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("Installed: %.*s", static_cast<int>(ver.size()), ver.data());
   }
   if (view.show_restart && restart) {
     ImGui::SameLine();
@@ -417,21 +448,8 @@ void OnlineTab::DrawUpdateControls(const OnlineHost& host, const online_view::In
     if (const std::string msg = updater::Message(); !msg.empty()) ImGui::TextWrapped("%s", msg.c_str());
   }
   if (view.show_restart && restart_warning) ImGui::TextColored(kErrorColor, "%s", restart_warning);
-  // The start-up update notice (Task 15, doa4_update_notice.h): read at the next start. Its own ID scope. In a session
-  // only in memory, as the match box above.
-  // Not drawn under RecompLauncher (issue #27): no notice is ever shown there, so the toggle would do nothing.
-  if (view.show_notice_toggle) {
-    ImGui::PushID("update_notice");
-    bool notice = rex::cvar::Query<bool>("doa4_update_notice");
-    if (ImGui::Checkbox(kNoticeLabel, &notice)) {
-      const char* value = notice ? "true" : "false";
-      if (in.in_session) {
-        rex::cvar::SetFlagByName("doa4_update_notice", value);
-      } else {
-        save_then_set("doa4_update_notice", value, false);
-      }
-    }
-    ImGui::PopID();
+  if (show_notice_checkbox) {
+    DrawUpdateNoticeCheckbox(in, view, save_then_set);
   }
 }
 

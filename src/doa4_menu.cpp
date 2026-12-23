@@ -3508,18 +3508,21 @@ void MenuDialog::DrawGameTab() {
   // render scale and a speakers choice are pending (ImGui's ID-conflict highlight). Wrapping at the call keeps every return
   // path of a section balanced.
   if (ImGui::CollapsingHeader("General", ImGuiTreeNodeFlags_DefaultOpen)) {
+    const auto save_fn = [this](std::string_view name, std::string_view value, bool quote) {
+      return SaveThenSet(name, value, quote);
+    };
+    std::optional<online_view::In> online_in;
+    std::optional<online_view::View> online_view_desc;
     if (host_.online.state) {
-      const online_view::In in = host_.online.state(false);
-      const online_view::View view = online_view::Describe(in);
+      online_in = host_.online.state(false);
+      online_view_desc = online_view::Describe(*online_in);
       ImGui::SeparatorText("Updates");
       ImGui::PushID("game_updates");
       OnlineTab::DrawUpdateControls(
-          host_.online, in, view,
-          [this](std::string_view name, std::string_view value, bool quote) {
-            return SaveThenSet(name, value, quote);
-          },
-          {}, [this] { Restart(online_view::Control::kUpdateRestart); },
-          host_.extras ? UnsavedUnlocksWarning(*host_.extras) : nullptr, /*show_release_notes=*/false);
+          host_.online, *online_in, *online_view_desc, save_fn, {},
+          [this] { Restart(online_view::Control::kUpdateRestart); },
+          host_.extras ? UnsavedUnlocksWarning(*host_.extras) : nullptr,
+          /*show_release_notes=*/false, /*show_notice_checkbox=*/false, /*show_inline_version=*/true);
       ImGui::PopID();
     }
     ImGui::SeparatorText("Language");
@@ -3529,6 +3532,9 @@ void MenuDialog::DrawGameTab() {
     ImGui::SeparatorText("Start-up");
     ImGui::PushID("intro");
     DrawIntroSettings();
+    if (online_in && online_view_desc) {
+      OnlineTab::DrawUpdateNoticeCheckbox(*online_in, *online_view_desc, save_fn);
+    }
     ImGui::PopID();
     if (!rpo::live::NameFieldShown(rpo::live::Started())) {
       ImGui::SeparatorText("Player name");
