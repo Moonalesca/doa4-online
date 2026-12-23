@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 
 namespace doa4::rpo::lobby_rules {
@@ -23,6 +24,10 @@ inline constexpr uint32_t kSaveSlotPtrAddr = 0x83035CC8u;        // u32: non-zer
 inline constexpr uint32_t kLangByteAddr = 0x82FCC7AFu;           // u8: active language index (0..7)
 inline constexpr uint32_t kCanvasVirtWAddr = 0x82C68CC4u;        // u32: active 2D virtual canvas width (sub_823BF868)
 inline constexpr uint32_t kCanvasVirtHAddr = 0x82C68CC8u;        // u32: active 2D virtual canvas height (sub_823BF868)
+inline constexpr uint32_t kUiScaleXAddr = 0x82C68CECu;           // f32: active 2D UI scale X (sub_82399CB0)
+inline constexpr uint32_t kUiScaleYAddr = 0x82C68CF0u;           // f32: active 2D UI scale Y (sub_82399CB0)
+inline constexpr uint32_t kLobbyTimerObjAddr = 0x82E6F690u;      // object passed in r3 to sub_824A68D0 (+28 = kLobbyActiveFlagAddr)
+inline constexpr uint32_t kWinStreakAddr = 0x833F45B4u;          // s16: crown-holder win streak drawn by sub_8239D4C8 at y=258
 
 // Localized section label pointer tables (8 x u32 UTF-16BE ptr, lang 0..7; r20 = 0x82F53BB8).
 inline constexpr uint32_t kLabelRoundsTableAddr = 0x82F575D8u;   // r20 + 14880 ("Match Point")
@@ -63,7 +68,8 @@ inline constexpr uint32_t kLifePipEmptySprite = 0x000B0084u;    // 36x26
 // 1280x720 virtual coordinate space used by sub_8239D4C8 and sub_824D2810.
 inline constexpr float kVirtualWidth = 1280.0f;
 inline constexpr float kVirtualHeight = 720.0f;
-inline constexpr float kMaxBottomY = 590.0f;  // < 82% of 720p, clear of NetOverlay ready bar at 88% (633.6px)
+inline constexpr float kCrownCenterX = 348.0f;  // 0x15C: exact horizontal center of crown holder nameplate & timer
+inline constexpr float kMaxBottomY = 590.0f;    // < 82% of 720p, clear of NetOverlay ready bar at 88% (633.6px)
 
 struct Rules {
   uint8_t game_mode = 0;      // 0..5 (Winner-Stays..Kumite)
@@ -127,7 +133,14 @@ bool ShouldDrawLobbyRules(bool online, bool in_room, bool lobby_active, bool dia
 // Returns a safe language table index in [0, 7] (0 when no profile is loaded; English=1 if byte >= 8).
 uint32_t ClampLanguageIndex(bool profile_loaded, uint8_t lang_byte);
 
-// Computes compact native card coordinates in 1280x720 virtual space, clear of sub_8239D4C8's counters and y = 590.
-RulesCardLayout ComputeRulesCardLayout(const Rules& rules);
+// Returns true when sub_8239D4C8 draws the native win/loss streak label at y = 258 (0x102) on the left side.
+bool IsWinStreakTextVisible(uint8_t game_mode, int16_t win_streak);
+
+// Computes compact native card coordinates in 1280x720 virtual space, centered under the crown holder on the left.
+RulesCardLayout ComputeRulesCardLayout(const Rules& rules, bool streak_text_visible = false);
+
+// Returns the shifted Y anchor (for sub_823934A0 at x = 348) for the lobby countdown timer when the left-side
+// rules card is active, or std::nullopt when the mode's native timer position (Tournament / Team) stays untouched.
+std::optional<int16_t> ComputeShiftedLobbyTimerY(uint8_t game_mode, bool streak_text_visible);
 
 }  // namespace doa4::rpo::lobby_rules

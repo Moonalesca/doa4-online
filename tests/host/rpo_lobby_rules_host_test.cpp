@@ -41,9 +41,11 @@ void CheckLayoutBounds(const lr::RulesCardLayout& lay, const char* label) {
   Check(std::abs(lay.top - (lay.panel_cy - lay.panel_h * 0.5f)) < 0.01f, "top matches cy - h/2");
   Check(std::abs(lay.bottom - (lay.panel_cy + lay.panel_h * 0.5f)) < 0.01f, "bottom matches cy + h/2");
   Check(lay.left >= 0.0f && lay.right <= lr::kVirtualWidth, "card horizontal bounds inside 1280");
-  Check(lay.top >= 0.0f && lay.bottom < lr::kMaxBottomY, "card bottom strictly above y = 590 (82% of 720p)");
-  Check(lay.left > 520.0f, "card clear of left-half sub_8239D4C8 WIN/LOSS counters (x <= 484)");
-  Check(lay.top > 200.0f, "card clear of top-center header and top-right badge (y = 120)");
+  Check(lay.top >= 150.0f && lay.bottom < lr::kMaxBottomY,
+        "card sits cleanly below crown holder nameplate (138) and above NetOverlay bar (590)");
+  Check(std::abs(lay.panel_cx - lr::kCrownCenterX) < 0.01f,
+        "card is centered directly under crown holder nameplate (x = 348)");
+  Check(lay.right < 620.0f, "card stays strictly on the left half clear of VS center (640)");
 
   auto inside_card_x = [&](float x) { return x >= lay.left && x <= lay.right; };
   auto inside_card_y = [&](float y) { return y >= lay.top && y <= lay.bottom; };
@@ -241,6 +243,37 @@ void TestComputeRulesCardLayout() {
           "last round pip right-aligns with life pips");
     Check(std::abs(single_lay.round_pips[2].cx - single_lay.life_pips[4].cx) < 0.01f,
           "round pips right-align with 5th life pip");
+  }
+
+  // Left-side streak & timer shifting clearance across modes.
+  {
+    Check(!lr::IsWinStreakTextVisible(0, 0), "winner-stays 0 wins hides streak text");
+    Check(lr::IsWinStreakTextVisible(0, 1), "winner-stays 1+ wins shows streak text");
+    Check(lr::IsWinStreakTextVisible(3, 0), "survival always shows streak text");
+    Check(lr::IsWinStreakTextVisible(5, 0), "kumite always shows streak text");
+    Check(!lr::IsWinStreakTextVisible(4, 3), "loser-stays streak is at bottom y=459, not y=258");
+
+    const auto ws_default = lr::ComputeRulesCardLayout(lr::DecodeRoomRules(MakeBlock(0, 0, 2, 2, 4)), false);
+    const auto ws_timer = lr::ComputeShiftedLobbyTimerY(0, false);
+    Check(ws_timer.has_value(), "winner-stays shifts timer below left rules card");
+    Check(ws_default.top >= 180.0f && (*ws_timer - 18) > static_cast<int>(ws_default.bottom),
+          "winner-stays default card clears crown/tag nameplate above and timer below");
+
+    const auto ws_streak = lr::ComputeRulesCardLayout(lr::DecodeRoomRules(MakeBlock(0, 0, 2, 2, 4)), true);
+    const auto ws_streak_timer = lr::ComputeShiftedLobbyTimerY(0, true);
+    Check(ws_streak_timer.has_value(), "winner-stays with streak shifts timer further down");
+    Check(ws_streak.top >= 285.0f, "streak-shifted card clears native win-streak text (y=242..276)");
+    Check((*ws_streak_timer - 18) > static_cast<int>(ws_streak.bottom) && (*ws_streak_timer + 45) < 590,
+          "streak-shifted timer clears card above and NetOverlay below");
+
+    const auto ls_card = lr::ComputeRulesCardLayout(lr::DecodeRoomRules(MakeBlock(4, 0, 2, 2, 4)), false);
+    const auto ls_timer = lr::ComputeShiftedLobbyTimerY(4, false);
+    Check(ls_timer.has_value(), "loser-stays shifts timer below card");
+    Check((*ls_timer - 18) > static_cast<int>(ls_card.bottom) && (*ls_timer + 45) < 445,
+          "loser-stays timer clears card above and bottom Losses text (y=459) below");
+
+    Check(!lr::ComputeShiftedLobbyTimerY(1, false).has_value(), "tournament leaves native timer untouched");
+    Check(!lr::ComputeShiftedLobbyTimerY(2, false).has_value(), "team battle leaves native timer untouched");
   }
 }
 

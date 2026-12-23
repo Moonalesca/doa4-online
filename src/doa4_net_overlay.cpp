@@ -59,65 +59,97 @@ static void DrawFightConnIcon(ImDrawList* dl, const rpo::fight_conn_hud::SlotIco
   const float cx = layout.center_x;
   const float cy = layout.center_y;
   const float s = layout.size;
-  const float outline_pad = std::max(1.0f, s * 0.06f);
-  constexpr ImU32 kOutline = IM_COL32(0, 0, 0, 215);
 
   if (slot.conn_type == hud::kConnWired) {
-    // Ethernet / RJ45 jack glyph: cool cyan/white with dark backing and outline for bright stages.
-    constexpr ImU32 kBack = IM_COL32(10, 18, 28, 175);
-    constexpr ImU32 kBorder = IM_COL32(100, 210, 255, 255);
-    constexpr ImU32 kPin = IM_COL32(232, 244, 255, 255);
-    const float w = s * 0.88f;
-    const float h = s * 0.78f;
-    const float x0 = cx - w * 0.5f;
-    const float y0 = cy - h * 0.5f;
-    const float x1 = cx + w * 0.5f;
-    const float y1 = cy + h * 0.5f;
-    const float rounding = std::max(1.5f, s * 0.10f);
-    const float stroke = std::max(1.3f, s * 0.085f);
+    // RJ45 Ethernet cable plug silhouette: solid black body with crisp white outer halo, white crystal
+    // window, dark contact pins, tapered boot, ribbed strain relief, and cable tail.
+    constexpr ImU32 kPlugBlack = IM_COL32(12, 14, 18, 255);
+    constexpr ImU32 kPlugWhite = IM_COL32(255, 255, 255, 245);
+    const float h = s * 1.12f;  // matches DOA4 player name cap height + outline
+    const float top = cy - h * 0.5f;
+    const auto y_at = [&](float t) { return top + t * h; };
+    const float halo = std::max(1.25f, h * 0.068f);
 
-    dl->AddRectFilled(ImVec2(x0 - outline_pad * 0.5f, y0 - outline_pad * 0.5f),
-                      ImVec2(x1 + outline_pad * 0.5f, y1 + outline_pad * 0.5f), kBack, rounding + outline_pad * 0.5f);
-    dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), kOutline, rounding, 0, stroke + outline_pad * 1.4f);
-    dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), kBorder, rounding, 0, stroke);
+    const auto draw_plug_silhouette = [&](float pad, ImU32 col) {
+      // 1. Top latch nub
+      const float nub_hw = h * 0.16f + pad;
+      dl->AddRectFilled(ImVec2(cx - nub_hw, y_at(0.00f) - pad), ImVec2(cx + nub_hw, y_at(0.08f) + pad * 0.5f), col,
+                        std::max(1.0f, h * 0.03f));
+      // 2. Rectangular crystal head
+      const float head_hw = h * 0.27f + pad;
+      dl->AddRectFilled(ImVec2(cx - head_hw, y_at(0.06f) - pad), ImVec2(cx + head_hw, y_at(0.35f) + pad * 0.5f), col,
+                        std::max(1.2f, h * 0.05f));
+      // 3. Molded tapered boot (wide rounded shoulders tapering to neck)
+      const float sh_hw = h * 0.32f + pad;
+      const float neck_hw = h * 0.20f + pad;
+      const ImVec2 boot[6] = {
+          ImVec2(cx - sh_hw, y_at(0.33f) - pad * 0.6f),
+          ImVec2(cx + sh_hw, y_at(0.33f) - pad * 0.6f),
+          ImVec2(cx + sh_hw, y_at(0.45f)),
+          ImVec2(cx + neck_hw, y_at(0.67f) + pad * 0.4f),
+          ImVec2(cx - neck_hw, y_at(0.67f) + pad * 0.4f),
+          ImVec2(cx - sh_hw, y_at(0.45f)),
+      };
+      dl->AddConvexPolyFilled(boot, 6, col);
+      // 4. Ribbed strain-relief collar
+      const float collar_hw = h * 0.175f + pad;
+      dl->AddRectFilled(ImVec2(cx - collar_hw, y_at(0.65f) - pad * 0.4f),
+                        ImVec2(cx + collar_hw, y_at(0.84f) + pad * 0.6f), col, std::max(1.0f, h * 0.04f));
+      // 5. Cable stem
+      const float stem_hw = h * 0.085f + pad;
+      dl->AddRectFilled(ImVec2(cx - stem_hw, y_at(0.81f)), ImVec2(cx + stem_hw, y_at(1.00f) + pad), col,
+                        std::max(1.0f, h * 0.04f));
+    };
 
-    // Top RJ45 locking-tab notch.
-    const float notch_w = w * 0.36f;
-    const float notch_h = h * 0.24f;
-    dl->AddRectFilled(ImVec2(cx - notch_w * 0.5f, y0), ImVec2(cx + notch_w * 0.5f, y0 + notch_h), kBorder,
-                      std::max(1.0f, rounding * 0.4f));
+    // White outer halo so the black plug stays legible on dark stages, then solid black body.
+    draw_plug_silhouette(halo, kPlugWhite);
+    draw_plug_silhouette(0.0f, kPlugBlack);
 
-    // Three contact pins rising from the bottom edge inside the jack.
-    const float pin_w = std::max(1.2f, w * 0.11f);
-    const float pin_y0 = y1 - h * 0.38f;
-    const float pin_y1 = y1 - stroke * 0.6f;
-    for (int i = -1; i <= 1; ++i) {
-      const float px = cx + static_cast<float>(i) * (w * 0.24f);
-      dl->AddLine(ImVec2(px, pin_y0), ImVec2(px, pin_y1), kOutline, pin_w + outline_pad);
-      dl->AddLine(ImVec2(px, pin_y0), ImVec2(px, pin_y1), kPin, pin_w);
+    // Inner white crystal window + dark vertical contact teeth hanging from top edge.
+    const float win_hw = h * 0.19f;
+    const float win_y0 = y_at(0.11f);
+    const float win_y1 = y_at(0.32f);
+    dl->AddRectFilled(ImVec2(cx - win_hw, win_y0), ImVec2(cx + win_hw, win_y1), kPlugWhite, 0.5f);
+
+    const float pin_w = std::max(1.0f, h * 0.048f);
+    const float pin_y1 = y_at(0.23f);
+    constexpr float kPinOffsets[4] = {-0.132f, -0.044f, 0.044f, 0.132f};
+    for (float off : kPinOffsets) {
+      const float px = cx + off * h;
+      dl->AddLine(ImVec2(px, win_y0), ImVec2(px, pin_y1), kPlugBlack, pin_w);
     }
+
+    // Two subtle white rib grooves on the strain-relief collar.
+    const float rib_hw = h * 0.145f;
+    const float rib_t = std::max(1.0f, h * 0.032f);
+    dl->AddLine(ImVec2(cx - rib_hw, y_at(0.72f)), ImVec2(cx + rib_hw, y_at(0.72f)), kPlugWhite, rib_t);
+    dl->AddLine(ImVec2(cx - rib_hw, y_at(0.785f)), ImVec2(cx + rib_hw, y_at(0.785f)), kPlugWhite, rib_t);
     return;
   }
 
-  // Wi-Fi 3-arc fan + bottom dot in warm amber with dark halo pass underneath.
-  constexpr ImU32 kWifiColor = IM_COL32(255, 209, 102, 255);
+  // Wi-Fi 3-arc fan + bottom dot in crisp monochrome white with bold black outline, sized to match
+  // DOA4's player name font height.
+  constexpr ImU32 kWifiOutline = IM_COL32(0, 0, 0, 240);
+  constexpr ImU32 kWifiColor = IM_COL32(255, 255, 255, 255);
   constexpr float kArcMin = -2.3561945f;  // -3 * pi / 4
   constexpr float kArcMax = -0.7853982f;  // -pi / 4
-  const ImVec2 origin(cx, cy + s * 0.30f);
-  const float stroke = std::max(1.5f, s * 0.105f);
-  const float dot_r = std::max(1.5f, s * 0.095f);
-  const float radii[3] = {s * 0.24f, s * 0.45f, s * 0.66f};
+  const float h = s * 1.06f;
+  const float outline_pad = std::max(1.2f, h * 0.072f);
+  const ImVec2 origin(cx, cy + h * 0.37f);
+  const float stroke = std::max(1.7f, h * 0.125f);
+  const float dot_r = std::max(1.8f, h * 0.105f);
+  const float radii[3] = {h * 0.28f, h * 0.53f, h * 0.78f};
 
   for (float r : radii) {
     dl->PathClear();
-    dl->PathArcTo(origin, r, kArcMin, kArcMax, 16);
-    dl->PathStroke(kOutline, 0, stroke + outline_pad * 1.8f);
+    dl->PathArcTo(origin, r, kArcMin, kArcMax, 18);
+    dl->PathStroke(kWifiOutline, 0, stroke + outline_pad * 2.1f);
   }
-  dl->AddCircleFilled(origin, dot_r + outline_pad * 0.9f, kOutline, 16);
+  dl->AddCircleFilled(origin, dot_r + outline_pad, kWifiOutline, 16);
 
   for (float r : radii) {
     dl->PathClear();
-    dl->PathArcTo(origin, r, kArcMin, kArcMax, 16);
+    dl->PathArcTo(origin, r, kArcMin, kArcMax, 18);
     dl->PathStroke(kWifiColor, 0, stroke);
   }
   dl->AddCircleFilled(origin, dot_r, kWifiColor, 16);

@@ -13,38 +13,47 @@ constexpr uint8_t kMaxRoundsIdx = 2u;
 constexpr uint8_t kMaxLifeGauge = 4u;
 constexpr uint8_t kMaxTimeLimit = 5u;
 
-constexpr float kPanelCx = 1044.0f;
-constexpr float kPanelCy = 502.0f;
+constexpr float kPanelCx = kCrownCenterX;  // 348.0f (0x15C), aligned dead-center under crown holder nameplate (84..607)
+constexpr float kPanelCyDefault = 270.0f;  // y = 194..346 (56px below crown nameplate bottom 138; clears Tag P2 173)
+constexpr float kPanelCyBelowStreak = 370.0f;  // y = 294..446 (clear below native win-streak text at y = 242..276)
+constexpr float kPanelCyLoserStays = 236.0f;   // y = 160..312 (Loser-Stays nameplate is at bottom y = 598)
 constexpr float kPanelW = 416.0f;
 constexpr float kPanelH = 152.0f;
 
-constexpr float kRow0Y = 456.0f;
-constexpr float kRow1Y = 490.0f;
-constexpr float kRow2Y = 522.0f;
-constexpr float kRow3Y = 554.0f;
+// Row Y offsets relative to panel_cy (matching original 456/490/522/554 around 502).
+constexpr float kRow0OffsetY = -46.0f;
+constexpr float kRow1OffsetY = -12.0f;
+constexpr float kRow2OffsetY = 20.0f;
+constexpr float kRow3OffsetY = 52.0f;
 
-constexpr float kLabelX = 858.0f;
+constexpr float kLabelX = 162.0f;
 constexpr float kLabelMaxW = 180.0f;
 constexpr float kLabelScale = 0.68f;
 
 constexpr float kPipScale = 0.68f;
 constexpr float kPipStepX = 28.0f;
-constexpr float kLastPipCx = 1210.0f;  // 5 life pips: 1098..1210 (right edge ~1222 inside panel right 1252)
+constexpr float kLastPipCx = 514.0f;  // 5 life pips: 402..514 (right edge ~526 inside panel right 556)
 
-constexpr float kModeIconCx = 874.0f;
+constexpr float kModeIconCx = 178.0f;
 constexpr float kModeIconScale = 0.26f;  // 114x114 -> ~29.6x29.6
-constexpr float kModeTextX = 896.0f;
+constexpr float kModeTextX = 200.0f;
 constexpr float kModeTextMaxW = 152.0f;
 constexpr float kModeTextScale = 0.70f;
 
-constexpr float kBattleIconCx = 1068.0f;
+constexpr float kBattleIconCx = 372.0f;
 constexpr float kBattleIconScale = 0.30f;  // 90x90 -> 27x27
-constexpr float kBattleTextX = 1088.0f;
+constexpr float kBattleTextX = 392.0f;
 constexpr float kBattleTextMaxW = 144.0f;
 constexpr float kBattleTextScale = 0.65f;
 
-constexpr float kTimerIconCx = 1198.0f;  // 60x32 * 0.78 = 46.8x25 -> right edge ~1221.4
+constexpr float kTimerIconCx = 502.0f;  // 60x32 * 0.78 = 46.8x25 -> right edge ~525.4
 constexpr float kTimerIconScale = 0.78f;
+
+// Shifted lobby countdown timer Y anchors passed to sub_823934A0 at x = 348.
+// (Native y = 384 renders "TIME 59" at y = 366..429, i.e. top = y - 18, bottom = y + 45.)
+constexpr int16_t kShiftedTimerYDefault = 420;      // renders 402..465 (56px below default card bottom 346)
+constexpr int16_t kShiftedTimerYBelowStreak = 508;  // renders 490..553 (44px below streak-shifted card bottom 446)
+constexpr int16_t kShiftedTimerYLoserStays = 374;   // renders 356..419 (between Loser-Stays card 312 and Losses 459)
 
 }  // namespace
 
@@ -82,7 +91,23 @@ uint32_t ClampLanguageIndex(bool profile_loaded, uint8_t lang_byte) {
   return lang_byte < kLangCount ? uint32_t{lang_byte} : kLangEnglish;
 }
 
-RulesCardLayout ComputeRulesCardLayout(const Rules& rules) {
+bool IsWinStreakTextVisible(uint8_t game_mode, int16_t win_streak) {
+  // Matches sub_8239D4C8 switch on g_ui_RoomMatchPanelMode:
+  // mode 0 (Winner-Stays): draws "N Wins" at y=258 only when win_streak > 0.
+  // mode 3 (Survival):     always draws "N Wins" at y=258.
+  // mode 5 (Kumite):       always draws "N Wins / M Losses" at y=258.
+  if (game_mode == 3u || game_mode == 5u) return true;
+  if (game_mode == 0u && win_streak > 0) return true;
+  return false;
+}
+
+std::optional<int16_t> ComputeShiftedLobbyTimerY(uint8_t game_mode, bool streak_text_visible) {
+  if (game_mode == 1u || game_mode == 2u) return std::nullopt;
+  if (game_mode == 4u) return kShiftedTimerYLoserStays;
+  return streak_text_visible ? kShiftedTimerYBelowStreak : kShiftedTimerYDefault;
+}
+
+RulesCardLayout ComputeRulesCardLayout(const Rules& rules, bool streak_text_visible) {
   const uint8_t mode = std::min<uint8_t>(rules.game_mode, kMaxGameMode);
   const bool force_single = (mode == 2u || mode == 3u);
   const uint8_t battle = force_single ? uint8_t{0} : std::min<uint8_t>(rules.battle_type, kMaxBattleType);
@@ -92,41 +117,53 @@ RulesCardLayout ComputeRulesCardLayout(const Rules& rules) {
   const uint8_t life_filled = static_cast<uint8_t>(life + 1u);
   const uint8_t time_idx = std::min<uint8_t>(rules.time_limit, kMaxTimeLimit);
 
+  float panel_cy = kPanelCyDefault;
+  if (mode == 4u) {
+    panel_cy = kPanelCyLoserStays;
+  } else if (streak_text_visible && (mode == 0u || mode == 3u || mode == 5u)) {
+    panel_cy = kPanelCyBelowStreak;
+  }
+
+  const float row0_y = panel_cy + kRow0OffsetY;
+  const float row1_y = panel_cy + kRow1OffsetY;
+  const float row2_y = panel_cy + kRow2OffsetY;
+  const float row3_y = panel_cy + kRow3OffsetY;
+
   RulesCardLayout lay;
   lay.panel_cx = kPanelCx;
-  lay.panel_cy = kPanelCy;
+  lay.panel_cy = panel_cy;
   lay.panel_w = kPanelW;
   lay.panel_h = kPanelH;
   lay.left = kPanelCx - kPanelW * 0.5f;
   lay.right = kPanelCx + kPanelW * 0.5f;
-  lay.top = kPanelCy - kPanelH * 0.5f;
-  lay.bottom = kPanelCy + kPanelH * 0.5f;
+  lay.top = panel_cy - kPanelH * 0.5f;
+  lay.bottom = panel_cy + kPanelH * 0.5f;
 
-  lay.mode_icon = {kModeSpriteIds[mode], kModeIconCx, kRow0Y, kModeIconScale};
-  lay.mode_text = {kModeTextX, kRow0Y, kModeTextMaxW, kModeTextScale, 0x10u};
+  lay.mode_icon = {kModeSpriteIds[mode], kModeIconCx, row0_y, kModeIconScale};
+  lay.mode_text = {kModeTextX, row0_y, kModeTextMaxW, kModeTextScale, 0x10u};
   lay.mode_string_id = kModeStringIds[mode];
 
-  lay.battle_icon = {kBattleSpriteIds[battle], kBattleIconCx, kRow0Y, kBattleIconScale};
-  lay.battle_text = {kBattleTextX, kRow0Y, kBattleTextMaxW, kBattleTextScale, 0x10u};
+  lay.battle_icon = {kBattleSpriteIds[battle], kBattleIconCx, row0_y, kBattleIconScale};
+  lay.battle_text = {kBattleTextX, row0_y, kBattleTextMaxW, kBattleTextScale, 0x10u};
   lay.battle_string_id = kBattleStringIds[battle];
 
-  lay.rounds_label = {kLabelX, kRow1Y, kLabelMaxW, kLabelScale, 0x10u};
+  lay.rounds_label = {kLabelX, row1_y, kLabelMaxW, kLabelScale, 0x10u};
   lay.round_pip_count = rounds_max;
   const float round_start_cx = kLastPipCx - static_cast<float>(rounds_max - 1u) * kPipStepX;
   for (size_t i = 0; i < rounds_max; ++i) {
     const uint32_t sid = (i < rounds_filled) ? kRoundPipFilledSprite : kRoundPipEmptySprite;
-    lay.round_pips[i] = {sid, round_start_cx + static_cast<float>(i) * kPipStepX, kRow1Y, kPipScale};
+    lay.round_pips[i] = {sid, round_start_cx + static_cast<float>(i) * kPipStepX, row1_y, kPipScale};
   }
 
-  lay.life_label = {kLabelX, kRow2Y, kLabelMaxW, kLabelScale, 0x10u};
+  lay.life_label = {kLabelX, row2_y, kLabelMaxW, kLabelScale, 0x10u};
   const float life_start_cx = kLastPipCx - 4.0f * kPipStepX;
   for (size_t i = 0; i < lay.life_pips.size(); ++i) {
     const uint32_t sid = (i < life_filled) ? kLifePipFilledSprite : kLifePipEmptySprite;
-    lay.life_pips[i] = {sid, life_start_cx + static_cast<float>(i) * kPipStepX, kRow2Y, kPipScale};
+    lay.life_pips[i] = {sid, life_start_cx + static_cast<float>(i) * kPipStepX, row2_y, kPipScale};
   }
 
-  lay.time_label = {kLabelX, kRow3Y, kLabelMaxW, kLabelScale, 0x10u};
-  lay.timer_icon = {kTimerSpriteIds[time_idx], kTimerIconCx, kRow3Y, kTimerIconScale};
+  lay.time_label = {kLabelX, row3_y, kLabelMaxW, kLabelScale, 0x10u};
+  lay.timer_icon = {kTimerSpriteIds[time_idx], kTimerIconCx, row3_y, kTimerIconScale};
 
   return lay;
 }

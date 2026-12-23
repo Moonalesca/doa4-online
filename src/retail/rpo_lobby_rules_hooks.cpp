@@ -28,6 +28,7 @@
 #include "rpo_lobby_rules.h"
 
 extern "C" {
+REX_EXTERN(__imp__sub_82399CB0);
 REX_EXTERN(__imp__sub_8239D4C8);
 REX_EXTERN(__imp__sub_8239DE70);
 }
@@ -37,6 +38,10 @@ namespace {
 namespace lr = doa4::rpo::lobby_rules;
 
 constexpr uint32_t kHookLr = 0x8239D4C8u;
+constexpr uint32_t kTimerHookLr = 0x82399CB0u;
+constexpr uint32_t kTimerLabelSprite = 0x00040055u;
+constexpr uint32_t kTimerDigitZeroSprite = 0x0004004Bu;
+constexpr int16_t kTimerCenterX = 348;  // 0x15C: exact horizontal center under crown holder nameplate
 constexpr uint32_t kScratchBytes = 256u;
 constexpr uint32_t kMinSafeSp = kScratchBytes + 0x1000u;
 // 16-byte rect [cx, cy, w, h] passed in r4 to sub_8239F0E8 (ui_DrawStyledTextObjectMode1).
@@ -45,6 +50,10 @@ constexpr uint32_t kDrawStructOffset = 128u;
 constexpr uint32_t kDrawStructBytes = 36u;
 // Sleek dark frosted-glass fill matching DOA4's menu/dialog panels (Create Match / VS bar).
 constexpr uint32_t kPanelFillArgb = 0x90182230u;
+
+int16_t LoadS16(const uint8_t* base, uint32_t addr) {
+  return static_cast<int16_t>(rex::memory::load_and_swap<uint16_t>(base + addr));
+}
 
 uint32_t LoadU32(const uint8_t* base, uint32_t addr) {
   return rex::memory::load_and_swap<uint32_t>(base + addr);
@@ -172,7 +181,7 @@ void DrawText(PPCContext& ctx, uint8_t* base, uint32_t sp, uint32_t str_ptr, con
   sub_823BB568(ctx, base);
 }
 
-void MaybeDrawLobbyRulesCard(PPCContext& ctx, uint8_t* base, float raw_alpha) {
+bool CanDrawLobbyRulesNow(const uint8_t* base) {
   const bool online = doa4::rpo::live::Online();
   const bool in_room = online && doa4::rpo::live::InRoom();
   const bool lobby_active = base[lr::kLobbyActiveFlagAddr] != 0u;
@@ -182,8 +191,25 @@ void MaybeDrawLobbyRulesCard(PPCContext& ctx, uint8_t* base, float raw_alpha) {
   // in the 3D room menu must not suppress the rules card here.
   const bool room_menu_open = false;
   const bool settings_panel_open = SettingsPanelOpen(base);
+  return lr::ShouldDrawLobbyRules(online, in_room, lobby_active, dialog_open, room_menu_open, settings_panel_open);
+}
 
-  if (!lr::ShouldDrawLobbyRules(online, in_room, lobby_active, dialog_open, room_menu_open, settings_panel_open)) {
+void DrawTimerSprite(PPCContext& ctx, uint8_t* base, uint32_t sp, uint32_t sprite_id, int16_t x, int16_t y,
+                     uint32_t r9_flag, double alpha) {
+  ctx.r1.u32 = sp;
+  ctx.r3.u64 = sprite_id;
+  ctx.r4.s64 = x;
+  ctx.r5.s64 = y;
+  ctx.r6.u64 = 1u;  // layer 1 (matches sub_82399CB0 modes != 1)
+  ctx.r9.u64 = r9_flag;
+  ctx.f1.f64 = alpha;
+  ctx.f2.f64 = 1.0;
+  ctx.lr = kTimerHookLr;
+  sub_823934A0(ctx, base);
+}
+
+void MaybeDrawLobbyRulesCard(PPCContext& ctx, uint8_t* base, float raw_alpha) {
+  if (!CanDrawLobbyRulesNow(base)) {
     return;
   }
 
@@ -196,7 +222,9 @@ void MaybeDrawLobbyRulesCard(PPCContext& ctx, uint8_t* base, float raw_alpha) {
 
   const auto settings = std::span<const uint8_t>(base + lr::kSettingsBlockAddr, lr::kSettingsBlockSize);
   const lr::Rules rules = lr::DecodeRoomRules(settings);
-  const lr::RulesCardLayout lay = lr::ComputeRulesCardLayout(rules);
+  const int16_t win_streak = LoadS16(base, lr::kWinStreakAddr);
+  const bool streak_visible = lr::IsWinStreakTextVisible(rules.game_mode, win_streak);
+  const lr::RulesCardLayout lay = lr::ComputeRulesCardLayout(rules, streak_visible);
   const uint32_t color = (static_cast<uint32_t>(alpha_byte) << 24) | 0x00FFFFFFu;
 
   const uint32_t orig_w = LoadU32(base, lr::kCanvasVirtWAddr);
@@ -247,6 +275,57 @@ void MaybeDrawLobbyRulesCard(PPCContext& ctx, uint8_t* base, float raw_alpha) {
 }
 
 }  // namespace
+
+REX_HOOK_RAW(sub_82399CB0) {
+  const uint8_t mode = static_cast<uint8_t>(ctx.r4.u32 & 0xFFu);
+  const int16_t win_streak = LoadS16(base, lr::kWinStreakAddr);
+  const bool streak_visible = lr::IsWinStreakTextVisible(mode, win_streak);
+  const std::optional<int16_t> shifted_y = lr::ComputeShiftedLobbyTimerY(mode, streak_visible);
+
+  if (!shifted_y || !CanDrawLobbyRulesNow(base) || ctx.r1.u32 < kMinSafeSp) {
+    __imp__sub_82399CB0(ctx, base);
+    return;
+  }
+
+  const double alpha = ctx.f1.f64;
+  const uint32_t orig_w = LoadU32(base, lr::kCanvasVirtWAddr);
+  const uint32_t orig_h = LoadU32(base, lr::kCanvasVirtHAddr);
+  const float orig_sx = LoadFloat(base, lr::kUiScaleXAddr);
+  const float orig_sy = LoadFloat(base, lr::kUiScaleYAddr);
+
+  const uint32_t host_csr = ctx.fpscr.GetCSR();
+  const PPCContext saved = ctx;
+  const uint32_t sp = (ctx.r1.u32 - kScratchBytes) & ~15u;
+  ZeroGuest(base, sp, kScratchBytes);
+
+  StoreFloat(base, lr::kUiScaleXAddr, 1.0f);
+  StoreFloat(base, lr::kUiScaleYAddr, 1.0f);
+  SetVirtualCanvas(ctx, base, sp, static_cast<uint32_t>(lr::kVirtualWidth),
+                   static_cast<uint32_t>(lr::kVirtualHeight));
+
+  if (base[lr::kLobbyActiveFlagAddr] != 0u) {
+    ctx.r1.u32 = sp;
+    ctx.r3.u64 = lr::kLobbyTimerObjAddr;
+    ctx.lr = kTimerHookLr;
+    sub_824A68D0(ctx, base);
+    const int32_t secs = std::clamp<int32_t>(static_cast<int32_t>(ctx.r3.s16), 0, 99);
+    const uint32_t tens_sprite = kTimerDigitZeroSprite + static_cast<uint32_t>(secs / 10);
+    const uint32_t ones_sprite = kTimerDigitZeroSprite + static_cast<uint32_t>(secs % 10);
+
+    DrawTimerSprite(ctx, base, sp, kTimerLabelSprite, kTimerCenterX, *shifted_y, 96u, alpha);
+    DrawTimerSprite(ctx, base, sp, tens_sprite, kTimerCenterX, *shifted_y, 128u, alpha);
+    DrawTimerSprite(ctx, base, sp, ones_sprite, kTimerCenterX, *shifted_y, 0u, alpha);
+  }
+
+  if (orig_w != 0u && orig_h != 0u) {
+    SetVirtualCanvas(ctx, base, sp, orig_w, orig_h);
+  }
+  StoreFloat(base, lr::kUiScaleXAddr, orig_sx);
+  StoreFloat(base, lr::kUiScaleYAddr, orig_sy);
+
+  ctx = saved;
+  ctx.fpscr.SetCSR(host_csr);
+}
 
 REX_HOOK_RAW(sub_8239D4C8) {
   const float raw_alpha = static_cast<float>(ctx.f1.f64);
